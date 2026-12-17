@@ -293,7 +293,7 @@ msgpack_marshal_scratch_allocator_and_sorted_edges :: proc(t: ^testing.T) {
 				c := (^Run_Ctx)(ctx)
 				doc, berr := msgpack.build(raw, c.spec, {}, a)
 				testing.expectf(t, berr == nil, "build sorted big spec=%v: %v", c.spec, berr, loc = loc)
-				defer msgpack.destroy(&doc)
+				defer tape.destroy(&doc)
 				want, _, werr := msgpack.write(&doc, c.spec, {sort_keys = true}, a)
 				testing.expectf(t, werr == nil && bytes.equal(want, raw), "sorted parity mismatch spec=%v: werr=%v len=%d/%d", c.spec, werr, len(raw), len(want), loc = loc)
 				delete(want, a)

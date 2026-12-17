@@ -160,7 +160,6 @@ sheet_options_from_map :: proc "contextless" (sm: ^tape.Sheet_Map_View) -> Sheet
 	}
 }
 
-entry_phys_col :: tape.sheet_entry_phys_col
 
 @(private = "file", optimization_mode = "favor_size")
 find_sheet_formula :: proc "contextless" (formulas: []tape.Sheet_Formula, row_num, col: u32) -> (tape.Sheet_Formula, bool) {
@@ -611,7 +610,7 @@ plan_sheet_edits :: proc(
 		if col_idx >= MAX_SHEET_COLS || (entry.col_limit > 0 && u32(col_idx) >= entry.col_limit) {
 			return -1, edit.refuse(.Bad_Position, "new column exceeds selected spreadsheet width")
 		}
-		pcol := entry_phys_col(sm, entry, col_idx)
+		pcol := tape.sheet_entry_phys_col(sm, entry, col_idx)
 		if pcol >= u32(MAX_SHEET_COLS) {
 			return -1, edit.refuse(.Bad_Position, "new column exceeds spreadsheet column limit")
 		}
@@ -687,7 +686,7 @@ plan_sheet_edits :: proc(
 			}
 			// Cleared trailing cells (only columns past the new effective row length).
 			for ci in len(row_elems) ..< orig_cols {
-				pcol := entry_phys_col(sm, entry, ci)
+				pcol := tape.sheet_entry_phys_col(sm, entry, ci)
 				append(&plan.cell_edits, Cell_Patch{row_num = rnum, col = pcol, val_edited = true, val = {kind = .Clear}}) or_return
 			}
 			// Updated existing cells.
@@ -696,7 +695,7 @@ plan_sheet_edits :: proc(
 				if !handle_is_dirty(ov, cel.handle) {
 					continue
 				}
-				pcol := entry_phys_col(sm, entry, ci)
+				pcol := tape.sheet_entry_phys_col(sm, entry, ci)
 				cp := extract_cell_patch(ov, cel.handle, rnum, pcol, false, str_pool, allocator) or_return
 				append(&plan.cell_edits, cp) or_return
 			}
@@ -709,7 +708,7 @@ plan_sheet_edits :: proc(
 					if entry.col_limit > 0 && u32(ci) >= entry.col_limit {
 						return edit.refuse(.Bad_Position, "cell append exceeds selected table/range width")
 					}
-					pcol := entry_phys_col(sm, entry, ci)
+					pcol := tape.sheet_entry_phys_col(sm, entry, ci)
 					cp := extract_cell_patch(ov, row_elems[ci].handle, rnum, pcol, false, str_pool, allocator) or_return
 					append(&plan.cell_edits, cp) or_return
 				}
@@ -742,7 +741,7 @@ plan_sheet_edits :: proc(
 					}
 					seen_col[m.base_idx] = true
 					if handle_is_dirty(ov, m.handle) {
-						pcol := entry_phys_col(sm, entry, m.base_idx)
+						pcol := tape.sheet_entry_phys_col(sm, entry, m.base_idx)
 						cp := extract_cell_patch(ov, m.handle, rnum, pcol, false, str_pool, allocator) or_return
 						append(&plan.cell_edits, cp) or_return
 					}
@@ -757,14 +756,14 @@ plan_sheet_edits :: proc(
 					return edit.refuse(.Bad_Name, "duplicate column in row")
 				}
 				seen_col[col_idx] = true
-				pcol := entry_phys_col(sm, entry, col_idx)
+				pcol := tape.sheet_entry_phys_col(sm, entry, col_idx)
 				cp := extract_cell_patch(ov, m.handle, rnum, pcol, false, str_pool, allocator) or_return
 				append(&plan.cell_edits, cp) or_return
 			}
 		}
 		for ci in 0 ..< orig_ncols {
 			if !seen_col[ci] {
-				pcol := entry_phys_col(sm, entry, ci)
+				pcol := tape.sheet_entry_phys_col(sm, entry, ci)
 				append(&plan.cell_edits, Cell_Patch{row_num = rnum, col = pcol, val_edited = true, val = {kind = .Clear}}) or_return
 			}
 		}
@@ -818,7 +817,7 @@ plan_sheet_edits :: proc(
 					if entry.col_limit > 0 && u32(ci) >= entry.col_limit {
 						return edit.refuse(.Bad_Position, "appended row exceeds selected table/range width")
 					}
-					pcol := entry_phys_col(sm, entry, ci)
+					pcol := tape.sheet_entry_phys_col(sm, entry, ci)
 					cp := extract_cell_patch(ov, cel.handle, next_rnum, pcol, true, str_pool, allocator) or_return
 					if cp.val.kind == .Clear && cp.formula_kind != .Set && cp.comment_kind != .Set { continue }
 					append(&row_cells, cp) or_return
@@ -844,7 +843,7 @@ plan_sheet_edits :: proc(
 						return edit.refuse(.Bad_Name, "duplicate column in row")
 					}
 					seen_col[col_idx] = true
-					pcol := entry_phys_col(sm, entry, col_idx)
+					pcol := tape.sheet_entry_phys_col(sm, entry, col_idx)
 					cp := extract_cell_patch(ov, m.handle, next_rnum, pcol, true, str_pool, allocator) or_return
 					if cp.val.kind == .Clear && cp.formula_kind != .Set && cp.comment_kind != .Set { continue }
 					append(&row_cells, cp) or_return

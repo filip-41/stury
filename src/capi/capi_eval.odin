@@ -12,8 +12,8 @@ import "stury:lib/schema/rules"
 import schema_pkg "stury:lib/schema/schema"
 import "stury:stury"
 
-// Sandboxed cross-file query evaluation (`stury_sql_eval`, `stury_jq_eval`)
-// and multi-mode document diffing (`stury_diff`).
+// Unified query evaluation (`stury_query_eval`) across jq, RFC 9535 JSONPath,
+// stateless SQL, and W3C XPath 1.0, and multi-mode document diffing (`stury_diff`).
 
 Source_Resolve_Fn :: #type proc "c" (
 	ctx: rawptr,
@@ -60,6 +60,25 @@ destroy_prepared_eval :: proc(p: ^Prepared_Eval) {
 }
 
 @(private = "file")
+parse_eval_primary_opts :: proc(
+	opts: ^Eval_Opts,
+	id: engine.Format_Id,
+	eff_budget: tape.Budget,
+	heap_alloc: runtime.Allocator,
+) -> (primary_opts: tape.Options, err: Err) {
+	if opts != nil && opts.primary_opts != nil {
+		primary_opts, err = parse_build_opts(opts.primary_opts, id, heap_alloc)
+		if err.code != .Ok {
+			return {}, err
+		}
+	} else {
+		primary_opts.scratch = heap_alloc
+	}
+	primary_opts.budget = tape.merge_budget(eff_budget, primary_opts.budget)
+	return primary_opts, err_ok()
+}
+
+@(private = "file")
 prepare_eval :: proc(
 	a: ^Arena,
 	id: engine.Format_Id,
@@ -82,17 +101,10 @@ prepare_eval :: proc(
 		prep.eff_budget = budget_from_c(&opts.budget)
 	}
 
-	primary_opts: tape.Options
-	if opts != nil && opts.primary_opts != nil {
-		oerr: Err
-		primary_opts, oerr = parse_build_opts(opts.primary_opts, id, heap_alloc)
-		if oerr.code != .Ok {
-			return prep, oerr
-		}
-	} else {
-		primary_opts.scratch = heap_alloc
+	primary_opts, poerr := parse_eval_primary_opts(opts, id, prep.eff_budget, heap_alloc)
+	if poerr.code != .Ok {
+		return prep, poerr
 	}
-	primary_opts.budget = tape.merge_budget(prep.eff_budget, primary_opts.budget)
 	prep.primary_opts = primary_opts
 
 	if len(demands) == 0 {
@@ -379,10 +391,49 @@ run_prepared_eval :: proc(
 	return err_from_query(a, res.err, res.read_err, res.message, bytes, id, "jq program halted", "jq runtime error")
 }
 
-@(export)
-stury_sql_eval :: proc "c" (
+@(private = "file")
+Jsonpath_C_Bridge :: struct {
+	fn:          Emit_Fn,
+	ctx:         rawptr,
+	want_where:  bool,
+	mem_limit:   u64,
+	env_buf:     [dynamic]u8,
+	oom:         bool,
+	budget_over: bool,
+}
+
+@(private = "file")
+jsonpath_c_emit :: proc(data: rawptr, bytes: []u8, norm_path: string) -> bool {
+	b := (^Jsonpath_C_Bridge)(data)
+	if b.fn == nil {
+		return true
+	}
+	if !b.want_where {
+		return b.fn(b.ctx, raw_data(bytes), c.size_t(len(bytes)))
+	}
+	if b.mem_limit > 0 {
+		env_est := u64(len(`{"value":,"path":}`)) + u64(len(bytes)) + engine.jb_json_string_len(norm_path)
+		if !where_mem_ok(b.mem_limit, u64(len(bytes)), env_est) {
+			b.budget_over = true
+			return false
+		}
+	}
+	clear(&b.env_buf)
+	if engine.jb_str(&b.env_buf, `{"value":`) != nil ||
+	   engine.jb_str(&b.env_buf, string(bytes)) != nil ||
+	   engine.jb_str(&b.env_buf, `,"path":`) != nil ||
+	   engine.jb_json_string(&b.env_buf, norm_path) != nil ||
+	   engine.jb_byte(&b.env_buf, '}') != nil {
+		b.oom = true
+		return false
+	}
+	return b.fn(b.ctx, raw_data(b.env_buf), c.size_t(len(b.env_buf)))
+}
+
+@(private = "file")
+eval_jsonpath_query :: proc(
 	a: ^Arena,
-	prog: ^stury.Sql_Program,
+	prog: ^stury.Jsonpath_Program,
 	src: [^]u8,
 	n: c.size_t,
 	fmt_id: u32,
@@ -390,35 +441,96 @@ stury_sql_eval :: proc "c" (
 	emit: Emit_Fn,
 	emit_ctx: rawptr,
 ) -> Err {
-	context = runtime.default_context()
-	if prog == nil { return err_static(.Invalid_Arg, "null SQL program") }
-	bytes: []u8
-	id: engine.Format_Id
-	has_primary := true
-	if src == nil && n == 0 {
-		if fmt_id == FORMAT_UNKNOWN {
-			if stury.sql_uses_main_input(prog) {
-				return err_static(.Invalid_Arg, "SQL query references main input but src is NULL")
-			}
-			has_primary = false
-			id = .Json
-		} else {
-			fid, ok := format_id_from_c(fmt_id)
-			if !ok { return err_static(.Invalid_Arg, "unknown format id") }
-			id = fid
-		}
-	} else {
-		b, fid, arg_err := parse_input_and_format(src, n, fmt_id)
-		if arg_err.code != .Ok { return arg_err }
-		bytes, id = b, fid
+	bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
+	if arg_err.code != .Ok {
+		return arg_err
 	}
-	return run_prepared_eval(a, id, bytes, prog.plan.aux, opts, true, emit, emit_ctx, prog, nil, has_primary)
+	want_where := false
+	eff_budget: tape.Budget
+	if opts != nil {
+		if (opts.flags & ~STURY_EVAL_WHERE) != 0 {
+			return err_static(.Invalid_Arg, "unknown eval flags")
+		}
+		want_where = (opts.flags & STURY_EVAL_WHERE) != 0
+		eff_budget = budget_from_c(&opts.budget)
+	}
+	heap_alloc := runtime.default_allocator()
+	primary_opts, oerr := parse_eval_primary_opts(opts, id, eff_budget, heap_alloc)
+	if oerr.code != .Ok {
+		return oerr
+	}
+	bridge := Jsonpath_C_Bridge{
+		fn         = emit,
+		ctx        = emit_ctx,
+		want_where = want_where,
+		mem_limit  = primary_opts.budget.memory,
+	}
+	bridge.env_buf.allocator = heap_alloc
+	defer delete(bridge.env_buf)
+	res := stury.jsonpath_eval(
+		prog,
+		bytes,
+		engine.spec_of_id(id),
+		jsonpath_c_emit,
+		&bridge,
+		{want_paths = want_where, read = primary_opts, budget = eff_budget},
+		heap_alloc,
+	)
+	defer stury.query_result_destroy(&res)
+	if bridge.budget_over {
+		return err_static(.Budget, "memory budget exceeded")
+	}
+	if bridge.oom {
+		return err_static(.No_Memory, "out of memory")
+	}
+	return err_from_query(a, res.err, res.read_err, res.message, bytes, id, "evaluation halted", "JSONPath evaluation error")
+}
+
+@(private = "file")
+eval_xpath_query :: proc(
+	a: ^Arena,
+	prog: ^stury.Xpath_Program,
+	src: [^]u8,
+	n: c.size_t,
+	fmt_id: u32,
+	opts: ^Eval_Opts,
+	emit: Emit_Fn,
+	emit_ctx: rawptr,
+) -> Err {
+	bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
+	if arg_err.code != .Ok {
+		return arg_err
+	}
+	eff_budget: tape.Budget
+	if opts != nil {
+		if opts.flags != 0 {
+			return err_static(.Invalid_Arg, "unknown eval flags")
+		}
+		eff_budget = budget_from_c(&opts.budget)
+	}
+	heap_alloc := runtime.default_allocator()
+	primary_opts, oerr := parse_eval_primary_opts(opts, id, eff_budget, heap_alloc)
+	if oerr.code != .Ok {
+		return oerr
+	}
+	bridge := Emit_Bridge{fn = emit, ctx = emit_ctx}
+	res := stury.xpath_eval(
+		prog,
+		bytes,
+		engine.spec_of_id(id),
+		c_emit_bridge,
+		&bridge,
+		{read = primary_opts, budget = eff_budget},
+		heap_alloc,
+	)
+	defer stury.query_result_destroy(&res)
+	return err_from_query(a, res.err, res.read_err, res.message, bytes, id, "XPath evaluation halted", "XPath runtime error")
 }
 
 @(export)
-stury_jq_eval :: proc "c" (
+stury_query_eval :: proc "c" (
 	a: ^Arena,
-	prog: ^stury.Jq_Program,
+	prog: ^Query_Handle,
 	src: [^]u8,
 	n: c.size_t,
 	fmt_id: u32,
@@ -427,10 +539,46 @@ stury_jq_eval :: proc "c" (
 	emit_ctx: rawptr,
 ) -> Err {
 	context = runtime.default_context()
-	if prog == nil { return err_static(.Invalid_Arg, "null jq program") }
-	bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
-	if arg_err.code != .Ok { return arg_err }
-	return run_prepared_eval(a, id, bytes, prog.plan.contract.aux, opts, false, emit, emit_ctx, nil, prog)
+	if prog == nil {
+		return err_static(.Invalid_Arg, "null query program")
+	}
+	switch p in prog.prog {
+	case ^stury.Jq_Program:
+		if p == nil { return err_static(.Invalid_Arg, "null query program") }
+		bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
+		if arg_err.code != .Ok { return arg_err }
+		return run_prepared_eval(a, id, bytes, p.plan.contract.aux, opts, false, emit, emit_ctx, nil, p)
+	case ^stury.Jsonpath_Program:
+		if p == nil { return err_static(.Invalid_Arg, "null query program") }
+		return eval_jsonpath_query(a, p, src, n, fmt_id, opts, emit, emit_ctx)
+	case ^stury.Sql_Program:
+		if p == nil { return err_static(.Invalid_Arg, "null query program") }
+		bytes: []u8
+		id: engine.Format_Id
+		has_primary := true
+		if src == nil && n == 0 {
+			if fmt_id == FORMAT_UNKNOWN {
+				if stury.sql_uses_main_input(p) {
+					return err_static(.Invalid_Arg, "SQL query references main input but src is NULL")
+				}
+				has_primary = false
+				id = .Json
+			} else {
+				fid, ok := format_id_from_c(fmt_id)
+				if !ok { return err_static(.Invalid_Arg, "unknown format id") }
+				id = fid
+			}
+		} else {
+			b, fid, arg_err := parse_input_and_format(src, n, fmt_id)
+			if arg_err.code != .Ok { return arg_err }
+			bytes, id = b, fid
+		}
+		return run_prepared_eval(a, id, bytes, p.plan.aux, opts, true, emit, emit_ctx, p, nil, has_primary)
+	case ^stury.Xpath_Program:
+		if p == nil { return err_static(.Invalid_Arg, "null query program") }
+		return eval_xpath_query(a, p, src, n, fmt_id, opts, emit, emit_ctx)
+	}
+	return err_static(.Invalid_Arg, "invalid query program")
 }
 
 // ---- Multi-mode document diff (`stury_diff`)

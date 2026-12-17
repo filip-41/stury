@@ -433,7 +433,7 @@ stury_fmt_range :: proc "c" (
 	end_line: u32,
 	end_col: u32,
 	opts: ^Write_Opts,
-	budget: ^Budget,
+	build_opts: ^Build_Opts,
 	out: ^[^]u8,
 	out_len: ^c.size_t,
 ) -> Err {
@@ -452,7 +452,14 @@ stury_fmt_range :: proc "c" (
 		end_col    = end_col,
 	}
 	heap_alloc := runtime.default_allocator()
-	ro := tape.Options{budget = budget_from_c(budget), scratch = heap_alloc}
+	ro: tape.Options
+	if build_opts != nil {
+		berr: Err
+		ro, berr = parse_build_opts(build_opts, id, heap_alloc)
+		if berr.code != .Ok { return berr }
+	} else {
+		ro = {scratch = heap_alloc}
+	}
 	wopts := ops_write.Options{indent = 2}
 	if opts != nil {
 		oerr: Err

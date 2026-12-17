@@ -17,9 +17,7 @@ import mw "stury:testkit/mock_walk"
 // for `rules.Description`, and shared expectations.
 //
 // Mock grammar: RFC 8259 JSON, plus lax numbers (`NaN`, `Infinity`, `-Infinity`, `+1.5`, `.5`, `1_000.25`) that the
-// walk spells with `NUM_LAX` so they reach `Format.number`.
-
-NUM_LAX :: u16(1)
+// walk spells so they reach `Format.number`.
 
 @(rodata)
 RULES := tape.Rules {
@@ -380,7 +378,7 @@ db_compile :: proc(t: ^testing.T, b: ^Desc_Builder, loc := #caller_location) -> 
 	return plan
 }
 
-// A description read from IR text (see `next/tools/check_ir`), whose `const` and `enum` values are views into `doc`.
+// A description read from IR text (see `tools/check_ir`), whose `const` and `enum` values are views into `doc`.
 Loaded :: struct {
 	d:   rules.Description,
 	doc: ^tape.Document,

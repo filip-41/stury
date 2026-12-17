@@ -541,17 +541,13 @@ stream_writer_destroy :: proc(sw: ^Stream_Writer) {
 }
 
 // Whole-input schema prescan for streaming writes, backed by `ops_write.Columnar_Accum`.
-Schema_Accum :: ops_write.Columnar_Accum
-
-schema_accum_init :: proc(acc: ^Schema_Accum, allocator: runtime.Allocator) {
+schema_accum_init :: proc(acc: ^ops_write.Columnar_Accum, allocator: runtime.Allocator) {
 	ops_write.columnar_accum_init(acc, PARQUET_FLAT_INFER_CFG, true, allocator)
 }
 
 schema_accum_add :: ops_write.columnar_accum_add
-schema_accum_add_docs :: ops_write.columnar_accum_add_docs
-schema_accum_destroy :: ops_write.columnar_accum_destroy
 
-schema_accum_finish :: proc(acc: ^Schema_Accum) -> Stream_Schema {
+schema_accum_finish :: proc(acc: ^ops_write.Columnar_Accum) -> Stream_Schema {
 	a := acc.allocator
 	cols, merr := materialize_flat_cols(acc.root.children[:], a)
 	ops_write.columnar_accum_destroy(acc)

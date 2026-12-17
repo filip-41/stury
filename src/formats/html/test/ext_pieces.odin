@@ -16,7 +16,7 @@ html_ext_is_typed_and_clones_cleanly :: proc(t: ^testing.T) {
 
 	// 1. Multi-piece text (foster parenting + comments), container `close_end`, and `infer` live in typed `Html_Ext`.
 	src := transmute([]u8)string("<div><table>a<tr><td>1</td></tr>b&amp;c</table><p>one<!--c--> two &amp;<!--d--> three</p><n>42</n></div>")
-	doc, err := html.build(src, .Fragment, {format = html.Xml_Options{infer = true}}, context.allocator)
+	doc, err := html.build(src, .Fragment, {format = tape.Xml_Options{infer = true}}, context.allocator)
 	testing.expect_value(t, err, nil)
 	if err != nil {
 		return
@@ -91,12 +91,12 @@ pieces_stream_entities_scripts_foster_and_utf8_across_cuts :: proc(t: ^testing.T
 		"<!DOCTYPE html><select><selectedcontent></selectedcontent><option disabled>off</option><option selected>on</option></select>",
 		"<!DOCTYPE html><html lang=en><body class=a><p>x</p><body class=b id=2></html>",
 	}
-	paths := [][]html.Step {
+	paths := [][]tape.Step {
 		{},
-		{html.Name("html"), html.Name("body"), html.Name("p")},
-		{html.Name("html"), html.Name("body"), html.Name("table"), html.Name("tbody"), html.Name("tr"), html.Name("td")},
-		{html.Name("html"), html.Name("body"), html.Name("script")},
-		{html.Name("p")},
+		{tape.Name("html"), tape.Name("body"), tape.Name("p")},
+		{tape.Name("html"), tape.Name("body"), tape.Name("table"), tape.Name("tbody"), tape.Name("tr"), tape.Name("td")},
+		{tape.Name("html"), tape.Name("body"), tape.Name("script")},
+		{tape.Name("p")},
 	}
 	for text in cases {
 		if !testkit.agree_in_pieces(t, html.reads(.Html), html.as(.Html), transmute([]u8)text, {}, paths, text) {
@@ -207,7 +207,7 @@ pieces_validate_bounds_raw_window_retention :: proc(t: ^testing.T) {
 }
 
 @(test)
-find_and_scan_early_stop_and_skip_parity :: proc(t: ^testing.T) {
+scan_early_stop_and_skip_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
@@ -219,29 +219,35 @@ find_and_scan_early_stop_and_skip_parity :: proc(t: ^testing.T) {
 	strings.write_string(&b, `</div>`)
 	src := transmute([]u8)strings.to_string(b)
 
-	path := []html.Step{html.Name("div"), html.Name("section"), html.Name("p")}
-	for opts in ([]html.Options{{}, {format = html.Xml_Options{infer = true}}, {budget = {steps = 50}}}) {
-		a_full, e_full := html.find(src, path, .Fragment, {stop_early = false}, opts)
-		a_stop, e_stop := html.find(src, path, .Fragment, {stop_early = true}, opts)
+	path := []tape.Step{tape.Name("div"), tape.Name("section"), tape.Name("p")}
+	dem_p, dp_err := tape.demand_of({path}, allocator = context.temp_allocator)
+	testing.expect_value(t, dp_err, nil)
+	for opts in ([]html.Options{{}, {format = tape.Xml_Options{infer = true}}, {dups = .First, budget = {steps = 50}}}) {
+		s_full, e_full := html.scan(src, &dem_p, .Fragment, {stop_early = false}, opts, context.temp_allocator)
+		s_stop, e_stop := html.scan(src, &dem_p, .Fragment, {stop_early = true}, opts, context.temp_allocator)
 		if opts.budget.steps == 0 {
 			testing.expect_value(t, e_full, nil)
 			testing.expect_value(t, e_stop, nil)
-			testing.expect_value(t, a_stop, a_full)
-			testing.expect_value(t, string(src[a_stop.lo:a_stop.hi]), "hit")
+			nf, pf, hf := tape.answer({&s_full, nil}, 0, 0)
+			ns, ps, hs := tape.answer({&s_stop, nil}, 0, 0)
+			testing.expect(t, hf && hs && pf == .Found && ps == .Found)
+			testing.expect_value(t, testkit.scalar_text(&s_stop, ns), "hit")
+			testing.expect_value(t, testkit.scalar_text(&s_full, nf), "hit")
 		} else {
 			// With `steps = 50`, `stop_early = true` stops after finding `<p>` before exceeding 50 containers,
 			// whereas `stop_early = false` continues counting skipped containers and hits `Exceeded{.Steps}`.
 			testing.expect_value(t, e_stop, nil)
-			testing.expect_value(t, a_stop.outcome, tape.Presence.Found)
+			_, ps, hs := tape.answer({&s_stop, nil}, 0, 0)
+			testing.expect(t, hs && ps == .Found)
 			ex, is_ex := e_full.(tape.Exceeded)
 			testing.expect(t, is_ex && ex.kind == .Steps)
 		}
 	}
 
-	demand, derr := html.demand_of({{html.Name("div"), html.Name("section"), html.Name("n")}}, allocator = context.temp_allocator)
+	demand, derr := tape.demand_of({{tape.Name("div"), tape.Name("section"), tape.Name("n")}}, allocator = context.temp_allocator)
 	testing.expect_value(t, derr, nil)
-	s_full, se_full := html.scan(src, &demand, .Fragment, {stop_early = false}, {format = html.Xml_Options{infer = true}}, context.temp_allocator)
-	s_stop, se_stop := html.scan(src, &demand, .Fragment, {stop_early = true}, {format = html.Xml_Options{infer = true}}, context.temp_allocator)
+	s_full, se_full := html.scan(src, &demand, .Fragment, {stop_early = false}, {format = tape.Xml_Options{infer = true}}, context.temp_allocator)
+	s_stop, se_stop := html.scan(src, &demand, .Fragment, {stop_early = true}, {format = tape.Xml_Options{infer = true}}, context.temp_allocator)
 	testing.expect_value(t, se_full, nil)
 	testing.expect_value(t, se_stop, nil)
 	n1, ok1 := testkit.member_at(&s_full, {"div", "section", "n"})

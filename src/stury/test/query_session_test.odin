@@ -297,8 +297,9 @@ jsonpath_spine_parallel_parity_and_formats :: proc(t: ^testing.T) {
 
 		testing.expect_value(t, par_dec.kind, engine.Route_Kind.Spine_Parallel)
 		testing.expect(t, par_dec.parallel)
-		exp := engine.explain(&prog.plan, &par_dec)
-		defer delete(exp)
+		eb: strings.Builder; defer strings.builder_destroy(&eb)
+		engine.explain_to(&eb, &prog.plan, &par_dec)
+		exp := strings.to_string(eb)
 		testing.expect(t, strings.contains(exp, "route: spine_parallel"), exp)
 		testing.expect_value(t, par_out, ser_out)
 		testing.expect_value(t, fast_out, ser_out)

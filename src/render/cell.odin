@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:math"
 import "core:simd"
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -19,29 +20,6 @@ no_text_err :: #force_no_inline proc "contextless" (w: ^write.Tree, at: tape.Nod
 	return w.err if w.err != nil else write.Refused{at, .No_Spelling}
 }
 
-// Copies `n` non-overlapping bytes from `src` to `dst`, handling short spans (<= 32 B) inline without calling `memcpy`.
-@(private)
-copy_small :: #force_inline proc "contextless" (dst, src: [^]u8, n: int) #no_bounds_check {
-	if n <= 32 {
-		if n >= 16 {
-			intrinsics.unaligned_store((^#simd[16]u8)(dst), intrinsics.unaligned_load((^#simd[16]u8)(src)))
-			intrinsics.unaligned_store((^#simd[16]u8)(dst[n - 16:]), intrinsics.unaligned_load((^#simd[16]u8)(src[n - 16:])))
-		} else if n >= 8 {
-			intrinsics.unaligned_store((^u64)(dst), intrinsics.unaligned_load((^u64)(src)))
-			intrinsics.unaligned_store((^u64)(dst[n - 8:]), intrinsics.unaligned_load((^u64)(src[n - 8:])))
-		} else if n >= 4 {
-			intrinsics.unaligned_store((^u32)(dst), intrinsics.unaligned_load((^u32)(src)))
-			intrinsics.unaligned_store((^u32)(dst[n - 4:]), intrinsics.unaligned_load((^u32)(src[n - 4:])))
-		} else if n > 0 {
-			dst[0] = src[0]
-			dst[n >> 1] = src[n >> 1]
-			dst[n - 1] = src[n - 1]
-		}
-		return
-	}
-	intrinsics.mem_copy_non_overlapping(dst, src, n)
-}
-
 @(private, require_results)
 bytes_push :: #force_inline proc(dst: ^[dynamic]u8, raw: []u8) -> runtime.Allocator_Error #no_bounds_check {
 	n := len(raw)
@@ -50,7 +28,7 @@ bytes_push :: #force_inline proc(dst: ^[dynamic]u8, raw: []u8) -> runtime.Alloca
 	}
 	cur := len(dst^)
 	if cap(dst^) - cur >= n {
-		copy_small(raw_data(dst^)[cur:], raw_data(raw), n)
+		kernel.copy_short(raw_data(dst^)[cur:], raw_data(raw), n)
 		(^runtime.Raw_Dynamic_Array)(dst).len = cur + n
 		return nil
 	}

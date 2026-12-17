@@ -25,7 +25,7 @@ plan_compound_conditional_ops :: proc(t: ^testing.T) {
 	defer mem.dynamic_arena_destroy(&arena)
 	context.allocator = mem.dynamic_arena_allocator(&arena)
 
-	// Single comparisons (including flipped and negative literals) promote directly into `cw.cmp`.
+	// Single comparisons (including flipped and negative literals) store a 1-element `.Compare` in `cw.pred_ops`.
 	Single_Case :: struct {
 		src: string,
 		op:  query.Compare_Op,
@@ -39,8 +39,12 @@ plan_compound_conditional_ops :: proc(t: ^testing.T) {
 		cw := &plan.hints.conditional
 		testing.expect(t, cw.active)
 		testing.expect(t, query.conditional_has_fast_pred(cw))
-		testing.expect_value(t, cw.cmp.op, c.op)
-		testing.expect_value(t, len(cw.pred_ops), 0)
+		cmp, cmp_ok := query.conditional_single_cmp(cw)
+		testing.expect(t, cmp_ok)
+		if cmp_ok {
+			testing.expect_value(t, cmp.op, c.op)
+		}
+		testing.expect_value(t, len(cw.pred_ops), 1)
 		jq.destroy_plan(&plan)
 		jq.destroy_program(prog)
 	}
@@ -66,7 +70,8 @@ plan_compound_conditional_ops :: proc(t: ^testing.T) {
 		cw := &plan.hints.conditional
 		testing.expectf(t, cw.active, "%s: expected conditional active", c.src)
 		testing.expectf(t, query.conditional_has_fast_pred(cw), "%s: expected fast pred", c.src)
-		testing.expectf(t, cw.cmp.op == .None, "%s: expected cmp.op == .None", c.src)
+		_, is_single := query.conditional_single_cmp(cw)
+		testing.expectf(t, !is_single, "%s: expected non-single-compare pred", c.src)
 		testing.expectf(t, len(cw.pred_ops) >= c.min_ops, "%s: got %d ops, want >= %d", c.src, len(cw.pred_ops), c.min_ops)
 		if len(cw.pred_ops) > 0 {
 			testing.expectf(t, cw.pred_ops[len(cw.pred_ops) - 1].kind == c.root_kind, "%s: got root %v, want %v", c.src, cw.pred_ops[len(cw.pred_ops) - 1].kind, c.root_kind)
@@ -350,7 +355,6 @@ plan_identity_conditional_and_destroy_asan :: proc(t: ^testing.T) {
 		cw := &plan.hints.conditional
 		testing.expectf(t, cw.active, "%s: expected conditional active", c.src)
 		testing.expectf(t, query.conditional_has_fast_pred(cw), "%s: expected fast pred", c.src)
-		testing.expect_value(t, cw.cmp.op, query.Compare_Op.None)
 		testing.expect(t, len(cw.pred_ops) > 0)
 		if len(cw.pred_ops) > 0 {
 			testing.expect_value(t, cw.pred_ops[len(cw.pred_ops) - 1].kind, c.root_kind)

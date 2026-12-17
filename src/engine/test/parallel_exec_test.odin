@@ -233,7 +233,11 @@ parallel_unsync_ctx_and_shared_scratch_tsan :: proc(t: ^testing.T) {
 		defer jq.destroy_program(prog)
 		plan := jq.analyze(prog)
 		defer jq.destroy_plan(&plan)
-		plan.contract.hints.conditional.cmp.op = .None
+		for op in plan.contract.hints.conditional.pred_ops {
+			delete(op.cmp.path, plan.contract.allocator)
+		}
+		delete(plan.contract.hints.conditional.pred_ops, plan.contract.allocator)
+		plan.contract.hints.conditional.pred_ops = nil
 
 		files := [4]engine.File_Input {
 			{"0.json", transmute([]u8)string(`{"ok":true}`), json.Spec.Json, .Single},

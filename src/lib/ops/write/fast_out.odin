@@ -19,24 +19,31 @@ Fast_Out :: struct {
 	on_stack:    bool,
 }
 
-// Starts `f` for direct marshaling with `oom_scratch` and returns the scratch allocator (`context.allocator` or `allocator`).
+// Starts `f` for direct marshaling or dumping, using `stack_buf` in stack-first mode when provided
+// with no `sink`, else heap/sink storage via `out_start`. Returns the scratch allocator (`context.allocator` or `allocator`).
 @(require_results)
-fast_start :: #force_inline proc(f: ^Fast_Out, oom_scratch: [^]u8, allocator: runtime.Allocator, sink: io.Writer, hint := 0) -> (scratch: runtime.Allocator, err: runtime.Allocator_Error) {
-	f.oom_scratch = oom_scratch
-	out_start(&f.out, allocator, sink, hint) or_return
+fast_start :: #force_inline proc(
+	f: ^Fast_Out,
+	oom_scratch: [^]u8,
+	allocator: runtime.Allocator,
+	sink: io.Writer,
+	hint := 0,
+	stack_buf: []u8 = nil,
+) -> (scratch: runtime.Allocator, err: runtime.Allocator_Error) {
+	sb := raw_data(stack_buf) if len(stack_buf) > 0 else nil
+	if len(stack_buf) > 0 && sink.procedure == nil {
+		f.oom_scratch = oom_scratch if oom_scratch != nil else sb
+		f.stack_buf = sb
+		f.out = {buf = sb, size = len(stack_buf), allocator = allocator}
+		f.on_stack = true
+	} else {
+		f.on_stack = false
+		out_start(&f.out, allocator, sink, hint) or_return
+		f.oom_scratch = oom_scratch if oom_scratch != nil else sb
+		f.stack_buf = sb
+	}
 	scratch = context.allocator if context.allocator.procedure != nil else allocator
 	return scratch, nil
-}
-
-// Finalizes a direct marshal pass on `f`: drops `f.out` and returns `err` on failure, else calls `out_finish`.
-@(require_results)
-fast_end :: #force_inline proc(f: ^Fast_Out, err: Error) -> ([]u8, Error) {
-	f.oom_scratch = nil
-	if err != nil {
-		out_drop(&f.out)
-		return nil, err
-	}
-	return out_finish(&f.out)
 }
 
 // Maps direct-marshal outputs (`f.out.err`, `err`, `refusal`) into a single `Error`.
@@ -55,24 +62,9 @@ fast_marshal_err :: #force_inline proc "contextless" (f: ^Fast_Out, err: tape.Er
 	return nil
 }
 
-// Initializes `f` in stack-first buffer mode when `dst` is nil, or in streaming sink mode via `out_start`.
-@(require_results)
-fast_start_stack :: #force_inline proc(f: ^Fast_Out, stack_buf: [^]u8, stack_size: int, dst: io.Writer, allocator: runtime.Allocator) -> runtime.Allocator_Error {
-	if f.oom_scratch == nil {
-		f.oom_scratch = stack_buf
-	}
-	f.stack_buf = stack_buf
-	if dst.procedure != nil {
-		f.on_stack = false
-		return out_start(&f.out, allocator, dst, 0)
-	}
-	f.out = {buf = stack_buf, size = stack_size, allocator = allocator}
-	f.on_stack = true
-	return nil
-}
-
-// Releases any heap buffer owned by `f` without flushing (no-op when still on stack).
+// Releases any heap buffer owned by `f` without flushing (no-op on buffer when still on stack).
 fast_drop :: #force_inline proc(f: ^Fast_Out) {
+	f.oom_scratch = nil
 	if !f.on_stack {
 		out_drop(&f.out)
 	}
@@ -93,11 +85,16 @@ fast_put_byte :: #force_inline proc(f: ^Fast_Out, c: u8) #no_bounds_check {
 	put_byte(&f.out, c)
 }
 
-// Finishes `f`: in stack mode copies written bytes into an exact allocation from `f.out.allocator`;
-// in heap/sink mode delegates to `out_finish`.
+// Finalizes `f`: clears `f.oom_scratch`, drops storage and returns `err` when non-nil, else in stack mode
+// copies written bytes into an exact allocation from `f.out.allocator`, or delegates to `out_finish`.
 @(require_results)
-fast_finish :: #force_inline proc(f: ^Fast_Out) -> (text: []u8, err: Error) #no_bounds_check {
-	if intrinsics.expect(f.on_stack, true) {
+fast_finish :: #force_inline proc(f: ^Fast_Out, err: Error = nil) -> (text: []u8, out_err: Error) #no_bounds_check {
+	f.oom_scratch = nil
+	if intrinsics.expect(err != nil, false) {
+		fast_drop(f)
+		return nil, err
+	}
+	if f.on_stack {
 		if intrinsics.expect(f.out.err != nil, false) {
 			return nil, f.out.err
 		}
@@ -334,4 +331,33 @@ fast_noop_close :: #force_inline proc(f: ^Fast_Out, buf, p, limit: [^]u8, is_obj
 fast_noop_sep :: #force_inline proc(f: ^Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 	_, _, _ = f, aux, depth
 	return buf, p, limit, false
+}
+
+// Writable bytes guaranteed ahead of `p` on register-hoisted `(buf, p, limit)` text writers (`toml`, `hcl`, `ini`, `dotenv`).
+FAST_WRITE_SLOP :: 512
+#assert(FAST_WRITE_SLOP <= ROOM_MAX)
+
+fast_buf_reload :: #force_inline proc "contextless" (out: ^Out, oom: [^]u8) -> (buf, p, limit: [^]u8) #no_bounds_check {
+	if intrinsics.expect(out.err != nil || out.buf == nil, false) {
+		return oom, oom, oom
+	}
+	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - FAST_WRITE_SLOP, 0):]
+}
+
+fast_buf_grow :: #force_no_inline proc(out: ^Out, oom, buf, p: [^]u8, need: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	if intrinsics.expect(out.err != nil, false) {
+		return oom, oom, oom
+	}
+	out.cursor = int(intrinsics.ptr_sub(p, buf))
+	q := room(out, need)
+	if intrinsics.expect(q == nil, false) {
+		return oom, oom, oom
+	}
+	return out.buf, q, out.buf[max(out.size - FAST_WRITE_SLOP, 0):]
+}
+
+fast_buf_sync :: #force_inline proc "contextless" (out: ^Out, buf, p: [^]u8) {
+	if out.err == nil {
+		out.cursor = int(intrinsics.ptr_sub(p, buf))
+	}
 }

@@ -472,7 +472,12 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		jhooks: jq.Hooks
 		serve_jq_hooks_init(&ehost, &jhooks, nil)
 		jrun: jq.Run
-		jq.run_init(&jrun, entry.jq_prog.prog, &h, nil, &jhooks, steps = int(min(eff_budget.steps, u64(max(int)))), cancel = cancel_ptr, keep_origins = true)
+		jq.run_init(&jrun, entry.jq_prog.prog, &h, nil, jq.Run_Options{
+			hooks        = &jhooks,
+			steps        = int(min(eff_budget.steps, u64(max(int)))),
+			cancel       = cancel_ptr,
+			keep_origins = true,
+		})
 		defer jq.run_destroy(&jrun)
 
 		eouts_vals := make([dynamic]query.Value, 0, 2, balloc)

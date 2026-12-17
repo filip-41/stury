@@ -11,6 +11,7 @@ import "core:time"
 import "stury:lib/ops/typed"
 import "stury:lib/ops/write"
 import "stury:testkit"
+import "stury:lib/core/tape"
 import "stury:formats/toml"
 
 // Typed writes: a value written as TOML reads back as the same value and matches `toml.write` byte-for-byte.
@@ -183,7 +184,7 @@ direct_marshal_matches_write_parity_sort_keys_and_sinks :: proc(t: ^testing.T) {
 
 		parsed, berr := toml.build(out_plan, .Toml_1_0, {}, heap)
 		testing.expectf(t, berr == nil, "build sort=%v: %v", sort_k, berr)
-		defer toml.destroy(&parsed)
+		defer tape.destroy(&parsed)
 		rewritten, _, werr := toml.write(&parsed, .Toml_1_0, {sort_keys = sort_k}, heap)
 		testing.expectf(t, werr == nil, "write sort=%v: %v", sort_k, werr)
 		defer delete(rewritten, heap)
@@ -253,7 +254,7 @@ direct_marshal_matches_write_parity_sort_keys_and_sinks :: proc(t: ^testing.T) {
 
 		// Parity with `toml.build` + `toml.write`.
 		pdoc, pberr := toml.build(dout, .Toml_1_0, {}, heap)
-		defer toml.destroy(&pdoc)
+		defer tape.destroy(&pdoc)
 		testing.expect_value(t, pberr, nil)
 		wout, _, werr := toml.write(&pdoc, .Toml_1_0, {}, heap)
 		defer delete(wout, heap)

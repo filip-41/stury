@@ -48,10 +48,10 @@ builds_close_each_container_past_its_line_end :: proc(t: ^testing.T) {
 		for spec in dsv.Spec {
 			for no_header in ([]bool{false, true}) {
 				opts := tape.Options {
-					format = dsv.Dsv_Options{no_header = no_header},
+					format = tape.Dsv_Options{no_header = no_header},
 				}
 				doc, err := dsv.build(src, spec, opts)
-				defer dsv.destroy(&doc)
+				defer tape.destroy(&doc)
 				if err != nil {
 					continue
 				}
@@ -60,10 +60,10 @@ builds_close_each_container_past_its_line_end :: proc(t: ^testing.T) {
 				if !no_header && len(rows) > 0 {
 					rows = rows[1:]
 				}
-				got, ok := doc.format.close_end(&doc, dsv.ROOT)
+				got, ok := doc.format.close_end(&doc, tape.ROOT)
 				testing.expectf(t, ok && got == u64(len(src)) && doc.root_close == u64(len(src)), "%q %v: root closes at %d", text, spec, got)
 				for start, i in rows {
-					node, _ := dsv.element({doc = &doc}, dsv.ROOT, i)
+					node, _ := tape.element({doc = &doc}, tape.ROOT, i)
 					end, closed := doc.format.close_end(&doc, node)
 					want := past_record(src, start, spec == .Csv)
 					testing.expectf(t, closed && end == u64(want), "%q %v no_header %v: row %d closes at %d, want %d", text, spec, no_header, i, end, want)
@@ -79,8 +79,8 @@ builds_close_each_container_past_its_line_end :: proc(t: ^testing.T) {
 @(test)
 scans_close_a_record_where_the_walk_ended :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	demand, _ := dsv.demand_of({{tape.Index(0), tape.Name("a")}})
-	defer dsv.destroy(&demand)
+	demand, _ := tape.demand_of({{tape.Index(0), tape.Name("a")}})
+	defer tape.destroy(&demand)
 	for c in ([]struct {
 			text: string,
 			read: tape.Read_Options,
@@ -92,9 +92,9 @@ scans_close_a_record_where_the_walk_ended :: proc(t: ^testing.T) {
 		}) {
 		src := transmute([]u8)c.text
 		doc, err := dsv.scan(src, &demand, .Csv, c.read, c.opts)
-		defer dsv.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil, "%q: %v", c.text, err)
-		row, _ := dsv.element({doc = &doc}, dsv.ROOT, 0)
+		row, _ := tape.element({doc = &doc}, tape.ROOT, 0)
 		end, ok := doc.format.close_end(&doc, row)
 		testing.expectf(t, ok && end == c.end, "%q: the record closes at %d, want %d", c.text, end, c.end)
 	}

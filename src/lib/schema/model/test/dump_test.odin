@@ -109,23 +109,23 @@ dump_options_and_stream_round_trip :: proc(t: ^testing.T) {
 	testing.expect_value(t, e3, nil)
 	testing.expect_value(t, d_def, `{"id":7,"title":"hi"}`)
 
-	// `dump` spells the document through the format's writer, and `dump_stream` writes the same bytes.
-	bytes, e4 := model.dump(&m, &n, core_write_mock, {exclude_none = true})
+	// `dump_out` spells the document through the format's writer, and `dump_to_out` writes the same bytes.
+	bytes, e4 := model.dump_out(&m, &n, 0, core_write_mock_out, {exclude_none = true})
 	defer delete(bytes)
 	testing.expect_value(t, e4, nil)
 	testing.expect_value(t, string(bytes), d_none)
 
 	b2 := strings.builder_make()
 	defer strings.builder_destroy(&b2)
-	serr2 := model.dump_stream(strings.to_writer(&b2), &m, &n, core_write_mock_to, {exclude_none = true})
+	serr2 := model.dump_to_out(strings.to_writer(&b2), &m, &n, 0, core_write_mock_out, {exclude_none = true})
 	testing.expect_value(t, serr2, nil)
 	testing.expect_value(t, strings.to_string(b2), d_none)
 
-	// `dump` with `check = true` refuses an invalid value as `.Check_Failed` and writes nothing.
+	// `dump_out` with `check = true` refuses an invalid value as `.Check_Failed` and writes nothing.
 	bad := Note{title = "a"}
 	sink: model.Sink
 	defer model.destroy(&sink)
-	d_bad, bad_err := model.dump(&m, &bad, core_write_mock, {check = true}, sink = &sink)
+	d_bad, bad_err := model.dump_out(&m, &bad, 0, core_write_mock_out, {check = true}, sink = &sink)
 	testing.expect(t, d_bad == nil)
 	me, ok := bad_err.(model.Model_Error)
 	testing.expect(t, ok && me.kind == .Check_Failed && me.want.text == "too_short")
@@ -297,7 +297,7 @@ Named :: struct {
 @(test)
 dump_check_keeps_the_kind_of_a_failure_that_is_not_a_refused_value :: proc(t: ^testing.T) {
 	util.deadline(t)
-	m, cerr := model.compile_with_opts(nil, Named, {defer_validators = true})
+	m, cerr := model.compile(nil, Named, {defer_validators = true})
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 

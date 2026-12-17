@@ -9,20 +9,13 @@ import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
-// The next record with its error, as a find with no path gives every record, the form the tests follow the records
-// through. A validate keeps only the records that do not read, which the records laws hold to a find's.
+// The next record with its error, as `records_next` gives every record, the form the tests follow the records
+// through. A validate keeps only the records that do not read, which the records laws hold to `records_next`'s.
 @(private = "file")
 one_record :: proc(r: ^json.Records) -> (rec: tape.Record, more: bool) {
-	rec, _, more = one_find(r, nil)
-	return
-}
-
-@(private = "file")
-one_find :: proc(r: ^json.Records, path: []tape.Step, read := tape.Read_Options{}) -> (rec: tape.Record, answer: tape.Span_Answer, more: bool) {
 	out: [1]tape.Record
-	answers: [1]tape.Span_Answer
-	n := json.records_find(r, path, out[:], answers[:], read)
-	return out[0], answers[0], n == 1
+	n := json.records_next(r, out[:])
+	return out[0], n == 1
 }
 
 @(private = "file")
@@ -125,7 +118,7 @@ record_lines :: proc() -> string {
 }
 
 @(private = "file")
-expect_line_find_scan_parity :: proc(
+expect_line_scan_parity :: proc(
 	t: ^testing.T, src: []u8, spans: [][2]u64, path: []tape.Step, demand: ^tape.Demand,
 	spec := json.Spec.Json, loc := #caller_location,
 ) {
@@ -133,30 +126,14 @@ expect_line_find_scan_parity :: proc(
 		r := json.records_open(src, .Lines, spec)
 		defer tape.destroy_records(&r)
 		for span, i in spans {
-			rec, answer, ok := one_find(&r, path, {stop_early = stop})
+			rec, doc, ok := one_scan(&r, demand, {stop_early = stop})
 			line := src[span[0]:span[1]]
-			alone, err := json.find(line, path, spec, {stop_early = stop})
-			if err == nil {
-				alone.lo, alone.hi = alone.lo + span[0], alone.hi + span[0]
-			} else {
-				alone = {outcome = .Missing}
-			}
-			if alone.outcome == .Missing {
-				alone.lo, alone.hi = 0, 0
-			}
-			testing.expectf(t, ok && rec == {span[0], span[1], moved(err, span[0]), {}} && answer == alone, "%v %v find stop %v line %d %q: %v %v, want %v %v", spec, path, stop, i, line, rec, answer, err, alone, loc = loc)
+			alone, err := json.scan(line, demand, spec, {stop_early = stop})
+			got, want := fmt.tprint(testkit.render_answers(&doc), testkit.render_doc(&doc)), fmt.tprint(testkit.render_answers(&alone), testkit.render_doc(&alone))
+			testing.expectf(t, ok && rec == {span[0], span[1], moved(err, span[0]), {}} && got == want, "%v %v scan stop %v line %d %q: %v %s, want %v %s", spec, path, stop, i, line, rec, got, err, want, loc = loc)
+			tape.destroy(&doc)
+			tape.destroy(&alone)
 		}
-	}
-	r := json.records_open(src, .Lines, spec)
-	defer tape.destroy_records(&r)
-	for span, i in spans {
-		rec, doc, ok := one_scan(&r, demand)
-		line := src[span[0]:span[1]]
-		alone, err := json.scan(line, demand, spec)
-		got, want := fmt.tprint(testkit.render_answers(&doc), testkit.render_doc(&doc)), fmt.tprint(testkit.render_answers(&alone), testkit.render_doc(&alone))
-		testing.expectf(t, ok && rec == {span[0], span[1], moved(err, span[0]), {}} && got == want, "%v %v scan line %d %q: %v %s, want %v %s", spec, path, i, line, rec, got, err, want, loc = loc)
-		tape.destroy(&doc)
-		tape.destroy(&alone)
 	}
 }
 
@@ -182,7 +159,7 @@ records_read_each_line_as_alone :: proc(t: ^testing.T) {
 		}
 		_, more := one_record(&r)
 		testing.expectf(t, !more && r.err == nil && r.index == u64(len(spans)), "%v validate end: %v %v", spec, r.err, r.index)
-		expect_line_find_scan_parity(t, raw, spans, path, &demand, spec)
+		expect_line_scan_parity(t, raw, spans, path, &demand, spec)
 	}
 }
 
@@ -218,7 +195,7 @@ records_read_the_root_arrays_elements :: proc(t: ^testing.T) {
 	for c in cases {
 		src := transmute([]u8)c.src
 		// A root of another kind holds no elements.
-		want_end := json.Error(json.Bad_Option{"framing"}) if c.src == `{"status":1}` || c.src == `5` else json.validate(src, c.spec)
+		want_end := tape.Error(tape.Bad_Option{"framing"}) if c.src == `{"status":1}` || c.src == `5` else json.validate(src, c.spec)
 		r := json.records_open(src, .Elements, c.spec)
 		defer tape.destroy_records(&r)
 		for e, i in c.elements {
@@ -228,19 +205,6 @@ records_read_the_root_arrays_elements :: proc(t: ^testing.T) {
 		}
 		_, more := one_record(&r)
 		testing.expectf(t, !more && r.err == want_end, "%q validate end: %v, want %v", c.src, r.err, want_end)
-		tape.destroy_records(&r)
-		r = json.records_open(src, .Elements, c.spec)
-		for e, i in c.elements {
-			lo := u64(strings.index(c.src, e))
-			rec, answer, ok := one_find(&r, path, {stop_early = true})
-			alone, _ := json.find(transmute([]u8)e, path, c.spec)
-			if alone.outcome != .Missing {
-				alone.lo, alone.hi = alone.lo + lo, alone.hi + lo
-			}
-			testing.expectf(t, ok && rec.err == nil && answer == alone, "%q find %d: %v %v, want %v", c.src, i, rec, answer, alone)
-		}
-		_, _, more = one_find(&r, path)
-		testing.expectf(t, !more && r.err == want_end, "%q find end: %v, want %v", c.src, r.err, want_end)
 		tape.destroy_records(&r)
 		r = json.records_open(src, .Elements, c.spec)
 		for e, i in c.elements {
@@ -299,7 +263,10 @@ records_refuse_options_they_cannot_take :: proc(t: ^testing.T) {
 	}
 	r := json.records_open(src, opts = {dups = .Refuse})
 	defer tape.destroy_records(&r)
-	_, _, more := one_find(&r, {tape.Name("a")})
+	dem, _ := tape.demand_of({{tape.Name("a")}})
+	defer tape.destroy_demand(&dem)
+	_, doc, more := one_scan(&r, &dem)
+	tape.destroy(&doc)
 	testing.expectf(t, !more && r.err == tape.Error(tape.Bad_Option{"dups"}) && r.index == 0, "refuse: %v", r.err)
 	// Invalid format option (`Dsv_Options` on JSON) + long path (> 7 steps) reports `Bad_Option{"format"}` before frame init.
 	long_path := [?]tape.Step{
@@ -356,7 +323,7 @@ records_read_the_root_objects_members :: proc(t: ^testing.T) {
 	for c in cases {
 		src := transmute([]u8)c.src
 		// A root of another kind holds no members.
-		want_end := json.Error(json.Bad_Option{"framing"}) if c.src == `[1,2]` || c.src == `5` else json.validate(src, c.spec)
+		want_end := tape.Error(tape.Bad_Option{"framing"}) if c.src == `[1,2]` || c.src == `5` else json.validate(src, c.spec)
 		at := 0
 		spans := make([][2]u64, len(c.members), context.temp_allocator)
 		for m, i in c.members {
@@ -379,19 +346,6 @@ records_read_the_root_objects_members :: proc(t: ^testing.T) {
 		}
 		_, more := one_record(&r)
 		testing.expectf(t, !more && r.err == want_end, "%q validate end: %v, want %v", c.src, r.err, want_end)
-		tape.destroy_records(&r)
-		r = json.records_open(src, .Members, c.spec)
-		for m, i in c.members {
-			rec, answer, ok := one_find(&r, path, {stop_early = true})
-			alone, _ := json.find(transmute([]u8)m.value, path, c.spec)
-			if alone.outcome != .Missing {
-				alone.lo, alone.hi = alone.lo + spans[i][0], alone.hi + spans[i][0]
-			}
-			testing.expectf(t, ok && answer == alone, "%q find %d: %v, want %v", c.src, i, answer, alone)
-			check(t, "find", c, rec, i, spans, m)
-		}
-		_, _, more = one_find(&r, path)
-		testing.expectf(t, !more && r.err == want_end, "%q find end: %v, want %v", c.src, r.err, want_end)
 		tape.destroy_records(&r)
 		r = json.records_open(src, .Members, c.spec)
 		for m, i in c.members {
@@ -428,19 +382,16 @@ records_read_alike_in_any_batch_size :: proc(t: ^testing.T) {
 	for c in cases {
 		src := transmute([]u8)c.src
 		want_recs := make([dynamic]tape.Record, context.temp_allocator)
-		want_answers := make([dynamic]tape.Span_Answer, context.temp_allocator)
 		want_docs := make([dynamic]string, context.temp_allocator)
 		for size in ([]int{1, 2, 3, 7, 100}) {
 			recs := make([dynamic]tape.Record, context.temp_allocator)
-			answers := make([dynamic]tape.Span_Answer, context.temp_allocator)
 			docs := make([dynamic]string, context.temp_allocator)
 			out := make([]tape.Record, size, context.temp_allocator)
-			found := make([]tape.Span_Answer, size, context.temp_allocator)
 			scanned := make([]tape.Document, size, context.temp_allocator)
 			r := json.records_open(src, c.framing)
 			defer tape.destroy_records(&r)
 			for {
-				n := json.records_find(&r, nil, out, found)
+				n := json.records_next(&r, out)
 				append(&recs, ..out[:n])
 				if n < size {
 					break
@@ -469,16 +420,6 @@ records_read_alike_in_any_batch_size :: proc(t: ^testing.T) {
 			tape.destroy_records(&r)
 			r = json.records_open(src, c.framing)
 			for {
-				n := json.records_find(&r, path, out, found, {stop_early = true})
-				append(&answers, ..found[:n])
-				if n < size {
-					break
-				}
-			}
-			testing.expectf(t, r.err == end, "%q size %d find end: %v, want %v", c.src, size, r.err, end)
-			tape.destroy_records(&r)
-			r = json.records_open(src, c.framing)
-			for {
 				n := json.records_scan(&r, &demand, out, scanned)
 				for &doc in scanned[:n] {
 					append(&docs, fmt.tprint(testkit.render_answers(&doc), testkit.render_doc(&doc)))
@@ -490,20 +431,20 @@ records_read_alike_in_any_batch_size :: proc(t: ^testing.T) {
 			}
 			testing.expectf(t, r.err == end, "%q size %d scan end: %v, want %v", c.src, size, r.err, end)
 			if size == 1 {
-				want_recs, want_answers, want_docs = recs, answers, docs
+				want_recs, want_docs = recs, docs
 				continue
 			}
 			testing.expectf(t, len(recs) == len(want_recs) && len(want_recs) > 0, "%q size %d: %d records, want %d", c.src, size, len(recs), len(want_recs))
 			for rec, i in recs {
 				if i < len(want_recs) {
-					testing.expectf(t, rec == want_recs[i] && answers[i] == want_answers[i] && docs[i] == want_docs[i], "%q size %d record %d: %v %v %s, want %v %v %s", c.src, size, i, rec, answers[i], docs[i], want_recs[i], want_answers[i], want_docs[i])
+					testing.expectf(t, rec == want_recs[i] && docs[i] == want_docs[i], "%q size %d record %d: %v %s, want %v %s", c.src, size, i, rec, docs[i], want_recs[i], want_docs[i])
 				}
 			}
 		}
 	}
 }
 
-// A finder and a scanner kept from record to record read each record as a read of it alone does, after records that
+// A scanner kept from record to record reads each record as a read of it alone does, after records that
 // left rings grown, answers made, and paths settled or not.
 @(test)
 records_reset_their_readers_between_records :: proc(t: ^testing.T) {
@@ -547,7 +488,7 @@ records_reset_their_readers_between_records :: proc(t: ^testing.T) {
 	for path in paths {
 		demand, _ := tape.demand_of({path, {tape.Name("c")}})
 		defer tape.destroy_demand(&demand)
-		expect_line_find_scan_parity(t, src, spans, path, &demand)
+		expect_line_scan_parity(t, src, spans, path, &demand)
 	}
 }
 
@@ -577,6 +518,8 @@ records_go_on_after_a_record_the_budget_refuses :: proc(t: ^testing.T) {
 	ring_path := []tape.Step{tape.Name("a"), tape.Index(-65)}
 	demand, _ := tape.demand_of({scan_path})
 	defer tape.destroy_demand(&demand)
+	ring_demand, _ := tape.demand_of({ring_path})
+	defer tape.destroy_demand(&ring_demand)
 	limits := []json.Options{{budget = {nodes = 10}}, {budget = {memory = 1200}}}
 	for c in cases {
 		src := transmute([]u8)c.src
@@ -588,38 +531,25 @@ records_go_on_after_a_record_the_budget_refuses :: proc(t: ^testing.T) {
 				append(&spans, [2]u64{u64(lo), u64(lo + len(v))})
 				at = lo + len(v)
 			}
-			refused := 0
-			r := json.records_open(src, c.framing, .Json, opts)
-			defer tape.destroy_records(&r)
-			for span, i in spans {
-				rec, doc, ok := one_scan(&r, &demand)
-				alone, err := json.scan(src[span[0]:span[1]], &demand, .Json, {}, opts)
-				if err != nil {
-					refused += 1
-					_, p, _ := tape.answer({doc = &doc}, 0, 0)
-					testing.expectf(t, p == .Missing, "%v %v scan %d: a refused record answers %v", c.framing, opts.budget, i, p)
+			for dem in ([2]^tape.Demand{&demand, &ring_demand}) {
+				refused := 0
+				r := json.records_open(src, c.framing, .Json, opts)
+				defer tape.destroy_records(&r)
+				for span, i in spans {
+					rec, doc, ok := one_scan(&r, dem)
+					alone, err := json.scan(src[span[0]:span[1]], dem, .Json, {}, opts)
+					if err != nil {
+						refused += 1
+						_, p, _ := tape.answer({doc = &doc}, 0, 0)
+						testing.expectf(t, p == .Missing, "%v %v scan %d: a refused record answers %v", c.framing, opts.budget, i, p)
+					}
+					testing.expectf(t, ok && rec.lo == span[0] && rec.hi == span[1] && rec.err == moved(err, span[0]), "%v %v scan %d: %v %v, want %v", c.framing, opts.budget, i, rec, ok, err)
+					tape.destroy(&doc)
+					tape.destroy(&alone)
 				}
-				testing.expectf(t, ok && rec.lo == span[0] && rec.hi == span[1] && rec.err == moved(err, span[0]), "%v %v scan %d: %v %v, want %v", c.framing, opts.budget, i, rec, ok, err)
-				tape.destroy(&doc)
-				tape.destroy(&alone)
+				_, _, more := one_scan(&r, dem)
+				testing.expectf(t, !more && r.err == nil && refused > 0, "%v %v scan end: %v, %d refused", c.framing, opts.budget, r.err, refused)
 			}
-			_, _, more := one_scan(&r, &demand)
-			testing.expectf(t, !more && r.err == nil && refused > 0, "%v %v scan end: %v, %d refused", c.framing, opts.budget, r.err, refused)
-			refused = 0
-			tape.destroy_records(&r)
-			r = json.records_open(src, c.framing, .Json, opts)
-			for span, i in spans {
-				rec, answer, ok := one_find(&r, ring_path)
-				alone, err := json.find(src[span[0]:span[1]], ring_path, .Json, {}, opts)
-				if err != nil {
-					refused += 1
-				} else if alone.outcome != .Missing {
-					alone.lo, alone.hi = alone.lo + span[0], alone.hi + span[0]
-				}
-				testing.expectf(t, ok && rec.lo == span[0] && rec.hi == span[1] && rec.err == moved(err, span[0]) && (err != nil || answer == alone), "%v %v find %d: %v %v, want %v", c.framing, opts.budget, i, rec, ok, err)
-			}
-			_, _, more = one_find(&r, ring_path)
-			testing.expectf(t, !more && r.err == nil, "%v %v find end: %v", c.framing, opts.budget, r.err)
 		}
 	}
 }
@@ -645,7 +575,6 @@ records_read_alike_through_the_format_handle :: proc(t: ^testing.T) {
 		src := transmute([]u8)c.src
 		reads := json.reads(c.spec)
 		out, want: [64]tape.Record
-		found, want_found: [64]tape.Span_Answer
 		docs, want_docs: [64]tape.Document
 		for op in 0 ..< 3 {
 			r := json.records_open(src, c.framing, c.spec)
@@ -657,13 +586,13 @@ records_read_alike_through_the_format_handle :: proc(t: ^testing.T) {
 			case 0:
 				n, m = json.records_validate(&r, want[:]), tape.records_validate(made, out[:])
 			case 1:
-				n, m = json.records_find(&r, path, want[:], want_found[:]), tape.records_find(made, path, out[:], found[:])
+				n, m = json.records_next(&r, want[:]), tape.records_next(made, out[:])
 			case 2:
 				n, m = json.records_scan(&r, &demand, want[:], want_docs[:]), tape.records_scan(made, &demand, out[:], docs[:])
 			}
 			testing.expectf(t, n == m && (n > 0 || op == 0) && r.err == made.err && r.index == made.index, "%q op %d: %d records ending %v, want %d ending %v", c.src, op, m, made.err, n, r.err)
 			for i in 0 ..< min(n, m) {
-				testing.expectf(t, out[i] == want[i] && found[i] == want_found[i], "%q op %d record %d: %v %v, want %v %v", c.src, op, i, out[i], found[i], want[i], want_found[i])
+				testing.expectf(t, out[i] == want[i], "%q op %d record %d: %v, want %v", c.src, op, i, out[i], want[i])
 				if op == 2 {
 					testing.expectf(t, testkit.render_doc(&docs[i]) == testkit.render_doc(&want_docs[i]), "%q record %d: %s, want %s", c.src, i, testkit.render_doc(&docs[i]), testkit.render_doc(&want_docs[i]))
 					tape.destroy(&docs[i])
@@ -715,7 +644,7 @@ records_at_a_path_agree_with_the_build :: proc(t: ^testing.T) {
 	testing.expectf(t, read > 1000, "%d containers read", read)
 }
 
-// Records at a path take the members of a repeated key as `find` does: the first under `.First`, and the last under
+// Records at a path take the members of a repeated key as `scan` does: the first under `.First`, and the last under
 // `.Last`, but for one met once a record was given, which ends the records at its key. `.Group` takes every member in
 // document order, and `.All` is refused. A value of another kind than the framing takes is refused, null included, and
 // a path the text has no value for holds no records.
@@ -783,10 +712,14 @@ records_at_a_path_follow_the_policy_for_repeated_keys :: proc(t: ^testing.T) {
 			ok &&= i < len(c.want) && g == c.want[i]
 		}
 		testing.expectf(t, ok, "%s %v under %v: %v ending %v, want %v ending %v", c.src, c.path, c.dups, got[:], r.err, c.want, c.end)
-		// The records of a policy that takes one member are the elements of the container `find` answers.
+		// The records of a policy that takes one member are the elements of the container `scan` answers.
 		if c.end == nil && len(got) > 0 && c.dups != .Group {
-			answer, err := json.find(src, c.path, .Json, {}, opts)
-			testing.expectf(t, err == nil && answer.kind == .Array && answer.lo < u64(strings.index(c.src, got[0])) && c.src[answer.hi - 1] == ']', "%s %v under %v: find %v %v", c.src, c.path, c.dups, answer, err)
+			dem, _ := tape.demand_of({c.path})
+			defer tape.destroy_demand(&dem)
+			sdoc, err := json.scan(src, &dem, .Json, {}, opts)
+			defer tape.destroy(&sdoc)
+			ai, ap, _ := tape.answer({doc = &sdoc}, 0, 0)
+			testing.expectf(t, err == nil && ap == .Found && sdoc.nodes[ai].kind == .Array && sdoc.nodes[ai].lo < u64(strings.index(c.src, got[0])), "%s %v under %v: scan %v %v", c.src, c.path, c.dups, ap, err)
 		}
 	}
 }
@@ -867,19 +800,18 @@ records_seq_rfc7464_semantics :: proc(t: ^testing.T) {
 		r := json.records_open(transmute([]u8)src, .Seq, spec)
 		defer tape.destroy_records(&r)
 		out: [16]tape.Record
-		ans: [16]tape.Span_Answer
-		n := json.records_find(&r, path, out[:], ans[:], {stop_early = true})
+		n := json.records_next(&r, out[:])
 		testing.expectf(t, n == 6 && r.err == nil && r.index == 6, "%v seq count=%d err=%v idx=%d", spec, n, r.err, r.index)
-		testing.expectf(t, out[0].err == nil && ans[0].outcome == .Found, "%v rec0: %v %v", spec, out[0], ans[0])
-		testing.expectf(t, out[1].err == nil && ans[1].outcome == .Found, "%v rec1: %v %v", spec, out[1], ans[1])
+		testing.expectf(t, out[0].err == nil, "%v rec0: %v", spec, out[0])
+		testing.expectf(t, out[1].err == nil, "%v rec1: %v", spec, out[1])
 		testing.expectf(t, out[2].err == nil, "%v rec2 (123\\n): %v", spec, out[2])
 		// rec3 is `456` with no whitespace before 0x1E -> cut_number
 		f3, ok3 := out[3].err.(tape.Fault)
 		testing.expectf(t, ok3 && f3.kind == .Bad_Number && tape.fault_rule(f3).code == "cut_number", "%v rec3: %v", spec, out[3].err)
 		// rec4 is `{"a":bad}` -> fault
-		testing.expectf(t, out[4].err != nil && ans[4].outcome == .Missing, "%v rec4: %v %v", spec, out[4], ans[4])
+		testing.expectf(t, out[4].err != nil, "%v rec4: %v", spec, out[4])
 		// rec5 is `{"a":3}\n` -> valid after fault
-		testing.expectf(t, out[5].err == nil && ans[5].outcome == .Found, "%v rec5: %v %v", spec, out[5], ans[5])
+		testing.expectf(t, out[5].err == nil, "%v rec5: %v", spec, out[5])
 
 		// Validate returns only the 2 bad records (rec3 and rec4).
 		rv := json.records_open(transmute([]u8)src, .Seq, spec)
@@ -889,16 +821,22 @@ records_seq_rfc7464_semantics :: proc(t: ^testing.T) {
 		testing.expectf(t, nv == 2 && rv.index == 6 && rv.err == nil, "%v seq validate: nv=%d idx=%d err=%v", spec, nv, rv.index, rv.err)
 		testing.expectf(t, bad[0] == out[3] && bad[1] == out[4], "%v seq validate mismatch: %v vs %v", spec, bad[:nv], out[3:5])
 
-		// Scan agrees with find.
+		// Scan agrees with next.
 		rs := json.records_open(transmute([]u8)src, .Seq, spec)
 		defer tape.destroy_records(&rs)
 		sout: [16]tape.Record
 		docs: [16]tape.Document
 		ns := json.records_scan(&rs, &demand, sout[:], docs[:])
+		defer for &d in docs[:ns] { tape.destroy(&d) }
 		testing.expectf(t, ns == 6 && rs.err == nil, "%v seq scan: ns=%d err=%v", spec, ns, rs.err)
 		for i in 0 ..< ns {
 			testing.expectf(t, sout[i] == out[i], "%v seq scan rec %d: %v vs %v", spec, i, sout[i], out[i])
 		}
+		_, p0, _ := tape.answer({doc = &docs[0]}, 0, 0)
+		_, p1, _ := tape.answer({doc = &docs[1]}, 0, 0)
+		_, p4, _ := tape.answer({doc = &docs[4]}, 0, 0)
+		_, p5, _ := tape.answer({doc = &docs[5]}, 0, 0)
+		testing.expectf(t, p0 == .Found && p1 == .Found && p4 == .Missing && p5 == .Found, "%v seq scan answers: %v %v %v %v", spec, p0, p1, p4, p5)
 	}
 
 	// Unframed bytes before first 0x1E -> `unframed`, then framed record succeeds.
@@ -906,12 +844,11 @@ records_seq_rfc7464_semantics :: proc(t: ^testing.T) {
 	ru := json.records_open(transmute([]u8)unframed, .Seq, .Json)
 	defer tape.destroy_records(&ru)
 	uout: [4]tape.Record
-	uans: [4]tape.Span_Answer
-	nu := json.records_find(&ru, {tape.Name("x")}, uout[:], uans[:])
+	nu := json.records_next(&ru, uout[:])
 	testing.expectf(t, nu == 2 && ru.err == nil, "unframed: nu=%d err=%v", nu, ru.err)
 	fu, oku := uout[0].err.(tape.Fault)
 	testing.expectf(t, oku && fu.kind == .Bad_Char && tape.fault_rule(fu).code == "unframed" && fu.at == 1, "unframed err: %v", uout[0].err)
-	testing.expectf(t, uout[1].err == nil && uans[1].outcome == .Found, "after unframed: %v %v", uout[1], uans[1])
+	testing.expectf(t, uout[1].err == nil, "after unframed: %v", uout[1])
 
 	// Pieces agreement across chunk sizes for `.Seq`.
 	for step in ([]int{1, 3, 7, 19}) {
@@ -924,8 +861,7 @@ records_seq_rfc7464_semantics :: proc(t: ^testing.T) {
 		got := make([dynamic]tape.Record, context.temp_allocator)
 		for {
 			buf: [4]tape.Record
-			ans_buf: [4]tape.Span_Answer
-			k := json.records_find(&rp, path, buf[:], ans_buf[:])
+			k := json.records_next(&rp, buf[:])
 			for i in 0 ..< k {
 				append(&got, buf[i])
 			}
@@ -952,8 +888,7 @@ records_seq_prefix_recovery :: proc(t: ^testing.T) {
 	r := json.records_open(transmute([]u8)src, .Seq, .Json)
 	defer tape.destroy_records(&r)
 	out: [16]tape.Record
-	ans: [16]tape.Span_Answer
-	n := json.records_find(&r, nil, out[:], ans[:])
+	n := json.records_next(&r, out[:])
 	testing.expectf(t, n == 6 && r.err == nil && r.index == 6, "seq prefix: n=%d err=%v idx=%d", n, r.err, r.index)
 	testing.expectf(t, out[0].err == nil && string(src[out[0].lo:out[0].hi]) == `{"a":1}`, "seq prefix rec0: %v %q", out[0], src[out[0].lo:out[0].hi])
 	testing.expectf(t, out[1].err != nil && string(src[out[1].lo:out[1].hi]) == "not a record\n", "seq prefix rec1 (bad tail): %v %q", out[1], src[out[1].lo:out[1].hi])
@@ -974,16 +909,14 @@ records_seq_prefix_recovery :: proc(t: ^testing.T) {
 	rt := json.records_open(transmute([]u8)string("\x1etruefalse\n"), .Seq, .Json)
 	defer tape.destroy_records(&rt)
 	tout: [4]tape.Record
-	tans: [4]tape.Span_Answer
-	nt := json.records_find(&rt, nil, tout[:], tans[:])
+	nt := json.records_next(&rt, tout[:])
 	testing.expectf(t, nt == 1 && tout[0].err != nil, "seq truefalse: nt=%d %v", nt, tout[0])
 
 	srcn := "\x1e1 2\n"
 	rn := json.records_open(transmute([]u8)srcn, .Seq, .Json)
 	defer tape.destroy_records(&rn)
 	nout: [4]tape.Record
-	nans: [4]tape.Span_Answer
-	nn := json.records_find(&rn, nil, nout[:], nans[:])
+	nn := json.records_next(&rn, nout[:])
 	testing.expectf(t, nn == 2 && nout[0].err == nil && nout[1].err == nil, "seq numbers: nn=%d %v %v", nn, nout[0], nout[1])
 	testing.expectf(t, string(srcn[nout[0].lo:nout[0].hi]) == "1" && string(srcn[nout[1].lo:nout[1].hi]) == "2\n", "seq numbers slices: %q %q", srcn[nout[0].lo:nout[0].hi], srcn[nout[1].lo:nout[1].hi])
 }
@@ -996,11 +929,10 @@ records_concatenated_and_skip_quarantine :: proc(t: ^testing.T) {
 	r := json.records_open(transmute([]u8)src, .Concatenated, .Json)
 	defer tape.destroy_records(&r)
 	out: [16]tape.Record
-	ans: [16]tape.Span_Answer
-	n := json.records_find(&r, {tape.Name("a")}, out[:], ans[:])
+	n := json.records_next(&r, out[:])
 	testing.expectf(t, n == 8 && r.err == nil, "concat n=%d err=%v", n, r.err)
-	testing.expectf(t, string(src[out[0].lo:out[0].hi]) == `{"a":1}` && ans[0].outcome == .Found, "c0")
-	testing.expectf(t, string(src[out[1].lo:out[1].hi]) == `{"a":2}` && ans[1].outcome == .Found, "c1")
+	testing.expectf(t, string(src[out[0].lo:out[0].hi]) == `{"a":1}`, "c0")
+	testing.expectf(t, string(src[out[1].lo:out[1].hi]) == `{"a":2}`, "c1")
 	testing.expectf(t, string(src[out[4].lo:out[4].hi]) == `42`, "c4")
 	testing.expectf(t, string(src[out[7].lo:out[7].hi]) == `null`, "c7")
 
@@ -1009,8 +941,7 @@ records_concatenated_and_skip_quarantine :: proc(t: ^testing.T) {
 		rb := json.records_open(transmute([]u8)bad_src, .Concatenated, .Json)
 		defer tape.destroy_records(&rb)
 		bout: [4]tape.Record
-		bans: [4]tape.Span_Answer
-		nb := json.records_find(&rb, nil, bout[:], bans[:])
+		nb := json.records_next(&rb, bout[:])
 		f, is_f := rb.err.(tape.Fault)
 		testing.expectf(t, nb == 0 && is_f && tape.fault_rule(f).code == "trailing", "%q: nb=%d err=%v", bad_src, nb, rb.err)
 	}
@@ -1025,7 +956,7 @@ records_concatenated_and_skip_quarantine :: proc(t: ^testing.T) {
 	testing.expectf(t, nv == 1 && rs.err == nil && rs.index == 5, "concat skip_bad validate: nv=%d idx=%d err=%v", nv, rs.index, rs.err)
 	testing.expectf(t, string(dirty[vbad[0].lo:vbad[0].hi]) == "{bad}", "skipped text=%q", dirty[vbad[0].lo:vbad[0].hi])
 
-	// Quarantine sink on `.Lines`, `.Seq`, and `.Concatenated` yields ONLY valid records in `out`/`answers`.
+	// Quarantine sink on `.Lines`, `.Seq`, and `.Concatenated` yields ONLY valid records in `out`.
 	for tc in ([]struct{ text: string, framing: tape.Framing }{
 		{"{\"a\":1}\n{bad}\n{\"a\":2}\n", .Lines},
 		{"\x1e{\"a\":1}\n\x1e{bad}\n\x1e{\"a\":2}\n", .Seq},
@@ -1037,10 +968,9 @@ records_concatenated_and_skip_quarantine :: proc(t: ^testing.T) {
 		defer tape.destroy_records(&rq)
 		rq.quarantine = &q
 		qout: [8]tape.Record
-		qans: [8]tape.Span_Answer
-		nq := json.records_find(&rq, {tape.Name("a")}, qout[:], qans[:])
+		nq := json.records_next(&rq, qout[:])
 		testing.expectf(t, nq == 2 && len(q) == 1 && rq.err == nil, "%v quarantine: nq=%d bad=%d err=%v", tc.framing, nq, len(q), rq.err)
-		testing.expectf(t, qout[0].err == nil && qout[1].err == nil && qans[0].outcome == .Found && qans[1].outcome == .Found, "%v valid outputs", tc.framing)
+		testing.expectf(t, qout[0].err == nil && qout[1].err == nil, "%v valid outputs", tc.framing)
 		testing.expectf(t, strings.trim_space(string(q[0].text)) == "{bad}" && q[0].err != nil, "%v bad entry: %q %v", tc.framing, q[0].text, q[0].err)
 	}
 
@@ -1079,8 +1009,7 @@ records_max_bytes_limit :: proc(t: ^testing.T) {
 	defer tape.destroy_records(&r)
 	r.max_bytes = 12
 	out: [8]tape.Record
-	ans: [8]tape.Span_Answer
-	n := json.records_find(&r, {tape.Name("a")}, out[:], ans[:])
+	n := json.records_next(&r, out[:])
 	f, is_f := r.err.(tape.Fault)
 	testing.expectf(t, n == 1 && is_f && f.kind == .Too_Wide && tape.fault_rule(f).code == "too_long", "max_bytes whole: n=%d err=%v", n, r.err)
 
@@ -1092,13 +1021,13 @@ records_max_bytes_limit :: proc(t: ^testing.T) {
 	rp := json.records_open(bs[:16], .Lines, .Json, {pieces = &p})
 	defer tape.destroy_records(&rp)
 	rp.max_bytes = 24
-	k1 := json.records_find(&rp, {tape.Name("a")}, out[:], ans[:])
+	k1 := json.records_next(&rp, out[:])
 	testing.expectf(t, k1 == 1 && rp.err == nil && p.more, "stream rec1: k1=%d err=%v more=%v", k1, rp.err, p.more)
 	// Feed window holding 40 unread bytes (> 24) still with no newline.
 	p.from = p.keep
 	p.last = false
 	_ = tape.records_window(&rp, bs[p.from:p.from + 40])
-	k2 := json.records_find(&rp, {tape.Name("a")}, out[:], ans[:])
+	k2 := json.records_next(&rp, out[:])
 	f2, is_f2 := rp.err.(tape.Fault)
 	testing.expectf(t, k2 == 0 && is_f2 && f2.kind == .Too_Wide && tape.fault_rule(f2).code == "too_long" && !p.more, "stream too_long: k2=%d err=%v more=%v", k2, rp.err, p.more)
 }
@@ -1155,9 +1084,8 @@ records_dynamic_spec_and_path_lengths :: proc(t: ^testing.T) {
 			re := json.records_open(transmute([]u8)elem_src, .Elements, spec, opts, short_path[:])
 			defer tape.destroy_records(&re)
 			eout: [4]tape.Record
-			eans: [4]tape.Span_Answer
-			ne := json.records_find(&re, []tape.Step{tape.Name("k")}, eout[:], eans[:])
-			testing.expectf(t, ne == 2 && re.err == nil && eans[0].outcome == .Found && eans[1].outcome == .Found, "short path elements spec=%v: ne=%d err=%v", spec, ne, re.err)
+			ne := json.records_next(&re, eout[:])
+			testing.expectf(t, ne == 2 && re.err == nil, "short path elements spec=%v: ne=%d err=%v", spec, ne, re.err)
 
 			// `.Elements` with `len(path) >= 8` (hitting `build.frame_init`) via `records_scan`.
 			dem, derr := tape.demand_of({{}})
@@ -1168,15 +1096,22 @@ records_dynamic_spec_and_path_lengths :: proc(t: ^testing.T) {
 			sout: [4]tape.Record
 			sdocs: [4]tape.Document
 			ns := json.records_scan(&rl, &dem, sout[:], sdocs[:])
+			defer for &d in sdocs[:ns] { tape.destroy(&d) }
 			testing.expectf(t, ns == 2 && rl.err == nil, "long path elements scan spec=%v: ns=%d err=%v", spec, ns, rl.err)
 
-			// Root `.Elements` with `records_find` traversing a 9-step path inside each record.
+			// Root `.Elements` with `records_scan` traversing a 9-step path inside each record.
+			ldem, lderr := tape.demand_of({long_path[:]})
+			defer tape.destroy_demand(&ldem)
+			testing.expect_value(t, lderr, nil)
 			rlong := json.records_open(transmute([]u8)nested_elem, .Elements, spec, opts)
 			defer tape.destroy_records(&rlong)
 			lout: [4]tape.Record
-			lans: [4]tape.Span_Answer
-			nl := json.records_find(&rlong, long_path[:], lout[:], lans[:])
-			testing.expectf(t, nl == 2 && lans[0].outcome == .Found && lans[1].outcome == .Found, "long path find spec=%v nl=%d", spec, nl)
+			ldocs: [4]tape.Document
+			nl := json.records_scan(&rlong, &ldem, lout[:], ldocs[:])
+			defer for &d in ldocs[:nl] { tape.destroy(&d) }
+			_, lp0, _ := tape.answer({doc = &ldocs[0]}, 0, 0)
+			_, lp1, _ := tape.answer({doc = &ldocs[1]}, 0, 0)
+			testing.expectf(t, nl == 2 && lp0 == .Found && lp1 == .Found, "long path scan spec=%v nl=%d", spec, nl)
 		}
 	}
 }
@@ -1222,8 +1157,8 @@ parallel_records_worker_reuse_and_gaps :: proc(t: ^testing.T) {
 		testkit.records_parallel_scan_agree(t, json.reads(.Json), json.as(.Json), src, .Lines, dem, &pool.runner, 256, "lines")
 	}
 
-	// 3. `records_find` parity across multiple batches (per-worker `Records` reuse).
-	testkit.records_parallel_find_agree(t, json.reads(.Json), json.as(.Json), src, .Lines, p_id[:], &pool.runner, 256, "lines")
+	// 3. `records_next` parity across multiple batches (per-worker `Records` reuse).
+	testkit.records_parallel_next_agree(t, json.reads(.Json), json.as(.Json), src, .Lines, &pool.runner, 256, "lines")
 
 	// 4. First-chunk fatal error (`max_bytes`) wins even when multiple later chunks also exceed `max_bytes`.
 	testkit.records_parallel_validate_agree(t, json.reads(.Json), json.as(.Json), src, .Lines, &pool.runner, max_bytes = 120, batch_size = 16, label = "max_bytes")
@@ -1328,18 +1263,6 @@ records_seq_walk_stopped_and_parallel_prefix_recovery :: proc(t: ^testing.T) {
 	{
 		src := transmute([]u8)string("\x1e{\"a\":1,\"b\":2}{\"a\":3,\"b\":4}\x1e{\"a\":5,\"b\":6}\n")
 		for stop in ([?]bool{false, true}) {
-			r := json.records_open(src, .Seq, .Json)
-			defer tape.destroy_records(&r)
-			out: [8]tape.Record
-			ans: [8]tape.Span_Answer
-			n := json.records_find(&r, path[:], out[:], ans[:], {stop_early = stop})
-			testing.expectf(t, n == 3 && r.err == nil, "stop=%v find n=%d err=%v", stop, n, r.err)
-			if n == 3 {
-				testing.expect_value(t, string(src[ans[0].lo:ans[0].hi]), "1")
-				testing.expect_value(t, string(src[ans[1].lo:ans[1].hi]), "3")
-				testing.expect_value(t, string(src[ans[2].lo:ans[2].hi]), "5")
-			}
-
 			rs := json.records_open(src, .Seq, .Json)
 			defer tape.destroy_records(&rs)
 			sout: [8]tape.Record
@@ -1347,19 +1270,30 @@ records_seq_walk_stopped_and_parallel_prefix_recovery :: proc(t: ^testing.T) {
 			sn := json.records_scan(&rs, &demand, sout[:], docs[:], {stop_early = stop})
 			defer for i in 0 ..< sn { tape.destroy(&docs[i]) }
 			testing.expectf(t, sn == 3 && rs.err == nil, "stop=%v scan sn=%d err=%v", stop, sn, rs.err)
+			if sn == 3 {
+				for want_val, idx in ([3]string{"1", "3", "5"}) {
+					ai, ap, _ := tape.answer({doc = &docs[idx]}, 0, 0)
+					tok := docs[idx].nodes[ai]
+					testing.expectf(t, ap == .Found && string(tape.span_bytes(&docs[idx], tok.lo, tok.n)) == want_val, "stop=%v rec %d", stop, idx)
+				}
+			}
 		}
 
 		bad_tail := transmute([]u8)string("\x1e{\"a\":1,\"b\":2} garbage\x1e{\"a\":3}\n")
 		r := json.records_open(bad_tail, .Seq, .Json)
 		defer tape.destroy_records(&r)
 		out: [8]tape.Record
-		ans: [8]tape.Span_Answer
-		n := json.records_find(&r, path[:], out[:], ans[:], {stop_early = true})
+		docs: [8]tape.Document
+		n := json.records_scan(&r, &demand, out[:], docs[:], {stop_early = true})
+		defer for i in 0 ..< n { tape.destroy(&docs[i]) }
 		testing.expectf(t, n == 3 && r.err == nil, "bad tail stop_early: n=%d err=%v", n, r.err)
 		if n == 3 {
-			testing.expect(t, out[0].err == nil && ans[0].outcome == .Found && string(bad_tail[ans[0].lo:ans[0].hi]) == "1")
+			a0, p0, _ := tape.answer({doc = &docs[0]}, 0, 0)
+			a2, p2, _ := tape.answer({doc = &docs[2]}, 0, 0)
+			t0, t2 := docs[0].nodes[a0], docs[2].nodes[a2]
+			testing.expect(t, out[0].err == nil && p0 == .Found && string(tape.span_bytes(&docs[0], t0.lo, t0.n)) == "1")
 			testing.expect(t, out[1].err != nil)
-			testing.expect(t, out[2].err == nil && ans[2].outcome == .Found && string(bad_tail[ans[2].lo:ans[2].hi]) == "3")
+			testing.expect(t, out[2].err == nil && p2 == .Found && string(tape.span_bytes(&docs[2], t2.lo, t2.n)) == "3")
 		}
 	}
 
@@ -1384,9 +1318,9 @@ records_seq_walk_stopped_and_parallel_prefix_recovery :: proc(t: ^testing.T) {
 		testing.expect_value(t, host.pool_init(&pool, 4), nil)
 		defer host.pool_destroy(&pool)
 
+		got_next := testkit.records_parallel_next_agree(t, json.reads(.Json), json.as(.Json), src, .Seq, &pool.runner, total_want + 16, "seq")
+		testing.expect_value(t, got_next, total_want)
 		for stop in ([?]bool{false, true}) {
-			got_find := testkit.records_parallel_find_agree(t, json.reads(.Json), json.as(.Json), src, .Seq, path[:], &pool.runner, total_want + 16, "seq", read = {stop_early = stop})
-			testing.expect_value(t, got_find, total_want)
 			got_scan := testkit.records_parallel_scan_agree(t, json.reads(.Json), json.as(.Json), src, .Seq, &demand, &pool.runner, total_want + 16, "seq", read = {stop_early = stop})
 			testing.expect_value(t, got_scan, total_want)
 		}

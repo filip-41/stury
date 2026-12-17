@@ -518,27 +518,14 @@ Join_Probe_Case :: struct {
 
 @(private = "file")
 Join_Eval_Ctx :: struct {
-	h:     query.Heap,
-	idx:   query.Hash_Index,
-	ready: bool,
-	buf:   [dynamic]u8,
+	h:   query.Heap,
+	idx: query.Hash_Index,
+	buf: [dynamic]u8,
 }
 
 @(private = "file")
-join_eval_cb :: proc(ctx: rawptr, aux: ^engine.Aux_Set, doc: ^tape.Document, _: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+join_eval_cb :: proc(ctx: rawptr, doc: ^tape.Document, _: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 	jc := (^Join_Eval_Ctx)(ctx)
-	if !jc.ready {
-		b, ok := engine.aux_binding_for(aux, "svcs")
-		if !ok {
-			return .Failed
-		}
-		idx, st := engine.aux_binding_hash_index(b, &jc.h, "service")
-		if st != .Ok {
-			return .Failed
-		}
-		jc.idx = idx
-		jc.ready = true
-	}
 	row, rs := query.document_value(&jc.h, doc^, owned = false)
 	if rs != .Ok {
 		return .Failed
@@ -566,24 +553,44 @@ join_eval_cb :: proc(ctx: rawptr, aux: ^engine.Aux_Set, doc: ^tape.Document, _: 
 @(private = "file")
 bench_join :: proc(c: ^Join_Probe_Case) -> u64 {
 	sink := hash_sink_init()
+	aux_sources := [1]engine.Aux_Source{{name = "svcs", src = c.aux_src, spec = json.Spec.Json, framing = .Single}}
+	aux_set, lres := engine.load_aux_sources(&c.pl.contract, aux_sources[:])
+	if lres.err != .None {
+		probe_fail("engine probe: load_aux_sources failed: %v", lres.err)
+	}
+	defer engine.destroy_aux_set(&aux_set)
+
 	jc: Join_Eval_Ctx
 	query.heap_init(&jc.h, context.allocator)
 	jc.buf = make([dynamic]u8, 0, 128)
 	defer {
-		if jc.ready {
-			query.hash_index_destroy(&jc.idx)
-		}
 		delete(jc.buf)
 		query.heap_destroy(&jc.h)
 	}
-	aux_sources := [1]engine.Aux_Source{{name = "svcs", src = c.aux_src, spec = json.Spec.Json, framing = .Single, index_by_key = "service"}}
-	res, lres := engine.execute_with_sources(&c.pl.contract, c.main_src, json.Spec.Json, .Lines, aux_sources[:], {
-		exec     = {emit = {fn = hash_emit_fn, data = &sink}},
-		aux_eval = join_eval_cb,
-		aux_ctx  = &jc,
+	b, ok := engine.aux_binding_for(&aux_set, "svcs")
+	if !ok {
+		probe_fail("engine probe: missing svcs aux binding")
+	}
+	aux_val, avs := engine.aux_binding_to_value(b, &jc.h)
+	if avs != .Ok {
+		probe_fail("engine probe: aux_binding_to_value failed")
+	}
+	defer query.release(&jc.h, aux_val)
+	idx, ist := query.hash_index_build_field(&jc.h, aux_val, "service")
+	if ist != .Ok {
+		probe_fail("engine probe: hash_index_build_field failed")
+	}
+	defer query.hash_index_destroy(&idx)
+	jc.idx = idx
+
+	dec := engine.decide(&c.pl.contract, json.Spec.Json, .Lines, {input_bytes = len(c.main_src), serial_eval_ctx = true})
+	res := engine.execute(&c.pl.contract, &dec, c.main_src, {
+		emit     = {fn = hash_emit_fn, data = &sink},
+		eval     = join_eval_cb,
+		eval_ctx = &jc,
 	})
-	if lres.err != .None || res.err != .None {
-		probe_fail("engine probe: join failed: %v / %v", lres.err, res.err)
+	if res.err != .None {
+		probe_fail("engine probe: join failed: %v", res.err)
 	}
 	return sink.hash ~ (res.emitted * 17)
 }
@@ -703,17 +710,10 @@ bench_explain :: proc(c: ^Explain_Case) -> u64 {
 	for &pl, i in c.plans {
 		fr := engine.Framing.Lines if i < 2 else engine.Framing.Single
 		dec := engine.decide(&pl.contract, json.Spec.Json, fr, {runner = c.runner, input_bytes = 2 << 20})
-		txt := engine.explain(&pl.contract, &dec)
-		acc = acc * 31 ~ fnv1a(transmute([]u8)txt)
-		delete(txt)
-		pin_json := engine.explain_pin_json(&dec)
-		pin, ok := engine.parse_plan_pin_json(pin_json)
-		if !ok {
-			probe_fail("engine probe: parse_plan_pin_json failed")
-		}
-		acc = acc * 17 ~ u64(len(pin.route))
-		engine.destroy_plan_pin(&pin)
-		delete(pin_json)
+		sb := strings.builder_make_len_cap(0, 256)
+		engine.explain_to(&sb, &pl.contract, &dec)
+		acc = acc * 31 ~ fnv1a(transmute([]u8)strings.to_string(sb))
+		strings.builder_destroy(&sb)
 	}
 	return acc
 }

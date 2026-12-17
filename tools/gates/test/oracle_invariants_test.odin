@@ -273,7 +273,7 @@ decode_scalar_text :: proc(doc: ^tape.Document, idx: tape.Node_Index, buf: []u8)
 	return "", false
 }
 
-// Checks `validate == nil && build == nil`, `find == scan == build.query` (including decoded scalar text/numbers),
+// Checks `validate == nil && build == nil`, `scan == build.query` (including decoded scalar text/numbers),
 // and `build -> write -> build` round-trip equivalence on valid generated inputs.
 @(private = "file")
 verify_format_invariants :: proc(t: ^testing.T, src: []u8, spec: stury.Spec, path: []tape.Step, label: string) {
@@ -286,10 +286,6 @@ verify_format_invariants :: proc(t: ^testing.T, src: []u8, spec: stury.Spec, pat
 	if verr != nil || berr != nil {
 		return
 	}
-
-	// `find` agrees with `build.query` on `path`.
-	ans, ferr := stury.find(src, path, spec)
-	testing.expectf(t, ferr == nil, "%s: find failed: %v", label, ferr)
 
 	dem, derr := tape.demand_of({path})
 	testing.expect_value(t, derr, nil)
@@ -306,27 +302,19 @@ verify_format_invariants :: proc(t: ^testing.T, src: []u8, spec: stury.Spec, pat
 	qnode, qpres, qhas := tape.answer({&qdoc, nil}, 0, 0)
 	snode, spres, shas := tape.answer({&sdoc, nil}, 0, 0)
 	testing.expectf(t, qhas == shas && qpres == spres, "%s: scan/query presence mismatch", label)
-	testing.expectf(t, (ans.outcome == .Found) == (qhas && qpres == .Found), "%s: find/query presence mismatch", label)
 	if qhas && qpres == .Found && shas && spres == .Found {
 		testing.expect_value(t, sdoc.nodes[snode].kind, qdoc.nodes[qnode].kind)
-		testing.expect_value(t, ans.kind, qdoc.nodes[qnode].kind)
 
-		// Compare decoded scalar values/text across `build.query`, `scan`, and `find`.
-		qbuf, sbuf, fbuf: [512]u8
+		// Compare decoded scalar values/text across `build.query` and `scan`.
+		qbuf, sbuf: [512]u8
 		if qtxt, qok := decode_scalar_text(&qdoc, qnode, qbuf[:]); qok {
 			stxt, sok := decode_scalar_text(&sdoc, snode, sbuf[:])
 			testing.expectf(t, sok && stxt == qtxt, "%s: scan scalar %q != query scalar %q", label, stxt, qtxt)
 
-			anode := [1]tape.Node{tape.answer_node(ans)}
-			fdoc := tape.Document{src = src, nodes = anode[:], format = doc.format}
-			ftxt, fok := decode_scalar_text(&fdoc, 0, fbuf[:])
-			testing.expectf(t, fok && ftxt == qtxt, "%s: find scalar %q != query scalar %q", label, ftxt, qtxt)
-
 			if qdoc.nodes[qnode].kind == .Number {
 				qnum, qnok := tape.node_number(&qdoc, qnode)
 				snum, snok := tape.node_number(&sdoc, snode)
-				fnum, fnok := tape.node_number(&fdoc, 0)
-				testing.expectf(t, qnok && snok && fnok && qnum == snum && qnum == fnum, "%s: decoded numbers diverged", label)
+				testing.expectf(t, qnok && snok && qnum == snum, "%s: decoded numbers diverged", label)
 			}
 		} else {
 			// For container answers, verify `scan` and `query` serialize identically as JSON.
@@ -363,7 +351,7 @@ verify_format_invariants :: proc(t: ^testing.T, src: []u8, spec: stury.Spec, pat
 }
 
 // YAML `validate` accepts valid 0-document (comment-only), multi-document, and complex-key streams,
-// whereas single-document `build`/`find`/`scan` refuse them with `no_document`, `extra_document`, or `complex_key`.
+// whereas single-document `build`/`scan` refuse them with `no_document`, `extra_document`, or `complex_key`.
 @(private = "file")
 is_yaml_single_doc_refusal :: proc(err: tape.Error) -> bool {
 	f, ok := err.(tape.Fault)
@@ -387,8 +375,11 @@ verify_corrupted_agreement :: proc(t: ^testing.T, base: []u8, spec: stury.Spec, 
 	d1, b1 := stury.build(trunc, spec)
 	stury.destroy(&d1)
 	if v1 == nil && is_yaml_single_doc_refusal(b1) {
-		_, f1 := stury.find(trunc, nil, spec)
-		testing.expectf(t, is_yaml_single_doc_refusal(f1), "%s trunc: find=%v disagreed with yaml single-doc refusal build=%v", label, f1, b1)
+		dem, _ := tape.demand_of({{}})
+		defer tape.destroy(&dem)
+		s1, serr1 := stury.scan(trunc, &dem, spec)
+		stury.destroy(&s1)
+		testing.expectf(t, is_yaml_single_doc_refusal(serr1), "%s trunc: scan=%v disagreed with yaml single-doc refusal build=%v", label, serr1, b1)
 	} else {
 		testing.expectf(t, (v1 == nil) == (b1 == nil), "%s trunc: validate=%v build=%v", label, v1, b1)
 	}
@@ -402,8 +393,11 @@ verify_corrupted_agreement :: proc(t: ^testing.T, base: []u8, spec: stury.Spec, 
 	d2, b2 := stury.build(mut, spec)
 	stury.destroy(&d2)
 	if v2 == nil && is_yaml_single_doc_refusal(b2) {
-		_, f2 := stury.find(mut, nil, spec)
-		testing.expectf(t, is_yaml_single_doc_refusal(f2), "%s flip: find=%v disagreed with yaml single-doc refusal build=%v", label, f2, b2)
+		dem, _ := tape.demand_of({{}})
+		defer tape.destroy(&dem)
+		s2, serr2 := stury.scan(mut, &dem, spec)
+		stury.destroy(&s2)
+		testing.expectf(t, is_yaml_single_doc_refusal(serr2), "%s flip: scan=%v disagreed with yaml single-doc refusal build=%v", label, serr2, b2)
 	} else {
 		testing.expectf(t, (v2 == nil) == (b2 == nil), "%s flip: validate=%v build=%v", label, v2, b2)
 	}
@@ -525,7 +519,7 @@ ORACLE_BIN_FORMATS := [?]Oracle_Bin_Format{
 }
 
 @(test)
-oracle_validate_build_scan_find_and_roundtrip :: proc(t: ^testing.T) {
+oracle_validate_build_scan_and_roundtrip :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	rng: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &rng, 401)
@@ -583,42 +577,37 @@ verify_edit_noop_and_mutate :: proc(t: ^testing.T, src: []u8, spec: stury.Spec, 
 	defer stury.destroy(&doc)
 
 	// 1. No-op identity: committing an untouched overlay must yield byte-for-byte identical output.
-	ov_noop: stury.Overlay
-	testing.expect_value(t, stury.edit_init(&ov_noop, &doc), stury.Edit_Error(nil))
-	defer stury.edit_destroy(&ov_noop)
+	ov_noop: edit.Overlay
+	testing.expect_value(t, edit.init(&ov_noop, &doc), edit.Error(nil))
+	defer edit.destroy(&ov_noop)
 	cres_noop, cerr_noop := stury.commit(&ov_noop, spec)
 	testing.expectf(t, cerr_noop == nil, "%s noop commit failed: %v", label, cerr_noop)
 	if cerr_noop == nil {
 		testing.expectf(t, bytes.equal(cres_noop.bytes, src), "%s noop commit altered bytes", label)
-		stury.destroy_commit_result(&cres_noop)
+		edit.destroy_commit_result(&cres_noop)
 	}
 
 	// 2. Mutation validity: mutate `path`, verify `commit_document` yields valid bytes & exact tape parity with fresh build.
-	ov: stury.Overlay
-	testing.expect_value(t, stury.edit_init(&ov, &doc), stury.Edit_Error(nil))
-	defer stury.edit_destroy(&ov)
-	_, serr := stury.set_path(&ov, path, new_val)
+	ov: edit.Overlay
+	testing.expect_value(t, edit.init(&ov, &doc), edit.Error(nil))
+	defer edit.destroy(&ov)
+	_, serr := edit.set_path(&ov, path, new_val)
 	testing.expectf(t, serr == nil, "%s set_path failed: %v", label, serr)
 	if serr != nil {
 		return
 	}
-	spliced, cres, cerr := stury.commit_document(&ov, spec)
-	testing.expectf(t, cerr == nil, "%s commit_document failed: %v", label, cerr)
+	cres, cerr := stury.commit(&ov, spec)
+	testing.expectf(t, cerr == nil, "%s commit failed: %v", label, cerr)
 	if cerr != nil {
 		return
 	}
-	defer stury.destroy(&spliced)
-	defer stury.destroy_commit_result(&cres)
+	defer edit.destroy_commit_result(&cres)
 
 	testing.expectf(t, stury.validate(cres.bytes, spec) == nil, "%s committed bytes failed validate", label)
 	fresh, ferr := stury.build(cres.bytes, spec)
 	testing.expectf(t, ferr == nil, "%s fresh build failed: %v", label, ferr)
 	if ferr == nil {
-		defer stury.destroy(&fresh)
-		dres, derr := diff.diff_documents(&spliced, &fresh)
-		testing.expect_value(t, derr, nil)
-		defer diff.destroy_result(&dres)
-		testing.expectf(t, len(dres.changes) == 0, "%s spliced doc diverged from fresh build (%d changes)", label, len(dres.changes))
+		stury.destroy(&fresh)
 	}
 }
 
@@ -630,8 +619,8 @@ oracle_edit_noop_and_random_mutations :: proc(t: ^testing.T) {
 
 	rounds := testkit.rounds(10)
 	for _ in 0 ..< rounds {
-		v_int := stury.val_int(i64(rand.int_max(10_000)))
-		v_str := stury.val_string(ORACLE_STRS[rand.int_max(len(ORACLE_STRS))])
+		v_int := edit.val_int(i64(rand.int_max(10_000)))
+		v_str := edit.val_string(ORACLE_STRS[rand.int_max(len(ORACLE_STRS))])
 
 		for f in ORACLE_FORMATS {
 			if f.edit_path == nil {

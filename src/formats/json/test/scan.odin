@@ -178,10 +178,6 @@ scan_takes_any_paths_and_depth :: proc(t: ^testing.T) {
 	far := tape.Index(min(int))
 	expect_scan(t, {`[1,2]`, {{far}}, .Default, `0=Missing`, `~[]`, .Json})
 	expect_scan(t, {`[{"a":1}]`, {{far, tape.Name("a")}}, .Default, `0=Missing`, `~[]`, .Json})
-	for st in ([][]tape.Step{{far}, {far, tape.Name("a")}}) {
-		a, ferr := json.find(transmute([]u8)string(`[{"a":1},2]`), st)
-		testing.expectf(t, ferr == nil && a.outcome == .Missing, "%v: %v %v", st, a, ferr)
-	}
 	b2 := strings.builder_make(context.temp_allocator)
 	strings.write_byte(&b2, '[')
 	for i in 0 ..< 4 {
@@ -571,7 +567,7 @@ limited_demand :: proc(i: int) -> tape.Demand {
 	return d
 }
 
-// A limit stops what a scan and a find keep, not what they judge: past the part the limit settles every byte is judged
+// A limit stops what a scan keeps, not what it judges: past the part the limit settles every byte is judged
 // as `validate` judges it, and the scan keeps no more than a stopped one. Only `stop_early` ends the walk, with `.Stopped`.
 @(test)
 limited_reads_judge_the_text_past_the_limit :: proc(t: ^testing.T) {
@@ -593,12 +589,6 @@ limited_reads_judge_the_text_past_the_limit :: proc(t: ^testing.T) {
 			s, serr := json.scan(text, &d, read = stop, opts = first)
 			testing.expectf(t, !settles || serr == nil && .Stopped in s.flags, "%q scan %v stop: %v %v", src, path, serr, s.flags)
 			tape.destroy(&s)
-			if limited_limits[i] == 0 {
-				_, ferr := json.find(text, path, read = read, opts = first)
-				testing.expectf(t, ferr == want, "%q find %v: %v, validate %v", src, path, ferr, want)
-				a, aerr := json.find(text, path, read = stop, opts = first)
-				testing.expectf(t, !settles || aerr == nil && a.outcome == .Found, "%q find %v stop: %v %v", src, path, a, aerr)
-			}
 		}
 	}
 	for f in JSON_TEST_SUITE {
@@ -658,8 +648,6 @@ scan_limits_kept_elements_and_budgets :: proc(t: ^testing.T) {
 		r, err := json.scan(small, &d, opts = opts)
 		testing.expectf(t, err == nil, "scan %v: %v", steps, err)
 		tape.destroy(&r)
-		a, ferr := json.find(small, steps, opts = opts)
-		testing.expectf(t, ferr == nil, "find %v: %v %v", steps, a, ferr)
 	}
 
 	// 3. Empty demand stops at first token with `stop_early`, checks whole text without.
@@ -1011,7 +999,7 @@ scan_single_and_multi_names_leaf_frames_and_dups :: proc(t: ^testing.T) {
 	d_miss, err_miss := json.scan(transmute([]u8)string(`{"keep":7,"other":8}`), &dm_miss)
 	testing.expect_value(t, err_miss, nil)
 	defer tape.destroy(&d_miss)
-	at, p, _ := json.answer({doc = &d_miss}, 19, 0)
+	at, p, _ := tape.answer({doc = &d_miss}, 19, 0)
 	testing.expect_value(t, p, tape.Presence.Found)
 	testing.expect_value(t, d_miss.nodes[at].lo, u64(8))
 }
@@ -1051,9 +1039,9 @@ scan_lists_multi_path_scatter_and_heterogeneous_ndjson_records :: proc(t: ^testi
 	d_many, err_many := json.scan(transmute([]u8)string(`[{"k00":1,"k35":9},{"k35":2}]`), &dm_many)
 	testing.expect_value(t, err_many, nil)
 	defer tape.destroy(&d_many)
-	p0_at, p0_p, _ := json.answer({doc = &d_many}, 0, 0)
+	p0_at, p0_p, _ := tape.answer({doc = &d_many}, 0, 0)
 	testing.expect(t, p0_p == .Found && d_many.nodes[p0_at].kind == .Number)
-	_, p35_p0, _ := json.answer({doc = &d_many}, 35, 0)
-	_, p35_p1, _ := json.answer({doc = &d_many}, 35, 1)
+	_, p35_p0, _ := tape.answer({doc = &d_many}, 35, 0)
+	_, p35_p1, _ := tape.answer({doc = &d_many}, 35, 1)
 	testing.expect(t, p35_p0 == .Found && p35_p1 == .Found)
 }

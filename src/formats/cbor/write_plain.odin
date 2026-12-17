@@ -3,6 +3,7 @@ package cbor
 import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -309,7 +310,7 @@ preorder_put_text_cold :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Docu
 }
 
 @(private = "file", cold)
-preorder_put_wide_number :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, at: tape.Node_Index, num: Number, scratch: ^[dynamic]u8) -> write.Error {
+preorder_put_wide_number :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, at: tape.Node_Index, num: spell.Number, scratch: ^[dynamic]u8) -> write.Error {
 	buf: [write.NUMBER_ROOM]u8 = ---
 	text, spelled := tape.node_text(doc, at, buf[:])
 	if !spelled {

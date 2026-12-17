@@ -26,7 +26,7 @@ Harvested_Path :: struct {
 	len:   int,
 }
 
-// Harvests real paths (up to depth 3) from a built document for edit/scan/find fuzzers.
+// Harvests real paths (up to depth 3) from a built document for edit/scan fuzzers.
 harvest_paths :: proc(
 	doc: ^tape.Document,
 	out: ^[dynamic]Harvested_Path,

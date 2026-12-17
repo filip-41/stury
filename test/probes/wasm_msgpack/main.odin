@@ -85,14 +85,6 @@ run_all :: proc() -> i32 {
 	if rc := check_build(src[:], tol[:]); rc != 0 { return rc }
 	wu.reset()
 
-	fmt := msgpack.as(.Compact)
-	if rc := wu.check_find(msgpack.find, {
-		{src = src[:], path = {tape.Name("vals"), tape.Index(1)}, spec = .Compact, want = .Int, want_int = 2, fmt = fmt, code = 30},
-		{src = src[:], path = {tape.Name("absent")}, spec = .Compact, want = .Missing, code = 32},
-		{src = src[:], path = {tape.Name("when")}, spec = .Compact, want = .Text, want_str = "2013-03-21T20:04:00Z", fmt = fmt, code = 33},
-	}); rc != 0 { return rc }
-	wu.reset()
-
 	if rc := check_scan(src[:]); rc != 0 { return rc }
 	wu.reset()
 
@@ -101,7 +93,6 @@ run_all :: proc() -> i32 {
 
 	if rc := wu.check_write(msgpack.build, msgpack.write, src[:], .Compact, .Compact, 60); rc != 0 { return rc }
 	if rc := wu.check_write(msgpack.build, msgpack.write, non[:], .Msgpack, .Compact, 62, wopts = {sort_keys = true}, validate_fn = msgpack.validate); rc != 0 { return rc }
-	if rc := check_token_writer(); rc != 0 { return rc }
 	wu.reset()
 
 	if rc := check_edit(non[:]); rc != 0 { return rc }
@@ -174,20 +165,6 @@ check_typed :: proc(src, tol: []u8) -> i32 {
 		if back.name != "wasm" || back.n != 99 || !back.flag || len(back.vals) != 3 || back.vals[1] != 8 { return 73 }
 		if time.diff(back.when_at, s.when_at) != 0 { return 74 }
 	}
-	return 0
-}
-
-@(private = "file")
-check_token_writer :: proc() -> i32 {
-	w: msgpack.Writer
-	if msgpack.writer_start(&w, .Compact) != nil { return 64 }
-	if msgpack.token(&w, .Object) != nil ||
-		msgpack.token(&w, .Key, "b") != nil || msgpack.bytes(&w, {0xca, 0xfe}) != nil ||
-		msgpack.token(&w, .Key, "e") != nil || msgpack.ext(&w, 7, {0x11, 0x22}) != nil ||
-		msgpack.token(&w, .Key, "t") != nil || msgpack.timestamp(&w, 1363896240, 0) != nil ||
-		msgpack.token(&w, .Close) != nil { return 65 }
-	tw_out, tw_err := msgpack.writer_end(&w)
-	if tw_err != nil || msgpack.validate(tw_out, .Compact) != nil { return 66 }
 	return 0
 }
 

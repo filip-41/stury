@@ -71,11 +71,9 @@ xsd_and_dtd_oom_sweep_and_poisoning_allocator :: proc(t: ^testing.T) {
 	xctx := Xsd_Ctx{doc = &xdoc}
 	xsweep := util.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
 		p := (^Xsd_Ctx)(data)
-		meta: xsd.Schema_Meta
-		d, err := xsd.compile_xsd(p.doc, {attributes = .At_Prefix}, a, &meta)
+		d, err := xsd.compile_xsd(p.doc, {}, a)
 		if err.kind != .None && err.kind != .No_Memory { p.other_errors += 1 }
 		xsd.error_destroy(&err)
-		xsd.schema_meta_destroy(&meta)
 		rules.description_destroy(&d)
 	}, &xctx, limit = 4000)
 	testing.expectf(t, xsweep.bad == 0, "XSD OOM sweep: %d leaks/bad frees (first at %d)", xsweep.bad, xsweep.first_bad)
@@ -88,11 +86,9 @@ xsd_and_dtd_oom_sweep_and_poisoning_allocator :: proc(t: ^testing.T) {
 	dctx := Dtd_Ctx{src = transmute([]u8)string(RICH_DTD)}
 	dsweep := util.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
 		p := (^Dtd_Ctx)(data)
-		meta: xsd.Schema_Meta
-		d, err := xsd.compile_dtd(p.src, {attributes = .At_Prefix}, a, &meta)
+		d, err := xsd.compile_dtd(p.src, {}, a)
 		if err.kind != .None && err.kind != .No_Memory { p.other_errors += 1 }
 		xsd.error_destroy(&err)
-		xsd.schema_meta_destroy(&meta)
 		rules.description_destroy(&d)
 	}, &dctx, limit = 4000)
 	testing.expectf(t, dsweep.bad == 0, "DTD OOM sweep: %d leaks/bad frees (first at %d)", dsweep.bad, dsweep.first_bad)
@@ -157,7 +153,7 @@ xsd_simple_content_error_no_leak :: proc(t: ^testing.T) {
 }
 
 // Scaling guarantees: wide required/optional choices and left-skewed choices stay O(N) with bounded peak memory,
-// wide DTD ATTLISTs stay linear with cached attribute nodes, `.Xml_Facts` emits 0 orphaned strings, and PE-heavy DTDs stay compact.
+// wide DTD ATTLISTs stay linear with cached attribute nodes, attribute simpleTypes emit 0 orphaned strings, and PE-heavy DTDs stay compact.
 @(test)
 xsd_and_dtd_scaling_and_zero_orphan_guarantees :: proc(t: ^testing.T) {
 	util.deadline(t)
@@ -203,7 +199,7 @@ xsd_and_dtd_scaling_and_zero_orphan_guarantees :: proc(t: ^testing.T) {
 		expect_json(t, &c, `{"r":{"e0":"a","e199":"b"}}`, false)
 	}
 
-	// 2. 100 elements sharing an `attributeGroup` with a complex `simpleType` under default `.Xml_Facts`:
+	// 2. 100 elements sharing an `attributeGroup` with a complex `simpleType`:
 	//    `AttrEnum` is compiled ONCE (cached in `attr_st_nodes`), not 100 times, AND enforces XML attributes live!
 	{
 		sb := strings.builder_make()
@@ -356,7 +352,7 @@ xsd_and_dtd_scaling_and_zero_orphan_guarantees :: proc(t: ^testing.T) {
 		strings.write_string(&sb, ">\n")
 		src := strings.to_string(sb)
 
-		d, derr := xsd.compile_dtd(transmute([]u8)src, {attributes = .At_Prefix})
+		d, derr := xsd.compile_dtd(transmute([]u8)src)
 		testing.expect_value(t, derr.kind, xsd.Error_Kind.None)
 		defer rules.description_destroy(&d)
 		// Cached CDATA attribute node keeps `d.nodes` tiny (<= 16 nodes for 600 attributes!).

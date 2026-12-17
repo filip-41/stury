@@ -25,8 +25,6 @@ Eval_Options :: struct {
 	cancel:     ^u32,          // optional atomic cancellation flag
 }
 
-Emit_Proc :: #type proc(data: rawptr, v: query.Value) -> bool
-
 @(private)
 Eval_Ctx :: struct {
 	node: i32,
@@ -1015,7 +1013,7 @@ eval :: proc(
 	doc: ^tape.Document,
 	d: ^query.Doc_Block,
 	start_node: tape.Node_Index,
-	emit: Emit_Proc,
+	emit: query.Emit_Proc,
 	emit_data: rawptr,
 	opts := Eval_Options{},
 ) -> (end: query.Run_End, err_msg: string) {
@@ -1031,7 +1029,7 @@ eval_with_steps :: proc(
 	doc: ^tape.Document,
 	d: ^query.Doc_Block,
 	start_node: tape.Node_Index,
-	emit: Emit_Proc,
+	emit: query.Emit_Proc,
 	emit_data: rawptr,
 	opts := Eval_Options{},
 ) -> (end: query.Run_End, err_msg: string, steps_used: u64) {
@@ -1069,7 +1067,7 @@ eval_with_steps :: proc(
 				facts_slice := tape.facts_of(&d.doc, pnode)
 				matched_fact := false
 				if len(facts_slice) > 0 && len(d.doc.facts) > 0 {
-					base_fi := u32((uintptr(raw_data(facts_slice)) - uintptr(raw_data(d.doc.facts))) / size_of(tape.Fact))
+					base_fi := tape.facts_base_index(&d.doc, facts_slice)
 					name_buf: [128]u8 = ---
 					for f, f_off in facts_slice {
 						if f.kind != .Attribute { continue }

@@ -107,7 +107,7 @@ parts_build_what_one_thread_builds :: proc(t: ^testing.T) {
 			case 1:
 				opts.budget.depth = u32(1 + rand.int_max(5))
 			case 2:
-				opts.format = xml.Xml_Options{infer = true}
+				opts.format = tape.Xml_Options{infer = true}
 			case 3:
 				opts.budget.nodes = u32(rand.int_max(200))
 			}
@@ -255,11 +255,11 @@ parts_reject_non_ascii_under_iso8859_1 :: proc(t: ^testing.T) {
 			fmt.sbprintf(&b, `<item id="%d">ascii-payload-padding-%04d</item>`, i, i)
 		}
 		strings.write_string(&b, `<tail>café</tail></root>`)
-		topts := xml.Options{format = xml.Xml_Options{transcoded = true}}
+		topts := xml.Options{format = tape.Xml_Options{transcoded = true}}
 		ok, _ := testkit.threads_agree(t, xml.reads(.Xml), xml.as(.Xml), b.buf[:], topts, &r, "iso8859-1-utf8")
 		testing.expect(t, ok)
-		doc, perr := xml.build(b.buf[:], .Xml, {runner = &r, format = xml.Xml_Options{transcoded = true}})
-		defer xml.destroy(&doc)
+		doc, perr := xml.build(b.buf[:], .Xml, {runner = &r, format = tape.Xml_Options{transcoded = true}})
+		defer tape.destroy(&doc)
 		testing.expect_value(t, perr, nil)
 	}
 	free_all(context.temp_allocator)
@@ -418,7 +418,7 @@ parts_validate_declared_encodings :: proc(t: ^testing.T) {
 	want = expect_validate_agrees(t, ascii, {}, &r, "us-ascii-non-ascii")
 	testing.expect_value(t, testkit.code_of(want), "encoding")
 	transcoded := make_doc(`<?xml version="1.0" encoding="ISO-8859-1"?><root>`, `<tail>café</tail>`)
-	topts := xml.Options{format = xml.Xml_Options{transcoded = true}}
+	topts := xml.Options{format = tape.Xml_Options{transcoded = true}}
 	testing.expect_value(t, expect_validate_agrees(t, transcoded, topts, &r, "iso8859-1-utf8"), nil)
 	free_all(context.temp_allocator)
 }

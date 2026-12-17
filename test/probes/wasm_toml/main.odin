@@ -37,15 +37,6 @@ run_all :: proc() -> i32 {
 	if rc := check_build(); rc != 0 { return rc }
 	wu.reset()
 
-	src_find := wu.bytes("[[items]]\nname = \"a\"\nvals = [10, 20, 30]\n[[items]]\nname = \"b\"\nvals = [40, 50]\n")
-	path := [?]tape.Step{tape.Name("items"), tape.Index(0), tape.Name("vals"), tape.Index(1)}
-	if rc := wu.check_find(toml.find, {
-		{src = src_find, path = path[:], spec = .Toml_1_0, want_str = "20"},
-		{src = src_find, path = path[:], spec = .Toml_1_0, read = {stop_early = true}, opts = {dups = .First}, want_str = "20"},
-		{src = src_find, path = {tape.Name("absent")}, spec = .Toml_1_0, want = .Missing},
-	}); rc != 0 { return rc }
-	wu.reset()
-
 	if rc := wu.check_scan(toml.scan, wu.bytes("skip = { deep = [1, 2, 3] }\nvals = [10, 20, 30]\n"), .Toml_1_0, {tape.Name("vals"), tape.Index(2)}, 40, want_int = 30); rc != 0 { return rc }
 	wu.reset()
 
@@ -84,14 +75,14 @@ check_build :: proc() -> i32 {
 	r := tape.Reader{doc = &doc}
 	n_idx, pres := tape.member(r, tape.ROOT, "n")
 	if pres != .Found { return 21 }
-	if !wu.node_int_eq(&doc, n_idx, 42) || toml.style(&doc, n_idx) != .Hex { return 22 }
+	if !wu.node_int_eq(&doc, n_idx, 42) || tape.style(&doc, n_idx) != .Hex { return 22 }
 	name_idx, npres := tape.member(r, tape.ROOT, "name")
-	if npres != .Found || toml.style(&doc, name_idx) != .Single { return 23 }
+	if npres != .Found || tape.style(&doc, name_idx) != .Single { return 23 }
 	if !wu.node_text_eq(&doc, name_idx, "stury") { return 24 }
 	dt_idx, dpres := tape.member(r, tape.ROOT, "dt")
-	if dpres != .Found || toml.date_kind(&doc, dt_idx) != .Datetime { return 25 }
+	if dpres != .Found || tape.date_kind(&doc, dt_idx) != .Datetime { return 25 }
 	day_idx, day_pres := tape.member(r, tape.ROOT, "day")
-	if day_pres != .Found || toml.date_kind(&doc, day_idx) != .Local_Date { return 26 }
+	if day_pres != .Found || tape.date_kind(&doc, day_idx) != .Local_Date { return 26 }
 	if .Style not_in doc.present || .Tag not_in doc.present || len(doc.facts) == 0 { return 27 }
 	return 0
 }

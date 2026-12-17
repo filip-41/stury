@@ -12,6 +12,9 @@ import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 import jschema "stury:lib/schema/schema"
 
+// A token of the document of a schema fragment, as `gen.write_odin` emits it for `model.register_fragment`.
+Fragment_Token :: struct { kind: tape.Token_Kind, text: string }
+
 @(private)
 Schema_Of :: struct { type: typeid, fragment: rules.Description }
 

@@ -73,8 +73,6 @@ Message_Header :: enum u8 {
 	Schema           = 1,
 	Dictionary_Batch = 2,
 	Record_Batch     = 3,
-	Tensor           = 4,
-	Sparse_Tensor    = 5,
 }
 
 // One field in an Arrow `Schema` (recursive for `List` and `Struct`).

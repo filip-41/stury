@@ -20,7 +20,6 @@ Detail :: enum u8 {
 	Bad_Anchor,              // `Bad_Char`, an anchor or alias without a name
 	Undefined_Alias,         // `Bad_Char`, an alias to a name no anchor holds
 	Alias_Cycle,             // `Bad_Char`, an alias inside the node of its own anchor
-	Alias_Limit,             // `Too_Wide`, aliases that expand past `Budget.expansion`
 	Open_String,             // `Truncated`, a quoted scalar the text never closes
 	Bad_Codepoint,           // `Bad_Escape`, an escape of a surrogate or a value past U+10FFFF
 	Marker_In_Scalar,        // `Bad_Char`, a document marker inside a quoted scalar or a flow collection
@@ -63,7 +62,6 @@ RULES := tape.Rules {
 		{"bad_anchor", "Anchor or alias without a name"},
 		{"undefined_alias", "Alias to an anchor that is not defined"},
 		{"alias_cycle", "Alias inside its own anchor"},
-		{"alias_limit", "Aliases expand past the limit"},
 		{"open_string", "Unfinished quoted scalar"},
 		{"bad_codepoint", "Escape of a value that is no Unicode scalar"},
 		{"marker_in_scalar", "Document marker inside a scalar or collection"},

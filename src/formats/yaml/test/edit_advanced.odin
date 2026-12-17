@@ -154,9 +154,9 @@ group3_reflow_merge_key_override_and_expansion :: proc(t: ^testing.T) {
 
 	// 7. Failing-allocator OOM sweep over merge-key expansion (`bad == 0`, zero leaks).
 	doc, _ := yaml.build(transmute([]u8)s5, .Yaml_Merge)
-	defer yaml.destroy(&doc)
+	defer tape.destroy(&doc)
 	sw := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
-		d := (^yaml.Document)(data)
+		d := (^tape.Document)(data)
 		ov: yaml.Overlay
 		if yaml.edit_init(&ov, d, a) != nil { return }
 		defer yaml.edit_destroy(&ov)
@@ -330,14 +330,14 @@ edit_anchors_in_place_propagates_to_aliases_and_merges :: proc(t: ^testing.T) {
 	}
 	testkit.expect_edit_refusal(t, yaml_ops(), s1, mut_base, .Alias_Unshare, .Alias_Edit_Requires_Reflow)
 	if d_out, res, ok := testkit.run_edit_doc(t, yaml_ops(), s1, mut_base, {edit_anchors = true}); ok {
-		defer yaml.destroy(&d_out)
+		defer tape.destroy(&d_out)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, len(res.rewritten), 0)
 		testing.expect_value(t, string(res.bytes), "base: &b\n  x: 99 # keep\n  z: 3\na: *b\nc: *b\n")
 		rebuilt, rerr := yaml.build(res.bytes)
-		defer yaml.destroy(&rebuilt)
+		defer tape.destroy(&rebuilt)
 		expect_nil(t, rerr)
-		testing.expect(t, testkit.values_agree(t, &d_out, yaml.ROOT, &rebuilt, yaml.ROOT, {}, "commit_document anchor edit"))
+		testing.expect(t, testkit.values_agree(t, &d_out, tape.ROOT, &rebuilt, tape.ROOT, {}, "commit_document anchor edit"))
 		expect_yaml_values_agree(t, res.bytes, "base: {x: 99, z: 3}\na: {x: 99, z: 3}\nc: {x: 99, z: 3}\n", label = "anchor edit aliases follow")
 	}
 
@@ -471,7 +471,7 @@ yaml_edit_ancestor_style_set_reset_and_validation :: proc(t: ^testing.T) {
 	{
 		y11 := tape.Yaml_Options{dialect = .Yaml_1_1}
 		doc, berr := yaml.build(transmute([]u8)string("o: 63\nb: 5\nc: 0b101\n"), .Yaml_1_2, {format = y11})
-		defer yaml.destroy(&doc)
+		defer tape.destroy(&doc)
 		expect_nil(t, berr)
 		ov: yaml.Overlay
 		_ = yaml.edit_init(&ov, &doc)
@@ -482,7 +482,7 @@ yaml_edit_ancestor_style_set_reset_and_validation :: proc(t: ^testing.T) {
 		_ = edit.set_style(&ov, oh, .Octal)
 		_ = edit.set_style(&ov, bh, .Binary)
 		_ = edit.del_fact(&ov, ch, .Style)
-		res, cerr := yaml.commit(&ov, .Yaml_1_2, {}, context.allocator, y11)
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {format = y11}, context.allocator)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, cerr, nil)
 		testing.expect_value(t, string(res.bytes), "o: 077\nb: 0b101\nc: 5\n")

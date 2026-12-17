@@ -275,6 +275,14 @@ session_init_common :: proc(s: ^Query_Session, lang: Query_Lang, cfg: Session_Co
 	s.locked_alloc = hook.locked_allocator(&s.alloc_guard)
 	s.budget_alloc = cfg.budget_alloc if cfg.budget_alloc.procedure != nil else s.locked_alloc
 	s.free_workers = make([dynamic]^Query_Worker, s.locked_alloc)
+	if cfg.need_stream_prog {
+		if sp, serrs := jq.compile("tostream", {}, alloc); len(serrs) == 0 && sp != nil {
+			s.stream_prog = sp
+		} else {
+			s.init_oom = true
+			jq.destroy_program(sp)
+		}
+	}
 }
 
 @(private = "file")
@@ -310,14 +318,6 @@ session_init_jq :: proc(s: ^Query_Session, prog: ^jq.Program, plan: ^jq.Plan, cf
 		s.need_record_index = .Position in plan.serial
 		s.serial_flags = plan.serial
 		s.collect_each = plan.hints.split.kind == .Collect
-	}
-	if cfg.need_stream_prog {
-		if sp, serrs := jq.compile("tostream", {}, alloc); len(serrs) == 0 && sp != nil {
-			s.stream_prog = sp
-		} else {
-			s.init_oom = true
-			jq.destroy_program(sp)
-		}
 	}
 	if plan != nil {
 		sp_h := &plan.hints.split

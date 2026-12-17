@@ -30,12 +30,12 @@ expect_yaml_values_agree :: proc(
 	t: ^testing.T, got_bytes: []u8, want_yaml: string, spec := yaml.Spec.Yaml_1_2, label := "", loc := #caller_location,
 ) {
 	rebuilt, rerr := yaml.build(got_bytes, spec)
-	defer yaml.destroy(&rebuilt)
+	defer tape.destroy(&rebuilt)
 	testing.expectf(t, rerr == nil, "%s rebuild failed: %v\n%s", label, rerr, string(got_bytes), loc = loc)
 	want_doc, werr := yaml.build(transmute([]u8)want_yaml)
-	defer yaml.destroy(&want_doc)
+	defer tape.destroy(&want_doc)
 	testing.expectf(t, werr == nil, "%s want build failed: %v", label, werr, loc = loc)
-	testing.expect(t, testkit.values_agree(t, &rebuilt, yaml.ROOT, &want_doc, yaml.ROOT, {}, label), loc = loc)
+	testing.expect(t, testkit.values_agree(t, &rebuilt, tape.ROOT, &want_doc, tape.ROOT, {}, label), loc = loc)
 }
 
 @(private)
@@ -72,17 +72,17 @@ path_steps :: proc(path: string) -> []tape.Step {
 
 @(private)
 base_at :: proc(doc: ^tape.Document, path: string) -> tape.Node_Index {
-	cur := yaml.ROOT
+	cur := tape.ROOT
 	if path == "" { return cur }
-	r := yaml.Reader{doc, nil}
+	r := tape.Reader{doc, nil}
 	for p in strings.split(path, ".", context.temp_allocator) {
 		if p == "@key" { return cur - 1 }
 		if len(p) > 0 && p[0] >= '0' && p[0] <= '9' {
 			n := 0
 			for b in transmute([]u8)p { n = n * 10 + int(b - '0') }
-			cur, _ = yaml.element(r, cur, n)
+			cur, _ = tape.element(r, cur, n)
 		} else {
-			cur, _ = yaml.member(r, cur, p)
+			cur, _ = tape.member(r, cur, p)
 		}
 	}
 	return cur
@@ -149,7 +149,7 @@ run_rule :: proc(r: Edit_Rule, spec := yaml.Spec.Yaml_1_2, edit_opts := yaml.Edi
 		}
 	case .Fact:
 		if r.fact == .Style {
-			st := yaml.Style.None
+			st := tape.Style.None
 			switch r.text {
 			case "plain":   st = .Plain
 			case "single":  st = .Single
@@ -323,7 +323,7 @@ edit_preserves_quotes_style_and_incremental_commit_document :: proc(t: ^testing.
 	defer free_all(context.temp_allocator)
 
 	held, jerr := json.build(transmute([]u8)string(`{"k":[1,{"m":null}]}`), .Json)
-	defer json.destroy(&held)
+	defer tape.destroy(&held)
 	testing.expect_value(t, jerr, nil)
 	held_yaml, _, _ := yaml.write(&held, .Yaml_1_2, {indent = 2}, context.temp_allocator)
 	held_str := string(held_yaml)
@@ -336,7 +336,7 @@ edit_preserves_quotes_style_and_incremental_commit_document :: proc(t: ^testing.
 		_, _ = edit.set_path(ov, path_steps("copied"), edit.val_base_ref(base_at(doc, "d")))
 	})
 	if ok {
-		defer yaml.destroy(&new_doc)
+		defer tape.destroy(&new_doc)
 		defer edit.destroy_commit_result(&res)
 		got := string(res.bytes)
 		testing.expect(t, strings.contains(got, "d: \"nginx:1.27\""), got)
@@ -350,13 +350,13 @@ edit_preserves_quotes_style_and_incremental_commit_document :: proc(t: ^testing.
 		_, _ = edit.set_path(ov, path_steps("b.c"), edit.val_string("world"))
 	})
 	if ok2 {
-		defer yaml.destroy(&d2)
+		defer tape.destroy(&d2)
 		defer edit.destroy_commit_result(&r2)
 		testing.expect(t, len(r2.splices) == 1 && r2.splices[0].subtree_only)
 		rebuilt, rb_err := yaml.build(r2.bytes)
-		defer yaml.destroy(&rebuilt)
+		defer tape.destroy(&rebuilt)
 		expect_nil(t, rb_err)
-		testing.expect(t, testkit.values_agree(t, &d2, yaml.ROOT, &rebuilt, yaml.ROOT, {}, "incremental commit_document"))
+		testing.expect(t, testkit.values_agree(t, &d2, tape.ROOT, &rebuilt, tape.ROOT, {}, "incremental commit_document"))
 	}
 }
 
@@ -410,7 +410,7 @@ empty_reorder_dead_ancestor_key_raw_and_oom_regression :: proc(t: ^testing.T) {
 		ch, _ := edit.handle_for_base(ov, base_at(doc, "c"))
 		_ = edit.set(ov, ch, edit.val_raw("2"))
 	}); ok1 {
-		defer yaml.destroy(&d1)
+		defer tape.destroy(&d1)
 		defer edit.destroy_commit_result(&r1)
 		testing.expect(t, len(r1.splices) == 1 && !r1.splices[0].subtree_only)
 	}
@@ -421,15 +421,15 @@ empty_reorder_dead_ancestor_key_raw_and_oom_regression :: proc(t: ^testing.T) {
 		}
 	})
 	if ok2 {
-		defer yaml.destroy(&d2)
+		defer tape.destroy(&d2)
 		defer edit.destroy_commit_result(&r2)
 		for sp in r2.splices { testing.expect(t, !sp.subtree_only) }
 		rb2, _ := yaml.build(r2.bytes)
-		defer yaml.destroy(&rb2)
-		testing.expect(t, testkit.values_agree(t, &d2, yaml.ROOT, &rb2, yaml.ROOT, {}, "raw commit_document"))
+		defer tape.destroy(&rb2)
+		testing.expect(t, testkit.values_agree(t, &d2, tape.ROOT, &rb2, tape.ROOT, {}, "raw commit_document"))
 	}
 
-	// Flow->block style reflow on `yaml.ROOT` produces valid block YAML cleanly.
+	// Flow->block style reflow on `tape.ROOT` produces valid block YAML cleanly.
 	if rres, ok := testkit.run_edit(t, yaml_ops(), "[1, 2]\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
 		rh, _ := edit.ensure_root(ov)
 		_ = edit.set_style(ov, rh, .Block)
@@ -441,9 +441,9 @@ empty_reorder_dead_ancestor_key_raw_and_oom_regression :: proc(t: ^testing.T) {
 
 	// 4. Failing-allocator sweep across `yaml.edit_init`, mutations, and `yaml.commit` (`bad == 0`, zero leaks).
 	doc, _ := yaml.build(transmute([]u8)string("a: 1\nb:\n  - 10\n  - 20\nf: [1, 2]\n"))
-	defer yaml.destroy(&doc)
+	defer tape.destroy(&doc)
 	sw := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
-		d := (^yaml.Document)(data)
+		d := (^tape.Document)(data)
 		ov: yaml.Overlay
 		if yaml.edit_init(&ov, d, a) != nil { return }
 		defer yaml.edit_destroy(&ov)
@@ -520,11 +520,10 @@ yaml_edit_regressions_splice_order_multiline_comment_flow_null_tags_aliases :: p
 	{
 		stream := transmute([]u8)string("a: 1\n...\n%YAML 1.2\n---\nb: 2\n")
 		rec_r := yaml.records_open(stream, .Concatenated, .Yaml_1_2)
-		defer yaml.destroy(&rec_r)
+		defer tape.destroy(&rec_r)
 		recs: [4]tape.Record
-		ans: [4]yaml.Span_Answer
-		n := yaml.records_find(&rec_r, {yaml.Name("b")}, recs[:], ans[:], {}, context.allocator)
-		testing.expectf(t, n == 2 && rec_r.err == nil, "records_find n=%d err=%v", n, rec_r.err)
+		n := yaml.records_next(&rec_r, recs[:], context.allocator)
+		testing.expectf(t, n == 2 && rec_r.err == nil, "records_next n=%d err=%v", n, rec_r.err)
 		second := string(stream[recs[1].lo:recs[1].hi])
 		testing.expect_value(t, second, "%YAML 1.2\n---\nb: 2\n")
 		testkit.expect_edit(t, yaml_ops(), second, second, nil)
@@ -646,7 +645,7 @@ flow_mapping_replace_delete_and_root_markers :: proc(t: ^testing.T) {
 		got := string(res.bytes)
 		testing.expect(t, strings.contains(got, "# keep") && strings.contains(got, "c: 7"), got)
 		rebuilt, rerr := yaml.build(res.bytes)
-		defer yaml.destroy(&rebuilt)
+		defer tape.destroy(&rebuilt)
 		expect_nil(t, rerr)
 	}
 
@@ -683,10 +682,10 @@ flow_mapping_replace_delete_and_root_markers :: proc(t: ^testing.T) {
 				defer edit.destroy_commit_result(&res)
 				testing.expect_value(t, string(res.bytes), c.want)
 				rebuilt, rerr := yaml.build(res.bytes)
-				defer yaml.destroy(&rebuilt)
+				defer tape.destroy(&rebuilt)
 				expect_nil(t, rerr)
-				_, gone := yaml.member({&rebuilt, nil}, yaml.ROOT, key)
-				testing.expect_value(t, gone, yaml.Presence.Missing)
+				_, gone := tape.member({&rebuilt, nil}, tape.ROOT, key)
+				testing.expect_value(t, gone, tape.Presence.Missing)
 			}
 		}
 	}
@@ -699,10 +698,10 @@ flow_mapping_replace_delete_and_root_markers :: proc(t: ^testing.T) {
 	if res, ok := testkit.run_edit(t, yaml_ops(), nl_comment, del_a, {reflow = true}); ok {
 		defer edit.destroy_commit_result(&res)
 		rebuilt, rerr := yaml.build(res.bytes)
-		defer yaml.destroy(&rebuilt)
+		defer tape.destroy(&rebuilt)
 		expect_nil(t, rerr)
-		_, has_a := yaml.member({&rebuilt, nil}, yaml.ROOT, "a")
-		_, has_b := yaml.member({&rebuilt, nil}, yaml.ROOT, "b")
+		_, has_a := tape.member({&rebuilt, nil}, tape.ROOT, "a")
+		_, has_b := tape.member({&rebuilt, nil}, tape.ROOT, "b")
 		testing.expect(t, has_a == .Missing && has_b == .Found)
 	}
 }

@@ -29,6 +29,7 @@ Record_Block :: struct {
 	want:       int, // deferred single-chunk size for the next batch after outgrowing
 	outgrown:   [dynamic][]u8,
 	backing:    runtime.Allocator,
+	chunk_cap:  u32,  // optional cap on speculative chunk growth under tight `Budget.memory` (0 = default `RECORD_CHUNK`)
 	borrowed:   bool, // when true, `chunk` is a sub-slice of a parent slab and must not be freed or pushed to `outgrown`
 }
 
@@ -250,7 +251,12 @@ bump_take :: proc(b: ^$B, size, alignment: int, $grow: proc(b: ^B, size, align: 
 @(private = "file", cold)
 record_block_grow :: proc(b: ^Record_Block, size, align: int) -> ([]u8, runtime.Allocator_Error) {
 	doubled := max(int) if len(b.chunk) > max(int) / 2 else 2 * len(b.chunk)
-	grown := max(doubled, b.want, RECORD_CHUNK, size)
+	cap_lim := int(b.chunk_cap)
+	min_chunk := min(RECORD_CHUNK, cap_lim) if cap_lim > 0 else RECORD_CHUNK
+	grown := max(doubled, b.want, min_chunk, size)
+	if cap_lim > 0 && grown > cap_lim && size <= cap_lim {
+		grown = cap_lim
+	}
 	data, err := runtime.mem_alloc_non_zeroed(grown, max(align, CACHE_LINE), b.backing)
 	if err != nil || len(data) < size {
 		if data != nil {

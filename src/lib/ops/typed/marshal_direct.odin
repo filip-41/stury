@@ -25,6 +25,7 @@ Key_Order :: enum u8 {
 }
 
 // Kind of a decoded map key handed to format callbacks.
+@(private)
 Direct_Key_Kind :: enum u8 {
 	Text,
 	Int,
@@ -42,6 +43,7 @@ when size_of(uintptr) == 8 {
 }
 
 // Kind of a cold scalar handed to `$put_rare`.
+@(private)
 Direct_Scalar_Kind :: enum u8 {
 	U64,
 	F32,

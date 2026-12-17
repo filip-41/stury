@@ -35,7 +35,7 @@ FORMAT_CODECS = {
 }
 QUERY_FRONTENDS = {"lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath"}
 RENDER = "render"
-RENDER_ALLOWED_LIB = {"lib/base/spell", "lib/core/tape", "lib/ops/write"}
+RENDER_ALLOWED_LIB = {"lib/base/kernel", "lib/base/sort", "lib/base/spell", "lib/core/tape", "lib/ops/write"}
 TOP_EDGES = {
     "stury": {"engine", "lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath"},
     "engine": {RENDER},
@@ -50,6 +50,7 @@ CLI_ALLOWED_LIB = {
     "lib/schema/schema",
     "lib/schema/ddl",
     "lib/schema/xsd",
+    "lib/schema/gen",
     "lib/schema/model",
 }
 HOST = "host"
@@ -201,9 +202,10 @@ def check_layers(root: Path = REPO_ROOT) -> list[str]:
             bad.append(f"{rel_file}: {src} may not use context.temp_allocator")
         if check_stdlib:
             bad.extend(_check_mutable_globals(rel_file, stripped))
-        if rel_file == "src/engine/route.odin":
+        if rel_file == "src/engine/route.odin" or (rel_file.startswith("src/engine/exec") and rel_file.endswith(".odin")):
             if m := ROUTE_FMT_ID_RE.search(stripped):
-                bad.append(f"{rel_file}: route.odin must branch on format capabilities, not '{m.group(0)}'")
+                bad.append(f"{rel_file}: engine routing/exec must branch on format capabilities, not '{m.group(0)}'")
+        if rel_file == "src/engine/route.odin":
             if m := ROUTE_LANG_RE.search(stripped):
                 bad.append(f"{rel_file}: route.odin must stay frontend-agnostic (found '{m.group(0)}')")
     return bad

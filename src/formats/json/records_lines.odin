@@ -95,7 +95,9 @@ lines_walk_step :: #force_inline proc(jr: ^Records, wc: ^Lines_Walk_Ctx, lo, cut
 	when S == .Json5 {
 		jw.refused = 0
 	}
-	h.walk = jw
+	when .Walk in C {
+		h.walk = jw
+	}
 	base := raw_data(jr.src)
 	res: hook.Walk_Result
 	if !alone {
@@ -104,7 +106,9 @@ lines_walk_step :: #force_inline proc(jr: ^Records, wc: ^Lines_Walk_Ctx, lo, cut
 		res = enter(base[lo:], base[cut:], indent_start(jw), jw, regs.a, regs.b, regs.c, GAP_START, on)
 		res = walk_tail(jw, res, base[cut:], on)
 	}
-	h.walk = nil
+	when .Walk in C {
+		h.walk = nil
+	}
 	if intrinsics.expect(jw.owned, false) {
 		hook.levels_free(jw)
 		jw.stack, jw.room, jw.depth, jw.owned = wc.stack, WALK_LEVELS, wc.base_depth, false
@@ -113,8 +117,8 @@ lines_walk_step :: #force_inline proc(jr: ^Records, wc: ^Lines_Walk_Ctx, lo, cut
 }
 
 @(private)
-records_find_lines :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, read: tape.Read_Options, caller: runtime.Allocator) -> int {
-	w := (^Walk(S, build.Finder, false, build.FINDER_CAPS))(&r.walk)
+records_next_lines :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, caller: runtime.Allocator) -> int {
+	w := (^Walk(S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS))(&r.walk)
 	stack: [WALK_LEVELS]u32 = ---
 	ctx := context
 	limit := tape.read_depth(r.opts)
@@ -129,11 +133,10 @@ records_find_lines :: #force_no_inline proc(r: ^Records, path: []tape.Step, out:
 	frame :: #force_inline proc "contextless" (br: ^tape.Records) -> (u64, u64, bool) {
 		return record_frame_delim(container_of(br, Records, "records"), S, false)
 	}
-	walk :: #force_inline proc(br: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Finder, regs: ^hook.Regs, user: rawptr) -> build.Record_Walk {
-		return lines_walk_step(container_of(br, Records, "records"), (^Lines_Walk_Ctx)(user), lo, cut, alone, h, regs, nil, S, build.FINDER_CAPS, build.finder_hook)
+	walk :: #force_inline proc(br: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, user: rawptr) -> build.Record_Walk {
+		return lines_walk_step(container_of(br, Records, "records"), (^Lines_Walk_Ctx)(user), lo, cut, alone, h, regs, nil, S, hook.NO_HOOKS_CAPS, hook.no_hook)
 	}
-	rewalk :: proc "contextless" (h: ^build.Finder, lo: u64) -> hook.Walk_Result { regs: hook.Regs; return walk_again((^Walk(S, build.Finder, false, build.FINDER_CAPS))(h.walk), h.src, lo, &regs, build.finder_hook) }
-	return build.records_find_lines(r, path, out, answers, &FORMATS[S], &RULES, read, caller, &wctx, tape.number_respell, rewalk, frame, walk)
+	return build.records_next_lines(r, out, &FORMATS[S], &RULES, &wctx, frame, walk)
 }
 
 // Whole-root `Builder` scan for non-LAX `.Lines`: writes nodes into the unused tail of `r.block.chunk`

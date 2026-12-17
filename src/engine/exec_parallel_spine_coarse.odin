@@ -210,7 +210,17 @@ exec_spine_coarse_parallel :: proc(
 	if json.validate(shell, jspec, v_opts) != nil {
 		return {}, false
 	}
-	if ans, ferr := json.find(shell, sp.prefix, jspec, {stop_early = true}, v_opts, opts.allocator); ferr != nil || ans.outcome != .Found || ans.kind != .Array || ans.lo != at {
+	prefix_dem, prefix_derr := tape.demand_of({sp.prefix}, {.Exists}, allocator = opts.allocator)
+	if prefix_derr != nil {
+		return {}, false
+	}
+	defer tape.destroy_demand(&prefix_dem)
+	prefix_doc, prefix_serr := json.scan(shell, &prefix_dem, jspec, {stop_early = true}, v_opts, opts.allocator)
+	defer tape.destroy_document(&prefix_doc)
+	if prefix_serr != nil {
+		return {}, false
+	}
+	if node, pres, ok := tape.answer({doc = &prefix_doc}, 0, 0); !ok || pres != .Found || prefix_doc.nodes[node].kind != .Array || prefix_doc.nodes[node].lo != at {
 		return {}, false
 	}
 
@@ -640,8 +650,7 @@ open_spine_part_records :: proc(
 		return {}, false
 	}
 	prime_rec: [1]tape.Record = ---
-	prime_ans: [1]tape.Span_Answer = ---
-	if json.records_find(&lr, nil, prime_rec[:], prime_ans[:], {}, alloc) != 1 || lr.err != nil {
+	if json.records_next(&lr, prime_rec[:], alloc) != 1 || lr.err != nil {
 		tape.destroy_records(&lr)
 		return {}, false
 	}

@@ -78,7 +78,7 @@ input_view_release :: proc(v: ^Input_View) {
 	v^ = {}
 }
 
-// Persistent record iterator wrapping `tape.records_find` across a buffer slice.
+// Persistent record iterator wrapping `tape.records_next` across a buffer slice.
 @(private)
 Rec_Loop :: struct {
 	recs:       ^tape.Records,
@@ -87,7 +87,6 @@ Rec_Loop :: struct {
 	display:    string,
 	stderr_w:   io.Writer,
 	buf:        [64]tape.Record,
-	ans:        [64]tape.Span_Answer,
 	n, i:       int,
 	open_err:    tape.Error,
 	tail_err:    tape.Error,
@@ -100,7 +99,7 @@ Rec_Loop :: struct {
 rec_loop_open :: proc(src: []u8, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, skip_bad: bool, display: string, stderr_w: io.Writer, alloc: runtime.Allocator, no_snippet := false, line_offset: i64 = 0, allow_bom := true) -> (Rec_Loop, bool) {
 	tf, _ := engine.to_tape_framing(fr)
 	open_ro := ro
-	if e, ok := engine.entry_of_spec(sp); ok && e.format != nil && !tape.path_dups(e.format, open_ro) {
+	if e, ok := engine.entry_of_spec(sp); ok && e.format != nil && !tape.validate_dups(e.format, open_ro) {
 		open_ro.dups = .Last
 	}
 	recs, rerr := engine.records_open(src, sp, tf, open_ro, nil, alloc)
@@ -122,7 +121,7 @@ rec_loop_next :: proc(it: ^Rec_Loop) -> (rec: []u8, rinfo: tape.Record, err: tap
 	if it.recs == nil { return nil, {}, nil, false }
 	if it.i >= it.n {
 		it.i = 0
-		it.n = tape.records_find(it.recs, nil, it.buf[:], it.ans[:], {}, it.alloc)
+		it.n = tape.records_next(it.recs, it.buf[:], it.alloc)
 		if it.n == 0 {
 			it.tail_err = it.recs.err
 			if it.tail_err != nil && it.stderr_w.procedure != nil {

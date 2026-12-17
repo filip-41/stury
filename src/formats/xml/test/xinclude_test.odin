@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:strings"
 import "core:testing"
 import "stury:testkit"
+import "stury:lib/core/tape"
 import "stury:formats/xml"
 
 @(private = "file")
@@ -291,7 +292,7 @@ xinclude_ns_stack_xpointer_budgets_and_text_edges :: proc(t: ^testing.T) {
 
 	Capture :: struct { got: string }
 	cap_xp := Capture{}
-	xp_hook :: proc(ctx: rawptr, doc: ^xml.Document, expr: string, alloc: runtime.Allocator) -> ([]xml.Node_Index, bool) {
+	xp_hook :: proc(ctx: rawptr, doc: ^tape.Document, expr: string, alloc: runtime.Allocator) -> ([]tape.Node_Index, bool) {
 		c := (^Capture)(ctx)
 		c.got = strings.clone(expr, alloc)
 		return nil, false

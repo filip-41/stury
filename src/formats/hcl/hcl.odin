@@ -17,7 +17,9 @@ Spec :: enum u8 {
 Options :: tape.Options
 
 ID :: tape.FORMAT_ID_HCL
+@(private)
 CAPS :: tape.Caps{.Names_Ahead, .Json_Numbers}
+@(private)
 FACTS :: tape.COMMENTS + {.Style}
 
 @(private, rodata)
@@ -46,7 +48,12 @@ as :: proc "contextless" (spec := Spec.Hcl) -> ^tape.Format {
 
 // Returns the dynamic `tape.Reads` dispatch table for `spec`, or nil if out of range.
 reads :: proc "contextless" (spec := Spec.Hcl) -> ^tape.Reads {
-	return tape.format_reads(Spec, ID, validate, build, find, scan, Records, records_open, records_validate, records_find, records_scan) if spec <= max(Spec) else nil
+	return tape.format_reads(Spec, ID, validate, build, scan, Records, records_open, records_validate, records_next, records_scan) if spec <= max(Spec) else nil
+}
+
+// Writes the message of `err`, an error of a read of `src`, into `buf` and returns it, led by its line and column.
+error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> string {
+	return tape.error_message(buf, err, src, as(.Hcl))
 }
 
 // Validates `src` as HCL2, returning nil on success or the first syntax/budget error.
@@ -55,12 +62,10 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Hcl, opts := Options{}, a
 	if opts.pieces != nil {
 		return tape.Bad_Option{"pieces"}
 	}
-	lax := opts.budget.steps != 0
-	switch spec {
-	case .Hcl:
-		return validate_as(src, .Hcl, true, opts, allocator) if lax else validate_as(src, .Hcl, false, opts, allocator)
+	if spec > max(Spec) {
+		return tape.Bad_Option{"spec"}
 	}
-	return tape.Bad_Option{"spec"}
+	return validate_as(src, true, opts, allocator) if opts.budget.steps != 0 else validate_as(src, false, opts, allocator)
 }
 
 // Builds a queryable `tape.Document` for HCL2 input `src` with comments preserved as facts.
@@ -69,32 +74,13 @@ build :: #force_inline proc(src: []u8, spec := Spec.Hcl, opts := Options{}, allo
 	if opts.pieces != nil {
 		return {}, tape.Bad_Option{"pieces"}
 	}
-	lax := opts.budget.steps != 0
-	switch spec {
-	case .Hcl:
-		if lax {
-			return build_as(src, .Hcl, true, opts, allocator)
-		}
-		return build_as(src, .Hcl, false, opts, allocator)
+	if spec > max(Spec) {
+		return {}, tape.Bad_Option{"spec"}
 	}
-	return {}, tape.Bad_Option{"spec"}
-}
-
-// Finds the first value reached by `path` in HCL2 input `src` without building a full document.
-@(require_results)
-find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Hcl, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	if opts.pieces != nil {
-		return {}, tape.Bad_Option{"pieces"}
+	if opts.budget.steps != 0 {
+		return build_as(src, true, opts, allocator)
 	}
-	lax := opts.budget.steps != 0
-	switch spec {
-	case .Hcl:
-		if lax {
-			return find_as(src, path, .Hcl, true, read, opts, allocator)
-		}
-		return find_as(src, path, .Hcl, false, read, opts, allocator)
-	}
-	return {}, tape.Bad_Option{"spec"}
+	return build_as(src, false, opts, allocator)
 }
 
 // Scans HCL2 input `src`, retaining only nodes reached by `demand`.
@@ -103,21 +89,18 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Hcl, re
 	if opts.pieces != nil {
 		return {}, tape.Bad_Option{"pieces"}
 	}
-	lax := opts.budget.steps != 0
-	switch spec {
-	case .Hcl:
-		if lax {
-			return scan_as(src, demand, .Hcl, true, read, opts, allocator)
-		}
-		return scan_as(src, demand, .Hcl, false, read, opts, allocator)
+	if spec > max(Spec) {
+		return {}, tape.Bad_Option{"spec"}
 	}
-	return {}, tape.Bad_Option{"spec"}
+	if opts.budget.steps != 0 {
+		return scan_as(src, demand, true, read, opts, allocator)
+	}
+	return scan_as(src, demand, false, read, opts, allocator)
 }
 
 // Walks HCL2 input `src` directly into hook `h` from registers `regs`.
 walk :: proc(
 	src: []u8,
-	$S: Spec,
 	opts: Options,
 	h: ^$H,
 	regs: ^hook.Regs,
@@ -128,53 +111,39 @@ walk :: proc(
 	if opts.pieces != nil {
 		return 0, tape.Bad_Option{"pieces"}, false
 	}
-	if e := tape.options_refused(&FORMATS[S], opts); e != nil {
+	if e := tape.options_refused(&FORMATS[.Hcl], opts); e != nil {
 		return 0, e, false
 	}
 	ctx := context
 	if opts.budget.steps != 0 {
-		return walk_text(src, S, true, opts, h, regs, allocator, &ctx, on)
+		return walk_text(src, true, opts, h, regs, allocator, &ctx, on)
 	}
-	return walk_text(src, S, false, opts, h, regs, allocator, &ctx, on)
+	return walk_text(src, false, opts, h, regs, allocator, &ctx, on)
 }
 
 @(private = "file")
-validate_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options, allocator: runtime.Allocator) -> tape.Error {
+validate_as :: #force_no_inline proc(src: []u8, $LAX: bool, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, hook.no_hook)
+		return walk_text(src, LAX, opts, h, regs, a, ctx, hook.no_hook)
 	}
-	return ops_build.read_validate(src, &FORMATS[S], opts, allocator, -1, walk_fn)
+	return ops_build.read_validate(src, &FORMATS[.Hcl], opts, allocator, -1, walk_fn)
 }
 
 @(private = "file")
-build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
+build_as :: #force_no_inline proc(src: []u8, $LAX: bool, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.builder_hook_facts)
+		return walk_text(src, LAX, opts, h, regs, a, ctx, ops_build.builder_hook_facts)
 	}
 	// Duplicate keys are rejected during `Hcl_Tree` construction, so no post-build duplicate scan is needed.
-	return ops_build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk_fn, builder_finish_noop, max(int))
-}
-
-@(private)
-builder_finish_noop :: proc(doc: ^tape.Document, opts: tape.Options, rules: ^tape.Rules) -> tape.Error {
-	_, _, _ = doc, opts, rules
-	return nil
+	return ops_build.read_build(src, &FORMATS[.Hcl], &RULES, opts, caller, node_bound, walk_fn, ops_build.builder_finish_noop, max(int))
 }
 
 @(private = "file")
-scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
+scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.scanner_key_skip_hook)
+		return walk_text(src, LAX, opts, h, regs, a, ctx, ops_build.scanner_key_skip_hook)
 	}
-	return spelled_present(ops_build.read_scan(src, demand, &FORMATS[S], read, opts, caller, nil, node_bound, walk_fn))
-}
-
-@(private = "file")
-find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.finder_key_skip_hook)
-	}
-	return ops_build.read_find(src, path, &FORMATS[S], read, opts, caller, nil, nil, walk_fn)
+	return spelled_present(ops_build.read_scan(src, demand, &FORMATS[.Hcl], read, opts, caller, nil, node_bound, walk_fn))
 }
 
 @(private)

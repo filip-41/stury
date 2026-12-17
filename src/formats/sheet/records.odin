@@ -123,25 +123,35 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	return 0
 }
 
-records_find :: proc(
+@(require_results)
+records_next :: proc(
 	r: ^Records,
-	path: []tape.Step,
 	out: []tape.Record,
-	answers: []tape.Span_Answer,
-	read := tape.Read_Options{},
 	allocator := context.allocator,
 ) -> int {
-	_, _, _, _ = path, out, answers, read
 	if !records_ensure_init(r, allocator) {
 		return 0
 	}
-	if r.row_idx >= r.total_rows {
-		r.at = .Done
+	f := &FORMATS[r.spec]
+	if !tape.validate_dups(f, r.opts) {
+		r.err, r.at = tape.Bad_Option{"dups"}, .Done
 		return 0
 	}
-	r.err = fault_at(0, .Not_Addressable)
-	r.at = .Done
-	return 0
+	limit := len(out)
+	if limit == 0 {
+		return 0
+	}
+	filled := 0
+	for filled < limit && r.row_idx < r.total_rows {
+		out[filled] = {lo = 0, hi = u64(len(r.src))}
+		filled += 1
+		r.row_idx += 1
+		r.index += 1
+	}
+	if r.row_idx >= r.total_rows {
+		r.at = .Done
+	}
+	return filled
 }
 
 records_scan :: proc(

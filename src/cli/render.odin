@@ -189,8 +189,8 @@ cli_render_opts :: proc(o: ^Options) -> engine.Render_Options {
 @(private)
 write_doc_render_to :: proc(sink_w: io.Writer, doc: ^tape.Document, kind: Output_Render, opts: engine.Render_Options, alloc: runtime.Allocator) -> engine.Write_Error {
 	switch kind {
-	case .Table:    return engine.write_table_to(sink_w, doc, opts, alloc)
-	case .Markdown: return engine.write_markdown_to(sink_w, doc, opts, alloc)
+	case .Table:    return engine.render_to(sink_w, doc, .Table, opts, alloc)
+	case .Markdown: return engine.render_to(sink_w, doc, .Markdown, opts, alloc)
 	case .None:
 	}
 	return tape.Bad_Option{"to"}

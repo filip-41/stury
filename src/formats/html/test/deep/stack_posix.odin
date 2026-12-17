@@ -1,6 +1,7 @@
 package html_deep
 
 import "core:testing"
+import "stury:lib/core/tape"
 import "stury:formats/html"
 import "stury:testkit"
 
@@ -10,7 +11,7 @@ read_nested :: proc(read: int, text: []u8) -> bool {
 		return testkit.deep_read_markup_nested(read, html.reads(.Fragment), html.as(.Fragment), text, "div")
 	}
 	doc, err := html.build(text, .Fragment, {budget = {depth = 200_000}})
-	defer html.destroy(&doc)
+	defer tape.destroy(&doc)
 	if err != nil {
 		return false
 	}

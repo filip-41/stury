@@ -6,7 +6,6 @@ import "core:strings"
 import "core:testing"
 import "stury:capi"
 import "stury:engine"
-import "stury:stury"
 import "stury:testkit"
 
 @(test)
@@ -156,7 +155,7 @@ capi_ext_cross_file_sql_jq_overlay_and_diff :: proc(t: ^testing.T) {
 
 	// 1. Cross-file SQL join with src == NULL
 	sprog := test_sql_compile(t, a, `SELECT u.name, o.total FROM 'users.csv' AS u JOIN 'orders.csv' AS o ON u.id = o.uid ORDER BY o.total`)
-	defer capi.stury_sql_free(sprog)
+	defer capi.stury_query_free(sprog)
 
 	col := C_Emit_Collector{ctx = context}
 	defer free_c_collector(&col)
@@ -165,7 +164,7 @@ capi_ext_cross_file_sql_jq_overlay_and_diff :: proc(t: ^testing.T) {
 		resolve     = ext_mock_resolve,
 		resolve_ctx = &ws,
 	}
-	err := capi.stury_sql_eval(a, sprog, nil, 0, capi.FORMAT_UNKNOWN, &eopts, c_jq_cb, &col)
+	err := capi.stury_query_eval(a, sprog, nil, 0, capi.FORMAT_UNKNOWN, &eopts, c_jq_cb, &col)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
 	sql_out := strings.join(col.items[:], "\n")
 	defer delete(sql_out)
@@ -174,11 +173,11 @@ capi_ext_cross_file_sql_jq_overlay_and_diff :: proc(t: ^testing.T) {
 
 	// 2. Cross-file jq with embedded ~sql
 	jprog := test_jq_compile(t, a, `~sql("SELECT u.name FROM 'users.csv' AS u WHERE u.id = 2")`)
-	defer capi.stury_jq_free(jprog)
+	defer capi.stury_query_free(jprog)
 
 	clear_c_collector(&col)
 	ep, en := c_slice(`{}`)
-	err = capi.stury_jq_eval(a, jprog, ep, en, capi.STURY_FORMAT_JSON, &eopts, c_jq_cb, &col)
+	err = capi.stury_query_eval(a, jprog, ep, en, capi.STURY_FORMAT_JSON, &eopts, c_jq_cb, &col)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
 	testing.expect(t, len(col.items) > 0 && strings.contains(col.items[0], `"bob"`))
 
@@ -190,7 +189,12 @@ capi_ext_cross_file_sql_jq_overlay_and_diff :: proc(t: ^testing.T) {
 	defer capi.stury_overlay_free(ov)
 
 	uprog := test_jq_compile(t, a, `.port = 8080`)
-	defer capi.stury_jq_free(uprog)
+	defer capi.stury_query_free(uprog)
+
+	// Passing a non-jq compiled query to stury_overlay_apply_jq returns Invalid_Arg.
+	wrong_err := capi.stury_overlay_apply_jq(a, ov, sprog, nil)
+	testing.expect_value(t, wrong_err.code, capi.Err_Code.Invalid_Arg)
+	testing.expect(t, wrong_err.message != nil && strings.contains(string(wrong_err.message), "expected a compiled jq query"))
 
 	testing.expect_value(t, capi.stury_overlay_apply_jq(a, ov, uprog, nil).code, capi.Err_Code.Ok)
 
@@ -274,7 +278,7 @@ capi_ext_overlay_apply_jq_xlsx_formula_provenance :: proc(t: ^testing.T) {
 	defer capi.stury_overlay_free(ov)
 
 	uprog := test_jq_compile(t, a, `.[0].qty = 9`)
-	defer capi.stury_jq_free(uprog)
+	defer capi.stury_query_free(uprog)
 
 	testing.expect_value(t, capi.stury_overlay_apply_jq(a, ov, uprog, nil).code, capi.Err_Code.Ok)
 
@@ -302,20 +306,20 @@ capi_ext_overlay_apply_jq_xlsx_formula_provenance :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(json3, `"qty":9`))
 	testing.expect(t, .Formula in doc3.present)
 
-	// 3. Budget propagation to resolved aux sources in stury_sql_eval
+	// 3. Budget propagation to resolved aux sources in stury_query_eval (SQL)
 	ws := Ext_Workspace_Mock{
 		users_csv  = "id,name\n1,alice\n2,bob\n",
 		orders_csv = "oid,uid,total\n10,1,42\n11,2,99\n",
 	}
 	sprog := test_sql_compile(t, a, `SELECT u.name FROM 'users.csv' AS u`)
-	defer capi.stury_sql_free(sprog)
+	defer capi.stury_query_free(sprog)
 
 	eopts_tight := capi.Eval_Opts{
 		budget      = {nodes = 1},
 		resolve     = ext_mock_resolve,
 		resolve_ctx = &ws,
 	}
-	testing.expect_value(t, capi.stury_sql_eval(a, sprog, nil, 0, capi.FORMAT_UNKNOWN, &eopts_tight, nil, nil).code, capi.Err_Code.Budget)
+	testing.expect_value(t, capi.stury_query_eval(a, sprog, nil, 0, capi.FORMAT_UNKNOWN, &eopts_tight, nil, nil).code, capi.Err_Code.Budget)
 }
 
 @(test)
@@ -330,15 +334,15 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 	eval_jq_where :: proc(t: ^testing.T, a: ^capi.Arena, opts: ^capi.Eval_Opts, q: string, src: []u8, fmt_id: u32, col: ^C_Emit_Collector) {
 		clear_c_collector(col)
 		prog := test_jq_compile(t, a, q)
-		defer capi.stury_jq_free(prog)
-		testing.expect_value(t, capi.stury_jq_eval(a, prog, raw_data(src), c.size_t(len(src)), fmt_id, opts, c_jq_cb, col).code, capi.Err_Code.Ok)
+		defer capi.stury_query_free(prog)
+		testing.expect_value(t, capi.stury_query_eval(a, prog, raw_data(src), c.size_t(len(src)), fmt_id, opts, c_jq_cb, col).code, capi.Err_Code.Ok)
 	}
 	eval_sql_where :: proc(t: ^testing.T, a: ^capi.Arena, opts: ^capi.Eval_Opts, q: string, src: string, col: ^C_Emit_Collector) {
 		clear_c_collector(col)
 		sprog := test_sql_compile(t, a, q)
-		defer capi.stury_sql_free(sprog)
+		defer capi.stury_query_free(sprog)
 		rp, rn := c_slice(src)
-		testing.expect_value(t, capi.stury_sql_eval(a, sprog, rp, rn, capi.STURY_FORMAT_JSON, opts, c_jq_cb, col).code, capi.Err_Code.Ok)
+		testing.expect_value(t, capi.stury_query_eval(a, sprog, rp, rn, capi.STURY_FORMAT_JSON, opts, c_jq_cb, col).code, capi.Err_Code.Ok)
 	}
 
 	col := C_Emit_Collector{ctx = context}
@@ -415,7 +419,7 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 		bp, bn := c_slice(big_json)
 
 		prog := test_jq_compile(t, a, ".s")
-		defer capi.stury_jq_free(prog)
+		defer capi.stury_query_free(prog)
 
 		// Both a budget smaller than the serialized value (512 B) and one that fits `w.buf` (1026 B)
 		// but cannot fit `w.buf + ptr_buf + env_buf` (1500 B) must return `.Budget`.
@@ -425,7 +429,7 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 				budget      = {memory = lim},
 			}
 			clear_c_collector(&col)
-			err := capi.stury_jq_eval(a, prog, bp, bn, capi.STURY_FORMAT_JSON, &tight_opts, c_jq_cb, &col)
+			err := capi.stury_query_eval(a, prog, bp, bn, capi.STURY_FORMAT_JSON, &tight_opts, c_jq_cb, &col)
 			testing.expect_value(t, err.code, capi.Err_Code.Budget)
 		}
 	}
@@ -433,10 +437,10 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 	// 8. Unknown eval flags bit still returns `.Invalid_Arg`.
 	{
 		prog := test_jq_compile(t, a, ".")
-		defer capi.stury_jq_free(prog)
+		defer capi.stury_query_free(prog)
 		jp, jn := c_slice(json_src)
 		bad_opts := capi.Eval_Opts{flags = u32(1) << 4}
-		err := capi.stury_jq_eval(a, prog, jp, jn, capi.STURY_FORMAT_JSON, &bad_opts, nil, nil)
+		err := capi.stury_query_eval(a, prog, jp, jn, capi.STURY_FORMAT_JSON, &bad_opts, nil, nil)
 		testing.expect_value(t, err.code, capi.Err_Code.Invalid_Arg)
 	}
 }
@@ -752,27 +756,33 @@ capi_xpath_and_zstd :: proc(t: ^testing.T) {
 	a := test_arena(t)
 	defer capi.stury_arena_free(a)
 
-	// 1. XPath 1.0 compile, eval, early-stop, syntax error, and nil safety.
+	// 1. XPath 1.0 compile, eval, options/budget/flags, syntax error, and nil safety.
 	{
 		xp_p, xp_n := c_slice("//book[price > 20]/title/text()")
 		xml_p, xml_n := c_slice("<lib><book><title>A</title><price>10</price></book><book><title>B</title><price>30</price></book></lib>")
-		xp: ^stury.Xpath_Program
-		testing.expect_value(t, capi.stury_xpath_compile(a, xp_p, xp_n, &xp).code, capi.Err_Code.Ok)
+		xp: ^capi.Query_Handle
+		testing.expect_value(t, capi.stury_query_compile(a, xp_p, xp_n, capi.STURY_QUERY_XPATH, &xp).code, capi.Err_Code.Ok)
 		testing.expect(t, xp != nil)
-		defer capi.stury_xpath_free(xp)
+		defer capi.stury_query_free(xp)
 
 		col := C_Emit_Collector{ctx = context}
 		defer free_c_collector(&col)
-		testing.expect_value(t, capi.stury_xpath_eval(a, xp, xml_p, xml_n, capi.STURY_FORMAT_XML, nil, c_jq_cb, &col).code, capi.Err_Code.Ok)
+		testing.expect_value(t, capi.stury_query_eval(a, xp, xml_p, xml_n, capi.STURY_FORMAT_XML, nil, c_jq_cb, &col).code, capi.Err_Code.Ok)
 		testing.expect_value(t, len(col.items), 1)
 		if len(col.items) == 1 { testing.expect_value(t, col.items[0], `"B"`) }
 
+		// XPath rejects unsupported eval flags and honors primary_opts / budget.
+		bad_flags := capi.Eval_Opts{flags = capi.STURY_EVAL_WHERE}
+		testing.expect_value(t, capi.stury_query_eval(a, xp, xml_p, xml_n, capi.STURY_FORMAT_XML, &bad_flags, nil, nil).code, capi.Err_Code.Invalid_Arg)
+		tight_budget := capi.Eval_Opts{budget = {steps = 1}}
+		testing.expect_value(t, capi.stury_query_eval(a, xp, xml_p, xml_n, capi.STURY_FORMAT_XML, &tight_budget, nil, nil).code, capi.Err_Code.Budget)
+
 		bad_p, bad_n := c_slice("///[bad")
-		bad_xp: ^stury.Xpath_Program
-		testing.expect_value(t, capi.stury_xpath_compile(a, bad_p, bad_n, &bad_xp).code, capi.Err_Code.Syntax)
+		bad_xp: ^capi.Query_Handle
+		testing.expect_value(t, capi.stury_query_compile(a, bad_p, bad_n, capi.STURY_QUERY_XPATH, &bad_xp).code, capi.Err_Code.Syntax)
 		testing.expect(t, bad_xp == nil)
-		testing.expect_value(t, capi.stury_xpath_eval(a, nil, xml_p, xml_n, capi.STURY_FORMAT_XML, nil, c_jq_cb, &col).code, capi.Err_Code.Invalid_Arg)
-		capi.stury_xpath_free(nil)
+		testing.expect_value(t, capi.stury_query_eval(a, nil, xml_p, xml_n, capi.STURY_FORMAT_XML, nil, c_jq_cb, &col).code, capi.Err_Code.Invalid_Arg)
+		capi.stury_query_free(nil)
 	}
 
 	// 2. Zstd plain & raw-dictionary round-trip, decompression budget, invalid level, corrupt frame, and nil safety.

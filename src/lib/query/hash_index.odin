@@ -7,6 +7,7 @@ import "base:runtime"
 // row ordinals and lock-free frozen concurrent probing (`hash_index_freeze` + `hash_index_lookup_indices`).
 
 // Extracts the join key from `row`. Returning `ok = false` or `.Absent` skips indexing/matching that row.
+@(private)
 Key_Extractor :: #type proc(ctx: rawptr, h: ^Heap, row: Value) -> (key: Value, ok: bool, status: Status)
 
 @(private = "file")

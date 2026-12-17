@@ -505,6 +505,7 @@ build_provenance_prefix :: proc(
 	path_scratch: ^tape.Node_Path,
 	used_fallback: ^i32 = nil,
 	fb_sheet_coord := "",
+	line_offset: i64 = 0,
 ) -> (prefix: []u8, oom: bool) {
 	strings.builder_reset(prefix_sb)
 	append_each_join_label(&prefix_sb.buf, each_join, cfg.color)
@@ -523,6 +524,9 @@ build_provenance_prefix :: proc(
 		if coord, cok := value_sheet_coord(v, &val_coord_sb); cok {
 			write_coord(prefix_sb, disp_file, coord)
 		} else if pl, pok := query.value_place(h, v); pok {
+			if line_offset != 0 && pl.line > 0 {
+				pl.line = u64(max(i64(pl.line) + line_offset, 1))
+			}
 			where_prefix(prefix_sb, disp_file, pl)
 		} else {
 			if fb_sheet_coord != "" {

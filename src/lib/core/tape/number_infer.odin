@@ -22,7 +22,7 @@ Number_Domain :: enum u8 {
 // without invoking `doc.format.number`.
 @(require_results)
 has_fast_text_numbers :: #force_inline proc "contextless" (doc: ^Document) -> bool {
-	return .Held not_in doc.flags && is_standard_decimal_format(doc.format)
+	return .Held not_in doc.flags && doc.format != nil && .Binary not_in doc.format.caps && .Json_Numbers in doc.format.caps
 }
 
 // Short ASCII decimal scan for unspelled tokens (`t.spelling == 0`, `1..=18` bytes).

@@ -82,7 +82,7 @@ main :: proc() {
 
 | Package | Role |
 | --- | --- |
-| `stury:stury` | Unified facade over all formats: `validate`, `build`, `find`, `scan`, `write`, `format`, `unmarshal`, `marshal`, `diff`, `commit`, `check_schema`, `comments`, `attributes`, `namespace`, `css`, `write_table`, `write_markdown`, `jq_run`, `jsonpath_eval`, `sql_eval`, `embed_registry` |
+| `stury:stury` | Unified facade over all formats: `validate`, `build`, `scan`, `write`, `format`, `unmarshal`, `marshal`, `diff`, `commit`, `check_schema`, `comments`, `attributes`, `namespace`, `css`, `jq_run`, `jsonpath_eval`, `sql_eval`, `embed_registry` |
 | `stury:formats/json` | JSON (RFC 8259), JSONC, and JSON5 |
 | `stury:formats/dsv` | CSV (RFC 4180), TSV, and plain delimited text |
 | `stury:formats/toml` | TOML 1.0 and TOML 1.1 |
@@ -132,7 +132,7 @@ Each format package defines a `Spec` enum, all combined in `stury.Spec` (`engine
 | `stury:formats/parquet` | `.Parquet` |
 | `stury:formats/sheet` | `.Xlsx`, `.Ods` |
 
-Format-specific options pass through `tape.Options.format` (`tape.Dsv_Options`, `tape.Xml_Options`, `tape.Yaml_Options` with `dialect` in `.Core`, `.Json`, `.Failsafe`, or `.Yaml_1_1` and optional `no_merge`, and `tape.Sheet_Options` with `sheet`, `header_row` (1-based header worksheet row, 0 = first row), `no_header`, `all_sheets`, and `flags` (`Skip_Hidden_Sheets`/`Skip_Hidden_Rows`/`Skip_Hidden_Cols`; hidden content is included by default)). XLSX/ODS date/time cells surface as native `.Dates` values (`tape.date_kind`) and round-trip to Excel serials / ODF date values on write; spreadsheet writes are value-only and report dropped formulas/merges/styles/hidden state in their `dropped` facts. Passing options belonging to another format family returns `tape.Bad_Option`. For YAML, `validate` and `walk` accept YAML 1.2 complex collection keys (`? [a, b]: c`) while `build`/`scan`/`find` require scalar keys, and recursive aliases (`&a [*a]`) are refused as `Alias_Cycle`.
+Format-specific options pass through `tape.Options.format` (`tape.Dsv_Options`, `tape.Xml_Options`, `tape.Yaml_Options` with `dialect` in `.Core`, `.Json`, `.Failsafe`, or `.Yaml_1_1` and optional `no_merge`, and `tape.Sheet_Options` with `sheet`, `header_row` (1-based header worksheet row, 0 = first row), `no_header`, `all_sheets`, and `flags` (`Skip_Hidden_Sheets`/`Skip_Hidden_Rows`/`Skip_Hidden_Cols`; hidden content is included by default)). XLSX/ODS date/time cells surface as native `.Dates` values (`tape.date_kind`) and round-trip to Excel serials / ODF date values on write; spreadsheet writes are value-only and report dropped formulas/merges/styles/hidden state in their `dropped` facts. Passing options belonging to another format family returns `tape.Bad_Option`. For YAML, `validate` and `walk` accept YAML 1.2 complex collection keys (`? [a, b]: c`) while `build`/`scan` require scalar keys, and recursive aliases (`&a [*a]`) are refused as `Alias_Cycle`.
 
 `stury.format_by_name(name)`, `stury.format_of_path(path)`, and `stury.detect_format(bytes)` look up or detect formats dynamically (`toml` and `.toml` map to `toml.Spec.Toml_1_1`, matching the `stury:formats/toml` package default, `stury:engine`, and the CLI).
 
@@ -215,8 +215,7 @@ For XML documents, `tape.member(r, node, "{urn:ns}local")` also resolves Clark-n
 
 When you only need a subset of fields from a large document, avoid building the entire tape:
 
-- **`find`**: extracts the first value reached by a single `[]tape.Step` path (`Name`, `Index`, `All`, `Slice`, `Descend`) with minimal or zero allocation.
-- **`scan`**: compiles multiple paths into a `tape.Demand` with per-path `tape.Grain` (`.Whole`, `.Keys`, `.Exists`) and builds a partial `tape.Document` containing only demanded subtrees while validating skipped regions on row-oriented formats. On columnar formats (`stury:formats/parquet` and `stury:formats/arrow`), a column-pruned `scan` (or projection query) skips unread column chunks without decoding or judging their contents; use `validate` or a full `build` to validate every column.
+- **`scan`**: compiles one or more `[]tape.Step` paths (`Name`, `Index`, `All`, `Slice`, `Descend`) into a `tape.Demand` with per-path `tape.Grain` (`.Whole`, `.Keys`, `.Exists`) and builds a partial `tape.Document` containing only demanded subtrees while validating skipped regions on row-oriented formats. On columnar formats (`stury:formats/parquet` and `stury:formats/arrow`), a column-pruned `scan` (or projection query) skips unread column chunks without decoding or judging their contents; use `validate` or a full `build` to validate every column.
 
 ```odin
 import "stury:formats/json"
@@ -270,7 +269,7 @@ defer stury.destroy_commit_result(&res)
 // `res.bytes` holds the updated JSONC bytes with untouched comments preserved.
 ```
 
-Use `stury.commit_document(&ov)` when you also want an incrementally spliced `tape.Document` back without re-parsing untouched spans. For low-level container mutations (`del_path`, `set_fact`, `insert_member`, `insert_element`, etc.), import `stury:lib/ops/edit` directly.
+For low-level container mutations (`del_path`, `set_fact`, `insert_member`, `insert_element`, etc.), import `stury:lib/ops/edit` directly.
 
 ## Typed `unmarshal` and `marshal`
 
@@ -295,7 +294,7 @@ err := json.unmarshal(src, &cfg, .Json)
 
 ## Records and `host.Pool`
 
-Framed inputs (`.Lines` for NDJSON/DSV, `.Seq` for RFC 7464, `.Concatenated` for multi-doc YAML/CBOR/MessagePack/JSON, `.Elements` and `.Members` for container slicing) iterate in batches with `records_open`, `records_validate`, `records_find`, and `records_scan`:
+Framed inputs (`.Lines` for NDJSON/DSV, `.Seq` for RFC 7464, `.Concatenated` for multi-doc YAML/CBOR/MessagePack/JSON, `.Elements` and `.Members` for container slicing) iterate in batches with `records_open`, `records_validate`, `records_next`, and `records_scan`:
 
 ```odin
 import "stury:host"
@@ -309,15 +308,13 @@ defer host.pool_destroy(&pool)
 r := json.records_open(ndjson_src, .Lines, .Json, {runner = &pool.runner})
 defer json.destroy(&r)
 
-path := [?]tape.Step{tape.Name("id")}
 recs: [64]tape.Record
-ans:  [64]tape.Span_Answer
 for {
-	n := json.records_find(&r, path[:], recs[:], ans[:])
+	n := json.records_next(&r, recs[:])
 	if n == 0 { break }
 	for i in 0 ..< n {
-		if ans[i].outcome == .Found {
-			_ = recs[i]
+		if recs[i].err == nil {
+			_ = ndjson_src[recs[i].lo:recs[i].hi]
 		}
 	}
 }
@@ -456,7 +453,7 @@ Use `model.Registry` to register naming conventions, default values, factories, 
 
 ## Table and Markdown rendering (`stury:render`)
 
-`stury:render` (also forwarded as `stury.write_table` / `stury.write_markdown`) renders a `tape.Document` (or a slice of documents via `render.write_table_docs` / `render.write_markdown_docs`) into aligned plain-text columns or GitHub-Flavored Markdown pipe tables, right-aligning numeric columns automatically:
+`stury:render` renders a `tape.Document` (or a slice of documents via `render.write_docs`) into aligned plain-text columns or GitHub-Flavored Markdown pipe tables, right-aligning numeric columns automatically:
 
 ```odin
 import "core:fmt"
@@ -468,13 +465,13 @@ doc, err := stury.build(src, json.Spec.Json)
 if err != nil { return }
 defer stury.destroy(&doc)
 
-tbl, terr := render.write_table(&doc, {sort_keys = true})
+tbl, terr := render.write(&doc, .Table, {sort_keys = true})
 if terr == nil {
 	defer delete(tbl)
 	fmt.print(string(tbl))
 }
 
-md, merr := render.write_markdown(&doc, {compact = true})
+md, merr := render.write(&doc, .Markdown, {compact = true})
 if merr == nil {
 	defer delete(md)
 	fmt.print(string(md))

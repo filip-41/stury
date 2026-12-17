@@ -514,16 +514,14 @@ piece_end :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw
 	if open > 0 {
 		intrinsics.mem_copy_non_overlapping(raw_data(s.levels), w.stack, open * size_of(u32))
 	}
-	if GAPS {
-		if s.gaps == nil {
-			gaps, err := new(Gaps, s.opened.allocator)
-			if err != nil || gaps == nil {
-				return hook.walk_result(s.last, hook.WALK_NO_MEMORY)
-			}
-			s.gaps = gaps
+	if s.gaps == nil {
+		gaps, err := new(Gaps, s.opened.allocator)
+		if err != nil || gaps == nil {
+			return hook.walk_result(s.last, hook.WALK_NO_MEMORY)
 		}
-		s.gaps^ = w.gaps
+		s.gaps = gaps
 	}
+	s.gaps^ = w.gaps
 	s.regs, s.steps, s.nodes, s.tolerated = w.regs^, w.steps[0], w.nodes[0], w.tolerated
 	when .Skips in C {
 		s.rested = w.rested

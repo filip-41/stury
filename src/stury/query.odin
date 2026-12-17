@@ -3,6 +3,7 @@ package stury
 import "base:intrinsics"
 import "base:runtime"
 import "core:strings"
+import "core:time"
 import "stury:engine"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
@@ -129,6 +130,153 @@ extract_query_outcome :: proc(
 	return
 }
 
+@(private = "file")
+prepare_query_input :: proc(
+	src: []u8,
+	spec: Spec,
+	opts: Query_Options,
+	allocator: runtime.Allocator,
+	res: ^Query_Result,
+) -> (eff_src: []u8, owned_src: bool, merged_budget: tape.Budget, ok: bool) {
+	if opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0 {
+		res.err, res.cancelled = .Stopped, true
+		return nil, false, {}, false
+	}
+	merged_budget = tape.merge_budget(opts.read.budget, opts.budget)
+	dec, _, is_owned, derr := engine.maybe_decompress(src, spec, engine.decompress_opts_for_budget(merged_budget), allocator)
+	if derr != .None {
+		res.err, res.read_err = decompress_query_err(derr)
+		return nil, false, merged_budget, false
+	}
+	return dec, is_owned, merged_budget, true
+}
+
+@(private = "file")
+Session_Run_Args :: struct {
+	plan:                 ^query.Plan,
+	spec:                 Spec,
+	eff_src:              []u8,
+	merged_budget:        tape.Budget,
+	t_all:                time.Tick,
+	t_read:               time.Tick,
+	load_aux:             bool,
+	disable_direct_extra: bool,
+	serial_eval:          bool,
+	emit:                 engine.Emitter,
+	sql_prog:             ^Sql_Program,
+	sql_framed:           bool,
+}
+
+@(private = "file")
+run_session_query :: proc(
+	s: ^Query_Session,
+	args: Session_Run_Args,
+	opts: Query_Options,
+	allocator: runtime.Allocator,
+	res: ^Query_Result,
+) {
+	track_stats := opts.stats != nil
+	if args.load_aux && len(opts.aux) > 0 {
+		aux_set, lres := engine.load_aux_sources(args.plan, opts.aux, allocator)
+		if lres.err != .None {
+			res.err = map_exec_error({err = lres.err, read_err = lres.read_err}, .None, args.merged_budget)
+			res.read_err = lres.read_err
+			return
+		}
+		s.aux_set, s.has_aux = aux_set, true
+		if args.sql_prog != nil && (args.sql_prog.exec_mode == .Row_Stream_With_Aux || sql_is_parallel_pipeline(args.sql_prog)) {
+			session_build_sql_join_cache(s, allocator)
+		}
+	}
+	if track_stats {
+		opts.stats.read_ms += engine.stats_tick_ms(args.t_read)
+	}
+
+	serial_eval := args.serial_eval || (args.sql_prog != nil && s.has_aux && s.sql_shared_joins == nil)
+	t_plan := engine.stats_tick_now() if track_stats else {}
+	eff_read, dec := query_route(
+		args.plan,
+		args.spec,
+		opts.framing,
+		opts.read,
+		opts.budget,
+		len(args.eff_src),
+		session_avail_callbacks(s, args.plan),
+		disable_direct_extra = args.disable_direct_extra,
+		serial_eval_ctx = serial_eval,
+		where_mode = opts.want_paths,
+	)
+	if track_stats {
+		opts.stats.plan_ms += engine.stats_tick_ms(t_plan)
+	}
+
+	w, wok := session_new_worker(s, s.locked_alloc)
+	if !wok {
+		res.err = s.merge.err_query_kind if (s.merge.has_err && s.merge.err_query_kind != .None) else (.Exceeded if args.merged_budget.memory > 0 else .No_Memory)
+		if s.merge.err_msg != "" {
+			if cl, cerr := strings.clone(s.merge.err_msg, allocator); cerr == nil && len(cl) > 0 {
+				res.message, res.message_owned = cl, true
+			}
+		}
+		return
+	}
+	defer session_free_worker(w)
+	if args.sql_prog != nil {
+		w.sql_framed = args.sql_framed
+		w.sql_reset_on_taint = dec.framing == .Single
+	}
+
+	eres: engine.Exec_Result
+	emitted: u64
+	if args.sql_prog != nil && !sql_uses_main_input(args.sql_prog) {
+		t_eval := engine.stats_tick_now() if track_stats else {}
+		eres.err = session_eval_sql_value(w, query.NULL, false, {}, args.emit)
+		emitted = w.out_count
+		if track_stats {
+			opts.stats.eval_ms += engine.stats_tick_ms(t_eval)
+			opts.stats.bytes_in = u64(len(args.eff_src))
+			opts.stats.records_matched = emitted
+		}
+	} else {
+		eres = session_execute_bytes(s, w, args.plan, &dec, args.eff_src, {
+			read            = eff_read,
+			runner          = eff_read.runner,
+			emit            = args.emit,
+			disable_workers = serial_eval,
+			stats           = opts.stats,
+		})
+		emitted = eres.emitted
+	}
+	if args.sql_prog != nil {
+		// Internal SQL LIMIT stops engine scanning early without representing a caller-initiated stop.
+		if eres.err == .Stopped && w.sql_run.limit_reached && s.merge.err_query_kind != .Write_Error && w.err_query_kind != .Write_Error {
+			eres.err = .None
+		}
+		if eres.err == .None && args.sql_prog.exec_mode == .Pipeline {
+			t_pipe := engine.stats_tick_now() if track_stats else {}
+			extra, fee := session_finish_sql_pipeline(w, args.emit)
+			if track_stats {
+				opts.stats.eval_ms += engine.stats_tick_ms(t_pipe)
+			}
+			emitted += extra
+			if fee != .None {
+				eres.err = fee
+			}
+		}
+	}
+	if track_stats {
+		opts.stats.elapsed_ms += engine.stats_tick_ms(args.t_all)
+	}
+	res.emitted = emitted
+	res.err, res.read_err, res.message, res.message_owned = extract_query_outcome(s, w, eres, args.merged_budget, allocator)
+	if res.err == .Halted {
+		res.halt_code = s.merge.halt_code if (s.merge.has_err && s.merge.err_kind == .Halted) else w.halt_code
+	}
+	if eres.err == .Stopped {
+		res.cancelled = (s.merge.cancelled || w.cancelled) && opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0
+	}
+}
+
 // Runs compiled jq program `prog` against `src` in `spec` using `Query_Session` routing and emits compact JSON outputs to `emit`.
 // Caller frees any owned error message with `query_result_destroy(&res)`.
 @(require_results)
@@ -150,23 +298,12 @@ jq_run :: proc(
 		res.err, res.message = .Bad_Option, "invalid format spec"
 		return res
 	}
-	if opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0 {
-		res.err, res.cancelled = .Stopped, true
-		return res
-	}
-
-	track_stats := opts.stats != nil
-	t_all := engine.stats_tick_now() if track_stats else {}
-	merged_budget := tape.merge_budget(opts.read.budget, opts.budget)
-	t_read := engine.stats_tick_now() if track_stats else {}
-	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, engine.decompress_opts_for_budget(merged_budget), allocator)
-	if derr != .None {
-		res.err, res.read_err = decompress_query_err(derr)
-		return res
-	}
+	t_all := engine.stats_tick_now() if opts.stats != nil else {}
+	t_read := engine.stats_tick_now() if opts.stats != nil else {}
+	eff_src, owned_src, merged_budget, ok := prepare_query_input(src, spec, opts, allocator, &res)
+	if !ok { return res }
 	defer if owned_src { delete(eff_src, allocator) }
 
-	serial_eval := opts.want_paths || merged_budget.memory > 0 || merged_budget.steps > 0 || len(opts.vars) > 0 || len(opts.aux) > 0
 	s: Query_Session
 	session_init_jq(&s, prog.prog, &prog.plan, {
 		budget          = merged_budget,
@@ -181,61 +318,18 @@ jq_run :: proc(
 	}, allocator)
 	defer session_destroy(&s)
 
-	if len(opts.aux) > 0 {
-		aux_set, lres := engine.load_aux_sources(&prog.plan.contract, opts.aux, allocator)
-		if lres.err != .None {
-			res.err = map_exec_error({err = lres.err, read_err = lres.read_err}, .None, merged_budget)
-			res.read_err = lres.read_err
-			return res
-		}
-		s.aux_set, s.has_aux = aux_set, true
-	}
-	if track_stats {
-		opts.stats.read_ms += engine.stats_tick_ms(t_read)
-	}
-
-	t_plan := engine.stats_tick_now() if track_stats else {}
-	eff_read, dec := query_route(
-		&prog.plan.contract,
-		spec,
-		opts.framing,
-		opts.read,
-		opts.budget,
-		len(eff_src),
-		session_avail_callbacks(&s, &prog.plan.contract),
+	run_session_query(&s, {
+		plan                 = &prog.plan.contract,
+		spec                 = spec,
+		eff_src              = eff_src,
+		merged_budget        = merged_budget,
+		t_all                = t_all,
+		t_read               = t_read,
+		load_aux             = true,
 		disable_direct_extra = opts.want_paths || opts.cancel != nil || len(opts.vars) > 0 || len(opts.aux) > 0 || opts.hooks.value_emit != nil,
-		serial_eval_ctx = serial_eval,
-		where_mode = opts.want_paths,
-	)
-	if track_stats {
-		opts.stats.plan_ms += engine.stats_tick_ms(t_plan)
-	}
-
-	w, wok := session_new_worker(&s, s.locked_alloc)
-	if !wok {
-		res.err = .Exceeded if merged_budget.memory > 0 else .No_Memory
-		return res
-	}
-	defer session_free_worker(w)
-
-	eres := session_execute_bytes(&s, w, &prog.plan.contract, &dec, eff_src, {
-		read            = eff_read,
-		runner          = eff_read.runner,
-		emit            = {fn = emit, data = emit_ctx},
-		disable_workers = serial_eval,
-		stats           = opts.stats,
-	})
-	if track_stats {
-		opts.stats.elapsed_ms += engine.stats_tick_ms(t_all)
-	}
-	res.emitted = eres.emitted
-	res.err, res.read_err, res.message, res.message_owned = extract_query_outcome(&s, w, eres, merged_budget, allocator)
-	if res.err == .Halted {
-		res.halt_code = s.merge.halt_code if (s.merge.has_err && s.merge.err_kind == .Halted) else w.halt_code
-	}
-	if eres.err == .Stopped {
-		res.cancelled = (s.merge.cancelled || w.cancelled) && opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0
-	}
+		serial_eval          = opts.want_paths || merged_budget.memory > 0 || merged_budget.steps > 0 || len(opts.vars) > 0 || len(opts.aux) > 0,
+		emit                 = {fn = emit, data = emit_ctx},
+	}, opts, allocator, &res)
 	return res
 }
 
@@ -276,32 +370,11 @@ jsonpath_eval :: proc(
 		res.err, res.message = .Bad_Option, "invalid jsonpath program or format spec"
 		return res
 	}
-	if opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0 {
-		res.err, res.cancelled = .Stopped, true
-		return res
-	}
-
-	track_stats := opts.stats != nil
-	t_all := engine.stats_tick_now() if track_stats else {}
-	merged_budget := tape.merge_budget(opts.read.budget, opts.budget)
-	t_read := engine.stats_tick_now() if track_stats else {}
-	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, engine.decompress_opts_for_budget(merged_budget), allocator)
-	if derr != .None {
-		res.err, res.read_err = decompress_query_err(derr)
-		return res
-	}
+	t_all := engine.stats_tick_now() if opts.stats != nil else {}
+	t_read := engine.stats_tick_now() if opts.stats != nil else {}
+	eff_src, owned_src, merged_budget, ok := prepare_query_input(src, spec, opts, allocator, &res)
+	if !ok { return res }
 	defer if owned_src { delete(eff_src, allocator) }
-	if track_stats {
-		opts.stats.read_ms += engine.stats_tick_ms(t_read)
-	}
-
-	// Direct projection does not compute RFC 9535 normalized paths or enforce evaluator step/heap budgets.
-	serial_eval := opts.want_paths || merged_budget.memory > 0 || merged_budget.steps > 0
-	t_plan := engine.stats_tick_now() if track_stats else {}
-	eff_read, dec := query_route(&prog.plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), jsonpath_avail_callbacks(prog, opts.want_paths), disable_direct_extra = opts.want_paths || opts.hooks.value_emit != nil, serial_eval_ctx = serial_eval, where_mode = opts.want_paths)
-	if track_stats {
-		opts.stats.plan_ms += engine.stats_tick_ms(t_plan)
-	}
 
 	jctx := Jp_Api_Emit_Ctx{fn = emit, data = emit_ctx}
 	s: Query_Session
@@ -316,28 +389,18 @@ jsonpath_eval :: proc(
 	}, allocator)
 	defer session_destroy(&s)
 
-	w, wok := session_new_worker(&s, s.locked_alloc)
-	if !wok {
-		res.err = .Exceeded if merged_budget.memory > 0 else .No_Memory
-		return res
-	}
-	defer session_free_worker(w)
-
-	eres := session_execute_bytes(&s, w, &prog.plan, &dec, eff_src, {
-		read            = eff_read,
-		runner          = eff_read.runner,
-		emit            = {fn = jp_api_bridge_emit, data = &jctx},
-		disable_workers = serial_eval,
-		stats           = opts.stats,
-	})
-	if track_stats {
-		opts.stats.elapsed_ms += engine.stats_tick_ms(t_all)
-	}
-	res.emitted = eres.emitted
-	res.err, res.read_err, res.message, res.message_owned = extract_query_outcome(&s, w, eres, merged_budget, allocator)
-	if eres.err == .Stopped {
-		res.cancelled = (s.merge.cancelled || w.cancelled) && opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0
-	}
+	// Direct projection does not compute RFC 9535 normalized paths or enforce evaluator step/heap budgets.
+	run_session_query(&s, {
+		plan                 = &prog.plan,
+		spec                 = spec,
+		eff_src              = eff_src,
+		merged_budget        = merged_budget,
+		t_all                = t_all,
+		t_read               = t_read,
+		disable_direct_extra = opts.want_paths || opts.hooks.value_emit != nil,
+		serial_eval          = opts.want_paths || merged_budget.memory > 0 || merged_budget.steps > 0,
+		emit                 = {fn = jp_api_bridge_emit, data = &jctx},
+	}, opts, allocator, &res)
 	return res
 }
 
@@ -358,24 +421,14 @@ sql_eval :: proc(
 		res.err, res.message = .Bad_Option, "invalid sql program or format spec"
 		return res
 	}
-	if opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0 {
-		res.err, res.cancelled = .Stopped, true
-		return res
-	}
-
-	track_stats := opts.stats != nil
-	t_all := engine.stats_tick_now() if track_stats else {}
+	t_all := engine.stats_tick_now() if opts.stats != nil else {}
 	// `.Concatenated` intentionally stays unframed so single top-level arrays still unpack as SQL rows.
 	is_framed := opts.framing == .Lines || opts.framing == .Seq || opts.framing == .Elements || opts.framing == .Members
 	plan := sql.plan_for_framing(prog, is_framed)
 
-	merged_budget := tape.merge_budget(opts.read.budget, opts.budget)
-	t_read := engine.stats_tick_now() if track_stats else {}
-	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, engine.decompress_opts_for_budget(merged_budget), allocator)
-	if derr != .None {
-		res.err, res.read_err = decompress_query_err(derr)
-		return res
-	}
+	t_read := engine.stats_tick_now() if opts.stats != nil else {}
+	eff_src, owned_src, merged_budget, ok := prepare_query_input(src, spec, opts, allocator, &res)
+	if !ok { return res }
 	defer if owned_src { delete(eff_src, allocator) }
 
 	s: Query_Session
@@ -391,85 +444,21 @@ sql_eval :: proc(
 	}, allocator)
 	defer session_destroy(&s)
 
-	if len(opts.aux) > 0 {
-		aux_set, lres := engine.load_aux_sources(plan, opts.aux, allocator)
-		if lres.err != .None {
-			res.err = map_exec_error({err = lres.err, read_err = lres.read_err}, .None, merged_budget)
-			res.read_err = lres.read_err
-			return res
-		}
-		s.aux_set, s.has_aux = aux_set, true
-		if prog.exec_mode == .Row_Stream_With_Aux || sql_is_parallel_pipeline(prog) {
-			session_build_sql_join_cache(&s, allocator)
-		}
-	}
-	if track_stats {
-		opts.stats.read_ms += engine.stats_tick_ms(t_read)
-	}
-
 	can_par_pipe := sql_is_parallel_pipeline(prog)
-	serial_eval := opts.want_paths || (prog.exec_mode == .Pipeline && !can_par_pipe) || (s.has_aux && s.sql_shared_joins == nil) || opts.embed_host != nil || merged_budget.memory > 0 || merged_budget.steps > 0
-	t_plan := engine.stats_tick_now() if track_stats else {}
-	eff_read, dec := query_route(plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), session_avail_callbacks(&s, plan), disable_direct_extra = opts.want_paths || opts.cancel != nil || opts.hooks.value_emit != nil, serial_eval_ctx = serial_eval, where_mode = opts.want_paths)
-	if track_stats {
-		opts.stats.plan_ms += engine.stats_tick_ms(t_plan)
-	}
-
-	w, wok := session_new_worker(&s, s.locked_alloc)
-	if !wok {
-		res.err = s.merge.err_query_kind if (s.merge.has_err && s.merge.err_query_kind != .None) else (.Exceeded if merged_budget.memory > 0 else .No_Memory)
-		if s.merge.err_msg != "" {
-			if cl, cerr := strings.clone(s.merge.err_msg, allocator); cerr == nil && len(cl) > 0 {
-				res.message, res.message_owned = cl, true
-			}
-		}
-		return res
-	}
-	defer session_free_worker(w)
-	w.sql_framed = is_framed
-	w.sql_reset_on_taint = dec.framing == .Single
-
-	eres: engine.Exec_Result
-	emitted: u64
-	if !sql_uses_main_input(prog) {
-		t_eval := engine.stats_tick_now() if track_stats else {}
-		eres.err = session_eval_sql_value(w, query.NULL, false, {}, {fn = emit, data = emit_ctx})
-		emitted = w.out_count
-		if track_stats {
-			opts.stats.eval_ms += engine.stats_tick_ms(t_eval)
-			opts.stats.bytes_in = u64(len(eff_src))
-			opts.stats.records_matched = emitted
-		}
-	} else {
-		eres = session_execute_bytes(&s, w, plan, &dec, eff_src, {
-			read            = eff_read,
-			runner          = eff_read.runner,
-			emit            = {fn = emit, data = emit_ctx},
-			disable_workers = serial_eval,
-			stats           = opts.stats,
-		})
-		emitted = eres.emitted
-	}
-	// Internal SQL LIMIT stops engine scanning early without representing a caller-initiated stop.
-	if eres.err == .Stopped && w.sql_run.limit_reached && s.merge.err_query_kind != .Write_Error && w.err_query_kind != .Write_Error {
-		eres.err = .None
-	}
-	if eres.err == .None && prog.exec_mode == .Pipeline {
-		t_pipe := engine.stats_tick_now() if track_stats else {}
-		extra, fee := session_finish_sql_pipeline(w, {fn = emit, data = emit_ctx})
-		if track_stats {
-			opts.stats.eval_ms += engine.stats_tick_ms(t_pipe)
-		}
-		emitted += extra
-		if fee != .None {
-			eres.err = fee
-		}
-	}
-	if track_stats {
-		opts.stats.elapsed_ms += engine.stats_tick_ms(t_all)
-	}
-	res.emitted = emitted
-	res.err, res.read_err, res.message, res.message_owned = extract_query_outcome(&s, w, eres, merged_budget, allocator)
+	run_session_query(&s, {
+		plan                 = plan,
+		spec                 = spec,
+		eff_src              = eff_src,
+		merged_budget        = merged_budget,
+		t_all                = t_all,
+		t_read               = t_read,
+		load_aux             = true,
+		disable_direct_extra = opts.want_paths || opts.cancel != nil || opts.hooks.value_emit != nil,
+		serial_eval          = opts.want_paths || (prog.exec_mode == .Pipeline && !can_par_pipe) || opts.embed_host != nil || merged_budget.memory > 0 || merged_budget.steps > 0,
+		emit                 = {fn = emit, data = emit_ctx},
+		sql_prog             = prog,
+		sql_framed           = is_framed,
+	}, opts, allocator, &res)
 	return res
 }
 
@@ -524,17 +513,8 @@ xpath_eval :: proc(
 		res.err, res.message = .Bad_Option, "invalid xpath program or format spec"
 		return res
 	}
-	if opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0 {
-		res.err, res.cancelled = .Stopped, true
-		return res
-	}
-
-	merged_budget := tape.merge_budget(opts.read.budget, opts.budget)
-	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, engine.decompress_opts_for_budget(merged_budget), allocator)
-	if derr != .None {
-		res.err, res.read_err = decompress_query_err(derr)
-		return res
-	}
+	eff_src, owned_src, merged_budget, ok := prepare_query_input(src, spec, opts, allocator, &res)
+	if !ok { return res }
 	defer if owned_src { delete(eff_src, allocator) }
 
 	eff_read := opts.read
@@ -607,7 +587,7 @@ xpath_eval_doc :: proc(
 	h: ^query.Heap,
 	doc: ^tape.Document,
 	d_block: ^query.Doc_Block,
-	emit: query.Embed_Emit_Proc,
+	emit: query.Emit_Proc,
 	emit_ctx: rawptr = nil,
 	opts := Query_Options{},
 ) -> (err: Query_Error, msg: string) {

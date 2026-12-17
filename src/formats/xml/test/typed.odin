@@ -145,7 +145,7 @@ basic_and_nested_structs_and_primitives :: proc(t: ^testing.T) {
 		x: int,
 	}
 	other: Other
-	testing.expect_value(t, xml.unmarshal(transmute([]u8)string(`<x>1</x>`), &other, read = {plan = &plan}), xml.Error(xml.Bad_Option{"plan"}))
+	testing.expect_value(t, xml.unmarshal(transmute([]u8)string(`<x>1</x>`), &other, read = {plan = &plan}), tape.Error(tape.Bad_Option{"plan"}))
 
 	// Copied empty strings are the zero string (no allocation to leak).
 	Empty_S :: struct {
@@ -191,13 +191,13 @@ repeated_elements_slices_dynamic_and_fixed_arrays :: proc(t: ^testing.T) {
 
 	// Non-adjacent repeated elements preserve document order.
 	src := `<r><item id="1"><name>a</name></item><tag>t1</tag><mid>center</mid><item id="2"><name>b</name></item><tag>t2</tag><fixed>10</fixed><fixed>20</fixed><fixed>30</fixed><rgb>1</rgb><rgb>2</rgb><rgb>3</rgb></r>`
-	for arr_mode in ([]xml.Xml_Arrays{.Auto, .Always}) {
+	for arr_mode in ([]tape.Xml_Arrays{.Auto, .Always}) {
 		for infer in ([]bool{false, true}) {
 			got: Doc
 			err := xml.unmarshal(
 				transmute([]u8)string(src),
 				&got,
-				opts = {format = xml.Xml_Options{infer = infer, arrays = arr_mode}},
+				opts = {format = tape.Xml_Options{infer = infer, arrays = arr_mode}},
 				allocator = context.temp_allocator,
 			)
 			testing.expect_value(t, err, nil)

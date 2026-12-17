@@ -141,7 +141,6 @@ plan_sources_serial_hints_and_explain :: proc(t: ^testing.T) {
 		{`.items[] | .id`, .Stream, {tape.Name("items")}, true, false, true, {{"id", .Whole}}},
 		{`[.items[] | .val] | add`, .Collect, nil, true, true, false, {{"val", .Whole}}},
 		{`.items | length`, .Length, {tape.Name("items")}, false, false, false, nil},
-		{`reduce .items[] as $x (0; . + $x.n)`, .Reduce, nil, false, false, false, {{"n", .Whole}}},
 		{`.items[] | select(.ok) | .id`, .Stream, nil, true, false, false, {{"ok", .Exists}, {"id", .Whole}}},
 	}) {
 		prog, plan := analyze_src(t, tc.src)
@@ -177,16 +176,21 @@ plan_sources_serial_hints_and_explain :: proc(t: ^testing.T) {
 		prog, plan := analyze_src(t, `select(.status == "ok")`)
 		defer jq.destroy_program(prog); defer jq.destroy_plan(&plan)
 		testing.expect(t, plan.hints.conditional.active && plan.pred_body != nil)
-		testing.expect_value(t, plan.hints.conditional.cmp.op, query.Compare_Op.Eq)
-		testing.expect(t, tape.steps_equal(plan.hints.conditional.cmp.path, {tape.Name("status")}))
+		cmp, cmp_ok := query.conditional_single_cmp(&plan.hints.conditional)
+		testing.expect(t, cmp_ok)
+		if cmp_ok {
+			testing.expect_value(t, cmp.op, query.Compare_Op.Eq)
+			testing.expect(t, tape.steps_equal(cmp.path, {tape.Name("status")}))
+			testing.expect_value(t, query.text_of(cmp.literal), "ok")
+		}
 		testing.expect(t, has_path(&plan.hints.conditional.pred_demand, {tape.Name("status")}, .Whole))
-		testing.expect_value(t, query.text_of(plan.hints.conditional.cmp.literal), "ok")
 	}
 	{
 		prog, plan := analyze_src(t, `select(.qty | tonumber >= 9000)`)
 		defer jq.destroy_program(prog); defer jq.destroy_plan(&plan)
 		testing.expect(t, plan.hints.conditional.active)
-		testing.expect_value(t, plan.hints.conditional.cmp.op, query.Compare_Op.None)
+		_, cmp_ok := query.conditional_single_cmp(&plan.hints.conditional)
+		testing.expect(t, !cmp_ok)
 		testing.expect(t, has_path(&plan.hints.conditional.pred_demand, {tape.Name("qty")}, .Whole))
 	}
 }
@@ -268,7 +272,7 @@ jq_fast_paths_sub_group_by_and_tally_parity :: proc(t: ^testing.T) {
 		h: query.Heap; query.heap_init(&h, context.allocator); defer query.heap_destroy(&h)
 		inp, ok := read_owned_json(&h, input_json); testing.expect(t, ok)
 
-		run: jq.Run; jq.run_init(&run, prog, &h, nil, steps = steps_budget); defer jq.run_destroy(&run)
+		run: jq.Run; jq.run_init(&run, prog, &h, nil, {steps = steps_budget}); defer jq.run_destroy(&run)
 		outs := Outputs{h = &h, vals = make([dynamic]query.Value, context.allocator)}
 		defer { for v in outs.vals { query.release(&h, v) }; delete(outs.vals) }
 		end := jq.run_value(&run, inp, collect, &outs)
@@ -382,8 +386,7 @@ plan_used_globals_iterative_deep_filter :: proc(t: ^testing.T) {
 	used := jq.used_globals_of(prog); defer delete(used)
 	testing.expect(t, len(used) == 4 && !used[0] && !used[1] && !used[2] && used[3])
 
-	cplan, ok := jq.analyze_with_vars(prog, ext[:]); defer query.destroy_plan(&cplan)
-	testing.expect(t, ok)
+	cplan := jq.analyze(prog, {ext_vars = ext[:]}); defer jq.destroy_plan(&cplan)
 	testing.expect_value(t, cplan.main.mode, query.Demand_Mode.Whole)
 }
 

@@ -174,7 +174,7 @@ chain_then_elements :: proc(depth, elements: int) -> []u8 {
 	return transmute([]u8)strings.concatenate({"[a", strings.repeat(".a", depth - 1, context.temp_allocator), "]\n", strings.repeat("[[b]]\n", elements, context.temp_allocator)}, context.temp_allocator)
 }
 
-// The least time over three runs of a find of the deep table's absent member and a scan of a path into the chain.
+// The least time over three runs of a scan of the deep table's absent member and a scan of a path into the chain.
 @(private = "file")
 time_chain_reads :: proc(t: ^testing.T, depth: int, text: []u8) -> time.Duration {
 	path := make([]tape.Step, depth + 1, context.temp_allocator)
@@ -182,16 +182,20 @@ time_chain_reads :: proc(t: ^testing.T, depth: int, text: []u8) -> time.Duration
 		s = tape.Name("a")
 	}
 	path[depth] = tape.Name("z")
+	dm, _ := tape.demand_of({path})
+	defer tape.destroy(&dm)
 	d, _ := tape.demand_of({{tape.Name("a"), tape.Name("a")}})
 	defer tape.destroy(&d)
 	least := max(time.Duration)
 	for _ in 0 ..< 3 {
 		start := time.tick_now()
-		answer, err := toml.find(text, path)
+		mdoc, err := toml.scan(text, &dm)
 		doc, serr := toml.scan(text, &d)
 		least = min(least, time.tick_since(start))
+		_, mp, _ := tape.answer({&mdoc, nil}, 0, 0)
+		tape.destroy(&mdoc)
 		tape.destroy(&doc)
-		testing.expect(t, err == nil && serr == nil && answer.outcome == .Missing)
+		testing.expect(t, err == nil && serr == nil && mp == .Missing)
 	}
 	return least
 }

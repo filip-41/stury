@@ -45,8 +45,6 @@ reads_nest_past_the_frame :: proc(t: ^testing.T) {
 			doc, err := json.build(text, opts = opts, allocator = allocator)
 			testing.expectf(t, err == nil && len(doc.nodes) == all, "build %d %v: %v %d", depth, objects, err, len(doc.nodes))
 			tape.destroy(&doc)
-			answer, ferr := json.find(text, {tape.Index(-2)}, opts = opts, allocator = allocator)
-			testing.expectf(t, ferr == nil && answer.outcome == .Found && answer.lo == 1 && answer.hi == u64(len(text) - 3), "find %d %v: %v %v", depth, objects, ferr, answer)
 			for step in ([]tape.Step{tape.All{}, tape.Index(-2)}) {
 				d, _ := tape.demand_of({{step}}, allocator = allocator)
 				r, serr := json.scan(text, &d, opts = opts, allocator = allocator)
@@ -93,7 +91,7 @@ refused_levels_are_out_of_memory :: proc(t: ^testing.T) {
 	text := transmute([]u8)nested_in_root(4 * json.WALK_LEVELS, false)
 	testing.expect_value(t, json.validate(text, opts = opts, allocator = {}), runtime.Allocator_Error.Out_Of_Memory)
 	testing.expect_value(t, json.validate(transmute([]u8)nested_in_root(json.WALK_LEVELS, false), allocator = {}), nil)
-	for read in 0 ..< 4 {
+	for read in 0 ..< 3 {
 		for left := 0; ; left += 1 {
 			track: mem.Tracking_Allocator
 			mem.tracking_allocator_init(&track, context.allocator)
@@ -109,8 +107,6 @@ refused_levels_are_out_of_memory :: proc(t: ^testing.T) {
 				doc, err = json.build(text, opts = opts, allocator = allocator)
 				tape.destroy(&doc)
 			case 2:
-				_, err = json.find(text, {tape.Index(-2), tape.Index(0)}, opts = opts, allocator = allocator)
-			case 3:
 				d, _ := tape.demand_of({{tape.Index(-2), tape.Index(0)}})
 				r: tape.Document
 				r, err = json.scan(text, &d, opts = opts, allocator = allocator)
@@ -163,10 +159,6 @@ replay_below_a_deep_path :: proc(t: ^testing.T) {
 	testing.expectf(t, err == nil && answered(&r) == 1 && deep == .Found && node == 151, "%v %v %v", err, node, deep)
 	tape.destroy(&r)
 	tape.destroy(&d)
-	answer, ferr := json.find(transmute([]u8)text, below, allocator = allocator)
-	testing.expectf(t, ferr == nil && answer.outcome == .Found && answer.lo == 1001, "%v %v", ferr, answer)
-	answer, ferr = json.find(transmute([]u8)inner, into, allocator = allocator)
-	testing.expectf(t, ferr == nil && answer.outcome == .Found && answer.lo == 151, "%v %v", ferr, answer)
 	testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "%d blocks live", len(track.allocation_map))
 }
 

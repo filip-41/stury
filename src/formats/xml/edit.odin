@@ -39,7 +39,6 @@ commit :: proc(
 		comment_valid  = xml_comment_valid_cb,
 		spell_content  = xml_spell_content,
 		spell_attr_val = xml_spell_attr_val,
-		validate       = nil,
 		data           = nil,
 	}
 	sync_state: edit.Base_Ref_Attr_Sync

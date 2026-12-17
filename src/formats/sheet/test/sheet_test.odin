@@ -300,7 +300,7 @@ security_zip_bomb_crc_truncation_malformed_xml_and_goal1_parity :: proc(t: ^test
 	testing.expect(t, !det_plain, "plain ZIP must not detect as spreadsheet")
 
 	// Goal 1 parity: EVERY bad case must be refused by validate, build, scan, and records_validate!
-	dem, _ := sheet.demand_of([][]tape.Step{{tape.All{}}})
+	dem, _ := tape.demand_of([][]tape.Step{{tape.All{}}})
 	defer tape.destroy(&dem)
 
 	bad_cases := [?][]u8{bad_crc, trunc_def, bad_method, bad_mt, bad_xml, lying_bomb, huge_decl, trunc_zip, plain_zip}
@@ -322,7 +322,7 @@ security_zip_bomb_crc_truncation_malformed_xml_and_goal1_parity :: proc(t: ^test
 }
 
 @(test)
-scan_records_find_typed_schema_commit_and_cross_format :: proc(t: ^testing.T) {
+scan_records_typed_schema_commit_and_cross_format :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	Person :: struct {
 		id:   i64    `sheet:"id"`,
@@ -357,32 +357,19 @@ scan_records_find_typed_schema_commit_and_cross_format :: proc(t: ^testing.T) {
 
 		// Demand scan.
 		p_name := [2]tape.Step{tape.All{}, tape.Name("name")}
-		dem, derr := sheet.demand_of([][]tape.Step{p_name[:]})
+		dem, derr := tape.demand_of([][]tape.Step{p_name[:]})
 		testing.expect(t, derr == nil, "demand_of failed")
 		defer tape.destroy(&dem)
 
 		sdoc, serr := sheet.scan(bin, &dem, sp)
 		testing.expectf(t, serr == nil, "scan %v failed: %v", sp, serr)
 		defer tape.destroy(&sdoc)
-		rd := sheet.Reader{doc = &sdoc}
-		n2, pres2, _ := sheet.answer(rd, 0, 2)
+		rd := tape.Reader{doc = &sdoc}
+		n2, pres2, _ := tape.answer(rd, 0, 2)
 		testing.expect(t, pres2 == .Found, "answer 2 found")
 		tbuf: [32]u8
 		s2, _ := tape.node_text(&sdoc, sdoc.nodes[n2], tbuf[:])
 		testing.expect_value(t, s2, "Vienna")
-
-		// Find: root, bool scalar, missing, and Not_Addressable on compressed string.
-		a_root, f0 := sheet.find(bin, nil, sp)
-		testing.expect(t, f0 == nil && a_root.outcome == .Found && a_root.kind == .Array, "find root")
-		p_bool := [2]tape.Step{tape.Index(1), tape.Name("ok")}
-		a_bool, fb := sheet.find(bin, p_bool[:], sp)
-		testing.expect(t, fb == nil && a_bool.outcome == .Found && a_bool.kind == .False, "find bool")
-		p_miss := [2]tape.Step{tape.Index(99), tape.Name("ok")}
-		a_miss, fm := sheet.find(bin, p_miss[:], sp)
-		testing.expect(t, fm == nil && a_miss.outcome == .Missing, "find missing")
-		p_str := [2]tape.Step{tape.Index(0), tape.Name("name")}
-		_, fs := sheet.find(bin, p_str[:], sp)
-		testing.expect(t, fs != nil, "find compressed string must return Not_Addressable fault")
 
 		// Streaming records_scan in batches of 2.
 		rec := sheet.records_open(bin, .Elements, sp)
@@ -406,6 +393,15 @@ scan_records_find_typed_schema_commit_and_cross_format :: proc(t: ^testing.T) {
 		defer schema_check.result_destroy(&cres)
 		testing.expectf(t, cres.valid, "schema check %v failed", sp)
 
+		// `opts.format` accepts `tape.Sheet_Options` and rejects foreign format options.
+		cres_opt := sheet.check(bin, &sc.plan, sp, {format = tape.Sheet_Options{}})
+		defer schema_check.result_destroy(&cres_opt)
+		testing.expectf(t, cres_opt.valid, "schema check %v with Sheet_Options failed", sp)
+		cres_bad := sheet.check(bin, &sc.plan, sp, {format = tape.Dsv_Options{}})
+		defer schema_check.result_destroy(&cres_bad)
+		testing.expect(t, !cres_bad.valid && cres_bad.err.kind == .Bad_Option && cres_bad.err.keyword == "format")
+		testing.expect_value(t, cres_bad.err.walk_err, tape.Error(tape.Bad_Option{"format"}))
+
 		// Commit succeeds surgically on both XLSX and ODS.
 		doc, berr := sheet.build(bin, sp)
 		testing.expect(t, berr == nil, "build for commit")
@@ -421,7 +417,7 @@ scan_records_find_typed_schema_commit_and_cross_format :: proc(t: ^testing.T) {
 
 	// Cross-format pipeline: csv -> xlsx -> json -> ods -> parquet -> json.
 	csv_src := "city,pop\nPrague,1300000\nOslo,700000\n"
-	cdoc, ce := dsv.build(transmute([]u8)csv_src, .Csv, {format = dsv.Dsv_Options{infer = true}})
+	cdoc, ce := dsv.build(transmute([]u8)csv_src, .Csv, {format = tape.Dsv_Options{infer = true}})
 	testing.expect(t, ce == nil, "csv build")
 	defer tape.destroy(&cdoc)
 
@@ -1025,10 +1021,6 @@ sheet_nil_allocator_oom_and_atomic_write_to :: proc(t: ^testing.T) {
 		_, s_oom := serr.(runtime.Allocator_Error)
 		testing.expectf(t, s_oom, "%v scan under nil_allocator must return Allocator_Error", sp)
 
-		_, ferr := sheet.find(bin, nil, sp, {}, {}, nil_alloc)
-		_, f_oom := ferr.(runtime.Allocator_Error)
-		testing.expectf(t, f_oom, "%v find under nil_allocator must return Allocator_Error", sp)
-
 		_, _, werr := sheet.write(&jdoc, sp, {}, nil_alloc)
 		_, w_oom := werr.(runtime.Allocator_Error)
 		testing.expectf(t, w_oom, "%v write under nil_allocator must return Allocator_Error", sp)
@@ -1052,7 +1044,7 @@ sheet_nil_allocator_oom_and_atomic_write_to :: proc(t: ^testing.T) {
 
 	// Verify `write_to` emits 0 bytes to sink when a cell fails validation on tabular fast path.
 	bad_csv := "a,b\n1,ok\x01bad\n"
-	cdoc, ce := dsv.build(transmute([]u8)bad_csv, .Csv, {format = dsv.Dsv_Options{infer = true}})
+	cdoc, ce := dsv.build(transmute([]u8)bad_csv, .Csv, {format = tape.Dsv_Options{infer = true}})
 	testing.expect(t, ce == nil)
 	defer tape.destroy(&cdoc)
 	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
@@ -2245,7 +2237,7 @@ xlsx_col_missing_min_skip_hidden_cols_trim_and_explicit_tag_dropped :: proc(t: ^
 
 	// 2. Document with BOTH native `.Dates` AND an explicit non-date `.Tag` fact must keep `.Tag` in `dropped`.
 	yaml_src := "- d: 2026-01-02\n  v: !custom hello\n"
-	ydoc, yerr := yaml.build(transmute([]u8)yaml_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
+	ydoc, yerr := yaml.build(transmute([]u8)yaml_src, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Yaml_1_1}})
 	testing.expectf(t, yerr == nil, "yaml build failed: %v", yerr)
 	defer tape.destroy(&ydoc)
 	testing.expect(t, .Dates in ydoc.flags && .Tag in ydoc.present, "yaml doc must have both .Dates and .Tag")

@@ -794,7 +794,7 @@ fmt_stream_stdin :: proc(
 	bguard: ^Locked_Allocator = nil,
 ) -> (code: int, open_err: bool, io_fatal: bool) {
 	disp := "<stdin>"
-	bs, bok, data_err := open_stdin_byte_stream_ci(ci_rep, nil, o, sp, is_pipe, osink, stderr_w, alloc)
+	bs, bok, data_err := open_stdin_byte_stream_ci(ci_rep, o, sp, is_pipe, osink, stderr_w, alloc)
 	if !bok {
 		return EXIT_RUNTIME if data_err else EXIT_OK, !data_err, false
 	}
@@ -851,7 +851,7 @@ fmt_stream_stdin :: proc(
 		seen_seq_rs := false
 		for {
 			batch, has := byte_stream_next_delim_batch(&bs, delim)
-			if bs.budget_exceeded { _ = out_stream_flush(osink); return report_stream_budget_ci(ci_rep, nil, stderr_w, alloc), false, false }
+			if bs.budget_exceeded { _ = out_stream_flush(osink); return report_stream_budget_ci(ci_rep, stderr_w), false, false }
 			if bs.err != nil {
 				report_stdin_read_error(osink, stderr_w, bs.err)
 				return EXIT_USAGE, false, false
@@ -895,7 +895,7 @@ fmt_stream_stdin :: proc(
 	} else {
 		for {
 			has, start_line, start_col, rerr := byte_stream_next_json_value(&bs, &span_buf, &lines_before, &col_before)
-			if bs.budget_exceeded { _ = out_stream_flush(osink); return report_stream_budget_ci(ci_rep, nil, stderr_w, alloc), false, false }
+			if bs.budget_exceeded { _ = out_stream_flush(osink); return report_stream_budget_ci(ci_rep, stderr_w), false, false }
 			if rerr != nil {
 				report_stdin_read_error(osink, stderr_w, rerr)
 				return EXIT_USAGE, false, false
@@ -1274,7 +1274,7 @@ fmt_one_file :: proc(
 		}
 	}
 	eff_o := o^
-	if !apply_sheet_table_opt(&eff_o, o, sc, e, stderr_w) { return EXIT_USAGE, false, false }
+	if !require_schema_for_table(o, sc, stderr_w) { return EXIT_USAGE, false, false }
 	if out_is_yaml != nil {
 		out_is_yaml^ = to_e.family == .Yaml && eff_o.to_render == .None
 	}
@@ -1547,11 +1547,8 @@ fmt_one_file :: proc(
 			} else {
 				for &d in docs { wdr += doc_fact_kinds(&d) }
 				ropts := cli_render_opts(o)
-				if o.to_render == .Table {
-					wtxt, werr = engine.write_table_docs(docs[:], ropts, dalloc)
-				} else {
-					wtxt, werr = engine.write_markdown_docs(docs[:], ropts, dalloc)
-				}
+				mode: engine.Render_Mode = .Table if o.to_render == .Table else .Markdown
+				wtxt, werr = engine.render_docs(docs[:], mode, ropts, dalloc)
 			}
 			if werr != nil {
 				fcode := report_format_error(fmt_map_budget_err(werr, o, bguard), disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro, ci_rep = ci_rep, no_snippet = no_snip)

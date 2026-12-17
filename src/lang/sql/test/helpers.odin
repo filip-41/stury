@@ -33,6 +33,35 @@ collect_cb :: proc(data: rawptr, v: query.Value) -> bool {
 }
 
 @(private)
+eval_sql :: proc(
+	prog: ^sql_pkg.Program,
+	h: ^query.Heap,
+	root: query.Value,
+	emit: query.Emit_Proc,
+	data: rawptr,
+	aux: []sql_pkg.Aux_Table = nil,
+	opts := sql_pkg.Eval_Options{},
+) -> query.Run_End {
+	run: sql_pkg.Run
+	if init_end := sql_pkg.run_init(&run, prog, h, aux, opts); init_end != .Done {
+		sql_pkg.run_destroy(&run)
+		return init_end
+	}
+	defer sql_pkg.run_destroy(&run)
+	if feed_end := sql_pkg.run_doc(&run, root, is_framed_row = false, emit = emit, data = data); feed_end != .Done {
+		if feed_end == .Stopped && run.limit_reached {
+			return .Done
+		}
+		return feed_end
+	}
+	fin_end := sql_pkg.run_finish(&run, emit, data)
+	if fin_end == .Stopped && run.limit_reached {
+		return .Done
+	}
+	return fin_end
+}
+
+@(private)
 Sql_Case :: struct {
 	sql:          string,
 	doc:          string,

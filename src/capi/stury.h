@@ -12,17 +12,16 @@
  *   allocated in an arena remain valid until `stury_arena_reset` or
  *   `stury_arena_free`.
  * - Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`,
- *   `stury_jq_t`, `stury_jsonpath_t`, `stury_sql_t`, `stury_xpath_t`,
- *   `stury_html_rewriter_t`, `stury_zstd_dict_t`) own their internal storage
- *   on the library allocator and are freed independently via their matching
- *   `*_free` functions, so resetting or freeing a `stury_arena_t` never
- *   invalidates them.
+ *   `stury_query_t`, `stury_html_rewriter_t`, `stury_zstd_dict_t`) own their
+ *   internal storage on the library allocator and are freed independently via
+ *   their matching `*_free` functions, so resetting or freeing a `stury_arena_t`
+ *   never invalidates them.
  * - `stury_doc_t` borrows its input byte slice `src`; the caller must keep `src`
  *   alive for the lifetime of the document, and must keep `doc` alive for the
  *   lifetime of any `stury_overlay_t` created over it.
- * - Compiled schemas, jq programs, JSONPath programs, SQL programs, XPath
- *   programs, Zstandard dictionaries, and built documents are immutable and
- *   safe to share concurrently across threads.
+ * - Compiled schemas, query programs (jq, JSONPath, SQL, XPath), Zstandard
+ *   dictionaries, and built documents are immutable and safe to share
+ *   concurrently across threads.
  * - Wherever `stury_arena_t *a` is used only for error messages (i.e. all calls
  *   except `stury_write`, `stury_fmt_range`,
  *   `stury_overlay_commit`, `stury_inspect`, `stury_schema_check` when
@@ -30,10 +29,9 @@
  *   `stury_diff`, `stury_zstd_decompress`, and `stury_zstd_compress`, which
  *   allocate output buffers in `a`), passing `a == NULL` is allowed and falls
  *   back to static NUL-terminated error strings.
- * - Callback slices (`bytes`, `norm_path`) delivered to `stury_emit_fn` and
- *   `stury_jsonpath_emit_fn` are borrowed only for the duration of the callback
- *   invocation and are NOT guaranteed to be NUL-terminated; callers that keep
- *   them must copy `len` bytes.
+ * - Callback slices (`bytes`) delivered to `stury_emit_fn` are borrowed only for
+ *   the duration of the callback invocation and are NOT guaranteed to be
+ *   NUL-terminated; callers that keep them must copy `len` bytes.
  */
 
 #ifndef STURY_H
@@ -77,10 +75,7 @@ typedef struct stury_arena    stury_arena_t;    /* Caller-owned dynamic arena */
 typedef struct stury_doc      stury_doc_t;      /* Parsed document (freed by stury_doc_free) */
 typedef struct stury_overlay  stury_overlay_t;  /* Sparse format-preserving edit overlay */
 typedef struct stury_schema   stury_schema_t;   /* Compiled schema plan (JSON Schema Drafts 4-2020-12, SQL DDL, XSD, or DTD) */
-typedef struct stury_jq       stury_jq_t;       /* Compiled jq program */
-typedef struct stury_jsonpath stury_jsonpath_t; /* Compiled RFC 9535 JSONPath program */
-typedef struct stury_sql      stury_sql_t;      /* Compiled stateless SQL program */
-typedef struct stury_xpath         stury_xpath_t;         /* Compiled W3C XPath 1.0 program */
+typedef struct stury_query         stury_query_t;         /* Compiled query program (jq, JSONPath, SQL, or XPath) */
 typedef struct stury_html_rewriter stury_html_rewriter_t; /* Streaming HTML rewriter */
 typedef struct stury_html_el       stury_html_el_t;       /* Borrowed element handle during callback */
 typedef struct stury_html_text     stury_html_text_t;     /* Borrowed text chunk handle during callback */
@@ -173,7 +168,7 @@ enum {
     STURY_ERR_UNSPELLABLE    = 5,  /* Target format cannot spell a value */
     STURY_ERR_SCHEMA_INVALID = 6,  /* Document/text failed schema validation */
     STURY_ERR_EDIT_REFUSED   = 7,  /* Overlay edit or commit refused */
-    STURY_ERR_QUERY_RUNTIME  = 8,  /* Runtime error during jq, JSONPath, or SQL evaluation */
+    STURY_ERR_QUERY_RUNTIME  = 8,  /* Runtime error during jq, JSONPath, SQL, or XPath evaluation */
     STURY_ERR_STOPPED        = 9,  /* Callback requested early stop */
     STURY_ERR_UNSUPPORTED    = 10, /* Unsupported operation */
     STURY_ERR_HALTED         = 11  /* Query program halted explicitly (jq halt / halt_error) */
@@ -196,25 +191,12 @@ typedef struct stury_budget {
 } stury_budget_t;
 
 /*
- * Callback receiving each compact JSON output from stury_jq_eval or stury_sql_eval.
+ * Callback receiving each compact JSON output from `stury_query_eval` (or
+ * rewritten HTML chunks from `stury_html_rewriter_new`).
  * `bytes` is borrowed only during the callback and is NOT NUL-terminated.
  * Return false to stop early (yields STURY_ERR_STOPPED).
  */
 typedef bool (*stury_emit_fn)(void *ctx, const uint8_t *bytes, size_t len);
-
-/*
- * Callback receiving each compact JSON value and optional RFC 9535 normalized path
- * from stury_jsonpath_eval. `bytes` and `norm_path` are borrowed only during the
- * callback and are NOT NUL-terminated. `norm_path` is NULL (len 0) when
- * `want_paths` is false. Return false to stop early (yields STURY_ERR_STOPPED).
- */
-typedef bool (*stury_jsonpath_emit_fn)(
-    void          *ctx,
-    const uint8_t *bytes,
-    size_t         len,
-    const char    *norm_path,
-    size_t         norm_path_len
-);
 
 /* -------------------------------------------------------------------------
  * Version
@@ -380,7 +362,7 @@ STURY_API stury_err_t stury_write(
  * [start_line:start_col, end_line:end_col) and splices the result back into `src`,
  * keeping bytes outside the formatted node(s) untouched.
  * Requires non-NULL `a` (output buffer is allocated in `a`); `opts` (NULL = 2-space indent,
- * zero-initialized `stury_write_opts_t` = compact) and `budget` are optional.
+ * zero-initialized `stury_write_opts_t` = compact) and `build_opts` are optional.
  */
 STURY_API stury_err_t stury_fmt_range(
     stury_arena_t            *a,
@@ -392,7 +374,7 @@ STURY_API stury_err_t stury_fmt_range(
     uint32_t                  end_line,
     uint32_t                  end_col,
     const stury_write_opts_t *opts,
-    const stury_budget_t     *budget,
+    const stury_build_opts_t *build_opts,
     uint8_t                 **out,
     size_t                   *out_len
 );
@@ -510,15 +492,6 @@ STURY_API stury_err_t stury_overlay_new(
 
 STURY_API void stury_overlay_free(stury_overlay_t *ov);
 
-STURY_API stury_err_t stury_overlay_set_raw(
-    stury_arena_t   *a,
-    stury_overlay_t *ov,
-    const char      *pointer,
-    size_t           pointer_len,
-    const uint8_t   *raw,
-    size_t           raw_len
-);
-
 /* Parses a single strict RFC 8259 JSON value and assigns it structurally at `pointer`. */
 STURY_API stury_err_t stury_overlay_set_json(
     stury_arena_t   *a,
@@ -538,14 +511,14 @@ STURY_API stury_err_t stury_overlay_del_path(
 );
 
 /*
- * Applies a compiled jq update filter `prog` onto `ov` in place (reconciling the
- * single output value back onto `ov` while preserving document-origin formatting).
- * `a` and `budget` are optional.
+ * Applies a compiled jq update filter `prog` (compiled with `STURY_QUERY_JQ`)
+ * onto `ov` in place (reconciling the single output value back onto `ov` while
+ * preserving document-origin formatting). `a` and `budget` are optional.
  */
 STURY_API stury_err_t stury_overlay_apply_jq(
     stury_arena_t        *a,
     stury_overlay_t      *ov,
-    const stury_jq_t     *prog,
+    const stury_query_t  *prog,
     const stury_budget_t *budget
 );
 
@@ -605,93 +578,49 @@ typedef struct stury_eval_opts {
     const stury_build_opts_t *primary_opts; /* Optional build/parse options for primary `src` */
 } stury_eval_opts_t;
 
-/* jq compilation and callback-based evaluation (`a`, `opts`, and `emit` are optional). */
-STURY_API stury_err_t stury_jq_compile(
-    stury_arena_t *a,
-    const char    *src,
-    size_t         len,
-    stury_jq_t   **out
-);
-
-STURY_API void stury_jq_free(stury_jq_t *prog);
-
-STURY_API stury_err_t stury_jq_eval(
-    stury_arena_t           *a,
-    const stury_jq_t        *prog,
-    const uint8_t           *src,
-    size_t                   len,
-    stury_format_t           fmt,
-    const stury_eval_opts_t *opts,
-    stury_emit_fn            emit,
-    void                    *emit_ctx
-);
-
-/* RFC 9535 JSONPath compilation and callback-based evaluation (`a`, `budget`, and `emit` are optional). */
-STURY_API stury_err_t stury_jsonpath_compile(
-    stury_arena_t     *a,
-    const char        *src,
-    size_t             len,
-    stury_jsonpath_t **out
-);
-
-STURY_API void stury_jsonpath_free(stury_jsonpath_t *prog);
-
-STURY_API stury_err_t stury_jsonpath_eval(
-    stury_arena_t          *a,
-    const stury_jsonpath_t *prog,
-    const uint8_t          *src,
-    size_t                  len,
-    stury_format_t          fmt,
-    const stury_budget_t   *budget,
-    bool                    want_paths,
-    stury_jsonpath_emit_fn  emit,
-    void                   *emit_ctx
-);
+/* Query language selector for `stury_query_compile`. */
+typedef uint32_t stury_query_lang_t;
+enum {
+    STURY_QUERY_JQ       = 0,
+    STURY_QUERY_JSONPATH = 1,
+    STURY_QUERY_SQL      = 2,
+    STURY_QUERY_XPATH    = 3
+};
 
 /*
- * Stateless SQL compilation and callback-based evaluation (`a`, `opts`, and `emit` are optional).
- * `src == NULL` and `len == 0` is permitted when the query reads exclusively from
- * resolved external sources via `opts->resolve`.
+ * Compiles a query program in `lang` (`STURY_QUERY_JQ`, `STURY_QUERY_JSONPATH`,
+ * `STURY_QUERY_SQL`, or `STURY_QUERY_XPATH`).
+ * `a` is optional (used only for formatted error messages).
  */
-STURY_API stury_err_t stury_sql_compile(
-    stury_arena_t *a,
-    const char    *src,
-    size_t         len,
-    stury_sql_t  **out
+STURY_API stury_err_t stury_query_compile(
+    stury_arena_t      *a,
+    const char         *src,
+    size_t              len,
+    stury_query_lang_t  lang,
+    stury_query_t     **out
 );
 
-STURY_API void stury_sql_free(stury_sql_t *prog);
+STURY_API void stury_query_free(stury_query_t *prog);
 
-STURY_API stury_err_t stury_sql_eval(
+/*
+ * Evaluates compiled query `prog` against `src` in format `fmt`, delivering each
+ * compact JSON result (or `STURY_EVAL_WHERE` provenance envelope) to `emit`.
+ * `a`, `opts`, and `emit` are optional.
+ * For `STURY_QUERY_SQL` queries reading exclusively from resolved external sources
+ * via `opts->resolve`, `src == NULL`, `len == 0`, and `fmt == STURY_FORMAT_UNKNOWN`
+ * are permitted.
+ * For `STURY_QUERY_JSONPATH`, setting `STURY_EVAL_WHERE` emits
+ * `{"value":<v>,"path":"<RFC 9535 normalized path>"}`.
+ */
+STURY_API stury_err_t stury_query_eval(
     stury_arena_t           *a,
-    const stury_sql_t       *prog,
+    const stury_query_t     *prog,
     const uint8_t           *src,
     size_t                   len,
     stury_format_t           fmt,
     const stury_eval_opts_t *opts,
     stury_emit_fn            emit,
     void                    *emit_ctx
-);
-
-/* W3C XPath 1.0 compilation and callback-based evaluation (`a`, `budget`, and `emit` are optional). */
-STURY_API stury_err_t stury_xpath_compile(
-    stury_arena_t  *a,
-    const char     *src,
-    size_t          len,
-    stury_xpath_t **out
-);
-
-STURY_API void stury_xpath_free(stury_xpath_t *prog);
-
-STURY_API stury_err_t stury_xpath_eval(
-    stury_arena_t        *a,
-    const stury_xpath_t  *prog,
-    const uint8_t        *src,
-    size_t                len,
-    stury_format_t        fmt,
-    const stury_budget_t *budget,
-    stury_emit_fn         emit,
-    void                 *emit_ctx
 );
 
 /* -------------------------------------------------------------------------

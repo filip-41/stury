@@ -202,10 +202,10 @@ marshal_edge_cases_plan_array_bits_enum_negzero :: proc(t: ^testing.T) {
 	wrong_plan, perr := json.plan_make(Kitchen)
 	testing.expect(t, perr == nil)
 	_, err := json.marshal(&a, {}, &wrong_plan)
-	testing.expect_value(t, err, json.Write_Error(json.Bad_Option{"plan"}))
+	testing.expect_value(t, err, json.Write_Error(tape.Bad_Option{"plan"}))
 	zero_plan: json.Plan
 	_, err = json.marshal(&a, {}, &zero_plan)
-	testing.expect_value(t, err, json.Write_Error(json.Bad_Option{"plan"}))
+	testing.expect_value(t, err, json.Write_Error(tape.Bad_Option{"plan"}))
 
 	// 2. Fixed array `omitempty` inspects ALL elements, not just element 0.
 	ao := Arr_Omit{zeros = {0, 0, 0}, nonzero = {0, 1, 0}}
@@ -306,7 +306,7 @@ marshal_utf8_escapes_floats_and_framing :: proc(t: ^testing.T) {
 		testing.expectf(t, berr == nil, "build opts=%v: %v", opts, berr)
 		doc_text, _, werr := json.write(&doc, .Json, opts)
 		testing.expectf(t, werr == nil && string(doc_text) == text, "write match opts=%v: werr=%v", opts, werr)
-		json.destroy(&doc)
+		tape.destroy(&doc)
 	}
 
 	// Float formatting matches `strconv.write_float(..., 'g', -1, 64, {})` + `.0` across fast-path boundaries.
@@ -351,7 +351,7 @@ marshal_utf8_escapes_floats_and_framing :: proc(t: ^testing.T) {
 	if dpok {
 		doc, berr := json.build(transmute([]u8)deep_pretty)
 		testing.expectf(t, berr == nil, "deep pretty build: %v", berr)
-		json.destroy(&doc)
+		tape.destroy(&doc)
 	}
 
 	// Failing allocator sweep: zero leaks and zero context.temp_allocator usage.
@@ -454,7 +454,7 @@ marshal_sort_keys_fast_paths_and_edges :: proc(t: ^testing.T) {
 		testing.expectf(t, berr == nil, "sort_keys build %v: %v", opts, berr)
 		doc_text, _, werr := json.write(&doc, .Json, opts)
 		testing.expectf(t, werr == nil && string(doc_text) == text, "sort_keys matches json.write %v: %v\ngot:  %s\nwant: %s", opts, werr, text, doc_text)
-		json.destroy(&doc)
+		tape.destroy(&doc)
 	}
 
 	// `[]f64` and `[]i64` tight loops: empty, mixed, pretty, and NaN refusal mid-slice.
@@ -697,7 +697,7 @@ marshal_scratch_allocator_and_sorted_edges :: proc(t: ^testing.T) {
 				c := (^Run_Ctx)(ctx)
 				doc, berr := json.build(raw, .Json, {}, a)
 				testing.expectf(t, berr == nil, "build sorted big opts=%v: %v", c.opts, berr, loc = loc)
-				defer json.destroy(&doc)
+				defer tape.destroy(&doc)
 				want, _, werr := json.write(&doc, .Json, c.opts, a)
 				testing.expectf(t, werr == nil && string(want) == string(raw), "sorted parity mismatch opts=%v: werr=%v len=%d/%d", c.opts, werr, len(raw), len(want), loc = loc)
 				delete(want, a)
@@ -739,20 +739,16 @@ marshal_scratch_allocator_and_sorted_edges :: proc(t: ^testing.T) {
 }
 
 @(test)
-marshal_and_token_writer_reject_unsupported_write_opts :: proc(t: ^testing.T) {
+marshal_rejects_unsupported_write_opts :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	v := 42
 	_, merr := json.marshal(&v, {node = 1})
-	testing.expect_value(t, merr, json.Write_Error(json.Bad_Option{"node"}))
+	testing.expect_value(t, merr, json.Write_Error(tape.Bad_Option{"node"}))
 
 	sink: bytes.Buffer
 	bytes.buffer_init_allocator(&sink, 0, 16)
 	defer bytes.buffer_destroy(&sink)
 	mterr := json.marshal_to(bytes.buffer_to_stream(&sink), &v, {node = 1})
-	testing.expect_value(t, mterr, json.Write_Error(json.Bad_Option{"node"}))
-
-	tw: json.Writer
-	testing.expect_value(t, json.writer_start(&tw, {node = 1}), json.Write_Error(json.Bad_Option{"node"}))
-	testing.expect_value(t, json.writer_start(&tw, {sort_keys = true}), json.Write_Error(json.Bad_Option{"options"}))
+	testing.expect_value(t, mterr, json.Write_Error(tape.Bad_Option{"node"}))
 }

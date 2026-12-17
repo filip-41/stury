@@ -5,7 +5,9 @@ import "core:math"
 import "core:strings"
 import "core:testing"
 import "stury:formats/json"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import ops_build "stury:lib/ops/build"
 import "stury:testkit"
 
 // The fault `err` holds, or `.None`.
@@ -383,7 +385,7 @@ json5_white_space :: proc(t: ^testing.T) {
 	testing.expect(t, serr != nil)
 }
 
-// Out-of-range specs return `tape.Bad_Option{"spec"}` across validate, build, find, and scan (including parallel paths).
+// Out-of-range specs return `tape.Bad_Option{"spec"}` across validate, build, and scan (including parallel paths).
 @(test)
 out_of_range_spec_returns_bad_option :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -394,8 +396,6 @@ out_of_range_spec_returns_bad_option :: proc(t: ^testing.T) {
 	doc, berr := json.build(src, spec = bad)
 	tape.destroy(&doc)
 	testing.expect_value(t, berr, want)
-	_, ferr := json.find(src, {tape.Name("a")}, spec = bad)
-	testing.expect_value(t, ferr, want)
 	paths := [1][]tape.Step{{tape.Name("a")}}
 	demand, derr := tape.demand_of(paths[:])
 	defer tape.destroy(&demand)
@@ -416,4 +416,57 @@ out_of_range_spec_returns_bad_option :: proc(t: ^testing.T) {
 	pdoc, pberr := json.build(big, spec = bad, opts = {runner = &r})
 	tape.destroy(&pdoc)
 	testing.expect_value(t, pberr, want)
+}
+
+// Duplicate-key policies and foreign format options are refused consistently across every JSON read, walk, and records path.
+@(test)
+reads_option_validation :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string(`{"a":1,"a":2}`)
+	demand, _ := tape.demand_of([][]tape.Step{{tape.Name("a")}}, allocator = context.temp_allocator)
+	doc, _ := json.build(src, allocator = context.temp_allocator)
+	bad_dups := tape.Error(tape.Bad_Option{"dups"})
+	for dups in ([]tape.Duplicates{.Refuse, .All}) {
+		_, serr := json.scan(src, &demand, .Json, {}, {dups = dups})
+		_, qerr := ops_build.query({doc = &doc}, &demand, {dups = dups})
+		testing.expect_value(t, serr, bad_dups)
+		testing.expect_value(t, qerr, bad_dups)
+	}
+	for dups in tape.Duplicates {
+		err := json.validate(src, .Json, {dups = dups})
+		r := json.records_open(src, .Lines, .Json, {dups = dups})
+		out: [1]tape.Record
+		n := json.records_validate(&r, out[:])
+		if dups == .Refuse {
+			testing.expectf(t, err == bad_dups && n == 0 && r.err == bad_dups, "%v: %v / %d %v", dups, err, n, r.err)
+		} else {
+			testing.expectf(t, err == nil && n == 0 && r.err == nil && r.index == 1, "%v: %v / %d %v", dups, err, n, r.err)
+		}
+	}
+
+	// Foreign format options refused everywhere before reading.
+	one := transmute([]u8)string(`{"a":1}`)
+	want := tape.Error(tape.Bad_Option{"format"})
+	opts := json.Options{format = tape.Dsv_Options{delimiter = ';'}}
+	testing.expect_value(t, json.validate(one, .Json, opts), want)
+	testing.expect_value(t, json.validate(one, .Json, {format = tape.Dsv_Options{}}), want)
+	_, berr := json.build(one, .Json, opts)
+	testing.expect_value(t, berr, want)
+	_, serr := json.scan(one, &demand, .Json, {}, opts)
+	testing.expect_value(t, serr, want)
+	rec := json.records_open(one, .Lines, .Json, opts)
+	rec_out: [1]tape.Record
+	rec_n := json.records_validate(&rec, rec_out[:])
+	testing.expectf(t, rec_n == 0 && rec.err == want, "records: %d %v", rec_n, rec.err)
+
+	other := tape.Format_Options(tape.Dsv_Options{})
+	regs: hook.Regs
+	h: hook.No_Hooks
+	_, werr, _ := json.walk(one, .Json, {format = other}, &h, &regs, hook.no_hook)
+	testing.expect_value(t, werr, want)
+	pieces := tape.Pieces{allocator = context.allocator}
+	testing.expect_value(t, json.validate(one, .Json, {format = other, pieces = &pieces}), want)
+	runner: tape.Runner
+	_, rberr := json.build(one, .Json, {format = other, runner = &runner})
+	testing.expect_value(t, rberr, want)
 }

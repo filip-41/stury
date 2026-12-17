@@ -4,6 +4,7 @@ import "core:testing"
 import "stury:host"
 import "stury:lib/core/tape"
 import "stury:formats/msgpack"
+import ops_build "stury:lib/ops/build"
 import "stury:testkit"
 
 // MessagePack records across `.Concatenated`, `.Elements`, and `.Members` framings.
@@ -147,10 +148,10 @@ records_members_step_budget :: proc(t: ^testing.T) {
 }
 
 @(test)
-find_rewalk_with_ext_and_timestamps :: proc(t: ^testing.T) {
+scan_rewalk_with_ext_and_timestamps :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	// Array of 12 elements (> FIND_WALK_IN=8): mix of objects, timestamps (ext -1), non-empty ext, and 0-length ext.
+	// Array of 12 elements: mix of objects, timestamps (ext -1), non-empty ext, and 0-length ext.
 	buf := make([dynamic]u8, context.temp_allocator)
 	append(&buf, 0x9c) // fixarray(12)
 	for i in 0 ..< 8 {
@@ -165,7 +166,7 @@ find_rewalk_with_ext_and_timestamps :: proc(t: ^testing.T) {
 	for spec in msgpack.Spec {
 		doc, berr := msgpack.build(src, spec)
 		testing.expect_value(t, berr, nil)
-		defer msgpack.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		paths := [?][]tape.Step{
 			{tape.Index(-1), tape.Name("k")},
@@ -177,17 +178,18 @@ find_rewalk_with_ext_and_timestamps :: proc(t: ^testing.T) {
 			{tape.Slice{lo = -1, hi = nil}, tape.Name("k")},
 		}
 		for path in paths {
-			got, ferr := msgpack.find(src, path, spec)
-			testing.expectf(t, ferr == nil, "find spec=%v path=%v: %v", spec, path, ferr)
 			ps := [1][]tape.Step{path}
-			dem, derr := msgpack.demand_of(ps[:], allocator = context.temp_allocator)
+			dem, derr := tape.demand_of(ps[:], allocator = context.temp_allocator)
 			testing.expectf(t, derr == nil, "demand_of: %v", derr)
-			qdoc, qerr := msgpack.query(msgpack.Reader{doc = &doc}, &dem, allocator = context.temp_allocator)
+			sdoc, serr := msgpack.scan(src, &dem, spec, allocator = context.temp_allocator)
+			testing.expectf(t, serr == nil, "scan spec=%v path=%v: %v", spec, path, serr)
+			snode, spres, _ := tape.answer(tape.Reader{doc = &sdoc}, 0, 0)
+			qdoc, qerr := ops_build.query(tape.Reader{doc = &doc}, &dem, allocator = context.temp_allocator)
 			testing.expectf(t, qerr == nil, "query: %v", qerr)
-			qnode, qpres, _ := msgpack.answer(msgpack.Reader{doc = &qdoc}, 0, 0)
-			testing.expectf(t, got.outcome == qpres, "outcome mismatch spec=%v path=%v: got %v vs %v", spec, path, got.outcome, qpres)
+			qnode, qpres, _ := tape.answer(tape.Reader{doc = &qdoc}, 0, 0)
+			testing.expectf(t, spres == qpres, "outcome mismatch spec=%v path=%v: got %v vs %v", spec, path, spres, qpres)
 			if qpres == .Found || qpres == .Wrong_Kind {
-				testing.expectf(t, got.kind == qdoc.nodes[qnode].kind, "kind mismatch spec=%v path=%v", spec, path)
+				testing.expectf(t, sdoc.nodes[snode].kind == qdoc.nodes[qnode].kind, "kind mismatch spec=%v path=%v", spec, path)
 			}
 		}
 	}
@@ -235,14 +237,14 @@ parallel_concatenated_records_agree_with_serial :: proc(t: ^testing.T) {
 		testing.expect(t, ferr != nil)
 	}
 
-	// 2. Find parity across batches.
+	// 2. Records next parity across batches.
 	p_id := [1]tape.Step{tape.Name("id")}
-	testing.expect_value(t, testkit.records_parallel_find_agree(t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack), src, .Concatenated, p_id[:], runner, 512, "mp"), N_RECS)
+	testing.expect_value(t, testkit.records_parallel_next_agree(t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack), src, .Concatenated, runner, 512, "mp"), N_RECS)
 
 	// 3. Scan parity across batches (with `ts` timestamp fact so `mark_dates` is verified too!).
 	p_ts := [1]tape.Step{tape.Name("ts")}
-	dem, derr := msgpack.demand_of([][]tape.Step{p_id[:], p_ts[:]}, facts = true)
+	dem, derr := tape.demand_of([][]tape.Step{p_id[:], p_ts[:]}, facts = true)
 	testing.expect_value(t, derr, nil)
-	defer msgpack.destroy(&dem)
+	defer tape.destroy(&dem)
 	testing.expect_value(t, testkit.records_parallel_scan_agree(t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack), src, .Concatenated, &dem, runner, 512, "mp"), N_RECS)
 }

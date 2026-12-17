@@ -6,6 +6,8 @@ import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "stury:formats/hcl"
+import "stury:formats/json"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -64,9 +66,9 @@ hcl_at :: proc(doc: ^tape.Document, path: ..tape.Step) -> (tape.Node_Index, tape
 
 @(private = "file")
 expect_members_text :: proc(t: ^testing.T, doc: ^tape.Document, parent: tape.Node_Index, pairs: [][2]string, loc := #caller_location) {
-	r := hcl.Reader{doc, nil}
+	r := tape.Reader{doc, nil}
 	for kv in pairs {
-		n, p := hcl.member(r, parent, kv[0])
+		n, p := tape.member(r, parent, kv[0])
 		testing.expectf(t, p == .Found, "member %q: presence=%v", kv[0], p, loc = loc)
 		if p != .Found {
 			continue
@@ -77,8 +79,8 @@ expect_members_text :: proc(t: ^testing.T, doc: ^tape.Document, parent: tape.Nod
 }
 
 @(private = "file")
-expect_single_fact :: proc(t: ^testing.T, doc: ^tape.Document, node: tape.Node_Index, kind: hcl.Fact_Kind, body: string, loc := #caller_location) {
-	fs := hcl.facts_of(doc, node)
+expect_single_fact :: proc(t: ^testing.T, doc: ^tape.Document, node: tape.Node_Index, kind: tape.Fact_Kind, body: string, loc := #caller_location) {
+	fs := tape.facts_of(doc, node)
 	testing.expectf(t, len(fs) == 1 && fs[0].kind == kind && string(tape.fact_body(doc, fs[0])) == body, "node %d: got %d facts", node, len(fs), loc = loc)
 }
 
@@ -92,10 +94,10 @@ hcl_empty_bom_and_basic_attributes :: proc(t: ^testing.T) {
 		src := transmute([]u8)input
 		testing.expect_value(t, hcl.validate(src), nil)
 		doc, err := hcl.build(src)
-		defer hcl.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, err, nil)
-		testing.expect_value(t, doc.nodes[hcl.ROOT].kind, hcl.Kind.Object)
-		n, _, lerr := hcl.length(hcl.Reader{&doc, nil}, hcl.ROOT, context.allocator)
+		testing.expect_value(t, doc.nodes[tape.ROOT].kind, tape.Kind.Object)
+		n, _, lerr := tape.length(tape.Reader{&doc, nil}, tape.ROOT, context.allocator)
 		testing.expect_value(t, lerr, nil)
 		testing.expect_value(t, n, 0)
 	}
@@ -103,37 +105,37 @@ hcl_empty_bom_and_basic_attributes :: proc(t: ^testing.T) {
 	// BOM + basic attributes (strings, ints, floats, scientific, negative, bools, null).
 	src := transmute([]u8)string("\xEF\xBB\xBFname = \"stury\"\ncount = 42\nneg = -17\npi = -3.14159\nsci = 1.5e-3\nok = true\nno = false\nnil_val = null\nmy-key = \"hyphen\"\n")
 	doc, err := hcl.build(src)
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	r := hcl.Reader{&doc, nil}
+	r := tape.Reader{&doc, nil}
 
-	n_name, p1 := hcl.member(r, hcl.ROOT, "name")
+	n_name, p1 := tape.member(r, tape.ROOT, "name")
 	s_name, ok1 := read_text(&doc, n_name)
 	testing.expect(t, p1 == .Found && ok1 && s_name == "stury")
 
-	n_cnt, _ := hcl.member(r, hcl.ROOT, "count")
-	num_cnt, nok := hcl.node_number(&doc, n_cnt)
-	testing.expect(t, nok && num_cnt == hcl.Number{42, .Int})
+	n_cnt, _ := tape.member(r, tape.ROOT, "count")
+	num_cnt, nok := tape.node_number(&doc, n_cnt)
+	testing.expect(t, nok && num_cnt == spell.Number{42, .Int})
 
-	n_neg, _ := hcl.member(r, hcl.ROOT, "neg")
-	num_neg, nok2 := hcl.node_number(&doc, n_neg)
+	n_neg, _ := tape.member(r, tape.ROOT, "neg")
+	num_neg, nok2 := tape.node_number(&doc, n_neg)
 	testing.expect(t, nok2 && num_neg.kind == .Int && i64(num_neg.bits) == -17)
 
-	n_pi, _ := hcl.member(r, hcl.ROOT, "pi")
-	num_pi, nok3 := hcl.node_number(&doc, n_pi)
+	n_pi, _ := tape.member(r, tape.ROOT, "pi")
+	num_pi, nok3 := tape.node_number(&doc, n_pi)
 	testing.expect(t, nok3 && num_pi.kind == .Float)
 
-	n_sci, _ := hcl.member(r, hcl.ROOT, "sci")
-	testing.expect_value(t, doc.nodes[n_sci].kind, hcl.Kind.Number)
+	n_sci, _ := tape.member(r, tape.ROOT, "sci")
+	testing.expect_value(t, doc.nodes[n_sci].kind, tape.Kind.Number)
 
-	n_ok, _ := hcl.member(r, hcl.ROOT, "ok")
-	testing.expect_value(t, doc.nodes[n_ok].kind, hcl.Kind.True)
-	n_no, _ := hcl.member(r, hcl.ROOT, "no")
-	testing.expect_value(t, doc.nodes[n_no].kind, hcl.Kind.False)
-	n_nil, _ := hcl.member(r, hcl.ROOT, "nil_val")
-	testing.expect_value(t, doc.nodes[n_nil].kind, hcl.Kind.Null)
+	n_ok, _ := tape.member(r, tape.ROOT, "ok")
+	testing.expect_value(t, doc.nodes[n_ok].kind, tape.Kind.True)
+	n_no, _ := tape.member(r, tape.ROOT, "no")
+	testing.expect_value(t, doc.nodes[n_no].kind, tape.Kind.False)
+	n_nil, _ := tape.member(r, tape.ROOT, "nil_val")
+	testing.expect_value(t, doc.nodes[n_nil].kind, tape.Kind.Null)
 
-	n_hy, p_hy := hcl.member(r, hcl.ROOT, "my-key")
+	n_hy, p_hy := tape.member(r, tape.ROOT, "my-key")
 	s_hy, _ := read_text(&doc, n_hy)
 	testing.expect(t, p_hy == .Found && s_hy == "hyphen")
 }
@@ -187,73 +189,73 @@ provisioner "local-exec" {
 block bare_lbl { a = 1 }
 `)
 	doc, err := hcl.build(src)
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	r := hcl.Reader{&doc, nil}
+	r := tape.Reader{&doc, nil}
 
 	// 0-label single block -> Object
-	loc, pl := hcl.member(r, hcl.ROOT, "locals")
+	loc, pl := tape.member(r, tape.ROOT, "locals")
 	testing.expect(t, pl == .Found && doc.nodes[loc].kind == .Object)
-	env_n, _ := hcl.member(r, loc, "env")
+	env_n, _ := tape.member(r, loc, "env")
 	env_s, _ := read_text(&doc, env_n)
 	testing.expect_value(t, env_s, "prod")
 
 	// 0-label repeated block -> Array of Objects
-	ing, pi := hcl.member(r, hcl.ROOT, "ingress")
+	ing, pi := tape.member(r, tape.ROOT, "ingress")
 	testing.expect(t, pi == .Found && doc.nodes[ing].kind == .Array)
-	ing_len, _, _ := hcl.length(r, ing, context.allocator)
+	ing_len, _, _ := tape.length(r, ing, context.allocator)
 	testing.expect_value(t, ing_len, 2)
-	ing0, _ := hcl.element(r, ing, 0)
-	ing1, _ := hcl.element(r, ing, 1)
-	p0_n, _ := hcl.member(r, ing0, "from_port")
-	p1_n, _ := hcl.member(r, ing1, "from_port")
-	p0_v, _ := hcl.node_number(&doc, p0_n)
-	p1_v, _ := hcl.node_number(&doc, p1_n)
-	testing.expect_value(t, p0_v, hcl.Number{80, .Int})
-	testing.expect_value(t, p1_v, hcl.Number{443, .Int})
+	ing0, _ := tape.element(r, ing, 0)
+	ing1, _ := tape.element(r, ing, 1)
+	p0_n, _ := tape.member(r, ing0, "from_port")
+	p1_n, _ := tape.member(r, ing1, "from_port")
+	p0_v, _ := tape.node_number(&doc, p0_n)
+	p1_v, _ := tape.node_number(&doc, p1_n)
+	testing.expect_value(t, p0_v, spell.Number{80, .Int})
+	testing.expect_value(t, p1_v, spell.Number{443, .Int})
 
 	// 1-label merged sibling blocks
-	vars, _ := hcl.member(r, hcl.ROOT, "variable")
-	v_reg, _ := hcl.member(r, vars, "region")
-	v_tier, _ := hcl.member(r, vars, "tier")
-	reg_d, _ := hcl.member(r, v_reg, "default")
-	tier_d, _ := hcl.member(r, v_tier, "default")
+	vars, _ := tape.member(r, tape.ROOT, "variable")
+	v_reg, _ := tape.member(r, vars, "region")
+	v_tier, _ := tape.member(r, vars, "tier")
+	reg_d, _ := tape.member(r, v_reg, "default")
+	tier_d, _ := tape.member(r, v_tier, "default")
 	reg_s, _ := read_text(&doc, reg_d)
 	tier_s, _ := read_text(&doc, tier_d)
 	testing.expect_value(t, reg_s, "us-east-1")
 	testing.expect_value(t, tier_s, "web")
 
 	// 2-label merged sibling blocks
-	res, _ := hcl.member(r, hcl.ROOT, "resource")
-	aws, _ := hcl.member(r, res, "aws_instance")
-	web, _ := hcl.member(r, aws, "web")
-	db, _ := hcl.member(r, aws, "db")
-	web_ami, _ := hcl.member(r, web, "ami")
-	db_ami, _ := hcl.member(r, db, "ami")
+	res, _ := tape.member(r, tape.ROOT, "resource")
+	aws, _ := tape.member(r, res, "aws_instance")
+	web, _ := tape.member(r, aws, "web")
+	db, _ := tape.member(r, aws, "db")
+	web_ami, _ := tape.member(r, web, "ami")
+	db_ami, _ := tape.member(r, db, "ami")
 	web_s, _ := read_text(&doc, web_ami)
 	db_s, _ := read_text(&doc, db_ami)
 	testing.expect_value(t, web_s, "ami-111")
 	testing.expect_value(t, db_s, "ami-222")
 
 	// Repeated identical labeled block -> promoted to Array
-	prov, _ := hcl.member(r, hcl.ROOT, "provisioner")
-	lexec, _ := hcl.member(r, prov, "local-exec")
-	testing.expect_value(t, doc.nodes[lexec].kind, hcl.Kind.Array)
-	le0, _ := hcl.element(r, lexec, 0)
-	le1, _ := hcl.element(r, lexec, 1)
-	c0, _ := hcl.member(r, le0, "command")
-	c1, _ := hcl.member(r, le1, "command")
+	prov, _ := tape.member(r, tape.ROOT, "provisioner")
+	lexec, _ := tape.member(r, prov, "local-exec")
+	testing.expect_value(t, doc.nodes[lexec].kind, tape.Kind.Array)
+	le0, _ := tape.element(r, lexec, 0)
+	le1, _ := tape.element(r, lexec, 1)
+	c0, _ := tape.member(r, le0, "command")
+	c1, _ := tape.member(r, le1, "command")
 	c0_s, _ := read_text(&doc, c0)
 	c1_s, _ := read_text(&doc, c1)
 	testing.expect_value(t, c0_s, "echo first")
 	testing.expect_value(t, c1_s, "echo second")
 
 	// Bare identifier label & single-line block
-	blk, _ := hcl.member(r, hcl.ROOT, "block")
-	bare, _ := hcl.member(r, blk, "bare_lbl")
-	an, _ := hcl.member(r, bare, "a")
-	av, _ := hcl.node_number(&doc, an)
-	testing.expect_value(t, av, hcl.Number{1, .Int})
+	blk, _ := tape.member(r, tape.ROOT, "block")
+	bare, _ := tape.member(r, blk, "bare_lbl")
+	an, _ := tape.member(r, bare, "a")
+	av, _ := tape.node_number(&doc, an)
+	testing.expect_value(t, av, spell.Number{1, .Int})
 }
 
 @(test)
@@ -268,35 +270,35 @@ c = 3 /* inline block */
 # trailing foot
 `)
 	doc, err := hcl.build(src)
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
 	testing.expect(t, .Comment in doc.present)
 	testing.expect(t, .Comment_Inline in doc.present)
 	testing.expect(t, .Comment_Foot in doc.present)
 
-	r := hcl.Reader{&doc, nil}
-	na, _ := hcl.member(r, hcl.ROOT, "a")
-	fa := hcl.facts_of(&doc, na)
+	r := tape.Reader{&doc, nil}
+	na, _ := tape.member(r, tape.ROOT, "a")
+	fa := tape.facts_of(&doc, na)
 	testing.expect_value(t, len(fa), 4) // 3 leading comments + 1 inline
 	testing.expect_value(t, string(tape.fact_body(&doc, fa[0])), " hash lead")
 	testing.expect_value(t, string(tape.fact_body(&doc, fa[1])), " slash lead")
 	testing.expect_value(t, string(tape.fact_body(&doc, fa[2])), " block lead ")
-	testing.expect_value(t, fa[3].kind, hcl.Fact_Kind.Comment_Inline)
+	testing.expect_value(t, fa[3].kind, tape.Fact_Kind.Comment_Inline)
 	testing.expect_value(t, string(tape.fact_body(&doc, fa[3])), " inline hash")
 
-	nb, _ := hcl.member(r, hcl.ROOT, "b")
-	fb := hcl.facts_of(&doc, nb)
+	nb, _ := tape.member(r, tape.ROOT, "b")
+	fb := tape.facts_of(&doc, nb)
 	testing.expect_value(t, len(fb), 1)
 	testing.expect_value(t, string(tape.fact_body(&doc, fb[0])), " inline slash")
 
-	nc, _ := hcl.member(r, hcl.ROOT, "c")
-	fc := hcl.facts_of(&doc, nc)
+	nc, _ := tape.member(r, tape.ROOT, "c")
+	fc := tape.facts_of(&doc, nc)
 	testing.expect_value(t, len(fc), 1)
 	testing.expect_value(t, string(tape.fact_body(&doc, fc[0])), " inline block ")
 
-	froot := hcl.facts_of(&doc, hcl.ROOT)
+	froot := tape.facts_of(&doc, tape.ROOT)
 	testing.expect_value(t, len(froot), 1)
-	testing.expect_value(t, froot[0].kind, hcl.Fact_Kind.Comment_Foot)
+	testing.expect_value(t, froot[0].kind, tape.Fact_Kind.Comment_Foot)
 	testing.expect_value(t, string(tape.fact_body(&doc, froot[0])), " trailing foot")
 }
 
@@ -315,11 +317,11 @@ tpl_esc = "lit $${not_tpl} and %%{not_dir} real ${merge({a = "x"}, var.b)}"
 tpl_dir = "%{if var.ok}yes%{else}no%{endif}"
 `)
 	doc, err := hcl.build(src)
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	r := hcl.Reader{&doc, nil}
+	r := tape.Reader{&doc, nil}
 
-	expect_members_text(t, &doc, hcl.ROOT, {
+	expect_members_text(t, &doc, tape.ROOT, {
 		{"plain", "hello world"},
 		{"esc", "a\nb\tc\"d\\e\rf"},
 		{"uni", "Aé😀"},
@@ -330,7 +332,7 @@ tpl_dir = "%{if var.ok}yes%{else}no%{endif}"
 	})
 	// Plain ASCII string and live-template without escapes require no decode flag.
 	for k in ([?]string{"plain", "tpl"}) {
-		n, _ := hcl.member(r, hcl.ROOT, k)
+		n, _ := tape.member(r, tape.ROOT, k)
 		testing.expect(t, (doc.nodes[n].spelling & tape.SPELLING_DECODE) == 0)
 	}
 }
@@ -350,9 +352,9 @@ hcl_heredocs_standard_indented_crlf_bare_cr_and_templates :: proc(t: ^testing.T)
 	}, context.temp_allocator)
 	src := transmute([]u8)src_str
 	doc, err := hcl.build(src)
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	expect_members_text(t, &doc, hcl.ROOT, {
+	expect_members_text(t, &doc, tape.ROOT, {
 		{"raw", "  line1\n  line2\n"},
 		{"empty", ""},
 		{"ind", "alpha\n  beta\n\ngamma\n"},
@@ -364,7 +366,7 @@ hcl_heredocs_standard_indented_crlf_bare_cr_and_templates :: proc(t: ^testing.T)
 	// Strict closing marker: trailing space after closing marker does NOT close the heredoc.
 	bad_hd := transmute([]u8)string("x = <<EOF\nhello\nEOF \n")
 	ferr := hcl.validate(bad_hd)
-	f, is_f := ferr.(hcl.Fault)
+	f, is_f := ferr.(tape.Fault)
 	testing.expect(t, is_f && f.kind == .Truncated)
 }
 
@@ -388,35 +390,35 @@ obj = {
 inline_obj = { x = 1, y : 2, }
 `)
 	doc, err := hcl.build(src)
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	r := hcl.Reader{&doc, nil}
+	r := tape.Reader{&doc, nil}
 
-	arr, _ := hcl.member(r, hcl.ROOT, "arr")
-	testing.expect_value(t, doc.nodes[arr].kind, hcl.Kind.Array)
-	alen, _, _ := hcl.length(r, arr, context.allocator)
+	arr, _ := tape.member(r, tape.ROOT, "arr")
+	testing.expect_value(t, doc.nodes[arr].kind, tape.Kind.Array)
+	alen, _, _ := tape.length(r, arr, context.allocator)
 	testing.expect_value(t, alen, 3)
 
-	obj, _ := hcl.member(r, hcl.ROOT, "obj")
-	testing.expect_value(t, doc.nodes[obj].kind, hcl.Kind.Object)
-	n200, p200 := hcl.member(r, obj, "200")
+	obj, _ := tape.member(r, tape.ROOT, "obj")
+	testing.expect_value(t, doc.nodes[obj].kind, tape.Kind.Object)
+	n200, p200 := tape.member(r, obj, "200")
 	s200, _ := read_text(&doc, n200)
 	testing.expect(t, p200 == .Found && s200 == "ok")
 
-	nab, pab := hcl.member(r, obj, "a.b")
+	nab, pab := tape.member(r, obj, "a.b")
 	sab, _ := read_text(&doc, nab)
 	testing.expect(t, pab == .Found && sab == "colon")
 
-	nfor, pfor := hcl.member(r, obj, "for")
-	vfor, _ := hcl.node_number(&doc, nfor)
-	testing.expect(t, pfor == .Found && vfor == hcl.Number{1, .Int})
+	nfor, pfor := tape.member(r, obj, "for")
+	vfor, _ := tape.node_number(&doc, nfor)
+	testing.expect(t, pfor == .Found && vfor == spell.Number{1, .Int})
 
-	ndyn, pdyn := hcl.member(r, obj, "(var.dyn_key)")
+	ndyn, pdyn := tape.member(r, obj, "(var.dyn_key)")
 	sdyn, _ := read_text(&doc, ndyn)
 	testing.expect(t, pdyn == .Found && sdyn == "dynamic")
 
-	iobj, _ := hcl.member(r, hcl.ROOT, "inline_obj")
-	ilen, _, _ := hcl.length(r, iobj, context.allocator)
+	iobj, _ := tape.member(r, tape.ROOT, "inline_obj")
+	ilen, _, _ := tape.length(r, iobj, context.allocator)
 	testing.expect_value(t, ilen, 2)
 }
 
@@ -446,19 +448,19 @@ for_list  = [for s in var.list : upper(s) if s != ""]
 for_map   = {for k, v in var.map : k => v... if v != null}
 `)
 	doc, err := hcl.build(src)
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	r := hcl.Reader{&doc, nil}
+	r := tape.Reader{&doc, nil}
 
 	for name in ([?]string{"ref", "attr", "splat", "legacy", "idx_expr", "call", "scoped", "expand", "arith", "cmp", "ternary", "ternary2", "for_list", "for_map"}) {
-		nd, p := hcl.member(r, hcl.ROOT, name)
+		nd, p := tape.member(r, tape.ROOT, name)
 		testing.expectf(t, p == .Found && doc.nodes[nd].kind == .Plain, "expected .Plain for %s, got %v", name, doc.nodes[nd].kind)
 	}
-	n_ref, _ := hcl.member(r, hcl.ROOT, "ref")
+	n_ref, _ := tape.member(r, tape.ROOT, "ref")
 	s_ref, _ := read_text(&doc, n_ref)
 	testing.expect_value(t, s_ref, "var.region")
 
-	n_arith, _ := hcl.member(r, hcl.ROOT, "arith")
+	n_arith, _ := tape.member(r, tape.ROOT, "arith")
 	s_arith, _ := read_text(&doc, n_arith)
 	testing.expect_value(t, s_arith, "-42 + 10 * (3 - 1)")
 }
@@ -476,37 +478,29 @@ resource "aws_instance" "web" {
   count = 3
 }
 `)
-	// `find`
-	path := []hcl.Step{hcl.Name("resource"), hcl.Name("aws_instance"), hcl.Name("web"), hcl.Name("ami")}
-	ans, ferr := hcl.find(src, path)
-	testing.expect_value(t, ferr, nil)
-	testing.expect_value(t, ans.outcome, hcl.Presence.Found)
-	ami_s, ok := hcl.node_text(hcl.as(.Hcl), src, hcl.answer_node(ans), nil)
-	testing.expect(t, ok && ami_s == "ami-999")
-
 	// `scan`
-	d, derr := hcl.demand_of({
-		{hcl.Name("ports"), hcl.Index(-1)},
-		{hcl.Name("resource"), hcl.Name("aws_instance"), hcl.Name("web"), hcl.Name("count")},
+	d, derr := tape.demand_of({
+		{tape.Name("ports"), tape.Index(-1)},
+		{tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("count")},
 	})
-	defer hcl.destroy(&d)
+	defer tape.destroy(&d)
 	testing.expect_value(t, derr, nil)
 	sdoc, serr := hcl.scan(src, &d)
-	defer hcl.destroy(&sdoc)
+	defer tape.destroy(&sdoc)
 	testing.expect_value(t, serr, nil)
 
-	a0, p0, h0 := hcl.answer({&sdoc, nil}, 0, 0)
-	v0, _ := hcl.node_number(&sdoc, a0)
-	testing.expect(t, h0 && p0 == .Found && v0 == hcl.Number{8080, .Int})
+	a0, p0, h0 := tape.answer({&sdoc, nil}, 0, 0)
+	v0, _ := tape.node_number(&sdoc, a0)
+	testing.expect(t, h0 && p0 == .Found && v0 == spell.Number{8080, .Int})
 
-	a1, p1, h1 := hcl.answer({&sdoc, nil}, 1, 0)
-	v1, _ := hcl.node_number(&sdoc, a1)
-	testing.expect(t, h1 && p1 == .Found && v1 == hcl.Number{3, .Int})
+	a1, p1, h1 := tape.answer({&sdoc, nil}, 1, 0)
+	v1, _ := tape.node_number(&sdoc, a1)
+	testing.expect(t, h1 && p1 == .Found && v1 == spell.Number{3, .Int})
 
 	// `records`: `.Concatenated`
 	rc := hcl.records_open(src, .Concatenated)
 	defer tape.destroy_records(&rc)
-	recs: [4]hcl.Record
+	recs: [4]tape.Record
 	bad_n := hcl.records_validate(&rc, recs[:])
 	testing.expect_value(t, bad_n, 0)
 	testing.expect_value(t, rc.err, nil)
@@ -515,19 +509,18 @@ resource "aws_instance" "web" {
 	// `records`: `.Members`
 	rm := hcl.records_open(src, .Members)
 	defer tape.destroy_records(&rm)
-	m_recs: [8]hcl.Record
-	m_ans: [8]hcl.Span_Answer
-	got_m := hcl.records_find(&rm, nil, m_recs[:], m_ans[:])
+	m_recs: [8]tape.Record
+	got_m := hcl.records_next(&rm, m_recs[:])
 	testing.expect_value(t, got_m, 3)
 	testing.expect_value(t, rm.err, nil)
 
 	// `records`: `.Elements` under path `ports`
-	re := hcl.records_open(src, .Elements, .Hcl, {}, {hcl.Name("ports")})
+	re := hcl.records_open(src, .Elements, .Hcl, {}, {tape.Name("ports")})
 	defer tape.destroy_records(&re)
-	e_recs: [8]hcl.Record
-	e_docs: [8]hcl.Document
-	ed, _ := hcl.demand_of({{}})
-	defer hcl.destroy(&ed)
+	e_recs: [8]tape.Record
+	e_docs: [8]tape.Document
+	ed, _ := tape.demand_of({{}})
+	defer tape.destroy(&ed)
 	got_e := hcl.records_scan(&re, &ed, e_recs[:], e_docs[:])
 	testing.expect_value(t, got_e, 3)
 	testing.expect_value(t, re.err, nil)
@@ -549,14 +542,14 @@ expr = var.region
 # footer comment
 `)
 	doc, err := hcl.build(src)
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
 
 	// `write` with `sort_keys` and custom `indent`
 	out, dropped, werr := hcl.write(&doc, .Hcl, {indent = 4, sort_keys = true})
 	defer delete(out)
 	testing.expect_value(t, werr, nil)
-	testing.expect_value(t, dropped, hcl.Facts{})
+	testing.expect_value(t, dropped, tape.Facts{})
 	out_s := string(out)
 	testing.expect(t, strings.contains(out_s, "# header comment"))
 	testing.expect(t, strings.contains(out_s, `# inline b`))
@@ -568,9 +561,9 @@ expr = var.region
 
 	// Round-trip re-parse
 	rt, rterr := hcl.build(out)
-	defer hcl.destroy(&rt)
+	defer tape.destroy(&rt)
 	testing.expect_value(t, rterr, nil)
-	nb, _ := hcl.member(hcl.Reader{&rt, nil}, hcl.ROOT, "b")
+	nb, _ := tape.member(tape.Reader{&rt, nil}, tape.ROOT, "b")
 	sb, _ := read_text(&rt, nb)
 	testing.expect_value(t, sb, "hello ${world}")
 
@@ -581,40 +574,28 @@ expr = var.region
 	testing.expect_value(t, serr, nil)
 	testing.expect_value(t, string(bytes.buffer_to_bytes(&buf)), out_s)
 
-	// Token `Writer` + refusal checks
-	w: hcl.Writer
-	testing.expect_value(t, hcl.writer_start(&w, .Hcl, {tab = true, ascii = true}), nil)
-	testing.expect_value(t, hcl.token(&w, .Object), nil)
-	testing.expect_value(t, hcl.token(&w, .Key, "greeting"), nil)
-	testing.expect_value(t, hcl.token(&w, .String, "café ${x}"), nil)
-	testing.expect_value(t, hcl.token(&w, .Key, "nested"), nil)
-	testing.expect_value(t, hcl.token(&w, .Object), nil)
-	testing.expect_value(t, hcl.token(&w, .Key, "123"), nil)
-	testing.expect_value(t, hcl.token(&w, .Number, "7"), nil)
-	testing.expect_value(t, hcl.token(&w, .Close), nil)
-	testing.expect_value(t, hcl.token(&w, .Close), nil)
-	wt, wte := hcl.writer_end(&w)
-	defer delete(wt)
-	testing.expect_value(t, wte, nil)
-	testing.expect(t, strings.contains(string(wt), `greeting = "caf\u00e9 $${x}"`))
-	testing.expect(t, strings.contains(string(wt), "\t\"123\" = 7"))
+	// `write` with tab + ascii + refusal checks
+	{
+		jdoc, jerr := json.build(transmute([]u8)string(`{"greeting":"café ${x}","nested":{"123":7}}`))
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+		wt, _, wte := hcl.write(&jdoc, .Hcl, {tab = true, ascii = true})
+		defer delete(wt)
+		testing.expect_value(t, wte, nil)
+		testing.expect(t, strings.contains(string(wt), `greeting = "caf\u00e9 $${x}"`))
+		testing.expect(t, strings.contains(string(wt), "\t\"123\" = 7"))
+	}
 
 	// Refuse non-object root, invalid top-level identifier key, and duplicate key.
-	Tok :: struct {
-		kind: hcl.Token_Kind,
-		text: string,
-	}
-	for seq in ([?][]Tok{
-		{{.Array, ""}, {.Close, ""}},
-		{{.Object, ""}, {.Key, "not valid key"}, {.Number, "1"}, {.Close, ""}},
-		{{.Object, ""}, {.Key, "x"}, {.Number, "1"}, {.Key, "x"}, {.Number, "2"}, {.Close, ""}},
+	for js in ([?]string{
+		`[]`,
+		`{"not valid key":1}`,
+		`{"x":1,"x":2}`,
 	}) {
-		wr: hcl.Writer
-		testing.expect_value(t, hcl.writer_start(&wr), nil)
-		for tk in seq {
-			testing.expect_value(t, hcl.token(&wr, tk.kind, tk.text), nil)
-		}
-		bad_out, rerr := hcl.writer_end(&wr)
+		jdoc, jerr := json.build(transmute([]u8)js, .Json, {dups = .All})
+		testing.expect_value(t, jerr, nil)
+		bad_out, _, rerr := hcl.write(&jdoc)
+		tape.destroy(&jdoc)
 		defer delete(bad_out)
 		ref, is_ref := rerr.(write.Refused)
 		testing.expect(t, is_ref && ref.why == .No_Spelling)
@@ -675,7 +656,7 @@ resource "aws_instance" "web" {
 		testing.expect(t, tok && ami_txt == "ami-new")
 		p1_n, _ := hcl_at(&new_doc, tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("ports"), tape.Index(1))
 		p1_num, nok := tape.node_number(&new_doc, p1_n)
-		testing.expect(t, nok && p1_num == hcl.Number{8443, .Int})
+		testing.expect(t, nok && p1_num == spell.Number{8443, .Int})
 	}
 
 	// 3. Top-level insertion, rename, and deletion.
@@ -770,9 +751,12 @@ service {
 	testing.expect_value(t, lerr, nil)
 	testing.expect_value(t, loaded.service.port, i64(8443))
 
-	dumped, derr := hcl.dump(&m, &loaded)
-	defer delete(dumped)
+	ddoc, derr := model.dump_document(&m, &loaded)
 	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&ddoc)
+	dumped, _, werr := hcl.write(&ddoc)
+	defer delete(dumped)
+	testing.expect_value(t, werr, nil)
 	testing.expect_value(t, hcl.validate(dumped), nil)
 }
 
@@ -837,7 +821,7 @@ hcl_budgets_depth_nodes_memory_steps_and_label_dos :: proc(t: ^testing.T) {
 	// 1. Depth budget on nested blocks
 	deep := transmute([]u8)string("a { b { c { d = 1 } } }\n")
 	e_dep := hcl.validate(deep, .Hcl, {budget = {depth = 2}})
-	ex_dep, is_dep := e_dep.(hcl.Exceeded)
+	ex_dep, is_dep := e_dep.(tape.Exceeded)
 	testing.expect(t, is_dep && ex_dep.kind == .Depth)
 	testing.expect_value(t, hcl.validate(deep, .Hcl, {budget = {depth = 4}}), nil)
 
@@ -850,23 +834,23 @@ hcl_budgets_depth_nodes_memory_steps_and_label_dos :: proc(t: ^testing.T) {
 	}
 	strings.write_string(&lbl_sb, " {}\n")
 	e_lbl := hcl.validate(transmute([]u8)strings.to_string(lbl_sb), .Hcl, {budget = {depth = 8}})
-	ex_lbl, is_lbl := e_lbl.(hcl.Exceeded)
+	ex_lbl, is_lbl := e_lbl.(tape.Exceeded)
 	testing.expect(t, is_lbl && ex_lbl.kind == .Depth)
 
 	// 3. Nodes budget
 	many := transmute([]u8)string("a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n")
 	_, e_nod := hcl.build(many, .Hcl, {budget = {nodes = 4}})
-	ex_nod, is_nod := e_nod.(hcl.Exceeded)
+	ex_nod, is_nod := e_nod.(tape.Exceeded)
 	testing.expect(t, is_nod && ex_nod.kind == .Nodes)
 
 	// 4. Steps budget (counts container opens)
 	e_stp := hcl.validate(deep, .Hcl, {budget = {steps = 2}})
-	ex_stp, is_stp := e_stp.(hcl.Exceeded)
+	ex_stp, is_stp := e_stp.(tape.Exceeded)
 	testing.expect(t, is_stp && ex_stp.kind == .Steps)
 
 	// 5. Memory budget
 	_, e_mem := hcl.build(many, .Hcl, {budget = {memory = 64}})
-	ex_mem, is_mem := e_mem.(hcl.Exceeded)
+	ex_mem, is_mem := e_mem.(tape.Exceeded)
 	testing.expect(t, is_mem && ex_mem.kind == .Memory)
 }
 
@@ -876,7 +860,7 @@ hcl_malformed_inputs_and_exact_fault_offsets :: proc(t: ^testing.T) {
 
 	Case :: struct {
 		input: string,
-		kind:  hcl.Fault_Kind,
+		kind:  tape.Fault_Kind,
 		at:    u64,
 	}
 	cases := [?]Case{
@@ -903,7 +887,7 @@ hcl_malformed_inputs_and_exact_fault_offsets :: proc(t: ^testing.T) {
 
 	for c in cases {
 		err := hcl.validate(transmute([]u8)c.input)
-		f, ok := err.(hcl.Fault)
+		f, ok := err.(tape.Fault)
 		testing.expectf(t, ok, "expected Fault for %q, got %v", c.input, err)
 		if ok {
 			testing.expectf(t, f.kind == c.kind, "input %q: want kind %v, got %v", c.input, c.kind, f.kind)
@@ -930,24 +914,24 @@ hcl_wide_1000_block_scaling :: proc(t: ^testing.T) {
 	}
 	src := transmute([]u8)strings.to_string(sb)
 	doc, err := hcl.build(src)
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
 
-	r := hcl.Reader{&doc, nil}
-	res_n, _ := hcl.member(r, hcl.ROOT, "resource")
-	aws_n, _ := hcl.member(r, res_n, "aws_instance")
-	cnt, _, lerr := hcl.length(r, aws_n, context.allocator)
+	r := tape.Reader{&doc, nil}
+	res_n, _ := tape.member(r, tape.ROOT, "resource")
+	aws_n, _ := tape.member(r, res_n, "aws_instance")
+	cnt, _, lerr := tape.length(r, aws_n, context.allocator)
 	testing.expect_value(t, lerr, nil)
 	testing.expect_value(t, cnt, 1000)
 
 	// Spot-check first, middle, and last merged block.
 	for idx in ([?]int{0, 500, 999}) {
 		k := fmt.tprintf("node_%d", idx)
-		nd, p := hcl.member(r, aws_n, k)
-		testing.expect_value(t, p, hcl.Presence.Found)
-		id_n, _ := hcl.member(r, nd, "idx")
-		num, nok := hcl.node_number(&doc, id_n)
-		testing.expect(t, nok && num == hcl.Number{u64(idx), .Int})
+		nd, p := tape.member(r, aws_n, k)
+		testing.expect_value(t, p, tape.Presence.Found)
+		id_n, _ := tape.member(r, nd, "idx")
+		num, nok := tape.node_number(&doc, id_n)
+		testing.expect(t, nok && num == spell.Number{u64(idx), .Int})
 	}
 
 	// Write the 1,000-block merged document back to HCL (exercises wide O(N) duplicate check in writer) and re-validate.
@@ -1031,27 +1015,27 @@ extra = 1
 	// 3. Escaped object keys detect duplicates (`"a"` vs `"\u0061"`) and escaped block labels merge/promote.
 	dup_esc := transmute([]u8)string("o = { \"a\" = 1, \"\\u0061\" = 2 }\n")
 	derr := hcl.validate(dup_esc)
-	df, is_df := derr.(hcl.Fault)
+	df, is_df := derr.(tape.Fault)
 	testing.expect(t, is_df && df.kind == .Duplicate_Key)
 
 	esc_lbl := transmute([]u8)string("blk \"fo\\u006f\" { a = 1 }\nblk \"foo\" { b = 2 }\n")
 	edoc, eerr := hcl.build(esc_lbl)
-	defer hcl.destroy(&edoc)
+	defer tape.destroy(&edoc)
 	testing.expect_value(t, eerr, nil)
-	er := hcl.Reader{&edoc, nil}
-	bn, _ := hcl.member(er, hcl.ROOT, "blk")
-	fn, _ := hcl.member(er, bn, "foo")
-	testing.expect_value(t, edoc.nodes[fn].kind, hcl.Kind.Array)
-	elen, _, _ := hcl.length(er, fn, context.allocator)
+	er := tape.Reader{&edoc, nil}
+	bn, _ := tape.member(er, tape.ROOT, "blk")
+	fn, _ := tape.member(er, bn, "foo")
+	testing.expect_value(t, edoc.nodes[fn].kind, tape.Kind.Array)
+	elen, _, _ := tape.length(er, fn, context.allocator)
 	testing.expect_value(t, elen, 2)
 
 	// 4. Unicode identifier attribute.
 	uni := transmute([]u8)string("café = \"espresso\"\n")
 	udoc, uerr := hcl.build(uni)
-	defer hcl.destroy(&udoc)
+	defer tape.destroy(&udoc)
 	testing.expect_value(t, uerr, nil)
-	un, up := hcl.member(hcl.Reader{&udoc, nil}, hcl.ROOT, "café")
-	testing.expect_value(t, up, hcl.Presence.Found)
+	un, up := tape.member(tape.Reader{&udoc, nil}, tape.ROOT, "café")
+	testing.expect_value(t, up, tape.Presence.Found)
 	utxt, uok := read_text(&udoc, un, context.temp_allocator)
 	defer free_all(context.temp_allocator)
 	testing.expect(t, uok && utxt == "espresso")
@@ -1077,15 +1061,15 @@ tpl_utf8 = "${var.x # café
 }"
 `)
 	doc, err := hcl.build(src)
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	r := hcl.Reader{&doc, nil}
+	r := tape.Reader{&doc, nil}
 
 	// `ami = var.ami // ubuntu` parses cleanly with inline comment.
-	expect_members_text(t, &doc, hcl.ROOT, {{"ami", "var.ami"}, {"div", "var.a / var.b"}})
-	n_ami, _ := hcl.member(r, hcl.ROOT, "ami")
+	expect_members_text(t, &doc, tape.ROOT, {{"ami", "var.ami"}, {"div", "var.a / var.b"}})
+	n_ami, _ := tape.member(r, tape.ROOT, "ami")
 	expect_single_fact(t, &doc, n_ami, .Comment_Inline, " ubuntu")
-	n_ami2, _ := hcl.member(r, hcl.ROOT, "ami2")
+	n_ami2, _ := tape.member(r, tape.ROOT, "ami2")
 	expect_single_fact(t, &doc, n_ami2, .Comment_Inline, " block comment ")
 
 	// Inline `/* ... */` preserved on tuple elements and object entries; comment before newline-separated comma attaches to following element.
@@ -1101,8 +1085,8 @@ tpl_utf8 = "${var.x # café
 	expect_single_fact(t, &doc, ob, .Comment_Inline, " obj_b ")
 
 	// Non-ASCII comment inside `${...}` must clear `SPELLING_ASCII`.
-	n_tpl, _ := hcl.member(r, hcl.ROOT, "tpl_utf8")
-	tpl_ascii, tpl_ok := hcl.text_is_ascii(&doc, n_tpl, nil)
+	n_tpl, _ := tape.member(r, tape.ROOT, "tpl_utf8")
+	tpl_ascii, tpl_ok := tape.text_is_ascii(&doc, n_tpl, nil)
 	testing.expect(t, tpl_ok && !tpl_ascii)
 }
 
@@ -1112,46 +1096,43 @@ hcl_bf_del_escapes_nested_templates_and_heredoc_validation :: proc(t: ^testing.T
 	defer free_all(context.temp_allocator)
 
 	// 1. `\b`, `\f`, and `0x7F` (DEL) escape as `\u0008`, `\u000c`, `\u007f` and round-trip cleanly!
-	w: hcl.Writer
-	testing.expect_value(t, hcl.writer_start(&w), nil)
-	testing.expect_value(t, hcl.token(&w, .Object), nil)
-	testing.expect_value(t, hcl.token(&w, .Key, "ctrl"), nil)
-	testing.expect_value(t, hcl.token(&w, .String, "a\bb\fc\x7fd"), nil)
-	testing.expect_value(t, hcl.token(&w, .Close), nil)
-	out, werr := hcl.writer_end(&w)
+	jdoc, jerr := json.build(transmute([]u8)string("{\"ctrl\":\"a\\bb\\fc\x7fd\"}"))
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+	out, _, werr := hcl.write(&jdoc)
 	defer delete(out)
 	testing.expect_value(t, werr, nil)
 	testing.expect(t, strings.contains(string(out), `"a\u0008b\u000cc\u007fd"`))
 
 	rt, rterr := hcl.build(out)
-	defer hcl.destroy(&rt)
+	defer tape.destroy(&rt)
 	testing.expect_value(t, rterr, nil)
-	nc, _ := hcl.member(hcl.Reader{&rt, nil}, hcl.ROOT, "ctrl")
+	nc, _ := tape.member(tape.Reader{&rt, nil}, tape.ROOT, "ctrl")
 	sc, okc := read_text(&rt, nc)
 	testing.expect(t, okc && sc == "a\bb\fc\x7fd")
 
 	// 2. Nested `"${"a ${"b"}"}"` templates and comments inside `${...}` in both strings and heredocs.
 	nested := transmute([]u8)string("q = \"${\"a ${\"b\"}\"}\"\nh = <<-EOF\n  prefix ${\"a ${\"b\"}\"} suffix\n  $${literal_only}\n  EOF\n")
 	ndoc, nerr := hcl.build(nested)
-	defer hcl.destroy(&ndoc)
+	defer tape.destroy(&ndoc)
 	testing.expect_value(t, nerr, nil)
-	nr := hcl.Reader{&ndoc, nil}
-	nq, _ := hcl.member(nr, hcl.ROOT, "q")
+	nr := tape.Reader{&ndoc, nil}
+	nq, _ := tape.member(nr, tape.ROOT, "q")
 	sq, okq := read_text(&ndoc, nq)
 	testing.expect(t, okq && sq == `${"a ${"b"}"}`)
-	nh, _ := hcl.member(nr, hcl.ROOT, "h")
+	nh, _ := tape.member(nr, tape.ROOT, "h")
 	sh, okh := read_text(&ndoc, nh)
 	testing.expect(t, okh && sh == "prefix ${\"a ${\"b\"}\"} suffix\n${literal_only}\n")
 
 	// 3. Heredoc template validation: unterminated `${...` rejected, depth enforced, `$${` allowed.
 	bad_hd_tpl := transmute([]u8)string("x = <<EOF\nhello ${var.unclosed\nEOF\n")
 	ferr := hcl.validate(bad_hd_tpl)
-	f, is_f := ferr.(hcl.Fault)
+	f, is_f := ferr.(tape.Fault)
 	testing.expect(t, is_f && f.kind == .Truncated)
 
 	deep_hd_tpl := transmute([]u8)string("x = <<EOF\n${\"${\"${var.x}\"}\"}\nEOF\n")
 	e_hd_dep := hcl.validate(deep_hd_tpl, .Hcl, {budget = {depth = 2}})
-	ex_hd, is_ex := e_hd_dep.(hcl.Exceeded)
+	ex_hd, is_ex := e_hd_dep.(tape.Exceeded)
 	testing.expect(t, is_ex && ex_hd.kind == .Depth)
 
 	esc_hd_tpl := transmute([]u8)string("x = <<EOF\n$${not_closed\nEOF\n")
@@ -1170,29 +1151,29 @@ hcl_large_escaped_keys_and_heredoc_streaming :: proc(t: ^testing.T) {
 	// 1. Duplicate detection on >512 B escaped vs plain key.
 	dup_src := fmt.tprintf("o = {{\n  \"%s\" = 1\n  \"%s\" = 2\n}}\n", long_plain, long_esc)
 	derr := hcl.validate(transmute([]u8)dup_src)
-	df, is_df := derr.(hcl.Fault)
+	df, is_df := derr.(tape.Fault)
 	testing.expect(t, is_df && df.kind == .Duplicate_Key)
 
-	// 2. Lookup via `hcl.member` on a >512 B escaped key exercises unbounded streaming `same_text`/`key_hash`.
+	// 2. Lookup via `tape.member` on a >512 B escaped key exercises unbounded streaming `same_text`/`key_hash`.
 	ok_src := fmt.tprintf("o = {{\n  \"%s\" = 42\n}}\n", long_esc)
 	doc, berr := hcl.build(transmute([]u8)ok_src)
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, berr, nil)
-	r := hcl.Reader{&doc, nil}
-	on, _ := hcl.member(r, hcl.ROOT, "o")
-	vn, pv := hcl.member(r, on, long_plain)
-	testing.expect_value(t, pv, hcl.Presence.Found)
-	num, nok := hcl.node_number(&doc, vn)
-	testing.expect(t, nok && num == hcl.Number{42, .Int})
+	r := tape.Reader{&doc, nil}
+	on, _ := tape.member(r, tape.ROOT, "o")
+	vn, pv := tape.member(r, on, long_plain)
+	testing.expect_value(t, pv, tape.Presence.Found)
+	num, nok := tape.node_number(&doc, vn)
+	testing.expect(t, nok && num == spell.Number{42, .Int})
 
 	// 3. Streaming `same_text` & `key_hash` on a >512 B heredoc vs quoted string.
 	hd_src := fmt.tprintf("h = <<EOF\n%s\nEOF\ns = \"%s\\n\"\n", long_plain, long_plain)
 	hdoc, herr := hcl.build(transmute([]u8)hd_src)
-	defer hcl.destroy(&hdoc)
+	defer tape.destroy(&hdoc)
 	testing.expect_value(t, herr, nil)
-	hr := hcl.Reader{&hdoc, nil}
-	hn, _ := hcl.member(hr, hcl.ROOT, "h")
-	sn, _ := hcl.member(hr, hcl.ROOT, "s")
+	hr := tape.Reader{&hdoc, nil}
+	hn, _ := tape.member(hr, tape.ROOT, "h")
+	sn, _ := tape.member(hr, tape.ROOT, "s")
 	hcl_fmt := hcl.as(.Hcl)
 	testing.expect(t, hcl_fmt.same_text(hdoc.src, hdoc.nodes[hn], hdoc.src, hdoc.nodes[sn]))
 	testing.expect_value(t, hcl_fmt.key_hash(hdoc.src, hdoc.nodes[hn]), hcl_fmt.key_hash(hdoc.src, hdoc.nodes[sn]))
@@ -1204,32 +1185,30 @@ hcl_pieces_refusal_depth_boundary_and_model_node :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
 	src := transmute([]u8)string("a = 1\n")
-	pieces: hcl.Pieces
+	pieces: tape.Pieces
 	opts := hcl.Options{pieces = &pieces}
 
 	// 1. Every read entry refuses `opts.pieces != nil` with `Bad_Option{"pieces"}`.
-	testing.expect_value(t, hcl.validate(src, .Hcl, opts), hcl.Error(hcl.Bad_Option{"pieces"}))
+	testing.expect_value(t, hcl.validate(src, .Hcl, opts), tape.Error(tape.Bad_Option{"pieces"}))
 	_, berr := hcl.build(src, .Hcl, opts)
-	testing.expect_value(t, berr, hcl.Error(hcl.Bad_Option{"pieces"}))
-	_, ferr := hcl.find(src, {hcl.Name("a")}, .Hcl, {}, opts)
-	testing.expect_value(t, ferr, hcl.Error(hcl.Bad_Option{"pieces"}))
-	d, _ := hcl.demand_of({{hcl.Name("a")}})
-	defer hcl.destroy(&d)
+	testing.expect_value(t, berr, tape.Error(tape.Bad_Option{"pieces"}))
+	d, _ := tape.demand_of({{tape.Name("a")}})
+	defer tape.destroy(&d)
 	_, serr := hcl.scan(src, &d, .Hcl, {}, opts)
-	testing.expect_value(t, serr, hcl.Error(hcl.Bad_Option{"pieces"}))
+	testing.expect_value(t, serr, tape.Error(tape.Bad_Option{"pieces"}))
 	nh: hook.No_Hooks
 	regs: hook.Regs
-	_, werr, _ := hcl.walk(src, .Hcl, opts, &nh, &regs, hook.no_hook)
-	testing.expect_value(t, werr, hcl.Error(hcl.Bad_Option{"pieces"}))
+	_, werr, _ := hcl.walk(src, opts, &nh, &regs, hook.no_hook)
+	testing.expect_value(t, werr, tape.Error(tape.Bad_Option{"pieces"}))
 	S :: struct { a: i64 `hcl:"a"` }
 	s: S
-	testing.expect_value(t, hcl.unmarshal(src, &s, .Hcl, {}, opts), hcl.Error(hcl.Bad_Option{"pieces"}))
+	testing.expect_value(t, hcl.unmarshal(src, &s, .Hcl, {}, opts), tape.Error(tape.Bad_Option{"pieces"}))
 
 	// 2. Exact `budget.depth` boundary (scalars do not consume extra depth).
 	blk2 := transmute([]u8)string("a { b { d = 1 } }\n")
 	testing.expect_value(t, hcl.validate(blk2, .Hcl, {budget = {depth = 2}}), nil)
 	e_b1 := hcl.validate(blk2, .Hcl, {budget = {depth = 1}})
-	ex_b1, is_b1 := e_b1.(hcl.Exceeded)
+	ex_b1, is_b1 := e_b1.(tape.Exceeded)
 	testing.expect(t, is_b1 && ex_b1.kind == .Depth)
 
 	arr1 := transmute([]u8)string("a = [1]\n")
@@ -1237,30 +1216,12 @@ hcl_pieces_refusal_depth_boundary_and_model_node :: proc(t: ^testing.T) {
 
 	arr2 := transmute([]u8)string("a = [[1]]\n")
 	e_a1 := hcl.validate(arr2, .Hcl, {budget = {depth = 1}})
-	ex_a1, is_a1 := e_a1.(hcl.Exceeded)
+	ex_a1, is_a1 := e_a1.(tape.Exceeded)
 	testing.expect(t, is_a1 && ex_a1.kind == .Depth)
 	testing.expect_value(t, hcl.validate(arr2, .Hcl, {budget = {depth = 2}}), nil)
 
 	obj1 := transmute([]u8)string("a = { k = 1 }\n")
 	testing.expect_value(t, hcl.validate(obj1, .Hcl, {budget = {depth = 1}}), nil)
-
-	// 3. `model.dump` and `model.dump_to` refuse `wopts.node != 0`.
-	reg: model.Registry
-	defer model.destroy(&reg)
-	m, cerr := model.compile(&reg, S)
-	testing.expect(t, cerr == nil)
-	defer model.destroy(&m)
-	v := S{a = 7}
-	_, derr := hcl.dump(&m, &v, .Hcl, {}, {node = 1})
-	we, is_we := derr.(hcl.Write_Error)
-	bo, is_bo := we.(hcl.Bad_Option)
-	testing.expect(t, is_we && is_bo && bo.option == "node")
-	buf: bytes.Buffer
-	defer bytes.buffer_destroy(&buf)
-	derr2 := hcl.dump_to(bytes.buffer_to_stream(&buf), &m, &v, .Hcl, {}, {node = 1})
-	we2, is_we2 := derr2.(hcl.Write_Error)
-	bo2, is_bo2 := we2.(hcl.Bad_Option)
-	testing.expect(t, is_we2 && is_bo2 && bo2.option == "node")
 }
 
 @(test)
@@ -1289,7 +1250,7 @@ resource "aws_instance" "db" {
 }
 `)
 	doc, err := hcl.build(src)
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
 
 	// Fast path
@@ -1313,7 +1274,7 @@ resource "aws_instance" "db" {
 	// 2. `.Plain` expression ending with a heredoc before `,` or inline comment round-trips cleanly!
 	hd_plain := transmute([]u8)string("arr = [\n  var.ok ? \"a\" : <<EOF\nhi\nEOF\n  ,\n  \"next\"\n]\nx = var.ok ? \"a\" : <<EOF\nhi\nEOF\n")
 	hdoc, herr := hcl.build(hd_plain)
-	defer hcl.destroy(&hdoc)
+	defer tape.destroy(&hdoc)
 	testing.expect_value(t, herr, nil)
 	hout, _, hwerr := hcl.write(&hdoc)
 	defer delete(hout)
@@ -1474,9 +1435,9 @@ hcl_round2_number_form_depth_parity_and_streaming_wide_keys :: proc(t: ^testing.
 	// 1. `tape.number_form` on HCL floats, exponents, and signed integers.
 	num_src := transmute([]u8)string("pi = 3.14\nsci = 1.5e2\nneg = -42\nzero = 0\n")
 	ndoc, nerr := hcl.build(num_src)
-	defer hcl.destroy(&ndoc)
+	defer tape.destroy(&ndoc)
 	testing.expect_value(t, nerr, nil)
-	nr := hcl.Reader{&ndoc, nil}
+	nr := tape.Reader{&ndoc, nil}
 	for nc in ([?]struct {
 		key:         string,
 		int_d, fr_d: u8,
@@ -1487,7 +1448,7 @@ hcl_round2_number_form_depth_parity_and_streaming_wide_keys :: proc(t: ^testing.
 		{"neg", 2, 0, false},
 		{"zero", 1, 0, false},
 	}) {
-		n, _ := hcl.member(nr, hcl.ROOT, nc.key)
+		n, _ := tape.member(nr, tape.ROOT, nc.key)
 		nf, ok := tape.number_form(&ndoc, n)
 		testing.expect(t, ok && nf.int_digits == nc.int_d && nf.frac_digits == nc.fr_d && nf.exponent == nc.exp)
 	}
@@ -1497,15 +1458,15 @@ hcl_round2_number_form_depth_parity_and_streaming_wide_keys :: proc(t: ^testing.
 	deep_rep := transmute([]u8)string("a {\n  b {\n    c {}\n  }\n  b {}\n}\na {}\n")
 	v_err4 := hcl.validate(deep_rep, .Hcl, {budget = {depth = 4}})
 	_, b_err4 := hcl.build(deep_rep, .Hcl, {budget = {depth = 4}})
-	vex4, is_vex4 := v_err4.(hcl.Exceeded)
-	bex4, is_bex4 := b_err4.(hcl.Exceeded)
+	vex4, is_vex4 := v_err4.(tape.Exceeded)
+	bex4, is_bex4 := b_err4.(tape.Exceeded)
 	testing.expect(t, is_vex4 && vex4.kind == .Depth)
 	testing.expect(t, is_bex4 && bex4.kind == .Depth)
 
 	// At `budget.depth = 5`, both `validate` and `build` succeed.
 	testing.expect_value(t, hcl.validate(deep_rep, .Hcl, {budget = {depth = 5}}), nil)
 	ddoc5, b_err5 := hcl.build(deep_rep, .Hcl, {budget = {depth = 5}})
-	defer hcl.destroy(&ddoc5)
+	defer tape.destroy(&ddoc5)
 	testing.expect_value(t, b_err5, nil)
 
 	// 3. Zero-alloc streaming Bloom/hash/compare in indexed (`> 16` keys) objects across key lengths 1..600.
@@ -1520,7 +1481,7 @@ hcl_round2_number_form_depth_parity_and_streaming_wide_keys :: proc(t: ^testing.
 		}
 		fmt.sbprintf(&sb, "  \"%s\" = 1\n  \"%s\" = 2\n}\n", plain, esc)
 		derr := hcl.validate(transmute([]u8)strings.to_string(sb))
-		df, is_df := derr.(hcl.Fault)
+		df, is_df := derr.(tape.Fault)
 		testing.expectf(t, is_df && df.kind == .Duplicate_Key, "len=%d: expected Duplicate_Key, got %v", target_len, derr)
 
 		// Also verify `records_open` (`find_child_str`) lookup on the indexed escaped key.
@@ -1532,8 +1493,8 @@ hcl_round2_number_form_depth_parity_and_streaming_wide_keys :: proc(t: ^testing.
 		}
 		fmt.sbprintf(&sb2, "  \"%s\" = {{ hit = 7 }}\n}}\n", esc)
 		rec_src := transmute([]u8)strings.to_string(sb2)
-		r := hcl.records_open(rec_src, .Members, .Hcl, {}, {hcl.Name("o"), hcl.Name(plain)})
-		defer hcl.destroy(&r)
+		r := hcl.records_open(rec_src, .Members, .Hcl, {}, {tape.Name("o"), tape.Name(plain)})
+		defer tape.destroy(&r)
 		recs: [4]tape.Record
 		bad_n := hcl.records_validate(&r, recs[:])
 		testing.expectf(t, bad_n == 0 && r.err == nil && r.index == 1, "len=%d: expected 1 valid record, got bad=%d idx=%d err=%v", target_len, bad_n, r.index, r.err)
@@ -1879,7 +1840,7 @@ regression_round3_fixes :: proc(t: ^testing.T) {
 	// 2. P0-2: Partial (`scan`) containers are refused with `Refused{.Partial}` by `hcl.write`.
 	{
 		src := transmute([]u8)string("a = 1\nb = 2\nports = [80, 443, 8080]\n")
-		dm, derr := hcl.demand_of([][]tape.Step{{tape.Name("a")}, {tape.Name("ports"), tape.Index(2)}}, allocator = alloc)
+		dm, derr := tape.demand_of([][]tape.Step{{tape.Name("a")}, {tape.Name("ports"), tape.Index(2)}}, allocator = alloc)
 		testing.expect_value(t, derr, nil)
 		defer tape.destroy(&dm)
 
@@ -1892,13 +1853,17 @@ regression_round3_fixes :: proc(t: ^testing.T) {
 		testing.expectf(t, rok && ref.why == .Partial, "expected Refused.Partial on partial doc, got %v", werr)
 	}
 
-	// 3. P0-3: Interleaved labeled blocks report full span in `hcl.find` and `close_end`.
+	// 3. P0-3: Interleaved labeled blocks report full span in `close_end`.
 	{
 		src := transmute([]u8)string("resource \"aws_instance\" \"a\" { x = 1 }\nresource \"aws_s3_bucket\" \"b\" { y = 2 }\nresource \"aws_instance\" \"c\" { z = 3 }\n")
-		ans, ferr := hcl.find(src, {tape.Name("resource")}, .Hcl, {}, {}, alloc)
-		testing.expect_value(t, ferr, nil)
-		testing.expect_value(t, ans.outcome, tape.Presence.Found)
-		testing.expect_value(t, ans.hi, u64(len(src) - 1))
+		doc, berr := hcl.build(src, .Hcl, {}, alloc)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+		res_at, res_pres := tape.member({doc = &doc}, tape.ROOT, "resource")
+		testing.expect_value(t, res_pres, tape.Presence.Found)
+		end, ok := hcl.as(.Hcl).close_end(&doc, res_at)
+		testing.expect(t, ok)
+		testing.expect_value(t, end, u64(len(src) - 1))
 	}
 
 	// 4. P0-4: `edit.val_raw` parity between surgical splice and `--reflow`; rejects trailing newline/comments.

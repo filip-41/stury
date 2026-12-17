@@ -48,6 +48,7 @@ FACTS :: tape.COMMENTS + {.Tag, .Anchor, .Alias, .Style, .Directive}
 // Format capabilities: YAML values depend on document context (anchors/directives/indentation), keys are judged at
 // object close under `.Last`/`.Refuse`, plain unflagged `.Number` tokens (`Number_Spelling.Plain == 0`) are strict
 // RFC 8259 JSON numbers, and inputs are UTF-8 text.
+@(private)
 CAPS :: tape.Caps{.Json_Numbers}
 
 @(private, rodata)
@@ -94,7 +95,7 @@ as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 // The services of the YAML specs beyond the node readers: `reads` returns the runtime read table for a caller picking
 // the spec via its handle.
 reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
-	return tape.format_reads(Spec, ID, validate, build, find, scan, Records, records_open, records_validate, records_find, records_scan) if spec <= max(Spec) else nil
+	return tape.format_reads(Spec, ID, validate, build, scan, Records, records_open, records_validate, records_next, records_scan) if spec <= max(Spec) else nil
 }
 
 // Container spelling flag inside `tape.CONTAINER_STYLE` (`0x6000`) indicating a `[...]` or `{...}` flow collection

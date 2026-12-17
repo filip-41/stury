@@ -17,9 +17,8 @@ Compose_Flag :: enum u8 {
 	Same_Family,      // `ov.base.format` belongs to the target binary format family
 	Strict,           // shortest heads, definite containers
 	Sorted_Maps,      // sort modified maps by encoded key
-	Length_First,     // shorter encoded key first, then lexicographic
-	No_Prefix_Tags,   // tags alter leaf encoding (fact-edited leaves delegate to `spell_value`)
-	Spell_Containers, // replaced `.Array`/`.Object` delegate to `spell_value`
+	Length_First,   // shorter encoded key first, then lexicographic
+	No_Prefix_Tags, // tags alter leaf encoding (fact-edited leaves delegate to `spell_value`)
 }
 
 Compose_Flags :: bit_set[Compose_Flag; u8]

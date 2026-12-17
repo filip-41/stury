@@ -1,13 +1,12 @@
 package ini
 
 import "base:runtime"
-import "core:io"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import schema_check "stury:lib/schema/check"
 import "stury:lib/schema/model"
 
-// Streaming INI JSON Schema validation (`check`) and model loading/dumping (`load`, `dump`, `dump_to`).
+// Streaming INI JSON Schema validation (`check`) and model loading (`load`).
 
 @(private = "file")
 READ_STACK :: 48 * 1024
@@ -81,37 +80,4 @@ load_run :: #force_no_inline proc(
 		return walk_text(src, o, h, regs, a, ctx, on)
 	}
 	return model.load_stream_one(mv, src, &FORMATS[spec], out, sink, opts, walk_opts, allocator, H, walk_fn, build_fb)
-}
-
-// Dumps `v` according to compiled model `m` as INI in a buffer from `allocator`.
-@(require_results)
-dump :: #force_inline proc(
-	m: ^model.Model($T), v: ^T, spec := Spec.Ini, opts := model.Dump_Opts{}, wopts := Write_Options{},
-	sink: ^model.Sink = nil, allocator := context.allocator,
-) -> (text: []u8, err: model.Error) {
-	if m == nil || v == nil {
-		return nil, model.Model_Error{kind = .Bad_Option, want = {text = "value"}}
-	}
-	if werr := write_check(u8(spec), wopts); werr != nil {
-		return nil, werr
-	}
-	return model.dump_out(m, v, u8(spec), write_out, opts, wopts, sink, allocator)
-}
-
-// Dumps `v` according to compiled model `m` as INI into `w`.
-@(require_results)
-dump_to :: #force_inline proc(
-	w: io.Writer, m: ^model.Model($T), v: ^T, spec := Spec.Ini, opts := model.Dump_Opts{}, wopts := Write_Options{},
-	sink: ^model.Sink = nil, allocator := context.allocator,
-) -> model.Error {
-	if w.procedure == nil {
-		return Write_Error(tape.Bad_Option{"sink"})
-	}
-	if m == nil || v == nil {
-		return model.Model_Error{kind = .Bad_Option, want = {text = "value"}}
-	}
-	if werr := write_check(u8(spec), wopts); werr != nil {
-		return werr
-	}
-	return model.dump_to_out(w, m, v, u8(spec), write_out, opts, wopts, sink, allocator)
 }

@@ -203,7 +203,7 @@ stream_emit_content :: proc(
 	parent, from, end: u32,
 	prev, opening: bool,
 ) -> (shut: bool) {
-	EMITS_FACTS :: H != Find_Hook && H != hook.No_Hooks
+	EMITS_FACTS :: H != hook.No_Hooks
 	t := d.t
 	e := &d.e
 	top := d.top
@@ -345,7 +345,7 @@ stream_emit_element_head :: #force_inline proc(
 	parent_ns: Namespace,
 	$EOF: bool,
 ) -> bool {
-	EMITS_FACTS :: H != Find_Hook && H != hook.No_Hooks
+	EMITS_FACTS :: H != hook.No_Hooks
 	t := d.t
 	e := &d.e
 	key := key_of(t, node)
@@ -511,7 +511,7 @@ stream_emit_leaf_multi :: #force_no_inline proc(
 	reclaim: bool,
 ) -> bool {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
-	EMITS_FACTS :: H != Find_Hook && H != hook.No_Hooks
+	EMITS_FACTS :: H != hook.No_Hooks
 	t := d.t
 	e := &d.e
 	when EMITS_FACTS {

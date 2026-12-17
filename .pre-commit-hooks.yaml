@@ -10,7 +10,7 @@
   language: python
   additional_dependencies: ["stury==0.4.5"]
   types: [file]
-  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
 
 - id: stury-fmt-check
   name: Check structured data formatting with stury
@@ -19,7 +19,7 @@
   language: python
   additional_dependencies: ["stury==0.4.5"]
   types: [file]
-  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
 
 - id: stury-edit-check
   name: Verify structured data edits with stury
@@ -28,7 +28,7 @@
   language: python
   additional_dependencies: ["stury==0.4.5"]
   types: [file]
-  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
 
 # System-installed variants for air-gapped environments or Homebrew/Nix/apt installs.
 
@@ -38,7 +38,7 @@
   entry: stury check
   language: system
   types: [file]
-  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
 
 - id: stury-fmt-check-system
   name: Check structured data formatting with stury (system)
@@ -46,7 +46,7 @@
   entry: stury fmt --check
   language: system
   types: [file]
-  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
 
 - id: stury-edit-check-system
   name: Verify structured data edits with stury (system)
@@ -54,4 +54,4 @@
   entry: stury edit --check
   language: system
   types: [file]
-  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'
+  files: '(?i)\.(json|jsonc|json5|ndjson|jsonl|ldjson|jsonlines|jsonseq|ya?ml|toml|hcl|tfvars?|ini|cfg|env|dotenv|xml|xhtml|svg|rss|atom|plist|html?|csv|tsv|tab|dsv)$'

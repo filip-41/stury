@@ -10,6 +10,7 @@ Embed_Scan_Error :: enum u8 {
 	Depth_Exceeded,
 }
 
+@(private)
 Embed_Scan_Result :: struct {
 	body_lo: int, // first byte inside `{ ... }`
 	body_hi: int, // byte offset of closing `}`

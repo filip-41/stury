@@ -37,24 +37,18 @@ Dtd_Attr_Kind :: enum u8 {
 	Enumeration,
 }
 
-@(private)
-Dtd_Attr_Info :: struct {
-	label:   string,
-	pattern: string,
-}
-
 @(private, rodata)
-DTD_ATTR_INFO := [Dtd_Attr_Kind]Dtd_Attr_Info{
-	.Cdata       = {label = "CDATA"},
-	.Id          = {label = "ID",       pattern = PAT_NCNAME},
-	.Idref       = {label = "IDREF",    pattern = PAT_NCNAME},
-	.Idrefs      = {label = "IDREFS",   pattern = PAT_NCNAME_LIST},
-	.Entity      = {label = "ENTITY",   pattern = PAT_NCNAME},
-	.Entities    = {label = "ENTITIES", pattern = PAT_NCNAME_LIST},
-	.Nmtoken     = {label = "NMTOKEN",  pattern = PAT_NMTOKEN},
-	.Nmtokens    = {label = "NMTOKENS", pattern = PAT_NMTOKEN_LIST},
-	.Notation    = {label = "NOTATION"},
-	.Enumeration = {label = "ENUM"},
+DTD_ATTR_PATTERNS := [Dtd_Attr_Kind]string{
+	.Cdata       = "",
+	.Id          = PAT_NCNAME,
+	.Idref       = PAT_NCNAME,
+	.Idrefs      = PAT_NCNAME_LIST,
+	.Entity      = PAT_NCNAME,
+	.Entities    = PAT_NCNAME_LIST,
+	.Nmtoken     = PAT_NMTOKEN,
+	.Nmtokens    = PAT_NMTOKEN_LIST,
+	.Notation    = "",
+	.Enumeration = "",
 }
 
 @(private)
@@ -65,7 +59,7 @@ Dtd_Attr :: struct {
 	enum_values: []string,
 	next:        i32, // next attribute index for same element in `Dtd_Schema.all_attrs`, or -1
 	kind:        Dtd_Attr_Kind,
-	use:         Attr_Use,
+	required:    bool,
 	has_default: bool,
 	has_fixed:   bool,
 }

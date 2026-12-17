@@ -89,8 +89,15 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 	if opts.node != tape.ROOT {
 		return nil, tape.Bad_Option{"node"}
 	}
-	emit :: proc(w: ^Writer, v: rawptr, T: typeid, plan: ^Plan, a: runtime.Allocator) -> (Write_Error, tape.Error) {
-		return typed.marshal(v, T, TAG, plan, w, token, a)
+	w: write.Tape_Writer
+	write.tape_writer_start(&w, u8(spec), opts, sink, allocator, write_out) or_return
+	take :: proc(tw: ^write.Tape_Writer, kind: write.Token_Kind, text := "") -> Write_Error {
+		return write.token_tape_take(&tw.tokens, kind, text)
 	}
-	return write.marshal_via_writer(Writer, spec, opts, sink, allocator, writer_start, writer_drop, writer_end, emit, value, T, plan)
+	werr, terr := typed.marshal(value, T, TAG, plan, &w, take, allocator)
+	if werr != nil || terr != nil {
+		write.tape_writer_drop(&w)
+		return nil, werr if werr != nil else write.typed_error(terr)
+	}
+	return write.tape_writer_end(&w)
 }

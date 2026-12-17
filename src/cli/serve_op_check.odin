@@ -18,7 +18,6 @@ SERVE_CHECK_FIELDS := [?]Serve_Field_Bit{
 	{"schema_format", 1 << 3},
 	{"max_errors",    1 << 4},
 	{"draft",         1 << 5},
-	{"schema_draft",  1 << 5},
 	{"format_assert", 1 << 6},
 }
 
@@ -69,7 +68,7 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 				return
 			}
 			max_errors = int(v)
-		case "draft", "schema_draft":
+		case "draft":
 			dv, dok := serve_field_draft(doc, cv, k, w, id_raw, alloc)
 			if !dok { return }
 			draft = dv
@@ -189,16 +188,15 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 
 	chk_ro := serve_read_opts(eff_budget, inp.dups, balloc)
 	if !serve_apply_sheet_opts(&inp.sheet_opts, from_spec, nil, &chk_ro, w, id_raw, alloc) { return }
-	chk_sheet_opts, _ := chk_ro.format.(tape.Sheet_Options)
-	chk_dsv_opts, _ := chk_ro.format.(tape.Dsv_Options)
 	res := engine.check_schema(raw_data, from_spec, &entry.schema_prog.plan, {
 		dups         = inp.dups,
 		best_match   = true,
 		skip_formats = srv.o.no_formats,
 		budget       = eff_budget,
+		format       = chk_ro.format,
 		scratch      = chk_ro.scratch,
 		seed         = chk_ro.seed,
-	}, &sink, balloc, dsv_opts = chk_dsv_opts, sheet_opts = chk_sheet_opts)
+	}, &sink, balloc)
 	defer stury.destroy_check_result(&res)
 
 	if locked_allocator_exceeded(&bguard) || res.err.kind == .No_Memory || res.err.kind == .Exceeded {

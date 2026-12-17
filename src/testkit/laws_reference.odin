@@ -313,10 +313,10 @@ deep_back_agree :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src:
 	}
 }
 
-// The query law over the build `doc` of `src`: a query of `d`, a demand of `set`, answers as the reference does. With
-// `single`, a find of the one path under `opts` answers the first of the query's answers.
+// The query law over the build `doc` of `src`: a query of `d`, a demand of `set`, answers as the reference does.
 @(private)
 build_query_agrees :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, doc: ^tape.Document, d: ^tape.Demand, set: [][]tape.Step, idxs: []int, cache: ^Ref_Cache, di: int, limits: []int, single: bool, name: string, a: ^Agreement) {
+	_, _, _ = reads, src, single
 	dups := opts.dups
 	q, err := build.query({doc, nil}, d, {dups = dups})
 	defer tape.destroy(&q)
@@ -330,27 +330,6 @@ build_query_agrees :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, s
 		if !answers_match(doc, &q, i, ref_for(cache, di, idxs[i]), limit) {
 			testing.expectf(t, false, "%s %v: query of the build, answers of %v under %v limit %d: %s", name, f.name, path, dups, limit, render_answers(&q))
 		}
-	}
-	if !single {
-		return
-	}
-	fa, ferr := reads.find(f, src, set[0], {}, opts, context.allocator)
-	k, kp, any := tape.answer({doc = &q}, 0, 0)
-	ok := true
-	if bad, refused := ferr.(tape.Bad_Option); refused && bad.option == "path" {
-	} else if ferr != nil {
-		ok = false
-	} else if !any {
-		ok = fa.outcome == .Missing
-	} else if kp == .Found {
-		node := doc.nodes[k]
-		got := tape.answer_node(fa)
-		ok = fa.outcome == .Found && got.lo == node.lo && got.kind == node.kind && (node.kind > .Plain || got.n == node.n)
-	} else {
-		ok = fa.outcome == kp
-	}
-	if !ok {
-		testing.expectf(t, false, "%s %v: find %v under %v: %v %v, query %v %v", name, f.name, set[0], dups, fa, ferr, kp, k)
 	}
 }
 
@@ -431,10 +410,10 @@ shape_of :: proc(path: []tape.Step) -> (shape: u64) {
 	return shape << 4 | u64(len(path))
 }
 
-// Whether the value a find reaches by each of `names` from the root of `src`, an object, is the member the readers take
+// Whether the value a scan reaches by each of `names` from the root of `src`, an object, is the member the readers take
 // from the build of `src`, under every policy for repeated keys a path reads by: the same member, or none in both. A
 // format whose keys differ in kind reads a name that two kinds of key spell by the same policy in both.
-find_agrees_with_member :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, names: []string, name: string) -> bool {
+scan_agrees_with_member :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, names: []string, name: string) -> bool {
 	for dups in ([]tape.Duplicates{.Default, .First, .Last}) {
 		opts := tape.Options {
 			dups = dups,
@@ -452,13 +431,20 @@ find_agrees_with_member :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Form
 		// A length first, which has the index keep whether the object repeats a key.
 		_, _, _ = tape.length(reader, tape.ROOT, context.allocator)
 		for key in names {
-			a, ferr := reads.find(f, src, []tape.Step{tape.Name(key)}, {}, opts, context.allocator)
-			at, p := tape.member(reader, tape.ROOT, key, dups)
-			ok := ferr == nil && a.outcome == p
-			if ok && p == .Found {
-				ok = a.lo + u64(a.head) == doc.nodes[at].lo
+			dem, derr := tape.demand_of({{tape.Name(key)}})
+			if derr != nil {
+				return false
 			}
-			if !testing.expectf(t, ok, "%s %v %v name %q: find %v %v, member %v at %v", name, f.name, dups, key, a, ferr, p, at) {
+			defer tape.destroy(&dem)
+			sdoc, serr := reads.scan(f, src, &dem, {}, opts, context.allocator)
+			defer tape.destroy(&sdoc)
+			snode, sp, sok := tape.answer({doc = &sdoc}, 0, 0)
+			at, p := tape.member(reader, tape.ROOT, key, dups)
+			ok := serr == nil && sok && sp == p
+			if ok && p == .Found {
+				ok = sdoc.nodes[snode].lo == doc.nodes[at].lo
+			}
+			if !testing.expectf(t, ok, "%s %v %v name %q: scan %v %v, member %v at %v", name, f.name, dups, key, sp, serr, p, at) {
 				return false
 			}
 		}

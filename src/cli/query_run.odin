@@ -76,6 +76,9 @@ finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out
 
 @(private)
 handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.Exec_Result, file: string, src: []u8, sp: engine.Spec, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
+	if res.saw_str_num_cmp && sh != nil && sh.cfg != nil {
+		sync.atomic_store(&sh.cfg.sql_saw_str_num_cmp, 1)
+	}
 	if sh.osink != nil && sh.osink.output_exceeded {
 		return report_out_stream_error(sh.osink, stderr_w)
 	}
@@ -336,7 +339,8 @@ run_query_into :: proc(
 		aopts := jq.Analyze_Options{null_input = o.null_input, slurp = o.slurp, raw_input = o.raw_input, stream = o.stream, materialize_each = true}
 		if len(o.with_sources) > 0 {
 			ext_names := collect_names(o.with_sources[:], alloc)
-			jq_plan, _ = jq.analyze_plan_with_vars(jq_prog, ext_names, aopts, alloc)
+			aopts.ext_vars = ext_names
+			jq_plan = jq.analyze(jq_prog, aopts, alloc)
 			delete(ext_names, alloc)
 		} else {
 			jq_plan = jq.analyze(jq_prog, aopts, alloc)
@@ -410,16 +414,12 @@ run_query_into :: proc(
 	sh.serial_worker = worker
 	defer if !fast_exit { stury.session_free_worker(worker) }
 
-	pin: Plan_Pin_State
-	if !plan_pin_init(&pin, o, stderr_w, alloc) { return EXIT_USAGE }
-	defer if !fast_exit { plan_pin_destroy(&pin) }
-
 	qw: Quarantine_Writer
 	if (!o.jsonpath || o.follow) && o.quarantine != "" && !quarantine_open(&qw, o.quarantine, stderr_w, len(o.redact_paths) > 0) { return EXIT_USAGE }
 	defer quarantine_close(&qw, stderr_w)
 
 	paths := input_paths_or_stdin(o)
-	runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, o) if (parallel_allowed && (base_runner != nil || (o.threads > 1 && (o.explain || o.plan_out != "" || o.plan_file != "")))) else nil
+	runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, o) if (parallel_allowed && (base_runner != nil || (o.threads > 1 && o.explain))) else nil
 	emit := engine.Emitter{fn = out_sink_emit, data = osink}
 
 	if o.explain && o.config_affected && o.project_config != nil && o.project_config.loaded {
@@ -427,79 +427,12 @@ run_query_into :: proc(
 	}
 
 	if o.follow {
-		return run_follow_query(o, cfg, plan_ptr, sh, worker, osink, emit, &qw, &pin, stderr_w, alloc)
+		return run_follow_query(o, cfg, plan_ptr, sh, worker, osink, emit, &qw, stderr_w, alloc)
 	}
 
 	csv_hint_emitted := false
 	sql_static_num_cmp := o.sql && stury.sql_has_field_num_cmp(sql_prog)
-
-	if o.sql && (o.null_input || !stury.sql_uses_main_input(sql_prog)) {
-		sql_null_dec: engine.Decision
-		defer_sql_pin := o.explain_analyze && pin.out_path != ""
-		if o.explain || o.plan_out != "" || o.plan_file != "" {
-			sql_null_dec = engine.decide(&sql_prog.doc_plan, engine.spec_of_id(.Json), .Single, {where_mode = needs_provenance(o)})
-			if o.explain {
-				explain_decision(stderr_w, &sql_prog.doc_plan, &sql_null_dec, alloc)
-			}
-			if o.plan_out != "" || o.plan_file != "" {
-				if pcode := plan_pin_apply(&pin, &sql_null_dec, stderr_w, alloc, defer_write = defer_sql_pin); pcode != EXIT_OK {
-					return flush_and_teardown(worker, osink, stderr_w, alloc, pcode, false)
-				}
-			}
-		}
-		disp := "<sql>"
-		if o.null_input {
-			disp = "<null>"
-		} else if sql_prog.stmt != nil && sql_prog.stmt.from.is_uri && sql_prog.stmt.from.name != "" {
-			disp = sql_prog.stmt.from.name
-		} else if len(sql_prog.doc_plan.aux) == 1 && sql_prog.doc_plan.aux[0].is_uri {
-			disp = sql_prog.doc_plan.aux[0].name
-		}
-		sql_t0: time.Tick
-		if o.explain_analyze { sql_t0 = time.tick_now() }
-		_ = take_dropped_facts(cfg)
-		cfg.watch_dropped_facts = watch_facts_for(o, cfg, nil, aux_set_source_facts(sh))
-		cw_extra(worker).file_name = disp
-		meta := engine.Record_Meta{file_path = "<null>" if o.null_input else disp}
-		if cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, alloc) {
-			if eval_budget_exceeded(sh) {
-				_ = handle_shared_result(o, sh, {err = .No_Memory}, disp, nil, engine.spec_of_id(.Json), stderr_w, alloc)
-			}
-			return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_RUNTIME, false)
-		}
-		ee := stury.session_eval_sql_value(worker, query.NULL, false, meta, emit)
-		if ee == .None && sql_prog.exec_mode == .Pipeline {
-			ex := cw_extra(worker)
-			_, ee = stury.session_finish_sql_pipeline(worker, emit, ex.file_name if ex != nil else "")
-		}
-		if o.explain_analyze {
-			sql_stats := engine.Exec_Stats{
-				source          = disp,
-				records_matched = sh.merge.total_emitted,
-				elapsed_ms      = time.duration_milliseconds(time.tick_since(sql_t0)),
-			}
-			explain_analyze_print(stderr_w, &sql_stats, alloc)
-			if defer_sql_pin {
-				if pcode := plan_pin_write(&pin, &sql_null_dec, &sql_stats, stderr_w, alloc); pcode != EXIT_OK {
-					return flush_and_teardown(worker, osink, stderr_w, alloc, pcode, false)
-				}
-			}
-		}
-		if ee != .None && ee != .Stopped {
-			_ = out_stream_flush(osink)
-			fcode := handle_shared_result(o, sh, {err = ee}, disp, nil, engine.spec_of_id(.Json), stderr_w, alloc)
-			return flush_and_teardown(worker, osink, stderr_w, alloc, fcode, false)
-		}
-		if tcode := flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_OK, true); tcode != EXIT_OK {
-			return tcode
-		}
-		final_code := finalize_shared_status(o, sh, osink, stderr_w)
-		if final_code == EXIT_OK || (o.exit_status && final_code == EXIT_FALSY) {
-			flush_dropped_facts(o, cfg, stderr_w, disp)
-			maybe_emit_sql_csv_infer_hint(o, sh, worker, false, sql_static_num_cmp, &csv_hint_emitted, stderr_w)
-		}
-		return final_code
-	}
+	sql_no_main := o.sql && !stury.sql_uses_main_input(sql_prog)
 
 	has_cfg_rules := has_project_rules(o)
 	want_tty_hint := should_emit_tty_hint(o) && stderr_w.procedure != nil && len(jq_plan.contract.main.paths) > 0
@@ -508,15 +441,15 @@ run_query_into :: proc(
 	}
 	want_csv_hint := should_emit_tty_hint(o, csv_infer = true) && stderr_w.procedure != nil &&
 		((!o.jsonpath && !o.sql && jq.program_has_field_num_cmp(jq_prog)) || sql_static_num_cmp)
-	if o.sample > 0 {
+	if o.sample > 0 && !sql_no_main {
 		code := run_sampled_query(o, cfg, sh, worker, osink, emit, &qw, paths, stdin_override, stderr_w, alloc, &xml_sc_cache, want_csv_hint, &csv_hint_emitted, rctx)
 		if o.sql && (code == EXIT_OK || (o.exit_status && code == EXIT_FALSY)) {
 			maybe_emit_sql_csv_infer_hint(o, sh, worker, paths_any_tabular(o, paths, alloc), sql_static_num_cmp, &csv_hint_emitted, stderr_w)
 		}
 		return EXIT_USAGE if qw.write_failed else code
 	}
-	if o.each {
-		code := run_jq_each_files(o, cfg, plan_ptr, &jq_plan if (!o.jsonpath && !o.sql) else nil, sh, worker, osink, emit, &qw, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &xml_sc_cache, rctx)
+	if o.each && !sql_no_main {
+		code := run_jq_each_files(o, cfg, plan_ptr, &jq_plan if (!o.jsonpath && !o.sql) else nil, sh, worker, osink, emit, &qw, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &xml_sc_cache, rctx)
 		if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
 		return EXIT_USAGE if qw.write_failed else code
 	}
@@ -550,57 +483,54 @@ run_query_into :: proc(
 		return finalize_shared_status(o, sh, osink, stderr_w), false
 	}
 
-	if !o.jsonpath && !o.sql {
-		if o.null_input {
-			hpaths := paths if (len(o.files) > 0 || o.walked) else (STDIN_FALLBACK_PATHS[:] if (.Inputs in jq_plan.serial) else nil)
-			_ = take_dropped_facts(cfg)
-			null_extra := aux_set_source_facts(sh)
-			if !o.raw_input && len(hpaths) > 0 {
-				null_extra += paths_source_facts(o, hpaths, alloc)
-			}
-			cfg.watch_dropped_facts = watch_facts_for(o, cfg, nil, null_extra)
-			ee, ncode, oerr, pfail := run_null_input(o, cfg, plan_ptr, sh, worker, osink, emit, &qw, &pin, hpaths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache)
-			if pfail { return ncode }
-			flush_null := (ee == .None || (ee == .Halted && worker.halt_code == 0)) && !oerr
-			code := flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_USAGE if oerr else ncode, flush_null)
-			if flush_null && (code == EXIT_OK || (o.exit_status && code == EXIT_FALSY)) {
-				disp0 := "<stdin>" if (len(hpaths) == 0 || hpaths[0] == "-") else hpaths[0]
-				flush_dropped_facts(o, cfg, stderr_w, disp0)
-			}
-			return EXIT_USAGE if qw.write_failed else code
-		}
-		is_inputs_loop := !o.slurp && (.Inputs in jq_plan.serial)
-		if is_inputs_loop || o.raw_input || o.slurp || o.stream {
-			_ = take_dropped_facts(cfg)
-			sp0, _ := detect_file_spec(o, paths[0] if len(paths) > 0 else "-", alloc)
-			extra := aux_set_source_facts(sh) + (paths_source_facts(o, paths, alloc) if !o.raw_input else {})
-			cfg.watch_dropped_facts = watch_facts_for(o, cfg, nil, extra)
-			raw_code := EXIT_OK
-			handled_fold := false
-			stdin_fb: Input_View
-			has_stdin_fb := false
-			defer if has_stdin_fb { input_view_release(&stdin_fb) }
-			if o.slurp && !o.stream && !o.stream_errors && !o.raw_input && !o.skip_bad && !needs_provenance(o) && len(paths) == 1 && plan_ptr != nil && plan_ptr.hints.fold.kind != .None && plan_ptr.hints.fold.source == .Records {
-				raw_code, handled_fold = try_run_slurp_fold(o, cfg, plan_ptr, sh, worker, osink, emit, &pin, paths, stdin_override, runner, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &stdin_fb, &has_stdin_fb)
-			}
-			if !handled_fold {
-				eff_stdin := Maybe([]u8)(stdin_fb.data) if has_stdin_fb else stdin_override
-				raw_code = run_jq_inputs_loop(o, cfg, plan_ptr, sh, worker, osink, emit, &qw, &pin, paths, eff_stdin, runner, stderr_w, alloc, &xml_sc_cache, rctx = rctx) if is_inputs_loop else
-					run_jq_special(o, cfg, plan_ptr, sh, worker, osink, emit, &qw, &pin, paths, eff_stdin, runner, stderr_w, alloc, &xml_sc_cache, rctx = rctx)
-			}
-			code := finish_special_loop(o, cfg, worker, osink, &qw, paths, raw_code, stderr_w, alloc, rctx)
-			if want_csv_hint && code == EXIT_OK && len(paths) > 0 {
-				maybe_emit_csv_infer_hint(o, sp0, &csv_hint_emitted, stderr_w)
-			}
-			return code
-		}
-	} else if o.sql && o.slurp {
+	if o.null_input || sql_no_main {
+		hpaths := paths if (!o.jsonpath && !o.sql && (len(o.files) > 0 || o.walked)) else (STDIN_FALLBACK_PATHS[:] if (!o.jsonpath && !o.sql && (.Inputs in jq_plan.serial)) else nil)
 		_ = take_dropped_facts(cfg)
-		cfg.watch_dropped_facts = watch_facts_for(o, cfg, nil, paths_source_facts(o, paths, alloc) + aux_set_source_facts(sh))
-		raw_code := run_jq_special(o, cfg, &sql_prog.doc_plan, sh, worker, osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache, rctx = rctx)
+		null_extra := aux_set_source_facts(sh)
+		if !o.raw_input && len(hpaths) > 0 {
+			null_extra += paths_source_facts(o, hpaths, alloc)
+		}
+		cfg.watch_dropped_facts = watch_facts_for(o, cfg, nil, null_extra)
+		ee, ncode, oerr := run_null_input(o, cfg, plan_ptr, sh, worker, osink, emit, &qw, hpaths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache)
+		flush_null := (ee == .None || ee == .Stopped || (ee == .Halted && worker.halt_code == 0)) && !oerr
+		code := flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_USAGE if oerr else ncode, flush_null)
+		if flush_null && (code == EXIT_OK || (o.exit_status && code == EXIT_FALSY)) {
+			disp0 := null_input_disp(o, sh) if (o.sql || o.jsonpath || len(hpaths) == 0) else ("<stdin>" if hpaths[0] == "-" else hpaths[0])
+			flush_dropped_facts(o, cfg, stderr_w, disp0)
+			if o.sql {
+				maybe_emit_sql_csv_infer_hint(o, sh, worker, false, sql_static_num_cmp, &csv_hint_emitted, stderr_w)
+			}
+		}
+		return EXIT_USAGE if qw.write_failed else code
+	}
+
+	is_inputs_loop := !o.jsonpath && !o.sql && !o.slurp && (.Inputs in jq_plan.serial)
+	if is_inputs_loop || o.raw_input || o.slurp || o.stream {
+		_ = take_dropped_facts(cfg)
+		sp0, _ := detect_file_spec(o, paths[0] if len(paths) > 0 else "-", alloc)
+		extra := aux_set_source_facts(sh) + (paths_source_facts(o, paths, alloc) if !o.raw_input else {})
+		cfg.watch_dropped_facts = watch_facts_for(o, cfg, nil, extra)
+		spec_plan := stury.sql_plan_for_framing(sql_prog, !o.slurp) if o.sql else plan_ptr
+		raw_code := EXIT_OK
+		handled_fold := false
+		stdin_fb: Input_View
+		has_stdin_fb := false
+		defer if has_stdin_fb { input_view_release(&stdin_fb) }
+		if !o.sql && o.slurp && !o.stream && !o.raw_input && !o.skip_bad && !needs_provenance(o) && len(paths) == 1 && spec_plan != nil && spec_plan.hints.fold.kind != .None && spec_plan.hints.fold.source == .Records {
+			raw_code, handled_fold = try_run_slurp_fold(o, cfg, spec_plan, sh, worker, osink, emit, paths, stdin_override, runner, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &stdin_fb, &has_stdin_fb)
+		}
+		if !handled_fold {
+			eff_stdin := Maybe([]u8)(stdin_fb.data) if has_stdin_fb else stdin_override
+			raw_code = run_jq_inputs_loop(o, cfg, spec_plan, sh, worker, osink, emit, &qw, paths, eff_stdin, runner, stderr_w, alloc, &xml_sc_cache, rctx = rctx) if is_inputs_loop else
+				run_jq_special(o, cfg, spec_plan, sh, worker, osink, emit, &qw, paths, eff_stdin, runner, stderr_w, alloc, &xml_sc_cache, rctx = rctx)
+		}
 		code := finish_special_loop(o, cfg, worker, osink, &qw, paths, raw_code, stderr_w, alloc, rctx)
 		if !qw.write_failed && (code == EXIT_OK || (o.exit_status && code == EXIT_FALSY)) {
-			maybe_emit_sql_csv_infer_hint(o, sh, worker, paths_any_tabular(o, paths, alloc), sql_static_num_cmp, &csv_hint_emitted, stderr_w)
+			if o.sql {
+				maybe_emit_sql_csv_infer_hint(o, sh, worker, paths_any_tabular(o, paths, alloc), sql_static_num_cmp, &csv_hint_emitted, stderr_w)
+			} else if want_csv_hint && code == EXIT_OK && len(paths) > 0 {
+				maybe_emit_csv_infer_hint(o, sp0, &csv_hint_emitted, stderr_w)
+			}
 		}
 		return code
 	}
@@ -609,7 +539,7 @@ run_query_into :: proc(
 		first_rec: [dynamic]u8
 		if want_tty_hint { first_rec.allocator = alloc }
 		defer delete(first_rec)
-		if handled, bad_s, scode := stream_stdin_delim(o, cfg, plan_ptr, worker, osink, emit, &qw, &pin, stderr_w, alloc, &first_rec if want_tty_hint else nil, runner, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed); handled {
+		if handled, bad_s, scode := stream_stdin_delim(o, cfg, plan_ptr, worker, osink, emit, &qw, stderr_w, alloc, &first_rec if want_tty_hint else nil, runner, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed); handled {
 			final_code, failed_early := finish_stream_stdin(o, sh, worker, osink, &qw, bad_s, scode, stderr_w, alloc, rctx)
 			if failed_early {
 				if !qw.write_failed && final_code != EXIT_OK && want_tty_hint && len(first_rec) > 0 && sh.merge.err_kind == .Failed {
@@ -656,7 +586,7 @@ run_query_into :: proc(
 				}
 			}
 			if can_try {
-				if pcode, handled := try_run_files_parallel(o, cfg, par_plan, sh, worker, osink, emit, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, stderr_w, alloc, fast_exit = fast_exit); handled {
+				if pcode, handled := try_run_files_parallel(o, cfg, par_plan, sh, worker, osink, emit, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, stderr_w, alloc, fast_exit = fast_exit); handled {
 					if want_tty_hint && ((pcode == EXIT_OK && sh.merge.total_emitted > 0 && sh.merge.last_falsy) || (pcode == EXIT_RUNTIME && sh.merge.err_kind == .Failed)) {
 						sp0, fr0 := detect_file_spec(o, paths[0], alloc)
 						fe0, _ := engine.entry_of_spec(sp0)
@@ -738,7 +668,7 @@ run_query_into :: proc(
 			return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_USAGE, false)
 		}
 		sh.xml_schema_desc = xml_desc
-		if fr == .Seq && !file_o.skip_bad && !file_o.stream_errors && !seq_has_valid_leading_rs(b) {
+		if fr == .Seq && !file_o.skip_bad && !seq_has_valid_leading_rs(b) {
 			_ = out_stream_flush(osink)
 			_ = report_seq_missing_rs(stderr_w, disp)
 			input_view_release(&v)
@@ -763,15 +693,11 @@ run_query_into :: proc(
 
 		_ = take_dropped_facts(cfg)
 		releaser := mmap_releaser_init(&v)
-		res, pin_code := exec_query_on_bytes(&file_o, cfg, plan_ptr, sh, worker, osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, &pin, stderr_w, alloc, releaser = &releaser, xml_transcoded = v.transcoded, probed = probed, read_ms = file_read_ms)
+		res := exec_query_on_bytes(&file_o, cfg, plan_ptr, sh, worker, osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, stderr_w, alloc, releaser = &releaser, xml_transcoded = v.transcoded, probed = probed, read_ms = file_read_ms)
 		if releaser.released > 0 && (want_tty_hint || (res.err != .None && res.err != .Stopped)) {
 			mmap_releaser_restore(&releaser)
 		}
 		flush_deferred_errs(sh, osink, stderr_w)
-		if pin_code != EXIT_OK {
-			if !skip_release { input_view_release(&v) }
-			return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_USAGE if has_open_err else pin_code, false)
-		}
 		if want_tty_hint && !hint_checked && (res.err == .Failed || sh.merge.last_was_err || (res.err == .None && sh.merge.total_emitted > 0 && sh.merge.last_falsy)) {
 			hint_checked = true
 			if hm, hs, hok := find_missing_field_suggestion(jq_plan.contract.main.paths, b, sp, fr, read_opts_of(&file_o, sp, nil, xml_transcoded = v.transcoded), alloc); hok {

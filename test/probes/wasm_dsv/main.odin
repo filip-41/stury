@@ -46,17 +46,7 @@ run_all :: proc() -> i32 {
 	if rc := check_build(); rc != 0 { return rc }
 	wu.reset()
 
-	path := [?]tape.Step{tape.Index(1), tape.Name("n")}
-	src_csv := wu.bytes("name,n\nalpha,10\nbeta,20\n")
-	if rc := wu.check_find(dsv.find, {
-		{src = src_csv, path = path[:], spec = .Csv, want_str = "20"},
-		{src = src_csv, path = {tape.Index(0), tape.Name("absent")}, spec = .Csv, want = .Missing},
-		{src = wu.bytes("name\tn\nalpha\t10\nbeta\t20\n"), path = path[:], spec = .Tsv, want_str = "20"},
-		{src = src_csv, path = path[:], spec = .Plain, want_str = "20"},
-	}); rc != 0 { return rc }
-	wu.reset()
-
-	infer := dsv.Options{format = dsv.Dsv_Options{infer = true}}
+	infer := dsv.Options{format = tape.Dsv_Options{infer = true}}
 	if rc := wu.check_scan_ints(dsv.scan, {tape.Index(1), tape.Name("n")}, {
 		{src = wu.bytes("name,n\nalpha,10\nbeta,30\n"), spec = .Csv, want = 30, opts = infer},
 		{src = wu.bytes("name\tn\nalpha\t10\nbeta\t30\n"), spec = .Tsv, want = 30, opts = infer},
@@ -68,9 +58,9 @@ run_all :: proc() -> i32 {
 	wu.reset()
 
 	src_w := wu.bytes("# keep\nname,n\nalpha,1\n\"b,c\",2\n")
-	copts := dsv.Options{format = dsv.Dsv_Options{comment = '#'}}
+	copts := dsv.Options{format = tape.Dsv_Options{comment = '#'}}
 	if rc := wu.check_write(dsv.build, dsv.write, src_w, .Csv, .Csv, 60, in_opts = copts, no_drop = false); rc != 0 { return rc }
-	if rc := wu.check_write(dsv.build, dsv.write, src_w, .Csv, .Tsv, 61, needles = {"# keep", "b,c\t2"}, in_opts = copts, wopts = {format = dsv.Dsv_Options{comment = '#'}}, no_drop = false, validate_fn = dsv.validate, val_opts = copts); rc != 0 { return rc }
+	if rc := wu.check_write(dsv.build, dsv.write, src_w, .Csv, .Tsv, 61, needles = {"# keep", "b,c\t2"}, in_opts = copts, wopts = {format = tape.Dsv_Options{comment = '#'}}, no_drop = false, validate_fn = dsv.validate, val_opts = copts); rc != 0 { return rc }
 	wu.reset()
 
 	if rc := check_token_writer_and_records(); rc != 0 { return rc }
@@ -94,12 +84,12 @@ run_all :: proc() -> i32 {
 
 @(private = "file")
 check_build :: proc() -> i32 {
-	doc, err := dsv.build(wu.bytes("# hdr\nname,n,flag\n\"stury, csv\",42,true\n"), .Csv, {format = dsv.Dsv_Options{infer = true, comment = '#'}})
+	doc, err := dsv.build(wu.bytes("# hdr\nname,n,flag\n\"stury, csv\",42,true\n"), .Csv, {format = tape.Dsv_Options{infer = true, comment = '#'}})
 	if err != nil { return 20 }
 	defer tape.destroy(&doc)
 	if len(doc.facts) == 0 { return 21 }
 	if !wu.path_int_eq(&doc, 42, tape.Index(0), tape.Name("n")) { return 22 }
-	if rc := wu.check_build(dsv.build, wu.bytes("name\tn\tflag\nstury\\ttsv\t42\ttrue\n"), .Tsv, 25, {tape.Index(0), tape.Name("name")}, want_text = "stury\ttsv", opts = {format = dsv.Dsv_Options{infer = true}}); rc != 0 { return rc }
+	if rc := wu.check_build(dsv.build, wu.bytes("name\tn\tflag\nstury\\ttsv\t42\ttrue\n"), .Tsv, 25, {tape.Index(0), tape.Name("name")}, want_text = "stury\ttsv", opts = {format = tape.Dsv_Options{infer = true}}); rc != 0 { return rc }
 	return wu.check_build(dsv.build, wu.bytes("name,n,flag\nstury,42,true\n"), .Plain, 29)
 }
 
@@ -147,12 +137,10 @@ check_token_writer_and_records :: proc() -> i32 {
 	src := wu.bytes("a,b\n1,hello\n2,world\n")
 	if rc := wu.check_records_count(dsv.records_open, dsv.records_validate, src, .Lines, .Csv, 2, 80); rc != 0 { return rc }
 
-	rf := dsv.records_open(src, .Lines, .Csv)
-	defer tape.destroy_records(&rf)
-	path := [1]tape.Step{tape.Name("b")}
+	rn := dsv.records_open(src, .Lines, .Csv)
+	defer tape.destroy_records(&rn)
 	recs: [4]tape.Record
-	ans: [4]tape.Span_Answer
-	if dsv.records_find(&rf, path[:], recs[:], ans[:]) != 2 || rf.err != nil || !wu.span_eq(src, ans[1], "world") { return 81 }
+	if dsv.records_next(&rn, recs[:]) != 2 || rn.err != nil || !wu.eq(src[recs[1].lo:recs[1].hi], "2,world") { return 81 }
 
 	rs := dsv.records_open(src, .Lines, .Csv)
 	defer tape.destroy_records(&rs)

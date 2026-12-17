@@ -779,7 +779,7 @@ xsd_id_idref_idrefs_and_leak_checks :: proc(t: ^testing.T) {
 	}
 	ta := mem.tracking_allocator(&track)
 
-	c, cerr := compile_xsd(transmute([]u8)src, {attributes = .Xml_Facts}, ta)
+	c, cerr := compile_xsd(transmute([]u8)src, {}, ta)
 	testing.expect_value(t, cerr.kind, xsd.Error_Kind.None)
 	defer destroy(c)
 
@@ -901,7 +901,7 @@ test_xsd_streaming_nillable_factored_and_choice_regressions :: proc(t: ^testing.
 			</xs:element>
 		`, `xmlns:tns="urn:test" targetNamespace="urn:test" elementFormDefault="qualified"`)
 		defer delete(src)
-		c, cerr := compile_xsd(transmute([]u8)src, {attributes = .Xml_Facts}, ta)
+		c, cerr := compile_xsd(transmute([]u8)src, {}, ta)
 		testing.expect_value(t, cerr.kind, xsd.Error_Kind.None)
 		defer destroy(c)
 
@@ -991,7 +991,7 @@ test_xsd_streaming_nillable_factored_and_choice_regressions :: proc(t: ^testing.
 			</xs:element>
 		`, `xmlns:tns="urn:fac" targetNamespace="urn:fac" elementFormDefault="qualified"`)
 		defer delete(src)
-		c, cerr := compile_xsd(transmute([]u8)src, {attributes = .Xml_Facts}, ta)
+		c, cerr := compile_xsd(transmute([]u8)src, {}, ta)
 		testing.expect_value(t, cerr.kind, xsd.Error_Kind.None)
 		defer destroy(c)
 
@@ -1231,7 +1231,7 @@ test_xsd_streaming_nillable_factored_and_choice_regressions :: proc(t: ^testing.
 			</xs:element>
 		`)
 		defer delete(src)
-		c, cerr := compile_xsd(transmute([]u8)src, {attributes = .Xml_Facts}, ta)
+		c, cerr := compile_xsd(transmute([]u8)src, {}, ta)
 		testing.expect_value(t, cerr.kind, xsd.Error_Kind.None)
 		defer destroy(c)
 
@@ -1258,7 +1258,7 @@ test_xsd_streaming_nillable_factored_and_choice_regressions :: proc(t: ^testing.
 			</xs:element>
 		`)
 		defer delete(src2)
-		c2, cerr2 := compile_xsd(transmute([]u8)src2, {attributes = .Xml_Facts}, ta)
+		c2, cerr2 := compile_xsd(transmute([]u8)src2, {}, ta)
 		testing.expect_value(t, cerr2.kind, xsd.Error_Kind.None)
 		defer destroy(c2)
 

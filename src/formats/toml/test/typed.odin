@@ -372,7 +372,7 @@ a_repeated_key_is_refused_as_the_walk_refuses_it :: proc(t: ^testing.T) {
 		src := transmute([]u8)text
 		want := toml.validate(src)
 		testing.expectf(t, want != nil, "%q is valid", text)
-		for dups in ([]toml.Duplicates{.Default, .Last, .First, .Refuse}) {
+		for dups in ([]tape.Duplicates{.Default, .Last, .First, .Refuse}) {
 			nest: Nest
 			e := toml.unmarshal(src, &nest, opts = {dups = dups}, allocator = context.temp_allocator)
 			f, is_fault := e.(tape.Fault)

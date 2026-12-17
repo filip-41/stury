@@ -63,7 +63,6 @@ expect_jq_overlay_commit :: proc(t: ^testing.T, kind: Overlay_Format, src: []u8,
 	testing.expect_value(t, jq.run_value(&run, inp, collect, &outs), jq.Run_End.Done, loc = loc)
 	testing.expect_value(t, len(outs.vals), 1, loc = loc)
 	defer for v in outs.vals { query.release(&h, v) }
-	testing.expect(t, h.write_fact == nil && h.write_fact_data == nil, loc = loc)
 
 	target_ov := ov
 	if reconcile {
@@ -118,7 +117,7 @@ eval_jq_overlay_json :: proc(
 	defer if want_clean_ov { query.release(&h, keep) }
 
 	run: jq.Run
-	jq.run_init(&run, prog, &h, nil, hooks)
+	jq.run_init(&run, prog, &h, nil, {hooks = hooks})
 	defer jq.run_destroy(&run)
 	outs := Outputs{h = &h}
 	defer delete(outs.vals)
@@ -306,7 +305,7 @@ css_over_overlay_dirtied_mid_iteration_is_safe_and_leak_free :: proc(t: ^testing
 		}
 
 		hooks := jq.Hooks{markup = xml_markup}
-		run: jq.Run; jq.run_init(&run, prog, &h, nil, &hooks); defer jq.run_destroy(&run)
+		run: jq.Run; jq.run_init(&run, prog, &h, nil, {hooks = &hooks}); defer jq.run_destroy(&run)
 		testing.expect_value(t, jq.run_value(&run, inp, on_out, &sink), jq.Run_End.Done)
 		testing.expect_value(t, len(sink.got), 3)
 		if len(sink.got) == 3 {
@@ -339,7 +338,6 @@ multiple_simultaneous_overlays_do_not_clobber_each_other :: proc(t: ^testing.T) 
 		in_val, _, in_st := query.overlay_from_doc(&h, in_doc, doc_owned = true); testing.expect_value(t, in_st, query.Status.Ok)
 		other_val, other_ov, other_st := query.overlay_from_doc(&h, other_doc, doc_owned = true); testing.expect_value(t, other_st, query.Status.Ok)
 		defer query.release(&h, other_val)
-		testing.expect(t, h.write_fact == nil && h.write_fact_data == nil)
 
 		globals := [3]query.Value{query.NULL, query.NULL, other_val}
 		run: jq.Run; jq.run_init(&run, prog, &h, globals[:]); defer jq.run_destroy(&run)
@@ -347,7 +345,7 @@ multiple_simultaneous_overlays_do_not_clobber_each_other :: proc(t: ^testing.T) 
 		testing.expect_value(t, jq.run_value(&run, in_val, collect, &outs), jq.Run_End.Done)
 		testing.expect_value(t, len(outs.vals), 1)
 		defer for v in outs.vals { query.release(&h, v) }
-		testing.expect(t, h.write_fact == nil && h.write_fact_data == nil && !other_ov.dirty)
+		testing.expect(t, !other_ov.dirty)
 
 		out_ov, ok := query.value_overlay(outs.vals[0]); testing.expect(t, ok)
 		res, cerr := json.commit(out_ov, .Jsonc, {}, alloc); testing.expect(t, cerr == nil); defer edit.destroy_commit_result(&res)
@@ -373,7 +371,6 @@ multiple_simultaneous_overlays_do_not_clobber_each_other :: proc(t: ^testing.T) 
 		testing.expect_value(t, jq.run_value(&run, in_val, collect, &outs), jq.Run_End.Done)
 		testing.expect_value(t, len(outs.vals), 1)
 		defer for v in outs.vals { query.release(&h, v) }
-		testing.expect(t, h.write_fact == nil && h.write_fact_data == nil)
 
 		built_el, s0 := query.element(&h, outs.vals[0], 0); testing.expect_value(t, s0, query.Status.Ok); defer query.release(&h, built_el)
 		st_fact, sfs := query.fact_read(&h, built_el, .Style); testing.expect_value(t, sfs, query.Status.Ok); defer query.release(&h, st_fact)

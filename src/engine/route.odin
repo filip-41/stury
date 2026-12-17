@@ -546,7 +546,7 @@ can_use_fold :: proc "contextless" (
 			return false
 		}
 	case .First, .Last, .Index:
-		if opts.dups == .First && framing == .Members {
+		if opts.dups == .First && (framing == .Members || .Cross_Record_Refs in entry.caps) {
 			return false
 		}
 		if !has_cb(opts.avail_callbacks, .Eval_Each) {
@@ -563,7 +563,7 @@ can_use_spine_parallel :: proc "contextless" (plan: ^query.Plan, entry: Format_E
 		return false
 	}
 	sp := &plan.hints.split
-	if sp.kind != .Stream && sp.kind != .Collect && sp.kind != .Reduce && sp.kind != .Length {
+	if sp.kind != .Stream && sp.kind != .Collect && sp.kind != .Length {
 		return false
 	}
 	if .Spine_Parallel not_in entry.caps || !prefix_is_static_nonneg(sp.prefix) {
@@ -575,7 +575,7 @@ can_use_spine_parallel :: proc "contextless" (plan: ^query.Plan, entry: Format_E
 		if !has_cb(opts.avail_callbacks, .Eval_Each) {
 			missing += {.Hint_No_Eval_Each}
 		}
-	case .Collect, .Reduce:
+	case .Collect:
 		if !has_cb(opts.avail_callbacks, .Eval_Each) {
 			missing += {.Hint_No_Eval_Each}
 		}

@@ -29,8 +29,13 @@ test_dsv_check_parity :: proc(t: ^testing.T) {
 		proc(s: dsv.Spec) -> ^tape.Reads { return dsv.reads(s) },
 		proc(s: dsv.Spec) -> ^tape.Format { return dsv.as(s) },
 		proc(src: []u8, p: ^check.Plan, spec: dsv.Spec, sink: ^check.Sink) -> check.Result {
-			return dsv.check(src, p, spec, {}, sink, context.allocator, {infer = true})
+			return dsv.check(src, p, spec, {format = tape.Dsv_Options{infer = true}}, sink, context.allocator)
 		},
 		build_opts = {format = tape.Dsv_Options{infer = true}},
 	)
+
+	// Foreign format options in `opts.format` are refused with `.Bad_Option` / `"format"`.
+	bad_fmt := dsv.check(transmute([]u8)string("name,score\nAlice,95\n"), &plan, .Csv, {format = tape.Sheet_Options{}})
+	testing.expect(t, !bad_fmt.valid && bad_fmt.err.kind == .Bad_Option && bad_fmt.err.keyword == "format")
+	testing.expect_value(t, bad_fmt.err.walk_err, tape.Error(tape.Bad_Option{"format"}))
 }

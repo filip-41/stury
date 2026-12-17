@@ -11,7 +11,7 @@ import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
 // Benchmark probe for `stury:formats/hcl` covering validate, DOM build (clean & commented),
-// find/scan, typed unmarshal, document write (fast + sorted), surgical edit/splice,
+// scan, typed unmarshal, document write (fast + sorted), surgical edit/splice,
 // records, and streaming schema check over realistic Terraform/HCL2 configurations.
 
 @(private = "file", cold)
@@ -122,7 +122,7 @@ bench_build :: proc(c: ^Build_Case) -> u64 {
 	if err != nil {
 		probe_fail("hcl probe: build failed: %v", err)
 	}
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	return u64(len(doc.nodes)) * 31 + u64(len(doc.facts)) * 17 + 1
 }
 
@@ -132,7 +132,7 @@ parity_build :: proc(c: ^Build_Case) -> string {
 	if err != nil {
 		probe_fail("hcl probe: build parity failed: %v", err)
 	}
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	return fmt.tprintf("nodes=%d facts=%d", len(doc.nodes), len(doc.facts))
 }
 
@@ -156,31 +156,8 @@ run_build_group :: proc() {
 }
 
 // ---------------------------------------------------------------------------
-// Group 3: Find & Scan
+// Group 3: Scan
 // ---------------------------------------------------------------------------
-
-Find_Case :: struct {
-	src:  []u8,
-	path: [4]tape.Step,
-}
-
-@(private = "file")
-bench_find :: proc(c: ^Find_Case) -> u64 {
-	ans, err := hcl.find(c.src, c.path[:], .Hcl, {}, {}, context.allocator)
-	if err != nil || ans.outcome != .Found {
-		probe_fail("hcl probe: find failed: %v", err)
-	}
-	return u64(ans.lo) * 31 + u64(ans.hi) + 1
-}
-
-@(private = "file")
-parity_find :: proc(c: ^Find_Case) -> string {
-	ans, err := hcl.find(c.src, c.path[:], .Hcl, {}, {}, context.allocator)
-	if err != nil {
-		probe_fail("hcl probe: find parity failed: %v", err)
-	}
-	return fmt.tprintf("out=%v lo=%d hi=%d", ans.outcome, ans.lo, ans.hi)
-}
 
 Scan_Case :: struct {
 	src:    []u8,
@@ -193,7 +170,7 @@ bench_scan :: proc(c: ^Scan_Case) -> u64 {
 	if err != nil {
 		probe_fail("hcl probe: scan failed: %v", err)
 	}
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	return u64(len(doc.nodes)) * 31 + 1
 }
 
@@ -203,34 +180,27 @@ parity_scan :: proc(c: ^Scan_Case) -> string {
 	if err != nil {
 		probe_fail("hcl probe: scan parity failed: %v", err)
 	}
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	return fmt.tprintf("nodes=%d", len(doc.nodes))
 }
 
 @(private = "file")
 run_find_scan_group :: proc() {
-	if !bench.selected("find_deep", "scan_three") {
+	if !bench.selected("scan_three") {
 		return
 	}
 	src := make_hcl_fixture(2000, false)
 	defer delete(src)
-	if bench.selected("find_deep") {
-		c := Find_Case{
-			src  = src,
-			path = {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("node_1999"), tape.Name("ami")},
-		}
-		bench.run_with("find_deep", len(src), &c, bench_find, parity_find)
-	}
 	if bench.selected("scan_three") {
 		p1 := [4]tape.Step{tape.Name("resource"), tape.Name("aws_instance"), tape.Name("node_0000"), tape.Name("ami")}
 		p2 := [4]tape.Step{tape.Name("resource"), tape.Name("aws_instance"), tape.Name("node_1000"), tape.Name("count")}
 		p3 := [4]tape.Step{tape.Name("resource"), tape.Name("aws_instance"), tape.Name("node_1999"), tape.Name("ami")}
 		paths := [3][]tape.Step{p1[:], p2[:], p3[:]}
-		demand, derr := hcl.demand_of(paths[:], allocator = context.allocator)
+		demand, derr := tape.demand_of(paths[:], allocator = context.allocator)
 		if derr != nil {
 			probe_fail("hcl probe: demand_of failed: %v", derr)
 		}
-		defer hcl.destroy(&demand)
+		defer tape.destroy(&demand)
 		c := Scan_Case{src = src, demand = &demand}
 		bench.run_with("scan_three", len(src), &c, bench_scan, parity_scan)
 	}
@@ -276,7 +246,7 @@ run_write_group :: proc() {
 	if err != nil {
 		probe_fail("hcl probe: setup build failed: %v", err)
 	}
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	if bench.selected("write_fast") {
 		c := Write_Case{doc = &doc}
@@ -373,7 +343,7 @@ parity_unmarshal :: proc(c: ^Typed_Case) -> string {
 @(private = "file")
 bench_records :: proc(c: ^Validate_Case) -> u64 {
 	r := hcl.records_open(c.src, .Members, .Hcl, {}, {tape.Name("resource"), tape.Name("aws_instance")})
-	defer hcl.destroy(&r)
+	defer tape.destroy(&r)
 	recs: [64]tape.Record
 	for {
 		_ = hcl.records_validate(&r, recs[:])
@@ -390,7 +360,7 @@ bench_records :: proc(c: ^Validate_Case) -> u64 {
 @(private = "file")
 parity_records :: proc(c: ^Validate_Case) -> string {
 	r := hcl.records_open(c.src, .Members, .Hcl, {}, {tape.Name("resource"), tape.Name("aws_instance")})
-	defer hcl.destroy(&r)
+	defer tape.destroy(&r)
 	recs: [64]tape.Record
 	for {
 		_ = hcl.records_validate(&r, recs[:])
@@ -435,7 +405,7 @@ run_misc_group :: proc() {
 		if err != nil {
 			probe_fail("hcl probe: edit setup build failed: %v", err)
 		}
-		defer hcl.destroy(&doc)
+		defer tape.destroy(&doc)
 		c := Edit_Case{doc = &doc}
 		bench.run_with("edit_inplace", len(src), &c, bench_edit, parity_edit)
 	}

@@ -51,51 +51,6 @@ check_build :: proc(
 	return 0
 }
 
-Find_Want :: enum u8 {
-	Raw,     // `span_eq(src, ans, want_str)`
-	Missing, // `ans.outcome == .Missing`
-	Int,     // `span_int_eq(fmt, src, ans, want_int)`
-	Text,    // `span_text_eq(fmt, src, ans, want_str)`
-	Kind,    // `ans.outcome == .Found && ans.kind == want_kind`
-}
-
-Find_Case :: struct($Spec: typeid) {
-	src:       []u8,
-	path:      []tape.Step,
-	spec:      Spec,
-	want:      Find_Want,
-	want_str:  string,
-	want_int:  u64,
-	want_kind: tape.Kind,
-	fmt:       ^tape.Format,
-	read:      tape.Read_Options,
-	opts:      tape.Options,
-	code:      i32,
-}
-
-// Runs a table of `find` cases, returning the first failing case's `code` (or `base_code + i32(i)`), or 0.
-check_find :: proc(
-	find_fn: proc([]u8, []tape.Step, $Spec, tape.Read_Options, tape.Options, runtime.Allocator) -> (tape.Span_Answer, tape.Error),
-	cases: []Find_Case(Spec),
-	base_code: i32 = 30,
-) -> i32 {
-	for c, i in cases {
-		ans, err := find_fn(c.src, c.path, c.spec, c.read, c.opts, context.allocator)
-		ok: bool
-		switch c.want {
-		case .Raw:     ok = span_eq(c.src, ans, c.want_str)
-		case .Missing: ok = ans.outcome == .Missing
-		case .Int:     ok = span_int_eq(c.fmt, c.src, ans, c.want_int)
-		case .Text:    ok = span_text_eq(c.fmt, c.src, ans, c.want_str)
-		case .Kind:    ok = ans.outcome == .Found && ans.kind == c.want_kind
-		}
-		if err != nil || !ok {
-			return c.code if c.code != 0 else base_code + i32(i)
-		}
-	}
-	return 0
-}
-
 // Scans a single path and asserts answer `(0, hit)` matches `want_int`, `want_text`, or `.Found`.
 // Error codes: `base_code` (demand), `base_code + 1` (scan), `base_code + 2` (answer).
 check_scan :: proc(
@@ -254,7 +209,7 @@ verify_edit_splice :: proc(spliced: ^tape.Document, res_bytes: []u8, exp: Edit_E
 
 // Builds `src`, applies `ops` via `edit.set_path`, calls `commit_document`, and checks bytes + spliced doc.
 // Error codes: `base` (build), `base+1` (init), `base+2+i` (op), `base+2+N` (commit), `base+3+N` (bytes), `base+4+N` (path).
-check_edit_splice_maybe :: proc(
+check_edit_splice :: proc(
 	build_fn: proc([]u8, $Spec, tape.Options, runtime.Allocator) -> (tape.Document, tape.Error),
 	commit_doc_fn: proc(^edit.Overlay, Maybe(Spec), edit.Options, runtime.Allocator) -> (tape.Document, edit.Commit_Result, edit.Error),
 	src: []u8, in_spec: Spec, out_spec: Maybe(Spec), ops: []Edit_Op, exp: Edit_Expect, base_code: i32,
@@ -278,38 +233,6 @@ check_edit_splice_maybe :: proc(
 	defer tape.destroy(&spliced)
 	defer edit.destroy_commit_result(&res)
 	return verify_edit_splice(&spliced, res.bytes, exp, base_code + 3 + n)
-}
-
-// Overload of `check_edit_splice` for YAML's `commit_document` (with trailing `tape.Yaml_Options`).
-check_edit_splice_yaml :: proc(
-	build_fn: proc([]u8, $Spec, tape.Options, runtime.Allocator) -> (tape.Document, tape.Error),
-	commit_doc_fn: proc(^edit.Overlay, Maybe(Spec), edit.Options, runtime.Allocator, tape.Yaml_Options) -> (tape.Document, edit.Commit_Result, edit.Error),
-	src: []u8, in_spec: Spec, out_spec: Maybe(Spec), ops: []Edit_Op, exp: Edit_Expect, base_code: i32,
-	in_opts := tape.Options{}, eopts := edit.Options{}, yopts := tape.Yaml_Options{},
-) -> i32 {
-	doc, err := build_fn(src, in_spec, in_opts, context.allocator)
-	if err != nil {
-		return base_code
-	}
-	defer tape.destroy(&doc)
-	ov: edit.Overlay
-	if rc := apply_edit_ops(&ov, &doc, ops, base_code); rc != 0 {
-		return rc
-	}
-	defer edit.destroy(&ov)
-	n := i32(len(ops))
-	spliced, res, derr := commit_doc_fn(&ov, out_spec, eopts, context.allocator, yopts)
-	if derr != nil {
-		return base_code + 2 + n
-	}
-	defer tape.destroy(&spliced)
-	defer edit.destroy_commit_result(&res)
-	return verify_edit_splice(&spliced, res.bytes, exp, base_code + 3 + n)
-}
-
-check_edit_splice :: proc {
-	check_edit_splice_maybe,
-	check_edit_splice_yaml,
 }
 
 // Builds `src`, applies `ops`, calls `commit`, checks bytes, and optionally re-validates.
@@ -344,27 +267,6 @@ check_edit_commit :: proc(
 		return base_code + 4 + n
 	}
 	return 0
-}
-
-// Builds `src`, initializes an overlay, and asserts `commit` returns `edit.Refusal{.Unsupported}`.
-check_commit_refusal :: proc(
-	build_fn: proc([]u8, $Spec, tape.Options, runtime.Allocator) -> (tape.Document, tape.Error),
-	commit_fn: proc(^edit.Overlay, Spec, edit.Options, runtime.Allocator) -> (edit.Commit_Result, edit.Error),
-	src: []u8, spec: Spec, base_code: i32,
-) -> i32 {
-	doc, berr := build_fn(src, spec, {}, context.allocator)
-	if berr != nil {
-		return base_code
-	}
-	defer tape.destroy(&doc)
-	ov: edit.Overlay
-	if edit.init(&ov, &doc) != nil {
-		return base_code + 1
-	}
-	defer edit.destroy(&ov)
-	_, cerr := commit_fn(&ov, spec, {}, context.allocator)
-	ref, ok := cerr.(edit.Refusal)
-	return 0 if (ok && ref.kind == .Unsupported) else base_code + 2
 }
 
 // Opens a records reader, validates into a fixed buffer, and asserts 0 bad records, `r.index == want_count`, and `r.err == nil`.

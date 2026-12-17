@@ -13,7 +13,7 @@ import "stury:lib/schema/rules"
 import "stury:testkit/mock"
 import "stury:testkit"
 
-// Format handle sharing `mock.FMT` callbacks without `.Rewalk` so `build.read_find`/`read_scan` need no rewalk hook.
+// Format handle sharing `mock.FMT` callbacks without `.Rewalk` so `build.read_scan` needs no rewalk hook.
 @(private = "file", rodata)
 TEST_FMT := tape.Format {
 	name      = "mock",
@@ -29,7 +29,7 @@ TEST_FMT := tape.Format {
 }
 
 // Minimal JSON walker supporting full hook protocol (`.Skips`, `.Levels`, `.Rooms`, `.Keeps`) so `testkit`'s
-// hook, scan, find, and reader-agreement laws run end-to-end without importing any format package.
+// hook, scan, and reader-agreement laws run end-to-end without importing any format package.
 @(private = "file")
 Keep_Walk :: struct($H: typeid) {
 	src:        []u8,
@@ -365,11 +365,6 @@ kw_builder :: proc "contextless" (src: []u8, opts: tape.Options, h: ^build.Build
 }
 
 @(private = "file")
-kw_finder :: proc "contextless" (src: []u8, opts: tape.Options, h: ^build.Finder, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
-	return kw_run(src, opts, h, regs, build.finder_hook)
-}
-
-@(private = "file")
 kw_scanner :: proc "contextless" (src: []u8, opts: tape.Options, h: ^build.Scanner, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
 	return kw_run(src, opts, h, regs, build.scanner_hook)
 }
@@ -391,9 +386,6 @@ TEST_READS := tape.Reads {
 	},
 	build = proc(f: ^tape.Format, src: []u8, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
 		return build.read_build(src, f, &mock.RULES, opts, a, mock.bound, kw_builder, build.builder_finish_dups, reserve = false)
-	},
-	find = proc(f: ^tape.Format, src: []u8, path: []tape.Step, read: tape.Read_Options, opts: tape.Options, a: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-		return build.read_find(src, path, f, read, opts, a, nil, nil, kw_finder)
 	},
 	scan = proc(f: ^tape.Format, src: []u8, demand: ^tape.Demand, read: tape.Read_Options, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
 		return build.read_scan(src, demand, f, read, opts, a, nil, mock.bound, kw_scanner)
@@ -439,9 +431,9 @@ laws_readers_and_budgets :: proc(t: ^testing.T) {
 	}
 	testkit.expect_agreement(t, &a, {texts = 2, refused = 1, scans = 10, on_path = 10, shapes = 5})
 
-	// `find_agrees_with_member` with duplicate keys.
+	// `scan_agrees_with_member` with duplicate keys.
 	dup_src := transmute([]u8)string(`{"k":1,"other":2,"k":3}`)
-	testing.expect(t, testkit.find_agrees_with_member(t, &TEST_READS, &TEST_FMT, dup_src, {"k", "other", "missing"}, "dups"))
+	testing.expect(t, testkit.scan_agrees_with_member(t, &TEST_READS, &TEST_FMT, dup_src, {"k", "other", "missing"}, "dups"))
 
 	// `steps_budget_agree` on 3 containers (root object + nested array + nested object).
 	budget_src := transmute([]u8)string(`{"a":[{"b":1}]}`)

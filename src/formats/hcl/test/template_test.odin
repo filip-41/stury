@@ -84,7 +84,7 @@ f = {
 }
 `)
 	doc, err := hcl.build(src)
-	defer hcl.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
 	expect_template_flags(t, &doc)
 
@@ -95,7 +95,7 @@ f = {
 	testing.expect_value(t, hcl.validate(out), nil)
 
 	again, aerr := hcl.build(out)
-	defer hcl.destroy(&again)
+	defer tape.destroy(&again)
 	testing.expect_value(t, aerr, nil)
 	expect_template_flags(t, &again)
 }

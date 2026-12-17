@@ -181,39 +181,4 @@ jq_native_hash_join_budgets_and_zero_leaks :: proc(t: ^testing.T) {
 		}, nil)
 		testing.expect_value(t, end, jq.Run_End.Failed)
 	}
-
-	// 3. `join_hash_eval` direct API supports `.Anti` cleanly.
-	{
-		arena: mem.Dynamic_Arena
-		testing.expect(t, suite_arena(&arena) == nil)
-		defer mem.dynamic_arena_destroy(&arena)
-		prev_alloc := context.allocator
-		context.allocator = mem.dynamic_arena_allocator(&arena)
-		defer context.allocator = prev_alloc
-
-		lk_prog, _ := jq.compile(`.uid`, {}, alloc)
-		rk_prog, _ := jq.compile(`.id`, {}, alloc)
-		defer jq.destroy_program(lk_prog)
-		defer jq.destroy_program(rk_prog)
-
-		h: query.Heap
-		query.heap_init(&h, alloc)
-		defer {
-			testing.expect_value(t, query.heap_live(&h), u64(0))
-			query.heap_destroy(&h)
-		}
-		lval, _ := read_value(&h, `[{"oid":1,"uid":1},{"oid":2,"uid":99}]`)
-		rval, _ := read_value(&h, `[{"id":1}]`)
-		defer query.release(&h, lval)
-		defer query.release(&h, rval)
-
-		idx, bs := jq.join_index_build(&h, rval, rk_prog)
-		testing.expect_value(t, bs, query.Status.Ok)
-		defer query.hash_index_destroy(&idx)
-
-		anti, js := jq.join_hash_eval(&h, lval, &idx, lk_prog, .Anti)
-		testing.expect_value(t, js, query.Status.Ok)
-		defer query.release(&h, anti)
-		testing.expect_value(t, show(&h, anti), `[{"oid":2,"uid":99}]`)
-	}
 }

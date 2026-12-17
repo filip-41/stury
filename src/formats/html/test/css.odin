@@ -3,22 +3,23 @@ package html_tests
 
 import "core:strings"
 import "core:testing"
-import "stury:formats/html"
+import "stury:lib/core/tape"
+import "stury:lib/ops/css"
 import "stury:testkit"
 
 @(private = "file")
 PAGE :: `<!DOCTYPE html><HTML lang=en><BODY><MAIN id="main" class="page active"><SECTION id="s1" class="card featured"><H1>Heading</H1><P data-tag="alpha beta" lang="en-US">First <A HREF="/x">link</A></P></SECTION><SECTION id="s2" class="card"><P lang="fr">Second</P></SECTION><SVG viewBox="0 0 10 10"><foreignObject><DIV id="inner">hi</DIV></foreignObject><clipPath id="cp"/></SVG></MAIN></BODY></HTML>`
 
 @(private = "file")
-matched :: proc(t: ^testing.T, doc: ^html.Document, selector: string, from := html.ROOT, loc := #caller_location) -> string {
-	sel, serr := html.compile(selector, context.temp_allocator)
+matched :: proc(t: ^testing.T, doc: ^tape.Document, selector: string, from := tape.ROOT, loc := #caller_location) -> string {
+	sel, serr := css.compile(selector, context.temp_allocator)
 	if !testing.expectf(t, serr == nil, "%q: %v", selector, serr, loc = loc) {
 		return ""
 	}
-	defer html.destroy_selector(&sel)
-	found, ferr := html.select(doc, from, &sel, context.temp_allocator)
+	defer css.destroy(&sel)
+	found, ferr := css.select(doc, from, &sel, {fold = true}, context.temp_allocator)
 	testing.expectf(t, ferr == nil, "%v", ferr, loc = loc)
-	defer html.destroy_found(&found)
+	defer css.destroy_found(&found)
 	b := strings.builder_make(context.temp_allocator)
 	for m, idx in found.matches {
 		if idx > 0 {
@@ -64,21 +65,21 @@ css_select_from_subtree_and_steps :: proc(t: ^testing.T) {
 	if !ok {
 		return
 	}
-	sel1, _ := html.compile("#s2")
-	defer html.destroy_selector(&sel1)
-	f1, _ := html.select(&doc, &sel1)
-	defer html.destroy_found(&f1)
+	sel1, _ := css.compile("#s2")
+	defer css.destroy(&sel1)
+	f1, _ := css.select(&doc, tape.ROOT, &sel1, {fold = true})
+	defer css.destroy_found(&f1)
 	if !testing.expect_value(t, len(f1.matches), 1) {
 		return
 	}
 	sub := f1.matches[0].value
-	sel2, _ := html.compile("p")
-	defer html.destroy_selector(&sel2)
-	f2, err := html.select(&doc, sub, &sel2)
-	defer html.destroy_found(&f2)
+	sel2, _ := css.compile("p")
+	defer css.destroy(&sel2)
+	f2, err := css.select(&doc, sub, &sel2, {fold = true})
+	defer css.destroy_found(&f2)
 	testing.expect_value(t, err, nil)
 	if testing.expect_value(t, len(f2.matches), 1) {
-		steps := html.steps_of(&f2, f2.matches[0])
+		steps := css.steps_of(&f2, f2.matches[0])
 		testing.expect_value(t, len(steps), 1)
 		testing.expect_value(t, testkit.scalar_text(&doc, steps[0].key), "p")
 	}

@@ -108,17 +108,19 @@ check_tolerated_keys_by_name :: proc(t: ^testing.T, bad_seq: string, opts: json.
 			src := strings.concatenate({`{"a":0,"`, prefix, bad_seq, `z":[1,2],"b\u00e9":3}`}, context.temp_allocator)
 			name := strings.concatenate({prefix, FFFD, "z"}, context.temp_allocator)
 			path := []tape.Step{tape.Name(name), tape.Index(1)}
-			_, serr := json.find(transmute([]u8)src, path, spec)
-			testing.expect(t, serr != nil)
-			f, err := json.find(transmute([]u8)src, path, spec, opts = opts)
-			testing.expectf(t, err == nil && f.outcome == .Found && src[f.lo:f.hi] == "2" && f.tolerated, "%q: %v %v", src, f, err)
-			if check_stop_early {
-				plain, _ := json.find(transmute([]u8)src, {tape.Name("a")}, spec, opts = {tolerate = opts.tolerate, dups = .First}, read = {stop_early = true})
-				testing.expect(t, plain.outcome == .Found && !plain.tolerated)
-			}
-
 			d, _ := tape.demand_of([][]tape.Step{path, {tape.Name("bé")}})
 			defer tape.destroy(&d)
+			strict_doc, serr := json.scan(transmute([]u8)src, &d, spec)
+			tape.destroy(&strict_doc)
+			testing.expect(t, serr != nil)
+			if check_stop_early {
+				da, _ := tape.demand_of([][]tape.Step{{tape.Name("a")}})
+				defer tape.destroy(&da)
+				plain, perr := json.scan(transmute([]u8)src, &da, spec, {stop_early = true}, {tolerate = opts.tolerate, dups = .First})
+				defer tape.destroy(&plain)
+				_, pp, _ := tape.answer({doc = &plain}, 0, 0)
+				testing.expect(t, perr == nil && pp == .Found && .Tolerated not_in plain.flags)
+			}
 			r, rerr := json.scan(transmute([]u8)src, &d, spec, opts = opts)
 			defer tape.destroy(&r)
 			testing.expect_value(t, rerr, nil)
@@ -236,10 +238,6 @@ tolerate_non_finite_cases :: proc(t: ^testing.T) {
 			src := transmute([]u8)c.src
 			testing.expectf(t, json.validate(src, spec) != nil, "%v accepted %q", spec, c.src)
 			testing.expectf(t, json.validate(src, spec, LAX) == nil, "%v refused %q", spec, c.src)
-			f, err := json.find(src, c.path, spec, opts = LAX)
-			if !testing.expectf(t, err == nil && f.outcome == .Found && f.tolerated, "%v %q: %v %v", spec, c.src, f, err) { continue }
-			num, ok := tape.node_number(json.as(spec), src, tape.answer_node(f))
-			testing.expectf(t, ok && num == spell.Number{c.bits, .Float}, "%q reads %x", c.src, num.bits)
 
 			doc, berr := json.build(src, spec, LAX)
 			defer tape.destroy(&doc)
@@ -248,7 +246,11 @@ tolerate_non_finite_cases :: proc(t: ^testing.T) {
 			defer tape.destroy(&d)
 			r, rerr := json.scan(src, &d, spec, opts = LAX)
 			defer tape.destroy(&r)
-			testing.expect(t, rerr == nil && .Tolerated in r.flags)
+			if !testing.expectf(t, rerr == nil && .Tolerated in r.flags, "%v %q: %v", spec, c.src, rerr) { continue }
+			ai, ap, _ := tape.answer({doc = &r}, 0, 0)
+			if !testing.expectf(t, ap == .Found, "%v %q: %v", spec, c.src, ap) { continue }
+			num, ok := tape.node_number(&r, ai)
+			testing.expectf(t, ok && num == spell.Number{c.bits, .Float}, "%q reads %x", c.src, num.bits)
 		}
 	}
 	jsonc := "[/* c */ NaN, // d\n -Infinity]"

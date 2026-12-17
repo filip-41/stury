@@ -134,7 +134,7 @@ step_apply :: proc(m: ^Machine, r: ^Regs, n: ^Node, t, tpath: query.Value, key, 
 	r.env = nil
 	if r.track {
 		if !is_path(tpath) || path_ends_in_fact(h, tpath) {
-			s := invalid_step(m, n, t, tpath, key) if !is_path(tpath) else query.fail_fact_msg(h, "A comment step must be the last step of a path")
+			s := invalid_step(m, n, t, tpath, key) if !is_path(tpath) else query.raise_text(h, "A comment step must be the last step of a path")
 			query.release(h, t)
 			path_release(m, tpath)
 			r.sig, r.mode = fail_status(s), .Ret

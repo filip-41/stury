@@ -7,6 +7,7 @@ import "core:testing"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:testkit"
+import "stury:lib/base/spell"
 import "stury:formats/yaml"
 
 @(private = "file")
@@ -57,22 +58,18 @@ yaml_walk_cancels_through_a_flag :: proc(t: ^testing.T) {
 @(private = "file")
 check_single_doc_refusal :: proc(t: ^testing.T, data: []u8, name: string, a: ^testkit.Agreement) -> bool {
 	doc, berr := yaml.build(data, .Yaml_1_2)
-	yaml.destroy(&doc)
+	tape.destroy(&doc)
 	if !faults_with(berr, .Extra_Document) && !faults_with(berr, .No_Document) && !faults_with(berr, .Complex_Key) {
 		return false
 	}
 	a.refused += 1
+	d, _ := tape.demand_of({{tape.Name("a")}})
+	defer tape.destroy(&d)
 	for dups in ([2]tape.Duplicates{.Last, .First}) {
-		_, ferr := yaml.find(data, {yaml.Name("a")}, .Yaml_1_2, {}, {dups = dups})
-		testing.expectf(t, testkit.same_refusal(ferr, berr), "%s: find disagrees with build: got %v, want %v", name, ferr, berr)
+		r, serr := yaml.scan(data, &d, .Yaml_1_2, {}, {dups = dups})
+		tape.destroy(&r)
+		testing.expectf(t, testkit.same_refusal(serr, berr), "%s: scan disagrees with build: got %v, want %v", name, serr, berr)
 	}
-	_, ferr := yaml.find(data, {}, .Yaml_1_2)
-	testing.expectf(t, testkit.same_refusal(ferr, berr), "%s: root find disagrees with build: got %v, want %v", name, ferr, berr)
-	d, _ := yaml.demand_of({{yaml.Name("a")}})
-	defer yaml.destroy(&d)
-	r, serr := yaml.scan(data, &d, .Yaml_1_2)
-	yaml.destroy(&r)
-	testing.expectf(t, testkit.same_refusal(serr, berr), "%s: scan disagrees with build: got %v, want %v", name, serr, berr)
 	return true
 }
 
@@ -92,7 +89,7 @@ reads_agree_on_the_conformance_cases :: proc(t: ^testing.T) {
 		}
 		defer delete(data)
 		// Multi-document streams, comment-only streams, and complex-key documents either pass `validate` or hit
-		// a later syntax error in `validate`, while single-document readers (`build`, `find`, `scan`) must agree
+		// a later syntax error in `validate`, while single-document readers (`build`, `scan`) must agree
 		// on refusing them with `.Extra_Document`, `.No_Document`, or `.Complex_Key`.
 		checked += 1
 		if check_single_doc_refusal(t, data, c.name, &a) {
@@ -190,14 +187,14 @@ reads_agree_on_generated_and_mutated_texts :: proc(t: ^testing.T) {
 pieces_and_records_laws :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	paths := [][]yaml.Step {
+	paths := [][]tape.Step {
 		{},
-		{yaml.Name("a")},
-		{yaml.Name("t"), yaml.Name("b")},
-		{yaml.Name("l"), yaml.Index(0)},
-		{yaml.Name("l"), yaml.Index(-1)},
-		{yaml.All{}},
-		{yaml.Name("host"), yaml.Name("b")},
+		{tape.Name("a")},
+		{tape.Name("t"), tape.Name("b")},
+		{tape.Name("l"), tape.Index(0)},
+		{tape.Name("l"), tape.Index(-1)},
+		{tape.All{}},
+		{tape.Name("host"), tape.Name("b")},
 	}
 	texts := [?]string {
 		"a: 1\n",
@@ -220,10 +217,10 @@ pieces_and_records_laws :: proc(t: ^testing.T) {
 		}
 	}
 
-	// `find_agrees_with_member` & `records_at_agree` on single-document texts; `records_alone_agree` on all streams.
+	// `scan_agrees_with_member` & `records_at_agree` on single-document texts; `records_alone_agree` on all streams.
 	for i in ([?]int{0, 2, 4, 5}) {
 		src := transmute([]u8)texts[i]
-		testkit.find_agrees_with_member(t, yaml.reads(.Yaml_1_2), yaml.as(.Yaml_1_2), src, {"a", "t", "l", "b", "host"}, texts[i])
+		testkit.scan_agrees_with_member(t, yaml.reads(.Yaml_1_2), yaml.as(.Yaml_1_2), src, {"a", "t", "l", "b", "host"}, texts[i])
 		testkit.records_at_agree(t, yaml.reads(.Yaml_1_2), yaml.as(.Yaml_1_2), src, {}, texts[i])
 	}
 	for text in texts[:6] {
@@ -259,7 +256,7 @@ multidoc_streaming_pieces_bounded_memory_and_parity :: proc(t: ^testing.T) {
 	// Stream across small windows, dropping bytes before `p.keep`, and assert bounded memory (`max_win < len(full) / 4`)!
 	for step in ([?]int{19, 37, 113}) {
 		p := tape.Pieces{allocator = context.allocator}
-		defer yaml.destroy(&p)
+		defer tape.destroy(&p)
 		max_win := 0
 		keep_advances := 0
 		prev_keep := u64(0)
@@ -300,7 +297,7 @@ multidoc_streaming_pieces_bounded_memory_and_parity :: proc(t: ^testing.T) {
 	testing.expect(t, want_bad != nil)
 	{
 		p := tape.Pieces{allocator = context.allocator}
-		defer yaml.destroy(&p)
+		defer tape.destroy(&p)
 		got_bad: tape.Error
 		end := 0
 		for {
@@ -315,7 +312,7 @@ multidoc_streaming_pieces_bounded_memory_and_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, got_bad, want_bad)
 	}
 
-	// Single-doc `find` & `scan` with explicit `...` + long trailing comments releases doc 1 bytes (`p.keep` advances!).
+	// Single-doc `scan` with explicit `...` + long trailing comments releases doc 1 bytes (`p.keep` advances!).
 	tail_b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&tail_b, "target: 42\nother: [1, 2, 3]\n...\n")
 	for i in 0 ..< 40 {
@@ -324,10 +321,13 @@ multidoc_streaming_pieces_bounded_memory_and_parity :: proc(t: ^testing.T) {
 	tail_full := transmute([]u8)strings.to_string(tail_b)
 	{
 		p := tape.Pieces{allocator = context.allocator}
-		defer yaml.destroy(&p)
+		defer tape.destroy(&p)
+		dem, _ := tape.demand_of({{tape.Name("target")}})
+		defer tape.destroy(&dem)
 		max_win := 0
 		end := 0
-		ans: tape.Span_Answer
+		doc: tape.Document
+		defer tape.destroy(&doc)
 		err: tape.Error
 		for {
 			start := int(p.keep)
@@ -337,13 +337,16 @@ multidoc_streaming_pieces_bounded_memory_and_parity :: proc(t: ^testing.T) {
 			end = next_end
 			win := tail_full[start:end]
 			if len(win) > max_win { max_win = len(win) }
-			ans, err = yaml.find(win, {yaml.Name("target")}, .Yaml_1_2, {}, {pieces = &p})
+			next_doc, next_err := yaml.scan(win, &dem, .Yaml_1_2, {}, {pieces = &p})
+			tape.destroy(&doc)
+			doc, err = next_doc, next_err
 			if err != nil || !p.more || p.last { break }
 		}
 		testing.expect_value(t, err, nil)
-		testing.expect_value(t, ans.outcome, yaml.Presence.Found)
-		testing.expect_value(t, string(p.text), "42")
-		testing.expectf(t, max_win < len(tail_full) / 4, "single-doc tail find expected bounded window, got %d / %d", max_win, len(tail_full))
+		tn, tp, th := tape.answer({&doc, nil}, 0, 0)
+		num, nok := tape.node_number(&doc, tn)
+		testing.expect(t, th && tp == .Found && nok && num == spell.Number{42, .Int})
+		testing.expectf(t, max_win < len(tail_full) / 4, "single-doc tail scan expected bounded window, got %d / %d", max_win, len(tail_full))
 	}
 
 	// Exhaustive byte-cut parity via `agree_in_pieces` on tricky boundary-inside-scalar multi-doc texts.
@@ -352,7 +355,7 @@ multidoc_streaming_pieces_bounded_memory_and_parity :: proc(t: ^testing.T) {
 		"a: \"---\\n...\"\n---\nb: 2\n...\n",
 		"a: 1\n...\n---\nb: 2\n...\n---\nc: 3\n",
 	}
-	paths := [][]yaml.Step{{}, {yaml.Name("a")}, {yaml.Name("b")}}
+	paths := [][]tape.Step{{}, {tape.Name("a")}, {tape.Name("b")}}
 	for txt in tricky {
 		testing.expect(t, testkit.agree_in_pieces(t, yaml.reads(.Yaml_1_2), yaml.as(.Yaml_1_2), transmute([]u8)txt, {}, paths, txt, containers = true))
 		testing.expect(t, testkit.agree_in_pieces(t, yaml.reads(.Yaml_1_2), yaml.as(.Yaml_1_2), transmute([]u8)txt, {budget = {steps = 2}}, paths, txt, containers = true))

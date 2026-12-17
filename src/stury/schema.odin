@@ -8,17 +8,13 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 import schema_check "stury:lib/schema/check"
 import ddl_pkg "stury:lib/schema/ddl"
-import model_pkg "stury:lib/schema/model"
 import "stury:lib/schema/rules"
 import schema_pkg "stury:lib/schema/schema"
 import xsd_pkg "stury:lib/schema/xsd"
 import "stury:lang/sql"
 
 // Schema compilation (JSON Schema, SQL DDL, XSD, DTD), streaming/document schema checking,
-// static filter-against-schema checking (jq, JSONPath, SQL), and typed model/migration/validator forwards.
-
-Table_Meta :: ddl_pkg.Table_Meta
-Xsd_Meta :: xsd_pkg.Schema_Meta
+// and static filter-against-schema checking (jq, JSONPath, SQL).
 
 schema_destroy :: schema_pkg.destroy
 schema_error_destroy :: schema_pkg.error_destroy
@@ -44,26 +40,8 @@ check_schema_plan :: proc(
 	opts := schema_check.Options{},
 	sink: ^schema_check.Sink = nil,
 	allocator := context.allocator,
-	dsv_opts := tape.Dsv_Options{},
-	yaml_opts := tape.Yaml_Options{},
-	xml_opts := tape.Xml_Options{},
-	sheet_opts := tape.Sheet_Options{},
 ) -> schema_check.Result {
-	if spec == nil {
-		return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
-	}
-	eff, _, owned, derr := engine.maybe_decompress(src, spec, engine.decompress_opts_for_budget(opts.budget), allocator)
-	if derr != .None {
-		switch derr {
-		case .None:
-		case .Limit_Exceeded: return {valid = false, err = {kind = .Exceeded, at = tape.NO_BYTE, expected = "memory"}}
-		case .Out_Of_Memory:  return {valid = false, err = {kind = .No_Memory}}
-		case .Unsupported:    return {valid = false, err = {kind = .Bad_Option, keyword = "compression"}}
-		case .Invalid:        return {valid = false, err = {kind = .Walk, walk_err = tape.Fault{at = 0, kind = .Bad_Char}}}
-		}
-	}
-	defer if owned { delete(eff, allocator) }
-	return engine.check_schema(eff, spec, plan, opts, sink, allocator, dsv_opts, yaml_opts, xml_opts, sheet_opts)
+	return engine.check_schema(src, spec, plan, opts, sink, allocator, decompress = true)
 }
 
 @(private = "file", require_results)
@@ -74,15 +52,11 @@ check_schema_compiled :: proc(
 	opts := schema_check.Options{},
 	sink: ^schema_check.Sink = nil,
 	allocator := context.allocator,
-	dsv_opts := tape.Dsv_Options{},
-	yaml_opts := tape.Yaml_Options{},
-	xml_opts := tape.Xml_Options{},
-	sheet_opts := tape.Sheet_Options{},
 ) -> schema_check.Result {
 	if compiled == nil {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "schema"}}
 	}
-	return check_schema_plan(src, spec, &compiled.plan, opts, sink, allocator, dsv_opts, yaml_opts, xml_opts, sheet_opts)
+	return engine.check_schema(src, spec, &compiled.plan, opts, sink, allocator, decompress = true)
 }
 
 @(private = "file", require_results)
@@ -132,42 +106,14 @@ compile_desc_to_compiled :: proc(desc: rules.Description, allocator: runtime.All
 	return c, false, true
 }
 
-@(private = "file")
-schema_compile_ddl_inner :: proc(
-	src: []u8,
-	opts: ddl_pkg.Compile_Options,
-	allocator: runtime.Allocator,
-	meta: ^Table_Meta,
-) -> (
-	^schema_pkg.Compiled,
-	ddl_pkg.Error,
-) {
-	d, derr := ddl_pkg.compile_description(src, opts, allocator, meta)
+schema_compile_ddl :: proc(src: []u8, opts := ddl_pkg.Compile_Options{}, allocator := context.allocator) -> (^schema_pkg.Compiled, ddl_pkg.Error) {
+	d, derr := ddl_pkg.compile_description(src, opts, allocator)
 	if derr.kind != .None { return nil, derr }
 	c, nm, ok := compile_desc_to_compiled(d, allocator)
 	if !ok {
-		if meta != nil { ddl_pkg.table_meta_destroy(meta) }
 		return nil, {kind = .No_Memory if nm else .Bad_Check}
 	}
 	return c, {}
-}
-
-schema_compile_ddl :: proc(src: []u8, opts := ddl_pkg.Compile_Options{}, allocator := context.allocator) -> (^schema_pkg.Compiled, ddl_pkg.Error) {
-	return schema_compile_ddl_inner(src, opts, allocator, nil)
-}
-
-@(require_results)
-schema_compile_ddl_with_meta :: proc(
-	src: []u8,
-	opts := ddl_pkg.Compile_Options{},
-	allocator := context.allocator,
-) -> (
-	compiled: ^schema_pkg.Compiled,
-	meta: Table_Meta,
-	err: ddl_pkg.Error,
-) {
-	compiled, err = schema_compile_ddl_inner(src, opts, allocator, &meta)
-	return compiled, meta, err
 }
 
 @(private = "file", require_results)
@@ -176,12 +122,10 @@ finish_xsd_compile :: proc(
 	xerr: xsd_pkg.Error,
 	budget: tape.Budget,
 	allocator: runtime.Allocator,
-	meta: ^Xsd_Meta,
 ) -> (^schema_pkg.Compiled, xsd_pkg.Error) {
 	if xerr.kind != .None { return nil, xerr }
 	c, nm, ok := compile_desc_to_compiled(d, allocator, budget)
 	if !ok {
-		if meta != nil { xsd_pkg.schema_meta_destroy(meta) }
 		return nil, {kind = .No_Memory if nm else .Bad_Check, message = "failed to compile checking plan"}
 	}
 	return c, {}
@@ -193,13 +137,12 @@ schema_compile_xsd_document :: proc(
 	doc: ^Document,
 	opts := xsd_pkg.Compile_Options{},
 	allocator := context.allocator,
-	meta: ^Xsd_Meta = nil,
 ) -> (
 	^schema_pkg.Compiled,
 	xsd_pkg.Error,
 ) {
-	d, xerr := xsd_pkg.compile_xsd(doc, opts, allocator, meta)
-	return finish_xsd_compile(d, xerr, opts.budget, allocator, meta)
+	d, xerr := xsd_pkg.compile_xsd(doc, opts, allocator)
+	return finish_xsd_compile(d, xerr, opts.budget, allocator)
 }
 
 // Compiles XSD 1.0/1.1 XML bytes into a reusable `schema.Compiled` plan.
@@ -208,7 +151,6 @@ schema_compile_xsd_bytes :: proc(
 	src: []u8,
 	opts := xsd_pkg.Compile_Options{},
 	allocator := context.allocator,
-	meta: ^Xsd_Meta = nil,
 ) -> (
 	^schema_pkg.Compiled,
 	xsd_pkg.Error,
@@ -234,7 +176,7 @@ schema_compile_xsd_bytes :: proc(
 		return nil, {kind = .Syntax, message = "malformed XSD XML document"}
 	}
 	defer tape.destroy_document(&doc)
-	return schema_compile_xsd_document(&doc, opts, allocator, meta)
+	return schema_compile_xsd_document(&doc, opts, allocator)
 }
 
 schema_compile_xsd :: proc {
@@ -248,13 +190,12 @@ schema_compile_dtd :: proc(
 	src: []u8,
 	opts := xsd_pkg.Compile_Options{},
 	allocator := context.allocator,
-	meta: ^Xsd_Meta = nil,
 ) -> (
 	^schema_pkg.Compiled,
 	xsd_pkg.Error,
 ) {
-	d, xerr := xsd_pkg.compile_dtd(src, opts, allocator, meta)
-	return finish_xsd_compile(d, xerr, opts.budget, allocator, meta)
+	d, xerr := xsd_pkg.compile_dtd(src, opts, allocator)
+	return finish_xsd_compile(d, xerr, opts.budget, allocator)
 }
 
 // Static filter-against-schema checking (jq, RFC 9535 JSONPath, and SQL over JSON Schema and SQL DDL).
@@ -314,41 +255,4 @@ check_sql_filter :: proc(prog: ^Sql_Program, compiled: ^schema_pkg.Compiled, opt
 	}
 	paths := sql.static_paths(prog, allocator) or_return
 	return finish_check_filter_paths(paths, false, compiled.description, .Sql, opts, allocator)
-}
-
-// Typed model compilation, versioned document migrations, schema compatibility checks,
-// and declarative named schema validators (`x-stury-validators`) backed by `stury:lib/schema/model`.
-Model :: model_pkg.Model
-Model_Registry :: model_pkg.Registry
-Model_Error :: model_pkg.Error
-model_compile :: model_pkg.compile
-model_compile_with_opts :: model_pkg.compile_with_opts
-model_load_document :: model_pkg.load_document
-
-Migration_Plan :: model_pkg.Migration_Plan
-Versioned_Model :: model_pkg.Versioned_Model
-migration_plan_init :: model_pkg.migration_plan_init
-set_version_extractor :: model_pkg.set_version_extractor
-register_migration :: model_pkg.register_migration
-register_version_model :: model_pkg.register_version_model
-migrate_document :: model_pkg.migrate_document
-versioned_load_document :: model_pkg.versioned_load_document
-check_schema_compat :: model_pkg.check_schema_compat
-check_version_compat :: model_pkg.check_version_compat
-verify_migration_plan_compat :: model_pkg.verify_migration_plan_compat
-
-Validator_Registry :: model_pkg.Validator_Registry
-Validator_Report :: model_pkg.Report
-validator_registry_init :: model_pkg.validator_registry_init
-register_named_validator :: model_pkg.register_named_validator
-validator_fail :: model_pkg.fail
-model_validators :: model_pkg.model_validators
-schema_document :: model_pkg.schema_document
-extract_schema_validators :: model_pkg.extract_schema_validators
-register_schema_validators :: model_pkg.register_schema_validators
-validate_schema_validators :: model_pkg.validate_schema_validators
-
-@(private)
-destroy_model_impl :: proc(m: ^Model($T)) {
-	model_pkg.destroy(m)
 }

@@ -173,165 +173,137 @@ byte_stream_strip_leading_bom :: proc(bs: ^Byte_Stream) -> os.Error {
 	return nil
 }
 
-@(private = "file")
-byte_stream_take_eof :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, col_before: ^i64 = nil) -> (has: bool, err: os.Error) {
-	if bs.err != nil || bs.budget_exceeded { return false, bs.err }
-	rem := byte_stream_unread(bs)
-	if len(rem) == 0 { return false, nil }
-	if _, aerr := append(out, ..rem); aerr != nil { return false, aerr }
-	if col_before != nil { col_before^ += i64(len(rem)) }
-	byte_stream_consume(bs, len(rem))
-	return true, nil
+@(private)
+byte_stream_next_frame :: proc(
+	bs: ^Byte_Stream,
+	kind: engine.Stream_Frame_Kind,
+	spec: engine.Spec,
+	opts: engine.Frame_Options,
+	st: ^engine.Record_Framer,
+) -> (span: []u8, fr: engine.Record_Frame, has: bool, err: os.Error) {
+	byte_stream_compact(bs)
+	for {
+		if bs.err != nil || bs.budget_exceeded {
+			return nil, fr, false, bs.err
+		}
+		rem := byte_stream_unread(bs)
+		fr = engine.next_record_span(rem, bs.eof, kind, spec, opts, st)
+		switch fr.status {
+		case .Ready:
+			span = rem[fr.lo:fr.hi]
+			byte_stream_consume(bs, fr.consume)
+			return span, fr, true, nil
+		case .Eof:
+			if fr.consume > 0 {
+				byte_stream_consume(bs, fr.consume)
+			}
+			return nil, fr, false, bs.err
+		case .Need_More:
+			if fr.consume > 0 {
+				byte_stream_consume(bs, fr.consume)
+			}
+			if !byte_stream_fill(bs) {
+				if bs.err != nil || bs.budget_exceeded {
+					return nil, fr, false, bs.err
+				}
+			}
+		}
+	}
+}
+
+@(private)
+STREAM_BATCH_TARGET :: 4 << 20
+
+// Returns the next zero-copy delimiter/row-aligned batch from `bs` (up to `target` capped by
+// `bs.max_buf`, or a single longer record) without consuming it; caller calls
+// `byte_stream_consume(bs, len(batch))`.
+// Interactive pipes break early once a complete record is buffered and no more bytes are ready.
+@(private)
+byte_stream_next_engine_batch :: proc(
+	bs: ^Byte_Stream,
+	target: int,
+	kind: engine.Stream_Frame_Kind,
+	spec: engine.Spec,
+	opts: engine.Frame_Options,
+) -> (batch: []u8, fr: engine.Record_Frame, has: bool) {
+	byte_stream_compact(bs)
+	eff_target := int(min(u64(target), bs.max_buf)) if bs.max_buf > 0 else target
+	min_target := 2 if kind == .Seq else 1
+	if eff_target < min_target { eff_target = min_target }
+
+	st: engine.Record_Framer
+	for {
+		for !bs.eof {
+			rem := byte_stream_unread(bs)
+			if len(rem) >= eff_target {
+				break
+			}
+			if len(rem) > 0 && !fd_has_buffered_data(bs.file) {
+				probe_st := st
+				probe := engine.next_record_batch(rem, false, eff_target, kind, spec, opts, &probe_st)
+				if probe.status == .Ready {
+					if probe.lo > 0 {
+						byte_stream_consume(bs, probe.lo)
+					}
+					return rem[probe.lo:probe.hi], probe, true
+				}
+				st = probe_st
+				if probe.consume > 0 {
+					byte_stream_consume(bs, probe.consume)
+				}
+				if !byte_stream_fill(bs, no_flush = false) {
+					break
+				}
+				continue
+			}
+			if !byte_stream_fill(bs, no_flush = len(rem) > 0) {
+				break
+			}
+		}
+		if bs.err != nil || bs.budget_exceeded {
+			return nil, {}, false
+		}
+		rem := byte_stream_unread(bs)
+		fr = engine.next_record_batch(rem, bs.eof, eff_target, kind, spec, opts, &st)
+		switch fr.status {
+		case .Ready:
+			if fr.lo > 0 {
+				byte_stream_consume(bs, fr.lo)
+			}
+			return rem[fr.lo:fr.hi], fr, true
+		case .Eof:
+			if fr.consume > 0 {
+				byte_stream_consume(bs, fr.consume)
+			}
+			return nil, fr, false
+		case .Need_More:
+			if fr.consume > 0 {
+				byte_stream_consume(bs, fr.consume)
+			}
+			if !byte_stream_fill(bs, no_flush = false) {
+				if bs.err != nil || bs.budget_exceeded {
+					return nil, {}, false
+				}
+			}
+		}
+	}
 }
 
 // Reads one complete JSON value from a streaming byte source, returning its raw slice in `out`
 // and updating `lines_before` (0-based newline count) and `col_before` (0-based column on the current line).
 byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_before, col_before: ^i64) -> (has: bool, start_line: i64, start_col: i64, err: os.Error) {
-	byte_stream_compact(bs)
 	clear(out)
-	// Skip leading JSON whitespace.
-	for {
-		rem := byte_stream_unread(bs)
-		ws := 0
-		for ws < len(rem) {
-			c := rem[ws]
-			if c == ' ' || c == '\t' || c == '\r' {
-				col_before^ += 1
-				ws += 1
-			} else if c == '\n' {
-				lines_before^ += 1
-				col_before^ = 0
-				ws += 1
-			} else {
-				break
-			}
-		}
-		if ws > 0 {
-			byte_stream_consume(bs, ws)
-			rem = byte_stream_unread(bs)
-		}
-		if len(rem) > 0 { break }
-		if !byte_stream_fill(bs) {
-			return false, lines_before^, col_before^, bs.err
-		}
+	st := engine.Record_Framer{line = lines_before^, col = col_before^}
+	span, fr, ok, ferr := byte_stream_next_frame(bs, .Json_Values, nil, {}, &st)
+	lines_before^ = st.line
+	col_before^ = st.col
+	if !ok {
+		return false, fr.start_line, fr.start_col, ferr
 	}
-
-	start_line = lines_before^
-	start_col = col_before^
-	first := byte_stream_unread(bs)[0]
-	is_json_delim :: proc "contextless" (c: u8) -> bool {
-		return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '{' || c == '[' || c == '"'
+	if _, aerr := append(out, ..span); aerr != nil {
+		return false, fr.start_line, fr.start_col, aerr
 	}
-
-	scan_pos := 0
-	if first == '{' || first == '[' {
-		depth := 0
-		in_str := false
-		esc := false
-		for {
-			rem := byte_stream_unread(bs)
-			for scan_pos < len(rem) {
-				c := rem[scan_pos]
-				scan_pos += 1
-				if c == '\n' {
-					lines_before^ += 1
-					col_before^ = 0
-				} else {
-					col_before^ += 1
-				}
-				if in_str {
-					if esc {
-						esc = false
-					} else if c == '\\' {
-						esc = true
-					} else if c == '"' {
-						in_str = false
-					}
-				} else {
-					switch c {
-					case '"':
-						in_str = true
-					case '{', '[':
-						depth += 1
-					case '}', ']':
-						depth -= 1
-						if depth == 0 {
-							if _, aerr := append(out, ..rem[:scan_pos]); aerr != nil {
-								return false, start_line, start_col, aerr
-							}
-							byte_stream_consume(bs, scan_pos)
-							return true, start_line, start_col, nil
-						}
-					}
-				}
-			}
-			if !byte_stream_fill(bs) {
-				eof_has, eof_err := byte_stream_take_eof(bs, out)
-				return eof_has, start_line, start_col, eof_err
-			}
-		}
-	} else if first == '"' {
-		scan_pos = 1
-		col_before^ += 1
-		esc := false
-		for {
-			rem := byte_stream_unread(bs)
-			for scan_pos < len(rem) {
-				c := rem[scan_pos]
-				scan_pos += 1
-				if c == '\n' {
-					lines_before^ += 1
-					col_before^ = 0
-				} else {
-					col_before^ += 1
-				}
-				if esc {
-					esc = false
-				} else if c == '\\' {
-					esc = true
-				} else if c == '"' {
-					if _, aerr := append(out, ..rem[:scan_pos]); aerr != nil {
-						return false, start_line, start_col, aerr
-					}
-					byte_stream_consume(bs, scan_pos)
-					return true, start_line, start_col, nil
-				}
-			}
-			if !byte_stream_fill(bs) {
-				eof_has, eof_err := byte_stream_take_eof(bs, out)
-				return eof_has, start_line, start_col, eof_err
-			}
-		}
-	} else if first == '}' || first == ']' || first == ':' || first == ',' {
-		if _, aerr := append(out, first); aerr != nil {
-			return false, start_line, start_col, aerr
-		}
-		col_before^ += 1
-		byte_stream_consume(bs, 1)
-		return true, start_line, start_col, nil
-	} else {
-		// Primitive token (number, true, false, null, or invalid token): wait for delimiter or EOF.
-		scan_pos = 1
-		for {
-			rem := byte_stream_unread(bs)
-			for scan_pos < len(rem) {
-				c := rem[scan_pos]
-				if is_json_delim(c) {
-					if _, aerr := append(out, ..rem[:scan_pos]); aerr != nil {
-						return false, start_line, start_col, aerr
-					}
-					col_before^ += i64(scan_pos)
-					byte_stream_consume(bs, scan_pos)
-					return true, start_line, start_col, nil
-				}
-				scan_pos += 1
-			}
-			if !byte_stream_fill(bs) {
-				eof_has, eof_err := byte_stream_take_eof(bs, out, col_before)
-				return eof_has, start_line, start_col, eof_err
-			}
-		}
-	}
+	return true, fr.start_line, fr.start_col, nil
 }
 
 // Reads one complete DSV (CSV/TSV) row including its trailing newline, respecting RFC 4180 quotes for CSV.
@@ -345,67 +317,19 @@ byte_stream_next_dsv_row :: proc(
 	delim := u8(','),
 	comment := u8(0),
 ) -> (has: bool, start_line: i64, err: os.Error) {
-	byte_stream_compact(bs)
 	clear(out)
-	for len(byte_stream_unread(bs)) == 0 {
-		if !byte_stream_fill(bs) {
-			return false, lines_before^, bs.err
-		}
+	st := engine.Record_Framer{line = lines_before^}
+	sp := engine.spec_of_id(.Csv) if is_csv else engine.spec_of_id(.Tsv)
+	opts := engine.Frame_Options{delim = delim, comment = comment, lazy_quotes = lazy_quotes}
+	span, fr, ok, ferr := byte_stream_next_frame(bs, .Dsv_Lines, sp, opts, &st)
+	lines_before^ = st.line
+	if !ok {
+		return false, fr.start_line, ferr
 	}
-	start_line = lines_before^
-	scan_pos := 0
-	in_quote := false
-	at_field_start := true
-	is_comment := false
-	{
-		rem0 := byte_stream_unread(bs)
-		if comment != 0 && len(rem0) > 0 && rem0[0] == comment {
-			is_comment = true
-		}
+	if _, aerr := append(out, ..span); aerr != nil {
+		return false, fr.start_line, aerr
 	}
-	for {
-		rem := byte_stream_unread(bs)
-		for scan_pos < len(rem) {
-			c := rem[scan_pos]
-			scan_pos += 1
-			if is_comment {
-				if c == '\n' {
-					lines_before^ += 1
-					if _, aerr := append(out, ..rem[:scan_pos]); aerr != nil {
-						return false, start_line, aerr
-					}
-					byte_stream_consume(bs, scan_pos)
-					return true, start_line, nil
-				}
-				continue
-			}
-			if is_csv && c == '"' {
-				if !in_quote {
-					if at_field_start || !lazy_quotes {
-						in_quote = true
-					}
-					at_field_start = false
-				} else {
-					in_quote = false
-				}
-			} else if c == '\n' {
-				lines_before^ += 1
-				if !in_quote {
-					if _, aerr := append(out, ..rem[:scan_pos]); aerr != nil {
-						return false, start_line, aerr
-					}
-					byte_stream_consume(bs, scan_pos)
-					return true, start_line, nil
-				}
-			} else if !in_quote {
-				at_field_start = (c == delim)
-			}
-		}
-		if !byte_stream_fill(bs) {
-			eof_has, eof_err := byte_stream_take_eof(bs, out)
-			return eof_has, start_line, eof_err
-		}
-	}
+	return true, fr.start_line, nil
 }
 
 byte_stream_next_raw_line :: proc(bs: ^Byte_Stream, line_out: ^string) -> (has: bool, had_nl: bool, err: os.Error) {
@@ -437,79 +361,19 @@ byte_stream_next_raw_line :: proc(bs: ^Byte_Stream, line_out: ^string) -> (has: 
 
 // Reads next LF- or RS-bounded span for streaming NDJSON/`.Seq` in bounded O(record) memory.
 byte_stream_next_delim_span :: proc(bs: ^Byte_Stream, delim: u8, span_out: ^[]u8, copy_buf: ^[dynamic]u8) -> (has: bool, had_delim: bool, err: os.Error) {
-	byte_stream_compact(bs)
-	take_span :: proc(bs: ^Byte_Stream, copy_buf: ^[dynamic]u8, span_out: ^[]u8, data: []u8, consume: int) -> bool {
-		clear(copy_buf)
-		if _, aerr := append(copy_buf, ..data); aerr != nil {
-			return false
-		}
-		span_out^ = copy_buf[:]
-		byte_stream_consume(bs, consume)
-		return true
+	kind := engine.Stream_Frame_Kind.Seq if delim == 0x1e else .Lines
+	st: engine.Record_Framer
+	span, fr, ok, ferr := byte_stream_next_frame(bs, kind, nil, {}, &st)
+	if !ok {
+		return false, false, ferr
 	}
-	scan_pos := 0
-	for {
-		rem := byte_stream_unread(bs)
-		if len(rem) > 0 {
-			if delim == '\n' {
-				if rel := bytes.index_byte(rem[scan_pos:], '\n'); rel >= 0 {
-					i := scan_pos + rel
-					if !take_span(bs, copy_buf, span_out, rem[:i - 1 if (i > 0 && rem[i - 1] == '\r') else i], i + 1) {
-						return false, false, runtime.Allocator_Error.Out_Of_Memory
-					}
-					return true, true, nil
-				}
-				if bs.eof {
-					if !take_span(bs, copy_buf, span_out, rem, len(rem)) {
-						return false, false, runtime.Allocator_Error.Out_Of_Memory
-					}
-					return true, false, nil
-				}
-				scan_pos = len(rem)
-			} else {
-				has_rs := rem[0] == delim
-				if has_rs && scan_pos <= 1 {
-					collapsed := false
-					for len(rem) > 1 && rem[1] == delim {
-						byte_stream_consume(bs, 1)
-						rem = byte_stream_unread(bs)
-						collapsed = true
-					}
-					if collapsed { scan_pos = 0 }
-				}
-				start := 1 if has_rs else 0
-				from := max(start, scan_pos)
-				if from < len(rem) {
-					if rel := bytes.index_byte(rem[from:], delim); rel >= 0 {
-						i := from + rel
-						if !take_span(bs, copy_buf, span_out, rem[start:i], i) {
-							return false, false, runtime.Allocator_Error.Out_Of_Memory
-						}
-						return true, has_rs, nil
-					}
-				}
-				if bs.eof {
-					if has_rs && len(rem) == 1 {
-						byte_stream_consume(bs, 1)
-						return false, false, nil
-					}
-					if !take_span(bs, copy_buf, span_out, rem[start:], len(rem)) {
-						return false, false, runtime.Allocator_Error.Out_Of_Memory
-					}
-					return true, has_rs, nil
-				}
-				scan_pos = len(rem)
-			}
-		}
-		if !byte_stream_fill(bs) {
-			if bs.err != nil || bs.budget_exceeded { return false, false, bs.err }
-			if len(byte_stream_unread(bs)) == 0 { return false, false, nil }
-		}
+	clear(copy_buf)
+	if _, aerr := append(copy_buf, ..span); aerr != nil {
+		return false, false, aerr
 	}
+	span_out^ = copy_buf[:]
+	return true, fr.had_delim, nil
 }
-
-@(private)
-STREAM_BATCH_TARGET :: 4 << 20
 
 // Returns the next zero-copy delimiter-aligned batch from `bs` (up to `STREAM_BATCH_TARGET`, or a
 // single longer record) without consuming it; caller calls `byte_stream_consume(bs, len(batch))`.
@@ -517,56 +381,9 @@ STREAM_BATCH_TARGET :: 4 << 20
 // the batch ends immediately before the last RS at index > 0 so the next batch starts with RS.
 @(private)
 byte_stream_next_delim_batch :: proc(bs: ^Byte_Stream, delim: u8) -> (batch: []u8, has: bool) {
-	byte_stream_compact(bs)
-	min_idx := 1 if delim == 0x1e else 0
-	target := int(min(u64(STREAM_BATCH_TARGET), bs.max_buf)) if bs.max_buf > 0 else STREAM_BATCH_TARGET
-	if target <= min_idx { target = min_idx + 1 }
-	scan_pos := min_idx
-	for {
-		rem := byte_stream_unread(bs)
-		for !bs.eof && len(rem) < target {
-			have_cut := len(rem) > min_idx && bytes.index_byte(rem[min_idx:], delim) >= 0
-			if have_cut && !fd_has_buffered_data(bs.file) {
-				break
-			}
-			filled := byte_stream_fill(bs, no_flush = have_cut)
-			rem = byte_stream_unread(bs)
-			if !filled {
-				break
-			}
-		}
-		if bs.err != nil || bs.budget_exceeded {
-			return nil, false
-		}
-		if len(rem) == 0 {
-			return nil, false
-		}
-		if bs.eof {
-			return rem, true
-		}
-		win := min(len(rem), target)
-		if scan_pos <= win && win > min_idx {
-			if rel := bytes.last_index_byte(rem[min_idx:win], delim); rel >= 0 {
-				cut := min_idx + rel + (1 if delim == '\n' else 0)
-				return rem[:cut], true
-			}
-		}
-		from := max(win, scan_pos)
-		if len(rem) > from {
-			if rel := bytes.index_byte(rem[from:], delim); rel >= 0 {
-				cut := from + rel + (1 if delim == '\n' else 0)
-				return rem[:cut], true
-			}
-		}
-		scan_pos = max(min_idx, len(rem))
-		if !byte_stream_fill(bs, no_flush = false) {
-			if bs.err != nil || bs.budget_exceeded {
-				return nil, false
-			}
-			rem = byte_stream_unread(bs)
-			return rem, len(rem) > 0
-		}
-	}
+	kind := engine.Stream_Frame_Kind.Seq if delim == 0x1e else .Lines
+	batch, _, has = byte_stream_next_engine_batch(bs, STREAM_BATCH_TARGET, kind, nil, {})
+	return batch, has
 }
 
 // Binary formats whose valid payloads can start with gzip (`1F 8B`) or zstd (`28 B5 2F FD`) bytes

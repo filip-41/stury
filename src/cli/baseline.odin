@@ -30,31 +30,28 @@ baseline_destroy :: proc(b: ^Baseline) {
 	b^ = {}
 }
 
-// Streaming count-aware baseline filter for `--baseline --report basic` so filtered `Check_Error`
-// slices delegate directly to `schema.write_basic_report`.
-@(private)
+@(private = "file")
 Baseline_Filter :: struct {
-	rem:      map[string]int,
-	base_dir: string,
+	rem: map[string]int,
 }
 
-@(private, optimization_mode = "favor_size")
-baseline_filter_init :: proc(bf: ^Baseline_Filter, b: ^Baseline, base_dir: string, alloc: runtime.Allocator) -> bool {
+@(private = "file", optimization_mode = "favor_size")
+baseline_filter_init :: proc(bf: ^Baseline_Filter, b: ^Baseline, alloc: runtime.Allocator) -> bool {
 	rem, merr := make(map[string]int, len(b.counts), alloc)
 	if merr != nil { return false }
 	for k, v in b.counts { rem[k] = v }
-	bf^ = {rem = rem, base_dir = base_dir}
+	bf^ = {rem = rem}
 	return true
 }
 
-@(private, optimization_mode = "favor_size")
+@(private = "file", optimization_mode = "favor_size")
 baseline_filter_destroy :: proc(bf: ^Baseline_Filter) {
 	if bf == nil { return }
 	delete(bf.rem)
 	bf^ = {}
 }
 
-@(private, optimization_mode = "favor_size")
+@(private = "file", optimization_mode = "favor_size")
 baseline_filter_take :: proc(bf: ^Baseline_Filter, fp: string) -> (suppressed: bool) {
 	if ptr, found := &bf.rem[fp]; found && ptr^ > 0 {
 		ptr^ -= 1
@@ -201,7 +198,7 @@ baseline_apply :: proc(
 	max_errors := 0,
 ) -> (baselined, active, worst_active: int, truncated: bool, ok: bool) {
 	bf: Baseline_Filter
-	if !baseline_filter_init(&bf, b, "", alloc) { return 0, 0, EXIT_RUNTIME, false, false }
+	if !baseline_filter_init(&bf, b, alloc) { return 0, 0, EXIT_RUNTIME, false, false }
 	defer baseline_filter_destroy(&bf)
 
 	per_file: map[string]int
@@ -340,16 +337,6 @@ baseline_write :: proc(
 	return unique_written, len(idxs), pruned, true, false
 }
 
-@(private, optimization_mode = "favor_size")
-baseline_filter_match :: proc(bf: ^Baseline_Filter, disp, code, detail_key, message: string, alloc: runtime.Allocator) -> (suppressed, oom: bool) {
-	norm, nerr := ci_normalize_path(disp, alloc, bf.base_dir)
-	if nerr != nil { return false, true }
-	defer delete(norm, alloc)
-	fp_buf: [64]u8
-	fp := ci_compute_fingerprint({code = code, file = norm, detail_key = detail_key, message = message}, &fp_buf)
-	return baseline_filter_take(bf, fp), false
-}
-
 @(private = "file", optimization_mode = "favor_size")
 emit_baselined_lines :: proc(r: ^CI_Report, stderr_w: io.Writer, is_filter: bool, baselined, active, max_errors: int, truncated: bool) {
 	if stderr_w.procedure == nil { return }
@@ -425,11 +412,9 @@ baseline_finish_check :: proc(
 	}
 	if extra_trunc { ci_rep.truncated = true }
 	emit_ok := true
-	#partial switch o.report {
+	switch o.report {
 	case .Lines:
 		emit_baselined_lines(ci_rep, stderr_w, is_filter, baselined, active, o.max_errors, truncated || extra_trunc)
-	case .Problem:
-		emit_ok = emit_problem_report(ci_rep, osink, is_filter, truncated || extra_trunc, alloc)
 	case .Json, .Sarif, .Github, .Gitlab, .Junit:
 		emit_ok = ci_report_emit(ci_rep, o.report, osink, alloc)
 	}
@@ -439,34 +424,4 @@ baseline_finish_check :: proc(
 	if !out_stream_flush(osink) { return report_stdout_error(stderr_w, osink.io_err) }
 	final_worst := max(worst_active, unrecorded_worst)
 	return EXIT_OK if (active == 0 && unrecorded_worst == EXIT_OK) else final_worst
-}
-
-@(private, optimization_mode = "favor_size")
-bl_filter_tape_error :: proc(
-	bf: ^Baseline_Filter,
-	stderr_w: io.Writer,
-	disp: string,
-	err: tape.Error,
-	src: []u8,
-	sp: engine.Spec,
-	ignoring := false,
-	place_src: []u8 = nil,
-	place_off: u64 = 0,
-	alloc: runtime.Allocator = context.allocator,
-	no_snippet := false,
-	line_offset: i64 = 0,
-	col_offset: i64 = 0,
-) -> int {
-	err_buf: [512]u8
-	note_buf: [1024]u8
-	id_buf: [96]u8
-	_, _, code, _, final_msg, detail_key := ci_tape_finding_parts(err, src, sp, place_src, &err_buf, &note_buf, &id_buf)
-	suppressed, oom := baseline_filter_match(bf, disp, code, detail_key, final_msg, alloc)
-	if oom {
-		fmt.wprintln(stderr_w, "stury: error: out of memory")
-		return EXIT_RUNTIME
-	}
-	if suppressed { return EXIT_OK }
-	_ = report_tape_error(nil, stderr_w, disp, err, src, sp, ignoring = ignoring, place_src = place_src, place_off = place_off, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
-	return EXIT_RUNTIME
 }

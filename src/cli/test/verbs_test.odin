@@ -25,8 +25,7 @@ check_syntax_dups_and_schema :: proc(t: ^testing.T) {
 		{{"check", "--dups", "refuse"}, `{"a":1,"a":2}`, 5, "", ""},
 		{{"check", "--schema", sch_p, ok_p}, nil, 0, "", ""},
 		{{"check", "--schema", sch_p, "--max-errors", "1", "--report", "lines", bad_p}, nil, 1, "", ":1:"},
-		{{"check", "--schema", sch_p, "--report", "basic", bad_p}, nil, 1, `"valid"`, ""},
-		{{"check", "--schema", sch_p, "--report", "problem", bad_p}, nil, 1, `"status":422`, ""},
+		{{"check", "--schema", sch_p, "--report", "json", bad_p}, nil, 1, `"diagnostics"`, ""},
 		{{"check", "--schema", top_p, "--schema-ref", dir}, `{"x":7}`, 0, "", ""},
 		{{"check", "--schema", top_p, "--schema-ref", dir}, `{"x":2}`, 1, "", ""},
 	}) {
@@ -178,27 +177,11 @@ diff_values_patch_shape_and_schemas :: proc(t: ^testing.T) {
 	{
 		rsc := invoke({"schema", "diff", "--compat", "backward", s1_p, s2_p}); defer run_out_destroy(&rsc)
 		testing.expect_value(t, rsc.code, 1)
-		rsc2 := invoke({"diff", "--old-schema", s1_p, "--new-schema", s3_p, "--compat", "backward"}); defer run_out_destroy(&rsc2)
+		rsc2 := invoke({"schema", "diff", "--compat", "backward", s1_p, s3_p}); defer run_out_destroy(&rsc2)
 		testing.expect_value(t, rsc2.code, 0)
 	}
 	{
-		extra_p := write_tmp_file(t, dir, "extra.json", transmute([]u8)string(`{"a":5,"extra":1}`)); defer delete(extra_p)
-		rdrift := invoke({"diff", "--old-schema", s1_p, extra_p}); defer run_out_destroy(&rdrift)
-		testing.expect_value(t, rdrift.code, 1)
-		testing.expect(t, strings.contains(rdrift.stdout, ".extra  not described by schema"), rdrift.stdout)
-
-		rdrift_nd := invoke({"diff", "--old-schema", s1_p, "--report", "ndjson", extra_p}); defer run_out_destroy(&rdrift_nd)
-		testing.expect_value(t, rdrift_nd.code, 1)
-		testing.expect(t, strings.contains(rdrift_nd.stdout, `"undescribed":true`), rdrift_nd.stdout)
-
-		bad_p := write_tmp_file(t, dir, "bad.json", transmute([]u8)string(`{"a":"x","extra":1}`)); defer delete(bad_p)
-		rdrift_bad := invoke({"diff", "--old-schema", s1_p, "--report", "ndjson", bad_p}); defer run_out_destroy(&rdrift_bad)
-		testing.expect_value(t, rdrift_bad.code, 1)
-		testing.expect(t, strings.contains(rdrift_bad.stderr, "at /a"), rdrift_bad.stderr)
-		testing.expect(t, strings.contains(rdrift_bad.stdout, `"undescribed":true`), rdrift_bad.stdout)
-	}
-	{
-		rj := invoke({"diff", "--report", "ndjson", a_p, b_p}); defer run_out_destroy(&rj); testing.expect_value(t, rj.code, 1)
+		rj := invoke({"diff", "--report", "json", a_p, b_p}); defer run_out_destroy(&rj); testing.expect_value(t, rj.code, 1)
 		testing.expect(t, strings.contains(rj.stdout, `"op":"changed"`), rj.stdout)
 		k1 := write_tmp_file(t, dir, "k1.json", transmute([]u8)string(`[{"id":1,"v":"a"},{"id":2,"v":"b"}]`)); defer delete(k1)
 		k2 := write_tmp_file(t, dir, "k2.json", transmute([]u8)string(`[{"id":2,"v":"b"},{"id":1,"v":"c"}]`)); defer delete(k2)
@@ -230,9 +213,9 @@ schema_infer_sample_and_odin :: proc(t: ^testing.T) {
 	testing.expect_value(t, rodin.code, 0)
 	testing.expect(t, strings.contains(rodin.stdout, "package users") && strings.contains(rodin.stdout, "id: i64"), rodin.stdout)
 
-	rchk := invoke_str({"schema", "check", "--schema", sch_p}, `{"id":3}`); defer run_out_destroy(&rchk)
+	rchk := invoke_str({"check", "--schema", sch_p}, `{"id":3}`); defer run_out_destroy(&rchk)
 	testing.expect_value(t, rchk.code, 0)
-	rchk_bad := invoke_str({"schema", "check", "--schema", sch_p}, `{"id":99}`); defer run_out_destroy(&rchk_bad)
+	rchk_bad := invoke_str({"check", "--schema", sch_p}, `{"id":99}`); defer run_out_destroy(&rchk_bad)
 	testing.expect_value(t, rchk_bad.code, 1)
 	rdiff := invoke({"schema", "diff", sch_p, sch_p}); defer run_out_destroy(&rdiff)
 	testing.expect_value(t, rdiff.code, 0)
@@ -283,11 +266,11 @@ fmt_edit_diff_and_schema_ref_behavior :: proc(t: ^testing.T) {
 		testing.expect_value(t, rm.code, 0)
 		testing.expect_value(t, rm.stdout, "{\"a\":2}\n{\"a\":3}\n")
 	}
-	// `diff --report ndjson --facts` produces valid JSON; unused `--key` exits 2; `--from ndjson` compares records.
+	// `diff --report json --facts` produces valid JSON; unused `--key` exits 2; `--from ndjson` compares records.
 	{
 		f1 := write_tmp_file(t, dir, "f1.jsonc", transmute([]u8)string("/* old \"quote\" */\n{\"a\":1}\n")); defer delete(f1)
 		f2 := write_tmp_file(t, dir, "f2.jsonc", transmute([]u8)string("/* new */\n{\"a\":1}\n")); defer delete(f2)
-		rjf := invoke({"diff", "--report", "ndjson", "--facts", f1, f2}); defer run_out_destroy(&rjf)
+		rjf := invoke({"diff", "--report", "json", "--facts", f1, f2}); defer run_out_destroy(&rjf)
 		testing.expect_value(t, rjf.code, 1)
 		lines := strings.split_lines(strings.trim_right(rjf.stdout, "\r\n"), context.allocator)
 		defer delete(lines)
@@ -353,7 +336,7 @@ verbs_comments_diff_and_edit_behavior :: proc(t: ^testing.T) {
 		testing.expect_value(t, rf.code, 2)
 	}
 
-	// `stury schema diff` compares two schemas directly; the old `diff --schema`/`schema diff --schema` spelling is rejected with a hint, and `--report ndjson` emits NDJSON verdict lines.
+	// `stury schema diff` compares two schemas directly; the old `diff --schema`/`schema diff --schema` spelling is rejected with a hint, and `--report json` emits JSON lines (or CI JSON with `--compat`).
 	{
 		s_int := write_tmp_file(t, dir, "s_int.json", transmute([]u8)string(`{"type":"integer"}`)); defer delete(s_int)
 		s_num := write_tmp_file(t, dir, "s_num.json", transmute([]u8)string(`{"type":"number"}`)); defer delete(s_num)
@@ -370,14 +353,18 @@ verbs_comments_diff_and_edit_behavior :: proc(t: ^testing.T) {
 		testing.expect_value(t, rflag.code, 2)
 		testing.expect(t, strings.contains(rflag.stderr, "schema diff"), rflag.stderr)
 
-		rnd := invoke({"schema", "diff", "--compat", "backward", "--report", "ndjson", s_num, s_int}); defer run_out_destroy(&rnd)
+		rnd := invoke({"schema", "diff", "--report", "json", s_num, s_int}); defer run_out_destroy(&rnd)
 		testing.expect_value(t, rnd.code, 1)
 		testing.expect(t, strings.contains(rnd.stdout, `"keyword":`) && strings.contains(rnd.stdout, `"effect":`), rnd.stdout)
 		testing.expect(t, strings.contains(rnd.stdout, `"backward":{"verdict":"No"`), rnd.stdout)
 
-		rnd_ok := invoke({"schema", "diff", "--compat", "backward", "--report", "ndjson", s_int, s_num}); defer run_out_destroy(&rnd_ok)
-		testing.expect_value(t, rnd_ok.code, 0)
-		testing.expect(t, strings.contains(rnd_ok.stdout, `"backward":{"verdict":"Yes"}`), rnd_ok.stdout)
+		rci_brk := invoke({"schema", "diff", "--compat", "backward", "--report", "json", s_num, s_int}); defer run_out_destroy(&rci_brk)
+		testing.expect_value(t, rci_brk.code, 1)
+		testing.expect(t, strings.contains(rci_brk.stdout, `"compat.breaking"`), rci_brk.stdout)
+
+		rci_ok := invoke({"schema", "diff", "--compat", "backward", "--report", "json", s_int, s_num}); defer run_out_destroy(&rci_ok)
+		testing.expect_value(t, rci_ok.code, 0)
+		testing.expect(t, strings.contains(rci_ok.stdout, `"diagnostics": []`), rci_ok.stdout)
 	}
 
 	// Missing input files in `schema infer`, `diff --shape`, and `schema diff` exit `2` (usage/open), not `5`.
@@ -575,7 +562,7 @@ csv_array_output_html_attr_diff_and_yaml_reflow :: proc(t: ^testing.T) {
 		testing.expect_value(t, rd_nl.code, 1)
 		testing.expectf(t, strings.contains(rd_nl.stdout, `.&title: "a\n" -> "a"`), "expected trailing-newline .&title diff, got: %q", rd_nl.stdout)
 
-		rdj := invoke({"diff", "--report", "ndjson", h1, h2}); defer run_out_destroy(&rdj)
+		rdj := invoke({"diff", "--report", "json", h1, h2}); defer run_out_destroy(&rdj)
 		testing.expect_value(t, rdj.code, 1)
 		testing.expect(t, strings.contains(rdj.stdout, `"fact":"attribute"`), rdj.stdout)
 	}
@@ -639,16 +626,16 @@ check_schema_csv_tsv_quarantine_and_refs :: proc(t: ^testing.T) {
 		expect_cli(t, tc.args, stdin_text = tc.stdin_text, want_code = tc.want_code, want_stdout = tc.want_out, stderr_contains = tc.err_sub)
 	}
 
-	// 4. `stury check` on interactive TTY exits 2 with usage, and `check --seq --report basic` passes on empty input.
+	// 4. `stury check` on interactive TTY exits 2 with usage, and `check --seq --report json` passes on empty input.
 	{
 		rtty := invoke({"check"}, nil, stdout_tty = true, stdin_tty = true); defer run_out_destroy(&rtty)
 		testing.expect_value(t, rtty.code, 2)
 		testing.expect_value(t, rtty.stdout, "")
 		testing.expect(t, strings.contains(rtty.stderr, "stury check"), rtty.stderr)
 
-		rseqb := invoke_str({"check", "--seq", "--schema", obj_sch, "--report", "basic"}, ""); defer run_out_destroy(&rseqb)
+		rseqb := invoke_str({"check", "--seq", "--schema", obj_sch, "--report", "json"}, ""); defer run_out_destroy(&rseqb)
 		testing.expect_value(t, rseqb.code, 0)
-		testing.expect_value(t, rseqb.stdout, "{\"valid\":true}\n")
+		testing.expect(t, strings.contains(rseqb.stdout, `"diagnostics": []`), rseqb.stdout)
 	}
 
 	// 5. `check --quarantine` emits passing records to stdout, writes bad/invalid records to quarantine, and prints summary.
@@ -837,16 +824,16 @@ fmt_and_check_dups_conversion_diff_and_schema_details :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 4. `schema diff --report ndjson` escaping, `schema sample --from yaml`, `diff --old-schema -`, and `diff --key nope`.
+	// 4. `schema diff --report json` escaping, `schema sample --from yaml`, and `diff --key nope`.
 	{
 		s1 := write_tmp_file(t, dir, "s1.json", transmute([]u8)string(`{"type":"object","properties":{"a\u0001b\tc":{"type":"string"}}}`)); defer delete(s1)
 		s2 := write_tmp_file(t, dir, "s2.json", transmute([]u8)string(`{"type":"object","properties":{"a\u0001b\tc":{"type":"integer"}}}`)); defer delete(s2)
-		rsd := invoke({"schema", "diff", "--report", "ndjson", s1, s2}); defer run_out_destroy(&rsd)
+		rsd := invoke({"schema", "diff", "--report", "json", s1, s2}); defer run_out_destroy(&rsd)
 		testing.expect_value(t, rsd.code, 1)
 		testing.expect(t, strings.contains(rsd.stdout, `\u0001`) && strings.contains(rsd.stdout, `\t`), rsd.stdout)
 		testing.expect(t, !strings.contains(rsd.stdout, `\x01`), rsd.stdout)
 		rchk := invoke_str({"check", "--from", "ndjson"}, rsd.stdout); defer run_out_destroy(&rchk)
-		testing.expectf(t, rchk.code == 0, "schema diff --report ndjson emitted invalid JSON: %q (err=%q)", rsd.stdout, rchk.stderr)
+		testing.expectf(t, rchk.code == 0, "schema diff --report json emitted invalid JSON: %q (err=%q)", rsd.stdout, rchk.stderr)
 
 		ysch := write_tmp_file(t, dir, "s.txt", transmute([]u8)string("type: object\nproperties:\n  a: {type: integer, minimum: 1}\nrequired: [a]\n")); defer delete(ysch)
 		rsamp1 := invoke({"schema", "sample", "--seed", "1", "--from", "yaml", "-c", ysch}); defer run_out_destroy(&rsamp1)
@@ -855,11 +842,6 @@ fmt_and_check_dups_conversion_diff_and_schema_details :: proc(t: ^testing.T) {
 		rsamp2 := invoke({"schema", "sample", "--seed", "1", "--count", "2", "--from", "yaml", "--to", "yaml", ysch}); defer run_out_destroy(&rsamp2)
 		testing.expect_value(t, rsamp2.code, 0)
 		testing.expect(t, strings.contains(rsamp2.stdout, "\n---\n"), rsamp2.stdout)
-
-		old_sc := write_tmp_file(t, dir, "old.schema.json", transmute([]u8)string(`{"type":"object","properties":{"a":{"type":"integer"}}}`)); defer delete(old_sc)
-		r_os := invoke({"diff", "--old-schema", old_sc, "-"}, transmute([]u8)string(`{"a":1,"extra":2}`)); defer run_out_destroy(&r_os)
-		testing.expect(t, r_os.code == 0 || r_os.code == 1, r_os.stderr)
-		testing.expect(t, !strings.contains(r_os.stderr, "No JSON text"), r_os.stderr)
 
 		d1 := write_tmp_file(t, dir, "d1.json", transmute([]u8)string(`[{"id":1}]`)); defer delete(d1)
 		d2 := write_tmp_file(t, dir, "d2.json", transmute([]u8)string(`[{"id":1}]`)); defer delete(d2)
@@ -1170,9 +1152,7 @@ auxiliary_output_same_path_and_fmt_yaml_separator :: proc(t: ^testing.T) {
 
 	for args in ([?][]string{
 		{"--quarantine", input, "-c", ".a", input},
-		{"--plan-out", input, "-c", ".a", input},
 		{"--follow", "--quarantine", input, "-c", ".a", input},
-		{"--follow", "--plan-out", input, "-c", ".a", input},
 		{"check", "--schema", schema, "--quarantine", input, input},
 	}) {
 		expect_cli(t, args, want_code = 2, stderr_contains = "would overwrite input file")

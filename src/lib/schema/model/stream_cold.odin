@@ -24,7 +24,7 @@ stream_alloc_str_slow :: #force_no_inline proc "contextless" (h: ^Stream_Loader,
 @(private, cold)
 stream_ensure_re :: proc(h: ^Stream_Loader) -> bool {
 	if h.re_ready { return true }
-	rerr: regex.Error; h.re_scratch, rerr = regex.scratch_make(regex.spill_allocator(h.re_spill))
+	rerr: regex.Error; h.re_scratch, rerr = regex.scratch_make(hook.spill_allocator(h.re_spill))
 	if rerr.kind != .None { h.oom = true; return false }
 	h.re_ready = true; return true
 }

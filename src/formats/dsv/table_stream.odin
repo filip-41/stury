@@ -156,13 +156,6 @@ token :: proc(wr: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
 	return nil
 }
 
-// Writes value `node` of `doc`, a document of any format, as a row, or under no framing the tokens of that value: the
-// records a read hands on, one at a time, with the tokens of `token` as their route.
-@(require_results)
-put :: proc(w: ^Writer, doc: ^tape.Document, node := tape.ROOT) -> Write_Error {
-	return write.tokens_of(doc, node, w, token, w.tw.allocator)
-}
-
 // Ends the text and writes it. The bytes of a buffer writer are returned, which the caller owns and frees with its
 // allocator, and a sink writer returns none. A text that is no whole sequence is `Refused{index, .Malformed}`, and a
 // row with no delimited spelling is refused as `write` refuses it. `w` is not used again.

@@ -8,7 +8,7 @@ import "stury:lib/core/tape"
 // The reads of `spec`, for a caller that picks the format at run time, to use with the handle `as` returns. Nil for a
 // `spec` out of range.
 reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
-	return tape.format_reads(Spec, ID, validate, build, find, scan, Records, records_open, records_validate, records_find, records_scan) if spec <= max(Spec) else nil
+	return tape.format_reads(Spec, ID, validate, build, scan, Records, records_open, records_validate, records_next, records_scan) if spec <= max(Spec) else nil
 }
 
 // The bytes of a string's head before its span, and an indefinite string's break after it. Any other scalar's span is

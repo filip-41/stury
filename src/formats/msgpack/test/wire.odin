@@ -4,6 +4,8 @@ import "core:encoding/endian"
 import "core:math"
 import "core:testing"
 import "stury:formats/msgpack"
+import "stury:lib/base/spell"
+import "stury:lib/core/tape"
 import "stury:testkit"
 
 // Exhaustive MessagePack wire-format verification covering every format tag byte 0x00..0xff,
@@ -21,8 +23,8 @@ wire_all_format_tags_roundtrip :: proc(t: ^testing.T) {
 		for spec in msgpack.Spec {
 			doc, err := msgpack.build(src, spec, allocator = context.temp_allocator)
 			testing.expectf(t, err == nil, "pos fixint %x under %v: %v", b, spec, err)
-			n, nok := msgpack.node_number(&doc, msgpack.ROOT)
-			testing.expect(t, nok && n == msgpack.Number{u64(b), .Int})
+			n, nok := tape.node_number(&doc, tape.ROOT)
+			testing.expect(t, nok && n == spell.Number{u64(b), .Int})
 		}
 	}
 	for b in 0xe0 ..= 0xff {
@@ -30,7 +32,7 @@ wire_all_format_tags_roundtrip :: proc(t: ^testing.T) {
 		for spec in msgpack.Spec {
 			doc, err := msgpack.build(src, spec, allocator = context.temp_allocator)
 			testing.expectf(t, err == nil, "neg fixint %x under %v: %v", b, spec, err)
-			n, nok := msgpack.node_number(&doc, msgpack.ROOT)
+			n, nok := tape.node_number(&doc, tape.ROOT)
 			testing.expect(t, nok && i64(n.bits) == i64(i8(u8(b))))
 		}
 	}
@@ -57,7 +59,7 @@ wire_all_format_tags_roundtrip :: proc(t: ^testing.T) {
 		}
 		doc, err := msgpack.build(s, .Compact, allocator = context.temp_allocator)
 		testing.expect_value(t, err, nil)
-		got, _ := text_of(&doc, msgpack.ROOT)
+		got, _ := text_of(&doc, tape.ROOT)
 		testing.expect_value(t, len(got), slen)
 	}
 
@@ -73,7 +75,7 @@ wire_all_format_tags_roundtrip :: proc(t: ^testing.T) {
 	// 4. All uint*/int* boundary values
 	uint_cases := [?]struct {
 		hex:  string,
-		kind: msgpack.Number_Kind,
+		kind: spell.Number_Kind,
 		bits: u64,
 	}{
 		{"cc 80", .Int, 0x80},
@@ -89,7 +91,7 @@ wire_all_format_tags_roundtrip :: proc(t: ^testing.T) {
 	for c in uint_cases {
 		doc, err := msgpack.build(testkit.hex(c.hex), .Compact, allocator = context.temp_allocator)
 		testing.expectf(t, err == nil, "%s: %v", c.hex, err)
-		n, ok := msgpack.node_number(&doc, msgpack.ROOT)
+		n, ok := tape.node_number(&doc, tape.ROOT)
 		testing.expectf(t, ok && n.kind == c.kind && n.bits == c.bits, "%s: got %v", c.hex, n)
 	}
 	int_cases := [?]struct {
@@ -108,7 +110,7 @@ wire_all_format_tags_roundtrip :: proc(t: ^testing.T) {
 	for c in int_cases {
 		doc, err := msgpack.build(testkit.hex(c.hex), .Compact, allocator = context.temp_allocator)
 		testing.expectf(t, err == nil, "%s: %v", c.hex, err)
-		n, ok := msgpack.node_number(&doc, msgpack.ROOT)
+		n, ok := tape.node_number(&doc, tape.ROOT)
 		testing.expectf(t, ok && n.kind == .Int && i64(n.bits) == c.val, "%s: got %v", c.hex, n)
 	}
 
@@ -126,11 +128,11 @@ wire_all_format_tags_roundtrip :: proc(t: ^testing.T) {
 	for fb in float_bytes {
 		doc, err := msgpack.build(fb, .Compact, allocator = context.temp_allocator)
 		testing.expectf(t, err == nil, "%x under Compact: %v", fb, err)
-		n, ok := msgpack.node_number(&doc, msgpack.ROOT)
+		n, ok := tape.node_number(&doc, tape.ROOT)
 		testing.expect(t, ok && n.kind == .Float)
 	}
 	neg_zero_doc, _ := msgpack.build(testkit.hex("ca 80000000"), .Compact, allocator = context.temp_allocator)
-	neg_zero_n, _ := msgpack.node_number(&neg_zero_doc, msgpack.ROOT)
+	neg_zero_n, _ := tape.node_number(&neg_zero_doc, tape.ROOT)
 	testing.expect(t, math.sign_bit(transmute(f64)neg_zero_n.bits))
 
 	// 6. bin 8/16/32 and str 8/16/32 (including 65,536 bytes)
@@ -143,7 +145,7 @@ wire_all_format_tags_roundtrip :: proc(t: ^testing.T) {
 		put_bin(&bin, payload)
 		doc, err := msgpack.build(bin[:], .Compact, allocator = context.temp_allocator)
 		testing.expectf(t, err == nil && len(doc.nodes) == 1 && doc.nodes[0].kind == .Bytes, "bin %d: %v", n, err)
-		testing.expect_value(t, string(msgpack.span_bytes(&doc, doc.nodes[0].lo, doc.nodes[0].n)), string(payload))
+		testing.expect_value(t, string(tape.span_bytes(&doc, doc.nodes[0].lo, doc.nodes[0].n)), string(payload))
 		out, dropped, werr := msgpack.write(&doc, .Compact, allocator = context.temp_allocator)
 		testing.expectf(t, werr == nil && dropped == {} && string(out) == string(bin[:]), "bin %d write mismatch", n)
 
@@ -175,12 +177,12 @@ wire_large_65536_containers :: proc(t: ^testing.T) {
 	doc, err := msgpack.build(big_arr, .Compact, allocator = context.temp_allocator)
 	testing.expect_value(t, err, nil)
 	testing.expect_value(t, len(doc.nodes), 65537)
-	n, _, _ := msgpack.length({&doc, nil}, msgpack.ROOT, context.temp_allocator)
+	n, _, _ := tape.length({&doc, nil}, tape.ROOT, context.temp_allocator)
 	testing.expect_value(t, n, 65536)
-	last, lp := msgpack.element({&doc, nil}, msgpack.ROOT, 65535)
+	last, lp := tape.element({&doc, nil}, tape.ROOT, 65535)
 	testing.expect(t, lp == .Found)
-	num, _ := msgpack.node_number(&doc, last)
-	testing.expect_value(t, num, msgpack.Number{127, .Int})
+	num, _ := tape.node_number(&doc, last)
+	testing.expect_value(t, num, spell.Number{127, .Int})
 
 	// map 32 with 65,536 pairs (integer keys 0..65535)
 	big_map := make([dynamic]u8, 0, 5 + 65536 * 4, context.temp_allocator)
@@ -199,9 +201,9 @@ wire_large_65536_containers :: proc(t: ^testing.T) {
 	}
 	mdoc, merr := msgpack.build(big_map[:], .Compact, allocator = context.temp_allocator)
 	testing.expect_value(t, merr, nil)
-	mcount, _, _ := msgpack.length({&mdoc, nil}, msgpack.ROOT, context.temp_allocator)
+	mcount, _, _ := tape.length({&mdoc, nil}, tape.ROOT, context.temp_allocator)
 	testing.expect_value(t, mcount, 65536)
-	found, fp := msgpack.member({&mdoc, nil}, msgpack.ROOT, "65535")
+	found, fp := tape.member({&mdoc, nil}, tape.ROOT, "65535")
 	testing.expect(t, fp == .Found && mdoc.nodes[found].kind == .True)
 }
 
@@ -228,9 +230,9 @@ wire_ext_and_timestamps :: proc(t: ^testing.T) {
 		doc, err := msgpack.build(c.raw, .Compact, allocator = context.temp_allocator)
 		testing.expectf(t, err == nil && doc.nodes[0].kind == .Bytes, "%x: %v", c.raw, err)
 		testing.expect_value(t, len(doc.facts), 1)
-		fnum, ok := msgpack.fact_number(&doc, doc.facts[0])
+		fnum, ok := tape.fact_number(&doc, doc.facts[0])
 		testing.expectf(t, ok && fnum.kind == .Int && i8(i64(fnum.bits)) == c.ext_type, "%x tag = %v", c.raw, fnum)
-		testing.expect_value(t, len(msgpack.span_bytes(&doc, doc.nodes[0].lo, doc.nodes[0].n)), c.pay_len)
+		testing.expect_value(t, len(tape.span_bytes(&doc, doc.nodes[0].lo, doc.nodes[0].n)), c.pay_len)
 		out, dropped, werr := msgpack.write(&doc, .Compact, allocator = context.temp_allocator)
 		testing.expectf(t, werr == nil && dropped == {} && string(out) == string(c.raw), "%x write = %x", c.raw, out)
 	}
@@ -256,15 +258,10 @@ wire_ext_and_timestamps :: proc(t: ^testing.T) {
 		src := testkit.hex(c.hex)
 		doc, err := msgpack.build(src, .Compact, allocator = context.temp_allocator)
 		testing.expectf(t, err == nil && doc.nodes[0].kind == .String, "%s: %v", c.hex, err)
-		got, gok := text_of(&doc, msgpack.ROOT)
+		got, gok := text_of(&doc, tape.ROOT)
 		testing.expectf(t, gok && got == c.want, "%s: got %q want %q", c.hex, got, c.want)
-		testing.expect(t, .Dates in doc.flags && msgpack.date_kind(&doc, msgpack.ROOT) == .Datetime)
+		testing.expect(t, .Dates in doc.flags && tape.date_kind(&doc, tape.ROOT) == .Datetime)
 		testing.expect(t, .Tag in doc.present && .Tag_Number in doc.present)
-		a, ferr := msgpack.find(src, nil, .Compact)
-		want_lo := u64(3 if src[0] == 0xc7 else 2)
-		ts_buf: [48]u8
-		found_s, found_ok := msgpack.node_text(msgpack.as(.Compact), src, msgpack.answer_node(a), ts_buf[:])
-		testing.expect(t, ferr == nil && a.outcome == .Found && a.lo == want_lo && a.hi == u64(len(src)) && found_ok && found_s == c.want)
 		out, dropped, werr := msgpack.write(&doc, .Compact, allocator = context.temp_allocator)
 		testing.expectf(t, werr == nil && dropped == {} && string(out) == string(src), "%s roundtrip = %x", c.hex, out)
 	}
@@ -290,14 +287,14 @@ wire_big_endian_arg_and_float_paths :: proc(t: ^testing.T) {
 	testing.expectf(t, err == nil, "compact array build failed: %v", err)
 	want_ints := [?]u64{0xff, 0x0102, 0x01020304, 0x0102030405060708}
 	for want, idx in want_ints {
-		el, p := msgpack.element({&doc, nil}, msgpack.ROOT, idx)
+		el, p := tape.element({&doc, nil}, tape.ROOT, idx)
 		testing.expectf(t, p == .Found, "element %d missing", idx)
-		n, nok := msgpack.node_number(&doc, el)
+		n, nok := tape.node_number(&doc, el)
 		testing.expectf(t, nok && n.bits == want, "element %d: got %x want %x", idx, n.bits, want)
 	}
-	f_el, fp := msgpack.element({&doc, nil}, msgpack.ROOT, 4)
+	f_el, fp := tape.element({&doc, nil}, tape.ROOT, 4)
 	testing.expect(t, fp == .Found)
-	fn, fnok := msgpack.node_number(&doc, f_el)
+	fn, fnok := tape.node_number(&doc, f_el)
 	testing.expect(t, fnok && fn.kind == .Float && fn.bits == 0x3ff0_0000_0000_0001)
 
 	// A float64 whose exact value fits in float32 (1.5 = 0x3ff8000000000000) is accepted in `.Msgpack` and refused in `.Compact`.
@@ -308,11 +305,11 @@ wire_big_endian_arg_and_float_paths :: proc(t: ^testing.T) {
 }
 
 @(test)
-find_slice_after_zero_len_ext_and_long_bin_key :: proc(t: ^testing.T) {
+scan_slice_after_zero_len_ext_and_long_bin_key :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
-	// Array of 10 elements (> FIND_WALK_IN = 8 so negative Slice replays):
+	// Array of 10 elements (negative Slice replays):
 	// elements 0..7 = 0, element 8 = 0-length ext (c7 00 05), element 9 = {"x": 42}.
 	// `[Slice{-1}, Name("x")]` must resolve element 9 (42) even though element 8's empty payload ends at element 9's start;
 	// `[Slice{-2}, Name("x")]` hits element 8 first (`.Wrong_Kind` `.Bytes`).
@@ -323,16 +320,20 @@ find_slice_after_zero_len_ext_and_long_bin_key :: proc(t: ^testing.T) {
 	}
 	append(&arr, 0xc7, 0x00, 0x05) // 0-length ext type 5
 	append(&arr, 0x81, 0xa1, 'x', 42) // {"x": 42}
-	ans, err := msgpack.find(arr[:], []msgpack.Step{msgpack.Slice{lo = -1}, msgpack.Name("x")}, .Compact, {}, {}, context.temp_allocator)
+	dem1, _ := tape.demand_of({{tape.Slice{lo = -1}, tape.Name("x")}}, allocator = context.temp_allocator)
+	sdoc1, err := msgpack.scan(arr[:], &dem1, .Compact, {}, {}, context.temp_allocator)
 	testing.expect_value(t, err, nil)
-	testing.expect_value(t, ans.outcome, msgpack.Presence.Found)
-	num, nok := msgpack.node_number(msgpack.as(.Compact), arr[:], msgpack.answer_node(ans))
+	ans1, pres1, _ := tape.answer({doc = &sdoc1}, 0, 0)
+	testing.expect_value(t, pres1, tape.Presence.Found)
+	num, nok := tape.node_number(&sdoc1, ans1)
 	testing.expect(t, nok && num.kind == .Int && num.bits == 42)
 
-	ans2, err2 := msgpack.find(arr[:], []msgpack.Step{msgpack.Slice{lo = -2}, msgpack.Name("x")}, .Compact, {}, {}, context.temp_allocator)
+	dem2, _ := tape.demand_of({{tape.Slice{lo = -2}, tape.Name("x")}}, allocator = context.temp_allocator)
+	sdoc2, err2 := msgpack.scan(arr[:], &dem2, .Compact, {}, {}, context.temp_allocator)
 	testing.expect_value(t, err2, nil)
-	testing.expect_value(t, ans2.outcome, msgpack.Presence.Wrong_Kind)
-	testing.expect_value(t, ans2.kind, msgpack.Kind.Bytes)
+	ans2, pres2, _ := tape.answer({doc = &sdoc2}, 0, 0)
+	testing.expect_value(t, pres2, tape.Presence.Wrong_Kind)
+	testing.expect_value(t, sdoc2.nodes[ans2].kind, tape.Kind.Bytes)
 
 	// Long binary map key (> 36 bytes) exercises multi-chunk base64 decoding in `text_next`.
 	raw_key: [50]u8
@@ -346,10 +347,10 @@ find_slice_after_zero_len_ext_and_long_bin_key :: proc(t: ^testing.T) {
 	doc, berr := msgpack.build(mp[:], .Compact, {}, context.temp_allocator)
 	testing.expect_value(t, berr, nil)
 	buf: [128]u8
-	ktxt, kok := msgpack.node_text(&doc, 1, buf[:])
+	ktxt, kok := tape.node_text(&doc, 1, buf[:])
 	testing.expect(t, kok && len(ktxt) == ((len(raw_key) + 2) / 3) * 4)
-	val, vp := msgpack.member({&doc, nil}, msgpack.ROOT, ktxt)
-	testing.expect_value(t, vp, msgpack.Presence.Found)
-	vn, vnok := msgpack.node_number(&doc, val)
+	val, vp := tape.member({&doc, nil}, tape.ROOT, ktxt)
+	testing.expect_value(t, vp, tape.Presence.Found)
+	vn, vnok := tape.node_number(&doc, val)
 	testing.expect(t, vnok && vn.bits == 7)
 }

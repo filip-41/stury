@@ -4,10 +4,9 @@
 package model
 
 import "base:runtime"
-import "core:io"
 import "core:mem"
 import "core:strings"
-import "stury:lib/base/regex"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
@@ -23,9 +22,6 @@ Dump_Opts :: struct {
 	validators:   ^Validator_Registry,
 }
 
-Format_Write_Proc :: proc(doc: ^tape.Document, opts: write.Options, allocator: runtime.Allocator) -> ([]u8, tape.Facts, write.Error)
-Format_Write_To_Proc :: proc(w: io.Writer, doc: ^tape.Document, opts: write.Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error)
-
 @(require_results)
 dump_document :: proc(m: ^Model($T), v: ^T, opts := Dump_Opts{}, sink: ^Sink = nil, allocator := context.allocator) -> (doc: tape.Document, err: Error) {
 	if m == nil || v == nil || len(m.plan.nodes) == 0 { return {}, Model_Error{kind = .Bad_Option, want = {text = "value"}} }
@@ -38,7 +34,7 @@ dump_document :: proc(m: ^Model($T), v: ^T, opts := Dump_Opts{}, sink: ^Sink = n
 	return view, nil
 }
 
-@(require_results)
+@(private, require_results)
 dump_tokens :: proc(m: ^Model($T), v: ^T, tt: ^write.Token_Tape, opts := Dump_Opts{}, sink: ^Sink = nil, allocator := context.allocator) -> Error {
 	if m == nil || v == nil || tt == nil || len(m.plan.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "value"}} }
 	return dump_tokens_raw(&m.plan, m.judging, rawptr(v), tt, opts, sink, allocator)
@@ -48,9 +44,9 @@ dump_tokens :: proc(m: ^Model($T), v: ^T, tt: ^write.Token_Tape, opts := Dump_Op
 dump_tokens_raw :: proc(plan: ^Type_Plan, judging: ^Applied, v: rawptr, tt: ^write.Token_Tape, opts: Dump_Opts, sink: ^Sink, allocator: runtime.Allocator) -> Error {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, allocator, allocator, block_size = 16 * 1024); defer mem.dynamic_arena_destroy(&arena)
-	room: [SCRATCH_ROOM]u8 = ---; spill: regex.Spill_Arena = ---
-	regex.spill_arena_init(&spill, room[:], mem.dynamic_arena_allocator(&arena))
-	scr := regex.spill_allocator(&spill)
+	room: [SCRATCH_ROOM]u8 = ---; spill: hook.Spill_Arena = ---
+	hook.spill_arena_init(&spill, room[:], mem.dynamic_arena_allocator(&arena))
+	scr := hook.spill_allocator(&spill)
 	need_omit := plan.has_dump_omit || (plan.has_optional && (opts.exclude_none || opts.exclude_unset || opts.exclude_defaults))
 	if !need_omit && !opts.check {
 		return emit_node(plan, tt, plan.root, v, nil, sink, allocator, scr, false, opts.redact, opts.redact_mask, opts.redact_paths)
@@ -60,23 +56,6 @@ dump_tokens_raw :: proc(plan: ^Type_Plan, judging: ^Applied, v: rawptr, tt: ^wri
 	omit_hook := Omit_Hook{fn = dump_field_omitted, ctx = &omit_state}
 	if opts.check { dump_check_with_omit(plan, judging, v, sink, &omit_hook, opts.validators, allocator, scr) or_return }
 	return emit_node(plan, tt, plan.root, v, &omit_hook if need_omit else nil, sink, allocator, scr, false, opts.redact, opts.redact_mask, opts.redact_paths)
-}
-
-@(require_results)
-dump :: proc(m: ^Model($T), v: ^T, format_write: Format_Write_Proc, opts := Dump_Opts{}, wopts := write.Options{}, sink: ^Sink = nil, allocator := context.allocator) -> (text: []u8, err: Error) {
-	if format_write == nil { return nil, Model_Error{kind = .Bad_Option, want = {text = "format_write"}} }
-	doc := dump_document(m, v, opts, sink, allocator) or_return; defer tape.destroy(&doc)
-	bytes, _, werr := format_write(&doc, wopts, allocator)
-	return bytes, lift_write_error(werr) if werr != nil else nil
-}
-
-// Builds the whole document before the writer streams its bytes.
-@(require_results)
-dump_stream :: proc(w: io.Writer, m: ^Model($T), v: ^T, format_write_to: Format_Write_To_Proc, opts := Dump_Opts{}, wopts := write.Options{}, sink: ^Sink = nil, allocator := context.allocator) -> Error {
-	if format_write_to == nil { return Model_Error{kind = .Bad_Option, want = {text = "format_write_to"}} }
-	doc := dump_document(m, v, opts, sink, allocator) or_return; defer tape.destroy(&doc)
-	_, werr := format_write_to(w, &doc, wopts, allocator)
-	return lift_write_error(werr) if werr != nil else nil
 }
 
 @(private)

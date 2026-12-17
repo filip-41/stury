@@ -44,7 +44,7 @@ validates_count_steps_as_builds_do :: proc(t: ^testing.T) {
 			counted := opts
 			counted.budget.steps = steps
 			doc, built := dsv.build(src, spec, counted)
-			dsv.destroy(&doc)
+			tape.destroy(&doc)
 			testing.expectf(t, built == dsv.validate(src, spec, counted), "%q %v %v: build %v", src, spec, counted, built)
 		}
 	}
@@ -57,7 +57,7 @@ validates_count_steps_as_builds_do :: proc(t: ^testing.T) {
 random_text :: proc(even := false) -> ([]u8, dsv.Spec, dsv.Options) {
 	spec := dsv.Spec(rand.int_max(3))
 	o: dsv.Options
-	d := dsv.Dsv_Options{no_header = rand.int_max(6 if even else 4) == 0, infer = rand.int_max(2) == 0, comment = '#' if rand.int_max(4 if even else 3) == 0 else 0}
+	d := tape.Dsv_Options{no_header = rand.int_max(6 if even else 4) == 0, infer = rand.int_max(2) == 0, comment = '#' if rand.int_max(4 if even else 3) == 0 else 0}
 	o.format = d
 	if even {
 		if rand.int_max(3) == 0 {
@@ -109,7 +109,7 @@ random_text :: proc(even := false) -> ([]u8, dsv.Spec, dsv.Options) {
 	return transmute([]u8)strings.to_string(b), spec, o
 }
 
-// Every prefix of generated texts gets the same verdict from validate, build, a find, a scan and the records, whichever
+// Every prefix of generated texts gets the same verdict from validate, build, a scan and the records, whichever
 // read judges it, each read from a copy that ends at an unreadable page, so a load past the text faults.
 @(test)
 prefixes_get_one_verdict_from_every_read :: proc(t: ^testing.T) {
@@ -119,7 +119,6 @@ prefixes_get_one_verdict_from_every_read :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	fence: testkit.Fence
 	defer testkit.fence_release(&fence)
-	path := []tape.Step{tape.Index(-1)}
 	demand, _ := tape.demand_of({{tape.All{}, tape.Index(0)}})
 	defer tape.destroy_demand(&demand)
 	for _ in 0 ..< testkit.rounds(30) {
@@ -128,12 +127,11 @@ prefixes_get_one_verdict_from_every_read :: proc(t: ^testing.T) {
 			prefix := testkit.fence_copy(&fence, text[:n])
 			verdict := dsv.validate(prefix, spec, opts)
 			doc, built := dsv.build(prefix, spec, opts)
-			dsv.destroy(&doc)
-			_, found := dsv.find(prefix, path, spec, {}, opts)
+			tape.destroy(&doc)
 			scanned, scan_err := dsv.scan(prefix, &demand, spec, {}, opts)
-			dsv.destroy(&scanned)
+			tape.destroy(&scanned)
 			r := dsv.records_open(prefix, .Lines, spec, opts)
-			out: [4]dsv.Record
+			out: [4]tape.Record
 			bad := false
 			for {
 				k := dsv.records_validate(&r, out[:])
@@ -146,7 +144,7 @@ prefixes_get_one_verdict_from_every_read :: proc(t: ^testing.T) {
 			}
 			// A text whose records all hold is one the validate accepts, and one with a record that faults is not.
 			records_ok := r.err == nil && !bad
-			if !testing.expectf(t, built == verdict && found == verdict && scan_err == verdict && records_ok == (verdict == nil), "%q %v: validate %v, build %v, find %v, scan %v, records %v %v", prefix, spec, verdict, built, found, scan_err, r.err, bad) {
+			if !testing.expectf(t, built == verdict && scan_err == verdict && records_ok == (verdict == nil), "%q %v: validate %v, build %v, scan %v, records %v %v", prefix, spec, verdict, built, scan_err, r.err, bad) {
 				return
 			}
 		}

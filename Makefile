@@ -40,10 +40,12 @@ help:
 	@echo "make build-cli-minimal            build fast-compile CLI binary at build/stury-minimal (-o:minimal)"
 	@echo "make build-cli-wasi               build the CLI as a WASI Wasm module at build/stury.wasm"
 	@echo "make build-capi-static            build static C ABI archive at build/capi/libstury.a"
+	@echo "make build-capi-shared            build shared C ABI library under build/capi/"
 	@echo "make playground                   build the browser playground site at build/playground (runs build-cli-wasi)"
 	@echo "make playground-page              reassemble build/playground around an existing build/stury.wasm"
 	@echo "make test-capi                    build libstury and run C/C++/Python/ASan C-API smoke tests"
 	@echo "make test-gates                   run bounded-RSS, 100k-deep, and oracle invariant gate tests"
+	@echo "make test-runner                  run pytest unit tests for the test runner"
 	@echo "make test-packages                run unit tests for release wheel and Homebrew formula packaging"
 	@echo "make release-check                verify STURY_VERSION ($(STURY_VERSION)) matches code, headers, docs, and CHANGELOG"
 	@echo "make clean                        remove build/cache/ (keeps build/bench/ and stamps)"
@@ -279,6 +281,7 @@ check_all("Dockerfile", r"^ARG\s+VERSION=([0-9]+\.[0-9]+\.[0-9]+)(?![0-9.])", f"
 check_all("Dockerfile", r"--build-arg\s+VERSION=([0-9]+\.[0-9]+\.[0-9]+)(?![0-9.])", f"--build-arg VERSION={ver}"); \
 check("action.yml", rf"e\.g\.\s*\"{re.escape(ver)}\",\s*\"v{re.escape(ver)}\"", f"version example \"{ver}\", \"v{ver}\""); \
 check_all("docs/install.md", r"(?:v|ver=|stury[-_])([0-9]+\.[0-9]+\.[0-9]+)(?![0-9.])", f"install version refs {ver}"); \
+check_all(".pre-commit-hooks.yaml", r"\"stury==([0-9]+\.[0-9]+\.[0-9]+)\"", f"pre-commit wheel pin {ver}"); \
 check("docs/stury.1", rf"^\.TH\s+STURY\s+1\s+.*\"stury[\s-]{re.escape(ver)}\"", f"manpage version stury {ver}"); \
 check("CHANGELOG.md", rf"^##\s+{re.escape(ver)}\b", f"## {ver} section"); \
 sys.exit("release-check FAILED:\n  " + "\n  ".join(errs)) if errs else print(f"release-check: all version references match {ver}")' "$(STURY_VERSION)"

@@ -557,14 +557,12 @@ parallel_json_records_equal_serial :: proc(t: ^testing.T) {
 			sbad: [16]tape.Record
 			sn := json.records_validate(&rs, sbad[:])
 
-			// Serial reference for find
+			// Serial reference for next
 			rfs := json.records_open(src, framing, .Json)
 			defer tape.destroy_records(&rfs)
 			sfout := make([]tape.Record, 3100)
 			defer delete(sfout)
-			sfans := make([]tape.Span_Answer, 3100)
-			defer delete(sfans)
-			sfn := json.records_find(&rfs, path, sfout, sfans, {stop_early = true})
+			sfn := json.records_next(&rfs, sfout)
 
 			// Serial reference for scan
 			rss := json.records_open(src, framing, .Json)
@@ -602,26 +600,24 @@ parallel_json_records_equal_serial :: proc(t: ^testing.T) {
 					}
 				}
 
-				// Parallel find across small (triggers c0 pre-check) and full batch caps.
+				// Parallel next across small (triggers c0 pre-check) and full batch caps.
 				for bcap in ([]int{64, 3100}) {
 					rfp := json.records_open(src, framing, .Json, {runner = &pool.runner})
 					defer tape.destroy_records(&rfp)
 					pfout := make([]tape.Record, 3100)
 					defer delete(pfout)
-					pfans := make([]tape.Span_Answer, 3100)
-					defer delete(pfans)
 					pfn := 0
 					for {
 						want_cap := min(bcap, len(pfout) - pfn)
-						k := json.records_find(&rfp, path, pfout[pfn:pfn + want_cap], pfans[pfn:pfn + want_cap], {stop_early = true})
+						k := json.records_next(&rfp, pfout[pfn:pfn + want_cap])
 						pfn += k
 						if k < want_cap {
 							break
 						}
 					}
-					testing.expectf(t, pfn == sfn && rfp.index == rfs.index && rfp.err == rfs.err, "seq=%v w=%d cap=%d find n=%d/%d", seq, workers, bcap, pfn, sfn)
+					testing.expectf(t, pfn == sfn && rfp.index == rfs.index && rfp.err == rfs.err, "seq=%v w=%d cap=%d next n=%d/%d", seq, workers, bcap, pfn, sfn)
 					for i in 0 ..< min(pfn, sfn) {
-						testing.expectf(t, pfout[i] == sfout[i] && pfans[i] == sfans[i], "seq=%v w=%d cap=%d find[%d]", seq, workers, bcap, i)
+						testing.expectf(t, pfout[i] == sfout[i], "seq=%v w=%d cap=%d next[%d]", seq, workers, bcap, i)
 					}
 				}
 
@@ -827,7 +823,7 @@ parallel_json_typed_root_and_spine :: proc(t: ^testing.T) {
 
 // Parallel records edge cases:
 // - `records_scan_chunks` OOM during `r.block.outgrown` adoption must not UAF or drop OOM.
-// - shared non-thread-safe `opts.scratch` arena under parallel `records_scan`/`records_find`/`records_validate`.
+// - shared non-thread-safe `opts.scratch` arena under parallel `records_scan`/`records_next`/`records_validate`.
 // - `records_validate_chunks` `quarantine` OOM preserves exact `r.index`/`r.pos` consistency.
 // - JSON5 `.Seq` `cut_number` handles hex, `Infinity`, and `NaN`.
 @(test)
@@ -877,7 +873,7 @@ parallel_records_scratch_oom_quarantine_and_json5_seq :: proc(t: ^testing.T) {
 	_ = host.pool_init(&pool, 4)
 	defer host.pool_destroy(&pool)
 
-	// Shared non-thread-safe `mem.Arena` as `opts.scratch` across parallel scan/find/validate (TSan-verified).
+	// Shared non-thread-safe `mem.Arena` as `opts.scratch` across parallel scan/next/validate (TSan-verified).
 	{
 		scratch_buf := make([]u8, 4 << 20)
 		defer delete(scratch_buf)
@@ -912,20 +908,16 @@ parallel_records_scratch_oom_quarantine_and_json5_seq :: proc(t: ^testing.T) {
 			}
 		}
 
-		// Parallel find with shared non-thread-safe `opts.scratch`.
+		// Parallel next with shared non-thread-safe `opts.scratch`.
 		mem.arena_free_all(&arena)
 		rfs := json.records_open(src, .Lines, .Json)
 		defer tape.destroy_records(&rfs)
 		rfp := json.records_open(src, .Lines, .Json, {runner = &pool.runner, scratch = scratch})
 		defer tape.destroy_records(&rfp)
-		ans_s := make([]tape.Span_Answer, 256)
-		ans_p := make([]tape.Span_Answer, 256)
-		defer delete(ans_s)
-		defer delete(ans_p)
 		for {
-			ns := json.records_find(&rfs, path, out_s, ans_s)
-			np := json.records_find(&rfp, path, out_p, ans_p)
-			testing.expectf(t, ns == np && rfs.err == rfp.err && rfs.index == rfp.index, "shared scratch find mismatch: ns=%d np=%d", ns, np)
+			ns := json.records_next(&rfs, out_s)
+			np := json.records_next(&rfp, out_p)
+			testing.expectf(t, ns == np && rfs.err == rfp.err && rfs.index == rfp.index, "shared scratch next mismatch: ns=%d np=%d", ns, np)
 			if ns == 0 {
 				break
 			}
@@ -1000,7 +992,7 @@ parallel_records_scratch_oom_quarantine_and_json5_seq :: proc(t: ^testing.T) {
 	// `quarantine` OOM mid-batch in `records_validate_chunks` keeps `r.index`/`r.pos` synced with `out[:n]`.
 	{
 		ca := testkit.Failing{backing = context.allocator, fail_at = 1, sticky = true}
-		q := make([dynamic]json.Bad_Record, 0, 2, testkit.failing_allocator(&ca))
+		q := make([dynamic]tape.Bad_Record, 0, 2, testkit.failing_allocator(&ca))
 		defer delete(q)
 		r := json.records_open(src, .Lines, .Json, {runner = &pool.runner})
 		r.quarantine = &q

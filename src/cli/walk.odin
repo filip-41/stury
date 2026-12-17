@@ -138,7 +138,7 @@ can_walk_command :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> bool {
 	case .Run, .Check, .Fmt, .Edit, .Inspect:
 		return true
 	case .Schema:
-		return sv == .Infer || sv == .Check
+		return sv == .Infer
 	}
 	return false
 }
@@ -245,9 +245,8 @@ resolve_input_files :: proc(
 			}
 		}
 	}
-	is_check := o.command == .Check || (o.command == .Schema && o.schema_verb == .Check)
 	// `--no-ignore` disables gitignore/ignore files only; `[files].exclude` from `stury.toml` stays active.
-	wr^ = walk_paths(named[:], o.globs[:], o.has_from, o.from_spec, o.from_framing, !o.no_ignore, alloc, o.seq, o.in_place, o.project_config, is_check, o.compress)
+	wr^ = walk_paths(named[:], o.globs[:], o.has_from, o.from_spec, o.from_framing, !o.no_ignore, alloc, o.seq, o.in_place, o.project_config, o.command == .Check, o.compress)
 	if has_list {
 		wr.walked = true
 	}

@@ -30,7 +30,7 @@ edit_build_opts :: proc "contextless" (base: ^tape.Document, ov: ^Overlay = nil,
 	opts: Options
 	need := u64(min_extra) + 64
 	if base != nil {
-		if doc_inferred(base) { opts.format = Xml_Options{infer = true} }
+		if doc_inferred(base) { opts.format = tape.Xml_Options{infer = true} }
 		need += u64(len(base.nodes))
 	}
 	if ov != nil { need += u64(edit.overlay_node_count(ov)) }

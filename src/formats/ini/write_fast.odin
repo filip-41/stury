@@ -2,7 +2,6 @@ package ini
 
 import "base:intrinsics"
 import "base:runtime"
-import "stury:lib/codec/config"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -11,7 +10,7 @@ import ops_write "stury:lib/ops/write"
 // and booleans directly via `mem_copy_non_overlapping`, with zero per-section heap allocations.
 
 @(private = "file")
-WRITE_SLOP :: config.FAST_WRITE_SLOP
+WRITE_SLOP :: ops_write.FAST_WRITE_SLOP
 
 @(private = "file")
 key_starts_with_bom :: #force_inline proc "contextless" (src: [^]u8, kn: ^tape.Node) -> bool #no_bounds_check {
@@ -33,7 +32,7 @@ put_entry_slow :: #force_no_inline proc(
 	allocator: runtime.Allocator,
 	buf0, p0, limit0: [^]u8,
 ) -> (buf, p, limit: [^]u8, err: Write_Error) #no_bounds_check {
-	config.fast_buf_sync(out, buf0, p0)
+	ops_write.fast_buf_sync(out, buf0, p0)
 	kn := &nodes[key]
 	vn := &nodes[val]
 	ops_write.put(out, doc.src[kn.lo:][:kn.n])
@@ -79,7 +78,7 @@ put_entry_slow :: #force_no_inline proc(
 		return buf0, p0, limit0, Refused{val, .No_Spelling}
 	}
 
-	buf, p, limit = config.fast_buf_reload(out, oom)
+	buf, p, limit = ops_write.fast_buf_reload(out, oom)
 	return buf, p, limit, out.err
 }
 
@@ -98,7 +97,7 @@ put_entry_fast :: #force_inline proc(
 ) -> (buf, p, limit: [^]u8, err: Write_Error) #no_bounds_check {
 	buf, p, limit = buf0, p0, limit0
 	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = config.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
+		buf, p, limit = ops_write.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
 		if out.err != nil {
 			return buf, p, limit, out.err
 		}
@@ -183,7 +182,7 @@ write_ini_fast :: proc(
 	oom := &oom_buf[0]
 	nodes := raw_data(doc.nodes)
 	src := raw_data(doc.src)
-	buf, p, limit := config.fast_buf_reload(out, oom)
+	buf, p, limit := ops_write.fast_buf_reload(out, oom)
 
 	dec_buf: []u8
 	defer delete(dec_buf, allocator)
@@ -226,7 +225,7 @@ write_ini_fast :: proc(
 
 		skn := &nodes[sec_key]
 		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = config.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
+			buf, p, limit = ops_write.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
 			if out.err != nil {
 				return {}, out.err
 			}
@@ -244,7 +243,7 @@ write_ini_fast :: proc(
 			p[0], p[1] = ']', '\n'
 			p = p[2:]
 		} else {
-			config.fast_buf_sync(out, buf, p)
+			ops_write.fast_buf_sync(out, buf, p)
 			if wrote {
 				ops_write.put_byte(out, '\n')
 			}
@@ -254,7 +253,7 @@ write_ini_fast :: proc(
 			if out.err != nil {
 				return {}, out.err
 			}
-			buf, p, limit = config.fast_buf_reload(out, oom)
+			buf, p, limit = ops_write.fast_buf_reload(out, oom)
 		}
 		wrote = true
 
@@ -275,7 +274,7 @@ write_ini_fast :: proc(
 		}
 	}
 
-	config.fast_buf_sync(out, buf, p)
+	ops_write.fast_buf_sync(out, buf, p)
 	if out.err != nil {
 		return {}, out.err
 	}

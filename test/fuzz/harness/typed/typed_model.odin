@@ -25,8 +25,8 @@ import "stury:lib/schema/model"
 // - Typed reflection (`unmarshal`/`marshal`) across 11 formats (JSON, YAML, TOML, CBOR, MsgPack,
 //   XML, HTML, CSV, HCL, INI, Dotenv) with fixed arrays, `typed.Raw`, and `refuse_unknown` toggle.
 // - `lib/schema/model` (compiled once via `sync.Once`): streaming `load` vs `load_document` parity,
-//   direct `dump` + `dump_document` (with `redact`/`exclude_none`/`check`) + full value equality,
-//   tagged unions, chunked `json.partial_feed` (`Partial_Stream`), `json.load_partial`, and `model.patch_document`.
+//   direct `dump` (with `redact`/`exclude_none`/`check`) + full value equality,
+//   tagged unions, and `model.patch_document`.
 
 @(private = "file")
 Fuzz_Mode :: enum {
@@ -196,7 +196,7 @@ init_global_model :: proc() {
 	context.allocator = ha
 	context.temp_allocator = ha
 	_ = model.register(&g_model_reg, model.Naming{union_tag = "kind"})
-	m, cerr := model.compile(&g_model_reg, Fuzz_Model_Record, "stury", ha)
+	m, cerr := model.compile(&g_model_reg, Fuzz_Model_Record, {tag = "stury"}, ha)
 	if cerr == nil {
 		g_model = m
 		g_model_ok = true
@@ -293,45 +293,9 @@ check_model_deep :: proc(src: []u8, flags: u8, opts, reopts: tape.Options, alloc
 	}
 
 	lopts := model.Load_Opts{budget = opts.budget, scratch = alloc}
-	m_fmt := (flags >> 4) & 0x03 // 0=json, 1=yaml, 2=cbor, 3=json partial_stream
+	m_fmt := (flags >> 4) % 3 // 0=json, 1=yaml, 2=cbor
 
-	// 1. Chunked `json.partial_feed` (`Partial_Stream`) + one-shot `json.load_partial`.
-	if m_fmt == 3 {
-		p_one: Fuzz_Model_Record
-		defer destroy_fuzz_model_record(&p_one, alloc)
-		r_one := json.load_partial(&g_model, src, &p_one, .Json, nil, lopts, alloc)
-		model.destroy(&r_one.complete, alloc)
-		if r_one.err != nil {
-			model.error_destroy(r_one.err, alloc)
-		}
-
-		p_st: Fuzz_Model_Record
-		defer destroy_fuzz_model_record(&p_st, alloc)
-		st: model.Partial_Stream(Fuzz_Model_Record)
-		if ierr := model.partial_init(&st, &g_model, &p_st, nil, lopts, alloc); ierr != nil {
-			model.error_destroy(ierr, alloc)
-			return
-		}
-		defer model.partial_destroy(&st)
-		step := max(1 + int(flags & 0x0F) * 2, len(src) / 32)
-		keep := 0
-		for hi := min(step, len(src)); ; hi = min(hi + step, len(src)) {
-			last := hi >= len(src)
-			res := json.partial_feed(&st, src[keep:hi], u64(keep), last, .Json)
-			if res.err != nil {
-				model.error_destroy(res.err, alloc)
-			}
-			if res.status == .Error || res.status == .Complete || last {
-				break
-			}
-			if int(st.core.pieces.keep) > keep && int(st.core.pieces.keep) <= hi {
-				keep = int(st.core.pieces.keep)
-			}
-		}
-		return
-	}
-
-	// 2. Streaming `load` vs `load_document` parity across JSON, YAML, CBOR!
+	// 1. Streaming `load` vs `load_document` parity across JSON, YAML, CBOR!
 	mrec_stream: Fuzz_Model_Record
 	defer destroy_fuzz_model_record(&mrec_stream, alloc)
 	serr: model.Error

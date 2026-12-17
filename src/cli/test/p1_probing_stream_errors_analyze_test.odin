@@ -1,7 +1,6 @@
 package cli_tests
 
 import "core:fmt"
-import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
@@ -210,7 +209,7 @@ p1_infer_facts_labels_inferred_scalars :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stdout, "(inferred)"), r.stdout)
 	}
 	{
-		r := invoke({"diff", "--infer", "--facts", "--report", "ndjson", csv1, csv2})
+		r := invoke({"diff", "--infer", "--facts", "--report", "json", csv1, csv2})
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stdout, "\"inferred\":true"), r.stdout)
@@ -218,139 +217,48 @@ p1_infer_facts_labels_inferred_scalars :: proc(t: ^testing.T) {
 }
 
 // =========================================================================
-// P1-2: In-band error envelopes (--stream-errors unified with --skip-bad)
+// P1-2: --stream-errors requires --stream (jq 1.8.2 parity)
 // =========================================================================
 
 @(test)
-p1_stream_errors_inband_ndjson_and_piped_stdin :: proc(t: ^testing.T) {
+p1_stream_errors_requires_stream_and_jq_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
 	mixed := "{\"a\":1}\n{broken\n{\"a\":2}\n"
 	path := write_tmp_file(t, dir, "mixed.ndjson", transmute([]u8)mixed); defer delete(path)
 
-	// 1. --stream-errors --skip-bad --from ndjson interleaves valid records + structured error envelope on stdout and exits 5.
-	{
-		r := invoke_str({"--stream-errors", "--skip-bad", "--from", "ndjson", "-c", "."}, mixed)
+	// 1. `--stream-errors` without `--stream` exits 2 with clear usage error across inputs/modes.
+	for args in ([?][]string{
+		{"--stream-errors", "-c", "."},
+		{"--stream-errors", "--skip-bad", "--from", "ndjson", "-c", "."},
+		{"--stream-errors", "--from", "ndjson", "-c", ".", path},
+		{"--stream-errors", "-c", ".a", path},
+		{"--from", "json-seq", "--stream-errors", "-c", "."},
+		{"--sample", "2", "--seed", "1", "--stream-errors", "-c", ".", path},
+		{"--follow", "--stream-errors", "-c", ".", path},
+	}) {
+		r := invoke_str(args, mixed)
 		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		lines := strings.split_lines(strings.trim_space(r.stdout))
-		defer delete(lines)
-		testing.expect_value(t, len(lines), 3)
-		if len(lines) == 3 {
-			testing.expect_value(t, lines[0], "{\"a\":1}")
-			testing.expect(t, strings.contains(lines[1], "\"record\":2"), lines[1])
-			testing.expect(t, strings.contains(lines[1], "\"at\":\"<stdin>:2:"), lines[1])
-			testing.expect(t, strings.contains(lines[1], "\"text\":\"{broken\""), lines[1])
-			testing.expect(t, strings.contains(lines[1], "\"problem\":{"), lines[1])
-			testing.expect_value(t, lines[2], "{\"a\":2}")
-		}
+		testing.expectf(t, r.code == 2, "args=%v: expected exit 2, got %d stderr=%q", args, r.code, r.stderr)
+		testing.expectf(t, strings.contains(r.stderr, "--stream-errors requires --stream"), "args=%v: stderr=%q", args, r.stderr)
 	}
 
-	// 2. --stream-errors --from ndjson (without explicit --skip-bad) also emits in-band envelopes on file input.
-	{
-		r := invoke({"--stream-errors", "--from", "ndjson", "-c", ".", path})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		lines := strings.split_lines(strings.trim_space(r.stdout))
-		defer delete(lines)
-		testing.expect_value(t, len(lines), 3)
-		if len(lines) == 3 {
-			testing.expect_value(t, lines[0], "{\"a\":1}")
-			testing.expect(t, strings.contains(lines[1], "\"record\":2"), lines[1])
-			testing.expect(t, strings.contains(lines[1], "\"problem\":{"), lines[1])
-			testing.expect_value(t, lines[2], "{\"a\":2}")
-		}
-	}
-
-	// 3. Piped stdin streaming with --stream-errors --skip-bad --from ndjson.
-	{
-		r := invoke_pipe_stdin(t, {"--stream-errors", "--skip-bad", "--from", "ndjson", "-c", "."}, transmute([]u8)mixed)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		lines := strings.split_lines(strings.trim_space(r.stdout))
-		defer delete(lines)
-		testing.expect_value(t, len(lines), 3)
-		if len(lines) == 3 {
-			testing.expect_value(t, lines[0], "{\"a\":1}")
-			testing.expect(t, strings.contains(lines[1], "\"record\":2"), lines[1])
-			testing.expect(t, strings.contains(lines[1], "\"text\":\"{broken\""), lines[1])
-			testing.expect(t, strings.contains(lines[1], "\"problem\":{"), lines[1])
-			testing.expect_value(t, lines[2], "{\"a\":2}")
-		}
-	}
-
-	// 4. Record-level budget failure emits structured budget envelope and continues.
-	{
-		deep := "{\"a\":1}\n[[[[1]]]]\n{\"a\":2}\n"
-		r := invoke_str({"--stream-errors", "--skip-bad", "--max-depth", "2", "--from", "ndjson", "-c", "."}, deep)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		lines := strings.split_lines(strings.trim_space(r.stdout))
-		defer delete(lines)
-		testing.expect_value(t, len(lines), 3)
-		if len(lines) == 3 {
-			testing.expect_value(t, lines[0], "{\"a\":1}")
-			testing.expect(t, strings.contains(lines[1], "\"record\":2"), lines[1])
-			testing.expect(t, strings.contains(lines[1], "Budget exceeded"), lines[1])
-			testing.expect_value(t, lines[2], "{\"a\":2}")
-		}
-	}
-
-	// 5. Existing jq 1.8.2 `--stream --stream-errors` behavior stays intact (`[msg, path]`, exit 0).
+	// 2. Existing jq 1.8.2 `--stream --stream-errors` behavior stays intact (`[msg, path]`, exit 0).
 	{
 		r := invoke_str({"--stream", "--stream-errors", "-c", "."}, "[1,2")
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stdout, "[\"Unfinished JSON term"), r.stdout)
 	}
-
-	// 6. `.ndjson` file with `--stream-errors` (no explicit `--from ndjson` or `--skip-bad`) stays in record-framed mode.
-	{
-		r := invoke({"--stream-errors", "-c", ".a", path})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		lines := strings.split_lines(strings.trim_space(r.stdout))
-		defer delete(lines)
-		testing.expect_value(t, len(lines), 3)
-		if len(lines) == 3 {
-			testing.expect_value(t, lines[0], "1")
-			testing.expect(t, strings.contains(lines[1], "\"record\":2") && strings.contains(lines[1], "\"problem\":{"), lines[1])
-			testing.expect_value(t, lines[2], "2")
-		}
-	}
-
-	// 7. `--from json-seq --stream-errors` emits NDJSON error envelopes (no 0x1E) unless output framing is JSON-seq (`--to json-seq`).
-	{
-		seq_mixed := "\x1e{\"a\":1}\n\x1e{broken\n\x1e{\"a\":2}\n"
-		r_nd := invoke_pipe_stdin(t, {"--from", "json-seq", "--stream-errors", "-c", "."}, transmute([]u8)seq_mixed)
-		defer run_out_destroy(&r_nd)
-		testing.expect_value(t, r_nd.code, 5)
-		testing.expect(t, !strings.contains(r_nd.stdout, "\x1e"), r_nd.stdout)
-		testing.expect(t, strings.contains(r_nd.stdout, "\"record\":2") && strings.contains(r_nd.stdout, "\"problem\":{"), r_nd.stdout)
-
-		r_seq := invoke_pipe_stdin(t, {"--from", "json-seq", "--stream-errors", "--to", "json-seq", "-c", "."}, transmute([]u8)seq_mixed)
-		defer run_out_destroy(&r_seq)
-		testing.expect_value(t, r_seq.code, 5)
-		testing.expect(t, strings.contains(r_seq.stdout, "\x1e{\"record\":2"), r_seq.stdout)
-	}
-
-	// 8. `--sample` + `--stream-errors` on NDJSON emits in-band error envelopes for bad records.
-	{
-		r := invoke({"--sample", "2", "--seed", "1", "--stream-errors", "-c", ".", path})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect(t, strings.contains(r.stdout, "\"record\":2") && strings.contains(r.stdout, "\"problem\":{"), r.stdout)
-		testing.expect(t, strings.contains(r.stdout, "{\"a\":1}") && strings.contains(r.stdout, "{\"a\":2}"), r.stdout)
-	}
 }
 
 // =========================================================================
-// P1-3: --explain-analyze (runtime actuals & --plan-out / --plan-file)
+// P1-3: --explain-analyze (runtime actuals)
 // =========================================================================
 
 @(test)
-p1_explain_analyze_json_ndjson_csv_parquet_and_plan_pin :: proc(t: ^testing.T) {
+p1_explain_analyze_json_ndjson_csv_parquet :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
@@ -449,26 +357,5 @@ p1_explain_analyze_json_ndjson_csv_parquet_and_plan_pin :: proc(t: ^testing.T) {
 		r := invoke({"--explain-analyze", "-c", ".a", mpath})
 		defer run_out_destroy(&r)
 		testing.expect(t, strings.contains(r.stderr, "fallback="), r.stderr)
-	}
-
-	// 6. --explain-analyze --plan-out writes JSON with `"analyze":{...}`, and --plan-file verifies cleanly.
-	pin_path := join_path(t, dir, "plan.json"); defer delete(pin_path)
-	{
-		r := invoke({"--explain-analyze", "--plan-out", pin_path, "-c", ".a", jpath})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		raw, rerr := os.read_entire_file(pin_path, context.allocator)
-		testing.expect(t, rerr == nil, "plan-out file readable")
-		defer delete(raw)
-		pin_str := string(raw)
-		testing.expect(t, strings.contains(pin_str, "\"analyze\":{"), pin_str)
-		testing.expect(t, strings.contains(pin_str, "\"bytes_in\":"), pin_str)
-		testing.expect(t, strings.contains(pin_str, "\"elapsed_ms\":"), pin_str)
-	}
-	{
-		r := invoke({"--plan-file", pin_path, "-c", ".a", jpath})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "42\n")
 	}
 }

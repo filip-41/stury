@@ -4,6 +4,7 @@ import "base:intrinsics"
 
 // Shared step-budget and atomic cancellation counter for query evaluators (`sql`, `jsonpath`, `xpath`).
 
+@(private)
 Step_Status :: enum u8 {
 	Ok,
 	Stopped,

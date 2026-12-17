@@ -70,11 +70,11 @@ tier1_output_flag_atomic_and_inference :: proc(t: ^testing.T) {
 }
 
 @(test)
-tier1_config_schema_init_and_introspection :: proc(t: ^testing.T) {
+tier1_config_schema_and_introspection :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
-	// 1. `stury config schema` emits valid JSON Schema and supports -o.
+	// 1. `stury config schema` emits valid JSON Schema and supports -o; removed `config init` exits 2.
 	r_sc := invoke({"config", "schema"}); defer run_out_destroy(&r_sc)
 	testing.expectf(t, r_sc.code == 0, "config schema failed: %s", r_sc.stderr)
 	testing.expect(t, strings.contains(r_sc.stdout, `"$schema"`), r_sc.stdout)
@@ -85,22 +85,9 @@ tier1_config_schema_init_and_introspection :: proc(t: ^testing.T) {
 	testing.expectf(t, r_sco.code == 0, "config schema -o failed: %s", r_sco.stderr)
 	testing.expect(t, os.exists(sc_out))
 
-	// 2. `stury config init` writes starter stury.toml, refuses overwrite, and validates cleanly.
-	{
-		ri := invoke({"config", "init"}, config_cwd = dir); defer run_out_destroy(&ri)
-		testing.expectf(t, ri.code == 0, "config init failed: %s", ri.stderr)
-		toml_path := strings.concatenate({dir, "/stury.toml"}); defer delete(toml_path)
-		testing.expect(t, os.exists(toml_path))
+	expect_cli(t, {"config", "init"}, want_code = 2, stderr_contains = "config takes no positional arguments", config_cwd = dir)
 
-		// Second init refuses overwrite.
-		expect_cli(t, {"config", "init"}, want_code = 2, stderr_contains = "already exists", config_cwd = dir)
-
-		// Generated file validates with `stury config --check`.
-		r_ck := invoke({"config", "--check", "--config", toml_path}); defer run_out_destroy(&r_ck)
-		testing.expectf(t, r_ck.code == 0, "config --check on init file failed: %s", r_ck.stderr)
-	}
-
-	// 3. Full introspection of lib_dirs, redact, rules, and filters in text and --json.
+	// 2. Full introspection of lib_dirs, redact, and unified data + filter rules in text and --to json.
 	s_path := write_tmp_file(t, dir, "s.json", transmute([]u8)string(`{"type":"object"}`)); defer delete(s_path)
 	cfg_path := write_tmp_file(t, dir, "rich.toml", transmute([]u8)string(
 		"version = 1\n" +
@@ -114,11 +101,11 @@ tier1_config_schema_init_and_introspection :: proc(t: ^testing.T) {
 		"yaml_schema = \"1.1\"\n" +
 		"indent = 4\n" +
 		"sort_keys = true\n" +
-		"[[filters]]\n" +
+		"[[rules]]\n" +
 		"files = [\"*.jq\"]\n" +
 		"schema = \"s.json\"\n" +
 		"lang = \"jq\"\n" +
-		"from = \"csv\"\n" +
+		"format = \"csv\"\n" +
 		"infer = true\n" +
 		"slurp = true\n",
 	))
@@ -130,15 +117,15 @@ tier1_config_schema_init_and_introspection :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(r_txt.stdout, "dups=refuse"), r_txt.stdout)
 	testing.expect(t, strings.contains(r_txt.stdout, "yaml_schema=1.1"), r_txt.stdout)
 	testing.expect(t, strings.contains(r_txt.stdout, "sort_keys=true"), r_txt.stdout)
-	testing.expect(t, strings.contains(r_txt.stdout, "from=csv"), r_txt.stdout)
+	testing.expect(t, strings.contains(r_txt.stdout, "format=csv"), r_txt.stdout)
 	testing.expect(t, strings.contains(r_txt.stdout, "slurp=true"), r_txt.stdout)
 
-	r_js := invoke({"config", "--json", "--config", cfg_path}); defer run_out_destroy(&r_js)
-	testing.expectf(t, r_js.code == 0, "config --json failed: %s", r_js.stderr)
+	r_js := invoke({"config", "--to", "json", "--config", cfg_path}); defer run_out_destroy(&r_js)
+	testing.expectf(t, r_js.code == 0, "config --to json failed: %s", r_js.stderr)
 	testing.expect(t, strings.contains(r_js.stdout, `"dups": "refuse"`), r_js.stdout)
 	testing.expect(t, strings.contains(r_js.stdout, `"yaml_schema": "1.1"`), r_js.stdout)
 	testing.expect(t, strings.contains(r_js.stdout, `"sort_keys": true`), r_js.stdout)
-	testing.expect(t, strings.contains(r_js.stdout, `"from": "csv"`), r_js.stdout)
+	testing.expect(t, strings.contains(r_js.stdout, `"format": "csv"`), r_js.stdout)
 	testing.expect(t, strings.contains(r_js.stdout, `"slurp": true`), r_js.stdout)
 }
 

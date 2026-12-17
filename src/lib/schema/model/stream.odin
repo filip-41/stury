@@ -75,7 +75,7 @@ Stream_Loader :: struct {
 	fail_count:  u64,
 	budget:      Budget_Tracker,
 	re_scratch:  regex.Scratch,
-	re_spill:    ^regex.Spill_Arena,
+	re_spill:    ^hook.Spill_Arena,
 	rep:         Report,
 	allocator, scratch: runtime.Allocator,
 	ctx:         runtime.Context,
@@ -98,22 +98,6 @@ Refusing_Loader :: struct {
 	protocol:     hook.Protocol({.Expects}, hook.Unused, hook.Unused, hook.Unused),
 }
 
-// Loads through `walk_refusing` when the resolved policy is `.Refuse`, through `walk` otherwise, as the hooks read
-// `.Refuse` as "the hook is a `Refusing_Loader`".
-@(require_results)
-load_stream :: #force_inline proc(
-	m: ^Model($T), src: []u8, format: ^tape.Format, out: ^T, sink: ^Sink, opts: Load_Opts, walk_opts: $WOpts, allocator: runtime.Allocator,
-	$walk: proc "contextless" (src: []u8, opts: WOpts, h: ^Stream_Loader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
-	$walk_refusing: proc "contextless" (src: []u8, opts: WOpts, h: ^Refusing_Loader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
-	$build_fallback: proc(src: []u8, opts: WOpts, a: runtime.Allocator) -> (tape.Document, tape.Error),
-) -> Error {
-	if m == nil || out == nil { return Model_Error{kind = .Bad_Option, want = {text = "target"}} }
-	if opts.dups == .Refuse || (opts.dups == .Default && (format == nil || format.dups != .Group)) {
-		return load_stream_one(model_view(m), src, format, rawptr(out), sink, opts, walk_opts, allocator, Refusing_Loader, walk_refusing, build_fallback)
-	}
-	return load_stream_one(model_view(m), src, format, rawptr(out), sink, opts, walk_opts, allocator, Stream_Loader, walk, build_fallback)
-}
-
 @(private, require_results)
 stream_walk_load :: #force_no_inline proc(
 	mv: Model_View, src: []u8, format: ^tape.Format, out: rawptr, sink: ^Sink, opts: Load_Opts, walk_opts: $WOpts, allocator: runtime.Allocator, policy: tape.Duplicates, $H: typeid,
@@ -132,7 +116,7 @@ stream_walk_load :: #force_no_inline proc(
 	}
 
 	frames: [STREAM_INLINE_FRAMES]Stream_Frame = ---
-	spill_buf: [256]u8 = ---; re_spill: regex.Spill_Arena = ---; regex.spill_arena_init(&re_spill, spill_buf[:], scr_alloc)
+	spill_buf: [256]u8 = ---; re_spill: hook.Spill_Arena = ---; hook.spill_arena_init(&re_spill, spill_buf[:], scr_alloc)
 	from := len(sink.entries) if sink != nil else 0
 	saved_truncated := sink.truncated if sink != nil else false
 

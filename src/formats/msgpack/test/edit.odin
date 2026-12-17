@@ -96,16 +96,16 @@ msgpack_edit_tags_timestamps_deltas_and_refusals :: proc(t: ^testing.T) {
 		defer tape.destroy_document(&spliced)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, msgpack.validate(res.bytes, .Compact), nil)
-		r := msgpack.Reader{&spliced, nil}
-		b_n, _ := msgpack.member(r, msgpack.ROOT, "b")
-		testing.expect_value(t, spliced.nodes[b_n].kind, msgpack.Kind.Bytes)
+		r := tape.Reader{&spliced, nil}
+		b_n, _ := tape.member(r, tape.ROOT, "b")
+		testing.expect_value(t, spliced.nodes[b_n].kind, tape.Kind.Bytes)
 		testing.expect_value(t, len(spliced.facts), 2) // dt + b
-		raw_n, raw_p := msgpack.member(r, msgpack.ROOT, "raw")
+		raw_n, raw_p := tape.member(r, tape.ROOT, "raw")
 		testing.expect(t, raw_p == .Found && spliced.nodes[raw_n].kind == .Array)
-		t_n, _ := msgpack.member(r, msgpack.ROOT, "t")
+		t_n, _ := tape.member(r, tape.ROOT, "t")
 		ts_s, _ := text_of(&spliced, t_n)
 		testing.expect_value(t, ts_s, "2013-03-21T20:04:00Z")
-		testing.expect_value(t, msgpack.date_kind(&spliced, t_n), msgpack.Date_Kind.None)
+		testing.expect_value(t, tape.date_kind(&spliced, t_n), tape.Date_Kind.None)
 	}
 
 	// 2. Group 1 refusals (ext on container, Bad_Order, Bad_Option spec/target) + explicit `budget.depth` + OOM sweep
@@ -198,17 +198,17 @@ msgpack_edit_base_ref_structural_shrunk_header_and_foreign_docs :: proc(t: ^test
 			testing.expect_value(t, len(spliced.nodes), len(fresh.nodes))
 			testkit.values_agree(t, &fresh, tape.ROOT, &spliced, tape.ROOT, {number_values = true}, "base_ref structural")
 			// Check `cp_arr` == [99, 30, 10] and `s` == {"m": 2, "added": 7}.
-			cp_n, _ := msgpack.member({&spliced, nil}, msgpack.ROOT, "cp_arr")
-			c0, _ := msgpack.element({&spliced, nil}, cp_n, 0)
-			c2, _ := msgpack.element({&spliced, nil}, cp_n, 2)
-			n0, _ := msgpack.node_number(&spliced, c0)
-			n2, _ := msgpack.node_number(&spliced, c2)
+			cp_n, _ := tape.member({&spliced, nil}, tape.ROOT, "cp_arr")
+			c0, _ := tape.element({&spliced, nil}, cp_n, 0)
+			c2, _ := tape.element({&spliced, nil}, cp_n, 2)
+			n0, _ := tape.node_number(&spliced, c0)
+			n2, _ := tape.node_number(&spliced, c2)
 			testing.expect(t, n0.bits == 99 && n2.bits == 10)
-			s_n, _ := msgpack.member({&spliced, nil}, msgpack.ROOT, "s")
-			add_n, add_p := msgpack.member({&spliced, nil}, s_n, "added")
-			k_n, k_p := msgpack.member({&spliced, nil}, s_n, "k")
-			testing.expect(t, add_p == .Found && k_p == .Missing && k_n == msgpack.NO_NODE)
-			an, _ := msgpack.node_number(&spliced, add_n)
+			s_n, _ := tape.member({&spliced, nil}, tape.ROOT, "s")
+			add_n, add_p := tape.member({&spliced, nil}, s_n, "added")
+			k_n, k_p := tape.member({&spliced, nil}, s_n, "k")
+			testing.expect(t, add_p == .Found && k_p == .Missing && k_n == tape.NO_NODE)
+			an, _ := tape.node_number(&spliced, add_n)
 			testing.expect_value(t, an.bits, u64(7))
 		}
 	}
@@ -225,10 +225,10 @@ msgpack_edit_base_ref_structural_shrunk_header_and_foreign_docs :: proc(t: ^test
 			defer edit.destroy_commit_result(&res)
 			want := []u8{0x92, 0x01, 0x03}
 			testing.expectf(t, bytes.equal(res.bytes, want), "shrunk header got %x want %x", res.bytes, want)
-			e0, _ := msgpack.element({&spliced, nil}, msgpack.ROOT, 0)
-			e1, _ := msgpack.element({&spliced, nil}, msgpack.ROOT, 1)
-			v0, _ := msgpack.node_number(&spliced, e0)
-			v1, _ := msgpack.node_number(&spliced, e1)
+			e0, _ := tape.element({&spliced, nil}, tape.ROOT, 0)
+			e1, _ := tape.element({&spliced, nil}, tape.ROOT, 1)
+			v0, _ := tape.node_number(&spliced, e0)
+			v1, _ := tape.node_number(&spliced, e1)
 			testing.expect(t, spliced.nodes[e0].lo == 1 && spliced.nodes[e1].lo == 2 && v0.bits == 1 && v1.bits == 3)
 		}
 		kdoc, kerr := msgpack.build(ksrc, .Msgpack)
@@ -296,20 +296,20 @@ msgpack_edit_base_ref_structural_shrunk_header_and_foreign_docs :: proc(t: ^test
 		defer edit.destroy_commit_result(&cres)
 		testing.expect_value(t, msgpack.validate(cres.bytes, .Compact), nil)
 		testing.expect(t, .Tag_Number in cres.dropped)
-		n1, p1 := msgpack.member({&cspliced, nil}, msgpack.ROOT, "1")
-		nv1, _ := msgpack.node_number(&cspliced, n1)
+		n1, p1 := tape.member({&cspliced, nil}, tape.ROOT, "1")
+		nv1, _ := tape.node_number(&cspliced, n1)
 		testing.expect(t, p1 == .Found && nv1.bits == 100)
-		chn, chp := msgpack.member({&cspliced, nil}, msgpack.ROOT, "chunked")
+		chn, chp := tape.member({&cspliced, nil}, tape.ROOT, "chunked")
 		testing.expect(t, chp == .Found && cspliced.nodes[chn].kind == .Bytes)
-		testing.expect_value(t, string(msgpack.span_bytes(&cspliced, cspliced.nodes[chn].lo, cspliced.nodes[chn].n)), "ab")
+		testing.expect_value(t, string(tape.span_bytes(&cspliced, cspliced.nodes[chn].lo, cspliced.nodes[chn].n)), "ab")
 	}
 
 	// Regression tests:
 	// 1) `.Delete` tag override on a `.Base_Ref` container succeeds (does not fail as "ext tag cannot wrap containers").
 	// 2) `.Bytes` edit with numeric tag `-1` and a 12-byte non-compact timestamp payload canonicalizes under `.Compact`.
 	if sdoc, res, ok := testkit.run_edit_doc(t, ops_c, testkit.hex("82 a1 61 92 01 02 a1 62 00"), proc(t: ^testing.T, ov: ^edit.Overlay, bdoc: ^tape.Document) {
-		a_node, ap := msgpack.member({bdoc, nil}, msgpack.ROOT, "a")
-		testing.expect_value(t, ap, msgpack.Presence.Found)
+		a_node, ap := tape.member({bdoc, nil}, tape.ROOT, "a")
+		testing.expect_value(t, ap, tape.Presence.Found)
 		ch, cerr := edit.set_path(ov, {tape.Name("c")}, edit.val_base_ref(a_node))
 		testing.expect(t, cerr == nil && edit.del_fact(ov, ch, .Tag_Number) == nil)
 		non_compact_ts := [12]u8{}
@@ -319,10 +319,10 @@ msgpack_edit_base_ref_structural_shrunk_header_and_foreign_docs :: proc(t: ^test
 		defer tape.destroy_document(&sdoc)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, msgpack.validate(res.bytes, .Compact), nil)
-		bn, bp := msgpack.member({&sdoc, nil}, msgpack.ROOT, "b")
+		bn, bp := tape.member({&sdoc, nil}, tape.ROOT, "b")
 		btxt, bok := text_of(&sdoc, bn)
-		testing.expect(t, bp == .Found && msgpack.date_kind(&sdoc, bn) == .Datetime && bok && btxt == "1970-01-01T00:00:00Z")
-		cn, cp := msgpack.member({&sdoc, nil}, msgpack.ROOT, "c")
+		testing.expect(t, bp == .Found && tape.date_kind(&sdoc, bn) == .Datetime && bok && btxt == "1970-01-01T00:00:00Z")
+		cn, cp := tape.member({&sdoc, nil}, tape.ROOT, "c")
 		testing.expect(t, cp == .Found && sdoc.nodes[cn].kind == .Array)
 	}
 
@@ -344,6 +344,6 @@ msgpack_edit_base_ref_structural_shrunk_header_and_foreign_docs :: proc(t: ^test
 		testing.expectf(t, rerr == nil, "foreign dates edit commit: %v", rerr)
 		defer tape.destroy_document(&sdoc)
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, msgpack.date_kind(&sdoc, 1), msgpack.Date_Kind.Datetime)
+		testing.expect_value(t, tape.date_kind(&sdoc, 1), tape.Date_Kind.Datetime)
 	}
 }

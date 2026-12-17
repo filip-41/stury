@@ -132,8 +132,9 @@ Exec_Result :: struct {
 	bad_records:    u64,
 	tainted:        bool,
 	reran_whole:    bool,
-	has_last:       bool,
-	last_falsy:     bool,
+	has_last:        bool,
+	last_falsy:      bool,
+	saw_str_num_cmp: bool,
 }
 
 // Executes a single input `src` according to `decision` and `plan`.
@@ -264,6 +265,7 @@ merge_result :: proc "contextless" (dst: ^Exec_Result, src: Exec_Result) {
 	dst.bad_records += src.bad_records
 	dst.tainted ||= src.tainted
 	dst.reran_whole ||= src.reran_whole
+	dst.saw_str_num_cmp ||= src.saw_str_num_cmp
 	if src.has_last {
 		dst.has_last = true
 		dst.last_falsy = src.last_falsy
@@ -625,7 +627,18 @@ check_prefix_records_end :: proc(
 		return false, true
 	}
 	if check_array_prefix && count == 0 {
-		if ans, ferr := find(src, prefix, dec.spec, {stop_early = true}, build_tape_opts(opts, false), opts.allocator); ferr != nil || ans.outcome != .Found || ans.kind != .Array {
+		dem, derr := tape.demand_of({prefix}, {.Exists}, allocator = opts.allocator)
+		if derr != nil {
+			return true, false
+		}
+		defer tape.destroy_demand(&dem)
+		sdoc, serr := scan(src, &dem, dec.spec, {stop_early = true}, build_tape_opts(opts, false), opts.allocator)
+		defer tape.destroy_document(&sdoc)
+		if serr != nil {
+			return true, false
+		}
+		node, pres, ok := tape.answer({doc = &sdoc}, 0, 0)
+		if !ok || pres != .Found || sdoc.nodes[node].kind != .Array {
 			return true, false
 		}
 	}

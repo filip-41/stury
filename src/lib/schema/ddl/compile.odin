@@ -14,39 +14,16 @@ Compile_Options :: struct {
 	strict_columns:   Maybe(bool),
 	default_optional: Maybe(bool),
 	assert_format:    Maybe(bool),
-	// When nil, defaults to true if `meta == nil` (refusing uncompiled CHECKs rather than dropping them silently)
-	// and false if `meta != nil` (reporting them in `meta.uncompiled_checks`).
-	strict_checks:    Maybe(bool),
+	// When true, rejects uncompiled CHECKs at compile time; otherwise counts them in `Sql_Table_Ext.uncompiled_checks`.
+	strict_checks:    bool,
 }
 
-// Table facts for the selected table, cloned from the description's
-// `rules.Sql_Table_Ext`, the one derivation of the key facts: in both
-// shapes `primary_key` is carried separately and `unique_columns` lists
-// only the non-primary UNIQUE groups (canonical column-name spellings;
-// groups naming an unknown column are dropped). An empty foreign-key
-// `ref_columns` is resolved against the referenced table's primary key
-// when that table is declared in the same DDL file; it stays empty when
-// the referenced table (or its key) is not in the file, and foreign-key
-// checking then skips that key.
-Table_Meta :: struct {
-	schema_name:       string,
-	table_name:        string,
-	primary_key:       []string,
-	unique_columns:    [][]string,
-	foreign_keys:      []Foreign_Key,
-	uncompiled_checks: int,
-	table_count:       int,
-	arena:             mem.Dynamic_Arena, // holds the strings and lists above
-}
-
-// Compiles the table `opts.table_name` names, or the first, into the description of its rows. With `meta`, it also
-// gives the table's keys and foreign keys, which `table_meta_destroy` frees.
+// Compiles the table `opts.table_name` names, or the first, into the description of its rows.
 @(require_results)
 compile_description :: proc(
 	src: []u8,
 	opts := Compile_Options{},
 	allocator := context.allocator,
-	meta: ^Table_Meta = nil,
 ) -> (
 	desc: rules.Description,
 	err: Error,
@@ -62,22 +39,7 @@ compile_description :: proc(
 	if terr.kind != .None {
 		return {}, terr
 	}
-	if meta == nil {
-		return compile_table_description(&parsed, tbl, opts, nil, {}, allocator)
-	}
-	meta^ = {}
-	mem.dynamic_arena_init(&meta.arena, allocator, allocator)
-	desc, err = compile_table_description(&parsed, tbl, opts, meta, mem.dynamic_arena_allocator(&meta.arena), allocator)
-	if err.kind != .None {
-		table_meta_destroy(meta)
-	}
-	return
-}
-
-table_meta_destroy :: proc(m: ^Table_Meta) {
-	if m == nil { return }
-	mem.dynamic_arena_destroy(&m.arena)
-	m^ = {}
+	return compile_table_description(&parsed, tbl, opts, allocator)
 }
 
 @(private = "file")
@@ -258,8 +220,6 @@ compile_table_description :: proc(
 	parsed: ^Parsed,
 	tbl: ^Table_Def,
 	opts: Compile_Options,
-	meta: ^Table_Meta,
-	meta_alloc: runtime.Allocator,
 	allocator: runtime.Allocator,
 ) -> (rules.Description, Error) {
 	d := rules.description_init(allocator)
@@ -314,7 +274,7 @@ compile_table_description :: proc(
 		strict_columns   = opts.strict_columns.? or_else true,
 		default_optional = opts.default_optional.? or_else true,
 		assert_format    = opts.assert_format.? or_else true,
-		strict_checks    = opts.strict_checks.? or_else (meta == nil),
+		strict_checks    = opts.strict_checks,
 		col_not_null     = col_nn,
 		col_non_null_k   = col_kinds,
 		allocator        = allocator,
@@ -435,12 +395,14 @@ compile_table_description :: proc(
 		efks: []rules.Sql_Foreign_Key
 		epk, euniq, efks = ext_keys_and_fks(&c, members)
 		d.ext = rules.Sql_Table_Ext{
-			schema_name    = c_keep(&c, tbl.schema_name),
-			table_name     = row_node.title,
-			checks         = checks_out,
-			primary_key    = epk,
-			unique_columns = euniq,
-			foreign_keys   = efks,
+			schema_name       = c_keep(&c, tbl.schema_name),
+			table_name        = row_node.title,
+			checks            = checks_out,
+			primary_key       = epk,
+			unique_columns    = euniq,
+			foreign_keys      = efks,
+			uncompiled_checks = c.uncompiled,
+			table_count       = len(c.parsed.tables),
 		}
 	}
 	if c_failed(&c) {
@@ -459,10 +421,6 @@ compile_table_description :: proc(
 		}
 	} else {
 		d.root = row_idx
-	}
-
-	if meta != nil && !populate_meta(&c, meta, meta_alloc) {
-		return {}, oom_error(allocator)
 	}
 
 	ok = true

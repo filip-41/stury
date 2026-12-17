@@ -1,6 +1,5 @@
 package query
 
-import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -8,12 +7,14 @@ import "stury:lib/ops/edit"
 // `.@name`, `.@namespace`, `.@content`, `.@pi`, `.@doctype`, `.@directives`, `.@attrs`, and `.&attr`.
 // In a path, a fact step is `{"fact": "<name>"}` or `{"fact": "attribute", "name": "<attr>"}` and must be last.
 
+@(private)
 Fact_Class :: enum u8 {
 	Comment,
 	Property,
 	Markup,
 }
 
+@(private)
 Fact_Info :: struct {
 	name:      string,
 	kind:      tape.Fact_Kind,
@@ -244,23 +245,7 @@ unknown_fact_step :: proc(h: ^Heap, key: Value) -> (name: Value, unknown: bool) 
 
 // Raises `unknown fact .@<name>, the facts are ...` on `h`.
 fail_unknown_fact :: proc(h: ^Heap, name: string) -> Status {
-	alloc := heap_allocator(h)
-	msg, err := strings.concatenate({"unknown fact .@", name, ", the facts are ", FACT_LIST}, alloc)
-	if err != nil {
-		return fail_memory(h)
-	}
-	defer delete(msg, alloc)
-	return fail_fact_msg(h, msg)
-}
-
-// Raises a plain raised-string error on `h`.
-fail_fact_msg :: proc(h: ^Heap, msg: string) -> Status {
-	v, s := text_value(h, msg)
-	if s != .Ok {
-		return s
-	}
-	defer release(h, v)
-	return fail(h, .Raised, .None, v)
+	return raise_text(h, "unknown fact .@", name, ", the facts are ", FACT_LIST)
 }
 
 // Validates that no fact step in `keys` is unknown or appears before the last step.
@@ -268,7 +253,7 @@ validate_path_facts :: proc(h: ^Heap, keys: []Value) -> Status {
 	for k, i in keys {
 		if _, _, is_fact := fact_step(h, k); is_fact {
 			if i + 1 < len(keys) {
-				return fail_fact_msg(h, "A comment step must be the last step of a path")
+				return raise_text(h, "A comment step must be the last step of a path")
 			}
 			continue
 		}
@@ -369,10 +354,7 @@ read_base_node_fact :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, kind: 
 	return NULL, .Ok
 }
 
-// Hook signature backing fact writes on values.
-Fact_Writer :: #type proc(data: rawptr, h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_attr: bool, nv: Value) -> (res: Value, status: Status)
-
-// Validates a fact write (`set_path` / `del_paths` on a fact step) and dispatches to `overlay_write_fact` / `Heap.write_fact`.
+// Validates a fact write (`set_path` / `del_paths` on a fact step) and dispatches to `overlay_write_fact`.
 @(require_results)
 fact_write :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_attr: bool, nv: Value, overlay_depth := 0) -> (res: Value, status: Status) {
 	err_msg := ""
@@ -413,9 +395,6 @@ fact_write :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_at
 		if v.kind == .Overlay {
 			return overlay_write_fact(h, v, kind, attr, is_attr, nv, overlay_depth)
 		}
-		if h.write_fact != nil {
-			return h.write_fact(h.write_fact_data, h, v, kind, attr, is_attr, nv)
-		}
 		if d, at, from_doc := value_doc_origin(v, true); from_doc && d != nil {
 			ov_v, ov_s := overlay_from_doc_origin(h, d, at, v)
 			if ov_s != .Ok {
@@ -428,7 +407,7 @@ fact_write :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_at
 	}
 	release(h, v)
 	release(h, nv)
-	return NULL, fail_fact_msg(h, err_msg)
+	return NULL, raise_text(h, err_msg)
 }
 
 @(private = "file")
@@ -516,7 +495,7 @@ read_tag :: proc(h: ^Heap, doc: ^tape.Document, at: tape.Node_Index) -> (res: Va
 						return double_value(transmute(f64)num.bits), .Ok
 					}
 				}
-				return NULL, fail_fact_msg(h, "tag number out of range")
+				return NULL, raise_text(h, "tag number out of range")
 			case .Tag:
 				return text_value(h, string(tape.fact_body(doc, f)))
 			}

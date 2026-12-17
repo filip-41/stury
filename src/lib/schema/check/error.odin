@@ -57,6 +57,7 @@ Options :: struct {
 	best_match:   bool,
 	skip_formats: rules.String_Formats,
 	budget:       tape.Budget,
+	format:       tape.Format_Options,
 	scratch:      runtime.Allocator,
 	seed:         u64,
 }

@@ -8,12 +8,13 @@ import "core:strings"
 import bench "bench:harness"
 import "stury:host"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 import "stury:lib/ops/edit"
 import "stury:formats/xml"
 
 // Root XML benchmark probe covering validate (seq + par), DOM build/read (seq + par, including external-only
 // `<!DOCTYPE ... SYSTEM>` nasa.xml, attributes-heavy osm-beatty.xml, logs.xml, sitemap, and deep-nested),
-// find/scan, query, document write, byte-preserving edit/splice, typed unmarshal/marshal, and `.Members` records
+// scan, query, document write, byte-preserving edit/splice, typed unmarshal/marshal, and `.Members` records
 // (seq + par).
 //
 // Each group and fixture is guarded by `bench.selected(...)` so `--only` loads only the fixtures its cases need,
@@ -144,7 +145,7 @@ bench_build :: proc(c: ^Build_Case) -> u64 {
 	if err != nil {
 		probe_fail("xml probe: build failed: %v", err)
 	}
-	defer xml.destroy(&doc)
+	defer tape.destroy(&doc)
 	return u64(len(doc.nodes)) * 31 + u64(len(doc.facts)) * 17 + doc.root_close + 1
 }
 
@@ -153,7 +154,7 @@ parity_build :: proc(c: ^Build_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer xml.destroy(&doc)
+	defer tape.destroy(&doc)
 	return fmt.tprintf("nodes=%d facts=%d root_close=%d", len(doc.nodes), len(doc.facts), doc.root_close)
 }
 
@@ -205,33 +206,8 @@ run_build_group :: proc(fixtures: string, runner: ^tape.Runner) {
 }
 
 // ---------------------------------------------------------------------------
-// Group 3: Find & Scan
+// Group 3: Scan
 // ---------------------------------------------------------------------------
-
-Find_Case :: struct {
-	src:      []u8,
-	path:     []tape.Step,
-	read:     tape.Read_Options,
-	opts:     xml.Options,
-	expected: tape.Presence,
-}
-
-bench_find :: proc(c: ^Find_Case) -> u64 {
-	ans, err := xml.find(c.src, c.path, .Xml, c.read, c.opts, context.allocator)
-	if err != nil || ans.outcome != c.expected {
-		probe_fail("xml probe: find failed: err=%v outcome=%v want=%v", err, ans.outcome, c.expected)
-	}
-	return ans.lo * 31 + ans.hi * 17 + u64(ans.outcome) * 7 + u64(ans.kind) + 1
-}
-
-parity_find :: proc(c: ^Find_Case) -> string {
-	ans, err := xml.find(c.src, c.path, .Xml, c.read, c.opts, context.allocator)
-	if err != nil {
-		return fmt.tprintf("err=%v", err)
-	}
-	val := string(c.src[ans.lo:ans.hi]) if ans.outcome == .Found else ""
-	return fmt.tprintf("outcome=%v kind=%v val=%s", ans.outcome, ans.kind, val)
-}
 
 Scan_Case :: struct {
 	src:    []u8,
@@ -243,12 +219,12 @@ bench_scan :: proc(c: ^Scan_Case) -> u64 {
 	if err != nil {
 		probe_fail("xml probe: scan failed: %v", err)
 	}
-	defer xml.destroy(&doc)
-	rd := xml.Reader{doc = &doc}
+	defer tape.destroy(&doc)
+	rd := tape.Reader{doc = &doc}
 	ans_total: u64
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			node, p, ok := xml.answer(rd, pi, k)
+			node, p, ok := tape.answer(rd, pi, k)
 			if !ok {
 				break
 			}
@@ -268,12 +244,12 @@ parity_scan :: proc(c: ^Scan_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer xml.destroy(&doc)
-	rd := xml.Reader{doc = &doc}
+	defer tape.destroy(&doc)
+	rd := tape.Reader{doc = &doc}
 	found := 0
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			_, p, ok := xml.answer(rd, pi, k)
+			_, p, ok := tape.answer(rd, pi, k)
 			if !ok {
 				break
 			}
@@ -289,36 +265,26 @@ run_scan_one :: proc(name: string, src: []u8, paths: [][]tape.Step) {
 	if !bench.selected(name) {
 		return
 	}
-	dem, derr := xml.demand_of(paths, allocator = context.allocator)
+	dem, derr := tape.demand_of(paths, allocator = context.allocator)
 	if derr != nil {
 		probe_fail("xml probe: demand_of %s failed: %v", name, derr)
 	}
-	defer xml.destroy(&dem)
+	defer tape.destroy(&dem)
 	c := Scan_Case{src = src, demand = dem}
 	bench.run_with(name, len(src), &c, bench_scan, parity_scan)
 }
 
 run_find_scan_group :: proc(fixtures: string) {
 	if !bench.selected(
-		"find_logs_first_stop", "find_logs_last", "find_logs_absent",
-		"find_nasa_last",
 		"scan_logs_id", "scan_logs_five", "scan_nasa_titles",
 	) {
 		return
 	}
-	if bench.selected("find_logs_first_stop", "find_logs_last", "find_logs_absent", "scan_logs_id", "scan_logs_five") {
+	if bench.selected("scan_logs_id", "scan_logs_five") {
 		logs := read_fixture(fixtures, "logs.xml")
 		defer delete(logs)
 
 		p_id := [3]tape.Step{tape.Name("logs"), tape.Name("log"), tape.Name("id")}
-		p_absent := [2]tape.Step{tape.Name("logs"), tape.Name("no_such_tag")}
-		c_first := Find_Case{src = logs, path = p_id[:], read = {stop_early = true}, opts = {dups = .First}, expected = .Found}
-		c_last := Find_Case{src = logs, path = p_id[:], opts = {dups = .Last}, expected = .Found}
-		c_absent := Find_Case{src = logs, path = p_absent[:], expected = .Missing}
-		bench.run_with("find_logs_first_stop", len(logs), &c_first, bench_find, parity_find)
-		bench.run_with("find_logs_last", len(logs), &c_last, bench_find, parity_find)
-		bench.run_with("find_logs_absent", len(logs), &c_absent, bench_find, parity_find)
-
 		p_ts := [3]tape.Step{tape.Name("logs"), tape.Name("log"), tape.Name("ts")}
 		p_level := [3]tape.Step{tape.Name("logs"), tape.Name("log"), tape.Name("level")}
 		p_service := [3]tape.Step{tape.Name("logs"), tape.Name("log"), tape.Name("service")}
@@ -327,13 +293,10 @@ run_find_scan_group :: proc(fixtures: string) {
 		run_scan_one("scan_logs_id", logs, [][]tape.Step{p_id[:]})
 		run_scan_one("scan_logs_five", logs, [][]tape.Step{p_ts[:], p_level[:], p_service[:], p_status[:], p_bytes[:]})
 	}
-	if bench.selected("find_nasa_last", "scan_nasa_titles") {
+	if bench.selected("scan_nasa_titles") {
 		nasa := read_fixture(fixtures, "natural/nasa.xml")
 		defer delete(nasa)
 		p_titles := [3]tape.Step{tape.Name("datasets"), tape.Name("dataset"), tape.Name("title")}
-		c_last := Find_Case{src = nasa, path = p_titles[:], opts = {dups = .Last}, expected = .Found}
-		bench.run_with("find_nasa_last", len(nasa), &c_last, bench_find, parity_find)
-
 		run_scan_one("scan_nasa_titles", nasa, [][]tape.Step{p_titles[:]})
 	}
 }
@@ -349,16 +312,16 @@ Query_Case :: struct {
 }
 
 bench_query :: proc(c: ^Query_Case) -> u64 {
-	res, err := xml.query(xml.Reader{doc = &c.doc}, &c.demand, {}, context.allocator)
+	res, err := build.query(tape.Reader{doc = &c.doc}, &c.demand, {}, context.allocator)
 	if err != nil {
 		probe_fail("xml probe: query failed: %v", err)
 	}
-	defer xml.destroy(&res)
-	rd := xml.Reader{doc = &res}
+	defer tape.destroy(&res)
+	rd := tape.Reader{doc = &res}
 	found: u64
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			node, p, ok := xml.answer(rd, pi, k)
+			node, p, ok := tape.answer(rd, pi, k)
 			if !ok {
 				break
 			}
@@ -374,16 +337,16 @@ bench_query :: proc(c: ^Query_Case) -> u64 {
 }
 
 parity_query :: proc(c: ^Query_Case) -> string {
-	res, err := xml.query(xml.Reader{doc = &c.doc}, &c.demand, {}, context.allocator)
+	res, err := build.query(tape.Reader{doc = &c.doc}, &c.demand, {}, context.allocator)
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer xml.destroy(&res)
-	rd := xml.Reader{doc = &res}
+	defer tape.destroy(&res)
+	rd := tape.Reader{doc = &res}
 	found := 0
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			_, p, ok := xml.answer(rd, pi, k)
+			_, p, ok := tape.answer(rd, pi, k)
 			if !ok {
 				break
 			}
@@ -406,13 +369,13 @@ run_query_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("xml probe: build logs for query failed: %v", berr)
 		}
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		p := [3]tape.Step{tape.Name("logs"), tape.Name("log"), tape.Name("id")}
-		dem, derr := xml.demand_of([][]tape.Step{p[:]}, allocator = context.allocator)
+		dem, derr := tape.demand_of([][]tape.Step{p[:]}, allocator = context.allocator)
 		if derr != nil {
 			probe_fail("xml probe: demand_of query_logs_ids failed: %v", derr)
 		}
-		defer xml.destroy(&dem)
+		defer tape.destroy(&dem)
 		c := Query_Case{doc = doc, demand = dem, src_len = len(src)}
 		bench.run_with("query_logs_ids", len(src), &c, bench_query, parity_query)
 	}
@@ -423,13 +386,13 @@ run_query_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("xml probe: build osm for query failed: %v", berr)
 		}
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		p := [2]tape.Step{tape.Name("osm"), tape.Name("node")}
-		dem, derr := xml.demand_of([][]tape.Step{p[:]}, allocator = context.allocator)
+		dem, derr := tape.demand_of([][]tape.Step{p[:]}, allocator = context.allocator)
 		if derr != nil {
 			probe_fail("xml probe: demand_of query_osm_nodes failed: %v", derr)
 		}
-		defer xml.destroy(&dem)
+		defer tape.destroy(&dem)
 		c := Query_Case{doc = doc, demand = dem, src_len = len(src)}
 		bench.run_with("query_osm_nodes", len(src), &c, bench_query, parity_query)
 	}
@@ -472,7 +435,7 @@ run_write_one :: proc(name, fixtures, rel: string, opts: xml.Write_Options) {
 	if berr != nil {
 		probe_fail("xml probe: build for %s failed: %v", name, berr)
 	}
-	defer xml.destroy(&doc)
+	defer tape.destroy(&doc)
 	c := Write_Case{doc = doc, opts = opts}
 	bench.run_with(name, len(src), &c, bench_write, parity_write)
 }
@@ -488,7 +451,7 @@ run_write_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("xml probe: build logs for write failed: %v", berr)
 		}
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		c1 := Write_Case{doc = doc}
 		bench.run_with("write_logs", len(src), &c1, bench_write, parity_write)
 		c2 := Write_Case{doc = doc, opts = {indent = 2}}
@@ -516,7 +479,7 @@ bench_edit :: proc(c: ^Edit_Case) -> u64 {
 		if err != nil {
 			probe_fail("xml probe: commit_document failed: %v", err)
 		}
-		defer xml.destroy(&spliced)
+		defer tape.destroy(&spliced)
 		defer edit.destroy_commit_result(&res)
 		return bytes_checksum(res.bytes) ~ (u64(len(spliced.nodes)) * 13)
 	}
@@ -534,7 +497,7 @@ parity_edit :: proc(c: ^Edit_Case) -> string {
 		if err != nil {
 			return fmt.tprintf("err=%v", err)
 		}
-		defer xml.destroy(&spliced)
+		defer tape.destroy(&spliced)
 		defer edit.destroy_commit_result(&res)
 		return fmt.tprintf("bytes=%d nodes=%d chk=%016x", len(res.bytes), len(spliced.nodes), bytes_checksum(res.bytes))
 	}
@@ -557,7 +520,7 @@ run_edit_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("xml probe: build logs for edit failed: %v", berr)
 		}
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		ov: xml.Overlay
 		if e := xml.edit_init(&ov, &doc, context.allocator); e != nil {
@@ -579,7 +542,7 @@ run_edit_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("xml probe: build osm for edit failed: %v", berr)
 		}
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		ov: xml.Overlay
 		if e := xml.edit_init(&ov, &doc, context.allocator); e != nil {
@@ -813,14 +776,13 @@ run_typed_group :: proc(fixtures: string) {
 
 Records_Mode :: enum u8 {
 	Validate,
-	Find,
+	Next,
 	Scan,
 }
 
 Records_Case :: struct {
 	src:    []u8,
 	path:   []tape.Step,
-	find_p: []tape.Step,
 	demand: tape.Demand,
 	opts:   xml.Options,
 	mode:   Records_Mode,
@@ -828,7 +790,7 @@ Records_Case :: struct {
 
 bench_records :: proc(c: ^Records_Case) -> u64 {
 	r := xml.records_open(c.src, .Members, .Xml, c.opts, c.path)
-	defer xml.destroy(&r)
+	defer tape.destroy(&r)
 
 	recs: [RECORD_BATCH]tape.Record
 	total: u64
@@ -847,21 +809,18 @@ bench_records :: proc(c: ^Records_Case) -> u64 {
 			probe_fail("xml probe: records_validate error: %v", r.err)
 		}
 		total = r.index
-	case .Find:
-		ans: [RECORD_BATCH]tape.Span_Answer
+	case .Next:
 		for {
-			n := xml.records_find(&r, c.find_p, recs[:], ans[:], {}, context.allocator)
+			n := xml.records_next(&r, recs[:], context.allocator)
 			for i in 0 ..< n {
-				if ans[i].outcome == .Found {
-					total += ans[i].hi - ans[i].lo
-				}
+				total += recs[i].hi - recs[i].lo
 			}
 			if n < len(recs) {
 				break
 			}
 		}
 		if r.err != nil {
-			probe_fail("xml probe: records_find error: %v", r.err)
+			probe_fail("xml probe: records_next error: %v", r.err)
 		}
 	case .Scan:
 		docs: [RECORD_BATCH]tape.Document
@@ -888,31 +847,30 @@ parity_records :: proc(c: ^Records_Case) -> string {
 run_records_group :: proc(fixtures: string, runner: ^tape.Runner) {
 	if !bench.selected(
 		"records_validate_logs", "records_validate_logs_par",
-		"records_find_logs", "records_scan_logs",
+		"records_next_logs", "records_scan_logs",
 		"records_validate_osm",
 	) {
 		return
 	}
-	if bench.selected("records_validate_logs", "records_validate_logs_par", "records_find_logs", "records_scan_logs") {
+	if bench.selected("records_validate_logs", "records_validate_logs_par", "records_next_logs", "records_scan_logs") {
 		src := read_fixture(fixtures, "logs.xml")
 		defer delete(src)
-		find_p := [1]tape.Step{tape.Name("id")}
 		c_val := Records_Case{src = src, mode = .Validate}
 		bench.run_with("records_validate_logs", len(src), &c_val, bench_records, parity_records)
 		c_val_par := Records_Case{src = src, opts = {runner = runner}, mode = .Validate}
 		bench.run_with("records_validate_logs_par", len(src), &c_val_par, bench_records, parity_records)
 
-		c_find := Records_Case{src = src, find_p = find_p[:], mode = .Find}
-		bench.run_with("records_find_logs", len(src), &c_find, bench_records, parity_records)
+		c_next := Records_Case{src = src, mode = .Next}
+		bench.run_with("records_next_logs", len(src), &c_next, bench_records, parity_records)
 
 		if bench.selected("records_scan_logs") {
 			p1 := [1]tape.Step{tape.Name("id")}
 			p2 := [1]tape.Step{tape.Name("status")}
-			dem, derr := xml.demand_of([][]tape.Step{p1[:], p2[:]}, allocator = context.allocator)
+			dem, derr := tape.demand_of([][]tape.Step{p1[:], p2[:]}, allocator = context.allocator)
 			if derr != nil {
 				probe_fail("xml probe: records demand_of failed: %v", derr)
 			}
-			defer xml.destroy(&dem)
+			defer tape.destroy(&dem)
 			c_scan := Records_Case{src = src, demand = dem, mode = .Scan}
 			bench.run_with("records_scan_logs", len(src), &c_scan, bench_records, parity_records)
 		}

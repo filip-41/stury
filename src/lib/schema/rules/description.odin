@@ -146,6 +146,7 @@ node_attributes :: #force_inline proc "contextless" (n: ^Node) -> (i32, bool) {
 // Tracks how `$ref` / `$dynamicRef` / `$recursiveRef` were spelled on a node.
 // `.Dynamic_Static` means `Node.dynamic_ref` carries a statically-resolved second reference
 // alongside `Node.ref`, rather than a dynamically-scoped anchor lookup.
+@(private)
 Ref_Spelling :: enum u8 { Ref_Dynamic, Ref_Recursive, Dynamic_Recursive, Dynamic_Static }
 Ref_Spellings :: bit_set[Ref_Spelling; u8]
 
@@ -226,15 +227,15 @@ Sql_Table_Ext :: struct {
 	// its non-primary UNIQUE column groups, and its foreign keys. These ride
 	// along so schema comparison can report key changes a single row's
 	// validity cannot show; strings live in `Description.texts`. The primary
-	// key is not repeated in `unique_columns` here (nor in
-	// `ddl.Table_Meta.unique_columns`, which clones these groups). An empty
-	// `ref_columns` on a foreign key means the referenced table's primary
-	// key could not be resolved from the declaring file (a same-file
-	// table's key is filled in at compile time); such a key is skipped by
-	// foreign-key checking.
-	primary_key:    []string,
-	unique_columns: [][]string,
-	foreign_keys:   []Sql_Foreign_Key,
+	// key is not repeated in `unique_columns`. An empty `ref_columns` on a
+	// foreign key means the referenced table's primary key could not be
+	// resolved from the declaring file (a same-file table's key is filled in
+	// at compile time); such a key is skipped by foreign-key checking.
+	primary_key:       []string,
+	unique_columns:    [][]string,
+	foreign_keys:      []Sql_Foreign_Key,
+	uncompiled_checks: int,
+	table_count:       int,
 }
 
 Xml_Ns_Rule :: enum u8 {
@@ -308,6 +309,8 @@ Xml_Type_Decl :: struct {
 
 Xml_Schema_Ext :: struct {
 	target_namespace: string,
+	root_element:     string,
+	root_candidates:  int,
 	content_models:   []Xml_Content_Model,
 	attr_wildcards:   []Xml_Attr_Wildcard,
 	global_elements:  []Xml_Global_Decl,
@@ -315,7 +318,7 @@ Xml_Schema_Ext :: struct {
 	types:            []Xml_Type_Decl,
 }
 
-@(require_results)
+@(private, require_results)
 xml_wildcard_equal :: proc "contextless" (a, b: Xml_Wildcard) -> bool {
 	if a.ns_rule != b.ns_rule || a.process != b.process || len(a.ns_list) != len(b.ns_list) {
 		return false
@@ -439,7 +442,7 @@ description_init :: proc(allocator := context.allocator) -> (d: Description) {
 }
 
 // Clones `s` using `d.allocator` and appends it to `d.texts` so `description_destroy` frees it.
-@(require_results)
+@(private, require_results)
 keep_text :: proc(d: ^Description, s: string) -> (out: string, err: runtime.Allocator_Error) {
 	if len(s) == 0 {
 		return "", nil

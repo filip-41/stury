@@ -25,7 +25,7 @@ SPELLING_TOKENIZED :: u16(1 << 15)
 // The reads of `spec`, for a caller that picks the format at run time, to use with the handle `as` returns. Nil for a
 // `spec` out of range.
 reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
-	return tape.format_reads(Spec, ID, validate, build, find, scan, Records, records_open, records_validate, records_find, records_scan) if spec <= max(Spec) else nil
+	return tape.format_reads(Spec, ID, validate, build, scan, Records, records_open, records_validate, records_next, records_scan) if spec <= max(Spec) else nil
 }
 
 // A token's span is its whole authored span: an element's text spans its content, and a `#text` key spans no byte.

@@ -71,7 +71,7 @@ xml_can_direct :: proc(T: typeid, opts: Write_Options, plan: ^Plan) -> bool {
 		if skip {
 			continue
 		}
-		if root_field >= 0 || omit || name == TEXT_KEY || !is_name(name) {
+		if root_field >= 0 || omit || name == tape.TEXT_KEY || !is_name(name) {
 			return false
 		}
 		root_field = i
@@ -139,7 +139,7 @@ xml_type_direct_ok :: proc(ti: ^runtime.Type_Info, in_list: bool, depth: int) ->
 			if skip {
 				continue
 			}
-			if name == TEXT_KEY || !is_name(name) {
+			if name == tape.TEXT_KEY || !is_name(name) {
 				return false
 			}
 			if !omit {
@@ -293,7 +293,7 @@ marshal_direct_mode :: #force_no_inline proc(
 	put_member_key :: #force_inline proc(fx: ^Fast_Xml, pv: struct{}, buf, p, limit: [^]u8, aux: ^u32, depth: int, name: string, member_id: u32) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
 		_ = pv
 		_ = member_id
-		if len(name) == 0 || name == TEXT_KEY || !is_name(name) {
+		if len(name) == 0 || name == tape.TEXT_KEY || !is_name(name) {
 			return buf, p, limit, false
 		}
 		buf, p, limit := buf, p, limit

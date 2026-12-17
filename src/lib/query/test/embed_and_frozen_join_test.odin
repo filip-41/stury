@@ -52,7 +52,7 @@ embed_registry_tags_brief_and_depth_cap :: proc(t: ^testing.T) {
 		stub_reg: query.Embed_Registry
 		stub_reg.providers[.Sql] = {
 			compile = proc(_: query.Embed_Compile_Request) -> (query.Embed_Compile_Result, query.Compile_Error) { return {}, {} },
-			run     = proc(_: query.Embed_Run_Request, _: query.Embed_Emit_Proc, _: rawptr) -> query.Run_End { return .Done },
+			run     = proc(_: query.Embed_Run_Request, _: query.Emit_Proc, _: rawptr) -> query.Run_End { return .Done },
 		}
 		ep1, e1 := query.compile_embed(&stub_reg, .Sql, {src = "  SELECT\n\ta, b\nFROM _  ", allocator = context.allocator})
 		testing.expect_value(t, e1.kind, query.Compile_Error_Kind.None)
@@ -231,24 +231,6 @@ frozen_hash_index_concurrent_probing_and_anti_join :: proc(t: ^testing.T) {
 		thread.destroy(th)
 	}
 	testing.expect_value(t, sync.atomic_load(&failed), u32(0))
-
-	// Verify Join_Kind.Anti in `hash_join_fields`.
-	{
-		ldoc, _ := json.build(transmute([]u8)string(`[{"uid":10},{"uid":99},{"uid":20}]`), .Json)
-		lval, _ := query.document_value(&bh, ldoc, true)
-		defer query.release(&bh, lval)
-
-		anti, ast := query.hash_join_fields(&bh, lval, root, "uid", "id", kind = .Anti)
-		testing.expect_value(t, ast, query.Status.Ok)
-		defer query.release(&bh, anti)
-		testing.expect_value(t, query.length_of(&bh, anti), 1)
-		e0, _ := query.element(&bh, anti, 0)
-		defer query.release(&bh, e0)
-		u0, _ := query.member(&bh, e0, "uid")
-		defer query.release(&bh, u0)
-		uv, ok := query.as_i64(u0)
-		testing.expect(t, ok && uv == 99)
-	}
 }
 
 @(test)
@@ -420,7 +402,7 @@ embed_brief_preserves_valid_utf8_at_truncation_boundary :: proc(t: ^testing.T) {
 	stub_reg: query.Embed_Registry
 	stub_reg.providers[.Sql] = {
 		compile = proc(_: query.Embed_Compile_Request) -> (query.Embed_Compile_Result, query.Compile_Error) { return {}, {} },
-		run     = proc(_: query.Embed_Run_Request, _: query.Embed_Emit_Proc, _: rawptr) -> query.Run_End { return .Done },
+		run     = proc(_: query.Embed_Run_Request, _: query.Emit_Proc, _: rawptr) -> query.Run_End { return .Done },
 	}
 	for s in cases {
 		ep, err := query.compile_embed(&stub_reg, .Sql, {src = s, allocator = context.allocator})

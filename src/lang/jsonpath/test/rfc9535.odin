@@ -58,6 +58,14 @@ collected_init :: proc(h: ^query.Heap, stop_at := 0) -> Collected {
 }
 
 @(private)
+eval_jp :: proc(prog: ^jsonpath.Program, h: ^query.Heap, root: query.Value, emit: jsonpath.Emit_Proc, data: rawptr, opts := jsonpath.Eval_Options{}) -> query.Run_End {
+	run: jsonpath.Run
+	jsonpath.run_init(&run, prog, h, opts)
+	defer jsonpath.run_destroy(&run)
+	return jsonpath.run_value(&run, root, emit, data)
+}
+
+@(private)
 eval_doc :: proc(
 	t: ^testing.T,
 	prog: ^jsonpath.Program,
@@ -80,7 +88,7 @@ eval_doc :: proc(
 	defer query.release(&h, root)
 
 	col = collected_init(&h, stop_at)
-	end = jsonpath.eval(prog, &h, root, collect_cb, &col, opts)
+	end = eval_jp(prog, &h, root, collect_cb, &col, opts)
 	col.h = nil
 	return col, end, h.tainted
 }
@@ -555,7 +563,7 @@ budgets_and_early_stop :: proc(t: ^testing.T) {
 
 		mid_flag: u32 = 0
 		mc := Mid_Cancel{h = &h, flag = &mid_flag}
-		end4 := jsonpath.eval(prog, &h, root, emit_cb, &mc, {cancel = &mid_flag})
+		end4 := eval_jp(prog, &h, root, emit_cb, &mc, {cancel = &mid_flag})
 		testing.expect_value(t, end4, query.Run_End.Exceeded)
 		testing.expect(t, mc.count >= 2 && mc.count < 600)
 	}
@@ -622,7 +630,7 @@ jsonpath_big_nan_oom_and_iregexp_depth :: proc(t: ^testing.T) {
 			defer jsonpath.destroy_program(prog)
 			col := collected_init(h)
 			defer destroy_collected(&col)
-			end := jsonpath.eval(prog, h, root, collect_cb, &col)
+			end := eval_jp(prog, h, root, collect_cb, &col)
 			expect_collected(t, qsrc, &col, end, want, nil, false, loc)
 		}
 
@@ -702,7 +710,7 @@ jsonpath_big_nan_oom_and_iregexp_depth :: proc(t: ^testing.T) {
 			}
 			col := collected_init(&h)
 			defer destroy_collected(&col)
-			end := jsonpath.eval(prog, &h, root, collect_cb, &col, {want_paths = true})
+			end := eval_jp(prog, &h, root, collect_cb, &col, {want_paths = true})
 			query.release(&h, root)
 			query.heap_destroy(&h)
 			if end == .Exceeded {

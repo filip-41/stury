@@ -235,7 +235,7 @@ walk_tree :: proc(src: []u8, v11: bool, $LAX: bool, opts: Options, h: ^$H, regs:
 
 // Whether a whole-text walk reads the entire text before emitting tokens:
 // - Any non-skipping hook (`Builder`, `No_Hooks`, `Checker`)
-// - Under `!LAX`: `typed.Text_Reader` (`unmarshal`), non-`stop_early` `Finder`, and non-`stop_early` `Scanner`
+// - Under `!LAX`: `typed.Text_Reader` (`unmarshal`) and non-`stop_early` `Scanner`
 //   (parsing the whole buffer before walking while preserving early stop).
 @(private = "file")
 reads_whole_text :: #force_inline proc "contextless" (h: ^$H, $LAX: bool, $C: hook.Capabilities) -> bool {
@@ -245,8 +245,6 @@ reads_whole_text :: #force_inline proc "contextless" (h: ^$H, $LAX: bool, $C: ho
 		return true
 	} else when !LAX && H == build.Scanner {
 		return h.facts || .Stop not_in h.flags
-	} else when !LAX && H == build.Finder {
-		return !h.stop
 	} else when H == build.Scanner {
 		return h.facts
 	} else {

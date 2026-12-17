@@ -131,19 +131,6 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	when .Walk in C {
 		h.walk = nil
 	}
-	when H == build.Finder {
-		if t := w.dtd; t != nil && len(s.subset) > 0 {
-			if a := h.answer; a.outcome != .Not_Loaded && !h.pending && a.hi > a.lo && s.answer != {a.lo, a.hi} && a.lo >= t.subset_lo && a.hi <= t.subset_hi {
-				buf, berr := make([]u8, a.hi - a.lo, lists)
-				if berr != nil {
-					return 0, berr, false
-				}
-				copy(buf, s.subset[a.lo - t.subset_lo:a.hi - t.subset_lo])
-				delete(p.text, lists)
-				p.text, s.answer = buf, {a.lo, a.hi}
-			}
-		}
-	}
 	s.regs = regs^
 	if u8(r) == hook.WALK_MORE {
 		if herr := piece_hold(p, s, w, to); herr != nil {
@@ -306,14 +293,6 @@ build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocat
 		return piece_read(src, S, opts, h, regs, a, ctx, build.builder_hook_facts)
 	}
 	return build.read_build_pieces(src, &FORMATS[S], &RULES, opts, caller, Piece, walk, build_finish)
-}
-
-@(private)
-find_pieces :: proc(src: []u8, path: []tape.Step, $S: Spec, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	walk :: proc(src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return piece_read(src, S, opts, h, regs, a, ctx, build.finder_key_skip_hook)
-	}
-	return build.read_find_pieces(src, path, &FORMATS[S], read, opts, caller, respell, Piece, walk)
 }
 
 @(private)

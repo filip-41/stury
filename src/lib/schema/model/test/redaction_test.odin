@@ -1,11 +1,10 @@
-// Secret redaction in dumps, errors and problem documents.
+// Secret redaction in dumps and error diagnostics.
 package model_test
 
 import "base:runtime"
 import "core:mem"
 import "core:strings"
 import "core:testing"
-import "stury:lib/ops/write"
 import "stury:lib/schema/model"
 import "stury:lib/schema/rules"
 import "stury:testkit/mock"
@@ -26,7 +25,7 @@ a_secret_with_a_space_names_a_member :: proc(t: ^testing.T) {
 }
 
 @(test)
-problem_document_and_token_serialization :: proc(t: ^testing.T) {
+sink_error_codes_and_entry_messages :: proc(t: ^testing.T) {
 	util.deadline(t)
 	Simple :: struct {
 		name:  string `model:"len>=2"`,
@@ -51,27 +50,12 @@ problem_document_and_token_serialization :: proc(t: ^testing.T) {
 			continue
 		}
 
-		p, perr := model.problem(sink.entries[:], "Invalid body", 422)
-		defer model.problem_destroy(p)
-		testing.expect_value(t, perr, runtime.Allocator_Error.None)
-		testing.expect_value(t, len(p.errors), 3)
-		testing.expect_value(t, p.errors[0].pointer, "/name")
-		testing.expect_value(t, p.errors[0].code, "too_short")
-		testing.expect_value(t, p.errors[1].pointer, "/level")
-		testing.expect_value(t, p.errors[1].code, "wrong_kind")
-		testing.expect_value(t, p.errors[2].pointer, "/nick")
-		testing.expect_value(t, p.errors[2].code, "missing_field")
-
-		// `write_problem_tokens` writes a token tape that reads back as a document.
-		tt: write.Token_Tape
-		testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), runtime.Allocator_Error.None)
-		defer write.token_tape_drop(&tt)
-		testing.expect_value(t, model.write_problem_tokens(&tt, sink.entries[:], p.title, p.status), nil)
-		doc, derr := write.token_tape_document(&tt)
-		testing.expect_value(t, derr, runtime.Allocator_Error.None)
-		text := mock.text_of(&doc)
-		defer delete(text)
-		testing.expect(t, strings.contains(text, `"title":"Invalid body"`) && strings.contains(text, `"status":422`) && strings.contains(text, `"code":"too_short"`))
+		testing.expect_value(t, sink.entries[0].pointer, "/name")
+		testing.expect_value(t, model.error_code(sink.entries[0].kind), "too_short")
+		testing.expect_value(t, sink.entries[1].pointer, "/level")
+		testing.expect_value(t, model.error_code(sink.entries[1].kind), "wrong_kind")
+		testing.expect_value(t, sink.entries[2].pointer, "/nick")
+		testing.expect_value(t, model.error_code(sink.entries[2].kind), "missing_field")
 	}
 }
 
@@ -148,7 +132,7 @@ redaction_secret_tags_dump_and_custom_mask :: proc(t: ^testing.T) {
 		paired_tok: string `json:"tok" stury:"secret"`,
 	}
 
-	m, cerr := model.compile(nil, Creds, "json")
+	m, cerr := model.compile(nil, Creds, {tag = "json"})
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
@@ -279,27 +263,16 @@ redaction_errors_and_problem_never_leak_secrets :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, found_pw)
 
-		p, perr := model.problem(sink.entries[:], "Bad Login", 422, opts = {redact_mask = "[HIDDEN]", redact_paths = {"/note"}})
-		defer model.problem_destroy(p)
-		testing.expect_value(t, perr, runtime.Allocator_Error.None)
-		for pe in p.errors {
-			testing.expect(t, !strings.contains(pe.message, "secret12345"))
-			if pe.pointer == "/password" || pe.pointer == "/note" {
-				testing.expect(t, strings.contains(pe.message, "[HIDDEN]"))
-			} else if pe.pointer == "/username" {
-				testing.expect(t, strings.contains(pe.message, "at least 3"))
+		for e in sink.entries {
+			msg, merr := model.entry_message(e, context.temp_allocator, {redact_mask = "[HIDDEN]", redact_paths = {"/note"}})
+			testing.expect_value(t, merr, runtime.Allocator_Error.None)
+			testing.expect(t, !strings.contains(msg, "secret12345"))
+			if e.pointer == "/password" || e.pointer == "/note" {
+				testing.expect(t, strings.contains(msg, "[HIDDEN]"))
+			} else if e.pointer == "/username" {
+				testing.expect(t, strings.contains(msg, "at least 3"))
 			}
 		}
-
-		tt: write.Token_Tape
-		testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), runtime.Allocator_Error.None)
-		defer write.token_tape_drop(&tt)
-		testing.expect_value(t, model.write_problem_tokens(&tt, sink.entries[:], p.title, p.status, opts = {redact_mask = "[HIDDEN]", redact_paths = {"/note"}}), nil)
-		doc, derr := write.token_tape_document(&tt)
-		testing.expect_value(t, derr, runtime.Allocator_Error.None)
-		text := mock.text_of(&doc, context.temp_allocator)
-		testing.expect(t, !strings.contains(text, "secret12345"))
-		testing.expect(t, strings.contains(text, "[HIDDEN]"))
 	}
 
 	{
@@ -362,10 +335,9 @@ secret_with_judged_unique_one_match_schema_and_stury_flags :: proc(t: ^testing.T
 		expect_kind(t, err, .Not_Unique)
 		testing.expect(t, len(sink.entries) >= 1 && sink.entries[0].kind == .Not_Unique && sink.entries[0].secret)
 
-		p, perr := model.problem(sink.entries[:], "Invalid", 422)
-		defer model.problem_destroy(p)
-		testing.expect_value(t, perr, runtime.Allocator_Error.None)
-		testing.expect(t, strings.contains(p.errors[0].message, "[REDACTED]"))
+		msg, merr := model.entry_message(sink.entries[0], context.temp_allocator)
+		testing.expect_value(t, merr, runtime.Allocator_Error.None)
+		testing.expect(t, strings.contains(msg, "[REDACTED]"))
 	}
 	{
 		bad_v := Vault{codes = {"dup", "dup"}}

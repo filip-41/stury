@@ -52,7 +52,15 @@ eval_doc_sql_str :: proc(t: ^testing.T, doc: tape.Document, prog: ^sql.Program, 
 		strings.write_byte(&c.sb, '\n')
 		return true
 	}
-	end := sql.eval(prog, &h, root, on_row, &cx)
+	run: sql.Run
+	end := sql.run_init(&run, prog, &h)
+	defer sql.run_destroy(&run)
+	if end == .Done {
+		end = sql.run_doc(&run, root, false, on_row, &cx)
+	}
+	if end == .Done {
+		end = sql.run_finish(&run, on_row, &cx)
+	}
 	testing.expect_value(t, end, query.Run_End.Done, loc = loc)
 	return strings.to_string(cx.sb)
 }

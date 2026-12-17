@@ -10,9 +10,11 @@ import "core:os"
 import bench "bench:harness"
 import "stury:formats/html"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
+import "stury:lib/ops/css"
 import "stury:lib/ops/edit"
 
-// Root HTML5 benchmark probe covering validate, DOM build/read, find/scan, query and CSS selectors,
+// Root HTML5 benchmark probe covering validate, DOM build/read, scan, query and CSS selectors,
 // document write (including read-back verification), byte-preserving edit/splice, typed unmarshal,
 // and `.Members` record streams across small, Wikipedia-style, news-portal, table-heavy, and SVG+MathML pages.
 
@@ -179,7 +181,7 @@ bench_build :: proc(c: ^Build_Case) -> u64 {
 	if err != nil {
 		probe_fail("html probe: build failed: %v", err)
 	}
-	defer html.destroy(&doc)
+	defer tape.destroy(&doc)
 	return u64(len(doc.nodes)) * 31 + u64(len(doc.facts)) * 17 + doc.root_close + 1
 }
 
@@ -188,7 +190,7 @@ parity_build :: proc(c: ^Build_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer html.destroy(&doc)
+	defer tape.destroy(&doc)
 	return fmt.tprintf("nodes=%d facts=%d root_close=%d", len(doc.nodes), len(doc.facts), doc.root_close)
 }
 
@@ -198,7 +200,7 @@ Read_Table_Case :: struct {
 }
 
 bench_read_table :: proc(c: ^Read_Table_Case) -> u64 {
-	rd := html.Reader{doc = &c.doc}
+	rd := tape.Reader{doc = &c.doc}
 	buf: [256]u8
 	rows: u64
 	text_bytes: u64
@@ -220,7 +222,7 @@ bench_read_table :: proc(c: ^Read_Table_Case) -> u64 {
 		if c.doc.nodes[rv].kind == .Object {
 			for ck, cend := rv + 1, tape.node_after(&c.doc, rv); ck < cend; {
 				cv := tape.node_after(&c.doc, ck)
-				if s, ok := html.node_text(&c.doc, cv, buf[:]); ok {
+				if s, ok := tape.node_text(&c.doc, cv, buf[:]); ok {
 					text_bytes += u64(len(s))
 				}
 				ck = tape.node_after(&c.doc, cv)
@@ -266,13 +268,13 @@ run_build_group :: proc() {
 			if err != nil {
 				probe_fail("html probe: build table for read failed: %v", err)
 			}
-			defer html.destroy(&doc)
-			rd := html.Reader{doc = &doc}
-			h, _ := html.member(rd, html.ROOT, "html")
-			b, _ := html.member(rd, h, "body")
-			m, _ := html.member(rd, b, "main")
-			tbl, _ := html.member(rd, m, "table")
-			tb, tp := html.member(rd, tbl, "tbody")
+			defer tape.destroy(&doc)
+			rd := tape.Reader{doc = &doc}
+			h, _ := tape.member(rd, tape.ROOT, "html")
+			b, _ := tape.member(rd, h, "body")
+			m, _ := tape.member(rd, b, "main")
+			tbl, _ := tape.member(rd, m, "table")
+			tb, tp := tape.member(rd, tbl, "tbody")
 			if tp != .Found {
 				probe_fail("html probe: table missing tbody")
 			}
@@ -288,33 +290,8 @@ run_build_group :: proc() {
 }
 
 // ---------------------------------------------------------------------------
-// Group 3: Find & Scan
+// Group 3: Scan
 // ---------------------------------------------------------------------------
-
-Find_Case :: struct {
-	src:      []u8,
-	path:     []tape.Step,
-	read:     tape.Read_Options,
-	opts:     html.Options,
-	expected: tape.Presence,
-}
-
-bench_find :: proc(c: ^Find_Case) -> u64 {
-	ans, err := html.find(c.src, c.path, .Html, c.read, c.opts, context.allocator)
-	if err != nil || ans.outcome != c.expected {
-		probe_fail("html probe: find failed: err=%v outcome=%v want=%v", err, ans.outcome, c.expected)
-	}
-	return ans.lo * 31 + ans.hi * 17 + u64(ans.outcome) * 7 + u64(ans.kind) + 1
-}
-
-parity_find :: proc(c: ^Find_Case) -> string {
-	ans, err := html.find(c.src, c.path, .Html, c.read, c.opts, context.allocator)
-	if err != nil {
-		return fmt.tprintf("err=%v", err)
-	}
-	val := string(c.src[ans.lo:ans.hi]) if ans.outcome == .Found else ""
-	return fmt.tprintf("outcome=%v kind=%v val=%s", ans.outcome, ans.kind, val)
-}
 
 Scan_Case :: struct {
 	src:    []u8,
@@ -326,12 +303,12 @@ bench_scan :: proc(c: ^Scan_Case) -> u64 {
 	if err != nil {
 		probe_fail("html probe: scan failed: %v", err)
 	}
-	defer html.destroy(&doc)
-	rd := html.Reader{doc = &doc}
+	defer tape.destroy(&doc)
+	rd := tape.Reader{doc = &doc}
 	ans_total: u64
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			node, p, ok := html.answer(rd, pi, k)
+			node, p, ok := tape.answer(rd, pi, k)
 			if !ok {
 				break
 			}
@@ -351,12 +328,12 @@ parity_scan :: proc(c: ^Scan_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer html.destroy(&doc)
-	rd := html.Reader{doc = &doc}
+	defer tape.destroy(&doc)
+	rd := tape.Reader{doc = &doc}
 	found := 0
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			_, p, ok := html.answer(rd, pi, k)
+			_, p, ok := tape.answer(rd, pi, k)
 			if !ok {
 				break
 			}
@@ -369,42 +346,29 @@ parity_scan :: proc(c: ^Scan_Case) -> string {
 }
 
 run_find_scan_group :: proc() {
-	if !bench.selected("find_wiki_title", "find_news_last_card", "scan_news_headlines", "scan_table_cells") {
+	if !bench.selected("scan_news_headlines", "scan_table_cells") {
 		return
 	}
-	if bench.selected("find_wiki_title") {
-		src := make_wiki_page(); defer delete(src)
-		path := [3]tape.Step{tape.Name("html"), tape.Name("head"), tape.Name("title")}
-		c := Find_Case{src = src, path = path[:], read = {stop_early = true}, opts = {dups = .First}, expected = .Found}
-		bench.run_with("find_wiki_title", len(src), &c, bench_find, parity_find)
-	}
-	if bench.selected("find_news_last_card", "scan_news_headlines") {
+	if bench.selected("scan_news_headlines") {
 		src := make_news_page(); defer delete(src)
-		if bench.selected("find_news_last_card") {
-			path := [5]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("main"), tape.Name("article"), tape.Name("h2")}
-			c := Find_Case{src = src, path = path[:], opts = {dups = .Last}, expected = .Found}
-			bench.run_with("find_news_last_card", len(src), &c, bench_find, parity_find)
+		p1 := [6]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("main"), tape.Name("article"), tape.Name("h2"), tape.Name("a")}
+		p2 := [5]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("main"), tape.Name("article"), tape.Name("p")}
+		dem, derr := tape.demand_of({p1[:], p2[:]}, allocator = context.allocator)
+		if derr != nil {
+			probe_fail("html probe: demand_of scan_news_headlines failed: %v", derr)
 		}
-		if bench.selected("scan_news_headlines") {
-			p1 := [6]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("main"), tape.Name("article"), tape.Name("h2"), tape.Name("a")}
-			p2 := [5]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("main"), tape.Name("article"), tape.Name("p")}
-			dem, derr := html.demand_of({p1[:], p2[:]}, allocator = context.allocator)
-			if derr != nil {
-				probe_fail("html probe: demand_of scan_news_headlines failed: %v", derr)
-			}
-			defer html.destroy(&dem)
-			c := Scan_Case{src = src, demand = dem}
-			bench.run_with("scan_news_headlines", len(src), &c, bench_scan, parity_scan)
-		}
+		defer tape.destroy(&dem)
+		c := Scan_Case{src = src, demand = dem}
+		bench.run_with("scan_news_headlines", len(src), &c, bench_scan, parity_scan)
 	}
 	if bench.selected("scan_table_cells") {
 		src := make_table_page(); defer delete(src)
 		p := [7]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("main"), tape.Name("table"), tape.Name("tbody"), tape.Name("tr"), tape.Name("td")}
-		dem, derr := html.demand_of({p[:]}, allocator = context.allocator)
+		dem, derr := tape.demand_of({p[:]}, allocator = context.allocator)
 		if derr != nil {
 			probe_fail("html probe: demand_of scan_table_cells failed: %v", derr)
 		}
-		defer html.destroy(&dem)
+		defer tape.destroy(&dem)
 		c := Scan_Case{src = src, demand = dem}
 		bench.run_with("scan_table_cells", len(src), &c, bench_scan, parity_scan)
 	}
@@ -420,15 +384,15 @@ Query_Case :: struct {
 }
 
 bench_query :: proc(c: ^Query_Case) -> u64 {
-	res, err := html.query(html.Reader{doc = &c.doc}, &c.demand, {}, context.allocator)
+	res, err := build.query(tape.Reader{doc = &c.doc}, &c.demand, {}, context.allocator)
 	if err != nil {
 		probe_fail("html probe: query failed: %v", err)
 	}
-	defer html.destroy(&res)
-	rd := html.Reader{doc = &res}
+	defer tape.destroy(&res)
+	rd := tape.Reader{doc = &res}
 	found: u64
 	for k := 0; ; k += 1 {
-		node, p, ok := html.answer(rd, 0, k)
+		node, p, ok := tape.answer(rd, 0, k)
 		if !ok {
 			break
 		}
@@ -445,15 +409,15 @@ parity_query :: proc(c: ^Query_Case) -> string {
 
 Css_Case :: struct {
 	doc: tape.Document,
-	sel: html.Selector,
+	sel: css.Selector,
 }
 
 bench_css :: proc(c: ^Css_Case) -> u64 {
-	found, err := html.select(&c.doc, &c.sel, html.ROOT, context.allocator)
+	found, err := css.select(&c.doc, tape.ROOT, &c.sel, {fold = true}, context.allocator)
 	if err != nil {
 		probe_fail("html probe: css select failed: %v", err)
 	}
-	defer html.destroy_found(&found)
+	defer css.destroy_found(&found)
 	acc: u64
 	for m in found.matches {
 		acc += u64(m.value) * 7 + u64(m.n)
@@ -462,11 +426,11 @@ bench_css :: proc(c: ^Css_Case) -> u64 {
 }
 
 parity_css :: proc(c: ^Css_Case) -> string {
-	found, err := html.select(&c.doc, &c.sel, html.ROOT, context.allocator)
+	found, err := css.select(&c.doc, tape.ROOT, &c.sel, {fold = true}, context.allocator)
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer html.destroy_found(&found)
+	defer css.destroy_found(&found)
 	return fmt.tprintf("matches=%d steps=%d", len(found.matches), len(found.steps))
 }
 
@@ -480,13 +444,13 @@ run_query_css_group :: proc() {
 		if err != nil {
 			probe_fail("html probe: build table for query failed: %v", err)
 		}
-		defer html.destroy(&doc)
+		defer tape.destroy(&doc)
 		p := [7]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("main"), tape.Name("table"), tape.Name("tbody"), tape.Name("tr"), tape.Name("td")}
-		dem, derr := html.demand_of({p[:]}, allocator = context.allocator)
+		dem, derr := tape.demand_of({p[:]}, allocator = context.allocator)
 		if derr != nil {
 			probe_fail("html probe: demand_of query_table_cells failed: %v", derr)
 		}
-		defer html.destroy(&dem)
+		defer tape.destroy(&dem)
 		c := Query_Case{doc = doc, demand = dem}
 		bench.run_with("query_table_cells", len(src), &c, bench_query, parity_query)
 	}
@@ -496,12 +460,12 @@ run_query_css_group :: proc() {
 		if err != nil {
 			probe_fail("html probe: build news for css failed: %v", err)
 		}
-		defer html.destroy(&doc)
-		sel, serr := html.compile(`main#feed > article.card[data-cat="systems"] h2.headline > a`)
+		defer tape.destroy(&doc)
+		sel, serr := css.compile(`main#feed > article.card[data-cat="systems"] h2.headline > a`)
 		if serr != nil {
 			probe_fail("html probe: css compile failed: %v", serr)
 		}
-		defer html.destroy_selector(&sel)
+		defer css.destroy(&sel)
 		c := Css_Case{doc = doc, sel = sel}
 		bench.run_with("css_news_cards", len(src), &c, bench_css, parity_css)
 	}
@@ -511,12 +475,12 @@ run_query_css_group :: proc() {
 		if err != nil {
 			probe_fail("html probe: build wiki for css failed: %v", err)
 		}
-		defer html.destroy(&doc)
-		sel, serr := html.compile(`section > ul > li.item a.wiki-link[href^="/w/"]`)
+		defer tape.destroy(&doc)
+		sel, serr := css.compile(`section > ul > li.item a.wiki-link[href^="/w/"]`)
 		if serr != nil {
 			probe_fail("html probe: css compile failed: %v", serr)
 		}
-		defer html.destroy_selector(&sel)
+		defer css.destroy(&sel)
 		c := Css_Case{doc = doc, sel = sel}
 		bench.run_with("css_wiki_links", len(src), &c, bench_css, parity_css)
 	}
@@ -526,12 +490,12 @@ run_query_css_group :: proc() {
 		if err != nil {
 			probe_fail("html probe: build foreign for css failed: %v", err)
 		}
-		defer html.destroy(&doc)
-		sel, serr := html.compile(`figure.diagram svg[viewBox] g > circle.dot`)
+		defer tape.destroy(&doc)
+		sel, serr := css.compile(`figure.diagram svg[viewBox] g > circle.dot`)
 		if serr != nil {
 			probe_fail("html probe: css compile failed: %v", serr)
 		}
-		defer html.destroy_selector(&sel)
+		defer css.destroy(&sel)
 		c := Css_Case{doc = doc, sel = sel}
 		bench.run_with("css_foreign_svg", len(src), &c, bench_css, parity_css)
 	}
@@ -618,7 +582,7 @@ run_write_group :: proc() {
 		if err != nil {
 			probe_fail("html probe: build wiki for write failed: %v", err)
 		}
-		defer html.destroy(&doc)
+		defer tape.destroy(&doc)
 		if bench.selected("write_wiki") {
 			c := Write_Case{doc = doc}
 			bench.run_with("write_wiki", len(src), &c, bench_write, parity_write)
@@ -638,7 +602,7 @@ run_write_group :: proc() {
 		if err != nil {
 			probe_fail("html probe: build table for write failed: %v", err)
 		}
-		defer html.destroy(&doc)
+		defer tape.destroy(&doc)
 		if bench.selected("write_table") {
 			c := Write_Case{doc = doc}
 			bench.run_with("write_table", len(src), &c, bench_write, parity_write)
@@ -658,7 +622,7 @@ run_write_group :: proc() {
 		if err != nil {
 			probe_fail("html probe: build foreign for write failed: %v", err)
 		}
-		defer html.destroy(&doc)
+		defer tape.destroy(&doc)
 		c := Write_Case{doc = doc}
 		bench.run_with("write_foreign", len(src), &c, bench_write, parity_write)
 	}
@@ -680,7 +644,7 @@ bench_edit :: proc(c: ^Edit_Case) -> u64 {
 		if err != nil {
 			probe_fail("html probe: commit_document failed: %v", err)
 		}
-		defer html.destroy(&spliced)
+		defer tape.destroy(&spliced)
 		defer edit.destroy_commit_result(&res)
 		return bytes_checksum(res.bytes) ~ (u64(len(spliced.nodes)) * 13)
 	}
@@ -698,7 +662,7 @@ parity_edit :: proc(c: ^Edit_Case) -> string {
 		if err != nil {
 			return fmt.tprintf("err=%v", err)
 		}
-		defer html.destroy(&spliced)
+		defer tape.destroy(&spliced)
 		defer edit.destroy_commit_result(&res)
 		return fmt.tprintf("bytes=%d nodes=%d chk=%016x", len(res.bytes), len(spliced.nodes), bytes_checksum(res.bytes))
 	}
@@ -720,7 +684,7 @@ run_edit_group :: proc() {
 		if err != nil {
 			probe_fail("html probe: build wiki for edit failed: %v", err)
 		}
-		defer html.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		ov: html.Overlay
 		if e := html.edit_init(&ov, &doc, context.allocator); e != nil {
@@ -745,18 +709,18 @@ run_edit_group :: proc() {
 		if err != nil {
 			probe_fail("html probe: build table for edit failed: %v", err)
 		}
-		defer html.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		ov: html.Overlay
 		if e := html.edit_init(&ov, &doc, context.allocator); e != nil {
 			probe_fail("html probe: edit_init table failed: %v", e)
 		}
 		defer html.edit_destroy(&ov)
-		rd := html.Reader{doc = &doc}
-		h, _ := html.member(rd, html.ROOT, "html")
-		b, _ := html.member(rd, h, "body")
-		m, _ := html.member(rd, b, "main")
-		tbl, _ := html.member(rd, m, "table")
+		rd := tape.Reader{doc = &doc}
+		h, _ := tape.member(rd, tape.ROOT, "html")
+		b, _ := tape.member(rd, h, "body")
+		m, _ := tape.member(rd, b, "main")
+		tbl, _ := tape.member(rd, m, "table")
 		th, herr := edit.handle_for_base(&ov, tbl)
 		if herr != nil {
 			probe_fail("html probe: handle_for_base table failed: %v", herr)
@@ -923,7 +887,7 @@ Records_Validate_Case :: struct {
 
 bench_records_validate :: proc(c: ^Records_Validate_Case) -> u64 {
 	r := html.records_open(c.src, .Members, .Html, {}, c.path)
-	defer html.destroy(&r)
+	defer tape.destroy(&r)
 	recs: [RECORD_BATCH]tape.Record
 	total: u64
 	for {
@@ -941,7 +905,7 @@ bench_records_validate :: proc(c: ^Records_Validate_Case) -> u64 {
 
 parity_records_validate :: proc(c: ^Records_Validate_Case) -> string {
 	r := html.records_open(c.src, .Members, .Html, {}, c.path)
-	defer html.destroy(&r)
+	defer tape.destroy(&r)
 	recs: [RECORD_BATCH]tape.Record
 	for {
 		_ = html.records_validate(&r, recs[:], context.allocator)
@@ -960,7 +924,7 @@ Records_Scan_Case :: struct {
 
 bench_records_scan :: proc(c: ^Records_Scan_Case) -> u64 {
 	r := html.records_open(c.src, .Members, .Html, {}, c.path)
-	defer html.destroy(&r)
+	defer tape.destroy(&r)
 	recs: [RECORD_BATCH]tape.Record
 	docs: [RECORD_BATCH]tape.Document
 	total_nodes: u64
@@ -968,7 +932,7 @@ bench_records_scan :: proc(c: ^Records_Scan_Case) -> u64 {
 		n := html.records_scan(&r, &c.demand, recs[:], docs[:], {}, context.allocator)
 		for i in 0 ..< n {
 			total_nodes += u64(len(docs[i].nodes))
-			html.destroy(&docs[i])
+			tape.destroy(&docs[i])
 		}
 		if r.at == .Done {
 			break
@@ -982,7 +946,7 @@ bench_records_scan :: proc(c: ^Records_Scan_Case) -> u64 {
 
 parity_records_scan :: proc(c: ^Records_Scan_Case) -> string {
 	r := html.records_open(c.src, .Members, .Html, {}, c.path)
-	defer html.destroy(&r)
+	defer tape.destroy(&r)
 	recs: [RECORD_BATCH]tape.Record
 	docs: [RECORD_BATCH]tape.Document
 	total_nodes := 0
@@ -990,7 +954,7 @@ parity_records_scan :: proc(c: ^Records_Scan_Case) -> string {
 		n := html.records_scan(&r, &c.demand, recs[:], docs[:], {}, context.allocator)
 		for i in 0 ..< n {
 			total_nodes += len(docs[i].nodes)
-			html.destroy(&docs[i])
+			tape.destroy(&docs[i])
 		}
 		if r.at == .Done {
 			break
@@ -1013,11 +977,11 @@ run_records_group :: proc() {
 		src := make_table_page(); defer delete(src)
 		path := [5]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("main"), tape.Name("table"), tape.Name("tbody")}
 		dp := [1]tape.Step{tape.Name("td")}
-		dem, derr := html.demand_of({dp[:]}, facts = true, allocator = context.allocator)
+		dem, derr := tape.demand_of({dp[:]}, facts = true, allocator = context.allocator)
 		if derr != nil {
 			probe_fail("html probe: demand_of records_scan_table failed: %v", derr)
 		}
-		defer html.destroy(&dem)
+		defer tape.destroy(&dem)
 		c := Records_Scan_Case{src = src, path = path[:], demand = dem}
 		bench.run_with("records_scan_table", len(src), &c, bench_records_scan, parity_records_scan)
 	}

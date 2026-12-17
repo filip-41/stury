@@ -3,6 +3,7 @@ package wasm_html_probe
 import "core:time"
 import "stury:formats/html"
 import "stury:lib/core/tape"
+import "stury:lib/ops/css"
 import "stury:lib/ops/edit"
 import wu "stury:testkit/wasmutil"
 
@@ -36,13 +37,6 @@ run_all :: proc() -> i32 {
 	wu.reset()
 
 	if rc := check_build(); rc != 0 { return rc }
-	wu.reset()
-
-	src_find := wu.bytes("<!DOCTYPE html><ul><li>one</li><li>two</li></ul>")
-	if rc := wu.check_find(html.find, {
-		{src = src_find, path = {tape.Name("html"), tape.Name("body"), tape.Name("ul"), tape.Name("li")}, spec = .Html, want_str = "one"},
-		{src = src_find, path = {tape.Name("html"), tape.Name("body"), tape.Name("absent")}, spec = .Html, want = .Missing},
-	}, 35); rc != 0 { return rc }
 	wu.reset()
 
 	if rc := wu.check_scan(html.scan, wu.bytes("<div><p>skip</p><span>kept</span></div>"), .Fragment, {tape.Name("div"), tape.Name("span")}, 40, want_text = "kept"); rc != 0 { return rc }
@@ -94,12 +88,12 @@ check_css_and_typed :: proc() -> i32 {
 	doc, err := html.build(wu.bytes(`<section><p class="note">first</p><p class="note">second</p></section>`), .Fragment)
 	if err != nil { return 45 }
 	defer tape.destroy(&doc)
-	sel, serr := html.compile("SECTION > P.note")
+	sel, serr := css.compile("SECTION > P.note")
 	if serr != nil { return 46 }
-	defer html.destroy_selector(&sel)
-	found, ferr := html.select(&doc, &sel)
+	defer css.destroy(&sel)
+	found, ferr := css.select(&doc, tape.ROOT, &sel, {fold = true})
 	if ferr != nil { return 47 }
-	defer html.destroy_found(&found)
+	defer css.destroy_found(&found)
 	if len(found.matches) != 2 { return 48 }
 
 	p: Page

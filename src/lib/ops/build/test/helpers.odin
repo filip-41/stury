@@ -92,19 +92,10 @@ MOCK_NAMES_AHEAD_FMT := tape.Format {
 	key_hash  = mock_key_hash,
 }
 
-mock_respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
-	_ = src
-	return u16(min(hi - lo, 15)) | 0x0100
-}
-
-// Extract raw source text of a node (or span answer).
+// Extract raw source text of a node.
 node_text_raw :: proc(doc: ^tape.Document, idx: tape.Node_Index) -> string {
 	n := doc.nodes[idx]
 	return string(doc.src[n.lo:][:n.n])
-}
-
-span_text_raw :: proc(src: []u8, a: tape.Span_Answer) -> string {
-	return string(src[a.lo:a.hi])
 }
 
 mock_is_ident :: proc "contextless" (c: u8) -> bool {
@@ -142,18 +133,8 @@ mock_walk_scan :: proc "contextless" (src: []u8, opts: tape.Options, h: ^build.S
 	return mock_run_whole(src, opts, h, regs, build.scanner_hook)
 }
 
-mock_walk_find :: proc "contextless" (src: []u8, opts: tape.Options, h: ^build.Finder, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-	_, _ = allocator, ctx
-	return mock_run_whole(src, opts, h, regs, build.finder_hook)
-}
-
 mock_scan_rewalk :: proc "contextless" (h: ^build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
 	return mw.rewalk(h.b.doc.src, lo, mw.BUILD_FACTS, h, regs, build.scanner_hook)
-}
-
-mock_find_rewalk :: proc "contextless" (h: ^build.Finder, lo: u64) -> hook.Walk_Result {
-	regs: hook.Regs
-	return mw.rewalk(h.src, lo, mw.BUILD_FACTS, h, &regs, build.finder_hook)
 }
 
 mock_build_doc :: proc(text: string, opts := tape.Options{}, facts := false, allocator := context.allocator) -> (tape.Document, tape.Error) {

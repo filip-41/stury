@@ -194,6 +194,7 @@ free_object_slots :: #force_inline proc(h: ^Heap, o: ^Object_Block) {
 	}
 }
 
+@(private)
 Entry :: struct {
 	key, value: Value,
 }

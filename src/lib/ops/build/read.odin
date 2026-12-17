@@ -94,6 +94,13 @@ builder_finish_dups :: proc(doc: ^tape.Document, opts: tape.Options, rules: ^tap
 	return builder_dups(doc, opts.dups, rules, opts.seed)
 }
 
+// No-op `finish` for formats that already reject duplicate keys during tree construction.
+@(require_results)
+builder_finish_noop :: proc(doc: ^tape.Document, opts: tape.Options, rules: ^tape.Rules) -> tape.Error {
+	_, _, _ = doc, opts, rules
+	return nil
+}
+
 // Builds the document of the nodes of `src`, a text of `format`, that the paths of `demand` reach. `rewalk` walks a
 // value again for the scanner.
 @(require_results)
@@ -120,28 +127,6 @@ read_scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, format: ^tape.F
 	doc, e := #force_inline scanner_end(h, regs, root_close, werr)
 	e = read_end(&doc, e, &m.main, tolerated, caller)
 	return doc, e
-}
-
-// The first value `path` reaches in `src`, a text of `format`, read with no document. `respell` gives the spelling of
-// a number the walk gave unspelled, and `rewalk` walks a value again for the finder.
-@(require_results)
-read_find :: #force_inline proc(src: []u8, path: []tape.Step, format: ^tape.Format, read: tape.Read_Options, opts: tape.Options, caller: runtime.Allocator, respell: proc "contextless" (src: []u8, lo, hi: u64) -> u16, rewalk: proc "contextless" (h: ^Finder, lo: u64) -> hook.Walk_Result, $walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^Finder, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool)) -> (tape.Span_Answer, tape.Error) {
-	steps, refused := find_path(format, opts, path)
-	if refused != nil {
-		return {}, refused
-	}
-	m: hook.Read_Budget
-	allocator := hook.read_budget(&m, opts, caller)
-	room: Find_Room = ---
-	f: Finder
-	if err := #force_inline finder_start(&f, src, format, steps, opts.dups, read, respell, rewalk, &room, allocator); err != nil {
-		return {}, hook.memory_budget_error(&m.main, err)
-	}
-	defer finder_end(&f)
-	regs: hook.Regs
-	_, werr, tolerated := walk(src, opts, &f, &regs, allocator, &f.ctx)
-	answer, err := finder_result(&f, werr, tolerated)
-	return answer, hook.memory_budget_error(&m.main, err)
 }
 
 // Finishes a build or scan with document `doc` and error `err`, and returns the error as `m` names it. On an error

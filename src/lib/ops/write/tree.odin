@@ -27,6 +27,7 @@ Step :: struct {
 FRAME_ROOM :: 64
 #assert(FRAME_ROOM > 0, "the stack doubles as it grows")
 
+@(private)
 Frame :: struct {
 	node:     tape.Node_Index,
 	end:      tape.Node_Index, // one past subtree

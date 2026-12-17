@@ -109,7 +109,7 @@ cli_schema_ref_id_and_anchor_registry_and_resolution_chains :: proc(t: ^testing.
 }
 
 // P1-5: `best_match` for `anyOf` / `oneOf` picks the closest branch on a discriminated object and
-// reports its near-miss field error cleanly across lines, basic, and problem reports.
+// reports its near-miss field error cleanly across lines and json reports.
 @(test)
 cli_best_match_anyof_oneof_diagnostics :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -149,22 +149,12 @@ cli_best_match_anyof_oneof_diagnostics :: proc(t: ^testing.T) {
 		testing.expectf(t, !strings.contains(r.stderr, "\"path\""), "should not dump unrelated branch 1 errors: %q", r.stderr)
 	}
 
-	// 2. `--report basic`: emits `/oneOf` with closest branch 0 and `/oneOf/0/properties/timeout/minimum` at `/timeout`.
+	// 2. `--report json`: includes closest branch 0 and `/oneOf/0/properties/timeout/minimum` at `/timeout`.
 	{
-		r := invoke_str({"check", "--schema", sch_p, "--report", "basic"}, near_miss); defer run_out_destroy(&r)
+		r := invoke_str({"check", "--schema", sch_p, "--report", "json"}, near_miss); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stdout, `"/oneOf"`), r.stdout)
 		testing.expect(t, strings.contains(r.stdout, "closest: branch 0"), r.stdout)
 		testing.expect(t, strings.contains(r.stdout, `"/oneOf/0/properties/timeout/minimum"`), r.stdout)
-		testing.expect(t, strings.contains(r.stdout, `"/timeout"`), r.stdout)
-		testing.expect(t, !strings.contains(r.stdout, `"/oneOf/1/`), r.stdout)
-	}
-
-	// 3. `--report problem`: includes the closest branch diagnostic and `/timeout` failure.
-	{
-		r := invoke_str({"check", "--schema", sch_p, "--report", "problem"}, near_miss); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stdout, "closest: branch 0"), r.stdout)
 		testing.expect(t, strings.contains(r.stdout, `"/timeout"`), r.stdout)
 		testing.expect(t, !strings.contains(r.stdout, `"/oneOf/1/`), r.stdout)
 	}

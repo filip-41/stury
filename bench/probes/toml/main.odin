@@ -11,7 +11,7 @@ import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 import "stury:formats/toml"
 
-// Root TOML benchmark probe covering validate, DOM build/read, find/scan, typed unmarshal/marshal,
+// Root TOML benchmark probe covering validate, DOM build/read, scan, typed unmarshal/marshal,
 // document write, byte-preserving edit/splice, records, and streaming schema check across
 // `logs.toml`, `natural/uv-lock-airflow.toml`, `natural/cargo-lock-zed.toml`, and `natural/pyproject-airflow.toml`.
 //
@@ -111,7 +111,7 @@ bench_build :: proc(c: ^Build_Case) -> u64 {
 	if err != nil {
 		probe_fail("toml probe: build failed: %v", err)
 	}
-	defer toml.destroy(&doc)
+	defer tape.destroy(&doc)
 	return u64(len(doc.nodes)) * 31 + u64(len(doc.facts)) * 17 + doc.root_close + 1
 }
 
@@ -120,7 +120,7 @@ parity_build :: proc(c: ^Build_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer toml.destroy(&doc)
+	defer tape.destroy(&doc)
 	return fmt.tprintf("nodes=%d facts=%d root_close=%d", len(doc.nodes), len(doc.facts), doc.root_close)
 }
 
@@ -131,8 +131,8 @@ Doc_Read_Case :: struct {
 }
 
 bench_read_logs :: proc(c: ^Doc_Read_Case) -> u64 {
-	rd := toml.Reader{doc = &c.doc}
-	arr_it, p, err := toml.children(rd, c.arr, context.allocator)
+	rd := tape.Reader{doc = &c.doc}
+	arr_it, p, err := tape.children(rd, c.arr, context.allocator)
 	if err != nil || p != .Found {
 		probe_fail("toml probe: read_logs children failed: p=%v err=%v", p, err)
 	}
@@ -143,26 +143,26 @@ bench_read_logs :: proc(c: ^Doc_Read_Case) -> u64 {
 	num_sum: u64
 	text_len: u64
 	for {
-		_, elem, ep := toml.next_child(rd, &arr_it)
+		_, elem, ep := tape.next_child(rd, &arr_it)
 		if ep != .Found {
 			break
 		}
 		entries += 1
-		obj_it, op, oerr := toml.children(rd, elem, context.allocator)
+		obj_it, op, oerr := tape.children(rd, elem, context.allocator)
 		if oerr != nil || op != .Found {
 			probe_fail("toml probe: read_logs obj children failed: p=%v err=%v", op, oerr)
 		}
 		for {
-			k, v, vp := toml.next_child(rd, &obj_it)
+			k, v, vp := tape.next_child(rd, &obj_it)
 			if vp != .Found {
 				break
 			}
-			if ks, kok := toml.node_text(&c.doc, k, buf[:]); kok {
+			if ks, kok := tape.node_text(&c.doc, k, buf[:]); kok {
 				text_len += u64(len(ks))
 			}
 			node := c.doc.nodes[v]
 			if node.kind == .Number {
-				if num, nok := toml.node_number(&c.doc, v); nok {
+				if num, nok := tape.node_number(&c.doc, v); nok {
 					if num.kind == .Int {
 						num_sum += num.bits
 					} else if num.kind == .Float {
@@ -170,7 +170,7 @@ bench_read_logs :: proc(c: ^Doc_Read_Case) -> u64 {
 					}
 				}
 			} else if node.kind == .String {
-				if vs, vok := toml.node_text(&c.doc, v, buf[:]); vok {
+				if vs, vok := tape.node_text(&c.doc, v, buf[:]); vok {
 					text_len += u64(len(vs))
 				}
 			}
@@ -185,8 +185,8 @@ parity_read_logs :: proc(c: ^Doc_Read_Case) -> string {
 }
 
 bench_key_logs :: proc(c: ^Doc_Read_Case) -> u64 {
-	rd := toml.Reader{doc = &c.doc}
-	arr_it, p, err := toml.children(rd, c.arr, context.allocator)
+	rd := tape.Reader{doc = &c.doc}
+	arr_it, p, err := tape.children(rd, c.arr, context.allocator)
 	if err != nil || p != .Found {
 		probe_fail("toml probe: key_logs children failed: p=%v err=%v", p, err)
 	}
@@ -198,28 +198,28 @@ bench_key_logs :: proc(c: ^Doc_Read_Case) -> u64 {
 	bytes_sum: u64
 	id_len: u64
 	for {
-		_, elem, ep := toml.next_child(rd, &arr_it)
+		_, elem, ep := tape.next_child(rd, &arr_it)
 		if ep != .Found {
 			break
 		}
 		entries += 1
-		if sn, sp := toml.member(rd, elem, "status"); sp == .Found {
-			if num, ok := toml.node_number(&c.doc, sn); ok {
+		if sn, sp := tape.member(rd, elem, "status"); sp == .Found {
+			if num, ok := tape.node_number(&c.doc, sn); ok {
 				status_sum += num.bits
 			}
 		}
-		if bn, bp := toml.member(rd, elem, "bytes"); bp == .Found {
-			if num, ok := toml.node_number(&c.doc, bn); ok {
+		if bn, bp := tape.member(rd, elem, "bytes"); bp == .Found {
+			if num, ok := tape.node_number(&c.doc, bn); ok {
 				bytes_sum += num.bits
 			}
 		}
-		if dn, dp := toml.member(rd, elem, "duration_ms"); dp == .Found {
-			if num, ok := toml.node_number(&c.doc, dn); ok {
+		if dn, dp := tape.member(rd, elem, "duration_ms"); dp == .Found {
+			if num, ok := tape.node_number(&c.doc, dn); ok {
 				bytes_sum += u64(i64(transmute(f64)num.bits))
 			}
 		}
-		if idn, idp := toml.member(rd, elem, "id"); idp == .Found {
-			if s, ok := toml.node_text(&c.doc, idn, buf[:]); ok {
+		if idn, idp := tape.member(rd, elem, "id"); idp == .Found {
+			if s, ok := tape.node_text(&c.doc, idn, buf[:]); ok {
 				id_len += u64(len(s))
 			}
 		}
@@ -259,8 +259,8 @@ run_build_group :: proc(fixtures: string) {
 			if err != nil {
 				probe_fail("toml probe: build logs for read/key failed: %v", err)
 			}
-			defer toml.destroy(&doc)
-			logs_arr, p := toml.member(toml.Reader{doc = &doc}, toml.ROOT, "logs")
+			defer tape.destroy(&doc)
+			logs_arr, p := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "logs")
 			if p != .Found {
 				probe_fail("toml probe: logs.toml missing root.logs")
 			}
@@ -275,33 +275,8 @@ run_build_group :: proc(fixtures: string) {
 }
 
 // ---------------------------------------------------------------------------
-// Group 3: Find & Scan
+// Group 3: Scan
 // ---------------------------------------------------------------------------
-
-Find_Case :: struct {
-	src:      []u8,
-	path:     []tape.Step,
-	read:     tape.Read_Options,
-	opts:     toml.Options,
-	expected: tape.Presence,
-}
-
-bench_find :: proc(c: ^Find_Case) -> u64 {
-	ans, err := toml.find(c.src, c.path, .Toml_1_0, c.read, c.opts, context.allocator)
-	if err != nil || ans.outcome != c.expected {
-		probe_fail("toml probe: find failed: err=%v outcome=%v want=%v", err, ans.outcome, c.expected)
-	}
-	return ans.lo * 31 + ans.hi * 17 + u64(ans.outcome) * 7 + u64(ans.kind) + 1
-}
-
-parity_find :: proc(c: ^Find_Case) -> string {
-	ans, err := toml.find(c.src, c.path, .Toml_1_0, c.read, c.opts, context.allocator)
-	if err != nil {
-		return fmt.tprintf("err=%v", err)
-	}
-	val := string(c.src[ans.lo:ans.hi]) if ans.outcome == .Found else ""
-	return fmt.tprintf("outcome=%v kind=%v val=%s", ans.outcome, ans.kind, val)
-}
 
 Scan_Case :: struct {
 	src:    []u8,
@@ -313,12 +288,12 @@ bench_scan :: proc(c: ^Scan_Case) -> u64 {
 	if err != nil {
 		probe_fail("toml probe: scan failed: %v", err)
 	}
-	defer toml.destroy(&doc)
-	rd := toml.Reader{doc = &doc}
+	defer tape.destroy(&doc)
+	rd := tape.Reader{doc = &doc}
 	ans_total: u64
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			node, p, ok := toml.answer(rd, pi, k)
+			node, p, ok := tape.answer(rd, pi, k)
 			if !ok {
 				break
 			}
@@ -338,12 +313,12 @@ parity_scan :: proc(c: ^Scan_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer toml.destroy(&doc)
-	rd := toml.Reader{doc = &doc}
+	defer tape.destroy(&doc)
+	rd := tape.Reader{doc = &doc}
 	found := 0
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			_, p, ok := toml.answer(rd, pi, k)
+			_, p, ok := tape.answer(rd, pi, k)
 			if !ok {
 				break
 			}
@@ -359,36 +334,24 @@ run_scan_one :: proc(name: string, src: []u8, paths: [][]tape.Step) {
 	if !bench.selected(name) {
 		return
 	}
-	dem, derr := toml.demand_of(paths, allocator = context.allocator)
+	dem, derr := tape.demand_of(paths, allocator = context.allocator)
 	if derr != nil {
 		probe_fail("toml probe: demand_of %s failed: %v", name, derr)
 	}
-	defer toml.destroy(&dem)
+	defer tape.destroy(&dem)
 	c := Scan_Case{src = src, demand = dem}
 	bench.run_with(name, len(src), &c, bench_scan, parity_scan)
 }
 
 run_find_scan_group :: proc(fixtures: string) {
 	if !bench.selected(
-		"find_logs_first_stop", "find_logs_last", "find_logs_absent",
-		"find_cargo_last", "find_pyproject_name",
 		"scan_logs_id", "scan_logs_five", "scan_uv_names", "scan_cargo_names",
 	) {
 		return
 	}
-	if bench.selected("find_logs_first_stop", "find_logs_last", "find_logs_absent", "scan_logs_id", "scan_logs_five") {
+	if bench.selected("scan_logs_id", "scan_logs_five") {
 		logs := read_fixture(fixtures, "logs.toml")
 		defer delete(logs)
-
-		p_first := [3]tape.Step{tape.Name("logs"), tape.Index(0), tape.Name("id")}
-		p_last := [3]tape.Step{tape.Name("logs"), tape.Index(-1), tape.Name("id")}
-		p_absent := [1]tape.Step{tape.Name("no_such_table")}
-		c_first := Find_Case{src = logs, path = p_first[:], read = {stop_early = true}, opts = {dups = .First}, expected = .Found}
-		c_last := Find_Case{src = logs, path = p_last[:], expected = .Found}
-		c_absent := Find_Case{src = logs, path = p_absent[:], expected = .Missing}
-		bench.run_with("find_logs_first_stop", len(logs), &c_first, bench_find, parity_find)
-		bench.run_with("find_logs_last", len(logs), &c_last, bench_find, parity_find)
-		bench.run_with("find_logs_absent", len(logs), &c_absent, bench_find, parity_find)
 
 		p_id := [3]tape.Step{tape.Name("logs"), tape.All{}, tape.Name("id")}
 		p_ts := [3]tape.Step{tape.Name("logs"), tape.All{}, tape.Name("ts")}
@@ -399,13 +362,9 @@ run_find_scan_group :: proc(fixtures: string) {
 		run_scan_one("scan_logs_id", logs, [][]tape.Step{p_id[:]})
 		run_scan_one("scan_logs_five", logs, [][]tape.Step{p_ts[:], p_level[:], p_service[:], p_status[:], p_bytes[:]})
 	}
-	if bench.selected("find_cargo_last", "scan_cargo_names") {
+	if bench.selected("scan_cargo_names") {
 		cargo := read_fixture(fixtures, "natural/cargo-lock-zed.toml")
 		defer delete(cargo)
-		p_last := [3]tape.Step{tape.Name("package"), tape.Index(-1), tape.Name("name")}
-		c_last := Find_Case{src = cargo, path = p_last[:], expected = .Found}
-		bench.run_with("find_cargo_last", len(cargo), &c_last, bench_find, parity_find)
-
 		p_names := [3]tape.Step{tape.Name("package"), tape.All{}, tape.Name("name")}
 		p_vers := [3]tape.Step{tape.Name("package"), tape.All{}, tape.Name("version")}
 		run_scan_one("scan_cargo_names", cargo, [][]tape.Step{p_names[:], p_vers[:]})
@@ -416,13 +375,6 @@ run_find_scan_group :: proc(fixtures: string) {
 		p_names := [3]tape.Step{tape.Name("package"), tape.All{}, tape.Name("name")}
 		p_vers := [3]tape.Step{tape.Name("package"), tape.All{}, tape.Name("version")}
 		run_scan_one("scan_uv_names", uv, [][]tape.Step{p_names[:], p_vers[:]})
-	}
-	if bench.selected("find_pyproject_name") {
-		py := read_fixture(fixtures, "natural/pyproject-airflow.toml")
-		defer delete(py)
-		p := [2]tape.Step{tape.Name("project"), tape.Name("name")}
-		c := Find_Case{src = py, path = p[:], expected = .Found}
-		bench.run_with("find_pyproject_name", len(py), &c, bench_find, parity_find)
 	}
 }
 
@@ -699,7 +651,7 @@ run_write_one :: proc(name, fixtures, rel: string, opts: toml.Write_Options) {
 	if berr != nil {
 		probe_fail("toml probe: build for %s failed: %v", name, berr)
 	}
-	defer toml.destroy(&doc)
+	defer tape.destroy(&doc)
 	c := Write_Case{doc = doc, opts = opts}
 	bench.run_with(name, len(src), &c, bench_write, parity_write)
 }
@@ -721,7 +673,7 @@ run_write_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("toml probe: build pyproject for write failed: %v", berr)
 		}
-		defer toml.destroy(&doc)
+		defer tape.destroy(&doc)
 		c1 := Write_Case{doc = doc}
 		bench.run_with("write_pyproject", len(src), &c1, bench_write, parity_write)
 		c2 := Write_Case{doc = doc, opts = {sort_keys = true}}
@@ -747,7 +699,7 @@ bench_edit :: proc(c: ^Edit_Case) -> u64 {
 		if err != nil {
 			probe_fail("toml probe: commit_document failed: %v", err)
 		}
-		defer toml.destroy(&spliced)
+		defer tape.destroy(&spliced)
 		defer edit.destroy_commit_result(&res)
 		return bytes_checksum(res.bytes) ~ (u64(len(spliced.nodes)) * 13)
 	}
@@ -765,7 +717,7 @@ parity_edit :: proc(c: ^Edit_Case) -> string {
 		if err != nil {
 			return fmt.tprintf("err=%v", err)
 		}
-		defer toml.destroy(&spliced)
+		defer tape.destroy(&spliced)
 		defer edit.destroy_commit_result(&res)
 		return fmt.tprintf("bytes=%d nodes=%d chk=%016x", len(res.bytes), len(spliced.nodes), bytes_checksum(res.bytes))
 	}
@@ -792,7 +744,7 @@ run_edit_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("toml probe: build cargo for edit failed: %v", berr)
 		}
-		defer toml.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		ov: toml.Overlay
 		if e := toml.edit_init(&ov, &doc, context.allocator); e != nil {
@@ -819,7 +771,7 @@ run_edit_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("toml probe: build pyproject for edit failed: %v", berr)
 		}
-		defer toml.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		if bench.selected("edit_pyproject_table") {
 			ov: toml.Overlay
@@ -855,9 +807,8 @@ run_edit_group :: proc(fixtures: string) {
 Records_Case :: struct {
 	src:    []u8,
 	path:   []tape.Step,
-	find_p: []tape.Step,
 	demand: tape.Demand,
-	mode:   enum { Validate, Find, Scan },
+	mode:   enum { Validate, Next, Scan },
 }
 
 bench_records :: proc(c: ^Records_Case) -> u64 {
@@ -877,18 +828,15 @@ bench_records :: proc(c: ^Records_Case) -> u64 {
 		}
 		total = r.index
 		sum = r.pos & 0xFFFF
-	case .Find:
-		ans: [RECORD_BATCH]tape.Span_Answer
+	case .Next:
 		for {
-			n := toml.records_find(&r, c.find_p, recs[:], ans[:], {}, context.allocator)
+			n := toml.records_next(&r, recs[:], context.allocator)
 			if n == 0 {
 				break
 			}
 			total += u64(n)
 			for i in 0 ..< n {
-				if ans[i].outcome == .Found {
-					sum += ans[i].hi - ans[i].lo
-				}
+				sum += recs[i].hi - recs[i].lo
 			}
 		}
 	case .Scan:
@@ -916,30 +864,29 @@ parity_records :: proc(c: ^Records_Case) -> string {
 
 run_records_group :: proc(fixtures: string) {
 	if !bench.selected(
-		"records_validate_logs", "records_find_logs", "records_scan_logs",
+		"records_validate_logs", "records_next_logs", "records_scan_logs",
 		"records_validate_cargo",
 	) {
 		return
 	}
-	if bench.selected("records_validate_logs", "records_find_logs", "records_scan_logs") {
+	if bench.selected("records_validate_logs", "records_next_logs", "records_scan_logs") {
 		src := read_fixture(fixtures, "logs.toml")
 		defer delete(src)
 		root_p := [1]tape.Step{tape.Name("logs")}
-		find_p := [1]tape.Step{tape.Name("id")}
 		c_val := Records_Case{src = src, path = root_p[:], mode = .Validate}
 		bench.run_with("records_validate_logs", len(src), &c_val, bench_records, parity_records)
 
-		c_find := Records_Case{src = src, path = root_p[:], find_p = find_p[:], mode = .Find}
-		bench.run_with("records_find_logs", len(src), &c_find, bench_records, parity_records)
+		c_next := Records_Case{src = src, path = root_p[:], mode = .Next}
+		bench.run_with("records_next_logs", len(src), &c_next, bench_records, parity_records)
 
 		if bench.selected("records_scan_logs") {
 			p1 := [1]tape.Step{tape.Name("id")}
 			p2 := [1]tape.Step{tape.Name("status")}
-			dem, derr := toml.demand_of([][]tape.Step{p1[:], p2[:]}, allocator = context.allocator)
+			dem, derr := tape.demand_of([][]tape.Step{p1[:], p2[:]}, allocator = context.allocator)
 			if derr != nil {
 				probe_fail("toml probe: records demand_of failed: %v", derr)
 			}
-			defer toml.destroy(&dem)
+			defer tape.destroy(&dem)
 			c_scan := Records_Case{src = src, path = root_p[:], demand = dem, mode = .Scan}
 			bench.run_with("records_scan_logs", len(src), &c_scan, bench_records, parity_records)
 		}

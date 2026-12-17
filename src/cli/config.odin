@@ -26,19 +26,7 @@ Config_Dups :: enum u8 {
 }
 
 @(private)
-Config_Check_Report :: enum u8 {
-	Lines,
-	Basic,
-	Problem,
-	Json,
-	Sarif,
-	Github,
-	Gitlab,
-	Junit,
-}
-
-@(private)
-Config_Fmt_Report :: enum u8 {
+Config_Report :: enum u8 {
 	Lines,
 	Json,
 	Sarif,
@@ -48,7 +36,7 @@ Config_Fmt_Report :: enum u8 {
 }
 
 @(private)
-Config_Defaults :: struct {
+Config_Read_Fields :: struct {
 	dups:            Config_Dups       `model:"optional"`,
 	yaml_schema:     tape.Yaml_Dialect `model:"optional"`,
 	xml_arrays:      tape.Xml_Arrays   `model:"optional"`,
@@ -62,14 +50,42 @@ Config_Defaults :: struct {
 	lazy_quotes:     bool              `model:"optional"`,
 	encoding:        engine.Encoding   `model:"optional"`,
 	encoding_lossy:  bool              `model:"optional"`,
-	color:           Color_Mode        `model:"optional"`,
-	lib_dirs:        []string          `model:"optional"`,
-	threads:         u32               `model:"optional, >=1"`,
-	max_depth:       u32               `model:"optional, >=1"`,
-	max_memory:      u64               `model:"optional, >=1"`,
-	max_steps:       u64               `model:"optional, >=1"`,
-	max_nodes:       u32               `model:"optional, >=1"`,
-	expansion_limit: u64               `model:"optional, >=1"`,
+}
+
+@(private)
+Config_Write_Fields :: struct {
+	indent:        i8     `model:"optional, >=0, <=7"`,
+	tab:           bool   `model:"optional"`,
+	compact:       bool   `model:"optional"`,
+	sort_keys:     bool   `model:"optional"`,
+	ascii:         bool   `model:"optional"`,
+	out_delimiter: string `model:"optional, len>=1, len<=2"`,
+	out_comment:   string `model:"optional, len>=1, len<=2"`,
+	out_no_header: bool   `model:"optional"`,
+	crlf:          bool   `model:"optional"`,
+	grow_header:   bool   `model:"optional"`,
+}
+
+@(private)
+Config_Check_Fields :: struct {
+	schema_ref:    string           `model:"optional"`,
+	schema_draft:  schema_pkg.Draft `model:"optional"`,
+	format_assert: bool             `model:"optional"`,
+	redact:        []string         `model:"optional"`,
+	skip_bad:      bool             `model:"optional"`,
+}
+
+@(private)
+Config_Defaults :: struct {
+	using read:      Config_Read_Fields,
+	color:           Color_Mode `model:"optional"`,
+	lib_dirs:        []string   `model:"optional"`,
+	threads:         u32        `model:"optional, >=1"`,
+	max_depth:       u32        `model:"optional, >=1"`,
+	max_memory:      u64        `model:"optional, >=1"`,
+	max_steps:       u64        `model:"optional, >=1"`,
+	max_nodes:       u32        `model:"optional, >=1"`,
+	expansion_limit: u64        `model:"optional, >=1"`,
 	set:             model.Fields_Set,
 }
 
@@ -83,96 +99,44 @@ Config_Files :: struct {
 
 @(private)
 Config_Check :: struct {
-	report:        Config_Check_Report `model:"optional"`,
-	baseline:      string              `model:"optional"`,
-	max_errors:    u32                 `model:"optional, >=1"`,
-	schema_ref:    string              `model:"optional"`,
-	schema_draft:  schema_pkg.Draft        `model:"optional"`,
-	format_assert: bool                `model:"optional"`,
-	redact:        []string            `model:"optional"`,
-	skip_bad:      bool                `model:"optional"`,
-	set:           model.Fields_Set,
+	report:      Config_Report `model:"optional"`,
+	baseline:    string        `model:"optional"`,
+	max_errors:  u32           `model:"optional, >=1"`,
+	using check: Config_Check_Fields,
+	set:         model.Fields_Set,
 }
 
 @(private)
 Config_Fmt :: struct {
-	indent:        i8                `model:"optional, >=0, <=7"`,
-	tab:           bool              `model:"optional"`,
-	compact:       bool              `model:"optional"`,
-	sort_keys:     bool              `model:"optional"`,
-	ascii:         bool              `model:"optional"`,
-	out_delimiter: string            `model:"optional, len>=1, len<=2"`,
-	out_comment:   string            `model:"optional, len>=1, len<=2"`,
-	out_no_header: bool              `model:"optional"`,
-	crlf:          bool              `model:"optional"`,
-	grow_header:   bool              `model:"optional"`,
-	report:        Config_Fmt_Report `model:"optional"`,
-	set:           model.Fields_Set,
+	using write: Config_Write_Fields,
+	report:      Config_Report `model:"optional"`,
+	set:         model.Fields_Set,
 }
 
 @(private)
 Config_Rule :: struct {
-	files:              []string          `model:"len>=1"`,
-	exclude:            []string          `model:"optional"`,
-	format:             string            `model:"optional"`,
-	schema:             string            `model:"optional"`,
-	schema_ref:         string            `model:"optional"`,
-	schema_draft:       schema_pkg.Draft      `model:"optional"`,
-	format_assert:      bool              `model:"optional"`,
-	dups:               Config_Dups       `model:"optional"`,
-	yaml_schema:        tape.Yaml_Dialect `model:"optional"`,
-	xml_arrays:         tape.Xml_Arrays   `model:"optional"`,
-	unread_entities:    bool              `model:"optional"`,
-	non_finite:         bool              `model:"optional"`,
-	infer:              bool              `model:"optional"`,
-	delimiter:          string            `model:"optional, len>=1, len<=2"`,
-	comment:            string            `model:"optional, len>=1, len<=2"`,
-	no_header:          bool              `model:"optional"`,
-	ragged:             bool              `model:"optional"`,
-	lazy_quotes:        bool              `model:"optional"`,
-	encoding:           engine.Encoding   `model:"optional"`,
-	encoding_lossy:     bool              `model:"optional"`,
-	redact:             []string          `model:"optional"`,
-	skip_bad:           bool              `model:"optional"`,
-	indent:             i8                `model:"optional, >=0, <=7"`,
-	tab:                bool              `model:"optional"`,
-	compact:            bool              `model:"optional"`,
-	sort_keys:          bool              `model:"optional"`,
-	ascii:              bool              `model:"optional"`,
-	out_delimiter:      string            `model:"optional, len>=1, len<=2"`,
-	out_comment:        string            `model:"optional, len>=1, len<=2"`,
-	out_no_header:      bool              `model:"optional"`,
-	crlf:               bool              `model:"optional"`,
-	grow_header:        bool              `model:"optional"`,
-	sheet:              string            `model:"optional"`,
-	all_sheets:         bool              `model:"optional"`,
-	header_row:         u16               `model:"optional, >=1"`,
-	table:              string            `model:"optional"`,
-	range:              string            `model:"optional"`,
-	defined_name:       string            `model:"optional"`,
-	skip_hidden_sheets: bool              `model:"optional"`,
-	skip_hidden_rows:   bool              `model:"optional"`,
-	skip_hidden_cols:   bool              `model:"optional"`,
-	fill_merged:        bool              `model:"optional"`,
+	files:              []string           `model:"len>=1"`,
+	exclude:            []string           `model:"optional"`,
+	format:             string             `model:"optional"`,
+	schema:             string             `model:"optional"`,
+	using check:        Config_Check_Fields,
+	using read:         Config_Read_Fields,
+	using write:        Config_Write_Fields,
+	sheet:              string             `model:"optional"`,
+	all_sheets:         bool               `model:"optional"`,
+	header_row:         u16                `model:"optional, >=1"`,
+	table:              string             `model:"optional"`,
+	range:              string             `model:"optional"`,
+	defined_name:       string             `model:"optional"`,
+	skip_hidden_sheets: bool               `model:"optional"`,
+	skip_hidden_rows:   bool               `model:"optional"`,
+	skip_hidden_cols:   bool               `model:"optional"`,
+	fill_merged:        bool               `model:"optional"`,
+	lang:               engine.Filter_Lang `model:"optional"`,
+	slurp:              bool               `model:"optional"`,
+	raw_input:          bool               `model:"optional"`,
+	null_input:         bool               `model:"optional"`,
 	set:                model.Fields_Set,
-}
-
-@(private)
-Config_Filter :: struct {
-	files:         []string           `model:"len>=1"`,
-	exclude:       []string           `model:"optional"`,
-	schema:        string             `model:"len>=1"`,
-	schema_ref:    string             `model:"optional"`,
-	schema_draft:  schema_pkg.Draft       `model:"optional"`,
-	format_assert: bool               `model:"optional"`,
-	lang:          engine.Filter_Lang `model:"optional"`,
-	from:          string             `model:"optional"`,
-	infer:         bool               `model:"optional"`,
-	no_header:     bool               `model:"optional"`,
-	slurp:         bool               `model:"optional"`,
-	raw_input:     bool               `model:"optional"`,
-	null_input:    bool               `model:"optional"`,
-	set:           model.Fields_Set,
 }
 
 @(private)
@@ -183,7 +147,6 @@ Config_File :: struct {
 	check:    Config_Check    `model:"optional"`,
 	fmt:      Config_Fmt      `model:"optional"`,
 	rules:    []Config_Rule   `model:"optional"`,
-	filters:  []Config_Filter `model:"optional"`,
 	set:      model.Fields_Set,
 }
 
@@ -315,6 +278,7 @@ Compiled_Rule :: struct {
 	using read:             Compiled_Read_Opts,
 	using check_opts:       Compiled_Check_Opts,
 	using fmt_opts:         Compiled_Fmt_Opts,
+	rule_index:             int, // 1-based index in `stury.toml` `[[rules]]`
 	files:                  []Glob,
 	files_raw:              []string,
 	exclude:                []Glob,
@@ -333,13 +297,14 @@ Compiled_Rule :: struct {
 	all_sheets:             bool,
 	has_header_row:         bool,
 	header_row:             u16,
-	sheet_flags_set: tape.Sheet_Flags,
-	sheet_flags:     tape.Sheet_Flags,
+	sheet_flags_set:        tape.Sheet_Flags,
+	sheet_flags:            tape.Sheet_Flags,
 }
 
 @(private)
 Compiled_Filter :: struct {
 	using schema_opts: Compiled_Schema_Opts,
+	rule_index:        int, // 1-based index in `stury.toml` `[[rules]]`
 	files:             []Glob,
 	files_raw:         []string,
 	exclude:           []Glob,
@@ -347,10 +312,10 @@ Compiled_Filter :: struct {
 	schema_path:       string,
 	schema_raw:        string,
 	lang:              engine.Filter_Lang,
-	has_from:          bool,
-	from_spec:         engine.Spec,
-	from_framing:      engine.Framing,
-	from_name:         string,
+	has_format:        bool,
+	format_spec:       engine.Spec,
+	format_framing:    engine.Framing,
+	format_name:       string,
 	has_infer:         bool,
 	infer:             bool,
 	has_no_header:     bool,
@@ -403,9 +368,6 @@ project_config_destroy :: proc(cfg: ^Project_Config) {
 COLOR_CHOICES := [?]string{"auto", "always", "never"}
 
 @(private, rodata)
-FMT_REPORT_CHOICES := [?]string{"lines", "json", "sarif", "github", "gitlab", "junit"}
-
-@(private, rodata)
 FILTER_LANG_CHOICES := [?]string{"jq", "jsonpath", "sql"}
 
 // ---- Model compilation and JSON Schema export for `stury.toml`
@@ -441,7 +403,6 @@ compile_config_model :: proc(alloc: runtime.Allocator) -> (m: model.Model(Config
 	if model.register_extra(&reg, Config_Check, .Forbid) != nil { return {}, false }
 	if model.register_extra(&reg, Config_Fmt, .Forbid) != nil { return {}, false }
 	if model.register_extra(&reg, Config_Rule, .Forbid) != nil { return {}, false }
-	if model.register_extra(&reg, Config_Filter, .Forbid) != nil { return {}, false }
 
 	cm, cerr := model.compile(&reg, Config_File, allocator = alloc)
 	if cerr != nil {

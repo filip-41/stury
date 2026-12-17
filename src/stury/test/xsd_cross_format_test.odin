@@ -7,7 +7,8 @@ import "stury:lang/jq"
 import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:lib/query"
-import "stury:lib/schema/model"
+import "stury:lib/schema/gen"
+import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 import "stury:lib/schema/xsd"
 import "stury:stury"
@@ -66,21 +67,21 @@ BOOK_DTD_V2 :: `
 xsd_and_dtd_cross_format_facade_diff_sample_odin_and_filter :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. `stury.schema_compile_xsd` (bytes + optional meta) & `stury.schema_compile_dtd` across JSON, YAML, TOML, XML.
-	meta: stury.Xsd_Meta
-	sc_xsd, xerr := stury.schema_compile_xsd(transmute([]u8)string(ORDER_XSD_V1), {budget = {nodes = 50_000}}, meta = &meta)
+	// 1. `stury.schema_compile_xsd` (bytes) & `stury.schema_compile_dtd` across JSON, YAML, TOML, XML.
+	sc_xsd, xerr := stury.schema_compile_xsd(transmute([]u8)string(ORDER_XSD_V1), {budget = {nodes = 50_000}})
 	testing.expect_value(t, xerr.kind, xsd.Error_Kind.None)
 	defer stury.destroy(sc_xsd)
-	defer stury.destroy(&meta)
-	testing.expect_value(t, meta.root_element, "order")
+	xext, is_xml := sc_xsd.description.ext.(rules.Xml_Schema_Ext)
+	testing.expect(t, is_xml)
+	testing.expect_value(t, xext.root_element, "order")
 	testing.expect_value(t, sc_xsd.opts.budget.nodes, u32(50_000))
 
 	r_json := stury.check_schema(transmute([]u8)string(`{"order":{"id":10,"customer":"Ada","item":["book"]}}`), json.Spec.Json, sc_xsd)
 	r_yaml := stury.check_schema(transmute([]u8)string("order:\n  id: 10\n  customer: Ada\n  item:\n    - book\n"), yaml.Spec.Yaml_1_2, sc_xsd)
 	r_toml := stury.check_schema(transmute([]u8)string("[order]\nid = 10\ncustomer = \"Ada\"\nitem = [\"book\"]\n"), toml.Spec.Toml_1_1, sc_xsd)
-	// Zero-flag XML validation (schema-guided scalar + single/repeated item) AND streaming `xml_opts = {infer = true}`.
+	// Zero-flag XML validation (schema-guided scalar + single/repeated item) AND streaming `opts.format = tape.Xml_Options{infer = true}`.
 	r_xml := stury.check_schema(transmute([]u8)string(`<order><id>10</id><customer>12345</customer><item>book</item></order>`), xml.Spec.Xml, sc_xsd)
-	r_xml_inf := stury.check_schema(transmute([]u8)string(`<order><id>10</id><customer>Ada</customer><item>book</item></order>`), xml.Spec.Xml, sc_xsd, xml_opts = {infer = true})
+	r_xml_inf := stury.check_schema(transmute([]u8)string(`<order><id>10</id><customer>Ada</customer><item>book</item></order>`), xml.Spec.Xml, sc_xsd, {format = tape.Xml_Options{infer = true}})
 	r_bad := stury.check_schema(transmute([]u8)string(`{"order":{"id":0,"customer":"Ada","item":["book"]}}`), json.Spec.Json, sc_xsd)
 	defer {
 		stury.destroy(&r_json)
@@ -141,13 +142,13 @@ xsd_and_dtd_cross_format_facade_diff_sample_odin_and_filter :: proc(t: ^testing.
 	}
 	testing.expect_value(t, len(dsamps), 2)
 
-	// 4. `model.write_odin` generates clean Odin types for both XSD and DTD.
-	odin_xsd, oerr1 := model.write_odin(sc_xsd.description, "order_types")
+	// 4. `gen.write_odin` generates clean Odin types for both XSD and DTD.
+	odin_xsd, oerr1 := gen.write_odin(sc_xsd.description, "order_types")
 	testing.expect_value(t, oerr1, nil)
 	defer delete(odin_xsd)
 	testing.expect(t, strings.contains(odin_xsd, "package order_types") && strings.contains(odin_xsd, "customer"), odin_xsd)
 
-	odin_dtd, oerr2 := model.write_odin(sc_dtd1.description, "book_types")
+	odin_dtd, oerr2 := gen.write_odin(sc_dtd1.description, "book_types")
 	testing.expect_value(t, oerr2, nil)
 	defer delete(odin_dtd)
 	testing.expect(t, strings.contains(odin_dtd, "package book_types") && strings.contains(odin_dtd, "title"), odin_dtd)

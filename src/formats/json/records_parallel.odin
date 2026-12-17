@@ -35,7 +35,7 @@ chunk_records_prepare :: #force_inline proc(lr: ^Records, ctx: Chunk_Context, ch
 		lr.opts.runner, lr.opts.scratch = nil, scratch
 		lr.spec, lr.frame, lr.window, lr.seen, lr.open = S, {}, 0, 0, false
 		lr.seq_rs, lr.seq_unframed, lr.skip_line = ctx.seq_rs || k > 0, false, false
-		lr.validate_as, lr.find_as, lr.scan_as = nil, nil, nil
+		lr.validate_as, lr.next_as, lr.scan_as = nil, nil, nil
 		walk_init(&lr.walk, lr.src, nil, (^hook.No_Hooks)(nil), nil, {}, nil, tape.read_depth(lr.opts), lr.opts.tolerate, lr.opts.budget.steps)
 		lr.walk.gaps.misses = chunk.lo / GAP_MISS_BYTES
 		inited^ = true
@@ -168,29 +168,24 @@ can_parallel_batch :: #force_inline proc "contextless" (r: ^Records, cap: int) -
 }
 
 @(private)
-records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
-	cap := min(len(out), len(answers))
-	if can_parallel_batch(r, cap) && tape.path_dups(&FORMATS[S], r.opts) {
-		if n, done := records_find_parallel(r, path, out, answers, cap, S, LAX, read, caller); done {
+records_next_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
+	cap := len(out)
+	if can_parallel_batch(r, cap) && tape.validate_dups(&FORMATS[S], r.opts) {
+		if n, done := records_next_parallel(r, out, cap, S, LAX, caller); done {
 			return n
 		}
 	}
-	return records_find_one(r, path, out, answers, S, LAX, read, caller)
+	return records_next_one(r, out, S, LAX, caller)
 }
 
 @(private = "file")
-records_find_parallel :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, cap: int, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> (int, bool) {
-	Find_Data :: struct {
-		using head: Delim_Batch_Head,
-		path:       []tape.Step,
-		answers:    []tape.Span_Answer,
-	}
-	run_worker :: proc(data: rawptr, w: ^build.Find_Worker) {
-		d := (^Find_Data)(data)
+records_next_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Record, cap: int, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> (int, bool) {
+	run_worker :: proc(data: rawptr, w: ^build.Next_Worker) {
+		d := (^Delim_Batch_Head)(data)
 		lr: Records = ---
 		inited := false
 		for {
-			k, ok := build.find_worker_next(w)
+			k, ok := build.next_worker_next(w)
 			if !ok {
 				break
 			}
@@ -200,14 +195,14 @@ records_find_parallel :: #force_no_inline proc(r: ^Records, path: []tape.Step, o
 				continue
 			}
 			chunk_records_prepare(&lr, d.ctx, chunk, k, &inited, S, LAX, w.scratch)
-			chunk.done = records_find_one(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], S, LAX, d.read, w.alloc)
+			chunk.done = records_next_one(&lr, d.out[chunk.offset:][:chunk.limit], S, LAX, w.alloc)
 			chunk.end_pos, chunk.fatal = lr.pos, lr.err
 			if chunk.done == chunk.limit && seq_chunk_pending(&lr, chunk) { chunk.astray = true }
 		}
 	}
 	delim := u8('\n') if r.framing == .Lines else 0x1e
-	fd := Find_Data{head = {chunk_context_of(r), r.pos, out, read}, path = path, answers = answers}
-	if n, done := build.records_find_chunks(r, &FORMATS[S], path, delim, cap, caller, &fd, delim_cut_window, delim_count_chunk_for(S), run_worker); done {
+	hd := Delim_Batch_Head{chunk_context_of(r), r.pos, out, {}}
+	if n, done := build.records_next_chunks(r, &FORMATS[S], delim, cap, caller, &hd, delim_cut_window, delim_count_chunk_for(S), run_worker); done {
 		sync_seq_rs(r)
 		return n, true
 	}

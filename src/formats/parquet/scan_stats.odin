@@ -4,62 +4,10 @@ import "base:intrinsics"
 import "core:math"
 import "stury:lib/core/tape"
 
-// RowGroup min/max/null_count statistics pushdown and per-row predicate evaluation.
-
-Scan_Stats :: struct {
-	row_groups_total:           int,
-	row_groups_read:            int,
-	row_groups_skipped:         int,
-	columns_total:              int,
-	columns_read:               int,
-	rows_scanned:               i64,
-	rows_returned:              i64,
-	compressed_bytes_read:      u64,
-	uncompressed_bytes_decoded: u64,
-}
-
-// Predicate pushdown types evaluated against Parquet `RowGroup` `ColumnMetaData.statistics` and decoded cells.
-Stat_Op :: tape.Col_Op
-Stat_Value :: tape.Col_Value
-Stat_Pred :: tape.Col_Pred
-Stat_Filter :: tape.Col_Filter
-
-// Returns false iff `rg`'s column statistics prove no row in `rg` can satisfy `filter`.
-@(require_results)
-row_group_may_match :: proc "contextless" (rg: ^Row_Group, cols: []Schema_Element, filter: ^Stat_Filter, dups := tape.Duplicates.First, lax_utf8 := false) -> bool {
-	if filter == nil || len(filter.preds) == 0 {
-		return true
-	}
-	if rg.num_rows == 0 {
-		return false
-	}
-	for pred in filter.preds {
-		ci := -1
-		for &se, i in cols {
-			if name_equals(se.name, se.name_invalid_utf8, pred.column) {
-				ci = i
-				if dups == .First { break }
-			}
-		}
-		if ci < 0 || ci >= len(rg.columns) {
-			if pred.op == .Is_Null {
-				continue
-			}
-			return false
-		}
-		cc := &rg.columns[ci]
-		if !cc.has_meta || !cc.meta_data.has_statistics {
-			continue
-		}
-		if !column_stats_may_match(&cols[ci], &cc.meta_data.statistics, rg.num_rows, pred, lax_utf8) {
-			return false
-		}
-	}
-	return true
-}
+// RowGroup min/max/null_count statistics pushdown and predicate resolution.
 
 @(private, require_results)
-column_stats_may_match :: proc "contextless" (se: ^Schema_Element, st: ^Statistics, num_rows: i64, pred: Stat_Pred, lax_utf8 := false) -> bool {
+column_stats_may_match :: proc "contextless" (se: ^Schema_Element, st: ^Statistics, num_rows: i64, pred: tape.Col_Pred, lax_utf8 := false) -> bool {
 	all_null := st.has_null_count && st.null_count >= num_rows
 	no_nulls := st.has_null_count && st.null_count == 0
 	if pred.op == .Is_Null {
@@ -133,7 +81,7 @@ column_stats_may_match :: proc "contextless" (se: ^Schema_Element, st: ^Statisti
 }
 
 @(private = "file", require_results)
-eval_range_ord :: #force_inline proc "contextless" (mn, mx, v: $T, no_nulls: bool, op: Stat_Op) -> bool {
+eval_range_ord :: #force_inline proc "contextless" (mn, mx, v: $T, no_nulls: bool, op: tape.Col_Op) -> bool {
 	#partial switch op {
 	case .Eq: return v >= mn && v <= mx
 	case .Ne: return !(no_nulls && mn == mx && mn == v)
@@ -146,7 +94,7 @@ eval_range_ord :: #force_inline proc "contextless" (mn, mx, v: $T, no_nulls: boo
 }
 
 @(private = "file", require_results)
-eval_range_i64 :: proc "contextless" (mn, mx: i64, no_nulls: bool, op: Stat_Op, val: Stat_Value) -> bool {
+eval_range_i64 :: proc "contextless" (mn, mx: i64, no_nulls: bool, op: tape.Col_Op, val: tape.Col_Value) -> bool {
 	v: i64
 	#partial switch x in val {
 	case i64: v = x
@@ -170,7 +118,7 @@ eval_range_i64 :: proc "contextless" (mn, mx: i64, no_nulls: bool, op: Stat_Op, 
 }
 
 @(private = "file", require_results)
-eval_range_u64 :: proc "contextless" (mn, mx: u64, no_nulls: bool, op: Stat_Op, val: Stat_Value) -> bool {
+eval_range_u64 :: proc "contextless" (mn, mx: u64, no_nulls: bool, op: tape.Col_Op, val: tape.Col_Value) -> bool {
 	v: u64
 	#partial switch x in val {
 	case u64: v = x
@@ -194,7 +142,7 @@ eval_range_u64 :: proc "contextless" (mn, mx: u64, no_nulls: bool, op: Stat_Op, 
 }
 
 @(private = "file", require_results)
-eval_range_f64 :: proc "contextless" (mn, mx: f64, no_nulls: bool, op: Stat_Op, val: Stat_Value) -> bool {
+eval_range_f64 :: proc "contextless" (mn, mx: f64, no_nulls: bool, op: tape.Col_Op, val: tape.Col_Value) -> bool {
 	_ = no_nulls
 	if math.is_nan(mn) || math.is_nan(mx) {
 		return true
@@ -223,105 +171,16 @@ eval_range_f64 :: proc "contextless" (mn, mx: f64, no_nulls: bool, op: Stat_Op, 
 	return eval_range_ord(mn, mx, v, false, op)
 }
 
-@(private, require_results)
-nested_rg_may_match :: proc(
-	rg: ^Row_Group,
-	tree: ^Schema_Tree,
-	filter: ^Stat_Filter,
-	dups: tape.Duplicates,
-	lax_utf8 := false,
-) -> bool {
-	if filter == nil || len(filter.preds) == 0 {
-		return true
-	}
-	if rg.num_rows == 0 {
-		return false
-	}
-	root := &tree.nodes[tree.root]
-	for pred in filter.preds {
-		cidx := -1
-		for child in root.children {
-			sn := &tree.nodes[child]
-			if name_equals(sn.name, sn.name_invalid_utf8, pred.column) {
-				cidx = child
-				if dups == .First { break }
-			}
-		}
-		if cidx < 0 {
-			if pred.op == .Is_Null { continue }
-			return false
-		}
-		cn := &tree.nodes[cidx]
-		if cn.kind != .Leaf {
-			continue
-		}
-		li := cn.leaf_lo
-		if li < 0 || li >= len(rg.columns) { continue }
-		cc := &rg.columns[li]
-		if !cc.has_meta || !cc.meta_data.has_statistics { continue }
-		if !column_stats_may_match(tree.leaves[li].elem, &cc.meta_data.statistics, rg.num_rows, pred, lax_utf8) {
-			return false
-		}
-	}
-	return true
-}
-
-@(private, require_results)
-nested_row_matches_filter :: proc "contextless" (
-	slab: []u8,
-	row_nodes: []tape.Node,
-	filter: ^Stat_Filter,
-	dups: tape.Duplicates,
-) -> bool {
-	if filter == nil || !filter.filter_rows || len(filter.preds) == 0 {
-		return true
-	}
-	if len(row_nodes) == 0 || row_nodes[0].kind != .Object {
-		return false
-	}
-	for pred in filter.preds {
-		matched_val := -1
-		pos := 1
-		end := int(row_nodes[0].n)
-		for pos < end {
-			kn := row_nodes[pos]
-			vn := pos + 1
-			if vn >= end { break }
-			matched := false
-			if kn.spelling & tape.SPELLING_LAX == 0 {
-				matched = string(slab[kn.lo:][:kn.n]) == pred.column
-			} else {
-				ptok := tape.Token{lo = 0, n = u32(len(pred.column)), kind = .String}
-				matched = tape.lax_same_text(slab, kn, transmute([]u8)pred.column, ptok)
-			}
-			if matched {
-				matched_val = vn
-				if dups == .First { break }
-			}
-			vlen := int(row_nodes[vn].n) if row_nodes[vn].kind >= .Array else 1
-			pos = vn + max(vlen, 1)
-		}
-		if matched_val < 0 {
-			if pred.op != .Is_Null { return false }
-			continue
-		}
-		if !tape.col_cell_matches_pred(slab, row_nodes[matched_val], pred, number_value) {
-			return false
-		}
-	}
-	return true
-}
-
 @(private)
 Resolved_Pred :: struct {
 	col_idx:  int, // index in `tree.nodes[tree.root].children`
 	leaf_idx: int, // index in `tree.leaves`
-	pred:     Stat_Pred,
+	pred:     tape.Col_Pred,
 }
 
 // True iff `pred` can be evaluated soundly against `se` without type-mismatch or logical-formatting divergence.
 @(private, require_results)
-pred_matches_schema_elem :: proc "contextless" (se: ^Schema_Element, pred: Stat_Pred) -> bool {
+pred_matches_schema_elem :: proc "contextless" (se: ^Schema_Element, pred: tape.Col_Pred) -> bool {
 	if needs_logical_int_format(se) || is_decimal_col(se) || is_uuid_col(se) {
 		return false
 	}
@@ -344,7 +203,7 @@ pred_matches_schema_elem :: proc "contextless" (se: ^Schema_Element, pred: Stat_
 @(private, require_results)
 resolve_stat_preds :: #force_no_inline proc "contextless" (
 	tree: ^Schema_Tree,
-	filter: ^Stat_Filter,
+	filter: ^tape.Col_Filter,
 	has_dup_cols: bool,
 	out: []Resolved_Pred,
 ) -> (n: int, always_false: bool) {

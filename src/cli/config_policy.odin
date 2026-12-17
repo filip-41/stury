@@ -172,7 +172,7 @@ apply_compiled_fmt_opts :: proc(o: ^Options, fo: ^Compiled_Fmt_Opts, cli_set: Cl
 @(private, optimization_mode = "favor_size")
 apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 	if o == nil || cfg == nil || !cfg.loaded { return }
-	is_check := o.command == .Check || (o.command == .Schema && o.schema_verb == .Check)
+	is_check := o.command == .Check
 	is_fmt := o.command == .Fmt
 	is_edit := o.command == .Edit
 
@@ -208,7 +208,7 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 	}
 	if is_check {
 		if ck.has_report && .Report not_in o.cli_set && o.update_baseline_file == "" {
-			if !(o.check_filter != nil && ck.report == .Basic) && !(o.quarantine != "" && is_ci_report(ck.report)) {
+			if !(o.quarantine != "" && is_ci_report(ck.report)) {
 				o.report, o.report_set = ck.report, true
 				o.config_affected = true
 			}
@@ -280,7 +280,7 @@ resolve_file_policy :: proc(
 
 	cfg := o.project_config
 	is_fmt_or_edit := o.command == .Fmt || o.command == .Edit
-	cli_sheet_sel := (o.cli_set & {.Sheet, .Sheet_Range, .Defined_Name, .All_Sheets}) != {} || (.Table in o.cli_set && o.sheet_in.selector == .Table)
+	cli_sheet_sel := (o.cli_set & {.Sheet, .All_Sheets}) != {}
 	cli_sheet_flags: tape.Sheet_Flags
 	if .Skip_Hidden_Sheets in o.cli_set { cli_sheet_flags += {.Skip_Hidden_Sheets} }
 	if .Skip_Hidden_Rows in o.cli_set   { cli_sheet_flags += {.Skip_Hidden_Rows} }
@@ -292,9 +292,9 @@ resolve_file_policy :: proc(
 		if rel, outside, rok := config_path_rel(cfg, path, alloc); rok {
 			defer delete(rel, alloc)
 			if !outside || cfg.explicit {
-				for &r, ri in cfg.rules {
+				for &r in cfg.rules {
 					if !rule_matches_rel(r.files, r.exclude, rel, outside) { continue }
-					if track_rules { append(&fp.matched_rules, ri + 1) }
+					if track_rules { append(&fp.matched_rules, r.rule_index) }
 
 					if r.has_format && .From not_in o.cli_set {
 						fp.has_format, fp.spec, fp.framing = true, r.spec, r.framing

@@ -143,26 +143,6 @@ token_scan :: proc(src: []u8, format: ^tape.Format, tokens: []tape.Token, d: ^ta
 	return build.read_scan(src, d, format, read, {dups = dups}, context.allocator, no_rewalk, bound, walk)
 }
 
-@(private = "file")
-token_find :: proc(src: []u8, format: ^tape.Format, tokens: []tape.Token, steps: []tape.Step, dups: tape.Duplicates, read: tape.Read_Options) -> tape.Span_Answer {
-	respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
-		return tape.number_spelling(0, hi - lo, 0)
-	}
-	no_rewalk :: proc "contextless" (h: ^build.Finder, lo: u64) -> hook.Walk_Result {
-		return hook.walk_result(lo, hook.WALK_NO_MEMORY)
-	}
-	walk :: proc "contextless" (src: []u8, opts: tape.Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		context = ctx^
-		toks := (^[]tape.Token)(ctx.user_ptr)^
-		token_walk(toks, h, regs, build.finder_hook)
-		return u64(len(src)), nil, false
-	}
-	toks := tokens
-	context.user_ptr = &toks
-	answer, _ := build.read_find(src, steps, format, read, {dups = dups}, context.allocator, respell, no_rewalk, walk)
-	return answer
-}
-
 // The text of answer `k` of path `path`, or its outcome.
 @(private = "file")
 answer_text :: proc(doc: ^tape.Document, path, k: int) -> string {
@@ -214,7 +194,7 @@ containers_keep_their_style :: proc(t: ^testing.T) {
 }
 
 // A `Name` takes a key of any scalar kind by its text, while kind stays part of a key, so `12` and `"12"` are two keys
-// that both read as `12`. Scan and find read the same over a format that cannot walk a value again.
+// that both read as `12`. Scan reads over a format that cannot walk a value again.
 @(test)
 names_take_keys_of_every_kind :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -262,16 +242,6 @@ names_take_keys_of_every_kind :: proc(t: ^testing.T) {
 		// The element no step from the end took is not kept.
 		x, _ := tape.member({doc = &s}, tape.ROOT, "x", .First)
 		testing.expect_value(t, tape.Node_Index(s.nodes[x].n), 3)
-	}
-	for c in ([]struct {
-			steps: []tape.Step,
-			dups:  tape.Duplicates,
-			text:  string,
-		}{{{N("ab")}, .Last, "1"}, {{N("12")}, .First, "2"}, {{N("12")}, .Last, "3"}, {{N("x"), tape.Index(-2)}, .Last, "5"}}) {
-		for stop in ([]bool{false, true}) {
-			a := token_find(src, &format, tokens, c.steps, c.dups, {stop_early = stop})
-			testing.expectf(t, a.outcome == .Found && string(src[a.lo:a.hi]) == c.text, "%v %v: %v", c.steps, c.dups, a)
-		}
 	}
 }
 
@@ -346,7 +316,7 @@ scan_keeps_a_paths_first_answers :: proc(t: ^testing.T) {
 	}
 }
 
-// Under `.Group` a `Name` takes every member of its key in document order, a find the first that gives an answer.
+// Under `.Group` a `Name` takes every member of its key in document order.
 @(test)
 group_takes_every_member_of_a_key :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -364,10 +334,6 @@ group_takes_every_member_of_a_key :: proc(t: ^testing.T) {
 		testing.expect_value(t, answer_text(&s, 1, 0), "wrong kind")
 		testing.expect_value(t, answer_text(&s, 1, 1), "3")
 		testing.expect_value(t, answer_text(&s, 1, 2), "4")
-		a, _ := json.find(src, {N("a"), N("x")}, .Json, {stop_early = stop}, {dups = .Group})
-		testing.expect_value(t, a.outcome, tape.Presence.Wrong_Kind)
-		b, _ := json.find(src, {N("a"), tape.All{}}, .Json, {stop_early = stop}, {dups = .Group})
-		testing.expect(t, b.outcome == .Wrong_Kind)
 	}
 	doc, _ := json.build(src)
 	defer tape.destroy(&doc)

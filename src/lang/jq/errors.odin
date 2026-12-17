@@ -10,7 +10,7 @@ import "stury:lib/query"
 error_value :: proc(m: ^Machine) -> (res: query.Value, status: query.Status) {
 	h := m.h
 	e := query.take_error(h)
-	if e.kind == .Raised {
+	if e.kind == .Raised && e.detail == "" {
 		v := e.a
 		e.a = query.ABSENT
 		query.destroy_error(h, &e)
@@ -26,7 +26,7 @@ error_value :: proc(m: ^Machine) -> (res: query.Value, status: query.Status) {
 // The message jq prints for error `e` when nothing catches it, without its `jq: error (at ...)` head.
 error_message :: proc(h: ^query.Heap, e: ^query.Error, allocator := context.allocator) -> string {
 	out := make([dynamic]u8, allocator)
-	if e.kind == .Raised && !query.is_text(e.a) {
+	if e.kind == .Raised && e.detail == "" && !query.is_text(e.a) {
 		if query.write_json(h, &out, e.a, {double = jq_double, too_deep = TOO_DEEP}) != .Ok {
 			query.clear_error(h)
 		}
@@ -57,7 +57,9 @@ write_error :: proc(h: ^query.Heap, out: ^[dynamic]u8, e: ^query.Error) {
 	case .None:
 		append(out, "unknown error")
 	case .Raised:
-		if query.is_text(e.a) {
+		if e.detail != "" {
+			append(out, e.detail)
+		} else if query.is_text(e.a) {
 			append(out, query.text_of(e.a))
 		} else {
 			write_brief(h, out, e.a)

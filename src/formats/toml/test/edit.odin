@@ -83,7 +83,7 @@ expect_found :: proc(t: ^testing.T, doc: ^tape.Document, path: []tape.Step, want
 @(private = "file")
 Date_Expect :: struct {
 	name: string,
-	kind: toml.Date_Kind,
+	kind: tape.Date_Kind,
 }
 
 @(private = "file")
@@ -92,7 +92,7 @@ expect_date_kinds :: proc(t: ^testing.T, doc: ^tape.Document, want: []Date_Expec
 	for c in want {
 		ni, p := tape.member(r, tape.ROOT, c.name)
 		testing.expect_value(t, p, tape.Presence.Found, loc = loc)
-		testing.expect_value(t, toml.date_kind(doc, ni), c.kind, loc = loc)
+		testing.expect_value(t, tape.date_kind(doc, ni), c.kind, loc = loc)
 	}
 }
 
@@ -927,7 +927,7 @@ toml_edit_escaped_header_path :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	// Exercises `normalize_toml_header_path` via `escape_at` for `\u`, `\x`, `\e`, `\"`, `\\`.
 	res, ok := testkit.run_edit(t, toml_ops(.Toml_1_1), "[\"a\\u0020b\".\"c\\x21\\e\\\"\\\\\"]\nk = 1\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
-		p := []toml.Step{toml.Name("a b"), toml.Name("c!\x1b\"\\"), toml.Name("k")}
+		p := []tape.Step{tape.Name("a b"), tape.Name("c!\x1b\"\\"), tape.Name("k")}
 		_, serr := edit.set_path(ov, p, edit.Edit_Value{kind = .Int, i = 99})
 		testing.expect_value(t, serr, nil)
 	})

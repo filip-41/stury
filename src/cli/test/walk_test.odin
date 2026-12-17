@@ -564,7 +564,7 @@ walk_verbs_check_fmt_edit_schema :: proc(t: ^testing.T) {
 	walk_put_file(t, cdir, "schema.txt", `{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}`)
 	sc_path := join_path(t, cdir, "schema.txt"); defer delete(sc_path)
 	{
-		r := invoke({"schema", "check", "--schema", sc_path, cdir}); defer run_out_destroy(&r)
+		r := invoke({"check", "--schema", sc_path, cdir}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 	}
 

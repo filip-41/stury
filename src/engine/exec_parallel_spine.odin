@@ -6,7 +6,7 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 
 // `.Spine_Parallel` execution: per-element array splitting across worker threads
-// for `.Stream`, `.Collect`, `.Reduce`, and `.Length`.
+// for `.Stream`, `.Collect`, and `.Length`.
 
 @(private)
 spine_fallback_whole :: proc(dec: ^Decision, src: []u8, opts: ^Exec_Options, reran := false) -> Exec_Result {
@@ -39,7 +39,7 @@ finish_spine_gather :: proc(item_outputs: [][]u8, cb: Spine_Collect_Proc, opts: 
 }
 
 // Splits array elements reached by `prefix` across `opts.runner` in element order
-// (`.Stream`, `.Collect`, `.Reduce`, `.Length`).
+// (`.Stream`, `.Collect`, `.Length`).
 @(private)
 exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Result {
 	if plan == nil {
@@ -48,7 +48,7 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 	sp := &plan.hints.split
 	is_length := sp.kind == .Length
 	is_count := is_length && !sp.has_each
-	is_gather := sp.kind == .Collect || sp.kind == .Reduce
+	is_gather := sp.kind == .Collect
 	gather_cb := opts.spine_collect if is_gather else nil
 	if dups_needs_build(dec.entry, opts.read.dups) || opts.read.dups == .First || (!is_count && opts.eval_each == nil) {
 		return spine_fallback_whole(dec, src, opts)
@@ -56,7 +56,6 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 	if opts.runner == nil || opts.runner.threads <= 0 || len(src) < SPINE_PARALLEL_FROM ||
 	   opts.read.budget.nodes != 0 ||
 	   (sp.kind == .Collect && gather_cb == nil && (!opts.spine_collect_compact || sp.has_tail)) ||
-	   (sp.kind == .Reduce && gather_cb == nil) ||
 	   (is_length && (opts.emit_total == nil || (!is_count && opts.eval_each_count == nil))) {
 		return spine_fallback(plan, dec, src, opts)
 	}

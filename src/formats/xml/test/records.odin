@@ -15,7 +15,7 @@ import "stury:formats/xml"
 RECORD_TEXT :: "<?xml version=\"1.0\"?>\n<!-- lead -->\n<a><b>1</b><b>2</b><c x=\"y\"/></a>\n<?pi tail?>\n"
 
 // The record forms of a constant spec and of the reads a chosen format opens frame and judge the text as one record,
-// and a find and a scan of it answer as a read of its bytes alone.
+// and a scan of it answers as a read of its bytes alone.
 @(test)
 every_record_form_reads_a_text :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -95,7 +95,7 @@ members_agree_with_the_whole_document :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	state: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &state, 0x0a6)
-	whole_demand, _ := xml.demand_of([][]tape.Step{{}}, nil, nil, true, context.temp_allocator)
+	whole_demand, _ := tape.demand_of([][]tape.Step{{}}, nil, nil, true, context.temp_allocator)
 	for _ in 0 ..< testkit.rounds(40) {
 		src := random_document()
 		defer delete(src)
@@ -163,11 +163,10 @@ members_in_pieces_keep_only_the_member_being_read :: proc(t: ^testing.T) {
 	r := xml.records_open(src[:end], .Members, opts = {pieces = &p})
 	defer tape.destroy_records(&r)
 	out: [8]tape.Record
-	answers: [8]tape.Span_Answer
 	read, longest := 0, 0
 	for {
 		for {
-			n := xml.records_find(&r, {tape.Name("#text")}, out[:], answers[:])
+			n := xml.records_next(&r, out[:])
 			read += n
 			if n < len(out) {
 				break
@@ -182,7 +181,7 @@ members_in_pieces_keep_only_the_member_being_read :: proc(t: ^testing.T) {
 		}
 		longest = max(longest, end - int(p.keep))
 		p.from, p.last = p.keep, end == len(src)
-		if !testing.expect_value(t, xml.records_window(&r, src[p.keep:end]), nil) {
+		if !testing.expect_value(t, tape.records_window(&r, src[p.keep:end]), nil) {
 			return
 		}
 	}
@@ -238,7 +237,7 @@ members_at_a_path_agree_in_pieces :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.count(want, "\n") >= 3, "%q holds no records: %q", c.text, want)
 		for window in ([]int{1, 2, 3, 5, 8, 13, 40}) {
 			b := strings.builder_make(context.temp_allocator)
-			whole, _ := xml.demand_of([][]tape.Step{{}}, nil, nil, true, context.temp_allocator)
+			whole, _ := tape.demand_of([][]tape.Step{{}}, nil, nil, true, context.temp_allocator)
 			p := tape.Pieces{allocator = context.temp_allocator}
 			end := min(window, len(src))
 			p.last = end == len(src)
@@ -263,7 +262,7 @@ members_at_a_path_agree_in_pieces :: proc(t: ^testing.T) {
 					end += 1
 				}
 				p.from, p.last = p.keep, end == len(src)
-				if !testing.expect_value(t, xml.records_window(&r, src[p.keep:end]), nil) {
+				if !testing.expect_value(t, tape.records_window(&r, src[p.keep:end]), nil) {
 					return
 				}
 			}

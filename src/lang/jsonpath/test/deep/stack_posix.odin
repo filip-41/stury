@@ -31,6 +31,14 @@ count_cb :: proc(data: rawptr, v: query.Value, _: string) -> bool {
 }
 
 @(private = "file")
+eval_jp :: proc(prog: ^jsonpath.Program, h: ^query.Heap, root: query.Value, emit: jsonpath.Emit_Proc, data: rawptr, opts := jsonpath.Eval_Options{}) -> query.Run_End {
+	run: jsonpath.Run
+	jsonpath.run_init(&run, prog, h, opts)
+	defer jsonpath.run_destroy(&run)
+	return jsonpath.run_value(&run, root, emit, data)
+}
+
+@(private = "file")
 eval_deep_doc :: proc(text: []u8, qsrc: string, want_count: int, want_last: i64, check_default_exceeded: bool) -> bool {
 	doc, derr := json.build(text, .Json, {budget = {depth = DEEP_LEVELS + 16}})
 	if derr != nil {
@@ -53,7 +61,7 @@ eval_deep_doc :: proc(text: []u8, qsrc: string, want_count: int, want_last: i64,
 			return false
 		}
 		cnt_def := Count_Only{h = &h_def}
-		end_def := jsonpath.eval(prog, &h_def, root_def, count_cb, &cnt_def)
+		end_def := eval_jp(prog, &h_def, root_def, count_cb, &cnt_def)
 		query.release(&h_def, root_def)
 		if end_def != .Exceeded || query.heap_live(&h_def) != 0 {
 			return false
@@ -68,7 +76,7 @@ eval_deep_doc :: proc(text: []u8, qsrc: string, want_count: int, want_last: i64,
 		return false
 	}
 	cnt := Count_Only{h = &h}
-	end := jsonpath.eval(prog, &h, root, count_cb, &cnt, {budget = {depth = DEEP_LEVELS + 16}})
+	end := eval_jp(prog, &h, root, count_cb, &cnt, {budget = {depth = DEEP_LEVELS + 16}})
 	query.release(&h, root)
 	return end == .Done && cnt.count == want_count && cnt.last == want_last && query.heap_live(&h) == 0
 }

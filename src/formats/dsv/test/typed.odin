@@ -75,7 +75,7 @@ cells_empty_and_quoted_rules :: proc(t: ^testing.T) {
 	testkit.expect_typed_refusal(t, read_rows("small\n+7\n", &small), .Expected_Integer, 6)
 
 	// 2. Without `infer`, unquoted empty CSV cell is `""` (empty string); under `infer`, it is absent (`null`), while `""` is empty string.
-	infer_opts := dsv.Options{format = dsv.Dsv_Options{infer = true}}
+	infer_opts := dsv.Options{format = tape.Dsv_Options{infer = true}}
 	testing.expect_value(t, read_rows("id,name,may,text\n,,,\n,\"\",,\"\"\n", &rows, opts = infer_opts), nil)
 	if testing.expect_value(t, len(rows), 2) {
 		testing.expect_value(t, rows[0].id, 0)
@@ -309,7 +309,7 @@ a_required_field_refuses_at_the_header_or_the_cell :: proc(t: ^testing.T) {
 	f, is_fault := e.(tape.Fault)
 	testing.expectf(t, is_fault && f.kind != .Refused, "got %v", e)
 	// An empty cell of a required column is absent under `infer = true`.
-	infer_opts := dsv.Options{format = dsv.Dsv_Options{infer = true}}
+	infer_opts := dsv.Options{format = tape.Dsv_Options{infer = true}}
 	e = read_rows("b,a\nx,1\ny,\n", &rows, {path = &path}, infer_opts)
 	testkit.expect_typed_refusal(t, e, .Missing_Field, 10)
 	testkit.expect_path(t, path[:], {1, "a"})
@@ -327,19 +327,19 @@ list_and_map_rows :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	lists: [][]string
-	testing.expect_value(t, read_rows("a,b\n1,\n", &lists, opts = {format = dsv.Dsv_Options{no_header = true}}), nil)
+	testing.expect_value(t, read_rows("a,b\n1,\n", &lists, opts = {format = tape.Dsv_Options{no_header = true}}), nil)
 	if testing.expect_value(t, len(lists), 2) {
 		testing.expect_value(t, lists[0][1], "b")
 		testing.expect_value(t, lists[1][1], "")
 	}
 	maybes: [][]Maybe(i32)
-	testing.expect_value(t, read_rows("1,\n", &maybes, opts = {format = dsv.Dsv_Options{no_header = true, infer = true}}), nil)
+	testing.expect_value(t, read_rows("1,\n", &maybes, opts = {format = tape.Dsv_Options{no_header = true, infer = true}}), nil)
 	if testing.expect_value(t, len(maybes), 1) && testing.expect_value(t, len(maybes[0]), 2) {
 		_, some := maybes[0][1].?
 		testing.expect(t, !some)
 	}
 	maps: []map[string]string
-	testing.expect_value(t, read_rows("a,\"b\"\"\"\n1,\n", &maps, opts = {format = dsv.Dsv_Options{infer = true}}), nil)
+	testing.expect_value(t, read_rows("a,\"b\"\"\"\n1,\n", &maps, opts = {format = tape.Dsv_Options{infer = true}}), nil)
 	if testing.expect_value(t, len(maps), 1) {
 		testing.expect_value(t, maps[0]["a"], "1")
 		_, has := maps[0][`b"`]
@@ -366,7 +366,7 @@ the_specs_spell_their_cells :: proc(t: ^testing.T) {
 	for c in ([?]struct { src: string, spec: dsv.Spec, opts: dsv.Options, want: Row }{
 		{"a\tb\nx\\ty\t1\n", .Tsv, {}, {"x\ty", 1}},
 		{"a,b\n\"x\",1\n", .Plain, {}, {`"x"`, 1}},
-		{"a;b\nx;2\n", .Csv, {format = dsv.Dsv_Options{delimiter = ';'}}, {"x", 2}},
+		{"a;b\nx;2\n", .Csv, {format = tape.Dsv_Options{delimiter = ';'}}, {"x", 2}},
 	}) {
 		rows: []Row
 		testing.expect_value(t, read_rows(c.src, &rows, opts = c.opts, spec = c.spec), nil)
@@ -378,7 +378,7 @@ the_specs_spell_their_cells :: proc(t: ^testing.T) {
 no_header_reads_each_record_as_a_list :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	no_header := dsv.Options{format = dsv.Dsv_Options{no_header = true}}
+	no_header := dsv.Options{format = tape.Dsv_Options{no_header = true}}
 	lists: [][]i64
 	testing.expect_value(t, read_rows("1,2\n3,4\n", &lists, opts = no_header), nil)
 	if testing.expect_value(t, len(lists), 2) {
@@ -427,7 +427,7 @@ the_header_is_a_list_rows_first_and_one_row_takes_one_record :: proc(t: ^testing
 	testing.expect_value(t, read_rows("b,a\nx,1\n", &row), nil)
 	testing.expect_value(t, row, Row{1, "x"})
 	testkit.expect_typed_refusal(t, read_rows("a,b\n1,x\n2,y\n", &row), .Too_Many, 8)
-	testing.expect_value(t, read_rows("1,x\n", &row, opts = {format = dsv.Dsv_Options{no_header = true}}), nil)
+	testing.expect_value(t, read_rows("1,x\n", &row, opts = {format = tape.Dsv_Options{no_header = true}}), nil)
 	testing.expect_value(t, row, Row{1, "x"})
 	m: map[string]string
 	testing.expect_value(t, read_rows("a,b\n1,x\n", &m), nil)
@@ -455,7 +455,7 @@ a_text_with_no_record_empties_the_target :: proc(t: ^testing.T) {
 an_absent_cell_leaves_no_entry_and_fails_a_required_column :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	infer_opts := dsv.Options{format = dsv.Dsv_Options{infer = true}}
+	infer_opts := dsv.Options{format = tape.Dsv_Options{infer = true}}
 	maps: []map[string]i64
 	testing.expect_value(t, read_rows("a,b\n1,\n,2\n", &maps, opts = infer_opts), nil)
 	if testing.expect_value(t, len(maps), 2) {
@@ -487,7 +487,7 @@ a_plan_refuses_a_type_no_text_reads :: proc(t: ^testing.T) {
 	e = read_rows("a\n1\n", &rows)
 	testing.expectf(t, e != nil, "a list member reads from one cell: %v", e)
 	nested: [][]Nested
-	e = read_rows("1\n", &nested, opts = {format = dsv.Dsv_Options{no_header = true}})
+	e = read_rows("1\n", &nested, opts = {format = tape.Dsv_Options{no_header = true}})
 	testing.expectf(t, e != nil, "a list of lists of structs: %v", e)
 }
 

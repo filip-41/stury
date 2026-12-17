@@ -79,7 +79,7 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 	fm: write.Fast_Out
 	oom_buf: [MP_SLOP]u8 = ---
 	scratch := write.fast_start(&fm, &oom_buf[0], allocator, sink) or_return
-	return write.fast_end(&fm, marshal_out(&fm, value, T, opts, plan, scratch))
+	return write.fast_finish(&fm, marshal_out(&fm, value, T, opts, plan, scratch))
 }
 
 @(private = "file")

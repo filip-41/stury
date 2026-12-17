@@ -84,7 +84,7 @@ check_generated_documents :: proc(t: ^testing.T, seed: u64, n: int) {
 	defer delete(a.shapes)
 	state: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &state, seed)
-	infer := html.Options{format = html.Xml_Options{infer = true}}
+	infer := html.Options{format = tape.Xml_Options{infer = true}}
 	for round in 0 ..< testkit.rounds(n) {
 		src := random_html_document()
 		defer delete(src)
@@ -148,15 +148,15 @@ PIECE_TEXTS := [?]string {
 pieces_agree_with_whole_reads :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	paths := [][]html.Step {
+	paths := [][]tape.Step {
 		{},
-		{html.Name("div")},
-		{html.Name("div"), html.Name("p")},
-		{html.Name("html"), html.Name("body"), html.Name("table"), html.Name("tbody")},
-		{html.Name("div"), html.All{}},
-		{html.Name("table"), html.Name("tbody"), html.Name("tr"), html.Name("td")},
+		{tape.Name("div")},
+		{tape.Name("div"), tape.Name("p")},
+		{tape.Name("html"), tape.Name("body"), tape.Name("table"), tape.Name("tbody")},
+		{tape.Name("div"), tape.All{}},
+		{tape.Name("table"), tape.Name("tbody"), tape.Name("tr"), tape.Name("td")},
 	}
-	options := [?]tape.Options{{}, {format = html.Xml_Options{infer = true}}, {budget = {steps = 3}}, {budget = {depth = 2}}}
+	options := [?]tape.Options{{}, {format = tape.Xml_Options{infer = true}}, {budget = {steps = 3}}, {budget = {depth = 2}}}
 	for text in PIECE_TEXTS {
 		for opts in options {
 			if !testkit.agree_in_pieces(t, html.reads(.Fragment), html.as(.Fragment), transmute([]u8)text, opts, paths, text) {

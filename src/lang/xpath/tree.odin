@@ -10,9 +10,12 @@ import "stury:lib/query"
 
 // Virtual W3C XDM 1.0 tree projection over `tape.Document` built iteratively in one pass.
 
+@(private)
 XML_NAMESPACE_URI   :: "http://www.w3.org/XML/1998/namespace"
+@(private)
 XHTML_NAMESPACE_URI :: "http://www.w3.org/1999/xhtml"
 
+@(private)
 Xdm_Kind :: enum u8 {
 	Root,
 	Element,
@@ -24,6 +27,7 @@ Xdm_Kind :: enum u8 {
 }
 
 // Node IDs are assigned monotonically in document order, so node index `i` is document order.
+@(private)
 Xdm_Node :: struct {
 	name:         string, // QName for Element/Attr, prefix for Namespace, target for PI
 	local:        string, // local name for Element/Attr/Namespace/PI
@@ -45,6 +49,7 @@ when size_of(rawptr) == 8 {
 	#assert(size_of(Xdm_Node) == 104)
 }
 
+@(private)
 Xdm_Tree :: struct {
 	doc:          ^tape.Document,
 	nodes:        [dynamic]Xdm_Node,
@@ -57,6 +62,7 @@ Xdm_Tree :: struct {
 	alloc:        runtime.Allocator,
 }
 
+@(private)
 Tree_Build_Error :: enum u8 {
 	None,
 	Memory,
@@ -66,6 +72,7 @@ Tree_Build_Error :: enum u8 {
 	Invalid_Start,
 }
 
+@(private)
 destroy_tree :: proc(tree: ^Xdm_Tree) {
 	if tree == nil {
 		return
@@ -1078,7 +1085,7 @@ run_build_frames :: proc(b: ^Tree_Builder) -> bool {
 	return true
 }
 
-@(require_results)
+@(private, require_results)
 build_tree :: proc(
 	doc: ^tape.Document,
 	start_node: tape.Node_Index,

@@ -242,7 +242,7 @@ drop_frame :: proc(m: ^Machine, f: ^Frame) {
 
 @(private = "file")
 is_label_break :: proc(h: ^query.Heap, id: int) -> bool {
-	if h.err.kind != .Raised {
+	if h.err.kind != .Raised || h.err.detail != "" {
 		return false
 	}
 	v := h.err.a

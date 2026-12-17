@@ -1,14 +1,12 @@
 package engine
 
-import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:time"
-import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Human-readable `--explain` formatting and `--plan-out`/`--plan-file` pin serialization.
+// Human-readable `--explain` and `--explain-analyze` formatting.
 
 @(private = "file", rodata)
 FRAMING_NAMES := [Framing]string {
@@ -46,13 +44,6 @@ hint_name_of :: proc "contextless" (kind: Route_Kind) -> string {
 }
 
 @(private = "file", rodata)
-DEMAND_KIND_NAMES := [query.Demand_Mode]string {
-	.None    = "none",
-	.Partial = "partial",
-	.Whole   = "whole",
-}
-
-@(private = "file", rodata)
 WHY_TEXT := [Route_Why]string {
 	.Edit_Needs_Layout     = "edit/fmt/in-place requires full document layout",
 	.Format_No_Scan        = "input format does not support partial scan (built whole)",
@@ -86,13 +77,13 @@ WHY_TEXT := [Route_Why]string {
 	.Hint_No_Eval_Pred       = "conditional_whole hint ignored: no eval_pred",
 }
 
-explain_to :: proc(b: ^strings.Builder, plan: ^query.Plan, decision: ^Decision) {
+explain_to :: proc(b: ^strings.Builder, plan: ^query.Plan, decision: ^Decision, extra: []query.Named_Demand = nil) {
 	if decision == nil {
 		return
 	}
 	fmt.sbprintf(b, "format: %s (%s), framing: %s\n", decision.entry.title, decision.entry.name, FRAMING_NAMES[decision.framing])
 	if plan != nil {
-		format_plan(b, plan)
+		format_plan(b, plan, extra)
 	}
 	fmt.sbprintf(
 		b,
@@ -109,13 +100,6 @@ explain_to :: proc(b: ^strings.Builder, plan: ^query.Plan, decision: ^Decision) 
 			fmt.sbprintf(b, "because: %s\n", WHY_TEXT[w])
 		}
 	}
-}
-
-@(require_results)
-explain :: proc(plan: ^query.Plan, decision: ^Decision, allocator := context.allocator) -> string {
-	b := strings.builder_make_len_cap(0, 256, allocator)
-	explain_to(&b, plan, decision)
-	return strings.to_string(b)
 }
 
 @(private = "file", rodata)
@@ -144,7 +128,6 @@ SPLIT_NAMES := [query.Split_Kind]string {
 	.Stream  = "stream",
 	.Collect = "collect",
 	.Length  = "length",
-	.Reduce  = "reduce",
 }
 
 @(private = "file", rodata)
@@ -178,11 +161,11 @@ FOLD_NAMES := [query.Fold_Kind]string {
 }
 
 @(private = "file")
-format_plan :: proc(b: ^strings.Builder, p: ^query.Plan) {
+format_plan :: proc(b: ^strings.Builder, p: ^query.Plan, extra_sources: []query.Named_Demand = nil) {
 	strings.write_string(b, "source main: ")
 	format_source_demand(b, &p.main)
 	strings.write_byte(b, '\n')
-	for &extra in p.extra {
+	for &extra in extra_sources {
 		fmt.sbprintf(b, "source %s: ", extra.name)
 		format_source_demand(b, &extra.demand)
 		strings.write_byte(b, '\n')
@@ -232,10 +215,10 @@ format_plan :: proc(b: ^strings.Builder, p: ^query.Plan) {
 		cw := &p.hints.conditional
 		strings.write_string(b, "hint conditional_whole: pred=")
 		format_source_demand(b, &cw.pred_demand)
-		if cw.cmp.op != .None {
+		if cmp, is_single := query.conditional_single_cmp(cw); is_single {
 			strings.write_string(b, " cmp=")
-			format_steps(b, cw.cmp.path)
-			fmt.sbprintf(b, " %s ...", CMP_NAMES[cw.cmp.op])
+			format_steps(b, cmp.path)
+			fmt.sbprintf(b, " %s ...", CMP_NAMES[cmp.op])
 		}
 		strings.write_byte(b, '\n')
 	}
@@ -387,45 +370,6 @@ format_steps :: proc(b: ^strings.Builder, steps: []tape.Step) {
 	}
 }
 
-Plan_Pin :: struct {
-	route:       string,
-	framing:     string,
-	parallel:    bool,
-	hint:        string,
-	demand_kind: string,
-	format:      string,
-	owned:       bool,
-}
-
-@(require_results)
-plan_pin_of :: proc "contextless" (decision: ^Decision) -> Plan_Pin {
-	if decision == nil {
-		return {}
-	}
-	return {
-		route       = ROUTE_NAMES[decision.kind],
-		framing     = FRAMING_NAMES[decision.framing],
-		parallel    = decision.parallel,
-		hint        = hint_name_of(decision.kind),
-		demand_kind = DEMAND_KIND_NAMES[decision.demand_mode],
-		format      = decision.entry.name,
-	}
-}
-
-destroy_plan_pin :: proc(pin: ^Plan_Pin, allocator := context.allocator) {
-	if pin == nil {
-		return
-	}
-	if pin.owned {
-		delete(pin.route, allocator)
-		delete(pin.framing, allocator)
-		delete(pin.hint, allocator)
-		delete(pin.demand_kind, allocator)
-		delete(pin.format, allocator)
-	}
-	pin^ = {}
-}
-
 // Runtime execution actuals collected ONLY when `--explain-analyze` (or REPL `:analyze`) is active.
 Exec_Stats :: struct {
 	source:          string,
@@ -535,168 +479,4 @@ explain_analyze_to :: proc(b: ^strings.Builder, stats: ^Exec_Stats) {
 		fmt.sbprintf(b, " fallback=%s", stats.fallback_reason)
 	}
 	strings.write_byte(b, '\n')
-}
-
-@(require_results)
-explain_pin_json :: proc(decision: ^Decision, allocator := context.allocator, stats: ^Exec_Stats = nil) -> string {
-	pin := plan_pin_of(decision)
-	buf := make([dynamic]u8, 0, 256 if stats != nil else 160, allocator)
-	append(&buf, `{"route":`)
-	_ = append_json_string(&buf, pin.route)
-	append(&buf, `,"framing":`)
-	_ = append_json_string(&buf, pin.framing)
-	append(&buf, `,"parallel":true,"hint":` if pin.parallel else `,"parallel":false,"hint":`)
-	_ = append_json_string(&buf, pin.hint)
-	append(&buf, `,"demand_kind":`)
-	_ = append_json_string(&buf, pin.demand_kind)
-	append(&buf, `,"format":`)
-	_ = append_json_string(&buf, pin.format)
-	if stats != nil {
-		append(&buf, `,"analyze":{`)
-		af := true
-		_ = jb_field_str(&buf, &af, "source", stats.source if stats.source != "" else "<input>")
-		_ = jb_field_u64(&buf, &af, "bytes_in", stats.bytes_in)
-		_ = jb_field_u64(&buf, &af, "bytes_scanned", stats.bytes_scanned)
-		_ = jb_field_u64(&buf, &af, "nodes_built", stats.nodes_built)
-		_ = jb_field_u64(&buf, &af, "records_scanned", stats.records_scanned)
-		_ = jb_field_u64(&buf, &af, "records_matched", stats.records_matched)
-		_ = jb_field_u64(&buf, &af, "rows_pruned", stats.rows_pruned)
-		num_buf: [256]u8
-		_ = jb_str(&buf, fmt.bprintf(
-			num_buf[:],
-			`,"elapsed_ms":%.3f,"stages_ms":{{"read":%.3f,"plan":%.3f,"parse":%.3f,"eval":%.3f,"write":%.3f}}`,
-			stats.elapsed_ms,
-			stats.read_ms,
-			stats.plan_ms,
-			stats.parse_ms,
-			stats.eval_ms,
-			stats.write_ms,
-		))
-		_ = jb_key(&buf, &af, "fallback_reason")
-		if stats.fallback_reason != "" {
-			_ = jb_json_string(&buf, stats.fallback_reason)
-		} else {
-			_ = jb_str(&buf, "null")
-		}
-		append(&buf, '}')
-	}
-	append(&buf, "}\n")
-	return string(buf[:])
-}
-
-@(require_results)
-parse_plan_pin_json :: proc(src: string, allocator := context.allocator) -> (pin: Plan_Pin, ok: bool) {
-	doc, berr := json.build(transmute([]u8)src, .Json, {dups = .Refuse}, allocator)
-	if berr != nil {
-		return {}, false
-	}
-	defer tape.destroy(&doc)
-	if len(doc.nodes) == 0 || doc.nodes[tape.ROOT].kind != .Object {
-		return {}, false
-	}
-
-	Field_Bit :: enum u8 { Route, Framing, Parallel, Hint, Demand_Kind, Format }
-	res := Plan_Pin{owned = true}
-	seen: bit_set[Field_Bit; u8]
-	ok_parse := false
-	defer if !ok_parse {
-		destroy_plan_pin(&res, allocator)
-	}
-
-	read_pin_str :: proc(doc: ^tape.Document, v: tape.Node_Index, seen: ^bit_set[Field_Bit; u8], bit: Field_Bit, dst: ^string, alloc: runtime.Allocator) -> bool {
-		if bit in seen^ || doc.nodes[v].kind != .String {
-			return false
-		}
-		dst^ = tape.node_text_read(doc.format, doc.src, doc.nodes[v], alloc) or_return
-		seen^ += {bit}
-		return true
-	}
-
-	end := tape.node_after(&doc, tape.ROOT)
-	kbuf: [32]u8
-	for k := tape.ROOT + 1; k < end; k = tape.node_after(&doc, k + 1) {
-		v := k + 1
-		key := tape.node_text(&doc, k, kbuf[:]) or_return
-		switch key {
-		case "route":       if !read_pin_str(&doc, v, &seen, .Route, &res.route, allocator) { return {}, false }
-		case "framing":     if !read_pin_str(&doc, v, &seen, .Framing, &res.framing, allocator) { return {}, false }
-		case "hint":        if !read_pin_str(&doc, v, &seen, .Hint, &res.hint, allocator) { return {}, false }
-		case "demand_kind": if !read_pin_str(&doc, v, &seen, .Demand_Kind, &res.demand_kind, allocator) { return {}, false }
-		case "format":      if !read_pin_str(&doc, v, &seen, .Format, &res.format, allocator) { return {}, false }
-		case "parallel":
-			vk := doc.nodes[v].kind
-			if .Parallel in seen || (vk != .True && vk != .False) {
-				return {}, false
-			}
-			res.parallel = vk == .True
-			seen += {.Parallel}
-		case "analyze":
-			if doc.nodes[v].kind != .Object {
-				return {}, false
-			}
-		case:
-			return {}, false
-		}
-	}
-	if seen != {.Route, .Framing, .Parallel, .Hint, .Demand_Kind, .Format} {
-		return {}, false
-	}
-	ok_parse = true
-	return res, true
-}
-
-@(private = "file")
-pin_thread_equiv :: proc "contextless" (expected, actual: Plan_Pin) -> (route_equiv, hint_equiv: bool) {
-	if expected.route == actual.route {
-		return true, expected.hint == actual.hint
-	}
-	// `records_parallel` <-> `records_serial` differs only by worker threads.
-	if (expected.route == "records_parallel" && actual.route == "records_serial") ||
-	   (expected.route == "records_serial" && actual.route == "records_parallel") {
-		return true, expected.hint == actual.hint
-	}
-	// `spine_parallel` (`spine_split`) <-> `scan`, `whole` (`none`), or `fold` (`fold`) with identical demand differs only by worker threads.
-	is_serial_spine_alt :: #force_inline proc "contextless" (p: Plan_Pin) -> bool {
-		return ((p.route == "scan" || p.route == "whole") && p.hint == "none") || (p.route == "fold" && p.hint == "fold")
-	}
-	if expected.demand_kind == actual.demand_kind &&
-	   ((expected.route == "spine_parallel" && expected.hint == "spine_split" && is_serial_spine_alt(actual)) ||
-	    (is_serial_spine_alt(expected) && actual.route == "spine_parallel" && actual.hint == "spine_split")) {
-		return true, true
-	}
-	return false, expected.hint == actual.hint
-}
-
-@(require_results)
-compare_plan_pin :: proc(expected, actual: Plan_Pin, diff_out: ^strings.Builder = nil, ignore_parallel := false) -> bool {
-	matched := true
-	check_str :: proc(b: ^strings.Builder, matched: ^bool, field, exp, got: string) {
-		if exp == got {
-			return
-		}
-		if b != nil {
-			if !matched^ {
-				strings.write_string(b, "; ")
-			}
-			fmt.sbprintf(b, "expected %s %s, got %s", field, exp, got)
-		}
-		matched^ = false
-	}
-	route_ok, hint_ok := false, false
-	if ignore_parallel {
-		route_ok, hint_ok = pin_thread_equiv(expected, actual)
-	}
-	if !route_ok {
-		check_str(diff_out, &matched, "route", expected.route, actual.route)
-	}
-	check_str(diff_out, &matched, "framing", expected.framing, actual.framing)
-	if !ignore_parallel {
-		check_str(diff_out, &matched, "parallel", "true" if expected.parallel else "false", "true" if actual.parallel else "false")
-	}
-	if !hint_ok {
-		check_str(diff_out, &matched, "hint", expected.hint, actual.hint)
-	}
-	check_str(diff_out, &matched, "demand_kind", expected.demand_kind, actual.demand_kind)
-	check_str(diff_out, &matched, "format", expected.format, actual.format)
-	return matched
 }

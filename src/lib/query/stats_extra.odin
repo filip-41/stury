@@ -13,6 +13,7 @@ Bivariate_Op :: enum u8 {
 	Linreg,
 }
 
+@(private)
 Scale_Op :: enum u8 {
 	Fractions,
 	Zscore,

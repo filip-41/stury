@@ -13,7 +13,7 @@ import "stury:lib/ops/build"
 // place in the text.
 
 // The records of a text of a JSON spec, which `records_open` makes and each call of `records_validate`,
-// `records_find` or `records_scan` reads in batches, as `tape.Records` says.
+// `records_next` or `records_scan` reads in batches, as `tape.Records` says.
 Records :: struct {
 	using records: tape.Records,
 	spec:          Spec,
@@ -35,7 +35,7 @@ Records :: struct {
 	// The reads of the spec and `LAX` the records were opened with, which `records_open` picks, so that a caller of one
 	// spec links the walks of that spec alone.
 	validate_as:   Records_Validate,
-	find_as:       Records_Find,
+	next_as:       Records_Next,
 	scan_as:       Records_Scan,
 }
 
@@ -44,7 +44,7 @@ Records :: struct {
 @(private = "file")
 Records_Validate :: #type proc(r: ^Records, out: []tape.Record, allocator: runtime.Allocator) -> int
 @(private = "file")
-Records_Find :: #type proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read: tape.Read_Options, allocator: runtime.Allocator) -> int
+Records_Next :: #type proc(r: ^Records, out: []tape.Record, allocator: runtime.Allocator) -> int
 @(private = "file")
 Records_Scan :: #type proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, allocator: runtime.Allocator) -> int
 
@@ -52,7 +52,7 @@ Records_Scan :: #type proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record
 @(private = "file")
 Records_Reads :: struct {
 	validate: Records_Validate,
-	find:     Records_Find,
+	next:     Records_Next,
 	scan:     Records_Scan,
 }
 
@@ -60,8 +60,6 @@ Records_Reads :: struct {
 #assert(offset_of(Walk(.Json5, build.Scanner, false, build.SCANNER_CAPS), gaps) == offset_of(Walk(.Json, hook.No_Hooks, true, hook.NO_HOOKS_CAPS), gaps))
 #assert(size_of(Walk(.Json5, build.Builder, false, build.BUILDER_CAPS)) <= size_of(Walk(.Json, hook.No_Hooks, true, hook.NO_HOOKS_CAPS)))
 #assert(offset_of(Walk(.Json5, build.Builder, false, build.BUILDER_CAPS), gaps) == offset_of(Walk(.Json, hook.No_Hooks, true, hook.NO_HOOKS_CAPS), gaps))
-#assert(size_of(Walk(.Json5, build.Finder, false, build.FINDER_CAPS)) <= size_of(Walk(.Json, hook.No_Hooks, true, hook.NO_HOOKS_CAPS)))
-#assert(offset_of(Walk(.Json5, build.Finder, false, build.FINDER_CAPS), gaps) == offset_of(Walk(.Json, hook.No_Hooks, true, hook.NO_HOOKS_CAPS), gaps))
 
 // A record's walk reads at most this far past its line, so a value that runs on past its line is refused after a
 // bounded read, while every block the walk reads within the line has its bytes ahead.
@@ -101,7 +99,7 @@ records_open :: #force_inline proc(src: []u8, framing := tape.Framing.Lines, spe
 	case .Jsonc: chosen = records_reads_of(.Jsonc, true)
 	case .Json5: chosen = records_reads_of(.Json5, true)
 	}
-	r.validate_as, r.find_as, r.scan_as = chosen.validate, chosen.find, chosen.scan
+	r.validate_as, r.next_as, r.scan_as = chosen.validate, chosen.next, chosen.scan
 	return
 }
 
@@ -111,8 +109,8 @@ records_reads_of :: #force_inline proc "contextless" ($S: Spec, $LAX: bool) -> R
 		validate = proc(r: ^Records, out: []tape.Record, allocator: runtime.Allocator) -> int {
 			return records_validate_as(r, out, S, LAX, allocator)
 		},
-		find = proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read: tape.Read_Options, allocator: runtime.Allocator) -> int {
-			return records_find_as(r, path, out, answers, S, LAX, read, allocator)
+		next = proc(r: ^Records, out: []tape.Record, allocator: runtime.Allocator) -> int {
+			return records_next_as(r, out, S, LAX, allocator)
 		},
 		scan = proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, allocator: runtime.Allocator) -> int {
 			return records_scan_as(r, demand, out, docs, S, LAX, read, allocator)
@@ -133,18 +131,16 @@ records_validate :: #force_inline proc(r: ^Records, out: []tape.Record, allocato
 	return r.validate_as(r, out, allocator)
 }
 
-// Reads the next records of `r` into `out`, and for each the first value `path` reaches in it into the same place of
-// `answers`, as `find` reads its bytes alone, with every offset from the text's first byte. Returns how many it filled,
-// at most the shorter of the two slices, and fewer once the records have ended. Under `.Elements` and `.Members` the
-// walk reads each value to its end whatever `read.stop_early` says, as the next starts there. Allocates as `find` does.
-// Needs `READ_STACK` bytes of stack and faults on a thread with less.
+// Reads the next records of `r` into `out`, with every offset from the text's first byte. Returns how many it filled,
+// at most `len(out)`, and fewer once the records have ended. Needs `READ_STACK` bytes of stack and faults on a thread
+// with less.
 @(require_results)
-records_find :: #force_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> (n: int) {
-	if r.find_as == nil {
+records_next :: #force_inline proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
+	if r.next_as == nil {
 		return 0
 	}
 	hook.probe_stack(READ_STACK)
-	return r.find_as(r, path, out, answers, read, allocator)
+	return r.next_as(r, out, allocator)
 }
 
 // Reads the next records of `r` into `out`, and for each the document of its nodes the paths of `demand` reach into the
@@ -176,16 +172,15 @@ records_validate_one :: #force_inline proc(r: ^Records, out: []tape.Record, $S: 
 }
 
 @(private)
-records_find_one :: #force_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
+records_next_one :: #force_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	when !LAX {
 		if r.framing == .Lines && r.opts.pieces == nil && r.opts.budget.memory == 0 && r.max_bytes == 0 && r.quarantine == nil {
-			return records_find_lines(r, path, out, answers, S, read, caller)
+			return records_next_lines(r, out, S, caller)
 		}
 	}
-	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (u64, u64, bool) { return record_frame_of(r, S, LAX, build.Finder, a) }
-	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk { return record_walked(container_of(r, Records, "records"), S, LAX, lo, cut, alone, h, regs, a, ctx, build.finder_hook) }
-	rewalk :: proc "contextless" (h: ^build.Finder, lo: u64) -> hook.Walk_Result { regs: hook.Regs; return walk_again((^Walk(S, build.Finder, LAX, build.FINDER_CAPS))(h.walk), h.src, lo, &regs, build.finder_hook) }
-	return build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, tape.number_respell, rewalk, frame, walk)
+	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (u64, u64, bool) { return record_frame_of(r, S, LAX, hook.No_Hooks, a) }
+	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk { return record_walked(container_of(r, Records, "records"), S, LAX, lo, cut, alone, h, regs, a, ctx, hook.no_hook) }
+	return build.records_next(r, out, &FORMATS[S], &RULES, caller, frame, walk)
 }
 
 @(private)

@@ -23,7 +23,7 @@ expr_refs_local_path :: proc(e: ^Expr, max_depth: int) -> bool {
 }
 
 // Feeds one document (either a framed record row, an unframed JSON/YAML/CBOR array, or a single object) into `run`.
-run_doc :: proc(run: ^Run, root: query.Value, is_framed_row: bool, emit: Emit_Proc, data: rawptr) -> query.Run_End {
+run_doc :: proc(run: ^Run, root: query.Value, is_framed_row: bool, emit: query.Emit_Proc, data: rawptr) -> query.Run_End {
 	h := run.h
 	run.err_msg = ""
 	eval_ctx_destroy_err(&run.ec)
@@ -131,7 +131,7 @@ run_doc :: proc(run: ^Run, root: query.Value, is_framed_row: bool, emit: Emit_Pr
 
 	// Standalone `FROM UNNEST(expr)` streaming directly from root or top-level array rows.
 	if s.from.source == .Unnest {
-		feed_one_unnest :: proc(run: ^Run, tbl: Table_Ref, row_val: query.Value, emit: Emit_Proc, data: rawptr) -> query.Run_End {
+		feed_one_unnest :: proc(run: ^Run, tbl: Table_Ref, row_val: query.Value, emit: query.Emit_Proc, data: rawptr) -> query.Run_End {
 			h := run.h
 			local_row := [1]query.Value{row_val}
 			prev_rows := run.ec.rows
@@ -351,7 +351,7 @@ run_doc :: proc(run: ^Run, root: query.Value, is_framed_row: bool, emit: Emit_Pr
 }
 
 // Feeds a single input row from the main source into `run`.
-run_row :: proc(run: ^Run, row: query.Value, emit: Emit_Proc, data: rawptr) -> query.Run_End {
+run_row :: proc(run: ^Run, row: query.Value, emit: query.Emit_Proc, data: rawptr) -> query.Run_End {
 	h := run.h
 	run.err_msg = ""
 	eval_ctx_destroy_err(&run.ec)
@@ -407,7 +407,7 @@ run_row :: proc(run: ^Run, row: query.Value, emit: Emit_Proc, data: rawptr) -> q
 }
 
 // Finalizes any grouped/sorted/distinct/CTE pipeline and emits all remaining rows.
-run_finish :: proc(run: ^Run, emit: Emit_Proc, data: rawptr) -> query.Run_End {
+run_finish :: proc(run: ^Run, emit: query.Emit_Proc, data: rawptr) -> query.Run_End {
 	if run == nil || run.finished {
 		return .Done
 	}
@@ -436,7 +436,7 @@ run_finish :: proc(run: ^Run, emit: Emit_Proc, data: rawptr) -> query.Run_End {
 // ---- Row and pipeline processing
 
 @(private)
-process_joined_tuple :: proc(run: ^Run, s: ^Select_Stmt, tuple: []query.Value, need_buf: bool, emit: Emit_Proc, data: rawptr) -> query.Run_End {
+process_joined_tuple :: proc(run: ^Run, s: ^Select_Stmt, tuple: []query.Value, need_buf: bool, emit: query.Emit_Proc, data: rawptr) -> query.Run_End {
 	if !tick_step(&run.ec) {
 		return run.ec.end
 	}
@@ -532,7 +532,7 @@ process_joined_tuple :: proc(run: ^Run, s: ^Select_Stmt, tuple: []query.Value, n
 }
 
 @(private)
-emit_checked :: #force_inline proc(run: ^Run, val: query.Value, emit: Emit_Proc, data: rawptr) -> query.Run_End {
+emit_checked :: #force_inline proc(run: ^Run, val: query.Value, emit: query.Emit_Proc, data: rawptr) -> query.Run_End {
 	h := run.h
 	if h.tainted || query.value_has_partial(val) {
 		query.release(h, val)

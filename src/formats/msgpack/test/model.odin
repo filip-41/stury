@@ -57,7 +57,7 @@ msgpack_model_load_and_dump_roundtrip :: proc(t: ^testing.T) {
 	nested_bytes := testkit.hex("81 a6 6e6573746564 93 01 c3 c0", context.allocator) // {"nested": [1, true, nil]}
 	defer delete(nested_bytes)
 	ref_doc, berr := msgpack.build(nested_bytes)
-	defer msgpack.destroy(&ref_doc)
+	defer tape.destroy(&ref_doc)
 	testing.expect_value(t, berr, nil)
 
 	fix: testkit.Model_Complex_Fixture

@@ -210,7 +210,8 @@ read_parallel_list :: proc(
 	if root_rec.kind != .Slice && root_rec.kind != .Dynamic {
 		return false
 	}
-	pool := Block_Pool{backing = caller, limit = opts.budget.memory, held = initial_held}
+	pool: Block_Pool
+	block_pool_init(&pool, caller, opts, initial_held)
 	list := Parallel_List{owner = root_rec, dest = uintptr(target), depth = 1}
 	return parallel_list_workers(src, format, rules, plan, list, parts, dups, uopts, opts, caller, class, &pool, made, H, walk_part, data)
 }
@@ -250,12 +251,12 @@ read_parallel_spine :: proc(
 	defer if made {
 		destroy_temp_plan(plan)
 	}
-	pool := Block_Pool{backing = caller, limit = opts.budget.memory}
+	pool: Block_Pool
+	block_pool_init(&pool, caller, opts)
 	scratch_backing := hook.scratch_backing(opts, caller)
 	// In `.Direct` mode `caller` is the unbudgeted runtime heap, so rollback cannot OOM partway under tight `opts.scratch`.
 	undo_scratch := caller if class == .Direct else scratch_backing
-	lscratch := Locked_Scratch{backing = scratch_backing, pool = &pool}
-	scratch := locked_scratch_allocator(&lscratch)
+	scratch := pool.scratch
 	prefix_block := Worker_Block{pool = &pool, last = -1, next = BLOCK_MIN}
 	prefix_alloc := worker_block_allocator(&prefix_block) if class == .Blocks else caller
 	frames: [FRAME_ROOM]Frame = ---
@@ -298,7 +299,7 @@ read_parallel_spine :: proc(
 		if perr == nil {
 			perr = probe.err
 		}
-		if pool.refused || perr != nil {
+		if block_pool_refused(&pool) || perr != nil {
 			return abort(&probe.inner, regs, target, undo_scratch, need_settle)
 		}
 		return true
@@ -353,7 +354,7 @@ read_parallel_spine :: proc(
 	if serr == nil {
 		serr = probe.err
 	}
-	if serr != nil || pool.refused {
+	if serr != nil || block_pool_refused(&pool) {
 		return abort(&probe.inner, regs, target, undo_scratch, true)
 	}
 	return true
@@ -384,11 +385,7 @@ parallel_list_workers :: proc(
 	elem_meta := &plan.meta[list.owner.meta]
 	elem_size := int(elem_meta.size)
 	elem_align := max(int(elem_meta.align), 1)
-	scratch_backing := hook.scratch_backing(opts, caller)
-	lscratch := Locked_Scratch{backing = scratch_backing, pool = pool}
-	// On hosted non-Wasm targets with no memory budget, thread-safe runtime heap allocators need no mutex.
-	unlocked_scratch := opts.budget.memory == 0 && hook.is_thread_safe_heap(scratch_backing)
-	scratch := scratch_backing if unlocked_scratch else locked_scratch_allocator(&lscratch)
+	scratch := pool.scratch
 	outs: [MAX_PARALLEL_PARTS]Worker_Out = ---
 	intrinsics.mem_zero(&outs[0], n_parts * size_of(Worker_Out))
 	flags := reader_flags(dups, uopts, made) + {.Worker_List}
@@ -487,7 +484,7 @@ parallel_list_workers :: proc(
 			runtime.mem_free_with_size(l.data, l.cap * elem_size, scratch)
 		}
 	}
-	ok := !pool.refused
+	ok := !block_pool_refused(pool)
 	total := 0
 	for k in 0 ..< n_parts {
 		if outs[k].failed {
@@ -510,7 +507,7 @@ parallel_list_workers :: proc(
 			need = total * elem_size
 			aerr: runtime.Allocator_Error
 			if class == .Blocks {
-				final_bytes, aerr = pool_alloc_locked(pool, need, elem_align)
+				final_bytes, aerr = runtime.mem_alloc_non_zeroed(need, elem_align, pool.backing)
 			} else {
 				final_bytes, aerr = runtime.mem_alloc_non_zeroed(need, elem_align, caller)
 			}

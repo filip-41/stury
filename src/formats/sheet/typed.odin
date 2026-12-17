@@ -27,10 +27,16 @@ check :: proc(
 	opts := schema_check.Options{},
 	sink: ^schema_check.Sink = nil,
 	allocator := context.allocator,
-	sheet_opts := Sheet_Options{},
 ) -> schema_check.Result {
+	if spec > max(Spec) {
+		return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
+	}
+	sheet_opts, ok := opts.format.(tape.Sheet_Options)
+	if !ok && opts.format != nil {
+		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = tape.Bad_Option{"format"}}}
+	}
 	fopts: tape.Format_Options
-	if sheet_opts.sheet != "" || sheet_opts.no_header || sheet_opts.all_sheets || sheet_opts.header_row != 0 || sheet_opts.flags != {} || sheet_opts.selector != .Sheet {
+	if ok {
 		fopts = sheet_opts
 	}
 	return schema_check.check_via_build(src, plan, spec, opts, sink, allocator, build_no_map, fopts)

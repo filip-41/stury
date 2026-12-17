@@ -172,16 +172,3 @@ code_points_before :: proc "contextless" (w: ^Code_Walk, s: string, pos: int) ->
 	w.pos = pos
 	return w.n
 }
-
-// The byte where code point `idx` starts, or the end of `s`.
-code_point_start :: proc "contextless" (w: ^Code_Walk, s: string, idx: int) -> int {
-	for w.pos > 0 && w.n > idx {
-		w.pos -= 1
-		w.n -= int(s[w.pos] & 0xC0 != 0x80)
-	}
-	for w.pos < len(s) && (w.n < idx || s[w.pos] & 0xC0 == 0x80) {
-		w.n += int(s[w.pos] & 0xC0 != 0x80)
-		w.pos += 1
-	}
-	return w.pos
-}

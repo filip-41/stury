@@ -601,9 +601,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 
 	dir := o.schema_ref if o.schema_ref != "" else filepath.dir(path)
 	if dir == "" { dir = "." }
-	is_diff_two_schema := o.command == .Diff && o.old_schema != "" && o.new_schema != ""
-	is_schema_diff_single := o.command == .Schema && o.schema_verb == .Diff && (o.old_schema != "" || o.new_schema != "") && !(o.old_schema != "" && o.new_schema != "") && len(o.files) == 1
-	schema_from := ((o.command == .Schema && o.schema_verb != .Check && !is_schema_diff_single) || is_diff_two_schema) && o.has_from
+	schema_from := o.command == .Schema && o.has_from
 	sp := o.from_spec if schema_from else engine.spec_of_id(.Json)
 	if !schema_from {
 		if dsp, _, ok := detect_path_format(path); ok { sp = dsp }
@@ -670,8 +668,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		d: engine.Schema_Description
 		if is_ddl {
 			derr: ddl.Error
-			tmeta: ddl.Table_Meta
-			d, derr = ddl.compile_description(data, {table_name = o.schema_table, as_array = o.schema_as_array}, alloc, &tmeta)
+			d, derr = ddl.compile_description(data, {table_name = o.schema_table, as_array = o.schema_as_array}, alloc)
 			if derr.kind != .None {
 				if derr.kind == .No_Table && derr.table != "" {
 					fmt.wprintf(stderr_w, "stury: error: schema %s: table %q not found in SQL DDL\n", path, derr.table)
@@ -683,22 +680,23 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 				ddl.error_destroy(&derr)
 				return nil, false
 			}
-			defer ddl.table_meta_destroy(&tmeta)
-			if tmeta.uncompiled_checks > 0 {
-				if strict_ddl_checks {
-					engine.destroy_schema_description(&d)
-					fmt.wprintf(stderr_w, "stury: error: schema %s has %d unsupported CHECK constraint(s) that cannot be enforced\n", path, tmeta.uncompiled_checks)
-					return nil, false
+			if sext, is_sql := d.ext.(engine.Sql_Table_Ext); is_sql {
+				if sext.uncompiled_checks > 0 {
+					if strict_ddl_checks {
+						engine.destroy_schema_description(&d)
+						fmt.wprintf(stderr_w, "stury: error: schema %s has %d unsupported CHECK constraint(s) that cannot be enforced\n", path, sext.uncompiled_checks)
+						return nil, false
+					}
+					if stderr_w.procedure != nil {
+						fmt.wprintf(stderr_w, "stury: warning: schema %s has %d unsupported CHECK constraint(s) ignored\n", path, sext.uncompiled_checks)
+					}
 				}
-				if stderr_w.procedure != nil {
-					fmt.wprintf(stderr_w, "stury: warning: schema %s has %d unsupported CHECK constraint(s) ignored\n", path, tmeta.uncompiled_checks)
+				if sext.table_count > 1 && o.schema_table == "" && stderr_w.procedure != nil {
+					fmt.wprintf(stderr_w, "stury: warning: schema %s defines %d tables; using first table %q (use --table NAME to select another)\n", path, sext.table_count, sext.table_name)
 				}
-			}
-			if tmeta.table_count > 1 && o.schema_table == "" && stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: warning: schema %s defines %d tables; using first table %q (use --table NAME to select another)\n", path, tmeta.table_count, tmeta.table_name)
-			}
-			if ddl_table_out != nil && tmeta.table_name != "" {
-				ddl_table_out^ = strings.clone(tmeta.table_name, alloc)
+				if ddl_table_out != nil && sext.table_name != "" {
+					ddl_table_out^ = strings.clone(sext.table_name, alloc)
+				}
 			}
 		} else {
 			xerr: xsd.Error
@@ -709,12 +707,12 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 					_ = print_tape_error(stderr_w, path, berr, data, xml_sp)
 					return nil, false
 				}
-				xmeta: xsd.Schema_Meta
-				defer xsd.schema_meta_destroy(&xmeta)
-				d, xerr = xsd.compile_xsd(&xdoc, {budget = o.budget}, alloc, &xmeta)
+				d, xerr = xsd.compile_xsd(&xdoc, {budget = o.budget}, alloc)
 				tape.destroy_document(&xdoc)
-				if xerr.kind == .None && xmeta.root_candidates > 1 && stderr_w.procedure != nil {
-					fmt.wprintf(stderr_w, "stury: warning: schema %s defines %d root elements; using %q\n", path, xmeta.root_candidates, xmeta.root_element)
+				if xerr.kind == .None && stderr_w.procedure != nil {
+					if xext, is_xml := d.ext.(engine.Xml_Schema_Ext); is_xml && xext.root_candidates > 1 {
+						fmt.wprintf(stderr_w, "stury: warning: schema %s defines %d root elements; using %q\n", path, xext.root_candidates, xext.root_element)
+					}
 				}
 			} else {
 				d, xerr = xsd.compile_dtd(data, {budget = o.budget}, alloc)

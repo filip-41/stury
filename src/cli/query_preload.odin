@@ -159,7 +159,7 @@ load_one_aux_source :: proc(
 	if !explicit_aux {
 		sp, fr, _ = resolve_input_spec(o, open_path, v.data, alloc)
 	}
-	// Never leak the main input's global `--sheet`/`--range`/`--table`/`--all-sheets`/`--header-row`
+	// Never leak the main input's sheet fragment or `--all-sheets`/`--header-row`
 	// into aux sources; per-source `path#Sheet` fragments select only that aux source's sheet/range.
 	aux_o := o^
 	aux_o.sheet_in = sheet_opts_from_fragment(frag) if has_frag else {}

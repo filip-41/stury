@@ -13,7 +13,7 @@ import "stury:lib/ops/edit"
 import "stury:testkit"
 
 @(private)
-Edit_Callback :: #type proc(ov: ^html.Overlay, doc: ^html.Document) -> html.Edit_Error
+Edit_Callback :: #type proc(ov: ^html.Overlay, doc: ^tape.Document) -> html.Edit_Error
 
 @(private)
 edited :: proc(src: string, fn: Edit_Callback, spec := html.Spec.Fragment, opts := html.Edit_Options{}, build_opts := html.Options{}) -> (out_str: string, err: html.Edit_Error) {
@@ -29,7 +29,7 @@ edited :: proc(src: string, fn: Edit_Callback, spec := html.Spec.Fragment, opts 
 		}
 		return "", edit.refuse(.No_Document, "build error")
 	}
-	defer html.destroy(&doc)
+	defer tape.destroy(&doc)
 	ov: html.Overlay
 	html.edit_init(&ov, &doc, alloc) or_return
 	defer html.edit_destroy(&ov)
@@ -65,7 +65,7 @@ expect_edited_refusal :: proc(t: ^testing.T, src: string, kind: edit.Refusal_Kin
 }
 
 @(private)
-at_node :: proc(doc: ^html.Document, path: ..string) -> html.Node_Index {
+at_node :: proc(doc: ^tape.Document, path: ..string) -> tape.Node_Index {
 	node, _ := testkit.member_at(doc, path, .First)
 	return node
 }
@@ -83,7 +83,7 @@ SRC :: "<div id=a>\n  <p class=x>t</p>\n  <br>\n  <script>run()</script>\n</div>
 set_writes_content_and_keeps_tags :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	expect_edited(t, SRC, "<div id=a>\n  <p class=x>new &amp; <b>more</b></p>\n  <br>\n  <script>if (a < b && c) go()</script>\n</div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, SRC, "<div id=a>\n  <p class=x>new &amp; <b>more</b></p>\n  <br>\n  <script>if (a < b && c) go()</script>\n</div>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hp := edit.handle_for_base(ov, at_node(d, "div", "p")) or_return
 		edit.set(ov, hp, edit.val_raw("new &amp; <b>more</b>")) or_return
 		hs := edit.handle_for_base(ov, at_node(d, "div", "script")) or_return
@@ -95,11 +95,11 @@ set_writes_content_and_keeps_tags :: proc(t: ^testing.T) {
 set_escapes_string_and_writes_object_as_elements :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	expect_edited(t, SRC, "<div id=a>\n  <p class=x>a&lt;b &amp; c</p>\n  <br>\n  <script>run()</script>\n</div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, SRC, "<div id=a>\n  <p class=x>a&lt;b &amp; c</p>\n  <br>\n  <script>run()</script>\n</div>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hp := edit.handle_for_base(ov, at_node(d, "div", "p")) or_return
 		return edit.set(ov, hp, edit.val_string("a<b & c"))
 	})
-	expect_edited(t, SRC, "<div id=a><i>1</i><q></q>t<s>true</s><s>u</s><hr></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, SRC, "<div id=a><i>1</i><q></q>t<s>true</s><s>u</s><hr></div>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hd := edit.handle_for_base(ov, at_node(d, "div")) or_return
 		hi := edit.new_node(ov, edit.val_int(1)) or_return
 		hq := edit.new_node(ov, edit.val_null()) or_return
@@ -111,7 +111,7 @@ set_escapes_string_and_writes_object_as_elements :: proc(t: ^testing.T) {
 		entries := [?]edit.Object_Entry{{key = "i", value = hi}, {key = "q", value = hq}, {key = "#text", value = ht}, {key = "s", value = hs}, {key = "hr", value = hhr}}
 		return edit.set(ov, hd, edit.val_object(entries[:]))
 	})
-	expect_edited(t, "<pre>\n\nx</pre><textarea></textarea>", "<pre>\n\ny</pre><textarea>&lt;b&gt;</textarea>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, "<pre>\n\nx</pre><textarea></textarea>", "<pre>\n\ny</pre><textarea>&lt;b&gt;</textarea>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hpre := edit.handle_for_base(ov, at_node(d, "pre")) or_return
 		edit.set(ov, hpre, edit.val_string("\ny")) or_return
 		htxa := edit.handle_for_base(ov, at_node(d, "textarea")) or_return
@@ -126,20 +126,20 @@ an_object_reads_back_in_its_element :: proc(t: ^testing.T) {
 	TABLE :: "<table><tr><td>1</td></tr></table>"
 
 	// Valid `<tbody><tr><td>2</td></tr></tbody>` inside `<table>`, insert sibling `<tr>`, refuse direct `<tr>`.
-	expect_edited(t, TABLE, "<table><tbody><tr><td>2</td></tr></tbody></table>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, TABLE, "<table><tbody><tr><td>2</td></tr></tbody></table>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		htbl := edit.handle_for_base(ov, at_node(d, "table")) or_return
 		htd := edit.new_node(ov, edit.val_int(2)) or_return
 		htr := edit.new_node(ov, edit.val_object({{key = "td", value = htd}})) or_return
 		htb := edit.new_node(ov, edit.val_object({{key = "tr", value = htr}})) or_return
 		return edit.set(ov, htbl, edit.val_object({{key = "tbody", value = htb}}))
 	})
-	expect_edited(t, TABLE, "<table><tr><td>1</td></tr><tr><td>5</td></tr></table>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, TABLE, "<table><tr><td>1</td></tr><tr><td>5</td></tr></table>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		htb := edit.handle_for_base(ov, at_node(d, "table", "tbody")) or_return
 		htd := edit.new_node(ov, edit.val_int(5)) or_return
 		_, ierr := edit.insert_member(ov, htb, 1, "tr", edit.val_object({{key = "td", value = htd}}))
 		return ierr
 	})
-	expect_edited_refusal(t, TABLE, .Unspellable_Value, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited_refusal(t, TABLE, .Unspellable_Value, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		htbl := edit.handle_for_base(ov, at_node(d, "table")) or_return
 		htd := edit.new_node(ov, edit.val_int(2)) or_return
 		htr := edit.new_node(ov, edit.val_object({{key = "td", value = htd}})) or_return
@@ -151,7 +151,7 @@ an_object_reads_back_in_its_element :: proc(t: ^testing.T) {
 set_array_text_base_ref_and_document :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	expect_edited(t, SRC, "<div id=a>\n  <p>1</p>\n  <p></p>\n  <p><i>2</i></p>\n  <br>\n  <script>run()</script>\n</div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, SRC, "<div id=a>\n  <p>1</p>\n  <p></p>\n  <p><i>2</i></p>\n  <br>\n  <script>run()</script>\n</div>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hp := edit.handle_for_base(ov, at_node(d, "div", "p")) or_return
 		e0 := edit.new_node(ov, edit.val_int(1)) or_return
 		e1 := edit.new_node(ov, edit.val_null()) or_return
@@ -159,17 +159,17 @@ set_array_text_base_ref_and_document :: proc(t: ^testing.T) {
 		e2 := edit.new_node(ov, edit.val_object({{key = "i", value = hi}})) or_return
 		return edit.set(ov, hp, edit.val_array({e0, e1, e2}))
 	})
-	expect_edited(t, "<div><a></a> hi <b></b></div>", "<div><a></a>1 &lt; 2<b></b></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, "<div><a></a> hi <b></b></div>", "<div><a></a>1 &lt; 2<b></b></div>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		ht := edit.handle_for_base(ov, at_node(d, "div", "#text")) or_return
 		return edit.set(ov, ht, edit.val_string("1 < 2"))
 	})
-	expect_edited_refusal(t, "<div><a></a> hi <b></b></div>", .Text_Markup, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited_refusal(t, "<div><a></a> hi <b></b></div>", .Text_Markup, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		ht := edit.handle_for_base(ov, at_node(d, "div", "#text")) or_return
 		hc := edit.new_node(ov, edit.val_int(1)) or_return
 		return edit.set(ov, ht, edit.val_object({{key = "c", value = hc}}))
 	})
 	// Move nodes via `val_base_ref`: `<script>` rawtext moved into `<p>` gets escaped cleanly!
-	expect_edited(t, "<div><section><p>1</p></section><span>2</span><script>a<b</script></div>", "<div><section><p>a&lt;b</p></section><span><p>1</p></span><script>a<b</script></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, "<div><section><p>1</p></section><span>2</span><script>a<b</script></div>", "<div><section><p>a&lt;b</p></section><span><p>1</p></span><script>a<b</script></div>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hspan := edit.handle_for_base(ov, at_node(d, "div", "span")) or_return
 		edit.set(ov, hspan, edit.val_base_ref(at_node(d, "div", "section"))) or_return
 		hp := edit.handle_for_base(ov, at_node(d, "div", "section", "p")) or_return
@@ -180,7 +180,7 @@ set_array_text_base_ref_and_document :: proc(t: ^testing.T) {
 		t,
 		"<!DOCTYPE html>\n<html lang=en><head><title>T</title></head>\n<body>\n<p>x</p>\n</body></html>\n",
 		"<!DOCTYPE html>\n<html lang=en><head><title>A &amp; B</title></head>\n<body>\n<p>x</p>\n<p>y</p>\n</body></html>\n",
-		proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			ht := edit.handle_for_base(ov, at_node(d, "html", "head", "title")) or_return
 			edit.set(ov, ht, edit.val_string("A & B")) or_return
 			hb := edit.handle_for_base(ov, at_node(d, "html", "body")) or_return
@@ -224,11 +224,11 @@ read_on_whitespace_past_ignored_tags :: proc(t: ^testing.T) {
 		res, cerr := html.commit(&ov, nil, {}, context.temp_allocator)
 		testing.expect_value(t, cerr, nil)
 		testing.expect_value(t, string(res.bytes), c.want)
-		ans, ferr := html.find(res.bytes, c.steps)
-		testing.expect_value(t, ferr, nil)
-		read_doc, rerr := html.build(res.bytes, .Html, {}, context.temp_allocator)
+		dem, _ := tape.demand_of({c.steps}, allocator = context.temp_allocator)
+		read_doc, rerr := html.scan(res.bytes, &dem, .Html, {}, {}, context.temp_allocator)
 		testing.expect_value(t, rerr, nil)
-		testing.expectf(t, ans.outcome == .Found && testkit.token_text(&read_doc, html.answer_node(ans)) == c.value, "%q reads back other than %q", string(res.bytes), c.value)
+		ans_node, pres, has := tape.answer({&read_doc, nil}, 0, 0)
+		testing.expectf(t, has && pres == .Found && testkit.scalar_text(&read_doc, ans_node) == c.value, "%q reads back other than %q", string(res.bytes), c.value)
 	}
 }
 
@@ -270,14 +270,14 @@ an_edit_replaces_bytes_of_its_element_alone :: proc(t: ^testing.T) {
 			strings.write_string(&g.b, s.close)
 		}
 	}
-	names :: proc(doc: ^html.Document, v: html.Node_Index, into: ^[dynamic]string) {
+	names :: proc(doc: ^tape.Document, v: tape.Node_Index, into: ^[dynamic]string) {
 		if doc.nodes[v].kind != .Object {
 			return
 		}
 		r := reader(doc)
-		c, _, _ := html.children(r, v, context.temp_allocator)
+		c, _, _ := tape.children(r, v, context.temp_allocator)
 		for {
-			kn, child_v, p := html.next_child(r, &c, .Group)
+			kn, child_v, p := tape.next_child(r, &c, .Group)
 			if p != .Found {
 				break
 			}
@@ -285,24 +285,24 @@ an_edit_replaces_bytes_of_its_element_alone :: proc(t: ^testing.T) {
 			names(doc, child_v, into)
 		}
 	}
-	members :: proc(doc: ^html.Document, v: html.Node_Index, into: ^[dynamic]html.Node_Index) {
+	members :: proc(doc: ^tape.Document, v: tape.Node_Index, into: ^[dynamic]tape.Node_Index) {
 		if doc.nodes[v].kind != .Object {
 			return
 		}
 		r := reader(doc)
-		c, _, _ := html.children(r, v, context.temp_allocator)
+		c, _, _ := tape.children(r, v, context.temp_allocator)
 		for {
-			kn, child_v, p := html.next_child(r, &c, .Group)
+			kn, child_v, p := tape.next_child(r, &c, .Group)
 			if p != .Found {
 				break
 			}
-			if testkit.scalar_text(doc, kn) != html.TEXT_KEY {
+			if testkit.scalar_text(doc, kn) != tape.TEXT_KEY {
 				append(into, child_v)
 			}
 			members(doc, child_v, into)
 		}
 	}
-	index_path :: proc(doc: ^html.Document, from, target: html.Node_Index, into: ^[dynamic]int) -> bool {
+	index_path :: proc(doc: ^tape.Document, from, target: tape.Node_Index, into: ^[dynamic]int) -> bool {
 		if from == target {
 			return true
 		}
@@ -310,10 +310,10 @@ an_edit_replaces_bytes_of_its_element_alone :: proc(t: ^testing.T) {
 			return false
 		}
 		r := reader(doc)
-		c, _, _ := html.children(r, from, context.temp_allocator)
+		c, _, _ := tape.children(r, from, context.temp_allocator)
 		idx := 0
 		for {
-			_, child_v, p := html.next_child(r, &c, .Group)
+			_, child_v, p := tape.next_child(r, &c, .Group)
 			if p != .Found {
 				break
 			}
@@ -326,15 +326,15 @@ an_edit_replaces_bytes_of_its_element_alone :: proc(t: ^testing.T) {
 		}
 		return false
 	}
-	follow :: proc(doc: ^html.Document, idxs: []int) -> html.Node_Index {
-		n := html.ROOT
+	follow :: proc(doc: ^tape.Document, idxs: []int) -> tape.Node_Index {
+		n := tape.ROOT
 		r := reader(doc)
 		for idx in idxs {
-			c, _, _ := html.children(r, n, context.temp_allocator)
+			c, _, _ := tape.children(r, n, context.temp_allocator)
 			for _ in 0 ..< idx {
-				_, _, _ = html.next_child(r, &c, .Group)
+				_, _, _ = tape.next_child(r, &c, .Group)
 			}
-			_, n, _ = html.next_child(r, &c, .Group)
+			_, n, _ = tape.next_child(r, &c, .Group)
 		}
 		return n
 	}
@@ -354,15 +354,15 @@ an_edit_replaces_bytes_of_its_element_alone :: proc(t: ^testing.T) {
 		src := strings.to_string(g.b)
 		doc, err := html.build(transmute([]u8)src, .Html, {}, context.temp_allocator)
 		testing.expect_value(t, err, nil)
-		elements := make([dynamic]html.Node_Index, context.temp_allocator)
-		members(&doc, html.ROOT, &elements)
+		elements := make([dynamic]tape.Node_Index, context.temp_allocator)
+		members(&doc, tape.ROOT, &elements)
 		for v in elements {
 			key := testkit.scalar_text(&doc, v - 1)
 			if key == "html" || key == "body" || key == "head" {
 				continue
 			}
 			idxs := make([dynamic]int, context.temp_allocator)
-			index_path(&doc, html.ROOT, v, &idxs)
+			index_path(&doc, tape.ROOT, v, &idxs)
 			for value in ([?]string{"Z\n", "Z"}) {
 				ov: html.Overlay
 				testing.expect_value(t, html.edit_init(&ov, &doc, context.temp_allocator), nil)
@@ -433,47 +433,47 @@ edits_repeated_names_attrs_renames_and_reorders :: proc(t: ^testing.T) {
 
 	// Reach 2nd `<b>`, 2nd `#text`, and insert `<b>` at index 4.
 	MIX :: "<div>hello <b k=1>bold</b> tail<b>x</b><i>y</i></div>"
-	expect_edited(t, MIX, "<div>hello <b k=1>bold</b> tail<b>y</b><i>y</i></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, MIX, "<div>hello <b k=1>bold</b> tail<b>y</b><i>y</i></div>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		b1, _ := nth_member(d, at_node(d, "div"), "b", 1)
 		hb1 := edit.handle_for_base(ov, b1) or_return
 		return edit.set(ov, hb1, edit.val_string("y"))
 	})
-	expect_edited(t, MIX, "<div>hello <b k=1>bold</b> T<b>x</b><i>y</i></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, MIX, "<div>hello <b k=1>bold</b> T<b>x</b><i>y</i></div>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		t1, _ := nth_member(d, at_node(d, "div"), "#text", 1)
 		ht1 := edit.handle_for_base(ov, t1) or_return
 		return edit.set(ov, ht1, edit.val_string(" T"))
 	})
-	expect_edited(t, MIX, "<div>hello <b k=1>bold</b> tail<b>x</b><b>n</b><i>y</i></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, MIX, "<div>hello <b k=1>bold</b> tail<b>x</b><b>n</b><i>y</i></div>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
 		_, ierr := edit.insert_member(ov, hdiv, 4, "b", edit.val_string("n"))
 		return ierr
 	})
 
 	// Rename respells tags & refuses non-lowercase HTML name.
-	expect_edited(t, "<DIV><P>1</P><li>2</div>", "<section><h1>1</h1><dd>2</section>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, "<DIV><P>1</P><li>2</div>", "<section><h1>1</h1><dd>2</section>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
 		edit.rename_member(ov, hdiv, "p", "h1") or_return
 		edit.rename_member(ov, hdiv, "li", "dd") or_return
 		hroot := edit.ensure_root(ov) or_return
 		return edit.rename_member(ov, hroot, "div", "section")
 	})
-	expect_edited_refusal(t, "<div></div>", .Bad_Name, proc(ov: ^html.Overlay, _: ^html.Document) -> html.Edit_Error {
+	expect_edited_refusal(t, "<div></div>", .Bad_Name, proc(ov: ^html.Overlay, _: ^tape.Document) -> html.Edit_Error {
 		hroot := edit.ensure_root(ov) or_return
 		return edit.rename_member(ov, hroot, "div", "Section")
 	})
 
 	// Capitalized existing attribute `<div K=1>` keeps its capital `K=2`, while NEW uppercase attr `M=1` is refused!
-	expect_edited(t, "<div K=1></div>", "<div K=2></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, "<div K=1></div>", "<div K=2></div>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
 		return edit.set_fact(ov, hdiv, .Attribute, {"2"}, "K")
 	})
-	expect_edited_refusal(t, "<div K=1></div>", .Bad_Name, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited_refusal(t, "<div K=1></div>", .Bad_Name, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
 		return edit.set_fact(ov, hdiv, .Attribute, {"2"}, "NEWCAP")
 	})
 
 	// Fact edits: inline comment, update/add/delete attributes, bad comment refusal.
-	expect_edited(t, "<div x=0 y='1'><a>1</a><b>2</b></div>", "<div y='9' z=\"2\"><a>1</a><!-- after a --><b>2</b></div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, "<div x=0 y='1'><a>1</a><b>2</b></div>", "<div y='9' z=\"2\"><a>1</a><!-- after a --><b>2</b></div>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		ha := edit.handle_for_base(ov, at_node(d, "div", "a")) or_return
 		edit.set_fact(ov, ha, .Comment_Inline, {"after a"}) or_return
 		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
@@ -481,17 +481,17 @@ edits_repeated_names_attrs_renames_and_reorders :: proc(t: ^testing.T) {
 		edit.set_fact(ov, hdiv, .Attribute, {"9"}, "y") or_return
 		return edit.set_fact(ov, hdiv, .Attribute, {"2"}, "z")
 	})
-	expect_edited_refusal(t, "<div></div>", .Fact_No_Place, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited_refusal(t, "<div></div>", .Fact_No_Place, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
 		return edit.set_fact(ov, hdiv, .Comment, {"a --> b"})
 	})
 
 	// Reorder child elements & refuse reorder on `#text`-holding element.
-	expect_edited(t, SRC, "<div id=a>\n  <br>\n  <p class=x>t</p>\n  <script>run()</script>\n</div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, SRC, "<div id=a>\n  <br>\n  <p class=x>t</p>\n  <script>run()</script>\n</div>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
 		return edit.reorder(ov, hdiv, {1, 0, 2})
 	})
-	expect_edited_refusal(t, "<p>a<b>x</b>c<i>y</i></p>", .Layout_Reflow_Needed, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited_refusal(t, "<p>a<b>x</b>c<i>y</i></p>", .Layout_Reflow_Needed, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hp := edit.handle_for_base(ov, at_node(d, "p")) or_return
 		return edit.reorder(ov, hp, {0, 3, 2, 1})
 	})
@@ -501,7 +501,7 @@ edits_repeated_names_attrs_renames_and_reorders :: proc(t: ^testing.T) {
 		t,
 		"<!DOCTYPE html>\n<html><head><title>T</title></head>\n<body>\n<p id=a class=x>Hi <b>there</b></p>\n<ul><li>1<li>2</ul>\n<br>\n</body></html>\n",
 		"<!DOCTYPE html>\n<html><head><title>T</title></head>\n<body>\n<p class=\"y z\">Hi <b>there</b></p>\n<ul><li>1<li>2</ul>\n<br>\n</body></html>\n",
-		proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			hp := edit.handle_for_base(ov, at_node(d, "html", "body", "p")) or_return
 			edit.set_fact(ov, hp, .Attribute, {"y z"}, "class") or_return
 			return edit.del_fact(ov, hp, .Attribute, "id")
@@ -509,7 +509,7 @@ edits_repeated_names_attrs_renames_and_reorders :: proc(t: ^testing.T) {
 		.Html,
 	)
 
-	inf_doc, inf_err := html.build(transmute([]u8)string("<a>12</a><b>true</b><i></i>"), .Html, {format = html.Xml_Options{infer = true}}, context.temp_allocator)
+	inf_doc, inf_err := html.build(transmute([]u8)string("<a>12</a><b>true</b><i></i>"), .Html, {format = tape.Xml_Options{infer = true}}, context.temp_allocator)
 	testing.expect_value(t, inf_err, nil)
 	testing.expect_value(t, inf_doc.nodes[at_node(&inf_doc, "html", "body", "a")].kind, tape.Kind.Number)
 	testing.expect_value(t, inf_doc.nodes[at_node(&inf_doc, "html", "body", "b")].kind, tape.Kind.True)
@@ -523,30 +523,30 @@ void_element_attr_edit_preserves_following_whitespace :: proc(t: ^testing.T) {
 
 	// Editing an attribute on a void `<img>` (both `.Replaced` null+fact and `.Ancestor` fact-only)
 	// must NOT excise the following whitespace `#text` node before `<b>`.
-	expect_edited(t, `<p><img src=a.png alt=""> <b>y</b></p>`, `<p><img src=b.png alt=""> <b>y</b></p>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, `<p><img src=a.png alt=""> <b>y</b></p>`, `<p><img src=b.png alt=""> <b>y</b></p>`, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		himg := edit.handle_for_base(ov, at_node(d, "p", "img")) or_return
 		edit.set(ov, himg, edit.val_null()) or_return
 		return edit.set_fact(ov, himg, .Attribute, {"b.png"}, "src")
 	})
-	expect_edited(t, `<p><img src=a.png alt=""> <b>y</b></p>`, `<p><img src=b.png alt=""> <b>y</b></p>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, `<p><img src=a.png alt=""> <b>y</b></p>`, `<p><img src=b.png alt=""> <b>y</b></p>`, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		himg := edit.handle_for_base(ov, at_node(d, "p", "img")) or_return
 		return edit.set_fact(ov, himg, .Attribute, {"b.png"}, "src")
 	})
 
 	// Full document mode (`<!DOCTYPE html>...`) with `<br>` and foreign self-closing `<path/>`.
-	expect_edited(t, `<!DOCTYPE html><html><body><p><br> <b>y</b></p></body></html>`, `<!DOCTYPE html><html><body><p><br class="sep"> <b>y</b></p></body></html>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, `<!DOCTYPE html><html><body><p><br> <b>y</b></p></body></html>`, `<!DOCTYPE html><html><body><p><br class="sep"> <b>y</b></p></body></html>`, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hbr := edit.handle_for_base(ov, at_node(d, "html", "body", "p", "br")) or_return
 		edit.set(ov, hbr, edit.val_null()) or_return
 		return edit.set_fact(ov, hbr, .Attribute, {"sep"}, "class")
 	}, .Html)
-	expect_edited(t, `<svg><path d="M0"/> <rect/></svg>`, `<svg><path d="M1"/> <rect/></svg>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, `<svg><path d="M0"/> <rect/></svg>`, `<svg><path d="M1"/> <rect/></svg>`, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hp := edit.handle_for_base(ov, at_node(d, "svg", "path")) or_return
 		edit.set(ov, hp, edit.val_null()) or_return
 		return edit.set_fact(ov, hp, .Attribute, {"M1"}, "d")
 	})
 
 	// Repeated HTML elements wrapping child elements: attribute update via grouped array `Base_Ref` splices cleanly.
-	expect_edited(t, `<div><a class="ad" href="/a"><span>1</span></a><a class="ad" href="/b"><span>2</span></a></div>`, `<div><a class="ad" href="/a"><span>1</span></a><a class="ad" href="/sale"><span>2</span></a></div>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, `<div><a class="ad" href="/a"><span>1</span></a><a class="ad" href="/b"><span>2</span></a></div>`, `<div><a class="ad" href="/a"><span>1</span></a><a class="ad" href="/sale"><span>2</span></a></div>`, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		div := at_node(d, "div")
 		a0, _ := nth_member(d, div, "a", 0)
 		a1, _ := nth_member(d, div, "a", 1)
@@ -571,10 +571,10 @@ deep_html_edit_verification_iterative_and_fast :: proc(t: ^testing.T) {
 	for i in 0 ..< 16 { fmt.sbprintf(&b, "<e%d>v%d</e%d>", i, i, i) }
 	for _ in 0 ..< DEPTH { strings.write_string(&b, "</div>") }
 
-	out, cerr := edited(strings.to_string(b), proc(ov: ^html.Overlay, doc: ^html.Document) -> html.Edit_Error {
-		cur := html.ROOT
+	out, cerr := edited(strings.to_string(b), proc(ov: ^html.Overlay, doc: ^tape.Document) -> html.Edit_Error {
+		cur := tape.ROOT
 		for _ in 0 ..< DEPTH {
-			next, p := html.member({doc, nil}, cur, "div")
+			next, p := tape.member({doc, nil}, cur, "div")
 			if p != .Found { return edit.refuse(.Bad_Path, "missing div") }
 			cur = next
 		}
@@ -629,13 +629,13 @@ html_edit_regression_fixes :: proc(t: ^testing.T) {
 		strings.write_string(&b, "<ul><li>one<li>two</ul>")
 		for _ in 0 ..< 12 { strings.write_string(&b, "</div>") }
 		res, ok := testkit.run_edit(t, HTML_FRAG_OPS, strings.to_string(b), proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
-			cur := html.ROOT
+			cur := tape.ROOT
 			for _ in 0 ..< 12 {
-				next, p := html.member({doc, nil}, cur, "div")
+				next, p := tape.member({doc, nil}, cur, "div")
 				testing.expect_value(t, p, tape.Presence.Found)
 				cur = next
 			}
-			ul, p_ul := html.member({doc, nil}, cur, "ul")
+			ul, p_ul := tape.member({doc, nil}, cur, "ul")
 			testing.expect_value(t, p_ul, tape.Presence.Found)
 			li0, _ := nth_member(doc, ul, "li", 0)
 			h_li0, herr := edit.handle_for_base(ov, li0)
@@ -649,13 +649,13 @@ html_edit_regression_fixes :: proc(t: ^testing.T) {
 	}
 
 	// 2. HTML5 attribute verification uses ASCII-only case folding (Unicode U+017F `ſ` does NOT fold to `s`).
-	expect_edited(t, `<div s="1" ſ="2"><p>a</p></div>`, `<div s="1" ſ="20"><p>a</p></div>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, `<div s="1" ſ="2"><p>a</p></div>`, `<div s="1" ſ="20"><p>a</p></div>`, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
 		return edit.set_fact(ov, hdiv, .Attribute, {"20"}, "ſ")
 	})
 
 	// 3. Comments containing NUL are refused by `holds_comment` / `pre_check_overlay`.
-	expect_edited_refusal(t, "<div></div>", .Fact_No_Place, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited_refusal(t, "<div></div>", .Fact_No_Place, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
 		return edit.set_fact(ov, hdiv, .Comment, {"a\x00b"})
 	})
@@ -671,14 +671,14 @@ html_edit_regression_fixes :: proc(t: ^testing.T) {
 	}
 
 	// 5. Materialized subtrees escape attribute values (`"`, `&`, `\u00A0`) and validate attribute names.
-	expect_edited(t, "<div><p>old</p></div>", `<div><p>old</p><section><span title="say &quot;hi&quot; &amp; ok">hi</span></section></div>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, "<div><p>old</p></div>", `<div><p>old</p><section><span title="say &quot;hi&quot; &amp; ok">hi</span></section></div>`, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
 		h_child := edit.new_node(ov, edit.val_string("hi")) or_return
 		edit.set_fact(ov, h_child, .Attribute, {`say "hi" & ok`}, "title") or_return
 		_, err := edit.insert_member(ov, hdiv, 1, "section", edit.val_object({{key = "span", value = h_child}}))
 		return err
 	})
-	expect_edited_refusal(t, "<div><p>old</p></div>", .Bad_Name, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited_refusal(t, "<div><p>old</p></div>", .Bad_Name, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
 		h_child := edit.new_node(ov, edit.val_string("hi")) or_return
 		edit.set_fact(ov, h_child, .Attribute, {"v"}, "bad=name") or_return
@@ -693,7 +693,7 @@ multi_run_text_direct_overlay_guard_and_indexed_edit :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
 	// 1. Direct overlay delta deleting `#text` and inserting `#text` on a multi-run element must be refused with `.Text_Markup`.
-	expect_edited_refusal(t, "<p>a<b>b</b>c</p>", .Text_Markup, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited_refusal(t, "<p>a<b>b</b>c</p>", .Text_Markup, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hp := edit.handle_for_base(ov, at_node(d, "p")) or_return
 		edit.del_member(ov, hp, tape.TEXT_KEY) or_return
 		_, ierr := edit.insert_member(ov, hp, 0, tape.TEXT_KEY, edit.val_string("replaced"))
@@ -701,7 +701,7 @@ multi_run_text_direct_overlay_guard_and_indexed_edit :: proc(t: ^testing.T) {
 	})
 
 	// 2. Editing a single indexed `#text` run (`."#text"[0]`) preserves sibling elements and remaining text runs.
-	expect_edited(t, "<p>a<b>b</b>c</p>", "<p>X<b>b</b>c</p>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, "<p>a<b>b</b>c</p>", "<p>X<b>b</b>c</p>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		ht := edit.handle_for_base(ov, at_node(d, "p", tape.TEXT_KEY)) or_return
 		return edit.set(ov, ht, edit.val_string("X"))
 	})
@@ -719,14 +719,14 @@ html_edit_delete_mixed_content_child_and_attr_swap :: proc(t: ^testing.T) {
 		{"<p>a<b>b</b>c<i>d</i></p>", "<p>ac<i>d</i></p>"},
 		{"<p><b>b</b></p>", "<p></p>"},
 	}) {
-		expect_edited(t, c[0], c[1], proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		expect_edited(t, c[0], c[1], proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			hp := edit.handle_for_base(ov, at_node(d, "p")) or_return
 			return edit.del_member(ov, hp, "b")
 		})
 	}
 
 	// 2. Swapping repeated sibling elements with attributes moves attributes with elements.
-	expect_edited(t, `<div><v a="1">1</v><v a="2">2</v></div>`, `<div><v a="2">2</v><v a="1">1</v></div>`, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, `<div><v a="1">1</v><v a="2">2</v></div>`, `<div><v a="2">2</v><v a="1">1</v></div>`, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		it, p, _ := tape.children(tape.Reader{doc = d}, at_node(d, "div"), context.temp_allocator, .Group)
 		defer tape.destroy_children(&it)
 		if p != .Found { return edit.refuse(.Bad_Handle, "missing div children") }
@@ -749,7 +749,7 @@ html_edit_grouped_replace_and_li_reverse :: proc(t: ^testing.T) {
 		t,
 		`<ul><li data-id="1"><a href="/one">One</a></li><li data-id="2"><a href="/two">Two</a></li></ul>`,
 		`<ul><li data-id="2"><a href="/two">Two</a></li><li data-id="1"><a href="/one">One</a></li></ul>`,
-		proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			ul := at_node(d, "ul")
 			li0, _ := nth_member(d, ul, "li", 0)
 			li1, _ := nth_member(d, ul, "li", 1)
@@ -765,7 +765,7 @@ html_edit_grouped_replace_and_li_reverse :: proc(t: ^testing.T) {
 		t,
 		`<div><p class="x">a</p><p class="y">b</p></div>`,
 		`<div><p>1</p><p>2</p></div>`,
-		proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			div := at_node(d, "div")
 			p0, _ := nth_member(d, div, "p", 0)
 			h0 := edit.handle_for_base(ov, p0) or_return

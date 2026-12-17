@@ -8,6 +8,7 @@ import "base:intrinsics"
 // (~45-55 KiB of code per type in `-o:speed`). Each generic wrapper emits only a tiny comparator thunk
 // calling the shared `sort_bytes` (introsort) or `stable_sort_bytes` (stack-buffered / in-place merge sort).
 
+@(private)
 Compare_Proc :: #type proc(a, b, user: rawptr) -> bool
 
 @(private = "file")
@@ -71,7 +72,25 @@ stable_by :: proc(s: []$T, less: proc(a, b: T) -> bool) {
 	stable_sort_bytes(raw_data(s), len(s), size_of(T), cmp, rawptr(less))
 }
 
+// Stably sorts `s` in place according to `less`, passing `user` to each comparison.
+stable_by_with_data :: proc(s: []$T, less: proc(a, b: T, user: rawptr) -> bool, user: rawptr) {
+	if len(s) <= 1 || size_of(T) == 0 {
+		return
+	}
+	Ctx :: struct {
+		fn:   proc(a, b: T, user: rawptr) -> bool,
+		user: rawptr,
+	}
+	ctx := Ctx{fn = less, user = user}
+	cmp :: proc(a, b, p: rawptr) -> bool {
+		c := (^Ctx)(p)
+		return c.fn((^T)(a)^, (^T)(b)^, c.user)
+	}
+	stable_sort_bytes(raw_data(s), len(s), size_of(T), cmp, &ctx)
+}
+
 // In-place O(n log n) worst-case introsort over `count` elements of `size` bytes at `base`.
+@(private)
 sort_bytes :: proc(base: rawptr, count, size: int, less: Compare_Proc, user: rawptr = nil) {
 	if count <= 1 || size <= 0 {
 		return
@@ -85,6 +104,7 @@ sort_bytes :: proc(base: rawptr, count, size: int, less: Compare_Proc, user: raw
 }
 
 // In-place, allocation-free stable merge sort over `count` elements of `size` bytes at `base`.
+@(private)
 stable_sort_bytes :: proc(base: rawptr, count, size: int, less: Compare_Proc, user: rawptr = nil) {
 	if count <= 1 || size <= 0 {
 		return

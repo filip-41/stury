@@ -81,9 +81,9 @@ tables_with_a_repeated_name_read_as_json_objects_do :: proc(t: ^testing.T) {
 				dups = build_dups,
 			}
 			table, terr := dsv.build(transmute([]u8)strings.to_string(csv), .Csv, opts)
-			defer dsv.destroy(&table)
+			defer tape.destroy(&table)
 			tree, jerr := json.build(transmute([]u8)strings.to_string(object), .Json, opts)
-			defer json.destroy(&tree)
+			defer tape.destroy(&tree)
 			if !testing.expectf(t, terr == nil && jerr == nil, "%v %v: %v, %v", header, build_dups, terr, jerr) {
 				continue
 			}

@@ -278,7 +278,7 @@ stury_schema_check :: proc "c" (
 
 	eff_dups := tape_opts.dups if (build_opts != nil && build_opts.dups_policy != STURY_DUPS_DEFAULT) else s.opts.dups
 	eff_budget := tape.merge_budget(s.opts.budget, tape_opts.budget) if build_opts != nil else s.opts.budget
-	copts := schema_check.Options{dups = eff_dups, budget = eff_budget}
+	copts := schema_check.Options{dups = eff_dups, budget = eff_budget, format = tape_opts.format}
 
 	sink: schema_check.Sink
 	sink_ptr: ^schema_check.Sink
@@ -295,10 +295,6 @@ stury_schema_check :: proc "c" (
 		copts,
 		sink_ptr,
 		heap_alloc,
-		tape_opts.format.(tape.Dsv_Options) or_else {},
-		{},
-		tape_opts.format.(tape.Xml_Options) or_else {},
-		tape_opts.format.(tape.Sheet_Options) or_else {},
 	)
 	defer schema_check.result_destroy(&res)
 

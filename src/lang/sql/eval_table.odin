@@ -59,7 +59,7 @@ Embed_Row_Emit_Ctx :: struct {
 	filter:   ^Expr,
 	wrap_col: string,
 	dst:      ^[dynamic]query.Value,
-	emit:     Emit_Proc,
+	emit:     query.Emit_Proc,
 	data:     rawptr,
 	end:      query.Run_End,
 	oom:      bool,
@@ -454,7 +454,7 @@ collect_table_rows :: proc(
 // ---- Deferred CTE, aux, and self-join execution
 
 @(private)
-exec_deferred_query :: proc(run: ^Run, emit: Emit_Proc, data: rawptr) -> query.Run_End {
+exec_deferred_query :: proc(run: ^Run, emit: query.Emit_Proc, data: rawptr) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 	s := run.prog.stmt
@@ -504,7 +504,7 @@ exec_materialized_stmt :: proc(
 	s: ^Select_Stmt,
 	ctes: []Cte_Table,
 	outer_rows: []query.Value,
-	emit: Emit_Proc,
+	emit: query.Emit_Proc,
 	data: rawptr,
 ) -> query.Run_End {
 	h := run.h

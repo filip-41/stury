@@ -7,7 +7,6 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
-String_Format  :: rules.String_Format
 String_Formats :: rules.String_Formats
 
 format_of :: rules.format_of

@@ -111,53 +111,6 @@ step_reach :: #force_inline proc "contextless" (step: tape.Step) -> u64 {
 	return 0
 }
 
-// Reports whether a later child at `step` can supersede an earlier child's answer (repeated key under `.Last`, or a
-// from-end array step).
-@(private, require_results)
-step_replaces :: #force_inline proc "contextless" (step: tape.Step, dups: tape.Duplicates) -> bool {
-	if _, named := step.(tape.Name); named {
-		return name_take(dups, true) == .Replace
-	}
-	return step_reach(step) > 0
-}
-
-// Reports whether `step` matches at most one child (`Name` under `.First`, or non-negative `Index`), so the path can
-// stop searching its container once matched.
-@(private, require_results)
-step_takes_one :: #force_inline proc "contextless" (step: tape.Step, dups: tape.Duplicates) -> bool {
-	#partial switch s in step {
-	case tape.Name:
-		return name_take(dups, true) == .Pass
-	case tape.Index:
-		return s >= 0
-	}
-	return false
-}
-
-// Reports whether `find` should skip elements on the first pass and replay the selected trailing elements once array
-// length is known. Worthwhile when `rewalks` is true, `steps[at]` starts from the end, and `steps[at + 1]` is a `Name`
-// (skipping whole elements beats comparing keys inside every element).
-@(private, require_results)
-step_replays :: #force_inline proc "contextless" (steps: []tape.Step, at: int, rewalks: bool) -> bool {
-	if !rewalks || at < 0 || at + 1 >= len(steps) {
-		return false
-	}
-	#partial switch s in steps[at] {
-	case tape.Index:
-		if s >= 0 {
-			return false
-		}
-	case tape.Slice:
-		if s.lo >= 0 {
-			return false
-		}
-	case:
-		return false
-	}
-	_, named := steps[at + 1].(tape.Name)
-	return named
-}
-
 // Emits `outcome` for every path terminating under demand node `to` of `dm`. `.Missing` resolves to `.Missing` past
 // a path's last `All` (attributed to `owner` when present) and `.Wrong_Kind` before it. Under `Descend`, missing or
 // wrong-kind values emit no answer.

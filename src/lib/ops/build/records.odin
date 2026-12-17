@@ -134,7 +134,7 @@ records_gap :: proc(r: ^tape.Records, m: ^hook.Memory_Budget, out: []tape.Record
 	r.index += 1
 	if KEEP_Q || r.quarantine == nil {
 		out[n] = {lo = skipped_rec.lo, hi = skipped_rec.hi, err = skipped_rec.err}
-		when !KEEP_Q {
+		when size_of(V) > 0 && !KEEP_Q {
 			vals[n] = empty
 		}
 		return n + 1, true
@@ -255,31 +255,25 @@ records_validate :: proc(r: ^tape.Records, out: []tape.Record, format: ^tape.For
 	return
 }
 
-// Reads the next records of `r` into `out` and for each stores the first value `path` reaches in `answers` (or
-// `.Missing` with no span for a faulting record). Returns how many slots it filled.
+// Reads the next records of `r` into `out` without building documents, judging each with no hooks.
+// When `r.quarantine != nil`, faulting records are routed there instead of `out`. Returns how many slots it filled.
 @(require_results)
-records_find :: proc(r: ^tape.Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, format: ^tape.Format, rules: ^tape.Rules, read: tape.Read_Options, caller: runtime.Allocator, respell: proc "contextless" (src: []u8, lo, hi: u64) -> u16, rewalk: proc "contextless" (h: ^Finder, lo: u64) -> hook.Walk_Result, $frame: Record_Frame, $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^Finder, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk) -> (n: int) {
+records_next :: proc(r: ^tape.Records, out: []tape.Record, format: ^tape.Format, rules: ^tape.Rules, caller: runtime.Allocator, $frame: Record_Frame, $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk) -> (n: int) {
 	defer tape.records_window_end(r)
-	steps, refused := find_path(format, r.opts, path)
-	if refused != nil {
-		records_stop(r, refused)
+	if !tape.validate_dups(format, r.opts) {
+		records_stop(r, tape.Bad_Option{"dups"})
 		return
 	}
-	// Under a framing other than `.Lines` and `.Seq` each record is read to its end, as the next starts there.
 	delimited := r.framing == .Lines || r.framing == .Seq
-	read := read
-	read.stop_early &&= delimited
-	limit := min(len(out), len(answers))
 	m: hook.Read_Budget
 	ctx := context
-	room: Find_Room = ---
-	f: Finder
-	defer finder_end(&f)
-	for n < limit {
+	h: hook.No_Hooks
+	regs: hook.Regs
+	for n < len(out) {
 		allocator := hook.read_budget(&m, r.opts, caller)
 		lo, cut, framed := frame(r, allocator)
 		if !framed {
-			if next_n, skipped := records_gap(r, &m.main, out, answers, n, tape.Span_Answer{outcome = .Missing}, false); skipped {
+			if next_n, skipped := records_gap(r, &m.main, out, []struct{}{}, n, {}, false); skipped {
 				n = next_n
 				continue
 			}
@@ -288,14 +282,9 @@ records_find :: proc(r: ^tape.Records, path: []tape.Step, out: []tape.Record, an
 		if delimited && cut < u64(len(r.src)) && reject_wide(r, lo, cut) {
 			break
 		}
-		if err := find_begin(&f, r.src, format, steps, r.opts.dups, read, respell, rewalk, &room, allocator); err != nil {
-			records_stop(r, hook.memory_budget_error(&m.main, err))
-			break
-		}
-		regs: hook.Regs
-		w := walk(r, lo, cut, false, &f, &regs, allocator, &ctx)
+		w := walk(r, lo, cut, false, &h, &regs, allocator, &ctx)
 		if !w.ok {
-			if next_n, skipped := records_gap(r, &m.main, out, answers, n, tape.Span_Answer{outcome = .Missing}, false); skipped {
+			if next_n, skipped := records_gap(r, &m.main, out, []struct{}{}, n, {}, false); skipped {
 				n = next_n
 				continue
 			}
@@ -306,24 +295,20 @@ records_find :: proc(r: ^tape.Records, path: []tape.Step, out: []tape.Record, an
 		}
 		if w.again {
 			allocator = hook.read_budget(&m, r.opts, caller)
-			if err := find_begin(&f, r.src, format, steps, r.opts.dups, read, respell, rewalk, &room, allocator, true); err != nil {
-				records_stop(r, hook.memory_budget_error(&m.main, err))
+			w.res = walk(r, lo, cut, true, &h, &regs, allocator, &ctx).res
+		}
+		_, err, _ := hook.walk_error(w.res, rules)
+		rec := tape.Record{lo = lo, hi = w.hi, err = hook.memory_budget_error(&m.main, err), key = r.key}
+		if rec.err != nil && r.quarantine != nil {
+			if !quarantine_record(r, rec) {
 				break
 			}
-			regs = {}
-			a := walk(r, lo, cut, true, &f, &regs, allocator, &ctx)
-			w.res, w.tolerated = a.res, a.tolerated
+			r.index += 1
+			continue
 		}
-		_, werr, _ := hook.walk_error(w.res, rules)
-		answer, err := finder_result(&f, werr, w.tolerated)
-		if err != nil {
-			answer = {outcome = .Missing}
-		}
-		if next_n, ok := records_emit_value(r, lo, w.hi, hook.memory_budget_error(&m.main, err), out, answers, n, answer); ok {
-			n = next_n
-		} else {
-			break
-		}
+		r.index += 1
+		out[n] = rec
+		n += 1
 	}
 	return
 }
@@ -345,6 +330,8 @@ records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record,
 	read.stop_early &&= delimited
 	limit := min(len(out), len(docs))
 	// The documents of the batch are in the records' block, which the last batch's documents leave.
+	// Cap speculative chunk size under tight `Budget.memory` so small records do not blow the budget on the default 64 KiB slab.
+	r.block.chunk_cap = u32(max(r.opts.budget.memory / 4, u64(1024))) if (r.opts.budget.memory > 0 && r.opts.budget.memory < 64 * 1024) else 0
 	block := tape.record_block_allocator(&r.block) if keep_block else tape.record_block_batch(&r.block, caller)
 	owner := doc_alloc if doc_alloc.procedure != nil else block
 	m: hook.Read_Budget
@@ -463,19 +450,6 @@ quarantine_record :: proc(r: ^tape.Records, rec: tape.Record) -> bool {
 		text = r.src[rec.lo:rec.hi]
 	}
 	return quarantine_add(r, {lo = rec.lo, hi = rec.hi, err = rec.err, text = text})
-}
-
-// Readies `f` for the next record: started when it is not, or when `fresh` or its levels are allocated, otherwise reset
-// with its room kept.
-@(private, require_results)
-find_begin :: #force_inline proc(f: ^Finder, src: []u8, format: ^tape.Format, path: []tape.Step, dups: tape.Duplicates, read: tape.Read_Options, respell: proc "contextless" (src: []u8, lo, hi: u64) -> u16, rewalk: proc "contextless" (h: ^Finder, lo: u64) -> hook.Walk_Result, room: ^Find_Room, allocator: runtime.Allocator, fresh := false) -> runtime.Allocator_Error {
-	if f.format == nil || f.block != nil || fresh {
-		finder_end(f)
-		f^ = {}
-		return finder_start(f, src, format, path, dups, read, respell, rewalk, room, allocator)
-	}
-	finder_reset(f, room)
-	return nil
 }
 
 // Ends the records with `err`, which no record holds.

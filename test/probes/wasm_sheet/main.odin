@@ -13,7 +13,7 @@ Row :: struct {
 }
 
 // Freestanding WebAssembly runtime probe exercising `sheet` (XLSX and ODS) across
-// `marshal`, `detect`, `validate`, `build`, `find`, `scan`, `records_scan`, `unmarshal`,
+// `marshal`, `detect`, `validate`, `build`, `scan`, `records_scan`, `unmarshal`,
 // and surgical `commit`.
 // Returns 0 on pass or a non-zero code identifying the first failure.
 @(export)
@@ -45,7 +45,6 @@ check_spec_roundtrip :: proc(spec: sheet.Spec, base_rc: i32) -> i32 {
 	if det, dok := sheet.detect(bin); !dok || det != spec { return base_rc + 1 }
 	if sheet.validate(bin, spec) != nil { return base_rc + 2 }
 	if rc := wu.check_build(sheet.build, bin, spec, base_rc + 3, {tape.Index(1), tape.Name("id")}, want_int = 200); rc != 0 { return rc }
-	if rc := wu.check_find(sheet.find, {{src = bin, path = {tape.Index(0), tape.Name("ok")}, spec = spec, want = .Kind, want_kind = .True}}, base_rc + 5); rc != 0 { return rc }
 
 	back: []Row
 	if sheet.unmarshal(bin, &back, spec) != nil { return base_rc + 6 }

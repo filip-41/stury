@@ -17,6 +17,7 @@ Builder_Checkpoint :: struct {
 }
 
 // Boundary between the speculative body and the prefix emitted after it.
+@(private)
 Builder_Mid :: struct {
 	node:   tape.Node_Index,
 	facts:  int,

@@ -2,9 +2,12 @@ package stury_tests
 
 import "core:strings"
 import "core:testing"
+import "stury:engine"
 import "stury:formats/json"
 import "stury:formats/yaml"
 import "stury:lib/core/tape"
+import "stury:lib/ops/diff"
+import "stury:lib/ops/edit"
 import "stury:lib/query"
 import "stury:stury"
 import "stury:testkit"
@@ -13,18 +16,18 @@ import "stury:testkit"
 edit_rename_member_and_reconcile_document :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// `rename_member` via `stury.ensure_root` + `stury.rename_member` + `stury.commit`.
+	// `rename_member` via `edit.ensure_root` + `edit.rename_member` + `stury.commit`.
 	doc, berr := stury.build(transmute([]u8)string(`{"old_key": 10, "keep": "ok"}`), json.Spec.Json)
 	testing.expect_value(t, berr, stury.Error(nil))
 	defer stury.destroy(&doc)
 
 	ov: stury.Overlay
-	testing.expect_value(t, stury.edit_init(&ov, &doc), stury.Edit_Error(nil))
-	defer stury.destroy(&ov)
+	testing.expect_value(t, edit.init(&ov, &doc), stury.Edit_Error(nil))
+	defer edit.destroy(&ov)
 
-	root, rerr := stury.ensure_root(&ov)
+	root, rerr := edit.ensure_root(&ov)
 	testing.expect_value(t, rerr, stury.Edit_Error(nil))
-	testing.expect_value(t, stury.rename_member(&ov, root, "old_key", "new_key"), stury.Edit_Error(nil))
+	testing.expect_value(t, edit.rename_member(&ov, root, "old_key", "new_key"), stury.Edit_Error(nil))
 
 	cres, cerr := stury.commit(&ov)
 	testing.expect_value(t, cerr, stury.Edit_Error(nil))
@@ -34,8 +37,8 @@ edit_rename_member_and_reconcile_document :: proc(t: ^testing.T) {
 
 	// `reconcile_edit_document` reconciles a mutated `query.Value` back onto an overlay and returns the new `Document`.
 	ov2: stury.Overlay
-	testing.expect_value(t, stury.edit_init(&ov2, &doc), stury.Edit_Error(nil))
-	defer stury.destroy(&ov2)
+	testing.expect_value(t, edit.init(&ov2, &doc), stury.Edit_Error(nil))
+	defer edit.destroy(&ov2)
 
 	h: query.Heap
 	query.heap_init(&h, context.allocator)
@@ -47,10 +50,13 @@ edit_rename_member_and_reconcile_document :: proc(t: ^testing.T) {
 	testing.expect_value(t, query.object_put(&h, &desired, query.text_borrowed("old_key"), query.int_value(99)), query.Status.Ok)
 	testing.expect_value(t, query.object_put(&h, &desired, query.text_borrowed("keep"), query.text_borrowed("updated")), query.Status.Ok)
 
-	new_doc, rec_res, rec_err := stury.reconcile_edit_document(&h, &ov2, desired)
+	rec_res, rec_err := engine.reconcile_edit(&h, &ov2, desired)
 	testing.expect_value(t, rec_err, stury.Edit_Error(nil))
-	defer stury.destroy(&new_doc)
 	defer stury.destroy(&rec_res)
+
+	new_doc, nerr := stury.build(rec_res.bytes, json.Spec.Jsonc)
+	testing.expect_value(t, nerr, stury.Error(nil))
+	defer stury.destroy(&new_doc)
 
 	node, pres := tape.member(tape.Reader{doc = &new_doc}, tape.ROOT, "old_key")
 	testing.expect_value(t, pres, tape.Presence.Found)
@@ -98,7 +104,7 @@ rfc6902_patch_and_rfc7396_merge_patch :: proc(t: ^testing.T) {
 
 	dp, dperr := stury.diff_to_patch(&doc_a, &doc_b)
 	testing.expect_value(t, dperr, nil)
-	defer stury.destroy(&dp)
+	defer diff.destroy_patch(&dp)
 	replayed, rerr := stury.patch_apply(&doc_a, dp.ops)
 	testing.expect_value(t, rerr, nil)
 	defer delete(replayed)

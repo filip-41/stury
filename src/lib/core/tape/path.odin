@@ -189,35 +189,10 @@ Duplicates :: enum u8 {
 	Group,
 }
 
-// Extra options specific to path reads (`find` and `scan`).
+// Extra options specific to path reads (`scan`).
 Read_Options :: struct {
 	stop_early:   bool, // stop walking once the answer is settled, without validating remaining bytes
 	keep_origins: bool, // retain per-record coordinate metadata (e.g. spreadsheet Sheet_Map for `--where`)
-}
-
-// Result of a document-free `find` query: the matched value's source span, or why no value was reached.
-Span_Answer :: struct {
-	lo, hi:    u64, // authored source span; zero when `.Missing`
-	kind:      Kind,
-	outcome:   Presence, // `.Found`, `.Wrong_Kind` (step could not enter), or `.Missing`
-	spelling:  u16,
-	head:      u8, // leading syntax bytes before the value payload (e.g. opening quote)
-	tail:      u8, // trailing syntax bytes after the value payload
-	tolerated: bool, // true if input broke a tolerated rule within the bytes inspected
-}
-
-#assert(size_of(Span_Answer) == 24)
-
-// Builds a scalar `Node` from a `.Found` scalar `Span_Answer` (`a.kind <= .Plain`, payload <= `max(u32)`) so format
-// readers (`node_text`, `node_number`) can decode it directly. Returns a zero `Node` if `a` is not `.Found` or its
-// delimiters exceed `a.hi - a.lo`.
-@(require_results)
-answer_node :: proc "contextless" (a: Span_Answer) -> Node {
-	delims := u64(a.head) + u64(a.tail)
-	if a.outcome != .Found || a.hi < a.lo || a.hi - a.lo < delims {
-		return {}
-	}
-	return {lo = a.lo + u64(a.head), n = u32(a.hi - a.lo - delims), kind = a.kind, role = .Value, spelling = a.spelling}
 }
 
 // Reports whether path `prefix` is the first steps of `full`.

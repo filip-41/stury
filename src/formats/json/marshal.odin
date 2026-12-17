@@ -14,7 +14,7 @@ import "stury:lib/ops/write"
 // The plan of a call is made and freed with it when none is given.
 
 // Writes `value`, of a type the plan takes, as a JSON text under `opts` in a buffer from `allocator` that the
-// caller owns, with the tokens a `Writer` takes. `plan` is the plan of `T` that `plan_make` made, which a call that
+// caller owns. `plan` is the plan of `T` that `plan_make` made, which a call that
 // writes many values of one type makes once, else nil. A `Raw` member or a `time.Time` outside years 0 to 9999 is
 // `Bad_Option` naming it, and a value with no JSON spelling, a non-finite float, is `Refused`.
 marshal :: proc(value: ^$T, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> (text: []u8, err: Write_Error) {
@@ -39,7 +39,7 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, opts: Write_Optio
 	fj: Fast_Json
 	oom_buf: [JSON_PRETTY_SLOP]u8 = ---
 	scratch := write.fast_start(&fj.fast, &oom_buf[0], allocator, sink) or_return
-	return write.fast_end(&fj.fast, marshal_out(&fj, value, T, opts, plan, scratch))
+	return write.fast_finish(&fj.fast, marshal_out(&fj, value, T, opts, plan, scratch))
 }
 
 @(private)
@@ -56,11 +56,6 @@ check_write_opts :: #force_inline proc "contextless" (opts: Write_Options) -> Wr
 @(private)
 check_marshal_opts :: #force_inline proc "contextless" (opts: Write_Options) -> Write_Error {
 	return write.check_options(0, 0, opts, {.Indent, .Sort_Keys, .Ascii, .Framing})
-}
-
-@(private)
-check_token_writer_opts :: #force_inline proc "contextless" (opts: Write_Options) -> Write_Error {
-	return write.check_options(0, 0, opts, {.Indent, .Ascii, .Framing})
 }
 
 // Bytes reserved ahead of the cursor for inline leaf values (numbers, short strings, booleans, null, RFC 3339).

@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:math/rand"
 import "core:strings"
 import "core:testing"
+import "stury:lib/core/tape"
 import "stury:formats/html"
 import "stury:testkit"
 import "stury:formats/xml"
@@ -80,12 +81,12 @@ random_markup_builds_the_shape_xml_builds :: proc(t: ^testing.T) {
 		}
 		src := transmute([]u8)strings.to_string(b)
 		for infer in ([2]bool{false, true}) {
-			hdoc, err := html.build(src, .Fragment, {format = html.Xml_Options{infer = infer}}, context.temp_allocator)
-			xdoc, xerr := xml.build(src, .Xml, {format = xml.Xml_Options{infer = infer}}, context.temp_allocator)
+			hdoc, err := html.build(src, .Fragment, {format = tape.Xml_Options{infer = infer}}, context.temp_allocator)
+			xdoc, xerr := xml.build(src, .Xml, {format = tape.Xml_Options{infer = infer}}, context.temp_allocator)
 			if testing.expectf(t, err == nil && xerr == nil, "%q: %v, %v", src, err, xerr) {
 				got, want := markup_shape(&hdoc), markup_shape(&xdoc)
 				testing.expectf(t, got == want, "%q\n html %s\n xml  %s", src, got, want)
-				testkit.values_agree(t, &hdoc, html.ROOT, &xdoc, xml.ROOT, {facts = {.Attribute, .Comment, .Instruction, .Instruction_Foot}}, "html vs xml")
+				testkit.values_agree(t, &hdoc, tape.ROOT, &xdoc, tape.ROOT, {facts = {.Attribute, .Comment, .Instruction, .Instruction_Foot}}, "html vs xml")
 			}
 		}
 	}

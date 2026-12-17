@@ -524,7 +524,7 @@ serve_check_and_convert_fmt :: proc(t: ^testing.T) {
 			// 4. Duplicate key refusal (`dups: "refuse"`)
 			{`{"id":7,"op":"check","from":"json","dups":"refuse","data":"{\"a\":1,\"a\":2}"}`, {`"ok":false`, `"code":"PARSE_ERROR"`}},
 			// 5. `convert` and `fmt`
-			{`{"id":8,"op":"convert","from":"yaml","to":"json","data":"b: 1\na: 2\n","compact":true,"sort_keys":true}`, {`"output":"{\"a\":2,\"b\":1}"`}},
+			{`{"id":8,"op":"fmt","from":"yaml","to":"json","data":"b: 1\na: 2\n","compact":true,"sort_keys":true}`, {`"output":"{\"a\":2,\"b\":1}"`}},
 			{`{"id":9,"op":"fmt","data":"{\"b\":1,\"a\":2}","indent":2,"sort_keys":true}`, {`"ok":true,"output":"{\n  \"a\": 2,\n  \"b\": 1\n}"`}},
 		}) {
 			if !check_rpc(sc, s.req, s.want) { return }
@@ -766,7 +766,7 @@ serve_fifo_budgeted_file_framing_and_config_regressions :: proc(t: ^testing.T) {
 			{`{"id":3,"op":"query","lang":"sql","filter":"SELECT * FROM 'small.json'","data":[]}`, "FORBIDDEN_IO"},
 			{`{"id":4,"op":"query","lang":"jq","filter":".","to":"toml","stream":true,"data":1}`, "RUNTIME_ERROR"},
 			{`{"id":5,"op":"check","from":"ndjson","data":"{\"a\":1}\n"}`, "UNSUPPORTED_FORMAT"},
-			{`{"id":6,"op":"convert","from":"ndjson","to":"json","data":"{\"a\":1}\n"}`, "UNSUPPORTED_FORMAT"},
+			{`{"id":6,"op":"fmt","from":"ndjson","to":"json","data":"{\"a\":1}\n"}`, "UNSUPPORTED_FORMAT"},
 		}) {
 			if !expect_rpc_err(sc, ec.req, ec.code) { return }
 		}
@@ -791,8 +791,8 @@ serve_xlsx_ods_convert_and_check :: proc(t: ^testing.T) {
 	with_serve_client(t, dir, {"--allow-files", "--schema-ref", dir}, proc(sc: ^Serve_Client) {
 		Step :: struct { req: string, want: []string }
 		for s in ([?]Step{
-			{`{"id":1,"op":"convert","from":"xlsx","to":"json","compact":true,"file":"rows.xlsx"}`, {`"ok":true`, `\"city\":\"Prague\"`}},
-			{`{"id":2,"op":"convert","from":"ods","to":"json","compact":true,"file":"rows.ods"}`, {`"ok":true`, `\"city\":\"Prague\"`}},
+			{`{"id":1,"op":"fmt","from":"xlsx","to":"json","compact":true,"file":"rows.xlsx"}`, {`"ok":true`, `\"city\":\"Prague\"`}},
+			{`{"id":2,"op":"fmt","from":"ods","to":"json","compact":true,"file":"rows.ods"}`, {`"ok":true`, `\"city\":\"Prague\"`}},
 			{`{"id":3,"op":"check","from":"xlsx","file":"rows.xlsx"}`, {`"valid":true`}},
 			{`{"id":4,"op":"check","from":"ods","file":"rows.ods"}`, {`"valid":true`}},
 		}) {
@@ -834,7 +834,7 @@ serve_stream_ndjson_mode_and_budget :: proc(t: ^testing.T) {
 
 		// 3. `convert` with compact output under tight `budget.max_memory` should not pre-allocate `len(raw_data)` and falsely fail.
 		sb := strings.builder_make(0, 102000, sc.ctx.alloc); defer strings.builder_destroy(&sb)
-		strings.write_string(&sb, `{"id":2,"op":"convert","from":"json","to":"json","compact":true,"budget":{"max_memory":350000},"data":"{`)
+		strings.write_string(&sb, `{"id":2,"op":"fmt","from":"json","to":"json","compact":true,"budget":{"max_memory":350000},"data":"{`)
 		for _ in 0 ..< 100000 { strings.write_byte(&sb, ' ') }
 		strings.write_string(&sb, `\"k\":1}"}`)
 		_ = check_rpc(sc, strings.to_string(sb), {`"ok":true`, `\"k\":1`})
@@ -858,12 +858,12 @@ serve_option_validation_and_ddl_xsd_wiring :: proc(t: ^testing.T) {
 			`{"id":7,"op":"check","schema":"CREATE TABLE t (id INT);","schema_format":"ddl","draft":"7","data":{"id":1}}`,
 			`{"id":8,"op":"check","schema":"<!ELEMENT r EMPTY>","schema_format":"dtd","format_assert":true,"from":"xml","data":"<r/>"}`,
 			`{"id":11,"op":"query","lang":"jsonpath","filter":"$","data":1,"vars":{}}`,
-			`{"id":14,"op":"convert","from":"json","to":"json","indent":-1,"tab":false,"data":{"a":1}}`,
-			`{"id":15,"op":"convert","from":"json","to":"json","indent":2,"tab":true,"data":{"a":1}}`,
-			`{"id":16,"op":"convert","from":"json","to":"json","compact":true,"indent":2,"data":{"a":1}}`,
-			`{"id":17,"op":"convert","from":"json","to":"csv","indent":2,"data":[{"a":1}]}`,
-			`{"id":18,"op":"convert","from":"json","to":"ndjson","indent":2,"data":{"a":1}}`,
-			`{"id":19,"op":"convert","from":"json","to":"table","indent":2,"data":[{"a":1}]}`,
+			`{"id":14,"op":"fmt","from":"json","to":"json","indent":-1,"tab":false,"data":{"a":1}}`,
+			`{"id":15,"op":"fmt","from":"json","to":"json","indent":2,"tab":true,"data":{"a":1}}`,
+			`{"id":16,"op":"fmt","from":"json","to":"json","compact":true,"indent":2,"data":{"a":1}}`,
+			`{"id":17,"op":"fmt","from":"json","to":"csv","indent":2,"data":[{"a":1}]}`,
+			`{"id":18,"op":"fmt","from":"json","to":"ndjson","indent":2,"data":{"a":1}}`,
+			`{"id":19,"op":"fmt","from":"json","to":"table","indent":2,"data":[{"a":1}]}`,
 		}) {
 			if !expect_rpc_err(sc, req, "INVALID_REQUEST") { return }
 		}
@@ -876,7 +876,7 @@ serve_option_validation_and_ddl_xsd_wiring :: proc(t: ^testing.T) {
 		if !check_rpc(sc, `{"id":12,"op":"query","lang":"sql","filter":"SELECT $x AS v","data":[{"a":1}],"vars":{"x":42}}`, {`"ok":true`, `"v":42`}) { return }
 
 		// 5. Key-order-independent `tab:true` + `indent:-1` succeeds with tab indent.
-		_ = check_rpc(sc, `{"id":13,"op":"convert","from":"json","to":"json","tab":true,"indent":-1,"data":{"a":1}}`, {`"ok":true`, `\t\"a\": 1`})
+		_ = check_rpc(sc, `{"id":13,"op":"fmt","from":"json","to":"json","tab":true,"indent":-1,"data":{"a":1}}`, {`"ok":true`, `\t\"a\": 1`})
 	})
 }
 
@@ -904,7 +904,7 @@ serve_rejects_duplicate_request_fields :: proc(t: ^testing.T) {
 			{`{"id":2,"op":"ping","op":"stats"}`, `"duplicate field \"op\""`},
 			{`{"id":3,"op":"query","lang":"jq","filter":".a","filter":".b","data":{"a":1,"b":2}}`, `"duplicate field \"filter\""`},
 			{`{"id":4,"op":"check","data":{},"data":{"a":1}}`, `"duplicate field \"data\""`},
-			{`{"id":5,"op":"convert","to":"yaml","to":"toml","data":{"a":1}}`, `"duplicate field \"to\""`},
+			{`{"id":5,"op":"fmt","to":"yaml","to":"toml","data":{"a":1}}`, `"duplicate field \"to\""`},
 			{`{"id":6,"op":"compile","kind":"jq","source":".a","source":".b"}`, `"duplicate field \"source\""`},
 			{`{"id":7,"op":"query","lang":"jq","filter":".","data":{},"budget":{"max_steps":10,"max_steps":20}}`, `"duplicate budget field \"max_steps\""`},
 			{`{"id":8,"op":"compile","kind":"jq","source":"$x","opts":{"vars":["x"],"vars":["y"]}}`, `"duplicate option \"vars\""`},
@@ -1238,11 +1238,11 @@ serve_doc_cache_rpc_file_mtime_size_inode_and_content :: proc(t: ^testing.T) {
 		if !check_rpc(sc, `{"id":16,"op":"fmt","data":"{\"x\":2}","compact":true}`, {`"output":"{\"x\":2}"`}) { return }
 
 		// 8. Format option isolation (`no_header` false vs true on the same CSV file).
-		if !check_rpc(sc, `{"id":17,"op":"convert","from":"csv","to":"json","file":"rows.csv","compact":true}`, {`"output":"[{\"a\":\"1\",\"b\":\"2\"}]"`}) { return }
-		if !check_rpc(sc, `{"id":18,"op":"convert","from":"csv","to":"json","file":"rows.csv","no_header":true,"compact":true}`, {`"output":"[[\"a\",\"b\"],[\"1\",\"2\"]]"`}) { return }
+		if !check_rpc(sc, `{"id":17,"op":"fmt","from":"csv","to":"json","file":"rows.csv","compact":true}`, {`"output":"[{\"a\":\"1\",\"b\":\"2\"}]"`}) { return }
+		if !check_rpc(sc, `{"id":18,"op":"fmt","from":"csv","to":"json","file":"rows.csv","no_header":true,"compact":true}`, {`"output":"[[\"a\",\"b\"],[\"1\",\"2\"]]"`}) { return }
 
 		// 9. `json:jcs` in `convert` and `query` (single output canonicalizes; >1 outputs refused instead of wrapping in `[...]`).
-		if !check_rpc(sc, `{"id":19,"op":"convert","from":"json","to":"json:jcs","data":"{\"b\":1.0,\"a\":-0}"}`, {`"output":"{\"a\":0,\"b\":1}"`}) { return }
+		if !check_rpc(sc, `{"id":19,"op":"fmt","from":"json","to":"json:jcs","data":"{\"b\":1.0,\"a\":-0}"}`, {`"output":"{\"a\":0,\"b\":1}"`}) { return }
 		if !check_rpc(sc, `{"id":20,"op":"query","lang":"jq","filter":"{b:1.0,a:-0}","to":"json:jcs","data":"null"}`, {`"output":"{\"a\":0,\"b\":1}"`}) { return }
 		_ = expect_rpc_err(sc, `{"id":21,"op":"query","lang":"jq","filter":".[]","to":"json:jcs","data":"[1,2]"}`, "RUNTIME_ERROR")
 	})
@@ -1262,8 +1262,8 @@ serve_csv_tsv_output_and_ratio_cap :: proc(t: ^testing.T) {
 	p_bomb := write_tmp_file(t, dir, "bomb.json.gz", gz); defer delete(p_bomb)
 
 	with_serve_client(t, dir, {"--allow-files", "--schema-ref", dir}, proc(sc: ^Serve_Client) {
-		if !check_rpc(sc, `{"id":1,"op":"convert","from":"json","to":"csv","data":"[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"}]"}`, {`"ok":true`, `"output":"a,b\n1,x\n2,y\n"`}) { return }
-		if !check_rpc(sc, `{"id":2,"op":"convert","from":"json","to":"tsv","data":"[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"}]"}`, {`"ok":true`, `"output":"a\tb\n1\tx\n2\ty\n"`}) { return }
+		if !check_rpc(sc, `{"id":1,"op":"fmt","from":"json","to":"csv","data":"[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"}]"}`, {`"ok":true`, `"output":"a,b\n1,x\n2,y\n"`}) { return }
+		if !check_rpc(sc, `{"id":2,"op":"fmt","from":"json","to":"tsv","data":"[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"}]"}`, {`"ok":true`, `"output":"a\tb\n1\tx\n2\ty\n"`}) { return }
 		if !check_rpc(sc, `{"id":3,"op":"query","lang":"jq","filter":".[]","from":"json","to":"csv","data":"[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"}]"}`, {`"ok":true`, `"output":"a,b\n1,x\n2,y\n"`}) { return }
 		if !check_rpc(sc, `{"id":4,"op":"query","lang":"jq","filter":".[]","from":"json","to":"tsv","data":"[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"}]"}`, {`"ok":true`, `"output":"a\tb\n1\tx\n2\ty\n"`}) { return }
 		_ = expect_rpc_err(sc, `{"id":5,"op":"fmt","from":"json","file":"bomb.json.gz"}`, "BUDGET_EXCEEDED")

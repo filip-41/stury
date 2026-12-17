@@ -228,26 +228,36 @@ events :: proc(src: []u8) -> (text: string, err: tape.Error) {
 	r.handles.allocator = context.temp_allocator
 	r.stack.allocator = context.temp_allocator
 	strings.write_string(&r.out, "+STR\n")
-	lo := u64(0)
-	for lo < u64(len(src)) {
-		read_handles(&r, lo)
-		mark := strings.builder_len(r.out)
-		strings.write_string(&r.out, "+DOC\n")
-		regs: hook.Regs
-		hi: u64
-		hi, err, _ = yaml.walk_next(src, lo, .Yaml_1_2, {}, &r, &regs, record)
-		if err != nil {
+	rec := yaml.records_open(src, .Concatenated, .Yaml_1_2)
+	defer tape.destroy(&rec)
+	buf: [16]tape.Record
+	for {
+		n := yaml.records_next(&rec, buf[:], context.temp_allocator)
+		for i in 0 ..< n {
+			sub := src[buf[i].lo:buf[i].hi]
+			r.src = sub
+			read_handles(&r, 0)
+			mark := strings.builder_len(r.out)
+			strings.write_string(&r.out, "+DOC\n")
+			regs: hook.Regs
+			_, err, _ = yaml.walk(sub, .Yaml_1_2, {}, &r, &regs, record)
+			if err != nil {
+				strings.write_string(&r.out, "-STR\n")
+				return strings.to_string(r.out), err
+			}
+			if strings.builder_len(r.out) == mark + 5 {
+				resize(&r.out.buf, mark)
+			} else {
+				strings.write_string(&r.out, "-DOC\n")
+			}
+		}
+		if rec.err != nil {
+			err = rec.err
 			break
 		}
-		if strings.builder_len(r.out) == mark + 5 {
-			resize(&r.out.buf, mark)
-		} else {
-			strings.write_string(&r.out, "-DOC\n")
-		}
-		if hi <= lo {
+		if rec.at == .Done || n == 0 {
 			break
 		}
-		lo = hi
 	}
 	strings.write_string(&r.out, "-STR\n")
 	return strings.to_string(r.out), err
@@ -323,28 +333,24 @@ hook_errors_oom_and_budget_steps_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
-	// 1. Identical `Budget.steps` fault offset across `validate`, `build`, `find`, and `scan` (even across !LAX/LAX split).
+	// 1. Identical `Budget.steps` fault offset across `validate`, `build`, and `scan` (even across !LAX/LAX split).
 	src := transmute([]u8)string("a: [1, [2, 3]]\nb: {c: 4}\n")
 	for steps in ([?]u64{1, 2, 3}) {
 		opts := yaml.Options{budget = {steps = steps}}
 		verr := yaml.validate(src, .Yaml_1_2, opts)
-		vf, vok := verr.(yaml.Exceeded)
+		vf, vok := verr.(tape.Exceeded)
 		testing.expect(t, vok && vf.kind == .Steps)
 
 		bdoc, berr := yaml.build(src, .Yaml_1_2, opts)
-		yaml.destroy(&bdoc)
-		bf, bok := berr.(yaml.Exceeded)
+		tape.destroy(&bdoc)
+		bf, bok := berr.(tape.Exceeded)
 		testing.expectf(t, bok && bf.kind == vf.kind && bf.at == vf.at, "steps=%d build=%v validate=%v", steps, berr, verr)
 
-		_, ferr := yaml.find(src, {yaml.Name("missing")}, .Yaml_1_2, {}, opts)
-		ff, fok := ferr.(yaml.Exceeded)
-		testing.expectf(t, fok && ff.kind == vf.kind && ff.at == vf.at, "steps=%d find=%v validate=%v", steps, ferr, verr)
-
-		d, _ := yaml.demand_of({{yaml.Name("b")}})
-		defer yaml.destroy(&d)
+		d, _ := tape.demand_of({{tape.Name("b")}})
+		defer tape.destroy(&d)
 		sdoc, serr := yaml.scan(src, &d, .Yaml_1_2, {}, opts)
-		yaml.destroy(&sdoc)
-		sf, sok := serr.(yaml.Exceeded)
+		tape.destroy(&sdoc)
+		sf, sok := serr.(tape.Exceeded)
 		testing.expectf(t, sok && sf.kind == vf.kind && sf.at == vf.at, "steps=%d scan=%v validate=%v", steps, serr, verr)
 	}
 	testing.expect_value(t, yaml.validate(src, .Yaml_1_2, {budget = {steps = 4}}), nil)
@@ -354,7 +360,7 @@ hook_errors_oom_and_budget_steps_parity :: proc(t: ^testing.T) {
 		bh := Bad_Action_Hook{action = bad_act}
 		regs: hook.Regs
 		_, werr, _ := yaml.walk(src, .Yaml_1_2, {}, &bh, &regs, bad_action_on)
-		testing.expectf(t, werr == yaml.Error(yaml.Bad_Option{"action"}), "walk bad action %v -> %v", bad_act, werr)
+		testing.expectf(t, werr == tape.Error(tape.Bad_Option{"action"}), "walk bad action %v -> %v", bad_act, werr)
 	}
 
 	// 3. Tight `Budget.memory` & failing-allocator sweep on `yaml.build` and `yaml.scan` (covering `rooms_grow` in both outer & inner hooks!).
@@ -366,19 +372,19 @@ hook_errors_oom_and_budget_steps_parity :: proc(t: ^testing.T) {
 		sd := (^Sweep_Data)(data)
 		doc, err := yaml.build(sd.src, .Yaml_Merge, {}, a)
 		if err == nil {
-			yaml.destroy(&doc)
+			tape.destroy(&doc)
 		}
 	}
 	sweep_scan := proc(data: rawptr, a: runtime.Allocator) {
 		sd := (^Sweep_Data)(data)
-		d, derr := yaml.demand_of({{yaml.Name("items"), yaml.All{}}}, allocator = a)
+		d, derr := tape.demand_of({{tape.Name("items"), tape.All{}}}, allocator = a)
 		if derr != nil {
 			return
 		}
-		defer yaml.destroy(&d)
+		defer tape.destroy(&d)
 		doc, err := yaml.scan(sd.src, &d, .Yaml_Merge, {}, {}, a)
 		if err == nil {
-			yaml.destroy(&doc)
+			tape.destroy(&doc)
 		}
 	}
 	sd := Sweep_Data{sweep_src}

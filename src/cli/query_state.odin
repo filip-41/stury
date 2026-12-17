@@ -32,6 +32,7 @@ Deferred_Err :: struct {
 Direct_Tab_Sink :: struct {
 	osink:             ^Out_Stream,
 	suppress_next_hdr: bool,
+	suppress_hdr:      bool,
 }
 
 @(private)
@@ -43,23 +44,30 @@ Static_Tab_Sink :: struct {
 
 @(private)
 Quarantine_Bad_Ctx :: struct {
-	qw:            ^Quarantine_Writer,
-	osink:         ^Out_Stream,
-	display:       string,
-	src:           []u8,
-	sp:            engine.Spec,
-	fr:            engine.Framing,
-	ignoring:      bool,
-	skip_active:   bool,
-	stream_errors: bool,
-	seq:           bool,
-	redact:        bool,
-	bad_cnt:       i64,
-	scan_off:      u64,
-	rec_seen:      i64,
-	lidx:          tape.Line_Index,
-	stderr_w:      io.Writer,
-	alloc:         runtime.Allocator,
+	qw:              ^Quarantine_Writer,
+	osink:           ^Out_Stream,
+	display:         string,
+	src:             []u8,
+	sp:              engine.Spec,
+	fr:              engine.Framing,
+	ignoring:        bool,
+	skip_active:     bool,
+	is_dsv:          bool,
+	dsv_has_header:  bool,
+	dsv_hdr_skipped: bool,
+	dsv_frame_opts:  engine.Frame_Options,
+	bad_cnt:         i64,
+	rec_no_base:     i64,
+	line_offset:     i64,
+	col_offset:      i64,
+	hdr_bytes:       u64,
+	hdr_src:         []u8,
+	hdr_line_offset: i64,
+	scan_off:        u64,
+	rec_seen:        i64,
+	lidx:            tape.Line_Index,
+	stderr_w:        io.Writer,
+	alloc:           runtime.Allocator,
 }
 
 // CLI-specific per-worker state attached to `stury.Query_Worker.user_data`.
@@ -91,7 +99,9 @@ Cli_Worker_Extra :: struct {
 	cur_src_last_nl: int,
 	line_scan_pos:   u64,
 	line_scan_nl:    i64,
-	line_offset:     i64,
+	line_offset:        i64,
+	rec_index_offset:   u64,
+	stream_stdin:       bool,
 	mmap_releaser:      ^Mmap_Releaser,
 	has_pipe_line:      bool,
 	rec_sheet_sb:       strings.Builder,
@@ -278,13 +288,8 @@ cli_worker_setup :: proc(ctx: rawptr, w: ^Query_Worker) -> bool {
 	}
 	if sh.lang == .Jq {
 		w.hooks = {
-			data              = w,
+			host              = w.embed_host,
 			markup            = engine.markup_hook,
-			parse_json        = w.embed_host.parse_json,
-			now               = w.embed_host.now,
-			random            = w.embed_host.random,
-			debug             = w.embed_host.debug,
-			stderr            = w.embed_host.stderr,
 			input             = proc(d: rawptr, h: ^query.Heap) -> (query.Value, bool, query.Status) { return hook_next_input(&cw_extra((^Query_Worker)(d)).hook_ctx, h) },
 			input_filename    = proc(d: rawptr, h: ^query.Heap) -> (query.Value, query.Status) {
 				fp := cw_extra((^Query_Worker)(d)).hook_ctx.file_path
@@ -295,7 +300,6 @@ cli_worker_setup :: proc(ctx: rawptr, w: ^Query_Worker) -> bool {
 			doc_index         = proc(d: rawptr) -> i64 { return cw_extra((^Query_Worker)(d)).hook_ctx.doc_index },
 			file_index        = proc(d: rawptr) -> i64 { return cw_extra((^Query_Worker)(d)).hook_ctx.cur_file_index },
 			zone              = proc(d: rawptr, secs: i64) -> (jq.Zone, bool) { return local_zone_at(&sh_of((^Query_Worker)(d)).zones, secs) },
-			embed_host        = &w.embed_host,
 		}
 	}
 	return true
@@ -411,6 +415,7 @@ base_session_config :: proc(sh: ^Shared_Query_State, o: ^Options, balloc: runtim
 		budget_exceeded   = &sh.budget_guard.exceeded if o.budget.memory > 0 else nil,
 		want_paths        = needs_provenance(o),
 		track_exit_status = o.exit_status,
+		need_stream_prog  = o.stream,
 		with_attrs        = o.with_attrs,
 		hooks             = cli_session_hooks(sh),
 		seed              = tape.random_seed(),
@@ -486,7 +491,6 @@ shared_query_finish_jq_session :: proc(sh: ^Shared_Query_State, o: ^Options, cfg
 	}
 	scfg := base_session_config(sh, o, balloc)
 	scfg.needs_overlay = to_needs_overlay
-	scfg.need_stream_prog = o.stream
 	scfg.fast_json = fast_json_mode_of(o, cfg)
 	scfg.build_config = BUILD_CONFIG
 	scfg.env_entries = sh.cli_env

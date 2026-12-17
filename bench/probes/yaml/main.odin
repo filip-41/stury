@@ -8,13 +8,14 @@ import "core:strings"
 import bench "bench:harness"
 import "stury:host"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 import "stury:lib/ops/edit"
 import "stury:lib/schema/check"
 import "stury:lib/schema/model"
 import "stury:lib/schema/rules"
 import "stury:formats/yaml"
 
-// Root YAML 1.2 benchmark probe covering validate, DOM build/read/query, find/scan, typed unmarshal/marshal,
+// Root YAML 1.2 benchmark probe covering validate, DOM build/read/query, scan, typed unmarshal/marshal,
 // document write (block and flow), byte-preserving edit/splice, sequential and parallel multi-document records,
 // streaming schema check, and model load/dump across synthetic K8s, GitHub Actions/anchors, logs, and stream corpora.
 
@@ -296,7 +297,7 @@ bench_build :: proc(c: ^Build_Case) -> u64 {
 	if err != nil {
 		probe_fail("yaml probe: build failed: %v", err)
 	}
-	defer yaml.destroy(&doc)
+	defer tape.destroy(&doc)
 	return u64(len(doc.nodes)) * 31 + u64(len(doc.facts)) * 17 + doc.root_close + 1
 }
 
@@ -305,7 +306,7 @@ parity_build :: proc(c: ^Build_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer yaml.destroy(&doc)
+	defer tape.destroy(&doc)
 	return fmt.tprintf("nodes=%d facts=%d root_close=%d", len(doc.nodes), len(doc.facts), doc.root_close)
 }
 
@@ -315,8 +316,8 @@ Doc_Read_Case :: struct {
 }
 
 bench_read_logs :: proc(c: ^Doc_Read_Case) -> u64 {
-	rd := yaml.Reader{doc = &c.doc}
-	arr_it, p, err := yaml.children(rd, c.arr, context.allocator)
+	rd := tape.Reader{doc = &c.doc}
+	arr_it, p, err := tape.children(rd, c.arr, context.allocator)
 	if err != nil || p != .Found {
 		probe_fail("yaml probe: read_logs children failed: p=%v err=%v", p, err)
 	}
@@ -325,26 +326,26 @@ bench_read_logs :: proc(c: ^Doc_Read_Case) -> u64 {
 	buf: [256]u8
 	entries, num_sum, text_len: u64
 	for {
-		_, elem, ep := yaml.next_child(rd, &arr_it)
+		_, elem, ep := tape.next_child(rd, &arr_it)
 		if ep != .Found {
 			break
 		}
 		entries += 1
-		obj_it, op, oerr := yaml.children(rd, elem, context.allocator)
+		obj_it, op, oerr := tape.children(rd, elem, context.allocator)
 		if oerr != nil || op != .Found {
 			probe_fail("yaml probe: read_logs obj children failed: p=%v err=%v", op, oerr)
 		}
 		for {
-			k, v, vp := yaml.next_child(rd, &obj_it)
+			k, v, vp := tape.next_child(rd, &obj_it)
 			if vp != .Found {
 				break
 			}
-			if ks, kok := yaml.node_text(&c.doc, k, buf[:]); kok {
+			if ks, kok := tape.node_text(&c.doc, k, buf[:]); kok {
 				text_len += u64(len(ks))
 			}
 			node := c.doc.nodes[v]
 			if node.kind == .Number {
-				if num, nok := yaml.node_number(&c.doc, v); nok {
+				if num, nok := tape.node_number(&c.doc, v); nok {
 					if num.kind == .Int {
 						num_sum += num.bits
 					} else if num.kind == .Float {
@@ -352,7 +353,7 @@ bench_read_logs :: proc(c: ^Doc_Read_Case) -> u64 {
 					}
 				}
 			} else if node.kind == .String {
-				if vs, vok := yaml.node_text(&c.doc, v, buf[:]); vok {
+				if vs, vok := tape.node_text(&c.doc, v, buf[:]); vok {
 					text_len += u64(len(vs))
 				}
 			}
@@ -367,8 +368,8 @@ parity_read_logs :: proc(c: ^Doc_Read_Case) -> string {
 }
 
 bench_key_logs :: proc(c: ^Doc_Read_Case) -> u64 {
-	rd := yaml.Reader{doc = &c.doc}
-	arr_it, p, err := yaml.children(rd, c.arr, context.allocator)
+	rd := tape.Reader{doc = &c.doc}
+	arr_it, p, err := tape.children(rd, c.arr, context.allocator)
 	if err != nil || p != .Found {
 		probe_fail("yaml probe: key_logs children failed: p=%v err=%v", p, err)
 	}
@@ -377,23 +378,23 @@ bench_key_logs :: proc(c: ^Doc_Read_Case) -> u64 {
 	buf: [128]u8
 	entries, status_sum, bytes_sum, id_len: u64
 	for {
-		_, elem, ep := yaml.next_child(rd, &arr_it)
+		_, elem, ep := tape.next_child(rd, &arr_it)
 		if ep != .Found {
 			break
 		}
 		entries += 1
-		if sn, sp := yaml.member(rd, elem, "status"); sp == .Found {
-			if num, ok := yaml.node_number(&c.doc, sn); ok {
+		if sn, sp := tape.member(rd, elem, "status"); sp == .Found {
+			if num, ok := tape.node_number(&c.doc, sn); ok {
 				status_sum += num.bits
 			}
 		}
-		if bn, bp := yaml.member(rd, elem, "bytes"); bp == .Found {
-			if num, ok := yaml.node_number(&c.doc, bn); ok {
+		if bn, bp := tape.member(rd, elem, "bytes"); bp == .Found {
+			if num, ok := tape.node_number(&c.doc, bn); ok {
 				bytes_sum += num.bits
 			}
 		}
-		if idn, idp := yaml.member(rd, elem, "id"); idp == .Found {
-			if s, ok := yaml.node_text(&c.doc, idn, buf[:]); ok {
+		if idn, idp := tape.member(rd, elem, "id"); idp == .Found {
+			if s, ok := tape.node_text(&c.doc, idn, buf[:]); ok {
 				id_len += u64(len(s))
 			}
 		}
@@ -411,16 +412,16 @@ Query_Case :: struct {
 }
 
 bench_query :: proc(c: ^Query_Case) -> u64 {
-	qdoc, err := yaml.query(yaml.Reader{doc = &c.doc}, &c.demand, {}, context.allocator)
+	qdoc, err := build.query(tape.Reader{doc = &c.doc}, &c.demand, {}, context.allocator)
 	if err != nil {
 		probe_fail("yaml probe: query failed: %v", err)
 	}
-	defer yaml.destroy(&qdoc)
-	rd := yaml.Reader{doc = &qdoc}
+	defer tape.destroy(&qdoc)
+	rd := tape.Reader{doc = &qdoc}
 	found: u64
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			node, p, ok := yaml.answer(rd, pi, k)
+			node, p, ok := tape.answer(rd, pi, k)
 			if !ok {
 				break
 			}
@@ -450,14 +451,14 @@ run_build_group :: proc() {
 			if err != nil {
 				probe_fail("yaml probe: build k8s for query failed: %v", err)
 			}
-			defer yaml.destroy(&doc)
+			defer tape.destroy(&doc)
 			p1 := [?]tape.Step{tape.Name("items"), tape.All{}, tape.Name("containers"), tape.All{}, tape.Name("image")}
 			p2 := [?]tape.Step{tape.Name("items"), tape.All{}, tape.Name("replicas")}
-			dem, derr := yaml.demand_of([][]tape.Step{p1[:], p2[:]}, allocator = context.allocator)
+			dem, derr := tape.demand_of([][]tape.Step{p1[:], p2[:]}, allocator = context.allocator)
 			if derr != nil {
 				probe_fail("yaml probe: query demand_of failed: %v", derr)
 			}
-			defer yaml.destroy(&dem)
+			defer tape.destroy(&dem)
 			qc := Query_Case{doc = doc, demand = dem}
 			bench.run_with("query_k8s", len(src), &qc, bench_query, parity_query)
 		}
@@ -478,8 +479,8 @@ run_build_group :: proc() {
 			if err != nil {
 				probe_fail("yaml probe: build logs for read failed: %v", err)
 			}
-			defer yaml.destroy(&doc)
-			arr, p := yaml.member(yaml.Reader{doc = &doc}, yaml.ROOT, "logs")
+			defer tape.destroy(&doc)
+			arr, p := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "logs")
 			if p != .Found {
 				probe_fail("yaml probe: logs missing root.logs")
 			}
@@ -491,33 +492,8 @@ run_build_group :: proc() {
 }
 
 // ---------------------------------------------------------------------------
-// Group 3: Find & Scan
+// Group 3: Scan
 // ---------------------------------------------------------------------------
-
-Find_Case :: struct {
-	src:      []u8,
-	path:     []tape.Step,
-	read:     tape.Read_Options,
-	opts:     yaml.Options,
-	expected: tape.Presence,
-}
-
-bench_find :: proc(c: ^Find_Case) -> u64 {
-	ans, err := yaml.find(c.src, c.path, .Yaml_1_2, c.read, c.opts, context.allocator)
-	if err != nil || ans.outcome != c.expected {
-		probe_fail("yaml probe: find failed: err=%v outcome=%v want=%v", err, ans.outcome, c.expected)
-	}
-	return ans.lo * 31 + ans.hi * 17 + u64(ans.outcome) * 7 + u64(ans.kind) + 1
-}
-
-parity_find :: proc(c: ^Find_Case) -> string {
-	ans, err := yaml.find(c.src, c.path, .Yaml_1_2, c.read, c.opts, context.allocator)
-	if err != nil {
-		return fmt.tprintf("err=%v", err)
-	}
-	val := string(c.src[ans.lo:ans.hi]) if ans.outcome == .Found else ""
-	return fmt.tprintf("outcome=%v kind=%v val=%s", ans.outcome, ans.kind, val)
-}
 
 Scan_Case :: struct {
 	src:    []u8,
@@ -529,12 +505,12 @@ bench_scan :: proc(c: ^Scan_Case) -> u64 {
 	if err != nil {
 		probe_fail("yaml probe: scan failed: %v", err)
 	}
-	defer yaml.destroy(&doc)
-	rd := yaml.Reader{doc = &doc}
+	defer tape.destroy(&doc)
+	rd := tape.Reader{doc = &doc}
 	ans_total: u64
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			node, p, ok := yaml.answer(rd, pi, k)
+			node, p, ok := tape.answer(rd, pi, k)
 			if !ok {
 				break
 			}
@@ -554,12 +530,12 @@ parity_scan :: proc(c: ^Scan_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer yaml.destroy(&doc)
-	rd := yaml.Reader{doc = &doc}
+	defer tape.destroy(&doc)
+	rd := tape.Reader{doc = &doc}
 	found := 0
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			_, p, ok := yaml.answer(rd, pi, k)
+			_, p, ok := tape.answer(rd, pi, k)
 			if !ok {
 				break
 			}
@@ -575,32 +551,24 @@ run_scan_one :: proc(name: string, src: []u8, paths: [][]tape.Step) {
 	if !bench.selected(name) {
 		return
 	}
-	dem, derr := yaml.demand_of(paths, allocator = context.allocator)
+	dem, derr := tape.demand_of(paths, allocator = context.allocator)
 	if derr != nil {
 		probe_fail("yaml probe: demand_of %s failed: %v", name, derr)
 	}
-	defer yaml.destroy(&dem)
+	defer tape.destroy(&dem)
 	c := Scan_Case{src = src, demand = dem}
 	bench.run_with(name, len(src), &c, bench_scan, parity_scan)
 }
 
 run_find_scan_group :: proc() {
 	if !bench.selected(
-		"find_logs_first_stop", "find_logs_last", "find_k8s_absent",
 		"scan_logs_id", "scan_logs_five", "scan_k8s_images",
 	) {
 		return
 	}
-	if bench.selected("find_logs_first_stop", "find_logs_last", "scan_logs_id", "scan_logs_five") {
+	if bench.selected("scan_logs_id", "scan_logs_five") {
 		logs := gen_logs_corpus()
 		defer delete(logs)
-		p_first := [3]tape.Step{tape.Name("logs"), tape.Index(0), tape.Name("id")}
-		p_last := [3]tape.Step{tape.Name("logs"), tape.Index(-1), tape.Name("id")}
-		c_first := Find_Case{src = logs, path = p_first[:], read = {stop_early = true}, opts = {dups = .First}, expected = .Found}
-		c_last := Find_Case{src = logs, path = p_last[:], expected = .Found}
-		bench.run_with("find_logs_first_stop", len(logs), &c_first, bench_find, parity_find)
-		bench.run_with("find_logs_last", len(logs), &c_last, bench_find, parity_find)
-
 		p_id := [3]tape.Step{tape.Name("logs"), tape.All{}, tape.Name("id")}
 		p_ts := [3]tape.Step{tape.Name("logs"), tape.All{}, tape.Name("ts")}
 		p_level := [3]tape.Step{tape.Name("logs"), tape.All{}, tape.Name("level")}
@@ -610,13 +578,9 @@ run_find_scan_group :: proc() {
 		run_scan_one("scan_logs_id", logs, [][]tape.Step{p_id[:]})
 		run_scan_one("scan_logs_five", logs, [][]tape.Step{p_ts[:], p_level[:], p_service[:], p_status[:], p_bytes[:]})
 	}
-	if bench.selected("find_k8s_absent", "scan_k8s_images") {
+	if bench.selected("scan_k8s_images") {
 		k8s := gen_k8s_corpus()
 		defer delete(k8s)
-		p_abs := [1]tape.Step{tape.Name("no_such_key")}
-		c_abs := Find_Case{src = k8s, path = p_abs[:], expected = .Missing}
-		bench.run_with("find_k8s_absent", len(k8s), &c_abs, bench_find, parity_find)
-
 		p_img := [5]tape.Step{tape.Name("items"), tape.All{}, tape.Name("containers"), tape.All{}, tape.Name("image")}
 		run_scan_one("scan_k8s_images", k8s, [][]tape.Step{p_img[:]})
 	}
@@ -799,7 +763,7 @@ run_write_group :: proc() {
 		if berr != nil {
 			probe_fail("yaml probe: build k8s for write failed: %v", berr)
 		}
-		defer yaml.destroy(&doc)
+		defer tape.destroy(&doc)
 		c_blk := Write_Case{doc = doc, opts = {indent = 2}}
 		bench.run_with("write_k8s_block", len(src), &c_blk, bench_write, parity_write)
 		c_flw := Write_Case{doc = doc, opts = {}}
@@ -814,7 +778,7 @@ run_write_group :: proc() {
 		if berr != nil {
 			probe_fail("yaml probe: build logs for write failed: %v", berr)
 		}
-		defer yaml.destroy(&doc)
+		defer tape.destroy(&doc)
 		c_blk := Write_Case{doc = doc, opts = {indent = 2}}
 		bench.run_with("write_logs_block", len(src), &c_blk, bench_write, parity_write)
 		c_flw := Write_Case{doc = doc, opts = {}}
@@ -839,7 +803,7 @@ bench_edit :: proc(c: ^Edit_Case) -> u64 {
 		if err != nil {
 			probe_fail("yaml probe: commit_document failed: %v", err)
 		}
-		defer yaml.destroy(&spliced)
+		defer tape.destroy(&spliced)
 		defer edit.destroy_commit_result(&res)
 		return bytes_checksum(res.bytes) ~ (u64(len(spliced.nodes)) * 13)
 	}
@@ -857,7 +821,7 @@ parity_edit :: proc(c: ^Edit_Case) -> string {
 		if err != nil {
 			return fmt.tprintf("err=%v", err)
 		}
-		defer yaml.destroy(&spliced)
+		defer tape.destroy(&spliced)
 		defer edit.destroy_commit_result(&res)
 		return fmt.tprintf("bytes=%d nodes=%d chk=%016x", len(res.bytes), len(spliced.nodes), bytes_checksum(res.bytes))
 	}
@@ -879,7 +843,7 @@ run_edit_group :: proc() {
 	if berr != nil {
 		probe_fail("yaml probe: build k8s for edit failed: %v", berr)
 	}
-	defer yaml.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	if bench.selected("edit_k8s_scalar", "edit_k8s_splice") {
 		ov: yaml.Overlay
@@ -907,7 +871,7 @@ run_edit_group :: proc() {
 			probe_fail("yaml probe: edit_init k8s insert failed: %v", e)
 		}
 		defer yaml.edit_destroy(&ov)
-		lbl_n, lp := yaml.member(yaml.Reader{doc = &doc}, yaml.ROOT, "metadata")
+		lbl_n, lp := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "metadata")
 		if lp != .Found {
 			probe_fail("yaml probe: k8s missing metadata")
 		}
@@ -942,9 +906,8 @@ run_edit_group :: proc() {
 Records_Case :: struct {
 	src:    []u8,
 	runner: ^tape.Runner,
-	find_p: []tape.Step,
 	demand: tape.Demand,
-	mode:   enum { Validate, Find, Scan },
+	mode:   enum { Validate, Next, Scan },
 }
 
 bench_records :: proc(c: ^Records_Case) -> u64 {
@@ -963,18 +926,15 @@ bench_records :: proc(c: ^Records_Case) -> u64 {
 		}
 		total = r.index
 		sum = r.pos & 0xFFFF
-	case .Find:
-		ans: [RECORD_BATCH]tape.Span_Answer
+	case .Next:
 		for {
-			n := yaml.records_find(&r, c.find_p, recs[:], ans[:], {}, context.allocator)
+			n := yaml.records_next(&r, recs[:], context.allocator)
 			if n == 0 {
 				break
 			}
 			total += u64(n)
 			for i in 0 ..< n {
-				if ans[i].outcome == .Found {
-					sum += ans[i].hi - ans[i].lo
-				}
+				sum += recs[i].hi - recs[i].lo
 			}
 		}
 	case .Scan:
@@ -1003,7 +963,7 @@ parity_records :: proc(c: ^Records_Case) -> string {
 run_records_group :: proc(runner: ^tape.Runner) {
 	if !bench.selected(
 		"records_validate_stream", "records_validate_stream_par",
-		"records_find_stream", "records_find_stream_par",
+		"records_next_stream", "records_next_stream_par",
 		"records_scan_stream", "records_scan_stream_par",
 	) {
 		return
@@ -1011,25 +971,24 @@ run_records_group :: proc(runner: ^tape.Runner) {
 	src := gen_multidoc_stream()
 	defer delete(src)
 
-	find_p := [2]tape.Step{tape.Name("meta"), tape.Name("bytes")}
 	c_val := Records_Case{src = src, mode = .Validate}
 	bench.run_with("records_validate_stream", len(src), &c_val, bench_records, parity_records)
 	c_val_par := Records_Case{src = src, runner = runner, mode = .Validate}
 	bench.run_with("records_validate_stream_par", len(src), &c_val_par, bench_records, parity_records)
 
-	c_find := Records_Case{src = src, find_p = find_p[:], mode = .Find}
-	bench.run_with("records_find_stream", len(src), &c_find, bench_records, parity_records)
-	c_find_par := Records_Case{src = src, runner = runner, find_p = find_p[:], mode = .Find}
-	bench.run_with("records_find_stream_par", len(src), &c_find_par, bench_records, parity_records)
+	c_next := Records_Case{src = src, mode = .Next}
+	bench.run_with("records_next_stream", len(src), &c_next, bench_records, parity_records)
+	c_next_par := Records_Case{src = src, runner = runner, mode = .Next}
+	bench.run_with("records_next_stream_par", len(src), &c_next_par, bench_records, parity_records)
 
 	if bench.selected("records_scan_stream", "records_scan_stream_par") {
 		p1 := [1]tape.Step{tape.Name("id")}
 		p2 := [2]tape.Step{tape.Name("meta"), tape.Name("bytes")}
-		dem, derr := yaml.demand_of([][]tape.Step{p1[:], p2[:]}, allocator = context.allocator)
+		dem, derr := tape.demand_of([][]tape.Step{p1[:], p2[:]}, allocator = context.allocator)
 		if derr != nil {
 			probe_fail("yaml probe: records demand_of failed: %v", derr)
 		}
-		defer yaml.destroy(&dem)
+		defer tape.destroy(&dem)
 		c_scan := Records_Case{src = src, demand = dem, mode = .Scan}
 		bench.run_with("records_scan_stream", len(src), &c_scan, bench_records, parity_records)
 		c_scan_par := Records_Case{src = src, runner = runner, demand = dem, mode = .Scan}
@@ -1268,7 +1227,7 @@ run_check_group :: proc() {
 main :: proc() {
 	pool: host.Pool
 	runner: ^tape.Runner
-	if bench.selected("records_validate_stream_par", "records_find_stream_par", "records_scan_stream_par") {
+	if bench.selected("records_validate_stream_par", "records_next_stream_par", "records_scan_stream_par") {
 		if perr := host.pool_init(&pool, PAR_THREADS); perr != nil {
 			probe_fail("yaml probe: pool_init failed: %v", perr)
 		}

@@ -84,7 +84,6 @@ Walk :: struct($H: typeid, $LAX: bool, $C: hook.Capabilities) {
 @(private)
 walk_text :: proc "contextless" (
 	src: []u8,
-	$S: Spec,
 	$LAX: bool,
 	opts: Options,
 	h: ^$H,
@@ -93,7 +92,6 @@ walk_text :: proc "contextless" (
 	ctx: ^runtime.Context,
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 ) -> (root_close: u64, err: tape.Error, tolerated: bool) {
-	_ = S
 	hook.check(H)
 	context = ctx^
 	context.allocator = allocator

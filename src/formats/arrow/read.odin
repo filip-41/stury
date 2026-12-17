@@ -155,7 +155,7 @@ build :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := cont
 	}
 
 	steps := u64(0)
-	backing, owns_src, bdata, name_spans := prepare_batches(src, &info, col_offs, nil, 0, len(info.batches), opts.budget, allocator, nil, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups, steps = &steps) or_return
+	backing, owns_src, bdata, name_spans := prepare_batches(src, &info, col_offs, nil, 0, len(info.batches), opts.budget, allocator, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups, steps = &steps) or_return
 	defer {
 		for bd in bdata {
 			delete(bd.bufs, allocator)

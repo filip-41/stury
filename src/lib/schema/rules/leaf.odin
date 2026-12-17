@@ -16,6 +16,7 @@ Error_Kind :: enum u8 {
 Failures :: bit_set[Error_Kind; u64]
 
 // `multipleOf`: `whole` is `exact` when that is a whole number from 1 to `max(i64)`, else 0.
+@(private)
 Divisor :: struct {
 	exact: Decimal,
 	set:   bool,

@@ -393,19 +393,8 @@ decoder_decompress_into :: proc(d: ^Decoder, out: ^[dynamic]u8, src: []u8, opts 
 	return .None
 }
 
-// Decompresses one or more concatenated Zstandard frames whose exact total uncompressed size is known up front
-// (e.g. a Parquet or Arrow page).
-@(require_results)
-decompress_exact :: proc(src: []u8, expected_size: int, dst: ^[dynamic]u8, scratch_allocator := context.allocator, opts := Options{}) -> Error {
-	d, derr := decoder_init(scratch_allocator)
-	if derr != .None {
-		return derr
-	}
-	defer decoder_destroy(&d)
-	return decoder_decompress_exact(&d, src, expected_size, dst, opts)
-}
-
 // Lazily initializes `d` (when non-nil and uninitialized) and decompresses an exact-sized payload.
+// When `d == nil`, allocates a temporary `Decoder` from `allocator`.
 @(require_results)
 decompress_exact_with :: proc(
 	d: ^Decoder,
@@ -416,7 +405,12 @@ decompress_exact_with :: proc(
 	opts := Options{},
 ) -> Error {
 	if d == nil {
-		return decompress_exact(src, expected_size, dst, allocator, opts)
+		tmp, derr := decoder_init(allocator)
+		if derr != .None {
+			return derr
+		}
+		defer decoder_destroy(&tmp)
+		return decoder_decompress_exact(&tmp, src, expected_size, dst, opts)
 	}
 	if d.st == nil {
 		da := d.allocator if d.allocator.procedure != nil else allocator

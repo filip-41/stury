@@ -70,7 +70,7 @@ validate_nested_parallel :: proc(
 		tol := false
 		saw_date := false
 		steps := u64(0)
-		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, nil, &ps.slab, c.lax_utf8, &tol, c.budget, &steps, nil, rg_alloc, &saw_date, ps)
+		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, nil, &ps.slab, c.lax_utf8, &tol, c.budget, &steps, rg_alloc, &saw_date, ps)
 		if serr != nil {
 			c.errs[idx] = serr
 			return
@@ -119,7 +119,6 @@ Nested_RG_Result :: struct #align(tape.CACHE_LINE) {
 	nodes:         [dynamic]tape.Node,
 	counts:        [dynamic]tape.Child_Count,
 	rows_returned: int,
-	stats:         Scan_Stats,
 	tolerated:     bool,
 	saw_date:      bool,
 	err:           tape.Error,
@@ -323,7 +322,7 @@ build_nested_parallel :: proc(
 		tol := false
 		saw_date := false
 		steps := u64(0)
-		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, nil, &ps.slab, c.lax_utf8, &tol, c.budget, &steps, nil, rg_alloc, &saw_date, ps)
+		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, nil, &ps.slab, c.lax_utf8, &tol, c.budget, &steps, rg_alloc, &saw_date, ps)
 		if serr != nil {
 			res.err = serr
 			return
@@ -375,18 +374,12 @@ scan_nested_parallel :: proc(
 	f: ^tape.Format,
 	meta: ^File_Meta_Data,
 	tree: ^Schema_Tree,
-	sel_rgs: []int,
 	decode_leaves: []bool,
 	kept_indices: []int,
-	rows_pruned: bool,
-	filter: ^Stat_Filter,
-	has_row_filter: bool,
-	dups: tape.Duplicates,
 	opts: Options,
 	max_nodes: u64,
 	max_depth: u64,
 	schema_tolerated: bool,
-	out_stats: ^Scan_Stats,
 	allocator: runtime.Allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
 	base_slab := make([dynamic]u8, allocator)
@@ -394,7 +387,7 @@ scan_nested_parallel :: proc(
 	name_spans := store_schema_node_names(tree, &base_slab, opts.budget, allocator) or_return
 	defer delete(name_spans, allocator)
 
-	nrg := len(sel_rgs)
+	nrg := len(meta.row_groups)
 	locked: hook.Locked_Allocator
 	hook.locked_allocator_init(&locked, allocator)
 	w_alloc := hook.locked_allocator(&locked)
@@ -407,18 +400,12 @@ scan_nested_parallel :: proc(
 		src:             []u8,
 		meta:            ^File_Meta_Data,
 		tree:            ^Schema_Tree,
-		sel_rgs:         []int,
 		decode_leaves:   []bool,
 		kept_indices:    []int,
-		rows_pruned:     bool,
-		filter:          ^Stat_Filter,
-		has_row_filter:  bool,
-		dups:            tape.Duplicates,
 		base_slab:       []u8,
 		name_spans:      []Buf_Span,
 		results:         []Nested_RG_Result,
 		budget:          tape.Budget,
-		max_row_nodes:   u64,
 		max_accum_nodes: u64,
 		max_depth:       u64,
 		lax_utf8:        bool,
@@ -429,18 +416,12 @@ scan_nested_parallel :: proc(
 		src             = src,
 		meta            = meta,
 		tree            = tree,
-		sel_rgs         = sel_rgs,
 		decode_leaves   = decode_leaves,
 		kept_indices    = kept_indices,
-		rows_pruned     = rows_pruned,
-		filter          = filter,
-		has_row_filter  = has_row_filter,
-		dups            = dups,
 		base_slab       = base_slab[:],
 		name_spans      = name_spans,
 		results         = results,
 		budget          = opts.budget,
-		max_row_nodes   = max_nodes,
 		max_accum_nodes = max_nodes - 1 if max_nodes > 0 else 0,
 		max_depth       = max_depth,
 		lax_utf8        = .Invalid_Utf8 in opts.tolerate,
@@ -449,8 +430,7 @@ scan_nested_parallel :: proc(
 
 	run_rg :: proc(c: ^Scan_Nested_Ctx, slot: int, ps: ^Parquet_Page_Scratch, rg_alloc: runtime.Allocator) {
 		res := &c.results[slot]
-		rg := &c.meta.row_groups[c.sel_rgs[slot]]
-		res.stats.rows_scanned = rg.num_rows
+		rg := &c.meta.row_groups[slot]
 
 		if len(c.base_slab) > 0 {
 			if _, aerr := append(&ps.slab, ..c.base_slab); aerr != nil {
@@ -462,7 +442,7 @@ scan_nested_parallel :: proc(
 		tol := false
 		saw_date := false
 		steps := u64(0)
-		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, c.decode_leaves, &ps.slab, c.lax_utf8, &tol, c.budget, &steps, &res.stats, rg_alloc, &saw_date, ps)
+		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, c.decode_leaves, &ps.slab, c.lax_utf8, &tol, c.budget, &steps, rg_alloc, &saw_date, ps)
 		if serr != nil {
 			res.err = serr
 			return
@@ -476,43 +456,12 @@ scan_nested_parallel :: proc(
 			delete(nodes_dyn)
 			delete(counts_dyn)
 		}
-		row_nodes := make([dynamic]tape.Node, rg_alloc)
-		defer delete(row_nodes)
-		row_counts := make([dynamic]tape.Child_Count, rg_alloc)
-		defer delete(row_counts)
 
 		rows_ret := 0
 		for _ in 0 ..< int(rg.num_rows) {
-			if c.has_row_filter {
-				clear(&row_nodes)
-				clear(&row_counts)
-				if eerr := emit_nested_row(c.tree, c.name_spans, streams, &row_nodes, &row_counts, c.max_row_nodes, c.max_depth, &steps, 0, c.kept_indices, c.rows_pruned); eerr != nil {
-					res.err = eerr
-					return
-				}
-				if !nested_row_matches_filter(ps.slab[:], row_nodes[:], c.filter, c.dups) {
-					continue
-				}
-				base := u32(len(nodes_dyn))
-				if u64(base) + u64(len(row_nodes)) > c.max_accum_nodes {
-					res.err = tape.Exceeded{at = 0, kind = .Nodes}
-					return
-				}
-				if _, aerr := append(&nodes_dyn, ..row_nodes[:]); aerr != nil {
-					res.err = aerr
-					return
-				}
-				for rc in row_counts {
-					if _, aerr := append(&counts_dyn, tape.Child_Count{node = tape.Node_Index(base + u32(rc.node)), count = rc.count}); aerr != nil {
-						res.err = aerr
-						return
-					}
-				}
-			} else {
-				if eerr := emit_nested_row(c.tree, c.name_spans, streams, &nodes_dyn, &counts_dyn, c.max_accum_nodes, c.max_depth, &steps, 0, c.kept_indices, c.rows_pruned); eerr != nil {
-					res.err = eerr
-					return
-				}
+			if eerr := emit_nested_row(c.tree, c.name_spans, streams, &nodes_dyn, &counts_dyn, c.max_accum_nodes, c.max_depth, &steps, 0, c.kept_indices, true); eerr != nil {
+				res.err = eerr
+				return
 			}
 			rows_ret += 1
 		}
@@ -546,11 +495,7 @@ scan_nested_parallel :: proc(
 			return {}, rr.err
 		}
 		rows_returned += rr.rows_returned
-		out_stats.rows_scanned += rr.stats.rows_scanned
-		out_stats.compressed_bytes_read += rr.stats.compressed_bytes_read
-		out_stats.uncompressed_bytes_decoded += rr.stats.uncompressed_bytes_decoded
 	}
-	out_stats.rows_returned = i64(rows_returned)
 
-	return merge_nested_rg_results(results, base_slab[:], f, opts, max_nodes, schema_tolerated, tree_has_dates(tree), has_row_filter || rows_pruned, rows_returned, allocator)
+	return merge_nested_rg_results(results, base_slab[:], f, opts, max_nodes, schema_tolerated, tree_has_dates(tree), true, rows_returned, allocator)
 }

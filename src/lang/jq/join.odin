@@ -3,233 +3,7 @@ package jq
 import "base:intrinsics"
 import "stury:lib/query"
 
-// Relational join helpers: native `query.Hash_Index` builders (pure-jq helpers live in `PRELUDE_DEFS`).
-
-Join_Index_Mode :: enum u8 {
-	First, // keep first row per key
-	Last,  // keep last row per key
-	Group, // keep all matching rows as an array per key
-}
-
-// Compiles jq source `src` with relational join helpers in scope (now always available via `PRELUDE_DEFS`).
-compile_with_joins :: proc(src: string, opts: Compile_Options = {}, allocator := context.allocator) -> (prog: ^Program, errors: []Compile_Error) {
-	return compile(src, opts, allocator)
-}
-
-@(private = "file")
-First_Runner :: struct {
-	run:   Run,
-	val:   query.Value,
-	found: bool,
-}
-
-// Evaluates `fr.run` on borrowed `input`, returning its first emitted value (`found = false` if empty).
-// When the body is `.Native` with no step budget, cancel flag, or origin tracking, evaluates directly via `eval_native`.
-@(private = "file")
-eval_first_runner :: proc(fr: ^First_Runner, input: query.Value) -> (val: query.Value, found: bool, status: query.Status) {
-	m := &fr.run.m
-	h := m.h
-	if h.tainted {
-		return query.ABSENT, false, .Error
-	}
-	if .Native in m.prog.body.flags && m.budget == 0 && m.cancel == nil && !m.prog.uses_where && (m.hooks == nil || m.hooks.place == nil) {
-		m.steps = -1
-		v, ok, s := eval_native(m, m.prog.body, query.retain(input), nil)
-		if h.tainted {
-			if ok {
-				query.release(h, v)
-			}
-			return query.ABSENT, false, .Error
-		}
-		if s != .Ok {
-			return query.ABSENT, false, .Error
-		}
-		if ok && query.value_has_partial(v) {
-			h.tainted = true
-			query.release(h, v)
-			return query.ABSENT, false, .Error
-		}
-		return v if ok else query.ABSENT, ok, .Ok
-	}
-	on_val :: proc(data: rawptr, v: query.Value, _: ^query.Heap) -> bool {
-		r := (^First_Runner)(data)
-		r.val, r.found = v, true
-		return false
-	}
-	fr.val, fr.found = query.ABSENT, false
-	end := run_value(&fr.run, query.retain(input), on_val, fr)
-	out_val, out_found := fr.val, fr.found
-	fr.val, fr.found = query.ABSENT, false
-	if h.tainted || end == .Tainted || end == .Failed {
-		if out_found {
-			query.release(h, out_val)
-		}
-		if end == .Tainted {
-			h.tainted = true
-		}
-		return query.ABSENT, false, .Error
-	}
-	return out_val if out_found else query.ABSENT, out_found, .Ok
-}
-
-// Evaluates `prog` on borrowed `input`, returning its first emitted value (`found = false` if empty).
-eval_first :: proc(prog: ^Program, h: ^query.Heap, input: query.Value, hooks: ^Hooks = nil, globals: []query.Value = nil, steps := 0) -> (val: query.Value, found: bool, status: query.Status) {
-	if prog == nil || h == nil {
-		return query.ABSENT, false, .Error
-	}
-	fr: First_Runner
-	run_init(&fr.run, prog, h, globals, hooks, steps)
-	defer run_destroy(&fr.run)
-	return eval_first_runner(&fr, input)
-}
-
-// Builds a native `query.Hash_Index` over `right_collection` using compiled jq key filter `key_prog`.
-@(require_results)
-join_index_build :: proc(h: ^query.Heap, right_collection: query.Value, key_prog: ^Program, hooks: ^Hooks = nil, globals: []query.Value = nil, steps := 0) -> (idx: query.Hash_Index, status: query.Status) {
-	if h == nil || key_prog == nil {
-		return {}, .Error
-	}
-	fr: First_Runner
-	run_init(&fr.run, key_prog, h, globals, hooks, steps)
-	defer run_destroy(&fr.run)
-
-	extract :: proc(raw_ctx: rawptr, _: ^query.Heap, row: query.Value) -> (query.Value, bool, query.Status) {
-		return eval_first_runner((^First_Runner)(raw_ctx), row)
-	}
-	return query.hash_index_build(h, right_collection, extract, &fr)
-}
-
-// Builds a key-indexed `query.Value` lookup object `{key_text: row}` (or `{key_text: [rows]}` under `.Group`).
-@(require_results)
-join_lookup_object :: proc(h: ^query.Heap, right_collection: query.Value, key_prog: ^Program, mode := Join_Index_Mode.Last, hooks: ^Hooks = nil, globals: []query.Value = nil, steps := 0) -> (res: query.Value, status: query.Status) {
-	if h == nil || key_prog == nil {
-		return query.NULL, .Error
-	}
-	fr: First_Runner
-	run_init(&fr.run, key_prog, h, globals, hooks, steps)
-	defer run_destroy(&fr.run)
-
-	if mode != .First {
-		extract :: proc(raw_ctx: rawptr, hp: ^query.Heap, row: query.Value) -> (query.Value, bool, query.Status) {
-			v, found, ks := eval_first_runner((^First_Runner)(raw_ctx), row)
-			if ks != .Ok || !found || v.kind == .Absent {
-				query.release(hp, v)
-				return query.ABSENT, false, ks
-			}
-			if query.is_nan_value(v) {
-				query.release(hp, v)
-				return query.ABSENT, false, .Ok
-			}
-			return v, true, .Ok
-		}
-		return query.index_by(h, right_collection, extract, &fr, mode == .Group)
-	}
-
-	if ct := query.type_of(right_collection); ct != .Array && ct != .Object {
-		return query.NULL, query.fail(h, .Types, .Iterate, right_collection)
-	}
-	obj := query.make_object(h, query.length_of(h, right_collection)) or_return
-	defer if status != .Ok {
-		query.release(h, obj)
-	}
-	cur := query.cursor_open(h, right_collection) or_return
-	defer query.cursor_close(&cur)
-
-	for {
-		mk, row, more := query.cursor_next(h, &cur) or_return
-		query.release(h, mk)
-		if !more {
-			break
-		}
-		raw_key, found, ks := eval_first_runner(&fr, row)
-		if ks != .Ok || !found || raw_key.kind == .Absent {
-			query.release(h, row)
-			query.release(h, raw_key)
-			if ks != .Ok {
-				return query.NULL, ks
-			}
-			continue
-		}
-		kstr, cs := query.canonical_index_key(h, raw_key)
-		query.release(h, raw_key)
-		if cs != .Ok || kstr.kind == .Absent {
-			query.release(h, row)
-			if cs != .Ok {
-				return query.NULL, cs
-			}
-			continue
-		}
-		if query.has_member(h, obj, query.text_of(kstr)) {
-			query.release(h, kstr)
-			query.release(h, row)
-			continue
-		}
-		query.object_put(h, &obj, kstr, row) or_return
-	}
-	return obj, .Ok
-}
-
-// Hash-join probe over `left_collection` using pre-built `right_idx`.
-@(require_results)
-join_hash_eval :: proc(h: ^query.Heap, left_collection: query.Value, right_idx: ^query.Hash_Index, left_key_prog: ^Program, kind := query.Join_Kind.Inner, combine := query.Join_Combine.Pair, hooks: ^Hooks = nil, globals: []query.Value = nil, steps := 0) -> (res: query.Value, status: query.Status) {
-	if h == nil || right_idx == nil || left_key_prog == nil {
-		return query.NULL, .Error
-	}
-	if lt := query.type_of(left_collection); lt != .Array && lt != .Object {
-		return query.NULL, query.fail(h, .Types, .Iterate, left_collection)
-	}
-	out := query.make_array(h, query.length_of(h, left_collection)) or_return
-	defer if status != .Ok {
-		query.release(h, out)
-	}
-	fr: First_Runner
-	run_init(&fr.run, left_key_prog, h, globals, hooks, steps)
-	defer run_destroy(&fr.run)
-
-	cur := query.cursor_open(h, left_collection) or_return
-	defer query.cursor_close(&cur)
-
-	emit_row :: proc(h: ^query.Heap, out: ^query.Value, lrow, rrow: query.Value, matched: bool, combine: query.Join_Combine) -> query.Status {
-		joined := query.join_combine_rows(h, lrow, rrow, matched, combine) or_return
-		return query.append_owned(h, out, joined)
-	}
-
-	for {
-		mk, lrow, more := query.cursor_next(h, &cur) or_return
-		query.release(h, mk)
-		if !more {
-			break
-		}
-		defer query.release(h, lrow)
-		lkey, found, ks := eval_first_runner(&fr, lrow)
-		defer query.release(h, lkey)
-		if ks != .Ok {
-			return query.NULL, ks
-		}
-		matches: []query.Value
-		if found && lkey.kind != .Absent {
-			matches = query.hash_index_lookup(right_idx, lkey) or_return
-		}
-		if kind >= .Semi {
-			if (len(matches) > 0) == (kind == .Semi) {
-				query.append_owned(h, &out, query.retain(lrow)) or_return
-			}
-			continue
-		}
-		if len(matches) == 0 {
-			if kind == .Left {
-				emit_row(h, &out, lrow, query.ABSENT, false, combine) or_return
-			}
-			continue
-		}
-		for rrow in matches {
-			emit_row(h, &out, lrow, rrow, true, combine) or_return
-		}
-	}
-	return out, .Ok
-}
-
-// ---- Native fast path for prelude `hash_join/3`, `left_join/3`, `semi_join/3`, `anti_join/3`
+// Native fast path for prelude `hash_join/3`, `left_join/3`, `semi_join/3`, `anti_join/3`.
 
 @(private)
 Join_Emit_Frame :: struct {
@@ -266,7 +40,7 @@ resume_join_emit :: #force_no_inline proc(m: ^Machine, r: ^Regs, f: ^Join_Emit_F
 	}
 	rrow := items[f.idx]
 	f.idx += 1
-	pair, pst := query.join_combine_rows(m.h, f.left, rrow, true, .Pair)
+	pair, pst := query.join_pair(m.h, f.left, rrow, true)
 	if pst != .Ok {
 		drop_join_emit(m, f)
 		pop_frame(m)
@@ -400,7 +174,7 @@ jq_join_append_matches :: proc(m: ^Machine, out: ^query.Value, kind: query.Join_
 	}
 	if len(matches) == 0 {
 		if kind == .Left {
-			pair, pst := query.join_combine_rows(h, lrow, query.ABSENT, false, .Pair)
+			pair, pst := query.join_pair(h, lrow, query.ABSENT, false)
 			if pst != .Ok || query.append_owned(h, out, pair) != .Ok {
 				return .Taint if h.tainted else .Fail
 			}
@@ -411,7 +185,7 @@ jq_join_append_matches :: proc(m: ^Machine, out: ^query.Value, kind: query.Join_
 		if (mi & 63) == 63 && !step_tick(m) {
 			return .Halt
 		}
-		pair, pst := query.join_combine_rows(h, lrow, rrow, true, .Pair)
+		pair, pst := query.join_pair(h, lrow, rrow, true)
 		if pst != .Ok || query.append_owned(h, out, pair) != .Ok {
 			return .Taint if h.tainted else .Fail
 		}
@@ -538,7 +312,7 @@ eval_join_fast :: #force_no_inline proc(m: ^Machine, r: ^Regs, fn: ^Func, n: ^No
 			return true
 		}
 		matched := len(matches) == 1
-		pair, pst := query.join_combine_rows(h, r.input, matches[0] if matched else query.ABSENT, matched, .Pair)
+		pair, pst := query.join_pair(h, r.input, matches[0] if matched else query.ABSENT, matched)
 		if pst != .Ok {
 			finish(m, r, .Taint if h.tainted else .Fail)
 		} else {

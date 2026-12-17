@@ -261,10 +261,10 @@ put_inline :: proc(t: ^Writing, at: tape.Node_Index, level: int) -> bool #no_bou
 	if t.toml && !t.comments && !t.has_fact_tags && .Held not_in t.w.doc.flags && len(t.dots) == 0 && t.out.buf != nil && t.w.nodes[at].kind == .Array && t.w.nodes[at].spelling & tape.CONTAINER_PARTIAL == 0 && is_flat_array(t.w.doc, t.w.nodes, at, false) {
 		oom_buf: [WRITE_SLOP]u8 = ---
 		oom := &oom_buf[0]
-		buf, p, limit := fast_buf_reload(t.out, oom)
+		buf, p, limit := write.fast_buf_reload(t.out, oom)
 		ok: bool
 		buf, p, _, ok = put_flat_array_fast(t, t.out, oom, t.w.doc, t.w.nodes, raw_data(t.w.doc.src), at, buf, p, limit, false)
-		fast_buf_sync(t.out, buf, p)
+		write.fast_buf_sync(t.out, buf, p)
 		return ok
 	}
 

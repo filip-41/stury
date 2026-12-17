@@ -430,16 +430,6 @@ tabular_map_empty_enum_and_oom_load_alike_on_both_paths :: proc(t: ^testing.T) {
 	r_ok := mock.check_text(`{"1152921504606846976":1,"1152921504606847076":2}`, &cp)
 	defer check.result_destroy(&r_ok)
 	testing.expect(t, r_ok.valid)
-
-	// (6e) An allocation failure while `problem` spells an entry message frees the pointer, leaking nothing.
-	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, context.allocator)
-	defer mem.tracking_allocator_destroy(&track)
-	fail := util.Failing{backing = mem.tracking_allocator(&track), fail_at = 2, sticky = true}
-	entries := []model.Error_Entry{{kind = .Wrong_Kind, pointer = "/field"}}
-	_, perr := model.problem(entries, "Bad", 400, allocator = util.failing_allocator(&fail))
-	testing.expect_value(t, perr, runtime.Allocator_Error.Out_Of_Memory)
-	testing.expect_value(t, len(track.allocation_map), 0)
 }
 
 @(test)
@@ -1294,7 +1284,7 @@ consistent_duplicate_policy_across_all_entrypoints :: proc(t: ^testing.T) {
 	testing.expect_value(t, both_load(t, &m, `{"n":7,"n":-5}`, &v, opts = {dups = .First}), nil)
 	testing.expect_value(t, v.n, 7)
 
-	bad := model.load(&m, dup_src, &mock.FMT, &mock.READS, &v, nil, {dups = .All})
+	bad := doc_load(&m, string(dup_src), &v, opts = {dups = .All})
 	expect_kind(t, bad, .Bad_Option)
 	model.error_destroy(bad)
 }

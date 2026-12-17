@@ -109,16 +109,6 @@ audit_output_inference_and_config_policy :: proc(t: ^testing.T) {
 		testing.expectf(t, r.code == 0, "extensionless YAML with unrelated rule failed: %s", r.stderr)
 		testing.expect_value(t, strings.trim_space(r.stdout), `"stury"`)
 	}
-
-	// 3. `config init -o existing.toml` refuses to overwrite existing file.
-	existing_cfg := strings.concatenate({dir, "/existing.toml"}); defer delete(existing_cfg)
-	_ = os.write_entire_file(existing_cfg, transmute([]u8)string("# keep me\n"))
-	{
-		r := invoke({"config", "init", "-o", existing_cfg}); defer run_out_destroy(&r)
-		testing.expectf(t, r.code != 0, "config init -o existing.toml must fail")
-		data, _ := os.read_entire_file_from_path(existing_cfg, context.allocator); defer delete(data)
-		testing.expect_value(t, string(data), "# keep me\n")
-	}
 }
 
 @(test)

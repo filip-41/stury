@@ -79,16 +79,15 @@ check_filter_jq_and_jsonpath_over_json_schema_and_ddl :: proc(t: ^testing.T) {
 		{{"check", "-s", "--filter", ".[0].email", "--schema", ddl_sch}, 0, "", ""},
 		{{"check", "-R", "--filter", ".email", "--schema", ddl_sch}, 1, "", ""},
 		{{"check", "-n", "--filter", ".email", "--schema", ddl_sch}, 1, "", ""},
-		// `-f`, `--max-errors`, `schema check --filter`, syntax & usage errors.
+		// `-f`, `--max-errors`, syntax & usage errors.
 		{{"check", "-f", "--filter", jq_file, "--schema", json_sch}, 1, `did you mean "name"?`, ""},
 		{{"check", "--filter", ".usre, .itmes", "--schema", json_sch, "--max-errors", "1"}, 1, "--max-errors 1", ""},
-		{{"schema", "check", "--filter", ".user.nmae", "--schema", json_sch}, 1, "", ""},
+		{{"check", "--filter", ".user.nmae", "--schema", json_sch}, 1, "", ""},
 		{{"check", "--filter", ".[", "--schema", json_sch}, 3, "", ""},
 		{{"check", "--jsonpath", "--filter", "$[", "--schema", json_sch}, 3, "", ""},
 		{{"check", "--filter", ".a"}, 2, "", ""},
 		{{"check", "--filter", ".a", "--schema", json_sch, json_sch}, 2, "", ""},
 		{{"fmt", "--filter", ".a", "--schema", json_sch}, 2, "", ""},
-		{{"check", "--filter", ".a", "--schema", json_sch, "--report", "basic"}, 2, "", ""},
 		{{"check", "--filter", ".a", "--schema", json_sch, "-g", "*.json"}, 2, "", ""},
 		{{"check", "--filter", ".a", "--schema", json_sch, "--files-from", json_sch}, 2, "", ""},
 		{{"check", "--filter", ".a", "--schema", json_sch, "--no-ignore"}, 2, "", ""},
@@ -99,12 +98,12 @@ check_filter_jq_and_jsonpath_over_json_schema_and_ddl :: proc(t: ^testing.T) {
 		if tc.err1 != "" { testing.expectf(t, strings.contains(r.stderr, tc.err1), "args=%v stderr=%q missing %q", tc.args, r.stderr, tc.err1) }
 		if tc.err2 != "" { testing.expectf(t, strings.contains(r.stderr, tc.err2), "args=%v stderr=%q missing %q", tc.args, r.stderr, tc.err2) }
 	}
-	// `--report problem` returns valid RFC 9457 JSON with status 422 & suggestion.
+	// `--report json` returns valid structured JSON with suggestion.
 	{
-		rp := invoke({"check", "--filter", ".user.nmae", "--schema", json_sch, "--report", "problem"}); defer run_out_destroy(&rp)
+		rp := invoke({"check", "--filter", ".user.nmae", "--schema", json_sch, "--report", "json"}); defer run_out_destroy(&rp)
 		testing.expect_value(t, rp.code, 1)
 		testing.expect(t, engine.validate(transmute([]u8)strings.trim_space(rp.stdout), engine.spec_of_id(.Json), {}) == nil, rp.stdout)
-		testing.expect(t, strings.contains(rp.stdout, `"status":422`) && strings.contains(rp.stdout, `"suggestion":"name"`), rp.stdout)
+		testing.expect(t, strings.contains(rp.stdout, `"filter.unknown_property"`) && strings.contains(rp.stdout, `"suggestion": "name"`), rp.stdout)
 	}
 	// Static jq idioms (`del`, nested/compound updates, `arrays`, `if type == ...`) must not false-positive.
 	for ok_f in ([]string{
@@ -123,7 +122,7 @@ check_filter_jq_and_jsonpath_over_json_schema_and_ddl :: proc(t: ^testing.T) {
 	// are rejected when `--from` is explicitly a non-tabular format.
 	{
 		xml_f := write_tmp_file(t, dir, "doc.xml", transmute([]u8)string("<root><item>a</item></root>")); defer delete(xml_f)
-		r_xml := invoke({"schema", "check", "--xml-arrays", "auto", xml_f}); defer run_out_destroy(&r_xml)
+		r_xml := invoke({"check", "--xml-arrays", "auto", xml_f}); defer run_out_destroy(&r_xml)
 		testing.expect_value(t, r_xml.code, 0)
 
 		for bad_dsv in ([][]string{

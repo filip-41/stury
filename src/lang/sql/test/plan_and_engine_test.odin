@@ -114,8 +114,10 @@ engine_route_decisions_and_explain :: proc(t: ^testing.T) {
 		})
 		testing.expect_value(t, dec_csv.kind, engine.Route_Kind.Projection_Direct)
 
-		exp := engine.explain(sql.plan_for_framing(prog, true), &dec_ndjson)
-		defer delete(exp)
+		eb := strings.builder_make_len_cap(0, 256)
+		defer strings.builder_destroy(&eb)
+		engine.explain_to(&eb, sql.plan_for_framing(prog, true), &dec_ndjson)
+		exp := strings.to_string(eb)
 		testing.expect(t, strings.contains(exp, "route: projection_direct"), exp)
 		testing.expect(t, strings.contains(exp, "partial [.id, .amount]"), exp)
 	}
@@ -148,7 +150,11 @@ engine_route_decisions_and_explain :: proc(t: ^testing.T) {
 
 		cond := &prog.plan.hints.conditional
 		testing.expect(t, cond.active)
-		testing.expect_value(t, cond.cmp.op, query.Compare_Op.Eq)
+		cmp, cmp_ok := query.conditional_single_cmp(cond)
+		testing.expect(t, cmp_ok)
+		if cmp_ok {
+			testing.expect_value(t, cmp.op, query.Compare_Op.Eq)
+		}
 
 		dec := engine.decide(sql.plan_for_framing(prog, true), engine.spec_of_id(.Json), .Lines, {
 			runner      = &runner,
@@ -165,8 +171,12 @@ engine_route_decisions_and_explain :: proc(t: ^testing.T) {
 
 		cond := &prog.plan.hints.conditional
 		testing.expect(t, cond.active)
-		testing.expect_value(t, cond.cmp.op, query.Compare_Op.Ne)
-		testing.expect(t, cond.cmp.sql_nulls)
+		cmp, cmp_ok := query.conditional_single_cmp(cond)
+		testing.expect(t, cmp_ok)
+		if cmp_ok {
+			testing.expect_value(t, cmp.op, query.Compare_Op.Ne)
+			testing.expect(t, cmp.sql_nulls)
+		}
 
 		// Verify eval_where returns false for NULL status and true for 'open'.
 		h: query.Heap
@@ -198,8 +208,12 @@ engine_route_decisions_and_explain :: proc(t: ^testing.T) {
 
 		cond := &prog.plan.hints.conditional
 		testing.expect(t, cond.active)
-		testing.expect_value(t, cond.cmp.op, query.Compare_Op.Gt)
-		testing.expect(t, cond.cmp.sql_nulls)
+		cmp, cmp_ok := query.conditional_single_cmp(cond)
+		testing.expect(t, cmp_ok)
+		if cmp_ok {
+			testing.expect_value(t, cmp.op, query.Compare_Op.Gt)
+			testing.expect(t, cmp.sql_nulls)
+		}
 	}
 
 	// 5. Algebraic GROUP BY and pure streaming LIMIT clear serial_why -> Records_Parallel (with partial demand!),
@@ -297,12 +311,12 @@ budgets_cancel_compile_errors_and_reusable_run :: proc(t: ^testing.T) {
 			return true
 		}
 
-		end_steps := sql.eval(prog, &h, root, drop_emit, &h, nil, {budget = {steps = 2}})
+		end_steps := eval_sql(prog, &h, root, drop_emit, &h, nil, {budget = {steps = 2}})
 		testing.expect_value(t, end_steps, query.Run_End.Exceeded)
 
 		cancel_flag: u32 = 1
 		sync.atomic_store(&cancel_flag, 1)
-		end_cancel := sql.eval(prog, &h, root, drop_emit, &h, nil, {cancel = &cancel_flag})
+		end_cancel := eval_sql(prog, &h, root, drop_emit, &h, nil, {cancel = &cancel_flag})
 		testing.expect_value(t, end_cancel, query.Run_End.Exceeded)
 	}
 
@@ -513,7 +527,11 @@ sql_fold_hints_and_stream_limit :: proc(t: ^testing.T) {
 		testing.expect_value(t, fh.source, query.Fold_Source.Records)
 		testing.expect(t, fh.has_tail)
 		testing.expect_value(t, fh.pred.pred_demand.mode, query.Demand_Mode.Partial)
-		testing.expect_value(t, fh.pred.cmp.op, query.Compare_Op.Eq)
+		cmp, cmp_ok := query.conditional_single_cmp(fh.pred)
+		testing.expect(t, cmp_ok)
+		if cmp_ok {
+			testing.expect_value(t, cmp.op, query.Compare_Op.Eq)
+		}
 		testing.expect(t, prog.plan.hints.column_agg.active)
 
 		d_nd := engine.decide(&prog.plan, engine.spec_of_id(.Json), .Lines, {avail_callbacks = {.Specified, .Emit_Total}})

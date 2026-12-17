@@ -112,7 +112,7 @@ Records :: struct {
 @(private)
 Records_Reads :: struct {
 	validate: proc(r: ^Records, out: []Record, allocator: runtime.Allocator) -> int,
-	find:     proc(r: ^Records, path: []Step, out: []Record, answers: []Span_Answer, read: Read_Options, allocator: runtime.Allocator) -> int,
+	next:     proc(r: ^Records, out: []Record, allocator: runtime.Allocator) -> int,
 	scan:     proc(r: ^Records, demand: ^Demand, out: []Record, docs: []Document, read: Read_Options, allocator: runtime.Allocator) -> int,
 }
 
@@ -123,12 +123,11 @@ records_validate :: proc(r: ^Records, out: []Record, allocator := context.alloca
 	return 0 if r == nil || r.reads == nil else r.reads.validate(r, out, allocator)
 }
 
-// Reads up to `min(len(out), len(answers))` records from `r` into `out` and stores each record's first `path` match
-// in `answers` (or `.Missing` on fault). When `r.quarantine != nil`, faulting records are routed there instead of
-// `out`/`answers`. Returns 0 when `r == nil || r.reads == nil`.
+// Reads up to `len(out)` records from `r` into `out` without building documents, judging each record with no hooks.
+// When `r.quarantine != nil`, faulting records are routed there instead of `out`. Returns 0 when `r == nil || r.reads == nil`.
 @(require_results)
-records_find :: proc(r: ^Records, path: []Step, out: []Record, answers: []Span_Answer, read := Read_Options{}, allocator := context.allocator) -> int {
-	return 0 if r == nil || r.reads == nil else r.reads.find(r, path, out, answers, read, allocator)
+records_next :: proc(r: ^Records, out: []Record, allocator := context.allocator) -> int {
+	return 0 if r == nil || r.reads == nil else r.reads.next(r, out, allocator)
 }
 
 // Reads up to `min(len(out), len(docs))` records from `r` into `out` and builds each record's `demand` document into
@@ -232,14 +231,12 @@ Pieces :: struct {
 	more:      bool, // set by the reader when another window is needed to finish the root value
 	// Path from root to the open value at a window cut (owned by the reader, valid until the next read).
 	open:      []Step,
-	// Copy of a `find` answer that closed within a window (since `Span_Answer` carries offsets only).
-	text:      []u8,
 	allocator: runtime.Allocator, // backing allocator for cross-window state (defaults to `context.allocator`)
 	state:     rawptr,            // format-private streaming state, freed by `release` during `destroy`
 	release:   proc(p: ^Pieces),
 }
 
-#assert(size_of(rawptr) != 8 || size_of(Pieces) == 96)
+#assert(size_of(rawptr) != 8 || size_of(Pieces) == 80)
 
 // Frees all state owned by `p` and resets it to zero.
 @(private)
@@ -250,7 +247,6 @@ destroy_pieces :: proc(p: ^Pieces) {
 	if p.state != nil && p.release != nil {
 		p.release(p)
 	}
-	delete(p.text, p.allocator)
 	p^ = {}
 }
 
@@ -293,10 +289,10 @@ PARALLEL_RECORDS_FROM :: min(PARALLEL_FROM, 1 << 17)
 // Chunks cut per worker thread to keep threads balanced across uneven chunk work.
 @(private = "file")
 CHUNKS_PER_THREAD :: 4
-// Chunks per worker on small pools (<= 8 workers), keeping a single trailing chunk below `host.Pool`'s 25% wait shrink threshold.
+// Chunks per worker on small pools (<= 8 workers) to reduce tail skew across uneven chunks.
 @(private = "file")
 SMALL_POOL_CHUNKS :: 6
-// Chunks per worker for unbounded record validation, keeping a single trailing chunk well below `host.Pool`'s wait threshold.
+// Chunks per worker for unbounded record validation to keep threads balanced across uneven chunk work.
 @(private = "file")
 VALIDATE_CHUNKS_PER_THREAD :: 12
 

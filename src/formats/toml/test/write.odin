@@ -26,36 +26,12 @@ JSON_TEXTS := [?]string{
 	`{}`,
 }
 
-@(private = "file")
-Cbor_Tagged_KV :: struct {
-	key:   string,
-	tag:   u64,
-	kind:  tape.Token_Kind,
-	value: string,
-}
-
-@(private = "file")
-build_cbor_tagged_map :: proc(t: ^testing.T, entries: []Cbor_Tagged_KV, loc := #caller_location) -> []u8 {
-	cw: cbor.Writer
-	testing.expect_value(t, cbor.writer_start(&cw), nil, loc = loc)
-	testing.expect_value(t, cbor.token(&cw, .Object), nil, loc = loc)
-	for e in entries {
-		testing.expect_value(t, cbor.token(&cw, .Key, e.key), nil, loc = loc)
-		testing.expect_value(t, cbor.tag(&cw, e.tag), nil, loc = loc)
-		testing.expect_value(t, cbor.token(&cw, e.kind, e.value), nil, loc = loc)
-	}
-	testing.expect_value(t, cbor.token(&cw, .Close), nil, loc = loc)
-	out, cerr := cbor.writer_end(&cw)
-	testing.expect_value(t, cerr, nil, loc = loc)
-	return out
-}
-
 @(test)
 json_objects_write_as_toml_that_reads_back :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	for src, k in JSON_TEXTS {
 		doc, err := json.build(transmute([]u8)src)
-		defer json.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil, "%s: %v", src, err)
 		for spec in toml.Spec {
 			text, _, werr := toml.write(&doc, spec)
@@ -63,7 +39,7 @@ json_objects_write_as_toml_that_reads_back :: proc(t: ^testing.T) {
 			testing.expectf(t, werr == nil, "%d: %v", k, werr)
 			testing.expectf(t, toml.validate(text, spec) == nil, "%d: %v\n%s", k, toml.validate(text, spec), text)
 			back, berr := toml.build(text, spec)
-			defer toml.destroy(&back)
+			defer tape.destroy(&back)
 			testing.expectf(t, berr == nil, "%d: %v", k, berr)
 			again, _, aerr := toml.write(&back, spec)
 			defer delete(again)
@@ -114,14 +90,14 @@ known_json_and_toml_write_cases :: proc(t: ^testing.T) {
 		},
 	}) {
 		doc, err := json.build(transmute([]u8)c.src, c.jspec)
-		defer json.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect(t, err == nil)
 		text, dropped, werr := toml.write(&doc, .Toml_1_0, c.opts)
 		defer delete(text)
 		testing.expectf(t, werr == nil && string(text) == c.want && (!c.no_drop || dropped == {}), "%v %v\n%s", werr, dropped, text)
 		if c.reparse {
 			back, berr := toml.build(text)
-			defer toml.destroy(&back)
+			defer tape.destroy(&back)
 			testing.expect(t, berr == nil)
 		}
 	}
@@ -169,7 +145,7 @@ known_json_and_toml_write_cases :: proc(t: ^testing.T) {
 		},
 	}) {
 		doc, err := toml.build(transmute([]u8)c.src, c.in_spec)
-		defer toml.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil, "%v", err)
 		text, dropped, werr := toml.write(&doc, c.out_spec)
 		defer delete(text)
@@ -181,7 +157,7 @@ known_json_and_toml_write_cases :: proc(t: ^testing.T) {
 		}
 		if c.roundtrip {
 			back, berr := toml.build(text, c.out_spec)
-			defer toml.destroy(&back)
+			defer tape.destroy(&back)
 			testing.expectf(t, berr == nil, "%v", berr)
 			again, _, rerr := toml.write(&back, c.out_spec)
 			defer delete(again)
@@ -192,7 +168,7 @@ known_json_and_toml_write_cases :: proc(t: ^testing.T) {
 	// `sort_keys` over a table containing a large inline array (which grows `Writing.members` mid-loop).
 	big_src := "z = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]\na = 1\nm = {x = 2, y = 3}\n"
 	big_doc, big_err := toml.build(transmute([]u8)big_src)
-	defer toml.destroy(&big_doc)
+	defer tape.destroy(&big_doc)
 	testing.expect(t, big_err == nil)
 	big_out, _, big_werr := toml.write(&big_doc, .Toml_1_0, {sort_keys = true})
 	defer delete(big_out)
@@ -204,13 +180,13 @@ values_with_no_toml_spelling_are_refused :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	for src in ([?]string{`{"a":123456789012345678901234567890}`, `{"a":18446744073709551615}`, `{"a":null}`, `[1]`, `{"a":{"b":[null]}}`, `"s"`}) {
 		doc, _ := json.build(transmute([]u8)src)
-		defer json.destroy(&doc)
+		defer tape.destroy(&doc)
 		_, _, err := toml.write(&doc)
 		refused, ok := err.(toml.Refused)
 		testing.expectf(t, ok && refused.why == .No_Spelling, "%s: %v", src, err)
 	}
 	doc, _ := json.build(transmute([]u8)string(`{"a":1}`))
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 	_, _, err := toml.write(&doc, .Toml_1_0, {framing = .Lines})
 	testing.expect(t, err != nil)
 	_ = tape.ROOT
@@ -233,7 +209,7 @@ toml_write_partial_dups_v11_utf8_and_deep_dotted :: proc(t: ^testing.T) {
 		demand, _ := tape.demand_of({c.path})
 		defer tape.destroy(&demand)
 		part, perr := toml.scan(transmute([]u8)c.src, &demand)
-		defer toml.destroy(&part)
+		defer tape.destroy(&part)
 		testing.expect(t, perr == nil)
 		_, _, pwerr := toml.write(&part)
 		pr, pok := pwerr.(toml.Refused)
@@ -242,7 +218,7 @@ toml_write_partial_dups_v11_utf8_and_deep_dotted :: proc(t: ^testing.T) {
 
 	// 2. Duplicate keys from non-TOML docs (e.g. JSON built with `dups = .All`) are refused.
 	dup_doc, derr := json.build(transmute([]u8)string(`{"a":1,"a":2}`), .Json, {dups = .All})
-	defer json.destroy(&dup_doc)
+	defer tape.destroy(&dup_doc)
 	testing.expect(t, derr == nil)
 	for sort in ([?]bool{false, true}) {
 		_, _, dwerr := toml.write(&dup_doc, .Toml_1_0, {sort_keys = sort})
@@ -253,7 +229,7 @@ toml_write_partial_dups_v11_utf8_and_deep_dotted :: proc(t: ^testing.T) {
 	// 3. TOML 1.1 no-seconds times/datetimes gain `:00` when written as TOML 1.0.
 	v11_src := "t = 07:32\nld = 1979-05-27T07:32\nod1 = 1979-05-27T07:32Z\nod2 = 1979-05-27 07:32+02:00\nd = 1979-05-27\n"
 	v11_doc, v11_err := toml.build(transmute([]u8)v11_src, .Toml_1_1)
-	defer toml.destroy(&v11_doc)
+	defer tape.destroy(&v11_doc)
 	testing.expectf(t, v11_err == nil, "v11 build: %v", v11_err)
 	as_10, _, w10_err := toml.write(&v11_doc, .Toml_1_0)
 	defer delete(as_10)
@@ -263,7 +239,7 @@ toml_write_partial_dups_v11_utf8_and_deep_dotted :: proc(t: ^testing.T) {
 
 	// 4. `Comment_Foot` on an inline table in TOML 1.1 written as TOML 1.0 (not broken) is reported in `dropped`.
 	foot_doc, foot_err := toml.build(transmute([]u8)string("t = {\n  a = 1,\n  # foot\n}\n"), .Toml_1_1)
-	defer toml.destroy(&foot_doc)
+	defer tape.destroy(&foot_doc)
 	testing.expectf(t, foot_err == nil, "foot build: %v", foot_err)
 	foot_out, foot_dropped, foot_werr := toml.write(&foot_doc, .Toml_1_0)
 	defer delete(foot_out)
@@ -273,7 +249,7 @@ toml_write_partial_dups_v11_utf8_and_deep_dotted :: proc(t: ^testing.T) {
 	cmt_buf := transmute([]u8)strings.clone("// bad X comment\n{\"a\": 1}")
 	defer delete(cmt_buf)
 	bad_cmt, berr := json.build(cmt_buf, .Jsonc)
-	defer json.destroy(&bad_cmt)
+	defer tape.destroy(&bad_cmt)
 	testing.expect(t, berr == nil)
 	cmt_buf[7] = 0xff
 	bad_out, bad_dropped, bwerr := toml.write(&bad_cmt, .Toml_1_0)
@@ -283,7 +259,7 @@ toml_write_partial_dups_v11_utf8_and_deep_dotted :: proc(t: ^testing.T) {
 	lit_buf := transmute([]u8)strings.clone("a = 'badX'\n")
 	defer delete(lit_buf)
 	lit_doc, lerr := toml.build(lit_buf, .Toml_1_0)
-	defer toml.destroy(&lit_doc)
+	defer tape.destroy(&lit_doc)
 	testing.expect(t, lerr == nil)
 	lit_buf[8] = 0xff
 	lit_out, _, lwerr := toml.write(&lit_doc, .Toml_1_0)
@@ -303,7 +279,7 @@ toml_write_partial_dups_v11_utf8_and_deep_dotted :: proc(t: ^testing.T) {
 	strings.write_string(&b, " = 1\n")
 	deep_src := transmute([]u8)strings.to_string(b)
 	deep_doc, deep_err := toml.build(deep_src, .Toml_1_0, {budget = {depth = DEPTH + 16}})
-	defer toml.destroy(&deep_doc)
+	defer tape.destroy(&deep_doc)
 	testing.expectf(t, deep_err == nil, "deep build: %v", deep_err)
 	deep_out, _, deep_werr := toml.write(&deep_doc, .Toml_1_0)
 	defer delete(deep_out)
@@ -349,13 +325,13 @@ toml_facts_are_written_and_read_back :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	for src, k in FACT_TEXTS {
 		doc, err := toml.build(transmute([]u8)src)
-		defer toml.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil, "%d: %v", k, err)
 		text, dropped, werr := toml.write(&doc)
 		defer delete(text)
 		testing.expectf(t, werr == nil && dropped == {}, "%d: %v %v\n%s", k, werr, dropped, text)
 		back, berr := toml.build(text)
-		defer toml.destroy(&back)
+		defer tape.destroy(&back)
 		testing.expectf(t, berr == nil, "%d: %v\n%s", k, berr, text)
 		want, got := describe(&doc), describe(&back)
 		defer delete(want)
@@ -377,7 +353,7 @@ suite_texts_write_and_read_back_with_their_facts :: proc(t: ^testing.T) {
 				continue
 			}
 			doc, err := toml.build(file.data, .Toml_1_1)
-			defer toml.destroy(&doc)
+			defer tape.destroy(&doc)
 			if err != nil {
 				continue
 			}
@@ -391,7 +367,7 @@ suite_texts_write_and_read_back_with_their_facts :: proc(t: ^testing.T) {
 			// Known gaps: a comment inside an inline table, and tables a header made under a table of dotted keys, are not
 			// written as they were.
 			back, berr := toml.build(text, .Toml_1_1)
-			defer toml.destroy(&back)
+			defer tape.destroy(&back)
 			testing.expectf(t, berr == nil, "%s%s: %v\n%s", dir.prefix, file.name, berr, text)
 			want, got := describe(&doc, true), describe(&back, true)
 			defer delete(want)
@@ -406,7 +382,7 @@ suite_texts_write_and_read_back_with_their_facts :: proc(t: ^testing.T) {
 ascii_option_escapes_non_ascii_strings_and_keys :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	jdoc, jerr := json.build(transmute([]u8)string(`{"b":"xé","a":1,"emoji":"🚀","café":"ok"}`))
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 	testing.expect_value(t, jerr, nil)
 	for spec in toml.Spec {
 		text, dropped, werr := toml.write(&jdoc, spec, {sort_keys = true, ascii = true})
@@ -418,7 +394,7 @@ ascii_option_escapes_non_ascii_strings_and_keys :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, toml.validate(text, spec), nil)
 		back, berr := toml.build(text, spec)
-		defer toml.destroy(&back)
+		defer tape.destroy(&back)
 		testing.expect_value(t, berr, nil)
 		j_back, _, _ := json.write(&back, .Json, {sort_keys = true})
 		defer delete(j_back)
@@ -430,7 +406,7 @@ ascii_option_escapes_non_ascii_strings_and_keys :: proc(t: ^testing.T) {
 	// Literal and multiline-literal TOML strings with non-ASCII fall back to escaped basic strings under `ascii = true`.
 	tsrc := "a = 'café'\nb = '''\nhello 🚀\n'''\n\"ké\" = 'plain'\n"
 	tdoc, terr := toml.build(transmute([]u8)tsrc)
-	defer toml.destroy(&tdoc)
+	defer tape.destroy(&tdoc)
 	testing.expect_value(t, terr, nil)
 	tout, _, twerr := toml.write(&tdoc, .Toml_1_0, {ascii = true})
 	defer delete(tout)
@@ -442,15 +418,15 @@ ascii_option_escapes_non_ascii_strings_and_keys :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(string(tout), `\U0001f680`))
 	testing.expect(t, strings.contains(string(tout), `"k\u00e9" = 'plain'`))
 	tback, tberr := toml.build(tout)
-	defer toml.destroy(&tback)
+	defer tape.destroy(&tback)
 	testing.expect_value(t, tberr, nil)
-	testing.expect(t, testkit.values_agree(t, &tdoc, toml.ROOT, &tback, toml.ROOT, {}, "ascii"))
+	testing.expect(t, testkit.values_agree(t, &tdoc, tape.ROOT, &tback, tape.ROOT, {}, "ascii"))
 
 	// Invalid UTF-8 byte under `ascii = true` writes `\ufffd` so output stays pure ASCII.
 	bad_buf := transmute([]u8)strings.clone("a = 'badX'\n")
 	defer delete(bad_buf)
 	bdoc, berr := toml.build(bad_buf)
-	defer toml.destroy(&bdoc)
+	defer tape.destroy(&bdoc)
 	testing.expect_value(t, berr, nil)
 	bad_buf[8] = 0xff
 	bout, _, bwerr := toml.write(&bdoc, .Toml_1_0, {ascii = true})
@@ -477,7 +453,7 @@ yaml_and_cbor_to_toml_inf_nan_styles_and_datetimes :: proc(t: ^testing.T) {
 		{"a: !!timestamp 2013-03-21T20:04:00Z\nc: !!timestamp 2013-03-21 20:04:00 -5\n", "a = 2013-03-21T20:04:00Z\nc = \"2013-03-21 20:04:00 -5\"\n", {.Tag}, true, false},
 	}) {
 		ydoc, yerr := yaml.build(transmute([]u8)c.src)
-		defer yaml.destroy(&ydoc)
+		defer tape.destroy(&ydoc)
 		testing.expect_value(t, yerr, nil)
 		yout, ydrop, ywerr := toml.write(&ydoc)
 		defer delete(yout)
@@ -490,33 +466,33 @@ yaml_and_cbor_to_toml_inf_nan_styles_and_datetimes :: proc(t: ^testing.T) {
 
 	// Foreign hex uint > max(i64) is refused instead of emitting an out-of-range TOML integer.
 	big_hex, bherr := yaml.build(transmute([]u8)string("big: 0xffffffffffffffff\n"))
-	defer yaml.destroy(&big_hex)
+	defer tape.destroy(&big_hex)
 	testing.expect_value(t, bherr, nil)
 	_, _, bhwerr := toml.write(&big_hex)
 	bh_ref, bh_ok := bhwerr.(toml.Refused)
 	testing.expectf(t, bh_ok && bh_ref.why == .No_Spelling, "big hex: %v", bhwerr)
 
 	// CBOR tag 0 (RFC 3339 datetime) and tag 1004 (RFC 8943 full-date) write as bare TOML datetimes with 0 dropped facts.
-	cbor_bytes := build_cbor_tagged_map(t, {
-		{"a", 0, .String, "2013-03-21T20:04:00Z"},
-		{"b", 1004, .String, "2013-03-21"},
-	})
-	defer delete(cbor_bytes)
+	cbor_bytes := []u8{
+		0xa2,
+		0x61, 'a', 0xc0, 0x74, '2', '0', '1', '3', '-', '0', '3', '-', '2', '1', 'T', '2', '0', ':', '0', '4', ':', '0', '0', 'Z',
+		0x61, 'b', 0xd9, 0x03, 0xec, 0x6a, '2', '0', '1', '3', '-', '0', '3', '-', '2', '1',
+	}
 	cdoc, cberr := cbor.build(cbor_bytes)
-	defer cbor.destroy(&cdoc)
+	defer tape.destroy(&cdoc)
 	testing.expect_value(t, cberr, nil)
 	ctoml, cdrop, cwerr := toml.write(&cdoc)
 	defer delete(ctoml)
 	testing.expectf(t, cwerr == nil && cdrop == {} && string(ctoml) == "a = 2013-03-21T20:04:00Z\nb = 2013-03-21\n", "%v %v %q", cwerr, cdrop, ctoml)
 
 	// CBOR with non-datetime tag 32 (URI) reports `.Tag_Number` in `dropped`.
-	cbor_bytes2 := build_cbor_tagged_map(t, {
-		{"a", 0, .String, "2013-03-21T20:04:00Z"},
-		{"b", 32, .String, "https://example.com"},
-	})
-	defer delete(cbor_bytes2)
+	cbor_bytes2 := []u8{
+		0xa2,
+		0x61, 'a', 0xc0, 0x74, '2', '0', '1', '3', '-', '0', '3', '-', '2', '1', 'T', '2', '0', ':', '0', '4', ':', '0', '0', 'Z',
+		0x61, 'b', 0xd8, 0x20, 0x73, 'h', 't', 't', 'p', 's', ':', '/', '/', 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm',
+	}
 	cdoc2, cberr2 := cbor.build(cbor_bytes2)
-	defer cbor.destroy(&cdoc2)
+	defer tape.destroy(&cdoc2)
 	testing.expect_value(t, cberr2, nil)
 	ctoml2, cdrop2, cwerr2 := toml.write(&cdoc2)
 	defer delete(ctoml2)
@@ -524,7 +500,7 @@ yaml_and_cbor_to_toml_inf_nan_styles_and_datetimes :: proc(t: ^testing.T) {
 
 	// Round-trip: TOML datetimes -> YAML (`!!timestamp`) and TOML datetimes -> CBOR (tag 0 & tag 1004).
 	tdoc, terr := toml.build(ctoml)
-	defer toml.destroy(&tdoc)
+	defer tape.destroy(&tdoc)
 	testing.expect_value(t, terr, nil)
 	yaml_out, yaml_drop, yaml_werr := yaml.write(&tdoc, .Yaml_1_2, {indent = 2})
 	defer delete(yaml_out)
@@ -541,7 +517,7 @@ msgpack_timestamp_writes_valid_toml_datetime :: proc(t: ^testing.T) {
 	// Map `{"t": timestamp32(1704067200)}` -> `2024-01-01T00:00:00Z`.
 	mp := []u8{0x81, 0xa1, 't', 0xd6, 0xff, 0x65, 0x92, 0x00, 0x80}
 	doc, berr := msgpack.build(mp)
-	defer msgpack.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, berr, nil)
 
 	out, _, werr := toml.write(&doc)
@@ -549,7 +525,7 @@ msgpack_timestamp_writes_valid_toml_datetime :: proc(t: ^testing.T) {
 	testing.expectf(t, werr == nil && string(out) == "t = 2024-01-01T00:00:00Z\n", "msgpack timestamp -> toml: err=%v out=%q", werr, out)
 
 	chk, chk_err := toml.build(out)
-	defer toml.destroy(&chk)
+	defer tape.destroy(&chk)
 	testing.expect_value(t, chk_err, nil)
 	tn, tp := tape.member(tape.Reader{doc = &chk}, tape.ROOT, "t")
 	testing.expect_value(t, tp, tape.Presence.Found)
@@ -562,14 +538,14 @@ cbor_tag1_and_msgpack_ext_timestamp_to_toml :: proc(t: ^testing.T) {
 
 	// 1. CBOR Tag 1 (int, negative int, fractional float epoch) -> TOML UTC offset datetimes with 0 dropped facts.
 	{
-		cbytes := build_cbor_tagged_map(t, {
-			{"i", 1, .Number, "1700000000"},
-			{"neg", 1, .Number, "-86400"},
-			{"f", 1, .Number, "1700000000.25"},
-		})
-		defer delete(cbytes)
+		cbytes := []u8{
+			0xa3,
+			0x61, 'i', 0xc1, 0x1a, 0x65, 0x53, 0xf1, 0x00,
+			0x63, 'n', 'e', 'g', 0xc1, 0x3a, 0x00, 0x01, 0x51, 0x7f,
+			0x61, 'f', 0xc1, 0xfb, 0x41, 0xd9, 0x54, 0xfc, 0x40, 0x10, 0x00, 0x00,
+		}
 		cdoc, cberr := cbor.build(cbytes)
-		defer cbor.destroy(&cdoc)
+		defer tape.destroy(&cdoc)
 		testing.expect_value(t, cberr, nil)
 
 		out, drop, werr := toml.write(&cdoc)
@@ -584,7 +560,7 @@ cbor_tag1_and_msgpack_ext_timestamp_to_toml :: proc(t: ^testing.T) {
 		// CBOR: {"x": tag(1, NaN)}
 		cbytes := []u8{0xa1, 0x61, 'x', 0xc1, 0xf9, 0x7e, 0x00}
 		cdoc, cberr := cbor.build(cbytes)
-		defer cbor.destroy(&cdoc)
+		defer tape.destroy(&cdoc)
 		testing.expect_value(t, cberr, nil)
 
 		out, drop, werr := toml.write(&cdoc)
@@ -595,22 +571,15 @@ cbor_tag1_and_msgpack_ext_timestamp_to_toml :: proc(t: ^testing.T) {
 	// 3. MsgPack `ext -1` timestamps (32-bit, 64-bit with nanos, 96-bit negative epoch) decode to valid TOML datetimes
 	// and do NOT falsely report `.Tag_Number` as dropped!
 	{
-		mw: msgpack.Writer
-		testing.expect_value(t, msgpack.writer_start(&mw, .Compact), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Object), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Key, "t32"), nil)
-		testing.expect_value(t, msgpack.timestamp(&mw, 1_700_000_000, 0), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Key, "t64"), nil)
-		testing.expect_value(t, msgpack.timestamp(&mw, 1_700_000_000, 123_456_000), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Key, "t96"), nil)
-		testing.expect_value(t, msgpack.timestamp(&mw, -86400, 500_000_000), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Close), nil)
-		mbytes, merr := msgpack.writer_end(&mw)
-		defer delete(mbytes)
-		testing.expect_value(t, merr, nil)
+		mbytes := []u8{
+			0x83,
+			0xa3, 't', '3', '2', 0xd6, 0xff, 0x65, 0x53, 0xf1, 0x00,
+			0xa3, 't', '6', '4', 0xd7, 0xff, 0x1d, 0x6f, 0x28, 0x00, 0x65, 0x53, 0xf1, 0x00,
+			0xa3, 't', '9', '6', 0xc7, 0x0c, 0xff, 0x1d, 0xcd, 0x65, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xae, 0x80,
+		}
 
 		mdoc, mberr := msgpack.build(mbytes, .Compact)
-		defer msgpack.destroy(&mdoc)
+		defer tape.destroy(&mdoc)
 		testing.expect_value(t, mberr, nil)
 
 		out, drop, werr := toml.write(&mdoc)
@@ -622,20 +591,14 @@ cbor_tag1_and_msgpack_ext_timestamp_to_toml :: proc(t: ^testing.T) {
 
 	// 4. MsgPack doc with BOTH `ext -1` timestamp and custom `ext 42` still reports `.Tag_Number` for `ext 42`.
 	{
-		mw: msgpack.Writer
-		testing.expect_value(t, msgpack.writer_start(&mw, .Compact), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Object), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Key, "ts"), nil)
-		testing.expect_value(t, msgpack.timestamp(&mw, 1_700_000_000, 0), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Key, "e"), nil)
-		testing.expect_value(t, msgpack.ext(&mw, 42, {0x01, 0x02}), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Close), nil)
-		mbytes, merr := msgpack.writer_end(&mw)
-		defer delete(mbytes)
-		testing.expect_value(t, merr, nil)
+		mbytes := []u8{
+			0x82,
+			0xa2, 't', 's', 0xd6, 0xff, 0x65, 0x53, 0xf1, 0x00,
+			0xa1, 'e', 0xd5, 42, 0x01, 0x02,
+		}
 
 		mdoc, mberr := msgpack.build(mbytes, .Compact)
-		defer msgpack.destroy(&mdoc)
+		defer tape.destroy(&mdoc)
 		testing.expect_value(t, mberr, nil)
 
 		out, drop, werr := toml.write(&mdoc)
@@ -660,7 +623,7 @@ toml_leap_second_rfc3339_and_binary_conversion :: proc(t: ^testing.T) {
 	// Valid UTC 23:59 leap seconds parse in TOML and convert cleanly to CBOR Tag 0 and MessagePack `ext -1`.
 	for good in ([?]string{"t = 1990-12-31T23:59:60Z\n", "t = 1991-01-01T00:00:60+00:01\n"}) {
 		doc, berr := toml.build(transmute([]u8)good)
-		defer toml.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, berr == nil, "build %q: %v", good, berr)
 
 		cbytes, cdrop, cwerr := cbor.write(&doc, .Preferred)
@@ -718,7 +681,7 @@ dotted_inline_write_oom_sweep :: proc(t: ^testing.T) {
 	// Dotted-key + inline container write OOM sweep: catches `put_inline` `t.dots`/`frame.outer` leak.
 	dotted_src := transmute([]u8)string("a.b.c = { x = [1, 2], y = { z = \"hi\" } }\na.b.d = [3, 4]\n")
 	doc, derr := toml.build(dotted_src)
-	defer toml.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, derr, nil)
 
 	sww := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {

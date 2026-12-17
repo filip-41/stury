@@ -17,9 +17,6 @@ Build_Hook :: ops_build.Builder
 Scan_Hook :: ops_build.Scanner
 
 @(private)
-Find_Hook :: ops_build.Finder
-
-@(private)
 Foster_Hold :: struct {
 	cp:          ops_build.Builder_Checkpoint,
 	steps_at:    u64,

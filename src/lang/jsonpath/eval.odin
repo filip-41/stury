@@ -56,10 +56,6 @@ run_destroy :: proc(run: ^Run) {
 	run^ = {}
 }
 
-eval :: proc(prog: ^Program, h: ^query.Heap, root: query.Value, emit: Emit_Proc, data: rawptr, opts := Eval_Options{}) -> query.Run_End {
-	return eval_with_steps(prog, h, root, emit, data, opts, nil)
-}
-
 @(private)
 eval_with_steps :: proc(prog: ^Program, h: ^query.Heap, root: query.Value, emit: Emit_Proc, data: rawptr, opts: Eval_Options, steps_rem: ^u64, allow_partial_output := false) -> query.Run_End {
 	run: Run

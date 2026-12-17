@@ -11,14 +11,14 @@ import "stury:testkit"
 import "stury:formats/xml"
 
 @(private = "file")
-PIECE_PATHS := [?][]xml.Step {
+PIECE_PATHS := [?][]tape.Step {
 	{},
-	{xml.Name("r")},
-	{xml.Name("r"), xml.Name("a")},
-	{xml.Name("r"), xml.Name("b"), xml.Index(-1)},
-	{xml.Name("r"), xml.All{}, xml.Name("c")},
-	{xml.Name("r"), xml.Name("p:d"), xml.Name("#text")},
-	{xml.Name("r"), xml.All{}},
+	{tape.Name("r")},
+	{tape.Name("r"), tape.Name("a")},
+	{tape.Name("r"), tape.Name("b"), tape.Index(-1)},
+	{tape.Name("r"), tape.All{}, tape.Name("c")},
+	{tape.Name("r"), tape.Name("p:d"), tape.Name("#text")},
+	{tape.Name("r"), tape.All{}},
 }
 
 // Texts of every construct a window may cut: the declaration, the DTD with entities and defaults, comments and
@@ -61,7 +61,7 @@ PIECE_TEXTS := [?]string {
 @(test)
 pieces_agree_with_whole_reads :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	options := [?]tape.Options{{}, {format = xml.Xml_Options{infer = true}}, {budget = {steps = 3}}, {budget = {depth = 2}}}
+	options := [?]tape.Options{{}, {format = tape.Xml_Options{infer = true}}, {budget = {steps = 3}}, {budget = {depth = 2}}}
 	for text in PIECE_TEXTS {
 		for opts in options {
 			if !testkit.agree_in_pieces(t, xml.reads(.Xml), xml.as(.Xml), transmute([]u8)text, opts, PIECE_PATHS[:], text, containers = true) {

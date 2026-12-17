@@ -3,9 +3,9 @@
 
 Run from the repository root: `python3 tools/jq_oracle.py [--quick] [--only corpus|ported|generated] [--show N] [--class NAME]`.
 Each program and input runs through `jq -c` (jq 1.8.2 on PATH) and through stury's library (the `oracle_cases` test of
-jq/test, which reads STURY_ORACLE_IN and writes STURY_ORACLE_OUT). Answers compare by value: the outputs in order,
+src/lang/jq/test, which reads STURY_ORACLE_IN and writes STURY_ORACLE_OUT). Answers compare by value: the outputs in order,
 then the error message when both fail, then the compile message when neither compiles. A case whose key is in
-jq/divergences.tsv, or whose difference falls in one of the deliberate classes of KNOWN, counts as ledger.
+src/lang/jq/divergences.tsv, or whose difference falls in one of the deliberate classes of KNOWN, counts as ledger.
 
 Environment: ODIN (the compiler), JQ (default `jq`), ORACLE_WRAP (a command prefix for the
 build, such as a memory cap), ORACLE_JOBS (jq processes at once).

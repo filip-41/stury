@@ -254,13 +254,15 @@ exec_dsv_conditional_parallel :: proc(
 	pmode := Pred_Mode.None
 	pred_col_name := ""
 	num_pred := cw.num_pred
+	single_cmp: query.Simple_Compare
 	if num_pred.active && num_pred.op != .None && len(num_pred.field) > 0 {
 		pmode = .Numeric
 		pred_col_name = num_pred.field
-	} else if cw.cmp.op != .None && len(cw.cmp.path) == 1 {
-		if nm, is_name := cw.cmp.path[0].(tape.Name); is_name {
+	} else if cmp, is_single := query.conditional_single_cmp(cw); is_single && len(cmp.path) == 1 {
+		if nm, is_name := cmp.path[0].(tape.Name); is_name {
 			pmode = .Simple_Cmp
 			pred_col_name = string(nm)
+			single_cmp = cmp^
 		}
 	}
 	if pmode == .None {
@@ -272,8 +274,8 @@ exec_dsv_conditional_parallel :: proc(
 	if !hdr_ok { return {}, 0, false }
 	defer destroy_dsv_header(&hdr, opts.allocator)
 
-	pred_ci := false if pmode == .Numeric else cw.cmp.ci
-	pred_strict := false if pmode == .Numeric else cw.cmp.strict_columns
+	pred_ci := false if pmode == .Numeric else single_cmp.ci
+	pred_strict := false if pmode == .Numeric else single_cmp.strict_columns
 	pred_col := dsv_find_header_col(hdr.keys, pred_col_name, pred_ci, keep_first = false)
 	// If column is missing under `tonumber` or strict SQL columns, fall back to evaluator.
 	if pred_col < 0 && (pmode == .Numeric || pred_strict) {
@@ -299,13 +301,13 @@ exec_dsv_conditional_parallel :: proc(
 	need_header := direct_tab && opts.direct_csv_header
 
 	cmp_num_pred: query.Numeric_Pred
-	if pmode == .Simple_Cmp && infer && query.type_of(cw.cmp.literal) == .Number {
-		if lit_i, ok_i := query.as_i64(cw.cmp.literal); ok_i {
-			cmp_num_pred = {active = true, op = cw.cmp.op, rhs_is_int = true, rhs_i64 = lit_i, rhs_f64 = f64(lit_i)}
+	if pmode == .Simple_Cmp && infer && query.type_of(single_cmp.literal) == .Number {
+		if lit_i, ok_i := query.as_i64(single_cmp.literal); ok_i {
+			cmp_num_pred = {active = true, op = single_cmp.op, rhs_is_int = true, rhs_i64 = lit_i, rhs_f64 = f64(lit_i)}
 		} else {
-			lit_f := query.as_f64(cw.cmp.literal)
+			lit_f := query.as_f64(single_cmp.literal)
 			if !math.is_nan(lit_f) {
-				cmp_num_pred = {active = true, op = cw.cmp.op, rhs_is_int = false, rhs_f64 = lit_f}
+				cmp_num_pred = {active = true, op = single_cmp.op, rhs_is_int = false, rhs_f64 = lit_f}
 			}
 		}
 	}
@@ -335,7 +337,7 @@ exec_dsv_conditional_parallel :: proc(
 		dspec        = dspec,
 		delim        = hdr.delim,
 		width        = hdr.width,
-		cmp          = cw.cmp,
+		cmp          = single_cmp,
 		num_pred     = num_pred,
 		cmp_num_pred = cmp_num_pred,
 		pmode        = pmode,

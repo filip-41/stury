@@ -48,7 +48,7 @@ CREATE TABLE public.accounts (
     CONSTRAINT accounts_id_check CHECK ((id > 0))
 );`)
 	defer destroy(c)
-	testing.expect_value(t, c.meta.uncompiled_checks, 1)
+	testing.expect_value(t, sql_ext(c).uncompiled_checks, 1)
 	expect_row(t, c, `{"id": 1, "code": "a", "status": "open", "tier": "pro", "slug": "x"}`, true)
 	expect_row(t, c, `{"id": 1, "code": "a", "status": "closed", "tier": null}`, true)
 	expect_row(t, c, `{"id": 1, "code": "", "status": "open"}`, false)
@@ -71,7 +71,7 @@ test_checks_of_other_operators_are_counted :: proc(t: ^testing.T) {
 );`
 	c := must_compile(t, sql)
 	defer destroy(c)
-	testing.expect_value(t, c.meta.uncompiled_checks, 6)
+	testing.expect_value(t, sql_ext(c).uncompiled_checks, 6)
 	expect_row(t, c, `{"a": 3, "tags": [], "b": 1, "n": "admin", "j": 1, "m": 30}`, true)
 	expect_row(t, c, `{"m": 0}`, false)
 
@@ -113,7 +113,7 @@ CREATE TABLE public.items (
 ALTER TABLE ONLY public.items ADD CONSTRAINT items_pkey PRIMARY KEY (id);
 `)
 	defer destroy(c)
-	testing.expect_value(t, c.meta.table_name, "items")
+	testing.expect_value(t, sql_ext(c).table_name, "items")
 	expect_row(t, c, `{"id": 1, "price": 2.5}`, true)
 	expect_row(t, c, `{"id": 1, "price": 2.505}`, false)
 }
@@ -186,10 +186,11 @@ ALTER TABLE public.users ADD CONSTRAINT users_email_check CHECK (((email)::text 
 \unrestrict 3kFzB1
 `)
 	defer destroy(c)
-	testing.expect_value(t, c.meta.table_name, "users")
-	testing.expect_value(t, len(c.meta.primary_key), 1)
-	testing.expect_value(t, len(c.meta.foreign_keys), 1)
-	testing.expect_value(t, len(c.meta.unique_columns), 1) // ALTER-added UNIQUE (email); the ALTER-added PK is separate
+	ext := sql_ext(c)
+	testing.expect_value(t, ext.table_name, "users")
+	testing.expect_value(t, len(ext.primary_key), 1)
+	testing.expect_value(t, len(ext.foreign_keys), 1)
+	testing.expect_value(t, len(ext.unique_columns), 1) // ALTER-added UNIQUE (email); the ALTER-added PK is separate
 	expect_row(t, c, `{"email": "a@b.c", "note": "n"}`, true)
 	expect_row(t, c, `{"email": "a@b.c"}`, false)
 	expect_row(t, c, `{"email": "", "note": "n"}`, false)
@@ -206,7 +207,7 @@ CREATE INDEX ix ON users(name);
 CREATE TRIGGER tr AFTER INSERT ON users BEGIN UPDATE users SET score = 0 WHERE id = new.id; END;`
 	users := must_compile(t, sql)
 	defer destroy(users)
-	testing.expect_value(t, users.meta.uncompiled_checks, 1)
+	testing.expect_value(t, sql_ext(users).uncompiled_checks, 1)
 	expect_row(t, users, `{"name": "x", "score": 1}`, true)
 	expect_row(t, users, `{"name": "x", "score": -1}`, false)
 	seq := must_compile(t, sql, {table_name = "sqlite_sequence"})
@@ -214,7 +215,7 @@ CREATE TRIGGER tr AFTER INSERT ON users BEGIN UPDATE users SET score = 0 WHERE i
 	expect_row(t, seq, `{"name": "users", "seq": 3}`, true)
 	tags := must_compile(t, sql, {table_name = "tags"})
 	defer destroy(tags)
-	testing.expect_value(t, tags.meta.uncompiled_checks, 2)
+	testing.expect_value(t, sql_ext(tags).uncompiled_checks, 2)
 	expect_row(t, tags, `{"a": [1], "b": "x"}`, true)
 }
 
@@ -265,7 +266,7 @@ test_number_compared_with_text :: proc(t: ^testing.T) {
 	util.deadline(t)
 	c := must_compile(t, "CREATE TABLE t (s TEXT CHECK (s > 5), u TEXT CHECK (u > 5 OR u = 'q'), v TEXT CHECK (v BETWEEN 1 AND 2));")
 	defer destroy(c)
-	testing.expect_value(t, c.meta.uncompiled_checks, 3)
+	testing.expect_value(t, sql_ext(c).uncompiled_checks, 3)
 	expect_row(t, c, `{"s": "abc", "u": "abc", "v": "abc"}`, true)
 }
 
@@ -420,7 +421,7 @@ COPY other (a, b) FROM stdin;
 CREATE TABLE real_t (id INT NOT NULL);
 `)
 		defer destroy(c)
-		testing.expect_value(t, c.meta.table_name, "real_t")
+		testing.expect_value(t, sql_ext(c).table_name, "real_t")
 		expect_row(t, c, `{"id": 1}`, true)
 		expect_row(t, c, `{"id": "x"}`, false)
 	}
@@ -479,7 +480,7 @@ test_dialect_ddl_extensions_and_check_parsing :: proc(t: ^testing.T) {
 	);`
 	c := must_compile(t, sql)
 	defer destroy(c)
-	testing.expect_value(t, c.meta.uncompiled_checks, 2)
+	testing.expect_value(t, sql_ext(c).uncompiled_checks, 2)
 	expect_row(t, c, `{"id": 1, "slug": "ab", "code": "x", "bits": "AA==", "flag": true, "qcustom": [1], "pat": "a%"}`, true)
 	expect_row(t, c, `{"id": 1, "slug": "a"}`, false)
 	expect_row(t, c, `{"id": 1, "slug": "ab", "pat": "ax"}`, false)

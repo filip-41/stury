@@ -21,6 +21,7 @@ Escape_Mode :: enum u8 {
 
 V16       :: #simd[16]u8
 SWAR_HIGH :: u64(0x8080_8080_8080_8080)
+@(private)
 SWAR_ONES :: u64(0x0101_0101_0101_0101)
 
 swar_has_byte :: #force_inline proc "contextless" (w: u64, c: u8) -> bool {

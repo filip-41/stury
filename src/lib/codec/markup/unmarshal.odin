@@ -21,6 +21,7 @@ Unmarshal_Config :: struct {
 	table_key:         proc "contextless" (src: []u8, t: tape.Token) -> string,
 }
 
+@(private)
 Doc_Builder :: proc(src: []u8, opts: tape.Options, scratch: runtime.Allocator, ctx: rawptr) -> (tape.Document, tape.Error)
 
 // Validates options, sets up `Budget.memory` and `Options.scratch`, builds the temporary

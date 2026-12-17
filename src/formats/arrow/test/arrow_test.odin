@@ -100,7 +100,7 @@ arrow_readback_json :: proc(t: ^testing.T, ipc: []u8, spec: arrow.Spec, loc := #
 
 @(private = "file")
 arrow_stream_roundtrip_json :: proc(t: ^testing.T, docs: []^tape.Document, spec: arrow.Spec, label := "", loc := #caller_location) -> string {
-	acc: arrow.Schema_Accum
+	acc: ops_write.Columnar_Accum
 	arrow.schema_accum_init(&acc, context.allocator)
 	for d, i in docs {
 		testing.expectf(t, arrow.schema_accum_add(&acc, d, tape.ROOT), "%s prescan chunk %d", label, i, loc = loc)
@@ -298,30 +298,14 @@ arrow_nested_list_and_struct_roundtrip :: proc(t: ^testing.T) {
 	cs, cok := tape.node_text(&adoc, city0, nil)
 	testing.expect(t, cok && cs == "Prague")
 
-	// O(1) `find` into nested `List` and `Struct`!
-	ans_tag, ferr1 := arrow.find(ipc, {tape.Index(0), tape.Name("tags"), tape.Index(1)}, .File)
-	testing.expect_value(t, ferr1, nil)
-	testing.expect_value(t, ans_tag.outcome, tape.Presence.Found)
-	ftag, ftok := tape.node_text(arrow.as(.File), ipc, tape.answer_node(ans_tag), nil)
-	testing.expect(t, ftok && ftag == "b")
-
-	ans_city, ferr2 := arrow.find(ipc, {tape.Index(-1), tape.Name("meta"), tape.Name("city")}, .File)
-	testing.expect_value(t, ferr2, nil)
-	testing.expect_value(t, ans_city.outcome, tape.Presence.Found)
-	fcity, fcok := tape.node_text(arrow.as(.File), ipc, tape.answer_node(ans_city), nil)
-	testing.expect(t, fcok && fcity == "Brno")
-
 	// Demand-driven scan on nested field prunes unrelated top-level columns!
 	dem, derr := tape.demand_of({{tape.All{}, tape.Name("meta"), tape.Name("city")}})
 	testing.expect_value(t, derr, nil)
 	defer tape.destroy(&dem)
 
-	stats: arrow.Scan_Stats
-	sdoc, serr := arrow.scan_with_stats(ipc, &dem, .File, {}, {}, &stats)
+	sdoc, serr := arrow.scan(ipc, &dem, .File)
 	testing.expect_value(t, serr, nil)
 	defer tape.destroy(&sdoc)
-	testing.expect_value(t, stats.columns_total, 3)
-	testing.expect_value(t, stats.columns_read, 1)
 
 	sr := tape.Reader{doc = &sdoc}
 	a0, p0, ok0 := tape.answer(sr, 0, 0)
@@ -373,18 +357,9 @@ arrow_column_pruning_and_batch_skipping :: proc(t: ^testing.T) {
 	// 1. Prune to 1 of 10 columns across all rows.
 	dem1, _ := tape.demand_of({{tape.All{}, tape.Name("c2")}})
 	defer tape.destroy(&dem1)
-	st1: arrow.Scan_Stats
-	sdoc1, serr1 := arrow.scan_with_stats(ipc, &dem1, .File, {}, {}, &st1)
+	sdoc1, serr1 := arrow.scan(ipc, &dem1, .File)
 	testing.expect_value(t, serr1, nil)
 	defer tape.destroy(&sdoc1)
-
-	testing.expect_value(t, st1.columns_total, 10)
-	testing.expect_value(t, st1.columns_read, 1)
-	testing.expect_value(t, st1.batches_total, 4)
-	testing.expect_value(t, st1.batches_read, 4)
-	testing.expect_value(t, st1.rows_read, i64(100))
-	// 1 int64 col * 100 rows = 800 bytes vs > 10 KB full IPC body!
-	testing.expectf(t, st1.bytes_touched == 800, "bytes_touched=%d", st1.bytes_touched)
 
 	// Verify answers match row 0 and row 99.
 	sr1 := tape.Reader{doc = &sdoc1}
@@ -406,15 +381,9 @@ arrow_column_pruning_and_batch_skipping :: proc(t: ^testing.T) {
 	// 2. Single row + single column: skips 3 of 4 batches AND 9 of 10 columns!
 	dem2, _ := tape.demand_of({{tape.Index(77), tape.Name("c3")}})
 	defer tape.destroy(&dem2)
-	st2: arrow.Scan_Stats
-	sdoc2, serr2 := arrow.scan_with_stats(ipc, &dem2, .File, {}, {}, &st2)
+	sdoc2, serr2 := arrow.scan(ipc, &dem2, .File)
 	testing.expect_value(t, serr2, nil)
 	defer tape.destroy(&sdoc2)
-
-	testing.expect_value(t, st2.columns_read, 1)
-	testing.expect_value(t, st2.batches_read, 1)
-	testing.expect_value(t, st2.rows_read, i64(1))
-	testing.expect_value(t, st2.bytes_touched, u64(200)) // 25 rows * 8B in batch 3
 
 	sr2 := tape.Reader{doc = &sdoc2}
 	a77, p77, ok77 := tape.answer(sr2, 0, 0)
@@ -433,13 +402,6 @@ arrow_column_pruning_and_batch_skipping :: proc(t: ^testing.T) {
 	testing.expect_value(t, p3_0, tape.Presence.Found)
 	_, pm := tape.member(sr3, r3_0, "nonexistent")
 	testing.expect_value(t, pm, tape.Presence.Missing)
-
-	// 4. O(1) `find` directly into `ipc`.
-	ans, ferr := arrow.find(ipc, {tape.Index(77), tape.Name("c3")}, .File)
-	testing.expect_value(t, ferr, nil)
-	testing.expect_value(t, ans.outcome, tape.Presence.Found)
-	fn, fnok := tape.node_number(arrow.as(.File), ipc, tape.answer_node(ans))
-	testing.expect(t, fnok && i64(fn.bits) == 773)
 }
 
 @(test)
@@ -549,9 +511,12 @@ arrow_cross_format_jq_jsonpath_csv_pipeline :: proc(t: ^testing.T) {
 	testing.expect_value(t, jperr.kind, query.Compile_Error_Kind.None)
 	defer jsonpath.destroy_program(jp_prog)
 
+	jp_run: jsonpath.Run
+	jsonpath.run_init(&jp_run, jp_prog, &h)
+	defer jsonpath.run_destroy(&jp_run)
 	jp_col := Collect{h = &h}
 	defer delete(jp_col.buf)
-	jp_end := jsonpath.eval(jp_prog, &h, inp, jp_emit, &jp_col)
+	jp_end := jsonpath.run_value(&jp_run, inp, jp_emit, &jp_col)
 	testing.expect_value(t, jp_end, query.Run_End.Done)
 	testing.expect_value(t, string(jp_col.buf[:]), `"bob"`)
 
@@ -789,13 +754,10 @@ arrow_nil_allocator_oom_safety :: proc(t: ^testing.T) {
 	testing.expect_value(t, werr, nil)
 	defer delete(ipc)
 
-	// Read / metadata / scan / find paths must return Out_Of_Memory cleanly under nil_allocator.
+	// Read / metadata / scan paths must return Out_Of_Memory cleanly under nil_allocator.
 	testing.expect_value(t, arrow.validate(ipc, .File, {}, nil_a), oom_tape)
 	_, berr := arrow.build(ipc, .File, {}, nil_a)
 	testing.expect_value(t, berr, oom_tape)
-	path := [?]tape.Step{tape.Index(0), tape.Name("id")}
-	_, ferr := arrow.find(ipc, path[:], .File, {}, {}, nil_a)
-	testing.expect_value(t, ferr, oom_tape)
 	dem, derr := tape.demand_of({{tape.Index(0), tape.Name("id")}})
 	testing.expect_value(t, derr, nil)
 	defer tape.destroy(&dem)
@@ -989,7 +951,7 @@ arrow_prescan_late_gone_nullable_and_destroy :: proc(t: ^testing.T) {
 	testing.expect_value(t, e4, nil)
 	defer tape.destroy(&dbad)
 
-	acc: arrow.Schema_Accum
+	acc: ops_write.Columnar_Accum
 	arrow.schema_accum_init(&acc, context.allocator)
 	testing.expect(t, arrow.schema_accum_add(&acc, &d1, tape.ROOT))
 	testing.expect(t, arrow.schema_accum_add(&acc, &d2, tape.ROOT))
@@ -1013,7 +975,7 @@ arrow_prescan_late_gone_nullable_and_destroy :: proc(t: ^testing.T) {
 	testing.expect_value(t, out_json, `[{"id":1,"v":10,"extra":null},{"id":2,"v":20,"extra":null},{"id":3,"v":30,"extra":"x"},{"id":4,"v":null,"extra":null}]`)
 
 	// Conflicting chunk abandons the prescan; destroy must be clean.
-	acc2: arrow.Schema_Accum
+	acc2: ops_write.Columnar_Accum
 	arrow.schema_accum_init(&acc2, context.allocator)
 	testing.expect(t, arrow.schema_accum_add(&acc2, &d1, tape.ROOT))
 	testing.expect(t, !arrow.schema_accum_add(&acc2, &dbad, tape.ROOT), "struct/int conflict must abandon prescan")
@@ -1319,8 +1281,7 @@ arrow_debloat_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(js), `[{"s":{"x":1}}]`)
 	}
 
-	// 3. `scan_fast_flat` keeps row objects non-partial when all schema cols are demanded in order + a missing col,
-	//    and `records_next_flat_chunk` reloads when a second call requests a wider column subset on the same batch.
+	// 3. `scan_fast_flat` keeps row objects non-partial when all schema cols are demanded in order + a missing col.
 	{
 		jdoc, jerr := json.build(transmute([]u8)string(`[{"a":1,"b":10},{"a":2,"b":20}]`))
 		testing.expect_value(t, jerr, nil)
@@ -1329,7 +1290,7 @@ arrow_debloat_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, werr, nil)
 		defer delete(ipc)
 
-		dem, derr := arrow.demand_of({{tape.All{}, tape.Name("a")}, {tape.All{}, tape.Name("b")}, {tape.All{}, tape.Name("missing")}})
+		dem, derr := tape.demand_of({{tape.All{}, tape.Name("a")}, {tape.All{}, tape.Name("b")}, {tape.All{}, tape.Name("missing")}})
 		testing.expect_value(t, derr, nil)
 		defer tape.destroy(&dem)
 		sdoc, serr := arrow.scan(ipc, &dem, .File)
@@ -1337,21 +1298,5 @@ arrow_debloat_regressions :: proc(t: ^testing.T) {
 		defer tape.destroy(&sdoc)
 		testing.expect(t, len(sdoc.nodes) > 1 && sdoc.nodes[1].spelling & tape.CONTAINER_PARTIAL == 0,
 			"complete row with extra missing demand must not set CONTAINER_PARTIAL")
-
-		rec := arrow.records_open(ipc, .Elements, .File)
-		defer tape.destroy_records(&rec)
-		buf_a: [2]tape.Node
-		buf_b: [2]tape.Node
-		cb1 := [1][]tape.Node{buf_a[:]}
-		oc1: [1][]tape.Node
-		ch1, ok1, sup1 := arrow.records_next_flat_chunk(&rec, {"a"}, cb1[:], oc1[:], 1)
-		testing.expect(t, ok1 && sup1 && ch1.num_rows == 1)
-
-		cb2 := [2][]tape.Node{buf_a[:], buf_b[:]}
-		oc2: [2][]tape.Node
-		ch2, ok2, sup2 := arrow.records_next_flat_chunk(&rec, {"a", "b"}, cb2[:], oc2[:], 1)
-		testing.expect(t, ok2 && sup2 && ch2.num_rows == 1)
-		nb, ok_nb := tape.node_number(&tape.Document{src = ch2.backing, format = ch2.format, nodes = ch2.cols[1]}, 0)
-		testing.expect(t, ok_nb && nb.kind == .Int && i64(nb.bits) == 20, "wider second chunk must load col b")
 	}
 }

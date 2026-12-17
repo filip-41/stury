@@ -5,7 +5,6 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "core:path/filepath"
-import "core:reflect"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
@@ -45,8 +44,7 @@ resolve_config_rel_path :: proc(root_dir, raw: string, alloc: runtime.Allocator,
 
 @(private = "file", optimization_mode = "favor_size")
 is_remote_schema_uri :: proc(s: string) -> bool {
-	if strings.contains(s, "://") { return true }
-	return len(s) >= len("schemastore:") && strings.equal_fold(s[:len("schemastore:")], "schemastore:")
+	return strings.contains(s, "://")
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -274,26 +272,34 @@ compile_glob_list :: proc(lc: ^Config_Load_Ctx, patterns: []string, base_ptr, fi
 // ---- Model diagnostics
 
 @(private = "file", optimization_mode = "favor_size")
-struct_config_keys :: proc($T: typeid) -> []string {
-	names := reflect.struct_field_names(T)
-	if len(names) > 0 && names[len(names) - 1] == "set" {
-		return names[:len(names) - 1]
+collect_struct_config_keys :: proc(ti: ^runtime.Type_Info, out: ^[dynamic]string) {
+	st, ok := runtime.type_info_base(ti).variant.(^runtime.Type_Info_Struct)
+	if !ok { return }
+	for i in 0 ..< int(st.field_count) {
+		name := st.names[i]
+		if name == "_" || name == "set" { continue }
+		if .Using in st.field_flags[i] {
+			collect_struct_config_keys(st.types[i], out)
+			continue
+		}
+		append(out, name)
 	}
-	return names
 }
 
 @(private = "file", optimization_mode = "favor_size")
-valid_keys_for_parent :: proc(parent_ptr: string) -> []string {
+valid_keys_for_parent :: proc(parent_ptr: string, alloc: runtime.Allocator) -> [dynamic]string {
+	ti: ^runtime.Type_Info
 	switch parent_ptr {
-	case "", "/":    return struct_config_keys(Config_File)
-	case "/defaults": return struct_config_keys(Config_Defaults)
-	case "/files":    return struct_config_keys(Config_Files)
-	case "/check":    return struct_config_keys(Config_Check)
-	case "/fmt":      return struct_config_keys(Config_Fmt)
+	case "", "/":    ti = type_info_of(Config_File)
+	case "/defaults": ti = type_info_of(Config_Defaults)
+	case "/files":    ti = type_info_of(Config_Files)
+	case "/check":    ti = type_info_of(Config_Check)
+	case "/fmt":      ti = type_info_of(Config_Fmt)
 	}
-	if strings.has_prefix(parent_ptr, "/rules/") { return struct_config_keys(Config_Rule) }
-	if strings.has_prefix(parent_ptr, "/filters/") { return struct_config_keys(Config_Filter) }
-	return nil
+	if ti == nil && strings.has_prefix(parent_ptr, "/rules/") { ti = type_info_of(Config_Rule) }
+	keys := make([dynamic]string, 0, 16, alloc)
+	if ti != nil { collect_struct_config_keys(ti, &keys) }
+	return keys
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -307,8 +313,7 @@ enum_choices_for_ptr :: proc(ptr: string) -> []string {
 	case "schema_draft": return SCHEMA_DRAFT_CHOICES[:]
 	case "encoding":     return ENCODING_CHOICES[:]
 	case "lang":         return FILTER_LANG_CHOICES[:]
-	case "report":
-		return FMT_REPORT_CHOICES[:] if strings.has_prefix(ptr, "/fmt/") else REPORT_CHOICES[:len(Config_Check_Report)]
+	case "report":       return REPORT_CHOICES[:]
 	}
 	return nil
 }
@@ -344,17 +349,12 @@ report_model_errors :: proc(
 			last_slash := strings.last_index_byte(ptr, '/')
 			parent := ptr[:last_slash] if last_slash > 0 else ""
 			key := e.operand if e.operand != "" else (ptr[last_slash + 1:] if last_slash >= 0 else ptr)
-			if sug := engine.did_you_mean(key, valid_keys_for_parent(parent)); sug != "" {
+			valid_keys := valid_keys_for_parent(parent, alloc)
+			defer delete(valid_keys)
+			if sug := engine.did_you_mean(key, valid_keys[:]); sug != "" {
 				msg = fmt.aprintf("unknown key %q at %s; did you mean %q?", key, ptr, sug, allocator = alloc)
 			} else {
 				msg = fmt.aprintf("unknown key %q at %s", key, ptr, allocator = alloc)
-			}
-			if key == "merge_keys" {
-				hint := "; use format = \"yaml:merge\" in this rule instead"
-				if strings.has_prefix(ptr, "/defaults/") { hint = "; in defaults use a [[rules]] format = \"yaml:merge\" entry instead" }
-				msg2 := fmt.aprintf("%s%s", msg, hint, allocator = alloc)
-				delete(msg, alloc)
-				msg = msg2
 			}
 		case .Not_A_Member:
 			bad_val := e.operand

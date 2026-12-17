@@ -93,9 +93,9 @@ utf8_validation_and_tolerance :: proc(t: ^testing.T) {
 	lax := msgpack.Options{tolerate = {.Invalid_Utf8}}
 	doc, err := msgpack.build(testkit.hex("a2 c3 28"), .Msgpack, lax)
 	testing.expect_value(t, err, nil)
-	defer msgpack.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect(t, .Tolerated in doc.flags)
-	got, _ := text_of(&doc, msgpack.ROOT)
+	got, _ := text_of(&doc, tape.ROOT)
 	testing.expect_value(t, got, "\ufffd(")
 	// Binary `0xc4..0xc6` holds arbitrary bytes without UTF-8 check
 	expect_read(t, "c4 02 c3 28")
@@ -144,7 +144,7 @@ budgets_and_oom_are_enforced :: proc(t: ^testing.T) {
 	ex, is_ex := derr.(tape.Exceeded)
 	testing.expect(t, is_ex && ex.kind == .Depth)
 
-	// Steps limit across validate/build/find/scan
+	// Steps limit across validate/build/scan
 	src := testkit.hex("83 a1 61 92 81 a1 62 01 81 a1 62 02 a1 63 81 a1 64 91 03 a1 65 04")
 	CONTAINERS :: 6
 	path := []tape.Step{tape.Name("e")}
@@ -153,10 +153,9 @@ budgets_and_oom_are_enforced :: proc(t: ^testing.T) {
 		over := steps < CONTAINERS
 		verr := msgpack.validate(src, .Msgpack, opts)
 		_, berr := msgpack.build(src, .Msgpack, opts, context.temp_allocator)
-		_, ferr := msgpack.find(src, path, .Msgpack, {}, opts)
 		dem, _ := tape.demand_of({path}, allocator = context.temp_allocator)
 		_, serr := msgpack.scan(src, &dem, .Msgpack, {}, opts, context.temp_allocator)
-		for err in ([?]tape.Error{verr, berr, ferr, serr}) {
+		for err in ([?]tape.Error{verr, berr, serr}) {
 			e, exceeded := err.(tape.Exceeded)
 			testing.expectf(t, exceeded == over && (!over || e.kind == .Steps), "steps %d: %v", steps, err)
 		}
@@ -177,12 +176,14 @@ budgets_and_oom_are_enforced :: proc(t: ^testing.T) {
 	mex2, is_mex2 := merr2.(tape.Exceeded)
 	testing.expectf(t, is_mex2 && mex2.kind == .Memory, "tight memory budget got %v", merr2)
 
-	// Early finds still judge skipped bytes
+	// Early scans still judge skipped bytes
+	d_a, _ := tape.demand_of({{tape.Name("a")}}, allocator = context.temp_allocator)
+	d_0, _ := tape.demand_of({{tape.Index(0)}}, allocator = context.temp_allocator)
 	for c in MALFORMED {
 		msrc := testkit.hex(c.hex)
 		want := msgpack.validate(msrc)
-		for p in ([][]tape.Step{{tape.Name("a")}, {tape.Index(0)}}) {
-			_, err := msgpack.find(msrc, p, .Msgpack, {stop_early = true})
+		for d in ([2]^tape.Demand{&d_a, &d_0}) {
+			_, err := msgpack.scan(msrc, d, .Msgpack, {stop_early = true}, allocator = context.temp_allocator)
 			testing.expectf(t, err == nil || testkit.same_refusal(err, want), "%s: %v vs %v", c.hex, err, want)
 		}
 	}
@@ -197,7 +198,7 @@ budgets_and_oom_are_enforced :: proc(t: ^testing.T) {
 		oc := (^Oom_Ctx)(data)
 		doc, err := msgpack.build(oc.src, .Msgpack, {}, a)
 		if err == nil {
-			msgpack.destroy(&doc)
+			tape.destroy(&doc)
 		} else {
 			_ = err.(runtime.Allocator_Error)
 		}

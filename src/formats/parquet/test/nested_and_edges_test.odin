@@ -7,7 +7,6 @@ import "core:testing"
 import "stury:host"
 import "stury:formats/json"
 import "stury:lib/core/tape"
-import "stury:lib/ops/edit"
 import "stury:lib/query"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
@@ -572,10 +571,30 @@ parquet_nested_struct_list_map_and_nulls :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(w2_json), `{"user":{"id":2,"name":null},"tags":null,"attrs":null}`)
 	}
 
-	// Verify nested `to_rules_description` -> `from_rules_description` -> `check`!
-	desc, derr := parquet.to_rules_description(schema)
-	testing.expect_value(t, derr, nil)
+	// Verify nested `from_rules_description` -> `check`!
+	desc := rules.description_init()
 	defer rules.description_destroy(&desc)
+	n_id := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Integer}, array = -1, object = -1})
+	n_name := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.String, .Null}, array = -1, object = -1})
+	u_m := make([]rules.Member, 2)
+	u_m[0] = {name = "id", node = n_id, required = true}
+	u_m[1] = {name = "name", node = n_name}
+	u_obj := i32(len(desc.objects)); append(&desc.objects, rules.Object{members = u_m, additional = rules.NONE, keys = rules.NONE})
+	n_user := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Object, .Null}, array = -1, object = u_obj})
+	n_tag := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Integer, .Null}, array = -1, object = -1})
+	a_tags := i32(len(desc.arrays)); append(&desc.arrays, rules.Array{items = n_tag})
+	n_tags := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Array, .Null}, array = a_tags, object = -1})
+	n_av := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Integer, .Null}, array = -1, object = -1})
+	m_obj := i32(len(desc.objects)); append(&desc.objects, rules.Object{additional = n_av, keys = rules.NONE})
+	n_attrs := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Object, .Null}, array = -1, object = m_obj})
+	r_m := make([]rules.Member, 3)
+	r_m[0] = {name = "user", node = n_user, required = true}
+	r_m[1] = {name = "tags", node = n_tags}
+	r_m[2] = {name = "attrs", node = n_attrs}
+	r_obj := i32(len(desc.objects)); append(&desc.objects, rules.Object{members = r_m, additional = rules.NONE, keys = rules.NONE})
+	n_row := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Object}, array = -1, object = r_obj})
+	a_root := i32(len(desc.arrays)); append(&desc.arrays, rules.Array{items = n_row})
+	desc.root = rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Array}, array = a_root, object = -1})
 
 	plan, perr := check.compile(&desc)
 	testing.expect_value(t, perr.kind, check.Error_Kind.None)
@@ -638,27 +657,21 @@ parquet_parallel_build_and_scan_parity :: proc(t: ^testing.T) {
 	pjson, _, _ := json.write(&pdoc); defer delete(pjson)
 	testing.expect_value(t, string(pjson), string(sjson))
 
-	// 2. Serial vs Parallel `scan_filtered` exact JSON + Scan_Stats parity.
+	// 2. Serial vs Parallel `scan` exact JSON parity.
 	dem, _ := tape.demand_of({{tape.All{}, tape.Name("tag")}, {tape.All{}, tape.Name("val")}})
 	defer tape.destroy(&dem)
-	preds := []parquet.Stat_Pred{{column = "id", op = .Ge, value = i64(120)}, {column = "id", op = .Lt, value = i64(310)}}
-	flt := parquet.Stat_Filter{preds = preds, filter_rows = true}
 
-	st_ser, st_par: parquet.Scan_Stats
-	d_ser, e_ser := parquet.scan_filtered(pq, &dem, &flt, .Parquet, {}, {}, &st_ser)
+	d_ser, e_ser := parquet.scan(pq, &dem, .Parquet)
 	testing.expect_value(t, e_ser, nil)
 	defer tape.destroy(&d_ser)
 
-	d_par, e_par := parquet.scan_filtered(pq, &dem, &flt, .Parquet, {}, {runner = &pool.runner}, &st_par)
+	d_par, e_par := parquet.scan(pq, &dem, .Parquet, {}, {runner = &pool.runner})
 	testing.expect_value(t, e_par, nil)
 	defer tape.destroy(&d_par)
 
-	testing.expect_value(t, st_par, st_ser)
-	testing.expect_value(t, st_par.rows_returned, i64(190))
-
 	r_ser := tape.Reader{doc = &d_ser}
 	r_par := tape.Reader{doc = &d_par}
-	for i in 0 ..< 190 {
+	for i in 0 ..< 400 {
 		as0, _, ok0 := tape.answer(r_ser, 0, i)
 		ap0, _, ok1 := tape.answer(r_par, 0, i)
 		testing.expect(t, ok0 && ok1)
@@ -708,20 +721,6 @@ parquet_records_streaming_and_api_surface :: proc(t: ^testing.T) {
 		testing.expect_value(t, back[i].name, rows[i].name)
 		testing.expect_value(t, back[i].ok, rows[i].ok)
 	}
-
-	// `commit` rewrite-only `.Unsupported` refusal.
-	doc, berr := parquet.build(pq)
-	testing.expect_value(t, berr, nil)
-	defer tape.destroy(&doc)
-	ov: edit.Overlay
-	testing.expect_value(t, edit.init(&ov, &doc), nil)
-	defer edit.destroy(&ov)
-	_, cerr := parquet.commit(&ov)
-	ref, is_ref := cerr.(edit.Refusal)
-	testing.expect(t, is_ref && ref.kind == .Unsupported)
-	_, _, cderr := parquet.commit_document(&ov)
-	ref2, is_ref2 := cderr.(edit.Refusal)
-	testing.expect(t, is_ref2 && ref2.kind == .Unsupported)
 
 	// Streaming `records_open` / `records_scan` across RowGroup boundaries (batch of 3 spans RG 0 & RG 1!).
 	rec := parquet.records_open(pq, .Elements)
@@ -852,164 +851,6 @@ parquet_safety_filter_stats_and_schema_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, jwerr, nil)
 		defer delete(out)
 		testing.expect(t, strings.has_prefix(string(out), `[{"a":1,"z":"aaa`), string(out[:min(len(out), 32)]))
-	}
-
-	// 3. Float/Double `.Ne` pushdown must NOT skip a row group whose min==max==1.0 (may contain NaN).
-	{
-		one_bits: [8]u8
-		intrinsics.unaligned_store((^u64le)(&one_bits[0]), u64le(transmute(u64)f64(1.0)))
-		cols := []parquet.Schema_Element{
-			{name = "x", has_type = true, phys_type = .Double, repetition = .Required},
-		}
-		rg := parquet.Row_Group{
-			num_rows = 2,
-			columns = []parquet.Column_Chunk{{
-				has_meta = true,
-				meta_data = {
-					phys_type      = .Double,
-					has_statistics = true,
-					statistics = {
-						has_null_count = true,
-						null_count     = 0,
-						has_min        = true,
-						has_max        = true,
-						min_value      = one_bits[:],
-						max_value      = one_bits[:],
-					},
-				},
-			}},
-		}
-		flt := parquet.Stat_Filter{
-			preds = []parquet.Stat_Pred{{column = "x", op = .Ne, value = f64(1.0)}},
-		}
-		testing.expect(t, parquet.row_group_may_match(&rg, cols, &flt))
-
-		// Legacy unsigned stats must also stay conservative.
-		ucols := []parquet.Schema_Element{
-			{name = "u", has_type = true, phys_type = .Int32, repetition = .Required, converted = .Uint_32},
-		}
-		u_min := [4]u8{1, 0, 0, 0}
-		u_max := [4]u8{5, 0, 0, 0}
-		urg := parquet.Row_Group{
-			num_rows = 2,
-			columns = []parquet.Column_Chunk{{
-				has_meta = true,
-				meta_data = {
-					phys_type      = .Int32,
-					has_statistics = true,
-					statistics = {
-						has_min   = true,
-						has_max   = true,
-						is_legacy = true,
-						min_value = u_min[:],
-						max_value = u_max[:],
-					},
-				},
-			}},
-		}
-		uflt := parquet.Stat_Filter{
-			preds = []parquet.Stat_Pred{{column = "u", op = .Eq, value = u64(0xFFFF_FFFF)}},
-		}
-		testing.expect(t, parquet.row_group_may_match(&urg, ucols, &uflt))
-	}
-
-	// 4. `scan_filtered` with BOTH `filter_rows = true` AND `demand` (`[0].name`, `[1:3].name`, `[*].name`).
-	{
-		src := `[{"id":1,"name":"a"},{"id":2,"name":"b"},{"id":3,"name":"c"},{"id":4,"name":"d"},{"id":5,"name":"e"}]`
-		jdoc, jerr := json.build(transmute([]u8)src)
-		testing.expect_value(t, jerr, nil)
-		defer tape.destroy(&jdoc)
-		pq, _, werr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 2})
-		testing.expect_value(t, werr, nil)
-		defer delete(pq)
-
-		flt := parquet.Stat_Filter{
-			preds       = []parquet.Stat_Pred{{column = "id", op = .Gt, value = i64(2)}},
-			filter_rows = true,
-		}
-		// Surviving rows are id=3 ("c"), id=4 ("d"), id=5 ("e").
-		p0 := []tape.Step{tape.Index(0), tape.Name("name")}
-		d0, derr0 := tape.demand_of({p0})
-		testing.expect_value(t, derr0, nil)
-		defer tape.destroy_demand(&d0)
-		doc0, serr0 := parquet.scan_filtered(pq, &d0, &flt)
-		testing.expect_value(t, serr0, nil)
-		defer tape.destroy(&doc0)
-		ans0, _, ok0 := tape.answer({doc = &doc0}, 0, 0)
-		testing.expect(t, ok0)
-		txt0, _ := tape.node_text(&doc0, ans0, nil)
-		testing.expect_value(t, txt0, "c")
-
-		// `[*].name` on filtered rows returns dense ["c", "d", "e"].
-		pa := []tape.Step{tape.All{}, tape.Name("name")}
-		da, derra := tape.demand_of({pa})
-		testing.expect_value(t, derra, nil)
-		defer tape.destroy_demand(&da)
-		doca, serra := parquet.scan_filtered(pq, &da, &flt)
-		testing.expect_value(t, serra, nil)
-		defer tape.destroy(&doca)
-		ra := tape.Reader{doc = &doca}
-		expected_names := [3]string{"c", "d", "e"}
-		for i in 0 ..< 3 {
-			ai, _, oki := tape.answer(ra, 0, i)
-			testing.expect(t, oki)
-			ti, _ := tape.node_text(&doca, ai, nil)
-			testing.expect_value(t, ti, expected_names[i])
-		}
-		_, _, extra_ok := tape.answer(ra, 0, 3)
-		testing.expect(t, !extra_ok)
-
-		// `find` with depth > 2 reports exact scalar `.Wrong_Kind` (Number for `id`).
-		deep_path := []tape.Step{tape.Index(0), tape.Name("id"), tape.Name("sub")}
-		fans, ferr := parquet.find(pq, deep_path)
-		testing.expect_value(t, ferr, nil)
-		testing.expect_value(t, fans.outcome, tape.Presence.Wrong_Kind)
-		testing.expect_value(t, fans.kind, tape.Kind.Number)
-	}
-
-	// 5. `scan_filtered` on a nested schema applies filter (instead of silently returning all rows).
-	{
-		schema := []parquet.Schema_Element{
-			{name = "schema", repetition = .None, converted = .None, num_children = 2, has_children = true},
-			{name = "id", has_type = true, phys_type = .Int32, repetition = .Required, converted = .None},
-			{name = "meta", repetition = .Optional, converted = .None, num_children = 1, has_children = true},
-			{name = "k", has_type = true, phys_type = .Int32, repetition = .Required, converted = .None},
-		}
-		id_raw: [dynamic]u8; defer delete(id_raw)
-		append_i32le(&id_raw, 10)
-		append_i32le(&id_raw, 20)
-		append_i32le(&id_raw, 30)
-		id_page := make_page_v1(id_raw[:], .Uncompressed, 3, .Plain); defer delete(id_page)
-
-		// meta.k: max_def = 1, values for rows 0,1,2 all present (def = [1,1,1]).
-		k_payload: [dynamic]u8; defer delete(k_payload)
-		k_defs := make_rle_u32({1, 1, 1}, 1); defer delete(k_defs)
-		append_u32le(&k_payload, u32(len(k_defs)))
-		append(&k_payload, ..k_defs)
-		append_i32le(&k_payload, 100)
-		append_i32le(&k_payload, 200)
-		append_i32le(&k_payload, 300)
-		k_page := make_page_v1(k_payload[:], .Uncompressed, 3, .Plain); defer delete(k_page)
-
-		pq := assemble_parquet_file(schema, 3, {
-			{elem = schema[1], path = {"id"}, codec = .Uncompressed, num_values = 3, pages = id_page},
-			{elem = schema[3], path = {"meta", "k"}, codec = .Uncompressed, num_values = 3, pages = k_page},
-		})
-		defer delete(pq)
-
-		flt := parquet.Stat_Filter{
-			preds       = []parquet.Stat_Pred{{column = "id", op = .Ge, value = i64(20)}},
-			filter_rows = true,
-		}
-		st: parquet.Scan_Stats
-		doc, serr := parquet.scan_filtered(pq, nil, &flt, .Parquet, {}, {}, &st)
-		testing.expect_value(t, serr, nil)
-		defer tape.destroy(&doc)
-		testing.expect_value(t, st.rows_returned, i64(2))
-		out, _, jwerr := json.write(&doc)
-		testing.expect_value(t, jwerr, nil)
-		defer delete(out)
-		testing.expect_value(t, string(out), `[{"id":20,"meta":{"k":200}},{"id":30,"meta":{"k":300}}]`)
 	}
 
 	// 6. Cyclic `rules.Description` refused cleanly without stack overflow.
@@ -1172,37 +1013,6 @@ parquet_safety_filter_stats_and_schema_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, parquet.validate(lpq), nil)
 	}
 
-	// 10. Integer `.Ne` stats pushdown prunes a single-value RowGroup (min==max==v, null_count==0).
-	{
-		val_bytes: [8]u8
-		intrinsics.unaligned_store((^i64le)(&val_bytes[0]), i64le(42))
-		icols := []parquet.Schema_Element{
-			{name = "k", has_type = true, phys_type = .Int64, repetition = .Required},
-		}
-		irg := parquet.Row_Group{
-			num_rows = 5,
-			columns = []parquet.Column_Chunk{{
-				has_meta = true,
-				meta_data = {
-					phys_type      = .Int64,
-					has_statistics = true,
-					statistics = {
-						has_null_count = true,
-						null_count     = 0,
-						has_min        = true,
-						has_max        = true,
-						min_value      = val_bytes[:],
-						max_value      = val_bytes[:],
-					},
-				},
-			}},
-		}
-		iflt := parquet.Stat_Filter{
-			preds = []parquet.Stat_Pred{{column = "k", op = .Ne, value = i64(42)}},
-		}
-		testing.expect(t, !parquet.row_group_may_match(&irg, icols, &iflt))
-	}
-
 	// 11. Malformed Thrift footer failing mid-parse after heap allocations must not leak.
 	{
 		bad_footer: [dynamic]u8; defer delete(bad_footer)
@@ -1285,15 +1095,6 @@ parquet_budget_partial_and_utf8_edges :: proc(t: ^testing.T) {
 		_, nerr := parquet.scan(pq, &dall, .Parquet, {}, {budget = {nodes = 1000}})
 		nex, is_nex := nerr.(tape.Exceeded)
 		testing.expect(t, is_nex && nex.kind == .Nodes)
-
-		// scan_filtered with row filter also enforces cumulative memory budget upfront.
-		flt := parquet.Stat_Filter{
-			preds       = []parquet.Stat_Pred{{column = "c0", op = .Is_Null}},
-			filter_rows = true,
-		}
-		_, fmerr := parquet.scan_filtered(pq, nil, &flt, .Parquet, {}, {budget = {memory = 256 * 1024}})
-		fmex, is_fmex := fmerr.(tape.Exceeded)
-		testing.expect(t, is_fmex && fmex.kind == .Memory)
 	}
 
 	// 2. Column-pruned scan Case C emits CONTAINER_PARTIAL row objects with full schema count and .Not_Loaded for pruned columns.
@@ -1368,8 +1169,6 @@ parquet_budget_partial_and_utf8_edges :: proc(t: ^testing.T) {
 		testing.expect(t, bstrict != nil)
 		_, sstrict := parquet.scan(pq, nil)
 		testing.expect(t, sstrict != nil)
-		_, fstrict := parquet.find(pq, {tape.Index(0), tape.Name(decoded_name)})
-		testing.expect(t, fstrict != nil)
 		rec_s := parquet.records_open(pq)
 		defer tape.destroy_records(&rec_s)
 		rs_out: [1]tape.Record
@@ -1377,7 +1176,7 @@ parquet_budget_partial_and_utf8_edges :: proc(t: ^testing.T) {
 		testing.expect_value(t, parquet.records_scan(&rec_s, nil, rs_out[:], rs_docs[:]), 0)
 		testing.expect(t, rec_s.err != nil)
 
-		// Lax UTF-8 tolerance accepts, marks .Tolerated, and resolves decoded U+FFFD key across build/find/scan/records.
+		// Lax UTF-8 tolerance accepts, marks .Tolerated, and resolves decoded U+FFFD key across build/scan/records.
 		lax_opts := parquet.Options{tolerate = {.Invalid_Utf8}}
 		testing.expect_value(t, parquet.validate(pq, .Parquet, lax_opts), nil)
 
@@ -1392,11 +1191,6 @@ parquet_budget_partial_and_utf8_edges :: proc(t: ^testing.T) {
 		testing.expect_value(t, i64(n7.bits), i64(207))
 		tab := doc.ext.format.(tape.Tabular_Ext)
 		testing.expect_value(t, doc.format.key_hash(doc.src, tab.keys[7]), tape.text_hash(transmute([]u8)decoded_name))
-
-		fans, ferr := parquet.find(pq, {tape.Index(0), tape.Name(decoded_name)}, .Parquet, {}, lax_opts)
-		testing.expect_value(t, ferr, nil)
-		testing.expect_value(t, fans.outcome, tape.Presence.Found)
-		testing.expect(t, fans.tolerated)
 
 		dem, derr := tape.demand_of({[]tape.Step{tape.Index(0), tape.Name(decoded_name)}})
 		testing.expect_value(t, derr, nil)
@@ -1597,7 +1391,7 @@ parquet_budget_partial_and_utf8_edges :: proc(t: ^testing.T) {
 		})
 		defer delete(pq_sm)
 
-		// Under .Refuse (with lax UTF-8 for the schema name): validate, records_validate, build, and filtered scan_nested ALL refuse.
+		// Under .Refuse (with lax UTF-8 for the schema name): validate, records_validate, and build ALL refuse.
 		ref_opts := parquet.Options{dups = .Refuse, tolerate = {.Invalid_Utf8}}
 		testing.expect(t, parquet.validate(pq_sm, .Parquet, ref_opts) != nil)
 		rec_v := parquet.records_open(pq_sm, .Elements, .Parquet, ref_opts)
@@ -1606,16 +1400,9 @@ parquet_budget_partial_and_utf8_edges :: proc(t: ^testing.T) {
 		testing.expect_value(t, parquet.records_validate(&rec_v, rout[:]), 1)
 		testing.expect(t, rec_v.err != nil)
 
-		flt := parquet.Stat_Filter{
-			preds       = []parquet.Stat_Pred{{column = dec_id, op = .Eq, value = i64(5)}},
-			filter_rows = true,
-		}
-		_, sf_ref := parquet.scan_filtered(pq_sm, nil, &flt, .Parquet, {}, ref_opts)
-		testing.expect(t, sf_ref != nil)
-
-		// Filtered scan_nested matches SPELLING_LAX column name `dec_id` AND applies dups = .First (returning 10, not 20).
+		// `build` with `dups = .First` resolves map dup key cleanly (returning 10, not 20).
 		first_opts := parquet.Options{dups = .First, tolerate = {.Invalid_Utf8}}
-		doc_f, sf_err := parquet.scan_filtered(pq_sm, nil, &flt, .Parquet, {}, first_opts)
+		doc_f, sf_err := parquet.build(pq_sm, .Parquet, first_opts)
 		testing.expect_value(t, sf_err, nil)
 		defer tape.destroy(&doc_f)
 		r0, r0p := tape.element({doc = &doc_f}, tape.ROOT, 0)
@@ -1626,6 +1413,7 @@ parquet_budget_partial_and_utf8_edges :: proc(t: ^testing.T) {
 		testing.expect_value(t, dp, tape.Presence.Found)
 		nv, _ := tape.node_number(&doc_f, dn)
 		testing.expect_value(t, i64(nv.bits), i64(10))
+		_ = dec_id
 	}
 }
 
@@ -2484,27 +2272,21 @@ parquet_parallel_build_nested_and_scan_nested_parity :: proc(t: ^testing.T) {
 	testing.expect_value(t, derr1, nil)
 	defer tape.destroy(&dem_user)
 
-	st_ser1, st_par1, st_cnt1: parquet.Scan_Stats
-	d_ser1, e_ser1 := parquet.scan_with_stats(pq, &dem_user, .Parquet, {}, {}, &st_ser1)
+	d_ser1, e_ser1 := parquet.scan(pq, &dem_user, .Parquet)
 	testing.expect_value(t, e_ser1, nil)
 	defer tape.destroy(&d_ser1)
 
 	s1_starts := 0
 	s1_cr := testkit.counting_runner(4, &s1_starts)
-	d_cnt1, e_cnt1 := parquet.scan_with_stats(pq, &dem_user, .Parquet, {}, {runner = &s1_cr}, &st_cnt1)
+	d_cnt1, e_cnt1 := parquet.scan(pq, &dem_user, .Parquet, {}, {runner = &s1_cr})
 	testing.expect_value(t, e_cnt1, nil)
 	defer tape.destroy(&d_cnt1)
 	testing.expect(t, s1_starts > 0)
 
-	d_par1, e_par1 := parquet.scan_with_stats(pq, &dem_user, .Parquet, {}, {runner = &pool.runner}, &st_par1)
+	d_par1, e_par1 := parquet.scan(pq, &dem_user, .Parquet, {}, {runner = &pool.runner})
 	testing.expect_value(t, e_par1, nil)
 	defer tape.destroy(&d_par1)
 
-	testing.expect_value(t, st_par1, st_ser1)
-	testing.expect_value(t, st_par1.columns_total, 4)
-	testing.expect_value(t, st_par1.columns_read, 1)
-	testing.expect_value(t, st_par1.row_groups_read, 4)
-	testing.expect_value(t, st_par1.rows_returned, i64(12))
 	testing.expect_value(t, string(d_par1.src), string(d_ser1.src))
 	testing.expect_value(t, len(d_par1.nodes), len(d_ser1.nodes))
 	for i in 0 ..< len(d_ser1.nodes) {
@@ -2529,43 +2311,7 @@ parquet_parallel_build_nested_and_scan_nested_parity :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 3. Parallel vs serial `scan_nested` with RowGroup stats pushdown + row filter + column pruning!
-	// `id >= 4` skips RG 0 (max=2), reads RG 1..3 (3 RGs in parallel), returns 8 rows (id=4..11).
-	dem_tags, derr2 := tape.demand_of({{tape.All{}, tape.Name("tags")}})
-	testing.expect_value(t, derr2, nil)
-	defer tape.destroy(&dem_tags)
-	preds := []parquet.Stat_Pred{{column = "id", op = .Ge, value = i64(4)}}
-	flt := parquet.Stat_Filter{preds = preds, filter_rows = true}
-
-	st_ser2, st_par2: parquet.Scan_Stats
-	d_ser2, e_ser2 := parquet.scan_filtered(pq, &dem_tags, &flt, .Parquet, {}, {}, &st_ser2)
-	testing.expect_value(t, e_ser2, nil)
-	defer tape.destroy(&d_ser2)
-
-	s2_starts := 0
-	s2_cr := testkit.counting_runner(4, &s2_starts)
-	d_cnt2, e_cnt2 := parquet.scan_filtered(pq, &dem_tags, &flt, .Parquet, {}, {runner = &s2_cr})
-	testing.expect_value(t, e_cnt2, nil)
-	defer tape.destroy(&d_cnt2)
-	testing.expect(t, s2_starts > 0)
-
-	d_par2, e_par2 := parquet.scan_filtered(pq, &dem_tags, &flt, .Parquet, {}, {runner = &pool.runner}, &st_par2)
-	testing.expect_value(t, e_par2, nil)
-	defer tape.destroy(&d_par2)
-
-	testing.expect_value(t, st_par2, st_ser2)
-	testing.expect_value(t, st_par2.row_groups_skipped, 1)
-	testing.expect_value(t, st_par2.row_groups_read, 3)
-	testing.expect_value(t, st_par2.columns_read, 2) // `id` (filter) + `tags` (demanded)
-	testing.expect_value(t, st_par2.rows_scanned, i64(9))
-	testing.expect_value(t, st_par2.rows_returned, i64(8))
-	testing.expect_value(t, string(d_par2.src), string(d_ser2.src))
-	testing.expect_value(t, len(d_par2.nodes), len(d_ser2.nodes))
-	for i in 0 ..< len(d_ser2.nodes) {
-		testing.expect_value(t, d_par2.nodes[i], d_ser2.nodes[i])
-	}
-
-	// 4. Pruned nested scan demanding an existing column (`id`) AND an absent column (`no_such_col`):
+	// 3. Pruned nested scan demanding an existing column (`id`) AND an absent column (`no_such_col`):
 	//    verifies partial-document contract for BOTH serial and parallel scans:
 	//    - demanded absent column -> `.Missing`
 	//    - undemanded pruned column (`tags`) -> `.Not_Loaded`
@@ -2733,10 +2479,16 @@ parquet_decimal128_and_decimal256_exact_json_and_query_write :: proc(t: ^testing
 	testing.expect_value(t, query.write_json(&h, &qbuf, val), query.Status.Ok)
 	testing.expect_value(t, string(qbuf[:]), src_json)
 
-	// Verify `from_rules_description` picks FLBA(16) for p=17 and FLBA(32) for p=45.
-	desc, derr := parquet.to_rules_description(schema)
-	testing.expect_value(t, derr, nil)
+	// Verify `from_rules_description` picks Int64 for p=17 and FLBA(32) for p=45.
+	desc := rules.description_init()
 	defer rules.description_destroy(&desc)
+	n17 := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Number}, scalar = {kind = .Decimal, precision = 17, scale = 4}, array = -1, object = -1})
+	n45 := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Number}, scalar = {kind = .Decimal, precision = 45, scale = 6}, array = -1, object = -1})
+	ms := make([]rules.Member, 2)
+	ms[0] = {name = "d17", node = n17, required = true}
+	ms[1] = {name = "d45", node = n45, required = true}
+	oi := i32(len(desc.objects)); append(&desc.objects, rules.Object{members = ms, additional = rules.NONE, keys = rules.NONE})
+	desc.root = rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Object}, array = -1, object = oi})
 	rt, rterr := parquet.from_rules_description(&desc)
 	testing.expect_value(t, rterr, nil)
 	defer parquet.destroy_schema_elements(rt)

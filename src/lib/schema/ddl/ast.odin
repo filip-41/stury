@@ -76,8 +76,7 @@ Expr :: struct {
 	offset:      u64,
 }
 
-// One foreign key; the shape lives in `rules` so a compiled table's
-// `Sql_Table_Ext` can carry it into schema comparison.
+@(private)
 Foreign_Key :: rules.Sql_Foreign_Key
 
 @(private)

@@ -88,7 +88,7 @@ jq_core_flags_and_exit_codes :: proc(t: ^testing.T) {
 		{{"-n", "--arg", "x", "hi", "--argjson", "n", "[1,2]", "{$x,$n,named:$ARGS.named.x}"}, nil, "\"x\": \"hi\""},
 		{{"-n", "--args", "$ARGS.positional", "--", "a", "b"}, "", "\"a\""},
 		{{"-n", "[inputs]"}, "{\"x\":1}\n{\"x\":2}\n", "\"x\": 2"},
-		{{"--stream-errors", "-c", "."}, "{\"a\":1}\n{bad\n", "[[\"a\"],1]"},
+		{{"--stream", "--stream-errors", "-c", "."}, "{\"a\":1}\n{bad\n", "[[\"a\"],1]"},
 	}) {
 		expect_cli(t, tc.args, stdin_text = tc.stdin_text, stdout_contains = tc.sub)
 	}
@@ -741,168 +741,6 @@ parallel_streaming_and_seq_behavior :: proc(t: ^testing.T) {
 }
 
 @(test)
-plan_pinning_out_and_file_verification :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
-
-	pin_p := join_path(t, dir, "plan.json"); defer delete(pin_p)
-	nd := "{\"a\":1,\"b\":2}\n{\"a\":3,\"b\":4}\n"
-
-	// 1. `--plan-out` writes canonical deterministic JSON alongside normal query output (and `--explain`).
-	{
-		r := invoke_str({"--explain", "--plan-out", pin_p, "--from", "ndjson", "-c", ".a"}, nd); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "1\n3\n")
-		testing.expect(t, strings.contains(r.stderr, "route: projection_direct"), r.stderr)
-
-		raw, err := os.read_entire_file_from_path(pin_p, context.allocator)
-		testing.expect(t, err == nil, "read plan-out")
-		defer delete(raw)
-		txt := string(raw)
-		testing.expect(t, engine.validate(raw, engine.spec_of_id(.Json), {}) == nil, txt)
-		testing.expect(t, strings.contains(txt, `"route":"projection_direct"`), txt)
-		testing.expect(t, strings.contains(txt, `"framing":"lines"`), txt)
-		testing.expect(t, strings.contains(txt, `"hint":"projection_direct"`), txt)
-		testing.expect(t, strings.contains(txt, `"demand_kind":"partial"`), txt)
-		testing.expect(t, strings.contains(txt, `"format":"json"`), txt)
-	}
-
-	// 2. `--plan-file` succeeds (exit 0) when the route matches (without needing `--explain`).
-	{
-		r := invoke_str({"--plan-file", pin_p, "--from", "ndjson", "-c", ".a"}, nd); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "1\n3\n")
-		testing.expect_value(t, r.stderr, "")
-	}
-
-	// 3. `--plan-file` fails (exit 1) with clear diff when route / demand / hint regresses.
-	{
-		r := invoke_str({"--plan-file", pin_p, "--from", "ndjson", "-c", "."}, nd); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stderr, "stury: plan mismatch:"), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "expected route projection_direct, got "), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "expected demand_kind partial, got whole"), r.stderr)
-	}
-
-	// 4. `--plan-out=` and `--plan-file=` work with `--jsonpath`.
-	{
-		jp_pin := join_path(t, dir, "jp_plan.json"); defer delete(jp_pin)
-		out_flag := strings.concatenate({"--plan-out=", jp_pin}); defer delete(out_flag)
-		file_flag := strings.concatenate({"--plan-file=", jp_pin}); defer delete(file_flag)
-
-		r1 := invoke_str({"--jsonpath", out_flag, "-c", "$.a"}, `{"a":42}`); defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 0)
-		testing.expect_value(t, r1.stdout, "42\n")
-
-		r2 := invoke_str({"--jsonpath", file_flag, "-c", "$.a"}, `{"a":42}`); defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 0)
-		testing.expect_value(t, r2.stdout, "42\n")
-
-		r3 := invoke_str({"--jsonpath", file_flag, "-c", "$..a"}, `{"a":42}`); defer run_out_destroy(&r3)
-		testing.expect_value(t, r3.code, 1)
-		testing.expect(t, strings.contains(r3.stderr, "stury: plan mismatch:"), r3.stderr)
-	}
-
-	// 5. Usage/IO error cases exit `2`: unwritable/dir `--plan-out`, missing/corrupt `--plan-file`, non-query verbs.
-	{
-		r_dir := invoke_str({"--plan-out", dir, "-c", ".a"}, `{"a":1}`); defer run_out_destroy(&r_dir)
-		testing.expect_value(t, r_dir.code, 2)
-
-		missing_p := join_path(t, dir, "nope.json"); defer delete(missing_p)
-		r_miss := invoke_str({"--plan-file", missing_p, "-c", ".a"}, `{"a":1}`); defer run_out_destroy(&r_miss)
-		testing.expect_value(t, r_miss.code, 2)
-
-		bad_pin := write_tmp_file(t, dir, "bad_pin.json", transmute([]u8)string(`{"route":"whole"}`)); defer delete(bad_pin)
-		r_bad := invoke_str({"--plan-file", bad_pin, "-c", ".a"}, `{"a":1}`); defer run_out_destroy(&r_bad)
-		testing.expect_value(t, r_bad.code, 2)
-		testing.expect(t, strings.contains(r_bad.stderr, "invalid plan file"), r_bad.stderr)
-
-		r_verb := invoke_str({"check", "--plan-out", pin_p}, `{}`); defer run_out_destroy(&r_verb)
-		testing.expect_value(t, r_verb.code, 2)
-	}
-
-	// 6. `--each -n` honors `--plan-out` and `--plan-file`.
-	{
-		en_pin := join_path(t, dir, "each_null.json"); defer delete(en_pin)
-		f1 := write_tmp_file(t, dir, "en1.json", transmute([]u8)string(`{"x":1}`)); defer delete(f1)
-		r1 := invoke({"--each", "-n", "--plan-out", en_pin, "1", f1}); defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 0)
-		want_r1 := fmt.aprintf("%s:1\n", f1); defer delete(want_r1)
-		testing.expect_value(t, r1.stdout, want_r1)
-
-		r2 := invoke({"--each", "-n", "--plan-file", en_pin, "1", f1}); defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 0)
-
-		r3 := invoke({"--each", "-n", "--plan-file", pin_p, "1", f1}); defer run_out_destroy(&r3)
-		testing.expect_value(t, r3.code, 1)
-		testing.expect(t, strings.contains(r3.stderr, "stury: plan mismatch:"), r3.stderr)
-	}
-
-	// 7. `--plan-out` refuses symlinks and leaves target untouched.
-	{
-		orig := "untouched"
-		target_p := write_tmp_file(t, dir, "pin_target.json", transmute([]u8)orig); defer delete(target_p)
-		link_p := join_path(t, dir, "pin_link.json"); defer delete(link_p)
-		if os.symlink(target_p, link_p) == nil {
-			rl := invoke_str({"--plan-out", link_p, "-c", ".a"}, `{"a":1}`); defer run_out_destroy(&rl)
-			testing.expect_value(t, rl.code, 2)
-			testing.expect(t, strings.contains(rl.stderr, "not a regular file"), rl.stderr)
-			saved, serr := os.read_entire_file_from_path(target_p, context.allocator)
-			testing.expect(t, serr == nil)
-			defer delete(saved)
-			testing.expect_value(t, string(saved), orig)
-		}
-	}
-
-	// 8. `.Single -> .Concatenated` fallback records and validates the actual `.Concatenated` decision (jq and JSONPath).
-	{
-		concat_in := "{\"a\":1}\n{\"a\":2}\n"
-		single_in := `{"a":1}`
-		cpin := join_path(t, dir, "concat_pin.json"); defer delete(cpin)
-		spin := join_path(t, dir, "single_pin.json"); defer delete(spin)
-
-		rc_out := invoke_str({"--plan-out", cpin, "-c", ".a"}, concat_in); defer run_out_destroy(&rc_out)
-		testing.expect_value(t, rc_out.code, 0)
-		testing.expect_value(t, rc_out.stdout, "1\n2\n")
-		craw, cerr := os.read_entire_file_from_path(cpin, context.allocator); testing.expect(t, cerr == nil)
-		defer delete(craw)
-		testing.expect(t, strings.contains(string(craw), `"framing":"concatenated"`), string(craw))
-
-		rc_ok := invoke_str({"--plan-file", cpin, "-c", ".a"}, concat_in); defer run_out_destroy(&rc_ok)
-		testing.expect_value(t, rc_ok.code, 0)
-		testing.expect_value(t, rc_ok.stdout, "1\n2\n")
-
-		rs_out := invoke_str({"--plan-out", spin, "-c", ".a"}, single_in); defer run_out_destroy(&rs_out)
-		testing.expect_value(t, rs_out.code, 0)
-
-		// Single pin must fail on concatenated input with zero stdout emitted.
-		rc_bad := invoke_str({"--plan-file", spin, "-c", ".a"}, concat_in); defer run_out_destroy(&rc_bad)
-		testing.expect_value(t, rc_bad.code, 1)
-		testing.expect_value(t, rc_bad.stdout, "")
-		testing.expect(t, strings.contains(rc_bad.stderr, "expected framing single, got concatenated"), rc_bad.stderr)
-
-		// Concatenated pin must fail on single input with zero stdout emitted.
-		rs_bad := invoke_str({"--plan-file", cpin, "-c", ".a"}, single_in); defer run_out_destroy(&rs_bad)
-		testing.expect_value(t, rs_bad.code, 1)
-		testing.expect_value(t, rs_bad.stdout, "")
-		testing.expect(t, strings.contains(rs_bad.stderr, "expected framing concatenated, got single"), rs_bad.stderr)
-
-		// Same `.Single -> .Concatenated` accuracy for `--jsonpath`.
-		jp_cpin := join_path(t, dir, "jp_concat.json"); defer delete(jp_cpin)
-		rjp_out := invoke_str({"--jsonpath", "--plan-out", jp_cpin, "-c", "$.a"}, concat_in); defer run_out_destroy(&rjp_out)
-		testing.expect_value(t, rjp_out.code, 0)
-		testing.expect_value(t, rjp_out.stdout, "1\n2\n")
-		jraw, jerr := os.read_entire_file_from_path(jp_cpin, context.allocator); testing.expect(t, jerr == nil)
-		defer delete(jraw)
-		testing.expect(t, strings.contains(string(jraw), `"framing":"concatenated"`), string(jraw))
-
-		rjp_ok := invoke_str({"--jsonpath", "--plan-file", jp_cpin, "-c", "$.a"}, concat_in); defer run_out_destroy(&rjp_ok)
-		testing.expect_value(t, rjp_ok.code, 0)
-		testing.expect_value(t, rjp_ok.stdout, "1\n2\n")
-	}
-}
-
-@(test)
 universal_fault_caret_snippets_across_commands :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
@@ -1026,7 +864,7 @@ cli_xml_arrays_always_and_schema_end_to_end :: proc(t: ^testing.T) {
 		{{"check", "--from", "xml", "--xml-arrays=schema", "--schema", schema_path}, xml_two, 0, nil},
 		{{"check", "--from", "xml", "--xml-arrays=always", "--schema", schema_path}, xml_one, 1, nil},
 		{{"check", "--from", "xml", "--xml-arrays=schema", "--schema", schema_path}, `<root><title>hello</title></root>`, 1, nil},
-		{{"validate", "--from", "xml", "--xml-arrays=always"}, xml_one, 0, nil},
+		{{"check", "--from", "xml", "--xml-arrays=always"}, xml_one, 0, nil},
 	}) {
 		expect_cli(t, tc.args, stdin_text = tc.input, want_code = tc.want_code, want_stdout = tc.want_stdout)
 	}
@@ -1039,7 +877,6 @@ cli_xml_arrays_always_and_schema_end_to_end :: proc(t: ^testing.T) {
 			{"--from", "xml", "--xml-arrays=schema", "."},
 			{"fmt", "--from", "xml", "--to", "json", "--xml-arrays=schema"},
 			{"check", "--from", "xml", "--xml-arrays=schema"},
-			{"validate", "--from", "xml", "--xml-arrays=schema"},
 			{"--from", "json", "--xml-arrays=always", "."},
 			{"fmt", "--from", "json", "--xml-arrays=always"},
 			// Resolved non-XML input without explicit `--from` (stdin defaults to JSON; `.json` file auto-detects JSON).
@@ -1047,7 +884,6 @@ cli_xml_arrays_always_and_schema_end_to_end :: proc(t: ^testing.T) {
 			{"--xml-arrays=always", ".", json_file},
 			{"fmt", "--xml-arrays=always", json_file},
 			{"check", "--xml-arrays=always", json_file},
-			{"validate", "--xml-arrays=always", json_file},
 			// Disallowed verbs (`diff`, `edit`, `schema`).
 			{"diff", "--xml-arrays=always", xml_file, xml_file},
 			{"edit", "--xml-arrays=always", ".", xml_file},
@@ -1071,18 +907,13 @@ cli_xml_arrays_always_and_schema_end_to_end :: proc(t: ^testing.T) {
 		testing.expect_value(t, rname.stdout, "\"p:item\"\n\"p:item\"\n")
 	}
 
-	// 7. B5: `--explain` & `--plan-out` under `--xml-arrays=always` accurately report `.Whole` + `force_whole`.
+	// 7. B5: `--explain` under `--xml-arrays=always` accurately reports `.Whole` + `force_whole`.
 	{
-		pin_path := join_path(t, dir, "xml_arr_plan.json"); defer delete(pin_path)
-		rexp := invoke_str({"--from", "xml", "--xml-arrays=always", "--explain", "--plan-out", pin_path, "-c", ".root.item[0]"}, xml_one); defer run_out_destroy(&rexp)
+		rexp := invoke_str({"--from", "xml", "--xml-arrays=always", "--explain", "-c", ".root.item[0]"}, xml_one); defer run_out_destroy(&rexp)
 		testing.expect_value(t, rexp.code, 0)
 		testing.expect_value(t, rexp.stdout, "\"only\"\n")
 		testing.expect(t, strings.contains(rexp.stderr, "route: whole (hint=none"), rexp.stderr)
 		testing.expect(t, strings.contains(rexp.stderr, "caller forced whole document build"), rexp.stderr)
-		pin_raw, perr := os.read_entire_file_from_path(pin_path, context.allocator); testing.expect(t, perr == nil)
-		defer delete(pin_raw)
-		testing.expect(t, strings.contains(string(pin_raw), `"route":"whole"`), string(pin_raw))
-		testing.expect(t, strings.contains(string(pin_raw), `"hint":"none"`), string(pin_raw))
 	}
 
 	// 8. HTML documents must not trigger XML-only `--xml-arrays` or `--unread-entities` normalization.
@@ -1120,10 +951,10 @@ cli_multi_format_table_markdown_ddl_and_yaml_flags :: proc(t: ^testing.T) {
 	html_file := write_tmp_file(t, dir, "page.html", transmute([]u8)string(html_src)); defer delete(html_file)
 
 	{
-		// validate & check on YAML, HTML
-		rv := invoke({"validate", yaml_file}); defer run_out_destroy(&rv)
+		// check on YAML, HTML
+		rv := invoke({"check", yaml_file}); defer run_out_destroy(&rv)
 		testing.expect_value(t, rv.code, 0)
-		rh := invoke({"validate", html_file}); defer run_out_destroy(&rh)
+		rh := invoke({"check", html_file}); defer run_out_destroy(&rh)
 		testing.expect_value(t, rh.code, 0)
 
 		// fmt YAML -> JSON and JSON -> YAML
@@ -1145,7 +976,7 @@ cli_multi_format_table_markdown_ddl_and_yaml_flags :: proc(t: ^testing.T) {
 		testing.expect_value(t, rfm.code, 0)
 		mp_file := write_tmp_file(t, dir, "data.mpk", transmute([]u8)rfm.stdout); defer delete(mp_file)
 
-		rvm := invoke({"validate", mp_file}); defer run_out_destroy(&rvm)
+		rvm := invoke({"check", mp_file}); defer run_out_destroy(&rvm)
 		testing.expect_value(t, rvm.code, 0)
 
 		rmj := invoke({"fmt", "--to", "json", "-c", mp_file}); defer run_out_destroy(&rmj)
@@ -1197,7 +1028,7 @@ cli_multi_format_table_markdown_ddl_and_yaml_flags :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(rm_q.stdout, "| name") && strings.contains(rm_q.stdout, "| ada"), rm_q.stdout)
 	}
 
-	// 3. SQL DDL frontend (`check --schema users.sql`, `diff --old-schema v1.sql --new-schema v2.sql`, `schema sample users.sql`).
+	// 3. SQL DDL frontend (`check --schema users.sql`, `schema diff v1.sql v2.sql`, `schema sample users.sql`).
 	{
 		ddl_v1 :: "CREATE TABLE users (\n  name VARCHAR(50) NOT NULL,\n  age INT NOT NULL CHECK (age >= 0)\n);\n"
 		ddl_v2 :: "CREATE TABLE users (\n  name VARCHAR(50) NOT NULL,\n  age INT NOT NULL CHECK (age >= 0),\n  email VARCHAR(100)\n);\n"
@@ -1210,12 +1041,12 @@ cli_multi_format_table_markdown_ddl_and_yaml_flags :: proc(t: ^testing.T) {
 		rc_bad := invoke_str({"check", "--schema", sql_v1}, `{"name":"ada","age":-3}`); defer run_out_destroy(&rc_bad)
 		testing.expect_value(t, rc_bad.code, 1)
 
-		// `--redact` masks error details on sensitive fields in `--report problem`.
-		rc_red := invoke_str({"check", "--schema", sql_v1, "--report", "problem", "--redact", "/age"}, `{"name":"ada","age":-3}`); defer run_out_destroy(&rc_red)
+		// `--redact` masks error details on sensitive fields in `--report json`.
+		rc_red := invoke_str({"check", "--schema", sql_v1, "--report", "json", "--redact", "/age"}, `{"name":"ada","age":-3}`); defer run_out_destroy(&rc_red)
 		testing.expect_value(t, rc_red.code, 1)
 		testing.expect(t, strings.contains(rc_red.stdout, "[REDACTED]"), rc_red.stdout)
 
-		rd_ddl := invoke({"diff", "--old-schema", sql_v1, "--new-schema", sql_v2, "--compat", "backward"}); defer run_out_destroy(&rd_ddl)
+		rd_ddl := invoke({"schema", "diff", "--compat", "backward", sql_v1, sql_v2}); defer run_out_destroy(&rd_ddl)
 		testing.expect_value(t, rd_ddl.code, 0)
 
 		rs_ddl := invoke({"schema", "sample", sql_v1}); defer run_out_destroy(&rs_ddl)
@@ -1664,7 +1495,6 @@ cli_flag_validation_yaml_output_and_help_parity :: proc(t: ^testing.T) {
 			{"infer", "--ranges"},
 			{"sample", "--comments"},
 			{"odin", "--package"},
-			{"check", "--redact"},
 			{"diff", "--compat"},
 		}) {
 			rs := invoke({"schema", pair[0], "--help"}); defer run_out_destroy(&rs)
@@ -1856,13 +1686,15 @@ cli_flag_wiring_and_rejections :: proc(t: ^testing.T) {
 	reject_cases := [?][]string{
 		{"--json", "."},
 		{"--old-schema", sch_f, "."},
+		{"--sheet", "Orders", "."},
+		{"--defined-name", "Totals", "."},
 		{"--max-errors", "1", "."},
 		{"--schema", sch_f, "."},
 		{"--schema-draft", "7", "."},
 		{"check", "--json", ja},
 		{"check", "--args", ja},
 		{"check", "--to", "yaml", ja},
-		{"check", "--schema", sch_f, "--report", "basic", "--redact", "/a", ja},
+		{"check", "--schema", sch_f, "--report", "basic", ja},
 		{"check", "--filter", ".a", "--schema", sch_f, "--explain"},
 		{"check", "--filter", ".a", "--schema", sch_f, "--threads", "2"},
 		{"check", "--filter", ".a", "--schema", sch_f, "--seq"},
@@ -1874,14 +1706,15 @@ cli_flag_wiring_and_rejections :: proc(t: ^testing.T) {
 		{"edit", "-M", ".", ja},
 		{"edit", "--explain", ".", ja},
 		{"edit", "--schema", sch_f, ".", ja},
+		{"edit", "--edit-docs", "0", ".", ja},
 		{"edit", "--patch", patch_f, "--seq", ja},
 		{"edit", "--patch", patch_f, "--arg", "x", "1", ja},
 		{"diff", "--emit-patch", "--set", ja, jb},
+		{"diff", "--emit-patch", "--report", "json", ja, jb},
 		{"diff", "--emit-merge-patch", "--facts", ja, jb},
 		{"diff", "--compat", "backward", ja, jb},
-		{"diff", "--old-schema", sch_f, "--new-schema", sch_f, "--facts"},
 		{"schema", "diff", "--emit-patch", sch_f, sch_f},
-		{"--jsonpath", "-n", "$"},
+		{"--jsonpath", "-R", "$"},
 		{"--jsonpath", "--arg", "k", "v", "$"},
 		{"--sql", "-L", dir, "SELECT 1"},
 		{"--sql", "--args", "SELECT 1"},

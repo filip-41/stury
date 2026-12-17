@@ -35,8 +35,8 @@ validate_inner :: proc(plan: ^Type_Plan, judging: ^Applied, val_ptr: rawptr, sin
 	policy, ok := resolve_dups(opts.dups, nil)
 	if !ok { return Model_Error{kind = .Bad_Option, want = {text = "dups"}} }
 	sc: Scratch_Scope; scratch_begin(&sc, opts, allocator); defer scratch_end(&sc)
-	room: [VALIDATE_SCRATCH_ROOM]u8 = ---; spill: regex.Spill_Arena = ---; regex.spill_arena_init(&spill, room[:], sc.scratch)
-	scratch := regex.spill_allocator(&spill)
+	room: [VALIDATE_SCRATCH_ROOM]u8 = ---; spill: hook.Spill_Arena = ---; hook.spill_arena_init(&spill, room[:], sc.scratch)
+	scratch := hook.spill_allocator(&spill)
 	from := len(sink.entries) if sink != nil else 0
 
 	w := Walk_State{mode = .Validate, track_steps = true, plan = plan, judging = judging, validators = opts.validators, policy = policy, sink = sink, omit = omit, allocator = sc.out, scratch = scratch}

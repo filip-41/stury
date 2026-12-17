@@ -28,6 +28,7 @@ Options :: tape.Options
 FIRST_ID :: tape.FORMAT_ID_DSV
 
 // Capabilities advertised by every delimited format handle.
+@(private)
 CAPS :: tape.Caps{.Rewalk, .Names_Ahead, .Json_Numbers}
 
 @(private, rodata)
@@ -52,10 +53,13 @@ as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 	return &FORMATS[spec] if spec <= max(Spec) else nil
 }
 
+// Writes the message of `err`, an error of a read of `src`, into `buf` and returns it.
+error_message :: tape.error_message
+
 // The reads of `spec`, for a caller that picks the format at run time, to use with the handle `as` returns. Nil for a
 // `spec` out of range.
 reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
-	return tape.format_reads(Spec, FIRST_ID, validate, build, find, scan, Records, records_open, records_validate, records_find, records_scan) if spec <= max(Spec) else nil
+	return tape.format_reads(Spec, FIRST_ID, validate, build, scan, Records, records_open, records_validate, records_next, records_scan) if spec <= max(Spec) else nil
 }
 
 // The spec of a delimited format handle.
@@ -140,18 +144,6 @@ build :: #force_inline proc(src: []u8, spec := Spec.Csv, opts := Options{}, allo
 	return {}, tape.Bad_Option{"spec"}
 }
 
-// The first value `path` reaches in `src`, a text of `spec`, read with no document, or why none was reached. A record
-// is `.[i]`, a cell `.[i].name` by its header's key or `.[i][j]` without a header.
-@(require_results)
-find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Csv, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	switch spec {
-	case .Csv:   return find_as(src, path, .Csv, read, opts, allocator)
-	case .Tsv:   return find_as(src, path, .Tsv, read, opts, allocator)
-	case .Plain: return find_as(src, path, .Plain, read, opts, allocator)
-	}
-	return {}, tape.Bad_Option{"spec"}
-}
-
 // Builds a document of the nodes of `src` that the paths of `demand` reach, read as `spec`, with each path's answers in
 // document order, which `tape.answer` gives. A record it keeps holds each cell's key beside it. Records off the paths
 // are validated and not stored. With `read.stop_early` the walk ends once no answer can be added or removed, and the
@@ -198,38 +190,6 @@ validate_walk :: #force_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Optio
 		return walk_text(src, S, LAX, options_resolved(S, opts), h, regs, a, ctx, hook.no_hook, nil, opts.budget.steps)
 	}
 	return ops_build.read_validate(src, &FORMATS[S], opts, allocator, 0, walk)
-}
-
-@(private = "file")
-find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	if e := check_read_opts(src, S, opts, caller); e != nil {
-		return {}, e
-	}
-	when S == .Plain {
-		return find_walk(src, path, S, true, read, opts, caller)
-	} else {
-		if tape.read_lax(opts) {
-			return find_walk(src, path, S, true, read, opts, caller)
-		}
-		return find_walk(src, path, S, false, read, opts, caller)
-	}
-}
-
-@(private = "file")
-find_walk :: #force_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	when LAX {
-		if opts.pieces != nil {
-			return find_pieces(src, path, S, read, opts, caller)
-		}
-	}
-	rewalk :: proc "contextless" (h: ^ops_build.Finder, lo: u64) -> hook.Walk_Result {
-		regs: hook.Regs
-		return walk_record_again((^Pass(S, ops_build.Finder, LAX, ops_build.FINDER_CAPS))(h.walk), h.src, lo, &regs, ops_build.finder_hook)
-	}
-	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, options_resolved(S, opts), h, regs, a, ctx, ops_build.finder_hook, nil, opts.budget.steps)
-	}
-	return ops_build.read_find(src, path, &FORMATS[S], read, opts, caller, tape.number_respell, rewalk, walk)
 }
 
 @(private = "file")
@@ -318,17 +278,21 @@ build_walk :: #force_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options,
 // Validates `src`, a delimited text of `spec`, against compiled schema `plan` by streaming tokens
 // into `schema_check.Checker` without building a `tape.Document`. Constant `spec` links only that spec's walk.
 @(require_results)
-check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Csv, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, dsv_opts := tape.Dsv_Options{}) -> schema_check.Result {
+check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Csv, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
 	switch spec {
-	case .Csv:   return check_spec(src, plan, .Csv, opts, sink, allocator, dsv_opts)
-	case .Tsv:   return check_spec(src, plan, .Tsv, opts, sink, allocator, dsv_opts)
-	case .Plain: return check_spec(src, plan, .Plain, opts, sink, allocator, dsv_opts)
+	case .Csv:   return check_spec(src, plan, .Csv, opts, sink, allocator)
+	case .Tsv:   return check_spec(src, plan, .Tsv, opts, sink, allocator)
+	case .Plain: return check_spec(src, plan, .Plain, opts, sink, allocator)
 	}
 	return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
 }
 
 @(private = "file")
-check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator, dsv_opts: tape.Dsv_Options) -> schema_check.Result {
+check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
+	dsv_opts, ok := opts.format.(tape.Dsv_Options)
+	if !ok && opts.format != nil {
+		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = tape.Bad_Option{"format"}}}
+	}
 	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch, seed = opts.seed, format = dsv_opts}
 	if _, refused := pass_options(S, walk_opts); refused != nil {
 		return {valid = false, err = {kind = .Bad_Option, walk_err = refused}}

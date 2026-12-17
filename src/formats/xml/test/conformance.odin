@@ -209,7 +209,7 @@ canonical_text :: proc(src: []u8, opts: xml.Options) -> (string, bool) {
 		return "", false
 	}
 	b := strings.builder_make(context.temp_allocator)
-	canonical_members(&b, &doc, xml.ROOT)
+	canonical_members(&b, &doc, tape.ROOT)
 	return strings.to_string(b), true
 }
 
@@ -225,14 +225,14 @@ canonical_members :: proc(b: ^strings.Builder, doc: ^tape.Document, obj: tape.No
 		strings.builder_reset(run)
 	}
 	r := reader(doc)
-	c, _, _ := xml.children(r, obj, context.temp_allocator)
+	c, _, _ := tape.children(r, obj, context.temp_allocator)
 	for {
-		key, val, p := xml.next_child(r, &c)
+		key, val, p := tape.next_child(r, &c)
 		if p != .Found {
 			break
 		}
 		name := testkit.scalar_text(doc, key)
-		if name == xml.TEXT_KEY {
+		if name == tape.TEXT_KEY {
 			strings.write_string(&run, testkit.scalar_text(doc, val))
 		} else {
 			flush(b, &run)

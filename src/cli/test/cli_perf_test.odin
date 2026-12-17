@@ -1,7 +1,6 @@
 package cli_tests
 
 import "core:fmt"
-import "core:os"
 import "core:strings"
 import "core:testing"
 import "stury:engine"
@@ -261,7 +260,7 @@ cli_parallel_localtime_where_depth_and_plan_pinning :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_deep.stdout, "null\n")
 	}
 
-	// 5. `--explain`, `--plan-out`, and `--plan-file` match actual route on large single JSON file.
+	// 5. `--explain` matches actual route on large single JSON file.
 	{
 		wb := strings.builder_make()
 		defer strings.builder_destroy(&wb)
@@ -275,8 +274,6 @@ cli_parallel_localtime_where_depth_and_plan_pinning :: proc(t: ^testing.T) {
 		strings.write_string(&wb, `]}`)
 		big_p := write_tmp_file(t, dir, "big_whole.json", transmute([]u8)strings.to_string(wb))
 		defer delete(big_p)
-		pin_p := join_path(t, dir, "big_whole.pin.json")
-		defer delete(pin_p)
 
 		// Identity filter `.` selects the `.Whole` route on a single large JSON file.
 		r_norm := invoke({"--threads", "4", "-c", `.`, big_p})
@@ -289,22 +286,6 @@ cli_parallel_localtime_where_depth_and_plan_pinning :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_exp.stdout, r_norm.stdout)
 		testing.expect(t, strings.contains(r_exp.stderr, "framing: single"), r_exp.stderr)
 		testing.expect(t, strings.contains(r_exp.stderr, "route: whole"), r_exp.stderr)
-
-		r_pout := invoke({"--threads", "4", "--plan-out", pin_p, "-c", `.`, big_p})
-		defer run_out_destroy(&r_pout)
-		testing.expect_value(t, r_pout.code, 0)
-		testing.expect_value(t, r_pout.stdout, r_norm.stdout)
-
-		pin_bytes, perr := os.read_entire_file_from_path(pin_p, context.allocator)
-		testing.expect(t, perr == nil)
-		defer delete(pin_bytes)
-		testing.expect(t, strings.contains(string(pin_bytes), `"framing":"single"`), string(pin_bytes))
-		testing.expect(t, strings.contains(string(pin_bytes), `"route":"whole"`), string(pin_bytes))
-
-		r_pin := invoke({"--threads", "4", "--plan-file", pin_p, "-c", `.`, big_p})
-		defer run_out_destroy(&r_pin)
-		testing.expect_value(t, r_pin.code, 0)
-		testing.expect_value(t, r_pin.stdout, r_norm.stdout)
 	}
 }
 

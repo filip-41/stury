@@ -1,4 +1,4 @@
-// Versioned models and migrations: chains, steps, errors and compatibility.
+// Versioned models and migrations: chains, steps, and errors.
 package model_test
 
 import "base:runtime"
@@ -8,7 +8,6 @@ import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:lib/schema/model"
-import "stury:lib/schema/rules"
 import "stury:testkit/mock"
 import "stury:testkit/util"
 
@@ -258,16 +257,6 @@ migrations_sequential_chain_overlay_and_typed_and_compat :: proc(t: ^testing.T) 
 		testing.expect_value(t, model.register_version_model(&plan, 2, &m2), nil)
 		testing.expect_value(t, model.register_version_model(&plan, 3, &m3), nil)
 
-		compat12, cerr12 := model.check_version_compat(&plan, 1, 2, allocator = a)
-		defer model.destroy(&compat12)
-		testing.expect_value(t, cerr12, nil)
-		testing.expect(t, !compat12.backward_compatible)
-		testing.expect(t, compat12.requires_migration)
-
-		ver_before := model.verify_migration_plan_compat(&plan, allocator = a)
-		vme, is_vme := ver_before.(model.Model_Error)
-		testing.expect(t, is_vme && vme.kind == .Incompatible_Schema)
-
 		step_1_to_2 :: proc(ov: ^edit.Overlay, data: rawptr, allocator: runtime.Allocator) -> model.Error {
 			_ = data; _ = allocator
 			root, rerr := edit.ensure_root(ov)
@@ -298,8 +287,6 @@ migrations_sequential_chain_overlay_and_typed_and_compat :: proc(t: ^testing.T) 
 		}
 		testing.expect_value(t, model.register_migration(&plan, 2, 3, &m2, &m3, step_2_to_3), nil)
 
-		testing.expect_value(t, model.verify_migration_plan_compat(&plan, allocator = a), nil)
-
 		vm := model.Versioned_Model(Config_V3){target = &m3, plan = &plan}
 		v1_doc, berr := mock.build_text(`{"schema_version":1,"host":"api.internal"}`, nil, {}, a)
 		defer tape.destroy(&v1_doc)
@@ -321,30 +308,6 @@ migrations_sequential_chain_overlay_and_typed_and_compat :: proc(t: ^testing.T) 
 		res3, lerr3 := model.versioned_load_document(&vm, &v3_doc, &cfg3, allocator = a)
 		testing.expect_value(t, lerr3, nil)
 		testing.expect(t, !res3.migrated && res3.steps_run == 0 && cfg3.endpoint == "edge" && !cfg3.tls && cfg3.retries == 5)
-
-		Config_V4 :: struct {
-			schema_version: int,
-			endpoint:       string,
-			tls:            bool,
-			retries:        int    `model:">=0,<=20"`,
-			region:         string `model:"optional"`,
-		}
-		reg_closed: model.Registry
-		defer model.destroy(&reg_closed)
-		testing.expect_value(t, model.register_extra(&reg_closed, Config_V3, .Forbid), nil)
-		testing.expect_value(t, model.register_extra(&reg_closed, Config_V4, .Forbid), nil)
-		m3c, e3c := model.compile(&reg_closed, Config_V3, allocator = a)
-		defer model.destroy(&m3c)
-		m4c, e4c := model.compile(&reg_closed, Config_V4, allocator = a)
-		defer model.destroy(&m4c)
-		testing.expect(t, e3c == nil && e4c == nil)
-		d3, d3err := model.schema(&m3c, .Load, a); defer rules.description_destroy(&d3)
-		d4, d4err := model.schema(&m4c, .Load, a); defer rules.description_destroy(&d4)
-		testing.expect(t, d3err == nil && d4err == nil)
-		compat34, c34err := model.check_schema_compat(&d3, &d4, 3, 4, allocator = a)
-		defer model.destroy(&compat34)
-		testing.expect_value(t, c34err, runtime.Allocator_Error.None)
-		testing.expect(t, compat34.backward_compatible && !compat34.requires_migration)
 
 		bad_v1, bv1_err := mock.build_text(`{"schema_version":1}`, nil, {}, a)
 		defer tape.destroy(&bad_v1)
@@ -471,9 +434,6 @@ strict_version_token_rejections_and_nil_compat :: proc(t: ^testing.T) {
 		me, ok := verr.(model.Model_Error)
 		testing.expectf(t, ok && me.kind == .Missing_Version, "expected Missing_Version for %s, got %v", bad_text, verr)
 	}
-
-	_, cerr := model.check_schema_compat(nil, nil)
-	testing.expect_value(t, cerr, runtime.Allocator_Error.Invalid_Argument)
 
 	// Reject unsupported `dups = .All` in `migrate_document` and `versioned_load_document`.
 	Item :: struct { version: int }

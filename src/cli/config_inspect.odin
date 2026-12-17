@@ -73,32 +73,6 @@ explain_print_file_policy :: proc(stderr_w: io.Writer, path: string, fp: ^File_P
 	fmt.wprint(stderr_w, "\n")
 }
 
-@(private = "file")
-CONFIG_INIT_TEMPLATE :: `version = 1
-
-[defaults]
-# dups = "refuse"
-# yaml_schema = "core"
-# color = "auto"
-
-[files]
-respect_gitignore = true
-# include = ["**/*.json", "**/*.yaml", "**/*.toml"]
-# exclude = ["vendor/**"]
-
-[check]
-# report = "lines"
-# schema_draft = "2020-12"
-
-[fmt]
-indent = 2
-# sort_keys = false
-
-# [[rules]]
-# files = ["configs/**/*.json"]
-# schema = "schemas/config.schema.json"
-`
-
 @(private = "file", optimization_mode = "favor_size")
 write_config_stdout :: proc(stdout_w, stderr_w: io.Writer, rctx: ^Run_Ctx, data: []u8, nl := false) -> int {
 	osink: Out_Stream
@@ -116,7 +90,6 @@ run_config :: proc(
 	stdout_w, stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	rctx: ^Run_Ctx = nil,
-	config_cwd := "",
 ) -> int {
 	if o.config_action == .Schema {
 		schema_bytes, ok := config_schema_json(alloc)
@@ -128,28 +101,6 @@ run_config :: proc(
 		}
 		defer delete(schema_bytes, alloc)
 		return write_config_stdout(stdout_w, stderr_w, rctx, schema_bytes, nl = true)
-	}
-	if o.config_action == .Init {
-		if o.output_file != "" {
-			return write_config_stdout(stdout_w, stderr_w, rctx, transmute([]u8)string(CONFIG_INIT_TEMPLATE))
-		}
-		dir := config_cwd if config_cwd != "" else "."
-		sep := path_join_sep(dir)
-		target := "stury.toml" if dir == "." else strings.concatenate({dir, sep, "stury.toml"}, alloc)
-		defer if dir != "." { delete(target, alloc) }
-		if os.exists(target) {
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: config error: %s already exists\n", target)
-			}
-			return EXIT_USAGE
-		}
-		if !write_atomic_artifact(target, transmute([]u8)string(CONFIG_INIT_TEMPLATE), ".stury-out-", "output file", stderr_w, alloc) {
-			return EXIT_USAGE
-		}
-		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "created %s\n", target)
-		}
-		return EXIT_OK
 	}
 
 	cfg := o.project_config
@@ -190,7 +141,11 @@ run_config :: proc(
 
 	sb := strings.builder_make(alloc)
 	defer strings.builder_destroy(&sb)
-	if o.config_json { write_config_json(&sb, cfg) } else { write_config_text(&sb, cfg) }
+	if o.has_to && o.to_spec == engine.spec_of_id(.Json) && o.to_framing == .Single && !o.to_jcs && o.to_render == .None {
+		write_config_json(&sb, cfg)
+	} else {
+		write_config_text(&sb, cfg)
+	}
 	return write_config_stdout(stdout_w, stderr_w, rctx, transmute([]u8)strings.to_string(sb))
 }
 
@@ -398,16 +353,11 @@ emit_cfg_rule :: proc(em: ^Cfg_Emitter, r: ^Compiled_Rule) {
 @(private = "file", optimization_mode = "favor_size")
 emit_cfg_filter :: proc(em: ^Cfg_Emitter, fl: ^Compiled_Filter) {
 	lang_s := FILTER_LANG_CHOICES[int(fl.lang)]
-	if em.mode == .Json {
-		cfg_emit_str_list(em, "files", fl.files_raw)
-		if len(fl.exclude_raw) > 0 { cfg_emit_str_list(em, "exclude", fl.exclude_raw) }
-		cfg_emit_str(em, "schema", fl.schema_path)
-		cfg_emit_str(em, "lang", lang_s)
-	} else {
-		cfg_emit_str(em, "lang", lang_s)
-		cfg_emit_str(em, "schema", fl.schema_raw)
-	}
-	if fl.has_from { cfg_emit_str(em, "from", fl.from_name) }
+	cfg_emit_str_list(em, "files", fl.files_raw)
+	if len(fl.exclude_raw) > 0 { cfg_emit_str_list(em, "exclude", fl.exclude_raw) }
+	if fl.has_format { cfg_emit_str(em, "format", fl.format_name) }
+	cfg_emit_str(em, "schema", fl.schema_path if em.mode == .Json else fl.schema_raw)
+	cfg_emit_str(em, "lang", lang_s)
 	emit_cfg_schema_opts(em, &fl.schema_opts)
 	if fl.has_infer { cfg_emit_bool(em, "infer", fl.infer) }
 	if fl.has_no_header { cfg_emit_bool(em, "no_header", fl.no_header) }
@@ -438,21 +388,21 @@ write_config_text :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	fm_em := Cfg_Emitter{sb = sb, mode = .Text_Lines, prefix = "fmt."}
 	emit_cfg_fmt(&fm_em, &cfg.fmt)
 
-	fmt.sbprintf(sb, "rules: %d\n", len(cfg.rules))
-	for &r, i in cfg.rules {
-		fmt.sbprintf(sb, "  rule #%d: ", i + 1)
+	total_rules := len(cfg.rules) + len(cfg.filters)
+	fmt.sbprintf(sb, "rules: %d\n", total_rules)
+	ri, fi := 0, 0
+	for ri < len(cfg.rules) || fi < len(cfg.filters) {
 		em := Cfg_Emitter{sb = sb, mode = .Text_Inline, first = true}
-		emit_cfg_rule(&em, &r)
-		strings.write_byte(sb, '\n')
-	}
-	if len(cfg.filters) > 0 {
-		fmt.sbprintf(sb, "filters: %d\n", len(cfg.filters))
-		for &fl, i in cfg.filters {
-			fmt.sbprintf(sb, "  filter #%d: ", i + 1)
-			em := Cfg_Emitter{sb = sb, mode = .Text_Inline, first = true}
-			emit_cfg_filter(&em, &fl)
-			strings.write_byte(sb, '\n')
+		if fi >= len(cfg.filters) || (ri < len(cfg.rules) && cfg.rules[ri].rule_index < cfg.filters[fi].rule_index) {
+			fmt.sbprintf(sb, "  rule #%d: ", cfg.rules[ri].rule_index)
+			emit_cfg_rule(&em, &cfg.rules[ri])
+			ri += 1
+		} else {
+			fmt.sbprintf(sb, "  rule #%d: ", cfg.filters[fi].rule_index)
+			emit_cfg_filter(&em, &cfg.filters[fi])
+			fi += 1
 		}
+		strings.write_byte(sb, '\n')
 	}
 }
 
@@ -489,22 +439,21 @@ write_config_json :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	emit_cfg_fmt(&fm_em, &cfg.fmt)
 
 	strings.write_string(sb, "},\n  \"rules\": [")
-	for &r, i in cfg.rules {
-		if i > 0 { strings.write_byte(sb, ',') }
+	ri, fi, emitted := 0, 0, 0
+	for ri < len(cfg.rules) || fi < len(cfg.filters) {
+		if emitted > 0 { strings.write_byte(sb, ',') }
 		strings.write_string(sb, "\n    {")
 		em := Cfg_Emitter{sb = sb, mode = .Json, first = true}
-		emit_cfg_rule(&em, &r)
+		if fi >= len(cfg.filters) || (ri < len(cfg.rules) && cfg.rules[ri].rule_index < cfg.filters[fi].rule_index) {
+			emit_cfg_rule(&em, &cfg.rules[ri])
+			ri += 1
+		} else {
+			emit_cfg_filter(&em, &cfg.filters[fi])
+			fi += 1
+		}
 		strings.write_byte(sb, '}')
+		emitted += 1
 	}
-	if len(cfg.rules) > 0 { strings.write_string(sb, "\n  ") }
-	strings.write_string(sb, "],\n  \"filters\": [")
-	for &fl, i in cfg.filters {
-		if i > 0 { strings.write_byte(sb, ',') }
-		strings.write_string(sb, "\n    {")
-		em := Cfg_Emitter{sb = sb, mode = .Json, first = true}
-		emit_cfg_filter(&em, &fl)
-		strings.write_byte(sb, '}')
-	}
-	if len(cfg.filters) > 0 { strings.write_string(sb, "\n  ") }
+	if emitted > 0 { strings.write_string(sb, "\n  ") }
 	strings.write_string(sb, "]\n}\n")
 }

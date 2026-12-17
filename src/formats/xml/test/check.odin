@@ -31,6 +31,13 @@ test_xml_check_parity :: proc(t: ^testing.T) {
 	testkit.check_parity_cases(t, &plan, xml.reads(.Xml), xml.as(.Xml), cases[:], proc(src: []u8, p: ^check.Plan, s: ^check.Sink) -> check.Result {
 		return xml.check(src, p, .Xml, {}, s)
 	})
+
+	// `opts.format` accepts `tape.Xml_Options` (with `arrays == .Auto`, `root == ""`) and refuses other format options.
+	for bad_fmt in ([?]tape.Format_Options{tape.Dsv_Options{}, tape.Xml_Options{arrays = .Always}, tape.Xml_Options{root = "r"}}) {
+		r_bad := xml.check(transmute([]u8)string(`<book><title>Dune</title></book>`), &plan, .Xml, {format = bad_fmt})
+		testing.expect(t, !r_bad.valid && r_bad.err.kind == .Bad_Option && r_bad.err.keyword == "format")
+		check.result_destroy(&r_bad)
+	}
 }
 
 @(test)
@@ -65,7 +72,7 @@ test_check_value_xml_node_ref_preserves_format :: proc(t: ^testing.T) {
 	// 1. Valid XML doc: scalar `<item id="12">42</item>` coerces `"42"` to integer and validates `@id`.
 	good_doc, gerr := xml.build(transmute([]u8)string(`<item id="12">42</item>`))
 	testing.expect_value(t, gerr, nil)
-	defer xml.destroy(&good_doc)
+	defer tape.destroy(&good_doc)
 	rg := check.check_value(rules.Node_Ref{doc = &good_doc, node = tape.ROOT}, &plan)
 	defer check.result_destroy(&rg)
 	testing.expect(t, rg.valid)
@@ -73,12 +80,12 @@ test_check_value_xml_node_ref_preserves_format :: proc(t: ^testing.T) {
 	// 2. Invalid attribute (`id="bad"`) MUST fail via `check_value(Node_Ref)` both at root and nested inside a `Member_Value`!
 	bad_doc, berr := xml.build(transmute([]u8)string(`<item id="bad">42</item>`))
 	testing.expect_value(t, berr, nil)
-	defer xml.destroy(&bad_doc)
+	defer tape.destroy(&bad_doc)
 	rb_root := check.check_value(rules.Node_Ref{doc = &bad_doc, node = tape.ROOT}, &plan)
 	defer check.result_destroy(&rb_root)
 	testing.expect(t, !rb_root.valid)
 
-	item_node, ip := xml.member({&bad_doc, nil}, tape.ROOT, "item")
+	item_node, ip := tape.member({&bad_doc, nil}, tape.ROOT, "item")
 	testing.expect_value(t, ip, tape.Presence.Found)
 	nested := [1]rules.Member_Value{{key = "item", value = rules.Node_Ref{doc = &bad_doc, node = item_node}}}
 	rb_nested := check.check_value(rules.Value(nested[:]), &plan)

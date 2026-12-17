@@ -130,11 +130,11 @@ st_halt :: #force_no_inline proc "preserve/none" (p, end: [^]u8, d: u64, w: ^Wal
 	return run_fault(w, hs, r)
 }
 
-// Points `Finder` / `Scanner` key/source slices at the stored DTD bytes or copied DTD subset while walking a markup
-// entity replacement text, and restores them to `t.src` on exit.
+// Points `Scanner` key slice at the stored DTD bytes or copied DTD subset while walking a markup
+// entity replacement text, and restores it to `t.src` on exit.
 @(private)
 dtd_bind_hook_src :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), t: ^Dtd) {
-	when H == build.Finder || H == build.Scanner {
+	when H == build.Scanner {
 		src := t.src
 		if w.in_stored {
 			src = tape.piece_src(t.bytes, t.stored_base)
@@ -145,12 +145,7 @@ dtd_bind_hook_src :: #force_inline proc "contextless" (w: ^Walk($H, $LAX), t: ^D
 				}
 			}
 		}
-		when H == build.Finder {
-			w.hooks.src = src
-			w.hooks.key_text = src
-		} else {
-			w.hooks.key_text = src
-		}
+		w.hooks.key_text = src
 	}
 }
 

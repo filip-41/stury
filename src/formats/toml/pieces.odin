@@ -331,15 +331,7 @@ build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocat
 	walk :: proc(src: []u8, opts: Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return piece_read(src, S, opts, h, regs, a, ctx, build.builder_hook_facts)
 	}
-	return build.read_build_pieces(src, &FORMATS[S], &RULES, opts, caller, Piece, walk, builder_finish_noop)
-}
-
-@(private)
-find_pieces :: proc(src: []u8, path: []tape.Step, $S: Spec, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	walk :: proc(src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return piece_read(src, S, opts, h, regs, a, ctx, build.finder_key_skip_hook)
-	}
-	return build.read_find_pieces(src, path, &FORMATS[S], read, opts, caller, respell, Piece, walk)
+	return build.read_build_pieces(src, &FORMATS[S], &RULES, opts, caller, Piece, walk, build.builder_finish_noop)
 }
 
 @(private)

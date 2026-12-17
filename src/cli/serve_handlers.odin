@@ -113,7 +113,6 @@ SERVE_COMPILE_SQL_OPTS := [?]Serve_Field_Bit{
 SERVE_COMPILE_SCHEMA_OPTS := [?]Serve_Field_Bit{
 	{"schema_format", 1 << 0},
 	{"draft",         1 << 1},
-	{"schema_draft",  1 << 1},
 	{"format_assert", 1 << 2},
 	{"dups",          1 << 3},
 }
@@ -226,7 +225,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 					sf, sfok := serve_field_schema_fmt(doc, ocv, "opts.schema_format", w, id_raw, alloc)
 					if !sfok { return }
 					sfmt = sf
-				case "draft", "schema_draft":
+				case "draft":
 					dv, dok := serve_field_draft(doc, ocv, "opts.draft", w, id_raw, alloc)
 					if !dok { return }
 					draft = dv
@@ -306,12 +305,8 @@ serve_jq_hooks_init :: proc(embed_host: ^query.Embed_Host, hooks: ^jq.Hooks, dat
 		encode     = engine.encode_hook,
 	}
 	hooks^ = {
-		data       = data,
-		markup     = engine.markup_hook,
-		parse_json = embed_host.parse_json,
-		now        = embed_host.now,
-		random     = embed_host.random,
-		embed_host = embed_host,
+		host   = embed_host^,
+		markup = engine.markup_hook,
 	}
 }
 

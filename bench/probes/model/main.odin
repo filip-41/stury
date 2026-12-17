@@ -123,7 +123,7 @@ build_fallback :: proc(src: []u8, opts: tape.Options, a: runtime.Allocator) -> (
 }
 
 stream_load :: #force_inline proc(m: ^model.Model($T), line: []u8, out: ^T, sink: ^model.Sink, a: runtime.Allocator) -> model.Error {
-	return model.load_stream(m, line, &mock.FMT, out, sink, model.Load_Opts{}, tape.Options{}, a, walk_streaming, walk_refusing, build_fallback)
+	return model.load_stream_one(model.model_view(m), line, &mock.FMT, rawptr(out), sink, model.Load_Opts{}, tape.Options{}, a, model.Refusing_Loader, walk_refusing, build_fallback)
 }
 
 // ---------------------------------------------------------------------------

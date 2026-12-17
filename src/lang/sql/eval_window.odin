@@ -817,7 +817,7 @@ emit_windowed_rows :: proc(
 	run: ^Run,
 	s: ^Select_Stmt,
 	inputs: []Win_Row_Input,
-	emit: Emit_Proc,
+	emit: query.Emit_Proc,
 	data: rawptr,
 ) -> query.Run_End {
 	h := run.h

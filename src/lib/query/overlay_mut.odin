@@ -120,7 +120,7 @@ overlay_write_fact :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_
 	defer if status != .Ok { release(h, cur_v) }
 	cur_v = ensure_unique_overlay(h, cur_v, overlay_depth) or_return
 	ob, eh, _, ok := resolve_overlay(cur_v)
-	if !ok { return NULL, fail_fact_msg(h, "invalid overlay handle for fact write") }
+	if !ok { return NULL, raise_text(h, "invalid overlay handle for fact write") }
 
 	nt := type_of(nv)
 	edit_err: edit.Error
@@ -131,7 +131,7 @@ overlay_write_fact :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_
 			edit_err = edit.del_fact(ob.ov, eh, .Tag_Number)
 		}
 	case is_attr:
-		if len(attr) == 0 { return NULL, fail_fact_msg(h, "attribute name cannot be empty") }
+		if len(attr) == 0 { return NULL, raise_text(h, "attribute name cannot be empty") }
 		vals := [1]string{text_of(nv)}
 		edit_err = edit.set_fact(ob.ov, eh, .Attribute, vals[:], attr)
 	case kind == .Comment || kind == .Comment_Inline || kind == .Comment_Foot:
@@ -163,7 +163,7 @@ overlay_write_fact :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_
 		}
 	case kind == .Tag && nt == .Number:
 		number, nok := tag_number_of(nv)
-		if !nok { return NULL, fail_fact_msg(h, "a tag number is an integer from -9223372036854775808 to 9223372036854775807") }
+		if !nok { return NULL, raise_text(h, "a tag number is an integer from -9223372036854775808 to 9223372036854775807") }
 		edit_err = edit.set_tag_number(ob.ov, eh, number)
 		if edit_err == nil { edit_err = edit.del_fact(ob.ov, eh, .Tag) }
 	case kind == .Tag:
@@ -175,7 +175,7 @@ overlay_write_fact :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_
 		edit_err = edit.set_fact(ob.ov, eh, kind, vals[:])
 	case kind == .Style:
 		style, sok := style_named(text_of(nv))
-		if !sok { return NULL, fail_fact_msg(h, "unknown style, the styles are " + STYLE_LIST) }
+		if !sok { return NULL, raise_text(h, "unknown style, the styles are " + STYLE_LIST) }
 		edit_err = edit.set_style(ob.ov, eh, style)
 	case:
 		vals := [1]string{text_of(nv)}
@@ -499,7 +499,7 @@ overlay_set_at :: proc(h: ^Heap, t: Value, key: string, idx: int, is_member: boo
 	defer release(h, x)
 	defer if status != .Ok { release(h, t) }
 	ob, eh, tn, ok := resolve_overlay(t)
-	if !ok { return NULL, fail_fact_msg(h, "invalid overlay handle") }
+	if !ok { return NULL, raise_text(h, "invalid overlay handle") }
 	cur_h: edit.Handle
 	cur_b := tape.NO_NODE
 	found: bool
@@ -570,7 +570,7 @@ overlay_set_at :: proc(h: ^Heap, t: Value, key: string, idx: int, is_member: boo
 overlay_del_members :: #force_no_inline proc(h: ^Heap, t: Value, keys: []Value) -> (res: Value, status: Status) {
 	defer if status != .Ok { release(h, t) }
 	ob, eh, _, ok := resolve_overlay(t)
-	if !ok { return NULL, fail_fact_msg(h, "invalid overlay handle") }
+	if !ok { return NULL, raise_text(h, "invalid overlay handle") }
 	for k in keys {
 		if type_of(k) != .String { return NULL, fail(h, .Types, .Delete_Paths, t, k, "field of object") }
 	}
@@ -584,7 +584,7 @@ overlay_del_members :: #force_no_inline proc(h: ^Heap, t: Value, keys: []Value) 
 overlay_del_elements :: #force_no_inline proc(h: ^Heap, t: Value, gone: []bool) -> (res: Value, status: Status) {
 	defer if status != .Ok { release(h, t) }
 	ob, eh, _, ok := resolve_overlay(t)
-	if !ok { return NULL, fail_fact_msg(h, "invalid overlay handle") }
+	if !ok { return NULL, raise_text(h, "invalid overlay handle") }
 	for i := len(gone) - 1; i >= 0; i -= 1 {
 		if gone[i] {
 			if derr := edit.del_element(ob.ov, eh, i); derr != nil { return NULL, overlay_fail_edit(h, derr) }

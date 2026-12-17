@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "stury:lib/core/tape"
 import "stury:formats/html"
 import "stury:testkit"
 
@@ -38,7 +39,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 	Tok_Run :: struct {
 		tokens, errors: []string,
 		hi:             u64,
-		fault:          html.Error,
+		fault:          tape.Error,
 		stopped:        bool,
 	}
 
@@ -199,7 +200,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		}
 		fail := testkit.Failing{backing = context.allocator, fail_at = 0, sticky = true}
 		_, err, _ := html.internal_tokenize(src, &nothing, ignore, allocator = testkit.failing_allocator(&fail))
-		testing.expect_value(t, err, html.Error(runtime.Allocator_Error.Out_Of_Memory))
+		testing.expect_value(t, err, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 		fail = {backing = context.allocator, fail_at = 0, sticky = true}
 		_, err, _ = html.internal_tokenize(src[:len(src) - 7], &nothing, ignore, allocator = testkit.failing_allocator(&fail))
 		testing.expect(t, err == nil)
@@ -283,6 +284,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 	_ :: fmt
 	_ :: strings
 	_ :: testing
+	_ :: tape
 	_ :: html
 	_ :: testkit
 }

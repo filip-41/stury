@@ -336,12 +336,12 @@ frame_init_short_deep_and_nil_allocator :: proc(t: ^testing.T) {
 	testing.expect(t, f_oom.more == nil)
 }
 
-// `records_validate`, `records_find`, and `records_scan` exercise `skip_bad`, `quarantine`, `max_bytes`,
+// `records_validate`, `records_next`, and `records_scan` exercise `skip_bad`, `quarantine`, `max_bytes`,
 // `w.again` rewalk, and `lent_keep` with mixed small/large records.
 @(test)
-records_validate_find_scan_features :: proc(t: ^testing.T) {
+records_validate_next_scan_features :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	// Line-delimited framing helper shared by validate/find/scan tests below.
+	// Line-delimited framing helper shared by validate/next/scan tests below.
 	// A line starting with '!' triggers a framing fault to exercise `records_gap` + `skip_bad`!
 	test_frame :: proc(r: ^tape.Records, allocator: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
 		_ = allocator
@@ -390,9 +390,9 @@ records_validate_find_scan_features :: proc(t: ^testing.T) {
 		return {res = mw.rewalk(r.src[:cut], lo, mw.BUILD_FACTS, h, regs, hook.no_hook, tape.read_depth(r.opts)), hi = cut, ok = true}
 	}
 
-	find_walk :: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Finder, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+	next_walk :: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		_, _ = allocator, ctx
-		res := mw.rewalk(r.src[:cut], lo, mw.BUILD_FACTS, h, regs, build.finder_hook, tape.read_depth(r.opts))
+		res := mw.rewalk(r.src[:cut], lo, mw.BUILD_FACTS, h, regs, hook.no_hook, tape.read_depth(r.opts))
 		needs_again := u8(res) == 0 && !alone && cut - lo >= 3 && r.src[lo + 2] == 'r'
 		return {res = res, hi = cut, again = needs_again, ok = true}
 	}
@@ -419,28 +419,26 @@ records_validate_find_scan_features :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(q1[0].text), "!framing_bad")
 	testing.expect_value(t, string(q1[1].text), "{bad")
 
-	// 2. `records_find` with `quarantine` + `skip_bad` + `again = true`: bad records go to quarantine, only valid emitted!
+	// 2. `records_next` with `quarantine` + `skip_bad` + `again = true`: bad records go to quarantine, only valid emitted!
 	stream2 := transmute([]u8)string("{\"k\":10}\n!skip_me\n{\"r\":1,\"k\":20}\n{broken\n{\"k\":30}\n")
 	q2: [dynamic]tape.Bad_Record
 	defer delete(q2)
 	r2 := tape.Records{src = stream2, framing = .Lines, skip_bad = true, quarantine = &q2, skip = test_skip}
 	defer tape.destroy(&r2)
 	out2: [5]tape.Record
-	ans2: [5]tape.Span_Answer
-	n2 := build.records_find(&r2, []tape.Step{tape.Name("k")}, out2[:], ans2[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_respell, mock_find_rewalk, test_frame, find_walk)
+	n2 := build.records_next(&r2, out2[:], &MOCK_FMT, &MOCK_RULES, context.allocator, test_frame, next_walk)
 	testing.expect_value(t, n2, 3)
 	testing.expect_value(t, r2.index, u64(5))
 	testing.expect_value(t, len(q2), 2)
-	testing.expect_value(t, span_text_raw(stream2, ans2[0]), "10")
-	testing.expect_value(t, span_text_raw(stream2, ans2[1]), "20")
-	testing.expect_value(t, span_text_raw(stream2, ans2[2]), "30")
+	testing.expect_value(t, string(stream2[out2[0].lo:out2[0].hi]), `{"k":10}`)
+	testing.expect_value(t, string(stream2[out2[1].lo:out2[1].hi]), `{"r":1,"k":20}`)
+	testing.expect_value(t, string(stream2[out2[2].lo:out2[2].hi]), `{"k":30}`)
 
 	// 3. `max_bytes` enforcement produces `record_too_long` (`Too_Wide`, `records.too_long`).
 	r_wide := tape.Records{src = transmute([]u8)string("{\"k\":1}\n{\"k\":1234567890}\n"), framing = .Lines, max_bytes = 10}
 	defer tape.destroy(&r_wide)
 	out_w: [4]tape.Record
-	ans_w: [4]tape.Span_Answer
-	nw := build.records_find(&r_wide, []tape.Step{tape.Name("k")}, out_w[:], ans_w[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_respell, mock_find_rewalk, test_frame, find_walk)
+	nw := build.records_next(&r_wide, out_w[:], &MOCK_FMT, &MOCK_RULES, context.allocator, test_frame, next_walk)
 	testing.expect_value(t, nw, 1)
 	wflt, w_is_flt := r_wide.err.(tape.Fault)
 	testing.expect(t, w_is_flt && wflt.kind == .Too_Wide)

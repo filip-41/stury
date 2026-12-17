@@ -12,9 +12,6 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
-// A token of the document of a schema fragment, as `write_odin` emits it for `model.register_fragment`.
-Fragment_Token :: struct { kind: tape.Token_Kind, text: string }
-
 Error_Kind :: enum u8 { None, Bad_Option, Unsupported }
 
 Gen_Error :: struct {

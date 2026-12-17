@@ -351,13 +351,12 @@ session_new_worker :: proc(s: ^Query_Session, alloc: runtime.Allocator) -> (^Que
 		decode     = engine.decode_hook,
 		encode     = engine.encode_hook,
 	}
+	if w.embed_host.parse_json == nil { w.embed_host.parse_json = engine.parse_json_hook }
 	if w.embed_host.decode == nil { w.embed_host.decode = engine.decode_hook }
 	if w.embed_host.encode == nil { w.embed_host.encode = engine.encode_hook }
 	w.hooks = {
-		data       = w,
-		markup     = engine.markup_hook,
-		parse_json = engine.parse_json_hook,
-		embed_host = &w.embed_host,
+		host   = w.embed_host,
+		markup = engine.markup_hook,
 	}
 
 	if s.hooks.worker_setup != nil && !s.hooks.worker_setup(s.hooks.ctx, w) {

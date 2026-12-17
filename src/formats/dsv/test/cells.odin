@@ -11,17 +11,17 @@ import "stury:testkit"
 
 // The node of cell `cell` of record `rec`, counting from the first record after the header, by the order a record's
 // children come in. `NO_NODE` when the text has no such cell.
-cell_at :: proc(doc: ^dsv.Document, rec, cell: int) -> dsv.Node_Index {
-	r := dsv.Reader{doc = doc}
-	row, p := dsv.element(r, dsv.ROOT, rec)
+cell_at :: proc(doc: ^tape.Document, rec, cell: int) -> tape.Node_Index {
+	r := tape.Reader{doc = doc}
+	row, p := tape.element(r, tape.ROOT, rec)
 	if p != .Found {
-		return dsv.NO_NODE
+		return tape.NO_NODE
 	}
-	c, _, _ := dsv.children(r, row, context.temp_allocator)
+	c, _, _ := tape.children(r, row, context.temp_allocator)
 	for k := 0; ; k += 1 {
-		_, value, q := dsv.next_child(r, &c)
+		_, value, q := tape.next_child(r, &c)
 		if q == .Missing {
-			return dsv.NO_NODE
+			return tape.NO_NODE
 		}
 		if k == cell {
 			return value
@@ -30,17 +30,17 @@ cell_at :: proc(doc: ^dsv.Document, rec, cell: int) -> dsv.Node_Index {
 }
 
 // The text of `at` in `doc`: the decoded text of a string, and the bytes of any other scalar as written.
-text_of :: proc(doc: ^dsv.Document, at: dsv.Node_Index) -> (text: string, ok: bool) {
+text_of :: proc(doc: ^tape.Document, at: tape.Node_Index) -> (text: string, ok: bool) {
 	return token_text_of(doc, doc.nodes[at])
 }
 
 // The text of scalar token `n` of `doc`, a node's or a table's key, which has no node.
-token_text_of :: proc(doc: ^dsv.Document, n: tape.Token) -> (text: string, ok: bool) {
+token_text_of :: proc(doc: ^tape.Document, n: tape.Token) -> (text: string, ok: bool) {
 	if n.kind == .String {
 		buf := make([]u8, 256, context.temp_allocator)
-		return dsv.node_text(doc, n, buf)
+		return tape.node_text(doc, n, buf)
 	}
-	return string(dsv.span_bytes(doc, n.lo, n.n)), true
+	return string(tape.span_bytes(doc, n.lo, n.n)), true
 }
 
 Number_Want :: enum {
@@ -52,7 +52,7 @@ Number_Want :: enum {
 Cell_Case :: struct {
 	src:  string,
 	spec: dsv.Spec,
-	opts: dsv.Dsv_Options,
+	opts: tape.Dsv_Options,
 	tol:  tape.Tolerances,
 	rec:  int,
 	cell: int,
@@ -68,7 +68,7 @@ Cell_Case :: struct {
 cells_read_as_text_kind_and_number :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	infer := dsv.Dsv_Options {
+	infer := tape.Dsv_Options {
 		infer = true,
 	}
 	utf8: tape.Tolerances = {.Invalid_Utf8}
@@ -112,16 +112,16 @@ cells_read_as_text_kind_and_number :: proc(t: ^testing.T) {
 			{"a,b\n\"x\n#y\",z#w\n", .Csv, {comment = '#'}, {}, 0, 1, "z#w", .String, .No},
 		}) {
 		doc, err := dsv.build(transmute([]u8)c.src, c.spec, {format = c.opts, tolerate = c.tol})
-		defer dsv.destroy(&doc)
+		defer tape.destroy(&doc)
 		if !testing.expectf(t, err == nil, "%q: %v", c.src, err) {
 			continue
 		}
 		node := cell_at(&doc, c.rec, c.cell)
-		if !testing.expectf(t, node != dsv.NO_NODE, "%q: no cell %d,%d", c.src, c.rec, c.cell) {
+		if !testing.expectf(t, node != tape.NO_NODE, "%q: no cell %d,%d", c.src, c.rec, c.cell) {
 			continue
 		}
 		text, ok := text_of(&doc, node)
-		n, is_number := dsv.node_number(&doc, node)
+		n, is_number := tape.node_number(&doc, node)
 		testing.expectf(t, ok && text == c.text, "%q %d,%d: text %q, want %q", c.src, c.rec, c.cell, text, c.text)
 		testing.expectf(t, doc.nodes[node].kind == c.kind, "%q %d,%d: kind %v, want %v", c.src, c.rec, c.cell, doc.nodes[node].kind, c.kind)
 		testing.expectf(t, is_number == (c.num != .No) && (!is_number || (c.num == .Int) == (n.kind == .Int)), "%q %d,%d: number %v %v, want %v", c.src, c.rec, c.cell, n, is_number, c.num)
@@ -137,16 +137,16 @@ cells_read_as_text_kind_and_number :: proc(t: ^testing.T) {
 cells_decode_into_the_buffer_they_are_given :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	doc, err := dsv.build(transmute([]u8)string("a\n\"\"\nx\\ty\nxy\n"), .Tsv)
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
 	for want, i in ([]string{"\"\"", "x\ty", "xy"}) {
 		cell := cell_at(&doc, i, 0)
-		_, none_ok := dsv.node_text(&doc, cell, nil)
+		_, none_ok := tape.node_text(&doc, cell, nil)
 		testing.expectf(t, none_ok == (want != "x\ty"), "no buffer for %q: %v", want, none_ok)
 		buf: [8]u8
-		_, short_ok := dsv.node_text(&doc, cell, buf[:1])
+		_, short_ok := tape.node_text(&doc, cell, buf[:1])
 		testing.expectf(t, short_ok == (want != "x\ty"), "one byte for %q: %v", want, short_ok)
-		text, ok := dsv.node_text(&doc, cell, buf[:])
+		text, ok := tape.node_text(&doc, cell, buf[:])
 		testing.expectf(t, ok && text == want, "%q: %q %v", want, text, ok)
 	}
 }
@@ -154,7 +154,7 @@ cells_decode_into_the_buffer_they_are_given :: proc(t: ^testing.T) {
 Key_Case :: struct {
 	src:  string,
 	spec: dsv.Spec,
-	opts: dsv.Dsv_Options,
+	opts: tape.Dsv_Options,
 	tol:  tape.Tolerances,
 	key:  int,
 	text: string,
@@ -179,23 +179,23 @@ header_cells_read_as_keys :: proc(t: ^testing.T) {
 			{"a,,c\n1,2,3\n", .Csv, {}, {}, 1, ""},
 		}) {
 		doc, err := dsv.build(transmute([]u8)c.src, c.spec, {format = c.opts, tolerate = c.tol})
-		defer dsv.destroy(&doc)
+		defer tape.destroy(&doc)
 		if !testing.expectf(t, err == nil, "%q: %v", c.src, err) {
 			continue
 		}
-		r := dsv.Reader{doc = &doc}
-		row, _ := dsv.element(r, dsv.ROOT, 0)
-		kids, _, _ := dsv.children(r, row, context.temp_allocator)
+		r := tape.Reader{doc = &doc}
+		row, _ := tape.element(r, tape.ROOT, 0)
+		kids, _, _ := tape.children(r, row, context.temp_allocator)
 		key: tape.Token
-		value: dsv.Node_Index
+		value: tape.Node_Index
 		for k := 0; k <= c.key; k += 1 {
-			_, value, _ = dsv.next_child(r, &kids)
+			_, value, _ = tape.next_child(r, &kids)
 			key = tape.cell_key(r, kids)
 		}
 		text, ok := token_text_of(&doc, key)
 		testing.expectf(t, ok && text == c.text, "%q: key text %q, want %q", c.src, text, c.text)
 		testing.expectf(t, key.role == .Key && key.kind == .String, "%q: key %v", c.src, key)
-		found, p := dsv.member(r, row, c.text, .First)
+		found, p := tape.member(r, row, c.text, .First)
 		testing.expectf(t, p == .Found && found == value, "%q: member %q is %v %v, want %v", c.src, c.text, found, p, value)
 	}
 }
@@ -228,24 +228,24 @@ members_by_name_follow_the_repeat_policy :: proc(t: ^testing.T) {
 			{"a,b\n1,2,3,4\n5\n", ragged, "4", "4", "4", 1},
 		}) {
 		doc, err := dsv.build(transmute([]u8)c.src, .Csv, {tolerate = c.tol, dups = .All})
-		defer dsv.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil, "%q: %v", c.src, err)
-		r := dsv.Reader{doc = &doc}
-		row, _ := dsv.element(r, dsv.ROOT, 0)
+		r := tape.Reader{doc = &doc}
+		row, _ := tape.element(r, tape.ROOT, 0)
 		for dups, want in ([]tape.Duplicates{.First, .Last}) {
 			column := c.first if want == 0 else c.last
-			v, p := dsv.member(r, row, c.name, dups)
+			v, p := tape.member(r, row, c.name, dups)
 			text := "-"
 			if p == .Found {
 				text, _ = text_of(&doc, v)
 			}
 			testing.expectf(t, text == column, "%q %q %v: %q %v, want %q", c.src, c.name, dups, text, p, column)
 		}
-		group, p := dsv.named(r, row, c.name)
+		group, p := tape.named(r, row, c.name)
 		n := 0
 		if p == .Found {
 			for {
-				_, _, q := dsv.next_child(r, &group)
+				_, _, q := tape.next_child(r, &group)
 				if q == .Missing {
 					break
 				}
@@ -267,28 +267,28 @@ members_find_every_generated_key :: proc(t: ^testing.T) {
 	for _ in 0 ..< testkit.rounds(100) {
 		src, spec, opts := random_text()
 		doc, err := dsv.build(src, spec, opts)
-		defer dsv.destroy(&doc)
+		defer tape.destroy(&doc)
 		if err != nil || len(doc.nodes) == 0 {
 			continue
 		}
-		r := dsv.Reader{doc = &doc}
-		rows, _, _ := dsv.children(r, dsv.ROOT, context.temp_allocator)
+		r := tape.Reader{doc = &doc}
+		rows, _, _ := tape.children(r, tape.ROOT, context.temp_allocator)
 		for {
-			_, row, p := dsv.next_child(r, &rows)
+			_, row, p := tape.next_child(r, &rows)
 			if p == .Missing {
 				break
 			}
 			if doc.nodes[row].kind != .Object {
 				continue
 			}
-			kids, _, _ := dsv.children(r, row, context.temp_allocator)
+			kids, _, _ := tape.children(r, row, context.temp_allocator)
 			for {
-				_, value, q := dsv.next_child(r, &kids)
+				_, value, q := tape.next_child(r, &kids)
 				if q == .Missing {
 					break
 				}
 				name, _ := token_text_of(&doc, tape.cell_key(r, kids))
-				found, fp := dsv.member(r, row, name)
+				found, fp := tape.member(r, row, name)
 				testing.expectf(t, fp == .Found && found == value, "%q: member %q is %v %v, listed as %v", src, name, found, fp, value)
 			}
 		}
@@ -301,36 +301,36 @@ members_find_every_generated_key :: proc(t: ^testing.T) {
 a_ragged_record_has_no_cell_past_its_last :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	ragged, err := dsv.build(transmute([]u8)string("a,b,c\n1,2\n"), .Csv, {tolerate = {.Ragged}})
-	defer dsv.destroy(&ragged)
+	defer tape.destroy(&ragged)
 	testing.expect_value(t, err, nil)
-	r := dsv.Reader{doc = &ragged}
-	row, _ := dsv.element(r, dsv.ROOT, 0)
-	_, past := dsv.element(r, dsv.ROOT, 1)
+	r := tape.Reader{doc = &ragged}
+	row, _ := tape.element(r, tape.ROOT, 0)
+	_, past := tape.element(r, tape.ROOT, 1)
 	testing.expect_value(t, past, tape.Presence.Missing)
-	n, _, _ := dsv.length(r, row, context.allocator)
+	n, _, _ := tape.length(r, row, context.allocator)
 	testing.expect_value(t, n, 2)
-	b, bp := dsv.member(r, row, "b")
+	b, bp := tape.member(r, row, "b")
 	text, _ := text_of(&ragged, b)
 	testing.expect(t, bp == .Found && text == "2")
-	_, cp := dsv.member(r, row, "c")
+	_, cp := tape.member(r, row, "c")
 	testing.expect_value(t, cp, tape.Presence.Missing)
 
-	headless, herr := dsv.build(transmute([]u8)string("1,2\n3,4\n"), .Csv, {format = dsv.Dsv_Options{no_header = true}})
-	defer dsv.destroy(&headless)
+	headless, herr := dsv.build(transmute([]u8)string("1,2\n3,4\n"), .Csv, {format = tape.Dsv_Options{no_header = true}})
+	defer tape.destroy(&headless)
 	testing.expect_value(t, herr, nil)
-	hr := dsv.Reader{doc = &headless}
-	rows, _, _ := dsv.length(hr, dsv.ROOT, context.allocator)
+	hr := tape.Reader{doc = &headless}
+	rows, _, _ := tape.length(hr, tape.ROOT, context.allocator)
 	testing.expect_value(t, rows, 2)
-	second, _ := dsv.element(hr, dsv.ROOT, 1)
+	second, _ := tape.element(hr, tape.ROOT, 1)
 	testing.expect_value(t, headless.nodes[second].kind, tape.Kind.Array)
-	width, _, _ := dsv.length(hr, second, context.allocator)
+	width, _, _ := tape.length(hr, second, context.allocator)
 	testing.expect_value(t, width, 2)
-	_, outside := dsv.element(hr, second, 2)
+	_, outside := tape.element(hr, second, 2)
 	testing.expect_value(t, outside, tape.Presence.Missing)
-	last, _ := dsv.element(hr, second, -1)
+	last, _ := tape.element(hr, second, -1)
 	last_text, _ := text_of(&headless, last)
 	testing.expect_value(t, last_text, "4")
-	_, named := dsv.member(hr, second, "a")
+	_, named := tape.member(hr, second, "a")
 	testing.expect_value(t, named, tape.Presence.Wrong_Kind)
 }
 
@@ -338,13 +338,13 @@ a_ragged_record_has_no_cell_past_its_last :: proc(t: ^testing.T) {
 @(test)
 readers_refuse_containers :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	doc, err := dsv.build(transmute([]u8)string(",,\n,,\n"), .Csv, {format = dsv.Dsv_Options{no_header = true}})
-	defer dsv.destroy(&doc)
+	doc, err := dsv.build(transmute([]u8)string(",,\n,,\n"), .Csv, {format = tape.Dsv_Options{no_header = true}})
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	row, _ := dsv.element({doc = &doc}, dsv.ROOT, 0)
-	for node in ([]dsv.Node_Index{dsv.ROOT, row}) {
-		_, is_number := dsv.node_number(&doc, node)
-		_, has_text := dsv.node_text(&doc, node, nil)
+	row, _ := tape.element({doc = &doc}, tape.ROOT, 0)
+	for node in ([]tape.Node_Index{tape.ROOT, row}) {
+		_, is_number := tape.node_number(&doc, node)
+		_, has_text := tape.node_text(&doc, node, nil)
 		testing.expectf(t, !is_number && !has_text, "node %d", node)
 	}
 }
@@ -377,15 +377,15 @@ infer_reads_each_spelling_as_one_kind :: proc(t: ^testing.T) {
 		strings.write_byte(&b, '\n')
 	}
 	src := transmute([]u8)strings.to_string(b)
-	inferred, ierr := dsv.build(src, .Csv, {format = dsv.Dsv_Options{infer = true}})
-	defer dsv.destroy(&inferred)
+	inferred, ierr := dsv.build(src, .Csv, {format = tape.Dsv_Options{infer = true}})
+	defer tape.destroy(&inferred)
 	plain, perr := dsv.build(src, .Csv)
-	defer dsv.destroy(&plain)
+	defer tape.destroy(&plain)
 	testing.expect_value(t, ierr, nil)
 	testing.expect_value(t, perr, nil)
 	for c, i in cells {
 		cell := cell_at(&inferred, i, 0)
-		_, is_number := dsv.node_number(&inferred, cell)
+		_, is_number := tape.node_number(&inferred, cell)
 		testing.expectf(t, inferred.nodes[cell].kind == c.kind && is_number == (c.kind == .Number), "%q: %v, want %v", c.cell, inferred.nodes[cell].kind, c.kind)
 		testing.expectf(t, plain.nodes[cell_at(&plain, i, 0)].kind == .String, "%q without infer: %v", c.cell, plain.nodes[cell_at(&plain, i, 0)].kind)
 	}
@@ -402,37 +402,37 @@ lengths_count_the_rows_and_cells :: proc(t: ^testing.T) {
 			for spec in ([]dsv.Spec{.Csv, .Tsv}) {
 				src := transmute([]u8)text
 				opts := dsv.Options {
-					format = dsv.Dsv_Options{no_header = no_header},
+					format = tape.Dsv_Options{no_header = no_header},
 				}
 				opts.dups = .All
 		doc, err := dsv.build(src, spec, opts)
-				defer dsv.destroy(&doc)
+				defer tape.destroy(&doc)
 				verdict := dsv.validate(src, spec, opts)
 				if !testing.expectf(t, (err == nil) == (verdict == nil), "%q %v: build %v, validate %v", text, spec, err, verdict) || err != nil {
 					continue
 				}
-				r := dsv.Reader{doc = &doc}
-				rows, _, _ := dsv.children(r, dsv.ROOT, context.temp_allocator)
+				r := tape.Reader{doc = &doc}
+				rows, _, _ := tape.children(r, tape.ROOT, context.temp_allocator)
 				count := 0
 				for {
-					_, row, p := dsv.next_child(r, &rows)
+					_, row, p := tape.next_child(r, &rows)
 					if p == .Missing {
 						break
 					}
-					cells, _, _ := dsv.children(r, row, context.temp_allocator)
+					cells, _, _ := tape.children(r, row, context.temp_allocator)
 					n := 0
 					for {
-						_, _, q := dsv.next_child(r, &cells)
+						_, _, q := tape.next_child(r, &cells)
 						if q == .Missing {
 							break
 						}
 						n += 1
 					}
-					length, _, _ := dsv.length(r, row, context.allocator)
+					length, _, _ := tape.length(r, row, context.allocator)
 					testing.expectf(t, length == n, "%q %v: a record of %d cells has length %d", text, spec, n, length)
 					count += 1
 				}
-				length, _, _ := dsv.length(r, dsv.ROOT, context.allocator)
+				length, _, _ := tape.length(r, tape.ROOT, context.allocator)
 				testing.expectf(t, length == count, "%q %v: %d records, length %d", text, spec, count, length)
 			}
 		}
@@ -469,7 +469,7 @@ builds_headers_of_every_width :: proc(t: ^testing.T) {
 			}
 			doc, err := dsv.build(transmute([]u8)strings.to_string(b), .Csv, {dups = .Refuse})
 			testing.expectf(t, err == nil, "%d cells, record %v: %v", count, with_record, err)
-			dsv.destroy(&doc)
+			tape.destroy(&doc)
 		}
 	}
 	for count in ([]int{int(tape.MAX_CHILDREN), int(tape.MAX_CHILDREN) + 1}) {
@@ -480,14 +480,14 @@ builds_headers_of_every_width :: proc(t: ^testing.T) {
 			line(&b, count, false)
 		}
 		doc, err := dsv.build(transmute([]u8)strings.to_string(b))
-		defer dsv.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, err, nil)
-		r := dsv.Reader{doc = &doc}
-		rows, _, _ := dsv.length(r, dsv.ROOT, context.allocator)
+		r := tape.Reader{doc = &doc}
+		rows, _, _ := tape.length(r, tape.ROOT, context.allocator)
 		testing.expect_value(t, rows, 2)
 		for k in 0 ..< 2 {
-			row, _ := dsv.element(r, dsv.ROOT, k)
-			n, _, _ := dsv.length(r, row, context.allocator)
+			row, _ := tape.element(r, tape.ROOT, k)
+			n, _, _ := tape.length(r, row, context.allocator)
 			testing.expectf(t, n == count, "record %d: %d cells, want %d", k, n, count)
 		}
 	}
@@ -500,8 +500,8 @@ reads_allocate_from_their_allocator :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)string("a,b\n1,2\n3,4\n")
 	path := []tape.Step{tape.Index(1), tape.Name("a")}
-	demand, _ := dsv.demand_of({path, {tape.Index(0), tape.Name("b")}})
-	defer dsv.destroy(&demand)
+	demand, _ := tape.demand_of({path, {tape.Index(0), tape.Name("b")}})
+	defer tape.destroy(&demand)
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
@@ -511,13 +511,10 @@ reads_allocate_from_their_allocator :: proc(t: ^testing.T) {
 	testing.expect_value(t, dsv.validate(src, .Csv, {}, alloc), nil)
 	doc, err := dsv.build(src, .Csv, {}, alloc)
 	testing.expect_value(t, err, nil)
-	dsv.destroy(&doc)
-	answer, ferr := dsv.find(src, path, .Csv, {}, {}, alloc)
-	testing.expect_value(t, ferr, nil)
-	testing.expect_value(t, answer.outcome, tape.Presence.Found)
+	tape.destroy(&doc)
 	scanned, serr := dsv.scan(src, &demand, .Csv, {}, {}, alloc)
 	testing.expect_value(t, serr, nil)
-	dsv.destroy(&scanned)
+	tape.destroy(&scanned)
 	testing.expect_value(t, len(track.allocation_map), 0)
 }
 
@@ -528,28 +525,28 @@ a_cell_is_read_by_neither_name_nor_place :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)string("a,b\n1,2\n")
 	doc, err := dsv.build(src)
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	r := dsv.Reader{doc = &doc}
-	row, _ := dsv.element(r, dsv.ROOT, 0)
-	_, by_place := dsv.element(r, row, 1)
+	r := tape.Reader{doc = &doc}
+	row, _ := tape.element(r, tape.ROOT, 0)
+	_, by_place := tape.element(r, row, 1)
 	testing.expect_value(t, by_place, tape.Presence.Wrong_Kind)
-	cell, by_name := dsv.member(r, row, "b")
+	cell, by_name := tape.member(r, row, "b")
 	text, _ := text_of(&doc, cell)
 	testing.expect(t, by_name == .Found && text == "2")
-	_, cell_by_name := dsv.member(r, cell, "a")
+	_, cell_by_name := tape.member(r, cell, "a")
 	testing.expect_value(t, cell_by_name, tape.Presence.Wrong_Kind)
-	_, cell_by_place := dsv.element(r, cell, 0)
+	_, cell_by_place := tape.element(r, cell, 0)
 	testing.expect_value(t, cell_by_place, tape.Presence.Wrong_Kind)
 
-	demand, _ := dsv.demand_of({{tape.Index(0), tape.Name("b")}})
-	defer dsv.destroy(&demand)
+	demand, _ := tape.demand_of({{tape.Index(0), tape.Name("b")}})
+	defer tape.destroy(&demand)
 	scanned, serr := dsv.scan(src, &demand)
-	defer dsv.destroy(&scanned)
+	defer tape.destroy(&scanned)
 	testing.expect_value(t, serr, nil)
-	sr := dsv.Reader{doc = &scanned}
-	kept, _ := dsv.element(sr, dsv.ROOT, 0)
-	_, in_kept := dsv.element(sr, kept, 1)
+	sr := tape.Reader{doc = &scanned}
+	kept, _ := tape.element(sr, tape.ROOT, 0)
+	_, in_kept := tape.element(sr, kept, 1)
 	testing.expect(t, in_kept == .Wrong_Kind)
 }
 
@@ -560,19 +557,19 @@ members_find_every_column_by_name :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	names := []string{"axb", "ayb", "a", "b", "", "q"}
 	doc, err := dsv.build(transmute([]u8)string("axb,ayb,a,b,,\"q\"\n1,2,3,4,5,6\n7,8\n"), .Csv, {tolerate = {.Ragged}})
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	r := dsv.Reader{doc = &doc}
-	long, _ := dsv.element(r, dsv.ROOT, 0)
-	short, _ := dsv.element(r, dsv.ROOT, 1)
+	r := tape.Reader{doc = &doc}
+	long, _ := tape.element(r, tape.ROOT, 0)
+	short, _ := tape.element(r, tape.ROOT, 1)
 	for name, col in names {
-		cell, p := dsv.member(r, long, name)
+		cell, p := tape.member(r, long, name)
 		text, _ := text_of(&doc, cell)
 		testing.expectf(t, p == .Found && text == fmt.tprintf("%d", col + 1), "%q: %q %v", name, text, p)
-		_, in_short := dsv.member(r, short, name)
+		_, in_short := tape.member(r, short, name)
 		testing.expectf(t, (in_short == .Found) == (col < 2), "%q in the short record: %v", name, in_short)
 	}
-	_, none := dsv.member(r, long, "ab")
+	_, none := tape.member(r, long, "ab")
 	testing.expect_value(t, none, tape.Presence.Missing)
 }
 
@@ -592,12 +589,12 @@ members_find_names_that_differ_in_the_middle :: proc(t: ^testing.T) {
 	}
 	strings.write_byte(&b, '\n')
 	doc, err := dsv.build(transmute([]u8)strings.to_string(b))
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	r := dsv.Reader{doc = &doc}
-	row, _ := dsv.element(r, dsv.ROOT, 0)
+	r := tape.Reader{doc = &doc}
+	row, _ := tape.element(r, tape.ROOT, 0)
 	for col in 1 ..= COLUMNS {
-		cell, p := dsv.member(r, row, fmt.tprintf("col_%03d_val", col))
+		cell, p := tape.member(r, row, fmt.tprintf("col_%03d_val", col))
 		text, _ := text_of(&doc, cell)
 		testing.expectf(t, p == .Found && text == fmt.tprintf("%d", col), "column %d: %q %v", col, text, p)
 	}

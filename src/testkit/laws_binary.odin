@@ -129,7 +129,7 @@ Binary_Case :: struct {
 	code: string,
 }
 
-// Verifies `validate`, `build`, and `find` all refuse `c.hex` with the same fault (and code `c.code` when non-empty).
+// Verifies `validate`, `build`, and `scan` all refuse `c.hex` with the same fault (and code `c.code` when non-empty).
 binary_expect_refused :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, c: Binary_Case, opts := tape.Options{}, loc := #caller_location) {
 	src := hex(c.hex)
 	err := reads.validate(f, src, opts, context.allocator)
@@ -141,8 +141,9 @@ binary_expect_refused :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format
 	}
 	_, berr := reads.build(f, src, opts, context.temp_allocator)
 	testing.expectf(t, same_refusal(berr, err), "%s: build %v vs validate %v", c.hex, berr, err, loc = loc)
-	_, ferr := reads.find(f, src, {tape.Name("zz")}, {}, opts, context.temp_allocator)
-	testing.expectf(t, same_refusal(ferr, err), "%s: find %v vs validate %v", c.hex, ferr, err, loc = loc)
+	dem, _ := tape.demand_of({{tape.Name("zz")}}, allocator = context.temp_allocator)
+	_, serr := reads.scan(f, src, &dem, {}, opts, context.temp_allocator)
+	testing.expectf(t, same_refusal(serr, err), "%s: scan %v vs validate %v", c.hex, serr, err, loc = loc)
 }
 
 // Verifies `validate` accepts `text` hex bytes.
@@ -156,14 +157,11 @@ binary_expect_read :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, t
 // ---------------------------------------------------------------------------
 
 // Verifies a 3-entry binary map `{1: "x", -100: "y", 18446744073709551615: "z"}` matches decimal `Name` lookups
-// across `find`, `scan`, and `member`, preserves `.Number`/`.Key` nodes, and reports `"2"` as `.Missing`.
+// across `scan` and `member`, preserves `.Number`/`.Key` nodes, and reports `"2"` as `.Missing`.
 binary_expect_integer_keys :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, check_max_u64_key := false, loc := #caller_location) {
 	for c in ([?]struct {
 		name, want: string,
 	}{{"1", "x"}, {"-100", "y"}, {"18446744073709551615", "z"}}) {
-		a, err := reads.find(f, src, {tape.Name(c.name)}, {}, {}, context.allocator)
-		testing.expect_value(t, err, nil, loc = loc)
-		testing.expectf(t, a.outcome == .Found && string(src[a.lo + u64(a.head):a.hi]) == c.want, "find %s: %v", c.name, a, loc = loc)
 		demand, _ := tape.demand_of([][]tape.Step{{tape.Name(c.name)}}, allocator = context.temp_allocator)
 		doc, serr := reads.scan(f, src, &demand, {}, {}, context.temp_allocator)
 		testing.expect_value(t, serr, nil, loc = loc)
@@ -186,29 +184,34 @@ binary_expect_integer_keys :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.F
 	testing.expect_value(t, missing, tape.Presence.Missing, loc = loc)
 }
 
-// Verifies `{1: "x", "1": "y"}` keeps two distinct keys under `.Refuse`, with `.First` -> `'x'` and `.Last` -> `'y'`.
+// Verifies `{1: "x", "1": "y"}` keeps two distinct keys under `.Refuse`, with `.First` -> `"x"` and `.Last` -> `"y"`.
 binary_expect_two_kind_keys :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, loc := #caller_location) {
 	doc, err := reads.build(f, src, {dups = .Refuse}, context.temp_allocator)
 	testing.expect_value(t, err, nil, loc = loc)
 	testing.expect_value(t, len(doc.nodes), 5, loc = loc)
-	first, _ := reads.find(f, src, {tape.Name("1")}, {}, {dups = .First}, context.allocator)
-	last, _ := reads.find(f, src, {tape.Name("1")}, {}, {}, context.allocator)
-	testing.expect(t, src[first.lo + 1] == 'x' && src[last.lo + 1] == 'y', loc = loc)
+	dem, _ := tape.demand_of({{tape.Name("1")}}, allocator = context.temp_allocator)
+	fdoc, _ := reads.scan(f, src, &dem, {}, {dups = .First}, context.temp_allocator)
+	ldoc, _ := reads.scan(f, src, &dem, {}, {}, context.temp_allocator)
+	fn, _, _ := tape.answer({doc = &fdoc}, 0, 0)
+	ln, _, _ := tape.answer({doc = &ldoc}, 0, 0)
+	fs, _ := node_text_temp(&fdoc, fn)
+	ls, _ := node_text_temp(&ldoc, ln)
+	testing.expect(t, fs == "x" && ls == "y", loc = loc)
 }
 
-// Verifies `find_agrees_with_member` across all specs on multi-kind key hex texts plus a 12-pair map `big`.
-binary_expect_find_member_two_kind_keys :: proc(
+// Verifies `scan_agrees_with_member` across all specs on multi-kind key hex texts plus a 12-pair map `big`.
+binary_expect_scan_member_two_kind_keys :: proc(
 	t: ^testing.T, specs: []Binary_Spec, hex_texts: []string, big: []u8,
 ) {
 	names := []string{"1", "a", "0"}
 	for text in hex_texts {
 		for s in specs {
-			if !find_agrees_with_member(t, s.reads, s.format, hex(text), names, text) {
+			if !scan_agrees_with_member(t, s.reads, s.format, hex(text), names, text) {
 				return
 			}
 		}
 	}
-	find_agrees_with_member(t, specs[0].reads, specs[0].format, big, []string{"0", "1", "2", "a", "d"}, "twelve pairs")
+	scan_agrees_with_member(t, specs[0].reads, specs[0].format, big, []string{"0", "1", "2", "a", "d"}, "twelve pairs")
 }
 
 // ---------------------------------------------------------------------------
@@ -415,8 +418,9 @@ binary_expect_records_refuse_bad_opts :: proc(t: ^testing.T, s: Binary_Spec, src
 	testing.expect_value(t, err2, nil, loc = loc)
 	if err2 == nil {
 		defer tape.destroy_records(r2)
-		answers: [1]tape.Span_Answer
-		testing.expect(t, tape.records_find(r2, {}, out[:], answers[:]) == 0 && r2.err == tape.Error(tape.Bad_Option{"dups"}), loc = loc)
+		docs: [1]tape.Document
+		dem, _ := tape.demand_of({{}}, allocator = context.temp_allocator)
+		testing.expect(t, tape.records_scan(r2, &dem, out[:], docs[:]) == 0 && r2.err == tape.Error(tape.Bad_Option{"dups"}), loc = loc)
 	}
 }
 
@@ -463,10 +467,11 @@ binary_expect_members_key_tolerance :: proc(t: ^testing.T, s: Binary_Spec, src: 
 	}
 	defer tape.destroy_records(r)
 	out: [2]tape.Record
-	answers: [2]tape.Span_Answer
-	testing.expect_value(t, tape.records_find(r, {}, out[:], answers[:]), 2, loc = loc)
+	docs: [2]tape.Document
+	dem, _ := tape.demand_of({{}}, allocator = context.temp_allocator)
+	testing.expect_value(t, tape.records_scan(r, &dem, out[:], docs[:]), 2, loc = loc)
 	testing.expect_value(t, r.err, nil, loc = loc)
-	testing.expect(t, answers[0].tolerated && !answers[1].tolerated, loc = loc)
+	testing.expect(t, (.Tolerated in docs[0].flags) && (.Tolerated not_in docs[1].flags), loc = loc)
 }
 
 binary_expect_long_path_records :: proc(t: ^testing.T, s: Binary_Spec, src: []u8, path: []tape.Step, loc := #caller_location) {

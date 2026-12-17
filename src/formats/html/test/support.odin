@@ -32,14 +32,14 @@ reader :: proc(doc: ^tape.Document) -> tape.Reader {
 }
 
 nth_member :: proc(doc: ^tape.Document, container: tape.Node_Index, name: string, index: int) -> (at: tape.Node_Index, found: bool) {
-	c, p := html.named(reader(doc), container, name)
+	c, p := tape.named(reader(doc), container, name)
 	if p != .Found {
-		return html.NO_NODE, false
+		return tape.NO_NODE, false
 	}
 	for i := 0; ; i += 1 {
-		_, val, np := html.next_child(reader(doc), &c)
+		_, val, np := tape.next_child(reader(doc), &c)
 		if np != .Found {
-			return html.NO_NODE, false
+			return tape.NO_NODE, false
 		}
 		if i == index {
 			return val, true
@@ -105,10 +105,10 @@ shape_node :: proc(b: ^strings.Builder, doc: ^tape.Document, at: tape.Node_Index
 	}
 	fmt.sbprintf(b, "{{%s", strings.to_string(facts))
 	r := reader(doc)
-	c, _, _ := html.children(r, at, context.temp_allocator)
+	c, _, _ := tape.children(r, at, context.temp_allocator)
 	first := true
 	for {
-		kn, vn, p := html.next_child(r, &c, .Group)
+		kn, vn, p := tape.next_child(r, &c, .Group)
 		if p != .Found {
 			break
 		}

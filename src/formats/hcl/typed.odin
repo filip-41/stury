@@ -12,7 +12,6 @@ import "stury:lib/ops/write"
 
 Plan :: typed.Plan
 Unmarshal_Options :: typed.Unmarshal_Options
-Raw :: typed.Raw
 plan_destroy :: typed.plan_destroy
 
 @(private)
@@ -35,23 +34,21 @@ unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec:
 	if opts.pieces != nil {
 		return tape.Bad_Option{"pieces"}
 	}
-	lax := opts.budget.steps != 0
-	switch spec {
-	case .Hcl:
-		return unmarshal_as(src, target, T, .Hcl, true, read, opts, allocator) if lax else unmarshal_as(src, target, T, .Hcl, false, read, opts, allocator)
+	if spec > max(Spec) {
+		return tape.Bad_Option{"spec"}
 	}
-	return tape.Bad_Option{"spec"}
+	return unmarshal_as(src, target, T, true, read, opts, allocator) if opts.budget.steps != 0 else unmarshal_as(src, target, T, false, read, opts, allocator)
 }
 
 @(private = "file")
-unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, $LAX: bool, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
+unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $LAX: bool, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^typed.Text_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		on :: #force_inline proc "contextless" (h: ^typed.Text_Reader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
 			return typed.text_hook(h, s, t, tape.number_strict)
 		}
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, on)
+		return walk_text(src, LAX, opts, h, regs, a, ctx, on)
 	}
-	return typed.read(src, target, T, &FORMATS[S], TAG, opts, read, allocator, typed.Text_Reader, walk)
+	return typed.read(src, target, T, &FORMATS[.Hcl], TAG, opts, read, allocator, typed.Text_Reader, walk)
 }
 
 // Serializes `value` as HCL2 text into a caller-owned buffer from `allocator`.
@@ -64,7 +61,7 @@ marshal :: proc(value: ^$T, spec := Spec.Hcl, opts := Write_Options{}, plan: ^Pl
 @(require_results)
 marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Hcl, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> Write_Error {
 	if sink.procedure == nil {
-		return Bad_Option{"sink"}
+		return tape.Bad_Option{"sink"}
 	}
 	_, err := marshal_run(sink, value, T, spec, opts, plan, allocator)
 	return err
@@ -73,8 +70,15 @@ marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Hcl, opts := Write_
 @(private = "file")
 marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, allocator: runtime.Allocator) -> (text: []u8, err: Write_Error) {
 	write_check(u8(spec), opts, allow_node = false) or_return
-	emit :: proc(w: ^Writer, v: rawptr, T: typeid, plan: ^Plan, a: runtime.Allocator) -> (Write_Error, tape.Error) {
-		return typed.marshal(v, T, TAG, plan, w, token, a)
+	w: write.Tape_Writer
+	write.tape_writer_start(&w, u8(spec), opts, sink, allocator, write_out) or_return
+	take :: proc(tw: ^write.Tape_Writer, kind: write.Token_Kind, text := "") -> Write_Error {
+		return write.token_tape_take(&tw.tokens, kind, text)
 	}
-	return write.marshal_via_writer(Writer, spec, opts, sink, allocator, writer_start, writer_drop, writer_end, emit, value, T, plan)
+	werr, terr := typed.marshal(value, T, TAG, plan, &w, take, allocator)
+	if werr != nil || terr != nil {
+		write.tape_writer_drop(&w)
+		return nil, werr if werr != nil else write.typed_error(terr)
+	}
+	return write.tape_writer_end(&w)
 }

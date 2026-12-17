@@ -19,9 +19,13 @@ bin_keys_read_as_base64 :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := testkit.hex("82 c4 03 010203 01 c4 01 ff 03")
 	testing.expect_value(t, dumped(src), `{"AQID":i:1,"/w==":i:3}`)
-	a, _ := msgpack.find(src, {tape.Name("/w==")})
-	testing.expect_value(t, a.outcome, msgpack.Presence.Found)
-	testing.expect_value(t, src[a.lo], 0x03)
+	dem, derr := tape.demand_of({{tape.Name("/w==")}}, allocator = context.temp_allocator)
+	testing.expect_value(t, derr, nil)
+	sdoc, serr := msgpack.scan(src, &dem, allocator = context.temp_allocator)
+	testing.expect_value(t, serr, nil)
+	a_idx, a_pres, _ := tape.answer({doc = &sdoc}, 0, 0)
+	testing.expect_value(t, a_pres, tape.Presence.Found)
+	testing.expect_value(t, src[sdoc.nodes[a_idx].lo], 0x03)
 
 	dup_bin := testkit.hex("82 c4 03 010203 01 c4 03 010203 02")
 	_, err := msgpack.build(dup_bin, .Msgpack, {dups = .Refuse}, context.temp_allocator)
@@ -35,7 +39,7 @@ keys_of_two_kinds_are_two_keys :: proc(t: ^testing.T) {
 }
 
 @(test)
-find_and_member_agree_on_keys_of_two_kinds :: proc(t: ^testing.T) {
+scan_and_member_agree_on_keys_of_two_kinds :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	specs := msgpack_specs()
@@ -49,7 +53,7 @@ find_and_member_agree_on_keys_of_two_kinds :: proc(t: ^testing.T) {
 		}
 		append(&big, u8(k))
 	}
-	testkit.binary_expect_find_member_two_kind_keys(t, specs[:], {
+	testkit.binary_expect_scan_member_two_kind_keys(t, specs[:], {
 		"82 01 a1 61 a1 31 a1 62",
 		"82 a1 31 a1 62 01 a1 61",
 		"83 01 a1 61 a1 31 a1 62 01 a1 63",

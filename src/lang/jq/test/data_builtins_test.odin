@@ -124,6 +124,26 @@ DATA_BUILTINS := [?][3]string {
 	{`try (1e20 | format_duration) catch "err"`, `null`, `"err"`},
 	{`try decode("json") catch "no-codec"`, `"{}"`, `"no-codec"`},
 	{`builtins | (length == (unique | length)) and (any(.[:1] == "_") | not)`, `null`, `true`},
+	{`builtins | contains(["patch/1", "merge_patch/1"])`, `null`, `true`},
+
+	// 8. RFC 6902 `patch/1` and RFC 7396 `merge_patch/1`
+	{`patch([{"op":"add","path":"/b","value":2}])`, `{"a":1}`, `{"a":1,"b":2}`},
+	{`patch([{"op":"replace","path":"/a","value":9}])`, `{"a":1,"b":2}`, `{"a":9,"b":2}`},
+	{`patch([{"op":"remove","path":"/a"}])`, `{"a":1,"b":2}`, `{"b":2}`},
+	{`patch([{"op":"move","from":"/a","path":"/c"}])`, `{"a":1,"b":2}`, `{"b":2,"c":1}`},
+	{`patch([{"op":"copy","from":"/a","path":"/c"}])`, `{"a":[1,2]}`, `{"a":[1,2],"c":[1,2]}`},
+	{`patch([{"op":"test","path":"/a","value":1},{"op":"replace","path":"/a","value":2}])`, `{"a":1}`, `{"a":2}`},
+	{`patch([{"op":"add","path":"/items/-","value":3},{"op":"add","path":"/items/0","value":0}])`, `{"items":[1,2]}`, `{"items":[0,1,2,3]}`},
+	{`. as $orig | [(try patch([{"op":"replace","path":"/a","value":99},{"op":"test","path":"/b","value":0}]) catch .), $orig]`, `{"a":1,"b":2}`, `["patch test failed",{"a":1,"b":2}]`},
+	{`try patch({"op":"add","path":"/a","value":1}) catch .`, `{}`, `"JSON Patch must be an array"`},
+	{`try patch([{"op":"remove","path":"/missing"}]) catch .`, `{"a":1}`, `"target object member does not exist"`},
+	{`[patch([{"op":"add","path":"/x","value":1}], [{"op":"add","path":"/y","value":2}])]`, `{"a":0}`, `[{"a":0,"x":1},{"a":0,"y":2}]`},
+	{`merge_patch({"a":{"c":3,"b":null},"d":4})`, `{"a":{"b":1,"keep":2},"e":5}`, `{"a":{"keep":2,"c":3},"e":5,"d":4}`},
+	{`merge_patch({"arr":[3,4]})`, `{"arr":[1,2],"k":1}`, `{"arr":[3,4],"k":1}`},
+	{`merge_patch("replaced")`, `{"a":1}`, `"replaced"`},
+	{`merge_patch({"a":1})`, `42`, `{"a":1}`},
+	{`merge_patch([1,2])`, `{"a":1}`, `[1,2]`},
+	{`[merge_patch({"a":1}, {"a":2})]`, `{"a":0}`, `[{"a":1},{"a":2}]`},
 }
 
 @(test)
@@ -177,5 +197,15 @@ data_builtins_deep_nesting_and_static_paths :: proc(t: ^testing.T) {
 			}
 		}
 		testing.expect(t, saw_id, "expected [].id in static_paths for dedup(.id)")
+	}
+
+	// `patch/1` and `merge_patch/1` demand `.Whole` on `.`.
+	for expr in ([2]string{`patch([{"op":"add","path":"/b","value":1}])`, `merge_patch({"b":1})`}) {
+		prog, errs := jq.compile(expr, {}, context.allocator)
+		defer jq.destroy_program(prog)
+		testing.expect_value(t, len(errs), 0)
+		plan := jq.analyze(prog, {}, context.allocator)
+		defer jq.destroy_plan(&plan)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Whole)
 	}
 }

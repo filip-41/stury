@@ -9,12 +9,13 @@ import "stury:formats/cbor"
 import "stury:host"
 import "stury:formats/json"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 import "stury:lib/ops/edit"
 import "stury:lib/schema/check"
 import "stury:lib/schema/model"
 import "stury:lib/schema/schema"
 
-// Root CBOR benchmark probe covering validate, DOM build/read/key, find/scan/query, typed unmarshal/marshal,
+// Root CBOR benchmark probe covering validate, DOM build/read/key, scan/query, typed unmarshal/marshal,
 // document write (including JSON -> CBOR), byte-preserving edit/splice, concatenated CBOR sequence records,
 // streaming schema check, and streaming model load/dump.
 //
@@ -110,7 +111,7 @@ run_validate_group :: proc(fixtures: string, runner: ^tape.Runner) {
 				probe_fail("cbor probe: build logs.cbor for validate_logs_pref failed: %v", berr)
 			}
 			pref_src, _, werr := cbor.write(&doc, .Preferred, {}, context.allocator)
-			cbor.destroy(&doc)
+			tape.destroy(&doc)
 			if werr != nil {
 				probe_fail("cbor probe: write preferred logs.cbor failed: %v", werr)
 			}
@@ -140,7 +141,7 @@ bench_build :: proc(c: ^Build_Case) -> u64 {
 	if err != nil {
 		probe_fail("cbor probe: build failed: %v", err)
 	}
-	defer cbor.destroy(&doc)
+	defer tape.destroy(&doc)
 	return u64(len(doc.nodes)) * 31 + u64(len(doc.facts)) * 17 + doc.root_close + 1
 }
 
@@ -149,7 +150,7 @@ parity_build :: proc(c: ^Build_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer cbor.destroy(&doc)
+	defer tape.destroy(&doc)
 	return fmt.tprintf("nodes=%d facts=%d root_close=%d", len(doc.nodes), len(doc.facts), doc.root_close)
 }
 
@@ -160,8 +161,8 @@ Doc_Read_Case :: struct {
 }
 
 bench_read_logs :: proc(c: ^Doc_Read_Case) -> u64 {
-	rd := cbor.Reader{doc = &c.doc}
-	arr_it, p, err := cbor.children(rd, c.logs_arr, context.allocator)
+	rd := tape.Reader{doc = &c.doc}
+	arr_it, p, err := tape.children(rd, c.logs_arr, context.allocator)
 	if err != nil || p != .Found {
 		probe_fail("cbor probe: read_logs children failed: p=%v err=%v", p, err)
 	}
@@ -172,26 +173,26 @@ bench_read_logs :: proc(c: ^Doc_Read_Case) -> u64 {
 	num_sum: u64
 	text_len: u64
 	for {
-		_, elem, ep := cbor.next_child(rd, &arr_it)
+		_, elem, ep := tape.next_child(rd, &arr_it)
 		if ep != .Found {
 			break
 		}
 		entries += 1
-		obj_it, op, oerr := cbor.children(rd, elem, context.allocator)
+		obj_it, op, oerr := tape.children(rd, elem, context.allocator)
 		if oerr != nil || op != .Found {
 			probe_fail("cbor probe: read_logs obj children failed: p=%v err=%v", op, oerr)
 		}
 		for {
-			k, v, vp := cbor.next_child(rd, &obj_it)
+			k, v, vp := tape.next_child(rd, &obj_it)
 			if vp != .Found {
 				break
 			}
-			if ks, kok := cbor.node_text(&c.doc, k, buf[:]); kok {
+			if ks, kok := tape.node_text(&c.doc, k, buf[:]); kok {
 				text_len += u64(len(ks))
 			}
 			node := c.doc.nodes[v]
 			if node.kind == .Number {
-				if num, nok := cbor.node_number(&c.doc, v); nok {
+				if num, nok := tape.node_number(&c.doc, v); nok {
 					if num.kind == .Int {
 						num_sum += num.bits
 					} else if num.kind == .Float {
@@ -199,7 +200,7 @@ bench_read_logs :: proc(c: ^Doc_Read_Case) -> u64 {
 					}
 				}
 			} else if node.kind == .String {
-				if vs, vok := cbor.node_text(&c.doc, v, buf[:]); vok {
+				if vs, vok := tape.node_text(&c.doc, v, buf[:]); vok {
 					text_len += u64(len(vs))
 				}
 			}
@@ -214,8 +215,8 @@ parity_read_logs :: proc(c: ^Doc_Read_Case) -> string {
 }
 
 bench_key_logs :: proc(c: ^Doc_Read_Case) -> u64 {
-	rd := cbor.Reader{doc = &c.doc}
-	arr_it, p, err := cbor.children(rd, c.logs_arr, context.allocator)
+	rd := tape.Reader{doc = &c.doc}
+	arr_it, p, err := tape.children(rd, c.logs_arr, context.allocator)
 	if err != nil || p != .Found {
 		probe_fail("cbor probe: key_logs children failed: p=%v err=%v", p, err)
 	}
@@ -227,28 +228,28 @@ bench_key_logs :: proc(c: ^Doc_Read_Case) -> u64 {
 	bytes_sum: u64
 	id_len: u64
 	for {
-		_, elem, ep := cbor.next_child(rd, &arr_it)
+		_, elem, ep := tape.next_child(rd, &arr_it)
 		if ep != .Found {
 			break
 		}
 		entries += 1
-		if sn, sp := cbor.member(rd, elem, "status"); sp == .Found {
-			if num, ok := cbor.node_number(&c.doc, sn); ok {
+		if sn, sp := tape.member(rd, elem, "status"); sp == .Found {
+			if num, ok := tape.node_number(&c.doc, sn); ok {
 				status_sum += num.bits
 			}
 		}
-		if bn, bp := cbor.member(rd, elem, "bytes"); bp == .Found {
-			if num, ok := cbor.node_number(&c.doc, bn); ok {
+		if bn, bp := tape.member(rd, elem, "bytes"); bp == .Found {
+			if num, ok := tape.node_number(&c.doc, bn); ok {
 				bytes_sum += num.bits
 			}
 		}
-		if dn, dp := cbor.member(rd, elem, "duration_ms"); dp == .Found {
-			if num, ok := cbor.node_number(&c.doc, dn); ok {
+		if dn, dp := tape.member(rd, elem, "duration_ms"); dp == .Found {
+			if num, ok := tape.node_number(&c.doc, dn); ok {
 				bytes_sum += u64(i64(transmute(f64)num.bits))
 			}
 		}
-		if idn, idp := cbor.member(rd, elem, "id"); idp == .Found {
-			if s, ok := cbor.node_text(&c.doc, idn, buf[:]); ok {
+		if idn, idp := tape.member(rd, elem, "id"); idp == .Found {
+			if s, ok := tape.node_text(&c.doc, idn, buf[:]); ok {
 				id_len += u64(len(s))
 			}
 		}
@@ -289,8 +290,8 @@ run_build_group :: proc(fixtures: string, runner: ^tape.Runner) {
 			if berr != nil {
 				probe_fail("cbor probe: build logs for read/key failed: %v", berr)
 			}
-			defer cbor.destroy(&doc)
-			arr, pres := cbor.member(cbor.Reader{doc = &doc}, cbor.ROOT, "logs")
+			defer tape.destroy(&doc)
+			arr, pres := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "logs")
 			if pres != .Found {
 				probe_fail("cbor probe: logs.cbor missing root.logs")
 			}
@@ -304,31 +305,8 @@ run_build_group :: proc(fixtures: string, runner: ^tape.Runner) {
 }
 
 // ---------------------------------------------------------------------------
-// Group 3: Find, Scan & Query
+// Group 3: Scan & Query
 // ---------------------------------------------------------------------------
-
-Find_Case :: struct {
-	src:      []u8,
-	path:     []tape.Step,
-	read:     tape.Read_Options,
-	expected: tape.Presence,
-}
-
-bench_find :: proc(c: ^Find_Case) -> u64 {
-	ans, err := cbor.find(c.src, c.path, .Cbor, c.read, {}, context.allocator)
-	if err != nil || ans.outcome != c.expected {
-		probe_fail("cbor probe: find failed: err=%v outcome=%v want=%v", err, ans.outcome, c.expected)
-	}
-	return ans.lo * 31 + ans.hi * 17 + u64(ans.kind) + 1
-}
-
-parity_find :: proc(c: ^Find_Case) -> string {
-	ans, err := cbor.find(c.src, c.path, .Cbor, c.read, {}, context.allocator)
-	if err != nil {
-		return fmt.tprintf("err=%v", err)
-	}
-	return fmt.tprintf("outcome=%v kind=%v lo=%d hi=%d", ans.outcome, ans.kind, ans.lo, ans.hi)
-}
 
 Scan_Case :: struct {
 	src:    []u8,
@@ -340,12 +318,12 @@ bench_scan :: proc(c: ^Scan_Case) -> u64 {
 	if err != nil {
 		probe_fail("cbor probe: scan failed: %v", err)
 	}
-	defer cbor.destroy(&doc)
+	defer tape.destroy(&doc)
 	sum: u64
-	rd := cbor.Reader{doc = &doc}
+	rd := tape.Reader{doc = &doc}
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			ni, pres, has := cbor.answer(rd, pi, k)
+			ni, pres, has := tape.answer(rd, pi, k)
 			if !has {
 				break
 			}
@@ -360,12 +338,12 @@ parity_scan :: proc(c: ^Scan_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer cbor.destroy(&doc)
+	defer tape.destroy(&doc)
 	answers := 0
-	rd := cbor.Reader{doc = &doc}
+	rd := tape.Reader{doc = &doc}
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			_, _, has := cbor.answer(rd, pi, k)
+			_, _, has := tape.answer(rd, pi, k)
 			if !has {
 				break
 			}
@@ -381,16 +359,16 @@ Query_Case :: struct {
 }
 
 bench_query :: proc(c: ^Query_Case) -> u64 {
-	qdoc, err := cbor.query(cbor.Reader{doc = &c.doc}, &c.demand, {}, context.allocator)
+	qdoc, err := build.query(tape.Reader{doc = &c.doc}, &c.demand, {}, context.allocator)
 	if err != nil {
 		probe_fail("cbor probe: query failed: %v", err)
 	}
-	defer cbor.destroy(&qdoc)
+	defer tape.destroy(&qdoc)
 	sum: u64
-	rd := cbor.Reader{doc = &qdoc}
+	rd := tape.Reader{doc = &qdoc}
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			ni, pres, has := cbor.answer(rd, pi, k)
+			ni, pres, has := tape.answer(rd, pi, k)
 			if !has {
 				break
 			}
@@ -401,16 +379,16 @@ bench_query :: proc(c: ^Query_Case) -> u64 {
 }
 
 parity_query :: proc(c: ^Query_Case) -> string {
-	qdoc, err := cbor.query(cbor.Reader{doc = &c.doc}, &c.demand, {}, context.allocator)
+	qdoc, err := build.query(tape.Reader{doc = &c.doc}, &c.demand, {}, context.allocator)
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer cbor.destroy(&qdoc)
+	defer tape.destroy(&qdoc)
 	answers := 0
-	rd := cbor.Reader{doc = &qdoc}
+	rd := tape.Reader{doc = &qdoc}
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			_, _, has := cbor.answer(rd, pi, k)
+			_, _, has := tape.answer(rd, pi, k)
 			if !has {
 				break
 			}
@@ -422,40 +400,25 @@ parity_query :: proc(c: ^Query_Case) -> string {
 
 run_find_scan_group :: proc(fixtures: string) {
 	if !bench.selected(
-		"find_twitter_last", "find_logs_last",
 		"scan_logs_id", "scan_logs_five",
 		"query_logs_id", "query_logs_five",
 	) {
 		return
 	}
 
-	if bench.selected("find_twitter_last") {
-		tw := read_fixture(fixtures, "twitter.cbor")
-		defer delete(tw)
-		p := [3]tape.Step{tape.Name("statuses"), tape.Index(-1), tape.Name("id")}
-		c := Find_Case{src = tw, path = p[:], expected = .Found}
-		bench.run_with("find_twitter_last", len(tw), &c, bench_find, parity_find)
-	}
-
-	if bench.selected("find_logs_last", "scan_logs_id", "scan_logs_five", "query_logs_id", "query_logs_five") {
+	if bench.selected("scan_logs_id", "scan_logs_five", "query_logs_id", "query_logs_five") {
 		logs := read_fixture(fixtures, "logs.cbor")
 		defer delete(logs)
-
-		if bench.selected("find_logs_last") {
-			p := [3]tape.Step{tape.Name("logs"), tape.Index(-1), tape.Name("id")}
-			c := Find_Case{src = logs, path = p[:], expected = .Found}
-			bench.run_with("find_logs_last", len(logs), &c, bench_find, parity_find)
-		}
 
 		run_scan_one :: proc(name: string, src: []u8, paths: [][]tape.Step) {
 			if !bench.selected(name) {
 				return
 			}
-			dem, derr := cbor.demand_of(paths, allocator = context.allocator)
+			dem, derr := tape.demand_of(paths, allocator = context.allocator)
 			if derr != nil {
 				probe_fail("cbor probe: demand_of %s failed: %v", name, derr)
 			}
-			defer cbor.destroy(&dem)
+			defer tape.destroy(&dem)
 			c := Scan_Case{src = src, demand = dem}
 			bench.run_with(name, len(src), &c, bench_scan, parity_scan)
 		}
@@ -475,17 +438,17 @@ run_find_scan_group :: proc(fixtures: string) {
 			if berr != nil {
 				probe_fail("cbor probe: build logs for query failed: %v", berr)
 			}
-			defer cbor.destroy(&doc)
+			defer tape.destroy(&doc)
 
 			run_query_one :: proc(name: string, doc: tape.Document, src_len: int, paths: [][]tape.Step) {
 				if !bench.selected(name) {
 					return
 				}
-				dem, derr := cbor.demand_of(paths, allocator = context.allocator)
+				dem, derr := tape.demand_of(paths, allocator = context.allocator)
 				if derr != nil {
 					probe_fail("cbor probe: demand_of %s failed: %v", name, derr)
 				}
-				defer cbor.destroy(&dem)
+				defer tape.destroy(&dem)
 				c := Query_Case{doc = doc, demand = dem}
 				bench.run_with(name, src_len, &c, bench_query, parity_query)
 			}
@@ -901,7 +864,7 @@ run_write_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("cbor probe: build logs.cbor for write failed: %v", berr)
 		}
-		defer cbor.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		for entry in ([?]struct{name: string, spec: cbor.Spec}{
 			{"write_logs_cbor", .Cbor},
@@ -929,7 +892,7 @@ run_write_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("cbor probe: build twitter.cbor for write failed: %v", berr)
 		}
-		defer cbor.destroy(&doc)
+		defer tape.destroy(&doc)
 		wc := Write_Case{doc = &doc, spec = .Preferred}
 		out, _, werr := cbor.write(&doc, .Preferred, {}, context.allocator)
 		if werr != nil {
@@ -947,7 +910,7 @@ run_write_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("cbor probe: build citm.cbor for write failed: %v", berr)
 		}
-		defer cbor.destroy(&doc)
+		defer tape.destroy(&doc)
 		wc := Write_Case{doc = &doc, spec = .Preferred}
 		out, _, werr := cbor.write(&doc, .Preferred, {}, context.allocator)
 		if werr != nil {
@@ -965,7 +928,7 @@ run_write_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("cbor probe: build logs.json for write failed: %v", berr)
 		}
-		defer json.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		for entry in ([?]struct{name: string, spec: cbor.Spec}{
 			{"write_json_logs_cbor", .Cbor},
@@ -1018,7 +981,7 @@ bench_edit_splice :: proc(c: ^Edit_Case) -> u64 {
 	if err != nil || len(doc.nodes) == 0 || len(res.bytes) == 0 {
 		probe_fail("cbor probe: edit splice failed: err=%v nodes=%d bytes=%d", err, len(doc.nodes), len(res.bytes))
 	}
-	defer cbor.destroy(&doc)
+	defer tape.destroy(&doc)
 	defer edit.destroy_commit_result(&res)
 	return u64(len(doc.nodes)) * 31 + bytes_checksum(res.bytes) * 17 + doc.root_close + 1
 }
@@ -1028,7 +991,7 @@ parity_edit_splice :: proc(c: ^Edit_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer cbor.destroy(&doc)
+	defer tape.destroy(&doc)
 	defer edit.destroy_commit_result(&res)
 	return fmt.tprintf("bytes=%d nodes=%d root_close=%d", len(res.bytes), len(doc.nodes), doc.root_close)
 }
@@ -1043,7 +1006,7 @@ run_edit_group :: proc(fixtures: string) {
 	if berr != nil {
 		probe_fail("cbor probe: build logs.cbor for edit failed: %v", berr)
 	}
-	defer cbor.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	ov: cbor.Overlay
 	if ierr := cbor.edit_init(&ov, &doc, context.allocator); ierr != nil {
@@ -1051,11 +1014,11 @@ run_edit_group :: proc(fixtures: string) {
 	}
 	defer cbor.edit_destroy(&ov)
 
-	arr, p := cbor.member(cbor.Reader{doc = &doc}, cbor.ROOT, "logs")
+	arr, p := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "logs")
 	if p != .Found {
 		probe_fail("cbor probe: logs.cbor missing root.logs")
 	}
-	n_elems, lp, lerr := cbor.length(cbor.Reader{doc = &doc}, arr, context.allocator)
+	n_elems, lp, lerr := tape.length(tape.Reader{doc = &doc}, arr, context.allocator)
 	if lerr != nil || lp != .Found || n_elems <= 0 {
 		probe_fail("cbor probe: logs.cbor empty logs array: p=%v err=%v", lp, lerr)
 	}
@@ -1178,11 +1141,11 @@ run_records_group :: proc(fixtures: string) {
 	bench.run_with("records_check_logs", len(src), &c_chk, bench_records_check, parity_records_check)
 
 	if bench.selected("records_build_logs") {
-		dem_all, derr := cbor.demand_of([][]tape.Step{{}}, allocator = context.allocator)
+		dem_all, derr := tape.demand_of([][]tape.Step{{}}, allocator = context.allocator)
 		if derr != nil {
 			probe_fail("cbor probe: demand_of records_build_logs failed: %v", derr)
 		}
-		defer cbor.destroy(&dem_all)
+		defer tape.destroy(&dem_all)
 		c_bld := Records_Scan_Case{src = src, demand = dem_all}
 		bench.run_with("records_build_logs", len(src), &c_bld, bench_records_scan, parity_records_scan)
 	}
@@ -1191,11 +1154,11 @@ run_records_group :: proc(fixtures: string) {
 		p_id := [1]tape.Step{tape.Name("id")}
 		p_status := [1]tape.Step{tape.Name("status")}
 		p_bytes := [1]tape.Step{tape.Name("bytes")}
-		dem_fields, derr := cbor.demand_of([][]tape.Step{p_id[:], p_status[:], p_bytes[:]}, allocator = context.allocator)
+		dem_fields, derr := tape.demand_of([][]tape.Step{p_id[:], p_status[:], p_bytes[:]}, allocator = context.allocator)
 		if derr != nil {
 			probe_fail("cbor probe: demand_of records_scan_logs failed: %v", derr)
 		}
-		defer cbor.destroy(&dem_fields)
+		defer tape.destroy(&dem_fields)
 		c_scn := Records_Scan_Case{src = src, demand = dem_fields}
 		bench.run_with("records_scan_logs", len(src), &c_scn, bench_records_scan, parity_records_scan)
 	}
@@ -1235,7 +1198,7 @@ run_check_stream_one :: proc(name, fixtures, schema_rel, inst_rel: string) {
 	if berr != nil {
 		probe_fail("cbor probe: build schema %s failed: %v", schema_rel, berr)
 	}
-	defer json.destroy(&sdoc)
+	defer tape.destroy(&sdoc)
 
 	comp, serr := schema.compile_document(&sdoc, tape.ROOT, {}, context.allocator)
 	if serr.kind != .None {
@@ -1384,11 +1347,11 @@ run_model_group :: proc(fixtures: string) {
 	defer tape.destroy_records(&r)
 	recs: [RECORD_BATCH]tape.Record
 	docs: [RECORD_BATCH]tape.Document
-	dem, derr := cbor.demand_of([][]tape.Step{{}}, allocator = context.allocator)
+	dem, derr := tape.demand_of([][]tape.Step{{}}, allocator = context.allocator)
 	if derr != nil {
 		probe_fail("cbor probe: model demand_of failed: %v", derr)
 	}
-	defer cbor.destroy(&dem)
+	defer tape.destroy(&dem)
 	for c.total_len < MODEL_FILE_BYTES {
 		n := cbor.records_scan(&r, &dem, recs[:], docs[:], {}, context.allocator)
 		for i in 0 ..< n {

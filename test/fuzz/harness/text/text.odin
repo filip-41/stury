@@ -30,19 +30,11 @@ check_render :: proc(doc: ^tape.Document, flags: u8, alloc: runtime.Allocator) {
 		max_width = int(flags & 0x03) * 20,
 		color     = (flags & 0x80) != 0,
 	}
-	if (flags & 0x01) == 0 {
-		if out, err := render.write_table(doc, ropts, alloc); err == nil {
-			defer delete(out, alloc)
-			if !utf8.valid_string(string(out)) {
-				fc.fuzz_abort("render.write_table emitted invalid UTF-8")
-			}
-		}
-	} else {
-		if out, err := render.write_markdown(doc, ropts, alloc); err == nil {
-			defer delete(out, alloc)
-			if !utf8.valid_string(string(out)) {
-				fc.fuzz_abort("render.write_markdown emitted invalid UTF-8")
-			}
+	mode: render.Mode = .Table if (flags & 0x01) == 0 else .Markdown
+	if out, err := render.write(doc, mode, ropts, alloc); err == nil {
+		defer delete(out, alloc)
+		if !utf8.valid_string(string(out)) {
+			fc.fuzz_abort("render.write emitted invalid UTF-8")
 		}
 	}
 }

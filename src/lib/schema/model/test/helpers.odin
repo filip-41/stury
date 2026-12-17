@@ -1,7 +1,6 @@
 package model_test
 
 import "base:runtime"
-import "core:io"
 import "core:testing"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -13,7 +12,10 @@ import "stury:testkit/mock"
 stream_load :: proc(m: ^model.Model($T), text: string, out: ^T, sink: ^model.Sink = nil, opts := model.Load_Opts{}, allocator := context.allocator) -> model.Error {
 	src := transmute([]u8)text
 	walk_opts := tape.Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
-	return model.load_stream(m, src, &mock.FMT, out, sink, opts, walk_opts, allocator, walk_streaming, walk_refusing, build_fallback)
+	if opts.dups == .Refuse || opts.dups == .Default {
+		return model.load_stream_one(model.model_view(m), src, &mock.FMT, rawptr(out), sink, opts, walk_opts, allocator, model.Refusing_Loader, walk_refusing, build_fallback)
+	}
+	return model.load_stream_one(model.model_view(m), src, &mock.FMT, rawptr(out), sink, opts, walk_opts, allocator, model.Stream_Loader, walk_streaming, build_fallback)
 }
 
 @(private = "file")
@@ -37,9 +39,10 @@ build_fallback :: proc(src: []u8, opts: tape.Options, a: runtime.Allocator) -> (
 	return mock.build_text(string(src), nil, opts, a)
 }
 
-// Loads `text` of the mock format into `out` through a built document, as `model.load` does for any format.
+// Loads `text` of the mock format into `out` through a built document.
 doc_load :: proc(m: ^model.Model($T), text: string, out: ^T, sink: ^model.Sink = nil, opts := model.Load_Opts{}, allocator := context.allocator) -> model.Error {
-	return model.load(m, transmute([]u8)text, &mock.FMT, &mock.READS, out, sink, opts, nil, allocator)
+	walk_opts := tape.Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
+	return model.load_via_build(model.model_view(m), transmute([]u8)text, &mock.FMT, rawptr(out), sink, opts, walk_opts, allocator, build_fallback)
 }
 
 // The two ways a text of the mock format loads: through the streaming walk and through a built document.
@@ -110,23 +113,17 @@ account_registry :: proc(t: ^testing.T, reg: ^model.Registry) {
 	testing.expect_value(t, model.register(reg, model.Field_Rule_Of{Room, "name", "len>=2"}), nil)
 }
 
-// The writers of the mock text, as a format's `write` and `write_to` are passed to `model.dump` and `model.dump_stream`.
-core_write_mock :: proc(doc: ^tape.Document, opts: write.Options, allocator: runtime.Allocator) -> ([]u8, tape.Facts, write.Error) {
-	text := mock.text_of(doc, allocator)
-	if text == "" {
-		return nil, {}, tape.Bad_Option{"document"}
-	}
-	return transmute([]u8)text, {}, nil
-}
-
-core_write_mock_to :: proc(w: io.Writer, doc: ^tape.Document, opts: write.Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
+// Mock `Write_Out_Proc` passed to `model.dump_out` and `model.dump_to_out`.
+core_write_mock_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: write.Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
+	_ = spec
+	_ = opts
 	text := mock.text_of(doc, allocator)
 	defer delete(text, allocator)
 	if text == "" {
 		return {}, tape.Bad_Option{"document"}
 	}
-	_, err := io.write_string(w, text)
-	return {}, nil if err == nil else tape.Bad_Option{"writer"}
+	write.put(out, transmute([]u8)text)
+	return {}, nil
 }
 
 // The document of mock `text` flagged as a tabular text: its scalar cells read as the numbers and booleans they spell.

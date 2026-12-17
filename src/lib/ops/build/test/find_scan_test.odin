@@ -365,133 +365,14 @@ scan_dropped_facts_freed_cleanly :: proc(t: ^testing.T) {
 	testing.expect(t, .Tag not_in doc3.present)
 }
 
-// `read_find` strips trailing `Descend`, refuses non-trailing `Descend` and invalid `dups`, invokes `respell`,
-// honors `stop_early`, and handles `nil_allocator` OOM on deep paths (>64 steps).
-@(test)
-find_basic_and_find_path :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	src := transmute([]u8)string(`{"a":123,"b":456}`)
-
-	// Trailing `Descend` is stripped and still finds `"a"`.
-	p_trail := []tape.Step{tape.Name("a"), tape.Descend{}, tape.Descend{}}
-	ans_t, err_t := build.read_find(src, p_trail, &MOCK_FMT, {}, {}, context.allocator, mock_respell, mock_find_rewalk, mock_walk_find)
-	testing.expect_value(t, err_t, nil)
-	testing.expect(t, ans_t.outcome == .Found && span_text_raw(src, ans_t) == "123")
-
-	// Non-trailing `Descend` is refused with `Bad_Option{"path"}`.
-	p_mid := []tape.Step{tape.Descend{}, tape.Name("a")}
-	_, err_m := build.read_find(src, p_mid, &MOCK_FMT, {}, {}, context.allocator, mock_respell, mock_find_rewalk, mock_walk_find)
-	testing.expect_value(t, err_m, tape.Error(tape.Bad_Option{"path"}))
-
-	// Invalid `dups` refused.
-	_, err_d := build.read_find(src, []tape.Step{tape.Name("a")}, &MOCK_FMT, {}, {dups = .All}, context.allocator, mock_respell, mock_find_rewalk, mock_walk_find)
-	testing.expect_value(t, err_d, tape.Error(tape.Bad_Option{"dups"}))
-
-	// `read_find` invokes `respell` for unspelled numbers and honors `stop_early`.
-	ans, err := build.read_find(src, []tape.Step{tape.Name("a")}, &MOCK_FMT, {stop_early = true}, {dups = .First}, context.allocator, mock_respell, mock_find_rewalk, mock_walk_find)
-	testing.expect_value(t, err, nil)
-	testing.expect_value(t, ans.outcome, tape.Presence.Found)
-	testing.expect_value(t, ans.kind, tape.Kind.Number)
-	testing.expect_value(t, span_text_raw(src, ans), "123")
-	testing.expect_value(t, ans.spelling, mock_respell(src, ans.lo, ans.hi))
-
-	// Deep path (>64 steps, exceeds `Find_Room`) under `mem.nil_allocator()` returns `.Out_Of_Memory` cleanly.
-	deep_path: [70]tape.Step
-	for i in 0 ..< len(deep_path) {
-		deep_path[i] = tape.Index(0)
-	}
-	_, err_oom := build.read_find(src, deep_path[:], &MOCK_FMT, {}, {}, mem.nil_allocator(), mock_respell, mock_find_rewalk, mock_walk_find)
-	testing.expect_value(t, err_oom, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
-}
-
-// Nested from-end `Slice` inside outer replay (`[{"a":[{"b":1},{"b":2},{"b":3}]}]` with
-// `[Slice{-1}, Name("a"), Slice{-2,-1}, Name("b")]` -> `"2"`).
-@(test)
-find_nested_from_end_slice_in_replay_regression :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	path := []tape.Step {
-		tape.Slice{lo = -1, hi = nil},
-		tape.Name("a"),
-		tape.Slice{lo = -2, hi = -1},
-		tape.Name("b"),
-	}
-
-	// Single outer element (outer `Slice{-1}` still replays under `.Rewalk`, setting `h.replaying = true` for inner `Slice{-2,-1}`).
-	src1 := transmute([]u8)string(`[{"a":[{"b":1},{"b":2},{"b":3}]}]`)
-	ans1, err1 := build.read_find(src1, path, &MOCK_FMT, {}, {}, context.allocator, mock_respell, mock_find_rewalk, mock_walk_find)
-	testing.expect_value(t, err1, nil)
-	testing.expect_value(t, ans1.outcome, tape.Presence.Found)
-	testing.expect_value(t, span_text_raw(src1, ans1), "2")
-
-	// Multiple outer elements to verify ring wrap before outer replay.
-	src2 := transmute([]u8)string(`[{"a":[{"b":9}]},{"a":[{"b":1},{"b":2},{"b":3}]}]`)
-	ans2, err2 := build.read_find(src2, path, &MOCK_FMT, {}, {}, context.allocator, mock_respell, mock_find_rewalk, mock_walk_find)
-	testing.expect_value(t, err2, nil)
-	testing.expect_value(t, ans2.outcome, tape.Presence.Found)
-	testing.expect_value(t, span_text_raw(src2, ans2), "2")
-}
-
-// `[All{}, Index(-100)]` across 100 sibling arrays reclaims `ring_top` on every sibling array close
-// so it succeeds under a tight `Budget.memory` without leaking rings.
-@(test)
-find_all_neg_index_ring_leak_regression :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	sb: strings.Builder
-	strings.builder_init(&sb)
-	defer strings.builder_destroy(&sb)
-	strings.write_byte(&sb, '[')
-	for i in 0 ..< 100 {
-		if i > 0 {
-			strings.write_byte(&sb, ',')
-		}
-		strings.write_string(&sb, "[1,2]")
-	}
-	strings.write_byte(&sb, ']')
-	src := transmute([]u8)strings.to_string(sb)
-
-	path := []tape.Step{tape.All{}, tape.Index(-100)}
-	// Tight budget: 1024 bytes. If `ring_top` leaked even 8 entries (192 bytes) per sibling array,
-	// 100 arrays would need ~19 KiB and fail with `Exceeded{.Memory}`. With ring reclamation, it uses `Find_Room` (0 heap bytes).
-	ans, err := build.read_find(src, path, &MOCK_FMT, {}, {budget = {memory = 1024}}, context.allocator, mock_respell, mock_find_rewalk, mock_walk_find)
-	testing.expect_value(t, err, nil)
-	testing.expect_value(t, ans.outcome, tape.Presence.Missing)
-
-	// Same check on non-rewalk walk (`rewalk == nil`).
-	ans_nr, err_nr := build.read_find(src, path, &MOCK_NO_REWALK_FMT, {}, {budget = {memory = 1024}}, context.allocator, mock_respell, nil, mock_walk_find)
-	testing.expect_value(t, err_nr, nil)
-	testing.expect_value(t, ans_nr.outcome, tape.Presence.Missing)
-}
-
 // 1-byte DSV `","` produces 2 empty cells (`len(src) + 1 == 2`); `Index(-2)` and `Slice{-2, -1}`
 // keep 2 ring entries and return cell 0 (`.Found` at `[0, 0)`), not `.Missing`.
 @(test)
-find_and_scan_dsv_1byte_2cell_regression :: proc(t: ^testing.T) {
+scan_dsv_1byte_2cell_regression :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)string(",")
 
 	// Minimal 1-byte DSV walk emitting `[ "", "" ]` with cells at `[0, 0)` and `[1, 1)`.
-	dsv_find_walk :: proc "contextless" (s: []u8, opts: tape.Options, h: ^build.Finder, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		_, _, _, _ = s, opts, allocator, ctx
-		toks := [4]tape.Token {
-			{lo = 0, n = 1, kind = .Array, role = .Value},
-			{lo = 0, n = 0, kind = .String, role = .Value},
-			{lo = 1, n = 0, kind = .String, role = .Value},
-			{lo = 1, n = 0, kind = .End, role = .Value},
-		}
-		for tok in toks {
-			act: hook.Action
-			regs^, act = build.finder_hook(h, regs^, tok)
-			if act == .Stop {
-				return tok.lo, nil, false
-			}
-		}
-		return 1, nil, false
-	}
-	dsv_find_rewalk :: proc "contextless" (h: ^build.Finder, lo: u64) -> hook.Walk_Result {
-		regs: hook.Regs
-		_, _ = build.finder_hook(h, regs, {lo = lo, n = 0, kind = .String, role = .Value})
-		return hook.walk_result(lo, 0)
-	}
 	dsv_scan_walk :: proc "contextless" (s: []u8, opts: tape.Options, h: ^build.Scanner, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		_, _, _, _ = s, opts, allocator, ctx
 		toks := [4]tape.Token {
@@ -514,19 +395,6 @@ find_and_scan_dsv_1byte_2cell_regression :: proc(t: ^testing.T) {
 		return hook.walk_result(lo, 0)
 	}
 
-	// `read_find` with `Index(-2)` and `Slice{-2, -1}` (both `rewalk != nil`, exercising `ring_entries(..., rewalk = true)`).
-	ans_idx, err_idx := build.read_find(src, []tape.Step{tape.Index(-2)}, &MOCK_FMT, {}, {}, context.allocator, nil, dsv_find_rewalk, dsv_find_walk)
-	testing.expect_value(t, err_idx, nil)
-	testing.expect_value(t, ans_idx.outcome, tape.Presence.Found)
-	testing.expect_value(t, ans_idx.lo, u64(0))
-	testing.expect_value(t, ans_idx.hi, u64(0))
-
-	ans_sl, err_sl := build.read_find(src, []tape.Step{tape.Slice{lo = -2, hi = -1}}, &MOCK_FMT, {}, {}, context.allocator, nil, dsv_find_rewalk, dsv_find_walk)
-	testing.expect_value(t, err_sl, nil)
-	testing.expect_value(t, ans_sl.outcome, tape.Presence.Found)
-	testing.expect_value(t, ans_sl.lo, u64(0))
-	testing.expect_value(t, ans_sl.hi, u64(0))
-
 	// `read_scan` with `Index(-2)` and `Slice{-2, -1}`.
 	p_idx := []tape.Step{tape.Index(-2)}
 	p_sl := []tape.Step{tape.Slice{lo = -2, hi = -1}}
@@ -542,22 +410,6 @@ find_and_scan_dsv_1byte_2cell_regression :: proc(t: ^testing.T) {
 	n1, pr1, ok1 := tape.answer(r, 1, 0)
 	testing.expect(t, ok0 && pr0 == .Found && doc.nodes[n0].lo == 0 && doc.nodes[n0].n == 0)
 	testing.expect(t, ok1 && pr1 == .Found && doc.nodes[n1].lo == 0 && doc.nodes[n1].n == 0)
-}
-
-// Huge negative index (`Index(-5_000_000_000)`) on a non-rewalk walk (`rewalk == nil`) allocates
-// lazily in `Find_Room` and returns `.Missing` rather than OOM / `Exceeded{.Memory}`.
-@(test)
-find_huge_negative_index_missing_not_oom :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	src := transmute([]u8)string(`[1,2,3]`)
-	when size_of(int) >= 8 {
-		huge := tape.Index(-5_000_000_000)
-	} else {
-		huge := tape.Index(-500_000_000)
-	}
-	ans, err := build.read_find(src, []tape.Step{huge}, &MOCK_NO_REWALK_FMT, {}, {budget = {memory = 512}}, context.allocator, mock_respell, nil, mock_walk_find)
-	testing.expect_value(t, err, nil)
-	testing.expect_value(t, ans.outcome, tape.Presence.Missing)
 }
 
 // `.All_One` object fast path and `has_dead`/`unordered` `scan_lists` fast path across flat/nested/empty containers,
@@ -745,7 +597,7 @@ counting_same_text_json :: proc "contextless" (src: []u8, t: tape.Token, other: 
 // Transient `h.credit` rejects wrong-length escaped keys without decoding or touching `Token.spelling`, and clears
 // cleanly so a subsequent uncredited escaped key (`h.credit == 0`) still falls back to `Format.same_text`.
 @(test)
-transient_hook_credit_find_and_scan :: proc(t: ^testing.T) {
+transient_hook_credit_scan :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	credit_fmt := MOCK_FMT
 	credit_fmt.decode = mt.decode_json
@@ -755,20 +607,6 @@ transient_hook_credit_find_and_scan :: proc(t: ^testing.T) {
 
 	// Raw escaped keys: `a\nb` (4 raw -> 3 decoded, credit 1) and `ab\ncd` (6 raw -> 5 decoded, credit 0 / uncredited).
 	src := transmute([]u8)string(`{"a\nb":1,"ab\ncd":2}`)
-
-	find_walk :: proc "contextless" (s: []u8, _: tape.Options, h: ^build.Finder, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
-		st := regs^
-		st, _ = build.finder_hook(h, st, {lo = 0, n = 1, kind = .Object, role = .Value})
-		h.credit = 1
-		st, _ = build.finder_hook(h, st, {lo = 2, n = 4, kind = .String, role = .Key, spelling = tape.SPELLING_DECODE | tape.SPELLING_QUOTED})
-		h.credit = 0
-		st, _ = build.finder_hook(h, st, {lo = 8, n = 1, kind = .Number, role = .Value})
-		st, _ = build.finder_hook(h, st, {lo = 11, n = 6, kind = .String, role = .Key, spelling = tape.SPELLING_DECODE | tape.SPELLING_QUOTED})
-		st, _ = build.finder_hook(h, st, {lo = 19, n = 1, kind = .Number, role = .Value})
-		st, _ = build.finder_hook(h, st, {lo = u64(len(s) - 1), n = 1, kind = .End, role = .Value})
-		regs^ = st
-		return u64(len(s)), nil, false
-	}
 
 	scan_walk :: proc "contextless" (s: []u8, _: tape.Options, h: ^build.Scanner, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
 		st := regs^
@@ -783,24 +621,6 @@ transient_hook_credit_find_and_scan :: proc(t: ^testing.T) {
 		regs^ = st
 		return u64(len(s)), nil, false
 	}
-
-	// `find`: matches credited key (`a\nb` -> "1") and uncredited key (`ab\ncd` -> "2").
-	a1, e1 := build.read_find(src, {tape.Name("a\nb")}, &credit_fmt, {}, {}, context.allocator, nil, nil, find_walk)
-	testing.expect_value(t, e1, nil)
-	testing.expect(t, a1.outcome == .Found && string(src[a1.lo:a1.hi]) == "1")
-
-	credit_same_text_calls = 0
-	a2, e2 := build.read_find(src, {tape.Name("ab\ncd")}, &credit_fmt, {}, {}, context.allocator, nil, nil, find_walk)
-	testing.expect_value(t, e2, nil)
-	testing.expect(t, a2.outcome == .Found && string(src[a2.lo:a2.hi]) == "2")
-	// Credited `a\nb` (decoded len 3 != 5) was rejected inline without calling `same_text`; only uncredited `ab\ncd` decoded.
-	testing.expect_value(t, credit_same_text_calls, 1)
-
-	credit_same_text_calls = 0
-	a3, e3 := build.read_find(src, {tape.Name("xy")}, &credit_fmt, {}, {}, context.allocator, nil, nil, find_walk)
-	testing.expect_value(t, e3, nil)
-	testing.expect_value(t, a3.outcome, tape.Presence.Missing)
-	testing.expect_value(t, credit_same_text_calls, 1)
 
 	// `scan`: rejects credited wrong-length key without decoding and stores clean `Token.spelling` (bits 0..4 only).
 	credit_same_text_calls = 0

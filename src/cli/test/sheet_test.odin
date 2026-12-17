@@ -132,7 +132,7 @@ cli_xlsx_ods_convert_query_sheet_selection_and_streaming :: proc(t: ^testing.T) 
 		expect_cli(t, {"check", p})
 	}
 
-	// 5. Multi-sheet workbook round-trip via `fmt --to xlsx` / `--to ods`, `--sheet`, and `--all-sheets`.
+	// 5. Multi-sheet workbook round-trip via `fmt --to xlsx` / `--to ods`, `path#Sheet`, and `--all-sheets`.
 	MULTI_SRC :: `{"Users":[{"id":1,"name":"Ada"}],"Orders":[{"oid":99,"total":42.5}]}`
 	multi_f := write_tmp_str(t, dir, "multi.json", MULTI_SRC); defer delete(multi_f)
 
@@ -141,8 +141,10 @@ cli_xlsx_ods_convert_query_sheet_selection_and_streaming :: proc(t: ^testing.T) 
 		testing.expectf(t, rm.code == 0, "multi fmt --to %s failed: %s", pair.ext, rm.stderr)
 		mf := write_tmp_file(t, dir, pair.fname, transmute([]u8)rm.stdout); defer delete(mf)
 
-		expect_cli(t, {"-c", "--sheet", "Orders", ".", mf}, want_stdout = "{\"oid\":99,\"total\":42.5}\n")
-		expect_cli(t, {"-c", "--sheet", "1", ".total", mf}, want_stdout = "42.5\n")
+		mf_orders := strings.concatenate({mf, "#Orders"}, context.temp_allocator)
+		mf_idx1 := strings.concatenate({mf, "#1"}, context.temp_allocator)
+		expect_cli(t, {"-c", ".", mf_orders}, want_stdout = "{\"oid\":99,\"total\":42.5}\n")
+		expect_cli(t, {"-c", ".total", mf_idx1}, want_stdout = "42.5\n")
 		expect_cli(t, {"-c", "--all-sheets", ".", mf}, want_stdout = MULTI_SRC + "\n")
 
 		// Sheet-to-sheet `fmt --to xlsx` and `fmt --to ods` without `--all-sheets` preserve all sheets and names.
@@ -163,8 +165,9 @@ cli_xlsx_ods_convert_query_sheet_selection_and_streaming :: proc(t: ^testing.T) 
 		}
 	}
 
-	// 6. `--sheet` and `--all-sheets` are mutually exclusive; `--sheet` on JSON is rejected.
-	expect_cli(t, {"--sheet", "S1", "--all-sheets", ".", xlsx_f}, want_code = 2)
+	// 6. `path#Sheet` and `--all-sheets` are mutually exclusive; removed `--sheet` flag exits 2.
+	xlsx_s1 := strings.concatenate({xlsx_f, "#S1"}, context.temp_allocator)
+	expect_cli(t, {"--all-sheets", ".", xlsx_s1}, want_code = 2)
 	expect_cli(t, {"--sheet", "S1", ".", multi_f}, want_code = 2)
 
 	// 8. `stury.toml` rule format match still applies `--all-sheets` `.Single` framing override.
@@ -306,9 +309,11 @@ cli_excel_fidelity_facts_selectors_edit_and_inspect :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(rinsp.stdout, tok), "inspect missing %s in %s", tok, rinsp.stdout)
 	}
 
-	// 2. Query `.@formula` and `.@comment` via `--table` and `--range` on `.xlsm`.
-	expect_cli(t, {"-c", "--table", "SalesTbl", "[.item.@comment, .total.@formula]", xlsm_f}, want_stdout = "[[\"check price\"],\"=C3*10\"]\n[null,\"=C4*10\"]\n")
-	expect_cli(t, {"-c", "--range", "Sales!B2:E4", ".item", xlsm_f}, want_stdout = "\"apple\"\n\"pear\"\n")
+	// 2. Query `.@formula` and `.@comment` via `#table:` and `#Sheet!A1:D10` fragments on `.xlsm`.
+	xlsm_tbl := strings.concatenate({xlsm_f, "#table:SalesTbl"}, context.temp_allocator)
+	xlsm_rng := strings.concatenate({xlsm_f, "#Sales!B2:E4"}, context.temp_allocator)
+	expect_cli(t, {"-c", "[.item.@comment, .total.@formula]", xlsm_tbl}, want_stdout = "[[\"check price\"],\"=C3*10\"]\n[null,\"=C4*10\"]\n")
+	expect_cli(t, {"-c", ".item", xlsm_rng}, want_stdout = "\"apple\"\n\"pear\"\n")
 
 	// 3. `stury fmt -i` on `.xlsm` is refused to protect VBA macros!
 	rfmti := invoke({"fmt", "-i", xlsm_f}); defer run_out_destroy(&rfmti)
@@ -316,32 +321,34 @@ cli_excel_fidelity_facts_selectors_edit_and_inspect :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(rfmti.stderr, "xlsm") || strings.contains(rfmti.stderr, "macro") || strings.contains(rfmti.stderr, "edit"), rfmti.stderr)
 
 	// 4. `stury edit` on a formula cell refuses by default with `--overwrite-formulas` hint, and succeeds with `--overwrite-formulas`.
-	rforb := invoke({"edit", "--table", "SalesTbl", "-s", ".[1].err = 42", xlsm_f}); defer run_out_destroy(&rforb)
+	rforb := invoke({"edit", "-s", ".[1].err = 42", xlsm_tbl}); defer run_out_destroy(&rforb)
 	testing.expect(t, rforb.code != 0 && strings.contains(rforb.stderr, "--overwrite-formulas"), rforb.stderr)
 
-	rover := invoke({"edit", "--table", "SalesTbl", "--overwrite-formulas", "-s", ".[1].err = 42", xlsm_f}); defer run_out_destroy(&rover)
+	rover := invoke({"edit", "--overwrite-formulas", "-s", ".[1].err = 42", xlsm_tbl}); defer run_out_destroy(&rover)
 	testing.expectf(t, rover.code == 0, "edit formula cell with --overwrite-formulas failed: %s", rover.stderr)
 	testing.expect(t, strings.contains(rover.stdout, vba), "vbaProject.bin must survive surgical edit")
 	edited_f := write_tmp_file(t, dir, "edited.xlsm", transmute([]u8)rover.stdout); defer delete(edited_f)
-	expect_cli(t, {"-c", "--table", "SalesTbl", "[.err, .err.@formula]", edited_f}, want_stdout = "[\"#DIV/0!\",null]\n[42,null]\n")
+	edited_tbl := strings.concatenate({edited_f, "#table:SalesTbl"}, context.temp_allocator)
+	expect_cli(t, {"-c", "[.err, .err.@formula]", edited_tbl}, want_stdout = "[\"#DIV/0!\",null]\n[42,null]\n")
 
 	// 5. Editing a shared-formula master refuses even with `--overwrite-formulas`.
-	rmast := invoke({"edit", "--table", "SalesTbl", "--overwrite-formulas", "-s", ".[0].total = 999", xlsm_f}); defer run_out_destroy(&rmast)
+	rmast := invoke({"edit", "--overwrite-formulas", "-s", ".[0].total = 999", xlsm_tbl}); defer run_out_destroy(&rmast)
 	testing.expect(t, rmast.code != 0, "shared-formula master must refuse even with --overwrite-formulas")
 
 	// 6. Row-by-row `stury edit` (without `-s`) edits matching rows cleanly while preserving VBA macros.
-	rrow := invoke({"edit", "--table", "SalesTbl", `if .item == "apple" then .qty = 99 else . end`, xlsm_f}); defer run_out_destroy(&rrow)
+	rrow := invoke({"edit", `if .item == "apple" then .qty = 99 else . end`, xlsm_tbl}); defer run_out_destroy(&rrow)
 	testing.expectf(t, rrow.code == 0 && strings.contains(rrow.stdout, vba), "row-by-row edit failed: %s", rrow.stderr)
 	edited_f2 := write_tmp_file(t, dir, "edited2.xlsm", transmute([]u8)rrow.stdout); defer delete(edited_f2)
-	expect_cli(t, {"-c", "--table", "SalesTbl", ".qty", edited_f2}, want_stdout = "99\n3\n")
+	edited_tbl2 := strings.concatenate({edited_f2, "#table:SalesTbl"}, context.temp_allocator)
+	expect_cli(t, {"-c", ".qty", edited_tbl2}, want_stdout = "99\n3\n")
 
-	// 7. `fmt -i --to xlsx` refuses on `.xlsm`, repeated `--range` overwrites cleanly, `--table --all-sheets` errors,
-	//    `schema infer --table` works, and `edit --all-sheets -s` emitting != 1 workbook refuses.
+	// 7. `fmt -i --to xlsx` refuses on `.xlsm`, `#table:` + `--all-sheets` errors, `--table` without `--schema` errors,
+	//    `schema infer path#table:NAME` works, and `edit --all-sheets -s` emitting != 1 workbook refuses.
 	rfmti_to := invoke({"fmt", "-i", "--to", "xlsx", xlsm_f}); defer run_out_destroy(&rfmti_to)
 	testing.expect(t, rfmti_to.code != 0, "fmt -i --to xlsx on .xlsm must still refuse")
-	expect_cli(t, {"-c", "--range", "Sales!B2:E3", "--range", "Sales!B2:E4", ".item", xlsm_f}, want_stdout = "\"apple\"\n\"pear\"\n")
-	expect_cli(t, {"--table", "SalesTbl", "--all-sheets", ".", xlsm_f}, want_code = 2, stderr_contains = "--table and --all-sheets")
-	expect_cli(t, {"schema", "infer", "--table", "SalesTbl", xlsm_f}, stdout_contains = `"item"`)
+	expect_cli(t, {"--table", "SalesTbl", ".", xlsm_f}, want_code = 2)
+	expect_cli(t, {"--all-sheets", ".", xlsm_tbl}, want_code = 2, stderr_contains = "--all-sheets")
+	expect_cli(t, {"schema", "infer", xlsm_tbl}, stdout_contains = `"item"`)
 	rmulti := invoke({"edit", "--all-sheets", "-s", "[.[0], .[0]]", xlsm_f}); defer run_out_destroy(&rmulti)
 	testing.expect(t, rmulti.code != 0, "edit --all-sheets -s emitting 2 workbooks must refuse")
 }
@@ -392,35 +399,36 @@ cli_sheet_wave2_selectors_ranges_fragments_diff_and_guards :: proc(t: ^testing.T
 	defer delete(ods_bytes)
 	ods_f := write_tmp_file(t, dir, "book.ods", ods_bytes); defer delete(ods_f)
 
-	// 1. Open-ended A1 ranges (`A:B`, `2:3`, `B1:C`) and `--defined-name` on XLSX & ODS.
+	// 1. Open-ended A1 ranges (`#A:B`, `#2:3`, `#B1:C`) and `#name:NAME` on XLSX & ODS.
 	Sel_Case :: struct { args: []string, want: string }
 	for c in ([?]Sel_Case{
-		{{"-c", "--range", "A:B", ".", xlsx_f}, "{\"id\":10,\"uid\":1}\n{\"id\":11,\"uid\":2}\n"},
-		{{"-c", "--no-header", "--range", "2:3", ".", xlsx_f}, "[10,1,50]\n[11,2,75]\n"},
-		{{"-c", "--range", "B1:C", ".", xlsx_f}, "{\"uid\":1,\"amt\":50}\n{\"uid\":2,\"amt\":75}\n"},
-		{{"-c", "--defined-name", "OrderRange", ".amt", xlsx_f}, "50\n75\n"},
-		{{"-c", "--defined-name", "OpenCols", ".", xlsx_f}, "{\"id\":10,\"uid\":1}\n{\"id\":11,\"uid\":2}\n"},
-		{{"-c", "--range", "Orders!A:B", ".", ods_f}, "{\"id\":10,\"amt\":50}\n{\"id\":11,\"amt\":75}\n"},
-		{{"-c", "--defined-name", "OrderAmt", ".amt", ods_f}, "50\n75\n"},
+		{{"-c", ".", strings.concatenate({xlsx_f, "#A:B"}, context.temp_allocator)}, "{\"id\":10,\"uid\":1}\n{\"id\":11,\"uid\":2}\n"},
+		{{"-c", "--no-header", ".", strings.concatenate({xlsx_f, "#2:3"}, context.temp_allocator)}, "[10,1,50]\n[11,2,75]\n"},
+		{{"-c", ".", strings.concatenate({xlsx_f, "#B1:C"}, context.temp_allocator)}, "{\"uid\":1,\"amt\":50}\n{\"uid\":2,\"amt\":75}\n"},
+		{{"-c", ".amt", strings.concatenate({xlsx_f, "#name:OrderRange"}, context.temp_allocator)}, "50\n75\n"},
+		{{"-c", ".", strings.concatenate({xlsx_f, "#name:OpenCols"}, context.temp_allocator)}, "{\"id\":10,\"uid\":1}\n{\"id\":11,\"uid\":2}\n"},
+		{{"-c", ".", strings.concatenate({ods_f, "#Orders!A:B"}, context.temp_allocator)}, "{\"id\":10,\"amt\":50}\n{\"id\":11,\"amt\":75}\n"},
+		{{"-c", ".amt", strings.concatenate({ods_f, "#name:OrderAmt"}, context.temp_allocator)}, "50\n75\n"},
 	}) {
 		expect_cli(t, c.args, want_stdout = c.want)
 	}
 
-	// 2. `--out-sheet NAME` and `--sheet 0 --to xlsx` (must not name sheet "0").
+	// 2. `--out-sheet NAME` and `path#0 --to xlsx` (must not name sheet "0").
 	{
 		ros := invoke({"--out-sheet", "Summary", "--to", "xlsx", ".", xlsx_f}); defer run_out_destroy(&ros)
 		testing.expectf(t, ros.code == 0, "--out-sheet failed: %s", ros.stderr)
 		sum_f := write_tmp_file(t, dir, "sum.xlsx", transmute([]u8)ros.stdout); defer delete(sum_f)
 		expect_cli(t, {"-c", "inspect", sum_f}, stdout_contains = `"Summary"`)
 
-		r0 := invoke({"--sheet", "0", "--to", "xlsx", ".", xlsx_f}); defer run_out_destroy(&r0)
-		testing.expectf(t, r0.code == 0, "--sheet 0 --to xlsx failed: %s", r0.stderr)
+		xlsx_s0 := strings.concatenate({xlsx_f, "#0"}, context.temp_allocator)
+		r0 := invoke({"--to", "xlsx", ".", xlsx_s0}); defer run_out_destroy(&r0)
+		testing.expectf(t, r0.code == 0, "path#0 --to xlsx failed: %s", r0.stderr)
 		s0_f := write_tmp_file(t, dir, "s0.xlsx", transmute([]u8)r0.stdout); defer delete(s0_f)
 		ri0 := invoke({"-c", "inspect", s0_f}); defer run_out_destroy(&ri0)
 		testing.expectf(t, ri0.code == 0 && strings.contains(ri0.stdout, `"Sheet1"`) && !strings.contains(ri0.stdout, `"name":"0"`), "expected Sheet1 not \"0\", got: %s", ri0.stdout)
 	}
 
-	// 3. Per-source `path#Sheet` addressing: single-file, `--with`, SQL JOIN, and no global `--sheet` leak.
+	// 3. Per-source `path#Sheet` addressing: single-file, `--with`, and SQL JOIN.
 	{
 		users_frag := strings.concatenate({xlsx_f, "#Users"}, context.temp_allocator)
 		tbl_frag := strings.concatenate({xlsx_f, "#table:OrdersTbl"}, context.temp_allocator)
@@ -430,7 +438,7 @@ cli_sheet_wave2_selectors_ranges_fragments_diff_and_guards :: proc(t: ^testing.T
 
 		expect_cli(t, {"-c", ".name", users_frag}, want_stdout = "\"Alice\"\n\"Bob\"\n")
 		expect_cli(t, {"-c", ".amt", tbl_frag}, want_stdout = "50\n75\n")
-		expect_cli(t, {"-c", "--sheet", "Orders", "--with", with_arg, `{id: .id, user: ($u[] | select(.uid == .uid) | .name)} | .id`, xlsx_f})
+		expect_cli(t, {"-c", "--with", with_arg, `{id: .id, user: ($u[] | select(.uid == .uid) | .name)} | .id`, orders_frag})
 		expect_cli(t, {"-c", "--sql", sql_q}, want_stdout = "{\"id\":10,\"name\":\"Alice\",\"amt\":50}\n{\"id\":11,\"name\":\"Bob\",\"amt\":75}\n")
 	}
 
@@ -453,12 +461,13 @@ cli_sheet_wave2_selectors_ranges_fragments_diff_and_guards :: proc(t: ^testing.T
 		expect_cli(t, {"diff", fa, fb}, want_code = 1)
 	}
 
-	// 5. `--table` on extensionless `.xlsx` works for `fmt`, `check`, and `schema infer`.
+	// 5. `#table:OrdersTbl` on extensionless `.xlsx` with `--from xlsx` works for `fmt`, `check`, and `schema infer`.
 	{
 		noext := write_tmp_file(t, dir, "book_noext", xlsx_bytes); defer delete(noext)
-		expect_cli(t, {"fmt", "--table", "OrdersTbl", "--to", "json", noext}, stdout_contains = `"amt": 50`)
-		expect_cli(t, {"check", "--table", "OrdersTbl", noext})
-		expect_cli(t, {"schema", "infer", "--table", "OrdersTbl", noext}, stdout_contains = `"amt"`)
+		noext_tbl := strings.concatenate({noext, "#table:OrdersTbl"}, context.temp_allocator)
+		expect_cli(t, {"fmt", "--from", "xlsx", "--to", "json", noext_tbl}, stdout_contains = `"amt": 50`)
+		expect_cli(t, {"check", "--from", "xlsx", noext_tbl})
+		expect_cli(t, {"schema", "infer", "--from", "xlsx", noext_tbl}, stdout_contains = `"amt"`)
 	}
 
 	// 6. `fmt -i` on workbook with Excel tables refuses without modifying file!
@@ -540,7 +549,7 @@ cli_sheet_wave3a_where_links_fill_merged_xlsx_polish_config_and_serve :: proc(t:
 	{
 		cfg_f := write_tmp_str(t, dir, "stury.toml", "version = 1\n[[rules]]\nfiles = [\"*.xlsx\"]\nsheet = \"Orders\"\nfill_merged = true\n"); defer delete(cfg_f)
 		expect_cli(t, {"-c", "--config", cfg_f, ".region", xlsx_f}, want_stdout = "\"EU\"\n\"EU\"\n")
-		expect_cli(t, {"config", "--config", cfg_f, "--json"}, stdout_contains = `"fill_merged": true`)
+		expect_cli(t, {"config", "--config", cfg_f, "--to", "json"}, stdout_contains = `"fill_merged": true`)
 	}
 
 	// 6. `stury serve --stdio` with sheet options (`sheet`, `fill_merged`).
@@ -577,8 +586,9 @@ cli_wave3b_surgical_sheet_edits :: proc(t: ^testing.T) {
 	expect_cli(t, {"edit", "-i", "-s", `del(.[0])`, xlsx2})
 	expect_cli(t, {"-c", "-s", `[.[] | .id]`, xlsx2}, want_stdout = "[2,3]\n")
 
-	expect_cli(t, {"edit", "-i", "-s", "--sheet", "Users", `del(.[0]) | .[0].role = "lead"`, ods_path})
-	expect_cli(t, {"-c", "-s", "--sheet", "Users", `[.[] | {name, role}]`, ods_path}, want_stdout = "[{\"name\":\"Bob\",\"role\":\"lead\"},{\"name\":\"Cy\",\"role\":null}]\n")
+	ods_users := strings.concatenate({ods_path, "#Users"}, context.temp_allocator)
+	expect_cli(t, {"edit", "-i", "-s", `del(.[0]) | .[0].role = "lead"`, ods_users})
+	expect_cli(t, {"-c", "-s", `[.[] | {name, role}]`, ods_users}, want_stdout = "[{\"name\":\"Bob\",\"role\":\"lead\"},{\"name\":\"Cy\",\"role\":null}]\n")
 
 	// 3. Add and delete worksheets in `--all-sheets` on both XLSX and ODS.
 	for pair in ([2]struct{path, total: string}{{xlsx_path, "3"}, {ods_path, "2"}}) {
@@ -701,7 +711,8 @@ cli_sheet_tables_defined_names_autofilter_drop_warnings :: proc(t: ^testing.T) {
 	testing.expectf(t, re.code == 0 && re.stderr == "", "surgical edit must succeed silently: %s", re.stderr)
 	rinsp := invoke({"inspect", edited_f}); defer run_out_destroy(&rinsp)
 	testing.expectf(t, rinsp.code == 0 && strings.contains(rinsp.stdout, `"SalesTbl"`) && strings.contains(rinsp.stdout, `"SalesArea"`) && strings.contains(rinsp.stdout, `"has_auto_filter": true`), "surgical edit must preserve extras: %s", rinsp.stdout)
-	expect_cli(t, {"-c", "--table", "SalesTbl", ".qty", edited_f}, want_stdout = "99\n7\n")
+	edited_tbl := strings.concatenate({edited_f, "#table:SalesTbl"}, context.temp_allocator)
+	expect_cli(t, {"-c", ".qty", edited_tbl}, want_stdout = "99\n7\n")
 
 	ods_bytes := make_test_ods(
 		`<table:table table:name="Main"><table:table-row><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row></table:table>` +

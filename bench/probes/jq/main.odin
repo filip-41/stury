@@ -191,22 +191,30 @@ Join_Case :: struct {
 	h:        ^query.Heap,
 	logs:     query.Value,
 	services: query.Value,
-	key_prog: ^jq.Program,
+	prog:     ^jq.Program,
 }
 
 @(private = "file")
 bench_hash_join :: proc(c: ^Join_Case) -> u64 {
-	idx, is := jq.join_index_build(c.h, c.services, c.key_prog)
-	if is != .Ok {
-		probe_fail("jq probe: join_index_build failed")
+	Count :: struct {
+		h: ^query.Heap,
+		n: u64,
 	}
-	defer query.hash_index_destroy(&idx)
-	joined, js := jq.join_hash_eval(c.h, c.logs, &idx, c.key_prog, .Inner, .Pair)
-	if js != .Ok {
-		probe_fail("jq probe: join_hash_eval failed")
+	on_val :: proc(data: rawptr, v: query.Value, h: ^query.Heap) -> bool {
+		st := (^Count)(data)
+		st.n += u64(query.length_of(h, v))
+		query.release(h, v)
+		return true
 	}
-	defer query.release(c.h, joined)
-	return u64(query.length_of(c.h, joined))
+	globals := [1]query.Value{c.services}
+	run: jq.Run
+	jq.run_init(&run, c.prog, c.h, globals[:])
+	defer jq.run_destroy(&run)
+	st := Count{h = c.h}
+	if jq.run_value(&run, query.retain(c.logs), on_val, &st) != .Done {
+		probe_fail("jq probe: hash_join failed")
+	}
+	return st.n
 }
 
 @(private = "file")
@@ -311,16 +319,32 @@ main :: proc() {
 				probe_fail("jq probe: .logs member failed")
 			}
 			defer query.release(&h, logs_arr)
-			key_prog := must_compile(`.service`)
-			defer jq.destroy_program(key_prog)
 			svc_prog := must_compile(`unique_by(.service)`)
 			defer jq.destroy_program(svc_prog)
-			services, found, fs := jq.eval_first(svc_prog, &h, logs_arr)
-			if fs != .Ok || !found {
+			Svc_Out :: struct {
+				val:   query.Value,
+				found: bool,
+			}
+			on_svc :: proc(data: rawptr, v: query.Value, _: ^query.Heap) -> bool {
+				o := (^Svc_Out)(data)
+				o.val, o.found = v, true
+				return false
+			}
+			svc_run: jq.Run
+			jq.run_init(&svc_run, svc_prog, &h, nil)
+			svc_out: Svc_Out
+			if jq.run_value(&svc_run, query.retain(logs_arr), on_svc, &svc_out) == .Failed || !svc_out.found {
+				jq.run_destroy(&svc_run)
 				probe_fail("jq probe: services extraction failed")
 			}
-			defer query.release(&h, services)
-			jc := Join_Case{h = &h, logs = logs_arr, services = services, key_prog = key_prog}
+			jq.run_destroy(&svc_run)
+			defer query.release(&h, svc_out.val)
+			join_prog, jerrs := jq.compile(`hash_join($services; .service; .service)`, {variables = {"services"}})
+			if len(jerrs) != 0 {
+				probe_fail("jq probe: hash_join compile failed")
+			}
+			defer jq.destroy_program(join_prog)
+			jc := Join_Case{h = &h, logs = logs_arr, services = svc_out.val, prog = join_prog}
 			bench.run_with("hash_join_logs", bytes, &jc, bench_hash_join, parity_hash_join)
 		}
 	}

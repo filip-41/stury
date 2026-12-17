@@ -940,7 +940,7 @@ xinclude_build_opts :: proc "contextless" (st: ^Xi_State) -> tape.Options {
 }
 
 @(private = "file")
-xinclude_build_error :: proc "contextless" (berr: Error, limit_msg, syntax_msg: string) -> Xinclude_Error {
+xinclude_build_error :: proc "contextless" (berr: tape.Error, limit_msg, syntax_msg: string) -> Xinclude_Error {
 	#partial switch _ in berr {
 	case tape.Exceeded:
 		return {kind = .Limit_Exceeded, message = limit_msg}
@@ -973,7 +973,7 @@ extract_xpointer :: proc(
 	if berr != nil {
 		return xinclude_build_error(berr, "included XML for xpointer exceeded budget limit", "failed to parse included XML for xpointer")
 	}
-	defer destroy(&doc)
+	defer tape.destroy(&doc)
 
 	selected: [dynamic]tape.Node_Index
 	selected.allocator = st.alloc
@@ -1306,7 +1306,7 @@ handle_xi_include :: proc(
 		if berr != nil {
 			return xinclude_build_error(berr, "included XML exceeded budget limit", "failed to parse included XML")
 		}
-		defer destroy(&doc)
+		defer tape.destroy(&doc)
 		frag, _, werr := write_materialized(&doc, st.alloc)
 		if werr != nil {
 			return xinclude_write_error(werr, "failed to serialize included XML")

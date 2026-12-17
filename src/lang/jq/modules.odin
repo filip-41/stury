@@ -13,7 +13,7 @@ import "stury:lib/query"
 Loader :: struct {
 	data:       rawptr,
 	read:       proc(data: rawptr, path: string, allocator: runtime.Allocator) -> (text: string, ok: bool),
-	parse_json: Json_Parser,
+	parse_json: proc(data: rawptr, src: []u8, budget: tape.Budget, allocator: runtime.Allocator) -> (doc: tape.Document, err: tape.Error),
 }
 
 Modules :: struct {

@@ -47,7 +47,7 @@ jp_embed_output_prefix :: proc(handle: rawptr, allocator: runtime.Allocator) -> 
 }
 
 @(private = "file")
-jp_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Embed_Emit_Proc, emit_data: rawptr) -> query.Run_End {
+jp_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_data: rawptr) -> query.Run_End {
 	prog := (^Program)(req.handle)
 	if prog == nil || req.h == nil {
 		return .Failed

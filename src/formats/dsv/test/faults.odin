@@ -92,8 +92,6 @@ expect_reads :: proc(t: ^testing.T, c: Case, src: []u8, shift: int, tsv: bool, o
 	doc, berr := dsv.build(src, spec, opts)
 	tape.destroy(&doc)
 	ok &&= testing.expectf(t, fault_is(berr, c, shift), "build %q shifted %d: %v, want %v %q at %d", c.text, shift, berr, c.kind, c.rule, c.offset, loc = loc)
-	_, ferr := dsv.find(src, []tape.Step{tape.Index(-1)}, spec, {}, opts)
-	ok &&= testing.expectf(t, fault_is(ferr, c, shift), "find %q shifted %d: %v, want %v %q at %d", c.text, shift, ferr, c.kind, c.rule, c.offset, loc = loc)
 	return ok
 }
 
@@ -189,7 +187,7 @@ escapes_at_every_block_byte :: proc(t: ^testing.T) {
 		}
 	}
 	comment := "h\n#a\\xb\n1\n"
-	err := dsv.validate(transmute([]u8)comment, .Tsv, {format = dsv.Dsv_Options{comment = '#'}})
+	err := dsv.validate(transmute([]u8)comment, .Tsv, {format = tape.Dsv_Options{comment = '#'}})
 	testing.expectf(t, err == nil, "backslash in a comment line: %v", err)
 }
 
@@ -230,7 +228,7 @@ a_header_with_an_unclosed_quote_runs_to_the_text_end :: proc(t: ^testing.T) {
 	fault, faulted := err.(tape.Fault)
 	testing.expectf(t, faulted && fault.kind == .Bad_Char && fault.at == 13, "validate: %v", err)
 	doc, berr := dsv.build(src, .Csv, opts)
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 	bfault, bfaulted := berr.(tape.Fault)
 	testing.expectf(t, bfaulted && bfault.kind == .Bad_Char && bfault.at == 13, "build: %v", berr)
 }

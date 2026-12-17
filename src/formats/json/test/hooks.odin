@@ -77,7 +77,7 @@ json_walk_cancels_through_a_flag :: proc(t: ^testing.T) {
 	testkit.hook_cancel(t, walk_of(.Json), strings.concatenate({"[", text, "1]"}, context.temp_allocator), 300)
 }
 
-// `Budget.steps` counts the containers a build, scan or find opens, those it passes included, and refuses one past it.
+// `Budget.steps` counts the containers a build or scan opens, those it passes included, and refuses one past it.
 @(test)
 reads_keep_the_steps_budget :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -110,8 +110,6 @@ deep_reads_allocate_in_the_callers_context :: proc(t: ^testing.T) {
 	testing.expect(t, err == nil)
 	tape.destroy(&doc)
 	path := []tape.Step{tape.Name("x")}
-	_, ferr := json.find(src, path, .Json, {}, {}, checking)
-	testing.expect(t, ferr == nil)
 	paths := [][]tape.Step{path}
 	demand, _ := tape.demand_of(paths)
 	part, serr := json.scan(src, &demand, .Json, {}, {}, checking)

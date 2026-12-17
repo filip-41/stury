@@ -183,7 +183,7 @@ xc_compile_complex_body :: proc(
 ) {
 	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return }
 	if ct.derivation == .Simple_Extension || ct.derivation == .Simple_Restriction {
-		xc_compile_simple_content(c, ct, owner_name, nillable, doc_text, target_slot, depth + 1)
+		xc_compile_simple_content(c, ct, nillable, doc_text, target_slot, depth + 1)
 		return
 	}
 	flat := Flattened_Complex{
@@ -192,7 +192,7 @@ xc_compile_complex_body :: proc(
 	}
 	xc_flatten_complex(c, ct, &flat, depth + 1)
 	if db_failed(&c.b) { return }
-	extra_members := xc_compile_attrs(c, owner_name, flat.attrs.list[:], depth + 1)
+	extra_members := xc_compile_attrs(c, flat.attrs.list[:], depth + 1)
 	if db_failed(&c.b) { return }
 
 	root_cp: Compiled_Particle
@@ -213,13 +213,9 @@ xc_compile_complex_body :: proc(
 	}
 	title := ct.name if ct.name != "" else owner_name
 	desc_txt := doc_text if doc_text != "" else ct.doc_text
-	has_wc := flat.any_attr && c.attr_mode != .Xml_Facts
-	obj_attrs := extra_members if c.attr_mode != .Xml_Facts else nil
-	_ = build_content_object(&c.b, &root_cp if has_root_cp else nil, flat.mixed, nillable, obj_attrs, has_wc, title, desc_txt, target_slot, c.attr_mode)
+	_ = build_content_object(&c.b, &root_cp if has_root_cp else nil, flat.mixed, nillable, title, desc_txt, target_slot)
 	if !db_failed(&c.b) {
-		if c.attr_mode == .Xml_Facts {
-			c.b.d.nodes[target_slot].attributes = db_attr_object_ref(&c.b, extra_members, flat.any_attr, flat.any_attr_wc)
-		}
+		c.b.d.nodes[target_slot].attributes = db_attr_object_ref(&c.b, extra_members, flat.any_attr, flat.any_attr_wc)
 		c.b.d.nodes[target_slot].xsd_nillable = nillable
 	}
 }
@@ -260,7 +256,6 @@ xc_apply_simple_derivation :: proc(
 xc_compile_simple_content :: proc(
 	c: ^Xsd_Compiler,
 	ct: ^Xsd_Complex_Type,
-	owner_name: string,
 	nillable: bool,
 	doc_text: string,
 	target_slot: rules.Node_Index,
@@ -275,33 +270,21 @@ xc_compile_simple_content :: proc(
 	any_attr_wc := base_any_wc
 	merged_attrs := xc_apply_simple_derivation(c, ct, &sr, base_attrs, &any_attr, &any_attr_wc, depth)
 	if db_failed(&c.b) { return }
-	extra_members := xc_compile_attrs(c, owner_name, merged_attrs, depth + 1)
+	extra_members := xc_compile_attrs(c, merged_attrs, depth + 1)
 	if db_failed(&c.b) { return }
 
-	if c.attr_mode == .Xml_Facts || len(extra_members) == 0 {
-		if c.attr_mode == .Xml_Facts {
-			sr.node.attributes = db_attr_object_ref(&c.b, extra_members, any_attr, any_attr_wc)
-		}
-		if doc_text != "" && sr.node.description == "" { sr.node.description = db_keep(&c.b, doc_text) }
-		if db_failed(&c.b) { return }
-		if nillable && node_needs_nullable_wrapper(&sr.node) {
-			wrap_nullable_arm(c, target_slot, sr.node)
-			c.b.d.nodes[target_slot].xsd_nillable = true
-			stored_base = true
-			return
-		}
-		if nillable { sr.node.kinds += {.Null}; sr.node.xsd_nillable = true }
-		c.b.d.nodes[target_slot] = sr.node
+	sr.node.attributes = db_attr_object_ref(&c.b, extra_members, any_attr, any_attr_wc)
+	if doc_text != "" && sr.node.description == "" { sr.node.description = db_keep(&c.b, doc_text) }
+	if db_failed(&c.b) { return }
+	if nillable && node_needs_nullable_wrapper(&sr.node) {
+		wrap_nullable_arm(c, target_slot, sr.node)
+		c.b.d.nodes[target_slot].xsd_nillable = true
 		stored_base = true
 		return
 	}
-	text_idx := db_add_node(&c.b, sr.node)
+	if nillable { sr.node.kinds += {.Null}; sr.node.xsd_nillable = true }
+	c.b.d.nodes[target_slot] = sr.node
 	stored_base = true
-	if db_failed(&c.b) { return }
-	title := ct.name if ct.name != "" else owner_name
-	desc_txt := doc_text if doc_text != "" else ct.doc_text
-	db_wrap_text_with_attrs(&c.b, text_idx, !sr.empty_capable, extra_members, any_attr, nillable, title, desc_txt, target_slot)
-	if !db_failed(&c.b) { c.b.d.nodes[target_slot].xsd_nillable = nillable }
 }
 
 @(private = "file")
@@ -361,17 +344,6 @@ xc_resolve_simple_content_base :: proc(
 }
 
 @(private = "file")
-xc_push_attr_meta :: proc(c: ^Xsd_Compiler, owner, type_label: string, a: Xsd_Attr) {
-	if c.collect_meta {
-		_ = db_push(&c.b, &c.meta_attrs, Attr_Meta{
-			element = owner, name = a.name, type_name = type_label, use = a.use,
-			default_val = a.default_val, fixed_val = a.fixed_val,
-			has_default = a.has_default, has_fixed = a.has_fixed,
-		})
-	}
-}
-
-@(private = "file")
 xc_cached_attr_builtin :: proc(c: ^Xsd_Compiler, bt: Builtin_Type) -> rules.Node_Index {
 	if cached := c.attr_builtin_nodes[bt]; cached != rules.NONE { return cached }
 	n := build_builtin_node(bt, c.assert_format)
@@ -413,13 +385,11 @@ xc_compile_global_attr_node :: proc(c: ^Xsd_Compiler, a: Xsd_Attr, depth: int) -
 }
 
 @(private = "file")
-xc_compile_attrs :: proc(c: ^Xsd_Compiler, owner: string, attrs: []Xsd_Attr, depth: int) -> []rules.Member {
+xc_compile_attrs :: proc(c: ^Xsd_Compiler, attrs: []Xsd_Attr, depth: int) -> []rules.Member {
 	if len(attrs) == 0 { return nil }
 	out := make([dynamic]rules.Member, 0, len(attrs), c.b.scratch)
 
 	for a in attrs {
-		type_label := "simpleType" if a.inline_type != nil else (a.type_ref.local if a.type_ref.local != "" else "string")
-
 		// Fast path: cache unmodified attribute built-ins & global simpleTypes across elements.
 		if !a.has_fixed && !a.has_default && a.doc_text == "" && a.use != .Prohibited && a.inline_type == nil {
 			nid := rules.NONE
@@ -435,8 +405,7 @@ xc_compile_attrs :: proc(c: ^Xsd_Compiler, owner: string, attrs: []Xsd_Attr, dep
 				nid = xc_compile_global_simple(c, st_idx, depth + 1, .Attr)
 			}
 			if db_failed(&c.b) { return nil }
-			xc_push_attr_meta(c, owner, type_label, a)
-			prop_name := db_attr_prop_name(&c.b, c.attr_mode, a.name)
+			prop_name := db_keep(&c.b, a.name)
 			if db_failed(&c.b) || !db_push(&c.b, &out, rules.Member{name = prop_name, node = nid, required = a.use == .Required}) { return nil }
 			continue
 		}
@@ -451,7 +420,6 @@ xc_compile_attrs :: proc(c: ^Xsd_Compiler, owner: string, attrs: []Xsd_Attr, dep
 		}
 		if db_failed(&c.b) { rules.node_destroy_slices(&sr.node, c.b.allocator); return nil }
 		sr.node.kinds -= {.Null}
-		xc_push_attr_meta(c, owner, type_label, a)
 
 		if !xc_apply_default_fixed(c, a.has_default, a.default_val, a.has_fixed, a.fixed_val, &sr.node, &sr.node, a.node, "default value does not match attribute type", "fixed value does not match attribute type") {
 			rules.node_destroy_slices(&sr.node, c.b.allocator)
@@ -459,7 +427,7 @@ xc_compile_attrs :: proc(c: ^Xsd_Compiler, owner: string, attrs: []Xsd_Attr, dep
 		}
 		if a.doc_text != "" && sr.node.description == "" { sr.node.description = db_keep(&c.b, a.doc_text) }
 
-		prop_name := db_attr_prop_name(&c.b, c.attr_mode, a.name)
+		prop_name := db_keep(&c.b, a.name)
 		nid: rules.Node_Index
 		if a.use == .Prohibited {
 			rules.node_destroy_slices(&sr.node, c.b.allocator)

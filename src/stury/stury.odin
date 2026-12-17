@@ -9,9 +9,7 @@ import ops_diff "stury:lib/ops/diff"
 import ops_edit "stury:lib/ops/edit"
 import ops_typed "stury:lib/ops/typed"
 import ops_write "stury:lib/ops/write"
-import "stury:lib/query"
 import ddl_pkg "stury:lib/schema/ddl"
-import model_pkg "stury:lib/schema/model"
 import xsd_pkg "stury:lib/schema/xsd"
 
 // Universal facade over all registered formats, backed by `stury:engine`, `stury:lib/core/tape`,
@@ -30,79 +28,20 @@ Write_Error :: ops_write.Error
 Overlay :: ops_edit.Overlay
 Edit_Error :: ops_edit.Error
 
-@(private = "file")
-decompress_tape_err :: proc "contextless" (err: engine.Decompress_Error) -> tape.Error {
-	switch err {
-	case .None:           return nil
-	case .Limit_Exceeded: return tape.Exceeded{at = 0, kind = .Memory}
-	case .Out_Of_Memory:  return runtime.Allocator_Error.Out_Of_Memory
-	case .Unsupported:    return tape.Bad_Option{"compression"}
-	case .Invalid:        return tape.Fault{at = 0, kind = .Bad_Char}
-	}
-	return tape.Fault{at = 0, kind = .Bad_Char}
-}
-
-@(private)
-maybe_decompress_opt :: proc(src: []u8, spec: Spec, opts: tape.Options, allocator: runtime.Allocator) -> (out: []u8, owned: bool, err: tape.Error) {
-	if opts.pieces != nil {
-		return src, false, nil
-	}
-	if spec == nil {
-		return nil, false, tape.Bad_Option{"spec"}
-	}
-	dec, _, is_owned, derr := engine.maybe_decompress(src, spec, engine.decompress_opts_for_budget(opts.budget), allocator)
-	if derr != .None {
-		return nil, false, decompress_tape_err(derr)
-	}
-	return dec, is_owned, nil
-}
-
-@(private = "file")
-adopt_decompressed_src :: proc(doc: ^Document, eff: []u8, owned: bool, allocator: runtime.Allocator) {
-	if !owned {
-		return
-	}
-	if !tape.adopt_src(doc, eff) {
-		tape.clear_borrowed_archive(doc, eff)
-		delete(eff, allocator)
-	}
-}
-
 // Universal operations dispatched over `Spec` (with transparent gzip/zstd decompression).
 @(require_results)
 validate :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := context.allocator) -> Error {
-	eff, owned, derr := maybe_decompress_opt(src, spec, opts, allocator)
-	if derr != nil { return derr }
-	defer if owned { delete(eff, allocator) }
-	return engine.validate(eff, spec, opts, allocator)
+	return engine.validate(src, spec, opts, allocator, decompress = true)
 }
 
 @(require_results)
 build :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := context.allocator) -> (doc: Document, err: Error) {
-	eff, owned, derr := maybe_decompress_opt(src, spec, opts, allocator)
-	if derr != nil { return {}, derr }
-	doc, err = engine.build(eff, spec, opts, allocator)
-	if err != nil {
-		if owned { delete(eff, allocator) }
-		return {}, err
-	}
-	adopt_decompressed_src(&doc, eff, owned, allocator)
-	return doc, nil
+	return engine.build(src, spec, opts, allocator, decompress = true)
 }
-
-find :: engine.find
 
 @(require_results)
 scan :: proc(src: []u8, demand: ^tape.Demand, spec: Spec, read := tape.Read_Options{}, opts := tape.Options{}, allocator := context.allocator) -> (doc: Document, err: Error) {
-	eff, owned, derr := maybe_decompress_opt(src, spec, opts, allocator)
-	if derr != nil { return {}, derr }
-	doc, err = engine.scan(eff, demand, spec, read, opts, allocator)
-	if err != nil {
-		if owned { delete(eff, allocator) }
-		return {}, err
-	}
-	adopt_decompressed_src(&doc, eff, owned, allocator)
-	return doc, nil
+	return engine.scan(src, demand, spec, read, opts, allocator, decompress = true)
 }
 
 write :: proc {
@@ -119,34 +58,13 @@ unmarshal :: proc(
 	opts := tape.Options{},
 	allocator := context.allocator,
 ) -> Error {
-	eff, owned, derr := maybe_decompress_opt(src, spec, opts, allocator)
-	if derr != nil { return derr }
-	defer if owned { delete(eff, allocator) }
-	if owned && read.borrow_strings {
-		return tape.Bad_Option{"borrow_strings"}
-	}
-	err := engine.unmarshal(eff, target, spec, read, opts, allocator)
-	if err != nil && owned && read.path != nil && len(eff) > 0 {
-		eff_lo := uintptr(raw_data(eff))
-		eff_hi := eff_lo + uintptr(len(eff))
-		for &step in read.path^ {
-			if nm, is_name := step.(tape.Name); is_name && len(nm) > 0 {
-				p := uintptr(raw_data(string(nm)))
-				if p >= eff_lo && p < eff_hi {
-					step = tape.Name("")
-				}
-			}
-		}
-	}
-	return err
+	return engine.unmarshal(src, target, spec, read, opts, allocator, decompress = true)
 }
 
 marshal :: proc {
 	engine.marshal,
 	engine.marshal_to,
 }
-write_table :: engine.write_table
-write_markdown :: engine.write_markdown
 diff :: proc {
 	diff_bytes_auto,
 	engine.diff_documents,
@@ -163,73 +81,30 @@ diff_bytes_auto :: proc(
 	opts := ops_diff.Options{},
 	allocator := context.allocator,
 ) -> (res: ops_diff.Result, err: Diff_Error) {
-	eff_a, owned_a, derr_a := maybe_decompress_opt(src_a, spec_a, read_a, allocator)
-	if derr_a != nil { return {}, derr_a }
-	defer if owned_a { delete(eff_a, allocator) }
-	eff_b, owned_b, derr_b := maybe_decompress_opt(src_b, spec_b, read_b, allocator)
-	if derr_b != nil { return {}, derr_b }
-	defer if owned_b { delete(eff_b, allocator) }
-	return engine.diff_bytes(eff_a, spec_a, eff_b, spec_b, read_a, read_b, opts, allocator)
+	return engine.diff_bytes(src_a, spec_a, src_b, spec_b, read_a, read_b, opts, allocator, decompress = true)
 }
 
 commit :: engine.edit_commit
-commit_document :: engine.edit_commit_document
-reconcile_edit_document :: engine.reconcile_edit_document
 namespace :: tape.namespace
 
-// Overlay mutation helpers (for low-level overlay operations, import `stury:lib/ops/edit` directly).
-edit_init :: ops_edit.init
-edit_destroy :: ops_edit.destroy
-destroy_commit_result :: ops_edit.destroy_commit_result
-ensure_root :: ops_edit.ensure_root
-rename_member :: ops_edit.rename_member
-set_path :: ops_edit.set_path
-del_path :: ops_edit.del_path
-val_null :: ops_edit.val_null
-val_bool :: ops_edit.val_bool
-val_int :: ops_edit.val_int
-@(require_results)
-val_uint :: proc "contextless" (u: u64) -> ops_edit.Edit_Value { return {kind = .Uint, u = u} }
-val_float :: ops_edit.val_float
-val_string :: ops_edit.val_string
-val_raw :: ops_edit.val_raw
-val_array :: ops_edit.val_array
-val_object :: ops_edit.val_object
-
-// Unified resource destructor across documents, diffs, schemas, queries, and models.
+// Unified resource destructor across facade-returned documents, diffs, schemas, and queries.
 destroy :: proc {
 	tape.destroy_document,
-	tape.destroy_demand,
-	tape.destroy_index,
-	tape.destroy_line_index,
-	tape.destroy_children,
-	tape.destroy_records,
-	ops_css.destroy_found,
 	destroy_attributes_impl,
+	ops_css.destroy_found,
 	destroy_diff,
-	ops_diff.destroy_patch,
-	destroy_commit_result,
+	ops_edit.destroy_commit_result,
 	destroy_check_result,
 	filter_check_result_destroy,
-	edit_destroy,
 	schema_destroy,
 	schema_error_destroy,
-	ddl_pkg.table_meta_destroy,
 	ddl_pkg.error_destroy,
-	xsd_pkg.schema_meta_destroy,
 	xsd_pkg.error_destroy,
 	jq_destroy,
 	query_result_destroy,
 	jsonpath_destroy,
-	engine.destroy_aux_set,
-	query.hash_index_destroy,
-	model_pkg.migration_plan_destroy,
-	model_pkg.schema_compat_destroy,
-	model_pkg.validator_registry_destroy,
-	model_pkg.schema_validators_destroy,
-	model_pkg.registry_destroy,
-	model_pkg.error_destroy,
-	destroy_model_impl,
+	xpath_destroy,
+	sql_destroy,
 }
 destroy_diff :: ops_diff.destroy_result
 

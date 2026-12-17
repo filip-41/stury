@@ -3,7 +3,6 @@ package model
 
 import "base:intrinsics"
 import "base:runtime"
-import "stury:lib/base/regex"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -30,7 +29,7 @@ Partial_State :: struct {
 	scr_alloc:     runtime.Allocator,
 	frames:        [STREAM_INLINE_FRAMES]Stream_Frame,
 	spill_buf:     [256]u8,
-	re_spill:      regex.Spill_Arena,
+	re_spill:      hook.Spill_Arena,
 	memo:          hook.Expected_Memo,
 	ok_room:       [hook.OPEN_KEYS_INLINE]hook.Open_Key,
 	refusing:      Refusing_Loader,
@@ -222,7 +221,7 @@ partial_start_state :: proc(st: ^Partial_Stream_Core, ps: ^Partial_State, format
 	st.pieces.allocator = scr_alloc
 	st.pieces.so_far = false
 
-	regex.spill_arena_init(&ps.re_spill, ps.spill_buf[:], scr_alloc)
+	hook.spill_arena_init(&ps.re_spill, ps.spill_buf[:], scr_alloc)
 	h := &ps.refusing.loader
 	h.frames = raw_data(ps.frames[:])
 	h.home = raw_data(ps.frames[:])

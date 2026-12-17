@@ -164,7 +164,7 @@ xml_edit_dtd_underflow_uris_delete_insert_and_text_reflow :: proc(t: ^testing.T)
 	}
 
 	// 2. Equal-count delete + insert attribute edit on element with `Markup_Ext.uris` (`xmlns:ns="urn:&amp;1"`):
-	//    `xml.namespace(&spliced, ...)` must stay accurate!
+	//    `tape.namespace(&spliced, ...)` must stay accurate!
 	if spliced, res, ok := testkit.run_edit_doc(t, XML_EDIT_OPS, `<root xmlns:ns="urn:&amp;1"><ns:a old="drop" keep="yes">hi</ns:a></root>`, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
 		ah, _ := edit.handle_for_base(ov, xml_node(doc, "root", "ns:a"))
 		testing.expect(t, edit.del_fact(ov, ah, .Attribute, "old") == nil)
@@ -172,7 +172,7 @@ xml_edit_dtd_underflow_uris_delete_insert_and_text_reflow :: proc(t: ^testing.T)
 	}); ok {
 		defer tape.destroy_document(&spliced)
 		defer edit.destroy_commit_result(&res)
-		uri, pres := xml.namespace(&spliced, xml_node(&spliced, "root", "ns:a"))
+		uri, pres := tape.namespace(&spliced, xml_node(&spliced, "root", "ns:a"))
 		testing.expect_value(t, pres, tape.Presence.Found)
 		testing.expect_value(t, uri, "urn:&1")
 	}

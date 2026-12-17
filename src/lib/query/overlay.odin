@@ -78,7 +78,7 @@ cow_clone_overlay :: #force_no_inline proc(h: ^Heap, v: Value) -> (res: Value, s
 	defer release(h, v)
 	ob, eh, _, ok := resolve_overlay(v)
 	if !ok {
-		return NULL, fail_fact_msg(h, "invalid overlay handle for COW")
+		return NULL, raise_text(h, "invalid overlay handle for COW")
 	}
 	alloc := heap_allocator(h)
 	handles := [1]edit.Handle{eh}
@@ -144,7 +144,7 @@ overlay_from_doc :: proc(h: ^Heap, doc: tape.Document, doc_owned: bool) -> (val:
 @(require_results)
 overlay_from_existing :: proc(h: ^Heap, ov: ^edit.Overlay) -> (val: Value, base_doc: ^tape.Document, status: Status) {
 	if ov == nil || ov.base == nil {
-		return NULL, nil, fail_fact_msg(h, "overlay has no document")
+		return NULL, nil, raise_text(h, "overlay has no document")
 	}
 	alloc := heap_allocator(h)
 	db := (^Doc_Block)(alloc_block(h, size_of(Doc_Block)) or_return)
@@ -269,12 +269,12 @@ date_tagged_value :: proc(h: ^Heap, s: string, dk: tape.Date_Kind) -> (res: Valu
 overlay_fail_edit :: proc(h: ^Heap, err: edit.Error) -> Status {
 	switch e in err {
 	case runtime.Allocator_Error: return fail_memory(h)
-	case edit.Refusal:            return fail_fact_msg(h, e.detail if len(e.detail) > 0 else "overlay edit refused")
-	case tape.Fault:              return fail_fact_msg(h, "invalid syntax in edited value")
-	case tape.Exceeded:           return fail_fact_msg(h, "edit exceeded format limits")
-	case tape.Bad_Option:         return fail_fact_msg(h, "invalid edit option")
+	case edit.Refusal:            return raise_text(h, e.detail if len(e.detail) > 0 else "overlay edit refused")
+	case tape.Fault:              return raise_text(h, "invalid syntax in edited value")
+	case tape.Exceeded:           return raise_text(h, "edit exceeded format limits")
+	case tape.Bad_Option:         return raise_text(h, "invalid edit option")
 	}
-	return fail_fact_msg(h, "overlay edit failed")
+	return raise_text(h, "overlay edit failed")
 }
 
 @(private)

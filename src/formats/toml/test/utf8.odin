@@ -37,8 +37,6 @@ invalid_utf8_tolerance_is_refused :: proc(t: ^testing.T) {
 		doc, berr := toml.build(valid, spec, lax)
 		testing.expect_value(t, berr, tape.Error(tape.Bad_Option{"tolerate"}))
 		tape.destroy(&doc)
-		_, ferr := toml.find(valid, steps[:], spec, {}, lax)
-		testing.expect_value(t, ferr, tape.Error(tape.Bad_Option{"tolerate"}))
 		sdoc, serr := toml.scan(valid, &dem, spec, {}, lax)
 		testing.expect_value(t, serr, tape.Error(tape.Bad_Option{"tolerate"}))
 		tape.destroy(&sdoc)

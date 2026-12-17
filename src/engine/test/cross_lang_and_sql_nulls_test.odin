@@ -72,6 +72,20 @@ collect_sql_out :: proc(raw: rawptr, v: query.Value) -> bool {
 }
 
 @(private = "file")
+eval_sql_doc :: proc(prog: ^sql.Program, h: ^query.Heap, root: query.Value, emit: query.Emit_Proc, data: rawptr, aux: []sql.Aux_Table = nil) -> query.Run_End {
+	run: sql.Run
+	if end := sql.run_init(&run, prog, h, aux); end != .Done {
+		sql.run_destroy(&run)
+		return end
+	}
+	defer sql.run_destroy(&run)
+	if end := sql.run_doc(&run, root, false, emit, data); end != .Done {
+		return end
+	}
+	return sql.run_finish(&run, emit, data)
+}
+
+@(private = "file")
 run_jq_embed :: proc(
 	t: ^testing.T,
 	filter: string,
@@ -193,7 +207,7 @@ jq_embeds_sql_jsonpath_css_and_demand_pushdown :: proc(t: ^testing.T) {
 
 		// `--explain` includes `embed [transform _] ~sql(...)`!
 		dec := engine.decide(&plan.contract, json.Spec.Json, .Single)
-		exp := engine.explain(&plan.contract, &dec)
+		exp := explain_str(&plan.contract, &dec)
 		defer delete(exp)
 		testing.expect(t, strings.contains(exp, "embed [transform _] ~sql("), exp)
 	}
@@ -295,7 +309,7 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 		testing.expect(t, tape.steps_equal(prog.doc_plan.hints.split.prefix, {tape.Name("orders")}))
 
 		dec := engine.decide(&prog.doc_plan, json.Spec.Json, .Single)
-		exp := engine.explain(&prog.doc_plan, &dec)
+		exp := explain_str(&prog.doc_plan, &dec)
 		defer delete(exp)
 		testing.expect(t, strings.contains(exp, "embed [table main] ~jq("), exp)
 
@@ -312,7 +326,7 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 
 		col := Collected_Out{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_collected_out(&col)
-		end := sql.eval(prog, &h, root, collect_sql_out, &col)
+		end := eval_sql_doc(prog, &h, root, collect_sql_out, &col)
 		testing.expect_value(t, end, query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 1)
 		if len(col.rows) == 1 {
@@ -353,7 +367,7 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 
 		col := Collected_Out{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_collected_out(&col)
-		end := sql.eval(prog, &h, main_val, collect_sql_out, &col, {{name = "users", value = u_val}})
+		end := eval_sql_doc(prog, &h, main_val, collect_sql_out, &col, {{name = "users", value = u_val}})
 		testing.expect_value(t, end, query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 2)
 		if len(col.rows) == 2 {
@@ -384,7 +398,7 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 
 		col := Collected_Out{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_collected_out(&col)
-		end := sql.eval(prog, &h, root, collect_sql_out, &col)
+		end := eval_sql_doc(prog, &h, root, collect_sql_out, &col)
 		testing.expect_value(t, end, query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 2)
 		if len(col.rows) == 2 {
@@ -564,7 +578,7 @@ engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 		out_inf := Byte_Sink{alloc = context.allocator}
 		defer delete(out_inf.buf)
 		res_inf := engine.execute(plan, &dec, transmute([]u8)csv_src, {
-			read          = {format = dsv.Dsv_Options{infer = true}},
+			read          = {format = tape.Dsv_Options{infer = true}},
 			coalesce_emit = true,
 			emit          = {fn = byte_sink_emit, data = &out_inf},
 		})
@@ -598,7 +612,7 @@ engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 
 			col := Collected_Out{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 			defer destroy_collected_out(&col)
-			end := sql.eval(prog, &h, root, collect_sql_out, &col)
+			end := eval_sql_doc(prog, &h, root, collect_sql_out, &col)
 			testing.expect_value(t, end, query.Run_End.Done)
 			testing.expect_value(t, len(col.rows), 2)
 			if len(col.rows) == 2 {
@@ -708,14 +722,15 @@ conditional_compare_differential_parity_against_query_compare :: proc(t: ^testin
 			for sql_nulls in ([2]bool{false, true}) {
 				plan := query.Plan{allocator = context.allocator}
 				defer {
-					plan.hints.conditional.cmp.path = nil
+					plan.hints.conditional.pred_ops = nil
 					query.destroy_plan(&plan)
 				}
 				plan.main = query.whole_demand(false, .Identity)
+				pred_ops := [1]query.Cond_Op{{kind = .Compare, cmp = {path = {tape.Name("v")}, op = op_info.op, literal = lit_v, sql_nulls = sql_nulls}}}
 				plan.hints.conditional = {
 					active      = true,
 					pred_demand = query.finalize_source_demand({{steps = {tape.Name("v")}, grain = .Whole}}, false, context.allocator),
-					cmp         = {path = {tape.Name("v")}, op = op_info.op, literal = lit_v, sql_nulls = sql_nulls},
+					pred_ops    = pred_ops[:],
 				}
 
 				dec := engine.decide(&plan, engine.spec_of_id(.Json), .Lines, {input_bytes = len(ndjson)})
@@ -777,7 +792,7 @@ conditional_compare_differential_parity_against_query_compare :: proc(t: ^testin
 		for row in csv_rows {
 			row_doc_src := fmt.aprintf("id,v\n%s\n", row)
 			defer delete(row_doc_src)
-			read_opts := tape.Options{format = dsv.Dsv_Options{infer = infer}}
+			read_opts := tape.Options{format = tape.Dsv_Options{infer = infer}}
 			rdoc, rerr := engine.build(transmute([]u8)row_doc_src, dsv.Spec.Csv, read_opts)
 			testing.expect_value(t, rerr, tape.Error(nil))
 			root, _ := query.document_value(h, rdoc, owned = false)
@@ -861,14 +876,15 @@ conditional_compare_differential_parity_against_query_compare :: proc(t: ^testin
 			for sql_nulls in ([2]bool{false, true}) {
 				splan := query.Plan{allocator = context.allocator}
 				defer {
-					splan.hints.conditional.cmp.path = nil
+					splan.hints.conditional.pred_ops = nil
 					query.destroy_plan(&splan)
 				}
 				splan.main = query.whole_demand(false, .Identity)
+				spred_ops := [1]query.Cond_Op{{kind = .Compare, cmp = {path = {tape.Name("v")}, op = op_info.op, literal = lit_v, sql_nulls = sql_nulls}}}
 				splan.hints.conditional = {
 					active      = true,
 					pred_demand = query.finalize_source_demand({{steps = {tape.Name("v")}, grain = .Whole}}, false, context.allocator),
-					cmp         = {path = {tape.Name("v")}, op = op_info.op, literal = lit_v, sql_nulls = sql_nulls},
+					pred_ops    = spred_ops[:],
 				}
 
 				sdec := engine.decide(&splan, dsv.Spec.Csv, .Lines, {input_bytes = len(csv_src)})
@@ -899,7 +915,7 @@ conditional_compare_differential_parity_against_query_compare :: proc(t: ^testin
 				out_inf := Byte_Sink{alloc = context.allocator}
 				defer delete(out_inf.buf)
 				ires := engine.execute(&splan, &sdec, transmute([]u8)csv_src, {
-					read          = {format = dsv.Dsv_Options{infer = true}},
+					read          = {format = tape.Dsv_Options{infer = true}},
 					coalesce_emit = true,
 					emit          = {fn = byte_sink_emit, data = &out_inf},
 				})

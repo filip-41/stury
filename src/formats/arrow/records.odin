@@ -332,81 +332,29 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	return 0
 }
 
-// Finds `path` inside each streamed row object (zero-copy for uncompressed batches).
+// Reads the next row record boundaries of `r` into `out`.
 @(require_results)
-records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> int {
-	_ = read
+records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
 	if !records_ensure_init(r, allocator) {
 		return 0
 	}
 	f := &FORMATS[r.spec]
-	if !tape.path_dups(f, r.opts) {
+	if !tape.validate_dups(f, r.opts) {
 		r.err, r.at = tape.Bad_Option{"dups"}, .Done
 		return 0
 	}
-	limit := min(len(out), len(answers))
+	limit := len(out)
 	if limit == 0 {
 		return 0
 	}
-	dups := tape.read_dups(f, r.opts.dups)
-	lax_utf8 := .Invalid_Utf8 in r.opts.tolerate
 	filled := 0
-
-	// Resolve column index once per `records_find` call when `path` starts with `tape.Name`.
-	col_idx := -1
-	is_name := false
-	if len(path) > 0 {
-		if cname, ok := path[0].(tape.Name); ok {
-			is_name = true
-			col_idx = find_field_index(r.info.schema.fields, string(cname), dups)
-		}
-	}
-
-	validated_bi := -1
-	bufs: []Buf_Span
-	defer delete(bufs, allocator)
-	bd: Batch_Data
-	steps := u64(0)
-
 	for filled < limit && records_advance_batch(r) {
 		rb := &r.info.batches[r.batch_idx]
-		ans: tape.Span_Answer
-		if len(path) == 0 {
-			ans = {lo = rb.body_offset, hi = rb.body_offset + rb.body_length, kind = .Object, outcome = .Found, tolerated = r.schema_tolerated}
-		} else if rb.compression != .None {
-			r.err, r.at = fault_at(rb.body_offset, .Unsupported_Compression), .Done
-			return filled
-		} else if !is_name {
-			ans = {kind = .Object, outcome = .Wrong_Kind, tolerated = r.schema_tolerated}
-		} else if col_idx < 0 {
-			ans = {outcome = .Missing, tolerated = r.schema_tolerated}
-		} else {
-			co := r.col_offs[col_idx]
-			if validated_bi != r.batch_idx {
-				// Map column buffers directly onto `r.src` (never a private slab) so `Span_Answer{lo, hi}` always indexes `r.src`.
-				perr: tape.Error
-				bd, perr = prepare_single_column_uncompressed(r.src, rb, &r.info.schema.fields[col_idx], co, &bufs, lax_utf8, r.opts.dups, r.opts.budget, &steps, allocator)
-				if perr != nil {
-					r.err, r.at = perr, .Done
-					return filled
-				}
-				validated_bi = r.batch_idx
-			}
-			ferr: tape.Error
-			ans, ferr = find_in_field(r.src, &r.info.schema.fields[col_idx], &bd, co.node_lo, co.buf_lo, r.row_in_batch, path[1:], dups, lax_utf8)
-			if ferr != nil {
-				r.err, r.at = ferr, .Done
-				return filled
-			}
-			ans.tolerated ||= r.schema_tolerated
-		}
 		out[filled] = {lo = rb.body_offset, hi = rb.body_offset + rb.body_length}
-		answers[filled] = ans
 		filled += 1
 		r.row_in_batch += 1
 		r.index += 1
 	}
-
 	if r.batch_idx >= r.batch_end {
 		r.at = .Done
 	}

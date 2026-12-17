@@ -18,8 +18,7 @@ Piece_State :: struct {
 	steps_buf: [dynamic]tape.Step,
 	hook:      rawptr, // heap-allocated hook owned by this piece stream
 	hook_free: proc(hook: rawptr, allocator: runtime.Allocator),
-	answer:    [2]u64, // for `find`, byte span held in `Pieces.text`
-	// Shared `Budget.memory` counters across all windows: `lists` covers `Piece_State` buffers and `Pieces.text`;
+	// Shared `Budget.memory` counters across all windows: `lists` covers `Piece_State` buffers;
 	// `blocks` covers the caller-allocated output blocks of each window.
 	lists:     Memory_Budget,
 	blocks:    Memory_Budget,

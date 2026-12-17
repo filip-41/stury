@@ -20,7 +20,6 @@ run :: proc "c" () -> i32 {
 		check_zstd,
 		check_arrow_file,
 		check_arrow_stream,
-		check_arrow_commit_refusal,
 	)
 }
 
@@ -52,7 +51,6 @@ check_arrow_file :: proc() -> i32 {
 
 	if arrow.validate(ipc, .File) != nil { return 21 }
 	if rc := wu.check_build(arrow.build, ipc, .File, 22, {tape.Index(1), tape.Name("id")}, want_int = 20); rc != 0 { return rc }
-	if rc := wu.check_find(arrow.find, {{src = ipc, path = {tape.Index(0), tape.Name("id")}, spec = .File, want = .Int, want_int = 10, fmt = arrow.as(.File)}}, 24); rc != 0 { return rc }
 	if rc := wu.check_scan(arrow.scan, ipc, .File, {tape.All{}, tape.Name("id")}, 25, hit = 1, want_int = 20); rc != 0 { return rc }
 
 	back: []Row
@@ -74,14 +72,4 @@ check_arrow_stream :: proc() -> i32 {
 	defer delete(ipc)
 	if arrow.validate(ipc, .Stream) != nil { return 31 }
 	return wu.check_build(arrow.build, ipc, .Stream, 32, {tape.Index(0), tape.Name("id")}, want_int = 1)
-}
-
-@(private = "file")
-check_arrow_commit_refusal :: proc() -> i32 {
-	rows := [1]Row{{id = 7, name = "z", ok = true}}
-	s := rows[:]
-	ipc, merr := arrow.marshal(&s, .File)
-	if merr != nil { return 40 }
-	defer delete(ipc)
-	return wu.check_commit_refusal(arrow.build, arrow.commit, ipc, .File, 41)
 }

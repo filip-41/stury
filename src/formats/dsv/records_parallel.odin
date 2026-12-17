@@ -511,35 +511,30 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 }
 
 @(private)
-records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, read: tape.Read_Options, caller: runtime.Allocator) -> int {
+records_next_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, caller: runtime.Allocator) -> int {
 	frame :: #force_inline proc(r: ^tape.Records, _: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
 		return record_frame(container_of(r, Records, "records"), S)
 	}
-	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
-		return record_walked_by(container_of(r, Records, "records"), S, lo, cut, alone, h, regs, a, ctx, build.finder_hook)
+	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+		return record_walked_by(container_of(r, Records, "records"), S, lo, cut, alone, h, regs, a, ctx, hook.no_hook)
 	}
-	if !records_hold(r, S, caller, true) {
+	if !records_hold(r, S, caller, false) {
 		return 0
 	}
 	defer records_release(r, caller)
-	cap := min(len(out), len(answers))
+	cap := len(out)
 	n: int
 	if can_parallel_records(r, cap, 64) {
 		if r.width == 0 {
-			n += build.records_find(r, path, out[:1], answers[:1], &FORMATS[S], &RULES, read, caller, tape.number_respell, nil, frame, walk)
+			n += build.records_next(r, out[:1], &FORMATS[S], &RULES, caller, frame, walk)
 		}
 		if cap - n >= 64 && r.at != .Done && r.width > 0 && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM {
-			Find_Data :: struct {
-				using head: Dsv_Batch_Head,
-				path:       []tape.Step,
-				answers:    []tape.Span_Answer,
-			}
-			run_worker :: proc(data: rawptr, w: ^build.Find_Worker) {
-				d := (^Find_Data)(data)
+			run_worker :: proc(data: rawptr, w: ^build.Next_Worker) {
+				d := (^Dsv_Batch_Head)(data)
 				lr: Records = ---
 				inited := false
 				for {
-					k, ok := build.find_worker_next(w)
+					k, ok := build.next_worker_next(w)
 					if !ok {
 						break
 					}
@@ -549,10 +544,7 @@ records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []
 						continue
 					}
 					chunk_records_prepare(&lr, d.ctx, chunk, &inited, S, w.scratch)
-					got, fb := records_find_fast(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], S, d.read, w.alloc)
-					if fb {
-						got += build.records_find(&lr, d.path, d.out[chunk.offset + got:][:chunk.limit - got], d.answers[chunk.offset + got:][:chunk.limit - got], &FORMATS[S], &RULES, d.read, w.alloc, tape.number_respell, nil, frame, walk)
-					}
+					got := build.records_next(&lr, d.out[chunk.offset:][:chunk.limit], &FORMATS[S], &RULES, w.alloc, frame, walk)
 					when S == .Csv {
 						if has_quote_fault(d.ctx.src, d.out[chunk.offset:][:got]) {
 							chunk.astray = true
@@ -562,20 +554,15 @@ records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []
 					chunk.done, chunk.end_pos, chunk.fatal = got, lr.pos, lr.err
 				}
 			}
-			fd := Find_Data{head = {ctx = chunk_context_of(r), pos = r.pos, out = out[n:], read = read, caller = caller}, path = path, answers = answers[n:]}
-			got, done := build.records_find_chunks(r, &FORMATS[S], path, '\n', cap - n, caller, &fd, dsv_cut_window_for(S), dsv_count_chunk_for(S), run_worker)
+			hd := Dsv_Batch_Head{ctx = chunk_context_of(r), pos = r.pos, out = out[n:], caller = caller}
+			got, done := build.records_next_chunks(r, &FORMATS[S], '\n', cap - n, caller, &hd, dsv_cut_window_for(S), dsv_count_chunk_for(S), run_worker)
 			n += got
 			if done {
 				return n
 			}
 		}
 	}
-	fast_n, fb := records_find_fast(r, path, out[n:], answers[n:], S, read, caller)
-	n += fast_n
-	if !fb {
-		return n
-	}
-	return n + build.records_find(r, path, out[n:], answers[n:], &FORMATS[S], &RULES, read, caller, tape.number_respell, nil, frame, walk)
+	return n + build.records_next(r, out[n:], &FORMATS[S], &RULES, caller, frame, walk)
 }
 
 @(private)

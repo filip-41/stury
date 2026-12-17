@@ -488,14 +488,6 @@ split_sheet_fragment_for_spec :: proc(raw: string, has_spec: bool, spec: engine.
 	return split_sheet_fragment(raw, allow_any)
 }
 
-@(private, rodata)
-SHEET_SEL_FLAGS := [tape.Sheet_Selector]Cli_Flag{
-	.Sheet        = .Sheet,
-	.Table        = .Table,
-	.Range        = .Sheet_Range,
-	.Defined_Name = .Defined_Name,
-}
-
 @(private)
 resolve_file_sheet_fragment :: proc(o: ^Options, raw_path: string) -> (open_path: string, eff_o: Options, has_frag: bool) {
 	eff_o = o^
@@ -507,7 +499,7 @@ resolve_file_sheet_fragment :: proc(o: ^Options, raw_path: string) -> (open_path
 	eff_o.sheet_in.sheet = fso.sheet
 	eff_o.sheet_in.selector = fso.selector
 	eff_o.sheet_in.all_sheets = false
-	eff_o.cli_set += {SHEET_SEL_FLAGS[fso.selector]}
+	eff_o.cli_set += {.Sheet}
 	return fp, eff_o, true
 }
 

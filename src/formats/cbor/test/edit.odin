@@ -202,7 +202,7 @@ edit_key_utf8_indef_bytes_and_neg_2_64 :: proc(t: ^testing.T) {
 	// Replacing a tag-1 (epoch) integer with an incompatible string must be refused rather than emitting invalid CBOR.
 	for spec in ([2]cbor.Spec{.Cbor, .Deterministic}) {
 		doc, err := cbor.build([]u8{0xC1, 0x00}, spec)
-		defer cbor.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, err, nil)
 		ov: cbor.Overlay
 		testing.expect_value(t, cbor.edit_init(&ov, &doc), nil)
@@ -220,7 +220,7 @@ edit_key_utf8_indef_bytes_and_neg_2_64 :: proc(t: ^testing.T) {
 		src := []u8{0xA2, 0x42, 0xDE, 0xAD, 0x01, 0x5F, 0x41, 0xBE, 0x41, 0xEF, 0xFF, 0x02}
 		held, berr := cbor.build(src, .Cbor)
 		testing.expect_value(t, berr, nil)
-		defer cbor.destroy(&held)
+		defer tape.destroy(&held)
 		held_spans := [1]tape.Held_Span{{lo = 0, at = 0}}
 		ext := tape.Doc_Ext{held = held_spans[:]}
 		held.ext = &ext

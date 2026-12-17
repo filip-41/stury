@@ -276,18 +276,15 @@ summarize_particle :: proc(
 	return {}
 }
 
-// Compiles a `Compiled_Particle` tree (plus optional mixed/attribute members) into a `rules.Object` node
+// Compiles a `Compiled_Particle` tree (plus optional mixed text member) into a `rules.Object` node
 // and any needed `all_of` choice / optional-sequence constraints.
 @(private)
 build_content_object :: proc(
 	b: ^Desc_Builder,
 	root_particle: ^Compiled_Particle,
 	mixed, nillable: bool,
-	extra_members: []rules.Member,
-	has_wildcard_in: bool,
 	title, doc_text: string,
 	target_idx: rules.Node_Index = rules.NONE,
-	attr_mode: Attribute_Mode = .Xml_Facts,
 ) -> rules.Node_Index {
 	if db_failed(b) { return rules.NONE }
 	sum: Particle_Summary
@@ -298,9 +295,9 @@ build_content_object :: proc(
 		sum = ps_init(b, 0)
 		sum.can_empty = true
 	}
-	has_wildcard := has_wildcard_in || sum.has_wildcard
+	has_wildcard := sum.has_wildcard
 
-	members_dyn := make([dynamic]rules.Member, 0, len(sum.members) + (1 if mixed else 0) + len(extra_members), b.scratch)
+	members_dyn := make([dynamic]rules.Member, 0, len(sum.members) + (1 if mixed else 0), b.scratch)
 	outer_elem_nodes, eerr := make([]rules.Node_Index, len(sum.members), b.scratch)
 	if eerr != nil { db_note_alloc_fail(b); return rules.NONE }
 
@@ -334,31 +331,16 @@ build_content_object :: proc(
 		}
 	}
 
-	has_req_extra := false
-	for em in extra_members {
-		if em.required { has_req_extra = true }
-		if em.name in sum.index {
-			if attr_mode == .Flat_Members && em.required {
-				if b.err.kind == .None {
-					b.err = make_error(.Unsupported, "required attribute collides with child element under Flat_Members mode", b.err_alloc, name = em.name)
-				}
-				return rules.NONE
-			}
-			continue
-		}
-		if !db_push(b, &members_dyn, em) { return rules.NONE }
-	}
-
 	// Determine allowed JSON/XML kinds BEFORE compiling `all_of` constraints so constraints allow
-	// `.Null` / `.String` pass-through whenever the outer object permits them (never bypassing required attrs).
+	// `.Null` / `.String` pass-through whenever the outer object permits them.
 	kinds := rules.Kinds{.Object}
-	if mixed && !has_req_extra { kinds += {.String} }
-	if (sum.can_empty && !has_req_extra) || nillable { kinds += {.Null} }
+	if mixed { kinds += {.String} }
+	if sum.can_empty || nillable { kinds += {.Null} }
 	non_obj_kinds := kinds - {.Object}
 
 	all_of_dyn := make([dynamic]rules.Node_Index, b.scratch)
 	if root_particle != nil {
-		only_particles := !mixed && !has_wildcard && len(extra_members) == 0
+		only_particles := !mixed && !has_wildcard
 		collect_constraints(b, root_particle, 1, 1, &sum, outer_elem_nodes, non_obj_kinds, only_particles, &all_of_dyn, 0)
 		if db_failed(b) { return rules.NONE }
 	}

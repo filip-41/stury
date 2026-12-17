@@ -778,16 +778,4 @@ test_conditional_utf8_callout_sample_and_spill_edges :: proc(t: ^testing.T) {
 		hit, hserr := regex.search(&re_han, s, 0, nil, &scratch)
 		testing.expect(t, hit && hserr == {})
 	}
-
-	// 9. Spill_Arena: room == nil and zero-size allocations do not panic or bad-free.
-	{
-		sa := regex.Spill_Arena{fallback = context.allocator}
-		a := regex.spill_allocator(&sa)
-		p0, e0 := make([]byte, 0, a)
-		testing.expect_value(t, e0, mem.Allocator_Error.None)
-		delete(p0, a)
-		p1, e1 := make([]byte, 16, a)
-		testing.expect_value(t, e1, mem.Allocator_Error.None)
-		delete(p1, a)
-	}
 }

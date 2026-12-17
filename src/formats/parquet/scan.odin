@@ -3,8 +3,7 @@ package parquet
 import "stury:lib/core/tape"
 import ops_build "stury:lib/ops/build"
 
-// Demand-driven column-pruned `scan` / `scan_with_stats`, RowGroup min/max statistics pushdown
-// (`scan_filtered`), and parallel RowGroup scans via `opts.runner` (`tape.fan_each`).
+// Demand-driven column-pruned `scan` and parallel RowGroup scans via `opts.runner` (`tape.fan_each`).
 
 @(private)
 Demand_Plan :: ops_build.Columnar_Demand_Plan
@@ -15,7 +14,6 @@ Decoded_RG :: struct #align(tape.CACHE_LINE) {
 	start:    i64,
 	num_rows: int,
 	cols:     [][]tape.Node,
-	row_mask: []bool,
 	kept_n:   int,
 	saw_date: bool,
 }
@@ -29,49 +27,15 @@ scan :: proc(
 	read := tape.Read_Options{},
 	opts := Options{},
 	allocator := context.allocator,
-) -> (tape.Document, tape.Error) {
-	if demand == nil {
-		return {}, tape.Bad_Option{"demand"}
-	}
-	return scan_filtered(src, demand, nil, spec, read, opts, nil, allocator)
-}
-
-// Like `scan`, additionally populating `stats` (if non-nil).
-@(require_results)
-scan_with_stats :: proc(
-	src: []u8,
-	demand: ^tape.Demand,
-	spec := Spec.Parquet,
-	read := tape.Read_Options{},
-	opts := Options{},
-	stats: ^Scan_Stats = nil,
-	allocator := context.allocator,
-) -> (tape.Document, tape.Error) {
-	if demand == nil {
-		return {}, tape.Bad_Option{"demand"}
-	}
-	return scan_filtered(src, demand, nil, spec, read, opts, stats, allocator)
-}
-
-// Demand-driven column-pruned scan with RowGroup min/max/null_count statistics pushdown
-// and multi-threaded RowGroup decoding when `opts.runner` is supplied.
-@(require_results)
-scan_filtered :: proc(
-	src: []u8,
-	demand: ^tape.Demand,
-	filter: ^Stat_Filter,
-	spec := Spec.Parquet,
-	read := tape.Read_Options{},
-	opts := Options{},
-	stats: ^Scan_Stats = nil,
-	allocator := context.allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
-	if stats != nil { stats^ = {} }
+	if demand == nil {
+		return {}, tape.Bad_Option{"demand"}
+	}
 	if spec > max(Spec) { return {}, tape.Bad_Option{"spec"} }
 	f := &FORMATS[spec]
 	if e := tape.options_refused(f, opts); e != nil { return {}, e }
-	if demand != nil && !tape.path_dups(f, opts) { return {}, tape.Bad_Option{"dups"} }
-	if demand != nil && demand.deep_back { return {}, tape.Bad_Option{"path"} }
+	if !tape.path_dups(f, opts) { return {}, tape.Bad_Option{"dups"} }
+	if demand.deep_back { return {}, tape.Bad_Option{"path"} }
 	if opts.pieces != nil { return {}, tape.Bad_Option{"pieces"} }
 
 	max_depth := tape.read_depth(opts)
@@ -89,13 +53,12 @@ scan_filtered :: proc(
 	}
 
 	if !tree.is_flat {
-		return scan_nested(src, f, &meta, &tree, demand, filter, opts, max_depth, schema_tolerated, stats, allocator)
+		return scan_nested(src, f, &meta, &tree, demand, opts, max_depth, schema_tolerated, allocator)
 	}
 
 	cols := meta.schema[1:]
 	ncols := len(cols)
 	dups := tape.read_dups(f, opts.dups)
-	has_filter := filter != nil && len(filter.preds) > 0
 	keep_cols, kerr := make([]bool, ncols, allocator)
 	if kerr != nil { return {}, kerr }
 	defer delete(keep_cols, allocator)
@@ -109,42 +72,12 @@ scan_filtered :: proc(
 			keep_cols[ci] = true
 		}
 	}
-	use_fast_partial := can_use_partial_fast(demand, ncols, dups, has_filter)
-	if has_filter || (demand != nil && !use_fast_partial) {
-		// Filtering or Case C `build.query` fallback requires unshifted row indices `0..<meta.num_rows`.
+	use_fast_partial := can_use_partial_fast(demand, ncols, dups)
+	if !use_fast_partial {
+		// Case C `build.query` fallback requires unshifted row indices `0..<meta.num_rows`.
 		plan.all_rows = true
 		plan.row_lo = 0
 		plan.row_hi = meta.num_rows
-	}
-
-	pred_cols: []int
-	if has_filter {
-		pc, pcerr := make([]int, len(filter.preds), allocator)
-		if pcerr != nil { return {}, pcerr }
-		pred_cols = pc
-		for pred, pi in filter.preds {
-			found := -1
-			for &se, ci in cols {
-				if name_equals(se.name, se.name_invalid_utf8, pred.column) {
-					found = ci
-					if dups == .First { break }
-				}
-			}
-			pred_cols[pi] = found
-		}
-	}
-	defer delete(pred_cols, allocator)
-
-	decode_cols, dcerr := make([]bool, ncols, allocator)
-	if dcerr != nil { return {}, dcerr }
-	defer delete(decode_cols, allocator)
-	copy(decode_cols, keep_cols)
-	if filter != nil && filter.filter_rows {
-		for pci in pred_cols {
-			if pci >= 0 {
-				decode_cols[pci] = true
-			}
-		}
 	}
 
 	sel_rg_indices := make([dynamic]int, allocator)
@@ -153,31 +86,20 @@ scan_filtered :: proc(
 	if rgsterr != nil { return {}, rgsterr }
 	defer delete(rg_starts, allocator)
 
-	rgs_skipped := 0
 	cur_row := i64(0)
 	for &rg, rgi in meta.row_groups {
 		rg_starts[rgi] = cur_row
 		rg_end := cur_row + rg.num_rows
-		in_range := rg_end > plan.row_lo && cur_row < plan.row_hi
-		if in_range && row_group_may_match(&rg, cols, filter, dups, .Invalid_Utf8 in opts.tolerate) {
+		if rg_end > plan.row_lo && cur_row < plan.row_hi {
 			if _, aerr := append(&sel_rg_indices, rgi); aerr != nil { return {}, aerr }
-		} else {
-			rgs_skipped += 1
 		}
 		cur_row = rg_end
 	}
 	rgs_read := len(sel_rg_indices)
 
 	cols_decoded := 0
-	for k in decode_cols {
+	for k in keep_cols {
 		if k { cols_decoded += 1 }
-	}
-	if stats != nil {
-		stats.row_groups_total = len(meta.row_groups)
-		stats.row_groups_read = rgs_read
-		stats.row_groups_skipped = rgs_skipped
-		stats.columns_total = ncols
-		stats.columns_read = cols_decoded
 	}
 
 	decoded_rgs, drgerr := make([]Decoded_RG, rgs_read, allocator)
@@ -186,7 +108,6 @@ scan_filtered :: proc(
 		for &drg in decoded_rgs {
 			for c in drg.cols { delete(c, allocator) }
 			delete(drg.cols, allocator)
-			delete(drg.row_mask, allocator)
 		}
 		delete(decoded_rgs, allocator)
 	}
@@ -228,13 +149,8 @@ scan_filtered :: proc(
 		}
 		total_cnodes_bytes = total_sel_rows * u64(cols_decoded) * size_of(tape.Node)
 	}
-	has_row_filter := has_filter && filter.filter_rows
-	if opts.budget.nodes > 0 && !has_row_filter && sel_rows_in_range > 0 {
-		kept_col_count := u64(0)
-		for k in keep_cols {
-			if k { kept_col_count += 1 }
-		}
-		min_row_nodes := u64(1) + kept_col_count
+	if opts.budget.nodes > 0 && sel_rows_in_range > 0 {
+		min_row_nodes := u64(1) + u64(cols_decoded)
 		if sel_rows_in_range > (u64(opts.budget.nodes) - 1) / min_row_nodes {
 			return {}, tape.Exceeded{at = 0, kind = .Nodes}
 		}
@@ -242,35 +158,26 @@ scan_filtered :: proc(
 
 	if opts.runner != nil && opts.runner.threads > 0 && rgs_read >= 2 && opts.budget.steps == 0 {
 		owned_src, total_surviving_rows = decode_scan_rgs_parallel(
-			src, &meta, &tree, cols, keep_cols, decode_cols, sel_rg_indices[:], rg_starts,
-			plan, filter, pred_cols, decoded_rgs, key_nodes, opts.budget,
-			mem_limit, total_cnodes_bytes, lax_utf8, &tolerated, stats, opts.runner, allocator,
+			src, &meta, &tree, cols, keep_cols, sel_rg_indices[:], rg_starts,
+			plan, decoded_rgs, key_nodes, opts.budget,
+			mem_limit, total_cnodes_bytes, lax_utf8, &tolerated, opts.runner, allocator,
 		) or_return
 	} else {
 		owned_src, total_surviving_rows = decode_scan_rgs_serial(
-			src, &meta, &tree, cols, keep_cols, decode_cols, sel_rg_indices[:], rg_starts,
-			plan, filter, pred_cols, decoded_rgs, key_nodes, opts.budget,
-			mem_limit, total_cnodes_bytes, lax_utf8, &tolerated, stats, allocator,
+			src, &meta, &tree, cols, keep_cols, sel_rg_indices[:], rg_starts,
+			plan, decoded_rgs, key_nodes, opts.budget,
+			mem_limit, total_cnodes_bytes, lax_utf8, &tolerated, allocator,
 		) or_return
 	}
 
-	if stats != nil {
-		stats.rows_returned = i64(total_surviving_rows)
-	}
-
-	// Case A: `demand == nil` -> full tabular document containing surviving filtered rows.
-	if demand == nil {
-		return build_scan_full_doc(owned_src, f, cols, key_nodes, decoded_rgs, total_surviving_rows, plan, opts, tolerated, allocator)
-	}
-
-	// Case B: Fast direct partial document for depth-2 table projections (`All`/`Index`/`Slice` -> `Name`s).
+	// Fast direct partial document for depth-2 table projections (`All`/`Index`/`Slice` -> `Name`s).
 	if use_fast_partial {
-		if fast_doc, used, ferr := build_partial_fast(owned_src, f, cols, key_nodes, &meta, decoded_rgs[:], total_surviving_rows, demand, plan, has_filter, opts, tolerated, allocator); used {
+		if fast_doc, used, ferr := build_partial_fast(owned_src, f, cols, key_nodes, &meta, decoded_rgs[:], total_surviving_rows, demand, plan, opts, tolerated, allocator); used {
 			return fast_doc, ferr
 		}
 	}
 
-	// Case C: General fallback over already-pruned decoded columns using `build.query`.
+	// General fallback over already-pruned decoded columns using `build.query`.
 	_ = read
 	return build_scan_fallback_doc(&owned_src, f, cols, keep_cols, key_nodes, decoded_rgs, total_surviving_rows, demand, plan, dups, opts, tolerated, allocator)
 }

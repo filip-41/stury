@@ -299,17 +299,6 @@ build_pieces :: proc(src: []u8, $S: Spec, opts: Options, fopts: Fragment_Options
 }
 
 @(private)
-find_pieces :: proc(src: []u8, path: []tape.Step, $S: Spec, read: tape.Read_Options, opts: Options, fopts: Fragment_Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	fopts_local := fopts
-	context.user_ptr = &fopts_local
-	walk :: proc(src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		fo := (^Fragment_Options)(ctx.user_ptr)^
-		return piece_read(src, S, opts, fo, h, regs, a, ctx, build.finder_key_skip_hook)
-	}
-	return build.read_find_pieces(src, path, &FORMATS[S], read, opts, caller, respell, Piece, walk)
-}
-
-@(private)
 scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_Options, opts: Options, fopts: Fragment_Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	sctx := Build_Ctx{spec = S, fopts = fopts}
 	defer kept_destroy(&sctx.kept)

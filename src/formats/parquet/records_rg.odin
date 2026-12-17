@@ -143,7 +143,6 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 				&def_buf,
 				&rep_buf,
 				&idx_buf,
-				nil,
 				r.alloc,
 				&zdec,
 				&saw_date,
@@ -190,7 +189,7 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 	defer delete(decode_leaves, r.alloc)
 
 	saw_date := false
-	streams, serr := decode_nested_row_group_leaves(r.src, &r.tree, rg, decode_leaves, &slab, lax_utf8, &tolerated, r.opts.budget, &r.steps, nil, r.alloc, &saw_date)
+	streams, serr := decode_nested_row_group_leaves(r.src, &r.tree, rg, decode_leaves, &slab, lax_utf8, &tolerated, r.opts.budget, &r.steps, r.alloc, &saw_date)
 	if serr != nil {
 		r.err, r.at = serr, .Done
 		return false

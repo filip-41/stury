@@ -60,11 +60,11 @@ deep_read :: proc(read: int, reads: ^tape.Reads, f: ^tape.Format, text: []u8, op
 
 DEEP_READS :: 4
 
-// Runs the 4 basic reads (0: validate, 1: build, 2: find `find_path`, 3: scan `scan_paths`) followed by
-// `deep_read` (4..7: query, scan `deep_paths`, records at `at`, clone).
+// Runs the 3 basic reads (0: validate, 1: build, 2: scan `scan_paths`) followed by
+// `deep_read` (3..6: query, scan `deep_paths`, records at `at`, clone).
 deep_core_read :: proc(
 	read: int, reads: ^tape.Reads, f: ^tape.Format, text: []u8, opts: tape.Options,
-	find_path: []tape.Step, scan_paths, deep_paths: [][]tape.Step, framing: tape.Framing, at: []tape.Step,
+	scan_paths, deep_paths: [][]tape.Step, framing: tape.Framing, at: []tape.Step,
 ) -> bool {
 	switch read {
 	case 0:
@@ -74,9 +74,6 @@ deep_core_read :: proc(
 		tape.destroy(&doc)
 		return err == nil
 	case 2:
-		answer, err := reads.find(f, text, find_path, {}, opts, context.allocator)
-		return err == nil && answer.outcome == .Found
-	case 3:
 		d, derr := tape.demand_of(scan_paths)
 		defer tape.destroy(&d)
 		if derr != nil {
@@ -86,11 +83,11 @@ deep_core_read :: proc(
 		tape.destroy(&r)
 		return err == nil
 	case:
-		return deep_read(read - 4, reads, f, text, opts, deep_paths, framing, at)
+		return deep_read(read - 3, reads, f, text, opts, deep_paths, framing, at)
 	}
 }
 
-DEEP_CORE_READS :: 4 + DEEP_READS
+DEEP_CORE_READS :: 3 + DEEP_READS
 
 // Builds `depth` copies of `open`, then `leaf`, then `depth` copies of `close`, in `context.temp_allocator`.
 deep_nested_wrapped :: proc(depth: int, open, leaf, close: string) -> []u8 {
@@ -127,7 +124,7 @@ deep_read_binary_nested :: proc(
 	opts := tape.Options{budget = {depth = 200_000}}
 	if read < DEEP_CORE_READS {
 		at: []tape.Step
-		if read == 6 {
+		if read == 5 {
 			at = make([]tape.Step, len(text) - 2, context.temp_allocator)
 			for &step in at {
 				step = tape.Index(0)
@@ -135,7 +132,7 @@ deep_read_binary_nested :: proc(
 		}
 		return deep_core_read(
 			read, reads, f, text, opts,
-			{tape.Index(0)}, {{tape.Index(0)}, {tape.Index(0), tape.Index(0)}},
+			{{tape.Index(0)}, {tape.Index(0), tape.Index(0)}},
 			{{tape.Descend{}, tape.Index(0)}}, .Elements, at,
 		)
 	}
@@ -157,7 +154,6 @@ deep_read_markup_nested :: proc(read: int, reads: ^tape.Reads, f: ^tape.Format, 
 	if read < DEEP_CORE_READS {
 		return deep_core_read(
 			read, reads, f, text, opts,
-			{tape.Name(tag), tape.Name(tag)},
 			{{tape.Name(tag), tape.Name(tag)}},
 			{{tape.Descend{}, tape.Name(tag)}},
 			.Concatenated, nil,

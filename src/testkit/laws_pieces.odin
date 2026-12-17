@@ -185,18 +185,6 @@ pieces_agree_cuts :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, sr
 	whole_err := reads.validate(f, src, opts, context.allocator)
 	whole, berr := reads.build(f, src, opts, context.allocator)
 	defer tape.destroy(&whole)
-	Find_Want :: struct {
-		a:   tape.Span_Answer,
-		err: tape.Error,
-	}
-	find_wants := make([]Find_Want, len(paths) * 2)
-	defer delete(find_wants)
-	for path, pi in paths {
-		for stop, si in ([2]bool{false, true}) {
-			a, ferr := reads.find(f, src, path, {stop_early = stop}, opts, context.allocator)
-			find_wants[pi * 2 + si] = {a, ferr}
-		}
-	}
 	d, derr := tape.demand_of(paths, nil, limits, f.facts != {})
 	defer tape.destroy(&d)
 	scan_wants: [2]tape.Document
@@ -281,34 +269,6 @@ pieces_agree_cuts :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, sr
 			if !(got.err == berr && !got.apart && same_documents(got.doc, whole)) {
 				testing.expectf(t, false, "%s %v cut %v: build so far %v, whole %v, apart %v", name, f.name, cuts, got.err, berr, got.apart)
 				return false
-			}
-		}
-		for path, pi in paths {
-			for stop, si in ([2]bool{false, true}) {
-				read := tape.Read_Options{stop_early = stop}
-				want := find_wants[pi * 2 + si]
-				p: tape.Pieces
-				Got :: struct {
-					a:    tape.Span_Answer,
-					err:  tape.Error,
-					path: []tape.Step,
-					read: tape.Read_Options,
-				}
-				got := Got{path = path, read = read}
-				context.user_ptr = &got
-				window := feed(r, &p, proc(window: []u8, r: Piece_Run, opts: tape.Options) -> bool {
-					g := (^Got)(context.user_ptr)
-					g.a, g.err = r.reads.find(r.f, window, g.path, g.read, opts, context.allocator)
-					return g.err == nil
-				}, win_alloc)
-				defer delete(window, win_alloc)
-				text := string(p.text)
-				ok := got.err == want.err && (want.err != nil || got.a == want.a && (want.a.outcome != .Found || text == string(src[want.a.lo:want.a.hi])))
-				tape.destroy(&p)
-				if !ok {
-					testing.expectf(t, false, "%s %v cut %v: find %v stop %v: %v %v, whole %v %v", name, f.name, cuts, path, stop, got.a, got.err, want.a, want.err)
-					return false
-				}
 			}
 		}
 		if derr == nil {

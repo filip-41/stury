@@ -11,11 +11,10 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
-// HTML5 writer and streaming token writer, the inverse of HTML5's markup document model. Zero recursion, zero temp_allocator.
+// HTML5 writer, the inverse of HTML5's markup document model. Zero recursion, zero temp_allocator.
 
 Write_Options :: ops_write.Options
 Write_Error :: ops_write.Error
-Token_Kind :: ops_write.Token_Kind
 Refused :: ops_write.Refused
 
 write :: proc(doc: ^tape.Document, spec := Spec.Html, opts := Write_Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
@@ -24,31 +23,6 @@ write :: proc(doc: ^tape.Document, spec := Spec.Html, opts := Write_Options{}, a
 
 write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Html, opts := Write_Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: Write_Error) {
 	return ops_write.to_sink_raw(sink, doc, u8(spec), opts, allocator, write_out)
-}
-
-// Streaming HTML5 token writer over `write.Tape_Writer`.
-Writer :: struct {
-	tw: ops_write.Tape_Writer,
-}
-
-@(require_results)
-writer_start :: proc(w: ^Writer, spec := Spec.Html, opts := Write_Options{}, sink := io.Writer{}, allocator := context.allocator) -> Write_Error {
-	write_check(u8(spec), opts) or_return
-	return ops_write.tape_writer_start(&w.tw, u8(spec), opts, sink, allocator, write_out)
-}
-
-@(require_results)
-token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
-	return ops_write.token_tape_take(&w.tw.tokens, kind, text)
-}
-
-@(require_results)
-writer_end :: proc(w: ^Writer) -> (text: []u8, err: Write_Error) {
-	return ops_write.tape_writer_end(&w.tw)
-}
-
-writer_drop :: proc(w: ^Writer) {
-	ops_write.tape_writer_drop(&w.tw)
 }
 
 @(private = "file")
@@ -354,7 +328,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PAIRS: bool) {
 		}
 		if !ok { return }
 		level := parent.level + 1
-		if name_raw == TEXT_KEY {
+		if name_raw == tape.TEXT_KEY {
 			if step.kind == .Open { fail_node(w, step.node); return }
 			text, tok := ops_write.scalar_text(w, step.node, &buf)
 			if !tok { fail_node(w, step.node); return }

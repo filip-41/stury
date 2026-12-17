@@ -238,7 +238,7 @@ MOCK_BIN_FMT := tape.Format {
 }
 
 // ---------------------------------------------------------------------------
-// Synthetic Document builder (thin wrappers over `test/mock_tape`)
+// Synthetic Document builder (thin wrappers over `testkit/mock_tape`)
 // ---------------------------------------------------------------------------
 
 Doc_Builder  :: mt.Doc_Builder

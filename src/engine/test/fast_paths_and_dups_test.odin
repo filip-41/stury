@@ -223,7 +223,11 @@ conditional_whole_edge_cases :: proc(t: ^testing.T) {
 		dec_csv := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines)
 		testing.expect_value(t, dec_csv.kind, engine.Route_Kind.Conditional_Whole)
 
-		plan.contract.hints.conditional.cmp.op = .None
+		for op in plan.contract.hints.conditional.pred_ops {
+			delete(op.cmp.path, plan.contract.allocator)
+		}
+		delete(plan.contract.hints.conditional.pred_ops, plan.contract.allocator)
+		plan.contract.hints.conditional.pred_ops = nil
 		pred_taint :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta) -> (bool, engine.Exec_Error) {
 			_ = ctx
 			_ = doc

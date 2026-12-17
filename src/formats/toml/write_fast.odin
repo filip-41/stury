@@ -11,8 +11,7 @@ import "stury:lib/ops/write"
 
 // Writable bytes ahead of `p` on the `write_tables_fast` path.
 @(private)
-WRITE_SLOP :: 512
-#assert(WRITE_SLOP <= write.ROOM_MAX)
+WRITE_SLOP :: write.FAST_WRITE_SLOP
 
 @(private = "file")
 range_has_facts :: proc "contextless" (doc: ^tape.Document, lo, hi: tape.Node_Index) -> bool #no_bounds_check {
@@ -27,34 +26,6 @@ range_has_facts :: proc "contextless" (doc: ^tape.Document, lo, hi: tape.Node_In
 		}
 	}
 	return l < len(facts) && facts[l].node < hi
-}
-
-@(private)
-fast_buf_reload :: #force_inline proc "contextless" (out: ^write.Out, oom: [^]u8) -> (buf, p, limit: [^]u8) #no_bounds_check {
-	if intrinsics.expect(out.err != nil || out.buf == nil, false) {
-		return oom, oom, oom
-	}
-	return out.buf, out.buf[out.cursor:], out.buf[max(out.size - WRITE_SLOP, 0):]
-}
-
-@(private = "file")
-fast_buf_grow :: #force_no_inline proc(out: ^write.Out, oom, buf, p: [^]u8, need: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-	if intrinsics.expect(out.err != nil, false) {
-		return oom, oom, oom
-	}
-	out.cursor = int(intrinsics.ptr_sub(p, buf))
-	q := write.room(out, need)
-	if intrinsics.expect(q == nil, false) {
-		return oom, oom, oom
-	}
-	return out.buf, q, out.buf[max(out.size - WRITE_SLOP, 0):]
-}
-
-@(private)
-fast_buf_sync :: #force_inline proc "contextless" (out: ^write.Out, buf, p: [^]u8) {
-	if out.err == nil {
-		out.cursor = int(intrinsics.ptr_sub(p, buf))
-	}
 }
 
 @(private = "file")
@@ -95,7 +66,7 @@ is_flat_array :: proc "contextless" (doc: ^tape.Document, nodes: [^]tape.Node, a
 put_key_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, nodes: [^]tape.Node, src: [^]u8, key: tape.Node_Index, buf0, p0, limit0: [^]u8) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
 	buf, p, limit = buf0, p0, limit0
 	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
+		buf, p, limit = write.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
 		if out.err != nil {
 			return buf, p, limit, false
 		}
@@ -108,15 +79,15 @@ put_key_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, nod
 		p[0], p[1], p[2] = ' ', '=', ' '
 		return buf, p[3:], limit, true
 	}
-	fast_buf_sync(out, buf, p)
+	write.fast_buf_sync(out, buf, p)
 	if !spell_key(t, key) {
 		return buf, p, limit, false
 	}
 	write.put(out, t.key)
 	put_str(t, " = ")
-	buf, p, limit = fast_buf_reload(out, oom)
+	buf, p, limit = write.fast_buf_reload(out, oom)
 	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
+		buf, p, limit = write.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
 	}
 	return buf, p, limit, out.err == nil && t.w.err == nil
 }
@@ -125,7 +96,7 @@ put_key_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, nod
 put_val_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, nodes: [^]tape.Node, src: [^]u8, val: tape.Node_Index, buf0, p0, limit0: [^]u8) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
 	buf, p, limit = buf0, p0, limit0
 	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
+		buf, p, limit = write.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
 		if out.err != nil {
 			return buf, p, limit, false
 		}
@@ -157,13 +128,13 @@ put_val_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, nod
 		p[0], p[1], p[2], p[3], p[4] = 'f', 'a', 'l', 's', 'e'
 		return buf, p[5:], limit, true
 	}
-	fast_buf_sync(out, buf, p)
+	write.fast_buf_sync(out, buf, p)
 	if !put_scalar(t, val) {
 		return buf, p, limit, false
 	}
-	buf, p, limit = fast_buf_reload(out, oom)
+	buf, p, limit = write.fast_buf_reload(out, oom)
 	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
+		buf, p, limit = write.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
 	}
 	return buf, p, limit, out.err == nil && t.w.err == nil
 }
@@ -172,7 +143,7 @@ put_val_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, nod
 put_flat_obj_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, doc: ^tape.Document, nodes: [^]tape.Node, src: [^]u8, at: tape.Node_Index, buf0, p0, limit0: [^]u8) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
 	buf, p, limit = buf0, p0, limit0
 	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
+		buf, p, limit = write.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
 		if out.err != nil {
 			return buf, p, limit, false
 		}
@@ -207,7 +178,7 @@ put_flat_obj_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8
 put_flat_array_fast :: #force_inline proc(t: ^Writing, out: ^write.Out, oom: [^]u8, doc: ^tape.Document, nodes: [^]tape.Node, src: [^]u8, at: tape.Node_Index, buf0, p0, limit0: [^]u8, $ALLOW_FLAT_OBJ: bool) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
 	buf, p, limit = buf0, p0, limit0
 	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
+		buf, p, limit = write.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
 		if out.err != nil {
 			return buf, p, limit, false
 		}
@@ -279,11 +250,11 @@ put_inline_container_fast :: #force_no_inline proc(t: ^Writing, out: ^write.Out,
 			return buf, p[1:], limit, true
 		}
 	}
-	fast_buf_sync(out, buf, p)
+	write.fast_buf_sync(out, buf, p)
 	if !put_member(t, Member{key = key, value = val}, 0) {
 		return buf, p, limit, false
 	}
-	buf, p, limit = fast_buf_reload(out, oom)
+	buf, p, limit = write.fast_buf_reload(out, oom)
 	return buf, p, limit, out.err == nil && t.w.err == nil
 }
 
@@ -312,9 +283,9 @@ put_table_fast :: proc(t: ^Writing, fc: ^Fast_Ctx, at: tape.Node_Index, stack: ^
 	path_to, first, via_to := len(t.path), len(t.pending), len(t.via)
 	at_n := &nodes[at]
 	if intrinsics.expect(at_n.kind != .Object || at_n.spelling & tape.CONTAINER_PARTIAL != 0, false) {
-		fast_buf_sync(out, buf, p)
+		write.fast_buf_sync(out, buf, p)
 		ok = put_table(t, at, stack, 0)
-		fc.buf, fc.p, fc.limit = fast_buf_reload(out, oom)
+		fc.buf, fc.p, fc.limit = write.fast_buf_reload(out, oom)
 		return ok
 	}
 	end := at + tape.Node_Index(at_n.n)
@@ -325,12 +296,12 @@ put_table_fast :: proc(t: ^Writing, fc: ^Fast_Ctx, at: tape.Node_Index, stack: ^
 		if intrinsics.expect(nodes[val].kind < .Array, true) {
 			when COMMENTS {
 				if intrinsics.expect(val <= max_fact && len(tape.facts_of(doc, val)) > 0, false) {
-					fast_buf_sync(out, buf, p)
+					write.fast_buf_sync(out, buf, p)
 					if !put_member(t, Member{key = key, value = val}, 0) {
 						fc.buf, fc.p, fc.limit = buf, p, limit
 						return false
 					}
-					buf, p, limit = fast_buf_reload(out, oom)
+					buf, p, limit = write.fast_buf_reload(out, oom)
 					continue
 				}
 			}
@@ -352,7 +323,7 @@ put_table_fast :: proc(t: ^Writing, fc: ^Fast_Ctx, at: tape.Node_Index, stack: ^
 		// Container value: inline array/table, dotted table, or deferred section/AoT.
 		deferred, listed := defer_table(t, Member{key = key, value = val})
 		if !listed {
-			fast_buf_sync(out, buf, p)
+			write.fast_buf_sync(out, buf, p)
 			fc.buf, fc.p, fc.limit = buf, p, limit
 			return false
 		}
@@ -367,9 +338,9 @@ put_table_fast :: proc(t: ^Writing, fc: ^Fast_Ctx, at: tape.Node_Index, stack: ^
 	}
 	when COMMENTS {
 		if at != t.root && intrinsics.expect(at <= max_fact && len(tape.facts_of(doc, at)) > 0, false) {
-			fast_buf_sync(out, buf, p)
+			write.fast_buf_sync(out, buf, p)
 			put_comments(t, at, .Comment_Foot, 0)
-			buf, p, limit = fast_buf_reload(out, oom)
+			buf, p, limit = write.fast_buf_reload(out, oom)
 		}
 	}
 	fc.buf, fc.p, fc.limit = buf, p, limit
@@ -377,7 +348,7 @@ put_table_fast :: proc(t: ^Writing, fc: ^Fast_Ctx, at: tape.Node_Index, stack: ^
 		return true
 	}
 	if !push_table_frame(t, stack, Table_Frame{lo = first, cursor = first, end = len(t.pending), path_to = path_to, via_to = via_to}) {
-		fast_buf_sync(out, buf, p)
+		write.fast_buf_sync(out, buf, p)
 		return false
 	}
 	return true
@@ -407,7 +378,7 @@ write_tables_fast :: proc(t: ^Writing, root: tape.Node_Index, allocator: runtime
 			write.put_byte(out, '\n')
 		}
 	}
-	buf, p, limit := fast_buf_reload(out, oom_ptr)
+	buf, p, limit := write.fast_buf_reload(out, oom_ptr)
 	fc := Fast_Ctx{out = out, oom = oom_ptr, doc = doc, nodes = nodes, src = src, buf = buf, p = p, limit = limit, max_fact = max_fact_node}
 	if !put_table_fast(t, &fc, root, &stack, COMMENTS) {
 		return
@@ -416,7 +387,7 @@ write_tables_fast :: proc(t: ^Writing, root: tape.Node_Index, allocator: runtime
 	for t.w.err == nil && out.err == nil {
 		elem_node, arr_node, _, is_elem, implicit_skip, has_next, pok := next_pending_table(t, &stack)
 		if !pok {
-			fast_buf_sync(out, buf, p)
+			write.fast_buf_sync(out, buf, p)
 			return
 		}
 		if !has_next {
@@ -431,7 +402,7 @@ write_tables_fast :: proc(t: ^Writing, root: tape.Node_Index, allocator: runtime
 			}
 			if !header_commented && len(t.path) <= 240 {
 				if uintptr(p) > uintptr(limit) {
-					buf, p, limit = fast_buf_grow(out, oom_ptr, buf, p, WRITE_SLOP)
+					buf, p, limit = write.fast_buf_grow(out, oom_ptr, buf, p, WRITE_SLOP)
 					if out.err != nil {
 						return
 					}
@@ -458,9 +429,9 @@ write_tables_fast :: proc(t: ^Writing, root: tape.Node_Index, allocator: runtime
 				p[0] = '\n'
 				p = p[1:]
 			} else {
-				fast_buf_sync(out, buf, p)
+				write.fast_buf_sync(out, buf, p)
 				put_table_header(t, elem_node, arr_node, 0, is_elem)
-				buf, p, limit = fast_buf_reload(out, oom_ptr)
+				buf, p, limit = write.fast_buf_reload(out, oom_ptr)
 			}
 			t.wrote = true
 		}
@@ -470,7 +441,7 @@ write_tables_fast :: proc(t: ^Writing, root: tape.Node_Index, allocator: runtime
 		}
 		buf, p, limit = fc.buf, fc.p, fc.limit
 	}
-	fast_buf_sync(out, buf, p)
+	write.fast_buf_sync(out, buf, p)
 	when COMMENTS {
 		if t.w.err == nil && out.err == nil {
 			put_comments(t, root, .Comment_Foot, 0)

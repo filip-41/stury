@@ -63,63 +63,6 @@ load_run :: #force_no_inline proc(
 	return model.load_stream_one(mv, src, &FORMATS[S], out, sink, opts, walk_opts, allocator, H, walk, build_fb)
 }
 
-// One-shot partial decode of JSON, JSONC, or JSON5 prefix `src` into `out` under compiled model `m`.
-// Open containers defer close-only checks while closed containers and scalars validate eagerly;
-// if the root value closed, trailing bytes are validated before returning `.Complete`.
-// `Partial_Result.complete` is caller-owned (free via `model.destroy(&res.complete, allocator)` when the root struct has >128 fields).
-@(require_results)
-load_partial :: #force_inline proc(
-	m: ^model.Model($T), src: []u8, out: ^T, spec := Spec.Json,
-	sink: ^model.Sink = nil, opts := model.Load_Opts{}, allocator := context.allocator,
-) -> model.Partial_Result {
-	if spec > max(Spec) {
-		return {status = .Error, err = model.Model_Error{kind = .Bad_Option, want = {text = "spec"}}}
-	}
-	return model.load_partial(m, src, &FORMATS[spec], reads(spec), out, sink, opts, nil, allocator)
-}
-
-// Feeds window `src` (starting at whole-stream offset `from`) into an initialized `model.Partial_Stream(T)`.
-// Set `last = true` on the final chunk so trailing bytes and root closure are judged.
-// Both `Partial_Result.open` and `Partial_Result.complete` borrow storage from `st` until the next feed or `model.destroy(&st)`.
-@(require_results)
-partial_feed :: #force_inline proc(
-	st: ^model.Partial_Stream($T), src: []u8, from: u64 = 0, last := false, spec := Spec.Json,
-) -> model.Partial_Result {
-	if st == nil {
-		return {status = .Error, err = model.Model_Error{kind = .Bad_Option, want = {text = "stream"}}}
-	}
-	return partial_feed_raw(&st.core, src, from, last, spec)
-}
-
-@(private = "file")
-partial_feed_raw :: #force_inline proc(
-	st: ^model.Partial_Stream_Core, src: []u8, from: u64, last: bool, spec: Spec,
-) -> model.Partial_Result {
-	hook.probe_stack(READ_STACK)
-	refuse := st.opts.dups == .Default || st.opts.dups == .Refuse
-	switch spec {
-	case .Json:  return partial_feed_run(st, src, from, last, .Json, model.Partial_Refusing_Hook) if refuse else partial_feed_run(st, src, from, last, .Json, model.Partial_Stream_Hook)
-	case .Jsonc: return partial_feed_run(st, src, from, last, .Jsonc, model.Partial_Refusing_Hook) if refuse else partial_feed_run(st, src, from, last, .Jsonc, model.Partial_Stream_Hook)
-	case .Json5: return partial_feed_run(st, src, from, last, .Json5, model.Partial_Refusing_Hook) if refuse else partial_feed_run(st, src, from, last, .Json5, model.Partial_Stream_Hook)
-	}
-	return {status = .Error, err = model.Model_Error{kind = .Bad_Option, want = {text = "spec"}}}
-}
-
-@(private = "file")
-partial_feed_run :: #force_no_inline proc(
-	st: ^model.Partial_Stream_Core, src: []u8, from: u64, last: bool, $S: Spec, $H: typeid,
-) -> model.Partial_Result {
-	walk_opts := Options{dups = st.opts.dups, budget = st.opts.budget, scratch = st.opts.scratch, pieces = &st.pieces}
-	build_fb :: proc(src: []u8, opts: Options, a: runtime.Allocator) -> (tape.Document, tape.Error) { return build(src, S, opts, a) }
-	walk :: proc(src: []u8, opts: Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		on :: #force_inline proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) { return model.loader_hook(h, s, t, number_value) }
-		o := opts
-		o.budget.nodes = 0
-		return piece_read(src, S, o, h, regs, a, ctx, on)
-	}
-	return model.partial_feed_one(st, src, from, last, &FORMATS[S], walk_opts, H, walk, build_fb)
-}
-
 // Dumps `v` according to compiled model `m` directly as JSON bytes in a buffer from `allocator`,
 // writing straight into the output buffer with no intermediate `tape.Document` (falling back to `model.dump`
 // when `wopts.sort_keys` or a non-root `wopts.node` is requested).
@@ -131,7 +74,7 @@ dump :: #force_inline proc(
 	if m == nil || v == nil { return nil, model.Model_Error{kind = .Bad_Option, want = {text = "value"}} }
 	if werr := check_write_opts(wopts); werr != nil { return nil, werr }
 	if wopts.sort_keys || wopts.node != tape.ROOT {
-		return model.dump(m, v, dump_write_json, opts, wopts, sink, allocator)
+		return model.dump_out(m, v, u8(Spec.Json), write_out, opts, wopts, sink, allocator)
 	}
 	return dump_raw(model.model_view(m), rawptr(v), {}, opts, wopts, sink, allocator)
 }
@@ -147,20 +90,10 @@ dump_to :: #force_inline proc(
 	if m == nil || v == nil { return model.Model_Error{kind = .Bad_Option, want = {text = "value"}} }
 	if werr := check_write_opts(wopts); werr != nil { return werr }
 	if wopts.sort_keys || wopts.node != tape.ROOT {
-		return model.dump_stream(w, m, v, dump_write_json_to, opts, wopts, sink, allocator)
+		return model.dump_to_out(w, m, v, u8(Spec.Json), write_out, opts, wopts, sink, allocator)
 	}
 	_, err := dump_raw(model.model_view(m), rawptr(v), w, opts, wopts, sink, allocator)
 	return err
-}
-
-@(private = "file")
-dump_write_json :: proc(doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator) -> ([]u8, tape.Facts, Write_Error) {
-	return write.to_buffer(doc, u8(Spec.Json), opts, allocator, write_out)
-}
-
-@(private = "file")
-dump_write_json_to :: proc(w: io.Writer, doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, Write_Error) {
-	return write.to_sink(w, doc, u8(Spec.Json), opts, allocator, write_out)
 }
 
 @(private = "file")
@@ -177,7 +110,7 @@ dump_raw :: proc(
 	stack_buf: [DUMP_STACK_BYTES]u8 = ---
 	fj: Fast_Json
 	defer fj.oom_scratch = nil
-	if oerr := write.fast_start_stack(&fj.fast, &stack_buf[0], DUMP_STACK_BYTES, dst, allocator); oerr != nil {
+	if _, oerr := write.fast_start(&fj.fast, nil, allocator, dst, stack_buf = stack_buf[:]); oerr != nil {
 		return nil, oerr
 	}
 	if intrinsics.expect(wopts.framing == .Seq, false) {

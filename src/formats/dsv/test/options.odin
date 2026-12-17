@@ -11,8 +11,8 @@ import "stury:testkit"
 @(private = "file")
 Read_As :: struct {
 	spec:    dsv.Spec,
-	options: dsv.Dsv_Options,
-	want:    dsv.Dsv_Options, // `options` with the spec's own delimiter in place of 0
+	options: tape.Dsv_Options,
+	want:    tape.Dsv_Options, // `options` with the spec's own delimiter in place of 0
 }
 
 @(private = "file")
@@ -31,7 +31,7 @@ READ_AS :: [?]Read_As {
 TEXT :: "a;b\n1;2\n;c\n3;4\n"
 
 @(private = "file")
-kept_options :: proc(t: ^testing.T, doc: ^dsv.Document, err: dsv.Error, want: dsv.Dsv_Options, name: string) {
+kept_options :: proc(t: ^testing.T, doc: ^tape.Document, err: tape.Error, want: tape.Dsv_Options, name: string) {
 	testing.expectf(t, err == nil, "%s: %v", name, err)
 	ext, tabular := doc.ext.format.(tape.Tabular_Ext)
 	testing.expectf(t, tabular && ext.options == want, "%s: kept %v, wanted %v", name, ext.options, want)
@@ -49,19 +49,19 @@ a_document_keeps_the_options_it_was_built_with :: proc(t: ^testing.T) {
 	for c in READ_AS {
 		opts := dsv.Options{format = c.options}
 		whole, werr := dsv.build(src, c.spec, opts)
-		defer dsv.destroy(&whole)
+		defer tape.destroy(&whole)
 		kept_options(t, &whole, werr, c.want, "whole")
-		pieces := dsv.Pieces{so_far = true, allocator = context.allocator}
-		defer dsv.destroy(&pieces)
+		pieces := tape.Pieces{so_far = true, allocator = context.allocator}
+		defer tape.destroy(&pieces)
 		cut := opts
 		cut.pieces = &pieces
 		part, perr := dsv.build(src[:9], c.spec, cut)
-		defer dsv.destroy(&part)
+		defer tape.destroy(&part)
 		kept_options(t, &part, perr, c.want, "pieces")
 		wide := opts
 		wide.runner = &pool.runner
 		many, merr := dsv.build(src, c.spec, wide)
-		defer dsv.destroy(&many)
+		defer tape.destroy(&many)
 		kept_options(t, &many, merr, c.want, "threads")
 	}
 }
@@ -73,7 +73,7 @@ reads_refuse_bad_options :: proc(t: ^testing.T) {
 	src := transmute([]u8)string("a\n")
 	for c in ([]struct {
 			spec: dsv.Spec,
-			opts: dsv.Dsv_Options,
+			opts: tape.Dsv_Options,
 			want: string,
 		}{{.Csv, {delimiter = '"'}, "delimiter"}, {.Csv, {delimiter = '\n'}, "delimiter"}, {.Tsv, {delimiter = 'n'}, "delimiter"}, {.Csv, {comment = ','}, "comment"}, {.Tsv, {comment = '\\'}, "comment"}}) {
 		want := tape.Error(tape.Bad_Option{c.want})
@@ -95,7 +95,7 @@ reads_refuse_bad_options :: proc(t: ^testing.T) {
 	testing.expect_value(t, dsv.validate(src, .Csv, {runner = &runner}), nil)
 	doc, err := dsv.build(src, .Csv, {runner = &runner})
 	testing.expect_value(t, err, nil)
-	dsv.destroy(&doc)
+	tape.destroy(&doc)
 }
 
 // A depth budget of one level holds the text but no record.
@@ -113,7 +113,7 @@ reads_keep_the_depth_budget :: proc(t: ^testing.T) {
 
 Bad_Byte :: struct {
 	spec:   dsv.Spec,
-	opts:   dsv.Dsv_Options,
+	opts:   tape.Dsv_Options,
 	option: string,
 }
 
@@ -151,6 +151,6 @@ reads_refuse_each_byte_a_spec_cannot_read :: proc(t: ^testing.T) {
 		testing.expectf(t, dsv.validate(src, c.spec, opts) == want, "%v %v: validate %v", c.spec, c.opts, dsv.validate(src, c.spec, opts))
 		doc, err := dsv.build(src, c.spec, opts)
 		testing.expectf(t, err == want && len(doc.nodes) == 0, "%v %v: build %v", c.spec, c.opts, err)
-		dsv.destroy(&doc)
+		tape.destroy(&doc)
 	}
 }

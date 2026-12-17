@@ -652,8 +652,11 @@ write_value_as_format :: proc(
 						}
 					}
 				} else if !wopts.sort_keys && !wopts.ascii && !wopts.jcs && entry.format == ov.base.format {
-					yopts, _ := wopts.format.(tape.Yaml_Options)
-					if cres, cerr := engine.reconcile_edit(h, ov, v, to, {indent = wopts.indent, tab = wopts.tab}, alloc, yopts); cerr == nil {
+					eopts := engine.Edit_Options{indent = wopts.indent, tab = wopts.tab}
+					if yopts, is_y := wopts.format.(tape.Yaml_Options); is_y {
+						eopts.format = yopts
+					}
+					if cres, cerr := engine.reconcile_edit(h, ov, v, to, eopts, alloc); cerr == nil {
 						defer engine.destroy_commit_result(&cres)
 						if sink_w.procedure != nil {
 							if write_all_to(sink_w, cres.bytes) { return true, "" }

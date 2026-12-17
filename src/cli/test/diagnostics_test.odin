@@ -87,9 +87,9 @@ stream_json_fault_snippets :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(r.stderr, "^\n"), r.stderr)
 	}
 
-	// 5. `--stream-errors` keeps stderr empty and emits error event on stdout.
+	// 5. `--stream --stream-errors` keeps stderr empty and emits error event on stdout.
 	{
-		r := invoke_str({"-c", "--stream-errors", "."}, "{\"a\": [1, @]}\n")
+		r := invoke_str({"-c", "--stream", "--stream-errors", "."}, "{\"a\": [1, @]}\n")
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stderr, "")

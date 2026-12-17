@@ -115,7 +115,7 @@ reads_agree_on_generated_documents :: proc(t: ^testing.T) {
 	defer delete(a.shapes)
 	state: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &state, 0x0a1)
-	infer := xml.Options{format = xml.Xml_Options{infer = true}}
+	infer := xml.Options{format = tape.Xml_Options{infer = true}}
 	for _ in 0 ..< testkit.rounds(40) {
 		src := random_document()
 		defer delete(src)

@@ -13,15 +13,15 @@ import "stury:formats/toml"
 
 // Paths into the texts: the root, members by name and index, from either end, and every child.
 @(private = "file")
-PIECE_PATHS := [?][]toml.Step {
+PIECE_PATHS := [?][]tape.Step {
 	{},
-	{toml.Name("a")},
-	{toml.Name("t"), toml.Name("b")},
-	{toml.Name("l"), toml.Index(0), toml.Name("n")},
-	{toml.Name("l"), toml.Index(-1)},
-	{toml.Name("u"), toml.Name("v"), toml.Name("c")},
-	{toml.All{}},
-	{toml.Name("t"), toml.All{}},
+	{tape.Name("a")},
+	{tape.Name("t"), tape.Name("b")},
+	{tape.Name("l"), tape.Index(0), tape.Name("n")},
+	{tape.Name("l"), tape.Index(-1)},
+	{tape.Name("u"), tape.Name("v"), tape.Name("c")},
+	{tape.All{}},
+	{tape.Name("t"), tape.All{}},
 }
 
 // Texts of tables written apart, arrays of tables, strings that run over lines, comments of every role and faults.
@@ -139,8 +139,8 @@ pieces_agree_on_generated_texts :: proc(t: ^testing.T) {
 pieces_keep_the_cut_statement :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)string("a = 1\n[t]\nb = 2\n[u]\nc = [1,\n 2]\n")
-	p := toml.Pieces{allocator = context.allocator}
-	defer toml.destroy(&p)
+	p := tape.Pieces{allocator = context.allocator}
+	defer tape.destroy(&p)
 	// The window ends inside the array of `c`.
 	cut := len(src) - 3
 	testing.expect_value(t, toml.validate(src[:cut], .Toml_1_0, {pieces = &p}), nil)
@@ -149,7 +149,7 @@ pieces_keep_the_cut_statement :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.keep, 19)
 	testing.expect_value(t, len(p.open), 1)
 	if len(p.open) == 1 {
-		testing.expect_value(t, p.open[0], toml.Step(toml.Name("u")))
+		testing.expect_value(t, p.open[0], tape.Step(tape.Name("u")))
 	}
 	p.from, p.last = p.keep, true
 	testing.expect_value(t, toml.validate(src[p.keep:], .Toml_1_0, {pieces = &p}), nil)
@@ -163,7 +163,7 @@ records_in_pieces_agree_with_whole_records :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	paths := PIECE_PATHS[:]
-	d, _ := toml.demand_of(paths, allocator = context.temp_allocator)
+	d, _ := tape.demand_of(paths, allocator = context.temp_allocator)
 	for text in PIECE_TEXTS {
 		src := transmute([]u8)text
 		singles := make([]int, len(src) + 1, context.temp_allocator)
@@ -196,8 +196,8 @@ pieces_oom_sweep_no_leak :: proc(t: ^testing.T) {
 	pieces_src := transmute([]u8)string("title = \"demo\"\n[a.b]\nx = [1, 2, 3]\n")
 	swp := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
 		src := (^[]u8)(data)^
-		p := toml.Pieces{last = true}
-		defer toml.destroy(&p)
+		p := tape.Pieces{last = true}
+		defer tape.destroy(&p)
 		_ = toml.validate(src, .Toml_1_1, {pieces = &p, scratch = a}, a)
 	}, &pieces_src)
 	testing.expectf(t, swp.bad == 0 && swp.refused >= 1, "pieces OOM sweep: %v", swp)

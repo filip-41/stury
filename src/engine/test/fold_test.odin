@@ -263,7 +263,7 @@ fold_single_doc_array_prefix_and_non_array_fallback :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.to_string(sb) == tc.want, "%s on %s: expected %q got %q", tc.filter, tc.src, tc.want, strings.to_string(sb))
 	}
 
-	// Explain & pin JSON roundtrip for `.Fold`, plus thread-equivalence with `.Spine_Parallel`.
+	// Explain output for `.Fold`.
 	{
 		p, errs := jq.compile(`length`)
 		testing.expect_value(t, len(errs), 0)
@@ -273,21 +273,10 @@ fold_single_doc_array_prefix_and_non_array_fallback :: proc(t: ^testing.T) {
 
 		dec := engine.decide(&plan.contract, json.Spec.Json, .Single, {avail_callbacks = {.Specified, .Emit_Total}})
 		testing.expect_value(t, dec.kind, engine.Route_Kind.Fold)
-		exp_txt := engine.explain(&plan.contract, &dec)
+		exp_txt := explain_str(&plan.contract, &dec)
 		defer delete(exp_txt)
 		testing.expect(t, strings.contains(exp_txt, "route: fold (hint=fold"))
 		testing.expect(t, strings.contains(exp_txt, "hint fold (count):"))
-
-		pin_json := engine.explain_pin_json(&dec)
-		defer delete(pin_json)
-		pin, pok := engine.parse_plan_pin_json(pin_json)
-		defer engine.destroy_plan_pin(&pin)
-		testing.expect(t, pok)
-		testing.expect_value(t, pin.route, "fold")
-		testing.expect_value(t, pin.hint, "fold")
-
-		spine_pin := engine.Plan_Pin{route = "spine_parallel", framing = "single", parallel = true, hint = "spine_split", demand_kind = pin.demand_kind, format = "json"}
-		testing.expect(t, engine.compare_plan_pin(spine_pin, pin, ignore_parallel = true))
 	}
 }
 
@@ -645,11 +634,8 @@ fold_regressions_multifile_dups_and_bad_callbacks :: proc(t: ^testing.T) {
 		testing.expect(t, dec_mem.kind != .Fold, ".Members with dups=.First must not route select to .Fold")
 
 		yaml_dups := transmute([]u8)string("a: 1\na: 2\n---\na: 3\n")
-		res_first, dec_y, out_first := run_slurp_fold_session(t, `first`, yaml.Spec.Yaml_1_2, .Concatenated, yaml_dups, read_opts = {dups = .First})
-		defer delete(out_first)
-		testing.expect_value(t, dec_y.kind, engine.Route_Kind.Fold)
-		testing.expect_value(t, res_first.err, engine.Exec_Error.Tainted)
-		testing.expect_value(t, len(out_first), 0)
+		dec_y_dups := engine.decide(&plan.contract, yaml.Spec.Yaml_1_2, .Concatenated, {slurp = true, dups = .First})
+		testing.expect(t, dec_y_dups.kind != .Fold, "YAML (.Cross_Record_Refs) with dups=.First must not route select to .Fold")
 
 		// Verify whole build of the same YAML with `.First` preserves `a: 1` (not `a: 2`),
 		// and default-dups YAML `-s first` / `-s last` works cleanly through `.Fold`.

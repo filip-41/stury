@@ -13,7 +13,6 @@ import "stury:lib/ops/typed"
 
 Plan :: typed.Plan
 Unmarshal_Options :: typed.Unmarshal_Options
-Raw :: typed.Raw
 Typed_Refusal :: typed.Typed_Refusal
 plan_destroy :: typed.plan_destroy
 

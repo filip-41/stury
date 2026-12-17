@@ -68,30 +68,6 @@ answer_text_eq :: proc "contextless" (doc: ^tape.Document, path_idx, hit: int, w
 	return pres == .Found && node_text_eq(doc, ni, want)
 }
 
-// Reports whether a `find` span answer is `.Found` and its raw slice equals `want`.
-span_eq :: proc "contextless" (src: []u8, ans: tape.Span_Answer, want: string) -> bool {
-	return ans.outcome == .Found && bytes_eq_str(src[ans.lo:ans.hi], want)
-}
-
-// Reports whether a `find` span answer is `.Found` and decodes under `f` as integer `want`.
-span_int_eq :: proc "contextless" (f: ^tape.Format, src: []u8, ans: tape.Span_Answer, want: u64) -> bool {
-	if ans.outcome != .Found {
-		return false
-	}
-	num, ok := tape.node_number(f, src, tape.answer_node(ans))
-	return ok && num.kind == .Int && num.bits == want
-}
-
-// Reports whether a `find` span answer is `.Found` and decodes under `f` to text `want`.
-span_text_eq :: proc "contextless" (f: ^tape.Format, src: []u8, ans: tape.Span_Answer, want: string) -> bool {
-	if ans.outcome != .Found {
-		return false
-	}
-	buf: [128]u8
-	s, ok := tape.node_text(f, src, tape.answer_node(ans), buf[:])
-	return ok && s == want
-}
-
 // Reports whether `node` in `doc` has namespace URI `want`.
 node_ns_eq :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Index, want: string) -> bool {
 	ns, p := tape.namespace(doc, node)

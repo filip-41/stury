@@ -124,7 +124,7 @@ dsv_edit_no_header_and_tsv :: proc(t: ^testing.T) {
 	dsv_expect(t, "a,b\nc,d\n", "a,b\nC2,d\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		_, e2 := edit.set_path(ov, {tape.Index(1), tape.Index(0)}, edit.val_string("C2"))
 		testing.expect(t, e2 == nil)
-	}, .Csv, {format = dsv.Dsv_Options{no_header = true}})
+	}, .Csv, {format = tape.Dsv_Options{no_header = true}})
 }
 
 @(test)
@@ -145,7 +145,7 @@ dsv_edit_infer_double_eof_unknown_col_comments_and_empty_cell :: proc(t: ^testin
 	// 1. `infer = true` keeps string `"123"` quoted so it reads back as a string, NOT a number!
 	dsv_expect(t, "k,v\na,1\n", "k,v\na,\"123\"\n", proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		_, _ = edit.set_path(ov, {tape.Index(0), tape.Name("v")}, edit.val_string("123"))
-	}, .Csv, {format = dsv.Dsv_Options{infer = true}})
+	}, .Csv, {format = tape.Dsv_Options{infer = true}})
 
 	// 2. Multiple EOF row inserts produce NO blank line, and unknown column key is refused!
 	dsv_expect(t, "a,b\n1,2\n", "a,b\n1,2\n3,4\n5,6\n", proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
@@ -163,7 +163,7 @@ dsv_edit_infer_double_eof_unknown_col_comments_and_empty_cell :: proc(t: ^testin
 		root_h, _ := edit.ensure_root(ov)
 		testing.expect(t, edit.set_fact(ov, root_h, .Comment, {"new header note"}, padded = true) == nil)
 		_, _ = edit.set_path(ov, {tape.Index(0), tape.Name("b")}, edit.val_string(""))
-	}, .Csv, {format = dsv.Dsv_Options{comment = '#'}})
+	}, .Csv, {format = tape.Dsv_Options{comment = '#'}})
 
 	// 4. Multi-cell `commit_document` splice (zero leak under Tracking_Allocator + exact node/byte parity).
 	dsv_expect_doc(t, "a,b,c\n1,2,3\n4,5,6\n", "a,b,c\nten,2,3\n4,5,sixty\n", proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
@@ -218,7 +218,7 @@ dsv_edit_root_array_replace :: proc(t: ^testing.T) {
 		c1, _ := edit.new_node(ov, edit.val_string("8"))
 		r0, _ := edit.new_node(ov, edit.val_array({c0, c1}))
 		testing.expect(t, edit.set(ov, root_h, edit.val_array({r0})) == nil)
-	}, .Csv, {format = dsv.Dsv_Options{no_header = true}})
+	}, .Csv, {format = tape.Dsv_Options{no_header = true}})
 }
 
 @(test)
@@ -252,11 +252,11 @@ dsv_edit_row_container_delta_and_cell_facts :: proc(t: ^testing.T) {
 		testing.expect(t, ierr == nil)
 		// Surviving base indices are 0 ("1") and 2 ("3"); inserted element is slot 3 ("9").
 		testing.expect(t, edit.reorder(ov, r0_h, {3, 2, 0}) == nil)
-	}, .Csv, {format = dsv.Dsv_Options{no_header = true}})
+	}, .Csv, {format = tape.Dsv_Options{no_header = true}})
 
 	// 4. Cell-level facts are recorded in `Commit_Result.dropped`.
 	{
-		cfg := Dsv_Cfg{.Csv, {format = dsv.Dsv_Options{comment = '#'}}}
+		cfg := Dsv_Cfg{.Csv, {format = tape.Dsv_Options{comment = '#'}}}
 		res, ok := testkit.run_edit(t, dsv_ops(&cfg), "a,b\n1,2\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 			cell_h, _ := edit.handle_for_base(ov, 2)
 			testing.expect(t, edit.set_fact(ov, cell_h, .Comment, {"cell note"}) == nil)
@@ -279,7 +279,7 @@ dsv_edit_row_container_delta_and_cell_facts :: proc(t: ^testing.T) {
 dsv_edit_reorder_comments_empty_order_and_delete_last_no_lf :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	cmt_opts := dsv.Options{format = dsv.Dsv_Options{comment = '#'}}
+	cmt_opts := dsv.Options{format = tape.Dsv_Options{comment = '#'}}
 
 	// 1. Row reorder preserves each row's leading comment.
 	dsv_expect(t, "a,b\n# c1\n1,2\n# c2\n3,4\n", "a,b\n# c2\n3,4\n# c1\n1,2\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
@@ -312,7 +312,7 @@ dsv_edit_reorder_comments_empty_order_and_delete_last_no_lf :: proc(t: ^testing.
 dsv_edit_bom_and_comment_edge_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	opts := dsv.Options{format = dsv.Dsv_Options{comment = '#'}}
+	opts := dsv.Options{format = tape.Dsv_Options{comment = '#'}}
 	cfg := Dsv_Cfg{.Csv, opts}
 
 	// 1. Root `.Comment` is inserted AFTER UTF-8 BOM so header column 0 is not corrupted.
@@ -325,8 +325,8 @@ dsv_edit_bom_and_comment_edge_cases :: proc(t: ^testing.T) {
 		reparsed, rerr := dsv.build(res.bytes, .Csv, opts)
 		testing.expect(t, rerr == nil)
 		defer tape.destroy_document(&reparsed)
-		_, p := dsv.member({doc = &reparsed}, 1, "a")
-		testing.expect_value(t, p, dsv.Presence.Found)
+		_, p := tape.member({doc = &reparsed}, 1, "a")
+		testing.expect_value(t, p, tape.Presence.Found)
 	}
 
 	// 2. Replacing an existing root `.Comment` right after a UTF-8 BOM preserves the BOM.
@@ -374,7 +374,7 @@ dsv_edit_direct_scalar_and_wide_header :: proc(t: ^testing.T) {
 		_, _ = edit.set_path(ov, {tape.Index(0), tape.Name("c")}, edit.Edit_Value{kind = .Uint, u = 42})
 		_, _ = edit.set_path(ov, {tape.Index(0), tape.Name("d")}, edit.val_bool(false))
 		_, _ = edit.set_path(ov, {tape.Index(0), tape.Name("e")}, edit.val_float(1.5))
-	}, .Csv, {format = dsv.Dsv_Options{infer = true}})
+	}, .Csv, {format = tape.Dsv_Options{infer = true}})
 
 	// 2. Wide 16-column header (> HEADER_HASH_MIN) uses O(W) hash index for object-row insert.
 	dsv_expect(
@@ -410,7 +410,7 @@ dsv_edit_direct_scalar_and_wide_header :: proc(t: ^testing.T) {
 @(test)
 dsv_edit_comment_prefix_in_non_first_column :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	opts := dsv.Options{format = dsv.Dsv_Options{comment = '#'}}
+	opts := dsv.Options{format = tape.Dsv_Options{comment = '#'}}
 
 	// Plain: column 1 accepts `#tag`, while column 0 still refuses `#tag`.
 	dsv_expect(t, "a,b\nx,y\n", "a,b\nx,#tag\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
@@ -488,7 +488,7 @@ dsv_edit_empty_cell_csv_default_vs_infer :: proc(t: ^testing.T) {
 	}
 
 	dsv_expect_doc(t, "a,b\nx,y\n", "a,b\n,y\n", set_a_empty, .Csv, {}, check_kinds = true)
-	dsv_expect_doc(t, "a,b\nx,y\n", "a,b\n\"\",y\n", set_a_empty, .Csv, {format = dsv.Dsv_Options{infer = true}}, check_kinds = true)
-	dsv_expect_doc(t, "a,b\nx,y\n", "a,b\n,y\n", set_a_null, .Csv, {format = dsv.Dsv_Options{infer = true}}, check_kinds = true)
+	dsv_expect_doc(t, "a,b\nx,y\n", "a,b\n\"\",y\n", set_a_empty, .Csv, {format = tape.Dsv_Options{infer = true}}, check_kinds = true)
+	dsv_expect_doc(t, "a,b\nx,y\n", "a,b\n,y\n", set_a_null, .Csv, {format = tape.Dsv_Options{infer = true}}, check_kinds = true)
 	dsv_expect_refusal(t, "a\tb\nx\ty\n", set_a_empty, .Unspellable_Value, .Tsv)
 }

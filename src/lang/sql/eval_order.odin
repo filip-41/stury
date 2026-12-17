@@ -595,7 +595,7 @@ finalize_output_rows :: proc(
 	run: ^Run,
 	s: ^Select_Stmt,
 	rows: ^[dynamic]Output_Row,
-	emit: Emit_Proc,
+	emit: query.Emit_Proc,
 	data: rawptr,
 ) -> query.Run_End {
 	h := run.h

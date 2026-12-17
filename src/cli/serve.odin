@@ -929,7 +929,7 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 	}
 
 	switch op_str {
-	case "query", "check", "convert", "fmt", "inspect", "diff", "edit":
+	case "query", "check", "fmt", "inspect", "diff", "edit":
 		if !serve_check_cancel_timeout(w, id_raw, op_str, alloc, req_cancel, req_timed_out) {
 			return
 		}
@@ -952,10 +952,8 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 		handle_query(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
 	case "check":
 		handle_check(srv, &doc, w, id_raw, alloc)
-	case "convert":
-		handle_convert(srv, &doc, w, id_raw, false, alloc)
 	case "fmt":
-		handle_convert(srv, &doc, w, id_raw, true, alloc)
+		handle_fmt(srv, &doc, w, id_raw, alloc)
 	case "inspect":
 		handle_inspect(srv, &doc, w, id_raw, alloc)
 	case "diff":

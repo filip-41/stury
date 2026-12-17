@@ -105,41 +105,6 @@ analyze_columnar_demand :: proc(
 	return plan
 }
 
-// Resolves the top-level row selector step (`path[0]`) for columnar `find` (Arrow and Parquet).
-// Returns `resolved = true` with `row_idx` in `[0, num_rows)` when a row is selected, or `resolved = false`
-// with an immediate `early` answer or `err`.
-@(require_results)
-resolve_columnar_row_step :: proc "contextless" (
-	step: tape.Step,
-	num_rows: i64,
-	allow_slice := true,
-) -> (row_idx: i64, early: tape.Span_Answer, err: tape.Error, resolved: bool) {
-	#partial switch s0 in step {
-	case tape.Index:
-		idx, ok := tape.index_in(i64(s0), u64(num_rows))
-		if !ok { return 0, {outcome = .Missing}, nil, false }
-		return i64(idx), {}, nil, true
-	case tape.All:
-		if num_rows == 0 { return 0, {outcome = .Missing}, nil, false }
-		return 0, {}, nil, true
-	case tape.Slice:
-		if !allow_slice { return 0, {}, tape.Bad_Option{"path"}, false }
-		lo := i64(s0.lo)
-		if lo < 0 { lo = max(num_rows + lo, 0) }
-		hi := num_rows
-		if h, ok := s0.hi.?; ok {
-			hi = i64(h)
-			if hi < 0 { hi = max(num_rows + hi, 0) }
-		}
-		if lo >= min(hi, num_rows) { return 0, {outcome = .Missing}, nil, false }
-		return lo, {}, nil, true
-	case tape.Name:
-		return 0, {kind = .Array, outcome = .Wrong_Kind}, nil, false
-	case:
-		return 0, {}, tape.Bad_Option{"path"}, false
-	}
-}
-
 // Validates flat-table node/memory budgets, allocates the node array, and initializes the root `.Array` node.
 // Shared by Arrow and Parquet flat `build` / `build_flat_parallel` paths.
 @(require_results)

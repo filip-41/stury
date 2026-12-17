@@ -17,7 +17,7 @@ eval_xml :: proc(t: ^testing.T, xml_src: string, expr: string, opts := xpath.Eva
 	doc, derr := xml.build(transmute([]u8)xml_src)
 	testing.expectf(t, derr == nil, "xml.build failed: %v", derr)
 	if derr != nil { return nil }
-	defer xml.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	prog, cerr := xpath.compile(expr, copts)
 	testing.expectf(t, cerr.kind == .None && prog != nil, "compile %q: %v", expr, cerr)
@@ -242,7 +242,7 @@ xpath_html_fold_budget_cancel_and_errors :: proc(t: ^testing.T) {
 	hsrc := `<HTML><BODY><DIV CLASS="Main"><A HREF="/x">Go</A></DIV></BODY></HTML>`
 	hdoc, herr := html.build(transmute([]u8)hsrc)
 	testing.expect(t, herr == nil)
-	defer html.destroy(&hdoc)
+	defer tape.destroy(&hdoc)
 
 	prog, cerr := xpath.compile(`//div[@class='Main']/a/@href`)
 	testing.expect(t, cerr.kind == .None)
@@ -306,7 +306,7 @@ xpath_depth_cbor_embed_and_ieee754_edges :: proc(t: ^testing.T) {
 	for _ in 0 ..< DEEP { strings.write_string(&b, "</a>") }
 	deep_doc, derr := xml.build(transmute([]u8)strings.to_string(b))
 	testing.expect(t, derr == nil)
-	defer xml.destroy(&deep_doc)
+	defer tape.destroy(&deep_doc)
 
 	p_cnt, cerr := xpath.compile(`count(//a)`)
 	testing.expect(t, cerr.kind == .None)
@@ -334,13 +334,13 @@ xpath_depth_cbor_embed_and_ieee754_edges :: proc(t: ^testing.T) {
 	// 2. Binary format (CBOR) decodes booleans & numbers properly (not raw wire bytes).
 	jdoc, jerr := json.build(transmute([]u8)string(`{"n":42,"ok":true,"no":false,"s":"hi"}`))
 	testing.expect(t, jerr == nil)
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 	cbor_bytes, _, cwerr := cbor.write(&jdoc)
 	testing.expect(t, cwerr == nil)
 	defer delete(cbor_bytes)
 	cdoc, cberr := cbor.build(cbor_bytes)
 	testing.expect(t, cberr == nil)
-	defer cbor.destroy(&cdoc)
+	defer tape.destroy(&cdoc)
 
 	p_cbor, pcerr := xpath.compile(`//n = 42 and string(//ok) = 'true' and string(//no) = 'false' and //n + 8 = 50`)
 	testing.expect(t, pcerr.kind == .None)
@@ -373,14 +373,14 @@ xpath_depth_cbor_embed_and_ieee754_edges :: proc(t: ^testing.T) {
 
 	books_doc, bkerr := xml.build(transmute([]u8)string(`<lib><book id="b1"><price>25</price></book><book id="b2"><price>5</price></book></lib>`))
 	testing.expect(t, bkerr == nil)
-	defer xml.destroy(&books_doc)
+	defer tape.destroy(&books_doc)
 	bdv, bdst := query.document_value(&h, books_doc, owned = false)
 	testing.expect(t, bdst == .Ok)
 	defer query.release(&h, bdv)
 
 	vars_doc, vderr := json.build(transmute([]u8)string(`{"id":"b1","min":10}`))
 	testing.expect(t, vderr == nil)
-	defer json.destroy(&vars_doc)
+	defer tape.destroy(&vars_doc)
 	vdv, vdst := query.document_value(&h, vars_doc, owned = false)
 	testing.expect(t, vdst == .Ok)
 	defer query.release(&h, vdv)
@@ -456,7 +456,7 @@ xpath_depth_cbor_embed_and_ieee754_edges :: proc(t: ^testing.T) {
 	testing.expect(t, uerr.kind == .None)
 	defer xpath.destroy_program(p_unb)
 	empty_doc, _ := xml.build(transmute([]u8)string(`<r/>`))
-	defer xml.destroy(&empty_doc)
+	defer tape.destroy(&empty_doc)
 	_, unb_end, _ := xpath.eval_nodes(p_unb, &empty_doc)
 	testing.expect_value(t, unb_end, query.Run_End.Failed)
 
@@ -480,11 +480,11 @@ xpath_overlay_var_ref_decodes_escapes :: proc(t: ^testing.T) {
 
 	xml_doc, xerr := xml.build(transmute([]u8)string(`<r/>`))
 	testing.expect(t, xerr == nil)
-	defer xml.destroy(&xml_doc)
+	defer tape.destroy(&xml_doc)
 
 	jdoc, jerr := json.build(transmute([]u8)string(`{"s":"a\nb\"c"}`))
 	testing.expect(t, jerr == nil)
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 
 	h: query.Heap
 	query.heap_init(&h, context.allocator)
@@ -569,7 +569,7 @@ xpath_text_origin_provenance :: proc(t: ^testing.T) {
 	xml_src := "<root>\n  <item>bolt</item>\n  <mix>hello <b>world</b></mix>\n</root>"
 	doc, derr := xml.build(transmute([]u8)xml_src)
 	testing.expect_value(t, derr, nil)
-	defer xml.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	h: query.Heap
 	query.heap_init(&h, context.allocator)

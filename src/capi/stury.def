@@ -37,33 +37,23 @@ EXPORTS
   stury_html_text_is_last
   stury_html_text_remove
   stury_inspect
-  stury_jq_compile
-  stury_jq_eval
-  stury_jq_free
-  stury_jsonpath_compile
-  stury_jsonpath_eval
-  stury_jsonpath_free
   stury_overlay_apply_jq
   stury_overlay_commit
   stury_overlay_del_path
   stury_overlay_free
   stury_overlay_new
   stury_overlay_set_json
-  stury_overlay_set_raw
+  stury_query_compile
+  stury_query_eval
+  stury_query_free
   stury_schema_check
   stury_schema_compile
   stury_schema_diff
   stury_schema_free
   stury_schema_infer
-  stury_sql_compile
-  stury_sql_eval
-  stury_sql_free
   stury_validate
   stury_version
   stury_write
-  stury_xpath_compile
-  stury_xpath_eval
-  stury_xpath_free
   stury_zstd_compress
   stury_zstd_decompress
   stury_zstd_dict_free

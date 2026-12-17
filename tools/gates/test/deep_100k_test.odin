@@ -83,8 +83,8 @@ is_depth_exceeded :: proc(err: tape.Error) -> bool {
 }
 
 // Exercises cross-cutting JSON public entry points at 100k depth on a 1 MiB stack
-// (validate/build/find/scan are covered by `json/test/stack_posix.odin`):
-// 0: default depth rejection (validate, build, find, scan)
+// (validate/build/scan are covered by `json/test/stack_posix.odin`):
+// 0: default depth rejection (validate, build, scan)
 // 1: build -> write round-trip (100k)
 // 2: build -> diff (identical & leaf-modified 100k docs)
 // 3: build -> edit (init + set_path + commit + commit_document)
@@ -104,10 +104,6 @@ run_json_100k :: proc(op: int, text: []u8) -> bool {
 		doc, berr := json.build(text)
 		tape.destroy(&doc)
 		if !is_depth_exceeded(berr) {
-			return false
-		}
-		_, ferr := json.find(text, path1[:])
-		if !is_depth_exceeded(ferr) {
 			return false
 		}
 		dem, derr := tape.demand_of({path1[:]})
@@ -402,7 +398,10 @@ run_jsonpath_100k :: proc(op: int, _: []u8) -> bool {
 			return false
 		}
 		cnt_def := Deep_Jp_Count{h = &h_def}
-		end_def := jsonpath.eval(prog, &h_def, root_def, deep_jp_count_cb, &cnt_def)
+		run_def: jsonpath.Run
+		jsonpath.run_init(&run_def, prog, &h_def)
+		end_def := jsonpath.run_value(&run_def, root_def, deep_jp_count_cb, &cnt_def)
+		jsonpath.run_destroy(&run_def)
 		query.release(&h_def, root_def)
 		if end_def != .Exceeded {
 			tape.destroy(&doc)
@@ -418,7 +417,10 @@ run_jsonpath_100k :: proc(op: int, _: []u8) -> bool {
 		}
 		defer query.release(&h, root)
 		cnt := Deep_Jp_Count{h = &h}
-		end := jsonpath.eval(prog, &h, root, deep_jp_count_cb, &cnt, {budget = {depth = DEEP_LIMIT}})
+		run: jsonpath.Run
+		jsonpath.run_init(&run, prog, &h, {budget = {depth = DEEP_LIMIT}})
+		defer jsonpath.run_destroy(&run)
+		end := jsonpath.run_value(&run, root, deep_jp_count_cb, &cnt)
 		return end == .Done && cnt.count == 1 && cnt.last == 42
 
 	case 3:
@@ -443,7 +445,10 @@ run_jsonpath_100k :: proc(op: int, _: []u8) -> bool {
 		}
 		defer query.release(&h, root)
 		cnt := Deep_Jp_Count{h = &h}
-		end := jsonpath.eval(prog, &h, root, deep_jp_count_cb, &cnt, {budget = {depth = DEEP_LIMIT}})
+		run: jsonpath.Run
+		jsonpath.run_init(&run, prog, &h, {budget = {depth = DEEP_LIMIT}})
+		defer jsonpath.run_destroy(&run)
+		end := jsonpath.run_value(&run, root, deep_jp_count_cb, &cnt)
 		return end == .Done && cnt.count == DEEP && cnt.last == 99
 	}
 	return false

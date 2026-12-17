@@ -7,6 +7,7 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
 // Format writer proc matching `write.to_buffer` / `write.to_sink`.
+@(private)
 Write_Out_Proc :: #type proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: write.Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error)
 
 // Dumps `v` under compiled model `m` into a newly allocated buffer via a format's `write_out` proc.

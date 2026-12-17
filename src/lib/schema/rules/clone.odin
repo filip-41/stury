@@ -515,25 +515,29 @@ graft_meta :: proc(into, from: ^Description, nb: Node_Index, ob: i32, own: bool)
 				}
 			}
 			into.ext = Sql_Table_Ext{
-				schema_name    = sname,
-				table_name     = tname,
-				checks         = checks,
-				primary_key    = pk,
-				unique_columns = uniq,
-				foreign_keys   = fks,
+				schema_name       = sname,
+				table_name        = tname,
+				checks            = checks,
+				primary_key       = pk,
+				unique_columns    = uniq,
+				foreign_keys      = fks,
+				uncompiled_checks = e.uncompiled_checks,
+				table_count       = e.table_count,
 			}
 		case Xml_Schema_Ext:
 			tns := keep_text(into, e.target_namespace, own) or_return
+			rel := keep_text(into, e.root_element, own) or_return
+			rc := e.root_candidates
 			cms := clone_xml_cms(into, e.content_models, nil, ob, own, a) or_return
-			into.ext = Xml_Schema_Ext{target_namespace = tns, content_models = cms}
+			into.ext = Xml_Schema_Ext{target_namespace = tns, root_element = rel, root_candidates = rc, content_models = cms}
 			awcs := clone_xml_attr_wcs(into, e.attr_wildcards, nil, ob, own, a) or_return
-			into.ext = Xml_Schema_Ext{target_namespace = tns, content_models = cms, attr_wildcards = awcs}
+			into.ext = Xml_Schema_Ext{target_namespace = tns, root_element = rel, root_candidates = rc, content_models = cms, attr_wildcards = awcs}
 			gels := clone_xml_decls(into, e.global_elements, nil, nb, own, a) or_return
-			into.ext = Xml_Schema_Ext{target_namespace = tns, content_models = cms, attr_wildcards = awcs, global_elements = gels}
+			into.ext = Xml_Schema_Ext{target_namespace = tns, root_element = rel, root_candidates = rc, content_models = cms, attr_wildcards = awcs, global_elements = gels}
 			gats := clone_xml_decls(into, e.global_attrs, nil, nb, own, a) or_return
-			into.ext = Xml_Schema_Ext{target_namespace = tns, content_models = cms, attr_wildcards = awcs, global_elements = gels, global_attrs = gats}
+			into.ext = Xml_Schema_Ext{target_namespace = tns, root_element = rel, root_candidates = rc, content_models = cms, attr_wildcards = awcs, global_elements = gels, global_attrs = gats}
 			types := clone_xml_types(into, e.types, nil, nb, own, a) or_return
-			into.ext = Xml_Schema_Ext{target_namespace = tns, content_models = cms, attr_wildcards = awcs, global_elements = gels, global_attrs = gats, types = types}
+			into.ext = Xml_Schema_Ext{target_namespace = tns, root_element = rel, root_candidates = rc, content_models = cms, attr_wildcards = awcs, global_elements = gels, global_attrs = gats, types = types}
 		}
 	} else if fe, ok_f := from.ext.(Xml_Schema_Ext); ok_f {
 		if ie, ok_i := into.ext.(Xml_Schema_Ext); ok_i {

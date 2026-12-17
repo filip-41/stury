@@ -17,23 +17,22 @@ nested_in_root :: proc(n: int, objects: bool) -> string {
 	return strings.concatenate({"[", strings.repeat(open, n - 1, context.temp_allocator), "0", strings.repeat(close, n - 1, context.temp_allocator), ",0]"}, context.temp_allocator)
 }
 
-// Reads the nested text five ways, a verdict, a document, the value at the last index of each level, a scan and a typed read, and
+// Reads the nested text four ways, a verdict, a document, a scan and a typed read, and
 // `testkit.deep_read`'s ways, which take the records of the innermost container.
 read_nested :: proc(read: int, text: []u8) -> bool {
 	opts := json.Options{budget = {depth = 200_000}}
 	if read < testkit.DEEP_CORE_READS {
 		objects := text[1] == '{'
 		at: []tape.Step
-		if read == 6 {
+		if read == 5 {
 			at = make([]tape.Step, ((len(text) + 1) / 6 if objects else (len(text) - 3) / 2) - 1, context.temp_allocator)
 			for &step, k in at {
 				step = tape.Name("a") if objects && k > 0 else tape.Index(0)
 			}
 		}
-		find_path := [1]tape.Step{tape.Index(-2)}
 		scan_paths := [2][]tape.Step{{tape.Index(-2)}, {tape.All{}}}
 		deep_paths := [2][]tape.Step{{tape.Descend{}, tape.Index(0)}, {tape.Descend{}, tape.Name("a")}}
-		return testkit.deep_core_read(read, json.reads(.Json), json.as(.Json), text, opts, find_path[:], scan_paths[:], deep_paths[:], .Members if objects else .Elements, at)
+		return testkit.deep_core_read(read, json.reads(.Json), json.as(.Json), text, opts, scan_paths[:], deep_paths[:], .Members if objects else .Elements, at)
 	}
 	v: testkit.Value
 	err := json.unmarshal(text, &v, opts = opts)

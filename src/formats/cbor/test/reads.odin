@@ -7,7 +7,7 @@ import "stury:formats/cbor"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
-// What the reads give: tags as facts, the values of numbers, the policy for repeated keys, the spans of find answers,
+// What the reads give: tags as facts, the values of numbers, the policy for repeated keys,
 // and the hook protocol.
 
 // A tag is a fact of the value after it, in a build and in a scan that keeps facts, and its number is the tag's.
@@ -21,45 +21,21 @@ tags_are_facts_of_their_values :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(doc.facts), 3)
 	testing.expect(t, doc.present == {.Tag_Number})
 	want := [?]struct {
-		node: cbor.Node_Index,
+		node: tape.Node_Index,
 		tag:  u64,
 	}{{2, 55799}, {2, 1}, {4, 2}}
 	for w, i in want {
 		f := doc.facts[i]
-		n, fok := cbor.fact_number(&doc, f)
+		n, fok := tape.fact_number(&doc, f)
 		testing.expectf(t, fok && f.kind == .Tag_Number && f.node == w.node && n.bits == w.tag, "fact %d: %v %v (ok=%v)", i, f, n, fok)
 	}
 	demand, derr := tape.demand_of([][]tape.Step{{tape.Name("b")}}, facts = true, allocator = context.temp_allocator)
 	testing.expect_value(t, derr, nil)
 	part, serr := cbor.scan(src, &demand, allocator = context.temp_allocator)
 	testing.expect_value(t, serr, nil)
-	at, pres, aok := cbor.answer({doc = &part}, 0, 0)
+	at, pres, aok := tape.answer({doc = &part}, 0, 0)
 	testing.expectf(t, pres == .Found && aok && len(part.facts) == 1, "answer: pres=%v ok=%v facts=%d", pres, aok, len(part.facts))
 	testing.expect(t, part.facts[0].node == at && part.facts[0].kind == .Tag_Number)
-}
-
-// A find answer's span holds the value's item: a string's head before its payload and an indefinite string's break.
-@(test)
-answers_span_their_items :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	src := testkit.hex("84 63 616263 5f 41 01 ff 9f 01 ff 18 64")
-	for c in ([?]struct {
-			index:          int,
-			lo, hi:         u64,
-			head, tail:     u8,
-			kind:           cbor.Kind,
-		}{{0, 1, 5, 1, 0, .String}, {1, 5, 9, 1, 1, .Bytes}, {2, 9, 12, 0, 0, .Array}, {3, 12, 14, 0, 0, .Number}}) {
-		a, err := cbor.find(src, {tape.Index(c.index)})
-		testing.expect_value(t, err, nil)
-		testing.expectf(t, a.lo == c.lo && a.hi == c.hi && a.head == c.head && a.tail == c.tail && a.kind == c.kind, "%d: %v", c.index, a)
-	}
-	a, aerr := cbor.find(src, {tape.Index(0)})
-	testing.expect_value(t, aerr, nil)
-	node := cbor.answer_node(a)
-	buf: [8]u8
-	s, sok := cbor.node_text(cbor.as(.Cbor), src, node, buf[:])
-	testing.expectf(t, sok && s == "abc", "got %q (ok=%v)", s, sok)
 }
 
 // A container closes where its last item and its break end, the break of an indefinite container counted.
@@ -71,7 +47,7 @@ containers_keep_their_style :: proc(t: ^testing.T) {
 	doc, err := cbor.build(src, allocator = context.temp_allocator)
 	testing.expect_value(t, err, nil)
 	ends := [?]struct {
-		at:  cbor.Node_Index,
+		at:  tape.Node_Index,
 		end: u64,
 	}{{0, 10}, {1, 9}, {3, 8}, {5, 7}, {6, 10}}
 	for e in ends {
@@ -114,7 +90,7 @@ tag_facts_give_the_tag_numbers :: proc(t: ^testing.T) {
 	}
 	for c in cases {
 		doc, err := cbor.build(testkit.hex(c.text))
-		defer cbor.destroy(&doc)
+		defer tape.destroy(&doc)
 		if !testing.expectf(t, err == nil, "%s: %v", c.text, err) {
 			continue
 		}
@@ -122,7 +98,7 @@ tag_facts_give_the_tag_numbers :: proc(t: ^testing.T) {
 		testing.expect_value(t, doc.present, tape.Facts{.Tag_Number} if len(c.tags) > 0 else {})
 		got := make([dynamic]u64, context.temp_allocator)
 		for f in doc.facts {
-			if f.node == cbor.ROOT && f.kind == .Tag_Number {
+			if f.node == tape.ROOT && f.kind == .Tag_Number {
 				n, ok := tape.fact_number(&doc, f)
 				testing.expect(t, ok)
 				append(&got, n.bits)
@@ -140,26 +116,29 @@ skipping_reads_the_answer :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	src := testkit.hex("a3 61 62 82 01 02 61 61 a1 01 f5 61 63 7f 61 78 ff")
 	path := []tape.Step{tape.Name("a"), tape.Name("1")}
-	answer, err := cbor.find(src, path, allocator = context.temp_allocator)
-	testing.expect_value(t, err, nil)
-	testing.expect_value(t, answer.outcome, tape.Presence.Found)
-	testing.expect_value(t, answer.kind, cbor.Kind.True)
 	demand, _ := tape.demand_of([][]tape.Step{path}, allocator = context.temp_allocator)
 	doc, serr := cbor.scan(src, &demand, allocator = context.temp_allocator)
 	testing.expect_value(t, serr, nil)
+	ans_idx, ans_pres, _ := tape.answer({doc = &doc}, 0, 0)
+	testing.expect_value(t, ans_pres, tape.Presence.Found)
+	testing.expect_value(t, doc.nodes[ans_idx].kind, tape.Kind.True)
 	testing.expect(t, len(doc.nodes) < 8, "the passed values are not nodes")
 
 	tail := testkit.hex("82 01 ff")
-	early, early_err := cbor.find(tail, {tape.Index(0)}, .Cbor, {stop_early = true})
+	d0, _ := tape.demand_of([][]tape.Step{{tape.Index(0)}}, allocator = context.temp_allocator)
+	early_doc, early_err := cbor.scan(tail, &d0, .Cbor, {stop_early = true}, allocator = context.temp_allocator)
 	testing.expect_value(t, early_err, nil)
-	testing.expect_value(t, early.outcome, tape.Presence.Found)
-	_, whole_err := cbor.find(tail, {tape.Index(0)})
+	_, early_pres, _ := tape.answer({doc = &early_doc}, 0, 0)
+	testing.expect_value(t, early_pres, tape.Presence.Found)
+	_, whole_err := cbor.scan(tail, &d0, .Cbor, allocator = context.temp_allocator)
 	testing.expect(t, whole_err != nil, "without stop_early the bytes past the answer are judged")
 
 	bad := testkit.hex("a2 61 62 61 c3 61 61 01")
-	_, bad_err := cbor.find(bad, {tape.Name("a")})
+	da, _ := tape.demand_of([][]tape.Step{{tape.Name("a")}}, allocator = context.temp_allocator)
+	_, bad_err := cbor.scan(bad, &da, allocator = context.temp_allocator)
 	testing.expect(t, bad_err != nil)
-	_, cut_err := cbor.find(bad[:3], {tape.Name("b")}, .Cbor, {stop_early = true})
+	db, _ := tape.demand_of([][]tape.Step{{tape.Name("b")}}, allocator = context.temp_allocator)
+	_, cut_err := cbor.scan(bad[:3], &db, .Cbor, {stop_early = true}, allocator = context.temp_allocator)
 	testing.expect(t, cut_err != nil)
 }
 

@@ -106,45 +106,12 @@ jq_compile_error_message :: proc(errors: []jq.Compile_Error, allocator := contex
 	return strings.to_string(b)
 }
 
-// Native jq and query-heap relational hash-join helpers.
-Join_Index_Mode :: jq.Join_Index_Mode
-
-jq_join_lookup_object :: proc(
-	h: ^query.Heap,
-	right_collection: query.Value,
-	key_prog: ^Jq_Program,
-	mode := Join_Index_Mode.Last,
-	hooks: ^jq.Hooks = nil,
-	globals: []query.Value = nil,
-	steps := 0,
-) -> (res: query.Value, status: query.Status) {
-	return jq.join_lookup_object(h, right_collection, key_prog.prog if key_prog != nil else nil, mode, hooks, globals, steps)
-}
-
-jq_join_hash_eval :: proc(
-	h: ^query.Heap,
-	left_collection: query.Value,
-	right_idx: ^query.Hash_Index,
-	left_key_prog: ^Jq_Program,
-	kind := query.Join_Kind.Inner,
-	combine := query.Join_Combine.Pair,
-	hooks: ^jq.Hooks = nil,
-	globals: []query.Value = nil,
-	steps := 0,
-) -> (res: query.Value, status: query.Status) {
-	return jq.join_hash_eval(h, left_collection, right_idx, left_key_prog.prog if left_key_prog != nil else nil, kind, combine, hooks, globals, steps)
-}
-
-hash_join_fields :: query.hash_join_fields
-
-// Multi-source auxiliary loading and streaming join execution over any format spec.
+// Multi-source auxiliary loading over any format spec.
 Aux_Source :: engine.Aux_Source
 Aux_Set :: engine.Aux_Set
 load_aux_sources :: engine.load_aux_sources
 aux_binding_for :: engine.aux_binding_for
 aux_binding_to_value :: engine.aux_binding_to_value
-aux_binding_hash_index :: engine.aux_binding_hash_index
-execute_with_sources :: engine.execute_with_sources
 
 // JSONPath frontend compile/destroy entry points.
 Jsonpath_Program :: jsonpath.Program

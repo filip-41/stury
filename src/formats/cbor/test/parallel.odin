@@ -5,6 +5,7 @@ import "core:math/rand"
 import "core:mem"
 import "core:testing"
 import "stury:formats/cbor"
+import "stury:lib/core/tape"
 import "stury:host"
 import "stury:testkit"
 
@@ -186,7 +187,7 @@ builds_on_pools_agree :: proc(t: ^testing.T) {
 	for spec in cbor.Spec {
 		for opts, oi in options {
 			want, werr := cbor.build(b[:], spec, opts)
-			defer cbor.destroy(&want)
+			defer tape.destroy(&want)
 			for &pool in pools {
 				if !testkit.threads_agree_against(t, cbor.reads(spec), cbor.as(spec), b[:], opts, &pool.runner, want, werr, "long") {
 					return

@@ -176,7 +176,7 @@ xpath_eval_budget_and_oom_classification :: proc(t: ^testing.T) {
 
 		doc_ok, berr := xml.build(transmute([]u8)doc_small)
 		testing.expect(t, berr == nil)
-		defer xml.destroy(&doc_ok)
+		defer stury.destroy(&doc_ok)
 
 		emit_rel :: proc(ctx: rawptr, v: query.Value) -> bool {
 			query.release((^query.Heap)(ctx), v)

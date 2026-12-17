@@ -119,7 +119,7 @@ cli_schema_diff_reports_key_changes :: proc(t: ^testing.T) {
 	v2 := write_tmp_file(t, dir, "v2.sql", transmute([]u8)string("CREATE TABLE users (id INT NOT NULL PRIMARY KEY, email TEXT UNIQUE, org_id INT REFERENCES orgs(id));\n")); defer delete(v2)
 
 	{
-		r := invoke({"diff", "--old-schema", v1, "--new-schema", v2}); defer run_out_destroy(&r)
+		r := invoke({"schema", "diff", v1, v2}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stdout, "primaryKey"), r.stdout)
 		testing.expect(t, strings.contains(r.stdout, "uniqueKeys"), r.stdout)
@@ -127,19 +127,14 @@ cli_schema_diff_reports_key_changes :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stdout, "org_id->orgs(id)"), r.stdout)
 	}
 	{
-		r := invoke({"schema", "diff", v1, v2}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stdout, "foreignKey"), r.stdout)
-	}
-	{
-		r := invoke({"schema", "diff", "--report", "ndjson", v1, v2}); defer run_out_destroy(&r)
+		r := invoke({"schema", "diff", "--report", "json", v1, v2}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stdout, `"keyword":"primaryKey"`), r.stdout)
 		testing.expect(t, strings.contains(r.stdout, `"keyword":"foreignKey"`), r.stdout)
 	}
 	// Identical schemas report nothing and exit clean.
 	{
-		r := invoke({"diff", "--old-schema", v2, "--new-schema", v2}); defer run_out_destroy(&r)
+		r := invoke({"schema", "diff", v2, v2}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, !strings.contains(r.stdout, "foreignKey"), r.stdout)
 	}
@@ -147,7 +142,7 @@ cli_schema_diff_reports_key_changes :: proc(t: ^testing.T) {
 	{
 		m1 := write_tmp_file(t, dir, "m1.sql", transmute([]u8)string("CREATE TABLE a (id INT NOT NULL);\nCREATE TABLE b (id INT NOT NULL, code TEXT);\n")); defer delete(m1)
 		m2 := write_tmp_file(t, dir, "m2.sql", transmute([]u8)string("CREATE TABLE a (id INT NOT NULL);\nCREATE TABLE b (id INT NOT NULL PRIMARY KEY, code TEXT UNIQUE);\n")); defer delete(m2)
-		r := invoke({"diff", "--old-schema", m1, "--new-schema", m2, "--table", "b"}); defer run_out_destroy(&r)
+		r := invoke({"schema", "diff", m1, m2, "--table", "b"}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stdout, "primaryKey: none -> \"id\""), r.stdout)
 		testing.expect(t, strings.contains(r.stdout, "uniqueKeys: none -> \"code\""), r.stdout)
@@ -189,7 +184,8 @@ cli_ddl_sheet_inputs :: proc(t: ^testing.T) {
 		rg := invoke({"fmt", "--to", "xlsx", src}); defer run_out_destroy(&rg)
 		testing.expect_value(t, rg.code, 0)
 		wb := write_tmp_file(t, dir, "emps.xlsx", transmute([]u8)rg.stdout); defer delete(wb)
-		r := invoke({"check", "--schema", ddl_p, "--table", "employees", "--sheet", "Employees", wb}); defer run_out_destroy(&r)
+		wb_emp := strings.concatenate({wb, "#Employees"}); defer delete(wb_emp)
+		r := invoke({"check", "--schema", ddl_p, "--table", "employees", wb_emp}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stderr, "foreign key constraint failed"), r.stderr)
 	}
@@ -335,7 +331,7 @@ cli_ddl_compat_parallel_and_baseline :: proc(t: ^testing.T) {
 		{w2, w1, "backward", 0, "", ""},
 		{w2, w1, "forward", 1, "", ""},
 	}) {
-		r := invoke({"diff", "--old-schema", cc.old_s, "--new-schema", cc.new_s, "--compat", cc.mode}); defer run_out_destroy(&r)
+		r := invoke({"schema", "diff", cc.old_s, cc.new_s, "--compat", cc.mode}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, cc.want_code)
 		if cc.sub1 != "" { testing.expect(t, strings.contains(r.stdout, cc.sub1) && strings.contains(r.stdout, cc.sub2), r.stdout) }
 	}
@@ -343,7 +339,7 @@ cli_ddl_compat_parallel_and_baseline :: proc(t: ^testing.T) {
 	{
 		a := write_tmp_file(t, dir, "fa.sql", transmute([]u8)string("CREATE TABLE users (id INT NOT NULL, org_id INT REFERENCES ORGS);\nCREATE TABLE orgs (id INT NOT NULL PRIMARY KEY);\n")); defer delete(a)
 		b := write_tmp_file(t, dir, "fb.sql", transmute([]u8)string("CREATE TABLE users (id INT NOT NULL, org_id INT REFERENCES orgs(ID));\nCREATE TABLE orgs (id INT NOT NULL PRIMARY KEY);\n")); defer delete(b)
-		r := invoke({"diff", "--old-schema", a, "--new-schema", b, "--table", "users"}); defer run_out_destroy(&r)
+		r := invoke({"schema", "diff", a, b, "--table", "users"}); defer run_out_destroy(&r)
 		testing.expectf(t, r.code == 0, "fold-case/empty-ref diff failed: %s (out=%s err=%s)", r.stdout, r.stdout, r.stderr)
 		testing.expect(t, !strings.contains(r.stdout, "foreignKey"), r.stdout)
 	}

@@ -18,6 +18,7 @@ Spec :: enum u8 {
 
 Options :: tape.Options
 
+@(private)
 CAPS :: tape.Caps{.Rewalk, .Walks_Alone, .Binary}
 
 // MessagePack's detail of a fault's kind, in `tape.Fault.detail`.
@@ -104,9 +105,14 @@ as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 	return &FORMATS[spec] if spec <= max(Spec) else nil
 }
 
+// Writes a human-readable message for `err` using byte offsets (as MessagePack has no line numbers).
+error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> string {
+	return tape.error_message(buf, err, src, as(.Msgpack))
+}
+
 // Returns the `tape.Reads` dispatch table for `spec`, or nil when out of range.
 reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
-	return tape.format_reads(Spec, ID, validate, build, find, scan, Records, records_open, records_validate, records_find, records_scan) if spec <= max(Spec) else nil
+	return tape.format_reads(Spec, ID, validate, build, scan, Records, records_open, records_validate, records_next, records_scan) if spec <= max(Spec) else nil
 }
 
 // Authored `(head, tail)` bytes around scalar token `t`'s payload. Never reads `src` (callers may pass `nil`).
@@ -179,22 +185,6 @@ build :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{}, 
 	case .Compact:
 		if lax { return build_as(src, .Compact, true, opts, allocator) }
 		return build_as(src, .Compact, false, opts, allocator)
-	}
-	return {}, tape.Bad_Option{"spec"}
-}
-
-// Finds the first value reached by `path` in `src` without materializing a full document.
-@(require_results)
-find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Msgpack, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	hook.probe_stack(READ_STACK)
-	lax := tape.read_lax(opts)
-	switch spec {
-	case .Msgpack:
-		if lax { return find_as(src, path, .Msgpack, true, read, opts, allocator) }
-		return find_as(src, path, .Msgpack, false, read, opts, allocator)
-	case .Compact:
-		if lax { return find_as(src, path, .Compact, true, read, opts, allocator) }
-		return find_as(src, path, .Compact, false, read, opts, allocator)
 	}
 	return {}, tape.Bad_Option{"spec"}
 }
@@ -288,108 +278,4 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 		mark_dates(&doc)
 	}
 	return doc, err
-}
-
-@(private)
-find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	when LAX {
-		if opts.pieces != nil && tape.path_dups(&FORMATS[S], opts) {
-			return find_pieces(src, path, S, read, opts, caller)
-		}
-	}
-	rewalk :: proc "contextless" (h: ^ops_build.Finder, lo: u64) -> hook.Walk_Result {
-		return finder_rewalk(h, lo, S, LAX)
-	}
-	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.finder_hook)
-	}
-	return ops_build.read_find(src, path, &FORMATS[S], read, opts, caller, nil, rewalk, walk_fn)
-}
-
-@(private)
-finder_rewalk :: #force_inline proc "contextless" (h: ^ops_build.Finder, lo: u64, $S: Spec, $LAX: bool) -> hook.Walk_Result {
-	w := (^Walk(S, ops_build.Finder, LAX, ops_build.FINDER_CAPS))(h.walk)
-	at := lo
-	if intrinsics.expect(w.has_ext, false) {
-		at = finder_resolve_ext_lo(h, lo)
-	}
-	regs: hook.Regs
-	return walk_again(w, at, &regs, ops_build.finder_hook)
-}
-
-// Resolves the true MessagePack item start offset when `Finder` replays an element of an array that may contain
-// `ext`/Timestamp items (whose `Span_Answer.lo` points to their payload rather than their `ext` head).
-@(private = "file", cold)
-finder_resolve_ext_lo :: #force_no_inline proc "contextless" (h: ^ops_build.Finder, lo: u64) -> u64 #no_bounds_check {
-	if h.entered <= 0 {
-		return lo
-	}
-	src := h.src
-	arr_lo := h.opens[h.entered - 1]
-	if arr_lo >= u64(len(src)) {
-		return lo
-	}
-	b := src[arr_lo]
-	total, hl: u64
-	if b >= 0x90 && b <= 0x9f {
-		total, hl = u64(b & 0x0f), 1
-	} else if b == 0xdc || b == 0xdd {
-		wlen := arg_width(b)
-		ok: bool
-		total, ok = read_arg(src, arr_lo, wlen)
-		if !ok {
-			return lo
-		}
-		hl = u64(1 + wlen)
-	} else {
-		return lo
-	}
-	step := h.steps[h.entered - 1]
-	#partial switch s in step {
-	case tape.Index:
-		if s >= 0 {
-			return lo
-		}
-		from_end := u64(0) - u64(i64(s))
-		if from_end > total {
-			return lo
-		}
-		target := total - from_end
-		pos := arr_lo + hl
-		for e := u64(0); e < target; e += 1 {
-			next, ok := skip_mp_item(src, pos, u64(len(src)))
-			if !ok {
-				return lo
-			}
-			pos = next
-		}
-		return pos
-	case tape.Slice:
-		nt := i64(total)
-		from := max(i64(s.lo) + nt if s.lo < 0 else i64(s.lo), 0)
-		to := nt
-		if hi, bounded := s.hi.?; bounded {
-			to = i64(hi) + nt if hi < 0 else min(i64(hi), nt)
-		}
-		if s.limit > 0 && to - from > i64(s.limit) {
-			to = from + i64(s.limit)
-		}
-		pos := arr_lo + hl
-		for e := u64(0); e < total; e += 1 {
-			next, ok := skip_mp_item(src, pos, u64(len(src)))
-			if !ok {
-				return lo
-			}
-			if i64(e) >= from && i64(e) < to {
-				if pos == lo || (pos < lo && lo < next) {
-					return pos
-				}
-				if pos < lo && lo == next && src[pos] >= 0xc7 && src[pos] <= 0xc9 {
-					return pos
-				}
-			}
-			pos = next
-		}
-	}
-	return lo
 }

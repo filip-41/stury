@@ -88,10 +88,10 @@ malformed_xml_and_type_mismatch_errors :: proc(t: ^testing.T) {
 	}
 
 	// Bad options.
-	testing.expect_value(t, xml.unmarshal(transmute([]u8)string(`<r/>`), (^Doc)(nil)), xml.Error(xml.Bad_Option{"target"}))
+	testing.expect_value(t, xml.unmarshal(transmute([]u8)string(`<r/>`), (^Doc)(nil)), tape.Error(tape.Bad_Option{"target"}))
 	dummy: Doc
-	testing.expect_value(t, xml.unmarshal(transmute([]u8)string(`<r/>`), &dummy, xml.Spec(99)), xml.Error(xml.Bad_Option{"spec"}))
-	testing.expect_value(t, xml.unmarshal(transmute([]u8)string(`<r/>`), &dummy, opts = {format = xml.Xml_Options{arrays = .Schema}}), xml.Error(xml.Bad_Option{"format"}))
+	testing.expect_value(t, xml.unmarshal(transmute([]u8)string(`<r/>`), &dummy, xml.Spec(99)), tape.Error(tape.Bad_Option{"spec"}))
+	testing.expect_value(t, xml.unmarshal(transmute([]u8)string(`<r/>`), &dummy, opts = {format = tape.Xml_Options{arrays = .Schema}}), tape.Error(tape.Bad_Option{"format"}))
 
 	// Type mismatch refusals and paths.
 	Case :: struct {
@@ -153,7 +153,7 @@ budget_and_scratch_allocator :: proc(t: ^testing.T) {
 	{
 		v: Doc
 		e_depth := xml.unmarshal(transmute([]u8)string(`<root><row><name>a</name></row></root>`), &v, opts = {budget = {depth = 2}})
-		testing.expect_value(t, e_depth, xml.Error(tape.Exceeded{at = 11, kind = .Depth}))
+		testing.expect_value(t, e_depth, tape.Error(tape.Exceeded{at = 11, kind = .Depth}))
 
 		e_nodes := xml.unmarshal(src, &v, opts = {budget = {nodes = 10}})
 		ex_n, is_ex_n := e_nodes.(tape.Exceeded)
@@ -203,7 +203,7 @@ budget_and_scratch_allocator :: proc(t: ^testing.T) {
 	}
 
 	// 3. Budget.memory enforces tight limit with and without explicit scratch, with zero leaks.
-	exceeded := xml.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory})
+	exceeded := tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory})
 	for use_scratch in ([]bool{false, true}) {
 		st: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&st, context.allocator)
@@ -308,7 +308,7 @@ oom_safety_zero_leaks :: proc(t: ^testing.T) {
 			continue
 		}
 		oom_hits += 1
-		testing.expect_value(t, err, xml.Error(runtime.Allocator_Error.Out_Of_Memory))
+		testing.expect_value(t, err, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 		testing.expect_value(t, v.r.title, "keep")
 		testing.expect_value(t, len(track.allocation_map), 0)
 		testing.expect_value(t, len(track.bad_free_array), 0)

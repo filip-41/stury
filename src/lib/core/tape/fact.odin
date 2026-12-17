@@ -27,6 +27,7 @@ Fact :: struct {
 
 // What a fact holds past its span. Bits 4..7 are the format's: on an attribute, they map to bits 12..15 of its
 // value token (and of its name token when `.Name_Decodes` is set).
+@(private)
 Fact_Mark :: enum u8 {
 	Decodes,      // an attribute's value text is a decode of its bytes, read through `Format.decode`
 	Negative,     // a `.Tag_Number`'s number is `value_at` read as an `i32`

@@ -193,30 +193,6 @@ stury_overlay_free :: proc "c" (ov: ^edit.Overlay) {
 }
 
 @(export)
-stury_overlay_set_raw :: proc "c" (
-	a: ^Arena,
-	ov: ^edit.Overlay,
-	pointer: [^]u8,
-	pointer_len: c.size_t,
-	raw: [^]u8,
-	raw_len: c.size_t,
-) -> Err {
-	context = runtime.default_context()
-	raw_str, ok := c_string(raw, raw_len)
-	if !ok {
-		return err_static(.Invalid_Arg, "invalid raw value buffer or length")
-	}
-	alloc := runtime.default_allocator()
-	steps, owned, perr := resolve_overlay_pointer(ov, pointer, pointer_len, false, alloc)
-	if perr.code != .Ok { return perr }
-	defer free_pointer_steps(steps, &owned, alloc)
-	if _, serr := edit.set_path(ov, steps, edit.val_raw(raw_str)); serr != nil {
-		return err_from_edit(a, serr)
-	}
-	return err_ok()
-}
-
-@(export)
 stury_overlay_set_json :: proc "c" (
 	a: ^Arena,
 	ov: ^edit.Overlay,
@@ -339,17 +315,21 @@ stury_overlay_commit :: proc "c" (
 stury_overlay_apply_jq :: proc "c" (
 	a: ^Arena,
 	ov: ^edit.Overlay,
-	prog: ^stury.Jq_Program,
+	prog: ^Query_Handle,
 	budget: ^Budget,
 ) -> Err {
 	context = runtime.default_context()
 	if ov == nil {
 		return err_static(.Invalid_Arg, "null overlay")
 	}
-	if prog == nil {
-		return err_static(.Invalid_Arg, "null jq program")
+	if prog == nil || prog.lang != .Jq {
+		return err_static(.Invalid_Arg, "expected a compiled jq query")
 	}
-	res := stury.overlay_apply_jq(ov, prog, budget_from_c(budget), runtime.default_allocator())
+	jq_prog, ok := prog.prog.(^stury.Jq_Program)
+	if !ok || jq_prog == nil {
+		return err_static(.Invalid_Arg, "expected a compiled jq query")
+	}
+	res := stury.overlay_apply_jq(ov, jq_prog, budget_from_c(budget), runtime.default_allocator())
 	defer stury.query_result_destroy(&res)
 
 	if res.edit_err != nil {

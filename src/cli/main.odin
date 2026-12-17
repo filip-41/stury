@@ -112,7 +112,7 @@ same_file_path :: proc(a, b: string, alloc: runtime.Allocator) -> bool {
 	return paths_equal(a, b)
 }
 
-// An auxiliary output (`--quarantine`, `--plan-out`) must never point at an input:
+// An auxiliary output (`--quarantine`, `-o/--output`) must never point at an input:
 // the output is opened before the input is read, so a same-path typo destroys the source.
 @(private = "file", optimization_mode = "favor_size")
 auxiliary_output_conflict :: proc(o: ^Options, path, flag: string, alloc: runtime.Allocator) -> string {
@@ -156,8 +156,7 @@ should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> (use_
 	if opts.threads > 1 {
 		return true, 0
 	}
-	is_check := opts.command == .Check || (opts.command == .Schema && opts.schema_verb == .Check)
-	if (is_check || opts.command == .Fmt) && len(opts.files) >= 4 && !opts.unbuffered && !opts.explain_config && opts.budget.memory == 0 && opts.budget.steps == 0 && !paths_contain_stdin(opts.files[:]) {
+	if (opts.command == .Check || opts.command == .Fmt) && len(opts.files) >= 4 && !opts.unbuffered && !opts.explain_config && opts.budget.memory == 0 && opts.budget.steps == 0 && !paths_contain_stdin(opts.files[:]) {
 		return true, 0
 	}
 	max_sz := i64(0)
@@ -177,7 +176,7 @@ should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> (use_
 			continue
 		}
 		thresh := i64(4 << 20)
-		if is_check {
+		if opts.command == .Check {
 			_, fr := detect_file_spec(opts, p)
 			if fr == .Lines || fr == .Seq {
 				thresh = 128 << 10
@@ -283,19 +282,13 @@ run_with_options :: proc(
 		cfg_eff := opts^
 		cfg_eff.project_config = &cfg if cfg.loaded else nil
 		if cfg_eff.output_file != "" && cfg_eff.output_file != "-" {
-			if cfg_eff.config_action == .Init && os.exists(cfg_eff.output_file) {
-				if stderr_w.procedure != nil {
-					fmt.wprintf(stderr_w, "stury: config error: %s already exists\n", cfg_eff.output_file)
-				}
-				return EXIT_USAGE
-			}
 			out_af, ok := atomic_output_open(cfg_eff.output_file, stderr_w, alloc)
 			if !ok { return EXIT_USAGE }
-			code := run_config(&cfg_eff, os.to_writer(out_af.file), stderr_w, alloc, rctx, config_cwd)
+			code := run_config(&cfg_eff, os.to_writer(out_af.file), stderr_w, alloc, rctx)
 			if !atomic_output_finish(&out_af, code == EXIT_OK, stderr_w) { return EXIT_USAGE }
 			return code
 		}
-		return run_config(&cfg_eff, stdout_w, stderr_w, alloc, rctx, config_cwd)
+		return run_config(&cfg_eff, stdout_w, stderr_w, alloc, rctx)
 	}
 	use_out_file := opts.output_file != "" && opts.output_file != "-"
 	eff_stdout_is_tty := stdout_is_tty && !use_out_file
@@ -305,8 +298,7 @@ run_with_options :: proc(
 		return EXIT_USAGE
 	}
 	auto_walk_dir := config_cwd if config_cwd != "" else "."
-	is_check_cmd := opts.command == .Check || (opts.command == .Schema && opts.schema_verb == .Check)
-	if is_check_cmd && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == "" {
+	if opts.command == .Check && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == "" {
 		if cfg.loaded && (stdin_kind == .Tty || stdin_kind == .Null) {
 			append(&opts.files, auto_walk_dir)
 		} else if !cfg.loaded && stdin_kind == .Tty {
@@ -402,7 +394,7 @@ run_with_options :: proc(
 			return EXIT_USAGE
 		}
 	}
-	for aux in ([?]struct{path, flag: string}{{eff.quarantine, "--quarantine"}, {eff.plan_out, "--plan-out"}, {eff.output_file, "-o/--output"}}) {
+	for aux in ([?]struct{path, flag: string}{{eff.quarantine, "--quarantine"}, {eff.output_file, "-o/--output"}}) {
 		if msg := auxiliary_output_conflict(&eff, aux.path, aux.flag, alloc); msg != "" {
 			fmt.wprintf(stderr_w, "stury: error: %s\n", msg)
 			delete(msg, alloc)
@@ -591,10 +583,9 @@ run_process :: proc() -> int {
 		fmt.wprintf(stderr_w, "stury: %s\n", perr)
 		return EXIT_USAGE
 	}
-	is_check_cmd := opts.command == .Check || (opts.command == .Schema && opts.schema_verb == .Check)
 	need_stdin_kind := !opts.show_help && !opts.show_version && !opts.show_build_config && opts.command != .Completions && opts.command != .Config && opts.command != .Serve &&
 		((opts.command == .Run && (opts.repl || (opts.filter == nil && !opts.from_file))) ||
-		 (is_check_cmd && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == "") ||
+		 (opts.command == .Check && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == "") ||
 		 (opts.command == .Schema && opts.schema_verb == .Infer && len(opts.files) == 0 && opts.files_from == "") ||
 		 (opts.command == .Fmt && len(opts.files) == 0 && opts.files_from == "") ||
 		 (opts.command == .Inspect && len(opts.files) == 0 && opts.files_from == "") ||
@@ -614,7 +605,7 @@ run_process :: proc() -> int {
 	}
 	rctx := Run_Ctx{fast_exit = true}
 	code := run_with_options(&opts, nil, stdout_w, stderr_w, stdout_tty, stdin_kind, true, alloc, &rctx, stderr_is_tty = stderr_tty)
-	check_closed := !(opts.show_help || ((is_check_cmd || opts.check) && opts.report == .Lines) || opts.update_baseline_file != "" || opts.in_place || (opts.output_file != "" && opts.output_file != "-") || (opts.command == .Config && opts.check) || opts.command == .Serve) && !opts.show_build_config
+	check_closed := !(opts.show_help || ((opts.command == .Check || opts.check) && opts.report == .Lines) || opts.update_baseline_file != "" || opts.in_place || (opts.output_file != "" && opts.output_file != "-") || (opts.command == .Config && opts.check) || opts.command == .Serve) && !opts.show_build_config
 	if check_closed && !rctx.stdout_wrote && code != EXIT_USAGE {
 		if _, serr := os.fstat(os.stdout, alloc); serr != nil {
 			code = report_stdout_os_error(stderr_w, serr)

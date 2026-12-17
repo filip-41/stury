@@ -65,6 +65,7 @@ Dump_Scratch :: struct {
 }
 
 // Fast-key strategy for `dump_direct_raw`.
+@(private)
 Fast_Key_Mode :: enum u8 {
 	None,    // Always emit struct member names via `put_member_key`.
 	Wire,    // Copy clean raw ASCII wire names from `plan.wire_keys` via `put_fast_key` (CBOR, MessagePack).

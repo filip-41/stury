@@ -112,7 +112,7 @@ parquet_deep_nested_schema_iterative :: proc(t: ^testing.T) {
 	testing.expect_value(t, parquet.validate(file[:], .Parquet, deep_opts), nil)
 	doc, berr := parquet.build(file[:], .Parquet, deep_opts)
 	testing.expect_value(t, berr, nil)
-	defer parquet.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	// Walk all 500 levels down to `v` and verify value == 42.
 	r := tape.Reader{doc = &doc}
@@ -152,7 +152,7 @@ parquet_pruned_scan_missing_names :: proc(t: ^testing.T) {
 
 	jdoc, jerr := json.build(sb[:])
 	testing.expect_value(t, jerr, nil)
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 	pq, _, werr := parquet.write(&jdoc)
 	testing.expect_value(t, werr, nil)
 	defer delete(pq)
@@ -164,7 +164,7 @@ parquet_pruned_scan_missing_names :: proc(t: ^testing.T) {
 
 	doc_fast, serr1 := parquet.scan(pq, &dem_fast)
 	testing.expect_value(t, serr1, nil)
-	defer parquet.destroy(&doc_fast)
+	defer tape.destroy(&doc_fast)
 	testing.expect(t, doc_fast.partial != nil, "expected partial block")
 	testing.expect_value(t, len(doc_fast.partial.names), len("absent_col"))
 	rf := tape.Reader{doc = &doc_fast}
@@ -177,17 +177,15 @@ parquet_pruned_scan_missing_names :: proc(t: ^testing.T) {
 		testing.expect_value(t, mp_val, tape.Presence.Not_Loaded)
 	}
 
-	// Filtered scan with `All{limit > 0}` must preserve `.Missing` for demanded absent column
+	// Limited scan (`All{limit > 0}`) must preserve `.Missing` for demanded absent column
 	// and `.Not_Loaded` for pruned existing column `val`.
 	dem_c, derr2 := tape.demand_of({{tape.All{limit = 5}, tape.Name("id")}, {tape.All{limit = 5}, tape.Name("nonexistent")}})
 	testing.expect_value(t, derr2, nil)
 	defer tape.destroy(&dem_c)
 
-	preds := []parquet.Stat_Pred{{column = "id", op = .Ge, value = i64(10)}}
-	flt := parquet.Stat_Filter{preds = preds, filter_rows = true}
-	doc_c, serr2 := parquet.scan_filtered(pq, &dem_c, &flt)
+	doc_c, serr2 := parquet.scan(pq, &dem_c)
 	testing.expect_value(t, serr2, nil)
-	defer parquet.destroy(&doc_c)
+	defer tape.destroy(&doc_c)
 
 	rc := tape.Reader{doc = &doc_c}
 	row0, rp0 := tape.element(rc, tape.ROOT, 0)
@@ -243,13 +241,13 @@ parquet_oob_number_node_text :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	jdoc, jerr := json.build(transmute([]u8)string(`[{"n":1}]`))
 	testing.expect_value(t, jerr, nil)
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 	pq, _, werr := parquet.write(&jdoc)
 	testing.expect_value(t, werr, nil)
 	defer delete(pq)
 	doc, berr := parquet.build(pq)
 	testing.expect_value(t, berr, nil)
-	defer parquet.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	// Corrupt the numeric cell's `lo` past `len(doc.src)` and verify `tape.node_text` returns not-ok.
 	bad_node := tape.Node{lo = u64(len(doc.src)) + 100, n = 8, kind = .Number, role = .Value, spelling = doc.nodes[2].spelling}
@@ -258,9 +256,9 @@ parquet_oob_number_node_text :: proc(t: ^testing.T) {
 	testing.expect(t, !ok && s == "", "expected OOB number text_decoded to return false")
 }
 
-// Lax UTF-8 predicate matching U+FFFD and `find` rejecting mismatched uncompressed page sizes.
+// Lax UTF-8 predicate matching U+FFFD and rejecting mismatched uncompressed page sizes.
 @(test)
-parquet_lax_utf8_pred_and_find_page_size :: proc(t: ^testing.T) {
+parquet_lax_utf8_pred_and_page_size :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	// 1) Raw UTF8 BYTE_ARRAY page containing invalid UTF-8 byte `0xFF`.
 	page := make([dynamic]u8)
@@ -282,16 +280,23 @@ parquet_lax_utf8_pred_and_find_page_size :: proc(t: ^testing.T) {
 	pq_bad_utf8 := make_raw_single_col_parquet(6, "s", true, page[:], 1)
 	defer delete(pq_bad_utf8)
 
-	preds := []parquet.Stat_Pred{{column = "s", op = .Eq, value = "\ufffd"}}
-	flt := parquet.Stat_Filter{preds = preds, filter_rows = true}
+	preds := []tape.Col_Pred{{column = "s", op = .Eq, value = "\ufffd"}}
+	flt := tape.Col_Filter{preds = preds, filter_rows = true}
 	opts := parquet.Options{tolerate = {.Invalid_Utf8}}
-	doc, serr := parquet.scan_filtered(pq_bad_utf8, nil, &flt, .Parquet, {}, opts)
-	testing.expect_value(t, serr, nil)
-	defer parquet.destroy(&doc)
-	nrows, np, _ := tape.length(tape.Reader{doc = &doc}, tape.ROOT, context.allocator)
-	testing.expect(t, np == .Found && nrows == 1, "expected 1 matching lax-UTF-8 row")
+	cols := []tape.Batch_Col{{name = "s"}}
+	matched := 0
+	count_match :: proc(ctx: rawptr, batch: ^tape.Column_Batch) -> bool {
+		c := (^int)(ctx)
+		for r in 0 ..< batch.nrows {
+			if batch.row_mask == nil || batch.row_mask[r] { c^ += 1 }
+		}
+		return true
+	}
+	handled, serr := parquet.agg_scan_rgs(pq_bad_utf8, 0, 1, &flt, .Parquet, opts, cols, count_match, &matched)
+	testing.expect(t, handled && serr == nil)
+	testing.expect(t, matched == 1, "expected 1 matching lax-UTF-8 row")
 
-	// 2) `find` rejects an uncompressed page whose `uncompressed_page_size != compressed_page_size`.
+	// 2) Reject an uncompressed page whose `uncompressed_page_size != compressed_page_size`.
 	bad_page := make([dynamic]u8)
 	defer delete(bad_page)
 	bl := i16(0)
@@ -310,9 +315,8 @@ parquet_lax_utf8_pred_and_find_page_size :: proc(t: ^testing.T) {
 
 	pq_mismatch := make_raw_single_col_parquet(1, "x", false, bad_page[:], 1)
 	defer delete(pq_mismatch)
-	path := []tape.Step{tape.Index(0), tape.Name("x")}
-	_, ferr := parquet.find(pq_mismatch, path)
-	testing.expect(t, ferr != nil, "expected find to reject uncompressed_page_size != compressed_page_size")
+	_, berr := parquet.build(pq_mismatch)
+	testing.expect(t, berr != nil, "expected build to reject uncompressed_page_size != compressed_page_size")
 }
 
 // Verifies `count_rows`, `row_group_count`, `records_open_range` (with stats + row pre-filter and type-mismatch safety),
@@ -332,7 +336,7 @@ parquet_range_filter_count_and_flat_rg :: proc(t: ^testing.T) {
 	strings.write_byte(&sb, ']')
 	jdoc, jerr := json.build(transmute([]u8)strings.to_string(sb))
 	testing.expect_value(t, jerr, nil)
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 
 	pq, _, werr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 20})
 	testing.expect_value(t, werr, nil)
@@ -347,8 +351,8 @@ parquet_range_filter_count_and_flat_rg :: proc(t: ^testing.T) {
 	testing.expect_value(t, n_rgs, 3)
 
 	// Range [1, 3) with predicate `id >= 45` prunes RG 1 via stats and returns only rows 45..59 (15 rows).
-	preds := [1]parquet.Stat_Pred{{column = "id", op = .Ge, value = i64(45)}}
-	flt := parquet.Stat_Filter{preds = preds[:], filter_rows = true}
+	preds := [1]tape.Col_Pred{{column = "id", op = .Ge, value = i64(45)}}
+	flt := tape.Col_Filter{preds = preds[:], filter_rows = true}
 	dem, derr := tape.demand_of({{tape.Name("id")}, {tape.Name("tag")}})
 	testing.expect_value(t, derr, nil)
 	defer tape.destroy(&dem)
@@ -369,8 +373,8 @@ parquet_range_filter_count_and_flat_rg :: proc(t: ^testing.T) {
 	testing.expect_value(t, got, 15)
 
 	// Soundness: type-mismatched predicate (`tag > 10`) on a UTF-8 column must be ignored conservatively (returns all 60 rows).
-	mis_preds := [1]parquet.Stat_Pred{{column = "tag", op = .Gt, value = i64(10)}}
-	mis_flt := parquet.Stat_Filter{preds = mis_preds[:], filter_rows = true}
+	mis_preds := [1]tape.Col_Pred{{column = "tag", op = .Gt, value = i64(10)}}
+	mis_flt := tape.Col_Filter{preds = mis_preds[:], filter_rows = true}
 	r2 := parquet.records_open_range(pq, 0, 3, &mis_flt)
 	defer tape.destroy_records(&r2)
 	got2 := 0
@@ -384,23 +388,15 @@ parquet_range_filter_count_and_flat_rg :: proc(t: ^testing.T) {
 	testing.expect_value(t, r2.err, nil)
 	testing.expect_value(t, got2, 60)
 
-	// Flat RG direct column view yields 3 RGs * 20 rows = 60 rows total.
-	r3 := parquet.records_open_range(pq, 0, 3)
-	defer tape.destroy_records(&r3)
-	col_names := [2]string{"id", "missing_col"}
-	out_cols: [2][]tape.Node
+	// Fused batch scan yields 3 RGs * 20 rows = 60 rows total.
+	bcols := [1]tape.Batch_Col{{name = "id"}}
 	total_flat := 0
-	for {
-		view, has_rg, supported := parquet.records_next_flat_rg(&r3, col_names[:], out_cols[:])
-		testing.expect(t, supported)
-		if !has_rg {
-			break
-		}
-		testing.expect_value(t, len(view.cols[0]), view.num_rows)
-		testing.expect(t, view.cols[1] == nil)
-		total_flat += view.num_rows
+	count_sink :: proc(ctx: rawptr, batch: ^tape.Column_Batch) -> bool {
+		(^int)(ctx)^ += batch.nrows
+		return true
 	}
-	testing.expect_value(t, r3.err, nil)
+	handled, aerr := parquet.agg_scan_rgs(pq, 0, 3, nil, .Parquet, {}, bcols[:], count_sink, &total_flat)
+	testing.expect(t, handled && aerr == nil)
 	testing.expect_value(t, total_flat, 60)
 }
 
@@ -415,8 +411,8 @@ parquet_agg_scan_huge_bogus_num_rows :: proc(t: ^testing.T) {
 	sink_cb :: proc(_: rawptr, _: ^tape.Column_Batch) -> bool {
 		return true
 	}
-	preds := []parquet.Stat_Pred{{column = "x", op = .Gt, value = i64(0)}}
-	flt := parquet.Stat_Filter{preds = preds, filter_rows = true}
+	preds := []tape.Col_Pred{{column = "x", op = .Gt, value = i64(0)}}
+	flt := tape.Col_Filter{preds = preds, filter_rows = true}
 	cols := []tape.Batch_Col{{name = "x"}}
 	handled, aerr := parquet.agg_scan_rgs(pq, 0, 1, &flt, .Parquet, {}, cols, sink_cb, nil)
 	testing.expect(t, handled)
@@ -465,8 +461,8 @@ parquet_lax_utf8_string_ordering_pred :: proc(t: ^testing.T) {
 	}
 
 	// Decoded U+FFFD ("\xef\xbf\xbd") < "\xf0" must match.
-	lt_preds := []parquet.Stat_Pred{{column = "s", op = .Lt, value = "\xf0"}}
-	lt_flt := parquet.Stat_Filter{preds = lt_preds, filter_rows = true}
+	lt_preds := []tape.Col_Pred{{column = "s", op = .Lt, value = "\xf0"}}
+	lt_flt := tape.Col_Filter{preds = lt_preds, filter_rows = true}
 	cols := []tape.Batch_Col{{name = "s"}}
 	cs_lt: Count_Sink
 	h_lt, e_lt := parquet.agg_scan_rgs(pq, 0, 1, &lt_flt, .Parquet, {tolerate = {.Invalid_Utf8}}, cols, count_cb, &cs_lt)
@@ -475,8 +471,8 @@ parquet_lax_utf8_string_ordering_pred :: proc(t: ^testing.T) {
 	testing.expect_value(t, cs_lt.matched, 1)
 
 	// Decoded U+FFFD ("\xef\xbf\xbd") > "\xf0" must NOT match.
-	gt_preds := []parquet.Stat_Pred{{column = "s", op = .Gt, value = "\xf0"}}
-	gt_flt := parquet.Stat_Filter{preds = gt_preds, filter_rows = true}
+	gt_preds := []tape.Col_Pred{{column = "s", op = .Gt, value = "\xf0"}}
+	gt_flt := tape.Col_Filter{preds = gt_preds, filter_rows = true}
 	cs_gt: Count_Sink
 	h_gt, e_gt := parquet.agg_scan_rgs(pq, 0, 1, &gt_flt, .Parquet, {tolerate = {.Invalid_Utf8}}, cols, count_cb, &cs_gt)
 	testing.expect_value(t, e_gt, nil)

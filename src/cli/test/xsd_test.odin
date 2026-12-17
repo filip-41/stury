@@ -91,15 +91,15 @@ cli_xsd_and_dtd_end_to_end :: proc(t: ^testing.T) {
 		testing.expect_value(t, rf_dtd.stdout, "{\"catalog\":{\"title\":\"SciFi\",\"book\":[{\"name\":\"Dune\",\"tag\":[\"classic\"]}]}}\n")
 	}
 
-	// 4. `stury diff --old-schema ... --new-schema ... --compat backward` for both `.xsd` and `.dtd`.
+	// 4. `stury schema diff ... --compat backward` for both `.xsd` and `.dtd`.
 	{
-		rd_xsd := invoke({"diff", "--old-schema", f_xsd1, "--new-schema", f_xsd2, "--compat", "backward"}); defer run_out_destroy(&rd_xsd)
+		rd_xsd := invoke({"schema", "diff", f_xsd1, f_xsd2, "--compat", "backward"}); defer run_out_destroy(&rd_xsd)
 		testing.expect_value(t, rd_xsd.code, 0)
 
-		rd_xsd_fwd := invoke({"diff", "--old-schema", f_xsd1, "--new-schema", f_xsd2, "--compat", "forward"}); defer run_out_destroy(&rd_xsd_fwd)
+		rd_xsd_fwd := invoke({"schema", "diff", f_xsd1, f_xsd2, "--compat", "forward"}); defer run_out_destroy(&rd_xsd_fwd)
 		testing.expect_value(t, rd_xsd_fwd.code, 1)
 
-		rd_dtd := invoke({"diff", "--old-schema", f_dtd1, "--new-schema", f_dtd2, "--compat", "backward"}); defer run_out_destroy(&rd_dtd)
+		rd_dtd := invoke({"schema", "diff", f_dtd1, f_dtd2, "--compat", "backward"}); defer run_out_destroy(&rd_dtd)
 		testing.expect_value(t, rd_dtd.code, 0)
 	}
 
@@ -230,8 +230,8 @@ cli_xsd_and_dtd_end_to_end :: proc(t: ^testing.T) {
 		r_bad_uri := invoke({"check", "--schema", f_inv1, f_inv_bad_uri}); defer run_out_destroy(&r_bad_uri)
 		testing.expect_value(t, r_bad_uri.code, 1)
 
-		// `diff --compat backward` catches breaking attribute enum narrowing (`EUR` removed) with `@attributes` witness.
-		rd_attr := invoke({"diff", "--old-schema", f_inv1, "--new-schema", f_inv2, "--compat", "backward"}); defer run_out_destroy(&rd_attr)
+		// `schema diff --compat backward` catches breaking attribute enum narrowing (`EUR` removed) with `@attributes` witness.
+		rd_attr := invoke({"schema", "diff", f_inv1, f_inv2, "--compat", "backward"}); defer run_out_destroy(&rd_attr)
 		testing.expect_value(t, rd_attr.code, 1)
 		testing.expect(t, strings.contains(rd_attr.stdout, "backward: No") && strings.contains(rd_attr.stdout, "@attributes"), rd_attr.stdout)
 
@@ -265,10 +265,6 @@ cli_xsd_and_dtd_end_to_end :: proc(t: ^testing.T) {
 		// Stdin schema sniffing (`--schema -` with XSD and DTD).
 		r_stdin_xsd := invoke_str({"check", "--schema", "-", f_order_xml}, xsd_v1); defer run_out_destroy(&r_stdin_xsd)
 		testing.expect_value(t, r_stdin_xsd.code, 0)
-
-		// Single-file `diff --old-schema ... --xml-arrays=schema <xml>` drift mode.
-		r_drift := invoke({"diff", "--old-schema", f_xsd1, "--xml-arrays=schema", f_order_xml}); defer run_out_destroy(&r_drift)
-		testing.expect_value(t, r_drift.code, 0)
 
 		// 10. Multi-root XSD emits a warning on stderr identifying the chosen root element.
 		multi_root_xsd :: `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="first" type="xs:string"/><xs:element name="second" type="xs:integer"/></xs:schema>`

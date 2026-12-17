@@ -279,7 +279,7 @@ exec_swapped_join_stmt :: proc(
 	pjoins: []Prepared_Join,
 	left_slice: []query.Value,
 	need_buf: bool,
-	emit: Emit_Proc,
+	emit: query.Emit_Proc,
 	data: rawptr,
 ) -> query.Run_End {
 	h := sub.h
@@ -414,7 +414,7 @@ expand_joins :: proc(
 	ji: int,
 	tuple: []query.Value,
 	need_buf: bool,
-	emit: Emit_Proc,
+	emit: query.Emit_Proc,
 	data: rawptr,
 ) -> query.Run_End {
 	if ji > 0 && !tick_join_expansion(run) {

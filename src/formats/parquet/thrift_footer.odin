@@ -7,16 +7,6 @@ import "stury:lib/core/tape"
 
 // Apache Parquet `FileMetaData` Thrift footer decoder with memory-budget accounting.
 
-// Extracts the owned `[]Schema_Element` slice from a Parquet buffer's footer without decoding any pages.
-// Free the returned slice with `destroy_schema_elements(elems, allocator)`.
-@(require_results)
-extract_schema :: proc(src: []u8, allocator := context.allocator, budget := tape.Budget{}) -> (elems: []Schema_Element, err: tape.Error) {
-	kvs: []Key_Value
-	elems, kvs = extract_schema_and_metadata(src, allocator, budget) or_return
-	destroy_key_value_metadata(kvs, allocator)
-	return elems, nil
-}
-
 // Extracts owned `[]Schema_Element` and `[]Key_Value` metadata from a Parquet buffer's footer without decoding pages.
 // Free with `destroy_schema_elements(elems, allocator)` and `destroy_key_value_metadata(kvs, allocator)`.
 @(require_results)

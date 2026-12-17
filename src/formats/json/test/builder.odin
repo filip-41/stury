@@ -719,5 +719,5 @@ seeded_key_hash_allocation_free_on_escaped_keys :: proc(t: ^testing.T) {
 	doc, err := json.build(transmute([]u8)strings.to_string(sb), .Json, {dups = .Refuse, seed = tape.random_seed()}, context.allocator)
 	tape.destroy(&doc)
 	kind, _ := fault_of(err)
-	testing.expect_value(t, kind, json.Fault_Kind.Duplicate_Key)
+	testing.expect_value(t, kind, tape.Fault_Kind.Duplicate_Key)
 }

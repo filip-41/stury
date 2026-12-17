@@ -24,6 +24,7 @@ Spec :: enum u8 {
 // repeated key is a fault, so no policy has a repeat to keep.
 Options :: tape.Options
 
+@(private)
 CAPS :: tape.Caps{.Names_Ahead, .Json_Numbers}
 
 @(private, rodata)
@@ -47,6 +48,11 @@ as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 	return &FORMATS[spec] if spec <= max(Spec) else nil
 }
 
+// Writes the message of `err`, an error of a read of `src`, into `buf` and returns it, led by its line and column.
+error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> string {
+	return tape.error_message(buf, err, src, as(.Toml_1_1))
+}
+
 // Returns the error in `src`, or nil when `src` is one text of `spec`. Reads the text into a tree of its tables in
 // `allocator`, which it frees before it returns.
 @(require_results)
@@ -68,20 +74,6 @@ build :: #force_inline proc(src: []u8, spec := Spec.Toml_1_1, opts := Options{},
 	switch spec {
 	case .Toml_1_0: if lax { return build_as(src, .Toml_1_0, true, opts, allocator) }; return build_as(src, .Toml_1_0, false, opts, allocator)
 	case .Toml_1_1: if lax { return build_as(src, .Toml_1_1, true, opts, allocator) }; return build_as(src, .Toml_1_1, false, opts, allocator)
-	}
-	return {}, tape.Bad_Option{"spec"}
-}
-
-// The first value `path` reaches in `src`, a text of `spec`, read with no document. Under `read.stop_early` the read
-// takes statements only as far as its answer needs. A table no brace closes spans to where its last member's value
-// ends, an empty one no byte, from where the statement that first names it ends its key: past the header for a table a
-// header defines, and at the next key part's first byte for one a header's path or a dotted key passes through.
-@(require_results)
-find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Toml_1_1, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	lax := tape.read_lax(opts)
-	switch spec {
-	case .Toml_1_0: if lax { return find_as(src, path, .Toml_1_0, true, read, opts, allocator) }; return find_as(src, path, .Toml_1_0, false, read, opts, allocator)
-	case .Toml_1_1: if lax { return find_as(src, path, .Toml_1_1, true, read, opts, allocator) }; return find_as(src, path, .Toml_1_1, false, read, opts, allocator)
 	}
 	return {}, tape.Bad_Option{"spec"}
 }
@@ -142,12 +134,7 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 	}
 	// The walk sizes the document's room once the text is read, so it starts with the least.
 	// Table_Tree rejects duplicate keys during parsing, so no post-build duplicate scan is needed.
-	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, builder_finish_noop, max(int))
-}
-
-@(private)
-builder_finish_noop :: proc(doc: ^tape.Document, opts: tape.Options, rules: ^tape.Rules) -> tape.Error {
-	return nil
+	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, build.builder_finish_noop, max(int))
 }
 
 @(private = "file")
@@ -163,19 +150,6 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.scanner_key_skip_hook)
 	}
 	return spelled_present(build.read_scan(src, demand, &FORMATS[S], read, opts, caller, nil, node_bound, walk))
-}
-
-@(private = "file")
-find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	when LAX {
-		if opts.pieces != nil {
-			return find_pieces(src, path, S, read, opts, caller)
-		}
-	}
-	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.finder_key_skip_hook)
-	}
-	return build.read_find(src, path, &FORMATS[S], read, opts, caller, respell, nil, walk)
 }
 
 // The most nodes a text of `src` can make, at most one a byte plus the root and slack: a key and its value take at

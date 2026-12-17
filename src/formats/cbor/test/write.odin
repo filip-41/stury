@@ -1,12 +1,12 @@
 package cbor_tests
 
 import "base:runtime"
-import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
 import "stury:formats/cbor"
+import "stury:lib/base/spell"
 import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:lib/schema/model"
@@ -30,7 +30,7 @@ json_documents_write_as_cbor_that_reads_back :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	for src, k in TEXTS {
 		doc, err := json.build(transmute([]u8)src)
-		defer json.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil, "%s: %v", src, err)
 		for spec in cbor.Spec {
 			item, _, werr := cbor.write(&doc, spec)
@@ -39,7 +39,7 @@ json_documents_write_as_cbor_that_reads_back :: proc(t: ^testing.T) {
 			verr := cbor.validate(item, spec)
 			testing.expectf(t, verr == nil, "%d under %v: %v: % x", k, spec, verr, item)
 			back, berr := cbor.build(item, spec)
-			defer cbor.destroy(&back)
+			defer tape.destroy(&back)
 			testing.expectf(t, berr == nil, "%d: %v", k, berr)
 			if spec == .Cbor || spec == .Preferred {
 				testkit.values_agree(t, &doc, tape.ROOT, &back, tape.ROOT, {number_values = k != 2}, "cbor")
@@ -64,7 +64,7 @@ known_items_are_written_as_the_standard_spells_them :: proc(t: ^testing.T) {
 		{`[{"a":1,"b":"x,y"},{"a":2.5,"b":"q\"r"},{"a":true,"b":null}]`, "83 a2 6161 01 6162 63782c79 a2 6161 f94100 6162 63712272 a2 6161 f5 6162 f6", .Cbor},
 	}) {
 		doc, err := json.build(transmute([]u8)c.json)
-		defer json.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect(t, err == nil)
 		item, _, werr := cbor.write(&doc, c.spec)
 		defer delete(item)
@@ -84,7 +84,7 @@ cbor_documents_keep_their_tags_and_bytes :: proc(t: ^testing.T) {
 	}
 	for item, k in items {
 		doc, err := cbor.build(item)
-		defer cbor.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil, "%d: %v", k, err)
 		out, dropped, werr := cbor.write(&doc)
 		defer delete(out)
@@ -97,12 +97,12 @@ a_number_with_no_cbor_spelling_is_refused :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	doc, berr1 := json.build(transmute([]u8)string(`[1.5e400]`))
 	testing.expect_value(t, berr1, nil)
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 	_, _, err := cbor.write(&doc)
 	testing.expect(t, err != nil)
 	doc2, berr2 := json.build(transmute([]u8)string(`{"a":1}`))
 	testing.expect_value(t, berr2, nil)
-	defer json.destroy(&doc2)
+	defer tape.destroy(&doc2)
 	_, _, err = cbor.write(&doc2, .Cbor, {indent = 2})
 	testing.expect_value(t, err, cbor.Write_Error(tape.Bad_Option{"indent"}))
 }
@@ -140,21 +140,6 @@ a_marshalled_value_reads_back_as_cbor :: proc(t: ^testing.T) {
 }
 
 @(test)
-tokens_write_an_indefinite_item_and_refuse_a_malformed_one :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	w: cbor.Writer
-	testing.expect(t, cbor.writer_start(&w) == nil)
-	for step in ([?]struct{kind: tape.Token_Kind, text: string}{{.Object, ""}, {.Key, "a"}, {.Array, ""}, {.Number, "1"}, {.Number, "1.5"}, {.Close, ""}, {.Close, ""}}) {
-		testing.expect(t, cbor.token(&w, step.kind, step.text) == nil)
-	}
-	testing.expect(t, cbor.token(&w, .Null) != nil)
-	item, err := cbor.writer_end(&w)
-	defer delete(item)
-	want := []u8{0xBF, 0x61, 'a', 0x9F, 0x01, 0xF9, 0x3E, 0x00, 0xFF, 0xFF}
-	testing.expectf(t, err == nil && string(item) == string(want), "% x %v", item, err)
-}
-
-@(test)
 cbor_strict_specs_reencode_folded_numbers_and_refuse_dups :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	// Non-preferred CBOR folded numbers: small bignum, leading-zero bignum, indefinite bignum, indefinite decimal, indefinite bigfloat.
@@ -171,7 +156,7 @@ cbor_strict_specs_reencode_folded_numbers_and_refuse_dups :: proc(t: ^testing.T)
 	}
 	for c, k in cases {
 		doc, err := cbor.build(c.src, .Cbor)
-		defer cbor.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil, "case %d build: %v", k, err)
 		for spec in ([?]cbor.Spec{.Preferred, .Deterministic, .Length_First}) {
 			out, _, werr := cbor.write(&doc, spec)
@@ -184,7 +169,7 @@ cbor_strict_specs_reencode_folded_numbers_and_refuse_dups :: proc(t: ^testing.T)
 
 	// Duplicate map keys are refused under `.Deterministic` and `.Length_First`.
 	dup_doc, derr := json.build(transmute([]u8)string(`{"a":1,"a":2}`), .Json, {dups = .All})
-	defer json.destroy(&dup_doc)
+	defer tape.destroy(&dup_doc)
 	testing.expect(t, derr == nil)
 	for spec in ([?]cbor.Spec{.Deterministic, .Length_First}) {
 		_, _, werr := cbor.write(&dup_doc, spec)
@@ -192,29 +177,10 @@ cbor_strict_specs_reencode_folded_numbers_and_refuse_dups :: proc(t: ^testing.T)
 		testing.expectf(t, ok && r.why == .No_Spelling, "dup %v: %v", spec, werr)
 	}
 
-	// Oversized integer (> 4096 digits) is refused BEFORE sequence_take, leaving the token writer valid.
-	big := make([]u8, 4097)
-	defer delete(big)
-	for &b in big {
-		b = '9'
-	}
-	w: cbor.Writer
-	testing.expect(t, cbor.writer_start(&w) == nil)
-	testing.expect(t, cbor.token(&w, .Array) == nil)
-	terr := cbor.token(&w, .Number, string(big))
-	r, ok := terr.(cbor.Refused)
-	testing.expectf(t, ok && r.why == .No_Spelling && r.node == 1, "big int: %v", terr)
-	testing.expect(t, cbor.token(&w, .Number, "42") == nil)
-	testing.expect(t, cbor.token(&w, .Close) == nil)
-	out, eerr := cbor.writer_end(&w)
-	defer delete(out)
-	want_after := []u8{0x9F, 0x18, 42, 0xFF}
-	testing.expectf(t, eerr == nil && string(out) == string(want_after), "after big int: %v % x", eerr, out)
-
 	// `verbatim_item` allowlist: `.Dropped` forces re-encode rather than raw `doc.src` copy.
 	raw_dups := []u8{0xA2, 0x61, 'a', 0x01, 0x61, 'a', 0x02}
 	ddoc, dderr := cbor.build(raw_dups, .Cbor, {dups = .Last})
-	defer cbor.destroy(&ddoc)
+	defer tape.destroy(&ddoc)
 	testing.expect(t, dderr == nil && .Dropped in ddoc.flags)
 	dout, _, dwerr := cbor.write(&ddoc, .Cbor)
 	defer delete(dout)
@@ -269,7 +235,7 @@ toml_date_times_are_tagged_in_cbor :: proc(t: ^testing.T) {
 	defer delete(item2)
 	testing.expectf(t, werr2 == nil && .Tag not_in dropped2, "%v %v", werr2, dropped2)
 	back, berr := cbor.build(item2)
-	defer cbor.destroy(&back)
+	defer tape.destroy(&back)
 	testing.expect(t, berr == nil)
 
 	// Non-CBOR `.Tag_Number` facts: compatible non-negative tag writes CBOR tag; negative or content-incompatible tag (0..5, 24) drops `.Tag_Number`.
@@ -296,7 +262,7 @@ toml_date_times_are_tagged_in_cbor :: proc(t: ^testing.T) {
 	// MsgPack `ext 0` (`d4 00 05`) -> CBOR must drop tag 0 (requires RFC 3339 string, not bytes) and emit valid CBOR.
 	mp_ext0 := []u8{0xd4, 0x00, 0x05}
 	mp_doc, mp_err := msgpack.build(mp_ext0)
-	defer msgpack.destroy(&mp_doc)
+	defer tape.destroy(&mp_doc)
 	testing.expect_value(t, mp_err, nil)
 	mp_cbor, mp_drop, mp_werr := cbor.write(&mp_doc)
 	defer delete(mp_cbor)
@@ -318,36 +284,6 @@ toml_date_times_are_tagged_in_cbor :: proc(t: ^testing.T) {
 			testing.expectf(t, is_ref && ref.why == .No_Spelling, "foreign key %v->cbor (%v): got %v", kn.kind, opts, bk_err)
 		}
 	}
-}
-
-@(test)
-a_tag_given_to_the_token_writer_is_written_with_its_value :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	w: cbor.Writer
-	testing.expect(t, cbor.writer_start(&w) == nil)
-	steps := [?]struct {
-		has_tag: bool,
-		tag:     u64,
-		kind:    cbor.Token_Kind,
-		text:    string,
-	}{
-		{false, 0, .Array, ""},
-		{true, 0, .String, "2013-03-21T20:04:00Z"},
-		{true, 1004, .String, "2013-03-21"},
-		{true, 24, .String, "x"},
-		{false, 0, .String, "y"},
-		{false, 0, .Close, ""},
-	}
-	for s in steps {
-		if s.has_tag {
-			testing.expect(t, cbor.tag(&w, s.tag) == nil)
-		}
-		testing.expect(t, cbor.token(&w, s.kind, s.text) == nil)
-	}
-	item, err := cbor.writer_end(&w)
-	defer delete(item)
-	want := "\x9F\xC0\x74" + "2013-03-21T20:04:00Z" + "\xD9\x03\xEC\x6A" + "2013-03-21" + "\xD8\x18\x61x" + "\x61y\xFF"
-	testing.expectf(t, err == nil && string(item) == want, "%v % x", err, item)
 }
 
 @(private = "file")
@@ -458,20 +394,6 @@ a_write_in_pieces_is_the_same_item :: proc(t: ^testing.T) {
 			defer testkit.chunked_destroy(&c)
 			_, serr := cbor.write_to(testkit.chunked_sink(&c, limit), &doc)
 			testing.expectf(t, serr == nil && string(c.taken[:]) == string(want), "%s in pieces of %d: %v % x", text, limit, serr, c.taken)
-			// The tokens of the same document, written into a sink in pieces, are an item that reads as the values.
-			w: cbor.Writer
-			c2: testkit.Chunked
-			defer testkit.chunked_destroy(&c2)
-			testing.expect(t, cbor.writer_start(&w, {}, testkit.chunked_sink(&c2, limit), context.temp_allocator) == nil)
-			// A float that is no number has no token.
-			if cbor.put(&w, &doc) != nil {
-				_, _ = cbor.writer_end(&w)
-				continue
-			}
-			_, eerr := cbor.writer_end(&w)
-			testing.expectf(t, eerr == nil, "%s: %v", text, eerr)
-			_, berr := cbor.build(c2.taken[:], .Cbor, allocator = context.temp_allocator)
-			testing.expectf(t, berr == nil, "%s: %v % x", text, berr, c2.taken)
 		}
 	}
 }
@@ -529,7 +451,7 @@ tabular_documents_write_header_keys_to_cbor :: proc(t: ^testing.T) {
 		verr := cbor.validate(item, spec)
 		testing.expectf(t, verr == nil, "csv -> %v validate: %v", spec, verr)
 		back, berr := cbor.build(item, spec)
-		defer cbor.destroy(&back)
+		defer tape.destroy(&back)
 		testing.expectf(t, berr == nil, "csv -> %v build: %v", spec, berr)
 		as_json, _, jerr := json.write(&back)
 		defer delete(as_json)
@@ -544,7 +466,7 @@ tabular_documents_write_header_keys_to_cbor :: proc(t: ^testing.T) {
 	defer delete(dup_item)
 	testing.expect_value(t, dwerr, nil)
 	dup_back, dberr := cbor.build(dup_item)
-	defer cbor.destroy(&dup_back)
+	defer tape.destroy(&dup_back)
 	testing.expect_value(t, dberr, nil)
 	dup_json, _, djerr := json.write(&dup_back)
 	defer delete(dup_json)
@@ -557,20 +479,15 @@ msgpack_timestamp_to_cbor_does_not_drop_tag_number :: proc(t: ^testing.T) {
 
 	// 1. MsgPack `ext -1` timestamp -> CBOR Tag 0 RFC 3339 with zero dropped facts.
 	{
-		mw: msgpack.Writer
-		testing.expect_value(t, msgpack.writer_start(&mw, .Compact), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Object), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Key, "t32"), nil)
-		testing.expect_value(t, msgpack.timestamp(&mw, 1_700_000_000, 0), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Key, "t64"), nil)
-		testing.expect_value(t, msgpack.timestamp(&mw, 1_700_000_000, 500_000_000), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Close), nil)
-		mbytes, merr := msgpack.writer_end(&mw)
-		defer delete(mbytes)
-		testing.expect_value(t, merr, nil)
+		// {"t32": ts(1_700_000_000, 0), "t64": ts(1_700_000_000, 500_000_000)}
+		mbytes := []u8{
+			0x82,
+			0xa3, 't', '3', '2', 0xd6, 0xff, 0x65, 0x53, 0xf1, 0x00,
+			0xa3, 't', '6', '4', 0xd7, 0xff, 0x77, 0x35, 0x94, 0x00, 0x65, 0x53, 0xf1, 0x00,
+		}
 
 		mdoc, mberr := msgpack.build(mbytes, .Compact)
-		defer msgpack.destroy(&mdoc)
+		defer tape.destroy(&mdoc)
 		testing.expect_value(t, mberr, nil)
 
 		cbytes, drop, cwerr := cbor.write(&mdoc, .Preferred)
@@ -579,7 +496,7 @@ msgpack_timestamp_to_cbor_does_not_drop_tag_number :: proc(t: ^testing.T) {
 		testing.expect_value(t, cbor.validate(cbytes, .Preferred), nil)
 
 		cdoc, cberr := cbor.build(cbytes, .Preferred)
-		defer cbor.destroy(&cdoc)
+		defer tape.destroy(&cdoc)
 		testing.expect_value(t, cberr, nil)
 		t32_n, ok32 := testkit.member_at(&cdoc, {"t32"})
 		t64_n, ok64 := testkit.member_at(&cdoc, {"t64"})
@@ -594,20 +511,15 @@ msgpack_timestamp_to_cbor_does_not_drop_tag_number :: proc(t: ^testing.T) {
 
 	// 2. MsgPack doc with `ext -1` timestamp AND negative custom `ext -5` DOES report `.Tag_Number` for `ext -5`.
 	{
-		mw: msgpack.Writer
-		testing.expect_value(t, msgpack.writer_start(&mw, .Compact), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Object), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Key, "ts"), nil)
-		testing.expect_value(t, msgpack.timestamp(&mw, 1_700_000_000, 0), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Key, "neg"), nil)
-		testing.expect_value(t, msgpack.ext(&mw, -5, {0xaa}), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Close), nil)
-		mbytes, merr := msgpack.writer_end(&mw)
-		defer delete(mbytes)
-		testing.expect_value(t, merr, nil)
+		// {"ts": ts(1_700_000_000, 0), "neg": ext(-5, {0xaa})}
+		mbytes := []u8{
+			0x82,
+			0xa2, 't', 's', 0xd6, 0xff, 0x65, 0x53, 0xf1, 0x00,
+			0xa3, 'n', 'e', 'g', 0xd4, 0xfb, 0xaa,
+		}
 
 		mdoc, mberr := msgpack.build(mbytes, .Compact)
-		defer msgpack.destroy(&mdoc)
+		defer tape.destroy(&mdoc)
 		testing.expect_value(t, mberr, nil)
 
 		cbytes, drop, cwerr := cbor.write(&mdoc, .Preferred)
@@ -618,29 +530,14 @@ msgpack_timestamp_to_cbor_does_not_drop_tag_number :: proc(t: ^testing.T) {
 }
 
 @(test)
-cbor_write_nil_format_and_token_nonfinite_floats :: proc(t: ^testing.T) {
+cbor_write_nil_format :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	// 1. `cbor.write` must not nil-deref when `doc.format == nil`.
+	// `cbor.write` must not nil-deref when `doc.format == nil`.
 	nodes := [1]tape.Node{{kind = .True, role = .Value}}
 	nil_fmt_doc := tape.Document{nodes = nodes[:]}
 	out, _, werr := cbor.write(&nil_fmt_doc, .Preferred)
 	defer delete(out)
 	testing.expectf(t, werr == nil && len(out) == 1 && out[0] == 0xF5, "nil format doc: %v % x", werr, out)
-
-	// 2. `cbor.token` accepts `"NaN"`, `"Inf"`, `"+Inf"`, `"-Inf"` matching `msgpack.token` and `cbor.write`.
-	w: cbor.Writer
-	testing.expect_value(t, cbor.writer_start(&w), nil)
-	testing.expect_value(t, cbor.token(&w, .Array), nil)
-	testing.expect_value(t, cbor.token(&w, .Number, "NaN"), nil)
-	testing.expect_value(t, cbor.token(&w, .Number, "Inf"), nil)
-	testing.expect_value(t, cbor.token(&w, .Number, "+Inf"), nil)
-	testing.expect_value(t, cbor.token(&w, .Number, "-Inf"), nil)
-	testing.expect_value(t, cbor.token(&w, .Close), nil)
-	item, eerr := cbor.writer_end(&w)
-	defer delete(item)
-	want := []u8{0x9F, 0xF9, 0x7E, 0x00, 0xF9, 0x7C, 0x00, 0xF9, 0x7C, 0x00, 0xF9, 0xFC, 0x00, 0xFF}
-	testing.expectf(t, eerr == nil && string(item) == string(want), "cbor nonfinite tokens: err=%v got=% x", eerr, item)
-	testing.expect_value(t, cbor.validate(item, .Cbor), nil)
 }
 
 // Negative zero (`"-0.0"`, `"-0"`, and wide zero `"-000...0"`) must never underflow `put_bignum` into `-1000000000`.
@@ -649,20 +546,13 @@ negative_zero_encodes_as_float_not_corrupted_bignum :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	want_nz := []u8{0xF9, 0x80, 0x00}
 
-	w: cbor.Writer
-	testing.expect_value(t, cbor.writer_start(&w), nil)
-	testing.expect_value(t, cbor.token(&w, .Number, "-0.0"), nil)
-	item, err := cbor.writer_end(&w)
-	defer delete(item)
-	testing.expectf(t, err == nil && string(item) == string(want_nz), "token -0.0: err=%v got=% x", err, item)
-
 	// A 20-digit negative zero node (`t.n >= 19`, `.Float(-0.0)`) hits `preorder_put_wide_number` -> `put_bignum`.
 	// `put_bignum` must reject negative zero so it falls back to `-0.0` instead of emitting `-1000000000`.
 	wide_nz := "-00000000000000000000"
 	nodes := [1]tape.Node{{lo = 0, n = u32(len(wide_nz)), kind = .Number, role = .Value}}
 	fmt_nz := tape.Format{
 		name   = "test",
-		number = proc "contextless" (_: []u8, _: tape.Node) -> cbor.Number {
+		number = proc "contextless" (_: []u8, _: tape.Node) -> spell.Number {
 			return {0x8000_0000_0000_0000, .Float}
 		},
 	}
@@ -685,11 +575,11 @@ negative_zero_encodes_as_float_not_corrupted_bignum :: proc(t: ^testing.T) {
 		defer delete(out)
 		testing.expect_value(t, derr, nil)
 		doc, berr := cbor.build(out, spec)
-		defer cbor.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, berr, nil)
 		nidx, found := testkit.member_at(&doc, {"n"})
 		testing.expect(t, found)
-		num, nok := cbor.node_number(&doc, nidx)
+		num, nok := tape.node_number(&doc, nidx)
 		testing.expectf(t, nok && num.kind == .Float && num.bits == 0x8000_0000_0000_0000, "dump %v -0.0: ok=%v num=%v", spec, nok, num)
 	}
 }
@@ -706,7 +596,7 @@ cbor_write_preserves_raw_byte_string_map_keys :: proc(t: ^testing.T) {
 		{"tagged", {0xA1, 0x42, 0x01, 0x02, 0xD8, 0x20, 0x61, 'x'}, {0xA1, 0x42, 0x01, 0x02, 0xD8, 0x20, 0x61, 'x'}},
 	}) {
 		doc, err := cbor.build(c.src, .Cbor)
-		defer cbor.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, err, nil)
 		out, _, werr := cbor.write(&doc, .Preferred)
 		defer delete(out)
@@ -721,16 +611,16 @@ scan_without_facts_writes_folded_number_with_tag :: proc(t: ^testing.T) {
 	// `{"n": 2(h'010000000000000000')}`
 	src := []u8{0xA1, 0x61, 'n', 0xC2, 0x49, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
 	p := [1]tape.Step{tape.Name("n")}
-	dem, derr := cbor.demand_of([][]tape.Step{p[:]})
+	dem, derr := tape.demand_of([][]tape.Step{p[:]})
 	testing.expect_value(t, derr, nil)
-	defer cbor.destroy(&dem)
+	defer tape.destroy(&dem)
 
 	sdoc, serr := cbor.scan(src, &dem, .Cbor)
 	testing.expect_value(t, serr, nil)
-	defer cbor.destroy(&sdoc)
+	defer tape.destroy(&sdoc)
 	testing.expect_value(t, sdoc.present, tape.Facts{})
 
-	nidx, pres, ok := cbor.answer(cbor.Reader{doc = &sdoc}, 0, 0)
+	nidx, pres, ok := tape.answer(tape.Reader{doc = &sdoc}, 0, 0)
 	testing.expect(t, ok && pres == .Found)
 	out, _, werr := cbor.write(&sdoc, .Cbor, {node = nidx})
 	defer delete(out)
@@ -738,30 +628,19 @@ scan_without_facts_writes_folded_number_with_tag :: proc(t: ^testing.T) {
 	testing.expectf(t, werr == nil && string(out) == string(want), "scan bignum write: err=%v got=% x want=% x", werr, out, want)
 }
 
-// `write_sorted_plain` handles OOM gracefully without crashing when pushing nested object pairs, and `writer_drop` cleans up.
+// `write_sorted_plain` handles OOM gracefully without crashing when pushing nested object pairs.
 @(test)
-sorted_plain_write_oom_and_writer_drop :: proc(t: ^testing.T) {
+sorted_plain_write_oom :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	// Nested object forces `pair_buf` allocation in `write_sorted_plain`.
 	src := []u8{0xA1, 0x61, 'a', 0xA1, 0x61, 'b', 0x01}
 	doc, err := cbor.build(src, .Cbor)
-	defer cbor.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
 
 	fail := testkit.Failing{backing = context.allocator, fail_at = 1, sticky = true}
 	_, _, werr := cbor.write(&doc, .Deterministic, {}, testkit.failing_allocator(&fail))
 	testing.expect_value(t, werr, cbor.Write_Error(runtime.Allocator_Error.Out_Of_Memory))
-
-	// Direct coverage of `cbor.writer_drop` mid-stream and `nil_allocator` rejection in `writer_start`.
-	w: cbor.Writer
-	testing.expect_value(t, cbor.writer_start(&w), nil)
-	testing.expect_value(t, cbor.token(&w, .Object), nil)
-	testing.expect_value(t, cbor.tag(&w, 0), nil)
-	testing.expect_value(t, cbor.token(&w, .Key, "k"), nil)
-	cbor.writer_drop(&w)
-	testing.expect_value(t, w.held, 0)
-	w2: cbor.Writer
-	testing.expect_value(t, cbor.writer_start(&w2, {}, {}, mem.nil_allocator()), cbor.Write_Error(runtime.Allocator_Error.Out_Of_Memory))
 }
 
 // Streamed CBOR records (`records_scan` with `.Concatenated`, `.Elements`, `.Members`) slice only the record's bytes in
@@ -772,13 +651,13 @@ cbor_records_scan_verbatim_slice_and_framing :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
 	whole_path := [1][]tape.Step{nil}
-	dem, derr := cbor.demand_of(whole_path[:], facts = true)
+	dem, derr := tape.demand_of(whole_path[:], facts = true)
 	testing.expect_value(t, derr, nil)
-	defer cbor.destroy(&dem)
+	defer tape.destroy(&dem)
 
 	scan_and_write :: proc(t: ^testing.T, dem: ^tape.Demand, src: []u8, framing: tape.Framing, read_spec, write_spec: cbor.Spec, want_parts: [][]u8, label: string) {
 		r := cbor.records_open(src, framing, read_spec)
-		defer cbor.destroy(&r)
+		defer tape.destroy(&r)
 
 		out_recs: [8]tape.Record
 		docs: [8]tape.Document

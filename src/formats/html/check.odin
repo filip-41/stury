@@ -6,15 +6,25 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import schema_check "stury:lib/schema/check"
 
+@(private = "file", require_results)
+extract_html_xml_opts :: #force_inline proc "contextless" (f: tape.Format_Options) -> (xo: tape.Xml_Options, ok: bool) {
+	if f == nil {
+		return {}, true
+	}
+	xo, ok = f.(tape.Xml_Options)
+	return xo, ok && len(xo.root) == 0 && xo.arrays == .Auto
+}
+
 // Validates `src`, an HTML5 text of `spec`, against compiled schema `plan` by streaming tokens
 // into `schema_check.Checker` without building a `tape.Document`.
 // As with `walk`, late attributes merged onto an already-open `<html>`/`<body>` by a second tag
 // are not retroactively spliced into earlier streamed tokens.
 @(require_results)
-check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Html, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, xml_opts := tape.Xml_Options{}) -> schema_check.Result {
+check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Html, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
 	hook.probe_stack(READ_STACK)
-	if xml_opts.arrays != .Auto {
-		return {valid = false, err = {kind = .Bad_Option, keyword = "format"}}
+	xml_opts, fmt_ok := extract_html_xml_opts(opts.format)
+	if !fmt_ok {
+		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = tape.Bad_Option{"format"}}}
 	}
 	switch spec {
 	case .Html:
@@ -27,10 +37,11 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Ht
 
 // Streaming schema validation of an HTML5 fragment with explicit `fopts`.
 @(require_results)
-check_fragment :: proc(src: []u8, plan: ^schema_check.Plan, fopts := Fragment_Options{}, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, xml_opts := tape.Xml_Options{}) -> schema_check.Result {
+check_fragment :: proc(src: []u8, plan: ^schema_check.Plan, fopts := Fragment_Options{}, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
 	hook.probe_stack(READ_STACK)
-	if xml_opts.arrays != .Auto {
-		return {valid = false, err = {kind = .Bad_Option, keyword = "format"}}
+	xml_opts, fmt_ok := extract_html_xml_opts(opts.format)
+	if !fmt_ok {
+		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = tape.Bad_Option{"format"}}}
 	}
 	return check_dispatch(src, plan, .Fragment, fopts, opts, xml_opts, sink, allocator)
 }

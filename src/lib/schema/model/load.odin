@@ -5,14 +5,13 @@ package model
 import "base:runtime"
 import "core:math"
 import "core:mem"
-import "core:strings"
 import "stury:lib/base/regex"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
-Load_Opts :: struct { dups: tape.Duplicates, budget: tape.Budget, scratch: runtime.Allocator, validators: ^Validator_Registry }
+Load_Opts :: struct { dups: tape.Duplicates, budget: tape.Budget, format: tape.Format_Options, scratch: runtime.Allocator, validators: ^Validator_Registry }
 
 @(private)
 resolve_dups :: proc "contextless" (dups: tape.Duplicates, format: ^tape.Format) -> (tape.Duplicates, bool) {
@@ -25,7 +24,7 @@ resolve_dups :: proc "contextless" (dups: tape.Duplicates, format: ^tape.Format)
 }
 
 @(private)
-Scratch_Scope :: struct { rb: hook.Read_Budget, local_mb: hook.Memory_Budget, arena: mem.Dynamic_Arena, spill: regex.Spill_Arena, has_arena: bool, out, scratch: runtime.Allocator }
+Scratch_Scope :: struct { rb: hook.Read_Budget, local_mb: hook.Memory_Budget, arena: mem.Dynamic_Arena, spill: hook.Spill_Arena, has_arena: bool, out, scratch: runtime.Allocator }
 
 @(private)
 scratch_begin :: proc(sc: ^Scratch_Scope, opts: Load_Opts, allocator: runtime.Allocator) {
@@ -45,7 +44,7 @@ scratch_begin :: proc(sc: ^Scratch_Scope, opts: Load_Opts, allocator: runtime.Al
 SCRATCH_ROOM :: 8 << 10
 
 @(private)
-scratch_room :: proc(sc: ^Scratch_Scope, room: []u8) { regex.spill_arena_init(&sc.spill, room, sc.scratch); sc.scratch = regex.spill_allocator(&sc.spill) }
+scratch_room :: proc(sc: ^Scratch_Scope, room: []u8) { hook.spill_arena_init(&sc.spill, room, sc.scratch); sc.scratch = hook.spill_allocator(&sc.spill) }
 
 @(private)
 scratch_end :: proc(sc: ^Scratch_Scope) { if sc.has_arena { mem.dynamic_arena_destroy(&sc.arena) } }
@@ -68,21 +67,6 @@ push_oom :: #force_inline proc(oom: ^bool, s: ^[dynamic]$T, x: T) -> bool {
 	if n := len(s); n < cap(s) { (^runtime.Raw_Dynamic_Array)(s).len = n + 1; s[n] = x; return true }
 	if _, err := append(s, x); err != nil { oom^ = true; return false }
 	return true
-}
-
-@(require_results)
-load :: proc(m: ^Model($T), src: []u8, format: ^tape.Format, reads: ^tape.Reads, out: ^T, sink: ^Sink = nil, opts := Load_Opts{}, format_opts: tape.Format_Options = nil, allocator := context.allocator) -> Error {
-	if format == nil || reads == nil || reads.build == nil || out == nil { return Model_Error{kind = .Bad_Option, want = {text = "format"}} }
-	policy, ok := resolve_dups(opts.dups, format); if !ok { return Model_Error{kind = .Bad_Option, want = {text = "dups"}} }
-	sc: Scratch_Scope; sp := (^Scratch_Scope)(rawptr(&sc)); scratch_begin(sp, opts, allocator); defer scratch_end(sp)
-	room: [SCRATCH_ROOM]u8 = ---; scratch_room(sp, room[:])
-	doc, berr := reads.build(format, src, {budget = opts.budget, dups = policy, format = format_opts, scratch = sp.scratch}, sp.scratch)
-	if berr != nil { return map_build_fault(berr, sink) }
-	defer tape.destroy(&doc)
-	if len(doc.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "document"}} }
-	if doc.partial != nil { return Model_Error{kind = .Unsupported, want = {text = "partial"}} }
-	if m == nil { return Model_Error{kind = .Bad_Option, want = {text = "target"}} }
-	return load_value_scoped_raw(&m.plan, m.judging, rules.Node_Ref{&doc, tape.ROOT}, rawptr(out), type_info_of(T), sink, opts, policy, sp, allocator, keys_once = policy == .Refuse)
 }
 
 @(require_results)
@@ -274,15 +258,6 @@ Obj_Entry :: struct { key: string, key_at, val_at: u64, val: rules.Value, cap_on
 
 @(private)
 entry_at :: proc "contextless" (e: Obj_Entry) -> u64 { return e.val_at if e.cell else value_offset(e.val) }
-
-@(private)
-clone_token_text :: proc(doc: ^tape.Document, tok: tape.Token, scratch: runtime.Allocator) -> (string, bool) {
-	buf: [128]u8 = ---
-	if s, ok := tape.node_text(doc, tok, buf[:]); ok { cl, err := strings.clone(s, scratch); return cl, err == nil }
-	room := tape.text_room(doc, tok); if room <= 0 { return "", false }
-	heap, err := make([]u8, room, scratch); if err != nil { return "", false }
-	return tape.node_text(doc, tok, heap)
-}
 
 // The text of key or value token `tok`: a view of the document's text, or its decoding on `l.texts`.
 @(private)

@@ -158,7 +158,7 @@ mock_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32
 }
 
 // ---------------------------------------------------------------------------
-// Synthetic document builder & parser (thin wrappers over `test/mock_tape`)
+// Synthetic document builder & parser (thin wrappers over `testkit/mock_tape`)
 // ---------------------------------------------------------------------------
 
 Doc_Store         :: mt.Doc_Builder

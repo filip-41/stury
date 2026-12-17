@@ -48,7 +48,7 @@ same_value :: proc(doc: ^tape.Document, at: tape.Node_Index, v: json.Value) -> b
 			return false
 		}
 		for k, e in x {
-			m, p := cbor.member({doc = doc}, at, k)
+			m, p := tape.member({doc = doc}, at, k)
 			if p != .Found || !same_value(doc, m, e) {
 				return false
 			}
@@ -60,7 +60,7 @@ same_value :: proc(doc: ^tape.Document, at: tape.Node_Index, v: json.Value) -> b
 
 // Whether node `at` of `doc` is a number of binary64 value `want`.
 number_is :: proc(doc: ^tape.Document, at: tape.Node_Index, want: f64) -> bool {
-	n, ok := cbor.node_number(doc, at)
+	n, ok := tape.node_number(doc, at)
 	got: f64
 	switch n.kind {
 	case .Int:
@@ -71,7 +71,7 @@ number_is :: proc(doc: ^tape.Document, at: tape.Node_Index, want: f64) -> bool {
 		got = transmute(f64)n.bits
 	case .Wide:
 		buf: [64]u8
-		text, held := cbor.node_text(doc, at, buf[:])
+		text, held := tape.node_text(doc, at, buf[:])
 		parsed, pok := strconv.parse_f64(text)
 		got = parsed
 		ok &&= held && pok
@@ -125,7 +125,7 @@ appendix_a_decoded_values :: proc(t: ^testing.T) {
 		if !testing.expectf(t, derr == nil, "%s: %v", hex_str, derr) {
 			continue
 		}
-		if !same_value(&doc, cbor.ROOT, want) {
+		if !same_value(&doc, tape.ROOT, want) {
 			testing.expectf(t, false, "%s: want %v, got %s", hex_str, want, dumped(input))
 		}
 		compared += 1
@@ -179,17 +179,22 @@ appendix_a_diagnostic_rows :: proc(t: ^testing.T) {
 	}
 }
 
-// Every row of Appendix A reads through a find that stops early and through a scan of the whole text, as it does
+// Every row of Appendix A reads through a scan that stops early and through a scan of the whole text, as it does
 // through a build.
 @(test)
-appendix_a_reads_through_finds_and_scans :: proc(t: ^testing.T) {
+appendix_a_reads_through_scans :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
+	paths := [][]tape.Step{{tape.Name("a")}, {tape.Index(0)}, {tape.Index(0), tape.Name("a")}}
+	demands := make([]tape.Demand, len(paths), context.temp_allocator)
+	for path, i in paths {
+		demands[i], _ = tape.demand_of([][]tape.Step{path}, allocator = context.temp_allocator)
+	}
 	for text in appendix_a_hexes(t) {
 		src := testkit.hex(text)
-		for path in ([][]tape.Step{{tape.Name("a")}, {tape.Index(0)}, {tape.Index(0), tape.Name("a")}}) {
-			_, err := cbor.find(src, path, .Cbor, {stop_early = true}, allocator = context.temp_allocator)
-			testing.expectf(t, err == nil, "%s: find %v", text, err)
+		for &dem in demands {
+			_, err := cbor.scan(src, &dem, .Cbor, {stop_early = true}, allocator = context.temp_allocator)
+			testing.expectf(t, err == nil, "%s: scan early %v", text, err)
 		}
 		demand := tape.Demand{}
 		_, err := cbor.scan(src, &demand, .Cbor, allocator = context.temp_allocator)

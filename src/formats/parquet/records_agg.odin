@@ -70,7 +70,6 @@ agg_decode_rg_col :: proc(
 		def_buf,
 		rep_buf,
 		idx_buf,
-		nil,
 		allocator,
 		zdec,
 		saw_date,
@@ -98,7 +97,7 @@ agg_decode_rg_col :: proc(
 agg_scan_rgs :: #force_no_inline proc(
 	src: []u8,
 	rg_lo, rg_hi: int,
-	filter: ^Stat_Filter,
+	filter: ^tape.Col_Filter,
 	spec: Spec,
 	opts: Options,
 	cols: []tape.Batch_Col,

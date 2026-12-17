@@ -158,6 +158,7 @@ static void test_abi_layout(void) {
     CHECK_EQ_U64(sizeof(stury_caps_t), 4);
     CHECK_EQ_U64(sizeof(stury_facts_t), 4);
     CHECK_EQ_U64(sizeof(stury_err_code_t), 4);
+    CHECK_EQ_U64(sizeof(stury_query_lang_t), 4);
 
     CHECK_EQ_U64(STURY_FACT_COMMENT,          1u << 0);
     CHECK_EQ_U64(STURY_FACT_COMMENT_INLINE,   1u << 1);
@@ -490,7 +491,7 @@ static void test_overlay_and_arena_reset(void) {
 
     CHECK_EQ_U64(test_set_string(a, ov, "/user/name", 10, "ada", 3).code, STURY_OK);
     CHECK_EQ_U64(test_set_int(a, ov, "/user/count", 11, 99).code, STURY_OK);
-    CHECK_EQ_U64(stury_overlay_set_raw(a, ov, "/items/1", 8, u8_ptr("[1,2]"), 5).code, STURY_OK);
+    CHECK_EQ_U64(stury_overlay_set_json(a, ov, "/items/1", 8, u8_ptr("[1,2]"), 5).code, STURY_OK);
     CHECK_EQ_U64(test_set_string(a, ov, "/a~1b", 5, "slash", 5).code, STURY_OK);
     CHECK_EQ_U64(test_set_string(a, ov, "/x~0y", 5, "tilded", 6).code, STURY_OK);
     CHECK_EQ_U64(stury_overlay_del_path(a, ov, "/drop", 5).code, STURY_OK);
@@ -525,7 +526,7 @@ static void test_overlay_and_arena_reset(void) {
     CHECK(bytes_contains(out1, len1, "// keep comment"));
     CHECK(bytes_contains(out1, len1, "\"ada\""));
     CHECK(bytes_contains(out1, len1, "99"));
-    CHECK(bytes_contains(out1, len1, "[1,2]"));
+    CHECK(bytes_contains(out1, len1, "[\n    1,\n    2\n  ]"));
     CHECK(bytes_contains(out1, len1, "40"));
     CHECK(bytes_contains(out1, len1, "\"tail\""));
     CHECK(bytes_contains(out1, len1, "\"slash\""));
@@ -710,53 +711,20 @@ static void test_schema(void) {
  * 6. jq and RFC 9535 JSONPath callbacks, early stop, halt, runtime & budgets
  * ------------------------------------------------------------------------- */
 typedef struct emit_collector {
-    char   values[16][64];
-    char   paths[16][64];
+    char   values[16][128];
     size_t count;
-    size_t path_count;
     size_t stop_after; /* 0 = unlimited */
-    bool   saw_non_null_path;
 } emit_collector_t;
 
 static bool jq_collect_cb(void *ctx, const uint8_t *bytes, size_t len) {
     emit_collector_t *c = (emit_collector_t *)ctx;
     if (c->count < 16) {
-        size_t copy_n = len < 63 ? len : 63;
+        size_t copy_n = len < 127 ? len : 127;
         if (bytes != NULL && copy_n > 0) {
             memcpy(c->values[c->count], bytes, copy_n);
         }
         c->values[c->count][copy_n] = '\0';
         c->count += 1;
-    }
-    return c->stop_after == 0 || c->count < c->stop_after;
-}
-
-static bool jp_collect_cb(
-    void *ctx,
-    const uint8_t *bytes,
-    size_t len,
-    const char *norm_path,
-    size_t norm_path_len
-) {
-    emit_collector_t *c = (emit_collector_t *)ctx;
-    if (c->count < 16) {
-        size_t copy_n = len < 63 ? len : 63;
-        if (bytes != NULL && copy_n > 0) {
-            memcpy(c->values[c->count], bytes, copy_n);
-        }
-        c->values[c->count][copy_n] = '\0';
-        c->count += 1;
-    }
-    if (norm_path != NULL || norm_path_len > 0) {
-        c->saw_non_null_path = true;
-        if (c->path_count < 16) {
-            size_t copy_p = norm_path_len < 63 ? norm_path_len : 63;
-            if (norm_path != NULL && copy_p > 0) {
-                memcpy(c->paths[c->path_count], norm_path, copy_p);
-            }
-            c->paths[c->path_count][copy_p] = '\0';
-            c->path_count += 1;
-        }
     }
     return c->stop_after == 0 || c->count < c->stop_after;
 }
@@ -767,15 +735,15 @@ static void test_jq_and_jsonpath(void) {
 
     /* jq: compile, eval, callback emit, early stop, halt, runtime error, step & memory budgets */
     {
-        stury_jq_t *prog = NULL;
-        CHECK_EQ_U64(stury_jq_compile(a, ".items[]", 8, &prog).code, STURY_OK);
+        stury_query_t *prog = NULL;
+        CHECK_EQ_U64(stury_query_compile(a, ".items[]", 8, STURY_QUERY_JQ, &prog).code, STURY_OK);
         CHECK(prog != NULL);
 
         const char *in_json = "{\"items\":[10,20,30]}";
         emit_collector_t col;
         memset(&col, 0, sizeof(col));
         CHECK_EQ_U64(
-            stury_jq_eval(a, prog, u8_ptr(in_json), strlen(in_json), STURY_FORMAT_JSON, NULL, jq_collect_cb, &col).code,
+            stury_query_eval(a, prog, u8_ptr(in_json), strlen(in_json), STURY_FORMAT_JSON, NULL, jq_collect_cb, &col).code,
             STURY_OK);
         CHECK_EQ_U64(col.count, 3);
         CHECK(strcmp(col.values[0], "10") == 0);
@@ -786,114 +754,114 @@ static void test_jq_and_jsonpath(void) {
         memset(&col, 0, sizeof(col));
         col.stop_after = 1;
         CHECK_EQ_U64(
-            stury_jq_eval(a, prog, u8_ptr(in_json), strlen(in_json), STURY_FORMAT_JSON, NULL, jq_collect_cb, &col).code,
+            stury_query_eval(a, prog, u8_ptr(in_json), strlen(in_json), STURY_FORMAT_JSON, NULL, jq_collect_cb, &col).code,
             STURY_ERR_STOPPED);
         CHECK_EQ_U64(col.count, 1);
 
         /* Sinkless eval (emit == NULL) with NULL arena */
         CHECK_EQ_U64(
-            stury_jq_eval(NULL, prog, u8_ptr(in_json), strlen(in_json), STURY_FORMAT_JSON, NULL, NULL, NULL).code,
+            stury_query_eval(NULL, prog, u8_ptr(in_json), strlen(in_json), STURY_FORMAT_JSON, NULL, NULL, NULL).code,
             STURY_OK);
 
-        stury_jq_free(prog);
+        stury_query_free(prog);
 
         /* Explicit halt -> STURY_ERR_HALTED */
-        stury_jq_t *halt_prog = NULL;
-        CHECK_EQ_U64(stury_jq_compile(NULL, "halt", 4, &halt_prog).code, STURY_OK);
+        stury_query_t *halt_prog = NULL;
+        CHECK_EQ_U64(stury_query_compile(NULL, "halt", 4, STURY_QUERY_JQ, &halt_prog).code, STURY_OK);
         CHECK_EQ_U64(
-            stury_jq_eval(a, halt_prog, u8_ptr("null"), 4, STURY_FORMAT_JSON, NULL, NULL, NULL).code,
+            stury_query_eval(a, halt_prog, u8_ptr("null"), 4, STURY_FORMAT_JSON, NULL, NULL, NULL).code,
             STURY_ERR_HALTED);
-        stury_jq_free(halt_prog);
+        stury_query_free(halt_prog);
 
         /* Runtime error -> STURY_ERR_QUERY_RUNTIME */
-        stury_jq_t *err_prog = NULL;
-        CHECK_EQ_U64(stury_jq_compile(a, "error(\"boom\")", 13, &err_prog).code, STURY_OK);
-        stury_err_t rerr = stury_jq_eval(a, err_prog, u8_ptr("null"), 4, STURY_FORMAT_JSON, NULL, NULL, NULL);
+        stury_query_t *err_prog = NULL;
+        CHECK_EQ_U64(stury_query_compile(a, "error(\"boom\")", 13, STURY_QUERY_JQ, &err_prog).code, STURY_OK);
+        stury_err_t rerr = stury_query_eval(a, err_prog, u8_ptr("null"), 4, STURY_FORMAT_JSON, NULL, NULL, NULL);
         CHECK_EQ_U64(rerr.code, STURY_ERR_QUERY_RUNTIME);
         CHECK(rerr.message != NULL && rerr.message[0] != '\0');
-        stury_jq_free(err_prog);
+        stury_query_free(err_prog);
 
         /* Step budget exhaustion -> STURY_ERR_BUDGET */
-        stury_jq_t *loop_prog = NULL;
-        CHECK_EQ_U64(stury_jq_compile(a, "range(10000)", 12, &loop_prog).code, STURY_OK);
+        stury_query_t *loop_prog = NULL;
+        CHECK_EQ_U64(stury_query_compile(a, "range(10000)", 12, STURY_QUERY_JQ, &loop_prog).code, STURY_OK);
         stury_eval_opts_t sb;
         memset(&sb, 0, sizeof(sb));
         sb.budget.steps = 5;
         CHECK_EQ_U64(
-            stury_jq_eval(a, loop_prog, u8_ptr("null"), 4, STURY_FORMAT_JSON, &sb, NULL, NULL).code,
+            stury_query_eval(a, loop_prog, u8_ptr("null"), 4, STURY_FORMAT_JSON, &sb, NULL, NULL).code,
             STURY_ERR_BUDGET);
-        stury_jq_free(loop_prog);
+        stury_query_free(loop_prog);
 
         /* Memory budget exhaustion -> STURY_ERR_BUDGET */
-        stury_jq_t *mem_prog = NULL;
-        CHECK_EQ_U64(stury_jq_compile(a, "[range(500)]", 12, &mem_prog).code, STURY_OK);
+        stury_query_t *mem_prog = NULL;
+        CHECK_EQ_U64(stury_query_compile(a, "[range(500)]", 12, STURY_QUERY_JQ, &mem_prog).code, STURY_OK);
         stury_eval_opts_t mb;
         memset(&mb, 0, sizeof(mb));
         mb.budget.memory = 512;
         CHECK_EQ_U64(
-            stury_jq_eval(a, mem_prog, u8_ptr("null"), 4, STURY_FORMAT_JSON, &mb, NULL, NULL).code,
+            stury_query_eval(a, mem_prog, u8_ptr("null"), 4, STURY_FORMAT_JSON, &mb, NULL, NULL).code,
             STURY_ERR_BUDGET);
-        stury_jq_free(mem_prog);
+        stury_query_free(mem_prog);
 
         /* Syntax error -> STURY_ERR_SYNTAX */
-        stury_jq_t *bad_prog = (stury_jq_t *)(uintptr_t)0x1;
-        stury_err_t cerr = stury_jq_compile(a, ".a +", 4, &bad_prog);
+        stury_query_t *bad_prog = (stury_query_t *)(uintptr_t)0x1;
+        stury_err_t cerr = stury_query_compile(a, ".a +", 4, STURY_QUERY_JQ, &bad_prog);
         CHECK_EQ_U64(cerr.code, STURY_ERR_SYNTAX);
         CHECK(bad_prog == NULL);
         CHECK(cerr.message != NULL && cerr.message[0] != '\0');
     }
 
-    /* RFC 9535 JSONPath: compile, eval with & without paths, early stop, budget, syntax error */
+    /* RFC 9535 JSONPath: compile, eval with & without STURY_EVAL_WHERE, early stop, budget, syntax error */
     {
-        stury_jsonpath_t *jp = NULL;
-        CHECK_EQ_U64(stury_jsonpath_compile(a, "$.items[*]", 10, &jp).code, STURY_OK);
+        stury_query_t *jp = NULL;
+        CHECK_EQ_U64(stury_query_compile(a, "$.items[*]", 10, STURY_QUERY_JSONPATH, &jp).code, STURY_OK);
         CHECK(jp != NULL);
 
         const char *in_toml = "items = [10, 20, 30]\n";
         emit_collector_t col;
+        stury_eval_opts_t where_opts;
         memset(&col, 0, sizeof(col));
+        memset(&where_opts, 0, sizeof(where_opts));
+        where_opts.flags = STURY_EVAL_WHERE;
         CHECK_EQ_U64(
-            stury_jsonpath_eval(
+            stury_query_eval(
                 a, jp, u8_ptr(in_toml), strlen(in_toml),
-                STURY_FORMAT_TOML_1_0, NULL, true, jp_collect_cb, &col).code,
+                STURY_FORMAT_TOML_1_0, &where_opts, jq_collect_cb, &col).code,
             STURY_OK);
         CHECK_EQ_U64(col.count, 3);
-        CHECK(strcmp(col.values[0], "10") == 0);
-        CHECK(strcmp(col.values[1], "20") == 0);
-        CHECK(strcmp(col.values[2], "30") == 0);
-        CHECK_EQ_U64(col.path_count, 3);
-        CHECK(strcmp(col.paths[0], "$['items'][0]") == 0);
-        CHECK(strcmp(col.paths[1], "$['items'][1]") == 0);
-        CHECK(strcmp(col.paths[2], "$['items'][2]") == 0);
+        CHECK(strcmp(col.values[0], "{\"value\":10,\"path\":\"$['items'][0]\"}") == 0);
+        CHECK(strcmp(col.values[1], "{\"value\":20,\"path\":\"$['items'][1]\"}") == 0);
+        CHECK(strcmp(col.values[2], "{\"value\":30,\"path\":\"$['items'][2]\"}") == 0);
 
-        /* want_paths = false + early stop after 2 */
+        /* Without STURY_EVAL_WHERE + early stop after 2 */
         memset(&col, 0, sizeof(col));
         col.stop_after = 2;
         CHECK_EQ_U64(
-            stury_jsonpath_eval(
+            stury_query_eval(
                 NULL, jp, u8_ptr(in_toml), strlen(in_toml),
-                STURY_FORMAT_TOML_1_0, NULL, false, jp_collect_cb, &col).code,
+                STURY_FORMAT_TOML_1_0, NULL, jq_collect_cb, &col).code,
             STURY_ERR_STOPPED);
         CHECK_EQ_U64(col.count, 2);
-        CHECK(!col.saw_non_null_path);
+        CHECK(strcmp(col.values[0], "10") == 0);
+        CHECK(strcmp(col.values[1], "20") == 0);
 
         /* Memory budget exhaustion -> STURY_ERR_BUDGET with detailed message */
         {
-            stury_budget_t tiny;
+            stury_eval_opts_t tiny;
             memset(&tiny, 0, sizeof(tiny));
-            tiny.memory = 16;
-            stury_err_t jpe = stury_jsonpath_eval(
+            tiny.budget.memory = 16;
+            stury_err_t jpe = stury_query_eval(
                 a, jp, u8_ptr(in_toml), strlen(in_toml),
-                STURY_FORMAT_TOML_1_0, &tiny, false, NULL, NULL);
+                STURY_FORMAT_TOML_1_0, &tiny, NULL, NULL);
             CHECK_EQ_U64(jpe.code, STURY_ERR_BUDGET);
             CHECK(jpe.message != NULL && strstr(jpe.message, "memory") != NULL);
         }
 
-        stury_jsonpath_free(jp);
+        stury_query_free(jp);
 
         /* Syntax error -> STURY_ERR_SYNTAX */
-        stury_jsonpath_t *bad_jp = (stury_jsonpath_t *)(uintptr_t)0x1;
-        stury_err_t jcerr = stury_jsonpath_compile(NULL, "missing_dollar", 14, &bad_jp);
+        stury_query_t *bad_jp = (stury_query_t *)(uintptr_t)0x1;
+        stury_err_t jcerr = stury_query_compile(NULL, "missing_dollar", 14, STURY_QUERY_JSONPATH, &bad_jp);
         CHECK_EQ_U64(jcerr.code, STURY_ERR_SYNTAX);
         CHECK(bad_jp == NULL);
         CHECK(jcerr.message != NULL && jcerr.message[0] != '\0');
@@ -903,14 +871,14 @@ static void test_jq_and_jsonpath(void) {
     {
         const char *q = "SELECT svc, COUNT(*) AS n, SUM(b) AS s FROM input WHERE st >= 400 GROUP BY svc ORDER BY svc LIMIT 2";
         const char *rows = "[{\"svc\":\"b\",\"st\":500,\"b\":30},{\"svc\":\"a\",\"st\":200,\"b\":10},{\"svc\":\"a\",\"st\":502,\"b\":20},{\"svc\":\"b\",\"st\":503,\"b\":40},{\"svc\":\"c\",\"st\":404,\"b\":5}]";
-        stury_sql_t *sp = NULL;
-        CHECK_EQ_U64(stury_sql_compile(a, q, strlen(q), &sp).code, STURY_OK);
+        stury_query_t *sp = NULL;
+        CHECK_EQ_U64(stury_query_compile(a, q, strlen(q), STURY_QUERY_SQL, &sp).code, STURY_OK);
         CHECK(sp != NULL);
 
         emit_collector_t col;
         memset(&col, 0, sizeof(col));
         CHECK_EQ_U64(
-            stury_sql_eval(a, sp, u8_ptr(rows), strlen(rows), STURY_FORMAT_JSON, NULL, jq_collect_cb, &col).code,
+            stury_query_eval(a, sp, u8_ptr(rows), strlen(rows), STURY_FORMAT_JSON, NULL, jq_collect_cb, &col).code,
             STURY_OK);
         CHECK_EQ_U64(col.count, 2);
         CHECK(strcmp(col.values[0], "{\"svc\":\"a\",\"n\":1,\"s\":20}") == 0);
@@ -920,24 +888,24 @@ static void test_jq_and_jsonpath(void) {
         memset(&col, 0, sizeof(col));
         col.stop_after = 1;
         CHECK_EQ_U64(
-            stury_sql_eval(NULL, sp, u8_ptr(rows), strlen(rows), STURY_FORMAT_JSON, NULL, jq_collect_cb, &col).code,
+            stury_query_eval(NULL, sp, u8_ptr(rows), strlen(rows), STURY_FORMAT_JSON, NULL, jq_collect_cb, &col).code,
             STURY_ERR_STOPPED);
         CHECK_EQ_U64(col.count, 1);
 
-        stury_sql_free(sp);
+        stury_query_free(sp);
 
         /* Runtime error -> STURY_ERR_QUERY_RUNTIME */
-        stury_sql_t *div_p = NULL;
+        stury_query_t *div_p = NULL;
         const char *div_q = "SELECT 1 / 0 AS x FROM input";
-        CHECK_EQ_U64(stury_sql_compile(a, div_q, strlen(div_q), &div_p).code, STURY_OK);
-        stury_err_t rerr = stury_sql_eval(a, div_p, u8_ptr(rows), strlen(rows), STURY_FORMAT_JSON, NULL, NULL, NULL);
+        CHECK_EQ_U64(stury_query_compile(a, div_q, strlen(div_q), STURY_QUERY_SQL, &div_p).code, STURY_OK);
+        stury_err_t rerr = stury_query_eval(a, div_p, u8_ptr(rows), strlen(rows), STURY_FORMAT_JSON, NULL, NULL, NULL);
         CHECK_EQ_U64(rerr.code, STURY_ERR_QUERY_RUNTIME);
         CHECK(rerr.message != NULL && rerr.message[0] != '\0');
-        stury_sql_free(div_p);
+        stury_query_free(div_p);
 
         /* Compile syntax error -> STURY_ERR_SYNTAX */
-        stury_sql_t *bad_sql = (stury_sql_t *)(uintptr_t)0x1;
-        stury_err_t serr = stury_sql_compile(a, "SELECT FROM", 11, &bad_sql);
+        stury_query_t *bad_sql = (stury_query_t *)(uintptr_t)0x1;
+        stury_err_t serr = stury_query_compile(a, "SELECT FROM", 11, STURY_QUERY_SQL, &bad_sql);
         CHECK_EQ_U64(serr.code, STURY_ERR_SYNTAX);
         CHECK(bad_sql == NULL);
         CHECK(serr.message != NULL && serr.message[0] != '\0');
@@ -959,9 +927,7 @@ static void test_null_and_overflow_safety(void) {
     stury_doc_free(NULL);
     stury_schema_free(NULL);
     stury_overlay_free(NULL);
-    stury_jq_free(NULL);
-    stury_jsonpath_free(NULL);
-    stury_sql_free(NULL);
+    stury_query_free(NULL);
 
     CHECK_EQ_U64(stury_doc_facts(NULL), 0);
     CHECK_EQ_U64(stury_doc_node_count(NULL), 0);
@@ -1000,17 +966,15 @@ static void test_null_and_overflow_safety(void) {
         CHECK_EQ_U64(stury_schema_compile(a, u8_ptr(j), strlen(j), STURY_SCHEMA_JSON, NULL).code, STURY_ERR_INVALID_ARG);
         CHECK_EQ_U64(stury_schema_check(a, NULL, u8_ptr(j), strlen(j), STURY_FORMAT_JSON, NULL, 0, NULL, NULL, NULL).code, STURY_ERR_INVALID_ARG);
         CHECK_EQ_U64(stury_overlay_new(a, NULL, NULL).code, STURY_ERR_INVALID_ARG);
-        CHECK_EQ_U64(stury_overlay_set_raw(a, NULL, NULL, 0, NULL, 0).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_overlay_set_json(a, NULL, NULL, 0, NULL, 0).code, STURY_ERR_INVALID_ARG);
         CHECK_EQ_U64(test_set_string(a, NULL, NULL, 0, NULL, 0).code, STURY_ERR_INVALID_ARG);
         CHECK_EQ_U64(test_set_int(a, NULL, NULL, 0, 1).code, STURY_ERR_INVALID_ARG);
         CHECK_EQ_U64(stury_overlay_del_path(a, NULL, NULL, 0).code, STURY_ERR_INVALID_ARG);
         CHECK_EQ_U64(stury_overlay_commit(a, NULL, STURY_FORMAT_UNKNOWN, 0, &out, &out_len, NULL).code, STURY_ERR_INVALID_ARG);
-        CHECK_EQ_U64(stury_jq_compile(a, j, strlen(j), NULL).code, STURY_ERR_INVALID_ARG);
-        CHECK_EQ_U64(stury_jq_eval(a, NULL, u8_ptr(j), strlen(j), STURY_FORMAT_JSON, NULL, NULL, NULL).code, STURY_ERR_INVALID_ARG);
-        CHECK_EQ_U64(stury_jsonpath_compile(a, j, strlen(j), NULL).code, STURY_ERR_INVALID_ARG);
-        CHECK_EQ_U64(stury_jsonpath_eval(a, NULL, u8_ptr(j), strlen(j), STURY_FORMAT_JSON, NULL, false, NULL, NULL).code, STURY_ERR_INVALID_ARG);
-        CHECK_EQ_U64(stury_sql_compile(a, j, strlen(j), NULL).code, STURY_ERR_INVALID_ARG);
-        CHECK_EQ_U64(stury_sql_eval(a, NULL, u8_ptr(j), strlen(j), STURY_FORMAT_JSON, NULL, NULL, NULL).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_query_compile(a, j, strlen(j), STURY_QUERY_JQ, NULL).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_query_compile(a, j, strlen(j), STURY_QUERY_JSONPATH, NULL).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_query_compile(a, j, strlen(j), STURY_QUERY_SQL, NULL).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_query_eval(a, NULL, u8_ptr(j), strlen(j), STURY_FORMAT_JSON, NULL, NULL, NULL).code, STURY_ERR_INVALID_ARG);
 
         /* Depth & node budgets */
         {
@@ -1105,18 +1069,18 @@ static void test_yaml_html_msgpack(void) {
         stury_schema_free(sc);
 
         /* jq eval over YAML and MessagePack */
-        stury_jq_t *jqp = NULL;
-        CHECK_EQ_U64(stury_jq_compile(a, ".name", 5, &jqp).code, STURY_OK);
+        stury_query_t *jqp = NULL;
+        CHECK_EQ_U64(stury_query_compile(a, ".name", 5, STURY_QUERY_JQ, &jqp).code, STURY_OK);
         emit_collector_t col;
         memset(&col, 0, sizeof(col));
-        CHECK_EQ_U64(stury_jq_eval(a, jqp, u8_ptr(yml), strlen(yml), STURY_FORMAT_YAML, NULL, jq_collect_cb, &col).code, STURY_OK);
+        CHECK_EQ_U64(stury_query_eval(a, jqp, u8_ptr(yml), strlen(yml), STURY_FORMAT_YAML, NULL, jq_collect_cb, &col).code, STURY_OK);
         CHECK_EQ_U64(col.count, 1);
         CHECK(strcmp(col.values[0], "\"ada\"") == 0);
         memset(&col, 0, sizeof(col));
-        CHECK_EQ_U64(stury_jq_eval(a, jqp, mp_out, mp_len, STURY_FORMAT_MSGPACK, NULL, jq_collect_cb, &col).code, STURY_OK);
+        CHECK_EQ_U64(stury_query_eval(a, jqp, mp_out, mp_len, STURY_FORMAT_MSGPACK, NULL, jq_collect_cb, &col).code, STURY_OK);
         CHECK_EQ_U64(col.count, 1);
         CHECK(strcmp(col.values[0], "\"ada\"") == 0);
-        stury_jq_free(jqp);
+        stury_query_free(jqp);
     }
 
     /* HTML validate, build, write to JSON, and jq query */
@@ -1132,14 +1096,14 @@ static void test_yaml_html_msgpack(void) {
         CHECK(bytes_contains(out, out_len, "\"hello\""));
         stury_doc_free(doc);
 
-        stury_jq_t *jqp = NULL;
-        CHECK_EQ_U64(stury_jq_compile(a, ".html.body.p", 12, &jqp).code, STURY_OK);
+        stury_query_t *jqp = NULL;
+        CHECK_EQ_U64(stury_query_compile(a, ".html.body.p", 12, STURY_QUERY_JQ, &jqp).code, STURY_OK);
         emit_collector_t col;
         memset(&col, 0, sizeof(col));
-        CHECK_EQ_U64(stury_jq_eval(a, jqp, u8_ptr(h), strlen(h), STURY_FORMAT_HTML, NULL, jq_collect_cb, &col).code, STURY_OK);
+        CHECK_EQ_U64(stury_query_eval(a, jqp, u8_ptr(h), strlen(h), STURY_FORMAT_HTML, NULL, jq_collect_cb, &col).code, STURY_OK);
         CHECK_EQ_U64(col.count, 1);
         CHECK(strcmp(col.values[0], "\"hello\"") == 0);
-        stury_jq_free(jqp);
+        stury_query_free(jqp);
     }
 
     stury_arena_free(a);
@@ -1149,13 +1113,13 @@ static void test_yaml_html_msgpack(void) {
  * 9. Multi-threaded concurrency over shared immutable handles (4 threads)
  * ------------------------------------------------------------------------- */
 typedef struct mt_worker_arg {
-    const stury_doc_t      *doc;
-    const stury_schema_t   *schema;
-    const stury_jq_t       *jqp;
-    const stury_jsonpath_t *jpp;
-    const char             *doc_src;
-    size_t                  doc_len;
-    int                     failures;
+    const stury_doc_t    *doc;
+    const stury_schema_t *schema;
+    const stury_query_t  *jqp;
+    const stury_query_t  *jpp;
+    const char           *doc_src;
+    size_t                doc_len;
+    int                   failures;
 } mt_worker_arg_t;
 
 static void run_mt_worker(mt_worker_arg_t *w) {
@@ -1209,16 +1173,21 @@ static void run_mt_worker(mt_worker_arg_t *w) {
 
         /* Shared jq program */
         memset(&col, 0, sizeof(col));
-        if (stury_jq_eval(a, w->jqp, u8_ptr(w->doc_src), w->doc_len, STURY_FORMAT_JSONC, NULL, jq_collect_cb, &col).code != STURY_OK ||
+        if (stury_query_eval(a, w->jqp, u8_ptr(w->doc_src), w->doc_len, STURY_FORMAT_JSONC, NULL, jq_collect_cb, &col).code != STURY_OK ||
             col.count != 3 || strcmp(col.values[0], "11") != 0 || strcmp(col.values[2], "31") != 0) {
             w->failures += 1;
         }
 
         /* Shared JSONPath program */
-        memset(&col, 0, sizeof(col));
-        if (stury_jsonpath_eval(a, w->jpp, u8_ptr(w->doc_src), w->doc_len, STURY_FORMAT_JSONC, NULL, true, jp_collect_cb, &col).code != STURY_OK ||
-            col.count != 3 || col.path_count != 3 || strcmp(col.paths[1], "$['items'][1]") != 0) {
-            w->failures += 1;
+        {
+            stury_eval_opts_t jp_where;
+            memset(&jp_where, 0, sizeof(jp_where));
+            jp_where.flags = STURY_EVAL_WHERE;
+            memset(&col, 0, sizeof(col));
+            if (stury_query_eval(a, w->jpp, u8_ptr(w->doc_src), w->doc_len, STURY_FORMAT_JSONC, &jp_where, jq_collect_cb, &col).code != STURY_OK ||
+                col.count != 3 || strcmp(col.values[1], "{\"value\":20,\"path\":\"$['items'][1]\"}") != 0) {
+                w->failures += 1;
+            }
         }
     }
     stury_arena_free(a);
@@ -1243,16 +1212,16 @@ static void test_multithreaded_shared_handles(void) {
     const char *jp_src = "$.items[*]";
     stury_doc_t *doc = NULL;
     stury_schema_t *schema = NULL;
-    stury_jq_t *jqp = NULL;
-    stury_jsonpath_t *jpp = NULL;
+    stury_query_t *jqp = NULL;
+    stury_query_t *jpp = NULL;
     mt_worker_arg_t args[4];
     int i;
     int total_failures = 0;
 
     CHECK_EQ_U64(stury_build(NULL, u8_ptr(doc_src), strlen(doc_src), STURY_FORMAT_JSONC, NULL, &doc).code, STURY_OK);
     CHECK_EQ_U64(stury_schema_compile(NULL, u8_ptr(schema_src), strlen(schema_src), STURY_SCHEMA_JSON, &schema).code, STURY_OK);
-    CHECK_EQ_U64(stury_jq_compile(NULL, jq_src, strlen(jq_src), &jqp).code, STURY_OK);
-    CHECK_EQ_U64(stury_jsonpath_compile(NULL, jp_src, strlen(jp_src), &jpp).code, STURY_OK);
+    CHECK_EQ_U64(stury_query_compile(NULL, jq_src, strlen(jq_src), STURY_QUERY_JQ, &jqp).code, STURY_OK);
+    CHECK_EQ_U64(stury_query_compile(NULL, jp_src, strlen(jp_src), STURY_QUERY_JSONPATH, &jpp).code, STURY_OK);
 
     for (i = 0; i < 4; i += 1) {
         args[i].doc = doc;
@@ -1298,8 +1267,8 @@ static void test_multithreaded_shared_handles(void) {
 
     CHECK_EQ_U64(total_failures, 0);
 
-    stury_jsonpath_free(jpp);
-    stury_jq_free(jqp);
+    stury_query_free(jpp);
+    stury_query_free(jqp);
     stury_schema_free(schema);
     stury_doc_free(doc);
 }
@@ -1403,22 +1372,22 @@ static void test_xpath_and_html_rewriter(void) {
     {
         const char *xp_src = "//book[price > 20]/title/text()";
         const char *xml_src = "<lib><book><title>A</title><price>10</price></book><book><title>B</title><price>30</price></book></lib>";
-        stury_xpath_t *xp = NULL;
+        stury_query_t *xp = NULL;
         rw_buf_t out;
         stury_err_t err;
 
         memset(&out, 0, sizeof(out));
-        err = stury_xpath_compile(a, xp_src, strlen(xp_src), &xp);
+        err = stury_query_compile(a, xp_src, strlen(xp_src), STURY_QUERY_XPATH, &xp);
         CHECK_EQ_U64(err.code, STURY_OK);
         CHECK(xp != NULL);
 
-        err = stury_xpath_eval(a, xp, u8_ptr(xml_src), strlen(xml_src), STURY_FORMAT_XML, NULL, rw_buf_append, &out);
+        err = stury_query_eval(a, xp, u8_ptr(xml_src), strlen(xml_src), STURY_FORMAT_XML, NULL, rw_buf_append, &out);
         CHECK_EQ_U64(err.code, STURY_OK);
         CHECK(strcmp(out.data, "\"B\"") == 0);
-        stury_xpath_free(xp);
+        stury_query_free(xp);
 
         /* Invalid XPath syntax yields STURY_ERR_SYNTAX */
-        err = stury_xpath_compile(a, "///[bad", 7, &xp);
+        err = stury_query_compile(a, "///[bad", 7, STURY_QUERY_XPATH, &xp);
         CHECK_EQ_U64(err.code, STURY_ERR_SYNTAX);
         CHECK(xp == NULL);
     }
@@ -1609,6 +1578,12 @@ static void test_fmt_range(void) {
     CHECK_EQ_U64(stury_fmt_range(a, u8_ptr(src), strlen(src), STURY_FORMAT_JSON, 3, 1, 3, 24, &opts, NULL, &out, &out_len).code, STURY_ERR_INVALID_ARG);
     CHECK_EQ_U64(stury_fmt_range(a, u8_ptr(src), strlen(src), STURY_FORMAT_CBOR, 1, 1, 1, 2, NULL, NULL, &out, &out_len).code, STURY_ERR_UNSUPPORTED);
     CHECK_EQ_U64(stury_fmt_range(NULL, u8_ptr(src), strlen(src), STURY_FORMAT_JSON, 1, 1, 1, 2, NULL, NULL, &out, &out_len).code, STURY_ERR_INVALID_ARG);
+    {
+        stury_build_opts_t bopts;
+        memset(&bopts, 0, sizeof(bopts));
+        bopts.budget.depth = 1;
+        CHECK_EQ_U64(stury_fmt_range(a, u8_ptr(src), strlen(src), STURY_FORMAT_JSON, 3, 1, 3, 24, NULL, &bopts, &out, &out_len).code, STURY_ERR_BUDGET);
+    }
     stury_arena_free(a);
 }
 
@@ -1770,10 +1745,10 @@ static void test_extended_api(void) {
         stury_schema_free(sc2);
     }
 
-    /* 4. Cross-file stury_sql_eval (src == NULL) + stury_jq_eval */
+    /* 4. Cross-file stury_query_eval (SQL with src == NULL) */
     {
         const char *sql_q = "SELECT u.name, o.total FROM 'users.csv' AS u JOIN 'orders.csv' AS o ON u.id = o.uid ORDER BY o.total";
-        stury_sql_t *sp = NULL;
+        stury_query_t *sp = NULL;
         ext_resolve_ctx_t rctx;
         stury_eval_opts_t eopts;
         ext_buf_t hbuf;
@@ -1785,13 +1760,13 @@ static void test_extended_api(void) {
         eopts.resolve_ctx = &rctx;
         memset(&hbuf, 0, sizeof(hbuf));
 
-        err = stury_sql_compile(a, sql_q, strlen(sql_q), &sp);
+        err = stury_query_compile(a, sql_q, strlen(sql_q), STURY_QUERY_SQL, &sp);
         CHECK_EQ_U64(err.code, STURY_OK);
-        err = stury_sql_eval(a, sp, NULL, 0, STURY_FORMAT_UNKNOWN, &eopts, ext_emit_collect, &hbuf);
+        err = stury_query_eval(a, sp, NULL, 0, STURY_FORMAT_UNKNOWN, &eopts, ext_emit_collect, &hbuf);
         CHECK_EQ_U64(err.code, STURY_OK);
         CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"alice\"") != NULL && strstr(hbuf.buf, "99") != NULL);
         free(hbuf.buf);
-        stury_sql_free(sp);
+        stury_query_free(sp);
     }
 
     /* 5. stury_overlay_apply_jq + stury_overlay_commit + stury_diff */
@@ -1801,14 +1776,14 @@ static void test_extended_api(void) {
         stury_doc_t *d1 = NULL;
         stury_doc_t *d2 = NULL;
         stury_overlay_t *ov = NULL;
-        stury_jq_t *jp = NULL;
+        stury_query_t *jp = NULL;
         stury_facts_t dropped = 0;
 
         err = stury_build(a, u8_ptr(yaml), strlen(yaml), STURY_FORMAT_YAML, NULL, &d1);
         CHECK_EQ_U64(err.code, STURY_OK);
         err = stury_overlay_new(a, d1, &ov);
         CHECK_EQ_U64(err.code, STURY_OK);
-        err = stury_jq_compile(a, upd, strlen(upd), &jp);
+        err = stury_query_compile(a, upd, strlen(upd), STURY_QUERY_JQ, &jp);
         CHECK_EQ_U64(err.code, STURY_OK);
         err = stury_overlay_apply_jq(a, ov, jp, NULL);
         CHECK_EQ_U64(err.code, STURY_OK);
@@ -1824,7 +1799,7 @@ static void test_extended_api(void) {
         CHECK(bytes_contains(out, out_len, "\"op\":\"replace\""));
         CHECK(bytes_contains(out, out_len, "\"/port\""));
 
-        stury_jq_free(jp);
+        stury_query_free(jp);
         stury_overlay_free(ov);
         stury_doc_free(d2);
         stury_doc_free(d1);
@@ -1834,18 +1809,18 @@ static void test_extended_api(void) {
     {
         const char *jdata = "[\n  {\"name\":\"ada\",\"dept\":\"eng\"},\n  {\"name\":\"bob\",\"dept\":\"ops\"}\n]\n";
         stury_eval_opts_t wopts;
-        stury_jq_t *jprog = NULL;
+        stury_query_t *jprog = NULL;
         ext_buf_t hbuf;
 
         CHECK_EQ_U64(STURY_EVAL_WHERE, 1u << 0);
         memset(&wopts, 0, sizeof(wopts));
         wopts.flags = STURY_EVAL_WHERE;
         memset(&hbuf, 0, sizeof(hbuf));
-        CHECK_EQ_U64(stury_jq_compile(a, ".[1].name", 9, &jprog).code, STURY_OK);
-        CHECK_EQ_U64(stury_jq_eval(a, jprog, u8_ptr(jdata), strlen(jdata), STURY_FORMAT_JSON, &wopts, ext_emit_collect, &hbuf).code, STURY_OK);
+        CHECK_EQ_U64(stury_query_compile(a, ".[1].name", 9, STURY_QUERY_JQ, &jprog).code, STURY_OK);
+        CHECK_EQ_U64(stury_query_eval(a, jprog, u8_ptr(jdata), strlen(jdata), STURY_FORMAT_JSON, &wopts, ext_emit_collect, &hbuf).code, STURY_OK);
         CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"value\":\"bob\"") != NULL && strstr(hbuf.buf, "\"path\":\"/1/name\"") != NULL && strstr(hbuf.buf, "\"line\":3,") != NULL);
         free(hbuf.buf);
-        stury_jq_free(jprog);
+        stury_query_free(jprog);
     }
     {
         const char *json_src = "{\"a\":1}";

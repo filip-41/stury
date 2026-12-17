@@ -125,7 +125,7 @@ css_on_partial_xml_taints_heap_uncatchably :: proc(t: ^testing.T) {
 	testing.expect_value(t, is, query.Status.Ok)
 	run: jq.Run
 	css_hooks := jq.Hooks{markup = xml_markup}
-	jq.run_init(&run, prog, &h, nil, &css_hooks)
+	jq.run_init(&run, prog, &h, nil, {hooks = &css_hooks})
 	outs := Outputs{h = &h}
 	rend := jq.run_value(&run, inp, collect, &outs)
 	testing.expect_value(t, rend, jq.Run_End.Tainted)

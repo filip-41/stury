@@ -276,9 +276,9 @@ text_must_be_utf8 :: proc(t: ^testing.T) {
 	expect_read(t, "62 c3 28", opts = lax)
 	doc, err := cbor.build(testkit.hex("62 c3 28"), .Cbor, lax)
 	testing.expect_value(t, err, nil)
-	defer cbor.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect(t, .Tolerated in doc.flags)
-	s, _ := text_of(&doc, cbor.ROOT)
+	s, _ := text_of(&doc, tape.ROOT)
 	testing.expect_value(t, s, "�(")
 	testing.expect_value(t, dumped(testkit.hex("7f 61 c3 62 61 80 ff"), opts = lax), `"�a�"`)
 	// A byte string holds any bytes.
@@ -326,20 +326,24 @@ limits_and_repeats_come_first :: proc(t: ^testing.T) {
 	}
 }
 
-// A find that ends once its answer is known judges every byte it reads: it refuses with the fault validate gives, or
+// A scan that ends once its answer is known judges every byte it reads: it refuses with the fault validate gives, or
 // ends before the fault, and every well-formed text it reads whole.
 @(test)
-early_finds_judge_the_bytes_they_read :: proc(t: ^testing.T) {
+early_scans_judge_the_bytes_they_read :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	paths := [][]tape.Step{{tape.Name("a")}, {tape.Index(0)}, {tape.Index(1)}, {tape.Index(0), tape.Index(0)}}
+	demands := make([]tape.Demand, len(paths), context.temp_allocator)
+	for path, i in paths {
+		demands[i], _ = tape.demand_of([][]tape.Step{path}, allocator = context.temp_allocator)
+	}
 	for c in MALFORMED {
 		src := testkit.hex(c.hex)
 		for spec in cbor.Spec {
 			want := cbor.validate(src, spec)
-			for path in paths {
-				_, err := cbor.find(src, path, spec, {stop_early = true})
-				testing.expectf(t, err == nil || testkit.same_refusal(err, want), "%s as %v, %v: %v against %v", c.hex, spec, path, err, want)
+			for &dem, i in demands {
+				_, err := cbor.scan(src, &dem, spec, {stop_early = true}, allocator = context.temp_allocator)
+				testing.expectf(t, err == nil || testkit.same_refusal(err, want), "%s as %v, %v: %v against %v", c.hex, spec, paths[i], err, want)
 			}
 		}
 	}

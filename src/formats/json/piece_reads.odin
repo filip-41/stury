@@ -72,14 +72,6 @@ build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocat
 }
 
 @(private)
-find_pieces :: proc(src: []u8, path: []tape.Step, $S: Spec, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	walk :: proc(src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return piece_read(src, S, opts, h, regs, a, ctx, build.finder_hook)
-	}
-	return build.read_find_pieces(src, path, &FORMATS[S], read, opts, caller, tape.number_respell, Piece, walk)
-}
-
-@(private)
 scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	walk :: proc(src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		root_close, err, tolerated := piece_read(src, S, opts, h, regs, a, ctx, build.scanner_key_skip_hook)

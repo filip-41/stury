@@ -157,7 +157,7 @@ Col_Filter :: struct {
 	filter_rows: bool,
 }
 
-@(require_results)
+@(private, require_results)
 col_cmp_ord :: #force_inline proc "contextless" (a, b: $T, op: Col_Op) -> bool {
 	#partial switch op {
 	case .Eq: return a == b
@@ -170,7 +170,7 @@ col_cmp_ord :: #force_inline proc "contextless" (a, b: $T, op: Col_Op) -> bool {
 	return false
 }
 
-@(require_results)
+@(private, require_results)
 col_flip_op :: #force_inline proc "contextless" (op: Col_Op) -> Col_Op {
 	#partial switch op {
 	case .Lt: return .Gt
@@ -182,7 +182,7 @@ col_flip_op :: #force_inline proc "contextless" (op: Col_Op) -> Col_Op {
 }
 
 // Exact comparison between an `f64` and an `i64` (avoiding lossy `f64(i64)` rounding past 2^53).
-@(require_results)
+@(private, require_results)
 col_cmp_f64_i64 :: proc "contextless" (f: f64, x: i64, op: Col_Op) -> bool {
 	if f != f {
 		return op == .Ne
@@ -201,7 +201,7 @@ col_cmp_f64_i64 :: proc "contextless" (f: f64, x: i64, op: Col_Op) -> bool {
 }
 
 // Exact comparison between an `f64` and a `u64` (avoiding lossy `f64(u64)` rounding past 2^53).
-@(require_results)
+@(private, require_results)
 col_cmp_f64_u64 :: proc "contextless" (f: f64, x: u64, op: Col_Op) -> bool {
 	if f != f {
 		return op == .Ne
@@ -220,7 +220,7 @@ col_cmp_f64_u64 :: proc "contextless" (f: f64, x: u64, op: Col_Op) -> bool {
 }
 
 // Zero-allocation lexicographical comparison of a `SPELLING_LAX` cell (U+FFFD-replaced UTF-8) against `target`.
-@(require_results)
+@(private, require_results)
 col_lax_cmp_str :: proc "contextless" (src: []u8, cell: Node, target: string) -> int {
 	if cell.lo > u64(len(src)) || u64(cell.n) > u64(len(src)) - cell.lo {
 		return -1 if len(target) > 0 else 0

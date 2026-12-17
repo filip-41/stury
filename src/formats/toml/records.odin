@@ -12,7 +12,7 @@ import "stury:lib/ops/build"
 // Under a path the records are the members of the table or the elements of the array it reaches. `.Lines`, and
 // `.Elements` with no path, are refused, as no TOML text is a list of lines or a root array.
 
-// The records of a text of a TOML spec, which `records_open` makes and each call of `records_validate`, `records_find`
+// The records of a text of a TOML spec, which `records_open` makes and each call of `records_validate`, `records_next`
 // or `records_scan` reads in batches, as `tape.Records` says. Under `.Members` and `.Elements` the text is read whole
 // at the first record into a tree in the records' allocator, which `tape.destroy_records` frees.
 Records :: struct {
@@ -65,15 +65,13 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	return
 }
 
-// Reads the next records of `r` into `out`, and for each the first value `path` reaches in it into the same place of
-// `answers`, with every offset from the text's first byte. The walk reads each record to its end whatever
-// `read.stop_early` says, as the next starts there.
+// Reads the next records of `r` into `out`, with every offset from the text's first byte.
 @(require_results)
-records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> (n: int) {
+records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
 	lax := r.opts.budget.steps != 0
 	switch r.spec {
-	case .Toml_1_0: return records_find_as(r, path, out, answers, .Toml_1_0, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Toml_1_0, false, read, allocator)
-	case .Toml_1_1: return records_find_as(r, path, out, answers, .Toml_1_1, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Toml_1_1, false, read, allocator)
+	case .Toml_1_0: return records_next_as(r, out, .Toml_1_0, true, allocator) if lax else records_next_as(r, out, .Toml_1_0, false, allocator)
+	case .Toml_1_1: return records_next_as(r, out, .Toml_1_1, true, allocator) if lax else records_next_as(r, out, .Toml_1_1, false, allocator)
 	}
 	return
 }
@@ -99,10 +97,10 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 }
 
 @(private = "file")
-records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
+records_next_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	frame :: #force_inline proc(r: ^Records, _: runtime.Allocator) -> (u64, u64, bool) { return record_frame(r, S) }
-	walk :: #force_inline proc(r: ^Records, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk { return record_walk(r, S, LAX, h, regs, a, ctx, build.finder_key_skip_hook) }
-	return build.records_find_tree(r, path, out, answers, &FORMATS[S], &RULES, read, caller, respell, frame, walk)
+	walk :: #force_inline proc(r: ^Records, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk { return record_walk(r, S, LAX, h, regs, a, ctx, hook.no_hook) }
+	return build.records_next_tree(r, out, &FORMATS[S], &RULES, caller, frame, walk)
 }
 
 @(private = "file")

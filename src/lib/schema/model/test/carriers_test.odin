@@ -57,19 +57,13 @@ a_union_holding_a_pointer_to_itself_compiles :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, nil)
 }
 
-// Two unions whose only arms point at each other are legal types, and compiling them or binding a schema's validators
-// to a member through them ends.
+// Two unions whose only arms point at each other are legal types, and compiling them ends.
 @(test)
 unions_holding_pointers_to_each_other_compile :: proc(t: ^testing.T) {
 	util.deadline(t)
 	m, err := model.compile(nil, Pair_Holder)
 	defer model.destroy(&m)
 	testing.expect_value(t, err, nil)
-	sdoc := built(t, `{"type": "object", "properties": {"u": {"properties": {"x": {"x-stury-validators": ["v"]}}}}}`)
-	defer tape.destroy(&sdoc)
-	reg: model.Registry
-	defer model.destroy(&reg)
-	testing.expect_value(t, model.register_schema_validators(&reg, Pair_Holder, &sdoc), nil)
 }
 
 // Two customs that carry each other make no type a load could read, so compile refuses them.

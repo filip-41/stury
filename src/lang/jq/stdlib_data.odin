@@ -33,22 +33,21 @@ v_codec :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -
 		return query.NULL, raise_typed(m, args[0], " format name must be a string")
 	}
 	fmt_name := query.text_of(args[0])
-	if m.hooks == nil || m.hooks.embed_host == nil {
+	if m.hooks == nil {
 		return query.NULL, raise_joined(m, b.name, " is not available")
 	}
-	eh := m.hooks.embed_host
 	mem_limit := (h.limit - h.used if h.limit > h.used else 1) if h.limit > 0 else u64(0)
 	budget := tape.Budget{depth = u32(query.depth_limit(h)), memory = mem_limit}
 	if b.name == "decode" {
-		if eh.decode == nil {
+		if m.hooks.decode == nil {
 			return query.NULL, raise_text(m, "decode is not available")
 		}
-		return eh.decode(eh.data, h, fmt_name, x, budget)
+		return m.hooks.decode(m.hooks.data, h, fmt_name, x, budget)
 	}
-	if eh.encode == nil {
+	if m.hooks.encode == nil {
 		return query.NULL, raise_text(m, "encode is not available")
 	}
-	return eh.encode(eh.data, h, fmt_name, x, budget)
+	return m.hooks.encode(m.hooks.data, h, fmt_name, x, budget)
 }
 
 @(private)
@@ -302,4 +301,12 @@ v_data_time :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Valu
 		return query.format_duration(h, x)
 	}
 	return query.NULL, .Ok
+}
+
+@(private)
+v_patch :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (query.Value, query.Status) {
+	if b.name == "merge_patch" {
+		return query.apply_merge_patch(m.h, x, args[0])
+	}
+	return query.apply_patch(m.h, x, args[0])
 }

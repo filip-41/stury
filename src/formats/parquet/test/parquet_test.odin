@@ -167,126 +167,106 @@ parquet_column_pruning_and_row_group_statistics_pushdown :: proc(t: ^testing.T) 
 	// 1. Pure column pruning: read ONLY `val` across all 10 row groups.
 	dem_val, _ := tape.demand_of({{tape.All{}, tape.Name("val")}})
 	defer tape.destroy(&dem_val)
-	st1: parquet.Scan_Stats
-	doc1, err1 := parquet.scan_with_stats(pq, &dem_val, .Parquet, {}, {}, &st1)
+	doc1, err1 := parquet.scan(pq, &dem_val, .Parquet)
 	testing.expect_value(t, err1, nil)
 	defer tape.destroy(&doc1)
 
-	testing.expect_value(t, st1.columns_total, 10)
-	testing.expect_value(t, st1.columns_read, 1)
-	testing.expect_value(t, st1.row_groups_total, 10)
-	testing.expect_value(t, st1.row_groups_read, 10)
-	testing.expect_value(t, st1.rows_returned, i64(200))
-	testing.expectf(t, st1.compressed_bytes_read < u64(len(pq)) / 3, "read=%d total=%d", st1.compressed_bytes_read, len(pq))
+	// 2. Statistics pushdown (`id >= 185`) via `agg_scan_rgs`: skips 9 of 10 row groups!
+	Count_Vals :: struct {
+		rows:  int,
+		first: i64,
+		last:  i64,
+	}
+	count_vals_sink :: proc(ctx: rawptr, b: ^tape.Column_Batch) -> bool {
+		cv := (^Count_Vals)(ctx)
+		stub := tape.Document{src = b.src, format = b.format}
+		for r in 0 ..< b.nrows {
+			if len(b.row_mask) > 0 && !b.row_mask[r] { continue }
+			n := b.cols[0][r]
+			if len(b.dicts) > 0 && len(b.dicts[0].nodes) > 0 {
+				id := b.dicts[0].ids[r]
+				n = tape.Node{kind = .Null} if id == tape.DICT_NULL_ID else b.dicts[0].nodes[id]
+			}
+			stub.nodes = []tape.Node{n}
+			v, _ := tape.node_number(&stub, 0)
+			if cv.rows == 0 { cv.first = i64(v.bits) }
+			cv.last = i64(v.bits)
+			cv.rows += 1
+		}
+		return true
+	}
+	cols_val := [1]tape.Batch_Col{{name = "val"}}
+	preds2 := []tape.Col_Pred{{column = "id", op = .Ge, value = i64(185)}}
+	flt2 := tape.Col_Filter{preds = preds2, filter_rows = true}
+	st2: tape.Agg_Scan_Stats
+	cv2: Count_Vals
+	h2, err2 := parquet.agg_scan_rgs(pq, 0, 10, &flt2, .Parquet, {}, cols_val[:], count_vals_sink, &cv2, context.allocator, &st2)
+	testing.expect(t, h2 && err2 == nil)
+	testing.expect(t, st2.bytes_pruned > 0)
+	testing.expect_value(t, cv2.rows, 15) // 185..199
+	testing.expect_value(t, cv2.first, i64(18500))
+	testing.expect_value(t, cv2.last, i64(19900))
 
-	// 2. Statistics pushdown (`id >= 185`) + column pruning (`val` only): skips 9 of 10 row groups!
-	preds2 := []parquet.Stat_Pred{{column = "id", op = .Ge, value = i64(185)}}
-	flt2 := parquet.Stat_Filter{preds = preds2, filter_rows = true}
-	st2: parquet.Scan_Stats
-	doc2, err2 := parquet.scan_filtered(pq, &dem_val, &flt2, .Parquet, {}, {}, &st2)
-	testing.expect_value(t, err2, nil)
-	defer tape.destroy(&doc2)
-
-	testing.expect_value(t, st2.row_groups_total, 10)
-	testing.expect_value(t, st2.row_groups_skipped, 9)
-	testing.expect_value(t, st2.row_groups_read, 1)
-	testing.expect_value(t, st2.columns_read, 2) // `val` (demanded) + `id` (row filter)
-	testing.expect_value(t, st2.rows_scanned, i64(20))
-	testing.expect_value(t, st2.rows_returned, i64(15)) // 185..199
-
-	r2 := tape.Reader{doc = &doc2}
-	a0, p0, ok0 := tape.answer(r2, 0, 0)
-	testing.expect(t, ok0 && p0 == .Found)
-	v0, _ := tape.node_number(&doc2, a0)
-	testing.expect_value(t, i64(v0.bits), i64(18500))
-	a14, p14, ok14 := tape.answer(r2, 0, 14)
-	testing.expect(t, ok14 && p14 == .Found)
-	v14, _ := tape.node_number(&doc2, a14)
-	testing.expect_value(t, i64(v14.bits), i64(19900))
-
-	// 3. Disjoint predicate (`id == 9999`): skips ALL 10 row groups, touches ZERO page bytes!
-	preds3 := []parquet.Stat_Pred{{column = "id", op = .Eq, value = i64(9999)}}
-	flt3 := parquet.Stat_Filter{preds = preds3, filter_rows = true}
-	st3: parquet.Scan_Stats
-	doc3, err3 := parquet.scan_filtered(pq, &dem_val, &flt3, .Parquet, {}, {}, &st3)
-	testing.expect_value(t, err3, nil)
-	defer tape.destroy(&doc3)
-	testing.expect_value(t, st3.row_groups_skipped, 10)
-	testing.expect_value(t, st3.row_groups_read, 0)
-	testing.expect_value(t, st3.compressed_bytes_read, u64(0))
-	testing.expect_value(t, st3.rows_returned, i64(0))
+	// 3. Disjoint predicate (`id == 9999`): skips ALL 10 row groups!
+	preds3 := []tape.Col_Pred{{column = "id", op = .Eq, value = i64(9999)}}
+	flt3 := tape.Col_Filter{preds = preds3, filter_rows = true}
+	st3: tape.Agg_Scan_Stats
+	cv3: Count_Vals
+	h3, err3 := parquet.agg_scan_rgs(pq, 0, 10, &flt3, .Parquet, {}, cols_val[:], count_vals_sink, &cv3, context.allocator, &st3)
+	testing.expect(t, h3 && err3 == nil)
+	testing.expect(t, st3.bytes_pruned > 0)
+	testing.expect_value(t, cv3.rows, 0)
 
 	// 4. Dictionary string statistics pushdown (`grp == "g7"`): skips 9 of 10 row groups!
-	preds4 := []parquet.Stat_Pred{{column = "grp", op = .Eq, value = "g7"}}
-	flt4 := parquet.Stat_Filter{preds = preds4, filter_rows = false}
-	st4: parquet.Scan_Stats
-	doc4, err4 := parquet.scan_filtered(pq, nil, &flt4, .Parquet, {}, {}, &st4)
-	testing.expect_value(t, err4, nil)
-	defer tape.destroy(&doc4)
-	testing.expect_value(t, st4.row_groups_skipped, 9)
-	testing.expect_value(t, st4.row_groups_read, 1)
-	testing.expect_value(t, st4.rows_returned, i64(20))
+	preds4 := []tape.Col_Pred{{column = "grp", op = .Eq, value = "g7"}}
+	flt4 := tape.Col_Filter{preds = preds4, filter_rows = true}
+	st4: tape.Agg_Scan_Stats
+	cv4: Count_Vals
+	h4, err4 := parquet.agg_scan_rgs(pq, 0, 10, &flt4, .Parquet, {}, cols_val[:], count_vals_sink, &cv4, context.allocator, &st4)
+	testing.expect(t, h4 && err4 == nil)
+	testing.expect(t, st4.bytes_pruned > 0)
+	testing.expect_value(t, cv4.rows, 20)
 
 	// 5. Null-count statistics pushdown (`note IS NOT NULL`): skips RG 0..4 (all-null)!
-	preds5 := []parquet.Stat_Pred{{column = "note", op = .Is_Not_Null}}
-	flt5 := parquet.Stat_Filter{preds = preds5, filter_rows = false}
-	st5: parquet.Scan_Stats
-	doc5, err5 := parquet.scan_filtered(pq, &dem_val, &flt5, .Parquet, {}, {}, &st5)
-	testing.expect_value(t, err5, nil)
-	defer tape.destroy(&doc5)
-	testing.expect_value(t, st5.row_groups_skipped, 5)
-	testing.expect_value(t, st5.row_groups_read, 5)
-}
-
-@(test)
-parquet_find_uncompressed_vs_compressed :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	src := `[{"id": 10, "name": "alice"}, {"id": 20, "name": "bob"}]`
-	jdoc, jerr := json.build(transmute([]u8)src)
-	testing.expect_value(t, jerr, nil)
-	defer tape.destroy(&jdoc)
-
-	// Uncompressed PLAIN supports zero-copy `Span_Answer` directly into `pq`.
-	pq_raw, _, werr1 := parquet.write(&jdoc, .Parquet, {}, {codec = .Uncompressed, use_dictionary = false})
-	testing.expect_value(t, werr1, nil)
-	defer delete(pq_raw)
-
-	ans, ferr := parquet.find(pq_raw, {tape.Index(1), tape.Name("name")})
-	testing.expect_value(t, ferr, nil)
-	testing.expect_value(t, ans.outcome, tape.Presence.Found)
-	s, ok := tape.node_text(parquet.as(), pq_raw, tape.answer_node(ans), nil)
-	testing.expect(t, ok && s == "bob")
-
-	// GZIP compressed pages cannot produce an in-place `Span_Answer` into `src` -> explicit fault.
-	pq_gz, _, werr2 := parquet.write(&jdoc, .Parquet, {}, {codec = .Gzip})
-	testing.expect_value(t, werr2, nil)
-	defer delete(pq_gz)
-	_, ferr2 := parquet.find(pq_gz, {tape.Index(1), tape.Name("name")})
-	testing.expect(t, ferr2 != nil)
+	preds5 := []tape.Col_Pred{{column = "note", op = .Is_Not_Null}}
+	flt5 := tape.Col_Filter{preds = preds5, filter_rows = true}
+	st5: tape.Agg_Scan_Stats
+	cv5: Count_Vals
+	h5, err5 := parquet.agg_scan_rgs(pq, 0, 10, &flt5, .Parquet, {}, cols_val[:], count_vals_sink, &cv5, context.allocator, &st5)
+	testing.expect(t, h5 && err5 == nil)
+	testing.expect(t, st5.bytes_pruned > 0)
+	testing.expect_value(t, cv5.rows, 100)
 }
 
 @(test)
 parquet_rules_description_roundtrip :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	orig := []parquet.Schema_Element{
-		{name = "schema", repetition = .None, converted = .None, num_children = 6, has_children = true},
-		{name = "id",      has_type = true, phys_type = .Int64, repetition = .Required, converted = .Int_64, logical = {kind = .Integer, bit_width = 64, is_signed = true}},
-		{name = "u16",     has_type = true, phys_type = .Int32, repetition = .Optional, converted = .Uint_16, logical = {kind = .Integer, bit_width = 16, is_signed = false}},
-		{name = "flag",    has_type = true, phys_type = .Boolean, repetition = .Required, converted = .None},
-		{name = "ratio",   has_type = true, phys_type = .Double, repetition = .Optional, converted = .None},
-		{name = "label",   has_type = true, phys_type = .Byte_Array, repetition = .Optional, converted = .Utf8, logical = {kind = .String}},
-		{name = "created", has_type = true, phys_type = .Int64, repetition = .Required, converted = .Timestamp_Micros, logical = {kind = .Timestamp, is_utc = true}},
-	}
-
-	desc, derr := parquet.to_rules_description(orig)
-	testing.expect_value(t, derr, nil)
+	desc := rules.description_init()
 	defer rules.description_destroy(&desc)
+
+	n_id := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Integer}, scalar = {kind = .Int64}, array = -1, object = -1})
+	n_u16 := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Integer, .Null}, scalar = {kind = .UInt16}, array = -1, object = -1})
+	n_flag := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Bool}, array = -1, object = -1})
+	n_ratio := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Number, .Null}, array = -1, object = -1})
+	n_label := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.String, .Null}, array = -1, object = -1})
+	n_created := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.String}, scalar = {kind = .Timestamp, with_tz = true}, array = -1, object = -1})
+	ms := make([]rules.Member, 6)
+	ms[0] = {name = "id", node = n_id, required = true}
+	ms[1] = {name = "u16", node = n_u16}
+	ms[2] = {name = "flag", node = n_flag, required = true}
+	ms[3] = {name = "ratio", node = n_ratio}
+	ms[4] = {name = "label", node = n_label}
+	ms[5] = {name = "created", node = n_created, required = true}
+	obj_i := i32(len(desc.objects)); append(&desc.objects, rules.Object{members = ms, additional = rules.NONE, keys = rules.NONE})
+	n_row := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Object}, array = -1, object = obj_i})
+	arr_i := i32(len(desc.arrays)); append(&desc.arrays, rules.Array{items = n_row})
+	desc.root = rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Array}, array = arr_i, object = -1})
 
 	rt, rerr := parquet.from_rules_description(&desc)
 	testing.expect_value(t, rerr, rules.Schema_Map_Error.None)
 	defer parquet.destroy_schema_elements(rt)
 
-	testing.expect_value(t, len(rt), len(orig))
+	testing.expect_value(t, len(rt), 7)
 	testing.expect(t, rt[1].name == "id" && rt[1].phys_type == .Int64 && rt[1].repetition == .Required && rt[1].logical.is_signed)
 	testing.expect(t, rt[2].name == "u16" && rt[2].phys_type == .Int32 && rt[2].repetition == .Optional && rt[2].logical.bit_width == 16 && !rt[2].logical.is_signed)
 	testing.expect(t, rt[3].name == "flag" && rt[3].phys_type == .Boolean && rt[3].repetition == .Required)
@@ -360,9 +340,12 @@ parquet_arrow_jq_jsonpath_csv_cross_format :: proc(t: ^testing.T) {
 	jp_prog, jperr := jsonpath.compile("$[?@.temp > 20].city")
 	testing.expect_value(t, jperr.kind, query.Compile_Error_Kind.None)
 	defer jsonpath.destroy_program(jp_prog)
+	jp_run: jsonpath.Run
+	jsonpath.run_init(&jp_run, jp_prog, &h)
+	defer jsonpath.run_destroy(&jp_run)
 	jp_col := Collect{h = &h}
 	defer delete(jp_col.buf)
-	testing.expect_value(t, jsonpath.eval(jp_prog, &h, inp, jp_emit, &jp_col), query.Run_End.Done)
+	testing.expect_value(t, jsonpath.run_value(&jp_run, inp, jp_emit, &jp_col), query.Run_End.Done)
 	testing.expect_value(t, string(jp_col.buf[:]), `"Rome"`)
 
 	// Arrow -> CSV matches original CSV!
@@ -562,7 +545,7 @@ parquet_write_and_marshal_bad_options :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	jdoc, jerr := json.build(transmute([]u8)string(`[{"a":1},{"a":2}]`))
 	testing.expect_value(t, jerr, nil)
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 
 	// `write` refuses unsupported `indent`, `ascii`, `header`, and `framing`.
 	_, _, werr1 := parquet.write(&jdoc, .Parquet, {indent = 2})
@@ -608,7 +591,7 @@ parquet_write_nil_format_and_huge_rg_rows :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	jdoc, jerr := json.build(transmute([]u8)string(`[{"a":1,"b":"hi"},{"a":2,"b":"yo"}]`))
 	testing.expect_value(t, jerr, nil)
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 
 	// Huge `row_group_rows = max(int)` must not overflow `n_rgs` calculation.
 	pq1, _, werr1 := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = max(int)})
@@ -619,7 +602,7 @@ parquet_write_nil_format_and_huge_rg_rows :: proc(t: ^testing.T) {
 	// Document with `doc.format == nil` must refuse cleanly instead of nil-dereferencing.
 	sdoc, sjerr := json.build(transmute([]u8)string(`[{"s":"ok","b":true}]`))
 	testing.expect_value(t, sjerr, nil)
-	defer json.destroy(&sdoc)
+	defer tape.destroy(&sdoc)
 	saved_fmt := sdoc.format
 	sdoc.format = nil
 	_, _, werr2 := parquet.write(&sdoc)
@@ -633,7 +616,7 @@ parquet_lz4_raw_all_null_roundtrip :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	jdoc, jerr := json.build(transmute([]u8)string(`[{"a":null},{"a":null}]`))
 	testing.expect_value(t, jerr, nil)
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 
 	pq, _, werr := parquet.write(&jdoc, .Parquet, {}, {codec = .Lz4_Raw})
 	testing.expect_value(t, werr, nil)
@@ -642,7 +625,7 @@ parquet_lz4_raw_all_null_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, parquet.validate(pq), nil)
 	doc, berr := parquet.build(pq)
 	testing.expect_value(t, berr, nil)
-	defer parquet.destroy(&doc)
+	defer tape.destroy(&doc)
 	r := tape.Reader{doc = &doc}
 	row0, p0 := tape.element(r, tape.ROOT, 0)
 	testing.expect_value(t, p0, tape.Presence.Found)
@@ -725,7 +708,7 @@ parquet_lz4_raw_pyarrow_empty_one_byte_block :: proc(t: ^testing.T) {
 	testing.expect_value(t, parquet.validate(pq_ok), nil)
 	doc, berr := parquet.build(pq_ok)
 	testing.expect_value(t, berr, nil)
-	defer parquet.destroy(&doc)
+	defer tape.destroy(&doc)
 	jout, _, jerr := json.write(&doc)
 	testing.expect_value(t, jerr, nil)
 	defer delete(jout)
@@ -752,7 +735,7 @@ parquet_nil_allocator_oom_safety :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	jdoc, jerr := json.build(transmute([]u8)string(`[{"id":1,"name":"alice"},{"id":2,"name":"bob"}]`))
 	testing.expect_value(t, jerr, nil)
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 	pq, _, werr := parquet.write(&jdoc)
 	testing.expect_value(t, werr, nil)
 	defer delete(pq)
@@ -771,14 +754,15 @@ parquet_nil_allocator_oom_safety :: proc(t: ^testing.T) {
 	_, _, woerr := parquet.write(&jdoc, .Parquet, {}, {}, nil_alloc)
 	testing.expect(t, woerr != nil, "write OOM")
 
-	schema := []parquet.Schema_Element{
-		{name = "schema", num_children = 2, has_children = true},
-		{name = "id", phys_type = .Int64, has_type = true, repetition = .Required},
-		{name = "label", phys_type = .Byte_Array, has_type = true, repetition = .Optional, converted = .Utf8},
-	}
-	desc, desc_err := parquet.to_rules_description(schema)
-	testing.expect_value(t, desc_err, nil)
+	desc := rules.description_init()
 	defer rules.description_destroy(&desc)
+	n_id := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Integer}, array = -1, object = -1})
+	n_label := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.String, .Null}, array = -1, object = -1})
+	row_m := make([]rules.Member, 2)
+	row_m[0] = {name = "id", node = n_id, required = true}
+	row_m[1] = {name = "label", node = n_label}
+	obj_i := i32(len(desc.objects)); append(&desc.objects, rules.Object{members = row_m, additional = rules.NONE, keys = rules.NONE})
+	desc.root = rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Object}, array = -1, object = obj_i})
 
 	elems, ferr := parquet.from_rules_description(&desc, nil_alloc)
 	testing.expect(t, ferr == .Out_Of_Memory && elems == nil, "expected OOM error from from_rules_description")
@@ -978,7 +962,7 @@ pq_readback_json :: proc(t: ^testing.T, pq: []u8, loc := #caller_location) -> st
 
 @(private = "file")
 pq_infer_schema :: proc(t: ^testing.T, docs: []^tape.Document, label := "", alloc := context.allocator, loc := #caller_location) -> parquet.Stream_Schema {
-	acc: parquet.Schema_Accum
+	acc: ops_write.Columnar_Accum
 	parquet.schema_accum_init(&acc, alloc)
 	for d, i in docs {
 		testing.expectf(t, parquet.schema_accum_add(&acc, d, tape.ROOT), "%s prescan chunk %d", label, i, loc = loc)
@@ -1142,7 +1126,7 @@ parquet_stream_writer_tracking_allocator_and_edges :: proc(t: ^testing.T) {
 		talloc := mem.tracking_allocator(&track)
 
 		// Empty accumulator must free backing buffer and refuse begin cleanly.
-		empty_acc: parquet.Schema_Accum
+		empty_acc: ops_write.Columnar_Accum
 		parquet.schema_accum_init(&empty_acc, talloc)
 		empty_cols := parquet.schema_accum_finish(&empty_acc)
 		ebuf: bytes.Buffer
@@ -1187,9 +1171,10 @@ parquet_stream_writer_tracking_allocator_and_edges :: proc(t: ^testing.T) {
 
 		buf := pq_stream_write_docs(t, {&ydoc, &jdoc}, parquet.DEFAULT_ENCODE_OPTIONS, "demote")
 		defer bytes.buffer_destroy(&buf)
-		elems, serr := parquet.extract_schema(bytes.buffer_to_bytes(&buf))
+		elems, kvs, serr := parquet.extract_schema_and_metadata(bytes.buffer_to_bytes(&buf))
 		testing.expect_value(t, serr, nil)
 		defer parquet.destroy_schema_elements(elems)
+		defer parquet.destroy_key_value_metadata(kvs)
 		testing.expect_value(t, len(elems), 2)
 		if len(elems) == 2 {
 			testing.expect_value(t, elems[1].phys_type, parquet.Physical_Type.Byte_Array)
@@ -1326,8 +1311,8 @@ parquet_agg_scan_ci_names_float_pred_and_budget :: proc(t: ^testing.T) {
 		testing.expect_value(t, fwerr, nil)
 		defer delete(fpq)
 
-		preds := []parquet.Stat_Pred{{column = "x", op = .Eq, value = (i64(1) << 53) + 1}}
-		flt := parquet.Stat_Filter{preds = preds, filter_rows = true}
+		preds := []tape.Col_Pred{{column = "x", op = .Eq, value = (i64(1) << 53) + 1}}
+		flt := tape.Col_Filter{preds = preds, filter_rows = true}
 		sc: Agg_Scan_Sink
 		cols := []tape.Batch_Col{{name = "x"}}
 		handled, aerr := parquet.agg_scan_rgs(fpq, 0, 1, &flt, .Parquet, {}, cols, agg_scan_sink, &sc)
@@ -1356,8 +1341,8 @@ parquet_agg_scan_ci_names_float_pred_and_budget :: proc(t: ^testing.T) {
 		testing.expect_value(t, werr, nil)
 		defer delete(pq)
 
-		preds := []parquet.Stat_Pred{{column = "v", op = .Ge, value = i64(0)}}
-		flt := parquet.Stat_Filter{preds = preds, filter_rows = true}
+		preds := []tape.Col_Pred{{column = "v", op = .Ge, value = i64(0)}}
+		flt := tape.Col_Filter{preds = preds, filter_rows = true}
 		sc: Agg_Scan_Sink
 		cols := []tape.Batch_Col{{name = "v"}}
 		handled, aerr := parquet.agg_scan_rgs(pq, 0, 1, &flt, .Parquet, {budget = {memory = 4096}}, cols, agg_scan_sink, &sc)

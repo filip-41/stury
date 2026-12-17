@@ -100,8 +100,8 @@ as :: proc "contextless" (spec := Spec.Parquet) -> ^tape.Format {
 reads :: proc "contextless" (spec := Spec.Parquet) -> ^tape.Reads {
 	return tape.format_reads(
 		Spec, ID,
-		validate, build, find, scan,
-		Records, records_open, records_validate, records_find, records_scan,
+		validate, build, scan,
+		Records, records_open, records_validate, records_next, records_scan,
 	) if spec <= max(Spec) else nil
 }
 

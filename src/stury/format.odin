@@ -27,12 +27,7 @@ format_bytes :: proc(
 	src: []u8, from, to: Spec,
 	read := tape.Options{}, opts := ops_write.Options{}, allocator := context.allocator,
 ) -> (text: []u8, dropped: tape.Facts, err: Format_Error) {
-	if from == nil { return nil, {}, tape.Error(tape.Bad_Option{"from"}) }
-	if to == nil { return nil, {}, ops_write.Error(tape.Bad_Option{"to"}) }
-	eff, owned, derr := maybe_decompress_opt(src, from, read, allocator)
-	if derr != nil { return nil, {}, derr }
-	defer if owned { delete(eff, allocator) }
-	return engine.format(eff, from, to, read, opts, allocator)
+	return engine.format(src, from, to, read, opts, allocator, decompress = true)
 }
 
 @(private = "file", require_results)
@@ -40,10 +35,5 @@ format_to_writer :: proc(
 	sink: io.Writer, src: []u8, from, to: Spec,
 	read := tape.Options{}, opts := ops_write.Options{}, allocator := context.allocator,
 ) -> (dropped: tape.Facts, err: Format_Error) {
-	if from == nil { return {}, tape.Error(tape.Bad_Option{"from"}) }
-	if to == nil { return {}, ops_write.Error(tape.Bad_Option{"to"}) }
-	eff, owned, derr := maybe_decompress_opt(src, from, read, allocator)
-	if derr != nil { return {}, derr }
-	defer if owned { delete(eff, allocator) }
-	return engine.format_to(sink, eff, from, to, read, opts, allocator)
+	return engine.format_to(sink, src, from, to, read, opts, allocator, decompress = true)
 }

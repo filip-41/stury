@@ -1,10 +1,9 @@
-// Structured model errors, sink, and RFC 9457 Problem documents.
+// Structured model errors and diagnostic sink.
 package model
 
 import "base:runtime"
 import "core:mem"
 import base_sort "stury:lib/base/sort"
-import "core:strconv"
 import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -17,7 +16,7 @@ Error_Kind :: enum u8 {
 	No_Arm, Many_Arms, Duplicate_Key, Foreign_Key, Non_Finite, Bad_Tag, Custom,
 	Check_Failed, Exceeded, Walk, No_Memory, Bad_Option, Unsupported,
 	Missing_Validator, Missing_Version, Unknown_Version, Downgrade_Not_Allowed,
-	Cyclic_Migration, Duplicate_Migration, Migration_Failed, Incompatible_Schema,
+	Cyclic_Migration, Duplicate_Migration, Migration_Failed,
 }
 
 Want :: struct { type: typeid, text: string }
@@ -161,7 +160,6 @@ ERROR_META := [Error_Kind]struct { code, msg: string }{
 	.Cyclic_Migration = {"cyclic_migration", "Migration plan contains a cycle"},
 	.Duplicate_Migration = {"duplicate_migration", "Duplicate migration step registered"},
 	.Migration_Failed = {"migration_failed", "Migration step failed"},
-	.Incompatible_Schema = {"incompatible_schema", "Schemas are not compatible without a migration"},
 	.Foreign_Key = {"foreign_key", "Foreign key value is not present in the referenced table"},
 }
 
@@ -181,49 +179,4 @@ entry_message :: proc(e: Error_Entry, allocator := context.allocator, opts := Pr
 	case:                        parts[0] = head
 	}
 	return strings.concatenate(parts[:], allocator)
-}
-
-Problem :: struct { type: string `stury:"type,omitempty"`, title: string, status: int, errors: []Problem_Error }
-Problem_Error :: struct { pointer, code, message: string }
-
-@(optimization_mode = "favor_size")
-problem :: proc(entries: []Error_Entry, title: string, status: int, type := "", allocator := context.allocator, opts := Problem_Opts{}) -> (p: Problem, err: runtime.Allocator_Error) {
-	p = {type = type, title = title, status = status, errors = make([]Problem_Error, len(entries), allocator) or_return}
-	defer if err != nil { problem_destroy(p, allocator) }
-	for e, i in entries {
-		p.errors[i].pointer = strings.clone(e.pointer, allocator) or_return
-		p.errors[i].code = error_code(e.kind)
-		p.errors[i].message = entry_message(e, allocator, opts) or_return
-	}
-	return p, nil
-}
-
-@(optimization_mode = "favor_size")
-problem_destroy :: proc(p: Problem, allocator := context.allocator) {
-	for e in p.errors { delete(e.pointer, allocator); delete(e.message, allocator) }
-	delete(p.errors, allocator)
-}
-
-@(optimization_mode = "favor_size")
-write_problem_tokens :: proc(t: ^write.Token_Tape, entries: []Error_Entry, title: string, status: int, type := "", truncated := false, scratch := context.allocator, opts := Problem_Opts{}) -> write.Error {
-	kv :: proc(t: ^write.Token_Tape, k: string, kind: write.Token_Kind, v: string) -> write.Error {
-		write.token_tape_take(t, .Key, k) or_return; return write.token_tape_take(t, kind, v)
-	}
-	write.token_tape_take(t, .Object, "") or_return
-	if type != "" { kv(t, "type", .String, type) or_return }
-	kv(t, "title", .String, title) or_return
-	sbuf: [24]u8 = ---
-	kv(t, "status", .Number, strconv.write_int(sbuf[:], i64(status), 10)) or_return
-	kv(t, "errors", .Array, "") or_return
-	for e in entries {
-		write.token_tape_take(t, .Object, "") or_return
-		kv(t, "pointer", .String, e.pointer) or_return
-		kv(t, "code", .String, error_code(e.kind)) or_return
-		msg := entry_message(e, scratch, opts) or_return; defer delete(msg, scratch)
-		kv(t, "message", .String, msg) or_return
-		write.token_tape_take(t, .Close, "") or_return
-	}
-	write.token_tape_take(t, .Close, "") or_return
-	if truncated { kv(t, "truncated", .True, "") or_return }
-	return write.token_tape_take(t, .Close, "")
 }

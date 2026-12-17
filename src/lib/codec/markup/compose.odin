@@ -39,8 +39,6 @@ Compose_Spec :: struct {
 	// Spells element content for overlay handle `h`, or untouched `base_node` when `h == edit.NO_HANDLE`.
 	spell_content:  proc(data: rawptr, ov: ^edit.Overlay, h: edit.Handle, base_node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error,
 	spell_attr_val: proc(data: rawptr, val: string, quote: u8, out: ^[dynamic]u8) -> edit.Error,
-	// Optional: validates the committed output bytes.
-	validate:       proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error,
 	data:           rawptr,
 }
 
@@ -72,8 +70,6 @@ commit :: proc(ov: ^edit.Overlay, spec: ^Compose_Spec, opts := edit.Options{}, a
 		extra_clean   = true,
 		req_root      = .Object,
 		root_msg      = "markup document root must be an object",
-		validate      = spec.validate,
-		validate_data = spec.data,
 		fast_emit     = markup_fast_emit,
 		struct_emit   = edit.make_struct_emit(Markup_Cx, compose_markup_walk),
 		frag_check    = markup_frag_check,

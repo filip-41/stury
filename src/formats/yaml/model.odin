@@ -15,11 +15,11 @@ import "stury:lib/schema/model"
 load :: #force_inline proc(
 	m: ^model.Model($T), src: []u8, out: ^T, spec := Spec.Yaml_1_2,
 	sink: ^model.Sink = nil, opts := model.Load_Opts{}, allocator := context.allocator,
-	yaml_opts := tape.Yaml_Options{},
 ) -> model.Error {
 	if m == nil || out == nil { return model.Model_Error{kind = .Bad_Option, want = {text = "target"}} }
 	if spec > max(Spec) { return model.Model_Error{kind = .Bad_Option, want = {text = "spec"}} }
-	if yaml_opts.dialect > max(tape.Yaml_Dialect) { return model.Model_Error{kind = .Bad_Option, want = {text = "format"}} }
+	yaml_opts, fmt_ok := extract_yaml_opts(opts.format)
+	if !fmt_ok { return model.Model_Error{kind = .Bad_Option, want = {text = "format"}} }
 	return load_raw(model.model_view(m), src, rawptr(out), spec, sink, opts, yaml_opts, allocator)
 }
 
@@ -73,7 +73,7 @@ dump :: #force_inline proc(
 	if m == nil || v == nil { return nil, model.Model_Error{kind = .Bad_Option, want = {text = "value"}} }
 	if werr := write_check(u8(Spec.Yaml_1_2), wopts); werr != nil { return nil, werr }
 	if wopts.sort_keys || wopts.node != tape.ROOT || write_dialect(wopts) == .Failsafe {
-		return model.dump(m, v, dump_write_yaml, opts, wopts, sink, allocator)
+		return model.dump_out(m, v, u8(Spec.Yaml_1_2), write_out, opts, wopts, sink, allocator)
 	}
 	return dump_raw(model.model_view(m), rawptr(v), {}, opts, wopts, sink, allocator)
 }
@@ -88,20 +88,10 @@ dump_to :: #force_inline proc(
 	if m == nil || v == nil { return model.Model_Error{kind = .Bad_Option, want = {text = "value"}} }
 	if werr := write_check(u8(Spec.Yaml_1_2), wopts); werr != nil { return werr }
 	if wopts.sort_keys || wopts.node != tape.ROOT || write_dialect(wopts) == .Failsafe {
-		return model.dump_stream(w, m, v, dump_write_yaml_to, opts, wopts, sink, allocator)
+		return model.dump_to_out(w, m, v, u8(Spec.Yaml_1_2), write_out, opts, wopts, sink, allocator)
 	}
 	_, err := dump_raw(model.model_view(m), rawptr(v), w, opts, wopts, sink, allocator)
 	return err
-}
-
-@(private = "file")
-dump_write_yaml :: proc(doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator) -> ([]u8, tape.Facts, Write_Error) {
-	return ops_write.to_buffer(doc, u8(Spec.Yaml_1_2), opts, allocator, write_out)
-}
-
-@(private = "file")
-dump_write_yaml_to :: proc(w: io.Writer, doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, Write_Error) {
-	return ops_write.to_sink(w, doc, u8(Spec.Yaml_1_2), opts, allocator, write_out)
 }
 
 @(private = "file")
@@ -118,7 +108,7 @@ dump_raw :: proc(
 	stack_buf: [DUMP_STACK_BYTES]u8 = ---
 	fy: Fast_Yaml
 	fast_yaml_init(&fy, wopts)
-	if oerr := ops_write.fast_start_stack(&fy.fast, &stack_buf[0], DUMP_STACK_BYTES, dst, allocator); oerr != nil {
+	if _, oerr := ops_write.fast_start(&fy.fast, nil, allocator, dst, stack_buf = stack_buf[:]); oerr != nil {
 		return nil, oerr
 	}
 	defer fy.oom_scratch = nil

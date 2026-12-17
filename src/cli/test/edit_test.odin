@@ -1203,99 +1203,30 @@ edit_multidoc_safety_edit_docs_and_diff :: proc(t: ^testing.T) {
 			"---\n# doc 2\nc: 3\na: 9\n")
 	}
 
-	// 2. 3-doc YAML `edit 'select(.a)'` rejects with non-zero exit naming the doc index & `--edit-docs`,
+	// 2. 3-doc YAML `edit 'select(.a)'` rejects with non-zero exit naming the doc index,
 	//    and leaves `-i` file completely untouched!
 	{
 		r := invoke({"edit", "-i", "select(.a)", mf}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 5)
-		testing.expect(t, strings.contains(r.stderr, "document 1") && strings.contains(r.stderr, "--edit-docs"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "document 1"), r.stderr)
 		after, aerr := os.read_entire_file(mf, context.allocator); defer delete(after)
 		testing.expect_value(t, aerr, nil)
 		testing.expect_value(t, string(after), src)
 	}
 
-	// 3. Expanding a doc (`., .`) also refuses by default with non-zero exit naming doc 0 and `--edit-docs`.
+	// 3. Expanding a doc (`., .`) also refuses with non-zero exit naming doc 0.
 	{
 		r := invoke({"edit", "., .", mf}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 5)
-		testing.expect(t, strings.contains(r.stderr, "document 0") && strings.contains(r.stderr, "--edit-docs"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "document 0"), r.stderr)
 	}
 
-	// 4. 3-doc YAML `edit --edit-docs 0 '.a = 9'` edits only doc 0 and leaves docs 1 & 2 byte-for-byte untouched.
-	{
-		r := invoke({"edit", "--edit-docs", "0", ".a = 9", mf}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout,
-			"---\n# doc 0\na: 9\n" +
-			"---\n# doc 1\nb: 2\n" +
-			"---\n# doc 2\nc: 3\n")
-	}
-
-	// 5. `--edit-docs` range/list (`0,2` and `1-2`) and out-of-range refusal leaving `-i` untouched.
-	{
-		r := invoke({"edit", "--edit-docs", "0,2", ".x = 7", mf}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout,
-			"---\n# doc 0\na: 1\nx: 7\n" +
-			"---\n# doc 1\nb: 2\n" +
-			"---\n# doc 2\nc: 3\nx: 7\n")
-
-		r_oob := invoke({"edit", "-i", "--edit-docs", "5", ".a = 9", mf}); defer run_out_destroy(&r_oob)
-		testing.expect_value(t, r_oob.code, 5)
-		testing.expect(t, strings.contains(r_oob.stderr, "out of range"), r_oob.stderr)
-		after, _ := os.read_entire_file(mf, context.allocator); defer delete(after)
-		testing.expect_value(t, string(after), src)
-	}
-
-	// 6. 3-doc YAML `edit --edit-docs all 'select(.a)'` succeeds when explicitly opted in,
-	//    and `--diff` loudly flags the doc-count change (`documents: 3 -> 1` and `documents: 3 -> 0`).
-	{
-		r := invoke({"edit", "--edit-docs", "all", "select(.a)", mf}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "---\n# doc 0\na: 1\n")
-
-		rd := invoke({"edit", "--edit-docs", "all", "--diff", "select(.a)", mf}); defer run_out_destroy(&rd)
-		testing.expect_value(t, rd.code, 0)
-		testing.expect(t, strings.contains(rd.stdout, "documents: 3 -> 1"), rd.stdout)
-		testing.expect(t, strings.contains(rd.stderr, "documents: 3 -> 1"), rd.stderr)
-		testing.expect(t, strings.contains(rd.stdout, "- .[1]:"), rd.stdout)
-		testing.expect(t, strings.contains(rd.stdout, "- .[2]:"), rd.stdout)
-
-		rd0 := invoke({"edit", "--edit-docs", "all", "--diff", "select(.missing)", mf}); defer run_out_destroy(&rd0)
-		testing.expect_value(t, rd0.code, 0)
-		testing.expect(t, strings.contains(rd0.stdout, "documents: 3 -> 0"), rd0.stdout)
-		testing.expect(t, strings.contains(rd0.stderr, "documents: 3 -> 0"), rd0.stderr)
-	}
-
-	// 7. Concatenated JSON enforces the same 1-to-1 safety and honors `--edit-docs 0` and `--edit-docs all --diff`.
+	// 4. Concatenated JSON enforces the same 1-to-1 safety.
 	{
 		j3 := "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n"
 		rj_ref := invoke_str({"edit", "select(.a)"}, j3); defer run_out_destroy(&rj_ref)
 		testing.expect_value(t, rj_ref.code, 5)
-		testing.expect(t, strings.contains(rj_ref.stderr, "document 1") && strings.contains(rj_ref.stderr, "--edit-docs"), rj_ref.stderr)
-
-		rj0 := invoke_str({"edit", "--edit-docs", "0", ".a = 9"}, j3); defer run_out_destroy(&rj0)
-		testing.expect_value(t, rj0.code, 0)
-		testing.expect_value(t, rj0.stdout, "{\"a\":9}\n{\"b\":2}\n{\"c\":3}\n")
-
-		rjd := invoke_str({"edit", "--edit-docs", "all", "--diff", "select(.a)"}, j3); defer run_out_destroy(&rjd)
-		testing.expect_value(t, rjd.code, 0)
-		testing.expect(t, strings.contains(rjd.stdout, "documents: 3 -> 1"), rjd.stdout)
-		testing.expect(t, strings.contains(rjd.stderr, "documents: 3 -> 1"), rjd.stderr)
-	}
-
-	// 8. CLI flag validation, help, and completions for `--edit-docs`.
-	{
-		for bad in ([?][]string{
-			{"fmt", "--edit-docs", "0"},
-			{"edit", "--edit-docs", "bad", ".", mf},
-			{"edit", "--edit-docs", "2-1", ".", mf},
-			{"edit", "--edit-docs", "all", "-s", ".", mf},
-			{"edit", "--edit-docs", "all", "-R", ".", mf},
-		}) {
-			rb := invoke(bad); defer run_out_destroy(&rb)
-			testing.expectf(t, rb.code == 2, "expected exit 2 for %v, got %d (%s)", bad, rb.code, rb.stderr)
-		}
+		testing.expect(t, strings.contains(rj_ref.stderr, "document 1"), rj_ref.stderr)
 	}
 }
 

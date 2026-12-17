@@ -52,6 +52,12 @@ as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 	return &FORMATS[spec] if spec <= max(Spec) else nil
 }
 
+// Writes the message of `err`, an error of a read of `src`, into `buf` and returns it. A fault of a CBOR text is placed
+// by its byte offset, as the text has no lines.
+error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> string {
+	return tape.error_message(buf, err, src, as(.Cbor))
+}
+
 // Returns the error in `src`, or nil when `src` is one item of `spec`. Allocates only for an item nesting past 1024
 // levels, for its open levels, or for the state of `opts.pieces`. A text of more than one item is refused: read a
 // sequence with `records_open`. Needs `READ_STACK` bytes of stack and faults on a thread with less. An optimized build
@@ -123,27 +129,6 @@ build :: #force_inline proc(src: []u8, spec := Spec.Cbor, opts := Options{}, all
 		return build_as(src, .Deterministic, false, opts, allocator)
 	case .Length_First:
 		return build_as(src, .Length_First, true, opts, allocator)
-	}
-	return {}, tape.Bad_Option{"spec"}
-}
-
-// The first value `path` reaches in `src`, an item of `spec`, read with no document, or why none was reached. Allocates
-// only for levels past 1024 and, in pieces, for the answer's open path. Needs `READ_STACK` bytes of stack and faults on
-// a thread with less.
-@(require_results)
-find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Cbor, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	hook.probe_stack(READ_STACK)
-	lax := tape.read_lax(opts)
-	switch spec {
-	case .Cbor:
-		if lax { return find_as(src, path, .Cbor, true, read, opts, allocator) }
-		return find_as(src, path, .Cbor, false, read, opts, allocator)
-	case .Preferred:
-		return find_as(src, path, .Preferred, true, read, opts, allocator)
-	case .Deterministic:
-		return find_as(src, path, .Deterministic, true, read, opts, allocator)
-	case .Length_First:
-		return find_as(src, path, .Length_First, true, read, opts, allocator)
 	}
 	return {}, tape.Bad_Option{"spec"}
 }
@@ -223,14 +208,6 @@ scanner_rewalk :: proc "contextless" ($S: Spec, $LAX: bool) -> proc "contextless
 }
 
 @(private)
-finder_rewalk :: proc "contextless" ($S: Spec, $LAX: bool) -> proc "contextless" (h: ^ops_build.Finder, lo: u64) -> hook.Walk_Result {
-	return proc "contextless" (h: ^ops_build.Finder, lo: u64) -> hook.Walk_Result {
-		regs: hook.Regs
-		return walk_again((^Walk(S, ops_build.Finder, LAX, ops_build.FINDER_CAPS))(h.walk), lo, &regs, ops_build.finder_hook)
-	}
-}
-
-@(private)
 scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	when LAX {
 		if opts.pieces != nil && tape.path_dups(&FORMATS[S], opts) {
@@ -241,19 +218,6 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.scanner_hook)
 	}
 	return ops_build.read_scan(src, demand, &FORMATS[S], read, opts, caller, scanner_rewalk(S, LAX), node_bound, walk)
-}
-
-@(private)
-find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	when LAX {
-		if opts.pieces != nil && tape.path_dups(&FORMATS[S], opts) {
-			return find_pieces(src, path, S, read, opts, caller)
-		}
-	}
-	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.finder_hook)
-	}
-	return ops_build.read_find(src, path, &FORMATS[S], read, opts, caller, nil, finder_rewalk(S, LAX), walk)
 }
 
 // Validates `src`, a CBOR item of `spec`, against compiled schema `plan` by streaming tokens

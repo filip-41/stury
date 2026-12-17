@@ -84,10 +84,9 @@ nil_and_failing_allocator_safety :: proc(t: ^testing.T) {
 
 		for limit in 0 ..< 32 {
 			fa := testkit.Failing{backing = context.allocator, fail_at = limit, sticky = true}
-			sc, meta, err := stury.schema_compile_ddl_with_meta(ddl_src, {}, testkit.failing_allocator(&fa))
+			sc, err := stury.schema_compile_ddl(ddl_src, {}, testkit.failing_allocator(&fa))
 			if err.kind == .None {
 				stury.destroy(sc)
-				stury.destroy(&meta)
 			} else {
 				stury.destroy(&err)
 			}

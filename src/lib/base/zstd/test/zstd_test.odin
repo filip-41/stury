@@ -174,10 +174,10 @@ zstd_multiframe_and_skippable_frames :: proc(t: ^testing.T) {
 	// `decompress_exact` matches exact size and rejects wrong expected size.
 	exact_buf := make([dynamic]u8)
 	defer delete(exact_buf)
-	testing.expect_value(t, zstd.decompress_exact(stream[:], len("hello, stury zstd!") * 2, &exact_buf), zstd.Error.None)
+	testing.expect_value(t, zstd.decompress_exact_with(nil, stream[:], len("hello, stury zstd!") * 2, &exact_buf), zstd.Error.None)
 	testing.expect_value(t, string(exact_buf[:]), "hello, stury zstd!hello, stury zstd!")
-	testing.expect_value(t, zstd.decompress_exact(stream[:], 10, &exact_buf), zstd.Error.Output_Limit_Exceeded)
-	testing.expect_value(t, zstd.decompress_exact(stream[:], 999, &exact_buf), zstd.Error.Content_Size_Mismatch)
+	testing.expect_value(t, zstd.decompress_exact_with(nil, stream[:], 10, &exact_buf), zstd.Error.Output_Limit_Exceeded)
+	testing.expect_value(t, zstd.decompress_exact_with(nil, stream[:], 999, &exact_buf), zstd.Error.Content_Size_Mismatch)
 }
 
 @(test)
@@ -293,7 +293,7 @@ test_zstd_zero_limit_unused_bit_and_decoder_reuse :: proc(t: ^testing.T) {
 	{
 		dst := make([dynamic]u8)
 		defer delete(dst)
-		err := zstd.decompress_exact(ZSTD_HELLO[:], 0, &dst)
+		err := zstd.decompress_exact_with(nil, ZSTD_HELLO[:], 0, &dst)
 		testing.expect_value(t, err, zstd.Error.Output_Limit_Exceeded)
 		testing.expect_value(t, len(dst), 0)
 
@@ -305,7 +305,7 @@ test_zstd_zero_limit_unused_bit_and_decoder_reuse :: proc(t: ^testing.T) {
 			0x03 | (0x08 << 3), 0x00, 0x00, // last_block=1, type=RLE (1), size=8
 			0x41, // 'A'
 		}
-		err_b := zstd.decompress_exact(rle_bomb[:], 0, &dst)
+		err_b := zstd.decompress_exact_with(nil, rle_bomb[:], 0, &dst)
 		testing.expect_value(t, err_b, zstd.Error.Output_Limit_Exceeded)
 		testing.expect_value(t, len(dst), 0)
 	}
@@ -419,7 +419,7 @@ zstd_xxh64_boundaries_overlaps_and_1stream_huffman :: proc(t: ^testing.T) {
 
 	exact_dst := make([dynamic]u8, 0, len(want_ov))
 	defer delete(exact_dst)
-	testing.expect_value(t, zstd.decompress_exact(OVERLAP_PAT[:], len(want_ov), &exact_dst), zstd.Error.None)
+	testing.expect_value(t, zstd.decompress_exact_with(nil, OVERLAP_PAT[:], len(want_ov), &exact_dst), zstd.Error.None)
 	testing.expect(t, bytes.equal(exact_dst[:], want_ov[:]))
 
 	// 3. 1-stream Huffman literals + direct 4-bit weights + every prefix truncation.
@@ -474,9 +474,9 @@ zstd_oom_limits_and_edge_cases :: proc(t: ^testing.T) {
 		dst := make([dynamic]u8)
 		defer delete(dst)
 		testing.expect_value(t, zstd.decoder_decompress_into(&zero_dec, &dst, ZSTD_HELLO[:]), zstd.Error.Out_Of_Memory)
-		testing.expect_value(t, zstd.decompress_exact(ZSTD_HELLO[:], -1, &dst), zstd.Error.Output_Limit_Exceeded)
-		testing.expect_value(t, zstd.decompress_exact(ZSTD_HELLO[:], 18, &dst, opts = {max_output_size = 10}), zstd.Error.Output_Limit_Exceeded)
-		testing.expect_value(t, zstd.decompress_exact(ZSTD_HELLO[:], 18, &dst, opts = {enforce_output_limit = true, max_output_size = 0}), zstd.Error.Output_Limit_Exceeded)
+		testing.expect_value(t, zstd.decompress_exact_with(nil, ZSTD_HELLO[:], -1, &dst), zstd.Error.Output_Limit_Exceeded)
+		testing.expect_value(t, zstd.decompress_exact_with(nil, ZSTD_HELLO[:], 18, &dst, opts = {max_output_size = 10}), zstd.Error.Output_Limit_Exceeded)
+		testing.expect_value(t, zstd.decompress_exact_with(nil, ZSTD_HELLO[:], 18, &dst, opts = {enforce_output_limit = true, max_output_size = 0}), zstd.Error.Output_Limit_Exceeded)
 	}
 
 	// 3. Skippable-only stream and zero Dictionary_ID (1/2/4 bytes) are valid per RFC 8878.
@@ -901,7 +901,7 @@ zstd_short_offsets_all_1_to_16_and_slack_boundaries :: proc(t: ^testing.T) {
 					clear(&exact)
 					shrink(&exact)
 					reserve(&exact, len(want) + slack)
-					derr := zstd.decompress_exact(frame[:], len(want), &exact)
+					derr := zstd.decompress_exact_with(nil, frame[:], len(want), &exact)
 					testing.expectf(t, derr == .None, "slack=%d off=%d ml=%d err=%v", slack, off, ml, derr)
 					testing.expect(t, bytes.equal(exact[:], want[:]))
 				}
@@ -978,7 +978,7 @@ zstd_short_offsets_all_1_to_16_and_slack_boundaries :: proc(t: ^testing.T) {
 			clear(&exact)
 			shrink(&exact)
 			reserve(&exact, len(want))
-			testing.expect_value(t, zstd.decompress_exact(frame[:], len(want), &exact), zstd.Error.None)
+			testing.expect_value(t, zstd.decompress_exact_with(nil, frame[:], len(want), &exact), zstd.Error.None)
 			testing.expect(t, bytes.equal(exact[:], want[:]))
 		}
 	}

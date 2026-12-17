@@ -87,11 +87,11 @@ xml_arrays_always_shapes_and_roundtrip :: proc(t: ^testing.T) {
 		{`<r>hi<a/>bye</r>`, `{"r":{"#text":["hi","bye"],"a":[null]}}`, `<r>hibye<a/></r>`},
 	}
 
-	opts := xml.Options{format = xml.Xml_Options{arrays = .Always}}
+	opts := xml.Options{format = tape.Xml_Options{arrays = .Always}}
 	for tc in cases {
 		doc, err := xml.build(transmute([]u8)tc.src, .Xml, opts)
 		testing.expectf(t, err == nil, "build failed for %s: %v", tc.src, err)
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		check_doc_invariants(t, &doc)
 
 		j := to_json_str(t, &doc)
@@ -109,10 +109,10 @@ xml_arrays_preserves_facts_attributes_dtd_and_namespaces :: proc(t: ^testing.T) 
 	testkit.deadline(t)
 
 	src := `<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greet "hi">]><!--top--><root xmlns:p="http://example.com/ns"><!--c1--><p:item id="1">&greet;</p:item><other k="x">v</other><?pi body?><p:item id="2">two</p:item></root>`
-	opts := xml.Options{format = xml.Xml_Options{arrays = .Always}}
+	opts := xml.Options{format = tape.Xml_Options{arrays = .Always}}
 	doc, err := xml.build(transmute([]u8)src, .Xml, opts)
 	testing.expectf(t, err == nil, "build failed: %v", err)
-	defer xml.destroy(&doc)
+	defer tape.destroy(&doc)
 	check_doc_invariants(t, &doc)
 
 	// Verify JSON projection with entity expansion and non-adjacent grouping.
@@ -121,17 +121,17 @@ xml_arrays_preserves_facts_attributes_dtd_and_namespaces :: proc(t: ^testing.T) 
 	testing.expect_value(t, j, `{"root":{"p:item":["hi","two"],"other":["v"]}}`)
 
 	// Verify attributes, comments, PIs stay attached to the exact array elements.
-	r := xml.Reader{doc = &doc}
-	root_val, p0 := xml.member(r, xml.ROOT, "root")
+	r := tape.Reader{doc = &doc}
+	root_val, p0 := tape.member(r, tape.ROOT, "root")
 	testing.expect_value(t, p0, tape.Presence.Found)
-	items_arr, p1 := xml.member(r, root_val, "p:item")
+	items_arr, p1 := tape.member(r, root_val, "p:item")
 	testing.expect_value(t, p1, tape.Presence.Found)
 	testing.expect_value(t, doc.nodes[items_arr].kind, tape.Kind.Array)
-	items_n, items_p, items_e := xml.length(r, items_arr, allocator = context.allocator)
+	items_n, items_p, items_e := tape.length(r, items_arr, allocator = context.allocator)
 	testing.expect(t, items_e == nil && items_p == .Found && items_n == 2)
 
-	el0, e0 := xml.element(r, items_arr, 0)
-	el1, e1 := xml.element(r, items_arr, 1)
+	el0, e0 := tape.element(r, items_arr, 0)
+	el1, e1 := tape.element(r, items_arr, 1)
 	testing.expect(t, e0 == .Found && e1 == .Found)
 
 	id0, has_id0 := testkit.attribute_value(&doc, el0, "id")
@@ -141,13 +141,13 @@ xml_arrays_preserves_facts_attributes_dtd_and_namespaces :: proc(t: ^testing.T) 
 
 	// Verify comment on el0 and PI on el1.
 	has_c1 := false
-	for f in xml.facts_of(&doc, el0) {
+	for f in tape.facts_of(&doc, el0) {
 		if f.kind == .Comment {
 			has_c1 = true
 		}
 	}
 	has_pi := false
-	for f in xml.facts_of(&doc, el1) {
+	for f in tape.facts_of(&doc, el1) {
 		if f.kind == .Instruction {
 			has_pi = true
 		}
@@ -174,9 +174,9 @@ xml_arrays_dups_policies_and_invalid_option :: proc(t: ^testing.T) {
 
 	// `.First` keeps first `a` and `.Always` wraps it as `["1"]`.
 	{
-		doc, err := xml.build(src, .Xml, {dups = .First, format = xml.Xml_Options{arrays = .Always}})
+		doc, err := xml.build(src, .Xml, {dups = .First, format = tape.Xml_Options{arrays = .Always}})
 		testing.expect_value(t, err, tape.Error(nil))
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		j := to_json_str(t, &doc)
 		defer delete(j)
 		testing.expect_value(t, j, `{"root":{"a":["1"]}}`)
@@ -184,9 +184,9 @@ xml_arrays_dups_policies_and_invalid_option :: proc(t: ^testing.T) {
 
 	// `.Last` keeps last `a` and `.Always` wraps it as `["2"]`.
 	{
-		doc, err := xml.build(src, .Xml, {dups = .Last, format = xml.Xml_Options{arrays = .Always}})
+		doc, err := xml.build(src, .Xml, {dups = .Last, format = tape.Xml_Options{arrays = .Always}})
 		testing.expect_value(t, err, tape.Error(nil))
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		j := to_json_str(t, &doc)
 		defer delete(j)
 		testing.expect_value(t, j, `{"root":{"a":["2"]}}`)
@@ -194,23 +194,23 @@ xml_arrays_dups_policies_and_invalid_option :: proc(t: ^testing.T) {
 
 	// `.Refuse` still rejects repeated sibling elements with `.Duplicate_Key`.
 	{
-		doc, err := xml.build(src, .Xml, {dups = .Refuse, format = xml.Xml_Options{arrays = .Always}})
-		defer xml.destroy(&doc)
+		doc, err := xml.build(src, .Xml, {dups = .Refuse, format = tape.Xml_Options{arrays = .Always}})
+		defer tape.destroy(&doc)
 		f, is_f := err.(tape.Fault)
 		testing.expect(t, is_f && f.kind == .Duplicate_Key, "expected Duplicate_Key fault")
 	}
 
 	// Invalid enum value `Xml_Arrays(99)` rejected by `options_refused` and `normalize_arrays`.
 	{
-		doc, err := xml.build(src, .Xml, {format = xml.Xml_Options{arrays = xml.Xml_Arrays(99)}})
-		defer xml.destroy(&doc)
+		doc, err := xml.build(src, .Xml, {format = tape.Xml_Options{arrays = tape.Xml_Arrays(99)}})
+		defer tape.destroy(&doc)
 		testing.expect_value(t, err, tape.Error(tape.Bad_Option{"format"}))
 	}
 	{
 		doc, err := xml.build(src, .Xml)
 		testing.expect_value(t, err, tape.Error(nil))
-		defer xml.destroy(&doc)
-		testing.expect_value(t, xml.normalize_arrays(&doc, xml.Xml_Arrays(99)), tape.Error(tape.Bad_Option{"format"}))
+		defer tape.destroy(&doc)
+		testing.expect_value(t, xml.normalize_arrays(&doc, tape.Xml_Arrays(99)), tape.Error(tape.Bad_Option{"format"}))
 	}
 }
 
@@ -221,7 +221,7 @@ xml_arrays_schema_predicate_and_auto_noop :: proc(t: ^testing.T) {
 	src := transmute([]u8)string(`<root><title>hi</title><item>one</item><tag>a</tag><tag>b</tag></root>`)
 	doc, err := xml.build(src, .Xml)
 	testing.expect_value(t, err, tape.Error(nil))
-	defer xml.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	// `.Auto` is an immediate no-op.
 	before_len := len(doc.nodes)
@@ -264,7 +264,7 @@ xml_arrays_oom_leaves_doc_intact_and_leak_free :: proc(t: ^testing.T) {
 		} else {
 			check_doc_invariants(t, &doc)
 		}
-		xml.destroy(&doc)
+		tape.destroy(&doc)
 	}
 }
 
@@ -286,29 +286,29 @@ xml_arrays_deep_iterative_20000_levels :: proc(t: ^testing.T) {
 
 	opts := xml.Options {
 		budget = {depth = DEPTH + 16},
-		format = xml.Xml_Options{arrays = .Always},
+		format = tape.Xml_Options{arrays = .Always},
 	}
 	doc, err := xml.build(src, .Xml, opts)
 	testing.expectf(t, err == nil, "deep build failed: %v", err)
-	defer xml.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	// Walk all 20,000 levels: root `a` is Object, then 19,999 nested `a` arrays each holding 1 element.
-	r := xml.Reader{doc = &doc}
-	cur, p := xml.member(r, xml.ROOT, "a")
+	r := tape.Reader{doc = &doc}
+	cur, p := tape.member(r, tape.ROOT, "a")
 	testing.expect_value(t, p, tape.Presence.Found)
 	for _ in 1 ..< DEPTH {
-		arr, ap := xml.member(r, cur, "a")
+		arr, ap := tape.member(r, cur, "a")
 		testing.expect_value(t, ap, tape.Presence.Found)
 		testing.expect_value(t, doc.nodes[arr].kind, tape.Kind.Array)
-		arr_n, arr_lp, arr_e := xml.length(r, arr, allocator = context.allocator)
+		arr_n, arr_lp, arr_e := tape.length(r, arr, allocator = context.allocator)
 		testing.expect(t, arr_e == nil && arr_lp == .Found && arr_n == 1)
-		el, ep := xml.element(r, arr, 0)
+		el, ep := tape.element(r, arr, 0)
 		testing.expect_value(t, ep, tape.Presence.Found)
 		cur = el
 	}
 	testing.expect_value(t, doc.nodes[cur].kind, tape.Kind.String)
 	buf: [8]u8
-	s, sok := xml.node_text(&doc, cur, buf[:])
+	s, sok := tape.node_text(&doc, cur, buf[:])
 	testing.expect(t, sok && s == "ok")
 }
 
@@ -326,18 +326,18 @@ xml_arrays_wide_saturated_counts :: proc(t: ^testing.T) {
 	strings.write_string(&sb, "</r>")
 	src := transmute([]u8)strings.to_string(sb)
 
-	doc, err := xml.build(src, .Xml, {format = xml.Xml_Options{arrays = .Always}})
+	doc, err := xml.build(src, .Xml, {format = tape.Xml_Options{arrays = .Always}})
 	testing.expectf(t, err == nil, "wide build failed: %v", err)
-	defer xml.destroy(&doc)
+	defer tape.destroy(&doc)
 	check_doc_invariants(t, &doc)
 
-	r := xml.Reader{doc = &doc}
-	rv, p0 := xml.member(r, xml.ROOT, "r")
+	r := tape.Reader{doc = &doc}
+	rv, p0 := tape.member(r, tape.ROOT, "r")
 	testing.expect_value(t, p0, tape.Presence.Found)
-	xv, p1 := xml.member(r, rv, "x")
+	xv, p1 := tape.member(r, rv, "x")
 	testing.expect_value(t, p1, tape.Presence.Found)
 	testing.expect_value(t, doc.nodes[xv].kind, tape.Kind.Array)
-	xv_n, xv_lp, xv_e := xml.length(r, xv, allocator = context.allocator)
+	xv_n, xv_lp, xv_e := tape.length(r, xv, allocator = context.allocator)
 	testing.expect(t, xv_e == nil && xv_lp == .Found && xv_n == N)
 	testing.expect(t, len(doc.counts) > 0, "expected saturated count entry in doc.counts")
 }
@@ -357,7 +357,7 @@ xml_arrays_refuses_partial_and_non_xml_docs :: proc(t: ^testing.T) {
 
 		sdoc, serr := xml.scan(xml_src, &dem, .Xml)
 		testing.expect_value(t, serr, tape.Error(nil))
-		defer xml.destroy(&sdoc)
+		defer tape.destroy(&sdoc)
 		testing.expect(t, sdoc.partial != nil)
 
 		testing.expect_value(t, xml.normalize_arrays(&sdoc, .Always), tape.Error(tape.Bad_Option{"document"}))
@@ -399,30 +399,30 @@ xml_arrays_refuses_partial_and_non_xml_docs :: proc(t: ^testing.T) {
 xml_arrays_namespace_expanded_and_close_end_on_wrapped_elements :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. `xml.namespace` on elements wrapped in `.Array` (including non-adjacent repeated siblings).
+	// 1. `tape.namespace` on elements wrapped in `.Array` (including non-adjacent repeated siblings).
 	{
 		src := transmute([]u8)string(`<root xmlns:p="http://example.com/ns"><p:item id="1">a</p:item><other/><p:item id="2">b</p:item></root>`)
-		doc, err := xml.build(src, .Xml, {format = xml.Xml_Options{arrays = .Always}})
+		doc, err := xml.build(src, .Xml, {format = tape.Xml_Options{arrays = .Always}})
 		testing.expect_value(t, err, tape.Error(nil))
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 
-		r := xml.Reader{doc = &doc}
-		root_val, p0 := xml.member(r, xml.ROOT, "root")
+		r := tape.Reader{doc = &doc}
+		root_val, p0 := tape.member(r, tape.ROOT, "root")
 		testing.expect_value(t, p0, tape.Presence.Found)
-		items_arr, p1 := xml.member(r, root_val, "p:item")
+		items_arr, p1 := tape.member(r, root_val, "p:item")
 		testing.expect_value(t, p1, tape.Presence.Found)
 		testing.expect_value(t, doc.nodes[items_arr].kind, tape.Kind.Array)
 
 		// The `.Array` wrapper itself is not an element.
-		_, arr_ns_p := xml.namespace(&doc, items_arr)
+		_, arr_ns_p := tape.namespace(&doc, items_arr)
 		testing.expect_value(t, arr_ns_p, tape.Presence.Missing)
 
-		el0, e0 := xml.element(r, items_arr, 0)
-		el1, e1 := xml.element(r, items_arr, 1)
+		el0, e0 := tape.element(r, items_arr, 0)
+		el1, e1 := tape.element(r, items_arr, 1)
 		testing.expect(t, e0 == .Found && e1 == .Found)
 
-		ns0, pns0 := xml.namespace(&doc, el0)
-		ns1, pns1 := xml.namespace(&doc, el1)
+		ns0, pns0 := tape.namespace(&doc, el0)
+		ns1, pns1 := tape.namespace(&doc, el1)
 		testing.expect(t, pns0 == .Found && ns0 == "http://example.com/ns")
 		testing.expect(t, pns1 == .Found && ns1 == "http://example.com/ns")
 	}
@@ -430,38 +430,38 @@ xml_arrays_namespace_expanded_and_close_end_on_wrapped_elements :: proc(t: ^test
 	// 2. `xml.expanded` (`{urn:x}item`) on element-local `xmlns:p="urn:x"` inside a wrapped `.Array`.
 	{
 		src := transmute([]u8)string(`<root><p:item xmlns:p="urn:x">v</p:item></root>`)
-		doc, err := xml.build(src, .Xml, {format = xml.Xml_Options{arrays = .Always}})
+		doc, err := xml.build(src, .Xml, {format = tape.Xml_Options{arrays = .Always}})
 		testing.expect_value(t, err, tape.Error(nil))
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 
-		r := xml.Reader{doc = &doc}
-		root_val, p0 := xml.member(r, xml.ROOT, "root")
+		r := tape.Reader{doc = &doc}
+		root_val, p0 := tape.member(r, tape.ROOT, "root")
 		testing.expect_value(t, p0, tape.Presence.Found)
 
-		arr, p1 := xml.member(r, root_val, "{urn:x}item")
+		arr, p1 := tape.member(r, root_val, "{urn:x}item")
 		testing.expect_value(t, p1, tape.Presence.Found)
 		testing.expect_value(t, doc.nodes[arr].kind, tape.Kind.Array)
-		el0, e0 := xml.element(r, arr, 0)
+		el0, e0 := tape.element(r, arr, 0)
 		testing.expect_value(t, e0, tape.Presence.Found)
-		ns, pns := xml.namespace(&doc, el0)
+		ns, pns := tape.namespace(&doc, el0)
 		testing.expect(t, pns == .Found && ns == "urn:x")
 	}
 
 	// 3. `xml.close_end` on non-adjacent grouped siblings `<r><a>1</a><b>2</b><a>3</a></r>` under `.Always` and `.Schema`.
 	{
 		src := transmute([]u8)string(`<r><a>1</a><b>2</b><a>3</a></r>`)
-		doc, err := xml.build(src, .Xml, {format = xml.Xml_Options{arrays = .Always}})
+		doc, err := xml.build(src, .Xml, {format = tape.Xml_Options{arrays = .Always}})
 		testing.expect_value(t, err, tape.Error(nil))
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 
-		r := xml.Reader{doc = &doc}
-		rv, p0 := xml.member(r, xml.ROOT, "r")
+		r := tape.Reader{doc = &doc}
+		rv, p0 := tape.member(r, tape.ROOT, "r")
 		testing.expect_value(t, p0, tape.Presence.Found)
 		end_r, ok_r := doc.format.close_end(&doc, rv)
 		testing.expect(t, ok_r)
 		testing.expect_value(t, end_r, u64(len(src)))
 
-		a_arr, p1 := xml.member(r, rv, "a")
+		a_arr, p1 := tape.member(r, rv, "a")
 		testing.expect_value(t, p1, tape.Presence.Found)
 		end_a, ok_a := doc.format.close_end(&doc, a_arr)
 		testing.expect(t, ok_a)
@@ -473,11 +473,11 @@ xml_arrays_namespace_expanded_and_close_end_on_wrapped_elements :: proc(t: ^test
 		src := transmute([]u8)string(`<r><a>1</a><b>2</b><a>3</a></r>`)
 		doc, err := xml.build(src, .Xml)
 		testing.expect_value(t, err, tape.Error(nil))
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, xml.normalize_arrays(&doc, .Schema), tape.Error(nil))
 
-		r := xml.Reader{doc = &doc}
-		rv, p0 := xml.member(r, xml.ROOT, "r")
+		r := tape.Reader{doc = &doc}
+		rv, p0 := tape.member(r, tape.ROOT, "r")
 		testing.expect_value(t, p0, tape.Presence.Found)
 		end_r, ok_r := doc.format.close_end(&doc, rv)
 		testing.expect(t, ok_r)
@@ -494,39 +494,34 @@ xml_arrays_budget_enforcement_and_unsupported_reads :: proc(t: ^testing.T) {
 	// Raw build produces 7 nodes; `.Always` adds 2 `.Array` nodes (9 total).
 	// `Budget{nodes = 8}` passes raw walk but MUST return `Exceeded{.Nodes}` during `.Always` normalization!
 	{
-		doc, err := xml.build(src, .Xml, {budget = {nodes = 8}, format = xml.Xml_Options{arrays = .Always}})
-		defer xml.destroy(&doc)
+		doc, err := xml.build(src, .Xml, {budget = {nodes = 8}, format = tape.Xml_Options{arrays = .Always}})
+		defer tape.destroy(&doc)
 		ex, is_ex := err.(tape.Exceeded)
 		testing.expectf(t, is_ex && ex.kind == .Nodes, "expected Exceeded{.Nodes}, got %v", err)
 	}
 	// `Budget{nodes = 9}` succeeds cleanly!
 	{
-		doc, err := xml.build(src, .Xml, {budget = {nodes = 9}, format = xml.Xml_Options{arrays = .Always}})
+		doc, err := xml.build(src, .Xml, {budget = {nodes = 9}, format = tape.Xml_Options{arrays = .Always}})
 		testing.expect_value(t, err, tape.Error(nil))
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, len(doc.nodes), 9)
 	}
 	// Tight `Budget{memory}` fails cleanly with `Exceeded{.Memory}` during normalization.
 	{
 		doc, err := xml.build(src, .Xml)
 		testing.expect_value(t, err, tape.Error(nil))
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		nerr := xml.normalize_arrays(&doc, .Always, nil, nil, context.allocator, {memory = 64})
 		ex, is_ex := nerr.(tape.Exceeded)
 		testing.expectf(t, is_ex && ex.kind == .Memory, "expected Exceeded{.Memory}, got %v", nerr)
 		check_doc_invariants(t, &doc)
 	}
 
-	// `build` refuses `.Schema`; `find`, `scan`, and `records_open` refuse `arrays != .Auto`.
+	// `build` refuses `.Schema`; `scan` and `records_open` refuse `arrays != .Auto`.
 	{
-		doc, err := xml.build(src, .Xml, {format = xml.Xml_Options{arrays = .Schema}})
-		defer xml.destroy(&doc)
+		doc, err := xml.build(src, .Xml, {format = tape.Xml_Options{arrays = .Schema}})
+		defer tape.destroy(&doc)
 		testing.expect_value(t, err, tape.Error(tape.Bad_Option{"format"}))
-	}
-	{
-		steps := [?]tape.Step{tape.Name("root"), tape.Name("a")}
-		_, ferr := xml.find(src, steps[:], .Xml, opts = {format = xml.Xml_Options{arrays = .Always}})
-		testing.expect_value(t, ferr, tape.Error(tape.Bad_Option{"format"}))
 	}
 	{
 		steps := [?]tape.Step{tape.Name("root"), tape.Name("a")}
@@ -534,22 +529,22 @@ xml_arrays_budget_enforcement_and_unsupported_reads :: proc(t: ^testing.T) {
 		dem, derr := tape.demand_of(paths[:])
 		testing.expect_value(t, derr, nil)
 		defer tape.destroy_demand(&dem)
-		sdoc, serr := xml.scan(src, &dem, .Xml, opts = {format = xml.Xml_Options{arrays = .Always}})
-		defer xml.destroy(&sdoc)
+		sdoc, serr := xml.scan(src, &dem, .Xml, opts = {format = tape.Xml_Options{arrays = .Always}})
+		defer tape.destroy(&sdoc)
 		testing.expect_value(t, serr, tape.Error(tape.Bad_Option{"format"}))
 	}
 	{
-		recs := xml.records_open(src, .Concatenated, .Xml, {format = xml.Xml_Options{arrays = .Always}})
+		recs := xml.records_open(src, .Concatenated, .Xml, {format = tape.Xml_Options{arrays = .Always}})
 		defer tape.destroy_records(&recs)
 		testing.expect_value(t, recs.err, tape.Error(tape.Bad_Option{"format"}))
 	}
 	// `validate` accepts `.Always` and rejects `.Schema`; `walk` rejects any `arrays != .Auto`.
 	{
-		testing.expect_value(t, xml.validate(src, .Xml, {format = xml.Xml_Options{arrays = .Always}}), tape.Error(nil))
-		testing.expect_value(t, xml.validate(src, .Xml, {format = xml.Xml_Options{arrays = .Schema}}), tape.Error(tape.Bad_Option{"format"}))
-		_, _, werr1 := tokens_of(string(src), {format = xml.Xml_Options{arrays = .Always}})
+		testing.expect_value(t, xml.validate(src, .Xml, {format = tape.Xml_Options{arrays = .Always}}), tape.Error(nil))
+		testing.expect_value(t, xml.validate(src, .Xml, {format = tape.Xml_Options{arrays = .Schema}}), tape.Error(tape.Bad_Option{"format"}))
+		_, _, werr1 := tokens_of(string(src), {format = tape.Xml_Options{arrays = .Always}})
 		testing.expect_value(t, werr1, tape.Error(tape.Bad_Option{"format"}))
-		_, _, werr2 := tokens_of(string(src), {format = xml.Xml_Options{arrays = .Schema}})
+		_, _, werr2 := tokens_of(string(src), {format = tape.Xml_Options{arrays = .Schema}})
 		testing.expect_value(t, werr2, tape.Error(tape.Bad_Option{"format"}))
 	}
 }

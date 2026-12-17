@@ -36,6 +36,7 @@ DEFAULT_DEPTH :: 10_000
 DEFAULT_MAX_DECOMP_BYTES :: u64(256 * 1024 * 1024)
 
 // Default metadata allocation cap when `Budget.memory` is 0 (64 MiB).
+@(private)
 DEFAULT_MAX_META_BYTES :: u64(64 * 1024 * 1024)
 
 // Returns `budget.memory` when non-zero, else `DEFAULT_MAX_DECOMP_BYTES`.

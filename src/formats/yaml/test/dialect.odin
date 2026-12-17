@@ -9,17 +9,18 @@ import "stury:lib/ops/edit"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 import "stury:testkit"
+import "stury:lib/base/spell"
 import "stury:formats/yaml"
 
 @(private = "file")
-expect_scalar :: proc(t: ^testing.T, src: string, dialect: yaml.Yaml_Dialect, want_kind: yaml.Kind, want_text := "") {
-	opts := yaml.Options{format = yaml.Yaml_Options{dialect = dialect}}
+expect_scalar :: proc(t: ^testing.T, src: string, dialect: tape.Yaml_Dialect, want_kind: tape.Kind, want_text := "") {
+	opts := yaml.Options{format = tape.Yaml_Options{dialect = dialect}}
 	doc, err := yaml.build(transmute([]u8)src, .Yaml_1_2, opts)
-	defer yaml.destroy(&doc)
+	defer tape.destroy(&doc)
 	if !testing.expectf(t, err == nil, "%v %q: unexpected error %v", dialect, src, err) {
 		return
 	}
-	val, pres := yaml.member({&doc, nil}, yaml.ROOT, "v")
+	val, pres := tape.member({&doc, nil}, tape.ROOT, "v")
 	if !testing.expectf(t, pres == .Found, "%v %q: member v missing", dialect, src) {
 		return
 	}
@@ -27,7 +28,7 @@ expect_scalar :: proc(t: ^testing.T, src: string, dialect: yaml.Yaml_Dialect, wa
 	testing.expectf(t, got_kind == want_kind, "%v %q: got kind %v, want %v", dialect, src, got_kind, want_kind)
 	if want_kind == .String {
 		buf: [128]u8
-		txt, ok := yaml.node_text(&doc, val, buf[:])
+		txt, ok := tape.node_text(&doc, val, buf[:])
 		testing.expectf(t, ok && txt == want_text, "%v %q: got text %q (ok=%v), want %q", dialect, src, txt, ok, want_text)
 	}
 }
@@ -39,9 +40,9 @@ dialect_scalar_resolution_core_json_failsafe :: proc(t: ^testing.T) {
 
 	Case :: struct {
 		yaml_val: string,
-		core:     yaml.Kind,
-		json:     yaml.Kind,
-		failsafe: yaml.Kind,
+		core:     tape.Kind,
+		json:     tape.Kind,
+		failsafe: tape.Kind,
 		text:     string,
 	}
 	cases := [?]Case {
@@ -104,9 +105,9 @@ dialect_scalar_resolution_core_json_failsafe :: proc(t: ^testing.T) {
 		line := fmt.tprintf("v: %s\n", c.yaml_val) if len(c.yaml_val) > 0 else "v:\n"
 		// Default (opts.format == nil) MUST equal explicit .Core.
 		doc_def, err_def := yaml.build(transmute([]u8)line)
-		defer yaml.destroy(&doc_def)
+		defer tape.destroy(&doc_def)
 		testing.expectf(t, err_def == nil, "default %q: %v", line, err_def)
-		v_def, _ := yaml.member({&doc_def, nil}, yaml.ROOT, "v")
+		v_def, _ := tape.member({&doc_def, nil}, tape.ROOT, "v")
 		testing.expect_value(t, doc_def.nodes[v_def].kind, c.core)
 
 		expect_scalar(t, line, .Core, c.core, c.text)
@@ -136,14 +137,14 @@ dialect_scalar_resolution_core_json_failsafe :: proc(t: ^testing.T) {
 	expect_scalar(t, ml_num, .Failsafe, .String, "-42")
 
 	// Verify numeric values parsed under `.Json`.
-	jdoc, jerr := yaml.build(transmute([]u8)string("i: -42\nf: 1.5e2\n"), .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Json}})
-	defer yaml.destroy(&jdoc)
+	jdoc, jerr := yaml.build(transmute([]u8)string("i: -42\nf: 1.5e2\n"), .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Json}})
+	defer tape.destroy(&jdoc)
 	testing.expect_value(t, jerr, nil)
-	i_idx, _ := yaml.member({&jdoc, nil}, yaml.ROOT, "i")
-	f_idx, _ := yaml.member({&jdoc, nil}, yaml.ROOT, "f")
-	inum, iok := yaml.node_number(&jdoc, i_idx)
-	fn, fok := yaml.node_number(&jdoc, f_idx)
-	testing.expect(t, iok && inum == yaml.Number{transmute(u64)i64(-42), .Int})
+	i_idx, _ := tape.member({&jdoc, nil}, tape.ROOT, "i")
+	f_idx, _ := tape.member({&jdoc, nil}, tape.ROOT, "f")
+	inum, iok := tape.node_number(&jdoc, i_idx)
+	fn, fok := tape.node_number(&jdoc, f_idx)
+	testing.expect(t, iok && inum == spell.Number{transmute(u64)i64(-42), .Int})
 	testing.expect(t, fok && fn.kind == .Float && transmute(f64)fn.bits == 150.0)
 }
 
@@ -155,11 +156,11 @@ dialect_explicit_tags_validation_and_resolution :: proc(t: ^testing.T) {
 	Tag_Case :: struct {
 		src:          string,
 		core_ok:      bool,
-		core_kind:    yaml.Kind,
+		core_kind:    tape.Kind,
 		json_ok:      bool,
-		json_kind:    yaml.Kind,
+		json_kind:    tape.Kind,
 		v11_ok:       bool,
-		v11_kind:     yaml.Kind,
+		v11_kind:     tape.Kind,
 		failsafe_ok:  bool,
 		failsafe_txt: string,
 	}
@@ -201,9 +202,9 @@ dialect_explicit_tags_validation_and_resolution :: proc(t: ^testing.T) {
 
 	for c in cases {
 		src := transmute([]u8)c.src
-		for d in yaml.Yaml_Dialect {
+		for d in tape.Yaml_Dialect {
 			want_ok: bool
-			want_kind: yaml.Kind
+			want_kind: tape.Kind
 			switch d {
 			case .Core:
 				want_ok, want_kind = c.core_ok, c.core_kind
@@ -214,25 +215,25 @@ dialect_explicit_tags_validation_and_resolution :: proc(t: ^testing.T) {
 			case .Failsafe:
 				want_ok, want_kind = c.failsafe_ok, .String
 			}
-			opts := yaml.Options{format = yaml.Yaml_Options{dialect = d}}
+			opts := yaml.Options{format = tape.Yaml_Options{dialect = d}}
 			verr := yaml.validate(src, .Yaml_1_2, opts)
 			doc, berr := yaml.build(src, .Yaml_1_2, opts)
-			defer yaml.destroy(&doc)
-			ans, ferr := yaml.find(src, {yaml.Name("v")}, .Yaml_1_2, {}, opts)
-			dem, _ := yaml.demand_of({{yaml.Name("v")}})
-			defer yaml.destroy(&dem)
+			defer tape.destroy(&doc)
+			dem, _ := tape.demand_of({{tape.Name("v")}})
+			defer tape.destroy(&dem)
 			sdoc, serr := yaml.scan(src, &dem, .Yaml_1_2, {}, opts)
-			defer yaml.destroy(&sdoc)
+			defer tape.destroy(&sdoc)
 
 			if want_ok {
-				testing.expectf(t, verr == nil && berr == nil && ferr == nil && serr == nil, "%v %q: errs=%v,%v,%v,%v", d, c.src, verr, berr, ferr, serr)
+				testing.expectf(t, verr == nil && berr == nil && serr == nil, "%v %q: errs=%v,%v,%v", d, c.src, verr, berr, serr)
 				if berr == nil {
-					v, pres := yaml.member({&doc, nil}, yaml.ROOT, "v")
+					v, pres := tape.member({&doc, nil}, tape.ROOT, "v")
 					testing.expectf(t, pres == .Found && doc.nodes[v].kind == want_kind, "%v %q: kind=%v want %v", d, c.src, doc.nodes[v].kind, want_kind)
-					testing.expectf(t, ans.outcome == .Found && ans.kind == want_kind, "%v %q: find kind=%v want %v", d, c.src, ans.kind, want_kind)
+					sv, sp, sh := tape.answer({&sdoc, nil}, 0, 0)
+					testing.expectf(t, sh && sp == .Found && sdoc.nodes[sv].kind == want_kind, "%v %q: scan kind=%v want %v", d, c.src, sdoc.nodes[sv].kind, want_kind)
 					if d == .Failsafe {
 						buf: [64]u8
-						txt, ok := yaml.node_text(&doc, v, buf[:])
+						txt, ok := tape.node_text(&doc, v, buf[:])
 						testing.expectf(t, ok && txt == c.failsafe_txt, "%v %q: txt=%q want %q", d, c.src, txt, c.failsafe_txt)
 						// Tag fact must still be preserved on the node under `.Failsafe`.
 						has_tag := false
@@ -247,18 +248,17 @@ dialect_explicit_tags_validation_and_resolution :: proc(t: ^testing.T) {
 			} else {
 				testing.expectf(t, faults_with(verr, .Tag_Mismatch), "%v %q: validate=%v want Tag_Mismatch", d, c.src, verr)
 				testing.expectf(t, faults_with(berr, .Tag_Mismatch), "%v %q: build=%v want Tag_Mismatch", d, c.src, berr)
-				testing.expectf(t, faults_with(ferr, .Tag_Mismatch), "%v %q: find=%v want Tag_Mismatch", d, c.src, ferr)
 				testing.expectf(t, faults_with(serr, .Tag_Mismatch), "%v %q: scan=%v want Tag_Mismatch", d, c.src, serr)
 			}
 		}
 	}
 
 	// Verify `!!float 42` forces float under `.Json` just like `.Core`.
-	fdoc, ferr := yaml.build(transmute([]u8)string("v: !!float 42\n"), .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Json}})
-	defer yaml.destroy(&fdoc)
+	fdoc, ferr := yaml.build(transmute([]u8)string("v: !!float 42\n"), .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Json}})
+	defer tape.destroy(&fdoc)
 	testing.expect_value(t, ferr, nil)
-	fv, _ := yaml.member({&fdoc, nil}, yaml.ROOT, "v")
-	num, nok := yaml.node_number(&fdoc, fv)
+	fv, _ := tape.member({&fdoc, nil}, tape.ROOT, "v")
+	num, nok := tape.node_number(&fdoc, fv)
 	testing.expect(t, nok && num.kind == .Float && transmute(f64)num.bits == 42.0)
 }
 
@@ -289,18 +289,18 @@ dialect_key_equality_duplicates_and_merge :: proc(t: ^testing.T) {
 
 	for c in cases {
 		src := transmute([]u8)c.src
-		for d in yaml.Yaml_Dialect {
+		for d in tape.Yaml_Dialect {
 			want_dup := c.core if (d == .Core || d == .Yaml_1_1) else (c.json if d == .Json else c.failsafe)
-			opts := yaml.Options{dups = .Refuse, format = yaml.Yaml_Options{dialect = d}}
+			opts := yaml.Options{dups = .Refuse, format = tape.Yaml_Options{dialect = d}}
 			doc, err := yaml.build(src, .Yaml_1_2, opts)
-			defer yaml.destroy(&doc)
+			defer tape.destroy(&doc)
 			if want_dup {
-				f, ok := err.(yaml.Fault)
+				f, ok := err.(tape.Fault)
 				testing.expectf(t, ok && f.kind == .Duplicate_Key, "%v %q: got %v, want Duplicate_Key", d, c.src, err)
 			} else {
 				testing.expectf(t, err == nil, "%v %q: got %v, want nil (distinct keys)", d, c.src, err)
 				if err == nil {
-					n, _, _ := yaml.length({&doc, nil}, yaml.ROOT, context.allocator)
+					n, _, _ := tape.length({&doc, nil}, tape.ROOT, context.allocator)
 					testing.expectf(t, n == 2, "%v %q: len=%d want 2", d, c.src, n)
 				}
 			}
@@ -309,21 +309,30 @@ dialect_key_equality_duplicates_and_merge :: proc(t: ^testing.T) {
 
 	// Duplicate policies `.First` / `.Last` under `.Failsafe` where `1` and `"1"` collide.
 	dup_src := transmute([]u8)string("1: first\n\"1\": second\n")
-	fs_first, err1 := yaml.find(dup_src, {yaml.Name("1")}, .Yaml_1_2, {}, {dups = .First, format = yaml.Yaml_Options{dialect = .Failsafe}})
-	fs_last, err2 := yaml.find(dup_src, {yaml.Name("1")}, .Yaml_1_2, {}, {dups = .Last, format = yaml.Yaml_Options{dialect = .Failsafe}})
-	testing.expect(t, err1 == nil && fs_first.outcome == .Found && string(dup_src[fs_first.lo:fs_first.hi]) == "first")
-	testing.expect(t, err2 == nil && fs_last.outcome == .Found && string(dup_src[fs_last.lo:fs_last.hi]) == "second")
+	d1, _ := tape.demand_of({{tape.Name("1")}})
+	defer tape.destroy(&d1)
+	fs_first, err1 := yaml.scan(dup_src, &d1, .Yaml_1_2, {}, {dups = .First, format = tape.Yaml_Options{dialect = .Failsafe}})
+	defer tape.destroy(&fs_first)
+	fs_last, err2 := yaml.scan(dup_src, &d1, .Yaml_1_2, {}, {dups = .Last, format = tape.Yaml_Options{dialect = .Failsafe}})
+	defer tape.destroy(&fs_last)
+	n1, p1, h1 := tape.answer({&fs_first, nil}, 0, 0)
+	n2, p2, h2 := tape.answer({&fs_last, nil}, 0, 0)
+	buf: [16]u8
+	t1, ok1 := tape.node_text(&fs_first, n1, buf[:])
+	t2, ok2 := tape.node_text(&fs_last, n2, buf[:])
+	testing.expect(t, err1 == nil && h1 && p1 == .Found && ok1 && t1 == "first")
+	testing.expect(t, err2 == nil && h2 && p2 == .Found && ok2 && t2 == "second")
 
 	// `.Yaml_Merge` (`<<`) respects dialect key equality: under `.Failsafe`, host `"1"` shadows merged `1`;
 	// under `.Core` and `.Json`, `"1"` (`.String`) and `1` (`.Number`) are distinct so both remain.
 	merge_src := transmute([]u8)string("defs: &d\n  1: from_merge\n  ~: tilde_merge\nhost:\n  <<: *d\n  \"1\": from_host\n  \"~\": tilde_host\n")
-	for d in yaml.Yaml_Dialect {
-		doc, err := yaml.build(merge_src, .Yaml_Merge, {format = yaml.Yaml_Options{dialect = d}})
-		defer yaml.destroy(&doc)
+	for d in tape.Yaml_Dialect {
+		doc, err := yaml.build(merge_src, .Yaml_Merge, {format = tape.Yaml_Options{dialect = d}})
+		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil, "%v merge: %v", d, err)
-		host, pres := yaml.member({&doc, nil}, yaml.ROOT, "host")
+		host, pres := tape.member({&doc, nil}, tape.ROOT, "host")
 		testing.expect(t, pres == .Found)
-		cnt, _, _ := yaml.length({&doc, nil}, host, context.allocator)
+		cnt, _, _ := tape.length({&doc, nil}, host, context.allocator)
 		want_cnt := 4 if (d == .Core || d == .Yaml_1_1) else (3 if d == .Json else 2)
 		// Core: `1` (num), `~` (null), `"1"` (str), `"~"` (str) => 4
 		// Json: `1` (num), `"1"` (str), `"~"` (shadows `~` since both str) => 3
@@ -346,21 +355,21 @@ dialect_laws_pieces_and_records :: proc(t: ^testing.T) {
 		"t: !!null ~\n",
 		"t: !!int abc\n",
 	}
-	paths := [][]yaml.Step {
+	paths := [][]tape.Step {
 		{},
-		{yaml.Name("a")},
-		{yaml.Name("b")},
-		{yaml.Name("list"), yaml.Index(0)},
-		{yaml.Name("list"), yaml.Index(-1)},
-		{yaml.Name("host"), yaml.Name("k")},
-		{yaml.Name("t")},
+		{tape.Name("a")},
+		{tape.Name("b")},
+		{tape.Name("list"), tape.Index(0)},
+		{tape.Name("list"), tape.Index(-1)},
+		{tape.Name("host"), tape.Name("k")},
+		{tape.Name("t")},
 	}
 
 	a: testkit.Agreement
 	defer delete(a.shapes)
 
-	for d in yaml.Yaml_Dialect {
-		opts := yaml.Options{format = yaml.Yaml_Options{dialect = d}}
+	for d in tape.Yaml_Dialect {
+		opts := yaml.Options{format = tape.Yaml_Options{dialect = d}}
 		for text in texts {
 			src := transmute([]u8)text
 			for spec in yaml.Spec {
@@ -374,31 +383,47 @@ dialect_laws_pieces_and_records :: proc(t: ^testing.T) {
 		// `.Concatenated`, `.Elements`, and `.Members` records all honor `Yaml_Options.dialect`.
 		multi := transmute([]u8)string("v: ~\n---\nv: 0x10\n---\nv: 42\n")
 		rc := yaml.records_open(multi, .Concatenated, .Yaml_1_2, opts)
-		defer yaml.destroy(&rc)
-		recs: [4]yaml.Record
-		ans: [4]yaml.Span_Answer
-		n := yaml.records_find(&rc, {yaml.Name("v")}, recs[:], ans[:])
+		defer tape.destroy(&rc)
+		recs: [4]tape.Record
+		docs: [4]tape.Document
+		dv, _ := tape.demand_of({{tape.Name("v")}})
+		defer tape.destroy(&dv)
+		droot, _ := tape.demand_of({{}})
+		defer tape.destroy(&droot)
+		n := yaml.records_scan(&rc, &dv, recs[:], docs[:])
 		testing.expect_value(t, n, 3)
-		want_k0 := yaml.Kind.Null if (d == .Core || d == .Yaml_1_1) else .String
-		want_k1 := yaml.Kind.Number if (d == .Core || d == .Yaml_1_1) else .String
-		want_k2 := yaml.Kind.String if d == .Failsafe else .Number
-		testing.expectf(t, ans[0].kind == want_k0 && ans[1].kind == want_k1 && ans[2].kind == want_k2, "%v concat kinds: %v %v %v", d, ans[0].kind, ans[1].kind, ans[2].kind)
+		want_k0 := tape.Kind.Null if (d == .Core || d == .Yaml_1_1) else .String
+		want_k1 := tape.Kind.Number if (d == .Core || d == .Yaml_1_1) else .String
+		want_k2 := tape.Kind.String if d == .Failsafe else .Number
+		c0, _, _ := tape.answer({&docs[0], nil}, 0, 0)
+		c1, _, _ := tape.answer({&docs[1], nil}, 0, 0)
+		c2, _, _ := tape.answer({&docs[2], nil}, 0, 0)
+		testing.expectf(t, docs[0].nodes[c0].kind == want_k0 && docs[1].nodes[c1].kind == want_k1 && docs[2].nodes[c2].kind == want_k2, "%v concat kinds: %v %v %v", d, docs[0].nodes[c0].kind, docs[1].nodes[c1].kind, docs[2].nodes[c2].kind)
+		for &sd in docs[:n] {
+			tape.destroy(&sd)
+		}
 
 		// `.Elements` framing (`members_open` -> `build_as` MUST forward `opts.format`!)
 		arr_src := transmute([]u8)string("[~, 0x10, 42]\n")
 		re := yaml.records_open(arr_src, .Elements, .Yaml_1_2, opts)
-		defer yaml.destroy(&re)
-		ne := yaml.records_find(&re, nil, recs[:], ans[:])
+		defer tape.destroy(&re)
+		ne := yaml.records_scan(&re, &droot, recs[:], docs[:])
 		testing.expect_value(t, ne, 3)
-		testing.expectf(t, ans[0].kind == want_k0 && ans[1].kind == want_k1 && ans[2].kind == want_k2, "%v elements kinds: %v %v %v", d, ans[0].kind, ans[1].kind, ans[2].kind)
+		testing.expectf(t, docs[0].nodes[tape.ROOT].kind == want_k0 && docs[1].nodes[tape.ROOT].kind == want_k1 && docs[2].nodes[tape.ROOT].kind == want_k2, "%v elements kinds: %v %v %v", d, docs[0].nodes[tape.ROOT].kind, docs[1].nodes[tape.ROOT].kind, docs[2].nodes[tape.ROOT].kind)
+		for &sd in docs[:ne] {
+			tape.destroy(&sd)
+		}
 
 		// `.Members` framing
 		obj_src := transmute([]u8)string("a: ~\nb: 0x10\nc: 42\n")
 		rm := yaml.records_open(obj_src, .Members, .Yaml_1_2, opts)
-		defer yaml.destroy(&rm)
-		nm := yaml.records_find(&rm, nil, recs[:], ans[:])
+		defer tape.destroy(&rm)
+		nm := yaml.records_scan(&rm, &droot, recs[:], docs[:])
 		testing.expect_value(t, nm, 3)
-		testing.expectf(t, ans[0].kind == want_k0 && ans[1].kind == want_k1 && ans[2].kind == want_k2, "%v members kinds: %v %v %v", d, ans[0].kind, ans[1].kind, ans[2].kind)
+		testing.expectf(t, docs[0].nodes[tape.ROOT].kind == want_k0 && docs[1].nodes[tape.ROOT].kind == want_k1 && docs[2].nodes[tape.ROOT].kind == want_k2, "%v members kinds: %v %v %v", d, docs[0].nodes[tape.ROOT].kind, docs[1].nodes[tape.ROOT].kind, docs[2].nodes[tape.ROOT].kind)
+		for &sd in docs[:nm] {
+			tape.destroy(&sd)
+		}
 	}
 }
 
@@ -428,11 +453,11 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 
 	// `code: 0x10` is `.Number` in `.Core` (fails String), `.String` in `.Json` (passes!), and `count: 5` is `.String` in `.Failsafe` (fails Integer).
 	chk_src := transmute([]u8)string("code: 0x10\ncount: 5\n")
-	for dialect in yaml.Yaml_Dialect {
-		r_s := yaml.check(chk_src, &plan, .Yaml_1_2, {}, nil, context.allocator, {dialect = dialect})
+	for dialect in tape.Yaml_Dialect {
+		r_s := yaml.check(chk_src, &plan, .Yaml_1_2, {format = tape.Yaml_Options{dialect = dialect}})
 		defer check.result_destroy(&r_s)
-		doc, berr := yaml.build(chk_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = dialect}})
-		defer yaml.destroy(&doc)
+		doc, berr := yaml.build(chk_src, .Yaml_1_2, {format = tape.Yaml_Options{dialect = dialect}})
+		defer tape.destroy(&doc)
 		testing.expect_value(t, berr, nil)
 		r_d := check.check_document(&doc, &plan)
 		defer check.result_destroy(&r_d)
@@ -446,7 +471,7 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 	}
 	raw_str := transmute([]u8)string("a: 123\nb: true\nc: ~\nd:\n")
 	as_fs: All_Strings
-	testing.expect_value(t, yaml.unmarshal(raw_str, &as_fs, .Yaml_1_2, {}, {format = yaml.Yaml_Options{dialect = .Failsafe}}, context.temp_allocator), nil)
+	testing.expect_value(t, yaml.unmarshal(raw_str, &as_fs, .Yaml_1_2, {}, {format = tape.Yaml_Options{dialect = .Failsafe}}, context.temp_allocator), nil)
 	testing.expect(t, as_fs.a == "123" && as_fs.b == "true" && as_fs.c == "~" && as_fs.d == "")
 
 	Json_Struct :: struct {
@@ -457,13 +482,13 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 	}
 	json_in := transmute([]u8)string("n: 42\nhex: 0x10\ntilde: ~\nflag: true\n")
 	js: Json_Struct
-	testing.expect_value(t, yaml.unmarshal(json_in, &js, .Yaml_1_2, {}, {format = yaml.Yaml_Options{dialect = .Json}}, context.temp_allocator), nil)
+	testing.expect_value(t, yaml.unmarshal(json_in, &js, .Yaml_1_2, {}, {format = tape.Yaml_Options{dialect = .Json}}, context.temp_allocator), nil)
 	testing.expect(t, js.n == 42 && js.hex == "0x10" && js.tilde == "~" && js.flag)
 
 	// 3. `yaml.write` round-trips `.Failsafe` documents safely under default Core Schema AND honors explicit `Write_Options.format`.
 	fs_src := transmute([]u8)string("123: true\n~: 0x10\nempty:\n")
-	fs_doc, fs_err := yaml.build(fs_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Failsafe}})
-	defer yaml.destroy(&fs_doc)
+	fs_doc, fs_err := yaml.build(fs_src, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Failsafe}})
+	defer tape.destroy(&fs_doc)
 	testing.expect_value(t, fs_err, nil)
 
 	// Writing a `.Failsafe`-built doc under default Core Schema quotes Core-resolvable strings & keys so Core re-read stays `.String`!
@@ -471,42 +496,42 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 	defer delete(core_written)
 	testing.expect_value(t, cw_err, nil)
 	core_back, cb_err := yaml.build(core_written)
-	defer yaml.destroy(&core_back)
+	defer tape.destroy(&core_back)
 	testing.expect_value(t, cb_err, nil)
-	testing.expect(t, testkit.values_agree(t, &fs_doc, yaml.ROOT, &core_back, yaml.ROOT, {}, "failsafe -> core write round-trip"))
+	testing.expect(t, testkit.values_agree(t, &fs_doc, tape.ROOT, &core_back, tape.ROOT, {}, "failsafe -> core write round-trip"))
 
 	// Writing a `.Failsafe`-built doc with `{format = Yaml_Options{dialect = .Failsafe}}` round-trips under `.Failsafe`.
-	fs_written, _, fw_err := yaml.write(&fs_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Failsafe}})
+	fs_written, _, fw_err := yaml.write(&fs_doc, .Yaml_1_2, {indent = 2, format = tape.Yaml_Options{dialect = .Failsafe}})
 	defer delete(fs_written)
 	testing.expect_value(t, fw_err, nil)
-	fs_back, fb_err := yaml.build(fs_written, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Failsafe}})
-	defer yaml.destroy(&fs_back)
+	fs_back, fb_err := yaml.build(fs_written, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Failsafe}})
+	defer tape.destroy(&fs_back)
 	testing.expect_value(t, fb_err, nil)
-	testing.expect(t, testkit.values_agree(t, &fs_doc, yaml.ROOT, &fs_back, yaml.ROOT, {}, "failsafe -> failsafe write round-trip"))
+	testing.expect(t, testkit.values_agree(t, &fs_doc, tape.ROOT, &fs_back, tape.ROOT, {}, "failsafe -> failsafe write round-trip"))
 
 	// Writing a `.Core`-built doc with `{format = Yaml_Options{dialect = .Json}}` normalizes `~`/`True`/`0x10`/`.5`/empty-null to strict JSON scalars.
 	core_src := transmute([]u8)string("a: ~\nb: True\nc: 0x10\nd: .5\ne:\n")
 	core_doc, cd_err := yaml.build(core_src)
-	defer yaml.destroy(&core_doc)
+	defer tape.destroy(&core_doc)
 	testing.expect_value(t, cd_err, nil)
 
-	json_written, _, jw_err := yaml.write(&core_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Json}})
+	json_written, _, jw_err := yaml.write(&core_doc, .Yaml_1_2, {indent = 2, format = tape.Yaml_Options{dialect = .Json}})
 	defer delete(json_written)
 	testing.expect_value(t, jw_err, nil)
-	json_back, jb_err := yaml.build(json_written, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Json}})
-	defer yaml.destroy(&json_back)
+	json_back, jb_err := yaml.build(json_written, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Json}})
+	defer tape.destroy(&json_back)
 	testing.expect_value(t, jb_err, nil)
-	testing.expect(t, testkit.values_agree(t, &core_doc, yaml.ROOT, &json_back, yaml.ROOT, {number_values = true}, "core -> json write round-trip"))
+	testing.expect(t, testkit.values_agree(t, &core_doc, tape.ROOT, &json_back, tape.ROOT, {number_values = true}, "core -> json write round-trip"))
 
 	// Writing non-string scalars under `.Failsafe` refuses `.No_Spelling`.
-	_, _, fs_ref := yaml.write(&core_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Failsafe}})
+	_, _, fs_ref := yaml.write(&core_doc, .Yaml_1_2, {indent = 2, format = tape.Yaml_Options{dialect = .Failsafe}})
 	ref_fs, is_ref_fs := fs_ref.(yaml.Refused)
 	testing.expect(t, is_ref_fs && ref_fs.why == .No_Spelling)
 
 	// Writing `.inf`/`.nan` under `.Json` refuses `.No_Spelling` in both `write` and `marshal`.
 	inf_doc, _ := yaml.build(transmute([]u8)string("x: .inf\n"))
-	defer yaml.destroy(&inf_doc)
-	_, _, inf_ref := yaml.write(&inf_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Json}})
+	defer tape.destroy(&inf_doc)
+	_, _, inf_ref := yaml.write(&inf_doc, .Yaml_1_2, {indent = 2, format = tape.Yaml_Options{dialect = .Json}})
 	ref_inf, is_ref_inf := inf_ref.(yaml.Refused)
 	testing.expect(t, is_ref_inf && ref_inf.why == .No_Spelling)
 
@@ -514,7 +539,7 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 		x: f64,
 	}
 	inf_val := Inf_Struct{x = math.inf_f64(1)}
-	_, m_inf_err := yaml.marshal(&inf_val, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Json}})
+	_, m_inf_err := yaml.marshal(&inf_val, .Yaml_1_2, {indent = 2, format = tape.Yaml_Options{dialect = .Json}})
 	m_ref, is_m_ref := m_inf_err.(yaml.Refused)
 	testing.expect(t, is_m_ref && m_ref.why == .No_Spelling)
 
@@ -522,42 +547,42 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 		n: int,
 	}
 	num_val := Num_Struct{n = 7}
-	_, m_fs_err := yaml.marshal(&num_val, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Failsafe}})
+	_, m_fs_err := yaml.marshal(&num_val, .Yaml_1_2, {indent = 2, format = tape.Yaml_Options{dialect = .Failsafe}})
 	m_fs_ref, is_m_fs_ref := m_fs_err.(yaml.Refused)
 	testing.expect(t, is_m_fs_ref && m_fs_ref.why == .No_Spelling)
 
 	// 4. `yaml.edit` (`commit`, `commit_document`, `walk_fragment`) honors `yaml_opts`.
 	edit_fs_src := transmute([]u8)string("tag: !!int abc\nval: 123\n")
-	ed_doc, ed_err := yaml.build(edit_fs_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Failsafe}})
-	defer yaml.destroy(&ed_doc)
+	ed_doc, ed_err := yaml.build(edit_fs_src, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Failsafe}})
+	defer tape.destroy(&ed_doc)
 	testing.expect_value(t, ed_err, nil)
 
 	ov: yaml.Overlay
 	testing.expect_value(t, yaml.edit_init(&ov, &ed_doc), nil)
 	defer yaml.edit_destroy(&ov)
-	_, serr_ed := edit.set_path(&ov, {yaml.Name("val")}, edit.val_raw("456"))
+	_, serr_ed := edit.set_path(&ov, {tape.Name("val")}, edit.val_raw("456"))
 	testing.expect_value(t, serr_ed, nil)
 
-	new_doc, cres, cerr_ed := yaml.commit_document(&ov, .Yaml_1_2, {}, context.allocator, {dialect = .Failsafe})
-	defer yaml.destroy(&new_doc)
+	new_doc, cres, cerr_ed := yaml.commit_document(&ov, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Failsafe}}, context.allocator)
+	defer tape.destroy(&new_doc)
 	defer edit.destroy_commit_result(&cres)
 	testing.expect_value(t, cerr_ed, nil)
-	new_v, _ := yaml.member({&new_doc, nil}, yaml.ROOT, "val")
-	testing.expect_value(t, new_doc.nodes[new_v].kind, yaml.Kind.String)
+	new_v, _ := tape.member({&new_doc, nil}, tape.ROOT, "val")
+	testing.expect_value(t, new_doc.nodes[new_v].kind, tape.Kind.String)
 	ebuf: [16]u8
-	etxt, eok := yaml.node_text(&new_doc, new_v, ebuf[:])
+	etxt, eok := tape.node_text(&new_doc, new_v, ebuf[:])
 	testing.expect(t, eok && etxt == "456")
 
 	// Under `.Json`, setting raw `!!int 0x10` is refused by edit validation!
 	jbase_src := transmute([]u8)string("n: 1\n")
-	jbase, _ := yaml.build(jbase_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Json}})
-	defer yaml.destroy(&jbase)
+	jbase, _ := yaml.build(jbase_src, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Json}})
+	defer tape.destroy(&jbase)
 	jov: yaml.Overlay
 	testing.expect_value(t, yaml.edit_init(&jov, &jbase), nil)
 	defer yaml.edit_destroy(&jov)
-	_, jserr := edit.set_path(&jov, {yaml.Name("n")}, edit.val_raw("!!int 0x10"))
+	_, jserr := edit.set_path(&jov, {tape.Name("n")}, edit.val_raw("!!int 0x10"))
 	testing.expect_value(t, jserr, nil)
-	_, jcerr := yaml.commit(&jov, .Yaml_1_2, {}, context.allocator, {dialect = .Json})
+	_, jcerr := yaml.commit(&jov, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Json}}, context.allocator)
 	testing.expect(t, jcerr != nil)
 }
 
@@ -570,23 +595,21 @@ dialect_bad_format_options_refused :: proc(t: ^testing.T) {
 	bad_opts := [?]tape.Format_Options {
 		tape.Dsv_Options{},
 		tape.Xml_Options{},
-		yaml.Yaml_Options{dialect = yaml.Yaml_Dialect(99)},
+		tape.Yaml_Options{dialect = tape.Yaml_Dialect(99)},
 	}
-	want := yaml.Error(yaml.Bad_Option{"format"})
+	want := tape.Error(tape.Bad_Option{"format"})
 
-	dem, _ := yaml.demand_of({{yaml.Name("a")}})
-	defer yaml.destroy(&dem)
+	dem, _ := tape.demand_of({{tape.Name("a")}})
+	defer tape.destroy(&dem)
 
 	doc, _ := yaml.build(src)
-	defer yaml.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	for fmt_opt in bad_opts {
 		opts := yaml.Options{format = fmt_opt}
 		testing.expect_value(t, yaml.validate(src, .Yaml_1_2, opts), want)
 		_, berr := yaml.build(src, .Yaml_1_2, opts)
 		testing.expect_value(t, berr, want)
-		_, ferr := yaml.find(src, {yaml.Name("a")}, .Yaml_1_2, {}, opts)
-		testing.expect_value(t, ferr, want)
 		_, serr := yaml.scan(src, &dem, .Yaml_1_2, {}, opts)
 		testing.expect_value(t, serr, want)
 
@@ -594,27 +617,22 @@ dialect_bad_format_options_refused :: proc(t: ^testing.T) {
 		regs: hook.Regs
 		_, werr, _ := yaml.walk(src, .Yaml_1_2, opts, &nh, &regs, hook.no_hook)
 		testing.expect_value(t, werr, want)
-		_, wnerr, _ := yaml.walk_next(src, 0, .Yaml_1_2, opts, &nh, &regs, hook.no_hook)
-		testing.expect_value(t, wnerr, want)
 
 		r := yaml.records_open(src, .Concatenated, .Yaml_1_2, opts)
 		testing.expect_value(t, r.err, want)
-		yaml.destroy(&r)
+		tape.destroy(&r)
 
 		target: struct { a: int }
 		testing.expect_value(t, yaml.unmarshal(src, &target, .Yaml_1_2, {}, opts), want)
 
 		_, _, wr_err := yaml.write(&doc, .Yaml_1_2, {format = fmt_opt})
-		testing.expect_value(t, wr_err, yaml.Write_Error(yaml.Bad_Option{"format"}))
+		testing.expect_value(t, wr_err, yaml.Write_Error(tape.Bad_Option{"format"}))
 
 		_, m_err := yaml.marshal(&target, .Yaml_1_2, {format = fmt_opt})
-		testing.expect_value(t, m_err, yaml.Write_Error(yaml.Bad_Option{"format"}))
-
-		tw: yaml.Writer
-		testing.expect_value(t, yaml.writer_start(&tw, .Yaml_1_2, {format = fmt_opt}), yaml.Write_Error(yaml.Bad_Option{"format"}))
+		testing.expect_value(t, m_err, yaml.Write_Error(tape.Bad_Option{"format"}))
 	}
 
-	// Out-of-range `Yaml_Dialect` also refused by `check`, `commit`, and `commit_document`.
+	// Out-of-range `Yaml_Dialect` and wrong format options also refused by `check`, `commit`, and `commit_document`.
 	d: rules.Description
 	d.allocator = context.allocator
 	defer rules.description_destroy(&d)
@@ -622,17 +640,19 @@ dialect_bad_format_options_refused :: proc(t: ^testing.T) {
 	d.root = 0
 	plan, _ := check.compile(&d)
 	defer check.plan_destroy(&plan)
-	cres := yaml.check(src, &plan, .Yaml_1_2, {}, nil, context.allocator, {dialect = yaml.Yaml_Dialect(99)})
-	defer check.result_destroy(&cres)
-	testing.expect(t, !cres.valid && cres.err.kind == .Bad_Option)
+	for fmt_opt in bad_opts {
+		cres := yaml.check(src, &plan, .Yaml_1_2, {format = fmt_opt})
+		testing.expect(t, !cres.valid && cres.err.kind == .Bad_Option)
+		check.result_destroy(&cres)
 
-	ov: yaml.Overlay
-	testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
-	defer yaml.edit_destroy(&ov)
-	_, c_err := yaml.commit(&ov, .Yaml_1_2, {}, context.allocator, {dialect = yaml.Yaml_Dialect(99)})
-	testing.expect_value(t, c_err, yaml.Edit_Error(yaml.Bad_Option{"format"}))
-	_, _, cd_err := yaml.commit_document(&ov, .Yaml_1_2, {}, context.allocator, {dialect = yaml.Yaml_Dialect(99)})
-	testing.expect_value(t, cd_err, yaml.Edit_Error(yaml.Bad_Option{"format"}))
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		_, c_err := yaml.commit(&ov, .Yaml_1_2, {format = fmt_opt})
+		testing.expect_value(t, c_err, yaml.Edit_Error(tape.Bad_Option{"format"}))
+		_, _, cd_err := yaml.commit_document(&ov, .Yaml_1_2, {format = fmt_opt})
+		testing.expect_value(t, cd_err, yaml.Edit_Error(tape.Bad_Option{"format"}))
+		yaml.edit_destroy(&ov)
+	}
 }
 
 @(test)
@@ -642,34 +662,34 @@ dialect_edit_and_unspellable_edges :: proc(t: ^testing.T) {
 
 	// 1a. `edit.val_int` / `val_bool` / `val_null` under `.Failsafe` must refuse `.Unspellable_Value` in `spell_overlay_value` & reflow.
 	fs_src := transmute([]u8)string("a: hello\n")
-	fs_doc, fs_err := yaml.build(fs_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Failsafe}})
-	defer yaml.destroy(&fs_doc)
+	fs_doc, fs_err := yaml.build(fs_src, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Failsafe}})
+	defer tape.destroy(&fs_doc)
 	testing.expect_value(t, fs_err, nil)
 
 	for bad_v in ([?]edit.Edit_Value{edit.val_int(42), edit.val_bool(true), edit.val_null()}) {
 		ov: yaml.Overlay
 		testing.expect_value(t, yaml.edit_init(&ov, &fs_doc), nil)
 		defer yaml.edit_destroy(&ov)
-		_, serr := edit.set_path(&ov, {yaml.Name("a")}, bad_v)
+		_, serr := edit.set_path(&ov, {tape.Name("a")}, bad_v)
 		testing.expect_value(t, serr, nil)
-		_, cerr := yaml.commit(&ov, .Yaml_1_2, {}, context.allocator, {dialect = .Failsafe})
+		_, cerr := yaml.commit(&ov, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Failsafe}}, context.allocator)
 		ref, is_ref := cerr.(edit.Refusal)
 		testing.expectf(t, is_ref && ref.kind == .Unspellable_Value, "failsafe edit %v: got %v, want Unspellable_Value", bad_v.kind, cerr)
 	}
 
 	// 1b. `edit.val_float(+Inf)` / `NaN` under `.Json` must refuse `.Unspellable_Value`.
 	js_src := transmute([]u8)string("x: 1.0\n")
-	js_doc, js_err := yaml.build(js_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Json}})
-	defer yaml.destroy(&js_doc)
+	js_doc, js_err := yaml.build(js_src, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Json}})
+	defer tape.destroy(&js_doc)
 	testing.expect_value(t, js_err, nil)
 
 	for bad_f in ([?]f64{math.inf_f64(1), math.nan_f64()}) {
 		ov: yaml.Overlay
 		testing.expect_value(t, yaml.edit_init(&ov, &js_doc), nil)
 		defer yaml.edit_destroy(&ov)
-		_, serr := edit.set_path(&ov, {yaml.Name("x")}, edit.val_float(bad_f))
+		_, serr := edit.set_path(&ov, {tape.Name("x")}, edit.val_float(bad_f))
 		testing.expect_value(t, serr, nil)
-		_, cerr := yaml.commit(&ov, .Yaml_1_2, {}, context.allocator, {dialect = .Json})
+		_, cerr := yaml.commit(&ov, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Json}}, context.allocator)
 		ref, is_ref := cerr.(edit.Refusal)
 		testing.expectf(t, is_ref && ref.kind == .Unspellable_Value, "json edit %v: got %v, want Unspellable_Value", bad_f, cerr)
 	}
@@ -677,51 +697,51 @@ dialect_edit_and_unspellable_edges :: proc(t: ^testing.T) {
 	// 2. Core-built `!!int "01"`, `!!int "+1"`, and `!!float ".5"` written under `.Json` normalize to valid JSON Schema numbers.
 	quoted_core := transmute([]u8)string("a: !!int \"01\"\nb: !!int \"+1\"\nc: !!float \".5\"\n")
 	qc_doc, qc_err := yaml.build(quoted_core)
-	defer yaml.destroy(&qc_doc)
+	defer tape.destroy(&qc_doc)
 	testing.expect_value(t, qc_err, nil)
 
-	qj_out, _, qj_werr := yaml.write(&qc_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = .Json}})
+	qj_out, _, qj_werr := yaml.write(&qc_doc, .Yaml_1_2, {indent = 2, format = tape.Yaml_Options{dialect = .Json}})
 	defer delete(qj_out)
 	testing.expect_value(t, qj_werr, nil)
-	qj_back, qj_berr := yaml.build(qj_out, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Json}})
-	defer yaml.destroy(&qj_back)
+	qj_back, qj_berr := yaml.build(qj_out, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Json}})
+	defer tape.destroy(&qj_back)
 	testing.expectf(t, qj_berr == nil, "Core -> Json re-read failed on %q: %v", string(qj_out), qj_berr)
 	if qj_berr == nil {
-		testing.expect(t, testkit.values_agree(t, &qc_doc, yaml.ROOT, &qj_back, yaml.ROOT, {number_values = true}, "quoted core -> json round-trip"))
+		testing.expect(t, testkit.values_agree(t, &qc_doc, tape.ROOT, &qj_back, tape.ROOT, {number_values = true}, "quoted core -> json round-trip"))
 	}
 
 	// 3. `.Yaml_Merge` doc with `.Core`-invalid tag (`!!int abc`) before `<<:` under `.Failsafe` still detects `.Merged` in `edit`.
 	merge_fs := transmute([]u8)string("bad: !!int abc\ndefs: &d\n  k: 1\nhost:\n  <<: *d\n  a: 2\n")
-	mf_doc, mf_err := yaml.build(merge_fs, .Yaml_Merge, {format = yaml.Yaml_Options{dialect = .Failsafe}})
-	defer yaml.destroy(&mf_doc)
+	mf_doc, mf_err := yaml.build(merge_fs, .Yaml_Merge, {format = tape.Yaml_Options{dialect = .Failsafe}})
+	defer tape.destroy(&mf_doc)
 	testing.expect_value(t, mf_err, nil)
 
 	mov: yaml.Overlay
 	testing.expect_value(t, yaml.edit_init(&mov, &mf_doc), nil)
 	defer yaml.edit_destroy(&mov)
-	_, mserr := edit.set_path(&mov, {yaml.Name("host"), yaml.Name("a")}, edit.val_string("3"))
+	_, mserr := edit.set_path(&mov, {tape.Name("host"), tape.Name("a")}, edit.val_string("3"))
 	testing.expect_value(t, mserr, nil)
-	_, mcerr := yaml.commit(&mov, .Yaml_Merge, {}, context.allocator, {dialect = .Failsafe})
+	_, mcerr := yaml.commit(&mov, .Yaml_Merge, {format = tape.Yaml_Options{dialect = .Failsafe}}, context.allocator)
 	mref, is_mref := mcerr.(edit.Refusal)
 	testing.expectf(t, is_mref && mref.group == .Alias_Unshare && mref.kind == .Alias_Edit_Requires_Reflow, "failsafe merge edit: got %v, want Alias_Edit_Requires_Reflow", mcerr)
 
 	// 4. `.Plain` `.Number` key `1.1234: val` (whose `number_spelling` bits overlap `Style.Single` + `SPELLING_ASCII`)
 	// must NEVER be emitted as `'1.1234': val` by `single_quoted_body`!
 	nk_src := transmute([]u8)string("1.1234: val\n")
-	for d in ([?]yaml.Yaml_Dialect{.Core, .Json}) {
-		nk_doc, nk_err := yaml.build(nk_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = d}})
-		defer yaml.destroy(&nk_doc)
+	for d in ([?]tape.Yaml_Dialect{.Core, .Json}) {
+		nk_doc, nk_err := yaml.build(nk_src, .Yaml_1_2, {format = tape.Yaml_Options{dialect = d}})
+		defer tape.destroy(&nk_doc)
 		testing.expect_value(t, nk_err, nil)
 
-		nk_out, _, nk_werr := yaml.write(&nk_doc, .Yaml_1_2, {indent = 2, format = yaml.Yaml_Options{dialect = d}})
+		nk_out, _, nk_werr := yaml.write(&nk_doc, .Yaml_1_2, {indent = 2, format = tape.Yaml_Options{dialect = d}})
 		defer delete(nk_out)
 		testing.expect_value(t, nk_werr, nil)
 		testing.expectf(t, string(nk_out) == "1.1234: val\n", "%v number key wrote %q, want \"1.1234: val\\n\"", d, string(nk_out))
 
-		nk_back, nk_berr := yaml.build(nk_out, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = d}})
-		defer yaml.destroy(&nk_back)
+		nk_back, nk_berr := yaml.build(nk_out, .Yaml_1_2, {format = tape.Yaml_Options{dialect = d}})
+		defer tape.destroy(&nk_back)
 		testing.expect_value(t, nk_berr, nil)
-		testing.expect_value(t, nk_back.nodes[1].kind, yaml.Kind.Number)
+		testing.expect_value(t, nk_back.nodes[1].kind, tape.Kind.Number)
 	}
 }
 
@@ -734,19 +754,19 @@ resolved_key_equality_and_duplicate_policies :: proc(t: ^testing.T) {
 
 	// Distinct resolved types sharing spelling text do NOT collide under `.Refuse` (`validate` refuses `.Refuse`, `build` enforces it).
 	distinct_src := transmute([]u8)string("1: int_one\n\"1\": str_one\n1.0: float_one\ntrue: bool_t\n\"true\": str_t\nnull: null_v\n\"null\": str_n\n")
-	testing.expect_value(t, yaml.validate(distinct_src, .Yaml_1_2, {dups = .Refuse}), yaml.Error(yaml.Bad_Option{"dups"}))
+	testing.expect_value(t, yaml.validate(distinct_src, .Yaml_1_2, {dups = .Refuse}), tape.Error(tape.Bad_Option{"dups"}))
 	doc, derr := yaml.build(distinct_src, .Yaml_1_2, {dups = .Refuse})
-	defer yaml.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, derr, nil)
-	n, _, _ := yaml.length({&doc, nil}, yaml.ROOT, context.allocator)
+	n, _, _ := tape.length({&doc, nil}, tape.ROOT, context.allocator)
 	testing.expect_value(t, n, 7)
 
 	// Equivalent resolved keys DO collide under `build(..., {dups = .Refuse})`, and respect `.Last`/`.First`/`.Default`/`.All`.
 	for equiv in ([?]string{"1: first\n0x1: second\n", "0o10: a\n8: b\n", "a\tb: 1\n\"a\\tb\": 2\n", "null: 1\n~: 2\n", "True: 1\ntrue: 2\n", "!!str 1: 1\n'1': 2\n"}) {
 		src := transmute([]u8)equiv
 		bdoc, ref := yaml.build(src, .Yaml_1_2, {dups = .Refuse})
-		defer yaml.destroy(&bdoc)
-		f, ok := ref.(yaml.Fault)
+		defer tape.destroy(&bdoc)
+		f, ok := ref.(tape.Fault)
 		testing.expectf(t, ok && f.kind == .Duplicate_Key, "%q: %v", equiv, ref)
 		testing.expect_value(t, yaml.validate(src, .Yaml_1_2, {dups = .Default}), nil)
 		testing.expect_value(t, yaml.validate(src, .Yaml_1_2, {dups = .Last}), nil)
@@ -755,28 +775,33 @@ resolved_key_equality_and_duplicate_policies :: proc(t: ^testing.T) {
 
 	// Concrete query policy check across `.Default`, `.Last`, `.First`, `.All`, `.Refuse`.
 	dup := transmute([]u8)string("a: 1\na: 2\nb: 3\n")
-	for want, policy in (#partial [yaml.Duplicates]string{.Default = "2", .Last = "2", .First = "1"}) {
-		if want == "" {
+	da, _ := tape.demand_of({{tape.Name("a")}})
+	defer tape.destroy(&da)
+	for want, policy in (#partial [tape.Duplicates]u64{.Default = 2, .Last = 2, .First = 1}) {
+		if want == 0 {
 			continue
 		}
-		ans, aerr := yaml.find(dup, {yaml.Name("a")}, opts = {dups = policy})
-		testing.expectf(t, aerr == nil && ans.outcome == .Found && string(dup[ans.lo:ans.hi]) == want, "find %v: %v %v", policy, aerr, ans)
+		sdoc, aerr := yaml.scan(dup, &da, opts = {dups = policy})
+		an, ap, ah := tape.answer({&sdoc, nil}, 0, 0)
+		num, nok := tape.node_number(&sdoc, an)
+		testing.expectf(t, aerr == nil && ah && ap == .Found && nok && num == spell.Number{want, .Int}, "scan %v: %v %v", policy, aerr, num)
+		tape.destroy(&sdoc)
 	}
-	_, all_err := yaml.find(dup, {yaml.Name("a")}, opts = {dups = .All})
-	testing.expect_value(t, all_err, yaml.Error(yaml.Bad_Option{"dups"}))
+	_, all_err := yaml.scan(dup, &da, opts = {dups = .All})
+	testing.expect_value(t, all_err, tape.Error(tape.Bad_Option{"dups"}))
 
 	all_doc, ab_err := yaml.build(dup, .Yaml_1_2, {dups = .All})
-	defer yaml.destroy(&all_doc)
+	defer tape.destroy(&all_doc)
 	testing.expect_value(t, ab_err, nil)
-	len_all, _, _ := yaml.length({&all_doc, nil}, yaml.ROOT, context.allocator)
+	len_all, _, _ := tape.length({&all_doc, nil}, tape.ROOT, context.allocator)
 	testing.expect_value(t, len_all, 2)
 	raw_count := 0
-	all_r := yaml.Reader{&all_doc, nil}
-	ch, ch_p, ch_err := yaml.children(all_r, yaml.ROOT, context.allocator)
+	all_r := tape.Reader{&all_doc, nil}
+	ch, ch_p, ch_err := tape.children(all_r, tape.ROOT, context.allocator)
 	defer tape.destroy_children(&ch)
 	testing.expect(t, ch_p == .Found && ch_err == nil)
 	for {
-		_, _, np := yaml.next_child(all_r, &ch, .Group)
+		_, _, np := tape.next_child(all_r, &ch, .Group)
 		if np != .Found {
 			break
 		}
@@ -786,10 +811,10 @@ resolved_key_equality_and_duplicate_policies :: proc(t: ^testing.T) {
 
 	// Canonical `key_hash` matches `same_text` even when one key uses hex `0x10` and lookup uses `"16"`, or `"1"` vs `1`.
 	num_key_doc, nk_err := yaml.build(transmute([]u8)string("0x10: hex_16\n\"16\": str_16\n"), .Yaml_1_2, {dups = .Refuse})
-	defer yaml.destroy(&num_key_doc)
+	defer tape.destroy(&num_key_doc)
 	testing.expect_value(t, nk_err, nil)
-	idx_v, p_v := yaml.member({&num_key_doc, nil}, yaml.ROOT, "16")
+	idx_v, p_v := tape.member({&num_key_doc, nil}, tape.ROOT, "16")
 	buf: [16]u8
-	got_s, _ := yaml.node_text(&num_key_doc, idx_v, buf[:])
+	got_s, _ := tape.node_text(&num_key_doc, idx_v, buf[:])
 	testing.expect(t, p_v == .Found && got_s == "str_16")
 }

@@ -336,7 +336,8 @@ session_eval_spine_collect :: proc(ctx: rawptr, _: ^tape.Document, item_outputs:
 	pw.h.tainted = false
 	query.clear_error(&pw.h)
 	tail_run: jq.Run
-	jq.run_init(&tail_run, s.tail_prog, &pw.h, pw.globals, &pw.hooks, jq.Run_Options{
+	jq.run_init(&tail_run, s.tail_prog, &pw.h, pw.globals, jq.Run_Options{
+		hooks        = &pw.hooks,
 		steps        = int(min(s.budget.steps, u64(max(int)))),
 		cancel       = s.cancel,
 		keep_origins = s.want_paths,

@@ -40,7 +40,6 @@ check_lines_parallel :: proc(
 	stderr_w: io.Writer,
 	runner: ^tape.Runner,
 	alloc: runtime.Allocator,
-	include_file := false,
 	skip_release := false,
 	ci_rep: ^CI_Report = nil,
 	is_mapped := false,
@@ -91,7 +90,6 @@ check_lines_parallel :: proc(
 		chunks:       []tape.Record_Chunk,
 		slots:        []Check_Chunk_Slot,
 		lalloc:       runtime.Allocator,
-		include_file: bool,
 		allow_bom:    bool,
 		line_offset:  i64,
 		byte_offset:  u64,
@@ -117,7 +115,6 @@ check_lines_parallel :: proc(
 		ro           = chunk_ro,
 		slots        = slots,
 		lalloc       = balloc,
-		include_file = include_file,
 		allow_bom    = allow_bom,
 		line_offset  = line_offset,
 		byte_offset  = byte_offset,
@@ -172,7 +169,7 @@ check_lines_parallel :: proc(
 			if j.sc != nil {
 				// 1-based file byte offset is unique across all chunks and waves (>8 MiB files).
 				rec_id := i64(j.byte_offset + c.lo + rinfo.lo) + 1
-				rc := check_bytes_schema(j.o, j.sc, j.disp, rec, j.sp, rec_id, nil, &slot_osink, err_w, j.lalloc, j.src, c.lo + rinfo.lo, include_file = j.include_file, ci_rep = slot_ci, lidx = &chunk_lidx, line_offset = j.line_offset)
+				rc := check_bytes_schema(j.o, j.sc, j.disp, rec, j.sp, rec_id, nil, &slot_osink, err_w, j.lalloc, j.src, c.lo + rinfo.lo, ci_rep = slot_ci, lidx = &chunk_lidx, line_offset = j.line_offset)
 				slot.worst = max(slot.worst, rc)
 				if slot_osink.failed || (slot_ci != nil && slot_ci.oom) {
 					slot.oom = true
@@ -348,7 +345,7 @@ check_files_parallel :: proc(
 				&slot_osink, strings.to_writer(&s.bufs.err_sb),
 				nil, nil, nil, &s.bad_cnt, w.lalloc,
 				single_file = false, skip_release = false,
-				ci_rep = slot_ci, bl_filter = nil, unrecorded_worst = &s.unrecorded_worst,
+				ci_rep = slot_ci, unrecorded_worst = &s.unrecorded_worst,
 			)
 			_ = out_stream_flush(&slot_osink)
 		},

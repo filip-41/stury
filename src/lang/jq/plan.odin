@@ -18,6 +18,7 @@ Analyze_Options :: struct {
 	raw_input:        bool,
 	stream:           bool,
 	materialize_each: bool,
+	ext_vars:         []string,
 }
 
 // The input sources besides the main one that a program can read.
@@ -55,8 +56,7 @@ SERIAL_NAMES := [Serial]string {
 }
 
 // The query contract plus what only jq programs have: the sources of `-n`, `-s` and `-R`, and the typed serial flags.
-// `contract.main` is the main input. `contract.extra` and `contract.serial_why` list `sources` and `serial` for the
-// engine and are filled once the analysis is done.
+// `contract.main` is the main input; `contract.serial_why` lists `serial` for the engine once analysis is done.
 Plan :: struct {
 	using contract: query.Plan,
 	sources:        [Source_Kind]query.Source_Demand,
@@ -124,30 +124,8 @@ Analyzer :: struct {
 }
 
 analyze :: proc(prog: ^Program, opts := Analyze_Options{}, allocator := context.allocator) -> Plan {
-	plan, _ := analyze_plan_with_vars(prog, nil, opts, allocator)
-	return plan
-}
-
-is_identity :: proc "contextless" (prog: ^Program) -> bool {
-	return prog != nil && prog.body != nil && prog.body.kind == .Identity
-}
-
-// Analyzes `prog` with external named variables `ext_vars` and returns a standalone `query.Plan` (destroying jq-only
-// `owned_nodes` and `sources` and clearing the borrowed `contract.extra` slice so `query.destroy_plan` is leak-free).
-analyze_with_vars :: proc(prog: ^Program, ext_vars: []string, allocator := context.allocator, opts := Analyze_Options{}) -> (plan: query.Plan, ok: bool) {
-	jq_plan := analyze_plan_with_vars(prog, ext_vars, opts, allocator) or_return
-	destroy_jq_extras(&jq_plan)
-	for &s in jq_plan.sources {
-		query.destroy_source_demand(&s)
-	}
-	delete(jq_plan.contract.extra, jq_plan.contract.allocator)
-	jq_plan.contract.extra = nil
-	return jq_plan.contract, true
-}
-
-analyze_plan_with_vars :: proc(prog: ^Program, ext_vars: []string, opts := Analyze_Options{}, allocator := context.allocator) -> (plan: Plan, ok: bool) {
 	if prog == nil {
-		return {}, false
+		return {}
 	}
 	a: Analyzer
 	mem.dynamic_arena_init(&a.arena, allocator, allocator, block_size = 4096)
@@ -156,13 +134,13 @@ analyze_plan_with_vars :: proc(prog: ^Program, ext_vars: []string, opts := Analy
 	a.active_fns = make([dynamic]^Func, 0, 16, a.scratch)
 	a.memo = make([dynamic]Memo_Entry, 0, 32, a.scratch)
 
-	init_ext_vars(&a, ext_vars)
+	init_ext_vars(&a, opts.ext_vars)
 	a.serial = collect_serial(prog, a.scratch)
 	if len(a.ext_names) > 0 {
 		collect_ext_reachable(&a)
 	}
 
-	plan = Plan{contract = {allocator = allocator}, serial = a.serial}
+	plan := Plan{contract = {allocator = allocator}, serial = a.serial}
 	if opts.stream {
 		stream_facts := needs_facts(prog, a.scratch)
 		plan.main = query.whole_demand(stream_facts, .Stream_Mode)
@@ -172,8 +150,8 @@ analyze_plan_with_vars :: proc(prog: ^Program, ext_vars: []string, opts := Analy
 			}
 		}
 		finalize_ext_aux(&a, &plan.contract, allocator)
-		ok = seal_listing(&plan)
-		return plan, ok
+		_ = seal_listing(&plan)
+		return plan
 	}
 
 	root_need := demand_node(&a, prog.body, whole_need(.Identity), nil)
@@ -201,40 +179,47 @@ analyze_plan_with_vars :: proc(prog: ^Program, ext_vars: []string, opts := Analy
 			extract_hints(&a, prog.body, &plan, opts.materialize_each, allocator)
 		}
 	}
-	ok = seal_listing(&plan)
-	return plan, ok
+	_ = seal_listing(&plan)
+	return plan
 }
 
-// Fills `contract.extra` and `contract.serial_why` from `sources` and `serial`. On an allocation failure the plan is
-// destroyed and `false` returned, as a plan without its serial reasons would let a serial program run in parallel.
-@(private = "file")
-seal_listing :: proc(plan: ^Plan) -> bool {
-	alloc := plan.allocator
-	count := 0
-	for s in plan.sources {
-		count += int(s.mode != .None)
-	}
-	extra, eerr := make([]query.Named_Demand, count, alloc)
-	why, werr := make([]string, card(plan.serial), alloc)
-	if eerr != nil || werr != nil {
-		delete(extra, alloc)
-		delete(why, alloc)
-		destroy_plan(plan)
-		return false
+is_identity :: proc "contextless" (prog: ^Program) -> bool {
+	return prog != nil && prog.body != nil && prog.body.kind == .Identity
+}
+
+// Lists non-empty jq-specific extra sources (`inputs`, `slurp`, `raw`) into caller-owned `buf`.
+plan_extra_sources :: proc "contextless" (plan: ^Plan, buf: ^[len(Source_Kind)]query.Named_Demand) -> []query.Named_Demand {
+	if plan == nil || buf == nil {
+		return nil
 	}
 	i := 0
 	for s, kind in plan.sources {
 		if s.mode != .None {
-			extra[i] = {name = SOURCE_NAMES[kind], demand = s}
+			buf[i] = {name = SOURCE_NAMES[kind], demand = s}
 			i += 1
 		}
 	}
-	i = 0
+	return buf[:i]
+}
+
+// Fills `contract.serial_why` from `serial`. On an allocation failure the plan is destroyed and `false` returned,
+// as a plan without its serial reasons would let a serial program run in parallel.
+@(private = "file")
+seal_listing :: proc(plan: ^Plan) -> bool {
+	if card(plan.serial) == 0 {
+		return true
+	}
+	why, werr := make([]string, card(plan.serial), plan.allocator)
+	if werr != nil {
+		destroy_plan(plan)
+		return false
+	}
+	i := 0
 	for flag in plan.serial {
 		why[i] = SERIAL_NAMES[flag]
 		i += 1
 	}
-	plan.extra, plan.serial_why = extra, why
+	plan.serial_why = why
 	return true
 }
 
@@ -309,8 +294,7 @@ finalize_embed_summaries :: proc(a: ^Analyzer, contract: ^query.Plan, allocator:
 	}
 }
 
-@(private = "file")
-destroy_jq_extras :: proc(p: ^Plan) {
+destroy_plan :: proc(p: ^Plan) {
 	if p == nil {
 		return
 	}
@@ -318,11 +302,6 @@ destroy_jq_extras :: proc(p: ^Plan) {
 		free(n, p.allocator)
 	}
 	delete(p.owned_nodes)
-	p.owned_nodes = nil
-}
-
-destroy_plan :: proc(p: ^Plan) {
-	destroy_jq_extras(p)
 	for &s in p.sources {
 		query.destroy_source_demand(&s)
 	}

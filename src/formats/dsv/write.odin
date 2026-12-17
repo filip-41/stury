@@ -10,9 +10,7 @@ import "stury:lib/ops/write"
 Write_Options :: write.Options
 Write_Error :: write.Error
 Token_Kind :: write.Token_Kind
-Record_Framing :: write.Record_Framing
 Refused :: write.Refused
-Refusal :: write.Refusal
 
 // Writes value `opts.node` of `doc`, a document of any format, as a text of `spec`, a record a line, in a buffer from
 // `allocator` that the caller owns. The value is a table a delimited read built, or an array of objects, the first

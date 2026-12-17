@@ -70,7 +70,7 @@ run_on_doc :: proc(prog: ^jq.Program, doc: tape.Document, owned: bool, use_null:
 		parse_json = parse_json_hook,
 	}
 	run: jq.Run
-	jq.run_init(&run, prog, &h, nil, &hooks, steps = 500_000)
+	jq.run_init(&run, prog, &h, nil, {hooks = &hooks, steps = 500_000})
 	defer jq.run_destroy(&run)
 
 	outs := Outputs{h = &h}

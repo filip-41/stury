@@ -5,10 +5,10 @@ import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
 
-// Convert and format (`convert` | `fmt`) for `stury serve`.
+// Formatting and format conversion (`fmt`) for `stury serve`.
 
 @(private = "file", rodata)
-SERVE_CONVERT_FIELDS := [?]Serve_Field_Bit{
+SERVE_FMT_FIELDS := [?]Serve_Field_Bit{
 	{"to",        1 << 0},
 	{"indent",    1 << 1},
 	{"compact",   1 << 2},
@@ -18,7 +18,7 @@ SERVE_CONVERT_FIELDS := [?]Serve_Field_Bit{
 }
 
 @(private, optimization_mode = "favor_size")
-handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, is_fmt: bool, alloc: runtime.Allocator) {
+handle_fmt :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
 	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, alloc)
 	if !iok { return }
 	defer serve_obj_close(&it)
@@ -36,7 +36,7 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	}
 
 	for {
-		k, cv, more, ok := serve_req_next_field(&it, &inp, SERVE_CONVERT_FIELDS[:], &seen, w, id_raw, allow_sheet = true)
+		k, cv, more, ok := serve_req_next_field(&it, &inp, SERVE_FMT_FIELDS[:], &seen, w, id_raw, allow_sheet = true)
 		if !ok { return }
 		if !more { break }
 		switch k {
@@ -66,24 +66,20 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	eff_budget, bok := serve_resolve_budget(srv, doc, inp.has_budget, inp.budget_node, w, id_raw, alloc)
 	if !bok { return }
 
-	from_spec, _, from_ok := serve_resolve_from_spec(inp.has_from, inp.from_str, inp.has_file, inp.file_path, false, "fmt" if is_fmt else "convert", w, id_raw, alloc)
+	from_spec, _, from_ok := serve_resolve_from_spec(inp.has_from, inp.from_str, inp.has_file, inp.file_path, false, "fmt", w, id_raw, alloc)
 	if !from_ok { return }
 
 	to_spec := from_spec
 	to_framing := engine.Framing.Single
 	to_render := Output_Render.None
 	to_jcs := false
-	if !has_to && !is_fmt {
-		serve_write_error(w, id_raw, "INVALID_REQUEST", `missing required "to" field for convert`, alloc = alloc)
-		return
-	}
 	if has_to {
 		to_ok: bool
 		to_spec, to_framing, to_render, _, to_jcs, to_ok = serve_resolve_to_spec(to_str, w, id_raw, alloc)
 		if !to_ok { return }
 	}
 	te, has_te := engine.entry_of_spec(to_spec)
-	if !has_to && is_fmt && has_te && te.binary {
+	if !has_to && has_te && te.binary {
 		serve_write_errorf(w, id_raw, "UNSUPPORTED_FORMAT", alloc, "binary output format %q is not supported over NDJSON", te.name)
 		return
 	}

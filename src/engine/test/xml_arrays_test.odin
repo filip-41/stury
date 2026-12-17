@@ -259,7 +259,7 @@ apply_xml_arrays_end_to_end_modes_and_errors :: proc(t: ^testing.T) {
 	{
 		doc, err := xml.build(src, .Xml)
 		testing.expect_value(t, err, tape.Error(nil))
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		testing.expect_value(t, engine.apply_xml_arrays(&doc, .Schema, sc.description), tape.Error(nil))
 		j := doc_to_json(t, &doc)
@@ -271,7 +271,7 @@ apply_xml_arrays_end_to_end_modes_and_errors :: proc(t: ^testing.T) {
 	{
 		doc, err := xml.build(src, .Xml)
 		testing.expect_value(t, err, tape.Error(nil))
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, engine.apply_xml_arrays(&doc, .Schema, nil), tape.Error(tape.Bad_Option{"schema"}))
 	}
 
@@ -279,7 +279,7 @@ apply_xml_arrays_end_to_end_modes_and_errors :: proc(t: ^testing.T) {
 	{
 		doc, err := xml.build(transmute([]u8)string(`<root><a>1</a></root>`), .Xml)
 		testing.expect_value(t, err, tape.Error(nil))
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, engine.apply_xml_arrays(&doc, .Auto), tape.Error(nil))
 		j1 := doc_to_json(t, &doc)
 		defer delete(j1)
@@ -300,7 +300,7 @@ apply_xml_arrays_end_to_end_modes_and_errors :: proc(t: ^testing.T) {
 		defer tape.destroy_demand(&dem)
 		sdoc, serr := xml.scan(src, &dem, .Xml)
 		testing.expect_value(t, serr, tape.Error(nil))
-		defer xml.destroy(&sdoc)
+		defer tape.destroy(&sdoc)
 		testing.expect_value(t, engine.apply_xml_arrays(&sdoc, .Always), tape.Error(tape.Bad_Option{"document"}))
 		testing.expect_value(t, engine.apply_xml_arrays(&sdoc, .Schema, sc.description), tape.Error(tape.Bad_Option{"document"}))
 	}

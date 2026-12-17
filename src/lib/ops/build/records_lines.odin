@@ -177,49 +177,33 @@ lines_builder_cleanup :: #force_inline proc(b: ^Builder) {
 	}
 }
 
-// Streamlined `.Lines` batch loop for `records_find` without memory budget, `max_bytes`, `pieces`, or `quarantine`,
+// Streamlined `.Lines` batch loop for `records_next` without memory budget, `max_bytes`, `pieces`, or `quarantine`,
 // letting the format keep its walk and stack attached across the entire batch via `user`.
 @(require_results)
-records_find_lines :: proc(r: ^tape.Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, format: ^tape.Format, rules: ^tape.Rules, read: tape.Read_Options, caller: runtime.Allocator, user: rawptr, respell: proc "contextless" (src: []u8, lo, hi: u64) -> u16, rewalk: proc "contextless" (h: ^Finder, lo: u64) -> hook.Walk_Result, $frame: proc "contextless" (r: ^tape.Records) -> (u64, u64, bool), $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^Finder, regs: ^hook.Regs, user: rawptr) -> Record_Walk) -> (n: int) #no_bounds_check {
-	steps, refused := find_path(format, r.opts, path)
-	if refused != nil {
-		records_stop(r, refused)
+records_next_lines :: proc(r: ^tape.Records, out: []tape.Record, format: ^tape.Format, rules: ^tape.Rules, user: rawptr, $frame: proc "contextless" (r: ^tape.Records) -> (u64, u64, bool), $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, user: rawptr) -> Record_Walk) -> (n: int) #no_bounds_check {
+	if !tape.validate_dups(format, r.opts) {
+		records_stop(r, tape.Bad_Option{"dups"})
 		return 0
 	}
-	limit := min(len(out), len(answers))
+	limit := len(out)
 	if r.at == .Done || limit == 0 {
 		return 0
 	}
-	room: Find_Room = ---
-	f: Finder
-	defer finder_end(&f)
+	h: hook.No_Hooks
 	for n < limit {
 		lo, cut, framed := frame(r)
 		if !framed {
 			break
 		}
-		if err := find_begin(&f, r.src, format, steps, r.opts.dups, read, respell, rewalk, &room, caller); err != nil {
-			records_stop(r, err)
-			break
-		}
 		regs: hook.Regs
-		w := walk(r, lo, cut, false, &f, &regs, user)
+		w := walk(r, lo, cut, false, &h, &regs, user)
 		if w.again {
-			if err := find_begin(&f, r.src, format, steps, r.opts.dups, read, respell, rewalk, &room, caller, true); err != nil {
-				records_stop(r, err)
-				break
-			}
 			regs = {}
-			a := walk(r, lo, cut, true, &f, &regs, user)
-			w.res, w.tolerated = a.res, a.tolerated
+			w.res = walk(r, lo, cut, true, &h, &regs, user).res
 		}
-		_, werr, _ := hook.walk_error(w.res, rules)
-		answer, err := finder_result(&f, werr, w.tolerated)
-		if err != nil {
-			answer = {outcome = .Missing}
-		}
+		_, err, _ := hook.walk_error(w.res, rules)
 		r.index += 1
-		out[n], answers[n] = {lo = lo, hi = cut, err = err}, answer
+		out[n] = {lo = lo, hi = cut, err = err}
 		n += 1
 	}
 	return n

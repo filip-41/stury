@@ -10,7 +10,7 @@ import "stury:lib/core/tape"
 
 // Replays a materialized `tape.Document` into a `Text_Reader` hook, returning the walk tuple
 // expected by `read`.
-@(require_results)
+@(private, require_results)
 unmarshal_doc_walk :: proc(
 	doc: ^tape.Document,
 	h: ^Text_Reader,

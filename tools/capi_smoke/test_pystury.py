@@ -87,6 +87,13 @@ STURY_ERR_STOPPED = 9
 STURY_ERR_UNSUPPORTED = 10
 STURY_ERR_HALTED = 11
 
+STURY_QUERY_JQ = 0
+STURY_QUERY_JSONPATH = 1
+STURY_QUERY_SQL = 2
+STURY_QUERY_XPATH = 3
+
+STURY_EVAL_WHERE = 1 << 0
+
 
 class SturyErr(ctypes.Structure):
     _fields_ = [
@@ -119,15 +126,17 @@ class SturyBuildOpts(ctypes.Structure):
     ]
 
 
+class SturyEvalOpts(ctypes.Structure):
+    _fields_ = [
+        ("flags", ctypes.c_uint32),
+        ("budget", SturyBudget),
+        ("resolve", ctypes.c_void_p),
+        ("resolve_ctx", ctypes.c_void_p),
+        ("primary_opts", ctypes.c_void_p),
+    ]
+
+
 EMIT_FN = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t)
-JSONPATH_EMIT_FN = ctypes.CFUNCTYPE(
-    ctypes.c_bool,
-    ctypes.c_void_p,
-    ctypes.POINTER(ctypes.c_uint8),
-    ctypes.c_size_t,
-    ctypes.POINTER(ctypes.c_char),
-    ctypes.c_size_t,
-)
 
 
 def bind_lib(path: str) -> ctypes.CDLL:
@@ -137,7 +146,6 @@ def bind_lib(path: str) -> ctypes.CDLL:
     sz = ctypes.c_size_t
     u32 = ctypes.c_uint32
     cp = ctypes.c_char_p
-    bp = ctypes.POINTER(SturyBudget)
 
     # Version
     lib.stury_version.argtypes = []
@@ -201,8 +209,6 @@ def bind_lib(path: str) -> ctypes.CDLL:
     lib.stury_overlay_new.restype = SturyErr
     lib.stury_overlay_free.argtypes = [vp]
     lib.stury_overlay_free.restype = None
-    lib.stury_overlay_set_raw.argtypes = [vp, vp, cp, sz, cp, sz]
-    lib.stury_overlay_set_raw.restype = SturyErr
     lib.stury_overlay_set_json.argtypes = [vp, vp, cp, sz, cp, sz]
     lib.stury_overlay_set_json.restype = SturyErr
     lib.stury_overlay_del_path.argtypes = [vp, vp, cp, sz]
@@ -218,29 +224,13 @@ def bind_lib(path: str) -> ctypes.CDLL:
     ]
     lib.stury_overlay_commit.restype = SturyErr
 
-    # jq
-    lib.stury_jq_compile.argtypes = [vp, cp, sz, ctypes.POINTER(vp)]
-    lib.stury_jq_compile.restype = SturyErr
-    lib.stury_jq_free.argtypes = [vp]
-    lib.stury_jq_free.restype = None
-    lib.stury_jq_eval.argtypes = [vp, vp, cp, sz, u32, vp, EMIT_FN, vp]
-    lib.stury_jq_eval.restype = SturyErr
-
-    # JSONPath
-    lib.stury_jsonpath_compile.argtypes = [vp, cp, sz, ctypes.POINTER(vp)]
-    lib.stury_jsonpath_compile.restype = SturyErr
-    lib.stury_jsonpath_free.argtypes = [vp]
-    lib.stury_jsonpath_free.restype = None
-    lib.stury_jsonpath_eval.argtypes = [vp, vp, cp, sz, u32, bp, ctypes.c_bool, JSONPATH_EMIT_FN, vp]
-    lib.stury_jsonpath_eval.restype = SturyErr
-
-    # SQL
-    lib.stury_sql_compile.argtypes = [vp, cp, sz, ctypes.POINTER(vp)]
-    lib.stury_sql_compile.restype = SturyErr
-    lib.stury_sql_free.argtypes = [vp]
-    lib.stury_sql_free.restype = None
-    lib.stury_sql_eval.argtypes = [vp, vp, cp, sz, u32, vp, EMIT_FN, vp]
-    lib.stury_sql_eval.restype = SturyErr
+    # Unified queries (jq, JSONPath, SQL, XPath)
+    lib.stury_query_compile.argtypes = [vp, cp, sz, u32, ctypes.POINTER(vp)]
+    lib.stury_query_compile.restype = SturyErr
+    lib.stury_query_free.argtypes = [vp]
+    lib.stury_query_free.restype = None
+    lib.stury_query_eval.argtypes = [vp, vp, cp, sz, u32, vp, EMIT_FN, vp]
+    lib.stury_query_eval.restype = SturyErr
 
     return lib
 
@@ -357,7 +347,7 @@ def run_smoke(lib_path: str) -> None:
         try:
             assert _test_set_string(lib, arena, ov, b"/user/name", 10, b"ada", 3).code == STURY_OK
             assert _test_set_int(lib, arena, ov, b"/user/age", 9, 36).code == STURY_OK
-            assert lib.stury_overlay_set_raw(arena, ov, b"/items/1", 8, b"[9,8]", 5).code == STURY_OK
+            assert lib.stury_overlay_set_json(arena, ov, b"/items/1", 8, b"[9,8]", 5).code == STURY_OK
             assert lib.stury_overlay_del_path(arena, ov, b"/items/2", 8).code == STURY_OK
 
             lib.stury_arena_reset(arena)
@@ -369,7 +359,7 @@ def run_smoke(lib_path: str) -> None:
             assert b"// keep" in committed
             assert b'"ada"' in committed
             assert b"36" in committed
-            assert b"[9,8]" in committed
+            assert b"[\n  9,\n  8\n]" in committed
             assert dropped.value == 0
         finally:
             lib.stury_overlay_free(ov)
@@ -499,7 +489,7 @@ def run_smoke(lib_path: str) -> None:
 
         # 8. jq query with Python callback (emit, early stop, halt, step budget)
         jq_prog = ctypes.c_void_p()
-        err = lib.stury_jq_compile(arena, b".items[] | . * 2", 16, ctypes.byref(jq_prog))
+        err = lib.stury_query_compile(arena, b".items[] | . * 2", 16, STURY_QUERY_JQ, ctypes.byref(jq_prog))
         assert err.code == STURY_OK and jq_prog.value
         try:
             results: list[bytes] = []
@@ -510,7 +500,7 @@ def run_smoke(lib_path: str) -> None:
                 return True
 
             jq_in = b'{"items":[5,10,15]}'
-            err = lib.stury_jq_eval(arena, jq_prog, jq_in, len(jq_in), STURY_FORMAT_JSON, None, on_jq, None)
+            err = lib.stury_query_eval(arena, jq_prog, jq_in, len(jq_in), STURY_FORMAT_JSON, None, on_jq, None)
             assert err.code == STURY_OK
             assert results == [b"10", b"20", b"30"]
 
@@ -521,51 +511,57 @@ def run_smoke(lib_path: str) -> None:
                 stopped.append(ctypes.string_at(ptr, length))
                 return False
 
-            err = lib.stury_jq_eval(arena, jq_prog, jq_in, len(jq_in), STURY_FORMAT_JSON, None, on_jq_stop, None)
+            err = lib.stury_query_eval(arena, jq_prog, jq_in, len(jq_in), STURY_FORMAT_JSON, None, on_jq_stop, None)
             assert err.code == STURY_ERR_STOPPED
             assert stopped == [b"10"]
         finally:
-            lib.stury_jq_free(jq_prog)
+            lib.stury_query_free(jq_prog)
 
         halt_prog = ctypes.c_void_p()
-        assert lib.stury_jq_compile(None, b"halt", 4, ctypes.byref(halt_prog)).code == STURY_OK
+        assert lib.stury_query_compile(None, b"halt", 4, STURY_QUERY_JQ, ctypes.byref(halt_prog)).code == STURY_OK
         try:
-            err = lib.stury_jq_eval(arena, halt_prog, b"null", 4, STURY_FORMAT_JSON, None, EMIT_FN(0), None)
+            err = lib.stury_query_eval(arena, halt_prog, b"null", 4, STURY_FORMAT_JSON, None, EMIT_FN(0), None)
             assert err.code == STURY_ERR_HALTED
         finally:
-            lib.stury_jq_free(halt_prog)
+            lib.stury_query_free(halt_prog)
 
-        # 9. RFC 9535 JSONPath with normalized paths over TOML
+        # 9. RFC 9535 JSONPath with STURY_EVAL_WHERE normalized paths over TOML
         jp_prog = ctypes.c_void_p()
-        err = lib.stury_jsonpath_compile(arena, b"$.nums[*]", 9, ctypes.byref(jp_prog))
+        err = lib.stury_query_compile(arena, b"$.nums[*]", 9, STURY_QUERY_JSONPATH, ctypes.byref(jp_prog))
         assert err.code == STURY_OK and jp_prog.value
         try:
-            jp_hits: list[tuple[bytes, bytes]] = []
+            jp_hits: list[bytes] = []
 
-            @JSONPATH_EMIT_FN
-            def on_jp(_ctx, ptr, length, path_ptr, path_len):
-                val = ctypes.string_at(ptr, length)
-                path = ctypes.string_at(path_ptr, path_len) if path_ptr and path_len else b""
-                jp_hits.append((val, path))
+            @EMIT_FN
+            def on_jp(_ctx, ptr, length):
+                jp_hits.append(ctypes.string_at(ptr, length))
                 return True
 
             toml_nums = b"nums = [7, 8, 9]\n"
-            err = lib.stury_jsonpath_eval(
-                arena, jp_prog, toml_nums, len(toml_nums), STURY_FORMAT_TOML_1_0, None, True, on_jp, None
+            where_opts = SturyEvalOpts(flags=STURY_EVAL_WHERE)
+            err = lib.stury_query_eval(
+                arena,
+                jp_prog,
+                toml_nums,
+                len(toml_nums),
+                STURY_FORMAT_TOML_1_0,
+                ctypes.byref(where_opts),
+                on_jp,
+                None,
             )
             assert err.code == STURY_OK
             assert jp_hits == [
-                (b"7", b"$['nums'][0]"),
-                (b"8", b"$['nums'][1]"),
-                (b"9", b"$['nums'][2]"),
+                b'{"value":7,"path":"$[\'nums\'][0]"}',
+                b'{"value":8,"path":"$[\'nums\'][1]"}',
+                b'{"value":9,"path":"$[\'nums\'][2]"}',
             ]
         finally:
-            lib.stury_jsonpath_free(jp_prog)
+            lib.stury_query_free(jp_prog)
 
         # 9b. Stateless SQL with GROUP BY / ORDER BY / LIMIT and early stop
         sql_prog = ctypes.c_void_p()
         sql_q = b"SELECT svc, SUM(b) AS total FROM input WHERE st >= 400 GROUP BY svc ORDER BY svc"
-        err = lib.stury_sql_compile(arena, sql_q, len(sql_q), ctypes.byref(sql_prog))
+        err = lib.stury_query_compile(arena, sql_q, len(sql_q), STURY_QUERY_SQL, ctypes.byref(sql_prog))
         assert err.code == STURY_OK and sql_prog.value
         try:
             sql_rows: list[bytes] = []
@@ -576,7 +572,7 @@ def run_smoke(lib_path: str) -> None:
                 return True
 
             sql_in = b'[{"svc":"b","st":500,"b":10},{"svc":"a","st":502,"b":25},{"svc":"b","st":503,"b":5}]'
-            err = lib.stury_sql_eval(arena, sql_prog, sql_in, len(sql_in), STURY_FORMAT_JSON, None, on_sql, None)
+            err = lib.stury_query_eval(arena, sql_prog, sql_in, len(sql_in), STURY_FORMAT_JSON, None, on_sql, None)
             assert err.code == STURY_OK
             assert sql_rows == [b'{"svc":"a","total":25}', b'{"svc":"b","total":15}']
 
@@ -584,10 +580,10 @@ def run_smoke(lib_path: str) -> None:
             def on_sql_stop(_ctx, _ptr, _length):
                 return False
 
-            err = lib.stury_sql_eval(arena, sql_prog, sql_in, len(sql_in), STURY_FORMAT_JSON, None, on_sql_stop, None)
+            err = lib.stury_query_eval(arena, sql_prog, sql_in, len(sql_in), STURY_FORMAT_JSON, None, on_sql_stop, None)
             assert err.code == STURY_ERR_STOPPED
         finally:
-            lib.stury_sql_free(sql_prog)
+            lib.stury_query_free(sql_prog)
 
         # 10. YAML, HTML, and MessagePack: validate, build/inspect/write, round-trip, edit, schema, jq & JSONPath
         lib.stury_arena_reset(arena)
@@ -752,7 +748,7 @@ def run_smoke(lib_path: str) -> None:
 
         # jq & JSONPath queries across YAML, MessagePack, and HTML
         q_jq = ctypes.c_void_p()
-        assert lib.stury_jq_compile(arena, b".host", 5, ctypes.byref(q_jq)).code == STURY_OK
+        assert lib.stury_query_compile(arena, b".host", 5, STURY_QUERY_JQ, ctypes.byref(q_jq)).code == STURY_OK
         try:
             q_hits: list[bytes] = []
 
@@ -761,33 +757,32 @@ def run_smoke(lib_path: str) -> None:
                 q_hits.append(ctypes.string_at(ptr, length))
                 return True
 
-            assert lib.stury_jq_eval(arena, q_jq, yaml_in, len(yaml_in), STURY_FORMAT_YAML, None, on_extra_jq, None).code == STURY_OK
-            assert lib.stury_jq_eval(arena, q_jq, mp_bytes, len(mp_bytes), STURY_FORMAT_MSGPACK, None, on_extra_jq, None).code == STURY_OK
+            assert lib.stury_query_eval(arena, q_jq, yaml_in, len(yaml_in), STURY_FORMAT_YAML, None, on_extra_jq, None).code == STURY_OK
+            assert lib.stury_query_eval(arena, q_jq, mp_bytes, len(mp_bytes), STURY_FORMAT_MSGPACK, None, on_extra_jq, None).code == STURY_OK
             assert q_hits == [b'"db"', b'"db"']
         finally:
-            lib.stury_jq_free(q_jq)
+            lib.stury_query_free(q_jq)
 
         q_jp = ctypes.c_void_p()
-        assert lib.stury_jsonpath_compile(arena, b"$..p", 4, ctypes.byref(q_jp)).code == STURY_OK
+        assert lib.stury_query_compile(arena, b"$..p", 4, STURY_QUERY_JSONPATH, ctypes.byref(q_jp)).code == STURY_OK
         try:
-            html_hits: list[tuple[bytes, bytes]] = []
+            html_hits: list[bytes] = []
 
-            @JSONPATH_EMIT_FN
-            def on_extra_jp(_ctx, ptr, length, path_ptr, path_len):
-                val = ctypes.string_at(ptr, length)
-                path = ctypes.string_at(path_ptr, path_len) if path_ptr and path_len else b""
-                html_hits.append((val, path))
+            @EMIT_FN
+            def on_extra_jp(_ctx, ptr, length):
+                html_hits.append(ctypes.string_at(ptr, length))
                 return True
 
+            where_opts = SturyEvalOpts(flags=STURY_EVAL_WHERE)
             assert (
-                lib.stury_jsonpath_eval(
-                    arena, q_jp, html_in, len(html_in), STURY_FORMAT_HTML, None, True, on_extra_jp, None
+                lib.stury_query_eval(
+                    arena, q_jp, html_in, len(html_in), STURY_FORMAT_HTML, ctypes.byref(where_opts), on_extra_jp, None
                 ).code
                 == STURY_OK
             )
-            assert html_hits == [(b'"ada"', b"$['html']['body']['div']['p']")]
+            assert html_hits == [b'{"value":"ada","path":"$[\'html\'][\'body\'][\'div\'][\'p\']"}']
         finally:
-            lib.stury_jsonpath_free(q_jp)
+            lib.stury_query_free(q_jp)
 
         # 11. NULL arena rejection on output-allocating call
         err = _test_convert(lib, 

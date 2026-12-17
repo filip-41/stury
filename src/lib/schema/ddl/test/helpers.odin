@@ -9,12 +9,16 @@ import "stury:lib/schema/ddl"
 import "stury:lib/schema/rules"
 import "stury:testkit/mock"
 
-// A table compiled as a user compiles it: its description and facts from ddl, its plan from check.
+// A table compiled as a user compiles it: its description from ddl, its plan from check.
 Compiled :: struct {
 	description: rules.Description,
 	plan:        check.Plan,
-	meta:        ddl.Table_Meta,
 	allocator:   runtime.Allocator,
+}
+
+sql_ext :: proc(c: ^Compiled) -> rules.Sql_Table_Ext {
+	ext, _ := c.description.ext.(rules.Sql_Table_Ext)
+	return ext
 }
 
 compile :: proc(src: []u8, opts := ddl.Compile_Options{}, allocator := context.allocator) -> (^Compiled, ddl.Error) {
@@ -24,7 +28,7 @@ compile :: proc(src: []u8, opts := ddl.Compile_Options{}, allocator := context.a
 	}
 	c.allocator = allocator
 	err: ddl.Error
-	if c.description, err = ddl.compile_description(src, opts, allocator, &c.meta); err.kind != .None {
+	if c.description, err = ddl.compile_description(src, opts, allocator); err.kind != .None {
 		free(c, allocator)
 		return nil, err
 	}
@@ -43,7 +47,6 @@ destroy :: proc(c: ^Compiled) {
 	}
 	check.plan_destroy(&c.plan)
 	rules.description_destroy(&c.description)
-	ddl.table_meta_destroy(&c.meta)
 	free(c, c.allocator)
 }
 

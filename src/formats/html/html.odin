@@ -6,10 +6,13 @@ import base_sort "stury:lib/base/sort"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
-import "stury:lib/ops/css"
 
 @(private)
 READ_STACK :: 48 * 1024
+
+error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8, spec := Spec.Html) -> string {
+	return tape.error_message(buf, err, src, as(spec))
+}
 
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Html, opts := Options{}, allocator := context.allocator) -> tape.Error {
@@ -46,23 +49,6 @@ build_fragment :: proc(src: []u8, fopts := Fragment_Options{}, opts := Options{}
 }
 
 @(require_results)
-find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Html, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	hook.probe_stack(READ_STACK)
-	lax := tape.read_lax(opts)
-	switch spec {
-	case .Html:
-		if opts.pieces != nil { return find_pieces(src, path, .Html, read, opts, {}, allocator) }
-		if lax { return find_as(src, path, .Html, true, read, opts, {}, allocator) }
-		return find_as(src, path, .Html, false, read, opts, {}, allocator)
-	case .Fragment:
-		if opts.pieces != nil { return find_pieces(src, path, .Fragment, read, opts, {}, allocator) }
-		if lax { return find_as(src, path, .Fragment, true, read, opts, {}, allocator) }
-		return find_as(src, path, .Fragment, false, read, opts, {}, allocator)
-	}
-	return {}, tape.Bad_Option{"spec"}
-}
-
-@(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Html, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
 	if spec > max(Spec) { return {}, tape.Bad_Option{"spec"} }
@@ -71,31 +57,6 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Html, r
 		return scan_pieces(src, demand, .Fragment, read, opts, {}, allocator)
 	}
 	return build_scan_once(src, demand, spec, read, opts, {}, allocator)
-}
-
-// CSS selectors (Selectors Level 4 static subset) over built HTML documents.
-// Matches element/attribute names ASCII case-insensitively per HTML5 rules.
-Selector :: css.Selector
-Found :: css.Found
-
-compile :: css.compile
-destroy_selector :: css.destroy
-destroy_found :: css.destroy_found
-steps_of :: css.steps_of
-
-select :: proc {
-	select_doc,
-	select_from,
-}
-
-@(private = "file", require_results)
-select_doc :: proc(doc: ^tape.Document, sel: ^Selector, from := tape.ROOT, allocator := context.allocator) -> (Found, tape.Error) {
-	return css.select(doc, from, sel, {fold = true}, allocator)
-}
-
-@(private = "file", require_results)
-select_from :: proc(doc: ^tape.Document, from: tape.Node_Index, sel: ^Selector, allocator := context.allocator) -> (Found, tape.Error) {
-	return css.select(doc, from, sel, {fold = true}, allocator)
 }
 
 // Streams tokens from `src` directly into hook `h`. Tokens are emitted as nodes clear WHATWG
@@ -212,7 +173,7 @@ build_doc_with :: proc(src: []u8, spec: Spec, opts: Options, fopts: Fragment_Opt
 		steps := tape.read_steps(opts)
 		r: hook.Walk_Result
 		terr: tape.Error
-		when WHOLE {
+		when WHOLE && (ODIN_TEST || INTERNALS) {
 			t: Html_Tree
 			t, terr = build_tree(src, tree_spec, opts, bctx.fopts, 0, tree_scratch, .None)
 			if terr != nil {
@@ -255,23 +216,6 @@ remap_end_entries :: proc(doc: ^tape.Document, orig: []Orig_Object, k: ^Kept) {
 		for oi < len(orig) && (orig[oi].key_lo != kl || orig[oi].obj_lo != ol || orig[oi].key_sp != ks) { oi += 1 }
 		if oi < len(orig) { append(&k.ends, tape.Html_End{node = tape.Node_Index(idx), end = orig[oi].end}); oi += 1 }
 	}
-}
-
-@(private = "file")
-Find_Ctx :: struct {
-	fopts:      Fragment_Options,
-	stop_early: bool,
-}
-
-@(private)
-find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, fopts: Fragment_Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	fctx := Find_Ctx{fopts = fopts, stop_early = read.stop_early}
-	context.user_ptr = &fctx
-	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		fc := (^Find_Ctx)(ctx.user_ptr)
-		return walk_tree_text(src, .Fragment if S == .Fragment else .Document, opts, fc.fopts, 0, LAX, fc.stop_early, h, regs, a, ctx, build.finder_key_skip_hook)
-	}
-	return build.read_find(src, path, &FORMATS[S], read, opts, caller, respell, nil, walk)
 }
 
 // Budgeted post-scan finalization: splices late `html`/`body` facts and seals `Html_Ext` under `opts.budget.memory`.
@@ -354,8 +298,6 @@ build_scan_once :: proc(src: []u8, demand: ^tape.Demand, spec: Spec, read: tape.
 	return doc, err
 }
 
-@(private)
-respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 { return tape.infer_token(raw_data(src), lo, u32(hi - lo)).spelling }
 
 @(private)
 node_bound :: #force_inline proc "contextless" (src: []u8, _: u64) -> u64 { return 2 * u64(len(src)) + 32 }

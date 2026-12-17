@@ -287,7 +287,7 @@ dp_parse_attlist_decl :: proc(p: ^Dtd_Parser, off: u64) {
 		attr_name, aok := dp_req_name(p, a_off, "expected attribute name in <!ATTLIST>", elem_name)
 		if !aok { return }
 		dp_skip_ws(p)
-		attr := Dtd_Attr{name = attr_name, next = -1, use = .Optional}
+		attr := Dtd_Attr{name = attr_name, next = -1}
 
 		tc, thas := dp_peek(p)
 		if !thas { dp_fail(p, .Syntax, "unexpected end of <!ATTLIST>", a_off, attr_name); return }
@@ -318,8 +318,8 @@ dp_parse_attlist_decl :: proc(p: ^Dtd_Parser, off: u64) {
 			dkw, dok := dp_req_name(p, a_off, "expected REQUIRED, IMPLIED, or FIXED after '#' in <!ATTLIST>", attr_name)
 			if !dok { return }
 			switch dkw {
-			case "REQUIRED": attr.use = .Required
-			case "IMPLIED":  attr.use = .Optional
+			case "REQUIRED": attr.required = true
+			case "IMPLIED":  attr.required = false
 			case "FIXED":
 				dp_skip_ws(p)
 				fval, fok := dp_read_quoted(p, false)

@@ -6,12 +6,14 @@ import "stury:lib/core/tape"
 // Cursor over the containers or solo leaves reached by a records path in an already-built `tape.Document`.
 
 // One record yielded from an already-built held document by `held_path_next`.
+@(private)
 Held_Item :: struct {
 	key:   tape.Token,
 	value: tape.Node_Index,
 }
 
 // One matched container range or solo leaf node stored in a `Held_Path`.
+@(private)
 Held_Target :: struct {
 	cur, end: tape.Node_Index,
 	solo:     bool,

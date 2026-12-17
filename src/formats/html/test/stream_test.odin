@@ -105,8 +105,8 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			got, gerr = html.build(src, spec, opts, context.allocator)
 		}
 		want, werr := html.internal_build_doc_whole(src, spec, fopts, opts, context.allocator)
-		defer if gerr == nil { html.destroy(&got) }
-		defer if werr == nil { html.destroy(&want) }
+		defer if gerr == nil { tape.destroy(&got) }
+		defer if werr == nil { tape.destroy(&want) }
 		if gerr != werr {
 			testing.expectf(t, false, "%s: err got=%v want=%v", label, gerr, werr)
 			return
@@ -155,7 +155,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		opts_list := [?]struct { tag: string, opts: html.Options }{
 			{"default", {}},
 			{"budget_stride", {budget = {memory = 8 << 20}}},
-			{"infer", {format = html.Xml_Options{infer = true}}},
+			{"infer", {format = tape.Xml_Options{infer = true}}},
 			{"lax_steps", {budget = {steps = 100_000}}},
 		}
 
@@ -181,28 +181,28 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			pad,
 		)
 		p_body := [2]tape.Step{tape.Name("html"), tape.Name("body")}
-		dem, derr := html.demand_of({p_body[:]}, facts = true)
+		dem, derr := tape.demand_of({p_body[:]}, facts = true)
 		testing.expect_value(t, derr, nil)
-		defer html.destroy(&dem)
+		defer tape.destroy(&dem)
 		sdoc, serr := html.scan(late_src, &dem, .Html)
 		testing.expect_value(t, serr, nil)
-		defer html.destroy(&sdoc)
+		defer tape.destroy(&sdoc)
 		full_doc, ferr := html.internal_build_doc_whole(late_src, .Html)
 		testing.expect_value(t, ferr, nil)
-		defer html.destroy(&full_doc)
+		defer tape.destroy(&full_doc)
 		// Both full doc and scanned doc must carry `data-late` on `html` and `class=late` on `body`.
-		srd := html.Reader{doc = &sdoc}
-		frd := html.Reader{doc = &full_doc}
-		sh, _ := html.member(srd, html.ROOT, "html")
-		fh, _ := html.member(frd, html.ROOT, "html")
-		sb, _ := html.member(srd, sh, "body")
-		fb, _ := html.member(frd, fh, "body")
+		srd := tape.Reader{doc = &sdoc}
+		frd := tape.Reader{doc = &full_doc}
+		sh, _ := tape.member(srd, tape.ROOT, "html")
+		fh, _ := tape.member(frd, tape.ROOT, "html")
+		sb, _ := tape.member(srd, sh, "body")
+		fb, _ := tape.member(frd, fh, "body")
 		has_attr :: proc(doc: ^tape.Document, node: tape.Node_Index, want_name, want_val: string) -> bool {
 			for f in doc.facts {
 				if f.node != node || f.kind != .Attribute {
 					continue
 				}
-				nk, vk := html.attribute(doc, f)
+				nk, vk := tape.attribute(doc, f)
 				if string(doc.src[nk.lo:][:nk.n]) == want_name && string(doc.src[vk.lo:][:vk.n]) == want_val {
 					return true
 				}
@@ -240,8 +240,8 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 					got, gerr = html.build(src, spec, opts, caller)
 				}
 				want, werr := html.internal_build_doc_whole(src, spec, fopts, opts, caller)
-				defer if gerr == nil { html.destroy(&got) }
-				defer if werr == nil { html.destroy(&want) }
+				defer if gerr == nil { tape.destroy(&got) }
+				defer if werr == nil { tape.destroy(&want) }
 				if gerr != werr {
 					testing.expectf(t, false, "%s#%d: err got=%v want=%v", file.name, tc.number, gerr, werr)
 					continue
@@ -274,99 +274,118 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		src_title := transmute([]u8)doc_title
 		title_path := [3]tape.Step{tape.Name("html"), tape.Name("head"), tape.Name("title")}
 
-		// Find with stop_early = true succeeds despite depth 40 in body!
-		ans_early, err_early := html.find(src_title, title_path[:], .Html, {stop_early = true}, {dups = .First, budget = {depth = 10, nodes = 20, steps = 5}})
-		testing.expect_value(t, err_early, nil)
-		testing.expect_value(t, ans_early.outcome, tape.Presence.Found)
-		testing.expect_value(t, string(src_title[ans_early.lo:ans_early.hi]), "EarlyHit")
-
-		// Find with stop_early = true also stops before a late encoding fault past byte 1024!
-		doc_enc := fmt.tprintf(`<!DOCTYPE html><html><head><title>EncEarly</title></head><body>%s</body></html>`, bad_enc_tail)
-		src_enc := transmute([]u8)doc_enc
-		ans_enc_early, err_enc_early := html.find(src_enc, title_path[:], .Html, {stop_early = true}, {dups = .First})
-		testing.expect_value(t, err_enc_early, nil)
-		testing.expect_value(t, ans_enc_early.outcome, tape.Presence.Found)
-		testing.expect_value(t, string(src_enc[ans_enc_early.lo:ans_enc_early.hi]), "EncEarly")
-		_, err_enc_full := html.find(src_enc, title_path[:], .Html, {stop_early = false}, {dups = .First})
-		testing.expect(t, err_enc_full != nil && testkit.code_of(err_enc_full) == "encoding")
-
-		// Find with stop_early = false MUST judge the rest of the document and refuse!
-		_, err_full := html.find(src_title, title_path[:], .Html, {stop_early = false}, {dups = .First, budget = {depth = 10}})
-		ex_d, is_depth := err_full.(tape.Exceeded)
-		testing.expect(t, is_depth && ex_d.kind == .Depth)
-
-		// Scan with stop_early = true also halts early before the bad tail.
-		dem_title, derr := html.demand_of({title_path[:]})
+		// Scan with stop_early = true succeeds despite depth 40 in body!
+		dem_title, derr := tape.demand_of({title_path[:]})
 		testing.expect_value(t, derr, nil)
-		defer html.destroy(&dem_title)
-		sdoc_early, serr_early := html.scan(src_title, &dem_title, .Html, {stop_early = true}, {dups = .First, budget = {depth = 10, nodes = 20}})
+		defer tape.destroy(&dem_title)
+		sdoc_early, serr_early := html.scan(src_title, &dem_title, .Html, {stop_early = true}, {dups = .First, budget = {depth = 10, nodes = 20, steps = 5}})
 		testing.expect_value(t, serr_early, nil)
-		defer html.destroy(&sdoc_early)
-		srd := html.Reader{doc = &sdoc_early}
-		tnode, tp, tok := html.answer(srd, 0, 0)
+		defer tape.destroy(&sdoc_early)
+		srd := tape.Reader{doc = &sdoc_early}
+		tnode, tp, tok := tape.answer(srd, 0, 0)
 		testing.expect(t, tok && tp == .Found)
 		testing.expect_value(t, string(src_title[sdoc_early.nodes[tnode].lo:][:sdoc_early.nodes[tnode].n]), "EarlyHit")
+
+		// Scan with stop_early = true also stops before a late encoding fault past byte 1024!
+		doc_enc := fmt.tprintf(`<!DOCTYPE html><html><head><title>EncEarly</title></head><body>%s</body></html>`, bad_enc_tail)
+		src_enc := transmute([]u8)doc_enc
+		sdoc_enc_early, err_enc_early := html.scan(src_enc, &dem_title, .Html, {stop_early = true}, {dups = .First})
+		testing.expect_value(t, err_enc_early, nil)
+		defer tape.destroy(&sdoc_enc_early)
+		enode, ep, eok := tape.answer({&sdoc_enc_early, nil}, 0, 0)
+		testing.expect(t, eok && ep == .Found)
+		testing.expect_value(t, testkit.scalar_text(&sdoc_enc_early, enode), "EncEarly")
+		sdoc_enc_full, err_enc_full := html.scan(src_enc, &dem_title, .Html, {stop_early = false}, {dups = .First})
+		if err_enc_full == nil {
+			tape.destroy(&sdoc_enc_full)
+		}
+		testing.expect(t, err_enc_full != nil && testkit.code_of(err_enc_full) == "encoding")
 
 		// Scan with stop_early = false refuses the depth overflow in the tail.
 		sdoc_full, serr_full := html.scan(src_title, &dem_title, .Html, {stop_early = false}, {dups = .First, budget = {depth = 10}})
 		if serr_full == nil {
-			html.destroy(&sdoc_full)
+			tape.destroy(&sdoc_full)
 		}
-		_, s_is_depth := serr_full.(tape.Exceeded)
-		testing.expect(t, s_is_depth)
+		ex_d, s_is_depth := serr_full.(tape.Exceeded)
+		testing.expect(t, s_is_depth && ex_d.kind == .Depth)
 
 		// 2. Inside <body> (after `frameset_ok` clears): stop_early stops right after the matched `<p>` before bad_depth_tail.
 		doc_body := fmt.tprintf(`<!DOCTYPE html><html><head></head><body><p>FirstPara</p>%s</body></html>`, bad_depth_tail)
 		src_body := transmute([]u8)doc_body
 		p_path := [3]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("p")}
-		ans_p, err_p := html.find(src_body, p_path[:], .Html, {stop_early = true}, {dups = .First, budget = {depth = 10}})
+		dem_p, _ := tape.demand_of({p_path[:]})
+		defer tape.destroy(&dem_p)
+		sdoc_p, err_p := html.scan(src_body, &dem_p, .Html, {stop_early = true}, {dups = .First, budget = {depth = 10}})
 		testing.expect_value(t, err_p, nil)
-		testing.expect_value(t, ans_p.outcome, tape.Presence.Found)
-		testing.expect_value(t, string(src_body[ans_p.lo:ans_p.hi]), "FirstPara")
+		defer tape.destroy(&sdoc_p)
+		pn, pp, pok := tape.answer({&sdoc_p, nil}, 0, 0)
+		testing.expect(t, pok && pp == .Found)
+		testing.expect_value(t, testkit.scalar_text(&sdoc_p, pn), "FirstPara")
 
 		// 3. Inside open `<table>` (foster barrier): `stop_early` MUST wait until `</table>` closes!
 		// Case 3a: fostered `<div>` appearing late inside `<table>` is found before `<table>`!
 		tbl_foster := transmute([]u8)fmt.tprintf(`<!DOCTYPE html><body><table><tr><td>c1</td></tr><div>foster-hit</div></table>%s</body>`, bad_depth_tail)
 		div_path := [3]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("div")}
-		ans_f, err_f := html.find(tbl_foster, div_path[:], .Html, {stop_early = true}, {dups = .First, budget = {depth = 12}})
+		dem_div, _ := tape.demand_of({div_path[:]})
+		defer tape.destroy(&dem_div)
+		sdoc_f, err_f := html.scan(tbl_foster, &dem_div, .Html, {stop_early = true}, {dups = .First, budget = {depth = 12}})
 		testing.expect_value(t, err_f, nil)
-		testing.expect_value(t, ans_f.outcome, tape.Presence.Found)
-		testing.expect_value(t, string(tbl_foster[ans_f.lo:ans_f.hi]), "foster-hit")
+		defer tape.destroy(&sdoc_f)
+		fn, fp, fok := tape.answer({&sdoc_f, nil}, 0, 0)
+		testing.expect(t, fok && fp == .Found)
+		testing.expect_value(t, testkit.scalar_text(&sdoc_f, fn), "foster-hit")
 
 		// Case 3b: a depth fault INSIDE the open table (after the matching `<td>`) IS caught because we wait for `</table>`,
 		// whereas a depth fault AFTER `</table>` is NOT reached because we stop right at `</table>`!
 		tbl_td_path := [6]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("table"), tape.Name("tbody"), tape.Name("tr"), tape.Name("td")}
+		dem_td, _ := tape.demand_of({tbl_td_path[:]})
+		defer tape.destroy(&dem_td)
 		tbl_inside_bad := fmt.tprintf(`<!DOCTYPE html><body><table><tr><td>hit</td></tr><tr><td>%s%s</td></tr></table></body>`,
 			strings.repeat("<div>", 20, context.temp_allocator),
 			strings.repeat("</div>", 20, context.temp_allocator),
 		)
-		_, err_tbl_in := html.find(transmute([]u8)tbl_inside_bad, tbl_td_path[:], .Html, {stop_early = true}, {dups = .First, budget = {depth = 12}})
+		sdoc_tin, err_tbl_in := html.scan(transmute([]u8)tbl_inside_bad, &dem_td, .Html, {stop_early = true}, {dups = .First, budget = {depth = 12}})
+		if err_tbl_in == nil {
+			tape.destroy(&sdoc_tin)
+		}
 		ex_tin, is_tin := err_tbl_in.(tape.Exceeded)
 		testing.expect(t, is_tin && ex_tin.kind == .Depth)
 
 		tbl_after_bad := fmt.tprintf(`<!DOCTYPE html><body><table><tr><td>hit</td></tr></table>%s</body>`, bad_depth_tail)
-		ans_tbl_ok, err_tbl_ok := html.find(transmute([]u8)tbl_after_bad, tbl_td_path[:], .Html, {stop_early = true}, {dups = .First, budget = {depth = 12}})
+		sdoc_tbl_ok, err_tbl_ok := html.scan(transmute([]u8)tbl_after_bad, &dem_td, .Html, {stop_early = true}, {dups = .First, budget = {depth = 12}})
 		testing.expect_value(t, err_tbl_ok, nil)
-		testing.expect_value(t, ans_tbl_ok.outcome, tape.Presence.Found)
-		testing.expect_value(t, string(tbl_after_bad[ans_tbl_ok.lo:ans_tbl_ok.hi]), "hit")
+		defer tape.destroy(&sdoc_tbl_ok)
+		tdn, tdp, tdok := tape.answer({&sdoc_tbl_ok, nil}, 0, 0)
+		testing.expect(t, tdok && tdp == .Found)
+		testing.expect_value(t, testkit.scalar_text(&sdoc_tbl_ok, tdn), "hit")
 
 		// 4. Inside an active formatting element: `stop_early` waits until `</b>` closes!
 		adopt_src := transmute([]u8)fmt.tprintf(`<!DOCTYPE html><body><b><p>x</b>y</p>%s</body>`, bad_depth_tail)
-		ans_ad, err_ad := html.find(adopt_src, p_path[:], .Html, {stop_early = true}, {dups = .First, budget = {depth = 12}})
+		sdoc_ad, err_ad := html.scan(adopt_src, &dem_p, .Html, {stop_early = true}, {dups = .First, budget = {depth = 12}})
 		testing.expect_value(t, err_ad, nil)
-		testing.expect_value(t, ans_ad.outcome, tape.Presence.Found)
-		testing.expect_value(t, ans_ad.kind, tape.Kind.Object)
+		defer tape.destroy(&sdoc_ad)
+		adn, adp, adok := tape.answer({&sdoc_ad, nil}, 0, 0)
+		testing.expect(t, adok && adp == .Found)
+		testing.expect_value(t, sdoc_ad.nodes[adn].kind, tape.Kind.Object)
 
 		// 5. Inside `frameset_ok`: `stop_early` waits before entering `<body>`, so `<frameset>` removes `<body>` properly!
 		fs_src := transmute([]u8)string(`<!DOCTYPE html><html><head></head><div><p></p></div><frameset><frame></frameset></html>`)
 		body_path := [2]tape.Step{tape.Name("html"), tape.Name("body")}
 		fs_path := [2]tape.Step{tape.Name("html"), tape.Name("frameset")}
-		ans_no_body, err_nb := html.find(fs_src, body_path[:], .Html, {stop_early = true}, {dups = .First})
+		dem_body, _ := tape.demand_of({body_path[:]})
+		defer tape.destroy(&dem_body)
+		dem_fs, _ := tape.demand_of({fs_path[:]})
+		defer tape.destroy(&dem_fs)
+		sdoc_nb, err_nb := html.scan(fs_src, &dem_body, .Html, {stop_early = true}, {dups = .First})
 		testing.expect_value(t, err_nb, nil)
-		testing.expect_value(t, ans_no_body.outcome, tape.Presence.Missing)
-		ans_fs, err_fs := html.find(fs_src, fs_path[:], .Html, {stop_early = true}, {dups = .First})
+		defer tape.destroy(&sdoc_nb)
+		_, nbp, _ := tape.answer({&sdoc_nb, nil}, 0, 0)
+		testing.expect_value(t, nbp, tape.Presence.Missing)
+		sdoc_fs, err_fs := html.scan(fs_src, &dem_fs, .Html, {stop_early = true}, {dups = .First})
 		testing.expect_value(t, err_fs, nil)
-		testing.expect_value(t, ans_fs.outcome, tape.Presence.Found)
+		defer tape.destroy(&sdoc_fs)
+		_, fsp, fsok := tape.answer({&sdoc_fs, nil}, 0, 0)
+		testing.expect(t, fsok && fsp == .Found)
 	}
 
 	@(private = "file")
@@ -394,7 +413,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		feed_arg := Bench_Arg{src = feed_src}
 		tbl_arg := Bench_Arg{src = tbl_src}
 
-		// 1. Streaming `validate`, `find`, `walk`, and `check` must stay bounded O(depth) (< 64 KiB peak heap!).
+		// 1. Streaming `validate`, `walk`, and `check` must stay bounded O(depth) (< 64 KiB peak heap!).
 		context.user_ptr = &feed_arg
 		peak_val_feed := measure_peak(t, "validate_feed", proc(a: runtime.Allocator) {
 			arg := (^Bench_Arg)(context.user_ptr)
@@ -402,14 +421,6 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			assert(err == nil)
 		})
 		testing.expectf(t, peak_val_feed < 64 * 1024, "validate(feed) peak=%d bytes, expected < 64 KiB", peak_val_feed)
-
-		peak_find_feed := measure_peak(t, "find_feed", proc(a: runtime.Allocator) {
-			arg := (^Bench_Arg)(context.user_ptr)
-			path := [4]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("main"), tape.Name("article")}
-			ans, err := html.find(arg.src, path[:], .Html, {}, {dups = .Last, scratch = a}, a)
-			assert(err == nil && ans.outcome == .Found)
-		})
-		testing.expectf(t, peak_find_feed < 64 * 1024, "find(feed) peak=%d bytes, expected < 64 KiB", peak_find_feed)
 
 		peak_walk_feed := measure_peak(t, "walk_feed", proc(a: runtime.Allocator) {
 			arg := (^Bench_Arg)(context.user_ptr)
@@ -458,13 +469,13 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			arg := (^Bench_Arg)(context.user_ptr)
 			doc, err := html.build(arg.src, .Html, {scratch = a}, a)
 			assert(err == nil)
-			html.destroy(&doc)
+			tape.destroy(&doc)
 		})
 		peak_whole_feed := measure_peak(t, "build_whole_feed", proc(a: runtime.Allocator) {
 			arg := (^Bench_Arg)(context.user_ptr)
 			doc, err := html.internal_build_doc_whole(arg.src, .Html, {}, {scratch = a}, a)
 			assert(err == nil)
-			html.destroy(&doc)
+			tape.destroy(&doc)
 		})
 		testing.expectf(t, peak_stream_feed * 100 < peak_whole_feed * 65, "feed build peak: stream=%d whole=%d (expected >35%% drop)", peak_stream_feed, peak_whole_feed)
 
@@ -473,13 +484,13 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			arg := (^Bench_Arg)(context.user_ptr)
 			doc, err := html.build(arg.src, .Html, {scratch = a}, a)
 			assert(err == nil)
-			html.destroy(&doc)
+			tape.destroy(&doc)
 		})
 		peak_whole_tbl := measure_peak(t, "build_whole_table", proc(a: runtime.Allocator) {
 			arg := (^Bench_Arg)(context.user_ptr)
 			doc, err := html.internal_build_doc_whole(arg.src, .Html, {}, {scratch = a}, a)
 			assert(err == nil)
-			html.destroy(&doc)
+			tape.destroy(&doc)
 		})
 		testing.expectf(t, peak_stream_tbl * 100 < peak_whole_tbl * 65, "table build peak: stream=%d whole=%d (expected >35%% drop)", peak_stream_tbl, peak_whole_tbl)
 	}
@@ -538,14 +549,14 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		for src, idx in ([2][]u8{src_eof, src_mid}) {
 			doc, err := html.build(src, .Html, {budget = {memory = 45_000}})
 			if err == nil {
-				html.destroy(&doc)
+				tape.destroy(&doc)
 			}
 			ex, is_ex := err.(tape.Exceeded)
 			testing.expectf(t, is_ex && ex.kind == .Memory, "stream build case %d: expected Exceeded{{.Memory}}, got %v", idx, err)
 
 			wdoc, werr := html.internal_build_doc_whole(src, .Html, {}, {budget = {memory = 45_000}})
 			if werr == nil {
-				html.destroy(&wdoc)
+				tape.destroy(&wdoc)
 			}
 			wex, wis_ex := werr.(tape.Exceeded)
 			testing.expectf(t, wis_ex && wex.kind == .Memory, "whole build case %d: expected Exceeded{{.Memory}}, got %v", idx, werr)
@@ -573,20 +584,20 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 
 		for grain in ([2]tape.Grain{.Whole, .Keys}) {
 			grains := [1]tape.Grain{grain}
-			dem, derr := html.demand_of({div_path[:]}, grains[:])
+			dem, derr := tape.demand_of({div_path[:]}, grains[:])
 			testing.expect_value(t, derr, nil)
-			defer html.destroy(&dem)
+			defer tape.destroy(&dem)
 
 			// stop_early = true must halt right at `</div>` before depth-40 tail.
 			doc_ok, err_ok := html.scan(src_depth, &dem, .Html, {stop_early = true}, {dups = .First, budget = {depth = 10}})
 			testing.expectf(t, err_ok == nil, "scan grain=%v stop_early=true err=%v", grain, err_ok)
 			if err_ok == nil {
-				defer html.destroy(&doc_ok)
-				rd := html.Reader{doc = &doc_ok}
-				dn, pres, ok := html.answer(rd, 0, 0)
+				defer tape.destroy(&doc_ok)
+				rd := tape.Reader{doc = &doc_ok}
+				dn, pres, ok := tape.answer(rd, 0, 0)
 				testing.expect(t, ok && pres == .Found)
 				testing.expect_value(t, doc_ok.nodes[dn].kind, tape.Kind.Object)
-				pn, ppres := html.member(rd, dn, "p")
+				pn, ppres := tape.member(rd, dn, "p")
 				testing.expect_value(t, ppres, tape.Presence.Found)
 				if grain == .Whole {
 					testing.expect_value(t, string(src_depth[doc_ok.nodes[pn].lo:][:doc_ok.nodes[pn].n]), "matched")
@@ -596,7 +607,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			// stop_early = false must continue past `</div>` and reject depth-40 tail.
 			doc_bad, err_bad := html.scan(src_depth, &dem, .Html, {stop_early = false}, {dups = .First, budget = {depth = 10}})
 			if err_bad == nil {
-				html.destroy(&doc_bad)
+				tape.destroy(&doc_bad)
 			}
 			ex, is_ex := err_bad.(tape.Exceeded)
 			testing.expectf(t, is_ex && ex.kind == .Depth, "scan grain=%v stop_early=false: expected Depth, got %v", grain, err_bad)
@@ -605,11 +616,11 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			doc_eok, err_eok := html.scan(src_enc, &dem, .Html, {stop_early = true}, {dups = .First})
 			testing.expectf(t, err_eok == nil, "scan enc grain=%v stop_early=true err=%v", grain, err_eok)
 			if err_eok == nil {
-				html.destroy(&doc_eok)
+				tape.destroy(&doc_eok)
 			}
 			doc_ebad, err_ebad := html.scan(src_enc, &dem, .Html, {stop_early = false}, {dups = .First})
 			if err_ebad == nil {
-				html.destroy(&doc_ebad)
+				tape.destroy(&doc_ebad)
 			}
 			testing.expect(t, err_ebad != nil && testkit.code_of(err_ebad) == "encoding")
 		}
@@ -695,10 +706,10 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		{
 			doc, err := html.build(src_inline, .Html)
 			testing.expect_value(t, err, nil)
-			defer html.destroy(&doc)
-			rd := html.Reader{doc = &doc}
-			hn, _ := html.member(rd, html.ROOT, "html")
-			bn, _ := html.member(rd, hn, "body")
+			defer tape.destroy(&doc)
+			rd := tape.Reader{doc = &doc}
+			hn, _ := tape.member(rd, tape.ROOT, "html")
+			bn, _ := tape.member(rd, hn, "body")
 			attr_pos, inline_pos := -1, -1
 			for f, i in doc.facts {
 				if f.node != bn {
@@ -725,10 +736,10 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		{
 			doc, err := html.build(src_two_late, .Html)
 			testing.expect_value(t, err, nil)
-			defer html.destroy(&doc)
-			rd := html.Reader{doc = &doc}
-			hn, _ := html.member(rd, html.ROOT, "html")
-			bn, _ := html.member(rd, hn, "body")
+			defer tape.destroy(&doc)
+			rd := tape.Reader{doc = &doc}
+			hn, _ := tape.member(rd, tape.ROOT, "html")
+			bn, _ := tape.member(rd, hn, "body")
 			ns_pos, last_attr_pos := -1, -1
 			for f, i in doc.facts {
 				if f.node != bn {
@@ -751,22 +762,22 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		)
 		p_head := [2]tape.Step{tape.Name("html"), tape.Name("head")}
 		p_body := [2]tape.Step{tape.Name("html"), tape.Name("body")}
-		dem, derr := html.demand_of({p_head[:], p_body[:]}, facts = true)
+		dem, derr := tape.demand_of({p_head[:], p_body[:]}, facts = true)
 		testing.expect_value(t, derr, nil)
-		defer html.destroy(&dem)
+		defer tape.destroy(&dem)
 
 		rec := html.records_open(late_src, .Concatenated, .Html)
-		defer html.destroy(&rec)
+		defer tape.destroy(&rec)
 		out_recs: [2]tape.Record
 		out_docs: [2]tape.Document
 		rn := html.records_scan(&rec, &dem, out_recs[:], out_docs[:])
 		testing.expect_value(t, rn, 1)
 		testing.expect_value(t, out_recs[0].err, nil)
 		if rn == 1 && out_recs[0].err == nil {
-			defer html.destroy(&out_docs[0])
+			defer tape.destroy(&out_docs[0])
 			sdoc, serr := html.scan(late_src, &dem, .Html)
 			testing.expect_value(t, serr, nil)
-			defer if serr == nil { html.destroy(&sdoc) }
+			defer if serr == nil { tape.destroy(&sdoc) }
 			if serr == nil {
 				testing.expect(t, slice.equal(out_docs[0].nodes, sdoc.nodes))
 				testing.expect(t, slice.equal(out_docs[0].facts, sdoc.facts))
@@ -785,7 +796,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		if dderr == nil {
 			sdoc, serr := html.scan(late_src, &dem, .Html)
 			testing.expect_value(t, serr, nil)
-			defer if serr == nil { html.destroy(&sdoc) }
+			defer if serr == nil { tape.destroy(&sdoc) }
 			if serr == nil {
 				expect_docs_identical(t, "descending_alloc_scanner_late_attrs", &ddoc, &sdoc)
 			}
@@ -801,7 +812,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 
 			bdoc, berr := html.build(late_src, .Html, opts, ta)
 			if berr == nil {
-				html.destroy(&bdoc)
+				tape.destroy(&bdoc)
 			} else {
 				ex, ok := berr.(tape.Exceeded)
 				testing.expectf(t, ok && ex.kind == .Memory, "build late_attrs budget=%d: got %v", lim, berr)
@@ -809,7 +820,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 
 			sdoc, serr := html.scan(late_src, &dem, .Html, {}, opts, ta)
 			if serr == nil {
-				html.destroy(&sdoc)
+				tape.destroy(&sdoc)
 			} else {
 				ex, ok := serr.(tape.Exceeded)
 				testing.expectf(t, ok && ex.kind == .Memory, "scan late_attrs budget=%d: got %v", lim, serr)
@@ -821,13 +832,13 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			n := html.records_scan(&rr, &dem, r_out[:], r_doc[:], {}, ta)
 			if n == 1 {
 				if r_out[0].err == nil {
-					html.destroy(&r_doc[0])
+					tape.destroy(&r_doc[0])
 				} else {
 					ex, ok := r_out[0].err.(tape.Exceeded)
 					testing.expectf(t, ok && ex.kind == .Memory, "records_scan late_attrs budget=%d: got %v", lim, r_out[0].err)
 				}
 			}
-			html.destroy(&rr)
+			tape.destroy(&rr)
 
 			testing.expectf(t, track.current_memory_allocated == 0, "late_attrs budget=%d leaked %d bytes", lim, track.current_memory_allocated)
 			testing.expectf(t, len(track.bad_free_array) == 0, "late_attrs budget=%d had %d bad frees", lim, len(track.bad_free_array))
@@ -945,7 +956,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		for pair in ([2]struct { name: string, src: []u8 }{{"feed", feed_src}, {"table", tbl_src}}) {
 			wdoc, werr := html.internal_build_doc_whole(pair.src, .Html, {}, {budget = {steps = 50}}, context.allocator)
 			if werr == nil {
-				html.destroy(&wdoc)
+				tape.destroy(&wdoc)
 			}
 			wex, wis_ex := werr.(tape.Exceeded)
 			testing.expectf(t, wis_ex && wex.kind == .Steps, "%s: whole expected Exceeded{{.Steps}}, got %v", pair.name, werr)
@@ -966,7 +977,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			doc, err := html.build(p.src, .Html, {budget = {steps = p.steps}, scratch = a}, a)
 			p.err = err
 			if err == nil {
-				html.destroy(&doc)
+				tape.destroy(&doc)
 			}
 		})
 		testing.expect_value(t, arg.err, nil)
@@ -975,7 +986,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			doc, err := html.internal_build_doc_whole(p.src, .Html, {}, {budget = {steps = p.steps}, scratch = a}, a)
 			p.err = err
 			if err == nil {
-				html.destroy(&doc)
+				tape.destroy(&doc)
 			}
 		})
 		testing.expect_value(t, arg.err, nil)
@@ -989,7 +1000,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			doc, err := html.build(p.src, .Html, {budget = {steps = p.steps}, scratch = a}, a)
 			p.err = err
 			if err == nil {
-				html.destroy(&doc)
+				tape.destroy(&doc)
 			}
 		})
 		stream_tight_err := arg.err
@@ -998,7 +1009,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			doc, err := html.internal_build_doc_whole(p.src, .Html, {}, {budget = {steps = p.steps}, scratch = a}, a)
 			p.err = err
 			if err == nil {
-				html.destroy(&doc)
+				tape.destroy(&doc)
 			}
 		})
 		testing.expect_value(t, stream_tight_err, arg.err)
@@ -1012,7 +1023,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 					opts := html.Options{budget = {steps = lim, memory = mem_lim}}
 					check_stream_parity(t, fmt.tprintf("%s/%d/m=%d", label, lim, mem_lim), src, .Html, {}, opts)
 					wdoc, werr := html.internal_build_doc_whole(src, .Html, {}, opts, context.allocator)
-					if werr == nil { html.destroy(&wdoc) }
+					if werr == nil { tape.destroy(&wdoc) }
 					verr := html.validate(src, .Html, opts, context.allocator)
 					if werr != nil {
 						testing.expectf(t, verr == werr, "validate %s/%d/m=%d: got=%v want=%v", label, lim, mem_lim, verr, werr)

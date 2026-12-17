@@ -1,4 +1,4 @@
-// Re-exports of shared zero-dependency test utilities from `stury:test/util`.
+// Re-exports of shared zero-dependency test utilities from `stury:testkit/util`.
 package testkit
 
 import "stury:testkit/util"

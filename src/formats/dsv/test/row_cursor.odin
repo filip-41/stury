@@ -227,7 +227,7 @@ plan_chunks_preserves_multiline_quoted_csv :: proc(t: ^testing.T) {
 }
 
 @(test)
-records_scan_and_find_fast_parity :: proc(t: ^testing.T) {
+records_scan_fast_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Covers whole-root, multi-name, duplicate paths, partial/all-missing names, infer, quoted/escaped cells,
@@ -272,9 +272,9 @@ records_scan_and_find_fast_parity :: proc(t: ^testing.T) {
 	for tc in inputs {
 		src := transmute([]u8)tc.text
 		for paths in demands_spec {
-			dem, derr := dsv.demand_of(paths, allocator = context.allocator)
+			dem, derr := tape.demand_of(paths, allocator = context.allocator)
 			testing.expect_value(t, derr, nil)
-			defer dsv.destroy(&dem)
+			defer tape.destroy(&dem)
 
 			// Compare default `records_scan` (takes fast path) against `stop_early = true` / oracle row-by-row checks.
 			// Use `budget.steps = max(u64) - 1` on oracle to force `build.records_scan` slow path for exact 1:1 comparison!
@@ -329,41 +329,14 @@ records_scan_and_find_fast_parity :: proc(t: ^testing.T) {
 			testing.expect_value(t, r_fast.err, r_slow.err)
 			testing.expect_value(t, r_fast.index, r_slow.index)
 		}
-
-		// Also verify `records_find` fast path against slow path oracle.
-		for fp in ([][]tape.Step{p_id[:], p_qty[:], p_name[:], p_miss[:], p_a[:]}) {
-			r_fast := dsv.records_open(src, .Lines, tc.spec, tc.opts)
-			defer tape.destroy_records(&r_fast)
-			oracle_opts := tc.opts
-			oracle_opts.budget.steps = 1 << 30
-			r_slow := dsv.records_open(src, .Lines, tc.spec, oracle_opts)
-			defer tape.destroy_records(&r_slow)
-
-			out_f, out_s: [8]tape.Record
-			ans_f, ans_s: [8]tape.Span_Answer
-			for {
-				nf := dsv.records_find(&r_fast, fp, out_f[:], ans_f[:])
-				ns := dsv.records_find(&r_slow, fp, out_s[:], ans_s[:])
-				testing.expect_value(t, nf, ns)
-				for i in 0 ..< min(nf, ns) {
-					testing.expect_value(t, out_f[i], out_s[i])
-					testing.expect_value(t, ans_f[i], ans_s[i])
-				}
-				if nf < len(out_f) || ns < len(out_s) {
-					break
-				}
-			}
-			testing.expect_value(t, r_fast.err, r_slow.err)
-			testing.expect_value(t, r_fast.index, r_slow.index)
-		}
 	}
 
 	// Verify `facts = true` whole-root demand falls back cleanly and preserves quoted-cell style facts.
 	{
 		fsrc := transmute([]u8)(string("a,b\n\"x\",y\n"))
-		fdem, fderr := dsv.demand_of([][]tape.Step{p_whole[:]}, facts = true, allocator = context.allocator)
+		fdem, fderr := tape.demand_of([][]tape.Step{p_whole[:]}, facts = true, allocator = context.allocator)
 		testing.expect_value(t, fderr, nil)
-		defer dsv.destroy(&fdem)
+		defer tape.destroy(&fdem)
 		rf := dsv.records_open(fsrc, .Lines, .Csv)
 		defer tape.destroy_records(&rf)
 		frecs: [2]tape.Record
@@ -374,7 +347,7 @@ records_scan_and_find_fast_parity :: proc(t: ^testing.T) {
 		testing.expect(t, fdocs[0].partial != nil && fdocs[0].partial.facts)
 	}
 
-	// Wide (> 128 cols) header test exercising heap `cells` path in `records_scan_fast` / `records_find_fast`.
+	// Wide (> 128 cols) header test exercising heap `cells` path in `records_scan_fast`.
 	wb := strings.builder_make(context.allocator)
 	defer strings.builder_destroy(&wb)
 	W :: 140
@@ -394,9 +367,9 @@ records_scan_and_find_fast_parity :: proc(t: ^testing.T) {
 	wsrc := transmute([]u8)strings.to_string(wb)
 	p_c135 := [1]tape.Step{tape.Name("c135")}
 	p_c0 := [1]tape.Step{tape.Name("c0")}
-	wdem, wderr := dsv.demand_of([][]tape.Step{p_c135[:], p_c0[:]}, allocator = context.allocator)
+	wdem, wderr := tape.demand_of([][]tape.Step{p_c135[:], p_c0[:]}, allocator = context.allocator)
 	testing.expect_value(t, wderr, nil)
-	defer dsv.destroy(&wdem)
+	defer tape.destroy(&wdem)
 
 	wr := dsv.records_open(wsrc, .Lines, .Csv)
 	defer tape.destroy_records(&wr)

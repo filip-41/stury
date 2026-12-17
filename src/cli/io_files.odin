@@ -554,21 +554,6 @@ write_atomic_artifact :: proc(path: string, data: []u8, tmp_prefix, label: strin
 	return true
 }
 
-@(private = "file")
-write_plan_pin_file :: proc(path: string, data: []u8, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
-	if path == "/dev/stdout" || path == "/dev/stderr" {
-		target := os.stdout if path == "/dev/stdout" else os.stderr
-		if werr := write_all_os_file(target, data); werr != nil {
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: Could not write plan file %s: %s\n", path, format_os_error(werr))
-			}
-			return false
-		}
-		return true
-	}
-	return write_atomic_artifact(path, data, ".stury-plan-", "plan file", stderr_w, alloc)
-}
-
 @(private)
 write_baseline_file :: proc(path: string, data: []u8, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
 	return write_atomic_artifact(path, data, ".stury-baseline-", "baseline file", stderr_w, alloc)
@@ -608,73 +593,6 @@ atomic_output_abort :: proc(af: ^Atomic_Output_File) {
 		delete(af.tmp_path, af.alloc)
 		af.tmp_path = ""
 	}
-}
-
-@(private)
-Plan_Pin_State :: struct {
-	has_expected: bool,
-	expected:     engine.Plan_Pin,
-	out_path:     string,
-	written:      bool,
-	alloc:        runtime.Allocator,
-}
-
-@(private)
-plan_pin_init :: proc(ps: ^Plan_Pin_State, o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
-	ps^ = {out_path = o.plan_out, alloc = alloc}
-	if o.plan_file == "" {
-		return true
-	}
-	raw, rok := read_path_or_stdin(o.plan_file, false, stderr_w, alloc)
-	if !rok { return false }
-	defer delete(raw, alloc)
-	pin, pok := engine.parse_plan_pin_json(string(raw), alloc)
-	if !pok {
-		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: invalid plan file %s\n", o.plan_file)
-		}
-		return false
-	}
-	ps.expected, ps.has_expected = pin, true
-	return true
-}
-
-@(private)
-plan_pin_destroy :: proc(ps: ^Plan_Pin_State) {
-	if ps == nil { return }
-	if ps.has_expected { engine.destroy_plan_pin(&ps.expected, ps.alloc) }
-	ps^ = {}
-}
-
-@(private)
-plan_pin_apply :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stderr_w: io.Writer, alloc: runtime.Allocator, defer_write := false) -> int {
-	if ps == nil || dec == nil { return EXIT_OK }
-	if ps.has_expected {
-		diff_sb := strings.builder_make(alloc)
-		defer strings.builder_destroy(&diff_sb)
-		if !engine.compare_plan_pin(ps.expected, engine.plan_pin_of(dec), &diff_sb, ignore_parallel = true) {
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: plan mismatch: %s\n", strings.to_string(diff_sb))
-			}
-			return EXIT_FALSY
-		}
-	}
-	if !defer_write && ps.out_path != "" && !ps.written {
-		return plan_pin_write(ps, dec, nil, stderr_w, alloc)
-	}
-	return EXIT_OK
-}
-
-@(private)
-plan_pin_write :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stats: ^engine.Exec_Stats, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
-	if ps == nil || dec == nil || ps.out_path == "" || ps.written { return EXIT_OK }
-	pin_json := engine.explain_pin_json(dec, alloc, stats)
-	defer delete(pin_json, alloc)
-	if !write_plan_pin_file(ps.out_path, transmute([]u8)pin_json, stderr_w, alloc) {
-		return EXIT_USAGE
-	}
-	ps.written = true
-	return EXIT_OK
 }
 
 @(private = "file")

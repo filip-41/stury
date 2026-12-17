@@ -28,10 +28,9 @@ Simple_Slot :: enum u8 {
 
 @(private)
 xc_compile_global_simple :: proc(c: ^Xsd_Compiler, idx, depth: int, slot: Simple_Slot = .Plain) -> rules.Node_Index {
-	eff := Simple_Slot.Plain if (slot == .Elem && c.attr_mode != .Xml_Facts) else slot
 	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return rules.NONE }
 	cache: []rules.Node_Index
-	switch eff {
+	switch slot {
 	case .Plain: cache = c.st_nodes
 	case .Elem:  cache = c.elem_st_nodes
 	case .Attr:  cache = c.attr_st_nodes
@@ -47,7 +46,7 @@ xc_compile_global_simple :: proc(c: ^Xsd_Compiler, idx, depth: int, slot: Simple
 	st := c.schema.simple_types[idx]
 	sr := xc_build_simple_type(c, st, depth + 1)
 	if db_failed(&c.b) { return rules.NONE }
-	switch eff {
+	switch slot {
 	case .Plain:
 	case .Elem:
 		if oidx := db_closed_empty_attrs(&c.b); oidx >= 0 { sr.node.attributes = oidx + 1 }
@@ -58,7 +57,7 @@ xc_compile_global_simple :: proc(c: ^Xsd_Compiler, idx, depth: int, slot: Simple
 	nid := db_add_node(&c.b, sr.node)
 	if db_failed(&c.b) { return rules.NONE }
 	cache[idx] = nid
-	if eff != .Attr { db_name_node(&c.b, nid, st.name) }
+	if slot != .Attr { db_name_node(&c.b, nid, st.name) }
 	return nid
 }
 

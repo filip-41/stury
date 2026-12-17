@@ -830,11 +830,12 @@ group_doc_subtree_remaps_markup_and_html_ext :: proc(t: ^testing.T) {
 fast_out_stack_oom_sticky_err_grow_and_inline_buf :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. `fast_start_stack` defaults `oom_scratch` to `stack_buf` so OOM never returns a nil write pointer.
+	// 1. `fast_start` with `stack_buf` defaults `oom_scratch` to `stack_buf` so OOM never returns a nil write pointer.
 	{
 		stack_buf: [write.ROOM_MAX]u8
 		f: write.Fast_Out
-		testing.expect_value(t, write.fast_start_stack(&f, &stack_buf[0], len(stack_buf), {}, mem.nil_allocator()), nil)
+		_, serr := write.fast_start(&f, nil, mem.nil_allocator(), {}, stack_buf = stack_buf[:])
+		testing.expect_value(t, serr, nil)
 		defer write.fast_drop(&f)
 		testing.expect(t, f.oom_scratch == &stack_buf[0])
 
@@ -845,6 +846,7 @@ fast_out_stack_oom_sticky_err_grow_and_inline_buf :: proc(t: ^testing.T) {
 		testing.expect(t, nb == &stack_buf[0] && np == &stack_buf[0] && nl == &stack_buf[0])
 		_, ferr := write.fast_finish(&f)
 		testing.expect_value(t, ferr, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+		testing.expect(t, f.oom_scratch == nil)
 	}
 
 	// 2. Sticky error preservation in `fast_spill_to_heap`: a failed spill followed by a smaller spill must NOT wipe `f.out.err`.
@@ -853,7 +855,8 @@ fast_out_stack_oom_sticky_err_grow_and_inline_buf :: proc(t: ^testing.T) {
 		fa := testkit.failing_allocator(&fail)
 		stack_buf: [128]u8
 		f: write.Fast_Out
-		testing.expect_value(t, write.fast_start_stack(&f, &stack_buf[0], len(stack_buf), {}, fa), nil)
+		_, serr := write.fast_start(&f, nil, fa, {}, stack_buf = stack_buf[:])
+		testing.expect_value(t, serr, nil)
 		defer write.fast_drop(&f)
 		f.out.cursor = 64
 		// First spill fails on alloc #0 -> sets sticky `.Out_Of_Memory`, keeps `on_stack = true`, resets cursor = 0.
@@ -865,6 +868,17 @@ fast_out_stack_oom_sticky_err_grow_and_inline_buf :: proc(t: ^testing.T) {
 		testing.expect(t, f.on_stack)
 		_, ferr := write.fast_finish(&f)
 		testing.expect_value(t, ferr, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+	}
+
+	// 2b. `fast_finish` with an explicit error drops heap/stack storage and clears `oom_scratch`.
+	{
+		oom: [64]u8
+		f: write.Fast_Out
+		_, serr := write.fast_start(&f, &oom[0], context.allocator, {}, 0)
+		testing.expect_value(t, serr, nil)
+		txt, ferr := write.fast_finish(&f, write.Error(tape.Bad_Option{"test"}))
+		testing.expect(t, txt == nil && f.oom_scratch == nil && f.out.buf == nil)
+		testing.expect_value(t, ferr, write.Error(tape.Bad_Option{"test"}))
 	}
 
 	// 3. `fast_grow` with `need > ROOM_MAX` (both buffer and sink mode) and `need < slop`.

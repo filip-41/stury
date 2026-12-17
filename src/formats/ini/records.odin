@@ -53,14 +53,14 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 }
 
 @(require_results)
-records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> int {
+records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
 	if r.spec > max(Spec) {
 		return 0
 	}
-	walk_fn :: #force_inline proc(r: ^Records, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
-		return record_walk(r, h, regs, a, ctx, build.finder_key_skip_hook)
+	walk_fn :: #force_inline proc(r: ^Records, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+		return record_walk(r, h, regs, a, ctx, hook.no_hook)
 	}
-	return build.records_find_tree(r, path, out, answers, &FORMATS[r.spec], &RULES, read, allocator, tape.number_respell, record_frame, walk_fn)
+	return build.records_next_tree(r, out, &FORMATS[r.spec], &RULES, allocator, record_frame, walk_fn)
 }
 
 @(require_results)

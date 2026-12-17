@@ -2,19 +2,17 @@ package sql
 
 import "base:runtime"
 import "core:strings"
-import "stury:lib/core/tape"
 import "stury:lib/query"
 
 // `query.Embed_Provider` adapter for `~sql(...)`.
 
 embed_provider :: proc "contextless" () -> query.Embed_Provider {
 	return {
-		compile       = sql_embed_compile,
-		destroy       = sql_embed_destroy,
-		compose_plan  = sql_embed_compose_plan,
-		static_paths  = sql_embed_static_paths,
-		output_prefix = sql_embed_output_prefix,
-		run           = sql_embed_run,
+		compile      = sql_embed_compile,
+		destroy      = sql_embed_destroy,
+		compose_plan = sql_embed_compose_plan,
+		static_paths = sql_embed_static_paths,
+		run          = sql_embed_run,
 	}
 }
 
@@ -33,24 +31,10 @@ sql_embed_compile :: proc(req: query.Embed_Compile_Request) -> (res: query.Embed
 		return {}, cerr
 	}
 
-	ref_vars: []string
-	if len(prog.referenced_vars) > 0 {
-		rv, rerr := make([]string, len(prog.referenced_vars), req.allocator)
-		if rerr != nil {
-			destroy_program(prog)
-			return {}, {kind = .Memory, message = "out of memory"}
-		}
-		for v, i in prog.referenced_vars {
-			cl, clerr := strings.clone(v, req.allocator)
-			if clerr != nil {
-				for j in 0 ..< i { delete(rv[j], req.allocator) }
-				delete(rv, req.allocator)
-				destroy_program(prog)
-				return {}, {kind = .Memory, message = "out of memory"}
-			}
-			rv[i] = cl
-		}
-		ref_vars = rv
+	ref_vars, rerr := query.clone_strings(prog.referenced_vars, req.allocator)
+	if rerr != nil {
+		destroy_program(prog)
+		return {}, {kind = .Memory, message = "out of memory"}
 	}
 	return {
 		handle          = prog,
@@ -76,13 +60,7 @@ sql_embed_static_paths :: proc(handle: rawptr, allocator: runtime.Allocator) -> 
 }
 
 @(private = "file")
-sql_embed_output_prefix :: proc(_: rawptr, _: runtime.Allocator) -> ([]tape.Step, bool, runtime.Allocator_Error) {
-	// SQL projects new row objects rather than addressing unmodified sub-nodes of the input.
-	return nil, false, nil
-}
-
-@(private = "file")
-sql_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Embed_Emit_Proc, emit_data: rawptr) -> query.Run_End {
+sql_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_data: rawptr) -> query.Run_End {
 	prog := (^Program)(req.handle)
 	if prog == nil || req.h == nil {
 		return .Failed

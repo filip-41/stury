@@ -27,39 +27,12 @@ walk_text :: proc "contextless" (
 	ctx: ^runtime.Context,
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 ) -> (root_close: u64, err: tape.Error, tolerated: bool) {
-	return walk_text_impl(src, opts, h, regs, allocator, ctx, on, false)
-}
-
-@(private)
-walk_build_text :: proc "contextless" (
-	src: []u8,
-	opts: Options,
-	h: ^build.Builder,
-	regs: ^hook.Regs,
-	allocator: runtime.Allocator,
-	ctx: ^runtime.Context,
-	$on: proc "contextless" (h: ^build.Builder, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-) -> (root_close: u64, err: tape.Error, tolerated: bool) {
-	return walk_text_impl(src, opts, h, regs, allocator, ctx, on, true)
-}
-
-@(private = "file")
-walk_text_impl :: proc "contextless" (
-	src: []u8,
-	opts: Options,
-	h: ^$H,
-	regs: ^hook.Regs,
-	allocator: runtime.Allocator,
-	ctx: ^runtime.Context,
-	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-	$MARK_MAYBE_DUPS: bool,
-) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	hook.check(H)
 	context = ctx^
 	context.allocator = allocator
 	local: hook.Memory_Budget
 	tree_alloc := hook.scratch(opts, allocator, &local)
-	r := walk_tree(src, opts, h, regs, tree_alloc, on, MARK_MAYBE_DUPS)
+	r := walk_tree(src, opts, h, regs, tree_alloc, on)
 	if u8(r) == 0 {
 		return u64(len(src)), nil, false
 	}
@@ -76,7 +49,6 @@ walk_tree :: proc(
 	regs: ^hook.Regs,
 	tree_alloc: runtime.Allocator,
 	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-	$MARK_MAYBE_DUPS: bool,
 ) -> hook.Walk_Result {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	when H == build.Builder {
@@ -96,10 +68,8 @@ walk_tree :: proc(
 				if len(h.doc.nodes) > 0 {
 					h.doc.present += {.Style}
 				}
-				when MARK_MAYBE_DUPS {
-					if mdups {
-						h.doc.flags += {.Dropped}
-					}
+				if mdups {
+					h.doc.flags += {.Dropped}
 				}
 				return 0
 			}
@@ -141,10 +111,8 @@ walk_tree :: proc(
 		if len(h.doc.nodes) > 0 {
 			h.doc.present += {.Style}
 		}
-		when MARK_MAYBE_DUPS {
-			if t.maybe_dups {
-				h.doc.flags += {.Dropped}
-			}
+		if t.maybe_dups {
+			h.doc.flags += {.Dropped}
 		}
 	}
 	if u8(r) == hook.WALK_STOPPED && w.failed {

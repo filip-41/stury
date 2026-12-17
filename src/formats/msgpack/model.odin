@@ -154,7 +154,7 @@ dump_raw :: proc(
 	}
 	stack_buf: [DUMP_STACK_BYTES]u8 = ---
 	fm: ops_write.Fast_Out
-	if oerr := ops_write.fast_start_stack(&fm, &stack_buf[0], DUMP_STACK_BYTES, dst, allocator); oerr != nil {
+	if _, oerr := ops_write.fast_start(&fm, nil, allocator, dst, stack_buf = stack_buf[:]); oerr != nil {
 		return nil, oerr
 	}
 

@@ -24,6 +24,7 @@ Group_Options :: struct {
 }
 
 // Rebuilt slices returned by `group_members`, allocated from `doc_alloc`.
+@(private)
 Group_Result :: struct {
 	nodes:      []tape.Node,
 	facts:      []tape.Fact,

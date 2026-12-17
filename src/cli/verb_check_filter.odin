@@ -81,34 +81,6 @@ compile_and_check_filter :: proc(
 }
 
 @(private = "file")
-emit_filter_problem :: proc(osink: ^Out_Stream, file_path: string, res: ^stury.Filter_Check_Result, flush: bool, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
-	items, ierr := make([]Problem_Item, len(res.errors), alloc)
-	if ierr != nil {
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return EXIT_RUNTIME
-	}
-	defer {
-		for it in items { delete(it.message, alloc) }
-		delete(items, alloc)
-	}
-	build_ok := true
-	for fe, idx in res.errors {
-		msg, merr := engine.check_filter_error_message(fe, alloc)
-		if merr != nil { build_ok = false; break }
-		_, pcode, _ := ci_filter_rule(fe.kind)
-		items[idx] = {pointer = fe.path, code = pcode, message = msg, suggestion = fe.suggestion}
-	}
-	if !build_ok || !emit_problem_items(osink, file_path, items, res.truncated, true, alloc) || (flush && !out_stream_flush(osink)) {
-		if osink.failed {
-			return report_stdout_error(stderr_w, osink.io_err) if flush else EXIT_USAGE
-		}
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return EXIT_RUNTIME
-	}
-	return EXIT_FALSY
-}
-
-@(private = "file")
 emit_filter_errors_text :: proc(res: ^stury.Filter_Check_Result, file_path: string, max_errors: int, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
 	for e in res.errors {
 		msg, merr := engine.check_filter_error_message(e, alloc)
@@ -203,16 +175,10 @@ run_check_filter :: proc(
 		return EXIT_OK
 	}
 
-	if o.report == .Problem {
-		osink: Out_Stream
-		out_stream_init_stdout(&osink, stdout_w, o, rctx)
-		return emit_filter_problem(&osink, "", &res, true, stderr_w, alloc)
-	}
-
 	return emit_filter_errors_text(&res, "", o.max_errors, stderr_w, alloc)
 }
 
-// Static filter check for one file matched by a `[[filters]]` rule in `stury.toml`.
+// Static filter check for one file matched by a filter-check `[[rules]]` entry in `stury.toml`.
 // Reports findings into the shared `ci_rep` (for CI reports / baselines) or directly to stderr/stdout.
 @(private)
 check_config_filter_file :: proc(
@@ -220,22 +186,20 @@ check_config_filter_file :: proc(
 	cfg: ^Project_Config,
 	hit: Walk_Filter_Hit,
 	sc_cache: ^Schema_Cache,
-	osink: ^Out_Stream,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	ci_rep: ^CI_Report = nil,
-	bl_filter: ^Baseline_Filter = nil,
 ) -> (code: int, open_err: bool) {
 	if hit.filter_idx < 0 || hit.filter_idx >= len(cfg.filters) {
 		return EXIT_OK, false
 	}
 	fl := &cfg.filters[hit.filter_idx]
-	// Build effective options for schema compilation and filter compilation (CLI flags override [[filters]]).
+	// Build effective options for schema compilation and filter compilation (CLI flags override rule).
 	fo := o^
 	schema_path := o.schema_file if .Schema in o.cli_set else fl.schema_path
 	schema_disp := o.schema_file if .Schema in o.cli_set else fl.schema_raw
 	if o.explain_config && stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, "%s: filter lang=%s, schema=%s (filter #%d)\n", hit.path, FILTER_LANG_CHOICES[int(fl.lang)], schema_disp, hit.filter_idx + 1)
+		fmt.wprintf(stderr_w, "%s: filter lang=%s, schema=%s (rule #%d)\n", hit.path, FILTER_LANG_CHOICES[int(fl.lang)], schema_disp, fl.rule_index)
 	}
 	fo.schema_file = schema_path
 	apply_compiled_schema_opts(&fo, &fl.schema_opts, o.cli_set)
@@ -244,10 +208,10 @@ check_config_filter_file :: proc(
 	fo.from_file = true
 	fo.filter = hit.path
 	fo.check_filter = hit.path
-	if fl.has_from && .From not_in o.cli_set {
+	if fl.has_format && .From not_in o.cli_set {
 		fo.has_from = true
-		fo.from_spec = fl.from_spec
-		fo.from_framing = fl.from_framing
+		fo.from_spec = fl.format_spec
+		fo.from_framing = fl.format_framing
 	}
 	if fl.has_infer && .Infer not_in o.cli_set { fo.infer, fo.dsv_in.infer = fl.infer, fl.infer }
 	if fl.has_no_header && .No_Header not_in o.cli_set {
@@ -295,29 +259,6 @@ check_config_filter_file :: proc(
 	}
 
 	if res.valid { return EXIT_OK, false }
-
-	if bl_filter != nil {
-		local_ci: CI_Report
-		ci_report_init(&local_ci, alloc, "stury check", bl_filter.base_dir)
-		defer ci_report_destroy(&local_ci)
-		if !ci_record_filter_errors(&local_ci, hit.path, res.errors, alloc) {
-			if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-			return EXIT_RUNTIME, false
-		}
-		any_active := false
-		for f in local_ci.findings {
-			if baseline_filter_take(bl_filter, f.fingerprint) { continue }
-			any_active = true
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: filter error (%s): %s\n", hit.path, f.message)
-			}
-		}
-		return EXIT_FALSY if any_active else EXIT_OK, false
-	}
-
-	if o.report == .Problem {
-		return emit_filter_problem(osink, hit.path, &res, false, stderr_w, alloc), false
-	}
 
 	return emit_filter_errors_text(&res, hit.path, o.max_errors, stderr_w, alloc), false
 }

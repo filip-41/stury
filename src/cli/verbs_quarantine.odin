@@ -166,15 +166,8 @@ quarantine_write_line :: proc(qw: ^Quarantine_Writer, line: []u8) -> bool {
 	return true
 }
 
-// Reports whether in-band structured error envelopes (`--stream-errors` without jq `--stream`)
-// should be interleaved on stdout for record-level parse/budget errors.
-@(private)
-inband_stream_errors :: #force_inline proc "contextless" (o: ^Options) -> bool {
-	return o != nil && o.stream_errors && !o.stream
-}
-
 // Formats a structured bad-record envelope (`{"record":N,"at":...,"text":...,"problem":...}\n`)
-// into an owned `[]u8` slice, shared by `--quarantine` (sidecar file) and `--stream-errors` (stdout).
+// into an owned `[]u8` slice for `--quarantine`.
 @(private, optimization_mode = "favor_size")
 quarantine_format_bad_line :: proc(
 	rec_no: i64,
@@ -249,35 +242,6 @@ quarantine_write_bad :: proc(
 	}
 	defer delete(line, alloc)
 	return quarantine_write_line(qw, line)
-}
-
-// Writes the structured bad-record envelope interleaved onto stdout (`osink`) for `--stream-errors`.
-@(private, optimization_mode = "favor_size")
-stream_error_write_bad :: proc(
-	osink: ^Out_Stream,
-	rec_no: i64,
-	display: string,
-	err: tape.Error,
-	text: []u8,
-	sp: engine.Spec,
-	alloc: runtime.Allocator,
-	redact := false,
-	seq := false,
-	place_src: []u8 = nil,
-	place_off: u64 = 0,
-	line_offset: i64 = 0,
-	col_offset: i64 = 0,
-	lidx: ^tape.Line_Index = nil,
-) -> bool {
-	if osink == nil { return false }
-	line, ok := quarantine_format_bad_line(rec_no, display, err, text, sp, alloc, redact = redact, place_src = place_src, place_off = place_off, line_offset = line_offset, col_offset = col_offset, lidx = lidx)
-	if !ok { return false }
-	defer delete(line, alloc)
-	if seq {
-		rs := [1]u8{0x1e}
-		if !out_stream_write(osink, rs[:]) { return false }
-	}
-	return out_stream_bytes(osink, line)
 }
 
 @(private = "file", optimization_mode = "favor_size")

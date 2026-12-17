@@ -438,7 +438,7 @@ sql_depth_edge_regressions :: proc(t: ^testing.T) {
 
 		col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_collected(&col)
-		testing.expect_value(t, sql.eval(prog, &h, root, collect_cb, &col), query.Run_End.Done)
+		testing.expect_value(t, eval_sql(prog, &h, root, collect_cb, &col), query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 1)
 		if len(col.rows) == 1 {
 			testing.expect_value(t, col.rows[0], `{"column_name":"a","column_type":"integer","null_count":0,"non_null_count":1}`)

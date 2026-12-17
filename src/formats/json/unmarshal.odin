@@ -19,7 +19,7 @@ TAG :: "json"
 
 // The plan of `T` for JSON reads, as `typed.plan_make` makes it, which `unmarshal` takes in `Unmarshal_Options.plan`.
 @(require_results)
-plan_make :: proc($T: typeid, opts := typed.Plan_Options{}, allocator := context.allocator) -> (Plan, Error) {
+plan_make :: proc($T: typeid, opts := typed.Plan_Options{}, allocator := context.allocator) -> (Plan, tape.Error) {
 	o := opts
 	if o.keys == nil {
 		o.keys = typed.quoted_key
@@ -30,12 +30,12 @@ plan_make :: proc($T: typeid, opts := typed.Plan_Options{}, allocator := context
 // Reads `src`, a text of `spec`, into `target`, as `typed.read` reads. Needs `READ_STACK` bytes of stack and faults on a
 // thread with less.
 @(require_results)
-unmarshal :: #force_inline proc(src: []u8, target: ^$T, spec := Spec.Json, read := Unmarshal_Options{}, opts := Options{}, allocator := context.allocator) -> Error {
+unmarshal :: #force_inline proc(src: []u8, target: ^$T, spec := Spec.Json, read := Unmarshal_Options{}, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	return unmarshal_type(src, target, T, spec, read, opts, allocator)
 }
 
 @(private)
-unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> Error {
+unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	hook.probe_stack(READ_STACK)
 	switch spec {
 	case .Json:
@@ -45,12 +45,12 @@ unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec:
 	case .Json5:
 		return unmarshal_spec(src, target, T, .Json5, read, opts, allocator)
 	}
-	return Bad_Option{"spec"}
+	return tape.Bad_Option{"spec"}
 }
 
 // A text in pieces is refused by the read, so only a step or node budget needs the lax walk.
 @(private)
-unmarshal_spec :: #force_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> Error {
+unmarshal_spec :: #force_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	lax := opts.budget.steps != 0 || opts.budget.nodes != 0
 	if !lax && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.format == nil && len(src) >= tape.PARALLEL_FROM {
 		if opts.dups == .Refuse {
@@ -70,7 +70,7 @@ unmarshal_spec :: #force_inline proc(src: []u8, target: rawptr, T: typeid, $S: S
 }
 
 @(private)
-unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, $LAX, $REFUSE: bool, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> Error {
+unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, $LAX, $REFUSE: bool, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	when REFUSE {
 		refusing :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^typed.Refusing_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 			on :: #force_inline proc "contextless" (h: ^typed.Refusing_Reader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {

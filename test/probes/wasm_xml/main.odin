@@ -41,16 +41,6 @@ run_all :: proc() -> i32 {
 	if rc := check_build(); rc != 0 { return rc }
 	wu.reset()
 
-	src_find := wu.bytes(`<root><item><name>a</name><v>10</v></item><item><name>b</name><v>20</v></item></root>`)
-	path := [?]tape.Step{tape.Name("root"), tape.Name("item"), tape.Name("v")}
-	if rc := wu.check_find(xml.find, {
-		{src = src_find, path = path[:], want_str = "10"},
-		{src = src_find, path = path[:], read = {stop_early = true}, opts = {dups = .First}, want_str = "10"},
-		{src = src_find, path = path[:], opts = {dups = .Last}, want_str = "20"},
-		{src = src_find, path = {tape.Name("root"), tape.Name("absent")}, want = .Missing},
-	}); rc != 0 { return rc }
-	wu.reset()
-
 	if rc := wu.check_scan(xml.scan, wu.bytes(`<root><skip><deep>x</deep></skip><item><v>10</v></item><item><v>30</v></item></root>`), .Xml, {tape.Name("root"), tape.Name("item"), tape.Name("v")}, 40, hit = 1, want_text = "30"); rc != 0 { return rc }
 	wu.reset()
 
@@ -80,7 +70,7 @@ check_build :: proc() -> i32 {
 
 	pa, pap := wu.path_node(&doc, tape.Name("r"), tape.Name("{urn:x}a"))
 	if pap != .Found { return 22 }
-	uri, up := xml.namespace(&doc, pa)
+	uri, up := tape.namespace(&doc, pa)
 	if up != .Found || uri != "urn:x" { return 23 }
 	if !wu.node_text_eq(&doc, pa, "stury") { return 24 }
 	if !wu.has_attr(&doc, pa, "k", "1 & 2") { return 25 }

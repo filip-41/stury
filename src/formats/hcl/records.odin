@@ -47,11 +47,11 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 }
 
 @(require_results)
-records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> (n: int) {
+records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
 	if r.spec > max(Spec) {
 		return 0
 	}
-	return records_find_as(r, path, out, answers, true, read, allocator) if r.opts.budget.steps != 0 else records_find_as(r, path, out, answers, false, read, allocator)
+	return records_next_as(r, out, true, allocator) if r.opts.budget.steps != 0 else records_next_as(r, out, false, allocator)
 }
 
 @(require_results)
@@ -65,23 +65,23 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 @(private = "file")
 records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $LAX: bool, caller: runtime.Allocator) -> int {
 	walk :: #force_inline proc(r: ^Records, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
-		return record_walk(r, .Hcl, LAX, h, regs, a, ctx, hook.no_hook)
+		return record_walk(r, LAX, h, regs, a, ctx, hook.no_hook)
 	}
 	return build.records_validate_tree(r, out, &FORMATS[.Hcl], &RULES, caller, record_frame, walk)
 }
 
 @(private = "file")
-records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
-	walk :: #force_inline proc(r: ^Records, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
-		return record_walk(r, .Hcl, LAX, h, regs, a, ctx, build.finder_key_skip_hook)
+records_next_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $LAX: bool, caller: runtime.Allocator) -> int {
+	walk :: #force_inline proc(r: ^Records, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+		return record_walk(r, LAX, h, regs, a, ctx, hook.no_hook)
 	}
-	return build.records_find_tree(r, path, out, answers, &FORMATS[.Hcl], &RULES, read, caller, nil, record_frame, walk)
+	return build.records_next_tree(r, out, &FORMATS[.Hcl], &RULES, caller, record_frame, walk)
 }
 
 @(private = "file")
 records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
 	walk :: #force_inline proc(r: ^Records, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
-		return record_walk(r, .Hcl, LAX, h, regs, a, ctx, build.scanner_key_skip_hook)
+		return record_walk(r, LAX, h, regs, a, ctx, build.scanner_key_skip_hook)
 	}
 	return build.records_scan_tree(r, demand, out, docs, &FORMATS[.Hcl], &RULES, read, caller, true, node_bound, record_frame, walk, spelled_present)
 }
@@ -143,7 +143,6 @@ members_open :: proc(r: ^Records) -> bool {
 @(private = "file")
 record_walk :: proc(
 	r: ^Records,
-	$S: Spec,
 	$LAX: bool,
 	h: ^$H,
 	regs: ^hook.Regs,
@@ -155,10 +154,10 @@ record_walk :: proc(
 		return member_walk(r, LAX, h, regs, allocator, on)
 	}
 	walk_one :: #force_inline proc "contextless" (rec: ^tape.Records, hh: ^H, rg: ^hook.Regs, a: runtime.Allocator, c: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(rec.src, S, LAX, rec.opts, hh, rg, a, c, on)
+		return walk_text(rec.src, LAX, rec.opts, hh, rg, a, c, on)
 	}
 	walk_none :: #force_inline proc "contextless" (rec: ^tape.Records, hh: ^hook.No_Hooks, rg: ^hook.Regs, a: runtime.Allocator, c: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(rec.src, S, LAX, rec.opts, hh, rg, a, c, hook.no_hook)
+		return walk_text(rec.src, LAX, rec.opts, hh, rg, a, c, hook.no_hook)
 	}
 	return build.record_walk_concat(&r.records, h, regs, allocator, ctx, walk_one, walk_none)
 }

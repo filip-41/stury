@@ -191,7 +191,7 @@ parity_compile :: proc(c: ^Compile_Case) -> string {
 }
 
 // ---------------------------------------------------------------------------
-// Group 2: In-Memory SQL Execution (`sql.eval`)
+// Group 2: In-Memory SQL Execution (`sql.Run`)
 // ---------------------------------------------------------------------------
 
 Eval_Case :: struct {
@@ -202,9 +202,23 @@ Eval_Case :: struct {
 }
 
 @(private = "file")
+eval_sql_once :: proc(c: ^Eval_Case, sink: ^Value_Sink) -> query.Run_End {
+	run: sql.Run
+	end := sql.run_init(&run, c.prog, c.h, c.aux)
+	defer sql.run_destroy(&run)
+	if end == .Done {
+		end = sql.run_doc(&run, c.root, is_framed_row = false, emit = value_sink_emit, data = sink)
+		if end == .Done || (end == .Stopped && run.limit_reached) {
+			end = sql.run_finish(&run, value_sink_emit, sink)
+		}
+	}
+	return end
+}
+
+@(private = "file")
 bench_eval :: proc(c: ^Eval_Case) -> u64 {
 	sink := Value_Sink{h = c.h}
-	end := sql.eval(c.prog, c.h, c.root, value_sink_emit, &sink, c.aux)
+	end := eval_sql_once(c, &sink)
 	if end != .Done {
 		probe_fail("sql probe: eval ended with %v", end)
 	}
@@ -214,7 +228,7 @@ bench_eval :: proc(c: ^Eval_Case) -> u64 {
 @(private = "file")
 parity_eval :: proc(c: ^Eval_Case) -> string {
 	sink := Value_Sink{h = c.h}
-	end := sql.eval(c.prog, c.h, c.root, value_sink_emit, &sink, c.aux)
+	end := eval_sql_once(c, &sink)
 	return fmt.tprintf("end=%v count=%d sum=%016x", end, sink.count, sink.sum)
 }
 
@@ -501,7 +515,7 @@ main :: proc() {
 		csv_full := read_fixture(fixtures, "table.csv")
 		defer delete(csv_full)
 		csv_slice := slice_rows_prefix(csv_full, CSV_MAX_BYTES)
-		csv_doc, cerr := dsv.build(csv_slice, .Csv, {format = dsv.Dsv_Options{infer = true}}, context.allocator)
+		csv_doc, cerr := dsv.build(csv_slice, .Csv, {format = tape.Dsv_Options{infer = true}}, context.allocator)
 		if cerr != nil {
 			probe_fail("sql probe: dsv.build table.csv failed: %v", cerr)
 		}

@@ -10,7 +10,7 @@ import "stury:lib/ops/edit"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
-// Benchmark probe for `stury:formats/dotenv` covering validate, DOM build, find/scan,
+// Benchmark probe for `stury:formats/dotenv` covering validate, DOM build, scan,
 // typed unmarshal/marshal, document write (fast + sorted), byte-preserving edit/splice,
 // records, and streaming schema check over deterministic synthetic `.env` inputs.
 
@@ -110,7 +110,7 @@ bench_build :: proc(c: ^Build_Case) -> u64 {
 	if err != nil {
 		probe_fail("dotenv probe: build failed: %v", err)
 	}
-	defer dotenv.destroy(&doc)
+	defer tape.destroy(&doc)
 	return u64(len(doc.nodes)) * 31 + u64(len(doc.facts)) * 17 + 1
 }
 
@@ -120,7 +120,7 @@ parity_build :: proc(c: ^Build_Case) -> string {
 	if err != nil {
 		probe_fail("dotenv probe: build parity failed: %v", err)
 	}
-	defer dotenv.destroy(&doc)
+	defer tape.destroy(&doc)
 	return fmt.tprintf("nodes=%d facts=%d", len(doc.nodes), len(doc.facts))
 }
 
@@ -147,32 +147,6 @@ run_build_group :: proc() {
 // Group 3: Find & Scan
 // ---------------------------------------------------------------------------
 
-Find_Case :: struct {
-	src:  []u8,
-	path: [1]tape.Step,
-	stop: bool,
-}
-
-@(private = "file")
-bench_find :: proc(c: ^Find_Case) -> u64 {
-	opts := tape.Options{dups = .First if c.stop else .Default}
-	ans, err := dotenv.find(c.src, c.path[:], .Dotenv, {stop_early = c.stop}, opts, context.allocator)
-	if err != nil || ans.outcome != .Found {
-		probe_fail("dotenv probe: find failed: %v", err)
-	}
-	return u64(ans.lo) * 31 + u64(ans.hi) + 1
-}
-
-@(private = "file")
-parity_find :: proc(c: ^Find_Case) -> string {
-	opts := tape.Options{dups = .First if c.stop else .Default}
-	ans, err := dotenv.find(c.src, c.path[:], .Dotenv, {stop_early = c.stop}, opts, context.allocator)
-	if err != nil {
-		probe_fail("dotenv probe: find parity failed: %v", err)
-	}
-	return fmt.tprintf("out=%v lo=%d hi=%d", ans.outcome, ans.lo, ans.hi)
-}
-
 Scan_Case :: struct {
 	src:    []u8,
 	demand: ^tape.Demand,
@@ -184,7 +158,7 @@ bench_scan :: proc(c: ^Scan_Case) -> u64 {
 	if err != nil {
 		probe_fail("dotenv probe: scan failed: %v", err)
 	}
-	defer dotenv.destroy(&doc)
+	defer tape.destroy(&doc)
 	return u64(len(doc.nodes)) * 31 + 1
 }
 
@@ -194,35 +168,27 @@ parity_scan :: proc(c: ^Scan_Case) -> string {
 	if err != nil {
 		probe_fail("dotenv probe: scan parity failed: %v", err)
 	}
-	defer dotenv.destroy(&doc)
+	defer tape.destroy(&doc)
 	return fmt.tprintf("nodes=%d", len(doc.nodes))
 }
 
 @(private = "file")
 run_find_scan_group :: proc() {
-	if !bench.selected("find_early", "find_late", "scan_three") {
+	if !bench.selected("scan_three") {
 		return
 	}
 	src := make_dotenv_fixture(16000, false)
 	defer delete(src)
-	if bench.selected("find_early") {
-		c := Find_Case{src = src, path = {tape.Name("SERVICE_00004_HOST")}, stop = true}
-		bench.run_with("find_early", len(src), &c, bench_find, parity_find)
-	}
-	if bench.selected("find_late") {
-		c := Find_Case{src = src, path = {tape.Name("SERVICE_15996_HOST")}, stop = false}
-		bench.run_with("find_late", len(src), &c, bench_find, parity_find)
-	}
 	if bench.selected("scan_three") {
 		p1 := [1]tape.Step{tape.Name("SERVICE_00000_HOST")}
 		p2 := [1]tape.Step{tape.Name("SERVICE_08000_HOST")}
 		p3 := [1]tape.Step{tape.Name("SERVICE_15996_HOST")}
 		paths := [3][]tape.Step{p1[:], p2[:], p3[:]}
-		demand, derr := dotenv.demand_of(paths[:], allocator = context.allocator)
+		demand, derr := tape.demand_of(paths[:], allocator = context.allocator)
 		if derr != nil {
 			probe_fail("dotenv probe: demand_of failed: %v", derr)
 		}
-		defer dotenv.destroy(&demand)
+		defer tape.destroy(&demand)
 		c := Scan_Case{src = src, demand = &demand}
 		bench.run_with("scan_three", len(src), &c, bench_scan, parity_scan)
 	}
@@ -268,7 +234,7 @@ run_write_group :: proc() {
 	if err != nil {
 		probe_fail("dotenv probe: setup build failed: %v", err)
 	}
-	defer dotenv.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	if bench.selected("write_fast") {
 		c := Write_Case{doc = &doc}
@@ -356,7 +322,7 @@ parity_unmarshal :: proc(c: ^Typed_Case) -> string {
 @(private = "file")
 bench_records :: proc(c: ^Validate_Case) -> u64 {
 	r := dotenv.records_open(c.src, .Members, .Dotenv, {}, nil)
-	defer dotenv.destroy(&r)
+	defer tape.destroy(&r)
 	recs: [64]tape.Record
 	for {
 		_ = dotenv.records_validate(&r, recs[:])
@@ -373,7 +339,7 @@ bench_records :: proc(c: ^Validate_Case) -> u64 {
 @(private = "file")
 parity_records :: proc(c: ^Validate_Case) -> string {
 	r := dotenv.records_open(c.src, .Members, .Dotenv, {}, nil)
-	defer dotenv.destroy(&r)
+	defer tape.destroy(&r)
 	recs: [64]tape.Record
 	for {
 		_ = dotenv.records_validate(&r, recs[:])
@@ -418,7 +384,7 @@ run_misc_group :: proc() {
 		if err != nil {
 			probe_fail("dotenv probe: edit setup build failed: %v", err)
 		}
-		defer dotenv.destroy(&doc)
+		defer tape.destroy(&doc)
 		c := Edit_Case{doc = &doc}
 		bench.run_with("edit_inplace", len(src), &c, bench_edit, parity_edit)
 	}

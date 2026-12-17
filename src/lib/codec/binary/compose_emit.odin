@@ -228,11 +228,11 @@ emit_node :: proc(
 			cx.saw_raw = true
 		} else if n.val.kind == .Array || n.val.kind == .Object || n.val.kind == .Base_Ref {
 			cx.may_add_depth = true
-			if n.val.kind == .Object || .Spell_Containers in cx.spec.flags {
+			if n.val.kind == .Object {
 				cx.may_add_dups = true
 			}
 		}
-		if .Spell_Containers not_in cx.spec.flags && (n.val.kind == .Array || n.val.kind == .Object) {
+		if n.val.kind == .Array || n.val.kind == .Object {
 			emit_tags(cx, n, tape.NO_NODE, rec_tags_lo, rec_item_lo, dst) or_return
 			is_obj := n.val.kind == .Object
 			count := len(n.members) if is_obj else len(n.elems)

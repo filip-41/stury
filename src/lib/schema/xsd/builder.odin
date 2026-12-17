@@ -176,15 +176,25 @@ db_clone_wildcard :: proc(b: ^Desc_Builder, wc: rules.Xml_Wildcard) -> (out: rul
 }
 
 @(private)
-db_finish_xml_ext :: proc(b: ^Desc_Builder, target_ns: string) {
+db_finish_xml_ext :: proc(b: ^Desc_Builder, target_ns, root_element: string, root_candidates: int) {
+	if db_failed(b) { return }
+	kept_root := db_keep(b, root_element)
 	if db_failed(b) { return }
 	if b.cm_len == 0 && b.attr_wc_len == 0 && b.global_elem_len == 0 && b.global_attr_len == 0 && b.type_len == 0 {
-		if target_ns != "" {
-			b.d.ext = rules.Xml_Schema_Ext{target_namespace = target_ns}
+		if target_ns != "" || kept_root != "" || root_candidates > 0 {
+			b.d.ext = rules.Xml_Schema_Ext{
+				target_namespace = target_ns,
+				root_element     = kept_root,
+				root_candidates  = root_candidates,
+			}
 		}
 		return
 	}
-	ext := rules.Xml_Schema_Ext{target_namespace = target_ns}
+	ext := rules.Xml_Schema_Ext{
+		target_namespace = target_ns,
+		root_element     = kept_root,
+		root_candidates  = root_candidates,
+	}
 	if b.cm_len > 0 {
 		cms, cerr := make([]rules.Xml_Content_Model, b.cm_len, b.allocator)
 		if cerr != nil { db_note_alloc_fail(b); return }
@@ -440,34 +450,6 @@ db_wrap_root :: proc(b: ^Desc_Builder, root_name: string, inner: rules.Node_Inde
 	return db_add_node(b, rules.Node{kinds = {.Object}, array = -1, object = oidx, title = db_keep(b, root_name)})
 }
 
-// Wraps text content (`#text`) with projected attribute members into `target_slot`.
-@(private)
-db_wrap_text_with_attrs :: proc(
-	b: ^Desc_Builder,
-	text_node: rules.Node_Index,
-	text_required: bool,
-	extra_members: []rules.Member,
-	any_attr, nillable: bool,
-	title, doc_text: string,
-	target_slot: rules.Node_Index,
-) {
-	if db_failed(b) { return }
-	members, merr := make([]rules.Member, 1 + len(extra_members), b.allocator)
-	if merr != nil { db_note_alloc_fail(b); return }
-	members[0] = {name = db_keep(b, "#text"), node = text_node, required = text_required}
-	copy(members[1:], extra_members)
-	if db_failed(b) { delete(members, b.allocator); return }
-	add_node := rules.NONE if any_attr else db_singleton(b, .False)
-	oidx := db_add_object(b, rules.Object{members = members, additional = add_node, keys = rules.NONE})
-	if db_failed(b) { return }
-	kinds := rules.Kinds{.Object}
-	if nillable { kinds += {.Null} }
-	b.d.nodes[target_slot] = rules.Node{
-		kinds = kinds, array = -1, object = oidx,
-		title = db_keep(b, title), description = db_keep(b, doc_text),
-	}
-}
-
 @(private)
 db_closed_empty_attrs :: proc(b: ^Desc_Builder) -> i32 {
 	if b.closed_empty_attrs >= 0 { return b.closed_empty_attrs }
@@ -477,7 +459,7 @@ db_closed_empty_attrs :: proc(b: ^Desc_Builder) -> i32 {
 	return b.closed_empty_attrs
 }
 
-// Builds the 1-based `rules.Node.attributes` index for an XML element under `.Xml_Facts`.
+// Builds the 1-based `rules.Node.attributes` index for an XML element.
 // Returns `0` only when no attributes are declared and `any_attr` is true with an unconstrained (`##any`, `skip`) wildcard.
 @(private)
 db_attr_object_ref :: proc(b: ^Desc_Builder, members: []rules.Member, any_attr: bool, wc := Xsd_Wildcard{}) -> i32 {
@@ -509,56 +491,8 @@ db_attr_object_ref :: proc(b: ^Desc_Builder, members: []rules.Member, any_attr: 
 }
 
 @(private)
-db_attr_prop_name :: proc(b: ^Desc_Builder, mode: Attribute_Mode, name: string) -> string {
-	if mode == .At_Prefix {
-		joined, jerr := strings.concatenate({"@", name}, b.scratch)
-		if jerr != nil { db_note_alloc_fail(b); return "" }
-		return db_keep(b, joined)
-	}
-	return db_keep(b, name)
-}
-
-@(private)
 db_final_error :: proc(b: ^Desc_Builder) -> Error {
 	if b.err.kind != .None { return b.err }
 	if b.mem_budget != nil && b.mem_budget.refused { return make_error(.Budget_Exceeded, "memory budget exceeded", b.err_alloc) }
 	return make_error(.No_Memory, "out of memory", b.err_alloc)
-}
-
-@(private)
-populate_schema_meta :: proc(
-	target_ns, root_name: string,
-	root_candidates: int,
-	attrs: []Attr_Meta,
-	allocator: runtime.Allocator,
-	meta: ^Schema_Meta,
-) -> bool {
-	meta^ = {}
-	mem.dynamic_arena_init(&meta.arena, allocator, allocator)
-	a := mem.dynamic_arena_allocator(&meta.arena)
-	clone_opt :: proc(s: string, a: runtime.Allocator, ok: ^bool) -> string {
-		if !ok^ || s == "" { return "" }
-		cp, err := strings.clone(s, a)
-		if err != nil { ok^ = false; return "" }
-		return cp
-	}
-	ok := true
-	meta.target_namespace = clone_opt(target_ns, a, &ok)
-	meta.root_element = clone_opt(root_name, a, &ok)
-	meta.root_candidates = root_candidates
-	if !ok { schema_meta_destroy(meta); return false }
-	if len(attrs) == 0 { return true }
-	out, aerr := make([]Attr_Meta, len(attrs), a)
-	if aerr != nil { schema_meta_destroy(meta); return false }
-	for m, i in attrs {
-		out[i] = {
-			element = clone_opt(m.element, a, &ok), name = clone_opt(m.name, a, &ok),
-			type_name = clone_opt(m.type_name, a, &ok), default_val = clone_opt(m.default_val, a, &ok),
-			fixed_val = clone_opt(m.fixed_val, a, &ok),
-			use = m.use, has_default = m.has_default, has_fixed = m.has_fixed,
-		}
-		if !ok { schema_meta_destroy(meta); return false }
-	}
-	meta.attributes = out
-	return true
 }

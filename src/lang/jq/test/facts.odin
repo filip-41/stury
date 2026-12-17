@@ -14,9 +14,9 @@ import "stury:testkit"
 import "stury:formats/toml"
 
 @(private = "file")
-eval_doc :: proc(t: ^testing.T, expr: string, doc: tape.Document, write_fn: query.Fact_Writer = nil, write_data: rawptr = nil, loc := #caller_location) -> (out: string, end: jq.Run_End, err_msg: string, tainted: bool) {
+eval_doc :: proc(t: ^testing.T, expr: string, doc: tape.Document, loc := #caller_location) -> (out: string, end: jq.Run_End, err_msg: string, tainted: bool) {
 	d := doc
-	r := eval_jq(t, expr, {doc = &d, write_fact = write_fn, write_fact_data = write_data}, loc = loc)
+	r := eval_jq(t, expr, {doc = &d}, loc = loc)
 	return r.out, r.end, r.err_msg, r.tainted
 }
 
@@ -227,32 +227,14 @@ facts_computed_paths_demands_and_write_seam :: proc(t: ^testing.T) {
 		testing.expect(t, ttainted)
 	}
 
-	// Fact-write validation seam + custom Overlay writer hook.
+	// Fact-write validation seam.
 	{
-		Write_Record :: struct {
-			calls:   int,
-			kind:    tape.Fact_Kind,
-			attr:    string,
-			is_attr: bool,
-			val:     string,
-		}
-		hook_writer :: proc(data: rawptr, h: ^query.Heap, v: query.Value, kind: tape.Fact_Kind, attr: string, is_attr: bool, nv: query.Value) -> (query.Value, query.Status) {
-			rec := (^Write_Record)(data)
-			rec.calls += 1
-			rec.kind = kind
-			rec.attr = strings.clone(attr)
-			rec.is_attr = is_attr
-			rec.val = query.text_of(nv) if query.is_text(nv) else "null"
-			query.release(h, nv)
-			return v, .Ok
-		}
-
 		src := transmute([]u8)string(`{"a": 1}`)
 		doc, err := json.build(src, .Json, {}, runtime.heap_allocator())
 		testing.expect(t, err == nil)
 		defer tape.destroy_document(&doc)
 
-		// Validation rejections before hook is even reached.
+		// Validation rejections before overlay write is even reached.
 		_, e1, m1, _ := eval_doc(t, `.a.@name = "x"`, doc)
 		testing.expect_value(t, e1, jq.Run_End.Failed)
 		testing.expect(t, strings.contains(m1, "cannot be written"))
@@ -269,23 +251,14 @@ facts_computed_paths_demands_and_write_seam :: proc(t: ^testing.T) {
 		testing.expect_value(t, e4, jq.Run_End.Failed)
 		testing.expect(t, strings.contains(m4, "a tag, an anchor, an alias, a style or a formula"))
 
-		// Valid write and delete dispatch cleanly through the Overlay hook seam.
-		rec: Write_Record
-		out_w, ew, _, _ := eval_doc(t, `.a.@comment = "hi"`, doc, hook_writer, &rec)
+		// Valid write and delete dispatch cleanly through the Overlay path.
+		out_w, ew, _, _ := eval_doc(t, `.a.@comment = "hi" | [., .a.@comment]`, doc)
 		testing.expect_value(t, ew, jq.Run_End.Done)
-		testing.expect_value(t, out_w, `{"a":1}`)
-		testing.expect_value(t, rec.calls, 1)
-		testing.expect_value(t, rec.kind, tape.Fact_Kind.Comment)
-		testing.expect_value(t, rec.val, "hi")
+		testing.expect_value(t, out_w, `[{"a":1},["hi"]]`)
 
-		out_d, ed, _, _ := eval_doc(t, `del(.a.&href)`, doc, hook_writer, &rec)
+		out_d, ed, _, _ := eval_doc(t, `.a.&href = "x" | del(.a.&href) | [., .a.&href]`, doc)
 		testing.expect_value(t, ed, jq.Run_End.Done)
-		testing.expect_value(t, out_d, `{"a":1}`)
-		testing.expect_value(t, rec.calls, 2)
-		testing.expect_value(t, rec.kind, tape.Fact_Kind.Attribute)
-		testing.expect(t, rec.is_attr)
-		testing.expect_value(t, rec.attr, "href")
-		testing.expect_value(t, rec.val, "null")
+		testing.expect_value(t, out_d, `[{"a":1},null]`)
 	}
 }
 

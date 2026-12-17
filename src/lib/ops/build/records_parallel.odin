@@ -50,6 +50,7 @@ worker_cursor_next :: #force_inline proc "contextless" (c: ^Worker_Cursor, limit
 }
 
 // Cache-line-isolated per-chunk bad-record accumulator for parallel validate workers.
+@(private)
 Bad_Slot :: struct #align(CACHE_LINE) {
 	entries: [dynamic]Bad_Entry,
 }
@@ -64,8 +65,8 @@ Validate_Worker :: struct {
 	claim:   Worker_Cursor,
 }
 
-// Shared state handed to each parallel find worker to claim and search chunks in a loop.
-Find_Worker :: struct {
+// Shared state handed to each parallel next worker to claim and frame chunks in a loop.
+Next_Worker :: struct {
 	chunks:  []tape.Record_Chunk,
 	alloc:   runtime.Allocator,
 	scratch: runtime.Allocator,
@@ -85,7 +86,7 @@ Scan_Worker :: struct {
 @(require_results)
 validate_worker_next :: #force_inline proc "contextless" (w: ^Validate_Worker) -> (int, bool) { return worker_cursor_next(&w.claim, len(w.chunks)) }
 @(require_results)
-find_worker_next :: #force_inline proc "contextless" (w: ^Find_Worker) -> (int, bool) { return worker_cursor_next(&w.claim, len(w.chunks)) }
+next_worker_next :: #force_inline proc "contextless" (w: ^Next_Worker) -> (int, bool) { return worker_cursor_next(&w.claim, len(w.chunks)) }
 @(require_results)
 scan_worker_next :: #force_inline proc "contextless" (w: ^Scan_Worker) -> (int, bool) { return worker_cursor_next(&w.claim, len(w.chunks)) }
 
@@ -96,9 +97,13 @@ Chunk_Job :: struct($Fn: typeid) {
 	fn:     Fn,
 }
 
+@(private)
 WORKER_ARENA_BLOCK_SIZE :: 256 * 1024
+@(private)
 WORKER_ARENA_OUT_BAND :: 64 * 1024
+@(private)
 WORKER_ARENA_MAX_RETAIN :: 4
+@(private)
 WORKER_BUF_RETAIN_CAP :: 4 << 20
 
 // Clears `buf` while releasing buffers that grew beyond `cap_bytes` back to their allocator.
@@ -427,12 +432,12 @@ plan_chunks :: proc(r: ^tape.Records, delim: u8, limit: int, chunks: []tape.Reco
 	return plan_bounded_chunks(r, delim, limit, chunks, data, cut_window, count_chunk)
 }
 
-// Runs `records_find` across a bounded window of `r.src[r.pos:]` in parallel, writing directly into `out` and
-// `answers`. Returns `(n, done)` where `done` false means a chunk went `astray` or parallel preconditions were not met
+// Runs `records_next` across a bounded window of `r.src[r.pos:]` in parallel, writing directly into `out`.
+// Returns `(n, done)` where `done` false means a chunk went `astray` or parallel preconditions were not met
 // and the caller should finish the remaining slots serially from `r.pos`.
 @(require_results)
-records_find_chunks :: proc(r: ^tape.Records, format: ^tape.Format, path: []tape.Step, delim: u8, limit: int, caller: runtime.Allocator, data: rawptr, cut_window: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int, count_chunk: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int), run_worker: proc(data: rawptr, w: ^Find_Worker), plan_window: Plan_Window = nil) -> (n: int, done: bool) {
-	if _, refused := find_path(format, r.opts, path); refused != nil {
+records_next_chunks :: proc(r: ^tape.Records, format: ^tape.Format, delim: u8, limit: int, caller: runtime.Allocator, data: rawptr, cut_window: proc(data: rawptr, win_end: u64, cap: int, chunks: []tape.Record_Chunk) -> int, count_chunk: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int), run_worker: proc(data: rawptr, w: ^Next_Worker), plan_window: Plan_Window = nil) -> (n: int, done: bool) {
+	if !tape.validate_dups(format, r.opts) {
 		return 0, false
 	}
 	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
@@ -443,21 +448,21 @@ records_find_chunks :: proc(r: ^tape.Records, format: ^tape.Format, path: []tape
 	locked: hook.Locked_Allocator
 	hook.locked_allocator_init(&locked, caller)
 	locked_scratch: hook.Locked_Allocator
-	fw := Find_Worker{
+	nw := Next_Worker{
 		chunks  = chunks[:active],
 		alloc   = hook.locked_allocator(&locked),
 		scratch = locked_scratch_of(r, &locked, &locked_scratch),
 	}
 	Job :: struct {
 		data: rawptr,
-		fw:   ^Find_Worker,
-		fn:   proc(data: rawptr, w: ^Find_Worker),
+		nw:   ^Next_Worker,
+		fn:   proc(data: rawptr, w: ^Next_Worker),
 	}
-	rj := Job{data = data, fw = &fw, fn = run_worker}
+	rj := Job{data = data, nw = &nw, fn = run_worker}
 	saved_pos, saved_index, saved_at := r.pos, r.index, r.at
 	workers := min(r.opts.runner.threads, active - 1) + 1
 	fan_workers(r.opts.runner, workers, &rj, proc(j: ^Job, _: int) {
-		j.fn(j.data, j.fw)
+		j.fn(j.data, j.nw)
 	})
 	n, done = settle_chunk_slots(r, chunks[:active], active == nc && chunks[nc - 1].hi >= u64(len(r.src)))
 	if !done {

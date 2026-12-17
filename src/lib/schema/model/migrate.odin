@@ -1,16 +1,14 @@
 // Versioned models: a plan of registered migration steps (`v1 -> v2 -> v3`) that rewrite a document to the current
-// version before it loads, and `schema.compare` compatibility checks between version schemas.
+// version before it loads.
 package model
 
 import "base:runtime"
 import "core:mem"
-import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
-import jschema "stury:lib/schema/schema"
 
 Overlay_Migrate_Proc :: proc(ov: ^edit.Overlay, data: rawptr, allocator: runtime.Allocator) -> Error
 // `opts` is the caller's `Migrate_Opts`: a step that reads `src` through a model should apply its `dups` and `budget`.
@@ -56,24 +54,7 @@ Migrate_Opts :: struct {
 
 Migration_Result :: struct { from_version, to_version, steps_run: int, migrated: bool }
 
-// `backward_compatible`: the new schema accepts every document of the old one. `forward_compatible`: the reverse.
-// `requires_migration` is "not proven backward compatible", so an undecided comparison requires one too.
-Schema_Compat :: struct {
-	from_version, to_version: int,
-	backward_compatible:      bool,
-	forward_compatible:       bool,
-	requires_migration:       bool,
-	comparison:               jschema.Comparison,
-}
-
 Versioned_Model :: struct($T: typeid) { target: ^Model(T), plan: ^Migration_Plan }
-
-@(optimization_mode = "favor_size")
-schema_compat_destroy :: proc(c: ^Schema_Compat) {
-	if c == nil { return }
-	jschema.comparison_destroy(&c.comparison)
-	c^ = {}
-}
 
 // The plan copies both field names. Passing `fallback_field = ""` disables the fallback field. After an allocation
 // failure it is left destroyed.
@@ -231,53 +212,6 @@ closes_cycle :: proc(p: ^Migration_Plan, s: Migration_Step) -> bool {
 		next, ok := find_outgoing_step(p, cur)
 		if !ok { return false }
 		cur = next.to
-	}
-	return false
-}
-
-@(require_results, optimization_mode = "favor_size")
-check_schema_compat :: proc(old_desc, new_desc: ^rules.Description, from_version := 0, to_version := 0, opts := jschema.Compare_Options{}, allocator := context.allocator) -> (c: Schema_Compat, err: runtime.Allocator_Error) {
-	if old_desc == nil || new_desc == nil { return {}, .Invalid_Argument }
-	comp := jschema.compare(old_desc, new_desc, opts, allocator) or_return
-	bw := comp.old_in_new.verdict == .Yes
-	return {from_version, to_version, bw, comp.new_in_old.verdict == .Yes, !bw, comp}, nil
-}
-
-// `Unknown_Version` when either version has no registered schema.
-@(require_results, optimization_mode = "favor_size")
-check_version_compat :: proc(p: ^Migration_Plan, from_version, to_version: int, opts := jschema.Compare_Options{}, allocator := context.allocator) -> (c: Schema_Compat, err: Error) {
-	old_s, new_s := find_version_schema(p, from_version), find_version_schema(p, to_version)
-	if old_s == nil || new_s == nil { return {}, Model_Error{kind = .Unknown_Version, want = {text = "unregistered version schema"}} }
-	res := check_schema_compat(&old_s.desc, &new_s.desc, from_version, to_version, opts, allocator) or_return
-	return res, nil
-}
-
-@(require_results, optimization_mode = "favor_size")
-verify_migration_plan_compat :: proc(p: ^Migration_Plan, opts := jschema.Compare_Options{}, allocator := context.allocator) -> Error {
-	migration_plan_validate(p) or_return
-	if len(p.schemas) <= 1 { return nil }
-	versions := make([]int, len(p.schemas), allocator) or_return; defer delete(versions, allocator)
-	for vs, i in p.schemas { versions[i] = vs.version }
-	base_sort.ordered(versions)
-	for i in 0 ..< len(versions) - 1 {
-		v_from, v_to := versions[i], versions[i + 1]
-		compat := check_version_compat(p, v_from, v_to, opts, allocator) or_return; defer schema_compat_destroy(&compat)
-		if compat.requires_migration && !has_migration_path(p, v_from, v_to) {
-			return Model_Error{kind = .Incompatible_Schema, want = {text = "breaking schema change without migration"}}
-		}
-	}
-	return nil
-}
-
-@(private, optimization_mode = "favor_size")
-has_migration_path :: proc(p: ^Migration_Plan, from, to: int) -> bool {
-	if from == to { return true }
-	cur := from
-	for hops := 0; hops <= len(p.steps); hops += 1 {
-		step, ok := find_outgoing_step(p, cur)
-		if !ok { return false }
-		if step.to == to { return true }
-		cur = step.to
 	}
 	return false
 }

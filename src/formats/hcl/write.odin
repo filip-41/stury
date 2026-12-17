@@ -11,8 +11,8 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
-// HCL2 writer (`write`, `write_to`) and token writer (`Writer`, `writer_start`, `token`, `writer_end`, `writer_drop`).
-// Reuses `lib/ops/write` (`to_buffer`, `to_sink`, `Tape_Writer`, `Tree`, `Out`) and `lib/codec/config`
+// HCL2 writer (`write`, `write_to`).
+// Reuses `lib/ops/write` (`to_buffer`, `to_sink`, `Tree`, `Out`) and `lib/codec/config`
 // (`write_comments_before`, `write_inline_comment`, `write_foot_comments`, `write_double_quoted`, `write_indent`).
 // Emits idiomatic HCL2 `type "label1" "label2" { ... }` blocks for `STYLE_BLOCK`/`STYLE_IMPLICIT` containers
 // (and explicit `.Style = .Block` facts), honors `.Style = .Plain` on valid expressions, and dispatches native
@@ -20,8 +20,6 @@ import "stury:lib/ops/write"
 
 Write_Options :: write.Options
 Write_Error :: write.Error
-Token_Kind :: write.Token_Kind
-Refused :: write.Refused
 
 @(private = "file")
 HELD :: tape.COMMENTS + {.Style}
@@ -36,31 +34,6 @@ write :: proc(doc: ^tape.Document, spec := Spec.Hcl, opts := Write_Options{}, al
 @(require_results)
 write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Hcl, opts := Write_Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: Write_Error) {
 	return write.to_sink(sink, doc, u8(spec), opts, allocator, write_out)
-}
-
-// Token-by-token HCL2 writer backed by `write.Tape_Writer`. Must not be copied after `writer_start`.
-Writer :: struct {
-	tw: write.Tape_Writer,
-}
-
-@(require_results)
-writer_start :: proc(w: ^Writer, spec := Spec.Hcl, opts := Write_Options{}, sink := io.Writer{}, allocator := context.allocator) -> Write_Error {
-	write_check(u8(spec), opts, allow_node = false) or_return
-	return write.tape_writer_start(&w.tw, u8(spec), opts, sink, allocator, write_out)
-}
-
-@(require_results)
-token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
-	return write.token_tape_take(&w.tw.tokens, kind, text)
-}
-
-@(require_results)
-writer_end :: proc(w: ^Writer) -> (text: []u8, err: Write_Error) {
-	return write.tape_writer_end(&w.tw)
-}
-
-writer_drop :: proc(w: ^Writer) {
-	write.tape_writer_drop(&w.tw)
 }
 
 @(private)

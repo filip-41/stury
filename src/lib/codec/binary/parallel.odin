@@ -19,11 +19,15 @@ double_fits_single :: #force_inline proc "contextless" (bits: u64) -> bool {
 
 // Parallel chunk planning and multi-threaded validate, build, and unmarshal for binary formats.
 
+@(private)
 WARM_BYTES  :: 256
+@(private)
 WARM_TRIES  :: 8
+@(private)
 GUESS_BYTES :: 4096
 
 // Where a binary parallel part starts: `d` walk levels stored as 64-bit words at `Plan.levels[at:]` and innermost frame `top`.
+@(private)
 Seam :: struct {
 	d, top: u64,
 	at:     int,

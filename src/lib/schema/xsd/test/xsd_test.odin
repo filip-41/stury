@@ -3,7 +3,6 @@ package xsd_test
 import "core:strings"
 import "core:testing"
 import "stury:lib/schema/rules"
-import "stury:lib/schema/xsd"
 import "stury:testkit/util"
 
 @(test)
@@ -133,17 +132,7 @@ xsd_complex_and_simple_content_inheritance_and_mixed :: proc(t: ^testing.T) {
 	expect_xml(t, c, `<product><id>7</id><price currency="USD">19.99</price><desc>Hello <b>world</b>!</desc></product>`, true, infer = true, arrays_schema = true)
 	expect_xml(t, c, `<product><id>7</id><price currency="USD">19.99</price><desc>Plain text only</desc></product>`, true, infer = true)
 	expect_xml(t, c, `<product><id>0</id><price currency="USD">19.99</price></product>`, false, infer = true)
-
-	testing.expect_value(t, len(c.meta.attributes), 1)
-	testing.expect_value(t, c.meta.attributes[0].name, "currency")
-	testing.expect_value(t, c.meta.attributes[0].use, xsd.Attr_Use.Required)
-
-	ca := must_compile_xsd(t, src, {attributes = .At_Prefix})
-	defer destroy(ca)
-	expect_json_batch(t, ca,
-		{`{"product":{"id":7,"price":{"#text":19.99,"@currency":"USD"}}}`},
-		{`{"product":{"id":7,"price":{"#text":19.99}}}`},
-	)
+	expect_xml(t, c, `<product><id>7</id><price>19.99</price></product>`, false, infer = true)
 }
 
 @(test)
@@ -223,9 +212,8 @@ xsd_attribute_groups_and_prohibited_attributes :: proc(t: ^testing.T) {
 			<xs:complexType name="Base"><xs:sequence><xs:element name="title" type="xs:string"/></xs:sequence><xs:attributeGroup ref="CommonAttrs"/><xs:attribute name="legacy" type="xs:string"/></xs:complexType>
 			<xs:complexType name="Strict"><xs:complexContent><xs:restriction base="Base"><xs:sequence><xs:element name="title" type="xs:string"/></xs:sequence><xs:attribute name="legacy" use="prohibited"/></xs:restriction></xs:complexContent></xs:complexType>
 			<xs:element name="doc" type="Strict"/>`,
-		opts = {attributes = .Flat_Members},
-		ok_json = {`{"doc":{"title":"Hello","id":1,"lang":"en-US"}}`},
-		bad_json = {`{"doc":{"title":"Hello"}}`, `{"doc":{"title":"Hello","id":1,"legacy":"no"}}`},
+		ok_xml = {`<doc id="1" lang="en-US"><title>Hello</title></doc>`},
+		bad_xml = {`<doc><title>Hello</title></doc>`, `<doc id="1" legacy="no"><title>Hello</title></doc>`},
 	}})
 }
 
@@ -261,4 +249,8 @@ xsd_diagnostics_refusals_cycles_and_budgets :: proc(t: ^testing.T) {
 	testing.expect_value(t, cb.description.root >= 0, true)
 	_, has_b := rules.find_root(&cb.description, "b")
 	testing.expect(t, has_b)
+	xext, is_xml := cb.description.ext.(rules.Xml_Schema_Ext)
+	testing.expect(t, is_xml)
+	testing.expect_value(t, xext.root_element, "b")
+	testing.expect_value(t, xext.root_candidates, 2)
 }

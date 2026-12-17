@@ -46,13 +46,14 @@ test_dialects_and_table_selection :: proc(t: ^testing.T) {
 
 	users := must_compile(t, DIALECTS)
 	defer destroy(users)
-	testing.expect_value(t, users.meta.schema_name, "public")
-	testing.expect_value(t, users.meta.table_name, "users")
-	testing.expect_value(t, len(users.meta.primary_key), 1)
-	testing.expect_value(t, users.meta.primary_key[0], "user_id")
-	testing.expect_value(t, len(users.meta.unique_columns), 2) // inline UNIQUE (email) + UNIQUE (email, status); the PK is separate
-	testing.expect_value(t, len(users.meta.foreign_keys), 1)
-	testing.expect_value(t, users.meta.foreign_keys[0].ref_table, "public.users")
+	uext := sql_ext(users)
+	testing.expect_value(t, uext.schema_name, "public")
+	testing.expect_value(t, uext.table_name, "users")
+	testing.expect_value(t, len(uext.primary_key), 1)
+	testing.expect_value(t, uext.primary_key[0], "user_id")
+	testing.expect_value(t, len(uext.unique_columns), 2) // inline UNIQUE (email) + UNIQUE (email, status); the PK is separate
+	testing.expect_value(t, len(uext.foreign_keys), 1)
+	testing.expect_value(t, uext.foreign_keys[0].ref_table, "public.users")
 
 	// `status` has a default and `Display Name` is nullable, so both may be absent. `NOT NULL` after `REFERENCES ...
 	// ON DELETE SET NULL` still holds.
@@ -63,12 +64,13 @@ test_dialects_and_table_selection :: proc(t: ^testing.T) {
 
 	orders := must_compile(t, DIALECTS, {table_name = "ORDERS"})
 	defer destroy(orders)
-	testing.expect_value(t, orders.meta.schema_name, "billing")
-	testing.expect_value(t, orders.meta.table_name, "orders")
-	testing.expect_value(t, len(orders.meta.primary_key), 2)
-	testing.expect_value(t, orders.meta.primary_key[0], "tenant_id")
-	testing.expect_value(t, orders.meta.primary_key[1], "order_no")
-	testing.expect_value(t, len(orders.meta.foreign_keys), 1)
+	oext := sql_ext(orders)
+	testing.expect_value(t, oext.schema_name, "billing")
+	testing.expect_value(t, oext.table_name, "orders")
+	testing.expect_value(t, len(oext.primary_key), 2)
+	testing.expect_value(t, oext.primary_key[0], "tenant_id")
+	testing.expect_value(t, oext.primary_key[1], "order_no")
+	testing.expect_value(t, len(oext.foreign_keys), 1)
 
 	// Primary key columns are required and not null, and `total` has a default.
 	expect_row(t, orders, `{"tenant_id": 1, "order_no": 42}`, true)
@@ -78,7 +80,7 @@ test_dialects_and_table_selection :: proc(t: ^testing.T) {
 
 	qualified := must_compile(t, DIALECTS, {table_name = "billing.orders"})
 	defer destroy(qualified)
-	testing.expect_value(t, qualified.meta.table_name, "orders")
+	testing.expect_value(t, sql_ext(qualified).table_name, "orders")
 
 	missing := compile_error(t, DIALECTS, {table_name = "nonexistent"})
 	defer ddl.error_destroy(&missing)
@@ -195,11 +197,10 @@ test_text_past_four_gib_is_refused :: proc(t: ^testing.T) {
 	}
 }
 
-// `table_meta_destroy(nil)` is a safe no-op, and skipped MySQL statements align `"` handling with `lexer_next`.
+// Skipped MySQL statements align `"` handling with `lexer_next`.
 @(test)
-test_meta_destroy_nil_and_mysql_skip_quotes :: proc(t: ^testing.T) {
+test_mysql_skip_quotes :: proc(t: ^testing.T) {
 	util.deadline(t)
-	ddl.table_meta_destroy(nil)
 
 	// In MySQL mode (activated by a backticked name), `"` is a quoted identifier without backslash escapes,
 	// so `\"` closes the identifier in `lexer_skip_statement` instead of swallowing the following `CREATE TABLE`.

@@ -84,19 +84,19 @@ DSV_MUTATE_ALPHABET :: "\",\t\n\r\\#x\xff\xc3"
 // The option sets the texts are built under: each tolerance, each `Dsv_Options` field, the budgets and the policies.
 @(private = "file")
 parallel_options :: proc(spec: dsv.Spec) -> []dsv.Options {
-	all := dsv.Tolerances{.Ragged, .Bare_Quote, .Invalid_Utf8}
+	all := tape.Tolerances{.Ragged, .Bare_Quote, .Invalid_Utf8}
 	return slice.clone(
 		[]dsv.Options {
 			{},
-			{format = dsv.Dsv_Options{comment = '#'}},
-			{format = dsv.Dsv_Options{no_header = true}},
-			{format = dsv.Dsv_Options{infer = true}},
-			{format = dsv.Dsv_Options{delimiter = ';' if spec == .Csv else ','}},
+			{format = tape.Dsv_Options{comment = '#'}},
+			{format = tape.Dsv_Options{no_header = true}},
+			{format = tape.Dsv_Options{infer = true}},
+			{format = tape.Dsv_Options{delimiter = ';' if spec == .Csv else ','}},
 			{tolerate = {.Ragged}},
 			{tolerate = {.Bare_Quote}},
 			{tolerate = {.Invalid_Utf8}},
-			{format = dsv.Dsv_Options{comment = '#', no_header = true, infer = true}, tolerate = all},
-			{format = dsv.Dsv_Options{comment = '#'}, tolerate = all},
+			{format = tape.Dsv_Options{comment = '#', no_header = true, infer = true}, tolerate = all},
+			{format = tape.Dsv_Options{comment = '#'}, tolerate = all},
 			{budget = {steps = 9}},
 			{budget = {nodes = 60}, tolerate = {.Ragged}},
 			{budget = {depth = 1}},
@@ -131,7 +131,7 @@ parts_build_what_one_thread_builds :: proc(t: ^testing.T) {
 	for round in 0 ..< testkit.rounds(12) {
 		spec := dsv.Spec(round % 3)
 		for opts in parallel_options(spec) {
-			o, _ := opts.format.(dsv.Dsv_Options)
+			o, _ := opts.format.(tape.Dsv_Options)
 			width := 1 + rand.int_max(5) if round % 4 != 3 else 150 + rand.int_max(60)
 			// Ragged records that no tolerance takes fault at the first record of another width.
 			src := seam_text(spec, 4 + rand.int_max(30), width, o.comment != 0, .Ragged in opts.tolerate || rand.int_max(4) == 0)
@@ -167,7 +167,7 @@ parts_join_with_no_build_on_one_thread :: proc(t: ^testing.T) {
 				rows *= 2
 				src = seam_text(spec, rows, 4, comments, false)
 			}
-			opts := dsv.Options{format = dsv.Dsv_Options{comment = '#' if comments else 0}}
+			opts := dsv.Options{format = tape.Dsv_Options{comment = '#' if comments else 0}}
 			for threads in ([]int{3, 17, 70}) {
 				starts := 0
 				r := testkit.counting_runner(threads, &starts)
@@ -215,7 +215,7 @@ parts_build_on_pools :: proc(t: ^testing.T) {
 	texts := make([dynamic]Text, context.temp_allocator)
 	for spec in dsv.Spec {
 		append(&texts, Text{seam_text(spec, 2000, 6, false, false), spec, {}})
-		append(&texts, Text{seam_text(spec, 2000, 5, true, true), spec, {format = dsv.Dsv_Options{comment = '#', infer = true}, tolerate = {.Ragged, .Invalid_Utf8, .Bare_Quote}}})
+		append(&texts, Text{seam_text(spec, 2000, 5, true, true), spec, {format = tape.Dsv_Options{comment = '#', infer = true}, tolerate = {.Ragged, .Invalid_Utf8, .Bare_Quote}}})
 	}
 	for workers in ([]int{1, 2, 3, 4, 8}) {
 		pool: host.Pool
@@ -243,7 +243,7 @@ parts_allocate_on_the_calling_thread :: proc(t: ^testing.T) {
 	host.pool_init(&pool, 4)
 	defer host.pool_destroy(&pool)
 	for spec in dsv.Spec {
-		if !testkit.parallel_expect_caller_only(t, dsv.reads(spec), dsv.as(spec), seam_text(spec, 300, 3, true, false), {format = dsv.Dsv_Options{comment = '#'}}, &pool.runner, 300) {
+		if !testkit.parallel_expect_caller_only(t, dsv.reads(spec), dsv.as(spec), seam_text(spec, 300, 3, true, false), {format = tape.Dsv_Options{comment = '#'}}, &pool.runner, 300) {
 			return
 		}
 	}
@@ -268,7 +268,7 @@ parts_free_what_they_take :: proc(t: ^testing.T) {
 				wide := opts
 				wide.runner = &r
 				doc, _ := dsv.build(text, spec, wide, mem.tracking_allocator(&track))
-				dsv.destroy(&doc)
+				tape.destroy(&doc)
 			}
 		}
 	}
@@ -287,8 +287,8 @@ memory_budget_gives_the_one_thread_document_or_a_refusal :: proc(t: ^testing.T) 
 	one, many := testkit.serial_runner(3), testkit.serial_runner(17)
 	runners := [2]^tape.Runner{&one, &many}
 	for spec in dsv.Spec {
-		for opts in ([]dsv.Options{{}, {format = dsv.Dsv_Options{comment = '#'}}, {tolerate = {.Ragged}}, {format = dsv.Dsv_Options{no_header = true}}}) {
-			d, _ := opts.format.(dsv.Dsv_Options)
+		for opts in ([]dsv.Options{{}, {format = tape.Dsv_Options{comment = '#'}}, {tolerate = {.Ragged}}, {format = tape.Dsv_Options{no_header = true}}}) {
+			d, _ := opts.format.(tape.Dsv_Options)
 			src := seam_text(spec, 300, 3, d.comment != 0, .Ragged in opts.tolerate)
 			if !testkit.threads_fit_budget_sweep(t, dsv.reads(spec), dsv.as(spec), src, opts, runners[:], false, "budget") {
 				return
@@ -378,14 +378,12 @@ parallel_dsv_records_equal_serial :: proc(t: ^testing.T) {
 			sbad: [16]tape.Record
 			sn := dsv.records_validate(&rs, sbad[:])
 
-			// Serial find
+			// Serial next
 			rfs := dsv.records_open(src, .Lines, spec)
 			defer tape.destroy_records(&rfs)
 			sfout := make([]tape.Record, 4600)
 			defer delete(sfout)
-			sfans := make([]tape.Span_Answer, 4600)
-			defer delete(sfans)
-			sfn := dsv.records_find(&rfs, path, sfout, sfans)
+			sfn := dsv.records_next(&rfs, sfout)
 
 			// Serial scan
 			rss := dsv.records_open(src, .Lines, spec)
@@ -411,17 +409,15 @@ parallel_dsv_records_equal_serial :: proc(t: ^testing.T) {
 					testing.expectf(t, pbad[i] == sbad[i], "%v mode=%d w=%d bad[%d]: %v vs %v", spec, mode, workers, i, pbad[i], sbad[i])
 				}
 
-				// Find
+				// Next
 				rfp := dsv.records_open(src, .Lines, spec, {runner = &pool.runner})
 				defer tape.destroy_records(&rfp)
 				pfout := make([]tape.Record, 4600)
 				defer delete(pfout)
-				pfans := make([]tape.Span_Answer, 4600)
-				defer delete(pfans)
-				pfn := dsv.records_find(&rfp, path, pfout, pfans)
-				testing.expectf(t, pfn == sfn && rfp.index == rfs.index && rfp.err == rfs.err, "%v mode=%d w=%d find n=%d/%d", spec, mode, workers, pfn, sfn)
+				pfn := dsv.records_next(&rfp, pfout)
+				testing.expectf(t, pfn == sfn && rfp.index == rfs.index && rfp.err == rfs.err, "%v mode=%d w=%d next n=%d/%d", spec, mode, workers, pfn, sfn)
 				for i in 0 ..< min(pfn, sfn) {
-					testing.expectf(t, pfout[i] == sfout[i] && pfans[i] == sfans[i], "%v mode=%d w=%d find[%d]", spec, mode, workers, i)
+					testing.expectf(t, pfout[i] == sfout[i], "%v mode=%d w=%d next[%d]", spec, mode, workers, i)
 				}
 
 				// Scan
@@ -751,14 +747,14 @@ validate_csv_speculative_stress :: proc(t: ^testing.T) {
 		ragged:  bool,
 	}{
 		{{}, false, false, false},
-		{{format = dsv.Dsv_Options{delimiter = ';'}}, false, false, false},
-		{{format = dsv.Dsv_Options{delimiter = ';', comment = '#'}}, true, false, false},
-		{{format = dsv.Dsv_Options{delimiter = ';', comment = '#'}, tolerate = {.Bare_Quote, .Ragged}}, true, true, true},
+		{{format = tape.Dsv_Options{delimiter = ';'}}, false, false, false},
+		{{format = tape.Dsv_Options{delimiter = ';', comment = '#'}}, true, false, false},
+		{{format = tape.Dsv_Options{delimiter = ';', comment = '#'}, tolerate = {.Bare_Quote, .Ragged}}, true, true, true},
 		{{tolerate = {.Bare_Quote}}, false, true, false},
 		{{budget = {memory = 64 * 1024}}, false, false, false},
 	}
 	for tc, ci in cases {
-		dopts, _ := tc.opts.format.(dsv.Dsv_Options)
+		dopts, _ := tc.opts.format.(tape.Dsv_Options)
 		delim := dopts.delimiter if dopts.delimiter != 0 else ','
 		src := build_csv(delim, tc.comment, tc.bare, tc.ragged, giant_cell)
 		defer delete(src)

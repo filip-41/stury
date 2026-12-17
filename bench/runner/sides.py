@@ -8,10 +8,7 @@ from pathlib import Path
 
 from .build import probe_sources, resolve_probe
 from .closure import TreeFiles, closure, probe_imports
-from .trees import MAIN_CHECKOUT, SourceTree, materialize_tree, subject_of
-
-V1_TREE = MAIN_CHECKOUT / "lab" / "v1"
-V1_PROBES = MAIN_CHECKOUT / "lab" / "v1-probes"
+from .trees import SourceTree, materialize_tree, subject_of
 
 
 @dataclasses.dataclass
@@ -40,7 +37,7 @@ def _probe_in(root: Path, name: str) -> tuple[Path, bool] | None:
 
 
 def make_side(spec: str, probe_name: str, probe_src: str, role: str) -> Side:
-    """Resolves one side from its spec (a rev, `worktree`, a directory, `v1`, `cmd:PROGRAM ARGS`).
+    """Resolves one side from its spec (a rev, `worktree`, a directory, `cmd:PROGRAM ARGS`).
 
     `probe_src` is `current` (the checkout's probe), `each` (the probe at the side's own tree) or
     `a=PATH,b=PATH`; `role` (`a` or `b`) picks the path for this side.
@@ -53,15 +50,6 @@ def make_side(spec: str, probe_name: str, probe_src: str, role: str) -> Side:
 
     current_path, current_is_file = resolve_probe(probe_name)
     name = current_path.stem if current_is_file else current_path.name
-    if spec == "v1":
-        if not V1_TREE.is_dir():
-            raise SystemExit(f"--a/--b v1 wants the v1 tree at {V1_TREE}")
-        tree = materialize_tree(str(V1_TREE))
-        found = _probe_in(V1_PROBES, name)
-        side = Side(label="v1", tree=tree, probe_path=found[0] if found else None, is_file=found[1] if found else False)
-        if not found:
-            side.missing.append(f"a v1 port of the probe at {V1_PROBES / name}")
-        return side
 
     tree = materialize_tree(spec)
     side = Side(label=tree.label, tree=tree, probe_path=current_path, is_file=current_is_file,

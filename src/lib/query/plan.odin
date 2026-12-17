@@ -65,7 +65,6 @@ Split_Kind :: enum u8 {
 	Stream,  // each element's answers, in order
 	Collect, // each element's answers collected into one array, then a tail
 	Length,  // the count of the elements, or of each element's answers
-	Reduce,  // the elements folded into one accumulator
 }
 
 Per_Element_Split :: struct {
@@ -152,14 +151,21 @@ Cond_Op :: struct {
 Conditional_Whole :: struct {
 	active:      bool,
 	pred_demand: Source_Demand,
-	cmp:         Simple_Compare,
-	pred_ops:    []Cond_Op, // post-order compound predicate; root is `pred_ops[len(pred_ops) - 1]`
+	pred_ops:    []Cond_Op, // post-order predicate (1-element `.Compare` for simple comparisons); root is `pred_ops[len(pred_ops) - 1]`
 	num_pred:    Numeric_Pred,
 }
 
-// Whether `cw` has a direct tape-level predicate evaluator (single comparison or compound `pred_ops`).
+// Whether `cw` has a direct tape-level predicate evaluator (`pred_ops`).
 conditional_has_fast_pred :: proc "contextless" (cw: ^Conditional_Whole) -> bool {
-	return cw != nil && (cw.cmp.op != .None || len(cw.pred_ops) > 0)
+	return cw != nil && len(cw.pred_ops) > 0
+}
+
+// Returns the single comparison when `cw` is a 1-op `.Compare` predicate.
+conditional_single_cmp :: #force_inline proc "contextless" (cw: ^Conditional_Whole) -> (^Simple_Compare, bool) {
+	if cw != nil && len(cw.pred_ops) == 1 && cw.pred_ops[0].kind == .Compare {
+		return &cw.pred_ops[0].cmp, true
+	}
+	return nil, false
 }
 
 // Conjunctive top-level scalar column filter (`col <op> literal`) for columnar RowGroup/RecordBatch pruning.
@@ -242,7 +248,6 @@ Named_Demand :: struct {
 
 Plan :: struct {
 	main:       Source_Demand,
-	extra:      []Named_Demand,       // other sources the plan listing names, borrowed: the frontend owns their demands and names
 	aux:        []Named_Demand,       // external named sources; nil for single-source queries
 	embeds:     []Embed_Plan_Summary, // embedded `~<lang>(...)` summaries for `--explain`; nil when unused
 	serial_why: []string,             // names of the reasons the program must run on one thread with inputs in order; empty if none
@@ -450,7 +455,6 @@ destroy_aux :: proc(p: ^Plan, alloc: runtime.Allocator) {
 
 destroy_conditional_whole :: proc(cw: ^Conditional_Whole, alloc: runtime.Allocator) {
 	destroy_source_demand(&cw.pred_demand)
-	delete(cw.cmp.path, alloc)
 	for op in cw.pred_ops {
 		delete(op.cmp.path, alloc)
 	}
@@ -463,7 +467,6 @@ destroy_plan :: proc(p: ^Plan) {
 		return
 	}
 	destroy_source_demand(&p.main)
-	delete(p.extra, p.allocator)
 	delete(p.serial_why, p.allocator)
 	destroy_aux(p, p.allocator)
 	for &e in p.embeds {

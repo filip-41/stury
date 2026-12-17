@@ -5,6 +5,7 @@ import "core:io"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "stury:cli"
 import "stury:testkit"
 
@@ -146,7 +147,7 @@ stream_seq_chunk_boundary_and_error_modes :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.stdout, "\x1efalse\n\x1etrue\n")
 
 	// 2. Strict RFC 7464 `--seq` framing & `--to` validation:
-	//    non-RS leading bytes exit 2 across query/check/fmt unless `--skip-bad` (or `--stream-errors`);
+	//    non-RS leading bytes exit 2 across query/check/fmt unless `--skip-bad` (or `--stream --stream-errors`);
 	//    corrupt records AFTER a valid 0x1E still follow RFC 7464 / jq-1.8.2 semantics.
 	not_seq := write_tmp_file(t, dir, "not-a-seq.json", transmute([]u8)string(`{"a":1}`)); defer delete(not_seq)
 	nd_file := write_tmp_file(t, dir, "a.ndjson", transmute([]u8)string("{\"a\":1}\n{\"a\":2}\n")); defer delete(nd_file)
@@ -171,7 +172,7 @@ stream_seq_chunk_boundary_and_error_modes :: proc(t: ^testing.T) {
 		{{"--seq", "check", bad_after_rs}, nil, 5, nil, "", "parse error"},
 		{{"--seq", "fmt", not_seq}, nil, 2, "", "", ""},
 		{{"--seq", "--stream", "-c", ".", nd_file}, nil, 2, "", "", ""},
-		{{"--seq", "--stream-errors", "-c", ".", nd_file}, nil, 5, nil, "Unfinished abandoned text", ""},
+		{{"--seq", "--stream", "--stream-errors", "-c", ".", nd_file}, nil, 5, nil, "Unfinished abandoned text", ""},
 		{{"--seq", "--to", "yaml", "."}, "\x1e{\"a\":1}\n", 2, nil, "", "--seq"},
 		{{"--seq", "--to", "toml", "."}, "\x1e{\"a\":1}\n", 2, nil, "", ""},
 		{{"--seq", "--to", "ndjson", "."}, "\x1e{\"a\":1}\n", 2, nil, "", ""},
@@ -329,8 +330,8 @@ stream_incremental_dups_exact_numbers_and_non_json :: proc(t: ^testing.T) {
 	testing.expect_value(t, rs1.code, 5)
 	testing.expect_value(t, rs1.stdout, "[[0],1]\n[[1],2]\n")
 
-	// `--stream-errors` reports error with exact path and exits 0.
-	rs2 := invoke_str({"-c", "--stream-errors", "."}, `[1,x]`); defer run_out_destroy(&rs2)
+	// `--stream --stream-errors` reports error with exact path and exits 0.
+	rs2 := invoke_str({"-c", "--stream", "--stream-errors", "."}, `[1,x]`); defer run_out_destroy(&rs2)
 	testing.expect_value(t, rs2.code, 0)
 	testing.expect(t, strings.has_prefix(rs2.stdout, "[[0],1]\n[\""), rs2.stdout)
 	testing.expect(t, strings.contains(rs2.stdout, ",[1]]\n"), rs2.stdout)
@@ -401,8 +402,8 @@ stream_strict_utf8_and_surrogates :: proc(t: ^testing.T) {
 	testing.expect_value(t, rok2.code, 0)
 	testing.expect_value(t, rok2.stdout, "[[],\"\uFFFD\"]\n")
 
-	// `--stream-errors` surfaces invalid UTF-8 / lone surrogate as error events.
-	rse := invoke_str({"--stream-errors", "-c", "."}, "\"\\uD800\"\n1\n"); defer run_out_destroy(&rse)
+	// `--stream --stream-errors` surfaces invalid UTF-8 / lone surrogate as error events.
+	rse := invoke_str({"--stream", "--stream-errors", "-c", "."}, "\"\\uD800\"\n1\n"); defer run_out_destroy(&rse)
 	testing.expect_value(t, rse.code, 0)
 	testing.expect(t, strings.contains(rse.stdout, "Invalid escape"), rse.stdout)
 	testing.expect(t, strings.contains(rse.stdout, "[[],1]\n"), rse.stdout)
@@ -528,14 +529,14 @@ stream_dups_refuse_and_stream_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, r_nested.code, 5)
 	testing.expect(t, strings.contains(r_nested.stderr, "Duplicate key"), r_nested.stderr)
 
-	// 2. JSON `--stream-errors --dups refuse` emits an error event and resyncs on the next line.
-	r2 := invoke_str({"--stream-errors", "--dups", "refuse", "-c", "."}, "{\"a\":1,\"a\":2}\n{\"b\":3}\n"); defer run_out_destroy(&r2)
+	// 2. JSON `--stream --stream-errors --dups refuse` emits an error event and resyncs on the next line.
+	r2 := invoke_str({"--stream", "--stream-errors", "--dups", "refuse", "-c", "."}, "{\"a\":1,\"a\":2}\n{\"b\":3}\n"); defer run_out_destroy(&r2)
 	testing.expect_value(t, r2.code, 0)
 	testing.expect(t, strings.contains(r2.stdout, "Duplicate key"), r2.stdout)
 	testing.expect(t, strings.contains(r2.stdout, `[["b"],3]`), r2.stdout)
 
-	// 3. Multi-doc YAML `--stream-errors --dups refuse` emits stream error instead of hard-exiting.
-	r3 := invoke_str({"--from", "yaml", "--stream-errors", "--dups", "refuse", "-c", "."}, "a: 1\na: 2\n---\nb: 3\n"); defer run_out_destroy(&r3)
+	// 3. Multi-doc YAML `--stream --stream-errors --dups refuse` emits stream error instead of hard-exiting.
+	r3 := invoke_str({"--from", "yaml", "--stream", "--stream-errors", "--dups", "refuse", "-c", "."}, "a: 1\na: 2\n---\nb: 3\n"); defer run_out_destroy(&r3)
 	testing.expect_value(t, r3.code, 0)
 	testing.expect(t, strings.contains(r3.stdout, "Duplicate key"), r3.stdout)
 	testing.expect(t, strings.contains(r3.stdout, `[["b"],3]`), r3.stdout)
@@ -555,15 +556,15 @@ stream_errors_all_corrupt_exit_status :: proc(t: ^testing.T) {
 		err_sub:     string,
 	}
 	for ec in ([?]Err_Case{
-		{{"--stream-errors", "-c", "."}, "x", 5, nil, "Invalid numeric literal", "", ""},
+		{{"--stream-errors", "-c", "."}, "x", 2, nil, "", "", "--stream-errors requires --stream"},
 		{{"--stream", "--stream-errors", "-c", "."}, "x", 5, nil, "Invalid numeric literal", "", ""},
-		{{"--stream-errors", "-s", "-c", "."}, "x", 5, nil, "Invalid numeric literal", "", ""},
-		{{"--stream-errors", "-c", "."}, "[1,x]", 0, nil, `[[0],1]`, "Invalid numeric literal", ""},
-		{{"--stream-errors", "-c", "."}, "", 0, "", "", "", ""},
-		{{"--from", "yaml", "--stream-errors", "--dups", "refuse", "-c", "."}, "a: 1\na: 2\n", 5, nil, "Duplicate key", "", ""},
-		{{"--from", "ndjson", "--stream-errors", "-c", "."}, "{\"a\":1}\nxx\n{\"a\":2}\n", 5, nil, "\"record\":2", "", ""},
+		{{"--stream", "--stream-errors", "-s", "-c", "."}, "x", 5, nil, "Invalid numeric literal", "", ""},
+		{{"--stream", "--stream-errors", "-c", "."}, "[1,x]", 0, nil, `[[0],1]`, "Invalid numeric literal", ""},
+		{{"--stream", "--stream-errors", "-c", "."}, "", 0, "", "", "", ""},
+		{{"--from", "yaml", "--stream", "--stream-errors", "--dups", "refuse", "-c", "."}, "a: 1\na: 2\n", 5, nil, "Duplicate key", "", ""},
+		{{"--from", "ndjson", "--stream-errors", "-c", "."}, "{\"a\":1}\nxx\n{\"a\":2}\n", 2, nil, "", "", "--stream-errors requires --stream"},
 		{{"--stream", "--stream-errors", "--skip-bad", "-c", "."}, "x", 2, nil, "", "", "cannot be combined with --skip-bad"},
-		{{"--seq", "--stream-errors", "-c", "."}, "\x1e{\"a\":1}\n{\"a\":2}\n", 0, nil, `[["a"],1]`, "", ""},
+		{{"--seq", "--stream", "--stream-errors", "-c", "."}, "\x1e{\"a\":1}\n{\"a\":2}\n", 0, nil, `[["a"],1]`, "", ""},
 	}) {
 		r := invoke_str(ec.args, ec.input); defer run_out_destroy(&r)
 		testing.expectf(t, r.code == ec.want_code, "args=%v code=%d want=%d stderr=%q", ec.args, r.code, ec.want_code, r.stderr)
@@ -577,18 +578,22 @@ stream_errors_all_corrupt_exit_status :: proc(t: ^testing.T) {
 @(test)
 cli_seq_pipe_prefix_recovery_tail_offset_and_rec_no :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	qpath := join_path(t, dir, "seq_q.jsonl"); defer delete(qpath)
 
 	// Record 1 has a valid leading value `{"a":1}` followed by a malformed tail `{bad` on line 2,
-	// followed by a second clean RS record `{"a":2}`. Prefix recovery with `--skip-bad --stream-errors`
+	// followed by a second clean RS record `{"a":2}`. Prefix recovery with `--skip-bad --quarantine`
 	// must emit `1`, report the tail fault at line 2 (not line 1) with record=2, and then emit `2`.
 	in_bytes := transmute([]u8)string("\x1e{\"a\":1}\n{bad\x1e{\"a\":2}\n")
-	r := invoke_pipe_stdin(t, {"--seq", "--skip-bad", "--stream-errors", "-c", ".a"}, in_bytes)
+	r := invoke_pipe_stdin(t, {"--seq", "--skip-bad", "--quarantine", qpath, "-c", ".a"}, in_bytes)
 	defer run_out_destroy(&r)
 	testing.expect_value(t, r.code, 5)
 	testing.expect(t, strings.contains(r.stdout, "\x1e1\n"), r.stdout)
 	testing.expect(t, strings.contains(r.stdout, "\x1e2\n"), r.stdout)
-	testing.expect(t, strings.contains(r.stdout, `"record":2`), r.stdout)
-	testing.expect(t, strings.contains(r.stdout, `<stdin>:2:`), r.stdout)
+	qraw, qerr := os.read_entire_file_from_path(qpath, context.allocator); testing.expect(t, qerr == nil)
+	defer delete(qraw)
+	testing.expect(t, strings.contains(string(qraw), `"record":2`), string(qraw))
+	testing.expect(t, strings.contains(string(qraw), `<stdin>:2:`), string(qraw))
 	testing.expect(t, strings.contains(r.stderr, `<stdin>:2:`), r.stderr)
 }
 
@@ -755,5 +760,206 @@ cli_fold_and_f3_piped_ndjson_parallel :: proc(t: ^testing.T) {
 		testing.expect_value(t, rls.code, 0)
 		testing.expect_value(t, rlp.stdout, rls.stdout)
 		testing.expect_value(t, rlp.stdout, "{\"id\":1502}\n{\"id\":1503}\n{\"id\":1504}\n")
+	}
+}
+
+@(test)
+cli_agnostic_special_modes_and_piped_framing :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `--jsonpath -n` (null input + `-e` exit status).
+	{
+		r1 := invoke({"--jsonpath", "-n", "$"}); defer run_out_destroy(&r1)
+		testing.expect_value(t, r1.code, 0)
+		testing.expect_value(t, r1.stdout, "null\n")
+
+		r2 := invoke({"--jsonpath", "-n", "-e", "$.a"}); defer run_out_destroy(&r2)
+		testing.expect_value(t, r2.code, 4)
+		testing.expect_value(t, r2.stdout, "")
+	}
+
+	// 2. `--jsonpath -s` on NDJSON, CSV, and YAML.
+	{
+		r_nd := invoke_str({"--from", "ndjson", "--jsonpath", "-s", "$[?@.x > 5].id"}, "{\"id\":1,\"x\":2}\n{\"id\":2,\"x\":10}\n{\"id\":3,\"x\":7}\n")
+		defer run_out_destroy(&r_nd)
+		testing.expectf(t, r_nd.code == 0, "jp -s ndjson: code=%d stderr=%q", r_nd.code, r_nd.stderr)
+		testing.expect_value(t, r_nd.stdout, "2\n3\n")
+
+		r_csv := invoke_str({"--from", "csv", "--infer", "--jsonpath", "-s", "$[?@.x > 5].id"}, "id,x\n1,2\n2,10\n3,7\n")
+		defer run_out_destroy(&r_csv)
+		testing.expectf(t, r_csv.code == 0, "jp -s csv: code=%d stderr=%q", r_csv.code, r_csv.stderr)
+		testing.expect_value(t, r_csv.stdout, "2\n3\n")
+
+		r_yaml := invoke_str({"--from", "yaml", "--jsonpath", "-s", "$[?@.x > 5].id"}, "id: 1\nx: 2\n---\nid: 2\nx: 10\n---\nid: 3\nx: 7\n")
+		defer run_out_destroy(&r_yaml)
+		testing.expectf(t, r_yaml.code == 0, "jp -s yaml: code=%d stderr=%q", r_yaml.code, r_yaml.stderr)
+		testing.expect_value(t, r_yaml.stdout, "2\n3\n")
+	}
+
+	// 3. `--jsonpath --stream` and `--jsonpath --stream --stream-errors` on JSON & YAML.
+	{
+		r_js := invoke_str({"--jsonpath", "--stream", "-c", "$[1]"}, `{"a":1,"b":[2,3]}`)
+		defer run_out_destroy(&r_js)
+		testing.expectf(t, r_js.code == 0, "jp --stream json: code=%d stderr=%q", r_js.code, r_js.stderr)
+		testing.expect_value(t, r_js.stdout, "1\n2\n3\n")
+
+		r_ys := invoke_str({"--from", "yaml", "--jsonpath", "--stream", "-c", "$[1]"}, "a: 1\nb:\n  - 2\n  - 3\n")
+		defer run_out_destroy(&r_ys)
+		testing.expectf(t, r_ys.code == 0, "jp --stream yaml: code=%d stderr=%q", r_ys.code, r_ys.stderr)
+		testing.expect_value(t, r_ys.stdout, "1\n2\n3\n")
+
+		r_jse := invoke_str({"--jsonpath", "--stream", "--stream-errors", "-c", "$"}, `[1,bad]`)
+		defer run_out_destroy(&r_jse)
+		testing.expectf(t, r_jse.code == 0, "jp --stream-errors json: code=%d stderr=%q", r_jse.code, r_jse.stderr)
+		testing.expect(t, strings.has_prefix(r_jse.stdout, "[[0],1]\n[\""), r_jse.stdout)
+		testing.expect(t, strings.contains(r_jse.stdout, ",[1]]\n"), r_jse.stdout)
+
+		r_yse := invoke_str({"--from", "yaml", "--jsonpath", "--stream", "--stream-errors", "--dups", "refuse", "-c", "$"}, "a: 1\na: 2\n---\nb: 3\n")
+		defer run_out_destroy(&r_yse)
+		testing.expectf(t, r_yse.code == 0, "jp --stream-errors yaml: code=%d stderr=%q", r_yse.code, r_yse.stderr)
+		testing.expect(t, strings.contains(r_yse.stdout, "Duplicate key"), r_yse.stdout)
+		testing.expect(t, strings.contains(r_yse.stdout, `[["b"],3]`), r_yse.stdout)
+	}
+
+	// 4. `--sql --stream` (row-streaming + pipeline aggregate + `--stream-errors`).
+	{
+		r_ss := invoke_str({"--sql", "--stream", "-c", "SELECT * FROM _"}, `{"a":1,"b":2}`)
+		defer run_out_destroy(&r_ss)
+		testing.expectf(t, r_ss.code == 0, "sql --stream select *: code=%d stderr=%q", r_ss.code, r_ss.stderr)
+		testing.expect_value(t, r_ss.stdout, "{\"value\":[[\"a\"],1]}\n{\"value\":[[\"b\"],2]}\n{\"value\":[[\"b\"]]}\n")
+
+		r_cnt := invoke_str({"--sql", "--stream", "-c", "SELECT COUNT(*) AS n FROM _"}, `{"a":1,"b":2}`)
+		defer run_out_destroy(&r_cnt)
+		testing.expectf(t, r_cnt.code == 0, "sql --stream count: code=%d stderr=%q", r_cnt.code, r_cnt.stderr)
+		testing.expect_value(t, r_cnt.stdout, "{\"n\":3}\n")
+
+		r_sse := invoke_str({"--sql", "--stream", "--stream-errors", "-c", "SELECT * FROM _"}, `[1,x]`)
+		defer run_out_destroy(&r_sse)
+		testing.expectf(t, r_sse.code == 0, "sql --stream-errors: code=%d stderr=%q", r_sse.code, r_sse.stderr)
+		testing.expect(t, strings.has_prefix(r_sse.stdout, "{\"value\":[[0],1]}\n{\"value\":[\""), r_sse.stdout)
+		testing.expect(t, strings.contains(r_sse.stdout, ",[1]]}\n"), r_sse.stdout)
+
+		r_each := invoke_str({"--each", "--no-filename", "--sql", "--stream", "-c", "SELECT COUNT(*) AS n FROM _"}, `{"a":1,"b":2}`)
+		defer run_out_destroy(&r_each)
+		testing.expectf(t, r_each.code == 0, "each sql --stream count: code=%d stderr=%q", r_each.code, r_each.stderr)
+		testing.expect_value(t, r_each.stdout, "{\"n\":3}\n")
+	}
+
+	// 5. Piped JSONC and JSON5 `.Seq` streaming.
+	{
+		jc_seq := "\x1e/* c1 */ {\"a\":1,}\n\x1e// c2\n{\"a\":2}\n"
+		r_jc := invoke_pipe_stdin(t, {"--from", "jsonc", "--seq", "-c", ".a"}, transmute([]u8)string(jc_seq))
+		defer run_out_destroy(&r_jc)
+		testing.expectf(t, r_jc.code == 0, "piped jsonc --seq: code=%d stderr=%q", r_jc.code, r_jc.stderr)
+		testing.expect_value(t, r_jc.stdout, "\x1e1\n\x1e2\n")
+
+		j5_seq := "\x1e{a:10,}\n\x1e{a:20,}\n"
+		r_j5 := invoke_pipe_stdin(t, {"--from", "json5", "--seq", "-c", ".a"}, transmute([]u8)string(j5_seq))
+		defer run_out_destroy(&r_j5)
+		testing.expectf(t, r_j5.code == 0, "piped json5 --seq: code=%d stderr=%q", r_j5.code, r_j5.stderr)
+		testing.expect_value(t, r_j5.stdout, "\x1e10\n\x1e20\n")
+	}
+
+	// 6. Piped CSV streaming: `#` comments, quoted multiline fields (`""\n`), `--skip-bad`,
+	//    `--to csv` header emitted ONLY ONCE across multi-batch pipe, and `--grow-header`.
+	{
+		csv_src := "# leading comment\na,b\n1,\"hello \"\"world\"\"\nline2\"\n# mid comment\n2,\"ok\"\n"
+		r_csv := invoke_pipe_stdin(t, {"--from", "csv", "--comment", "#", "-c", "."}, transmute([]u8)string(csv_src), chunk_size = 16, chunk_delay = 2 * time.Millisecond)
+		defer run_out_destroy(&r_csv)
+		testing.expectf(t, r_csv.code == 0, "piped csv comments+multiline: code=%d stderr=%q", r_csv.code, r_csv.stderr)
+		testing.expect_value(t, r_csv.stdout, "{\"a\":\"1\",\"b\":\"hello \\\"world\\\"\\nline2\"}\n{\"a\":\"2\",\"b\":\"ok\"}\n")
+
+		csv_bad := "a,b\n1,2\n3,\"unclosed\n"
+		r_skip := invoke_pipe_stdin(t, {"--from", "csv", "--skip-bad", "-c", "."}, transmute([]u8)string(csv_bad))
+		defer run_out_destroy(&r_skip)
+		testing.expect_value(t, r_skip.code, 5)
+		testing.expect_value(t, r_skip.stdout, "{\"a\":\"1\",\"b\":\"2\"}\n")
+		testing.expect(t, strings.contains(r_skip.stderr, "1 bad record skipped"), r_skip.stderr)
+
+		// Multi-batch piped `--from csv --to csv`: header `a,b` must appear ONLY ONCE.
+		csv_multi := "a,b\n1,2\n3,4\n5,6\n7,8\n9,10\n"
+		r_to := invoke_pipe_stdin(t, {"--from", "csv", "--to", "csv", "."}, transmute([]u8)string(csv_multi), chunk_size = 10, chunk_delay = 3 * time.Millisecond)
+		defer run_out_destroy(&r_to)
+		testing.expectf(t, r_to.code == 0, "piped csv --to csv: code=%d stderr=%q", r_to.code, r_to.stderr)
+		testing.expect_value(t, r_to.stdout, csv_multi)
+
+		// Direct projection `--to csv` across multi-batch NDJSON pipe: header emitted ONLY ONCE.
+		nd_multi := "{\"a\":1,\"b\":2}\n{\"a\":3,\"b\":4}\n{\"a\":5,\"b\":6}\n{\"a\":7,\"b\":8}\n"
+		r_nd_to := invoke_pipe_stdin(t, {"--from", "ndjson", "--to", "csv", "{a, b}"}, transmute([]u8)string(nd_multi), chunk_size = 16, chunk_delay = 3 * time.Millisecond)
+		defer run_out_destroy(&r_nd_to)
+		testing.expectf(t, r_nd_to.code == 0, "piped ndjson --to csv: code=%d stderr=%q", r_nd_to.code, r_nd_to.stderr)
+		testing.expect_value(t, r_nd_to.stdout, "a,b\n1,2\n3,4\n5,6\n7,8\n")
+
+		// `--grow-header` on piped NDJSON across multiple chunks merges late columns cleanly.
+		nd_grow := "{\"a\":1}\n{\"a\":2,\"b\":3}\n{\"a\":4,\"c\":5}\n"
+		r_grow := invoke_pipe_stdin(t, {"--from", "ndjson", "--to", "csv", "--grow-header", "."}, transmute([]u8)string(nd_grow), chunk_size = 10, chunk_delay = 3 * time.Millisecond)
+		defer run_out_destroy(&r_grow)
+		testing.expectf(t, r_grow.code == 0, "piped --grow-header: code=%d stderr=%q", r_grow.code, r_grow.stderr)
+		testing.expect_value(t, r_grow.stdout, "a,b,c\n1,,\n2,3,\n4,,5\n")
+	}
+
+	// 7. Regression coverage for piped `.Json_Values`, `--each --sql`, SQL `--stream` early stop,
+	//    CSV `--skip-bad` header parity, mid-stream BOM, and piped CSV `--dups first`.
+	{
+		// Piped JSON values `input_line_number` stays 1, 2, 3.
+		r_ln := invoke_pipe_stdin(t, {"input_line_number"}, transmute([]u8)string("1\n2\n3\n"))
+		defer run_out_destroy(&r_ln)
+		testing.expectf(t, r_ln.code == 0, "piped input_line_number: code=%d stderr=%q", r_ln.code, r_ln.stderr)
+		testing.expect_value(t, r_ln.stdout, "1\n2\n3\n")
+
+		// Piped JSON values with `--skip-bad` on `.Projection_Direct` (`.a`) skips corrupt record.
+		r_sb := invoke_pipe_stdin(t, {"--skip-bad", "-c", ".a"}, transmute([]u8)string("{\"a\":1,}\n{\"a\":2}\n"))
+		defer run_out_destroy(&r_sb)
+		testing.expect_value(t, r_sb.code, 5)
+		testing.expect_value(t, r_sb.stdout, "2\n")
+		testing.expect(t, strings.contains(r_sb.stderr, "1 bad record skipped"), r_sb.stderr)
+
+		// `--each --sql 'SELECT 1 AS x'` executes without blocking on stdin.
+		r_esql := invoke({"--each", "-c", "--sql", "SELECT 1 AS x"})
+		defer run_out_destroy(&r_esql)
+		testing.expectf(t, r_esql.code == 0, "--each --sql SELECT 1: code=%d stderr=%q", r_esql.code, r_esql.stderr)
+		testing.expect_value(t, r_esql.stdout, "{\"x\":1}\n")
+
+		// `--sql --stream -e 'SELECT * FROM _ LIMIT 0'` exits 4 (empty under `-e`).
+		r_lim0 := invoke_str({"--sql", "--stream", "-e", "SELECT * FROM _ LIMIT 0"}, `{"a":1,"b":2}`)
+		defer run_out_destroy(&r_lim0)
+		testing.expectf(t, r_lim0.code == 4, "--sql --stream -e LIMIT 0: code=%d stdout=%q stderr=%q", r_lim0.code, r_lim0.stdout, r_lim0.stderr)
+		testing.expect_value(t, r_lim0.stdout, "")
+
+		// Regular CSV file vs piped CSV `--skip-bad --quarantine` report identical 1-based data record number.
+		dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+		csv_bad_src := "a,b\n1,2\n3,\"unclosed\n"
+		csv_bad_f := write_tmp_file(t, dir, "bad_recno.csv", transmute([]u8)string(csv_bad_src)); defer delete(csv_bad_f)
+		q_f := join_path(t, dir, "q_f.jsonl"); defer delete(q_f)
+		q_p := join_path(t, dir, "q_p.jsonl"); defer delete(q_p)
+		r_csv_f := invoke({"--skip-bad", "--quarantine", q_f, "-c", ".", csv_bad_f}); defer run_out_destroy(&r_csv_f)
+		r_csv_p := invoke_pipe_stdin(t, {"--from", "csv", "--skip-bad", "--quarantine", q_p, "-c", "."}, transmute([]u8)string(csv_bad_src)); defer run_out_destroy(&r_csv_p)
+		testing.expect_value(t, r_csv_f.code, 5)
+		testing.expect_value(t, r_csv_p.code, 5)
+		qf_raw, qf_err := os.read_entire_file_from_path(q_f, context.allocator); testing.expect(t, qf_err == nil); defer delete(qf_raw)
+		qp_raw, qp_err := os.read_entire_file_from_path(q_p, context.allocator); testing.expect(t, qp_err == nil); defer delete(qp_raw)
+		testing.expect(t, strings.contains(string(qf_raw), `"record":2`), string(qf_raw))
+		testing.expect(t, strings.contains(string(qp_raw), `"record":2`), string(qp_raw))
+
+		// Double leading BOM on piped `--seq --skip-bad` is reported as a bad record rather than silently stripped.
+		dbl_bom_seq := []u8{0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF, 0x1E, '{', '"', 'a', '"', ':', '1', '}', '\n'}
+		r_seq_bom := invoke_pipe_stdin(t, {"--seq", "--skip-bad", "-c", ".a"}, dbl_bom_seq); defer run_out_destroy(&r_seq_bom)
+		testing.expect_value(t, r_seq_bom.code, 5)
+		testing.expect_value(t, r_seq_bom.stdout, "\x1e1\n")
+		testing.expect(t, strings.contains(r_seq_bom.stderr, "1 bad record skipped"), r_seq_bom.stderr)
+
+		// Piped CSV `--dups first --to csv` across multiple batches emits header only once.
+		csv_dup_multi := "a,a\n1,2\n3,4\n5,6\n7,8\n"
+		r_dup_to := invoke_pipe_stdin(t, {"--from", "csv", "--dups", "first", "--to", "csv", "."}, transmute([]u8)string(csv_dup_multi), chunk_size = 8, chunk_delay = 3 * time.Millisecond)
+		defer run_out_destroy(&r_dup_to)
+		testing.expectf(t, r_dup_to.code == 0, "piped csv --dups first --to csv: code=%d stderr=%q", r_dup_to.code, r_dup_to.stderr)
+		testing.expect_value(t, r_dup_to.stdout, "a\n1\n3\n5\n7\n")
+
+		// Headerless piped CSV preserves literal mid-stream UTF-8 BOM on batch > 0.
+		csv_mid_bom := []u8{'1', ',', '2', '\n', 0xEF, 0xBB, 0xBF, '3', ',', '4', '\n'}
+		r_mid_bom := invoke_pipe_stdin(t, {"--from", "csv", "--no-header", "-c", "."}, csv_mid_bom, chunk_size = 4, chunk_delay = 3 * time.Millisecond)
+		defer run_out_destroy(&r_mid_bom)
+		testing.expectf(t, r_mid_bom.code == 0, "piped csv mid-stream BOM: code=%d stderr=%q", r_mid_bom.code, r_mid_bom.stderr)
+		testing.expect_value(t, r_mid_bom.stdout, "[\"1\",\"2\"]\n[\"\uFEFF3\",\"4\"]\n")
 	}
 }

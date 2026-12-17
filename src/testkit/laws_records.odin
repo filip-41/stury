@@ -16,7 +16,7 @@ Binary_Records_Read :: struct {
 }
 
 // Reads records of `src` under `framing` (optionally at container path `at`), verifying agreement across
-// `records_validate`, `records_find`, and `records_scan` against `reads.build`.
+// `records_validate`, `records_next`, and `records_scan` against `reads.build`.
 read_binary_records :: proc(
 	t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, framing: tape.Framing,
 	opts := tape.Options{}, at: []tape.Step = nil, loc := #caller_location,
@@ -29,9 +29,8 @@ read_binary_records :: proc(
 	}
 	defer tape.destroy_records(r)
 	out: [2]tape.Record
-	every: [2]tape.Span_Answer
 	for {
-		n := tape.records_find(r, nil, out[:], every[:])
+		n := tape.records_next(r, out[:])
 		for rec in out[:n] {
 			testing.expectf(t, rec.err == nil, "record at %d: %v", rec.lo, rec.err, loc = loc)
 			append(&spans, [2]u64{rec.lo, rec.hi})
@@ -54,15 +53,13 @@ read_binary_records :: proc(
 	fr, ferr := reads.records(f, src, framing, opts, at, context.allocator)
 	if testing.expect(t, ferr == nil, loc = loc) {
 		defer tape.destroy_records(fr)
-		answers: [1]tape.Span_Answer
 		fout: [1]tape.Record
 		k := 0
-		for tape.records_find(fr, {}, fout[:], answers[:]) == 1 {
-			testing.expectf(t, k < len(spans) && fout[0].lo == spans[k][0] && fout[0].hi == spans[k][1], "find record %d: %v", k, fout[0], loc = loc)
-			testing.expectf(t, answers[0].lo == fout[0].lo && answers[0].hi == fout[0].hi, "find answer %d: %v", k, answers[0], loc = loc)
+		for tape.records_next(fr, fout[:]) == 1 {
+			testing.expectf(t, k < len(spans) && fout[0].lo == spans[k][0] && fout[0].hi == spans[k][1], "next record %d: %v", k, fout[0], loc = loc)
 			k += 1
 		}
-		testing.expectf(t, k == len(spans) && same_refusal(fr.err, r.err), "find: %d records, %v", k, fr.err, loc = loc)
+		testing.expectf(t, k == len(spans) && same_refusal(fr.err, r.err), "next: %d records, %v", k, fr.err, loc = loc)
 	}
 	demand, _ := tape.demand_of([][]tape.Step{{}}, allocator = context.temp_allocator)
 	sr, serr := reads.records(f, src, framing, opts, at, context.allocator)
@@ -81,24 +78,22 @@ read_binary_records :: proc(
 	return
 }
 
-// How a records law reads each record: judged, with the answer of `path`, or with the document of `demand`.
+// How a records law reads each record: judged, framed, or with the document of `demand`.
 @(private = "file")
 Records_Read :: struct {
 	how:    enum u8 {
 		Validate,
-		Find,
+		Next,
 		Scan,
 	},
-	path:   []tape.Step,
 	demand: ^tape.Demand,
 	read:   tape.Read_Options,
 }
 
-// What a read of a text's records gave: each record, the answer or document of each, and why the records ended.
+// What a read of a text's records gave: each record, the document of each, and why the records ended.
 @(private = "file")
 Records_Got :: struct {
 	records: [dynamic]tape.Record,
-	answers: [dynamic]tape.Span_Answer,
 	docs:    [dynamic]tape.Document,
 	err:     tape.Error,
 }
@@ -109,7 +104,6 @@ records_got_reset :: proc(g: ^Records_Got) {
 		tape.destroy(&d)
 	}
 	clear(&g.records)
-	clear(&g.answers)
 	clear(&g.docs)
 	g.err = nil
 }
@@ -120,7 +114,6 @@ records_got_free :: proc(g: ^Records_Got) {
 		tape.destroy(&d)
 	}
 	delete(g.records)
-	delete(g.answers)
 	delete(g.docs)
 }
 
@@ -136,10 +129,8 @@ records_batch :: proc(r: ^tape.Records, how: Records_Read, got: ^Records_Got) ->
 	switch how.how {
 	case .Validate:
 		n = tape.records_validate(r, out[:])
-	case .Find:
-		answers: [RECORDS_BATCH]tape.Span_Answer
-		n = tape.records_find(r, how.path, out[:], answers[:], how.read)
-		append(&got.answers, ..answers[:n])
+	case .Next:
+		n = tape.records_next(r, out[:])
 	case .Scan:
 		docs: [RECORDS_BATCH]tape.Document
 		n = tape.records_scan(r, how.demand, out[:], docs[:], how.read)
@@ -256,15 +247,9 @@ records_pieces_agree_cuts :: proc(t: ^testing.T, base: Piece_Run, cuts_list: [][
 	}
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	unique_cuts := dedup_cuts(cuts_list)
+	_ = paths
 	reads := make([dynamic]Records_Read, context.temp_allocator)
-	append(&reads, Records_Read{})
-	empty_find_idx := -1
-	for path in paths {
-		if empty_find_idx < 0 && len(path) == 0 {
-			empty_find_idx = len(reads)
-		}
-		append(&reads, Records_Read{how = .Find, path = path}, Records_Read{how = .Find, path = path, read = {stop_early = true}})
-	}
+	append(&reads, Records_Read{how = .Validate}, Records_Read{how = .Next})
 	if demand != nil {
 		append(&reads, Records_Read{how = .Scan, demand = demand}, Records_Read{how = .Scan, demand = demand, read = {stop_early = true}})
 	}
@@ -272,19 +257,14 @@ records_pieces_agree_cuts :: proc(t: ^testing.T, base: Piece_Run, cuts_list: [][
 	defer records_got_free(&got)
 	val_kept: Records_Got
 	defer records_got_free(&val_kept)
-	for how, hi in reads {
+	for how in reads {
 		whole := records_read(base, framing, how, false, at)
 		defer records_got_free(&whole)
-		if how.how == .Validate && base.opts.dups != .All {
-			if empty_find_idx >= 0 {
-				// Defer the fault-keeping check until the empty-path `Find` run computes `every` once.
-				val_kept.err = whole.err
-				resize(&val_kept.records, len(whole.records))
-				copy(val_kept.records[:], whole.records[:])
-			} else {
-				validate_keeps_faults(t, base, framing, &whole, at, name) or_return
-			}
-		} else if hi == empty_find_idx && base.opts.dups != .All {
+		if how.how == .Validate {
+			val_kept.err = whole.err
+			resize(&val_kept.records, len(whole.records))
+			copy(val_kept.records[:], whole.records[:])
+		} else if how.how == .Next {
 			validate_keeps_faults_against(t, base, framing, &val_kept, &whole, at, name) or_return
 		}
 		for cuts in unique_cuts {
@@ -292,14 +272,14 @@ records_pieces_agree_cuts :: proc(t: ^testing.T, base: Piece_Run, cuts_list: [][
 			run := base
 			run.cuts = cuts
 			records_read_into(run, framing, how, true, &got, at)
-			ok := got.err == whole.err && len(got.records) == len(whole.records) && slice.equal(got.answers[:], whole.answers[:])
+			ok := got.err == whole.err && len(got.records) == len(whole.records)
 			for k := 0; ok && k < len(got.records); k += 1 {
 				a, b := got.records[k], whole.records[k]
 				ok = a.lo == b.lo && a.hi == b.hi && a.err == b.err && a.key == b.key
 				ok = ok && (how.how != .Scan || same_documents(got.docs[k], whole.docs[k]))
 			}
 			if !ok {
-				testing.expectf(t, false, "%s %v cut %v: records %v at %v %v %v: %v records, %v, whole %v records, %v", name, run.f.name, run.cuts, framing, at, how.how, how.path, len(got.records), got.err, len(whole.records), whole.err)
+				testing.expectf(t, false, "%s %v cut %v: records %v at %v %v: %v records, %v, whole %v records, %v", name, run.f.name, run.cuts, framing, at, how.how, len(got.records), got.err, len(whole.records), whole.err)
 				return false
 			}
 		}
@@ -307,11 +287,11 @@ records_pieces_agree_cuts :: proc(t: ^testing.T, base: Piece_Run, cuts_list: [][
 	return true
 }
 
-// Whether the records a validate kept, those that do not read, are the records of a find with no path whose error is
-// set, in order and ending alike. A find refuses `.All`, which a validate takes.
+// Whether the records a validate kept, those that do not read, are the records of `records_next` whose error is
+// set, in order and ending alike.
 @(private = "file")
 validate_keeps_faults :: proc(t: ^testing.T, run: Piece_Run, framing: tape.Framing, kept: ^Records_Got, at: []tape.Step, name: string) -> bool {
-	every := records_read(run, framing, {how = .Find}, false, at)
+	every := records_read(run, framing, {how = .Next}, false, at)
 	defer records_got_free(&every)
 	return validate_keeps_faults_against(t, run, framing, kept, &every, at, name)
 }
@@ -377,16 +357,14 @@ moved_error :: proc(err: tape.Error, by: i64) -> tape.Error {
 // own text's scan does. A text with no record has nothing to compare.
 @(private = "file")
 records_alone_check :: proc(t: ^testing.T, run: Piece_Run, alone: Alone, how: Records_Read, own_demands: ^[2]tape.Demand, pieces: bool, name: string) -> bool {
-	// A validate keeps only the records that do not read, so every record's verdict is a find's with no path, of which
+	// A validate keeps only the records that do not read, so every record's verdict is `records_next`'s, of which
 	// the validate's must be those that do not read.
 	read := how
 	if how.how == .Validate {
-		read = {how = .Find}
-		if run.opts.dups != .All {
-			kept := records_read(run, alone.framing, how, pieces)
-			defer records_got_free(&kept)
-			validate_keeps_faults(t, run, alone.framing, &kept, nil, name) or_return
-		}
+		read = {how = .Next}
+		kept := records_read(run, alone.framing, how, pieces)
+		defer records_got_free(&kept)
+		validate_keeps_faults(t, run, alone.framing, &kept, nil, name) or_return
 	}
 	got := records_read(run, alone.framing, read, pieces)
 	defer records_got_free(&got)
@@ -407,30 +385,13 @@ records_alone_check :: proc(t: ^testing.T, run: Piece_Run, alone: Alone, how: Re
 		text := slice.concatenate([][]u8{head, run.src[rec.lo:rec.hi]}, context.temp_allocator)
 		// The own text holds the first record's line before a later record, which is then its row 1.
 		row := 1 if alone.head == .First_Record && k > 0 else 0
-		own_path := how.path
-		if alone.rows {
-			own_path = slice.concatenate([][]tape.Step{{tape.Index(row)}, how.path}, context.temp_allocator)
-		}
 		by := i64(rec.lo) - i64(len(head))
 		want: tape.Error
 		same := true
 		detail: string
 		switch how.how {
-		case .Validate:
+		case .Validate, .Next:
 			want = run.reads.validate(run.f, text, run.opts, context.allocator)
-		case .Find:
-			a, err := run.reads.find(run.f, text, own_path, how.read, run.opts, context.allocator)
-			want = err
-			if err == nil && rec.err == nil {
-				got_answer := got.answers[k]
-				same = a.outcome == got_answer.outcome && a.kind == got_answer.kind
-				same &&= a.outcome != .Found || string(text[a.lo:a.hi]) == string(run.src[got_answer.lo:got_answer.hi])
-				if !same {
-					got_span := run.src[got_answer.lo:got_answer.hi] if got_answer.outcome == .Found else nil
-					want_span := text[a.lo:a.hi] if a.outcome == .Found else nil
-					detail = fmt.tprintf("answer %v %q, own text's %v %q", got_answer, got_span, a, want_span)
-				}
-			}
 		case .Scan:
 			d, err := run.reads.scan(run.f, text, &own_demands[row], how.read, run.opts, context.allocator)
 			defer tape.destroy(&d)
@@ -448,23 +409,20 @@ records_alone_check :: proc(t: ^testing.T, run: Piece_Run, alone: Alone, how: Re
 		if how.read.stop_early && rec.err == nil && want != nil {
 			continue
 		}
-		if !testing.expectf(t, same_refusal(rec.err, moved_error(want, by)) && same, "%s %v cut %v pieces %v: %v %v %v record %d %q: reads as %v, its own text as %v, %s", name, run.f.name, run.cuts, pieces, how.how, how.path, how.read, k, string(text), rec.err, want, detail) {
+		if !testing.expectf(t, same_refusal(rec.err, moved_error(want, by)) && same, "%s %v cut %v pieces %v: %v %v record %d %q: reads as %v, its own text as %v, %s", name, run.f.name, run.cuts, pieces, how.how, how.read, k, string(text), rec.err, want, detail) {
 			return false
 		}
 	}
 	return true
 }
 
-// Whether every record's answers equal the whole-text answers of that record's own text, for the verdict, each of
-// `paths` found with and without `stop_early`, and the scan of all of them, whole and read in the windows `run.cuts`
-// cut. Returns false after reporting the first record that differs.
+// Whether every record's answers equal the whole-text answers of that record's own text, for the verdict and the scan
+// of all of `paths`, whole and read in the windows `run.cuts` cut. Returns false after reporting the first record that
+// differs.
 records_alone_agree :: proc(t: ^testing.T, run: Piece_Run, alone: Alone, paths: [][]tape.Step, name: string) -> bool {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	reads := make([dynamic]Records_Read, context.temp_allocator)
-	append(&reads, Records_Read{})
-	for path in paths {
-		append(&reads, Records_Read{how = .Find, path = path}, Records_Read{how = .Find, path = path, read = {stop_early = true}})
-	}
+	append(&reads, Records_Read{how = .Validate})
 	demand, derr := tape.demand_of(paths, nil, nil, run.f.facts != {})
 	defer tape.destroy(&demand)
 	own_demands: [2]tape.Demand
@@ -550,19 +508,17 @@ records_parallel_validate_agree :: proc(
 	return rs.index, rs.err
 }
 
-// Serial-vs-parallel parity check for `records_find` across batched calls.
-records_parallel_find_agree :: proc(
+// Serial-vs-parallel parity check for `records_next` across batched calls.
+records_parallel_next_agree :: proc(
 	t: ^testing.T,
 	reads: ^tape.Reads,
 	f: ^tape.Format,
 	src: []u8,
 	framing: tape.Framing,
-	path: []tape.Step,
 	runner: ^tape.Runner,
 	batch_size := 256,
 	label := "",
 	opts := tape.Options{},
-	read := tape.Read_Options{},
 	loc := #caller_location,
 ) -> (total: int) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
@@ -577,19 +533,17 @@ records_parallel_find_agree :: proc(
 	}
 	out_s := make([]tape.Record, batch_size, context.temp_allocator)
 	out_p := make([]tape.Record, batch_size, context.temp_allocator)
-	ans_s := make([]tape.Span_Answer, batch_size, context.temp_allocator)
-	ans_p := make([]tape.Span_Answer, batch_size, context.temp_allocator)
 	for {
-		ns := tape.records_find(rs, path, out_s, ans_s, read)
-		np := tape.records_find(rp, path, out_p, ans_p, read)
+		ns := tape.records_next(rs, out_s)
+		np := tape.records_next(rp, out_p)
 		testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err,
-			"%s find: serial=(%d idx=%d pos=%d err=%v) par=(%d idx=%d pos=%d err=%v)",
+			"%s next: serial=(%d idx=%d pos=%d err=%v) par=(%d idx=%d pos=%d err=%v)",
 			label, ns, rs.index, rs.pos, rs.err, np, rp.index, rp.pos, rp.err, loc = loc)
 		if ns != np {
 			break
 		}
 		for i in 0 ..< ns {
-			testing.expectf(t, out_s[i] == out_p[i] && ans_s[i] == ans_p[i], "%s find[%d] mismatch", label, i, loc = loc)
+			testing.expectf(t, out_s[i] == out_p[i], "%s next[%d] mismatch", label, i, loc = loc)
 		}
 		total += ns
 		if ns < batch_size {

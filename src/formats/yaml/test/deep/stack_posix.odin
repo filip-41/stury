@@ -60,7 +60,7 @@ read_deep_flow :: proc(read: int, text: []u8) -> bool {
 	opts := yaml.Options{budget = {depth = 200_000}}
 	if read < testkit.DEEP_CORE_READS {
 		at: []tape.Step
-		if read == 6 {
+		if read == 5 {
 			n := (len(text) - 5) / 2
 			at = make([]tape.Step, n, context.temp_allocator)
 			at[0] = tape.Name("a")
@@ -70,7 +70,7 @@ read_deep_flow :: proc(read: int, text: []u8) -> bool {
 		}
 		return testkit.deep_core_read(
 			read, yaml.reads(.Yaml_1_2), yaml.as(.Yaml_1_2), text, opts,
-			{tape.Name("a")}, {{tape.Name("a")}},
+			{{tape.Name("a")}},
 			{{tape.Descend{}, tape.Index(0)}, {tape.Descend{}, tape.Name("a")}},
 			.Elements, at,
 		)
@@ -83,8 +83,8 @@ read_deep_flow :: proc(read: int, text: []u8) -> bool {
 		return err == nil
 	case:
 		doc, err := yaml.build(text, .Yaml_1_2, opts)
-		defer yaml.destroy(&doc)
-		a, _ := yaml.member({&doc, nil}, yaml.ROOT, "a")
+		defer tape.destroy(&doc)
+		a, _ := tape.member({&doc, nil}, tape.ROOT, "a")
 		end, ok := yaml.as(.Yaml_1_2).close_end(&doc, a)
 		return err == nil && ok && end == u64(len(text) - 1)
 	}
@@ -98,7 +98,7 @@ read_deep_block_and_ops :: proc(read: int, text: []u8) -> bool {
 		return yaml.validate(text, .Yaml_1_2, opts) == nil
 	case 1:
 		doc, err := yaml.build(text, .Yaml_1_2, opts)
-		defer yaml.destroy(&doc)
+		defer tape.destroy(&doc)
 		if err != nil {
 			return false
 		}
@@ -118,7 +118,7 @@ read_deep_block_and_ops :: proc(read: int, text: []u8) -> bool {
 		return res.valid
 	case:
 		doc, err := yaml.build(text, .Yaml_1_2, opts)
-		defer yaml.destroy(&doc)
+		defer tape.destroy(&doc)
 		if err != nil {
 			return false
 		}
@@ -128,7 +128,7 @@ read_deep_block_and_ops :: proc(read: int, text: []u8) -> bool {
 		}
 		defer yaml.edit_destroy(&ov)
 		// Walk down to deep leaf and replace it cleanly in 1 MiB stack!
-		cur := yaml.ROOT
+		cur := tape.ROOT
 		for doc.nodes[cur].kind == .Array || doc.nodes[cur].kind == .Object {
 			cur += 1 if doc.nodes[cur].kind == .Array else 2
 		}
@@ -174,7 +174,7 @@ deep_block_map_runs_in_one_mib :: proc(t: ^testing.T) {
 			return yaml.validate(src, .Yaml_1_2, opts) == nil
 		}
 		doc, err := yaml.build(src, .Yaml_1_2, opts)
-		defer yaml.destroy(&doc)
+		defer tape.destroy(&doc)
 		return err == nil && len(doc.nodes) == 12_000 * 2 + 1
 	}
 	testkit.expect_reads_on_thread(t, 1 << 20, 2, text, "yaml block map 12k", read_map)

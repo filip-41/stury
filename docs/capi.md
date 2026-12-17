@@ -8,16 +8,16 @@ Build a native shared library with Odin (requires Odin `dev-2026-12-bf8d7f893` /
 
 ```sh
 # macOS
-odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed -out:build/libstury.dylib
+odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed -out:build/capi/libstury.dylib
 
 # Linux
-odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed -out:build/libstury.so
+odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed -out:build/capi/libstury.so
 
 # Windows
-odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed -out:build/stury.dll
+odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed -out:build/capi/stury.dll
 ```
 
-For static linking, use `make build-capi-static` (writes `build/capi/libstury.a`) or replace `-build-mode:shared` with `-build-mode:static` (`build/libstury.a` / `build/stury.lib`). When linking `libstury.a` into a C/C\+\+ binary, pass `-pthread` on macOS or `-pthread -lm -ldl` on Linux.
+For static linking, use `make build-capi-static` (writes `build/capi/libstury.a`) or replace `-build-mode:shared` with `-build-mode:static` (`build/capi/libstury.a` / `build/capi/stury.lib`). When linking `libstury.a` into a C/C\+\+ binary, pass `-pthread` on macOS or `-pthread -lm -ldl` on Linux.
 
 Run the C99, C11, C\+\+11, static archive (`libstury.a`), Python `ctypes`, and Clang ASan FFI tests:
 
@@ -42,13 +42,13 @@ const char *stury_version(void);     /* returns static NUL-terminated "0.4.5" */
 - **Caller arena (`stury_arena_t`)**: Created with `stury_arena_new()`, reused with `stury_arena_reset(a)`, and destroyed with `stury_arena_free(a)`.
   - Output byte buffers returned by `stury_write`, `stury_fmt_range`, `stury_overlay_commit`, `stury_inspect`, `stury_schema_check` (when `out_errors_json != NULL`), `stury_schema_infer`, `stury_schema_diff`, `stury_diff`, `stury_zstd_decompress`, and `stury_zstd_compress` are allocated inside `a` and remain valid until `stury_arena_reset(a)` or `stury_arena_free(a)`. These buffer-producing calls require a non-`NULL` arena.
   - Formatted error messages (`stury_err_t.message`) are also copied into `a`. On all calls other than the buffer-producing calls above, passing `a == NULL` is allowed and falls back to static NUL-terminated error strings.
-- **Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`, `stury_jq_t`, `stury_jsonpath_t`, `stury_sql_t`, `stury_xpath_t`, `stury_html_rewriter_t`, `stury_zstd_dict_t`)**: Allocated on the library allocator and freed independently with their matching `*_free` function. Calling `stury_arena_reset(a)` or `stury_arena_free(a)` never invalidates these handles.
+- **Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`, `stury_query_t`, `stury_html_rewriter_t`, `stury_zstd_dict_t`)**: Allocated on the library allocator and freed independently with their matching `*_free` function. Calling `stury_arena_reset(a)` or `stury_arena_free(a)` never invalidates these handles.
 - **Borrowing contracts**:
   - `stury_doc_t` borrows the caller's `src` byte buffer; keep `src` alive until `stury_doc_free(doc)`.
   - `stury_overlay_t` borrows its base `stury_doc_t`; keep `doc` alive until `stury_overlay_free(ov)`.
-  - Callback slices (`bytes`, `norm_path`) passed to `stury_emit_fn` and `stury_jsonpath_emit_fn` are valid only for the duration of that callback invocation and are **not** guaranteed to be NUL-terminated; copy `len` bytes if retaining them.
+  - Callback slices (`bytes`) passed to `stury_emit_fn` are valid only for the duration of that callback invocation and are **not** guaranteed to be NUL-terminated; copy `len` bytes if retaining them.
 - **Thread safety**:
-  - Built `stury_doc_t`, compiled `stury_schema_t`, `stury_jq_t`, `stury_jsonpath_t`, `stury_sql_t`, `stury_xpath_t`, and parsed `stury_zstd_dict_t` are immutable and safe to share concurrently across threads.
+  - Built `stury_doc_t`, compiled `stury_schema_t`, `stury_query_t`, and parsed `stury_zstd_dict_t` are immutable and safe to share concurrently across threads.
   - Distinct `stury_arena_t`, `stury_overlay_t`, and `stury_html_rewriter_t` handles may be used concurrently from different threads; do not mutate the same arena, overlay, or rewriter concurrently without external synchronization.
 
 ## Errors and budgets
@@ -178,13 +178,10 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 - **Version**: `stury_version`
 - **Arena**: `stury_arena_new`, `stury_arena_reset`, `stury_arena_free`
 - **Formats**: `stury_format_by_name`, `stury_format_of_path`, `stury_format_detect`, `stury_format_caps`, `stury_format_facts`
-- **Documents, inspection, & formatting**: `stury_validate`, `stury_build`, `stury_inspect`, `stury_doc_free`, `stury_doc_facts`, `stury_doc_node_count`, `stury_write`, `stury_fmt_range` (formats only the minimal syntax node(s) covering a 1-based half-open line:col range `[start_line:start_col, end_line:end_col)` and splices the result back into `src`, taking optional `const stury_write_opts_t *opts` and `const stury_budget_t *budget`), `stury_diff`
+- **Documents, inspection, & formatting**: `stury_validate`, `stury_build`, `stury_inspect`, `stury_doc_free`, `stury_doc_facts`, `stury_doc_node_count`, `stury_write`, `stury_fmt_range` (formats only the minimal syntax node(s) covering a 1-based half-open line:col range `[start_line:start_col, end_line:end_col)` and splices the result back into `src`, taking optional `const stury_write_opts_t *opts` and `const stury_build_opts_t *build_opts`), `stury_diff`
 - **Schemas (JSON Schema Drafts 4–2020-12, SQL DDL, XSD, DTD)**: `stury_schema_compile`, `stury_schema_free`, `stury_schema_check`, `stury_schema_infer`, `stury_schema_diff`
-- **Lossless overlay editing (RFC 6901 JSON Pointer paths & jq updates)**: `stury_overlay_new`, `stury_overlay_free`, `stury_overlay_set_raw`, `stury_overlay_set_json`, `stury_overlay_del_path` (deleting a missing path is an idempotent no-op and returns `STURY_OK`), `stury_overlay_apply_jq`, `stury_overlay_commit` (pass `STURY_FORMAT_UNKNOWN` as `target` to commit in the base document's own format, or another format ID to convert the edited document)
-- **jq**: `stury_jq_compile`, `stury_jq_free`, `stury_jq_eval`
-- **RFC 9535 JSONPath**: `stury_jsonpath_compile`, `stury_jsonpath_free`, `stury_jsonpath_eval`
-- **Stateless SQL**: `stury_sql_compile`, `stury_sql_free`, `stury_sql_eval`
-- **W3C XPath 1.0**: `stury_xpath_compile`, `stury_xpath_free`, `stury_xpath_eval`
+- **Lossless overlay editing (RFC 6901 JSON Pointer paths & jq updates)**: `stury_overlay_new`, `stury_overlay_free`, `stury_overlay_set_json`, `stury_overlay_del_path` (deleting a missing path is an idempotent no-op and returns `STURY_OK`), `stury_overlay_apply_jq`, `stury_overlay_commit` (pass `STURY_FORMAT_UNKNOWN` as `target` to commit in the base document's own format, or another format ID to convert the edited document)
+- **Queries (jq, RFC 9535 JSONPath, stateless SQL, W3C XPath 1.0)**: `stury_query_compile`, `stury_query_free`, `stury_query_eval`
 - **Streaming HTML Rewriter (`lol_html`-style)**: `stury_html_rewriter_new`, `stury_html_rewriter_free`, `stury_html_rewriter_on_element`, `stury_html_rewriter_on_text`, `stury_html_rewriter_write`, `stury_html_rewriter_end`, plus element (`stury_html_el_*`), text chunk (`stury_html_text_*`), and end-tag (`stury_html_end_tag_*`) mutation handles
 - **Zstandard (RFC 8878) dictionaries, compression, and decompression**: `stury_zstd_dict_new` (accepts both RFC 8878 §5 formatted dictionaries and raw content dictionaries), `stury_zstd_dict_free`, `stury_zstd_decompress` (supports concatenated frames and optional `stury_budget_t.memory` output limit), `stury_zstd_compress` (`level` `0` = default `3`, or `1..9`)
 
@@ -218,26 +215,31 @@ Schema language selector `stury_schema_lang_t`: `STURY_SCHEMA_JSON` (`0`), `STUR
 - `stury_schema_infer(a, doc, &out, &out_len)`: infers a JSON Schema (Draft 2020-12) from `doc` and writes UTF-8 JSON into `a`.
 - `stury_schema_diff(a, old_schema, new_schema, &out_json, &out_json_len)`: compares two compiled schemas for backward/forward compatibility and writes `{"backward":...,"forward":...,"changes":[...],"witness_backward"?:...,"witness_forward"?:...}` into `a`.
 
-### Sandboxed cross-file queries and provenance (`stury_sql_eval`, `stury_jq_eval`)
+### Unified queries, sandboxed cross-file resolution, and provenance (`stury_query_compile`, `stury_query_eval`)
 
-`stury_eval_opts_t` configures extended SQL and jq evaluation:
+Query language selector `stury_query_lang_t`: `STURY_QUERY_JQ` (`0`), `STURY_QUERY_JSONPATH` (`1`), `STURY_QUERY_SQL` (`2`), and `STURY_QUERY_XPATH` (`3`).
 
-- `flags`: bitmask supporting `STURY_EVAL_WHERE` (`1u << 0`). When `STURY_EVAL_WHERE` is set, each emitted result is wrapped in a compact JSON provenance envelope `{"value":<v>,"path":"/...","line":N,"col":M,"at":B}` delivered via `stury_emit_fn`. Constructed or aggregated values omit `path`; binary formats (whose source buffer is not line-oriented text) and unplaced values omit `line`, `col`, and `at`.
+- `stury_query_compile(a, src, len, lang, &out)` / `stury_query_free(prog)`: compiles a query in `lang` into an immutable, thread-safe `stury_query_t` handle.
+- `stury_query_eval(a, prog, src, len, fmt, opts, emit, emit_ctx)`: evaluates `prog` against `src` with optional `stury_eval_opts_t`. For `STURY_QUERY_SQL`, `src == NULL`, `len == 0`, and `fmt == STURY_FORMAT_UNKNOWN` are permitted when querying solely resolved external sources.
+
+`stury_eval_opts_t` configures query evaluation:
+
+- `flags`: bitmask supporting `STURY_EVAL_WHERE` (`1u << 0`).
+  - For jq and SQL, when `STURY_EVAL_WHERE` is set, each emitted result is wrapped in a compact JSON provenance envelope `{"value":<v>,"path":"/...","line":N,"col":M,"at":B}` delivered via `stury_emit_fn` (constructed or aggregated values omit `path`; binary formats and unplaced values omit `line`, `col`, and `at`).
+  - For JSONPath, when `STURY_EVAL_WHERE` is set, each emitted result is wrapped in `{"value":<v>,"path":"<RFC 9535 normalized path>"}`.
+  - XPath currently accepts only `flags == 0`.
 - `budget`: `stury_budget_t` resource limits.
 - `resolve` / `resolve_ctx`: optional `stury_source_resolve_fn` callback resolving referenced external sources (such as SQL `FROM 'file.csv'` / `JOIN 'file.csv'` or named bindings) to host-owned in-memory byte slices (`*out_fmt = STURY_FORMAT_UNKNOWN` auto-detects from name or bytes; `out_build_opts` is pre-zeroed). Return `false` to refuse or signal not-found.
 - `primary_opts`: optional `const stury_build_opts_t *` for parsing the primary `src`.
 
-- `stury_sql_eval(a, prog, src, len, fmt, opts, emit, emit_ctx)`: evaluates `prog` with optional primary input (`src == NULL` and `len == 0` is permitted when querying solely resolved external sources) and `opts`.
-- `stury_jq_eval(a, prog, src, len, fmt, opts, emit, emit_ctx)`: evaluates `prog` with `primary_opts`, optional `resolve`, and `opts->flags`.
-
 ### Overlay commits, structured JSON assignment, jq updates, and document diff
 
-- `stury_overlay_set_json(a, ov, pointer, pointer_len, json, json_len)`: parses a single strict RFC 8259 JSON value (`null`, boolean, number, string, array, or object — including nested containers and escaped strings) and assigns it structurally at RFC 6901 JSON Pointer `pointer` (including `/-` array append and `/len` append on tabular formats like CSV/TSV). Unlike `stury_overlay_set_raw`, the assigned value carries real structural overlay nodes so every target format (JSON, YAML, TOML, CSV, TSV, XML, etc.) spells it natively. Returns `STURY_ERR_SYNTAX` on malformed JSON.
+- `stury_overlay_set_json(a, ov, pointer, pointer_len, json, json_len)`: parses a single strict RFC 8259 JSON value (`null`, boolean, number, string, array, or object — including nested containers and escaped strings) and assigns it structurally at RFC 6901 JSON Pointer `pointer` (including `/-` array append and `/len` append on tabular formats like CSV/TSV), so every target format (JSON, YAML, TOML, CSV, TSV, XML, etc.) spells it natively. Returns `STURY_ERR_SYNTAX` on malformed JSON.
 - `stury_overlay_commit(a, ov, target, flags, &out, &out_len, &dropped)`: commits edits in `ov` into `a` with commit flags (`0` = default):
   - `STURY_COMMIT_REFLOW` (`1u << 0`): allow reflowing layout when format-preserving splice is impossible.
   - `STURY_COMMIT_EDIT_ANCHORS` (`1u << 1`): allow editing YAML anchor definitions.
   - `STURY_COMMIT_OVERWRITE_FORMULAS` (`1u << 2`): allow value-only writes to overwrite spreadsheet formula cells.
-- `stury_overlay_apply_jq(a, ov, prog, budget)`: evaluates a compiled jq update filter `prog` against `ov` and reconciles the single output back onto `ov` in place while preserving document-origin formatting.
+- `stury_overlay_apply_jq(a, ov, prog, budget)`: evaluates a compiled `STURY_QUERY_JQ` update filter `prog` against `ov` and reconciles the single output back onto `ov` in place while preserving document-origin formatting. Returns `STURY_ERR_INVALID_ARG` if `prog` was not compiled with `STURY_QUERY_JQ`.
 - `stury_diff(a, old_doc, new_doc, mode, &out_json, &out_json_len)`: compares two parsed documents into `a` according to `stury_diff_mode_t`:
   - `STURY_DIFF_VALUE` (`0`): JSON array of structural changes `[{"path":...,"op":...,"old"?:...,"new"?:...}]`.
   - `STURY_DIFF_SHAPE` (`1`): schema compatibility report `{"backward":...,"forward":...,"changes":[...],"witness_backward"?:...,"witness_forward"?:...}`.
@@ -301,10 +303,10 @@ int main(void) {
     }
 
     /* 3. Compile a jq query once and run it on YAML */
-    stury_jq_t *prog = NULL;
-    if (stury_jq_compile(arena, ".name", 5, &prog).code == STURY_OK) {
-        stury_jq_eval(arena, prog, (const uint8_t *)yaml, strlen(yaml), STURY_FORMAT_YAML, NULL, on_jq_value, NULL);
-        stury_jq_free(prog);
+    stury_query_t *prog = NULL;
+    if (stury_query_compile(arena, ".name", 5, STURY_QUERY_JQ, &prog).code == STURY_OK) {
+        stury_query_eval(arena, prog, (const uint8_t *)yaml, strlen(yaml), STURY_FORMAT_YAML, NULL, on_jq_value, NULL);
+        stury_query_free(prog);
     }
 
     stury_arena_free(arena);
@@ -353,11 +355,11 @@ lib.stury_write.argtypes = [
     vp, vp, u32, vp, ctypes.POINTER(u8p), ctypes.POINTER(sz), ctypes.POINTER(u32)
 ]
 lib.stury_write.restype = SturyErr
-lib.stury_jq_compile.argtypes = [vp, cp, sz, ctypes.POINTER(vp)]
-lib.stury_jq_compile.restype = SturyErr
-lib.stury_jq_free.argtypes = [vp]
-lib.stury_jq_eval.argtypes = [vp, vp, cp, sz, u32, vp, EMIT_FN, vp]
-lib.stury_jq_eval.restype = SturyErr
+lib.stury_query_compile.argtypes = [vp, cp, sz, u32, ctypes.POINTER(vp)]
+lib.stury_query_compile.restype = SturyErr
+lib.stury_query_free.argtypes = [vp]
+lib.stury_query_eval.argtypes = [vp, vp, cp, sz, u32, vp, EMIT_FN, vp]
+lib.stury_query_eval.restype = SturyErr
 
 fmt_toml = lib.stury_format_by_name(b"toml", 4)
 fmt_json = lib.stury_format_by_name(b"json", 4)
@@ -377,7 +379,7 @@ try:
         lib.stury_doc_free(doc)
 
     prog = vp()
-    assert lib.stury_jq_compile(arena, b".user.name", 10, ctypes.byref(prog)).code == 0
+    assert lib.stury_query_compile(arena, b".user.name", 10, 0, ctypes.byref(prog)).code == 0
     try:
         results = []
 
@@ -386,10 +388,10 @@ try:
             results.append(ctypes.string_at(ptr, length).decode())
             return True
 
-        assert lib.stury_jq_eval(arena, prog, toml_src, len(toml_src), fmt_toml, None, on_emit, None).code == 0
+        assert lib.stury_query_eval(arena, prog, toml_src, len(toml_src), fmt_toml, None, on_emit, None).code == 0
         print(results)  # ['"ada"']
     finally:
-        lib.stury_jq_free(prog)
+        lib.stury_query_free(prog)
 finally:
     lib.stury_arena_free(arena)
 ```

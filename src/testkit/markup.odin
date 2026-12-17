@@ -235,14 +235,10 @@ markup_expect_every_record_form :: proc(
 	fr, ferr := reads.records(f, src, .Concatenated, {}, nil, context.allocator)
 	testing.expect_value(t, ferr, nil, loc = loc)
 	defer tape.destroy_records(fr)
-	answers: [2]tape.Span_Answer
-	testing.expect_value(t, tape.records_find(fr, path, out[:], answers[:]), 1, loc = loc)
+	testing.expect_value(t, tape.records_next(fr, out[:]), 1, loc = loc)
 	testing.expect_value(t, out[0].err, nil, loc = loc)
 	testing.expect_value(t, out[0].lo, 0, loc = loc)
 	testing.expect_value(t, out[0].hi, u64(len(src)), loc = loc)
-	testing.expect_value(t, string(src[answers[0].lo:answers[0].hi]), want_text, loc = loc)
-	whole, _ := reads.find(f, src, path, {}, {}, context.allocator)
-	testing.expect_value(t, answers[0], whole, loc = loc)
 
 	demand, _ := tape.demand_of([][]tape.Step{path}, allocator = context.temp_allocator)
 	sr, serr := reads.records(f, src, .Concatenated, {}, nil, context.allocator)
@@ -287,13 +283,21 @@ markup_expect_record_rest_of_input :: proc(t: ^testing.T, c: Markup_Rest_Case, l
 	testing.expect_value(t, rerr, nil, loc = loc)
 	defer tape.destroy_records(r)
 	r.pos = c.pos_offset
-	answers: [2]tape.Span_Answer
-	testing.expect_value(t, tape.records_find(r, c.pos_path, out[:], answers[:]), 1, loc = loc)
-	testing.expect_value(t, out[0].lo, c.pos_offset, loc = loc)
-	testing.expect_value(t, out[0].hi, u64(len(c.pos_src)), loc = loc)
-	testing.expect_value(t, out[0].err, nil, loc = loc)
 	if len(c.pos_want_text) > 0 {
-		testing.expect_value(t, string(c.pos_src[answers[0].lo:answers[0].hi]), c.pos_want_text, loc = loc)
+		dem, _ := tape.demand_of([][]tape.Step{c.pos_path}, allocator = context.temp_allocator)
+		docs: [2]tape.Document
+		testing.expect_value(t, tape.records_scan(r, &dem, out[:], docs[:], {}, context.temp_allocator), 1, loc = loc)
+		testing.expect_value(t, out[0].lo, c.pos_offset, loc = loc)
+		testing.expect_value(t, out[0].hi, u64(len(c.pos_src)), loc = loc)
+		testing.expect_value(t, out[0].err, nil, loc = loc)
+		at, p, _ := tape.answer({doc = &docs[0]}, 0, 0)
+		testing.expect_value(t, p, tape.Presence.Found, loc = loc)
+		testing.expect_value(t, scalar_text(&docs[0], at), c.pos_want_text, loc = loc)
+	} else {
+		testing.expect_value(t, tape.records_next(r, out[:]), 1, loc = loc)
+		testing.expect_value(t, out[0].lo, c.pos_offset, loc = loc)
+		testing.expect_value(t, out[0].hi, u64(len(c.pos_src)), loc = loc)
+		testing.expect_value(t, out[0].err, nil, loc = loc)
 	}
 
 	b, berr := c.reads.records(c.doc_format, c.bad_src, .Concatenated, {}, nil, context.allocator)

@@ -90,16 +90,16 @@ piece_options :: proc() -> []tape.Options {
 	return slice.clone(
 		[]tape.Options {
 			{},
-			{format = dsv.Dsv_Options{comment = '#'}},
-			{format = dsv.Dsv_Options{no_header = true}},
-			{format = dsv.Dsv_Options{infer = true}},
+			{format = tape.Dsv_Options{comment = '#'}},
+			{format = tape.Dsv_Options{no_header = true}},
+			{format = tape.Dsv_Options{infer = true}},
 			{dups = .Refuse},
 			{tolerate = {.Ragged}},
 			{tolerate = {.Bare_Quote}},
 			{tolerate = {.Invalid_Utf8}},
-			{format = dsv.Dsv_Options{delimiter = ';'}},
-			{format = dsv.Dsv_Options{comment = '#', no_header = true, infer = true}, tolerate = {.Ragged, .Bare_Quote, .Invalid_Utf8}},
-			{format = dsv.Dsv_Options{comment = '#'}, tolerate = {.Ragged, .Invalid_Utf8}, budget = {steps = 7}},
+			{format = tape.Dsv_Options{delimiter = ';'}},
+			{format = tape.Dsv_Options{comment = '#', no_header = true, infer = true}, tolerate = {.Ragged, .Bare_Quote, .Invalid_Utf8}},
+			{format = tape.Dsv_Options{comment = '#'}, tolerate = {.Ragged, .Invalid_Utf8}, budget = {steps = 7}},
 		},
 		context.temp_allocator,
 	)
@@ -179,7 +179,7 @@ pieces_agree_with_whole_reads :: proc(t: ^testing.T) {
 		src := transmute([]u8)c.text
 		for spec in dsv.Spec {
 			for opts in piece_options() {
-				d, _ := opts.format.(dsv.Dsv_Options)
+				d, _ := opts.format.(tape.Dsv_Options)
 				keys := c.keys
 				paths := piece_paths(keys[:], d.no_header)
 				if !agree_in_pieces(t, spec, src, opts, paths, fmt.tprintf("%s %v %v", c.name, spec, opts)) {
@@ -216,12 +216,12 @@ pieces_carry_each_state_across_a_window :: proc(t: ^testing.T) {
 		{"closing quote", .Csv, fmt.tprintf("%s\"qq\"\n1,2\n", pad(60)), {}},
 		{"header", .Csv, fmt.tprintf("%s,b\n1,2\n", strings.repeat("h", 70, context.temp_allocator)), {}},
 		{"quoted header", .Csv, fmt.tprintf("\"%s\",b\n1,2\n", strings.repeat("h", 70, context.temp_allocator)), {}},
-		{"comment line", .Csv, fmt.tprintf("a,b\n1,2\n#%s\n3,4\n#foot\n", strings.repeat("c", 80, context.temp_allocator)), {format = dsv.Dsv_Options{comment = '#'}}},
-		{"comment utf8", .Csv, "a,b\n1,2\n#€€€€ x\n3,4\n", {format = dsv.Dsv_Options{comment = '#'}}},
-		{"comment bad utf8", .Csv, "a,b\n1,2\n#€€ \xe2\x82\n3,4\n", {format = dsv.Dsv_Options{comment = '#'}}},
-		{"comment cut utf8", .Csv, "a,b\n1,2\n#€€\xe2\x82", {format = dsv.Dsv_Options{comment = '#'}}},
+		{"comment line", .Csv, fmt.tprintf("a,b\n1,2\n#%s\n3,4\n#foot\n", strings.repeat("c", 80, context.temp_allocator)), {format = tape.Dsv_Options{comment = '#'}}},
+		{"comment utf8", .Csv, "a,b\n1,2\n#€€€€ x\n3,4\n", {format = tape.Dsv_Options{comment = '#'}}},
+		{"comment bad utf8", .Csv, "a,b\n1,2\n#€€ \xe2\x82\n3,4\n", {format = tape.Dsv_Options{comment = '#'}}},
+		{"comment cut utf8", .Csv, "a,b\n1,2\n#€€\xe2\x82", {format = tape.Dsv_Options{comment = '#'}}},
 		{"unclosed quote", .Csv, "a,b\n1,2\n3,\"x\n4,5\r\n5,6\n", {}},
-		{"comment quote", .Csv, fmt.tprintf("a,b\n1,2\n#%s\"\n3,4\n", strings.repeat("c", 58, context.temp_allocator)), {format = dsv.Dsv_Options{comment = '#'}}},
+		{"comment quote", .Csv, fmt.tprintf("a,b\n1,2\n#%s\"\n3,4\n", strings.repeat("c", 58, context.temp_allocator)), {format = tape.Dsv_Options{comment = '#'}}},
 		{"utf8", .Csv, fmt.tprintf("%s€uro\n1,2\n", pad(62)), {}},
 		{"utf8 lead", .Csv, fmt.tprintf("%s\xF0\x9F\x98\x80\n1,2\n", pad(63)), {}},
 		{"bad utf8", .Csv, fmt.tprintf("%s\xE2\x82\n1,2\n", pad(62)), {}},
@@ -242,7 +242,7 @@ pieces_carry_each_state_across_a_window :: proc(t: ^testing.T) {
 	}
 	for c in cases {
 		src := transmute([]u8)c.text
-		d, _ := c.opts.format.(dsv.Dsv_Options)
+		d, _ := c.opts.format.(tape.Dsv_Options)
 		keys := [2]string{"a", "b"}
 		paths := piece_paths(keys[:], d.no_header)
 		reads, f := dsv.reads(c.spec), dsv.as(c.spec)
@@ -268,8 +268,8 @@ pieces_keep_the_open_record :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	text := fmt.tprintf("a,b\n%s,\"quoted, and\nlong\"\n1,2\n", strings.repeat("x", 50, context.temp_allocator))
 	src := transmute([]u8)text
-	p := dsv.Pieces{allocator = context.allocator}
-	defer dsv.destroy(&p)
+	p := tape.Pieces{allocator = context.allocator}
+	defer tape.destroy(&p)
 	testing.expect_value(t, dsv.validate(src[:70], .Csv, {pieces = &p}), nil)
 	testing.expect(t, p.more)
 	testing.expect_value(t, p.at, 70)
@@ -278,8 +278,8 @@ pieces_keep_the_open_record :: proc(t: ^testing.T) {
 	testing.expect_value(t, dsv.validate(src[p.keep:], .Csv, {pieces = &p}), nil)
 	testing.expect(t, !p.more)
 	// Past the header, which the walk no longer needs, the window starts where the block's sequence may begin.
-	q := dsv.Pieces{allocator = context.allocator}
-	defer dsv.destroy(&q)
+	q := tape.Pieces{allocator = context.allocator}
+	defer tape.destroy(&q)
 	plain := strings.repeat("1,2\n", 40, context.temp_allocator)
 	testing.expect_value(t, dsv.validate(transmute([]u8)plain[:100], .Csv, {pieces = &q}), nil)
 	testing.expect_value(t, q.keep, 61)
@@ -291,16 +291,16 @@ pieces_refuse_a_window_with_a_gap :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)strings.repeat("a,b\n", 40, context.temp_allocator)
 	defer free_all(context.temp_allocator)
-	p := dsv.Pieces{allocator = context.allocator}
-	defer dsv.destroy(&p)
+	p := tape.Pieces{allocator = context.allocator}
+	defer tape.destroy(&p)
 	testing.expect_value(t, dsv.validate(src[:100], .Csv, {pieces = &p}), nil)
 	p.from = p.keep + 1
 	err := dsv.validate(src[p.from:120], .Csv, {pieces = &p})
-	testing.expect_value(t, err, dsv.Error(dsv.Piece_Gap{keep = p.keep, at = p.at, from = p.keep + 1, to = 120}))
+	testing.expect_value(t, err, tape.Error(tape.Piece_Gap{keep = p.keep, at = p.at, from = p.keep + 1, to = 120}))
 }
 
-// A find and a scan of a long text fed in small windows hold a bounded window, the header's keys copied out once,
-// and answer as the whole reads.
+// A scan of a long text fed in small windows holds a bounded window, the header's keys copied out once,
+// and answers as the whole read.
 @(test)
 pieces_answer_a_long_text_in_bounded_windows :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -312,47 +312,26 @@ pieces_answer_a_long_text_in_bounded_windows :: proc(t: ^testing.T) {
 	}
 	src := transmute([]u8)strings.to_string(b)
 	path := []tape.Step{tape.Index(-1), tape.Name("name")}
-	want, werr := dsv.find(src, path)
-	testing.expect_value(t, werr, nil)
 	seventh := []tape.Step{tape.Index(7), tape.Name("note")}
 	paths := [][]tape.Step{path, seventh}
-	d, derr := dsv.demand_of(paths)
-	defer dsv.destroy(&d)
+	d, derr := tape.demand_of(paths)
+	defer tape.destroy(&d)
 	testing.expect_value(t, derr, nil)
 	whole, serr := dsv.scan(src, &d)
-	defer dsv.destroy(&whole)
+	defer tape.destroy(&whole)
 	testing.expect_value(t, serr, nil)
 	WINDOW :: 4096
 	{
-		p := dsv.Pieces{allocator = context.allocator}
-		defer dsv.destroy(&p)
-		got: dsv.Span_Answer
+		p := tape.Pieces{allocator = context.allocator}
+		defer tape.destroy(&p)
+		got: tape.Document
+		defer tape.destroy(&got)
 		widest := 0
 		for end := WINDOW; ; end = min(end + WINDOW, len(src)) {
 			p.from, p.last = p.keep, end == len(src)
 			widest = max(widest, end - int(p.keep))
-			err: dsv.Error
-			got, err = dsv.find(src[p.keep:end], path, .Csv, {}, {pieces = &p})
-			testing.expect_value(t, err, nil)
-			if !p.more {
-				break
-			}
-		}
-		testing.expect_value(t, got, want)
-		testing.expect_value(t, string(p.text), "\"n19999\"")
-		testing.expectf(t, widest <= 2 * WINDOW, "a window of %d bytes", widest)
-	}
-	{
-		p := dsv.Pieces{allocator = context.allocator}
-		defer dsv.destroy(&p)
-		got: dsv.Document
-		defer dsv.destroy(&got)
-		widest := 0
-		for end := WINDOW; ; end = min(end + WINDOW, len(src)) {
-			p.from, p.last = p.keep, end == len(src)
-			widest = max(widest, end - int(p.keep))
-			err: dsv.Error
-			dsv.destroy(&got)
+			err: tape.Error
+			tape.destroy(&got)
 			got, err = dsv.scan(src[p.keep:end], &d, .Csv, {}, {pieces = &p})
 			testing.expect_value(t, err, nil)
 			if !p.more {
@@ -376,8 +355,8 @@ pieces_name_the_open_path :: proc(t: ^testing.T) {
 			record: int,
 		}{{fmt.tprintf("id,name\n1,x\n2,%s\n", y), false, 1}, {fmt.tprintf("id,name\n1,x\n2,%s\n3,%s\n", y[:50], y[:70]), true, 2}}) {
 		src := transmute([]u8)c.text
-		p := dsv.Pieces{allocator = context.allocator}
-		defer dsv.destroy(&p)
+		p := tape.Pieces{allocator = context.allocator}
+		defer tape.destroy(&p)
 		testing.expect_value(t, dsv.validate(src[:90], .Csv, {pieces = &p}), nil)
 		if c.second {
 			p.from = p.keep
@@ -416,8 +395,8 @@ validates_in_two_windows_as_the_whole_text :: proc(t: ^testing.T) {
 			}
 			whole := dsv.validate(src, .Csv, opts)
 			for cut in 1 ..< len(src) {
-				p := dsv.Pieces{allocator = context.allocator}
-				defer dsv.destroy(&p)
+				p := tape.Pieces{allocator = context.allocator}
+				defer tape.destroy(&p)
 				opts.pieces = &p
 				got := dsv.validate(src[:cut], .Csv, opts)
 				if got == nil && p.more {
@@ -434,7 +413,7 @@ validates_in_two_windows_as_the_whole_text :: proc(t: ^testing.T) {
 walk_with_opts :: proc($S: dsv.Spec, $NO_HEADER: bool) -> testkit.Probe_Walk {
 	return proc(src: []u8, opts: tape.Options, h: ^testkit.Probe, regs: ^hook.Regs) -> (u64, tape.Error) {
 		o := opts
-		o.format = dsv.Dsv_Options{no_header = NO_HEADER, comment = '#'}
+		o.format = tape.Dsv_Options{no_header = NO_HEADER, comment = '#'}
 		at, err, _ := dsv.walk(src, S, o, h, regs, testkit.probe_hook)
 		return at, err
 	}
@@ -471,14 +450,14 @@ builds_in_pieces_give_the_table_so_far :: proc(t: ^testing.T) {
 	for c in ([]Case {
 			{{}, `[{"id":"1","name":"a"},{"id":"2"}]`},
 			{{tolerate = {.Ragged}}, `[{"id":"1","name":"a"},{"id":"2"}]`},
-			{{format = dsv.Dsv_Options{no_header = true}}, `[["id","name"],["1","a"],["2"]]`},
+			{{format = tape.Dsv_Options{no_header = true}}, `[["id","name"],["1","a"],["2"]]`},
 		}) {
-		p := dsv.Pieces{so_far = true, allocator = context.allocator}
-		defer dsv.destroy(&p)
+		p := tape.Pieces{so_far = true, allocator = context.allocator}
+		defer tape.destroy(&p)
 		opts := c.opts
 		opts.pieces = &p
 		doc, err := dsv.build(src[:90], .Csv, opts)
-		defer dsv.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil && p.more && .Cut in doc.flags, "%v: %v", c.opts, err)
 		testing.expectf(t, render(&doc) == c.want, "%v: %s", c.opts, render(&doc))
 	}
@@ -494,22 +473,27 @@ columns_past_the_header_are_named_by_their_place :: proc(t: ^testing.T) {
 	src := transmute([]u8)text
 	opts := tape.Options{tolerate = {.Ragged}}
 	path := []tape.Step{tape.Index(1), tape.Name("3")}
-	a, err := dsv.find(src, path, .Csv, {}, opts)
+	pd, _ := tape.demand_of({path})
+	defer tape.destroy(&pd)
+	pdoc, err := dsv.scan(src, &pd, .Csv, {}, opts)
+	defer tape.destroy(&pdoc)
 	testing.expect_value(t, err, nil)
-	testing.expect_value(t, string(src[a.lo:a.hi]), "3")
+	pa, pp, _ := tape.answer({&pdoc, nil}, 0, 0)
+	pt := pdoc.nodes[pa]
+	testing.expect(t, pp == .Found && string(tape.span_bytes(&pdoc, pt.lo, pt.n)) == "3")
 	row := []tape.Step{tape.Index(1)}
 	paths := [][]tape.Step{row}
-	d, _ := dsv.demand_of(paths)
-	defer dsv.destroy(&d)
+	d, _ := tape.demand_of(paths)
+	defer tape.destroy(&d)
 	whole, _ := dsv.scan(src, &d, .Csv, {}, opts)
-	defer dsv.destroy(&whole)
-	p := dsv.Pieces{allocator = context.allocator}
-	defer dsv.destroy(&p)
-	held: dsv.Document
-	defer dsv.destroy(&held)
+	defer tape.destroy(&whole)
+	p := tape.Pieces{allocator = context.allocator}
+	defer tape.destroy(&p)
+	held: tape.Document
+	defer tape.destroy(&held)
 	for end := 40; ; end = min(end + 40, len(src)) {
 		p.from, p.last = p.keep, end == len(src)
-		dsv.destroy(&held)
+		tape.destroy(&held)
 		held, err = dsv.scan(src[p.keep:end], &d, .Csv, {}, {tolerate = {.Ragged}, pieces = &p})
 		testing.expect_value(t, err, nil)
 		if !p.more {
@@ -517,12 +501,12 @@ columns_past_the_header_are_named_by_their_place :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, .Held in held.flags)
-	for doc in ([]^dsv.Document{&whole, &held}) {
+	for doc in ([]^tape.Document{&whole, &held}) {
 		// The row's nodes end with the key of its third cell and the cell.
-		key := dsv.Node_Index(len(doc.nodes) - 2)
+		key := tape.Node_Index(len(doc.nodes) - 2)
 		buf: [16]u8
-		name, ok := dsv.node_text(doc, key, buf[:])
-		raw, escaped := dsv.key_raw(doc, key)
+		name, ok := tape.node_text(doc, key, buf[:])
+		raw, escaped := tape.key_raw(doc, key)
 		testing.expectf(t, ok && name == "3" && len(raw) == 0 && escaped, "%v: %q %q", doc.flags, name, raw)
 	}
 }
@@ -575,8 +559,8 @@ pieces_hand_a_text_over_once :: proc(t: ^testing.T) {
 	src := transmute([]u8)strings.to_string(b)
 	WINDOW :: 64
 	for spec in ([]dsv.Spec{.Csv}) {
-		p := dsv.Pieces{allocator = context.allocator}
-		defer dsv.destroy(&p)
+		p := tape.Pieces{allocator = context.allocator}
+		defer tape.destroy(&p)
 		handed, windows := 0, 0
 		for end := WINDOW; ; end += WINDOW {
 			p.from, p.last = p.keep, end >= len(src)

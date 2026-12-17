@@ -18,11 +18,9 @@ Read :: enum {
 	Build,
 	Build_On_A_Runner,
 	Validate,
-	Find,
 	Scan,
 	Build_In_Pieces,
 	Validate_In_Pieces,
-	Find_In_Pieces,
 	Scan_In_Pieces,
 	Records,
 	Records_In_Pieces,
@@ -70,7 +68,7 @@ read_under :: proc(data: rawptr, a: runtime.Allocator) {
 	switch run.read {
 	case .Build:
 		doc, _ := dsv.build(run.src, run.spec, opts, a)
-		dsv.destroy(&doc)
+		tape.destroy(&doc)
 	case .Build_On_A_Runner:
 		runner := tape.Runner {
 			threads = 3,
@@ -79,24 +77,21 @@ read_under :: proc(data: rawptr, a: runtime.Allocator) {
 		}
 		opts.runner = &runner
 		doc, _ := dsv.build(run.src, run.spec, opts, a)
-		dsv.destroy(&doc)
+		tape.destroy(&doc)
 	case .Validate:
 		_ = dsv.validate(run.src, run.spec, opts, a)
-	case .Find:
-		_, _ = dsv.find(run.src, HEADER_PATH, run.spec, {}, opts, a)
-		_, _ = dsv.find(run.src, COLUMN_PATH, run.spec, {stop_early = true}, opts, a)
 	case .Scan:
-		d, _ := dsv.demand_of({HEADER_PATH, COLUMN_PATH})
-		defer dsv.destroy(&d)
+		d, _ := tape.demand_of({HEADER_PATH, COLUMN_PATH})
+		defer tape.destroy(&d)
 		doc, _ := dsv.scan(run.src, &d, run.spec, {}, opts, a)
-		dsv.destroy(&doc)
-	case .Build_In_Pieces, .Validate_In_Pieces, .Find_In_Pieces, .Scan_In_Pieces:
-		d: dsv.Demand
+		tape.destroy(&doc)
+	case .Build_In_Pieces, .Validate_In_Pieces, .Scan_In_Pieces:
+		d: tape.Demand
 		defer if run.read == .Scan_In_Pieces {
-			dsv.destroy(&d)
+			tape.destroy(&d)
 		}
 		if run.read == .Scan_In_Pieces {
-			d, _ = dsv.demand_of({HEADER_PATH, COLUMN_PATH})
+			d, _ = tape.demand_of({HEADER_PATH, COLUMN_PATH})
 		}
 		p := tape.Pieces {
 			allocator = a,
@@ -118,16 +113,13 @@ read_under :: proc(data: rawptr, a: runtime.Allocator) {
 			#partial switch run.read {
 			case .Build_In_Pieces:
 				doc, err := dsv.build(window, run.spec, opts, a)
-				dsv.destroy(&doc)
+				tape.destroy(&doc)
 				ok = err == nil
 			case .Validate_In_Pieces:
 				ok = dsv.validate(window, run.spec, opts, a) == nil
-			case .Find_In_Pieces:
-				_, err := dsv.find(window, HEADER_PATH, run.spec, {}, opts, a)
-				ok = err == nil
 			case .Scan_In_Pieces:
 				doc, err := dsv.scan(window, &d, run.spec, {}, opts, a)
-				dsv.destroy(&doc)
+				tape.destroy(&doc)
 				ok = err == nil
 			}
 			if !ok || !p.more || last {
@@ -152,9 +144,8 @@ read_under :: proc(data: rawptr, a: runtime.Allocator) {
 		}
 		defer tape.destroy_records(records)
 		out: [3]tape.Record
-		answers: [3]tape.Span_Answer
 		for _ in 0 ..< 40 {
-			n := tape.records_find(records, HEADER_PATH, out[:], answers[:], {}, a)
+			n := tape.records_next(records, out[:], a)
 			if records.err != nil || records.at == .Done {
 				break
 			}
@@ -175,7 +166,7 @@ read_under :: proc(data: rawptr, a: runtime.Allocator) {
 }
 
 // Whatever allocation a read is refused, it ends with the error or its answer and leaks nothing: builds, on a runner
-// and in pieces, validates, finds, scans and records, whole and in pieces, of wide headers, comment lines, repeated
+// and in pieces, validates, scans and records, whole and in pieces, of wide headers, comment lines, repeated
 // names, ragged and quoted records.
 @(test)
 reads_free_what_they_made_when_an_allocation_is_refused :: proc(t: ^testing.T) {
@@ -192,10 +183,10 @@ reads_free_what_they_made_when_an_allocation_is_refused :: proc(t: ^testing.T) {
 	texts := []string{wide_text(150), "# c\na,b,a\n1,2,3\n#f\n4,5,6\n", "a,b\n1,2,3\n4\n\"x,\ny\",z\n", "a\tb\n1\\t\tx\n", strings.to_string(b)}
 	option_sets := []tape.Options {
 		{},
-		{format = dsv.Dsv_Options{comment = '#', infer = true}, dups = .First, tolerate = {.Ragged, .Bare_Quote, .Invalid_Utf8}},
-		{format = dsv.Dsv_Options{no_header = true}},
-		{dups = .All, tolerate = {.Ragged}, format = dsv.Dsv_Options{comment = '#'}},
-		{dups = .Refuse, format = dsv.Dsv_Options{comment = '#'}},
+		{format = tape.Dsv_Options{comment = '#', infer = true}, dups = .First, tolerate = {.Ragged, .Bare_Quote, .Invalid_Utf8}},
+		{format = tape.Dsv_Options{no_header = true}},
+		{dups = .All, tolerate = {.Ragged}, format = tape.Dsv_Options{comment = '#'}},
+		{dups = .Refuse, format = tape.Dsv_Options{comment = '#'}},
 	}
 	runs, refused := 0, 0
 	for text in texts {
@@ -215,7 +206,7 @@ reads_free_what_they_made_when_an_allocation_is_refused :: proc(t: ^testing.T) {
 	testing.expectf(t, refused > 1000, "%d refusals in %d runs", refused, runs)
 }
 
-// Regression (P15): wide (> 64 cols) `records_scan` and `records_find` fast paths must reject `mem.nil_allocator()`
+// Regression (P15): wide (> 64 cols) `records_scan` fast path must reject `mem.nil_allocator()`
 // scratch cleanly via `hook.took` instead of dereferencing a nil `[]Cell` slice.
 @(test)
 wide_records_fast_nil_scratch_allocator :: proc(t: ^testing.T) {
@@ -232,24 +223,12 @@ wide_records_fast_nil_scratch_allocator :: proc(t: ^testing.T) {
 	strings.write_byte(&b, '\n')
 	src := transmute([]u8)strings.to_string(b)
 
-	// `records_find` fast path with `nil_allocator` scratch.
-	{
-		r := dsv.records_open(src, .Lines, .Csv, {scratch = mem.nil_allocator()})
-		defer tape.destroy_records(&r)
-		recs: [4]tape.Record
-		ans: [4]tape.Span_Answer
-		path := [1]tape.Step{tape.Name("c79")}
-		n := dsv.records_find(&r, path[:], recs[:], ans[:])
-		testing.expect_value(t, n, 0)
-		testing.expect_value(t, r.err, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
-	}
-
 	// `records_scan` fast path with `nil_allocator` scratch.
 	{
 		path := [1]tape.Step{tape.Name("c79")}
-		dem, derr := dsv.demand_of([][]tape.Step{path[:]})
+		dem, derr := tape.demand_of([][]tape.Step{path[:]})
 		testing.expect_value(t, derr, nil)
-		defer dsv.destroy(&dem)
+		defer tape.destroy(&dem)
 
 		r := dsv.records_open(src, .Lines, .Csv, {scratch = mem.nil_allocator()})
 		defer tape.destroy_records(&r)

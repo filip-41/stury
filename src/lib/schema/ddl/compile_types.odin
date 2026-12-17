@@ -1,49 +1,9 @@
-// SQL column type -> `rules.Node` compilation, literal conversion, and `Table_Meta` extraction.
+// SQL column type -> `rules.Node` compilation, literal conversion, and table key/foreign-key extraction.
 package ddl
 
 import "base:runtime"
 import "core:slice"
-import "core:strings"
 import "stury:lib/schema/rules"
-
-@(private = "file")
-clone_s :: proc(s: string, a: runtime.Allocator) -> (string, bool) {
-	if s == "" {
-		return "", true
-	}
-	cp, err := strings.clone(s, a)
-	return cp, err == nil && len(cp) == len(s)
-}
-
-@(private = "file")
-clone_ss :: proc(xs: []string, a: runtime.Allocator) -> ([]string, bool) {
-	if len(xs) == 0 {
-		return nil, true
-	}
-	out, err := make([]string, len(xs), a)
-	if err != nil || len(out) < len(xs) {
-		return nil, false
-	}
-	for s, i in xs {
-		cp, ok := clone_s(s, a)
-		if !ok {
-			return nil, false
-		}
-		out[i] = cp
-	}
-	return out, true
-}
-
-@(private = "file")
-clone_fk :: proc(fk: Foreign_Key, a: runtime.Allocator) -> (out: Foreign_Key, ok: bool) {
-	ok1, ok2, ok3, ok4: bool
-	out.name, ok1 = clone_s(fk.name, a)
-	out.ref_table, ok2 = clone_s(fk.ref_table, a)
-	out.columns, ok3 = clone_ss(fk.columns, a)
-	out.ref_columns, ok4 = clone_ss(fk.ref_columns, a)
-	out.match_full = fk.match_full
-	return out, ok1 && ok2 && ok3 && ok4
-}
 
 // The primary-key columns of the table `ref` names in this DDL file, when
 // that table is declared here (an empty ref schema, or a table declared
@@ -85,54 +45,6 @@ ref_pk_columns :: proc(parsed: ^Parsed, ref: string, a: runtime.Allocator) -> []
 		return nil
 	}
 	return dyn[:]
-}
-
-// `Table_Meta` clones the ext's key facts, so meta and ext cannot drift:
-// same primary key, same non-primary unique groups, same resolved and
-// de-duplicated foreign keys.
-@(private)
-populate_meta :: proc(c: ^Compiler, meta: ^Table_Meta, a: runtime.Allocator) -> bool {
-	ext, is_sql := c.d.ext.(rules.Sql_Table_Ext)
-	if !is_sql {
-		return false
-	}
-	ok1, ok2, ok3: bool
-	meta.schema_name, ok1 = clone_s(ext.schema_name, a)
-	meta.table_name, ok2 = clone_s(ext.table_name, a)
-	meta.primary_key, ok3 = clone_ss(ext.primary_key, a)
-	if !ok1 || !ok2 || !ok3 {
-		return false
-	}
-	meta.uncompiled_checks = c.uncompiled
-	meta.table_count = len(c.parsed.tables)
-
-	if len(ext.unique_columns) > 0 {
-		ug := make([dynamic][]string, a)
-		for grp in ext.unique_columns {
-			cloned, ok := clone_ss(grp, a)
-			if !ok {
-				return false
-			}
-			if _, err := append(&ug, cloned); err != nil {
-				return false
-			}
-		}
-		meta.unique_columns = ug[:]
-	}
-	if len(ext.foreign_keys) > 0 {
-		fks := make([dynamic]Foreign_Key, a)
-		for fk in ext.foreign_keys {
-			cp, ok := clone_fk(fk, a)
-			if !ok {
-				return false
-			}
-			if _, err := append(&fks, cp); err != nil {
-				return false
-			}
-		}
-		meta.foreign_keys = fks[:]
-	}
-	return true
 }
 
 // The ext key/FK slices for `c.tbl`, with names the members spell. Strings

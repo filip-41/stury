@@ -418,27 +418,29 @@ tree_start_sniff :: proc(
 	return
 }
 
-@(private)
-build_tree :: proc(
-	src: []u8,
-	tree_spec: Tree_Spec,
-	opts: tape.Options,
-	fopts: Fragment_Options,
-	lo := u64(0),
-	allocator := context.allocator,
-	error_mode := Error_Mode.All,
-) -> (
-	t: Html_Tree,
-	err: tape.Error,
-) {
-	from, start := tree_start_sniff(&t, src, tree_spec, opts, fopts, lo, error_mode, allocator) or_return
-	_, tok_err, _ := tokenize(src, &t, on_token, start, from = from, in_foreign = t.in_foreign, allocator = allocator, ctx = &t.ctx)
-	err = tree_finish(&t, u64(len(src)), tok_err)
-	if err != nil {
-		tree_destroy(&t)
-		return {}, err
+when ODIN_TEST || INTERNALS {
+	@(private)
+	build_tree :: proc(
+		src: []u8,
+		tree_spec: Tree_Spec,
+		opts: tape.Options,
+		fopts: Fragment_Options,
+		lo := u64(0),
+		allocator := context.allocator,
+		error_mode := Error_Mode.All,
+	) -> (
+		t: Html_Tree,
+		err: tape.Error,
+	) {
+		from, start := tree_start_sniff(&t, src, tree_spec, opts, fopts, lo, error_mode, allocator) or_return
+		_, tok_err, _ := tokenize(src, &t, on_token, start, from = from, in_foreign = t.in_foreign, allocator = allocator, ctx = &t.ctx)
+		err = tree_finish(&t, u64(len(src)), tok_err)
+		if err != nil {
+			tree_destroy(&t)
+			return {}, err
+		}
+		return t, nil
 	}
-	return t, nil
 }
 
 @(private)

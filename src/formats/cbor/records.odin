@@ -42,18 +42,18 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 }
 
 @(require_results)
-records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> (n: int) {
+records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
 	hook.probe_stack(READ_STACK)
 	lax := r.opts.budget.steps != 0
 	switch r.spec {
 	case .Cbor:
-		return records_find_as(r, path, out, answers, .Cbor, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Cbor, false, read, allocator)
+		return records_next_as(r, out, .Cbor, true, allocator) if lax else records_next_as(r, out, .Cbor, false, allocator)
 	case .Preferred:
-		return records_find_as(r, path, out, answers, .Preferred, true, read, allocator)
+		return records_next_as(r, out, .Preferred, true, allocator)
 	case .Deterministic:
-		return records_find_as(r, path, out, answers, .Deterministic, true, read, allocator)
+		return records_next_as(r, out, .Deterministic, true, allocator)
 	case .Length_First:
-		return records_find_as(r, path, out, answers, .Length_First, true, read, allocator)
+		return records_next_as(r, out, .Length_First, true, allocator)
 	}
 	return 0
 }
@@ -121,25 +121,25 @@ records_validate_concat :: #force_no_inline proc(r: ^Records, $S: Spec, caller: 
 }
 
 @(private = "file")
-records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
-	cap := min(len(out), len(answers))
-	if can_parallel_concat(r, cap) && tape.path_dups(&FORMATS[S], r.opts) {
-		if n, done := records_find_parallel(r, path, out, answers, cap, S, LAX, read, caller); done {
+records_next_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
+	cap := len(out)
+	if can_parallel_concat(r, cap) && tape.validate_dups(&FORMATS[S], r.opts) {
+		if n, done := records_next_parallel(r, out, cap, S, LAX, caller); done {
 			return n
 		}
 	}
-	return records_find_one(r, path, out, answers, S, LAX, read, caller)
+	return records_next_one(r, out, S, LAX, caller)
 }
 
 @(private)
-records_find_one :: #force_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
+records_next_one :: #force_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
 		return record_frame(container_of(r, Records, "records"), S, a)
 	}
-	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
-		return record_walk(container_of(r, Records, "records"), S, LAX, lo, h, regs, a, ctx, build.finder_hook)
+	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+		return record_walk(container_of(r, Records, "records"), S, LAX, lo, h, regs, a, ctx, hook.no_hook)
 	}
-	return build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, nil, finder_rewalk(S, LAX), frame, walk)
+	return build.records_next(r, out, &FORMATS[S], &RULES, caller, frame, walk)
 }
 
 @(private)

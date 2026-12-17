@@ -516,7 +516,7 @@ finalize_groups_and_emit :: proc(
 	run: ^Run,
 	s: ^Select_Stmt,
 	gt: ^Group_Table,
-	emit: Emit_Proc,
+	emit: query.Emit_Proc,
 	data: rawptr,
 ) -> query.Run_End {
 	h := run.h

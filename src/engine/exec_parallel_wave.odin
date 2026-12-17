@@ -234,6 +234,7 @@ next_delim_wave :: proc "contextless" (src: []u8, pos: u64, delim: u8, wave_byte
 	return n
 }
 
+@(private)
 Delim_Wave :: struct {
 	chunks:     [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk,
 	src:        []u8,

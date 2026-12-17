@@ -559,8 +559,6 @@ fact_seams_from_a_read :: proc(t: ^testing.T) {
 	}
 
 	testing.expect_value(t, build.read_validate(src, &MOCK_MARKS_FMT, {}, context.allocator, 64, mock_walk_validate), nil)
-	answer, ferr := build.read_find(src, {tape.Name("svg"), tape.Name("circle")}, &MOCK_MARKS_FMT, {}, {}, context.allocator, mock_respell, mock_find_rewalk, mock_walk_find)
-	testing.expect(t, ferr == nil && answer.outcome == .Found)
 	dm, derr := tape.demand_of([][]tape.Step{{tape.Name("svg")}}, facts = true)
 	testing.expect_value(t, derr, nil)
 	defer tape.destroy(&dm)

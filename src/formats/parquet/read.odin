@@ -83,7 +83,6 @@ validate :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator :
 					&def_buf,
 					&rep_buf,
 					&idx_buf,
-					nil,
 					allocator,
 					&zdec,
 				) or_return
@@ -112,7 +111,7 @@ validate :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator :
 
 	for &rg in meta.row_groups {
 		resize(&slab, base_slab_len)
-		streams := decode_nested_row_group_leaves(src, &tree, &rg, nil, &slab, lax_utf8, &tolerated, opts.budget, &steps, nil, allocator) or_return
+		streams := decode_nested_row_group_leaves(src, &tree, &rg, nil, &slab, lax_utf8, &tolerated, opts.budget, &steps, allocator) or_return
 		defer destroy_leaf_streams(streams, allocator)
 		for _ in 0 ..< int(rg.num_rows) {
 			clear(&nodes_tmp)
@@ -242,7 +241,6 @@ build :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := c
 				&def_buf,
 				&rep_buf,
 				&idx_buf,
-				nil,
 				allocator,
 				&zdec,
 				&saw_date,
@@ -322,7 +320,7 @@ build_nested :: proc(
 	steps := u64(0)
 
 	for &rg in meta.row_groups {
-		streams := decode_nested_row_group_leaves(src, tree, &rg, nil, &slab, lax_utf8, &tolerated, opts.budget, &steps, nil, allocator, &saw_date) or_return
+		streams := decode_nested_row_group_leaves(src, tree, &rg, nil, &slab, lax_utf8, &tolerated, opts.budget, &steps, allocator, &saw_date) or_return
 		defer destroy_leaf_streams(streams, allocator)
 		for _ in 0 ..< int(rg.num_rows) {
 			emit_nested_row(tree, name_spans, streams, &nodes_dyn, &counts_dyn, max_nodes, max_depth, &steps, opts.budget.steps) or_return

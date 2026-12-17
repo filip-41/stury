@@ -63,17 +63,6 @@ run_all :: proc() -> i32 {
 	if rc := check_build(src_tol); rc != 0 { return rc }
 	wu.reset()
 
-	path := [?]tape.Step{tape.Name("vals"), tape.Index(1)}
-	src_find := wu.bytes(`{"name":"stury","vals":[10,20,30]}`)
-	if rc := wu.check_find(json.find, {
-		{src = src_find, path = path[:], spec = .Json, want_str = "20"},
-		{src = src_find, path = {tape.Name("absent")}, spec = .Json, want = .Missing},
-		{src = wu.bytes(`{/* c */ "vals": [10, /* mid */ 20, 30,]}`), path = path[:], spec = .Jsonc, want_str = "20"},
-		{src = wu.bytes(`{vals: [10, 0x14, 30,],}`), path = path[:], spec = .Json5, want_str = "0x14"},
-		{src = src_tol, path = {tape.Name("x")}, spec = .Json, opts = TOLERANT, want_str = "NaN"},
-	}); rc != 0 { return rc }
-	wu.reset()
-
 	if rc := wu.check_scan_ints(json.scan, {tape.Name("vals"), tape.Index(2)}, {
 		{src = wu.bytes(`{"skip":{"deep":[1,2,3]},"vals":[10,20,30]}`), spec = .Json, want = 30},
 		{src = wu.bytes(`{/* skip */ "vals": [10, 20, 30,],}`), spec = .Jsonc, want = 30},

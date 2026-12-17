@@ -25,7 +25,6 @@ batch1_help_typos_enums_and_wrapping :: proc(t: ^testing.T) {
 		{"help", "schema", "infer"},
 		{"help", "schema", "sample"},
 		{"help", "schema", "odin"},
-		{"help", "schema", "check"},
 		{"help", "schema", "diff"},
 		{"help", "config"},
 		{"help", "serve"},
@@ -43,7 +42,7 @@ batch1_help_typos_enums_and_wrapping :: proc(t: ^testing.T) {
 	rmain := invoke({"--help"}); defer run_out_destroy(&rmain)
 	testing.expect(t, !strings.contains(rmain.stdout, "schema_verb"), rmain.stdout)
 	testing.expect(t, strings.contains(rmain.stdout, "stury help [subcommand]"), rmain.stdout)
-	testing.expect(t, strings.contains(rmain.stdout, "stury help schema <infer|sample|odin|check|diff>"), rmain.stdout)
+	testing.expect(t, strings.contains(rmain.stdout, "stury help schema <infer|sample|odin|diff>"), rmain.stdout)
 	testing.expect(t, strings.contains(rmain.stdout, "emit Odin (odin)"), rmain.stdout)
 	testing.expect(t, !strings.contains(rmain.stdout, "Infer, sample, generate,"), rmain.stdout)
 	testing.expect(t, strings.contains(rmain.stdout, "-1 for tabs"), rmain.stdout)
@@ -68,7 +67,7 @@ batch1_help_typos_enums_and_wrapping :: proc(t: ^testing.T) {
 		args: []string,
 		want: string,
 	}{
-		{{"check", "--report", "bogus"}, "(one of lines, basic, problem, json, sarif, github, gitlab, junit, ndjson)"},
+		{{"check", "--report", "bogus"}, "(one of lines, json, sarif, github, gitlab, junit)"},
 		{{"--dups", "bogus", "."}, "(one of default, last, first, all, refuse)"},
 		{{"check", "--schema-draft", "bogus"}, "(one of 4, 6, 7, 2019-09, 2020-12)"},
 		{{"diff", "--compat", "bogus", "a.json", "b.json"}, "(one of backward, forward, full)"},
@@ -229,27 +228,6 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 		testing.expect(t, !strings.contains(rzst.stderr, "memory limit"), rzst.stderr)
 	}
 
-	// 19: Plan pin written at `--threads 8` verifies cleanly at `--threads 1` while catching regressions.
-	{
-		sb := strings.builder_make(); defer strings.builder_destroy(&sb)
-		for i in 0 ..< 4000 {
-			fmt.sbprintf(&sb, "{{\"id\":%d,\"payload\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}\n", i)
-		}
-		big_nd := write_tmp_file(t, dir, "big.ndjson", transmute([]u8)strings.to_string(sb)); defer delete(big_nd)
-		pin_p := join_path(t, dir, "threads_pin.json"); defer delete(pin_p)
-
-		r8 := invoke({"--threads", "8", "--plan-out", pin_p, "-c", ".id", big_nd}); defer run_out_destroy(&r8)
-		testing.expectf(t, r8.code == 0, "threads 8 plan-out failed: %s", r8.stderr)
-
-		r1 := invoke({"--threads", "1", "--plan-file", pin_p, "-c", ".id", big_nd}); defer run_out_destroy(&r1)
-		testing.expectf(t, r1.code == 0, "threads 1 plan-file should match threads 8 pin: %s", r1.stderr)
-
-		// Regression (partial -> whole) still fails with exit 1!
-		rreg := invoke({"--threads", "1", "--plan-file", pin_p, "-c", ".", big_nd}); defer run_out_destroy(&rreg)
-		testing.expect_value(t, rreg.code, 1)
-		testing.expect(t, strings.contains(rreg.stderr, "stury: plan mismatch:"), rreg.stderr)
-	}
-
 	// 20: Formatter amplification cap (both explicit `--max-memory` and default 64 MiB / 100x cap).
 	{
 		// Small valid JSON never trips it.
@@ -310,14 +288,15 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 		testing.expect_value(t, rsc.code, 5)
 		testing.expect(t, strings.contains(rsc.stderr, "collection as a key"), rsc.stderr)
 
-		// Record consumers build documents, so complex keys are refused there too.
+		// `--skip-bad` and `--quarantine` frame via `records_next` without building documents, so complex keys pass.
 		rskip := invoke_str({"check", "--from", "yaml", "--skip-bad"}, "? [a, b]: c\n"); defer run_out_destroy(&rskip)
-		testing.expect_value(t, rskip.code, 5)
+		testing.expect_value(t, rskip.code, 0)
 
 		qpath := join_path(t, dir, "ck_quarantine.jsonl"); defer delete(qpath)
 		rquar := invoke_str({"check", "--from", "yaml", "--quarantine", qpath}, "? [a, b]: c\n"); defer run_out_destroy(&rquar)
-		testing.expect_value(t, rquar.code, 5)
+		testing.expect_value(t, rquar.code, 0)
 
+		// `--dups refuse` builds a document to check duplicate keys, so complex keys are refused.
 		rdups := invoke_str({"check", "--from", "yaml", "--dups", "refuse"}, "? [a, b]: c\n"); defer run_out_destroy(&rdups)
 		testing.expect_value(t, rdups.code, 5)
 
@@ -344,20 +323,6 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 		rd := invoke({"diff", "--redact", "/password", ok_f, broken_f}); defer run_out_destroy(&rd)
 		testing.expect_value(t, rd.code, 5)
 		testing.expect(t, !strings.contains(rd.stderr, secret), rd.stderr)
-	}
-
-	// 23 (Worker 3a handoff): Multi-doc YAML edit appending a new record preserves block style.
-	{
-		md_yaml := write_tmp_file(t, dir, "multi.yaml", transmute([]u8)string("kind: A\nvalue: 1\n---\nkind: B\nvalue: 2\n")); defer delete(md_yaml)
-		ry := invoke({"edit", "--edit-docs", "all", `if .kind == "B" then ., {kind: "C", value: 3} else . end`, md_yaml}); defer run_out_destroy(&ry)
-		testing.expectf(t, ry.code == 0, "multi-doc yaml edit failed: %s", ry.stderr)
-		testing.expect(t, strings.contains(ry.stdout, "kind: C\nvalue: 3"), ry.stdout)
-		testing.expect(t, !strings.contains(ry.stdout, "{kind: C"), ry.stdout)
-
-		// Flow-styled multi-doc YAML still preserves flow style, and `-c` forces flow style.
-		rc := invoke({"edit", "--edit-docs", "all", "-c", `if .kind == "B" then ., {kind: "C", value: 3} else . end`, md_yaml}); defer run_out_destroy(&rc)
-		testing.expect_value(t, rc.code, 0)
-		testing.expect(t, strings.contains(rc.stdout, "{"), rc.stdout)
 	}
 
 	// 24 (Batch 3b integration hooks): declared XML/HTML encodings, `--unread-entities`, and unbound XML prefix refusal.

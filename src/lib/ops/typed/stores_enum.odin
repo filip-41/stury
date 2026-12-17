@@ -6,12 +6,12 @@ import "stury:lib/core/tape"
 
 // Enum lookups and stores (by name or integer value) and bit-set element stores.
 
-@(require_results)
+@(private, require_results)
 enum_lookup_by_name_info :: proc "contextless" (info: ^runtime.Type_Info_Enum, text: string) -> (u64, bool) {
 	return enum_lookup_by_name_slices(info.names, info.values, text)
 }
 
-@(require_results)
+@(private, require_results)
 enum_lookup_by_name_slices :: proc "contextless" (names: []string, values: []$V, text: string) -> (u64, bool) {
 	for name, i in names {
 		if name == text {

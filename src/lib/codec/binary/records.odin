@@ -454,28 +454,28 @@ concat_prepare_local :: #force_inline proc "contextless" (lr: ^$R, src: []u8, op
 	lr.spec, lr.steps = spec, tape.read_steps(lr.opts)
 }
 
-// Shared parallel `.Concatenated` record find driver for binary formats (`cbor`, `msgpack`).
-records_find_concat_parallel :: proc(
-	r: ^$R, format: ^tape.Format, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, cap: int,
-	$S: $Spec, read: tape.Read_Options, caller: runtime.Allocator, plan_window: build.Plan_Window,
-	$find_one: proc(lr: ^R, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read: tape.Read_Options, alloc: runtime.Allocator) -> int,
+// Shared parallel `.Concatenated` record next driver for binary formats (`cbor`, `msgpack`).
+records_next_concat_parallel :: proc(
+	r: ^$R, format: ^tape.Format, out: []tape.Record, cap: int,
+	$S: $Spec, caller: runtime.Allocator, plan_window: build.Plan_Window,
+	$next_one: proc(lr: ^R, out: []tape.Record, alloc: runtime.Allocator) -> int,
 ) -> (int, bool) {
-	Find_Data :: struct { src: []u8, opts: tape.Options, max_bytes: u64, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read: tape.Read_Options }
-	run_worker :: proc(data: rawptr, fw: ^build.Find_Worker) {
-		d := (^Find_Data)(data)
+	Next_Data :: struct { src: []u8, opts: tape.Options, max_bytes: u64, out: []tape.Record }
+	run_worker :: proc(data: rawptr, nw: ^build.Next_Worker) {
+		d := (^Next_Data)(data)
 		lr: R = ---
 		for {
-			k, ok := build.find_worker_next(fw)
+			k, ok := build.next_worker_next(nw)
 			if !ok { return }
-			chunk := &fw.chunks[k]
+			chunk := &nw.chunks[k]
 			if chunk.astray || chunk.limit == 0 { chunk.end_pos = chunk.lo; continue }
-			concat_prepare_local(&lr, d.src, d.opts, d.max_bytes, chunk, S, fw.scratch)
-			chunk.done = find_one(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], d.read, fw.alloc)
+			concat_prepare_local(&lr, d.src, d.opts, d.max_bytes, chunk, S, nw.scratch)
+			chunk.done = next_one(&lr, d.out[chunk.offset:][:chunk.limit], nw.alloc)
 			chunk.end_pos, chunk.fatal = lr.pos, lr.err
 		}
 	}
-	fd := Find_Data{r.src, r.opts, r.max_bytes, path, out, answers, read}
-	return build.records_find_chunks(r, format, path, 0, cap, caller, &fd, nil, nil, run_worker, plan_window)
+	nd := Next_Data{r.src, r.opts, r.max_bytes, out}
+	return build.records_next_chunks(r, format, 0, cap, caller, &nd, nil, nil, run_worker, plan_window)
 }
 
 // Shared parallel `.Concatenated` record scan driver for binary formats (`cbor`, `msgpack`).

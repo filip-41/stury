@@ -16,10 +16,8 @@ import "stury:lib/ops/write"
 
 Write_Options :: write.Options
 Write_Error :: write.Error
-Token_Kind :: write.Token_Kind
 Record_Framing :: write.Record_Framing
 Refused :: write.Refused
-Refusal :: write.Refusal
 
 // Writes value `opts.node` of `doc`, a document of any format, as a text of `spec`, in a buffer from `allocator` that
 // the caller owns. Returns the kinds of the facts `doc` holds that the text does not: every fact for `.Json`, and the

@@ -251,22 +251,22 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		if !testing.expectf(t, err == nil, "%s #%d %q: %v", file, tc.number, tc.data, err) {
 			return
 		}
-		defer html.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, (val_err == nil) == (len(tree.errors) == 0), "%s #%d %q: validate disagrees with tree errors (val=%v, errs=%d)", file, tc.number, tc.data, val_err, len(tree.errors))
 		elements := tree_elements(tree, html.internal_node(tree, 1).first if tc.fragment else 1)
 		next_elem := 0
 		for n, idx in doc.nodes {
-			node := html.Node_Index(idx)
+			node := tape.Node_Index(idx)
 			if n.role == .Key || (n.kind >= .Number && n.kind <= .Plain) {
-				buf := make([]u8, max(html.text_room(&doc, node), int(n.n), 1))
-				s, ok := html.node_text(&doc, node, buf)
+				buf := make([]u8, max(tape.text_room(&doc, node), int(n.n), 1))
+				s, ok := tape.node_text(&doc, node, buf)
 				testing.expectf(t, ok, "%s #%d %q: node %d does not read", file, tc.number, tc.data, idx)
-				if n.role == .Key && s != html.TEXT_KEY && testing.expectf(t, next_elem < len(elements), "%s #%d %q: key %q past the tree's elements", file, tc.number, tc.data, s) {
+				if n.role == .Key && s != tape.TEXT_KEY && testing.expectf(t, next_elem < len(elements), "%s #%d %q: key %q past the tree's elements", file, tc.number, tc.data, s) {
 					el := html.internal_node(tree, elements[next_elem])
 					next_elem += 1
 					testing.expectf(t, s == html.internal_element_name(tree, el), "%s #%d %q: key %q, element %q", file, tc.number, tc.data, s, html.internal_element_name(tree, el))
 					k := u32(0)
-					for f in html.facts_of(&doc, node + 1) {
+					for f in tape.facts_of(&doc, node + 1) {
 						if f.kind != .Attribute {
 							continue
 						}
@@ -289,8 +289,8 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 					testing.expectf(t, k == el.b, "%s #%d %q: %q has %d attrs, tree %d", file, tc.number, tc.data, s, k, el.b)
 					if v := doc.nodes[node + 1]; v.kind == .Plain {
 						want := element_text(tree, el)
-						got_buf := make([]u8, max(html.text_room(&doc, node + 1), int(v.n), 1))
-						got_txt, _ := html.node_text(&doc, node + 1, got_buf)
+						got_buf := make([]u8, max(tape.text_room(&doc, node + 1), int(v.n), 1))
+						got_txt, _ := tape.node_text(&doc, node + 1, got_buf)
 						testing.expectf(t, got_txt == want, "%s #%d %q: %q reads %q, want %q", file, tc.number, tc.data, s, got_txt, want)
 					}
 				}
@@ -299,7 +299,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 				_ = has_close
 			}
 			if n.role == .Value {
-				_, _ = html.content(&doc, node, context.allocator)
+				_, _ = tape.markup_content(&doc, node, context.allocator)
 			}
 		}
 		testing.expectf(t, next_elem == len(elements), "%s #%d %q: %d keys, %d elements", file, tc.number, tc.data, next_elem, len(elements))
@@ -420,7 +420,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 
 		fail_all := testkit.Failing{backing = context.allocator, fail_at = 0, sticky = true}
 		_, oom_err := html.internal_build(transmute([]u8)src, allocator = testkit.failing_allocator(&fail_all))
-		testing.expect_value(t, oom_err, html.Error(runtime.Allocator_Error.Out_Of_Memory))
+		testing.expect_value(t, oom_err, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 
 		// Depth = 1 after `<meta>` / `<head>` must report `Exceeded{.Depth}` cleanly without stack underflow or UB.
 		for tiny in ([?]string{"<html><meta><meta>", "<html><head></head><meta>", "<svg><g><circle/></g></svg>"}) {
@@ -435,12 +435,12 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		for k in 0 ..< 80 {
 			fail := testkit.Failing{backing = alloc, fail_at = k, sticky = true}
 			d, err_a := html.build(transmute([]u8)string("<b>1<p>2</b>3</p><svg><g><rect/></g></svg>"), .Fragment, {}, testkit.failing_allocator(&fail))
-			defer html.destroy(&d)
+			defer tape.destroy(&d)
 			if !fail.failed {
 				testing.expect_value(t, err_a, nil)
 				break
 			}
-			testing.expect_value(t, err_a, html.Error(runtime.Allocator_Error.Out_Of_Memory))
+			testing.expect_value(t, err_a, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 		}
 	}
 
@@ -485,7 +485,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 
 		doc, berr := html.build(src, .Fragment)
 		testing.expect_value(t, berr, nil)
-		defer html.destroy(&doc)
+		defer tape.destroy(&doc)
 	}
 } else {
 	_ :: runtime

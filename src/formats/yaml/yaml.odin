@@ -8,10 +8,24 @@ import "stury:lib/core/tape"
 import build_ops "stury:lib/ops/build"
 import schema_check "stury:lib/schema/check"
 
-// Public YAML 1.2 entry points: `validate`, `build`, `find`, `scan`, `check`, `walk`, and `walk_next`.
+// Public YAML 1.2 entry points: `validate`, `build`, `scan`, `check`, `walk`, and `error_message`.
 
 @(private)
 READ_STACK :: 48 * 1024
+
+// Writes the message of `err`, an error of a read of `src`, into `buf` and returns it, led by its line and column.
+error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> string {
+	return tape.error_message(buf, err, src, as(.Yaml_1_2))
+}
+
+@(private, require_results)
+extract_yaml_opts :: #force_inline proc "contextless" (f: tape.Format_Options) -> (y: tape.Yaml_Options, ok: bool) {
+	if f == nil {
+		return {}, true
+	}
+	y, ok = f.(tape.Yaml_Options)
+	return y, ok && y.dialect <= max(tape.Yaml_Dialect)
+}
 
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Yaml_1_2, opts := Options{}, allocator := context.allocator) -> tape.Error {
@@ -40,21 +54,6 @@ build :: #force_inline proc(src: []u8, spec := Spec.Yaml_1_2, opts := Options{},
 }
 
 @(require_results)
-find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Yaml_1_2, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	hook.probe_stack(READ_STACK)
-	lax := tape.read_lax(opts)
-	switch effective_spec(spec, opts) {
-	case .Yaml_1_2:
-		if lax { return find_as(src, path, .Yaml_1_2, true, read, opts, allocator) }
-		return find_as(src, path, .Yaml_1_2, false, read, opts, allocator)
-	case .Yaml_Merge:
-		if lax { return find_as(src, path, .Yaml_Merge, true, read, opts, allocator) }
-		return find_as(src, path, .Yaml_Merge, false, read, opts, allocator)
-	}
-	return {}, tape.Bad_Option{"spec"}
-}
-
-@(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Yaml_1_2, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
 	lax := tape.read_lax(opts)
@@ -72,8 +71,12 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Yaml_1_
 // Validates `src`, a YAML text of `spec`, against compiled schema `plan` by streaming tokens directly into
 // `schema_check.Checker` without building a `tape.Document`.
 @(require_results)
-check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Yaml_1_2, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, yaml_opts := tape.Yaml_Options{}) -> schema_check.Result {
+check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Yaml_1_2, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
 	hook.probe_stack(READ_STACK)
+	yaml_opts, fmt_ok := extract_yaml_opts(opts.format)
+	if !fmt_ok {
+		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = tape.Bad_Option{"format"}}}
+	}
 	switch effective_spec_yaml(spec, yaml_opts) {
 	case .Yaml_1_2:
 		return check_spec(src, plan, .Yaml_1_2, opts, sink, allocator, yaml_opts)
@@ -136,29 +139,6 @@ walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: 
 	return walk_text(src, S, false, opts, h, regs, allocator, &ctx, on, 0, allow_empty = true, check_tail = true, allow_complex = true)
 }
 
-walk_next :: proc(src: []u8, lo: u64, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), allocator := context.allocator) -> (next_lo: u64, err: tape.Error, found: bool) {
-	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
-	if e := tape.options_refused(&FORMATS[S], opts); e != nil { return lo, e, false }
-	when S == .Yaml_1_2 {
-		if dialect_of(opts) == .Yaml_1_1 {
-			return walk_next(src, lo, .Yaml_Merge, opts, h, regs, on, allocator)
-		}
-	}
-	hook.probe_stack(READ_STACK)
-	ctx := context
-	end_pos: u64
-	if opts.pieces != nil {
-		_, err, _ = piece_read(src, S, opts, h, regs, allocator, &ctx, on, allow_empty = true, check_tail = false, allow_complex = true)
-		return u64(len(src)), err, err == nil
-	}
-	if opts.budget.steps != 0 {
-		_, err, _ = walk_text(src, S, true, opts, h, regs, allocator, &ctx, on, lo, allow_empty = true, check_tail = false, allow_complex = true, end_pos = &end_pos, found_out = &found)
-	} else {
-		_, err, _ = walk_text(src, S, false, opts, h, regs, allocator, &ctx, on, lo, allow_empty = true, check_tail = false, allow_complex = true, end_pos = &end_pos, found_out = &found)
-	}
-	return end_pos, err, found
-}
-
 @(private)
 validate_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	when LAX { if opts.pieces != nil { return validate_pieces(src, S, opts, allocator) } }
@@ -203,50 +183,6 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 	}
 	doc, err := build_ops.read_scan(src, demand, &FORMATS[S], read, opts, caller, nil, node_bound, run)
 	return spelled_present(doc, err, dialect_of(opts) == .Yaml_1_1)
-}
-
-@(private)
-find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	when LAX { if opts.pieces != nil && tape.path_dups(&FORMATS[S], opts) { return find_pieces(src, path, S, read, opts, caller) } }
-	run :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build_ops.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build_ops.finder_key_skip_hook)
-	}
-	return build_ops.read_find(src, path, &FORMATS[S], read, opts, caller, respell_of(opts), nil, run)
-}
-
-@(private)
-respell_of :: #force_inline proc "contextless" (opts: Options) -> proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
-	return respell_number_11 if dialect_of(opts) == .Yaml_1_1 else respell_number
-}
-
-@(private = "file")
-respell_number_as :: #force_inline proc "contextless" (src: []u8, lo, hi: u64, $V11: bool) -> u16 {
-	class: Class
-	strict: bool
-	when V11 {
-		class, _, _, strict, _, _, _, _ = classify_11_lexical(src[lo:hi])
-	} else {
-		class, _, strict, _, _, _, _ = classify_number_lexical(src[lo:hi])
-	}
-	#partial switch class {
-	case .Inf:     return u16(Number_Spelling.Inf)
-	case .Nan:     return u16(Number_Spelling.Nan)
-	case .Hex:     return u16(Number_Spelling.Hex)
-	case .Octal:   return u16(Number_Spelling.Octal)
-	case .Binary:  when V11 { return u16(Number_Spelling.Binary) }
-	case .Decimal: return u16(Number_Spelling.Plain if strict else Number_Spelling.Decimal)
-	}
-	return 0
-}
-
-@(private = "file")
-respell_number :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
-	return respell_number_as(src, lo, hi, false)
-}
-
-@(private = "file")
-respell_number_11 :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
-	return respell_number_as(src, lo, hi, true)
 }
 
 @(private = "file")

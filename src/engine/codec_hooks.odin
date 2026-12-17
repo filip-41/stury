@@ -290,13 +290,8 @@ encode_hook :: proc(_: rawptr, h: ^query.Heap, fmt_name: string, input: query.Va
 	}
 
 	if tgt.is_table || tgt.is_md {
-		out: []u8
-		werr: ops_write.Error
-		if tgt.is_table {
-			out, werr = render.write_table(&doc, {}, alloc)
-		} else {
-			out, werr = render.write_markdown(&doc, {}, alloc)
-		}
+		mode: render.Mode = .Table if tgt.is_table else .Markdown
+		out, werr := render.write(&doc, mode, {}, alloc)
 		if werr != nil {
 			delete(out, alloc)
 			return query.NULL, fail_write_err(h, fmt_name, werr, &doc)

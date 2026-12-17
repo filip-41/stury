@@ -369,7 +369,9 @@ odin_tags_read_under_the_default_key :: proc(t: ^testing.T) {
 	testing.expect_value(t, cerr, nil)
 	defer model.destroy(&m)
 	v: Tagged
-	lerr := model.load(&m, transmute([]u8)string(`{"userName": "ab", "other": 7}`), &mock.FMT, &mock.READS, &v)
+	lerr := model.load_via_build(model.model_view(&m), transmute([]u8)string(`{"userName": "ab", "other": 7}`), &mock.FMT, rawptr(&v), nil, {}, tape.Options{}, context.allocator, proc(src: []u8, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+		return mock.build_text(string(src), nil, opts, a)
+	})
 	defer model.free_value(&v, type_info_of(Tagged), context.allocator)
 	testing.expectf(t, lerr == nil && v.user_name == "ab" && v.extra["other"] == 7, "%v %v", lerr, v)
 }
@@ -423,7 +425,7 @@ Asserted :: distinct string
 odin_fragment_asserts_formats_as_the_schema_does :: proc(t: ^testing.T) {
 	util.deadline(t)
 	BODY :: `"type":"object","properties":{"e":{"type":"string","format":"ipv4","not":{"format":"email"}}},"required":["e"]}`
-	DIALECT :: `{"$schema":"https://raw.githubusercontent.com/filip-41/stury/main/core/schema/meta/stury/format-assertion.json",`
+	DIALECT :: `{"$schema":"https://raw.githubusercontent.com/filip-41/stury/main/src/lib/schema/schema/meta/stury/format-assertion.json",`
 	for text, j in ([?]string{"{" + BODY, DIALECT + BODY}) {
 		src := generated(t, text, format_assert = j == 0)
 		defer delete(src)
@@ -619,25 +621,6 @@ write_odin_oom_no_hang_or_panic :: proc(t: ^testing.T) {
 	}
 }
 
-@(test)
-model_write_odin_compat_reexport :: proc(t: ^testing.T) {
-	util.deadline(t)
-	c := schema_of(t, `{"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}`)
-	if c == nil { return }
-	defer schema.destroy(c)
-
-	src, err := model.write_odin(c.description, "compat_pkg")
-	defer delete(src)
-	testing.expect_value(t, err, nil)
-	expect_contains(t, src, "package compat_pkg", "id: i64,")
-
-	bad_src, berr := model.write_odin(c.description, "struct")
-	defer delete(bad_src)
-	me, is_me := berr.(model.Model_Error)
-	testing.expectf(t, bad_src == "" && is_me && me.kind == .Bad_Option && me.operand == "struct", "got %v", berr)
-	model.error_destroy(berr)
-}
-
 @(private = "file")
 Hyphen_Obj :: struct {
 	user_id: Maybe(string)     `stury:"user-id,omitempty" model:"optional,not_null"`,
@@ -666,15 +649,18 @@ odin_names_node_ecma_hyphen_escape :: proc(t: ^testing.T) {
 	testing.expect_value(t, cerr, nil)
 	defer model.destroy(&m)
 
+	build_mock :: proc(src: []u8, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+		return mock.build_text(string(src), nil, opts, a)
+	}
 	ok_val: Hyphen_Obj
 	defer model.free_value(&ok_val, type_info_of(Hyphen_Obj), context.allocator)
-	lerr := model.load(&m, transmute([]u8)string(`{"user-id": "u1", "x-tag": "v"}`), &mock.FMT, &mock.READS, &ok_val)
+	lerr := model.load_via_build(model.model_view(&m), transmute([]u8)string(`{"user-id": "u1", "x-tag": "v"}`), &mock.FMT, rawptr(&ok_val), nil, {}, tape.Options{}, context.allocator, build_mock)
 	testing.expectf(t, lerr == nil, "valid hyphenated object failed: %v", lerr)
 	model.error_destroy(lerr)
 
 	bad_val: Hyphen_Obj
 	defer model.free_value(&bad_val, type_info_of(Hyphen_Obj), context.allocator)
-	berr := model.load(&m, transmute([]u8)string(`{"other": "v"}`), &mock.FMT, &mock.READS, &bad_val)
+	berr := model.load_via_build(model.model_view(&m), transmute([]u8)string(`{"other": "v"}`), &mock.FMT, rawptr(&bad_val), nil, {}, tape.Options{}, context.allocator, build_mock)
 	testing.expectf(t, berr != nil, "disallowed extra key passed")
 	model.error_destroy(berr)
 }

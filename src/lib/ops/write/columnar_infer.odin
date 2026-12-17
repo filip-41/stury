@@ -10,6 +10,7 @@ import "stury:lib/core/tape"
 // Shared iterative, O(1)-map-backed columnar schema inference tree and streaming prescan accumulator
 // (`Columnar_Node`, `columnar_infer_object_rows`, `Columnar_Accum`), consumed by Arrow and Parquet writers.
 
+@(private)
 Columnar_Kind :: enum u8 {
 	Null,
 	Boolean,
@@ -177,7 +178,7 @@ columnar_node_date_kind :: proc(
 	return .None, false
 }
 
-@(require_results)
+@(private, require_results)
 columnar_merge_number :: #force_inline proc(
 	doc: ^tape.Document,
 	src: []u8,

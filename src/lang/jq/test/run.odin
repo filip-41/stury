@@ -50,8 +50,6 @@ Eval_Options :: struct {
 	hooks:             ^jq.Hooks,
 	steps:             int,
 	mem_limit:         u64,
-	write_fact:        query.Fact_Writer,
-	write_fact_data:   rawptr,
 	sep:               string,
 	allow_compile_err: bool,
 	append_err:        bool,
@@ -70,13 +68,7 @@ Eval_Result :: struct {
 // `input_json`, or null), runs with `opts`, verifies zero heap leaks on `runtime.heap_allocator()`, and joins outputs.
 eval_jq :: proc(t: ^testing.T, src: string, opts := Eval_Options{}, loc := #caller_location) -> Eval_Result {
 	compile_opts := jq.Compile_Options{modules = opts.modules, variables = opts.variables}
-	prog: ^jq.Program
-	errors: []jq.Compile_Error
-	if opts.with_joins {
-		prog, errors = jq.compile_with_joins(src, compile_opts)
-	} else {
-		prog, errors = jq.compile(src, compile_opts)
-	}
+	prog, errors := jq.compile(src, compile_opts)
 	defer jq.destroy_program(prog)
 	if len(errors) > 0 {
 		msg := last_message(errors)
@@ -89,8 +81,6 @@ eval_jq :: proc(t: ^testing.T, src: string, opts := Eval_Options{}, loc := #call
 	h: query.Heap
 	query.heap_init(&h, runtime.heap_allocator(), opts.mem_limit)
 	defer query.heap_destroy(&h)
-	h.write_fact = opts.write_fact
-	h.write_fact_data = opts.write_fact_data
 
 	res: Eval_Result
 	shown := make([dynamic]string)
@@ -130,7 +120,7 @@ eval_jq :: proc(t: ^testing.T, src: string, opts := Eval_Options{}, loc := #call
 		default_hooks := jq.Hooks{parse_json = parse_json_hook, markup = xml_markup}
 		use_hooks := opts.hooks if opts.hooks != nil else &default_hooks
 		run: jq.Run
-		jq.run_init(&run, prog, &h, vals, use_hooks, opts.steps)
+		jq.run_init(&run, prog, &h, vals, {hooks = use_hooks, steps = opts.steps})
 		outs := Outputs{h = &h}
 		res.end = jq.run_value(&run, inp, collect, &outs)
 		res.tainted = h.tainted
@@ -287,7 +277,7 @@ run_case :: proc(c: Case, report: bool) -> Case_Result {
 	run: jq.Run
 	calls := 0
 	hooks := jq.Hooks{data = &calls, now = fixed_now, random = counted_bytes, markup = xml_markup, parse_json = parse_json_hook}
-	jq.run_init(&run, prog, &h, nil, &hooks, 20_000_000)
+	jq.run_init(&run, prog, &h, nil, {hooks = &hooks, steps = 20_000_000})
 	outs := Outputs{h = &h}
 	end := jq.run_value(&run, input, collect, &outs)
 	msg := ""

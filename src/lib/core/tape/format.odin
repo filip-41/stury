@@ -54,25 +54,6 @@ FORMAT_ID_DOTENV  :: Format_Id(25) // 25: Dotenv
 FORMAT_ID_INI     :: Format_Id(26) // 26: Ini
 FORMAT_ID_HCL     :: Format_Id(27) // 27: Hcl
 
-// Reports whether `f`'s plain unflagged `.Number` tokens use standard ASCII decimal spelling
-// (safe for fast decimal classification without calling `f.number`).
-@(require_results)
-is_standard_decimal_format :: #force_inline proc "contextless" (f: ^Format) -> bool {
-	if f == nil || .Binary in f.caps || .Json_Numbers not_in f.caps {
-		return false
-	}
-	if f.number == number_strict {
-		return true
-	}
-	id := f.id
-	return (id >= FORMAT_ID_JSON && id <= FORMAT_ID_JSON + 2) ||
-		(id >= FORMAT_ID_DSV && id <= FORMAT_ID_DSV + 2) ||
-		(id >= FORMAT_ID_TOML && id <= FORMAT_ID_TOML + 1) ||
-		(id >= FORMAT_ID_YAML && id <= FORMAT_ID_YAML + 1) ||
-		id == FORMAT_ID_INI ||
-		id == FORMAT_ID_HCL
-}
-
 // Common options accepted by every format's read entry points (`validate`, `build`, `find`, `scan`, `records`).
 Options :: struct {
 	budget:     Budget,
@@ -298,7 +279,6 @@ Format :: struct {
 Reads :: struct {
 	validate: proc(f: ^Format, src: []u8, opts: Options, allocator: runtime.Allocator) -> Error,
 	build:    proc(f: ^Format, src: []u8, opts: Options, allocator: runtime.Allocator) -> (Document, Error),
-	find:     proc(f: ^Format, src: []u8, path: []Step, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Span_Answer, Error),
 	scan:     proc(f: ^Format, src: []u8, demand: ^Demand, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Document, Error),
 	// Opens a framed record stream over `src` (allocated in `allocator` and freed by `destroy_records`).
 	records:  proc(f: ^Format, src: []u8, framing: Framing, opts: Options, path: []Step, allocator: runtime.Allocator) -> (^Records, runtime.Allocator_Error),
@@ -312,12 +292,11 @@ format_reads :: proc "contextless" (
 	$first: Format_Id,
 	$validate: proc(src: []u8, spec: Spec, opts: Options, allocator: runtime.Allocator) -> Error,
 	$build: proc(src: []u8, spec: Spec, opts: Options, allocator: runtime.Allocator) -> (Document, Error),
-	$find: proc(src: []u8, path: []Step, spec: Spec, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Span_Answer, Error),
 	$scan: proc(src: []u8, demand: ^Demand, spec: Spec, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Document, Error),
 	$R: typeid,
 	$records_open: proc(src: []u8, framing: Framing, spec: Spec, opts: Options, path: []Step) -> R,
 	$records_validate: proc(r: ^R, out: []Record, allocator: runtime.Allocator) -> int,
-	$records_find: proc(r: ^R, path: []Step, out: []Record, answers: []Span_Answer, read: Read_Options, allocator: runtime.Allocator) -> int,
+	$records_next: proc(r: ^R, out: []Record, allocator: runtime.Allocator) -> int,
 	$records_scan: proc(r: ^R, demand: ^Demand, out: []Record, docs: []Document, read: Read_Options, allocator: runtime.Allocator) -> int,
 ) -> ^Reads {
 	#assert(offset_of(R, records) == 0)
@@ -346,13 +325,6 @@ format_reads :: proc "contextless" (
 			}
 			return build(src, spec, opts, allocator)
 		},
-		find = proc(f: ^Format, src: []u8, path: []Step, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Span_Answer, Error) {
-			spec, ok := spec_of(f)
-			if !ok {
-				return {}, Bad_Option{"spec"}
-			}
-			return find(src, path, spec, read, opts, allocator)
-		},
 		scan = proc(f: ^Format, src: []u8, demand: ^Demand, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Document, Error) {
 			spec, ok := spec_of(f)
 			if !ok {
@@ -365,8 +337,8 @@ format_reads :: proc "contextless" (
 				validate = proc(r: ^Records, out: []Record, allocator: runtime.Allocator) -> int {
 					return records_validate((^R)(r), out, allocator)
 				},
-				find = proc(r: ^Records, path: []Step, out: []Record, answers: []Span_Answer, read: Read_Options, allocator: runtime.Allocator) -> int {
-					return records_find((^R)(r), path, out, answers, read, allocator)
+				next = proc(r: ^Records, out: []Record, allocator: runtime.Allocator) -> int {
+					return records_next((^R)(r), out, allocator)
 				},
 				scan = proc(r: ^Records, demand: ^Demand, out: []Record, docs: []Document, read: Read_Options, allocator: runtime.Allocator) -> int {
 					return records_scan((^R)(r), demand, out, docs, read, allocator)
@@ -410,7 +382,7 @@ when size_of(rawptr) == 8 {
 	#assert(size_of(Format_Options) == 32)
 	#assert(size_of(Options) == 112)
 	#assert(size_of(Format) == 96 && offset_of(Format, name) == 64)
-	#assert(size_of(Reads) == 40)
+	#assert(size_of(Reads) == 32)
 	#assert(size_of(Runner) == 32)
 }
 
@@ -424,8 +396,7 @@ Fan_Each :: struct #align(CACHE_LINE) {
 }
 
 // Runs `task(arg, k)` once for each `k` below `count`, on the calling thread and on the threads of `runner`, each thread
-// claiming the next index while any is left. The calls share the work through `arg`. Specializing on `$task` gives each
-// workload a distinct trampoline address so `host.Pool` tracks per-task adaptive widths independently.
+// claiming the next index while any is left. The calls share the work through `arg`.
 fan_each :: proc(runner: ^Runner, count: int, $task: proc(arg: rawptr, k: int), arg: rawptr) {
 	threads := intrinsics.atomic_load_explicit(&runner.threads, .Relaxed) if runner != nil else 0
 	if count <= 1 || threads <= 0 || runner.start == nil || runner.finish == nil {

@@ -135,21 +135,22 @@ etl_xlsx_precision_inspect_coords_and_missing_formulas :: proc(t: ^testing.T) {
 	}, styles)
 	defer delete(xlsx_p)
 
-	// 1. `inspect` accepts `--sheet`, `--header-row`, `--skip-hidden-rows`, `--skip-hidden-cols` and `path#Sheet`.
-	ri := invoke({"inspect", "--sheet", "Orders", "--header-row", "3", "--skip-hidden-rows", "--skip-hidden-cols", "-c", xlsx_p})
+	frag_p := strings.concatenate({xlsx_p, "#Orders"})
+	defer delete(frag_p)
+
+	// 1. `inspect` accepts `path#Sheet`, `--header-row`, `--skip-hidden-rows`, `--skip-hidden-cols`.
+	ri := invoke({"inspect", "--header-row", "3", "--skip-hidden-rows", "--skip-hidden-cols", "-c", frag_p})
 	defer run_out_destroy(&ri)
 	testing.expectf(t, ri.code == 0, "inspect failed: %d %s", ri.code, ri.stderr)
 	testing.expectf(t, strings.contains(ri.stdout, `"name":"Orders"`) && !strings.contains(ri.stdout, `"HiddenMeta"`), "expected only Orders sheet: %s", ri.stdout)
 	testing.expectf(t, strings.contains(ri.stdout, `"headers":["id","when","total"]`), "expected visible row 3 headers: %s", ri.stdout)
 
-	frag_p := strings.concatenate({xlsx_p, "#Orders"})
-	defer delete(frag_p)
 	rif := invoke({"inspect", "-c", frag_p})
 	defer run_out_destroy(&rif)
 	testing.expectf(t, rif.code == 0 && strings.contains(rif.stdout, `"name":"Orders"`) && !strings.contains(rif.stdout, `"HiddenMeta"`), "inspect #Sheet failed: %d %s %s", rif.code, rif.stdout, rif.stderr)
 
 	// 2. Excel serial datetime rounding (no .000001 / .999997 jitter) + uncached formula warning on `fmt`.
-	rf := invoke({"fmt", "--sheet", "Orders", "--header-row", "3", "--skip-hidden-rows", "--skip-hidden-cols", "--to", "json", "-c", xlsx_p})
+	rf := invoke({"fmt", "--header-row", "3", "--skip-hidden-rows", "--skip-hidden-cols", "--to", "json", "-c", frag_p})
 	defer run_out_destroy(&rf)
 	testing.expectf(t, rf.code == 0, "fmt xlsx failed: %d %s", rf.code, rf.stderr)
 	testing.expectf(t, strings.contains(rf.stdout, `"when":"2026-04-15T11:45:00"`), "expected exact 11:45:00 without float jitter: %s", rf.stdout)
@@ -159,7 +160,7 @@ etl_xlsx_precision_inspect_coords_and_missing_formulas :: proc(t: ^testing.T) {
 	// 3. XLSX `check --schema` prints real spreadsheet cell coordinates (`Orders!A6`) instead of bogus `file:line:col`.
 	sch_p := write_tmp_file(t, dir, "orders.schema.json", transmute([]u8)string(`{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"}}}}`))
 	defer delete(sch_p)
-	rc := invoke({"check", "--schema", sch_p, "--sheet", "Orders", "--header-row", "3", "--skip-hidden-rows", "--skip-hidden-cols", xlsx_p})
+	rc := invoke({"check", "--schema", sch_p, "--header-row", "3", "--skip-hidden-rows", "--skip-hidden-cols", frag_p})
 	defer run_out_destroy(&rc)
 	testing.expectf(t, rc.code == 1, "expected exit 1, got %d (%s)", rc.code, rc.stderr)
 	testing.expectf(t, strings.contains(rc.stderr, "(Orders!A6):"), "expected Orders!A6 cell coord in stderr: %s", rc.stderr)
@@ -183,8 +184,8 @@ etl_config_encoding_and_xml_infer_with_attrs :: proc(t: ^testing.T) {
 	defer run_out_destroy(&r)
 	testing.expectf(t, r.code == 0 && r.stdout == "\"Müller €\"\n", "stury.toml encoding failed: code=%d out=%q err=%s", r.code, r.stdout, r.stderr)
 
-	// `stury config --json` reports rule `encoding`.
-	rcfg := invoke({"config", "--config", cfg_p, "--json"})
+	// `stury config --to json` reports rule `encoding`.
+	rcfg := invoke({"config", "--config", cfg_p, "--to", "json"})
 	defer run_out_destroy(&rcfg)
 	testing.expectf(t, rcfg.code == 0 && strings.contains(rcfg.stdout, `"encoding": "windows-1252"`), "config json missing encoding: %s", rcfg.stdout)
 

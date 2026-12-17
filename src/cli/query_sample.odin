@@ -346,7 +346,6 @@ Sample_Pipe_Ctx :: struct {
 	sp:          engine.Spec,
 	ro:          tape.Options,
 	fidx:        int,
-	seq_out:     bool,
 	qw:          ^Quarantine_Writer,
 	skipped_bad: ^i64,
 	osink:       ^Out_Stream,
@@ -379,15 +378,14 @@ sample_report_bad :: proc(
 	rec: []u8,
 	line_offset: i64,
 	ignoring: bool,
-	seq: bool,
 	located_msg := "",
 	located_off: u64 = 0,
 	err_src: []u8 = nil,
 	err_line_offset_override: Maybe(i64) = nil,
 ) {
 	report_stream_bad_record(
-		p.o, p.osink, p.qw, p.stderr_w, "<stdin>", rec_no, err, rec, p.sp, p.alloc,
-		ignoring = ignoring, seq_out = seq, line_offset = line_offset,
+		p.osink, p.qw, p.stderr_w, "<stdin>", rec_no, err, rec, p.sp, p.alloc,
+		ignoring = ignoring, line_offset = line_offset,
 		located_msg = located_msg, located_off = located_off,
 		err_src = err_src, err_line_offset_override = err_line_offset_override,
 	)
@@ -429,7 +427,7 @@ sample_validate_json_record :: proc(span: []u8, sp: engine.Spec, ro: tape.Option
 @(private = "file")
 sample_piped_json_record :: proc(p: ^Sample_Pipe_Ctx, span: []u8, line_no, rec_no: i64, always_skip := false) -> (ok: bool, data_err: bool) {
 	if err := sample_validate_json_record(span, p.sp, p.ro, p.alloc); err != nil {
-		sample_report_bad(p, rec_no, err, span, line_no - 1, ignoring = always_skip || p.o.skip_bad, seq = always_skip || p.seq_out)
+		sample_report_bad(p, rec_no, err, span, line_no - 1, ignoring = always_skip || p.o.skip_bad)
 		if always_skip || p.o.skip_bad {
 			return true, false
 		}
@@ -529,7 +527,7 @@ sample_scan_piped_stdin :: proc(
 				return true, false, true
 			}
 			if adj_err != nil {
-				sample_report_bad(p, rec_no, adj_err, buf[:], start_line, ignoring = p.o.skip_bad, seq = false, err_src = buf[:] if in_row else hdr, err_line_offset_override = start_line if in_row else i64(0))
+				sample_report_bad(p, rec_no, adj_err, buf[:], start_line, ignoring = p.o.skip_bad, err_src = buf[:] if in_row else hdr, err_line_offset_override = start_line if in_row else i64(0))
 				if p.o.skip_bad { continue }
 				return true, false, true
 			}
@@ -564,7 +562,7 @@ sample_scan_piped_stdin :: proc(
 			rec_no += 1
 			if seq_is_cut_number(span, p.sp, p.ro, p.alloc) {
 				f := tape.Fault{at = u64(len(span)), kind = .Bad_Number}
-				sample_report_bad(p, rec_no, f, span, line_no - 1, ignoring = true, seq = true, located_msg = "Number in a text sequence has no whitespace after it", located_off = u64(len(span)))
+				sample_report_bad(p, rec_no, f, span, line_no - 1, ignoring = true, located_msg = "Number in a text sequence has no whitespace after it", located_off = u64(len(span)))
 				continue
 			}
 			if jok, jderr := sample_piped_json_record(p, span, line_no, rec_no, always_skip = true); !jok {
@@ -672,8 +670,6 @@ sample_scan_piped_stdin :: proc(
 @(private = "file")
 sample_scan_framed_records :: proc(
 	r: ^Reservoir,
-	o: ^Options,
-	seq_out: bool,
 	data: []u8,
 	sp: engine.Spec,
 	fr: engine.Framing,
@@ -733,7 +729,7 @@ sample_scan_framed_records :: proc(
 			}
 		}
 		if rec_err != nil {
-			report_stream_bad_record(o, osink, qw, stderr_w, disp, rec_no, rec_err, rec, sp, alloc, ignoring = eff_skip, seq_out = seq_out, place_src = data, place_off = place_off, err_src = err_src)
+			report_stream_bad_record(osink, qw, stderr_w, disp, rec_no, rec_err, rec, sp, alloc, ignoring = eff_skip, place_src = data, place_off = place_off, err_src = err_src)
 			if skip_bad {
 				if skipped_bad != nil { skipped_bad^ += 1 }
 				continue
@@ -1053,7 +1049,6 @@ run_sampled_query :: proc(
 					sp          = sp,
 					ro          = pipe_ro,
 					fidx        = fidx,
-					seq_out     = cfg.seq,
 					qw          = qw,
 					skipped_bad = &skipped_bad,
 					osink       = osink,
@@ -1114,7 +1109,7 @@ run_sampled_query :: proc(
 
 		is_framed := fr == .Lines || fr == .Seq || fr == .Concatenated || fe.tabular
 		if is_framed {
-			ok, derr := sample_scan_framed_records(&resv, &file_o, cfg.seq, v.data, sp, fr, ro, file_o.skip_bad, fe.tabular, file_o.dsv_in.no_header, fidx, disp, file_xml_desc, file_o.xml_arrays, qw, osink, &skipped_bad, stderr_w, alloc)
+			ok, derr := sample_scan_framed_records(&resv, v.data, sp, fr, ro, file_o.skip_bad, fe.tabular, file_o.dsv_in.no_header, fidx, disp, file_xml_desc, file_o.xml_arrays, qw, osink, &skipped_bad, stderr_w, alloc)
 			input_view_release(&v)
 			if !ok {
 				return EXIT_RUNTIME if derr else EXIT_USAGE
@@ -1128,7 +1123,7 @@ run_sampled_query :: proc(
 		doc, berr := engine.build(v.data, sp, ro, alloc)
 		if berr != nil {
 			if promoted := promote_single_framing(fe, fr); promoted == .Concatenated {
-				ok, derr := sample_scan_framed_records(&resv, &file_o, cfg.seq, v.data, sp, .Concatenated, ro, file_o.skip_bad, false, false, fidx, disp, file_xml_desc, file_o.xml_arrays, qw, osink, &skipped_bad, stderr_w, alloc)
+				ok, derr := sample_scan_framed_records(&resv, v.data, sp, .Concatenated, ro, file_o.skip_bad, false, false, fidx, disp, file_xml_desc, file_o.xml_arrays, qw, osink, &skipped_bad, stderr_w, alloc)
 				input_view_release(&v)
 				if !ok {
 					return EXIT_RUNTIME if derr else EXIT_USAGE

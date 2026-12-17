@@ -269,9 +269,9 @@ follow_report_bad :: proc(
 	sp: engine.Spec, file_rec_no: i64, win_origin: tape.Origin,
 ) {
 	report_stream_bad_record(
-		rc.o, rc.osink, rc.qw, rc.stderr_w, disp, file_rec_no, err, raw, sp, rc.alloc,
-		ignoring = true, seq_out = rc.o.seq, place_src = place_src, place_off = place_off,
-		line_offset = i64(win_origin.line), col_offset = i64(win_origin.col), err_src = src, flush_inband = true,
+		rc.osink, rc.qw, rc.stderr_w, disp, file_rec_no, err, raw, sp, rc.alloc,
+		ignoring = true, place_src = place_src, place_off = place_off,
+		line_offset = i64(win_origin.line), col_offset = i64(win_origin.col), err_src = src,
 	)
 }
 
@@ -285,21 +285,16 @@ follow_tracked_process :: proc(ft: ^Follow_Tracked, rc: ^Follow_Run_Ctx, drainin
 
 @(private, optimization_mode = "favor_size")
 follow_setup_explain_and_limit :: proc(
-	rc: ^Follow_Run_Ctx, plan: ^query.Plan, pin: ^Plan_Pin_State,
+	rc: ^Follow_Run_Ctx, plan: ^query.Plan,
 	sp: engine.Spec, eff_fr: engine.Framing,
 ) -> (done: bool, code: int) {
 	o := rc.o
-	if o.explain || o.plan_out != "" || o.plan_file != "" {
+	if o.explain {
 		if o.raw_input {
 			dec := engine.decide(plan, engine.spec_of_id(.Json), .Lines, {raw_input = true, dups = o.dups, where_mode = needs_provenance(o)})
-			if o.explain { explain_decision(rc.stderr_w, plan, &dec, rc.alloc) }
-			if pcode := plan_pin_apply(pin, &dec, rc.stderr_w, rc.alloc); pcode != EXIT_OK {
-				return true, flush_and_teardown(rc.worker, rc.osink, rc.stderr_w, rc.alloc, pcode, false)
-			}
+			explain_decision(rc.stderr_w, plan, &dec, rc.alloc)
 		} else {
-			if pcode := explain_and_pin_serial_records(o, plan, sp, eff_fr, false, pin, rc.stderr_w, rc.alloc); pcode != EXIT_OK {
-				return true, flush_and_teardown(rc.worker, rc.osink, rc.stderr_w, rc.alloc, pcode, false)
-			}
+			explain_serial_records(o, plan, sp, eff_fr, false, rc.stderr_w, rc.alloc)
 		}
 	}
 	if rc.sh.lang == .Sql && rc.worker.sql_run.stream_limit && rc.sh.sql_prog != nil && rc.sh.sql_prog.stmt != nil && rc.sh.sql_prog.stmt.has_limit && rc.sh.sql_prog.stmt.limit == 0 {
@@ -386,7 +381,6 @@ follow_tracked_process_records :: proc(ft: ^Follow_Tracked, rc: ^Follow_Run_Ctx,
 
 	out_recs: [64]tape.Record
 	docs: [64]tape.Document
-	ans: [64]tape.Span_Answer
 	cur_off := 0
 	cur_pos := ft.win_origin
 	pos_at :: proc "contextless" (buf: []u8, base: tape.Origin, cur_off: ^int, cur_pos: ^tape.Origin, target: int) -> tape.Origin {
@@ -404,7 +398,7 @@ follow_tracked_process_records :: proc(ft: ^Follow_Tracked, rc: ^Follow_Run_Ctx,
 	for {
 		n: int
 		if ft.need_rebuild {
-			n = tape.records_find(ft.recs, nil, out_recs[:], ans[:], {}, alloc)
+			n = tape.records_next(ft.recs, out_recs[:], alloc)
 		} else {
 			n = tape.records_scan(ft.recs, &ft.dem, out_recs[:], docs[:], {}, alloc)
 		}
@@ -582,7 +576,6 @@ run_follow_query :: proc(
 	osink: ^Out_Stream,
 	emit: engine.Emitter,
 	qw: ^Quarantine_Writer,
-	pin: ^Plan_Pin_State,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 ) -> int {
@@ -632,7 +625,7 @@ run_follow_query :: proc(
 		use_multi = follow_is_glob_pattern(p0) || os.is_dir(p0)
 	}
 	if use_multi {
-		return run_follow_multi(&rc, plan, pin)
+		return run_follow_multi(&rc, plan)
 	}
 
 	path := o.files[0]
@@ -645,7 +638,7 @@ run_follow_query :: proc(
 	}
 	defer follow_tracked_destroy(ft, alloc)
 
-	if done, dcode := follow_setup_explain_and_limit(&rc, plan, pin, ft.sp, ft.eff_fr); done {
+	if done, dcode := follow_setup_explain_and_limit(&rc, plan, ft.sp, ft.eff_fr); done {
 		return dcode
 	}
 

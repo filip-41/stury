@@ -262,19 +262,6 @@ extract_split :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, materialize: bool,
 		}
 	}
 	clear(&steps)
-	if body.kind == .Reduce && body.a.kind == .Iterate && (.Opt not_in body.a.flags) && collect_static_steps(body.a.a, &steps, .Names) {
-		prefix, perr := slice.clone(steps[:], allocator)
-		if perr != nil {
-			return
-		}
-		frame := Var_Frame{slots = make([]Need, int(body.slots), a.scratch)}
-		_ = demand_node(a, body.c, whole_need(.Whole_Op), &frame)
-		_, pat_need := lift_patterns(a, body.patterns, frame.slots, &frame if len(body.patterns) > 1 else nil)
-		plan.hints.split = {kind = .Reduce, prefix = prefix, each_demand = finalize_need(a, pat_need, allocator), has_each = true}
-		plan.each_body = body.c
-		return
-	}
-	clear(&steps)
 	if each, tail, borrowed, ok := split_collect(a, body, &steps, owned, allocator); ok {
 		prefix, perr := slice.clone(steps[:], allocator)
 		if perr != nil {
@@ -782,12 +769,7 @@ build_conditional_whole :: proc(a: ^Analyzer, pred: ^Node, allocator: runtime.Al
 	}
 	ops := make([dynamic]query.Cond_Op, 0, 8, a.scratch)
 	if _, ok := extract_cond_op(pred, &ops, a.scratch); ok && len(ops) > 0 {
-		if len(ops) == 1 && ops[0].kind == .Compare && len(ops[0].cmp.path) > 0 {
-			if cloned, cerr := slice.clone(ops[0].cmp.path, allocator); cerr == nil {
-				cw.cmp = ops[0].cmp
-				cw.cmp.path = cloned
-			}
-		} else if out, oerr := make([]query.Cond_Op, len(ops), allocator); oerr == nil {
+		if out, oerr := make([]query.Cond_Op, len(ops), allocator); oerr == nil {
 			cloned_ok := true
 			for op, i in ops {
 				out[i] = op

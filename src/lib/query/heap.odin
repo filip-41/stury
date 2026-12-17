@@ -32,9 +32,6 @@ Heap :: struct {
 	tainted:         bool,
 	// When true, document scalar reads detach plain values instead of retaining `Doc_Block` for provenance/facts.
 	detach_scalars:  bool,
-	// Optional hook backing writes to fact paths.
-	write_fact:      Fact_Writer,
-	write_fact_data: rawptr,
 	// Keyed hash seed (`0` = deterministic default; non-zero mixes per-run entropy against HashDoS).
 	seed:            u64,
 }

@@ -90,18 +90,15 @@ test_html_rejects_xml_arrays_and_wires_check_infer :: proc(t: ^testing.T) {
 		testing.expect_value(t, html.validate_fragment(frag, {}, opts), tape.Error(tape.Bad_Option{"format"}))
 
 		d1, e1 := html.build(src, .Html, opts)
-		defer html.destroy(&d1)
+		defer tape.destroy(&d1)
 		testing.expect_value(t, e1, tape.Error(tape.Bad_Option{"format"}))
 
 		d2, e2 := html.build_fragment(frag, {}, opts)
-		defer html.destroy(&d2)
+		defer tape.destroy(&d2)
 		testing.expect_value(t, e2, tape.Error(tape.Bad_Option{"format"}))
 
-		_, fe := html.find(frag, steps[:], .Fragment, opts = opts)
-		testing.expect_value(t, fe, tape.Error(tape.Bad_Option{"format"}))
-
 		sd, se := html.scan(frag, &dem, .Fragment, opts = opts)
-		defer html.destroy(&sd)
+		defer tape.destroy(&sd)
 		testing.expect_value(t, se, tape.Error(tape.Bad_Option{"format"}))
 
 		_, _, we := tokens_of(string(src), .Html, opts)
@@ -121,15 +118,17 @@ test_html_rejects_xml_arrays_and_wires_check_infer :: proc(t: ^testing.T) {
 	defer check.result_destroy(&r_str)
 	testing.expect_value(t, r_str.valid, true)
 
-	r_inf := html.check_fragment(frag, &plan, xml_opts = {infer = true})
+	r_inf := html.check_fragment(frag, &plan, opts = {format = tape.Xml_Options{infer = true}})
 	defer check.result_destroy(&r_inf)
 	testing.expect_value(t, r_inf.valid, false)
 
-	r_bad_arr := html.check(src, &plan, xml_opts = {arrays = .Always})
-	defer check.result_destroy(&r_bad_arr)
-	testing.expect(t, !r_bad_arr.valid && r_bad_arr.err.kind == .Bad_Option && r_bad_arr.err.keyword == "format")
+	for bad_fmt in ([?]tape.Format_Options{tape.Dsv_Options{}, tape.Xml_Options{arrays = .Always}, tape.Xml_Options{root = "r"}}) {
+		r_bad_arr := html.check(src, &plan, opts = {format = bad_fmt})
+		testing.expect(t, !r_bad_arr.valid && r_bad_arr.err.kind == .Bad_Option && r_bad_arr.err.keyword == "format")
+		check.result_destroy(&r_bad_arr)
+	}
 
-	r_bad_frag := html.check_fragment(frag, &plan, xml_opts = {arrays = .Schema})
+	r_bad_frag := html.check_fragment(frag, &plan, opts = {format = tape.Xml_Options{arrays = .Schema}})
 	defer check.result_destroy(&r_bad_frag)
 	testing.expect(t, !r_bad_frag.valid && r_bad_frag.err.kind == .Bad_Option && r_bad_frag.err.keyword == "format")
 }

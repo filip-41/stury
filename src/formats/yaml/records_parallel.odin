@@ -301,32 +301,27 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 }
 
 @(private)
-records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
-	cap := min(len(out), len(answers))
-	if can_parallel_batch(r, cap) && tape.path_dups(&FORMATS[S], r.opts) {
-		if n, done := records_find_parallel(r, path, out, answers, cap, S, LAX, read, caller); done {
+records_next_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
+	cap := len(out)
+	if can_parallel_batch(r, cap) && tape.validate_dups(&FORMATS[S], r.opts) {
+		if n, done := records_next_parallel(r, out, cap, S, LAX, caller); done {
 			return n
 		}
 	}
-	return records_find_one(r, path, out, answers, S, LAX, read, caller)
+	return records_next_one(r, out, S, LAX, caller)
 }
 
 @(private = "file")
-records_find_parallel :: #force_no_inline proc(
-	r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, cap: int,
-	$S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator,
+records_next_parallel :: #force_no_inline proc(
+	r: ^Records, out: []tape.Record, cap: int,
+	$S: Spec, $LAX: bool, caller: runtime.Allocator,
 ) -> (int, bool) {
-	Find_Data :: struct {
-		using head: Yaml_Batch_Head,
-		path:       []tape.Step,
-		answers:    []tape.Span_Answer,
-	}
-	run_worker :: proc(data: rawptr, w: ^build.Find_Worker) {
-		d := (^Find_Data)(data)
+	run_worker :: proc(data: rawptr, w: ^build.Next_Worker) {
+		d := (^Yaml_Batch_Head)(data)
 		lr: Records = ---
 		inited := false
 		for {
-			k, ok := build.find_worker_next(w)
+			k, ok := build.next_worker_next(w)
 			if !ok {
 				break
 			}
@@ -336,7 +331,7 @@ records_find_parallel :: #force_no_inline proc(
 				continue
 			}
 			chunk_records_prepare(&lr, d.ctx, chunk, &inited, S, w.scratch)
-			got := records_find_one(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], S, LAX, d.read, w.alloc)
+			got := records_next_one(&lr, d.out[chunk.offset:][:chunk.limit], S, LAX, w.alloc)
 			if lr.err != nil || got != chunk.limit || (chunk.limit == int(chunk.count) && has_more_yaml_content(d.ctx.src, lr.pos, chunk.hi)) {
 				chunk.astray = true
 				return
@@ -345,8 +340,8 @@ records_find_parallel :: #force_no_inline proc(
 			chunk.end_pos = chunk.hi if chunk.limit == int(chunk.count) else lr.pos
 		}
 	}
-	fd := Find_Data{head = {chunk_context_of(r), r.pos, r.index, out, read}, path = path, answers = answers}
-	return build.records_find_chunks(r, &FORMATS[S], path, '\n', cap, caller, &fd, yaml_cut_window, yaml_count_chunk, run_worker)
+	hd := Yaml_Batch_Head{chunk_context_of(r), r.pos, r.index, out, {}}
+	return build.records_next_chunks(r, &FORMATS[S], '\n', cap, caller, &hd, yaml_cut_window, yaml_count_chunk, run_worker)
 }
 
 @(private)

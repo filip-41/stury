@@ -1,24 +1,14 @@
-// Foreign-key checking over row values already extracted as canonical text.
+// Self-referencing foreign-key checking over flat row-major tables of canonical text cells.
 //
-// A row is a map from column name to the value's canonical text; a column
-// absent from the map stands for NULL (or a missing cell). The checker
-// follows SQL MATCH SIMPLE: a row whose foreign key holds a NULL/missing
-// component passes. A foreign key is checked only when its referenced rows
-// are supplied -- the rows of the table itself for a self-reference, or
-// `referenced[table]` for another table (`table` may be spelled qualified
-// `schema.table` or bare; lookup tries both). A foreign key whose referenced
-// rows are not supplied (the referenced table is absent, or this dataset
-// holds only the referring table) is skipped, never a violation, so a DDL
-// file may freely reference tables outside the dataset being checked. An
-// empty `ref_columns` resolves to the referenced primary key for a
-// self-reference (`self_pk`); for another table it cannot be resolved here
-// and the key is skipped. A local/ref column-count mismatch also skips here
-// (the DDL compiler rejects such a declaration outright, so this is only the
-// direct-API fallback). Identical duplicate declarations are checked once.
+// A `nil` cell stands for NULL (or a missing cell). By default the checker follows SQL MATCH SIMPLE
+// (a row whose foreign key holds any NULL/missing component passes); with `match_full`, all-NULL
+// passes and partial NULL fails. Foreign keys naming another table are skipped. An empty
+// `ref_columns` resolves to `self_pk`. A local/ref column-count mismatch skips (the DDL compiler
+// rejects such a declaration outright, so this is only the direct-API fallback). Identical duplicate
+// declarations are checked once.
 //
-// Value equality is textual on the canonical forms the caller supplies
-// (callers normalize numbers, so `1` and `01` spelled as numbers compare
-// equal, while the strings `"1"` and `"01"` stay distinct).
+// Value equality is textual on the canonical forms the caller supplies (callers normalize numbers,
+// so `1` and `01` spelled as numbers compare equal, while the strings `"1"` and `"01"` stay distinct).
 package ddl
 
 import "base:runtime"
@@ -40,21 +30,6 @@ fk_violations_destroy :: proc(vs: []Fk_Violation, allocator := context.allocator
 		delete(v.values, allocator)
 	}
 	delete(vs, allocator)
-}
-
-// The value `row` holds for `col` (case-insensitive), or ""/false when the
-// row holds no such column.
-@(private = "file")
-fk_row_value :: proc(row: map[string]string, col: string) -> (string, bool) {
-	if v, ok := row[col]; ok {
-		return v, true
-	}
-	for k, v in row {
-		if ascii_eq_fold(k, col) {
-			return v, true
-		}
-	}
-	return "", false
 }
 
 // `ref` split into its schema and table parts (either may be "").
@@ -97,37 +72,12 @@ Fk_Seen_Key :: struct {
 	match_full:  bool,
 }
 
-// `referenced` rows for `ref`: the qualified spelling first, then a bare
-// key/ref match (never matching two distinct explicit schemas), all
-// case-insensitively.
-@(private = "file")
-fk_referenced_rows :: proc(referenced: map[string][]map[string]string, ref: string) -> ([]map[string]string, bool) {
-	rs, rt := fk_ref_parts(ref)
-	if rs != "" {
-		for k, rows in referenced {
-			ks, kt := fk_ref_parts(k)
-			if ks != "" && ascii_eq_fold(ks, rs) && ascii_eq_fold(kt, rt) {
-				return rows, true
-			}
-		}
-	}
-	for k, rows in referenced {
-		ks, kt := fk_ref_parts(k)
-		if (rs == "" || ks == "") && ascii_eq_fold(kt, rt) {
-			return rows, true
-		}
-	}
-	return nil, false
-}
-
 @(private = "file")
 Fk_Rows :: struct {
-	maps:    []map[string]string,
 	flat:    []Maybe(string),
 	stride:  int,
 	nrows:   int,
-	cols:    []string, // used when `stride == 0`
-	col_idx: []int,    // used when `stride > 0`
+	col_idx: []int,
 }
 
 @(private = "file", require_results)
@@ -146,30 +96,17 @@ fk_format_key :: proc(sb: ^strings.Builder, vals: []string) -> (string, runtime.
 @(private = "file")
 fk_fill_tuple :: proc(src: Fk_Rows, row_idx: int, vals: []string) -> (complete, any_present: bool) {
 	complete = true
-	if src.stride > 0 {
-		base := row_idx * src.stride
-		for ci, j in src.col_idx {
-			if ci >= 0 {
-				if v, ok := src.flat[base + ci].?; ok {
-					vals[j] = v
-					any_present = true
-					continue
-				}
+	base := row_idx * src.stride
+	for ci, j in src.col_idx {
+		if ci >= 0 {
+			if v, ok := src.flat[base + ci].?; ok {
+				vals[j] = v
+				any_present = true
+				continue
 			}
-			vals[j] = ""
-			complete = false
 		}
-		return
-	}
-	row := src.maps[row_idx]
-	for col, j in src.cols {
-		if v, ok := fk_row_value(row, col); ok {
-			vals[j] = v
-			any_present = true
-		} else {
-			vals[j] = ""
-			complete = false
-		}
+		vals[j] = ""
+		complete = false
 	}
 	return
 }
@@ -287,62 +224,6 @@ fk_seen_add :: proc(seen: ^[dynamic]Fk_Seen_Key, fk: Foreign_Key, ref_cols: []st
 	}
 	_, err = append(seen, Fk_Seen_Key{ref_table = fk.ref_table, columns = fk.columns, ref_columns = ref_cols, match_full = fk.match_full})
 	return false, err
-}
-
-// Checks every foreign key in `fks` against `rows` of the table
-// `schema_name.table_name`, whose primary key is `self_pk`. `referenced`
-// supplies other tables' rows by qualified or bare table name and may be
-// nil. Violations are owned by the caller (`fk_violations_destroy`); on
-// allocation failure no violations are returned.
-@(require_results)
-check_foreign_keys :: proc(
-	fks: []Foreign_Key,
-	schema_name: string,
-	table_name: string,
-	self_pk: []string,
-	rows: []map[string]string,
-	referenced: map[string][]map[string]string,
-	allocator := context.allocator,
-) -> ([]Fk_Violation, runtime.Allocator_Error) {
-	out_dyn := make([dynamic]Fk_Violation, allocator)
-	seen_dyn := make([dynamic]Fk_Seen_Key, allocator)
-	defer delete(seen_dyn)
-
-	for fk, fk_idx in fks {
-		self_ref := is_self_reference(fk.ref_table, schema_name, table_name)
-		ref_rows: []map[string]string
-		ref_cols := fk.ref_columns
-		if self_ref {
-			ref_rows = rows
-			if len(ref_cols) == 0 {
-				ref_cols = self_pk
-			}
-		} else {
-			found := false
-			if referenced != nil {
-				ref_rows, found = fk_referenced_rows(referenced, fk.ref_table)
-			}
-			if !found {
-				continue // referenced data not supplied: skip, never a violation
-			}
-		}
-		if len(ref_cols) == 0 || len(fk.columns) != len(ref_cols) {
-			continue
-		}
-		dup, serr := fk_seen_add(&seen_dyn, fk, ref_cols)
-		if serr != nil {
-			fk_destroy_out(&out_dyn, allocator)
-			return nil, serr
-		}
-		if dup { continue }
-		ref_src := Fk_Rows{maps = ref_rows, nrows = len(ref_rows), cols = ref_cols}
-		row_src := Fk_Rows{maps = rows, nrows = len(rows), cols = fk.columns}
-		if err := fk_check_one(&out_dyn, fk, fk_idx, ref_src, ref_cols, row_src, allocator); err != nil {
-			fk_destroy_out(&out_dyn, allocator)
-			return nil, err
-		}
-	}
-	return fk_finish_out(&out_dyn), nil
 }
 
 // Checks self-referencing foreign keys in `fks` over a flat row-major table (`cells` of stride `len(col_names)`),

@@ -305,7 +305,7 @@ edit_tabular_file :: proc(
 	}
 
 	eopts := edit_options_of(o)
-	out_bytes, rok := edit_reconcile_bytes(o, h, ov, result_val, sp, eopts, {}, disp, stderr_w, ci_rep, bguard, balloc, balloc, alloc)
+	out_bytes, rok := edit_reconcile_bytes(o, h, ov, result_val, sp, eopts, disp, stderr_w, ci_rep, bguard, balloc, balloc, alloc)
 	if !rok { return nil, false, EXIT_RUNTIME }
 	return out_bytes, false, EXIT_OK
 }
@@ -468,9 +468,7 @@ edit_slurp_records :: proc(
 		delete(parts)
 	}
 
-	eopts := edit_options_of(o)
-	out_ydialect, out_yset := effective_out_yaml_schema(o)
-	yopts := tape.Yaml_Options{dialect = out_ydialect} if out_yset else {}
+	eopts := edit_options_for_spec(o, sp)
 	wopts := make_write_opts(o, sp, 0 if (o.compact || (!o.indent_set && (fr == .Lines || fr == .Seq))) else o.indent)
 	wopts.framing = .None
 
@@ -503,7 +501,7 @@ edit_slurp_records :: proc(
 			} else {
 				srcs[src_i].used = true
 			}
-			out_bytes, rok := edit_reconcile_bytes(o, h, use_ov, elem, sp, eopts, yopts, disp, stderr_w, ci_rep, bguard, balloc, balloc, alloc, unshared_out)
+			out_bytes, rok := edit_reconcile_bytes(o, h, use_ov, elem, sp, eopts, disp, stderr_w, ci_rep, bguard, balloc, balloc, alloc, unshared_out)
 			if !rok { return nil, false, EXIT_RUNTIME }
 			if _, aerr := append(&parts, Edit_Part{span_idx = src_i, bytes = out_bytes, owned = true}); aerr != nil {
 				delete(out_bytes, balloc)
@@ -532,22 +530,95 @@ edit_slurp_records :: proc(
 	return joined, false, EXIT_OK
 }
 
+// Parses a patch file into one or more patch documents. A single RFC 6902
+// patch document applies to every input document; several concatenated patch
+// documents (as emitted by `diff --emit-patch` for multi-document inputs) apply
+// positionally, one per input document. Merge patches stay a single document.
+@(private = "file")
+collect_patch_docs :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, is_merge, no_snip: bool, alloc: runtime.Allocator) -> (docs: [dynamic]tape.Document, err: tape.Error, ok: bool) {
+	single, serr := engine.build(src, sp, ro, alloc)
+	if serr == nil {
+		docs.allocator = alloc
+		if _, aerr := append(&docs, single); aerr != nil {
+			tape.destroy_document(&single)
+			delete(docs)
+			return {}, aerr, false
+		}
+		return docs, nil, true
+	}
+	e, _ := engine.entry_of_spec(sp)
+	if is_merge || e.family != .Json { return {}, serr, false }
+	cdocs, cok := collect_record_docs(src, sp, .Concatenated, ro, alloc, no_snippet = no_snip, min_docs = 2)
+	if !cok { return {}, serr, false }
+	return cdocs, nil, true
+}
+
 @(private)
 run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
 	has_patch := o.patch_file != "" || o.merge_patch_file != ""
 	if !preflight_in_place(o, has_patch, stderr_w, alloc) { return EXIT_USAGE }
 	fast_exit := rctx_fast_exit(rctx)
+	paths := input_paths_or_stdin(o)
+
+	patch_view: Input_View
+	has_patch_view := false
+	defer if has_patch_view && !fast_exit { input_view_release(&patch_view) }
+	patch_docs: [dynamic]tape.Document
+	defer if !fast_exit {
+		for &d in patch_docs { tape.destroy_document(&d) }
+		delete(patch_docs)
+	}
+	patch_var: [1]stury.Session_Var
+
+	prog: ^jq.Program
 	if has_patch {
-		osink: Out_Stream
-		out_stream_init_stdout(&osink, stdout_w, o, rctx)
-		return run_edit_patch(o, stdin_override, &osink, stderr_w, runner, alloc, fast_exit)
+		patch_path := o.patch_file if o.patch_file != "" else o.merge_patch_file
+		is_merge := o.merge_patch_file != ""
+		if patch_path == "-" && paths_contain_stdin(paths) {
+			fmt.wprintln(stderr_w, "stury: edit cannot read stdin (-) for both patch and input")
+			return EXIT_USAGE
+		}
+		patch_sp := engine.spec_of_id(.Json)
+		if dsp, _, pok := detect_path_format(patch_path); pok { patch_sp = dsp }
+		pe, _ := engine.entry_of_spec(patch_sp)
+		patch_o := o^
+		pv, pv_ok := read_input_view(patch_path, stdin_override if patch_path == "-" else nil, stderr_w, alloc, max_memory = patch_o.budget.memory, is_binary = entry_skips_magic_decomp(pe), opts = &patch_o, spec_hint = patch_sp)
+		if !pv_ok { return EXIT_RUNTIME if pv.data_err else EXIT_USAGE }
+		patch_view, has_patch_view = pv, true
+
+		no_snip := len(o.redact_paths) > 0
+		patch_disp := "<stdin>" if patch_path == "-" else patch_path
+		pberr: tape.Error
+		pok: bool
+		patch_docs, pberr, pok = collect_patch_docs(patch_view.data, patch_sp, read_opts_of(&patch_o, patch_sp, nil, xml_transcoded = patch_view.transcoded), is_merge, no_snip, alloc)
+		if !pok {
+			_ = print_tape_error(stderr_w, patch_disp, pberr, patch_view.data, patch_sp, no_snippet = no_snip)
+			return EXIT_RUNTIME
+		}
+
+		expr := "merge_patch($__stury_patch)" if is_merge else ("patch($__stury_patch)" if len(patch_docs) == 1 else "patch($__stury_patch[$DOCINDEX])")
+		perrs: []jq.Compile_Error
+		prog, perrs = jq.compile(expr, {variables = {"__stury_patch"}}, alloc)
+		if len(perrs) > 0 || prog == nil {
+			if prog != nil { jq.destroy_program(prog) }
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return EXIT_RUNTIME
+		}
+		if len(patch_docs) == 1 {
+			patch_var[0] = {name = "__stury_patch", kind = .Document, doc = patch_docs[0], has_doc = true}
+		} else {
+			patch_var[0] = {name = "__stury_patch", kind = .Doc_List, doc_list = patch_docs[:], has_doc = true}
+		}
+	} else {
+		if o.filter == nil && !o.from_file {
+			fmt.wprintln(stderr_w, "stury: edit requires a jq filter")
+			return EXIT_USAGE
+		}
+		cok: bool
+		ccode: int
+		prog, cok, ccode = compile_jq_cmd(o, stderr_w, alloc, stdin_override)
+		if !cok { return ccode }
 	}
-	if o.filter == nil && !o.from_file {
-		fmt.wprintln(stderr_w, "stury: edit requires a jq filter")
-		return EXIT_USAGE
-	}
-	prog, cok, ccode := compile_jq_cmd(o, stderr_w, alloc, stdin_override)
-	if !cok { return ccode }
 	defer if !fast_exit { jq.destroy_program(prog) }
 
 	plan := jq.analyze(prog, {slurp = o.slurp, raw_input = o.raw_input}, alloc)
@@ -566,6 +637,9 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		return EXIT_USAGE
 	}
 	defer if !fast_exit { shared_query_destroy(sh) }
+	if has_patch {
+		sh.session.vars = patch_var[:]
+	}
 
 	worker, wok := stury.session_new_worker(&sh.session, alloc)
 	if !wok {
@@ -579,7 +653,6 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	if !vci_ok { return EXIT_USAGE }
 	defer verb_ci_ctx_destroy(&vci, fast_exit)
 
-	paths := input_paths_or_stdin(o)
 	has_open_err, any_out, last_falsy := false, false, false
 	worst := EXIT_OK
 	changed_count := 0
@@ -596,7 +669,7 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		p, fpc := file_policy_ctx_resolve(o, raw_p, alloc)
 		defer file_policy_ctx_destroy(&fpc)
 		file_changed := false
-		code, oerr, hlt, io_fatal := edit_one_file(&fpc.opts, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, file_idx = pidx, ip_batch = ip_ptr, dw = &dw)
+		code, oerr, hlt, io_fatal := edit_one_file(&fpc.opts, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, file_idx = pidx, ip_batch = ip_ptr, dw = &dw, patch_doc_count = len(patch_docs))
 		if hlt { return code }
 		if io_fatal { return report_out_stream_error(&osink, stderr_w) }
 		if file_changed { changed_count += 1 }

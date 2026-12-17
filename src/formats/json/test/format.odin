@@ -24,8 +24,6 @@ reads_through_each_specs_table_match_its_calls :: proc(t: ^testing.T) {
 		doc, err := r.build(f, text, {}, context.allocator)
 		defer tape.destroy(&doc)
 		testing.expect(t, err == nil && len(doc.nodes) == 9 && doc.format == f)
-		found, ferr := r.find(f, text, {tape.Name("a"), tape.Index(1), tape.Name("b")}, {}, {}, context.allocator)
-		testing.expect(t, ferr == nil && found.outcome == .Found && text[found.lo] == '2')
 		d, _ := tape.demand_of([][]tape.Step{{tape.Name("d")}})
 		defer tape.destroy(&d)
 		part, serr := r.scan(f, text, &d, {}, {}, context.allocator)
@@ -209,34 +207,6 @@ format_close_ends_follow_line_comments :: proc(t: ^testing.T) {
 }
 
 // A text written token by token into a sink is the text `write` makes of the document, whatever the layout.
-@(test)
-tokens_into_a_sink_are_the_text_of_the_document :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	src := `{"a":[1,2.5,{"b":null}],"c":"x\ny","d":{},"e":[]}`
-	doc, err := json.build(transmute([]u8)src)
-	defer json.destroy(&doc)
-	testing.expect(t, err == nil)
-	for opts in ([?]json.Write_Options{{}, {indent = 2}, {tab = true}, {ascii = true}}) {
-		want, _, werr := json.write(&doc, .Json, opts)
-		defer delete(want)
-		testing.expect(t, werr == nil)
-		sink: strings.Builder
-		defer strings.builder_destroy(&sink)
-		w: json.Writer
-		testing.expect(t, json.writer_start(&w, opts, strings.to_writer(&sink)) == nil)
-		steps := [?]struct {
-			kind: write.Token_Kind,
-			text: string,
-		}{{.Object, ""}, {.Key, "a"}, {.Array, ""}, {.Number, "1"}, {.Number, "2.5"}, {.Object, ""}, {.Key, "b"}, {.Null, ""}, {.Close, ""}, {.Close, ""}, {.Key, "c"}, {.String, "x\ny"}, {.Key, "d"}, {.Object, ""}, {.Close, ""}, {.Key, "e"}, {.Array, ""}, {.Close, ""}, {.Close, ""}}
-		for step in steps {
-			testing.expect(t, json.token(&w, step.kind, step.text) == nil)
-		}
-		_, eerr := json.writer_end(&w)
-		testing.expect(t, eerr == nil)
-		testing.expectf(t, strings.to_string(sink) == string(want), "%v: %s\nwant %s", opts, strings.to_string(sink), want)
-	}
-}
-
 // Deep nesting past `ROW_LEVELS` (64) must grow the `write_rows` container stack cleanly across compact, indented,
 // tabbed, ASCII, and comment-preserving JSON/JSONC/JSON5 modes, matching sink output byte for byte.
 @(test)
@@ -495,31 +465,10 @@ write_oom_short_resize_and_token_rollback :: proc(t: ^testing.T) {
 		ae, is_ae := w5err.(runtime.Allocator_Error)
 		testing.expectf(t, is_ae && ae == .Out_Of_Memory && sa.resizes > 0, "json5->%v short-resize: %v (resizes=%d)", spec, w5err, sa.resizes)
 	}
-
-	// 2. `json.token` single-pass UTF-8 validation rolls back cleanly on invalid UTF-8 and accepts next valid token.
-	w: json.Writer
-	testing.expect_value(t, json.writer_start(&w, {}), nil)
-	testing.expect_value(t, json.token(&w, .Object), nil)
-	testing.expect_value(t, json.token(&w, .Key, "ok"), nil)
-	prefix_a := strings.repeat("a", 40)
-	defer delete(prefix_a)
-	bad_tail := [2]u8{0xFF, 0xFE}
-	bad_long := strings.concatenate({prefix_a, string(bad_tail[:])})
-	defer delete(bad_long)
-	ref_err := json.token(&w, .String, bad_long)
-	ref, is_ref := ref_err.(write.Refused)
-	testing.expectf(t, is_ref && ref.why == .No_Spelling, "token bad utf8: %v", ref_err)
-	// Writer must remain valid and accept the replacement value with zero leaked bytes from the refused token.
-	testing.expect_value(t, json.token(&w, .String, "good"), nil)
-	testing.expect_value(t, json.token(&w, .Close), nil)
-	tok_text, end_err := json.writer_end(&w)
-	defer delete(tok_text)
-	testing.expect_value(t, end_err, nil)
-	testing.expect_value(t, string(tok_text), `{"ok":"good"}`)
 }
 
-// DEL (0x7f) is escaped as `\u007f` consistently across `json.marshal`, `json.write` (from non-JSON documents),
-// and `json.Writer` across short, mid, long, UTF-8 mixed, and `ascii = true` paths.
+// DEL (0x7f) is escaped as `\u007f` consistently across `json.marshal` and `json.write` (from non-JSON documents)
+// across short, mid, long, UTF-8 mixed, and `ascii = true` paths.
 @(test)
 write_escapes_del_0x7f_consistently :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -544,15 +493,7 @@ write_escapes_del_0x7f_consistently :: proc(t: ^testing.T) {
 			defer delete(mbuf)
 			testing.expectf(t, merr == nil && string(mbuf) == want, "marshal ascii=%v raw=%q: got %q, want %q (err=%v)", ascii, c.raw, string(mbuf), want, merr)
 
-			// 2. `json.Writer` (`json.token`)
-			w: json.Writer
-			testing.expect_value(t, json.writer_start(&w, {ascii = ascii}), nil)
-			testing.expect_value(t, json.token(&w, .String, s), nil)
-			tbuf, terr := json.writer_end(&w)
-			defer delete(tbuf)
-			testing.expectf(t, terr == nil && string(tbuf) == want, "token ascii=%v raw=%q: got %q, want %q (err=%v)", ascii, c.raw, string(tbuf), want, terr)
-
-			// 3. `json.write` on a non-JSON `write.Token_Tape` document (exercises `put_text_of` -> `put_string`)
+			// 2. `json.write` on a non-JSON `write.Token_Tape` document (exercises `put_text_of` -> `put_string`)
 			tt: write.Token_Tape
 			testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), nil)
 			defer write.token_tape_drop(&tt)
@@ -596,51 +537,6 @@ json5_writer_preserves_lead_comments_and_non_finite_from_non_json5_docs :: proc(
 	defer delete(out5, alloc)
 	testing.expect_value(t, drop5, tape.Facts{})
 	testing.expect_value(t, string(out5), "{\n  // note\n  \"a\": 1,\n  \"inf\": Infinity,\n  \"nan\": NaN\n}")
-}
-
-@(test)
-token_writer_put_and_drop :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-
-	src := transmute([]u8)string(`{"a":[1,true,null],"b":{"nested":"ok"}}`)
-	doc, berr := json.build(src)
-	defer tape.destroy(&doc)
-	testing.expect_value(t, berr, nil)
-
-	// Buffer writer: `json.put` whole root and subnode inside a wrapper object.
-	w: json.Writer
-	testing.expect_value(t, json.writer_start(&w), nil)
-	testing.expect_value(t, json.token(&w, .Object), nil)
-	testing.expect_value(t, json.token(&w, .Key, "whole"), nil)
-	testing.expect_value(t, json.put(&w, &doc), nil)
-	testing.expect_value(t, json.token(&w, .Key, "sub"), nil)
-	r := tape.Reader{&doc, nil}
-	sub, p := tape.member(r, tape.ROOT, "b")
-	testing.expect_value(t, p, tape.Presence.Found)
-	testing.expect_value(t, json.put(&w, &doc, sub), nil)
-	testing.expect_value(t, json.token(&w, .Close), nil)
-	text, err := json.writer_end(&w)
-	defer delete(text)
-	testing.expect_value(t, err, nil)
-	testing.expect_value(t, string(text), `{"whole":{"a":[1,true,null],"b":{"nested":"ok"}},"sub":{"nested":"ok"}}`)
-
-	// Sink writer: `json.put` into a strings.Builder sink.
-	sb: strings.Builder
-	defer strings.builder_destroy(&sb)
-	sw: json.Writer
-	testing.expect_value(t, json.writer_start(&sw, {indent = 2}, strings.to_writer(&sb)), nil)
-	testing.expect_value(t, json.put(&sw, &doc, sub), nil)
-	_, serr := json.writer_end(&sw)
-	testing.expect_value(t, serr, nil)
-	testing.expect_value(t, strings.to_string(sb), "{\n  \"nested\": \"ok\"\n}")
-
-	// `json.writer_drop` aborts mid-stream cleanly with zero leaks.
-	dw: json.Writer
-	testing.expect_value(t, json.writer_start(&dw), nil)
-	testing.expect_value(t, json.token(&dw, .Object), nil)
-	testing.expect_value(t, json.token(&dw, .Key, "aborted"), nil)
-	testing.expect_value(t, json.token(&dw, .Array), nil)
-	json.writer_drop(&dw)
 }
 
 @(test)

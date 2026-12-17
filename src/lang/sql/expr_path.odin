@@ -61,7 +61,7 @@ run_embed_program :: proc(
 	embed_idx: int,
 	input: query.Value,
 	max_outputs: u64,
-	emit: query.Embed_Emit_Proc,
+	emit: query.Emit_Proc,
 	emit_data: rawptr,
 ) -> query.Run_End {
 	if ec.prog == nil || embed_idx < 0 || embed_idx >= len(ec.prog.embeds) {

@@ -6,7 +6,7 @@ import "stury:lib/core/tape"
 import "stury:testkit"
 
 // Small-stack thread tests proving zero native recursion across 100,000 nested containers
-// inside a 1 MiB stack (`validate`, `build`, `find`, `scan`, `unmarshal`, and `deep_read`).
+// inside a 1 MiB stack (`validate`, `build`, `scan`, `unmarshal`, and `deep_read`).
 
 read_nested :: proc(read: int, text: []u8) -> bool {
 	return testkit.deep_read_binary_nested(read, msgpack.reads(.Compact), msgpack.as(.Compact), text, proc(src: []u8, v: ^testkit.Value, opts: tape.Options) -> bool {

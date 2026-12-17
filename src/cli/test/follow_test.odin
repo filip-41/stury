@@ -958,42 +958,6 @@ follow_directory_glob_discovery_rotation_and_removal :: proc(t: ^testing.T) {
 }
 
 @(test)
-follow_stream_errors_inband_envelopes :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
-	path := write_tmp_file(t, dir, "live.ndjson", transmute([]u8)string("{\"id\":1}\n"))
-	defer delete(path)
-
-	code, out, err := run_follow_live(
-		t,
-		{"--follow", "--stream-errors", "-c", ".", path},
-		path,
-		proc(c: ^Follow_Driver_Ctx) {
-			if !sync_buf_wait_contains(c.out, "{\"id\":1}\n") {
-				driver_fail(c, "missing initial record")
-				return
-			}
-			if !append_bytes(c.path, transmute([]u8)string("{broken\n{\"id\":2}\n")) {
-				driver_fail(c, "append failed")
-				return
-			}
-			if !sync_buf_wait_contains(c.out, "{\"id\":2}\n") {
-				driver_fail(c, "missing record after error")
-				return
-			}
-			cli.follow_request_stop()
-		},
-	)
-	defer { delete(out); delete(err) }
-	testing.expect_value(t, code, 5)
-	testing.expect(t, strings.contains(out, "{\"id\":1}\n"), out)
-	testing.expect(t, strings.contains(out, "\"record\":2"), out)
-	testing.expect(t, strings.contains(out, "\"text\":\"{broken\""), out)
-	testing.expect(t, strings.contains(out, "\"problem\":{"), out)
-	testing.expect(t, strings.contains(out, "{\"id\":2}\n"), out)
-}
-
-@(test)
 follow_multi_rotation_reopen_resilience_and_retired_prune :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	when ODIN_OS == .Windows {

@@ -57,11 +57,11 @@ ddl_duplicate_key_error_location_and_value :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(r_pk.stderr, "id=1"), "missing id=1 in %q", r_pk.stderr)
 	testing.expectf(t, strings.contains(r_pk.stderr, "/1/id"), "missing /1/id in %q", r_pk.stderr)
 
-	// Basic JSON report output also includes duplicate key value & instance location.
-	r_pk_basic := invoke({"check", "--from", "csv", "--infer", "--report", "basic", "--schema", sql_sch, dup_pk_csv}); defer run_out_destroy(&r_pk_basic)
-	testing.expectf(t, r_pk_basic.code == 1, "code=%d stderr=%q stdout=%q", r_pk_basic.code, r_pk_basic.stderr, r_pk_basic.stdout)
-	testing.expectf(t, strings.contains(r_pk_basic.stdout, "id=1"), "missing id=1 in %q", r_pk_basic.stdout)
-	testing.expectf(t, strings.contains(r_pk_basic.stdout, "/1/id"), "missing /1/id in %q", r_pk_basic.stdout)
+	// Structured JSON report output also includes duplicate key value & instance location.
+	r_pk_json := invoke({"check", "--from", "csv", "--infer", "--report", "json", "--schema", sql_sch, dup_pk_csv}); defer run_out_destroy(&r_pk_json)
+	testing.expectf(t, r_pk_json.code == 1, "code=%d stderr=%q stdout=%q", r_pk_json.code, r_pk_json.stderr, r_pk_json.stdout)
+	testing.expectf(t, strings.contains(r_pk_json.stdout, "id=1"), "missing id=1 in %q", r_pk_json.stdout)
+	testing.expectf(t, strings.contains(r_pk_json.stdout, "/1/id"), "missing /1/id in %q", r_pk_json.stdout)
 
 	// Duplicate unique key on CSV row 3 (line 4): reports line 4 and duplicate email value.
 	dup_uq_csv := write_tmp_str(t, dir, "dup_uq.csv", "id,email\n1,same@x\n2,other@x\n3,same@x\n"); defer delete(dup_uq_csv)

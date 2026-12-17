@@ -117,7 +117,6 @@ config_validation_unknown_keys_and_semantics :: proc(t: ^testing.T) {
 		{"empty rule files", "[[rules]]\nfiles = []\n", "must not be empty"},
 		{"unknown format suggestion", "[[rules]]\nfiles = [\"*.yml\"]\nformat = \"yaaml\"\n", `did you mean "yaml"`},
 		{"remote http schema", "[[rules]]\nfiles = [\"*.json\"]\nschema = \"https://example.com/s.json\"\n", "remote/catalog schemas are not enabled"},
-		{"schemastore uri", "[[rules]]\nfiles = [\"*.json\"]\nschema = \"schemastore:package\"\n", "remote/catalog schemas are not enabled"},
 		{"missing schema file", "[[rules]]\nfiles = [\"*.json\"]\nschema = \"nope.json\"\n", "not found"},
 		{"non-dir schema_ref", "[check]\nschema_ref = \"s.json\"\n", "is not a directory"},
 		{"unclosed glob class", "[files]\nexclude = [\"[abc\"]\n", "unclosed character class"},
@@ -128,6 +127,17 @@ config_validation_unknown_keys_and_semantics :: proc(t: ^testing.T) {
 		{"rule format-family clash", "[[rules]]\nfiles = [\"*.json\"]\nformat = \"json\"\nyaml_schema = \"1.1\"\n", "applies only to YAML"},
 		{"xml_arrays schema without schema", "[[rules]]\nfiles = [\"*.xml\"]\nxml_arrays = \"schema\"\n", "requires a schema binding"},
 		{"duplicate key", "[defaults]\ndups = \"refuse\"\ndups = \"last\"\n", "Key defined twice"},
+		{"removed report basic", "[check]\nreport = \"basic\"\n", "report"},
+		{"removed report problem", "[check]\nreport = \"problem\"\n", "report"},
+		{"removed filters section", "[[filters]]\nfiles = [\"*.jq\"]\nschema = \"s.json\"\n", "unknown key \"filters\""},
+		{"filter rule missing schema", "[[rules]]\nfiles = [\"*.jq\"]\nlang = \"jq\"\n", "requires a non-empty schema"},
+		{"filter rule empty schema", "[[rules]]\nfiles = [\"*.jq\"]\nlang = \"jq\"\nschema = \"\"\n", "requires a non-empty schema"},
+		{"filter rule rejects write field", "[[rules]]\nfiles = [\"*.jq\"]\nlang = \"jq\"\nschema = \"s.json\"\nindent = 2\n", "cannot be used in a filter rule"},
+		{"filter rule rejects sheet field", "[[rules]]\nfiles = [\"*.jq\"]\nlang = \"jq\"\nschema = \"s.json\"\nsheet = \"Sheet1\"\n", "cannot be used in a filter rule"},
+		{"filter rule rejects check-only field", "[[rules]]\nfiles = [\"*.jq\"]\nlang = \"jq\"\nschema = \"s.json\"\nredact = [\"/a\"]\n", "cannot be used in a filter rule"},
+		{"non-filter rule rejects slurp", "[[rules]]\nfiles = [\"*.json\"]\nslurp = true\n", "requires lang"},
+		{"typo in fmt embedded field", "[fmt]\nsort_kys = true\n", `did you mean "sort_keys"`},
+		{"typo in check embedded field", "[check]\nskip_bd = true\n", `did you mean "skip_bad"`},
 	}
 
 	for bc in bad_cases {
@@ -277,7 +287,7 @@ redact = ["/token"]
 
 	// 1. Redact unions `[check].redact` + `[[rules]].redact`.
 	{
-		r := invoke({"check", "--report", "problem", red_file}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
+		r := invoke({"check", "--report", "json", red_file}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, !strings.contains(r.stdout, "TOPSECRET"), r.stdout)
 		testing.expect(t, !strings.contains(r.stdout, "TOKVAL"), r.stdout)
@@ -354,12 +364,12 @@ baseline = ".ci/stury-baseline.json"
 files = ["sub/data/*.json"]
 schema = "schemas/event.json"
 
-[[filters]]
+[[rules]]
 files = ["queries/*.jq"]
 schema = "schemas/event.json"
 lang = "jq"
 
-[[filters]]
+[[rules]]
 files = ["queries/*.jsonpath"]
 schema = "schemas/event.json"
 lang = "jsonpath"
@@ -371,7 +381,7 @@ lang = "jsonpath"
 	good_jp := write_tmp_file(t, queries, "good.jsonpath", transmute([]u8)string("$.id\n")); defer delete(good_jp)
 	bl_path := join_path(t, ci_dir, "stury-baseline.json"); defer delete(bl_path)
 
-	// 1. `--update-baseline` records BOTH data-file and `[[filters]]` findings anchored to `config_dir` (NOT `.ci/`).
+	// 1. `--update-baseline` records BOTH data-file and filter-rule findings anchored to `config_dir` (NOT `.ci/`).
 	{
 		r := invoke({"check", "--update-baseline", bl_path, repo}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
@@ -393,7 +403,7 @@ lang = "jsonpath"
 		testing.expect(t, strings.contains(r.stderr, "2 baselined, 0 new"), r.stderr)
 	}
 
-	// 3. `--no-baseline` bypasses `[check].baseline` while keeping `[[rules]]` and `[[filters]]` active -> exit 1!
+	// 3. `--no-baseline` bypasses `[check].baseline` while keeping data and filter `[[rules]]` active -> exit 1!
 	{
 		r := invoke({"check", "--no-baseline", "--report", "sarif", repo}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
@@ -488,14 +498,20 @@ config_subcommand_explain_and_schema_parity :: proc(t: ^testing.T) {
 	cfg := write_tmp_file(t, dir, "stury.toml", transmute([]u8)string("version = 1\n[defaults]\ndups = \"refuse\"\n[fmt]\nindent = 4\n[[rules]]\nfiles = [\"a.json\"]\nschema = \"s.json\"\n")); defer delete(cfg)
 	f := write_tmp_file(t, dir, "a.json", transmute([]u8)string(`{"a":1}` + "\n")); defer delete(f)
 
-	// 1. `stury config --json` emits valid JSON with expected fields.
+	// 1. `stury config --to json` emits valid JSON with expected fields; non-json `--to` and removed `--json` exit 2.
 	{
-		r := invoke({"config", "--json"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
+		r := invoke({"config", "--to", "json"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		doc, berr := engine.build(transmute([]u8)r.stdout, engine.spec_of_id(.Json), {}, context.allocator)
 		testing.expect_value(t, berr, nil)
 		defer tape.destroy_document(&doc)
 		testing.expect(t, strings.contains(r.stdout, `"loaded": true`), r.stdout)
+
+		r_yaml := invoke({"config", "--to", "yaml"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_yaml)
+		testing.expect_value(t, r_yaml.code, 2)
+
+		r_old := invoke({"config", "--json"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_old)
+		testing.expect_value(t, r_old.code, 2)
 	}
 
 	// 2. `stury config --check` returns 0 on valid config, 2 when no config, and 2 on invalid flags/args.
@@ -607,10 +623,10 @@ config_schema_check_non_json_and_stdin_schema_reuse :: proc(t: ^testing.T) {
 
 	// 1. `stury schema check --from yaml` must not override the JSON schema's format.
 	{
-		r_ok := invoke({"schema", "check", "--no-config", "--from", "yaml", "--schema", sch, y_ok}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_ok)
+		r_ok := invoke({"check", "--no-config", "--from", "yaml", "--schema", sch, y_ok}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_ok)
 		testing.expect_value(t, r_ok.code, 0)
 
-		r_bad := invoke({"schema", "check", "--no-config", "--from", "yaml", "--schema", sch, y_bad}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_bad)
+		r_bad := invoke({"check", "--no-config", "--from", "yaml", "--schema", sch, y_bad}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_bad)
 		testing.expect_value(t, r_bad.code, 1)
 	}
 
@@ -631,12 +647,12 @@ config_schema_check_non_json_and_stdin_schema_reuse :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(r.stderr, "a.json"), r.stderr)
 	}
 
-	// 3. Case-insensitive remote `SCHEMASTORE:` URI is refused.
+	// 3. Case-insensitive remote `HTTP://` URI is refused.
 	bad_cfg := write_tmp_file(t, dir, "remote.toml", transmute([]u8)string(
 		"version = 1\n" +
 		"[[rules]]\n" +
 		"files = [\"*.json\"]\n" +
-		"schema = \"SCHEMASTORE:package.json\"\n",
+		"schema = \"HTTP://example.com/package.json\"\n",
 	)); defer delete(bad_cfg)
 	{
 		r := invoke({"config", "--check", "--config", bad_cfg}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
@@ -661,12 +677,14 @@ config_dsv_defaults_and_filter_precedence :: proc(t: ^testing.T) {
 		"delimiter = \";\"\n" +
 		"no_header = false\n" +
 		"ragged = true\n" +
-		"[[filters]]\n" +
+		"[[rules]]\n" +
 		"files = [\"**/*\"]\n" +
 		"schema = \"a.json\"\n" +
-		"[[filters]]\n" +
+		"lang = \"jq\"\n" +
+		"[[rules]]\n" +
 		"files = [\"*.jq\"]\n" +
-		"schema = \"b.json\"\n",
+		"schema = \"b.json\"\n" +
+		"lang = \"jq\"\n",
 	)); defer delete(cfg)
 
 	// 1. DSV [defaults] do not force JSON `check --filter` into tabular `cells` mode.
@@ -678,7 +696,7 @@ config_dsv_defaults_and_filter_precedence :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_bad.code, 1)
 	}
 
-	// 2. Walked `[[filters]]` skips recognized `.json` data files (no double-processing) and uses last-match-wins (`b.json`).
+	// 2. Walked filter `[[rules]]` skips recognized `.json` data files (no double-processing) and uses last-match-wins (`b.json`).
 	{
 		r := invoke({"check", dir}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
@@ -689,14 +707,14 @@ config_dsv_defaults_and_filter_precedence :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r_exp.stderr, "filter lang="), r_exp.stderr)
 	}
 
-	// 3. Explicit CLI `--schema` overrides `[[filters]].schema` during `check`.
+	// 3. Explicit CLI `--schema` overrides filter rule `schema` during `check`.
 	{
 		r := invoke({"check", "--schema", sch_a, flt_f}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stderr, "beta"), r.stderr)
 	}
 
-	// 4. Explicit CLI `-s` (slurp) overrides `[[filters]]` input mode.
+	// 4. Explicit CLI `-s` (slurp) overrides filter rule input mode.
 	arr_flt := write_tmp_file(t, dir, "slurp.jq", transmute([]u8)string(".[0].beta\n")); defer delete(arr_flt)
 	{
 		r_no_s := invoke({"check", arr_flt}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_no_s)
@@ -813,9 +831,9 @@ config_skip_bad_edit_patch_and_cli_surface :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stdout, "\n    \"a\": 1"), r.stdout)
 	}
 
-	// 3. `stury config --json` includes defaults/check/fmt, text includes DSV fields, and `--check --json` is refused.
+	// 3. `stury config --to json` includes defaults/check/fmt, text includes DSV fields, and `--check --to json` is refused.
 	{
-		r_json := invoke({"config", "--json"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_json)
+		r_json := invoke({"config", "--to", "json"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_json)
 		testing.expect_value(t, r_json.code, 0)
 		doc, berr := engine.build(transmute([]u8)r_json.stdout, engine.spec_of_id(.Json), {}, context.allocator)
 		testing.expect_value(t, berr, nil)
@@ -831,7 +849,7 @@ config_skip_bad_edit_patch_and_cli_surface :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r_txt.stdout, "fmt.out_delimiter: |"), r_txt.stdout)
 		testing.expect(t, strings.contains(r_txt.stdout, "fmt.crlf: true"), r_txt.stdout)
 
-		r_both := invoke({"config", "--check", "--json"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_both)
+		r_both := invoke({"config", "--check", "--to", "json"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_both)
 		testing.expect_value(t, r_both.code, 2)
 		testing.expect(t, strings.contains(r_both.stderr, "mutually exclusive"), r_both.stderr)
 	}
@@ -856,7 +874,7 @@ config_skip_bad_edit_patch_and_cli_surface :: proc(t: ^testing.T) {
 config_rules_everywhere_include_negation_and_sql_filters :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. `[files].include` negated `!` globs + `[[filters]]` `lang = "sql"` + invalid filter flag combinations.
+	// 1. `[files].include` negated `!` globs + filter `[[rules]]` `lang = "sql"` + invalid filter flag combinations.
 	{
 		dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 		sch := write_tmp_file(t, dir, "s.json", transmute([]u8)string(`{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}`)); defer delete(sch)
@@ -868,7 +886,7 @@ config_rules_everywhere_include_negation_and_sql_filters :: proc(t: ^testing.T) 
 			"version = 1\n" +
 			"[files]\n" +
 			"include = [\"**/*.json\", \"!skip.json\"]\n" +
-			"[[filters]]\n" +
+			"[[rules]]\n" +
 			"files = [\"good.sql\"]\n" +
 			"schema = \"s.json\"\n" +
 			"lang = \"sql\"\n",
@@ -878,14 +896,14 @@ config_rules_everywhere_include_negation_and_sql_filters :: proc(t: ^testing.T) 
 		r_chk := invoke({"check", dir}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_chk)
 		testing.expect_value(t, r_chk.code, 0)
 
-		r_cfg := invoke({"config", "--json"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_cfg)
+		r_cfg := invoke({"config", "--to", "json"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_cfg)
 		testing.expect_value(t, r_cfg.code, 0)
 		testing.expect(t, strings.contains(r_cfg.stdout, `"lang": "sql"`), r_cfg.stdout)
 
 		// Bad SQL filter rule catches column typo with exit 1.
 		cfg_bad_sql := write_tmp_file(t, dir, "bad_sql.toml", transmute([]u8)string(
 			"version = 1\n" +
-			"[[filters]]\n" +
+			"[[rules]]\n" +
 			"files = [\"bad.sql\"]\n" +
 			"schema = \"s.json\"\n" +
 			"lang = \"sql\"\n",
@@ -894,16 +912,22 @@ config_rules_everywhere_include_negation_and_sql_filters :: proc(t: ^testing.T) 
 		testing.expect_value(t, r_bads.code, 1)
 		testing.expect(t, strings.contains(r_bads.stderr, "did you mean \"name\""), r_bads.stderr)
 
-		// Invalid `[[filters]]` flag combos (`jsonpath` + `slurp`, `sql` + `raw_input`) fail config load with exit 2.
+		// `jsonpath` allows `slurp`/`null_input`, while `raw_input` with `jsonpath` or `sql` fails config load with exit 2.
 		cfg_jp_slurp := write_tmp_file(t, dir, "jp_slurp.toml", transmute([]u8)string(
-			"version = 1\n[[filters]]\nfiles = [\"good.sql\"]\nschema = \"s.json\"\nlang = \"jsonpath\"\nslurp = true\n",
+			"version = 1\n[[rules]]\nfiles = [\"good.sql\"]\nschema = \"s.json\"\nlang = \"jsonpath\"\nslurp = true\nnull_input = false\n",
 		)); defer delete(cfg_jp_slurp)
 		r_jps := invoke({"config", "--check", "--config", cfg_jp_slurp}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_jps)
-		testing.expect_value(t, r_jps.code, 2)
-		testing.expect(t, strings.contains(r_jps.stderr, "slurp cannot be combined with lang = \"jsonpath\""), r_jps.stderr)
+		testing.expect_value(t, r_jps.code, 0)
+
+		cfg_jp_raw := write_tmp_file(t, dir, "jp_raw.toml", transmute([]u8)string(
+			"version = 1\n[[rules]]\nfiles = [\"good.sql\"]\nschema = \"s.json\"\nlang = \"jsonpath\"\nraw_input = true\n",
+		)); defer delete(cfg_jp_raw)
+		r_jpr := invoke({"config", "--check", "--config", cfg_jp_raw}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_jpr)
+		testing.expect_value(t, r_jpr.code, 2)
+		testing.expect(t, strings.contains(r_jpr.stderr, "raw_input cannot be combined with lang = \"jsonpath\""), r_jpr.stderr)
 
 		cfg_sql_raw := write_tmp_file(t, dir, "sql_raw.toml", transmute([]u8)string(
-			"version = 1\n[[filters]]\nfiles = [\"good.sql\"]\nschema = \"s.json\"\nlang = \"sql\"\nraw_input = true\n",
+			"version = 1\n[[rules]]\nfiles = [\"good.sql\"]\nschema = \"s.json\"\nlang = \"sql\"\nraw_input = true\n",
 		)); defer delete(cfg_sql_raw)
 		r_sr := invoke({"config", "--check", "--config", cfg_sql_raw}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_sr)
 		testing.expect_value(t, r_sr.code, 2)

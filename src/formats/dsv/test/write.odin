@@ -16,6 +16,11 @@ import "stury:testkit"
 // Delimited text writers: marshal, token/record writer, header/batch streaming, and writer laws.
 
 @(private = "file")
+put_doc :: proc(w: ^dsv.Writer, doc: ^tape.Document, node := tape.ROOT) -> dsv.Write_Error {
+	return write.tokens_of(doc, node, w, dsv.token, context.allocator)
+}
+
+@(private = "file")
 Row :: struct {
 	id:   int,
 	name: string `csv:"who"`,
@@ -68,8 +73,8 @@ records_write_rows_under_one_header :: proc(t: ^testing.T) {
 	testing.expect(t, dsv.writer_start(&w, .Tsv, {framing = .Lines, grow_header = true}) == nil)
 	for src in ([?]string{`{"a":1,"b":"x"}`, `{"a":2,"b":"y\tz"}`, `{"b":"w","c":3}`}) {
 		doc, err := json.build(transmute([]u8)src)
-		defer json.destroy(&doc)
-		testing.expect(t, err == nil && dsv.put(&w, &doc) == nil)
+		defer tape.destroy(&doc)
+		testing.expect(t, err == nil && put_doc(&w, &doc) == nil)
 	}
 	text, err := dsv.writer_end(&w)
 	defer delete(text)
@@ -101,8 +106,8 @@ rows_are_written_under_the_first_rows_keys :: proc(t: ^testing.T) {
 	testing.expect(t, dsv.writer_start(&w, .Csv, {framing = .Lines}) == nil)
 	for src in ([?]string{`{"a":1,"b":"x"}`, `{"b":"y"}`, `{"b":"w","a":3}`, `{"a":1,"c":2}`}) {
 		doc, err := json.build(transmute([]u8)src)
-		defer json.destroy(&doc)
-		testing.expect(t, err == nil && dsv.put(&w, &doc) == nil)
+		defer tape.destroy(&doc)
+		testing.expect(t, err == nil && put_doc(&w, &doc) == nil)
 	}
 	// A key the header lacks has no column, which the end of the writer refuses.
 	text, err := dsv.writer_end(&w)
@@ -135,8 +140,8 @@ a_header_given_heads_the_rows :: proc(t: ^testing.T) {
 	text, err := dsv.writer_end(&w)
 	defer delete(text)
 	testing.expectf(t, err == nil && string(text) == "a,b\n", "%v %q", err, text)
-	testing.expect(t, dsv.writer_start(&w, .Csv, {header = {"a", "a"}}) == dsv.Bad_Option{"header"})
-	testing.expect(t, dsv.writer_start(&w, .Csv, {grow_header = true, header = {"a"}}) == dsv.Bad_Option{"header"})
+	testing.expect(t, dsv.writer_start(&w, .Csv, {header = {"a", "a"}}) == tape.Bad_Option{"header"})
+	testing.expect(t, dsv.writer_start(&w, .Csv, {grow_header = true, header = {"a"}}) == tape.Bad_Option{"header"})
 }
 
 @(test)
@@ -156,11 +161,11 @@ lines_framing_handles_array_rows_and_empty_streams :: proc(t: ^testing.T) {
 	testing.expectf(t, herr == nil && string(hdr_only) == "x,y\n", "header lines: %v %q", herr, hdr_only)
 
 	// `.Lines` with array rows (`no_header = true`) must NOT strip the first array as `rows_root`.
-	testing.expect(t, dsv.writer_start(&w, .Csv, {framing = .Lines, format = dsv.Dsv_Options{no_header = true}}) == nil)
+	testing.expect(t, dsv.writer_start(&w, .Csv, {framing = .Lines, format = tape.Dsv_Options{no_header = true}}) == nil)
 	for row in ([?]string{`[1,"a,b"]`, `[2,"c"]`}) {
 		doc, derr := json.build(transmute([]u8)row)
-		defer json.destroy(&doc)
-		testing.expect(t, derr == nil && dsv.put(&w, &doc) == nil)
+		defer tape.destroy(&doc)
+		testing.expect(t, derr == nil && put_doc(&w, &doc) == nil)
 	}
 	rows_out, rerr := dsv.writer_end(&w)
 	defer delete(rows_out)
@@ -168,10 +173,10 @@ lines_framing_handles_array_rows_and_empty_streams :: proc(t: ^testing.T) {
 
 	// Unsupported options on `dsv.write` are refused with `Bad_Option`.
 	doc, _ := dsv.build(transmute([]u8)string("a\n1\n"))
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 	for bad in ([?]dsv.Write_Options{{indent = 2}, {tab = true}, {ascii = true}, {framing = .Lines}, {header = {"a"}}}) {
 		_, _, err := dsv.write(&doc, .Csv, bad)
-		_, is_bad := err.(dsv.Bad_Option)
+		_, is_bad := err.(tape.Bad_Option)
 		testing.expectf(t, is_bad, "expected Bad_Option for %v, got %v", bad, err)
 	}
 }
@@ -194,7 +199,7 @@ rows_in_many_batches_are_the_table_of_the_document :: proc(t: ^testing.T) {
 	}
 	strings.write_string(&text, "]")
 	doc, err := json.build(transmute([]u8)strings.to_string(text))
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect(t, err == nil)
 	want, _, werr := dsv.write(&doc, .Csv)
 	defer delete(want)
@@ -205,7 +210,7 @@ rows_in_many_batches_are_the_table_of_the_document :: proc(t: ^testing.T) {
 	allocator := mem.tracking_allocator(&track)
 	w: dsv.Writer
 	testing.expect(t, dsv.writer_start(&w, .Csv, {}, {}, allocator) == nil)
-	testing.expect(t, dsv.put(&w, &doc) == nil)
+	testing.expect(t, put_doc(&w, &doc) == nil)
 	got, gerr := dsv.writer_end(&w)
 	testing.expectf(t, gerr == nil && string(got) == string(want), "%v", gerr)
 	delete(got, allocator)
@@ -214,7 +219,7 @@ rows_in_many_batches_are_the_table_of_the_document :: proc(t: ^testing.T) {
 	defer strings.builder_destroy(&sink)
 	track.peak_memory_allocated = 0
 	testing.expect(t, dsv.writer_start(&w, .Csv, {}, strings.to_writer(&sink), allocator) == nil)
-	testing.expect(t, dsv.put(&w, &doc) == nil)
+	testing.expect(t, put_doc(&w, &doc) == nil)
 	_, gerr = dsv.writer_end(&w)
 	testing.expectf(t, gerr == nil && strings.to_string(sink) == string(want), "%v", gerr)
 	testing.expectf(t, int(track.peak_memory_allocated) < len(want) / 4, "peak %d of %d bytes", track.peak_memory_allocated, len(want))
@@ -278,9 +283,9 @@ samples_and_fixtures_write_and_read_back :: proc(t: ^testing.T) {
 the_texts_are_v1s :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	objects, _ := json.build(transmute([]u8)string(`[{"a":1,"b":"x,y"},{"a":2.5,"b":"q\"r"},{"a":true,"b":null}]`))
-	defer json.destroy(&objects)
+	defer tape.destroy(&objects)
 	cells, _ := json.build(transmute([]u8)string(`[["a","b,c"],[1,null],[2.5,"q\"z"]]`))
-	defer json.destroy(&cells)
+	defer tape.destroy(&cells)
 	csv, _, _ := dsv.write(&objects, .Csv)
 	defer delete(csv)
 	testing.expectf(t, string(csv) == "a,b\n1,\"x,y\"\n2.5,\"q\"\"r\"\ntrue,\n", "%q", csv)
@@ -295,8 +300,8 @@ the_texts_are_v1s :: proc(t: ^testing.T) {
 	testing.expect(t, dsv.writer_start(&w, .Csv, {framing = .Lines}) == nil)
 	for src in ([?]string{`{"a":1,"b":"x,y"}`, `{"a":2.5,"b":"q\"r"}`, `{"a":true,"b":null}`}) {
 		doc, _ := json.build(transmute([]u8)src)
-		defer json.destroy(&doc)
-		testing.expect(t, dsv.put(&w, &doc) == nil)
+		defer tape.destroy(&doc)
+		testing.expect(t, put_doc(&w, &doc) == nil)
 	}
 	streamed, serr := dsv.writer_end(&w)
 	defer delete(streamed)
@@ -315,8 +320,8 @@ rows_written_in_pieces_are_the_same_text :: proc(t: ^testing.T) {
 	}
 	src := strings.concatenate({"id,name,note\n", strings.to_string(text)})
 	defer delete(src)
-	doc, err := dsv.build(transmute([]u8)src, .Csv, {format = dsv.Dsv_Options{infer = true}})
-	defer dsv.destroy(&doc)
+	doc, err := dsv.build(transmute([]u8)src, .Csv, {format = tape.Dsv_Options{infer = true}})
+	defer tape.destroy(&doc)
 	testing.expect(t, err == nil)
 	want, _, _ := dsv.write(&doc, .Tsv)
 	defer delete(want)
@@ -325,7 +330,7 @@ rows_written_in_pieces_are_the_same_text :: proc(t: ^testing.T) {
 		defer testkit.chunked_destroy(&c)
 		w: dsv.Writer
 		testing.expect(t, dsv.writer_start(&w, .Tsv, {}, testkit.chunked_sink(&c, limit)) == nil)
-		testing.expect(t, dsv.put(&w, &doc) == nil)
+		testing.expect(t, put_doc(&w, &doc) == nil)
 		_, werr := dsv.writer_end(&w)
 		testing.expectf(t, werr == nil && string(c.taken[:]) == string(want), "pieces of %d: %v", limit, werr)
 	}
@@ -337,21 +342,21 @@ write_quoting_comment_and_sort_edge_cases :: proc(t: ^testing.T) {
 	// 1. Bare-quote CSV writes valid quoted CSV and round-trips.
 	{
 		doc, err := dsv.build(transmute([]u8)string("a,b\nfoo\"bar,2\n"), .Csv, {tolerate = {.Bare_Quote}})
-		defer dsv.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, err, nil)
 		out, _, werr := dsv.write(&doc, .Csv)
 		defer delete(out)
 		testing.expectf(t, werr == nil && string(out) == "a,b\n\"foo\"\"bar\",2\n", "%v %q", werr, out)
 		testing.expect_value(t, dsv.validate(out, .Csv), nil)
 		back, berr := dsv.build(out, .Csv)
-		defer dsv.destroy(&back)
+		defer tape.destroy(&back)
 		testing.expect_value(t, berr, nil)
 		testkit.values_agree(t, &doc, tape.ROOT, &back, tape.ROOT, {}, "bare_quote")
 	}
 	// 2. Sorted typed first cell matching comment char is refused with `.No_Spelling`.
 	{
-		doc, err := dsv.build(transmute([]u8)string("b,a\n2,10\n"), .Csv, {format = dsv.Dsv_Options{infer = true, comment = '1'}})
-		defer dsv.destroy(&doc)
+		doc, err := dsv.build(transmute([]u8)string("b,a\n2,10\n"), .Csv, {format = tape.Dsv_Options{infer = true, comment = '1'}})
+		defer tape.destroy(&doc)
 		testing.expect_value(t, err, nil)
 		out, _, werr := dsv.write(&doc, .Csv, {sort_keys = true})
 		defer delete(out)
@@ -361,9 +366,9 @@ write_quoting_comment_and_sort_edge_cases :: proc(t: ^testing.T) {
 	// 3. `sort_keys` reports dropped comment on last row value.
 	{
 		doc, err := json.build(transmute([]u8)string("[{\"b\": 1, \"a\":\n// val\n2}]"), .Jsonc)
-		defer json.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, err, nil)
-		out, dropped, werr := dsv.write(&doc, .Csv, {sort_keys = true, format = dsv.Dsv_Options{comment = '#'}})
+		out, dropped, werr := dsv.write(&doc, .Csv, {sort_keys = true, format = tape.Dsv_Options{comment = '#'}})
 		defer delete(out)
 		testing.expectf(t, werr == nil && string(out) == "a,b\n2,1\n" && dropped == {.Comment}, "out=%q dropped=%v err=%v", out, dropped, werr)
 	}
@@ -379,8 +384,8 @@ grow_header_lines_refusal_node_matches_streaming :: proc(t: ^testing.T) {
 		}
 		for src in ([?]string{`{"a":1}`, `{"a":[2]}`}) {
 			doc, _ := json.build(transmute([]u8)src)
-			defer json.destroy(&doc)
-			if err := dsv.put(&w, &doc); err != nil {
+			defer tape.destroy(&doc)
+			if err := put_doc(&w, &doc); err != nil {
 				dsv.writer_drop(&w)
 				return err
 			}
@@ -449,14 +454,14 @@ direct_marshal_options_and_edge_cases :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(temp_tracker.allocation_map), 0)
 
 	// `sort_keys` + `crlf` + `infer` (quotes `"true"` so it stays string under `infer`).
-	sorted_out, serr := dsv.marshal(&rows, .Csv, {sort_keys = true, format = dsv.Dsv_Options{crlf = true, infer = true}})
+	sorted_out, serr := dsv.marshal(&rows, .Csv, {sort_keys = true, format = tape.Dsv_Options{crlf = true, infer = true}})
 	defer delete(sorted_out)
 	testing.expect_value(t, serr, nil)
 	testing.expect_value(t, string(sorted_out), "a_num,flag,kind,opt,z_text\r\n-42,true,Alpha,7,\"hi, \"\"world\"\"\nline\"\r\n0,false,Beta,,\"\"\r\n123,true,Alpha,-1,\"true\"\r\n")
 
 	// `no_header` + `.Tsv` escaping.
 	tsv_rows := []Rec{{z_text = "a\tb\\c\nd", a_num = 1, flag = true, opt = nil, kind = .Beta}}
-	tsv_out, terr := dsv.marshal(&tsv_rows, .Tsv, {format = dsv.Dsv_Options{no_header = true}})
+	tsv_out, terr := dsv.marshal(&tsv_rows, .Tsv, {format = tape.Dsv_Options{no_header = true}})
 	defer delete(tsv_out)
 	testing.expect_value(t, terr, nil)
 	testing.expect_value(t, string(tsv_out), "a\\tb\\\\c\\nd\t1\ttrue\t\tBeta\n")
@@ -512,7 +517,7 @@ array_rows_write_without_no_header_and_variable_width :: proc(t: ^testing.T) {
 		{`[[null,null],[1]]`, ",\n1\n", "\t\n1\n"},
 	}) {
 		doc, derr := json.build(transmute([]u8)c.src)
-		defer json.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, derr, nil)
 		csv_out, _, cerr := dsv.write(&doc, .Csv)
 		defer delete(csv_out)
@@ -528,8 +533,8 @@ array_rows_write_without_no_header_and_variable_width :: proc(t: ^testing.T) {
 		testing.expect_value(t, dsv.writer_start(&w, .Csv, {framing = .Lines}), nil)
 		for row in ([?]string{`[1,"x"]`, `[2]`, `[null,null]`}) {
 			doc, derr := json.build(transmute([]u8)row)
-			defer json.destroy(&doc)
-			testing.expect(t, derr == nil && dsv.put(&w, &doc) == nil)
+			defer tape.destroy(&doc)
+			testing.expect(t, derr == nil && put_doc(&w, &doc) == nil)
 		}
 		out, werr := dsv.writer_end(&w)
 		defer delete(out)
@@ -549,7 +554,7 @@ array_rows_write_without_no_header_and_variable_width :: proc(t: ^testing.T) {
 		{`[{"a":1},[1]]`, .Not_A_Table},
 	}) {
 		doc, derr := json.build(transmute([]u8)bad_case.src)
-		defer json.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, derr, nil)
 		out, _, werr := dsv.write(&doc, .Csv)
 		defer delete(out)
@@ -563,18 +568,18 @@ infer_write_requotes_typed_looking_strings :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := `[{"a":"1","b":"true","c":"-0","d":"1e2","e":"false","f":"ok"}]`
 	doc, derr := json.build(transmute([]u8)src)
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, derr, nil)
 
-	infer_opts := dsv.Write_Options{format = dsv.Dsv_Options{infer = true}}
+	infer_opts := dsv.Write_Options{format = tape.Dsv_Options{infer = true}}
 	csv_out, _, cerr := dsv.write(&doc, .Csv, infer_opts)
 	defer delete(csv_out)
 	testing.expect_value(t, cerr, nil)
 	testing.expect_value(t, string(csv_out), "a,b,c,d,e,f\n\"1\",\"true\",\"-0\",\"1e2\",\"false\",ok\n")
 
 	// Round-trip under `infer = true`: every cell must read back as `.String`.
-	rt, rerr := dsv.build(csv_out, .Csv, {format = dsv.Dsv_Options{infer = true}})
-	defer dsv.destroy(&rt)
+	rt, rerr := dsv.build(csv_out, .Csv, {format = tape.Dsv_Options{infer = true}})
+	defer tape.destroy(&rt)
 	testing.expect_value(t, rerr, nil)
 	r := tape.Reader{doc = &rt}
 	row, rp := tape.element(r, tape.ROOT, 0)
@@ -592,10 +597,10 @@ infer_write_requotes_typed_looking_strings :: proc(t: ^testing.T) {
 
 	// Streaming `.Lines` writer respects `infer = true` re-quoting as well.
 	w: dsv.Writer
-	testing.expect_value(t, dsv.writer_start(&w, .Csv, {framing = .Lines, format = dsv.Dsv_Options{infer = true}}), nil)
+	testing.expect_value(t, dsv.writer_start(&w, .Csv, {framing = .Lines, format = tape.Dsv_Options{infer = true}}), nil)
 	row_doc, rderr := json.build(transmute([]u8)string(`{"k":"2","b":"false"}`))
-	defer json.destroy(&row_doc)
-	testing.expect(t, rderr == nil && dsv.put(&w, &row_doc) == nil)
+	defer tape.destroy(&row_doc)
+	testing.expect(t, rderr == nil && put_doc(&w, &row_doc) == nil)
 	s_out, serr := dsv.writer_end(&w)
 	defer delete(s_out)
 	testing.expect_value(t, serr, nil)
@@ -614,17 +619,17 @@ crlf_write_failing_sink_and_nil_allocator :: proc(t: ^testing.T) {
 		fmt.sbprintf(&b, "%d,row_value_%05d\n", i, i)
 	}
 	doc, berr := dsv.build(transmute([]u8)strings.to_string(b), .Csv)
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, berr, nil)
 
-	_, werr := dsv.write_to(testkit.eof_sink(), &doc, .Csv, {format = dsv.Dsv_Options{crlf = true}})
+	_, werr := dsv.write_to(testkit.eof_sink(), &doc, .Csv, {format = tape.Dsv_Options{crlf = true}})
 	testing.expect(t, werr != nil)
 
 	// Zero / nil allocator on `write` with `sort_keys` and object rows must return an allocator error, not crash.
 	jdoc, jerr := json.build(transmute([]u8)string(`[{"b":1,"a":2},{"a":3,"b":4}]`))
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 	testing.expect_value(t, jerr, nil)
-	_, _, nerr := dsv.write(&jdoc, .Csv, {sort_keys = true, format = dsv.Dsv_Options{crlf = true}}, mem.nil_allocator())
+	_, _, nerr := dsv.write(&jdoc, .Csv, {sort_keys = true, format = tape.Dsv_Options{crlf = true}}, mem.nil_allocator())
 	testing.expect(t, nerr != nil)
 }
 
@@ -640,8 +645,8 @@ infer_csv_roundtrip_null_empty_bool_number_and_quoted_strings :: proc(t: ^testin
 	expected_texts := []string{"", "", "true", "true", "false", "false", "42", "42", "-0.5", "-0", "1e2", "ok"}
 
 	assert_row_roundtrip :: proc(t: ^testing.T, csv_bytes: []u8, cols: []string, kinds: []tape.Kind, texts: []string, label: string) {
-		rt, rerr := dsv.build(csv_bytes, .Csv, {format = dsv.Dsv_Options{infer = true}})
-		defer dsv.destroy(&rt)
+		rt, rerr := dsv.build(csv_bytes, .Csv, {format = tape.Dsv_Options{infer = true}})
+		defer tape.destroy(&rt)
 		if !testing.expectf(t, rerr == nil, "%s build failed: %v\ncsv=%s", label, rerr, string(csv_bytes)) {
 			return
 		}
@@ -658,7 +663,7 @@ infer_csv_roundtrip_null_empty_bool_number_and_quoted_strings :: proc(t: ^testin
 			}
 			testing.expectf(t, rt.nodes[cell].kind == kinds[i], "%s col %s: got kind %v, want %v (csv=%q)", label, col, rt.nodes[cell].kind, kinds[i], string(csv_bytes))
 			if kinds[i] == .String {
-				txt, ok := dsv.node_text(&rt, cell, buf[:])
+				txt, ok := tape.node_text(&rt, cell, buf[:])
 				testing.expectf(t, ok && txt == texts[i], "%s col %s: got %q, want %q", label, col, txt, texts[i])
 			}
 		}
@@ -667,10 +672,10 @@ infer_csv_roundtrip_null_empty_bool_number_and_quoted_strings :: proc(t: ^testin
 	// 1. JSON array with typed + typed-looking strings + null + "" -> write CSV (infer) -> re-read CSV (infer).
 	json_src := `[{"nul":null,"emp":"","bt":true,"st":"true","bf":false,"sf":"false","ni":42,"si":"42","nf":-0.5,"sn":"-0","se":"1e2","word":"ok"}]`
 	jdoc, jerr := json.build(transmute([]u8)json_src)
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 	testing.expect_value(t, jerr, nil)
 
-	infer_out := dsv.Write_Options{format = dsv.Dsv_Options{infer = true}}
+	infer_out := dsv.Write_Options{format = tape.Dsv_Options{infer = true}}
 	jcsv, _, jwerr := dsv.write(&jdoc, .Csv, infer_out)
 	defer delete(jcsv)
 	testing.expect_value(t, jwerr, nil)
@@ -679,8 +684,8 @@ infer_csv_roundtrip_null_empty_bool_number_and_quoted_strings :: proc(t: ^testin
 
 	// 2. CSV built with `infer = true` -> written back with `infer = true` (verbatim, sorted, and CRLF) -> re-read with `infer = true`.
 	csv_in := "nul,emp,bt,st,bf,sf,ni,si,nf,sn,se,word\n,\"\",true,\"true\",false,\"false\",42,\"42\",-0.5,\"-0\",\"1e2\",ok\n\"\",,false,\"false\",true,\"true\",0,\"0\",1,\"1\",\"2e3\",hi\n"
-	cdoc, cerr := dsv.build(transmute([]u8)csv_in, .Csv, {format = dsv.Dsv_Options{infer = true}})
-	defer dsv.destroy(&cdoc)
+	cdoc, cerr := dsv.build(transmute([]u8)csv_in, .Csv, {format = tape.Dsv_Options{infer = true}})
+	defer tape.destroy(&cdoc)
 	testing.expect_value(t, cerr, nil)
 
 	for tc in ([]struct {
@@ -688,8 +693,8 @@ infer_csv_roundtrip_null_empty_bool_number_and_quoted_strings :: proc(t: ^testin
 		opts:  dsv.Write_Options,
 	}{
 		{"csv->csv(infer verbatim)", infer_out},
-		{"csv->csv(infer crlf)", {format = dsv.Dsv_Options{infer = true, crlf = true}}},
-		{"csv->csv(infer sorted)", {sort_keys = true, format = dsv.Dsv_Options{infer = true}}},
+		{"csv->csv(infer crlf)", {format = tape.Dsv_Options{infer = true, crlf = true}}},
+		{"csv->csv(infer sorted)", {sort_keys = true, format = tape.Dsv_Options{infer = true}}},
 	}) {
 		out, _, oerr := dsv.write(&cdoc, .Csv, tc.opts)
 		defer delete(out)
@@ -697,8 +702,8 @@ infer_csv_roundtrip_null_empty_bool_number_and_quoted_strings :: proc(t: ^testin
 		assert_row_roundtrip(t, out, cols, expected_kinds, expected_texts, tc.label)
 
 		// Also verify row 1 (quoted empty "" in col 0, null in col 1) round-trips accurately.
-		rt2, rerr2 := dsv.build(out, .Csv, {format = dsv.Dsv_Options{infer = true}})
-		defer dsv.destroy(&rt2)
+		rt2, rerr2 := dsv.build(out, .Csv, {format = tape.Dsv_Options{infer = true}})
+		defer tape.destroy(&rt2)
 		testing.expect_value(t, rerr2, nil)
 		r2 := tape.Reader{doc = &rt2}
 		row1, rp1 := tape.element(r2, tape.ROOT, 1)
@@ -713,10 +718,10 @@ infer_csv_roundtrip_null_empty_bool_number_and_quoted_strings :: proc(t: ^testin
 	w: dsv.Writer
 	row_json := `{"nul":null,"emp":"","bt":true,"st":"true","bf":false,"sf":"false","ni":42,"si":"42","nf":-0.5,"sn":"-0","se":"1e2","word":"ok"}`
 	row_doc, rderr := json.build(transmute([]u8)row_json)
-	defer json.destroy(&row_doc)
+	defer tape.destroy(&row_doc)
 	testing.expect_value(t, rderr, nil)
-	testing.expect_value(t, dsv.writer_start(&w, .Csv, {framing = .Lines, format = dsv.Dsv_Options{infer = true}}), nil)
-	testing.expect_value(t, dsv.put(&w, &row_doc), nil)
+	testing.expect_value(t, dsv.writer_start(&w, .Csv, {framing = .Lines, format = tape.Dsv_Options{infer = true}}), nil)
+	testing.expect_value(t, put_doc(&w, &row_doc), nil)
 	s_out, serr := dsv.writer_end(&w)
 	defer delete(s_out)
 	testing.expect_value(t, serr, nil)
@@ -725,7 +730,7 @@ infer_csv_roundtrip_null_empty_bool_number_and_quoted_strings :: proc(t: ^testin
 	// 4. Without `infer`, verbatim CSV round-trip keeps unquoted empty cells unquoted (`,`, not `""`).
 	raw_csv := "a,b,c\n,1,\n\"\",2,\"\"\n"
 	raw_doc, raw_err := dsv.build(transmute([]u8)raw_csv, .Csv)
-	defer dsv.destroy(&raw_doc)
+	defer tape.destroy(&raw_doc)
 	testing.expect_value(t, raw_err, nil)
 	raw_out, _, ro_err := dsv.write(&raw_doc, .Csv)
 	defer delete(raw_out)

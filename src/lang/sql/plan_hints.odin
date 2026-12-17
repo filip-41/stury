@@ -377,7 +377,12 @@ extract_sql_where_cond :: proc(
 	}
 	cw = {active = true, pred_demand = pdem}
 	if cmp, cmp_ok := extract_sql_simple_compare(where_expr, strict_cols, out_alloc); cmp_ok {
-		cw.cmp = cmp
+		if ops, oerr := make([]query.Cond_Op, 1, out_alloc); oerr == nil {
+			ops[0] = {kind = .Compare, cmp = cmp}
+			cw.pred_ops = ops
+		} else {
+			delete(cmp.path, out_alloc)
+		}
 	}
 	return cw, true, nil
 }

@@ -8,13 +8,12 @@ import "stury:lib/codec/config"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
-// dotenv writer (`write`, `write_to`) and token writer (`Writer`).
+// dotenv document writer (`write`, `write_to`).
 // Writes flat `.Object` documents as `KEY=VALUE\n` lines, preserving comments and quoting styles,
 // refusing nested containers, invalid variable names, and non-finite numbers.
 
 Write_Options :: write.Options
 Write_Error :: write.Error
-Token_Kind :: write.Token_Kind
 Refused :: write.Refused
 
 @(private = "file")
@@ -22,7 +21,7 @@ HELD :: tape.COMMENTS + {.Style}
 
 // Writable bytes guaranteed ahead of `p` on the register-hoisted `write_dotenv_fast` path.
 @(private = "file")
-WRITE_SLOP :: config.FAST_WRITE_SLOP
+WRITE_SLOP :: write.FAST_WRITE_SLOP
 
 // Writes value `opts.node` of `doc` as dotenv into a caller-owned buffer from `allocator`.
 @(require_results)
@@ -34,31 +33,6 @@ write :: proc(doc: ^tape.Document, spec := Spec.Dotenv, opts := Write_Options{},
 @(require_results)
 write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Dotenv, opts := Write_Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: Write_Error) {
 	return write.to_sink(sink, doc, u8(spec), opts, allocator, write_out)
-}
-
-// Streaming token writer buffered via `write.Tape_Writer`.
-Writer :: struct {
-	tw: write.Tape_Writer,
-}
-
-@(require_results)
-writer_start :: proc(w: ^Writer, spec := Spec.Dotenv, opts := Write_Options{}, sink := io.Writer{}, allocator := context.allocator) -> Write_Error {
-	write_check(u8(spec), opts) or_return
-	return write.tape_writer_start(&w.tw, u8(spec), opts, sink, allocator, write_out)
-}
-
-@(require_results)
-token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
-	return write.token_tape_take(&w.tw.tokens, kind, text)
-}
-
-@(require_results)
-writer_end :: proc(w: ^Writer) -> (text: []u8, err: Write_Error) {
-	return write.tape_writer_end(&w.tw)
-}
-
-writer_drop :: proc(w: ^Writer) {
-	write.tape_writer_drop(&w.tw)
 }
 
 @(private, require_results)
@@ -195,7 +169,7 @@ write_dotenv_fast :: proc(
 	doc := w.doc
 	oom_buf: [WRITE_SLOP]u8 = ---
 	oom := &oom_buf[0]
-	buf, p, limit := config.fast_buf_reload(out, oom)
+	buf, p, limit := write.fast_buf_reload(out, oom)
 
 	nodes := raw_data(doc.nodes)
 	src := raw_data(doc.src)
@@ -204,13 +178,13 @@ write_dotenv_fast :: proc(
 	for k := root + 1; k < end; {
 		kn := &nodes[k]
 		if intrinsics.expect(kn.kind > .Plain, false) {
-			config.fast_buf_sync(out, buf, p)
+			write.fast_buf_sync(out, buf, p)
 			return write.Refused{k, .No_Spelling}
 		}
 		val := k + 1
 		vn := &nodes[val]
 		if intrinsics.expect(vn.kind > .Plain, false) {
-			config.fast_buf_sync(out, buf, p)
+			write.fast_buf_sync(out, buf, p)
 			return write.Refused{val, .No_Spelling}
 		}
 		klen := int(kn.n)
@@ -227,7 +201,7 @@ write_dotenv_fast :: proc(
 				total := exp_len + klen + vlen + 2
 				if intrinsics.expect(total <= WRITE_SLOP, true) {
 					if intrinsics.expect(uintptr(p) > uintptr(limit), false) {
-						buf, p, limit = config.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
+						buf, p, limit = write.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
 						if out.err != nil {
 							return out.err
 						}
@@ -251,7 +225,7 @@ write_dotenv_fast :: proc(
 					k = val + 1
 					continue
 				}
-				config.fast_buf_sync(out, buf, p)
+				write.fast_buf_sync(out, buf, p)
 				if is_export {
 					write.put(out, transmute([]u8)string("export "))
 				}
@@ -264,19 +238,19 @@ write_dotenv_fast :: proc(
 				if out.err != nil {
 					return out.err
 				}
-				buf, p, limit = config.fast_buf_reload(out, oom)
+				buf, p, limit = write.fast_buf_reload(out, oom)
 				k = val + 1
 				continue
 			}
 		}
 
-		config.fast_buf_sync(out, buf, p)
+		write.fast_buf_sync(out, buf, p)
 		write_member(w, out, string(kptr[:klen]), val, ascii, true, false, is_export) or_return
-		buf, p, limit = config.fast_buf_reload(out, oom)
+		buf, p, limit = write.fast_buf_reload(out, oom)
 		k = val + 1
 	}
 
-	config.fast_buf_sync(out, buf, p)
+	write.fast_buf_sync(out, buf, p)
 	return out.err
 }
 

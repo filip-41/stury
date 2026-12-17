@@ -1,15 +1,12 @@
-// Custom per-field (`after`), per-struct (`validator`), and declarative named validators (`x-stury-validators`).
+// Custom per-field (`after`), per-struct (`validator`), and declarative named validators.
 package model
 
 import "base:runtime"
 import "core:mem"
-import "core:strconv"
 import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 import "stury:lib/schema/rules"
-
-X_STURY_VALIDATORS_KEY :: "x-stury-validators"
 
 @(private)
 Report_Failure :: struct { field, message: string, missing: bool }
@@ -51,7 +48,7 @@ register_validator :: proc(reg: ^Registry, $T: typeid, check_fn: proc(value: T, 
 	return add_hook(reg, &reg.validators, Validator_Of{T, "", {call, rawptr(check_fn)}}, false)
 }
 
-// Declarative Named Validators (`Validator_Registry`, `x-stury-validators`)
+// Declarative Named Validators (`Validator_Registry`)
 Named_Validator_Fn :: proc(value: any, r: ^Report, data: rawptr)
 Value_Validator_Fn :: proc(value: rules.Value, r: ^Report, data: rawptr)
 Named_Validator :: struct { name: string, fn: Named_Validator_Fn, vfn: Value_Validator_Fn, data: rawptr }
@@ -126,16 +123,7 @@ unwrap_any_to_type :: proc(value: any, target: typeid) -> (rawptr, ^runtime.Type
 	return cur_data, cur_ti, false
 }
 
-@(private)
-validator_num_text :: proc(val: rules.Value, r: ^Report, buf: []u8) -> (s: string, owned, ok: bool) {
-	s, owned, ok = rules.value_number_text(val, buf, r.allocator)
-	if !ok {
-		if ref, is_ref := val.(rules.Node_Ref); is_ref && ref.doc != nil && tape.text_room(ref.doc, ref.node) > len(buf) { r.oom = true }
-	}
-	return
-}
-
-// The scalar types a value-form validator reads and a typed validator is called with on a document.
+// The scalar types a value-form validator reads.
 @(private)
 Scalar :: enum u8 { None, String, Bool, Signed, Unsigned, Float }
 
@@ -165,56 +153,6 @@ scalar_value :: proc(ptr: rawptr, ti: ^runtime.Type_Info) -> (v: rules.Value, ok
 	return nil, false
 }
 
-// Reads the scalar `val` into `dst` of type `ti`. False when `val` is not of that kind or does not fit, which other
-// rules report. A string that needed a copy comes back as `owned`, for the caller to free from `r.allocator`.
-@(private)
-value_into :: proc(val: rules.Value, dst: rawptr, ti: ^runtime.Type_Info, r: ^Report, buf: []u8) -> (owned: string, ok: bool) {
-	kind := rules.value_kind(val)
-	scalar := scalar_of(ti)
-	switch scalar {
-	case .None:
-	case .String:
-		if kind != .String { return }
-		s, copied, sok := rules.value_string(val, buf, r.allocator)
-		if !sok { r.oom = true; return }
-		(^string)(dst)^ = s
-		return s if copied else "", true
-	case .Bool:
-		if kind != .True && kind != .False { return }
-		(^bool)(dst)^ = kind == .True
-		return "", true
-	case .Float:
-		if kind != .Number { return }
-		x: f64
-		if fv, is_f := val.(f64); is_f { x = fv } else {
-			s, copied, nok := validator_num_text(val, r, buf); if !nok { return }
-			defer if copied { delete(s, r.allocator) }
-			x = parse_f64_approx(s)
-		}
-		if ti.size == 4 { (^f32)(dst)^ = f32(x) } else { (^f64)(dst)^ = x }
-		return "", true
-	case .Signed, .Unsigned:
-		if kind != .Number { return }
-		s, copied, nok := validator_num_text(val, r, buf); if !nok { return }
-		defer if copied { delete(s, r.allocator) }
-		d := rules.decimal_of(s)
-		if !rules.integral(d) { return }
-		iv, fits := rules.decimal_i64(d)
-		bits := uint(ti.size * 8)
-		if scalar == .Signed {
-			if !fits || (bits < 64 && (iv < -(i64(1) << (bits - 1)) || iv >= i64(1) << (bits - 1))) { return }
-			typed.write_size(uintptr(dst), u64(iv), ti.size)
-			return "", true
-		}
-		uv: u64
-		if fits && iv >= 0 { uv = u64(iv) } else if !fits && !d.neg { u, uok := strconv.parse_u64(s); if !uok { return }; uv = u } else { return }
-		if bits < 64 && uv >= u64(1) << bits { return }
-		typed.write_size(uintptr(dst), uv, ti.size)
-		return "", true
-	}
-	return
-}
-
 @(private)
 register_named_validator_typed :: proc(vr: ^Validator_Registry, name: string, $V: typeid, check_fn: proc(value: V, r: ^Report)) -> runtime.Allocator_Error {
 	if vr == nil || !valid_validator_name(name) || check_fn == nil { return .Invalid_Argument }
@@ -230,18 +168,7 @@ register_named_validator_typed :: proc(vr: ^Validator_Registry, name: string, $V
 		}
 		fail(r, "validator type mismatch")
 	}
-	vcall: Value_Validator_Fn = nil
-	if scalar_of(type_info_of(V)) != .None {
-		vcall = proc(val: rules.Value, r: ^Report, data: rawptr) {
-			v: V
-			buf: [256]u8 = ---
-			owned, ok := value_into(val, &v, type_info_of(V), r, buf[:])
-			if !ok { return }
-			defer delete(owned, r.allocator)
-			(proc(value: V, r: ^Report))(data)(v, r)
-		}
-	}
-	return register_named_validator_any(vr, name, call, rawptr(check_fn), vcall)
+	return register_named_validator_any(vr, name, call, rawptr(check_fn), nil)
 }
 
 @(private)

@@ -48,7 +48,7 @@ fast_put_indent :: #force_inline proc(out: ^write.Out, oom, buf0, p0, limit0: [^
 	total := depth if tab else depth * unit
 	if intrinsics.expect(total <= 64, true) {
 		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)
+			buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
 			if out.err != nil {
 				return buf, p, limit, false
 			}
@@ -67,7 +67,7 @@ fast_put_indent_wide :: #force_no_inline proc(out: ^write.Out, oom, buf0, p0, li
 	rem := total_in
 	for rem > 0 {
 		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)
+			buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
 			if out.err != nil {
 				return buf, p, limit, false
 			}
@@ -95,7 +95,7 @@ fast_put_quoted_key :: #force_inline proc(
 	kn := &nodes[key]
 	if intrinsics.expect((kn.spelling & SPELLING_CLEAN_QUOTED) != 0 && kn.n <= 200, true) {
 		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)
+			buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
 			if out.err != nil {
 				return buf, p, limit, false
 			}
@@ -106,7 +106,7 @@ fast_put_quoted_key :: #force_inline proc(
 	}
 	if intrinsics.expect((kn.spelling & (tape.SPELLING_DECODE | tape.SPELLING_QUOTED)) == 0 && (kn.spelling & tape.SPELLING_ASCII) != 0 && kn.n <= 200, true) {
 		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)
+			buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
 			if out.err != nil {
 				return buf, p, limit, false
 			}
@@ -133,7 +133,7 @@ fast_put_string_slow :: #force_no_inline proc(
 	buf0, p0: [^]u8,
 	allocator: runtime.Allocator,
 ) -> (buf, p, limit: [^]u8, ends_hd: bool, ok: bool) #no_bounds_check {
-	config.fast_buf_sync(out, buf0, p0)
+	write.fast_buf_sync(out, buf0, p0)
 	room := tape.text_room(doc, node)
 	stack_buf: [512]u8 = ---
 	s: string
@@ -157,7 +157,7 @@ fast_put_string_slow :: #force_no_inline proc(
 	}
 	if allow_heredoc && (doc.nodes[node].spelling & SPELLING_HEREDOC_MASK) != 0 {
 		if write_heredoc(out, doc, opts, node, s, depth, .Literal, true, true) {
-			buf, p, limit = config.fast_buf_reload(out, oom)
+			buf, p, limit = write.fast_buf_reload(out, oom)
 			return buf, p, limit, true, out.err == nil
 		}
 		if out.err != nil {
@@ -165,7 +165,7 @@ fast_put_string_slow :: #force_no_inline proc(
 		}
 	}
 	config.write_double_quoted(out, s, false, escape_hcl_templates = true)
-	buf, p, limit = config.fast_buf_reload(out, oom)
+	buf, p, limit = write.fast_buf_reload(out, oom)
 	return buf, p, limit, false, out.err == nil
 }
 
@@ -188,7 +188,7 @@ fast_put_obj_key :: #force_inline proc(
 		if in_body || is_hcl_ident(raw) || (kn.spelling & SPELLING_EXPR_KEY) != 0 {
 			if intrinsics.expect(kn.n <= 200, true) {
 				if uintptr(p) > uintptr(limit) {
-					buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)
+					buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
 					if out.err != nil {
 						return buf, p, limit, false
 					}
@@ -199,14 +199,14 @@ fast_put_obj_key :: #force_inline proc(
 				p[0], p[1], p[2] = ' ', '=', ' '
 				return buf, p[3:], limit, true
 			}
-			config.fast_buf_sync(out, buf, p)
+			write.fast_buf_sync(out, buf, p)
 			write.put(out, doc.src[kn.lo:][:kn.n])
 			write.put(out, transmute([]u8)string(" = "))
-			buf, p, limit = config.fast_buf_reload(out, oom)
+			buf, p, limit = write.fast_buf_reload(out, oom)
 			return buf, p, limit, out.err == nil
 		}
 	} else {
-		config.fast_buf_sync(out, buf, p)
+		write.fast_buf_sync(out, buf, p)
 		room := tape.text_room(doc, key)
 		stack_buf: [512]u8 = ---
 		s: string
@@ -234,7 +234,7 @@ fast_put_obj_key :: #force_inline proc(
 			config.write_double_quoted(out, s, false, escape_hcl_templates = true)
 		}
 		write.put(out, transmute([]u8)string(" = "))
-		buf, p, limit = config.fast_buf_reload(out, oom)
+		buf, p, limit = write.fast_buf_reload(out, oom)
 		return buf, p, limit, out.err == nil
 	}
 	buf, p, limit, ok = fast_put_quoted_key(doc, out, oom, nodes, src, key, buf, p, limit, allocator)
@@ -242,7 +242,7 @@ fast_put_obj_key :: #force_inline proc(
 		return buf, p, limit, false
 	}
 	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)
+		buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
 		if out.err != nil {
 			return buf, p, limit, false
 		}
@@ -266,7 +266,7 @@ fast_put_scalar :: #force_inline proc(
 ) -> (buf, p, limit: [^]u8, ends_hd: bool, ok: bool) #no_bounds_check {
 	buf, p, limit = buf0, p0, limit0
 	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)
+		buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
 		if out.err != nil {
 			return buf, p, limit, false, false
 		}
@@ -286,9 +286,9 @@ fast_put_scalar :: #force_inline proc(
 			intrinsics.mem_copy_non_overlapping(p, src[vn.lo:], nlen)
 			return buf, p[nlen:], limit, false, true
 		}
-		config.fast_buf_sync(out, buf, p)
+		write.fast_buf_sync(out, buf, p)
 		write.put(out, doc.src[vn.lo:][:vn.n])
-		buf, p, limit = config.fast_buf_reload(out, oom)
+		buf, p, limit = write.fast_buf_reload(out, oom)
 		return buf, p, limit, false, out.err == nil
 	case .True:
 		p[0], p[1], p[2], p[3] = 't', 'r', 'u', 'e'
@@ -307,9 +307,9 @@ fast_put_scalar :: #force_inline proc(
 			intrinsics.mem_copy_non_overlapping(p, src[vn.lo:], plen)
 			return buf, p[plen:], limit, ends_hd, true
 		}
-		config.fast_buf_sync(out, buf, p)
+		write.fast_buf_sync(out, buf, p)
 		write.put(out, doc.src[vn.lo:][:vn.n])
-		buf, p, limit = config.fast_buf_reload(out, oom)
+		buf, p, limit = write.fast_buf_reload(out, oom)
 		return buf, p, limit, ends_hd, out.err == nil
 	case .Bytes, .Array, .Object, .End:
 		out.err = write.Refused{val, .No_Spelling}
@@ -343,7 +343,7 @@ fast_put_block_header :: proc(
 	tk := &nodes[labels[label_lo]]
 	if intrinsics.expect(tk.n <= 200, true) {
 		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)
+			buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
 			if out.err != nil {
 				return buf, p, limit, false
 			}
@@ -352,9 +352,9 @@ fast_put_block_header :: proc(
 		intrinsics.mem_copy_non_overlapping(p, src[tk.lo:], tlen)
 		p = p[tlen:]
 	} else {
-		config.fast_buf_sync(out, buf, p)
+		write.fast_buf_sync(out, buf, p)
 		write.put(out, doc.src[tk.lo:][:tk.n])
-		buf, p, limit = config.fast_buf_reload(out, oom)
+		buf, p, limit = write.fast_buf_reload(out, oom)
 		if out.err != nil {
 			return buf, p, limit, false
 		}
@@ -362,7 +362,7 @@ fast_put_block_header :: proc(
 	// Intermediate labels `labels[label_lo + 1 ..< label_hi]`.
 	for li := label_lo + 1; li < label_hi; li += 1 {
 		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)
+			buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
 			if out.err != nil {
 				return buf, p, limit, false
 			}
@@ -376,7 +376,7 @@ fast_put_block_header :: proc(
 	}
 	if extra_label != tape.NO_NODE {
 		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)
+			buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
 			if out.err != nil {
 				return buf, p, limit, false
 			}
@@ -389,7 +389,7 @@ fast_put_block_header :: proc(
 		}
 	}
 	if uintptr(p) > uintptr(limit) {
-		buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)
+		buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
 		if out.err != nil {
 			return buf, p, limit, false
 		}
@@ -404,7 +404,7 @@ fast_put_block_header :: proc(
 
 @(private)
 write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator) -> write.Error #no_bounds_check {
-	oom_buf: [config.FAST_WRITE_SLOP]u8 = ---
+	oom_buf: [write.FAST_WRITE_SLOP]u8 = ---
 	oom := &oom_buf[0]
 	nodes := raw_data(doc.nodes)
 	src := raw_data(doc.src)
@@ -460,7 +460,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 	}
 	f_sp := 1
 
-	buf, p, limit := config.fast_buf_reload(out, oom)
+	buf, p, limit := write.fast_buf_reload(out, oom)
 	ok: bool
 
 	for f_sp > 0 && out.err == nil {
@@ -481,7 +481,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 				break
 			}
 			if uintptr(p) > uintptr(limit) {
-				buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)
+				buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
 				if out.err != nil {
 					break
 				}
@@ -508,7 +508,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 			f.cur = tape.node_after(doc, elem)
 			en := &nodes[elem]
 			if en.spelling & tape.CONTAINER_PARTIAL != 0 {
-				config.fast_buf_sync(out, buf, p)
+				write.fast_buf_sync(out, buf, p)
 				return write.Refused{elem, .Partial}
 			}
 			is_empty := en.n <= 1
@@ -524,7 +524,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 					depth = cur_depth + 1,
 					kind  = .Body,
 				}, allocator); err != nil {
-					config.fast_buf_sync(out, buf, p)
+					write.fast_buf_sync(out, buf, p)
 					return err
 				}
 			}
@@ -537,7 +537,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 			f.cur = tape.node_after(doc, val)
 			vn := &nodes[val]
 			if vn.spelling & tape.CONTAINER_PARTIAL != 0 {
-				config.fast_buf_sync(out, buf, p)
+				write.fast_buf_sync(out, buf, p)
 				return write.Refused{val, .Partial}
 			}
 			st := vn.spelling & tape.CONTAINER_STYLE
@@ -555,7 +555,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 						depth = cur_depth + 1,
 						kind  = .Body,
 					}, allocator); err != nil {
-						config.fast_buf_sync(out, buf, p)
+						write.fast_buf_sync(out, buf, p)
 						return err
 					}
 				}
@@ -564,7 +564,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 			// Nested implicit label map or promoted block array.
 			llo := f.label_lo
 			if err := push_inline(&labels, &l_sp, &l_cap, &l_heap, key, allocator); err != nil {
-				config.fast_buf_sync(out, buf, p)
+				write.fast_buf_sync(out, buf, p)
 				return err
 			}
 			next_kind := Fast_Kind.Implicit_Labels if vn.kind == .Object else .Implicit_Array
@@ -576,7 +576,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 				label_lo = llo,
 				kind     = next_kind,
 			}, allocator); err != nil {
-				config.fast_buf_sync(out, buf, p)
+				write.fast_buf_sync(out, buf, p)
 				return err
 			}
 			continue
@@ -599,7 +599,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 		// Inside a body (root or block body), emit `STYLE_BLOCK` / `STYLE_IMPLICIT` using real HCL block syntax.
 		if cur_kind == .Body && vn.kind >= .Array {
 			if vn.spelling & tape.CONTAINER_PARTIAL != 0 {
-				config.fast_buf_sync(out, buf, p)
+				write.fast_buf_sync(out, buf, p)
 				return write.Refused{val, .Partial}
 			}
 			st := vn.spelling & tape.CONTAINER_STYLE
@@ -607,7 +607,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 				is_empty := vn.n <= 1
 				llo := l_sp
 				if err := push_inline(&labels, &l_sp, &l_cap, &l_heap, key, allocator); err != nil {
-					config.fast_buf_sync(out, buf, p)
+					write.fast_buf_sync(out, buf, p)
 					return err
 				}
 				buf, p, limit, ok = fast_put_block_header(doc, out, oom, nodes, src, labels, llo, l_sp, tape.NO_NODE, cur_depth, tab, unit, is_empty, buf, p, limit, allocator)
@@ -623,7 +623,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 						depth = cur_depth + 1,
 						kind  = .Body,
 					}, allocator); err != nil {
-						config.fast_buf_sync(out, buf, p)
+						write.fast_buf_sync(out, buf, p)
 						return err
 					}
 				}
@@ -632,7 +632,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 			if st == STYLE_IMPLICIT {
 				llo := l_sp
 				if err := push_inline(&labels, &l_sp, &l_cap, &l_heap, key, allocator); err != nil {
-					config.fast_buf_sync(out, buf, p)
+					write.fast_buf_sync(out, buf, p)
 					return err
 				}
 				next_kind := Fast_Kind.Implicit_Labels if vn.kind == .Object else .Implicit_Array
@@ -644,7 +644,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 					label_lo = llo,
 					kind     = next_kind,
 				}, allocator); err != nil {
-					config.fast_buf_sync(out, buf, p)
+					write.fast_buf_sync(out, buf, p)
 					return err
 				}
 				continue
@@ -670,7 +670,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 				break
 			}
 			if uintptr(p) > uintptr(limit) {
-				buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)
+				buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
 				if out.err != nil {
 					break
 				}
@@ -690,12 +690,12 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 
 		// Literal container (`STYLE_LITERAL` object or tuple).
 		if vn.spelling & tape.CONTAINER_PARTIAL != 0 {
-			config.fast_buf_sync(out, buf, p)
+			write.fast_buf_sync(out, buf, p)
 			return write.Refused{val, .Partial}
 		}
 		child_is_obj := vn.kind == .Object
 		if uintptr(p) > uintptr(limit) {
-			buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)
+			buf, p, limit = write.fast_buf_grow(out, oom, buf, p, write.FAST_WRITE_SLOP)
 			if out.err != nil {
 				break
 			}
@@ -725,11 +725,11 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 			depth = cur_depth + 1,
 			kind  = .Literal_Object if child_is_obj else .Literal_Array,
 		}, allocator); err != nil {
-			config.fast_buf_sync(out, buf, p)
+			write.fast_buf_sync(out, buf, p)
 			return err
 		}
 	}
 
-	config.fast_buf_sync(out, buf, p)
+	write.fast_buf_sync(out, buf, p)
 	return out.err
 }

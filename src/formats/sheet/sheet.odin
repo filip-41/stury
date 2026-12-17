@@ -14,7 +14,6 @@ Spec :: enum u8 {
 
 Options :: tape.Options
 Sheet_Options :: tape.Sheet_Options
-Sheet_Flag :: tape.Sheet_Flag
 Sheet_Flags :: tape.Sheet_Flags
 Sheet_Selector :: tape.Sheet_Selector
 
@@ -74,6 +73,7 @@ fault_at :: #force_inline proc "contextless" (at: u64, d: Detail) -> tape.Fault 
 	return {at = at, rules = &RULES, kind = kind, detail = u8(d)}
 }
 
+@(private)
 CAPS :: tape.Caps{.Names_Ahead, .Binary}
 
 @(private = "file")
@@ -122,8 +122,8 @@ as :: proc "contextless" (spec := Spec.Xlsx) -> ^tape.Format {
 reads :: proc "contextless" (spec := Spec.Xlsx) -> ^tape.Reads {
 	return tape.format_reads(
 		Spec, ID,
-		validate, build, find, scan,
-		Records, records_open, records_validate, records_find, records_scan,
+		validate, build, scan,
+		Records, records_open, records_validate, records_next, records_scan,
 	) if spec <= max(Spec) else nil
 }
 

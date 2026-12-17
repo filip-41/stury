@@ -15,7 +15,7 @@ import "stury:lib/schema/check"
 import "stury:lib/schema/schema"
 import "stury:formats/msgpack"
 
-// Root MessagePack benchmark probe covering validate, DOM build/read, find/scan, typed unmarshal/marshal,
+// Root MessagePack benchmark probe covering validate, DOM build/read, scan, typed unmarshal/marshal,
 // document write, byte-preserving edit/splice, concatenated records, and streaming schema check.
 //
 // Converts JSON corpus fixtures (`logs.json`, `twitter.json`, `citm_catalog.json`, `canada.json`) to compact
@@ -51,7 +51,7 @@ load_msgpack_fixture :: proc(fixtures, rel: string) -> []u8 {
 	if berr != nil {
 		probe_fail("msgpack probe: json.build %s failed: %v", rel, berr)
 	}
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 	mp, _, werr := msgpack.write(&jdoc, .Compact, {}, context.allocator)
 	if werr != nil || len(mp) == 0 {
 		probe_fail("msgpack probe: msgpack.write %s failed: %v", rel, werr)
@@ -63,13 +63,11 @@ load_msgpack_fixture :: proc(fixtures, rel: string) -> []u8 {
 @(private = "file")
 generate_binary_ext :: proc() -> []u8 {
 	COUNT :: 4096
-	w: msgpack.Writer
-	if err := msgpack.writer_start(&w, .Compact, {}, {}, context.allocator); err != nil {
-		probe_fail("msgpack probe: binary_ext writer_start failed: %v", err)
-	}
-	if err := msgpack.token(&w, .Array); err != nil {
-		probe_fail("msgpack probe: binary_ext array open failed: %v", err)
-	}
+	buf := make([dynamic]u8, 0, COUNT * 140)
+	// array16 header for COUNT elements.
+	hdr: [3]u8 = {0xdc, 0, 0}
+	endian.unchecked_put_u16be(hdr[1:3], u16(COUNT))
+	append(&buf, ..hdr[:])
 	bin_buf: [64]u8
 	ext_buf: [16]u8
 	for i in 0 ..< COUNT {
@@ -79,26 +77,39 @@ generate_binary_ext :: proc() -> []u8 {
 		for k in 0 ..< len(ext_buf) {
 			ext_buf[k] = u8((i * 31 + k) & 0xff)
 		}
-		_ = msgpack.token(&w, .Object)
-		_ = msgpack.token(&w, .Key, "id")
-		_ = msgpack.token(&w, .Number, fmt.tprintf("%d", i))
-		_ = msgpack.token(&w, .Key, "ts")
-		_ = msgpack.timestamp(&w, 1_700_000_000 + i64(i), u32((i * 1000) % 1_000_000_000))
-		_ = msgpack.token(&w, .Key, "payload")
-		_ = msgpack.bytes(&w, bin_buf[:])
-		_ = msgpack.token(&w, .Key, "sig")
-		_ = msgpack.ext(&w, i8((i % 60) + 1), ext_buf[:])
-		_ = msgpack.token(&w, .Key, "tag")
-		_ = msgpack.token(&w, .String, "edge-telemetry-frame")
-		_ = msgpack.token(&w, .Close)
-		free_all(context.temp_allocator)
+		// Fixmap of 5 pairs: {"id": i, "ts": timestamp, "payload": bin64, "sig": ext16, "tag": "edge-telemetry-frame"}
+		append(&buf, 0x85)
+		append(&buf, 0xa2, 'i', 'd')
+		switch {
+		case i <= 127:
+			append(&buf, u8(i))
+		case i <= 255:
+			append(&buf, 0xcc, u8(i))
+		case:
+			b2: [3]u8 = {0xcd, 0, 0}
+			endian.unchecked_put_u16be(b2[1:3], u16(i))
+			append(&buf, ..b2[:])
+		}
+		append(&buf, 0xa2, 't', 's')
+		sec := u64(1_700_000_000 + i)
+		nsec := u64((i * 1000) % 1_000_000_000)
+		if nsec == 0 {
+			t4: [6]u8 = {0xd6, 0xff, 0, 0, 0, 0}
+			endian.unchecked_put_u32be(t4[2:6], u32(sec))
+			append(&buf, ..t4[:])
+		} else {
+			t8: [10]u8 = {0xd7, 0xff, 0, 0, 0, 0, 0, 0, 0, 0}
+			endian.unchecked_put_u64be(t8[2:10], (nsec << 34) | sec)
+			append(&buf, ..t8[:])
+		}
+		append(&buf, 0xa7, 'p', 'a', 'y', 'l', 'o', 'a', 'd', 0xc4, u8(len(bin_buf)))
+		append(&buf, ..bin_buf[:])
+		append(&buf, 0xa3, 's', 'i', 'g', 0xd8, u8((i % 60) + 1))
+		append(&buf, ..ext_buf[:])
+		append(&buf, 0xa3, 't', 'a', 'g', 0xb4)
+		append(&buf, ..transmute([]u8)string("edge-telemetry-frame"))
 	}
-	_ = msgpack.token(&w, .Close)
-	out, werr := msgpack.writer_end(&w)
-	if werr != nil || len(out) == 0 {
-		probe_fail("msgpack probe: binary_ext writer_end failed: %v", werr)
-	}
-	return out
+	return buf[:]
 }
 
 // Generates a concatenated MessagePack record stream of 4,096 compact log-like maps (~200 KiB).
@@ -231,7 +242,7 @@ bench_build :: proc(c: ^Build_Case) -> u64 {
 	if err != nil {
 		probe_fail("msgpack probe: build failed: %v", err)
 	}
-	defer msgpack.destroy(&doc)
+	defer tape.destroy(&doc)
 	return u64(len(doc.nodes)) * 31 + u64(len(doc.facts)) * 17 + doc.root_close + 1
 }
 
@@ -240,7 +251,7 @@ parity_build :: proc(c: ^Build_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer msgpack.destroy(&doc)
+	defer tape.destroy(&doc)
 	return fmt.tprintf("nodes=%d facts=%d root_close=%d", len(doc.nodes), len(doc.facts), doc.root_close)
 }
 
@@ -251,8 +262,8 @@ Doc_Read_Case :: struct {
 }
 
 bench_read_logs :: proc(c: ^Doc_Read_Case) -> u64 {
-	rd := msgpack.Reader{doc = &c.doc}
-	arr_it, p, err := msgpack.children(rd, c.logs_arr, context.allocator)
+	rd := tape.Reader{doc = &c.doc}
+	arr_it, p, err := tape.children(rd, c.logs_arr, context.allocator)
 	if err != nil || p != .Found {
 		probe_fail("msgpack probe: read_logs children failed: p=%v err=%v", p, err)
 	}
@@ -263,26 +274,26 @@ bench_read_logs :: proc(c: ^Doc_Read_Case) -> u64 {
 	num_sum: u64
 	text_len: u64
 	for {
-		_, elem, ep := msgpack.next_child(rd, &arr_it)
+		_, elem, ep := tape.next_child(rd, &arr_it)
 		if ep != .Found {
 			break
 		}
 		entries += 1
-		obj_it, op, oerr := msgpack.children(rd, elem, context.allocator)
+		obj_it, op, oerr := tape.children(rd, elem, context.allocator)
 		if oerr != nil || op != .Found {
 			probe_fail("msgpack probe: read_logs obj children failed: p=%v err=%v", op, oerr)
 		}
 		for {
-			k, v, vp := msgpack.next_child(rd, &obj_it)
+			k, v, vp := tape.next_child(rd, &obj_it)
 			if vp != .Found {
 				break
 			}
-			if ks, kok := msgpack.node_text(&c.doc, k, buf[:]); kok {
+			if ks, kok := tape.node_text(&c.doc, k, buf[:]); kok {
 				text_len += u64(len(ks))
 			}
 			node := c.doc.nodes[v]
 			if node.kind == .Number {
-				if num, nok := msgpack.node_number(&c.doc, v); nok {
+				if num, nok := tape.node_number(&c.doc, v); nok {
 					if num.kind == .Int {
 						num_sum += num.bits
 					} else if num.kind == .Float {
@@ -290,7 +301,7 @@ bench_read_logs :: proc(c: ^Doc_Read_Case) -> u64 {
 					}
 				}
 			} else if node.kind == .String {
-				if vs, vok := msgpack.node_text(&c.doc, v, buf[:]); vok {
+				if vs, vok := tape.node_text(&c.doc, v, buf[:]); vok {
 					text_len += u64(len(vs))
 				}
 			}
@@ -305,8 +316,8 @@ parity_read_logs :: proc(c: ^Doc_Read_Case) -> string {
 }
 
 bench_key_logs :: proc(c: ^Doc_Read_Case) -> u64 {
-	rd := msgpack.Reader{doc = &c.doc}
-	arr_it, p, err := msgpack.children(rd, c.logs_arr, context.allocator)
+	rd := tape.Reader{doc = &c.doc}
+	arr_it, p, err := tape.children(rd, c.logs_arr, context.allocator)
 	if err != nil || p != .Found {
 		probe_fail("msgpack probe: key_logs children failed: p=%v err=%v", p, err)
 	}
@@ -318,28 +329,28 @@ bench_key_logs :: proc(c: ^Doc_Read_Case) -> u64 {
 	bytes_sum: u64
 	id_len: u64
 	for {
-		_, elem, ep := msgpack.next_child(rd, &arr_it)
+		_, elem, ep := tape.next_child(rd, &arr_it)
 		if ep != .Found {
 			break
 		}
 		entries += 1
-		if sn, sp := msgpack.member(rd, elem, "status"); sp == .Found {
-			if num, ok := msgpack.node_number(&c.doc, sn); ok {
+		if sn, sp := tape.member(rd, elem, "status"); sp == .Found {
+			if num, ok := tape.node_number(&c.doc, sn); ok {
 				status_sum += num.bits
 			}
 		}
-		if bn, bp := msgpack.member(rd, elem, "bytes"); bp == .Found {
-			if num, ok := msgpack.node_number(&c.doc, bn); ok {
+		if bn, bp := tape.member(rd, elem, "bytes"); bp == .Found {
+			if num, ok := tape.node_number(&c.doc, bn); ok {
 				bytes_sum += num.bits
 			}
 		}
-		if dn, dp := msgpack.member(rd, elem, "duration_ms"); dp == .Found {
-			if num, ok := msgpack.node_number(&c.doc, dn); ok {
+		if dn, dp := tape.member(rd, elem, "duration_ms"); dp == .Found {
+			if num, ok := tape.node_number(&c.doc, dn); ok {
 				bytes_sum += u64(i64(transmute(f64)num.bits))
 			}
 		}
-		if idn, idp := msgpack.member(rd, elem, "id"); idp == .Found {
-			if s, ok := msgpack.node_text(&c.doc, idn, buf[:]); ok {
+		if idn, idp := tape.member(rd, elem, "id"); idp == .Found {
+			if s, ok := tape.node_text(&c.doc, idn, buf[:]); ok {
 				id_len += u64(len(s))
 			}
 		}
@@ -381,8 +392,8 @@ run_build_group :: proc(fixtures: string, runner: ^tape.Runner) {
 			if err != nil {
 				probe_fail("msgpack probe: build logs for read/key failed: %v", err)
 			}
-			defer msgpack.destroy(&doc)
-			logs_arr, p := msgpack.member(msgpack.Reader{doc = &doc}, msgpack.ROOT, "logs")
+			defer tape.destroy(&doc)
+			logs_arr, p := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "logs")
 			if p != .Found {
 				probe_fail("msgpack probe: logs missing root.logs")
 			}
@@ -403,32 +414,8 @@ run_build_group :: proc(fixtures: string, runner: ^tape.Runner) {
 }
 
 // ---------------------------------------------------------------------------
-// Group 3: Find & Scan
+// Group 3: Scan
 // ---------------------------------------------------------------------------
-
-Find_Case :: struct {
-	src:      []u8,
-	path:     []tape.Step,
-	read:     tape.Read_Options,
-	opts:     msgpack.Options,
-	expected: tape.Presence,
-}
-
-bench_find :: proc(c: ^Find_Case) -> u64 {
-	ans, err := msgpack.find(c.src, c.path, .Msgpack, c.read, c.opts, context.allocator)
-	if err != nil || ans.outcome != c.expected {
-		probe_fail("msgpack probe: find failed: err=%v outcome=%v want=%v", err, ans.outcome, c.expected)
-	}
-	return ans.lo * 31 + ans.hi * 17 + u64(ans.outcome) * 7 + u64(ans.kind) + 1
-}
-
-parity_find :: proc(c: ^Find_Case) -> string {
-	ans, err := msgpack.find(c.src, c.path, .Msgpack, c.read, c.opts, context.allocator)
-	if err != nil {
-		return fmt.tprintf("err=%v", err)
-	}
-	return fmt.tprintf("outcome=%v kind=%v lo=%d hi=%d", ans.outcome, ans.kind, ans.lo, ans.hi)
-}
 
 Scan_Case :: struct {
 	src:    []u8,
@@ -440,12 +427,12 @@ bench_scan :: proc(c: ^Scan_Case) -> u64 {
 	if err != nil {
 		probe_fail("msgpack probe: scan failed: %v", err)
 	}
-	defer msgpack.destroy(&doc)
-	rd := msgpack.Reader{doc = &doc}
+	defer tape.destroy(&doc)
+	rd := tape.Reader{doc = &doc}
 	ans_total: u64
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			node, p, ok := msgpack.answer(rd, pi, k)
+			node, p, ok := tape.answer(rd, pi, k)
 			if !ok {
 				break
 			}
@@ -465,12 +452,12 @@ parity_scan :: proc(c: ^Scan_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer msgpack.destroy(&doc)
-	rd := msgpack.Reader{doc = &doc}
+	defer tape.destroy(&doc)
+	rd := tape.Reader{doc = &doc}
 	found := 0
 	for pi in 0 ..< len(c.demand.paths) {
 		for k := 0; ; k += 1 {
-			_, p, ok := msgpack.answer(rd, pi, k)
+			_, p, ok := tape.answer(rd, pi, k)
 			if !ok {
 				break
 			}
@@ -483,40 +470,23 @@ parity_scan :: proc(c: ^Scan_Case) -> string {
 }
 
 run_find_scan_group :: proc(fixtures: string) {
-	if !bench.selected(
-		"find_twitter_last", "find_logs_neg1",
-		"scan_logs_id", "scan_logs_five", "scan_logs_all",
-	) {
+	if !bench.selected("scan_logs_id", "scan_logs_five", "scan_logs_all") {
 		return
 	}
 
-	if bench.selected("find_twitter_last") {
-		tw := load_msgpack_fixture(fixtures, "corpus/twitter.json")
-		defer delete(tw)
-		p := [3]tape.Step{tape.Name("statuses"), tape.Index(-1), tape.Name("id")}
-		c := Find_Case{src = tw, path = p[:], expected = .Found}
-		bench.run_with("find_twitter_last", len(tw), &c, bench_find, parity_find)
-	}
-
-	if bench.selected("find_logs_neg1", "scan_logs_id", "scan_logs_five", "scan_logs_all") {
+	if bench.selected("scan_logs_id", "scan_logs_five", "scan_logs_all") {
 		logs := load_msgpack_fixture(fixtures, "logs.json")
 		defer delete(logs)
-
-		if bench.selected("find_logs_neg1") {
-			p := [3]tape.Step{tape.Name("logs"), tape.Index(-1), tape.Name("id")}
-			c := Find_Case{src = logs, path = p[:], expected = .Found}
-			bench.run_with("find_logs_neg1", len(logs), &c, bench_find, parity_find)
-		}
 
 		run_scan_one :: proc(name: string, src: []u8, paths: [][]tape.Step) {
 			if !bench.selected(name) {
 				return
 			}
-			dem, derr := msgpack.demand_of(paths, allocator = context.allocator)
+			dem, derr := tape.demand_of(paths, allocator = context.allocator)
 			if derr != nil {
 				probe_fail("msgpack probe: demand_of %s failed: %v", name, derr)
 			}
-			defer msgpack.destroy(&dem)
+			defer tape.destroy(&dem)
 			c := Scan_Case{src = src, demand = dem}
 			bench.run_with(name, len(src), &c, bench_scan, parity_scan)
 		}
@@ -969,7 +939,7 @@ run_write_from_json :: proc(name, fixtures, rel: string, spec: msgpack.Spec, opt
 	if berr != nil {
 		probe_fail("msgpack probe: json.build %s for write failed: %v", rel, berr)
 	}
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	probe_out, _, werr := msgpack.write(&doc, spec, opts, context.allocator)
 	if werr != nil {
@@ -997,7 +967,7 @@ run_write_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("msgpack probe: build logs for verbatim write failed: %v", berr)
 		}
-		defer msgpack.destroy(&doc)
+		defer tape.destroy(&doc)
 		c := Write_Case{doc = &doc, spec = .Compact}
 		bench.run_with("write_logs_verbatim", len(src), &c, bench_write, parity_write)
 	}
@@ -1013,7 +983,7 @@ run_write_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("msgpack probe: build binary_ext for write failed: %v", berr)
 		}
-		defer msgpack.destroy(&doc)
+		defer tape.destroy(&doc)
 		c := Write_Case{doc = &doc, spec = .Compact}
 		bench.run_with("write_binary_ext_compact", len(src), &c, bench_write, parity_write)
 	}
@@ -1051,7 +1021,7 @@ bench_edit_splice :: proc(c: ^Edit_Case) -> u64 {
 	if err != nil || len(doc.nodes) == 0 || len(res.bytes) == 0 {
 		probe_fail("msgpack probe: edit splice failed: err=%v nodes=%d bytes=%d", err, len(doc.nodes), len(res.bytes))
 	}
-	defer msgpack.destroy(&doc)
+	defer tape.destroy(&doc)
 	defer edit.destroy_commit_result(&res)
 	return u64(len(doc.nodes)) * 31 + bytes_checksum(res.bytes) * 17 + doc.root_close + 1
 }
@@ -1061,7 +1031,7 @@ parity_edit_splice :: proc(c: ^Edit_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer msgpack.destroy(&doc)
+	defer tape.destroy(&doc)
 	defer edit.destroy_commit_result(&res)
 	return fmt.tprintf("bytes=%d nodes=%d root_close=%d", len(res.bytes), len(doc.nodes), doc.root_close)
 }
@@ -1070,11 +1040,11 @@ setup_logs_overlay :: proc(ov: ^msgpack.Overlay, doc: ^tape.Document) {
 	if ierr := msgpack.edit_init(ov, doc, context.allocator); ierr != nil {
 		probe_fail("msgpack probe: edit_init failed: %v", ierr)
 	}
-	arr, p := msgpack.member(msgpack.Reader{doc = doc}, msgpack.ROOT, "logs")
+	arr, p := tape.member(tape.Reader{doc = doc}, tape.ROOT, "logs")
 	if p != .Found {
 		probe_fail("msgpack probe: logs overlay missing root.logs")
 	}
-	n_elems, lp, lerr := msgpack.length(msgpack.Reader{doc = doc}, arr, context.allocator)
+	n_elems, lp, lerr := tape.length(tape.Reader{doc = doc}, arr, context.allocator)
 	if lerr != nil || lp != .Found || n_elems <= 0 {
 		probe_fail("msgpack probe: logs overlay empty logs array: p=%v err=%v", lp, lerr)
 	}
@@ -1102,7 +1072,7 @@ run_edit_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("msgpack probe: build logs for edit failed: %v", berr)
 		}
-		defer msgpack.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		ov: msgpack.Overlay
 		setup_logs_overlay(&ov, &doc)
@@ -1120,7 +1090,7 @@ run_edit_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("msgpack probe: build twitter for edit failed: %v", berr)
 		}
-		defer msgpack.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		ov: msgpack.Overlay
 		if ierr := msgpack.edit_init(&ov, &doc, context.allocator); ierr != nil {
@@ -1203,7 +1173,7 @@ bench_records_scan :: proc(c: ^Records_Scan_Case) -> u64 {
 			}
 			total_recs += 1
 			total_nodes += u64(len(docs[i].nodes))
-			msgpack.destroy(&docs[i])
+			tape.destroy(&docs[i])
 		}
 		if n < len(recs) {
 			break
@@ -1227,7 +1197,7 @@ parity_records_scan :: proc(c: ^Records_Scan_Case) -> string {
 		for i in 0 ..< n {
 			total_recs += 1
 			total_nodes += u64(len(docs[i].nodes))
-			msgpack.destroy(&docs[i])
+			tape.destroy(&docs[i])
 		}
 		if n < len(recs) {
 			break
@@ -1251,11 +1221,11 @@ run_records_group :: proc() {
 		p_id := [1]tape.Step{tape.Name("id")}
 		p_status := [1]tape.Step{tape.Name("status")}
 		p_bytes := [1]tape.Step{tape.Name("bytes")}
-		dem, derr := msgpack.demand_of([][]tape.Step{p_id[:], p_status[:], p_bytes[:]}, allocator = context.allocator)
+		dem, derr := tape.demand_of([][]tape.Step{p_id[:], p_status[:], p_bytes[:]}, allocator = context.allocator)
 		if derr != nil {
 			probe_fail("msgpack probe: demand_of records_scan_concat failed: %v", derr)
 		}
-		defer msgpack.destroy(&dem)
+		defer tape.destroy(&dem)
 		c := Records_Scan_Case{src = src, demand = dem}
 		bench.run_with("records_scan_concat", len(src), &c, bench_records_scan, parity_records_scan)
 	}
@@ -1295,7 +1265,7 @@ run_check_stream_one :: proc(name, fixtures, schema_rel, inst_rel: string) {
 	if berr != nil {
 		probe_fail("msgpack probe: build schema %s failed: %v", schema_rel, berr)
 	}
-	defer json.destroy(&sdoc)
+	defer tape.destroy(&sdoc)
 
 	comp, serr := schema.compile_document(&sdoc, tape.ROOT, {}, context.allocator)
 	if serr.kind != .None {

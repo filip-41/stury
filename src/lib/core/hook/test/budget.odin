@@ -921,3 +921,31 @@ memory_budget_atomic_underflow_and_eq_resize :: proc(t: ^testing.T) {
 	testing.expect(t, rd_alloc.ok)
 	testing.expect(t, !m.refused)
 }
+
+@(test)
+spill_arena_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// 1. room == nil and zero-size allocations do not panic or bad-free.
+	{
+		sa := hook.Spill_Arena{fallback = context.allocator}
+		a := hook.spill_allocator(&sa)
+		p0, e0 := make([]byte, 0, a)
+		testing.expect_value(t, e0, mem.Allocator_Error.None)
+		delete(p0, a)
+		p1, e1 := make([]byte, 16, a)
+		testing.expect_value(t, e1, mem.Allocator_Error.None)
+		testing.expect(t, sa.spilled)
+		delete(p1, a)
+	}
+	// 2. Zero or nil fallback never crashes on spill or `.Query_Features`.
+	zero: mem.Allocator
+	for fb in ([?]mem.Allocator{zero, mem.nil_allocator()}) {
+		room: [16]u8
+		sa: hook.Spill_Arena
+		hook.spill_arena_init(&sa, room[:], fb)
+		salloc := hook.spill_allocator(&sa)
+		_ = mem.query_features(salloc)
+		buf, serr := mem.alloc_bytes(64, 8, salloc)
+		testing.expect(t, buf == nil && serr == .Out_Of_Memory)
+	}
+}

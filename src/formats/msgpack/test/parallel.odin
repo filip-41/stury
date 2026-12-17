@@ -138,7 +138,7 @@ builds_on_long_texts_and_pools_agree :: proc(t: ^testing.T) {
 		append(&big, u8(i & 0x7f))
 	}
 	doc, berr := msgpack.build(big[:], .Compact, {runner = &pool.runner})
-	defer msgpack.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, berr, nil)
 	testing.expect_value(t, len(doc.nodes), int(count) + 1)
 
@@ -186,16 +186,15 @@ builds_on_long_texts_and_pools_agree :: proc(t: ^testing.T) {
 	defer tape.destroy_records(&r_ser)
 	r_par := msgpack.records_open(stream[:], .Concatenated, .Msgpack, {runner = &pool.runner})
 	defer tape.destroy_records(&r_par)
-	o_ser, o_par: [64]msgpack.Record
-	a_ser, a_par: [64]msgpack.Span_Answer
+	o_ser, o_par: [64]tape.Record
 	total_ser, total_par := 0, 0
 	for {
-		ns := msgpack.records_find(&r_ser, nil, o_ser[:], a_ser[:])
-		np := msgpack.records_find(&r_par, nil, o_par[:], a_par[:])
+		ns := msgpack.records_next(&r_ser, o_ser[:])
+		np := msgpack.records_next(&r_par, o_par[:])
 		testing.expect_value(t, np, ns)
 		if ns == 0 { break }
 		for k in 0 ..< ns {
-			testing.expect(t, o_par[k] == o_ser[k] && a_par[k] == a_ser[k])
+			testing.expect(t, o_par[k] == o_ser[k])
 		}
 		total_ser += ns
 		total_par += np

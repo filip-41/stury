@@ -42,15 +42,15 @@ nested_text :: proc(depth: int, nesting: Nesting) -> []u8 {
 	return transmute([]u8)strings.to_string(b)
 }
 
-// Reads the nested text six ways, a verdict, a document, the value of `a`, a scan, where a document's `a` closes and a
-// typed read, and `testkit.deep_read`'s ways, which take the records of the innermost container that holds one.
+// Reads the nested text through `testkit.deep_core_read`, a typed read, and `close_end` of `a`, taking the records of
+// the innermost container that holds one.
 @(private = "file")
 read_nested :: proc(read: int, text: []u8) -> bool {
 	opts := toml.Options{budget = {depth = 200_000}}
 	if read < testkit.DEEP_CORE_READS {
 		arrays := text[4] == '['
 		at: []tape.Step
-		if read == 6 {
+		if read == 5 {
 			// The steps to the innermost container of each `nested_text`, from its length.
 			inline := text[4] == '{'
 			steps := (len(text) - 6) / 2 if arrays else (len(text) - 6) / 4 if inline else (len(text) - 2) / 2 - 1 if text[0] == '[' else (len(text) - 4) / 2 - 1
@@ -61,7 +61,7 @@ read_nested :: proc(read: int, text: []u8) -> bool {
 		}
 		return testkit.deep_core_read(
 			read, toml.reads(.Toml_1_0), toml.as(.Toml_1_0), text, opts,
-			{tape.Name("a")}, {{tape.Name("a")}},
+			{{tape.Name("a")}},
 			{{tape.Descend{}, tape.Index(0)}, {tape.Descend{}, tape.Name("a")}},
 			.Elements if arrays else .Members, at,
 		)
@@ -75,7 +75,7 @@ read_nested :: proc(read: int, text: []u8) -> bool {
 	case:
 		doc, err := toml.build(text, opts = opts)
 		defer tape.destroy(&doc)
-		a, _ := toml.member({&doc, nil}, toml.ROOT, "a")
+		a, _ := tape.member({&doc, nil}, tape.ROOT, "a")
 		end, ok := doc.format.close_end(&doc, a)
 		return err == nil && ok && end == u64(len(text) - 1)
 	}

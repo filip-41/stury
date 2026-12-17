@@ -394,19 +394,6 @@ test_zero_allocator_returns_oom_without_crashing :: proc(t: ^testing.T) {
 	_, merr = regex.scratch_make(mem.nil_allocator())
 	testing.expect_value(t, merr.kind, regex.Error_Kind.Memory)
 
-	// `Spill_Arena` with zero or nil fallback must never crash on spill or `.Query_Features`.
-	for fb in ([?]mem.Allocator{zero, mem.nil_allocator()}) {
-		room: [16]u8
-		sa: regex.Spill_Arena
-		regex.spill_arena_init(&sa, room[:], fb)
-		salloc := regex.spill_allocator(&sa)
-		_ = mem.query_features(salloc)
-		buf, serr := mem.alloc_bytes(64, 8, salloc)
-		testing.expect(t, buf == nil && serr == .Out_Of_Memory)
-		_, smerr := regex.scratch_make(salloc)
-		testing.expect_value(t, smerr.kind, regex.Error_Kind.Memory)
-	}
-
 	// Deeply nested look-arounds unwinding under OOM must never exhaust SPARE_BYTES into a nil-deref.
 	nested_look := strings.concatenate(
 		{strings.repeat("(?=", 80, context.temp_allocator), "a|b", strings.repeat(")", 80, context.temp_allocator)},

@@ -90,8 +90,6 @@ a_code_walk_turns_bytes_into_code_points_and_back :: proc(t: ^testing.T) {
 	testing.expect_value(t, query.code_points_before(&w, s, 3), 2)
 	testing.expect_value(t, query.code_points_before(&w, s, 6), 3)
 	testing.expect_value(t, query.code_points_before(&w, s, 1), 1)
-	testing.expect_value(t, query.code_point_start(&w, s, 2), 3)
-	testing.expect_value(t, query.code_point_start(&w, s, 9), len(s))
 }
 
 @(test)
@@ -258,8 +256,4 @@ code_walk_converts_between_bytes_and_code_points_in_any_order :: proc(t: ^testin
 	testing.expect_value(t, query.code_points_before(&w, s, 2), 2)
 	testing.expect_value(t, query.code_points_before(&w, s, len(s)), 5)
 	testing.expect_value(t, query.code_points_before(&w, s, 0), 0)
-	testing.expect_value(t, query.code_point_start(&w, s, 3), 6)
-	testing.expect_value(t, query.code_point_start(&w, s, 1), 1)
-	testing.expect_value(t, query.code_point_start(&w, s, 4), 10)
-	testing.expect_value(t, query.code_point_start(&w, s, 99), len(s))
 }

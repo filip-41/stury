@@ -14,7 +14,7 @@ import "stury:testkit/mock"
 //
 // The lane cases read the schema lane's instances from the fixtures directory (the first argument, `bench/fixtures` by
 // default) and its schemas as description IR texts in `<fixtures>/check-ir/<name>.ir.json`, which
-// `next/tools/check_ir` writes from each `schema-noformat.json` (or `schema/<name>.schema.json`). A missing file ends the
+// `tools/check_ir` writes from each `schema-noformat.json` (or `schema/<name>.schema.json`). A missing file ends the
 // probe. Each lane takes its first instances up to `LANE_BYTES` and runs them streamed (verdict), over prebuilt
 // documents (verdict), and spoiled, with no sink (first failure) and with one (errors). Every instance must pass and
 // every spoiled one must fail, or the probe ends.

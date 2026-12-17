@@ -82,18 +82,6 @@ cli_sql_queries_formats_and_routes :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stdout, "194"), r.stdout)
 	}
 
-	// 6. `--plan-out` and `--plan-file` pin round-trip with `--sql`.
-	{
-		pin_path := write_tmp_file(t, dir, "pin.json", nil); defer delete(pin_path)
-		r1 := invoke({"-c", "-M", "--plan-out", pin_path, "--sql", `SELECT id, total FROM _`, orders})
-		defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 0)
-
-		r2 := invoke({"-c", "-M", "--plan-file", pin_path, "--sql", `SELECT id, total FROM _`, orders})
-		defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 0)
-	}
-
 	// 7. Multi-file GROUP BY merges rows across files!
 	{
 		f2 := write_tmp_file(t, dir, "orders2.ndjson", transmute([]u8)string(
@@ -130,7 +118,6 @@ cli_sql_queries_formats_and_routes :: proc(t: ^testing.T) {
 			{"diff", "--sql", orders, users},
 			{"schema", "infer", "--sql", orders},
 			{"--sql", "--raw-input", `SELECT * FROM _`, orders},
-			{"--sql", "--stream", `SELECT * FROM _`, orders},
 		}
 		for args in bad_cmds {
 			r := invoke(args)
@@ -387,7 +374,6 @@ cli_sql_embeds_parallel_and_check_filter :: proc(t: ^testing.T) {
 	// 5. CLI verb & option edge cases:
 	//    - `check --sql --filter` unwraps top-level JSON Schema `type: "array"` & forwards `--arg` `visible_vars`.
 	//    - `--follow --sql` rejects blocking `.Pipeline` queries with usage error.
-	//    - `--plan-out` works on no-main-input `--sql`.
 	//    - `FROM '-'` reads stdin cleanly.
 	{
 		arr_sc := write_tmp_file(t, dir, "arr.schema.json", transmute([]u8)string(
@@ -409,15 +395,6 @@ cli_sql_embeds_parallel_and_check_filter :: proc(t: ^testing.T) {
 		defer run_out_destroy(&r_fol)
 		testing.expect_value(t, r_fol.code, 2)
 		testing.expect(t, strings.contains(r_fol.stderr, "blocking SQL"), r_fol.stderr)
-
-		pin_p := write_tmp_file(t, dir, "nomain_pin.json", nil); defer delete(pin_p)
-		r_pin := invoke({"-c", "--plan-out", pin_p, "--sql", `SELECT 1 + 2 AS s`})
-		defer run_out_destroy(&r_pin)
-		testing.expect_value(t, r_pin.code, 0)
-		testing.expect_value(t, strings.trim_space(r_pin.stdout), `{"s":3}`)
-		r_pin2 := invoke({"-c", "--plan-file", pin_p, "--sql", `SELECT 1 + 2 AS s`})
-		defer run_out_destroy(&r_pin2)
-		testing.expect_value(t, r_pin2.code, 0)
 
 		r_dash := invoke({"-c", "--sql", `SELECT a FROM '-' ORDER BY a`}, transmute([]u8)string(`[{"a":2},{"a":1}]`))
 		defer run_out_destroy(&r_dash)

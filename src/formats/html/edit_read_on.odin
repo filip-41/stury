@@ -400,12 +400,6 @@ scalar_sc :: proc(doc: ^tape.Document, at: tape.Node_Index, sc: runtime.Allocato
 }
 
 @(private)
-scalar_tok_sc :: proc(doc: ^tape.Document, tok: tape.Token, sc: runtime.Allocator) -> string {
-	s, _, st := tape.decode_text(doc, tok, nil, sc)
-	return s if st == .Ok else ""
-}
-
-@(private)
 count_elem_children :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> (cnt: int) {
 	if doc.nodes[v].kind != .Object { return 0 }
 	for k, end := v + 1, tape.node_after(doc, v); k < end; {

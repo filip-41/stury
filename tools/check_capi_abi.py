@@ -32,7 +32,7 @@ STURY_API const stury_html_rewriter_opts_t *stury_abi_probe_html_opts(const stur
 STURY_API const stury_build_opts_t *stury_abi_probe_build_opts(const stury_build_opts_t *p) { return p; }
 STURY_API const stury_eval_opts_t *stury_abi_probe_eval_opts(const stury_eval_opts_t *p) { return p; }
 STURY_API stury_emit_fn stury_abi_probe_emit(stury_emit_fn fn) { return fn; }
-STURY_API stury_jsonpath_emit_fn stury_abi_probe_jp_emit(stury_jsonpath_emit_fn fn) { return fn; }
+STURY_API stury_query_lang_t stury_abi_probe_query_lang(stury_query_lang_t lang) { return lang; }
 STURY_API stury_source_resolve_fn stury_abi_probe_resolve(stury_source_resolve_fn fn) { return fn; }
 """
 

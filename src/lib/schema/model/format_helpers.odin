@@ -83,14 +83,9 @@ dump_finish_fast :: #force_inline proc(f: ^write.Fast_Out, ok: bool, err_slot: E
 		write.fast_drop(f)
 		return nil, err_slot
 	}
-	if intrinsics.expect(f.out.err != nil, false) {
-		werr := f.out.err
-		write.fast_drop(f)
-		return nil, lift_write_error(werr)
-	}
 	werr: write.Error
 	text, werr = write.fast_finish(f)
-	if werr != nil {
+	if intrinsics.expect(werr != nil, false) {
 		return nil, lift_write_error(werr)
 	}
 	return text, nil

@@ -5,6 +5,7 @@ import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:strings"
+import "core:sync"
 import "core:time"
 import "stury:engine"
 import "stury:host"
@@ -160,6 +161,7 @@ decide_file_route :: proc(
 	disable_direct_extra := false,
 	par_tabular_ok := false,
 	probed := false,
+	suppress_explain := false,
 ) -> (dec: engine.Decision, eff_fr: engine.Framing) {
 	eff_fr = fr
 	ropts := route_opts_for(o, cfg, sh, plan, sp, runner, file_count, input_bytes, total_files, disable_direct_extra, par_tabular_ok)
@@ -178,7 +180,7 @@ decide_file_route :: proc(
 			}
 		}
 	}
-	if o.explain { explain_decision(stderr_w, plan, &dec, alloc, probed = probed) }
+	if o.explain && !suppress_explain { explain_decision(stderr_w, plan, &dec, alloc, probed = probed) }
 	return dec, eff_fr
 }
 
@@ -199,6 +201,7 @@ make_session_exec_opts :: proc(
 	fidx: int,
 	disp: string,
 	allow_direct_tab := true,
+	suppress_tab_header := false,
 	release_input: proc(ctx: rawptr, upto: u64) = nil,
 	release_input_ctx: rawptr = nil,
 	stats: ^engine.Exec_Stats = nil,
@@ -212,13 +215,12 @@ make_session_exec_opts :: proc(
 		runner                = runner,
 		emit                  = emit,
 		direct_out            = direct_out_of(o, o.to_spec),
-		direct_csv_header     = !o.dsv_out.no_header,
+		direct_csv_header     = !o.dsv_out.no_header && !suppress_tab_header,
 		direct_append_nl      = !cfg.to_tabular if sh.lang == .Jsonpath else true,
 		direct_tabular_cond   = direct_tab_cond,
 		coalesce_emit         = coalesce,
 		spine_collect_compact = collect_compact,
 		skip_bad              = skip_active,
-		skip_budget_errors    = inband_stream_errors(o),
 		on_bad_record         = bad_cb if skip_active else nil,
 		bad_ctx               = bad_ctx,
 		file_index            = fidx,
@@ -279,9 +281,10 @@ exec_tabular_dups_whole :: proc(
 	ro: tape.Options,
 	fidx: int,
 	alloc: runtime.Allocator,
+	suppress_tab_header := false,
 	stats: ^engine.Exec_Stats = nil,
 ) -> engine.Exec_Result {
-	if cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, alloc) {
+	if cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, alloc, force_no_header = suppress_tab_header) {
 		return {err = tab_writer_start_err(sh)}
 	}
 	doc, berr := engine.build(b, sp, ro, alloc)
@@ -299,12 +302,20 @@ exec_tabular_dups_whole :: proc(
 	}
 	defer query.release(&worker.h, dv)
 	res: engine.Exec_Result
+	ex := cw_extra(worker)
+	cur_fidx := i64(0) if ex.stream_stdin else i64(fidx)
 	if query.type_of(dv) != .Array {
-		ex := cw_extra(worker)
+		eff_rec_idx := ex.rec_index_offset
 		meta := engine.Record_Meta{file_index = fidx, file_path = disp, record_index = 0}
-		ex.file_name, ex.hook_ctx.file_path, ex.hook_ctx.line_number = disp, disp, 1
-		ex.rec_index, ex.rec_is_framed = 0, false
+		ex.file_name, ex.hook_ctx.file_path = disp, disp
+		ex.hook_ctx.line_number = max(ex.line_offset + 1, 1)
+		ex.hook_ctx.doc_index = i64(eff_rec_idx)
+		ex.hook_ctx.cur_file_index = cur_fidx
+		ex.rec_index, ex.rec_is_framed = eff_rec_idx, eff_rec_idx > 0
 		ex.rec_place, _ = query.value_place(&worker.h, dv)
+		if ex.rec_place.ok && ex.line_offset != 0 && ex.rec_place.line > 0 {
+			ex.rec_place.line = u64(max(i64(ex.rec_place.line) + ex.line_offset, 1))
+		}
 		if ex.rec_place.ok && !ex.first_rec_place.ok { ex.first_rec_place = ex.rec_place }
 		ee, _ := eval_session_value_owned(sh, worker, query.retain(dv), true, meta, emit)
 		res.records = 1
@@ -319,15 +330,21 @@ exec_tabular_dups_whole :: proc(
 	if cs != .Ok { return {err = .Failed} }
 	defer query.cursor_close(&c)
 	rec_idx := u64(0)
-	ex := cw_extra(worker)
 	for {
 		ck, row_v, more, ns := query.cursor_next(&worker.h, &c)
 		if ns != .Ok || !more { break }
 		query.release(&worker.h, ck)
+		eff_rec_idx := rec_idx + ex.rec_index_offset
 		meta := engine.Record_Meta{file_index = fidx, file_path = disp, record_index = rec_idx}
-		ex.file_name, ex.hook_ctx.file_path, ex.hook_ctx.line_number = disp, disp, i64(rec_idx) + 2
-		ex.rec_index, ex.rec_is_framed = rec_idx, true
+		ex.file_name, ex.hook_ctx.file_path = disp, disp
+		ex.hook_ctx.line_number = max(ex.line_offset + i64(rec_idx) + 2, 1)
+		ex.hook_ctx.doc_index = i64(eff_rec_idx)
+		ex.hook_ctx.cur_file_index = cur_fidx
+		ex.rec_index, ex.rec_is_framed = eff_rec_idx, true
 		ex.rec_place, _ = query.value_place(&worker.h, row_v)
+		if ex.rec_place.ok && ex.line_offset != 0 && ex.rec_place.line > 0 {
+			ex.rec_place.line = u64(max(i64(ex.rec_place.line) + ex.line_offset, 1))
+		}
 		if ex.rec_place.ok && !ex.first_rec_place.ok { ex.first_rec_place = ex.rec_place }
 		ee, _ := eval_session_value_owned(sh, worker, row_v, true, meta, emit)
 		res.records += 1
@@ -345,29 +362,19 @@ exec_tabular_dups_whole :: proc(
 }
 
 @(private = "file")
-finish_analyze_and_pin :: proc(
+finish_analyze :: proc(
 	stats_ptr: ^engine.Exec_Stats,
 	analyze_t0: time.Tick,
 	read_ms, plan_ms: f64,
 	nbytes: int,
-	pin: ^Plan_Pin_State,
-	final_dec: ^engine.Decision,
-	pin_active, pin_applied, defer_pin_write: bool,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
-) -> int {
+) {
 	if stats_ptr != nil {
 		stats_ptr.elapsed_ms = read_ms + plan_ms + time.duration_milliseconds(time.tick_since(analyze_t0))
 		if stats_ptr.bytes_scanned == 0 && nbytes > 0 { stats_ptr.bytes_scanned = u64(nbytes) }
 		explain_analyze_print(stderr_w, stats_ptr, alloc)
 	}
-	if pin_active && !pin_applied {
-		if pcode := plan_pin_apply(pin, final_dec, stderr_w, alloc, defer_write = defer_pin_write); pcode != EXIT_OK { return pcode }
-	}
-	if defer_pin_write {
-		if pcode := plan_pin_write(pin, final_dec, stats_ptr, stderr_w, alloc); pcode != EXIT_OK { return pcode }
-	}
-	return EXIT_OK
 }
 
 @(private)
@@ -388,16 +395,25 @@ exec_query_on_bytes :: proc(
 	fidx: int,
 	total_files: int,
 	bad_ctx: ^Quarantine_Bad_Ctx,
-	pin: ^Plan_Pin_State,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	releaser: ^Mmap_Releaser = nil,
 	line_offset: i64 = 0,
+	col_offset: i64 = 0,
+	rec_no_base: i64 = 0,
+	hdr_bytes: u64 = 0,
+	hdr_src: []u8 = nil,
+	hdr_line_offset: i64 = 0,
+	bad_line_offset: Maybe(i64) = nil,
+	suppress_tab_header := false,
+	suppress_explain := false,
+	stats_accum: ^engine.Exec_Stats = nil,
 	xml_transcoded := false,
 	probed := false,
 	read_ms := f64(0),
-) -> (res: engine.Exec_Result, pin_code: int) {
-	out_stream_note_input(osink, u64(len(b)))
+) -> (res: engine.Exec_Result) {
+	net_bytes := u64(len(b)) - min(hdr_bytes, u64(len(b)))
+	out_stream_note_input(osink, net_bytes)
 	ro := read_opts_of(o, sp, runner, xml_transcoded = xml_transcoded)
 	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
 	cfg.target_facts = target_facts_of(o, cfg)
@@ -430,14 +446,18 @@ exec_query_on_bytes :: proc(
 		ex.rec_lines_src_ptr, ex.rec_lines_src_len = nil, 0
 	}
 	if sh.lang == .Jq {
+		saved_pipe_line := ex.hook_ctx.line_number
 		ex.hook_ctx = {o = o, file_path = disp, xml_schema_desc = sh.xml_schema_desc, stderr_w = stderr_w, alloc = sh.locked_alloc, budget_alloc = sh.budget_alloc}
+		if ex.has_pipe_line {
+			ex.hook_ctx.line_number = saved_pipe_line
+		}
 	}
 	eff_plan := stury.sql_plan_for_framing(sh.sql_prog, is_record_framing(fr)) if sh.lang == .Sql else plan
 	tab_headed := cfg.to_tabular && ex.tw != nil && engine.dsv_writer_headed(ex.tw)
 	is_par_sql_merge := sh.lang == .Sql && stury.sql_is_parallel_merge_pipeline(sh.sql_prog)
 	par_tab_ok := is_par_sql_merge || (!tab_headed && can_parallel_static_tab(o, cfg, sh, total_files))
 	t_plan := time.tick_now() if o.explain_analyze else {}
-	dec, eff_fr := decide_file_route(o, cfg, sh, eff_plan, sp, fr, len(b), runner, 1, stderr_w, alloc, total_files = total_files, disable_direct_extra = tab_headed, par_tabular_ok = par_tab_ok, probed = probed)
+	dec, eff_fr := decide_file_route(o, cfg, sh, eff_plan, sp, fr, len(b), runner, 1, stderr_w, alloc, total_files = total_files, disable_direct_extra = tab_headed, par_tabular_ok = par_tab_ok, probed = probed, suppress_explain = suppress_explain)
 	plan_ms := time.duration_milliseconds(time.tick_since(t_plan)) if o.explain_analyze else f64(0)
 	if sh.lang == .Sql {
 		worker.sql_framed = is_record_framing(eff_fr)
@@ -456,33 +476,20 @@ exec_query_on_bytes :: proc(
 	}
 
 	can_fallback_concat := eff_fr == .Single && promote_single_framing(dec.entry, eff_fr) == .Concatenated
-	pin_active := pin != nil && (pin.has_expected || pin.out_path != "")
-	defer_pin_write := o.explain_analyze && pin != nil && pin.out_path != ""
-	pin_applied := false
-	if pin_active && !can_fallback_concat {
-		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc, defer_write = defer_pin_write); pcode != EXIT_OK { return {}, pcode }
-		pin_applied = true
-	} else if pin_active && pin.has_expected && !engine.compare_plan_pin(pin.expected, engine.plan_pin_of(&dec), ignore_parallel = true) {
-		cand2 := decide_concat_fallback(o, cfg, sh, eff_plan, sp, runner, len(b), total_files, tab_headed, par_tab_ok)
-		if !engine.compare_plan_pin(pin.expected, engine.plan_pin_of(&cand2), ignore_parallel = true) || engine.validate(b, sp, ro, alloc) == nil {
-			if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc, defer_write = defer_pin_write); pcode != EXIT_OK { return {}, pcode }
-			pin_applied = true
-		}
-	}
 
 	analyze_t0: time.Tick
 	analyze_stats: engine.Exec_Stats
 	stats_ptr: ^engine.Exec_Stats = nil
 	if o.explain_analyze {
 		analyze_t0 = time.tick_now()
-		analyze_stats = {source = disp, bytes_in = u64(len(b)), read_ms = read_ms, plan_ms = plan_ms}
+		analyze_stats = {source = disp, bytes_in = net_bytes, read_ms = read_ms, plan_ms = plan_ms}
 		stats_ptr = &analyze_stats
 	}
 
 	prepare_direct_or_tab_emit :: proc(
 		o: ^Options, cfg: ^Render_Config, sh: ^Shared_Query_State, worker: ^Query_Worker, ex: ^Cli_Worker_Extra,
 		osink: ^Out_Stream, base_emit: engine.Emitter, dec_kind: engine.Route_Kind,
-		direct_tab_ok, is_par_sql_merge, tab_headed: bool, total_files: int,
+		direct_tab_ok, is_par_sql_merge, tab_headed, suppress_tab_header: bool, total_files: int,
 		stderr_w: io.Writer, alloc: runtime.Allocator,
 	) -> (eff_emit: engine.Emitter, use_direct, use_static_tab, ok: bool) {
 		use_direct = dec_kind == .Projection_Direct || (dec_kind == .Conditional_Whole && direct_tab_ok)
@@ -490,37 +497,60 @@ exec_query_on_bytes :: proc(
 		if (use_direct || use_static_tab) && cfg.to_tabular && ex.tw != nil && total_files == 1 && !tab_headed {
 			_ = finish_tab_writer(worker, osink, stderr_w, alloc)
 		}
-		if !use_direct && !use_static_tab && !is_par_sql_merge && cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, alloc) {
+		if !use_direct && !use_static_tab && !is_par_sql_merge && cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, alloc, force_no_header = suppress_tab_header) {
 			return {}, false, false, false
 		}
-		sh.direct_tab = {osink = osink}
+		sh.direct_tab = {osink = osink, suppress_hdr = suppress_tab_header}
 		eff_emit = base_emit
 		if use_direct && cfg.to_tabular {
 			sh.direct_tab_bytes = osink.total_written
 			sh.direct_tab_active = true
 			eff_emit = {fn = direct_tab_nl_emit, data = &sh.direct_tab}
 		} else if use_static_tab {
-			sh.static_tab_sink = {osink = osink, header = sh.static_tab_header}
+			sh.static_tab_sink = {osink = osink, header = sh.static_tab_header, header_emitted = suppress_tab_header}
 			sh.static_tab_active = true
 			eff_emit = {fn = static_tab_emit, data = &sh.static_tab_sink}
 		}
 		return eff_emit, use_direct, use_static_tab, true
 	}
 
-	if (o.dups == .First || o.dups == .All) && (dec.entry.tabular || .Columnar_Buffered_Write in dec.entry.caps) {
-		if pin_active && !pin_applied {
-			if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc, defer_write = defer_pin_write); pcode != EXIT_OK { return {}, pcode }
-			pin_applied = true
+	finish_batch_stats :: proc(
+		stats_accum, stats_ptr: ^engine.Exec_Stats,
+		analyze_t0: time.Tick,
+		read_ms, plan_ms: f64,
+		net_bytes: int,
+		hdr_bytes: u64,
+		stderr_w: io.Writer,
+		alloc: runtime.Allocator,
+	) {
+		if stats_accum != nil {
+			if stats_ptr != nil {
+				stats_accum.bytes_in += stats_ptr.bytes_in - min(hdr_bytes, stats_ptr.bytes_in)
+				scanned := (stats_ptr.bytes_scanned - min(hdr_bytes, stats_ptr.bytes_scanned)) if stats_ptr.bytes_scanned > 0 else u64(net_bytes)
+				stats_accum.bytes_scanned += scanned
+				stats_accum.records_scanned += stats_ptr.records_scanned
+				stats_accum.records_matched += stats_ptr.records_matched
+				stats_accum.nodes_built += stats_ptr.nodes_built
+				stats_accum.plan_ms += plan_ms
+				if stats_accum.fallback_reason == "" && stats_ptr.fallback_reason != "" {
+					stats_accum.fallback_reason = stats_ptr.fallback_reason
+				}
+			}
+			return
 		}
-		res = exec_tabular_dups_whole(o, cfg, sh, worker, osink, emit, b, disp, sp, ro, fidx, alloc, stats = stats_ptr)
-		pcode := finish_analyze_and_pin(stats_ptr, analyze_t0, read_ms, plan_ms, len(b), pin, &dec, pin_active, pin_applied, defer_pin_write, stderr_w, alloc)
-		return res, pcode
+		finish_analyze(stats_ptr, analyze_t0, read_ms, plan_ms, net_bytes, stderr_w, alloc)
+	}
+
+	if (o.dups == .First || o.dups == .All) && (dec.entry.tabular || .Columnar_Buffered_Write in dec.entry.caps) {
+		res = exec_tabular_dups_whole(o, cfg, sh, worker, osink, emit, b, disp, sp, ro, fidx, alloc, suppress_tab_header = suppress_tab_header, stats = stats_ptr)
+		finish_batch_stats(stats_accum, stats_ptr, analyze_t0, read_ms, plan_ms, int(net_bytes), hdr_bytes, stderr_w, alloc)
+		return res
 	}
 
 	direct_tab_ok := can_direct_tabular_route(o, cfg, eff_plan, sp, total_files) && !tab_headed
-	eff_emit, use_direct, use_static_tab, emit_ok := prepare_direct_or_tab_emit(o, cfg, sh, worker, ex, osink, emit, dec.kind, direct_tab_ok, is_par_sql_merge, tab_headed, total_files, stderr_w, alloc)
+	eff_emit, use_direct, use_static_tab, emit_ok := prepare_direct_or_tab_emit(o, cfg, sh, worker, ex, osink, emit, dec.kind, direct_tab_ok, is_par_sql_merge, tab_headed, suppress_tab_header, total_files, stderr_w, alloc)
 	if !emit_ok {
-		return {err = tab_writer_start_err(sh)}, EXIT_OK
+		return {err = tab_writer_start_err(sh)}
 	}
 
 	skip_active := sh.lang != .Jsonpath && (o.skip_bad || eff_fr == .Seq)
@@ -528,49 +558,145 @@ exec_query_on_bytes :: proc(
 		qc := (^Quarantine_Bad_Ctx)(ctx)
 		qc.bad_cnt += 1
 		if qc.osink != nil { _ = out_stream_flush(qc.osink) }
-		rec_no := qc.bad_cnt
+		rec_no := qc.rec_no_base + qc.bad_cnt
 		if qc.fr == .Lines && len(qc.src) > 0 {
+			start := min(qc.hdr_bytes, u64(len(qc.src)))
+			if qc.is_dsv && qc.hdr_bytes == 0 && has_utf8_bom(qc.src) {
+				start = 3
+			}
+			lo := clamp(bad.lo, start, u64(len(qc.src)))
+			if lo < qc.scan_off || qc.scan_off < start {
+				qc.scan_off, qc.rec_seen, qc.dsv_hdr_skipped = start, 0, false
+			}
+			if qc.is_dsv {
+				rem := qc.src[qc.scan_off:lo]
+				fst: engine.Record_Framer
+				for len(rem) > 0 {
+					rf := engine.next_record_span(rem, true, .Dsv_Lines, qc.sp, qc.dsv_frame_opts, &fst)
+					if rf.status != .Ready { break }
+					row := rem[rf.lo:rf.hi]
+					is_blank := len(row) == 0 || (len(row) == 1 && row[0] == '\n') || (len(row) == 2 && row[0] == '\r' && row[1] == '\n')
+					is_cmt := qc.dsv_frame_opts.comment != 0 && len(row) > 0 && row[0] == qc.dsv_frame_opts.comment
+					if !is_blank && !is_cmt {
+						if qc.dsv_has_header && !qc.dsv_hdr_skipped {
+							qc.dsv_hdr_skipped = true
+						} else {
+							qc.rec_seen += 1
+						}
+					}
+					rem = rem[rf.consume:]
+				}
+			} else {
+				p := qc.scan_off
+				for p < lo {
+					nl := bytes.index_byte(qc.src[p:lo], '\n')
+					end := (p + u64(nl)) if nl >= 0 else lo
+					if len(bytes.trim_space(qc.src[p:end])) > 0 {
+						qc.rec_seen += 1
+					}
+					p = (end + 1) if nl >= 0 else lo
+				}
+			}
+			qc.scan_off = lo
+			rec_no = qc.rec_no_base + qc.rec_seen + 1
+		} else if qc.fr == .Seq && len(qc.src) > 0 {
 			lo := min(bad.lo, u64(len(qc.src)))
 			if lo < qc.scan_off {
 				qc.scan_off, qc.rec_seen = 0, 0
 			}
+			strict_json := false
+			if fe, ok := engine.entry_of_spec(qc.sp); ok && .Stream_Json_Values in fe.caps {
+				strict_json = true
+			}
 			p := qc.scan_off
 			for p < lo {
-				nl := bytes.index_byte(qc.src[p:lo], '\n')
-				end := (p + u64(nl)) if nl >= 0 else lo
-				if len(bytes.trim_space(qc.src[p:end])) > 0 {
-					qc.rec_seen += 1
+				rs := bytes.index_byte(qc.src[p:lo], 0x1e)
+				end := (p + u64(rs)) if rs >= 0 else lo
+				seg := qc.src[p:end]
+				if len(bytes.trim_space(seg)) > 0 {
+					if strict_json {
+						fst: engine.Record_Framer
+						rem := seg
+						for len(rem) > 0 {
+							rf := engine.next_record_span(rem, true, .Json_Values, qc.sp, {}, &fst)
+							if rf.status != .Ready { break }
+							qc.rec_seen += 1
+							rem = rem[rf.consume:]
+						}
+					} else {
+						qc.rec_seen += 1
+					}
 				}
-				p = (end + 1) if nl >= 0 else lo
+				p = (end + 1) if rs >= 0 else lo
 			}
-			qc.scan_off = lo
-			rec_no = qc.rec_seen + 1
+			rec_no = qc.rec_no_base + qc.rec_seen + 1
+			qc.rec_seen += 1
+			qc.scan_off = min(max(bad.hi, lo), u64(len(qc.src)))
 		}
-		if qc.stderr_w.procedure != nil { _ = print_tape_error(qc.stderr_w, qc.display, bad.err, qc.src, qc.sp, qc.ignoring, lidx = &qc.lidx) }
-		if qc.qw != nil && qc.qw.active { _ = quarantine_write_bad(qc.qw, rec_no, qc.display, bad.err, bad.text, qc.sp, qc.alloc, qc.src, lidx = &qc.lidx) }
-		if qc.stream_errors { _ = stream_error_write_bad(qc.osink, rec_no, qc.display, bad.err, bad.text, qc.sp, qc.alloc, redact = qc.redact, seq = qc.seq, place_src = qc.src, lidx = &qc.lidx) }
+		eff_err := bad.err
+		eff_src := qc.src
+		eff_line_off := qc.line_offset
+		use_lidx: ^tape.Line_Index = &qc.lidx
+		if qc.hdr_bytes > 0 {
+			adj_err, in_row := rebase_tape_err(bad.err, qc.hdr_bytes)
+			if in_row {
+				eff_err = adj_err
+				eff_src = qc.src[qc.hdr_bytes:]
+			} else {
+				eff_src = qc.hdr_src
+				eff_line_off = qc.hdr_line_offset
+				use_lidx = nil
+			}
+		}
+		if qc.stderr_w.procedure != nil { _ = print_tape_error(qc.stderr_w, qc.display, eff_err, eff_src, qc.sp, qc.ignoring, line_offset = eff_line_off, col_offset = qc.col_offset, lidx = use_lidx) }
+		if qc.qw != nil && qc.qw.active { _ = quarantine_write_bad(qc.qw, rec_no, qc.display, eff_err, bad.text, qc.sp, qc.alloc, eff_src, line_offset = eff_line_off, col_offset = qc.col_offset, lidx = use_lidx) }
 		return qc.skip_active
 	}
 	if bad_ctx != nil {
-		bad_ctx^ = {qw = qw, osink = osink, display = disp, src = b, sp = sp, fr = eff_fr, ignoring = true, skip_active = skip_active, stream_errors = inband_stream_errors(o), seq = cfg.seq, redact = len(o.redact_paths) > 0, lidx = {allocator = alloc}, stderr_w = stderr_w, alloc = alloc}
+		dsv_fopts := engine.Frame_Options{
+			delim       = o.dsv_in.delimiter,
+			comment     = o.dsv_in.comment,
+			lazy_quotes = .Bare_Quote in o.dsv_tolerate,
+		}
+		bad_ctx^ = {
+			qw              = qw,
+			osink           = osink,
+			display         = disp,
+			src             = b,
+			sp              = sp,
+			fr              = eff_fr,
+			ignoring        = true,
+			skip_active     = skip_active,
+			is_dsv          = .Tabular_Header in dec.entry.caps,
+			dsv_has_header  = .Tabular_Header in dec.entry.caps && hdr_bytes == 0 && !o.dsv_in.no_header,
+			dsv_frame_opts  = dsv_fopts,
+			rec_no_base     = rec_no_base,
+			line_offset     = bad_line_offset.? or_else line_offset,
+			col_offset      = col_offset,
+			hdr_bytes       = hdr_bytes,
+			hdr_src         = hdr_src,
+			hdr_line_offset = hdr_line_offset,
+			scan_off        = hdr_bytes,
+			lidx            = {allocator = alloc},
+			stderr_w        = stderr_w,
+			alloc           = alloc,
+		}
 	}
 	defer if bad_ctx != nil { tape.destroy_line_index(&bad_ctx.lidx) }
 	can_release_input := releaser != nil && len(releaser.data) > 0 && !skip_active && !sh.need_record_index && !needs_provenance(o) && !can_fallback_concat
-	sopts := make_session_exec_opts(o, cfg, eff_plan, sh, eff_emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = direct_tab_ok || use_static_tab, release_input = mmap_releaser_cb if can_release_input else nil, release_input_ctx = releaser if can_release_input else nil, stats = stats_ptr)
+	sopts := make_session_exec_opts(o, cfg, eff_plan, sh, eff_emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = direct_tab_ok || use_static_tab, suppress_tab_header = suppress_tab_header, release_input = mmap_releaser_cb if can_release_input else nil, release_input_ctx = releaser if can_release_input else nil, stats = stats_ptr)
 	res = stury.session_execute_bytes(&sh.session, worker, eff_plan, &dec, b, sopts)
-	sh.direct_tab_active, sh.direct_tab.suppress_next_hdr = false, false
+	sh.direct_tab_active, sh.direct_tab.suppress_next_hdr, sh.direct_tab.suppress_hdr = false, false, false
 	sh.static_tab_active = false
-	final_dec := dec
 
 	if use_direct && !cfg.to_tabular && res.err == .Write_Error && res.emitted == 0 {
 		if releaser != nil && releaser.released > 0 { mmap_releaser_restore(releaser) }
 		if stats_ptr != nil && stats_ptr.fallback_reason == "" {
 			stats_ptr.fallback_reason = "projection_direct_write_fallback"
 		}
-		dec_fb, _ := decide_file_route(o, cfg, sh, eff_plan, sp, eff_fr, len(b), runner, 1, io.Writer{}, alloc, total_files = total_files, disable_direct_extra = true, par_tabular_ok = par_tab_ok)
-		sopts_fb := make_session_exec_opts(o, cfg, eff_plan, sh, emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = false, stats = stats_ptr)
+		dec_fb, _ := decide_file_route(o, cfg, sh, eff_plan, sp, eff_fr, len(b), runner, 1, io.Writer{}, alloc, total_files = total_files, disable_direct_extra = true, par_tabular_ok = par_tab_ok, suppress_explain = true)
+		sopts_fb := make_session_exec_opts(o, cfg, eff_plan, sh, emit, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = false, suppress_tab_header = suppress_tab_header, stats = stats_ptr)
 		res = stury.session_execute_bytes(&sh.session, worker, eff_plan, &dec_fb, b, sopts_fb)
-		final_dec = dec_fb
 	}
 
 	if res.err == .Read_Error && res.emitted == 0 && can_fallback_concat {
@@ -582,23 +708,21 @@ exec_query_on_bytes :: proc(
 				worker.sql_reset_on_taint = false
 			}
 			dec2 := decide_concat_fallback(o, cfg, sh, eff_plan, sp, runner, len(b), total_files, tab_headed, par_tab_ok)
-			if pin_active {
-				if pcode := plan_pin_apply(pin, &dec2, stderr_w, alloc, defer_write = defer_pin_write); pcode != EXIT_OK { return {}, pcode }
-				pin_applied = true
-			}
-			eff_emit2, _, use_static_tab2, emit_ok2 := prepare_direct_or_tab_emit(o, cfg, sh, worker, ex, osink, emit, dec2.kind, direct_tab_ok, is_par_sql_merge, tab_headed, total_files, stderr_w, alloc)
+			eff_emit2, _, use_static_tab2, emit_ok2 := prepare_direct_or_tab_emit(o, cfg, sh, worker, ex, osink, emit, dec2.kind, direct_tab_ok, is_par_sql_merge, tab_headed, suppress_tab_header, total_files, stderr_w, alloc)
 			if !emit_ok2 {
-				return {err = tab_writer_start_err(sh)}, EXIT_OK
+				return {err = tab_writer_start_err(sh)}
 			}
-			sopts2 := make_session_exec_opts(o, cfg, eff_plan, sh, eff_emit2, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = direct_tab_ok || use_static_tab2, stats = stats_ptr)
+			sopts2 := make_session_exec_opts(o, cfg, eff_plan, sh, eff_emit2, ro, runner, bad_cb, bad_ctx, skip_active, fidx, disp, allow_direct_tab = direct_tab_ok || use_static_tab2, suppress_tab_header = suppress_tab_header, stats = stats_ptr)
 			res = stury.session_execute_bytes(&sh.session, worker, eff_plan, &dec2, b, sopts2)
-			sh.direct_tab_active, sh.direct_tab.suppress_next_hdr = false, false
+			sh.direct_tab_active, sh.direct_tab.suppress_next_hdr, sh.direct_tab.suppress_hdr = false, false, false
 			sh.static_tab_active = false
-			final_dec = dec2
 		}
 	}
-	pcode := finish_analyze_and_pin(stats_ptr, analyze_t0, read_ms, plan_ms, len(b), pin, &final_dec, pin_active, pin_applied, defer_pin_write, stderr_w, alloc)
-	return res, pcode
+	if res.saw_str_num_cmp {
+		sync.atomic_store(&cfg.sql_saw_str_num_cmp, 1)
+	}
+	finish_batch_stats(stats_accum, stats_ptr, analyze_t0, read_ms, plan_ms, int(net_bytes), hdr_bytes, stderr_w, alloc)
+	return res
 }
 
 // Fast path for single-input jq `-s` structural folds (`length`, `first`, `last`, `.[i]`,
@@ -613,7 +737,6 @@ try_run_slurp_fold :: proc(
 	worker: ^Query_Worker,
 	osink: ^Out_Stream,
 	emit: engine.Emitter,
-	pin: ^Plan_Pin_State,
 	paths: []string,
 	stdin_override: Maybe([]u8),
 	runner: ^tape.Runner,
@@ -637,7 +760,7 @@ try_run_slurp_fold :: proc(
 	fpc := file_policy_ctx_init(&frag_o, p, alloc)
 	defer file_policy_ctx_destroy(&fpc)
 	file_o := fpc.opts
-	if file_o.skip_bad || file_o.stream || file_o.stream_errors || file_o.raw_input || needs_provenance(&file_o) {
+	if file_o.skip_bad || file_o.stream || file_o.raw_input || needs_provenance(&file_o) {
 		return EXIT_OK, false
 	}
 	disp := "<stdin>" if p == "-" else p
@@ -687,15 +810,6 @@ try_run_slurp_fold :: proc(
 		stash_stdin_fallback(p, stdin_override, v, &keep_v, stdin_fallback, has_stdin_fallback)
 		return EXIT_OK, false
 	}
-	pin_active := pin != nil && (pin.has_expected || pin.out_path != "")
-	defer_pin_write := file_o.explain_analyze && pin != nil && pin.out_path != ""
-	pin_checked := false
-	if pin != nil && pin.has_expected {
-		if pcode := plan_pin_apply(pin, &dec, stderr_w, alloc, defer_write = defer_pin_write); pcode != EXIT_OK {
-			return pcode, true
-		}
-		pin_checked = true
-	}
 
 	out_stream_note_input(osink, u64(len(b)))
 	ro := read_opts_of(&file_o, sp, cur_runner, xml_transcoded = v.transcoded)
@@ -725,9 +839,7 @@ try_run_slurp_fold :: proc(
 		explain_decision(stderr_w, plan, &dec, alloc)
 	}
 	flush_deferred_errs(sh, osink, stderr_w)
-	if pcode := finish_analyze_and_pin(stats_ptr, analyze_t0, read_ms, plan_ms, len(b), pin, &dec, pin_active, pin_checked, defer_pin_write, stderr_w, alloc); pcode != EXIT_OK {
-		return pcode, true
-	}
+	finish_analyze(stats_ptr, analyze_t0, read_ms, plan_ms, len(b), stderr_w, alloc)
 	if res.err == .Halted {
 		return emit_halt_outcome(sh, worker, osink, stderr_w), true
 	}

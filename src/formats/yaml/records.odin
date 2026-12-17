@@ -49,12 +49,12 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 }
 
 @(require_results)
-records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> int {
+records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
 	hook.probe_stack(READ_STACK)
 	lax := tape.read_lax(r.opts)
 	switch r.spec {
-	case .Yaml_1_2:   return records_find_as(r, path, out, answers, .Yaml_1_2, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Yaml_1_2, false, read, allocator)
-	case .Yaml_Merge: return records_find_as(r, path, out, answers, .Yaml_Merge, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Yaml_Merge, false, read, allocator)
+	case .Yaml_1_2:   return records_next_as(r, out, .Yaml_1_2, true, allocator) if lax else records_next_as(r, out, .Yaml_1_2, false, allocator)
+	case .Yaml_Merge: return records_next_as(r, out, .Yaml_Merge, true, allocator) if lax else records_next_as(r, out, .Yaml_Merge, false, allocator)
 	}
 	return 0
 }
@@ -82,14 +82,14 @@ records_validate_one :: #force_no_inline proc(r: ^Records, out: []tape.Record, $
 }
 
 @(private)
-records_find_one :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
+records_next_one :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	frame :: #force_inline proc(br: ^tape.Records, alloc: runtime.Allocator) -> (u64, u64, bool) {
 		return yaml_record_frame(container_of(br, Records, "records"), S, alloc)
 	}
-	walk :: #force_inline proc(br: ^tape.Records, lo, cut: u64, _: bool, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
-		return yaml_record_walk(container_of(br, Records, "records"), S, LAX, lo, cut, h, regs, a, ctx, build.finder_key_skip_hook)
+	walk :: #force_inline proc(br: ^tape.Records, lo, cut: u64, _: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+		return yaml_record_walk(container_of(br, Records, "records"), S, LAX, lo, cut, h, regs, a, ctx, hook.no_hook)
 	}
-	return build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, respell_of(r.opts), nil, frame, walk)
+	return build.records_next(r, out, &FORMATS[S], &RULES, caller, frame, walk)
 }
 
 @(private)

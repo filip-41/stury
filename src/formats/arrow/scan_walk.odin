@@ -18,7 +18,6 @@ Scan_Walk_Ctx :: struct {
 	info:             ^File_Info,
 	keep_cols:        []bool,
 	col_offs:         []Col_Offsets,
-	stats:            ^Scan_Stats,
 	schema_tolerated: bool,
 }
 
@@ -30,7 +29,6 @@ scan_via_read_scan :: proc(
 	info: ^File_Info,
 	keep_cols: []bool,
 	col_offs: []Col_Offsets,
-	stats: ^Scan_Stats,
 	schema_tolerated: bool,
 	read: tape.Read_Options,
 	opts: Options,
@@ -53,7 +51,7 @@ scan_via_read_scan :: proc(
 		tolerated := sctx.schema_tolerated
 
 		steps := u64(0)
-		backing, owns_src, bdata, name_spans, berr := prepare_batches(src, info, col_offs, keep_cols, 0, len(info.batches), opts.budget, a, sctx.stats, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups, steps = &steps)
+		backing, owns_src, bdata, name_spans, berr := prepare_batches(src, info, col_offs, keep_cols, 0, len(info.batches), opts.budget, a, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups, steps = &steps)
 		if berr != nil {
 			return 0, berr, false
 		}
@@ -122,7 +120,6 @@ scan_via_read_scan :: proc(
 		info             = info,
 		keep_cols        = keep_cols,
 		col_offs         = col_offs,
-		stats            = stats,
 		schema_tolerated = schema_tolerated,
 	}
 	prev_user := context.user_ptr

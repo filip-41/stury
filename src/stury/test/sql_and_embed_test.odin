@@ -258,7 +258,7 @@ stury_parallel_columnar_sql_parquet_and_arrow :: proc(t: ^testing.T) {
 	strings.write_byte(&sb, ']')
 	jdoc, jerr := json.build(transmute([]u8)strings.to_string(sb))
 	testing.expect_value(t, jerr, nil)
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 
 	pq_bytes, _, pwerr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 30})
 	testing.expect_value(t, pwerr, nil)

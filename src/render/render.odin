@@ -3,10 +3,17 @@ package render
 import "base:intrinsics"
 import "base:runtime"
 import "core:io"
+import "stury:lib/base/kernel"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
 // Plain-text aligned table and GitHub-Flavored Markdown pipe-table renderers over `tape.Document`.
+
+Mode :: enum u8 {
+	Table,
+	Markdown,
+}
 
 Options :: struct {
 	node:      tape.Node_Index,
@@ -17,46 +24,32 @@ Options :: struct {
 	color:     bool, // ANSI styling on plain-text tables only; ignored by Markdown
 }
 
-// Writes `doc` as an aligned plain-text table into a buffer owned by the caller.
+// Writes `doc` as an aligned plain-text table or GitHub-Flavored Markdown pipe table into a buffer owned by the caller.
 @(require_results)
-write_table :: proc(doc: ^tape.Document, opts := Options{}, allocator := context.allocator) -> (text: []u8, err: write.Error) {
-	return render_doc({}, doc, .Table, opts, allocator)
+write :: proc(doc: ^tape.Document, mode := Mode.Table, opts := Options{}, allocator := context.allocator) -> (text: []u8, err: write.Error) {
+	return render_doc({}, doc, mode, opts, allocator)
 }
 
-// Streams `doc` as an aligned plain-text table into `sink`.
+// Streams `doc` as an aligned plain-text table or GitHub-Flavored Markdown pipe table into `sink`.
 @(require_results)
-write_table_to :: proc(sink: io.Writer, doc: ^tape.Document, opts := Options{}, allocator := context.allocator) -> write.Error {
-	return render_doc_to(sink, doc, .Table, opts, allocator)
+write_to :: proc(sink: io.Writer, doc: ^tape.Document, mode := Mode.Table, opts := Options{}, allocator := context.allocator) -> write.Error {
+	if sink.procedure == nil {
+		return tape.Bad_Option{"sink"}
+	}
+	_, err := render_doc(sink, doc, mode, opts, allocator)
+	return err
 }
 
-// Writes a batch of record documents as one unified aligned plain-text table into a buffer owned by the caller.
+// Writes a batch of record documents as one unified aligned plain-text or Markdown table into a buffer owned by the caller.
 @(require_results)
-write_table_docs :: proc(docs: []tape.Document, opts := Options{}, allocator := context.allocator) -> (text: []u8, err: write.Error) {
-	return render_docs(docs, .Table, opts, allocator)
-}
-
-// Writes `doc` as a GitHub-Flavored Markdown pipe table into a buffer owned by the caller.
-@(require_results)
-write_markdown :: proc(doc: ^tape.Document, opts := Options{}, allocator := context.allocator) -> (text: []u8, err: write.Error) {
-	return render_doc({}, doc, .Markdown, opts, allocator)
-}
-
-// Streams `doc` as a GitHub-Flavored Markdown pipe table into `sink`.
-@(require_results)
-write_markdown_to :: proc(sink: io.Writer, doc: ^tape.Document, opts := Options{}, allocator := context.allocator) -> write.Error {
-	return render_doc_to(sink, doc, .Markdown, opts, allocator)
-}
-
-// Writes a batch of record documents as one unified GitHub-Flavored Markdown pipe table into a buffer owned by the caller.
-@(require_results)
-write_markdown_docs :: proc(docs: []tape.Document, opts := Options{}, allocator := context.allocator) -> (text: []u8, err: write.Error) {
-	return render_docs(docs, .Markdown, opts, allocator)
-}
-
-@(private)
-Mode :: enum u8 {
-	Table,
-	Markdown,
+write_docs :: proc(docs: []tape.Document, mode := Mode.Table, opts := Options{}, allocator := context.allocator) -> (text: []u8, err: write.Error) {
+	if allocator.procedure == nil {
+		return nil, .Out_Of_Memory
+	}
+	grid: Render_Grid
+	defer grid_destroy(&grid)
+	grid_build_docs(&grid, docs, mode, opts, allocator) or_return
+	return render_grid_emit(&grid, mode, opts, {}, allocator)
 }
 
 @(private)
@@ -119,26 +112,6 @@ render_doc :: proc(sink: io.Writer, doc: ^tape.Document, mode: Mode, opts: Optio
 	defer grid_destroy(&grid)
 	grid_build_doc(&grid, doc, mode, opts, allocator) or_return
 	return render_grid_emit(&grid, mode, opts, sink, allocator)
-}
-
-@(private = "file", require_results)
-render_doc_to :: proc(sink: io.Writer, doc: ^tape.Document, mode: Mode, opts: Options, allocator: runtime.Allocator) -> write.Error {
-	if sink.procedure == nil {
-		return tape.Bad_Option{"sink"}
-	}
-	_, err := render_doc(sink, doc, mode, opts, allocator)
-	return err
-}
-
-@(private = "file", require_results)
-render_docs :: proc(docs: []tape.Document, mode: Mode, opts: Options, allocator: runtime.Allocator) -> (text: []u8, err: write.Error) {
-	if allocator.procedure == nil {
-		return nil, .Out_Of_Memory
-	}
-	grid: Render_Grid
-	defer grid_destroy(&grid)
-	grid_build_docs(&grid, docs, mode, opts, allocator) or_return
-	return render_grid_emit(&grid, mode, opts, {}, allocator)
 }
 
 @(private = "file", require_results)
@@ -488,7 +461,7 @@ emit_cell_padded :: #force_inline proc(
 			p = fill_bytes_slop(p, FILL_SPACES, need_pad)
 		}
 		if cell.n > 0 {
-			copy_small(p, raw_data(buf)[cell.lo:], cell.n)
+			kernel.copy_short(p, raw_data(buf)[cell.lo:], cell.n)
 			p = p[cell.n:]
 		}
 		if !align_right && need_pad > 0 {
@@ -686,107 +659,15 @@ put_repeat_fill :: proc(out: ^write.Out, fill: u64, n: int) #no_bounds_check {
 	}
 }
 
-// Bytewise `a < b` eight bytes at a time.
-@(private = "file", require_results)
-str_less :: #force_inline proc "contextless" (a, b: string) -> bool #no_bounds_check {
-	n := min(len(a), len(b))
-	i := 0
-	for ; i + 8 <= n; i += 8 {
-		x := intrinsics.unaligned_load((^u64be)(raw_data(a)[i:]))
-		y := intrinsics.unaligned_load((^u64be)(raw_data(b)[i:]))
-		if x != y {
-			return x < y
-		}
-	}
-	for ; i < n; i += 1 {
-		if a[i] != b[i] {
-			return a[i] < b[i]
-		}
-	}
-	return len(a) < len(b)
-}
-
-// Stable sort over `Key_Span` or structs carrying `.span: Key_Span`: O(N) early-exit when already sorted,
-// binary insertion sort for `<= 32` items, iterative bottom-up merge sort for larger slices.
+// Stably sorts `Key_Span` or structs carrying `.span: Key_Span` by their byte slice inside `buf`.
 // Invariant: every `Key_Span` in `items` lies within `buf`.
-@(private, require_results)
-sort_spans :: proc(items: []$T, buf: []u8, allocator: runtime.Allocator) -> runtime.Allocator_Error #no_bounds_check {
-	span_str :: #force_inline proc "contextless" (buf: []u8, item: T) -> string #no_bounds_check {
-		when T == Key_Span { s := item } else { s := item.span }
-		return string(buf[s.lo:][:s.n])
+@(private)
+sort_spans :: proc(items: []$T, buf: []u8) #no_bounds_check {
+	less :: proc(a, b: T, user: rawptr) -> bool #no_bounds_check {
+		bp := (^[]u8)(user)^
+		when T == Key_Span { sa, sb := a, b } else { sa, sb := a.span, b.span }
+		return string(bp[sa.lo:][:sa.n]) < string(bp[sb.lo:][:sb.n])
 	}
-	insertion_sort :: proc "contextless" (slice: []T, buf: []u8) #no_bounds_check {
-		for i in 1 ..< len(slice) {
-			cur := slice[i]
-			cur_s := span_str(buf, cur)
-			if !str_less(cur_s, span_str(buf, slice[i - 1])) {
-				continue
-			}
-			lo, hi := 0, i - 1
-			for lo < hi {
-				mid := lo + (hi - lo) >> 1
-				if str_less(cur_s, span_str(buf, slice[mid])) { hi = mid } else { lo = mid + 1 }
-			}
-			for j := i; j > lo; j -= 1 {
-				slice[j] = slice[j - 1]
-			}
-			slice[lo] = cur
-		}
-	}
-
-	RUN :: 32
-	n := len(items)
-	if n <= RUN {
-		insertion_sort(items, buf)
-		return nil
-	}
-	sorted := true
-	prev := span_str(buf, items[0])
-	for i in 1 ..< n {
-		cur := span_str(buf, items[i])
-		if str_less(cur, prev) {
-			sorted = false
-			break
-		}
-		prev = cur
-	}
-	if sorted {
-		return nil
-	}
-	if n > max(int) / size_of(T) {
-		return .Out_Of_Memory
-	}
-	raw := tape.alloc_exact(n * size_of(T), align_of(T), allocator) or_return
-	defer runtime.mem_free_with_size(raw_data(raw), n * size_of(T), allocator)
-
-	for lo := 0; lo < n; lo += RUN {
-		insertion_sort(items[lo:min(lo + RUN, n)], buf)
-	}
-	src, dst := items, ([^]T)(raw_data(raw))[:n]
-	for width := RUN; width < n; width *= 2 {
-		for lo := 0; lo < n; lo += 2 * width {
-			mid, hi := min(lo + width, n), min(lo + 2 * width, n)
-			if mid >= hi || !str_less(span_str(buf, src[mid]), span_str(buf, src[mid - 1])) {
-				copy(dst[lo:hi], src[lo:hi])
-				continue
-			}
-			i, j, k := lo, mid, lo
-			for i < mid && j < hi {
-				if str_less(span_str(buf, src[j]), span_str(buf, src[i])) {
-					dst[k] = src[j]
-					j += 1
-				} else {
-					dst[k] = src[i]
-					i += 1
-				}
-				k += 1
-			}
-			copy(dst[k:], src[i:mid] if i < mid else src[j:hi])
-		}
-		src, dst = dst, src
-	}
-	if raw_data(src) != raw_data(items) {
-		copy(items, src)
-	}
-	return nil
+	b := buf
+	base_sort.stable_by_with_data(items, less, &b)
 }

@@ -135,19 +135,15 @@ baseline_all_report_formats_and_duplicates :: proc(t: ^testing.T) {
 	testing.expect_value(t, ru.code, 0)
 	testing.expect_value(t, ru.stderr, "stury: baseline updated (1 entry)\n")
 
-	// All-baselined check across all 8 report formats exits 0 cleanly.
+	// All-baselined check across all 6 report formats exits 0 cleanly.
 	{
-		for rep in ([8]string{"lines", "basic", "problem", "json", "sarif", "github", "gitlab", "junit"}) {
+		for rep in ([6]string{"lines", "json", "sarif", "github", "gitlab", "junit"}) {
 			r := invoke({"check", "--schema", sch, "--baseline", bl, "--report", rep, f}); defer run_out_destroy(&r)
 			testing.expectf(t, r.code == 0, "all-baselined --report %s got %d (stderr=%q)", rep, r.code, r.stderr)
 			switch rep {
 			case "lines":
 				testing.expect_value(t, r.stdout, "")
 				testing.expect_value(t, r.stderr, "stury: 1 baselined, 0 new\n")
-			case "basic":
-				testing.expect(t, strings.contains(r.stdout, `"valid":true`), r.stdout)
-			case "problem":
-				testing.expect_value(t, r.stdout, "")
 			case "json":
 				testing.expect(t, strings.contains(r.stdout, `"baselined": 1`), r.stdout)
 				testing.expect(t, strings.contains(r.stdout, `"new": 0`), r.stdout)
@@ -165,10 +161,10 @@ baseline_all_report_formats_and_duplicates :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Add a 2nd error (`/b` wrong type) -> 1 baselined + 1 new across all 8 report formats (exit 1).
+	// Add a 2nd error (`/b` wrong type) -> 1 baselined + 1 new across all 6 report formats (exit 1).
 	testing.expect(t, os.write_entire_file(f, transmute([]u8)string(`{"a":"wrong","b":42}`)) == nil, "add 2nd error")
 	{
-		for rep in ([8]string{"lines", "basic", "problem", "json", "sarif", "github", "gitlab", "junit"}) {
+		for rep in ([6]string{"lines", "json", "sarif", "github", "gitlab", "junit"}) {
 			r := invoke({"check", "--schema", sch, "--baseline", bl, "--report", rep, f}); defer run_out_destroy(&r)
 			testing.expectf(t, r.code == 1, "partial-baselined --report %s got %d", rep, r.code)
 			if rep == "lines" {
@@ -224,7 +220,7 @@ baseline_filter_and_error_handling :: proc(t: ^testing.T) {
 		testing.expect_value(t, ru.code, 0)
 		testing.expect_value(t, ru.stderr, "stury: baseline updated (2 entries)\n")
 
-		rc := invoke({"schema", "check", "--filter", ".nmae, .aeg", "--schema", sch, "--baseline", fbl}); defer run_out_destroy(&rc)
+		rc := invoke({"check", "--filter", ".nmae, .aeg", "--schema", sch, "--baseline", fbl}); defer run_out_destroy(&rc)
 		testing.expect_value(t, rc.code, 0)
 		testing.expect_value(t, rc.stderr, "stury: 2 baselined, 0 new\n")
 
@@ -307,41 +303,7 @@ baseline_max_errors_parity_redact_cbor_and_gzip :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(rcf.stderr, "stury: 2 baselined, 1 new\n"), rcf.stderr)
 	}
 
-	// 2. `--baseline` with empty baseline matches non-baselined `--report basic` and `--report problem` byte-for-byte.
-	{
-		empty_bl := write_tmp_file(t, dir, "empty_bl.json", transmute([]u8)string(`{"version":1,"entries":[]}`)); defer delete(empty_bl)
-		par_body := transmute([]u8)string(`{"a":0,"b":"bad","secret":"short"}`)
-		f := write_tmp_file(t, dir, "par.json", par_body); defer delete(f)
-
-		// Byte-for-byte parity on stdin for both `basic` and `problem`, and on file for `basic`.
-		for rep in ([2]string{"basic", "problem"}) {
-			r_plain := invoke({"check", "--schema", sch, "--report", rep, "--max-errors", "2"}, par_body); defer run_out_destroy(&r_plain)
-			r_base := invoke({"check", "--schema", sch, "--report", rep, "--max-errors", "2", "--baseline", empty_bl}, par_body); defer run_out_destroy(&r_base)
-			testing.expect_value(t, r_base.code, r_plain.code)
-			testing.expect_value(t, r_base.stdout, r_plain.stdout)
-			testing.expect_value(t, r_base.stderr, r_plain.stderr)
-		}
-		{
-			r_plain := invoke({"check", "--schema", sch, "--report", "basic", "--max-errors", "2", f}); defer run_out_destroy(&r_plain)
-			r_base := invoke({"check", "--schema", sch, "--report", "basic", "--max-errors", "2", "--baseline", empty_bl, f}); defer run_out_destroy(&r_base)
-			testing.expect_value(t, r_base.code, r_plain.code)
-			testing.expect_value(t, r_base.stdout, r_plain.stdout)
-			testing.expect_value(t, r_base.stderr, r_plain.stderr)
-		}
-		{
-			r_base := invoke({"check", "--schema", sch, "--report", "problem", "--max-errors", "2", "--baseline", empty_bl, f}); defer run_out_destroy(&r_base)
-			testing.expect_value(t, r_base.code, 1)
-			testing.expect(t, strings.contains(r_base.stdout, `"file":"par.json"`), r_base.stdout)
-			testing.expect(t, strings.contains(r_base.stdout, `"truncated":true`), r_base.stdout)
-		}
-
-		// `--baseline --report basic` without `--schema` emits nothing on stdout (matching plain `--report basic`).
-		r_nosch := invoke({"check", "--report", "basic", "--baseline", empty_bl, f}); defer run_out_destroy(&r_nosch)
-		testing.expect_value(t, r_nosch.code, 0)
-		testing.expect_value(t, r_nosch.stdout, "")
-	}
-
-	// 3. `--redact /secret` preserves fingerprint stability (unredacted baseline suppresses redacted check!).
+	// 2. `--redact /secret` preserves fingerprint stability (unredacted baseline suppresses redacted check!).
 	{
 		f := write_tmp_file(t, dir, "red.json", transmute([]u8)string(`{"a":1,"b":1,"secret":"s3cr3t!"}`)); defer delete(f)
 		bl := join_path(t, dir, "red_bl.json"); defer delete(bl)
@@ -402,7 +364,7 @@ baseline_root_relative_counts_and_multiwave_ndjson :: proc(t: ^testing.T) {
 	}`)); defer delete(sch)
 
 	// 1. Root-relative path normalization: baseline created at `dir/bl.json` suppresses findings
-	//    even when referenced via `dir/subdir/../a.json` across both `--report json` and `--report basic`.
+	//    even when referenced via `dir/subdir/../a.json` across both `--report lines` and `--report json`.
 	{
 		subdir := join_path(t, dir, "subdir"); defer delete(subdir)
 		testing.expect(t, os.make_directory(subdir) == nil, "mkdir subdir")
@@ -417,7 +379,7 @@ baseline_root_relative_counts_and_multiwave_ndjson :: proc(t: ^testing.T) {
 
 		// Access via `subdir/../a.json` (simulating invocation from a nested directory).
 		via_sub := strings.concatenate({subdir, "/../a.json"}); defer delete(via_sub)
-		for rep in ([3]string{"lines", "json", "basic"}) {
+		for rep in ([2]string{"lines", "json"}) {
 			rc := invoke({"check", "--schema", sch, "--baseline", bl, "--report", rep, via_sub}); defer run_out_destroy(&rc)
 			testing.expectf(t, rc.code == 0, "root-relative --report %s got %d (stderr=%q)", rep, rc.code, rc.stderr)
 		}
@@ -483,19 +445,7 @@ baseline_root_relative_counts_and_multiwave_ndjson :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 3. `--baseline --max-errors 1 --report problem` on multi-record NDJSON MUST NOT mark record 1
-	//    with `"truncated":true` when record 1 itself was not truncated.
-	{
-		empty_bl := write_tmp_file(t, dir, "empty_prob.json", transmute([]u8)string(`{"version":1,"entries":[]}`)); defer delete(empty_bl)
-		nd3 := write_tmp_file(t, dir, "three.ndjson", transmute([]u8)string("{\"id\":\"a\"}\n{\"id\":\"b\"}\n{\"id\":\"c\"}\n")); defer delete(nd3)
-		rp := invoke({"check", "--schema", sch, "--baseline", empty_bl, "--max-errors", "1", "--report", "problem", nd3}); defer run_out_destroy(&rp)
-		testing.expect_value(t, rp.code, 1)
-		testing.expect(t, strings.contains(rp.stdout, `"detail":"1 validation error"`), rp.stdout)
-		testing.expect(t, !strings.contains(rp.stdout, `"truncated":true`), rp.stdout)
-	}
-
-	// 4. Multi-wave >8 MiB NDJSON `--baseline --report problem` keeps wave-1 and wave-2 records distinct
-	//    (no `rec_id` collision across waves).
+	// 3. Multi-wave >8 MiB NDJSON `--baseline --report json` reports both wave-1 and wave-2 findings.
 	{
 		empty_bl := write_tmp_file(t, dir, "empty_mw.json", transmute([]u8)string(`{"version":1,"entries":[]}`)); defer delete(empty_bl)
 		pad := strings.repeat("a", 90 * 1024); defer delete(pad)
@@ -511,9 +461,8 @@ baseline_root_relative_counts_and_multiwave_ndjson :: proc(t: ^testing.T) {
 		strings.write_string(&sb, "{\"id\":\"wave2\"}\n")
 		mw_f := write_tmp_file(t, dir, "multiwave.ndjson", transmute([]u8)strings.to_string(sb)); defer delete(mw_f)
 
-		rm := invoke({"check", "--schema", sch, "--threads", "2", "--baseline", empty_bl, "--report", "problem", mw_f}); defer run_out_destroy(&rm)
+		rm := invoke({"check", "--schema", sch, "--threads", "2", "--baseline", empty_bl, "--report", "json", mw_f}); defer run_out_destroy(&rm)
 		testing.expect_value(t, rm.code, 1)
-		lines := strings.split_lines(strings.trim_right(rm.stdout, "\n")); defer delete(lines)
-		testing.expect_value(t, len(lines), 2)
+		testing.expect(t, strings.contains(rm.stdout, `"new": 2`), rm.stdout)
 	}
 }

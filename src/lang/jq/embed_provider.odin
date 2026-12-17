@@ -225,7 +225,7 @@ jq_embed_output_prefix :: proc(handle: rawptr, allocator: runtime.Allocator) -> 
 }
 
 @(private = "file")
-jq_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Embed_Emit_Proc, emit_data: rawptr) -> query.Run_End {
+jq_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_data: rawptr) -> query.Run_End {
 	prog := (^Program)(req.handle)
 	if prog == nil || req.h == nil {
 		return .Failed
@@ -261,15 +261,7 @@ jq_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Embed_Emit_Proc, 
 	hooks_val: Hooks
 	hooks_ptr: ^Hooks
 	if req.host != nil {
-		hooks_val = {
-			data       = req.host.data,
-			debug      = req.host.debug,
-			stderr     = req.host.stderr,
-			now        = req.host.now,
-			random     = req.host.random,
-			parse_json = req.host.parse_json,
-			embed_host = req.host,
-		}
+		hooks_val = {host = req.host^}
 		hooks_ptr = &hooks_val
 	}
 

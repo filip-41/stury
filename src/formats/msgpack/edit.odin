@@ -1,6 +1,7 @@
 package msgpack
 
 import "base:runtime"
+import "core:math"
 import "core:strconv"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
@@ -534,4 +535,32 @@ apply_tag_on_base_leaf :: proc(
 		return append_msgpack_ext(dst, ext_type, transmute([]u8)tk.text, base_idx)
 	}
 	return nil
+}
+
+// Parses a number text into a `spell.Number`, allowing `"NaN"`, `"Inf"`, `"+Inf"`, `"-Inf"`
+// alongside finite JSON numbers within 64-bit integer or IEEE binary64 range.
+@(private = "file")
+parse_token_number :: proc "contextless" (text: string) -> (spell.Number, bool) {
+	switch text {
+	case "NaN":
+		return {transmute(u64)math.nan_f64(), .Float}, true
+	case "Inf", "+Inf":
+		return {transmute(u64)math.inf_f64(1), .Float}, true
+	case "-Inf":
+		return {transmute(u64)math.inf_f64(-1), .Float}, true
+	}
+	if !tape.is_json_number(transmute([]u8)text) {
+		return {}, false
+	}
+	num, ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
+	if !ok || num.kind == .Wide {
+		return {}, false
+	}
+	if num.kind == .Float {
+		f := transmute(f64)num.bits
+		if math.is_nan(f) || math.is_inf(f) {
+			return {}, false
+		}
+	}
+	return num, true
 }

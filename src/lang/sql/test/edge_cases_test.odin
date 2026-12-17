@@ -208,7 +208,7 @@ sql_nan_math_dates_groupby_and_detach :: proc(t: ^testing.T) {
 
 		col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_collected(&col)
-		testing.expect_value(t, sql.eval(p_cmp, &h, yroot, collect_cb, &col), query.Run_End.Done)
+		testing.expect_value(t, eval_sql(p_cmp, &h, yroot, collect_cb, &col), query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 3)
 		if len(col.rows) == 3 {
 			testing.expect_value(t, col.rows[0], `{"k":1,"eq_self":false,"ne_one":true,"lt_ten":null}`)
@@ -229,7 +229,7 @@ sql_nan_math_dates_groupby_and_detach :: proc(t: ^testing.T) {
 			defer query.release(&h, yr)
 			c := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 			defer destroy_collected(&c)
-			testing.expect_value(t, sql.eval(p_grp, &h, yr, collect_cb, &c), query.Run_End.Done)
+			testing.expect_value(t, eval_sql(p_grp, &h, yr, collect_cb, &c), query.Run_End.Done)
 			testing.expect_value(t, len(c.rows), 1)
 			if len(c.rows) == 1 {
 				testing.expect_value(t, c.rows[0], `{"dist_n":2,"mx":5}`)
@@ -401,7 +401,7 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 			doc, _ := json.build(transmute([]u8)arr32, .Json)
 			root, _ := query.document_value(&h, doc, true); defer query.release(&h, root)
 			col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}; defer destroy_collected(&col)
-			end := sql.eval(p, &h, root, collect_cb, &col, nil, {budget = {steps = budget_steps}})
+			end := eval_sql(p, &h, root, collect_cb, &col, nil, {budget = {steps = budget_steps}})
 			testing.expect(t, end == .Exceeded || end == .Done)
 		}
 	}
@@ -439,7 +439,7 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 		`SELECT * FROM _ o, UNNEST(o.tags) AS t JOIN (SELECT t FROM _ x) AS s ON TRUE`,
 	}, .Semantic, {aux_names = {"users", "orders"}})
 
-	// 7. Streaming LIMIT returns `.Done` from `sql.eval`, while caller stop returns `.Stopped`.
+	// 7. Streaming LIMIT returns `.Done`, while caller stop returns `.Stopped`.
 	{
 		p_lim, cerr := sql.compile(`SELECT id FROM _ LIMIT 2`)
 		defer query.destroy_compile_error(&cerr); defer sql.destroy_program(p_lim)
@@ -451,7 +451,7 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 		root, _ := query.document_value(&h, doc, true); defer query.release(&h, root)
 
 		col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}; defer destroy_collected(&col)
-		testing.expect_value(t, sql.eval(p_lim, &h, root, collect_cb, &col), query.Run_End.Done)
+		testing.expect_value(t, eval_sql(p_lim, &h, root, collect_cb, &col), query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 2)
 
 		Stop_Ctx :: struct { h: ^query.Heap, seen: int }
@@ -462,7 +462,7 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 			c.seen += 1
 			return false
 		}
-		testing.expect_value(t, sql.eval(p_lim, &h, root, stop_cb, &sctx), query.Run_End.Stopped)
+		testing.expect_value(t, eval_sql(p_lim, &h, root, stop_cb, &sctx), query.Run_End.Stopped)
 		testing.expect_value(t, sctx.seen, 1)
 	}
 
@@ -558,7 +558,7 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 		vx, _ := query.document_value(&h, dx, true); defer query.release(&h, vx)
 		evars := [2]query.Embed_Var{{name = "x", value = vx, is_aux = true}, {name = "x", value = query.int_value(99), is_aux = false}}
 		col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}; defer destroy_collected(&col)
-		testing.expect_value(t, sql.eval(p_ns, &h, query.NULL, collect_cb, &col, nil, {params = evars[:]}), query.Run_End.Done)
+		testing.expect_value(t, eval_sql(p_ns, &h, query.NULL, collect_cb, &col, nil, {params = evars[:]}), query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 2)
 		if len(col.rows) == 2 {
 			testing.expect_value(t, col.rows[0], `{"name":"ada","param_x":99}`)
@@ -608,7 +608,7 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 		td, _ := json.build(transmute([]u8)string(`[{"id":1},{"id":2}]`), .Json, {}, talloc)
 		tv, _ := query.document_value(&th, td, true)
 		tcol := Collected{h = &th, rows = make([dynamic]string, talloc), alloc = talloc}
-		testing.expect_value(t, sql.eval(p_cte, &th, tv, collect_cb, &tcol), query.Run_End.Failed)
+		testing.expect_value(t, eval_sql(p_cte, &th, tv, collect_cb, &tcol), query.Run_End.Failed)
 		destroy_collected(&tcol)
 		query.release(&th, tv)
 		testing.expect_value(t, query.heap_live(&th), u64(0))

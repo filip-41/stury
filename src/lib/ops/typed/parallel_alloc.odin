@@ -1,8 +1,6 @@
 package typed
 
-import "base:intrinsics"
 import "base:runtime"
-import "core:sync"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -16,9 +14,6 @@ BLOCK_INIT :: 64 << 10
 @(private = "file")
 BLOCK_MAX :: 4 << 20
 
-@(private = "file")
-SINGLE_THREADED_WASM :: (ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32) && !intrinsics.has_target_feature("atomics")
-
 // How parallel workers allocate persistent result data from `caller`:
 // - `.Serial`: unknown, tracking, stack, scratch, freestanding/wasm heap, or heap under `Budget.memory != 0`. Falls
 //   back to serial without data races.
@@ -27,6 +22,7 @@ SINGLE_THREADED_WASM :: (ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32) && !in
 //   set `opts.budget.memory` or omit `opts.runner`.
 // - `.Direct`: thread-safe runtime heap (`hook.is_thread_safe_heap`) with `Budget.memory == 0`. Workers call `caller`
 //   directly (exact 1 allocation per string/list as serial).
+@(private)
 Alloc_Class :: enum u8 {
 	Serial,
 	Blocks,
@@ -55,38 +51,46 @@ parallel_alloc_class :: proc(caller: runtime.Allocator, opts: tape.Options) -> A
 	return .Serial
 }
 
-// Shared pool backing per-worker bump blocks in `.Blocks` mode, and shared lock for `opts.scratch` / `Budget.memory`.
+// Shared pool backing per-worker bump blocks in `.Blocks` mode and synchronized scratch under `Budget.memory`.
 @(private)
 Block_Pool :: struct {
-	lock:    sync.Mutex,
-	backing: runtime.Allocator,
-	limit:   u64,
-	held:    u64,
-	refused: bool,
+	alloc_lock:   hook.Locked_Allocator,
+	scratch_lock: hook.Locked_Allocator,
+	budget:       hook.Memory_Budget,
+	scratch_bud:  hook.Memory_Budget,
+	backing:      runtime.Allocator,
+	scratch:      runtime.Allocator,
 }
 
 @(private)
-pool_alloc_locked :: proc(pool: ^Block_Pool, size, align: int) -> ([]u8, runtime.Allocator_Error) {
-	if size <= 0 || pool.backing.procedure == nil {
-		return nil, .Out_Of_Memory if size > 0 else nil
+block_pool_init :: proc "contextless" (p: ^Block_Pool, caller: runtime.Allocator, opts: tape.Options, initial_held := u64(0)) {
+	hook.locked_allocator_init(&p.alloc_lock, caller)
+	locked_caller := hook.locked_allocator(&p.alloc_lock)
+	scratch_backing := hook.scratch_backing(opts, caller)
+	locked_scratch: runtime.Allocator
+	if hook.same_backing(nil, scratch_backing, caller) {
+		locked_scratch = locked_caller
+	} else {
+		hook.locked_allocator_init(&p.scratch_lock, scratch_backing)
+		locked_scratch = hook.locked_allocator(&p.scratch_lock)
 	}
-	when !SINGLE_THREADED_WASM {
-		sync.mutex_guard(&pool.lock)
+	if opts.budget.memory != 0 {
+		p.budget = {backing = locked_caller, limit = opts.budget.memory, held = initial_held, peer = &p.scratch_bud}
+		p.scratch_bud = {backing = locked_scratch, limit = opts.budget.memory, peer = &p.budget}
+		p.backing = hook.memory_budget(&p.budget)
+		p.scratch = hook.memory_budget(&p.scratch_bud)
+	} else {
+		p.backing = locked_caller
+		p.scratch = locked_scratch
 	}
-	size_u := u64(size)
-	if pool.limit != 0 && size_u > pool.limit - min(pool.held, pool.limit) {
-		pool.refused = true
-		return nil, .Out_Of_Memory
-	}
-	data, err := runtime.mem_alloc_non_zeroed(size, align, pool.backing)
-	if err != nil {
-		return nil, err
-	}
-	pool.held += size_u
-	return data, nil
 }
 
-// Per-worker bump-block allocator for `.Blocks` mode. Frees are no-ops; refills double from `next` under `pool.lock`.
+@(private, require_results)
+block_pool_refused :: #force_inline proc "contextless" (p: ^Block_Pool) -> bool {
+	return p.budget.refused || p.scratch_bud.refused
+}
+
+// Per-worker bump-block allocator for `.Blocks` mode. Frees are no-ops; refills double from `next` through `pool.backing`.
 @(private)
 Worker_Block :: struct {
 	using bump: tape.Bump_Block,
@@ -101,8 +105,11 @@ worker_block_allocator :: proc "contextless" (b: ^Worker_Block) -> runtime.Alloc
 
 @(private = "file", cold)
 worker_block_grow :: proc(b: ^Worker_Block, size, align: int) -> ([]u8, runtime.Allocator_Error) {
+	if size <= 0 || b.pool.backing.procedure == nil {
+		return nil, .Out_Of_Memory if size > 0 else nil
+	}
 	grow := max(b.next, size)
-	data, err := pool_alloc_locked(b.pool, grow, max(align, 64))
+	data, err := runtime.mem_alloc_non_zeroed(grow, max(align, 64), b.pool.backing)
 	if err != nil || len(data) < size {
 		return nil, err if err != nil else .Out_Of_Memory
 	}
@@ -110,61 +117,4 @@ worker_block_grow :: proc(b: ^Worker_Block, size, align: int) -> ([]u8, runtime.
 	b.chunk, b.last, b.used = data, 0, size
 	// Invariant: `tape.bump_take` guarantees `size > 0`, and `len(data) >= size` is checked above.
 	#no_bounds_check return b.chunk[:size], nil
-}
-
-// Mutex-guarded scratch allocator sharing `pool.lock` (also counting against `pool.limit` when `pool.limit != 0`).
-@(private)
-Locked_Scratch :: struct {
-	backing: runtime.Allocator,
-	pool:    ^Block_Pool,
-}
-
-@(private)
-locked_scratch_allocator :: proc "contextless" (s: ^Locked_Scratch) -> runtime.Allocator {
-	return {locked_scratch_proc, s}
-}
-
-@(private = "file")
-locked_scratch_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-	s := (^Locked_Scratch)(data)
-	if s.backing.procedure == nil {
-		return nil, .Out_Of_Memory if size > 0 else nil
-	}
-	when !SINGLE_THREADED_WASM {
-		sync.mutex_guard(&s.pool.lock)
-	}
-	size_u := u64(max(size, 0))
-	old_u := u64(max(old_size, 0))
-	if s.pool.limit != 0 {
-		grows: u64
-		#partial switch mode {
-		case .Alloc, .Alloc_Non_Zeroed:
-			grows = size_u
-		case .Resize, .Resize_Non_Zeroed:
-			if size_u > old_u {
-				grows = size_u - old_u
-			}
-		}
-		if grows > 0 && grows > s.pool.limit - min(s.pool.held, s.pool.limit) {
-			s.pool.refused = true
-			return nil, .Out_Of_Memory
-		}
-	}
-	block, err := s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
-	if err != nil {
-		return block, err
-	}
-	if s.pool.limit != 0 {
-		#partial switch mode {
-		case .Alloc, .Alloc_Non_Zeroed:
-			s.pool.held += size_u
-		case .Resize, .Resize_Non_Zeroed:
-			s.pool.held = s.pool.held - min(s.pool.held, old_u) + size_u
-		case .Free:
-			s.pool.held -= min(s.pool.held, old_u)
-		case .Free_All:
-			s.pool.held = 0
-		}
-	}
-	return block, nil
 }

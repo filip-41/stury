@@ -9,6 +9,8 @@ import "stury:formats/xml"
 
 Schema_Description :: rules.Description
 Schema_Value :: rules.Value
+Sql_Table_Ext :: rules.Sql_Table_Ext
+Xml_Schema_Ext :: rules.Xml_Schema_Ext
 destroy_schema_description :: rules.description_destroy
 
 @(private = "file")

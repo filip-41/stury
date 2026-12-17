@@ -26,38 +26,6 @@ Aux_Table :: struct {
 	value: query.Value, // borrowed collection (`.Array` of rows or `.Object` single row)
 }
 
-// Output callback. Receives an owned `value` (caller must release). Return false to stop early.
-Emit_Proc :: #type proc(data: rawptr, value: query.Value) -> bool
-
-// Evaluates `prog` in one shot against `root` (array of rows, nested `FROM _.path`, or single object row).
-eval :: proc(
-	prog: ^Program,
-	h: ^query.Heap,
-	root: query.Value,
-	emit: Emit_Proc,
-	data: rawptr,
-	aux: []Aux_Table = nil,
-	opts := Eval_Options{},
-) -> query.Run_End {
-	run: Run
-	if init_end := run_init(&run, prog, h, aux, opts); init_end != .Done {
-		run_destroy(&run)
-		return init_end
-	}
-	defer run_destroy(&run)
-	if feed_end := run_doc(&run, root, is_framed_row = false, emit = emit, data = data); feed_end != .Done {
-		if feed_end == .Stopped && run.limit_reached {
-			return .Done
-		}
-		return feed_end
-	}
-	fin_end := run_finish(&run, emit, data)
-	if fin_end == .Stopped && run.limit_reached {
-		return .Done
-	}
-	return fin_end
-}
-
 // Evaluates only `prog.stmt.where_expr` against a partial or whole row `row`.
 // Used by `engine`'s `.Conditional_Whole` predicate callback.
 eval_where :: proc(

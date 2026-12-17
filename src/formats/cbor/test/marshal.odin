@@ -328,9 +328,9 @@ cbor_marshal_cyclic_and_long_key_edges :: proc(t: ^testing.T) {
 			doc, berr := cbor.build(out, spec)
 			testing.expectf(t, berr == nil, "mixed enum build %v sort=%v: %v", spec, sort_k, berr)
 			if berr == nil {
-				n, pres, lerr := cbor.length({doc = &doc}, cbor.ROOT, context.allocator)
+				n, pres, lerr := tape.length({doc = &doc}, tape.ROOT, context.allocator)
 				testing.expect(t, lerr == nil && pres == .Found && n == len(em))
-				cbor.destroy(&doc)
+				tape.destroy(&doc)
 			}
 		}
 	}

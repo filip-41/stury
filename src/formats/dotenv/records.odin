@@ -40,13 +40,13 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	return records_validate_as(r, out, false, allocator)
 }
 
-// Evaluates `path` over each record in the next batch of `r`.
+// Reads the next batch of records from `r` into `out` without building documents.
 @(require_results)
-records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> int {
+records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
 	if walk_lax(r.opts) {
-		return records_find_as(r, path, out, answers, true, read, allocator)
+		return records_next_as(r, out, true, allocator)
 	}
-	return records_find_as(r, path, out, answers, false, read, allocator)
+	return records_next_as(r, out, false, allocator)
 }
 
 // Scans `demand` over each record in the next batch of `r`.
@@ -67,11 +67,11 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $L
 }
 
 @(private = "file")
-records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
-	walk :: #force_inline proc(r: ^Records, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
-		return record_walk(r, LAX, h, regs, a, ctx, build.finder_key_skip_hook)
+records_next_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $LAX: bool, caller: runtime.Allocator) -> int {
+	walk :: #force_inline proc(r: ^Records, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+		return record_walk(r, LAX, h, regs, a, ctx, hook.no_hook)
 	}
-	return build.records_find_tree(r, path, out, answers, &FORMATS[.Dotenv], &RULES, read, caller, nil, record_frame, walk)
+	return build.records_next_tree(r, out, &FORMATS[.Dotenv], &RULES, caller, record_frame, walk)
 }
 
 @(private = "file")
@@ -93,10 +93,17 @@ record_frame :: proc(r: ^Records, allocator: runtime.Allocator) -> (lo, cut: u64
 
 	// `.Members`: if `path` is non-empty, dotenv has only scalar members so a found path is never an object.
 	if len(r.path) > 0 {
-		ans, err := find(r.src, r.path, r.spec, {}, r.opts, allocator)
+		dem, derr := tape.demand_of({r.path}, {.Exists}, allocator = allocator)
+		if derr != nil {
+			r.err, r.at = derr, .Done
+			return
+		}
+		defer tape.destroy_demand(&dem)
+		sdoc, err := scan(r.src, &dem, r.spec, {}, r.opts, allocator)
+		defer tape.destroy_document(&sdoc)
 		if err != nil {
 			r.err = err
-		} else if ans.outcome == .Found {
+		} else if _, pres, aok := tape.answer({doc = &sdoc}, 0, 0); aok && pres == .Found {
 			r.err = tape.Bad_Option{"framing"}
 		}
 		r.at = .Done

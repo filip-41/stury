@@ -16,7 +16,6 @@ import "stury:lib/ops/write"
 
 Write_Options :: write.Options
 Write_Error :: write.Error
-Token_Kind :: write.Token_Kind
 Refused :: write.Refused
 
 // Writes value `opts.node` of `doc`, a document of any format, as a text of `spec` in a buffer from `allocator` that
@@ -51,48 +50,6 @@ write_materialized :: proc(doc: ^tape.Document, allocator: runtime.Allocator) ->
 write_xpointer_element :: proc(doc: ^tape.Document, node: tape.Node_Index, qname: string, allocator: runtime.Allocator) -> (text: []u8, err: Write_Error) {
 	text, _, err = write.to_buffer_raw(doc, u8(Spec.Xml), {node = node, format = tape.Xml_Options{root = qname}}, allocator, write_out_xpointer)
 	return
-}
-
-// The token writer: a caller writes an XML text one token at a time, the tokens of an object of one member, the root
-// element, as `write` takes it. An element is laid out by all its children, so the tokens are held as a document, the
-// whole text, and `write` lays it out at `writer_end`. A refusal of `token` and of an unfinished text counts every
-// token from 0, closes too. A refusal of `write` at the end names a node of the document, which counts every token but
-// a close.
-
-// A text being written token by token. It points into itself, so it is not copied once `writer_start` returns.
-Writer :: struct {
-	tw: write.Tape_Writer,
-}
-
-// Starts `w` to write a text of `spec` under `opts` into `sink`, or into a buffer from `allocator` when `sink` has no
-// procedure, which `writer_end` returns. `opts.node` and `opts.framing` are `Bad_Option`, and so are options `write`
-// refuses (`Xml_Options{root = ...}` is accepted).
-@(require_results)
-writer_start :: proc(w: ^Writer, spec := Spec.Xml, opts := Write_Options{}, sink := io.Writer{}, allocator := context.allocator) -> Write_Error {
-	write_check_flags(u8(spec), opts, {.Indent, .Ascii, .Xml_Format}) or_return
-	return write.tape_writer_start(&w.tw, u8(spec), opts, sink, allocator, write_out)
-}
-
-// Writes `kind` with its `text`: the decoded text of a `.Key` or `.String`, which must be UTF-8, and the decimal text of a
-// `.Number`, which must be a JSON number. The other kinds take none. A token the sequence cannot take here is
-// `Refused{index, .Malformed}`, and a text with no spelling `Refused{index, .No_Spelling}`; neither is taken, and the
-// writer takes the next token.
-@(require_results)
-token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
-	return write.token_tape_take(&w.tw.tokens, kind, text)
-}
-
-// Ends the text and writes it. The bytes of a buffer writer are returned, which the caller owns and frees with its
-// allocator, and a sink writer returns none. A text that is no whole sequence is `Refused{index, .Malformed}`, and a
-// value with no XML spelling is refused as `write` refuses it. `w` is not used again.
-@(require_results)
-writer_end :: proc(w: ^Writer) -> (text: []u8, err: Write_Error) {
-	return write.tape_writer_end(&w.tw)
-}
-
-// Aborts `w` and frees its buffers without writing text. `w` is not used again.
-writer_drop :: proc(w: ^Writer) {
-	write.tape_writer_drop(&w.tw)
 }
 
 @(private = "file")
@@ -154,7 +111,7 @@ scan_elem_object :: proc(s: ^Writing, obj: tape.Node_Index, names: ^[dynamic]u8,
 			fail(s.w, k)
 			return true, false
 		}
-		if text == TEXT_KEY {
+		if text == tape.TEXT_KEY {
 			if check_mixed && s.doc.nodes[v].kind == .Array {
 				n, np, nerr := tape.length(r, v, s.w.allocator)
 				if nerr != nil {
@@ -871,7 +828,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 		if s.has_misc {
 			emit_misc(s, step.facts, {.Comment, .Instruction}, level, .Pretty in parent.flags, !step.first && .Text not_in parent.flags, FACTS)
 		}
-		if name == TEXT_KEY {
+		if name == tape.TEXT_KEY {
 			if .Root in parent.flags && .Synthetic_Root not_in parent.flags {
 				fail(w, fail_node)
 				return

@@ -1,51 +1,14 @@
-// `xml.load`, `xml.dump`, and `xml.dump_to` tests:
+// XML `model.load_document` / `model.dump_document` + `xml.write` tests:
 // round-trips, `.Group` repeated-element grouping, single-element slice promotion, attributes, `#text`,
-// parity with `model.dump_document` + `xml.write`, constraints, redaction, sinks, and OOM.
+// constraints, redaction, and sinks.
 package xml_tests
 
-import "base:runtime"
 import "core:bytes"
-import "core:io"
-import "core:math"
 import "core:testing"
 import "stury:lib/core/tape"
-import "stury:lib/ops/write"
 import "stury:lib/schema/model"
 import "stury:testkit"
 import "stury:formats/xml"
-
-@(private = "file")
-XML_PARITY_FMT :: testkit.Model_Parity_Format{
-	name        = "xml",
-	exact_bytes = true,
-	write_doc   = proc(_: rawptr, doc: ^tape.Document, wo: write.Options, a: runtime.Allocator) -> ([]u8, tape.Facts, write.Error) {
-		return xml.write(doc, .Xml, wo, a)
-	},
-	validate = proc(_: rawptr, src: []u8) -> tape.Error {
-		return xml.validate(src, .Xml)
-	},
-}
-
-@(private = "file")
-expect_xml_dump_parity :: proc(
-	t: ^testing.T,
-	m: ^model.Model($T),
-	v: ^T,
-	opts := model.Dump_Opts{},
-	wopts := xml.Write_Options{},
-	loc := #caller_location,
-) {
-	testkit.model_expect_dump_parity(
-		t, XML_PARITY_FMT, m, v,
-		proc(_: rawptr, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> ([]u8, model.Error) {
-			return xml.dump(m, v, .Xml, o, wo, nil, a)
-		},
-		proc(_: rawptr, w: io.Writer, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> model.Error {
-			return xml.dump_to(w, m, v, .Xml, o, wo, nil, a)
-		},
-		opts, wopts, loc,
-	)
-}
 
 @(test)
 xml_model_load_dump_grouping_and_markup_features :: proc(t: ^testing.T) {
@@ -81,35 +44,38 @@ xml_model_load_dump_grouping_and_markup_features :: proc(t: ^testing.T) {
 		},
 	}
 
-	expect_xml_dump_parity(t, &m, &src_doc)
-	expect_xml_dump_parity(t, &m, &src_doc, {}, {indent = 2})
-	expect_xml_dump_parity(t, &m, &src_doc, {}, {tab = true, ascii = true})
-	expect_xml_dump_parity(t, &m, &src_doc, {redact = true})
-	expect_xml_dump_parity(t, &m, &src_doc, {check = true})
-
-	dumped, derr := xml.dump(&m, &src_doc)
+	ddoc, derr := model.dump_document(&m, &src_doc)
 	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&ddoc)
+	dumped, _, werr := xml.write(&ddoc)
+	testing.expect_value(t, werr, nil)
 	defer delete(dumped)
 	testing.expect(t, !bytes.contains(dumped, transmute([]u8)string("never-emit")))
 
 	// Round-trip: repeated `<tag>` elements group into `[]string` under XML's `.Group` default.
+	bdoc, berr := xml.build(dumped)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy(&bdoc)
 	loaded: Doc
 	defer model.free_value(&loaded, type_info_of(Doc), context.allocator)
-	testing.expect_value(t, xml.load(&m, dumped, &loaded), nil)
+	testing.expect_value(t, model.load_document(&m, &bdoc, &loaded), nil)
 	testing.expect_value(t, loaded.book.title, "Odin & XML")
 	testing.expect_value(t, loaded.book.author, "Ada")
 	testing.expect(t, len(loaded.book.tag) == 2 && loaded.book.tag[0] == "systems" && loaded.book.tag[1] == "data")
 
 	// Single `<tag>` promotes into a 1-element slice under `.Group`, and missing optional `author` receives default.
 	one_tag := transmute([]u8)string(`<book><title>Single</title><tag>solo</tag></book>`)
+	odoc, oerr := xml.build(one_tag)
+	testing.expect_value(t, oerr, nil)
+	defer tape.destroy(&odoc)
 	loaded1: Doc
 	defer model.free_value(&loaded1, type_info_of(Doc), context.allocator)
-	testing.expect_value(t, xml.load(&m, one_tag, &loaded1), nil)
+	testing.expect_value(t, model.load_document(&m, &odoc, &loaded1), nil)
 	testing.expect_value(t, loaded1.book.author, "Anonymous")
 	testing.expect(t, len(loaded1.book.tag) == 1 && loaded1.book.tag[0] == "solo")
 	testing.expect(t, !model.was_set(&m, Book, loaded1.book.set, "author"))
 
-	// `#text` content, inferred numbers/booleans via `xml_opts = {infer = true}`, and DTD entities.
+	// `#text` content, inferred numbers/booleans via `Xml_Options{infer = true}`, and DTD entities.
 	Note_Body :: struct {
 		text:  string `stury:"#text"`,
 		count: i64    `model:">=0"`,
@@ -123,22 +89,28 @@ xml_model_load_dump_grouping_and_markup_features :: proc(t: ^testing.T) {
 	testing.expect_value(t, ncerr, nil)
 
 	note_xml := transmute([]u8)string(`<!DOCTYPE note [<!ENTITY hi "hello">]><note>&hi;<count>42</count><flag>true</flag></note>`)
+	ndoc, nerr := xml.build(note_xml, .Xml, {format = tape.Xml_Options{infer = true}})
+	testing.expect_value(t, nerr, nil)
+	defer tape.destroy(&ndoc)
 	nd: Note_Doc
 	defer model.free_value(&nd, type_info_of(Note_Doc), context.allocator)
-	testing.expect_value(t, xml.load(&nm, note_xml, &nd, xml_opts = {infer = true}), nil)
+	testing.expect_value(t, model.load_document(&nm, &ndoc, &nd), nil)
 	testing.expect_value(t, nd.note.text, "hello")
 	testing.expect_value(t, nd.note.count, i64(42))
 	testing.expect_value(t, nd.note.flag, true)
 
 	// Redaction hides secret field values.
-	redacted, rerr := xml.dump(&m, &src_doc, .Xml, {redact = true})
-	defer delete(redacted)
+	rdoc, rerr := model.dump_document(&m, &src_doc, {redact = true})
 	testing.expect_value(t, rerr, nil)
+	defer tape.destroy(&rdoc)
+	redacted, _, rwerr := xml.write(&rdoc)
+	defer delete(redacted)
+	testing.expect_value(t, rwerr, nil)
 	testing.expect(t, !bytes.contains(redacted, transmute([]u8)string("s3cr3t")))
 }
 
 @(test)
-xml_model_dups_diagnostics_errors_and_oom :: proc(t: ^testing.T) {
+xml_model_dups_and_diagnostics :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	Item :: struct {
@@ -154,55 +126,33 @@ xml_model_dups_diagnostics_errors_and_oom :: proc(t: ^testing.T) {
 
 	// Duplicate policy `.Refuse` refuses repeated child elements, `.Last` / `.First` pick one.
 	dup_xml := transmute([]u8)string(`<item><name>first</name><name>second</name></item>`)
-	testkit.model_expect_dup_policies(
-		t, &m, dup_xml,
-		proc(m: ^model.Model(Root), src: []u8, out: ^Root, opts: model.Load_Opts, a: runtime.Allocator) -> model.Error {
-			return xml.load(m, src, out, .Xml, nil, opts, a)
-		},
-		proc(t: ^testing.T, v: ^Root, loc: runtime.Source_Code_Location) {
-			testing.expect_value(t, v.item.name, "second", loc = loc)
-		},
-		proc(t: ^testing.T, v: ^Root, loc: runtime.Source_Code_Location) {
-			testing.expect_value(t, v.item.name, "first", loc = loc)
-		},
-	)
+	_, ref_err := xml.build(dup_xml, .Xml, {dups = .Refuse})
+	testing.expect(t, ref_err != nil)
+
+	ldoc, lberr := xml.build(dup_xml, .Xml, {dups = .Last})
+	testing.expect_value(t, lberr, nil)
+	defer tape.destroy(&ldoc)
+	v_last: Root
+	defer model.free_value(&v_last, type_info_of(Root), context.allocator)
+	testing.expect_value(t, model.load_document(&m, &ldoc, &v_last), nil)
+	testing.expect_value(t, v_last.item.name, "second")
+
+	fdoc, fberr := xml.build(dup_xml, .Xml, {dups = .First})
+	testing.expect_value(t, fberr, nil)
+	defer tape.destroy(&fdoc)
+	v_first: Root
+	defer model.free_value(&v_first, type_info_of(Root), context.allocator)
+	testing.expect_value(t, model.load_document(&m, &fdoc, &v_first), nil)
+	testing.expect_value(t, v_first.item.name, "first")
 
 	// Diagnostics into `model.Sink`.
 	bad_xml := transmute([]u8)string(`<item><name>x</name></item>`)
+	bad_doc, bderr := xml.build(bad_xml)
+	testing.expect_value(t, bderr, nil)
+	defer tape.destroy(&bad_doc)
 	sink: model.Sink
 	defer model.destroy(&sink)
 	out_bad: Root
-	lerr := xml.load(&m, bad_xml, &out_bad, .Xml, &sink)
+	lerr := model.load_document(&m, &bad_doc, &out_bad, &sink)
 	testing.expect(t, lerr != nil && len(sink.entries) >= 1)
-
-	// Checked dump refusal, non-finite float, invalid args, failing sink, nil/zero allocators, and OOM sweeps.
-	bad_v := Root{item = {name = "x"}}
-	nan_v := Root{item = {name = "abc", flt = math.nan_f64()}}
-	ok_v := Root{item = {name = "alice", flt = 2.5}}
-	testkit.model_expect_load_dump_errors_and_oom(t, testkit.Model_Error_Suite(Root){
-		name          = "xml",
-		m             = &m,
-		ok_val        = &ok_v,
-		bad_check_val = &bad_v,
-		nan_val       = &nan_v,
-		sample_src    = bad_xml,
-		bad_wopts     = {{sort_keys = true}, {framing = .Lines}},
-		load_fn       = proc(m: ^model.Model(Root), src: []u8, dst: ^Root, a: runtime.Allocator) -> model.Error {
-			return xml.load(m, src, dst, .Xml, nil, {}, a, {infer = true})
-		},
-		dump_fn = proc(m: ^model.Model(Root), v: ^Root, opts: model.Dump_Opts, wopts: write.Options, sink: ^model.Sink, a: runtime.Allocator) -> ([]u8, model.Error) {
-			return xml.dump(m, v, .Xml, opts, wopts, sink, a)
-		},
-		dump_to_fn = proc(w: io.Writer, m: ^model.Model(Root), v: ^Root, wopts: write.Options) -> model.Error {
-			return xml.dump_to(w, m, v, .Xml, {}, wopts)
-		},
-		bad_spec_check = proc(t: ^testing.T, m: ^model.Model(Root), src: []u8, ok_val: ^Root, loc: runtime.Source_Code_Location) {
-			out: Root
-			testing.expect(t, xml.load(m, src, &out, xml.Spec(99)) != nil, loc = loc)
-			_, d3 := xml.dump(m, ok_val, xml.Spec(99))
-			testing.expect(t, d3 != nil, loc = loc)
-		},
-		sweep_load = true,
-		sweep_dump = true,
-	})
 }

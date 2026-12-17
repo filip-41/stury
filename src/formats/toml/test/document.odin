@@ -10,6 +10,7 @@ import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:testkit"
+import "stury:lib/base/spell"
 import "stury:formats/toml"
 
 // Whether node `i` of `doc` is the toml-test value `want`. `why` receives what differs.
@@ -92,7 +93,7 @@ scalar_matches :: proc(doc: ^tape.Document, i: tape.Node_Index, want: json.Value
 		return type == "bool" && value == "false"
 	case .String:
 		text, _ := tape.node_text(doc, i, buf[:])
-		if dk := toml.date_kind(doc, i); dk != .None {
+		if dk := tape.date_kind(doc, i); dk != .None {
 			tag := tape.DATE_NAMES[dk]
 			ok := type == tag && datetime_form(text) == datetime_form(value)
 			if !ok {
@@ -195,8 +196,8 @@ check_documents :: proc(t: ^testing.T, list: string, $spec: toml.Spec) -> (cases
 		}
 		why: strings.Builder
 		strings.builder_init(&why, context.temp_allocator)
-		testing.expectf(t, matches(&doc, toml.ROOT, want, &why), "%s: %s", name, strings.to_string(why))
-		toml.destroy(&doc)
+		testing.expectf(t, matches(&doc, tape.ROOT, want, &why), "%s: %s", name, strings.to_string(why))
+		tape.destroy(&doc)
 		cases += 1
 		free_all(context.temp_allocator)
 	}
@@ -246,7 +247,7 @@ toml_1_1_conformance_cases_and_1_0_rejection :: proc(t: ^testing.T) {
 		if testing.expectf(t, err == nil, "%s: build 1.1 failed: %v", name, err) {
 			why: strings.Builder
 			strings.builder_init(&why, context.temp_allocator)
-			testing.expectf(t, matches(&doc, toml.ROOT, want, &why), "%s: %s", name, strings.to_string(why))
+			testing.expectf(t, matches(&doc, tape.ROOT, want, &why), "%s: %s", name, strings.to_string(why))
 
 			// Downgrade write to TOML 1.0.0 must validate as TOML 1.0.0 and preserve all values.
 			as10, _, werr := toml.write(&doc, .Toml_1_0)
@@ -256,12 +257,12 @@ toml_1_1_conformance_cases_and_1_0_rejection :: proc(t: ^testing.T) {
 				if testing.expectf(t, err10 == nil, "%s: build 1.0 output failed: %v", name, err10) {
 					why10: strings.Builder
 					strings.builder_init(&why10, context.temp_allocator)
-					testing.expectf(t, matches(&doc10, toml.ROOT, want, &why10), "%s (1.0 rewrite): %s", name, strings.to_string(why10))
-					toml.destroy(&doc10)
+					testing.expectf(t, matches(&doc10, tape.ROOT, want, &why10), "%s (1.0 rewrite): %s", name, strings.to_string(why10))
+					tape.destroy(&doc10)
 				}
 				delete(as10)
 			}
-			toml.destroy(&doc)
+			tape.destroy(&doc)
 		}
 
 		// Strictly rejected by TOML 1.0.0.
@@ -270,7 +271,7 @@ toml_1_1_conformance_cases_and_1_0_rejection :: proc(t: ^testing.T) {
 		bad_doc, err10 := toml.build(data, .Toml_1_0)
 		_, is_b10_fault := err10.(tape.Fault)
 		if !testing.expectf(t, is_b10_fault, "%s: expected TOML 1.0 build fault, got %v", name, err10) {
-			toml.destroy(&bad_doc)
+			tape.destroy(&bad_doc)
 		}
 		free_all(context.temp_allocator)
 	}
@@ -291,7 +292,7 @@ invalid_cases_do_not_build :: proc(t: ^testing.T) {
 			doc, err := toml.build(data, spec)
 			fault, is_fault := err.(tape.Fault)
 			if !testing.expectf(t, is_fault && fault.at <= u64(len(data)), "%s: built or failed otherwise: %v", name, err) {
-				toml.destroy(&doc)
+				tape.destroy(&doc)
 			}
 		}
 	}
@@ -326,7 +327,7 @@ k = [1, 2]
 
 @(private)
 node_at :: proc(t: ^testing.T, doc: ^tape.Document, name: string) -> tape.Node_Index {
-	i, p := tape.member({doc = doc}, toml.ROOT, name)
+	i, p := tape.member({doc = doc}, tape.ROOT, name)
 	testing.expectf(t, p == .Found, "member %s", name)
 	return i
 }
@@ -338,49 +339,49 @@ facts_name_datetimes_and_styles :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	doc, err := toml.build(transmute([]u8)string(SAMPLE), .Toml_1_1)
 	expect_nil(t, err)
-	defer toml.destroy(&doc)
+	defer tape.destroy(&doc)
 	tags := [?]struct {
 		name: string,
-		kind: toml.Date_Kind,
+		kind: tape.Date_Kind,
 	}{{"when", .Datetime}, {"local", .Local_Datetime}, {"day", .Local_Date}, {"clock", .Local_Time}}
 	for c in tags {
-		got := toml.date_kind(&doc, node_at(t, &doc, c.name))
+		got := tape.date_kind(&doc, node_at(t, &doc, c.name))
 		testing.expectf(t, got == c.kind, "%s: %v", c.name, got)
 	}
 	for name in ([]string{"title", "ml", "a", "tbl"}) {
-		got := toml.date_kind(&doc, node_at(t, &doc, name))
+		got := tape.date_kind(&doc, node_at(t, &doc, name))
 		testing.expectf(t, got == .None, "%s has date_kind %v", name, got)
 	}
 	styles := [?]struct {
 		name:  string,
-		style: toml.Style,
+		style: tape.Style,
 	}{
 		{"title", .Double}, {"lit", .Single}, {"ml", .Multiline_Double}, {"mll", .Multiline_Single},
 		{"a", .Hex}, {"o", .Octal}, {"b", .Binary}, {"f", .Plain}, {"big", .Plain}, {"nf", .Plain}, {"nn", .Plain},
 		{"tbl", .Block}, {"dot", .Dotted}, {"up", .Implicit}, {"inl", .Flow}, {"aot", .Block},
 	}
 	for c in styles {
-		got := toml.style(&doc, node_at(t, &doc, c.name))
+		got := tape.style(&doc, node_at(t, &doc, c.name))
 		testing.expectf(t, got == c.style, "%s: %v", c.name, got)
 	}
-	k, _ := toml.member({&doc, nil}, node_at(t, &doc, "tbl"), "k")
-	array := toml.style(&doc, k)
-	key := toml.style(&doc, k - 1)
+	k, _ := tape.member({&doc, nil}, node_at(t, &doc, "tbl"), "k")
+	array := tape.style(&doc, k)
+	key := tape.style(&doc, k - 1)
 	testing.expectf(t, array == .Flow && key == .Plain, "%v %v", array, key)
-	testing.expect_value(t, toml.style(&doc, toml.ROOT), toml.Style.Block)
+	testing.expect_value(t, tape.style(&doc, tape.ROOT), tape.Style.Block)
 	ints := [?]struct {
 		name:  string,
 		value: i64,
 	}{{"a", 0xdead_beef}, {"o", 0o17}, {"b", 0b1010}, {"big", 10}}
 	for c in ints {
-		n, ok := toml.node_number(&doc, node_at(t, &doc, c.name))
+		n, ok := tape.node_number(&doc, node_at(t, &doc, c.name))
 		testing.expectf(t, ok && i64(n.bits) == c.value, "%s: %v", c.name, n)
 	}
-	n, _ := toml.node_number(&doc, node_at(t, &doc, "f"))
+	n, _ := tape.node_number(&doc, node_at(t, &doc, "f"))
 	testing.expect_value(t, transmute(f64)n.bits, 10005.0)
-	n, _ = toml.node_number(&doc, node_at(t, &doc, "nf"))
+	n, _ = tape.node_number(&doc, node_at(t, &doc, "nf"))
 	testing.expect_value(t, transmute(f64)n.bits, math.inf_f64(-1))
-	n, _ = toml.node_number(&doc, node_at(t, &doc, "nn"))
+	n, _ = tape.node_number(&doc, node_at(t, &doc, "nn"))
 	testing.expect(t, math.is_nan(transmute(f64)n.bits))
 }
 
@@ -392,19 +393,19 @@ the_facts_a_document_holds_are_those_its_nodes_spell :: proc(t: ^testing.T) {
 	for text in texts {
 		doc, err := toml.build(transmute([]u8)text, .Toml_1_1)
 		expect_nil(t, err)
-		spelled: toml.Facts
+		spelled: tape.Facts
 		for i in 0 ..< len(doc.nodes) {
-			spelled += tape.spelled_facts(&doc, toml.Node_Index(i))
+			spelled += tape.spelled_facts(&doc, tape.Node_Index(i))
 		}
 		testing.expectf(t, doc.present & {.Style, .Tag} == spelled, "%q: %v, spelled %v", text, doc.present, spelled)
-		toml.destroy(&doc)
+		tape.destroy(&doc)
 	}
 	// A scan holds only the nodes its paths reach: here not the date-time its index path passes.
-	d, _ := toml.demand_of({{toml.Name("a"), toml.Index(1)}})
-	defer toml.destroy(&d)
+	d, _ := tape.demand_of({{tape.Name("a"), tape.Index(1)}})
+	defer tape.destroy(&d)
 	scan, err := toml.scan(transmute([]u8)string("a = [1979-05-27, 1]\n"), &d)
 	expect_nil(t, err)
-	defer toml.destroy(&scan)
+	defer tape.destroy(&scan)
 	testing.expectf(t, .Tag not_in scan.present && .Style in scan.present, "%v", scan.present)
 }
 
@@ -439,33 +440,50 @@ a_read_that_stops_early_answers_as_a_whole_read :: proc(t: ^testing.T) {
 	for text in texts {
 		src := transmute([]u8)text
 		for path in paths {
-			want, werr := toml.find(src, path, .Toml_1_1, {}, {dups = .First})
-			got, gerr := toml.find(src, path, .Toml_1_1, {stop_early = true}, {dups = .First})
+			d, derr := tape.demand_of({path})
+			testing.expect_value(t, derr, nil)
+			want, werr := toml.scan(src, &d, .Toml_1_1, {}, {dups = .First})
+			got, gerr := toml.scan(src, &d, .Toml_1_1, {stop_early = true}, {dups = .First})
 			expect_nil(t, werr)
 			expect_nil(t, gerr)
-			testing.expectf(t, got.outcome == want.outcome, "%q %v: %v, want %v", text, path, got.outcome, want.outcome)
-			if want.outcome == .Found && got.outcome == .Found {
-				testing.expectf(t, string(src[got.lo:got.hi]) == string(src[want.lo:want.hi]), "%q %v: %q, want %q", text, path, src[got.lo:got.hi], src[want.lo:want.hi])
+			wn, wp, wh := tape.answer({&want, nil}, 0, 0)
+			gn, gp, gh := tape.answer({&got, nil}, 0, 0)
+			testing.expectf(t, gh == wh && gp == wp, "%q %v: %v/%v, want %v/%v", text, path, gp, gh, wp, wh)
+			if wp == .Found && gp == .Found {
+				testkit.values_agree(t, &got, gn, &want, wn, {}, text)
 			}
+			tape.destroy(&want)
+			tape.destroy(&got)
+			tape.destroy(&d)
 		}
 	}
 	// A read that stops at its answer judges the bytes it reads, so it answers before a fault past the container.
 	path := []tape.Step{tape.Name("logs"), tape.Index(0), tape.Name("id")}
+	d_id, _ := tape.demand_of({path})
+	defer tape.destroy(&d_id)
 	open := transmute([]u8)string("[[logs]]\nid = 1\n[[logs]]\nid = [unclosed\n")
-	got, err := toml.find(open, path, .Toml_1_1, {stop_early = true}, {dups = .First})
+	got, err := toml.scan(open, &d_id, .Toml_1_1, {stop_early = true}, {dups = .First})
+	defer tape.destroy(&got)
 	expect_nil(t, err)
-	testing.expect_value(t, string(open[got.lo:got.hi]), "1")
-	_, werr := toml.find(open, path, .Toml_1_1)
+	id_at, id_p, id_h := tape.answer({&got, nil}, 0, 0)
+	id_num, id_ok := tape.node_number(&got, id_at)
+	testing.expect(t, id_h && id_p == .Found && id_ok && id_num == spell.Number{1, .Int})
+	_, werr := toml.scan(open, &d_id, .Toml_1_1)
 	testing.expect_value(t, testkit.code_of(werr), "expected_value")
 	// A table of a key the path does not take is passed unread, so a fault in a statement that later adds to it, past
 	// the answer, is not judged, while a read to the end refuses the text.
 	extend := transmute([]u8)string("[a]\nx = 1\n[b]\ny = 2\n[a.c]\nz = ]\n")
-	got, err = toml.find(extend, {tape.Name("b"), tape.Name("y")}, .Toml_1_1, {stop_early = true}, {dups = .First})
-	expect_nil(t, err)
-	testing.expect_value(t, string(extend[got.lo:got.hi]), "2")
-	_, werr = toml.find(extend, {tape.Name("b"), tape.Name("y")}, .Toml_1_1)
+	d_by, _ := tape.demand_of({{tape.Name("b"), tape.Name("y")}})
+	defer tape.destroy(&d_by)
+	got2, err2 := toml.scan(extend, &d_by, .Toml_1_1, {stop_early = true}, {dups = .First})
+	defer tape.destroy(&got2)
+	expect_nil(t, err2)
+	by_at, by_p, by_h := tape.answer({&got2, nil}, 0, 0)
+	by_num, by_ok := tape.node_number(&got2, by_at)
+	testing.expect(t, by_h && by_p == .Found && by_ok && by_num == spell.Number{2, .Int})
+	_, werr = toml.scan(extend, &d_by, .Toml_1_1)
 	testing.expect_value(t, testkit.code_of(werr), "expected_value")
 	bad := transmute([]u8)string("x = \"\\q\"\n[[logs]]\nid = 1\n")
-	_, berr := toml.find(bad, path, .Toml_1_1, {stop_early = true}, {dups = .First})
+	_, berr := toml.scan(bad, &d_id, .Toml_1_1, {stop_early = true}, {dups = .First})
 	testing.expect_value(t, testkit.code_of(berr), "bad_escape")
 }

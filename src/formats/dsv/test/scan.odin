@@ -19,7 +19,7 @@ scans_stop_inside_a_wide_record :: proc(t: ^testing.T) {
 		}{{"a,b\n1,2,3\n", 4}, {"a,b\tc\nx,y,z,w\n0", 6}}) {
 		demand, _ := tape.demand_of([][]tape.Step{{tape.Index(0), tape.Name("a")}}, allocator = context.temp_allocator)
 		doc, err := dsv.scan(transmute([]u8)c.text, &demand, .Csv, {stop_early = true}, {dups = .First})
-		defer dsv.destroy(&doc)
+		defer tape.destroy(&doc)
 		node, p, ok := tape.answer({doc = &doc}, 0, 0)
 		kept := ok && p == .Found && int(node) < len(doc.nodes)
 		testing.expectf(t, err == nil && kept && doc.nodes[node].lo == c.at, "%q: %v %v %v %v", c.text, err, ok, p, node)
@@ -80,7 +80,7 @@ scans_take_the_columns_of_wide_records_as_builds_do :: proc(t: ^testing.T) {
 			tolerate = {.Ragged},
 		}
 		full, berr := dsv.build(src, .Csv, opts)
-		defer dsv.destroy(&full)
+		defer tape.destroy(&full)
 		testing.expect_value(t, berr, nil)
 		for picks in ([][]int{{0}, {width - 1}, {5, 6}, {width / 2}, {62, 64}, {63}, {1, width - 2}, {3, 11, 12}}) {
 			paths := make([dynamic][]tape.Step, context.temp_allocator)
@@ -91,17 +91,17 @@ scans_take_the_columns_of_wide_records_as_builds_do :: proc(t: ^testing.T) {
 					append(&paths, path)
 				}
 			}
-			demand, derr := dsv.demand_of(paths[:])
-			defer dsv.destroy(&demand)
+			demand, derr := tape.demand_of(paths[:])
+			defer tape.destroy(&demand)
 			testing.expect_value(t, derr, nil)
 			doc, err := dsv.scan(src, &demand, .Csv, {}, opts)
-			defer dsv.destroy(&doc)
+			defer tape.destroy(&doc)
 			testing.expect_value(t, err, nil)
 			for path, i in paths {
 				answers := make([dynamic]testkit.Ref_Answer, context.temp_allocator)
 				testkit.reference_answers(&full, path, .Default, &answers)
 				for want, k in answers {
-					node, p, ok := dsv.answer({&doc, nil}, i, k)
+					node, p, ok := tape.answer({&doc, nil}, i, k)
 					want_text, got_text := answer_text(&full, want.node, want.outcome), answer_text(&doc, node, p)
 					testing.expectf(t, ok && want_text == got_text, "width %d %v answer %d: %q, build %q", width, picks, k, got_text, want_text)
 				}
@@ -118,7 +118,7 @@ Read_Case :: struct {
 }
 
 // The text of an answer: the decoded cell for a found one, else "M" for missing and "T" for the other outcomes.
-answer_text :: proc(doc: ^dsv.Document, node: dsv.Node_Index, p: dsv.Presence) -> string {
+answer_text :: proc(doc: ^tape.Document, node: tape.Node_Index, p: tape.Presence) -> string {
 	switch p {
 	case .Found:
 		text, _ := text_of(doc, node)
@@ -162,18 +162,18 @@ scans_answer_paths_as_a_build_does :: proc(t: ^testing.T) {
 		}) {
 		src := transmute([]u8)c.src
 		opts := dsv.Options {
-			format   = dsv.Dsv_Options{no_header = c.no_header},
+			format   = tape.Dsv_Options{no_header = c.no_header},
 			tolerate = {.Ragged},
 		}
-		demand, derr := dsv.demand_of({c.path})
-		defer dsv.destroy(&demand)
+		demand, derr := tape.demand_of({c.path})
+		defer tape.destroy(&demand)
 		testing.expect_value(t, derr, nil)
 		for stop in ([]bool{false, true}) {
 			doc, err := dsv.scan(src, &demand, .Csv, {stop_early = stop}, opts)
-			defer dsv.destroy(&doc)
+			defer tape.destroy(&doc)
 			got := make([dynamic]string, context.temp_allocator)
 			for k := 0; err == nil; k += 1 {
-				node, p, ok := dsv.answer({&doc, nil}, 0, k)
+				node, p, ok := tape.answer({&doc, nil}, 0, k)
 				if !ok {
 					break
 				}
@@ -182,7 +182,7 @@ scans_answer_paths_as_a_build_does :: proc(t: ^testing.T) {
 			testing.expectf(t, err == nil && slice.equal(got[:], c.want), "scan %q %v stop %v: %v %v, want %v", c.src, c.path, stop, got[:], err, c.want)
 		}
 		full, berr := dsv.build(src, .Csv, opts)
-		defer dsv.destroy(&full)
+		defer tape.destroy(&full)
 		testing.expect_value(t, berr, nil)
 		answers := make([dynamic]testkit.Ref_Answer, context.temp_allocator)
 		testkit.reference_answers(&full, c.path, .Default, &answers)
@@ -202,41 +202,41 @@ scans_keep_what_their_path_reaches :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)string("1,2\n3,4\n")
 	opts := dsv.Options {
-		format = dsv.Dsv_Options{no_header = true},
+		format = tape.Dsv_Options{no_header = true},
 	}
-	cell, _ := dsv.demand_of({{tape.Index(1), tape.Index(1)}})
-	defer dsv.destroy(&cell)
+	cell, _ := tape.demand_of({{tape.Index(1), tape.Index(1)}})
+	defer tape.destroy(&cell)
 	doc, err := dsv.scan(src, &cell, .Csv, {}, opts)
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	node, p, _ := dsv.answer({&doc, nil}, 0, 0)
+	node, p, _ := tape.answer({&doc, nil}, 0, 0)
 	text, _ := text_of(&doc, node)
 	testing.expect(t, p == .Found && text == "4")
-	r := dsv.Reader{doc = &doc}
-	n, _, _ := dsv.length(r, dsv.ROOT, context.allocator)
+	r := tape.Reader{doc = &doc}
+	n, _, _ := tape.length(r, tape.ROOT, context.allocator)
 	testing.expect_value(t, n, 2)
-	_, last := dsv.element(r, dsv.ROOT, 1)
+	_, last := tape.element(r, tape.ROOT, 1)
 	testing.expect_value(t, last, tape.Presence.Found)
-	_, before := dsv.element(r, dsv.ROOT, 0)
+	_, before := tape.element(r, tape.ROOT, 0)
 	testing.expect_value(t, before, tape.Presence.Not_Loaded)
 
-	named, _ := dsv.demand_of({{tape.Index(0), tape.Name("a")}})
-	defer dsv.destroy(&named)
+	named, _ := tape.demand_of({{tape.Index(0), tape.Name("a")}})
+	defer tape.destroy(&named)
 	bare, berr := dsv.scan(src, &named, .Csv, {}, opts)
-	defer dsv.destroy(&bare)
+	defer tape.destroy(&bare)
 	testing.expect_value(t, berr, nil)
-	_, outcome, _ := dsv.answer({&bare, nil}, 0, 0)
+	_, outcome, _ := tape.answer({&bare, nil}, 0, 0)
 	testing.expect_value(t, outcome, tape.Presence.Wrong_Kind)
 
 	headed, herr := dsv.scan(transmute([]u8)string("a,b\n1,2\n"), &named)
-	defer dsv.destroy(&headed)
+	defer tape.destroy(&headed)
 	testing.expect_value(t, herr, nil)
-	hr := dsv.Reader{doc = &headed}
-	row, _ := dsv.element(hr, dsv.ROOT, 0)
-	a, ap := dsv.member(hr, row, "a")
+	hr := tape.Reader{doc = &headed}
+	row, _ := tape.element(hr, tape.ROOT, 0)
+	a, ap := tape.member(hr, row, "a")
 	a_text, _ := text_of(&headed, a)
 	testing.expect(t, ap == .Found && a_text == "1")
-	_, bp := dsv.member(hr, row, "b")
+	_, bp := tape.member(hr, row, "b")
 	testing.expect_value(t, bp, tape.Presence.Not_Loaded)
 }
 
@@ -252,26 +252,26 @@ scans_name_the_cells_past_the_header_by_place :: proc(t: ^testing.T) {
 	paths := [][]tape.Step{{tape.Index(1), tape.Name("5")}, {tape.Index(1), tape.Name("4")}, {tape.Index(0), tape.Name("3")}, {tape.Index(1), tape.Name("3")}}
 	want := []string{"7", "6", "1", "4"}
 	for path, i in paths {
-		demand, _ := dsv.demand_of({path})
-		defer dsv.destroy(&demand)
+		demand, _ := tape.demand_of({path})
+		defer tape.destroy(&demand)
 		doc, err := dsv.scan(src, &demand, .Csv, {}, ragged)
-		defer dsv.destroy(&doc)
-		node, _, _ := dsv.answer({&doc, nil}, 0, 0)
+		defer tape.destroy(&doc)
+		node, _, _ := tape.answer({&doc, nil}, 0, 0)
 		text, _ := text_of(&doc, node)
 		testing.expectf(t, err == nil && text == want[i], "path %d: %v %q", i, err, text)
 	}
-	many, _ := dsv.demand_of({paths[0], paths[1], paths[2], paths[3]})
-	defer dsv.destroy(&many)
+	many, _ := tape.demand_of({paths[0], paths[1], paths[2], paths[3]})
+	defer tape.destroy(&many)
 	doc, err := dsv.scan(src, &many, .Csv, {}, ragged)
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
 	for i in 0 ..< 4 {
-		node, _, _ := dsv.answer({&doc, nil}, i, 0)
+		node, _, _ := tape.answer({&doc, nil}, i, 0)
 		text, _ := text_of(&doc, node)
 		testing.expectf(t, text == want[i], "path %d of many: %q", i, text)
 	}
-	demand, _ := dsv.demand_of({paths[0]})
-	defer dsv.destroy(&demand)
+	demand, _ := tape.demand_of({paths[0]})
+	defer tape.destroy(&demand)
 	_, strict := dsv.scan(src, &demand)
 	fault, faulted := strict.(tape.Fault)
 	testing.expect(t, faulted && fault.kind == .Bad_Width)
@@ -292,36 +292,35 @@ reads_of_a_path_take_one_member_of_a_repeated_name :: proc(t: ^testing.T) {
 		testing.expectf(t, faulted && fault.kind == .Duplicate_Key && fault.at == 2, "%s: %v", what, err)
 	}
 	repeat(t, "validate", dsv.validate(src, .Csv, refuse))
-	_, ferr := dsv.find(src, path, .Csv, {}, refuse)
-	repeat(t, "find", ferr)
-	_, sferr := dsv.find(src, path, .Csv, {stop_early = true}, refuse)
-	repeat(t, "find stopping early", sferr)
-	demand, _ := dsv.demand_of({path})
-	defer dsv.destroy(&demand)
+	demand, _ := tape.demand_of({path})
+	defer tape.destroy(&demand)
 	doc, serr := dsv.scan(src, &demand, .Csv, {}, refuse)
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 	repeat(t, "scan", serr)
+	sdoc, sserr := dsv.scan(src, &demand, .Csv, {stop_early = true}, refuse)
+	defer tape.destroy(&sdoc)
+	repeat(t, "scan stopping early", sserr)
 	_, berr := dsv.build(src, .Csv, refuse)
 	repeat(t, "build", berr)
 	r := dsv.records_open(src, .Lines, .Csv, refuse)
 	repeat(t, "records", r.err)
-	out: [2]dsv.Record
+	out: [2]tape.Record
 	testing.expect_value(t, dsv.records_validate(&r, out[:]), 0)
 	all := dsv.Options {
 		dups = .All,
 	}
-	_, aerr := dsv.find(src, path, .Csv, {}, all)
+	_, aerr := dsv.scan(src, &demand, .Csv, {}, all)
 	testing.expect_value(t, aerr, tape.Error(tape.Bad_Option{"dups"}))
 
 	ragged := transmute([]u8)string("a,b\n1,2,3\n4\n5,6\n")
-	cells, _ := dsv.demand_of({{tape.All{}, tape.Name("a")}})
-	defer dsv.destroy(&cells)
+	cells, _ := tape.demand_of({{tape.All{}, tape.Name("a")}})
+	defer tape.destroy(&cells)
 	read, rerr := dsv.scan(ragged, &cells, .Csv, {}, {tolerate = {.Ragged}})
-	defer dsv.destroy(&read)
+	defer tape.destroy(&read)
 	testing.expect_value(t, rerr, nil)
 	got := make([dynamic]string, context.temp_allocator)
 	for k := 0; ; k += 1 {
-		node, p, ok := dsv.answer({&read, nil}, 0, k)
+		node, p, ok := tape.answer({&read, nil}, 0, k)
 		if !ok {
 			break
 		}
@@ -337,13 +336,13 @@ reads_of_a_path_take_one_member_of_a_repeated_name :: proc(t: ^testing.T) {
 scans_take_every_column_the_paths_name :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)string("x,yy,q\nc0_0,c0_1,c0_2\nc1_0,c1_1,c1_2\nc2_0,c2_1,c2_2\n")
-	demand, _ := dsv.demand_of({{tape.All{}, tape.Name("yy")}, {tape.Index(1), tape.Name("x")}})
-	defer dsv.destroy(&demand)
+	demand, _ := tape.demand_of({{tape.All{}, tape.Name("yy")}, {tape.Index(1), tape.Name("x")}})
+	defer tape.destroy(&demand)
 	for stop in ([]bool{false, true}) {
 		doc, err := dsv.scan(src, &demand, .Csv, {stop_early = stop})
-		defer dsv.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, err, nil)
-		node, p, _ := dsv.answer({&doc, nil}, 1, 0)
+		node, p, _ := tape.answer({&doc, nil}, 1, 0)
 		text := ""
 		if p == .Found {
 			text, _ = text_of(&doc, node)
@@ -428,20 +427,20 @@ scans_answer_the_tables_they_read :: proc(t: ^testing.T) {
 				append(&wants[p], "-")
 			}
 		}
-		demand, derr := dsv.demand_of(paths)
-		defer dsv.destroy(&demand)
+		demand, derr := tape.demand_of(paths)
+		defer tape.destroy(&demand)
 		testing.expectf(t, derr == nil, "%q %v: %v", src, paths, derr)
 		opts := dsv.Options {
-			format = dsv.Dsv_Options{no_header = !headed},
+			format = tape.Dsv_Options{no_header = !headed},
 		}
 		for stop in ([]bool{false, true}) {
 			doc, err := dsv.scan(src, &demand, .Csv, {stop_early = stop}, opts)
-			defer dsv.destroy(&doc)
+			defer tape.destroy(&doc)
 			testing.expectf(t, err == nil, "%q: %v", src, err)
 			for want, p in wants {
 				got := make([dynamic]string, context.temp_allocator)
 				for k := 0; ; k += 1 {
-					node, outcome, ok := dsv.answer({&doc, nil}, p, k)
+					node, outcome, ok := tape.answer({&doc, nil}, p, k)
 					if !ok {
 						break
 					}
@@ -457,26 +456,26 @@ scans_answer_the_tables_they_read :: proc(t: ^testing.T) {
 	}
 }
 
-// A text of 3000 records in each spec answers two paths through different records by a scan as a find does.
+// A text of 3000 records in each spec answers two paths through different records by a scan.
 @(test)
-scans_of_two_paths_read_each_spec_as_finds_do :: proc(t: ^testing.T) {
+scans_of_two_paths_read_each_spec :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	paths := [][]tape.Step{{tape.Index(0), tape.Name("a")}, {tape.Index(1), tape.Name("b")}}
-	demand, _ := dsv.demand_of(paths)
-	defer dsv.destroy(&demand)
+	want := [2]string{"1", "2"}
+	demand, _ := tape.demand_of(paths)
+	defer tape.destroy(&demand)
 	for spec in dsv.Spec {
 		sep := "\t" if spec == .Tsv else ","
 		row := strings.concatenate({"1", sep, "2\n"}, context.temp_allocator)
 		src := strings.concatenate({"a", sep, "b\n", strings.repeat(row, 3000, context.temp_allocator)}, context.temp_allocator)
 		doc, err := dsv.scan(transmute([]u8)src, &demand, spec)
-		defer dsv.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, err, nil)
-		for path, i in paths {
-			node, p, _ := dsv.answer({&doc, nil}, i, 0)
+		for i in 0 ..< len(paths) {
+			node, p, _ := tape.answer({&doc, nil}, i, 0)
 			text, _ := text_of(&doc, node)
-			found, ferr := dsv.find(transmute([]u8)src, path, spec)
-			testing.expectf(t, p == .Found && ferr == nil && found.outcome == .Found && text == src[found.lo:found.hi], "%v path %d: %q %v", spec, i, text, p)
+			testing.expectf(t, p == .Found && text == want[i], "%v path %d: %q %v", spec, i, text, p)
 		}
 	}
 }
@@ -487,8 +486,8 @@ scans_of_two_paths_read_each_spec_as_finds_do :: proc(t: ^testing.T) {
 reads_refuse_the_repeats_a_build_refuses :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	demand, _ := dsv.demand_of({{tape.All{}, tape.Name("a")}})
-	defer dsv.destroy(&demand)
+	demand, _ := tape.demand_of({{tape.All{}, tape.Name("a")}})
+	defer tape.destroy(&demand)
 	refuse := dsv.Options {
 		dups = .Refuse,
 	}
@@ -498,14 +497,12 @@ reads_refuse_the_repeats_a_build_refuses :: proc(t: ^testing.T) {
 		}{{"a,a\n1,2\n", .Csv}, {"\"q\"\t\"q\"\n1\t2\n", .Tsv}, {",\n1,2\n", .Csv}, {"\\0\t\x00\n1\t2\n", .Tsv}, {"\\0\t\\0\n", .Tsv}, {"a,a\n1,2\n3,\"x\n", .Csv}}) {
 		src := transmute([]u8)c.src
 		built, want := dsv.build(src, c.spec, refuse)
-		dsv.destroy(&built)
+		tape.destroy(&built)
 		fault, faulted := want.(tape.Fault)
 		testing.expectf(t, faulted && fault.kind == .Duplicate_Key, "%q: build %v", c.src, want)
 		testing.expectf(t, dsv.validate(src, c.spec, refuse) == want, "%q: validate", c.src)
-		_, ferr := dsv.find(src, []tape.Step{tape.Index(0)}, c.spec, {}, refuse)
-		testing.expectf(t, ferr == want, "%q: find %v", c.src, ferr)
 		doc, serr := dsv.scan(src, &demand, c.spec, {}, refuse)
-		dsv.destroy(&doc)
+		tape.destroy(&doc)
 		testing.expectf(t, serr == want, "%q: scan %v", c.src, serr)
 		r := dsv.records_open(src, .Lines, c.spec, refuse)
 		testing.expectf(t, r.err == want, "%q: records %v", c.src, r.err)
@@ -549,21 +546,21 @@ replays_agree :: proc(t: ^testing.T, spec: dsv.Spec, src: []u8, opts: dsv.Option
 	}
 	budgets := []tape.Budget{{}, {nodes = 6}, {nodes = 30}, {steps = 4}}
 	for set in paths {
-		demand, _ := dsv.demand_of(set, allocator = context.temp_allocator)
+		demand, _ := tape.demand_of(set, allocator = context.temp_allocator)
 		for dups in ([]tape.Duplicates{.Last, .First, .Group}) {
 			for budget in budgets {
 				for stop in ([]bool{false, true}) {
 					even := opts
 					even.dups, even.budget, even.tolerate = dups, budget, opts.tolerate - {.Ragged}
 					doc, err := dsv.scan(src, &demand, spec, {stop_early = stop}, even)
-					defer dsv.destroy(&doc)
+					defer tape.destroy(&doc)
 					if fault, ok := err.(tape.Fault); ok && fault.kind == .Bad_Width {
 						continue
 					}
 					ragged := even
 					ragged.tolerate += {.Ragged}
 					read, rerr := dsv.scan(src, &demand, spec, {stop_early = stop}, ragged)
-					defer dsv.destroy(&read)
+					defer tape.destroy(&read)
 					same := testkit.same_refusal(err, rerr) && (err != nil || testkit.same_documents(doc, read))
 					if !testing.expectf(t, same, "%q %v %v %v %v stop %v: %v %v", src, spec, set, dups, budget, stop, err, rerr) {
 						return
@@ -574,4 +571,65 @@ replays_agree :: proc(t: ^testing.T, spec: dsv.Spec, src: []u8, opts: dsv.Option
 		}
 	}
 	return
+}
+
+@(private = "file")
+CELL_ROWS :: "a,b\n1,2\n3,4\n"
+
+@(private = "file")
+Cell_Answer :: struct {
+	presence: tape.Presence,
+	text:     string,
+}
+
+@(private = "file")
+scan_cell :: proc(t: ^testing.T, opts: dsv.Options, size: int) -> Cell_Answer {
+	src := transmute([]u8)string(CELL_ROWS)
+	d, derr := tape.demand_of({{tape.Index(1), tape.Index(0)}})
+	defer tape.destroy(&d)
+	testing.expect_value(t, derr, nil)
+	pieces := tape.Pieces {
+		allocator = context.allocator,
+	}
+	defer tape.destroy(&pieces)
+	read := opts
+	if size > 0 {
+		read.pieces = &pieces
+	}
+	for to := size if size > 0 else len(src); ; to += size {
+		to = min(to, len(src))
+		pieces.from, pieces.last = pieces.keep, to == len(src)
+		s, err := dsv.scan(src[pieces.keep:to], &d, .Csv, {}, read)
+		defer tape.destroy(&s)
+		testing.expect_value(t, err, nil)
+		if size == 0 || !pieces.more {
+			at, presence, _ := tape.answer({&s, nil}, 0, 0)
+			buf: [8]u8
+			text, _ := tape.node_text(&s, at, buf[:])
+			return {presence, strings.clone(text, context.temp_allocator) if presence == .Found else ""}
+		}
+	}
+}
+
+@(test)
+an_index_into_a_row_with_a_header_is_wrong_kind :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	for size in ([]int{0, 1, 3, 5}) {
+		scanned := scan_cell(t, {}, size)
+		testing.expectf(t, scanned == {.Wrong_Kind, ""}, "window %d: scan %v", size, scanned)
+	}
+}
+
+@(test)
+an_index_into_a_row_without_a_header_is_the_cell :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	no_header := dsv.Options {
+		format = tape.Dsv_Options{no_header = true},
+	}
+	for size in ([]int{0, 1, 3, 5}) {
+		scanned := scan_cell(t, no_header, size)
+		testing.expectf(t, scanned == {.Found, "1"}, "window %d: scan %v", size, scanned)
+	}
 }

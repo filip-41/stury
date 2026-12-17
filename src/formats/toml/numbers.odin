@@ -284,13 +284,6 @@ scan_number_slow :: #force_no_inline proc "contextless" (src: []u8, i: int) -> (
 	return e, spelling, 0
 }
 
-// The spelling of the number whose bytes run from `lo` to `hi`, which a walk judged.
-@(private)
-respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
-	_, _, spelling, _, _ := scan_num_or_dt(src[:hi], int(lo), false, false)
-	return spelling
-}
-
 // The value of number node `t` of `src`: a JSON number for a decimal, the digits' value for a hex, octal or binary
 // integer, and a `Float` of infinity or NaN for the two words. A float past binary64's range reads as `Wide`, as in
 // every format, and not as the infinity it rounds to, which the text does not write: a reader that wants the exact

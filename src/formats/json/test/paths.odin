@@ -61,16 +61,16 @@ corpus_files :: proc() -> [dynamic]Corpus_File {
 	return files
 }
 
-// Over random texts of every grammar, strict and tolerant, and the suites' files, a find's answer is the first of the
+// Over random texts of every grammar, strict and tolerant, and the suites' files, a scan's answers match the
 // paths' reference answers over the build, and a text the build refuses is refused alike by every read.
 @(test)
-find_agrees_with_the_build :: proc(t: ^testing.T) {
+scan_agrees_with_the_build :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	state: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &state, 0x5eed)
-	finds, found, refused := 0, 0, 0
-	agree :: proc(t: ^testing.T, src: []u8, f: Flavor, paths: int, name: string, finds, found, refused: ^int) {
+	scans, found, refused := 0, 0, 0
+	agree :: proc(t: ^testing.T, src: []u8, f: Flavor, paths: int, name: string, scans, found, refused: ^int) {
 		defer free_all(context.temp_allocator)
 		opts := flavor_options(f)
 		doc, err := json.build(src, f.spec, opts)
@@ -84,26 +84,39 @@ find_agrees_with_the_build :: proc(t: ^testing.T) {
 		want := make([dynamic]testkit.Ref_Answer, context.temp_allocator)
 		for _ in 0 ..< paths {
 			steps := random_path(names)
+			d, derr := tape.demand_of([][]tape.Step{steps}, allocator = context.temp_allocator)
+			if !testing.expectf(t, derr == nil, "%s demand: %v", name, derr) {
+				continue
+			}
 			for dups in ([]tape.Duplicates{.Last, .First, .Group}) {
 				clear(&want)
 				testkit.reference_answers(&doc, steps, dups, &want)
 				for stop in ([]bool{false, true}) {
-					find_opts := opts
-					find_opts.dups = dups
-					a, ferr := json.find(src, steps, f.spec, {stop_early = stop}, find_opts)
-					finds^ += 1
-					ok := ferr == nil
-					if len(want) == 0 {
-						ok &&= a.outcome == .Missing
-					} else if first := want[0]; first.outcome == .Found {
-						found^ += 1
-						node := doc.nodes[first.node]
-						got := tape.answer_node(a)
-						ok &&= a.outcome == .Found && got.lo == node.lo && got.kind == node.kind && (node.kind > .Plain || got.n == node.n && got.spelling == node.spelling)
-					} else {
-						ok &&= a.outcome == first.outcome
+					scan_opts := opts
+					scan_opts.dups = dups
+					s, serr := json.scan(src, &d, f.spec, {stop_early = stop}, scan_opts, context.temp_allocator)
+					scans^ += 1
+					ok := serr == nil
+					if ok {
+						if len(want) == 0 {
+							_, p, _ := tape.answer({doc = &s}, 0, 0)
+							ok &&= p == .Missing
+						} else {
+							for w, k in want {
+								ni, p, has := tape.answer({doc = &s}, 0, k)
+								ok &&= has && p == w.outcome
+								if ok && w.outcome == .Found {
+									found^ += 1
+									node := doc.nodes[w.node]
+									got := s.nodes[ni]
+									ok &&= got.lo == node.lo && got.kind == node.kind && (node.kind > .Plain || got.n == node.n && got.spelling == node.spelling)
+								}
+							}
+							_, _, extra := tape.answer({doc = &s}, 0, len(want))
+							ok &&= !extra
+						}
 					}
-					testing.expectf(t, ok, "%s %v %q %v stop %v: %v, reference %v", name, f, src, steps, stop, a, want[:])
+					testing.expectf(t, ok, "%s %v %q %v stop %v: err=%v, reference %v", name, f, src, steps, stop, serr, want[:])
 				}
 			}
 		}
@@ -114,17 +127,17 @@ find_agrees_with_the_build :: proc(t: ^testing.T) {
 			if rand.int_max(5) == 0 {
 				corrupt(src)
 			}
-			agree(t, src, f, 25, "generated", &finds, &found, &refused)
+			agree(t, src, f, 12, "generated", &scans, &found, &refused)
 		}
 	}
 	files := corpus_files()
 	defer delete(files)
 	for file in files {
-		agree(t, file.data, {file.spec, false}, 6, file.name, &finds, &found, &refused)
-		agree(t, file.data, {file.spec, true}, 6, file.name, &finds, &found, &refused)
+		agree(t, file.data, {file.spec, false}, 6, file.name, &scans, &found, &refused)
+		agree(t, file.data, {file.spec, true}, 6, file.name, &scans, &found, &refused)
 	}
-	log.infof("find agreement: %d finds, %d found, %d texts refused", finds, found, refused)
-	testing.expectf(t, finds > 20000 && found > finds / 10 && refused > 50, "%d finds, %d found, %d refused", finds, found, refused)
+	log.infof("scan agreement: %d scans, %d found, %d texts refused", scans, found, refused)
+	testing.expectf(t, scans > 20000 && found > scans / 10 && refused > 50, "%d scans, %d found, %d refused", scans, found, refused)
 }
 
 // Replaces one byte of `src` or cuts it short, so that the text is often not one any grammar reads.

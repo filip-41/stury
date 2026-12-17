@@ -80,7 +80,6 @@ decode_chunk_pages :: proc(
 	def_buf: ^[dynamic]u32,
 	rep_buf: ^[dynamic]u32,
 	idx_buf: ^[dynamic]u32,
-	stats: ^Scan_Stats,
 	allocator: runtime.Allocator,
 	zdec: ^zstd.Decoder = nil,
 	saw_date: ^bool = nil,
@@ -173,11 +172,6 @@ decode_chunk_pages :: proc(
 		pos += csize
 		if ph.has_crc && hash.crc32(page_raw) != u32(ph.crc) {
 			return fault_at(page_at, .Bad_Page)
-		}
-
-		if stats != nil {
-			stats.compressed_bytes_read += u64(hlen + csize)
-			stats.uncompressed_bytes_decoded += u64(usize)
 		}
 
 		switch ph.type {

@@ -1,10 +1,11 @@
-// The reads of a TOML text: the document a build gives, its node readers, a find, a scan and the records.
+// The reads of a TOML text: the document a build gives, its node readers, a scan and the records.
 package toml_tests
 
 import "core:math"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:testkit"
+import "stury:lib/base/spell"
 import "stury:formats/toml"
 
 @(test)
@@ -40,17 +41,17 @@ build_dumps_tables_strings_numbers_and_datetimes :: proc(t: ^testing.T) {
 
 	// Node-level number metadata: -inf, exponent form, and wide floats.
 	doc, err := toml.build(transmute([]u8)string("a = -inf\nb = 1e2\n"))
-	defer toml.destroy(&doc)
+	defer tape.destroy(&doc)
 	expect_nil(t, err)
-	n, _ := toml.node_number(&doc, 2)
+	n, _ := tape.node_number(&doc, 2)
 	testing.expect(t, n.kind == .Float && math.is_inf(transmute(f64)n.bits, -1))
-	form, _ := toml.number_form(&doc, 4)
+	form, _ := tape.number_form(&doc, 4)
 	testing.expect(t, form.exponent && form.int_digits == 1)
 	wide, werr := toml.build(transmute([]u8)string("a = 1e400\nb = -1_0e400\n"))
-	defer toml.destroy(&wide)
+	defer tape.destroy(&wide)
 	expect_nil(t, werr)
 	for at in ([]tape.Node_Index{2, 4}) {
-		w, _ := toml.node_number(&wide, at)
+		w, _ := tape.node_number(&wide, at)
 		testing.expect(t, w.kind == .Wide)
 	}
 }
@@ -60,7 +61,7 @@ comments_are_facts_of_their_values :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)string("# head\n\na = 1 # one\n[t]\n# above\nb = [\n  1,\n  # last\n]\n")
 	doc, err := toml.build(src)
-	defer toml.destroy(&doc)
+	defer tape.destroy(&doc)
 	expect_nil(t, err)
 	Want :: struct {
 		kind: tape.Fact_Kind,
@@ -70,7 +71,7 @@ comments_are_facts_of_their_values :: proc(t: ^testing.T) {
 	want := []Want{{.Comment, 0, "# head"}, {.Comment_Inline, 2, "# one"}, {.Comment, 6, "# above"}, {.Comment_Foot, 6, "# last"}}
 	if testing.expect_value(t, len(doc.facts), len(want)) {
 		for f, i in doc.facts {
-			testing.expectf(t, f.kind == want[i].kind && f.node == want[i].node && string(toml.span_bytes(&doc, f.lo, f.n)) == want[i].text, "fact %d: %v", i, f)
+			testing.expectf(t, f.kind == want[i].kind && f.node == want[i].node && string(tape.span_bytes(&doc, f.lo, f.n)) == want[i].text, "fact %d: %v", i, f)
 		}
 	}
 }
@@ -82,72 +83,39 @@ comments_above_a_late_header_are_its_tables :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)string("[a.b]\n[c]\nx = 1\n# head of a\n[a]\n[d]\ny = 1\n")
 	doc, err := toml.build(src)
-	defer toml.destroy(&doc)
+	defer tape.destroy(&doc)
 	expect_nil(t, err)
-	a, _ := toml.member({&doc, nil}, toml.ROOT, "a")
+	a, _ := tape.member({&doc, nil}, tape.ROOT, "a")
 	d, _ := tape.demand_of({{tape.Name("a")}}, facts = true)
 	defer tape.destroy(&d)
 	scan, serr := toml.scan(src, &d)
-	defer toml.destroy(&scan)
+	defer tape.destroy(&scan)
 	expect_nil(t, serr)
-	kept, _, _ := toml.answer({&scan, nil}, 0, 0)
+	kept, _, _ := tape.answer({&scan, nil}, 0, 0)
 	for got, i in ([]^tape.Document{&doc, &scan}) {
 		at := a if i == 0 else kept
 		if testing.expectf(t, len(got.facts) == 1, "%d: %v", i, got.facts) {
 			f := got.facts[0]
-			testing.expectf(t, f.kind == .Comment && f.node == at && string(toml.span_bytes(got, f.lo, f.n)) == "# head of a", "%d: %v", i, f)
+			testing.expectf(t, f.kind == .Comment && f.node == at && string(tape.span_bytes(got, f.lo, f.n)) == "# head of a", "%d: %v", i, f)
 		}
 	}
 }
 
-// A find answers the value a build holds at its path, its span with the quotes around a string, and a table no bracket
-// closes from its body, or the next key part of the path that made it, to its last value.
-@(test)
-a_find_answers_as_the_build :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	src := transmute([]u8)string("[a.b]\nx = 'v'\n[a]\ny = [1, {z = 2}]\n[c]\np . 'q'.r = 1\n")
-	Case :: struct {
-		path:  []tape.Step,
-		lo:    u64,
-		hi:    u64,
-		found: tape.Presence,
-	}
-	for c in ([]Case {
-		{{tape.Name("a"), tape.Name("b"), tape.Name("x")}, 10, 13, .Found},
-		{{tape.Name("a"), tape.Name("y"), tape.Index(1), tape.Name("z")}, 31, 32, .Found},
-		{{tape.Name("a"), tape.Name("y")}, 22, 34, .Found},
-		{{tape.Name("a"), tape.Name("b")}, 5, 13, .Found},
-		{{tape.Name("a"), tape.Name("q")}, 0, 0, .Missing},
-		{{tape.Name("a"), tape.Index(0)}, 3, 34, .Wrong_Kind},
-		{{tape.Name("c"), tape.Name("p")}, 43, 52, .Found},
-		{{tape.Name("c"), tape.Name("p"), tape.Name("q")}, 47, 52, .Found},
-	}) {
-		for stop in ([]bool{false, true}) {
-			a, err := toml.find(src, c.path, read = {stop_early = stop})
-			expect_nil(t, err)
-			testing.expectf(t, a.outcome == c.found && (c.found == .Missing || a.lo == c.lo && a.hi == c.hi), "%v stop %v: %v", c.path, stop, a)
-		}
-	}
-}
-
-// Under `stop_early` a find reads statements only as far as its answer needs, so a fault past the answer's container is
+// Under `stop_early` a scan reads statements only as far as its answer needs, so a fault past the answer's container is
 // not judged, while a read to the end refuses the text.
 @(test)
-a_find_that_stops_early_reads_to_its_answer :: proc(t: ^testing.T) {
+a_scan_that_stops_early_reads_to_its_answer :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)string("[[logs]]\nid = 1\n[[logs]]\nid = 2\n[[logs]]\nid = ]\n")
 	path := []tape.Step{tape.Name("logs"), tape.Index(0), tape.Name("id")}
-	a, err := toml.find(src, path, read = {stop_early = true}, opts = {dups = .First})
-	expect_nil(t, err)
-	testing.expect_value(t, a.outcome, tape.Presence.Found)
-	_, err = toml.find(src, path)
-	testing.expect_value(t, testkit.code_of(err), "expected_value")
 	d, _ := tape.demand_of({path})
 	defer tape.destroy(&d)
 	doc, serr := toml.scan(src, &d, read = {stop_early = true}, opts = {dups = .First})
-	defer toml.destroy(&doc)
+	defer tape.destroy(&doc)
 	expect_nil(t, serr)
 	testing.expect(t, .Stopped in doc.flags)
+	_, ferr := toml.scan(src, &d)
+	testing.expect_value(t, testkit.code_of(ferr), "expected_value")
 }
 
 @(test)
@@ -165,21 +133,20 @@ reads_refuse_options_they_do_not_take :: proc(t: ^testing.T) {
 records_single_root_members_and_refuse_policy :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	out: [4]tape.Record
-	every: [4]tape.Span_Answer
 
 	// 1. Single-document records: valid, BOM, empty, duplicate key fault, and unsupported framings.
 	src := transmute([]u8)string("a = 1\n[t]\nb = [1, 2]\n")
 	r := toml.records_open(src)
-	defer toml.destroy(&r)
-	testing.expect_value(t, toml.records_find(&r, nil, out[:], every[:]), 1)
+	defer tape.destroy(&r)
+	testing.expect_value(t, toml.records_next(&r, out[:]), 1)
 	testing.expect(t, out[0].lo == 0 && out[0].hi == u64(len(src)) && out[0].err == nil && r.err == nil)
 
 	v := toml.records_open(src)
-	defer toml.destroy(&v)
+	defer tape.destroy(&v)
 	testing.expect(t, toml.records_validate(&v, out[:]) == 0 && v.index == 1 && v.err == nil)
 
 	marked := toml.records_open(transmute([]u8)string("\xef\xbb\xbfa = 1\n"))
-	testing.expect_value(t, toml.records_find(&marked, nil, out[:], every[:]), 1)
+	testing.expect_value(t, toml.records_next(&marked, out[:]), 1)
 	testing.expect(t, out[0].lo == 3 && out[0].hi == 9 && out[0].err == nil)
 
 	empty := toml.records_open(nil)
@@ -197,16 +164,22 @@ records_single_root_members_and_refuse_policy :: proc(t: ^testing.T) {
 		{"a = 1\n[t]\nb = [1, 2]\n", .Elements, "bad option framing"},
 	}) {
 		x := toml.records_open(transmute([]u8)c.text, c.framing)
-		defer toml.destroy(&x)
+		defer tape.destroy(&x)
 		testing.expect_value(t, toml.records_validate(&x, out[:]), 0)
 		testing.expect_value(t, testkit.code_of(x.err), c.code)
 	}
 
-	// 2. Root members are records with keys, spans, and nested finds.
+	// 2. Root members are records with keys, spans, and nested scans.
 	msrc := transmute([]u8)string("a = 'x'\n[t]\nb = [1, 2]\n[u.v]\nc = 3\n[t.w]\nd = 4\n")
 	mr := toml.records_open(msrc, .Members)
-	defer toml.destroy(&mr)
-	n := toml.records_find(&mr, {tape.Name("b"), tape.Index(1)}, out[:], every[:])
+	defer tape.destroy(&mr)
+	md, _ := tape.demand_of({{tape.Name("b"), tape.Index(1)}})
+	defer tape.destroy(&md)
+	mdocs: [4]tape.Document
+	n := toml.records_scan(&mr, &md, out[:], mdocs[:])
+	defer for &doc in mdocs[:n] {
+		tape.destroy(&doc)
+	}
 	expect_nil(t, mr.err)
 	if testing.expect_value(t, n, 3) {
 		keys := [3]string{"a", "t", "u"}
@@ -214,8 +187,12 @@ records_single_root_members_and_refuse_policy :: proc(t: ^testing.T) {
 			testing.expectf(t, string(msrc[rec.key.lo:][:rec.key.n]) == keys[i] && rec.err == nil, "record %d: %v", i, rec)
 		}
 		testing.expect(t, out[0].lo == 4 && out[0].hi == 7)
-		testing.expect(t, every[0].outcome == .Wrong_Kind && every[1].outcome == .Found && every[2].outcome == .Missing)
-		testing.expect_value(t, string(msrc[every[1].lo:every[1].hi]), "2")
+		_, p0, _ := tape.answer({&mdocs[0], nil}, 0, 0)
+		n1, p1, _ := tape.answer({&mdocs[1], nil}, 0, 0)
+		_, p2, _ := tape.answer({&mdocs[2], nil}, 0, 0)
+		testing.expect(t, p0 == .Wrong_Kind && p1 == .Found && p2 == .Missing)
+		v1, ok1 := tape.node_number(&mdocs[1], n1)
+		testing.expect(t, ok1 && v1 == spell.Number{2, .Int})
 	}
 
 	// 3. Records take `.Refuse` as every TOML read does, as a repeated key is a fault whatever the policy.
@@ -225,15 +202,15 @@ records_single_root_members_and_refuse_policy :: proc(t: ^testing.T) {
 		d, _ := tape.demand_of({{tape.Name("b")}})
 		defer tape.destroy(&d)
 		rv := toml.records_open(rsrc, framing, opts = {dups = .Refuse})
-		defer toml.destroy(&rv)
+		defer tape.destroy(&rv)
 		rf := toml.records_open(rsrc, framing, opts = {dups = .Refuse})
-		defer toml.destroy(&rf)
+		defer tape.destroy(&rf)
 		rs := toml.records_open(rsrc, framing, opts = {dups = .Refuse})
 		defer tape.destroy_records(&rs)
 		want := 1 if framing == .Concatenated else 2
 		testing.expect_value(t, toml.records_validate(&rv, out[:]), 0)
 		testing.expect_value(t, rv.index, u64(want))
-		testing.expect_value(t, toml.records_find(&rf, {tape.Name("b")}, out[:], every[:]), want)
+		testing.expect_value(t, toml.records_next(&rf, out[:]), want)
 		sn := toml.records_scan(&rs, &d, out[:], docs[:])
 		testing.expect_value(t, sn, want)
 		for &doc in docs[:sn] {
@@ -269,13 +246,13 @@ records_at_a_path_are_the_children_of_the_container :: proc(t: ^testing.T) {
 records_at_a_path_keep_the_steps_budget :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)string("a = [{b = 1}, [2]]\n[t]\nc = [3, [4, {d = 5}]]\n[u.v]\nw = {x = [6]}\n")
-	path := []toml.Step{toml.Name("t"), toml.Name("c")}
+	path := []tape.Step{tape.Name("t"), tape.Name("c")}
 	over := 0
 	for steps in 1 ..= 12 {
 		opts := toml.Options{budget = {steps = u64(steps)}}
 		want := toml.validate(src, opts = opts)
 		r := toml.records_open(src, .Elements, opts = opts, path = path)
-		defer toml.destroy(&r)
+		defer tape.destroy(&r)
 		out: [4]tape.Record
 		for toml.records_validate(&r, out[:]) == len(out) {}
 		_, past := want.(tape.Exceeded)
@@ -294,43 +271,7 @@ dense_texts_fit_the_node_bound :: proc(t: ^testing.T) {
 		doc, err := toml.build(transmute([]u8)text, opts = {budget = {nodes = u32(len(text)) + 1}})
 		expect_nil(t, err)
 		testing.expectf(t, len(doc.nodes) <= len(text) + 1, "%q: %d nodes", text, len(doc.nodes))
-		toml.destroy(&doc)
-	}
-}
-
-@(test)
-find_respells_all_toml_number_forms :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	// Exercises `respell` (`scan_num_or_dt(..., false)`) on all TOML number forms via `find`.
-	num_src := transmute([]u8)string(
-		"i = 42\nneg = -7\nneg0 = -0\nf = 3.14\ne = 1e-5\nu = 1_000\np = +9\nh = 0x1a\no = 0o77\nb = 0b101\ninfv = inf\nnanv = nan\n",
-	)
-	Case :: struct {
-		key:  string,
-		kind: toml.Number_Kind,
-		bits: u64,
-	}
-	cases := [?]Case{
-		{"i", .Int, 42},
-		{"neg", .Int, transmute(u64)i64(-7)},
-		{"neg0", .Int, 0},
-		{"u", .Int, 1000},
-		{"p", .Int, 9},
-		{"h", .Int, 0x1a},
-		{"o", .Int, 0o77},
-		{"b", .Int, 0b101},
-	}
-	for tc in cases {
-		ans, ferr := toml.find(num_src, {toml.Name(tc.key)})
-		testing.expectf(t, ferr == nil && ans.outcome == .Found, "find %s: %v", tc.key, ferr)
-		num, ok := toml.node_number(toml.as(.Toml_1_1), num_src, toml.answer_node(ans))
-		testing.expectf(t, ok && num.kind == tc.kind && num.bits == tc.bits, "respell %s: got %v", tc.key, num)
-	}
-	for k in ([?]string{"f", "e", "infv", "nanv"}) {
-		ans, ferr := toml.find(num_src, {toml.Name(k)})
-		testing.expectf(t, ferr == nil && ans.outcome == .Found, "find %s: %v", k, ferr)
-		num, ok := toml.node_number(toml.as(.Toml_1_1), num_src, toml.answer_node(ans))
-		testing.expectf(t, ok && num.kind == .Float, "respell float %s: got %v", k, num)
+		tape.destroy(&doc)
 	}
 }
 
@@ -349,20 +290,20 @@ validate_and_build_agree_on_budget_nodes :: proc(t: ^testing.T) {
 		full, ferr := toml.build(src)
 		expect_nil(t, ferr)
 		exact := u32(len(full.nodes))
-		toml.destroy(&full)
+		tape.destroy(&full)
 
 		// At exact node count, both `validate` and `build` succeed.
 		expect_nil(t, toml.validate(src, opts = {budget = {nodes = exact}}))
 		ok_doc, ok_err := toml.build(src, opts = {budget = {nodes = exact}})
 		expect_nil(t, ok_err)
-		toml.destroy(&ok_doc)
+		tape.destroy(&ok_doc)
 
 		// One node below exact (when > 1), both `validate` and `build` fail with `Exceeded{.Nodes}`.
 		if exact > 1 {
 			verr := toml.validate(src, opts = {budget = {nodes = exact - 1}})
 			_, berr := toml.build(src, opts = {budget = {nodes = exact - 1}})
-			ve, vok := verr.(toml.Exceeded)
-			be, bok := berr.(toml.Exceeded)
+			ve, vok := verr.(tape.Exceeded)
+			be, bok := berr.(tape.Exceeded)
 			testing.expectf(t, vok && ve.kind == .Nodes, "%q validate budget=%d: got %v", text, exact - 1, verr)
 			testing.expectf(t, bok && be.kind == .Nodes, "%q build budget=%d: got %v", text, exact - 1, berr)
 		}

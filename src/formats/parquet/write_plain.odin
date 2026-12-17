@@ -359,7 +359,7 @@ read_node_decimal_text :: proc(
 		}
 		return ts, nil
 	}
-	if not_held && t.spelling & tape.NUMBER_KIND == 0 && tape.is_standard_decimal_format(doc.format) {
+	if not_held && t.spelling & tape.NUMBER_KIND == 0 && doc.format != nil && .Binary not_in doc.format.caps && .Json_Numbers in doc.format.caps {
 		return string(src[t.lo:][:t.n]), nil
 	}
 	raw := tape.span_bytes(doc, t.lo, t.n)

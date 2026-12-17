@@ -38,15 +38,6 @@ run_all :: proc() -> i32 {
 	if rc := check_build(); rc != 0 { return rc }
 	wu.reset()
 
-	src_find := wu.bytes("g = 1\n[server]\nhost = \"two\"\nport = 8080\n")
-	path := [2]tape.Step{tape.Name("server"), tape.Name("host")}
-	if rc := wu.check_find(ini.find, {
-		{src = src_find, path = path[:], want_str = `"two"`},
-		{src = src_find, path = path[:], read = {stop_early = true}, opts = {dups = .First}, want_str = `"two"`},
-		{src = src_find, path = {tape.Name("server"), tape.Name("missing")}, want = .Missing},
-	}); rc != 0 { return rc }
-	wu.reset()
-
 	if rc := wu.check_scan(ini.scan, wu.bytes("app = stury\n[server]\nhost = localhost\nport = 8080\n"), .Ini, {tape.Name("server"), tape.Name("port")}, 40, want_text = "8080"); rc != 0 { return rc }
 	wu.reset()
 
@@ -75,7 +66,7 @@ check_build :: proc() -> i32 {
 	defer tape.destroy(&doc)
 
 	app_idx, apres := wu.path_node(&doc, tape.Name("app"))
-	if apres != .Found || !wu.node_text_eq(&doc, app_idx, "stury") || ini.style(&doc, app_idx) != .Single { return 21 }
+	if apres != .Found || !wu.node_text_eq(&doc, app_idx, "stury") || tape.style(&doc, app_idx) != .Single { return 21 }
 	if !wu.path_text_eq(&doc, "a\nb", tape.Name("server"), tape.Name("host")) { return 23 }
 	if !wu.path_int_eq(&doc, 9090, tape.Name("server"), tape.Name("port")) { return 25 }
 	if .Comment not_in doc.present || .Style not_in doc.present { return 26 }

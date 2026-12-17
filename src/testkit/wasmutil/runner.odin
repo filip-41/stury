@@ -100,6 +100,7 @@ eq :: proc {
 	bytes_eq_str,
 }
 
+@(private)
 bytes_contains :: proc "contextless" (hay, needle: []u8) -> bool {
 	if len(needle) == 0 {
 		return true
@@ -115,11 +116,7 @@ bytes_contains :: proc "contextless" (hay, needle: []u8) -> bool {
 	return false
 }
 
+@(private)
 bytes_contains_str :: proc "contextless" (hay: []u8, needle: string) -> bool {
 	return bytes_contains(hay, transmute([]u8)needle)
-}
-
-contains :: proc {
-	bytes_contains,
-	bytes_contains_str,
 }

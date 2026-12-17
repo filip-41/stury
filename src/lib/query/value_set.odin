@@ -3,6 +3,7 @@ package query
 // Compact open-addressed hash set/multiset over `query.Value` (O(distinct) memory).
 // Uses `query.hash` and `equal_group` (coalescing `NaN == NaN` and `Absent == Null`).
 
+@(private)
 Value_Set_Entry :: struct {
 	val:   Value,
 	hash:  u64,

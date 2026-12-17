@@ -184,7 +184,6 @@ validate_flat_parallel :: proc(
 				&ps.def_buf,
 				&ps.rep_buf,
 				&ps.idx_buf,
-				nil,
 				rg_alloc,
 				&ps.zdec,
 			); derr != nil {
@@ -319,7 +318,6 @@ build_flat_parallel :: proc(
 				&ps.def_buf,
 				&ps.rep_buf,
 				&ps.idx_buf,
-				nil,
 				rg_alloc,
 				&ps.zdec,
 				&saw_date,

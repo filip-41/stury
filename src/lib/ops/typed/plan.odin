@@ -162,6 +162,7 @@ Rename :: enum u8 {
 // How a format spells a struct member's key before the write: the bytes `name` takes, or 0 for a name the format's own
 // key writer spells. `dst` is nil to measure, else exactly that many bytes to fill. The plan stores each spelled key
 // once, so a write copies it.
+@(private)
 Key_Encoder :: proc "contextless" (name: string, dst: []u8) -> int
 
 Plan_Options :: struct {
@@ -202,6 +203,7 @@ plan_destroy :: proc(plan: ^Plan) {
 }
 
 // One struct member described by a compiled `Plan`.
+@(private)
 Plan_Field :: struct {
 	name:     string,
 	offset:   uintptr,
@@ -210,6 +212,7 @@ Plan_Field :: struct {
 }
 
 // Cursor over a struct's compiled fields inside a `Plan`.
+@(private)
 Plan_Struct_Cursor :: struct {
 	plan:  ^Plan,
 	first: int,

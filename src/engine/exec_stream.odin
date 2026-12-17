@@ -267,10 +267,10 @@ exec_records :: proc(
 			// Columnar rows cannot be sliced into standalone buffers; stream whole rows via `records_scan(..., nil)`.
 			force_whole_recs = true
 		} else {
-			return exec_records_find_whole(plan, dec, src, tf, ro, opts, parallel)
+			return exec_records_next_whole(plan, dec, src, tf, ro, opts, parallel)
 		}
 	} else if opts.skip_budget_errors && has_rec_budget && !is_columnar && .Tabular_Header not_in dec.entry.caps {
-		return exec_records_find_whole(plan, dec, src, tf, ro, opts, parallel)
+		return exec_records_next_whole(plan, dec, src, tf, ro, opts, parallel)
 	}
 
 	main := &plan.main if plan != nil else nil
@@ -399,7 +399,7 @@ exec_records :: proc(
 
 // Whole-record framing fallback when `dups` (`All`, or `Refuse` without `.Names_Ahead`) prevents `records_scan`.
 @(private = "file")
-exec_records_find_whole :: proc(
+exec_records_next_whole :: proc(
 	plan: ^query.Plan,
 	dec: ^Decision,
 	src: []u8,
@@ -420,7 +420,6 @@ exec_records_find_whole :: proc(
 	defer tape.destroy_records(recs)
 
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
-	answers: [RECORD_BATCH_SIZE]tape.Span_Answer
 	res: Exec_Result
 	can_eval_par := can_eval_records_parallel(parallel, ro, plan, opts)
 
@@ -428,10 +427,10 @@ exec_records_find_whole :: proc(
 	rec_ro.runner = nil
 	track_stats := opts.stats != nil
 	for {
-		t_find := stats_tick_now() if track_stats else {}
-		n := tape.records_find(recs, nil, out_recs[:], answers[:], {}, opts.allocator)
+		t_next := stats_tick_now() if track_stats else {}
+		n := tape.records_next(recs, out_recs[:], opts.allocator)
 		if track_stats {
-			opts.stats.parse_ms += stats_tick_ms(t_find)
+			opts.stats.parse_ms += stats_tick_ms(t_next)
 		}
 		if n == 0 {
 			break

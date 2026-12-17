@@ -1,4 +1,4 @@
-// Arrow IPC records scanning, range filtering, flat chunk views, and find/budget edges.
+// Arrow IPC records scanning, range filtering, flat chunk views, and budget edges.
 package arrow_tests
 
 import "core:fmt"
@@ -18,7 +18,7 @@ slice_as_bytes :: proc(s: []$T) -> []u8 {
 }
 
 @(test)
-arrow_records_scan_fast_flat_and_find_utf8 :: proc(t: ^testing.T) {
+arrow_records_scan_fast_flat_and_utf8 :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// 1. Multi-batch flat table: verify records_scan fast flat path parity (missing cols, reordering, batch crossing, demand switch).
@@ -102,7 +102,7 @@ arrow_records_scan_fast_flat_and_find_utf8 :: proc(t: ^testing.T) {
 	testing.expect_value(t, n_lim, 0)
 	testing.expect_value(t, rec_lim.err, tape.Error(tape.Exceeded{at = 0, kind = .Nodes}))
 
-	// 3. `records_find` validates UTF-8 per batch (not per row) and rejects invalid UTF-8 cleanly.
+	// 3. `records_scan` validates UTF-8 per batch (not per row) and rejects invalid UTF-8 cleanly.
 	utf_fields := [1]arrow.Field{{name = "s", kind = .Utf8, nullable = false}}
 	offs := transmute([12]u8)[3]i32le{0, 2, 4}
 	bad_data := [4]u8{'o', 'k', 'x', 0xFF} // row 0 valid, row 1 invalid UTF-8
@@ -111,21 +111,20 @@ arrow_records_scan_fast_flat_and_find_utf8 :: proc(t: ^testing.T) {
 	bad_stream := build_custom_ipc_stream(utf_fields[:], []i64{2}, [][]Test_Field_Node{fns[:]}, [][][]u8{bufs[:]}, .None)
 	defer delete(bad_stream)
 
+	dem_s, dserr := tape.demand_of({{tape.Name("s")}})
+	testing.expect_value(t, dserr, nil)
+	defer tape.destroy(&dem_s)
+
 	rec_f := arrow.records_open(bad_stream, .Elements, .Stream)
 	defer tape.destroy_records(&rec_f)
 	f_out: [2]tape.Record
-	f_ans: [2]tape.Span_Answer
-	fp := [1]tape.Step{tape.Name("s")}
-	fn_res := arrow.records_find(&rec_f, fp[:], f_out[:], f_ans[:])
+	f_docs: [2]tape.Document
+	fn_res := arrow.records_scan(&rec_f, &dem_s, f_out[:], f_docs[:])
 	testing.expect_value(t, fn_res, 0)
 	ff, fok := rec_f.err.(tape.Fault)
 	testing.expect(t, fok && ff.kind == .Bad_Char && ff.detail == 13 && ff.at > 0 && ff.at < u64(len(bad_stream)))
 
 	// 4. `records_scan` with `tolerate = {.Invalid_Utf8}` marks `.Tolerated` only on the row with invalid UTF-8.
-	dem_s, dserr := tape.demand_of({{tape.Name("s")}})
-	testing.expect_value(t, dserr, nil)
-	defer tape.destroy(&dem_s)
-
 	rec_tol := arrow.records_open(bad_stream, .Elements, .Stream, {tolerate = {.Invalid_Utf8}})
 	defer tape.destroy_records(&rec_tol)
 	tol_n := arrow.records_scan(&rec_tol, &dem_s, out_meta[:2], out_docs[:2])
@@ -136,10 +135,10 @@ arrow_records_scan_fast_flat_and_find_utf8 :: proc(t: ^testing.T) {
 }
 
 @(test)
-arrow_find_null_map_key_and_budget_memory :: proc(t: ^testing.T) {
+arrow_null_map_key_and_budget_memory :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. `find` on a Map with a null Utf8 key matches `build` (`""` empty string key).
+	// 1. `build` on a Map with a null Utf8 key resolves it to `""` empty string key.
 	entry_fields := [2]arrow.Field{
 		{name = "key", kind = .Utf8, nullable = true},
 		{name = "value", kind = .Int, bit_width = 64, is_signed = true, nullable = false},
@@ -171,13 +170,6 @@ arrow_find_null_map_key_and_budget_memory :: proc(t: ^testing.T) {
 	doc, berr := arrow.build(s, .Stream)
 	testing.expect_value(t, berr, nil)
 	defer tape.destroy(&doc)
-
-	// `find` for `[0].m[""]` must find value 42, matching `build`.
-	path_empty := [3]tape.Step{tape.Index(0), tape.Name("m"), tape.Name("")}
-	ans, ferr := arrow.find(s, path_empty[:], .Stream)
-	testing.expect_value(t, ferr, nil)
-	testing.expect_value(t, ans.outcome, tape.Presence.Found)
-	testing.expect_value(t, ans.kind, tape.Kind.Number)
 
 	r := tape.Reader{doc = &doc}
 	row0, _ := tape.element(r, tape.ROOT, 0)
@@ -235,7 +227,7 @@ arrow_range_filter_count_and_flat_chunk :: proc(t: ^testing.T) {
 	strings.write_byte(&sb, ']')
 	jdoc, jerr := json.build(transmute([]u8)strings.to_string(sb))
 	testing.expect_value(t, jerr, nil)
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 
 	ipc, _, werr := arrow.write(&jdoc, .File, {}, {batch_rows = 20})
 	testing.expect_value(t, werr, nil)
@@ -286,26 +278,15 @@ arrow_range_filter_count_and_flat_chunk :: proc(t: ^testing.T) {
 	testing.expect_value(t, r2.err, nil)
 	testing.expect_value(t, got2, 60)
 
-	// Flat batch chunk view yields 60 rows across 3 batches.
-	r3 := arrow.records_open_range(ipc, 0, 3, nil, .Elements, .File)
-	defer tape.destroy_records(&r3)
-	col_names := [2]string{"id", "missing_col"}
-	buf0: [16]tape.Node
-	buf1: [16]tape.Node
-	col_bufs := [2][]tape.Node{buf0[:], buf1[:]}
-	out_cols: [2][]tape.Node
+	// Fused batch scan yields 60 rows across 3 batches.
+	bcols := [1]tape.Batch_Col{{name = "id"}}
 	total_flat := 0
-	for {
-		chunk, has_chunk, supported := arrow.records_next_flat_chunk(&r3, col_names[:], col_bufs[:], out_cols[:], 16)
-		testing.expect(t, supported)
-		if !has_chunk {
-			break
-		}
-		testing.expect_value(t, len(chunk.cols[0]), chunk.num_rows)
-		testing.expect(t, chunk.cols[1] == nil)
-		total_flat += chunk.num_rows
+	count_sink :: proc(ctx: rawptr, batch: ^tape.Column_Batch) -> bool {
+		(^int)(ctx)^ += batch.nrows
+		return true
 	}
-	testing.expect_value(t, r3.err, nil)
+	handled, aerr := arrow.agg_scan_batches(ipc, 0, 3, nil, .File, {}, bcols[:], count_sink, &total_flat)
+	testing.expect(t, handled && aerr == nil)
 	testing.expect_value(t, total_flat, 60)
 
 	// `batch_count` and `count_rows` reject `opts.pieces != nil` cleanly.

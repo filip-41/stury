@@ -23,7 +23,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			testing.expectf(t, strings.contains(r.stdout, e.name), "completions %s missing format %q", sh, e.name)
 		}
 		for tok in ([?]string{
-			"check", "validate", "fmt", "edit", "diff", "schema", "config", "serve", "completions",
+			"check", "fmt", "edit", "diff", "schema", "config", "serve", "completions",
 			"socket", "max-cache", "allow-files",
 			"infer", "sample", "odin",
 			"table", "markdown", "ndjson", "jsonl",
@@ -36,9 +36,9 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			"baseline", "update-baseline", "no-baseline", "baseline-root",
 			"jsonpath", "sql", "no-config", "path-out", "jq", "xpath", "css", "repl",
 			"arrow", "arrow:stream", "parquet",
-			"xlsx", "ods", "sheet", "all-sheets",
+			"xlsx", "ods", "all-sheets",
 			"dotenv", "ini", "hcl",
-			"edit-anchors", "edit-docs", "doc-where", "range",
+			"edit-anchors", "doc-where", "range",
 			"yaml-schema", "out-yaml-schema",
 			"with-attrs", "reject allow", "explain-analyze",
 			"no-format",
@@ -67,14 +67,12 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 				"_stury_from_formats()", "_stury_to_formats()", "compadd -a fmts",
 				":format:_stury_from_formats", ":format:_stury_to_formats",
 				"*--glob=", "*--arg[", "_stury()",
-				`'\''all'\'' permits doc-count changes`,
 				"--out-yaml-schema=[", ":dialect:(core json 1.1)",
-				"in-band structured error envelopes",
+				"Emit error events instead of stopping (requires --stream)",
 			}) {
 				testing.expectf(t, strings.contains(r.stdout, tok), "zsh missing %q", tok)
 			}
 			testing.expect(t, !strings.contains(r.stdout, "--arg=["), r.stdout)
-			testing.expect(t, !strings.contains(r.stdout, `; 'all' permits doc-count changes`), r.stdout)
 			// Verify every zsh flag spec line has no unescaped `'`.
 			zit := r.stdout
 			for line in strings.split_lines_iterator(&zit) {
@@ -89,17 +87,15 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			for tok in ([?]string{
 				"complete -c stury", "-l sql", "-l path-out", "-l table",
 				"and not __fish_seen_subcommand_from bash zsh fish",
-				"check validate; and not __fish_seen_subcommand_from schema",
-				`\'all\' permits doc-count changes`,
+				"check; and not __fish_seen_subcommand_from help",
 				`(\\\\.\\pipe\\<name>)`,
 				"-l out-yaml-schema -x -a 'core json 1.1'",
-				"in-band structured error envelopes",
-				"__fish_seen_subcommand_from help; and not __fish_seen_subcommand_from check validate fmt edit diff inspect schema config serve completions sql jsonpath xpath css json jsonc json5 csv yaml xml html toml dotenv ini hcl cbor msgpack columnar sheet'",
+				"Emit error events instead of stopping (requires --stream)",
+				"__fish_seen_subcommand_from help; and not __fish_seen_subcommand_from check fmt edit diff inspect schema config serve completions sql jsonpath xpath css json jsonc json5 csv yaml xml html toml dotenv ini hcl cbor msgpack columnar sheet'",
 			}) {
 				testing.expectf(t, strings.contains(r.stdout, tok), "fish missing %q", tok)
 			}
 			testing.expect(t, !strings.contains(r.stdout, "set -l "), r.stdout)
-			testing.expect(t, !strings.contains(r.stdout, `; 'all' permits doc-count changes`), r.stdout)
 			// Verify every fish `-d '...'` description has no unescaped single quote inside.
 			fit := r.stdout
 			for line in strings.split_lines_iterator(&fit) {
@@ -164,7 +160,7 @@ help_topics_hidden_flags_and_flag_migrations :: proc(t: ^testing.T) {
 		{"yaml",     {"--yaml-schema", "--out-yaml-schema", "--encoding-lossy"}, {"--delimiter"}},
 		{"xml",      {"--xinclude"}, {"--delimiter", "--xpath-ns"}},
 		{"html",     {"--infer"}, {"--root"}},
-		{"sheet",    {"--sheet", "--table", "--range", "--overwrite-formulas"}, {"--infer", "--encoding-lossy"}},
+		{"sheet",    {"--all-sheets", "--header-row", "--overwrite-formulas"}, {"--infer", "--encoding-lossy", "--sheet", "--defined-name"}},
 		{"parquet",  {"Parquet / Arrow"}, nil},
 		{"xlsx",     {"XLSX / ODS"}, nil},
 		{"json",     nil, nil},
@@ -213,7 +209,7 @@ help_topics_hidden_flags_and_flag_migrations :: proc(t: ^testing.T) {
 	for sh in ([?]Sub_Help{
 		{{"check", "--help"}, {"Tolerances:\n", "Checks/CI:\n", "--table"}, nil},
 		{{"fmt", "--help"},   {"Modes:\n"}, nil},
-		{{"edit", "--help"},  {"--edit-anchors", "--edit-docs", "--doc-where"}, nil},
+		{{"edit", "--help"},  {"--edit-anchors", "--doc-where"}, {"--edit-docs"}},
 		{{"diff", "--help"},  {"--emit-patch", "--emit-merge-patch"}, {"--patch", "--merge-patch"}},
 	}) {
 		r := invoke(sh.args); defer run_out_destroy(&r)
@@ -232,13 +228,7 @@ help_topics_hidden_flags_and_flag_migrations :: proc(t: ^testing.T) {
 		for sh in ([3]string{"bash", "zsh", "fish"}) {
 			r := invoke({"completions", sh}); defer run_out_destroy(&r)
 			for tok in hidden {
-				if sh == "bash" && (tok == "--plan-out" || tok == "--plan-file") {
-					needle := strings.concatenate({tok, " "}, context.temp_allocator)
-					needle_q := strings.concatenate({tok, "\""}, context.temp_allocator)
-					testing.expectf(t, !strings.contains(r.stdout, needle) && !strings.contains(r.stdout, needle_q), "completions %s still offers hidden %s", sh, tok)
-				} else {
-					testing.expectf(t, !strings.contains(r.stdout, tok), "completions %s still lists hidden %s", sh, tok)
-				}
+				testing.expectf(t, !strings.contains(r.stdout, tok), "completions %s still lists hidden %s", sh, tok)
 			}
 		}
 		expect_cli(t, {"-b", "-c", ".a"}, stdin_text = `{"a":1}`, want_stdout = "1\n")
@@ -260,10 +250,10 @@ help_topics_hidden_flags_and_flag_migrations :: proc(t: ^testing.T) {
 			want:  string,
 		}
 		for mc in ([?]Mig_Case{
-			{{"diff", "--patch", a_p, b_p}, nil, "--emit-patch"},
-			{{"diff", "--merge-patch", a_p, b_p}, nil, "--emit-merge-patch"},
+			{{"diff", "--patch", a_p, b_p}, nil, "only applies to edit"},
+			{{"diff", "--merge-patch", a_p, b_p}, nil, "only applies to edit"},
 			{{"diff", "--schema", a_p, b_p}, nil, "schema diff"},
-			{{"--json", "."}, `{}`, "--report ndjson"},
+			{{"--json", "."}, `{}`, "Unknown option"},
 			{{"check", "--explain"}, "{}\n", "--explain-config"},
 			{{"fmt", "--explain"}, "{}\n", "--explain-config"},
 			{{"--explain-config", "-c", "."}, "{}\n", "(use --explain for queries)"},
@@ -272,18 +262,16 @@ help_topics_hidden_flags_and_flag_migrations :: proc(t: ^testing.T) {
 			{{"fmt", "--explain-analyze"}, "{}\n", ""},
 			{{"config", "--check", "--config", bad_cfg}, nil, "merge_keys"},
 			{{"schema", "--schema", a_p, "diff", a_p, b_p}, nil, "schema diff"},
-			{{"diff", "--json", a_p, b_p}, nil, "--report ndjson"},
-			{{"check", "--report", "ndjson"}, "{}\n", "--report ndjson only applies to diff"},
+			{{"diff", "--json", a_p, b_p}, nil, "Unknown option"},
+			{{"check", "--report", "ndjson"}, "{}\n", "invalid --report"},
 			{{"diff", "--emit-patch", "--emit-merge-patch", a_p, b_p}, nil, "mutually exclusive"},
 			{{"diff", "--patc", a_p, b_p}, nil, "--emit-patch"},
 			{{"config", "--check", "--config", cfg2}, nil, "/check/report"},
-			{{"diff", patch_eq, a_p, b_p}, nil, "--emit-patch"},
-			{{"diff", "--old-schema", a_p, a_p, b_p}, nil, "exactly one data file"},
-			{{"diff", "--old-schema", a_p, "--new-schema", b_p, a_p}, nil, "no positional files"},
+			{{"diff", patch_eq, a_p, b_p}, nil, "only applies to edit"},
 			{{"diff", "-s", "a.json", "b.json"}, nil, "-s/--slurp does not apply to diff"},
 			{{"fmt", "--max-steps", "10", "a.json"}, nil, "--max-steps cannot be combined with fmt"},
 			{{"inspect", "--slurp", "a.csv"}, nil, "-s/--slurp does not apply to inspect"},
-			{{"edit", "--table", "users", "."}, `{"id":1}`, ""},
+			{{"edit", "--table", "users", "."}, `{"id":1}`, "--table only applies"},
 		}) {
 			expect_cli(t, mc.args, stdin_text = mc.stdin, want_code = 2, stderr_contains = mc.want)
 		}

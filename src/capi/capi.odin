@@ -110,7 +110,6 @@ Arena :: struct {
 }
 
 Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t) -> bool
-Jsonpath_Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t, norm_path: [^]u8, norm_path_len: c.size_t) -> bool
 
 #assert(len(engine.Format_Id) == 27)
 #assert(len(tape.Cap) == 6)

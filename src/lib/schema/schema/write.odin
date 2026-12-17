@@ -8,7 +8,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
 @(private)
-DIALECT_URI :: "https://raw.githubusercontent.com/filip-41/stury/main/core/schema/meta/stury/format-assertion.json"
+DIALECT_URI :: "https://raw.githubusercontent.com/filip-41/stury/main/src/lib/schema/schema/meta/stury/format-assertion.json"
 
 @(private = "file")
 INLINE_USES :: 1024

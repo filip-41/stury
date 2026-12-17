@@ -19,7 +19,7 @@ Records :: struct {
 	rg_idx:        int,
 	rg_end:        int,          // exclusive upper RowGroup bound (-1 = all RGs)
 	row_in_rg:     int,
-	filter:        ^Stat_Filter, // optional borrowed pushdown filter (caller keeps alive)
+	filter:        ^tape.Col_Filter, // optional borrowed pushdown filter (caller keeps alive)
 	steps:         u64,
 	rg_lo:         int,
 	bytes_pruned:  u64,
@@ -115,11 +115,11 @@ records_open :: proc(src: []u8, framing := tape.Framing.Elements, spec := Spec.P
 	return r
 }
 
-// Opens a streaming row reader over RowGroups `[rg_lo, rg_hi)` (exclusive) with an optional borrowed `Stat_Filter`.
+// Opens a streaming row reader over RowGroups `[rg_lo, rg_hi)` (exclusive) with an optional borrowed `tape.Col_Filter`.
 records_open_range :: proc(
 	src: []u8,
 	rg_lo, rg_hi: int,
-	filter: ^Stat_Filter = nil,
+	filter: ^tape.Col_Filter = nil,
 	framing := tape.Framing.Elements,
 	spec := Spec.Parquet,
 	opts := Options{},
@@ -322,41 +322,21 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	return 0
 }
 
-// Finds `path` inside each streamed row (for uncompressed flat columns; refuses compressed/encoded where no raw span exists).
+// Reads the next row record boundaries of `r` into `out`.
 @(require_results)
-records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> int {
-	_ = read
+records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
 	if !records_ensure_init(r, allocator) {
 		return 0
 	}
 	f := &FORMATS[r.spec]
-	if !tape.path_dups(f, r.opts) {
+	if !tape.validate_dups(f, r.opts) {
 		r.err, r.at = tape.Bad_Option{"dups"}, .Done
 		return 0
 	}
-	limit := min(len(out), len(answers))
+	limit := len(out)
 	if limit == 0 {
 		return 0
 	}
-	stack_path: [8]tape.Step
-	full_path: []tape.Step
-	heap_path: []tape.Step
-	if len(path) > 0 {
-		if 1 + len(path) <= len(stack_path) {
-			full_path = stack_path[:1 + len(path)]
-		} else {
-			hp, perr := make([]tape.Step, 1 + len(path), allocator)
-			if perr != nil {
-				r.err, r.at = perr, .Done
-				return 0
-			}
-			heap_path = hp
-			full_path = hp
-		}
-		copy(full_path[1:], path)
-	}
-	defer delete(heap_path, allocator)
-
 	filled := 0
 	for filled < limit && r.rg_idx < r.rg_end {
 		rg := &r.meta.row_groups[r.rg_idx]
@@ -367,26 +347,7 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 		}
 		lo := u64(max(rg.file_offset, 0))
 		hi := lo + u64(max(rg.total_compressed_size, 0))
-		if len(path) == 0 {
-			out[filled] = {lo = lo, hi = hi}
-			answers[filled] = {lo = lo, hi = hi, kind = .Object, outcome = .Found}
-			filled += 1
-			r.row_in_rg += 1
-			r.index += 1
-			continue
-		}
-		if r.index > u64(max(int)) {
-			r.err, r.at = tape.Exceeded{at = 0, kind = .Nodes}, .Done
-			return filled
-		}
-		full_path[0] = tape.Index(int(r.index))
-		ans, ferr := find_in_meta(r.src, &r.meta, &r.tree, full_path, f, r.opts, allocator)
-		if ferr != nil {
-			r.err, r.at = ferr, .Done
-			return filled
-		}
 		out[filled] = {lo = lo, hi = hi}
-		answers[filled] = ans
 		filled += 1
 		r.row_in_rg += 1
 		r.index += 1

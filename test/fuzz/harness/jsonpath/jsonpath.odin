@@ -140,7 +140,10 @@ run_jsonpath :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 	}
 	defer delete(ctx_gen.tmp)
 	defer delete(ctx_gen.stream)
-	end_gen := jsonpath.eval(prog, &h, root, jp_emit_cb, &ctx_gen, {want_paths = want_np, budget = budget})
+	run_gen: jsonpath.Run
+	jsonpath.run_init(&run_gen, prog, &h, {want_paths = want_np, budget = budget})
+	defer jsonpath.run_destroy(&run_gen)
+	end_gen := jsonpath.run_value(&run_gen, root, jp_emit_cb, &ctx_gen)
 
 	// 2. Fast-shape evaluator (`steps == 0`) differential check on small inputs.
 	if len(src) <= 4096 && end_gen == .Done && !ctx_gen.hit_cap {
@@ -155,7 +158,10 @@ run_jsonpath :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 		}
 		defer delete(ctx_fast.tmp)
 		defer delete(ctx_fast.stream)
-		end_fast := jsonpath.eval(prog, &h, root, jp_emit_cb, &ctx_fast, {want_paths = want_np, budget = {depth = 64}})
+		run_fast: jsonpath.Run
+		jsonpath.run_init(&run_fast, prog, &h, {want_paths = want_np, budget = {depth = 64}})
+		defer jsonpath.run_destroy(&run_fast)
+		end_fast := jsonpath.run_value(&run_fast, root, jp_emit_cb, &ctx_fast)
 		if end_fast == .Done && !ctx_fast.hit_cap && !bytes.equal(ctx_gen.stream[:], ctx_fast.stream[:]) {
 			fc.fuzz_abort("jsonpath: fast-shape vs general evaluator mismatch (fast=%d vs gen=%d bytes)", len(ctx_fast.stream), len(ctx_gen.stream))
 		}

@@ -6,10 +6,7 @@ import "core:strconv"
 import "core:strings"
 
 @(private = "file", optimization_mode = "favor_size")
-flag_value_hint :: proc "contextless" (f: Comp_Flag, scope := Comp_Scope.Root) -> string {
-	if f.long == "range" && scope == .Fmt {
-		return "<L:C-L:C>"
-	}
+flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
 	if f.hint != "" {
 		return f.hint
 	}
@@ -149,10 +146,10 @@ write_table_row :: proc(w: io.Writer, lhs, desc: string, col, width: int) -> boo
 }
 
 @(private = "file", optimization_mode = "favor_size")
-write_flag_row :: proc(w: io.Writer, f: Comp_Flag, col, width: int, scope := Comp_Scope.Root) -> bool {
+write_flag_row :: proc(w: io.Writer, f: Comp_Flag, col, width: int) -> bool {
 	if f.long == "" { return true }
 	buf: [64]u8
-	vh := flag_value_hint(f, scope)
+	vh := flag_value_hint(f)
 	sep := " " if vh != "" else ""
 	lhs: string
 	if f.short != "" {
@@ -179,7 +176,7 @@ write_scope_flags :: proc(w: io.Writer, scope: Comp_Scope, width: int, topic := 
 				if _, err := io.write_string(w, ROOT_GROUP_TITLES[g]); err != .None { return false }
 				wrote_head = true
 			}
-			if !write_flag_row(w, f, col, width, scope) { return false }
+			if !write_flag_row(w, f, col, width) { return false }
 		}
 	}
 	return true
@@ -225,7 +222,7 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 		return long == "with-attrs" || long == "infer"
 	case .Sheet:
 		switch long {
-		case "sheet", "defined-name", "out-sheet", "all-sheets", "header-row", "table", "range", "overwrite-formulas", "skip-hidden-sheets", "skip-hidden-rows", "skip-hidden-cols", "fill-merged", "xlsx-freeze-header", "xlsx-autofilter", "xlsx-auto-width", "xlsx-shared-strings", "no-header", "out-no-header":
+		case "out-sheet", "all-sheets", "header-row", "overwrite-formulas", "skip-hidden-sheets", "skip-hidden-rows", "skip-hidden-cols", "fill-merged", "xlsx-freeze-header", "xlsx-autofilter", "xlsx-auto-width", "xlsx-shared-strings", "no-header", "out-no-header":
 			return true
 		}
 	}
@@ -248,7 +245,7 @@ write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool 
 	case .Cbor:     head = "CBOR (RFC 8949: cbor, cbor:preferred, cbor:deterministic, cbor:length_first) binary input and output\n"
 	case .Msgpack:  head = "MessagePack (msgpack, msgpack:compact) binary input and output\n"
 	case .Columnar: head = "Parquet / Arrow IPC input and output\n"
-	case .Sheet:    head = "XLSX / ODS (and XLSM) spreadsheet input and output\n"
+	case .Sheet:    head = "XLSX / ODS (and XLSM) spreadsheet input and output\nSelect a sheet, table, range, or defined name per source via path#Sheet, path#table:Name, path#A1:D10, or path#name:Name.\n"
 	}
 	if head == "" { return true }
 	if !write_wrapped_lines(w, head, width) { return false }
@@ -277,7 +274,7 @@ write_concise_root_flags :: proc(w: io.Writer, width: int) -> bool {
 		     "from-file", "sql", "jsonpath", "xpath", "css", "repl", "follow", "each",
 		     "where", "explain", "sort-keys", "color-output", "monochrome-output",
 		     "exit-status", "threads", "version", "help":
-			if !write_flag_row(w, f, col, width, .Root) { return false }
+			if !write_flag_row(w, f, col, width) { return false }
 		}
 	}
 	return true
@@ -291,9 +288,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 		case .Check: sub = "check"
 		case .Fmt:   sub = "fmt"
 		case .Schema:
-			if schema_verb == .Check {
-				sub = "schema check"
-			} else if schema_verb == .Infer {
+			if schema_verb == .Infer {
 				sub = "schema infer"
 			}
 		}
@@ -323,13 +318,12 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 	case .Schema:
 		switch schema_verb {
 		case .None:
-			if !write_wrapped_lines(w, "Usage: stury schema <infer|sample|odin|check|diff> [options] ...\n", eff_w) { return false }
+			if !write_wrapped_lines(w, "Usage: stury schema <infer|sample|odin|diff> [options] ...\n", eff_w) { return false }
 			if !write_cmd_table(w, "Subcommands:\n", COMP_SCHEMA_VERBS[:], eff_w) { return false }
 			return write_wrapped_lines(w, "Use stury help schema <subcommand> or stury schema <subcommand> --help.\n", eff_w)
 		case .Infer:  return write_scoped_help(w, HELP_SCHEMA_INFER_HEAD, .Infer, HELP_CSV_NOTE, eff_w)
 		case .Sample: return write_scoped_help(w, HELP_SCHEMA_SAMPLE_HEAD, .Sample, "", eff_w)
 		case .Odin:   return write_scoped_help(w, HELP_SCHEMA_ODIN_HEAD, .Odin, "", eff_w)
-		case .Check:  return write_scoped_help(w, "Alias of 'stury check'.\n" + HELP_CHECK_HEAD, .Check, HELP_CHECK_FOOT, eff_w)
 		case .Diff:   return write_scoped_help(w, HELP_SCHEMA_DIFF_HEAD, .Schema_Diff, HELP_SCHEMA_DIFF_FOOT, eff_w)
 		}
 	case .Run:
@@ -367,7 +361,7 @@ HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, INI, HCL, XML, CSV/
         stury help <sql|jsonpath|xpath|css>
         stury help <json|csv|yaml|xml|html|toml|columnar|sheet>
         stury help <dotenv|ini|hcl|cbor|msgpack>
-        stury help schema <infer|sample|odin|check|diff>
+        stury help schema <infer|sample|odin|diff>
 `
 
 @(private = "file")
@@ -397,18 +391,16 @@ HELP_EDIT_HEAD :: `Usage: stury edit [options] <jq filter> [file...]
 @(private = "file")
 HELP_EDIT_FOOT :: `Notes:
   On multi-document streams (YAML '---', concatenated JSON), edit runs per document and refuses if any document yields != 1 output.
-  Pass --edit-docs N (or A-B,C) to edit only selected 0-based documents while leaving others byte-for-byte untouched, or --edit-docs all to allow dropping/expanding documents.
   Use date("...") in jq filters to construct native TOML date/time literals.
 `
 
 @(private = "file")
 HELP_DIFF_HEAD :: `Usage: stury diff [options] <old> <new>
        stury schema diff [--compat backward|forward|full] [--allow-unknown] <old> <new>   (schema compatibility)
-       stury diff --old-schema <file> --new-schema <file> [options]
 `
 
 @(private = "file")
-HELP_DIFF_FOOT :: "Note: --old-schema/--new-schema (and 'stury schema diff') accept JSON Schema, SQL DDL (.sql/.ddl), XSD (.xsd), and DTD (.dtd). Use --report ndjson for machine-readable (NDJSON) diff output.\n"
+HELP_DIFF_FOOT :: "Note: 'stury schema diff' accepts JSON Schema, SQL DDL (.sql/.ddl), XSD (.xsd), and DTD (.dtd). Use --report json for machine-readable diff output.\n"
 
 @(private = "file")
 HELP_INSPECT_HEAD :: `Usage: stury inspect [options] [file...]
@@ -428,9 +420,7 @@ HELP_SCHEMA_SAMPLE_HEAD :: "Usage: stury schema sample [options] <schema>\n"
 HELP_SCHEMA_ODIN_HEAD :: "Usage: stury schema odin [options] <schema>\n"
 
 @(private = "file")
-HELP_SCHEMA_DIFF_HEAD :: `Usage: stury schema diff [options] <old> <new>
-       stury schema diff [options] --old-schema <file> --new-schema <file>
-`
+HELP_SCHEMA_DIFF_HEAD :: "Usage: stury schema diff [options] <old> <new>\n"
 
 @(private = "file")
 HELP_SCHEMA_DIFF_FOOT :: "Note: Accepts JSON Schema, SQL DDL (.sql/.ddl), XSD (.xsd), and DTD (.dtd).\n"
@@ -445,10 +435,9 @@ Examples:
 `
 
 @(private = "file")
-HELP_CONFIG_HEAD :: `Usage: stury config [--check|--json] [options]
+HELP_CONFIG_HEAD :: `Usage: stury config [--check|--to json] [options]
        stury config schema [-o <file>]
-       stury config init [-o <file>]
-Print, validate, initialize, or export the JSON Schema for stury.toml.
+Print, validate, or export the JSON Schema for stury.toml.
 `
 
 @(private = "file")

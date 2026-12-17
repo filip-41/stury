@@ -8,7 +8,7 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Auxiliary source loading, demand narrowing, and hash-index extraction helpers.
+// Auxiliary source loading and demand narrowing helpers.
 
 @(private)
 destroy_aux_binding :: proc(b: ^Aux_Binding) {
@@ -17,7 +17,6 @@ destroy_aux_binding :: proc(b: ^Aux_Binding) {
 	}
 	alloc := b.allocator if b.allocator.procedure != nil else context.allocator
 	delete(b.name, alloc)
-	delete(b.index_key, alloc)
 	switch b.kind {
 	case .None:
 	case .Single_Doc:
@@ -34,47 +33,8 @@ destroy_aux_binding :: proc(b: ^Aux_Binding) {
 			}
 		}
 		delete(b.docs, alloc)
-	case .Record_Members:
-		for &m in b.members {
-			delete(m.key, alloc)
-			tape.destroy(&m.doc)
-		}
-		delete(b.members, alloc)
 	}
 	b^ = {}
-}
-
-@(private)
-hash_index_add_doc :: proc(idx: ^query.Hash_Index, h: ^query.Heap, d: tape.Document, field: string) -> query.Status {
-	if len(d.nodes) == 0 {
-		return .Ok
-	}
-	row := query.document_value(h, d, owned = false) or_return
-	defer query.release(h, row)
-	key, has_key, ks := extract_aux_row_key(h, row, field)
-	defer query.release(h, key)
-	if ks != .Ok {
-		return ks
-	}
-	if has_key {
-		return query.hash_index_add(idx, key, row)
-	}
-	return .Ok
-}
-
-@(private = "file")
-extract_aux_row_key :: proc(h: ^query.Heap, row: query.Value, field: string) -> (key: query.Value, ok: bool, status: query.Status) {
-	if field == "" {
-		return query.retain(row), true, .Ok
-	}
-	if query.type_of(row) != .Object {
-		return query.ABSENT, false, .Ok
-	}
-	v, s := query.member(h, row, field)
-	if s != .Ok || v.kind == .Absent {
-		return query.ABSENT, false, s
-	}
-	return v, true, .Ok
 }
 
 @(private)
@@ -87,16 +47,7 @@ load_one_aux_source :: proc(plan: ^query.Plan, s: Aux_Source, alloc: runtime.All
 	if nerr != nil {
 		return {}, {err = .No_Memory, read_err = nerr}
 	}
-	key_copy: string
-	if s.index_by_key != "" {
-		kerr: runtime.Allocator_Error
-		key_copy, kerr = strings.clone(s.index_by_key, alloc)
-		if kerr != nil {
-			delete(name_copy, alloc)
-			return {}, {err = .No_Memory, read_err = kerr}
-		}
-	}
-	b := Aux_Binding{name = name_copy, spec = entry.spec, index_key = key_copy, allocator = alloc}
+	b := Aux_Binding{name = name_copy, spec = entry.spec, allocator = alloc}
 	cleanup := true
 	defer if cleanup {
 		destroy_aux_binding(&b)
@@ -110,18 +61,8 @@ load_one_aux_source :: proc(plan: ^query.Plan, s: Aux_Source, alloc: runtime.All
 		return b, {}
 	}
 
-	has_cap := false
-	max_recs := u64(0)
-	if has_named && aux_named.has_max_records {
-		has_cap = true
-		max_recs = aux_named.max_records
-	}
-	if s.has_max_records {
-		if !has_cap || s.max_records < max_recs {
-			has_cap = true
-			max_recs = s.max_records
-		}
-	}
+	has_cap := has_named && aux_named.has_max_records
+	max_recs := aux_named.max_records if has_cap else u64(0)
 
 	is_tabular := .Tabular_Header in entry.caps
 	is_columnar := .Columnar_Buffered_Write in entry.caps
@@ -139,14 +80,7 @@ load_aux_single_doc :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source,
 	if aux_dem != nil && aux_dem.mode == .Partial && entry.supports_scan && !dups_needs_build(entry, s.opts.dups) && s.opts.dups != .First {
 		ro := s.opts
 		ro.runner = nil
-		dem, dem_owned, derr := prepare_single_aux_demand(aux_dem, s.index_by_key, alloc)
-		if derr != nil {
-			return {err = .No_Memory, read_err = derr}
-		}
-		defer if dem_owned {
-			tape.destroy_demand(&dem)
-		}
-		doc, ser := scan(s.src, &dem, entry.spec, {}, ro, alloc)
+		doc, ser := scan(s.src, &aux_dem.demand, entry.spec, {}, ro, alloc)
 		if ser != nil {
 			return {err = tape_err_kind(ser), read_err = ser}
 		}
@@ -204,94 +138,6 @@ aux_all_mismatched :: proc(doc: ^tape.Document, paths: []query.Demand_Path) -> b
 		}
 	}
 	return false
-}
-
-@(private = "file")
-prepare_single_aux_demand :: proc(aux_dem: ^query.Source_Demand, index_by_key: string, alloc: runtime.Allocator) -> (dem: tape.Demand, owned: bool, err: runtime.Allocator_Error) {
-	if index_by_key == "" {
-		return aux_dem.demand, false, nil
-	}
-	prefix_end, matched_pi := 0, -1
-	outer: for p, pi in aux_dem.paths {
-		for step, si in p.steps {
-			if _, is_all := step.(tape.All); is_all {
-				prefix_end, matched_pi = si, pi
-				break outer
-			}
-		}
-	}
-	prefix := aux_dem.paths[matched_pi].steps[:prefix_end] if matched_pi >= 0 else nil
-	if matched_pi >= 0 && prefix_end > 0 {
-		for p in aux_dem.paths {
-			for step in p.steps {
-				if _, is_all := step.(tape.All); is_all {
-					if !tape.steps_prefix(prefix, p.steps) {
-						prefix = nil
-					}
-					break
-				}
-			}
-			if prefix == nil {
-				break
-			}
-		}
-	}
-
-	key_steps := make([]tape.Step, len(prefix) + 2, alloc) or_return
-	defer delete(key_steps, alloc)
-	copy(key_steps[:len(prefix)], prefix)
-	key_steps[len(prefix)] = tape.All{}
-	key_steps[len(prefix) + 1] = tape.Name(index_by_key)
-
-	for p in aux_dem.paths {
-		if tape.steps_equal(p.steps, key_steps) && p.grain == .Whole && p.limit == 0 {
-			return aux_dem.demand, false, nil
-		}
-	}
-
-	n := len(aux_dem.paths)
-	raw_steps := make([][]tape.Step, n + 1, alloc) or_return
-	defer delete(raw_steps, alloc)
-	grains := make([]tape.Grain, n + 1, alloc) or_return
-	defer delete(grains, alloc)
-	limits := make([]int, n + 1, alloc) or_return
-	defer delete(limits, alloc)
-	for p, i in aux_dem.paths {
-		raw_steps[i], grains[i], limits[i] = p.steps, p.grain, p.limit
-	}
-	raw_steps[n], grains[n], limits[n] = key_steps, .Whole, 0
-	d := tape.demand_of(raw_steps, grains, limits, aux_dem.facts, alloc) or_return
-	return d, true, nil
-}
-
-@(private = "file")
-push_aux_record :: proc(
-	docs_dyn: ^[dynamic]tape.Document,
-	members_dyn: ^[dynamic]Aux_Member,
-	is_members: bool,
-	fmt_ptr: ^tape.Format,
-	src: []u8,
-	r_info: tape.Record,
-	doc: tape.Document,
-	alloc: runtime.Allocator,
-) -> Aux_Load_Result {
-	d := doc
-	if is_members {
-		key_str, kok := tape.node_text_read(fmt_ptr, src, r_info.key, alloc)
-		if !kok {
-			tape.destroy(&d)
-			return {err = .No_Memory}
-		}
-		if _, aerr := append(members_dyn, Aux_Member{key = key_str, doc = d}); aerr != nil {
-			delete(key_str, alloc)
-			tape.destroy(&d)
-			return {err = .No_Memory, read_err = aerr}
-		}
-	} else if _, aerr := append(docs_dyn, d); aerr != nil {
-		tape.destroy(&d)
-		return {err = .No_Memory, read_err = aerr}
-	}
-	return {}
 }
 
 @(private = "file")
@@ -433,9 +279,8 @@ load_aux_json_lines_parallel :: proc(
 
 		out_recs: [RECORD_BATCH_SIZE]tape.Record = ---
 		batch_docs: [RECORD_BATCH_SIZE]tape.Document = ---
-		answers: [RECORD_BATCH_SIZE]tape.Span_Answer = ---
 		for {
-			n := json.records_scan(&lr, j.rec_dem, out_recs[:], batch_docs[:], {}, lalloc) if j.use_scan else json.records_find(&lr, nil, out_recs[:], answers[:], {}, lalloc)
+			n := json.records_scan(&lr, j.rec_dem, out_recs[:], batch_docs[:], {}, lalloc) if j.use_scan else json.records_next(&lr, out_recs[:], lalloc)
 			if n == 0 {
 				break
 			}
@@ -507,7 +352,7 @@ load_aux_framed :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source, aux
 	}
 	ro := s.opts
 	ro.runner = nil
-	use_scan, rec_dem, dem_owned, dem_err := prepare_framed_aux_demand(aux_dem, s.framing, s.index_by_key, entry, ro.dups, alloc)
+	use_scan, rec_dem, dem_owned, dem_err := prepare_framed_aux_demand(aux_dem, s.framing, entry, ro.dups, alloc)
 	if dem_err != nil {
 		return {err = .No_Memory, read_err = dem_err}
 	}
@@ -553,15 +398,13 @@ load_aux_framed :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source, aux
 		return {err = tape_err_kind(recs.err), read_err = recs.err}
 	}
 
-	is_members := s.framing == .Members
 	if has_cap && max_recs == 0 {
-		b.kind = .Record_Members if is_members else .Record_Array
+		b.kind = .Record_Array
 		return {}
 	}
-	use_slab := !is_members && s.opts.budget.memory == 0
+	use_slab := s.opts.budget.memory == 0
 	docs_dyn: [dynamic]tape.Document
-	members_dyn: [dynamic]Aux_Member
-	docs_dyn.allocator, members_dyn.allocator = alloc, alloc
+	docs_dyn.allocator = alloc
 	slab_blocks: []tape.Worker_Record_Block
 	doc_alloc := alloc
 	if use_slab {
@@ -583,13 +426,10 @@ load_aux_framed :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source, aux
 			for &d in docs_dyn { tape.destroy(&d) }
 		}
 		delete(docs_dyn)
-		for &m in members_dyn { delete(m.key, alloc); tape.destroy(&m.doc) }
-		delete(members_dyn)
 	}
 
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
 	batch_docs: [RECORD_BATCH_SIZE]tape.Document
-	answers: [RECORD_BATCH_SIZE]tape.Span_Answer
 	scan_dem_ptr := &rec_dem if use_scan else &whole_dem
 	for {
 		want := RECORD_BATCH_SIZE
@@ -602,7 +442,7 @@ load_aux_framed :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source, aux
 				want = int(rem)
 			}
 		}
-		n := tape.records_scan(recs, scan_dem_ptr, out_recs[:want], batch_docs[:want], {}, alloc) if scan_records else tape.records_find(recs, nil, out_recs[:want], answers[:want], {}, alloc)
+		n := tape.records_scan(recs, scan_dem_ptr, out_recs[:want], batch_docs[:want], {}, alloc) if scan_records else tape.records_next(recs, out_recs[:want], alloc)
 		if n == 0 {
 			break
 		}
@@ -615,8 +455,9 @@ load_aux_framed :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source, aux
 			if merr != .None {
 				return {err = merr, read_err = mrerr}
 			}
-			if pres := push_aux_record(&docs_dyn, &members_dyn, is_members, entry.format, s.src, r_info, rec_doc, alloc); pres.err != .None {
-				return pres
+			if _, aerr := append(&docs_dyn, rec_doc); aerr != nil {
+				tape.destroy(&rec_doc)
+				return {err = .No_Memory, read_err = aerr}
 			}
 			b.records += 1
 		}
@@ -626,13 +467,9 @@ load_aux_framed :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source, aux
 	}
 
 	b.partial = use_scan
-	if is_members {
-		b.kind, b.members = .Record_Members, members_dyn[:]
-	} else {
-		b.kind, b.docs = .Record_Array, docs_dyn[:]
-		if use_slab {
-			b.blocks = slab_blocks
-		}
+	b.kind, b.docs = .Record_Array, docs_dyn[:]
+	if use_slab {
+		b.blocks = slab_blocks
 	}
 	clean_partial = false
 	return {}
@@ -642,7 +479,6 @@ load_aux_framed :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source, aux
 prepare_framed_aux_demand :: proc(
 	aux_dem: ^query.Source_Demand,
 	framing: Framing,
-	index_by_key: string,
 	entry: Format_Entry,
 	dups: tape.Duplicates,
 	alloc: runtime.Allocator,
@@ -656,7 +492,6 @@ prepare_framed_aux_demand :: proc(
 	defer delete(grains)
 
 	is_members := framing == .Members
-	key_step := [1]tape.Step{tape.Name(index_by_key)}
 
 	for p in aux_dem.paths {
 		if len(p.steps) == 0 {
@@ -685,10 +520,6 @@ prepare_framed_aux_demand :: proc(
 		}
 		append(&steps_list, rest) or_return
 		append(&grains, p.grain) or_return
-	}
-	if index_by_key != "" {
-		append(&steps_list, key_step[:]) or_return
-		append(&grains, tape.Grain.Whole) or_return
 	}
 	if len(steps_list) == 0 {
 		append(&steps_list, []tape.Step{}) or_return

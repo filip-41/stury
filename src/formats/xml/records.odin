@@ -127,16 +127,11 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	return records_validate_as(r, out, .Xml, true, allocator) if records_lax(r) else records_validate_as(r, out, .Xml, false, allocator)
 }
 
-// Reads the next records of `r` into `out`, and for each the first value `path` reaches in it into the same place of
-// `answers`, as `find` reads its bytes alone, with every offset from the text's first byte.
+// Reads the next records of `r` into `out`, with every offset from the text's first byte.
 @(require_results)
-records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> (n: int) {
-	if expanded_step(path) {
-		r.err, r.at = tape.Bad_Option{"path"}, .Done
-		return
-	}
+records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
 	if r.spec != .Xml { return }
-	return records_find_as(r, path, out, answers, .Xml, true, read, allocator) if records_lax(r) else records_find_as(r, path, out, answers, .Xml, false, read, allocator)
+	return records_next_as(r, out, .Xml, true, allocator) if records_lax(r) else records_next_as(r, out, .Xml, false, allocator)
 }
 
 // Reads the next records of `r` into `out`, and for each the document of its nodes the paths of `demand` reach into the
@@ -169,11 +164,11 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 }
 
 @(private = "file")
-records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
-	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
-		return record_walk(r, lo, LAX, h, regs, a, ctx, build.finder_hook)
+records_next_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
+	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+		return record_walk(r, lo, LAX, h, regs, a, ctx, hook.no_hook)
 	}
-	n := build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, respell, nil, record_frame, walk)
+	n := build.records_next(r, out, &FORMATS[S], &RULES, caller, record_frame, walk)
 	members_window_end(r)
 	return n
 }

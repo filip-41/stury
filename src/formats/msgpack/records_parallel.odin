@@ -307,11 +307,11 @@ concat_plan_window :: proc(r: ^tape.Records, limit: int, chunks: []tape.Record_C
 }
 
 @(private)
-records_find_parallel :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, cap: int, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> (int, bool) {
-	find_one :: #force_inline proc(lr: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read: tape.Read_Options, alloc: runtime.Allocator) -> int {
-		return records_find_one(lr, path, out, answers, S, LAX, read, alloc)
+records_next_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Record, cap: int, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> (int, bool) {
+	next_one :: #force_inline proc(lr: ^Records, out: []tape.Record, alloc: runtime.Allocator) -> int {
+		return records_next_one(lr, out, S, LAX, alloc)
 	}
-	return binary.records_find_concat_parallel(r, &FORMATS[S], path, out, answers, cap, S, read, caller, concat_plan_window, find_one)
+	return binary.records_next_concat_parallel(r, &FORMATS[S], out, cap, S, caller, concat_plan_window, next_one)
 }
 
 @(private)

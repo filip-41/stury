@@ -1,58 +1,14 @@
-// `html.load`, `html.load_fragment`, `html.dump`, and `html.dump_to` tests:
+// HTML5 `model.load_document` / `model.dump_document` + `html.write` tests:
 // full HTML5 documents and fragments, `.Group` repeated elements, `#text`, inference,
-// parity with `model.dump_document` + `html.write`, constraints, redaction, sinks, and OOM.
+// constraints, redaction, and sinks.
 package html_tests
 
-import "base:runtime"
 import "core:bytes"
-import "core:io"
-import "core:math"
 import "core:testing"
 import "stury:formats/html"
 import "stury:lib/core/tape"
-import "stury:lib/ops/write"
 import "stury:lib/schema/model"
 import "stury:testkit"
-
-@(private = "file")
-expect_html_dump_parity :: proc(
-	t: ^testing.T,
-	m: ^model.Model($T),
-	v: ^T,
-	spec := html.Spec.Html,
-	opts := model.Dump_Opts{},
-	wopts := html.Write_Options{},
-	loc := #caller_location,
-) {
-	s := spec
-	fmt_ops := testkit.Model_Parity_Format{
-		name        = "html",
-		ctx         = &s,
-		exact_bytes = true,
-		write_doc   = proc(ctx: rawptr, doc: ^tape.Document, wo: write.Options, a: runtime.Allocator) -> ([]u8, tape.Facts, write.Error) {
-			return html.write(doc, (^html.Spec)(ctx)^, wo, a)
-		},
-		validate = proc(ctx: rawptr, src: []u8) -> tape.Error {
-			spec := (^html.Spec)(ctx)^
-			if spec == .Fragment {
-				return html.validate(src, .Fragment)
-			}
-			// Model dumps carry no DOCTYPE trivia fact; verify the `.Html` bytes build cleanly as HTML5.
-			doc, err := html.build(src, .Html, {}, context.allocator)
-			if err == nil {
-				tape.destroy(&doc)
-			}
-			return err
-		},
-	}
-	dump_fn :: proc(ctx: rawptr, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> ([]u8, model.Error) {
-		return html.dump(m, v, (^html.Spec)(ctx)^, o, wo, nil, a)
-	}
-	dump_to_fn :: proc(ctx: rawptr, w: io.Writer, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> model.Error {
-		return html.dump_to(w, m, v, (^html.Spec)(ctx)^, o, wo, nil, a)
-	}
-	testkit.model_expect_dump_parity(t, fmt_ops, m, v, dump_fn, dump_to_fn, opts, wopts, loc)
-}
 
 @(test)
 html_model_document_and_fragment_roundtrip :: proc(t: ^testing.T) {
@@ -96,39 +52,46 @@ html_model_document_and_fragment_roundtrip :: proc(t: ^testing.T) {
 		},
 	}
 
-	expect_html_dump_parity(t, &m, &page, .Html)
-	expect_html_dump_parity(t, &m, &page, .Html, {}, {indent = 2})
-	expect_html_dump_parity(t, &m, &page, .Html, {redact = true})
-	expect_html_dump_parity(t, &m, &page, .Html, {check = true})
-
-	dumped, derr := html.dump(&m, &page, .Html)
+	ddoc, derr := model.dump_document(&m, &page)
 	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&ddoc)
+	dumped, _, werr := html.write(&ddoc, .Html)
+	testing.expect_value(t, werr, nil)
 	defer delete(dumped)
 	testing.expect(t, !bytes.contains(dumped, transmute([]u8)string("never-dumped")))
 
+	bdoc, berr := html.build(dumped, .Html)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy(&bdoc)
 	loaded: Page
 	defer model.free_value(&loaded, type_info_of(Page), context.allocator)
-	testing.expect_value(t, html.load(&m, dumped, &loaded, .Html), nil)
+	testing.expect_value(t, model.load_document(&m, &bdoc, &loaded), nil)
 	testing.expect_value(t, loaded.root.head.title, "Welcome")
 	testing.expect_value(t, loaded.root.body.h1, "Hello & Welcome")
 	testing.expect(t, len(loaded.root.body.p) == 2 && loaded.root.body.p[0] == "first paragraph" && loaded.root.body.p[1] == "second paragraph")
 
 	// Missing optional `h1` applies registered default, single `<p>` promotes to 1-element slice under `.Group`.
 	minimal := transmute([]u8)string(`<!DOCTYPE html><html><head><title>Doc</title></head><body><p>only one</p></body></html>`)
+	mdoc, merr := html.build(minimal, .Html)
+	testing.expect_value(t, merr, nil)
+	defer tape.destroy(&mdoc)
 	loaded_min: Page
 	defer model.free_value(&loaded_min, type_info_of(Page), context.allocator)
-	testing.expect_value(t, html.load(&m, minimal, &loaded_min, .Html), nil)
+	testing.expect_value(t, model.load_document(&m, &mdoc, &loaded_min), nil)
 	testing.expect_value(t, loaded_min.root.body.h1, "Untitled")
 	testing.expect(t, len(loaded_min.root.body.p) == 1 && loaded_min.root.body.p[0] == "only one")
 	testing.expect(t, !model.was_set(&m, Body, loaded_min.root.body.set, "h1"))
 
 	// Redaction hides secret field values.
-	redacted, rerr := html.dump(&m, &page, .Html, {redact = true})
-	defer delete(redacted)
+	rdoc, rerr := model.dump_document(&m, &page, {redact = true})
 	testing.expect_value(t, rerr, nil)
+	defer tape.destroy(&rdoc)
+	redacted, _, rwerr := html.write(&rdoc, .Html)
+	defer delete(redacted)
+	testing.expect_value(t, rwerr, nil)
 	testing.expect(t, !bytes.contains(redacted, transmute([]u8)string("s3cr3t-note")))
 
-	// 2. Fragment round-trip (`html.load_fragment` and `html.dump(..., .Fragment)`).
+	// 2. Fragment round-trip (`html.build_fragment` + `model.load_document` and `model.dump_document` + `html.write(..., .Fragment)`).
 	Card :: struct {
 		h2: string   `model:"len>=2"`,
 		li: []string `model:"optional"`,
@@ -141,20 +104,23 @@ html_model_document_and_fragment_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, fcerr, nil)
 
 	frag := Frag{div = {h2 = "Items", li = []string{"one", "two"}}}
-	expect_html_dump_parity(t, &fm, &frag, .Fragment)
-	expect_html_dump_parity(t, &fm, &frag, .Fragment, {}, {indent = 2})
-
-	frag_bytes, fderr := html.dump(&fm, &frag, .Fragment)
+	fdoc, fderr := model.dump_document(&fm, &frag)
 	testing.expect_value(t, fderr, nil)
+	defer tape.destroy(&fdoc)
+	frag_bytes, _, fwerr := html.write(&fdoc, .Fragment)
+	testing.expect_value(t, fwerr, nil)
 	defer delete(frag_bytes)
 
+	fbdoc, fberr := html.build_fragment(frag_bytes)
+	testing.expect_value(t, fberr, nil)
+	defer tape.destroy(&fbdoc)
 	got_frag: Frag
 	defer model.free_value(&got_frag, type_info_of(Frag), context.allocator)
-	testing.expect_value(t, html.load_fragment(&fm, frag_bytes, &got_frag), nil)
+	testing.expect_value(t, model.load_document(&fm, &fbdoc, &got_frag), nil)
 	testing.expect_value(t, got_frag.div.h2, "Items")
 	testing.expect(t, len(got_frag.div.li) == 2 && got_frag.div.li[0] == "one" && got_frag.div.li[1] == "two")
 
-	// Fragment with `xml_opts = {infer = true}` coerces numeric/boolean elements cleanly.
+	// Fragment with `Xml_Options{infer = true}` coerces numeric/boolean elements cleanly.
 	Stats :: struct {
 		b: i64  `model:">=0"`,
 		i: bool,
@@ -167,14 +133,17 @@ html_model_document_and_fragment_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, scerr, nil)
 
 	stats_src := transmute([]u8)string(`<div><b>42</b><i>true</i></div>`)
+	sdoc, serr := html.build_fragment(stats_src, {}, {format = tape.Xml_Options{infer = true}})
+	testing.expect_value(t, serr, nil)
+	defer tape.destroy(&sdoc)
 	got_stats: Stats_Frag
-	testing.expect_value(t, html.load_fragment(&sm, stats_src, &got_stats, xml_opts = {infer = true}), nil)
+	testing.expect_value(t, model.load_document(&sm, &sdoc, &got_stats), nil)
 	testing.expect_value(t, got_stats.div.b, i64(42))
 	testing.expect_value(t, got_stats.div.i, true)
 }
 
 @(test)
-html_model_dups_diagnostics_errors_and_oom :: proc(t: ^testing.T) {
+html_model_dups_and_diagnostics :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	Card :: struct {
@@ -190,57 +159,33 @@ html_model_dups_diagnostics_errors_and_oom :: proc(t: ^testing.T) {
 
 	// Duplicate policy `.Refuse` rejects repeated `<p>`, `.Last` and `.First` select accordingly.
 	dup_html := transmute([]u8)string(`<div><p>first</p><p>second</p></div>`)
-	testkit.model_expect_dup_policies(
-		t, &m, dup_html,
-		proc(m: ^model.Model(Frag), src: []u8, out: ^Frag, opts: model.Load_Opts, a: runtime.Allocator) -> model.Error {
-			return html.load(m, src, out, .Fragment, nil, opts, a)
-		},
-		proc(t: ^testing.T, v: ^Frag, loc: runtime.Source_Code_Location) {
-			testing.expect_value(t, v.div.p, "second", loc = loc)
-		},
-		proc(t: ^testing.T, v: ^Frag, loc: runtime.Source_Code_Location) {
-			testing.expect_value(t, v.div.p, "first", loc = loc)
-		},
-	)
+	_, ref_err := html.build(dup_html, .Fragment, {dups = .Refuse})
+	testing.expect(t, ref_err != nil)
+
+	ldoc, lberr := html.build(dup_html, .Fragment, {dups = .Last})
+	testing.expect_value(t, lberr, nil)
+	defer tape.destroy(&ldoc)
+	v_last: Frag
+	defer model.free_value(&v_last, type_info_of(Frag), context.allocator)
+	testing.expect_value(t, model.load_document(&m, &ldoc, &v_last), nil)
+	testing.expect_value(t, v_last.div.p, "second")
+
+	fdoc, fberr := html.build(dup_html, .Fragment, {dups = .First})
+	testing.expect_value(t, fberr, nil)
+	defer tape.destroy(&fdoc)
+	v_first: Frag
+	defer model.free_value(&v_first, type_info_of(Frag), context.allocator)
+	testing.expect_value(t, model.load_document(&m, &fdoc, &v_first), nil)
+	testing.expect_value(t, v_first.div.p, "first")
 
 	// Diagnostics collected into `model.Sink`.
 	bad_html := transmute([]u8)string(`<div><p>x</p></div>`)
+	bdoc, berr := html.build_fragment(bad_html)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy(&bdoc)
 	sink: model.Sink
 	defer model.destroy(&sink)
 	out_bad: Frag
-	lerr := html.load_fragment(&m, bad_html, &out_bad, {}, &sink)
+	lerr := model.load_document(&m, &bdoc, &out_bad, &sink)
 	testing.expect(t, lerr != nil && len(sink.entries) >= 1)
-
-	// Checked dump refusal, non-finite float, invalid args, failing sink, nil/zero allocators, and OOM sweeps.
-	bad_v := Frag{div = {p = "x"}}
-	nan_v := Frag{div = {p = "abc", flt = math.nan_f64()}}
-	ok_v := Frag{div = {p = "hello", flt = 1.5}}
-	testkit.model_expect_load_dump_errors_and_oom(t, testkit.Model_Error_Suite(Frag){
-		name          = "html",
-		m             = &m,
-		ok_val        = &ok_v,
-		bad_check_val = &bad_v,
-		nan_val       = &nan_v,
-		sample_src    = bad_html,
-		bad_wopts     = {{sort_keys = true}, {framing = .Lines}},
-		load_fn       = proc(m: ^model.Model(Frag), src: []u8, dst: ^Frag, a: runtime.Allocator) -> model.Error {
-			return html.load_fragment(m, src, dst, {}, nil, {}, a, {infer = true})
-		},
-		dump_fn = proc(m: ^model.Model(Frag), v: ^Frag, opts: model.Dump_Opts, wopts: write.Options, sink: ^model.Sink, a: runtime.Allocator) -> ([]u8, model.Error) {
-			return html.dump(m, v, .Fragment, opts, wopts, sink, a)
-		},
-		dump_to_fn = proc(w: io.Writer, m: ^model.Model(Frag), v: ^Frag, wopts: write.Options) -> model.Error {
-			return html.dump_to(w, m, v, .Fragment, {}, wopts)
-		},
-		bad_spec_check = proc(t: ^testing.T, m: ^model.Model(Frag), src: []u8, ok_val: ^Frag, loc: runtime.Source_Code_Location) {
-			out: Frag
-			testing.expect(t, html.load((^model.Model(Frag))(nil), src, &out) != nil, loc = loc)
-			testing.expect(t, html.load(m, src, (^Frag)(nil)) != nil, loc = loc)
-			testing.expect(t, html.load(m, src, &out, html.Spec(99)) != nil, loc = loc)
-			_, d3 := html.dump(m, ok_val, html.Spec(99))
-			testing.expect(t, d3 != nil, loc = loc)
-		},
-		sweep_load = true,
-		sweep_dump = true,
-	})
 }

@@ -74,6 +74,13 @@ Xsd_Simple_Type :: struct {
 }
 
 @(private)
+Xsd_Attr_Use :: enum u8 {
+	Optional,
+	Required,
+	Prohibited,
+}
+
+@(private)
 Xsd_Attr :: struct {
 	name:        string,
 	ref:         Xsd_QName,
@@ -83,7 +90,7 @@ Xsd_Attr :: struct {
 	doc_text:    string,
 	inline_type: ^Xsd_Simple_Type,
 	node:        tape.Node_Index,
-	use:         Attr_Use,
+	use:         Xsd_Attr_Use,
 	has_default: bool,
 	has_fixed:   bool,
 }

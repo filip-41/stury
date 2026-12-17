@@ -23,13 +23,8 @@ Spec :: enum u8 {
 // `Budget.memory` a build with no runner is made on one thread, and one with a runner counts the blocks of its parts.
 Options :: tape.Options
 
-// Whether a read may walk a value again from its first byte. A test build turns it off to read as a format without
-// `.Rewalk`.
 @(private = "file")
-REWALK :: #config(JSON_REWALK, true)
-
-@(private = "file")
-CAPS :: tape.Caps{.Rewalk, .Walks_Alone, .Json_Numbers} when REWALK else tape.Caps{.Walks_Alone, .Json_Numbers}
+CAPS :: tape.Caps{.Rewalk, .Walks_Alone, .Json_Numbers}
 
 @(private, rodata)
 FORMATS := [Spec]tape.Format {
@@ -43,6 +38,9 @@ FORMATS := [Spec]tape.Format {
 as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 	return &FORMATS[spec] if spec <= max(Spec) else nil
 }
+
+// Writes the message of `err`, an error of a read of `src`, into `buf` and returns it.
+error_message :: tape.error_message
 
 // The quote bytes around token `t`: 1 on each side of a quoted string, 0 around any other scalar.
 @(private)
@@ -87,23 +85,6 @@ build :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, all
 	case .Json:  if lax { return build_as(src, .Json, true, opts, allocator) }; return build_as(src, .Json, false, opts, allocator)
 	case .Jsonc: if lax { return build_as(src, .Jsonc, true, opts, allocator) }; return build_as(src, .Jsonc, false, opts, allocator)
 	case .Json5: if lax { return build_as(src, .Json5, true, opts, allocator) }; return build_as(src, .Json5, false, opts, allocator)
-	}
-	return {}, tape.Bad_Option{option = "spec"}
-}
-
-// The first value `path` reaches in `src`, a text of `spec`, read with no document, or why none was reached.
-// Allocates only for a path longer than `build.FIND_ROOM` steps, or one with negative indexes or slice ends whose
-// arrays, open together, hold more than `build.FIND_ROOM` elements (then one entry per element of those arrays). A
-// text nesting past `WALK_LEVELS` allocates too. Needs `READ_STACK` bytes of stack and faults on a thread with less.
-// An optimized build with a constant `spec` links only that spec's walk.
-@(require_results)
-find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Json, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	hook.probe_stack(READ_STACK)
-	lax := json_lax(opts)
-	switch spec {
-	case .Json:  if lax { return find_as(src, path, .Json, true, read, opts, allocator) }; return find_as(src, path, .Json, false, read, opts, allocator)
-	case .Jsonc: return find_as(src, path, .Jsonc, true, read, opts, allocator)
-	case .Json5: return find_as(src, path, .Json5, true, read, opts, allocator)
 	}
 	return {}, tape.Bad_Option{option = "spec"}
 }
@@ -186,23 +167,6 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.scanner_key_skip_hook)
 	}
 	return build.read_scan(src, demand, &FORMATS[S], read, opts, caller, rewalk, node_bound, walk)
-}
-
-@(private)
-find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	when LAX {
-		if opts.pieces != nil && tape.path_dups(&FORMATS[S], opts) {
-			return find_pieces(src, path, S, read, opts, caller)
-		}
-	}
-	rewalk :: proc "contextless" (h: ^build.Finder, lo: u64) -> hook.Walk_Result {
-		regs: hook.Regs
-		return walk_again((^Walk(S, build.Finder, LAX, build.FINDER_CAPS))(h.walk), h.src, lo, &regs, build.finder_hook)
-	}
-	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.finder_hook)
-	}
-	return build.read_find(src, path, &FORMATS[S], read, opts, caller, tape.number_respell, rewalk, walk)
 }
 
 // The most nodes a JSON text of `src` can make, at most `(len(src) + 1 + depth) / 2`, plus 16 of slack. Each node

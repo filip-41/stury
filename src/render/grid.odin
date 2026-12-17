@@ -105,7 +105,7 @@ finalize_key_headers :: proc(b: ^Grid_Builder) -> (has_keys: bool, err: write.Er
 		return false, nil
 	}
 	if b.opts.sort_keys {
-		sort_spans(b.keys[:], b.key_buf[:], b.alloc) or_return
+		sort_spans(b.keys[:], b.key_buf[:])
 		if len(b.key_slots) > 0 {
 			key_slots_fill(b.key_slots, b.keys[:], b.key_buf[:])
 		}
@@ -270,7 +270,7 @@ build_delimited_table :: proc(b: ^Grid_Builder, w: ^write.Tree, root: tape.Node_
 		return nil
 	}
 	if b.opts.sort_keys {
-		sort_spans(ordered[:], b.key_buf[:], b.alloc) or_return
+		sort_spans(ordered[:], b.key_buf[:])
 	}
 	reserve(&b.grid.headers, len(ordered)) or_return
 	for item in ordered {
@@ -372,7 +372,7 @@ build_single_object :: proc(b: ^Grid_Builder, w: ^write.Tree, root: tape.Node_In
 		return nil
 	}
 	if b.opts.sort_keys {
-		sort_spans(members[:], b.key_buf[:], b.alloc) or_return
+		sort_spans(members[:], b.key_buf[:])
 	}
 	append_raw_span(b, &b.grid.headers, "key") or_return
 	append_raw_span(b, &b.grid.headers, "value") or_return

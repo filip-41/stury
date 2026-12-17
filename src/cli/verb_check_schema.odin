@@ -26,10 +26,8 @@ check_bytes_schema :: proc(
 	place_off: u64 = 0,
 	errs_shown: ^int = nil,
 	max_errs_noted: ^bool = nil,
-	include_file := false,
 	ci_rep: ^CI_Report = nil,
 	lidx: ^tape.Line_Index = nil,
-	bl_filter: ^Baseline_Filter = nil,
 	line_offset: i64 = 0,
 	col_offset: i64 = 0,
 	xml_transcoded := false,
@@ -79,10 +77,15 @@ check_bytes_schema :: proc(
 			}
 		}
 	} else {
-		dopts := o.dsv_in if (opt_fam == .Dsv && (o.dsv_in_set || o.infer)) else {}
-		yopts := tape.Yaml_Options{dialect = o.yaml_schema} if (opt_fam == .Yaml && o.yaml_schema_set) else {}
-		xopts := tape.Xml_Options{infer = o.infer, transcoded = xml_transcoded} if (opt_fam == .Xml && (o.infer || xml_transcoded)) else {}
-		res = engine.check_schema(src, sp, &sc.plan, copts, &sink, alloc, dopts, yopts, xopts)
+		check_opts := copts
+		if opt_fam == .Dsv && (o.dsv_in_set || o.infer) {
+			check_opts.format = o.dsv_in
+		} else if opt_fam == .Yaml && o.yaml_schema_set {
+			check_opts.format = tape.Yaml_Options{dialect = o.yaml_schema}
+		} else if opt_fam == .Xml && (o.infer || xml_transcoded) {
+			check_opts.format = tape.Xml_Options{infer = o.infer, transcoded = xml_transcoded}
+		}
+		res = engine.check_schema(src, sp, &sc.plan, check_opts, &sink, alloc)
 	}
 	defer engine.check_result_destroy(&res)
 
@@ -118,15 +121,11 @@ check_bytes_schema :: proc(
 	}
 	if walk_err != nil {
 		if osink != nil { _ = out_stream_flush(osink) }
-		if bl_filter != nil {
-			return bl_filter_tape_error(bl_filter, stderr_w, display, walk_err, src, sp, o.skip_bad, place_src, place_off, alloc, no_snippet = no_snip, line_offset = line_offset, col_offset = col_offset)
-		}
 		_ = report_tape_error(ci_rep, stderr_w, display, walk_err, src, sp, o.skip_bad, place_src, place_off, lidx, cap_ci_errs, errs_shown, no_snippet = no_snip, line_offset = line_offset, col_offset = col_offset)
 		if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, display, walk_err, src, sp, alloc, place_src, place_off, line_offset = line_offset, col_offset = col_offset, lidx = lidx) }
 		return EXIT_RUNTIME
 	}
 	if res.valid {
-		if o.report == .Basic && ci_rep == nil && !write_basic_report_line(osink, sc, nil, {file = display if include_file else ""}, alloc) { return EXIT_USAGE }
 		return EXIT_OK
 	}
 
@@ -156,47 +155,6 @@ check_bytes_schema :: proc(
 		return out, trunc
 	}
 
-	// `--baseline --report basic`: filter `Check_Error` entries by line-independent fingerprint
-	// before applying `--max-errors` and delegating to `schema.write_basic_report`.
-	if bl_filter != nil {
-		bl_oom :: proc(stderr_w: io.Writer) -> int {
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-			return EXIT_RUNTIME
-		}
-		norm_file, norm_err := ci_normalize_path(display, alloc, bl_filter.base_dir)
-		if norm_err != nil { return bl_oom(stderr_w) }
-		defer delete(norm_file, alloc)
-		kept, kerr := make([dynamic]engine.Check_Error, 0, len(sink.entries), alloc)
-		if kerr != nil { return bl_oom(stderr_w) }
-		defer delete(kept)
-		for ce in sink.entries {
-			mk := model.map_rules_kind(ce.kind)
-			code, _ := ci_schema_rule(mk, ce.keyword)
-			dk, dk_err := ci_schema_detail_key(mk, ce.keyword, ce.expected, alloc)
-			if dk_err != nil { return bl_oom(stderr_w) }
-			fp_buf: [64]u8
-			inst_loc := ce.instance_location if ce.instance_location != "" else "/"
-			fp := ci_compute_fingerprint({
-				code        = code,
-				file        = norm_file,
-				pointer     = inst_loc,
-				schema_path = ce.keyword_location,
-				detail_key  = dk,
-			}, &fp_buf)
-			delete(dk, alloc)
-			if !baseline_filter_take(bl_filter, fp) {
-				if _, aerr := append(&kept, ce); aerr != nil { return bl_oom(stderr_w) }
-			}
-		}
-		if len(kept) == 0 {
-			if !write_basic_report_line(osink, sc, nil, {file = display if include_file else ""}, alloc) { return EXIT_USAGE }
-			return EXIT_OK
-		}
-		b_entries, b_trunc := cap_check_errors(kept[:], o.max_errors, errs_shown)
-		if !write_basic_report_line(osink, sc, b_entries, {file = display if include_file else "", truncated = b_trunc, invalid = true}, alloc) { return EXIT_USAGE }
-		return EXIT_FALSY
-	}
-
 	unbounded_ci := ci_rep != nil && (o.baseline_file != "" || o.update_baseline_file != "")
 	entries, truncated := cap_check_errors(sink.entries[:], 0 if unbounded_ci else o.max_errors, errs_shown)
 	if ci_rep != nil {
@@ -215,120 +173,60 @@ check_bytes_schema :: proc(
 		}
 		return EXIT_FALSY
 	}
-	#partial switch o.report {
-	// .Ndjson reaches here only from diff drift; diagnostics print as lines to stderr.
-	case .Lines, .Ndjson:
-		if len(entries) > 0 {
-			local_lidx: tape.Line_Index
-			use_lidx := lidx
-			if use_lidx == nil {
-				local_lidx = tape.Line_Index{allocator = alloc}
-				use_lidx = &local_lidx
-			}
-			defer if lidx == nil { tape.destroy_line_index(&local_lidx) }
-			rs: Redact_Spans
-			if !e.binary && len(o.redact_paths) > 0 && len(psrc) > 0 {
-				rs = redact_spans_collect(src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), o.redact_paths[:], alloc)
-			}
-			defer redact_spans_destroy(&rs)
-			snip_buf: [1024]u8
-			coord_sb: strings.Builder
-			if e.family == .Sheet && active_doc != nil {
-				strings.builder_init(&coord_sb, alloc)
-			}
-			defer if e.family == .Sheet && active_doc != nil { strings.builder_destroy(&coord_sb) }
-			for ce in entries {
-				loc := ce.instance_location if ce.instance_location != "" else "/"
-				mk := model.map_rules_kind(ce.kind)
-				ptr, ptr_owned, _ := schema_problem_pointer(ce, mk, alloc)
-				redacted := len(o.redact_paths) > 0 && model.redact_pointer_matches(ptr, o.redact_paths[:])
-				msg, _ := schema_error_msg_for(ce, mk, ptr, o.redact_paths[:], alloc)
-				if ptr_owned { delete(ptr, alloc) }
-				if e.binary {
-					if e.family == .Sheet && active_doc != nil {
-						if coord, cok := resolve_schema_error_sheet_coord(active_doc, ce, &coord_sb, pre_node); cok {
-							fmt.wprintf(stderr_w, "%s (%s): %s at %s\n", display, coord, msg, loc)
-							delete(msg, alloc)
-							continue
-						}
-					}
-					fmt.wprintf(stderr_w, "%s: %s at %s\n", display, msg, loc)
-					delete(msg, alloc)
-					continue
-				}
-				off := min(place_off + ce.at, u64(len(psrc)))
-				want_snip := !redacted && !snippet_overlaps_redacted(&rs, psrc, place_off, off)
-				disp_line, disp_col, snip := locate_error_snippet(psrc, use_lidx, off, line_offset, col_offset, want_snip, snip_buf[:], alloc)
-				if snip != "" {
-					fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n%s", display, disp_line, disp_col, msg, loc, snip)
-				} else {
-					fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n", display, disp_line, disp_col, msg, loc)
-				}
-				delete(msg, alloc)
-			}
+	if len(entries) > 0 {
+		local_lidx: tape.Line_Index
+		use_lidx := lidx
+		if use_lidx == nil {
+			local_lidx = tape.Line_Index{allocator = alloc}
+			use_lidx = &local_lidx
 		}
-		if truncated && (max_errs_noted == nil || !max_errs_noted^) {
-			if max_errs_noted != nil { max_errs_noted^ = true }
-			fmt.wprintf(stderr_w, "%s: more failures past --max-errors %d\n", display, o.max_errors)
+		defer if lidx == nil { tape.destroy_line_index(&local_lidx) }
+		rs: Redact_Spans
+		if !e.binary && len(o.redact_paths) > 0 && len(psrc) > 0 {
+			rs = redact_spans_collect(src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), o.redact_paths[:], alloc)
 		}
-	case .Basic:
-		if !write_basic_report_line(osink, sc, entries, {file = display if include_file else "", truncated = truncated, invalid = true}, alloc) { return EXIT_USAGE }
-	case .Problem:
-		if len(entries) == 0 && truncated {
-			return EXIT_FALSY
+		defer redact_spans_destroy(&rs)
+		snip_buf: [1024]u8
+		coord_sb: strings.Builder
+		if e.family == .Sheet && active_doc != nil {
+			strings.builder_init(&coord_sb, alloc)
 		}
-		items, ierr := make([]Problem_Item, len(entries), alloc)
-		owned_ptrs, perr := make([]bool, len(entries), alloc)
-		if ierr != nil || perr != nil {
-			delete(items, alloc)
-			delete(owned_ptrs, alloc)
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-			return EXIT_RUNTIME
-		}
-		defer {
-			for it, idx in items {
-				if owned_ptrs[idx] { delete(it.pointer, alloc) }
-				delete(it.message, alloc)
-			}
-			delete(items, alloc)
-			delete(owned_ptrs, alloc)
-		}
-		build_ok := true
-		for ce, idx in entries {
+		defer if e.family == .Sheet && active_doc != nil { strings.builder_destroy(&coord_sb) }
+		for ce in entries {
+			loc := ce.instance_location if ce.instance_location != "" else "/"
 			mk := model.map_rules_kind(ce.kind)
-			ptr, pown, pok := schema_problem_pointer(ce, mk, alloc)
-			if !pok { build_ok = false; break }
-			msg, mok := schema_error_msg_for(ce, mk, ptr, o.redact_paths[:], alloc)
-			if !mok {
-				if pown { delete(ptr, alloc) }
-				build_ok = false
-				break
+			ptr, ptr_owned, _ := schema_problem_pointer(ce, mk, alloc)
+			redacted := len(o.redact_paths) > 0 && model.redact_pointer_matches(ptr, o.redact_paths[:])
+			msg, _ := schema_error_msg_for(ce, mk, ptr, o.redact_paths[:], alloc)
+			if ptr_owned { delete(ptr, alloc) }
+			if e.binary {
+				if e.family == .Sheet && active_doc != nil {
+					if coord, cok := resolve_schema_error_sheet_coord(active_doc, ce, &coord_sb, pre_node); cok {
+						fmt.wprintf(stderr_w, "%s (%s): %s at %s\n", display, coord, msg, loc)
+						delete(msg, alloc)
+						continue
+					}
+				}
+				fmt.wprintf(stderr_w, "%s: %s at %s\n", display, msg, loc)
+				delete(msg, alloc)
+				continue
 			}
-			items[idx] = {pointer = ptr, code = model.error_code(mk), message = msg}
-			owned_ptrs[idx] = pown
+			off := min(place_off + ce.at, u64(len(psrc)))
+			want_snip := !redacted && !snippet_overlaps_redacted(&rs, psrc, place_off, off)
+			disp_line, disp_col, snip := locate_error_snippet(psrc, use_lidx, off, line_offset, col_offset, want_snip, snip_buf[:], alloc)
+			if snip != "" {
+				fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n%s", display, disp_line, disp_col, msg, loc, snip)
+			} else {
+				fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n", display, disp_line, disp_col, msg, loc)
+			}
+			delete(msg, alloc)
 		}
-		if !build_ok || !emit_problem_items(osink, display, items, truncated, false, alloc) {
-			if osink.failed { return EXIT_USAGE }
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-			return EXIT_RUNTIME
-		}
+	}
+	if truncated && (max_errs_noted == nil || !max_errs_noted^) {
+		if max_errs_noted != nil { max_errs_noted^ = true }
+		fmt.wprintf(stderr_w, "%s: more failures past --max-errors %d\n", display, o.max_errors)
 	}
 	return EXIT_FALSY
-}
-
-// Writes the Basic report of `entries` against `sc` as a line of JSON. A report that cannot be made writes nothing.
-@(private, optimization_mode = "favor_size")
-write_basic_report_line :: proc(osink: ^Out_Stream, sc: ^schema.Compiled, entries: []engine.Check_Error, ropts: schema.Report_Options, alloc: runtime.Allocator) -> bool {
-	with_schema := ropts
-	with_schema.schema = &sc.doc if sc.owns_doc else nil
-	uri := "" if strings.has_prefix(sc.description.uri, "file://") else sc.description.uri
-	doc, berr := schema.write_basic_report(entries, uri, sc.description.bases[:], with_schema, alloc)
-	if berr.kind != .None {
-		schema.error_destroy(&berr)
-		return true
-	}
-	defer tape.destroy_document(&doc)
-	return write_doc_line(osink, &doc, engine.spec_of_id(.Json), {}, alloc)
 }
 
 @(private = "file", optimization_mode = "favor_size")

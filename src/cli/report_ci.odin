@@ -23,19 +23,15 @@ CI_Level :: enum u8 {
 
 CI_Finding :: struct {
 	code:          string, // stable diagnostic code (e.g. "schema.type", "parse.leading_zero", "fmt.unformatted")
-	problem_code:  string, // RFC 9457 error code (e.g. model.error_code / filter_error_code)
 	rule_name:     string, // human-readable short description for SARIF driver.rules[]
 	level:         CI_Level,
 	file:          string, // normalized forward-slash path ("" for stdin / inline filter)
 	line:          int,    // 1-based; 0 when unknown
 	col:           int,    // 1-based; 0 when unknown
-	pointer:             string, // RFC 6901 JSON Pointer (or filter path)
-	problem_pointer:     string, // RFC 9457 Problem Details pointer (e.g. synthesized missing member `/name`)
-	has_problem_pointer: bool,   // when true, `emit_problem_object` emits `problem_pointer` instead of `pointer`
-	schema_path:         string, // schema keyword location (e.g. "/properties/id/minimum")
+	pointer:       string, // RFC 6901 JSON Pointer (or filter path)
+	schema_path:   string, // schema keyword location (e.g. "/properties/id/minimum")
 	detail_key:    string, // line- and redact-independent discriminator for fingerprinting
 	message:       string, // full display message (may include " at <pointer>")
-	raw_message:   string, // raw message without " at <pointer>" (for RFC 9457 Problem Details)
 	suggestion:    string, // optional ("did you mean" for check --filter)
 	snippet:       string, // optional formatted source snippet (excluded from baseline fingerprint)
 	fingerprint:   string, // line-independent 64-char lowercase SHA-256 hex digest
@@ -402,30 +398,24 @@ ci_report_push :: proc(r: ^CI_Report, f: CI_Finding, pre_normalized := false) ->
 		file = f_norm
 	}
 	code := clone_field(r, f.code, aa)
-	pcode := clone_field(r, f.problem_code, aa)
 	message := clone_field(r, f.message, aa)
-	raw_msg := clone_field(r, f.raw_message, aa)
 	stored := CI_Finding{
-		code                = code,
-		problem_code        = pcode if pcode != "" else code,
-		rule_name           = clone_field(r, f.rule_name, aa),
-		level               = f.level,
-		file                = file,
-		line                = max(f.line, 0),
-		col                 = f.col if (f.line > 0 && f.col > 0) else 0,
-		pointer             = clone_field(r, f.pointer, aa),
-		problem_pointer     = clone_field(r, f.problem_pointer, aa),
-		has_problem_pointer = f.has_problem_pointer,
-		schema_path         = clone_field(r, f.schema_path, aa),
-		detail_key          = clone_field(r, f.detail_key, aa),
-		message             = message,
-		raw_message         = raw_msg if raw_msg != "" else message,
-		suggestion          = clone_field(r, f.suggestion, aa),
-		snippet             = clone_field(r, f.snippet, aa),
-		record_id           = f.record_id,
-		exit_code           = f.exit_code if f.exit_code != 0 else EXIT_FALSY,
-		baselined           = f.baselined,
-		truncated_out       = f.truncated_out,
+		code          = code,
+		rule_name     = clone_field(r, f.rule_name, aa),
+		level         = f.level,
+		file          = file,
+		line          = max(f.line, 0),
+		col           = f.col if (f.line > 0 && f.col > 0) else 0,
+		pointer       = clone_field(r, f.pointer, aa),
+		schema_path   = clone_field(r, f.schema_path, aa),
+		detail_key    = clone_field(r, f.detail_key, aa),
+		message       = message,
+		suggestion    = clone_field(r, f.suggestion, aa),
+		snippet       = clone_field(r, f.snippet, aa),
+		record_id     = f.record_id,
+		exit_code     = f.exit_code if f.exit_code != 0 else EXIT_FALSY,
+		baselined     = f.baselined,
+		truncated_out = f.truncated_out,
 	}
 	if r.oom { return false }
 	fp_buf: [64]u8

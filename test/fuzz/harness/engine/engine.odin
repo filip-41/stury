@@ -27,11 +27,11 @@ import "stury:lib/query"
 import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 
-// Engine harness: Demand-driven partial scan/find vs full build+query parity (+ `check_filter_paths`),
+// Engine harness: Demand-driven partial scan vs full build+query parity (+ `check_filter_paths`),
 // 1T-vs-4T parallel determinism (validate/build/records/json.unmarshal/parquet/arrow under ASan + TSan),
 // and bounded `tape.Pieces` / framed records streaming invariance.
 
-// ---- 1. Demand-Driven Partial Scan & Find vs Full Build + Query Parity ----
+// ---- 1. Demand-Driven Partial Scan vs Full Build + Query Parity ----
 
 @(private = "file")
 SCAN_SPECS :: [12]engine.Spec{
@@ -79,10 +79,14 @@ run_partial_scan :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 	if berr != nil {
 		if !stop_early && fc.is_syntax_err(berr) {
 			probe_steps := [1]tape.Step{tape.Name("id")}
-			_, ferr := engine.find(src, probe_steps[:], spec, {}, opts, alloc)
-			if ferr == nil {
-				if verr := engine.validate(src, spec, opts, alloc); fc.is_syntax_err(verr) {
-					fc.fuzz_abort("partial_scan(%v): find(stop_early=false) accepted input that validate refused (%v)", spec, verr)
+			if pdem, pderr := tape.demand_of({probe_steps[:]}, allocator = alloc); pderr == nil {
+				defer tape.destroy(&pdem)
+				sdoc, serr := engine.scan(src, &pdem, spec, {}, opts, alloc)
+				if serr == nil {
+					tape.destroy(&sdoc)
+					if verr := engine.validate(src, spec, opts, alloc); fc.is_syntax_err(verr) {
+						fc.fuzz_abort("partial_scan(%v): scan(stop_early=false) accepted input that validate refused (%v)", spec, verr)
+					}
 				}
 			}
 		}
@@ -157,43 +161,7 @@ run_partial_scan :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 		}
 	}
 
-	// 4. Direct `engine.find` on first harvested path: verify outcome, kind, span bounds, and JSON value parity.
-	ans, ferr := engine.find(src, step_slices[0], spec, read_opts, opts, alloc)
-	if ferr != nil {
-		if fc.is_syntax_err(ferr) {
-			fc.fuzz_abort("partial_scan(%v): find rejected input that build accepted: %v", spec, ferr)
-		}
-		return
-	}
-	if len(qa) > 0 {
-		q0 := qa[0]
-		if ans.outcome != q0.outcome {
-			fc.fuzz_abort("partial_scan(%v): find outcome=%v != query outcome=%v", spec, ans.outcome, q0.outcome)
-		}
-		if ans.outcome == .Found && int(q0.node) < len(qdoc.nodes) {
-			if ans.kind != qdoc.nodes[q0.node].kind {
-				fc.fuzz_abort("partial_scan(%v): find kind=%v != query kind=%v", spec, ans.kind, qdoc.nodes[q0.node].kind)
-			}
-			if ans.lo > ans.hi || ans.hi > u64(len(src)) {
-				fc.fuzz_abort("partial_scan(%v): find span [%d, %d) out of bounds len=%d", spec, ans.lo, ans.hi, len(src))
-			}
-			// Value parity for JSON family where `find` returns raw JSON value slice.
-			if jspec, is_json := spec.(json.Spec); is_json && ans.hi > ans.lo {
-				if fdoc, fberr := json.build(src[ans.lo:ans.hi], jspec, {budget = fc.REVALIDATE_BUDGET, dups = dups, scratch = alloc}, alloc); fberr == nil {
-					defer tape.destroy(&fdoc)
-					fb, _, fe := json.write(&fdoc, .Json, write.Options{}, alloc)
-					qb, _, qe := json.write(&qdoc, .Json, write.Options{node = q0.node}, alloc)
-					defer if fe == nil { delete(fb, alloc) }
-					defer if qe == nil { delete(qb, alloc) }
-					if fe == nil && qe == nil && string(fb) != string(qb) {
-						fc.fuzz_abort("partial_scan(%v): find value=%q != query value=%q", spec, string(fb), string(qb))
-					}
-				}
-			}
-		}
-	}
-
-	// 5. Static filter type-checker (`engine.check_filter_paths`) against schema inferred from `doc`.
+	// 4. Static filter type-checker (`engine.check_filter_paths`) against schema inferred from `doc`.
 	if (mode_b & 0x20) != 0 && len(paths) > 1 {
 		inf: schema.Inferred
 		defer schema.inferred_destroy(&inf)

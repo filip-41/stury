@@ -18,14 +18,14 @@ import "stury:formats/toml"
 
 @(private = "file")
 expect_tbl :: proc(t: ^testing.T, doc: ^tape.Document, want: string, opts := render.Options{}, loc := #caller_location) {
-	got, err := render.write_table(doc, opts)
+	got, err := render.write(doc, .Table, opts)
 	defer delete(got)
 	testing.expectf(t, err == nil && string(got) == want, "table: %v\ngot:\n%q\nwant:\n%q", err, got, want, loc = loc)
 }
 
 @(private = "file")
 expect_md :: proc(t: ^testing.T, doc: ^tape.Document, want: string, opts := render.Options{}, loc := #caller_location) {
-	got, err := render.write_markdown(doc, opts)
+	got, err := render.write(doc, .Markdown, opts)
 	defer delete(got)
 	testing.expectf(t, err == nil && string(got) == want, "markdown: %v\ngot:\n%q\nwant:\n%q", err, got, want, loc = loc)
 }
@@ -33,7 +33,7 @@ expect_md :: proc(t: ^testing.T, doc: ^tape.Document, want: string, opts := rend
 @(private = "file")
 expect_json_tbl :: proc(t: ^testing.T, src, want: string, opts := render.Options{}, spec := json.Spec.Json, loc := #caller_location) {
 	doc, err := json.build(transmute([]u8)src, spec)
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil, loc = loc)
 	expect_tbl(t, &doc, want, opts, loc)
 }
@@ -41,7 +41,7 @@ expect_json_tbl :: proc(t: ^testing.T, src, want: string, opts := render.Options
 @(private = "file")
 expect_json_md :: proc(t: ^testing.T, src, want: string, opts := render.Options{}, spec := json.Spec.Json, loc := #caller_location) {
 	doc, err := json.build(transmute([]u8)src, spec)
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil, loc = loc)
 	expect_md(t, &doc, want, opts, loc)
 }
@@ -96,7 +96,7 @@ MOCK_NONSTR_FMT := tape.Format {
 render_table_styles_and_alignment :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	doc, berr := json.build(transmute([]u8)string(`[{"name":"alice","age":30,"active":true},{"name":"bob","age":7,"active":false}]`))
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, berr, nil)
 
 	expect_tbl(t, &doc, "name   age  active\n-----  ---  ------\nalice   30  true\nbob      7  false\n")
@@ -105,7 +105,7 @@ render_table_styles_and_alignment :: proc(t: ^testing.T) {
 
 	// Numeric column with null: numbers right-align while null left-aligns under auto alignment.
 	null_doc, _ := json.build(transmute([]u8)string(`[{"k":"a","v":10000},{"k":"b","v":null},{"k":"c","v":7}]`))
-	defer json.destroy(&null_doc)
+	defer tape.destroy(&null_doc)
 	expect_tbl(t, &null_doc, "k      v\n-  -----\na  10000\nb  null\nc      7\n")
 	expect_tbl(t, &null_doc, "k      v\na  10000\nb  null\nc      7\n", {compact = true})
 }
@@ -114,7 +114,7 @@ render_table_styles_and_alignment :: proc(t: ^testing.T) {
 render_markdown_tables_and_escaping :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	doc, berr := json.build(transmute([]u8)string(`[{"col1":"val","col2":42},{"col1":"a|b\\c\nd\r\ne","col2":7}]`))
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, berr, nil)
 
 	expect_md(t, &doc, "| col1 | col2 |\n| --- | ---: |\n| val | 42 |\n| a\\|b\\\\c<br>d<br>e | 7 |\n", {compact = true})
@@ -128,7 +128,7 @@ render_shapes_heterogeneous_nested_and_empty :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	het_doc, _ := json.build(transmute([]u8)string(`[{"z":1,"a":"x"},{"a":"y","m":true},{"z":3,"b":null}]`))
-	defer json.destroy(&het_doc)
+	defer tape.destroy(&het_doc)
 	expect_md(t, &het_doc, "| z | a | m | b |\n| ---: | --- | --- | --- |\n| 1 | x |  |  |\n|  | y | true |  |\n| 3 |  |  | null |\n", {compact = true})
 	expect_md(t, &het_doc, "| a | b | m | z |\n| --- | --- | --- | ---: |\n| x |  |  | 1 |\n| y |  | true |  |\n|  | null |  | 3 |\n", {compact = true, sort_keys = true})
 
@@ -150,15 +150,15 @@ render_shapes_heterogeneous_nested_and_empty :: proc(t: ^testing.T) {
 render_utf8_width_and_control_chars :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	doc, berr := json.build(transmute([]u8)string("[{\"label\":\"日本語\",\"note\":\"a\\nb\\tc\"},{\"label\":\"cafe\u0301\",\"note\":\"x\\u0000\\u001by\"}]"))
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, berr, nil)
 
-	tbl, err := render.write_table(&doc)
+	tbl, err := render.write(&doc)
 	defer delete(tbl)
 	testing.expect_value(t, err, nil)
 	testing.expect_value(t, string(tbl), "label   note\n------  ----------\n日本語  a\\nb\\tc\ncafe\u0301    x\\x00\\x1by\n")
 
-	md, merr := render.write_markdown(&doc)
+	md, merr := render.write(&doc, .Markdown)
 	defer delete(md)
 	testing.expect_value(t, merr, nil)
 	testing.expect(t, strings.contains(string(md), "| 日本語 | a<br>b c   |"))
@@ -171,15 +171,15 @@ render_across_all_source_formats :: proc(t: ^testing.T) {
 
 	expect_json_md(t, "[{k: 'hex', v: 0xff}, {k: 'nan', v: NaN}, {k: 'inf', v: -Infinity}]", "| k | v |\n| --- | ---: |\n| hex | 255 |\n| nan | NaN |\n| inf | -Infinity |\n", {compact = true}, .Json5)
 
-	csv_doc, csv_err := dsv.build(transmute([]u8)string("item,qty\nbolt,12\nnut,3\n"), .Csv, {format = dsv.Dsv_Options{infer = true}})
+	csv_doc, csv_err := dsv.build(transmute([]u8)string("item,qty\nbolt,12\nnut,3\n"), .Csv, {format = tape.Dsv_Options{infer = true}})
 	csv_dup, dup_err := dsv.build(transmute([]u8)string("b,a,b\n1,2,3\n"), .Csv, {dups = .Last})
 	csv_hdr, hdr_err := dsv.build(transmute([]u8)string("x,y\n"), .Csv)
-	tsv_doc, tsv_err := dsv.build(transmute([]u8)string("alpha\t10\nbeta\t20\n"), .Tsv, {format = dsv.Dsv_Options{no_header = true, infer = true}})
+	tsv_doc, tsv_err := dsv.build(transmute([]u8)string("alpha\t10\nbeta\t20\n"), .Tsv, {format = tape.Dsv_Options{no_header = true, infer = true}})
 	defer {
-		dsv.destroy(&csv_doc)
-		dsv.destroy(&csv_dup)
-		dsv.destroy(&csv_hdr)
-		dsv.destroy(&tsv_doc)
+		tape.destroy(&csv_doc)
+		tape.destroy(&csv_dup)
+		tape.destroy(&csv_hdr)
+		tape.destroy(&tsv_doc)
 	}
 	testing.expect(t, csv_err == nil && dup_err == nil && hdr_err == nil && tsv_err == nil)
 	expect_tbl(t, &csv_doc, "item  qty\nbolt   12\nnut     3\n", {compact = true})
@@ -189,9 +189,9 @@ render_across_all_source_formats :: proc(t: ^testing.T) {
 	expect_md(t, &tsv_doc, "| 0 | 1 |\n| --- | ---: |\n| alpha | 10 |\n| beta | 20 |\n", {compact = true})
 
 	toml_doc, toml_err := toml.build(transmute([]u8)string("title = \"demo\"\n[[items]]\nname = \"a\"\ncount = 1\n[[items]]\nname = \"b\"\ncount = 25\n"))
-	defer toml.destroy(&toml_doc)
+	defer tape.destroy(&toml_doc)
 	testing.expect(t, toml_err == nil)
-	items_node, items_p := toml.member({&toml_doc, nil}, toml.ROOT, "items")
+	items_node, items_p := tape.member({&toml_doc, nil}, tape.ROOT, "items")
 	testing.expect(t, items_p == .Found)
 	expect_md(t, &toml_doc, "| name | count |\n| --- | ---: |\n| a | 1 |\n| b | 25 |\n", {node = items_node, compact = true})
 
@@ -233,14 +233,14 @@ render_across_all_source_formats :: proc(t: ^testing.T) {
 	}
 
 	j_doc, _ := json.build(transmute([]u8)string(`[{"id":1,"tag":"ok"},{"id":2,"tag":"done"}]`))
-	defer json.destroy(&j_doc)
+	defer tape.destroy(&j_doc)
 	cbor_bytes, _, cwerr := cbor.write(&j_doc)
 	defer delete(cbor_bytes)
 	cbor_doc, cberr := cbor.build(cbor_bytes)
 	raw_cbor_doc, rcerr := cbor.build([]u8{0xA1, 0x01, 0x42, 0x68, 0x69})
 	defer {
-		cbor.destroy(&cbor_doc)
-		cbor.destroy(&raw_cbor_doc)
+		tape.destroy(&cbor_doc)
+		tape.destroy(&raw_cbor_doc)
 	}
 	testing.expect(t, cwerr == nil && cberr == nil && rcerr == nil)
 	expect_md(t, &cbor_doc, "| id | tag |\n| ---: | --- |\n| 1 | ok |\n| 2 | done |\n", {compact = true})
@@ -253,13 +253,13 @@ render_docs_batch_streaming_sinks_and_errors :: proc(t: ^testing.T) {
 
 	d1, _ := json.build(transmute([]u8)string(`{"id":1,"name":"alice"}`))
 	d2, _ := json.build(transmute([]u8)string(`{"id":2,"name":"bob","role":"admin"}`))
-	defer json.destroy(&d1)
-	defer json.destroy(&d2)
+	defer tape.destroy(&d1)
+	defer tape.destroy(&d2)
 	docs := [?]tape.Document{d1, d2}
 
-	batch_tbl, bterr := render.write_table_docs(docs[:], {compact = true})
-	batch_md, bmerr := render.write_markdown_docs(docs[:], {compact = true})
-	empty_docs, ederr := render.write_table_docs(nil)
+	batch_tbl, bterr := render.write_docs(docs[:], .Table, {compact = true})
+	batch_md, bmerr := render.write_docs(docs[:], .Markdown, {compact = true})
+	empty_docs, ederr := render.write_docs(nil)
 	defer {
 		delete(batch_tbl)
 		delete(batch_md)
@@ -271,10 +271,10 @@ render_docs_batch_streaming_sinks_and_errors :: proc(t: ^testing.T) {
 
 	buf: bytes.Buffer
 	defer bytes.buffer_destroy(&buf)
-	testing.expect_value(t, render.write_table_to(bytes.buffer_to_stream(&buf), &d1, {compact = true}), nil)
+	testing.expect_value(t, render.write_to(bytes.buffer_to_stream(&buf), &d1, .Table, {compact = true}), nil)
 	testing.expect_value(t, bytes.buffer_to_string(&buf), "key   value\nid    1\nname  alice\n")
 	bytes.buffer_reset(&buf)
-	testing.expect_value(t, render.write_markdown_to(bytes.buffer_to_stream(&buf), &d1, {compact = true}), nil)
+	testing.expect_value(t, render.write_to(bytes.buffer_to_stream(&buf), &d1, .Markdown, {compact = true}), nil)
 	testing.expect_value(t, bytes.buffer_to_string(&buf), "| key | value |\n| --- | --- |\n| id | 1 |\n| name | alice |\n")
 
 	tt: write.Token_Tape
@@ -290,26 +290,26 @@ render_docs_batch_streaming_sinks_and_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, tt_derr, nil)
 	expect_tbl(t, &tt_doc, "k\nv1\nv2\n", {compact = true})
 	bytes.buffer_reset(&buf)
-	testing.expect_value(t, render.write_markdown_to(bytes.buffer_to_stream(&buf), &tt_doc, {compact = true}), nil)
+	testing.expect_value(t, render.write_to(bytes.buffer_to_stream(&buf), &tt_doc, .Markdown, {compact = true}), nil)
 	testing.expect_value(t, bytes.buffer_to_string(&buf), "| k |\n| --- |\n| v1 |\n| v2 |\n")
 
 	// Error checks: nil doc, nil sink, invalid node, partial scan doc, format == nil number fallback.
 	bad_doc := write.Error(tape.Bad_Option{"doc"})
-	_, nil_tbl_err := render.write_table(nil)
-	_, nil_md_err := render.write_markdown(nil)
+	_, nil_tbl_err := render.write(nil, .Table)
+	_, nil_md_err := render.write(nil, .Markdown)
 	testing.expect_value(t, nil_tbl_err, bad_doc)
 	testing.expect_value(t, nil_md_err, bad_doc)
-	testing.expect_value(t, render.write_table_to(bytes.buffer_to_stream(&buf), nil), bad_doc)
-	testing.expect_value(t, render.write_markdown_to(bytes.buffer_to_stream(&buf), nil), bad_doc)
-	testing.expect_value(t, render.write_table_to({}, &d1), write.Error(tape.Bad_Option{"sink"}))
-	testing.expect_value(t, render.write_markdown_to({}, &d1), write.Error(tape.Bad_Option{"sink"}))
-	_, bad_node := render.write_markdown(&d1, {node = 999})
+	testing.expect_value(t, render.write_to(bytes.buffer_to_stream(&buf), nil, .Table), bad_doc)
+	testing.expect_value(t, render.write_to(bytes.buffer_to_stream(&buf), nil, .Markdown), bad_doc)
+	testing.expect_value(t, render.write_to({}, &d1, .Table), write.Error(tape.Bad_Option{"sink"}))
+	testing.expect_value(t, render.write_to({}, &d1, .Markdown), write.Error(tape.Bad_Option{"sink"}))
+	_, bad_node := render.write(&d1, .Markdown, {node = 999})
 	testing.expect_value(t, bad_node, write.Error(tape.Bad_Option{"node"}))
 
 	// Nil format with a non-JSON number node must refuse cleanly with `.No_Spelling` instead of nil-dereferencing `doc.format`.
 	nil_fmt_nodes := [?]tape.Node{{kind = .Number, role = .Value, lo = 0, n = 3}}
 	nil_fmt_doc := tape.Document{src = transmute([]u8)string("NaN"), nodes = nil_fmt_nodes[:], format = nil}
-	_, nf_err := render.write_table(&nil_fmt_doc)
+	_, nf_err := render.write(&nil_fmt_doc)
 	nf_ref, nf_ok := nf_err.(write.Refused)
 	testing.expect(t, nf_ok && nf_ref.why == .No_Spelling)
 
@@ -331,7 +331,7 @@ render_docs_batch_streaming_sinks_and_errors :: proc(t: ^testing.T) {
 			{kind = .String, role = .Value, lo = 3, n = 1},
 		}
 		bad_k_doc := tape.Document{src = transmute([]u8)string("NaNx"), nodes = bad_k_nodes[:], format = nil}
-		_, bk_err := render.write_table(&bad_k_doc)
+		_, bk_err := render.write(&bad_k_doc)
 		bk_ref, bk_ok := bk_err.(write.Refused)
 		testing.expect(t, bk_ok && bk_ref.why == .No_Spelling)
 	}
@@ -339,10 +339,10 @@ render_docs_batch_streaming_sinks_and_errors :: proc(t: ^testing.T) {
 	demand, _ := tape.demand_of([][]tape.Step{{tape.Index(0)}})
 	defer tape.destroy(&demand)
 	part, perr := json.scan(transmute([]u8)string(`[{"a":1},{"a":2}]`), &demand)
-	defer json.destroy(&part)
+	defer tape.destroy(&part)
 	testing.expect_value(t, perr, nil)
-	_, p_terr := render.write_table(&part)
-	_, p_merr := render.write_markdown(&part)
+	_, p_terr := render.write(&part, .Table)
+	_, p_merr := render.write(&part, .Markdown)
 	r1, ok1 := p_terr.(write.Refused)
 	r2, ok2 := p_merr.(write.Refused)
 	testing.expect(t, ok1 && r1.why == .Partial && ok2 && r2.why == .Partial)
@@ -358,20 +358,17 @@ Render_Sweep_Run :: struct {
 render_sweep_one :: proc(data: rawptr, a: runtime.Allocator) {
 	r := (^Render_Sweep_Run)(data)
 	opts := render.Options{sort_keys = r.sort, compact = r.compact}
+	mode: render.Mode = .Markdown if r.markdown else .Table
 	err: write.Error
 	if r.sink {
 		taken: bytes.Buffer
 		bytes.buffer_init_allocator(&taken, 0, 0, context.allocator)
 		defer bytes.buffer_destroy(&taken)
 		s := bytes.buffer_to_stream(&taken)
-		err = render.write_markdown_to(s, r.doc, opts, a) if r.markdown else render.write_table_to(s, r.doc, opts, a)
+		err = render.write_to(s, r.doc, mode, opts, a)
 	} else {
 		text: []u8
-		if r.markdown {
-			text, err = render.write_markdown(r.doc, opts, a)
-		} else {
-			text, err = render.write_table(r.doc, opts, a)
-		}
+		text, err = render.write(r.doc, mode, opts, a)
 		if err == nil {
 			delete(text, a)
 		}
@@ -386,12 +383,12 @@ render_table_markdown_oom_sweep_and_zero_temp :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	jdoc, jerr := json.build(transmute([]u8)string(`[{"z":1,"name":"日本語|a\\b\nc","meta":{"k":true,"arr":[1,2]}},{"name":"alice","extra":null,"z":200}]`))
-	cdoc, cerr := dsv.build(transmute([]u8)string("b,a\n1,\"x|y\"\n20,z\n"), .Csv, {format = dsv.Dsv_Options{infer = true}})
+	cdoc, cerr := dsv.build(transmute([]u8)string("b,a\n1,\"x|y\"\n20,z\n"), .Csv, {format = tape.Dsv_Options{infer = true}})
 	obj_doc, oerr := json.build(transmute([]u8)string(`{"b":[1,2],"a":"hello\nworld"}`))
 	defer {
-		json.destroy(&jdoc)
-		dsv.destroy(&cdoc)
-		json.destroy(&obj_doc)
+		tape.destroy(&jdoc)
+		tape.destroy(&cdoc)
+		tape.destroy(&obj_doc)
 	}
 	testing.expect(t, jerr == nil && cerr == nil && oerr == nil)
 
@@ -416,17 +413,17 @@ render_table_markdown_oom_sweep_and_zero_temp :: proc(t: ^testing.T) {
 
 	for d in docs {
 		for cmp in ([?]bool{false, true}) {
-			t_out, terr := render.write_table(d, {compact = cmp, sort_keys = true})
+			t_out, terr := render.write(d, .Table, {compact = cmp, sort_keys = true})
 			delete(t_out)
 			testing.expect_value(t, terr, nil)
-			m_out, merr := render.write_markdown(d, {compact = cmp, sort_keys = !cmp})
+			m_out, merr := render.write(d, .Markdown, {compact = cmp, sort_keys = !cmp})
 			delete(m_out)
 			testing.expect_value(t, merr, nil)
 		}
 	}
 	batch := [?]tape.Document{jdoc, obj_doc}
-	bt, bterr := render.write_table_docs(batch[:])
-	bm, bmerr := render.write_markdown_docs(batch[:])
+	bt, bterr := render.write_docs(batch[:], .Table)
+	bm, bmerr := render.write_docs(batch[:], .Markdown)
 	delete(bt)
 	delete(bm)
 	testing.expect(t, bterr == nil && bmerr == nil && f.count == 0)
@@ -455,13 +452,8 @@ token_tape_render_sweep_one :: proc(data: rawptr, a: runtime.Allocator) {
 	if derr != nil {
 		return
 	}
-	text: []u8
-	eerr: write.Error
-	if r.markdown {
-		text, eerr = render.write_markdown(&doc, {compact = true}, a)
-	} else {
-		text, eerr = render.write_table(&doc, {compact = true}, a)
-	}
+	mode: render.Mode = .Markdown if r.markdown else .Table
+	text, eerr := render.write(&doc, mode, {compact = true}, a)
 	if eerr == nil {
 		delete(text, a)
 	} else {
@@ -482,7 +474,7 @@ render_oom_dsv_row_and_non_string_keys :: proc(t: ^testing.T) {
 	}
 
 	sample_doc, serr := json.build(transmute([]u8)string(`[{"a":1,"b":"x"}]`))
-	defer json.destroy(&sample_doc)
+	defer tape.destroy(&sample_doc)
 	testing.expect_value(t, serr, nil)
 	docs := [?]tape.Document{sample_doc}
 	sink_buf: bytes.Buffer
@@ -490,23 +482,23 @@ render_oom_dsv_row_and_non_string_keys :: proc(t: ^testing.T) {
 	sink := bytes.buffer_to_stream(&sink_buf)
 	oom := write.Error(runtime.Allocator_Error.Out_Of_Memory)
 	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
-		_, e1 := render.write_table(&sample_doc, {}, bad_alloc)
-		_, e2 := render.write_table_docs(docs[:], {}, bad_alloc)
-		_, e3 := render.write_markdown(&sample_doc, {}, bad_alloc)
-		_, e4 := render.write_markdown_docs(docs[:], {}, bad_alloc)
+		_, e1 := render.write(&sample_doc, .Table, {}, bad_alloc)
+		_, e2 := render.write_docs(docs[:], .Table, {}, bad_alloc)
+		_, e3 := render.write(&sample_doc, .Markdown, {}, bad_alloc)
+		_, e4 := render.write_docs(docs[:], .Markdown, {}, bad_alloc)
 		testing.expect(t, e1 == oom && e2 == oom && e3 == oom && e4 == oom)
-		testing.expect_value(t, render.write_table_to(sink, &sample_doc, {}, bad_alloc), oom)
-		testing.expect_value(t, render.write_markdown_to(sink, &sample_doc, {}, bad_alloc), oom)
+		testing.expect_value(t, render.write_to(sink, &sample_doc, .Table, {}, bad_alloc), oom)
+		testing.expect_value(t, render.write_to(sink, &sample_doc, .Markdown, {}, bad_alloc), oom)
 	}
 
 	// `opts.node` pointing directly to a DSV row `.Object` (no key nodes; keys live in `Tabular_Ext.keys`).
-	csv_doc, cerr := dsv.build(transmute([]u8)string("name,qty\nbolt,12\nnut,3\n"), .Csv, {format = dsv.Dsv_Options{infer = true}})
-	defer dsv.destroy(&csv_doc)
-	row0, row0_p := dsv.element({&csv_doc, nil}, dsv.ROOT, 0)
+	csv_doc, cerr := dsv.build(transmute([]u8)string("name,qty\nbolt,12\nnut,3\n"), .Csv, {format = tape.Dsv_Options{infer = true}})
+	defer tape.destroy(&csv_doc)
+	row0, row0_p := tape.element({&csv_doc, nil}, tape.ROOT, 0)
 	testing.expect(t, cerr == nil && row0_p == .Found)
 	expect_tbl(t, &csv_doc, "key   value\nname  bolt\nqty   12\n", {node = row0, compact = true})
 	csv_docs := [?]tape.Document{csv_doc}
-	batch_dsv_row, bderr := render.write_markdown_docs(csv_docs[:], {node = row0, compact = true})
+	batch_dsv_row, bderr := render.write_docs(csv_docs[:], .Markdown, {node = row0, compact = true})
 	defer delete(batch_dsv_row)
 	testing.expect(t, bderr == nil && string(batch_dsv_row) == "| name | qty |\n| --- | ---: |\n| bolt | 12 |\n")
 
@@ -514,8 +506,8 @@ render_oom_dsv_row_and_non_string_keys :: proc(t: ^testing.T) {
 	cbor_bkey_doc, cbk_err := cbor.build([]u8{0x81, 0xA1, 0x42, 0x68, 0x69, 0x18, 0x2A})
 	cbor_nb_doc, cnb_err := cbor.build([]u8{0x81, 0xA1, 0x61, 0x6D, 0xA1, 0x42, 0x68, 0x69, 0x07})
 	defer {
-		cbor.destroy(&cbor_bkey_doc)
-		cbor.destroy(&cbor_nb_doc)
+		tape.destroy(&cbor_bkey_doc)
+		tape.destroy(&cbor_nb_doc)
 	}
 	testing.expect(t, cbk_err == nil && cnb_err == nil)
 	expect_md(t, &cbor_bkey_doc, "| aGk= |\n| ---: |\n| 42 |\n", {compact = true})
@@ -538,7 +530,7 @@ render_oom_dsv_row_and_non_string_keys :: proc(t: ^testing.T) {
 			{kind = .Number, role = .Value, lo = 22, n = 1},
 		}
 		ns_doc := tape.Document{src = ns_src, nodes = ns_nodes[:], format = &MOCK_NONSTR_FMT}
-		ns_md, ns_werr := render.write_markdown(&ns_doc, {compact = true})
+		ns_md, ns_werr := render.write(&ns_doc, .Markdown, {compact = true})
 		defer delete(ns_md)
 		testing.expect(t, ns_werr == nil && strings.contains(string(ns_md), "| aGk= |") && strings.contains(string(ns_md), "| 1 | 2 | 3 | 4 | 5 |\n"))
 	}
@@ -564,9 +556,9 @@ render_oom_dsv_row_and_non_string_keys :: proc(t: ^testing.T) {
 
 	// `opts.node = tape.NO_NODE` returns `Bad_Option{"node"}`.
 	bad_node_err := write.Error(tape.Bad_Option{"node"})
-	_, no_node_tbl := render.write_table(&sample_doc, {node = tape.NO_NODE})
-	_, no_node_md := render.write_markdown(&sample_doc, {node = tape.NO_NODE})
-	_, no_node_docs := render.write_table_docs(docs[:], {node = tape.NO_NODE})
+	_, no_node_tbl := render.write(&sample_doc, .Table, {node = tape.NO_NODE})
+	_, no_node_md := render.write(&sample_doc, .Markdown, {node = tape.NO_NODE})
+	_, no_node_docs := render.write_docs(docs[:], .Table, {node = tape.NO_NODE})
 	testing.expect(t, no_node_tbl == bad_node_err && no_node_md == bad_node_err && no_node_docs == bad_node_err)
 
 	// Plain underline alignment on empty col 0, repeated element tags (`Token_Tape`), ragged DSV `.Last`.
@@ -594,7 +586,7 @@ render_oom_dsv_row_and_non_string_keys :: proc(t: ^testing.T) {
 	}
 
 	rag_doc, rag_err := dsv.build(transmute([]u8)string("a,b,a\n1,2\n"), .Csv, {dups = .Last, tolerate = {.Ragged}})
-	defer dsv.destroy(&rag_doc)
+	defer tape.destroy(&rag_doc)
 	testing.expect_value(t, rag_err, nil)
 	expect_md(t, &rag_doc, "| b | a |\n| --- | --- |\n| 2 | 1 |\n", {compact = true})
 }
@@ -634,7 +626,7 @@ render_container_keys_unicode_and_wide_regressions :: proc(t: ^testing.T) {
 
 	// Japanese NFD combining marks (`か\u3099`, `U+302A`) have display width 0.
 	jp_doc, jp_err := json.build(transmute([]u8)string("[{\"s\":\"か\u3099\"},{\"s\":\"x\u302ay\"}]"))
-	defer json.destroy(&jp_doc)
+	defer tape.destroy(&jp_doc)
 	testing.expect_value(t, jp_err, nil)
 	expect_tbl(t, &jp_doc, "s\n--\nか\u3099\nx\u302ay\n")
 	expect_md(t, &jp_doc, "| s   |\n| --- |\n| か\u3099  |\n| x\u302ay  |\n")
@@ -662,12 +654,12 @@ render_container_keys_unicode_and_wide_regressions :: proc(t: ^testing.T) {
 	}
 	strings.write_string(&sb, "}]")
 	wide_doc, werr := json.build(transmute([]u8)strings.to_string(sb))
-	defer json.destroy(&wide_doc)
+	defer tape.destroy(&wide_doc)
 	testing.expect_value(t, werr, nil)
-	wide_md, wmerr := render.write_markdown(&wide_doc, {sort_keys = true})
+	wide_md, wmerr := render.write(&wide_doc, .Markdown, {sort_keys = true})
 	defer delete(wide_md)
 	testing.expect(t, wmerr == nil && strings.has_prefix(string(wide_md), "|  k00 |  k01 |  k02 |"))
-	wide_tbl, wterr := render.write_table(&wide_doc, {sort_keys = true})
+	wide_tbl, wterr := render.write(&wide_doc, .Table, {sort_keys = true})
 	defer delete(wide_tbl)
 	testing.expect(t, wterr == nil && strings.has_prefix(string(wide_tbl), "k00  k01  k02") && strings.contains(string(wide_tbl), " 69"))
 }
@@ -695,7 +687,7 @@ render_short_resize_oom_does_not_segfault :: proc(t: ^testing.T) {
 	strings.write_byte(&sb, ']')
 	doc, berr := json.build(transmute([]u8)strings.to_string(sb))
 	testing.expect_value(t, berr, nil)
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	Short_Alloc :: struct {
 		backing: runtime.Allocator,
@@ -721,7 +713,7 @@ render_short_resize_oom_does_not_segfault :: proc(t: ^testing.T) {
 	// 1. Table render under short-returning resize allocator.
 	{
 		sa := Short_Alloc{backing = context.allocator}
-		out, err := render.write_table(&doc, {}, short_alloc(&sa))
+		out, err := render.write(&doc, .Table, {}, short_alloc(&sa))
 		delete(out, context.allocator)
 		testing.expect(t, sa.resizes > 0)
 		testing.expect_value(t, err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
@@ -730,7 +722,7 @@ render_short_resize_oom_does_not_segfault :: proc(t: ^testing.T) {
 	// 2. Markdown render under short-returning resize allocator.
 	{
 		sa := Short_Alloc{backing = context.allocator}
-		out, err := render.write_markdown(&doc, {}, short_alloc(&sa))
+		out, err := render.write(&doc, .Markdown, {}, short_alloc(&sa))
 		delete(out, context.allocator)
 		testing.expect(t, sa.resizes > 0)
 		testing.expect_value(t, err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
@@ -740,7 +732,7 @@ render_short_resize_oom_does_not_segfault :: proc(t: ^testing.T) {
 	for fail_at in 0 ..< 48 {
 		f1 := testkit.Failing{backing = context.allocator, fail_at = fail_at}
 		a1 := testkit.failing_allocator(&f1)
-		out1, err1 := render.write_table(&doc, {}, a1)
+		out1, err1 := render.write(&doc, .Table, {}, a1)
 		if err1 == nil {
 			delete(out1, a1)
 			break
@@ -750,7 +742,7 @@ render_short_resize_oom_does_not_segfault :: proc(t: ^testing.T) {
 	for fail_at in 0 ..< 48 {
 		f2 := testkit.Failing{backing = context.allocator, fail_at = fail_at}
 		a2 := testkit.failing_allocator(&f2)
-		out2, err2 := render.write_markdown(&doc, {}, a2)
+		out2, err2 := render.write(&doc, .Markdown, {}, a2)
 		if err2 == nil {
 			delete(out2, a2)
 			break

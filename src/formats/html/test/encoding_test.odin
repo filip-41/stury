@@ -3,6 +3,7 @@ package html_tests
 
 import "core:strings"
 import "core:testing"
+import "stury:lib/core/tape"
 import "stury:formats/html"
 import "stury:lib/base/encoding"
 import "stury:testkit"
@@ -25,7 +26,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 				name, found := html.internal_sniff(src)
 				if !found {
 					tree, fault := html.internal_build(src, allocator = context.temp_allocator)
-					if bad, faulted := fault.(html.Fault); faulted {
+					if bad, faulted := fault.(tape.Fault); faulted {
 						testing.expectf(t, bad.kind == .Bad_Char && html.Detail(bad.detail) == .Encoding, "%s %q: %v", f.name, data, fault)
 						name, found = html.internal_label(src, bad.at)
 					} else if fault == nil {
@@ -69,7 +70,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		}
 		for c in cases {
 			tree, err := html.internal_build(transmute([]u8)c.src)
-			f, faulted := err.(html.Fault)
+			f, faulted := err.(tape.Fault)
 			if c.faults {
 				testing.expectf(t, faulted && f.kind == .Bad_Char && f.at == c.at && html.Detail(f.detail) == .Encoding, "%q: %v", c.src, err)
 			} else {
@@ -96,7 +97,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			`<meta http-equiv="Content-Type" content="text/html; charset=windows-1252"><p>naïve</p>`,
 		}) {
 			doc, err := html.build(transmute([]u8)src)
-			defer html.destroy(&doc)
+			defer tape.destroy(&doc)
 			testing.expectf(t, err == nil, "%q -> %v", src, err)
 		}
 
@@ -104,7 +105,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		pad := strings.repeat(" ", 1100, context.temp_allocator)
 		late := strings.concatenate({"<html><head><!--", pad, "--><meta charset=\"windows-1252\"></head><body><p>café</p></body></html>"}, context.temp_allocator)
 		ldoc, lerr := html.build(transmute([]u8)late)
-		defer html.destroy(&ldoc)
+		defer tape.destroy(&ldoc)
 		testing.expect_value(t, lerr, nil)
 
 		// Raw untranscoded single-byte Windows-1252 without transcoding still faults with `.Encoding`.
@@ -120,7 +121,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		defer if owned { delete(u8_src) }
 		testing.expect_value(t, terr.kind, encoding.Error_Kind.None)
 		doc, herr := html.build(u8_src)
-		defer html.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, herr, nil)
 		s, _ := testkit.text_at(&doc, "html", "body", "p")
 		testing.expect_value(t, s, "café €")
@@ -129,8 +130,8 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		split_src := strings.concatenate({"<!DOCTYPE html><meta charset=\"windows-1252\"><p>", pad, "café</p>"}, context.temp_allocator)
 		cut := strings.index(split_src, "\xc3\xa9") + 1 // split right between 0xC3 and 0xA9
 		{
-			p := html.Pieces{}
-			defer html.destroy(&p)
+			p := tape.Pieces{}
+			defer tape.destroy(&p)
 			verr := html.validate(transmute([]u8)split_src[:cut], .Html, {pieces = &p})
 			testing.expect_value(t, verr, nil)
 			testing.expect(t, p.more && p.keep > 0)
@@ -140,13 +141,13 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			testing.expect_value(t, verr, nil)
 		}
 		{
-			p := html.Pieces{}
-			defer html.destroy(&p)
+			p := tape.Pieces{}
+			defer tape.destroy(&p)
 			_, berr1 := html.build(transmute([]u8)split_src[:cut], .Html, {pieces = &p})
 			testing.expect_value(t, berr1, nil)
 			p.last = true
 			pdoc, berr2 := html.build(transmute([]u8)split_src, .Html, {pieces = &p})
-			defer html.destroy(&pdoc)
+			defer tape.destroy(&pdoc)
 			testing.expect_value(t, berr2, nil)
 			ps, _ := testkit.text_at(&pdoc, "html", "body", "p")
 			testing.expect(t, strings.has_suffix(ps, "café"))
@@ -155,8 +156,8 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		late_split := strings.concatenate({"<!DOCTYPE html><html><head><!--", pad, "--><meta charset=\"windows-1252\"></head><body><p>café</p></body></html>"}, context.temp_allocator)
 		lcut := strings.index(late_split, "\xc3\xa9") + 1
 		{
-			p := html.Pieces{}
-			defer html.destroy(&p)
+			p := tape.Pieces{}
+			defer tape.destroy(&p)
 			verr := html.validate(transmute([]u8)late_split[:lcut], .Html, {pieces = &p})
 			testing.expect_value(t, verr, nil)
 			p.from = p.keep
@@ -168,6 +169,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 } else {
 	_ :: strings
 	_ :: testing
+	_ :: tape
 	_ :: html
 	_ :: encoding
 	_ :: testkit

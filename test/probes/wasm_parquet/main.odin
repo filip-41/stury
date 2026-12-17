@@ -12,14 +12,13 @@ Row :: struct {
 }
 
 // Freestanding WebAssembly runtime probe exercising `parquet` across `marshal`, `validate`,
-// `build`, `find`, `scan`, `records_scan`, `unmarshal`, and rewrite-only `commit` refusal.
+// `build`, `scan`, `records_scan`, and `unmarshal`.
 // Returns 0 on pass or a non-zero code identifying the first failure.
 @(export)
 run :: proc "c" () -> i32 {
 	return wu.run_checks(
 		check_parquet_roundtrip,
 		check_parquet_scan_and_records,
-		check_parquet_commit_refusal,
 	)
 }
 
@@ -33,7 +32,6 @@ check_parquet_roundtrip :: proc() -> i32 {
 
 	if parquet.validate(pq) != nil { return 11 }
 	if rc := wu.check_build(parquet.build, pq, .Parquet, 12, {tape.Index(1), tape.Name("id")}, want_int = 200); rc != 0 { return rc }
-	if rc := wu.check_find(parquet.find, {{src = pq, path = {tape.Index(0), tape.Name("id")}, want = .Int, want_int = 100, fmt = parquet.as()}}, 14); rc != 0 { return rc }
 
 	back: []Row
 	if parquet.unmarshal(pq, &back) != nil { return 15 }
@@ -55,14 +53,4 @@ check_parquet_scan_and_records :: proc() -> i32 {
 
 	if rc := wu.check_scan(parquet.scan, pq, .Parquet, {tape.All{}, tape.Name("id")}, 21, hit = 2, want_int = 3); rc != 0 { return rc }
 	return wu.check_records_scan_batches(parquet.records_open, parquet.records_scan, pq, .Elements, .Parquet, "id", 2, 3, 24)
-}
-
-@(private = "file")
-check_parquet_commit_refusal :: proc() -> i32 {
-	rows := [1]Row{{id = 7, name = "z", ok = true}}
-	s := rows[:]
-	pq, merr := parquet.marshal(&s)
-	if merr != nil { return 30 }
-	defer delete(pq)
-	return wu.check_commit_refusal(parquet.build, parquet.commit, pq, .Parquet, 31)
 }

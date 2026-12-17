@@ -327,7 +327,7 @@ cli_value_emit :: proc(
 			return emit_static_tabular_row(w, sh, v, emit)
 		}
 		if ex.tw == nil {
-			no_hdr := sh.direct_tab_active && sh.osink.total_written > sh.direct_tab_bytes
+			no_hdr := sh.direct_tab_active && (sh.osink.total_written > sh.direct_tab_bytes || sh.direct_tab.suppress_hdr)
 			ok := w == sh.serial_worker && w.alloc.procedure != nil && ensure_tab_writer(sh.o, cfg, w, w.alloc, force_no_header = no_hdr)
 			if ee := ensure_serial_buffered_writer(sh, w, "tabular output requires serial execution", "cannot start tabular writer", ok); ee != .None {
 				return ee
@@ -430,6 +430,8 @@ cli_value_emit :: proc(
 	}
 	prefix: []u8
 	if (sh.o.where_mode || sh.each_join_label != "") && allow_tabular {
+		sex := cw_extra(sh.serial_worker) if sh != nil && sh.serial_worker != nil else ex
+		line_off := sex.line_offset
 		wfile := meta.file_path if meta.file_path != "" else ex.file_name
 		fb_pl: tape.Place
 		fb_sheet := ""
@@ -441,6 +443,9 @@ cli_value_emit :: proc(
 				if rsc, rscok := value_sheet_coord(row_v, &ex.sql_sheet_sb); rscok {
 					fb_sheet = rsc
 				} else if rpl, rok := query.value_place(&w.h, row_v); rok {
+					if line_off != 0 && rpl.line > 0 {
+						rpl.line = u64(max(i64(rpl.line) + line_off, 1))
+					}
 					fb_pl = rpl
 				}
 			}
@@ -455,7 +460,7 @@ cli_value_emit :: proc(
 			}
 		}
 		oom: bool
-		prefix, oom = build_provenance_prefix(&w.h, v, sh.o, cfg, sh.each_join_label, wfile, norm_path, fb_pl, ex.rec_index, ex.rec_is_framed, &ex.where_sb, &ex.path_sb, &ex.path_scratch, &sh.where_used_fallback, fb_sheet)
+		prefix, oom = build_provenance_prefix(&w.h, v, sh.o, cfg, sh.each_join_label, wfile, norm_path, fb_pl, ex.rec_index, ex.rec_is_framed, &ex.where_sb, &ex.path_sb, &ex.path_scratch, &sh.where_used_fallback, fb_sheet, line_offset = line_off)
 		if oom { return .No_Memory }
 	}
 	if allow_tabular {
@@ -537,9 +542,11 @@ cli_worker_prep :: proc(ctx: rawptr, cur_w: ^Query_Worker, doc: ^tape.Document, 
 	} else if ex.file_name == "" && sh.serial_worker != nil {
 		ex.file_name = cw_extra(sh.serial_worker).file_name
 	}
+	sex := cw_extra(sh.serial_worker) if sh != nil && sh.serial_worker != nil else ex
+	eff_rec_index := meta.record_index + sex.rec_index_offset
 	ex.hook_ctx.file_path = meta.file_path if meta.file_path != "" else ex.file_name
-	ex.hook_ctx.doc_index = i64(meta.record_index)
-	ex.hook_ctx.cur_file_index = 0 if ex.has_pipe_line else i64(meta.file_index)
+	ex.hook_ctx.doc_index = i64(eff_rec_index)
+	ex.hook_ctx.cur_file_index = 0 if (ex.has_pipe_line || sex.stream_stdin) else i64(meta.file_index)
 	if needs_provenance(sh.o) {
 		ex.rec_place = {}
 		if ex.rec_sheet_sb.buf.allocator.procedure == nil {
@@ -554,13 +561,16 @@ cli_worker_prep :: proc(ctx: rawptr, cur_w: ^Query_Worker, doc: ^tape.Document, 
 				strings.write_string(&ex.first_rec_sheet_sb, sc)
 			}
 		}
-		ex.rec_index = meta.record_index
+		ex.rec_index = eff_rec_index
 		full_src := ex.cur_src
 		if len(full_src) == 0 && sh.serial_worker != nil {
 			full_src = cw_extra(sh.serial_worker).cur_src
 		}
-		ex.rec_is_framed = meta.lo > 0 || meta.record_index > 0 || (len(full_src) > 0 && len(meta.raw_bytes) > 0 && len(meta.raw_bytes) < len(full_src))
+		ex.rec_is_framed = meta.lo > 0 || eff_rec_index > 0 || (len(full_src) > 0 && len(meta.raw_bytes) > 0 && len(meta.raw_bytes) < len(full_src))
 		ex.rec_place = record_start_place(sh, ex, doc, meta, cur_w.alloc)
+		if ex.rec_place.ok && sex.line_offset != 0 && ex.rec_place.line > 0 {
+			ex.rec_place.line = u64(max(i64(ex.rec_place.line) + sex.line_offset, 1))
+		}
 		if ex.rec_place.ok && !ex.first_rec_place.ok {
 			ex.first_rec_place = ex.rec_place
 		}
@@ -571,15 +581,15 @@ cli_worker_prep :: proc(ctx: rawptr, cur_w: ^Query_Worker, doc: ^tape.Document, 
 		ex.hook_ctx.line_number = 0
 	} else if len(ex.cur_src) > 0 && cur_w == sh.serial_worker {
 		mmap_releaser_restore(ex.mmap_releaser)
-		ex.hook_ctx.line_number = compute_input_line_number(ex.cur_src, meta.hi, ex.cur_src_last_nl, &ex.line_scan_pos, &ex.line_scan_nl)
+		ex.hook_ctx.line_number = sex.line_offset + compute_input_line_number(ex.cur_src, meta.hi, ex.cur_src_last_nl, &ex.line_scan_pos, &ex.line_scan_nl)
 	} else if len(meta.raw_bytes) > 0 {
-		ex.hook_ctx.line_number = i64(meta.record_index) + 1
+		ex.hook_ctx.line_number = sex.line_offset + i64(meta.record_index) + 1
 	} else if doc != nil && len(doc.src) > 0 && (doc.format == nil || .Binary not_in doc.format.caps) {
 		last_nl := bytes.last_index_byte(doc.src, '\n')
 		pos, nl := u64(0), i64(0)
-		ex.hook_ctx.line_number = compute_input_line_number(doc.src, u64(len(doc.src)), last_nl, &pos, &nl)
+		ex.hook_ctx.line_number = sex.line_offset + compute_input_line_number(doc.src, u64(len(doc.src)), last_nl, &pos, &nl)
 	} else {
-		ex.hook_ctx.line_number = i64(meta.record_index) + 1 if doc != nil else 0
+		ex.hook_ctx.line_number = (sex.line_offset + i64(meta.record_index) + 1) if doc != nil else 0
 	}
 	return .None
 }
@@ -610,10 +620,11 @@ cli_post_eval :: proc(ctx: rawptr, cur_w: ^Query_Worker, was_unwritten: bool, ee
 @(private = "file")
 record_error_line_no :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worker, meta: engine.Record_Meta) -> i64 {
 	ex := cw_extra(cur_w)
-	if ex.has_pipe_line {
-		return ex.hook_ctx.line_number if ex.hook_ctx.line_number > 0 else i64(meta.record_index) + 1
-	}
 	sex := cw_extra(sh.serial_worker) if sh != nil && sh.serial_worker != nil else ex
+	if ex.has_pipe_line || sex.has_pipe_line {
+		ln := ex.hook_ctx.line_number if (ex.has_pipe_line && ex.hook_ctx.line_number > 0) else sex.hook_ctx.line_number
+		return ln if ln > 0 else i64(meta.record_index) + i64(sex.rec_index_offset) + 1
+	}
 	if len(ex.cur_src) > 0 {
 		mmap_releaser_restore(ex.mmap_releaser)
 		lo := min(meta.lo, u64(len(ex.cur_src)))
@@ -665,6 +676,8 @@ report_jq_record_error :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worker, me
 
 @(private)
 cli_on_record_err :: proc(ctx: rawptr, cur_w: ^Query_Worker, meta: engine.Record_Meta, count_e: bool) -> bool {
-	report_jq_record_error((^Shared_Query_State)(ctx), cur_w, meta, count_e)
+	sh := (^Shared_Query_State)(ctx)
+	if cur_w.err_query_kind == .Exceeded || eval_budget_exceeded(sh) { return false }
+	report_jq_record_error(sh, cur_w, meta, count_e)
 	return true
 }

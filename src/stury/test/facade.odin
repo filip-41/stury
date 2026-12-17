@@ -4,11 +4,13 @@ import "base:runtime"
 import "core:bytes"
 import "core:strings"
 import "core:testing"
+import "stury:engine"
 import "stury:formats/cbor"
 import "stury:formats/dsv"
 import "stury:formats/html"
 import "stury:formats/json"
 import "stury:lib/core/tape"
+import "stury:lib/ops/edit"
 import "stury:formats/msgpack"
 import "stury:stury"
 import "stury:testkit"
@@ -20,7 +22,7 @@ import "stury:formats/yaml"
 facade_alias_smoke :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// Re-exported format lookup/detection + universal validate/build/write/format/find/scan smoke.
+	// Re-exported format lookup/detection + universal validate/build/write/format/scan smoke.
 	e, ok := stury.format_by_name("json")
 	testing.expect(t, ok && e.id == .Json)
 	_, bad_name := stury.format_by_name("nonexistent")
@@ -56,11 +58,9 @@ facade_alias_smoke :: proc(t: ^testing.T) {
 	testing.expect_value(t, bytes.buffer_to_string(&buf), string(out))
 
 	path := [?]tape.Step{tape.Name("user"), tape.Name("name")}
-	ans, find_err := stury.find(out, path[:], json.Spec.Json)
-	testing.expect(t, find_err == nil && ans.outcome == .Found && ans.kind == .String)
 	dem, derr := tape.demand_of({path[:]})
 	testing.expect_value(t, derr, nil)
-	defer stury.destroy(&dem)
+	defer tape.destroy(&dem)
 	sdoc, serr := stury.scan(out, &dem, json.Spec.Json)
 	testing.expect_value(t, serr, stury.Error(nil))
 	defer stury.destroy(&sdoc)
@@ -258,7 +258,7 @@ html_foreign_attributes_and_xml_namespaces :: proc(t: ^testing.T) {
 universal_diff_schema_and_edit :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// Facade smoke: `diff` (bytes & documents), `schema_compile` + `schema_compile_ddl`, `commit`/`commit_document`, `write_table`/`write_markdown`.
+	// Facade smoke: `diff` (bytes & documents), `schema_compile` + `schema_compile_ddl`, `commit`/`commit_document`, `render_to`.
 	j_src := transmute([]u8)string(`{"a":1,"b":"old"}`)
 	t_src := transmute([]u8)string("a = 1\nb = \"new\"\n")
 	dres, derr := stury.diff(j_src, json.Spec.Json, t_src, toml.Spec.Toml_1_0)
@@ -289,21 +289,23 @@ universal_diff_schema_and_edit :: proc(t: ^testing.T) {
 	x_doc, _ := stury.build(transmute([]u8)string(`<r><a>1</a><b>2</b></r>`), xml.Spec.Xml)
 	defer stury.destroy(&x_doc)
 	x_ov: stury.Overlay
-	testing.expect_value(t, stury.edit_init(&x_ov, &x_doc), stury.Edit_Error(nil))
-	defer stury.edit_destroy(&x_ov)
-	_, xsp_err := stury.set_path(&x_ov, {tape.Name("r"), tape.Name("b")}, stury.val_string("9"))
+	testing.expect_value(t, edit.init(&x_ov, &x_doc), stury.Edit_Error(nil))
+	defer edit.destroy(&x_ov)
+	_, xsp_err := edit.set_path(&x_ov, {tape.Name("r"), tape.Name("b")}, edit.val_string("9"))
 	testing.expect_value(t, xsp_err, stury.Edit_Error(nil))
-	spliced_doc, sres, sc_err := stury.commit_document(&x_ov, xml.Spec.Xml)
+	spliced_doc, sres, sc_err := xml.commit_document(&x_ov, xml.Spec.Xml)
 	testing.expect(t, sc_err == nil && string(sres.bytes) == `<r><a>1</a><b>9</b></r>` && len(spliced_doc.nodes) > 0)
 	stury.destroy(&spliced_doc)
-	stury.destroy_commit_result(&sres)
+	stury.destroy(&sres)
 
 	rows_doc, _ := stury.build(transmute([]u8)string(`[{"name":"ada","age":36},{"name":"bob","age":42}]`), json.Spec.Json)
 	defer stury.destroy(&rows_doc)
-	tbl, terr := stury.write_table(&rows_doc); defer delete(tbl)
-	md, mderr := stury.write_markdown(&rows_doc); defer delete(md)
-	testing.expect(t, terr == nil && strings.contains(string(tbl), "ada") && strings.contains(string(tbl), "42"))
-	testing.expect(t, mderr == nil && strings.contains(string(md), "| name") && strings.contains(string(md), "---:"))
+	tb := strings.builder_make(); defer strings.builder_destroy(&tb)
+	mb := strings.builder_make(); defer strings.builder_destroy(&mb)
+	terr := engine.render_to(strings.to_writer(&tb), &rows_doc, .Table)
+	mderr := engine.render_to(strings.to_writer(&mb), &rows_doc, .Markdown)
+	testing.expect(t, terr == nil && strings.contains(strings.to_string(tb), "ada") && strings.contains(strings.to_string(tb), "42"))
+	testing.expect(t, mderr == nil && strings.contains(strings.to_string(mb), "| name") && strings.contains(strings.to_string(mb), "---:"))
 }
 
 @(private = "file")
@@ -599,16 +601,16 @@ facade_unified_destroy_overlay_helpers_and_emit_types :: proc(t: ^testing.T) {
 	defer stury.destroy(&doc)
 
 	ov: stury.Overlay
-	testing.expect_value(t, stury.edit_init(&ov, &doc), nil)
-	defer stury.destroy(&ov)
-	_, e1 := stury.set_path(&ov, {tape.Name("a")}, stury.val_null())
-	_, e2 := stury.set_path(&ov, {tape.Name("b")}, stury.val_bool(true))
-	_, e3 := stury.set_path(&ov, {tape.Name("c")}, stury.val_uint(42))
-	_, e4 := stury.set_path(&ov, {tape.Name("d")}, stury.val_float(1.5))
-	_, e5 := stury.set_path(&ov, {tape.Name("e")}, stury.val_raw("[1,2]"))
-	_, e6 := stury.set_path(&ov, {tape.Name("f")}, stury.val_array())
-	_, e7 := stury.set_path(&ov, {tape.Name("g")}, stury.val_object())
-	e8 := stury.del_path(&ov, {tape.Name("drop")})
+	testing.expect_value(t, edit.init(&ov, &doc), nil)
+	defer edit.destroy(&ov)
+	_, e1 := edit.set_path(&ov, {tape.Name("a")}, edit.val_null())
+	_, e2 := edit.set_path(&ov, {tape.Name("b")}, edit.val_bool(true))
+	_, e3 := edit.set_path(&ov, {tape.Name("c")}, edit.val_int(42))
+	_, e4 := edit.set_path(&ov, {tape.Name("d")}, edit.val_float(1.5))
+	_, e5 := edit.set_path(&ov, {tape.Name("e")}, edit.val_raw("[1,2]"))
+	_, e6 := edit.set_path(&ov, {tape.Name("f")}, edit.val_array())
+	_, e7 := edit.set_path(&ov, {tape.Name("g")}, edit.val_object())
+	e8 := edit.del_path(&ov, {tape.Name("drop")})
 	testing.expect(t, e1 == nil && e2 == nil && e3 == nil && e4 == nil && e5 == nil && e6 == nil && e7 == nil && e8 == nil)
 
 	cres, cerr := stury.commit(&ov)
@@ -628,45 +630,45 @@ out_of_range_spec_and_foreign_edit_targets_return_bad_option :: proc(t: ^testing
 	defer tape.destroy(&dem)
 
 	Kind :: enum { Dsv, Xml, Html, Cbor }
-	check_bad :: proc(t: ^testing.T, kind: Kind, src: []u8, steps: []tape.Step, dem: ^tape.Demand) {
+	check_bad :: proc(t: ^testing.T, kind: Kind, src: []u8, dem: ^tape.Demand) {
 		want_spec := tape.Error(tape.Bad_Option{"spec"})
-		v, b, f, s: tape.Error
+		v, b, s: tape.Error
 		doc: tape.Document
 		berr: tape.Error
 		ov: stury.Overlay
 		es, et: dsv.Edit_Error
 		switch kind {
 		case .Dsv:
-			v = dsv.validate(src, dsv.Spec(99)); _, b = dsv.build(src, dsv.Spec(99)); _, f = dsv.find(src, steps, dsv.Spec(99)); _, s = dsv.scan(src, dem, dsv.Spec(99))
+			v = dsv.validate(src, dsv.Spec(99)); _, b = dsv.build(src, dsv.Spec(99)); _, s = dsv.scan(src, dem, dsv.Spec(99))
 			doc, berr = dsv.build(src, .Csv); testing.expect_value(t, dsv.edit_init(&ov, &doc), nil)
 			_, es = dsv.commit(&ov, dsv.Spec(99)); _, et = dsv.commit(&ov, nil, {target = json.as(.Json)})
 		case .Xml:
-			v = xml.validate(src, xml.Spec(99)); _, b = xml.build(src, xml.Spec(99)); _, f = xml.find(src, steps, xml.Spec(99)); _, s = xml.scan(src, dem, xml.Spec(99))
+			v = xml.validate(src, xml.Spec(99)); _, b = xml.build(src, xml.Spec(99)); _, s = xml.scan(src, dem, xml.Spec(99))
 			doc, berr = xml.build(src, .Xml); testing.expect_value(t, xml.edit_init(&ov, &doc), nil)
 			_, es = xml.commit(&ov, xml.Spec(99)); _, et = xml.commit(&ov, nil, {target = json.as(.Json)})
 		case .Html:
-			v = html.validate(src, html.Spec(99)); _, b = html.build(src, html.Spec(99)); _, f = html.find(src, steps, html.Spec(99)); _, s = html.scan(src, dem, html.Spec(99))
+			v = html.validate(src, html.Spec(99)); _, b = html.build(src, html.Spec(99)); _, s = html.scan(src, dem, html.Spec(99))
 			doc, berr = html.build(src, .Fragment); testing.expect_value(t, html.edit_init(&ov, &doc), nil)
 			_, es = html.commit(&ov, html.Spec(99)); _, et = html.commit(&ov, nil, {target = json.as(.Json)})
 			hres, hok := html.commit(&ov, .Fragment); testing.expect_value(t, hok, nil); stury.destroy(&hres)
 		case .Cbor:
-			v = cbor.validate(src, cbor.Spec(99)); _, b = cbor.build(src, cbor.Spec(99)); _, f = cbor.find(src, steps, cbor.Spec(99)); _, s = cbor.scan(src, dem, cbor.Spec(99))
+			v = cbor.validate(src, cbor.Spec(99)); _, b = cbor.build(src, cbor.Spec(99)); _, s = cbor.scan(src, dem, cbor.Spec(99))
 			doc, berr = cbor.build(src, .Cbor); testing.expect_value(t, cbor.edit_init(&ov, &doc), nil)
 			_, es = cbor.commit(&ov, cbor.Spec(99)); _, et = cbor.commit(&ov, nil, {target = json.as(.Json)})
 		}
-		defer stury.edit_destroy(&ov)
+		defer edit.destroy(&ov)
 		defer tape.destroy(&doc)
 		testing.expect_value(t, berr, nil)
-		testing.expect(t, v == want_spec && b == want_spec && f == want_spec && s == want_spec)
+		testing.expect(t, v == want_spec && b == want_spec && s == want_spec)
 		testing.expect_value(t, es, dsv.Edit_Error(tape.Bad_Option{"spec"}))
 		testing.expect_value(t, et, dsv.Edit_Error(tape.Bad_Option{"target"}))
 	}
 
 	cbor_src := [?]u8{0xA1, 0x61, 'a', 0x01}
-	check_bad(t, .Dsv, transmute([]u8)string("a,b\n1,2\n"), steps, &dem)
-	check_bad(t, .Xml, transmute([]u8)string("<r><a>1</a></r>"), steps, &dem)
-	check_bad(t, .Html, transmute([]u8)string("<div><p>1</p></div>"), steps, &dem)
-	check_bad(t, .Cbor, cbor_src[:], steps, &dem)
+	check_bad(t, .Dsv, transmute([]u8)string("a,b\n1,2\n"), &dem)
+	check_bad(t, .Xml, transmute([]u8)string("<r><a>1</a></r>"), &dem)
+	check_bad(t, .Html, transmute([]u8)string("<div><p>1</p></div>"), &dem)
+	check_bad(t, .Cbor, cbor_src[:], &dem)
 }
 
 @(test)
@@ -690,20 +692,16 @@ jq_plan_sources_and_jsonpath_projection_direct :: proc(t: ^testing.T) {
 }
 
 @(test)
-html_fragment_find_scan_and_schema :: proc(t: ^testing.T) {
+html_fragment_scan_and_schema :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	frag := transmute([]u8)string(`<div><p>hello</p><span>world</span></div>`)
 	path := [?]tape.Step{tape.Name("div"), tape.Name("p")}
 
-	// `find` on `.Fragment`
-	ans, find_err := stury.find(frag, path[:], html.Spec.Fragment)
-	testing.expect(t, find_err == nil && ans.outcome == .Found && string(frag[ans.lo:ans.hi]) == "hello")
-
 	// `scan` on `.Fragment`
 	dem, derr := tape.demand_of({path[:]})
 	testing.expect_value(t, derr, nil)
-	defer stury.destroy(&dem)
+	defer tape.destroy(&dem)
 	sdoc, serr := stury.scan(frag, &dem, html.Spec.Fragment)
 	testing.expect_value(t, serr, stury.Error(nil))
 	defer stury.destroy(&sdoc)

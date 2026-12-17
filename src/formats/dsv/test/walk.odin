@@ -64,7 +64,7 @@ walk_tokens :: proc(t: ^testing.T) {
 walk_of :: proc($S: dsv.Spec, $NO_HEADER: bool) -> testkit.Probe_Walk {
 	return proc(src: []u8, opts: tape.Options, h: ^testkit.Probe, regs: ^hook.Regs) -> (u64, tape.Error) {
 		o := opts
-		o.format = dsv.Dsv_Options{no_header = NO_HEADER, comment = '#'}
+		o.format = tape.Dsv_Options{no_header = NO_HEADER, comment = '#'}
 		at, err, _ := dsv.walk(src, S, o, h, regs, testkit.probe_hook)
 		return at, err
 	}
@@ -109,7 +109,7 @@ walks_make_room_for_the_keys_a_hook_stores :: proc(t: ^testing.T) {
 		stored := (regs.a - u64(uintptr(raw_data(b.doc.nodes)))) / size_of(tape.Node)
 		testing.expectf(t, stored <= u64(len(b.doc.nodes)), "%d columns: %d nodes stored in a room of %d", columns, stored, len(b.doc.nodes))
 		doc, err := build.builder_end(&b, regs, at, werr)
-		dsv.destroy(&doc)
+		tape.destroy(&doc)
 		testing.expect_value(t, err, nil)
 	}
 }
@@ -117,7 +117,7 @@ walks_make_room_for_the_keys_a_hook_stores :: proc(t: ^testing.T) {
 // Walks `src` as CSV or TSV with a hook that logs every token, and returns the walk's end and error.
 walk_log :: proc(src: []u8, tsv, no_header: bool, tol: tape.Tolerances, log: ^Log) -> (u64, tape.Error) {
 	opts := tape.Options {
-		format   = dsv.Dsv_Options{no_header = no_header},
+		format   = tape.Dsv_Options{no_header = no_header},
 		tolerate = tol,
 	}
 	regs: hook.Regs

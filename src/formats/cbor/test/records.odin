@@ -231,7 +231,7 @@ records_in_pieces_keep_only_the_child_a_window_cuts :: proc(t: ^testing.T) {
 	}
 }
 
-// Parallel `.Concatenated` `records_validate`, `records_find`, and `records_scan` (whole-root and field demand)
+// Parallel `.Concatenated` `records_validate`, `records_next`, and `records_scan` (whole-root and field demand)
 // match serial runs across all specs, nested containers, scalar sequences, earliest faults, and `max_bytes`.
 @(test)
 concat_records_parallel_agree :: proc(t: ^testing.T) {
@@ -277,19 +277,19 @@ concat_records_parallel_agree :: proc(t: ^testing.T) {
 	}
 	testkit.records_parallel_validate_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), seq[:], .Concatenated, &pool.runner, max_bytes = 20, label = "max_bytes")
 
-	// 2. Parallel `records_find` parity across batches.
+	// 2. Parallel `records_next` parity across batches.
 	p_id := [1]tape.Step{tape.Name("id")}
-	testkit.records_parallel_find_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), seq[:], .Concatenated, p_id[:], &pool.runner, 256, "seq")
+	testkit.records_parallel_next_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), seq[:], .Concatenated, &pool.runner, 256, "seq")
 
 	// 3. Parallel `records_scan` parity for both whole-root demand `{{}}` and field demand.
-	dem_whole, derr1 := cbor.demand_of([][]tape.Step{{}})
+	dem_whole, derr1 := tape.demand_of([][]tape.Step{{}})
 	testing.expect_value(t, derr1, nil)
-	defer cbor.destroy(&dem_whole)
+	defer tape.destroy(&dem_whole)
 
 	p_st := [1]tape.Step{tape.Name("status")}
-	dem_fields, derr2 := cbor.demand_of([][]tape.Step{p_id[:], p_st[:]})
+	dem_fields, derr2 := tape.demand_of([][]tape.Step{p_id[:], p_st[:]})
 	testing.expect_value(t, derr2, nil)
-	defer cbor.destroy(&dem_fields)
+	defer tape.destroy(&dem_fields)
 
 	for dem in ([2]^tape.Demand{&dem_whole, &dem_fields}) {
 		testkit.records_parallel_scan_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), seq[:], .Concatenated, dem, &pool.runner, 256, "seq")
@@ -351,19 +351,19 @@ concat_records_parallel_decoys_and_nested_agree :: proc(t: ^testing.T) {
 		}
 	}
 
-	dem_whole, derr1 := cbor.demand_of([][]tape.Step{{}})
+	dem_whole, derr1 := tape.demand_of([][]tape.Step{{}})
 	testing.expect_value(t, derr1, nil)
-	defer cbor.destroy(&dem_whole)
+	defer tape.destroy(&dem_whole)
 
 	p_id := [1]tape.Step{tape.Name("id")}
-	dem_id, derr2 := cbor.demand_of([][]tape.Step{p_id[:]})
+	dem_id, derr2 := tape.demand_of([][]tape.Step{p_id[:]})
 	testing.expect_value(t, derr2, nil)
-	defer cbor.destroy(&dem_id)
+	defer tape.destroy(&dem_id)
 
 	for src, case_i in ([][]u8{decoy_seq[:], nested_same_lead[:], hetero[:]}) {
 		lbl := fmt.tprintf("case %d", case_i)
 		testkit.records_parallel_validate_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), src, .Concatenated, &pool.runner, label = lbl)
-		testkit.records_parallel_find_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), src, .Concatenated, p_id[:], &pool.runner, 512, lbl)
+		testkit.records_parallel_next_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), src, .Concatenated, &pool.runner, 512, lbl)
 		for dem in ([2]^tape.Demand{&dem_whole, &dem_id}) {
 			testkit.records_parallel_scan_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), src, .Concatenated, dem, &pool.runner, 512, lbl)
 		}
@@ -387,8 +387,7 @@ cbor_records_frame_key_honors_step_budget :: proc(t: ^testing.T) {
 	// And once inside the map, if `r.steps == 0` before `frame_key`, `frame_key` refuses with `Steps` exceeded (matching `msgpack`).
 	r2 := cbor.records_open(src, .Members, .Cbor, {budget = {steps = 2}})
 	defer tape.destroy_records(&r2)
-	ans: [1]tape.Span_Answer
-	testing.expect_value(t, cbor.records_find(&r2, nil, out[:1], ans[:]), 1)
+	testing.expect_value(t, cbor.records_next(&r2, out[:1]), 1)
 	r2.steps = 0
 	n2 := cbor.records_validate(&r2, out[:])
 	testing.expect_value(t, n2, 0)

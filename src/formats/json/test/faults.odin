@@ -58,8 +58,7 @@ faults_name_the_rule_on_every_read :: proc(t: ^testing.T) {
 		tape.destroy(&doc)
 		sdoc, serr := json.scan(src, &demand, c.spec)
 		tape.destroy(&sdoc)
-		_, ferr := json.find(src, path, c.spec)
-		for err, read in ([]tape.Error{json.validate(src, c.spec), berr, serr, ferr}) {
+		for err, read in ([]tape.Error{json.validate(src, c.spec), berr, serr}) {
 			f, faulted := err.(tape.Fault)
 			testing.expectf(t, faulted && f.at == c.at && tape.fault_rule(f).code == c.code, "%v %q read %d: %v, want %s at %d", c.spec, c.src, read, err, c.code, c.at)
 		}

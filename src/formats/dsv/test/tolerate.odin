@@ -81,7 +81,7 @@ tolerances :: proc(t: ^testing.T) {
 					append(&buf, '\n')
 				}
 				append(&buf, c.text)
-				strict := dsv.Options{format = dsv.Dsv_Options{no_header = c.no_header, comment = comment}}
+				strict := dsv.Options{format = tape.Dsv_Options{no_header = c.no_header, comment = comment}}
 				opts := strict
 				opts.tolerate = c.tol
 				if !expect_reads(t, c, buf[:], k, c.tsv, opts) {

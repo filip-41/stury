@@ -76,7 +76,7 @@ embed_step_budget :: #force_inline proc "contextless" (steps_remaining: ^u64) ->
 
 // Output-capped emit wrapper shared by embedded language providers (`jq`, `jsonpath`, `xpath`, `css`).
 Embed_Emit_Limit :: struct {
-	emit:        Embed_Emit_Proc,
+	emit:        Emit_Proc,
 	emit_data:   rawptr,
 	max_outputs: u64,
 	emitted:     u64,
@@ -106,7 +106,7 @@ Embed_Var :: struct {
 
 // Output callback. Receives an owned `value` (callee transfers ownership to callback).
 // Return false to stop early.
-Embed_Emit_Proc :: #type proc(data: rawptr, value: Value) -> bool
+Emit_Proc :: #type proc(data: rawptr, value: Value) -> bool
 
 Embed_Compile_Request :: struct {
 	src:             string,          // decoded literal query string
@@ -168,7 +168,7 @@ Embed_Provider :: struct {
 	// so outer SQL `FROM ~jq(...)` / `FROM ~jsonpath(...)` can statically check columns against the schema.
 	output_prefix: proc(handle: rawptr, alloc: runtime.Allocator) -> (steps: []tape.Step, ok: bool, err: runtime.Allocator_Error),
 	// Executes `handle` on `req.input`, pushing owned `Value`s to `emit`.
-	run:           proc(req: Embed_Run_Request, emit: Embed_Emit_Proc, emit_data: rawptr) -> Run_End,
+	run:           proc(req: Embed_Run_Request, emit: Emit_Proc, emit_data: rawptr) -> Run_End,
 }
 
 // Stack-allocated compile-time dispatch table (no global state).
@@ -275,6 +275,24 @@ embed_lang_from_tag :: proc "contextless" (tag: string, case_insensitive := fals
 effective_embed_depth :: #force_inline proc "contextless" (max_embed_depth: u8) -> u8 {
 	cap_d := DEFAULT_MAX_EMBED_DEPTH if max_embed_depth == 0 else max_embed_depth
 	return min(cap_d, HARD_MAX_EMBED_DEPTH)
+}
+
+// Clones every string in `src` into a newly allocated slice, rolling back cleanly on OOM.
+clone_strings :: proc(src: []string, allocator: runtime.Allocator) -> (out: []string, err: runtime.Allocator_Error) {
+	if len(src) == 0 {
+		return nil, nil
+	}
+	out = make([]string, len(src), allocator) or_return
+	for s, i in src {
+		cl, cerr := strings.clone(s, allocator)
+		if cerr != nil {
+			for j in 0 ..< i { delete(out[j], allocator) }
+			delete(out, allocator)
+			return nil, cerr
+		}
+		out[i] = cl
+	}
+	return out, nil
 }
 
 // Returns a single-line preview of `src` truncated to <= 60 bytes for `--explain`, allocated exact-size,

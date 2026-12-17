@@ -52,7 +52,7 @@ scratch_moves_toml_tree_out_of_arena :: proc(t: ^testing.T) {
 		doc, err := toml.build(src, opts = {scratch = mem.tracking_allocator(&kept)}, allocator = mem.tracking_allocator(&kept))
 		expect_nil(t, err)
 		testing.expect(t, kept.peak_memory_allocated > kept.current_memory_allocated)
-		toml.destroy(&doc)
+		tape.destroy(&doc)
 		testing.expect_value(t, len(kept.allocation_map), 0)
 		testing.expect_value(t, len(kept.bad_free_array), 0)
 
@@ -62,7 +62,7 @@ scratch_moves_toml_tree_out_of_arena :: proc(t: ^testing.T) {
 		doc2, err2 := toml.build(src, allocator = mem.tracking_allocator(&heaped))
 		expect_nil(t, err2)
 		testing.expectf(t, heaped.peak_memory_allocated < kept.peak_memory_allocated, "default peak %d should be under the opt-out's %d", heaped.peak_memory_allocated, kept.peak_memory_allocated)
-		toml.destroy(&doc2)
+		tape.destroy(&doc2)
 		testing.expect_value(t, len(heaped.allocation_map), 0)
 		testing.expect_value(t, len(heaped.bad_free_array), 0)
 	}
@@ -128,7 +128,7 @@ scratch_moves_toml_tree_out_of_arena :: proc(t: ^testing.T) {
 		testing.expect_value(t, toml.records_validate(&r, out[:]), 0)
 		testing.expect_value(t, r.err, nil)
 		testing.expect(t, st.current_memory_allocated > 0)
-		toml.destroy(&r)
+		tape.destroy(&r)
 		testing.expect_value(t, len(st.allocation_map), 0)
 		testing.expect_value(t, len(st.bad_free_array), 0)
 	}
@@ -164,7 +164,7 @@ scratch_respects_memory_budget_and_leaves_caller_budget_alone :: proc(t: ^testin
 			n := toml.records_validate(&r, recs[:])
 			testing.expect_value(t, n, 0)
 			testing.expect_value(t, r.err, exceeded)
-			toml.destroy(&r)
+			tape.destroy(&r)
 		}
 		testing.expect_value(t, len(st.allocation_map), 0)
 		testing.expect_value(t, len(st.bad_free_array), 0)
@@ -203,7 +203,7 @@ scratch_respects_memory_budget_and_leaves_caller_budget_alone :: proc(t: ^testin
 	doc2, err2 := toml.build(src, opts = {scratch = context.allocator}, allocator = hook.memory_budget(&caller_m))
 	expect_nil(t, err2)
 	testing.expect(t, caller_m.peer == nil && !caller_m.refused)
-	toml.destroy(&doc2)
+	tape.destroy(&doc2)
 }
 
 @(test)
@@ -217,17 +217,14 @@ nil_allocator_fails_cleanly_without_crash :: proc(t: ^testing.T) {
 	testing.expect(t, verr != nil)
 
 	doc, berr := toml.build(src, .Toml_1_1, opts, nil_alloc)
-	defer toml.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect(t, berr != nil && len(doc.nodes) == 0)
 
-	_, ferr := toml.find(src, {toml.Name("a")}, .Toml_1_1, {}, opts, nil_alloc)
-	testing.expect(t, ferr != nil)
-
-	d, derr := toml.demand_of({{toml.Name("a")}})
-	defer toml.destroy(&d)
+	d, derr := tape.demand_of({{tape.Name("a")}})
+	defer tape.destroy(&d)
 	testing.expect_value(t, derr, nil)
 	sdoc, serr := toml.scan(src, &d, .Toml_1_1, {}, opts, nil_alloc)
-	defer toml.destroy(&sdoc)
+	defer tape.destroy(&sdoc)
 	testing.expect(t, serr != nil)
 
 	Row :: struct {
@@ -242,14 +239,14 @@ nil_allocator_fails_cleanly_without_crash :: proc(t: ^testing.T) {
 	testing.expect(t, uerr != nil)
 
 	r := toml.records_open(src, .Members, .Toml_1_1, opts)
-	defer toml.destroy(&r)
+	defer tape.destroy(&r)
 	recs: [4]tape.Record
 	n := toml.records_validate(&r, recs[:], nil_alloc)
 	testing.expect(t, n == 0 && r.err != nil)
 
 	// Build with real allocator, then write with nil_allocator.
 	good_doc, gerr := toml.build(src)
-	defer toml.destroy(&good_doc)
+	defer tape.destroy(&good_doc)
 	testing.expect_value(t, gerr, nil)
 	wbytes, _, werr := toml.write(&good_doc, .Toml_1_1, {}, nil_alloc)
 	testing.expect(t, werr != nil && len(wbytes) == 0)

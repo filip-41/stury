@@ -100,7 +100,7 @@ bench_build :: proc(c: ^Build_Case) -> u64 {
 	if err != nil {
 		probe_fail("sheet probe: build (%v) failed: %v", c.spec, err)
 	}
-	defer sheet.destroy(&doc)
+	defer tape.destroy(&doc)
 	return u64(len(doc.nodes)) * 31 + doc.root_close * 17 + u64(len(doc.src)) + 1
 }
 
@@ -110,7 +110,7 @@ parity_build :: proc(c: ^Build_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer sheet.destroy(&doc)
+	defer tape.destroy(&doc)
 	return fmt.tprintf("nodes=%d root_close=%d", len(doc.nodes), doc.root_close)
 }
 
@@ -130,14 +130,14 @@ bench_scan :: proc(c: ^Scan_Case) -> u64 {
 	if err != nil {
 		probe_fail("sheet probe: scan (%v) failed: %v", c.spec, err)
 	}
-	defer sheet.destroy(&doc)
-	rd := sheet.Reader{doc = &doc}
+	defer tape.destroy(&doc)
+	rd := tape.Reader{doc = &doc}
 	ans_total: u64
 	for pi in 0 ..< len(c.demand.paths) {
 		cnt := int(doc.partial.starts[pi + 1] - doc.partial.starts[pi])
 		ans_total += u64(cnt)
 		if cnt > 0 {
-			n0, p0, _ := sheet.answer(rd, pi, 0)
+			n0, p0, _ := tape.answer(rd, pi, 0)
 			if p0 == .Found {
 				ans_total += u64(n0) * 7
 			}
@@ -152,13 +152,13 @@ parity_scan :: proc(c: ^Scan_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer sheet.destroy(&doc)
+	defer tape.destroy(&doc)
 	found := 0
-	rd := sheet.Reader{doc = &doc}
+	rd := tape.Reader{doc = &doc}
 	for pi in 0 ..< len(c.demand.paths) {
 		cnt := int(doc.partial.starts[pi + 1] - doc.partial.starts[pi])
 		for k in 0 ..< cnt {
-			_, p, _ := sheet.answer(rd, pi, k)
+			_, p, _ := tape.answer(rd, pi, k)
 			if p == .Found {
 				found += 1
 			}
@@ -212,22 +212,22 @@ main :: proc() {
 
 	csv_full := read_fixture(fixtures, "table.csv")
 	csv_slice := slice_rows_prefix(csv_full, TABLE_MAX_BYTES)
-	table_doc, berr := dsv.build(csv_slice, .Csv, {format = dsv.Dsv_Options{infer = true}}, context.allocator)
+	table_doc, berr := dsv.build(csv_slice, .Csv, {format = tape.Dsv_Options{infer = true}}, context.allocator)
 	if berr != nil {
 		probe_fail("sheet probe: dsv.build table.csv failed: %v", berr)
 	}
 	defer {
-		dsv.destroy(&table_doc)
+		tape.destroy(&table_doc)
 		delete(csv_full)
 	}
 
 	p_id := [2]tape.Step{tape.All{}, tape.Name("id")}
 	p_price := [2]tape.Step{tape.All{}, tape.Name("price")}
-	dem, derr := sheet.demand_of([][]tape.Step{p_id[:], p_price[:]}, allocator = context.allocator)
+	dem, derr := tape.demand_of([][]tape.Step{p_id[:], p_price[:]}, allocator = context.allocator)
 	if derr != nil {
 		probe_fail("sheet probe: demand_of failed: %v", derr)
 	}
-	defer sheet.destroy(&dem)
+	defer tape.destroy(&dem)
 
 	if bench.selected("validate_xlsx", "build_xlsx", "scan_xlsx", "write_xlsx") {
 		xlsx_bytes := encode_sheet(&table_doc, .Xlsx)

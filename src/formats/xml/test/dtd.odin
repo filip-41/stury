@@ -185,7 +185,7 @@ dtd_entity_expansion_attributes_and_namespaces :: proc(t: ^testing.T) {
 				testing.expect_value(t, v, ch.attr.value)
 			}
 			if ch.ns != "" {
-				uri, p := xml.namespace(&doc, node)
+				uri, p := tape.namespace(&doc, node)
 				testing.expect_value(t, p, tape.Presence.Found)
 				testing.expect_value(t, uri, ch.ns)
 			}
@@ -203,9 +203,9 @@ dtd_entity_expansion_attributes_and_namespaces :: proc(t: ^testing.T) {
 		if doc, ok := built(t, text); ok {
 			r, _ := testkit.member_at(&doc, {"r"})
 			want := [2][]testkit.Attribute{{{"q", "1"}, {"d", "dx"}, {"f", "fx"}}, {{"q", "2"}, {"d", "own"}, {"f", "fx"}}}
-			c, _ := xml.named(reader(&doc), r, "e")
+			c, _ := tape.named(reader(&doc), r, "e")
 			for row in want {
-				_, e, p := xml.next_child(reader(&doc), &c)
+				_, e, p := tape.next_child(reader(&doc), &c)
 				testing.expect_value(t, p, tape.Presence.Found)
 				got := testkit.attributes_of(&doc, e)
 				testing.expectf(t, len(got) == len(row), "%v, want %v", got, row)
@@ -232,32 +232,25 @@ dtd_entity_expansion_attributes_and_namespaces :: proc(t: ^testing.T) {
 	}
 }
 
-// A text that refers to the DTD's entities decodes by the DTD its document holds, with no memory. A `find` answer
-// has no document, so its text with no memory is refused, and it reads with the DTD read from the text, as a scan's
-// document gives it.
+// A text that refers to the DTD's entities decodes by the DTD its document holds, with no memory, both for a build
+// and for a scan's document.
 @(test)
 an_entity_text_decodes_by_the_dtd_its_document_holds :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)string("<!DOCTYPE a [<!ENTITY e 'xyz'>]><a>&e;&e;</a>")
 	doc, err := xml.build(src)
-	defer xml.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
 	a, _ := testkit.member_at(&doc, {"a"})
 	buf: [16]u8
-	text, ok := xml.node_text(&doc, a, buf[:])
+	text, ok := tape.node_text(&doc, a, buf[:])
 	testing.expect(t, ok && text == "xyzxyz")
-	f, ferr := xml.find(src, {xml.Name("a")})
-	testing.expect_value(t, ferr, nil)
-	_, none_ok := xml.node_text(xml.as(.Xml), src, xml.answer_node(f), buf[:])
-	testing.expect(t, !none_ok)
-	read, read_ok := xml.node_text_read(xml.as(.Xml), src, xml.answer_node(f), context.temp_allocator)
-	testing.expect(t, read_ok && read == "xyzxyz")
-	d, _ := xml.demand_of({{xml.Name("a")}}, allocator = context.temp_allocator)
+	d, _ := tape.demand_of({{tape.Name("a")}}, allocator = context.temp_allocator)
 	s, serr := xml.scan(src, &d)
-	defer xml.destroy(&s)
+	defer tape.destroy(&s)
 	testing.expect_value(t, serr, nil)
-	at, _ := xml.member({&s, nil}, xml.ROOT, "a")
-	scanned, scanned_ok := xml.node_text(&s, at, buf[:])
+	at, _ := tape.member({&s, nil}, tape.ROOT, "a")
+	scanned, scanned_ok := tape.node_text(&s, at, buf[:])
 	testing.expect(t, scanned_ok && scanned == "xyzxyz")
 }
 
@@ -311,10 +304,6 @@ unread_parameter_entity_and_external_subset_rules :: proc(t: ^testing.T) {
 		a, _ := testkit.member_at(&doc, {"a"})
 		testing.expect_value(t, testkit.scalar_text(&doc, a), "&e;")
 	}
-	f, ferr := xml.find(transmute([]u8)unread, {xml.Name("a")}, opts = {tolerate = {.Unread_Entity}})
-	testing.expect_value(t, ferr, nil)
-	read, read_ok := xml.node_text_read(xml.as(.Xml), transmute([]u8)unread, xml.answer_node(f), context.temp_allocator)
-	testing.expect(t, read_ok && read == "&e;")
 }
 
 // A document holds its DTD's tables, so the texts that refer to its entities decode with no memory, from threads at
@@ -338,17 +327,17 @@ entity_texts_decode_with_no_memory_on_threads :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
 	doc, err := xml.build(src, .Xml, {}, mem.tracking_allocator(&track))
-	defer xml.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
 	made := track.total_allocation_count
 	Reading :: struct {
-		doc:  ^xml.Document,
+		doc:  ^tape.Document,
 		read: int,
 	}
 	read_all :: proc(r: ^Reading) {
 		buf: [64]u8
 		for at in 0 ..< len(r.doc.nodes) {
-			if text, ok := xml.node_text(r.doc, xml.Node_Index(at), buf[:]); ok && strings.has_prefix(text, "value ") {
+			if text, ok := tape.node_text(r.doc, tape.Node_Index(at), buf[:]); ok && strings.has_prefix(text, "value ") {
 				r.read += 1
 			}
 		}
@@ -356,8 +345,8 @@ entity_texts_decode_with_no_memory_on_threads :: proc(t: ^testing.T) {
 			if f.kind != .Attribute {
 				continue
 			}
-			_, value := xml.attribute(r.doc, f)
-			if text, ok := xml.node_text(r.doc, value, buf[:]); ok && strings.has_prefix(text, "value ") {
+			_, value := tape.attribute(r.doc, f)
+			if text, ok := tape.node_text(r.doc, value, buf[:]); ok && strings.has_prefix(text, "value ") {
 				r.read += 1
 			}
 		}
@@ -377,22 +366,22 @@ entity_texts_decode_with_no_memory_on_threads :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, track.total_allocation_count, made)
 	whole := texts_of(&doc)
-	d, _ := xml.demand_of({{xml.Name("r")}}, allocator = context.temp_allocator)
+	d, _ := tape.demand_of({{tape.Name("r")}}, allocator = context.temp_allocator)
 	pieces := tape.Pieces{last = true}
 	defer tape.destroy(&pieces)
 	held, herr := xml.scan(src, &d, .Xml, {}, {pieces = &pieces})
-	defer xml.destroy(&held)
+	defer tape.destroy(&held)
 	testing.expect_value(t, herr, nil)
 	testing.expect_value(t, texts_of(&held), whole)
 	r := xml.records_open(src, .Members)
 	defer tape.destroy_records(&r)
-	member: [1]xml.Record
-	docs: [1]xml.Document
-	whole_member, _ := xml.demand_of({{}}, allocator = context.temp_allocator)
+	member: [1]tape.Record
+	docs: [1]tape.Document
+	whole_member, _ := tape.demand_of({{}}, allocator = context.temp_allocator)
 	got := 0
 	for xml.records_scan(&r, &whole_member, member[:], docs[:]) == 1 {
 		got += strings.count(texts_of(&docs[0]), "value ")
-		xml.destroy(&docs[0])
+		tape.destroy(&docs[0])
 	}
 	testing.expect_value(t, r.err, nil)
 	testing.expect_value(t, got, 300)
@@ -400,13 +389,13 @@ entity_texts_decode_with_no_memory_on_threads :: proc(t: ^testing.T) {
 
 // The texts of the string nodes of `doc`, one after another.
 @(private = "file")
-texts_of :: proc(doc: ^xml.Document) -> string {
+texts_of :: proc(doc: ^tape.Document) -> string {
 	b: strings.Builder
 	strings.builder_init(&b, context.temp_allocator)
 	buf: [64]u8
 	for at in 0 ..< len(doc.nodes) {
 		if doc.nodes[at].kind == .String && doc.nodes[at].role == .Value {
-			text, _ := xml.node_text(doc, xml.Node_Index(at), buf[:])
+			text, _ := tape.node_text(doc, tape.Node_Index(at), buf[:])
 			strings.write_string(&b, text)
 		}
 	}
@@ -541,11 +530,11 @@ unread_entity_tolerance_keeps_undeclared_entities_literal :: proc(t: ^testing.T)
 		src := transmute([]u8)string(`<r><a>&foo;</a><b>ok</b></r>`)
 		rec := xml.records_open(src, .Members, .Xml, opts)
 		defer tape.destroy(&rec)
-		d, _ := xml.demand_of({{}}, allocator = context.temp_allocator)
+		d, _ := tape.demand_of({{}}, allocator = context.temp_allocator)
 		rinfo: [4]tape.Record
-		docs: [4]xml.Document
+		docs: [4]tape.Document
 		n := xml.records_scan(&rec, &d, rinfo[:], docs[:])
-		defer for i in 0 ..< n { xml.destroy(&docs[i]) }
+		defer for i in 0 ..< n { tape.destroy(&docs[i]) }
 		testing.expect_value(t, n, 2)
 		if n == 2 {
 			testing.expect(t, .Tolerated in docs[0].flags)
@@ -574,7 +563,7 @@ dtd_and_wide_attrs_seeded :: proc(t: ^testing.T) {
 		testing.expect_value(t, xml.validate(ok_xml, .Xml, opts), nil)
 		doc, err := xml.build(ok_xml, .Xml, opts)
 		testing.expect_value(t, err, nil)
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		txt, _ := testkit.text_at(&doc, "root", "item")
 		testing.expect_value(t, txt, "hi")

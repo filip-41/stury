@@ -139,7 +139,6 @@ can_use_partial_fast :: proc "contextless" (
 	demand: ^tape.Demand,
 	ncols: int,
 	dups: tape.Duplicates,
-	has_filter: bool,
 ) -> bool {
 	if demand == nil || demand.deep || demand.limited || demand.facts || dups == .All || ncols >= int(tape.MAX_CHILDREN) {
 		return false
@@ -150,11 +149,8 @@ can_use_partial_fast :: proc "contextless" (
 		return false
 	}
 	re := demand.edges[root.edges]
-	#partial switch s in re.step {
-	case tape.All:
-		if has_filter && s.limit > 0 { return false }
-	case tape.Index, tape.Slice:
-		if has_filter { return false }
+	#partial switch _ in re.step {
+	case tape.All, tape.Index, tape.Slice:
 	case:
 		return false
 	}
@@ -188,7 +184,6 @@ build_partial_fast :: proc(
 	sel_rows: int,
 	demand: ^tape.Demand,
 	plan: Demand_Plan,
-	has_filter: bool,
 	opts: Options,
 	tolerated: bool,
 	allocator: runtime.Allocator,
@@ -205,18 +200,11 @@ build_partial_fast :: proc(
 	is_index_step := false
 	#partial switch s in re.step {
 	case tape.All:
-		if has_filter {
-			if s.limit > 0 { return {}, false, nil }
-			row_partial = false
-		} else {
-			row_partial = s.limit > 0 && i64(s.limit) < meta.num_rows
-		}
+		row_partial = s.limit > 0 && i64(s.limit) < meta.num_rows
 	case tape.Index:
-		if has_filter { return {}, false, nil }
 		row_partial = true
 		is_index_step = true
 	case tape.Slice:
-		if has_filter { return {}, false, nil }
 		row_partial = true
 	case:
 		return {}, false, nil
@@ -322,10 +310,10 @@ build_partial_fast :: proc(
 		}
 	}
 
-	if !has_filter && (meta.num_rows < 0 || meta.num_rows > i64(max(int)) || meta.num_rows > i64(max(u32))) {
+	if meta.num_rows < 0 || meta.num_rows > i64(max(int)) || meta.num_rows > i64(max(u32)) {
 		return {}, true, tape.Exceeded{at = 0, kind = .Nodes}
 	}
-	nrows_total := sel_rows if has_filter else int(meta.num_rows)
+	nrows_total := int(meta.num_rows)
 	counts: []tape.Child_Count
 	if nrows_total >= int(tape.MAX_CHILDREN) {
 		craw, cerr := tape.alloc_exact(size_of(tape.Child_Count), align_of(tape.Child_Count), allocator)
@@ -413,32 +401,16 @@ build_partial_fast :: proc(
 			for pk, j in picks {
 				pk_cols[j] = raw_data(drg.cols[pk.col_idx])
 			}
-			if drg.row_mask == nil {
-				for r := r_lo; r < r_hi; r += 1 {
-					nodes_p[w] = row_hdr
-					w += 1
-					for j in 0 ..< kept_cols {
-						nodes_p[w] = pk_keys[j]
-						nodes_p[w + 1] = pk_cols[j][r]
-						pk_ans[j][out_row] = {node = tape.Node_Index(w + 1), outcome = .Found}
-						w += 2
-					}
-					out_row += 1
+			for r := r_lo; r < r_hi; r += 1 {
+				nodes_p[w] = row_hdr
+				w += 1
+				for j in 0 ..< kept_cols {
+					nodes_p[w] = pk_keys[j]
+					nodes_p[w + 1] = pk_cols[j][r]
+					pk_ans[j][out_row] = {node = tape.Node_Index(w + 1), outcome = .Found}
+					w += 2
 				}
-			} else {
-				rmask := raw_data(drg.row_mask)
-				for r := r_lo; r < r_hi; r += 1 {
-					if !rmask[r] { continue }
-					nodes_p[w] = row_hdr
-					w += 1
-					for j in 0 ..< kept_cols {
-						nodes_p[w] = pk_keys[j]
-						nodes_p[w + 1] = pk_cols[j][r]
-						pk_ans[j][out_row] = {node = tape.Node_Index(w + 1), outcome = .Found}
-						w += 2
-					}
-					out_row += 1
-				}
+				out_row += 1
 			}
 		}
 	} else {
@@ -446,7 +418,6 @@ build_partial_fast :: proc(
 			r_lo := int(max(plan.row_lo - drg.start, 0))
 			r_hi := int(min(plan.row_hi - drg.start, i64(drg.num_rows)))
 			for r := r_lo; r < r_hi; r += 1 {
-				if drg.row_mask != nil && !drg.row_mask[r] { continue }
 				row_node := tape.Node_Index(w)
 				nodes[w] = {n = u32(1 + 2 * kept_cols), kind = .Object, role = .Value, spelling = row_sp}
 				w += 1

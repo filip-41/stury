@@ -96,7 +96,7 @@ members_budget_memory_lives_across_batches :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	src := transmute([]u8)string("<ul><li>one</li><li>two</li><li>three</li><li>four</li><li>five</li></ul>")
-	demand, derr := html.demand_of({{}}, nil, nil, false, context.temp_allocator)
+	demand, derr := tape.demand_of({{}}, nil, nil, false, context.temp_allocator)
 	testing.expect_value(t, derr, nil)
 
 	// Open `.Members` with explicit `budget.memory` and read in multiple batches so `r.held.allocator` outlives batch calls.
@@ -142,8 +142,7 @@ members_path_duplicate_policies :: proc(t: ^testing.T) {
 	r := html.records_open(transmute([]u8)dup_src, .Members, .Fragment, {dups = .Last}, path)
 	defer tape.destroy_records(&r)
 	out: [4]tape.Record
-	answers: [4]tape.Span_Answer
-	n := html.records_find(&r, {}, out[:], answers[:])
+	n := html.records_next(&r, out[:])
 	testing.expect_value(t, n, 1)
 	testing.expect_value(t, out[0].err, nil)
 	f, is_fault := r.err.(tape.Fault)
@@ -156,19 +155,19 @@ records_members_preserve_attribute_marks :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
 	src := transmute([]u8)string(`<wrap><svg VIEWBOX="0 0 1 1" data-x="a&amp;b"><rect/></svg></wrap>`)
-	path := [1]html.Step{html.Name("wrap")}
+	path := [1]tape.Step{tape.Name("wrap")}
 	r := html.records_open(src, .Members, .Fragment, {}, path[:])
-	defer html.destroy(&r)
+	defer tape.destroy(&r)
 
-	demand, derr := html.demand_of({{}}, facts = true, allocator = context.temp_allocator)
+	demand, derr := tape.demand_of({{}}, facts = true, allocator = context.temp_allocator)
 	testing.expect_value(t, derr, nil)
-	recs: [4]html.Record
-	docs: [4]html.Document
+	recs: [4]tape.Record
+	docs: [4]tape.Document
 	n := html.records_scan(&r, &demand, recs[:], docs[:], {}, context.temp_allocator)
 	testing.expect_value(t, n, 1)
 	if n == 1 {
 		testing.expect_value(t, recs[0].err, nil)
-		attrs := testkit.attributes_of(&docs[0], html.ROOT)
+		attrs := testkit.attributes_of(&docs[0], tape.ROOT)
 		testing.expect_value(t, len(attrs), 2)
 		if len(attrs) == 2 {
 			testing.expect_value(t, attrs[0].name, "viewBox")

@@ -209,11 +209,10 @@ record_chunk_count_and_streaming_edges :: proc(t: ^testing.T) {
 	bad, sk_ok := tape.records_skip(&r_skip)
 	testing.expect(t, sk_ok && bad.lo == 2 && bad.hi == 9 && r_skip.pos == 9)
 
-	// destroy_pieces (via tape.destroy): nil, release + text free, and double-destroy idempotence.
+	// destroy_pieces (via tape.destroy): nil, release, and double-destroy idempotence.
 	rel_calls := 0
 	p_owned := tape.Pieces {
 		allocator = context.allocator,
-		text      = make([]u8, 8, context.allocator),
 		state     = &rel_calls,
 		release   = proc(p: ^tape.Pieces) {
 			(^int)(p.state)^ += 1
@@ -224,7 +223,7 @@ record_chunk_count_and_streaming_edges :: proc(t: ^testing.T) {
 	tape.destroy(&p_owned)
 	tape.destroy(&p_owned)
 	testing.expect_value(t, rel_calls, 1)
-	testing.expect(t, p_owned.text == nil && p_owned.release == nil)
+	testing.expect(t, p_owned.state == nil && p_owned.release == nil)
 
 	// Stack destroy_records: nil and double-destroy invoke `release` once.
 	rec_rel_calls := 0

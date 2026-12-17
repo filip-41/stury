@@ -59,18 +59,6 @@ run_all :: proc() -> i32 {
 	if rc := check_build(); rc != 0 { return rc }
 	wu.reset()
 
-	// {"name": "stury", "vals": [10, 20, 30]}
-	src_find := [?]u8{
-		0xA2,
-		0x64, 'n', 'a', 'm', 'e', 0x65, 's', 't', 'u', 'r', 'y',
-		0x64, 'v', 'a', 'l', 's', 0x83, 0x0A, 0x14, 0x18, 30,
-	}
-	if rc := wu.check_find(cbor.find, {
-		{src = src_find[:], path = {tape.Name("vals"), tape.Index(1)}, spec = .Preferred, want = .Int, want_int = 20, fmt = cbor.as(.Preferred), code = 30},
-		{src = src_find[:], path = {tape.Name("absent")}, spec = .Preferred, want = .Missing, code = 32},
-	}); rc != 0 { return rc }
-	wu.reset()
-
 	// {"skip": {"deep": [1, 2, 3]}, "vals": [10, 20, 30]}
 	src_scan := [?]u8{
 		0xA2,

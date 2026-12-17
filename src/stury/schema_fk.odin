@@ -45,7 +45,7 @@ ddl_has_self_fk :: proc(desc: ^rules.Description) -> bool {
 // `nil`, numbers normalized, strings verbatim), then reports every
 // self-referencing foreign key whose tuple is absent from the table itself
 // through `sink`. Foreign keys to other tables are skipped: a single input file
-// holds no rows for them (see `ddl.check_foreign_keys`).
+// holds no rows for them (uses `ddl.check_self_foreign_keys_flat`).
 check_ddl_foreign_keys :: proc(doc: ^tape.Document, desc: ^rules.Description, sink: ^schema_check.Sink, alloc: runtime.Allocator) -> (violations: int, oom: bool) {
 	if desc == nil { return 0, false }
 	sext, is_sql := desc.ext.(rules.Sql_Table_Ext)

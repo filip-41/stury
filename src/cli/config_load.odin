@@ -11,16 +11,6 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 
-@(private = "file", rodata)
-FMT_REPORT_KINDS := [Config_Fmt_Report]Report_Kind{
-	.Lines  = .Lines,
-	.Json   = .Json,
-	.Sarif  = .Sarif,
-	.Github = .Github,
-	.Gitlab = .Gitlab,
-	.Junit  = .Junit,
-}
-
 @(private)
 cfg_oom :: proc(w: io.Writer) -> bool {
 	if w.procedure != nil { fmt.wprintln(w, "stury: error: out of memory") }
@@ -28,23 +18,21 @@ cfg_oom :: proc(w: io.Writer) -> bool {
 }
 
 @(private = "file", optimization_mode = "favor_size")
-load_glob_pair :: proc(
+load_rule_globs :: proc(
 	lc: ^Config_Load_Ctx,
 	m: ^model.Model(Config_File),
-	$T: typeid,
-	set: model.Fields_Set,
+	r: ^Config_Rule,
 	base_ptr: string,
-	raw_files, raw_exclude: []string,
 	out_files, out_exclude: ^[]Glob,
 	out_files_raw, out_exclude_raw: ^[]string,
 ) -> bool {
-	fgl, fok := compile_glob_list(lc, raw_files, base_ptr, "files")
+	fgl, fok := compile_glob_list(lc, r.files, base_ptr, "files")
 	if !fok { return false }
-	out_files^, out_files_raw^ = fgl, raw_files
-	if model.was_set(m, T, set, "exclude") {
-		egl, eok := compile_glob_list(lc, raw_exclude, base_ptr, "exclude")
+	out_files^, out_files_raw^ = fgl, r.files
+	if model.was_set(m, Config_Rule, r.set, "exclude") {
+		egl, eok := compile_glob_list(lc, r.exclude, base_ptr, "exclude")
 		if !eok { return false }
-		out_exclude^, out_exclude_raw^ = egl, raw_exclude
+		out_exclude^, out_exclude_raw^ = egl, r.exclude
 	}
 	return true
 }
@@ -296,82 +284,81 @@ project_config_load_bytes_into :: proc(
 	if !load_config_files(&lc, &m, &cf, &cfg.files) { return false }
 	if !load_config_check(&lc, &m, &cf, &cfg.check) { return false }
 	if !load_config_fmt(&lc, &m, &cf, &cfg.fmt) { return false }
-	if !load_config_rules(&lc, &m, cf.rules, &cfg.rules) { return false }
-	if !load_config_filters(&lc, &m, cf.filters, &cfg.filters) { return false }
+	if !load_config_rules(&lc, &m, cf.rules, &cfg.rules, &cfg.filters) { return false }
 
 	keep = true
 	return true
 }
 
 @(private = "file", optimization_mode = "favor_size")
-load_compiled_read_opts :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), $T: typeid, src: ^T, base_ptr: string, dst: ^Compiled_Read_Opts) -> bool {
-	if model.was_set(m, T, src.set, "dups") { dst.has_dups, dst.dups = true, tape.Duplicates(src.dups) }
-	if model.was_set(m, T, src.set, "yaml_schema") { dst.has_yaml_schema, dst.yaml_schema = true, src.yaml_schema }
-	if model.was_set(m, T, src.set, "xml_arrays") { dst.has_xml_arrays, dst.xml_arrays = true, src.xml_arrays }
-	if model.was_set(m, T, src.set, "unread_entities") { dst.has_unread_entities, dst.unread_entities = true, src.unread_entities }
-	if model.was_set(m, T, src.set, "non_finite") { dst.has_non_finite, dst.non_finite = true, src.non_finite }
-	if model.was_set(m, T, src.set, "infer") { dst.has_infer, dst.infer = true, src.infer }
-	if model.was_set(m, T, src.set, "delimiter") {
+load_compiled_read_opts :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), $T: typeid, src: ^Config_Read_Fields, set: model.Fields_Set, base_ptr: string, dst: ^Compiled_Read_Opts) -> bool {
+	if model.was_set(m, T, set, "dups") { dst.has_dups, dst.dups = true, tape.Duplicates(src.dups) }
+	if model.was_set(m, T, set, "yaml_schema") { dst.has_yaml_schema, dst.yaml_schema = true, src.yaml_schema }
+	if model.was_set(m, T, set, "xml_arrays") { dst.has_xml_arrays, dst.xml_arrays = true, src.xml_arrays }
+	if model.was_set(m, T, set, "unread_entities") { dst.has_unread_entities, dst.unread_entities = true, src.unread_entities }
+	if model.was_set(m, T, set, "non_finite") { dst.has_non_finite, dst.non_finite = true, src.non_finite }
+	if model.was_set(m, T, set, "infer") { dst.has_infer, dst.infer = true, src.infer }
+	if model.was_set(m, T, set, "delimiter") {
 		b, bok := validate_char_field(lc, base_ptr, "delimiter", src.delimiter)
 		if !bok { return false }
 		dst.has_delimiter, dst.delimiter = true, b
 	}
-	if model.was_set(m, T, src.set, "comment") {
+	if model.was_set(m, T, set, "comment") {
 		b, bok := validate_char_field(lc, base_ptr, "comment", src.comment)
 		if !bok { return false }
 		dst.has_comment, dst.comment = true, b
 	}
-	if model.was_set(m, T, src.set, "no_header") { dst.has_no_header, dst.no_header = true, src.no_header }
-	if model.was_set(m, T, src.set, "ragged") { dst.has_ragged, dst.ragged = true, src.ragged }
-	if model.was_set(m, T, src.set, "lazy_quotes") { dst.has_lazy_quotes, dst.lazy_quotes = true, src.lazy_quotes }
-	if model.was_set(m, T, src.set, "encoding") { dst.has_encoding, dst.encoding = true, src.encoding }
-	if model.was_set(m, T, src.set, "encoding_lossy") { dst.has_encoding_lossy, dst.encoding_lossy = true, src.encoding_lossy }
+	if model.was_set(m, T, set, "no_header") { dst.has_no_header, dst.no_header = true, src.no_header }
+	if model.was_set(m, T, set, "ragged") { dst.has_ragged, dst.ragged = true, src.ragged }
+	if model.was_set(m, T, set, "lazy_quotes") { dst.has_lazy_quotes, dst.lazy_quotes = true, src.lazy_quotes }
+	if model.was_set(m, T, set, "encoding") { dst.has_encoding, dst.encoding = true, src.encoding }
+	if model.was_set(m, T, set, "encoding_lossy") { dst.has_encoding_lossy, dst.encoding_lossy = true, src.encoding_lossy }
 	return true
 }
 
 @(private = "file", optimization_mode = "favor_size")
-load_compiled_fmt_opts :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), $T: typeid, src: ^T, base_ptr, layout_ctx: string, dst: ^Compiled_Fmt_Opts) -> bool {
-	if model.was_set(m, T, src.set, "indent") { dst.has_indent, dst.indent = true, src.indent }
-	if model.was_set(m, T, src.set, "tab") { dst.has_tab, dst.tab = true, src.tab }
-	if model.was_set(m, T, src.set, "compact") { dst.has_compact, dst.compact = true, src.compact }
+load_compiled_fmt_opts :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), $T: typeid, src: ^Config_Write_Fields, set: model.Fields_Set, base_ptr, layout_ctx: string, dst: ^Compiled_Fmt_Opts) -> bool {
+	if model.was_set(m, T, set, "indent") { dst.has_indent, dst.indent = true, src.indent }
+	if model.was_set(m, T, set, "tab") { dst.has_tab, dst.tab = true, src.tab }
+	if model.was_set(m, T, set, "compact") { dst.has_compact, dst.compact = true, src.compact }
 	if !validate_layout_combo(lc, base_ptr, layout_ctx, dst.has_indent, dst.has_tab, dst.tab, dst.has_compact, dst.compact) { return false }
-	if model.was_set(m, T, src.set, "sort_keys") { dst.has_sort_keys, dst.sort_keys = true, src.sort_keys }
-	if model.was_set(m, T, src.set, "ascii") { dst.has_ascii, dst.ascii = true, src.ascii }
-	if model.was_set(m, T, src.set, "out_delimiter") {
+	if model.was_set(m, T, set, "sort_keys") { dst.has_sort_keys, dst.sort_keys = true, src.sort_keys }
+	if model.was_set(m, T, set, "ascii") { dst.has_ascii, dst.ascii = true, src.ascii }
+	if model.was_set(m, T, set, "out_delimiter") {
 		b, bok := validate_char_field(lc, base_ptr, "out_delimiter", src.out_delimiter)
 		if !bok { return false }
 		dst.has_out_delimiter, dst.out_delimiter = true, b
 	}
-	if model.was_set(m, T, src.set, "out_comment") {
+	if model.was_set(m, T, set, "out_comment") {
 		b, bok := validate_char_field(lc, base_ptr, "out_comment", src.out_comment)
 		if !bok { return false }
 		dst.has_out_comment, dst.out_comment = true, b
 	}
-	if model.was_set(m, T, src.set, "out_no_header") { dst.has_out_no_header, dst.out_no_header = true, src.out_no_header }
-	if model.was_set(m, T, src.set, "crlf") { dst.has_crlf, dst.crlf = true, src.crlf }
-	if model.was_set(m, T, src.set, "grow_header") { dst.has_grow_header, dst.grow_header = true, src.grow_header }
+	if model.was_set(m, T, set, "out_no_header") { dst.has_out_no_header, dst.out_no_header = true, src.out_no_header }
+	if model.was_set(m, T, set, "crlf") { dst.has_crlf, dst.crlf = true, src.crlf }
+	if model.was_set(m, T, set, "grow_header") { dst.has_grow_header, dst.grow_header = true, src.grow_header }
 	return true
 }
 
 @(private = "file", optimization_mode = "favor_size")
-load_compiled_schema_opts :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), $T: typeid, src: ^T, base_ptr: string, dst: ^Compiled_Schema_Opts) -> bool {
-	if model.was_set(m, T, src.set, "schema_ref") {
+load_compiled_schema_opts :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), $T: typeid, src: ^Config_Check_Fields, set: model.Fields_Set, base_ptr: string, dst: ^Compiled_Schema_Opts) -> bool {
+	if model.was_set(m, T, set, "schema_ref") {
 		res_ref, rok := validate_schema_ref_field(lc, base_ptr, src.schema_ref)
 		if !rok { return false }
 		dst.has_schema_ref, dst.schema_ref = true, res_ref
 	}
-	if model.was_set(m, T, src.set, "schema_draft") { dst.has_schema_draft, dst.schema_draft = true, src.schema_draft }
-	if model.was_set(m, T, src.set, "format_assert") { dst.has_format_assert, dst.format_assert = true, src.format_assert }
+	if model.was_set(m, T, set, "schema_draft") { dst.has_schema_draft, dst.schema_draft = true, src.schema_draft }
+	if model.was_set(m, T, set, "format_assert") { dst.has_format_assert, dst.format_assert = true, src.format_assert }
 	return true
 }
 
 @(private = "file", optimization_mode = "favor_size")
-load_compiled_check_extra :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), $T: typeid, src: ^T, base_ptr: string, dst: ^Compiled_Check_Opts) -> bool {
-	if model.was_set(m, T, src.set, "redact") && len(src.redact) > 0 {
+load_compiled_check_extra :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), $T: typeid, src: ^Config_Check_Fields, set: model.Fields_Set, base_ptr: string, dst: ^Compiled_Check_Opts) -> bool {
+	if model.was_set(m, T, set, "redact") && len(src.redact) > 0 {
 		if !validate_redact_list(lc, base_ptr, src.redact) { return false }
 		dst.redact = src.redact
 	}
-	if model.was_set(m, T, src.set, "skip_bad") { dst.has_skip_bad, dst.skip_bad = true, src.skip_bad }
+	if model.was_set(m, T, set, "skip_bad") { dst.has_skip_bad, dst.skip_bad = true, src.skip_bad }
 	return true
 }
 
@@ -379,7 +366,7 @@ load_compiled_check_extra :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_F
 load_config_defaults :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf: ^Config_File, cd: ^Compiled_Defaults) -> bool {
 	if !model.was_set(m, Config_File, cf.set, "defaults") { return true }
 	d := &cf.defaults
-	if !load_compiled_read_opts(lc, m, Config_Defaults, d, "/defaults", &cd.read) { return false }
+	if !load_compiled_read_opts(lc, m, Config_Defaults, &d.read, d.set, "/defaults", &cd.read) { return false }
 	if model.was_set(m, Config_Defaults, d.set, "color") { cd.has_color, cd.color = true, d.color }
 	if model.was_set(m, Config_Defaults, d.set, "lib_dirs") && len(d.lib_dirs) > 0 {
 		dirs, derr := make([]string, len(d.lib_dirs), lc.aa)
@@ -438,31 +425,111 @@ load_config_check :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf
 		cc.has_baseline, cc.baseline, cc.baseline_raw = true, res_bl, ck.baseline
 	}
 	if model.was_set(m, Config_Check, ck.set, "max_errors") { cc.has_max_errors, cc.max_errors = true, int(ck.max_errors) }
-	if !load_compiled_schema_opts(lc, m, Config_Check, ck, "/check", &cc.schema_opts) { return false }
-	return load_compiled_check_extra(lc, m, Config_Check, ck, "/check", &cc.check_opts)
+	if !load_compiled_schema_opts(lc, m, Config_Check, &ck.check, ck.set, "/check", &cc.schema_opts) { return false }
+	return load_compiled_check_extra(lc, m, Config_Check, &ck.check, ck.set, "/check", &cc.check_opts)
 }
 
 @(private = "file", optimization_mode = "favor_size")
 load_config_fmt :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf: ^Config_File, cfm: ^Compiled_Fmt) -> bool {
 	if !model.was_set(m, Config_File, cf.set, "fmt") { return true }
 	fm := &cf.fmt
-	if !load_compiled_fmt_opts(lc, m, Config_Fmt, fm, "/fmt", "[fmt]", &cfm.fmt_opts) { return false }
-	if model.was_set(m, Config_Fmt, fm.set, "report") { cfm.has_report, cfm.report = true, FMT_REPORT_KINDS[fm.report] }
+	if !load_compiled_fmt_opts(lc, m, Config_Fmt, &fm.write, fm.set, "/fmt", "[fmt]", &cfm.fmt_opts) { return false }
+	if model.was_set(m, Config_Fmt, fm.set, "report") { cfm.has_report, cfm.report = true, Report_Kind(fm.report) }
+	return true
+}
+
+@(private = "file", rodata)
+FILTER_RULE_DISALLOWED := [?]string{
+	"dups", "yaml_schema", "xml_arrays", "unread_entities", "non_finite",
+	"delimiter", "comment", "ragged", "lazy_quotes", "encoding", "encoding_lossy",
+	"redact", "skip_bad",
+	"indent", "tab", "compact", "sort_keys", "ascii",
+	"out_delimiter", "out_comment", "out_no_header", "crlf", "grow_header",
+	"sheet", "all_sheets", "header_row", "table", "range", "defined_name",
+	"skip_hidden_sheets", "skip_hidden_rows", "skip_hidden_cols", "fill_merged",
+}
+
+@(private = "file", optimization_mode = "favor_size")
+load_filter_rule :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), r: ^Config_Rule, rule_index: int, base_ptr: string, cfl: ^Compiled_Filter) -> bool {
+	cfl.rule_index = rule_index
+	if !load_rule_globs(lc, m, r, base_ptr, &cfl.files, &cfl.exclude, &cfl.files_raw, &cfl.exclude_raw) { return false }
+	if !model.was_set(m, Config_Rule, r.set, "schema") || r.schema == "" {
+		print_config_error_field(lc, base_ptr, "schema", "filter rule (with lang) requires a non-empty schema path")
+		return false
+	}
+	for bad in FILTER_RULE_DISALLOWED {
+		if model.was_set(m, Config_Rule, r.set, bad) {
+			print_config_error_field(lc, base_ptr, bad, "%s cannot be used in a filter rule (with lang)", bad)
+			return false
+		}
+	}
+	res_sc, sok := validate_local_file_path(lc, base_ptr, "schema", r.schema, must_exist = true)
+	if !sok { return false }
+	cfl.schema_path, cfl.schema_raw = res_sc, r.schema
+
+	if !load_compiled_schema_opts(lc, m, Config_Rule, &r.check, r.set, base_ptr, &cfl.schema_opts) { return false }
+	cfl.lang = r.lang
+	if model.was_set(m, Config_Rule, r.set, "format") {
+		sp, fr, ok_fmt := validate_format_field(lc, base_ptr, "format", r.format)
+		if !ok_fmt { return false }
+		cfl.has_format, cfl.format_spec, cfl.format_framing, cfl.format_name = true, sp, fr, r.format
+	}
+	if model.was_set(m, Config_Rule, r.set, "infer") { cfl.has_infer, cfl.infer = true, r.infer }
+	if model.was_set(m, Config_Rule, r.set, "no_header") { cfl.has_no_header, cfl.no_header = true, r.no_header }
+	if model.was_set(m, Config_Rule, r.set, "slurp") { cfl.has_slurp, cfl.slurp = true, r.slurp }
+	if model.was_set(m, Config_Rule, r.set, "raw_input") { cfl.has_raw_input, cfl.raw_input = true, r.raw_input }
+	if model.was_set(m, Config_Rule, r.set, "null_input") { cfl.has_null_input, cfl.null_input = true, r.null_input }
+	if (cfl.lang == .Jsonpath || cfl.lang == .Sql) && cfl.raw_input {
+		print_config_error_field(lc, base_ptr, "raw_input", "raw_input cannot be combined with lang = %q", FILTER_LANG_CHOICES[int(cfl.lang)])
+		return false
+	}
 	return true
 }
 
 @(private = "file", optimization_mode = "favor_size")
-load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), raw_rules: []Config_Rule, out: ^[]Compiled_Rule) -> bool {
+load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), raw_rules: []Config_Rule, out_rules: ^[]Compiled_Rule, out_filters: ^[]Compiled_Filter) -> bool {
 	if len(raw_rules) == 0 { return true }
-	rules_out, rerr := make([]Compiled_Rule, len(raw_rules), lc.aa)
-	if rerr != nil { return cfg_oom(lc.stderr_w) }
+	n_filters := 0
+	for &r in raw_rules {
+		if model.was_set(m, Config_Rule, r.set, "lang") { n_filters += 1 }
+	}
+	n_data := len(raw_rules) - n_filters
+	rules_out: []Compiled_Rule
+	filters_out: []Compiled_Filter
+	if n_data > 0 {
+		rerr: runtime.Allocator_Error
+		rules_out, rerr = make([]Compiled_Rule, n_data, lc.aa)
+		if rerr != nil { return cfg_oom(lc.stderr_w) }
+	}
+	if n_filters > 0 {
+		ferr: runtime.Allocator_Error
+		filters_out, ferr = make([]Compiled_Filter, n_filters, lc.aa)
+		if ferr != nil { return cfg_oom(lc.stderr_w) }
+	}
+	di, fi := 0, 0
 	any_prior_schema := false
 	for &r, ri in raw_rules {
-		cr := &rules_out[ri]
 		base_ptr := fmt.aprintf("/rules/%d", ri, allocator = lc.alloc)
 		defer delete(base_ptr, lc.alloc)
 
-		if !load_glob_pair(lc, m, Config_Rule, r.set, base_ptr, r.files, r.exclude, &cr.files, &cr.exclude, &cr.files_raw, &cr.exclude_raw) { return false }
+		if model.was_set(m, Config_Rule, r.set, "lang") {
+			if !load_filter_rule(lc, m, &r, ri + 1, base_ptr, &filters_out[fi]) { return false }
+			fi += 1
+			continue
+		}
+
+		for fl_only in ([?]string{"slurp", "raw_input", "null_input"}) {
+			if model.was_set(m, Config_Rule, r.set, fl_only) {
+				print_config_error_field(lc, base_ptr, fl_only, "%s requires lang to be set on the rule", fl_only)
+				return false
+			}
+		}
+
+		cr := &rules_out[di]
+		di += 1
+		cr.rule_index = ri + 1
+
+		if !load_rule_globs(lc, m, &r, base_ptr, &cr.files, &cr.exclude, &cr.files_raw, &cr.exclude_raw) { return false }
 		if model.was_set(m, Config_Rule, r.set, "format") {
 			sp, fr, ok_fmt := validate_format_field(lc, base_ptr, "format", r.format)
 			if !ok_fmt { return false }
@@ -477,10 +544,10 @@ load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), ra
 				any_prior_schema = true
 			}
 		}
-		if !load_compiled_schema_opts(lc, m, Config_Rule, &r, base_ptr, &cr.schema_opts) { return false }
-		if !load_compiled_read_opts(lc, m, Config_Rule, &r, base_ptr, &cr.read) { return false }
-		if !load_compiled_check_extra(lc, m, Config_Rule, &r, base_ptr, &cr.check_opts) { return false }
-		if !load_compiled_fmt_opts(lc, m, Config_Rule, &r, base_ptr, "the same rule", &cr.fmt_opts) { return false }
+		if !load_compiled_schema_opts(lc, m, Config_Rule, &r.check, r.set, base_ptr, &cr.schema_opts) { return false }
+		if !load_compiled_read_opts(lc, m, Config_Rule, &r.read, r.set, base_ptr, &cr.read) { return false }
+		if !load_compiled_check_extra(lc, m, Config_Rule, &r.check, r.set, base_ptr, &cr.check_opts) { return false }
+		if !load_compiled_fmt_opts(lc, m, Config_Rule, &r.write, r.set, base_ptr, "the same rule", &cr.fmt_opts) { return false }
 
 		sel_cnt := 0
 		Sel_Entry :: struct { field, val: string, sel: tape.Sheet_Selector }
@@ -559,48 +626,7 @@ load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), ra
 			}
 		}
 	}
-	out^ = rules_out
-	return true
-}
-
-@(private = "file", optimization_mode = "favor_size")
-load_config_filters :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), raw_filters: []Config_Filter, out: ^[]Compiled_Filter) -> bool {
-	if len(raw_filters) == 0 { return true }
-	filters_out, ferr := make([]Compiled_Filter, len(raw_filters), lc.aa)
-	if ferr != nil { return cfg_oom(lc.stderr_w) }
-	for &fl, fi in raw_filters {
-		cfl := &filters_out[fi]
-		base_ptr := fmt.aprintf("/filters/%d", fi, allocator = lc.alloc)
-		defer delete(base_ptr, lc.alloc)
-
-		if !load_glob_pair(lc, m, Config_Filter, fl.set, base_ptr, fl.files, fl.exclude, &cfl.files, &cfl.exclude, &cfl.files_raw, &cfl.exclude_raw) { return false }
-		res_sc, sok := validate_local_file_path(lc, base_ptr, "schema", fl.schema, must_exist = true)
-		if !sok { return false }
-		cfl.schema_path, cfl.schema_raw = res_sc, fl.schema
-
-		if !load_compiled_schema_opts(lc, m, Config_Filter, &fl, base_ptr, &cfl.schema_opts) { return false }
-		if model.was_set(m, Config_Filter, fl.set, "lang") { cfl.lang = fl.lang }
-		if model.was_set(m, Config_Filter, fl.set, "from") {
-			sp, fr, ok_fmt := validate_format_field(lc, base_ptr, "from", fl.from)
-			if !ok_fmt { return false }
-			cfl.has_from, cfl.from_spec, cfl.from_framing, cfl.from_name = true, sp, fr, fl.from
-		}
-		if model.was_set(m, Config_Filter, fl.set, "infer") { cfl.has_infer, cfl.infer = true, fl.infer }
-		if model.was_set(m, Config_Filter, fl.set, "no_header") { cfl.has_no_header, cfl.no_header = true, fl.no_header }
-		if model.was_set(m, Config_Filter, fl.set, "slurp") { cfl.has_slurp, cfl.slurp = true, fl.slurp }
-		if model.was_set(m, Config_Filter, fl.set, "raw_input") { cfl.has_raw_input, cfl.raw_input = true, fl.raw_input }
-		if model.was_set(m, Config_Filter, fl.set, "null_input") { cfl.has_null_input, cfl.null_input = true, fl.null_input }
-		bad_fl := ""
-		if cfl.lang == .Jsonpath {
-			bad_fl = "slurp" if cfl.slurp else ("raw_input" if cfl.raw_input else ("null_input" if cfl.null_input else ""))
-		} else if cfl.lang == .Sql && cfl.raw_input {
-			bad_fl = "raw_input"
-		}
-		if bad_fl != "" {
-			print_config_error_field(lc, base_ptr, bad_fl, "%s cannot be combined with lang = %q", bad_fl, FILTER_LANG_CHOICES[int(cfl.lang)])
-			return false
-		}
-	}
-	out^ = filters_out
+	out_rules^ = rules_out
+	out_filters^ = filters_out
 	return true
 }

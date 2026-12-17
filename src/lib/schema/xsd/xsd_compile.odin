@@ -6,14 +6,11 @@ import "stury:lib/schema/rules"
 // Compiles an XML Schema (XSD 1.0/1.1) document `doc` (built via `xml.build` with `dups = .Group`) into a
 // `rules.Description`. Passing a document built without `dups = .Group` collapses repeated XSD child elements
 // (such as multiple `<xs:element>` declarations in a sequence).
-// When `meta != nil`, populates `Schema_Meta` (targetNamespace, root element, and declared XML attributes),
-// which the caller destroys with `schema_meta_destroy`.
 @(require_results)
 compile_xsd :: proc(
 	doc: ^tape.Document,
 	opts := Compile_Options{},
 	allocator := context.allocator,
-	meta: ^Schema_Meta = nil,
 ) -> (
 	desc: rules.Description,
 	err: Error,
@@ -45,12 +42,11 @@ compile_xsd :: proc(
 		schema            = &schema,
 		opts              = opts,
 		assert_format     = opts.assert_format.? or_else true,
-		attr_mode         = opts.attributes,
-		collect_meta      = meta != nil,
 		ct_nodes          = make([]rules.Node_Index, len(schema.complex_types), sess.scratch),
 		st_nodes          = make([]rules.Node_Index, len(schema.simple_types), sess.scratch),
 		el_nodes          = make([]rules.Node_Index, len(schema.elements), sess.scratch),
 		attr_st_nodes     = make([]rules.Node_Index, len(schema.simple_types), sess.scratch),
+		elem_st_nodes     = make([]rules.Node_Index, len(schema.simple_types), sess.scratch),
 		ct_done           = make([]bool, len(schema.complex_types), sess.scratch),
 		el_done           = make([]bool, len(schema.elements), sess.scratch),
 		active_simple     = make([]bool, len(schema.simple_types), sess.scratch),
@@ -58,15 +54,11 @@ compile_xsd :: proc(
 		active_group      = make([]bool, len(schema.groups), sess.scratch),
 		active_attr_group = make([]bool, len(schema.attr_groups), sess.scratch),
 	}
-	if opts.attributes == .Xml_Facts && len(schema.simple_types) > 0 {
-		c.elem_st_nodes = make([]rules.Node_Index, len(schema.simple_types), sess.scratch)
-	}
-	if meta != nil { c.meta_attrs = make([dynamic]Attr_Meta, sess.scratch) }
 	intern_cap := max(len(doc.nodes) / 4, est_nodes)
 	db_init(&c.b, &d, sess.out_alloc, allocator, sess.scratch, opts.budget, sess.budget_at, intern_cap)
 
 	need_alloc_fail := (len(schema.complex_types) > 0 && (c.ct_nodes == nil || c.ct_done == nil || c.active_extend == nil)) ||
-		(len(schema.simple_types) > 0 && (c.st_nodes == nil || c.attr_st_nodes == nil || c.active_simple == nil || (opts.attributes == .Xml_Facts && c.elem_st_nodes == nil))) ||
+		(len(schema.simple_types) > 0 && (c.st_nodes == nil || c.attr_st_nodes == nil || c.elem_st_nodes == nil || c.active_simple == nil)) ||
 		(len(schema.elements) > 0 && (c.el_nodes == nil || c.el_done == nil)) ||
 		(len(schema.groups) > 0 && c.active_group == nil) ||
 		(len(schema.attr_groups) > 0 && c.active_attr_group == nil)
@@ -93,16 +85,11 @@ compile_xsd :: proc(
 	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
 	compile_xsd_type_registry(&c)
 	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
-	db_finish_xml_ext(&c.b, d.uri)
+	rc := count_root_candidates(&c)
+	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
+	db_finish_xml_ext(&c.b, d.uri, root_el_name, rc)
 	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
 
-	if meta != nil {
-		rc := count_root_candidates(&c)
-		if db_failed(&c.b) { return {}, db_final_error(&c.b) }
-		if !populate_schema_meta(schema.target_namespace, root_el_name, rc, c.meta_attrs[:], allocator, meta) {
-			return {}, make_error(.No_Memory, "out of memory", allocator)
-		}
-	}
 	rules.description_set_allocator(&d, sess.backing)
 	ok = true
 	return d, {}
@@ -125,14 +112,11 @@ Xsd_Compiler :: struct {
 	active_extend:      []bool,
 	active_group:       []bool,
 	active_attr_group:  []bool,
-	meta_attrs:         [dynamic]Attr_Meta,
 	attr_builtin_nodes: [Builtin_Type]rules.Node_Index,
 	elem_builtin_nodes: [Builtin_Type]rules.Node_Index,
 	used_elem_bt:       [Builtin_Type]bool,
 	any_type_elem_node: rules.Node_Index,
-	attr_mode:          Attribute_Mode,
 	assert_format:      bool,
-	collect_meta:       bool,
 }
 
 @(private)
@@ -377,7 +361,6 @@ xc_any_type_elem_node :: proc(c: ^Xsd_Compiler) -> rules.Node_Index {
 xc_elem_builtin :: proc(c: ^Xsd_Compiler, bt: Builtin_Type) -> rules.Node_Index {
 	c.used_elem_bt[bt] = true
 	if bt == .Any_Type { return xc_any_type_elem_node(c) }
-	if c.attr_mode != .Xml_Facts { return db_builtin_node(&c.b, bt, c.assert_format) }
 	if cached := c.elem_builtin_nodes[bt]; cached != rules.NONE { return cached }
 	n := build_builtin_node(bt, c.assert_format)
 	if oidx := db_closed_empty_attrs(&c.b); oidx >= 0 { n.attributes = oidx + 1 }
@@ -536,7 +519,7 @@ xc_apply_default_fixed :: proc(
 finalize_scalar_element :: proc(c: ^Xsd_Compiler, sr: ^Simple_Result, el: ^Xsd_Element, target_slot: rules.Node_Index, is_any_type: bool) {
 	n := &sr.node
 	n.xsd_nillable = el.nillable
-	if c.attr_mode == .Xml_Facts && !is_any_type && n.attributes == 0 {
+	if !is_any_type && n.attributes == 0 {
 		if oidx := db_closed_empty_attrs(&c.b); oidx >= 0 { n.attributes = oidx + 1 }
 	}
 	if el.doc_text != "" && n.description == "" { n.description = db_keep(&c.b, el.doc_text) }

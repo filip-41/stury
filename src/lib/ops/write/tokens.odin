@@ -50,6 +50,7 @@ when size_of(int) == 8 {
 }
 
 // Snapshot of `Sequence` before `sequence_take`, used to roll back on caller push OOM or refusal.
+@(private)
 Sequence_Mark :: struct {
 	depth:    int,
 	top:      Level_Flags,

@@ -23,6 +23,7 @@ FACTS :: tape.COMMENTS + {.Doctype, .Attribute, .Namespace, .Instruction, .Instr
 
 // Format capabilities: HTML elements depend on tree-construction context, keys group by name, inputs are UTF-8 text,
 // and CSS selector matching folds ASCII case.
+@(private)
 CAPS :: tape.Caps{.Fold_Css}
 
 @(private, rodata)
@@ -70,5 +71,5 @@ as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 
 // The reads of `spec`, for a caller that picks the format at run time, to use with `as`. Nil for a `spec` out of range.
 reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
-	return tape.format_reads(Spec, ID, validate, build, find, scan, Records, records_open, records_validate, records_find, records_scan) if spec <= max(Spec) else nil
+	return tape.format_reads(Spec, ID, validate, build, scan, Records, records_open, records_validate, records_next, records_scan) if spec <= max(Spec) else nil
 }

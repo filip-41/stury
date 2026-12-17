@@ -21,7 +21,7 @@ Union_Ctx :: struct {
 	ordered:          bool,
 	order_by:         []Order_Item,
 	out_rows:         [dynamic]Output_Row,
-	emit:             Emit_Proc,
+	emit:             query.Emit_Proc,
 	data:             rawptr,
 	is_root:          bool,
 	has_offset:       bool,
@@ -628,7 +628,7 @@ exec_union_stmt :: proc(
 	s: ^Select_Stmt,
 	local_ctes: []Cte_Table,
 	outer_rows: []query.Value,
-	emit: Emit_Proc,
+	emit: query.Emit_Proc,
 	data: rawptr,
 ) -> query.Run_End {
 	h := run.h

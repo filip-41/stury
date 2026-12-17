@@ -271,7 +271,7 @@ exec_fold_count_if :: proc(
 			if track_stats {
 				tot_nodes += u64(len(docs[i].nodes))
 			}
-			matched, wrong, perr := eval_predicate_doc(&docs[i], cw, meta, opts, &pred_heap, &pred_heap_ready)
+			matched, wrong, perr := eval_predicate_doc(&docs[i], cw, meta, opts, &pred_heap, &pred_heap_ready, &res.saw_str_num_cmp)
 			if wrong || perr == .Tainted {
 				if track_stats {
 					opts.stats.eval_ms += stats_tick_ms(t_eval)
@@ -617,7 +617,7 @@ exec_fold_select :: proc(
 ) -> Exec_Result {
 	is_columnar := .Columnar_Buffered_Write in dec.entry.caps
 	is_tabular := .Tabular_Header in dec.entry.caps
-	is_sliceable := !is_columnar && !is_tabular && dec.framing != .Members && dec.entry.family != .Yaml
+	is_sliceable := !is_columnar && !is_tabular && dec.framing != .Members && .Cross_Record_Refs not_in dec.entry.caps
 	// `records_scan` does not apply `.First` dedup; non-sliceable formats must fall back.
 	if opts.eval_each == nil || (fold.kind == .Index && fold.index < 0) || (opts.read.dups == .First && !is_sliceable) {
 		return fold_fallback(plan, dec, src, opts)
@@ -659,7 +659,6 @@ exec_fold_select :: proc(
 	track_stats := opts.stats != nil
 	good_seen: u64
 	out_recs: [RECORD_BATCH_SIZE]tape.Record = ---
-	answers: [RECORD_BATCH_SIZE]tape.Span_Answer = ---
 	docs: [RECORD_BATCH_SIZE]tape.Document = ---
 
 	for {
@@ -671,7 +670,7 @@ exec_fold_select :: proc(
 			}
 		}
 		t_parse := stats_tick_now() if track_stats else {}
-		n := tape.records_find(recs, nil, out_recs[:want], answers[:want], {}, opts.allocator) if use_find else tape.records_scan(recs, scan_dem, out_recs[:want], docs[:want], {}, opts.allocator)
+		n := tape.records_next(recs, out_recs[:want], opts.allocator) if use_find else tape.records_scan(recs, scan_dem, out_recs[:want], docs[:want], {}, opts.allocator)
 		if track_stats {
 			opts.stats.parse_ms += stats_tick_ms(t_parse)
 		}

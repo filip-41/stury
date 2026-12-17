@@ -126,7 +126,7 @@ test_check_expressions_under_three_valued_logic :: proc(t: ^testing.T) {
 	defer destroy(c)
 	// The arithmetic cross-column `CHECK (end_day > start_day - 1)` is counted, not compiled;
 	// the simple binary comparison `CHECK (end_day >= start_day)` IS compiled and enforced.
-	testing.expect_value(t, c.meta.uncompiled_checks, 1)
+	testing.expect_value(t, sql_ext(c).uncompiled_checks, 1)
 
 	// A `CHECK` that is unknown on a null column passes.
 	expect_row(t, c, `{"sku":"PRD_100","name":"Widget","tier":"pro","region":"EU","rating":5,"discount":null,"band":null,"code":25,"opt_tag":null,"kind":"local","start_day":1,"end_day":2}`, true)
@@ -208,7 +208,7 @@ test_check_regressions :: proc(t: ^testing.T) {
 			CHECK (NOT (a = 1 AND a < b))
 		);`)
 		defer destroy(c)
-		testing.expect_value(t, c.meta.uncompiled_checks, 2)
+		testing.expect_value(t, sql_ext(c).uncompiled_checks, 2)
 		expect_row(t, c, `{"a": 50, "b": 100}`, true)
 		expect_row(t, c, `{"a": 1, "b": 0}`, true)
 	}
@@ -281,7 +281,7 @@ test_check_regressions :: proc(t: ^testing.T) {
 			CHECK (other.val >= 100)
 		);`)
 		defer destroy(c)
-		testing.expect_value(t, c.meta.uncompiled_checks, 1)
+		testing.expect_value(t, sql_ext(c).uncompiled_checks, 1)
 		row_obj := &c.description.objects[c.description.nodes[c.description.root].object]
 		testing.expect(t, c.description.nodes[row_obj.members[0].node].default_of != nil)
 		expect_row(t, c, `{"val": 5}`, true)
@@ -376,8 +376,8 @@ test_cross_column_checks_and_table_count :: proc(t: ^testing.T) {
 	{
 		c := must_compile(t, "CREATE TABLE t (a INT, b INT, CHECK (a < b));")
 		defer destroy(c)
-		testing.expect_value(t, c.meta.uncompiled_checks, 0)
-		testing.expect_value(t, c.meta.table_count, 1)
+		testing.expect_value(t, sql_ext(c).uncompiled_checks, 0)
+		testing.expect_value(t, sql_ext(c).table_count, 1)
 
 		expect_row(t, c, `{"a": 1, "b": 5}`, true)
 		expect_row(t, c, `{"a": 5, "b": 1}`, false)
@@ -411,7 +411,7 @@ test_cross_column_checks_and_table_count :: proc(t: ^testing.T) {
 		);`
 		c := must_compile(t, sql)
 		defer destroy(c)
-		testing.expect_value(t, c.meta.uncompiled_checks, 0)
+		testing.expect_value(t, sql_ext(c).uncompiled_checks, 0)
 		expect_row(t, c, `{"a": 1, "b": 2, "start_date": "2024-01-01", "end_date": "2024-01-01", "tag_a": "x", "tag_b": "y"}`, true)
 		expect_row(t, c, `{"a": 1, "b": 2, "start_date": "2024-06-01", "end_date": "2024-01-01", "tag_a": "x", "tag_b": "y"}`, false)
 		expect_row(t, c, `{"a": 1, "b": 2, "start_date": "2024-01-01", "end_date": "2024-06-01", "tag_a": "x", "tag_b": "x"}`, false)
@@ -430,8 +430,8 @@ test_cross_column_checks_and_table_count :: proc(t: ^testing.T) {
 		`
 		c := must_compile(t, sql)
 		defer destroy(c)
-		testing.expect_value(t, c.meta.table_count, 2)
-		testing.expect_value(t, c.meta.uncompiled_checks, 1)
+		testing.expect_value(t, sql_ext(c).table_count, 2)
+		testing.expect_value(t, sql_ext(c).uncompiled_checks, 1)
 		expect_row(t, c, `{"a": 5, "b": 1}`, false)
 		expect_row(t, c, `{"a": 1, "b": 5}`, true)
 
@@ -439,24 +439,28 @@ test_cross_column_checks_and_table_count :: proc(t: ^testing.T) {
 		testing.expect_value(t, strict.kind, ddl.Error_Kind.Bad_Check)
 		ddl.error_destroy(&strict)
 
-		// Without `meta`, `compile_description` fails closed by default so uncompiled CHECKs cannot vanish silently.
-		no_meta_d, no_meta_err := ddl.compile_description(transmute([]u8)sql)
-		rules.description_destroy(&no_meta_d)
-		testing.expect_value(t, no_meta_err.kind, ddl.Error_Kind.Bad_Check)
-		ddl.error_destroy(&no_meta_err)
+		// Direct `compile_description` defaults `strict_checks = false` and records `uncompiled_checks` / `table_count` on `Sql_Table_Ext`.
+		direct_d, direct_err := ddl.compile_description(transmute([]u8)sql)
+		defer rules.description_destroy(&direct_d)
+		testing.expect_value(t, direct_err.kind, ddl.Error_Kind.None)
+		ddl.error_destroy(&direct_err)
+		direct_ext, has_direct_ext := direct_d.ext.(rules.Sql_Table_Ext)
+		testing.expect(t, has_direct_ext)
+		testing.expect_value(t, direct_ext.uncompiled_checks, 1)
+		testing.expect_value(t, direct_ext.table_count, 2)
 
-		// Explicit `strict_checks = false` opts out even when `meta == nil`.
-		opt_out_d, opt_out_err := ddl.compile_description(transmute([]u8)sql, {strict_checks = false})
-		testing.expect_value(t, opt_out_err.kind, ddl.Error_Kind.None)
-		ddl.error_destroy(&opt_out_err)
-		rules.description_destroy(&opt_out_d)
+		// Explicit `strict_checks = true` rejects uncompiled CHECKs at compile time.
+		strict_d, strict_err := ddl.compile_description(transmute([]u8)sql, {strict_checks = true})
+		rules.description_destroy(&strict_d)
+		testing.expect_value(t, strict_err.kind, ddl.Error_Kind.Bad_Check)
+		ddl.error_destroy(&strict_err)
 	}
 
 	// Negated cross-column comparison: `CHECK (NOT (a >= b))` lowers to `a < b`.
 	{
 		c := must_compile(t, "CREATE TABLE t (a INT, b INT, CHECK (NOT (a >= b)));")
 		defer destroy(c)
-		testing.expect_value(t, c.meta.uncompiled_checks, 0)
+		testing.expect_value(t, sql_ext(c).uncompiled_checks, 0)
 		expect_row(t, c, `{"a": 1, "b": 5}`, true)
 		expect_row(t, c, `{"a": 5, "b": 1}`, false)
 		expect_row(t, c, `{"a": 5, "b": 5}`, false)

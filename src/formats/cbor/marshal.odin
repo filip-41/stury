@@ -38,7 +38,7 @@ marshal_run :: proc(sink: io.Writer, value: rawptr, T: typeid, spec: Spec, opts:
 	fc: write.Fast_Out
 	oom_buf: [CBOR_SLOP]u8 = ---
 	scratch := write.fast_start(&fc, &oom_buf[0], allocator, sink) or_return
-	return write.fast_end(&fc, marshal_out(&fc, value, T, spec, opts, plan, scratch))
+	return write.fast_finish(&fc, marshal_out(&fc, value, T, spec, opts, plan, scratch))
 }
 
 // Free bytes ahead of `p` when `uintptr(p) <= uintptr(limit)` (covers pre-encoded keys <= 255 B + 16 B copy pad + leaf).

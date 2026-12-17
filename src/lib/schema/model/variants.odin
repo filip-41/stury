@@ -7,9 +7,9 @@ import "core:slice"
 import "core:strings"
 import "stury:lib/ops/typed"
 
-// How a model spells enum values: by member name or by underlying integer.
+@(private)
 Enum_Spelling :: typed.Enum_Spelling
-// How a struct or enum member with no explicit alias is renamed from its Odin identifier.
+@(private)
 Rename :: typed.Rename
 // How a model spells the members of enum `type`.
 Enum_Rule :: struct { type: typeid, by_number: bool, renames: []Enum_Rename }

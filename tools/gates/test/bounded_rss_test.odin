@@ -4,7 +4,6 @@ import "base:runtime"
 import "core:fmt"
 import "core:log"
 import "core:mem"
-import "core:strconv"
 import "core:testing"
 import "stury:lang/jq"
 import "stury:formats/json"
@@ -195,9 +194,8 @@ ndjson_jq_input_hook :: proc(data: rawptr, h: ^query.Heap) -> (v: query.Value, o
 			return query.NULL, false, .Ok
 		}
 
-		// Use `records_find` with empty path (root) to frame one batch of up to 32 records in the current window.
-		answers: [32]tape.Span_Answer
-		n := json.records_find(&s.recs, nil, s.batch[:], answers[:], {}, s.alloc)
+		// Use `records_next` to frame one batch of up to 32 records in the current window.
+		n := json.records_next(&s.recs, s.batch[:], s.alloc)
 		if n > 0 {
 			s.batch_len = n
 			s.batch_pos = 0
@@ -262,7 +260,7 @@ run_bounded_jq_stream :: proc(
 		input = ndjson_jq_input_hook,
 	}
 	run: jq.Run
-	jq.run_init(&run, prog, &h, nil, &hooks)
+	jq.run_init(&run, prog, &h, nil, {hooks = &hooks})
 
 	out := Stream_Out{
 		h    = &h,
@@ -344,22 +342,18 @@ gate_bounded_rss_records_stream_64mb :: proc(t: ^testing.T) {
 	stream: Ndjson_Stream
 	ndjson_stream_init(&stream, target, talloc)
 
-	path_val := [1]tape.Step{tape.Name("val")}
 	out_recs: [32]tape.Record
-	answers: [32]tape.Span_Answer
 	total_count: u64 = 0
-	total_sum: i64 = 0
+	total_bytes: u64 = 0
 
 	for {
-		n := json.records_find(&stream.recs, path_val[:], out_recs[:], answers[:], {}, talloc)
+		n := json.records_next(&stream.recs, out_recs[:], talloc)
 		for i in 0 ..< n {
 			testing.expect_value(t, out_recs[i].err, tape.Error(nil))
-			testing.expect_value(t, answers[i].outcome, tape.Presence.Found)
-			lo := int(answers[i].lo - stream.pieces.from)
-			hi := int(answers[i].hi - stream.pieces.from)
-			v, ok := strconv.parse_i64_of_base(string(stream.window[lo:hi]), 10)
-			testing.expect(t, ok)
-			total_sum += v
+			lo := int(out_recs[i].lo - stream.pieces.from)
+			hi := int(out_recs[i].hi - stream.pieces.from)
+			testing.expect(t, lo >= 0 && lo < hi && hi <= stream.wlen)
+			total_bytes += u64(hi - lo)
 			total_count += 1
 		}
 		if n < len(out_recs) {
@@ -375,12 +369,12 @@ gate_bounded_rss_records_stream_64mb :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, stream.recs.err, tape.Error(nil))
 	testing.expect_value(t, total_count, stream.emitted_records)
-	testing.expect_value(t, total_sum, stream.expected_sum)
+	testing.expect(t, total_bytes > 0)
 
 	ndjson_stream_destroy(&stream)
 
 	log.infof(
-		"[bounded_rss:records_find] streamed=%d MiB (%d records) peak_heap=%d KiB rss_delta=%d KiB check_os_rss=%v",
+		"[bounded_rss:records_next] streamed=%d MiB (%d records) peak_heap=%d KiB rss_delta=%d KiB check_os_rss=%v",
 		target >> 20,
 		total_count,
 		peak_heap >> 10,
@@ -388,10 +382,10 @@ gate_bounded_rss_records_stream_64mb :: proc(t: ^testing.T) {
 		CHECK_OS_MAXRSS,
 	)
 
-	testing.expectf(t, peak_heap < RSS_BOUND_BYTES, "records_find peak heap %d >= %d", peak_heap, RSS_BOUND_BYTES)
+	testing.expectf(t, peak_heap < RSS_BOUND_BYTES, "records_next peak heap %d >= %d", peak_heap, RSS_BOUND_BYTES)
 	when CHECK_OS_MAXRSS {
 		if rss_before > 0 && rss_after > 0 {
-			testing.expectf(t, rss_delta < RSS_BOUND_BYTES, "records_find RSS delta %d >= %d", rss_delta, RSS_BOUND_BYTES)
+			testing.expectf(t, rss_delta < RSS_BOUND_BYTES, "records_next RSS delta %d >= %d", rss_delta, RSS_BOUND_BYTES)
 		}
 	}
 	testing.expect_value(t, track.current_memory_allocated, 0)

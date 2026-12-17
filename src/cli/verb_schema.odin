@@ -7,7 +7,7 @@ import "core:path/filepath"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
-import "stury:lib/schema/model"
+import "stury:lib/schema/gen"
 import "stury:lib/schema/schema"
 
 @(private, optimization_mode = "favor_size")
@@ -46,8 +46,7 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 	case .Full:     exit_code = EXIT_OK if (back_ok && fwd_ok) else EXIT_FALSY
 	}
 
-	as_json := o.report == .Ndjson
-	if is_ci_report(o.report) {
+	if is_ci_report(o.report) && o.compat != .None {
 		vb: Verb_Budget
 		balloc := verb_budget_init(&vb, alloc, o.budget.memory)
 		defer verb_budget_destroy(&vb)
@@ -63,6 +62,7 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 		if ecode := ci_report_finish_emit(&ci_rep, o.report, osink, stderr_w, alloc); ecode != EXIT_OK { return ecode }
 		return exit_code
 	}
+	as_json := o.report == .Json
 
 	sb := strings.builder_make(alloc)
 	defer strings.builder_destroy(&sb)
@@ -308,10 +308,8 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 	out_stream_init_stdout(&osink, stdout_w, o, rctx)
 	switch o.schema_verb {
 	case .None:
-		fmt.wprintln(stderr_w, "stury: schema takes infer, sample, odin, check, or diff")
+		fmt.wprintln(stderr_w, "stury: schema takes infer, sample, odin, or diff")
 		return EXIT_USAGE
-	case .Check:
-		return run_check(o, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Diff:
 		return run_diff(o, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Infer:
@@ -362,15 +360,11 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		return EXIT_OK
 	case .Sample, .Odin:
 		verb_name := "sample" if o.schema_verb == .Sample else "odin"
-		if len(o.files) == 1 && o.schema_file != "" {
-			fmt.wprintf(stderr_w, "stury: schema %s takes a positional schema file or --schema, not both\n", verb_name)
-			return EXIT_USAGE
-		}
-		spath := o.files[0] if len(o.files) == 1 else o.schema_file
-		if spath == "" || len(o.files) > 1 {
+		if len(o.files) != 1 {
 			fmt.wprintf(stderr_w, "stury: schema %s takes one schema file\n", verb_name)
 			return EXIT_USAGE
 		}
+		spath := o.files[0]
 		sc, ok := compile_schema_file(o, spath, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
 		if !ok { return EXIT_USAGE }
 		defer if !fast_exit { schema.destroy(sc) }
@@ -418,28 +412,27 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 			pkg = strings.clone(o.schema_package, alloc)
 		} else {
 			perr: runtime.Allocator_Error
-			pkg, perr = model.default_package_name(filepath.short_stem(spath), alloc)
+			pkg, perr = gen.default_package_name(filepath.short_stem(spath), alloc)
 			if perr != nil {
 				fmt.wprintln(stderr_w, "stury: error: out of memory")
 				return EXIT_RUNTIME
 			}
 		}
 		defer delete(pkg, alloc)
-		src, oerr := model.write_odin(sc.description, pkg, o.format_assert, alloc)
+		src, oerr := gen.write_odin(sc.description, pkg, o.format_assert, alloc)
 		if oerr != nil {
-			me, is_model := oerr.(model.Model_Error)
-			if is_model {
-				if me.operand != "" && me.want.text != "" {
-					fmt.wprintf(stderr_w, "stury: error: schema odin %s: %s %s\n", spath, me.operand, me.want.text)
-				} else if me.operand != "" || me.want.text != "" {
-					fmt.wprintf(stderr_w, "stury: error: schema odin %s: %s\n", spath, me.operand if me.operand != "" else me.want.text)
+			if ge, is_gen := oerr.(gen.Gen_Error); is_gen {
+				if ge.operand != "" && ge.message != "" {
+					fmt.wprintf(stderr_w, "stury: error: schema odin %s: %s %s\n", spath, ge.operand, ge.message)
+				} else if ge.operand != "" || ge.message != "" {
+					fmt.wprintf(stderr_w, "stury: error: schema odin %s: %s\n", spath, ge.operand if ge.operand != "" else ge.message)
 				} else {
-					fmt.wprintf(stderr_w, "stury: error: schema odin %s: %v\n", spath, me.kind)
+					fmt.wprintf(stderr_w, "stury: error: schema odin %s: %v\n", spath, ge.kind)
 				}
 			} else {
 				fmt.wprintf(stderr_w, "stury: error: schema odin %s: %v\n", spath, oerr)
 			}
-			model.error_destroy(oerr, alloc)
+			gen.error_destroy(oerr, alloc)
 			return EXIT_FALSY
 		}
 		defer delete(src, alloc)

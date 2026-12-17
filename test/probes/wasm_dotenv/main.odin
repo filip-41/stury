@@ -32,15 +32,6 @@ run_all :: proc() -> i32 {
 	if rc := check_build(); rc != 0 { return rc }
 	wu.reset()
 
-	src_find := wu.bytes("A=1\nB=\"two\"\nC=3\n")
-	path_b := [1]tape.Step{tape.Name("B")}
-	if rc := wu.check_find(dotenv.find, {
-		{src = src_find, path = path_b[:], want_str = `"two"`},
-		{src = src_find, path = path_b[:], read = {stop_early = true}, opts = {dups = .First}, want_str = `"two"`},
-		{src = src_find, path = {tape.Name("Z")}, want = .Missing},
-	}); rc != 0 { return rc }
-	wu.reset()
-
 	if rc := wu.check_scan(dotenv.scan, wu.bytes("APP_NAME=stury\nPORT=8080\nHOST=localhost\n"), .Dotenv, {tape.Name("PORT")}, 40, want_text = "8080"); rc != 0 { return rc }
 	wu.reset()
 
@@ -69,7 +60,7 @@ check_build :: proc() -> i32 {
 	defer tape.destroy(&doc)
 
 	name_idx, npres := wu.path_node(&doc, tape.Name("APP_NAME"))
-	if npres != .Found || !wu.node_text_eq(&doc, name_idx, "stury") || dotenv.style(&doc, name_idx) != .Single { return 21 }
+	if npres != .Found || !wu.node_text_eq(&doc, name_idx, "stury") || tape.style(&doc, name_idx) != .Single { return 21 }
 	if !wu.path_text_eq(&doc, "a\nb", tape.Name("ESC")) { return 22 }
 	if !wu.path_text_eq(&doc, "second", tape.Name("DUP")) { return 23 }
 	if .Comment not_in doc.present || .Style not_in doc.present { return 24 }

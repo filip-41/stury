@@ -42,19 +42,19 @@ xsd_empty_elements_nillable_and_mixed :: proc(t: ^testing.T) {
 			ok_json = {`{"note":"plain text only"}`, `{"note":{"a":"x"}}`},
 			bad_json = {`{"note":{"a":"x","b":"y"}}`},
 		},
-		// `mixed="true"` with a required attribute under `.At_Prefix` rejects bare JSON string.
+		// `mixed="true"` with a required attribute rejects missing attribute in XML.
 		{
-			root = "note", ct_attrs = `mixed="true"`, opts = {attributes = .At_Prefix},
+			root = "note", ct_attrs = `mixed="true"`,
 			body = `<xs:sequence><xs:element name="b" type="xs:string" minOccurs="0"/></xs:sequence><xs:attribute name="id" type="xs:string" use="required"/>`,
-			ok_json = {`{"note":{"@id":"n1","#text":"hello"}}`},
-			bad_json = {`{"note":"hello"}`},
+			ok_xml = {`<note id="n1">hello</note>`},
+			bad_xml = {`<note>hello</note>`},
 		},
-		// `simpleContent` extending `xs:string` accepts empty text under `.At_Prefix`.
+		// `simpleContent` extending `xs:string` accepts empty text with required attribute.
 		{
-			root = "r", opts = {attributes = .At_Prefix},
+			root = "r",
 			body = `<xs:simpleContent><xs:extension base="xs:string"><xs:attribute name="lang" type="xs:string" use="required"/></xs:extension></xs:simpleContent>`,
-			ok_json = {`{"r":{"@lang":"en"}}`, `{"r":{"@lang":"en","#text":"hi"}}`},
-			bad_json = {`{"r":{"#text":"hi"}}`},
+			ok_xml = {`<r lang="en"/>`, `<r lang="en">hi</r>`},
+			bad_xml = {`<r>hi</r>`},
 		},
 		// `nillable="true"` accepts `<e/>` and `null` on inline enum, inline `xs:union`, and `simpleContent` enum.
 		{
@@ -319,7 +319,7 @@ xsd_complex_types_attributes_and_unions :: proc(t: ^testing.T) {
 	util.deadline(t)
 
 	expect_xsd_cases(t, []Xsd_Case{
-		// `.Xml_Facts` attribute `xs:union` referencing global simpleTypes in either order.
+		// Attribute `xs:union` referencing global simpleTypes in either order.
 		{
 			body = `<xs:simpleType name="A"><xs:restriction base="xs:string"><xs:enumeration value="alpha"/></xs:restriction></xs:simpleType>
 				<xs:simpleType name="B"><xs:restriction base="xs:string"><xs:enumeration value="beta"/></xs:restriction></xs:simpleType>
@@ -339,47 +339,39 @@ xsd_complex_types_attributes_and_unions :: proc(t: ^testing.T) {
 			body = `<xs:complexType name="Base"><xs:sequence><xs:element name="v" type="xs:string"/></xs:sequence><xs:attribute name="code" type="xs:integer" fixed="7"/></xs:complexType>
 				<xs:complexType name="Sub"><xs:complexContent><xs:restriction base="Base"><xs:sequence><xs:element name="v" type="xs:string"/></xs:sequence><xs:attribute name="code" use="required"/></xs:restriction></xs:complexContent></xs:complexType>
 				<xs:element name="r" type="Sub"/>`,
-			opts = {attributes = .At_Prefix},
-			ok_json = {`{"r":{"v":"hi","@code":7}}`},
-			bad_json = {`{"r":{"v":"hi","@code":8}}`, `{"r":{"v":"hi","@code":"abc"}}`, `{"r":{"v":"hi"}}`},
+			ok_xml = {`<r code="7"><v>hi</v></r>`},
+			bad_xml = {`<r code="8"><v>hi</v></r>`, `<r code="abc"><v>hi</v></r>`, `<r><v>hi</v></r>`},
 		},
 		// Local namespace binding on `<xs:attributeGroup xmlns:p="urn:t" ref="p:Attrs"/>`.
 		{
 			schema_attrs = `targetNamespace="urn:t"`,
 			body = `<xs:attributeGroup name="Attrs"><xs:attribute name="id" type="xs:integer" use="required"/></xs:attributeGroup>
 				<xs:element name="r"><xs:complexType><xs:sequence><xs:element name="x" type="xs:string"/></xs:sequence><xs:attributeGroup xmlns:p="urn:t" ref="p:Attrs"/></xs:complexType></xs:element>`,
-			opts = {attributes = .At_Prefix},
-			ok_json = {`{"r":{"x":"ok","@id":5}}`},
-			bad_json = {`{"r":{"x":"ok"}}`},
+			ok_xml = {`<r xmlns="urn:t" id="5"><x>ok</x></r>`},
+			bad_xml = {`<r xmlns="urn:t"><x>ok</x></r>`},
 		},
-		// `<xs:anyAttribute/>` under `.At_Prefix`.
+		// `<xs:anyAttribute processContents="skip"/>` wildcard.
 		{
-			root = "r", opts = {attributes = .At_Prefix},
-			body = `<xs:sequence><xs:element name="x" type="xs:string"/></xs:sequence><xs:anyAttribute/>`,
-			ok_json = {`{"r":{"x":"ok","@custom":"allowed"}}`},
+			root = "r",
+			body = `<xs:sequence><xs:element name="x" type="xs:string"/></xs:sequence><xs:anyAttribute processContents="skip"/>`,
+			ok_xml = {`<r custom="allowed"><x>ok</x></r>`},
 		},
 		// Inline `<xs:simpleType>` inside `<xs:simpleContent><xs:restriction>`.
 		{
 			body = `<xs:complexType name="Base"><xs:simpleContent><xs:extension base="xs:string"><xs:attribute name="lang" type="xs:string" use="required"/></xs:extension></xs:simpleContent></xs:complexType>
 				<xs:complexType name="Short"><xs:simpleContent><xs:restriction base="Base"><xs:simpleType><xs:restriction base="xs:string"><xs:maxLength value="3"/></xs:restriction></xs:simpleType></xs:restriction></xs:simpleContent></xs:complexType>
 				<xs:element name="r" type="Short"/>`,
-			opts = {attributes = .At_Prefix},
-			ok_json = {`{"r":{"#text":"abc","@lang":"en"}}`},
-			bad_json = {`{"r":{"#text":"abcd","@lang":"en"}}`, `{"r":{"#text":"abc"}}`},
+			ok_xml = {`<r lang="en">abc</r>`},
+			bad_xml = {`<r lang="en">abcd</r>`, `<r>abc</r>`},
 		},
 	})
 
-	// `.Flat_Members` colliding required attribute + invalid `fixed`/`default` literals in all modes.
+	// Invalid `fixed`/`default` literals on elements and attributes.
 	expect_xsd_errors(t, []Compile_Err_Case{
-		{body = `<xs:element name="r"><xs:complexType><xs:sequence><xs:element name="id" type="xs:string"/></xs:sequence><xs:attribute name="id" type="xs:integer" use="required"/></xs:complexType></xs:element>`, opts = {attributes = .Flat_Members}, want = .Unsupported, want_name = "id"},
 		{body = `<xs:element name="n" type="xs:integer" fixed="abc"/>`, want = .Bad_Facet},
-		{body = `<xs:element name="n" type="xs:integer" fixed="abc"/>`, opts = {attributes = .At_Prefix}, want = .Bad_Facet},
 		{body = `<xs:element name="n" type="xs:integer" default="abc"/>`, want = .Bad_Facet},
-		{body = `<xs:element name="n" type="xs:integer" default="abc"/>`, opts = {attributes = .At_Prefix}, want = .Bad_Facet},
 		{body = `<xs:element name="r"><xs:complexType><xs:attribute name="n" type="xs:integer" fixed="abc"/></xs:complexType></xs:element>`, want = .Bad_Facet},
-		{body = `<xs:element name="r"><xs:complexType><xs:attribute name="n" type="xs:integer" fixed="abc"/></xs:complexType></xs:element>`, opts = {attributes = .At_Prefix}, want = .Bad_Facet},
 		{body = `<xs:element name="r"><xs:complexType><xs:attribute name="n" type="xs:integer" default="abc"/></xs:complexType></xs:element>`, want = .Bad_Facet},
-		{body = `<xs:element name="r"><xs:complexType><xs:attribute name="n" type="xs:integer" default="abc"/></xs:complexType></xs:element>`, opts = {attributes = .At_Prefix}, want = .Bad_Facet},
 	})
 }
 
@@ -526,14 +518,17 @@ xsd_pattern_particle_attr_ns_and_budget_edges :: proc(t: ^testing.T) {
 xsd_wildcards_and_root_candidates :: proc(t: ^testing.T) {
 	util.deadline(t)
 
-	// 1. Multi-root XSD populates `meta.root_candidates == 2`; referenced child global leaves `root_candidates == 1`.
-	for tc in ([?]struct{ body: string, want: int }{
-		{`<xs:element name="alpha" type="xs:string"/><xs:element name="beta" type="xs:integer"/>`, 2},
-		{`<xs:element name="parent"><xs:complexType><xs:sequence><xs:element ref="child"/></xs:sequence></xs:complexType></xs:element><xs:element name="child" type="xs:string"/>`, 1},
+	// 1. Multi-root XSD populates `Xml_Schema_Ext.root_candidates == 2`; referenced child global leaves `root_candidates == 1`.
+	for tc in ([?]struct{ body: string, want: int, want_root: string }{
+		{`<xs:element name="alpha" type="xs:string"/><xs:element name="beta" type="xs:integer"/>`, 2, "alpha"},
+		{`<xs:element name="parent"><xs:complexType><xs:sequence><xs:element ref="child"/></xs:sequence></xs:complexType></xs:element><xs:element name="child" type="xs:string"/>`, 1, "parent"},
 	}) {
 		s := wrap_xsd(tc.body); defer delete(s)
 		c := must_compile_xsd(t, s); defer destroy(c)
-		testing.expect_value(t, c.meta.root_candidates, tc.want)
+		xext, is_xml := c.description.ext.(rules.Xml_Schema_Ext)
+		testing.expect(t, is_xml)
+		testing.expect_value(t, xext.root_candidates, tc.want)
+		testing.expect_value(t, xext.root_element, tc.want_root)
 	}
 
 	// 2. Invalid `processContents` on `<xs:any>` and `<xs:anyAttribute>` fails with `.Syntax`.

@@ -62,7 +62,7 @@ stury_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 		paths := [1][]tape.Step{path[:]}
 		dem, derr := tape.demand_of(paths[:], {.Whole})
 		testing.expect(t, derr == nil)
-		defer stury.destroy(&dem)
+		defer tape.destroy(&dem)
 		sdoc, ser := stury.scan(p.data, &dem, json.Spec.Json)
 		testing.expectf(t, ser == nil, "%s scan: %v", p.label, ser)
 		stury.destroy(&sdoc)

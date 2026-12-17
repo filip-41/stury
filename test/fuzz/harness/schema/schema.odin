@@ -363,8 +363,9 @@ stury_fuzz_schema_ddl_xsd :: proc "c" (ptr: [^]u8, n: c.size_t) {
 }
 
 @(private = "file")
-exercise_ddl_fk :: proc(meta: ^ddl.Table_Meta, inst_b: []u8, budget: tape.Budget, alloc: runtime.Allocator) {
-	if len(meta.foreign_keys) == 0 {
+exercise_ddl_fk :: proc(desc: ^rules.Description, inst_b: []u8, budget: tape.Budget, alloc: runtime.Allocator) {
+	sext, is_sql := desc.ext.(rules.Sql_Table_Ext)
+	if !is_sql || len(sext.foreign_keys) == 0 {
 		return
 	}
 	doc, berr := json.build(inst_b, .Json, {budget = budget, scratch = alloc}, alloc)
@@ -377,16 +378,37 @@ exercise_ddl_fk :: proc(meta: ^ddl.Table_Meta, inst_b: []u8, budget: tape.Budget
 	if rp != .Found || int(root_idx) >= len(doc.nodes) || doc.nodes[root_idx].kind != .Array {
 		return
 	}
-	rows := make([dynamic]map[string]string, 0, 8, alloc)
+	col_names := make([dynamic]string, 0, 8, alloc)
+	col_idx := make(map[string]int, 8, alloc)
 	defer {
-		for m in rows {
-			for k, v in m {
-				delete(k, alloc)
-				delete(v, alloc)
+		delete(col_names)
+		delete(col_idx)
+	}
+	for fk in sext.foreign_keys {
+		for c in fk.columns {
+			if _, ok := col_idx[c]; !ok {
+				col_idx[c] = len(col_names)
+				if _, aerr := append(&col_names, c); aerr != nil { return }
 			}
-			delete(m)
 		}
-		delete(rows)
+		ref_cols := fk.ref_columns if len(fk.ref_columns) > 0 else sext.primary_key
+		for c in ref_cols {
+			if _, ok := col_idx[c]; !ok {
+				col_idx[c] = len(col_names)
+				if _, aerr := append(&col_names, c); aerr != nil { return }
+			}
+		}
+	}
+	ncols := len(col_names)
+	if ncols == 0 {
+		return
+	}
+	cells := make([dynamic]Maybe(string), 0, ncols * 4, alloc)
+	owned_vals := make([dynamic]string, 0, 8, alloc)
+	defer {
+		for s in owned_vals { delete(s, alloc) }
+		delete(owned_vals)
+		delete(cells)
 	}
 	n_rows, lp, lerr := tape.length(r, root_idx, alloc)
 	if lerr != nil || lp != .Found {
@@ -397,24 +419,19 @@ exercise_ddl_fk :: proc(meta: ^ddl.Table_Meta, inst_b: []u8, budget: tape.Budget
 		if ep != .Found || int(elem) >= len(doc.nodes) || doc.nodes[elem].kind != .Object {
 			continue
 		}
-		row := make(map[string]string, 4, alloc)
+		row_base := len(cells)
+		if resize(&cells, row_base + ncols) != nil { return }
 		if ch, cp, ce := tape.children(r, elem, alloc); ce == nil && cp == .Found {
 			defer tape.destroy_children(&ch)
 			for ci := 0; ci < 16; ci += 1 {
 				kn, vn, np := tape.next_child(r, &ch)
-				if np != .Found {
-					break
-				}
+				if np != .Found { break }
 				ktok := tape.cell_key(r, ch) if kn == tape.NO_NODE else doc.nodes[kn]
 				ks, kbuf, kst := tape.decode_text(&doc, ktok, nil, alloc)
-				if kst != .Ok {
-					continue
-				}
-				k_owned, kerr := strings.clone(ks, alloc)
+				if kst != .Ok { continue }
+				cidx, needed := col_idx[ks]
 				if kbuf != nil { delete(kbuf, alloc) }
-				if kerr != nil {
-					continue
-				}
+				if !needed { continue }
 
 				vs := ""
 				vbuf: []u8
@@ -428,23 +445,16 @@ exercise_ddl_fk :: proc(meta: ^ddl.Table_Meta, inst_b: []u8, budget: tape.Budget
 				}
 				v_owned, verr := strings.clone(vs, alloc)
 				if vbuf != nil { delete(vbuf, alloc) }
-				if verr != nil {
-					delete(k_owned, alloc)
+				if verr != nil { continue }
+				if _, aerr := append(&owned_vals, v_owned); aerr != nil {
+					delete(v_owned, alloc)
 					continue
 				}
-
-				if prev_v, exists := row[k_owned]; exists {
-					delete(prev_v, alloc)
-					row[k_owned] = v_owned
-					delete(k_owned, alloc)
-				} else {
-					row[k_owned] = v_owned
-				}
+				cells[row_base + cidx] = v_owned
 			}
 		}
-		_, _ = append(&rows, row)
 	}
-	if vs, ferr := ddl.check_foreign_keys(meta.foreign_keys, meta.schema_name, meta.table_name, meta.primary_key, rows[:], nil, alloc); ferr == nil {
+	if vs, ferr := ddl.check_self_foreign_keys_flat(sext.foreign_keys, sext.schema_name, sext.table_name, sext.primary_key, col_names[:], cells[:], alloc); ferr == nil {
 		ddl.fk_violations_destroy(vs, alloc)
 	}
 }
@@ -467,18 +477,16 @@ run_schema_ddl_xsd :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 
 	inst_kind: u8
 	label: string
-	meta: ddl.Table_Meta
-	has_meta := false
-	defer if has_meta { ddl.table_meta_destroy(&meta) }
+	is_ddl := false
 
 	switch flags % 3 {
 	case 0:
-		d, derr := ddl.compile_description(schema_b, ddl.Compile_Options{}, alloc, &meta)
+		d, derr := ddl.compile_description(schema_b, ddl.Compile_Options{}, alloc)
 		if derr.kind != .None {
 			ddl.error_destroy(&derr)
 			return
 		}
-		desc, has_desc, has_meta = d, true, true
+		desc, has_desc, is_ddl = d, true, true
 		inst_kind = 1 if (flags & 0x08) != 0 else 0
 		label = "schema_ddl"
 	case 1:
@@ -514,7 +522,7 @@ run_schema_ddl_xsd :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 	defer schema.destroy(compiled)
 
 	check_schema_parity(compiled, inst_b, inst_kind, budget, label, alloc)
-	if has_meta {
-		exercise_ddl_fk(&meta, inst_b, budget, alloc)
+	if is_ddl {
+		exercise_ddl_fk(&desc, inst_b, budget, alloc)
 	}
 }

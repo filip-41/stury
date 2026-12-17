@@ -301,7 +301,7 @@ ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 	}
 
 	// When `Xml_Options{transcoded = true}` is set, valid UTF-8 with recognized non-UTF-8 encoding declarations succeeds.
-	transcoded_opts := xml.Options{format = xml.Xml_Options{transcoded = true}}
+	transcoded_opts := xml.Options{format = tape.Xml_Options{transcoded = true}}
 	for text in ([]string {
 			`<?xml version="1.0" encoding="ISO-8859-1"?><a>café</a>`,
 			`<?xml version="1.0" encoding="latin1"?><a>café</a>`,
@@ -328,7 +328,7 @@ ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 		defer if owned { delete(u8_src) }
 		testing.expect_value(t, terr.kind, encoding.Error_Kind.None)
 		doc, berr := xml.build(u8_src, .Xml, transcoded_opts)
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, berr, nil)
 		s, _ := testkit.text_at(&doc, "r")
 		testing.expect_value(t, s, "café")
@@ -364,7 +364,7 @@ ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 		split := len(`<?xml version="1.0" encoding="ISO-8859-1"?><a>caf`) + 1 // mid-UTF-8 rune
 		p := tape.Pieces{}
 		defer tape.destroy(&p)
-		opts := xml.Options{pieces = &p, format = xml.Xml_Options{transcoded = true}}
+		opts := xml.Options{pieces = &p, format = tape.Xml_Options{transcoded = true}}
 		testing.expect_value(t, xml.validate(transmute([]u8)full[:split], .Xml, opts), nil)
 		p.last = true
 		p.from = p.keep
@@ -430,7 +430,7 @@ truncated_xml_declaration_pseudo_attributes :: proc(t: ^testing.T) {
 			`<?xml version="1.0" standalone`,
 		}) {
 		err := xml.validate(transmute([]u8)text)
-		f, is_f := err.(xml.Fault)
+		f, is_f := err.(tape.Fault)
 		testing.expectf(t, is_f && f.kind == .Truncated, "%q -> %v, want Truncated", text, err)
 	}
 }

@@ -1,50 +1,16 @@
-// Streaming `toml.load` and `toml.dump` / `toml.dump_to` tests:
-// round-trips across TOML 1.0/1.1, parity with `model.dump_document` + `toml.write`,
-// nested tables, arrays of tables, TOML 1.1 optional-seconds datetimes, constraints, sinks, and OOM.
+// Streaming `toml.load` and `model.dump_document` + `toml.write` tests:
+// round-trips across TOML 1.0/1.1, nested tables, arrays of tables, TOML 1.1 optional-seconds datetimes,
+// constraints, sinks, and OOM.
 package toml_tests
 
 import "base:runtime"
 import "core:bytes"
-import "core:io"
-import "core:math"
 import "core:testing"
 import "core:time"
 import "stury:lib/core/tape"
-import "stury:lib/ops/write"
 import "stury:lib/schema/model"
 import "stury:testkit"
 import "stury:formats/toml"
-
-@(private = "file")
-expect_toml_dump_parity :: proc(
-	t: ^testing.T,
-	m: ^model.Model($T),
-	v: ^T,
-	spec := toml.Spec.Toml_1_1,
-	opts := model.Dump_Opts{},
-	wopts := toml.Write_Options{},
-	loc := #caller_location,
-) {
-	s := spec
-	fmt_ops := testkit.Model_Parity_Format{
-		name        = "toml",
-		ctx         = &s,
-		exact_bytes = true,
-		write_doc   = proc(ctx: rawptr, doc: ^tape.Document, wo: write.Options, a: runtime.Allocator) -> ([]u8, tape.Facts, write.Error) {
-			return toml.write(doc, (^toml.Spec)(ctx)^, wo, a)
-		},
-		validate = proc(ctx: rawptr, src: []u8) -> tape.Error {
-			return toml.validate(src, (^toml.Spec)(ctx)^)
-		},
-	}
-	dump_fn :: proc(ctx: rawptr, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> ([]u8, model.Error) {
-		return toml.dump(m, v, (^toml.Spec)(ctx)^, o, wo, nil, a)
-	}
-	dump_to_fn :: proc(ctx: rawptr, w: io.Writer, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> model.Error {
-		return toml.dump_to(w, m, v, (^toml.Spec)(ctx)^, o, wo, nil, a)
-	}
-	testkit.model_expect_dump_parity(t, fmt_ops, m, v, dump_fn, dump_to_fn, opts, wopts, loc)
-}
 
 @(test)
 toml_model_load_and_dump_roundtrip :: proc(t: ^testing.T) {
@@ -95,14 +61,13 @@ toml_model_load_and_dump_roundtrip :: proc(t: ^testing.T) {
 		},
 	}
 
-	for spec in toml.Spec {
-		expect_toml_dump_parity(t, &m, &cfg, spec)
-		expect_toml_dump_parity(t, &m, &cfg, spec, {}, {sort_keys = true, indent = 2})
-		expect_toml_dump_parity(t, &m, &cfg, spec, {redact = true})
-		expect_toml_dump_parity(t, &m, &cfg, spec, {check = true})
+	ddoc, derr := model.dump_document(&m, &cfg)
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&ddoc)
 
-		dumped, derr := toml.dump(&m, &cfg, spec)
-		testing.expectf(t, derr == nil, "toml.dump %v: %v", spec, derr)
+	for spec in toml.Spec {
+		dumped, _, werr := toml.write(&ddoc, spec)
+		testing.expectf(t, werr == nil, "toml.write %v: %v", spec, werr)
 		defer delete(dumped)
 		testing.expect(t, !bytes.contains(dumped, transmute([]u8)string("hidden-value")))
 
@@ -136,9 +101,12 @@ toml_model_load_and_dump_roundtrip :: proc(t: ^testing.T) {
 	testing.expect(t, toml.load(&m, v11_src, &got10, .Toml_1_0) != nil)
 
 	// Redaction hides secret field values.
-	redacted, rerr := toml.dump(&m, &cfg, .Toml_1_1, {redact = true})
-	defer delete(redacted)
+	rdoc, rerr := model.dump_document(&m, &cfg, {redact = true})
 	testing.expect_value(t, rerr, nil)
+	defer tape.destroy(&rdoc)
+	redacted, _, rwerr := toml.write(&rdoc, .Toml_1_1)
+	defer delete(redacted)
+	testing.expect_value(t, rwerr, nil)
 	testing.expect(t, !bytes.contains(redacted, transmute([]u8)string("top-secret-key")))
 }
 
@@ -177,34 +145,25 @@ toml_model_diagnostics_errors_and_oom :: proc(t: ^testing.T) {
 	out_b: Simple
 	testing.expect(t, toml.load(&m, nested_src, &out_b, .Toml_1_1, nil, {budget = {steps = 1}}) != nil)
 
-	// Checked dump refusal, non-finite float, invalid args, failing sink, nil/zero allocators, and OOM sweeps.
-	bad_v := Simple{name = "x"}
-	nan_v := Simple{name = "abc", flt = math.nan_f64()}
-	ok_v := Simple{name = "alice", age = 30, tags = []string{"a", "b"}}
-	testkit.model_expect_load_dump_errors_and_oom(t, testkit.Model_Error_Suite(Simple){
-		name          = "toml",
-		m             = &m,
-		ok_val        = &ok_v,
-		bad_check_val = &bad_v,
-		nan_val       = &nan_v,
-		sample_src    = nested_src,
-		bad_wopts     = {{framing = .Lines}, {format = tape.Dsv_Options{}}},
-		load_fn       = proc(m: ^model.Model(Simple), src: []u8, dst: ^Simple, a: runtime.Allocator) -> model.Error {
-			return toml.load(m, src, dst, .Toml_1_1, nil, {}, a)
-		},
-		dump_fn = proc(m: ^model.Model(Simple), v: ^Simple, opts: model.Dump_Opts, wopts: write.Options, sink: ^model.Sink, a: runtime.Allocator) -> ([]u8, model.Error) {
-			return toml.dump(m, v, .Toml_1_1, opts, wopts, sink, a)
-		},
-		dump_to_fn = proc(w: io.Writer, m: ^model.Model(Simple), v: ^Simple, wopts: write.Options) -> model.Error {
-			return toml.dump_to(w, m, v, .Toml_1_1, {}, wopts)
-		},
-		bad_spec_check = proc(t: ^testing.T, m: ^model.Model(Simple), src: []u8, ok_val: ^Simple, loc: runtime.Source_Code_Location) {
-			out: Simple
-			testing.expect(t, toml.load(m, src, &out, toml.Spec(99)) != nil, loc = loc)
-			_, d3 := toml.dump(m, ok_val, toml.Spec(99))
-			testing.expect(t, d3 != nil, loc = loc)
-		},
-		sweep_load = true,
-		sweep_dump = true,
-	})
+	// Invalid arguments and OOM sweep on `toml.load`.
+	{
+		out: Simple
+		defer model.free_value(&out, type_info_of(Simple), context.allocator)
+		testing.expect(t, toml.load((^model.Model(Simple))(nil), nested_src, &out) != nil)
+		testing.expect(t, toml.load(&m, nested_src, (^Simple)(nil)) != nil)
+		testing.expect(t, toml.load(&m, nested_src, &out, toml.Spec(99)) != nil)
+	}
+	Load_Ctx :: struct {
+		m:   ^model.Model(Simple),
+		src: []u8,
+	}
+	lctx := Load_Ctx{m = &m, src = nested_src}
+	sw := testkit.sweep_failures(proc(raw: rawptr, a: runtime.Allocator) {
+		c := (^Load_Ctx)(raw)
+		out: Simple
+		err := toml.load(c.m, c.src, &out, .Toml_1_1, nil, {}, a)
+		model.free_value(&out, type_info_of(Simple), a)
+		model.error_destroy(err)
+	}, &lctx)
+	testing.expect_value(t, sw.bad, 0)
 }

@@ -6,89 +6,19 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
-// Flat-table scan execution helpers: serial & parallel RowGroup decoding, row-level predicate
-// filtering, full-document assembly, and `build.query` fallback over pruned columns.
+// Flat-table scan execution helpers: serial & parallel RowGroup decoding and `build.query` fallback over pruned columns.
 
 @(private = "file", require_results)
-scan_decode_col :: proc(
-	src: []u8,
-	rg: ^Row_Group,
-	lf: ^Leaf_Info,
-	ci, rg_rows: int,
-	materialize: bool,
-	col_preds: []tape.Col_Pred,
-	rmask: []bool,
-	rmask_active, skip_masked_nodes, lax_utf8: bool,
-	drg: ^Decoded_RG,
-	slab: ^[dynamic]u8,
-	decomp_buf: ^[dynamic]u8,
-	def_buf, rep_buf, idx_buf: ^[dynamic]u32,
-	stats: ^Scan_Stats,
-	zdec: ^zstd.Decoder,
-	steps: ^u64,
-	tolerated: ^bool,
-	mem_limit, slab_limit: u64,
-	budget: tape.Budget,
-	node_alloc, scratch_alloc: runtime.Allocator,
-) -> tape.Error {
-	cnodes: []tape.Node
-	if materialize {
-		if u64(rg_rows) > mem_limit / size_of(tape.Node) {
-			return tape.Exceeded{at = 0, kind = .Memory}
-		}
-		cn, cne := make([]tape.Node, rg_rows, node_alloc)
-		if cne != nil { return cne }
-		cnodes = cn
-		drg.cols[ci] = cn
-	}
-	decode_chunk_pages(
-		src,
-		lf.elem,
-		&rg.columns[ci],
-		lf.max_def,
-		lf.max_rep,
-		rg_rows,
-		slab,
-		cnodes,
-		nil,
-		nil,
-		lax_utf8,
-		tolerated,
-		budget,
-		steps,
-		decomp_buf,
-		def_buf,
-		rep_buf,
-		idx_buf,
-		stats,
-		scratch_alloc,
-		zdec,
-		&drg.saw_date,
-		col_preds,
-		rmask,
-		rmask_active,
-		skip_masked_nodes,
-	) or_return
-	if slab_limit > 0 && u64(len(slab^)) > slab_limit {
-		return tape.Exceeded{at = 0, kind = .Memory}
-	}
-	return nil
-}
-
-@(private = "file", require_results)
-decode_and_filter_rg :: proc(
+decode_scan_rg :: proc(
 	src: []u8,
 	rg: ^Row_Group,
 	tree: ^Schema_Tree,
-	keep_cols, decode_cols: []bool,
+	keep_cols: []bool,
 	plan: Demand_Plan,
-	filter: ^Stat_Filter,
-	pred_cols: []int,
 	drg: ^Decoded_RG,
 	slab: ^[dynamic]u8,
 	decomp_buf: ^[dynamic]u8,
 	def_buf, rep_buf, idx_buf: ^[dynamic]u32,
-	stats: ^Scan_Stats,
 	zdec: ^zstd.Decoder,
 	steps: ^u64,
 	lax_utf8: bool,
@@ -100,90 +30,42 @@ decode_and_filter_rg :: proc(
 	rg_rows := drg.num_rows
 	r_lo := int(max(plan.row_lo - drg.start, 0))
 	r_hi := int(min(plan.row_hi - drg.start, i64(rg_rows)))
-	has_filter := filter != nil && filter.filter_rows && len(filter.preds) > 0
-	if !has_filter {
-		for &lf, ci in tree.leaves {
-			if !decode_cols[ci] { continue }
-			scan_decode_col(
-				src, rg, &lf, ci, rg_rows, true, nil, nil, false, false, lax_utf8,
-				drg, slab, decomp_buf, def_buf, rep_buf, idx_buf, stats, zdec, steps,
-				tolerated, mem_limit, slab_limit, budget, node_alloc, scratch_alloc,
-			) or_return
-		}
-		drg.kept_n = max(r_hi - r_lo, 0)
-		return nil
-	}
-
-	if rg_rows < 0 || u64(rg_rows) > mem_limit {
-		return tape.Exceeded{at = 0, kind = .Memory}
-	}
-	rmask, rerr := make([]bool, rg_rows, node_alloc)
-	if rerr != nil { return rerr }
-	drg.row_mask = rmask
-	if r_hi <= r_lo {
-		drg.kept_n = 0
-		return nil
-	}
-	for pred, pi in filter.preds {
-		pci := pred_cols[pi]
-		if pci < 0 && pred.op != .Is_Null {
-			drg.kept_n = 0
-			return nil
-		}
-	}
-
-	ncols := len(tree.leaves)
-	eval_done, ederr := make([]bool, ncols, scratch_alloc)
-	if ederr != nil { return ederr }
-	defer delete(eval_done, scratch_alloc)
-	col_preds := make([dynamic]tape.Col_Pred, scratch_alloc)
-	defer delete(col_preds)
-
-	rmask_active := false
-	surv := r_hi - r_lo
-	for pi in 0 ..< len(filter.preds) {
-		ci := pred_cols[pi]
-		if ci < 0 || !decode_cols[ci] || eval_done[ci] { continue }
-		eval_done[ci] = true
-		clear(&col_preds)
-		for pj in pi ..< len(filter.preds) {
-			if pred_cols[pj] == ci {
-				if _, aerr := append(&col_preds, filter.preds[pj]); aerr != nil { return aerr }
-			}
-		}
-		scan_decode_col(
-			src, rg, &tree.leaves[ci], ci, rg_rows, keep_cols[ci], col_preds[:], rmask, rmask_active, true, lax_utf8,
-			drg, slab, decomp_buf, def_buf, rep_buf, idx_buf, stats, zdec, steps,
-			tolerated, mem_limit, slab_limit, budget, node_alloc, scratch_alloc,
-		) or_return
-		rmask_active = true
-		surv = 0
-		#no_bounds_check for r in r_lo ..< r_hi {
-			if rmask[r] { surv += 1 }
-		}
-		if surv == 0 {
-			drg.kept_n = 0
-			return nil
-		}
-	}
-
-	if !rmask_active {
-		for r in r_lo ..< r_hi { rmask[r] = true }
-		surv = r_hi - r_lo
-	} else {
-		for r in 0 ..< r_lo { rmask[r] = false }
-		for r in r_hi ..< rg_rows { rmask[r] = false }
-	}
-
 	for &lf, ci in tree.leaves {
-		if !decode_cols[ci] || eval_done[ci] { continue }
-		scan_decode_col(
-			src, rg, &lf, ci, rg_rows, true, nil, nil, false, false, lax_utf8,
-			drg, slab, decomp_buf, def_buf, rep_buf, idx_buf, stats, zdec, steps,
-			tolerated, mem_limit, slab_limit, budget, node_alloc, scratch_alloc,
+		if !keep_cols[ci] { continue }
+		if u64(rg_rows) > mem_limit / size_of(tape.Node) {
+			return tape.Exceeded{at = 0, kind = .Memory}
+		}
+		cn, cne := make([]tape.Node, rg_rows, node_alloc)
+		if cne != nil { return cne }
+		drg.cols[ci] = cn
+		decode_chunk_pages(
+			src,
+			lf.elem,
+			&rg.columns[ci],
+			lf.max_def,
+			lf.max_rep,
+			rg_rows,
+			slab,
+			cn,
+			nil,
+			nil,
+			lax_utf8,
+			tolerated,
+			budget,
+			steps,
+			decomp_buf,
+			def_buf,
+			rep_buf,
+			idx_buf,
+			scratch_alloc,
+			zdec,
+			&drg.saw_date,
 		) or_return
+		if slab_limit > 0 && u64(len(slab^)) > slab_limit {
+			return tape.Exceeded{at = 0, kind = .Memory}
+		}
 	}
-	drg.kept_n = surv
+	drg.kept_n = max(r_hi - r_lo, 0)
 	return nil
 }
 
@@ -194,26 +76,21 @@ decode_scan_rgs_parallel :: proc(
 	tree: ^Schema_Tree,
 	cols: []Schema_Element,
 	keep_cols: []bool,
-	decode_cols: []bool,
 	sel_rgs: []int,
 	rg_starts: []i64,
 	plan: Demand_Plan,
-	filter: ^Stat_Filter,
-	pred_cols: []int,
 	decoded_rgs: []Decoded_RG,
 	key_nodes: []tape.Node,
 	budget: tape.Budget,
 	mem_limit, total_cnodes_bytes: u64,
 	lax_utf8: bool,
 	tolerated: ^bool,
-	stats: ^Scan_Stats,
 	runner: ^tape.Runner,
 	allocator: runtime.Allocator,
 ) -> (owned_src: []u8, total_surviving_rows: int, err: tape.Error) {
 	rgs_read := len(sel_rgs)
 	Par_RG_Out :: struct #align(tape.CACHE_LINE) {
 		slab:      []u8,
-		stats:     Scan_Stats,
 		tolerated: bool,
 		err:       tape.Error,
 	}
@@ -232,12 +109,9 @@ decode_scan_rgs_parallel :: proc(
 		tree:        ^Schema_Tree,
 		cols:        []Schema_Element,
 		keep_cols:   []bool,
-		decode_cols: []bool,
 		sel_rgs:     []int,
 		rg_starts:   []i64,
 		plan:        Demand_Plan,
-		filter:      ^Stat_Filter,
-		pred_cols:   []int,
 		decoded_rgs: []Decoded_RG,
 		outs:        []Par_RG_Out,
 		budget:      tape.Budget,
@@ -254,12 +128,9 @@ decode_scan_rgs_parallel :: proc(
 		tree        = tree,
 		cols        = cols,
 		keep_cols   = keep_cols,
-		decode_cols = decode_cols,
 		sel_rgs     = sel_rgs,
 		rg_starts   = rg_starts,
 		plan        = plan,
-		filter      = filter,
-		pred_cols   = pred_cols,
 		decoded_rgs = decoded_rgs,
 		outs        = par_outs,
 		budget      = budget,
@@ -273,7 +144,6 @@ decode_scan_rgs_parallel :: proc(
 		rg := &c.meta.row_groups[rgi]
 		ncols := len(c.cols)
 		rg_rows := int(rg.num_rows)
-		po.stats.rows_scanned = rg.num_rows
 
 		col_slices, cserr := make([][]tape.Node, ncols, c.allocator)
 		if cserr != nil {
@@ -286,22 +156,18 @@ decode_scan_rgs_parallel :: proc(
 		tol := false
 		steps := u64(0)
 		rg_mem_limit := effective_decomp_limit(c.budget)
-		if derr := decode_and_filter_rg(
+		if derr := decode_scan_rg(
 			c.src,
 			rg,
 			c.tree,
 			c.keep_cols,
-			c.decode_cols,
 			c.plan,
-			c.filter,
-			c.pred_cols,
 			drg,
 			&ps.slab,
 			&ps.decomp_buf,
 			&ps.def_buf,
 			&ps.rep_buf,
 			&ps.idx_buf,
-			&po.stats,
 			&ps.zdec,
 			&steps,
 			c.lax_utf8,
@@ -336,11 +202,6 @@ decode_scan_rgs_parallel :: proc(
 		tolerated^ ||= po.tolerated
 		total_slab += u64(len(po.slab))
 		total_surviving_rows += decoded_rgs[slot].kept_n
-		if stats != nil {
-			stats.rows_scanned += po.stats.rows_scanned
-			stats.compressed_bytes_read += po.stats.compressed_bytes_read
-			stats.uncompressed_bytes_decoded += po.stats.uncompressed_bytes_decoded
-		}
 	}
 	if total_slab > u64(max(int)) || total_slab > mem_limit - total_cnodes_bytes {
 		return nil, 0, tape.Exceeded{at = 0, kind = .Memory}
@@ -378,19 +239,15 @@ decode_scan_rgs_serial :: proc(
 	tree: ^Schema_Tree,
 	cols: []Schema_Element,
 	keep_cols: []bool,
-	decode_cols: []bool,
 	sel_rgs: []int,
 	rg_starts: []i64,
 	plan: Demand_Plan,
-	filter: ^Stat_Filter,
-	pred_cols: []int,
 	decoded_rgs: []Decoded_RG,
 	key_nodes: []tape.Node,
 	budget: tape.Budget,
 	mem_limit, total_cnodes_bytes: u64,
 	lax_utf8: bool,
 	tolerated: ^bool,
-	stats: ^Scan_Stats,
 	allocator: runtime.Allocator,
 ) -> (owned_src: []u8, total_surviving_rows: int, err: tape.Error) {
 	ncols := len(cols)
@@ -399,7 +256,7 @@ decode_scan_rgs_serial :: proc(
 	for rgi in sel_rgs {
 		rg := &meta.row_groups[rgi]
 		for &cc, ci in rg.columns {
-			if ci < len(decode_cols) && decode_cols[ci] && cc.has_meta && cc.meta_data.total_uncompressed_size > 0 {
+			if ci < len(keep_cols) && keep_cols[ci] && cc.has_meta && cc.meta_data.total_uncompressed_size > 0 {
 				slab_hint += u64(cc.meta_data.total_uncompressed_size)
 			}
 		}
@@ -434,30 +291,23 @@ decode_scan_rgs_serial :: proc(
 	for rgi, slot in sel_rgs {
 		rg := &meta.row_groups[rgi]
 		rg_rows := int(rg.num_rows)
-		if stats != nil {
-			stats.rows_scanned += rg.num_rows
-		}
 		col_slices, cserr := make([][]tape.Node, ncols, allocator)
 		if cserr != nil { return nil, 0, cserr }
 		drg := &decoded_rgs[slot]
 		drg^ = {rgi = rgi, start = rg_starts[rgi], num_rows = rg_rows, cols = col_slices}
 
-		decode_and_filter_rg(
+		decode_scan_rg(
 			src,
 			rg,
 			tree,
 			keep_cols,
-			decode_cols,
 			plan,
-			filter,
-			pred_cols,
 			drg,
 			&slab,
 			&decomp_buf,
 			&def_buf,
 			&rep_buf,
 			&idx_buf,
-			stats,
 			&zdec,
 			&steps,
 			lax_utf8,
@@ -476,83 +326,13 @@ decode_scan_rgs_serial :: proc(
 	return owned_src, total_surviving_rows, nil
 }
 
-@(private, require_results)
-build_scan_full_doc :: proc(
-	owned_src: []u8,
-	f: ^tape.Format,
-	cols: []Schema_Element,
-	key_nodes: []tape.Node,
-	decoded_rgs: []Decoded_RG,
-	total_surviving_rows: int,
-	plan: Demand_Plan,
-	opts: Options,
-	tolerated: bool,
-	allocator: runtime.Allocator,
-) -> (doc: tape.Document, err: tape.Error) {
-	ncols := len(cols)
-	if u64(total_surviving_rows) > max(u64) / u64(1 + ncols) - 1 {
-		return {}, tape.Exceeded{at = 0, kind = .Nodes}
-	}
-	total_nodes_u64 := 1 + u64(total_surviving_rows) * u64(1 + ncols)
-	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
-	if total_nodes_u64 > max_nodes || total_nodes_u64 > u64(max(int)) / size_of(tape.Node) {
-		return {}, tape.Exceeded{at = 0, kind = .Nodes}
-	}
-	if opts.budget.memory > 0 && u64(len(owned_src)) + total_nodes_u64 * size_of(tape.Node) > opts.budget.memory {
-		return {}, tape.Exceeded{at = 0, kind = .Memory}
-	}
-	total_nodes := int(total_nodes_u64)
-	nodes_raw, nerr := tape.alloc_exact(total_nodes * size_of(tape.Node), align_of(tape.Node), allocator)
-	if nerr != nil { return {}, nerr }
-	nodes := ([^]tape.Node)(raw_data(nodes_raw))[:total_nodes]
-	defer if err != nil { free(raw_data(nodes), allocator) }
-
-	counts, cerr := tape.alloc_flat_counts(total_surviving_rows, ncols, allocator)
-	if cerr != nil { return {}, cerr }
-	defer if err != nil && raw_data(counts) != nil { free(raw_data(counts), allocator) }
-
-	nodes[0] = {n = u32(total_nodes), kind = .Array, role = .Value, spelling = u16(min(total_surviving_rows, int(tape.MAX_CHILDREN)))}
-	row_sp := u16(min(ncols, int(tape.MAX_CHILDREN)))
-	w := 1
-	#no_bounds_check for &drg in decoded_rgs {
-		r_lo := int(max(plan.row_lo - drg.start, 0))
-		r_hi := int(min(plan.row_hi - drg.start, i64(drg.num_rows)))
-		for r := r_lo; r < r_hi; r += 1 {
-			if drg.row_mask != nil && !drg.row_mask[r] { continue }
-			nodes[w] = {n = u32(1 + ncols), kind = .Object, role = .Value, spelling = row_sp}
-			w += 1
-			for ci in 0 ..< ncols {
-				nodes[w] = drg.cols[ci][r]
-				w += 1
-			}
-		}
-	}
-	ext, eerr := tape.make_tabular_ext(owned_src, key_nodes, opts.dups, total_surviving_rows, allocator, seed = opts.seed)
-	if eerr != nil { return {}, eerr }
-	flags := tape.Doc_Flags{.Owns_Src}
-	if tolerated { flags += {.Tolerated} }
-	doc = {
-		src        = owned_src,
-		nodes      = nodes,
-		format     = f,
-		ext        = ext,
-		flags      = flags,
-		counts     = counts,
-		root_close = u64(len(owned_src)),
-		allocator  = allocator,
-	}
-	saw_date, scan_dates := decoded_rgs_date_state(decoded_rgs, false)
-	mark_parquet_dates(&doc, cols_has_dates(cols), saw_date, scan_dates)
-	return doc, nil
-}
-
 @(private)
 decoded_rgs_date_state :: proc "contextless" (decoded_rgs: []Decoded_RG, pruned: bool) -> (exact_saw, scan_needed: bool) {
 	any_saw := false
 	filtered := pruned
 	for &drg in decoded_rgs {
 		if drg.saw_date { any_saw = true }
-		if drg.row_mask != nil || drg.kept_n < drg.num_rows { filtered = true }
+		if drg.kept_n < drg.num_rows { filtered = true }
 	}
 	if !any_saw { return false, false }
 	return !filtered, filtered
@@ -612,7 +392,6 @@ build_scan_fallback_doc :: proc(
 		r_lo := int(max(plan.row_lo - drg.start, 0))
 		r_hi := int(min(plan.row_hi - drg.start, i64(drg.num_rows)))
 		for r := r_lo; r < r_hi; r += 1 {
-			if drg.row_mask != nil && !drg.row_mask[r] { continue }
 			if klen >= int(tape.MAX_CHILDREN) {
 				if _, aerr := append(&tmp_counts_dyn, tape.Child_Count{node = tape.Node_Index(w), count = u32(klen)}); aerr != nil {
 					free(raw_data(tmp_nodes), allocator)

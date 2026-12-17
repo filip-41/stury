@@ -369,6 +369,7 @@ put_f32 :: #force_inline proc "contextless" (dst: [^]u8, f: f32) -> (int, bool) 
 }
 
 // Layout options for custom decimal formatting of finite `f64` values.
+@(private)
 Float_Layout :: struct {
 	min_plain_point:    int,  // smallest plain decimal point (e.g. -3 for jq, -4 for JSON)
 	max_plain_point:    int,  // fixed upper bound; 0 uses `digits + max_plain_trailing`

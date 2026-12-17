@@ -37,11 +37,10 @@ suite_documents_round_trip_and_match_out_yaml :: proc(t: ^testing.T) {
 			continue
 		}
 		r := yaml.records_open(src, .Concatenated)
-		defer yaml.destroy(&r)
-		recs: [8]yaml.Record
-		ans: [8]yaml.Span_Answer
+		defer tape.destroy(&r)
+		recs: [8]tape.Record
 		for {
-			n := yaml.records_find(&r, nil, recs[:], ans[:])
+			n := yaml.records_next(&r, recs[:])
 			for rec in recs[:n] {
 				if rec.err != nil {
 					continue
@@ -60,7 +59,7 @@ suite_documents_round_trip_and_match_out_yaml :: proc(t: ^testing.T) {
 					failures += 1
 					continue
 				}
-				if !testkit.values_agree(t, &doc, yaml.ROOT, &again, yaml.ROOT, {number_values = true}, c.name) {
+				if !testkit.values_agree(t, &doc, tape.ROOT, &again, tape.ROOT, {number_values = true}, c.name) {
 					failures += 1
 					continue
 				}
@@ -91,7 +90,7 @@ suite_documents_round_trip_and_match_out_yaml :: proc(t: ^testing.T) {
 				text, _, wrerr := yaml.write(&doc, .Yaml_1_2, PRETTY, context.temp_allocator)
 				got, gerr := yaml.build(text, .Yaml_1_2, {}, context.temp_allocator)
 				checked_out += 1
-				if wrerr != nil || gerr != nil || !testkit.values_agree(t, &want, yaml.ROOT, &got, yaml.ROOT, {number_values = true}, c.name) {
+				if wrerr != nil || gerr != nil || !testkit.values_agree(t, &want, tape.ROOT, &got, tape.ROOT, {number_values = true}, c.name) {
 					failures += 1
 				}
 			}
@@ -113,16 +112,16 @@ quoting_folding_layout_and_binary_round_trip :: proc(t: ^testing.T) {
 	for w in words {
 		src := fmt.tprintf("[%s]", json_escape(w))
 		jdoc, jerr := json.build(transmute([]u8)src, .Json)
-		defer json.destroy(&jdoc)
+		defer tape.destroy(&jdoc)
 		testing.expect_value(t, jerr, nil)
 		for style in ([?]yaml.Write_Options{PRETTY, FLOW}) {
 			out, _, werr := yaml.write(&jdoc, .Yaml_1_2, style)
 			defer delete(out)
 			testing.expect_value(t, werr, nil)
 			again, aerr := yaml.build(out)
-			defer yaml.destroy(&again)
+			defer tape.destroy(&again)
 			expect_nil(t, aerr)
-			item, _ := yaml.element({&again, nil}, yaml.ROOT, 0)
+			item, _ := tape.element({&again, nil}, tape.ROOT, 0)
 			got := testkit.scalar_text(&again, item)
 			testing.expectf(t, again.nodes[item].kind == .String && got == w, "%q -> %q (%v)", w, got, again.nodes[item].kind)
 		}
@@ -130,7 +129,7 @@ quoting_folding_layout_and_binary_round_trip :: proc(t: ^testing.T) {
 
 	// Layout options (`indent`, `tab` forces block with space indent, compact flow, `ascii`).
 	jdoc, _ := json.build(transmute([]u8)string(`{"a":1,"b":[1,{"c":2,"d":[]},[3,4]],"e":{},"f":"x y"}`))
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 	b2, _, _ := yaml.write(&jdoc, .Yaml_1_2, PRETTY)
 	defer delete(b2)
 	testing.expect_value(t, string(b2), "a: 1\nb:\n  - 1\n  - c: 2\n    d: []\n  - - 3\n    - 4\ne: {}\nf: x y\n")
@@ -146,7 +145,7 @@ quoting_folding_layout_and_binary_round_trip :: proc(t: ^testing.T) {
 	// Folded blocks preserved & `!!binary` never duplicates tag!
 	src_bin := transmute([]u8)string("v: >\n  a\n  b\nbin: !!binary YWJjAP8=\n")
 	ydoc, yerr := yaml.build(src_bin)
-	defer yaml.destroy(&ydoc)
+	defer tape.destroy(&ydoc)
 	expect_nil(t, yerr)
 	yout, dropped, ywerr := yaml.write(&ydoc, .Yaml_1_2, PRETTY)
 	defer delete(yout)
@@ -159,7 +158,7 @@ quoting_folding_layout_and_binary_round_trip :: proc(t: ^testing.T) {
 	long_b64 := strings.repeat("QUJD", 280, context.temp_allocator)
 	bin_key_src := fmt.tprintf("!!binary YWJj: [1, 2, 3]\n? !!binary %s\n: long_v\n'205705993': Arrière-scène central\ntime: 10:30:00\nhash: a#b\nnel: \"a\\u0085b\"\n", long_b64)
 	bk_doc, bk_err := yaml.build(transmute([]u8)bin_key_src)
-	defer yaml.destroy(&bk_doc)
+	defer tape.destroy(&bk_doc)
 	if expect_nil(t, bk_err) {
 		for st in ([?]yaml.Write_Options{PRETTY, FLOW, {indent = 2, ascii = true}}) {
 			wtxt, _, bwerr := yaml.write(&bk_doc, .Yaml_1_2, st)
@@ -170,9 +169,9 @@ quoting_folding_layout_and_binary_round_trip :: proc(t: ^testing.T) {
 					testing.expect(t, strings.contains(string(wtxt), "Arrière-scène central"))
 				}
 				again, aerr := yaml.build(wtxt)
-				defer yaml.destroy(&again)
+				defer tape.destroy(&again)
 				if expect_nil(t, aerr) {
-					testing.expect(t, testkit.values_agree(t, &bk_doc, yaml.ROOT, &again, yaml.ROOT, {number_values = true}, "binary key + utf8 plain"))
+					testing.expect(t, testkit.values_agree(t, &bk_doc, tape.ROOT, &again, tape.ROOT, {number_values = true}, "binary key + utf8 plain"))
 				}
 			}
 		}
@@ -181,21 +180,21 @@ quoting_folding_layout_and_binary_round_trip :: proc(t: ^testing.T) {
 	// `!!str`-tagged Core Schema-shaped keys must quote on write since keys drop tags (`put_key`), staying `.String` on round-trip!
 	tagged_keys_src := transmute([]u8)string("!!str 123: 1\n!!str true: 2\n!!str null: 3\n!!str ~: 4\n!!str .inf: 5\n")
 	tk_doc, tk_err := yaml.build(tagged_keys_src)
-	defer yaml.destroy(&tk_doc)
+	defer tape.destroy(&tk_doc)
 	if expect_nil(t, tk_err) {
 		for st in ([?]yaml.Write_Options{PRETTY, FLOW, {indent = 2, ascii = true}}) {
 			wtxt, tk_dropped, werr := yaml.write(&tk_doc, .Yaml_1_2, st)
 			defer delete(wtxt)
 			testing.expect(t, werr == nil && .Tag in tk_dropped)
 			again, aerr := yaml.build(wtxt)
-			defer yaml.destroy(&again)
+			defer tape.destroy(&again)
 			if expect_nil(t, aerr) {
 				for k in ([?]string{"123", "true", "null", "~", ".inf"}) {
-					v_idx, pres := yaml.member({&again, nil}, yaml.ROOT, k)
-					got_kind := again.nodes[v_idx - 1].kind if pres == .Found else yaml.Kind.Null
+					v_idx, pres := tape.member({&again, nil}, tape.ROOT, k)
+					got_kind := again.nodes[v_idx - 1].kind if pres == .Found else tape.Kind.Null
 					testing.expectf(t, pres == .Found && got_kind == .String, "key %q got pres=%v kind=%v in %q", k, pres, got_kind, string(wtxt))
 				}
-				testing.expect(t, testkit.values_agree(t, &tk_doc, yaml.ROOT, &again, yaml.ROOT, {number_values = true}, "!!str key round-trip"))
+				testing.expect(t, testkit.values_agree(t, &tk_doc, tape.ROOT, &again, tape.ROOT, {number_values = true}, "!!str key round-trip"))
 			}
 		}
 	}
@@ -208,7 +207,7 @@ foreign_comments_toml_dates_facts_dropped_and_sink :: proc(t: ^testing.T) {
 
 	// JSONC comments + directives + inline comments + empty collection foot comments.
 	cdoc, _ := json.build(transmute([]u8)string("// head\n{\n// lead a\n\"a\": 1, // tail a\n\"e\": {\n  // in e\n}\n}\n"), .Jsonc)
-	defer json.destroy(&cdoc)
+	defer tape.destroy(&cdoc)
 	cout, cdropped, cwerr := yaml.write(&cdoc, .Yaml_1_2, PRETTY)
 	defer delete(cout)
 	testing.expect(t, cwerr == nil && cdropped == {})
@@ -216,7 +215,7 @@ foreign_comments_toml_dates_facts_dropped_and_sink :: proc(t: ^testing.T) {
 
 	// TOML datetime -> YAML `!!timestamp`.
 	tdoc, _ := toml.build(transmute([]u8)string("when = 1979-05-27T07:32:00Z\n# note\nn = 0xff\n"))
-	defer toml.destroy(&tdoc)
+	defer tape.destroy(&tdoc)
 	tout, tdropped, twerr := yaml.write(&tdoc, .Yaml_1_2, PRETTY)
 	defer delete(tout)
 	testing.expect(t, twerr == nil && tdropped == {})
@@ -226,7 +225,7 @@ foreign_comments_toml_dates_facts_dropped_and_sink :: proc(t: ^testing.T) {
 	// Invalid UTF-8 comment is dropped and reported in `dropped`.
 	bad := transmute([]u8)strings.clone("// bad X comment\n{\"a\": 1}", context.temp_allocator)
 	bdoc, _ := json.build(bad, .Jsonc)
-	defer json.destroy(&bdoc)
+	defer tape.destroy(&bdoc)
 	bad[7] = 0xff
 	bout, bdropped, bwerr := yaml.write(&bdoc, .Yaml_1_2, PRETTY)
 	defer delete(bout)
@@ -237,7 +236,7 @@ foreign_comments_toml_dates_facts_dropped_and_sink :: proc(t: ^testing.T) {
 	w := testkit.chunked_sink(&sink, 7)
 	defer testkit.chunked_destroy(&sink)
 	j_sample := jdoc_sample()
-	defer json.destroy(&j_sample)
+	defer tape.destroy(&j_sample)
 	sdropped, serr := yaml.write_to(w, &j_sample, .Yaml_1_2, PRETTY)
 	testing.expect(t, serr == nil && sdropped == {} && string(sink.taken[:]) == "x: 1\n")
 
@@ -254,16 +253,16 @@ foreign_comments_toml_dates_facts_dropped_and_sink :: proc(t: ^testing.T) {
 		if gerr != nil {
 			continue
 		}
-		defer json.destroy(&gdoc)
+		defer tape.destroy(&gdoc)
 		for st in styles {
 			txt, _, werr := yaml.write(&gdoc, .Yaml_1_2, st)
 			defer delete(txt)
 			testing.expect_value(t, werr, nil)
 			back, berr := yaml.build(txt)
-			defer yaml.destroy(&back)
+			defer tape.destroy(&back)
 			testing.expect_value(t, berr, nil)
 			if !st.sort_keys {
-				testing.expect(t, testkit.values_agree(t, &gdoc, yaml.ROOT, &back, yaml.ROOT, {number_values = true}, string(src)))
+				testing.expect(t, testkit.values_agree(t, &gdoc, tape.ROOT, &back, tape.ROOT, {number_values = true}, string(src)))
 			}
 		}
 		free_all(context.temp_allocator)
@@ -277,27 +276,9 @@ jdoc_sample :: proc() -> tape.Document {
 }
 
 @(test)
-token_writer_and_marshal_round_trips :: proc(t: ^testing.T) {
+marshal_round_trips :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-
-	// Token writer.
-	w: yaml.Writer
-	testing.expect_value(t, yaml.writer_start(&w, .Yaml_1_2, PRETTY), nil)
-	testing.expect_value(t, yaml.token(&w, .Object), nil)
-	testing.expect_value(t, yaml.token(&w, .Key, "on"), nil)
-	testing.expect_value(t, yaml.token(&w, .String, "yes"), nil)
-	testing.expect_value(t, yaml.token(&w, .Key, "list"), nil)
-	testing.expect_value(t, yaml.token(&w, .Array), nil)
-	testing.expect_value(t, yaml.token(&w, .Number, "1"), nil)
-	testing.expect_value(t, yaml.token(&w, .Number, "1.5"), nil)
-	testing.expect_value(t, yaml.token(&w, .Null), nil)
-	testing.expect_value(t, yaml.token(&w, .Close), nil)
-	testing.expect_value(t, yaml.token(&w, .Close), nil)
-	tout, terr := yaml.writer_end(&w)
-	defer delete(tout)
-	testing.expect_value(t, terr, nil)
-	testing.expect_value(t, string(tout), "'on': 'yes'\nlist:\n  - 1\n  - 1.5\n  - null\n")
 
 	// Marshal + unmarshal structs, `Maybe`, slices, maps, `[]u8` (`!!binary` & array), and struct tag `yaml:`.
 	Inner :: struct {
@@ -348,7 +329,7 @@ token_writer_and_marshal_round_trips :: proc(t: ^testing.T) {
 	bad_dup := transmute([]u8)string("app_name: a\napp_name: b\nport: 1\n")
 	bad_cfg: Config
 	derr := yaml.unmarshal(bad_dup, &bad_cfg, .Yaml_1_2, {}, {dups = .Refuse}, context.temp_allocator)
-	f, is_f := derr.(yaml.Fault)
+	f, is_f := derr.(tape.Fault)
 	testing.expect(t, is_f && f.kind == .Duplicate_Key)
 
 	// Failing allocator sweep & zero `context.temp_allocator` usage on `marshal`.
@@ -401,7 +382,7 @@ write_ascii_escaping_and_toml_timestamps :: proc(t: ^testing.T) {
 	{
 		jdoc, jerr := json.build(transmute([]u8)string("[\"\\u00e9\\u0001\"]"))
 		testing.expect_value(t, jerr, nil)
-		defer json.destroy(&jdoc)
+		defer tape.destroy(&jdoc)
 		out, _, werr := yaml.write(&jdoc, .Yaml_1_2, {indent = 2, ascii = true}, context.temp_allocator)
 		testing.expectf(t, werr == nil, "yaml write ascii: %v", werr)
 		testing.expect_value(t, string(out), "- \"\\xe9\\x01\"\n")
@@ -412,7 +393,7 @@ write_ascii_escaping_and_toml_timestamps :: proc(t: ^testing.T) {
 		tsrc := transmute([]u8)string("a = 1979-05-27T07:32:00Z\nb = 1979-05-27\nc = 1979-05-27T07:32:00z\n")
 		tdoc, terr := toml.build(tsrc)
 		testing.expect_value(t, terr, nil)
-		defer toml.destroy(&tdoc)
+		defer tape.destroy(&tdoc)
 		out, dropped, werr := yaml.write(&tdoc, .Yaml_1_2, PRETTY, context.temp_allocator)
 		testing.expectf(t, werr == nil && dropped == {}, "toml->yaml write: err=%v dropped=%v", werr, dropped)
 		testing.expect_value(t, string(out), "a: !!timestamp 1979-05-27T07:32:00Z\nb: !!timestamp 1979-05-27\nc: !!timestamp 1979-05-27T07:32:00z\n")
@@ -429,7 +410,7 @@ cross_format_facts_and_cbor_msgpack_timestamps_to_yaml :: proc(t: ^testing.T) {
 		src := "%YAML 1.2\n---\na: &ref !custom hello\nb: *ref\n...\n"
 		ydoc, yerr := yaml.build(transmute([]u8)src)
 		testing.expect_value(t, yerr, nil)
-		defer yaml.destroy(&ydoc)
+		defer tape.destroy(&ydoc)
 
 		// Spoof a binary format on a shallow copy to prove YAML writer gates on present facts, not format identity.
 		foreign_doc := ydoc
@@ -449,7 +430,7 @@ cross_format_facts_and_cbor_msgpack_timestamps_to_yaml :: proc(t: ^testing.T) {
 	{
 		xdoc, xerr := xml.build(transmute([]u8)string(`<?xml version="1.0"?><r>1</r>`))
 		testing.expect_value(t, xerr, nil)
-		defer xml.destroy(&xdoc)
+		defer tape.destroy(&xdoc)
 		out, dropped, werr := yaml.write(&xdoc, .Yaml_1_2, PRETTY)
 		defer delete(out)
 		testing.expectf(t, werr == nil && .Directive in dropped, "xml->yaml directive: err=%v dropped=%v out=%q", werr, dropped, string(out))
@@ -458,31 +439,17 @@ cross_format_facts_and_cbor_msgpack_timestamps_to_yaml :: proc(t: ^testing.T) {
 
 	// 3. CBOR Tag 0 (RFC 3339), Tag 1 (int/neg/float epoch), and Tag 1004 (full-date) -> YAML `!!timestamp` with 0 dropped facts.
 	{
-		cw: cbor.Writer
-		testing.expect_value(t, cbor.writer_start(&cw), nil)
-		testing.expect_value(t, cbor.token(&cw, .Object), nil)
-		testing.expect_value(t, cbor.token(&cw, .Key, "t0"), nil)
-		testing.expect_value(t, cbor.tag(&cw, 0), nil)
-		testing.expect_value(t, cbor.token(&cw, .String, "2024-01-02T03:04:05Z"), nil)
-		testing.expect_value(t, cbor.token(&cw, .Key, "t1i"), nil)
-		testing.expect_value(t, cbor.tag(&cw, 1), nil)
-		testing.expect_value(t, cbor.token(&cw, .Number, "1700000000"), nil)
-		testing.expect_value(t, cbor.token(&cw, .Key, "t1n"), nil)
-		testing.expect_value(t, cbor.tag(&cw, 1), nil)
-		testing.expect_value(t, cbor.token(&cw, .Number, "-86400"), nil)
-		testing.expect_value(t, cbor.token(&cw, .Key, "t1f"), nil)
-		testing.expect_value(t, cbor.tag(&cw, 1), nil)
-		testing.expect_value(t, cbor.token(&cw, .Number, "1700000000.5"), nil)
-		testing.expect_value(t, cbor.token(&cw, .Key, "d1004"), nil)
-		testing.expect_value(t, cbor.tag(&cw, 1004), nil)
-		testing.expect_value(t, cbor.token(&cw, .String, "2024-01-02"), nil)
-		testing.expect_value(t, cbor.token(&cw, .Close), nil)
-		cbytes, cerr := cbor.writer_end(&cw)
-		defer delete(cbytes)
-		testing.expect_value(t, cerr, nil)
+		cbytes := []u8{
+			0xa5,
+			0x62, 't', '0', 0xc0, 0x74, '2', '0', '2', '4', '-', '0', '1', '-', '0', '2', 'T', '0', '3', ':', '0', '4', ':', '0', '5', 'Z',
+			0x63, 't', '1', 'i', 0xc1, 0x1a, 0x65, 0x53, 0xf1, 0x00,
+			0x63, 't', '1', 'n', 0xc1, 0x3a, 0x00, 0x01, 0x51, 0x7f,
+			0x63, 't', '1', 'f', 0xc1, 0xfb, 0x41, 0xd9, 0x54, 0xfc, 0x40, 0x20, 0x00, 0x00,
+			0x65, 'd', '1', '0', '0', '4', 0xd9, 0x03, 0xec, 0x6a, '2', '0', '2', '4', '-', '0', '1', '-', '0', '2',
+		}
 
 		cdoc, cberr := cbor.build(cbytes)
-		defer cbor.destroy(&cdoc)
+		defer tape.destroy(&cdoc)
 		testing.expect_value(t, cberr, nil)
 
 		want_block := "t0: !!timestamp 2024-01-02T03:04:05Z\nt1i: !!timestamp 2023-11-14T22:13:20Z\nt1n: !!timestamp 1969-12-31T00:00:00Z\nt1f: !!timestamp 2023-11-14T22:13:20.5Z\nd1004: !!timestamp 2024-01-02\n"
@@ -507,7 +474,7 @@ cross_format_facts_and_cbor_msgpack_timestamps_to_yaml :: proc(t: ^testing.T) {
 			0x63, 'b', 'a', 'd', 0xc1, 0xf9, 0x7e, 0x00,
 		}
 		cdoc, cberr := cbor.build(cbytes)
-		defer cbor.destroy(&cdoc)
+		defer tape.destroy(&cdoc)
 		testing.expect_value(t, cberr, nil)
 
 		out, drop, werr := yaml.write(&cdoc, .Yaml_1_2, PRETTY)
@@ -519,18 +486,10 @@ cross_format_facts_and_cbor_msgpack_timestamps_to_yaml :: proc(t: ^testing.T) {
 	// 5. MsgPack `ext -1` timestamp -> YAML `!!timestamp` with zero dropped facts (no false `.Tag_Number` drop),
 	// while an accompanying custom `ext 5` still reports `.Tag_Number`.
 	{
-		mw: msgpack.Writer
-		testing.expect_value(t, msgpack.writer_start(&mw, .Compact), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Object), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Key, "ts"), nil)
-		testing.expect_value(t, msgpack.timestamp(&mw, 1_700_000_000, 500_000_000), nil)
-		testing.expect_value(t, msgpack.token(&mw, .Close), nil)
-		mbytes, merr := msgpack.writer_end(&mw)
-		defer delete(mbytes)
-		testing.expect_value(t, merr, nil)
+		mbytes := []u8{0x81, 0xa2, 't', 's', 0xd7, 0xff, 0x77, 0x35, 0x94, 0x00, 0x65, 0x53, 0xf1, 0x00}
 
 		mdoc, mberr := msgpack.build(mbytes, .Compact)
-		defer msgpack.destroy(&mdoc)
+		defer tape.destroy(&mdoc)
 		testing.expect_value(t, mberr, nil)
 		out, drop, werr := yaml.write(&mdoc, .Yaml_1_2, PRETTY)
 		defer delete(out)
@@ -601,7 +560,7 @@ block_tagged_number_write_no_spurious_newline :: proc(t: ^testing.T) {
 
 	src := transmute([]u8)string("a: !!int |-\n  42\nc: !!int \"\\x34\\x32\"\nb: 1\n")
 	doc, err := yaml.build(src)
-	defer yaml.destroy(&doc)
+	defer tape.destroy(&doc)
 	expect_nil(t, err)
 
 	out, _, werr := yaml.write(&doc, .Yaml_1_2, {indent = 2}, context.temp_allocator)
@@ -610,9 +569,9 @@ block_tagged_number_write_no_spurious_newline :: proc(t: ^testing.T) {
 	testing.expectf(t, !strings.contains(got, "\n\nc:") && !strings.contains(got, "\n\nb:"), "spurious blank line in output: %q", got)
 
 	again, aerr := yaml.build(out, .Yaml_1_2, {}, context.temp_allocator)
-	defer yaml.destroy(&again)
+	defer tape.destroy(&again)
 	expect_nil(t, aerr)
-	testing.expect(t, testkit.values_agree(t, &doc, yaml.ROOT, &again, yaml.ROOT, {number_values = true}, "block tagged int"))
+	testing.expect(t, testkit.values_agree(t, &doc, tape.ROOT, &again, tape.ROOT, {number_values = true}, "block tagged int"))
 }
 
 // `yaml.write` OOM safety in `put_run` and `put_single_quoted_fast` under `nil_allocator` and failing-allocator sweep.
@@ -631,7 +590,7 @@ write_oom_safety_and_sweep :: proc(t: ^testing.T) {
 		"      - 'item two'\n",
 	)
 	doc, err := yaml.build(src)
-	defer yaml.destroy(&doc)
+	defer tape.destroy(&doc)
 	expect_nil(t, err)
 
 	{
@@ -640,7 +599,7 @@ write_oom_safety_and_sweep :: proc(t: ^testing.T) {
 		testing.expectf(t, is_oom, "nil_allocator write: %v", werr)
 	}
 
-	Sweep_Doc :: struct { doc: ^yaml.Document }
+	Sweep_Doc :: struct { doc: ^tape.Document }
 	run_write := proc(data: rawptr, a: runtime.Allocator) {
 		sd := (^Sweep_Doc)(data)
 		out, _, werr := yaml.write(sd.doc, .Yaml_1_2, {indent = 4}, a)
@@ -661,7 +620,7 @@ foreign_non_printable_facts_skipped :: proc(t: ^testing.T) {
 
 	// Build a JSON document (foreign to YAML) and attach synthetic facts with invalid C1/BOM runes.
 	jdoc, jerr := json.build(transmute([]u8)string(`{"a": 1}`))
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 	expect_nil(t, jerr)
 
 	// Append bad comment (`\u0080`), bad anchor (`\u0080`), and bad directive (`%FOO \ufeff`) into a cloned src.
@@ -693,31 +652,6 @@ foreign_non_printable_facts_skipped :: proc(t: ^testing.T) {
 	testing.expectf(t, yaml.validate(out) == nil, "output with skipped bad facts failed validation: %v\n%s", yaml.validate(out), string(out))
 }
 
-// Token writer `yaml.put` round-trip.
-@(test)
-token_writer_put_roundtrip :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-
-	src := transmute([]u8)string("name: stury\nlist:\n  - 1\n  - true\n  - null\n  - nested: ok\n")
-	doc, err := yaml.build(src)
-	defer yaml.destroy(&doc)
-	expect_nil(t, err)
-
-	w: yaml.Writer
-	testing.expect_value(t, yaml.writer_start(&w, .Yaml_1_2, {indent = 2}), nil)
-	defer yaml.writer_drop(&w)
-	testing.expect_value(t, yaml.put(&w, &doc), nil)
-	out, eerr := yaml.writer_end(&w)
-	defer delete(out)
-	testing.expect_value(t, eerr, nil)
-
-	again, aerr := yaml.build(out)
-	defer yaml.destroy(&again)
-	expect_nil(t, aerr)
-	testing.expect(t, testkit.values_agree(t, &doc, yaml.ROOT, &again, yaml.ROOT, {}, "yaml.put roundtrip"))
-}
-
 // Non-string YAML keys (`null`, `true`, `false`, numbers) stay unquoted under `sort_keys`, key-tag drops, and CBOR->YAML.
 @(test)
 sort_keys_preserves_non_string_keys :: proc(t: ^testing.T) {
@@ -730,14 +664,14 @@ sort_keys_preserves_non_string_keys :: proc(t: ^testing.T) {
 		"!!int \"42\": a\n!!bool true: b\n!!null \"\": c\n",
 	}) {
 		doc, derr := yaml.build(transmute([]u8)src)
-		defer yaml.destroy(&doc)
+		defer tape.destroy(&doc)
 		expect_nil(t, derr)
 		for opts in ([?]yaml.Write_Options{{indent = 2, sort_keys = true}, {sort_keys = true}}) {
 			out, _, werr := yaml.write(&doc, .Yaml_1_2, opts)
 			defer delete(out)
 			testing.expect_value(t, werr, nil)
 			again, aerr := yaml.build(out)
-			defer yaml.destroy(&again)
+			defer tape.destroy(&again)
 			testing.expectf(t, aerr == nil, "reparse %q -> %q failed: %v", src, string(out), aerr)
 			if aerr == nil {
 				// Re-writing sorted from the reparsed doc must agree identically with the sorted doc (preserving key kinds).
@@ -745,15 +679,15 @@ sort_keys_preserves_non_string_keys :: proc(t: ^testing.T) {
 				defer delete(out2)
 				testing.expect_value(t, werr2, nil)
 				testing.expectf(t, string(out) == string(out2), "non-idempotent sort_keys write: %q vs %q", string(out), string(out2))
-				n1, _, _ := yaml.length({&doc, nil}, yaml.ROOT, context.allocator)
-				n2, _, _ := yaml.length({&again, nil}, yaml.ROOT, context.allocator)
+				n1, _, _ := tape.length({&doc, nil}, tape.ROOT, context.allocator)
+				n2, _, _ := tape.length({&again, nil}, tape.ROOT, context.allocator)
 				testing.expectf(t, n1 == n2, "key count changed on %q -> %q: %d vs %d", src, string(out), n1, n2)
 				// Every non-string key in `doc` must remain non-string (never quoted into `.String`) in `again`.
-				for k := yaml.Node_Index(1); k < yaml.Node_Index(len(again.nodes)); {
+				for k := tape.Node_Index(1); k < tape.Node_Index(len(again.nodes)); {
 					kn := again.nodes[k]
 					vn := again.nodes[k + 1]
 					vbuf: [32]u8
-					vtxt, _ := yaml.node_text(&again, k + 1, vbuf[:])
+					vtxt, _ := tape.node_text(&again, k + 1, vbuf[:])
 					switch vtxt {
 					case "int_one", "a": testing.expectf(t, kn.kind == .Number, "expected .Number key for %q in %q, got %v", vtxt, string(out), kn.kind)
 					case "bool_t", "b":  testing.expectf(t, kn.kind == .True, "expected .True key for %q in %q, got %v", vtxt, string(out), kn.kind)
@@ -765,7 +699,7 @@ sort_keys_preserves_non_string_keys :: proc(t: ^testing.T) {
 					if src == ":\n" {
 						testing.expectf(t, kn.kind == .Null, "expected .Null key for ':' in %q, got %v", string(out), kn.kind)
 					}
-					k = (k + 1) + (yaml.Node_Index(vn.n) if vn.kind > .Plain else 1)
+					k = (k + 1) + (tape.Node_Index(vn.n) if vn.kind > .Plain else 1)
 				}
 			}
 		}
@@ -774,7 +708,7 @@ sort_keys_preserves_non_string_keys :: proc(t: ^testing.T) {
 	// CBOR and MsgPack integer keys {1: "a", -2: "b"} -> YAML keep non-string key kinds.
 	cbytes := []u8{0xa2, 0x01, 0x61, 'a', 0x21, 0x61, 'b'}
 	cdoc, cerr := cbor.build(cbytes)
-	defer cbor.destroy(&cdoc)
+	defer tape.destroy(&cdoc)
 	testing.expect_value(t, cerr, nil)
 	yout, _, ywerr := yaml.write(&cdoc, .Yaml_1_2, {indent = 2, sort_keys = true})
 	defer delete(yout)
@@ -783,7 +717,7 @@ sort_keys_preserves_non_string_keys :: proc(t: ^testing.T) {
 
 	mbytes := []u8{0x82, 0x01, 0xa1, 'a', 0xfe, 0xa1, 'b'}
 	mdoc, merr := msgpack.build(mbytes)
-	defer msgpack.destroy(&mdoc)
+	defer tape.destroy(&mdoc)
 	testing.expect_value(t, merr, nil)
 	myout, _, mywerr := yaml.write(&mdoc, .Yaml_1_2, {indent = 2, sort_keys = true})
 	defer delete(myout)

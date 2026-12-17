@@ -22,7 +22,7 @@ xml_root_option_validation :: proc(t: ^testing.T) {
 
 	// Write-side rejects read-only `Xml_Options` fields and invalid XML names.
 	doc, derr := json.build(transmute([]u8)string(`{"a":1}`))
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect(t, derr == nil)
 
 	_, _, e_infer := xml.write(&doc, .Xml, {format = tape.Xml_Options{infer = true}})
@@ -38,12 +38,6 @@ xml_root_option_validation :: proc(t: ^testing.T) {
 		_, _, err := xml.write(&doc, .Xml, {format = tape.Xml_Options{root = bad}})
 		testing.expectf(t, err == xml.Write_Error(tape.Bad_Option{"root"}), "root %q: got %v", bad, err)
 	}
-
-	// Token writer rejects invalid root and read-only fields too.
-	w: xml.Writer
-	testing.expect_value(t, xml.writer_start(&w, .Xml, {format = tape.Xml_Options{root = "1bad"}}), xml.Write_Error(tape.Bad_Option{"root"}))
-	testing.expect_value(t, xml.writer_start(&w, .Xml, {format = tape.Xml_Options{infer = true}}), xml.Write_Error(tape.Bad_Option{"format"}))
-	testing.expect_value(t, xml.writer_start(&w, .Xml, {format = tape.Xml_Options{transcoded = true}}), xml.Write_Error(tape.Bad_Option{"format"}))
 }
 
 @(test)
@@ -75,7 +69,7 @@ xml_root_wraps_json_values :: proc(t: ^testing.T) {
 
 	for c in cases {
 		doc, derr := json.build(transmute([]u8)c.json_in)
-		defer json.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, derr == nil, "parse %s: %v", c.json_in, derr)
 
 		out, _, werr := xml.write(&doc, .Xml, {format = tape.Xml_Options{root = c.root}})
@@ -86,7 +80,7 @@ xml_root_wraps_json_values :: proc(t: ^testing.T) {
 
 	// Nested array inside wrapped root array is still refused.
 	nested, nerr := json.build(transmute([]u8)string(`[[1,2]]`))
-	defer json.destroy(&nested)
+	defer tape.destroy(&nested)
 	testing.expect(t, nerr == nil)
 	_, _, rerr := xml.write(&nested, .Xml, {format = tape.Xml_Options{root = "items"}})
 	r, is_refused := rerr.(xml.Refused)
@@ -98,7 +92,7 @@ xml_root_pretty_and_ascii :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	doc, derr := json.build(transmute([]u8)string(`[{"a":"é"},{"b":2}]`))
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect(t, derr == nil)
 
 	out, _, werr := xml.write(&doc, .Xml, {indent = 2, ascii = true, format = tape.Xml_Options{root = "list"}})
@@ -114,7 +108,7 @@ xml_root_preserves_prolog_epilog_and_subtrees :: proc(t: ^testing.T) {
 	// Existing XML with prolog (directive, doctype) and epilog wrapped in synthetic root.
 	src := "<?xml version=\"1.0\"?><!--pre--><a k=\"1\">hi</a>\n<!--post-->"
 	xdoc, xerr := xml.build(transmute([]u8)src)
-	defer xml.destroy(&xdoc)
+	defer tape.destroy(&xdoc)
 	testing.expect(t, xerr == nil)
 
 	out, dropped, werr := xml.write(&xdoc, .Xml, {format = tape.Xml_Options{root = "wrap"}})
@@ -125,7 +119,7 @@ xml_root_preserves_prolog_epilog_and_subtrees :: proc(t: ^testing.T) {
 
 	// Writing a non-root subtree node with `--root`.
 	jdoc, jerr := json.build(transmute([]u8)string(`{"users":[{"name":"Ada"},{"name":"Grace"}]}`))
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 	testing.expect(t, jerr == nil)
 	users_node, pres := tape.member(tape.Reader{doc = &jdoc}, tape.ROOT, "users")
 	testing.expect(t, pres == .Found)
@@ -133,21 +127,6 @@ xml_root_preserves_prolog_epilog_and_subtrees :: proc(t: ^testing.T) {
 	sub_out, _, serr := xml.write(&jdoc, .Xml, {node = users_node, format = tape.Xml_Options{root = "users"}})
 	defer delete(sub_out)
 	testing.expectf(t, serr == nil && string(sub_out) == `<users><item><name>Ada</name></item><item><name>Grace</name></item></users>`, "err=%v got=%q", serr, string(sub_out))
-
-	// Token writer with `Xml_Options{root = "rows"}` writing an array.
-	w: xml.Writer
-	testing.expect(t, xml.writer_start(&w, .Xml, {format = tape.Xml_Options{root = "rows"}}) == nil)
-	for s in ([]struct{kind: xml.Token_Kind, text: string}{
-		{.Array, ""},
-		{.Object, ""}, {.Key, "id"}, {.Number, "1"}, {.Close, ""},
-		{.Object, ""}, {.Key, "id"}, {.Number, "2"}, {.Close, ""},
-		{.Close, ""},
-	}) {
-		testing.expect(t, xml.token(&w, s.kind, s.text) == nil)
-	}
-	tout, terr := xml.writer_end(&w)
-	defer delete(tout)
-	testing.expectf(t, terr == nil && string(tout) == `<rows><item><id>1</id></item><item><id>2</id></item></rows>`, "err=%v got=%q", terr, string(tout))
 }
 
 @(test)
@@ -156,7 +135,7 @@ xml_root_tabular_and_subtree_foot_comments :: proc(t: ^testing.T) {
 
 	// Tabular CSV document with `--root` must emit real column names inside `<item>`, not `<item>` for each cell.
 	cdoc, cerr := dsv.build(transmute([]u8)string("a,b\n1,2\n3,4\n"), .Csv)
-	defer dsv.destroy(&cdoc)
+	defer tape.destroy(&cdoc)
 	testing.expect(t, cerr == nil)
 
 	cout, _, cwerr := xml.write(&cdoc, .Xml, {format = tape.Xml_Options{root = "rows"}})
@@ -166,7 +145,7 @@ xml_root_tabular_and_subtree_foot_comments :: proc(t: ^testing.T) {
 
 	// Tabular column names must still be validated as XML names.
 	bad_csv, bcerr := dsv.build(transmute([]u8)string("bad col,b\n1,2\n"), .Csv)
-	defer dsv.destroy(&bad_csv)
+	defer tape.destroy(&bad_csv)
 	testing.expect(t, bcerr == nil)
 	_, _, brerr := xml.write(&bad_csv, .Xml, {format = tape.Xml_Options{root = "rows"}})
 	_, is_refused := brerr.(xml.Refused)
@@ -175,7 +154,7 @@ xml_root_tabular_and_subtree_foot_comments :: proc(t: ^testing.T) {
 	// Non-root subtree write with `root` keeps element-interior `.Comment_Foot` inside `</root>`
 	// and does not self-close `.Null` elements that hold a foot comment.
 	xdoc, xerr := xml.build(transmute([]u8)string(`<doc><p>hi<!--inner--></p><q><!--only--></q></doc>`))
-	defer xml.destroy(&xdoc)
+	defer tape.destroy(&xdoc)
 	testing.expect(t, xerr == nil)
 
 	root_doc, rres := tape.member(tape.Reader{doc = &xdoc}, tape.ROOT, "doc")

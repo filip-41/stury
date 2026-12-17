@@ -8,13 +8,12 @@ import "stury:lib/codec/config"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
-// INI document writer (`write`, `write_to`) and streaming token writer (`Writer`).
+// INI document writer (`write`, `write_to`).
 // Emits top-level scalars first, then `[section]` blocks separated by a blank line, preserving
 // comments (`.Comment`, `.Comment_Inline`, `.Comment_Foot`), optional key sorting, and minimal quoting.
 
 Write_Options :: ops_write.Options
 Write_Error :: ops_write.Error
-Token_Kind :: ops_write.Token_Kind
 Refused :: ops_write.Refused
 
 @(private)
@@ -30,31 +29,6 @@ write :: proc(doc: ^tape.Document, spec := Spec.Ini, opts := Write_Options{}, al
 @(require_results)
 write_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spec.Ini, opts := Write_Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: Write_Error) {
 	return ops_write.to_sink(sink, doc, u8(spec), opts, allocator, write_out)
-}
-
-// Streaming token writer backed by `ops_write.Tape_Writer` (since root scalars precede `[section]` blocks).
-Writer :: struct {
-	tw: ops_write.Tape_Writer,
-}
-
-@(require_results)
-writer_start :: proc(w: ^Writer, spec := Spec.Ini, opts := Write_Options{}, sink := io.Writer{}, allocator := context.allocator) -> Write_Error {
-	write_check(u8(spec), opts) or_return
-	return ops_write.tape_writer_start(&w.tw, u8(spec), opts, sink, allocator, write_out)
-}
-
-@(require_results)
-token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
-	return ops_write.token_tape_take(&w.tw.tokens, kind, text)
-}
-
-@(require_results)
-writer_end :: proc(w: ^Writer) -> (text: []u8, err: Write_Error) {
-	return ops_write.tape_writer_end(&w.tw)
-}
-
-writer_drop :: proc(w: ^Writer) {
-	ops_write.tape_writer_drop(&w.tw)
 }
 
 @(private)

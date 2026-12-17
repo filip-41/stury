@@ -18,27 +18,27 @@ constructed_nodes_void_rawtext_and_reread_refusals :: proc(t: ^testing.T) {
 		spec: html.Spec,
 		fn:   Edit_Callback,
 	} {
-		{"<p>x", .Html, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		{"<p>x", .Html, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			h := edit.handle_for_base(ov, at_node(d, "html", "body")) or_return
 			return edit.set(ov, h, edit.val_int(1))
 		}},
-		{"<p>x", .Html, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		{"<p>x", .Html, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			h := edit.handle_for_base(ov, at_node(d, "html")) or_return
 			return edit.del_member(ov, h, "head")
 		}},
-		{"<table><tr><td>1</table>", .Fragment, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		{"<table><tr><td>1</table>", .Fragment, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			h := edit.handle_for_base(ov, at_node(d, "table", "tbody")) or_return
 			return edit.set(ov, h, edit.val_int(1))
 		}},
-		{"<table>a<tr><td>1</td></tr></table>", .Fragment, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		{"<table>a<tr><td>1</td></tr></table>", .Fragment, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			h := edit.handle_for_base(ov, at_node(d, "#text")) or_return
 			return edit.set(ov, h, edit.val_string("b"))
 		}},
-		{"<b>1<p>2</b>3</p>", .Fragment, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		{"<b>1<p>2</b>3</p>", .Fragment, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			h := edit.handle_for_base(ov, at_node(d, "p", "b")) or_return
 			return edit.set(ov, h, edit.val_int(4))
 		}},
-		{"<p>a<html lang=x>b</p>", .Html, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		{"<p>a<html lang=x>b</p>", .Html, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			h := edit.handle_for_base(ov, at_node(d, "html", "body", "p")) or_return
 			return edit.set(ov, h, edit.val_string("c"))
 		}},
@@ -49,14 +49,14 @@ constructed_nodes_void_rawtext_and_reread_refusals :: proc(t: ^testing.T) {
 	}
 
 	// Void element cannot take content.
-	_, err_void := edited(SRC, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	_, err_void := edited(SRC, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		h := edit.handle_for_base(ov, at_node(d, "div", "br")) or_return
 		return edit.set(ov, h, edit.val_string("x"))
 	})
 	expect_refusal(t, err_void, .Void_Content)
 
 	// Rawtext `<script>` refuses `.Raw` markup.
-	_, err_raw := edited(SRC, proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	_, err_raw := edited(SRC, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		h := edit.handle_for_base(ov, at_node(d, "div", "script")) or_return
 		return edit.set(ov, h, edit.val_raw("<b>x</b>"))
 	})
@@ -64,21 +64,21 @@ constructed_nodes_void_rawtext_and_reread_refusals :: proc(t: ^testing.T) {
 
 	// Reread structure mismatch refusals: `<p><p>x</p></p>`, `{"div": 1}` inside `<p>`, `<td>` inside `<p>`, rename `<p>` to `<table>`.
 	rereads := [?]Edit_Callback {
-		proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			h := edit.handle_for_base(ov, at_node(d, "div", "p")) or_return
 			return edit.set(ov, h, edit.val_raw("<p>x</p>"))
 		},
-		proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			h := edit.handle_for_base(ov, at_node(d, "div", "p")) or_return
 			hd := edit.new_node(ov, edit.val_int(1)) or_return
 			return edit.set(ov, h, edit.val_object({{key = "div", value = hd}}))
 		},
-		proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			h := edit.handle_for_base(ov, at_node(d, "div", "p")) or_return
 			_, ierr := edit.insert_member(ov, h, 0, "td", edit.val_int(1))
 			return ierr
 		},
-		proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+		proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			hdiv := edit.handle_for_base(ov, at_node(d, "div")) or_return
 			return edit.rename_member(ov, hdiv, "p", "table")
 		},
@@ -89,7 +89,7 @@ constructed_nodes_void_rawtext_and_reread_refusals :: proc(t: ^testing.T) {
 	}
 
 	// Valid edits around constructed nodes succeed.
-	out, ok_err := edited("<table><tr><td>1</td></tr></table>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	out, ok_err := edited("<table><tr><td>1</td></tr></table>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		htd := edit.handle_for_base(ov, at_node(d, "table", "tbody", "tr", "td")) or_return
 		return edit.set(ov, htd, edit.val_int(3))
 	})
@@ -104,7 +104,7 @@ commit_document_splices_accurately :: proc(t: ^testing.T) {
 	src := transmute([]u8)string("<!DOCTYPE html><html lang=en><body><div K=1><p>old</p><span>keep</span></div></body></html>\n")
 	base, berr := html.build(src, .Html, {}, alloc)
 	testing.expect_value(t, berr, nil)
-	defer html.destroy(&base)
+	defer tape.destroy(&base)
 
 	ov: html.Overlay
 	testing.expect_value(t, html.edit_init(&ov, &base, alloc), nil)
@@ -118,7 +118,7 @@ commit_document_splices_accurately :: proc(t: ^testing.T) {
 	new_doc, res, cerr := html.commit_document(&ov, nil, {own_src = false}, alloc)
 	testing.expect_value(t, cerr, nil)
 	defer edit.destroy_commit_result(&res)
-	defer html.destroy(&new_doc)
+	defer tape.destroy(&new_doc)
 
 	p_txt, p_kind := testkit.text_at(&new_doc, "html", "body", "div", "p")
 	testing.expect_value(t, p_kind, tape.Kind.Plain)
@@ -157,10 +157,10 @@ deep_tree_and_long_tag_edits :: proc(t: ^testing.T) {
 	deep_src := strings.to_string(b)
 	doc, berr := html.build(transmute([]u8)deep_src, .Fragment, {budget = {depth = DEPTH + 5100}}, alloc)
 	testing.expect_value(t, berr, nil)
-	defer html.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	// Walk down to the innermost `<div>` without building a 50,000-element path slice.
-	cur := html.ROOT
+	cur := tape.ROOT
 	r := tape.Reader{doc = &doc}
 	for {
 		next_div, p := tape.member(r, cur, "div", .First)
@@ -190,7 +190,7 @@ deep_tree_and_long_tag_edits :: proc(t: ^testing.T) {
 	long_src := strings.concatenate({"<", long_low, ">old</", long_low, "><", long_up, "><p>inner</p></", long_up, ">"}, context.temp_allocator)
 	ldoc, lerr := html.build(transmute([]u8)long_src, .Fragment, {}, alloc)
 	testing.expect_value(t, lerr, nil)
-	defer html.destroy(&ldoc)
+	defer tape.destroy(&ldoc)
 
 	lov: html.Overlay
 	testing.expect_value(t, html.edit_init(&lov, &ldoc, alloc), nil)
@@ -202,7 +202,7 @@ deep_tree_and_long_tag_edits :: proc(t: ^testing.T) {
 	lnew, lres, lcerr := html.commit_document(&lov, nil, {}, alloc)
 	testing.expect_value(t, lcerr, nil)
 	defer edit.destroy_commit_result(&lres)
-	defer html.destroy(&lnew)
+	defer tape.destroy(&lnew)
 	want_long := strings.concatenate({"<", long_low, ">new</", long_low, "><", long_up, "><p>ok</p></", long_up, ">"}, context.temp_allocator)
 	testing.expect_value(t, string(lres.bytes), want_long)
 }
@@ -212,21 +212,21 @@ uppercase_tags_rawtext_whitespace_and_void :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 
-	out_sc, err_sc := edited("<SCRIPT>a</SCRIPT>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	out_sc, err_sc := edited("<SCRIPT>a</SCRIPT>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		h := edit.handle_for_base(ov, at_node(d, "script")) or_return
 		return edit.set(ov, h, edit.val_string("a<b"))
 	})
 	testing.expect_value(t, err_sc, nil)
 	testing.expect_value(t, out_sc, "<SCRIPT>a<b</SCRIPT>")
 
-	out_ta, err_ta := edited("<TEXTAREA>a</TEXTAREA>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	out_ta, err_ta := edited("<TEXTAREA>a</TEXTAREA>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		h := edit.handle_for_base(ov, at_node(d, "textarea")) or_return
 		return edit.set(ov, h, edit.val_string("\nb"))
 	})
 	testing.expect_value(t, err_ta, nil)
 	testing.expect_value(t, out_ta, "<TEXTAREA>\n\nb</TEXTAREA>")
 
-	out_st, err_st := edited("<STYLE>a</STYLE><PRE>\n\nx</PRE>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	out_st, err_st := edited("<STYLE>a</STYLE><PRE>\n\nx</PRE>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hs := edit.handle_for_base(ov, at_node(d, "style")) or_return
 		edit.set(ov, hs, edit.val_string("a>b")) or_return
 		hp := edit.handle_for_base(ov, at_node(d, "pre")) or_return
@@ -235,7 +235,7 @@ uppercase_tags_rawtext_whitespace_and_void :: proc(t: ^testing.T) {
 	testing.expect_value(t, err_st, nil)
 	testing.expect_value(t, out_st, "<STYLE>a>b</STYLE><PRE>\n\ny</PRE>")
 
-	_, err_img := edited("<IMG src=a>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	_, err_img := edited("<IMG src=a>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		h := edit.handle_for_base(ov, at_node(d, "img")) or_return
 		return edit.set_fact(ov, h, .Comment_Foot, {"bad"})
 	})
@@ -250,9 +250,9 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 
 	// 1. Inferred doc (`Xml_Options{infer = true}`) preserves inferred types across edits & container deltas.
 	{
-		doc, err := html.build(transmute([]u8)string("<p><a>1</a><b>true</b></p>"), .Html, {format = html.Xml_Options{infer = true}}, alloc)
+		doc, err := html.build(transmute([]u8)string("<p><a>1</a><b>true</b></p>"), .Html, {format = tape.Xml_Options{infer = true}}, alloc)
 		testing.expect_value(t, err, nil)
-		defer html.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		ov: html.Overlay
 		testing.expect_value(t, html.edit_init(&ov, &doc, alloc), nil)
@@ -265,7 +265,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		new_doc, res, cerr := html.commit_document(&ov, nil, {}, alloc)
 		testing.expect_value(t, cerr, nil)
 		defer edit.destroy_commit_result(&res)
-		defer html.destroy(&new_doc)
+		defer tape.destroy(&new_doc)
 		testing.expect_value(t, string(res.bytes), "<p><a>42</a><b>true</b><c>false</c></p>")
 		a_n, a_ok := testkit.member_at(&new_doc, {"html", "body", "p", "a"})
 		b_n, b_ok := testkit.member_at(&new_doc, {"html", "body", "p", "b"})
@@ -290,9 +290,9 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		src := strings.to_string(sb)
 		doc, err := html.build(transmute([]u8)src, .Fragment, {budget = {depth = D + 64}}, alloc)
 		testing.expect_value(t, err, nil)
-		defer html.destroy(&doc)
+		defer tape.destroy(&doc)
 
-		cur := html.ROOT
+		cur := tape.ROOT
 		r := tape.Reader{doc = &doc}
 		for {
 			next_div, p := tape.member(r, cur, "div", .First)
@@ -311,8 +311,8 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		new_doc, res, cerr := html.commit_document(&ov, nil, {}, alloc)
 		testing.expect_value(t, cerr, nil)
 		defer edit.destroy_commit_result(&res)
-		defer html.destroy(&new_doc)
-		cur2 := html.ROOT
+		defer tape.destroy(&new_doc)
+		cur2 := tape.ROOT
 		r2 := tape.Reader{doc = &new_doc}
 		for {
 			next_div, p := tape.member(r2, cur2, "div", .First)
@@ -330,7 +330,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		src := transmute([]u8)string("<p>a</body></html>\n")
 		doc, err := html.build(src, .Html, {}, alloc)
 		testing.expect_value(t, err, nil)
-		defer html.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		ov: html.Overlay
 		testing.expect_value(t, html.edit_init(&ov, &doc, alloc), nil)
@@ -342,7 +342,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		new_doc, res, cerr := html.commit_document(&ov, nil, {}, alloc)
 		testing.expect_value(t, cerr, nil)
 		defer edit.destroy_commit_result(&res)
-		defer html.destroy(&new_doc)
+		defer tape.destroy(&new_doc)
 		testing.expect_value(t, string(res.bytes), "<p>X</body></html>")
 		testing.expect(t, len(res.splices) >= 2)
 		for sr in res.splices {
@@ -353,7 +353,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		src2 := transmute([]u8)string("<table><tr><td>ba</div>\n</span></td><td>c</td></table>")
 		doc2, err2 := html.build(src2, .Html, {}, alloc)
 		testing.expect_value(t, err2, nil)
-		defer html.destroy(&doc2)
+		defer tape.destroy(&doc2)
 		ov2: html.Overlay
 		testing.expect_value(t, html.edit_init(&ov2, &doc2, alloc), nil)
 		defer html.edit_destroy(&ov2)
@@ -368,7 +368,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		nd2, res2, c2 := html.commit_document(&ov2, nil, {}, alloc)
 		testing.expect_value(t, c2, nil)
 		defer edit.destroy_commit_result(&res2)
-		defer html.destroy(&nd2)
+		defer tape.destroy(&nd2)
 		testing.expect_value(t, string(res2.bytes), "<table><tr><td>X</div></span></td><td>ZZZ</td></table>")
 		// Verify applying `res2.splices` from `src2` reproduces `res2.bytes` byte-for-byte.
 		rebuilt := strings.builder_make(context.temp_allocator)
@@ -392,7 +392,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		src := `<div K=1><p>hello</p><span>stay</span></div>`
 		doc, err := html.build(transmute([]u8)src, .Fragment, {}, alloc)
 		testing.expect_value(t, err, nil)
-		defer html.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		ov: html.Overlay
 		testing.expect_value(t, html.edit_init(&ov, &doc, alloc), nil)
@@ -413,7 +413,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		nd, res, cerr := html.commit_document(&ov, nil, {}, alloc)
 		testing.expect_value(t, cerr, nil)
 		defer edit.destroy_commit_result(&res)
-		defer html.destroy(&nd)
+		defer tape.destroy(&nd)
 		testing.expect_value(t, string(res.bytes), `<div K=1><p>orig</p><span>stay</span></div><section K="9"><p>copied</p><span>stay</span></section>`)
 		op, _ := testkit.text_at(&nd, "div", "p")
 		cp, _ := testkit.text_at(&nd, "section", "p")
@@ -423,7 +423,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		// `.Base_Ref` on void `<img>` with `.Comment_Foot` must be refused via `node_base_container`.
 		vdoc, verr := html.build(transmute([]u8)string(`<div><IMG src=a></div>`), .Fragment, {}, alloc)
 		testing.expect_value(t, verr, nil)
-		defer html.destroy(&vdoc)
+		defer tape.destroy(&vdoc)
 		vov: html.Overlay
 		testing.expect_value(t, html.edit_init(&vov, &vdoc, alloc), nil)
 		defer html.edit_destroy(&vov)
@@ -436,7 +436,7 @@ inferred_budget_cuts_splices_and_base_ref_deltas :: proc(t: ^testing.T) {
 		// `.Base_Ref` on `<svg>` allows SVG mixed-case attribute `viewBox` via `node_base_container`.
 		sdoc, serr := html.build(transmute([]u8)string(`<svg viewBox="0 0 1 1"><circle r="1"/></svg>`), .Fragment, {}, alloc)
 		testing.expect_value(t, serr, nil)
-		defer html.destroy(&sdoc)
+		defer tape.destroy(&sdoc)
 		sov: html.Overlay
 		testing.expect_value(t, html.edit_init(&sov, &sdoc, alloc), nil)
 		defer html.edit_destroy(&sov)

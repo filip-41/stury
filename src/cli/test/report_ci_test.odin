@@ -590,7 +590,7 @@ ci_report_check_filter_jq_and_jsonpath :: proc(t: ^testing.T) {
 		testing.expect_value(t, rf.code, 1)
 		testing.expect(t, strings.contains(rf.stdout, "file=") && strings.contains(rf.stdout, "query.jq"), rf.stdout)
 
-		rjp := invoke({"schema", "check", "--jsonpath", "--filter", "$.items[*].suk", "--schema", sch, "--report", "sarif"}); defer run_out_destroy(&rjp)
+		rjp := invoke({"check", "--jsonpath", "--filter", "$.items[*].suk", "--schema", sch, "--report", "sarif"}); defer run_out_destroy(&rjp)
 		testing.expect_value(t, rjp.code, 1)
 		doc := parse_json_doc(t, rjp.stdout); defer tape.destroy_document(&doc)
 		expect_sarif_envelope(t, &doc, 1, 1)
@@ -637,14 +637,14 @@ ci_report_diff_compat_backward_forward_full_and_shape :: proc(t: ^testing.T) {
 		testing.expect_value(t, rg.code, 0)
 		testing.expect_value(t, rg.stdout, "")
 
-		rl := invoke({"diff", "--old-schema", s_old, "--new-schema", s_wide, "--compat", "backward", "--report", "gitlab"}); defer run_out_destroy(&rl)
+		rl := invoke({"schema", "diff", "--compat", "backward", "--report", "gitlab", s_old, s_wide}); defer run_out_destroy(&rl)
 		testing.expect_value(t, rl.code, 0)
 		testing.expect_value(t, rl.stdout, "[]\n")
 	}
 
 	// 2. Backward-breaking narrowing -> exit 1, findings include change pointer + witness.
 	{
-		rs := invoke({"diff", "--old-schema", s_old, "--new-schema", s_narrow, "--compat", "backward", "--report", "sarif"}); defer run_out_destroy(&rs)
+		rs := invoke({"schema", "diff", "--compat", "backward", "--report", "sarif", s_old, s_narrow}); defer run_out_destroy(&rs)
 		testing.expect_value(t, rs.code, 1)
 		testing.expect_value(t, rs.stderr, "")
 		doc := parse_json_doc(t, rs.stdout); defer tape.destroy_document(&doc)
@@ -666,7 +666,7 @@ ci_report_diff_compat_backward_forward_full_and_shape :: proc(t: ^testing.T) {
 		gdoc := parse_json_doc(t, rl.stdout); defer tape.destroy_document(&gdoc)
 		testing.expect(t, json_len_at(t, &gdoc, nil) >= 2, rl.stdout)
 
-		rju := invoke({"diff", "--old-schema", s_old, "--new-schema", s_narrow, "--compat", "backward", "--report", "junit"}); defer run_out_destroy(&rju)
+		rju := invoke({"schema", "diff", "--compat", "backward", "--report", "junit", s_old, s_narrow}); defer run_out_destroy(&rju)
 		testing.expect_value(t, rju.code, 1)
 		testing.expect(t, engine.validate(transmute([]u8)rju.stdout, engine.spec_of_id(.Xml), {}) == nil, rju.stdout)
 		testing.expect(t, strings.contains(rju.stdout, `type="compat.breaking"`), rju.stdout)
@@ -844,7 +844,7 @@ ci_report_xsd_dtd_and_xml_attributes :: proc(t: ^testing.T) {
 
 	// 3. XSD schema compatibility diff across JSON, SARIF, and JUnit.
 	for rep in ([3]string{"json", "sarif", "junit"}) {
-		r := invoke({"diff", "--old-schema", xsd_v1, "--new-schema", xsd_v2, "--compat", "backward", "--report", rep}); defer run_out_destroy(&r)
+		r := invoke({"schema", "diff", "--compat", "backward", "--report", rep, xsd_v1, xsd_v2}); defer run_out_destroy(&r)
 		testing.expectf(t, r.code == 1, "xsd diff --report %s: got %d (%s)", rep, r.code, r.stderr)
 		testing.expect(t, strings.contains(r.stdout, "compat.breaking"), r.stdout)
 		if rep == "junit" {
@@ -876,25 +876,20 @@ ci_report_invalid_flag_combinations :: proc(t: ^testing.T) {
 	bad_cases := [?][]string{
 		{"fmt", "--report", "sarif", f},
 		{"fmt", "--report", "lines", f},
-		{"fmt", "--check", "--report", "basic", f},
-		{"fmt", "--check", "--report", "problem", f},
 		{"edit", "--report", "sarif", ".a = 2", f},
 		{"edit", "--report", "github", ".a = 2", f},
-		{"edit", "--check", "--report", "basic", ".a = 2", f},
-		{"edit", "--check", "--report", "problem", ".a = 2", f},
 		{"edit", "--check", "--diff", "--report", "sarif", ".a = 2", f},
 		{"diff", "--report", "sarif", f, f},
 		{"schema", "diff", "--report", "sarif", s, s},
 		{"schema", "diff", "--report", "github", s, s},
-		{"schema", "diff", "--compat", "backward", "--report", "basic", s, s},
-		{"schema", "diff", "--compat", "backward", "--report", "problem", s, s},
-		{"diff", "--emit-patch", "--report", "ndjson", f, f},
+		{"diff", "--emit-patch", "--report", "json", f, f},
 		{"diff", "--compat", "backward", "--report", "sarif", f, f},
-		{"diff", "--old-schema", s, "--compat", "backward", "--report", "json", f},
-		{"check", "--filter", ".a", "--schema", s, "--report", "basic"},
 		{"check", "--schema", s, "--quarantine", q, "--report", "sarif", f},
 		{"--report", "sarif", ".", f},
 		{"schema", "infer", "--report", "sarif", f},
+		{"check", "--report", "basic", f},
+		{"check", "--report", "problem", f},
+		{"check", "--report", "ndjson", f},
 		{"check", "--report", "bogus", f},
 	}
 
@@ -1077,19 +1072,14 @@ ci_report_missing_required_pointer_matches_lines :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(rc.stdout, `at /child/code`), rc.stdout)
 	}
 
-	// `--redact /name` still matches missing required property `name`, while `--report problem` keeps `/name`.
+	// `--redact /name` still matches missing required property `name`.
 	rred := invoke({"check", "--schema", sch, "--report", "github", "--redact", "/name", root_bad}); defer run_out_destroy(&rred)
 	testing.expect_value(t, rred.code, 1)
 	testing.expect(t, strings.contains(rred.stdout, "Required field is missing ([REDACTED]) at /"), rred.stdout)
-
-	rprob := invoke({"check", "--schema", sch, "--report", "problem", root_bad}); defer run_out_destroy(&rprob)
-	testing.expect_value(t, rprob.code, 1)
-	testing.expect(t, strings.contains(rprob.stdout, `"pointer":"/name"`), rprob.stdout)
-	testing.expect(t, strings.contains(rprob.stdout, `"pointer":"/child/code"`), rprob.stdout)
 }
 
 @(test)
-ci_report_problem_basic_redact_and_max_errors :: proc(t: ^testing.T) {
+ci_report_redact_and_max_errors :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
@@ -1104,44 +1094,14 @@ ci_report_problem_basic_redact_and_max_errors :: proc(t: ^testing.T) {
 		"additionalProperties": false
 	}`)); defer delete(sch)
 
-	// 1. Multi-record NDJSON under `--max-errors 1 --report problem`:
-	//    emits strictly 1 Problem Details object (no duplicate empty truncated records) and matches empty baseline.
 	nd3 := write_tmp_file(t, dir, "nd3.ndjson", transmute([]u8)string(
 		"{\"a\":\"bad1\",\"b\":1,\"c\":1}\n" +
 		"{\"a\":\"bad2\",\"b\":1,\"c\":1}\n" +
 		"{\"a\":\"bad3\",\"b\":1,\"c\":1}\n",
 	)); defer delete(nd3)
 	empty_bl := write_tmp_file(t, dir, "empty_bl.json", transmute([]u8)string(`{"version":1,"entries":[]}`)); defer delete(empty_bl)
-	{
-		rp := invoke({"check", "--schema", sch, "--max-errors", "1", "--report", "problem", nd3}); defer run_out_destroy(&rp)
-		testing.expect_value(t, rp.code, 1)
-		lines := strings.split_lines(strings.trim_right(rp.stdout, "\n")); defer delete(lines)
-		testing.expect_value(t, len(lines), 1)
-		testing.expect(t, !strings.contains(rp.stdout, `"errors":[]`), rp.stdout)
-		testing.expect(t, !strings.contains(rp.stdout, "input failed schema validation"), rp.stdout)
 
-		rpb := invoke({"check", "--schema", sch, "--baseline", empty_bl, "--max-errors", "1", "--report", "problem", nd3}); defer run_out_destroy(&rpb)
-		testing.expect_value(t, rpb.code, 1)
-		bl_lines := strings.split_lines(strings.trim_right(rpb.stdout, "\n")); defer delete(bl_lines)
-		testing.expect_value(t, len(bl_lines), 1)
-	}
-
-	// 2. Multi-record NDJSON where each record has 2 errors under `--max-errors 1 --report problem`:
-	//    emits strictly 1 line with 1 error and `"truncated":true`.
-	nd2_multi := write_tmp_file(t, dir, "nd2m.ndjson", transmute([]u8)string(
-		"{\"a\":\"x\",\"b\":\"y\",\"c\":1}\n" +
-		"{\"a\":\"z\",\"b\":\"w\",\"c\":1}\n",
-	)); defer delete(nd2_multi)
-	{
-		rp := invoke({"check", "--schema", sch, "--max-errors", "1", "--report", "problem", nd2_multi}); defer run_out_destroy(&rp)
-		testing.expect_value(t, rp.code, 1)
-		lines := strings.split_lines(strings.trim_right(rp.stdout, "\n")); defer delete(lines)
-		testing.expect_value(t, len(lines), 1)
-		testing.expect(t, strings.contains(rp.stdout, `"truncated":true`), rp.stdout)
-		testing.expect(t, !strings.contains(rp.stdout, `"errors":[]`), rp.stdout)
-	}
-
-	// 3. `--report json` summary counts and `summary.truncated` across single doc, non-truncated, NDJSON, `--baseline`, and `--filter`.
+	// 1. `--report json` summary counts and `summary.truncated` across single doc, non-truncated, NDJSON, `--baseline`, and `--filter`.
 	single3 := write_tmp_file(t, dir, "single3.json", transmute([]u8)string(`{"a":"x","b":"y","c":"z"}`)); defer delete(single3)
 	{
 		rj := invoke({"check", "--schema", sch, "--max-errors", "1", "--report", "json", single3}); defer run_out_destroy(&rj)
@@ -1194,63 +1154,16 @@ ci_report_problem_basic_redact_and_max_errors :: proc(t: ^testing.T) {
 		testing.expect(t, tok && doc.nodes[tn].kind == .True, rj.stdout)
 	}
 
-	// 4. `--report basic`: omits `"file"` on single-file/stdin, includes `"file"` on multi-file, handles `$dynamicRef`,
-	//    and never emits `"valid":true` for invalid records under `--max-errors 1`.
-	req_sch := write_tmp_file(t, dir, "req_a.json", transmute([]u8)string(`{"type":"object","required":["a"]}`)); defer delete(req_sch)
-	bad1 := write_tmp_file(t, dir, "bad1.json", transmute([]u8)string(`{"b":1}`)); defer delete(bad1)
-	bad2 := write_tmp_file(t, dir, "bad2.json", transmute([]u8)string(`{"b":2}`)); defer delete(bad2)
-	{
-		rb_single := invoke({"check", "--schema", req_sch, "--report", "basic", bad1}); defer run_out_destroy(&rb_single)
-		testing.expect_value(t, rb_single.code, 1)
-		testing.expect(t, !strings.contains(rb_single.stdout, `"file"`), rb_single.stdout)
-		testing.expect(t, strings.has_prefix(rb_single.stdout, `{"valid":false,"errors":[`), rb_single.stdout)
-
-		rb_multi := invoke({"check", "--schema", req_sch, "--report", "basic", bad1, bad2}); defer run_out_destroy(&rb_multi)
-		testing.expect_value(t, rb_multi.code, 1)
-		testing.expect(t, strings.contains(rb_multi.stdout, `"file":"`) && strings.contains(rb_multi.stdout, "bad1.json") && strings.contains(rb_multi.stdout, "bad2.json"), rb_multi.stdout)
-
-		dyn_schema := `{"$schema":"https://json-schema.org/draft/2020-12/schema","$dynamicAnchor":"node","type":"object","properties":{"v":{"type":"integer"},"next":{"$dynamicRef":"#node"}}}`
-		dyn_f := write_tmp_file(t, dir, "dyn.schema.json", transmute([]u8)dyn_schema); defer delete(dyn_f)
-		rdyn := invoke_str({"check", "--schema", dyn_f, "--report", "basic"}, `{"v":1,"next":{"v":"bad"}}`); defer run_out_destroy(&rdyn)
-		testing.expect_value(t, rdyn.code, 1)
-		testing.expect(t, strings.contains(rdyn.stdout, `"valid":false`) || strings.contains(rdyn.stdout, `"valid": false`), rdyn.stdout)
-
-		num_f := write_tmp_file(t, dir, "num.schema.json", transmute([]u8)string(`{"type":"object","properties":{"a":{"type":"integer"}}}`)); defer delete(num_f)
-		rmax := invoke_str({"check", "--from", "ndjson", "--schema", num_f, "--max-errors", "1", "--report", "basic"}, "{\"a\":\"x\"}\n{\"a\":\"y\"}\n"); defer run_out_destroy(&rmax)
-		testing.expect_value(t, rmax.code, 1)
-		testing.expect(t, !strings.contains(rmax.stdout, `"valid":true`) && !strings.contains(rmax.stdout, `"valid": true`), rmax.stdout)
-	}
-
-	// 5. `--report problem` emits complete RFC 9457 members (`type`, `title`, `status`, `detail`, `file`/`instance`, `errors`).
-	{
-		rp_file := invoke({"check", "--schema", req_sch, "--report", "problem", bad1}); defer run_out_destroy(&rp_file)
-		testing.expect_value(t, rp_file.code, 1)
-		testing.expect(t, strings.contains(rp_file.stdout, `"type":"about:blank"`), rp_file.stdout)
-		testing.expect(t, strings.contains(rp_file.stdout, `"title":"Invalid input"`), rp_file.stdout)
-		testing.expect(t, strings.contains(rp_file.stdout, `"status":422`), rp_file.stdout)
-		testing.expect(t, strings.contains(rp_file.stdout, `"detail":"1 validation error"`), rp_file.stdout)
-		testing.expect(t, strings.contains(rp_file.stdout, `"instance":"`), rp_file.stdout)
-		testing.expect(t, strings.contains(rp_file.stdout, `"file":`), rp_file.stdout)
-		testing.expect(t, strings.contains(rp_file.stdout, `"pointer":"/a"`), rp_file.stdout)
-		testing.expect(t, strings.contains(rp_file.stdout, `"errors":[`), rp_file.stdout)
-
-		rp_stdin := invoke_str({"check", "--schema", req_sch, "--report", "problem"}, `{"b":1}`); defer run_out_destroy(&rp_stdin)
-		testing.expect_value(t, rp_stdin.code, 1)
-		testing.expect(t, strings.contains(rp_stdin.stdout, `"type":"about:blank"`) && strings.contains(rp_stdin.stdout, `"detail":"1 validation error"`), rp_stdin.stdout)
-		testing.expect(t, !strings.contains(rp_stdin.stdout, `"instance"`), rp_stdin.stdout)
-	}
-
-	// 6. `--redact` masks matching paths in `--report problem` and `--quarantine` without duplicating unrelated messages.
+	// 2. `--redact` masks matching paths in `--report json` and `--quarantine` without duplicating unrelated messages.
 	{
 		rsch := write_tmp_file(t, dir, "redact.schema.json", transmute([]u8)string(`{"type":"object","properties":{"secret":{"type":"string","minLength":10},"age":{"type":"integer","minimum":0}}}`)); defer delete(rsch)
 		rdata := write_tmp_file(t, dir, "redact.ndjson", transmute([]u8)string("{\"secret\":\"topsecret\",\"age\":-3}\n")); defer delete(rdata)
 
-		rprob := invoke({"check", "--schema", rsch, "--report", "problem", "--redact", "/secret", rdata}); defer run_out_destroy(&rprob)
-		testing.expect_value(t, rprob.code, 1)
-		testing.expect(t, strings.contains(rprob.stdout, "[REDACTED]"), rprob.stdout)
-		testing.expect(t, !strings.contains(rprob.stdout, "topsecret"), rprob.stdout)
-		testing.expect(t, !strings.contains(rprob.stdout, "Number is below minimum, number must be at least 0"), rprob.stdout)
-		testing.expect(t, strings.contains(rprob.stdout, `"message":"number must be at least 0"`), rprob.stdout)
+		rjson := invoke({"check", "--schema", rsch, "--report", "json", "--redact", "/secret", rdata}); defer run_out_destroy(&rjson)
+		testing.expect_value(t, rjson.code, 1)
+		testing.expect(t, strings.contains(rjson.stdout, "[REDACTED]"), rjson.stdout)
+		testing.expect(t, !strings.contains(rjson.stdout, "topsecret"), rjson.stdout)
+		testing.expect(t, !strings.contains(rjson.stdout, "Number is below minimum, number must be at least 0"), rjson.stdout)
 
 		qfile := join_path(t, dir, "q.jsonl"); defer delete(qfile)
 		rq := invoke({"check", "--schema", rsch, "--quarantine", qfile, "--redact", "/secret", rdata}); defer run_out_destroy(&rq)

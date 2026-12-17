@@ -181,10 +181,6 @@ values_end_the_same_after_matched_gaps :: proc(t: ^testing.T) {
 				testing.expectf(t, faulted && f.kind == .Bad_Char && f.at == u64(len(body) + bad), "%q: %v", src, err)
 			}
 			tape.destroy(&doc)
-			found, ferr := json.find(transmute([]u8)src, {tape.Index(4), tape.Name("b")})
-			if bad < 0 {
-				testing.expectf(t, ferr == nil && src[found.lo:found.hi] == value, "find in %q: %v %v", src, found, ferr)
-			}
 		}
 	}
 }
@@ -354,10 +350,6 @@ skipped_value_truncated_after_colon :: proc(t: ^testing.T) {
 			buf := make([]u8, len(src), context.allocator)
 			defer delete(buf, context.allocator)
 			copy(buf, src)
-
-			_, ferr := json.find(buf, {tape.Name("b")}, spec)
-			fkind, fat := fault_of(ferr)
-			testing.expectf(t, fkind == .Truncated && fat == u64(len(buf)), "find %v %q: %v", spec, src, ferr)
 
 			doc, serr := json.scan(buf, &demand, spec)
 			defer tape.destroy(&doc)

@@ -290,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ab.add_argument("--affected", action="store_true",
                       help="The probes whose imported library files differ between the sides, skipping same code")
     p_ab.add_argument("--a", dest="a_rev",
-                      help="Baseline: git rev, 'worktree', a directory, 'v1' or 'cmd:PROGRAM ARGS' (default: HEAD)")
+                      help="Baseline: git rev, 'worktree', a directory, or 'cmd:PROGRAM ARGS' (default: HEAD)")
     p_ab.add_argument("--b", dest="b_rev", help="Candidate, as --a (default: worktree)")
     p_ab.add_argument("--range", help="BASE..HEAD: every commit, each case's move attributed to the commit that made it")
     p_ab.add_argument("--probe-src", default="current",

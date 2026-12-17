@@ -85,7 +85,7 @@ finalize_stream_plan :: proc(p: ^Type_Plan, arena, scratch: runtime.Allocator) -
 
 	for &tn in p.nodes {
 		if tn.kind == .Union || tn.kind == .Value || tn.kind == .Custom || tn.kind == .Bit_Set || tn.kind == .Raw || tn.has_unique { p.can_stream = false }
-		if len(tn.named_validators) > 0 { p.has_named_validators, p.has_validators, p.can_stream = true, true, false }
+		if len(tn.named_validators) > 0 { p.has_validators, p.can_stream = true, false }
 		if tn.child >= 0 {
 			ctn := &p.nodes[tn.child]; tn.elem_field_idx = i32(len(elem_buf))
 			append(&elem_buf, Stream_Field{expected = {word = NO_KEY}, node = tn.child, rule_idx = ctn.rule_idx, struct_idx = ctn.struct_idx, flags = {.Is_Elem}, kind = ctn.kind}) or_return
@@ -106,7 +106,6 @@ finalize_stream_plan :: proc(p: ^Type_Plan, arena, scratch: runtime.Allocator) -
 			ftn := &p.nodes[f.node]
 			if (.Has_Before in f.flags) || (.Has_Unique in f.flags) { p.can_stream = false }
 			if .Has_After in f.flags { p.has_validators = true }
-			if len(f.named_validators) > 0 { p.has_named_validators = true }
 			if .Secret in f.flags { p.has_secrets = true }
 
 			sf := Stream_Field{expected = {word = NO_KEY}, node = f.node, rule_idx = f.rule_idx if f.rule_idx > 0 else ftn.rule_idx, offset = u32(f.offset), struct_idx = ftn.struct_idx, field_idx = u16(fi), flags = f.flags, kind = ftn.kind}

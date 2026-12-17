@@ -47,17 +47,18 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 		}
 		meta := Record_Meta{file_index = opts.file_index, file_path = opts.file_path, lo = 0, hi = u64(len(src)), raw_bytes = src}
 		t_eval := stats_tick_now() if track_stats else {}
-		matched, wrong, perr := eval_predicate_doc(&pdoc, cw, meta, opts, &pred_heap, &pred_heap_ready)
+		saw_str_num := false
+		matched, wrong, perr := eval_predicate_doc(&pdoc, cw, meta, opts, &pred_heap, &pred_heap_ready, &saw_str_num)
 		if track_stats {
 			opts.stats.eval_ms += stats_tick_ms(t_eval)
 		}
 		tape.destroy(&pdoc)
 		if wrong || perr == .Tainted {
 			if perr == .Tainted && !opts.rerun_whole_on_taint && !dec.rerun_safe {
-				return {err = .Tainted, tainted = true}
+				return {err = .Tainted, tainted = true, saw_str_num_cmp = saw_str_num}
 			}
 			if opts.eval == nil {
-				return {err = .Failed}
+				return {err = .Failed, saw_str_num_cmp = saw_str_num}
 			}
 			stats_set_fallback(opts.stats, "partial_scan_tainted" if perr == .Tainted else "predicate_type_mismatch")
 			notify_worker_fallback(opts, opts.file_index, 0)
@@ -65,16 +66,19 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			fb.fast_json = .None
 			wres := exec_whole(dec, src, &fb)
 			wres.reran_whole ||= perr == .Tainted
+			wres.saw_str_num_cmp ||= saw_str_num
 			return wres
 		}
 		if perr != .None {
-			return {err = perr}
+			return {err = perr, saw_str_num_cmp = saw_str_num}
 		}
 		if !matched {
 			stats_add_records(opts.stats, 1, 0, 1)
-			return {}
+			return {saw_str_num_cmp = saw_str_num}
 		}
-		return exec_whole(dec, src, opts)
+		wres := exec_whole(dec, src, opts)
+		wres.saw_str_num_cmp ||= saw_str_num
+		return wres
 	}
 
 	ro := build_tape_opts(opts, allow_parallel = opts.runner != nil && opts.runner.threads > 0)
@@ -153,7 +157,7 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			if track_stats {
 				tot_nodes += u64(len(docs[i].nodes))
 			}
-			matched, wrong, perr := eval_predicate_doc(&docs[i], cw, meta, opts, &pred_heap, &pred_heap_ready)
+			matched, wrong, perr := eval_predicate_doc(&docs[i], cw, meta, opts, &pred_heap, &pred_heap_ready, &res.saw_str_num_cmp)
 			is_tainted := perr == .Tainted
 			if wrong || is_tainted {
 				if is_tainted && (res.emitted > 0 || (!opts.rerun_whole_on_taint && !dec.rerun_safe)) {
@@ -216,12 +220,13 @@ eval_compare_doc :: #force_inline proc(
 	opts: ^Exec_Options,
 	pred_heap: ^query.Heap,
 	pred_heap_ready: ^bool,
+	saw_str_num: ^bool = nil,
 ) -> (matched: bool, wrong_kind: bool, err: Exec_Error) {
-	if m, w, e, handled := eval_simple_compare_fast(doc, cmp, opts.read.dups, opts.allocator); handled {
+	if m, w, e, handled := eval_simple_compare_fast(doc, cmp, opts.read.dups, opts.allocator, saw_str_num); handled {
 		return m, w, e
 	}
 	ensure_pred_heap(pred_heap, pred_heap_ready, opts.allocator, opts.read.seed)
-	return eval_simple_compare(pred_heap, doc, cmp^)
+	return eval_simple_compare(pred_heap, doc, cmp^, saw_str_num)
 }
 
 @(private)
@@ -232,21 +237,22 @@ eval_predicate_doc :: proc(
 	opts: ^Exec_Options,
 	pred_heap: ^query.Heap,
 	pred_heap_ready: ^bool,
+	saw_str_num: ^bool = nil,
 ) -> (matched: bool, wrong_kind: bool, err: Exec_Error) {
-	if cw.cmp.op == .None {
-		if len(cw.pred_ops) > 0 {
-			return eval_cond_op(doc, cw.pred_ops, len(cw.pred_ops) - 1, opts, pred_heap, pred_heap_ready)
-		}
-		if opts.pred_eval == nil {
-			if cw.num_pred.active {
-				return false, true, .None
-			}
-			return false, false, .Unsupported
-		}
-		m, e := opts.pred_eval(opts.pred_ctx, doc, meta)
-		return m, false, e
+	if cmp, is_single := query.conditional_single_cmp(cw); is_single {
+		return eval_compare_doc(doc, cmp, opts, pred_heap, pred_heap_ready, saw_str_num)
 	}
-	return eval_compare_doc(doc, &cw.cmp, opts, pred_heap, pred_heap_ready)
+	if len(cw.pred_ops) > 0 {
+		return eval_cond_op(doc, cw.pred_ops, len(cw.pred_ops) - 1, opts, pred_heap, pred_heap_ready, saw_str_num = saw_str_num)
+	}
+	if opts.pred_eval == nil {
+		if cw.num_pred.active {
+			return false, true, .None
+		}
+		return false, false, .Unsupported
+	}
+	m, e := opts.pred_eval(opts.pred_ctx, doc, meta)
+	return m, false, e
 }
 
 @(private)
@@ -390,6 +396,7 @@ eval_cond_op :: proc(
 	pred_heap: ^query.Heap,
 	pred_heap_ready: ^bool,
 	depth := 0,
+	saw_str_num: ^bool = nil,
 ) -> (matched: bool, wrong_kind: bool, err: Exec_Error) {
 	if idx < 0 || idx >= len(ops) || depth > query.MAX_COND_OPS {
 		return false, true, .None
@@ -399,7 +406,7 @@ eval_cond_op :: proc(
 	case .None:
 		return false, true, .None
 	case .Compare:
-		return eval_compare_doc(doc, &op.cmp, opts, pred_heap, pred_heap_ready)
+		return eval_compare_doc(doc, &op.cmp, opts, pred_heap, pred_heap_ready, saw_str_num)
 	case .Contains:
 		if m, w, e, handled := eval_cond_contains_fast(doc, &op.cmp, opts.read.dups, opts.allocator); handled {
 			return m, w, e
@@ -413,19 +420,19 @@ eval_cond_op :: proc(
 		ensure_pred_heap(pred_heap, pred_heap_ready, opts.allocator, opts.read.seed)
 		return eval_cond_truthy_slow(pred_heap, doc, op.cmp)
 	case .And:
-		lm, lw, le := eval_cond_op(doc, ops, int(op.left), opts, pred_heap, pred_heap_ready, depth + 1)
+		lm, lw, le := eval_cond_op(doc, ops, int(op.left), opts, pred_heap, pred_heap_ready, depth + 1, saw_str_num)
 		if lw || le != .None || !lm {
 			return false, lw, le
 		}
-		return eval_cond_op(doc, ops, int(op.right), opts, pred_heap, pred_heap_ready, depth + 1)
+		return eval_cond_op(doc, ops, int(op.right), opts, pred_heap, pred_heap_ready, depth + 1, saw_str_num)
 	case .Or:
-		lm, lw, le := eval_cond_op(doc, ops, int(op.left), opts, pred_heap, pred_heap_ready, depth + 1)
+		lm, lw, le := eval_cond_op(doc, ops, int(op.left), opts, pred_heap, pred_heap_ready, depth + 1, saw_str_num)
 		if lw || le != .None || lm {
 			return lm, lw, le
 		}
-		return eval_cond_op(doc, ops, int(op.right), opts, pred_heap, pred_heap_ready, depth + 1)
+		return eval_cond_op(doc, ops, int(op.right), opts, pred_heap, pred_heap_ready, depth + 1, saw_str_num)
 	case .Not:
-		lm, lw, le := eval_cond_op(doc, ops, int(op.left), opts, pred_heap, pred_heap_ready, depth + 1)
+		lm, lw, le := eval_cond_op(doc, ops, int(op.left), opts, pred_heap, pred_heap_ready, depth + 1, saw_str_num)
 		if lw || le != .None {
 			return false, lw, le
 		}
@@ -499,6 +506,7 @@ eval_simple_compare_fast :: proc(
 	cmp: ^query.Simple_Compare,
 	dups: tape.Duplicates = .Default,
 	alloc := context.allocator,
+	saw_str_num: ^bool = nil,
 ) -> (matched: bool, wrong_kind: bool, err: Exec_Error, handled: bool) {
 	cur, is_null, wk, rerr, ok := resolve_simple_path(doc, cmp, dups, alloc)
 	if !ok || wk || rerr != .None {
@@ -521,6 +529,9 @@ eval_simple_compare_fast :: proc(
 			return eq if cmp.op == .Eq else !eq, false, .None, true
 		case .String, .Plain:
 			if lit_type != .String {
+				if cmp.sql_nulls && lit_type == .Number && saw_str_num != nil {
+					saw_str_num^ = true
+				}
 				return cmp.op == .Ne, false, .None, true
 			}
 			lit_s := query.text_of(cmp.literal)
@@ -533,6 +544,9 @@ eval_simple_compare_fast :: proc(
 			}
 		case .Number:
 			if lit_type != .Number {
+				if cmp.sql_nulls && lit_type == .String && saw_str_num != nil {
+					saw_str_num^ = true
+				}
 				return cmp.op == .Ne, false, .None, true
 			}
 			if res, rok := compare_number_node_literal(doc, cur, cmp.literal); rok {
@@ -725,6 +739,7 @@ eval_simple_compare :: proc(
 	h: ^query.Heap,
 	doc: ^tape.Document,
 	cmp: query.Simple_Compare,
+	saw_str_num: ^bool = nil,
 ) -> (matched: bool, wrong_kind: bool, err: Exec_Error) {
 	cur, wk, rerr := resolve_heap_path(h, doc, cmp)
 	if wk || rerr != .None {
@@ -736,6 +751,9 @@ eval_simple_compare :: proc(
 		ct, lt := query.type_of(cur), query.type_of(cmp.literal)
 		if ct == .Null || ct == .Absent || lt == .Null || lt == .Absent {
 			return false, false, .None
+		}
+		if saw_str_num != nil && ((ct == .String && lt == .Number) || (ct == .Number && lt == .String)) {
+			saw_str_num^ = true
 		}
 		if cmp.op != .Eq && cmp.op != .Ne {
 			same_type := ct == lt || ((ct == .True || ct == .False) && (lt == .True || lt == .False))

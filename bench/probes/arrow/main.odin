@@ -149,7 +149,7 @@ bench_build :: proc(c: ^Build_Case) -> u64 {
 	if err != nil {
 		probe_fail("arrow probe: build failed: %v", err)
 	}
-	defer arrow.destroy(&doc)
+	defer tape.destroy(&doc)
 	return u64(len(doc.nodes)) * 31 + doc.root_close * 17 + u64(len(doc.src)) + 1
 }
 
@@ -159,7 +159,7 @@ parity_build :: proc(c: ^Build_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer arrow.destroy(&doc)
+	defer tape.destroy(&doc)
 	return fmt.tprintf("nodes=%d root_close=%d", len(doc.nodes), doc.root_close)
 }
 
@@ -168,58 +168,52 @@ parity_build :: proc(c: ^Build_Case) -> string {
 // ---------------------------------------------------------------------------
 
 Scan_Case :: struct {
-	src:       []u8,
-	spec:      arrow.Spec,
-	demand:    tape.Demand,
-	want_cols: int,
+	src:    []u8,
+	spec:   arrow.Spec,
+	demand: tape.Demand,
 }
 
 @(private = "file")
 bench_scan :: proc(c: ^Scan_Case) -> u64 {
-	stats: arrow.Scan_Stats
-	doc, err := arrow.scan_with_stats(c.src, &c.demand, c.spec, {}, {}, &stats, context.allocator)
+	doc, err := arrow.scan(c.src, &c.demand, c.spec, {}, {}, context.allocator)
 	if err != nil {
 		probe_fail("arrow probe: scan failed: %v", err)
 	}
-	defer arrow.destroy(&doc)
-	if c.want_cols > 0 && stats.columns_read != c.want_cols {
-		probe_fail("arrow probe: expected %d columns read, got %d", c.want_cols, stats.columns_read)
-	}
-	rd := arrow.Reader{doc = &doc}
+	defer tape.destroy(&doc)
+	rd := tape.Reader{doc = &doc}
 	ans_total: u64
 	for pi in 0 ..< len(c.demand.paths) {
 		cnt := int(doc.partial.starts[pi + 1] - doc.partial.starts[pi])
 		ans_total += u64(cnt)
 		if cnt > 0 {
-			n0, p0, _ := arrow.answer(rd, pi, 0)
+			n0, p0, _ := tape.answer(rd, pi, 0)
 			if p0 == .Found {
 				ans_total += u64(n0) * 7
 			}
 		}
 	}
-	return u64(len(doc.nodes)) * 31 + ans_total * 17 + u64(stats.columns_read) + 1
+	return u64(len(doc.nodes)) * 31 + ans_total * 17 + 1
 }
 
 @(private = "file")
 parity_scan :: proc(c: ^Scan_Case) -> string {
-	stats: arrow.Scan_Stats
-	doc, err := arrow.scan_with_stats(c.src, &c.demand, c.spec, {}, {}, &stats, context.allocator)
+	doc, err := arrow.scan(c.src, &c.demand, c.spec, {}, {}, context.allocator)
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer arrow.destroy(&doc)
+	defer tape.destroy(&doc)
 	found := 0
-	rd := arrow.Reader{doc = &doc}
+	rd := tape.Reader{doc = &doc}
 	for pi in 0 ..< len(c.demand.paths) {
 		cnt := int(doc.partial.starts[pi + 1] - doc.partial.starts[pi])
 		for k in 0 ..< cnt {
-			_, p, _ := arrow.answer(rd, pi, k)
+			_, p, _ := tape.answer(rd, pi, k)
 			if p == .Found {
 				found += 1
 			}
 		}
 	}
-	return fmt.tprintf("nodes=%d found=%d cols=%d/%d rows=%d", len(doc.nodes), found, stats.columns_read, stats.columns_total, stats.rows_read)
+	return fmt.tprintf("nodes=%d found=%d", len(doc.nodes), found)
 }
 
 // ---------------------------------------------------------------------------
@@ -333,12 +327,12 @@ main :: proc() {
 	) {
 		csv_full := read_fixture(fixtures, "table.csv")
 		csv_slice := slice_rows_prefix(csv_full, TABLE_MAX_BYTES)
-		table_doc, berr := dsv.build(csv_slice, .Csv, {format = dsv.Dsv_Options{infer = true}}, context.allocator)
+		table_doc, berr := dsv.build(csv_slice, .Csv, {format = tape.Dsv_Options{infer = true}}, context.allocator)
 		if berr != nil {
 			probe_fail("arrow probe: dsv.build table.csv failed: %v", berr)
 		}
 		defer {
-			dsv.destroy(&table_doc)
+			tape.destroy(&table_doc)
 			delete(csv_full)
 		}
 
@@ -361,22 +355,22 @@ main :: proc() {
 			if bench.selected("scan_table_two_cols") {
 				p_id := [2]tape.Step{tape.All{}, tape.Name("id")}
 				p_price := [2]tape.Step{tape.All{}, tape.Name("price")}
-				dem, derr := arrow.demand_of([][]tape.Step{p_id[:], p_price[:]}, allocator = context.allocator)
+				dem, derr := tape.demand_of([][]tape.Step{p_id[:], p_price[:]}, allocator = context.allocator)
 				if derr != nil {
 					probe_fail("arrow probe: demand_of scan_table_two_cols failed: %v", derr)
 				}
-				defer arrow.destroy(&dem)
-				c := Scan_Case{src = ipc_file, spec = .File, demand = dem, want_cols = 2}
+				defer tape.destroy(&dem)
+				c := Scan_Case{src = ipc_file, spec = .File, demand = dem}
 				bench.run_with("scan_table_two_cols", len(ipc_file), &c, bench_scan, parity_scan)
 			}
 			if bench.selected("records_scan_table") {
 				p_id := [1]tape.Step{tape.Name("id")}
 				p_code := [1]tape.Step{tape.Name("code")}
-				dem, derr := arrow.demand_of([][]tape.Step{p_id[:], p_code[:]}, allocator = context.allocator)
+				dem, derr := tape.demand_of([][]tape.Step{p_id[:], p_code[:]}, allocator = context.allocator)
 				if derr != nil {
 					probe_fail("arrow probe: demand_of records_scan_table failed: %v", derr)
 				}
-				defer arrow.destroy(&dem)
+				defer tape.destroy(&dem)
 				c := Records_Scan_Case{src = ipc_file, spec = .File, demand = dem}
 				bench.run_with("records_scan_table", len(ipc_file), &c, bench_records_scan, parity_records_scan)
 			}
@@ -426,7 +420,7 @@ main :: proc() {
 		if jerr != nil {
 			probe_fail("arrow probe: json.build nested failed: %v", jerr)
 		}
-		defer json.destroy(&nested_doc)
+		defer tape.destroy(&nested_doc)
 
 		if bench.selected("build_nested") {
 			ipc_nested := encode_arrow(&nested_doc, .File, {batch_rows = NESTED_BATCH_ROWS})

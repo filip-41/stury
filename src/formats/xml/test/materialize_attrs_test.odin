@@ -30,7 +30,7 @@ materialize_attrs_xml_shapes_comments_and_oom :: proc(t: ^testing.T) {
 	for tc in cases {
 		doc, berr := xml.build(transmute([]u8)tc.xml_src)
 		testing.expectf(t, berr == nil, "build %q failed: %v", tc.xml_src, berr)
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		merr := write.materialize_attrs(&doc)
 		testing.expectf(t, merr == nil, "materialize_attrs %q failed: %v", tc.xml_src, merr)
@@ -48,7 +48,7 @@ materialize_attrs_xml_shapes_comments_and_oom :: proc(t: ^testing.T) {
 		src := `<!-- top --><r a="1"><!-- inner -->hi</r>`
 		doc, berr := xml.build(transmute([]u8)src)
 		testing.expect_value(t, berr, tape.Error(nil))
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		testing.expect_value(t, write.materialize_attrs(&doc), tape.Error(nil))
 		testing.expect(t, .Attribute not_in doc.present)
@@ -74,7 +74,7 @@ materialize_attrs_xml_shapes_comments_and_oom :: proc(t: ^testing.T) {
 		strings.write_string(&sb, ">text</r>")
 		doc, berr := xml.build(transmute([]u8)strings.to_string(sb))
 		testing.expect_value(t, berr, tape.Error(nil))
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, write.materialize_attrs(&doc), tape.Error(nil))
 		out, _, werr := json.write(&doc, .Json)
 		testing.expect_value(t, werr, json.Write_Error(nil))
@@ -87,7 +87,7 @@ materialize_attrs_xml_shapes_comments_and_oom :: proc(t: ^testing.T) {
 		src := `<r a="1"><c>hi</c></r>`
 		doc, berr := xml.build(transmute([]u8)src)
 		testing.expect_value(t, berr, tape.Error(nil))
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		orig_nodes := len(doc.nodes)
 		orig_facts := len(doc.facts)
 
@@ -114,7 +114,7 @@ xml_write_at_attr_guards_ns_and_facts :: proc(t: ^testing.T) {
 	}) {
 		jdoc, jerr := json.build(transmute([]u8)bad)
 		testing.expectf(t, jerr == nil, "build %q: %v", bad, jerr)
-		defer json.destroy(&jdoc)
+		defer tape.destroy(&jdoc)
 		out, _, werr := xml.write(&jdoc)
 		defer delete(out)
 		r, is_ref := werr.(xml.Refused)
@@ -125,7 +125,7 @@ xml_write_at_attr_guards_ns_and_facts :: proc(t: ^testing.T) {
 	{
 		cdoc, cerr := dsv.build(transmute([]u8)string("@a,b\n1,2\n"), .Csv)
 		testing.expect_value(t, cerr, tape.Error(nil))
-		defer dsv.destroy(&cdoc)
+		defer tape.destroy(&cdoc)
 		out, _, werr := xml.write(&cdoc, .Xml, {format = tape.Xml_Options{root = "rows"}})
 		defer delete(out)
 		r, is_ref := werr.(xml.Refused)
@@ -136,7 +136,7 @@ xml_write_at_attr_guards_ns_and_facts :: proc(t: ^testing.T) {
 	{
 		jdoc, jerr := json.build(transmute([]u8)string(`{"r":{/* attr note */ "@a":"1","b":"2"}}`), .Jsonc)
 		testing.expect_value(t, jerr, tape.Error(nil))
-		defer json.destroy(&jdoc)
+		defer tape.destroy(&jdoc)
 		out, dropped, werr := xml.write(&jdoc)
 		defer delete(out)
 		testing.expect_value(t, werr, xml.Write_Error(nil))
@@ -149,7 +149,7 @@ xml_write_at_attr_guards_ns_and_facts :: proc(t: ^testing.T) {
 		src := `<r xmlns:p="urn:x" p:a="1"><p:c p:b="2">hi</p:c></r>`
 		xdoc, xerr := xml.build(transmute([]u8)src)
 		testing.expect_value(t, xerr, tape.Error(nil))
-		defer xml.destroy(&xdoc)
+		defer tape.destroy(&xdoc)
 		testing.expect_value(t, write.materialize_attrs(&xdoc), tape.Error(nil))
 		out, dropped, werr := xml.write(&xdoc)
 		defer delete(out)

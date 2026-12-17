@@ -38,13 +38,6 @@ run_all :: proc() -> i32 {
 	if rc := check_build(); rc != 0 { return rc }
 	wu.reset()
 
-	src_find := wu.bytes("resource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n  count = 2\n}\n")
-	if rc := wu.check_find(hcl.find, {
-		{src = src_find, path = {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("ami")}, want_str = `"ami-123"`},
-		{src = src_find, path = {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("nope")}, want = .Missing},
-	}); rc != 0 { return rc }
-	wu.reset()
-
 	if rc := wu.check_scan(hcl.scan, wu.bytes("locals {\n  host = \"localhost\"\n  port = 8080\n}\n"), .Hcl, {tape.Name("locals"), tape.Name("port")}, 40, want_text = "8080"); rc != 0 { return rc }
 	wu.reset()
 

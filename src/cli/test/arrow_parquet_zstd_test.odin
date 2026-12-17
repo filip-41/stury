@@ -65,7 +65,7 @@ cli_arrow_parquet_convert_query_check_diff_schema_and_explain :: proc(t: ^testin
 	testing.expect_value(t, rinf.code, 0)
 	sc_f := write_tmp_file(t, dir, "cities.schema.json", transmute([]u8)rinf.stdout); defer delete(sc_f)
 
-	rschk := invoke({"schema", "check", "--schema", sc_f, af_f}); defer run_out_destroy(&rschk)
+	rschk := invoke({"check", "--schema", sc_f, af_f}); defer run_out_destroy(&rschk)
 	testing.expect_value(t, rschk.code, 0)
 
 	// 6. `--explain` shows `Apache Parquet`, `framing: elements`, and column-pruned direct/record route on stderr!

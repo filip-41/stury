@@ -118,7 +118,7 @@ add_hook :: proc(reg: ^Registry, list: ^[dynamic]$X, x: X, replace: bool) -> run
 	entry := x; entry.field = kept(reg, x.field) or_return; _, err := append(list, entry); return err
 }
 
-// Options for `compile_with_opts`.
+// Options for `compile`.
 Compile_Options :: struct {
 	// The struct tag key a format reads wire names under, the shared `"stury"` key when empty. A member with no tag under it
 	// is read under `"stury"`.
@@ -145,12 +145,7 @@ model_view :: #force_inline proc "contextless" (m: ^Model($T)) -> Model_View {
 }
 
 @(require_results)
-compile :: proc(reg: ^Registry, $T: typeid, tag := "", allocator := context.allocator) -> (m: Model(T), err: Error) {
-	return compile_with_opts(reg, T, Compile_Options{tag = tag}, allocator)
-}
-
-@(require_results)
-compile_with_opts :: proc(reg: ^Registry, $T: typeid, opts := Compile_Options{}, allocator := context.allocator) -> (m: Model(T), err: Error) {
+compile :: proc(reg: ^Registry, $T: typeid, opts := Compile_Options{}, allocator := context.allocator) -> (m: Model(T), err: Error) {
 	tag := opts.tag if opts.tag != "" else SHARED_TAG
 	m.allocator, m.const_ready = allocator, true
 	mem.dynamic_arena_init(&m.constants, allocator, allocator)
@@ -159,7 +154,7 @@ compile_with_opts :: proc(reg: ^Registry, $T: typeid, opts := Compile_Options{},
 	scratch_arena: mem.Dynamic_Arena; mem.dynamic_arena_init(&scratch_arena, allocator, allocator); defer mem.dynamic_arena_destroy(&scratch_arena)
 	scratch := mem.dynamic_arena_allocator(&scratch_arena)
 	defaults := copied_defaults(reg, mem.dynamic_arena_allocator(&m.constants), scratch) or_return
-	m.plan = build_type_plan(reg, T, tag,defaults, opts.validators, opts.defer_validators, allocator, scratch) or_return
+	m.plan = build_type_plan(reg, T, tag, defaults, opts.validators, opts.defer_validators, allocator, scratch) or_return
 	m.judging = judging_of(reg, &m.plan, allocator, scratch) or_return
 	if m.judging != nil { m.plan.can_stream = false }
 	return m, nil
@@ -175,7 +170,7 @@ unknown_member :: proc(reg: ^Registry) -> Error {
 	return nil
 }
 
-destroy :: proc { registry_destroy, model_destroy, problem_destroy, sink_destroy, fields_set_destroy, error_destroy, validator_registry_destroy, schema_validators_destroy, migration_plan_destroy, schema_compat_destroy, partial_destroy }
+destroy :: proc { registry_destroy, model_destroy, sink_destroy, fields_set_destroy, error_destroy, validator_registry_destroy, migration_plan_destroy, partial_destroy }
 
 registry_destroy :: proc(reg: ^Registry) {
 	if reg == nil { return }

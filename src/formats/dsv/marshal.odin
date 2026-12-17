@@ -27,7 +27,7 @@ marshal :: proc(value: ^$T, spec := Spec.Csv, opts := Write_Options{}, plan: ^Pl
 // sink may hold a prefix of the text.
 marshal_to :: proc(sink: io.Writer, value: ^$T, spec := Spec.Csv, opts := Write_Options{}, plan: ^Plan = nil, allocator := context.allocator) -> Write_Error {
 	if sink.procedure == nil {
-		return Bad_Option{"sink"}
+		return tape.Bad_Option{"sink"}
 	}
 	_, err := marshal_run(value, T, spec, opts, plan, sink, allocator)
 	return err

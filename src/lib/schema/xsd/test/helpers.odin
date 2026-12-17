@@ -16,28 +16,24 @@ import "stury:formats/xml"
 Compiled :: struct {
 	description: rules.Description,
 	plan:        check.Plan,
-	meta:        xsd.Schema_Meta,
 	allocator:   runtime.Allocator,
 }
 
 @(private = "file")
-finish_compiled :: proc(d: rules.Description, meta: xsd.Schema_Meta, allocator: runtime.Allocator) -> (^Compiled, xsd.Error) {
+finish_compiled :: proc(d: rules.Description, allocator: runtime.Allocator) -> (^Compiled, xsd.Error) {
 	d := d
-	meta := meta
 	plan, cerr := check.compile(&d, allocator)
 	if cerr.kind != .None {
 		rules.description_destroy(&d)
-		xsd.schema_meta_destroy(&meta)
 		return nil, {kind = .No_Memory if cerr.kind == .No_Memory else .Bad_Check, message = "check.compile failed"}
 	}
 	c, aerr := new(Compiled, allocator)
 	if aerr != nil {
 		check.plan_destroy(&plan)
 		rules.description_destroy(&d)
-		xsd.schema_meta_destroy(&meta)
 		return nil, {kind = .No_Memory, message = "out of memory"}
 	}
-	c^ = {description = d, plan = plan, meta = meta, allocator = allocator}
+	c^ = {description = d, plan = plan, allocator = allocator}
 	return c, {}
 }
 
@@ -51,24 +47,21 @@ compile_xsd :: proc(src: []u8, opts := xsd.Compile_Options{}, allocator := conte
 		return nil, {kind = .Syntax, message = "malformed XML"}
 	}
 	defer tape.destroy_document(&doc)
-	meta: xsd.Schema_Meta
-	d, err := xsd.compile_xsd(&doc, opts, allocator, &meta)
+	d, err := xsd.compile_xsd(&doc, opts, allocator)
 	if err.kind != .None { return nil, err }
-	return finish_compiled(d, meta, allocator)
+	return finish_compiled(d, allocator)
 }
 
 compile_dtd :: proc(src: []u8, opts := xsd.Compile_Options{}, allocator := context.allocator) -> (^Compiled, xsd.Error) {
-	meta: xsd.Schema_Meta
-	d, err := xsd.compile_dtd(src, opts, allocator, &meta)
+	d, err := xsd.compile_dtd(src, opts, allocator)
 	if err.kind != .None { return nil, err }
-	return finish_compiled(d, meta, allocator)
+	return finish_compiled(d, allocator)
 }
 
 destroy :: proc(c: ^Compiled) {
 	if c == nil { return }
 	check.plan_destroy(&c.plan)
 	rules.description_destroy(&c.description)
-	xsd.schema_meta_destroy(&c.meta)
 	free(c, c.allocator)
 }
 
@@ -127,7 +120,7 @@ expect_xml :: proc(t: ^testing.T, c: ^Compiled, text: string, want: bool, infer 
 	src := transmute([]u8)text
 	if !arrays_schema {
 		xopts := tape.Xml_Options{infer = infer}
-		rs := xml.check(src, &c.plan, xml_opts = xopts)
+		rs := xml.check(src, &c.plan, opts = {format = xopts})
 		testing.expectf(t, rs.valid == want, "xml stream %s: valid=%v (%v), want %v", text, rs.valid, rs.err.kind, want, loc = loc)
 		check.result_destroy(&rs)
 	}

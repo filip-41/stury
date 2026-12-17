@@ -228,7 +228,7 @@ pieces_judge_the_text_past_a_limit :: proc(t: ^testing.T) {
 	}
 }
 
-// A text of many short escaped keys, with escaped values around them, cut at every byte: the builds, finds and scans in
+// A text of many short escaped keys, with escaped values around them, cut at every byte: the builds and scans in
 // pieces give the whole read's, wherever a key lies against a window's end.
 @(test)
 pieces_read_short_escaped_keys_as_whole_reads :: proc(t: ^testing.T) {
@@ -392,14 +392,12 @@ scans_in_pieces_hold_a_bounded_window :: proc(t: ^testing.T) {
 Read_Kind :: enum {
 	Validate,
 	Build,
-	Find,
 	Scan,
 }
 
 @(private = "file")
 Budgeted :: struct {
 	kind:   Read_Kind,
-	path:   []tape.Step,
 	demand: ^tape.Demand,
 	err:    tape.Error,
 }
@@ -414,7 +412,7 @@ read_in_pieces_within :: proc(src: []u8, cuts: []int, kind: Read_Kind, memory: u
 	if derr != nil {
 		return derr
 	}
-	got := Budgeted{kind, path, &demand, nil}
+	got := Budgeted{kind, &demand, nil}
 	context.user_ptr = &got
 	p: tape.Pieces
 	defer tape.destroy(&p)
@@ -427,8 +425,6 @@ read_in_pieces_within :: proc(src: []u8, cuts: []int, kind: Read_Kind, memory: u
 			doc, err := r.reads.build(r.f, window, opts, context.allocator)
 			tape.destroy(&doc)
 			g.err = err
-		case .Find:
-			_, g.err = r.reads.find(r.f, window, g.path, {}, opts, context.allocator)
 		case .Scan:
 			doc, err := r.reads.scan(r.f, window, g.demand, {}, opts, context.allocator)
 			tape.destroy(&doc)
@@ -512,11 +508,9 @@ long_token_agrees :: proc(t: ^testing.T, src: []u8, spec: json.Spec, paths: [][]
 	}
 	r := testkit.Piece_Run{src, json.reads(spec), json.as(spec), {}, cuts[:]}
 	Got :: struct {
-		doc:    tape.Document,
-		answer: tape.Span_Answer,
-		err:    tape.Error,
-		path:   []tape.Step,
-		d:      ^tape.Demand,
+		doc: tape.Document,
+		err: tape.Error,
+		d:   ^tape.Demand,
 	}
 	whole, werr := json.build(src, spec, {})
 	got: Got
@@ -532,19 +526,6 @@ long_token_agrees :: proc(t: ^testing.T, src: []u8, spec: json.Spec, paths: [][]
 	tape.destroy(&p)
 	tape.destroy(&whole)
 	delete(window)
-	for path in paths {
-		want, ferr := json.find(src, path, spec, {}, {})
-		got.path = path
-		found := testkit.feed(r, &p, proc(window: []u8, r: testkit.Piece_Run, opts: tape.Options) -> bool {
-			g := (^Got)(context.user_ptr)
-			g.answer, g.err = r.reads.find(r.f, window, g.path, {}, opts, context.allocator)
-			return g.err == nil
-		})
-		defer delete(found)
-		ok := ferr == nil && got.err == nil && got.answer == want && want.outcome == .Found && string(p.text) == string(src[want.lo:want.hi])
-		testing.expectf(t, ok, "%s %v: find %v: %v %v, whole %v %v", name, spec, path, got.answer, got.err, want, ferr)
-		tape.destroy(&p)
-	}
 	d, derr := tape.demand_of(paths, nil, nil, spec != .Json)
 	defer tape.destroy(&d)
 	want, serr := json.scan(src, &d, spec, {}, {})
@@ -863,17 +844,28 @@ records_in_pieces_read_a_window_at_a_time :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	text := fmt.tprintf("{{\"a\":1}}\n%s{{\"a\":[2]}}\n{{\"b\":3}}\n", strings.repeat(" ", 600, context.temp_allocator))
 	src := transmute([]u8)text
-	p := json.Pieces{allocator = context.allocator}
-	defer json.destroy(&p)
+	p := tape.Pieces{allocator = context.allocator}
+	defer tape.destroy(&p)
 	r := json.records_open(src[:100], .Lines, .Json, {pieces = &p})
+	defer tape.destroy_records(&r)
+	dem, _ := tape.demand_of({{tape.Name("a")}})
+	defer tape.destroy_demand(&dem)
 	got := make([dynamic]string, context.temp_allocator)
 	keeps := make([dynamic]u64, context.temp_allocator)
 	for {
 		out: [4]tape.Record
-		answers: [4]tape.Span_Answer
-		n := json.records_find(&r, {tape.Name("a")}, out[:], answers[:])
-		for a in answers[:n] {
-			append(&got, string(src[a.lo:a.hi]) if a.outcome == .Found else "missing")
+		docs: [4]tape.Document
+		n := json.records_scan(&r, &dem, out[:], docs[:])
+		for &d in docs[:n] {
+			at, pres, _ := tape.answer({doc = &d}, 0, 0)
+			if pres == .Found {
+				b := strings.builder_make(context.temp_allocator)
+				testkit.render_node(&b, &d, int(at))
+				append(&got, strings.to_string(b))
+			} else {
+				append(&got, "missing")
+			}
+			tape.destroy(&d)
 		}
 		if !p.more { break }
 		append(&keeps, p.keep)

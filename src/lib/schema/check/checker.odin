@@ -314,9 +314,9 @@ REGEX_STACK_ROOM :: 2048
 run_regex_search :: proc(h: ^Checker, re: ^regex.Regex, text: string) -> (found: bool, ok: bool) {
 	ready_automaton(h.plan, re)
 	room: [REGEX_STACK_ROOM]u8 = ---
-	sa: regex.Spill_Arena = ---
-	regex.spill_arena_init(&sa, room[:], h.scratch)
-	sc, merr := regex.scratch_make(regex.spill_allocator(&sa))
+	sa: hook.Spill_Arena = ---
+	hook.spill_arena_init(&sa, room[:], h.scratch)
+	sc, merr := regex.scratch_make(hook.spill_allocator(&sa))
 	if merr.kind != .None {
 		h.fatal = .No_Memory
 		return false, false
@@ -335,13 +335,13 @@ run_regex_search :: proc(h: ^Checker, re: ^regex.Regex, text: string) -> (found:
 run_judge_string :: proc(h: ^Checker, l: ^rules.Leaf, text: string) -> (fails: rules.Failures, ok: bool) {
 	sc_ptr: ^regex.Scratch
 	room: [REGEX_STACK_ROOM]u8 = ---
-	sa: regex.Spill_Arena = ---
+	sa: hook.Spill_Arena = ---
 	sc: regex.Scratch
 	if l.pattern != nil {
 		ready_automaton(h.plan, l.pattern)
-		regex.spill_arena_init(&sa, room[:], h.scratch)
+		hook.spill_arena_init(&sa, room[:], h.scratch)
 		merr: regex.Error
-		sc, merr = regex.scratch_make(regex.spill_allocator(&sa))
+		sc, merr = regex.scratch_make(hook.spill_allocator(&sa))
 		if merr.kind != .None {
 			h.fatal = .No_Memory
 			return {}, false

@@ -16,7 +16,9 @@ Spec :: enum u8 {
 Options :: tape.Options
 
 ID :: tape.FORMAT_ID_DOTENV
+@(private)
 CAPS :: tape.Caps{}
+@(private)
 FACTS :: tape.COMMENTS + {.Style}
 
 @(private, rodata)
@@ -44,7 +46,12 @@ as :: proc "contextless" (spec := Spec.Dotenv) -> ^tape.Format {
 
 // The runtime read dispatch table of `spec`, or nil for a `spec` out of range.
 reads :: proc "contextless" (spec := Spec.Dotenv) -> ^tape.Reads {
-	return tape.format_reads(Spec, ID, validate, build, find, scan, Records, records_open, records_validate, records_find, records_scan) if spec <= max(Spec) else nil
+	return tape.format_reads(Spec, ID, validate, build, scan, Records, records_open, records_validate, records_next, records_scan) if spec <= max(Spec) else nil
+}
+
+// Writes the message of `err` for `src` into `buf` and returns it, led by its line and column.
+error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> string {
+	return tape.error_message(buf, err, src, as(.Dotenv))
 }
 
 // Validates `src` as dotenv with zero heap allocations.
@@ -77,22 +84,6 @@ build :: #force_inline proc(src: []u8, spec := Spec.Dotenv, opts := Options{}, a
 	return build_as(src, false, opts, allocator)
 }
 
-// Finds the value `path` reaches in `src` without building a document.
-// With `opts.dups == .First` and `read.stop_early == true`, stops immediately upon matching without reading the rest of `src`.
-@(require_results)
-find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Dotenv, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	if spec > max(Spec) {
-		return {}, tape.Bad_Option{"spec"}
-	}
-	if opts.pieces != nil {
-		return {}, tape.Bad_Option{"pieces"}
-	}
-	if walk_lax(opts) {
-		return find_as(src, path, true, read, opts, allocator)
-	}
-	return find_as(src, path, false, read, opts, allocator)
-}
-
 // Builds a partial `tape.Document` containing only the nodes reached by `demand`.
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Dotenv, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
@@ -106,30 +97,6 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Dotenv,
 		return scan_as(src, demand, true, read, opts, allocator)
 	}
 	return scan_as(src, demand, false, read, opts, allocator)
-}
-
-// Walks `src` as dotenv directly into hook `h` (`on`) in a single zero-allocation pass.
-walk :: proc(
-	src: []u8,
-	$S: Spec,
-	opts: Options,
-	h: ^$H,
-	regs: ^hook.Regs,
-	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-	allocator := context.allocator,
-) -> (root_close: u64, err: tape.Error, tolerated: bool) {
-	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
-	if e := tape.options_refused(&FORMATS[S], opts); e != nil {
-		return 0, e, false
-	}
-	if opts.pieces != nil {
-		return 0, tape.Bad_Option{"pieces"}, false
-	}
-	ctx := context
-	if walk_lax(opts) {
-		return walk_text(src, true, opts, h, regs, allocator, &ctx, on)
-	}
-	return walk_text(src, false, opts, h, regs, allocator, &ctx, on)
 }
 
 @(private)
@@ -153,14 +120,6 @@ build_as :: #force_no_inline proc(src: []u8, $LAX: bool, opts: Options, caller: 
 	}
 	doc, err := ops_build.read_build(src, &FORMATS[.Dotenv], &RULES, opts, caller, node_bound, w, ops_build.builder_finish_dups)
 	return spelled_present(doc, err)
-}
-
-@(private = "file")
-find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	w :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, LAX, opts, h, regs, a, ctx, ops_build.finder_key_skip_hook)
-	}
-	return ops_build.read_find(src, path, &FORMATS[.Dotenv], read, opts, caller, nil, nil, w)
 }
 
 @(private = "file")

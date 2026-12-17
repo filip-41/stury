@@ -4,11 +4,16 @@ import "base:runtime"
 
 // W3C XPath 1.0 AST, compiled immutable `Program`, namespace bindings, and compile error types.
 
+@(private)
 DEFAULT_MAX_DEPTH :: 256
+@(private)
 MAX_COMPILE_DEPTH :: 512
+@(private)
 DEFAULT_MAX_STEPS :: u64(10_000_000)
 
+@(private)
 Expr_Id :: distinct i32
+@(private)
 NO_EXPR :: Expr_Id(-1)
 
 Ns_Binding :: struct {
@@ -21,6 +26,7 @@ Compile_Options :: struct {
 	namespaces: []Ns_Binding, // static prefix -> URI bindings baked into the compiled Program
 }
 
+@(private)
 Axis :: enum u8 {
 	Child,
 	Descendant,
@@ -37,6 +43,7 @@ Axis :: enum u8 {
 	Self,
 }
 
+@(private)
 Node_Test_Kind :: enum u8 {
 	Any,         // `*`
 	Name,        // `local` or `prefix:local`
@@ -48,6 +55,7 @@ Node_Test_Kind :: enum u8 {
 	Pi_Target,   // `processing-instruction('target')` (empty target matches none)
 }
 
+@(private)
 Step :: struct {
 	prefix:    string, // non-empty for `prefix:local` or `prefix:*`
 	name:      string, // local name for `.Name`, or PI target for `.Pi_Target`
@@ -57,6 +65,7 @@ Step :: struct {
 	test_kind: Node_Test_Kind,
 }
 
+@(private)
 Func_Id :: enum u8 {
 	Last,
 	Position,
@@ -87,6 +96,7 @@ Func_Id :: enum u8 {
 	Round,
 }
 
+@(private)
 Expr_Kind :: enum u8 {
 	Path,           // location path (`path.absolute`, `path.step_lo..+step_n`)
 	Filter,         // primary `filter.left` + `filter.pred_lo..+pred_n` + optional trailing `filter.step_lo..+step_n`
@@ -111,6 +121,7 @@ Expr_Kind :: enum u8 {
 	Var_Ref,        // `$lit.prefix:lit.str` or `$lit.str`
 }
 
+@(private)
 Expr_Payload :: struct #raw_union {
 	path: struct {
 		step_lo:  u32,
@@ -140,6 +151,7 @@ Expr_Payload :: struct #raw_union {
 	},
 }
 
+@(private)
 Expr :: struct {
 	using payload: Expr_Payload,
 	kind:          Expr_Kind,

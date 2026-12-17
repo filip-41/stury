@@ -15,10 +15,6 @@ import "stury:lib/core/tape"
 // which is printable ASCII with no escape. Every gap after a value has the same place in the grammar. The gap after an
 // open bracket has a different place and its own slot.
 
-// Whether the walk learns member gaps.
-@(private)
-GAPS :: #config(JSON_GAPS, true)
-
 // Rows in a walk's gap table.
 @(private)
 GAP_ROWS :: 64
@@ -115,7 +111,7 @@ GAP_SECOND_MARK :: GAP_ROWS
 // takes its row as any first object does. Never a slot of the table, whose rows are made and zeroed as live rows: a
 // root reading row 0's slots would read bytes no row made.
 @(private)
-GAP_START :: GAP_DORMANT when GAPS else GAP_OFF
+GAP_START :: GAP_DORMANT
 
 // Whether slot `m` matches gaps.
 @(private)

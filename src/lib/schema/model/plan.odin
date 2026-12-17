@@ -17,6 +17,7 @@ import "stury:lib/schema/rules"
 // Format-specific fast-key encoder for `dump_direct_raw`: appends the encoded wire key for `name`
 // into `dst` and returns its encoded byte length (`1..=255`), or `(0, nil)` if `name` requires
 // slow-path emission, or `(0, err)` on allocator failure.
+@(private)
 Key_Encoder :: proc(dst: ^[dynamic]u8, name: string) -> (size: u8, err: runtime.Allocator_Error)
 
 @(private)
@@ -148,8 +149,8 @@ Type_Plan :: struct {
 	root_field:       Stream_Field,
 	elem_fields:      []Stream_Field,
 	wire_keys:        []u8, // clean ASCII struct wire names (1..=252 bytes each, 16-byte tail pad for fast copies)
-	can_stream, has_validators, has_secrets, has_named_validators: bool,
-	has_capture, has_dump_omit, has_optional:                      bool,
+	can_stream, has_validators, has_secrets:  bool,
+	has_capture, has_dump_omit, has_optional: bool,
 	arena:            mem.Dynamic_Arena,
 	arena_ready:      bool,
 	encoded_keys_mu:  sync.Mutex, // cold lock guarding lazy one-time `encoded_keys_ptr` build (off the hot cacheline)

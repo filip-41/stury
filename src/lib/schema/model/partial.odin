@@ -34,7 +34,7 @@ Partial_Refusing_Hook :: struct {
 }
 
 // Resumable incremental partial-model decoder for streaming formats. Initialize with `partial_init`, feed chunks
-// via a format adapter (e.g. `json.partial_feed`), and release with `partial_destroy` / `model.destroy`.
+// via `partial_feed_one`, and release with `partial_destroy` / `model.destroy`.
 Partial_Stream :: struct($T: typeid) {
 	core: Partial_Stream_Core,
 }

@@ -2,7 +2,6 @@ package parquet_tests
 
 import "core:testing"
 import "stury:formats/parquet"
-import "stury:host"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
@@ -20,8 +19,10 @@ parquet_dict_predicate_oob_dict_id_rejected_in_rle_and_bitpacked :: proc(t: ^tes
 	elem := parquet.Schema_Element{name = "k", has_type = true, phys_type = .Int32, repetition = .Required}
 	schema := [2]parquet.Schema_Element{{name = "schema", num_children = 1, has_children = true}, elem}
 	path := [1]string{"k"}
-	preds := [1]parquet.Stat_Pred{{column = "k", op = .Eq, value = i64(20)}}
-	flt := parquet.Stat_Filter{preds = preds[:], filter_rows = true}
+	preds := [1]tape.Col_Pred{{column = "k", op = .Eq, value = i64(20)}}
+	flt := tape.Col_Filter{preds = preds[:], filter_rows = true}
+	cols := [1]tape.Batch_Col{{name = "k"}}
+	noop_sink :: proc(_: rawptr, _: ^tape.Column_Batch) -> bool { return true }
 
 	// Case 1: Out-of-bounds dict ID `D` (3) in an RLE run -> rejected cleanly even under predicate filtering.
 	{
@@ -38,9 +39,8 @@ parquet_dict_predicate_oob_dict_id_rejected_in_rle_and_bitpacked :: proc(t: ^tes
 			pages = pages[:], has_dict = true, dict_rel = 0, data_rel = data_rel,
 		}}
 		pq := assemble_parquet_file(schema[:], 8, chunks[:]); defer delete(pq)
-		doc, err := parquet.scan_filtered(pq, nil, &flt)
-		defer parquet.destroy(&doc)
-		testing.expect(t, err != nil)
+		handled, err := parquet.agg_scan_rgs(pq, 0, -1, &flt, .Parquet, {}, cols[:], noop_sink, nil)
+		testing.expect(t, handled && err != nil)
 		f, is_f := err.(tape.Fault)
 		testing.expect(t, is_f && f.detail == 11) // Bad_Data
 	}
@@ -61,9 +61,8 @@ parquet_dict_predicate_oob_dict_id_rejected_in_rle_and_bitpacked :: proc(t: ^tes
 			pages = pages[:], has_dict = true, dict_rel = 0, data_rel = data_rel,
 		}}
 		pq := assemble_parquet_file(schema[:], 8, chunks[:]); defer delete(pq)
-		doc, err := parquet.scan_filtered(pq, nil, &flt)
-		defer parquet.destroy(&doc)
-		testing.expect(t, err != nil)
+		handled, err := parquet.agg_scan_rgs(pq, 0, -1, &flt, .Parquet, {}, cols[:], noop_sink, nil)
+		testing.expect(t, handled && err != nil)
 		f, is_f := err.(tape.Fault)
 		testing.expect(t, is_f && f.detail == 11) // Bad_Data
 	}
@@ -162,38 +161,10 @@ parquet_direct_dict_predicates_filter_only_and_agg_batch_dicts :: proc(t: ^testi
 	}
 	pq := assemble_multi_rg_parquet_file(schema[:], rgs[:]); defer delete(pq)
 
-	// 1. `scan_filtered` with filter-only projection (`demand = [*].val`, `WHERE cat = 'beta'`):
-	// `"beta"` occurs 10 times in RLE run + 4 times in bit-packed tail = 14 rows total!
-	preds := [1]parquet.Stat_Pred{{column = "cat", op = .Eq, value = "beta"}}
-	flt := parquet.Stat_Filter{preds = preds[:], filter_rows = true}
-	dem := tape.Demand{
-		nodes = {
-			{edges = 0, n_edges = 1},
-			{edges = 1, n_edges = 1},
-			{n_ends = 1},
-		},
-		edges = {
-			{step = tape.All{}, to = 1},
-			{step = tape.Name("val"), to = 2},
-		},
-	}
-	st := parquet.Scan_Stats{}
-	doc, err := parquet.scan_filtered(pq, &dem, &flt, .Parquet, {}, {}, &st)
-	testing.expect_value(t, err, nil)
-	defer parquet.destroy(&doc)
-	testing.expect_value(t, st.rows_returned, i64(14))
-
-	// Check parallel execution parity with pool runner.
-	pool: host.Pool
-	host.pool_init(&pool, 2)
-	defer host.pool_destroy(&pool)
-	st_par := parquet.Scan_Stats{}
-	doc_par, err_par := parquet.scan_filtered(pq, &dem, &flt, .Parquet, {}, {runner = &pool.runner}, &st_par)
-	testing.expect_value(t, err_par, nil)
-	defer parquet.destroy(&doc_par)
-	testing.expect_value(t, st_par.rows_returned, i64(14))
-
-	// 2. `agg_scan_rgs` exposes `batch.dicts` with `DICT_NULL_ID` and filtered `row_mask`.
+	// `agg_scan_rgs` exposes `batch.dicts` with `DICT_NULL_ID` and filtered `row_mask`
+	// (`"beta"` occurs 10 times in RLE run + 4 times in bit-packed tail = 14 rows total).
+	preds := [1]tape.Col_Pred{{column = "cat", op = .Eq, value = "beta"}}
+	flt := tape.Col_Filter{preds = preds[:], filter_rows = true}
 	Sink_Ctx :: struct {
 		t:          ^testing.T,
 		seen_rows:  int,
@@ -245,21 +216,8 @@ parquet_corrupt_num_rows_bounded_before_row_mask_alloc :: proc(t: ^testing.T) {
 
 	tight_opts := parquet.Options{budget = {memory = 1 << 20}}
 
-	// 1. `scan_filtered` with `keep_cols` all false (`[*].missing`) + missing-column `Is_Null` (`cols_decoded == 0`).
-	dem := tape.Demand{
-		nodes = {{edges = 0, n_edges = 1}, {edges = 1, n_edges = 1}, {n_ends = 1}},
-		edges = {{step = tape.All{}, to = 1}, {step = tape.Name("missing"), to = 2}},
-	}
-	flt_scan := parquet.Stat_Filter{
-		preds = {{column = "missing", op = .Is_Null}},
-		filter_rows = true,
-	}
-	doc, serr := parquet.scan_filtered(pq, &dem, &flt_scan, .Parquet, {}, tight_opts)
-	defer parquet.destroy(&doc)
-	testing.expect(t, serr == tape.Error(tape.Exceeded{at = 0, kind = .Memory}))
-
-	// 2. Filter-only `agg_scan_rgs` (`cols = nil`, i.e., `SELECT COUNT(*) WHERE k = 1`).
-	flt_agg := parquet.Stat_Filter{
+	// Filter-only `agg_scan_rgs` (`cols = nil`, i.e., `SELECT COUNT(*) WHERE k = 1`).
+	flt_agg := tape.Col_Filter{
 		preds = {{column = "k", op = .Eq, value = i64(1)}},
 		filter_rows = true,
 	}
@@ -281,12 +239,8 @@ parquet_page_crc32_verification_via_core_hash :: proc(t: ^testing.T) {
 	defer delete(pq_ok)
 
 	doc, berr := parquet.build(pq_ok)
-	defer parquet.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, berr, nil)
-
-	ans, ferr := parquet.find(pq_ok, {tape.Index(0), tape.Name("k")})
-	testing.expect_value(t, ferr, nil)
-	testing.expect_value(t, ans.outcome, tape.Presence.Found)
 
 	bad_page := make_page_v1_raw(payload[:], 1, .Plain, with_crc = true, crc_xor = 1)
 	defer delete(bad_page)
@@ -294,11 +248,7 @@ parquet_page_crc32_verification_via_core_hash :: proc(t: ^testing.T) {
 	defer delete(pq_bad)
 
 	bad_doc, bad_berr := parquet.build(pq_bad)
-	defer parquet.destroy(&bad_doc)
+	defer tape.destroy(&bad_doc)
 	bf, is_bf := bad_berr.(tape.Fault)
 	testing.expect(t, is_bf && bf.detail == 5) // Bad_Page
-
-	_, bad_ferr := parquet.find(pq_bad, {tape.Index(0), tape.Name("k")})
-	ff, is_ff := bad_ferr.(tape.Fault)
-	testing.expect(t, is_ff && ff.detail == 5) // Bad_Page
 }

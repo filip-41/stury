@@ -108,7 +108,6 @@ comp_scope_of :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> Comp_Scop
 		case .None, .Infer: return .Infer
 		case .Sample:       return .Sample
 		case .Odin:         return .Odin
-		case .Check:        return .Check
 		case .Diff:         return .Schema_Diff
 		}
 	}
@@ -197,7 +196,7 @@ suggest_long_flag :: proc(name: string, cmd: Command, sv: Schema_Verb) -> string
 		if f.long == "" || f.hidden { continue }
 		if (f.long == "explain" || f.long == "explain-analyze") && scope != .Root { continue }
 		if f.long == "explain-config" && scope != .Check && scope != .Fmt { continue }
-		if (scope == .Diff || scope == .Schema_Diff) && (f.long == "patch" || f.long == "merge-patch" || f.long == "json") { continue }
+		if (scope == .Diff || scope == .Schema_Diff) && f.long == "json" { continue }
 		all_buf[all_n] = f.long
 		all_n += 1
 		if scope in f.scopes {
@@ -219,7 +218,6 @@ CMD_NAMES := [Command]string{
 
 @(private = "file", optimization_mode = "favor_size")
 parse_subcommand :: proc "contextless" (s: string) -> (Command, bool) {
-	if s == "validate" { return .Check, true }
 	for name, cmd in CMD_NAMES {
 		if name != "" && s == name { return cmd, true }
 	}
@@ -268,7 +266,7 @@ HELP_TOPICS := [?]Help_Topic_Entry{
 }
 
 @(private = "file", rodata)
-CONFIG_ACTION_NAMES := [?]string{"schema", "init"}
+CONFIG_ACTION_NAMES := [?]string{"schema"}
 
 @(private = "file", optimization_mode = "favor_size")
 parse_schema_verb :: proc(val: string, a: runtime.Allocator) -> (Schema_Verb, string) {
@@ -278,9 +276,9 @@ parse_schema_verb :: proc(val: string, a: runtime.Allocator) -> (Schema_Verb, st
 		cands[i] = sv.name
 	}
 	if cand := engine.did_you_mean(val, cands[:]); cand != "" {
-		return .None, fmt.aprintf("schema takes infer, sample, odin, check, or diff, not %s; did you mean %q?", val, cand, allocator = a)
+		return .None, fmt.aprintf("schema takes infer, sample, odin, or diff, not %s; did you mean %q?", val, cand, allocator = a)
 	}
-	return .None, fmt.aprintf("schema takes infer, sample, odin, check, or diff, not %s", val, allocator = a)
+	return .None, fmt.aprintf("schema takes infer, sample, odin, or diff, not %s", val, allocator = a)
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -444,9 +442,9 @@ parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := fa
 				if idx, ok := choice_idx(a, CONFIG_ACTION_NAMES[:]); ok {
 					o.config_action = Config_Action(idx + 1)
 				} else if cand := engine.did_you_mean(a, CONFIG_ACTION_NAMES[:]); cand != "" {
-					return o, fmt.aprintf("config takes no positional arguments (or 'schema' / 'init'), not %s; did you mean %q?", a, cand, allocator = allocator)
+					return o, fmt.aprintf("config takes no positional arguments (or 'schema'), not %s; did you mean %q?", a, cand, allocator = allocator)
 				} else {
-					return o, fmt.aprintf("config takes no positional arguments (or 'schema' / 'init'), not %s", a, allocator = allocator)
+					return o, fmt.aprintf("config takes no positional arguments (or 'schema'), not %s", a, allocator = allocator)
 				}
 			case ((o.command == .Run && !o.repl) || (o.command == .Edit && o.patch_file == "" && o.merge_patch_file == "")) && o.filter == nil:
 				o.filter = a
@@ -479,9 +477,7 @@ parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := fa
 				val = args[i + 2]
 				i += 2
 			} else if i + arity >= len(args) {
-				if !((flag == "--patch" || flag == "--merge-patch") && (o.command == .Diff || (o.command == .Schema && o.schema_verb == .Diff))) {
-					return o, fmt.aprintf("%s takes %d parameter%s", flag, arity, "" if arity == 1 else "s", allocator = allocator)
-				}
+				return o, fmt.aprintf("%s takes %d parameter%s", flag, arity, "" if arity == 1 else "s", allocator = allocator)
 			} else {
 				val = args[i + 1]
 				i += arity
@@ -586,9 +582,9 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 	switch name {
 	case "version":             o.show_version = true
 	case "build-configuration": o.show_build_config = true
-	case "config", "output", "zstd-dict", "files-from", "quarantine", "baseline", "update-baseline", "plan-out", "plan-file", "schema", "old-schema", "new-schema":
+	case "config", "output", "zstd-dict", "files-from", "quarantine", "baseline", "update-baseline", "schema":
 		if name == "schema" && (o.command == .Diff || (o.command == .Schema && o.schema_verb == .Diff)) {
-			return strings.clone("--schema is not a diff flag; use 'stury schema diff OLD NEW' or --old-schema/--new-schema", a)
+			return strings.clone("--schema is not a diff flag; use 'stury schema diff OLD NEW'", a)
 		}
 		if val == "" { return fmt.aprintf("--%s takes a file path", name, allocator = a) }
 		switch name {
@@ -599,11 +595,7 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 		case "quarantine":      o.quarantine, o.skip_bad = val, true; o.cli_set += {.Skip_Bad}
 		case "baseline":        o.baseline_file = val; o.cli_set += {.Baseline}
 		case "update-baseline": o.update_baseline_file = val
-		case "plan-out":        o.plan_out = val
-		case "plan-file":       o.plan_file = val
 		case "schema":          o.schema_file = val; o.cli_set += {.Schema}
-		case "old-schema":      o.old_schema = val
-		case "new-schema":      o.new_schema = val
 		}
 	case "baseline-root", "xinclude-base":
 		if val == "" { return fmt.aprintf("--%s takes a directory path", name, allocator = a) }
@@ -703,13 +695,6 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 	case "reflow":              o.reflow = true
 	case "edit-anchors":        o.edit_anchors = true
 	case "overwrite-formulas":  o.overwrite_formulas = true
-	case "edit-docs":
-		o.edit_docs_ranges.allocator = a
-		mode, dok := parse_edit_docs_spec(val, &o.edit_docs_ranges)
-		if !dok {
-			return fmt.aprintf("invalid --edit-docs %q (expected \"all\" or 0-based indices/ranges like \"0\", \"0,2\", \"1-3\")", val, allocator = a)
-		}
-		o.edit_docs_mode = mode
 	case "doc-where":
 		if val == "" { return strings.clone("--doc-where takes a non-empty jq predicate expression", a) }
 		o.doc_where = val
@@ -717,15 +702,8 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 		if rs, rok := parse_fmt_range_spec(val); rok {
 			o.has_range = true
 			o.range_spec = rs
-		} else if engine.is_valid_a1_range(val) {
-			if o.sheet_in.selector != .Range && o.sheet_in.sheet != "" {
-				return strings.clone("--range cannot be combined with --sheet, --table, or --defined-name", a)
-			}
-			o.sheet_in.sheet = val
-			o.sheet_in.selector = .Range
-			o.cli_set += {.Sheet_Range}
 		} else {
-			return fmt.aprintf("invalid --range %q (expected 1-based L:C-L:C for fmt or A1 range like \"A1:D10\", \"A:D\", \"2:100\", \"A2:D\" for spreadsheets)", val, allocator = a)
+			return fmt.aprintf("invalid --range %q (expected 1-based L:C-L:C for fmt; use path#A1:D10 for spreadsheet ranges)", val, allocator = a)
 		}
 	case "diff":                o.diff_preview = true
 	case "follow":              o.follow = true
@@ -756,17 +734,6 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 		}
 		rest_mode^ = .Json_Args
 	case "no-header":           o.dsv_in.no_header, o.dsv_in_set = true, true; o.cli_set += {.No_Header}
-	case "sheet", "defined-name":
-		is_sheet := name == "sheet"
-		if val == "" {
-			return strings.clone("--sheet takes a sheet name or 0-based index" if is_sheet else "--defined-name takes a workbook defined name", a)
-		}
-		want_sel := tape.Sheet_Selector.Sheet if is_sheet else .Defined_Name
-		if o.sheet_in.selector != want_sel && o.sheet_in.sheet != "" {
-			return strings.clone("--sheet cannot be combined with --table, --range, or --defined-name" if is_sheet else "--defined-name cannot be combined with --sheet, --table, or --range", a)
-		}
-		o.sheet_in.sheet, o.sheet_in.selector = val, want_sel
-		o.cli_set += {.Sheet} if is_sheet else {.Defined_Name}
 	case "out-sheet":
 		if val == "" { return strings.clone("--out-sheet takes a non-empty worksheet name", a) }
 		o.out_sheet = val
@@ -830,18 +797,14 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 				o.filter = nil
 			}
 		} else {
-			if o.command == .Diff || (o.command == .Schema && o.schema_verb == .Diff) {
-				return fmt.aprintf("--%s in diff was renamed to --emit-%s (edit --%s FILE applies a patch file)", name, name, name, allocator = a)
-			}
-			return fmt.aprintf("--%s applies to edit (as --%s FILE) or diff (as --emit-%s)", name, name, name, allocator = a)
+			return fmt.aprintf("--%s only applies to edit", name, allocator = a)
 		}
-	case "json":                o.config_json = true
 	case "facts":               o.facts = true
 	case "with-attrs":          o.with_attrs = true
 	case "shape":               o.diff_shape = true
 	case "table":
 		if val == "" { return strings.clone("--table takes a table name", a) }
-		o.schema_table = val; o.cli_set += {.Table}
+		o.schema_table = val
 	case "key":                 append(&o.diff_keys_raw, val)
 	case "xml-arrays":
 		idx, ok := choice_idx(val, XML_ARRAYS_CHOICES[:])

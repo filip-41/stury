@@ -41,11 +41,11 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 }
 
 @(require_results)
-records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> int {
+records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
 	lax := tape.read_lax(r.opts)
 	switch r.spec {
-	case .Html:     return records_find_as(r, path, out, answers, .Html, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Html, false, read, allocator)
-	case .Fragment: return records_find_as(r, path, out, answers, .Fragment, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Fragment, false, read, allocator)
+	case .Html:     return records_next_as(r, out, .Html, true, allocator) if lax else records_next_as(r, out, .Html, false, allocator)
+	case .Fragment: return records_next_as(r, out, .Fragment, true, allocator) if lax else records_next_as(r, out, .Fragment, false, allocator)
 	}
 	return 0
 }
@@ -70,12 +70,12 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 }
 
 @(private)
-records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
+records_next_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
 	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (u64, u64, bool) { return html_record_frame(container_of(r, Records, "records"), S, a) }
-	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, _: bool, h: ^ops_build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> ops_build.Record_Walk {
-		return html_record_walk(container_of(r, Records, "records"), lo, cut, S, LAX, h, regs, a, ctx, ops_build.finder_key_skip_hook)
+	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, _: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> ops_build.Record_Walk {
+		return html_record_walk(container_of(r, Records, "records"), lo, cut, S, LAX, h, regs, a, ctx, hook.no_hook)
 	}
-	return ops_build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, respell, nil, frame, walk)
+	return ops_build.records_next(r, out, &FORMATS[S], &RULES, caller, frame, walk)
 }
 
 @(private)

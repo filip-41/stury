@@ -9,6 +9,7 @@ import "base:runtime"
 SHARED_TAG :: "stury"
 
 // Parsed struct-member tag metadata without allocation (escaped names keep raw `head` with `escaped = true`).
+@(private)
 Tag_Info :: struct {
 	head:       string,
 	refused:    string,

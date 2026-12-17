@@ -1,7 +1,6 @@
 package build_test
 
 import "base:runtime"
-import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:testing"
@@ -509,11 +508,6 @@ stream_walk_build :: proc(src: []u8, opts: tape.Options, h: ^build.Builder, regs
 }
 
 @(private = "file")
-stream_walk_find :: proc(src: []u8, opts: tape.Options, h: ^build.Finder, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-	return stream_walk(src, opts, h, regs, allocator, ctx, build.finder_hook, &MOCK_NO_REWALK_FMT)
-}
-
-@(private = "file")
 stream_walk_scan :: proc(src: []u8, opts: tape.Options, h: ^build.Scanner, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 	return stream_walk(src, opts, h, regs, allocator, ctx, build.scanner_hook, &MOCK_NO_REWALK_FMT)
 }
@@ -705,97 +699,6 @@ piece_build_streaming_so_far_and_errors :: proc(t: ^testing.T) {
 	d_oom, err_oom := build.read_build_pieces(full, &MOCK_FMT, &MOCK_RULES, {pieces = &p_oom}, mem.nil_allocator(), Stream_Piece, stream_walk_build, build.builder_finish_dups)
 	tape.destroy(&d_oom)
 	testing.expect_value(t, err_oom, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
-}
-
-// `read_find_pieces`: sliding window with scrubbed old buffers (`find_piece_copy` into `p.text`), `.Last` overwriting
-// with non-empty and empty spans, `.First`, number `respell`, missing path, mid-stream error, early close, and OOM.
-@(test)
-piece_find_streaming_dups_and_oom :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	run_find :: proc(t: ^testing.T, text: string, path: []tape.Step, dups: tape.Duplicates, chunk: u64) -> (tape.Span_Answer, []u8, tape.Error) {
-		full := transmute([]u8)text
-		p: tape.Pieces
-		defer {
-			// Copy `p.text` out before destroying `p` so caller can inspect copied answer bytes.
-		}
-		win: [dynamic]u8
-		defer delete(win)
-		pos := u64(0)
-		for {
-			pos = min(pos + chunk, u64(len(full)))
-			p.last = pos == u64(len(full))
-			w := piece_window_copy(full, p.from, pos, &win)
-			ans, err := build.read_find_pieces(w, path, &MOCK_NO_REWALK_FMT, {}, {pieces = &p, dups = dups}, context.allocator, mock_respell, Stream_Piece, stream_walk_find)
-			if err != nil || !p.more {
-				saved: []u8
-				if len(p.text) > 0 {
-					saved = make([]u8, len(p.text))
-					copy(saved, p.text)
-				}
-				tape.destroy(&p)
-				return ans, saved, err
-			}
-			p.from = p.keep
-		}
-	}
-
-	// 1. `.Last` overwrites earlier answer across sliding windows; scrubbed old windows do not corrupt `p.text`.
-	p_k := []tape.Step{tape.Name("k")}
-	ans1, txt1, err1 := run_find(t, `{"k":"first_val","pad":123456,"k":"second_val","tail":999}`, p_k, .Last, 5)
-	defer delete(txt1)
-	testing.expect_value(t, err1, nil)
-	testing.expect_value(t, ans1.outcome, tape.Presence.Found)
-	testing.expect_value(t, string(txt1), `"second_val"`)
-
-	// 2. `.Last` overwriting a non-empty span with a 0-byte unquoted span (`~`) clears `p.text`.
-	ans2, txt2, err2 := run_find(t, `{"k":"nonempty","k":~,"z":1}`, p_k, .Last, 4)
-	defer delete(txt2)
-	testing.expect_value(t, err2, nil)
-	testing.expect_value(t, ans2.outcome, tape.Presence.Found)
-	testing.expect_value(t, ans2.lo, ans2.hi)
-	testing.expect_value(t, len(txt2), 0)
-
-	// 3. `.First` keeps first answer and respells number.
-	ans3, txt3, err3 := run_find(t, `{"k":12345,"k":99999}`, p_k, .First, 3)
-	defer delete(txt3)
-	testing.expect_value(t, err3, nil)
-	testing.expect_value(t, ans3.outcome, tape.Presence.Found)
-	testing.expect_value(t, string(txt3), "12345")
-	testing.expect_value(t, ans3.spelling, mock_respell(nil, ans3.lo, ans3.hi))
-
-	// 4. Missing path across pieces.
-	ans4, txt4, err4 := run_find(t, `{"a":1,"b":2}`, []tape.Step{tape.Name("nope")}, .Last, 3)
-	defer delete(txt4)
-	testing.expect_value(t, err4, nil)
-	testing.expect_value(t, ans4.outcome, tape.Presence.Missing)
-
-	// 5. Early `tape.destroy(&p)` invokes `find_piece_free` with 0 leaks; mid-stream error cleans up.
-	full := transmute([]u8)string(`{"k":"abc","bad":?}`)
-	p_early: tape.Pieces
-	_, e_early := build.read_find_pieces(full[:6], p_k, &MOCK_NO_REWALK_FMT, {}, {pieces = &p_early}, context.allocator, mock_respell, Stream_Piece, stream_walk_find)
-	testing.expect_value(t, e_early, nil)
-	testing.expect(t, p_early.more)
-	tape.destroy(&p_early)
-
-	ans_bad, txt_bad, err_bad := run_find(t, `{"k":"abc","bad":?}`, p_k, .Last, 6)
-	defer delete(txt_bad)
-	_, is_f := err_bad.(tape.Fault)
-	testing.expect(t, is_f && ans_bad == {})
-
-	// 6. Tight `Budget.memory` and `nil_allocator` OOM.
-	p_oom := tape.Pieces{allocator = mem.nil_allocator(), last = true}
-	defer tape.destroy(&p_oom)
-	_, err_oom := build.read_find_pieces(full[:10], p_k, &MOCK_NO_REWALK_FMT, {}, {pieces = &p_oom}, mem.nil_allocator(), mock_respell, Stream_Piece, stream_walk_find)
-	testing.expect_value(t, err_oom, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
-
-	p_mb: tape.Pieces
-	defer tape.destroy(&p_mb)
-	p_mb.last = true
-	big := fmt.tprintf(`{{"k":"%s"}}`, strings.repeat("x", 512, context.temp_allocator))
-	defer free_all(context.temp_allocator)
-	_, err_mb := build.read_find_pieces(transmute([]u8)big, p_k, &MOCK_NO_REWALK_FMT, {}, {pieces = &p_mb, budget = {memory = 64}}, context.allocator, mock_respell, Stream_Piece, stream_walk_find)
-	exc_mb, is_exc := err_mb.(tape.Exceeded)
-	testing.expect(t, is_exc && exc_mb.kind == .Memory)
 }
 
 // `read_scan_pieces` + `hold.odin`: streaming `.Held` spans with scrubbed old windows, quoted key `bounds`,

@@ -13,7 +13,7 @@ import "stury:lib/ops/build"
 import "stury:lib/ops/write"
 
 // Engine-free harness: Apache Parquet & Apache Arrow IPC File/Stream —
-// validate/build/inspect/count_rows parity, column-pruned `scan` & `scan_filtered` / `find`,
+// validate/build/inspect/count_rows parity, column-pruned `scan` & `agg_scan_rgs`,
 // framed `records_open`/`records_validate`/`records_scan`, and semantic write round-trip diff.
 
 @(private = "file")
@@ -96,13 +96,14 @@ check_parquet_deep :: proc(src: []u8, doc: ^tape.Document, flags: u8, opts: tape
 				check_scan_vs_query(&sdoc, doc, &dem, "parquet", alloc)
 			}
 
-			// RowGroup statistics pushdown (`scan_filtered`).
-			ops := [3]parquet.Stat_Op{.Ge, .Eq, .Lt}
-			preds := [1]parquet.Stat_Pred{{column = col, op = ops[(flags >> 2) % 3], value = i64(i8(flags))}}
-			flt := parquet.Stat_Filter{preds = preds[:], filter_rows = (flags & 0x20) != 0}
-			stats: parquet.Scan_Stats
-			if fdoc, ferr := parquet.scan_filtered(src, &dem, &flt, .Parquet, {}, opts, &stats, alloc); ferr == nil {
-				tape.destroy(&fdoc)
+			// RowGroup statistics pushdown (`agg_scan_rgs`).
+			ops := [3]tape.Col_Op{.Ge, .Eq, .Lt}
+			preds := [1]tape.Col_Pred{{column = col, op = ops[(flags >> 2) % 3], value = i64(i8(flags))}}
+			flt := tape.Col_Filter{preds = preds[:], filter_rows = (flags & 0x20) != 0}
+			bcols := [1]tape.Batch_Col{{name = col}}
+			fuzz_sink :: proc(_: rawptr, _: ^tape.Column_Batch) -> bool { return true }
+			if n_rgs, rerr := parquet.row_group_count(src, .Parquet, opts, alloc); rerr == nil {
+				_, _ = parquet.agg_scan_rgs(src, 0, n_rgs, &flt, .Parquet, opts, bcols[:], fuzz_sink, nil, alloc)
 			}
 		}
 	}
@@ -135,22 +136,6 @@ check_arrow_deep :: proc(src: []u8, spec: arrow.Spec, doc: ^tape.Document, flags
 			if sdoc, serr := arrow.scan(src, &dem, spec, {}, opts, alloc); serr == nil {
 				defer tape.destroy(&sdoc)
 				check_scan_vs_query(&sdoc, doc, &dem, "arrow", alloc)
-			}
-		}
-		// Random-access zero-copy `find`.
-		fsteps := [2]tape.Step{tape.Index(0), tape.Name(col)}
-		if ans, ferr := arrow.find(src, fsteps[:], spec, {}, opts, alloc); ferr == nil {
-			if ans.outcome == .Found {
-				r := tape.Reader{doc = doc}
-				if root_idx, rp := tape.root(r); rp == .Found {
-					if row0, ep := tape.element(r, root_idx, 0); ep == .Found && row0 != tape.NO_NODE {
-						if val_idx, mp := tape.member(r, row0, col); mp == .Found {
-							if int(val_idx) < len(doc.nodes) && ans.kind != doc.nodes[val_idx].kind {
-								fc.fuzz_abort("arrow.find kind=%v != build kind=%v", ans.kind, doc.nodes[val_idx].kind)
-							}
-						}
-					}
-				}
 			}
 		}
 	}

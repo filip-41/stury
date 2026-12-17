@@ -58,6 +58,7 @@ Xml_Staged_Frame :: struct {
 	mark: Xml_Id_Mark,
 }
 
+@(private)
 Xml_State :: struct {
 	pending_attrs:          [dynamic]tape.Token,
 	ns_bindings:            [dynamic]Xml_Ns_Binding,
@@ -1120,11 +1121,6 @@ eval_held_scalar_xml :: #force_no_inline proc(h: ^Checker, owner: ^Record, t: ta
 		xml_staged_rollback(h, mark)
 	}
 	return passed
-}
-
-@(private, cold)
-xml_factored_choice_passes :: #force_no_inline proc(h: ^Checker, rec_idx: i32, owner: ^Record, t: tape.Token, emit, commit_ids: bool) -> bool {
-	return xml_factored_resolved_passes(h, rec_idx, owner, t, emit, skip_root_xsi = false, commit_ids = commit_ids)
 }
 
 @(private, cold)

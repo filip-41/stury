@@ -91,7 +91,15 @@ eval_sql_expect :: proc(
 	eb := Emit_Buf{h = &h, buf = make([dynamic]u8, 0, 128)}
 	defer delete(eb.buf)
 
-	end := sql.eval(prog, &h, root, emit_ndjson, &eb, aux = aux_slice)
+	run: sql.Run
+	end := sql.run_init(&run, prog, &h, aux_slice)
+	defer sql.run_destroy(&run)
+	if end == .Done {
+		end = sql.run_doc(&run, root, is_framed_row = false, emit = emit_ndjson, data = &eb)
+		if end == .Done || (end == .Stopped && run.limit_reached) {
+			end = sql.run_finish(&run, emit_ndjson, &eb)
+		}
+	}
 	if end != .Done {
 		return false
 	}

@@ -64,7 +64,7 @@ record_walk_concat :: #force_inline proc(
 
 // Walks tree `nodes` in pre-order (root at index 0) counting non-scalar containers against `left`.
 // Returns `(at, true)` at the first container that exhausts `left`, or `(0, false)` when every container fits.
-@(require_results)
+@(private, require_results)
 tree_steps_past :: #force_inline proc "contextless" (
 	nodes: []$N,
 	left: u64,
@@ -98,7 +98,7 @@ tree_steps_past :: #force_inline proc "contextless" (
 
 // Resolves `path` from the root (index 0) of tree `t`, each `tape.Name` an object child and each `tape.Index`
 // an array element, returning `NIL` when any step fails.
-@(require_results)
+@(private, require_results)
 tree_path_node :: #force_inline proc "contextless" (
 	t: ^$T,
 	path: []tape.Step,
@@ -235,29 +235,25 @@ records_validate_tree :: #force_inline proc(
 	return records_validate(r, out, format, rules, caller, frame, walk)
 }
 
-// Dispatches `records_find` for a format's `Records` struct embedding `using records: tape.Records`.
+// Dispatches `records_next` for a format's `Records` struct embedding `using records: tape.Records`.
 @(require_results)
-records_find_tree :: #force_inline proc(
+records_next_tree :: #force_inline proc(
 	r: ^$R,
-	path: []tape.Step,
 	out: []tape.Record,
-	answers: []tape.Span_Answer,
 	format: ^tape.Format,
 	rules: ^tape.Rules,
-	read: tape.Read_Options,
 	caller: runtime.Allocator,
-	respell: proc "contextless" (src: []u8, lo, hi: u64) -> u16,
 	$frame_fn: proc(r: ^R, allocator: runtime.Allocator) -> (u64, u64, bool),
-	$walk_fn: proc(r: ^R, h: ^Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk,
+	$walk_fn: proc(r: ^R, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk,
 ) -> int {
 	frame :: #force_inline proc(base: ^tape.Records, a: runtime.Allocator) -> (u64, u64, bool) {
 		return frame_fn(container_of(base, R, "records"), a)
 	}
-	walk :: #force_inline proc(base: ^tape.Records, lo, cut: u64, alone: bool, h: ^Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk {
+	walk :: #force_inline proc(base: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk {
 		_, _, _ = lo, cut, alone
 		return walk_fn(container_of(base, R, "records"), h, regs, a, ctx)
 	}
-	return records_find(r, path, out, answers, format, rules, read, caller, respell, nil, frame, walk)
+	return records_next(r, out, format, rules, caller, frame, walk)
 }
 
 // Dispatches `records_scan` for a format's `Records` struct embedding `using records: tape.Records`,

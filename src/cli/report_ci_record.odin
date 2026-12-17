@@ -48,16 +48,16 @@ ci_schema_rule :: proc(kind: model.Error_Kind, keyword: string) -> (code, rule_n
 }
 
 @(private = "file", rodata)
-CI_FILTER_RULES := [engine.Filter_Error_Kind]struct{ code, pcode, rule: string }{
-	.Unknown_Member      = {"filter.unknown_property", "unknown_property", "Filter references unknown property"},
-	.Wrong_Type          = {"filter.wrong_type", "wrong_type", "Filter operation incompatible with schema type"},
-	.Index_Out_Of_Bounds = {"filter.index_out_of_bounds", "index_out_of_bounds", "Filter tuple index is out of bounds"},
+CI_FILTER_RULES := [engine.Filter_Error_Kind]struct{ code, rule: string }{
+	.Unknown_Member      = {"filter.unknown_property", "Filter references unknown property"},
+	.Wrong_Type          = {"filter.wrong_type", "Filter operation incompatible with schema type"},
+	.Index_Out_Of_Bounds = {"filter.index_out_of_bounds", "Filter tuple index is out of bounds"},
 }
 
 @(private, optimization_mode = "favor_size")
-ci_filter_rule :: proc "contextless" (kind: engine.Filter_Error_Kind) -> (code, problem_code, rule_name: string) {
+ci_filter_rule :: proc "contextless" (kind: engine.Filter_Error_Kind) -> (code, rule_name: string) {
 	r := CI_FILTER_RULES[kind]
-	return r.code, r.pcode, r.rule
+	return r.code, r.rule
 }
 
 // Strips leading `"byte N: "` from binary parser messages so fingerprints stay offset-independent.
@@ -215,12 +215,8 @@ report_tape_error :: proc(
 @(private, optimization_mode = "favor_size")
 record_input_err_ci :: proc(
 	ci_rep: ^CI_Report,
-	bl_filter: ^Baseline_Filter,
 	disp: string,
 	captured: string,
-	stderr_w: io.Writer,
-	alloc: runtime.Allocator,
-	suppressed: ^bool = nil,
 ) {
 	msg := strings.trim_space(captured)
 	if strings.has_prefix(msg, "stury: error: ") {
@@ -229,15 +225,7 @@ record_input_err_ci :: proc(
 		msg = msg[len("stury: budget exceeded "):]
 	}
 	if msg == "" { msg = "input read or decompression error" }
-	if bl_filter != nil {
-		if matched, oom := baseline_filter_match(bl_filter, disp, "io.read_error", msg, msg, alloc); !oom && matched {
-			if suppressed != nil { suppressed^ = true }
-			return
-		}
-		if len(captured) > 0 && stderr_w.procedure != nil {
-			_, _ = io.write_string(stderr_w, captured)
-		}
-	} else if ci_rep != nil {
+	if ci_rep != nil {
 		_ = ci_report_push(ci_rep, {
 			code       = "io.read_error",
 			rule_name  = "Input read or decompression error",
@@ -251,13 +239,11 @@ record_input_err_ci :: proc(
 }
 
 @(private, optimization_mode = "favor_size")
-report_stream_budget_ci :: proc(ci_rep: ^CI_Report, bl_filter: ^Baseline_Filter, stderr_w: io.Writer, alloc: runtime.Allocator, suppressed: ^bool = nil) -> int {
+report_stream_budget_ci :: proc(ci_rep: ^CI_Report, stderr_w: io.Writer) -> int {
 	msg := "stury: budget exceeded (<stdin>): input exceeds memory limit (--max-memory)\n"
-	if ci_rep != nil || bl_filter != nil {
-		sup := false
-		record_input_err_ci(ci_rep, bl_filter, "<stdin>", msg, stderr_w, alloc, &sup)
-		if suppressed != nil { suppressed^ = sup }
-		return EXIT_OK if sup else EXIT_RUNTIME
+	if ci_rep != nil {
+		record_input_err_ci(ci_rep, "<stdin>", msg)
+		return EXIT_RUNTIME
 	}
 	if stderr_w.procedure != nil { _, _ = io.write_string(stderr_w, msg) }
 	return EXIT_RUNTIME
@@ -266,16 +252,14 @@ report_stream_budget_ci :: proc(ci_rep: ^CI_Report, bl_filter: ^Baseline_Filter,
 @(private, optimization_mode = "favor_size")
 open_stdin_byte_stream_ci :: proc(
 	ci_rep: ^CI_Report,
-	bl_filter: ^Baseline_Filter,
 	o: ^Options,
 	sp: engine.Spec,
 	is_pipe: bool,
 	osink: ^Out_Stream,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
-	suppressed: ^bool = nil,
 ) -> (bs: Byte_Stream, ok: bool, data_err: bool) {
-	capture := ci_rep != nil || bl_filter != nil
+	capture := ci_rep != nil
 	err_sb: strings.Builder
 	if capture { err_sb = strings.builder_make(0, 128, alloc) }
 	defer if capture { strings.builder_destroy(&err_sb) }
@@ -295,7 +279,7 @@ open_stdin_byte_stream_ci :: proc(
 		read_err := bs.err
 		byte_stream_close(&bs)
 		if capture && comp_err {
-			record_input_err_ci(ci_rep, bl_filter, "<stdin>", strings.to_string(err_sb), stderr_w, alloc, suppressed)
+			record_input_err_ci(ci_rep, "<stdin>", strings.to_string(err_sb))
 		} else if capture && strings.builder_len(err_sb) > 0 && stderr_w.procedure != nil {
 			_, _ = io.write_string(stderr_w, strings.to_string(err_sb))
 		} else if !comp_err && read_err != nil {
@@ -310,7 +294,7 @@ open_stdin_byte_stream_ci :: proc(
 	}
 	if bs.budget_exceeded {
 		byte_stream_close(&bs)
-		_ = report_stream_budget_ci(ci_rep, bl_filter, stderr_w, alloc, suppressed)
+		_ = report_stream_budget_ci(ci_rep, stderr_w)
 		return {}, false, true
 	}
 	return bs, true, false
@@ -326,13 +310,11 @@ read_input_view_ci :: proc(
 	allow_mmap := true,
 	max_memory: u64 = 0,
 	is_binary := false,
-	bl_filter: ^Baseline_Filter = nil,
-	suppressed: ^bool = nil,
 	opts: ^Options = nil,
 	spec_hint: engine.Spec = nil,
 	read_path_override := "",
 ) -> (view: Input_View, ok: bool) {
-	if ci_rep == nil && bl_filter == nil {
+	if ci_rep == nil {
 		return read_input_view(path, stdin_override, stderr_w, alloc, allow_mmap = allow_mmap, max_memory = max_memory, is_binary = is_binary, opts = opts, spec_hint = spec_hint, read_path_override = read_path_override)
 	}
 	err_sb := strings.builder_make(0, 128, alloc)
@@ -342,7 +324,7 @@ read_input_view_ci :: proc(
 	captured := strings.to_string(err_sb)
 	if v.data_err {
 		disp := "<stdin>" if path == "-" else path
-		record_input_err_ci(ci_rep, bl_filter, disp, captured, stderr_w, alloc, suppressed)
+		record_input_err_ci(ci_rep, disp, captured)
 	} else if len(captured) > 0 && stderr_w.procedure != nil {
 		_, _ = io.write_string(stderr_w, captured)
 	}
@@ -408,23 +390,19 @@ ci_record_schema_errors :: proc(
 		}
 		code, rule_name := ci_schema_rule(mk, ce.keyword)
 		ok := ci_report_push(r, {
-			code                = code,
-			problem_code        = model.error_code(mk),
-			rule_name           = rule_name,
-			level               = .Error,
-			file                = file,
-			line                = line,
-			col                 = col,
-			pointer             = inst_loc,
-			problem_pointer     = ptr,
-			has_problem_pointer = true,
-			schema_path         = ce.keyword_location,
-			detail_key          = detail_key,
-			message             = full_msg,
-			raw_message         = base_msg,
-			snippet             = snippet,
-			record_id           = record_id,
-			exit_code           = EXIT_FALSY,
+			code        = code,
+			rule_name   = rule_name,
+			level       = .Error,
+			file        = file,
+			line        = line,
+			col         = col,
+			pointer     = inst_loc,
+			schema_path = ce.keyword_location,
+			detail_key  = detail_key,
+			message     = full_msg,
+			snippet     = snippet,
+			record_id   = record_id,
+			exit_code   = EXIT_FALSY,
 		})
 		delete(detail_key, alloc)
 		delete(full_msg, alloc)
@@ -450,7 +428,7 @@ ci_record_filter_errors :: proc(
 			r.oom = true
 			return false
 		}
-		code, pcode, rule_name := ci_filter_rule(fe.kind)
+		code, rule_name := ci_filter_rule(fe.kind)
 		strings.builder_reset(&sb)
 		switch fe.kind {
 		case .Unknown_Member:
@@ -461,17 +439,15 @@ ci_record_filter_errors :: proc(
 			fmt.sbprintf(&sb, "[%d]/%d", fe.index, fe.tuple_len)
 		}
 		ok := ci_report_push(r, {
-			code         = code,
-			problem_code = pcode,
-			rule_name    = rule_name,
-			level        = .Error,
-			file         = file,
-			pointer      = fe.path,
-			detail_key   = strings.to_string(sb),
-			message      = msg,
-			raw_message  = msg,
-			suggestion   = fe.suggestion,
-			exit_code    = EXIT_FALSY,
+			code       = code,
+			rule_name  = rule_name,
+			level      = .Error,
+			file       = file,
+			pointer    = fe.path,
+			detail_key = strings.to_string(sb),
+			message    = msg,
+			suggestion = fe.suggestion,
+			exit_code  = EXIT_FALSY,
 		})
 		delete(msg, alloc)
 		if !ok { return false }

@@ -435,24 +435,10 @@ verb_ci_ctx_destroy :: proc(c: ^Verb_CI_Ctx, skip := false) {
 }
 
 @(private, optimization_mode = "favor_size")
-apply_sheet_table_opt :: proc(eff_o: ^Options, o: ^Options, sc: ^schema.Compiled, e: engine.Format_Entry, stderr_w: io.Writer) -> bool {
+require_schema_for_table :: proc(o: ^Options, sc: ^schema.Compiled, stderr_w: io.Writer) -> bool {
 	if o.schema_table == "" || o.schema_file != "" || sc != nil { return true }
-	if e.family != .Sheet {
-		fmt.wprintln(stderr_w, "stury: --table requires --schema <file> with a SQL DDL schema")
-		return false
-	}
-	if eff_o.sheet_in.sheet != "" && eff_o.sheet_in.selector != .Table {
-		fmt.wprintln(stderr_w, "stury: --table cannot be combined with --sheet, --range, or --defined-name")
-		return false
-	}
-	if eff_o.sheet_in.all_sheets {
-		fmt.wprintln(stderr_w, "stury: --table and --all-sheets are mutually exclusive")
-		return false
-	}
-	eff_o.sheet_in.sheet = o.schema_table
-	eff_o.sheet_in.selector = .Table
-	eff_o.schema_table = ""
-	return true
+	fmt.wprintln(stderr_w, "stury: --table requires --schema <file> with a SQL DDL schema")
+	return false
 }
 
 @(private, optimization_mode = "favor_size")

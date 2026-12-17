@@ -592,7 +592,7 @@ serialize_elem_markup :: proc(
 }
 
 @(private = "file")
-css_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Embed_Emit_Proc, emit_data: rawptr) -> query.Run_End {
+css_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_data: rawptr) -> query.Run_End {
 	prog := (^Css_Embed_Program)(req.handle)
 	if prog == nil || req.h == nil {
 		return .Failed

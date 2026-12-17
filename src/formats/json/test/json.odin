@@ -5,6 +5,7 @@ import "core:strings"
 import "core:testing"
 import "stury:formats/json"
 import "stury:lib/core/tape"
+import ops_build "stury:lib/ops/build"
 import "stury:testkit"
 
 // The document and error of building `src`, checked against `validate`'s answer.
@@ -14,7 +15,7 @@ build :: proc(t: ^testing.T, src: string, opts := json.Options{}, spec := json.S
 	return doc, err
 }
 
-// A document carries no escape credit in its keys, and a find of a name of another decoded length, which the walk
+// A document carries no escape credit in its keys, and a scan of a name of another decoded length, which the walk
 // rejects by that credit, finds nothing.
 @(test)
 escaped_keys_carry_no_credit_in_documents :: proc(t: ^testing.T) {
@@ -44,20 +45,24 @@ escaped_keys_carry_no_credit_in_documents :: proc(t: ^testing.T) {
 		value: string,
 	}
 	for c in ([]Case{{"a\n", "1"}, {"éx", "2"}, {"\U0001F600", "3"}, {"AB", "4"}, {"a", ""}, {"é", ""}}) {
-		a, ferr := json.find(transmute([]u8)src, {tape.Name(c.name)})
-		testing.expect_value(t, ferr, nil)
-		got := string(doc.src[a.lo:a.hi]) if a.outcome == .Found else ""
-		testing.expectf(t, got == c.value, "find %q gave %q, want %q", c.name, got, c.value)
+		dc, _ := tape.demand_of([][]tape.Step{{tape.Name(c.name)}}, allocator = context.temp_allocator)
+		sd, scerr := json.scan(transmute([]u8)src, &dc, allocator = context.temp_allocator)
+		testing.expect_value(t, scerr, nil)
+		ai, ap, _ := tape.answer({doc = &sd}, 0, 0)
+		got := string(tape.span_bytes(&sd, sd.nodes[ai].lo, sd.nodes[ai].n)) if ap == .Found else ""
+		testing.expectf(t, got == c.value, "scan %q gave %q, want %q", c.name, got, c.value)
 	}
 	// An exact-credit escaped key followed by an uncredited escaped key (longer than PROBE_MAX or near EOF) must not
-	// leak stale `h.credit` into the second key during either `find` or `scan`.
+	// leak stale `h.credit` into the second key during `scan`.
 	long_src := `{"a\n":1,"long_escaped_key_0123456789_0123456789\n":2,"x\n":3}`
 	long_key := "long_escaped_key_0123456789_0123456789\n"
 	for c in ([]Case{{long_key, "2"}, {"x\n", "3"}, {"a\n", "1"}}) {
-		a, ferr := json.find(transmute([]u8)long_src, {tape.Name(c.name)})
-		testing.expect_value(t, ferr, nil)
-		got := long_src[a.lo:a.hi] if a.outcome == .Found else ""
-		testing.expectf(t, got == c.value, "find after credited key %q gave %q, want %q", c.name, got, c.value)
+		dc, _ := tape.demand_of([][]tape.Step{{tape.Name(c.name)}}, allocator = context.temp_allocator)
+		sd, scerr := json.scan(transmute([]u8)long_src, &dc, allocator = context.temp_allocator)
+		testing.expect_value(t, scerr, nil)
+		ai, ap, _ := tape.answer({doc = &sd}, 0, 0)
+		got := string(tape.span_bytes(&sd, sd.nodes[ai].lo, sd.nodes[ai].n)) if ap == .Found else ""
+		testing.expectf(t, got == c.value, "scan after credited key %q gave %q, want %q", c.name, got, c.value)
 	}
 	dl, dlerr := tape.demand_of([][]tape.Step{{tape.Name(long_key)}, {tape.Name("x\n")}})
 	defer tape.destroy(&dl)
@@ -377,8 +382,6 @@ depth_limit :: proc(t: ^testing.T) {
 					testing.expectf(t, err == nil && len(doc.nodes) == depth * (1 + i) + 1, "%s depth %d: %v", open, depth, err)
 				}
 				tape.destroy(&doc)
-				_, ferr := json.find(transmute([]u8)text, {tape.Name("b")}, opts = {budget = {depth = limit}})
-				testing.expectf(t, fmt.tprint(ferr) == fmt.tprint(err), "find %s depth %d: %v", open, depth, ferr)
 				verr := json.validate(transmute([]u8)text, opts = {budget = {depth = limit}})
 				testing.expectf(t, fmt.tprint(verr) == fmt.tprint(err), "validate %s depth %d: %v", open, depth, verr)
 			}
@@ -587,7 +590,6 @@ memory_limit :: proc(t: ^testing.T) {
 	text := transmute([]u8)strings.to_string(b)
 	d, _ := tape.demand_of([][]tape.Step{{tape.Name("a"), tape.Index(-3)}})
 	defer tape.destroy(&d)
-	path := []tape.Step{tape.Name("a"), tape.Index(-3000)}
 
 	exceeded :: proc(err: tape.Error) -> bool {
 		e, ok := err.(tape.Exceeded)
@@ -599,8 +601,6 @@ memory_limit :: proc(t: ^testing.T) {
 		testing.expectf(t, exceeded(err) && len(doc.nodes) == 0, "build %d: %v", memory, err)
 		r, serr := json.scan(text, &d, opts = opts)
 		testing.expectf(t, exceeded(serr) && len(r.nodes) == 0, "scan %d: %v", memory, serr)
-		_, ferr := json.find(text, path, opts = opts)
-		testing.expectf(t, exceeded(ferr), "find %d: %v", memory, ferr)
 		verr := json.validate(text, opts = opts)
 		testing.expectf(t, exceeded(verr), "validate %d: %v", memory, verr)
 	}
@@ -612,8 +612,6 @@ memory_limit :: proc(t: ^testing.T) {
 	answer, p, _ := tape.answer({doc = &r}, 0, 0)
 	testing.expectf(t, serr == nil && r.allocator == context.allocator && p == .Found && text[r.nodes[answer].lo] == '4', "scan: %v", serr)
 	tape.destroy(&r)
-	found, ferr := json.find(text, path, opts = opts)
-	testing.expectf(t, ferr == nil && found.outcome == .Found && text[found.lo] == '2', "find: %v %v", ferr, found)
 	testing.expect(t, json.validate(text, opts = opts) == nil)
 }
 
@@ -652,7 +650,7 @@ query_budget :: proc(t: ^testing.T) {
 	}
 	for c, i in cases {
 		d, _ := tape.demand_of(c.paths, allocator = context.temp_allocator)
-		q, err := json.query({doc = &doc}, &d, {budget = c.budget})
+		q, err := ops_build.query({doc = &doc}, &d, {budget = c.budget})
 		defer tape.destroy(&q)
 		e, exceeded := err.(tape.Exceeded)
 		if c.at == tape.NO_BYTE {
@@ -669,17 +667,17 @@ query_budget :: proc(t: ^testing.T) {
 	defer tape.destroy(&wide)
 	d, _ := tape.demand_of([][]tape.Step{{tape.All{}}}, allocator = context.temp_allocator)
 	for memory in ([]u64{1, 1024, 4096}) {
-		q, err := json.query({doc = &wide}, &d, {budget = {memory = memory}})
+		q, err := ops_build.query({doc = &wide}, &d, {budget = {memory = memory}})
 		e, exceeded := err.(tape.Exceeded)
 		testing.expectf(t, exceeded && e.kind == .Memory && e.at == tape.NO_BYTE && q.partial == nil, "memory %d: %v", memory, err)
 	}
-	q, err := json.query({doc = &wide}, &d, {budget = {memory = 1 << 20}})
+	q, err := ops_build.query({doc = &wide}, &d, {budget = {memory = 1 << 20}})
 	testing.expectf(t, err == nil && q.allocator == context.allocator && len(q.partial.answers) == 5000, "memory: %v", err)
 	tape.destroy(&q)
 }
 
 // `Budget.nodes` bounds every visited node (including flat scalar array elements and skipped siblings) across
-// `validate`, `build`, `scan`, `find`, `unmarshal`, and `pieces` for both small and >256 KiB parallel inputs,
+// `validate`, `build`, `scan`, `unmarshal`, and `pieces` for both small and >256 KiB parallel inputs,
 // while `budget.nodes == 0` stays unlimited.
 @(test)
 budget_nodes_enforced_on_flat_arrays_and_skipped_siblings :: proc(t: ^testing.T) {
@@ -707,8 +705,7 @@ budget_nodes_enforced_on_flat_arrays_and_skipped_siblings :: proc(t: ^testing.T)
 	// Exact boundary: 2049 succeeds, 2048 fails, 1000 fails at `want_at`.
 	d_keys, _ := tape.demand_of([][]tape.Step{{}}, []tape.Grain{.Keys}, allocator = context.temp_allocator)
 	d_idx0, _ := tape.demand_of([][]tape.Step{{tape.Index(0)}}, allocator = context.temp_allocator)
-	p_idx0 := []tape.Step{tape.Index(0)}
-	p_idx1500 := []tape.Step{tape.Index(1500)}
+	d_idx1500, _ := tape.demand_of([][]tape.Step{{tape.Index(1500)}}, allocator = context.temp_allocator)
 
 	for spec in ([]json.Spec{.Json, .Jsonc, .Json5}) {
 		expect_nodes_at(t, json.validate(small, spec, {budget = {nodes = 1000}}), want_at, "validate small")
@@ -727,15 +724,15 @@ budget_nodes_enforced_on_flat_arrays_and_skipped_siblings :: proc(t: ^testing.T)
 		tape.destroy(&sd_0)
 		expect_nodes_at(t, serr_0, want_at, "scan .[0] small")
 
-		_, ferr_0 := json.find(small, p_idx0, spec, {}, {budget = {nodes = 1000}})
-		expect_nodes_at(t, ferr_0, want_at, "find .[0] full small")
-
-		_, ferr_1500 := json.find(small, p_idx1500, spec, {stop_early = true}, {budget = {nodes = 1000}})
-		expect_nodes_at(t, ferr_1500, want_at, "find .[1500] stop_early small")
+		sd_1500, serr_1500 := json.scan(small, &d_idx1500, spec, {stop_early = true}, {budget = {nodes = 1000}})
+		tape.destroy(&sd_1500)
+		expect_nodes_at(t, serr_1500, want_at, "scan .[1500] stop_early small")
 
 		// `stop_early = true` on `.[0]` visits only 2 nodes (`[` and `0`) and succeeds under `nodes = 1000`.
-		ans_early, ferr_early := json.find(small, p_idx0, spec, {stop_early = true}, {budget = {nodes = 1000}})
-		testing.expectf(t, ferr_early == nil && ans_early.outcome == .Found, "find .[0] stop_early: %v %v", ans_early, ferr_early)
+		sd_early, serr_early := json.scan(small, &d_idx0, spec, {stop_early = true}, {budget = {nodes = 1000}})
+		_, p_early, _ := tape.answer({doc = &sd_early}, 0, 0)
+		testing.expectf(t, serr_early == nil && p_early == .Found, "scan .[0] stop_early: %v %v", p_early, serr_early)
+		tape.destroy(&sd_early)
 
 		// `unmarshal` enforces `budget.nodes` on flat arrays.
 		nums: []i64
@@ -789,7 +786,7 @@ budget_nodes_enforced_on_flat_arrays_and_skipped_siblings :: proc(t: ^testing.T)
 		expect_nodes_at(t, got_err, want_at, "validate pieces")
 	}
 
-	// 4. Large (> PARALLEL_FROM) flat array with parallel runner: enforces `budget.nodes` on validate/build/scan/find and
+	// 4. Large (> PARALLEL_FROM) flat array with parallel runner: enforces `budget.nodes` on validate/build/scan and
 	// succeeds when `budget.nodes == 0`.
 	big_sb := strings.builder_make(context.temp_allocator)
 	strings.write_byte(&big_sb, '[')
@@ -812,8 +809,6 @@ budget_nodes_enforced_on_flat_arrays_and_skipped_siblings :: proc(t: ^testing.T)
 	sdoc_0, serr_0 := json.scan(big, &d_idx0, .Json, {}, par_lim)
 	tape.destroy(&sdoc_0)
 	expect_nodes_at(t, serr_0, want_at, "scan .[0] big parallel")
-	_, ferr_big := json.find(big, p_idx0, .Json, {}, par_lim)
-	expect_nodes_at(t, ferr_big, want_at, "find .[0] big parallel")
 
 	// Unlimited (`budget.nodes == 0`) succeeds on >256 KiB parallel flat array.
 	testing.expect_value(t, json.validate(big, .Json, par_unlim), nil)

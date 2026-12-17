@@ -34,7 +34,7 @@ xml_texts_write_as_themselves :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	for src, k in SAME {
 		doc, err := xml.build(transmute([]u8)src)
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil, "%s: %v", src, err)
 		text, _, werr := xml.write(&doc)
 		defer delete(text)
@@ -45,7 +45,7 @@ xml_texts_write_as_themselves :: proc(t: ^testing.T) {
 		testing.expectf(t, werr == nil && string(text) == want, "%s: %v\n%s", src, werr, text)
 		testing.expectf(t, xml.validate(text) == nil, "%s: %v", text, xml.validate(text))
 		back, berr := xml.build(text)
-		defer xml.destroy(&back)
+		defer tape.destroy(&back)
 		testing.expectf(t, berr == nil, "%v", berr)
 		testkit.values_agree(t, &doc, tape.ROOT, &back, tape.ROOT, {facts = {.Attribute, .Comment}}, "xml")
 	}
@@ -79,7 +79,7 @@ json_to_xml_values_attrs_options_and_refusals :: proc(t: ^testing.T) {
 		{src = `{"r":{"a":1, /* a tail */ "b":2}}`, want = "<r><a>1</a><!-- a tail --><b>2</b></r>", jspec = .Jsonc},
 	}) {
 		doc, jerr := json.build(transmute([]u8)c.src, c.jspec)
-		defer json.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, jerr == nil, "%d build: %v", k, jerr)
 		text, dropped, err := xml.write(&doc, .Xml, c.opts)
 		defer delete(text)
@@ -103,7 +103,7 @@ json_to_xml_values_attrs_options_and_refusals :: proc(t: ^testing.T) {
 		`{"a":{"b":{"#text":{"c":1}}}}`,
 	}) {
 		doc, jerr := json.build(transmute([]u8)bad)
-		defer json.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, jerr == nil, "build %q: %v", bad, jerr)
 		text, _, err := xml.write(&doc)
 		defer delete(text)
@@ -111,7 +111,7 @@ json_to_xml_values_attrs_options_and_refusals :: proc(t: ^testing.T) {
 		testing.expectf(t, ok && ref.why == .No_Spelling, "%s: %v %s", bad, err, text)
 	}
 	doc, _ := json.build(transmute([]u8)string(`{"a":1}`))
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 	_, _, err := xml.write(&doc, .Xml, {sort_keys = true})
 	testing.expect(t, err != nil)
 }
@@ -132,7 +132,7 @@ xml_texts_with_no_decode_hold_no_byte_to_escape :: proc(t: ^testing.T) {
 	}
 	for src in sources {
 		doc, err := xml.build(transmute([]u8)src)
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil, "%q: %v", src, err)
 		for n, i in doc.nodes {
 			if n.kind != .String || n.role != .Value || n.spelling & tape.SPELLING_DECODE != 0 {
@@ -147,7 +147,7 @@ xml_texts_with_no_decode_hold_no_byte_to_escape :: proc(t: ^testing.T) {
 		defer delete(text)
 		testing.expectf(t, werr == nil && xml.validate(text) == nil, "%q: %v\n%s", src, werr, text)
 		back, berr := xml.build(text)
-		defer xml.destroy(&back)
+		defer tape.destroy(&back)
 		testing.expectf(t, berr == nil, "%q: %v", text, berr)
 		testkit.values_agree(t, &doc, tape.ROOT, &back, tape.ROOT, {facts = {.Attribute, .Comment}}, "xml")
 	}
@@ -159,9 +159,9 @@ xml_write_hardening_and_consistency :: proc(t: ^testing.T) {
 
 	// 1. Spec 0x80 (deleted FROM_TOKENS bit) is refused with Bad_Option{"spec"}.
 	doc, _ := json.build(transmute([]u8)string(`{"a":1}`))
-	defer json.destroy(&doc)
+	defer tape.destroy(&doc)
 	_, _, serr := xml.write(&doc, xml.Spec(0x80))
-	testing.expect_value(t, serr, xml.Write_Error(xml.Bad_Option{"spec"}))
+	testing.expect_value(t, serr, xml.Write_Error(tape.Bad_Option{"spec"}))
 
 	// 2. Root `#text`, colons in non-XML names, invalid Unicode name chars, and U+FFFE/U+FFFF are refused.
 	for bad in ([?]string{
@@ -174,7 +174,7 @@ xml_write_hardening_and_consistency :: proc(t: ^testing.T) {
 		"{\"r\":{\"#text\":\"ok\ufffe\"}}",
 	}) {
 		bdoc, berr := json.build(transmute([]u8)bad)
-		defer json.destroy(&bdoc)
+		defer tape.destroy(&bdoc)
 		testing.expectf(t, berr == nil, "build %q: %v", bad, berr)
 		_, _, werr := xml.write(&bdoc)
 		r, ok := werr.(xml.Refused)
@@ -183,7 +183,7 @@ xml_write_hardening_and_consistency :: proc(t: ^testing.T) {
 
 	// Valid Unicode XML name succeeds.
 	udoc, _ := json.build(transmute([]u8)string(`{"élém":"ok"}`))
-	defer json.destroy(&udoc)
+	defer tape.destroy(&udoc)
 	utext, _, uerr := xml.write(&udoc)
 	defer delete(utext)
 	testing.expectf(t, uerr == nil && string(utext) == "<élém>ok</élém>" && xml.validate(utext) == nil, "unicode name: %v %q", uerr, utext)
@@ -191,7 +191,7 @@ xml_write_hardening_and_consistency :: proc(t: ^testing.T) {
 	// 3. Comments with U+FFFE/U+FFFF or invalid UTF-8 are dropped cleanly so output validates.
 	for csrc in ([?]string{"// bad \ufffe\n{\"r\":1}", "// bad \uffff\n{\"r\":1}"}) {
 		cdoc, cerr := json.build(transmute([]u8)csrc, .Jsonc)
-		defer json.destroy(&cdoc)
+		defer tape.destroy(&cdoc)
 		testing.expect(t, cerr == nil)
 		ctext, cdropped, cwerr := xml.write(&cdoc)
 		defer delete(ctext)
@@ -200,7 +200,7 @@ xml_write_hardening_and_consistency :: proc(t: ^testing.T) {
 	bad_cmt := transmute([]u8)strings.clone("// bad X\n{\"r\":1}")
 	defer delete(bad_cmt)
 	cdoc, cerr := json.build(bad_cmt, .Jsonc)
-	defer json.destroy(&cdoc)
+	defer tape.destroy(&cdoc)
 	testing.expect(t, cerr == nil)
 	bad_cmt[7] = 0xff
 	ctext, cdropped, cwerr := xml.write(&cdoc)
@@ -210,7 +210,7 @@ xml_write_hardening_and_consistency :: proc(t: ^testing.T) {
 	// 4. `>` is handled consistently between plain leaf elements and attributed/mixed elements on XML reads.
 	raw_src := `<r><a k="1">1 > 0</a><b>1 > 0</b><c>1 > 0<d/></c></r>`
 	rdoc, rerr := xml.build(transmute([]u8)raw_src)
-	defer xml.destroy(&rdoc)
+	defer tape.destroy(&rdoc)
 	testing.expect(t, rerr == nil)
 	rout, _, rwerr := xml.write(&rdoc)
 	defer delete(rout)
@@ -244,13 +244,13 @@ xml_facts_are_written_and_read_back :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	for src, k in FACT_TEXTS {
 		doc, err := xml.build(transmute([]u8)src)
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil, "%d: %v", k, err)
 		text, dropped, werr := xml.write(&doc)
 		defer delete(text)
 		testing.expectf(t, werr == nil && dropped == {}, "%d: %v %v\n%s", k, werr, dropped, text)
 		back, berr := xml.build(text)
-		defer xml.destroy(&back)
+		defer tape.destroy(&back)
 		testing.expectf(t, berr == nil, "%d: %v\n%s", k, berr, text)
 		want, got := describe(&doc), describe(&back)
 		defer delete(want)
@@ -264,14 +264,14 @@ indented_text_reads_back_as_the_same_values :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := `<r a="1"><!-- lead --><x><y>1</y><y>2</y></x><z>text<b/>more</z><w/><!-- tail --></r>`
 	doc, err := xml.build(transmute([]u8)src)
-	defer xml.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect(t, err == nil)
 	text, _, werr := xml.write(&doc, .Xml, {indent = 2})
 	defer delete(text)
 	want := "<r a=\"1\">\n  <!-- lead -->\n  <x>\n    <y>1</y>\n    <y>2</y>\n  </x>\n  <z>text<b/>more</z>\n  <w/><!-- tail -->\n</r>\n"
 	testing.expectf(t, werr == nil && string(text) == want, "%v\n%s", werr, text)
 	back, berr := xml.build(text)
-	defer xml.destroy(&back)
+	defer tape.destroy(&back)
 	testing.expect(t, berr == nil)
 	want_facts, got_facts := describe(&doc), describe(&back)
 	defer delete(want_facts)
@@ -372,18 +372,18 @@ tabular_row_writes_header_key_to_xml :: proc(t: ^testing.T) {
 		{"empty\n\"\"\n", "<empty></empty>"},
 	}) {
 		doc, err := dsv.build(transmute([]u8)tc.src, .Csv)
-		defer dsv.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, err, nil)
-		row0, p := dsv.element({&doc, nil}, dsv.ROOT, 0)
+		row0, p := tape.element({&doc, nil}, tape.ROOT, 0)
 		testing.expect_value(t, p, tape.Presence.Found)
 		text, _, werr := xml.write(&doc, .Xml, {node = row0})
 		defer delete(text)
 		testing.expectf(t, werr == nil && string(text) == tc.want, "%q -> %q (%v)", tc.src, text, werr)
 	}
 	bad, berr := dsv.build(transmute([]u8)string("bad name\n1\n"), .Csv)
-	defer dsv.destroy(&bad)
+	defer tape.destroy(&bad)
 	testing.expect_value(t, berr, nil)
-	row0, _ := dsv.element({&bad, nil}, dsv.ROOT, 0)
+	row0, _ := tape.element({&bad, nil}, tape.ROOT, 0)
 	_, _, werr := xml.write(&bad, .Xml, {node = row0})
 	r, refused := werr.(write.Refused)
 	testing.expectf(t, refused && r.why == .No_Spelling, "invalid tabular header name: %v", werr)
@@ -395,7 +395,7 @@ xml_write_ascii_escapes_non_ascii_and_roundtrips :: proc(t: ^testing.T) {
 
 	// 1. JSON -> XML with `ascii = true` escapes BMP and supplementary code points as lowercase hex NCRs.
 	jdoc, jerr := json.build(transmute([]u8)string(`{"r":"é€😀&<>\r"}`))
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 	testing.expect_value(t, jerr, nil)
 	jtxt, _, jwerr := xml.write(&jdoc, .Xml, {ascii = true})
 	defer delete(jtxt)
@@ -405,7 +405,7 @@ xml_write_ascii_escapes_non_ascii_and_roundtrips :: proc(t: ^testing.T) {
 	// 2. XML -> XML with `ascii = true` escapes both text and attribute values (including decoded entities) and round-trips.
 	xsrc := `<r k="a &amp; é" q='x"€'><b attr="😀">xé</b><e k="é"/></r>`
 	xdoc, xerr := xml.build(transmute([]u8)xsrc)
-	defer xml.destroy(&xdoc)
+	defer tape.destroy(&xdoc)
 	testing.expect_value(t, xerr, nil)
 	xtxt, _, xwerr := xml.write(&xdoc, .Xml, {ascii = true})
 	defer delete(xtxt)
@@ -415,7 +415,7 @@ xml_write_ascii_escapes_non_ascii_and_roundtrips :: proc(t: ^testing.T) {
 		testing.expect(t, c < 0x80)
 	}
 	back, berr := xml.build(xtxt)
-	defer xml.destroy(&back)
+	defer tape.destroy(&back)
 	testing.expect_value(t, berr, nil)
 	testkit.values_agree(t, &xdoc, tape.ROOT, &back, tape.ROOT, {facts = {.Attribute}}, "xml-ascii")
 
@@ -431,7 +431,7 @@ xml_write_ascii_escapes_non_ascii_and_roundtrips :: proc(t: ^testing.T) {
 
 	// 4. XML 1.0 noncharacter U+FFFE is still refused under `ascii = true`.
 	bad_doc, bad_err := json.build(transmute([]u8)string("{\"r\":\"\ufffe\"}"))
-	defer json.destroy(&bad_doc)
+	defer tape.destroy(&bad_doc)
 	testing.expect_value(t, bad_err, nil)
 	_, _, bad_werr := xml.write(&bad_doc, .Xml, {ascii = true})
 	ref, is_ref := bad_werr.(write.Refused)
@@ -451,7 +451,7 @@ xml_to_json_groups_repeated_elements_into_arrays :: proc(t: ^testing.T) {
 	}
 	for c in cases {
 		doc, err := xml.build(transmute([]u8)c.src)
-		defer xml.destroy(&doc)
+		defer tape.destroy(&doc)
 		testing.expect_value(t, err, nil)
 		jtxt, _, werr := json.write(&doc, .Json)
 		defer delete(jtxt)
@@ -464,7 +464,7 @@ xml_to_json_groups_repeated_elements_into_arrays :: proc(t: ^testing.T) {
 synthetic_attribute_facts_on_non_xml_document_are_written :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	jdoc, jerr := json.build(transmute([]u8)string(`{"r":{}}`))
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 	testing.expect_value(t, jerr, nil)
 
 	ov: edit.Overlay
@@ -495,7 +495,7 @@ html_to_xml_preserves_doctype_pi_and_namespaces :: proc(t: ^testing.T) {
 	{
 		src := `<!doctype html><?lead one><html><head></head><body><?inner two><p>hi</p><svg><circle r="1"></circle><foreignObject><p>in</p></foreignObject></svg><math><mi>x</mi></math><?foot three></body></html>`
 		hdoc, herr := html.build(transmute([]u8)src, .Html)
-		defer html.destroy(&hdoc)
+		defer tape.destroy(&hdoc)
 		testing.expect_value(t, herr, nil)
 
 		xtxt, dropped, xwerr := xml.write(&hdoc, .Xml)
@@ -508,7 +508,7 @@ html_to_xml_preserves_doctype_pi_and_namespaces :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(string(xtxt), "<?foot three?>"))
 
 		xdoc, xberr := xml.build(xtxt, .Xml)
-		defer xml.destroy(&xdoc)
+		defer tape.destroy(&xdoc)
 		testing.expect_value(t, xberr, nil)
 		testing.expect(t, .Doctype in xdoc.present)
 		testing.expect(t, .Instruction in xdoc.present)
@@ -537,7 +537,7 @@ html_to_xml_preserves_doctype_pi_and_namespaces :: proc(t: ^testing.T) {
 	{
 		src := `<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN"><html xmlns="http://example.com/alt"><head></head><body><p>ok</p></body></html>`
 		hdoc, herr := html.build(transmute([]u8)src, .Html)
-		defer html.destroy(&hdoc)
+		defer tape.destroy(&hdoc)
 		testing.expect_value(t, herr, nil)
 
 		xtxt, dropped, xwerr := xml.write(&hdoc, .Xml)
@@ -580,7 +580,7 @@ write_failing_sink_and_oom_edges :: proc(t: ^testing.T) {
 	}
 	strings.write_string(&b, "</root>")
 	doc, berr := xml.build(b.buf[:])
-	defer xml.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, berr, nil)
 
 	for lim in ([]int{0, 1, 32768, 65536}) {
@@ -603,7 +603,7 @@ namespace_prefixed_xml_roundtrip_and_qname_bindings :: proc(t: ^testing.T) {
 	// 1. XML -> XML preserves namespace-prefixed elements and attributes cleanly.
 	src := `<r xmlns:p="urn:x"><p:a p:k="v">1</p:a></r>`
 	xdoc, xerr := xml.build(transmute([]u8)src)
-	defer xml.destroy(&xdoc)
+	defer tape.destroy(&xdoc)
 	testing.expect_value(t, xerr, nil)
 
 	xout, _, xwerr := xml.write(&xdoc)
@@ -616,7 +616,7 @@ namespace_prefixed_xml_roundtrip_and_qname_bindings :: proc(t: ^testing.T) {
 	defer delete(jbytes)
 	testing.expect_value(t, jwerr, nil)
 	jdoc, jerr := json.build(jbytes)
-	defer json.destroy(&jdoc)
+	defer tape.destroy(&jdoc)
 	testing.expect_value(t, jerr, nil)
 
 	_, _, rerr := xml.write(&jdoc)

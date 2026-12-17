@@ -97,11 +97,11 @@ bugbash_schema_binary_and_sample_safety :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stderr, "cannot emit multiple"), r.stderr)
 	}
 
-	// 4. Passing both positional schema and `--schema` to `schema sample` must fail with exit 2.
+	// 4. Passing `--schema` to `schema sample` must fail with exit 2.
 	{
 		r := invoke({"schema", "sample", "--schema", sch, obj_sch}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
-		testing.expect(t, strings.contains(r.stderr, "not both"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "--schema does not apply"), r.stderr)
 	}
 }
 
@@ -144,10 +144,10 @@ bugbash_each_slurp_and_edit_patch :: proc(t: ^testing.T) {
 		testing.expect_value(t, strings.count(r.stdout, "9"), 2)
 	}
 
-	// 5. `edit --patch --edit-docs 0 --to json` on multi-doc YAML must only patch doc 0.
+	// 5. `edit --patch --doc-where '.a == 1' --to json` on multi-doc YAML must only patch matching doc.
 	my := write_tmp_file(t, dir, "m.yaml", transmute([]u8)string("a: 1\n---\na: 2\n")); defer delete(my)
 	{
-		r := invoke({"edit", "--patch", pf, "--edit-docs", "0", "--to", "json", my}); defer run_out_destroy(&r)
+		r := invoke({"edit", "--patch", pf, "--doc-where", ".a == 1", "--to", "json", my}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		rq := invoke_str({"-s", "-c", "map(.a)"}, r.stdout); defer run_out_destroy(&rq)
 		testing.expect_value(t, rq.code, 0)
@@ -163,11 +163,10 @@ bugbash_diff_args_and_config_fixes :: proc(t: ^testing.T) {
 	j1 := write_tmp_file(t, dir, "a.json", transmute([]u8)string(`{"a":1}`)); defer delete(j1)
 	j2 := write_tmp_file(t, dir, "b.json", transmute([]u8)string(`{"a":2}`)); defer delete(j2)
 
-	// 1. `stury diff a.json b.json --patch` must give the rename error.
+	// 1. `stury diff a.json b.json --patch` must exit 2.
 	{
 		r := invoke({"diff", j1, j2, "--patch"}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
-		testing.expect(t, strings.contains(r.stderr, "--emit-patch"), r.stderr)
 	}
 
 	// 2. `diff --shape - -` and `schema diff - -` must reject reading stdin twice.
@@ -180,15 +179,6 @@ bugbash_diff_args_and_config_fixes :: proc(t: ^testing.T) {
 		r := invoke_str({"schema", "diff", "-", "-"}, `{}`); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
 		testing.expect(t, strings.contains(r.stderr, "cannot read stdin"), r.stderr)
-	}
-
-	// 3. Single-schema drift on NDJSON must validate record-by-record.
-	sch := write_tmp_file(t, dir, "sch.json", transmute([]u8)string(`{"type":"object","properties":{"a":{"type":"integer"}}}`)); defer delete(sch)
-	nd := write_tmp_file(t, dir, "data.ndjson", transmute([]u8)string("{\"a\":1}\n{\"a\":2,\"extra\":true}\n")); defer delete(nd)
-	{
-		r := invoke({"diff", "--old-schema", sch, nd}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stdout, "extra"), r.stdout)
 	}
 
 	// 4. `diff --emit-patch -c` honors `-c` compact output.
@@ -223,14 +213,15 @@ bugbash_diff_args_and_config_fixes :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.code, 2)
 	}
 
-	// 8. `stury schema check -f --filter - --schema -` must reject double stdin.
+	// 8. `stury check -f --filter - --schema -` must reject double stdin.
 	{
-		r := invoke_str({"schema", "check", "-f", "--filter", "-", "--schema", "-"}, `{}`); defer run_out_destroy(&r)
+		r := invoke_str({"check", "-f", "--filter", "-", "--schema", "-"}, `{}`); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
 		testing.expect(t, strings.contains(r.stderr, "cannot both read from standard input"), r.stderr)
 	}
 
 	// 9. Empty flag values rejected for `--quarantine`, `--glob`, `--package`.
+	sch := write_tmp_file(t, dir, "s.json", transmute([]u8)string(`{"type":"object"}`)); defer delete(sch)
 	bad_empty := [3][]string{
 		{"--quarantine", "", "."},
 		{"-g", "", "."},

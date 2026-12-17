@@ -1,6 +1,6 @@
 # The playground (`playground/`)
 
-A static page that runs the stury command line in the browser. `make playground` compiles `cli/` to `wasi_wasm32` and
+A static page that runs the stury command line in the browser. `make playground` compiles `src/cli/` to `wasi_wasm32` and
 assembles the module, this page, and the demo files from [docs/demo/files](../docs/demo/files) into `build/playground`.
 [pages.yml](../.github/workflows/pages.yml) publishes that directory to GitHub Pages on pushes to `main` (set the
 repository's Pages source to "GitHub Actions").

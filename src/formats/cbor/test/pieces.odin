@@ -126,10 +126,10 @@ indefinite_chunks_are_read_once_across_windows :: proc(t: ^testing.T) {
 				p := tape.Pieces {
 					allocator = context.allocator,
 				}
-				defer cbor.destroy(&p)
+				defer tape.destroy(&p)
 				run := opts
 				run.pieces = &p
-				err: cbor.Error
+				err: tape.Error
 				done := 2
 				for to := size; ; to += size {
 					to = min(to, len(text))
@@ -167,7 +167,7 @@ so_far_drops_facts_past_cut :: proc(t: ^testing.T) {
 	for c in cases {
 		src := testkit.hex(c.full)
 		p := tape.Pieces{so_far = true, allocator = context.allocator}
-		defer cbor.destroy(&p)
+		defer tape.destroy(&p)
 		doc, err := cbor.build(src[:c.cut], .Cbor, {pieces = &p})
 		defer tape.destroy(&doc)
 		testing.expectf(t, err == nil, "%s cut %d: %v", c.full, c.cut, err)

@@ -12,7 +12,7 @@ import "stury:lib/ops/build"
 // next.
 
 // The records of a text of a delimited spec, which `records_open` makes and each call of `records_validate`,
-// `records_find` or `records_scan` reads in batches, as `tape.Records` says.
+// `records_next` or `records_scan` reads in batches, as `tape.Records` says.
 Records :: struct {
 	using records: tape.Records,
 	spec:          Spec,
@@ -286,14 +286,13 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	return 0
 }
 
-// Reads the next records of `r` into `out`, and for each the first value `path` reaches in it into the same place of
-// `answers`. Returns how many it filled, as `records_validate` does.
+// Reads the next records of `r` into `out`. Returns how many it filled, as `records_validate` does.
 @(require_results)
-records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read := tape.Read_Options{}, allocator := context.allocator) -> int {
+records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
 	switch r.spec {
-	case .Csv:   return records_find_as(r, path, out, answers, .Csv, read, allocator)
-	case .Tsv:   return records_find_as(r, path, out, answers, .Tsv, read, allocator)
-	case .Plain: return records_find_as(r, path, out, answers, .Plain, read, allocator)
+	case .Csv:   return records_next_as(r, out, .Csv, allocator)
+	case .Tsv:   return records_next_as(r, out, .Tsv, allocator)
+	case .Plain: return records_next_as(r, out, .Plain, allocator)
 	}
 	return 0
 }
@@ -438,9 +437,7 @@ record_walked :: #force_inline proc(r: ^Records, $S: Spec, $LAX, $ONE: bool, lo,
 		}
 	}
 	if r.opts.pieces != nil {
-		when H == build.Finder {
-			h.key_text = r.head
-		} else when H == build.Scanner {
+		when H == build.Scanner {
 			h.key_text, h.head = r.head, {r.head_lo, u64(len(r.head))}
 		}
 	}

@@ -252,7 +252,6 @@ load_column_buffers :: proc(
 	budget: tape.Budget,
 	max_decomp: u64,
 	allocator: runtime.Allocator,
-	stats: ^Scan_Stats = nil,
 	shared_mem: ^u64 = nil,
 ) -> tape.Error {
 	for k in co.buf_lo ..< co.buf_lo + co.buf_n {
@@ -260,9 +259,6 @@ load_column_buffers :: proc(
 		if bdesc.length == 0 {
 			bufs[k] = {}
 			continue
-		}
-		if stats != nil {
-			stats.bytes_touched += u64(bdesc.length)
 		}
 		if rb.compression == .None && !need_slab {
 			bufs[k] = {lo = rb.body_offset + u64(bdesc.offset), n = u64(bdesc.length)}
@@ -297,7 +293,6 @@ prepare_batch_columns :: proc(
 	budget: tape.Budget,
 	max_decomp: u64,
 	allocator: runtime.Allocator,
-	stats: ^Scan_Stats = nil,
 	check_utf8 := false,
 	lax_utf8 := false,
 	dups := tape.Duplicates.Last,
@@ -309,7 +304,7 @@ prepare_batch_columns :: proc(
 			continue
 		}
 		co := col_offs[ci]
-		load_column_buffers(src, rb, co, need_slab, slab, tmp, zdec, dst.bufs, budget, max_decomp, allocator, stats, shared_mem) or_return
+		load_column_buffers(src, rb, co, need_slab, slab, tmp, zdec, dst.bufs, budget, max_decomp, allocator, shared_mem) or_return
 		cur_backing := slab[:] if need_slab else src
 		validate_prepared_field(cur_backing, &fld, dst, co.node_lo, co.buf_lo, check_utf8 = check_utf8, lax_utf8 = lax_utf8, dups = dups, budget = budget, steps = steps, depth = 2, allocator = allocator) or_return
 		if need_slab && field_needs_format(&fld) {
@@ -317,42 +312,6 @@ prepare_batch_columns :: proc(
 		}
 	}
 	return nil
-}
-
-// Maps one uncompressed column's buffers directly onto `src` and validates it (shared by `find` & `records_find`).
-@(private, require_results)
-prepare_single_column_uncompressed :: proc(
-	src: []u8,
-	rb: ^Record_Batch_Meta,
-	fld: ^Field,
-	co: Col_Offsets,
-	bufs: ^[]Buf_Span,
-	lax_utf8: bool,
-	dups: tape.Duplicates,
-	budget: tape.Budget,
-	steps: ^u64,
-	allocator: runtime.Allocator,
-) -> (bd: Batch_Data, err: tape.Error) {
-	if len(bufs^) < len(rb.buffers) {
-		delete(bufs^, allocator)
-		bufs^ = nil
-		bufs^ = alloc_slice(Buf_Span, len(rb.buffers), allocator) or_return
-	}
-	for k in co.buf_lo ..< co.buf_lo + co.buf_n {
-		bdesc := rb.buffers[k]
-		bufs^[k] = {lo = rb.body_offset + u64(bdesc.offset), n = u64(bdesc.length)} if bdesc.length > 0 else {}
-	}
-	bd = Batch_Data{
-		length      = rb.length,
-		body_offset = rb.body_offset,
-		compression = rb.compression,
-		nodes       = rb.nodes,
-		raw_bufs    = rb.buffers,
-		bufs        = bufs^[:len(rb.buffers)],
-	}
-	validate_prepared_field(src, fld, &bd, co.node_lo, co.buf_lo, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = dups, budget = budget, steps = steps, allocator = allocator) or_return
-	bd.utf8_checked = !lax_utf8
-	return bd, nil
 }
 
 @(private, require_results)
@@ -364,7 +323,6 @@ prepare_batches :: proc(
 	batch_lo, batch_hi: int,
 	budget: tape.Budget,
 	allocator: runtime.Allocator,
-	stats: ^Scan_Stats = nil,
 	check_utf8 := false,
 	lax_utf8 := false,
 	dups := tape.Duplicates.Last,
@@ -419,7 +377,7 @@ prepare_batches :: proc(
 			return nil, false, nil, nil, berr
 		}
 		dst.bufs = bufs
-		prepare_batch_columns(src, info, rb, col_offs, keep_cols, need_slab, &slab, &tmp, &zdec, dst, budget, max_decomp, allocator, stats, check_utf8, lax_utf8, dups, steps) or_return
+		prepare_batch_columns(src, info, rb, col_offs, keep_cols, need_slab, &slab, &tmp, &zdec, dst, budget, max_decomp, allocator, check_utf8, lax_utf8, dups, steps) or_return
 	}
 
 	backing: []u8

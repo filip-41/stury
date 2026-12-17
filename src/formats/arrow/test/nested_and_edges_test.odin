@@ -10,7 +10,6 @@ import "stury:formats/dsv"
 import "stury:host"
 import "stury:formats/json"
 import "stury:lib/core/tape"
-import "stury:lib/ops/edit"
 import schema_check "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 import "stury:testkit"
@@ -505,16 +504,12 @@ arrow_zstd_ipc_real_vectors_and_parallel_parity :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(json_par), string(json_serial))
 
 	// Column-pruned ZSTD scan reads only `tag` column!
-	dem, derr := arrow.demand_of({{tape.All{}, tape.Name("tag")}})
+	dem, derr := tape.demand_of({{tape.All{}, tape.Name("tag")}})
 	testing.expect_value(t, derr, nil)
 	defer tape.destroy(&dem)
-	stats: arrow.Scan_Stats
-	sdoc, serr := arrow.scan_with_stats(stream, &dem, .Stream, {}, {}, &stats)
+	sdoc, serr := arrow.scan(stream, &dem, .Stream)
 	testing.expect_value(t, serr, nil)
 	defer tape.destroy(&sdoc)
-	testing.expect_value(t, stats.columns_total, 2)
-	testing.expect_value(t, stats.columns_read, 1)
-	testing.expect(t, stats.bytes_touched > 0)
 }
 
 @(test)
@@ -736,28 +731,19 @@ arrow_streaming_records_across_batches :: proc(t: ^testing.T) {
 		testing.expect_value(t, total, 7)
 		testing.expect_value(t, sum, i64(28))
 
-		// `records_find` with `Name("s")`
+		// `records_next` across all compression codecs.
 		rec3 := arrow.records_open(ipc, .Elements, .File)
 		testing.expect_value(t, rec3.err, nil)
 		defer tape.destroy(&rec3)
-		ans: [4]tape.Span_Answer
 		r3: [4]tape.Record
 		found := 0
 		for {
-			n := arrow.records_find(&rec3, {tape.Name("s")}, r3[:], ans[:])
+			n := arrow.records_next(&rec3, r3[:])
 			if n == 0 { break }
-			for i in 0 ..< n {
-				testing.expect_value(t, ans[i].outcome, tape.Presence.Found)
-				found += 1
-			}
+			found += n
 		}
-		if comp == .None {
-			testing.expect_value(t, found, 7)
-			testing.expect_value(t, rec3.err, nil)
-		} else {
-			// Compressed batches cleanly refuse zero-copy byte-span `records_find`.
-			testing.expect(t, rec3.err != nil)
-		}
+		testing.expect_value(t, found, 7)
+		testing.expect_value(t, rec3.err, nil)
 	}
 }
 
@@ -838,15 +824,6 @@ arrow_unmarshal_marshal_check_and_edit_refusal :: proc(t: ^testing.T) {
 	defer schema_check.result_destroy(&bad_res)
 	testing.expect(t, !bad_res.valid)
 	testing.expect_value(t, bad_res.err.kind, schema_check.Error_Kind.Walk)
-
-	// `commit` & `commit_document` return `.Unsupported` refusal.
-	ov: edit.Overlay
-	_, com_err := arrow.commit(&ov, .File)
-	ref, is_ref := com_err.(edit.Refusal)
-	testing.expect(t, is_ref && ref.kind == .Unsupported)
-	_, _, com_doc_err := arrow.commit_document(&ov, .Stream)
-	ref2, is_ref2 := com_doc_err.(edit.Refusal)
-	testing.expect(t, is_ref2 && ref2.kind == .Unsupported)
 
 	// Also verify `write` O(1) `Tabular_Ext` fast path from CSV input.
 	csv_txt := "a,b\n1,hi\n2,yo\n"
@@ -1377,46 +1354,6 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(j32), `[{"d":"1970-01-02"}]`)
 	}
 
-	// 2. records_find returns offsets indexing r.src (never private heap slabs) when schema has formatted columns.
-	{
-		fields := [2]arrow.Field{
-			{name = "d", kind = .Date, date_unit = .Day, nullable = false},
-			{name = "s", kind = .Utf8, nullable = false},
-		}
-		d0 := transmute([4]u8)i32le(0)
-		d1 := transmute([4]u8)i32le(1)
-		o0 := [2]i32le{0, 5}
-		o1 := [2]i32le{0, 8}
-		o0b := transmute([8]u8)o0
-		o1b := transmute([8]u8)o1
-		fn := [2]Test_Field_Node{{length = 1, null_count = 0}, {length = 1, null_count = 0}}
-		b0 := [5][]u8{nil, d0[:], nil, o0b[:], transmute([]u8)string("alpha")}
-		b1 := [5][]u8{nil, d1[:], nil, o1b[:], transmute([]u8)string("beta_two")}
-		ipc := build_custom_ipc_stream(fields[:], []i64{1, 1}, [][]Test_Field_Node{fn[:], fn[:]}, [][][]u8{b0[:], b1[:]}, .None)
-		defer delete(ipc)
-
-		rec := arrow.records_open(ipc, .Elements, .Stream)
-		defer tape.destroy_records(&rec)
-
-		recs: [2]tape.Record
-		anss: [2]tape.Span_Answer
-		n_found := arrow.records_find(&rec, {tape.Name("s")}, recs[:], anss[:])
-		testing.expect_value(t, rec.err, nil)
-		testing.expect_value(t, n_found, 2)
-		want := [2]string{"alpha", "beta_two"}
-		for i in 0 ..< 2 {
-			testing.expect_value(t, anss[i].outcome, tape.Presence.Found)
-			testing.expect(t, anss[i].lo < anss[i].hi && anss[i].hi <= u64(len(ipc)))
-			testing.expect_value(t, string(ipc[anss[i].lo:anss[i].hi]), want[i])
-		}
-
-		// Formatted column has no verbatim span in r.src.
-		rec_d := arrow.records_open(ipc, .Elements, .Stream)
-		defer tape.destroy_records(&rec_d)
-		_ = arrow.records_find(&rec_d, {tape.Name("d")}, recs[:1], anss[:1])
-		testing.expect(t, rec_d.err != nil)
-	}
-
 	// 3. scan_via_read_scan marks column-pruned nested row objects as CONTAINER_PARTIAL with full column count.
 	{
 		jdoc, jerr := json.build(transmute([]u8)string(`[{"id":1,"s":{"a":1,"b":2},"extra":10},{"id":2,"s":{"a":3,"b":4},"extra":20}]`))
@@ -1469,8 +1406,6 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		testing.expect(t, arrow.validate(s, .Stream) != nil)
 		_, berr := arrow.build(s, .Stream)
 		testing.expect(t, berr != nil)
-		_, ferr := arrow.find(s, {tape.Index(0), tape.Name("x")}, .Stream)
-		testing.expect(t, ferr != nil)
 
 		// Fixed_Size_List with huge listSize * rows.
 		fsl_ch := [1]arrow.Field{{name = "item", kind = .Int, bit_width = 32, is_signed = true}}
@@ -1592,7 +1527,7 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 7. validate vs build/scan/find/records parity on short validity bitmap, null_count>0 with empty bitmap, and null-row offsets.
+	// 7. validate vs build/scan/records parity on short validity bitmap, null_count>0 with empty bitmap, and null-row offsets.
 	{
 		// 7a: 16 rows with 1-byte validity bitmap (needs 2 bytes).
 		fields := [1]arrow.Field{{name = "x", kind = .Int, bit_width = 64, is_signed = true, nullable = true}}
@@ -1605,8 +1540,6 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		testing.expect(t, arrow.validate(s, .Stream) != nil)
 		_, berr := arrow.build(s, .Stream)
 		testing.expect(t, berr != nil)
-		_, ferr := arrow.find(s, {tape.Index(0), tape.Name("x")}, .Stream)
-		testing.expect(t, ferr != nil)
 		d0, _ := tape.demand_of({[]tape.Step{tape.Index(0), tape.Name("x")}})
 		defer tape.destroy_demand(&d0)
 		_, serr := arrow.scan(s, &d0, .Stream)
@@ -1793,7 +1726,7 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 11. Non-string-keyed Map entry duplicate field names, records_validate dups parity, Map null-key + step budget parity, and find UTF-8 check order.
+	// 11. Non-string-keyed Map entry duplicate field names, records_validate dups parity, Map null-key + step budget parity, and UTF-8 check order.
 	{
 		// 11a: Non-string-keyed Map<Int32, Int64> with duplicate entry field names ["k", "k"] refused under .Refuse.
 		kv_dup := [2]arrow.Field{
@@ -1860,7 +1793,7 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		sex, is_sex := step_err.(tape.Exceeded)
 		testing.expect(t, is_sex && sex.kind == .Steps)
 
-		// 11d: arrow.find runs UTF-8 schema check before duplicate check (returns Bad_Char/Invalid_Utf8, not Duplicate_Key).
+		// 11d: UTF-8 schema check runs before duplicate check (returns Bad_Char/Invalid_Utf8, not Duplicate_Key).
 		bad_nm_b := [2]u8{'x', 0xFF}
 		bad_nm := string(bad_nm_b[:])
 		uf_fields := [2]arrow.Field{
@@ -1871,8 +1804,8 @@ arrow_wire_and_contract_edges :: proc(t: ^testing.T) {
 		uf_bufs := [4][]u8{nil, v_val[:], nil, v_val[:]}
 		s_uf := build_custom_ipc_stream(uf_fields[:], []i64{1}, [][]Test_Field_Node{uf_fns[:]}, [][][]u8{uf_bufs[:]}, .None)
 		defer delete(s_uf)
-		_, f_err := arrow.find(s_uf, {tape.Index(0), tape.Name("x\uFFFD")}, .Stream, {}, {dups = .Refuse})
-		fl, is_fl := f_err.(tape.Fault)
+		v_err := arrow.validate(s_uf, .Stream, {dups = .Refuse})
+		fl, is_fl := v_err.(tape.Fault)
 		testing.expect(t, is_fl && fl.kind == .Bad_Char)
 	}
 }

@@ -246,7 +246,8 @@ paths_have_fact :: proc(h: ^query.Heap, dels: query.Value) -> bool {
 
 @(private)
 needs_overlay_wrap :: #force_inline proc "contextless" (h: ^query.Heap, state: query.Value) -> bool {
-	return state.kind != .Overlay && (h.write_fact == nil || state.kind != .Node)
+	_ = h
+	return state.kind != .Overlay
 }
 
 @(private, require_results)

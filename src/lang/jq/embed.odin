@@ -371,23 +371,7 @@ start_embed :: proc(m: ^Machine, r: ^Regs, n: ^Node, bindings_val: query.Value) 
 		}
 	}
 
-	host_val: query.Embed_Host
-	host_ptr: ^query.Embed_Host
-	if m.hooks != nil {
-		if m.hooks.embed_host != nil {
-			host_ptr = m.hooks.embed_host
-		} else {
-			host_val = {
-				data       = m.hooks.data,
-				debug      = m.hooks.debug,
-				stderr     = m.hooks.stderr,
-				now        = m.hooks.now,
-				random     = m.hooks.random,
-				parse_json = m.hooks.parse_json,
-			}
-			host_ptr = &host_val
-		}
-	}
+	host_ptr: ^query.Embed_Host = &m.hooks.host if m.hooks != nil else nil
 
 	Collect :: struct {
 		h:   ^query.Heap,

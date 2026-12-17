@@ -8,12 +8,14 @@ import bench "bench:harness"
 import "stury:formats/dsv"
 import "stury:host"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 import "stury:lib/ops/edit"
+import ops_write "stury:lib/ops/write"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
 // Root DSV benchmark probe covering validate (seq+par), DOM build (seq+par+infer), read/key,
-// find/scan/query, typed unmarshal (seq+par), marshal, document write (verbatim+translate+text+wide),
+// scan/query, typed unmarshal (seq+par), marshal, document write (verbatim+translate+text+wide),
 // token writer, records (seq+par), byte-preserving edit (cell + row insert/delete), and streaming schema check
 // across `table.csv`, `table.tsv`, `text.csv`, and `wide.csv`.
 //
@@ -133,7 +135,7 @@ bench_build :: proc(c: ^Build_Case) -> u64 {
 	if err != nil {
 		probe_fail("dsv probe: build failed: %v", err)
 	}
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 	return u64(len(doc.nodes)) * 31 + u64(len(doc.facts)) * 17 + doc.root_close + 1
 }
 
@@ -142,7 +144,7 @@ parity_build :: proc(c: ^Build_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 	return fmt.tprintf("nodes=%d facts=%d root_close=%d", len(doc.nodes), len(doc.facts), doc.root_close)
 }
 
@@ -152,8 +154,8 @@ Doc_Read_Case :: struct {
 }
 
 bench_read_table :: proc(c: ^Doc_Read_Case) -> u64 {
-	rd := dsv.Reader{doc = &c.doc}
-	arr_it, p, err := dsv.children(rd, dsv.ROOT, context.allocator)
+	rd := tape.Reader{doc = &c.doc}
+	arr_it, p, err := tape.children(rd, tape.ROOT, context.allocator)
 	if err != nil || p != .Found {
 		probe_fail("dsv probe: read_table children failed: p=%v err=%v", p, err)
 	}
@@ -164,23 +166,23 @@ bench_read_table :: proc(c: ^Doc_Read_Case) -> u64 {
 	num_sum: u64
 	text_len: u64
 	for {
-		_, row, rp := dsv.next_child(rd, &arr_it)
+		_, row, rp := tape.next_child(rd, &arr_it)
 		if rp != .Found {
 			break
 		}
 		rows += 1
-		obj_it, op, oerr := dsv.children(rd, row, context.allocator)
+		obj_it, op, oerr := tape.children(rd, row, context.allocator)
 		if oerr != nil || op != .Found {
 			probe_fail("dsv probe: read_table row children failed: p=%v err=%v", op, oerr)
 		}
 		for {
-			_, v, vp := dsv.next_child(rd, &obj_it)
+			_, v, vp := tape.next_child(rd, &obj_it)
 			if vp != .Found {
 				break
 			}
 			node := c.doc.nodes[v]
 			if node.kind == .Number {
-				if num, nok := dsv.node_number(&c.doc, v); nok {
+				if num, nok := tape.node_number(&c.doc, v); nok {
 					if num.kind == .Int {
 						num_sum += num.bits
 					} else if num.kind == .Float {
@@ -188,7 +190,7 @@ bench_read_table :: proc(c: ^Doc_Read_Case) -> u64 {
 					}
 				}
 			} else if node.kind == .String || node.kind == .Plain {
-				if vs, vok := dsv.node_text(&c.doc, v, buf[:]); vok {
+				if vs, vok := tape.node_text(&c.doc, v, buf[:]); vok {
 					text_len += u64(len(vs))
 				}
 			}
@@ -203,8 +205,8 @@ parity_read_table :: proc(c: ^Doc_Read_Case) -> string {
 }
 
 bench_key_table :: proc(c: ^Doc_Read_Case) -> u64 {
-	rd := dsv.Reader{doc = &c.doc}
-	arr_it, p, err := dsv.children(rd, dsv.ROOT, context.allocator)
+	rd := tape.Reader{doc = &c.doc}
+	arr_it, p, err := tape.children(rd, tape.ROOT, context.allocator)
 	if err != nil || p != .Found {
 		probe_fail("dsv probe: key_table children failed: p=%v err=%v", p, err)
 	}
@@ -215,23 +217,23 @@ bench_key_table :: proc(c: ^Doc_Read_Case) -> u64 {
 	qty_sum: u64
 	code_len: u64
 	for {
-		_, row, rp := dsv.next_child(rd, &arr_it)
+		_, row, rp := tape.next_child(rd, &arr_it)
 		if rp != .Found {
 			break
 		}
 		rows += 1
-		if qn, qp := dsv.member(rd, row, "qty"); qp == .Found {
-			if num, ok := dsv.node_number(&c.doc, qn); ok {
+		if qn, qp := tape.member(rd, row, "qty"); qp == .Found {
+			if num, ok := tape.node_number(&c.doc, qn); ok {
 				qty_sum += num.bits
 			}
 		}
-		if pn, pp := dsv.member(rd, row, "price"); pp == .Found {
-			if num, ok := dsv.node_number(&c.doc, pn); ok {
+		if pn, pp := tape.member(rd, row, "price"); pp == .Found {
+			if num, ok := tape.node_number(&c.doc, pn); ok {
 				qty_sum += u64(i64(transmute(f64)num.bits))
 			}
 		}
-		if cn, cp := dsv.member(rd, row, "code"); cp == .Found {
-			if s, ok := dsv.node_text(&c.doc, cn, buf[:]); ok {
+		if cn, cp := tape.member(rd, row, "code"); cp == .Found {
+			if s, ok := tape.node_text(&c.doc, cn, buf[:]); ok {
 				code_len += u64(len(s))
 			}
 		}
@@ -244,8 +246,8 @@ parity_key_table :: proc(c: ^Doc_Read_Case) -> string {
 }
 
 bench_key_wide :: proc(c: ^Doc_Read_Case) -> u64 {
-	rd := dsv.Reader{doc = &c.doc}
-	arr_it, p, err := dsv.children(rd, dsv.ROOT, context.allocator)
+	rd := tape.Reader{doc = &c.doc}
+	arr_it, p, err := tape.children(rd, tape.ROOT, context.allocator)
 	if err != nil || p != .Found {
 		probe_fail("dsv probe: key_wide children failed: p=%v err=%v", p, err)
 	}
@@ -256,14 +258,14 @@ bench_key_wide :: proc(c: ^Doc_Read_Case) -> u64 {
 	sum: u64
 	cols := [4]string{"c000", "c064", "c128", "c199"}
 	for {
-		_, row, rp := dsv.next_child(rd, &arr_it)
+		_, row, rp := tape.next_child(rd, &arr_it)
 		if rp != .Found {
 			break
 		}
 		rows += 1
 		for col in cols {
-			if cn, cp := dsv.member(rd, row, col); cp == .Found {
-				if s, ok := dsv.node_text(&c.doc, cn, buf[:]); ok {
+			if cn, cp := tape.member(rd, row, col); cp == .Found {
+				if s, ok := tape.node_text(&c.doc, cn, buf[:]); ok {
 					sum += u64(len(s))
 				}
 			}
@@ -301,15 +303,15 @@ run_build_group :: proc(fixtures: string, runner: ^tape.Runner) {
 		bench.run_with("build_table_csv", len(src), &c_seq, bench_build, parity_build)
 		c_par := Build_Case{src = src, spec = .Csv, opts = {runner = runner}}
 		bench.run_with("build_table_csv_par", len(src), &c_par, bench_build, parity_build)
-		c_inf := Build_Case{src = src, spec = .Csv, opts = {format = dsv.Dsv_Options{infer = true}}}
+		c_inf := Build_Case{src = src, spec = .Csv, opts = {format = tape.Dsv_Options{infer = true}}}
 		bench.run_with("build_table_csv_infer", len(src), &c_inf, bench_build, parity_build)
 
 		if bench.selected("read_table_csv", "key_table_csv") {
-			doc, err := dsv.build(src, .Csv, {format = dsv.Dsv_Options{infer = true}}, context.allocator)
+			doc, err := dsv.build(src, .Csv, {format = tape.Dsv_Options{infer = true}}, context.allocator)
 			if err != nil {
 				probe_fail("dsv probe: build table.csv for read/key failed: %v", err)
 			}
-			defer dsv.destroy(&doc)
+			defer tape.destroy(&doc)
 			rc := Doc_Read_Case{doc = doc, src_len = len(src)}
 			bench.run_with("read_table_csv", len(src), &rc, bench_read_table, parity_read_table)
 			bench.run_with("key_table_csv", len(src), &rc, bench_key_table, parity_key_table)
@@ -327,7 +329,7 @@ run_build_group :: proc(fixtures: string, runner: ^tape.Runner) {
 			if err != nil {
 				probe_fail("dsv probe: build wide.csv for key failed: %v", err)
 			}
-			defer dsv.destroy(&doc)
+			defer tape.destroy(&doc)
 			rc := Doc_Read_Case{doc = doc, src_len = len(src)}
 			bench.run_with("key_wide_csv", len(src), &rc, bench_key_wide, parity_key_wide)
 		}
@@ -335,34 +337,8 @@ run_build_group :: proc(fixtures: string, runner: ^tape.Runner) {
 }
 
 // ---------------------------------------------------------------------------
-// Group 3: Find / Scan / Query
+// Group 3: Scan / Query
 // ---------------------------------------------------------------------------
-
-Find_Case :: struct {
-	src:      []u8,
-	spec:     dsv.Spec,
-	path:     []tape.Step,
-	read:     tape.Read_Options,
-	opts:     dsv.Options,
-	expected: tape.Presence,
-}
-
-bench_find :: proc(c: ^Find_Case) -> u64 {
-	ans, err := dsv.find(c.src, c.path, c.spec, c.read, c.opts, context.allocator)
-	if err != nil || ans.outcome != c.expected {
-		probe_fail("dsv probe: find failed: err=%v outcome=%v want=%v", err, ans.outcome, c.expected)
-	}
-	return ans.lo * 31 + ans.hi * 17 + u64(ans.outcome) * 7 + u64(ans.kind) + 1
-}
-
-parity_find :: proc(c: ^Find_Case) -> string {
-	ans, err := dsv.find(c.src, c.path, c.spec, c.read, c.opts, context.allocator)
-	if err != nil {
-		return fmt.tprintf("err=%v", err)
-	}
-	val := string(c.src[ans.lo:ans.hi]) if ans.outcome == .Found else ""
-	return fmt.tprintf("outcome=%v kind=%v val=%s", ans.outcome, ans.kind, val)
-}
 
 Scan_Case :: struct {
 	src:    []u8,
@@ -375,14 +351,14 @@ bench_scan :: proc(c: ^Scan_Case) -> u64 {
 	if err != nil {
 		probe_fail("dsv probe: scan failed: %v", err)
 	}
-	defer dsv.destroy(&doc)
-	rd := dsv.Reader{doc = &doc}
+	defer tape.destroy(&doc)
+	rd := tape.Reader{doc = &doc}
 	ans_total: u64
 	for pi in 0 ..< len(c.demand.paths) {
 		cnt := int(doc.partial.starts[pi + 1] - doc.partial.starts[pi])
 		ans_total += u64(cnt)
 		if cnt > 0 {
-			n0, p0, _ := dsv.answer(rd, pi, 0)
+			n0, p0, _ := tape.answer(rd, pi, 0)
 			if p0 == .Found {
 				ans_total += doc.nodes[n0].lo & 0xFF
 			}
@@ -396,13 +372,13 @@ parity_scan :: proc(c: ^Scan_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer dsv.destroy(&doc)
-	rd := dsv.Reader{doc = &doc}
+	defer tape.destroy(&doc)
+	rd := tape.Reader{doc = &doc}
 	found := 0
 	for pi in 0 ..< len(c.demand.paths) {
 		cnt := int(doc.partial.starts[pi + 1] - doc.partial.starts[pi])
 		for k in 0 ..< cnt {
-			_, p, _ := dsv.answer(rd, pi, k)
+			_, p, _ := tape.answer(rd, pi, k)
 			if p == .Found {
 				found += 1
 			}
@@ -417,19 +393,19 @@ Query_Case :: struct {
 }
 
 bench_query :: proc(c: ^Query_Case) -> u64 {
-	res, err := dsv.query({&c.doc, nil}, &c.demand, {}, context.allocator)
+	res, err := build.query({&c.doc, nil}, &c.demand, {}, context.allocator)
 	if err != nil {
 		probe_fail("dsv probe: query failed: %v", err)
 	}
-	defer dsv.destroy(&res)
-	rd := dsv.Reader{doc = &res}
+	defer tape.destroy(&res)
+	rd := tape.Reader{doc = &res}
 	ans_total: u64
 	for pi in 0 ..< len(c.demand.paths) {
 		cnt := int(res.partial.starts[pi + 1] - res.partial.starts[pi])
 		ans_total += u64(cnt)
 		if cnt > 0 {
-			n0, p0, _ := dsv.answer(rd, pi, 0)
-			nl, pl, _ := dsv.answer(rd, pi, cnt - 1)
+			n0, p0, _ := tape.answer(rd, pi, 0)
+			nl, pl, _ := tape.answer(rd, pi, cnt - 1)
 			ans_total += u64(n0) + u64(p0) + u64(nl) + u64(pl)
 		}
 	}
@@ -437,17 +413,17 @@ bench_query :: proc(c: ^Query_Case) -> u64 {
 }
 
 parity_query :: proc(c: ^Query_Case) -> string {
-	res, err := dsv.query({&c.doc, nil}, &c.demand, {}, context.allocator)
+	res, err := build.query({&c.doc, nil}, &c.demand, {}, context.allocator)
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer dsv.destroy(&res)
-	rd := dsv.Reader{doc = &res}
+	defer tape.destroy(&res)
+	rd := tape.Reader{doc = &res}
 	found := 0
 	for pi in 0 ..< len(c.demand.paths) {
 		cnt := int(res.partial.starts[pi + 1] - res.partial.starts[pi])
 		for k in 0 ..< cnt {
-			_, p, _ := dsv.answer(rd, pi, k)
+			_, p, _ := tape.answer(rd, pi, k)
 			if p == .Found {
 				found += 1
 			}
@@ -458,43 +434,35 @@ parity_query :: proc(c: ^Query_Case) -> string {
 
 run_find_scan_group :: proc(fixtures: string) {
 	if !bench.selected(
-		"find_table_early", "find_table_late", "find_wide_late",
 		"scan_table_col", "scan_table_three", "scan_wide_five",
 		"query_table_col", "query_table_three",
 	) {
 		return
 	}
 
-	if bench.selected("find_table_early", "find_table_late", "scan_table_col", "scan_table_three", "query_table_col", "query_table_three") {
+	if bench.selected("scan_table_col", "scan_table_three", "query_table_col", "query_table_three") {
 		src := read_fixture(fixtures, "table.csv")
 		defer delete(src)
-
-		p_early := [2]tape.Step{tape.Index(5), tape.Name("code")}
-		p_late := [2]tape.Step{tape.Index(200000), tape.Name("code")}
-		c_early := Find_Case{src = src, spec = .Csv, path = p_early[:], read = {stop_early = true}, expected = .Found}
-		c_late := Find_Case{src = src, spec = .Csv, path = p_late[:], read = {stop_early = true}, expected = .Found}
-		bench.run_with("find_table_early", len(src), &c_early, bench_find, parity_find)
-		bench.run_with("find_table_late", len(src), &c_late, bench_find, parity_find)
 
 		p_id := [2]tape.Step{tape.All{}, tape.Name("id")}
 		p_price := [2]tape.Step{tape.All{}, tape.Name("price")}
 		p_code := [2]tape.Step{tape.All{}, tape.Name("code")}
 
 		if bench.selected("scan_table_col") {
-			dem, derr := dsv.demand_of([][]tape.Step{p_code[:]}, allocator = context.allocator)
+			dem, derr := tape.demand_of([][]tape.Step{p_code[:]}, allocator = context.allocator)
 			if derr != nil {
 				probe_fail("dsv probe: demand_of scan_table_col failed: %v", derr)
 			}
-			defer dsv.destroy(&dem)
+			defer tape.destroy(&dem)
 			c := Scan_Case{src = src, spec = .Csv, demand = dem}
 			bench.run_with("scan_table_col", len(src), &c, bench_scan, parity_scan)
 		}
 		if bench.selected("scan_table_three") {
-			dem, derr := dsv.demand_of([][]tape.Step{p_id[:], p_price[:], p_code[:]}, allocator = context.allocator)
+			dem, derr := tape.demand_of([][]tape.Step{p_id[:], p_price[:], p_code[:]}, allocator = context.allocator)
 			if derr != nil {
 				probe_fail("dsv probe: demand_of scan_table_three failed: %v", derr)
 			}
-			defer dsv.destroy(&dem)
+			defer tape.destroy(&dem)
 			c := Scan_Case{src = src, spec = .Csv, demand = dem}
 			bench.run_with("scan_table_three", len(src), &c, bench_scan, parity_scan)
 		}
@@ -503,51 +471,45 @@ run_find_scan_group :: proc(fixtures: string) {
 			if berr != nil {
 				probe_fail("dsv probe: build table.csv for query failed: %v", berr)
 			}
-			defer dsv.destroy(&doc)
+			defer tape.destroy(&doc)
 
 			if bench.selected("query_table_col") {
-				dem, derr := dsv.demand_of([][]tape.Step{p_code[:]}, allocator = context.allocator)
+				dem, derr := tape.demand_of([][]tape.Step{p_code[:]}, allocator = context.allocator)
 				if derr != nil {
 					probe_fail("dsv probe: demand_of query_table_col failed: %v", derr)
 				}
-				defer dsv.destroy(&dem)
+				defer tape.destroy(&dem)
 				c := Query_Case{doc = doc, demand = dem}
 				bench.run_with("query_table_col", len(src), &c, bench_query, parity_query)
 			}
 			if bench.selected("query_table_three") {
-				dem, derr := dsv.demand_of([][]tape.Step{p_id[:], p_price[:], p_code[:]}, allocator = context.allocator)
+				dem, derr := tape.demand_of([][]tape.Step{p_id[:], p_price[:], p_code[:]}, allocator = context.allocator)
 				if derr != nil {
 					probe_fail("dsv probe: demand_of query_table_three failed: %v", derr)
 				}
-				defer dsv.destroy(&dem)
+				defer tape.destroy(&dem)
 				c := Query_Case{doc = doc, demand = dem}
 				bench.run_with("query_table_three", len(src), &c, bench_query, parity_query)
 			}
 		}
 	}
 
-	if bench.selected("find_wide_late", "scan_wide_five") {
+	if bench.selected("scan_wide_five") {
 		src := read_fixture(fixtures, "wide.csv")
 		defer delete(src)
 
-		p_late := [2]tape.Step{tape.Index(6000), tape.Name("c199")}
-		c_late := Find_Case{src = src, spec = .Csv, path = p_late[:], read = {stop_early = true}, expected = .Found}
-		bench.run_with("find_wide_late", len(src), &c_late, bench_find, parity_find)
-
-		if bench.selected("scan_wide_five") {
-			p0 := [2]tape.Step{tape.All{}, tape.Name("c000")}
-			p1 := [2]tape.Step{tape.All{}, tape.Name("c050")}
-			p2 := [2]tape.Step{tape.All{}, tape.Name("c100")}
-			p3 := [2]tape.Step{tape.All{}, tape.Name("c150")}
-			p4 := [2]tape.Step{tape.All{}, tape.Name("c199")}
-			dem, derr := dsv.demand_of([][]tape.Step{p0[:], p1[:], p2[:], p3[:], p4[:]}, allocator = context.allocator)
-			if derr != nil {
-				probe_fail("dsv probe: demand_of scan_wide_five failed: %v", derr)
-			}
-			defer dsv.destroy(&dem)
-			c := Scan_Case{src = src, spec = .Csv, demand = dem}
-			bench.run_with("scan_wide_five", len(src), &c, bench_scan, parity_scan)
+		p0 := [2]tape.Step{tape.All{}, tape.Name("c000")}
+		p1 := [2]tape.Step{tape.All{}, tape.Name("c050")}
+		p2 := [2]tape.Step{tape.All{}, tape.Name("c100")}
+		p3 := [2]tape.Step{tape.All{}, tape.Name("c150")}
+		p4 := [2]tape.Step{tape.All{}, tape.Name("c199")}
+		dem, derr := tape.demand_of([][]tape.Step{p0[:], p1[:], p2[:], p3[:], p4[:]}, allocator = context.allocator)
+		if derr != nil {
+			probe_fail("dsv probe: demand_of scan_wide_five failed: %v", derr)
 		}
+		defer tape.destroy(&dem)
+		c := Scan_Case{src = src, spec = .Csv, demand = dem}
+		bench.run_with("scan_wide_five", len(src), &c, bench_scan, parity_scan)
 	}
 }
 
@@ -803,7 +765,7 @@ bench_token_writer :: proc(c: ^Token_Writer_Case) -> u64 {
 	if err := dsv.writer_start(&w, .Csv, {}, {}, context.allocator); err != nil {
 		probe_fail("dsv probe: writer_start failed: %v", err)
 	}
-	if err := dsv.put(&w, c.doc, dsv.ROOT); err != nil {
+	if err := ops_write.tokens_of(c.doc, tape.ROOT, &w, dsv.token, context.allocator); err != nil {
 		dsv.writer_drop(&w)
 		probe_fail("dsv probe: token_writer put failed: %v", err)
 	}
@@ -820,7 +782,7 @@ parity_token_writer :: proc(c: ^Token_Writer_Case) -> string {
 	if err := dsv.writer_start(&w, .Csv, {}, {}, context.allocator); err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	if err := dsv.put(&w, c.doc, dsv.ROOT); err != nil {
+	if err := ops_write.tokens_of(c.doc, tape.ROOT, &w, dsv.token, context.allocator); err != nil {
 		dsv.writer_drop(&w)
 		return fmt.tprintf("err=%v", err)
 	}
@@ -842,7 +804,7 @@ run_write_one :: proc(name, fixtures, rel: string, in_spec, out_spec: dsv.Spec) 
 	if berr != nil {
 		probe_fail("dsv probe: build %s for write failed: %v", rel, berr)
 	}
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	probe_out, _, werr := dsv.write(&doc, out_spec, {}, context.allocator)
 	if werr != nil {
@@ -871,7 +833,7 @@ run_write_group :: proc(fixtures: string) {
 			if berr != nil {
 				probe_fail("dsv probe: build table.csv for write failed: %v", berr)
 			}
-			defer dsv.destroy(&doc)
+			defer tape.destroy(&doc)
 
 			if bench.selected("write_table_verbatim") {
 				c := Write_Case{doc = &doc, spec = .Csv}
@@ -888,7 +850,7 @@ run_write_group :: proc(fixtures: string) {
 			if sberr != nil {
 				probe_fail("dsv probe: build table.csv prefix for token_writer failed: %v", sberr)
 			}
-			defer dsv.destroy(&sdoc)
+			defer tape.destroy(&sdoc)
 			c := Token_Writer_Case{doc = &sdoc}
 			bench.run_with("token_writer_table_csv", len(sub), &c, bench_token_writer, parity_token_writer)
 		}
@@ -940,61 +902,54 @@ parity_records_validate :: proc(c: ^Records_Val_Case) -> string {
 	return fmt.tprintf("records=%d bad=%d err=%v", r.index, bad_total, r.err)
 }
 
-Records_Find_Case :: struct {
+Records_Next_Case :: struct {
 	src:  []u8,
 	spec: dsv.Spec,
-	path: []tape.Step,
 	opts: dsv.Options,
 }
 
-bench_records_find :: proc(c: ^Records_Find_Case) -> u64 {
+bench_records_next :: proc(c: ^Records_Next_Case) -> u64 {
 	r := dsv.records_open(c.src, .Lines, c.spec, c.opts)
 	defer tape.destroy_records(&r)
 	recs: [RECORD_BATCH]tape.Record
-	ans: [RECORD_BATCH]tape.Span_Answer
 	total: u64
-	found: u64
+	bytes: u64
 	for {
-		n := dsv.records_find(&r, c.path, recs[:], ans[:], {}, context.allocator)
+		n := dsv.records_next(&r, recs[:], context.allocator)
 		for i in 0 ..< n {
 			if recs[i].err != nil {
-				probe_fail("dsv probe: records_find record err=%v", recs[i].err)
+				probe_fail("dsv probe: records_next record err=%v", recs[i].err)
 			}
 			total += 1
-			if ans[i].outcome == .Found {
-				found += 1
-			}
+			bytes += recs[i].hi - recs[i].lo
 		}
 		if n < len(recs) {
 			break
 		}
 	}
 	if r.err != nil || total == 0 {
-		probe_fail("dsv probe: records_find failed: err=%v total=%d", r.err, total)
+		probe_fail("dsv probe: records_next failed: err=%v total=%d", r.err, total)
 	}
-	return total * 31 + found * 17 + 1
+	return total * 31 + bytes * 17 + 1
 }
 
-parity_records_find :: proc(c: ^Records_Find_Case) -> string {
+parity_records_next :: proc(c: ^Records_Next_Case) -> string {
 	r := dsv.records_open(c.src, .Lines, c.spec, c.opts)
 	defer tape.destroy_records(&r)
 	recs: [RECORD_BATCH]tape.Record
-	ans: [RECORD_BATCH]tape.Span_Answer
 	total: u64
-	found: u64
+	bytes: u64
 	for {
-		n := dsv.records_find(&r, c.path, recs[:], ans[:], {}, context.allocator)
+		n := dsv.records_next(&r, recs[:], context.allocator)
 		for i in 0 ..< n {
 			total += 1
-			if ans[i].outcome == .Found {
-				found += 1
-			}
+			bytes += recs[i].hi - recs[i].lo
 		}
 		if n < len(recs) {
 			break
 		}
 	}
-	return fmt.tprintf("records=%d found=%d err=%v", total, found, r.err)
+	return fmt.tprintf("records=%d bytes=%d err=%v", total, bytes, r.err)
 }
 
 Records_Scan_Case :: struct {
@@ -1053,7 +1008,7 @@ parity_records_scan :: proc(c: ^Records_Scan_Case) -> string {
 run_records_group :: proc(fixtures: string, runner: ^tape.Runner) {
 	if !bench.selected(
 		"records_validate_table", "records_validate_table_par",
-		"records_find_table", "records_find_table_par",
+		"records_next_table", "records_next_table_par",
 		"records_scan_table", "records_scan_table_par",
 		"records_validate_text", "records_validate_text_par",
 	) {
@@ -1062,7 +1017,7 @@ run_records_group :: proc(fixtures: string, runner: ^tape.Runner) {
 
 	if bench.selected(
 		"records_validate_table", "records_validate_table_par",
-		"records_find_table", "records_find_table_par",
+		"records_next_table", "records_next_table_par",
 		"records_scan_table", "records_scan_table_par",
 	) {
 		src := read_fixture(fixtures, "table.csv")
@@ -1073,20 +1028,20 @@ run_records_group :: proc(fixtures: string, runner: ^tape.Runner) {
 		cv_par := Records_Val_Case{src = src, spec = .Csv, opts = {runner = runner}}
 		bench.run_with("records_validate_table_par", len(src), &cv_par, bench_records_validate, parity_records_validate)
 
-		p_code := [1]tape.Step{tape.Name("code")}
-		cf_seq := Records_Find_Case{src = src, spec = .Csv, path = p_code[:]}
-		bench.run_with("records_find_table", len(src), &cf_seq, bench_records_find, parity_records_find)
-		cf_par := Records_Find_Case{src = src, spec = .Csv, path = p_code[:], opts = {runner = runner}}
-		bench.run_with("records_find_table_par", len(src), &cf_par, bench_records_find, parity_records_find)
+		cn_seq := Records_Next_Case{src = src, spec = .Csv}
+		bench.run_with("records_next_table", len(src), &cn_seq, bench_records_next, parity_records_next)
+		cn_par := Records_Next_Case{src = src, spec = .Csv, opts = {runner = runner}}
+		bench.run_with("records_next_table_par", len(src), &cn_par, bench_records_next, parity_records_next)
 
 		if bench.selected("records_scan_table", "records_scan_table_par") {
 			p_id := [1]tape.Step{tape.Name("id")}
 			p_qty := [1]tape.Step{tape.Name("qty")}
-			dem, derr := dsv.demand_of([][]tape.Step{p_id[:], p_qty[:], p_code[:]}, allocator = context.allocator)
+			p_code := [1]tape.Step{tape.Name("code")}
+			dem, derr := tape.demand_of([][]tape.Step{p_id[:], p_qty[:], p_code[:]}, allocator = context.allocator)
 			if derr != nil {
 				probe_fail("dsv probe: demand_of records_scan_table failed: %v", derr)
 			}
-			defer dsv.destroy(&dem)
+			defer tape.destroy(&dem)
 			cs_seq := Records_Scan_Case{src = src, spec = .Csv, demand = dem}
 			bench.run_with("records_scan_table", len(src), &cs_seq, bench_records_scan, parity_records_scan)
 			cs_par := Records_Scan_Case{src = src, spec = .Csv, demand = dem, opts = {runner = runner}}
@@ -1136,7 +1091,7 @@ bench_edit_splice :: proc(c: ^Edit_Case) -> u64 {
 	if err != nil || len(doc.nodes) == 0 || len(res.bytes) == 0 {
 		probe_fail("dsv probe: edit splice failed: err=%v nodes=%d bytes=%d", err, len(doc.nodes), len(res.bytes))
 	}
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 	defer edit.destroy_commit_result(&res)
 	return u64(len(doc.nodes)) * 31 + bytes_checksum(res.bytes) * 17 + doc.root_close + 1
 }
@@ -1146,7 +1101,7 @@ parity_edit_splice :: proc(c: ^Edit_Case) -> string {
 	if err != nil {
 		return fmt.tprintf("err=%v", err)
 	}
-	defer dsv.destroy(&doc)
+	defer tape.destroy(&doc)
 	defer edit.destroy_commit_result(&res)
 	return fmt.tprintf("bytes=%d nodes=%d root_close=%d", len(res.bytes), len(doc.nodes), doc.root_close)
 }
@@ -1163,9 +1118,9 @@ run_edit_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("dsv probe: build table.csv for edit failed: %v", berr)
 		}
-		defer dsv.destroy(&doc)
+		defer tape.destroy(&doc)
 
-		n_rows, lp, lerr := dsv.length(dsv.Reader{doc = &doc}, dsv.ROOT, context.allocator)
+		n_rows, lp, lerr := tape.length(tape.Reader{doc = &doc}, tape.ROOT, context.allocator)
 		if lerr != nil || lp != .Found || n_rows <= EDIT_STEPS {
 			probe_fail("dsv probe: table.csv length failed: p=%v err=%v", lp, lerr)
 		}
@@ -1231,7 +1186,7 @@ run_edit_group :: proc(fixtures: string) {
 		if berr != nil {
 			probe_fail("dsv probe: build wide.csv for edit failed: %v", berr)
 		}
-		defer dsv.destroy(&doc)
+		defer tape.destroy(&doc)
 
 		ov: dsv.Overlay
 		if ierr := dsv.edit_init(&ov, &doc, context.allocator); ierr != nil {
@@ -1282,11 +1237,11 @@ Check_Case :: struct {
 	src:      []u8,
 	spec:     dsv.Spec,
 	plan:     ^check.Plan,
-	dsv_opts: dsv.Dsv_Options,
+	dsv_opts: tape.Dsv_Options,
 }
 
 bench_check :: proc(c: ^Check_Case) -> u64 {
-	res := dsv.check(c.src, c.plan, c.spec, {}, nil, context.allocator, c.dsv_opts)
+	res := dsv.check(c.src, c.plan, c.spec, {format = c.dsv_opts}, nil, context.allocator)
 	defer check.result_destroy(&res)
 	if !res.valid {
 		probe_fail("dsv probe: check failed: err=%v", res.err)
@@ -1295,7 +1250,7 @@ bench_check :: proc(c: ^Check_Case) -> u64 {
 }
 
 parity_check :: proc(c: ^Check_Case) -> string {
-	res := dsv.check(c.src, c.plan, c.spec, {}, nil, context.allocator, c.dsv_opts)
+	res := dsv.check(c.src, c.plan, c.spec, {format = c.dsv_opts}, nil, context.allocator)
 	defer check.result_destroy(&res)
 	return fmt.tprintf("valid=%v bytes=%d", res.valid, len(c.src))
 }
@@ -1362,7 +1317,7 @@ main :: proc() {
 	runner: ^tape.Runner
 	if bench.selected(
 		"validate_table_csv_par", "build_table_csv_par", "unmarshal_table_par",
-		"records_validate_table_par", "records_find_table_par", "records_scan_table_par",
+		"records_validate_table_par", "records_next_table_par", "records_scan_table_par",
 		"records_validate_text_par",
 	) {
 		if perr := host.pool_init(&pool, PAR_THREADS); perr != nil {

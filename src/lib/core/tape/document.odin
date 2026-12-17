@@ -570,6 +570,7 @@ Sheet_Map :: struct {
 	archive_mode: Sheet_Archive_Mode,
 }
 
+@(private)
 Sheet_Map_Header :: struct {
 	sheets_n:    u32,
 	row_nums_n:  u32,

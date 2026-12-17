@@ -20,12 +20,17 @@ byte_string_keys_read_as_base64 :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := testkit.hex("a3 43 010203 01 5f 41 01 42 0203 ff 02 41 ff 03")
 	testing.expect_value(t, dumped(src), `{"AQID":i:1,"AQID":i:2,"/w==":i:3}`)
-	a, _ := cbor.find(src, {tape.Name("/w==")})
-	testing.expect_value(t, a.outcome, cbor.Presence.Found)
-	testing.expect_value(t, src[a.lo], 0x03)
+	dem, derr := tape.demand_of({{tape.Name("/w==")}, {tape.Name("AQID")}}, allocator = context.temp_allocator)
+	testing.expect_value(t, derr, nil)
+	sdoc, serr := cbor.scan(src, &dem, allocator = context.temp_allocator)
+	testing.expect_value(t, serr, nil)
+	a_idx, a_pres, _ := tape.answer({doc = &sdoc}, 0, 0)
+	testing.expect_value(t, a_pres, tape.Presence.Found)
+	testing.expect_value(t, src[sdoc.nodes[a_idx].lo], 0x03)
 	// Both keys read as `AQID`, so under `.Last` the later is taken, and `.Refuse` refuses the text.
-	b, _ := cbor.find(src, {tape.Name("AQID")})
-	testing.expect_value(t, src[b.lo], 0x02)
+	b_idx, b_pres, _ := tape.answer({doc = &sdoc}, 1, 0)
+	testing.expect_value(t, b_pres, tape.Presence.Found)
+	testing.expect_value(t, src[sdoc.nodes[b_idx].lo], 0x02)
 	_, err := cbor.build(src, .Cbor, {dups = .Refuse}, context.temp_allocator)
 	testing.expect_value(t, testkit.code_of(err), "duplicate_key")
 }
@@ -37,7 +42,7 @@ keys_of_two_kinds_are_two_keys :: proc(t: ^testing.T) {
 }
 
 @(test)
-find_and_member_agree_on_keys_of_two_kinds :: proc(t: ^testing.T) {
+scan_and_member_agree_on_keys_of_two_kinds :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	specs := cbor_specs()
@@ -51,7 +56,7 @@ find_and_member_agree_on_keys_of_two_kinds :: proc(t: ^testing.T) {
 		}
 		append(&big, 0x18, u8(k))
 	}
-	testkit.binary_expect_find_member_two_kind_keys(t, specs[:], {
+	testkit.binary_expect_scan_member_two_kind_keys(t, specs[:], {
 		"a2 01 61 61 61 31 61 62",
 		"a2 61 31 61 62 01 61 61",
 		"a3 01 61 61 61 31 61 62 01 61 63",

@@ -5,6 +5,7 @@ import "core:bytes"
 import "core:strings"
 import "core:testing"
 import "stury:formats/sheet"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:testkit"
@@ -55,7 +56,7 @@ zip64_xlsx_read_and_inspect :: proc(t: ^testing.T) {
 	testing.expect_value(t, p2, tape.Presence.Found)
 	qv, qok := tape.node_number(&doc, qty_n)
 	testing.expect(t, qok)
-	testing.expect_value(t, qv.kind, sheet.Number_Kind.Int)
+	testing.expect_value(t, qv.kind, spell.Number_Kind.Int)
 	testing.expect_value(t, i64(qv.bits), i64(42))
 
 	info, ierr := sheet.inspect(z64, .Xlsx)

@@ -15,8 +15,6 @@ probe_fail :: proc(msg: string, args: ..any) -> ! {
 }
 
 BUILD_OBJ_COUNT :: 512
-FIND_OBJ_COUNT :: 1024
-RING_OBJ_COUNT :: 512
 SCAN_ITEMS :: 1024
 MULTI_ITEMS :: 512
 TAB_ROWS :: 2048
@@ -173,7 +171,7 @@ Mixed_Records :: struct {
 	cur:     int,
 }
 
-// Active stream pointer for `read_build`/`read_find`/`read_scan`'s contextless `$walk` callbacks.
+// Active stream pointer for `read_build`/`read_scan`'s contextless `$walk` callbacks.
 @(private = "file")
 g_stream: ^Token_Stream
 @(private = "file")
@@ -231,75 +229,6 @@ walk_builder_facts :: proc "contextless" (src: []u8, _: tape.Options, h: ^build.
 	}
 	regs^ = s
 	return u64(len(src)), nil, false
-}
-
-walk_finder :: proc "contextless" (src: []u8, _: tape.Options, h: ^build.Finder, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) #no_bounds_check {
-	st := g_stream
-	toks, skips := st.tokens[:], st.skip[:]
-	s := regs^
-	for i := 0; i < len(toks); {
-		a: hook.Action
-		s, a = build.finder_hook(h, s, toks[i])
-		switch a {
-		case .Next, .Keep, .Keep_Stubs, .Grow:
-			i += 1
-		case .Skip:
-			i = int(skips[i])
-		case .Rest:
-			regs^ = s
-			return u64(len(src)), nil, false
-		case .Stop:
-			regs^ = s
-			return 0, nil, false
-		}
-	}
-	regs^ = s
-	return u64(len(src)), nil, false
-}
-
-rewalk_finder :: proc "contextless" (h: ^build.Finder, lo: u64) -> hook.Walk_Result #no_bounds_check {
-	st := g_stream
-	toks, skips := st.tokens[:], st.skip[:]
-	l, hi := 0, len(toks)
-	for l < hi {
-		mid := l + (hi - l) / 2
-		if toks[mid].lo < lo {
-			l = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if l >= len(toks) {
-		return hook.walk_result(lo, 0)
-	}
-	s: hook.Regs
-	first := toks[l]
-	if first.kind <= .Plain {
-		_, a := build.finder_hook(h, s, first)
-		if a == .Stop && h.refused {
-			return hook.walk_result(first.lo, hook.WALK_NO_MEMORY)
-		}
-		return hook.walk_result(first.lo + u64(first.n), 0)
-	}
-	end_idx := int(skips[l])
-	end_tok := toks[end_idx]
-	end_at := end_tok.lo + u64(end_tok.n)
-	for i := l; i <= end_idx; {
-		t := toks[i]
-		a: hook.Action
-		s, a = build.finder_hook(h, s, t)
-		switch a {
-		case .Next, .Keep, .Keep_Stubs, .Grow:
-			i += 1
-		case .Skip:
-			i = int(skips[i])
-		case .Rest:
-			return hook.walk_result(end_at, 0)
-		case .Stop:
-			return hook.walk_result(t.lo, hook.WALK_NO_MEMORY if h.refused else 0)
-		}
-	}
-	return hook.walk_result(end_at, 0)
 }
 
 walk_scanner_range :: #force_inline proc "contextless" (st: ^Token_Stream, tok_lo, tok_hi: int, h: ^build.Scanner, regs: ^hook.Regs) -> (u64, tape.Error, bool) #no_bounds_check {
@@ -484,11 +413,6 @@ Probe_Data :: struct {
 	dups_small_doc:     tape.Document,
 	dups_real_stream:   Token_Stream,
 	dups_hit_stream:    Token_Stream,
-	find_late_stream:   Token_Stream,
-	find_late_path:     [2]tape.Step,
-	find_ring_stream:   Token_Stream,
-	find_neg_idx_path:  [2]tape.Step,
-	find_neg_slc_path:  [1]tape.Step,
 	scan_single_stream: Token_Stream,
 	scan_single_steps:  [3]tape.Step,
 	scan_single_demand: tape.Demand,
@@ -623,40 +547,6 @@ parity_build_facts :: proc(d: ^Probe_Data) -> string {
 		kinds[i] = f.kind
 	}
 	return fmt.tprint(len(doc.nodes), kinds)
-}
-
-parity_find_key_late :: proc(d: ^Probe_Data) -> string {
-	g_stream = &d.find_late_stream
-	ans, err := build.read_find(d.find_late_stream.src[:], d.find_late_path[:], &MOCK_FMT, {}, {}, context.allocator, nil, rewalk_finder, walk_finder)
-	return fmt.tprint(ans, error_text(err))
-}
-
-parity_find_ring_neg :: proc(d: ^Probe_Data) -> string {
-	g_stream = &d.find_ring_stream
-	a1, e1 := build.read_find(d.find_ring_stream.src[:], d.find_neg_idx_path[:], &MOCK_FMT, {}, {}, context.allocator, nil, rewalk_finder, walk_finder)
-	a2, e2 := build.read_find(d.find_ring_stream.src[:], d.find_neg_slc_path[:], &MOCK_FMT, {}, {}, context.allocator, nil, rewalk_finder, walk_finder)
-	return fmt.tprint(a1, error_text(e1), a2, error_text(e2))
-}
-
-bench_find_key_late :: proc(d: ^Probe_Data) -> u64 {
-	g_stream = &d.find_late_stream
-	ans, err := build.read_find(d.find_late_stream.src[:], d.find_late_path[:], &MOCK_FMT, {}, {}, context.allocator, nil, rewalk_finder, walk_finder)
-	if err != nil || ans.outcome != .Found {
-		probe_fail("build probe: find_key_late failed: err=%v outcome=%v", err, ans.outcome)
-	}
-	return ans.lo * 31 + ans.hi + u64(ans.kind) + u64(ans.outcome)
-}
-
-bench_find_ring_neg :: proc(d: ^Probe_Data) -> u64 {
-	g_stream = &d.find_ring_stream
-	a1, e1 := build.read_find(d.find_ring_stream.src[:], d.find_neg_idx_path[:], &MOCK_FMT, {}, {}, context.allocator, nil, rewalk_finder, walk_finder)
-	a2, e2 := build.read_find(d.find_ring_stream.src[:], d.find_neg_slc_path[:], &MOCK_FMT, {}, {}, context.allocator, nil, rewalk_finder, walk_finder)
-	if e1 != nil || e2 != nil || a1.outcome != .Found || a2.outcome != .Found {
-		probe_fail("build probe: find_ring_neg failed: e1=%v o1=%v e2=%v o2=%v", e1, a1.outcome, e2, a2.outcome)
-	}
-	h1 := a1.lo * 31 + a1.hi + u64(a1.kind)
-	h2 := a2.lo * 31 + a2.hi + u64(a2.kind)
-	return h1 * 131 + h2
 }
 
 bench_scan_single_path :: proc(d: ^Probe_Data) -> u64 {
@@ -941,37 +831,6 @@ build_dups_small_stream :: proc(st: ^Token_Stream) {
 	stream_close(st, root, ']')
 }
 
-build_find_late_stream :: proc(st: ^Token_Stream) {
-	kbuf, vbuf: [32]u8
-	root := stream_open(st, .Object)
-	for i in 0 ..< FIND_OBJ_COUNT {
-		stream_scalar(st, .String, .Key, fmt.bprintf(kbuf[:], "entry_%04d", i))
-		obj := stream_open(st, .Object)
-		for f in 0 ..< 11 {
-			stream_kv(st, fmt.bprintf(kbuf[:], "field_%02d", f), .Number, "10")
-		}
-		stream_kv(st, "late_price", .Number, fmt.bprintf(vbuf[:], "%d", 5000 + i))
-		stream_close(st, obj, '}')
-	}
-	stream_close(st, root, '}')
-}
-
-build_ring_stream :: proc(st: ^Token_Stream) {
-	vbuf: [32]u8
-	root := stream_open(st, .Array)
-	for i in 0 ..< RING_OBJ_COUNT {
-		obj := stream_open(st, .Object)
-		stream_kv(st, "id", .Number, fmt.bprintf(vbuf[:], "%d", i))
-		stream_kv(st, "sku", .String, "SKU-8841")
-		stream_kv(st, "cat", .String, "hardware")
-		stream_kv(st, "qty", .Number, "3")
-		stream_kv(st, "tax", .Number, "0.20")
-		stream_kv(st, "price", .Number, fmt.bprintf(vbuf[:], "%d.99", 10 + i))
-		stream_close(st, obj, '}')
-	}
-	stream_close(st, root, ']')
-}
-
 build_items_stream :: proc(st: ^Token_Stream, count: int) {
 	vbuf: [32]u8
 	root := stream_open(st, .Object)
@@ -1149,19 +1008,6 @@ dups_setup :: proc(d: ^Probe_Data) {
 	}
 }
 
-// ~1K-object late-key stream.
-find_late_setup :: proc(d: ^Probe_Data) {
-	build_find_late_stream(&d.find_late_stream)
-	d.find_late_path = {tape.Name("entry_1023"), tape.Name("late_price")}
-}
-
-// 512-object array stream with negative Index and Slice paths.
-find_ring_setup :: proc(d: ^Probe_Data) {
-	build_ring_stream(&d.find_ring_stream)
-	d.find_neg_idx_path = {tape.Index(-3), tape.Name("price")}
-	d.find_neg_slc_path = {tape.Slice{lo = -4, hi = i32(-1)}}
-}
-
 // Single-path scan stream (`.items[].price`).
 scan_single_setup :: proc(d: ^Probe_Data) {
 	build_items_stream(&d.scan_single_stream, SCAN_ITEMS)
@@ -1261,8 +1107,6 @@ main :: proc() {
 		stream_destroy(&d.dups_small_stream)
 		stream_destroy(&d.dups_real_stream)
 		stream_destroy(&d.dups_hit_stream)
-		stream_destroy(&d.find_late_stream)
-		stream_destroy(&d.find_ring_stream)
 		stream_destroy(&d.scan_single_stream)
 		stream_destroy(&d.scan_multi_stream)
 		delete(d.tabular.src)
@@ -1285,12 +1129,6 @@ main :: proc() {
 	}
 	if bench.selected("build_dups_refuse", "build_dups_small", "build_dups_last", "build_dups_refuse_hit") {
 		dups_setup(d)
-	}
-	if bench.selected("find_key_late") {
-		find_late_setup(d)
-	}
-	if bench.selected("find_ring_neg") {
-		find_ring_setup(d)
 	}
 	if bench.selected("scan_single_path") {
 		scan_single_setup(d)
@@ -1317,8 +1155,6 @@ main :: proc() {
 	bench.run_with("build_dups_small", len(d.dups_small_stream.src), d, bench_build_dups_small)
 	bench.run_with("build_dups_last", len(d.dups_real_stream.src), d, bench_build_dups_last)
 	bench.run_with("build_dups_refuse_hit", len(d.dups_hit_stream.src), d, bench_build_dups_refuse_hit, parity_build_dups_refuse_hit)
-	bench.run_with("find_key_late", len(d.find_late_stream.src), d, bench_find_key_late, parity_find_key_late)
-	bench.run_with("find_ring_neg", len(d.find_ring_stream.src) * 2, d, bench_find_ring_neg, parity_find_ring_neg)
 	bench.run_with("scan_single_path", len(d.scan_single_stream.src), d, bench_scan_single_path)
 	bench.run_with("scan_multi_path", len(d.scan_multi_stream.src), d, bench_scan_multi_path)
 	bench.run_with("scan_columns_replay", len(d.tabular.src), d, bench_scan_columns_replay)

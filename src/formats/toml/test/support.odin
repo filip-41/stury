@@ -100,7 +100,7 @@ dump :: proc(b: ^strings.Builder, doc: ^tape.Document, i: tape.Node_Index) -> ta
 	case .True:
 		strings.write_string(b, "true")
 	case .Number:
-		n, _ := toml.node_number(doc, i)
+		n, _ := tape.node_number(doc, i)
 		switch n.kind {
 		case .Int:
 			fmt.sbprintf(b, "%d", i64(n.bits))
@@ -117,8 +117,8 @@ dump :: proc(b: ^strings.Builder, doc: ^tape.Document, i: tape.Node_Index) -> ta
 			strings.write_string(b, "wide")
 		}
 	case .Bytes, .String, .Plain:
-		buf := make([]u8, max(toml.text_room(doc, i), int(node.n)), context.temp_allocator)
-		s, _ := toml.node_text(doc, i, buf)
+		buf := make([]u8, max(tape.text_room(doc, i), int(node.n)), context.temp_allocator)
+		s, _ := tape.node_text(doc, i, buf)
 		if node.role == .Value && node.spelling & tape.SPELLING_QUOTED == 0 {
 			fmt.sbprintf(b, "dt:%s", s)
 		} else {
@@ -153,6 +153,6 @@ dumped :: proc(text: string, spec := toml.Spec.Toml_1_1) -> string {
 		return testkit.code_of(err)
 	}
 	b := strings.builder_make(context.temp_allocator)
-	dump(&b, &doc, toml.ROOT)
+	dump(&b, &doc, tape.ROOT)
 	return strings.to_string(b)
 }

@@ -61,7 +61,7 @@ write_reads_back_as_written :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, err, nil)
 		defer tape.destroy(&doc)
-		node := html.ROOT
+		node := tape.ROOT
 		if len(c.at) > 0 {
 			found: bool
 			node, found = testkit.member_at(&doc, c.at)
@@ -82,7 +82,7 @@ write_reads_back_as_written :: proc(t: ^testing.T) {
 an_html_document_is_written_as_xml_with_its_doctype :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	doc, err := html.build(transmute([]u8)string("<!DOCTYPE html><!--h-->\n\n<p>x"))
-	defer html.destroy(&doc)
+	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
 	text, dropped, werr := xml.write(&doc, .Xml)
 	defer delete(text)
@@ -98,7 +98,7 @@ html_write_uses_zero_temp_allocator :: proc(t: ^testing.T) {
 	src := `<!DOCTYPE html><html lang=en><head><title>Title &amp; Co</title></head><body><!--a--><ul><li>1<li><b>two</b><img src="x"></ul><!-- z --></body></html>`
 	doc, err := html.build(transmute([]u8)src)
 	testing.expect_value(t, err, nil)
-	defer html.destroy(&doc)
+	defer tape.destroy(&doc)
 
 	guard := testkit.Failing{backing = context.allocator, fail_at = 0, sticky = true}
 	saved := context.temp_allocator
@@ -266,22 +266,17 @@ marshal_and_unmarshal_round_trip :: proc(t: ^testing.T) {
 }
 
 @(test)
-token_writer_and_refusals :: proc(t: ^testing.T) {
+write_comments_and_refusals :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	w: html.Writer
-	testing.expect_value(t, html.writer_start(&w, .Html, {indent = 2}), nil)
-	steps := [?]struct {
-		kind: html.Token_Kind,
-		text: string,
-	}{{.Object, ""}, {.Key, "ul"}, {.Object, ""}, {.Key, "li"}, {.Array, ""}, {.Number, "1"}, {.String, "a<b"}, {.Null, ""}, {.Close, ""}, {.Close, ""}, {.Close, ""}}
-	for s in steps {
-		testing.expect_value(t, html.token(&w, s.kind, s.text), nil)
+	{
+		jdoc, jerr := json.build(transmute([]u8)string(`{"ul":{"li":[1,"a<b",null]}}`), .Json, {}, context.temp_allocator)
+		testing.expect_value(t, jerr, nil)
+		text, _, werr := html.write(&jdoc, .Html, {indent = 2})
+		defer delete(text)
+		testing.expect_value(t, werr, nil)
+		testing.expect_value(t, string(text), "<!DOCTYPE html>\n<ul>\n  <li>1</li>\n  <li>a&lt;b</li>\n  <li></li>\n</ul>")
 	}
-	text, werr := html.writer_end(&w)
-	defer delete(text)
-	testing.expect_value(t, werr, nil)
-	testing.expect_value(t, string(text), "<!DOCTYPE html>\n<ul>\n  <li>1</li>\n  <li>a&lt;b</li>\n  <li></li>\n</ul>")
 
 	// Comments on grouped array runs and JSON empty-array refusal.
 	src := `{"r": {"ul": {"li": /* l */ [1, 2] // t` + "\n}}}"
@@ -294,18 +289,10 @@ token_writer_and_refusals :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(jout), "<ul><!-- l --><li>1</li><li>2</li><!-- t --></ul>")
 
 	empty_arr_doc, _ := json.build(transmute([]u8)string(`{"a": []}`), .Json, {}, context.temp_allocator)
-	defer json.destroy(&empty_arr_doc)
+	defer tape.destroy(&empty_arr_doc)
 	_, _, ea_err := html.write(&empty_arr_doc)
 	ea_r, is_ea := ea_err.(html.Refused)
 	testing.expect(t, is_ea && ea_r.why == .No_Spelling)
-
-	// Invalid writer options and dropped writer cleanup.
-	testing.expect_value(t, html.writer_start(&w, html.Spec(99)), html.Write_Error(html.Bad_Option{"spec"}))
-	testing.expect_value(t, html.writer_start(&w, .Html, {node = 1}), html.Write_Error(html.Bad_Option{"node"}))
-	testing.expect_value(t, html.writer_start(&w, .Html, {}), nil)
-	_ = html.token(&w, .Object)
-	_ = html.token(&w, .Key, "p")
-	html.writer_drop(&w)
 }
 
 @(test)
@@ -316,7 +303,7 @@ write_dsv_cells_and_dropped_facts :: proc(t: ^testing.T) {
 	// 1. DSV table row written as HTML fragment via `step.cell`.
 	ddoc, derr := dsv.build(transmute([]u8)string("p,span\nhello,world\n"), .Csv, {}, context.temp_allocator)
 	testing.expect_value(t, derr, nil)
-	row0, rp := dsv.element(dsv.Reader{doc = &ddoc}, dsv.ROOT, 0)
+	row0, rp := tape.element(tape.Reader{doc = &ddoc}, tape.ROOT, 0)
 	testing.expect_value(t, rp, tape.Presence.Found)
 	dout, ddrop, dwerr := html.write(&ddoc, .Fragment, {node = row0}, context.temp_allocator)
 	testing.expect_value(t, dwerr, nil)
@@ -481,7 +468,7 @@ unmarshal_empty_attrs_multi_unions_and_oom :: proc(t: ^testing.T) {
 			}
 			break
 		}
-		testing.expect_value(t, err, html.Error(runtime.Allocator_Error.Out_Of_Memory))
+		testing.expect_value(t, err, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 	}
 }
 
@@ -736,7 +723,7 @@ nested_multi_variant_unions_rollback_and_rebase :: proc(t: ^testing.T) {
 		if !fail.failed {
 			break
 		}
-		testing.expect_value(t, err, html.Error(runtime.Allocator_Error.Out_Of_Memory))
+		testing.expect_value(t, err, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 		testing.expect_value(t, len(track.allocation_map), 0)
 		testing.expect_value(t, len(track.bad_free_array), 0)
 	}
@@ -871,7 +858,7 @@ unmarshal_large_table_bounded_memory_and_scratch_oom :: proc(t: ^testing.T) {
 				}
 				continue
 			}
-			testing.expect_value(t, err, html.Error(runtime.Allocator_Error.Out_Of_Memory))
+			testing.expect_value(t, err, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 			testing.expect_value(t, len(out_track.allocation_map), 0)
 			testing.expect_value(t, len(sc_track.allocation_map), 0)
 		}
@@ -930,7 +917,7 @@ html_xml_conversion_ascii_and_json_grouping :: proc(t: ^testing.T) {
 	{
 		src := `<html><body><!-- c --><p class="a" data-x="1 &amp; 2">x</p><input disabled></body></html>`
 		hdoc, herr := html.build(transmute([]u8)src, .Html)
-		defer html.destroy(&hdoc)
+		defer tape.destroy(&hdoc)
 		testing.expect_value(t, herr, nil)
 		xtxt, dropped, xerr := xml.write(&hdoc, .Xml)
 		defer delete(xtxt)
@@ -944,7 +931,7 @@ html_xml_conversion_ascii_and_json_grouping :: proc(t: ^testing.T) {
 	{
 		src := `<r><!-- c --><a k="1">1</a><!-- i --><b>2</b><d><x>1</x></d></r>`
 		xdoc, xerr := xml.build(transmute([]u8)src, .Xml)
-		defer xml.destroy(&xdoc)
+		defer tape.destroy(&xdoc)
 		testing.expect_value(t, xerr, nil)
 		htxt, _, herr := html.write(&xdoc, .Fragment)
 		defer delete(htxt)
@@ -956,7 +943,7 @@ html_xml_conversion_ascii_and_json_grouping :: proc(t: ^testing.T) {
 	{
 		src := `<html><body><p title="café">xé</p><svg viewBox="0 0 1 1"></svg></body></html>`
 		hdoc, herr := html.build(transmute([]u8)src, .Html)
-		defer html.destroy(&hdoc)
+		defer tape.destroy(&hdoc)
 		testing.expect_value(t, herr, nil)
 		htxt, _, werr := html.write(&hdoc, .Html, {ascii = true})
 		defer delete(htxt)
@@ -971,7 +958,7 @@ html_xml_conversion_ascii_and_json_grouping :: proc(t: ^testing.T) {
 	{
 		src := `<div>hello <b>1</b> tail<b>2</b></div>`
 		hdoc, herr := html.build(transmute([]u8)src, .Fragment)
-		defer html.destroy(&hdoc)
+		defer tape.destroy(&hdoc)
 		testing.expect_value(t, herr, nil)
 		jtxt, _, werr := json.write(&hdoc, .Json)
 		defer delete(jtxt)
@@ -988,7 +975,7 @@ xml_html_roundtrip_preserves_markup_facts :: proc(t: ^testing.T) {
 	{
 		src := `<!DOCTYPE html><?pi head?><html xmlns="http://www.w3.org/1999/xhtml"><head/><body><?pi inner?><p>hi</p><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle r="1"/></svg><math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math><?pi foot?></body></html>`
 		xdoc, xerr := xml.build(transmute([]u8)src, .Xml)
-		defer xml.destroy(&xdoc)
+		defer tape.destroy(&xdoc)
 		testing.expect_value(t, xerr, nil)
 
 		htxt, dropped, herr := html.write(&xdoc, .Html)
@@ -1001,7 +988,7 @@ xml_html_roundtrip_preserves_markup_facts :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(string(htxt), `viewBox="0 0 10 10"`))
 
 		hdoc, hberr := html.build(htxt, .Html)
-		defer html.destroy(&hdoc)
+		defer tape.destroy(&hdoc)
 		testing.expect_value(t, hberr, nil)
 		testing.expect(t, .Doctype in hdoc.present)
 		testing.expect(t, .Instruction in hdoc.present)
@@ -1020,7 +1007,7 @@ xml_html_roundtrip_preserves_markup_facts :: proc(t: ^testing.T) {
 	{
 		src := `<!DOCTYPE html [<!ENTITY x "1">]><?xml-stylesheet type="text/css"?><?ok yes?><html xmlns="http://www.w3.org/1999/xhtml"><head/><body><div xmlns="http://example.com/custom">v</div></body></html>`
 		xdoc, xerr := xml.build(transmute([]u8)src, .Xml)
-		defer xml.destroy(&xdoc)
+		defer tape.destroy(&xdoc)
 		testing.expect_value(t, xerr, nil)
 
 		htxt, dropped, herr := html.write(&xdoc, .Html)
@@ -1036,7 +1023,7 @@ xml_html_roundtrip_preserves_markup_facts :: proc(t: ^testing.T) {
 	{
 		src := `<!DOCTYPE r><?ok frag?><r><p>x</p></r>`
 		xdoc, xerr := xml.build(transmute([]u8)src, .Xml)
-		defer xml.destroy(&xdoc)
+		defer tape.destroy(&xdoc)
 		testing.expect_value(t, xerr, nil)
 
 		htxt, dropped, herr := html.write(&xdoc, .Fragment)
@@ -1173,7 +1160,7 @@ stream_verify_pretty_sink_edges_and_refusals :: proc(t: ^testing.T) {
 			doc, err = html.build(transmute([]u8)rc.src, .Html, {}, context.temp_allocator)
 		}
 		testing.expect_value(t, err, nil)
-		node := html.ROOT
+		node := tape.ROOT
 		if len(rc.at) > 0 {
 			ok: bool
 			node, ok = testkit.member_at(&doc, rc.at)
@@ -1193,10 +1180,10 @@ stream_verify_pretty_sink_edges_and_refusals :: proc(t: ^testing.T) {
 	// 3. `infer = true` HTML document, `.Held` (cloned) HTML document, and subtree with facts.
 	{
 		rich_src := transmute([]u8)string(`<!DOCTYPE html><html lang="en"><head><title>42</title></head><body><!-- pre --><div id="d" class="c"><p>true</p><p>3.14</p><!-- foot --></div><!-- inl --></body></html>`)
-		infer_opts := html.Options{format = html.Xml_Options{infer = true}}
+		infer_opts := html.Options{format = tape.Xml_Options{infer = true}}
 		raw_doc, rerr := html.build(rich_src, .Html, infer_opts, context.temp_allocator)
 		testing.expect_value(t, rerr, nil)
-		cloned, cerr := html.clone_document(&raw_doc, context.temp_allocator)
+		cloned, cerr := tape.clone_document(&raw_doc, context.temp_allocator)
 		testing.expect_value(t, cerr, nil)
 
 		for opts in opt_sets {
@@ -1272,7 +1259,7 @@ stream_verify_pretty_sink_edges_and_refusals :: proc(t: ^testing.T) {
 			for opts in ([2]html.Write_Options{{}, {indent = 2}}) {
 				out, _, werr := html.write(&fdoc, .Html, opts, context.temp_allocator)
 				testing.expect_value(t, werr, nil)
-				testing.expectf(t, html.internal_fast_verify(out, &fdoc, html.ROOT, .Html), "expected fast_verify hit for opts=%v out=%q", opts, string(out))
+				testing.expectf(t, html.internal_fast_verify(out, &fdoc, tape.ROOT, .Html), "expected fast_verify hit for opts=%v out=%q", opts, string(out))
 			}
 		}
 	}
@@ -1288,14 +1275,14 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		// `internal_fast_verify(cand, &doc) == true` MUST imply `build(cand)` succeeds and
 		// `internal_same_html_tree(&doc, ROOT, &rebuilt, ROOT) == true` (zero false positives).
 		check_no_false_positive :: proc(t: ^testing.T, label: string, cand: []u8, doc: ^tape.Document, spec: html.Spec) {
-			if !html.internal_fast_verify(cand, doc, html.ROOT, spec) {
+			if !html.internal_fast_verify(cand, doc, tape.ROOT, spec) {
 				return
 			}
 			rebuilt, rerr := html.build(cand, spec, {}, context.temp_allocator)
 			if !testing.expectf(t, rerr == nil, "%s: fast_verify accepted bytes that failed build: %v cand=%q", label, rerr, string(cand)) {
 				return
 			}
-			same := html.internal_same_html_tree(doc, html.ROOT, &rebuilt, html.ROOT, context.temp_allocator)
+			same := html.internal_same_html_tree(doc, tape.ROOT, &rebuilt, tape.ROOT, context.temp_allocator)
 			testing.expectf(t, same, "%s: FALSE POSITIVE in fast_verify!\ncand=%q\nwant=%s\n got=%s", label, string(cand), markup_shape(doc), markup_shape(&rebuilt))
 		}
 
@@ -1391,11 +1378,11 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			}
 			no_body_facts := [?]tape.Fact{{node = 2, kind = .Namespace, spelling = 0}}
 			no_body_doc := tape.Document{src = no_body_src, nodes = no_body_nodes[:], facts = no_body_facts[:], present = {.Namespace}, format = html.as(.Html)}
-			testing.expect(t, !html.internal_fast_verify(transmute([]u8)string(`<html><head></head></html>`), &no_body_doc, html.ROOT, .Html))
+			testing.expect(t, !html.internal_fast_verify(transmute([]u8)string(`<html><head></head></html>`), &no_body_doc, tape.ROOT, .Html))
 
 			// Out-of-range `orig_root` / empty `orig_doc` must safely return false without OOB.
 			empty_doc := tape.Document{format = html.as(.Html)}
-			testing.expect(t, !html.internal_fast_verify(transmute([]u8)string(`<html><head></head><body></body></html>`), &empty_doc, html.ROOT, .Html))
+			testing.expect(t, !html.internal_fast_verify(transmute([]u8)string(`<html><head></head><body></body></html>`), &empty_doc, tape.ROOT, .Html))
 			testing.expect(t, !html.internal_fast_verify(transmute([]u8)string(`<html><head></head><body></body></html>`), &no_body_doc, 99, .Html))
 		}
 	}

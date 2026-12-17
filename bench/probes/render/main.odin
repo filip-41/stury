@@ -6,7 +6,6 @@ import "core:strings"
 import bench "bench:harness"
 import "stury:formats/json"
 import "stury:lib/core/tape"
-import "stury:lib/ops/write"
 import "stury:render"
 
 // Benchmark probe for `stury:render` covering plain-text aligned tables, GFM Markdown tables,
@@ -75,19 +74,13 @@ fnv1a :: proc "contextless" (b: []u8) -> u64 {
 }
 
 Doc_Case :: struct {
-	doc:      tape.Document,
-	opts:     render.Options,
-	markdown: bool,
+	doc:  tape.Document,
+	mode: render.Mode,
+	opts: render.Options,
 }
 
 bench_doc :: proc(c: ^Doc_Case) -> u64 {
-	out: []u8
-	err: write.Error
-	if c.markdown {
-		out, err = render.write_markdown(&c.doc, c.opts, context.allocator)
-	} else {
-		out, err = render.write_table(&c.doc, c.opts, context.allocator)
-	}
+	out, err := render.write(&c.doc, c.mode, c.opts, context.allocator)
 	if err != nil {
 		probe_fail("render probe: write failed: %v", err)
 	}
@@ -96,13 +89,7 @@ bench_doc :: proc(c: ^Doc_Case) -> u64 {
 }
 
 parity_doc :: proc(c: ^Doc_Case) -> string {
-	out: []u8
-	err: write.Error
-	if c.markdown {
-		out, err = render.write_markdown(&c.doc, c.opts, context.allocator)
-	} else {
-		out, err = render.write_table(&c.doc, c.opts, context.allocator)
-	}
+	out, err := render.write(&c.doc, c.mode, c.opts, context.allocator)
 	if err != nil {
 		probe_fail("render probe: parity write failed: %v", err)
 	}
@@ -116,18 +103,18 @@ Docs_Batch_Case :: struct {
 }
 
 bench_docs_batch :: proc(c: ^Docs_Batch_Case) -> u64 {
-	out, err := render.write_table_docs(c.docs, c.opts, context.allocator)
+	out, err := render.write_docs(c.docs, .Table, c.opts, context.allocator)
 	if err != nil {
-		probe_fail("render probe: write_table_docs failed: %v", err)
+		probe_fail("render probe: write_docs failed: %v", err)
 	}
 	defer delete(out)
 	return u64(len(out)) * 31 + (u64(out[0]) * 17 + u64(out[len(out) / 2]) * 7 + u64(out[len(out) - 1]) if len(out) > 0 else 0) + 1
 }
 
 parity_docs_batch :: proc(c: ^Docs_Batch_Case) -> string {
-	out, err := render.write_table_docs(c.docs, c.opts, context.allocator)
+	out, err := render.write_docs(c.docs, .Table, c.opts, context.allocator)
 	if err != nil {
-		probe_fail("render probe: parity write_table_docs failed: %v", err)
+		probe_fail("render probe: parity write_docs failed: %v", err)
 	}
 	defer delete(out)
 	return fmt.tprintf("bytes=%d hash=%016x", len(out), fnv1a(out))
@@ -143,16 +130,16 @@ main :: proc() {
 		if err != nil {
 			probe_fail("render probe: build logs.json failed: %v", err)
 		}
-		defer json.destroy(&doc)
-		logs_node, p := json.member({&doc, nil}, json.ROOT, "logs")
+		defer tape.destroy(&doc)
+		logs_node, p := tape.member({&doc, nil}, tape.ROOT, "logs")
 		if p != .Found {
 			probe_fail("render probe: logs.json missing .logs")
 		}
 
-		tc := Doc_Case{doc = doc, opts = {node = logs_node}, markdown = false}
+		tc := Doc_Case{doc = doc, mode = .Table, opts = {node = logs_node}}
 		bench.run_with("table_logs", len(src), &tc, bench_doc, parity_doc)
 
-		mc := Doc_Case{doc = doc, opts = {node = logs_node}, markdown = true}
+		mc := Doc_Case{doc = doc, mode = .Markdown, opts = {node = logs_node}}
 		bench.run_with("markdown_logs", len(src), &mc, bench_doc, parity_doc)
 	}
 
@@ -163,8 +150,8 @@ main :: proc() {
 		if err != nil {
 			probe_fail("render probe: build wide.json failed: %v", err)
 		}
-		defer json.destroy(&doc)
-		wc := Doc_Case{doc = doc, opts = {sort_keys = true}, markdown = false}
+		defer tape.destroy(&doc)
+		wc := Doc_Case{doc = doc, mode = .Table, opts = {sort_keys = true}}
 		bench.run_with("table_wide_sorted", len(src), &wc, bench_doc, parity_doc)
 	}
 
@@ -177,7 +164,7 @@ main :: proc() {
 		docs := make([]tape.Document, len(lines))
 		defer {
 			for &d in docs {
-				json.destroy(&d)
+				tape.destroy(&d)
 			}
 			delete(docs)
 		}

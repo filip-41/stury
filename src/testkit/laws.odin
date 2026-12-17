@@ -39,20 +39,6 @@ reads_refuse :: proc(t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []
 		same^ &&= testing.expectf(t, same_refusal(got, want), "%s %q: %s refuses with %v, build with %v", name, src, what, got, want, loc = loc)
 	}
 	check(t, &same, "validate", reads.validate(f, src, opts, context.allocator), want, src, name, loc)
-	dup_fault := false
-	if wf, ok := want.(tape.Fault); ok && wf.kind == .Duplicate_Key {
-		dup_fault = true
-	}
-	if !dup_fault {
-		for dups in ([]tape.Duplicates{.Last, .First}) {
-			find_opts := opts
-			find_opts.dups = dups
-			_, ferr := reads.find(f, src, {tape.Name("a"), tape.Index(-1)}, {}, find_opts, context.allocator)
-			check(t, &same, "find", ferr, want, src, name, loc)
-		}
-	}
-	_, ferr := reads.find(f, src, {}, {}, opts, context.allocator)
-	check(t, &same, "find of the root", ferr, want, src, name, loc)
 	d, _ := tape.demand_of({{tape.All{}}, {tape.Name("a")}})
 	defer tape.destroy(&d)
 	r, serr := reads.scan(f, src, &d, {}, opts, context.allocator)
@@ -419,13 +405,11 @@ steps_budget_agree :: proc(
 		part, serr := reads.scan(f, src, &demand, {}, opts, context.allocator)
 		x, exceeded = serr.(tape.Exceeded)
 		testing.expectf(t, over == (exceeded && x.kind == .Steps), "scan, %d steps: %v", steps, serr, loc = loc)
-		tape.destroy(&part)
-		answer, ferr := reads.find(f, src, path, {}, opts, context.allocator)
-		x, exceeded = ferr.(tape.Exceeded)
-		testing.expectf(t, over == (exceeded && x.kind == .Steps), "find, %d steps: %v", steps, ferr, loc = loc)
-		if want_lo != max(u64) {
-			testing.expect(t, over || answer.lo == want_lo, loc = loc)
+		if want_lo != max(u64) && !over {
+			at, p, _ := tape.answer({doc = &part}, 0, 0)
+			testing.expect(t, p == .Found && part.nodes[at].lo == want_lo, loc = loc)
 		}
+		tape.destroy(&part)
 		verr := reads.validate(f, src, opts, context.allocator)
 		x, exceeded = verr.(tape.Exceeded)
 		testing.expectf(t, over == (exceeded && x.kind == .Steps), "validate, %d steps: %v", steps, verr, loc = loc)

@@ -412,15 +412,6 @@ step_path_and_dups_regressions :: proc(t: ^testing.T) {
 	testing.expect(t, !tape.validate_dups(nil, bad_opts))
 	testing.expect(t, !tape.path_dups(&ahead, bad_opts))
 
-	// `answer_node` handles valid `.Found`, non-`.Found`, and underflow spans without wrapping `Node.n`.
-	good := tape.Span_Answer{lo = 10, hi = 17, kind = .String, outcome = .Found, spelling = tape.SPELLING_DECODE, head = 1, tail = 1}
-	gn := tape.answer_node(good)
-	testing.expect(t, gn.lo == 11 && gn.n == 5 && gn.kind == .String && gn.role == .Value && gn.spelling == tape.SPELLING_DECODE)
-	testing.expect_value(t, tape.answer_node({lo = 10, hi = 17, kind = .String, outcome = .Missing}), tape.Node{})
-	testing.expect_value(t, tape.answer_node({lo = 10, hi = 17, kind = .String, outcome = .Wrong_Kind}), tape.Node{})
-	testing.expect_value(t, tape.answer_node({lo = 20, hi = 10, kind = .String, outcome = .Found}), tape.Node{})
-	testing.expect_value(t, tape.answer_node({lo = 10, hi = 11, kind = .String, outcome = .Found, head = 1, tail = 1}), tape.Node{})
-
 	// `steps_equal` and `steps_prefix` across all 5 `Step` variants and `Maybe(i32)` nil vs 0.
 	a := []tape.Step{tape.Name("k"), tape.Index(-1), tape.All{limit = 2}, tape.Slice{lo = 0, hi = nil, limit = 1}, tape.Descend{}}
 	b := []tape.Step{tape.Name("k"), tape.Index(-1), tape.All{limit = 2}, tape.Slice{lo = 0, hi = nil, limit = 1}, tape.Descend{}}
@@ -572,10 +563,6 @@ format_options_refused_and_format_reads_guards :: proc(t: ^testing.T) {
 		_, _, _, _ = src, spec, opts, a
 		return {}, nil
 	}
-	f_fn :: proc(src: []u8, path: []tape.Step, spec: Test_Spec, read: tape.Read_Options, opts: tape.Options, a: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-		_, _, _, _, _, _ = src, path, spec, read, opts, a
-		return {outcome = .Found}, nil
-	}
 	s_fn :: proc(src: []u8, demand: ^tape.Demand, spec: Test_Spec, read: tape.Read_Options, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
 		_, _, _, _, _, _ = src, demand, spec, read, opts, a
 		return {}, nil
@@ -588,15 +575,15 @@ format_options_refused_and_format_reads_guards :: proc(t: ^testing.T) {
 		_, _, _ = r, out, a
 		return 0
 	}
-	rf_fn :: proc(r: ^Test_Recs, path: []tape.Step, out: []tape.Record, ans: []tape.Span_Answer, read: tape.Read_Options, a: runtime.Allocator) -> int {
-		_, _, _, _, _, _ = r, path, out, ans, read, a
+	rn_fn :: proc(r: ^Test_Recs, out: []tape.Record, a: runtime.Allocator) -> int {
+		_, _, _ = r, out, a
 		return 0
 	}
 	rs_fn :: proc(r: ^Test_Recs, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, a: runtime.Allocator) -> int {
 		_, _, _, _, _, _ = r, demand, out, docs, read, a
 		return 0
 	}
-	reads := tape.format_reads(Test_Spec, FIRST, v_fn, b_fn, f_fn, s_fn, Test_Recs, ro_fn, rv_fn, rf_fn, rs_fn)
+	reads := tape.format_reads(Test_Spec, FIRST, v_fn, b_fn, s_fn, Test_Recs, ro_fn, rv_fn, rn_fn, rs_fn)
 
 	bad_low := tape.Format{id = FIRST - 1}
 	bad_hi := tape.Format{id = FIRST + 2}
@@ -607,8 +594,6 @@ format_options_refused_and_format_reads_guards :: proc(t: ^testing.T) {
 		testing.expect_value(t, reads.validate(bad, nil, {}, context.allocator), tape.Error(tape.Bad_Option{"spec"}))
 		_, berr := reads.build(bad, nil, {}, context.allocator)
 		testing.expect_value(t, berr, tape.Error(tape.Bad_Option{"spec"}))
-		_, ferr := reads.find(bad, nil, nil, {}, {}, context.allocator)
-		testing.expect_value(t, ferr, tape.Error(tape.Bad_Option{"spec"}))
 		_, serr := reads.scan(bad, nil, nil, {}, {}, context.allocator)
 		testing.expect_value(t, serr, tape.Error(tape.Bad_Option{"spec"}))
 		recs, rerr := reads.records(bad, nil, .Lines, {}, nil, context.allocator)

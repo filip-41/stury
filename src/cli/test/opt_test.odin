@@ -154,7 +154,7 @@ direct_raw_output_parity :: proc(t: ^testing.T) {
 }
 
 // Verifies parallel `stury check` on NDJSON (syntax, `--skip-bad`, `--dups refuse`, and `--schema`
-// with `--report lines|basic|problem`) matches single-threaded output byte-for-byte.
+// with `--report lines|json`) matches single-threaded output byte-for-byte.
 @(test)
 parallel_check_ndjson_and_schema_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -202,7 +202,7 @@ parallel_check_ndjson_and_schema_parity :: proc(t: ^testing.T) {
 	p_dup := write_tmp_str(t, dir, "dup.ndjson", strings.to_string(dup_sb)); defer delete(p_dup)
 	r_d := expect_parallel_parity(t, {"check", "--dups", "refuse", p_dup}, want_code = 5); run_out_destroy(&r_d)
 
-	// 4. Schema failures across `--report lines`, `basic`, and `problem`.
+	// 4. Schema failures across `--report lines` and `json`.
 	inv_sb := strings.builder_make(); defer strings.builder_destroy(&inv_sb)
 	for i in 0 ..< 2500 {
 		if i == 700 || i == 1800 {
@@ -213,7 +213,7 @@ parallel_check_ndjson_and_schema_parity :: proc(t: ^testing.T) {
 	}
 	p_inv := write_tmp_str(t, dir, "inv.ndjson", strings.to_string(inv_sb)); defer delete(p_inv)
 
-	for rep in ([3]string{"lines", "basic", "problem"}) {
+	for rep in ([2]string{"lines", "json"}) {
 		r_s := expect_parallel_parity(t, {"check", "--schema", schema_path, "--report", rep, p_inv}, want_code = 1)
 		run_out_destroy(&r_s)
 	}

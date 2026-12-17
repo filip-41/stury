@@ -218,7 +218,7 @@ stack_on_thread :: proc(t: ^testing.T) {
 		defer tape.destroy(&doc)
 		return err == nil && len(doc.nodes) > 0 && read >= 0
 	})
-	testing.expect(t, testkit.THREAD_START > 0 && testkit.DEEP_READS == 4 && testkit.DEEP_CORE_READS == 8)
+	testing.expect(t, testkit.THREAD_START > 0 && testkit.DEEP_READS == 4 && testkit.DEEP_CORE_READS == 7)
 }
 
 @(test)

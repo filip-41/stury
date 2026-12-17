@@ -608,20 +608,6 @@ mm_spell_content :: proc(_: rawptr, ov: ^edit.Overlay, h: edit.Handle, base_node
 	return nil
 }
 
-mm_validate_xml :: proc(_: rawptr, src: []u8, alloc: runtime.Allocator) -> tape.Error {
-	d, err := mm_build(src, false, alloc)
-	if err != nil { return err }
-	tape.destroy_document(&d)
-	return nil
-}
-
-mm_validate_html :: proc(_: rawptr, src: []u8, alloc: runtime.Allocator) -> tape.Error {
-	d, err := mm_build(src, true, alloc)
-	if err != nil { return err }
-	tape.destroy_document(&d)
-	return nil
-}
-
 mm_spec :: proc(is_html: bool) -> markup.Compose_Spec {
 	if is_html {
 		return {
@@ -635,7 +621,6 @@ mm_spec :: proc(is_html: bool) -> markup.Compose_Spec {
 			comment_valid  = mm_html_comment_valid,
 			spell_content  = mm_spell_content,
 			spell_attr_val = mm_spell_attr_val,
-			validate       = mm_validate_html,
 		}
 	}
 	return {
@@ -649,7 +634,6 @@ mm_spec :: proc(is_html: bool) -> markup.Compose_Spec {
 		comment_valid  = mm_xml_comment_valid,
 		spell_content  = mm_spell_content,
 		spell_attr_val = mm_spell_attr_val,
-		validate       = mm_validate_xml,
 	}
 }
 

@@ -21,7 +21,7 @@ records_scan_deduplicates_duplicate_headers_matching_build :: proc(t: ^testing.T
 		{"a,b,\"a\"\n1,2,3\n", {}},
 	}
 
-	dem, derr := dsv.demand_of({{}})
+	dem, derr := tape.demand_of({{}})
 	testing.expect(t, derr == nil)
 	defer tape.destroy_demand(&dem)
 
@@ -30,7 +30,7 @@ records_scan_deduplicates_duplicate_headers_matching_build :: proc(t: ^testing.T
 		for pol in ([2]tape.Duplicates{.First, .Last}) {
 			bdoc, berr := dsv.build(raw, .Csv, {dups = pol, tolerate = tc.tol})
 			testing.expectf(t, berr == nil, "build failed for %q (%v): %v", tc.src, pol, berr)
-			defer dsv.destroy(&bdoc)
+			defer tape.destroy(&bdoc)
 
 			r := dsv.records_open(raw, .Lines, .Csv, {dups = pol, tolerate = tc.tol})
 			defer tape.destroy_records(&r)

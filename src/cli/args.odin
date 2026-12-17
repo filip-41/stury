@@ -47,15 +47,15 @@ OPT_MODE :: "-o:speed" when ODIN_OPTIMIZATION_MODE == .Speed else "-o:aggressive
 @(private)
 Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Inspect, Completions, Config, Serve }
 @(private)
-Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Check, Diff }
+Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Diff }
 @(private)
-Config_Action :: enum u8 { Show, Schema, Init }
+Config_Action :: enum u8 { Show, Schema }
 @(private)
 Help_Topic :: enum u8 { None, Sql, Jsonpath, Xpath, Css, Json, Csv, Yaml, Xml, Html, Toml, Dotenv, Ini, Hcl, Cbor, Msgpack, Columnar, Sheet }
 @(private)
 Compat :: enum u8 { None, Backward, Forward, Full }
 @(private)
-Report_Kind :: enum u8 { Lines, Basic, Problem, Json, Sarif, Github, Gitlab, Junit, Ndjson }
+Report_Kind :: enum u8 { Lines, Json, Sarif, Github, Gitlab, Junit }
 @(private)
 Color_Mode :: enum u8 { Auto, Always, Never }
 @(private)
@@ -72,7 +72,7 @@ Compress_Mode :: enum u8 { None, Auto, Gzip, Zstd, Lz4 }
 Decompress_Mode :: enum u8 { Auto, None, Gzip, Zstd, Zlib, Lz4, Bzip2, Xz }
 
 @(private, rodata)
-REPORT_CHOICES := [?]string{"lines", "basic", "problem", "json", "sarif", "github", "gitlab", "junit", "ndjson"}
+REPORT_CHOICES := [?]string{"lines", "json", "sarif", "github", "gitlab", "junit"}
 @(private, rodata)
 COMPAT_CHOICES := [?]string{"backward", "forward", "full"}
 @(private, rodata)
@@ -171,9 +171,6 @@ Cli_Flag :: enum u8 {
 	Skip_Hidden_Cols,
 	Encoding,
 	Encoding_Lossy,
-	Table,
-	Sheet_Range,
-	Defined_Name,
 	Fill_Merged,
 }
 
@@ -236,8 +233,6 @@ Options :: struct {
 	reflow:            bool,
 	edit_anchors:      bool,
 	overwrite_formulas: bool,
-	edit_docs_mode:    Edit_Docs_Mode,
-	edit_docs_ranges:  [dynamic]Edit_Doc_Range,
 	diff_preview:      bool,
 	follow:            bool,
 	repl:              bool,
@@ -262,7 +257,6 @@ Options :: struct {
 	comments:          bool,
 	emit_patch:        bool,
 	emit_merge_patch:  bool,
-	config_json:       bool,
 	facts:             bool,
 	diff_shape:        bool,
 	with_attrs:        bool,
@@ -318,16 +312,12 @@ Options :: struct {
 	merge_patch_file:  string,
 	has_range:         bool,
 	range_spec:        engine.Range_Spec,
-	plan_out:          string,
-	plan_file:         string,
 	schema_file:       string,
 	schema_table:      string, // `--table NAME`: SQL DDL table to compile (empty = first table)
 	schema_as_array:   bool, // internal: compile a DDL schema as an array of rows (tabular validation)
 	schema_ref:        string,
 	schema_ref_maps:   [dynamic]Schema_Ref_Map,
 	schema_package:    string,
-	old_schema:        string,
-	new_schema:        string,
 	schema_draft:      Maybe(schema.Draft),
 	report:               Report_Kind,
 	report_set:           bool,
@@ -389,20 +379,7 @@ options_destroy :: proc(o: ^Options) {
 	delete(o.lib_dirs)
 	delete(o.schema_ref_maps)
 	delete(o.xpath_ns)
-	delete(o.edit_docs_ranges)
 	o^ = {}
-}
-
-@(private)
-Edit_Docs_Mode :: enum u8 {
-	Default,  // edit every doc; reject any doc producing != 1 output
-	All,      // edit every doc; permit dropping or expanding docs
-	Selected, // edit only selected 0-based doc indices/ranges; keep others byte-for-byte untouched
-}
-
-@(private)
-Edit_Doc_Range :: struct {
-	lo, hi: int,
 }
 
 @(private, optimization_mode = "favor_size")
@@ -430,49 +407,6 @@ parse_fmt_range_spec :: proc(raw: string) -> (rs: engine.Range_Spec, ok: bool) {
 	if !sok || !eok { return {}, false }
 	if sl > el || (sl == el && sc > ec) { return {}, false }
 	return engine.Range_Spec{start_line = sl, start_col = sc, end_line = el, end_col = ec}, true
-}
-
-@(private, optimization_mode = "favor_size")
-parse_edit_docs_spec :: proc(raw: string, out: ^[dynamic]Edit_Doc_Range) -> (mode: Edit_Docs_Mode, ok: bool) {
-	s := strings.trim_space(raw)
-	if len(s) == 0 { return .Default, false }
-	clear(out)
-	if s == "all" {
-		return .All, true
-	}
-	if s[len(s) - 1] == ',' { return .Default, false }
-	for part_raw in strings.split_iterator(&s, ",") {
-		part := strings.trim_space(part_raw)
-		if len(part) == 0 { return .Default, false }
-		dash := strings.index_byte(part, '-')
-		lo_s := strings.trim_space(part[:dash] if dash >= 0 else part)
-		hi_s := strings.trim_space(part[dash + 1:]) if dash >= 0 else lo_s
-		lo, lok := strconv.parse_int(lo_s, 10)
-		hi, hok := strconv.parse_int(hi_s, 10)
-		if len(lo_s) == 0 || len(hi_s) == 0 || !lok || !hok || lo < 0 || hi < lo { return .Default, false }
-		append(out, Edit_Doc_Range{lo = lo, hi = hi})
-	}
-	return .Selected, len(out) > 0
-}
-
-@(private, optimization_mode = "favor_size")
-edit_docs_includes :: proc "contextless" (o: ^Options, idx: int) -> bool {
-	if o.edit_docs_mode != .Selected { return true }
-	for r in o.edit_docs_ranges {
-		if idx >= r.lo && idx <= r.hi { return true }
-	}
-	return false
-}
-
-@(private, optimization_mode = "favor_size")
-edit_docs_check_bounds :: proc "contextless" (o: ^Options, doc_count: int) -> (bad_idx: int, ok: bool) {
-	if o.edit_docs_mode != .Selected { return 0, true }
-	for r in o.edit_docs_ranges {
-		if r.hi >= doc_count {
-			return r.hi, false
-		}
-	}
-	return 0, true
 }
 
 @(private)

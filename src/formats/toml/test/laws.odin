@@ -245,7 +245,7 @@ reads_agree_on_generated_texts :: proc(t: ^testing.T) {
 	testkit.expect_agreement(t, &a, {texts = 60, refused = 30, scans = 10_000, on_path = 10_000, shapes = 20})
 }
 
-// `Budget.steps` counts the containers a build, scan or find gives, those it passes included, and refuses one past it.
+// `Budget.steps` counts the containers a build or scan gives, those it passes included, and refuses one past it.
 @(test)
 reads_keep_the_steps_budget :: proc(t: ^testing.T) {
 	testkit.deadline(t)

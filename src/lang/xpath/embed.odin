@@ -1,7 +1,6 @@
 package xpath
 
 import "base:runtime"
-import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -9,12 +8,10 @@ import "stury:lib/query"
 
 embed_provider :: proc "contextless" () -> query.Embed_Provider {
 	return {
-		compile       = xp_embed_compile,
-		destroy       = xp_embed_destroy,
-		compose_plan  = xp_embed_compose_plan,
-		static_paths  = xp_embed_static_paths,
-		output_prefix = xp_embed_output_prefix,
-		run           = xp_embed_run,
+		compile      = xp_embed_compile,
+		destroy      = xp_embed_destroy,
+		compose_plan = xp_embed_compose_plan,
+		run          = xp_embed_run,
 	}
 }
 
@@ -39,22 +36,7 @@ collect_referenced_vars :: proc(prog: ^Program, alloc: runtime.Allocator) -> (ou
 			append(&names, e.lit.str) or_return
 		}
 	}
-	if len(names) == 0 {
-		return nil, nil
-	}
-	out = make([]string, len(names), alloc) or_return
-	for name, i in names {
-		cl, cerr := strings.clone(name, alloc)
-		if cerr != nil {
-			for j in 0 ..< i {
-				delete(out[j], alloc)
-			}
-			delete(out, alloc)
-			return nil, cerr
-		}
-		out[i] = cl
-	}
-	return out, nil
+	return query.clone_strings(names[:], alloc)
 }
 
 @(private = "file")
@@ -89,22 +71,12 @@ xp_embed_compose_plan :: proc(_: rawptr, _: query.Source_Demand, _: []string, al
 }
 
 @(private = "file")
-xp_embed_static_paths :: proc(_: rawptr, _: runtime.Allocator) -> ([]query.Demand_Path, runtime.Allocator_Error) {
-	return nil, nil
-}
-
-@(private = "file")
-xp_embed_output_prefix :: proc(_: rawptr, _: runtime.Allocator) -> ([]tape.Step, bool, runtime.Allocator_Error) {
-	return nil, false, nil
-}
-
-@(private = "file")
 xp_embed_emit_cb :: proc(data: rawptr, v: query.Value) -> bool {
 	return query.embed_emit_limited((^query.Embed_Emit_Limit)(data), v)
 }
 
 @(private = "file")
-xp_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Embed_Emit_Proc, emit_data: rawptr) -> query.Run_End {
+xp_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_data: rawptr) -> query.Run_End {
 	prog := (^Program)(req.handle)
 	if prog == nil || req.h == nil {
 		return .Failed

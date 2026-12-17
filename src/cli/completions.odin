@@ -102,13 +102,12 @@ Comp_Cmd :: struct {
 @(private, rodata)
 COMP_SUBCOMMANDS := [?]Comp_Cmd{
 	{"check",       "Validate syntax, duplicate keys, schemas, or filters"},
-	{"validate",    "Alias for check"},
 	{"fmt",         "Format or convert structured data files"},
 	{"edit",        "Edit structured data files in place or via patch"},
 	{"diff",        "Compare structured documents or schemas"},
 	{"inspect",     "Inspect schema and metadata of any supported format"},
-	{"schema",      "Infer, sample, emit Odin (odin), check, or diff schemas"},
-	{"config",      "Print, validate, initialize, or export schema for project configuration"},
+	{"schema",      "Infer, sample, emit Odin (odin), or diff schemas"},
+	{"config",      "Print, validate, or export schema for project configuration"},
 	{"serve",       "Run persistent NDJSON server over a socket, named pipe, or --stdio"},
 	{"completions", "Generate shell completion scripts"},
 	{"help",        "Show help for stury or a subcommand"},
@@ -119,17 +118,16 @@ COMP_SCHEMA_VERBS := [?]Comp_Cmd{
 	{"infer",  "Infer a JSON Schema from input documents"},
 	{"sample", "Generate valid or invalid sample documents from a schema"},
 	{"odin",   "Generate Odin struct types from a schema"},
-	{"check",  "Validate input documents or filters against a schema"},
 	{"diff",   "Compare two schemas for compatibility"},
 }
 
 // Single source of truth for CLI flag metadata across --help and bash, zsh, and fish completions.
-// Hidden flags (binary, plan-out, plan-file) stay in COMP_FLAGS for arity/pattern generation but are skipped in help and completion candidates.
+// Hidden flags (binary) stay in COMP_FLAGS for arity/pattern generation but are skipped in help and completion candidates.
 @(private, rodata)
 COMP_FLAGS := [?]Comp_Flag{
 	// Formats & framing
 	{"from",            "",  "Input format", .Format_In, SC_ALL, .Input, "", false, false},
-	{"to",              "",  "Output format", .Format_Out, {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}, .Output, "", false, false},
+	{"to",              "",  "Output format", .Format_Out, {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample, .Config}, .Output, "", false, false},
 	{"output",          "o", "Write output atomically to file (infers format/compression from extension)", .File, SC_COMPRESS_OUT + {.Check, .Config}, .Output, "", false, false},
 	{"seq",             "",  "Use RFC 7464 JSON text sequences", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}, .Input, "", false, false},
 	{"dups",            "",  "Duplicate object key policy (default, last, first, all, refuse)", .Dups, SC_ALL + {.Serve}, .Input, "", false, false},
@@ -155,7 +153,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"css",             "",  "Evaluate filter as CSS selector with optional display function", .None, {.Root}, .Query, "", false, false},
 	{"exit-status",     "e", "Set exit status based on last output", .None, {.Root, .Edit}, .Query, "", false, false},
 	{"stream",          "",  "Parse input in streaming mode", .None, {.Root}, .Query, "", false, false},
-	{"stream-errors",   "",  "Emit in-band structured error envelopes for bad records (or error events with --stream)", .None, {.Root}, .Query, "", false, false},
+	{"stream-errors",   "",  "Emit error events instead of stopping (requires --stream)", .None, {.Root}, .Query, "", false, false},
 	{"follow",          "",  "Follow growing record-framed files, directories, or globs", .None, {.Root}, .Query, "", false, false},
 	{"repl",            "",  "Interactive TTY-gated filter REPL for pipelines", .None, {.Root}, .Query, "", false, false},
 	{"sample",          "",  "Reservoir-sample N records uniformly", .Any, {.Root}, .Query, "<N>", false, false},
@@ -166,8 +164,6 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"explain",         "",  "Print execution plan to stderr", .None, {.Root}, .Query, "", false, false},
 	{"explain-analyze", "",  "Print execution plan and runtime actuals to stderr", .None, {.Root}, .Query, "", false, false},
 	{"explain-config",  "",  "Print matched project-config rules to stderr", .None, {.Check, .Fmt}, .Checks_CI, "", false, false},
-	{"plan-out",        "",  "Write execution plan pin file", .File, {.Root}, .General, "", false, true},
-	{"plan-file",       "",  "Verify execution against plan pin file", .File, {.Root}, .General, "", false, true},
 	// Output layout & rendering
 	{"compact-output",  "c", "Compact output", .None, SC_LAYOUT, .Output, "", false, false},
 	{"indent",          "",  "Spaces per indent level (0..7, or -1 for tabs)", .Any, SC_LAYOUT, .Output, "<N>", false, false},
@@ -199,7 +195,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"no-ignore",       "",  "Do not honor .gitignore, .ignore, or .sturyignore when walking", .None, SC_WALK, .Input, "", false, false},
 	// Format-specific options
 	{"non-finite",      "",  "Tolerate NaN and Infinity in JSON/JSONC input", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, .Tolerances, "", false, false},
-	{"xml-arrays",      "",  "XML repeated-element array policy (auto, always, schema)", .Xml_Arrays, {.Root, .Check, .Fmt, .Diff}, .Input, "", false, false},
+	{"xml-arrays",      "",  "XML repeated-element array policy (auto, always, schema)", .Xml_Arrays, {.Root, .Check, .Fmt}, .Input, "", false, false},
 	{"with-attrs",      "",  "Materialize XML/HTML attributes as @attr object keys", .None, {.Root, .Fmt, .Infer}, .Input, "", false, false},
 	{"root",            "",  "Wrap XML output in synthetic <NAME> root element", .Any, {.Root, .Fmt, .Edit, .Inspect, .Sample}, .Output, "<name>", false, false},
 	{"xml-mixed",       "",  "Allow lossy mixed-content projection (reject, allow)", .Xml_Mixed, {.Root, .Fmt}, .Output, "", false, false},
@@ -211,8 +207,6 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"delimiter",       "",  "Input DSV field delimiter", .Any, SC_DSV_IN, .Input, "<c>", false, false},
 	{"comment",         "",  "Input DSV comment character", .Any, SC_DSV_IN, .Input, "<c>", false, false},
 	{"no-header",       "",  "Treat CSV/TSV/XLSX/ODS input as headerless", .None, SC_DSV_IN, .Input, "", false, false},
-	{"sheet",           "",  "Select worksheet by name or 0-based index (XLSX/ODS)", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer, .Inspect}, .Input, "<name|idx>", false, false},
-	{"defined-name",    "",  "Select workbook defined name / named range (XLSX/ODS)", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, .Input, "", false, false},
 	{"out-sheet",       "",  "Worksheet name for single-sheet XLSX/ODS output", .Any, {.Root, .Fmt}, .Output, "", false, false},
 	{"all-sheets",      "",  "Read all worksheets as an object (XLSX/ODS)", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, .Input, "", false, false},
 	{"header-row",      "",  "1-based worksheet row holding the header (XLSX/ODS)", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer, .Inspect}, .Input, "<N>", false, false},
@@ -235,16 +229,14 @@ COMP_FLAGS := [?]Comp_Flag{
 	// Schema, check, baselines & CI reporting
 	{"filter",          "",  "Statically check filter against --schema", .Any, {.Check}, .Modes, "<expr>", false, false},
 	{"canonical-jcs",   "",  "Validate strict RFC 8785 canonical JSON (JCS)", .None, {.Check}, .Checks_CI, "", false, false},
-	{"schema",          "",  "Schema file (JSON Schema, SQL DDL, XSD, DTD)", .File, {.Root, .Check, .Fmt, .Sample, .Odin}, .Checks_CI, "", false, false},
-	{"old-schema",      "",  "Old schema file for comparison", .File, {.Diff, .Schema_Diff}, .Checks_CI, "", false, false},
-	{"new-schema",      "",  "New schema file for comparison", .File, {.Diff, .Schema_Diff}, .Checks_CI, "", false, false},
-	{"table",           "",  "Select SQL DDL schema table or Excel Table name", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}, .Checks_CI, "<name>", false, false},
+	{"schema",          "",  "Schema file (JSON Schema, SQL DDL, XSD, DTD)", .File, {.Root, .Check, .Fmt}, .Checks_CI, "", false, false},
+	{"table",           "",  "Select SQL DDL schema table name", .Any, {.Root, .Check, .Fmt, .Schema_Diff, .Sample, .Odin}, .Checks_CI, "<name>", false, false},
 	{"schema-ref",      "",  "Base directory for external schema references", .Dir, SC_SCHEMA_OPTS + {.Serve}, .Checks_CI, "", false, false},
 	{"schema-draft",    "",  "JSON Schema draft version (4, 6, 7, 2019-09, 2020-12)", .Schema_Draft, SC_SCHEMA_OPTS + {.Serve}, .Checks_CI, "", false, false},
 	{"format-assert",   "",  "Enforce JSON Schema format assertions", .None, SC_SCHEMA_OPTS + {.Serve}, .Checks_CI, "", false, false},
 	{"no-format",       "",  "Disable assertion for listed JSON Schema format(s)", .Any, SC_SCHEMA_OPTS + {.Serve}, .Checks_CI, "<fmt,...>", true, false},
-	{"max-errors",      "",  "Maximum validation errors to report", .Any, {.Check, .Fmt, .Diff, .Schema_Diff}, .Checks_CI, "<N>", false, false},
-	{"report",          "",  "Diagnostic report format (lines, basic, problem, json, sarif, github, gitlab, junit; ndjson on diff)", .Report, {.Check, .Fmt, .Edit, .Diff, .Schema_Diff}, .Checks_CI, "", false, false},
+	{"max-errors",      "",  "Maximum validation errors to report", .Any, {.Check, .Fmt}, .Checks_CI, "<N>", false, false},
+	{"report",          "",  "Diagnostic report format (lines, json, sarif, github, gitlab, junit)", .Report, {.Check, .Fmt, .Edit, .Diff, .Schema_Diff}, .Checks_CI, "", false, false},
 	{"redact",          "",  "Redact values at RFC 6901 JSON Pointer", .Any, {.Check, .Fmt, .Edit, .Diff}, .Checks_CI, "</ptr>", true, false},
 	{"baseline",        "",  "Suppress findings recorded in baseline file", .File, {.Check}, .Checks_CI, "", false, false},
 	{"update-baseline", "",  "Write current findings to baseline file", .File, {.Check}, .Checks_CI, "", false, false},
@@ -257,17 +249,15 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"check",           "",  "Exit 1 if any file would change", .None, {.Fmt, .Edit}, .Modes, "", false, false},
 	{"check",           "",  "Validate the active config", .None, {.Config}, .Modes, "", false, false},
 	{"diff",            "d", "Preview changes without modifying files", .None, {.Fmt, .Edit}, .Modes, "", false, false},
-	{"range",           "",  "Format 1-based L:C-L:C range (fmt) or select Excel A1 range (XLSX)", .Any, {.Root, .Fmt, .Edit, .Check, .Diff, .Infer}, .Modes, "<A1:Z9>", false, false},
+	{"range",           "",  "Format 1-based L:C-L:C line:column range", .Any, {.Fmt}, .Modes, "<L:C-L:C>", false, false},
 	{"reflow",          "",  "Reflow layout on edit conflicts or alias unshare", .None, {.Edit}, .Modes, "", false, false},
 	{"edit-anchors",    "",  "Edit YAML anchor definitions in place so aliases follow", .None, {.Edit}, .Modes, "", false, false},
 	{"overwrite-formulas", "", "Allow overwriting spreadsheet formula cells with literal values", .None, {.Edit}, .Modes, "", false, false},
-	{"edit-docs",       "",  "Select multi-doc targets (all, N, or A-B,C); 'all' permits doc-count changes", .Any, {.Edit}, .Modes, "<spec>", false, false},
 	{"doc-where",       "",  "Apply edit only to documents where jq predicate EXPR is truthy", .Any, {.Edit}, .Modes, "<expr>", false, false},
 	{"patch",           "",  "Apply RFC 6902 JSON Patch file", .File, {.Edit}, .Modes, "", false, false},
 	{"merge-patch",     "",  "Apply RFC 7396 JSON Merge Patch file", .File, {.Edit}, .Modes, "", false, false},
 	{"emit-patch",      "",  "Emit RFC 6902 JSON Patch", .None, {.Diff}, .Modes, "", false, false},
 	{"emit-merge-patch","",  "Emit RFC 7396 JSON Merge Patch", .None, {.Diff}, .Modes, "", false, false},
-	{"json",            "",  "Emit structured JSON output (config)", .None, {.Config}, .Modes, "", false, false},
 	{"facts",           "",  "Include comments/tags/anchors or report dropped facts", .None, {.Root, .Fmt, .Edit, .Diff}, .Output, "", false, false},
 	{"set",             "",  "Compare arrays as unordered sets", .None, {.Diff}, .Modes, "", false, false},
 	{"position",        "",  "Compare arrays strictly by index", .None, {.Diff}, .Modes, "", false, false},
@@ -386,9 +376,7 @@ flags_pattern_for_val :: proc(vals: bit_set[Comp_Val], include_short: bool, allo
 Comp_Domains :: struct {
 	from_fmts:         string,
 	to_fmts:           string,
-	reports_no_ndjson: string,
-	reports_ci_only:   string,
-	reports_diff:      string,
+	reports:           string,
 	compats:           string,
 	xml_arrays:        string,
 	xml_mixed:         string,
@@ -433,13 +421,10 @@ build_help_topics_words :: proc(alloc: runtime.Allocator) -> string {
 @(private, optimization_mode = "favor_size")
 run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
 	shell := o.files[0]
-	reports_ci_only := strings.join(FMT_REPORT_CHOICES[:], " ", alloc)
 	dom := Comp_Domains{
 		from_fmts         = build_format_words(false, alloc),
 		to_fmts           = build_format_words(true, alloc),
-		reports_no_ndjson = strings.join(REPORT_CHOICES[:len(Config_Check_Report)], " ", alloc),
-		reports_ci_only   = reports_ci_only,
-		reports_diff      = strings.concatenate({reports_ci_only, " ndjson"}, alloc),
+		reports           = strings.join(REPORT_CHOICES[:], " ", alloc),
 		compats           = strings.join(COMPAT_CHOICES[:], " ", alloc),
 		xml_arrays        = strings.join(XML_ARRAYS_CHOICES[:], " ", alloc),
 		xml_mixed         = strings.join(XML_MIXED_CHOICES[:], " ", alloc),
@@ -460,7 +445,7 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 	}
 	defer {
 		for s in ([?]string{
-			dom.from_fmts, dom.to_fmts, dom.reports_no_ndjson, dom.reports_ci_only, dom.reports_diff,
+			dom.from_fmts, dom.to_fmts, dom.reports,
 			dom.compats, dom.xml_arrays, dom.xml_mixed, dom.yaml_schemas, dom.out_yaml_schemas,
 			dom.dups, dom.drafts, dom.compress, dom.decompress, dom.encodings, dom.path_outs, dom.shells,
 			dom.subcmds, dom.subcmds_pat, dom.sverbs, dom.sverbs_pat, dom.help_topics,

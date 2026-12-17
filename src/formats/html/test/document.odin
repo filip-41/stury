@@ -4,7 +4,9 @@ package html_tests
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "stury:lib/base/spell"
 import "stury:formats/html"
+import "stury:lib/ops/css"
 import "stury:lib/core/tape"
 import "stury:testkit"
 import "stury:formats/xml"
@@ -75,7 +77,7 @@ document_shapes_names_and_merged_text :: proc(t: ^testing.T) {
 	if doc, ok := built(t, "<table>a<tr><td>1</td></tr>b</table>", .Fragment); ok {
 		clone, cerr := tape.clone_document(&doc, context.temp_allocator)
 		testing.expect_value(t, cerr, nil)
-		txt, found := html.member(reader(&clone), html.ROOT, "#text")
+		txt, found := tape.member(reader(&clone), tape.ROOT, "#text")
 		testing.expect_value(t, found, tape.Presence.Found)
 		testing.expect_value(t, testkit.scalar_text(&clone, txt), "ab")
 	}
@@ -86,7 +88,7 @@ document_shapes_names_and_merged_text :: proc(t: ^testing.T) {
 		testing.expect(t, has_end)
 		testing.expect_value(t, string(doc.src[doc.nodes[div].lo:end]), "<div id=a><p>x</p><p>y</div>")
 		p, _ := testkit.member_at(&doc, {"div", "p"})
-		testing.expect_value(t, string(html.span_bytes(&doc, doc.nodes[p].lo, doc.nodes[p].n)), "x")
+		testing.expect_value(t, string(tape.span_bytes(&doc, doc.nodes[p].lo, doc.nodes[p].n)), "x")
 	}
 }
 
@@ -116,7 +118,7 @@ attributes_read_as_facts_whatever_their_quotes :: proc(t: ^testing.T) {
 	if !ok {
 		return
 	}
-	p, _ := html.member(reader(&doc), html.ROOT, "p", .First)
+	p, _ := tape.member(reader(&doc), tape.ROOT, "p", .First)
 	got := testkit.attributes_of(&doc, p)
 	want := [?]testkit.Attribute{{"a", "1"}, {"b", "two"}, {"c", "3 & 4"}, {"d", ""}, {"e", "<x"}, {"f", "café"}, {"g", ""}}
 	testing.expect_value(t, len(got), len(want))
@@ -125,7 +127,7 @@ attributes_read_as_facts_whatever_their_quotes :: proc(t: ^testing.T) {
 	}
 	// Raw attribute value tokens hold source bytes between quotes; valueless attribute has empty value.
 	bodies := make([dynamic]string, context.temp_allocator)
-	for f in html.facts_of(&doc, p) {
+	for f in tape.facts_of(&doc, p) {
 		if f.kind == .Attribute {
 			_, vtok := tape.attribute(&doc, f)
 			append(&bodies, string(doc.src[vtok.lo:vtok.lo + u64(vtok.n)]))
@@ -138,7 +140,7 @@ attributes_read_as_facts_whatever_their_quotes :: proc(t: ^testing.T) {
 		testing.expect_value(t, bodies[4], "&lt;x")
 	}
 	// Long attribute past inline lead finds its value from its name.
-	second, _ := html.member(reader(&doc), html.ROOT, "p", .Last)
+	second, _ := tape.member(reader(&doc), tape.ROOT, "p", .Last)
 	attrs2 := testkit.attributes_of(&doc, second)
 	testing.expect_value(t, len(attrs2), 2)
 	if len(attrs2) == 2 {
@@ -157,7 +159,7 @@ text_reads_as_the_tokenizer_read_it :: proc(t: ^testing.T) {
 	if !ok {
 		return
 	}
-	first, _ := html.member(reader(&doc), html.ROOT, "p", .First)
+	first, _ := tape.member(reader(&doc), tape.ROOT, "p", .First)
 	testing.expect_value(t, testkit.scalar_text(&doc, first), "ab \u226b\u20d2 A&")
 	s, _ := testkit.text_at(&doc, "textarea")
 	testing.expect_value(t, s, "x < y\n")
@@ -167,7 +169,7 @@ text_reads_as_the_tokenizer_read_it :: proc(t: ^testing.T) {
 	testing.expect_value(t, s, "&amp;")
 	s, _ = testkit.text_at(&doc, "pre")
 	testing.expect_value(t, s, "line")
-	last, _ := html.member(reader(&doc), html.ROOT, "p", .Last)
+	last, _ := tape.member(reader(&doc), tape.ROOT, "p", .Last)
 	testing.expect_value(t, testkit.scalar_text(&doc, last), "caf\uFFFD")
 }
 
@@ -182,7 +184,7 @@ inference_types_a_text_value_only_when_asked :: proc(t: ^testing.T) {
 	_, k = testkit.text_at(&plain, "a", "e")
 	testing.expect_value(t, k, tape.Kind.Null)
 
-	inferred, _ := built(t, text, .Fragment, {format = html.Xml_Options{infer = true}})
+	inferred, _ := built(t, text, .Fragment, {format = tape.Xml_Options{infer = true}})
 	_, k = testkit.text_at(&inferred, "a", "n")
 	testing.expect_value(t, k, tape.Kind.Number)
 	_, k = testkit.text_at(&inferred, "a", "t")
@@ -193,9 +195,9 @@ inference_types_a_text_value_only_when_asked :: proc(t: ^testing.T) {
 	testing.expect_value(t, s_d, "12")
 	testing.expect_value(t, k_d, tape.Kind.Plain)
 	n, _ := testkit.member_at(&inferred, {"a", "n"})
-	v, num := html.node_number(&inferred, n)
+	v, num := tape.node_number(&inferred, n)
 	testing.expect_value(t, num, true)
-	testing.expect_value(t, v, html.Number{12, .Int})
+	testing.expect_value(t, v, spell.Number{12, .Int})
 }
 
 @(test)
@@ -208,7 +210,7 @@ an_element_names_its_namespace_and_content :: proc(t: ^testing.T) {
 	}
 	p, _ := testkit.member_at(&doc, {"p"})
 	testing.expect_value(t, testkit.scalar_text(&doc, p - 1), "p")
-	content_str, has_content := html.content(&doc, p, context.temp_allocator)
+	content_str, has_content := tape.markup_content(&doc, p, context.temp_allocator)
 	testing.expect(t, has_content)
 	testing.expect_value(t, content_str, "abcd")
 	ns, has_ns := tape.namespace(&doc, p)
@@ -226,7 +228,7 @@ an_element_names_its_namespace_and_content :: proc(t: ^testing.T) {
 	testing.expect_value(t, has_ns, tape.Presence.Found)
 	testing.expect_value(t, ns, "http://www.w3.org/1998/Math/MathML")
 
-	_, root_has_ns := tape.namespace(&doc, html.ROOT)
+	_, root_has_ns := tape.namespace(&doc, tape.ROOT)
 	testing.expect_value(t, root_has_ns, tape.Presence.Missing)
 }
 
@@ -235,7 +237,7 @@ every_entry_point_and_fragment_options :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	src := transmute([]u8)string("<!doctype html><ul><li>1<li><b>2</b></ul>")
-	path := []html.Step{html.Name("html"), html.Name("body"), html.Name("ul"), html.Name("li")}
+	path := []tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("ul"), tape.Name("li")}
 	reads, f := html.reads(.Html), html.as(.Html)
 
 	testing.expect_value(t, html.validate(src), nil)
@@ -248,15 +250,7 @@ every_entry_point_and_fragment_options :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(chosen.nodes), len(doc.nodes))
 	testing.expect_value(t, len(chosen.facts), len(doc.facts))
 
-	a, ferr := html.find(src, path)
-	testing.expect_value(t, ferr, nil)
-	b, gerr := reads.find(f, src, path, {}, {}, context.allocator)
-	testing.expect_value(t, gerr, nil)
-	testing.expect_value(t, b, a)
-	testing.expect_value(t, a.outcome, tape.Presence.Found)
-	testing.expect_value(t, string(src[a.lo:a.hi]), "1")
-
-	demand, _ := html.demand_of({path}, allocator = context.temp_allocator)
+	demand, _ := tape.demand_of({path}, allocator = context.temp_allocator)
 	sdoc, serr := html.scan(src, &demand, .Html, {}, {}, context.temp_allocator)
 	testing.expect_value(t, serr, nil)
 	cdoc, hderr := reads.scan(f, src, &demand, {}, {}, context.temp_allocator)
@@ -265,7 +259,7 @@ every_entry_point_and_fragment_options :: proc(t: ^testing.T) {
 
 	// `noscript` changes tokenization rules depending on `scripting`.
 	no_src := transmute([]u8)string("<body><noscript><p>12</p></noscript><n>12</n>")
-	d_plain, err1 := html.build(no_src, .Html, {format = html.Xml_Options{infer = true}}, context.temp_allocator)
+	d_plain, err1 := html.build(no_src, .Html, {format = tape.Xml_Options{infer = true}}, context.temp_allocator)
 	testing.expect_value(t, err1, nil)
 	n_node, _ := testkit.member_at(&d_plain, {"html", "body", "n"})
 	testing.expect_value(t, d_plain.nodes[n_node].kind, tape.Kind.Number)
@@ -285,11 +279,11 @@ every_entry_point_and_fragment_options :: proc(t: ^testing.T) {
 	testing.expect(t, is_fault && testkit.code_of(dup_err) == "duplicate_key" && f_dup.at > 0)
 
 	// Invalid options are refused consistently.
-	testing.expect_value(t, html.validate(rep, .Fragment, {format = tape.Dsv_Options{}}), html.Error(html.Bad_Option{"format"}))
-	testing.expect_value(t, html.validate(rep, .Fragment, {tolerate = {.Invalid_Utf8}}), html.Error(html.Bad_Option{"tolerate"}))
+	testing.expect_value(t, html.validate(rep, .Fragment, {format = tape.Dsv_Options{}}), tape.Error(tape.Bad_Option{"format"}))
+	testing.expect_value(t, html.validate(rep, .Fragment, {tolerate = {.Invalid_Utf8}}), tape.Error(tape.Bad_Option{"tolerate"}))
 	deep := strings.repeat("<div>", 4, context.temp_allocator)
 	derr_depth := html.validate(transmute([]u8)deep, .Fragment, {budget = {depth = 2}})
-	ex, is_ex := derr_depth.(html.Exceeded)
+	ex, is_ex := derr_depth.(tape.Exceeded)
 	testing.expect(t, is_ex && ex.kind == .Depth)
 }
 
@@ -304,7 +298,7 @@ an_html_document_and_xml_compare_equal :: proc(t: ^testing.T) {
 	}
 	xdoc, xerr := xml.build(transmute([]u8)text, .Xml, {}, context.temp_allocator)
 	testing.expect_value(t, xerr, nil)
-	testkit.values_agree(t, &doc, html.ROOT, &xdoc, xml.ROOT, {facts = {.Attribute, .Comment}}, "html vs xml")
+	testkit.values_agree(t, &doc, tape.ROOT, &xdoc, tape.ROOT, {facts = {.Attribute, .Comment}}, "html vs xml")
 }
 
 @(test)
@@ -337,8 +331,8 @@ attribute_keys_and_values_decode_with_html_rules :: proc(t: ^testing.T) {
 	// Valid multi-byte UTF-8 tag names match identically via `same_text` and `key_hash`.
 	u_doc, u_ok := built(t, `<CAFé>one</CAFé><café>two</café>`, .Fragment)
 	if u_ok {
-		first, f1 := html.member(reader(&u_doc), html.ROOT, "café", .First)
-		last, f2 := html.member(reader(&u_doc), html.ROOT, "café", .Last)
+		first, f1 := tape.member(reader(&u_doc), tape.ROOT, "café", .First)
+		last, f2 := tape.member(reader(&u_doc), tape.ROOT, "café", .Last)
 		testing.expect_value(t, f1, tape.Presence.Found)
 		testing.expect_value(t, f2, tape.Presence.Found)
 		testing.expect_value(t, testkit.scalar_text(&u_doc, first), "one")
@@ -397,12 +391,12 @@ sparse_namespace_facts_preserve_html_svg_math_and_xmlns :: proc(t: ^testing.T) {
 			{`[viewBox]`, 1}, {`[viewbox]`, 0}, {`linearGradient`, 1}, {`lineargradient`, 0},
 			{`svg|linearGradient`, 1}, {`[type="a"]`, 1}, {`[type="a" s]`, 0}, {`[type="A" s]`, 1},
 		}) {
-			sel, cerr := html.compile(sc.sel)
+			sel, cerr := css.compile(sc.sel)
 			testing.expectf(t, cerr == nil, "compile %q: %v", sc.sel, cerr)
-			defer html.destroy_selector(&sel)
-			found, err := html.select(&hdoc, &sel)
+			defer css.destroy(&sel)
+			found, err := css.select(&hdoc, tape.ROOT, &sel, {fold = true})
 			testing.expectf(t, err == nil, "select %q: %v", sc.sel, err)
-			defer html.destroy_found(&found)
+			defer css.destroy_found(&found)
 			testing.expectf(t, len(found.matches) == sc.want, "%q: got %d matches, want %d", sc.sel, len(found.matches), sc.want)
 		}
 	}

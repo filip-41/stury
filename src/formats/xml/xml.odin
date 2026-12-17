@@ -25,6 +25,7 @@ Spec :: enum u8 {
 // with no document type declaration (or an external-only one) on its threads.
 Options :: tape.Options
 
+@(private)
 CAPS :: tape.Caps{}
 
 @(private, rodata)
@@ -44,6 +45,11 @@ ID :: tape.FORMAT_ID_XML
 // pass a document's format to a call that takes one. Nil for a `spec` out of range.
 as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 	return &FORMATS[spec] if spec <= max(Spec) else nil
+}
+
+// Writes the message of `err`, an error of a read of `src`, into `buf` and returns it, led by its line and column.
+error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> string {
+	return tape.error_message(buf, err, src, as(.Xml))
 }
 
 // Returns the error in `src`, or nil when `src` is one well-formed XML document. Only a text nesting past
@@ -107,34 +113,8 @@ build :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, allo
 	return {}, tape.Bad_Option{"spec"}
 }
 
-// The first value `path` reaches in `src`, read with no document, or why none was reached. A name step matches an
-// element by its name as written, prefix included, and under `.Default` the first element of a repeated name. A name in
-// `{uri}local` form, which the readers of a document take, is `Bad_Option{"path"}`: an element's namespace may be
-// declared past its name. Allocates only as `json.find` does.
-@(require_results)
-find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Xml, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	hook.probe_stack(READ_STACK)
-	if expanded_step(path) {
-		return {}, tape.Bad_Option{"path"}
-	}
-	if xo, ok := opts.format.(tape.Xml_Options); ok && xo.arrays != .Auto {
-		return {}, tape.Bad_Option{"format"}
-	}
-	switch spec {
-	case .Xml:
-		if opts.pieces != nil {
-			return find_pieces(src, path, .Xml, read, opts, allocator)
-		}
-		if tape.read_lax(opts) {
-			return find_as(src, path, .Xml, true, read, opts, allocator)
-		}
-		return find_as(src, path, .Xml, false, read, opts, allocator)
-	}
-	return {}, tape.Bad_Option{"spec"}
-}
-
 // Builds a document of the nodes of `src` that the paths of `demand` reach, as `json.scan` does, with `Demand.facts`
-// the facts of its nodes. A name in `{uri}local` form is `Bad_Option{"path"}`, as for `find`.
+// the facts of its nodes. A name in `{uri}local` form is `Bad_Option{"path"}`.
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Xml, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
 	hook.probe_stack(READ_STACK)
@@ -216,20 +196,6 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 		err = keep_scopes(&doc, demand.facts)
 	}
 	return doc, err
-}
-
-@(private)
-find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
-	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, S, LAX, opts, h, regs, a, ctx, build.finder_key_skip_hook)
-	}
-	return build.read_find(src, path, &FORMATS[S], read, opts, caller, respell, nil, walk)
-}
-
-// The spelling of the number answer from `lo` to `hi` of `src`, an element's text an inferring read took as a number.
-@(private)
-respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
-	return tape.infer_token(raw_data(src), lo, u32(hi - lo)).spelling
 }
 
 // The most nodes a text of `src` can make: a node per byte, plus 16 of slack, and past a DTD the most its entities

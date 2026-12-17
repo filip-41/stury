@@ -33,15 +33,6 @@ run_all :: proc() -> i32 {
 	if rc := check_build(); rc != 0 { return rc }
 	wu.reset()
 
-	src_find := wu.bytes("items:\n  - name: a\n    vals: [10, 20, 30]\n  - name: b\n    vals: [40, 50]\n")
-	path := [?]tape.Step{tape.Name("items"), tape.Index(0), tape.Name("vals"), tape.Index(1)}
-	if rc := wu.check_find(yaml.find, {
-		{src = src_find, path = path[:], spec = .Yaml_1_2, want_str = "20"},
-		{src = src_find, path = path[:], spec = .Yaml_1_2, read = {stop_early = true}, opts = {dups = .First}, want_str = "20"},
-		{src = src_find, path = {tape.Name("absent")}, spec = .Yaml_1_2, want = .Missing},
-	}); rc != 0 { return rc }
-	wu.reset()
-
 	if rc := wu.check_scan(yaml.scan, wu.bytes("skip:\n  deep: [1, 2, 3]\nvals:\n  - 10\n  - 20\n  - 30\n"), .Yaml_1_2, {tape.Name("vals"), tape.Index(2)}, 40, want_int = 30); rc != 0 { return rc }
 	wu.reset()
 
@@ -74,15 +65,15 @@ check_build :: proc() -> i32 {
 	r := tape.Reader{doc = &doc}
 	n_idx, pres := tape.member(r, tape.ROOT, "n")
 	if pres != .Found { return 21 }
-	if !wu.node_int_eq(&doc, n_idx, 42) || yaml.style(&doc, n_idx) != .Hex { return 22 }
+	if !wu.node_int_eq(&doc, n_idx, 42) || tape.style(&doc, n_idx) != .Hex { return 22 }
 	name_idx, npres := tape.member(r, tape.ROOT, "name")
-	if npres != .Found || yaml.style(&doc, name_idx) != .Single { return 23 }
+	if npres != .Found || tape.style(&doc, name_idx) != .Single { return 23 }
 	if !wu.node_text_eq(&doc, name_idx, "stury") { return 24 }
 	lit_idx, lpres := tape.member(r, tape.ROOT, "lit")
-	if lpres != .Found || yaml.style(&doc, lit_idx) != .Literal { return 25 }
+	if lpres != .Found || tape.style(&doc, lit_idx) != .Literal { return 25 }
 	if !wu.node_text_eq(&doc, lit_idx, "hello\n") { return 26 }
 	flow_idx, fpres := tape.member(r, tape.ROOT, "flow")
-	if fpres != .Found || yaml.style(&doc, flow_idx) != .Flow { return 27 }
+	if fpres != .Found || tape.style(&doc, flow_idx) != .Flow { return 27 }
 	if .Styles not_in doc.flags || .Style not_in doc.present || len(doc.facts) == 0 { return 28 }
 	return 0
 }

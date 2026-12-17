@@ -18,7 +18,9 @@ Spec :: enum u8 {
 Options :: tape.Options
 
 ID :: tape.FORMAT_ID_INI
+@(private)
 CAPS :: tape.Caps{.Names_Ahead, .Json_Numbers}
+@(private)
 FACTS :: tape.COMMENTS + {.Style}
 
 @(private, rodata)
@@ -47,7 +49,12 @@ as :: proc "contextless" (spec := Spec.Ini) -> ^tape.Format {
 
 // Returns the runtime `tape.Reads` dispatch table for `spec`, or nil if out of range.
 reads :: proc "contextless" (spec := Spec.Ini) -> ^tape.Reads {
-	return tape.format_reads(Spec, ID, validate, build, find, scan, Records, records_open, records_validate, records_find, records_scan) if spec <= max(Spec) else nil
+	return tape.format_reads(Spec, ID, validate, build, scan, Records, records_open, records_validate, records_next, records_scan) if spec <= max(Spec) else nil
+}
+
+// Writes the message of `err` for a read of `src` into `buf` with line and column.
+error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> string {
+	return tape.error_message(buf, err, src, as(.Ini))
 }
 
 // Validates `src` as an INI text under `opts`, returning nil on valid input.
@@ -76,7 +83,7 @@ build :: proc(src: []u8, spec := Spec.Ini, opts := Options{}, allocator := conte
 		return {}, tape.Bad_Option{"pieces"}
 	}
 	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_build_text(src, opts, h, regs, a, ctx, ops_build.builder_hook_facts)
+		return walk_text(src, opts, h, regs, a, ctx, ops_build.builder_hook_facts)
 	}
 	return ops_build.read_build(src, &FORMATS[spec], &RULES, opts, allocator, node_bound, walk_fn, ini_finish_dups, max(int))
 }
@@ -88,21 +95,6 @@ ini_finish_dups :: proc(doc: ^tape.Document, opts: Options, rules: ^tape.Rules) 
 	}
 	doc.flags -= {.Dropped}
 	return ops_build.builder_finish_dups(doc, opts, rules)
-}
-
-// Finds the value at `path` in `src` without materializing a document.
-@(require_results)
-find :: proc(src: []u8, path: []tape.Step, spec := Spec.Ini, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	if spec > max(Spec) {
-		return {}, tape.Bad_Option{"spec"}
-	}
-	if opts.pieces != nil {
-		return {}, tape.Bad_Option{"pieces"}
-	}
-	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		return walk_text(src, opts, h, regs, a, ctx, ops_build.finder_key_skip_hook)
-	}
-	return ops_build.read_find(src, path, &FORMATS[spec], read, opts, allocator, tape.number_respell, nil, walk_fn)
 }
 
 // Builds a partial `tape.Document` containing only nodes reached by `demand`.
@@ -119,27 +111,6 @@ scan :: proc(src: []u8, demand: ^tape.Demand, spec := Spec.Ini, read := tape.Rea
 	}
 	doc, err := ops_build.read_scan(src, demand, &FORMATS[spec], read, opts, allocator, nil, node_bound, walk_fn)
 	return spelled_present(doc, err)
-}
-
-// Walks `src` as INI for hook `h` from registers `regs`.
-walk :: proc(
-	src: []u8,
-	$S: Spec,
-	opts: Options,
-	h: ^$H,
-	regs: ^hook.Regs,
-	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-	allocator := context.allocator,
-) -> (root_close: u64, err: tape.Error, tolerated: bool) {
-	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
-	if e := tape.options_refused(&FORMATS[S], opts); e != nil {
-		return 0, e, false
-	}
-	if opts.pieces != nil {
-		return 0, tape.Bad_Option{"pieces"}, false
-	}
-	ctx := context
-	return walk_text(src, opts, h, regs, allocator, &ctx, on)
 }
 
 @(private)

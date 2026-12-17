@@ -292,7 +292,7 @@ follow_id_in_tracked :: proc "contextless" (tracked: []^Follow_Tracked, id: File
 
 // Multi-source entry point for `stury --follow` when following directories, globs, or multiple files.
 @(private, optimization_mode = "favor_size")
-run_follow_multi :: proc(rc: ^Follow_Run_Ctx, plan: ^query.Plan, pin: ^Plan_Pin_State) -> int {
+run_follow_multi :: proc(rc: ^Follow_Run_Ctx, plan: ^query.Plan) -> int {
 	o, sh, worker, osink, stderr_w, alloc := rc.o, rc.sh, rc.worker, rc.osink, rc.stderr_w, rc.alloc
 
 	targets, terr := make([dynamic]Follow_Watch_Target, 0, len(o.files), alloc)
@@ -346,7 +346,7 @@ run_follow_multi :: proc(rc: ^Follow_Run_Ctx, plan: ^query.Plan, pin: ^Plan_Pin_
 	fr := o.from_framing if o.has_from else engine.Framing.Lines
 	fe, _ := engine.entry_of_spec(sp)
 	eff_fr := follow_effective_framing(fe, fr)
-	if done, dcode := follow_setup_explain_and_limit(rc, plan, pin, sp, eff_fr); done {
+	if done, dcode := follow_setup_explain_and_limit(rc, plan, sp, eff_fr); done {
 		return dcode
 	}
 
