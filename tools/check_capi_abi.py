@@ -28,7 +28,6 @@ HEADER_PROBE_C = r"""
 STURY_API const stury_err_t *stury_abi_probe_err(const stury_err_t *p) { return p; }
 STURY_API const stury_budget_t *stury_abi_probe_budget(const stury_budget_t *p) { return p; }
 STURY_API const stury_write_opts_t *stury_abi_probe_write_opts(const stury_write_opts_t *p) { return p; }
-STURY_API const stury_fmt_opts_t *stury_abi_probe_fmt_opts(const stury_fmt_opts_t *p) { return p; }
 STURY_API const stury_html_rewriter_opts_t *stury_abi_probe_html_opts(const stury_html_rewriter_opts_t *p) { return p; }
 STURY_API const stury_build_opts_t *stury_abi_probe_build_opts(const stury_build_opts_t *p) { return p; }
 STURY_API const stury_eval_opts_t *stury_abi_probe_eval_opts(const stury_eval_opts_t *p) { return p; }
