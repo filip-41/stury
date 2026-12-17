@@ -1,7 +1,6 @@
 package jsonpath
 
 import "base:runtime"
-import "core:slice"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -18,22 +17,137 @@ static_selector_step :: proc "contextless" (sel: Selector) -> (tape.Step, bool) 
 	return {}, false
 }
 
-// Collects the leading static single-selector child prefix into `prefix` and returns the first non-static segment index (-1 if all static).
+// Returns the number of leading single-selector static child segments in `segs` (`len(segs)` if all static).
 @(private = "file")
-collect_static_prefix :: proc(segs: []Segment, scratch: runtime.Allocator) -> (prefix: [dynamic]tape.Step, split_idx: int, err: runtime.Allocator_Error) {
-	prefix = make([dynamic]tape.Step, 0, len(segs), scratch) or_return
-	split_idx = -1
+static_prefix_len :: proc "contextless" (segs: []Segment) -> int {
 	for seg, i in segs {
-		if seg.kind == .Child && len(seg.selectors) == 1 {
-			if st, ok := static_selector_step(seg.selectors[0]); ok {
-				append(&prefix, st) or_return
-				continue
+		if seg.kind != .Child || len(seg.selectors) != 1 {
+			return i
+		}
+		if _, ok := static_selector_step(seg.selectors[0]); !ok {
+			return i
+		}
+	}
+	return len(segs)
+}
+
+@(private = "file")
+fill_static_prefix :: proc "contextless" (dst: []tape.Step, segs: []Segment) {
+	for seg, i in segs {
+		st, _ := static_selector_step(seg.selectors[0])
+		dst[i] = st
+	}
+}
+
+@(private = "file")
+alloc_static_prefix :: proc(segs: []Segment, allocator: runtime.Allocator) -> (out: []tape.Step, err: runtime.Allocator_Error) {
+	if len(segs) == 0 {
+		return nil, nil
+	}
+	out = make([]tape.Step, len(segs), allocator) or_return
+	fill_static_prefix(out, segs)
+	return out, nil
+}
+
+// Returns true when `pred` or any nested filter in `segs` references root `$`.
+// Uses fixed stack buffers for common queries, spilling to `scratch` only past 16 items.
+@(private = "file")
+uses_root_ref :: proc(segs: []Segment, pred: ^Expr, scratch: runtime.Allocator) -> bool {
+	STACK_CAP :: 16
+	seg_stack: [STACK_CAP][]Segment = ---
+	seg_n := 0
+	seg_spill: [dynamic][]Segment
+	seg_spill.allocator = scratch
+	defer delete(seg_spill)
+
+	expr_stack: [STACK_CAP]^Expr = ---
+	expr_n := 0
+	expr_spill: [dynamic]^Expr
+	expr_spill.allocator = scratch
+	defer delete(expr_spill)
+
+	push_seg :: #force_inline proc(stk: ^[STACK_CAP][]Segment, n: ^int, spill: ^[dynamic][]Segment, s: []Segment) -> bool {
+		if len(s) == 0 {
+			return true
+		}
+		if n^ < STACK_CAP {
+			stk[n^] = s
+			n^ += 1
+			return true
+		}
+		_, err := append(spill, s)
+		return err == nil
+	}
+	push_expr :: #force_inline proc(stk: ^[STACK_CAP]^Expr, n: ^int, spill: ^[dynamic]^Expr, e: ^Expr) -> bool {
+		if e == nil {
+			return true
+		}
+		if n^ < STACK_CAP {
+			stk[n^] = e
+			n^ += 1
+			return true
+		}
+		_, err := append(spill, e)
+		return err == nil
+	}
+
+	if !push_seg(&seg_stack, &seg_n, &seg_spill, segs) || !push_expr(&expr_stack, &expr_n, &expr_spill, pred) {
+		return true
+	}
+
+	for seg_n > 0 || len(seg_spill) > 0 || expr_n > 0 || len(expr_spill) > 0 {
+		if seg_n > 0 || len(seg_spill) > 0 {
+			cur: []Segment
+			if len(seg_spill) > 0 {
+				cur = pop(&seg_spill)
+			} else {
+				seg_n -= 1
+				cur = seg_stack[seg_n]
+			}
+			for seg in cur {
+				for sel in seg.selectors {
+					if sel.kind == .Filter && sel.filter != nil {
+						if !push_expr(&expr_stack, &expr_n, &expr_spill, sel.filter) {
+							return true
+						}
+					}
+				}
+			}
+			continue
+		}
+		e: ^Expr
+		if len(expr_spill) > 0 {
+			e = pop(&expr_spill)
+		} else {
+			expr_n -= 1
+			e = expr_stack[expr_n]
+		}
+		switch e.kind {
+		case .Literal:
+		case .Query:
+			if e.query.kind == .Root {
+				return true
+			}
+			if !push_seg(&seg_stack, &seg_n, &seg_spill, e.query.segments) {
+				return true
+			}
+		case .Or, .And, .Compare:
+			if !push_expr(&expr_stack, &expr_n, &expr_spill, e.a) || !push_expr(&expr_stack, &expr_n, &expr_spill, e.b) {
+				return true
+			}
+		case .Not, .Paren:
+			if !push_expr(&expr_stack, &expr_n, &expr_spill, e.a) {
+				return true
+			}
+		case .Func:
+			for arg in e.args {
+				if !push_expr(&expr_stack, &expr_n, &expr_spill, arg) {
+					return true
+				}
 			}
 		}
-		split_idx = i
-		break
 	}
-	return prefix, split_idx, nil
+	return false
 }
 
 @(private)
@@ -42,11 +156,11 @@ extract_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: run
 	if len(segs) == 0 {
 		return nil
 	}
-	prefix, split_idx := collect_static_prefix(segs, scratch) or_return
+	prefix_n := static_prefix_len(segs)
 
-	if split_idx < 0 {
+	if prefix_n == len(segs) {
 		fields := make([]query.Projection_Field, 1, out_alloc) or_return
-		cloned_prefix, cerr := slice.clone(prefix[:], out_alloc)
+		cloned_prefix, cerr := alloc_static_prefix(segs, out_alloc)
 		if cerr != nil {
 			delete(fields, out_alloc)
 			return cerr
@@ -55,19 +169,22 @@ extract_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: run
 		plan.hints.projection = {shape = .Single, omit_absent = true, fields = fields}
 		return nil
 	}
-	if split_idx == len(segs) - 1 && segs[split_idx].kind == .Child && len(segs[split_idx].selectors) > 1 {
-		sels := segs[split_idx].selectors
+	if prefix_n == len(segs) - 1 && segs[prefix_n].kind == .Child && len(segs[prefix_n].selectors) > 1 {
+		sels := segs[prefix_n].selectors
+		tail_steps := make([]tape.Step, len(sels), scratch) or_return
 		all_static := true
-		for sel in sels {
-			if _, ok := static_selector_step(sel); !ok {
+		for sel, k in sels {
+			st, ok := static_selector_step(sel)
+			if !ok {
 				all_static = false
 				break
 			}
+			tail_steps[k] = st
 		}
 		if all_static {
 			fields := make([]query.Projection_Field, len(sels), out_alloc) or_return
-			for sel, k in sels {
-				p, perr := make([]tape.Step, len(prefix) + 1, out_alloc)
+			for st, k in tail_steps {
+				p, perr := make([]tape.Step, prefix_n + 1, out_alloc)
 				if perr != nil {
 					for j in 0 ..< k {
 						delete(fields[j].path, out_alloc)
@@ -75,8 +192,8 @@ extract_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: run
 					delete(fields, out_alloc)
 					return perr
 				}
-				copy(p, prefix[:])
-				p[len(prefix)], _ = static_selector_step(sel)
+				fill_static_prefix(p[:prefix_n], segs[:prefix_n])
+				p[prefix_n] = st
 				fields[k] = {path = p}
 			}
 			plan.hints.projection = {shape = .Stream, omit_absent = true, fields = fields}
@@ -84,73 +201,28 @@ extract_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: run
 		}
 	}
 
-	if segs[split_idx].kind != .Child || len(segs[split_idx].selectors) != 1 {
-		return nil
-	}
-	split_sel := segs[split_idx].selectors[0]
-	is_filter := split_sel.kind == .Filter && split_sel.filter != nil
-	if split_sel.kind != .Wildcard && !is_filter {
-		return nil
-	}
-	rest := segs[split_idx + 1:]
-	pred := split_sel.filter if is_filter else nil
-	if uses_root_ref(rest, pred, scratch) or_return {
-		return nil
-	}
-	each_d := query.whole_demand(false, .Identity) if len(rest) == 0 else (collect_demand(pred, rest, .Whole, scratch, out_alloc) or_return)
-	cloned_prefix, cerr := slice.clone(prefix[:], out_alloc)
-	if cerr != nil {
-		query.destroy_source_demand(&each_d)
-		return cerr
-	}
-	plan.hints.split = {kind = .Stream, prefix = cloned_prefix, each_demand = each_d, has_each = is_filter || len(rest) > 0}
-	return nil
-}
-
-@(private = "file")
-uses_root_ref :: proc(segs: []Segment, expr: ^Expr, scratch: runtime.Allocator) -> (res: bool, err: runtime.Allocator_Error) {
-	sstack := make([dynamic][]Segment, 0, 8, scratch) or_return
-	estack := make([dynamic]^Expr, 0, 8, scratch) or_return
-	if len(segs) > 0 {
-		append(&sstack, segs) or_return
-	}
-	if expr != nil {
-		append(&estack, expr) or_return
-	}
-	for len(sstack) > 0 || len(estack) > 0 {
-		if len(sstack) > 0 {
-			for seg in pop(&sstack) {
-				for sel in seg.selectors {
-					if sel.kind == .Filter && sel.filter != nil {
-						append(&estack, sel.filter) or_return
-					}
+	if prefix_n < len(segs) && segs[prefix_n].kind == .Child && len(segs[prefix_n].selectors) == 1 {
+		sel := segs[prefix_n].selectors[0]
+		if sel.kind == .Wildcard || sel.kind == .Filter {
+			pred := sel.filter if sel.kind == .Filter else nil
+			rest := segs[prefix_n + 1:]
+			if !uses_root_ref(rest, pred, scratch) {
+				each_d := collect_demand(pred, rest, .Whole, scratch, out_alloc) or_return
+				cloned_prefix, cerr := alloc_static_prefix(segs[:prefix_n], out_alloc)
+				if cerr != nil {
+					query.destroy_source_demand(&each_d)
+					return cerr
+				}
+				plan.hints.split = {
+					kind        = .Stream,
+					prefix      = cloned_prefix,
+					each_demand = each_d,
+					has_each    = sel.kind == .Filter || len(rest) > 0,
 				}
 			}
-			continue
-		}
-		e := pop(&estack)
-		if e == nil {
-			continue
-		}
-		switch e.kind {
-		case .Literal:
-		case .Query:
-			if e.query.kind == .Root {
-				return true, nil
-			}
-			append(&sstack, e.query.segments) or_return
-		case .Or, .And, .Compare:
-			append(&estack, e.a) or_return
-			append(&estack, e.b) or_return
-		case .Not, .Paren:
-			append(&estack, e.a) or_return
-		case .Func:
-			for arg in e.args {
-				append(&estack, arg) or_return
-			}
 		}
 	}
-	return false, nil
+	return nil
 }
 
 // Composes `prog` with a downstream `out_need` for `~jsonpath(...)` embedding:
@@ -161,51 +233,38 @@ compose_plan :: proc(prog: ^Program, out_need: query.Source_Demand, allocator: r
 		return {}, false
 	}
 	scratch_buf: [4096]u8 = ---
-	scratch_state := Compile_Scratch{buf = scratch_buf[:], backing = allocator}
+	scratch_state: Compile_Scratch = ---
+	scratch := compile_scratch_init(&scratch_state, scratch_buf[:], allocator)
 	defer compile_scratch_destroy(&scratch_state)
-	scratch := compile_scratch_allocator(&scratch_state)
 
-	plan = query.Plan{allocator = allocator}
-	done := false
-	defer if !done {
-		query.destroy_plan(&plan)
-	}
 	main_d, merr := collect_demand(nil, prog.root.segments, .Whole, scratch, allocator, out_need)
 	if merr != nil {
 		return {}, false
 	}
-	plan.main = main_d
+	plan = query.Plan{allocator = allocator, main = main_d}
 
-	// Propagate `Per_Element_Split` with composed `each_demand` so e.g. `SELECT id FROM ~jsonpath('$.orders[*]')`
-	// inherits `Spine_Parallel` with `each=partial [.id]`.
+	// Propagate `Per_Element_Split` only for pure `$.prefix[*]` (no filter, no trailing segments)
+	// so outer `Spine_Parallel` never bypasses JSONPath filters or nested steps.
 	segs := prog.root.segments
-	if len(segs) > 0 {
-		prefix, split_idx, perr := collect_static_prefix(segs, scratch)
-		if perr == nil && split_idx >= 0 && segs[split_idx].kind == .Child && len(segs[split_idx].selectors) == 1 {
-			split_sel := segs[split_idx].selectors[0]
-			rest := segs[split_idx + 1:]
-			// Inherit `Per_Element_Split` only for pure `$.prefix[*]` (no filter, no trailing segments)
-			// so outer `Spine_Parallel` never bypasses JSONPath filters or nested steps.
-			if split_sel.kind == .Wildcard && len(rest) == 0 {
-				each_d, eerr := collect_demand(nil, nil, .Whole, scratch, allocator, out_need)
-				if eerr == nil {
-					cloned_prefix, cerr := slice.clone(prefix[:], allocator)
-					if cerr == nil {
-						plan.hints.split = {
-							kind        = .Stream,
-							prefix      = cloned_prefix,
-							each_demand = each_d,
-							has_each    = true,
-						}
-					} else {
-						query.destroy_source_demand(&each_d)
-					}
-				}
+	prefix_n := static_prefix_len(segs)
+	if prefix_n == len(segs) - 1 && segs[prefix_n].kind == .Child && len(segs[prefix_n].selectors) == 1 && segs[prefix_n].selectors[0].kind == .Wildcard {
+		each_d: query.Source_Demand
+		eok := true
+		if out_need.mode == .None {
+			eerr: runtime.Allocator_Error
+			each_d, eerr = collect_demand(nil, nil, .Whole, scratch, allocator, out_need)
+			eok = eerr == nil
+		} else {
+			each_d = query.clone_source_demand(out_need, allocator)
+		}
+		if eok {
+			if cloned_prefix, cerr := alloc_static_prefix(segs[:prefix_n], allocator); cerr == nil {
+				plan.hints.split = {kind = .Stream, prefix = cloned_prefix, each_demand = each_d, has_each = true}
+			} else {
+				query.destroy_source_demand(&each_d)
 			}
 		}
 	}
-
-	done = true
 	return plan, true
 }
 
@@ -230,17 +289,11 @@ output_prefix :: proc(prog: ^Program, allocator: runtime.Allocator) -> (steps: [
 			return nil, false, nil
 		}
 		sel := seg.selectors[0]
-		switch sel.kind {
-		case .Name:
-			out[i] = tape.Name(sel.name)
-		case .Index:
-			if !fits_i32(sel.index) {
-				return nil, false, nil
-			}
-			out[i] = tape.Index(int(sel.index))
-		case .Wildcard, .Filter:
+		if st, sok := static_selector_step(sel); sok {
+			out[i] = st
+		} else if sel.kind == .Wildcard || sel.kind == .Filter {
 			out[i] = tape.All{}
-		case .Slice:
+		} else {
 			return nil, false, nil
 		}
 	}

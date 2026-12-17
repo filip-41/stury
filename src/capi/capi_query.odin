@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:c"
 import "stury:engine"
 import "stury:lib/core/tape"
+import "stury:lib/query"
 import "stury:stury"
 
 // jq, RFC 9535 JSONPath, stateless SQL, and W3C XPath 1.0 C ABI entry points.
@@ -109,10 +110,9 @@ compile_query_prog :: proc(
 	src: [^]u8,
 	n: c.size_t,
 	out: ^^$P,
-	compile_fn: proc(string, $O, runtime.Allocator) -> (^P, $E),
+	compile_fn: proc(string, $O, runtime.Allocator) -> (^P, query.Compile_Error),
 	destroy_fn: proc(^P),
 	bad_src_msg, fallback_msg: cstring,
-	destroy_err: proc(^E) = nil,
 ) -> Err {
 	if out == nil { return err_static(.Invalid_Arg, "null output program pointer") }
 	out^ = nil
@@ -120,7 +120,7 @@ compile_query_prog :: proc(
 	if !ok { return err_static(.Invalid_Arg, bad_src_msg) }
 	prog, cerr := compile_fn(text, {}, runtime.default_allocator())
 	if cerr.kind != .None {
-		defer if destroy_err != nil { destroy_err(&cerr) }
+		defer query.destroy_compile_error(&cerr)
 		if prog != nil { destroy_fn(prog) }
 		#partial switch cerr.kind {
 		case .Depth:  return {code = .Budget, at = u64(cerr.offset) if cerr.offset >= 0 else tape.NO_BYTE, message = arena_cstring(a, cerr.message, "budget exceeded")}
@@ -152,9 +152,8 @@ stury_jsonpath_free :: proc "c" (prog: ^stury.Jsonpath_Program) {
 
 @(private = "file")
 Jsonpath_C_Bridge :: struct {
-	fn:         Jsonpath_Emit_Fn,
-	ctx:        rawptr,
-	want_paths: bool,
+	fn:  Jsonpath_Emit_Fn,
+	ctx: rawptr,
 }
 
 @(private = "file")
@@ -163,13 +162,8 @@ jsonpath_c_emit :: proc(data: rawptr, bytes: []u8, norm_path: string) -> bool {
 	if b.fn == nil {
 		return true
 	}
-	np_ptr: [^]u8 = nil
-	np_len: c.size_t = 0
-	if b.want_paths {
-		np_ptr = raw_data(norm_path)
-		np_len = c.size_t(len(norm_path))
-	}
-	return b.fn(b.ctx, raw_data(bytes), c.size_t(len(bytes)), np_ptr, np_len)
+	np_ptr := raw_data(norm_path) if len(norm_path) > 0 else nil
+	return b.fn(b.ctx, raw_data(bytes), c.size_t(len(bytes)), np_ptr, c.size_t(len(norm_path)))
 }
 
 @(export)
@@ -193,7 +187,7 @@ stury_jsonpath_eval :: proc "c" (
 		return arg_err
 	}
 	eff_budget := budget_from_c(budget)
-	bridge := Jsonpath_C_Bridge{fn = emit, ctx = emit_ctx, want_paths = want_paths}
+	bridge := Jsonpath_C_Bridge{fn = emit, ctx = emit_ctx}
 	res := stury.jsonpath_eval(
 		prog,
 		bytes,
@@ -212,7 +206,7 @@ stury_jsonpath_eval :: proc "c" (
 @(export)
 stury_sql_compile :: proc "c" (a: ^Arena, src: [^]u8, n: c.size_t, out: ^^stury.Sql_Program) -> Err {
 	context = runtime.default_context()
-	return compile_query_prog(a, src, n, out, stury.sql_compile, stury.sql_destroy, "invalid SQL source buffer or length", "SQL compile error", stury.sql_destroy_compile_error)
+	return compile_query_prog(a, src, n, out, stury.sql_compile, stury.sql_destroy, "invalid SQL source buffer or length", "SQL compile error")
 }
 
 @(export)

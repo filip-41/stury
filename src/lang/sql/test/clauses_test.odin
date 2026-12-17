@@ -227,8 +227,8 @@ sql_seeded_group_by_distinct_and_merge :: proc(t: ^testing.T) {
 	// 1. Single-run `GROUP BY` + `COUNT(DISTINCT v)` under randomized heap seed.
 	{
 		prog_d, cerr_d := sql.compile(`SELECT k, COUNT(DISTINCT v) AS dv, SUM(v) AS sv FROM _ GROUP BY k ORDER BY k`)
-		defer sql.destroy_compile_error(&cerr_d)
-		testing.expect_value(t, cerr_d.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&cerr_d)
+		testing.expect_value(t, cerr_d.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog_d)
 
 		hs: query.Heap
@@ -243,12 +243,12 @@ sql_seeded_group_by_distinct_and_merge :: proc(t: ^testing.T) {
 		defer query.release(&hs, val_s)
 
 		rs: sql.Run
-		testing.expect_value(t, sql.run_init(&rs, prog_d, &hs, nil), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_init(&rs, prog_d, &hs, nil), query.Run_End.Done)
 		defer sql.run_destroy(&rs)
-		testing.expect_value(t, sql.run_doc(&rs, val_s, is_framed_row = false, emit = nil, data = nil), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_doc(&rs, val_s, is_framed_row = false, emit = nil, data = nil), query.Run_End.Done)
 		cold := Collected{h = &hs, alloc = context.allocator}
 		defer destroy_collected(&cold)
-		testing.expect_value(t, sql.run_finish(&rs, collect_cb, &cold), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_finish(&rs, collect_cb, &cold), query.Run_End.Done)
 		testing.expect_value(t, len(cold.rows), 2)
 		if len(cold.rows) == 2 {
 			testing.expect_value(t, cold.rows[0], `{"k":"a","dv":2,"sv":40}`)
@@ -258,8 +258,8 @@ sql_seeded_group_by_distinct_and_merge :: proc(t: ^testing.T) {
 
 	// 2. Parallel algebraic `Group_Table` merge (`run_merge_groups`) across heaps with DIFFERENT seeds.
 	prog, cerr := sql.compile(`SELECT k, COUNT(*) AS cnt, SUM(v) AS sv FROM _ GROUP BY k ORDER BY k`)
-	defer sql.destroy_compile_error(&cerr)
-	testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+	defer query.destroy_compile_error(&cerr)
+	testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 	defer sql.destroy_program(prog)
 
 	h1, h2: query.Heap
@@ -279,18 +279,18 @@ sql_seeded_group_by_distinct_and_merge :: proc(t: ^testing.T) {
 	v2, _ := query.document_value(&h2, d2, true); defer query.release(&h2, v2)
 
 	r1, r2: sql.Run
-	testing.expect_value(t, sql.run_init(&r1, prog, &h1, nil), sql.Run_End.Done)
-	testing.expect_value(t, sql.run_init(&r2, prog, &h2, nil), sql.Run_End.Done)
+	testing.expect_value(t, sql.run_init(&r1, prog, &h1, nil), query.Run_End.Done)
+	testing.expect_value(t, sql.run_init(&r2, prog, &h2, nil), query.Run_End.Done)
 	defer sql.run_destroy(&r1)
 	defer sql.run_destroy(&r2)
 
-	testing.expect_value(t, sql.run_doc(&r1, v1, is_framed_row = false, emit = nil, data = nil), sql.Run_End.Done)
-	testing.expect_value(t, sql.run_doc(&r2, v2, is_framed_row = false, emit = nil, data = nil), sql.Run_End.Done)
-	testing.expect_value(t, sql.run_merge_groups(&r1, &r2), sql.Run_End.Done)
+	testing.expect_value(t, sql.run_doc(&r1, v1, is_framed_row = false, emit = nil, data = nil), query.Run_End.Done)
+	testing.expect_value(t, sql.run_doc(&r2, v2, is_framed_row = false, emit = nil, data = nil), query.Run_End.Done)
+	testing.expect_value(t, sql.run_merge_groups(&r1, &r2), query.Run_End.Done)
 
 	col := Collected{h = &h1, alloc = context.allocator}
 	defer destroy_collected(&col)
-	testing.expect_value(t, sql.run_finish(&r1, collect_cb, &col), sql.Run_End.Done)
+	testing.expect_value(t, sql.run_finish(&r1, collect_cb, &col), query.Run_End.Done)
 	testing.expect_value(t, len(col.rows), 3)
 	if len(col.rows) == 3 {
 		testing.expect_value(t, col.rows[0], `{"k":"a","cnt":3,"sv":40}`)

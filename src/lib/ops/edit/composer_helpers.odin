@@ -483,51 +483,6 @@ HEX_DIGITS := "0123456789abcdef"
 @(private, rodata)
 HEX_DIGITS_UPPER := "0123456789ABCDEF"
 
-// Appends an escaped string (JSON/TOML basic string or query path literal) to `out`,
-// wrapped in `quote` when `emit_quotes` is true.
-append_quoted_escaped :: proc(out: ^[dynamic]u8, s: string, quote: u8, escape_del := true, emit_quotes := true) -> runtime.Allocator_Error {
-	extra := 2 if emit_quotes else 0
-	if len(s) > max(int) - len(out) - extra {
-		return .Out_Of_Memory
-	}
-	non_zero_reserve(out, len(out) + len(s) + extra) or_return
-	if emit_quotes { append(out, quote) or_return }
-	bytes := transmute([]u8)s
-	run := 0
-	for c, i in bytes {
-		esc: string
-		switch c {
-		case '\\': esc = `\\`
-		case '\b': esc = `\b`
-		case '\f': esc = `\f`
-		case '\n': esc = `\n`
-		case '\r': esc = `\r`
-		case '\t': esc = `\t`
-		case:
-			if c != quote && c >= 0x20 && !(escape_del && c == 0x7F) {
-				continue
-			}
-		}
-		if i > run {
-			append(out, ..bytes[run:i]) or_return
-		}
-		if len(esc) > 0 {
-			append(out, esc) or_return
-		} else if c == quote {
-			append(out, '\\', quote) or_return
-		} else {
-			append(out, `\u00`) or_return
-			append(out, HEX_DIGITS[c >> 4], HEX_DIGITS[c & 0xF]) or_return
-		}
-		run = i + 1
-	}
-	if run < len(bytes) {
-		append(out, ..bytes[run:]) or_return
-	}
-	if emit_quotes { append(out, quote) or_return }
-	return nil
-}
-
 // Reorder/insert slot reference used by flat/sectioned surgical `edit.Move` composers.
 Move_Slot :: struct {
 	is_ins:   bool,
@@ -612,6 +567,7 @@ validate_comment_lines :: proc "contextless" (lines: []string, inline: bool, nod
 }
 
 // Appends `lines` as prefixed comment lines using `indent`, `prefix`, optional `padded` space, and `eol`.
+@(private)
 append_comment_lines :: proc(
 	out: ^[dynamic]u8,
 	lines: []string,

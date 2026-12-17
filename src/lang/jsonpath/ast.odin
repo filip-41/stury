@@ -1,9 +1,7 @@
 package jsonpath
 
-import "base:runtime"
 import "core:mem"
 import "stury:lib/base/regex"
-import "stury:lib/core/tape"
 import "stury:lib/query"
 
 // RFC 9535 JSONPath compiler, AST, and planner over `stury:lib/query`.
@@ -11,21 +9,6 @@ import "stury:lib/query"
 Compile_Options :: struct {
 	// Maximum nesting depth for parser/planner frames: 0 defaults to `tape.DEFAULT_DEPTH` (10,000).
 	max_depth: int,
-}
-
-Error_Kind :: enum u8 {
-	None,
-	Syntax,
-	Type,
-	Depth,
-	Memory,
-}
-
-// Structured compile error with byte offset into the source query and static message.
-Compile_Error :: struct {
-	kind:    Error_Kind,
-	offset:  int,
-	message: string,
 }
 
 // RFC 9535 §2.4 expression types.
@@ -49,8 +32,6 @@ Segment :: struct {
 	// True when parsed as a bracketed segment with whitespace inside `[ ... ]`, which disqualifies
 	// it from RFC 9535 §2.3.5.1 `singular-query` (`name-segment` / `index-segment` forbid inner S).
 	has_bracket_space: bool,
-	// True when parsed as `.member-name-shorthand` (always singular-eligible if `kind == .Child`).
-	shorthand:         bool,
 }
 
 @(private)
@@ -73,7 +54,6 @@ Selector :: struct {
 	kind:      Selector_Kind,
 	has_start: bool,
 	has_end:   bool,
-	has_step:  bool,
 }
 
 // A query (either root `$` or relative `@` inside a filter expression).
@@ -146,13 +126,10 @@ Expr :: struct {
 // Immutable compiled JSONPath program. Safe to share across concurrent runs.
 Program :: struct {
 	arena:      mem.Dynamic_Arena,
-	allocator:  runtime.Allocator, // arena allocator
-	backing:    runtime.Allocator, // caller allocator for freeing `Program` and `plan`
 	root:       Query,
 	plan:       query.Plan,
-	// Heap used solely to hold any frozen big-int literal constants inside the program.
-	const_heap: query.Heap,
-	has_heap:   bool,
+	fast_shape: Fast_Shape,
+	split_idx:  int,
 }
 
 // Frees `prog` and all memory owned by it (AST, precompiled regexes, plan, constant literals).
@@ -160,11 +137,8 @@ destroy_program :: proc(prog: ^Program) {
 	if prog == nil {
 		return
 	}
-	backing := prog.backing
+	backing := prog.plan.allocator
 	query.destroy_plan(&prog.plan)
-	if prog.has_heap {
-		query.heap_destroy(&prog.const_heap)
-	}
 	mem.dynamic_arena_destroy(&prog.arena)
 	free(prog, backing)
 }
@@ -172,8 +146,3 @@ destroy_program :: proc(prog: ^Program) {
 // RFC 9535 §2.3.3.1 maximum safe integer magnitude: (2^53) - 1.
 @(private)
 MAX_SAFE_INT :: i64(9007199254740991)
-
-@(private)
-compile_depth_limit :: #force_inline proc "contextless" (opts: Compile_Options) -> int {
-	return opts.max_depth if opts.max_depth > 0 else tape.DEFAULT_DEPTH
-}

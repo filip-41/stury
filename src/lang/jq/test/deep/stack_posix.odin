@@ -196,7 +196,7 @@ deep_static_paths_and_embed_prefix_in_one_mib :: proc(t: ^testing.T) {
 			defer jq.destroy_program(prog)
 			if len(errs) > 0 { return false }
 			prov := jq.embed_provider()
-			steps, ok, perr := prov.output_prefix(prov.ctx, rawptr(prog), context.allocator)
+			steps, ok, perr := prov.output_prefix(rawptr(prog), context.allocator)
 			delete(steps)
 			return perr == nil && ok && len(steps) == DEPTH
 		}

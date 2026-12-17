@@ -22,21 +22,21 @@ fast_descend_emit_node :: #force_inline proc(
 	suffix: []Segment,
 	emit: Emit_Proc,
 	data: rawptr,
-) -> Run_End {
+) -> query.Run_End {
 	v, st := query.node_at(h, d, val_at)
 	if h.tainted || st != .Ok {
 		query.release(h, v)
-		return .Tainted if h.tainted else status_to_end(h)
+		return status_to_end(h)
 	}
 	if len(suffix) > 0 {
 		found: bool
-		end: Run_End
-		v, found, end = eval_static_chain_fast(h, v, suffix, true)
+		end: query.Run_End
+		v, found, end = eval_static_chain(h, v, suffix, true, nil, false)
 		if end != .Done || !found {
 			return end
 		}
 	}
-	return fast_emit(h, v, "", emit, data)
+	return fast_emit(h, v, "", emit, data, true)
 }
 
 @(private = "file")
@@ -51,34 +51,27 @@ push_desc_entry :: #force_inline proc(inline_s: ^[64]Desc_Entry, sp: ^int, dyn_s
 }
 
 @(private = "file")
-keys_span_equal :: #force_inline proc "contextless" (src: []u8, src_ptr: [^]u8, a_lo, b_lo: u64, n: u32) -> bool #no_bounds_check {
+raw_spans_equal :: #force_inline proc "contextless" (a, b: [^]u8, n: u32) -> bool #no_bounds_check {
 	if n <= 16 {
-		return tape.raw_key_eq_short(src_ptr[a_lo:], src_ptr[b_lo:], int(n))
+		return tape.raw_key_eq_short(a, b, int(n))
 	}
-	return string(src[a_lo:][:n]) == string(src[b_lo:][:n])
-}
-
-@(private = "file")
-key_matches_target :: #force_inline proc "contextless" (src: []u8, src_ptr: [^]u8, lo: u64, n: u32, target: string, target_ptr: [^]u8) -> bool #no_bounds_check {
-	if n <= 16 {
-		return tape.raw_key_eq_short(src_ptr[lo:], target_ptr, int(n))
-	}
-	return string(src[lo:][:n]) == target
+	return string(a[:n]) == string(b[:n])
 }
 
 @(private)
-run_fast_descend_name :: proc(run: ^Run, root: query.Value, emit: Emit_Proc, data: rawptr) -> (end: Run_End, handled: bool) {
+run_fast_descend_name :: proc(run: ^Run, root: query.Value, emit: Emit_Proc, data: rawptr) -> (end: query.Run_End, handled: bool) {
 	h := run.h
 	segs := run.prog.root.segments
-	prefix := segs[:run.split_idx]
-	target_name := segs[run.split_idx].selectors[0].name
-	suffix := segs[run.split_idx + 1:]
+	split_idx := run.prog.split_idx
+	prefix := segs[:split_idx]
+	target_name := segs[split_idx].selectors[0].name
+	suffix := segs[split_idx + 1:]
 
 	cont_val := root
 	owns_cont := false
 	if len(prefix) > 0 {
 		found: bool
-		cont_val, found, end = eval_static_chain_fast(h, root, prefix, false)
+		cont_val, found, end = eval_static_chain(h, root, prefix, false, nil, false)
 		if end != .Done || !found {
 			return end, true
 		}
@@ -104,8 +97,7 @@ run_fast_descend_name :: proc(run: ^Run, root: query.Value, emit: Emit_Proc, dat
 		return .Done, true
 	}
 
-	raw_depth := u64(run.opts.budget.depth) if run.opts.budget.depth > 0 else u64(query.depth_limit(h))
-	max_frames := u32(max(int(min(raw_depth, u64(1_000_000))) * 4, 4))
+	max_frames := u32(max_eval_frames(run))
 
 	inline_stack: [64]Desc_Entry = ---
 	sp := 1
@@ -116,8 +108,7 @@ run_fast_descend_name :: proc(run: ^Run, root: query.Value, emit: Emit_Proc, dat
 
 	name_len := u32(len(target_name))
 	name_ptr := raw_data(target_name)
-	src := d.doc.src
-	src_ptr := raw_data(src)
+	src_ptr := raw_data(d.doc.src)
 	r := tape.Reader{doc = &d.doc, index = &d.index}
 	alloc := query.heap_allocator(h)
 
@@ -172,8 +163,7 @@ run_fast_descend_name :: proc(run: ^Run, root: query.Value, emit: Emit_Proc, dat
 
 		// Object node: emit matching direct member first (preorder), then descend into child containers.
 		child_depth := entry.depth + 1
-		raw_count := cont.spelling & tape.MAX_CHILDREN
-		fast_ok := raw_count <= 8 && cont.spelling & tape.CONTAINER_PARTIAL == 0
+		fast_ok := (cont.spelling & tape.MAX_CHILDREN) <= 8
 		if fast_ok {
 			key_los: [8]u64 = ---
 			key_ns: [8]u32 = ---
@@ -187,14 +177,14 @@ run_fast_descend_name :: proc(run: ^Run, root: query.Value, emit: Emit_Proc, dat
 				vt := nodes[pos + 1]
 				val_at := pos + 1
 				pos = val_at + (vt.n if vt.kind > .Plain else 1)
-				if kt.role != .Key || (kt.kind != .String && kt.kind != .Plain) || kt.spelling & tape.SPELLING_DECODE != 0 || k_cnt >= 8 {
+				if kt.role != .Key || (kt.kind != .String && kt.kind != .Plain) || kt.spelling & tape.SPELLING_DECODE != 0 {
 					fast_ok = false
 					break
 				}
 				kn := kt.n
 				klo := kt.lo
 				for prev in 0 ..< k_cnt {
-					if key_ns[prev] == kn && keys_span_equal(src, src_ptr, key_los[prev], klo, kn) {
+					if key_ns[prev] == kn && raw_spans_equal(src_ptr[key_los[prev]:], src_ptr[klo:], kn) {
 						fast_ok = false
 						break
 					}
@@ -205,7 +195,7 @@ run_fast_descend_name :: proc(run: ^Run, root: query.Value, emit: Emit_Proc, dat
 				key_los[k_cnt] = klo
 				key_ns[k_cnt] = kn
 				k_cnt += 1
-				if kn == name_len && key_matches_target(src, src_ptr, klo, kn, target_name, name_ptr) {
+				if kn == name_len && raw_spans_equal(src_ptr[klo:], name_ptr, kn) {
 					match_val = tape.Node_Index(val_at)
 				}
 				if vt.kind >= .Array {
@@ -257,7 +247,7 @@ fast_descend_object_slow :: #force_no_inline proc(
 	emit: Emit_Proc,
 	data: rawptr,
 	alloc: runtime.Allocator,
-) -> Run_End {
+) -> query.Run_End {
 	if mat, mp := tape.member(r, tape.Node_Index(at), target_name); mp == .Found {
 		if e := fast_descend_emit_node(h, d, mat, suffix, emit, data); e != .Done {
 			return e

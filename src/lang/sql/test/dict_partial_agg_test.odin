@@ -32,7 +32,7 @@ append_batch_int_str :: proc(slab: ^[dynamic]u8, v: i64) -> tape.Node {
 @(private = "file")
 run_batches_sql :: proc(t: ^testing.T, sql_text: string, batches: []tape.Column_Batch, with_dicts: bool) -> []string {
 	prog, cerr := sql.compile(sql_text)
-	testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+	testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 	defer sql.destroy_program(prog)
 	testing.expect(t, prog.plan.hints.column_agg.active)
 
@@ -43,7 +43,7 @@ run_batches_sql :: proc(t: ^testing.T, sql_text: string, batches: []tape.Column_
 		query.heap_destroy(&h)
 	}
 	run: sql.Run
-	testing.expect_value(t, sql.run_init(&run, prog, &h), sql.Run_End.Done)
+	testing.expect_value(t, sql.run_init(&run, prog, &h), query.Run_End.Done)
 	defer sql.run_destroy(&run)
 
 	col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
@@ -52,9 +52,9 @@ run_batches_sql :: proc(t: ^testing.T, sql_text: string, batches: []tape.Column_
 		if !with_dicts {
 			bc.dicts = nil
 		}
-		testing.expect_value(t, sql.feed_column_batch(&run, &bc), sql.Run_End.Done)
+		testing.expect_value(t, sql.feed_column_batch(&run, &bc), query.Run_End.Done)
 	}
-	testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), sql.Run_End.Done)
+	testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), query.Run_End.Done)
 	return col.rows[:]
 }
 
@@ -177,7 +177,7 @@ sql_dict_partial_groupby_thresholds_and_parity :: proc(t: ^testing.T) {
 		s_col := k_col
 
 		prog, cerr := sql.compile(sql_text)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 		h: query.Heap
 		query.heap_init(&h, context.allocator)
@@ -186,13 +186,13 @@ sql_dict_partial_groupby_thresholds_and_parity :: proc(t: ^testing.T) {
 			query.heap_destroy(&h)
 		}
 		run: sql.Run
-		testing.expect_value(t, sql.run_init(&run, prog, &h), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_init(&run, prog, &h), query.Run_End.Done)
 		defer sql.run_destroy(&run)
 		names := [3]string{"k", "v", "s"}
 		cols := [3][]tape.Node{k_col[:], v_col[:], s_col[:]}
 		dicts := [3]tape.Column_Dict{{nodes = dn[:], ids = k_ids[:]}, {}, {}}
 		b := tape.Column_Batch{format = fmt_json, src = slab[:], names = names[:], cols = cols[:], dicts = dicts[:], nrows = 3}
-		testing.expect_value(t, sql.feed_column_batch(&run, &b), sql.Run_End.Failed)
+		testing.expect_value(t, sql.feed_column_batch(&run, &b), query.Run_End.Failed)
 	}
 }
 
@@ -209,7 +209,7 @@ sql_dict_partial_groupby_bypass_past_080_after_100k_and_parquet_e2e :: proc(t: ^
 		fmt_json := json.as(.Json)
 		sql_text := `SELECT k, COUNT(*) AS n, SUM(v) AS s FROM _ GROUP BY k`
 		prog, cerr := sql.compile(sql_text)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 
 		h: query.Heap
@@ -219,7 +219,7 @@ sql_dict_partial_groupby_bypass_past_080_after_100k_and_parquet_e2e :: proc(t: ^
 			query.heap_destroy(&h)
 		}
 		run: sql.Run
-		testing.expect_value(t, sql.run_init(&run, prog, &h), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_init(&run, prog, &h), query.Run_End.Done)
 		defer sql.run_destroy(&run)
 		when ODIN_TEST {
 			run.dict_bypass_min_rows = 2_000
@@ -248,7 +248,7 @@ sql_dict_partial_groupby_bypass_past_080_after_100k_and_parquet_e2e :: proc(t: ^
 			cols := [2][]tape.Node{k_col, v_col}
 			dicts := [2]tape.Column_Dict{{nodes = dn, ids = k_ids}, {}}
 			b := tape.Column_Batch{format = f, src = slab[:], names = names[:], cols = cols[:], dicts = dicts[:], nrows = nrows}
-			testing.expect_value(t, sql.feed_column_batch(r, &b), sql.Run_End.Done)
+			testing.expect_value(t, sql.feed_column_batch(r, &b), query.Run_End.Done)
 		}
 
 		make_and_feed(t, &run, fmt_json, 1_024, 900, 0, 0)
@@ -274,7 +274,7 @@ sql_dict_partial_groupby_bypass_past_080_after_100k_and_parquet_e2e :: proc(t: ^
 			}
 			return true
 		}
-		testing.expect_value(t, sql.run_finish(&run, cb, &cctx), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_finish(&run, cb, &cctx), query.Run_End.Done)
 		// Total unique groups: 900 + 1,100 + 350 = 2,350; total rows: 1,024 + 1,280 + 512 = 2,816.
 		testing.expect_value(t, cctx.groups, 2_350)
 		testing.expect_value(t, cctx.total, i64(2_816))
@@ -348,7 +348,7 @@ sql_column_batch_owned_names_and_parquet_groupby_uaf_regression :: proc(t: ^test
 			sql_text := fmt.aprintf("SELECT %s, COUNT(*) AS n FROM _ GROUP BY %s ORDER BY %s", col_name, col_name, col_name)
 			defer delete(sql_text)
 			prog, cerr := sql.compile(sql_text, {permissive = true})
-			testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+			testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 			defer sql.destroy_program(prog)
 			testing.expect(t, prog.plan.hints.column_agg.active)
 
@@ -359,7 +359,7 @@ sql_column_batch_owned_names_and_parquet_groupby_uaf_regression :: proc(t: ^test
 				query.heap_destroy(&h)
 			}
 			run: sql.Run
-			testing.expect_value(t, sql.run_init(&run, prog, &h), sql.Run_End.Done)
+			testing.expect_value(t, sql.run_init(&run, prog, &h), query.Run_End.Done)
 			defer sql.run_destroy(&run)
 
 			// Feed two batches whose `names` and `src` slabs are poisoned and freed before `run_finish`.
@@ -390,7 +390,7 @@ sql_column_batch_owned_names_and_parquet_groupby_uaf_regression :: proc(t: ^test
 					dicts  = dicts[:] if use_dicts else nil,
 					nrows  = len(batch_vals),
 				}
-				testing.expect_value(t, sql.feed_column_batch(&run, &b), sql.Run_End.Done)
+				testing.expect_value(t, sql.feed_column_batch(&run, &b), query.Run_End.Done)
 
 				// Poison and free both `names` and `slab` BEFORE `sql.run_finish`.
 				for &ch in transmute([]u8)heap_name { ch = 'X' }
@@ -404,7 +404,7 @@ sql_column_batch_owned_names_and_parquet_groupby_uaf_regression :: proc(t: ^test
 
 			col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 			defer destroy_collected(&col)
-			testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), sql.Run_End.Done)
+			testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), query.Run_End.Done)
 			testing.expect_value(t, len(col.rows), 3)
 			if len(col.rows) == 3 {
 				want0 := fmt.aprintf(`{{"%s":"DE","n":1}}`, col_name); defer delete(want0)
@@ -446,7 +446,7 @@ sql_column_batch_owned_names_and_parquet_groupby_uaf_regression :: proc(t: ^test
 	}
 
 	prog, cerr := stury.sql_compile("SELECT country_code, COUNT(*) AS n FROM _ GROUP BY country_code ORDER BY country_code")
-	testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+	testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 	defer stury.sql_destroy(prog)
 
 	want := make([dynamic]string)

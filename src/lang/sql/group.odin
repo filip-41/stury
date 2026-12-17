@@ -117,7 +117,7 @@ detach_maybe_borrowed :: proc(h: ^query.Heap, v: query.Value) -> (query.Value, q
 }
 
 @(private)
-group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []query.Value) -> Run_End {
+group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []query.Value) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 	run.ec.rows = tuple
@@ -334,7 +334,7 @@ group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []
 
 // Returns the index of the group for `kh`/`keys`, or -1 when absent.
 @(private, require_results)
-group_find :: proc(run: ^Run, gt: ^Group_Table, kh: u64, keys: []query.Value) -> (gi: int, end: Run_End) {
+group_find :: proc(run: ^Run, gt: ^Group_Table, kh: u64, keys: []query.Value) -> (gi: int, end: query.Run_End) {
 	if len(gt.buckets) == 0 {
 		return -1, .Done
 	}
@@ -367,7 +367,7 @@ group_create :: proc(
 	kh: u64,
 	keys: []query.Value,
 	tuple: []query.Value,
-) -> (gi: int, end: Run_End) {
+) -> (gi: int, end: query.Run_End) {
 	h := run.h
 	// Construct the new group entry (including detaching `sample_rows`) before mutating `gt`.
 	entry, eend := make_group_entry(h, s, kh, keys, tuple)
@@ -409,7 +409,7 @@ group_locate_or_create :: proc(
 	kh: u64,
 	keys: []query.Value,
 	tuple: []query.Value,
-) -> (gi: int, end: Run_End) {
+) -> (gi: int, end: query.Run_End) {
 	found_gi, fend := group_find(run, gt, kh, keys)
 	if fend != .Done {
 		return -1, fend
@@ -427,7 +427,7 @@ make_group_entry :: proc(
 	kh: u64,
 	keys: []query.Value,
 	tuple: []query.Value,
-) -> (entry: Group_Entry, end: Run_End) {
+) -> (entry: Group_Entry, end: query.Run_End) {
 	alloc := query.heap_allocator(h)
 	entry.hash = kh
 	if len(keys) > 0 {

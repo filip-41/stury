@@ -63,7 +63,7 @@ run_embed_program :: proc(
 	max_outputs: u64,
 	emit: query.Embed_Emit_Proc,
 	emit_data: rawptr,
-) -> Run_End {
+) -> query.Run_End {
 	if ec.prog == nil || embed_idx < 0 || embed_idx >= len(ec.prog.embeds) {
 		eval_ctx_destroy_err(ec)
 		ec.end = .Failed
@@ -135,7 +135,6 @@ run_embed_program :: proc(
 	err_owned := false
 	req := query.Embed_Run_Request{
 		handle               = ep.handle,
-		provider_ctx         = ep.provider.ctx,
 		h                    = ec.h,
 		input                = input,
 		vars                 = vars,
@@ -150,7 +149,7 @@ run_embed_program :: proc(
 		err_msg              = &err_s,
 		err_msg_owned        = &err_owned,
 	}
-	eend := ep.provider.run(ep.provider.ctx, req, emit, emit_data)
+	eend := ep.provider.run(req, emit, emit_data)
 	if limited {
 		ec_restore_steps_left(ec, rem)
 	}

@@ -38,7 +38,7 @@ eval :: proc(
 	data: rawptr,
 	aux: []Aux_Table = nil,
 	opts := Eval_Options{},
-) -> Run_End {
+) -> query.Run_End {
 	run: Run
 	if init_end := run_init(&run, prog, h, aux, opts); init_end != .Done {
 		run_destroy(&run)
@@ -65,7 +65,7 @@ eval_where :: proc(
 	h: ^query.Heap,
 	row: query.Value,
 	opts := Eval_Options{},
-) -> (matched: bool, end: Run_End) {
+) -> (matched: bool, end: query.Run_End) {
 	if prog == nil || prog.stmt == nil || prog.stmt.where_expr == nil {
 		return true, .Done
 	}
@@ -274,7 +274,7 @@ is_metadata_count_star :: proc(prog: ^Program) -> bool {
 	if s.where_expr != nil || len(s.group_by) > 0 || s.having != nil || len(s.joins) > 0 {
 		return false
 	}
-	if s.from.source != .Main || len(s.from.path) > 0 || !s.has_aggregates || len(s.aggregates) == 0 {
+	if !s.has_from || s.from.source != .Main || len(s.from.path) > 0 || !s.has_aggregates || len(s.aggregates) == 0 {
 		return false
 	}
 	for spec in s.aggregates {
@@ -286,7 +286,7 @@ is_metadata_count_star :: proc(prog: ^Program) -> bool {
 }
 
 // Feeds `n` empty rows directly into an ungrouped `COUNT(*)` `Group_Table` without materializing row documents.
-run_feed_count_star :: proc(run: ^Run, n: u64) -> Run_End {
+run_feed_count_star :: proc(run: ^Run, n: u64) -> query.Run_End {
 	if run == nil || run.h == nil || run.prog == nil || run.prog.stmt == nil || !run.use_groups {
 		return .Failed
 	}
@@ -342,7 +342,7 @@ run_feed_count_star :: proc(run: ^Run, n: u64) -> Run_End {
 }
 
 // Merges worker `src`'s local top-K max-heap into `dst` in deterministic chunk order.
-run_merge_topk :: proc(dst, src: ^Run) -> Run_End {
+run_merge_topk :: proc(dst, src: ^Run) -> query.Run_End {
 	if dst == nil || src == nil || dst.topk_cap <= 0 || src.topk_cap <= 0 {
 		return .Failed
 	}
@@ -419,22 +419,27 @@ expr_safe_for_offset_skip :: proc(e: ^Expr, depth := 0) -> bool {
 	return false
 }
 
-// True when `prog` is a pure streaming `WHERE ... LIMIT K [OFFSET M]` query eligible for
-// wave-parallel execution with ordered coordinator-side OFFSET/LIMIT drain and early wave stop.
-is_parallel_stream_limit :: proc(prog: ^Program) -> bool {
-	if prog == nil || prog.stmt == nil || prog.exec_mode != .Pipeline || prog.uses_facts {
+// True when `prog` is a non-deferred streaming `LIMIT`/`OFFSET` query (no aggregates, GROUP BY, HAVING,
+// DISTINCT, or ORDER BY) whose rows emit immediately as they arrive without end-of-stream buffering.
+is_stream_limit :: proc(prog: ^Program) -> bool {
+	if prog == nil || prog.stmt == nil || prog.exec_mode != .Pipeline {
 		return false
 	}
 	if stmt_is_deferred(prog) {
 		return false
 	}
 	s := prog.stmt
-	if s.has_aggregates || len(s.group_by) > 0 || s.having != nil || s.is_distinct || len(s.order_by) > 0 {
+	return !s.has_aggregates && len(s.group_by) == 0 && s.having == nil &&
+		!s.is_distinct && len(s.order_by) == 0 && (s.has_limit || s.has_offset)
+}
+
+// True when `prog` is a pure streaming `WHERE ... LIMIT K [OFFSET M]` query eligible for
+// wave-parallel execution with ordered coordinator-side OFFSET/LIMIT drain and early wave stop.
+is_parallel_stream_limit :: proc(prog: ^Program) -> bool {
+	if !is_stream_limit(prog) || prog.uses_facts {
 		return false
 	}
-	if !s.has_limit && !s.has_offset {
-		return false
-	}
+	s := prog.stmt
 	if s.limit_param != "" || s.offset_param != "" {
 		return false
 	}
@@ -455,7 +460,7 @@ is_parallel_stream_limit :: proc(prog: ^Program) -> bool {
 }
 
 // Merges worker `src`'s algebraic `Group_Table` into `dst`'s `Group_Table` in deterministic order.
-run_merge_groups :: proc(dst, src: ^Run) -> Run_End {
+run_merge_groups :: proc(dst, src: ^Run) -> query.Run_End {
 	if dst == nil || src == nil || !dst.use_groups || !src.use_groups {
 		return .Failed
 	}
@@ -564,7 +569,7 @@ resolve_limit_param_val :: proc(ec: ^Eval_Ctx, param_name: string, static_val: i
 }
 
 @(private)
-resolve_run_limit_offset :: proc(run: ^Run, s: ^Select_Stmt) -> Run_End {
+resolve_run_limit_offset :: proc(run: ^Run, s: ^Select_Stmt) -> query.Run_End {
 	if s.has_limit {
 		v, ok := resolve_limit_param_val(&run.ec, s.limit_param, s.limit, true)
 		if !ok {
@@ -584,7 +589,7 @@ resolve_run_limit_offset :: proc(run: ^Run, s: ^Select_Stmt) -> Run_End {
 	return .Done
 }
 
-run_init :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, aux: []Aux_Table = nil, opts := Eval_Options{}) -> Run_End {
+run_init :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, aux: []Aux_Table = nil, opts := Eval_Options{}) -> query.Run_End {
 	if run == nil || prog == nil || prog.stmt == nil || h == nil {
 		return .Failed
 	}
@@ -686,7 +691,7 @@ run_destroy :: proc(run: ^Run) {
 }
 
 @(private)
-map_heap_end :: proc "contextless" (h: ^query.Heap) -> Run_End {
+map_heap_end :: proc "contextless" (h: ^query.Heap) -> query.Run_End {
 	if h.tainted {
 		return .Tainted
 	}

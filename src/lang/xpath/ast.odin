@@ -11,20 +11,6 @@ DEFAULT_MAX_STEPS :: u64(10_000_000)
 Expr_Id :: distinct i32
 NO_EXPR :: Expr_Id(-1)
 
-Compile_Error_Kind :: enum u8 {
-	None,
-	Syntax,
-	Semantic,
-	Depth,
-	Memory,
-}
-
-Compile_Error :: struct {
-	kind:    Compile_Error_Kind,
-	offset:  int,
-	message: string,
-}
-
 Ns_Binding :: struct {
 	prefix: string,
 	uri:    string,

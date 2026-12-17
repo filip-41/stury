@@ -440,7 +440,7 @@ bench_spine :: proc(c: ^Spine_Case) -> u64 {
 		coalesce_emit         = true,
 		spine_collect_compact = c.collect_compact,
 		fast_json_each        = c.fast_json_each,
-		emit_spine_length     = spine_emit_total if c.emit_total else nil,
+		emit_total            = spine_emit_total if c.emit_total else nil,
 		emit                  = {fn = hash_emit_fn, data = &sink},
 	}
 	res := engine.execute(&c.pl.contract, &c.dec, c.src, opts)
@@ -463,7 +463,7 @@ parity_spine :: proc(c: ^Spine_Case) -> string {
 		coalesce_emit         = true,
 		spine_collect_compact = c.collect_compact,
 		fast_json_each        = c.fast_json_each,
-		emit_spine_length     = spine_emit_total if c.emit_total else nil,
+		emit_total            = spine_emit_total if c.emit_total else nil,
 		emit                  = {fn = hash_emit_fn, data = &sink},
 	}
 	res := engine.execute(&c.pl.contract, &c.dec, c.src, opts)

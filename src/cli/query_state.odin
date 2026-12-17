@@ -420,7 +420,9 @@ base_session_config :: proc(sh: ^Shared_Query_State, o: ^Options, balloc: runtim
 @(private)
 shared_query_init_jsonpath :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stury.Jsonpath_Program, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> ^Shared_Query_State {
 	sh, balloc := shared_query_alloc_base(o, cfg, osink, stderr_w, alloc)
-	stury.session_init_jsonpath(&sh.session, prog, base_session_config(sh, o, balloc), alloc)
+	scfg := base_session_config(sh, o, balloc)
+	scfg.fast_json = fast_json_mode_of(o, cfg)
+	stury.session_init_jsonpath(&sh.session, prog, scfg, alloc)
 	return sh
 }
 

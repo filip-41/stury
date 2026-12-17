@@ -30,17 +30,17 @@ expect_parallel_merge :: proc(
 	v2, _ := query.document_value(&h2, d2, true); defer query.release(&h2, v2)
 
 	r1, r2: sql.Run
-	testing.expect_value(t, sql.run_init(&r1, prog, &h1, nil), sql.Run_End.Done, loc = loc)
-	testing.expect_value(t, sql.run_init(&r2, prog, &h2, nil), sql.Run_End.Done, loc = loc)
+	testing.expect_value(t, sql.run_init(&r1, prog, &h1, nil), query.Run_End.Done, loc = loc)
+	testing.expect_value(t, sql.run_init(&r2, prog, &h2, nil), query.Run_End.Done, loc = loc)
 	defer sql.run_destroy(&r1)
 	defer sql.run_destroy(&r2)
-	testing.expect_value(t, sql.run_doc(&r1, v1, is_framed_row = false, emit = nil, data = nil), sql.Run_End.Done, loc = loc)
-	testing.expect_value(t, sql.run_doc(&r2, v2, is_framed_row = false, emit = nil, data = nil), sql.Run_End.Done, loc = loc)
-	testing.expect_value(t, sql.run_merge_groups(&r1, &r2), sql.Run_End.Done, loc = loc)
+	testing.expect_value(t, sql.run_doc(&r1, v1, is_framed_row = false, emit = nil, data = nil), query.Run_End.Done, loc = loc)
+	testing.expect_value(t, sql.run_doc(&r2, v2, is_framed_row = false, emit = nil, data = nil), query.Run_End.Done, loc = loc)
+	testing.expect_value(t, sql.run_merge_groups(&r1, &r2), query.Run_End.Done, loc = loc)
 
 	mcol := Collected{h = &h1, alloc = context.allocator}
 	defer destroy_collected(&mcol)
-	testing.expect_value(t, sql.run_finish(&r1, collect_cb, &mcol), sql.Run_End.Done, loc = loc)
+	testing.expect_value(t, sql.run_finish(&r1, collect_cb, &mcol), query.Run_End.Done, loc = loc)
 	testing.expect_value(t, len(mcol.rows), len(want), loc = loc)
 	for i in 0 ..< min(len(mcol.rows), len(want)) {
 		testing.expect_value(t, mcol.rows[i], want[i], loc = loc)
@@ -75,12 +75,12 @@ sql_median_aggregate :: proc(t: ^testing.T) {
 
 	// Parallel merge eligibility: MEDIAN(v) is parallel-mergeable; MEDIAN(DISTINCT v) is not.
 	p1, e1 := sql.compile("SELECT g, MEDIAN(v) FROM _ GROUP BY g")
-	testing.expect_value(t, e1.kind, sql.Error_Kind.None)
+	testing.expect_value(t, e1.kind, query.Compile_Error_Kind.None)
 	defer sql.destroy_program(p1)
 	testing.expect(t, sql.is_parallel_algebraic_group(p1))
 
 	p2, e2 := sql.compile("SELECT g, MEDIAN(DISTINCT v) FROM _ GROUP BY g")
-	testing.expect_value(t, e2.kind, sql.Error_Kind.None)
+	testing.expect_value(t, e2.kind, query.Compile_Error_Kind.None)
 	defer sql.destroy_program(p2)
 	testing.expect(t, !sql.is_parallel_algebraic_group(p2))
 
@@ -157,7 +157,7 @@ sql_union_and_union_all :: proc(t: ^testing.T) {
 		{"SELECT a, $u1 FROM 'u1.ndjson' LIMIT 1", "u1.ndjson", false, 0, "$param reference must leave aux unbounded"},
 	}) {
 		p, e := sql.compile(tc.sql)
-		testing.expect_value(t, e.kind, sql.Error_Kind.None)
+		testing.expect_value(t, e.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(p)
 		n, ok := query.aux_named_for(&p.doc_plan, tc.name)
 		if tc.has_cap {
@@ -391,7 +391,7 @@ sql_intersect_and_except :: proc(t: ^testing.T) {
 		`SELECT a FROM 'u1.ndjson' EXCEPT SELECT a FROM 'u2.ndjson' LIMIT 10`,
 	}) {
 		p, e := sql.compile(q)
-		testing.expect_value(t, e.kind, sql.Error_Kind.None)
+		testing.expect_value(t, e.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(p)
 		n1, ok1 := query.aux_named_for(&p.doc_plan, "u1.ndjson")
 		testing.expect(t, ok1 && !n1.has_max_records, q)
@@ -428,10 +428,10 @@ sql_func_error_messages :: proc(t: ^testing.T) {
 
 	for c in cases {
 		p, cerr := sql.compile(c.sql)
-		defer sql.destroy_compile_error(&cerr)
+		defer query.destroy_compile_error(&cerr)
 		defer sql.destroy_program(p)
 		testing.expect(t, p == nil, c.sql)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.Semantic)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.Semantic)
 		testing.expect(t, cerr.message_owned, c.sql)
 		testing.expect_value(t, cerr.message, c.want_msg)
 	}
@@ -439,7 +439,7 @@ sql_func_error_messages :: proc(t: ^testing.T) {
 	// Substring check: unknown-function errors retain "unknown SQL function".
 	{
 		p, cerr := sql.compile(`SELECT NO_SUCH_FN(x) FROM _`)
-		defer sql.destroy_compile_error(&cerr)
+		defer query.destroy_compile_error(&cerr)
 		defer sql.destroy_program(p)
 		testing.expect(t, strings.contains(cerr.message, "unknown SQL function"))
 		testing.expect(t, strings.contains(cerr.message, "NO_SUCH_FN"))

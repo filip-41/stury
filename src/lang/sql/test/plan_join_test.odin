@@ -116,11 +116,11 @@ compose_sql_plan_runtime_sync_and_safety :: proc(t: ^testing.T) {
 			src       = `SELECT id, name FROM _`,
 			allocator = alloc,
 		})
-		testing.expect_value(t, eerr.kind, query.Embed_Error_Kind.None)
+		testing.expect_value(t, eerr.kind, query.Compile_Error_Kind.None)
 		defer query.destroy_embed_program(&ep)
 		name_step := [1]tape.Step{tape.Name("name")}
 		out_p := [1]query.Demand_Path{{steps = name_step[:], grain = .Whole}}
-		cplan, cok := prov.compose_plan(prov.ctx, ep.handle, {mode = .Partial, paths = out_p[:], facts = true}, nil, alloc)
+		cplan, cok := prov.compose_plan(ep.handle, {mode = .Partial, paths = out_p[:], facts = true}, nil, alloc)
 		testing.expect(t, cok)
 		defer query.destroy_plan(&cplan)
 		testing.expect(t, cplan.main.facts)
@@ -273,7 +273,7 @@ where_pushdown_into_from_jq_and_jsonpath :: proc(t: ^testing.T) {
 	// Preserve `saw_str_num_cmp` and `plan.doc_plan` demands when predicate is pushed into `embed_where`.
 	{
 		prog, cerr := sql.compile(`SELECT id FROM ~jq('.items[]') WHERE p = 10`, {embed = &reg})
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 
 		testing.expect(t, prog.stmt.embed_where != nil)
@@ -294,10 +294,10 @@ where_pushdown_into_from_jq_and_jsonpath :: proc(t: ^testing.T) {
 		col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_collected(&col)
 		run: sql.Run
-		testing.expect_value(t, sql.run_init(&run, prog, &h), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_init(&run, prog, &h), query.Run_End.Done)
 		defer sql.run_destroy(&run)
-		testing.expect_value(t, sql.run_doc(&run, root, false, collect_cb, &col), sql.Run_End.Done)
-		testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_doc(&run, root, false, collect_cb, &col), query.Run_End.Done)
+		testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), query.Run_End.Done)
 		testing.expect(t, sql.run_saw_str_num_cmp(&run))
 		testing.expect_value(t, len(col.rows), 1)
 		if len(col.rows) == 1 {

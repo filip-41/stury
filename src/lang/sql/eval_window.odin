@@ -90,7 +90,7 @@ win_effective_frame :: proc "contextless" (over: ^Window_Spec) -> (mode: Frame_M
 }
 
 @(private = "file")
-eval_rows_bound :: proc(run: ^Run, bound: Frame_Bound, i, P: int, is_start: bool) -> (idx: i64, end_res: Run_End) {
+eval_rows_bound :: proc(run: ^Run, bound: Frame_Bound, i, P: int, is_start: bool) -> (idx: i64, end_res: query.Run_End) {
 	switch bound.kind {
 	case .Unbounded_Preceding:
 		return 0 if is_start else -1, .Done
@@ -132,7 +132,7 @@ eval_range_bound :: proc(
 	ord_keys: [][]query.Value,
 	peer_start, peer_end: []int,
 	i: int,
-) -> (idx: int, end_res: Run_End) {
+) -> (idx: int, end_res: query.Run_End) {
 	P := len(part)
 	h := run.h
 	switch bound.kind {
@@ -207,7 +207,7 @@ compute_frame_bounds :: proc(
 	ord_keys: [][]query.Value,
 	peer_start, peer_end: []int,
 	i: int,
-) -> (lo, hi: int, end_res: Run_End) {
+) -> (lo, hi: int, end_res: query.Run_End) {
 	P := len(part)
 	if mode == .Rows {
 		lo_i, s_end := eval_rows_bound(run, fstart, i, P, is_start = true)
@@ -239,7 +239,7 @@ win_sort_compare :: proc(
 	part_keys: [][]query.Value,
 	ord_keys: [][]query.Value,
 	a_idx, b_idx: int,
-) -> (cmp: int, end: Run_End) {
+) -> (cmp: int, end: query.Run_End) {
 	if !tick_step(&run.ec) {
 		return 0, run.ec.end
 	}
@@ -316,7 +316,7 @@ eval_win_agg_partition :: proc(
 	ord_keys: [][]query.Value,
 	peer_start, peer_end: []int,
 	out_vals: [][]query.Value,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 	P := len(part)
@@ -487,7 +487,7 @@ eval_one_window :: proc(
 	wi: int,
 	inputs: []Win_Row_Input,
 	out_vals: [][]query.Value,
-) -> Run_End {
+) -> query.Run_End {
 	n := len(inputs)
 	if n == 0 {
 		return .Done
@@ -573,7 +573,7 @@ eval_one_window :: proc(
 			ord_keys:  [][]query.Value,
 		}
 		wctx := Win_Sort_Ctx{run = run, over = over, part_keys = part_keys, ord_keys = ord_keys}
-		cmp :: proc(raw: rawptr, a, b: int) -> (int, Run_End) {
+		cmp :: proc(raw: rawptr, a, b: int) -> (int, query.Run_End) {
 			c := (^Win_Sort_Ctx)(raw)
 			return win_sort_compare(c.run, c.over, c.part_keys, c.ord_keys, a, b)
 		}
@@ -802,7 +802,7 @@ eval_all_windows :: proc(
 	s: ^Select_Stmt,
 	inputs: []Win_Row_Input,
 	out_vals: [][]query.Value,
-) -> Run_End {
+) -> query.Run_End {
 	for spec, wi in s.windows {
 		if end := eval_one_window(run, spec, wi, inputs, out_vals); end != .Done {
 			return end
@@ -819,7 +819,7 @@ emit_windowed_rows :: proc(
 	inputs: []Win_Row_Input,
 	emit: Emit_Proc,
 	data: rawptr,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 	n := len(inputs)

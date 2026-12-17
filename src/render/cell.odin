@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:math"
 import "core:simd"
 import "core:unicode/utf8"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -256,14 +257,14 @@ append_compact_json :: proc(dst: ^[dynamic]u8, doc: ^tape.Document, root: tape.N
 		if s.key != tape.NO_NODE {
 			buf: [write.NUMBER_ROOM]u8 = ---
 			ks, clean := key_scalar_text(&w, s.key, &buf) or_return
-			(append_json_raw_quoted(dst, ks) if clean else append_json_quoted(dst, ks)) or_return
+			(append_json_raw_quoted(dst, ks) if clean else spell.append_quoted_escaped(dst, ks, '"')) or_return
 			append(dst, u8(':')) or_return
 		} else if s.cell {
 			ks, ok := write.text_of_token(&w, w.cell)
 			if !ok {
 				return no_text_err(&w, s.node)
 			}
-			append_json_quoted(dst, ks) or_return
+			spell.append_quoted_escaped(dst, ks, '"') or_return
 			append(dst, u8(':')) or_return
 		}
 		switch doc.nodes[s.node].kind {
@@ -281,7 +282,7 @@ append_compact_json :: proc(dst: ^[dynamic]u8, doc: ^tape.Document, root: tape.N
 			if !ok {
 				return no_text_err(&w, s.node)
 			}
-			append_json_quoted(dst, str) or_return
+			spell.append_quoted_escaped(dst, str, '"') or_return
 		case .Bytes:
 			encoded, ok := write.bytes_base64(&w, s.node)
 			if !ok {
@@ -301,46 +302,6 @@ append_json_raw_quoted :: proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocato
 	}
 	append(dst, u8('"')) or_return
 	append(dst, s) or_return
-	append(dst, u8('"')) or_return
-	return nil
-}
-
-@(private = "file", require_results)
-append_json_quoted :: proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
-	b := transmute([]u8)s
-	if len(b) > max(int) - 2 - len(dst) {
-		return .Out_Of_Memory
-	}
-	append(dst, u8('"')) or_return
-	run := 0
-	for c, i in b {
-		if c >= 0x20 && c != '"' && c != '\\' && c != 0x7f {
-			continue
-		}
-		if i > run {
-			append(dst, ..b[run:i]) or_return
-		}
-		esc: string
-		switch c {
-		case '"':  esc = `\"`
-		case '\\': esc = `\\`
-		case '\b': esc = `\b`
-		case '\f': esc = `\f`
-		case '\n': esc = `\n`
-		case '\r': esc = `\r`
-		case '\t': esc = `\t`
-		}
-		if len(esc) > 0 {
-			append(dst, esc) or_return
-		} else {
-			u := [6]u8{'\\', 'u', '0', '0', HEX_DIGITS[c >> 4], HEX_DIGITS[c & 0xF]}
-			append(dst, ..u[:]) or_return
-		}
-		run = i + 1
-	}
-	if run < len(b) {
-		append(dst, ..b[run:]) or_return
-	}
 	append(dst, u8('"')) or_return
 	return nil
 }

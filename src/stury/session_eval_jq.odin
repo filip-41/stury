@@ -195,7 +195,7 @@ session_eval_jq_each_count :: proc(ctx: rawptr, doc: ^tape.Document, meta: engin
 }
 
 @(private)
-session_emit_jq_spine_length :: proc(ctx: rawptr, total: u64, emit: engine.Emitter) -> engine.Exec_Error {
+session_emit_jq_total :: proc(ctx: rawptr, total: u64, emit: engine.Emitter) -> engine.Exec_Error {
 	w := (^Query_Worker)(ctx)
 	if w == nil || w.session == nil { return .No_Memory }
 	s := w.session
@@ -205,6 +205,7 @@ session_emit_jq_spine_length :: proc(ctx: rawptr, total: u64, emit: engine.Emitt
 		return perr
 	}
 	w.out_count = 1
+	w.last_falsy = false
 	val := query.int_value(i64(total)) if total <= u64(max(i64)) else query.double_value(f64(total))
 	ee := emit_session_value(w, val, {}, emit)
 	if !((ee == .None || ee == .Stopped) && !s.track_exit_status && !w.nul_err) {
@@ -254,7 +255,10 @@ eval_jq_pred_with :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.Re
 		}
 		return ps.matched, .None
 	}
-	if ee == .Failed && s.lang == .Jq && s.hooks.on_record_err != nil {
+	if ee == .Failed && s.pred_is_fold && w.err_query_kind != .Exceeded {
+		return false, .Tainted
+	}
+	if ee == .Failed && !s.pred_is_fold && s.lang == .Jq && s.hooks.on_record_err != nil {
 		if s.hooks.on_record_err(s.hooks.ctx, w, meta, true) {
 			return false, .None
 		}
@@ -351,13 +355,13 @@ session_eval_spine_collect :: proc(ctx: rawptr, _: ^tape.Document, item_outputs:
 
 // ---- JSONPath evaluation
 
-session_eval_jp_value :: proc(cur_w: ^Query_Worker, inp: query.Value, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+session_eval_jp_value :: proc(cur_w: ^Query_Worker, inp: query.Value, meta: engine.Record_Meta, emit: engine.Emitter, use_each := false) -> engine.Exec_Error {
 	session_reset_worker_errs(cur_w)
 	s := cur_w.session
 	was_unwritten := s.hooks.pre_eval_mark(s.hooks.ctx, cur_w) if s.hooks.pre_eval_mark != nil else false
 	cur_w.jp_bridge = {w = cur_w, meta = meta, emit = emit}
 	defer cur_w.jp_bridge = {}
-	end := jsonpath.run_value(&cur_w.jp_run, inp, proc(d: rawptr, val: query.Value, norm_path: string) -> bool {
+	jp_emit_cb :: proc(d: rawptr, val: query.Value, norm_path: string) -> bool {
 		b := (^Eval_Bridge)(d)
 		defer query.release(&b.w.h, val)
 		vt := query.type_of(val)
@@ -368,7 +372,8 @@ session_eval_jp_value :: proc(cur_w: ^Query_Worker, inp: query.Value, meta: engi
 			return false
 		}
 		return true
-	}, &cur_w.jp_bridge)
+	}
+	end := jsonpath.run_each(&cur_w.jp_run, inp, jp_emit_cb, &cur_w.jp_bridge) if use_each else jsonpath.run_value(&cur_w.jp_run, inp, jp_emit_cb, &cur_w.jp_bridge)
 	ret := cur_w.jp_bridge.err
 	if ret == .None {
 		switch end {
@@ -402,9 +407,8 @@ session_eval_jp_value :: proc(cur_w: ^Query_Worker, inp: query.Value, meta: engi
 	return ret
 }
 
-@(private)
-session_eval_jp_doc :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
-	w := (^Query_Worker)(ctx)
+@(private = "file")
+eval_jp_with :: proc(w: ^Query_Worker, use_each: bool, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 	if w == nil { return .No_Memory }
 	s := w.session
 	if perr := prepare_worker_doc(w, doc, meta); perr != .None {
@@ -420,5 +424,15 @@ session_eval_jp_doc :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Recor
 		}
 	}
 	defer query.release(&w.h, inp)
-	return session_eval_jp_value(w, inp, meta, emit)
+	return session_eval_jp_value(w, inp, meta, emit, use_each)
+}
+
+@(private)
+session_eval_jp_doc :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+	return eval_jp_with((^Query_Worker)(ctx), false, doc, meta, emit)
+}
+
+@(private)
+session_eval_jp_each :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+	return eval_jp_with((^Query_Worker)(ctx), true, doc, meta, emit)
 }

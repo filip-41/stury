@@ -35,7 +35,7 @@ FORMAT_CODECS = {
 }
 QUERY_FRONTENDS = {"lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath"}
 RENDER = "render"
-RENDER_ALLOWED_LIB = {"lib/core/tape", "lib/ops/write"}
+RENDER_ALLOWED_LIB = {"lib/base/spell", "lib/core/tape", "lib/ops/write"}
 TOP_EDGES = {
     "stury": {"engine", "lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath"},
     "engine": {RENDER},
@@ -58,6 +58,8 @@ TEMP_ALLOC_RE = re.compile(r"\bcontext\.temp_allocator\b")
 DEADLINE_RE = re.compile(r"\b(?:testkit|util)\.deadline\(t\)")
 TOP_VAR_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:(?!:)")
 RODATA_ATTR_RE = re.compile(r"@\([^)]*\brodata\b")
+ROUTE_FMT_ID_RE = re.compile(r"\bentry\.(?:id|family)\b")
+ROUTE_LANG_RE = re.compile(r"\b(?:jq|jsonpath|sql|xpath)\b", re.IGNORECASE)
 ALLOWED_LIBRARY_GLOBALS = frozenset({
     ("lib/base/kernel/tier_amd64.odin", "cached_tier"),
     ("lib/core/tape/reserve_unix.odin", "cached_page_size"),
@@ -199,6 +201,11 @@ def check_layers(root: Path = REPO_ROOT) -> list[str]:
             bad.append(f"{rel_file}: {src} may not use context.temp_allocator")
         if check_stdlib:
             bad.extend(_check_mutable_globals(rel_file, stripped))
+        if rel_file == "src/engine/route.odin":
+            if m := ROUTE_FMT_ID_RE.search(stripped):
+                bad.append(f"{rel_file}: route.odin must branch on format capabilities, not '{m.group(0)}'")
+            if m := ROUTE_LANG_RE.search(stripped):
+                bad.append(f"{rel_file}: route.odin must stay frontend-agnostic (found '{m.group(0)}')")
     return bad
 
 

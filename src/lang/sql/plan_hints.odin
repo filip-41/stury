@@ -303,6 +303,130 @@ extract_column_agg_hint :: proc(prog: ^Program, plan: ^query.Plan, out_alloc: ru
 	return nil
 }
 
+@(private = "file")
+sql_expr_uses_row_col :: proc "contextless" (e: ^Expr, depth := 0) -> bool {
+	if e == nil || depth > 64 {
+		return depth > 64
+	}
+	#partial switch e.kind {
+	case .Literal, .Param:
+		return false
+	case .Path:
+		return e.alias_ref < 0
+	case .Call:
+		if e.over != nil {
+			return true
+		}
+		if is_agg_func(e.func_kind) {
+			return false
+		}
+		for a in e.list {
+			if sql_expr_uses_row_col(a, depth + 1) { return true }
+		}
+		return false
+	case .Unary, .Is_Null, .Is_Bool, .Cast:
+		return sql_expr_uses_row_col(e.a, depth + 1)
+	case .Binary, .Like:
+		return sql_expr_uses_row_col(e.a, depth + 1) || sql_expr_uses_row_col(e.b, depth + 1)
+	case .Between:
+		return sql_expr_uses_row_col(e.a, depth + 1) || sql_expr_uses_row_col(e.b, depth + 1) || sql_expr_uses_row_col(e.c, depth + 1)
+	case .In_List:
+		if sql_expr_uses_row_col(e.a, depth + 1) { return true }
+		for a in e.list {
+			if sql_expr_uses_row_col(a, depth + 1) { return true }
+		}
+		return false
+	case .Case:
+		if sql_expr_uses_row_col(e.a, depth + 1) || sql_expr_uses_row_col(e.b, depth + 1) { return true }
+		for w in e.whens {
+			if sql_expr_uses_row_col(w.cond, depth + 1) || sql_expr_uses_row_col(w.then, depth + 1) { return true }
+		}
+		return false
+	case:
+		return true
+	}
+}
+
+@(private = "file")
+extract_sql_where_cond :: proc(
+	prog: ^Program,
+	where_expr: ^Expr,
+	strict_cols: bool,
+	scratch, out_alloc: runtime.Allocator,
+) -> (cw: query.Conditional_Whole, ok: bool, err: runtime.Allocator_Error) {
+	if where_expr == nil {
+		return {}, false, nil
+	}
+	pds := Demand_Set{prog = prog, scratch = scratch, max_depth = DEFAULT_MAX_DEPTH}
+	pds.main.paths.allocator = scratch
+	pds.main_doc.paths.allocator = scratch
+	pds.aux.allocator = scratch
+	pds.embeds.allocator = scratch
+	pds.extra_serial.allocator = scratch
+	slots := make([]Source_Collector, 1, scratch) or_return
+	slots[0].paths.allocator = scratch
+	ptmap := Table_Need_Map{stmt = prog.stmt, slots = slots}
+	collect_expr_demands(&pds, &ptmap, where_expr, .Whole)
+	if pds.err != nil {
+		return {}, false, pds.err
+	}
+	pdem := finalize_collector(&slots[0], out_alloc) or_return
+	if pdem.mode != .Partial {
+		query.destroy_source_demand(&pdem)
+		return {}, false, nil
+	}
+	cw = {active = true, pred_demand = pdem}
+	if cmp, cmp_ok := extract_sql_simple_compare(where_expr, strict_cols, out_alloc); cmp_ok {
+		cw.cmp = cmp
+	}
+	return cw, true, nil
+}
+
+@(private = "file", require_results)
+extract_sql_fold_hint :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: runtime.Allocator) -> runtime.Allocator_Error {
+	s := prog.stmt
+	if prog.exec_mode != .Pipeline || prog.uses_facts || stmt_is_deferred(prog) {
+		return nil
+	}
+	if !s.has_from || s.from.source != .Main || len(s.from.path) > 0 || len(s.joins) > 0 || len(s.group_by) > 0 ||
+	   s.having != nil || len(s.ctes) > 0 || len(s.set_branches) > 0 || s.has_windows ||
+	   len(s.named_windows) > 0 || len(s.windows) > 0 || s.has_expr_subquery {
+		return nil
+	}
+	if !s.has_aggregates || len(s.aggregates) == 0 {
+		return nil
+	}
+	for spec in s.aggregates {
+		if spec.kind != .Count_Star || spec.is_distinct || spec.arg != nil {
+			return nil
+		}
+	}
+	for item in s.items {
+		if item.kind != .Expr || sql_expr_uses_row_col(item.expr) {
+			return nil
+		}
+	}
+	for oi in s.order_by {
+		if oi.ordinal == 0 && sql_expr_uses_row_col(oi.expr) {
+			return nil
+		}
+	}
+	if s.where_expr == nil {
+		plan.hints.fold = {kind = .Count, source = .Records, has_tail = true}
+		return nil
+	}
+	cw, cw_ok := extract_sql_where_cond(prog, s.where_expr, !prog.permissive, scratch, out_alloc) or_return
+	if cw_ok {
+		cw_ptr, perr := new_clone(cw, out_alloc)
+		if perr != nil {
+			query.destroy_conditional_whole(&cw, out_alloc)
+			return perr
+		}
+		plan.hints.fold = {kind = .Count_If, source = .Records, pred = cw_ptr, has_tail = true}
+	}
+	return nil
+}
+
 @(private)
 extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: runtime.Allocator) -> runtime.Allocator_Error {
 	s := prog.stmt
@@ -316,6 +440,7 @@ extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_all
 		}
 	}
 	extract_column_agg_hint(prog, plan, out_alloc) or_return
+	extract_sql_fold_hint(prog, plan, scratch, out_alloc) or_return
 	if prog.exec_mode != .Row_Stream || s.from.source != .Main || len(s.from.path) > 0 || len(s.joins) > 0 {
 		return nil
 	}
@@ -355,28 +480,9 @@ extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_all
 
 	// `Conditional_Whole` for `SELECT * FROM _ WHERE <pred>`.
 	if prog.is_select_star && s.where_expr != nil {
-		pds := Demand_Set{prog = prog, scratch = scratch, max_depth = DEFAULT_MAX_DEPTH}
-		pds.main.paths.allocator = scratch
-		pds.main_doc.paths.allocator = scratch
-		pds.aux.allocator = scratch
-		pds.embeds.allocator = scratch
-		pds.extra_serial.allocator = scratch
-		slots := make([]Source_Collector, 1, scratch) or_return
-		slots[0].paths.allocator = scratch
-		ptmap := Table_Need_Map{stmt = s, slots = slots}
-		collect_expr_demands(&pds, &ptmap, s.where_expr, .Whole)
-		if pds.err != nil {
-			return pds.err
-		}
-		pdem := finalize_collector(&slots[0], out_alloc) or_return
-		if pdem.mode == .Partial {
-			plan.hints.conditional.active = true
-			plan.hints.conditional.pred_demand = pdem
-			if cmp, ok := extract_sql_simple_compare(s.where_expr, strict_cols, out_alloc); ok {
-				plan.hints.conditional.cmp = cmp
-			}
-		} else {
-			query.destroy_source_demand(&pdem)
+		cw, cw_ok := extract_sql_where_cond(prog, s.where_expr, strict_cols, scratch, out_alloc) or_return
+		if cw_ok {
+			plan.hints.conditional = cw
 		}
 	}
 	return nil
@@ -492,38 +598,7 @@ static_paths :: proc(prog: ^Program, allocator := context.allocator, include_sin
 		return nil, nil
 	}
 
-	kept := make([dynamic]query.Demand_Path, 0, len(raw), scratch) or_return
-	for p in raw {
-		if len(p.steps) == 0 {
-			continue
-		}
-		dup := false
-		for k in kept {
-			if tape.steps_equal(k.steps, p.steps) {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			append(&kept, p) or_return
-		}
-	}
-	if len(kept) == 0 {
-		return nil, nil
-	}
-	out := make([]query.Demand_Path, len(kept), allocator) or_return
-	for p, i in kept {
-		cloned, cerr := slice.clone(p.steps, allocator)
-		if cerr != nil {
-			for j in 0 ..< i {
-				delete(out[j].steps, allocator)
-			}
-			delete(out, allocator)
-			return nil, cerr
-		}
-		out[i] = {steps = cloned, grain = .Whole}
-	}
-	return out, nil
+	return query.dedupe_clone_demand_paths(raw[:], scratch, allocator)
 }
 
 @(private = "file")
@@ -564,7 +639,7 @@ collect_static_stmt :: proc(prog: ^Program, out: ^[dynamic]query.Demand_Path, st
 			t0_wrap_col = stmt.from.col_aliases[0]
 		}
 		if ep.provider.static_paths != nil {
-			ep_paths := ep.provider.static_paths(ep.provider.ctx, ep.handle, scratch) or_return
+			ep_paths := ep.provider.static_paths(ep.handle, scratch) or_return
 			for ep_p in ep_paths {
 				if len(ep_p.steps) == 0 { continue }
 				comb := make([]tape.Step, len(base_pfx) + len(ep_p.steps), scratch) or_return
@@ -574,7 +649,7 @@ collect_static_stmt :: proc(prog: ^Program, out: ^[dynamic]query.Demand_Path, st
 			}
 		}
 		if ep.provider.output_prefix != nil {
-			opfx, ok := ep.provider.output_prefix(ep.provider.ctx, ep.handle, scratch) or_return
+			opfx, ok := ep.provider.output_prefix(ep.handle, scratch) or_return
 			if ok {
 				comb := make([]tape.Step, len(base_pfx) + len(opfx), scratch) or_return
 				copy(comb[:len(base_pfx)], base_pfx)
@@ -724,7 +799,7 @@ collect_static_expr :: proc(
 					}
 				}
 				if ok_base {
-					ep_paths := ep.provider.static_paths(ep.provider.ctx, ep.handle, scratch) or_return
+					ep_paths := ep.provider.static_paths(ep.handle, scratch) or_return
 					for ep_p in ep_paths {
 						if len(ep_p.steps) == 0 { continue }
 						comb := make([]tape.Step, len(base) + len(ep_p.steps), scratch) or_return

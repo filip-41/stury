@@ -374,7 +374,7 @@ run_query_into :: proc(
 	sh.rctx = rctx
 
 	to_is_yaml := o.has_to && to_ok && to_e.family == .Yaml
-	sql_budget_serial := o.sql && sql_prog != nil && sql_prog.exec_mode == .Pipeline && (o.budget.steps > 0 || o.budget.memory > 0)
+	sql_budget_serial := stury.session_needs_serial_pipeline(&sh.session, o.budget)
 	sql_par_merge := o.sql && stury.sql_is_parallel_merge_pipeline(sql_prog)
 	parallel_allowed := o.threads != 1 && !sql_budget_serial && (!cfg.to_tabular || sql_par_merge || can_direct_tabular(o, cfg, o.to_spec)) && !cfg.one_doc && !cfg.to_columnar && !to_is_yaml && cfg.to_render == .None && !o.unbuffered && !o.skip_bad && o.quarantine == ""
 	parallel_min_bytes := parallel_min_bytes_of(o)
@@ -575,57 +575,24 @@ run_query_into :: proc(
 			sp0, _ := detect_file_spec(o, paths[0] if len(paths) > 0 else "-", alloc)
 			extra := aux_set_source_facts(sh) + (paths_source_facts(o, paths, alloc) if !o.raw_input else {})
 			cfg.watch_dropped_facts = watch_facts_for(o, cfg, nil, extra)
-			raw_code := run_jq_inputs_loop(o, cfg, plan_ptr, sh, worker, osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache, rctx = rctx) if is_inputs_loop else
-				run_jq_special(o, cfg, plan_ptr, sh, worker, osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache, rctx = rctx)
+			raw_code := EXIT_OK
+			handled_fold := false
+			stdin_fb: Input_View
+			has_stdin_fb := false
+			defer if has_stdin_fb { input_view_release(&stdin_fb) }
+			if o.slurp && !o.stream && !o.stream_errors && !o.raw_input && !o.skip_bad && !needs_provenance(o) && len(paths) == 1 && plan_ptr != nil && plan_ptr.hints.fold.kind != .None && plan_ptr.hints.fold.source == .Records {
+				raw_code, handled_fold = try_run_slurp_fold(o, cfg, plan_ptr, sh, worker, osink, emit, &pin, paths, stdin_override, runner, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &stdin_fb, &has_stdin_fb)
+			}
+			if !handled_fold {
+				eff_stdin := Maybe([]u8)(stdin_fb.data) if has_stdin_fb else stdin_override
+				raw_code = run_jq_inputs_loop(o, cfg, plan_ptr, sh, worker, osink, emit, &qw, &pin, paths, eff_stdin, runner, stderr_w, alloc, &xml_sc_cache, rctx = rctx) if is_inputs_loop else
+					run_jq_special(o, cfg, plan_ptr, sh, worker, osink, emit, &qw, &pin, paths, eff_stdin, runner, stderr_w, alloc, &xml_sc_cache, rctx = rctx)
+			}
 			code := finish_special_loop(o, cfg, worker, osink, &qw, paths, raw_code, stderr_w, alloc, rctx)
 			if want_csv_hint && code == EXIT_OK && len(paths) > 0 {
 				maybe_emit_csv_infer_hint(o, sp0, &csv_hint_emitted, stderr_w)
 			}
 			return code
-		}
-		if len(paths) == 1 && paths[0] == "-" && stdin_override == nil && !o.xinclude {
-			first_rec: [dynamic]u8
-			if want_tty_hint { first_rec.allocator = alloc }
-			defer delete(first_rec)
-			if handled, bad_s, scode := stream_stdin_delim(o, cfg, plan_ptr, worker, osink, emit, &qw, &pin, stderr_w, alloc, &first_rec if want_tty_hint else nil, runner, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed); handled {
-				final_code, failed_early := finish_stream_stdin(o, sh, worker, osink, &qw, bad_s, scode, stderr_w, alloc, rctx)
-				if failed_early {
-					if !qw.write_failed && final_code != EXIT_OK && want_tty_hint && len(first_rec) > 0 && sh.merge.err_kind == .Failed {
-						sp_in, fr_in := detect_file_spec(o, "-", alloc)
-						emit_tty_field_hint(jq_plan.contract.main.paths, first_rec[:], sp_in, fr_in, read_opts_of(o, sp_in, nil), stderr_w, alloc)
-					}
-					return final_code
-				}
-				if want_tty_hint && len(first_rec) > 0 && ((final_code == EXIT_OK && sh.merge.total_emitted > 0 && sh.merge.last_falsy) || (final_code == EXIT_RUNTIME && sh.merge.last_was_err)) {
-					sp_in, fr_in := detect_file_spec(o, "-", alloc)
-					emit_tty_field_hint(jq_plan.contract.main.paths, first_rec[:], sp_in, fr_in, read_opts_of(o, sp_in, nil), stderr_w, alloc)
-				}
-				if want_csv_hint && final_code == EXIT_OK {
-					sp_in, _ := detect_file_spec(o, "-", alloc)
-					maybe_emit_csv_infer_hint(o, sp_in, &csv_hint_emitted, stderr_w)
-				}
-				return final_code
-			}
-		}
-
-		// Check `.Files_Parallel` eligibility when multiple homogeneous regular files are passed.
-		par_sp0, _ := detect_file_spec(o, paths[0] if len(paths) > 0 else "-", alloc)
-		if !has_cfg_rules && watch_facts_for(o, cfg, par_sp0, aux_set_source_facts(sh)) == {} {
-			if pcode, handled := try_run_files_parallel(o, cfg, plan_ptr, sh, worker, osink, emit, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, stderr_w, alloc, fast_exit = fast_exit); handled {
-				if want_tty_hint && len(paths) > 0 && ((pcode == EXIT_OK && sh.merge.total_emitted > 0 && sh.merge.last_falsy) || (pcode == EXIT_RUNTIME && sh.merge.err_kind == .Failed)) {
-					sp0, fr0 := detect_file_spec(o, paths[0], alloc)
-					fe0, _ := engine.entry_of_spec(sp0)
-					if v0, rok0 := read_input_view(paths[0], stdin_override, io.Writer{}, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(fe0), opts = o, spec_hint = sp0); rok0 {
-						emit_tty_field_hint(jq_plan.contract.main.paths, v0.data, sp0, fr0, read_opts_of(o, sp0, nil, xml_transcoded = v0.transcoded), stderr_w, alloc)
-						input_view_release(&v0)
-					}
-				}
-				if want_csv_hint && pcode == EXIT_OK && len(paths) > 0 {
-					sp0, _ := detect_file_spec(o, paths[0], alloc)
-					maybe_emit_csv_infer_hint(o, sp0, &csv_hint_emitted, stderr_w)
-				}
-				return pcode
-			}
 		}
 	} else if o.sql && o.slurp {
 		_ = take_dropped_facts(cfg)
@@ -636,36 +603,75 @@ run_query_into :: proc(
 			maybe_emit_sql_csv_infer_hint(o, sh, worker, paths_any_tabular(o, paths, alloc), sql_static_num_cmp, &csv_hint_emitted, stderr_w)
 		}
 		return code
-	} else if len(paths) == 1 && paths[0] == "-" && stdin_override == nil && !o.xinclude && (o.jsonpath || (o.sql && sql_prog != nil && sql_prog.exec_mode != .Pipeline && !sh.has_aux && !o.slurp && !o.null_input)) {
-		if handled, bad_s, scode := stream_stdin_delim(o, cfg, plan_ptr, worker, osink, emit, &qw, &pin, stderr_w, alloc, nil, runner, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed); handled {
+	}
+
+	if len(paths) == 1 && paths[0] == "-" && stdin_override == nil && !o.xinclude && !o.slurp && !o.null_input && !o.raw_input && !o.stream && !sh.has_aux && !stury.session_is_pipeline(&sh.session) {
+		first_rec: [dynamic]u8
+		if want_tty_hint { first_rec.allocator = alloc }
+		defer delete(first_rec)
+		if handled, bad_s, scode := stream_stdin_delim(o, cfg, plan_ptr, worker, osink, emit, &qw, &pin, stderr_w, alloc, &first_rec if want_tty_hint else nil, runner, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed); handled {
 			final_code, failed_early := finish_stream_stdin(o, sh, worker, osink, &qw, bad_s, scode, stderr_w, alloc, rctx)
-			if failed_early { return final_code }
-			if o.sql && (final_code == EXIT_OK || (o.exit_status && final_code == EXIT_FALSY)) {
+			if failed_early {
+				if !qw.write_failed && final_code != EXIT_OK && want_tty_hint && len(first_rec) > 0 && sh.merge.err_kind == .Failed {
+					sp_in, fr_in := detect_file_spec(o, "-", alloc)
+					emit_tty_field_hint(jq_plan.contract.main.paths, first_rec[:], sp_in, fr_in, read_opts_of(o, sp_in, nil), stderr_w, alloc)
+				}
+				return final_code
+			}
+			if want_tty_hint && len(first_rec) > 0 && ((final_code == EXIT_OK && sh.merge.total_emitted > 0 && sh.merge.last_falsy) || (final_code == EXIT_RUNTIME && sh.merge.last_was_err)) {
+				sp_in, fr_in := detect_file_spec(o, "-", alloc)
+				emit_tty_field_hint(jq_plan.contract.main.paths, first_rec[:], sp_in, fr_in, read_opts_of(o, sp_in, nil), stderr_w, alloc)
+			}
+			if final_code == EXIT_OK || (o.exit_status && final_code == EXIT_FALSY) {
 				sp_in, _ := detect_file_spec(o, "-", alloc)
-				fe_in, fe_ok := engine.entry_of_spec(sp_in)
-				maybe_emit_sql_csv_infer_hint(o, sh, worker, fe_ok && fe_in.tabular, sql_static_num_cmp, &csv_hint_emitted, stderr_w)
+				if o.sql {
+					fe_in, fe_ok := engine.entry_of_spec(sp_in)
+					maybe_emit_sql_csv_infer_hint(o, sh, worker, fe_ok && fe_in.tabular, sql_static_num_cmp, &csv_hint_emitted, stderr_w)
+				} else if want_csv_hint && final_code == EXIT_OK {
+					maybe_emit_csv_infer_hint(o, sp_in, &csv_hint_emitted, stderr_w)
+				}
 			}
 			return final_code
 		}
-	} else if o.sql && !has_cfg_rules && sql_prog.exec_mode != .Pipeline && len(paths) > 1 {
+	}
+
+	// Check `.Files_Parallel` eligibility when multiple homogeneous regular files are passed.
+	if !has_cfg_rules && len(paths) > 1 && !stury.session_is_pipeline(&sh.session) {
 		base_sp, base_fr := detect_file_spec(o, paths[0], alloc)
 		if watch_facts_for(o, cfg, base_sp, aux_set_source_facts(sh)) == {} {
-			is_rec := is_record_framing(base_fr)
-			same_framing := true
-			for p in paths[1:] {
-				_, pfr := detect_file_spec(o, p, alloc)
-				if is_record_framing(pfr) != is_rec {
-					same_framing = false
-					break
+			par_plan := plan_ptr
+			can_try := true
+			if o.sql {
+				is_rec := is_record_framing(base_fr)
+				for p in paths[1:] {
+					_, pfr := detect_file_spec(o, p, alloc)
+					if is_record_framing(pfr) != is_rec {
+						can_try = false
+						break
+					}
+				}
+				if can_try {
+					worker.sql_framed = is_rec
+					par_plan = stury.sql_plan_for_framing(sql_prog, is_rec)
 				}
 			}
-			if same_framing {
-				worker.sql_framed = is_rec
-				fplan := stury.sql_plan_for_framing(sql_prog, is_rec)
-				if pcode, handled := try_run_files_parallel(o, cfg, fplan, sh, worker, osink, emit, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, stderr_w, alloc, fast_exit = fast_exit); handled {
+			if can_try {
+				if pcode, handled := try_run_files_parallel(o, cfg, par_plan, sh, worker, osink, emit, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, stderr_w, alloc, fast_exit = fast_exit); handled {
+					if want_tty_hint && ((pcode == EXIT_OK && sh.merge.total_emitted > 0 && sh.merge.last_falsy) || (pcode == EXIT_RUNTIME && sh.merge.err_kind == .Failed)) {
+						sp0, fr0 := detect_file_spec(o, paths[0], alloc)
+						fe0, _ := engine.entry_of_spec(sp0)
+						if v0, rok0 := read_input_view(paths[0], stdin_override, io.Writer{}, alloc, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(fe0), opts = o, spec_hint = sp0); rok0 {
+							emit_tty_field_hint(jq_plan.contract.main.paths, v0.data, sp0, fr0, read_opts_of(o, sp0, nil, xml_transcoded = v0.transcoded), stderr_w, alloc)
+							input_view_release(&v0)
+						}
+					}
 					if pcode == EXIT_OK || (o.exit_status && pcode == EXIT_FALSY) {
-						bfe, bok := engine.entry_of_spec(base_sp)
-						maybe_emit_sql_csv_infer_hint(o, sh, worker, bok && bfe.tabular, sql_static_num_cmp, &csv_hint_emitted, stderr_w)
+						if o.sql {
+							bfe, bok := engine.entry_of_spec(base_sp)
+							maybe_emit_sql_csv_infer_hint(o, sh, worker, bok && bfe.tabular, sql_static_num_cmp, &csv_hint_emitted, stderr_w)
+						} else if want_csv_hint && pcode == EXIT_OK {
+							maybe_emit_csv_infer_hint(o, base_sp, &csv_hint_emitted, stderr_w)
+						}
 					}
 					return pcode
 				}

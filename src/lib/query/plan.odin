@@ -6,8 +6,8 @@ import "core:strings"
 import "stury:lib/core/tape"
 
 // The query contract shared by every query frontend and the execution engine: per-source demand (what parts of
-// each input source a program reads), serial requirements, and three optional execution hints
-// (`Per_Element_Split`, `Projection_Template`, `Conditional_Whole`).
+// each input source a program reads), serial requirements, and optional execution hints
+// (`Per_Element_Split`, `Projection_Template`, `Conditional_Whole`, `Fold_Hint`).
 
 // Caps past which a demand degrades to `.Whole` so planning and scanning stay bounded.
 MAX_DEMAND_PATHS :: 1024
@@ -197,10 +197,36 @@ Column_Agg :: struct {
 	aggs:       []Column_Agg_Spec,
 }
 
+// Hint 4: structural fold over a framed record stream or single-document array prefix
+// without building intermediate collections.
+Fold_Kind :: enum u8 {
+	None,
+	Count,    // total valid records / elements
+	Count_If, // count matching `pred`
+	First,    // element 0 (or null if empty)
+	Last,     // last element (or null if empty)
+	Index,    // element at non-negative `index` (or null if out of range)
+}
+
+Fold_Source :: enum u8 {
+	Records,      // framed record stream (jq `-s`, SQL framed `plan`)
+	Array_Prefix, // single-doc array reached by `prefix`
+}
+
+Fold_Hint :: struct {
+	kind:     Fold_Kind,
+	source:   Fold_Source,
+	prefix:   []tape.Step,       // for `.Array_Prefix`
+	index:    i64,               // for `.Index` (`>= 0`)
+	pred:     ^Conditional_Whole, // allocated in `Plan.allocator` only for `.Count_If`
+	has_tail: bool,              // true when caller post-processes the total (e.g. SQL `SELECT COUNT(*) AS n`)
+}
+
 Hints :: struct {
 	split:        Per_Element_Split,
 	projection:   Projection_Template,
 	conditional:  Conditional_Whole,
+	fold:         Fold_Hint,
 	column_preds: []Column_Pred,
 	column_agg:   Column_Agg,
 }
@@ -240,6 +266,53 @@ merge_limit :: #force_inline proc "contextless" (a, b: int) -> int {
 // A whole-document demand with `reason`.
 whole_demand :: proc "contextless" (facts: bool, reason: Whole_Reason) -> Source_Demand {
 	return {mode = .Whole, facts = facts, reason = reason}
+}
+
+// Clones each `Demand_Path` step slice in `src` into `allocator` with all-or-nothing OOM cleanup.
+@(require_results)
+clone_demand_paths :: proc(src: []Demand_Path, allocator: runtime.Allocator) -> (paths: []Demand_Path, err: runtime.Allocator_Error) {
+	if len(src) == 0 {
+		return nil, nil
+	}
+	out := make([]Demand_Path, len(src), allocator) or_return
+	for p, i in src {
+		cloned, cerr := slice.clone(p.steps, allocator)
+		if cerr != nil {
+			for j in 0 ..< i {
+				delete(out[j].steps, allocator)
+			}
+			delete(out, allocator)
+			return nil, cerr
+		}
+		out[i] = {steps = cloned, grain = p.grain, limit = p.limit, attr = p.attr}
+	}
+	return out, nil
+}
+
+// Deduplicates `raw` by `(attr, steps)` into `scratch` (dropping empty entries) and clones into `allocator`.
+@(require_results)
+dedupe_clone_demand_paths :: proc(raw: []Demand_Path, scratch, allocator: runtime.Allocator) -> (paths: []Demand_Path, err: runtime.Allocator_Error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	kept := make([dynamic]Demand_Path, 0, len(raw), scratch) or_return
+	defer delete(kept)
+	for p in raw {
+		if len(p.steps) == 0 && len(p.attr) == 0 {
+			continue
+		}
+		dup := false
+		for k in kept {
+			if k.attr == p.attr && tape.steps_equal(k.steps, p.steps) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			append(&kept, p) or_return
+		}
+	}
+	return clone_demand_paths(kept[:], allocator)
 }
 
 // Normalizes `paths`, applies cost rules (root whole, all-`All` steps, width caps), and compiles the
@@ -375,6 +448,16 @@ destroy_aux :: proc(p: ^Plan, alloc: runtime.Allocator) {
 	p.aux = nil
 }
 
+destroy_conditional_whole :: proc(cw: ^Conditional_Whole, alloc: runtime.Allocator) {
+	destroy_source_demand(&cw.pred_demand)
+	delete(cw.cmp.path, alloc)
+	for op in cw.pred_ops {
+		delete(op.cmp.path, alloc)
+	}
+	delete(cw.pred_ops, alloc)
+	cw^ = {}
+}
+
 destroy_plan :: proc(p: ^Plan) {
 	if p == nil {
 		return
@@ -393,12 +476,12 @@ destroy_plan :: proc(p: ^Plan) {
 		delete(f.path, p.allocator)
 	}
 	delete(p.hints.projection.fields, p.allocator)
-	destroy_source_demand(&p.hints.conditional.pred_demand)
-	delete(p.hints.conditional.cmp.path, p.allocator)
-	for op in p.hints.conditional.pred_ops {
-		delete(op.cmp.path, p.allocator)
+	destroy_conditional_whole(&p.hints.conditional, p.allocator)
+	delete(p.hints.fold.prefix, p.allocator)
+	if p.hints.fold.pred != nil {
+		destroy_conditional_whole(p.hints.fold.pred, p.allocator)
+		free(p.hints.fold.pred, p.allocator)
 	}
-	delete(p.hints.conditional.pred_ops, p.allocator)
 	delete(p.hints.column_preds, p.allocator)
 	delete(p.hints.column_agg.group_cols, p.allocator)
 	delete(p.hints.column_agg.aggs, p.allocator)
@@ -414,14 +497,6 @@ aux_named_for :: proc "contextless" (p: ^Plan, name: string) -> (^Named_Demand, 
 		if a.name == name {
 			return &a, true
 		}
-	}
-	return nil, false
-}
-
-// Looks up the `Source_Demand` recorded for auxiliary source `name`, returning `(nil, false)` if absent.
-aux_demand_for :: proc "contextless" (p: ^Plan, name: string) -> (^Source_Demand, bool) {
-	if a, ok := aux_named_for(p, name); ok {
-		return &a.demand, true
 	}
 	return nil, false
 }

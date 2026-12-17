@@ -58,28 +58,10 @@ collect_referenced_vars :: proc(prog: ^Program, alloc: runtime.Allocator) -> (ou
 }
 
 @(private = "file")
-xp_embed_compile :: proc(_: rawptr, req: query.Embed_Compile_Request) -> (res: query.Embed_Compile_Result, err: query.Embed_Compile_Error) {
+xp_embed_compile :: proc(req: query.Embed_Compile_Request) -> (res: query.Embed_Compile_Result, err: query.Compile_Error) {
 	prog, cerr := compile(req.src, {max_depth = req.max_depth}, req.allocator)
 	if cerr.kind != .None {
-		ek: query.Embed_Error_Kind = .Syntax
-		switch cerr.kind {
-		case .None:
-		case .Syntax:   ek = .Syntax
-		case .Semantic: ek = .Semantic
-		case .Depth:    ek = .Depth
-		case .Memory:   ek = .Memory
-		}
-		msg, merr := strings.clone(cerr.message, req.allocator)
-		if merr != nil {
-			return {}, {kind = .Memory, offset = cerr.offset, message = "out of memory"}
-		}
-		return {}, {
-			kind          = ek,
-			offset        = cerr.offset,
-			message       = msg,
-			message_owned = true,
-			allocator     = req.allocator,
-		}
+		return {}, cerr
 	}
 	ref_vars, rerr := collect_referenced_vars(prog, req.allocator)
 	if rerr != nil {
@@ -94,12 +76,12 @@ xp_embed_compile :: proc(_: rawptr, req: query.Embed_Compile_Request) -> (res: q
 }
 
 @(private = "file")
-xp_embed_destroy :: proc(_: rawptr, handle: rawptr, _: runtime.Allocator) {
+xp_embed_destroy :: proc(handle: rawptr, _: runtime.Allocator) {
 	destroy_program((^Program)(handle))
 }
 
 @(private = "file")
-xp_embed_compose_plan :: proc(_: rawptr, _: rawptr, _: query.Source_Demand, _: []string, allocator: runtime.Allocator) -> (query.Plan, bool) {
+xp_embed_compose_plan :: proc(_: rawptr, _: query.Source_Demand, _: []string, allocator: runtime.Allocator) -> (query.Plan, bool) {
 	return query.Plan{
 		main      = query.whole_demand(facts = true, reason = .Whole_Op),
 		allocator = allocator,
@@ -107,38 +89,22 @@ xp_embed_compose_plan :: proc(_: rawptr, _: rawptr, _: query.Source_Demand, _: [
 }
 
 @(private = "file")
-xp_embed_static_paths :: proc(_: rawptr, _: rawptr, _: runtime.Allocator) -> ([]query.Demand_Path, runtime.Allocator_Error) {
+xp_embed_static_paths :: proc(_: rawptr, _: runtime.Allocator) -> ([]query.Demand_Path, runtime.Allocator_Error) {
 	return nil, nil
 }
 
 @(private = "file")
-xp_embed_output_prefix :: proc(_: rawptr, _: rawptr, _: runtime.Allocator) -> ([]tape.Step, bool, runtime.Allocator_Error) {
+xp_embed_output_prefix :: proc(_: rawptr, _: runtime.Allocator) -> ([]tape.Step, bool, runtime.Allocator_Error) {
 	return nil, false, nil
 }
 
 @(private = "file")
-Xp_Emit_Wrap :: struct {
-	emit:        query.Embed_Emit_Proc,
-	emit_data:   rawptr,
-	max_outputs: u64,
-	emitted:     u64,
-}
-
-@(private = "file")
 xp_embed_emit_cb :: proc(data: rawptr, v: query.Value) -> bool {
-	w := (^Xp_Emit_Wrap)(data)
-	if !w.emit(w.emit_data, v) {
-		return false
-	}
-	w.emitted += 1
-	if w.max_outputs > 0 && w.emitted >= w.max_outputs {
-		return false
-	}
-	return true
+	return query.embed_emit_limited((^query.Embed_Emit_Limit)(data), v)
 }
 
 @(private = "file")
-xp_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed_Emit_Proc, emit_data: rawptr) -> query.Embed_End {
+xp_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Embed_Emit_Proc, emit_data: rawptr) -> query.Run_End {
 	prog := (^Program)(req.handle)
 	if prog == nil || req.h == nil {
 		return .Failed
@@ -185,12 +151,9 @@ xp_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed_
 		return .Failed
 	}
 
-	budget := tape.Budget{}
-	if req.steps_remaining != nil {
-		if req.steps_remaining^ == 0 {
-			return .Exceeded
-		}
-		budget.steps = req.steps_remaining^
+	budget, bok := query.embed_step_budget(req.steps_remaining)
+	if !bok {
+		return .Exceeded
 	}
 
 	vbinds: [dynamic]Var_Binding
@@ -204,7 +167,7 @@ xp_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed_
 		}
 	}
 
-	wrap := Xp_Emit_Wrap {
+	wrap := query.Embed_Emit_Limit {
 		emit        = emit,
 		emit_data   = emit_data,
 		max_outputs = req.max_outputs,
@@ -228,12 +191,5 @@ xp_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed_
 			req.err_msg_owned^ = false
 		}
 	}
-	switch end {
-	case .Done:     return .Done
-	case .Stopped:  return .Stopped
-	case .Tainted:  return .Tainted
-	case .Exceeded: return .Exceeded
-	case .Failed:   return .Failed
-	}
-	return .Done
+	return end
 }

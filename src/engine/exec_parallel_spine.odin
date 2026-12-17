@@ -30,47 +30,12 @@ spine_fallback :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec
 	return exec_whole(dec, src, opts)
 }
 
-@(private = "file")
-finish_guard_emit :: #force_inline proc "contextless" (cerr: Exec_Error, g: Guard_Emit, res: ^Exec_Result) {
-	res.emitted += g.emitted
-	res.err = .Stopped if (g.stopped && cerr == .None) else cerr
-}
-
-@(private)
-finish_spine_length :: proc(total_count: u64, opts: ^Exec_Options, res: ^Exec_Result) {
-	g := Guard_Emit{inner = opts.emit}
-	finish_guard_emit(opts.emit_spine_length(opts.eval_ctx, total_count, Emitter{fn = guard_emit_fn, data = &g}), g, res)
-}
-
 @(private)
 finish_spine_gather :: proc(item_outputs: [][]u8, cb: Spine_Collect_Proc, opts: ^Exec_Options, res: ^Exec_Result) {
 	g := Guard_Emit{inner = opts.emit}
-	finish_guard_emit(cb(opts.eval_ctx, nil, item_outputs, Emitter{fn = guard_emit_fn, data = &g}), g, res)
-}
-
-@(private = "file")
-check_spine_records_end :: proc(
-	recs: ^tape.Records,
-	dec: ^Decision,
-	src: []u8,
-	sp: ^query.Per_Element_Split,
-	opts: ^Exec_Options,
-	count: u64,
-	res: ^Exec_Result,
-) -> (fallback_whole, has_err: bool) {
-	if recs.err != nil {
-		if bo, is_bo := recs.err.(tape.Bad_Option); is_bo && bo.option == "framing" && count == 0 {
-			return true, false
-		}
-		res.err, res.read_err = tape_err_kind(recs.err), recs.err
-		return false, true
-	}
-	if count == 0 {
-		if ans, ferr := find(src, sp.prefix, dec.spec, {stop_early = true}, build_tape_opts(opts, false), opts.allocator); ferr != nil || ans.outcome != .Found || ans.kind != .Array {
-			return true, false
-		}
-	}
-	return false, false
+	cerr := cb(opts.eval_ctx, nil, item_outputs, Emitter{fn = guard_emit_fn, data = &g})
+	res.emitted += g.emitted
+	res.err = .Stopped if (g.stopped && cerr == .None) else cerr
 }
 
 // Splits array elements reached by `prefix` across `opts.runner` in element order
@@ -92,7 +57,7 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 	   opts.read.budget.nodes != 0 ||
 	   (sp.kind == .Collect && gather_cb == nil && (!opts.spine_collect_compact || sp.has_tail)) ||
 	   (sp.kind == .Reduce && gather_cb == nil) ||
-	   (is_length && (opts.emit_spine_length == nil || (!is_count && opts.eval_each_count == nil))) {
+	   (is_length && (opts.emit_total == nil || (!is_count && opts.eval_each_count == nil))) {
 		return spine_fallback(plan, dec, src, opts)
 	}
 
@@ -124,15 +89,13 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 			res.err, res.read_err = tape_err_kind(bad[0].err), bad[0].err
 			return res
 		}
-		if fb, herr := check_spine_records_end(recs, dec, src, sp, opts, count, &res); fb {
+		if fb, herr := check_prefix_records_end(recs, dec, src, true, sp.prefix, opts, count, &res); fb {
 			return spine_fallback_whole(dec, src, opts)
 		} else if herr {
 			return res
 		}
 		res.records = count
-		t_eval := stats_tick_now() if opts.stats != nil else {}
-		finish_spine_length(count, opts, &res)
-		if opts.stats != nil { opts.stats.eval_ms += stats_tick_ms(t_eval) }
+		finish_emit_total(count, opts, &res)
 		return res
 	}
 
@@ -260,15 +223,13 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 			return res
 		}
 	}
-	if fb, herr := check_spine_records_end(recs, dec, src, sp, opts, res.records, &res); fb {
+	if fb, herr := check_prefix_records_end(recs, dec, src, true, sp.prefix, opts, res.records, &res); fb {
 		return spine_fallback_whole(dec, src, opts)
 	} else if herr {
 		return res
 	}
 	if is_length {
-		t_eval := stats_tick_now() if track_stats else {}
-		finish_spine_length(length_total, opts, &res)
-		if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
+		finish_emit_total(length_total, opts, &res)
 	} else if is_gather && gather_cb != nil {
 		t_eval := stats_tick_now() if track_stats else {}
 		finish_spine_gather(collected[:], gather_cb, opts, &res)

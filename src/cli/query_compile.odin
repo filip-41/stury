@@ -335,7 +335,7 @@ compile_sql_cmd :: proc(
 	vis_vars := collect_names(o.vars[:], alloc)
 	defer delete(vis_vars, alloc)
 
-	cerr: stury.Sql_Compile_Error
+	cerr: query.Compile_Error
 	prog, cerr = stury.sql_compile(sql_src, {
 		max_depth         = int(o.budget.depth),
 		aux_names         = aux_names,
@@ -343,7 +343,7 @@ compile_sql_cmd :: proc(
 		permissive        = o.null_missing_columns,
 		allow_main_tables = allow_main_tables,
 	}, alloc)
-	defer stury.sql_destroy_compile_error(&cerr)
+	defer query.destroy_compile_error(&cerr)
 	if cerr.kind != .None {
 		report_filter_compile_err(ci_rep, stderr_w, "stury: sql error", sql_disp, sql_src, cerr.offset, cerr.message)
 		stury.sql_destroy(prog)
@@ -376,11 +376,11 @@ compile_css_cmd :: proc(
 	defer if css_owned { delete(css_raw, alloc) }
 
 	prov := engine.css_embed_provider()
-	res, cerr := prov.compile(prov.ctx, {src = css_src, allocator = alloc})
-	defer query.destroy_embed_compile_error(&cerr)
+	res, cerr := prov.compile({src = css_src, allocator = alloc})
+	defer query.destroy_compile_error(&cerr)
 	if cerr.kind != .None {
 		report_filter_compile_err(nil, stderr_w, "stury: css error", css_disp, css_src, cerr.offset, cerr.message)
-		if res.handle != nil { prov.destroy(prov.ctx, res.handle, alloc) }
+		if res.handle != nil { prov.destroy(res.handle, alloc) }
 		return nil, false, EXIT_COMPILE
 	}
 	return res.handle, true, EXIT_OK

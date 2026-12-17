@@ -485,10 +485,10 @@ embed_tilde_guardrails_and_split_purity :: proc(t: ^testing.T) {
 		{".items[]", .Stream, true},
 		{".items[] | select(.ok)", .None, false},
 	}) {
-		ep, err := query.compile_embed(&reg, .Jq, {mode = .Stream, src = tc.src, allocator = context.allocator})
-		defer query.destroy_embed_compile_error(&err); defer query.destroy_embed_program(&ep)
-		testing.expect_value(t, err.kind, query.Embed_Error_Kind.None)
-		plan, ok := ep.provider.compose_plan(ep.provider.ctx, ep.handle, query.whole_demand(false, .Identity), nil, context.allocator)
+		ep, err := query.compile_embed(&reg, .Jq, {src = tc.src, allocator = context.allocator})
+		defer query.destroy_compile_error(&err); defer query.destroy_embed_program(&ep)
+		testing.expect_value(t, err.kind, query.Compile_Error_Kind.None)
+		plan, ok := ep.provider.compose_plan(ep.handle, query.whole_demand(false, .Identity), nil, context.allocator)
 		defer query.destroy_plan(&plan)
 		testing.expect(t, ok)
 		testing.expect_value(t, plan.hints.split.kind, tc.want_split)
@@ -505,12 +505,12 @@ embed_tilde_guardrails_and_split_purity :: proc(t: ^testing.T) {
 		testing.expect_value(t, end, jq.Run_End.Failed)
 		testing.expect_value(t, h.err.kind, query.Error_Kind.Budget)
 	}
-	for tc in ([?]struct{ src: string, want: query.Embed_End }{{`halt_error(3)`, .Failed}, {`halt`, .Stopped}}) {
-		ep, err := query.compile_embed(&reg, .Jq, {mode = .Stream, src = tc.src, allocator = context.allocator})
-		defer query.destroy_embed_compile_error(&err); defer query.destroy_embed_program(&ep)
-		testing.expect_value(t, err.kind, query.Embed_Error_Kind.None)
+	for tc in ([?]struct{ src: string, want: query.Run_End }{{`halt_error(3)`, .Failed}, {`halt`, .Stopped}}) {
+		ep, err := query.compile_embed(&reg, .Jq, {src = tc.src, allocator = context.allocator})
+		defer query.destroy_compile_error(&err); defer query.destroy_embed_program(&ep)
+		testing.expect_value(t, err.kind, query.Compile_Error_Kind.None)
 		err_s := ""; err_owned := false
-		end := ep.provider.run(ep.provider.ctx, {handle = ep.handle, h = &h, input = query.NULL, err_msg = &err_s, err_msg_owned = &err_owned}, proc(_: rawptr, _: query.Value) -> bool { return true }, nil)
+		end := ep.provider.run({handle = ep.handle, h = &h, input = query.NULL, err_msg = &err_s, err_msg_owned = &err_owned}, proc(_: rawptr, _: query.Value) -> bool { return true }, nil)
 		if err_owned && len(err_s) > 0 { delete(err_s, query.heap_allocator(&h)) }
 		testing.expect_value(t, end, tc.want)
 	}
@@ -550,6 +550,106 @@ column_preds_short_circuit_purity :: proc(t: ^testing.T) {
 			if i >= len(plan.hints.column_preds) { break }
 			testing.expect_value(t, plan.hints.column_preds[i].column, pe.col)
 			if pe.op != .None { testing.expect_value(t, plan.hints.column_preds[i].op, pe.op) }
+		}
+	}
+}
+
+@(test)
+plan_fold_hints :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Slurp patterns (`source = .Records`).
+	Slurp_Case :: struct {
+		src:      string,
+		kind:     query.Fold_Kind,
+		index:    i64,
+		has_fast: bool,
+		has_pred: bool,
+	}
+	slurp_cases := [?]Slurp_Case{
+		{`length`, .Count, 0, false, false},
+		{`map(.) | length`, .Count, 0, false, false},
+		{`[.[]] | length`, .Count, 0, false, false},
+		{`[.[] | .] | length`, .Count, 0, false, false},
+		{`first`, .First, 0, false, false},
+		{`.[0]`, .First, 0, false, false},
+		{`last`, .Last, 0, false, false},
+		{`.[-1]`, .Last, 0, false, false},
+		{`.[3]`, .Index, 3, false, false},
+		{`map(select(.x > 5)) | length`, .Count_If, 0, true, true},
+		{`[.[] | select(.x == "ok")] | length`, .Count_If, 0, true, true},
+		{`map(select(.x | length > 2)) | length`, .Count_If, 0, false, true},
+		// Must NOT lower:
+		{`.[-2]`, .None, 0, false, false},
+		{`.[0]?`, .None, 0, false, false},
+		{`first(.[])`, .None, 0, false, false},
+		{`last(.[])`, .None, 0, false, false},
+		{`map(.x) | length`, .None, 0, false, false},
+		{`[.[] | .x] | length`, .None, 0, false, false},
+		{`map(select(true, true)) | length`, .None, 0, false, false},
+		{`[.[] | select(true, false)] | length`, .None, 0, false, false},
+	}
+	for c in slurp_cases {
+		p, errs := jq.compile(c.src)
+		testing.expectf(t, len(errs) == 0, "%s: compile errs %v", c.src, errs)
+		defer jq.destroy_program(p)
+		plan := jq.analyze(p, {slurp = true})
+		defer jq.destroy_plan(&plan)
+		fh := &plan.hints.fold
+		testing.expectf(t, fh.kind == c.kind, "%s: expected fold.kind=%v got %v", c.src, c.kind, fh.kind)
+		if c.kind != .None {
+			testing.expect_value(t, fh.source, query.Fold_Source.Records)
+		}
+		if c.kind == .Index {
+			testing.expect_value(t, fh.index, c.index)
+		}
+		if c.kind == .Count_If {
+			testing.expect(t, fh.pred != nil, c.src)
+			if fh.pred != nil {
+				testing.expect_value(t, fh.pred.pred_demand.mode, query.Demand_Mode.Partial)
+				testing.expect_value(t, query.conditional_has_fast_pred(fh.pred), c.has_fast)
+			}
+			testing.expect(t, (plan.pred_body != nil) == c.has_pred, c.src)
+		}
+	}
+
+	// 2. Non-slurp array-prefix patterns (`source = .Array_Prefix`).
+	Arr_Case :: struct {
+		src:      string,
+		kind:     query.Fold_Kind,
+		pfx_len:  int,
+		has_fast: bool,
+	}
+	arr_cases := [?]Arr_Case{
+		{`length`, .Count, 0, false},
+		{`.items | length`, .Count, 1, false},
+		{`.a.b | length`, .Count, 2, false},
+		{`map(select(.x > 5)) | length`, .Count_If, 0, true},
+		{`[.items[] | select(.x == "ok")] | length`, .Count_If, 1, true},
+		{`.items | map(select(.x > 0)) | length`, .Count_If, 1, true},
+		{`[.items[]] | length`, .Count, 1, false},
+		{`map(select(true, true)) | length`, .None, 0, false},
+		{`map(.x) | length`, .None, 0, false},
+	}
+	for c in arr_cases {
+		p, errs := jq.compile(c.src)
+		testing.expectf(t, len(errs) == 0, "%s: compile errs %v", c.src, errs)
+		defer jq.destroy_program(p)
+		plan := jq.analyze(p)
+		defer jq.destroy_plan(&plan)
+		fh := &plan.hints.fold
+		testing.expectf(t, fh.kind == c.kind, "%s: expected fold.kind=%v got %v", c.src, c.kind, fh.kind)
+		if c.kind != .None {
+			testing.expect_value(t, fh.source, query.Fold_Source.Array_Prefix)
+			testing.expect_value(t, len(fh.prefix), c.pfx_len)
+		}
+		if c.kind == .Count_If {
+			testing.expect(t, fh.pred != nil, c.src)
+			if fh.pred != nil {
+				testing.expect_value(t, fh.pred.pred_demand.mode, query.Demand_Mode.Partial)
+				testing.expect_value(t, query.conditional_has_fast_pred(fh.pred), c.has_fast)
+			}
+			testing.expect(t, plan.pred_body != nil, c.src)
 		}
 	}
 }

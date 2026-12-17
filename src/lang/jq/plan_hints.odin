@@ -18,7 +18,215 @@ extract_hints :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, materialize: bool,
 		extract_split(a, root, plan, materialize, allocator)
 		extract_projection(a, root, plan, allocator)
 		extract_conditional(a, root, plan, allocator)
+		extract_array_fold_hint(a, root, plan, allocator)
 		extract_column_preds(root, plan, allocator)
+	}
+}
+
+@(private = "file")
+is_length_call :: proc "contextless" (n: ^Node) -> bool {
+	return n != nil && n.kind == .Call && n.ref.kind == .None && n.builtin != nil && n.builtin.name == "length" && n.builtin.arity == 0
+}
+
+@(private = "file")
+is_select_call :: proc "contextless" (n: ^Node) -> (pred: ^Node, ok: bool) {
+	if n != nil && n.kind == .Call && n.ref.kind == .None && n.builtin != nil && n.builtin.op == .Select && len(n.args) == 1 && n.args[0] != nil {
+		return n.args[0], true
+	}
+	return nil, false
+}
+
+@(private = "file")
+is_prelude_call :: proc "contextless" (n: ^Node, name: string, arity: int) -> bool {
+	return n != nil && n.kind == .Call && n.ref.kind == .Def && n.callee != nil && n.callee.prelude && n.callee.name == name && len(n.args) == arity
+}
+
+@(private = "file")
+extract_literal_int :: proc "contextless" (n: ^Node) -> (i64, bool) {
+	if n == nil {
+		return 0, false
+	}
+	if n.kind == .Literal && n.value.kind == .Int {
+		return n.value.i, true
+	}
+	if n.kind == .Neg && n.a != nil && n.a.kind == .Literal && n.a.value.kind == .Int && n.a.value.i != min(i64) {
+		return -n.a.value.i, true
+	}
+	return 0, false
+}
+
+@(private = "file")
+extract_array_map_select :: proc(lhs: ^Node, steps: ^[dynamic]tape.Step, allow_prefix: bool) -> (kind: query.Fold_Kind, pred: ^Node, ok: bool) {
+	if lhs == nil {
+		return .None, nil, false
+	}
+	if is_prelude_call(lhs, "map", 1) {
+		arg := lhs.args[0]
+		if arg != nil && arg.kind == .Identity {
+			return .Count, nil, true
+		}
+		if p, sok := is_select_call(arg); sok && .Single in p.flags {
+			return .Count_If, p, true
+		}
+		return .None, nil, false
+	}
+	if lhs.kind != .Array || lhs.a == nil {
+		return .None, nil, false
+	}
+	match_iter_target :: proc(target: ^Node, steps: ^[dynamic]tape.Step, allow_prefix: bool) -> bool {
+		if allow_prefix {
+			return collect_static_steps(target, steps, .Nonneg_Idx)
+		}
+		return target != nil && target.kind == .Identity
+	}
+	if lhs.a.kind == .Iterate && (.Opt not_in lhs.a.flags) {
+		if match_iter_target(lhs.a.a, steps, allow_prefix) {
+			return .Count, nil, true
+		}
+		return .None, nil, false
+	}
+	if lhs.a.kind == .Pipe && lhs.a.a != nil && lhs.a.a.kind == .Iterate && (.Opt not_in lhs.a.a.flags) {
+		at := len(steps) if steps != nil else 0
+		if !match_iter_target(lhs.a.a.a, steps, allow_prefix) {
+			return .None, nil, false
+		}
+		e := lhs.a.b
+		if e != nil && e.kind == .Identity {
+			return .Count, nil, true
+		}
+		if p, sok := is_select_call(e); sok && .Single in p.flags {
+			return .Count_If, p, true
+		}
+		if steps != nil {
+			resize(steps, at)
+		}
+	}
+	return .None, nil, false
+}
+
+@(private = "file")
+alloc_fold_pred :: proc(a: ^Analyzer, pred: ^Node, allocator: runtime.Allocator) -> (^query.Conditional_Whole, bool) {
+	cw := build_conditional_whole(a, pred, allocator)
+	cw_ptr, perr := new_clone(cw, allocator)
+	if perr != nil {
+		query.destroy_conditional_whole(&cw, allocator)
+		return nil, false
+	}
+	return cw_ptr, true
+}
+
+@(private)
+extract_slurp_fold_hint :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: runtime.Allocator) {
+	root := body
+	for root != nil && root.kind == .Def {
+		root = root.a
+	}
+	if root == nil {
+		return
+	}
+	if is_length_call(root) {
+		plan.hints.fold = {kind = .Count, source = .Records}
+		return
+	}
+	if is_prelude_call(root, "first", 0) {
+		plan.hints.fold = {kind = .First, source = .Records}
+		return
+	}
+	if is_prelude_call(root, "last", 0) {
+		plan.hints.fold = {kind = .Last, source = .Records}
+		return
+	}
+	if root.kind == .Index && (.Opt not_in root.flags) && root.a != nil && root.a.kind == .Identity {
+		if idx, iok := extract_literal_int(root.b); iok {
+			if idx == 0 {
+				plan.hints.fold = {kind = .First, source = .Records}
+				return
+			}
+			if idx == -1 {
+				plan.hints.fold = {kind = .Last, source = .Records}
+				return
+			}
+			if idx > 0 {
+				plan.hints.fold = {kind = .Index, source = .Records, index = idx}
+				return
+			}
+		}
+		return
+	}
+	if root.kind == .Pipe && is_length_call(root.b) && root.a != nil {
+		kind, pred, ok := extract_array_map_select(root.a, nil, allow_prefix = false)
+		if !ok {
+			return
+		}
+		if kind == .Count {
+			plan.hints.fold = {kind = .Count, source = .Records}
+			return
+		}
+		if kind == .Count_If {
+			cw_ptr, cw_ok := alloc_fold_pred(a, pred, allocator)
+			if !cw_ok {
+				return
+			}
+			plan.hints.fold = {
+				kind   = .Count_If,
+				source = .Records,
+				pred   = cw_ptr,
+			}
+			plan.pred_body = pred
+		}
+	}
+}
+
+@(private = "file")
+extract_array_fold_hint :: proc(a: ^Analyzer, root: ^Node, plan: ^Plan, allocator: runtime.Allocator) {
+	steps := make([dynamic]tape.Step, 0, 4, a.scratch)
+	c := root
+	for c != nil && c.kind == .Pipe && collect_static_steps(c.a, &steps, .Nonneg_Idx) {
+		c = c.b
+	}
+	if is_length_call(c) {
+		pfx: []tape.Step
+		if len(steps) > 0 {
+			cloned, cerr := slice.clone(steps[:], allocator)
+			if cerr != nil {
+				return
+			}
+			pfx = cloned
+		}
+		plan.hints.fold = {kind = .Count, source = .Array_Prefix, prefix = pfx}
+		return
+	}
+	if c != nil && c.kind == .Pipe && is_length_call(c.b) && c.a != nil {
+		kind, pred, ok := extract_array_map_select(c.a, &steps, allow_prefix = true)
+		if !ok {
+			return
+		}
+		pfx: []tape.Step
+		if len(steps) > 0 {
+			cloned, cerr := slice.clone(steps[:], allocator)
+			if cerr != nil {
+				return
+			}
+			pfx = cloned
+		}
+		if kind == .Count {
+			plan.hints.fold = {kind = .Count, source = .Array_Prefix, prefix = pfx}
+			return
+		}
+		if kind == .Count_If {
+			cw_ptr, cw_ok := alloc_fold_pred(a, pred, allocator)
+			if !cw_ok {
+				delete(pfx, allocator)
+				return
+			}
+			plan.hints.fold = {
+				kind   = .Count_If,
+				source = .Array_Prefix,
+				prefix = pfx,
+				pred   = cw_ptr,
+			}
+			plan.pred_body = pred
+		}
 	}
 }
 
@@ -26,14 +234,11 @@ extract_hints :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, materialize: bool,
 extract_split :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, materialize: bool, allocator: runtime.Allocator) {
 	steps := make([dynamic]tape.Step, 0, 4, a.scratch)
 	owned := &plan.owned_nodes if materialize else nil
-	is_len :: proc "contextless" (n: ^Node) -> bool {
-		return n != nil && n.kind == .Call && n.ref.kind == .None && n.builtin != nil && n.builtin.name == "length" && n.builtin.arity == 0
-	}
-	if is_len(body) {
+	if is_length_call(body) {
 		plan.hints.split = {kind = .Length}
 		return
 	}
-	if body.kind == .Pipe && is_len(body.b) {
+	if body.kind == .Pipe && is_length_call(body.b) {
 		if collect_static_steps(body.a, &steps, .Names) && len(steps) > 0 {
 			prefix, perr := slice.clone(steps[:], allocator)
 			if perr != nil {
@@ -570,20 +775,17 @@ extract_cond_op :: proc(n: ^Node, ops: ^[dynamic]query.Cond_Op, scratch: runtime
 }
 
 @(private = "file")
-extract_conditional :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: runtime.Allocator) {
-	if body.kind != .Call || body.ref.kind != .None || body.builtin == nil || body.builtin.op != .Select || len(body.args) != 1 {
-		return
+build_conditional_whole :: proc(a: ^Analyzer, pred: ^Node, allocator: runtime.Allocator) -> query.Conditional_Whole {
+	cw := query.Conditional_Whole {
+		active      = true,
+		pred_demand = finalize_need(a, demand_node(a, pred, grain_need(a, .Exists), nil), allocator),
 	}
-	pred := body.args[0]
-	plan.hints.conditional.active = true
-	plan.hints.conditional.pred_demand = finalize_need(a, demand_node(a, pred, grain_need(a, .Exists), nil), allocator)
-	plan.pred_body = pred
 	ops := make([dynamic]query.Cond_Op, 0, 8, a.scratch)
 	if _, ok := extract_cond_op(pred, &ops, a.scratch); ok && len(ops) > 0 {
 		if len(ops) == 1 && ops[0].kind == .Compare && len(ops[0].cmp.path) > 0 {
 			if cloned, cerr := slice.clone(ops[0].cmp.path, allocator); cerr == nil {
-				plan.hints.conditional.cmp = ops[0].cmp
-				plan.hints.conditional.cmp.path = cloned
+				cw.cmp = ops[0].cmp
+				cw.cmp.path = cloned
 			}
 		} else if out, oerr := make([]query.Cond_Op, len(ops), allocator); oerr == nil {
 			cloned_ok := true
@@ -605,13 +807,24 @@ extract_conditional :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: r
 				}
 			}
 			if cloned_ok {
-				plan.hints.conditional.pred_ops = out
+				cw.pred_ops = out
 			}
 		}
 	}
-	if !query.conditional_has_fast_pred(&plan.hints.conditional) {
-		plan.hints.conditional.num_pred = extract_numeric_pred(pred)
+	if !query.conditional_has_fast_pred(&cw) {
+		cw.num_pred = extract_numeric_pred(pred)
 	}
+	return cw
+}
+
+@(private = "file")
+extract_conditional :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: runtime.Allocator) {
+	pred, ok := is_select_call(body)
+	if !ok {
+		return
+	}
+	plan.hints.conditional = build_conditional_whole(a, pred, allocator)
+	plan.pred_body = pred
 }
 
 // Reports whether `n` is guaranteed pure, single-output, and error-free on any object row.

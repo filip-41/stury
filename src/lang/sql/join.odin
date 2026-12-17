@@ -19,7 +19,7 @@ Prepared_Join :: struct {
 
 // Do NOT pre-filter UNNEST elements: dropping elements before emission shifts WITH ORDINALITY or misaligns zipped columns.
 @(private)
-eval_unnest_rows :: proc(ec: ^Eval_Ctx, tbl: Table_Ref, out: ^[dynamic]query.Value) -> Run_End {
+eval_unnest_rows :: proc(ec: ^Eval_Ctx, tbl: Table_Ref, out: ^[dynamic]query.Value) -> query.Run_End {
 	h := ec.h
 	v, ok := eval_expr(ec, tbl.unnest_expr)
 	if !ok {
@@ -143,7 +143,7 @@ prepare_stmt_joins :: proc(
 	out_joins: ^[]Prepared_Join,
 	left_slice: []query.Value = nil,
 	allow_left_swap := false,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 	if len(s.joins) == 0 {
@@ -281,7 +281,7 @@ exec_swapped_join_stmt :: proc(
 	need_buf: bool,
 	emit: Emit_Proc,
 	data: rawptr,
-) -> Run_End {
+) -> query.Run_End {
 	h := sub.h
 	j := &s.joins[0]
 	pj := &pjoins[0]
@@ -416,7 +416,7 @@ expand_joins :: proc(
 	need_buf: bool,
 	emit: Emit_Proc,
 	data: rawptr,
-) -> Run_End {
+) -> query.Run_End {
 	if ji > 0 && !tick_join_expansion(run) {
 		return .Exceeded
 	}

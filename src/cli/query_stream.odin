@@ -130,10 +130,11 @@ explain_and_pin_serial_records :: proc(
 	if !(o.explain || o.plan_out != "" || o.plan_file != "") { return EXIT_OK }
 	dec := engine.decide(plan, sp, eff_fr, {
 		dups = o.dups, where_mode = needs_provenance(o),
-		disable_projection_direct = true, disable_conditional_whole = true, disable_spine_parallel = true,
+		disable_projection_direct = true, avail_callbacks = engine.AVAIL_EVAL_ONLY,
 	})
 	dec.kind, dec.parallel, dec.primary_why = .Records_Serial, false, .Records_Framing
 	dec.demand_mode = .Partial if use_partial else .Whole
+	dec.whys -= {.Conditional_Whole_Hit, .Hint_No_Eval_Pred}
 	dec.whys += {.Records_Framing}
 	if dec_out != nil { dec_out^ = dec }
 	if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
@@ -280,7 +281,7 @@ stream_stdin_dsv :: proc(
 	need_hdr := !o.dsv_in.no_header
 
 	rec_no := i64(0)
-	had_runtime_err := false
+	last_had_err := false
 	for {
 		has, start_line, rerr := byte_stream_next_dsv_row(&bs, is_csv, &row_buf, &lines_before, lazy_quotes = lazy_q, delim = dsv_delim)
 		if bs.budget_exceeded { return true, false, report_stream_mem_budget(osink, stderr_w) }
@@ -330,21 +331,17 @@ stream_stdin_dsv :: proc(
 
 		meta := engine.Record_Meta{file_index = 0, file_path = "<stdin>", record_index = u64(rec_no - 1), raw_bytes = row_buf[:]}
 		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = "<stdin>", "<stdin>", start_line + 1
-		ee: engine.Exec_Error
-		if sh.lang == .Sql {
-			ee = stury.session_eval_sql_value(worker, row_val, true, meta, emit)
-			query.release(&worker.h, row_val)
-		} else {
-			ee = stury.session_run_jq_value(worker, &worker.run, row_val, meta, emit, true)
-			stury.session_merge_outcome(&sh.session, worker, stury.order_key_of(meta), ee, true)
+		ee, jq_failed := eval_session_value_owned(sh, worker, row_val, true, meta, emit)
+		if jq_failed {
+			if osink.failed { return true, false, report_out_stream_error(osink, stderr_w) }
+			last_had_err = true
+			continue
 		}
-		row_err := false
-		if stop, scode := handle_stream_exec_outcome(o, sh, worker, osink, ee, row_buf[:], sp, &row_err, stderr_w, alloc); stop {
+		if stop, scode := handle_stream_exec_outcome(o, sh, worker, osink, ee, row_buf[:], sp, &last_had_err, stderr_w, alloc); stop {
 			return true, false, scode
 		}
-		if row_err { had_runtime_err = true }
 	}
-	return true, false, EXIT_RUNTIME if had_runtime_err else EXIT_OK
+	return true, false, EXIT_RUNTIME if last_had_err else EXIT_OK
 }
 
 // One complete leading value recovered from a `--seq` pipe span, as offsets into the span.
@@ -461,13 +458,17 @@ handle_stream_exec_outcome :: proc(
 	if ee != .None {
 		_ = out_stream_flush(osink)
 		_ = handle_shared_result(o, sh, {err = ee}, "<stdin>", rec, sp, stderr_w, alloc)
-		if ee == .Write_Error || ee == .No_Memory {
+		sync.mutex_lock(&sh.merge_lock)
+		exceeded := sh.merge.err_query_kind == .Exceeded
+		sync.mutex_unlock(&sh.merge_lock)
+		if ee == .Write_Error || ee == .No_Memory || exceeded || eval_budget_exceeded(sh) {
 			return true, EXIT_RUNTIME
 		}
 		// On runtime error on record N, print error, clear merge error, continue to record N+1.
 		last_had_err^ = true
 		sync.mutex_lock(&sh.merge_lock)
 		sh.merge.has_err = false
+		sh.merge.err_query_kind = .None
 		if sh.merge.err_msg != "" { delete(sh.merge.err_msg, sh.locked_alloc); sh.merge.err_msg = "" }
 		sync.mutex_unlock(&sh.merge_lock)
 	} else {
@@ -508,7 +509,7 @@ stream_stdin_delim :: proc(
 	e, _ := engine.entry_of_spec(sp)
 	is_pipe := !stdin_is_regular(alloc)
 	if e.tabular {
-		if sh.lang == .Jsonpath || !is_pipe || o.skip_bad || o.explain_analyze || needs_provenance(o) || o.dsv_in.comment != 0 { return false, false, EXIT_OK }
+		if !is_pipe || o.skip_bad || o.explain_analyze || needs_provenance(o) || o.dsv_in.comment != 0 { return false, false, EXIT_OK }
 		return stream_stdin_dsv(o, cfg, plan, worker, osink, emit, pin, sp, e, stderr_w, alloc)
 	}
 	is_json_pipe := e.id == .Json && fr == .Single && is_pipe && !needs_provenance(o)
@@ -627,11 +628,12 @@ stream_stdin_delim :: proc(
 	nl_inc := i64(1 if fr == .Lines else 0)
 	last_had_err := false
 	cur_runner := runner
-	can_par_batch := sh.lang == .Jq && fr == .Lines && (cur_runner != nil || (parallel_allowed && lazy_pool != nil)) &&
+	can_par_batch := fr == .Lines && (cur_runner != nil || (parallel_allowed && lazy_pool != nil)) &&
+		!stury.session_needs_serial_eval(&sh.session, o.budget) &&
 		!needs_provenance(o) && !o.skip_bad && !o.unbuffered &&
 		o.dups != .All && o.dups != .Refuse && o.dups != .First &&
 		!cfg.to_tabular && cfg.to_render == .None && !cfg.to_columnar && !cfg.one_doc && !cfg.to_non_json &&
-		!o.explain && o.plan_out == "" && o.plan_file == "" &&
+		!o.explain && !o.explain_analyze && o.plan_out == "" && o.plan_file == "" &&
 		o.budget.memory == 0 && (plan == nil || len(plan.serial_why) == 0)
 	defer wex.has_pipe_line = false
 
@@ -695,7 +697,7 @@ stream_stdin_delim :: proc(
 							if res.err == .Halted {
 								return true, bad_cnt > 0, emit_halt_outcome(sh, worker, osink, stderr_w)
 							}
-							if res.err == .Stopped {
+							if res.err == .Stopped || (sh.lang == .Sql && worker.sql_run.limit_reached) {
 								return true, bad_cnt > 0, EXIT_OK
 							}
 							if res.err == .Read_Error {

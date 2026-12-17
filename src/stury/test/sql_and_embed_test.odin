@@ -9,6 +9,7 @@ import "stury:host"
 import "stury:formats/html"
 import "stury:formats/json"
 import "stury:lib/core/tape"
+import "stury:lib/query"
 import "stury:formats/parquet"
 import "stury:stury"
 import "stury:testkit"
@@ -21,7 +22,7 @@ stury_facade_sql_and_default_embed_registry :: proc(t: ^testing.T) {
 	// 1. `stury.sql_compile` + `stury.sql_eval` with default `embed_registry()` (`FROM ~jq` + `ARRAY(~jsonpath)`).
 	{
 		sp, serr := stury.sql_compile(`SELECT id, ARRAY(~jsonpath('$.tags[*]', o)) AS tags FROM ~jq('.orders[]') AS o ORDER BY id`)
-		testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
+		testing.expect_value(t, serr.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(sp)
 
 		col: Test_Collect
@@ -36,7 +37,7 @@ stury_facade_sql_and_default_embed_registry :: proc(t: ^testing.T) {
 	// 2. `stury.sql_eval` with `FROM ~css` over HTML and `Aux_Source` CSV join!
 	{
 		sp, serr := stury.sql_compile(`SELECT td[0] AS k, td[1] AS v FROM ~css('table tr') ORDER BY k`)
-		testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
+		testing.expect_value(t, serr.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(sp)
 
 		col: Test_Collect
@@ -63,10 +64,10 @@ stury_facade_sql_and_default_embed_registry :: proc(t: ^testing.T) {
 		assert_items_equal(t, col.items[:], {`{"dept":"a","s":10}`, `{"dept":"b","s":5}`})
 	}
 
-	// 4. `stury.sql_eval` with CSV `--infer` + `stury.check_sql_filter_description` against SQL DDL!
+	// 4. `stury.sql_eval` with CSV `--infer` + `stury.check_sql_filter` against SQL DDL!
 	{
 		sp, serr := stury.sql_compile(`SELECT name FROM input WHERE score >= 90 ORDER BY name`)
-		testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
+		testing.expect_value(t, serr.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(sp)
 
 		col: Test_Collect
@@ -92,7 +93,7 @@ stury_facade_sql_and_default_embed_registry :: proc(t: ^testing.T) {
 	// 5. Pipeline lifetime safety in `stury.sql_eval`: NDJSON `SELECT * ORDER BY` + HTML CTE `FROM ~css`.
 	{
 		sp_nd, serr1 := stury.sql_compile(`SELECT * FROM _ ORDER BY id`)
-		testing.expect_value(t, serr1.kind, stury.Sql_Compile_Error{}.kind)
+		testing.expect_value(t, serr1.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(sp_nd)
 		col1: Test_Collect
 		defer test_collect_destroy(&col1)
@@ -103,7 +104,7 @@ stury_facade_sql_and_default_embed_registry :: proc(t: ^testing.T) {
 		assert_items_equal(t, col1.items[:], {`{"id":1,"meta":{"k":"one-long-value"}}`, `{"id":2,"meta":{"k":"two-long-value"}}`})
 
 		sp_html, serr2 := stury.sql_compile(`WITH items AS (SELECT value FROM ~css('li')) SELECT value FROM items ORDER BY value DESC`)
-		testing.expect_value(t, serr2.kind, stury.Sql_Compile_Error{}.kind)
+		testing.expect_value(t, serr2.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(sp_html)
 		col2: Test_Collect
 		defer test_collect_destroy(&col2)
@@ -122,8 +123,8 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 	// 1. `stury.sql_eval` runtime error message is cloned (no UAF after `st.run` destroyed under ASan).
 	{
 		sp, serr := stury.sql_compile(`SELECT 1 / 0 AS bad FROM _`)
-		defer stury.sql_destroy_compile_error(&serr)
-		testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
+		defer query.destroy_compile_error(&serr)
+		testing.expect_value(t, serr.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(sp)
 
 		col: Test_Collect
@@ -144,8 +145,8 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 			{`SELECT sku FROM ~jsonpath('$.items[?@.ok == true]')`, `{"sku":"A"}|{"sku":"C"}`},
 		}) {
 			sp, serr := stury.sql_compile(tc[0])
-			defer stury.sql_destroy_compile_error(&serr)
-			testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
+			defer query.destroy_compile_error(&serr)
+			testing.expect_value(t, serr.kind, query.Compile_Error_Kind.None)
 			defer stury.sql_destroy(sp)
 
 			col: Test_Collect
@@ -162,8 +163,8 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 	// 3. Hint 3 `Conditional_Whole` `!=` NaN parity on YAML `.nan` (returns NaN row, matching `sql/expr.odin`).
 	{
 		sp, serr := stury.sql_compile(`SELECT * FROM _ WHERE x != 1`)
-		defer stury.sql_destroy_compile_error(&serr)
-		testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
+		defer query.destroy_compile_error(&serr)
+		testing.expect_value(t, serr.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(sp)
 
 		col: Test_Collect
@@ -178,8 +179,8 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 	// 4. 0-record NDJSON runs `run_finish` for CTE and aux-only SQL queries!
 	{
 		sp_cte, serr1 := stury.sql_compile(`WITH c AS (SELECT 42 AS ans) SELECT ans FROM c`)
-		defer stury.sql_destroy_compile_error(&serr1)
-		testing.expect_value(t, serr1.kind, stury.Sql_Compile_Error{}.kind)
+		defer query.destroy_compile_error(&serr1)
+		testing.expect_value(t, serr1.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(sp_cte)
 
 		col1: Test_Collect
@@ -190,8 +191,8 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 		assert_items_equal(t, col1.items[:], {`{"ans":42}`})
 
 		sp_aux, serr2 := stury.sql_compile(`SELECT name FROM users ORDER BY name`, {aux_names = {"users"}})
-		defer stury.sql_destroy_compile_error(&serr2)
-		testing.expect_value(t, serr2.kind, stury.Sql_Compile_Error{}.kind)
+		defer query.destroy_compile_error(&serr2)
+		testing.expect_value(t, serr2.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(sp_aux)
 
 		col2: Test_Collect
@@ -210,8 +211,8 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 	//    and COUNT(*) over JSON arrays / nested paths returns exact row counts.
 	{
 		sp_lim, el := stury.sql_compile(`SELECT id FROM _ LIMIT 2`)
-		defer stury.sql_destroy_compile_error(&el)
-		testing.expect_value(t, el.kind, stury.Sql_Compile_Error{}.kind)
+		defer query.destroy_compile_error(&el)
+		testing.expect_value(t, el.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(sp_lim)
 
 		col: Test_Collect
@@ -227,8 +228,8 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 		testing.expect_value(t, res_stop.err, stury.Query_Error.Stopped)
 
 		sp_cnt, ec := stury.sql_compile(`SELECT COUNT(*) AS n FROM _`)
-		defer stury.sql_destroy_compile_error(&ec)
-		testing.expect_value(t, ec.kind, stury.Sql_Compile_Error{}.kind)
+		defer query.destroy_compile_error(&ec)
+		testing.expect_value(t, ec.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(sp_cnt)
 
 		col_c: Test_Collect
@@ -287,8 +288,8 @@ stury_parallel_columnar_sql_parquet_and_arrow :: proc(t: ^testing.T) {
 
 	for q in queries {
 		sp, cerr := stury.sql_compile(q)
-		defer stury.sql_destroy_compile_error(&cerr)
-		testing.expect_value(t, cerr.kind, stury.Sql_Compile_Error{}.kind)
+		defer query.destroy_compile_error(&cerr)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(sp)
 
 		for c in cases {
@@ -370,8 +371,8 @@ balanced_embeds_raw_hashes_offsets_and_bugfixes :: proc(t: ^testing.T) {
 	// 3. SQL -> `FROM ~jq{ ... }`, `SELECT ~jq{ ... }(col)`, `ARRAY(~jsonpath{ ... }(o))`, and `FROM ~jq{ ... }($aux) AS x`.
 	{
 		sp, serr := stury.sql_compile(`SELECT o.id, ~jq{ .user.name + "}" }(o) AS uname, ARRAY(~jsonpath{ $.tags[*] }(o)) AS tags FROM ~jq{ .orders[] | select(.active) } AS o ORDER BY o.id`)
-		defer stury.sql_destroy_compile_error(&serr)
-		testing.expectf(t, serr.kind == stury.Sql_Compile_Error{}.kind, "sql_compile failed: kind=%v off=%d msg=%q", serr.kind, serr.offset, serr.message)
+		defer query.destroy_compile_error(&serr)
+		testing.expectf(t, serr.kind == query.Compile_Error_Kind.None, "sql_compile failed: kind=%v off=%d msg=%q", serr.kind, serr.offset, serr.message)
 		defer stury.sql_destroy(sp)
 
 		col: Test_Collect
@@ -384,8 +385,8 @@ balanced_embeds_raw_hashes_offsets_and_bugfixes :: proc(t: ^testing.T) {
 	}
 	{
 		sp, serr := stury.sql_compile(`SELECT x.v FROM ~jq{ .items[] }($aux) AS x ORDER BY x.v`, {aux_names = {"aux"}})
-		defer stury.sql_destroy_compile_error(&serr)
-		testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
+		defer query.destroy_compile_error(&serr)
+		testing.expect_value(t, serr.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(sp)
 
 		col: Test_Collect
@@ -443,13 +444,13 @@ balanced_embeds_raw_hashes_offsets_and_bugfixes :: proc(t: ^testing.T) {
 		// SQL error offset + `~xpath` in unknown language message.
 		sq_bad := `SELECT ~sql{ SELECT @ } FROM _`
 		sp1, serr1 := stury.sql_compile(sq_bad)
-		defer stury.sql_destroy_compile_error(&serr1)
+		defer query.destroy_compile_error(&serr1)
 		defer stury.sql_destroy(sp1)
 		testing.expect(t, serr1.kind != .None)
 		testing.expect_value(t, serr1.offset, strings.index_byte(sq_bad, '@'))
 
 		sp2, serr2 := stury.sql_compile(`SELECT * FROM ~bogus{ . }`)
-		defer stury.sql_destroy_compile_error(&serr2)
+		defer query.destroy_compile_error(&serr2)
 		defer stury.sql_destroy(sp2)
 		testing.expect(t, serr2.kind == .Semantic && strings.contains(serr2.message, "~xpath"))
 	}

@@ -7,14 +7,6 @@ import "stury:lib/query"
 // Core expression evaluator: `Eval_Ctx`, step/cancel budget, 3-valued Kleene logic (`eval_predicate`),
 // `eval_expr` dispatch, and binary operators (`eval_binary`).
 
-Run_End :: enum u8 {
-	Done,     // completed normally
-	Stopped,  // emit callback returned false or LIMIT reached
-	Tainted,  // partial-document read miss (uncatchable)
-	Exceeded, // step, depth, memory budget, or external cancel tripped
-	Failed,   // runtime evaluation error (e.g. divide by zero, invalid CAST)
-}
-
 @(private)
 Tri_Bool :: enum u8 {
 	False,
@@ -59,7 +51,7 @@ Eval_Ctx :: struct {
 	permissive:      bool,
 	saw_str_num_cmp: bool,
 	embed_host:      ^query.Embed_Host,
-	end:             Run_End,
+	end:             query.Run_End,
 	err_msg:         string,
 	err_msg_owned:   bool,
 }
@@ -146,7 +138,7 @@ ec_fail_heap :: proc(ec: ^Eval_Ctx) -> (query.Value, bool) {
 }
 
 @(private)
-ec_fail :: proc(ec: ^Eval_Ctx, end: Run_End, msg: string) -> (query.Value, bool) {
+ec_fail :: proc(ec: ^Eval_Ctx, end: query.Run_End, msg: string) -> (query.Value, bool) {
 	eval_ctx_destroy_err(ec)
 	ec.end = end
 	ec.err_msg = msg

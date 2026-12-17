@@ -30,32 +30,6 @@ Compile_Options :: struct {
 @(private)
 DEFAULT_MAX_DEPTH :: 256
 
-Error_Kind :: enum u8 {
-	None,
-	Syntax,
-	Semantic,
-	Depth,
-	Memory,
-}
-
-Compile_Error :: struct {
-	kind:          Error_Kind,
-	offset:        int,
-	message:       string,
-	message_owned: bool,
-	allocator:     runtime.Allocator,
-}
-
-destroy_compile_error :: proc(err: ^Compile_Error) {
-	if err == nil {
-		return
-	}
-	if err.message_owned && len(err.message) > 0 && err.allocator.procedure != nil {
-		delete(err.message, err.allocator)
-	}
-	err^ = {}
-}
-
 Exec_Mode :: enum u8 {
 	// Pure stateless per-row SELECT/WHERE (including per-row UNNEST/LATERAL/table-embed) with no aux joins, GROUP BY, aggregates, DISTINCT, ORDER BY, LIMIT/OFFSET, or CTEs.
 	Row_Stream,

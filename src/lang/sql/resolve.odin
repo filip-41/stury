@@ -3,6 +3,7 @@ package sql
 import "base:runtime"
 import "core:strconv"
 import "stury:lib/core/tape"
+import "stury:lib/query"
 
 // Semantic analysis for stateless SQL: table, CTE, LATERAL, UNNEST, and USING resolution,
 // statement analysis, and execution-mode classification.
@@ -177,7 +178,7 @@ Analyzer :: struct {
 	prog:          ^Program,
 	opts:          Compile_Options,
 	max_depth:     int,
-	err:           Compile_Error,
+	err:           query.Compile_Error,
 	cur_stmt:      ^Select_Stmt,
 	visible_ctes:  []Cte,
 	outer_tables:  []Table_Ref,
@@ -311,7 +312,7 @@ analyze_cte_list :: proc(a: ^Analyzer, ctes: []Cte, outer_ctes: []Cte) -> []Cte 
 }
 
 @(private)
-analyze_and_plan :: proc(prog: ^Program, opts: Compile_Options) -> Compile_Error {
+analyze_and_plan :: proc(prog: ^Program, opts: Compile_Options) -> query.Compile_Error {
 	a := Analyzer{
 		prog      = prog,
 		opts      = opts,
@@ -363,7 +364,7 @@ analyze_and_plan :: proc(prog: ^Program, opts: Compile_Options) -> Compile_Error
 }
 
 @(private)
-a_fail :: proc(a: ^Analyzer, kind: Error_Kind, offset: int, msg: string) {
+a_fail :: proc(a: ^Analyzer, kind: query.Compile_Error_Kind, offset: int, msg: string) {
 	if a.err.kind == .None {
 		a.err = {kind = kind, offset = offset, message = msg}
 	}

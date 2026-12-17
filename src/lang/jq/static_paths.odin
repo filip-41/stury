@@ -53,17 +53,7 @@ static_paths :: proc(prog: ^Program, allocator := context.allocator, truncated: 
 	if truncated != nil { truncated^ = c.truncated }
 	if len(c.paths) == 0 { return nil, nil }
 
-	out := make([]query.Demand_Path, len(c.paths), allocator) or_return
-	for p, i in c.paths {
-		cloned, cerr := slice.clone(p.steps, allocator)
-		if cerr != nil {
-			for j in 0 ..< i { delete(out[j].steps, allocator) }
-			delete(out, allocator)
-			return nil, cerr
-		}
-		out[i] = {steps = cloned, grain = p.grain, attr = p.attr}
-	}
-	return out, nil
+	return query.clone_demand_paths(c.paths[:], allocator)
 }
 
 @(private)

@@ -61,7 +61,7 @@ Embed_Row_Emit_Ctx :: struct {
 	dst:      ^[dynamic]query.Value,
 	emit:     Emit_Proc,
 	data:     rawptr,
-	end:      Run_End,
+	end:      query.Run_End,
 	oom:      bool,
 	tainted:  bool,
 }
@@ -109,7 +109,7 @@ embed_row_emit_cb :: proc(d: rawptr, v: query.Value) -> bool {
 }
 
 @(private)
-run_table_embed_on_value :: proc(run: ^Run, tbl: Table_Ref, base: query.Value, out: ^[dynamic]query.Value, filter: ^Expr = nil) -> Run_End {
+run_table_embed_on_value :: proc(run: ^Run, tbl: Table_Ref, base: query.Value, out: ^[dynamic]query.Value, filter: ^Expr = nil) -> query.Run_End {
 	h := run.h
 	src_in := query.retain(base)
 	if tbl.embed_src != nil && len(tbl.embed_src.path) > 0 {
@@ -152,7 +152,7 @@ collect_table_rows :: proc(
 	out: ^[dynamic]query.Value,
 	depth := 0,
 	filter: ^Expr = nil,
-) -> Run_End {
+) -> query.Run_End {
 	if depth > run.ec.max_depth {
 		run.err_msg = "maximum nesting depth exceeded"
 		return .Failed
@@ -454,7 +454,7 @@ collect_table_rows :: proc(
 // ---- Deferred CTE, aux, and self-join execution
 
 @(private)
-exec_deferred_query :: proc(run: ^Run, emit: Emit_Proc, data: rawptr) -> Run_End {
+exec_deferred_query :: proc(run: ^Run, emit: Emit_Proc, data: rawptr) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 	s := run.prog.stmt
@@ -506,7 +506,7 @@ exec_materialized_stmt :: proc(
 	outer_rows: []query.Value,
 	emit: Emit_Proc,
 	data: rawptr,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 
@@ -732,7 +732,7 @@ exec_materialized_stmt :: proc(
 				return sub.ec.end
 			}
 			sub.row_scratch[0] = row
-			end: Run_End
+			end: query.Run_End
 			if len(s.joins) == 0 {
 				end = process_joined_tuple(&sub, s, sub.row_scratch[:1], need_buf, emit, data)
 			} else if s.pre_where != nil {

@@ -89,7 +89,7 @@ Exec_Options :: struct {
 	eval_each:               Eval_Doc_Proc,
 	eval_each_ctx:           rawptr,
 	eval_each_count:         Count_Doc_Proc,
-	emit_spine_length:       Emit_Total_Proc,
+	emit_total:              Emit_Total_Proc,
 	pred_eval:               Pred_Doc_Proc,
 	pred_ctx:                rawptr,
 	pred_eval_worker:        Pred_Doc_Proc,
@@ -166,6 +166,7 @@ execute :: proc(
 	case .Spine_Parallel:    res = exec_spine_parallel(plan, decision, src, &eff)
 	case .Projection_Direct: res = exec_projection_direct(plan, decision, src, &eff)
 	case .Conditional_Whole: res = exec_conditional_whole(plan, decision, src, &eff)
+	case .Fold:              res = exec_fold(plan, decision, src, &eff)
 	case .Files_Parallel, .Unsupported: res = {err = .Unsupported}
 	}
 	if eff.stats != nil {
@@ -589,6 +590,46 @@ exec_emit_default_doc :: proc(doc: ^tape.Document, emit: Emitter, alloc: runtime
 		return {err = .Stopped}
 	}
 	return {emitted = 1}
+}
+
+@(private)
+finish_emit_total :: proc(total_count: u64, opts: ^Exec_Options, res: ^Exec_Result) {
+	t_eval := stats_tick_now() if opts.stats != nil else {}
+	g := Guard_Emit{inner = opts.emit}
+	cerr := opts.emit_total(opts.eval_ctx, total_count, Emitter{fn = guard_emit_fn, data = &g})
+	res.emitted += g.emitted
+	res.err = .Stopped if (g.stopped && cerr == .None) else cerr
+	if opts.stats != nil {
+		opts.stats.eval_ms += stats_tick_ms(t_eval)
+	}
+}
+
+@(private)
+check_prefix_records_end :: proc(
+	recs: ^tape.Records,
+	dec: ^Decision,
+	src: []u8,
+	check_array_prefix: bool,
+	prefix: []tape.Step,
+	opts: ^Exec_Options,
+	count: u64,
+	res: ^Exec_Result,
+) -> (fallback, has_err: bool) {
+	if recs.err != nil {
+		if check_array_prefix && count == 0 {
+			if bo, is_bo := recs.err.(tape.Bad_Option); is_bo && bo.option == "framing" {
+				return true, false
+			}
+		}
+		res.err, res.read_err = tape_err_kind(recs.err), recs.err
+		return false, true
+	}
+	if check_array_prefix && count == 0 {
+		if ans, ferr := find(src, prefix, dec.spec, {stop_early = true}, build_tape_opts(opts, false), opts.allocator); ferr != nil || ans.outcome != .Found || ans.kind != .Array {
+			return true, false
+		}
+	}
+	return false, false
 }
 
 @(private)

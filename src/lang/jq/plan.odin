@@ -194,8 +194,12 @@ analyze_plan_with_vars :: proc(prog: ^Program, ext_vars: []string, opts := Analy
 	}
 	finalize_ext_aux(&a, &plan.contract, allocator)
 	finalize_embed_summaries(&a, &plan.contract, allocator)
-	if !opts.null_input && !opts.slurp && !opts.raw_input {
-		extract_hints(&a, prog.body, &plan, opts.materialize_each, allocator)
+	if !opts.null_input && !opts.raw_input {
+		if opts.slurp {
+			extract_slurp_fold_hint(&a, prog.body, &plan, allocator)
+		} else {
+			extract_hints(&a, prog.body, &plan, opts.materialize_each, allocator)
+		}
 	}
 	ok = seal_listing(&plan)
 	return plan, ok

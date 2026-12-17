@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "stury:engine"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -133,7 +134,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 				} else {
 					if !started { strings.write_byte(b, '.') }
 					strings.write_byte(b, '[')
-					_ = engine.append_quoted_escaped(&b.buf, k, '"', escape_del = false)
+					_ = spell.append_quoted_escaped(&b.buf, k, '"', escape_del = false)
 					strings.write_byte(b, ']')
 				}
 				// Repeated keys read as arrays under `.Group`: jq indexes them from 0.
@@ -156,7 +157,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 					strings.write_string(b, a)
 				} else {
 					strings.write_byte(b, '[')
-					_ = engine.append_quoted_escaped(&b.buf, a, '"', escape_del = false)
+					_ = spell.append_quoted_escaped(&b.buf, a, '"', escape_del = false)
 					strings.write_byte(b, ']')
 				}
 				started = true
@@ -174,7 +175,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 					strings.write_string(b, k)
 				} else {
 					strings.write_byte(b, '[')
-					_ = engine.append_quoted_escaped(&b.buf, k, '\'', escape_del = false)
+					_ = spell.append_quoted_escaped(&b.buf, k, '\'', escape_del = false)
 					strings.write_byte(b, ']')
 				}
 				// Repeated keys read as arrays under `.Group`: JSONPath indexes them from 0.
@@ -188,7 +189,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 			case .Attribute:
 				a := tape.node_path_seg_key(path, seg)
 				strings.write_string(b, "['@")
-				_ = engine.append_quoted_escaped(&b.buf, a, '\'', escape_del = false, emit_quotes = false)
+				_ = spell.append_quoted_escaped(&b.buf, a, '\'', escape_del = false, emit_quotes = false)
 				strings.write_string(b, "']")
 			}
 		}

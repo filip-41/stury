@@ -90,7 +90,6 @@ resolve_embed_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
 	}
 
 	ep, eerr := query.compile_embed(r.opts.embed, lang, {
-		mode            = .Stream,
 		src             = src_str,
 		max_depth       = r.opts.max_depth,
 		aux_names       = aux_names[:],
@@ -102,7 +101,7 @@ resolve_embed_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
 		allocator       = r.backing,
 	})
 	if eerr.kind != .None {
-		defer query.destroy_embed_compile_error(&eerr)
+		defer query.destroy_compile_error(&eerr)
 		loc := arg0.loc
 		if eerr.offset >= 0 {
 			base := loc.start if .Raw_Embed in arg0.flags else min(loc.start + 1, loc.end)
@@ -438,7 +437,7 @@ start_embed :: proc(m: ^Machine, r: ^Regs, n: ^Node, bindings_val: query.Value) 
 		err_msg_owned   = &err_msg_owned,
 	}
 
-	end := slot.prog.provider.run(slot.prog.provider.ctx, req, cb, &col)
+	end := slot.prog.provider.run(req, cb, &col)
 
 	if has_steps {
 		if m.cancel != nil {

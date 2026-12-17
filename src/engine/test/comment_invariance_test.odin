@@ -53,7 +53,7 @@ eval_doc_sql_str :: proc(t: ^testing.T, doc: tape.Document, prog: ^sql.Program, 
 		return true
 	}
 	end := sql.eval(prog, &h, root, on_row, &cx)
-	testing.expect_value(t, end, sql.Run_End.Done, loc = loc)
+	testing.expect_value(t, end, query.Run_End.Done, loc = loc)
 	return strings.to_string(cx.sb)
 }
 

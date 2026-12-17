@@ -23,7 +23,7 @@ sql_bridge_sink :: proc(d: rawptr, val: query.Value) -> bool {
 }
 
 @(private)
-finish_sql_run_end :: proc(cur_w: ^Query_Worker, end: sql.Run_End, bridge_err: engine.Exec_Error) -> engine.Exec_Error {
+finish_sql_run_end :: proc(cur_w: ^Query_Worker, end: query.Run_End, bridge_err: engine.Exec_Error) -> engine.Exec_Error {
 	if bridge_err != .None {
 		return bridge_err
 	}
@@ -162,6 +162,20 @@ session_agg_batch_sql :: proc(ctx: rawptr, batch: ^tape.Column_Batch) -> engine.
 @(private)
 session_eval_sql_each :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 	return eval_sql_with((^Query_Worker)(ctx), true, doc, meta, emit)
+}
+
+@(private)
+session_emit_sql_total :: proc(ctx: rawptr, total: u64, _: engine.Emitter) -> engine.Exec_Error {
+	w := (^Query_Worker)(ctx)
+	if w == nil || w.session == nil { return .No_Memory }
+	s := w.session
+	fend := sql.run_feed_count_star(&w.sql_run, total)
+	if fend != .Done {
+		ee := finish_sql_run_end(w, fend, .None)
+		session_merge_outcome(s, w, {file_idx = max(int), lo = max(u64), rec_idx = max(u64)}, ee, false)
+		return ee
+	}
+	return .None
 }
 
 @(private = "file")

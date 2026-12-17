@@ -11,7 +11,7 @@ import "stury:lib/query"
 // Compiles a SQL `SELECT` (optionally prefixed with `WITH ...`) query into an immutable `^Program`,
 // including `query.Plan` demand analysis and engine hints. Caller frees with `destroy_program(prog)`.
 @(require_results)
-compile :: proc(src: string, opts := Compile_Options{}, allocator := context.allocator) -> (prog: ^Program, err: Compile_Error) {
+compile :: proc(src: string, opts := Compile_Options{}, allocator := context.allocator) -> (prog: ^Program, err: query.Compile_Error) {
 	p_obj, aerr := new(Program, allocator)
 	if aerr != nil || p_obj == nil {
 		return nil, {kind = .Memory, message = "out of memory"}
@@ -83,18 +83,18 @@ Parser :: struct {
 	opts:      Compile_Options,
 	depth:     int,
 	max_depth: int,
-	err:       Compile_Error,
+	err:       query.Compile_Error,
 }
 
 @(private)
-p_fail :: proc(p: ^Parser, kind: Error_Kind, msg: string, tok: Token) {
+p_fail :: proc(p: ^Parser, kind: query.Compile_Error_Kind, msg: string, tok: Token) {
 	if p.err.kind == .None {
 		p.err = {kind = kind, offset = int(tok.lo), message = msg}
 	}
 }
 
 @(private)
-p_fail_parts :: proc(p: ^Parser, kind: Error_Kind, tok: Token, fallback: string, parts: ..string) {
+p_fail_parts :: proc(p: ^Parser, kind: query.Compile_Error_Kind, tok: Token, fallback: string, parts: ..string) {
 	if p.err.kind != .None {
 		return
 	}

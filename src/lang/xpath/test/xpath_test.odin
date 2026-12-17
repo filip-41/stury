@@ -265,20 +265,20 @@ xpath_html_fold_budget_cancel_and_errors :: proc(t: ^testing.T) {
 	ctx := struct{h: ^query.Heap, s: ^string}{&h, &got}
 	end, _ := xpath.eval(prog, &h, &hdoc, (^query.Doc_Block)(dv.p), tape.ROOT, cb, &ctx)
 	defer delete(got)
-	testing.expect_value(t, end, xpath.Eval_End.Done)
+	testing.expect_value(t, end, query.Run_End.Done)
 	testing.expect_value(t, got, "/x")
 
 	// Budget steps exceeded
 	end_steps, _ := xpath.eval(prog, &h, &hdoc, (^query.Doc_Block)(dv.p), tape.ROOT, nil, nil, {budget = {steps = 2}})
-	testing.expect_value(t, end_steps, xpath.Eval_End.Exceeded)
+	testing.expect_value(t, end_steps, query.Run_End.Exceeded)
 
 	// Cancellation flag
 	cancel: u32 = 1
 	end_cancel, _ := xpath.eval(prog, &h, &hdoc, (^query.Doc_Block)(dv.p), tape.ROOT, nil, nil, {cancel = &cancel})
-	testing.expect_value(t, end_cancel, xpath.Eval_End.Stopped)
+	testing.expect_value(t, end_cancel, query.Run_End.Stopped)
 
 	// Compile errors
-	bad := [?]struct{expr: string, kind: xpath.Compile_Error_Kind}{
+	bad := [?]struct{expr: string, kind: query.Compile_Error_Kind}{
 		{"", .Syntax},
 		{"unknown-fn()", .Semantic},
 		{"count()", .Semantic},
@@ -325,11 +325,11 @@ xpath_depth_cbor_embed_and_ieee754_edges :: proc(t: ^testing.T) {
 	}
 	cc := struct{h: ^query.Heap, n: ^i64}{&h, &got_cnt}
 	end_deep, _ := xpath.eval(p_cnt, &h, &deep_doc, nil, tape.ROOT, cb_i64, &cc)
-	testing.expect_value(t, end_deep, xpath.Eval_End.Done)
+	testing.expect_value(t, end_deep, query.Run_End.Done)
 	testing.expect_value(t, got_cnt, i64(DEEP))
 
 	end_depth_cap, _ := xpath.eval(p_cnt, &h, &deep_doc, nil, tape.ROOT, nil, nil, {budget = {depth = 10}})
-	testing.expect_value(t, end_depth_cap, xpath.Eval_End.Exceeded)
+	testing.expect_value(t, end_depth_cap, query.Run_End.Exceeded)
 
 	// 2. Binary format (CBOR) decodes booleans & numbers properly (not raw wire bytes).
 	jdoc, jerr := json.build(transmute([]u8)string(`{"n":42,"ok":true,"no":false,"s":"hi"}`))
@@ -354,16 +354,16 @@ xpath_depth_cbor_embed_and_ieee754_edges :: proc(t: ^testing.T) {
 	}
 	bc := struct{h: ^query.Heap, b: ^bool}{&h, &got_bool}
 	end_cbor, _ := xpath.eval(p_cbor, &h, &cdoc, nil, tape.ROOT, cb_bool, &bc)
-	testing.expect_value(t, end_cbor, xpath.Eval_End.Done)
+	testing.expect_value(t, end_cbor, query.Run_End.Done)
 	testing.expect(t, got_bool)
 
 	// 3. embed_provider populates `referenced_vars`, debits `steps_remaining` for internal steps,
 	//    and `eval_var_ref` handles `.Node` and `.Big` variable values.
 	prov := xpath.embed_provider()
-	eres, eerr := prov.compile(nil, {src = `//book[@id = $id and price > $min]`, allocator = context.allocator})
+	eres, eerr := prov.compile({src = `//book[@id = $id and price > $min]`, allocator = context.allocator})
 	testing.expect(t, eerr.kind == .None && eres.handle != nil)
 	defer {
-		prov.destroy(nil, eres.handle, context.allocator)
+		prov.destroy(eres.handle, context.allocator)
 		for v in eres.referenced_vars { delete(v) }
 		delete(eres.referenced_vars)
 	}
@@ -406,14 +406,14 @@ xpath_depth_cbor_embed_and_ieee754_edges :: proc(t: ^testing.T) {
 		return true
 	}
 	ec := struct{h: ^query.Heap, n: ^int}{&h, &emitted}
-	eend := prov.run(nil, {
+	eend := prov.run({
 		handle          = eres.handle,
 		h               = &h,
 		input           = bdv,
 		vars            = evars[:],
 		steps_remaining = &steps_rem,
 	}, cb_cnt, &ec)
-	testing.expect_value(t, eend, query.Embed_End.Done)
+	testing.expect_value(t, eend, query.Run_End.Done)
 	testing.expect_value(t, emitted, 1)
 	testing.expectf(t, steps_rem < 995, "expected internal steps debited from steps_remaining, got %d", steps_rem)
 
@@ -458,12 +458,12 @@ xpath_depth_cbor_embed_and_ieee754_edges :: proc(t: ^testing.T) {
 	empty_doc, _ := xml.build(transmute([]u8)string(`<r/>`))
 	defer xml.destroy(&empty_doc)
 	_, unb_end, _ := xpath.eval_nodes(p_unb, &empty_doc)
-	testing.expect_value(t, unb_end, xpath.Eval_End.Failed)
+	testing.expect_value(t, unb_end, query.Run_End.Failed)
 
 	// `eval_nodes` honors pre-build `cancel`.
 	cancel: u32 = 1
 	_, can_end, _ := xpath.eval_nodes(p_cnt, &empty_doc, tape.ROOT, {cancel = &cancel})
-	testing.expect_value(t, can_end, xpath.Eval_End.Stopped)
+	testing.expect_value(t, can_end, query.Run_End.Stopped)
 
 	// `concat()` accepts > 1024 arguments.
 	cbuf := strings.builder_make()

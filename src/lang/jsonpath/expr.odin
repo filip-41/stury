@@ -1,8 +1,5 @@
 package jsonpath
 
-import "core:math"
-import "core:mem"
-import "stury:lib/base/regex"
 import "stury:lib/query"
 
 // Filter expression evaluation, RFC 9535 §2.3.5.2.2 comparisons, and I-Regexp cache.
@@ -112,12 +109,12 @@ eval_simple_leaf_val :: #force_inline proc(m: ^Machine, e: ^Expr, cur: query.Val
 		v, st := query.member(m.h, start, segs[0].selectors[0].name)
 		if m.h.tainted || st != .Ok {
 			query.release(m.h, v)
-			abort_run(m, .Tainted if m.h.tainted else status_to_end(m.h))
+			abort_run(m, status_to_end(m.h))
 			return query.ABSENT, false, false
 		}
 		return v, v.kind != .Absent, true
 	}
-	v, found, end := eval_static_chain_fast(m.h, start, segs, false)
+	v, found, end := eval_static_chain(m.h, start, segs, false, nil, false)
 	if end != .Done {
 		abort_run(m, end)
 		return query.ABSENT, false, false
@@ -165,8 +162,8 @@ eval_simple_val :: proc(m: ^Machine, e: ^Expr, cur: query.Value) -> (val: query.
 	owns_cont := false
 	if len(prefix) > 0 {
 		found: bool
-		end: Run_End
-		cont, found, end = eval_static_chain_fast(m.h, start, prefix, false)
+		end: query.Run_End
+		cont, found, end = eval_static_chain(m.h, start, prefix, false, nil, false)
 		if end != .Done {
 			abort_run(m, end)
 			return query.ABSENT, false, false
@@ -214,19 +211,11 @@ eval_simple_atom_bool :: proc(m: ^Machine, e: ^Expr, cur: query.Value) -> (res: 
 		}
 		return run_regex(m, e.compiled_re, str_val)
 	case .Query:
-		start := m.root if e.query.kind == .Root else cur
-		if len(e.query.segments) == 0 {
-			return true, true
-		}
-		v, found, end := eval_static_chain_fast(m.h, start, e.query.segments, false)
-		if found {
+		v, owned := eval_simple_leaf_val(m, e, cur) or_return
+		if owned {
 			query.release(m.h, v)
 		}
-		if end != .Done {
-			abort_run(m, end)
-			return false, false
-		}
-		return found, true
+		return owned || len(e.query.segments) == 0, true
 	}
 	return false, true
 }
@@ -403,6 +392,19 @@ step_func_expr :: proc(m: ^Machine, f: ^Eval_Frame, e: ^Expr) {
 // ---- RFC 9535 §2.3.5.2.2 comparisons
 
 @(private = "file")
+cmp_ordered :: #force_inline proc "contextless" (a, b: $T, op: Compare_Op) -> bool {
+	switch op {
+	case .Eq: return a == b
+	case .Ne: return a != b
+	case .Lt: return a < b
+	case .Le: return a <= b
+	case .Gt: return a > b
+	case .Ge: return a >= b
+	}
+	return false
+}
+
+@(private = "file")
 eval_compare :: proc(m: ^Machine, a, b: query.Value, op: Compare_Op) -> (res: bool, ok: bool) {
 	ta, tb := query.type_of(a), query.type_of(b)
 	if ta != tb {
@@ -414,18 +416,10 @@ eval_compare :: proc(m: ^Machine, a, b: query.Value, op: Compare_Op) -> (res: bo
 	case .Number:
 		if ai, aok := query.as_exact_i64(a); aok {
 			if bi, bok := query.as_exact_i64(b); bok {
-				switch op {
-				case .Eq: return ai == bi, true
-				case .Ne: return ai != bi, true
-				case .Lt: return ai < bi, true
-				case .Le: return ai <= bi, true
-				case .Gt: return ai > bi, true
-				case .Ge: return ai >= bi, true
-				}
+				return cmp_ordered(ai, bi, op), true
 			}
 		}
-		if (a.kind != .Int && a.kind != .Big && math.is_nan(a.f if a.kind == .Double else query.as_f64(a))) ||
-		   (b.kind != .Int && b.kind != .Big && math.is_nan(b.f if b.kind == .Double else query.as_f64(b))) {
+		if query.is_nan_value(a) || query.is_nan_value(b) {
 			return op == .Ne, true
 		}
 		cmp := query.compare_numbers(m.h, a, b)
@@ -433,34 +427,11 @@ eval_compare :: proc(m: ^Machine, a, b: query.Value, op: Compare_Op) -> (res: bo
 			abort_run(m, status_to_end(m.h))
 			return false, false
 		}
-		switch op {
-		case .Eq: return cmp == 0, true
-		case .Ne: return cmp != 0, true
-		case .Lt: return cmp < 0, true
-		case .Le: return cmp <= 0, true
-		case .Gt: return cmp > 0, true
-		case .Ge: return cmp >= 0, true
-		}
+		return cmp_ordered(cmp, 0, op), true
 	case .String:
-		sa, sb := query.text_of(a), query.text_of(b)
-		switch op {
-		case .Eq: return sa == sb, true
-		case .Ne: return sa != sb, true
-		case .Lt: return sa < sb, true
-		case .Le: return sa <= sb, true
-		case .Gt: return sa > sb, true
-		case .Ge: return sa >= sb, true
-		}
+		return cmp_ordered(query.text_of(a), query.text_of(b), op), true
 	case .Bytes:
-		cmp := query.compare_bytes(query.bytes_of(a), query.bytes_of(b))
-		switch op {
-		case .Eq: return cmp == 0, true
-		case .Ne: return cmp != 0, true
-		case .Lt: return cmp < 0, true
-		case .Le: return cmp <= 0, true
-		case .Gt: return cmp > 0, true
-		case .Ge: return cmp >= 0, true
-		}
+		return cmp_ordered(query.compare_bytes(query.bytes_of(a), query.bytes_of(b)), 0, op), true
 	case .Array, .Object:
 		if op == .Lt || op == .Gt {
 			return false, true
@@ -472,7 +443,7 @@ eval_compare :: proc(m: ^Machine, a, b: query.Value, op: Compare_Op) -> (res: bo
 		}
 		eq, st := query.equal(m.h, a, b)
 		if m.h.tainted || st != .Ok {
-			abort_run(m, .Tainted if m.h.tainted else status_to_end(m.h))
+			abort_run(m, status_to_end(m.h))
 			return false, false
 		}
 		return (!eq) if op == .Ne else eq, true
@@ -483,7 +454,7 @@ eval_compare :: proc(m: ^Machine, a, b: query.Value, op: Compare_Op) -> (res: bo
 // ---- I-Regexp execution and cache
 
 @(private = "file")
-run_regex :: proc(m: ^Machine, re: ^regex.Regex, str_val: query.Value) -> (bool, bool) {
+run_regex :: proc(m: ^Machine, re: ^query.Regex, str_val: query.Value) -> (bool, bool) {
 	if query.type_of(str_val) != .String {
 		return false, true
 	}
@@ -498,7 +469,7 @@ run_regex :: proc(m: ^Machine, re: ^regex.Regex, str_val: query.Value) -> (bool,
 		query.step_budget_spend(&m.steps, c.scratch.spent)
 	}
 	if st != .Ok {
-		end: Run_End = .Exceeded if m.h.err.kind == .Budget || m.h.err.kind == .Memory else .Failed
+		end := status_to_end(m.h)
 		query.clear_error(m.h)
 		abort_run(m, end)
 		return false, false
@@ -516,26 +487,13 @@ run_dynamic_regex :: proc(m: ^Machine, str_val, pat_val: query.Value, anchored: 
 	re, st := query.regex_compile(m.h, &m.run.re_cache, pat_val, dialect, {}, automaton = true, spans = false)
 	if st != .Ok {
 		kind := m.h.err.kind
+		end := status_to_end(m.h)
 		query.clear_error(m.h)
 		if kind == .Pattern {
 			return false, true
 		}
-		abort_run(m, .Exceeded)
+		abort_run(m, end)
 		return false, false
 	}
 	return run_regex(m, re, str_val)
-}
-
-@(private)
-compile_iregexp :: proc(pat: string, anchored: bool, allocator, scratch: mem.Allocator) -> (re: ^regex.Regex, state: Compiled_Pattern_State, oom: bool) {
-	syntax: regex.Syntax = .I_Regexp_Anchored if anchored else .I_Regexp
-	compiled, err := regex.compile(pat, syntax, {}, allocator, scratch, automaton = true, spans = false)
-	if err.kind != .None {
-		return nil, .Invalid, err.kind == .Memory
-	}
-	ptr, alloc_err := new_clone(compiled, allocator)
-	if alloc_err != nil {
-		return nil, .Invalid, true
-	}
-	return ptr, .Valid, false
 }

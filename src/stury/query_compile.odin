@@ -153,8 +153,6 @@ jsonpath_destroy :: jsonpath.destroy_program
 
 // XPath 1.0 frontend compile/destroy entry points.
 Xpath_Program :: xpath.Program
-Xpath_Compile_Options :: xpath.Compile_Options
-Xpath_Compile_Error :: xpath.Compile_Error
 Xpath_Ns_Binding :: xpath.Ns_Binding
 xpath_compile :: xpath.compile
 xpath_destroy :: xpath.destroy_program
@@ -162,11 +160,9 @@ xpath_destroy :: xpath.destroy_program
 // Stateless SQL frontend compile/destroy entry points.
 Sql_Program :: sql.Program
 Sql_Compile_Options :: sql.Compile_Options
-Sql_Compile_Error :: sql.Compile_Error
 sql_destroy :: sql.destroy_program
-sql_destroy_compile_error :: sql.destroy_compile_error
 
-sql_compile :: proc(src: string, opts := Sql_Compile_Options{}, allocator := context.allocator) -> (prog: ^Sql_Program, err: Sql_Compile_Error) {
+sql_compile :: proc(src: string, opts := Sql_Compile_Options{}, allocator := context.allocator) -> (prog: ^Sql_Program, err: query.Compile_Error) {
 	eff := opts
 	reg: query.Embed_Registry
 	if eff.embed == nil {

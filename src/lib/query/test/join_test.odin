@@ -15,7 +15,7 @@ plan_aux_named_demands :: proc(t: ^testing.T) {
 	// Zero-initialized single-source plan works identically with `aux == nil`.
 	p := query.Plan{allocator = context.allocator}
 	p.main = query.finalize_source_demand({{steps = {tape.Name("id")}, grain = .Whole}}, false, context.allocator)
-	if sd, ok := query.aux_demand_for(&p, "users"); ok || sd != nil {
+	if nd, ok := query.aux_named_for(&p, "users"); ok || nd != nil {
 		testing.expect(t, false, "unexpected aux demand on single-source plan")
 	}
 
@@ -34,17 +34,18 @@ plan_aux_named_demands :: proc(t: ^testing.T) {
 	delete(dyn_name, context.allocator) // verify Plan cloned the aux names independently
 	testing.expect_value(t, err, runtime.Allocator_Error(nil))
 
-	u_dem, u_ok := query.aux_demand_for(&p, "users")
-	testing.expect(t, u_ok && u_dem != nil)
+	u_named, u_ok := query.aux_named_for(&p, "users")
+	testing.expect(t, u_ok && u_named != nil)
+	u_dem := &u_named.demand
 	testing.expect_value(t, u_dem.mode, query.Demand_Mode.Partial)
 	testing.expect_value(t, len(u_dem.paths), 1)
 	testing.expect(t, tape.steps_equal(u_dem.paths[0].steps, {tape.All{}, tape.Name("name")}))
 
-	c_dem, c_ok := query.aux_demand_for(&p, "cfg")
-	testing.expect(t, c_ok && c_dem != nil)
-	testing.expect_value(t, c_dem.mode, query.Demand_Mode.Whole)
+	c_named, c_ok := query.aux_named_for(&p, "cfg")
+	testing.expect(t, c_ok && c_named != nil)
+	testing.expect_value(t, c_named.demand.mode, query.Demand_Mode.Whole)
 
-	_, miss_ok := query.aux_demand_for(&p, "missing")
+	_, miss_ok := query.aux_named_for(&p, "missing")
 	testing.expect(t, !miss_ok)
 
 	query.destroy_plan(&p)

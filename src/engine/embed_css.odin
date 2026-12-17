@@ -30,7 +30,7 @@ css_embed_provider :: proc "contextless" () -> query.Embed_Provider {
 }
 
 @(private = "file")
-css_compile_fault_err :: proc(f: tape.Fault, allocator: runtime.Allocator) -> query.Embed_Compile_Error {
+css_compile_fault_err :: proc(f: tape.Fault, allocator: runtime.Allocator) -> query.Compile_Error {
 	off_buf: [24]u8
 	off_str := strconv.write_uint(off_buf[:], f.at, 10)
 	msg, merr := strings.concatenate({"invalid CSS selector at offset ", off_str, ": ", tape.fault_rule(f).message}, allocator)
@@ -47,7 +47,7 @@ css_compile_fault_err :: proc(f: tape.Fault, allocator: runtime.Allocator) -> qu
 }
 
 @(private = "file")
-css_embed_compile :: proc(_: rawptr, req: query.Embed_Compile_Request) -> (res: query.Embed_Compile_Result, err: query.Embed_Compile_Error) {
+css_embed_compile :: proc(req: query.Embed_Compile_Request) -> (res: query.Embed_Compile_Result, err: query.Compile_Error) {
 	sel_src, disp, derr := css.split_display(req.src)
 	if derr != nil {
 		if f, is_fault := derr.(tape.Fault); is_fault {
@@ -86,7 +86,7 @@ css_embed_compile :: proc(_: rawptr, req: query.Embed_Compile_Request) -> (res: 
 }
 
 @(private = "file")
-css_embed_destroy :: proc(_: rawptr, handle: rawptr, allocator: runtime.Allocator) {
+css_embed_destroy :: proc(handle: rawptr, allocator: runtime.Allocator) {
 	if handle == nil {
 		return
 	}
@@ -99,7 +99,7 @@ css_embed_destroy :: proc(_: rawptr, handle: rawptr, allocator: runtime.Allocato
 }
 
 @(private = "file")
-css_embed_compose_plan :: proc(_: rawptr, _: rawptr, _: query.Source_Demand, _: []string, allocator: runtime.Allocator) -> (query.Plan, bool) {
+css_embed_compose_plan :: proc(_: rawptr, _: query.Source_Demand, _: []string, allocator: runtime.Allocator) -> (query.Plan, bool) {
 	return query.Plan{
 		main      = query.whole_demand(facts = true, reason = .Whole_Op),
 		allocator = allocator,
@@ -107,7 +107,7 @@ css_embed_compose_plan :: proc(_: rawptr, _: rawptr, _: query.Source_Demand, _: 
 }
 
 @(private = "file")
-embed_check_step :: #force_inline proc "contextless" (req: query.Embed_Run_Request) -> query.Embed_End {
+embed_check_step :: #force_inline proc "contextless" (req: query.Embed_Run_Request) -> query.Run_End {
 	if req.cancel != nil && intrinsics.atomic_load_explicit(req.cancel, .Relaxed) != 0 {
 		return .Stopped
 	}
@@ -121,12 +121,12 @@ embed_check_step :: #force_inline proc "contextless" (req: query.Embed_Run_Reque
 }
 
 @(private = "file")
-embed_status_end :: #force_inline proc "contextless" (h: ^query.Heap) -> query.Embed_End {
+embed_status_end :: #force_inline proc "contextless" (h: ^query.Heap) -> query.Run_End {
 	return .Exceeded if h.err.kind == .Memory || h.err.kind == .Budget else .Failed
 }
 
 @(private = "file")
-fail_mem :: #force_inline proc(h: ^query.Heap) -> query.Embed_End {
+fail_mem :: #force_inline proc(h: ^query.Heap) -> query.Run_End {
 	_ = query.fail(h, .Memory, .None)
 	return .Exceeded
 }
@@ -152,7 +152,7 @@ next_elem_child :: proc "contextless" (
 	doc: ^tape.Document,
 	c: ^Elem_Cursor,
 	req: query.Embed_Run_Request,
-) -> (step: Elem_Step, key_idx, val_idx: tape.Node_Index, end: query.Embed_End) {
+) -> (step: Elem_Step, key_idx, val_idx: tape.Node_Index, end: query.Run_End) {
 	for {
 		if st := embed_check_step(req); st != .Done {
 			return .Done, tape.NO_NODE, tape.NO_NODE, st
@@ -325,7 +325,7 @@ css_pup_json_elem :: proc(
 	req: query.Embed_Run_Request,
 ) -> (
 	res: query.Value,
-	end: query.Embed_End,
+	end: query.Run_End,
 ) {
 	max_depth := query.depth_limit(h)
 	alloc := query.heap_allocator(h)
@@ -551,7 +551,7 @@ serialize_elem_markup :: proc(
 	scratch_k: ^[dynamic]u8,
 	scratch_v: ^[dynamic]u8,
 	req: query.Embed_Run_Request,
-) -> query.Embed_End {
+) -> query.Run_End {
 	max_depth := query.depth_limit(h)
 	alloc := query.heap_allocator(h)
 	stack: [dynamic]Markup_Frame
@@ -592,10 +592,13 @@ serialize_elem_markup :: proc(
 }
 
 @(private = "file")
-css_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed_Emit_Proc, emit_data: rawptr) -> query.Embed_End {
+css_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Embed_Emit_Proc, emit_data: rawptr) -> query.Run_End {
 	prog := (^Css_Embed_Program)(req.handle)
 	if prog == nil || req.h == nil {
 		return .Failed
+	}
+	if _, bok := query.embed_step_budget(req.steps_remaining); !bok {
+		return .Exceeded
 	}
 	h := req.h
 	d: ^query.Doc_Block
@@ -670,7 +673,7 @@ css_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed
 	defer delete(html_buf)
 
 	is_html := d.doc.format != nil && d.doc.format.options == .Html
-	emitted: u64
+	wrap := query.Embed_Emit_Limit{emit = emit, emit_data = emit_data, max_outputs = req.max_outputs}
 	for match in found.matches {
 		if step_end := embed_check_step(req); step_end != .Done {
 			return step_end
@@ -708,7 +711,7 @@ css_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed
 			if match.value == 0 || d.doc.nodes[match.value - 1].role != .Key {
 				return .Failed
 			}
-			jend: query.Embed_End
+			jend: query.Run_End
 			v, jend = css_pup_json_elem(h, &d.doc, match.value - 1, match.value, &scratch_k, &scratch_v, req)
 			if jend != .Done {
 				return jend
@@ -731,11 +734,7 @@ css_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed
 		if st != .Ok {
 			return embed_status_end(h)
 		}
-		if !emit(emit_data, v) {
-			return .Stopped
-		}
-		emitted += 1
-		if req.max_outputs > 0 && emitted >= req.max_outputs {
+		if !query.embed_emit_limited(&wrap, v) {
 			return .Stopped
 		}
 	}

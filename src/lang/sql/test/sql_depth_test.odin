@@ -421,7 +421,7 @@ sql_depth_edge_regressions :: proc(t: ^testing.T) {
 	// DESCRIBE duplicate keys in one row must not produce negative null_count.
 	{
 		prog, cerr := sql.compile(`DESCRIBE _`)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 
 		h: query.Heap
@@ -438,7 +438,7 @@ sql_depth_edge_regressions :: proc(t: ^testing.T) {
 
 		col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_collected(&col)
-		testing.expect_value(t, sql.eval(prog, &h, root, collect_cb, &col), sql.Run_End.Done)
+		testing.expect_value(t, sql.eval(prog, &h, root, collect_cb, &col), query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 1)
 		if len(col.rows) == 1 {
 			testing.expect_value(t, col.rows[0], `{"column_name":"a","column_type":"integer","null_count":0,"non_null_count":1}`)
@@ -457,9 +457,9 @@ sql_depth_edge_regressions :: proc(t: ^testing.T) {
 	}, .Semantic, {aux_names = {"aux"}})
 	{
 		prog, cerr := sql.compile(`SELECT ROW_NUMBER() OVER w1 FROM _ WINDOW w1 AS (w2), w2 AS (w1)`)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.Semantic)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.Semantic)
 		testing.expect(t, strings.contains(cerr.message, "cyclic"))
 		sql.destroy_program(prog)
-		sql.destroy_compile_error(&cerr)
+		query.destroy_compile_error(&cerr)
 	}
 }

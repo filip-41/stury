@@ -29,6 +29,7 @@ ROUTE_NAMES := [Route_Kind]string {
 	.Spine_Parallel    = "spine_parallel",
 	.Projection_Direct = "projection_direct",
 	.Conditional_Whole = "conditional_whole",
+	.Fold              = "fold",
 	.Files_Parallel    = "files_parallel",
 	.Unsupported       = "unsupported",
 }
@@ -39,6 +40,7 @@ hint_name_of :: proc "contextless" (kind: Route_Kind) -> string {
 	case .Spine_Parallel:    return "spine_split"
 	case .Projection_Direct: return "projection_direct"
 	case .Conditional_Whole: return "conditional_whole"
+	case .Fold:              return "fold"
 	}
 	return "none"
 }
@@ -71,11 +73,17 @@ WHY_TEXT := [Route_Why]string {
 	.Partial_Demand        = "partial demand scans only needed paths",
 	.Projection_Direct_Hit = "Hint 2: direct projection emits leaf values without evaluator",
 	.Conditional_Whole_Hit = "Hint 3: conditional whole scans predicate before building whole",
+	.Fold_Hit              = "Hint 4: structural fold avoids building intermediate collections",
 	.Spine_Split_Hit       = "Hint 1: per-element array split fans elements across worker pool",
 	.Records_Framing       = "framed input iterates record by record",
 	.Parallel_Worker_Pool  = "executes in parallel across worker pool",
-	.Many_Files            = "multiple files dispatched across worker pool",
-	.Unknown_Spec          = "unrecognized format specification",
+	.Many_Files              = "multiple files dispatched across worker pool",
+	.Unknown_Spec            = "unrecognized format specification",
+	.Hint_No_Eval_Each       = "split hint ignored: no eval_each",
+	.Hint_No_Eval_Each_Count = "split hint ignored: no eval_each_count",
+	.Hint_No_Emit_Total      = "hint ignored: no emit_total",
+	.Hint_No_Spine_Collect   = "split hint ignored: no spine_collect",
+	.Hint_No_Eval_Pred       = "conditional_whole hint ignored: no eval_pred",
 }
 
 explain_to :: proc(b: ^strings.Builder, plan: ^query.Plan, decision: ^Decision) {
@@ -159,6 +167,16 @@ CMP_NAMES := [query.Compare_Op]string {
 	.Ge   = ">=",
 }
 
+@(private = "file", rodata)
+FOLD_NAMES := [query.Fold_Kind]string {
+	.None     = "none",
+	.Count    = "count",
+	.Count_If = "count_if",
+	.First    = "first",
+	.Last     = "last",
+	.Index    = "index",
+}
+
 @(private = "file")
 format_plan :: proc(b: ^strings.Builder, p: ^query.Plan) {
 	strings.write_string(b, "source main: ")
@@ -218,6 +236,23 @@ format_plan :: proc(b: ^strings.Builder, p: ^query.Plan) {
 			strings.write_string(b, " cmp=")
 			format_steps(b, cw.cmp.path)
 			fmt.sbprintf(b, " %s ...", CMP_NAMES[cw.cmp.op])
+		}
+		strings.write_byte(b, '\n')
+	}
+	if p.hints.fold.kind != .None {
+		fh := &p.hints.fold
+		fmt.sbprintf(b, "hint fold (%s): ", FOLD_NAMES[fh.kind])
+		if fh.source == .Records {
+			strings.write_string(b, "records")
+		} else {
+			format_steps(b, fh.prefix)
+		}
+		if fh.kind == .Index {
+			fmt.sbprintf(b, " index=%d", fh.index)
+		}
+		if fh.kind == .Count_If && fh.pred != nil {
+			strings.write_string(b, " pred=")
+			format_source_demand(b, &fh.pred.pred_demand)
 		}
 		strings.write_byte(b, '\n')
 	}
@@ -620,10 +655,13 @@ pin_thread_equiv :: proc "contextless" (expected, actual: Plan_Pin) -> (route_eq
 	   (expected.route == "records_serial" && actual.route == "records_parallel") {
 		return true, expected.hint == actual.hint
 	}
-	// `spine_parallel` (`spine_split`) <-> `scan` or `whole` (`none`) with identical demand differs only by worker threads.
+	// `spine_parallel` (`spine_split`) <-> `scan`, `whole` (`none`), or `fold` (`fold`) with identical demand differs only by worker threads.
+	is_serial_spine_alt :: #force_inline proc "contextless" (p: Plan_Pin) -> bool {
+		return ((p.route == "scan" || p.route == "whole") && p.hint == "none") || (p.route == "fold" && p.hint == "fold")
+	}
 	if expected.demand_kind == actual.demand_kind &&
-	   ((expected.route == "spine_parallel" && expected.hint == "spine_split" && (actual.route == "scan" || actual.route == "whole") && actual.hint == "none") ||
-	    ((expected.route == "scan" || expected.route == "whole") && expected.hint == "none" && actual.route == "spine_parallel" && actual.hint == "spine_split")) {
+	   ((expected.route == "spine_parallel" && expected.hint == "spine_split" && is_serial_spine_alt(actual)) ||
+	    (is_serial_spine_alt(expected) && actual.route == "spine_parallel" && actual.hint == "spine_split")) {
 		return true, true
 	}
 	return false, expected.hint == actual.hint

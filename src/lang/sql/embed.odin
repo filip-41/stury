@@ -19,7 +19,7 @@ embed_provider :: proc "contextless" () -> query.Embed_Provider {
 }
 
 @(private = "file")
-sql_embed_compile :: proc(_: rawptr, req: query.Embed_Compile_Request) -> (res: query.Embed_Compile_Result, err: query.Embed_Compile_Error) {
+sql_embed_compile :: proc(req: query.Embed_Compile_Request) -> (res: query.Embed_Compile_Result, err: query.Compile_Error) {
 	prog, cerr := compile(req.src, {
 		max_depth       = req.max_depth,
 		aux_names       = req.aux_names,
@@ -30,37 +30,7 @@ sql_embed_compile :: proc(_: rawptr, req: query.Embed_Compile_Request) -> (res: 
 		dynamic_aux     = req.has_dynamic_aux,
 	}, req.allocator)
 	if cerr.kind != .None {
-		defer destroy_compile_error(&cerr)
-		ek: query.Embed_Error_Kind = .Syntax
-		switch cerr.kind {
-		case .None:
-		case .Syntax:   ek = .Syntax
-		case .Semantic: ek = .Semantic
-		case .Depth:    ek = .Depth
-		case .Memory:   ek = .Memory
-		}
-		if cerr.message_owned && cerr.allocator == req.allocator {
-			msg := cerr.message
-			cerr.message_owned = false
-			return {}, {
-				kind          = ek,
-				offset        = cerr.offset,
-				message       = msg,
-				message_owned = true,
-				allocator     = req.allocator,
-			}
-		}
-		msg, merr := strings.clone(cerr.message, req.allocator)
-		if merr != nil {
-			return {}, {kind = .Memory, offset = cerr.offset, message = "out of memory"}
-		}
-		return {}, {
-			kind          = ek,
-			offset        = cerr.offset,
-			message       = msg,
-			message_owned = true,
-			allocator     = req.allocator,
-		}
+		return {}, cerr
 	}
 
 	ref_vars: []string
@@ -91,38 +61,35 @@ sql_embed_compile :: proc(_: rawptr, req: query.Embed_Compile_Request) -> (res: 
 }
 
 @(private = "file")
-sql_embed_destroy :: proc(_: rawptr, handle: rawptr, _: runtime.Allocator) {
+sql_embed_destroy :: proc(handle: rawptr, _: runtime.Allocator) {
 	destroy_program((^Program)(handle))
 }
 
 @(private = "file")
-sql_embed_compose_plan :: proc(_: rawptr, handle: rawptr, out_need: query.Source_Demand, _: []string, allocator: runtime.Allocator) -> (query.Plan, bool) {
+sql_embed_compose_plan :: proc(handle: rawptr, out_need: query.Source_Demand, _: []string, allocator: runtime.Allocator) -> (query.Plan, bool) {
 	return compose_sql_plan((^Program)(handle), out_need, allocator)
 }
 
 @(private = "file")
-sql_embed_static_paths :: proc(_: rawptr, handle: rawptr, allocator: runtime.Allocator) -> ([]query.Demand_Path, runtime.Allocator_Error) {
+sql_embed_static_paths :: proc(handle: rawptr, allocator: runtime.Allocator) -> ([]query.Demand_Path, runtime.Allocator_Error) {
 	return static_paths((^Program)(handle), allocator, include_single_aux = false)
 }
 
 @(private = "file")
-sql_embed_output_prefix :: proc(_: rawptr, _: rawptr, _: runtime.Allocator) -> ([]tape.Step, bool, runtime.Allocator_Error) {
+sql_embed_output_prefix :: proc(_: rawptr, _: runtime.Allocator) -> ([]tape.Step, bool, runtime.Allocator_Error) {
 	// SQL projects new row objects rather than addressing unmodified sub-nodes of the input.
 	return nil, false, nil
 }
 
 @(private = "file")
-sql_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed_Emit_Proc, emit_data: rawptr) -> query.Embed_End {
+sql_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Embed_Emit_Proc, emit_data: rawptr) -> query.Run_End {
 	prog := (^Program)(req.handle)
 	if prog == nil || req.h == nil {
 		return .Failed
 	}
-	budget := tape.Budget{}
-	if req.steps_remaining != nil {
-		if req.steps_remaining^ == 0 {
-			return .Exceeded
-		}
-		budget.steps = req.steps_remaining^
+	budget, bok := query.embed_step_budget(req.steps_remaining)
+	if !bok {
+		return .Exceeded
 	}
 	opts := Eval_Options{
 		budget          = budget,
@@ -164,33 +131,15 @@ sql_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed
 }
 
 @(private = "file")
-map_run_end_to_embed :: proc(run: ^Run, end: Run_End, req: query.Embed_Run_Request) -> query.Embed_End {
-	switch end {
-	case .Done:     return .Done
-	case .Stopped:  return .Stopped
-	case .Tainted:  return .Tainted
-	case .Exceeded:
-		if req.err_msg != nil && req.err_msg_owned != nil {
-			msg := run_error_message(run)
-			if msg != "" {
-				if cl, err := strings.clone(msg, query.heap_allocator(req.h)); err == nil {
-					req.err_msg^ = cl
-					req.err_msg_owned^ = true
-				}
+map_run_end_to_embed :: proc(run: ^Run, end: query.Run_End, req: query.Embed_Run_Request) -> query.Run_End {
+	if (end == .Exceeded || end == .Failed) && req.err_msg != nil && req.err_msg_owned != nil {
+		msg := run_error_message(run)
+		if msg != "" {
+			if cl, err := strings.clone(msg, query.heap_allocator(req.h)); err == nil {
+				req.err_msg^ = cl
+				req.err_msg_owned^ = true
 			}
 		}
-		return .Exceeded
-	case .Failed:
-		if req.err_msg != nil && req.err_msg_owned != nil {
-			msg := run_error_message(run)
-			if msg != "" {
-				if cl, err := strings.clone(msg, query.heap_allocator(req.h)); err == nil {
-					req.err_msg^ = cl
-					req.err_msg_owned^ = true
-				}
-			}
-		}
-		return .Failed
 	}
-	return .Done
+	return end
 }

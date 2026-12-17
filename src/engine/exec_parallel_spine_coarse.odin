@@ -571,7 +571,7 @@ exec_spine_coarse_parallel :: proc(
 	}
 
 	if is_length {
-		finish_spine_length(total_count, opts, &res)
+		finish_emit_total(total_count, opts, &res)
 		return res, true
 	}
 	if !is_gather {

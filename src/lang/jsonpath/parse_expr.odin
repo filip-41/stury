@@ -1,6 +1,7 @@
 package jsonpath
 
 import "core:slice"
+import "stury:lib/base/regex"
 import "stury:lib/query"
 
 // Filter expression parsing and RFC 9535 §2.4 well-typedness checking.
@@ -25,7 +26,7 @@ step_logical_expr :: proc(p: ^Parser, f: ^Parse_Frame, $child: Frame_Kind, $op_c
 	skip_s(p)
 	if p.i + 1 < len(p.src) && p.src[p.i] == op_ch && p.src[p.i + 1] == op_ch {
 		if f.stage == 1 && (f.lhs == nil || (f.lhs.type != .Logical && f.lhs.type != .Nodes)) {
-			fail(p, .Type, saved, err_msg)
+			fail(p, .Syntax if (f.lhs != nil && f.lhs.kind == .Literal) else .Semantic, saved, err_msg)
 			return
 		}
 		p.i += 2
@@ -45,7 +46,7 @@ try_start_compare :: proc(p: ^Parser, f: ^Parse_Frame, lhs: ^Expr, valid: bool, 
 	skip_s(p)
 	if op, has_op := peek_and_consume_cmp(p); has_op {
 		if !valid {
-			fail(p, .Type, saved, err_msg)
+			fail(p, .Semantic, saved, err_msg)
 			return true
 		}
 		skip_s(p)
@@ -142,7 +143,7 @@ step_basic_expr :: proc(p: ^Parser, f: ^Parse_Frame) {
 				return
 			}
 		} else if inner.type == .Value {
-			fail(p, .Type, p.i, "ValueType function cannot be negated as a test expression")
+			fail(p, .Semantic, p.i, "ValueType function cannot be negated as a test expression")
 			return
 		}
 		if node := alloc_expr(p, {kind = .Not, type = .Logical, a = inner}); node != nil {
@@ -165,7 +166,7 @@ step_basic_expr :: proc(p: ^Parser, f: ^Parse_Frame) {
 			return
 		}
 		if !f.allow_bare_value && fn.type == .Value {
-			fail(p, .Type, p.i, "ValueType function cannot be used as a test expression")
+			fail(p, .Semantic, p.i, "ValueType function cannot be used as a test expression")
 			return
 		}
 		p.result_expr = fn
@@ -214,7 +215,7 @@ step_comparable :: proc(p: ^Parser, f: ^Parse_Frame) {
 	case 1:
 		q := p.result_query
 		if !q.is_singular {
-			fail(p, .Type, p.i, "non-singular query is not allowed in comparison")
+			fail(p, .Semantic, p.i, "non-singular query is not allowed in comparison")
 			return
 		}
 		if node := alloc_expr(p, {kind = .Query, type = .Nodes, query = q}); node != nil {
@@ -223,7 +224,7 @@ step_comparable :: proc(p: ^Parser, f: ^Parse_Frame) {
 		}
 	case 2:
 		if p.result_expr.type != .Value {
-			fail(p, .Type, p.i, "function in comparison must return ValueType")
+			fail(p, .Semantic, p.i, "function in comparison must return ValueType")
 			return
 		}
 		pop_frame(p)
@@ -235,7 +236,6 @@ step_comparable :: proc(p: ^Parser, f: ^Parse_Frame) {
 @(private = "file")
 Func_Sig :: struct {
 	name:       string,
-	kind:       Func_Kind,
 	ret:        Expr_Type,
 	arity:      int,
 	param_type: [2]Expr_Type,
@@ -243,11 +243,11 @@ Func_Sig :: struct {
 
 @(private = "file", rodata)
 FUNC_SIGS := [Func_Kind]Func_Sig {
-	.Length = {"length", .Length, .Value, 1, {.Value, .Value}},
-	.Count  = {"count", .Count, .Value, 1, {.Nodes, .Nodes}},
-	.Match  = {"match", .Match, .Logical, 2, {.Value, .Value}},
-	.Search = {"search", .Search, .Logical, 2, {.Value, .Value}},
-	.Value  = {"value", .Value, .Value, 1, {.Nodes, .Nodes}},
+	.Length = {"length", .Value, 1, {.Value, .Value}},
+	.Count  = {"count", .Value, 1, {.Nodes, .Nodes}},
+	.Match  = {"match", .Logical, 2, {.Value, .Value}},
+	.Search = {"search", .Logical, 2, {.Value, .Value}},
+	.Value  = {"value", .Value, 1, {.Nodes, .Nodes}},
 }
 
 @(private)
@@ -255,10 +255,6 @@ step_func_call :: proc(p: ^Parser, f: ^Parse_Frame) {
 	if f.stage == 0 {
 		f.func_offset = p.i
 		start := p.i
-		if start >= len(p.src) || !(p.src[start] >= 'a' && p.src[start] <= 'z') {
-			fail(p, .Syntax, start, "expected lowercase function name")
-			return
-		}
 		for p.i += 1; p.i < len(p.src) && is_func_name_char(p.src[p.i]); p.i += 1 {}
 		name := p.src[start:p.i]
 		if p.i >= len(p.src) || p.src[p.i] != '(' {
@@ -267,14 +263,14 @@ step_func_call :: proc(p: ^Parser, f: ^Parse_Frame) {
 		}
 		p.i += 1
 		found := false
-		for sig in FUNC_SIGS {
+		for sig, kind in FUNC_SIGS {
 			if sig.name == name {
-				f.func_kind, found = sig.kind, true
+				f.func_kind, found = kind, true
 				break
 			}
 		}
 		if !found {
-			fail(p, .Type, start, "unknown JSONPath function extension")
+			fail(p, .Semantic, start, "unknown JSONPath function extension")
 			return
 		}
 		skip_s(p)
@@ -287,7 +283,7 @@ step_func_call :: proc(p: ^Parser, f: ^Parse_Frame) {
 		push_frame(p, {kind = .Or_Expr, allow_bare_value = true})
 		return
 	}
-	if _, err := append(&f.args, p.result_expr); err != nil {
+	if _, err := append(&p.args, p.result_expr); err != nil {
 		fail(p, .Memory, p.i, "out of memory appending function argument")
 		return
 	}
@@ -313,33 +309,44 @@ step_func_call :: proc(p: ^Parser, f: ^Parse_Frame) {
 @(private = "file")
 finish_func_call :: proc(p: ^Parser, f: ^Parse_Frame) {
 	sig := FUNC_SIGS[f.func_kind]
-	if len(f.args) != sig.arity {
-		fail(p, .Type, f.func_offset, "wrong number of arguments to JSONPath function")
+	args := p.args[f.mark:]
+	if len(args) != sig.arity {
+		fail(p, .Semantic, f.func_offset, "wrong number of arguments to JSONPath function")
 		return
 	}
-	for arg, idx in f.args {
+	for arg, idx in args {
 		if !arg_matches_param(arg, sig.param_type[idx]) {
-			fail(p, .Type, f.func_offset, "argument type does not match RFC 9535 function parameter type")
+			fail(p, .Semantic, f.func_offset, "argument type does not match RFC 9535 function parameter type")
 			return
 		}
 	}
-	args_out, cerr := slice.clone(f.args[:], p.arena)
+	args_out, cerr := slice.clone(args, p.arena)
 	if cerr != nil {
 		fail(p, .Memory, p.i, "out of memory cloning function arguments")
 		return
 	}
-	node := alloc_expr(p, {kind = .Func, type = sig.ret, func = sig.kind, args = args_out})
+	node := alloc_expr(p, {kind = .Func, type = sig.ret, func = f.func_kind, args = args_out})
 	if node == nil {
 		return
 	}
-	if (sig.kind == .Match || sig.kind == .Search) && args_out[1].kind == .Literal {
+	if (f.func_kind == .Match || f.func_kind == .Search) && args_out[1].kind == .Literal {
 		if query.type_of(args_out[1].literal) == .String {
-			re, state, oom := compile_iregexp(query.text_of(args_out[1].literal), anchored = sig.kind == .Match, allocator = p.arena, scratch = p.scratch)
-			if oom {
-				fail(p, .Memory, f.func_offset, "out of memory compiling I-Regexp literal")
-				return
+			syntax: regex.Syntax = .I_Regexp_Anchored if f.func_kind == .Match else .I_Regexp
+			compiled, rerr := regex.compile(query.text_of(args_out[1].literal), syntax, {}, p.arena, p.scratch, automaton = true, spans = false)
+			if rerr.kind != .None {
+				if rerr.kind == .Memory {
+					fail(p, .Memory, f.func_offset, "out of memory compiling I-Regexp literal")
+					return
+				}
+				node.pat_state = .Invalid
+			} else {
+				ptr, aerr := new_clone(compiled, p.arena)
+				if aerr != nil {
+					fail(p, .Memory, f.func_offset, "out of memory compiling I-Regexp literal")
+					return
+				}
+				node.pat_state, node.compiled_re = .Valid, ptr
 			}
-			node.pat_state, node.compiled_re = state, re
 		} else {
 			node.pat_state = .Invalid
 		}
@@ -350,13 +357,8 @@ finish_func_call :: proc(p: ^Parser, f: ^Parse_Frame) {
 
 @(private = "file")
 arg_matches_param :: proc "contextless" (arg: ^Expr, want: Expr_Type) -> bool {
-	switch want {
-	case .Value:
-		return arg.kind == .Literal || (arg.kind == .Query && arg.query.is_singular) || (arg.kind == .Func && arg.type == .Value)
-	case .Nodes:
-		return arg.kind == .Query || (arg.kind == .Func && arg.type == .Nodes)
-	case .Logical:
-		return arg.kind != .Literal && (arg.kind != .Func || arg.type == .Logical || arg.type == .Nodes)
+	if want == .Nodes {
+		return arg.kind == .Query
 	}
-	return false
+	return arg.kind == .Literal || (arg.kind == .Query && arg.query.is_singular) || (arg.kind == .Func && arg.type == .Value)
 }

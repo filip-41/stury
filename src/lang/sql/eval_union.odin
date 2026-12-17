@@ -33,12 +33,12 @@ Union_Ctx :: struct {
 	steps_used:       u64,
 	stop_limit:       bool,
 	stop_max_outputs: bool,
-	end_err:          Run_End,
+	end_err:          query.Run_End,
 	err_msg:          string,
 }
 
 @(private = "file")
-union_remap_row :: proc(uc: ^Union_Ctx, val: query.Value) -> (out: query.Value, end: Run_End) {
+union_remap_row :: proc(uc: ^Union_Ctx, val: query.Value) -> (out: query.Value, end: query.Run_End) {
 	h := uc.h
 	if query.type_of(val) != .Object {
 		if uc.has_lead_cols && len(uc.lead_cols) != 1 {
@@ -142,7 +142,7 @@ union_remap_row :: proc(uc: ^Union_Ctx, val: query.Value) -> (out: query.Value, 
 }
 
 @(private = "file")
-union_eval_order_keys :: proc(uc: ^Union_Ctx, row: query.Value) -> (keys: []query.Value, end: Run_End) {
+union_eval_order_keys :: proc(uc: ^Union_Ctx, row: query.Value) -> (keys: []query.Value, end: query.Run_End) {
 	h := uc.h
 	alloc := query.heap_allocator(h)
 	ks, kerr := make([]query.Value, len(uc.order_by), alloc)
@@ -329,7 +329,7 @@ apply_set_op :: proc(
 	op: Set_Op_Kind,
 	acc: ^[dynamic]query.Value,
 	rhs: ^[dynamic]query.Value,
-) -> Run_End {
+) -> query.Run_End {
 	run := uc.run
 	h := uc.h
 	alloc := query.heap_allocator(h)
@@ -512,7 +512,7 @@ exec_set_materialized :: proc(
 	lead_single: ^Select_Stmt,
 	local_ctes: []Cte_Table,
 	outer_rows: []query.Value,
-) -> Run_End {
+) -> query.Run_End {
 	run := uc.run
 	h := uc.h
 	alloc := query.heap_allocator(h)
@@ -630,7 +630,7 @@ exec_union_stmt :: proc(
 	outer_rows: []query.Value,
 	emit: Emit_Proc,
 	data: rawptr,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 	is_root := s == run.prog.stmt

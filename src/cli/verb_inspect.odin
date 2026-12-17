@@ -110,14 +110,9 @@ run_inspect :: proc(
 		}
 		ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
 		label := disp if multi else ""
-		json_bytes, ierr := engine.inspect_to_json(v.data, sp, ro, label, alloc, allow_generic = true, framing = fr)
+		json_bytes, ierr := engine.inspect_to_json(v.data, sp, ro, label, alloc, framing = fr)
 		if ierr != nil {
-			switch e in ierr {
-			case engine.Inspect_Unsupported:
-				fmt.wprintf(stderr_w, "stury: error (%s): inspect does not support %s\n", disp, e.format_name)
-			case tape.Error:
-				_ = print_tape_error(stderr_w, disp, e, v.data, sp)
-			}
+			_ = print_tape_error(stderr_w, disp, ierr, v.data, sp)
 			has_exec_err = true
 			continue
 		}

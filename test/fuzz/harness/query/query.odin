@@ -19,6 +19,7 @@ import "stury:lang/jq"
 import "stury:lang/sql"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
+import "stury:lib/query"
 import "stury:stury"
 
 // Multi-format query languages (`jq`, `sql`) with:
@@ -211,7 +212,7 @@ run_sql :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 		permissive = (flags & 0x10) != 0,
 	}, alloc)
 	if cerr.kind != .None || prog == nil {
-		sql.destroy_compile_error(&cerr)
+		query.destroy_compile_error(&cerr)
 		if prog != nil {
 			sql.destroy_program(prog)
 		}

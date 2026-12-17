@@ -63,7 +63,7 @@ json_spell_key :: proc(spec: Spec, key: string, out: ^[dynamic]u8, quote: u8) ->
 		append(out, key) or_return
 		return nil
 	}
-	edit.append_quoted_escaped(out, key, '\'' if spec == .Json5 && quote == '\'' else '"') or_return
+	spell.append_quoted_escaped(out, key, '\'' if spec == .Json5 && quote == '\'' else '"') or_return
 	return nil
 }
 
@@ -153,7 +153,7 @@ json_spell_value :: proc(
 					return nil
 				}
 			case .String:
-				edit.append_quoted_escaped(out, n.val.text, '\'' if spec == .Json5 && style == .Single else '"') or_return
+				spell.append_quoted_escaped(out, n.val.text, '\'' if spec == .Json5 && style == .Single else '"') or_return
 				return nil
 			}
 		}
@@ -161,13 +161,13 @@ json_spell_value :: proc(
 		if spec == .Json5 {
 			if style == .Single {
 				if n.state == .Replaced && n.val.kind == .String {
-					edit.append_quoted_escaped(out, n.val.text, '\'') or_return
+					spell.append_quoted_escaped(out, n.val.text, '\'') or_return
 					return nil
 				}
 				if n.base != tape.NO_NODE && (ov.base.nodes[n.base].kind == .String || ov.base.nodes[n.base].kind == .Plain) {
 					tk := edit.decode_node_text_tmp(ov.base, n.base, ov.allocator) or_return
 					defer edit.free_tmp_text(tk, ov.allocator)
-					edit.append_quoted_escaped(out, tk.text, '\'') or_return
+					spell.append_quoted_escaped(out, tk.text, '\'') or_return
 					return nil
 				}
 			} else if style == .Hex {

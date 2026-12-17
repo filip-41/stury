@@ -118,6 +118,9 @@ execute_files_parallel :: proc(
 		f_opts := j.opts
 		f_opts.runner, f_opts.read.runner, f_opts.workers = nil, nil, {}
 		f_opts.eval_ctx, f_opts.file_index, f_opts.file_path, f_opts.allocator = wctx, k, f.path, lalloc
+		if f_opts.eval_each_ctx == j.opts.eval_ctx {
+			f_opts.eval_each_ctx = wctx
+		}
 		f_opts.stats = &j.file_stats[k] if len(j.file_stats) > 0 else nil
 		if j.locked_scratch.procedure != nil {
 			f_opts.read.scratch = j.locked_scratch

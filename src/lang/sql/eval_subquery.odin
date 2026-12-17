@@ -10,7 +10,7 @@ import "stury:lib/query"
 MAX_RECURSIVE_CTE_DEPTH :: 1024
 
 @(private)
-propagate_subquery_end :: proc "contextless" (ec: ^Eval_Ctx, run: ^Run, cend: Run_End) -> (query.Value, bool) {
+propagate_subquery_end :: proc "contextless" (ec: ^Eval_Ctx, run: ^Run, cend: query.Run_End) -> (query.Value, bool) {
 	if ec.end == .Done {
 		ec.end = cend
 		if run.err_msg != "" && ec.err_msg == "" {
@@ -53,7 +53,7 @@ extract_single_col :: proc(h: ^query.Heap, row: query.Value, is_in: bool) -> (va
 }
 
 @(private)
-collect_exists_subquery :: proc(run: ^Run, s: ^Select_Stmt, saved_ctes: []Cte_Table, sub_outer: []query.Value) -> (hit: bool, end: Run_End) {
+collect_exists_subquery :: proc(run: ^Run, s: ^Select_Stmt, saved_ctes: []Cte_Table, sub_outer: []query.Value) -> (hit: bool, end: query.Run_End) {
 	Exists_Sub_Sink :: struct {
 		h:   ^query.Heap,
 		hit: bool,
@@ -70,7 +70,7 @@ collect_exists_subquery :: proc(run: ^Run, s: ^Select_Stmt, saved_ctes: []Cte_Ta
 }
 
 @(private)
-collect_scalar_subquery :: proc(run: ^Run, s: ^Select_Stmt, saved_ctes: []Cte_Table, sub_outer: []query.Value) -> (val: query.Value, too_many: bool, err_msg: string, heap_err: bool, end: Run_End) {
+collect_scalar_subquery :: proc(run: ^Run, s: ^Select_Stmt, saved_ctes: []Cte_Table, sub_outer: []query.Value) -> (val: query.Value, too_many: bool, err_msg: string, heap_err: bool, end: query.Run_End) {
 	Scalar_Sub_Sink :: struct {
 		h:        ^query.Heap,
 		val:      query.Value,
@@ -280,7 +280,7 @@ eval_subquery_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 // ---- CTE & WITH RECURSIVE execution
 
 @(private = "file")
-extract_row_col_names :: proc(h: ^query.Heap, row: query.Value, out: ^[dynamic]string) -> Run_End {
+extract_row_col_names :: proc(h: ^query.Heap, row: query.Value, out: ^[dynamic]string) -> query.Run_End {
 	if query.type_of(row) != .Object {
 		return .Done
 	}
@@ -315,7 +315,7 @@ extract_row_col_names :: proc(h: ^query.Heap, row: query.Value, out: ^[dynamic]s
 }
 
 @(private = "file")
-apply_recursive_cte_tail :: proc(run: ^Run, cte: Cte, rows: ^[dynamic]query.Value) -> Run_End {
+apply_recursive_cte_tail :: proc(run: ^Run, cte: Cte, rows: ^[dynamic]query.Value) -> query.Run_End {
 	q := cte.query
 	if len(q.set_order_by) == 0 && !q.has_set_limit && !q.has_set_offset {
 		return .Done
@@ -477,7 +477,7 @@ apply_recursive_cte_tail :: proc(run: ^Run, cte: Cte, rows: ^[dynamic]query.Valu
 }
 
 @(private = "file")
-check_rec_capture :: proc(run: ^Run, rcap: ^Row_Capture, end: Run_End) -> Run_End {
+check_rec_capture :: proc(run: ^Run, rcap: ^Row_Capture, end: query.Run_End) -> query.Run_End {
 	if run.h.tainted || rcap.tainted { return .Tainted }
 	if rcap.col_mismatch {
 		run.err_msg = "UNION queries must have the same number of columns"
@@ -499,7 +499,7 @@ append_rec_rows :: proc(
 	seen: ^query.Value_Set,
 	result_rows: ^[dynamic]query.Value,
 	delta_rows: ^[dynamic]query.Value,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	for r in src {
 		if !tick_step(&run.ec) {
@@ -533,7 +533,7 @@ learn_and_validate_rec_cols :: proc(
 	learned_cols: ^[dynamic]string,
 	learned_owned: ^bool,
 	eff_cols: ^[]string,
-) -> Run_End {
+) -> query.Run_End {
 	if len(eff_cols^) > 0 || len(rows) == 0 {
 		return .Done
 	}
@@ -563,7 +563,7 @@ learn_and_validate_rec_cols :: proc(
 }
 
 @(private)
-exec_recursive_cte :: proc(run: ^Run, cte: Cte, ctes: []Cte_Table, self_idx: int) -> Run_End {
+exec_recursive_cte :: proc(run: ^Run, cte: Cte, ctes: []Cte_Table, self_idx: int) -> query.Run_End {
 	run.rec_cte_depth += 1
 	defer run.rec_cte_depth -= 1
 	h := run.h
@@ -766,7 +766,7 @@ exec_recursive_cte :: proc(run: ^Run, cte: Cte, ctes: []Cte_Table, self_idx: int
 		// Expose ONLY the current delta (`working_rows`) as `exec_ctes[self_idx]`.
 		exec_ctes[self_idx].rows = working_rows
 		rec_ok := true
-		rec_end := Run_End.Done
+		rec_end := query.Run_End.Done
 		for br, bi in q.set_branches {
 			if !stmt_uses_cte(br.stmt, self_idx, include_branches = true, max_depth = run.ec.max_depth) {
 				continue

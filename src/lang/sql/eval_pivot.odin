@@ -77,7 +77,7 @@ collect_expr_top_cols :: proc(e: ^Expr, dst: ^[dynamic]string, max_depth: int) -
 
 // Bottom-up merge sort over an index array so `pvals` is never mutated mid-sort (leak/UAF-free on error).
 @(private = "file")
-sort_pivot_values :: proc(run: ^Run, pvals: []query.Value) -> Run_End {
+sort_pivot_values :: proc(run: ^Run, pvals: []query.Value) -> query.Run_End {
 	n := len(pvals)
 	if n <= 1 {
 		return .Done
@@ -103,7 +103,7 @@ sort_pivot_values :: proc(run: ^Run, pvals: []query.Value) -> Run_End {
 		pvals: []query.Value,
 	}
 	sctx := Pivot_Sort_Ctx{run = run, pvals = pvals}
-	cmp :: proc(raw: rawptr, a, b: int) -> (int, Run_End) {
+	cmp :: proc(raw: rawptr, a, b: int) -> (int, query.Run_End) {
 		c := (^Pivot_Sort_Ctx)(raw)
 		if !tick_step(&c.run.ec) { return 0, c.run.ec.end }
 		res, st := sql_order_compare(c.run.h, c.pvals[a], c.pvals[b], desc = false, nulls_first = false)
@@ -127,7 +127,7 @@ pivot_resolve_values :: proc(
 	src_rows: []query.Value,
 	pvals: ^[dynamic]query.Value,
 	plabels: ^[dynamic]string,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 	if len(spec.in_items) > 0 {
@@ -218,7 +218,7 @@ pivot_build_col_names :: proc(
 	run: ^Run,
 	spec: ^Pivot_Spec,
 	plabels: []string,
-) -> (names: []string, end: Run_End) {
+) -> (names: []string, end: query.Run_End) {
 	alloc := query.heap_allocator(run.h)
 	n_pvals := len(plabels)
 	n_aggs := len(spec.aggs)
@@ -263,7 +263,7 @@ pivot_resolve_group_cols :: proc(
 	spec: ^Pivot_Spec,
 	src_rows: []query.Value,
 	group_col_names: ^[dynamic]string,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 	if spec.has_group_by {
@@ -363,7 +363,7 @@ pivot_update_cell_aggs :: proc(
 	aggs: []Agg_Acc,
 	matched_pi: int,
 	n_aggs: int,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	for ai in 0 ..< n_aggs {
 		acc := &aggs[matched_pi * n_aggs + ai]
@@ -414,7 +414,7 @@ pivot_emit_rows :: proc(
 	group_col_names: []string,
 	piv_col_names: []string,
 	out: ^[dynamic]query.Value,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	n_gcols := len(group_col_names)
 	total_piv_cols := len(piv_col_names)
@@ -467,7 +467,7 @@ eval_pivot_table :: proc(
 	ctes: []Cte_Table,
 	out: ^[dynamic]query.Value,
 	depth := 0,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 
@@ -656,7 +656,7 @@ eval_unpivot_table :: proc(
 	ctes: []Cte_Table,
 	out: ^[dynamic]query.Value,
 	depth := 0,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 
@@ -901,7 +901,7 @@ put_fresh_owned :: proc(h: ^query.Heap, obj: ^query.Value, key: string, val: ^qu
 }
 
 @(private = "file")
-feed_col_stat :: proc(run: ^Run, cs: ^Col_Stats, v: query.Value, is_summarize: bool, row_idx: int) -> Run_End {
+feed_col_stat :: proc(run: ^Run, cs: ^Col_Stats, v: query.Value, is_summarize: bool, row_idx: int) -> query.Run_End {
 	h := run.h
 	if is_sql_null(v) {
 		return .Done
@@ -1007,7 +1007,7 @@ eval_meta_table :: proc(
 	ctes: []Cte_Table,
 	out: ^[dynamic]query.Value,
 	depth := 0,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 

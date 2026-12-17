@@ -65,16 +65,26 @@ sql_limits_and_compile_errors :: proc(t: ^testing.T) {
 		})
 	}
 
-	// Embedded `~sql(...)` compile error message survives `destroy_program` (zero UAF under ASan).
+	// Embedded `~sql(...)` compile error messages survive `destroy_program` (zero UAF under ASan):
+	// static rodata messages stay zero-alloc (`!message_owned`), dynamic messages stay caller-owned (`message_owned`).
 	reg := stury.embed_registry()
 	{
 		p, cerr := sql.compile(`SELECT * FROM ~sql('SELECT FROM')`, {embed = &reg})
-		defer sql.destroy_compile_error(&cerr)
+		defer query.destroy_compile_error(&cerr)
 		defer sql.destroy_program(p)
 		testing.expect(t, p == nil)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.Syntax)
-		testing.expect(t, cerr.message_owned)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.Syntax)
+		testing.expect(t, !cerr.message_owned)
 		testing.expect(t, len(cerr.message) > 0)
+	}
+	{
+		p, cerr := sql.compile(`SELECT * FROM ~sql('SELECT no_such_fn(1)')`, {embed = &reg})
+		defer query.destroy_compile_error(&cerr)
+		defer sql.destroy_program(p)
+		testing.expect(t, p == nil)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.Semantic)
+		testing.expect(t, cerr.message_owned)
+		testing.expect_value(t, cerr.message, "unknown SQL function 'no_such_fn'")
 	}
 
 	// `sql -> ~sql` forwards `--with` / URI aux tables and `$param`s into nested `~sql(...)`.
@@ -192,13 +202,13 @@ sql_nan_math_dates_groupby_and_detach :: proc(t: ^testing.T) {
 		defer query.release(&h, yroot)
 
 		p_cmp, c1 := sql.compile(`SELECT k, x = x AS eq_self, x != 1 AS ne_one, x < 10 AS lt_ten FROM _ ORDER BY k`)
-		defer sql.destroy_compile_error(&c1)
-		testing.expect_value(t, c1.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&c1)
+		testing.expect_value(t, c1.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(p_cmp)
 
 		col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_collected(&col)
-		testing.expect_value(t, sql.eval(p_cmp, &h, yroot, collect_cb, &col), sql.Run_End.Done)
+		testing.expect_value(t, sql.eval(p_cmp, &h, yroot, collect_cb, &col), query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 3)
 		if len(col.rows) == 3 {
 			testing.expect_value(t, col.rows[0], `{"k":1,"eq_self":false,"ne_one":true,"lt_ten":null}`)
@@ -208,8 +218,8 @@ sql_nan_math_dates_groupby_and_detach :: proc(t: ^testing.T) {
 
 		// GROUP BY groups `.nan` and `-.nan` into ONE group, COUNT(DISTINCT x) == 2, order-independent MAX.
 		p_grp, c2 := sql.compile(`SELECT COUNT(DISTINCT x) AS dist_n, MAX(x) AS mx FROM _`)
-		defer sql.destroy_compile_error(&c2)
-		testing.expect_value(t, c2.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&c2)
+		testing.expect_value(t, c2.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(p_grp)
 		for ysrc in ([?]string{yaml_src, "- x: 5\n- x: .nan\n"}) {
 			yd, ye := yaml.build(transmute([]u8)ysrc, .Yaml_1_2)
@@ -219,7 +229,7 @@ sql_nan_math_dates_groupby_and_detach :: proc(t: ^testing.T) {
 			defer query.release(&h, yr)
 			c := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 			defer destroy_collected(&c)
-			testing.expect_value(t, sql.eval(p_grp, &h, yr, collect_cb, &c), sql.Run_End.Done)
+			testing.expect_value(t, sql.eval(p_grp, &h, yr, collect_cb, &c), query.Run_End.Done)
 			testing.expect_value(t, len(c.rows), 1)
 			if len(c.rows) == 1 {
 				testing.expect_value(t, c.rows[0], `{"dist_n":2,"mx":5}`)
@@ -264,8 +274,8 @@ sql_nan_math_dates_groupby_and_detach :: proc(t: ^testing.T) {
 	{
 		reg := stury.embed_registry()
 		p_ex, cex := sql.compile(`SELECT id FROM _ WHERE ~jq('.', payload) IS NOT NULL`, {embed = &reg})
-		defer sql.destroy_compile_error(&cex)
-		testing.expect_value(t, cex.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&cex)
+		testing.expect_value(t, cex.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(p_ex)
 		testing.expect_value(t, p_ex.plan.main.mode, query.Demand_Mode.Partial)
 		has_payload := false
@@ -287,8 +297,8 @@ sql_nan_math_dates_groupby_and_detach :: proc(t: ^testing.T) {
 			{`SELECT o.id, it.sku, COUNT(*) AS n FROM _ o, UNNEST(o.items) AS it GROUP BY o.id, it.sku ORDER BY o.id, it.sku`, "{\"id\":1,\"unused\":99,\"items\":[{\"sku\":\"A\",\"extra\":1},{\"sku\":\"A\",\"extra\":2},{\"sku\":\"B\",\"extra\":3}]}\n", .Lines, {`{"id":1,"sku":"A","n":2}`, `{"id":1,"sku":"B","n":1}`}},
 		}) {
 			p, cerr := sql.compile(pc.sql, {embed = &reg})
-			defer sql.destroy_compile_error(&cerr)
-			testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+			defer query.destroy_compile_error(&cerr)
+			testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 			if cerr.kind != .None { continue }
 			defer sql.destroy_program(p)
 
@@ -310,12 +320,12 @@ sql_nan_math_dates_groupby_and_detach :: proc(t: ^testing.T) {
 	// `shared_join_cache_build` skips caching when right equi-key uses `$param`.
 	{
 		p, cerr := sql.compile(`SELECT o.id, u.name FROM _ o JOIN users u ON o.k = u.k + $off`, {aux_names = {"users"}, visible_vars = {"off"}})
-		defer sql.destroy_compile_error(&cerr)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&cerr)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(p)
 		dummy_loader :: proc(_: rawptr, _: ^query.Heap, _: runtime.Allocator) -> ([]sql.Aux_Table, bool) { return nil, true }
 		cache, cend := sql.shared_join_cache_build(p, dummy_loader, nil)
-		testing.expect_value(t, cend, sql.Run_End.Done)
+		testing.expect_value(t, cend, query.Run_End.Done)
 		testing.expect(t, cache == nil)
 	}
 }
@@ -327,32 +337,32 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 	// 1. Spine-existence demand for COUNT(*) / SELECT 1 over arrays, nested paths, aux tables, URIs, and table embeds.
 	{
 		p_arr, c1 := sql.compile(`SELECT COUNT(*) AS n FROM _`)
-		defer sql.destroy_compile_error(&c1); defer sql.destroy_program(p_arr)
-		testing.expect_value(t, c1.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&c1); defer sql.destroy_program(p_arr)
+		testing.expect_value(t, c1.kind, query.Compile_Error_Kind.None)
 		testing.expect(t, p_arr.doc_plan.main.mode != .None)
 		testing.expect_value(t, p_arr.plan.main.mode, query.Demand_Mode.None)
 
 		p_lit, c2 := sql.compile(`SELECT 1 + 2 AS s`)
-		defer sql.destroy_compile_error(&c2); defer sql.destroy_program(p_lit)
-		testing.expect_value(t, c2.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&c2); defer sql.destroy_program(p_lit)
+		testing.expect_value(t, c2.kind, query.Compile_Error_Kind.None)
 		testing.expect_value(t, p_lit.plan.main.mode, query.Demand_Mode.None)
 		testing.expect_value(t, p_lit.doc_plan.main.mode, query.Demand_Mode.None)
 
 		p_nested, c3 := sql.compile(`SELECT COUNT(*) AS n FROM input.items`)
-		defer sql.destroy_compile_error(&c3); defer sql.destroy_program(p_nested)
-		testing.expect_value(t, c3.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&c3); defer sql.destroy_program(p_nested)
+		testing.expect_value(t, c3.kind, query.Compile_Error_Kind.None)
 		testing.expect_value(t, p_nested.doc_plan.main.mode, query.Demand_Mode.Partial)
 		testing.expect_value(t, p_nested.plan.main.mode, query.Demand_Mode.Whole)
 
 		p_aux, c4 := sql.compile(`SELECT COUNT(*) AS n FROM users`, {aux_names = {"users"}})
-		defer sql.destroy_compile_error(&c4); defer sql.destroy_program(p_aux)
-		testing.expect_value(t, c4.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&c4); defer sql.destroy_program(p_aux)
+		testing.expect_value(t, c4.kind, query.Compile_Error_Kind.None)
 		testing.expect_value(t, len(p_aux.plan.aux), 1)
 		if len(p_aux.plan.aux) == 1 { testing.expect(t, p_aux.plan.aux[0].demand.mode != .None) }
 
 		p_nd, c5 := sql.compile(`SELECT x FROM _.items`)
-		defer sql.destroy_compile_error(&c5); defer sql.destroy_program(p_nd)
-		testing.expect_value(t, c5.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&c5); defer sql.destroy_program(p_nd)
+		testing.expect_value(t, c5.kind, query.Compile_Error_Kind.None)
 		testing.expect_value(t, p_nd.plan.main.mode, query.Demand_Mode.Partial)
 		found_items_all_x := false
 		for dp in p_nd.plan.main.paths {
@@ -362,8 +372,8 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 
 		reg := stury.embed_registry()
 		p_facts, c6 := sql.compile(`SELECT ~jq('.@comment', COALESCE(a, b)) FROM _`, {embed = &reg})
-		defer sql.destroy_compile_error(&c6); defer sql.destroy_program(p_facts)
-		testing.expect_value(t, c6.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&c6); defer sql.destroy_program(p_facts)
+		testing.expect_value(t, c6.kind, query.Compile_Error_Kind.None)
 		testing.expect(t, p_facts.uses_facts)
 		testing.expect(t, p_facts.plan.main.facts)
 	}
@@ -384,8 +394,8 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 
 		for budget_steps in ([?]u64{10, 40, 80, 140, 220, 320}) {
 			p, cerr := sql.compile(`SELECT DISTINCT v FROM _ ORDER BY v DESC`)
-			defer sql.destroy_compile_error(&cerr); defer sql.destroy_program(p)
-			testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+			defer query.destroy_compile_error(&cerr); defer sql.destroy_program(p)
+			testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 			h: query.Heap; query.heap_init(&h, context.allocator)
 			defer { testing.expect_value(t, query.heap_live(&h), u64(0)); query.heap_destroy(&h) }
 			doc, _ := json.build(transmute([]u8)arr32, .Json)
@@ -432,8 +442,8 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 	// 7. Streaming LIMIT returns `.Done` from `sql.eval`, while caller stop returns `.Stopped`.
 	{
 		p_lim, cerr := sql.compile(`SELECT id FROM _ LIMIT 2`)
-		defer sql.destroy_compile_error(&cerr); defer sql.destroy_program(p_lim)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&cerr); defer sql.destroy_program(p_lim)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 
 		h: query.Heap; query.heap_init(&h, context.allocator)
 		defer { testing.expect_value(t, query.heap_live(&h), u64(0)); query.heap_destroy(&h) }
@@ -441,7 +451,7 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 		root, _ := query.document_value(&h, doc, true); defer query.release(&h, root)
 
 		col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}; defer destroy_collected(&col)
-		testing.expect_value(t, sql.eval(p_lim, &h, root, collect_cb, &col), sql.Run_End.Done)
+		testing.expect_value(t, sql.eval(p_lim, &h, root, collect_cb, &col), query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 2)
 
 		Stop_Ctx :: struct { h: ^query.Heap, seen: int }
@@ -452,7 +462,7 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 			c.seen += 1
 			return false
 		}
-		testing.expect_value(t, sql.eval(p_lim, &h, root, stop_cb, &sctx), sql.Run_End.Stopped)
+		testing.expect_value(t, sql.eval(p_lim, &h, root, stop_cb, &sctx), query.Run_End.Stopped)
 		testing.expect_value(t, sctx.seen, 1)
 	}
 
@@ -462,8 +472,8 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 			`SELECT a.id, l1.val, b.tag FROM _ a CROSS JOIN LATERAL (SELECT l2.x AS val FROM (SELECT 1) d CROSS JOIN LATERAL (SELECT a.score AS x) l2) l1 JOIN aux_b b ON a.id = b.id`,
 			{aux_names = {"aux_b"}},
 		)
-		defer sql.destroy_compile_error(&c_lat); defer sql.destroy_program(p_lat)
-		testing.expect_value(t, c_lat.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&c_lat); defer sql.destroy_program(p_lat)
+		testing.expect_value(t, c_lat.kind, query.Compile_Error_Kind.None)
 		has_score := false
 		for dp in p_lat.plan.main.paths {
 			if tape.steps_equal(dp.steps, {tape.Name("score")}) { has_score = true }
@@ -474,8 +484,8 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 	// 10. Negative index `arr[-2]` detachment & missing nested object key detachment.
 	{
 		p_neg, c_neg := sql.compile(`SELECT arr[-2] AS second_last, meta.missing AS m FROM _ ORDER BY second_last`)
-		defer sql.destroy_compile_error(&c_neg); defer sql.destroy_program(p_neg)
-		testing.expect_value(t, c_neg.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&c_neg); defer sql.destroy_program(p_neg)
+		testing.expect_value(t, c_neg.kind, query.Compile_Error_Kind.None)
 
 		col := make([dynamic]string)
 		defer { for s in col { delete(s) }; delete(col) }
@@ -497,16 +507,16 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 	// 11. Atomic taint rollback in `group_table_feed`.
 	{
 		p_grp, cerr := sql.compile(`SELECT k, COUNT(*) AS n, SUM(v) AS s FROM _ GROUP BY k ORDER BY k`)
-		defer sql.destroy_compile_error(&cerr); defer sql.destroy_program(p_grp)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&cerr); defer sql.destroy_program(p_grp)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 
 		h: query.Heap; query.heap_init(&h, context.allocator)
 		defer { testing.expect_value(t, query.heap_live(&h), u64(0)); query.heap_destroy(&h) }
 		run: sql.Run
-		testing.expect_value(t, sql.run_init(&run, p_grp, &h), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_init(&run, p_grp, &h), query.Run_End.Done)
 		defer sql.run_destroy(&run)
 
-		for rec in ([?]struct{ src: string, want: sql.Run_End }{
+		for rec in ([?]struct{ src: string, want: query.Run_End }{
 			{`{"k":"a","v":10}`, .Done},
 			{`{"k":"a","v":"oops"}`, .Failed},
 			{`{"k":"a","v":5}`, .Done},
@@ -516,7 +526,7 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 			testing.expect_value(t, sql.run_doc(&run, r, true, nil, nil), rec.want)
 		}
 		col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}; defer destroy_collected(&col)
-		testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 1)
 		if len(col.rows) == 1 { testing.expect_value(t, col.rows[0], `{"k":"a","n":2,"s":15}`) }
 	}
@@ -525,30 +535,30 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 	{
 		reg := stury.embed_registry()
 		p_err, cerr := sql.compile(`SELECT ~jq('error("boom")') AS x FROM _`, {embed = &reg})
-		defer sql.destroy_compile_error(&cerr); defer sql.destroy_program(p_err)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&cerr); defer sql.destroy_program(p_err)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 
 		h: query.Heap; query.heap_init(&h, context.allocator)
 		defer { testing.expect_value(t, query.heap_live(&h), u64(0)); query.heap_destroy(&h) }
 		run: sql.Run
-		testing.expect_value(t, sql.run_init(&run, p_err, &h), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_init(&run, p_err, &h), query.Run_End.Done)
 		defer sql.run_destroy(&run)
 
 		d, _ := json.build(transmute([]u8)string(`{"a":1}`), .Json)
 		v, _ := query.document_value(&h, d, true); defer query.release(&h, v)
 		for _ in 0 ..< 2 {
-			testing.expect_value(t, sql.run_doc(&run, v, true, nil, nil), sql.Run_End.Failed)
+			testing.expect_value(t, sql.run_doc(&run, v, true, nil, nil), query.Run_End.Failed)
 			testing.expect(t, strings.contains(sql.run_error_message(&run), "boom"))
 		}
 
 		p_ns, cns := sql.compile(`SELECT name, $x AS param_x FROM x ORDER BY name`, {aux_names = {"x"}, visible_vars = {"x"}})
-		defer sql.destroy_compile_error(&cns); defer sql.destroy_program(p_ns)
-		testing.expect_value(t, cns.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&cns); defer sql.destroy_program(p_ns)
+		testing.expect_value(t, cns.kind, query.Compile_Error_Kind.None)
 		dx, _ := json.build(transmute([]u8)string(`[{"name":"ada"},{"name":"bob"}]`), .Json)
 		vx, _ := query.document_value(&h, dx, true); defer query.release(&h, vx)
 		evars := [2]query.Embed_Var{{name = "x", value = vx, is_aux = true}, {name = "x", value = query.int_value(99), is_aux = false}}
 		col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}; defer destroy_collected(&col)
-		testing.expect_value(t, sql.eval(p_ns, &h, query.NULL, collect_cb, &col, nil, {params = evars[:]}), sql.Run_End.Done)
+		testing.expect_value(t, sql.eval(p_ns, &h, query.NULL, collect_cb, &col, nil, {params = evars[:]}), query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 2)
 		if len(col.rows) == 2 {
 			testing.expect_value(t, col.rows[0], `{"name":"ada","param_x":99}`)
@@ -559,13 +569,13 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 	// 14. Streaming LIMIT stops subsequent `run_doc` calls once satisfied, and failing subquery CTEs leak zero bytes.
 	{
 		p_lim, c_lim := sql.compile(`SELECT id FROM _ LIMIT 2`)
-		defer sql.destroy_compile_error(&c_lim); defer sql.destroy_program(p_lim)
-		testing.expect_value(t, c_lim.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&c_lim); defer sql.destroy_program(p_lim)
+		testing.expect_value(t, c_lim.kind, query.Compile_Error_Kind.None)
 
 		h: query.Heap; query.heap_init(&h, context.allocator)
 		defer { testing.expect_value(t, query.heap_live(&h), u64(0)); query.heap_destroy(&h) }
 		run: sql.Run
-		testing.expect_value(t, sql.run_init(&run, p_lim, &h), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_init(&run, p_lim, &h), query.Run_End.Done)
 		defer sql.run_destroy(&run)
 
 		d1, _ := json.build(transmute([]u8)string(`[{"id":1},{"id":2},{"id":3}]`), .Json)
@@ -574,10 +584,10 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 		v2, _ := query.document_value(&h, d2, true); defer query.release(&h, v2)
 
 		col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}; defer destroy_collected(&col)
-		testing.expect_value(t, sql.run_doc(&run, v1, false, collect_cb, &col), sql.Run_End.Stopped)
+		testing.expect_value(t, sql.run_doc(&run, v1, false, collect_cb, &col), query.Run_End.Stopped)
 		testing.expect(t, run.limit_reached)
-		testing.expect_value(t, sql.run_doc(&run, v2, false, collect_cb, &col), sql.Run_End.Stopped)
-		testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_doc(&run, v2, false, collect_cb, &col), query.Run_End.Stopped)
+		testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 2)
 		if len(col.rows) == 2 {
 			testing.expect_value(t, col.rows[0], `{"id":1}`)
@@ -591,14 +601,14 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 		talloc := mem.tracking_allocator(&track)
 
 		p_cte, c_cte := sql.compile(`SELECT * FROM (WITH c1 AS (SELECT id FROM _), c2 AS (SELECT 1 / 0 AS x FROM c1) SELECT * FROM c2) s`, {}, talloc)
-		testing.expect_value(t, c_cte.kind, sql.Error_Kind.None)
-		sql.destroy_compile_error(&c_cte)
+		testing.expect_value(t, c_cte.kind, query.Compile_Error_Kind.None)
+		query.destroy_compile_error(&c_cte)
 
 		th: query.Heap; query.heap_init(&th, talloc)
 		td, _ := json.build(transmute([]u8)string(`[{"id":1},{"id":2}]`), .Json, {}, talloc)
 		tv, _ := query.document_value(&th, td, true)
 		tcol := Collected{h = &th, rows = make([dynamic]string, talloc), alloc = talloc}
-		testing.expect_value(t, sql.eval(p_cte, &th, tv, collect_cb, &tcol), sql.Run_End.Failed)
+		testing.expect_value(t, sql.eval(p_cte, &th, tv, collect_cb, &tcol), query.Run_End.Failed)
 		destroy_collected(&tcol)
 		query.release(&th, tv)
 		testing.expect_value(t, query.heap_live(&th), u64(0))
@@ -614,8 +624,8 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 		reg.providers[.Sql] = sql.embed_provider()
 		q := `SELECT ~sql('SELECT @') FROM _`
 		p_bad, c_bad := sql.compile(q, {embed = &reg})
-		defer sql.destroy_compile_error(&c_bad); defer sql.destroy_program(p_bad)
-		testing.expect_value(t, c_bad.kind, sql.Error_Kind.Syntax)
+		defer query.destroy_compile_error(&c_bad); defer sql.destroy_program(p_bad)
+		testing.expect_value(t, c_bad.kind, query.Compile_Error_Kind.Syntax)
 		testing.expect_value(t, c_bad.offset, strings.index_byte(q, '@'))
 	}
 }
@@ -670,8 +680,8 @@ test_like_round_ordinal_merge_and_join_pushdown_edges :: proc(t: ^testing.T) {
 		deep_row := strings.to_string(sb)
 
 		p, cerr := sql.compile(`SELECT COUNT(*) AS n, SUM(v) AS s, MIN(k) AS mn, MAX(k) AS mx FROM _ GROUP BY k`)
-		defer sql.destroy_compile_error(&cerr); defer sql.destroy_program(p)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&cerr); defer sql.destroy_program(p)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		testing.expect(t, sql.is_parallel_algebraic_group(p))
 
 		track: mem.Tracking_Allocator
@@ -683,22 +693,22 @@ test_like_round_ordinal_merge_and_join_pushdown_edges :: proc(t: ^testing.T) {
 		query.heap_init(&h1, talloc, depth = 512)
 		query.heap_init(&h2, talloc, depth = 512)
 		r1, r2: sql.Run
-		testing.expect_value(t, sql.run_init(&r1, p, &h1, nil, {budget = {depth = 512}}), sql.Run_End.Done)
-		testing.expect_value(t, sql.run_init(&r2, p, &h2, nil, {budget = {depth = 512}}), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_init(&r1, p, &h1, nil, {budget = {depth = 512}}), query.Run_End.Done)
+		testing.expect_value(t, sql.run_init(&r2, p, &h2, nil, {budget = {depth = 512}}), query.Run_End.Done)
 
 		d1, _ := json.build(transmute([]u8)deep_row, .Json, {budget = {depth = 512}}, talloc)
 		v1, _ := query.document_value(&h1, d1, true)
-		testing.expect_value(t, sql.run_doc(&r1, v1, true, nil, nil), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_doc(&r1, v1, true, nil, nil), query.Run_End.Done)
 		query.release(&h1, v1)
 
 		d2, _ := json.build(transmute([]u8)deep_row, .Json, {budget = {depth = 512}}, talloc)
 		v2, _ := query.document_value(&h2, d2, true)
-		testing.expect_value(t, sql.run_doc(&r2, v2, true, nil, nil), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_doc(&r2, v2, true, nil, nil), query.Run_End.Done)
 		query.release(&h2, v2)
 
-		testing.expect_value(t, sql.run_merge_groups(&r1, &r2), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_merge_groups(&r1, &r2), query.Run_End.Done)
 		col := Collected{h = &h1, rows = make([dynamic]string, talloc), alloc = talloc}
-		testing.expect_value(t, sql.run_finish(&r1, collect_cb, &col), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_finish(&r1, collect_cb, &col), query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 1)
 		if len(col.rows) == 1 {
 			testing.expect(t, strings.contains(col.rows[0], `"n":2`))
@@ -715,16 +725,16 @@ test_like_round_ordinal_merge_and_join_pushdown_edges :: proc(t: ^testing.T) {
 
 	// 5. Nil-guard checks on `run_init` / `eval_where`, and OOM check on `compile` with `nil_allocator`.
 	{
-		testing.expect_value(t, sql.run_init(nil, nil, nil), sql.Run_End.Failed)
+		testing.expect_value(t, sql.run_init(nil, nil, nil), query.Run_End.Failed)
 		p, cerr := sql.compile(`SELECT a FROM _ WHERE a > 0`)
-		defer sql.destroy_compile_error(&cerr); defer sql.destroy_program(p)
+		defer query.destroy_compile_error(&cerr); defer sql.destroy_program(p)
 		matched, wend := sql.eval_where(p, nil, query.NULL)
 		testing.expect(t, !matched)
-		testing.expect_value(t, wend, sql.Run_End.Failed)
+		testing.expect_value(t, wend, query.Run_End.Failed)
 
 		p_oom, c_oom := sql.compile(`SELECT a FROM _ WHERE a > 0`, {}, mem.nil_allocator())
-		defer sql.destroy_compile_error(&c_oom); defer sql.destroy_program(p_oom)
-		testing.expect_value(t, c_oom.kind, sql.Error_Kind.Memory)
+		defer query.destroy_compile_error(&c_oom); defer sql.destroy_program(p_oom)
+		testing.expect_value(t, c_oom.kind, query.Compile_Error_Kind.Memory)
 	}
 }
 
@@ -775,8 +785,8 @@ sql_ambiguity_hints_budget_division_and_distinct :: proc(t: ^testing.T) {
 	// 1. S1-01: Compile-time explicit column alias ambiguity.
 	{
 		p_amb, cerr := sql.compile(`SELECT id FROM (SELECT 1) AS a(id) JOIN (SELECT 1) AS b(id) ON a.id = b.id`)
-		defer sql.destroy_compile_error(&cerr); defer sql.destroy_program(p_amb)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.Semantic)
+		defer query.destroy_compile_error(&cerr); defer sql.destroy_program(p_amb)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.Semantic)
 		testing.expect(t, strings.contains(cerr.message, "ambiguous column reference"), cerr.message)
 	}
 
@@ -851,8 +861,8 @@ sql_ambiguity_hints_budget_division_and_distinct :: proc(t: ^testing.T) {
 			`SELECT * FROM _ JOIN rhs r ON _.id = r.id WHERE r.age = 42`,
 		}) {
 			p, ce := sql.compile(q, {aux_names = {"rhs"}})
-			defer sql.destroy_compile_error(&ce); defer sql.destroy_program(p)
-			testing.expect_value(t, ce.kind, sql.Error_Kind.None)
+			defer query.destroy_compile_error(&ce); defer sql.destroy_program(p)
+			testing.expect_value(t, ce.kind, query.Compile_Error_Kind.None)
 			testing.expect(t, sql.program_has_field_num_cmp(p), q)
 		}
 
@@ -865,19 +875,19 @@ sql_ambiguity_hints_budget_division_and_distinct :: proc(t: ^testing.T) {
 			{`SELECT * FROM _ WHERE age > '30'`, `[{"age":"40"}]`, false},
 		}) {
 			p, ce := sql.compile(tc.q)
-			defer sql.destroy_compile_error(&ce); defer sql.destroy_program(p)
-			testing.expect_value(t, ce.kind, sql.Error_Kind.None)
+			defer query.destroy_compile_error(&ce); defer sql.destroy_program(p)
+			testing.expect_value(t, ce.kind, query.Compile_Error_Kind.None)
 
 			h: query.Heap; query.heap_init(&h, context.allocator)
 			defer { testing.expect_value(t, query.heap_live(&h), u64(0)); query.heap_destroy(&h) }
 			d, _ := json.build(transmute([]u8)tc.doc, .Json)
 			v, _ := query.document_value(&h, d, true); defer query.release(&h, v)
 			run: sql.Run
-			testing.expect_value(t, sql.run_init(&run, p, &h), sql.Run_End.Done)
+			testing.expect_value(t, sql.run_init(&run, p, &h), query.Run_End.Done)
 			defer sql.run_destroy(&run)
 			col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}; defer destroy_collected(&col)
-			testing.expect_value(t, sql.run_doc(&run, v, false, collect_cb, &col), sql.Run_End.Done)
-			testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), sql.Run_End.Done)
+			testing.expect_value(t, sql.run_doc(&run, v, false, collect_cb, &col), query.Run_End.Done)
+			testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), query.Run_End.Done)
 			testing.expect_value(t, sql.run_saw_str_num_cmp(&run), tc.want_saw)
 		}
 	}
@@ -885,8 +895,8 @@ sql_ambiguity_hints_budget_division_and_distinct :: proc(t: ^testing.T) {
 	// 4. Cross-worker group merge detects mixed types too.
 	{
 		p, ce := sql.compile(`SELECT g, MIN(v) AS lo FROM _ GROUP BY g`)
-		defer sql.destroy_compile_error(&ce); defer sql.destroy_program(p)
-		testing.expect_value(t, ce.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&ce); defer sql.destroy_program(p)
+		testing.expect_value(t, ce.kind, query.Compile_Error_Kind.None)
 
 		h1, h2: query.Heap
 		query.heap_init(&h1, context.allocator); query.heap_init(&h2, context.allocator)
@@ -900,12 +910,12 @@ sql_ambiguity_hints_budget_division_and_distinct :: proc(t: ^testing.T) {
 		v1, _ := query.document_value(&h1, d1, true); defer query.release(&h1, v1)
 		v2, _ := query.document_value(&h2, d2, true); defer query.release(&h2, v2)
 		r1, r2: sql.Run
-		testing.expect_value(t, sql.run_init(&r1, p, &h1), sql.Run_End.Done)
-		testing.expect_value(t, sql.run_init(&r2, p, &h2), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_init(&r1, p, &h1), query.Run_End.Done)
+		testing.expect_value(t, sql.run_init(&r2, p, &h2), query.Run_End.Done)
 		defer sql.run_destroy(&r1); defer sql.run_destroy(&r2)
-		testing.expect_value(t, sql.run_doc(&r1, v1, false, nil, nil), sql.Run_End.Done)
-		testing.expect_value(t, sql.run_doc(&r2, v2, false, nil, nil), sql.Run_End.Done)
-		testing.expect_value(t, sql.run_merge_groups(&r1, &r2), sql.Run_End.Failed)
+		testing.expect_value(t, sql.run_doc(&r1, v1, false, nil, nil), query.Run_End.Done)
+		testing.expect_value(t, sql.run_doc(&r2, v2, false, nil, nil), query.Run_End.Done)
+		testing.expect_value(t, sql.run_merge_groups(&r1, &r2), query.Run_End.Failed)
 		testing.expect_value(t, sql.run_error_message(&r1), "MIN/MAX cannot compare mixed types")
 	}
 
@@ -938,22 +948,22 @@ sql_unbound_param_permissive_join_and_static_aux :: proc(t: ^testing.T) {
 	// 2. Permissive unquoted paths and unqualified multi-table paths request whole rows.
 	{
 		p_perm, c_perm := sql.compile(`SELECT a FROM _`, {permissive = true})
-		defer sql.destroy_compile_error(&c_perm); defer sql.destroy_program(p_perm)
-		testing.expect_value(t, c_perm.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&c_perm); defer sql.destroy_program(p_perm)
+		testing.expect_value(t, c_perm.kind, query.Compile_Error_Kind.None)
 		testing.expect_value(t, p_perm.plan.main.mode, query.Demand_Mode.Whole)
 		testing.expect_value(t, p_perm.doc_plan.main.mode, query.Demand_Mode.Whole)
 
 		p_join, c_join := sql.compile(`SELECT w FROM l JOIN rw ON l.id = rw.id`, {aux_names = {"l", "rw"}})
-		defer sql.destroy_compile_error(&c_join); defer sql.destroy_program(p_join)
-		testing.expect_value(t, c_join.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&c_join); defer sql.destroy_program(p_join)
+		testing.expect_value(t, c_join.kind, query.Compile_Error_Kind.None)
 		for au in p_join.plan.aux { testing.expect_value(t, au.demand.mode, query.Demand_Mode.Whole) }
 	}
 
 	// 4. `static_paths` extracts columns for single file/named `.Aux` tables by default, and skips when disabled or multi-table.
 	{
 		p_file, c_file := sql.compile(`SELECT nmae FROM 'emp.csv'`)
-		defer sql.destroy_compile_error(&c_file); defer sql.destroy_program(p_file)
-		testing.expect_value(t, c_file.kind, sql.Error_Kind.None)
+		defer query.destroy_compile_error(&c_file); defer sql.destroy_program(p_file)
+		testing.expect_value(t, c_file.kind, query.Compile_Error_Kind.None)
 
 		paths_on, err_on := sql.static_paths(p_file)
 		testing.expect(t, err_on == nil)
@@ -974,8 +984,8 @@ sql_unbound_param_permissive_join_and_static_aux :: proc(t: ^testing.T) {
 			{`SELECT a.id, b.other FROM 'a.csv' a JOIN 'b.csv' b ON a.id = b.id`, nil, 0},
 		}) {
 			p, ce := sql.compile(tc.q, {aux_names = tc.aux})
-			defer sql.destroy_compile_error(&ce); defer sql.destroy_program(p)
-			testing.expect_value(t, ce.kind, sql.Error_Kind.None)
+			defer query.destroy_compile_error(&ce); defer sql.destroy_program(p)
+			testing.expect_value(t, ce.kind, query.Compile_Error_Kind.None)
 			paths, err := sql.static_paths(p)
 			testing.expect(t, err == nil)
 			defer query.destroy_demand_paths(paths, context.allocator)

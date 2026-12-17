@@ -659,7 +659,7 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 
 	lazy_pool: host.Pool
 	has_lazy_pool := false
-	defer if has_lazy_pool && !fast_exit { host.pool_destroy(&lazy_pool) }
+	defer if has_lazy_pool { host.pool_destroy(&lazy_pool) }
 
 	vb: Verb_Budget
 	balloc := verb_budget_init(&vb, alloc, o.budget.memory)

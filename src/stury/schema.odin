@@ -290,7 +290,9 @@ check_jq_filter :: proc(prog: ^Jq_Program, compiled: ^schema_pkg.Compiled, opts 
 	if prog == nil || prog.prog == nil || compiled == nil {
 		return {valid = true, allocator = allocator}, nil
 	}
-	return check_jq_filter_description(prog, compiled.description, opts, allocator)
+	trunc := false
+	paths := jq.static_paths(prog.prog, allocator, &trunc) or_return
+	return finish_check_filter_paths(paths, trunc, compiled.description, .Jq, opts, allocator)
 }
 
 // Statically checks compiled JSONPath program `prog` against compiled schema `compiled`.
@@ -299,29 +301,9 @@ check_jsonpath_filter :: proc(prog: ^Jsonpath_Program, compiled: ^schema_pkg.Com
 	if prog == nil || compiled == nil {
 		return {valid = true, allocator = allocator}, nil
 	}
-	return check_jsonpath_filter_description(prog, compiled.description, opts, allocator)
-}
-
-// Statically checks compiled jq program `prog` against a raw `rules.Description`.
-@(require_results)
-check_jq_filter_description :: proc(prog: ^Jq_Program, desc: ^rules.Description, opts := Filter_Check_Options{}, allocator := context.allocator) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
-	if prog == nil || prog.prog == nil {
-		return {valid = true, allocator = allocator}, nil
-	}
-	trunc := false
-	paths := jq.static_paths(prog.prog, allocator, &trunc) or_return
-	return finish_check_filter_paths(paths, trunc, desc, .Jq, opts, allocator)
-}
-
-// Statically checks compiled JSONPath program `prog` against a raw `rules.Description`.
-@(require_results)
-check_jsonpath_filter_description :: proc(prog: ^Jsonpath_Program, desc: ^rules.Description, opts := Filter_Check_Options{}, allocator := context.allocator) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
-	if prog == nil {
-		return {valid = true, allocator = allocator}, nil
-	}
 	trunc := false
 	paths := jsonpath.static_paths(prog, allocator, &trunc) or_return
-	return finish_check_filter_paths(paths, trunc, desc, .Jsonpath, opts, allocator)
+	return finish_check_filter_paths(paths, trunc, compiled.description, .Jsonpath, opts, allocator)
 }
 
 // Statically checks compiled SQL program `prog` against compiled schema `compiled`.
@@ -330,17 +312,8 @@ check_sql_filter :: proc(prog: ^Sql_Program, compiled: ^schema_pkg.Compiled, opt
 	if prog == nil || compiled == nil {
 		return {valid = true, allocator = allocator}, nil
 	}
-	return check_sql_filter_description(prog, compiled.description, opts, allocator)
-}
-
-// Statically checks compiled SQL program `prog` against a raw `rules.Description` (JSON Schema or SQL DDL).
-@(require_results)
-check_sql_filter_description :: proc(prog: ^Sql_Program, desc: ^rules.Description, opts := Filter_Check_Options{}, allocator := context.allocator) -> (res: Filter_Check_Result, err: runtime.Allocator_Error) {
-	if prog == nil {
-		return {valid = true, allocator = allocator}, nil
-	}
 	paths := sql.static_paths(prog, allocator) or_return
-	return finish_check_filter_paths(paths, false, desc, .Sql, opts, allocator)
+	return finish_check_filter_paths(paths, false, compiled.description, .Sql, opts, allocator)
 }
 
 // Typed model compilation, versioned document migrations, schema compatibility checks,

@@ -203,7 +203,6 @@ expand_xinclude               :: xml.expand_xinclude
 DEFAULT_XINCLUDE_MAX_DEPTH    :: xml.DEFAULT_XINCLUDE_MAX_DEPTH
 DEFAULT_XINCLUDE_MAX_INCLUDES :: xml.DEFAULT_XINCLUDE_MAX_INCLUDES
 DEFAULT_XINCLUDE_MAX_BYTES    :: xml.DEFAULT_XINCLUDE_MAX_BYTES
-append_quoted_escaped         :: edit.append_quoted_escaped
 
 // Strict JSON parser hook for `jq.Hooks.parse_json` and `query.Embed_Host.parse_json`.
 parse_json_hook :: proc(_: rawptr, src: []u8, budget: tape.Budget, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {

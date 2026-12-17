@@ -198,7 +198,6 @@ compile_sql_embed :: proc(
 	lang_tok: Token,
 	lit_tok: Token,
 	decoded_src: string,
-	mode: query.Embed_Mode,
 ) -> (idx: int, ok: bool) {
 	tag := token_raw(p.src, lang_tok)
 	lang, is_fmt, lang_ok := query.embed_lang_from_tag(tag, case_insensitive = true)
@@ -212,7 +211,6 @@ compile_sql_embed :: proc(
 	}
 	ep, cerr := query.compile_embed(p.opts.embed, lang, {
 		src             = decoded_src,
-		mode            = mode,
 		embed_depth     = p.opts.embed_depth,
 		max_embed_depth = p.opts.max_embed_depth,
 		max_depth       = p.max_depth,
@@ -221,33 +219,19 @@ compile_sql_embed :: proc(
 		allocator       = p.backing,
 	})
 	if cerr.kind != .None {
-		defer query.destroy_embed_compile_error(&cerr)
-		ek: Error_Kind = .Syntax
-		switch cerr.kind {
-		case .None:
-		case .Unsupported_Lang, .Semantic: ek = .Semantic
-		case .Syntax:                      ek = .Syntax
-		case .Depth:                       ek = .Depth
-		case .Memory:                      ek = .Memory
-		}
 		if p.err.kind == .None {
-			msg, merr := clone_str(cerr.message, p.backing)
-			if merr != nil {
-				p_fail(p, .Memory, "out of memory", lit_tok)
-				return -1, false
+			if cerr.kind == .Unsupported_Lang {
+				cerr.kind = .Semantic
 			}
 			// Map inner byte offset onto the outer literal token span (`lit_tok.lo` is already past the opening quote).
 			outer_off := int(lit_tok.lo) + max(cerr.offset, 0)
 			if outer_off > int(lit_tok.hi) {
 				outer_off = int(lit_tok.lo)
 			}
-			p.err = {
-				kind          = ek,
-				offset        = outer_off,
-				message       = msg,
-				message_owned = len(msg) > 0,
-				allocator     = p.backing,
-			}
+			cerr.offset = outer_off
+			p.err = cerr
+		} else {
+			query.destroy_compile_error(&cerr)
 		}
 		return -1, false
 	}
@@ -449,7 +433,7 @@ parse_table_primary :: proc(p: ^Parser) -> Table_Ref {
 				return {cte_idx = -1, embed_idx = -1}
 			}
 		}
-		eidx, eok := compile_sql_embed(p, tilde_tok, lang_tok, lit_tok, decoded, .Stream)
+		eidx, eok := compile_sql_embed(p, tilde_tok, lang_tok, lit_tok, decoded)
 		if !eok {
 			return {cte_idx = -1, embed_idx = -1}
 		}

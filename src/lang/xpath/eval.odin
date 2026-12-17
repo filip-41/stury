@@ -11,14 +11,6 @@ import "stury:lib/query"
 // existential node-set comparisons (§3.4), union `|`, namespace bindings, HTML case-folding,
 // step budgets, and cross-thread cancellation.
 
-Eval_End :: enum u8 {
-	Done,
-	Stopped,
-	Tainted,
-	Exceeded,
-	Failed,
-}
-
 Var_Binding :: struct {
 	prefix: string,
 	name:   string,
@@ -51,7 +43,7 @@ Evaluator :: struct {
 	steps:     query.Step_Budget,
 	depth:     int,
 	max_depth: int,
-	end:       Eval_End,
+	end:       query.Run_End,
 	oom:       bool,
 	err_msg:   string,
 }
@@ -954,7 +946,7 @@ eval_root :: proc(
 	start_node: tape.Node_Index,
 	opts: Eval_Options,
 	alloc: runtime.Allocator,
-) -> (tree: Xdm_Tree, val: Val, steps_used: u64, end: Eval_End, err_msg: string, oom: bool) {
+) -> (tree: Xdm_Tree, val: Val, steps_used: u64, end: query.Run_End, err_msg: string, oom: bool) {
 	if opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0 {
 		return {}, {}, 0, .Stopped, "", false
 	}
@@ -1026,7 +1018,7 @@ eval :: proc(
 	emit: Emit_Proc,
 	emit_data: rawptr,
 	opts := Eval_Options{},
-) -> (end: Eval_End, err_msg: string) {
+) -> (end: query.Run_End, err_msg: string) {
 	end, err_msg, _ = eval_with_steps(prog, h, doc, d, start_node, emit, emit_data, opts)
 	return
 }
@@ -1042,7 +1034,7 @@ eval_with_steps :: proc(
 	emit: Emit_Proc,
 	emit_data: rawptr,
 	opts := Eval_Options{},
-) -> (end: Eval_End, err_msg: string, steps_used: u64) {
+) -> (end: query.Run_End, err_msg: string, steps_used: u64) {
 	if prog == nil || h == nil || doc == nil {
 		return .Failed, "invalid XPath evaluation arguments", 0
 	}
@@ -1161,7 +1153,7 @@ eval_nodes :: proc(
 	start_node := tape.ROOT,
 	opts := Eval_Options{},
 	allocator := context.allocator,
-) -> (nodes: []tape.Node_Index, end: Eval_End, err_msg: string) {
+) -> (nodes: []tape.Node_Index, end: query.Run_End, err_msg: string) {
 	if prog == nil || doc == nil {
 		return nil, .Failed, "invalid XPath arguments"
 	}

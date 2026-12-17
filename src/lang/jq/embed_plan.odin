@@ -40,7 +40,7 @@ demand_embed :: proc(a: ^Analyzer, n: ^Node, out: Need, env: ^Var_Frame) -> Need
 	}
 
 	out_sd := finalize_need(a, out, a.scratch)
-	child_plan, ok := ep.provider.compose_plan(ep.provider.ctx, ep.handle, out_sd, a.ext_names, a.scratch)
+	child_plan, ok := ep.provider.compose_plan(ep.handle, out_sd, a.ext_names, a.scratch)
 	if !ok {
 		arg2_need := demand_node(a, n.args[1], whole_need(.Whole_Op), env) if slot.has_arg2 else Need{}
 		return need_join(a, arg2_need, whole_need(.Whole_Op, out.facts || ep.uses_facts))
@@ -223,7 +223,7 @@ walk_embed_static :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: 
 		return {}
 	}
 	if ep.provider.static_paths != nil {
-		if cpaths, err := ep.provider.static_paths(ep.provider.ctx, ep.handle, c.scratch); err == nil {
+		if cpaths, err := ep.provider.static_paths(ep.handle, c.scratch); err == nil {
 			for cp in cpaths {
 				if len(cur.steps) + len(cp.steps) > MAX_STATIC_DEPTH {
 					c.truncated = true
@@ -241,7 +241,7 @@ walk_embed_static :: proc(c: ^Static_Collector, n: ^Node, cur: Path_State, env: 
 		}
 	}
 	if ep.provider.output_prefix != nil {
-		if pref, exact, err := ep.provider.output_prefix(ep.provider.ctx, ep.handle, c.scratch); err == nil && exact {
+		if pref, exact, err := ep.provider.output_prefix(ep.handle, c.scratch); err == nil && exact {
 			if len(cur.steps) + len(pref) <= MAX_STATIC_DEPTH {
 				comb, aerr := make([]tape.Step, len(cur.steps) + len(pref), c.scratch)
 				if aerr != nil {

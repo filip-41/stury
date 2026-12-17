@@ -50,12 +50,15 @@ engine_inspect_formats :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 5. Unsupported format returns Inspect_Unsupported
+	// 5. Generic JSON format inspection produces format/root metadata.
 	{
-		_, ierr := engine.inspect_to_json(json_src, engine.spec_of_id(.Json))
-		unsup, is_u := ierr.(engine.Inspect_Unsupported)
-		testing.expect(t, is_u, "expected Inspect_Unsupported for JSON")
-		testing.expect_value(t, unsup.format_name, "json")
+		jb, ierr := engine.inspect_to_json(json_src, engine.spec_of_id(.Json))
+		testing.expect_value(t, ierr, nil)
+		defer delete(jb)
+		s := string(jb)
+		testing.expect(t, strings.contains(s, `"format":"json"`), s)
+		testing.expect(t, strings.contains(s, `"root_kind":"array"`), s)
+		testing.expect(t, strings.contains(s, `"num_rows":2`), s)
 	}
 
 	// 6. Invalid UTF-8 in file_label is sanitized with `\uFFFD` so emitted JSON is valid RFC 8259.
@@ -89,13 +92,13 @@ engine_inspect_malformed_ndjson_returns_error :: proc(t: ^testing.T) {
 		{.Lines, "{\"a\":1}\n{bad}\n"},
 		{.Seq, "\x1e{\"a\":1}\n\x1e{bad}\n"},
 	}) {
-		jb, ierr := engine.inspect_to_json(transmute([]u8)tc.src, engine.spec_of_id(.Json), allow_generic = true, framing = tc.fr)
+		jb, ierr := engine.inspect_to_json(transmute([]u8)tc.src, engine.spec_of_id(.Json), framing = tc.fr)
 		testing.expect(t, ierr != nil, "expected error on malformed stream")
 		delete(jb)
 	}
 
 	// `0x7f` in label must be escaped as `\u007f` without under-sizing the JSON buffer.
-	jb7f, err7f := engine.inspect_to_json(transmute([]u8)string(`{"a":1}`), engine.spec_of_id(.Json), file_label = "a\x7fb.json", allow_generic = true)
+	jb7f, err7f := engine.inspect_to_json(transmute([]u8)string(`{"a":1}`), engine.spec_of_id(.Json), file_label = "a\x7fb.json")
 	testing.expect_value(t, err7f, nil)
 	defer delete(jb7f)
 	testing.expect(t, strings.contains(string(jb7f), `"file":"a\u007fb.json"`), string(jb7f))

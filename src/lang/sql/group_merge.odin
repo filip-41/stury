@@ -23,7 +23,7 @@ copy_value_to_heap :: #force_inline proc(dst_h, src_h: ^query.Heap, v: query.Val
 }
 
 @(private = "file")
-merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err_msg: ^string = nil) -> Run_End {
+merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err_msg: ^string = nil) -> query.Run_End {
 	if dacc.spec.kind != sacc.spec.kind || dacc.spec.is_distinct || sacc.spec.is_distinct {
 		return .Failed
 	}
@@ -207,7 +207,7 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err
 // Supports both same-heap and cross-heap merges (`dst.h != src.h`), preserving exact integer-overflow
 // promotion to double, earliest-seen key insertion order, earliest sample rows, and earliest MIN/MAX ties.
 @(private)
-group_table_merge :: proc(dst, src: ^Group_Table, err_msg: ^string = nil) -> Run_End {
+group_table_merge :: proc(dst, src: ^Group_Table, err_msg: ^string = nil) -> query.Run_End {
 	if src == nil || len(src.entries) == 0 {
 		return .Done
 	}

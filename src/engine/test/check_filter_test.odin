@@ -671,23 +671,13 @@ check_filter_stury_facade :: proc(t: ^testing.T) {
 	testing.expect(t, !r1.valid && len(r1.errors) == 1 && r1.errors[0].suggestion == "name", "stury.check_jq_filter catches typo")
 
 	jpp, jperr := stury.jsonpath_compile(`$.nmae`)
-	testing.expect_value(t, jperr.kind, jsonpath.Error_Kind.None)
+	testing.expect_value(t, jperr.kind, query.Compile_Error_Kind.None)
 	defer stury.destroy(jpp)
 
 	r2, e2 := stury.check_jsonpath_filter(jpp, sc)
 	testing.expect_value(t, e2, nil)
 	defer stury.destroy(&r2)
 	testing.expect(t, !r2.valid && len(r2.errors) == 1 && r2.errors[0].suggestion == "name", "stury.check_jsonpath_filter catches typo")
-
-	r3, e3 := stury.check_jq_filter_description(jqp, sc.description)
-	testing.expect_value(t, e3, nil)
-	defer stury.destroy(&r3)
-	testing.expect(t, !r3.valid && len(r3.errors) == 1 && r3.errors[0].suggestion == "name", "stury.check_jq_filter_description catches typo")
-
-	r4, e4 := stury.check_jsonpath_filter_description(jpp, sc.description)
-	testing.expect_value(t, e4, nil)
-	defer stury.destroy(&r4)
-	testing.expect(t, !r4.valid && len(r4.errors) == 1 && r4.errors[0].suggestion == "name", "stury.check_jsonpath_filter_description catches typo")
 
 	// Path depth truncation propagates `truncated = true` cleanly without false positives.
 	open_sc, oserr := stury.schema_compile(transmute([]u8)string(`{"type": "object"}`))

@@ -469,8 +469,7 @@ try_run_files_parallel :: proc(
 	fdec: engine.Decision
 	defer_pin_write := o.explain_analyze && pin != nil && pin.out_path != ""
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
-		has_each_cb, has_pred_cb := session_plan_callbacks(sh, plan_ptr)
-		fdec, _ = decide_file_route(o, cfg, plan_ptr, finputs[0].spec, finputs[0].framing, len(finputs[0].src), runner, len(finputs), has_each_cb, has_pred_cb, stderr_w, alloc)
+		fdec, _ = decide_file_route(o, cfg, sh, plan_ptr, finputs[0].spec, finputs[0].framing, len(finputs[0].src), runner, len(finputs), stderr_w, alloc)
 		if pcode := plan_pin_apply(pin, &fdec, stderr_w, alloc, defer_write = defer_pin_write); pcode != EXIT_OK { return pcode, true }
 	}
 	ro := read_opts_of(o, finputs[0].spec, runner, xml_transcoded = fviews[0].transcoded)
@@ -486,7 +485,14 @@ try_run_files_parallel :: proc(
 		par_stats_ptr = &par_stats
 	}
 	f_sopts := make_session_exec_opts(o, cfg, plan_ptr, sh, emit, ro, runner, nil, nil, false, 0, "", stats = par_stats_ptr)
-	res := stury.session_execute_files(&sh.session, worker, plan_ptr, finputs, {runner = runner, dups = o.dups, allow_rerun_whole = true, serial_eval_ctx = o.sql && (o.budget.steps > 0 || o.budget.memory > 0)}, f_sopts)
+	f_ropts := stury.build_route_options({
+		runner          = runner,
+		dups            = o.dups,
+		budget          = o.budget,
+		serial_eval_ctx = stury.session_needs_serial_eval(&sh.session, o.budget),
+		avail_callbacks = stury.session_avail_callbacks(&sh.session, plan_ptr, can_compact_collect(o, cfg, sh, plan_ptr)),
+	})
+	res := stury.session_execute_files(&sh.session, worker, plan_ptr, finputs, f_ropts, f_sopts)
 	if par_stats_ptr != nil {
 		par_stats_ptr.elapsed_ms = time.duration_milliseconds(time.tick_since(par_t0))
 		if par_stats_ptr.records_scanned == 0 && res.records > 0 { par_stats_ptr.records_scanned = res.records }

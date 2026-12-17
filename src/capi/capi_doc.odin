@@ -506,13 +506,10 @@ stury_inspect :: proc "c" (
 	}
 	defer if owned_src { delete(eff_src, heap_alloc) }
 
-	json_bytes, ierr := engine.inspect_to_json(eff_src, spec, ro, "", heap_alloc, allow_generic = true)
-	if ierr == nil {
-		defer delete(json_bytes, heap_alloc)
-		return finish_arena_out(a, json_bytes, {}, out_json, out_json_len, nil)
+	json_bytes, ierr := engine.inspect_to_json(eff_src, spec, ro, "", heap_alloc)
+	if ierr != nil {
+		return err_from_tape(a, ierr, eff_src, id, decompressed = true)
 	}
-	if terr, ok := ierr.(tape.Error); ok {
-		return err_from_tape(a, terr, eff_src, id, decompressed = true)
-	}
-	return err_static(.Unsupported, "inspect failed")
+	defer delete(json_bytes, heap_alloc)
+	return finish_arena_out(a, json_bytes, {}, out_json, out_json_len, nil)
 }

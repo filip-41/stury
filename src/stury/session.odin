@@ -162,6 +162,7 @@ Query_Session :: struct {
 	needs_overlay:     bool,
 	need_record_index: bool,
 	collect_each:      bool,
+	pred_is_fold:      bool,
 	want_paths:        bool,
 	track_exit_status: bool,
 	has_default_host:  bool,
@@ -320,7 +321,12 @@ session_init_jq :: proc(s: ^Query_Session, prog: ^jq.Program, plan: ^jq.Plan, cf
 	}
 	if plan != nil {
 		sp_h := &plan.hints.split
-		if ((sp_h.kind == .Stream || sp_h.kind == .Collect) && !sp_h.has_each) || (sp_h.kind == .Collect && (!sp_h.has_tail || plan.tail_body == nil)) {
+		fold_h := &plan.hints.fold
+		need_fold_each := fold_h.kind == .First || fold_h.kind == .Last || fold_h.kind == .Index
+		need_ident := ((sp_h.kind == .Stream || sp_h.kind == .Collect) && !sp_h.has_each) ||
+			(sp_h.kind == .Collect && (!sp_h.has_tail || plan.tail_body == nil)) ||
+			need_fold_each
+		if need_ident {
 			if ip, ierrs := jq.compile(".", {}, alloc); len(ierrs) == 0 && ip != nil {
 				s.ident_prog = ip
 			} else {
@@ -334,6 +340,8 @@ session_init_jq :: proc(s: ^Query_Session, prog: ^jq.Program, plan: ^jq.Plan, cf
 			} else if s.ident_prog != nil {
 				s.each_prog = clone_jq_program_shallow(s, s.ident_prog, alloc)
 			}
+		} else if need_fold_each && s.ident_prog != nil {
+			s.each_prog = clone_jq_program_shallow(s, s.ident_prog, alloc)
 		}
 		if sp_h.kind == .Collect {
 			if sp_h.has_tail && plan.tail_body != nil {
@@ -342,8 +350,11 @@ session_init_jq :: proc(s: ^Query_Session, prog: ^jq.Program, plan: ^jq.Plan, cf
 				s.tail_prog = clone_jq_program_shallow(s, s.ident_prog, alloc)
 			}
 		}
-		if plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional) && plan.pred_body != nil {
+		fold_pred := fold_h.kind == .Count_If && !query.conditional_has_fast_pred(fold_h.pred)
+		cond_pred := plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional)
+		if (cond_pred || fold_pred) && plan.pred_body != nil {
 			s.pred_prog = clone_jq_program_body(s, prog, plan.pred_body, alloc)
+			s.pred_is_fold = fold_pred
 		}
 	}
 }

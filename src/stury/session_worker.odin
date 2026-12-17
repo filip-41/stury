@@ -15,7 +15,7 @@ import "stury:lang/sql"
 // and per-document worker preparation.
 
 @(private)
-session_sql_run_init :: proc(w: ^Query_Worker) -> sql.Run_End {
+session_sql_run_init :: proc(w: ^Query_Worker) -> query.Run_End {
 	s := w.session
 	return sql.run_init(&w.sql_run, s.sql_prog, &w.h, w.sql_aux, {
 		budget       = s.budget,
@@ -506,7 +506,7 @@ session_worker_hook_merge :: proc(pctx: rawptr, _: int, wctx: rawptr) -> engine.
 	if parent.session == nil || parent.session.lang != .Sql || parent.session.sql_prog == nil {
 		return .None
 	}
-	end: sql.Run_End
+	end: query.Run_End
 	if parent.sql_run.use_groups {
 		end = sql.run_merge_groups(&parent.sql_run, &child.sql_run)
 	} else if parent.sql_run.topk_cap > 0 {

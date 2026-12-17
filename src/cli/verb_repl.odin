@@ -666,33 +666,6 @@ repl_guarded_value_emit :: proc(
 }
 
 @(private = "file", optimization_mode = "favor_size")
-repl_route_opts_for :: proc(
-	o: ^Options,
-	entry: ^Serve_Cache_Entry,
-	plan: ^query.Plan,
-	input_bytes: int,
-	ro: tape.Options,
-) -> engine.Route_Options {
-	guard_json_out := !o.has_to || (o.to_render == .None && o.to_spec == engine.spec_of_id(.Json))
-	has_vars_or_aux := len(o.vars) > 0 || len(o.with_sources) > 0
-	serial_eval := ro.budget.memory > 0 || ro.budget.steps > 0 || (entry.kind != .Jsonpath && has_vars_or_aux)
-	if entry.kind == .Sql && entry.sql_prog != nil && entry.sql_prog.exec_mode == .Pipeline {
-		serial_eval = true
-	}
-	has_pred_cb := entry.kind == .Sql || (entry.kind == .Jq && plan != nil && plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional) && entry.jq_prog.plan.pred_body != nil)
-	return {
-		runner                    = ro.runner,
-		dups                      = ro.dups,
-		input_bytes               = input_bytes,
-		serial_eval_ctx           = serial_eval,
-		allow_rerun_whole         = true,
-		disable_projection_direct = guard_json_out || ro.budget.steps > 0 || ro.budget.memory > 0 || (entry.kind != .Jsonpath && has_vars_or_aux),
-		disable_spine_parallel    = entry.kind != .Sql,
-		disable_conditional_whole = !has_pred_cb && plan != nil && !query.conditional_has_fast_pred(&plan.hints.conditional),
-	}
-}
-
-@(private = "file", optimization_mode = "favor_size")
 repl_compile_entry :: proc(
 	eff_o: ^Options,
 	srv: ^Serve_State,
@@ -737,21 +710,35 @@ repl_build_explain :: proc(
 			fmt.sbprintf(&eb, "== %s ==\n", inp.disp)
 		}
 		plan: ^query.Plan
+		avail := engine.AVAIL_EVAL_ONLY
+		is_sql_pipe := false
 		switch entry.kind {
 		case .Jq:
 			plan = &entry.jq_prog.plan.contract
+			avail = stury.jq_avail_callbacks(&entry.jq_prog.plan)
 		case .Jsonpath:
 			plan = &entry.jp_prog.plan
+			avail = stury.jsonpath_avail_callbacks(entry.jp_prog)
 		case .Sql:
 			is_fr := inp.fr == .Lines || inp.fr == .Seq || inp.fr == .Elements || inp.fr == .Members
 			plan = stury.sql_plan_for_framing(entry.sql_prog, is_fr)
+			avail = stury.sql_avail_callbacks(entry.sql_prog, plan)
+			is_sql_pipe = entry.sql_prog != nil && entry.sql_prog.exec_mode == .Pipeline
 		case .Schema:
 		}
 		inp_o := o^
 		if inp.has_sheet_in { inp_o.sheet_in = inp.sheet_in }
 		ro := read_opts_of(&inp_o, inp.sp, nil, xml_transcoded = inp.transcoded)
-		ro.budget = o.budget
-		dec := engine.decide(plan, inp.sp, inp.fr, repl_route_opts_for(&inp_o, entry, plan, len(inp.raw), ro))
+		guard_json_out := !inp_o.has_to || (inp_o.to_render == .None && inp_o.to_spec == engine.spec_of_id(.Json))
+		has_vars_or_aux := entry.kind != .Jsonpath && (len(inp_o.vars) > 0 || len(inp_o.with_sources) > 0)
+		dec := engine.decide(plan, inp.sp, inp.fr, stury.build_route_options({
+			read                      = ro,
+			budget                    = o.budget,
+			input_bytes               = len(inp.raw),
+			serial_eval_ctx           = o.budget.memory > 0 || o.budget.steps > 0 || has_vars_or_aux || is_sql_pipe,
+			disable_projection_direct = guard_json_out || has_vars_or_aux,
+			avail_callbacks           = avail,
+		}))
 		engine.explain_to(&eb, plan, &dec)
 	}
 	return strings.to_string(eb)

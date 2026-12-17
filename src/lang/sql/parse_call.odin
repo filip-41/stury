@@ -118,7 +118,7 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 }
 
 @(private)
-parse_expr_embed :: proc(p: ^Parser, mode: query.Embed_Mode, kind: Expr_Kind) -> ^Expr {
+parse_expr_embed :: proc(p: ^Parser, kind: Expr_Kind) -> ^Expr {
 	if p.cur.kind == .Embed_Raw {
 		raw_tok := p_advance(p)
 		lang_tok, body_tok := embed_raw_parts(p.src, raw_tok)
@@ -133,7 +133,7 @@ parse_expr_embed :: proc(p: ^Parser, mode: query.Embed_Mode, kind: Expr_Kind) ->
 				return nil
 			}
 		}
-		eidx, eok := compile_sql_embed(p, raw_tok, lang_tok, body_tok, token_raw(p.src, body_tok), mode)
+		eidx, eok := compile_sql_embed(p, raw_tok, lang_tok, body_tok, token_raw(p.src, body_tok))
 		if !eok {
 			return nil
 		}
@@ -176,7 +176,7 @@ parse_expr_embed :: proc(p: ^Parser, mode: query.Embed_Mode, kind: Expr_Kind) ->
 	if !p_expect(p, .RParen, "expected ')' to close embedded query call") {
 		return nil
 	}
-	eidx, eok := compile_sql_embed(p, tilde_tok, lang_tok, lit_tok, decoded, mode)
+	eidx, eok := compile_sql_embed(p, tilde_tok, lang_tok, lit_tok, decoded)
 	if !eok {
 		return nil
 	}

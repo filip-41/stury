@@ -546,13 +546,13 @@ arrow_cross_format_jq_jsonpath_csv_pipeline :: proc(t: ^testing.T) {
 
 	// Run JSONPath over the Arrow `tape.Document`!
 	jp_prog, jperr := jsonpath.compile("$[?@.age < 30].name")
-	testing.expect_value(t, jperr.kind, jsonpath.Error_Kind.None)
+	testing.expect_value(t, jperr.kind, query.Compile_Error_Kind.None)
 	defer jsonpath.destroy_program(jp_prog)
 
 	jp_col := Collect{h = &h}
 	defer delete(jp_col.buf)
 	jp_end := jsonpath.eval(jp_prog, &h, inp, jp_emit, &jp_col)
-	testing.expect_value(t, jp_end, jsonpath.Run_End.Done)
+	testing.expect_value(t, jp_end, query.Run_End.Done)
 	testing.expect_value(t, string(jp_col.buf[:]), `"bob"`)
 
 	// Arrow -> CSV round-trip!

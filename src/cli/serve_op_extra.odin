@@ -43,23 +43,15 @@ handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	defer delete(raw_data, balloc)
 
 	ro := serve_read_opts(eff_budget, inp.dups, balloc)
-	info_json, ierr := engine.inspect_to_json(raw_data, from_spec, ro, inp.file_path if inp.has_file else "", balloc, allow_generic = true, framing = from_framing)
+	info_json, ierr := engine.inspect_to_json(raw_data, from_spec, ro, inp.file_path if inp.has_file else "", balloc, framing = from_framing)
 	if ierr != nil {
 		if locked_allocator_exceeded(&bguard) {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
 			return
 		}
-		if _, unsup := ierr.(engine.Inspect_Unsupported); unsup {
-			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", "inspect is not supported for this format", alloc = alloc)
-			return
-		}
-		if te, is_tape := ierr.(tape.Error); is_tape {
-			tc, tm, tl, tcol := format_tape_err_for_serve(raw_data, te, from_spec, alloc)
-			defer delete(tm, alloc)
-			serve_write_error(w, id_raw, tc, tm, tl, tcol, alloc)
-			return
-		}
-		serve_write_error(w, id_raw, "RUNTIME_ERROR", "inspect failed", alloc = alloc)
+		tc, tm, tl, tcol := format_tape_err_for_serve(raw_data, ierr, from_spec, alloc)
+		defer delete(tm, alloc)
+		serve_write_error(w, id_raw, tc, tm, tl, tcol, alloc)
 		return
 	}
 	defer delete(info_json, balloc)

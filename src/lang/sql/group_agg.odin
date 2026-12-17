@@ -127,7 +127,7 @@ select_nth_val :: proc(ec: ^Eval_Ctx, h: ^query.Heap, xs: []query.Value, k: int)
 // (`finalize_agg_acc`), and `HAVING` / `SELECT` / `ORDER BY` group emission.
 
 @(private)
-update_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc, v, delim_val: query.Value) -> Run_End {
+update_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc, v, delim_val: query.Value) -> query.Run_End {
 	h := run.h
 	if acc.spec.kind == .Count_Star {
 		acc.count += 1
@@ -279,7 +279,7 @@ update_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc, v, delim_val: query.Value) -> R
 }
 
 @(private = "file")
-agg_feed_median :: #force_no_inline proc(run: ^Run, acc: ^Agg_Acc, v: query.Value) -> Run_End {
+agg_feed_median :: #force_no_inline proc(run: ^Run, acc: ^Agg_Acc, v: query.Value) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 	ms, mok := ensure_median_state(h, acc)
@@ -357,7 +357,7 @@ agg_sum_as_f64 :: proc(acc: ^Agg_Acc) -> f64 {
 }
 
 @(private)
-finalize_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc) -> (val: query.Value, end: Run_End) {
+finalize_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc) -> (val: query.Value, end: query.Run_End) {
 	h := run.h
 	switch acc.spec.kind {
 	case .Count_Star, .Count:
@@ -412,7 +412,7 @@ finalize_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc) -> (val: query.Value, end: Ru
 }
 
 @(private = "file")
-finalize_median_acc :: #force_no_inline proc(run: ^Run, acc: ^Agg_Acc) -> (val: query.Value, end: Run_End) {
+finalize_median_acc :: #force_no_inline proc(run: ^Run, acc: ^Agg_Acc) -> (val: query.Value, end: query.Run_End) {
 	h := run.h
 	ms := acc.med
 	if !acc.has_val || ms == nil {
@@ -518,7 +518,7 @@ finalize_groups_and_emit :: proc(
 	gt: ^Group_Table,
 	emit: Emit_Proc,
 	data: rawptr,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	// SQL rule: ungrouped aggregate or `HAVING` without `GROUP BY` on 0 rows evaluates 1 implicit group.
 	if len(s.group_by) == 0 && (len(s.aggregates) > 0 || s.having != nil) && len(gt.entries) == 0 {

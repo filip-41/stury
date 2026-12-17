@@ -47,7 +47,7 @@ Sql_Case :: struct {
 	uri_aux:      bool,
 	budget:       tape.Budget,
 	cancel:       ^u32,
-	want_end:     sql_pkg.Run_End,
+	want_end:     query.Run_End,
 	want_err_msg: string,
 }
 
@@ -62,8 +62,8 @@ eval_sql_case :: proc(t: ^testing.T, c: Sql_Case, loc := #caller_location) {
 	}
 
 	prog, cerr := sql_pkg.compile(c.sql, copts)
-	defer sql_pkg.destroy_compile_error(&cerr)
-	testing.expect_value(t, cerr.kind, sql_pkg.Error_Kind.None, loc = loc)
+	defer query.destroy_compile_error(&cerr)
+	testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None, loc = loc)
 	if cerr.kind != .None {
 		return
 	}
@@ -199,7 +199,7 @@ expect_sql_cases :: proc(
 expect_sql_compile_err :: proc(
 	t: ^testing.T,
 	queries: []string,
-	want_kind: sql_pkg.Error_Kind = .Semantic,
+	want_kind: query.Compile_Error_Kind = .Semantic,
 	copts: sql_pkg.Compile_Options = {},
 	want_msg := "",
 	any_error := false,
@@ -207,7 +207,7 @@ expect_sql_compile_err :: proc(
 ) {
 	for q in queries {
 		p, cerr := sql_pkg.compile(q, copts)
-		defer sql_pkg.destroy_compile_error(&cerr)
+		defer query.destroy_compile_error(&cerr)
 		defer sql_pkg.destroy_program(p)
 		if any_error {
 			testing.expect(t, cerr.kind != .None, q, loc = loc)

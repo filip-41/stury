@@ -180,7 +180,7 @@ cache_store_fallback :: proc(run: ^Run, stmt: ^Select_Stmt, ekind: Expr_Kind) {
 }
 
 @(private = "file")
-finish_speculative_build :: proc(ec: ^Eval_Ctx, end: Run_End, prev_saw: bool) -> (fell_back, ok: bool) {
+finish_speculative_build :: proc(ec: ^Eval_Ctx, end: query.Run_End, prev_saw: bool) -> (fell_back, ok: bool) {
 	if end == .Done { return false, true }
 	if end == .Failed && !ec.h.tainted {
 		eval_ctx_destroy_err(ec)
@@ -310,7 +310,7 @@ build_uncorrelated_entry :: proc(ec: ^Eval_Ctx, e: ^Expr, saved_ctes: []Cte_Tabl
 	ec.saw_str_num_cmp = false
 	defer if prev_saw { ec.saw_str_num_cmp = true }
 
-	cend: Run_End
+	cend: query.Run_End
 	emsg := ""
 	herr := false
 	#partial switch e.kind {
@@ -531,7 +531,7 @@ eval_outer_corr_key :: proc(ec: ^Eval_Ctx, entry: ^Subquery_Cache_Entry, sub_out
 }
 
 @(private = "file")
-eval_decorr_agg_empty_group :: proc(run: ^Run, s: ^Select_Stmt, saved_ctes: []Cte_Table) -> (val: query.Value, end: Run_End) {
+eval_decorr_agg_empty_group :: proc(run: ^Run, s: ^Select_Stmt, saved_ctes: []Cte_Table) -> (val: query.Value, end: query.Run_End) {
 	h := run.h
 	alloc := query.heap_allocator(h)
 	agg_vals: []query.Value
@@ -581,7 +581,7 @@ run_decorr_index_build :: proc(
 	idx: ^query.Hash_Index,
 	first_str_ord: []int = nil,
 	first_num_ord: []int = nil,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 	key_names := [MAX_DECORR_KEYS]string{"__k0", "__k1", "__k2", "__k3", "__k4", "__k5", "__k6", "__k7"}

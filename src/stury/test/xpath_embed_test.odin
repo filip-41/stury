@@ -18,7 +18,7 @@ xpath_embed_in_jq_and_sql_and_facade :: proc(t: ^testing.T) {
 	// 1. Direct `stury.xpath_compile` + `stury.xpath_eval`.
 	{
 		xp, xerr := stury.xpath_compile(`//book[price > 20]/title/text()`)
-		testing.expect_value(t, xerr.kind, stury.Xpath_Compile_Error{}.kind)
+		testing.expect_value(t, xerr.kind, query.Compile_Error_Kind.None)
 		defer stury.xpath_destroy(xp)
 
 		col: Test_Collect
@@ -114,7 +114,7 @@ xpath_eval_budget_and_oom_classification :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	xp, xerr := stury.xpath_compile(`//item/text()`)
-	testing.expect_value(t, xerr.kind, stury.Xpath_Compile_Error{}.kind)
+	testing.expect_value(t, xerr.kind, query.Compile_Error_Kind.None)
 	defer stury.xpath_destroy(xp)
 
 	// 1. Nil args to `xpath_eval_doc` return `.Bad_Option`.
@@ -134,7 +134,7 @@ xpath_eval_budget_and_oom_classification :: proc(t: ^testing.T) {
 
 	// 3. Step budget exhaustion returns `.Exceeded`, and `.Exceeded` from `xpath.eval` preserves diagnostic text.
 	xp_steps, serr := stury.xpath_compile(`//item`)
-	testing.expect_value(t, serr.kind, stury.Xpath_Compile_Error{}.kind)
+	testing.expect_value(t, serr.kind, query.Compile_Error_Kind.None)
 	defer stury.xpath_destroy(xp_steps)
 	res_steps := stury.xpath_eval(xp_steps, b.buf[:], xml.Spec.Xml, test_noop_emit, nil, {budget = {steps = 1}})
 	defer stury.query_result_destroy(&res_steps)
@@ -171,7 +171,7 @@ xpath_eval_budget_and_oom_classification :: proc(t: ^testing.T) {
 	// 5. `xpath_eval_doc` distinguishes eval-phase allocator OOM (`.No_Memory`) from budget `.Exceeded`.
 	{
 		xp_cmp, cerr := stury.xpath_compile(`concat(//item[1], '-', //item[2], '-', //item[. = //item][1])`)
-		testing.expect_value(t, cerr.kind, stury.Xpath_Compile_Error{}.kind)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer stury.xpath_destroy(xp_cmp)
 
 		doc_ok, berr := xml.build(transmute([]u8)doc_small)

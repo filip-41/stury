@@ -55,7 +55,7 @@ shared_join_cache_build :: proc(
 	load_ctx: rawptr,
 	budget := tape.Budget{},
 	allocator := context.allocator,
-) -> (cache: ^Shared_Join_Cache, end: Run_End) {
+) -> (cache: ^Shared_Join_Cache, end: query.Run_End) {
 	if prog == nil || prog.stmt == nil || load_aux == nil || len(prog.stmt.joins) == 0 {
 		return nil, .Done
 	}

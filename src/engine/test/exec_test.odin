@@ -1487,7 +1487,7 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 			testing.expect_value(t, strings.to_string(acc_c), want)
 		}
 
-		// 3c. `.Length` with `eval_each_count` + `emit_spine_length`
+		// 3c. `.Length` with `eval_each_count` + `emit_total`
 		{
 			p_full, _ := jq.compile(`[.items[].msg | splits(" +")] | length`)
 			defer jq.destroy_program(p_full)
@@ -1532,7 +1532,7 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 				eval_each         = jq_doc_eval,
 				eval_each_ctx     = &st_each,
 				eval_each_count   = count_each,
-				emit_spine_length = emit_spine_total,
+				emit_total        = emit_spine_total,
 				workers           = {init = worker_eval_init, fini = worker_eval_fini},
 				runner            = runner,
 				emit              = {fn = lines_emit, data = &lb_cnt},
@@ -2306,11 +2306,11 @@ exec_budget_nodes_enforced_on_flat_arrays :: proc(t: ^testing.T) {
 		testing.expectf(t, res.err == .Read_Error && is_ex && ex.kind == .Nodes, "%s: got err=%v read_err=%v", label, res.err, res.read_err, loc = loc)
 	}
 
-	// 1. Small flat array: `length` (`.Scan`), `.[0]` (`.Projection_Direct`), `.[]` (`.Whole`).
+	// 1. Small flat array: `length` (`.Fold`), `.[0]` (`.Projection_Direct`), `.[]` (`.Whole`).
 	{
 		r_len, d_len, l_len := run_jq_engine(t, `length`, json.Spec.Json, .Single, small, {}, {read = {budget = {nodes = 1000}}})
 		defer destroy_lines(&l_len)
-		testing.expect_value(t, d_len.kind, engine.Route_Kind.Scan)
+		testing.expect_value(t, d_len.kind, engine.Route_Kind.Fold)
 		expect_nodes_exceeded(t, r_len, "small length")
 
 		r_idx, d_idx, l_idx := run_jq_engine(t, `.[0]`, json.Spec.Json, .Single, small, {}, {read = {budget = {nodes = 1000}}})
@@ -2410,7 +2410,7 @@ exec_budget_nodes_enforced_on_flat_arrays :: proc(t: ^testing.T) {
 			eval_each         = jq_doc_eval,
 			eval_each_ctx     = &st_sle,
 			eval_each_count   = count_each,
-			emit_spine_length = emit_spine_total,
+			emit_total        = emit_spine_total,
 			workers           = {init = worker_eval_init, fini = worker_eval_fini},
 			runner            = runner,
 			read              = {budget = {nodes = 1000}},
@@ -2623,7 +2623,7 @@ exec_length_compare_and_json5_regressions :: proc(t: ^testing.T) {
 		valid_arr := transmute([]u8)strings.to_string(b)
 
 		ro := engine.Route_Options{runner = runner, input_bytes = len(valid_arr)}
-		eo := engine.Exec_Options{runner = runner, emit_spine_length = emit_total}
+		eo := engine.Exec_Options{runner = runner, emit_total = emit_total}
 		res, dec, lines := run_jq_engine(t, `.items | length`, json.Spec.Json, .Single, valid_arr, ro, eo)
 		defer destroy_lines(&lines)
 		testing.expect_value(t, dec.kind, engine.Route_Kind.Spine_Parallel)

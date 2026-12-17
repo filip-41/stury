@@ -21,18 +21,13 @@ Embed_Lang :: enum u8 {
 	Xpath,
 }
 
-Embed_Mode :: enum u8 {
-	Stream, // jq `~lang(...)` or SQL `FROM/JOIN ~lang(...)` (0..N outputs)
-	Scalar, // SQL expression `~lang(...)` (0 or 1 output)
-}
-
 Embed_Role :: enum u8 {
 	Transform, // jq `~lang(...)`
 	Table,     // SQL `FROM ~lang(...)` / `JOIN ~lang(...)`
 	Scalar,    // SQL expression `~lang(...)`
 }
 
-Embed_Error_Kind :: enum u8 {
+Compile_Error_Kind :: enum u8 {
 	None,
 	Unsupported_Lang,
 	Syntax,
@@ -41,15 +36,15 @@ Embed_Error_Kind :: enum u8 {
 	Memory,
 }
 
-Embed_Compile_Error :: struct {
-	kind:          Embed_Error_Kind,
-	offset:        int,    // byte offset inside the embedded query string
+Compile_Error :: struct {
+	kind:          Compile_Error_Kind,
+	offset:        int,    // byte offset inside the query string
 	message:       string, // owned by compile allocator when `message_owned`
 	message_owned: bool,
 	allocator:     runtime.Allocator,
 }
 
-destroy_embed_compile_error :: proc(err: ^Embed_Compile_Error) {
+destroy_compile_error :: proc(err: ^Compile_Error) {
 	if err == nil {
 		return
 	}
@@ -59,7 +54,43 @@ destroy_embed_compile_error :: proc(err: ^Embed_Compile_Error) {
 	err^ = {}
 }
 
-Embed_End :: enum u8 {
+// Clones `msg` into `allocator` to build an owned `Compile_Error`, falling back to `.Memory` on OOM.
+compile_error :: proc(kind: Compile_Error_Kind, offset: int, msg: string, allocator: runtime.Allocator) -> Compile_Error {
+	cloned, merr := strings.clone(msg, allocator)
+	if merr != nil {
+		return {kind = .Memory, offset = offset, message = "out of memory"}
+	}
+	return {kind = kind, offset = offset, message = cloned, message_owned = true, allocator = allocator}
+}
+
+// Builds a `tape.Budget` from `steps_remaining`; returns `ok = false` when a non-nil counter is already exhausted.
+embed_step_budget :: #force_inline proc "contextless" (steps_remaining: ^u64) -> (budget: tape.Budget, ok: bool) {
+	if steps_remaining != nil {
+		if steps_remaining^ == 0 {
+			return {}, false
+		}
+		budget.steps = steps_remaining^
+	}
+	return budget, true
+}
+
+// Output-capped emit wrapper shared by embedded language providers (`jq`, `jsonpath`, `xpath`, `css`).
+Embed_Emit_Limit :: struct {
+	emit:        Embed_Emit_Proc,
+	emit_data:   rawptr,
+	max_outputs: u64,
+	emitted:     u64,
+}
+
+embed_emit_limited :: proc(w: ^Embed_Emit_Limit, v: Value) -> bool {
+	if !w.emit(w.emit_data, v) {
+		return false
+	}
+	w.emitted += 1
+	return w.max_outputs == 0 || w.emitted < w.max_outputs
+}
+
+Run_End :: enum u8 {
 	Done,
 	Stopped,
 	Tainted,
@@ -79,7 +110,6 @@ Embed_Emit_Proc :: #type proc(data: rawptr, value: Value) -> bool
 
 Embed_Compile_Request :: struct {
 	src:             string,          // decoded literal query string
-	mode:            Embed_Mode,
 	registry:        ^Embed_Registry, // valid ONLY during compile(); never retained
 	embed_depth:     u8,
 	max_embed_depth: u8,              // 0 => DEFAULT_MAX_EMBED_DEPTH
@@ -111,7 +141,6 @@ Embed_Host :: struct {
 
 Embed_Run_Request :: struct {
 	handle:          rawptr,
-	provider_ctx:    rawptr,
 	h:               ^Heap,
 	input:           Value,       // borrowed input value (`.` or target column/doc)
 	vars:            []Embed_Var, // captured `$vars` and/or aux table bindings
@@ -128,19 +157,18 @@ Embed_Run_Request :: struct {
 }
 
 Embed_Provider :: struct {
-	ctx:           rawptr, // optional immutable context
-	compile:       proc(ctx: rawptr, req: Embed_Compile_Request) -> (res: Embed_Compile_Result, err: Embed_Compile_Error),
-	destroy:       proc(ctx: rawptr, handle: rawptr, allocator: runtime.Allocator),
+	compile:       proc(req: Embed_Compile_Request) -> (res: Embed_Compile_Result, err: Compile_Error),
+	destroy:       proc(handle: rawptr, allocator: runtime.Allocator),
 	// Demand composition: given what the outer query reads of each output (`out_need`),
 	// returns the composed `Plan` over the embedded query's input (and any aux sources).
-	compose_plan:  proc(ctx: rawptr, handle: rawptr, out_need: Source_Demand, aux_names: []string, alloc: runtime.Allocator) -> (plan: Plan, ok: bool),
+	compose_plan:  proc(handle: rawptr, out_need: Source_Demand, aux_names: []string, alloc: runtime.Allocator) -> (plan: Plan, ok: bool),
 	// Static root-relative access paths for `check --filter`.
-	static_paths:  proc(ctx: rawptr, handle: rawptr, alloc: runtime.Allocator) -> (paths: []Demand_Path, err: runtime.Allocator_Error),
+	static_paths:  proc(handle: rawptr, alloc: runtime.Allocator) -> (paths: []Demand_Path, err: runtime.Allocator_Error),
 	// Optional static output path prefix (e.g. `.items[]` -> `[Name("items"), All{}]`)
 	// so outer SQL `FROM ~jq(...)` / `FROM ~jsonpath(...)` can statically check columns against the schema.
-	output_prefix: proc(ctx: rawptr, handle: rawptr, alloc: runtime.Allocator) -> (steps: []tape.Step, ok: bool, err: runtime.Allocator_Error),
+	output_prefix: proc(handle: rawptr, alloc: runtime.Allocator) -> (steps: []tape.Step, ok: bool, err: runtime.Allocator_Error),
 	// Executes `handle` on `req.input`, pushing owned `Value`s to `emit`.
-	run:           proc(ctx: rawptr, req: Embed_Run_Request, emit: Embed_Emit_Proc, emit_data: rawptr) -> Embed_End,
+	run:           proc(req: Embed_Run_Request, emit: Embed_Emit_Proc, emit_data: rawptr) -> Run_End,
 }
 
 // Stack-allocated compile-time dispatch table (no global state).
@@ -251,6 +279,7 @@ effective_embed_depth :: #force_inline proc "contextless" (max_embed_depth: u8) 
 
 // Returns a single-line preview of `src` truncated to <= 60 bytes for `--explain`, allocated exact-size,
 // never splitting a multi-byte UTF-8 sequence.
+@(private)
 embed_brief :: proc(src: string, allocator: runtime.Allocator) -> (brief: string, err: runtime.Allocator_Error) {
 	MAX_BRIEF :: 60
 	buf: [MAX_BRIEF]u8
@@ -305,7 +334,7 @@ compile_embed :: proc(
 	reg: ^Embed_Registry,
 	lang: Embed_Lang,
 	req: Embed_Compile_Request,
-) -> (prog: Embed_Program, err: Embed_Compile_Error) {
+) -> (prog: Embed_Program, err: Compile_Error) {
 	cap_d := effective_embed_depth(req.max_embed_depth)
 	if req.embed_depth >= cap_d {
 		return {}, {kind = .Depth, message = "embedded query nesting limit exceeded"}
@@ -321,14 +350,14 @@ compile_embed :: proc(
 	sub_req.registry = reg
 	sub_req.embed_depth = req.embed_depth + 1
 	sub_req.max_embed_depth = cap_d
-	cres, cerr := prov.compile(prov.ctx, sub_req)
+	cres, cerr := prov.compile(sub_req)
 	if cerr.kind != .None {
 		return {}, cerr
 	}
 	brief, berr := embed_brief(req.src, req.allocator)
 	if berr != nil {
 		if prov.destroy != nil && cres.handle != nil {
-			prov.destroy(prov.ctx, cres.handle, req.allocator)
+			prov.destroy(cres.handle, req.allocator)
 		}
 		for v in cres.referenced_vars {
 			delete(v, req.allocator)
@@ -353,7 +382,7 @@ destroy_embed_program :: proc(ep: ^Embed_Program) {
 		return
 	}
 	if ep.handle != nil && ep.provider.destroy != nil {
-		ep.provider.destroy(ep.provider.ctx, ep.handle, ep.allocator)
+		ep.provider.destroy(ep.handle, ep.allocator)
 	}
 	if len(ep.src_brief) > 0 && ep.allocator.procedure != nil {
 		delete(ep.src_brief, ep.allocator)

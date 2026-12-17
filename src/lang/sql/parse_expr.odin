@@ -456,7 +456,7 @@ parse_cast_type :: proc(p: ^Parser) -> (Cast_Type, bool) {
 parse_primary :: proc(p: ^Parser) -> ^Expr {
 	tok := p.cur
 	if tok.kind == .Tilde || tok.kind == .Embed_Raw {
-		return parse_expr_embed(p, .Scalar, .Embed)
+		return parse_expr_embed(p, .Embed)
 	}
 	if tok.kind == .LParen {
 		p_advance(p)
@@ -547,7 +547,7 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 			p_advance(p) // ARRAY / EXISTS
 			p_advance(p) // '('
 			if p.cur.kind == .Tilde || p.cur.kind == .Embed_Raw {
-				em := parse_expr_embed(p, .Stream, .Array_Embed if is_arr else .Exists_Embed)
+				em := parse_expr_embed(p, .Array_Embed if is_arr else .Exists_Embed)
 				if p.err.kind != .None {
 					return nil
 				}

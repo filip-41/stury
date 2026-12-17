@@ -146,11 +146,6 @@ splice_utilities_and_run_text_commit :: proc(t: ^testing.T) {
 	testing.expect_value(t, edit.default_indent_unit({indent = 4}), "    ")
 	testing.expect_value(t, edit.default_indent_unit({tab = true}), "\t")
 
-	qbuf := make([dynamic]u8, 0, 32, alloc)
-	defer delete(qbuf)
-	testing.expect(t, edit.append_quoted_escaped(&qbuf, "a\"\\\n\t\x01\x7f", '"', escape_del = true) == nil)
-	testing.expect_value(t, string(qbuf[:]), `"a\"\\\n\t\u0001\u007f"`)
-
 	// `comment_delete_span` full-line vs inline.
 	csrc := transmute([]u8)string("  // head\nx = 1   // tail\n")
 	clo, chi := edit.comment_delete_span(csrc, 2, 9, false)

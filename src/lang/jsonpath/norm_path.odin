@@ -2,6 +2,7 @@ package jsonpath
 
 import "base:runtime"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/query"
 
 // RFC 9535 §2.7 Normalized Paths: `$['a'][0]['b']` with strict single-quote escaping.
@@ -20,7 +21,7 @@ Path_Seg :: struct {
 	index:   i64,         // `.Index` (always >= 0)
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 ensure_path_room :: #force_inline proc(b: ^strings.Builder, extra: int) -> runtime.Allocator_Error {
 	need := len(b.buf) + extra
 	if need > cap(b.buf) {
@@ -29,44 +30,42 @@ ensure_path_room :: #force_inline proc(b: ^strings.Builder, extra: int) -> runti
 	return nil
 }
 
-// Caller guarantees `idx >= 0`.
 @(private, require_results)
-append_norm_index :: #force_inline proc(b: ^strings.Builder, idx: i64) -> runtime.Allocator_Error {
-	num_buf: [24]u8 = ---
-	p := len(num_buf) - 1
-	num_buf[p] = ']'
-	u := u64(idx)
-	for {
-		p -= 1
-		num_buf[p] = u8('0' + u % 10)
-		u /= 10
-		if u == 0 {
-			break
+path_begin :: #force_inline proc(b: ^strings.Builder) -> runtime.Allocator_Error {
+	strings.builder_reset(b)
+	_, err := append(&b.buf, '$')
+	return err
+}
+
+@(private)
+name_is_plain :: #force_inline proc "contextless" (name: string) -> bool {
+	#no_bounds_check for i in 0 ..< len(name) {
+		c := name[i]
+		if c < 0x20 || c == '\'' || c == '\\' {
+			return false
 		}
 	}
-	p -= 1
-	num_buf[p] = '['
-	n := len(num_buf) - p
-	ensure_path_room(b, n) or_return
+	return true
+}
+
+// Caller guarantees `idx >= 0`. `spell.put_u64` requires >= 24 writable bytes at `dst`.
+@(private, require_results)
+append_norm_index :: #force_inline proc(b: ^strings.Builder, idx: i64) -> runtime.Allocator_Error {
+	ensure_path_room(b, 26) or_return
 	cur_len := len(b.buf)
-	non_zero_resize(&b.buf, cur_len + n)
-	#no_bounds_check for i in 0 ..< n {
-		b.buf[cur_len + i] = num_buf[p + i]
+	#no_bounds_check {
+		dst := raw_data(b.buf)[cur_len:]
+		dst[0] = '['
+		digits := spell.put_u64(dst[1:], u64(idx))
+		dst[1 + digits] = ']'
+		non_zero_resize(&b.buf, cur_len + digits + 2)
 	}
 	return nil
 }
 
 @(private, require_results)
 append_norm_name :: #force_inline proc(b: ^strings.Builder, name: string) -> runtime.Allocator_Error {
-	plain := true
-	#no_bounds_check for i in 0 ..< len(name) {
-		c := name[i]
-		if c < 0x20 || c == '\'' || c == '\\' {
-			plain = false
-			break
-		}
-	}
-	if plain {
+	if name_is_plain(name) {
 		n := len(name)
 		ensure_path_room(b, n + 4) or_return
 		cur_len := len(b.buf)
@@ -86,8 +85,7 @@ append_norm_name :: #force_inline proc(b: ^strings.Builder, name: string) -> run
 // Formats `segs` as an RFC 9535 §2.7 normalized path into `b` (clearing `b` first).
 @(private, require_results)
 format_norm_path :: proc(b: ^strings.Builder, segs: []Path_Seg) -> runtime.Allocator_Error {
-	strings.builder_reset(b)
-	append(&b.buf, '$') or_return
+	path_begin(b) or_return
 	for seg in segs {
 		switch seg.kind {
 		case .Index:
@@ -99,48 +97,11 @@ format_norm_path :: proc(b: ^strings.Builder, segs: []Path_Seg) -> runtime.Alloc
 	return nil
 }
 
-// Writes `['name']` with RFC 9535 §2.7 `normal-single-quoted` escaping:
-// `\b`, `\f`, `\n`, `\r`, `\t`, `\'`, `\\`, and `\u00xx` (lowercase hex) for other U+0000..U+001F.
-// All other characters (including `"`, `/`, U+007F, and non-ASCII UTF-8) are written verbatim.
+// Writes `['name']` with RFC 9535 §2.7 `normal-single-quoted` escaping.
 @(private = "file", cold, require_results)
 append_norm_name_escaped :: proc(b: ^strings.Builder, name: string) -> runtime.Allocator_Error {
-	@(rodata, static)
-	HEX := "0123456789abcdef"
-	append(&b.buf, "['") or_return
-	start := 0
-	for i := 0; i < len(name); i += 1 {
-		c := name[i]
-		if c >= 0x20 && c != '\'' && c != '\\' {
-			continue
-		}
-		if i > start {
-			append(&b.buf, name[start:i]) or_return
-		}
-		switch c {
-		case '\b':
-			append(&b.buf, `\b`) or_return
-		case '\f':
-			append(&b.buf, `\f`) or_return
-		case '\n':
-			append(&b.buf, `\n`) or_return
-		case '\r':
-			append(&b.buf, `\r`) or_return
-		case '\t':
-			append(&b.buf, `\t`) or_return
-		case '\'':
-			append(&b.buf, `\'`) or_return
-		case '\\':
-			append(&b.buf, `\\`) or_return
-		case:
-			// Remaining control characters U+0000..U+001F as `\u00xx` (lowercase hex).
-			esc := [6]u8{'\\', 'u', '0', '0', HEX[(c >> 4) & 0xF], HEX[c & 0xF]}
-			append(&b.buf, ..esc[:]) or_return
-		}
-		start = i + 1
-	}
-	if start < len(name) {
-		append(&b.buf, name[start:]) or_return
-	}
-	append(&b.buf, "']") or_return
+	append(&b.buf, '[') or_return
+	spell.append_quoted_escaped(&b.buf, name, '\'', escape_del = false, emit_quotes = true) or_return
+	append(&b.buf, ']') or_return
 	return nil
 }

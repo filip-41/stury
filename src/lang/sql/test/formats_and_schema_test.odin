@@ -8,11 +8,10 @@ import "stury:formats/cbor"
 import "stury:engine"
 import "stury:formats/json"
 import "stury:lib/core/tape"
-import "stury:lib/schema/ddl"
+import "stury:lib/query"
 import "stury:lib/schema/schema"
 import "stury:formats/msgpack"
 import "stury:formats/parquet"
-import "stury:lang/sql"
 import "stury:stury"
 import "stury:testkit"
 
@@ -42,7 +41,7 @@ cross_format_stury_sql_eval :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	prog, cerr := stury.sql_compile(`SELECT name, CAST(port AS INT) AS port FROM _ WHERE CAST(port AS INT) >= 8000 ORDER BY port`)
-	testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+	testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 	defer stury.sql_destroy(prog)
 
 	want := [?]string{
@@ -117,7 +116,7 @@ cross_format_stury_sql_eval :: proc(t: ^testing.T) {
 	// 5. TOML (nested table array `[[server]]` via `FROM _.server`)
 	{
 		tprog, tcerr := stury.sql_compile(`SELECT name, port FROM _.server WHERE port >= 8000 ORDER BY port`)
-		testing.expect_value(t, tcerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, tcerr.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(tprog)
 
 		src := "[[server]]\nname = \"web\"\nport = 80\n\n[[server]]\nname = \"admin\"\nport = 9000\n\n[[server]]\nname = \"api\"\nport = 8080\n"
@@ -137,7 +136,7 @@ cross_format_stury_sql_eval :: proc(t: ^testing.T) {
 	// 6. XML (nested `<config><server>...` via `FROM _.config.server`)
 	{
 		xprog, xcerr := stury.sql_compile(`SELECT name, CAST(port AS INT) AS port FROM _.config.server WHERE CAST(port AS INT) >= 8000 ORDER BY port`)
-		testing.expect_value(t, xcerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, xcerr.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(xprog)
 
 		src := `<config><server><name>web</name><port>80</port></server><server><name>admin</name><port>9000</port></server><server><name>api</name><port>8080</port></server></config>`
@@ -210,7 +209,7 @@ static_check_sql_against_json_schema_and_ddl :: proc(t: ^testing.T) {
 		defer schema.destroy(compiled)
 
 		ok_prog, ok_err := stury.sql_compile(`SELECT user.name FROM _ WHERE user.age >= 18`)
-		testing.expect_value(t, ok_err.kind, sql.Error_Kind.None)
+		testing.expect_value(t, ok_err.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(ok_prog)
 
 		r_ok, aerr := stury.check_sql_filter(ok_prog, compiled)
@@ -219,7 +218,7 @@ static_check_sql_against_json_schema_and_ddl :: proc(t: ^testing.T) {
 		testing.expect(t, r_ok.valid)
 
 		bad_prog, bad_err := stury.sql_compile(`SELECT user.nmae FROM _ WHERE user.age >= 18`)
-		testing.expect_value(t, bad_err.kind, sql.Error_Kind.None)
+		testing.expect_value(t, bad_err.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(bad_prog)
 
 		r_bad, berr := stury.check_sql_filter(bad_prog, compiled)
@@ -238,24 +237,24 @@ static_check_sql_against_json_schema_and_ddl :: proc(t: ^testing.T) {
 	// 2. SQL DDL (`CREATE TABLE`) -> static check of SQL query column names for free!
 	{
 		ddl_src := `CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, active BOOLEAN);`
-		desc, derr := ddl.compile_description(transmute([]u8)ddl_src, {})
+		ddl_sc, derr := stury.schema_compile_ddl(transmute([]u8)ddl_src)
 		testing.expect(t, derr.kind == .None)
-		defer engine.destroy_schema_description(&desc)
+		defer stury.schema_destroy(ddl_sc)
 
 		ok_prog, ok_err := stury.sql_compile(`SELECT id, email FROM users WHERE active = TRUE`, {allow_main_tables = {"users"}})
-		testing.expect_value(t, ok_err.kind, sql.Error_Kind.None)
+		testing.expect_value(t, ok_err.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(ok_prog)
 
-		r_ok, aerr := stury.check_sql_filter_description(ok_prog, &desc)
+		r_ok, aerr := stury.check_sql_filter(ok_prog, ddl_sc)
 		testing.expect(t, aerr == nil)
 		defer stury.filter_check_result_destroy(&r_ok)
 		testing.expect(t, r_ok.valid)
 
 		bad_prog, bad_err := stury.sql_compile(`SELECT emial FROM users WHERE active = TRUE`, {allow_main_tables = {"users"}})
-		testing.expect_value(t, bad_err.kind, sql.Error_Kind.None)
+		testing.expect_value(t, bad_err.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(bad_prog)
 
-		r_bad, berr := stury.check_sql_filter_description(bad_prog, &desc)
+		r_bad, berr := stury.check_sql_filter(bad_prog, ddl_sc)
 		testing.expect(t, berr == nil)
 		defer stury.filter_check_result_destroy(&r_bad)
 		testing.expect(t, !r_bad.valid)
@@ -293,7 +292,7 @@ sql_columnar_agg_ci_errors_float_exact_and_unpivot_budget :: proc(t: ^testing.T)
 		defer delete(pq)
 
 		prog, cerr := stury.sql_compile(`SELECT dept, SUM(amount) AS total FROM _ GROUP BY dept ORDER BY dept`)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(prog)
 
 		want := [?]string{
@@ -330,7 +329,7 @@ sql_columnar_agg_ci_errors_float_exact_and_unpivot_budget :: proc(t: ^testing.T)
 		defer delete(pq)
 
 		prog, cerr := stury.sql_compile(`SELECT Dept, SUM(Amount) AS total FROM _ GROUP BY Dept`)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(prog)
 
 		for item in ([2]Col_Case{{ipc, engine.spec_of_id(.Arrow)}, {pq, engine.spec_of_id(.Parquet)}}) {
@@ -358,11 +357,11 @@ sql_columnar_agg_ci_errors_float_exact_and_unpivot_budget :: proc(t: ^testing.T)
 		defer delete(pq)
 
 		prog_eq, cerr_eq := stury.sql_compile(`SELECT id FROM _ WHERE x = 9007199254740993`)
-		testing.expect_value(t, cerr_eq.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr_eq.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(prog_eq)
 
 		prog_lt, cerr_lt := stury.sql_compile(`SELECT id FROM _ WHERE x < 9007199254740993 ORDER BY id`)
-		testing.expect_value(t, cerr_lt.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr_lt.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(prog_lt)
 
 		for item in ([2]Col_Case{{ipc, engine.spec_of_id(.Arrow)}, {pq, engine.spec_of_id(.Parquet)}}) {
@@ -386,7 +385,7 @@ sql_columnar_agg_ci_errors_float_exact_and_unpivot_budget :: proc(t: ^testing.T)
 	{
 		src := `[{"a":1},{"a":2},{"a":3},{"a":4},{"a":5},{"a":6},{"a":7},{"a":8},{"a":9},{"a":10}]`
 		prog, cerr := stury.sql_compile(`UNPIVOT _ ON a, missing1, missing2, missing3`)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer stury.sql_destroy(prog)
 
 		buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
@@ -416,7 +415,7 @@ sql_columnar_agg_ci_errors_float_exact_and_unpivot_budget :: proc(t: ^testing.T)
 		}
 		for q in queries {
 			prog, cerr := stury.sql_compile(q)
-			testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+			testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 			defer stury.sql_destroy(prog)
 
 			want_buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}

@@ -52,7 +52,16 @@ explain_and_pin_decision :: proc(
 	slurp := false,
 ) -> int {
 	if !o.explain && o.plan_out == "" && o.plan_file == "" { return EXIT_OK }
-	dec := engine.decide(plan, sp, fr, {null_input = null_input, runner = runner, slurp = slurp, raw_input = o.raw_input, dups = o.dups, where_mode = needs_provenance(o)})
+	dec := engine.decide(plan, sp, fr, {
+		null_input      = null_input,
+		runner          = runner,
+		slurp           = slurp,
+		raw_input       = o.raw_input,
+		dups            = o.dups,
+		where_mode      = needs_provenance(o),
+		disable_fold    = true,
+		avail_callbacks = engine.AVAIL_EVAL_ONLY,
+	})
 	if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
 	return plan_pin_apply(pin, &dec, stderr_w, alloc)
 }
@@ -492,10 +501,7 @@ run_jq_special :: proc(
 				if serr_mode { had_bad = true; serr_had_err = true; emit_stream_err(w, rerr, disp, b, e.format, emit, &arr if collect_slurp else nil); continue }
 				if file_o.skip_bad || eff_fr == .Seq {
 					if file_o.skip_bad { had_bad = true; bad_cnt += 1 }
-					_ = out_stream_flush(osink)
-					_ = print_tape_error(stderr_w, disp, rerr, b, sp, ignoring = true)
-					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_idx, disp, rerr, rec, sp, alloc, b) }
-					if inband_stream_errors(&file_o) { _ = stream_error_write_bad(osink, rec_idx, disp, rerr, rec, sp, alloc, redact = len(file_o.redact_paths) > 0, seq = cfg.seq, place_src = b) }
+					report_stream_bad_record(&file_o, osink, qw, stderr_w, disp, rec_idx, rerr, rec, sp, alloc, ignoring = true, seq_out = cfg.seq, place_src = b, err_src = b)
 					continue
 				}
 				rec_loop_close(&it)
@@ -558,12 +564,10 @@ run_jq_special :: proc(
 		wex := cw_extra(w)
 		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = last_disp, last_disp, last_nl
 		wex.hook_ctx.doc_index, wex.hook_ctx.cur_file_index = 0, last_fidx
+		ee, _ := eval_session_value_owned(sh, w, run_arr, false, {file_path = last_disp}, emit)
 		if sh.lang == .Sql {
-			defer query.release(&w.h, run_arr)
-			ee := stury.session_eval_sql_value(w, run_arr, false, {file_path = last_disp}, emit)
 			if ee == .None && sh.sql_prog.exec_mode == .Pipeline {
-				ex := cw_extra(w)
-				_, ee = stury.session_finish_sql_pipeline(w, emit, ex.file_name if ex != nil else "")
+				_, ee = stury.session_finish_sql_pipeline(w, emit, wex.file_name)
 			}
 			if ee != .None && ee != .Stopped {
 				_ = out_stream_flush(osink)
@@ -571,8 +575,6 @@ run_jq_special :: proc(
 				return EXIT_USAGE if has_open_err else fcode
 			}
 		} else {
-			ee := stury.session_run_jq_value(w, &w.run, run_arr, {file_path = last_disp}, emit, true)
-			stury.session_merge_outcome(&sh.session, w, {}, ee, true)
 			halted = ee == .Halted
 		}
 	}

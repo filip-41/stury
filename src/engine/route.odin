@@ -20,6 +20,7 @@ Route_Kind :: enum u8 {
 	Spine_Parallel,
 	Projection_Direct,
 	Conditional_Whole,
+	Fold,
 	Files_Parallel,
 	Unsupported,
 }
@@ -44,35 +45,59 @@ Route_Why :: enum u8 {
 	Partial_Demand,
 	Projection_Direct_Hit,
 	Conditional_Whole_Hit,
+	Fold_Hit,
 	Spine_Split_Hit,
 	Records_Framing,
 	Parallel_Worker_Pool,
 	Many_Files,
 	Unknown_Spec,
+	Hint_No_Eval_Each,
+	Hint_No_Eval_Each_Count,
+	Hint_No_Emit_Total,
+	Hint_No_Spine_Collect,
+	Hint_No_Eval_Pred,
 }
 
 Route_Whys :: bit_set[Route_Why; u32]
 
+Avail_Callback :: enum u8 {
+	Specified,       // sentinel: `{}` means unspecified/assume all (keeps pure routing tests working)
+	Eval_Each,       // Exec_Options.eval_each
+	Eval_Each_Count, // Exec_Options.eval_each_count
+	Emit_Total,      // Exec_Options.emit_total
+	Spine_Collect,   // Exec_Options.spine_collect or compact collect
+	Eval_Pred,       // Exec_Options.pred_eval
+}
+
+Avail_Callbacks :: bit_set[Avail_Callback; u8]
+
+AVAIL_EVAL_ONLY :: Avail_Callbacks{.Specified}
+
+@(private = "file")
+has_cb :: #force_inline proc "contextless" (avail: Avail_Callbacks, cb: Avail_Callback) -> bool {
+	return .Specified not_in avail || cb in avail
+}
+
 Route_Options :: struct {
-	runner:            ^tape.Runner,
-	where_mode:        bool,
-	in_place:          bool,
-	edit:              bool,
-	fmt:               bool,
-	comments_out:      bool,
-	facts:             bool,
-	force_whole:       bool,
-	slurp:             bool,
-	raw_input:         bool,
-	null_input:        bool,
-	serial_eval_ctx:   bool, // true when caller passes stateful `eval_ctx` without per-worker hooks
-	dups:              tape.Duplicates,
+	runner:                    ^tape.Runner,
+	where_mode:                bool,
+	in_place:                  bool,
+	edit:                      bool,
+	fmt:                       bool,
+	comments_out:              bool,
+	facts:                     bool,
+	force_whole:               bool,
+	slurp:                     bool,
+	raw_input:                 bool,
+	null_input:                bool,
+	serial_eval_ctx:           bool, // true when caller passes stateful `eval_ctx` without per-worker hooks
+	dups:                      tape.Duplicates,
 	file_count:                int,
 	input_bytes:               int,
 	allow_rerun_whole:         bool, // opt-in caller rerun if scan taints before any emit
 	disable_projection_direct: bool,
-	disable_spine_parallel:    bool,
-	disable_conditional_whole: bool,
+	disable_fold:              bool,
+	avail_callbacks:           Avail_Callbacks,
 }
 
 Decision :: struct {
@@ -87,6 +112,7 @@ Decision :: struct {
 	demand_mode:  query.Demand_Mode,
 	parallel:     bool,
 	rerun_safe:   bool,
+	slurp:        bool,
 }
 
 // True when `dups` requires full container builds instead of partial scan / path reads.
@@ -122,6 +148,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 		keep_origins = opts.where_mode,
 		demand_mode  = main.mode,
 		rerun_safe   = opts.allow_rerun_whole,
+		slurp        = opts.slurp,
 	}
 
 	if keep_facts {
@@ -185,6 +212,9 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 
 	// 3. Whole-input ingestion modes (`-s`, `-R`, `-n`).
 	if opts.slurp {
+		if opts.file_count <= 1 && try_decide_fold(&d, plan, entry, framing, has_runner, opts, serial_blocked, dups_build, .Records) {
+			return d
+		}
 		d.kind = .Whole
 		d.demand_mode = .Whole
 		d.whys += {.Slurp_Whole}
@@ -231,11 +261,16 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 			return d
 		}
 
+		// Structural fold over framed record streams without building intermediate collections.
+		if try_decide_fold(&d, plan, entry, framing, has_runner, opts, serial_blocked, dups_build, .Records) {
+			return d
+		}
+
 		// Conditional whole: scan predicate demand first, build whole only on match.
-		if can_use_conditional_whole(plan, entry, framing, opts, serial_blocked) {
+		if can_use_conditional_whole(plan, entry, framing, opts, serial_blocked, &d.whys) {
 			d.kind = .Conditional_Whole
-			cond_par_fmt := (framing == .Lines && .Tabular_Header in entry.caps) ||
-				((framing == .Lines || framing == .Seq) && entry.id == .Json)
+			_, can_par_fr := parallel_framing_min_bytes(entry, framing)
+			cond_par_fmt := (framing == .Lines || framing == .Seq) && can_par_fr
 			d.parallel = cond_par_fmt &&
 				has_runner &&
 				!opts.serial_eval_ctx &&
@@ -294,11 +329,16 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 	}
 
 	// 7. Per-element spine split over array elements in a single JSON/CBOR document.
-	if plan != nil && !opts.force_whole && !dups_build && can_use_spine_parallel(plan, entry, has_runner, parallel_eval_blocked, opts) {
+	if plan != nil && !opts.force_whole && !dups_build && can_use_spine_parallel(plan, entry, has_runner, parallel_eval_blocked, opts, &d.whys) {
 		d.kind = .Spine_Parallel
 		d.parallel = true
 		d.whys += {.Spine_Split_Hit, .Parallel_Worker_Pool}
 		d.primary_why = .Spine_Split_Hit
+		return d
+	}
+
+	// 7b. Single-document array-prefix structural fold when spine split did not apply.
+	if try_decide_fold(&d, plan, entry, framing, has_runner, opts, serial_blocked, dups_build, .Array_Prefix) {
 		return d
 	}
 
@@ -378,10 +418,7 @@ xml_demand_has_clark :: proc "contextless" (main: query.Source_Demand) -> bool {
 }
 
 @(private = "file")
-can_use_conditional_whole :: proc "contextless" (plan: ^query.Plan, entry: Format_Entry, framing: Framing, opts: Route_Options, serial_blocked: bool) -> bool {
-	if opts.disable_conditional_whole {
-		return false
-	}
+can_use_conditional_whole :: proc "contextless" (plan: ^query.Plan, entry: Format_Entry, framing: Framing, opts: Route_Options, serial_blocked: bool, whys: ^Route_Whys) -> bool {
 	if framing != .Single && .Columnar_Buffered_Write in entry.caps {
 		return false
 	}
@@ -389,16 +426,172 @@ can_use_conditional_whole :: proc "contextless" (plan: ^query.Plan, entry: Forma
 	if !cw.active || !entry.supports_scan || serial_blocked || opts.where_mode || opts.comments_out || opts.facts {
 		return false
 	}
-	return cw.pred_demand.mode == .Partial && !(.Clark_Namespaces in entry.caps && xml_demand_has_clark(cw.pred_demand))
+	if cw.pred_demand.mode != .Partial || (.Clark_Namespaces in entry.caps && xml_demand_has_clark(cw.pred_demand)) {
+		return false
+	}
+	if !query.conditional_has_fast_pred(cw) && !has_cb(opts.avail_callbacks, .Eval_Pred) {
+		whys^ += {.Hint_No_Eval_Pred}
+		return false
+	}
+	return true
 }
 
 @(private = "file")
-can_use_spine_parallel :: proc "contextless" (plan: ^query.Plan, entry: Format_Entry, has_runner, parallel_blocked: bool, opts: Route_Options) -> bool {
-	if opts.disable_spine_parallel || opts.where_mode {
+prefix_is_static_nonneg :: proc "contextless" (prefix: []tape.Step) -> bool {
+	for s in prefix {
+		#partial switch step in s {
+		case tape.Name:
+		case tape.Index:
+			if step < 0 {
+				return false
+			}
+		case:
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+try_decide_fold :: proc "contextless" (
+	d: ^Decision,
+	plan: ^query.Plan,
+	entry: Format_Entry,
+	framing: Framing,
+	has_runner: bool,
+	opts: Route_Options,
+	serial_blocked, dups_build: bool,
+	want_source: query.Fold_Source,
+) -> bool {
+	if plan == nil || plan.hints.fold.source != want_source ||
+	   !can_use_fold(plan, entry, framing, opts, serial_blocked, dups_build, &d.whys) {
+		return false
+	}
+	d.kind = .Fold
+	d.parallel = fold_can_parallel(&plan.hints.fold, entry, framing, has_runner, opts)
+	if d.parallel {
+		d.whys += {.Parallel_Worker_Pool}
+	}
+	d.whys += {.Fold_Hit}
+	d.primary_why = .Fold_Hit
+	return true
+}
+
+@(private = "file")
+fold_can_parallel :: proc "contextless" (
+	fold: ^query.Fold_Hint,
+	entry: Format_Entry,
+	framing: Framing,
+	has_runner: bool,
+	opts: Route_Options,
+) -> bool {
+	if fold.source != .Records || (fold.kind != .Count && fold.kind != .Count_If) {
+		return false
+	}
+	_, can_par_fr := parallel_framing_min_bytes(entry, framing)
+	return (framing == .Lines || framing == .Seq) &&
+		can_par_fr &&
+		.Tabular_Header not_in entry.caps &&
+		has_runner &&
+		!opts.serial_eval_ctx &&
+		(opts.input_bytes == 0 || opts.input_bytes >= RECORDS_PARALLEL_FROM)
+}
+
+@(private = "file")
+can_use_fold :: proc "contextless" (
+	plan: ^query.Plan,
+	entry: Format_Entry,
+	framing: Framing,
+	opts: Route_Options,
+	serial_blocked, dups_build: bool,
+	whys: ^Route_Whys,
+) -> bool {
+	fold := &plan.hints.fold
+	if fold.kind == .None || opts.disable_fold || opts.where_mode || opts.facts || opts.comments_out || serial_blocked || opts.force_whole || dups_build {
+		return false
+	}
+	if opts.dups == .First && (.Tabular_Header in entry.caps || .Columnar_Buffered_Write in entry.caps) {
+		return false
+	}
+	switch fold.source {
+	case .Records:
+		if framing == .Single {
+			return false
+		}
+	case .Array_Prefix:
+		if framing != .Single || !prefix_is_static_nonneg(fold.prefix) {
+			return false
+		}
+	}
+	if fold.kind == .Count_If {
+		if !entry.supports_scan || opts.dups == .First || fold.pred == nil || fold.pred.pred_demand.mode != .Partial {
+			return false
+		}
+		if .Clark_Namespaces in entry.caps && xml_demand_has_clark(fold.pred.pred_demand) {
+			return false
+		}
+		// Preserve columnar RowGroup pruning + batch aggregation when `column_agg` applies.
+		if .Parallel_Elements in entry.caps && framing == .Elements && plan.hints.column_agg.active {
+			return false
+		}
+		if !query.conditional_has_fast_pred(fold.pred) && !has_cb(opts.avail_callbacks, .Eval_Pred) {
+			whys^ += {.Hint_No_Eval_Pred}
+			return false
+		}
+	}
+	#partial switch fold.kind {
+	case .Count, .Count_If:
+		if !has_cb(opts.avail_callbacks, .Emit_Total) {
+			whys^ += {.Hint_No_Emit_Total}
+			return false
+		}
+	case .First, .Last, .Index:
+		if opts.dups == .First && framing == .Members {
+			return false
+		}
+		if !has_cb(opts.avail_callbacks, .Eval_Each) {
+			whys^ += {.Hint_No_Eval_Each}
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+can_use_spine_parallel :: proc "contextless" (plan: ^query.Plan, entry: Format_Entry, has_runner, parallel_blocked: bool, opts: Route_Options, whys: ^Route_Whys) -> bool {
+	if opts.where_mode {
 		return false
 	}
 	sp := &plan.hints.split
 	if sp.kind != .Stream && sp.kind != .Collect && sp.kind != .Reduce && sp.kind != .Length {
+		return false
+	}
+	if .Spine_Parallel not_in entry.caps || !prefix_is_static_nonneg(sp.prefix) {
+		return false
+	}
+	missing: Route_Whys
+	#partial switch sp.kind {
+	case .Stream:
+		if !has_cb(opts.avail_callbacks, .Eval_Each) {
+			missing += {.Hint_No_Eval_Each}
+		}
+	case .Collect, .Reduce:
+		if !has_cb(opts.avail_callbacks, .Eval_Each) {
+			missing += {.Hint_No_Eval_Each}
+		}
+		if !has_cb(opts.avail_callbacks, .Spine_Collect) {
+			missing += {.Hint_No_Spine_Collect}
+		}
+	case .Length:
+		if sp.has_each && !has_cb(opts.avail_callbacks, .Eval_Each_Count) {
+			missing += {.Hint_No_Eval_Each_Count}
+		}
+		if !has_cb(opts.avail_callbacks, .Emit_Total) {
+			missing += {.Hint_No_Emit_Total}
+		}
+	}
+	if missing != {} {
+		whys^ += missing
 		return false
 	}
 	if !has_runner || parallel_blocked {
@@ -406,16 +599,6 @@ can_use_spine_parallel :: proc "contextless" (plan: ^query.Plan, entry: Format_E
 	}
 	if opts.input_bytes > 0 && opts.input_bytes < SPINE_PARALLEL_FROM {
 		return false
-	}
-	if .Spine_Parallel not_in entry.caps {
-		return false
-	}
-	for s in sp.prefix {
-		#partial switch _ in s {
-		case tape.Name, tape.Index:
-		case:
-			return false
-		}
 	}
 	return true
 }

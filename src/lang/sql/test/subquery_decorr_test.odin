@@ -18,7 +18,7 @@ eval_sql_with_tracking :: proc(
 	aux_names: []string = nil,
 	aux_jsons: []string = nil,
 	budget := tape.Budget{},
-	want_end := sql.Run_End.Done,
+	want_end := query.Run_End.Done,
 	want_err_msg := "",
 	want_saw_str_num: Maybe(bool) = nil,
 	loc := #caller_location,
@@ -34,8 +34,8 @@ eval_sql_with_tracking :: proc(
 
 	copts := sql.Compile_Options{aux_names = aux_names}
 	prog, cerr := sql.compile(query_str, copts, talloc)
-	defer sql.destroy_compile_error(&cerr)
-	testing.expect_value(t, cerr.kind, sql.Error_Kind.None, loc = loc)
+	defer query.destroy_compile_error(&cerr)
+	testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None, loc = loc)
 	if cerr.kind != .None {
 		return
 	}
@@ -501,8 +501,8 @@ sql_run_reset_groups_clears_subquery_cache :: proc(t: ^testing.T) {
 	talloc := mem.tracking_allocator(&track)
 
 	prog, cerr := sql.compile(`SELECT a.id, (SELECT COUNT(*) FROM aux x) AS tot, EXISTS (SELECT 1 FROM aux y WHERE y.id = a.id + 1) AS has_next FROM aux a ORDER BY a.id`, {aux_names = {"aux"}}, talloc)
-	testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
-	defer sql.destroy_compile_error(&cerr)
+	testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
+	defer query.destroy_compile_error(&cerr)
 	defer sql.destroy_program(prog)
 
 	h: query.Heap
@@ -514,7 +514,7 @@ sql_run_reset_groups_clears_subquery_cache :: proc(t: ^testing.T) {
 
 	aux_tables := [1]sql.Aux_Table{{name = "aux", value = query.ABSENT}}
 	run: sql.Run
-	testing.expect_value(t, sql.run_init(&run, prog, &h, aux_tables[:]), sql.Run_End.Done)
+	testing.expect_value(t, sql.run_init(&run, prog, &h, aux_tables[:]), query.Run_End.Done)
 	defer sql.run_destroy(&run)
 
 	run_once :: proc(t: ^testing.T, run: ^sql.Run, aux_slot: ^sql.Aux_Table, h: ^query.Heap, talloc: mem.Allocator, doc_str: string, want: []string) {
@@ -530,8 +530,8 @@ sql_run_reset_groups_clears_subquery_cache :: proc(t: ^testing.T) {
 
 		col := Collected{h = h, rows = make([dynamic]string, talloc), alloc = talloc}
 		defer destroy_collected(&col)
-		testing.expect_value(t, sql.run_doc(run, query.NULL, is_framed_row = false, emit = collect_cb, data = &col), sql.Run_End.Done)
-		testing.expect_value(t, sql.run_finish(run, collect_cb, &col), sql.Run_End.Done)
+		testing.expect_value(t, sql.run_doc(run, query.NULL, is_framed_row = false, emit = collect_cb, data = &col), query.Run_End.Done)
+		testing.expect_value(t, sql.run_finish(run, collect_cb, &col), query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), len(want))
 		for i in 0 ..< min(len(col.rows), len(want)) {
 			testing.expect_value(t, col.rows[i], want[i])
@@ -549,8 +549,8 @@ sql_parallel_topk_merge_large :: proc(t: ^testing.T) {
 
 	// > 64 rows per chunk to exercise heap-allocated `idxs` + `base_sort.by_with_data` in `topk_merge_into`.
 	prog, cerr := sql.compile("SELECT id, grp FROM _ ORDER BY grp, id LIMIT 100")
-	testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
-	defer sql.destroy_compile_error(&cerr)
+	testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
+	defer query.destroy_compile_error(&cerr)
 	defer sql.destroy_program(prog)
 	testing.expect(t, sql.is_parallel_topk(prog))
 
@@ -595,18 +595,18 @@ sql_parallel_topk_merge_large :: proc(t: ^testing.T) {
 	v2, _ := query.document_value(&h2, d2, true); defer query.release(&h2, v2)
 
 	r1, r2: sql.Run
-	testing.expect_value(t, sql.run_init(&r1, prog, &h1, nil), sql.Run_End.Done)
-	testing.expect_value(t, sql.run_init(&r2, prog, &h2, nil), sql.Run_End.Done)
+	testing.expect_value(t, sql.run_init(&r1, prog, &h1, nil), query.Run_End.Done)
+	testing.expect_value(t, sql.run_init(&r2, prog, &h2, nil), query.Run_End.Done)
 	defer sql.run_destroy(&r1)
 	defer sql.run_destroy(&r2)
 
-	testing.expect_value(t, sql.run_doc(&r1, v1, is_framed_row = false, emit = nil, data = nil), sql.Run_End.Done)
-	testing.expect_value(t, sql.run_doc(&r2, v2, is_framed_row = false, emit = nil, data = nil), sql.Run_End.Done)
-	testing.expect_value(t, sql.run_merge_topk(&r1, &r2), sql.Run_End.Done)
+	testing.expect_value(t, sql.run_doc(&r1, v1, is_framed_row = false, emit = nil, data = nil), query.Run_End.Done)
+	testing.expect_value(t, sql.run_doc(&r2, v2, is_framed_row = false, emit = nil, data = nil), query.Run_End.Done)
+	testing.expect_value(t, sql.run_merge_topk(&r1, &r2), query.Run_End.Done)
 
 	mcol := Collected{h = &h1, alloc = context.allocator}
 	defer destroy_collected(&mcol)
-	testing.expect_value(t, sql.run_finish(&r1, collect_cb, &mcol), sql.Run_End.Done)
+	testing.expect_value(t, sql.run_finish(&r1, collect_cb, &mcol), query.Run_End.Done)
 	testing.expect_value(t, len(mcol.rows), 100)
 	testing.expect_value(t, mcol.rows[0], `{"id":1001,"grp":0}`)
 }

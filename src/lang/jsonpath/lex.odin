@@ -30,8 +30,9 @@ is_func_name_char :: #force_inline proc "contextless" (c: u8) -> bool {
 
 @(private)
 peek_and_consume_cmp :: proc(p: ^Parser) -> (op: Compare_Op, ok: bool) {
-	s := p.src[p.i:]
+	@(rodata, static)
 	OPS := [6]struct { text: string, op: Compare_Op }{{"==", .Eq}, {"!=", .Ne}, {"<=", .Le}, {">=", .Ge}, {"<", .Lt}, {">", .Gt}}
+	s := p.src[p.i:]
 	for entry in OPS {
 		if strings.has_prefix(s, entry.text) {
 			p.i += len(entry.text)
@@ -41,11 +42,26 @@ peek_and_consume_cmp :: proc(p: ^Parser) -> (op: Compare_Op, ok: bool) {
 	return {}, false
 }
 
+@(private = "file")
+match_keyword :: proc(s: string) -> (val: query.Value, kw_len: int, ok: bool) {
+	@(rodata, static)
+	KWS := [3]struct { text: string, val: query.Value }{{"true", query.TRUE}, {"false", query.FALSE}, {"null", query.NULL}}
+	for kw in KWS {
+		if strings.has_prefix(s, kw.text) {
+			n := len(kw.text)
+			if n == len(s) || (!is_func_name_char(s[n]) && s[n] != '(') {
+				return kw.val, n, true
+			}
+			return {}, 0, false
+		}
+	}
+	return {}, 0, false
+}
+
 @(private)
 starts_bare_keyword_literal :: proc(p: ^Parser) -> bool {
-	s := p.src[p.i:]
-	kw_len := 4 if (strings.has_prefix(s, "true") || strings.has_prefix(s, "null")) else (5 if strings.has_prefix(s, "false") else 0)
-	return kw_len > 0 && (kw_len == len(s) || (!is_func_name_char(s[kw_len]) && s[kw_len] != '('))
+	_, _, ok := match_keyword(p.src[p.i:])
+	return ok
 }
 
 @(private)
@@ -67,76 +83,70 @@ parse_literal :: proc(p: ^Parser) -> (val: query.Value, ok: bool) {
 	if c == '-' || (c >= '0' && c <= '9') {
 		return parse_filter_number(p)
 	}
-	s := p.src[p.i:]
-	switch {
-	case strings.has_prefix(s, "true"):  p.i += 4; return query.TRUE, true
-	case strings.has_prefix(s, "false"): p.i += 5; return query.FALSE, true
-	case strings.has_prefix(s, "null"):  p.i += 4; return query.NULL, true
+	if kw_val, kw_len, kw_ok := match_keyword(p.src[p.i:]); kw_ok {
+		p.i += kw_len
+		return kw_val, true
 	}
-	fail(p, .Syntax, p.i, "invalid literal")
-	return {}, false
+	return {}, fail(p, .Syntax, p.i, "invalid literal")
 }
 
 @(private = "file")
 parse_filter_number :: proc(p: ^Parser) -> (val: query.Value, ok: bool) {
 	start, n := p.i, len(p.src)
+	is_int := true
 	if p.i < n && p.src[p.i] == '-' {
 		p.i += 1
 	}
-	if p.i >= n {
-		return {}, fail(p, .Syntax, start, "invalid number literal")
-	}
-	if p.src[p.i] == '0' {
+	for p.i < n && p.src[p.i] >= '0' && p.src[p.i] <= '9' {
 		p.i += 1
-		if p.i < n && p.src[p.i] >= '0' && p.src[p.i] <= '9' {
-			return {}, fail(p, .Syntax, start, "leading zeros are not allowed in number literal")
-		}
-	} else if p.src[p.i] >= '1' && p.src[p.i] <= '9' {
-		for p.i < n && p.src[p.i] >= '0' && p.src[p.i] <= '9' {
-			p.i += 1
-		}
-	} else {
-		return {}, fail(p, .Syntax, start, "expected digit in number literal")
 	}
 	if p.i < n && p.src[p.i] == '.' {
+		is_int = false
 		p.i += 1
-		fs := p.i
 		for p.i < n && p.src[p.i] >= '0' && p.src[p.i] <= '9' {
 			p.i += 1
-		}
-		if p.i == fs {
-			return {}, fail(p, .Syntax, p.i, "expected digit after decimal point in number literal")
 		}
 	}
 	if p.i < n && (p.src[p.i] == 'e' || p.src[p.i] == 'E') {
+		is_int = false
 		p.i += 1
 		if p.i < n && (p.src[p.i] == '+' || p.src[p.i] == '-') {
 			p.i += 1
 		}
-		es := p.i
 		for p.i < n && p.src[p.i] >= '0' && p.src[p.i] <= '9' {
 			p.i += 1
 		}
-		if p.i == es {
-			return {}, fail(p, .Syntax, p.i, "expected digit in number exponent")
-		}
 	}
-	if !p.prog.has_heap {
-		query.heap_init(&p.prog.const_heap, p.prog.allocator)
-		p.prog.has_heap = true
-	}
-	num, good, st := query.parse_number(&p.prog.const_heap, p.src[start:p.i], loose = false)
-	if st != .Ok {
-		return {}, fail(p, .Memory, start, "out of memory parsing number literal")
-	}
+	text := p.src[start:p.i]
+	b := transmute([]u8)text
+	sn, good := spell.number_strict(b, 0, u64(len(b)))
 	if !good {
 		return {}, fail(p, .Syntax, start, "invalid number literal")
 	}
-	frozen, fst := query.freeze(&p.prog.const_heap, num)
-	if fst != .Ok {
-		return {}, fail(p, .Memory, start, "out of memory parsing number literal")
+	if is_int {
+		if sn.kind == .Int {
+			return query.int_value(i64(sn.bits)), true
+		}
+		// Rare `> i64` / `< min(i64)` integer literal: freeze into `p.arena` so `destroy_program` frees it wholesale.
+		h: query.Heap
+		query.heap_init(&h, p.arena)
+		num, _, st := query.parse_number(&h, text, loose = false)
+		if st != .Ok {
+			return {}, fail(p, .Memory, start, "out of memory parsing number literal")
+		}
+		frozen, fst := query.freeze(&h, num)
+		if fst != .Ok {
+			return {}, fail(p, .Memory, start, "out of memory parsing number literal")
+		}
+		return frozen, true
 	}
-	return frozen, true
+	switch sn.kind {
+	case .Int:   return query.double_value(f64(i64(sn.bits))), true
+	case .Uint:  return query.double_value(f64(sn.bits)), true
+	case .Float: return query.double_value(transmute(f64)sn.bits), true
+	case .Wide:  return query.double_value(spell.wide_double(b)), true
+	}
+	return {}, fail(p, .Syntax, start, "invalid number literal")
 }
 
 @(private)
@@ -154,8 +164,8 @@ parse_member_shorthand :: proc(p: ^Parser) -> (name: string, ok: bool) {
 			}
 			break
 		}
-		r, w := decode_strict_utf8(p.src[p.i:])
-		if w == 0 || !is_scalar_value(r) {
+		w := decode_strict_utf8(p.src[p.i:])
+		if w == 0 {
 			return "", fail(p, .Syntax, p.i, "invalid UTF-8 in member name shorthand")
 		}
 		p.i += w
@@ -174,54 +184,28 @@ parse_member_shorthand :: proc(p: ^Parser) -> (name: string, ok: bool) {
 parse_string_literal :: proc(p: ^Parser) -> (out: string, ok: bool) {
 	start, quote, n := p.i, p.src[p.i], len(p.src)
 	p.i += 1
-	// Fast path for unescaped string literals (avoids scratch buffer allocation).
-	body_start := p.i
+	run := p.i
+	buf: [dynamic]u8
 	has_escape := false
+	defer if has_escape {
+		delete(buf)
+	}
 	for p.i < n {
 		c := p.src[p.i]
 		if c == quote {
-			body := p.src[body_start:p.i]
-			p.i += 1
-			cloned, cerr := strings.clone(body, p.arena)
-			if cerr != nil {
-				return "", fail(p, .Memory, start, "out of memory cloning string literal")
+			raw: string
+			if has_escape {
+				if p.i > run {
+					if _, aerr := append(&buf, p.src[run:p.i]); aerr != nil {
+						return "", fail(p, .Memory, start, "out of memory growing string literal")
+					}
+				}
+				raw = string(buf[:])
+			} else {
+				raw = p.src[run:p.i]
 			}
-			return cloned, true
-		}
-		if c < 0x20 {
-			return "", fail(p, .Syntax, p.i, "unescaped control character in string literal")
-		}
-		if c == '\\' {
-			has_escape = true
-			break
-		}
-		if c < 0x80 {
 			p.i += 1
-		} else {
-			r, w := decode_strict_utf8(p.src[p.i:])
-			if w == 0 || !is_scalar_value(r) {
-				return "", fail(p, .Syntax, p.i, "invalid UTF-8 in string literal")
-			}
-			p.i += w
-		}
-	}
-	if !has_escape {
-		return "", fail(p, .Syntax, start, "unterminated string literal")
-	}
-
-	prefix := p.src[body_start:p.i]
-	buf, berr := make([dynamic]u8, len(prefix), max(len(prefix) + 32, 32), p.scratch)
-	if berr != nil {
-		return "", fail(p, .Memory, start, "out of memory allocating string literal buffer")
-	}
-	defer delete(buf)
-	copy(buf[:], prefix)
-
-	for p.i < n {
-		c := p.src[p.i]
-		if c == quote {
-			p.i += 1
-			cloned, cerr := strings.clone(string(buf[:]), p.arena)
+			cloned, cerr := strings.clone(raw, p.arena)
 			if cerr != nil {
 				return "", fail(p, .Memory, start, "out of memory cloning string literal")
 			}
@@ -232,71 +216,53 @@ parse_string_literal :: proc(p: ^Parser) -> (out: string, ok: bool) {
 		}
 		if c == '\\' {
 			esc_off := p.i
-			p.i += 1
-			if p.i >= n {
+			if !has_escape {
+				b, berr := make([dynamic]u8, 0, max(p.i - run + 32, 32), p.scratch)
+				if berr != nil {
+					return "", fail(p, .Memory, start, "out of memory allocating string literal buffer")
+				}
+				buf = b
+				has_escape = true
+			}
+			if p.i > run {
+				if _, aerr := append(&buf, p.src[run:p.i]); aerr != nil {
+					return "", fail(p, .Memory, esc_off, "out of memory growing string literal")
+				}
+			}
+			if p.i + 1 >= n {
 				return "", fail(p, .Syntax, esc_off, "unterminated escape sequence in string literal")
 			}
-			ec := p.src[p.i]
-			p.i += 1
+			ec := p.src[p.i + 1]
 			aerr: runtime.Allocator_Error
-			switch ec {
-			case 'b':  _, aerr = append(&buf, '\b')
-			case 'f':  _, aerr = append(&buf, '\f')
-			case 'n':  _, aerr = append(&buf, '\n')
-			case 'r':  _, aerr = append(&buf, '\r')
-			case 't':  _, aerr = append(&buf, '\t')
-			case '/', '\\': _, aerr = append(&buf, ec)
-			case '"', '\'':
-				if ec != quote {
-					return "", fail(p, .Syntax, esc_off, "'\\\"' escape is not allowed in single-quoted string" if ec == '"' else "'\\'' escape is not allowed in double-quoted string")
+			if ec == '\'' {
+				if quote != '\'' {
+					return "", fail(p, .Syntax, esc_off, "'\\'' escape is not allowed in double-quoted string")
 				}
-				_, aerr = append(&buf, ec)
-			case 'u':
-				if p.i + 4 > n {
-					return "", fail(p, .Syntax, esc_off, "invalid \\uXXXX escape sequence")
+				_, aerr = append(&buf, '\'')
+				p.i += 2
+			} else if ec == '"' && quote != '"' {
+				return "", fail(p, .Syntax, esc_off, "'\\\"' escape is not allowed in single-quoted string")
+			} else {
+				r, ew := spell.string_escape(raw_data(p.src[p.i:]), n - p.i)
+				if ew == 0 {
+					return "", fail(p, .Syntax, esc_off, "invalid escape sequence in string literal")
 				}
-				u1, uok := spell.hex4(raw_data(p.src[p.i:]))
-				if !uok {
-					return "", fail(p, .Syntax, esc_off, "invalid \\uXXXX escape sequence")
-				}
-				p.i += 4
-				if spell.low_surrogate(u1) {
-					return "", fail(p, .Syntax, esc_off, "unexpected lone low surrogate in string literal")
-				}
-				cp := rune(u1)
-				if spell.high_surrogate(u1) {
-					if p.i + 6 > n || p.src[p.i] != '\\' || p.src[p.i + 1] != 'u' {
-						return "", fail(p, .Syntax, esc_off, "lone high surrogate without matching low surrogate")
-					}
-					u2, u2ok := spell.hex4(raw_data(p.src[p.i + 2:]))
-					if !u2ok || !spell.low_surrogate(u2) {
-						return "", fail(p, .Syntax, esc_off, "invalid low surrogate after high surrogate")
-					}
-					p.i += 6
-					cp = spell.surrogate_pair(u1, u2)
-				}
-				bytes, w := utf8.encode_rune(cp)
-				_, aerr = append(&buf, ..bytes[:w])
-			case:
-				return "", fail(p, .Syntax, esc_off, "invalid escape sequence in string literal")
+				bytes, rw := utf8.encode_rune(r)
+				_, aerr = append(&buf, ..bytes[:rw])
+				p.i += ew
 			}
 			if aerr != nil {
 				return "", fail(p, .Memory, esc_off, "out of memory growing string literal")
 			}
+			run = p.i
 			continue
 		}
 		if c < 0x80 {
-			if _, aerr := append(&buf, c); aerr != nil {
-				return "", fail(p, .Memory, p.i, "out of memory growing string literal")
-			}
 			p.i += 1
 		} else {
-			r, w := decode_strict_utf8(p.src[p.i:])
-			if w == 0 || !is_scalar_value(r) {
+			w := decode_strict_utf8(p.src[p.i:])
+			if w == 0 {
 				return "", fail(p, .Syntax, p.i, "invalid UTF-8 in string literal")
-			}
-			if _, aerr := append(&buf, p.src[p.i:p.i + w]); aerr != nil {
-				return "", fail(p, .Memory, p.i, "out of memory growing string literal")
 			}
 			p.i += w
 		}
@@ -367,28 +333,14 @@ parse_index_or_slice :: proc(p: ^Parser) -> (sel: Selector, ok: bool) {
 		skip_s(p)
 		if has_int(p) {
 			sel.step = parse_safe_int(p) or_return
-			sel.has_step = true
 		}
 	}
 	return sel, true
 }
 
+// Decodes one non-ASCII UTF-8 scalar value at `s` (caller ensures `len(s) > 0 && s[0] >= 0x80`); returns width or 0.
 @(private = "file")
-decode_strict_utf8 :: proc "contextless" (s: string) -> (r: rune, w: int) {
-	if len(s) == 0 {
-		return 0, 0
-	}
-	if s[0] < 0x80 {
-		return rune(s[0]), 1
-	}
-	r, w = utf8.decode_rune_in_string(s)
-	if (r == utf8.RUNE_ERROR && w == 1) || !is_scalar_value(r) {
-		return 0, 0
-	}
-	return r, w
-}
-
-@(private = "file")
-is_scalar_value :: #force_inline proc "contextless" (r: rune) -> bool {
-	return r >= 0 && r <= 0x10FFFF && !(r >= 0xD800 && r <= 0xDFFF)
+decode_strict_utf8 :: proc "contextless" (s: string) -> int {
+	r, w := utf8.decode_rune_in_string(s)
+	return 0 if (r == utf8.RUNE_ERROR && w == 1) else w
 }

@@ -11,17 +11,8 @@ import "stury:formats/parquet"
 import "stury:formats/sheet"
 
 // Metadata inspection dispatch (`inspect_to_json`) for Apache Parquet, Apache Arrow IPC,
-// Excel (XLSX), OpenDocument Spreadsheet (ODS), and delimited (CSV / TSV / DSV) inputs.
+// Excel (XLSX), OpenDocument Spreadsheet (ODS), delimited (CSV / TSV / DSV), and all other supported formats.
 // Zero `core:os`, zero `context.temp_allocator`, zero mutable globals.
-
-Inspect_Unsupported :: struct {
-	format_name: string,
-}
-
-Inspect_Error :: union {
-	tape.Error,
-	Inspect_Unsupported,
-}
 
 // Compact JSON serialization helpers (zero `context.temp_allocator`), shared with `capi`.
 @(optimization_mode = "favor_size")
@@ -56,16 +47,6 @@ jb_bool :: proc(b: ^[dynamic]u8, v: bool) -> runtime.Allocator_Error {
 	return jb_str(b, "true" if v else "false")
 }
 
-@(private = "file", optimization_mode = "favor_size")
-jb_json_string_inner :: proc(b: ^[dynamic]u8, seg: string) -> runtime.Allocator_Error {
-	if len(seg) == 0 { return nil }
-	base := len(b^)
-	append_json_string(b, seg) or_return
-	copy(b[base:], b[base + 1 : len(b^) - 1])
-	resize(b, len(b^) - 2)
-	return nil
-}
-
 @(optimization_mode = "favor_size")
 jb_json_string :: proc(b: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
 	if utf8.valid_string(s) {
@@ -76,7 +57,7 @@ jb_json_string :: proc(b: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
 	for i := 0; i < len(s); {
 		r, w := utf8.decode_rune_in_string(s[i:])
 		if r == utf8.RUNE_ERROR && w == 1 {
-			jb_json_string_inner(b, s[start:i]) or_return
+			spell.append_quoted_escaped(b, s[start:i], '"', escape_del = true, emit_quotes = false) or_return
 			jb_str(b, `\uFFFD`) or_return
 			i += 1
 			start = i
@@ -84,7 +65,7 @@ jb_json_string :: proc(b: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
 			i += w
 		}
 	}
-	jb_json_string_inner(b, s[start:]) or_return
+	spell.append_quoted_escaped(b, s[start:], '"', escape_del = true, emit_quotes = false) or_return
 	return jb_byte(b, '"')
 }
 
@@ -799,8 +780,8 @@ inspect_generic_json :: proc(
 }
 
 // Inspects `src` (in format `spec`) and emits a compact JSON metadata summary owned by `allocator`.
-// Supports Apache Parquet, Apache Arrow IPC File/Stream, Excel (XLSX), OpenDocument (ODS), and CSV/TSV/DSV natively;
-// when `allow_generic` is true, inspects all other supported formats (JSON, YAML, TOML, XML, HTML, CBOR, MessagePack, dotenv, INI, HCL, etc.).
+// Supports Apache Parquet, Apache Arrow IPC File/Stream, Excel (XLSX), OpenDocument (ODS), CSV/TSV/DSV natively,
+// and all other supported formats (JSON, YAML, TOML, XML, HTML, CBOR, MessagePack, dotenv, INI, HCL, etc.) generically.
 @(require_results, optimization_mode = "favor_size")
 inspect_to_json :: proc(
 	src: []u8,
@@ -808,19 +789,11 @@ inspect_to_json :: proc(
 	opts := tape.Options{},
 	file_label := "",
 	allocator := context.allocator,
-	allow_generic := false,
 	framing := Framing.Single,
-) -> (json_bytes: []u8, err: Inspect_Error) {
+) -> (json_bytes: []u8, err: tape.Error) {
 	entry, ok := entry_of_spec(spec)
 	if !ok {
-		return nil, tape.Error(tape.Bad_Option{"spec"})
-	}
-	if !allow_generic {
-		#partial switch _ in spec {
-		case parquet.Spec, arrow.Spec, sheet.Spec, dsv.Spec:
-		case:
-			return nil, Inspect_Unsupported{format_name = entry.name}
-		}
+		return nil, tape.Bad_Option{"spec"}
 	}
 	buf := make([dynamic]u8, 0, 512, allocator)
 	defer if err != nil {

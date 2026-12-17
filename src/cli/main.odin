@@ -417,7 +417,7 @@ run_with_options :: proc(
 			pool_ready = host.pool_init(&pool, auto_pool_workers(eff.threads, size_hint)) == nil
 		}
 	}
-	defer if pool_ready && !fast_exit {
+	defer if pool_ready {
 		host.pool_destroy(&pool)
 	}
 	runner := &pool.runner if pool_ready else nil

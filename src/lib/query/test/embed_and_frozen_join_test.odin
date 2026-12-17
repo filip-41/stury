@@ -47,19 +47,24 @@ embed_registry_tags_brief_and_depth_cap :: proc(t: ^testing.T) {
 		testing.expect(t, !ok && !is_fmt)
 	}
 
-	// Brief truncation collapses whitespace and caps at <= 60 bytes.
+	// Brief truncation collapses whitespace and caps at <= 60 bytes via `compile_embed`.
 	{
-		b1, e1 := query.embed_brief("  SELECT\n\ta, b\nFROM _  ", context.allocator)
-		testing.expect(t, e1 == nil)
-		defer delete(b1)
-		testing.expect_value(t, b1, "SELECT a, b FROM _")
+		stub_reg: query.Embed_Registry
+		stub_reg.providers[.Sql] = {
+			compile = proc(_: query.Embed_Compile_Request) -> (query.Embed_Compile_Result, query.Compile_Error) { return {}, {} },
+			run     = proc(_: query.Embed_Run_Request, _: query.Embed_Emit_Proc, _: rawptr) -> query.Run_End { return .Done },
+		}
+		ep1, e1 := query.compile_embed(&stub_reg, .Sql, {src = "  SELECT\n\ta, b\nFROM _  ", allocator = context.allocator})
+		testing.expect_value(t, e1.kind, query.Compile_Error_Kind.None)
+		defer query.destroy_embed_program(&ep1)
+		testing.expect_value(t, ep1.src_brief, "SELECT a, b FROM _")
 
 		long_q := "SELECT a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r FROM very_long_table_name WHERE x > 10"
-		b2, e2 := query.embed_brief(long_q, context.allocator)
-		testing.expect(t, e2 == nil)
-		defer delete(b2)
-		testing.expect(t, len(b2) <= 60)
-		testing.expect(t, b2[len(b2) - 3:] == "...")
+		ep2, e2 := query.compile_embed(&stub_reg, .Sql, {src = long_q, allocator = context.allocator})
+		testing.expect_value(t, e2.kind, query.Compile_Error_Kind.None)
+		defer query.destroy_embed_program(&ep2)
+		testing.expect(t, len(ep2.src_brief) <= 60)
+		testing.expect(t, ep2.src_brief[len(ep2.src_brief) - 3:] == "...")
 	}
 
 	// Depth cap refuses embed_depth >= max_embed_depth cleanly.
@@ -71,7 +76,7 @@ embed_registry_tags_brief_and_depth_cap :: proc(t: ^testing.T) {
 			max_embed_depth = 8,
 			allocator       = context.allocator,
 		})
-		testing.expect_value(t, cerr.kind, query.Embed_Error_Kind.Depth)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.Depth)
 	}
 
 	// `is_null_or_absent` detects both inline `NULL`/`ABSENT` and tape-backed `.Node` null.
@@ -412,10 +417,16 @@ embed_brief_preserves_valid_utf8_at_truncation_boundary :: proc(t: ^testing.T) {
 		// 4-byte UTF-8 ('😀' = F0 9F 98 80) straddling byte 57.
 		strings.concatenate({strings.repeat("a", 54, context.temp_allocator), "😀😀😀"}, context.temp_allocator),
 	}
+	stub_reg: query.Embed_Registry
+	stub_reg.providers[.Sql] = {
+		compile = proc(_: query.Embed_Compile_Request) -> (query.Embed_Compile_Result, query.Compile_Error) { return {}, {} },
+		run     = proc(_: query.Embed_Run_Request, _: query.Embed_Emit_Proc, _: rawptr) -> query.Run_End { return .Done },
+	}
 	for s in cases {
-		brief, err := query.embed_brief(s, context.allocator)
-		testing.expect(t, err == nil)
-		defer delete(brief)
+		ep, err := query.compile_embed(&stub_reg, .Sql, {src = s, allocator = context.allocator})
+		testing.expect_value(t, err.kind, query.Compile_Error_Kind.None)
+		defer query.destroy_embed_program(&ep)
+		brief := ep.src_brief
 		testing.expectf(t, len(brief) <= 60, "brief too long: %d", len(brief))
 		testing.expectf(t, strings.has_suffix(brief, "..."), "expected ellipsis: %q", brief)
 		testing.expectf(t, kernel.utf8_valid(transmute([]u8)brief), "invalid UTF-8 in brief: %x", transmute([]u8)brief)

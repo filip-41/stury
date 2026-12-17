@@ -1144,3 +1144,74 @@ cli_check_and_fmt_piped_stdin_streaming :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(rc_mem.stderr, "memory limit"), rc_mem.stderr)
 	}
 }
+
+@(test)
+cli_perf_parallel_fold_and_jsonpath_spine :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Parallel Fold (`Count` / `Count_If`) on >320 KiB NDJSON (`jq -s` and `--sql`) with `--explain`.
+	{
+		min_nd := max(int(engine.RECORDS_PARALLEL_FROM) + 64 * 1024, 320 * 1024)
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		for i := 0; strings.builder_len(sb) < min_nd; i += 1 {
+			fmt.sbprintf(&sb, "{{\"id\":%d,\"price\":%d,\"name\":\"item_%d\",\"pad\":\"0123456789abcdef0123456789\"}}\n", i, (i * 7) % 30, i % 5)
+		}
+		nd_str := strings.to_string(sb)
+		nd := transmute([]u8)nd_str
+
+		for args in ([?][]string{
+			{"--from", "ndjson", "-s", "-c", `length`},
+			{"--from", "ndjson", "-s", "-c", `map(select(.price > 10)) | length`},
+			{"--from", "ndjson", "-c", "--sql", `SELECT COUNT(*) AS n FROM _`},
+			{"--from", "ndjson", "-c", "--sql", `SELECT COUNT(*) AS n FROM _ WHERE price > 10`},
+		}) {
+			r := expect_parallel_parity(t, args, stdin_bytes = nd, want_code = 0)
+			run_out_destroy(&r)
+		}
+
+		re := invoke_str({"--threads", "4", "--from", "ndjson", "-s", "-c", "--explain", `map(select(.price > 10)) | length`}, nd_str)
+		defer run_out_destroy(&re)
+		testing.expect_value(t, re.code, 0)
+		testing.expect(t, strings.contains(re.stderr, "route: fold (hint=fold, parallel=yes"), re.stderr)
+	}
+
+	// 2. JSONPath `Spine_Parallel` end-to-end parity (`--threads 1` vs `--threads 4`) + `--explain`.
+	{
+		min_sp := max(int(engine.SPINE_PARALLEL_FROM) + 16 * 1024, 96 * 1024)
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, `{"items":[`)
+		names := [?]string{"alpha", "apricot", "berry", "avocado"}
+		for i := 0; strings.builder_len(sb) < min_sp || i < 400; i += 1 {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			fmt.sbprintf(&sb, "{{\"id\":%d,\"name\":\"%s\",\"price\":%d,\"tags\":[{{\"id\":%d}}]}}", i, names[i % len(names)], (i * 7) % 30, i * 10)
+		}
+		strings.write_string(&sb, `]}`)
+		obj_str := strings.to_string(sb)
+		obj := transmute([]u8)obj_str
+
+		for q in ([?]string{
+			`$.items[*]`,
+			`$.items[*].name`,
+			`$.items[?@.price > 10]`,
+			`$.items[?@.price > 10].name`,
+			`$.items[?match(@.name, "^a")].id`,
+			`$.items[*].tags[*].id`,
+		}) {
+			r := expect_parallel_parity(t, {"--jsonpath", "-c", q}, stdin_bytes = obj, want_code = 0)
+			run_out_destroy(&r)
+		}
+
+		re := invoke_str({"--threads", "4", "--jsonpath", "-c", "--explain", `$.items[?@.price > 10].name`}, obj_str)
+		defer run_out_destroy(&re)
+		testing.expect_value(t, re.code, 0)
+		testing.expect(t, strings.contains(re.stderr, "route: spine_parallel"), re.stderr)
+
+		// `--where` stays non-spine.
+		rw := invoke_str({"--threads", "4", "--jsonpath", "--where", "-c", "--explain", `$.items[?@.price > 10].name`}, obj_str)
+		defer run_out_destroy(&rw)
+		testing.expect_value(t, rw.code, 0)
+		testing.expect(t, !strings.contains(rw.stderr, "route: spine_parallel"), rw.stderr)
+	}
+}

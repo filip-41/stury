@@ -30,10 +30,10 @@ analyze_with_vars_prunes_per_source_demand :: proc(t: ^testing.T) {
 		testing.expect_value(t, main.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(main, {tape.Name("user_id")}))
 
-		ud, uok := query.aux_demand_for(&plan, "users")
-		testing.expect(t, uok && ud != nil)
-		testing.expect_value(t, ud.mode, query.Demand_Mode.Partial)
-		testing.expect(t, has_path(ud, {tape.All{}, tape.Name("name")}))
+		un, uok := query.aux_named_for(&plan, "users")
+		testing.expect(t, uok && un != nil)
+		testing.expect_value(t, un.demand.mode, query.Demand_Mode.Partial)
+		testing.expect(t, has_path(&un.demand, {tape.All{}, tape.Name("name")}))
 	}
 
 	// 2. Binding `$row` before lookup: `$users[$row.uid].name` + `[].email` from array iteration.
@@ -49,16 +49,16 @@ analyze_with_vars_prunes_per_source_demand :: proc(t: ^testing.T) {
 		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(&plan.main, {tape.Name("uid")}))
 
-		ud, uok := query.aux_demand_for(&plan, "users")
+		un, uok := query.aux_named_for(&plan, "users")
 		testing.expect(t, uok)
-		testing.expect_value(t, ud.mode, query.Demand_Mode.Partial)
-		testing.expect(t, has_path(ud, {tape.All{}, tape.Name("name")}))
-		testing.expect(t, has_path(ud, {tape.All{}, tape.Name("active")}, .Exists))
-		testing.expect(t, has_path(ud, {tape.All{}, tape.Name("email")}))
+		testing.expect_value(t, un.demand.mode, query.Demand_Mode.Partial)
+		testing.expect(t, has_path(&un.demand, {tape.All{}, tape.Name("name")}))
+		testing.expect(t, has_path(&un.demand, {tape.All{}, tape.Name("active")}, .Exists))
+		testing.expect(t, has_path(&un.demand, {tape.All{}, tape.Name("email")}))
 
-		un_d, un_ok := query.aux_demand_for(&plan, "unused")
+		un_d, un_ok := query.aux_named_for(&plan, "unused")
 		testing.expect(t, un_ok)
-		testing.expect_value(t, un_d.mode, query.Demand_Mode.None)
+		testing.expect_value(t, un_d.demand.mode, query.Demand_Mode.None)
 	}
 
 	// 3. Nested object lookup `$users.by_id[.id]`: keeps `.by_id` subtree only, pruning sibling root keys!
@@ -72,10 +72,10 @@ analyze_with_vars_prunes_per_source_demand :: proc(t: ^testing.T) {
 		defer query.destroy_plan(&plan)
 
 		testing.expect(t, has_path(&plan.main, {tape.Name("id")}))
-		ud, uok := query.aux_demand_for(&plan, "users")
+		un, uok := query.aux_named_for(&plan, "users")
 		testing.expect(t, uok)
-		testing.expect_value(t, ud.mode, query.Demand_Mode.Partial)
-		testing.expect(t, has_path(ud, {tape.Name("by_id")}))
+		testing.expect_value(t, un.demand.mode, query.Demand_Mode.Partial)
+		testing.expect(t, has_path(&un.demand, {tape.Name("by_id")}))
 	}
 
 	// 4. Whole/dynamic usage of `$users` does NOT degrade `.Main`!
@@ -91,9 +91,9 @@ analyze_with_vars_prunes_per_source_demand :: proc(t: ^testing.T) {
 		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(&plan.main, {tape.Name("id")}))
 
-		ud, uok := query.aux_demand_for(&plan, "users")
+		un, uok := query.aux_named_for(&plan, "users")
 		testing.expect(t, uok)
-		testing.expect_value(t, ud.mode, query.Demand_Mode.Whole)
+		testing.expect_value(t, un.demand.mode, query.Demand_Mode.Whole)
 		testing.expect_value(t, len(plan.contract.aux), 1)
 		testing.expect_value(t, plan.contract.aux[0].name, "users")
 	}
@@ -109,10 +109,10 @@ analyze_with_vars_prunes_per_source_demand :: proc(t: ^testing.T) {
 		defer query.destroy_plan(&plan)
 
 		testing.expect_value(t, plan.main.mode, query.Demand_Mode.None)
-		ud, uok := query.aux_demand_for(&plan, "users")
+		un, uok := query.aux_named_for(&plan, "users")
 		testing.expect(t, uok)
-		testing.expect_value(t, ud.mode, query.Demand_Mode.Partial)
-		testing.expect(t, has_path(ud, nil, .Keys))
+		testing.expect_value(t, un.demand.mode, query.Demand_Mode.Partial)
+		testing.expect(t, has_path(&un.demand, nil, .Keys))
 	}
 
 	// 6. Zero-arg function called from multiple callsites collects ALL aux demands.
@@ -125,10 +125,10 @@ analyze_with_vars_prunes_per_source_demand :: proc(t: ^testing.T) {
 		testing.expect(t, ok)
 		defer query.destroy_plan(&plan)
 
-		ud, _ := query.aux_demand_for(&plan, "users")
-		testing.expect_value(t, ud.mode, query.Demand_Mode.Partial)
-		testing.expect(t, has_path(ud, {tape.All{}, tape.Name("a")}))
-		testing.expect(t, has_path(ud, {tape.All{}, tape.Name("b")}))
+		un, _ := query.aux_named_for(&plan, "users")
+		testing.expect_value(t, un.demand.mode, query.Demand_Mode.Partial)
+		testing.expect(t, has_path(&un.demand, {tape.All{}, tape.Name("a")}))
+		testing.expect(t, has_path(&un.demand, {tape.All{}, tape.Name("b")}))
 	}
 
 	// 7. Nil program safely returns `false`.
@@ -395,10 +395,10 @@ jq_join_nan_empty_inf_compound_and_preamble_edges :: proc(t: ^testing.T) {
 		testing.expect(t, ok)
 		defer query.destroy_plan(&plan)
 		testing.expect(t, plan.main.facts)
-		ud, uok := query.aux_demand_for(&plan, "users")
-		testing.expect(t, uok && ud.mode == .Whole && ud.facts)
-		un, unok := query.aux_demand_for(&plan, "unused")
-		testing.expect(t, unok && un.mode == .None && !un.facts)
+		ud, uok := query.aux_named_for(&plan, "users")
+		testing.expect(t, uok && ud.demand.mode == .Whole && ud.demand.facts)
+		un, unok := query.aux_named_for(&plan, "unused")
+		testing.expect(t, unok && un.demand.mode == .None && !un.demand.facts)
 	}
 }
 

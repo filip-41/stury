@@ -3,6 +3,17 @@ package host
 
 import "core:io"
 import "core:os"
+import "core:strconv"
+import "core:strings"
+
+@(private = "file")
+parse_positive_u64 :: proc(s: string) -> (u64, bool) {
+	if len(s) == 0 || s[0] < '0' || s[0] > '9' || strings.index_byte(s, '_') >= 0 {
+		return 0, false
+	}
+	v, ok := strconv.parse_u64_of_base(s, 10)
+	return v, ok && v > 0
+}
 
 @(private = "file")
 read_small_file :: proc(path: string, buf: []u8) -> (string, bool) {
@@ -14,93 +25,77 @@ read_small_file :: proc(path: string, buf: []u8) -> (string, bool) {
 	total := 0
 	for total < len(buf) {
 		n, rerr := os.read(f, buf[total:])
-		if n > 0 {
-			total += n
+		total += max(n, 0)
+		if rerr == io.Error.EOF || (rerr == nil && n == 0) {
+			return string(buf[:total]), true
 		}
 		if rerr != nil {
-			if rerr == io.Error.EOF {
-				break
+			return "", false
+		}
+	}
+	return string(buf[:total]), true
+}
+
+@(private = "file")
+read_cpu_max_cores :: proc(path: string, host_cores: int) -> (int, bool) {
+	buf: [128]u8
+	text, ok := read_small_file(path, buf[:])
+	if !ok {
+		return 0, false
+	}
+	s := strings.trim_space(text)
+	sep := strings.index_any(s, " \t\n\r\v\f")
+	if sep < 0 {
+		return 0, false
+	}
+	quota, qok := parse_positive_u64(s[:sep])
+	period, pok := parse_positive_u64(strings.trim_left_space(s[sep:]))
+	if !qok || !pok {
+		return 0, false
+	}
+	// Ceiling division `(quota + period - 1) / period` without overflow for positive `quota`, `period`.
+	cores := (quota - 1) / period + 1
+	return int(min(cores, u64(host_cores))), true
+}
+
+@(private = "file")
+cgroup_v2_path :: proc(buf: []u8) -> (string, bool) {
+	text, ok := read_small_file("/proc/self/cgroup", buf)
+	if !ok {
+		return "", false
+	}
+	for line in strings.split_lines_iterator(&text) {
+		if strings.has_prefix(line, "0::") {
+			p := strings.trim_right(strings.trim_space(line[3:]), "/")
+			if len(p) > 0 && p[0] == '/' {
+				return p, true
 			}
 			return "", false
 		}
-		if n == 0 {
-			break
-		}
 	}
-	return string(buf[:total]), total > 0
+	return "", false
 }
 
-@(private = "file")
-cgroup_v2_cores :: proc(v2_path: string) -> (cores: int, ok: bool) {
-	best := 0
-	found := false
-	sub := v2_path if is_safe_cgroup_subpath(v2_path) else ""
-	for {
-		path_buf: [512]u8
-		if path, pok := join_cgroup_path(path_buf[:], "/sys/fs/cgroup", sub, "/cpu.max"); pok {
-			data_buf: [128]u8
-			if raw, rok := read_small_file(path, data_buf[:]); rok {
-				if c, cok := parse_cgroup_v2_cpu_max(raw); cok {
-					best = c if !found else min(best, c)
-					found = true
-				}
-			}
-		}
-		next_sub, has_parent := parent_subpath(sub)
-		if !has_parent {
-			break
-		}
-		sub = next_sub
-	}
-	return best, found
-}
-
-@(private = "file")
-cgroup_v1_cores_at :: proc(root, v1_path: string) -> (cores: int, ok: bool) {
-	best := 0
-	found := false
-	sub := v1_path if is_safe_cgroup_subpath(v1_path) else ""
-	for {
-		qpath_buf: [512]u8
-		ppath_buf: [512]u8
-		qpath, qpok := join_cgroup_path(qpath_buf[:], root, sub, "/cpu.cfs_quota_us")
-		ppath, ppok := join_cgroup_path(ppath_buf[:], root, sub, "/cpu.cfs_period_us")
-		if qpok && ppok {
-			q_buf: [128]u8
-			p_buf: [128]u8
-			qraw, qrok := read_small_file(qpath, q_buf[:])
-			praw, prok := read_small_file(ppath, p_buf[:])
-			if qrok && prok {
-				if c, cok := parse_cgroup_v1_quota(qraw, praw); cok {
-					best = c if !found else min(best, c)
-					found = true
-				}
-			}
-		}
-		next_sub, has_parent := parent_subpath(sub)
-		if !has_parent {
-			break
-		}
-		sub = next_sub
-	}
-	return best, found
-}
-
-// Returns the number of CPU cores available to this process, clamped by any Linux cgroup v2 or v1 CPU quota (always >= 1).
+// Returns the number of CPU cores available to this process, clamped by any Linux cgroup v2 `cpu.max` quota
+// (always >= 1). Checks the process's own `/proc/self/cgroup` v2 path before `/sys/fs/cgroup/cpu.max`.
 effective_core_count :: proc() -> int {
 	host_cores := max(os.get_processor_core_count(), 1)
-	cgroup_buf: [4096]u8
-	v2_path, v1_cpu_path := "", ""
-	if raw, ok := read_small_file("/proc/self/cgroup", cgroup_buf[:]); ok {
-		v2_path, v1_cpu_path = parse_proc_cgroup_paths(raw)
-	}
-	if quota_cores, ok := cgroup_v2_cores(v2_path); ok {
-		return max(min(host_cores, quota_cores), 1)
-	}
-	for root in ([3]string{"/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct", "/sys/fs/cgroup/cpuacct,cpu"}) {
-		if quota_cores, ok := cgroup_v1_cores_at(root, v1_cpu_path); ok {
-			return max(min(host_cores, quota_cores), 1)
+	cg_buf: [4096]u8
+	if v2_path, ok := cgroup_v2_path(cg_buf[:]); ok {
+		PREFIX :: "/sys/fs/cgroup"
+		SUFFIX :: "/cpu.max"
+		path_buf: [4096]u8
+		if len(PREFIX) + len(v2_path) + len(SUFFIX) <= len(path_buf) {
+			n := copy(path_buf[:], PREFIX)
+			n += copy(path_buf[n:], v2_path)
+			n += copy(path_buf[n:], SUFFIX)
+			if cores, cok := read_cpu_max_cores(string(path_buf[:n]), host_cores); cok {
+				return cores
+			}
 		}
+	}
+	if cores, ok := read_cpu_max_cores("/sys/fs/cgroup/cpu.max", host_cores); ok {
+		return cores
 	}
 	return host_cores
 }

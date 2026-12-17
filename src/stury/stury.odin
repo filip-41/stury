@@ -15,7 +15,7 @@ import model_pkg "stury:lib/schema/model"
 import xsd_pkg "stury:lib/schema/xsd"
 
 // Universal facade over all registered formats, backed by `stury:engine`, `stury:lib/core/tape`,
-// `stury:lib/ops/{write,edit,diff,css,typed}`, `stury:lib/schema/{check,ddl,model,schema,xsd}`, `stury:jq`, `stury:jsonpath`, and `stury:sql`.
+// `stury:lib/ops/{write,edit,diff,css,typed}`, `stury:lib/schema/{check,ddl,model,schema,xsd}`, and `stury:lang/{jq,jsonpath,sql,xpath}`.
 //
 // Design invariants:
 // - One concrete, non-generic `Document` across every format (JSON, TOML, XML, DSV, CBOR, YAML, HTML, MessagePack, Arrow, Parquet, Sheet).

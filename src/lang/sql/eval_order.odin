@@ -232,7 +232,7 @@ tuple_has_partial :: #force_inline proc(tuple: []query.Value) -> bool {
 }
 
 @(private = "file")
-compare_output_rows_stable :: proc(run: ^Run, order_by: []Order_Item, a, b: Output_Row) -> (cmp: int, end: Run_End) {
+compare_output_rows_stable :: proc(run: ^Run, order_by: []Order_Item, a, b: Output_Row) -> (cmp: int, end: query.Run_End) {
 	c, cend := compare_output_rows(run, order_by, a, b)
 	if cend != .Done || c != 0 {
 		return c, cend
@@ -242,7 +242,7 @@ compare_output_rows_stable :: proc(run: ^Run, order_by: []Order_Item, a, b: Outp
 
 // Sifts element at `pos` upward in max-heap `heap` (`heap[0]` holds the largest/worst row).
 @(private = "file")
-topk_sift_up :: proc(run: ^Run, order_by: []Order_Item, heap: []Output_Row, start: int) -> Run_End {
+topk_sift_up :: proc(run: ^Run, order_by: []Order_Item, heap: []Output_Row, start: int) -> query.Run_End {
 	pos := start
 	for pos > 0 {
 		parent := (pos - 1) >> 1
@@ -261,7 +261,7 @@ topk_sift_up :: proc(run: ^Run, order_by: []Order_Item, heap: []Output_Row, star
 
 // Sifts element at `start` downward in max-heap `heap`.
 @(private = "file")
-topk_sift_down :: proc(run: ^Run, order_by: []Order_Item, heap: []Output_Row, start: int) -> Run_End {
+topk_sift_down :: proc(run: ^Run, order_by: []Order_Item, heap: []Output_Row, start: int) -> query.Run_End {
 	n := len(heap)
 	pos := start
 	for {
@@ -300,7 +300,7 @@ buffer_output_row :: proc(
 	tuple: []query.Value,
 	agg_vals: []query.Value,
 	dst: ^[dynamic]Output_Row,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 
@@ -522,7 +522,7 @@ buffer_output_row :: proc(
 }
 
 @(private = "file")
-compare_output_rows :: proc(run: ^Run, order_by: []Order_Item, a, b: Output_Row) -> (cmp: int, end: Run_End) {
+compare_output_rows :: proc(run: ^Run, order_by: []Order_Item, a, b: Output_Row) -> (cmp: int, end: query.Run_End) {
 	if !tick_step(&run.ec) {
 		return 0, run.ec.end
 	}
@@ -539,11 +539,11 @@ compare_output_rows :: proc(run: ^Run, order_by: []Order_Item, a, b: Output_Row)
 }
 
 @(private)
-Index_Compare_Proc :: #type proc(ctx: rawptr, a, b: int) -> (cmp: int, end: Run_End)
+Index_Compare_Proc :: #type proc(ctx: rawptr, a, b: int) -> (cmp: int, end: query.Run_End)
 
 // Stable iterative bottom-up merge sort over an index slice with immediate abort on budget/comparison errors.
 @(private)
-merge_sort_indices :: proc(run: ^Run, order: []int, ctx: rawptr, cmp_fn: Index_Compare_Proc) -> Run_End {
+merge_sort_indices :: proc(run: ^Run, order: []int, ctx: rawptr, cmp_fn: Index_Compare_Proc) -> query.Run_End {
 	n := len(order)
 	if n <= 1 {
 		return .Done
@@ -597,7 +597,7 @@ finalize_output_rows :: proc(
 	rows: ^[dynamic]Output_Row,
 	emit: Emit_Proc,
 	data: rawptr,
-) -> Run_End {
+) -> query.Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
 
@@ -649,7 +649,7 @@ finalize_output_rows :: proc(
 			rows:     []Output_Row,
 		}
 		sctx := Order_Sort_Ctx{run = run, order_by = s.order_by, rows = rows[:]}
-		cmp :: proc(raw: rawptr, a, b: int) -> (int, Run_End) {
+		cmp :: proc(raw: rawptr, a, b: int) -> (int, query.Run_End) {
 			c := (^Order_Sort_Ctx)(raw)
 			if c.run.topk_cap > 0 {
 				return compare_output_rows_stable(c.run, c.order_by, c.rows[a], c.rows[b])
@@ -683,7 +683,7 @@ finalize_output_rows :: proc(
 // Merges `src`'s bounded top-K max-heap into `dst` in ascending `src.orig_idx` order so deterministic
 // stable tie-breaking across chunks matches serial execution.
 @(private)
-topk_merge_into :: proc(dst, src: ^Run) -> Run_End {
+topk_merge_into :: proc(dst, src: ^Run) -> query.Run_End {
 	if dst == nil || src == nil || dst.h == nil || src.h == nil || dst.prog == nil || dst.prog.stmt == nil {
 		return .Failed
 	}

@@ -358,11 +358,11 @@ parquet_arrow_jq_jsonpath_csv_cross_format :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(jq_col.buf[:]), `["Prague","Rome"]`)
 
 	jp_prog, jperr := jsonpath.compile("$[?@.temp > 20].city")
-	testing.expect_value(t, jperr.kind, jsonpath.Error_Kind.None)
+	testing.expect_value(t, jperr.kind, query.Compile_Error_Kind.None)
 	defer jsonpath.destroy_program(jp_prog)
 	jp_col := Collect{h = &h}
 	defer delete(jp_col.buf)
-	testing.expect_value(t, jsonpath.eval(jp_prog, &h, inp, jp_emit, &jp_col), jsonpath.Run_End.Done)
+	testing.expect_value(t, jsonpath.eval(jp_prog, &h, inp, jp_emit, &jp_col), query.Run_End.Done)
 	testing.expect_value(t, string(jp_col.buf[:]), `"Rome"`)
 
 	// Arrow -> CSV matches original CSV!

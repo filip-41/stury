@@ -7,6 +7,7 @@ import "core:strings"
 import "stury:engine"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
+import "stury:lib/query"
 import "stury:lib/schema/ddl"
 import "stury:lib/schema/schema"
 import "stury:lib/schema/xsd"
@@ -260,7 +261,7 @@ serve_compile_or_get_sql :: proc(
 		aux_names    = aux_names,
 	}, ca)
 	if serr.kind != .None || prog == nil {
-		defer stury.sql_destroy_compile_error(&serr)
+		defer query.destroy_compile_error(&serr)
 		if prog != nil { stury.sql_destroy(prog) }
 		return serve_compile_offset_err(serr.kind != .None, source, serr.offset, serr.message, "invalid SQL query", "out of memory compiling SQL query", req_alloc)
 	}

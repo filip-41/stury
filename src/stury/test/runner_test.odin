@@ -149,7 +149,7 @@ library_query_uses_caller_read_runner :: proc(t: ^testing.T) {
 
 		// 6c: Same early-stop and earlier `.Read_Error` invariants on `stury.sql_eval`.
 		sql_prog, serr := stury.sql_compile(`SELECT id.x + 1 AS v FROM input`)
-		defer stury.sql_destroy_compile_error(&serr)
+		defer query.destroy_compile_error(&serr)
 		testing.expect(t, sql_prog != nil)
 		defer stury.sql_destroy(sql_prog)
 
@@ -182,7 +182,7 @@ library_query_uses_caller_read_runner :: proc(t: ^testing.T) {
 
 		// 6d: `stury.sql_eval` `.Pipeline` early-stop in emit callback returns `.Stopped` (never `.None`).
 		pipe_prog, perr := stury.sql_compile(`SELECT id FROM input ORDER BY id`)
-		defer stury.sql_destroy_compile_error(&perr)
+		defer query.destroy_compile_error(&perr)
 		testing.expect(t, pipe_prog != nil)
 		defer stury.sql_destroy(pipe_prog)
 
@@ -259,7 +259,7 @@ sql_parallel_algebraic_group_by_and_wave_limit_parity :: proc(t: ^testing.T) {
 		label: string,
 	) {
 		prog, serr := stury.sql_compile(query_text)
-		defer stury.sql_destroy_compile_error(&serr)
+		defer query.destroy_compile_error(&serr)
 		testing.expectf(t, prog != nil && serr.kind == .None, "%s: compile failed: %s", label, serr.message)
 		defer stury.sql_destroy(prog)
 
@@ -385,7 +385,7 @@ sql_parallel_algebraic_group_by_and_wave_limit_parity :: proc(t: ^testing.T) {
 	// 5. Multi-file parallel algebraic GROUP BY via `session_execute_files` + `session_finish_sql_pipeline`.
 	{
 		prog, serr := stury.sql_compile(q_group_ord)
-		defer stury.sql_destroy_compile_error(&serr)
+		defer query.destroy_compile_error(&serr)
 		testing.expect(t, prog != nil)
 		defer stury.sql_destroy(prog)
 

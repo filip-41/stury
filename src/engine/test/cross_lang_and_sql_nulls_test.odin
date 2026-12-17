@@ -285,7 +285,7 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 			`SELECT id, total FROM ~jq('.orders[]') WHERE total > 50`,
 			{embed = &reg},
 		)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 
 		testing.expect_value(t, prog.doc_plan.main.mode, query.Demand_Mode.Partial)
@@ -313,7 +313,7 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 		col := Collected_Out{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_collected_out(&col)
 		end := sql.eval(prog, &h, root, collect_sql_out, &col)
-		testing.expect_value(t, end, sql.Run_End.Done)
+		testing.expect_value(t, end, query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 1)
 		if len(col.rows) == 1 {
 			testing.expect_value(t, col.rows[0], `{"id":2,"total":80}`)
@@ -326,7 +326,7 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 			`SELECT o.id, u.name, ~jq('.meta.tier', o) AS tier, ARRAY(~jsonpath('$.tags[*]', o)) AS tags, EXISTS(~jsonpath('$.tags[?@ == "vip"]', o)) AS vip FROM ~jq('.orders[]') AS o JOIN ~jsonpath('$.users[*]', users) AS u ON o.uid = u.id ORDER BY o.id`,
 			{aux_names = {"users"}, embed = &reg},
 		)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 
 		// Verify aux demand pushed through ~jsonpath('$.users[*]', users)!
@@ -354,7 +354,7 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 		col := Collected_Out{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_collected_out(&col)
 		end := sql.eval(prog, &h, main_val, collect_sql_out, &col, {{name = "users", value = u_val}})
-		testing.expect_value(t, end, sql.Run_End.Done)
+		testing.expect_value(t, end, query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 2)
 		if len(col.rows) == 2 {
 			testing.expect_value(t, col.rows[0], `{"id":1,"name":"ada","tier":"gold","tags":["vip","fast"],"vip":true}`)
@@ -368,7 +368,7 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 			`SELECT td[0] AS k, td[1] AS v FROM ~css('table tr') ORDER BY k`,
 			{embed = &reg},
 		)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 
 		h: query.Heap
@@ -385,7 +385,7 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 		col := Collected_Out{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_collected_out(&col)
 		end := sql.eval(prog, &h, root, collect_sql_out, &col)
-		testing.expect_value(t, end, sql.Run_End.Done)
+		testing.expect_value(t, end, query.Run_End.Done)
 		testing.expect_value(t, len(col.rows), 2)
 		if len(col.rows) == 2 {
 			testing.expect_value(t, col.rows[0], `{"k":"a","v":"1"}`)
@@ -419,7 +419,7 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 
 		// Valid SQL over ~jq('.items[]') passes.
 		p_ok, e_ok := sql.compile(`SELECT id, name FROM ~jq('.items[]')`, {embed = &reg})
-		testing.expect_value(t, e_ok.kind, sql.Error_Kind.None)
+		testing.expect_value(t, e_ok.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(p_ok)
 		sp_ok, _ := sql.static_paths(p_ok)
 		defer query.destroy_demand_paths(sp_ok, context.allocator)
@@ -429,7 +429,7 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 
 		// Typo in SQL over ~jq('.items[]') caught!
 		p_bad, e_bad := sql.compile(`SELECT namme FROM ~jq('.items[]')`, {embed = &reg})
-		testing.expect_value(t, e_bad.kind, sql.Error_Kind.None)
+		testing.expect_value(t, e_bad.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(p_bad)
 		sp_bad, _ := sql.static_paths(p_bad)
 		defer query.destroy_demand_paths(sp_bad, context.allocator)
@@ -486,7 +486,7 @@ engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 			`{"id":4}` + "\n"
 
 		prog, cerr := sql.compile(`SELECT * FROM _ WHERE "status" != 'paid'`, {permissive = true})
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 
 		plan := sql.plan_for_framing(prog, true)
@@ -515,7 +515,7 @@ engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 			`{"id":5}` + "\n"
 
 		prog, cerr := sql.compile(`SELECT * FROM _ WHERE "score" > 90`, {permissive = true})
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 
 		plan := sql.plan_for_framing(prog, true)
@@ -540,7 +540,7 @@ engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 	{
 		csv_src := "id,status\n1,paid\n2,open\n3,\n"
 		prog, cerr := sql.compile(`SELECT * FROM _ WHERE "status" != 'paid'`, {permissive = true})
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 
 		plan := sql.plan_for_framing(prog, true)
@@ -582,7 +582,7 @@ engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 		}) {
 			_ = want
 			prog, cerr := sql.compile(q.sql, {embed = &reg})
-			testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+			testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 			defer sql.destroy_program(prog)
 
 			h: query.Heap
@@ -599,7 +599,7 @@ engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 			col := Collected_Out{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 			defer destroy_collected_out(&col)
 			end := sql.eval(prog, &h, root, collect_sql_out, &col)
-			testing.expect_value(t, end, sql.Run_End.Done)
+			testing.expect_value(t, end, query.Run_End.Done)
 			testing.expect_value(t, len(col.rows), 2)
 			if len(col.rows) == 2 {
 				testing.expect_value(t, col.rows[0], q.w0)

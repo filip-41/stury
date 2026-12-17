@@ -66,7 +66,7 @@ collect_scalar_embed_demand :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, e: ^
 	inner_plan: query.Plan
 	composed := false
 	if ep.provider.compose_plan != nil {
-		inner_plan, composed = ep.provider.compose_plan(ep.provider.ctx, ep.handle, out_need, nil, ds.scratch)
+		inner_plan, composed = ep.provider.compose_plan(ep.handle, out_need, nil, ds.scratch)
 	}
 	defer if composed {
 		query.destroy_plan(&inner_plan)
@@ -204,7 +204,7 @@ flush_table_embed_demand :: proc(
 	inner_plan: query.Plan
 	composed := false
 	if ep.provider.compose_plan != nil {
-		inner_plan, composed = ep.provider.compose_plan(ep.provider.ctx, ep.handle, row_need, nil, ds.scratch)
+		inner_plan, composed = ep.provider.compose_plan(ep.handle, row_need, nil, ds.scratch)
 	}
 	defer if composed {
 		query.destroy_plan(&inner_plan)

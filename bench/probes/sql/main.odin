@@ -176,7 +176,7 @@ bench_compile :: proc(c: ^Compile_Case) -> u64 {
 		}
 		prog, cerr := sql.compile(q, opts, context.allocator)
 		if cerr.kind != .None || prog == nil {
-			sql.destroy_compile_error(&cerr)
+			query.destroy_compile_error(&cerr)
 			probe_fail("sql probe: compile_queries[%d] failed", i)
 		}
 		acc = acc * 31 + u64(prog.exec_mode) * 17 + u64(len(prog.doc_plan.main.paths)) * 7 + u64(len(prog.embeds)) + 1

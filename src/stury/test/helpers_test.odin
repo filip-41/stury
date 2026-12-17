@@ -3,6 +3,7 @@ package stury_tests
 import "core:testing"
 import "stury:host"
 import "stury:lib/core/tape"
+import "stury:lib/query"
 import "stury:stury"
 import "stury:testkit"
 
@@ -97,7 +98,7 @@ check_framed_parallel_parity :: proc(
 		testing.expect_value(t, rp.err, stury.Query_Error.None, loc = loc)
 	case .Sql:
 		prog, serr := stury.sql_compile(query_src)
-		defer stury.sql_destroy_compile_error(&serr)
+		defer query.destroy_compile_error(&serr)
 		testing.expect(t, prog != nil, loc = loc)
 		defer stury.sql_destroy(prog)
 		rs := stury.sql_eval(prog, data, spec, test_emit, &ser_out, {framing = .Lines})

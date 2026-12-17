@@ -259,3 +259,15 @@ string_escape_valid_and_invalid_cases :: proc(t: ^testing.T) {
 		testing.expectf(t, r == 0 && n == 0, "%q: got (U+%X, %d), want (0, 0)", s, u32(r), n)
 	}
 }
+
+@(test)
+append_quoted_escaped_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	buf := make([dynamic]u8, 0, 32)
+	defer delete(buf)
+	testing.expect(t, spell.append_quoted_escaped(&buf, "a\"\\\n\t\x01\x7f", '"', escape_del = true) == nil)
+	testing.expect_value(t, string(buf[:]), `"a\"\\\n\t\u0001\u007f"`)
+	clear(&buf)
+	testing.expect(t, spell.append_quoted_escaped(&buf, "a'\"\\\x7f", '\'', escape_del = false, emit_quotes = false) == nil)
+	testing.expect_value(t, string(buf[:]), `a\'"\\` + "\x7f")
+}

@@ -1,14 +1,14 @@
-#+build darwin, linux, freebsd, openbsd, netbsd
 package jsonpath_deep
 
 import "core:strings"
 import "core:testing"
 import "stury:formats/json"
 import "stury:lang/jsonpath"
+import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit"
 
-// Zero-recursion verification: 100,000-deep queries and 100,000-deep documents evaluated on a 1 MiB thread stack.
+// Iterative parse and eval verification: 100,000-deep queries and documents on a 1 MiB thread stack.
 @(private = "file")
 DEEP_LEVELS :: 100_000
 
@@ -30,16 +30,56 @@ count_cb :: proc(data: rawptr, v: query.Value, _: string) -> bool {
 	return true
 }
 
+@(private = "file")
+eval_deep_doc :: proc(text: []u8, qsrc: string, want_count: int, want_last: i64, check_default_exceeded: bool) -> bool {
+	doc, derr := json.build(text, .Json, {budget = {depth = DEEP_LEVELS + 16}})
+	if derr != nil {
+		return false
+	}
+	defer tape.destroy(&doc)
+
+	prog, cerr := jsonpath.compile(qsrc)
+	if cerr.kind != .None {
+		return false
+	}
+	defer jsonpath.destroy_program(prog)
+
+	if check_default_exceeded {
+		h_def: query.Heap
+		query.heap_init(&h_def, context.allocator)
+		defer query.heap_destroy(&h_def)
+		root_def, st_def := query.document_value(&h_def, doc, false)
+		if st_def != .Ok {
+			return false
+		}
+		cnt_def := Count_Only{h = &h_def}
+		end_def := jsonpath.eval(prog, &h_def, root_def, count_cb, &cnt_def)
+		query.release(&h_def, root_def)
+		if end_def != .Exceeded || query.heap_live(&h_def) != 0 {
+			return false
+		}
+	}
+
+	h: query.Heap
+	query.heap_init(&h, context.allocator, depth = DEEP_LEVELS + 16)
+	defer query.heap_destroy(&h)
+	root, st := query.document_value(&h, doc, false)
+	if st != .Ok {
+		return false
+	}
+	cnt := Count_Only{h = &h}
+	end := jsonpath.eval(prog, &h, root, count_cb, &cnt, {budget = {depth = DEEP_LEVELS + 16}})
+	query.release(&h, root)
+	return end == .Done && cnt.count == want_count && cnt.last == want_last && query.heap_live(&h) == 0
+}
+
 @(test)
 deep_parse_and_eval_in_one_mib :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 4 cases on a 1 MiB thread stack:
-	// 0: compile 100,000 chained `.a` segments
-	// 1: compile 100,000 nested `((((...))))` parens in filter (default depth rejects with .Depth; lifted succeeds)
-	// 2: eval `$..v` on a 100,000-deep nested object `{"a":{"a":...{"v":42}...}}` (default depth rejects with .Exceeded; lifted succeeds)
-	// 3: eval `$..[0]` on a 100,000-deep nested array `[[[...[99]...]]]`
+	// 4 cases on a 1 MiB thread stack (0: chained `.a`, 1: nested filter parens, 2: `$..v` object, 3: `$..[0]` array).
 	testkit.expect_reads_on_thread(t, 1 << 20, 4, nil, "jsonpath_deep", proc(shape: int, _: []u8) -> bool {
+		defer free_all(context.temp_allocator)
 		switch shape {
 		case 0:
 			b := strings.builder_make()
@@ -56,13 +96,7 @@ deep_parse_and_eval_in_one_mib :: proc(t: ^testing.T) {
 			b := strings.builder_make()
 			defer strings.builder_destroy(&b)
 			strings.write_string(&b, "$[?")
-			for _ in 0 ..< DEEP_LEVELS {
-				strings.write_byte(&b, '(')
-			}
-			strings.write_string(&b, "@.a == 1")
-			for _ in 0 ..< DEEP_LEVELS {
-				strings.write_byte(&b, ')')
-			}
+			strings.write_bytes(&b, testkit.deep_nested_wrapped(DEEP_LEVELS, "(", "@.a == 1", ")"))
 			strings.write_byte(&b, ']')
 			src := strings.to_string(b)
 			p_def, err_def := jsonpath.compile(src)
@@ -75,83 +109,10 @@ deep_parse_and_eval_in_one_mib :: proc(t: ^testing.T) {
 			return err.kind == .None
 
 		case 2:
-			b := strings.builder_make()
-			defer strings.builder_destroy(&b)
-			for _ in 0 ..< DEEP_LEVELS {
-				strings.write_string(&b, `{"a":`)
-			}
-			strings.write_string(&b, `{"v":42}`)
-			for _ in 0 ..< DEEP_LEVELS {
-				strings.write_byte(&b, '}')
-			}
-			doc, derr := json.build(transmute([]u8)strings.to_string(b), .Json, {budget = {depth = DEEP_LEVELS + 16}})
-			if derr != nil {
-				return false
-			}
-			prog, cerr := jsonpath.compile(`$..v`)
-			if cerr.kind != .None {
-				return false
-			}
-			defer jsonpath.destroy_program(prog)
-
-			// Default depth rejects cleanly with .Exceeded.
-			h_def: query.Heap
-			query.heap_init(&h_def, context.allocator)
-			defer query.heap_destroy(&h_def)
-			root_def, st_def := query.document_value(&h_def, doc, false)
-			if st_def != .Ok {
-				return false
-			}
-			cnt_def := Count_Only{h = &h_def}
-			end_def := jsonpath.eval(prog, &h_def, root_def, count_cb, &cnt_def)
-			query.release(&h_def, root_def)
-			if end_def != .Exceeded {
-				return false
-			}
-
-			// Lifted depth evaluates all 100,000 levels cleanly.
-			h: query.Heap
-			query.heap_init(&h, context.allocator, depth = DEEP_LEVELS + 16)
-			defer query.heap_destroy(&h)
-			root, st := query.document_value(&h, doc, true)
-			if st != .Ok {
-				return false
-			}
-			defer query.release(&h, root)
-			cnt := Count_Only{h = &h}
-			end := jsonpath.eval(prog, &h, root, count_cb, &cnt, {budget = {depth = DEEP_LEVELS + 16}})
-			return end == .Done && cnt.count == 1 && cnt.last == 42
+			return eval_deep_doc(testkit.deep_nested_wrapped(DEEP_LEVELS, `{"a":`, `{"v":42}`, `}`), `$..v`, 1, 42, true)
 
 		case 3:
-			b := strings.builder_make()
-			defer strings.builder_destroy(&b)
-			for _ in 0 ..< DEEP_LEVELS {
-				strings.write_byte(&b, '[')
-			}
-			strings.write_string(&b, `99`)
-			for _ in 0 ..< DEEP_LEVELS {
-				strings.write_byte(&b, ']')
-			}
-			doc, derr := json.build(transmute([]u8)strings.to_string(b), .Json, {budget = {depth = DEEP_LEVELS + 16}})
-			if derr != nil {
-				return false
-			}
-			prog, cerr := jsonpath.compile(`$..[0]`)
-			if cerr.kind != .None {
-				return false
-			}
-			defer jsonpath.destroy_program(prog)
-			h: query.Heap
-			query.heap_init(&h, context.allocator, depth = DEEP_LEVELS + 16)
-			defer query.heap_destroy(&h)
-			root, st := query.document_value(&h, doc, true)
-			if st != .Ok {
-				return false
-			}
-			defer query.release(&h, root)
-			cnt := Count_Only{h = &h}
-			end := jsonpath.eval(prog, &h, root, count_cb, &cnt, {budget = {depth = DEEP_LEVELS + 16}})
-			return end == .Done && cnt.count == DEEP_LEVELS && cnt.last == 99
+			return eval_deep_doc(testkit.deep_nested_wrapped(DEEP_LEVELS, `[`, `99`, `]`), `$..[0]`, DEEP_LEVELS, 99, false)
 		}
 		return false
 	})

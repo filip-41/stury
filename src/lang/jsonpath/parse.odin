@@ -3,6 +3,8 @@ package jsonpath
 import "base:runtime"
 import "core:mem"
 import "core:slice"
+import "stury:lib/core/tape"
+import "stury:lib/query"
 
 // Explicit-stack RFC 9535 parser for queries and bracketed segments.
 
@@ -17,7 +19,11 @@ Compile_Scratch :: struct {
 }
 
 @(private)
-compile_scratch_allocator :: proc(s: ^Compile_Scratch) -> runtime.Allocator {
+compile_scratch_init :: #force_inline proc(s: ^Compile_Scratch, buf: []u8, backing: runtime.Allocator) -> runtime.Allocator {
+	s.buf = buf
+	s.used = 0
+	s.backing = backing
+	s.spilled = false
 	return {procedure = compile_scratch_proc, data = s}
 }
 
@@ -41,18 +47,21 @@ compile_scratch_proc :: proc(
 	s := (^Compile_Scratch)(allocator_data)
 	#partial switch mode {
 	case .Alloc, .Alloc_Non_Zeroed:
+		if size < 0 {
+			return nil, .Invalid_Argument
+		}
 		if size == 0 {
 			return nil, nil
 		}
 		align := max(alignment, 1)
 		base := uintptr(raw_data(s.buf))
-		off := int(mem.align_forward_uintptr(base + uintptr(s.used), uintptr(align)) - base)
-		if off + size <= len(s.buf) {
-			out := s.buf[off : off + size]
+		aligned := int(((base + uintptr(s.used) + uintptr(align - 1)) &~ uintptr(align - 1)) - base)
+		if aligned <= len(s.buf) && size <= len(s.buf) - aligned {
+			out := s.buf[aligned : aligned + size]
 			if mode == .Alloc {
 				mem.zero_slice(out)
 			}
-			s.used = off + size
+			s.used = aligned + size
 			return out, nil
 		}
 		if !s.spilled {
@@ -61,8 +70,31 @@ compile_scratch_proc :: proc(
 		}
 		return mem.dynamic_arena_allocator_proc(&s.fallback, mode, size, alignment, old_memory, old_size, location)
 	case .Resize, .Resize_Non_Zeroed:
+		if size < 0 {
+			return nil, .Invalid_Argument
+		}
 		if size == 0 {
 			return nil, nil
+		}
+		if old_memory != nil && old_size > 0 {
+			base := uintptr(raw_data(s.buf))
+			ptr := uintptr(old_memory)
+			if ptr >= base && ptr < base + uintptr(len(s.buf)) {
+				off := int(ptr - base)
+				if size <= old_size {
+					if off + old_size == s.used {
+						s.used = off + size
+					}
+					return s.buf[off : off + size], nil
+				}
+				if off + old_size == s.used && size <= len(s.buf) - off {
+					if mode == .Resize {
+						mem.zero_slice(s.buf[off + old_size : off + size])
+					}
+					s.used = off + size
+					return s.buf[off : off + size], nil
+				}
+			}
 		}
 		new_mode: runtime.Allocator_Mode = .Alloc if mode == .Resize else .Alloc_Non_Zeroed
 		out, err := compile_scratch_proc(allocator_data, new_mode, size, alignment, nil, 0, location)
@@ -92,26 +124,26 @@ compile_scratch_proc :: proc(
 }
 
 // Compiles RFC 9535 JSONPath `src` into an immutable `^Program` with precompiled literal I-Regexps and `query.Plan`.
-compile :: proc(src: string, opts := Compile_Options{}, allocator := context.allocator) -> (prog: ^Program, err: Compile_Error) {
+compile :: proc(src: string, opts := Compile_Options{}, allocator := context.allocator) -> (prog: ^Program, err: query.Compile_Error) {
+	if len(src) == 0 || src[0] != '$' {
+		return nil, {kind = .Syntax, offset = 0, message = "expected '$' at start of JSONPath query"}
+	}
 	alloc_err: runtime.Allocator_Error
 	prog, alloc_err = new(Program, allocator)
 	if alloc_err != nil {
-		return nil, {.Memory, 0, "out of memory allocating program"}
+		return nil, {kind = .Memory, offset = 0, message = "out of memory allocating program"}
 	}
-	prog.backing = allocator
+	prog.plan.allocator = allocator
 	mem.dynamic_arena_init(&prog.arena, allocator, allocator, block_size = 1024, out_band_size = 512)
-	prog.allocator = mem.dynamic_arena_allocator(&prog.arena)
+	arena := mem.dynamic_arena_allocator(&prog.arena)
 
 	scratch_buf: [4096]u8 = ---
-	scratch_state := Compile_Scratch{buf = scratch_buf[:], backing = allocator}
+	scratch_state: Compile_Scratch = ---
+	scratch := compile_scratch_init(&scratch_state, scratch_buf[:], allocator)
 	defer compile_scratch_destroy(&scratch_state)
-	scratch := compile_scratch_allocator(&scratch_state)
 
-	p := Parser{src = src, prog = prog, arena = prog.allocator, scratch = scratch, max_depth = compile_depth_limit(opts)}
-	if len(src) == 0 || src[0] != '$' {
-		destroy_program(prog)
-		return nil, {.Syntax, 0, "expected '$' at start of JSONPath query"}
-	}
+	max_depth := opts.max_depth if opts.max_depth > 0 else tape.DEFAULT_DEPTH
+	p := Parser{src = src, prog = prog, arena = arena, scratch = scratch, max_depth = max_depth}
 	root_q, perr := parse_root(&p)
 	if perr.kind != .None {
 		destroy_program(prog)
@@ -120,7 +152,7 @@ compile :: proc(src: string, opts := Compile_Options{}, allocator := context.all
 	if p.i != len(src) {
 		off := p.i
 		destroy_program(prog)
-		return nil, {.Syntax, off, "unexpected trailing characters after JSONPath query"}
+		return nil, {kind = .Syntax, offset = off, message = "unexpected trailing characters after JSONPath query"}
 	}
 	prog.root = root_q
 	scratch_state.used = 0
@@ -129,8 +161,9 @@ compile :: proc(src: string, opts := Compile_Options{}, allocator := context.all
 	}
 	if build_plan(prog, scratch) != nil {
 		destroy_program(prog)
-		return nil, {.Memory, 0, "out of memory building query plan"}
+		return nil, {kind = .Memory, offset = 0, message = "out of memory building query plan"}
 	}
+	prog.fast_shape, prog.split_idx = classify_fast_shape(prog.root.segments)
 	return prog, {}
 }
 
@@ -158,9 +191,7 @@ Parse_Frame :: struct {
 	func_kind:        Func_Kind,
 	func_offset:      int,
 	lhs:              ^Expr,
-	segs:             [dynamic]Segment,
-	sels:             [dynamic]Selector,
-	args:             [dynamic]^Expr,
+	mark:             int, // start offset into `p.segs`, `p.sels`, or `p.args`
 }
 
 @(private)
@@ -172,14 +203,17 @@ Parser :: struct {
 	scratch:      runtime.Allocator,
 	max_depth:    int,
 	frames:       [dynamic]Parse_Frame,
+	segs:         [dynamic]Segment,
+	sels:         [dynamic]Selector,
+	args:         [dynamic]^Expr,
 	result_query: Query,
 	result_seg:   Segment,
 	result_expr:  ^Expr,
-	err:          Compile_Error,
+	err:          query.Compile_Error,
 }
 
 @(private)
-fail :: proc(p: ^Parser, kind: Error_Kind, offset: int, msg: string) -> bool {
+fail :: proc(p: ^Parser, kind: query.Compile_Error_Kind, offset: int, msg: string) -> bool {
 	if p.err.kind == .None {
 		p.err = {kind = kind, offset = offset, message = msg}
 	}
@@ -192,9 +226,11 @@ push_frame :: proc(p: ^Parser, f: Parse_Frame) -> bool {
 		return fail(p, .Depth, p.i, "JSONPath expression exceeds maximum nesting depth")
 	}
 	frame := f
-	frame.segs.allocator = p.scratch
-	frame.sels.allocator = p.scratch
-	frame.args.allocator = p.scratch
+	#partial switch frame.kind {
+	case .Query:     frame.mark = len(p.segs)
+	case .Bracket:   frame.mark = len(p.sels)
+	case .Func_Call: frame.mark = len(p.args)
+	}
 	if _, err := append(&p.frames, frame); err != nil {
 		return fail(p, .Memory, p.i, "out of memory growing parser stack")
 	}
@@ -203,7 +239,12 @@ push_frame :: proc(p: ^Parser, f: Parse_Frame) -> bool {
 
 @(private)
 pop_frame :: proc(p: ^Parser) {
-	pop(&p.frames)
+	f := pop(&p.frames)
+	#partial switch f.kind {
+	case .Query:     non_zero_resize(&p.segs, f.mark)
+	case .Bracket:   non_zero_resize(&p.sels, f.mark)
+	case .Func_Call: non_zero_resize(&p.args, f.mark)
+	}
 }
 
 @(private)
@@ -217,12 +258,15 @@ alloc_expr :: proc(p: ^Parser, e: Expr) -> ^Expr {
 }
 
 @(private = "file")
-parse_root :: proc(p: ^Parser) -> (Query, Compile_Error) {
+parse_root :: proc(p: ^Parser) -> (Query, query.Compile_Error) {
 	frames, ferr := make([dynamic]Parse_Frame, 0, 8, p.scratch)
 	if ferr != nil {
-		return {}, {.Memory, 0, "out of memory allocating parser stack"}
+		return {}, {kind = .Memory, offset = 0, message = "out of memory allocating parser stack"}
 	}
 	p.frames = frames
+	p.segs.allocator = p.scratch
+	p.sels.allocator = p.scratch
+	p.args.allocator = p.scratch
 	if !push_frame(p, {kind = .Query, query_kind = .Root}) {
 		return {}, p.err
 	}
@@ -248,13 +292,13 @@ parse_root :: proc(p: ^Parser) -> (Query, Compile_Error) {
 // ---- Query and segment parsing
 
 @(private = "file")
-append_single_seg :: proc(p: ^Parser, f: ^Parse_Frame, seg_kind: Segment_Kind, sel: Selector, shorthand: bool) -> bool {
+append_single_seg :: proc(p: ^Parser, seg_kind: Segment_Kind, sel: Selector) -> bool {
 	sels, err := make([]Selector, 1, p.arena)
 	if err != nil {
 		return fail(p, .Memory, p.i, "out of memory allocating selector")
 	}
 	sels[0] = sel
-	if _, aerr := append(&f.segs, Segment{kind = seg_kind, selectors = sels, shorthand = shorthand}); aerr != nil {
+	if _, aerr := append(&p.segs, Segment{kind = seg_kind, selectors = sels}); aerr != nil {
 		return fail(p, .Memory, p.i, "out of memory appending segment")
 	}
 	return true
@@ -263,7 +307,7 @@ append_single_seg :: proc(p: ^Parser, f: ^Parse_Frame, seg_kind: Segment_Kind, s
 @(private = "file")
 step_query :: proc(p: ^Parser, f: ^Parse_Frame) {
 	if f.stage == 1 {
-		if _, err := append(&f.segs, p.result_seg); err != nil {
+		if _, err := append(&p.segs, p.result_seg); err != nil {
 			fail(p, .Memory, p.i, "out of memory appending segment")
 			return
 		}
@@ -302,18 +346,18 @@ step_query :: proc(p: ^Parser, f: ^Parse_Frame) {
 		}
 		if p.src[p.i] == '*' {
 			p.i += 1
-			if !append_single_seg(p, f, seg_kind, {kind = .Wildcard}, false) {
+			if !append_single_seg(p, seg_kind, {kind = .Wildcard}) {
 				return
 			}
 			continue
 		}
 		name, ok := parse_member_shorthand(p)
-		if !ok || !append_single_seg(p, f, seg_kind, {kind = .Name, name = name}, true) {
+		if !ok || !append_single_seg(p, seg_kind, {kind = .Name, name = name}) {
 			return
 		}
 	}
 
-	segs_out, cerr := slice.clone(f.segs[:], p.arena)
+	segs_out, cerr := slice.clone(p.segs[f.mark:], p.arena)
 	if cerr != nil {
 		fail(p, .Memory, p.i, "out of memory cloning segments")
 		return
@@ -332,7 +376,7 @@ step_query :: proc(p: ^Parser, f: ^Parse_Frame) {
 
 @(private = "file")
 append_sel :: proc(p: ^Parser, f: ^Parse_Frame, sel: Selector) -> bool {
-	if _, err := append(&f.sels, sel); err != nil {
+	if _, err := append(&p.sels, sel); err != nil {
 		return fail(p, .Memory, p.i, "out of memory appending selector")
 	}
 	f.stage = 2
@@ -353,7 +397,7 @@ step_bracket :: proc(p: ^Parser, f: ^Parse_Frame) {
 			}
 			switch p.src[p.i] {
 			case ']':
-				fail(p, .Syntax, p.i, "empty bracketed selection '[]' is not allowed" if len(f.sels) == 0 else "trailing comma before ']' in bracketed selection")
+				fail(p, .Syntax, p.i, "empty bracketed selection '[]' is not allowed" if len(p.sels) == f.mark else "trailing comma before ']' in bracketed selection")
 				return
 			case '\'', '"':
 				s, ok := parse_string_literal(p)
@@ -393,7 +437,7 @@ step_bracket :: proc(p: ^Parser, f: ^Parse_Frame) {
 		}
 		if p.src[p.i] == ']' {
 			p.i += 1
-			sels_out, cerr := slice.clone(f.sels[:], p.arena)
+			sels_out, cerr := slice.clone(p.sels[f.mark:], p.arena)
 			if cerr != nil {
 				fail(p, .Memory, p.i, "out of memory cloning selectors")
 				return

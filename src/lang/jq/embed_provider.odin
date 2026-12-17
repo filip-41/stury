@@ -21,7 +21,7 @@ embed_provider :: proc "contextless" () -> query.Embed_Provider {
 }
 
 @(private = "file")
-jq_embed_compile :: proc(_: rawptr, req: query.Embed_Compile_Request) -> (res: query.Embed_Compile_Result, err: query.Embed_Compile_Error) {
+jq_embed_compile :: proc(req: query.Embed_Compile_Request) -> (res: query.Embed_Compile_Result, err: query.Compile_Error) {
 	prog, errs := compile(req.src, {
 		max_depth       = req.max_depth,
 		variables       = req.visible_vars,
@@ -30,19 +30,9 @@ jq_embed_compile :: proc(_: rawptr, req: query.Embed_Compile_Request) -> (res: q
 		max_embed_depth = req.max_embed_depth,
 	}, req.allocator)
 	if len(errs) > 0 {
-		msg, merr := strings.clone(errs[0].msg, req.allocator)
-		off := errs[0].loc.start
+		e := query.compile_error(.Syntax, errs[0].loc.start, errs[0].msg, req.allocator)
 		destroy_program(prog)
-		if merr != nil {
-			return {}, {kind = .Memory, offset = off, message = "out of memory"}
-		}
-		return {}, {
-			kind          = .Syntax,
-			offset        = off,
-			message       = msg,
-			message_owned = true,
-			allocator     = req.allocator,
-		}
+		return {}, e
 	}
 	// Report only globals actually referenced by this embedded jq filter.
 	used := used_globals_of(prog, req.allocator)
@@ -77,12 +67,12 @@ jq_embed_compile :: proc(_: rawptr, req: query.Embed_Compile_Request) -> (res: q
 }
 
 @(private = "file")
-jq_embed_destroy :: proc(_: rawptr, handle: rawptr, _: runtime.Allocator) {
+jq_embed_destroy :: proc(handle: rawptr, _: runtime.Allocator) {
 	destroy_program((^Program)(handle))
 }
 
 @(private = "file")
-jq_embed_compose_plan :: proc(_: rawptr, handle: rawptr, out_need: query.Source_Demand, ext_vars: []string, allocator: runtime.Allocator) -> (plan: query.Plan, ok: bool) {
+jq_embed_compose_plan :: proc(handle: rawptr, out_need: query.Source_Demand, ext_vars: []string, allocator: runtime.Allocator) -> (plan: query.Plan, ok: bool) {
 	prog := (^Program)(handle)
 	if prog == nil {
 		return {}, false
@@ -150,14 +140,14 @@ jq_embed_compose_plan :: proc(_: rawptr, handle: rawptr, out_need: query.Source_
 }
 
 @(private = "file")
-jq_embed_static_paths :: proc(_: rawptr, handle: rawptr, allocator: runtime.Allocator) -> ([]query.Demand_Path, runtime.Allocator_Error) {
+jq_embed_static_paths :: proc(handle: rawptr, allocator: runtime.Allocator) -> ([]query.Demand_Path, runtime.Allocator_Error) {
 	return static_paths((^Program)(handle), allocator)
 }
 
 // Exact static output path prefix for chains like `.items[]`, `.a.b`, `.a | .b[0]`,
 // so `check --filter` can validate downstream SQL/jq accesses against the schema.
 @(private = "file")
-jq_embed_output_prefix :: proc(_: rawptr, handle: rawptr, allocator: runtime.Allocator) -> (steps: []tape.Step, exact: bool, err: runtime.Allocator_Error) {
+jq_embed_output_prefix :: proc(handle: rawptr, allocator: runtime.Allocator) -> (steps: []tape.Step, exact: bool, err: runtime.Allocator_Error) {
 	prog := (^Program)(handle)
 	if prog == nil || prog.body == nil {
 		return nil, false, nil
@@ -235,7 +225,7 @@ jq_embed_output_prefix :: proc(_: rawptr, handle: rawptr, allocator: runtime.All
 }
 
 @(private = "file")
-jq_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed_Emit_Proc, emit_data: rawptr) -> query.Embed_End {
+jq_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Embed_Emit_Proc, emit_data: rawptr) -> query.Run_End {
 	prog := (^Program)(req.handle)
 	if prog == nil || req.h == nil {
 		return .Failed
@@ -283,13 +273,11 @@ jq_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed_
 		hooks_ptr = &hooks_val
 	}
 
-	steps := 0
-	if req.steps_remaining != nil {
-		if req.steps_remaining^ == 0 {
-			return .Exceeded
-		}
-		steps = int(min(req.steps_remaining^, u64(max(int))))
+	budget, bok := query.embed_step_budget(req.steps_remaining)
+	if !bok {
+		return .Exceeded
 	}
+	steps := int(min(budget.steps, u64(max(int))))
 
 	run: Run
 	run_init(&run, prog, h, globals, Run_Options{
@@ -316,23 +304,9 @@ jq_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed_
 		run_destroy(&run)
 	}
 
-	Wrap :: struct {
-		emit:        query.Embed_Emit_Proc,
-		emit_data:   rawptr,
-		max_outputs: u64,
-		emitted:     u64,
-	}
-	wrap := Wrap{emit = emit, emit_data = emit_data, max_outputs = req.max_outputs}
+	wrap := query.Embed_Emit_Limit{emit = emit, emit_data = emit_data, max_outputs = req.max_outputs}
 	out_cb :: proc(raw: rawptr, v: query.Value, _: ^query.Heap) -> bool {
-		w := (^Wrap)(raw)
-		if !w.emit(w.emit_data, v) {
-			return false
-		}
-		w.emitted += 1
-		if w.max_outputs > 0 && w.emitted >= w.max_outputs {
-			return false
-		}
-		return true
+		return query.embed_emit_limited((^query.Embed_Emit_Limit)(raw), v)
 	}
 
 	end := run_value(&run, query.retain(req.input), out_cb, &wrap)

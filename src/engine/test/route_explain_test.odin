@@ -604,40 +604,43 @@ route_hint_disable_options_preserve_explain_and_fallback :: proc(t: ^testing.T) 
 		testing.expect(t, !d_dsv_all.parallel)
 	}
 
-	// 2. Disabling spine_parallel falls back cleanly to `.Scan` with accurate explain fields.
+	// 2. Omitting `.Eval_Each` via `avail_callbacks` declines spine_parallel and falls back cleanly to `.Scan`.
 	{
 		prog, plan := plan_for(t, `.items[] | .id`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
 
 		d := engine.decide(&plan.contract, json.Spec.Json, .Single, {
-			runner                 = runner,
-			input_bytes            = 1 << 20,
-			disable_spine_parallel = true,
+			runner          = runner,
+			input_bytes     = 1 << 20,
+			avail_callbacks = engine.AVAIL_EVAL_ONLY,
 		})
 		testing.expect_value(t, d.kind, engine.Route_Kind.Scan)
 		testing.expect(t, !d.parallel)
 		testing.expect(t, .Spine_Split_Hit not_in d.whys)
+		testing.expect(t, .Hint_No_Eval_Each in d.whys)
 	}
 
-	// 3. Disabling conditional_whole falls back cleanly to `.Records_Parallel` (or `.Whole` on `.Single`).
+	// 3. Omitting `.Eval_Pred` for a non-fast predicate declines conditional_whole and falls back cleanly.
 	{
-		prog, plan := plan_for(t, `select(.x == 1)`)
+		prog, plan := plan_for(t, `select((.x | length) > 1)`)
 		defer jq.destroy_program(prog)
 		defer jq.destroy_plan(&plan)
 
 		d_lines := engine.decide(&plan.contract, json.Spec.Json, .Lines, {
-			runner                    = runner,
-			input_bytes               = 1 << 20,
-			disable_conditional_whole = true,
+			runner          = runner,
+			input_bytes     = 1 << 20,
+			avail_callbacks = engine.AVAIL_EVAL_ONLY,
 		})
 		testing.expect_value(t, d_lines.kind, engine.Route_Kind.Records_Parallel)
 		testing.expect(t, .Conditional_Whole_Hit not_in d_lines.whys)
+		testing.expect(t, .Hint_No_Eval_Pred in d_lines.whys)
 
 		d_single := engine.decide(&plan.contract, json.Spec.Json, .Single, {
-			disable_conditional_whole = true,
+			avail_callbacks = engine.AVAIL_EVAL_ONLY,
 		})
 		testing.expect_value(t, d_single.kind, engine.Route_Kind.Whole)
+		testing.expect(t, .Hint_No_Eval_Pred in d_single.whys)
 	}
 }
 
@@ -840,5 +843,197 @@ exec_stats_stage_breakdown_routes :: proc(t: ^testing.T) {
 		testing.expect_value(t, res.err, engine.Exec_Error.None)
 		testing.expect_value(t, st.records_scanned, u64(2))
 		testing.expect(t, st.parse_ms > 0 && st.eval_ms > 0, fmt.tprintf("expected non-zero parse/eval: %#v", st))
+	}
+}
+
+@(test)
+avail_callbacks_ignored_hints_and_explain :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	// 1. `.Stream` without `.Eval_Each` records `.Hint_No_Eval_Each` even without a runner.
+	{
+		prog, plan := plan_for(t, `.items[] | .id`)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&plan)
+
+		d_no_runner := engine.decide(&plan.contract, json.Spec.Json, .Single, {
+			avail_callbacks = engine.AVAIL_EVAL_ONLY,
+		})
+		testing.expect_value(t, d_no_runner.kind, engine.Route_Kind.Scan)
+		testing.expect(t, .Hint_No_Eval_Each in d_no_runner.whys)
+		txt := engine.explain(&plan.contract, &d_no_runner)
+		defer delete(txt)
+		testing.expect(t, strings.contains(txt, "split hint ignored: no eval_each"), txt)
+
+		d_ok := engine.decide(&plan.contract, json.Spec.Json, .Single, {
+			runner          = runner,
+			input_bytes     = 1 << 20,
+			avail_callbacks = {.Specified, .Eval_Each},
+		})
+		testing.expect_value(t, d_ok.kind, engine.Route_Kind.Spine_Parallel)
+		testing.expect(t, .Hint_No_Eval_Each not_in d_ok.whys)
+	}
+
+	// 2. `.Collect` checks both `.Eval_Each` and `.Spine_Collect`.
+	{
+		prog, plan := plan_for(t, `[.items[] | .id]`)
+		defer jq.destroy_program(prog)
+		defer jq.destroy_plan(&plan)
+
+		d_none := engine.decide(&plan.contract, json.Spec.Json, .Single, {
+			runner          = runner,
+			input_bytes     = 1 << 20,
+			avail_callbacks = engine.AVAIL_EVAL_ONLY,
+		})
+		testing.expect(t, d_none.kind != .Spine_Parallel)
+		testing.expect(t, .Hint_No_Eval_Each in d_none.whys)
+		testing.expect(t, .Hint_No_Spine_Collect in d_none.whys)
+		txt := engine.explain(&plan.contract, &d_none)
+		defer delete(txt)
+		testing.expect(t, strings.contains(txt, "split hint ignored: no eval_each"), txt)
+		testing.expect(t, strings.contains(txt, "split hint ignored: no spine_collect"), txt)
+
+		d_no_collect := engine.decide(&plan.contract, json.Spec.Json, .Single, {
+			runner          = runner,
+			input_bytes     = 1 << 20,
+			avail_callbacks = {.Specified, .Eval_Each},
+		})
+		testing.expect(t, d_no_collect.kind != .Spine_Parallel)
+		testing.expect(t, .Hint_No_Eval_Each not_in d_no_collect.whys)
+		testing.expect(t, .Hint_No_Spine_Collect in d_no_collect.whys)
+
+		d_ok := engine.decide(&plan.contract, json.Spec.Json, .Single, {
+			runner          = runner,
+			input_bytes     = 1 << 20,
+			avail_callbacks = {.Specified, .Eval_Each, .Spine_Collect},
+		})
+		testing.expect_value(t, d_ok.kind, engine.Route_Kind.Spine_Parallel)
+	}
+
+	// 3. `.Length` without `has_each` requires `.Emit_Total`; with `has_each` requires `.Eval_Each_Count` + `.Emit_Total`.
+	{
+		p_len, pl_len := plan_for(t, `.items | length`)
+		defer jq.destroy_program(p_len)
+		defer jq.destroy_plan(&pl_len)
+
+		d_no_tot := engine.decide(&pl_len.contract, json.Spec.Json, .Single, {
+			avail_callbacks = engine.AVAIL_EVAL_ONLY,
+		})
+		testing.expect(t, d_no_tot.kind != .Spine_Parallel)
+		testing.expect(t, .Hint_No_Emit_Total in d_no_tot.whys)
+		testing.expect(t, .Hint_No_Eval_Each_Count not_in d_no_tot.whys)
+		txt := engine.explain(&pl_len.contract, &d_no_tot)
+		defer delete(txt)
+		testing.expect(t, strings.contains(txt, "hint ignored: no emit_total"), txt)
+
+		d_len_ok := engine.decide(&pl_len.contract, json.Spec.Json, .Single, {
+			runner          = runner,
+			input_bytes     = 1 << 20,
+			avail_callbacks = {.Specified, .Emit_Total},
+		})
+		testing.expect_value(t, d_len_ok.kind, engine.Route_Kind.Spine_Parallel)
+
+		p_cnt, pl_cnt := plan_for(t, `[.items[].msg | splits(" +")] | length`)
+		defer jq.destroy_program(p_cnt)
+		defer jq.destroy_plan(&pl_cnt)
+
+		d_no_cnt := engine.decide(&pl_cnt.contract, json.Spec.Json, .Single, {
+			runner          = runner,
+			input_bytes     = 1 << 20,
+			avail_callbacks = {.Specified, .Emit_Total},
+		})
+		testing.expect(t, d_no_cnt.kind != .Spine_Parallel)
+		testing.expect(t, .Hint_No_Eval_Each_Count in d_no_cnt.whys)
+		testing.expect(t, .Hint_No_Emit_Total not_in d_no_cnt.whys)
+		txt2 := engine.explain(&pl_cnt.contract, &d_no_cnt)
+		defer delete(txt2)
+		testing.expect(t, strings.contains(txt2, "split hint ignored: no eval_each_count"), txt2)
+
+		d_cnt_ok := engine.decide(&pl_cnt.contract, json.Spec.Json, .Single, {
+			runner          = runner,
+			input_bytes     = 1 << 20,
+			avail_callbacks = {.Specified, .Eval_Each_Count, .Emit_Total},
+		})
+		testing.expect_value(t, d_cnt_ok.kind, engine.Route_Kind.Spine_Parallel)
+	}
+
+	// 4. `Conditional_Whole`: non-fast predicate requires `.Eval_Pred`; fast predicate runs natively under `AVAIL_EVAL_ONLY`.
+	{
+		p_slow, pl_slow := plan_for(t, `select((.x | length) > 1)`)
+		defer jq.destroy_program(p_slow)
+		defer jq.destroy_plan(&pl_slow)
+
+		d_slow_no := engine.decide(&pl_slow.contract, json.Spec.Json, .Lines, {
+			avail_callbacks = engine.AVAIL_EVAL_ONLY,
+		})
+		testing.expect(t, d_slow_no.kind != .Conditional_Whole)
+		testing.expect(t, .Hint_No_Eval_Pred in d_slow_no.whys)
+		txt := engine.explain(&pl_slow.contract, &d_slow_no)
+		defer delete(txt)
+		testing.expect(t, strings.contains(txt, "conditional_whole hint ignored: no eval_pred"), txt)
+
+		d_slow_ok := engine.decide(&pl_slow.contract, json.Spec.Json, .Lines, {
+			avail_callbacks = {.Specified, .Eval_Pred},
+		})
+		testing.expect_value(t, d_slow_ok.kind, engine.Route_Kind.Conditional_Whole)
+
+		p_fast, pl_fast := plan_for(t, `select(.x == 1)`)
+		defer jq.destroy_program(p_fast)
+		defer jq.destroy_plan(&pl_fast)
+
+		d_fast_ok := engine.decide(&pl_fast.contract, json.Spec.Json, .Lines, {
+			avail_callbacks = engine.AVAIL_EVAL_ONLY,
+		})
+		testing.expect_value(t, d_fast_ok.kind, engine.Route_Kind.Conditional_Whole)
+		testing.expect(t, .Hint_No_Eval_Pred not_in d_fast_ok.whys)
+	}
+
+	// 5. Negative `tape.Index` in `split.prefix` declines `.Spine_Parallel`.
+	{
+		neg_prefix := [1]tape.Step{tape.Index(-1)}
+		p := query.Plan{
+			main = {mode = .Whole},
+			hints = {
+				split = {kind = .Stream, prefix = neg_prefix[:]},
+			},
+		}
+		d := engine.decide(&p, json.Spec.Json, .Single, {
+			runner      = runner,
+			input_bytes = 1 << 20,
+		})
+		testing.expect(t, d.kind != .Spine_Parallel)
+	}
+}
+
+@(test)
+conditional_whole_parallel_jsonc_json5 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	prog, plan := plan_for(t, `select(.x == 1)`)
+	defer jq.destroy_program(prog)
+	defer jq.destroy_plan(&plan)
+
+	specs := [2]engine.Spec{json.Spec.Jsonc, json.Spec.Json5}
+	framings := [2]engine.Framing{.Lines, .Seq}
+	for sp in specs {
+		for fr in framings {
+			dec := engine.decide(&plan.contract, sp, fr, {
+				runner      = runner,
+				input_bytes = 1 << 20,
+			})
+			testing.expect_value(t, dec.kind, engine.Route_Kind.Conditional_Whole)
+			testing.expect(t, dec.parallel, fmt.tprintf("expected parallel conditional_whole for %v %v", sp, fr))
+			testing.expect(t, .Parallel_Worker_Pool in dec.whys)
+		}
 	}
 }

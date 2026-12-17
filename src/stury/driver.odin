@@ -1,15 +1,151 @@
 package stury
 
 import "base:intrinsics"
-import "base:runtime"
 import "core:bytes"
 import "core:sync"
 import "stury:engine"
+import "stury:lang/jq"
+import "stury:lang/sql"
 import "stury:lib/core/tape"
 import "stury:lib/query"
-import "stury:lang/sql"
 
-// Shared query execution driver (`session_execute_bytes`, `session_execute_files`).
+// Shared query execution driver (`session_execute_bytes`, `session_execute_files`)
+// and single route-options/callback builder.
+
+Route_Request :: struct {
+	read:                      tape.Options,
+	budget:                    tape.Budget,
+	runner:                    ^tape.Runner,
+	dups:                      tape.Duplicates,
+	where_mode:                bool,
+	comments_out:              bool,
+	facts:                     bool,
+	force_whole:               bool,
+	slurp:                     bool,
+	file_count:                int,
+	input_bytes:               int,
+	serial_eval_ctx:           bool,
+	disable_projection_direct: bool,
+	disable_fold:              bool,
+	avail_callbacks:           engine.Avail_Callbacks,
+}
+
+build_route_options :: proc "contextless" (req: Route_Request) -> engine.Route_Options {
+	budget := tape.merge_budget(req.read.budget, req.budget)
+	runner := req.runner if req.runner != nil else req.read.runner
+	dups := req.dups if req.dups != .Default else req.read.dups
+	return {
+		runner                    = runner,
+		where_mode                = req.where_mode,
+		comments_out              = req.comments_out,
+		facts                     = req.facts,
+		force_whole               = req.force_whole,
+		slurp                     = req.slurp,
+		dups                      = dups,
+		file_count                = req.file_count,
+		input_bytes               = req.input_bytes,
+		serial_eval_ctx           = req.serial_eval_ctx,
+		allow_rerun_whole         = true,
+		disable_projection_direct = req.disable_projection_direct || budget.steps > 0 || budget.memory > 0,
+		disable_fold              = req.disable_fold || budget.steps > 0,
+		avail_callbacks           = req.avail_callbacks,
+	}
+}
+
+@(private = "file")
+jq_avail_from_flags :: proc "contextless" (
+	plan: ^query.Plan,
+	has_each, has_tail, has_pred, compact_collect: bool,
+) -> engine.Avail_Callbacks {
+	avail := engine.AVAIL_EVAL_ONLY
+	sp := &plan.hints.split if plan != nil else nil
+	fold := &plan.hints.fold if plan != nil else nil
+	if has_each {
+		avail += {.Eval_Each}
+		if sp != nil && sp.kind == .Length && sp.has_each {
+			avail += {.Eval_Each_Count}
+		}
+	}
+	if (sp != nil && sp.kind == .Length) || (fold != nil && (fold.kind == .Count || fold.kind == .Count_If)) {
+		avail += {.Emit_Total}
+	}
+	if has_tail || (compact_collect && sp != nil && sp.kind == .Collect && !sp.has_tail) {
+		avail += {.Spine_Collect}
+	}
+	if has_pred {
+		avail += {.Eval_Pred}
+	}
+	return avail
+}
+
+jq_avail_callbacks :: proc "contextless" (plan: ^jq.Plan, compact_collect := false) -> engine.Avail_Callbacks {
+	if plan == nil {
+		return engine.AVAIL_EVAL_ONLY
+	}
+	sp := &plan.hints.split
+	fold := &plan.hints.fold
+	has_each := ((sp.kind == .Stream || sp.kind == .Collect || (sp.kind == .Length && sp.has_each)) && (!sp.has_each || plan.each_body != nil)) ||
+		fold.kind == .First || fold.kind == .Last || fold.kind == .Index
+	has_tail := sp.kind == .Collect && (!sp.has_tail || plan.tail_body != nil)
+	has_pred := plan.pred_body != nil && ((plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional)) ||
+		(fold.kind == .Count_If && !query.conditional_has_fast_pred(fold.pred)))
+	return jq_avail_from_flags(&plan.contract, has_each, has_tail, has_pred, compact_collect)
+}
+
+sql_avail_callbacks :: proc "contextless" (prog: ^Sql_Program, plan: ^query.Plan) -> engine.Avail_Callbacks {
+	avail := engine.AVAIL_EVAL_ONLY
+	if prog != nil && prog.doc_plan.hints.split.kind == .Stream {
+		avail += {.Eval_Each}
+	}
+	if plan != nil {
+		fold := &plan.hints.fold
+		if fold.kind == .Count || fold.kind == .Count_If {
+			avail += {.Emit_Total}
+		}
+		need_pred := (plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional)) ||
+			(fold.kind == .Count_If && !query.conditional_has_fast_pred(fold.pred))
+		if need_pred {
+			avail += {.Eval_Pred}
+		}
+	}
+	return avail
+}
+
+jsonpath_avail_callbacks :: proc "contextless" (prog: ^Jsonpath_Program, want_paths := false) -> engine.Avail_Callbacks {
+	avail := engine.AVAIL_EVAL_ONLY
+	if !want_paths && prog != nil && prog.plan.hints.split.kind == .Stream {
+		avail += {.Eval_Each}
+	}
+	return avail
+}
+
+// Must match `session_make_exec_opts` 1:1.
+session_avail_callbacks :: proc "contextless" (s: ^Query_Session, plan: ^query.Plan, compact_collect := false) -> engine.Avail_Callbacks {
+	if s == nil {
+		return engine.AVAIL_EVAL_ONLY
+	}
+	switch s.lang {
+	case .Jsonpath:
+		return jsonpath_avail_callbacks(s.jp_prog, s.want_paths)
+	case .Sql:
+		return sql_avail_callbacks(s.sql_prog, plan)
+	case .Jq:
+		return jq_avail_from_flags(plan, s.each_prog != nil, s.tail_prog != nil, s.pred_prog != nil, compact_collect)
+	}
+	return engine.AVAIL_EVAL_ONLY
+}
+
+session_is_pipeline :: proc(s: ^Query_Session) -> bool {
+	return s != nil && s.lang == .Sql && s.sql_prog != nil && s.sql_prog.exec_mode == .Pipeline && !sql.is_stream_limit(s.sql_prog)
+}
+
+session_needs_serial_eval :: proc "contextless" (s: ^Query_Session, budget: tape.Budget) -> bool {
+	return s != nil && s.lang == .Sql && (budget.steps > 0 || budget.memory > 0)
+}
+
+session_needs_serial_pipeline :: proc "contextless" (s: ^Query_Session, budget: tape.Budget) -> bool {
+	return s != nil && s.lang == .Sql && s.sql_prog != nil && s.sql_prog.exec_mode == .Pipeline && (budget.steps > 0 || budget.memory > 0)
+}
 
 Session_Exec_Options :: struct {
 	read:                  tape.Options,
@@ -70,11 +206,19 @@ session_make_exec_opts :: proc(
 
 	switch s.lang {
 	case .Jsonpath:
+		sp_hint := &plan.hints.split if plan != nil else nil
+		has_each := !s.want_paths && sp_hint != nil && sp_hint.kind == .Stream
 		eopts.eval = session_eval_jp_doc
+		eopts.eval_each = session_eval_jp_each if has_each else nil
+		eopts.eval_each_ctx = worker if has_each else nil
+		eopts.fast_json_each = s.fast_json if (has_each && !sp_hint.has_each) else .None
 
 	case .Sql:
 		has_each := s.sql_prog != nil && s.sql_prog.doc_plan.hints.split.kind == .Stream
-		has_pred := plan != nil && plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional)
+		fold_h := &plan.hints.fold if plan != nil else nil
+		has_fold_total := fold_h != nil && (fold_h.kind == .Count || fold_h.kind == .Count_If)
+		has_pred := plan != nil && ((plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional)) ||
+			(fold_h != nil && fold_h.kind == .Count_If && !query.conditional_has_fast_pred(fold_h.pred)))
 		is_par_grp := s.sql_prog != nil && sql.is_parallel_algebraic_group(s.sql_prog) && !opts.disable_workers
 		is_par_topk := s.sql_prog != nil && sql.is_parallel_topk(s.sql_prog) && !opts.disable_workers
 		is_par_lim := s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers
@@ -87,6 +231,7 @@ session_make_exec_opts :: proc(
 		}
 		eopts.eval_each = session_eval_sql_each if has_each else nil
 		eopts.eval_each_ctx = worker if has_each else nil
+		eopts.emit_total = session_emit_sql_total if has_fold_total else nil
 		eopts.pred_eval = session_eval_sql_pred if has_pred else nil
 		eopts.pred_ctx = s if has_pred else nil
 		eopts.pred_eval_worker = session_eval_sql_pred_worker if (has_pred && !opts.disable_workers) else nil
@@ -97,12 +242,14 @@ session_make_exec_opts :: proc(
 
 	case .Jq:
 		sp_hint := &plan.hints.split if plan != nil else nil
+		fold_hint := &plan.hints.fold if plan != nil else nil
 		has_count := s.each_prog != nil && sp_hint != nil && sp_hint.kind == .Length && sp_hint.has_each
+		has_total := (sp_hint != nil && sp_hint.kind == .Length) || (fold_hint != nil && (fold_hint.kind == .Count || fold_hint.kind == .Count_If))
 		eopts.eval = session_eval_jq_doc
 		eopts.eval_each = session_eval_jq_each if s.each_prog != nil else nil
 		eopts.eval_each_ctx = worker if s.each_prog != nil else nil
 		eopts.eval_each_count = session_eval_jq_each_count if has_count else nil
-		eopts.emit_spine_length = session_emit_jq_spine_length if (sp_hint != nil && sp_hint.kind == .Length) else nil
+		eopts.emit_total = session_emit_jq_total if has_total else nil
 		eopts.pred_eval = session_eval_jq_pred if s.pred_prog != nil else nil
 		eopts.pred_ctx = s if s.pred_prog != nil else nil
 		eopts.pred_eval_worker = session_eval_jq_pred_worker if (s.pred_prog != nil && !opts.disable_workers) else nil
@@ -127,8 +274,12 @@ session_record_direct_outcome :: proc(s: ^Query_Session, res: engine.Exec_Result
 		m.total_emitted += res.emitted
 	}
 	if res.has_last {
-		m.has_last = true
-		m.last_falsy = res.last_falsy
+		last_key := Order_Key{file_idx = fidx, lo = u64(len(src)), rec_idx = res.records}
+		if !m.has_last || !order_key_lt(last_key, m.last_key) {
+			m.has_last = true
+			m.last_key = last_key
+			m.last_falsy = res.last_falsy
+		}
 	}
 	if res.emitted > 0 && m.has_last_rec && m.last_was_err {
 		if m.last_rec_key.file_idx < fidx || (m.last_rec_key.file_idx == fidx && ((res.records > 0 && m.last_rec_key.rec_idx < res.records - 1) || (m.last_rec_hi > 0 && m.last_rec_hi < u64(len(src)) && len(bytes.trim_space(src[m.last_rec_hi:])) > 0))) {
@@ -253,26 +404,6 @@ session_execute_bytes :: proc(
 	if s.lang == .Sql {
 		worker.sql_run.topk_verified_partial = nil
 		worker.sql_run.topk_verified_format = nil
-		if sql.is_metadata_count_star(s.sql_prog) &&
-		   eff_dec.framing == .Elements &&
-		   !eff_dec.keep_facts &&
-		   !eff_dec.keep_origins &&
-		   s.budget.steps == 0 &&
-		   !opts.skip_bad {
-			n, supported, cerr := engine.count_rows(src, eff_dec.spec, opts.read, s.budget_alloc)
-			if supported {
-				if cerr != nil {
-					_, is_oom := cerr.(runtime.Allocator_Error)
-					return {err = .No_Memory if is_oom else .Read_Error, read_err = cerr}
-				}
-				if fend := sql.run_feed_count_star(&worker.sql_run, n); fend != .Done {
-					ee := finish_sql_run_end(worker, fend, .None)
-					session_merge_outcome(s, worker, {file_idx = opts.file_index, lo = 0, rec_idx = 0}, ee, false)
-					return {err = ee}
-				}
-				return {records = n}
-			}
-		}
 	}
 	is_par_lim := s.lang == .Sql && s.sql_prog != nil && sql.is_parallel_stream_limit(s.sql_prog) && !opts.disable_workers && dec.parallel && dec.kind == .Records_Parallel
 	if is_par_lim && s.track_exit_status {

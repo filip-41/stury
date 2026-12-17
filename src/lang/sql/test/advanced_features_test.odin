@@ -16,7 +16,7 @@ from_input_uris_and_derived_subqueries :: proc(t: ^testing.T) {
 	// Quoted URI table refs record `is_uri = true` in `plan.aux`.
 	{
 		prog, cerr := sql.compile(`SELECT u.name, o.total FROM 'users.json' AS u JOIN 'orders.csv' AS o ON u.id = o.uid ORDER BY u.name`)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 
 		testing.expect_value(t, len(prog.plan.aux), 2)
@@ -108,7 +108,7 @@ unnest_and_lateral_queries :: proc(t: ^testing.T) {
 	// 5. Demand_Path propagation backward through UNNEST(o.items): demands `[.id, .items[].sku]`.
 	{
 		prog, cerr := sql.compile(`SELECT o.id, it.sku FROM input o, UNNEST(o.items) AS it`)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 
 		testing.expect_value(t, prog.plan.main.mode, query.Demand_Mode.Partial)
@@ -176,7 +176,7 @@ joins_right_full_cross_using_and_frozen_concurrent :: proc(t: ^testing.T) {
 			`SELECT o.oid, u.name FROM input o LEFT JOIN users u ON o.uid = u.id`,
 			{aux_names = {"users"}},
 		)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 
 		users_json := `[{"id":1,"name":"ada"},{"id":2,"name":"grace"},{"id":3,"name":"linus"}]`
@@ -198,7 +198,7 @@ joins_right_full_cross_using_and_frozen_concurrent :: proc(t: ^testing.T) {
 		}
 
 		cache, cend := sql.shared_join_cache_build(prog, load_users, &udoc, {}, context.allocator)
-		testing.expect_value(t, cend, sql.Run_End.Done)
+		testing.expect_value(t, cend, query.Run_End.Done)
 		testing.expect(t, cache != nil)
 		defer sql.shared_join_cache_destroy(cache)
 
@@ -267,7 +267,7 @@ aggregates_scalar_date_json_functions_and_params :: proc(t: ^testing.T) {
 			`SELECT name FROM input WHERE score >= $min_score`,
 			{visible_vars = {"min_score"}},
 		)
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(prog)
 		testing.expect_value(t, len(prog.referenced_vars), 1)
 		if len(prog.referenced_vars) == 1 {
@@ -384,7 +384,7 @@ guardrails_and_self_embedded_sql :: proc(t: ^testing.T) {
 	// 4. Plan.embeds populated.
 	{
 		p, cerr := sql.compile(`SELECT * FROM ~sql('SELECT id FROM input')`, {embed = &reg})
-		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
 		defer sql.destroy_program(p)
 		testing.expect_value(t, len(p.plan.embeds), 1)
 		if len(p.plan.embeds) == 1 {

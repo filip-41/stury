@@ -684,3 +684,76 @@ cli_each_default_compact_json_and_jsonc_json5_streams :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(rc.stderr, "Unfinished input"), "args=%v stderr=%q", tc, rc.stderr)
 	}
 }
+
+@(test)
+cli_fold_and_f3_piped_ndjson_parallel :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. jq -s structural fold: length, first, last, .[i], Count_If, invalid trailing bytes, -e, type-error fallback, --dups refuse, --max-steps.
+	nd := "{\"id\":0,\"x\":2,\"s\":\"bad\"}\n{\"id\":1,\"x\":10,\"s\":\"ok\"}\n{\"id\":2,\"x\":7,\"s\":\"nope\"}\n{\"id\":3,\"x\":1,\"s\":\"ok\"}\n{\"id\":4,\"x\":9,\"s\":\"ok\"}\n"
+	{
+		r := invoke_str({"--explain", "-s", "length"}, nd); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "5\n")
+		testing.expect(t, strings.contains(r.stderr, "route: fold (hint=fold"), r.stderr)
+
+		r_bad := invoke_str({"-s", "first"}, "{\"a\":1}\n{bad\n"); defer run_out_destroy(&r_bad)
+		testing.expect(t, r_bad.code != 0)
+		testing.expect_value(t, r_bad.stdout, "")
+
+		r_emp_f := invoke_str({"-s", "-e", "first"}, ""); defer run_out_destroy(&r_emp_f)
+		testing.expect_value(t, r_emp_f.code, 1)
+		testing.expect_value(t, r_emp_f.stdout, "null\n")
+
+		r_emp_l := invoke_str({"-s", "-e", "length"}, ""); defer run_out_destroy(&r_emp_l)
+		testing.expect_value(t, r_emp_l.code, 0)
+		testing.expect_value(t, r_emp_l.stdout, "0\n")
+
+		r_taint := invoke_pipe_stdin(t, {"-s", "map(select(.x > 5)) | length"}, transmute([]u8)string("{\"x\":10}\n123\n"))
+		defer run_out_destroy(&r_taint)
+		testing.expect_value(t, r_taint.code, 5)
+		testing.expect_value(t, r_taint.stdout, "")
+
+		r_dup := invoke_str({"--dups", "refuse", "-s", "length"}, "{\"a\":1,\"a\":2}\n"); defer run_out_destroy(&r_dup)
+		testing.expect(t, r_dup.code != 0)
+		testing.expect_value(t, r_dup.stdout, "")
+
+		r_steps := invoke_str({"--explain", "--max-steps", "100", "-s", "length"}, nd); defer run_out_destroy(&r_steps)
+		testing.expect_value(t, r_steps.code, 0)
+		testing.expect_value(t, r_steps.stdout, "5\n")
+		testing.expect(t, !strings.contains(r_steps.stderr, "route: fold"), r_steps.stderr)
+	}
+
+	// 2. F3: piped NDJSON > 64 KiB with --jsonpath and --sql (order parity vs --threads 1, LIMIT/OFFSET, -e, parse error line numbers).
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	for i in 0 ..< 2000 {
+		fmt.sbprintf(&sb, "{{\"id\":%d,\"v\":%d,\"flag\":%s,\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n", i, i % 13, "true" if i % 2 == 0 else "false")
+	}
+	big_nd := transmute([]u8)strings.to_string(sb)
+	testing.expect(t, len(big_nd) > 100_000)
+
+	{
+		rp := invoke_pipe_stdin(t, {"--from", "ndjson", "--jsonpath", "$.id"}, big_nd); defer run_out_destroy(&rp)
+		rs := invoke_pipe_stdin(t, {"--threads", "1", "--from", "ndjson", "--jsonpath", "$.id"}, big_nd); defer run_out_destroy(&rs)
+		testing.expect_value(t, rp.code, 0)
+		testing.expect_value(t, rs.code, 0)
+		testing.expect_value(t, rp.stdout, rs.stdout)
+
+		re := invoke_pipe_stdin(t, {"-e", "--from", "ndjson", "--jsonpath", "$.flag"}, big_nd); defer run_out_destroy(&re)
+		testing.expect_value(t, re.code, 1)
+
+		rsp := invoke_pipe_stdin(t, {"-c", "--from", "ndjson", "--sql", "SELECT id, v FROM _ WHERE v > 9"}, big_nd); defer run_out_destroy(&rsp)
+		rss := invoke_pipe_stdin(t, {"-c", "--threads", "1", "--from", "ndjson", "--sql", "SELECT id, v FROM _ WHERE v > 9"}, big_nd); defer run_out_destroy(&rss)
+		testing.expect_value(t, rsp.code, 0)
+		testing.expect_value(t, rss.code, 0)
+		testing.expect_value(t, rsp.stdout, rss.stdout)
+
+		rlp := invoke_pipe_stdin(t, {"-c", "--from", "ndjson", "--sql", "SELECT id FROM _ WHERE id >= 1500 LIMIT 3 OFFSET 2"}, big_nd); defer run_out_destroy(&rlp)
+		rls := invoke_pipe_stdin(t, {"-c", "--threads", "1", "--from", "ndjson", "--sql", "SELECT id FROM _ WHERE id >= 1500 LIMIT 3 OFFSET 2"}, big_nd); defer run_out_destroy(&rls)
+		testing.expect_value(t, rlp.code, 0)
+		testing.expect_value(t, rls.code, 0)
+		testing.expect_value(t, rlp.stdout, rls.stdout)
+		testing.expect_value(t, rlp.stdout, "{\"id\":1502}\n{\"id\":1503}\n{\"id\":1504}\n")
+	}
+}

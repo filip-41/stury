@@ -89,7 +89,7 @@ run_xpath_css_query :: proc(
 	}
 	defer if !fast_exit {
 		if xp_prog != nil { stury.xpath_destroy(xp_prog) }
-		if css_handle != nil { css_prov.destroy(css_prov.ctx, css_handle, alloc) }
+		if css_handle != nil { css_prov.destroy(css_handle, alloc) }
 	}
 
 	xml_sc_cache: Schema_Cache
@@ -255,7 +255,7 @@ run_xpath_css_query :: proc(
 		} else {
 			steps := file_o.budget.steps
 			steps_ptr := &steps if file_o.budget.steps > 0 else nil
-			end := css_prov.run(css_prov.ctx, {
+			end := css_prov.run({
 				handle          = css_handle,
 				h               = &w.h,
 				input           = doc_val,

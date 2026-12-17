@@ -84,26 +84,21 @@ query_route :: proc(
 	read: tape.Options,
 	budget: tape.Budget,
 	src_len: int,
+	avail_callbacks: engine.Avail_Callbacks,
 	disable_direct_extra := false,
-	has_pred_cb := false,
 	serial_eval_ctx := true,
-	disable_spine_parallel := false,
 	where_mode := false,
 ) -> (eff_read: tape.Options, dec: engine.Decision) {
 	eff_read = read
 	eff_read.budget = tape.merge_budget(read.budget, budget)
-	route_opts := engine.Route_Options {
-		runner                    = eff_read.runner,
-		dups                      = eff_read.dups,
+	dec = engine.decide(plan, spec, framing, build_route_options({
+		read                      = eff_read,
 		input_bytes               = src_len,
 		where_mode                = where_mode,
 		serial_eval_ctx           = serial_eval_ctx,
-		allow_rerun_whole         = true,
-		disable_projection_direct = disable_direct_extra || eff_read.budget.steps > 0 || eff_read.budget.memory > 0,
-		disable_spine_parallel    = disable_spine_parallel,
-		disable_conditional_whole = !has_pred_cb && plan != nil && !query.conditional_has_fast_pred(&plan.hints.conditional),
-	}
-	dec = engine.decide(plan, spec, framing, route_opts)
+		disable_projection_direct = disable_direct_extra,
+		avail_callbacks           = avail_callbacks,
+	}))
 	return
 }
 
@@ -207,10 +202,9 @@ jq_run :: proc(
 		opts.read,
 		opts.budget,
 		len(eff_src),
+		session_avail_callbacks(&s, &prog.plan.contract),
 		disable_direct_extra = opts.want_paths || opts.cancel != nil || len(opts.vars) > 0 || len(opts.aux) > 0 || opts.hooks.value_emit != nil,
-		has_pred_cb = s.pred_prog != nil,
 		serial_eval_ctx = serial_eval,
-		disable_spine_parallel = s.each_prog == nil && prog.plan.contract.hints.split.kind != .Length,
 		where_mode = opts.want_paths,
 	)
 	if track_stats {
@@ -304,7 +298,7 @@ jsonpath_eval :: proc(
 	// Direct projection does not compute RFC 9535 normalized paths or enforce evaluator step/heap budgets.
 	serial_eval := opts.want_paths || merged_budget.memory > 0 || merged_budget.steps > 0
 	t_plan := engine.stats_tick_now() if track_stats else {}
-	eff_read, dec := query_route(&prog.plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), disable_direct_extra = opts.want_paths || opts.hooks.value_emit != nil, serial_eval_ctx = serial_eval, disable_spine_parallel = true, where_mode = opts.want_paths)
+	eff_read, dec := query_route(&prog.plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), jsonpath_avail_callbacks(prog, opts.want_paths), disable_direct_extra = opts.want_paths || opts.hooks.value_emit != nil, serial_eval_ctx = serial_eval, where_mode = opts.want_paths)
 	if track_stats {
 		opts.stats.plan_ms += engine.stats_tick_ms(t_plan)
 	}
@@ -416,7 +410,7 @@ sql_eval :: proc(
 	can_par_pipe := sql_is_parallel_pipeline(prog)
 	serial_eval := opts.want_paths || (prog.exec_mode == .Pipeline && !can_par_pipe) || (s.has_aux && s.sql_shared_joins == nil) || opts.embed_host != nil || merged_budget.memory > 0 || merged_budget.steps > 0
 	t_plan := engine.stats_tick_now() if track_stats else {}
-	eff_read, dec := query_route(plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), disable_direct_extra = opts.want_paths || opts.cancel != nil || opts.hooks.value_emit != nil, has_pred_cb = true, serial_eval_ctx = serial_eval, where_mode = opts.want_paths)
+	eff_read, dec := query_route(plan, spec, opts.framing, opts.read, opts.budget, len(eff_src), session_avail_callbacks(&s, plan), disable_direct_extra = opts.want_paths || opts.cancel != nil || opts.hooks.value_emit != nil, serial_eval_ctx = serial_eval, where_mode = opts.want_paths)
 	if track_stats {
 		opts.stats.plan_ms += engine.stats_tick_ms(t_plan)
 	}
@@ -607,15 +601,13 @@ xpath_eval :: proc(
 // Evaluates compiled XPath 1.0 `prog` against an already-built `doc` on caller-owned `h`,
 // invoking `emit(emit_ctx, v)` for each result value (callback owns `v` and must release it).
 // `opts.read` is ignored because `doc` is already built.
-Xpath_Value_Emit_Proc :: #type proc(ctx: rawptr, v: query.Value) -> bool
-
 @(require_results)
 xpath_eval_doc :: proc(
 	prog: ^Xpath_Program,
 	h: ^query.Heap,
 	doc: ^tape.Document,
 	d_block: ^query.Doc_Block,
-	emit: Xpath_Value_Emit_Proc,
+	emit: query.Embed_Emit_Proc,
 	emit_ctx: rawptr = nil,
 	opts := Query_Options{},
 ) -> (err: Query_Error, msg: string) {

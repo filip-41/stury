@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:math"
 import "core:strconv"
 import "core:strings"
+import "stury:lib/query"
 
 // W3C XPath 1.0 recursive-descent parser and compiler (`compile`).
 
@@ -20,7 +21,7 @@ Parser :: struct {
 	steps:          [dynamic]Step,
 	preds:          [dynamic]Expr_Id,
 	args:           [dynamic]Expr_Id,
-	err:            Compile_Error,
+	err:            query.Compile_Error,
 	alloc:          runtime.Allocator,
 }
 
@@ -35,7 +36,7 @@ seal_slice :: proc(d: ^[dynamic]$T, alloc: runtime.Allocator) -> (out: []T, err:
 }
 
 @(require_results)
-compile :: proc(src: string, opts := Compile_Options{}, allocator := context.allocator) -> (prog: ^Program, err: Compile_Error) {
+compile :: proc(src: string, opts := Compile_Options{}, allocator := context.allocator) -> (prog: ^Program, err: query.Compile_Error) {
 	max_d := min(opts.max_depth, MAX_COMPILE_DEPTH) if opts.max_depth > 0 else DEFAULT_MAX_DEPTH
 	src_clone, serr := strings.clone(src, allocator)
 	if serr != nil {
@@ -142,7 +143,7 @@ compile :: proc(src: string, opts := Compile_Options{}, allocator := context.all
 }
 
 @(private = "file")
-fail :: proc "contextless" (p: ^Parser, kind: Compile_Error_Kind, offset: int, msg: string) -> Expr_Id {
+fail :: proc "contextless" (p: ^Parser, kind: query.Compile_Error_Kind, offset: int, msg: string) -> Expr_Id {
 	if p.err.kind == .None {
 		p.err = {kind = kind, offset = offset, message = msg}
 	}

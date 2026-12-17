@@ -13,7 +13,7 @@ import "stury:lib/query"
 // column nodes. Only called when `prog.plan.hints.column_agg` is active.
 
 @(private = "file", cold, require_results)
-decode_batch_string_slow :: #force_no_inline proc(run: ^Run, format: ^tape.Format, src: []u8, n: tape.Node) -> (query.Value, Run_End) {
+decode_batch_string_slow :: #force_no_inline proc(run: ^Run, format: ^tape.Format, src: []u8, n: tape.Node) -> (query.Value, query.Run_End) {
 	h := run.h
 	alloc := query.heap_allocator(h)
 	buf: [1024]u8 = ---
@@ -38,7 +38,7 @@ decode_batch_string_slow :: #force_no_inline proc(run: ^Run, format: ^tape.Forma
 }
 
 @(private = "file", cold, require_results)
-parse_batch_number_str :: #force_no_inline proc(run: ^Run, s: string) -> (query.Value, Run_End) {
+parse_batch_number_str :: #force_no_inline proc(run: ^Run, s: string) -> (query.Value, query.Run_End) {
 	v, vok, st := query.parse_number(run.h, s)
 	if st != .Ok {
 		return query.ABSENT, map_heap_end(run.h)
@@ -51,12 +51,12 @@ parse_batch_number_str :: #force_no_inline proc(run: ^Run, s: string) -> (query.
 }
 
 @(private, require_results)
-column_batch_scalar :: #force_inline proc(run: ^Run, batch: ^tape.Column_Batch, col, row: int) -> (query.Value, Run_End) #no_bounds_check {
+column_batch_scalar :: #force_inline proc(run: ^Run, batch: ^tape.Column_Batch, col, row: int) -> (query.Value, query.Run_End) #no_bounds_check {
 	return column_batch_scalar_node(run, batch.format, batch.src, batch.cols[col][row])
 }
 
 @(private, require_results)
-column_batch_scalar_node :: #force_inline proc(run: ^Run, format: ^tape.Format, src: []u8, n: tape.Node) -> (query.Value, Run_End) {
+column_batch_scalar_node :: #force_inline proc(run: ^Run, format: ^tape.Format, src: []u8, n: tape.Node) -> (query.Value, query.Run_End) {
 	#partial switch n.kind {
 	case .Null:
 		return query.NULL, .Done
@@ -116,7 +116,7 @@ column_batch_resolve :: proc(batch: ^tape.Column_Batch, name: string, ci: bool) 
 // Copies a borrowed `.String`/`.Bytes` batch scalar into heap storage in-place
 // so long-lived group keys and MIN/MAX winners outlive the current batch slab.
 @(private = "file", require_results)
-detach_borrowed_scalar :: #force_inline proc(h: ^query.Heap, v: ^query.Value) -> Run_End {
+detach_borrowed_scalar :: #force_inline proc(h: ^query.Heap, v: ^query.Value) -> query.Run_End {
 	if v.held {
 		return .Done
 	}
@@ -141,7 +141,7 @@ detach_borrowed_scalar :: #force_inline proc(h: ^query.Heap, v: ^query.Value) ->
 // `col_agg_expr_ok` restricts SELECT/HAVING/ORDER BY column references to group
 // columns, so non-group columns are never read from `sample_rows`.
 @(private = "file", require_results)
-column_batch_sample_row :: proc(run: ^Run, names: []string, group_idx: []int, keys: []query.Value) -> (query.Value, Run_End) {
+column_batch_sample_row :: proc(run: ^Run, names: []string, group_idx: []int, keys: []query.Value) -> (query.Value, query.Run_End) {
 	h := run.h
 	obj, ost := query.make_object(h, len(group_idx))
 	if ost != .Ok {
@@ -216,7 +216,7 @@ read_batch_agg_args :: #force_inline proc(
 	row: int,
 	arg_scratch: []query.Value,
 	any_arg_held: ^bool,
-) -> Run_End #no_bounds_check {
+) -> query.Run_End #no_bounds_check {
 	for asp, ai in hint.aggs {
 		arg_scratch[ai] = query.ABSENT
 		if asp.kind == .Count_Star {
@@ -239,7 +239,7 @@ read_batch_agg_args :: #force_inline proc(
 }
 
 @(private = "file", require_results)
-merge_partial_dict_acc :: proc(run: ^Run, dacc, sacc: ^Agg_Acc) -> Run_End {
+merge_partial_dict_acc :: proc(run: ^Run, dacc, sacc: ^Agg_Acc) -> query.Run_End {
 	h := run.h
 	switch dacc.spec.kind {
 	case .Count_Star, .Count:
@@ -324,7 +324,7 @@ merge_partial_dict_acc :: proc(run: ^Run, dacc, sacc: ^Agg_Acc) -> Run_End {
 }
 
 @(private = "file", require_results)
-i128_to_query_value_checked :: #force_inline proc(h: ^query.Heap, v: i128) -> (query.Value, Run_End) {
+i128_to_query_value_checked :: #force_inline proc(h: ^query.Heap, v: i128) -> (query.Value, query.Run_End) {
 	qv, st := i128_to_query_value(h, v)
 	if st != .Ok {
 		return query.ABSENT, map_heap_end(h)
@@ -358,7 +358,7 @@ try_feed_dict_partial :: proc(
 	batch: ^tape.Column_Batch,
 	group_idx, agg_idx: []int,
 	arg_scratch: []query.Value,
-) -> (done_all: bool, resume_row: int, end: Run_End) {
+) -> (done_all: bool, resume_row: int, end: query.Run_End) {
 	if len(group_idx) != 1 || batch.dicts == nil {
 		return false, 0, .Done
 	}
@@ -559,7 +559,7 @@ try_feed_dict_partial :: proc(
 	for id, slot in partial_ids {
 		kv := query.NULL
 		if id != tape.DICT_NULL_ID {
-			kend: Run_End
+			kend: query.Run_End
 			kv, kend = column_batch_scalar_node(run, batch.format, batch.src, d.nodes[id])
 			if kend != .Done {
 				return false, 0, kend
@@ -614,7 +614,7 @@ try_feed_dict_partial :: proc(
 	return !bypassed, next_row, .Done
 }
 
-feed_column_batch :: proc(run: ^Run, batch: ^tape.Column_Batch) -> Run_End {
+feed_column_batch :: proc(run: ^Run, batch: ^tape.Column_Batch) -> query.Run_End {
 	h := run.h
 	s := run.prog.stmt
 	hint := &run.prog.plan.hints.column_agg

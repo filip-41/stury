@@ -177,9 +177,9 @@ cross_format_joins_and_partial_pruning :: proc(t: ^testing.T) {
 		testing.expect(t, ok)
 		defer query.destroy_plan(&plan)
 
-		ud, uok := query.aux_demand_for(&plan, "users")
+		ud, uok := query.aux_named_for(&plan, "users")
 		testing.expect(t, uok)
-		testing.expect_value(t, ud.mode, query.Demand_Mode.Partial)
+		testing.expect_value(t, ud.demand.mode, query.Demand_Mode.Partial)
 
 		aux := []engine.Aux_Source{
 			{
@@ -305,9 +305,9 @@ cross_format_joins_and_partial_pruning :: proc(t: ^testing.T) {
 		defer query.destroy_plan(&plan)
 
 		// Unused aux stays `.None`.
-		un_dem, un_ok := query.aux_demand_for(&plan, "unused")
+		un_dem, un_ok := query.aux_named_for(&plan, "unused")
 		testing.expect(t, un_ok)
-		testing.expect_value(t, un_dem.mode, query.Demand_Mode.None)
+		testing.expect_value(t, un_dem.demand.mode, query.Demand_Mode.None)
 
 		aux := []engine.Aux_Source{
 			{name = "org", src = xml_org, spec = xml.Spec.Xml, framing = .Single},

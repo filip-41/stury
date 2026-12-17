@@ -50,7 +50,7 @@ eval_sql_expect :: proc(
 	aux_src := "",
 ) -> bool {
 	prog, cerr := sql.compile(q, copts)
-	defer sql.destroy_compile_error(&cerr)
+	defer query.destroy_compile_error(&cerr)
 	if cerr.kind != .None {
 		return false
 	}
