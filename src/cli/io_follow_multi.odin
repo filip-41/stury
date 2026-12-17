@@ -117,23 +117,14 @@ follow_scan_glob_dir :: proc(
 		if e.kind != .Dir && e.kind != .File {
 			continue
 		}
-		rel := e.name
-		rel_owned := false
-		if rel_prefix != "" {
-			r, rerr := strings.concatenate({rel_prefix, "/", e.name}, alloc)
-			if rerr != nil {
-				continue
-			}
-			rel = r
-			rel_owned = true
-		}
+		rel, rel_owned := join_rel(rel_prefix, e.name, alloc)
 		defer if rel_owned { delete(rel, alloc) }
 
 		if e.kind == .Dir {
 			if !recursive || is_vcs_dir(e.name) {
 				continue
 			}
-			if len(o.globs) > 0 && last_negated(o.globs[:], rel, true, DEFAULT_IGNORE_CASE) {
+			if len(o.globs) > 0 && last_negated(o.globs[:], rel) {
 				continue
 			}
 			child_dir, cderr := strings.concatenate({dir, sep, e.name}, alloc)
@@ -187,16 +178,12 @@ follow_scan_targets :: proc(
 	for t in targets {
 		switch t.kind {
 		case .Literal_File:
-			if fi, serr := os.stat(t.raw, alloc); serr == nil {
-				is_dir := fi.type == .Directory
-				os.file_info_delete(fi, alloc)
-				if !is_dir && follow_file_acceptable(o, t.raw, alloc) {
-					append_cloned(out, t.raw, alloc)
-				}
+			if is_dir, ok := stat_is_dir(t.raw, alloc); ok && !is_dir && follow_file_acceptable(o, t.raw, alloc) {
+				append_cloned(out, t.raw, alloc)
 			}
 		case .Directory:
 			named := [1]string{t.raw}
-			wr := walk_paths(named[:], o.globs[:], o.has_from, o.from_spec, o.from_framing, !o.no_ignore, alloc, o.seq, false, o.project_config, true, false, .None, o.raw_input || (o.has_from && len(o.globs) > 0))
+			wr := walk_paths(named[:], o.globs[:], o.has_from, o.from_spec, o.from_framing, !o.no_ignore, alloc, o.seq, false, o.project_config, false, .None, o.raw_input || (o.has_from && len(o.globs) > 0))
 			for p in wr.files {
 				if p not_in wr.unlisted && follow_file_acceptable(o, p, alloc) {
 					append_cloned(out, p, alloc)

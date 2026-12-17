@@ -22,11 +22,13 @@ Count_Rec_Job :: struct {
 
 @(private = "file")
 Rec_Emit_Ctx :: struct {
-	slot:          ^Coarse_Chunk_Slot,
-	flushed:       int,
-	pending_items: u64,
-	pending_recs:  u64,
-	coalesce:      bool,
+	slot:               ^Coarse_Chunk_Slot,
+	flushed:            int,
+	pending_items:      u64,
+	pending_recs:       u64,
+	coalesce:           bool,
+	pending_has_last:   bool,
+	pending_last_falsy: bool,
 }
 
 @(private = "file")
@@ -54,21 +56,48 @@ Coarse_Rec_Job :: struct {
 }
 
 @(private = "file")
+push_coarse_event :: proc(slot: ^Coarse_Chunk_Slot, ev: Coarse_Event) -> bool {
+	if _, aerr := append(&slot.events, ev); aerr != nil {
+		slot.err, slot.read_err = .No_Memory, aerr
+		return false
+	}
+	return true
+}
+
+@(private = "file")
 flush_rec_pending :: proc(ec: ^Rec_Emit_Ctx) -> bool {
-	if len(ec.slot.out_buf) > ec.flushed {
-		if _, aerr := append(&ec.slot.events, Coarse_Event{kind = .Emit_Slice, off = ec.flushed, sz = len(ec.slot.out_buf) - ec.flushed, count = ec.pending_items, recs = ec.pending_recs}); aerr != nil {
-			ec.slot.err, ec.slot.read_err = .No_Memory, aerr
-			return false
-		}
-		ec.flushed, ec.pending_items, ec.pending_recs = len(ec.slot.out_buf), 0, 0
+	if len(ec.slot.out_buf) > ec.flushed || ec.pending_items > 0 {
+		push_coarse_event(ec.slot, {kind = .Emit_Slice, has_last = ec.pending_has_last, last_falsy = ec.pending_last_falsy, off = ec.flushed, sz = len(ec.slot.out_buf) - ec.flushed, count = ec.pending_items, recs = ec.pending_recs}) or_return
+		ec.flushed, ec.pending_items, ec.pending_recs, ec.pending_has_last, ec.pending_last_falsy = len(ec.slot.out_buf), 0, 0, false, false
 	} else if ec.pending_recs > 0 {
-		if _, aerr := append(&ec.slot.events, Coarse_Event{kind = .Ack_Recs, recs = ec.pending_recs}); aerr != nil {
-			ec.slot.err, ec.slot.read_err = .No_Memory, aerr
-			return false
-		}
+		push_coarse_event(ec.slot, {kind = .Ack_Recs, recs = ec.pending_recs}) or_return
 		ec.pending_recs = 0
 	}
 	return true
+}
+
+@(private = "file")
+fail_coarse_chunk :: proc(ec: ^Rec_Emit_Ctx, err: Exec_Error, rerr: tape.Error = nil, tainted := false) -> bool {
+	if len(ec.slot.events) > 0 && !flush_rec_pending(ec) {
+		return true
+	}
+	ec.slot.err = err
+	if rerr != nil {
+		ec.slot.read_err = rerr
+	}
+	if tainted {
+		ec.slot.tainted = true
+	}
+	return true
+}
+
+@(private = "file")
+next_seq_pos :: proc "contextless" (src: []u8, pos, hi: u64) -> u64 {
+	p := pos
+	for p < hi && src[p] != 0x1e {
+		p += 1
+	}
+	return p
 }
 
 @(private = "file")
@@ -116,33 +145,28 @@ record_discard :: #force_inline proc "contextless" (j: ^Coarse_Rec_Job, lo: u64,
 }
 
 @(private = "file")
-drain_coarse_slot :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: tape.Record_Chunk) -> bool {
+drain_coarse_slot :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: tape.Record_Chunk) -> (cont: bool) {
 	opts := j.opts
 	res := &j.res
 	has_next := c.hi < u64(len(j.src))
-	if slot.err == .No_Memory {
+	defer if !cont && !j.has_discard {
 		record_discard(j, c.hi, has_next)
+	}
+	if slot.err == .No_Memory {
 		res.err, res.read_err = .No_Memory, slot.read_err
 		return false
 	}
 	if len(slot.events) == 0 {
 		res.records += slot.records
-		if len(slot.out_buf) > 0 {
-			if !emit_bytes(opts.emit, slot.out_buf[:]) {
-				record_discard(j, c.hi, has_next)
-				res.err = .Stopped
-				return false
-			}
-			res.emitted += slot.emitted_items
+		if !emit_coarse_slot_buf(slot, true, opts.emit, res) {
+			return false
 		}
 		if slot.err != .None {
-			record_discard(j, c.hi, has_next)
 			res.err, res.read_err, res.write_err = slot.err, slot.read_err, slot.write_err
 			return false
 		}
 		if opts.workers.merge != nil {
 			if merr := merge_coarse_slot_worker(slot, opts); merr != .None {
-				record_discard(j, c.hi, has_next)
 				res.err = merr
 				return false
 			}
@@ -158,13 +182,16 @@ drain_coarse_slot :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: tape.
 		switch ev.kind {
 		case .Emit_Slice:
 			res.records += ev.recs
-			if ev.sz > 0 {
+			if ev.sz > 0 || ev.count > 0 {
 				if !emit_bytes(opts.emit, slot.out_buf[ev.off:][:ev.sz]) {
-					record_discard(j, c.hi, has_next)
 					res.err = .Stopped
 					return false
 				}
 				res.emitted += ev.count
+				if ev.has_last {
+					res.has_last = true
+					res.last_falsy = ev.last_falsy
+				}
 			}
 		case .Ack_Recs:
 			res.records += ev.recs
@@ -174,31 +201,31 @@ drain_coarse_slot :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: tape.
 				return false
 			}
 		case .Tainted_Rec:
-			if opts.workers.merge != nil {
-				if merr := merge_coarse_slot_worker(slot, opts); merr != .None {
-					record_discard(j, c.hi, has_next)
-					res.err = merr
-					return false
-				}
+			if !is_cond {
+				// Bubble `.Tainted` with `res.emitted == 0` so `exec_records` reruns the full stream whole.
+				res.err, res.tainted = .Tainted, true
+				return false
 			}
 			rec_idx := res.records
 			res.records += 1
 			raw := record_slice(j.src, ev.rec)
 			if res.emitted == 0 && (opts.rerun_whole_on_taint || j.dec.rerun_safe) && can_build_single_record(j.dec, raw) {
-				fb_opts := opts^
-				if is_cond {
-					fb_opts.fast_json = .None
+				if opts.workers.merge != nil {
+					if merr := merge_coarse_slot_worker(slot, opts); merr != .None {
+						res.err = merr
+						return false
+					}
 				}
+				fb_opts := opts^
+				fb_opts.fast_json = .None
 				sub := exec_single_record_whole(j.dec, raw, make_record_meta(opts, rec_idx, ev.rec, raw), &fb_opts)
 				merge_result(res, sub)
 				res.reran_whole = true
 				if sub.err != .None {
-					record_discard(j, c.hi, has_next)
 					return false
 				}
 				tainted_reran, tainted_rec = true, ev.rec
 			} else {
-				record_discard(j, c.hi, has_next)
 				res.err, res.tainted = .Tainted, true
 				return false
 			}
@@ -206,52 +233,39 @@ drain_coarse_slot :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: tape.
 	}
 	if tainted_reran {
 		if tainted_rec.hi < c.hi {
-			if is_cond {
-				tail_opts := opts^
-				tail_opts.runner = nil
-				tail_opts.read.runner = nil
-				tail_dec := j.dec^
-				tail_dec.parallel = false
-				tail_pos := tainted_rec.hi
-				if j.tf == .Seq {
-					for tail_pos < c.hi && j.src[tail_pos] != 0x1e {
-						tail_pos += 1
+			tail_opts := opts^
+			tail_opts.runner = nil
+			tail_opts.read.runner = nil
+			tail_dec := j.dec^
+			tail_dec.parallel = false
+			tail_pos := next_seq_pos(j.src, tainted_rec.hi, c.hi) if j.tf == .Seq else tainted_rec.hi
+			if tail_pos < c.hi {
+				// Slice from `tail_pos` so consumed prefixes released via `release_input` are never re-read.
+				tail_src := j.src[tail_pos:c.hi]
+				sub: Exec_Result
+				if j.tf == .Lines && j.jspec != .Json5 && len(tail_src) >= 3 && tail_src[0] == 0xEF && tail_src[1] == 0xBB && tail_src[2] == 0xBF {
+					sub = {err = .Read_Error, read_err = tape.Fault{at = tail_pos, kind = .Bad_Char}}
+				} else {
+					sub = exec_conditional_whole(j.plan, &tail_dec, tail_src, &tail_opts)
+					if sub.read_err != nil {
+						sub.read_err = adjust_err_offset(sub.read_err, tail_pos)
 					}
 				}
-				if tail_pos < c.hi {
-					// Slice from `tail_pos` so consumed prefixes released via `release_input` are never re-read.
-					tail_src := j.src[tail_pos:c.hi]
-					sub: Exec_Result
-					if j.tf == .Lines && j.jspec != .Json5 && len(tail_src) >= 3 && tail_src[0] == 0xEF && tail_src[1] == 0xBB && tail_src[2] == 0xBF {
-						sub = {err = .Read_Error, read_err = tape.Fault{at = tail_pos, kind = .Bad_Char}}
-					} else {
-						sub = exec_conditional_whole(j.plan, &tail_dec, tail_src, &tail_opts, start_pos = 0)
-						if sub.read_err != nil {
-							sub.read_err = adjust_err_offset(sub.read_err, tail_pos)
-						}
-					}
-					merge_result(res, sub)
-					if sub.err != .None {
-						record_discard(j, c.hi, has_next)
-						return false
-					}
+				merge_result(res, sub)
+				if sub.err != .None {
+					return false
 				}
-			} else if !finish_records_serial_tail(j.dec, j.src, c, tainted_rec.hi, j.tf, j.ro, j.dem, j.clear_partial, opts, res) {
-				record_discard(j, c.hi, has_next)
-				return false
 			}
 		}
 		coarse_chunk_slot_reset(slot)
 		return true
 	}
 	if slot.err != .None {
-		record_discard(j, c.hi, has_next)
 		res.err, res.read_err, res.write_err = slot.err, slot.read_err, slot.write_err
 		return false
 	}
 	if opts.workers.merge != nil {
 		if merr := merge_coarse_slot_worker(slot, opts); merr != .None {
-			record_discard(j, c.hi, has_next)
 			res.err = merr
 			return false
 		}
@@ -261,68 +275,11 @@ drain_coarse_slot :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: tape.
 }
 
 @(private = "file")
-finish_records_serial_tail :: proc(dec: ^Decision, src: []u8, c: tape.Record_Chunk, start_pos: u64, tf: tape.Framing, ro: tape.Options, dem: ^tape.Demand, clear_partial: bool, opts: ^Exec_Options, res: ^Exec_Result) -> bool {
-	tail_ro := ro
-	tail_ro.runner = nil
-	base_off := u64(0)
-	chunk_src := src[:c.hi]
-	if start_pos > 0 {
-		if tf == .Seq {
-			p := start_pos
-			for p < c.hi && src[p] != 0x1e {
-				p += 1
-			}
-			if p >= c.hi {
-				return true
-			}
-			base_off = p
-			chunk_src = src[base_off:c.hi]
-		} else if tf == .Lines {
-			base_off = start_pos
-			chunk_src = src[base_off:c.hi]
-		}
-	}
-	recs, open_err_res, open_ok := open_framed_records(chunk_src, dec.spec, tf, tail_ro, nil, opts)
-	if !open_ok {
-		if open_err_res.read_err != nil {
-			open_err_res.read_err = adjust_err_offset(open_err_res.read_err, base_off)
-		}
-		merge_result(res, open_err_res)
-		return false
-	}
-	defer tape.destroy_records(recs)
-	if tf == .Lines && start_pos > 0 && recs.pos > 0 {
-		recs.pos = 0
-	}
-	out_recs: [RECORD_BATCH_SIZE]tape.Record
-	docs: [RECORD_BATCH_SIZE]tape.Document
-	for {
-		n := tape.records_scan(recs, dem, out_recs[:], docs[:], {}, opts.allocator)
-		if n == 0 {
-			break
-		}
-		if !eval_serial_batch(dec, src, out_recs[:n], docs[:n], clear_partial, base_off, 0, false, nil, nil, opts, res) {
-			return false
-		}
-	}
-	if recs.err != nil {
-		err_v := adjust_err_offset(recs.err, base_off)
-		res.err = .No_Memory if is_alloc_err(err_v) else .Read_Error
-		res.read_err = err_v
-		return false
-	}
-	return true
-}
-
-@(private = "file")
 process_coarse_chunk :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: tape.Record_Chunk, chunk_idx: int, chunk_alloc: runtime.Allocator) -> bool {
 	lalloc := hook.locked_allocator(&j.alloc_wrap)
 	init_cap := max(int(c.hi - c.lo) / 4, 256) if j.cw != nil else max(int(c.hi - c.lo) * (2 if j.opts.fast_json == .Pretty2 else 1), 256)
-	if cap(slot.out_buf) < init_cap {
-		if rerr := non_zero_reserve(&slot.out_buf, init_cap); rerr != nil {
-			slot.err, slot.read_err = .No_Memory, rerr
-			return true
-		}
+	if !reserve_slot_buf(&slot.out_buf, init_cap, &slot.err, &slot.read_err) {
+		return true
 	}
 
 	chunk_ro := chunk_read_opts(j.ro, j.locked_scratch, chunk_alloc, j.use_arena)
@@ -341,14 +298,7 @@ process_coarse_chunk :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: ta
 
 	wctx := j.opts.eval_ctx
 	has_wctx := false
-	defer if has_wctx {
-		if j.opts.workers.merge != nil {
-			slot.wctx = wctx
-			slot.wctx_idx = chunk_idx
-		} else if j.opts.workers.fini != nil {
-			j.opts.workers.fini(j.opts.eval_ctx, chunk_idx, wctx)
-		}
-	}
+	defer handoff_worker_ctx(&slot.wctx, &slot.wctx_idx, chunk_idx, wctx, has_wctx, j.opts.workers, j.opts.eval_ctx)
 
 	chunk_opts := j.opts^
 	chunk_opts.allocator = chunk_alloc
@@ -374,11 +324,7 @@ process_coarse_chunk :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: ta
 			r_info := adjust_rec_offset(out_recs[i], base_off)
 			if r_info.err != nil {
 				local_idx += 1
-				if !flush_rec_pending(&ec) {
-					return slot.err != .None
-				}
-				if _, aerr := append(&slot.events, Coarse_Event{kind = .Bad_Record, rec = r_info}); aerr != nil {
-					slot.err, slot.read_err = .No_Memory, aerr
+				if !flush_rec_pending(&ec) || !push_coarse_event(slot, {kind = .Bad_Record, rec = r_info}) {
 					return true
 				}
 				continue
@@ -397,28 +343,16 @@ process_coarse_chunk :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: ta
 				matched, wrong, perr := eval_predicate_doc(&docs[i], j.cw, meta, &chunk_opts, &pred_heap, &pred_heap_ready)
 				if perr == .Tainted {
 					if slot.emitted_items > 0 || (!j.opts.rerun_whole_on_taint && !j.dec.rerun_safe) || j.opts.eval == nil {
-						if len(slot.events) > 0 && !flush_rec_pending(&ec) {
-							return slot.err != .None
-						}
-						slot.err, slot.tainted = .Tainted, true
-						return true
+						return fail_coarse_chunk(&ec, .Tainted, tainted = true)
 					}
-					if !flush_rec_pending(&ec) {
-						return slot.err != .None
-					}
-					if _, aerr := append(&slot.events, Coarse_Event{kind = .Tainted_Rec, rec = r_info, rec_idx = rec_idx}); aerr != nil {
-						slot.err, slot.read_err = .No_Memory, aerr
+					if !flush_rec_pending(&ec) || !push_coarse_event(slot, {kind = .Tainted_Rec, rec = r_info}) {
 						return true
 					}
 					slot.tainted = true
 					return false
 				}
 				if perr != .None {
-					if len(slot.events) > 0 && !flush_rec_pending(&ec) {
-						return slot.err != .None
-					}
-					slot.err = perr
-					return true
+					return fail_coarse_chunk(&ec, perr)
 				}
 				if !matched && !wrong {
 					local_idx += 1
@@ -427,20 +361,11 @@ process_coarse_chunk :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: ta
 					continue
 				}
 				if wrong && j.opts.eval == nil {
-					if len(slot.events) > 0 && !flush_rec_pending(&ec) {
-						return slot.err != .None
-					}
-					slot.err = .Failed
-					return true
+					return fail_coarse_chunk(&ec, .Failed)
 				}
 				wdoc, werr := json.build(raw, j.jspec, chunk_ro, chunk_alloc)
 				if werr != nil {
-					if len(slot.events) > 0 && !flush_rec_pending(&ec) {
-						return slot.err != .None
-					}
-					slot.err = .No_Memory if is_alloc_err(werr) else .Read_Error
-					slot.read_err = werr
-					return true
+					return fail_coarse_chunk(&ec, tape_err_kind(werr), adjust_err_offset(werr, r_info.lo))
 				}
 				doc_val, built_whole = wdoc, true
 				allow_fast = !wrong && query.conditional_has_fast_pred(j.cw) && j.opts.workers.merge == nil
@@ -449,24 +374,24 @@ process_coarse_chunk :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: ta
 			if allow_fast && can_fast_json_doc(j.dec, &doc_val, j.opts.fast_json, j.opts) {
 				off := len(slot.out_buf)
 				if append_fast_json_doc(&slot.out_buf, &doc_val, j.opts.fast_json, true) {
+					k := doc_val.nodes[0].kind if len(doc_val.nodes) > 0 else tape.Kind.Null
+					falsy := k == .Null || k == .False
 					slot.records += 1
 					ec.pending_recs += 1
 					slot.emitted_items += 1
 					ec.pending_items += 1
+					slot.has_last, slot.last_falsy = true, falsy
+					ec.pending_has_last, ec.pending_last_falsy = true, falsy
 					local_idx += 1
 					if !ec.coalesce && !flush_rec_pending(&ec) {
 						resize(&slot.out_buf, off)
-						return slot.err != .None
+						return true
 					}
 					continue
 				}
 			}
 			if j.opts.eval == nil {
-				if len(slot.events) > 0 && !flush_rec_pending(&ec) {
-					return slot.err != .None
-				}
-				slot.err = .Unsupported
-				return true
+				return fail_coarse_chunk(&ec, .Unsupported)
 			}
 			if !has_wctx && j.opts.workers.init != nil {
 				wctx = j.opts.workers.init(j.opts.eval_ctx, chunk_idx, lalloc)
@@ -478,46 +403,35 @@ process_coarse_chunk :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: ta
 			local_idx += 1
 			slot.records += 1
 			ec.pending_recs += 1
+			ec.pending_has_last = false
+			slot.has_last = false
 			eval_err := j.opts.eval(wctx, &doc_val, make_record_meta(j.opts, rec_idx, r_info, raw), Emitter{fn = rec_emit_fn, data = &ec})
 			if slot.err == .No_Memory {
 				return true
 			}
 			if eval_err == .Tainted {
 				if slot.emitted_items > 0 {
-					if len(slot.events) > 0 && !flush_rec_pending(&ec) {
-						return slot.err != .None
-					}
-					slot.err, slot.tainted = .Tainted, true
-					return true
+					return fail_coarse_chunk(&ec, .Tainted, tainted = true)
 				}
 				slot.records -= 1
 				ec.pending_recs -= 1
-				if !flush_rec_pending(&ec) {
-					return slot.err != .None
-				}
-				if _, aerr := append(&slot.events, Coarse_Event{kind = .Tainted_Rec, rec = r_info, rec_idx = rec_idx}); aerr != nil {
-					slot.err, slot.read_err = .No_Memory, aerr
+				if !flush_rec_pending(&ec) || !push_coarse_event(slot, {kind = .Tainted_Rec, rec = r_info}) {
 					return true
 				}
 				slot.tainted = true
 				return false
 			}
 			if eval_err != .None {
-				if len(slot.events) > 0 && !flush_rec_pending(&ec) {
-					return slot.err != .None
-				}
-				slot.err = eval_err
-				return true
+				return fail_coarse_chunk(&ec, eval_err)
 			}
 		}
 	}
 	if len(slot.events) > 0 && !flush_rec_pending(&ec) {
-		return slot.err != .None
+		return true
 	}
 	if lr.err != nil {
 		err_v := adjust_err_offset(lr.err, base_off)
-		slot.err = .No_Memory if is_alloc_err(err_v) else .Read_Error
-		slot.read_err = err_v
+		slot.err, slot.read_err = tape_err_kind(err_v), err_v
 	}
 	return slot.err != .None
 }
@@ -605,30 +519,19 @@ exec_json_coarse_wave :: proc(
 		if !pipeline_open(&pipe, src, delim, ro.runner, opts.release_input, opts.release_input_ctx, release_minus) {
 			return {}, false
 		}
-		slots, serr := make([]Coarse_Chunk_Slot, pipe.window, opts.allocator)
+		slots, serr := coarse_slots_make(pipe.window, opts.allocator, lalloc)
 		if serr != nil {
 			return {err = .No_Memory, read_err = serr}, true
 		}
-		for &s in slots {
-			s.out_buf.allocator = lalloc
-			s.events.allocator = lalloc
-		}
-		defer {
-			release_coarse_slot_workers(slots, opts)
-			for &s in slots {
-				coarse_chunk_slot_destroy(&s)
-			}
-			delete(slots, opts.allocator)
-		}
+		defer coarse_slots_destroy(slots, opts.allocator, opts)
 		job.slots = slots
 
 		pipe_drain :: proc(ctx: rawptr, slot_idx, _: int, chunk: tape.Record_Chunk) -> (cont: bool, allow_release: bool) {
 			j := (^Coarse_Rec_Job)(ctx)
-			return drain_coarse_slot(j, &j.slots[slot_idx], chunk), true
+			ok := drain_coarse_slot(j, &j.slots[slot_idx], chunk)
+			return ok, j.clear_partial || j.res.emitted > 0
 		}
 		pipeline_run(&pipe, ro.runner, &job, lalloc, use_arena, pipe_process, pipe_drain)
-		// All helpers have joined; release any unmerged worker contexts before discarding tail outcomes.
-		release_coarse_slot_workers(slots, opts)
 		if job.has_discard {
 			notify_worker_fallback(opts, opts.file_index, job.discard_lo)
 		}
@@ -642,21 +545,11 @@ exec_json_coarse_wave :: proc(
 		return {}, false
 	}
 	max_slots := wave.first_nc if wave.win_hi == u64(len(src)) else tape.MAX_RECORD_CHUNKS
-	slots, serr := make([]Coarse_Chunk_Slot, max_slots, opts.allocator)
+	slots, serr := coarse_slots_make(max_slots, opts.allocator, lalloc)
 	if serr != nil {
 		return {err = .No_Memory, read_err = serr}, true
 	}
-	for &s in slots {
-		s.out_buf.allocator = lalloc
-		s.events.allocator = lalloc
-	}
-	defer {
-		release_coarse_slot_workers(slots, opts)
-		for &s in slots {
-			coarse_chunk_slot_destroy(&s)
-		}
-		delete(slots, opts.allocator)
-	}
+	defer coarse_slots_destroy(slots, opts.allocator, opts)
 	job.slots = slots
 
 	run_wave_chunk :: proc(arg: rawptr, k: int) {
@@ -666,10 +559,9 @@ exec_json_coarse_wave :: proc(
 			arena: mem.Dynamic_Arena
 			ops_build.worker_arena_init(&arena, lalloc)
 			defer mem.dynamic_arena_destroy(&arena)
-			call :: #force_inline proc(fn: proc(rawptr, int, int, tape.Record_Chunk, runtime.Allocator) -> bool, ctx: rawptr, slot_idx, chunk_idx: int, chunk: tape.Record_Chunk, alloc: runtime.Allocator) {
-				_ = fn(ctx, slot_idx, chunk_idx, chunk, alloc)
-			}
-			call(pipe_process, j, k, j.wave_base + k, j.chunks[k], mem.dynamic_arena_allocator(&arena))
+			// Indirect call avoids Odin's conservative stack-escape check on `arena` vs `j`.
+			fn := pipe_process
+			_ = fn(j, k, j.wave_base + k, j.chunks[k], mem.dynamic_arena_allocator(&arena))
 			return
 		}
 		_ = process_coarse_chunk(j, &j.slots[k], j.chunks[k], j.wave_base + k, lalloc)

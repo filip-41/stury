@@ -538,12 +538,27 @@ flush_slice :: proc(out: ^Out, data: []u8) {
 // Shared by the streaming Parquet and Arrow writers for schema inference and
 // object-row writes.
 @(require_results)
-collect_table_rows :: proc(doc: ^tape.Document, root: tape.Node_Index, allocator: runtime.Allocator) -> (rows: [dynamic]tape.Node_Index, err: Error) {
+collect_table_rows :: proc(doc: ^tape.Document, root: tape.Node_Index, allocator: runtime.Allocator, hint := 64) -> (rows: [dynamic]tape.Node_Index, err: Error) {
 	rn := doc.nodes[root]
-	out := make([dynamic]tape.Node_Index, 0, 64, allocator) or_return
+	if rn.kind == .Object {
+		if rn.spelling & tape.CONTAINER_PARTIAL != 0 {
+			return nil, Refused{root, .Partial}
+		}
+		out := make([dynamic]tape.Node_Index, 0, 1, allocator) or_return
+		append(&out, root) or_return
+		return out, nil
+	}
+	if rn.kind != .Array {
+		return nil, Refused{root, .Not_A_Table}
+	}
+	out := make([dynamic]tape.Node_Index, 0, max(hint, 1), allocator) or_return
 	defer if err != nil { delete(out) }
-	if rn.kind == .Array {
-		if .Held not_in doc.flags && rn.spelling & tape.CONTAINER_PARTIAL == 0 {
+	if .Held not_in doc.flags && rn.spelling & tape.CONTAINER_PARTIAL == 0 {
+		#no_bounds_check {
+			non_zero_resize(&out, cap(out)) or_return
+			rp := raw_data(out)
+			rcap := len(out)
+			rw := 0
 			nodes_p := raw_data(doc.nodes)
 			cur := root + 1
 			arr_end := root + tape.Node_Index(rn.n)
@@ -556,38 +571,39 @@ collect_table_rows :: proc(doc: ^tape.Document, root: tape.Node_Index, allocator
 				if cn.kind != .Object {
 					return nil, Refused{cur, .Not_A_Table}
 				}
-				append(&out, cur) or_return
+				if rw == rcap {
+					new_cap := max(rcap * 2, 64)
+					non_zero_resize(&out, new_cap) or_return
+					rp = raw_data(out)
+					rcap = new_cap
+				}
+				rp[rw] = cur
+				rw += 1
 				cur += tape.Node_Index(cn.n)
 			}
-		} else {
-			r := tape.Reader{doc = doc}
-			c, p, cerr := tape.children(r, root, allocator)
-			if cerr != nil {
-				return nil, cerr
-			}
-			if p != .Found {
-				return nil, Refused{root, .Partial}
-			}
-			defer tape.destroy_children(&c)
-			for {
-				_, val, cp := tape.next_child(r, &c)
-				if cp == .Missing { break }
-				if cp != .Found {
-					return nil, Refused{root, .Partial}
-				}
-				if doc.nodes[val].kind != .Object {
-					return nil, Refused{val, .Not_A_Table}
-				}
-				append(&out, val) or_return
-			}
+			non_zero_resize(&out, rw) or_return
 		}
-	} else if rn.kind == .Object {
-		if rn.spelling & tape.CONTAINER_PARTIAL != 0 {
+	} else {
+		r := tape.Reader{doc = doc}
+		c, p, cerr := tape.children(r, root, allocator)
+		if cerr != nil {
+			return nil, cerr
+		}
+		if p != .Found {
 			return nil, Refused{root, .Partial}
 		}
-		append(&out, root) or_return
-	} else {
-		return nil, Refused{root, .Not_A_Table}
+		defer tape.destroy_children(&c)
+		for {
+			_, val, cp := tape.next_child(r, &c)
+			if cp == .Missing { break }
+			if cp != .Found {
+				return nil, Refused{root, .Partial}
+			}
+			if doc.nodes[val].kind != .Object {
+				return nil, Refused{val, .Not_A_Table}
+			}
+			append(&out, val) or_return
+		}
 	}
 	return out, nil
 }

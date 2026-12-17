@@ -248,6 +248,15 @@ facts_of :: proc "contextless" (doc: ^Document, at: Node_Index) -> []Fact #no_bo
 	return doc.facts[lo:hi]
 }
 
+// Index of `slice[0]` inside `doc.facts`, or 0 when either slice is empty.
+@(require_results)
+facts_base_index :: #force_inline proc "contextless" (doc: ^Document, slice: []Fact) -> u32 {
+	if len(slice) == 0 || len(doc.facts) == 0 {
+		return 0
+	}
+	return u32((uintptr(raw_data(slice)) - uintptr(raw_data(doc.facts))) / size_of(Fact))
+}
+
 // Converts a fact-bearing token `Role` (`role >= .Comment`) to its matching `Fact_Kind`.
 // Precondition: `role >= .Comment`; `.Value`/`.Key` wrap past `Fact_Kind.Namespace`.
 @(require_results)

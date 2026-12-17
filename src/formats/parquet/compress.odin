@@ -10,16 +10,9 @@ import "stury:lib/core/tape"
 
 // Parquet page decompression and compression (UNCOMPRESSED, SNAPPY, GZIP, LZ4_RAW, ZSTD).
 
-// Default per-page decompressed cap when `Budget.memory == 0` (256 MiB against malformed length bombs).
-@(private = "file")
-DEFAULT_MAX_DECOMP_BYTES :: u64(256 * 1024 * 1024)
-
 @(private, require_results)
 effective_decomp_limit :: #force_inline proc "contextless" (budget: tape.Budget) -> u64 {
-	if budget.memory > 0 {
-		return budget.memory
-	}
-	return DEFAULT_MAX_DECOMP_BYTES
+	return tape.effective_decomp_limit(budget)
 }
 
 // Decompresses a Parquet page payload into `out`, checking `uncomp_size` against `max_decomp`.
@@ -91,21 +84,7 @@ decompress_page :: proc(
 		return out[:], nil
 	case .Zstd:
 		zopts := zstd.Options{max_window_size = min(max_decomp, zstd.DEFAULT_MAX_WINDOW_SIZE)}
-		zerr: zstd.Error
-		if zdec != nil {
-			if zdec.st == nil {
-				zalloc := zdec.allocator if zdec.allocator.procedure != nil else allocator
-				d, derr := zstd.decoder_init(zalloc)
-				if derr != .None {
-					return nil, runtime.Allocator_Error.Out_Of_Memory
-				}
-				zdec^ = d
-			}
-			zerr = zstd.decoder_decompress_exact(zdec, src, uncomp_size, out, zopts)
-		} else {
-			zerr = zstd.decompress_exact(src, uncomp_size, out, allocator, zopts)
-		}
-		if zerr != .None {
+		if zerr := zstd.decompress_exact_with(zdec, src, uncomp_size, out, allocator, zopts); zerr != .None {
 			if zerr == .Output_Limit_Exceeded || zerr == .Window_Too_Large {
 				return nil, tape.Exceeded{at = at, kind = .Memory}
 			}

@@ -184,9 +184,6 @@ marshal_mode :: #force_no_inline proc(
 		return {}, nil, nil
 	}
 	noop_unprep :: #force_inline proc(_: ^Fast_Json) {}
-	noop_order :: #force_inline proc "contextless" (_: struct{}, _: u32) -> u32 {
-		return 0
-	}
 
 	return typed.marshal_direct(
 		value, T, TAG, plan, fj,
@@ -196,7 +193,7 @@ marshal_mode :: #force_no_inline proc(
 		fast_put_string_inline, put_string_sync,
 		json_open_container, close_container, put_sep, put_key_lead, put_key_after,
 		put_fast_key, put_member_key,
-		noop_prep, noop_unprep, noop_order,
+		noop_prep, noop_unprep, typed.marshal_noop_order,
 		typed.make_text_sort_key, typed.text_sort_key_less, put_sort_key,
 		allocator,
 		keys = typed.quoted_key,

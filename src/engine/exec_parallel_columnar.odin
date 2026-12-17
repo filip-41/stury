@@ -2,7 +2,6 @@ package engine
 
 import "base:runtime"
 import "stury:formats/arrow"
-import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -129,6 +128,19 @@ is_flat_name_projection :: proc "contextless" (pr: ^query.Projection_Template) -
 
 // Formats `num_rows` of flat columnar `cols` directly into `buf`, bypassing per-row `tape.Document` allocation.
 @(private = "file")
+Col_Scan_Fn :: #type proc(r: rawptr, d: ^tape.Demand, o: []tape.Record, docs: []tape.Document, a: runtime.Allocator) -> int
+
+@(private = "file")
+pq_scan_cb :: proc(r: rawptr, d: ^tape.Demand, o: []tape.Record, docs: []tape.Document, a: runtime.Allocator) -> int {
+	return parquet.records_scan((^parquet.Records)(r), d, o, docs, {}, a)
+}
+
+@(private = "file")
+ar_scan_cb :: proc(r: rawptr, d: ^tape.Demand, o: []tape.Record, docs: []tape.Document, a: runtime.Allocator) -> int {
+	return arrow.records_scan((^arrow.Records)(r), d, o, docs, {}, a)
+}
+
+@(private = "file")
 format_flat_columnar_rows :: proc(
 	cfg: ^Direct_Row_Cfg,
 	slab: []u8,
@@ -142,161 +154,43 @@ format_flat_columnar_rows :: proc(
 	has_last: ^bool,
 	last_falsy: ^bool,
 ) -> write.Error #no_bounds_check {
-	if num_rows <= 0 {
+	if num_rows <= 0 || cfg.pr.shape == .None {
 		return nil
 	}
-	pr := cfg.pr
-	mode := cfg.mode
-	n_fields := len(pr.fields)
-	append_nl := cfg.append_nl
-	one_node: [1]tape.Node
+	n_fields := len(cfg.pr.fields)
+	row_nodes_stack: [16]tape.Node = ---
+	row_nodes, heap_rn := stack_or_heap_slice(row_nodes_stack[:], n_fields, cfg.alloc) or_return
+	defer delete(heap_rn, cfg.alloc)
+	row_idxs_stack: [16]tape.Node_Index = ---
+	row_idxs, heap_ri := stack_or_heap_slice(row_idxs_stack[:], n_fields, cfg.alloc) or_return
+	defer delete(heap_ri, cfg.alloc)
+	for fi in 0 ..< n_fields {
+		row_idxs[fi] = tape.Node_Index(fi) if len(cols[fi]) > 0 else tape.NO_NODE
+	}
 	stub := tape.Document{
 		src        = slab,
-		nodes      = one_node[:],
+		nodes      = row_nodes,
 		format     = fmt_handle,
 		root_close = u64(len(slab)),
 	}
-
-	if mode == .Csv || mode == .Tsv {
-		delim := u8('\t') if mode == .Tsv else u8(',')
-		if pr.shape == .Object {
-			base_flags := ({.Infer} if cfg.dsv_infer else Dsv_Cell_Flags{}) | ({.Single_Col} if n_fields <= 1 else {})
-			for r in 0 ..< num_rows {
-				at_start := first_row && r == 0
-				for fi in 0 ..< n_fields {
-					if fi > 0 {
-						append(buf, delim) or_return
-					}
-					col := cols[fi]
-					node_idx := tape.NO_NODE
-					if len(col) > 0 {
-						one_node[0] = col[r]
-						node_idx = tape.Node_Index(0)
-					}
-					flags := base_flags | ({.At_Start} if (at_start && fi == 0) else {})
-					append_node_dsv_cell(buf, &stub, node_idx, delim, flags, scratch, cfg.alloc) or_return
-				}
-				if append_nl {
-					append(buf, '\n') or_return
-				}
+	for r in 0 ..< num_rows {
+		for fi in 0 ..< n_fields {
+			if len(cols[fi]) > 0 {
+				row_nodes[fi] = cols[fi][r]
 			}
-			emitted_rows^ += u64(num_rows)
+		}
+		rc := u64(0)
+		rf := false
+		at_start := first_row && emitted_rows^ == 0
+		_, werr := format_projected_nodes_into(cfg, &stub, row_idxs, true, {}, at_start, buf, scratch, &rc, &rf)
+		if werr != nil {
+			return werr
+		}
+		if rc > 0 {
+			emitted_rows^ += rc
 			has_last^ = true
-			last_falsy^ = false
-			return nil
+			last_falsy^ = rf
 		}
-		if pr.shape == .Single || pr.shape == .Stream {
-			base_flags := Dsv_Cell_Flags{.Single_Col} | ({.Infer} if cfg.dsv_infer else {})
-			count := 1 if pr.shape == .Single else n_fields
-			for r in 0 ..< num_rows {
-				for fi in 0 ..< count {
-					col := cols[fi]
-					node_idx := tape.NO_NODE
-					if len(col) > 0 {
-						one_node[0] = col[r]
-						node_idx = tape.Node_Index(0)
-					} else if pr.omit_absent {
-						continue
-					}
-					flags := base_flags | ({.At_Start} if (first_row && emitted_rows^ == 0) else {})
-					append_node_dsv_cell(buf, &stub, node_idx, delim, flags, scratch, cfg.alloc) or_return
-					if append_nl {
-						append(buf, '\n') or_return
-					}
-					emitted_rows^ += 1
-					has_last^ = true
-					last_falsy^ = node_idx == tape.NO_NODE || one_node[0].kind == .Null || one_node[0].kind == .False
-				}
-			}
-			return nil
-		}
-	}
-
-	is_raw := mode == .Raw
-	switch pr.shape {
-	case .Single, .Stream:
-		count := 1 if pr.shape == .Single else n_fields
-		for r in 0 ..< num_rows {
-			for fi in 0 ..< count {
-				col := cols[fi]
-				node_idx := tape.NO_NODE
-				if len(col) > 0 {
-					one_node[0] = col[r]
-					node_idx = tape.Node_Index(0)
-				} else if pr.omit_absent {
-					continue
-				}
-				if is_raw {
-					append_node_raw(buf, &stub, node_idx, scratch, cfg.alloc, cfg.dups) or_return
-				} else {
-					append_node_compact_json(buf, &stub, node_idx, scratch, cfg.alloc, cfg.dups) or_return
-				}
-				if append_nl {
-					append(buf, '\n') or_return
-				}
-				emitted_rows^ += 1
-				has_last^ = true
-				last_falsy^ = node_idx == tape.NO_NODE || one_node[0].kind == .Null || one_node[0].kind == .False
-			}
-		}
-	case .Object, .Array:
-		is_obj := pr.shape == .Object
-		use_prefixes := is_obj && len(cfg.obj_prefixes) == n_fields
-		for r in 0 ..< num_rows {
-			if use_prefixes {
-				for fi in 0 ..< n_fields {
-					pref := cfg.obj_prefixes[fi]
-					plen := len(pref)
-					buf_ensure(buf, plen) or_return
-					cur := len(buf^)
-					kernel.copy_short(&raw_data(buf^)[cur], raw_data(pref), plen)
-					(^runtime.Raw_Dynamic_Array)(buf).len = cur + plen
-					col := cols[fi]
-					node_idx := tape.NO_NODE
-					if len(col) > 0 {
-						one_node[0] = col[r]
-						node_idx = tape.Node_Index(0)
-					}
-					append_node_compact_json(buf, &stub, node_idx, scratch, cfg.alloc, cfg.dups) or_return
-				}
-				buf_ensure(buf, 2) or_return
-				cur := len(buf^)
-				dst := raw_data(buf^)
-				dst[cur] = '}'
-				if append_nl {
-					dst[cur + 1] = '\n'
-					(^runtime.Raw_Dynamic_Array)(buf).len = cur + 2
-				} else {
-					(^runtime.Raw_Dynamic_Array)(buf).len = cur + 1
-				}
-			} else {
-				append(buf, '{' if is_obj else '[') or_return
-				for f, fi in pr.fields {
-					if fi > 0 {
-						append(buf, ',') or_return
-					}
-					if is_obj {
-						append_json_string(buf, f.key) or_return
-						append(buf, ':') or_return
-					}
-					col := cols[fi]
-					node_idx := tape.NO_NODE
-					if len(col) > 0 {
-						one_node[0] = col[r]
-						node_idx = tape.Node_Index(0)
-					}
-					append_node_compact_json(buf, &stub, node_idx, scratch, cfg.alloc, cfg.dups) or_return
-				}
-				append(buf, '}' if is_obj else ']') or_return
-				if append_nl {
-					append(buf, '\n') or_return
-				}
-			}
-		}
-		emitted_rows^ += u64(num_rows)
-		has_last^ = true
-		last_falsy^ = false
-	case .None:
 	}
 	return nil
 }
@@ -310,7 +204,6 @@ exec_columnar_projection_direct :: proc(
 	pr: ^query.Projection_Template,
 	dem: ^tape.Demand,
 	need_header: bool,
-	dsv_infer: bool,
 	dups: tape.Duplicates,
 	obj_prefixes: [][]u8,
 	opts: ^Exec_Options,
@@ -323,7 +216,7 @@ exec_columnar_projection_direct :: proc(
 		return {}, false
 	}
 	if cerr != nil {
-		return {err = .No_Memory if is_alloc_err(cerr) else .Read_Error, read_err = cerr}, true
+		return {err = tape_err_kind(cerr), read_err = cerr}, true
 	}
 	if unit_count == 0 {
 		return {}, true
@@ -348,31 +241,12 @@ exec_columnar_projection_direct :: proc(
 	}
 	defer delete(col_names, opts.allocator)
 
-	Col_Direct_Slot :: struct #align(tape.CACHE_LINE) {
-		buf:          [dynamic]u8,
-		scratch:      [dynamic]u8,
-		records:      u64,
-		emitted_rows: u64,
-		has_last:     bool,
-		last_falsy:   bool,
-		wrong_kind:   bool,
-		err:          Exec_Error,
-		read_err:     tape.Error,
-		write_err:    write.Error,
-	}
-
 	n_tasks := min(unit_count, max(ro.runner.threads * 2, 1)) if want_par else 1
-	slots, serr := make([]Col_Direct_Slot, n_tasks, opts.allocator)
+	slots, serr := direct_slots_make(n_tasks, opts.allocator, {}, with_events = false)
 	if serr != nil {
 		return {err = .No_Memory, read_err = serr}, true
 	}
-	defer {
-		for &s in slots {
-			delete(s.buf)
-			delete(s.scratch)
-		}
-		delete(slots, opts.allocator)
-	}
+	defer direct_slots_destroy(slots, opts.allocator)
 
 	Col_Direct_Job :: struct {
 		src:            []u8,
@@ -383,7 +257,6 @@ exec_columnar_projection_direct :: proc(
 		col_names:      []string,
 		flat_ok:        bool,
 		need_header:    bool,
-		dsv_infer:      bool,
 		dups:           tape.Duplicates,
 		obj_prefixes:   [][]u8,
 		direct_out:     Direct_Output,
@@ -391,7 +264,7 @@ exec_columnar_projection_direct :: proc(
 		base_alloc:     runtime.Allocator,
 		unit_count:     int,
 		n_tasks:        int,
-		slots:          []Col_Direct_Slot,
+		slots:          []Direct_Slot,
 		alloc_wrap:     hook.Locked_Allocator,
 		scratch_wrap:   hook.Locked_Allocator,
 		locked_scratch: runtime.Allocator,
@@ -406,7 +279,6 @@ exec_columnar_projection_direct :: proc(
 		col_names     = col_names,
 		flat_ok       = flat_ok,
 		need_header   = need_header,
-		dsv_infer     = dsv_infer,
 		dups          = dups,
 		obj_prefixes  = obj_prefixes,
 		direct_out    = opts.direct_out,
@@ -426,9 +298,6 @@ exec_columnar_projection_direct :: proc(
 		slot.scratch.allocator = lalloc
 		lo := (k * j.unit_count) / j.n_tasks
 		hi := ((k + 1) * j.unit_count) / j.n_tasks
-		if lo >= hi {
-			return
-		}
 		chunk_ro := j.ro
 		chunk_ro.runner = nil
 		if j.n_tasks > 1 && j.locked_scratch.procedure != nil {
@@ -437,26 +306,15 @@ exec_columnar_projection_direct :: proc(
 		row_cfg := Direct_Row_Cfg{
 			pr           = j.pr,
 			mode         = j.direct_out,
-			dsv_infer    = j.dsv_infer,
 			dups         = j.dups,
 			append_nl    = j.direct_append,
 			alloc        = lalloc,
 			obj_prefixes = j.obj_prefixes,
 		}
 
-		record_werr :: proc(slot: ^Col_Direct_Slot, werr: write.Error) {
-			if aerr, is_a := werr.(runtime.Allocator_Error); is_a {
-				slot.err, slot.read_err = .No_Memory, aerr
-			} else {
-				slot.err, slot.write_err = .Write_Error, werr
-			}
-		}
-
-		Col_Scan_Fn :: #type proc(r: rawptr, d: ^tape.Demand, o: []tape.Record, docs: []tape.Document, a: runtime.Allocator) -> int
-
 		scan_docs_loop :: proc(
 			j: ^Col_Direct_Job,
-			slot: ^Col_Direct_Slot,
+			slot: ^Direct_Slot,
 			row_cfg: ^Direct_Row_Cfg,
 			recs: rawptr,
 			scan_fn: Col_Scan_Fn,
@@ -471,14 +329,14 @@ exec_columnar_projection_direct :: proc(
 				for i in 0 ..< n {
 					row_count := u64(0)
 					row_falsy := false
-					at_start := k == 0 && slot.records == 0 && !j.need_header
+					at_start := k == 0 && slot.emitted_rows == 0 && !j.need_header
 					wrong, werr := format_projected_row(row_cfg, &docs[i], at_start, &slot.buf, &slot.scratch, &row_count, &row_falsy)
 					if wrong {
 						slot.wrong_kind = true
 						return
 					}
 					if werr != nil {
-						record_werr(slot, werr)
+						classify_write_err(werr, &slot.err, &slot.read_err, &slot.write_err)
 						return
 					}
 					slot.records += 1
@@ -490,81 +348,25 @@ exec_columnar_projection_direct :: proc(
 			}
 		}
 
-		pq_scan_cb :: proc(r: rawptr, d: ^tape.Demand, o: []tape.Record, docs: []tape.Document, a: runtime.Allocator) -> int {
-			return parquet.records_scan((^parquet.Records)(r), d, o, docs, {}, a)
-		}
-		ar_scan_cb :: proc(r: rawptr, d: ^tape.Demand, o: []tape.Record, docs: []tape.Document, a: runtime.Allocator) -> int {
-			return arrow.records_scan((^arrow.Records)(r), d, o, docs, {}, a)
-		}
-
-		#partial switch s in j.spec {
-		case parquet.Spec:
-			pr_recs := parquet.records_open_range(j.src, lo, hi, nil, .Elements, s, chunk_ro)
-			defer tape.destroy_records(&pr_recs)
-			if pr_recs.err != nil {
-				slot.err = .No_Memory if is_alloc_err(pr_recs.err) else .Read_Error
-				slot.read_err = pr_recs.err
+		run_direct_range :: #force_inline proc(
+			lr: ^$R,
+			j: ^Col_Direct_Job,
+			slot: ^Direct_Slot,
+			row_cfg: ^Direct_Row_Cfg,
+			k: int,
+			lalloc: runtime.Allocator,
+		) {
+			if lr.err != nil {
+				slot.err, slot.read_err = tape_err_kind(lr.err), lr.err
 				return
 			}
-			if j.flat_ok {
-				out_cols_stack: [32][]tape.Node
-				out_cols, heap_oc, ocerr := stack_or_heap_slice(out_cols_stack[:], len(j.col_names), lalloc)
-				if ocerr != nil {
-					slot.err, slot.read_err = .No_Memory, ocerr
-					return
-				}
-				defer delete(heap_oc, lalloc)
-				fell_back := false
-				for {
-					view, has_rg, supported := parquet.records_next_flat_rg(&pr_recs, j.col_names, out_cols, lalloc)
-					if !supported {
-						fell_back = true
-						break
-					}
-					if !has_rg {
-						break
-					}
-					first_row := k == 0 && slot.records == 0 && !j.need_header
-					if werr := format_flat_columnar_rows(&row_cfg, view.slab, view.format, view.cols, view.num_rows, first_row, &slot.buf, &slot.scratch, &slot.emitted_rows, &slot.has_last, &slot.last_falsy); werr != nil {
-						record_werr(slot, werr)
-						return
-					}
-					slot.records += u64(view.num_rows)
-				}
-				if fell_back {
-					scan_docs_loop(j, slot, &row_cfg, &pr_recs, pq_scan_cb, k, lalloc)
-				}
+			when R == parquet.Records {
+				scan_fn :: pq_scan_cb
 			} else {
-				scan_docs_loop(j, slot, &row_cfg, &pr_recs, pq_scan_cb, k, lalloc)
-			}
-			if slot.err == .None && !slot.wrong_kind && pr_recs.err != nil {
-				slot.err = .No_Memory if is_alloc_err(pr_recs.err) else .Read_Error
-				slot.read_err = pr_recs.err
-			}
-
-		case arrow.Spec:
-			ar_recs := arrow.records_open_range(j.src, lo, hi, nil, .Elements, s, chunk_ro)
-			defer tape.destroy_records(&ar_recs)
-			if ar_recs.err != nil {
-				slot.err = .No_Memory if is_alloc_err(ar_recs.err) else .Read_Error
-				slot.read_err = ar_recs.err
-				return
+				scan_fn :: ar_scan_cb
 			}
 			if j.flat_ok {
 				nf := len(j.col_names)
-				node_pool, nperr := make([]tape.Node, nf * ARROW_FLAT_CHUNK_ROWS, lalloc)
-				if nperr != nil {
-					slot.err, slot.read_err = .No_Memory, nperr
-					return
-				}
-				defer delete(node_pool, lalloc)
-				col_bufs_stack: [32][]tape.Node
-				col_bufs, heap_cb, cberr := stack_or_heap_slice(col_bufs_stack[:], nf, lalloc)
-				if cberr != nil {
-					slot.err, slot.read_err = .No_Memory, cberr
-					return
-				}
-				defer delete(heap_cb, lalloc)
 				out_cols_stack: [32][]tape.Node
 				out_cols, heap_oc, ocerr := stack_or_heap_slice(out_cols_stack[:], nf, lalloc)
 				if ocerr != nil {
@@ -572,36 +374,65 @@ exec_columnar_projection_direct :: proc(
 					return
 				}
 				defer delete(heap_oc, lalloc)
-				for i in 0 ..< nf {
-					col_bufs[i] = node_pool[i * ARROW_FLAT_CHUNK_ROWS:][:ARROW_FLAT_CHUNK_ROWS]
+				when R == arrow.Records {
+					node_pool, nperr := make([]tape.Node, nf * ARROW_FLAT_CHUNK_ROWS, lalloc)
+					if nperr != nil {
+						slot.err, slot.read_err = .No_Memory, nperr
+						return
+					}
+					defer delete(node_pool, lalloc)
+					col_bufs_stack: [32][]tape.Node
+					col_bufs, heap_cb, cberr := stack_or_heap_slice(col_bufs_stack[:], nf, lalloc)
+					if cberr != nil {
+						slot.err, slot.read_err = .No_Memory, cberr
+						return
+					}
+					defer delete(heap_cb, lalloc)
+					for i in 0 ..< nf {
+						col_bufs[i] = node_pool[i * ARROW_FLAT_CHUNK_ROWS:][:ARROW_FLAT_CHUNK_ROWS]
+					}
 				}
 				fell_back := false
 				for {
-					chunk, has_chunk, supported := arrow.records_next_flat_chunk(&ar_recs, j.col_names, col_bufs, out_cols, ARROW_FLAT_CHUNK_ROWS, lalloc)
+					when R == parquet.Records {
+						view, has_batch, supported := parquet.records_next_flat_rg(lr, j.col_names, out_cols, lalloc)
+						backing := view.slab
+					} else {
+						view, has_batch, supported := arrow.records_next_flat_chunk(lr, j.col_names, col_bufs, out_cols, ARROW_FLAT_CHUNK_ROWS, lalloc)
+						backing := view.backing
+					}
 					if !supported {
 						fell_back = true
 						break
 					}
-					if !has_chunk {
-						break
-					}
-					first_row := k == 0 && slot.records == 0 && !j.need_header
-					if werr := format_flat_columnar_rows(&row_cfg, chunk.backing, chunk.format, chunk.cols, chunk.num_rows, first_row, &slot.buf, &slot.scratch, &slot.emitted_rows, &slot.has_last, &slot.last_falsy); werr != nil {
-						record_werr(slot, werr)
+					if !has_batch { break }
+					first_row := k == 0 && slot.emitted_rows == 0 && !j.need_header
+					if werr := format_flat_columnar_rows(row_cfg, backing, view.format, view.cols, view.num_rows, first_row, &slot.buf, &slot.scratch, &slot.emitted_rows, &slot.has_last, &slot.last_falsy); werr != nil {
+						classify_write_err(werr, &slot.err, &slot.read_err, &slot.write_err)
 						return
 					}
-					slot.records += u64(chunk.num_rows)
+					slot.records += u64(view.num_rows)
 				}
 				if fell_back {
-					scan_docs_loop(j, slot, &row_cfg, &ar_recs, ar_scan_cb, k, lalloc)
+					scan_docs_loop(j, slot, row_cfg, lr, scan_fn, k, lalloc)
 				}
 			} else {
-				scan_docs_loop(j, slot, &row_cfg, &ar_recs, ar_scan_cb, k, lalloc)
+				scan_docs_loop(j, slot, row_cfg, lr, scan_fn, k, lalloc)
 			}
-			if slot.err == .None && !slot.wrong_kind && ar_recs.err != nil {
-				slot.err = .No_Memory if is_alloc_err(ar_recs.err) else .Read_Error
-				slot.read_err = ar_recs.err
+			if slot.err == .None && !slot.wrong_kind && lr.err != nil {
+				slot.err, slot.read_err = tape_err_kind(lr.err), lr.err
 			}
+		}
+
+		#partial switch s in j.spec {
+		case parquet.Spec:
+			pr_recs := parquet.records_open_range(j.src, lo, hi, nil, .Elements, s, chunk_ro)
+			defer tape.destroy_records(&pr_recs)
+			run_direct_range(&pr_recs, j, slot, &row_cfg, k, lalloc)
+		case arrow.Spec:
+			ar_recs := arrow.records_open_range(j.src, lo, hi, nil, .Elements, s, chunk_ro)
+			defer tape.destroy_records(&ar_recs)
+			run_direct_range(&ar_recs, j, slot, &row_cfg, k, lalloc)
 		}
 	}
 
@@ -615,15 +446,17 @@ exec_columnar_projection_direct :: proc(
 		run_col_direct_task(&job, 0)
 	}
 
-	// If any task encountered `wrong_kind` or a leading BOM in a non-first headerless DSV slot, fall back cleanly to serial.
+	// If any task encountered `wrong_kind` or a leading BOM on the first emitted headerless DSV output, fall back cleanly to serial.
+	prior_emitted := u64(0)
 	for k in 0 ..< n_tasks {
 		slot := &slots[k]
 		if slot.wrong_kind {
 			return {}, false
 		}
-		if !need_header && (opts.direct_out == .Csv || opts.direct_out == .Tsv) && k > 0 && len(slot.buf) >= 3 && spell.bom_length(slot.buf[:]) > 0 {
+		if !need_header && (opts.direct_out == .Csv || opts.direct_out == .Tsv) && k > 0 && prior_emitted == 0 && len(slot.buf) >= 3 && spell.bom_length(slot.buf[:]) > 0 {
 			return {}, false
 		}
+		prior_emitted += slot.emitted_rows
 	}
 
 	hdr_buf: [dynamic]u8
@@ -633,21 +466,8 @@ exec_columnar_projection_direct :: proc(
 
 	for k in 0 ..< n_tasks {
 		slot := &slots[k]
-		if len(slot.buf) > 0 {
-			hok, herr := emit_direct_header(need_header, &header_emitted, &hdr_buf, pr, opts.direct_out, opts.direct_append_nl, opts.emit, &res.emitted)
-			if !hok {
-				finish_projected_error(&res, herr, false)
-				return res, true
-			}
-			if !emit_bytes(opts.emit, slot.buf[:]) {
-				res.err = .Stopped
-				return res, true
-			}
-			res.emitted += slot.emitted_rows
-			if slot.has_last {
-				res.has_last = true
-				res.last_falsy = slot.last_falsy
-			}
+		if !emit_direct_slice(slot.buf[:], slot.emitted_rows, slot.has_last, slot.last_falsy, need_header, &header_emitted, &hdr_buf, pr, nil, opts, &res) {
+			return res, true
 		}
 		res.records += slot.records
 		if slot.err != .None {
@@ -662,7 +482,7 @@ exec_columnar_projection_direct :: proc(
 @(private = "file")
 serial_blocks_pred_pushdown :: proc "contextless" (why: []string) -> bool {
 	for w in why {
-		if w == "inputs" || w == "position" || w == "messages" || w == "halts" {
+		if w == query.SERIAL_WHY_INPUTS || w == query.SERIAL_WHY_POSITION || w == query.SERIAL_WHY_MESSAGES || w == query.SERIAL_WHY_HALTS {
 			return true
 		}
 	}
@@ -690,7 +510,7 @@ exec_columnar_records :: proc(
 		return {}, false, false
 	}
 	if cerr != nil {
-		return {err = .No_Memory if is_alloc_err(cerr) else .Read_Error, read_err = cerr}, true, false
+		return {err = tape_err_kind(cerr), read_err = cerr}, true, false
 	}
 	if unit_count == 0 {
 		return {}, true, false
@@ -717,7 +537,6 @@ exec_columnar_records :: proc(
 		unit_count >= 2 &&
 		ro.runner != nil &&
 		ro.runner.threads > 0 &&
-		opts.eval != nil &&
 		(plan == nil || len(plan.serial_why) == 0) &&
 		can_parallel_eval(opts.workers.init != nil, opts.eval_ctx, true, opts.eval_ctx_thread_safe)
 
@@ -772,15 +591,9 @@ exec_columnar_records :: proc(
 	// `workers.merge` is required: the hint is a subset of the parallel
 	// algebraic-group eligibility that makes sessions set it (`driver.odin`),
 	// and without it per-task groups would be silently dropped.
-	agg_par_ok := use_agg &&
-		unit_count >= 2 &&
-		ro.runner != nil &&
-		ro.runner.threads > 0 &&
-		opts.workers.init != nil &&
-		opts.workers.merge != nil &&
-		(plan == nil || len(plan.serial_why) == 0)
+	agg_par_ok := use_agg && can_par && opts.workers.init != nil && opts.workers.merge != nil
 
-	if use_agg && (!agg_par_ok || !can_par) {
+	if use_agg && !agg_par_ok {
 		Agg_Sink_Ctx :: struct {
 			batch_proc: Agg_Batch_Proc,
 			ctx:        rawptr,
@@ -815,7 +628,7 @@ exec_columnar_records :: proc(
 				return {err = actx.err}, true, false
 			}
 			if aerr != nil {
-				return {err = .No_Memory if is_alloc_err(aerr) else .Read_Error, read_err = aerr}, true, false
+				return {err = tape_err_kind(aerr), read_err = aerr}, true, false
 			}
 			res.records = actx.records
 			return res, true, false
@@ -832,35 +645,17 @@ exec_columnar_records :: proc(
 		sro.runner = nil
 		out_recs: [RECORD_BATCH_SIZE]tape.Record = ---
 		docs: [RECORD_BATCH_SIZE]tape.Document = ---
-		Count_Emit :: struct {
-			inner:   Emitter,
-			emitted: u64,
-		}
-		count_emit_fn :: proc(data: rawptr, bytes: []u8) -> bool {
-			c := (^Count_Emit)(data)
-			if !emit_bytes(c.inner, bytes) {
-				return false
-			}
-			c.emitted += 1
-			return true
-		}
-		ce := Count_Emit{inner = opts.emit}
-		emit_w := Emitter{fn = count_emit_fn, data = &ce}
+		ce := Guard_Emit{inner = opts.emit}
+		emit_w := Emitter{fn = guard_emit_fn, data = &ce}
 
-		pq_serial_scan :: proc(r: rawptr, d: ^tape.Demand, o: []tape.Record, docs: []tape.Document, a: runtime.Allocator) -> int {
-			return parquet.records_scan((^parquet.Records)(r), d, o, docs, {}, a)
-		}
-		ar_serial_scan :: proc(r: rawptr, d: ^tape.Demand, o: []tape.Record, docs: []tape.Document, a: runtime.Allocator) -> int {
-			return arrow.records_scan((^arrow.Records)(r), d, o, docs, {}, a)
-		}
 		serial_scan_loop :: proc(
 			recs: rawptr,
-			scan_fn: proc(r: rawptr, d: ^tape.Demand, o: []tape.Record, docs: []tape.Document, a: runtime.Allocator) -> int,
+			scan_fn: Col_Scan_Fn,
 			scan_dem: ^tape.Demand,
 			clear_partial: bool,
 			dec: ^Decision,
 			opts: ^Exec_Options,
-			ce: ^Count_Emit,
+			ce: ^Guard_Emit,
 			emit_w: Emitter,
 			out_recs: []tape.Record,
 			docs: []tape.Document,
@@ -879,6 +674,9 @@ exec_columnar_records :: proc(
 				}
 				if n == 0 { return false, false }
 				t_eval := stats_tick_now() if track_stats else {}
+				defer if track_stats {
+					opts.stats.eval_ms += stats_tick_ms(t_eval)
+				}
 				for i in 0 ..< n {
 					r_info := out_recs[i]
 					meta := make_record_meta(opts, res.records, r_info, nil)
@@ -893,7 +691,6 @@ exec_columnar_records :: proc(
 					eval_err := opts.eval(opts.eval_ctx, &doc_val, meta, emit_w)
 					res.emitted = ce.emitted
 					if eval_err == .Tainted {
-						if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 						if res.emitted == 0 && scan_dem != nil && (opts.rerun_whole_on_taint || dec.rerun_safe) {
 							notify_worker_fallback(opts, opts.file_index, 0)
 							return true, true
@@ -902,13 +699,9 @@ exec_columnar_records :: proc(
 						return true, false
 					}
 					if eval_err != .None {
-						if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 						res.err = eval_err
 						return true, false
 					}
-				}
-				if track_stats {
-					opts.stats.eval_ms += stats_tick_ms(t_eval)
 				}
 			}
 		}
@@ -920,20 +713,20 @@ exec_columnar_records :: proc(
 			clear_partial: bool,
 			dec: ^Decision,
 			opts: ^Exec_Options,
-			ce: ^Count_Emit,
+			ce: ^Guard_Emit,
 			emit_w: Emitter,
 			out_recs: []tape.Record,
 			docs: []tape.Document,
 			res: ^Exec_Result,
 		) -> (stopped, rerun: bool) {
 			if lr.err != nil {
-				res^ = {err = .No_Memory if is_alloc_err(lr.err) else .Read_Error, read_err = lr.err}
+				res^ = {err = tape_err_kind(lr.err), read_err = lr.err}
 				return true, false
 			}
 			when R == parquet.Records {
-				scan_fn :: pq_serial_scan
+				scan_fn :: pq_scan_cb
 			} else {
-				scan_fn :: ar_serial_scan
+				scan_fn :: ar_scan_cb
 			}
 			if s_stop, s_rerun := serial_scan_loop(lr, scan_fn, scan_dem, clear_partial, dec, opts, ce, emit_w, out_recs, docs, res); s_stop {
 				if s_rerun {
@@ -954,8 +747,7 @@ exec_columnar_records :: proc(
 				stats_add_records(opts.stats, total_rows if total_rows > 0 else res.records, res.records, pruned)
 			}
 			if lr.records.err != nil {
-				res.err = .No_Memory if is_alloc_err(lr.records.err) else .Read_Error
-				res.read_err = lr.records.err
+				res.err, res.read_err = tape_err_kind(lr.records.err), lr.records.err
 			}
 			return false, false
 		}
@@ -980,18 +772,6 @@ exec_columnar_records :: proc(
 	}
 
 	n_tasks := min(unit_count, max(ro.runner.threads * 2, 1))
-	slots, serr := make([]Coarse_Chunk_Slot, n_tasks, opts.allocator)
-	if serr != nil {
-		return {err = .No_Memory, read_err = serr}, true, false
-	}
-	defer {
-		release_coarse_slot_workers(slots, opts)
-		for &s in slots {
-			coarse_chunk_slot_destroy(&s)
-		}
-		delete(slots, opts.allocator)
-	}
-
 	Col_Task_Stats :: struct #align(tape.CACHE_LINE) {
 		nodes_built:  u64,
 		scanned:      u64,
@@ -999,18 +779,6 @@ exec_columnar_records :: proc(
 		pruned:       u64,
 		bytes_pruned: u64,
 	}
-	task_stats: []Col_Task_Stats
-	if opts.stats != nil {
-		tserr: runtime.Allocator_Error
-		task_stats, tserr = make([]Col_Task_Stats, n_tasks, opts.allocator)
-		if tserr != nil {
-			return {err = .No_Memory, read_err = tserr}, true, false
-		}
-	}
-	defer if task_stats != nil {
-		delete(task_stats, opts.allocator)
-	}
-
 	Col_Rec_Job :: struct {
 		src:            []u8,
 		spec:           Spec,
@@ -1038,62 +806,54 @@ exec_columnar_records :: proc(
 	}
 
 	job := Col_Rec_Job{
-		src           = src,
-		spec          = dec.spec,
-		ro            = ro,
-		scan_dem      = scan_dem,
-		clear_partial = clear_partial,
-		col_filter    = col_filter_ptr,
-		agg_filter    = agg_filter_ptr,
-		eval          = opts.eval,
-		eval_ctx      = opts.eval_ctx,
-		agg_batch     = opts.agg_batch,
+		src            = src,
+		spec           = dec.spec,
+		ro             = ro,
+		scan_dem       = scan_dem,
+		clear_partial  = clear_partial,
+		col_filter     = col_filter_ptr,
+		agg_filter     = agg_filter_ptr,
+		eval           = opts.eval,
+		eval_ctx       = opts.eval_ctx,
+		agg_batch      = opts.agg_batch,
 		batch_cols_req = batch_cols_req,
-		use_agg       = use_agg && agg_par_ok,
-		workers       = opts.workers,
-		coalesce_emit = opts.coalesce_emit,
-		file_index    = opts.file_index,
-		file_path     = opts.file_path,
-		unit_count    = unit_count,
-		n_tasks       = n_tasks,
-		slots         = slots,
-		task_stats    = task_stats,
+		use_agg        = use_agg && agg_par_ok,
+		workers        = opts.workers,
+		coalesce_emit  = opts.coalesce_emit,
+		file_index     = opts.file_index,
+		file_path      = opts.file_path,
+		unit_count     = unit_count,
+		n_tasks        = n_tasks,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
 	job.locked_scratch = locked_scratch_init(&job.alloc_wrap, &job.scratch_wrap, ro.scratch)
 
-	Col_Emit_Ctx :: struct {
-		slot:     ^Coarse_Chunk_Slot,
-		coalesce: bool,
+	slots, serr := coarse_slots_make(n_tasks, opts.allocator, hook.locked_allocator(&job.alloc_wrap))
+	if serr != nil {
+		return {err = .No_Memory, read_err = serr}, true, false
 	}
+	defer coarse_slots_destroy(slots, opts.allocator, opts)
+	job.slots = slots
 
-	col_emit_fn :: proc(data: rawptr, bytes: []u8) -> bool {
-		ec := (^Col_Emit_Ctx)(data)
-		off := len(ec.slot.out_buf)
-		if _, aerr := append(&ec.slot.out_buf, ..bytes); aerr != nil {
-			ec.slot.err, ec.slot.read_err = .No_Memory, aerr
-			return false
+	task_stats: []Col_Task_Stats
+	if opts.stats != nil {
+		tserr: runtime.Allocator_Error
+		task_stats, tserr = make([]Col_Task_Stats, n_tasks, opts.allocator)
+		if tserr != nil {
+			return {err = .No_Memory, read_err = tserr}, true, false
 		}
-		ec.slot.emitted_items += 1
-		if !ec.coalesce && !slot_push_slice(ec.slot, off, len(bytes)) {
-			resize(&ec.slot.out_buf, off)
-			return false
-		}
-		return true
 	}
+	defer if task_stats != nil {
+		delete(task_stats, opts.allocator)
+	}
+	job.task_stats = task_stats
 
 	run_col_rec_task :: proc(arg: rawptr, k: int) {
 		j := (^Col_Rec_Job)(arg)
 		lalloc := hook.locked_allocator(&j.alloc_wrap)
 		slot := &j.slots[k]
-		slot.out_buf.allocator = lalloc
-		slot.offs.allocator = lalloc
-		slot.lens.allocator = lalloc
 		lo := (k * j.unit_count) / j.n_tasks
 		hi := ((k + 1) * j.unit_count) / j.n_tasks
-		if lo >= hi {
-			return
-		}
 		chunk_ro := j.ro
 		chunk_ro.runner = nil
 		if j.locked_scratch.procedure != nil {
@@ -1102,16 +862,9 @@ exec_columnar_records :: proc(
 
 		wctx := j.eval_ctx
 		has_wctx := false
-		defer if has_wctx {
-			if j.workers.merge != nil {
-				slot.wctx = wctx
-				slot.wctx_idx = k
-			} else if j.workers.fini != nil {
-				j.workers.fini(j.eval_ctx, k, wctx)
-			}
-		}
+		defer handoff_worker_ctx(&slot.wctx, &slot.wctx_idx, k, wctx, has_wctx, j.workers, j.eval_ctx)
 
-		ec := Col_Emit_Ctx{slot = slot, coalesce = j.coalesce_emit}
+		ec := Coarse_Emit_Ctx{slot = slot, coalesce = j.coalesce_emit}
 		out_recs: [RECORD_BATCH_SIZE]tape.Record = ---
 		docs: [RECORD_BATCH_SIZE]tape.Document = ---
 		track_stats := len(j.task_stats) > 0
@@ -1165,8 +918,7 @@ exec_columnar_records :: proc(
 				} else if actx.err != .None {
 					slot.err = actx.err
 				} else if aerr != nil {
-					slot.err = .No_Memory if is_alloc_err(aerr) else .Read_Error
-					slot.read_err = aerr
+					slot.err, slot.read_err = tape_err_kind(aerr), aerr
 				}
 				return
 			}
@@ -1183,15 +935,14 @@ exec_columnar_records :: proc(
 			lalloc: runtime.Allocator,
 			wctx: ^rawptr,
 			has_wctx: ^bool,
-			ec: ^Col_Emit_Ctx,
+			ec: ^Coarse_Emit_Ctx,
 			out_recs: []tape.Record,
 			docs: []tape.Document,
 			track_stats: bool,
 			local_nodes: ^u64,
 		) {
 			if lr.err != nil {
-				slot.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
-				slot.read_err = lr.err
+				slot.err, slot.read_err = tape_err_kind(lr.err), lr.err
 				return
 			}
 			for {
@@ -1226,7 +977,7 @@ exec_columnar_records :: proc(
 						hi           = r_info.hi,
 						key          = r_info.key,
 					}
-					eval_err := j.eval(wctx^, &doc_val, meta, Emitter{fn = col_emit_fn, data = ec})
+					eval_err := j.eval(wctx^, &doc_val, meta, Emitter{fn = coarse_emit_fn, data = ec})
 					if slot.err == .No_Memory { return }
 					if eval_err == .Tainted {
 						slot.err, slot.tainted = .Tainted, true
@@ -1251,8 +1002,7 @@ exec_columnar_records :: proc(
 				j.task_stats[k].pruned = pruned
 			}
 			if lr.err != nil {
-				slot.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
-				slot.read_err = lr.err
+				slot.err, slot.read_err = tape_err_kind(lr.err), lr.err
 			}
 		}
 
@@ -1269,6 +1019,16 @@ exec_columnar_records :: proc(
 	}
 
 	tape.fan_each(ro.runner, n_tasks, run_col_rec_task, &job)
+
+	// If any worker tainted on partial demand before any output was emitted, rerun cleanly with whole row docs.
+	for k in 0 ..< n_tasks {
+		if slots[k].tainted && scan_dem != nil && (opts.rerun_whole_on_taint || dec.rerun_safe) {
+			stats_set_fallback(opts.stats, "partial_scan_tainted")
+			notify_worker_fallback(opts, opts.file_index, 0)
+			return {}, false, true
+		}
+	}
+
 	if opts.stats != nil {
 		tot_nodes, tot_scanned, tot_matched, tot_pruned, tot_bytes_pruned: u64
 		for ts in task_stats {
@@ -1280,16 +1040,6 @@ exec_columnar_records :: proc(
 		}
 		stats_flush(opts.stats, tot_nodes, tot_scanned, tot_matched, tot_pruned)
 		opts.stats.bytes_scanned = u64(len(src)) - min(tot_bytes_pruned, u64(len(src)))
-	}
-
-	// If any worker tainted on partial demand before any output was emitted, rerun cleanly with whole row docs.
-	for k in 0 ..< n_tasks {
-		if slots[k].tainted && scan_dem != nil && (opts.rerun_whole_on_taint || dec.rerun_safe) {
-			stats_set_fallback(opts.stats, "partial_scan_tainted")
-			notify_worker_fallback(opts, opts.file_index, 0)
-			release_coarse_slot_workers(slots, opts)
-			return {}, false, true
-		}
 	}
 
 	for k in 0 ..< n_tasks {

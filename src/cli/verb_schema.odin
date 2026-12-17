@@ -11,6 +11,25 @@ import "stury:lib/schema/model"
 import "stury:lib/schema/schema"
 
 @(private, optimization_mode = "favor_size")
+schema_change_texts :: proc(ch: schema.Change, alloc: runtime.Allocator) -> (os_txt: string, os_own: bool, ns_txt: string, ns_own: bool) {
+	os_txt, ns_txt = "none", "none"
+	if ov, ok := ch.old.?; ok {
+		if jt, jok := value_json_text(ov, alloc); jok { os_txt, os_own = jt, true }
+	}
+	if nv, ok := ch.new.?; ok {
+		if jt, jok := value_json_text(nv, alloc); jok { ns_txt, ns_own = jt, true }
+	}
+	return
+}
+
+@(private, optimization_mode = "favor_size")
+witness_json_text :: proc(inc: schema.Inclusion, alloc: runtime.Allocator) -> (string, bool) {
+	witness_doc := inc.witness
+	if len(witness_doc.nodes) == 0 { return "", false }
+	return json_text(&witness_doc, alloc)
+}
+
+@(private, optimization_mode = "favor_size")
 report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description, new_path: string, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
 	c, err := schema.compare(old, new, {format_assert = o.format_assert}, alloc)
 	if err != nil { fmt.wprintln(stderr_w, "stury: error: out of memory"); return EXIT_RUNTIME }
@@ -37,11 +56,11 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 		ci_report_init(&ci_rep, balloc, "stury diff --compat")
 		defer ci_report_destroy(&ci_rep)
 		_ = ci_report_add_target(&ci_rep, new_path, "<schema>")
-		if exit_code != EXIT_OK && !ci_record_compat_findings(&ci_rep, o, new_path, &c, alloc) {
+		if exit_code != EXIT_OK && !ci_record_compat_findings(&ci_rep, o, new_path, &c, !back_ok, !fwd_ok, alloc) {
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return EXIT_RUNTIME
 		}
-		if ecode, eok := ci_report_finish_emit(&ci_rep, o.report, osink, stderr_w, alloc); !eok { return ecode }
+		if ecode := ci_report_finish_emit(&ci_rep, o.report, osink, stderr_w, alloc); ecode != EXIT_OK { return ecode }
 		return exit_code
 	}
 
@@ -49,14 +68,7 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 	defer strings.builder_destroy(&sb)
 	for ch in c.changes {
 		strings.builder_reset(&sb)
-		os_txt, ns_txt := "none", "none"
-		os_own, ns_own := false, false
-		if ov, ok := ch.old.?; ok {
-			if jt, jok := value_json_text(ov, alloc); jok { os_txt, os_own = jt, true }
-		}
-		if nv, ok := ch.new.?; ok {
-			if jt, jok := value_json_text(nv, alloc); jok { ns_txt, ns_own = jt, true }
-		}
+		os_txt, os_own, ns_txt, ns_own := schema_change_texts(ch, alloc)
 		if as_json {
 			strings.write_string(&sb, `{"path":`)
 			write_steps(&sb, ch.path, true)
@@ -81,7 +93,7 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 }
 
 // The compact JSON text of `v`, owned by the caller. False when `v` has no JSON spelling.
-@(private, optimization_mode = "favor_size")
+@(private = "file", optimization_mode = "favor_size")
 value_json_text :: proc(v: engine.Schema_Value, alloc: runtime.Allocator) -> (string, bool) {
 	doc, ok := schema.value_document(v, alloc)
 	if !ok { return "", false }
@@ -89,7 +101,7 @@ value_json_text :: proc(v: engine.Schema_Value, alloc: runtime.Allocator) -> (st
 	return json_text(&doc, alloc)
 }
 
-@(private, optimization_mode = "favor_size")
+@(private = "file", optimization_mode = "favor_size")
 json_text :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> (string, bool) {
 	text, _, err := engine.write(doc, engine.spec_of_id(.Json), {}, alloc)
 	if err != nil {
@@ -102,16 +114,7 @@ json_text :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> (string, boo
 @(private = "file", optimization_mode = "favor_size")
 print_inclusion :: proc(osink: ^Out_Stream, sb: ^strings.Builder, as_json: bool, name: string, inc: schema.Inclusion, from, to: string, alloc: runtime.Allocator) -> bool {
 	strings.builder_reset(sb)
-	witness_doc := inc.witness
-	witness, has_witness := "", len(witness_doc.nodes) > 0
-	if has_witness {
-		w, wok := json_text(&witness_doc, alloc)
-		if !wok {
-			has_witness = false
-		} else {
-			witness = w
-		}
-	}
+	witness, has_witness := witness_json_text(inc, alloc)
 	defer if has_witness { delete(witness, alloc) }
 	if as_json {
 		fmt.sbprintf(sb, "{{\"%s\":{{\"verdict\":\"%v\"", name, inc.verdict)
@@ -124,7 +127,11 @@ print_inclusion :: proc(osink: ^Out_Stream, sb: ^strings.Builder, as_json: bool,
 	} else {
 		fmt.sbprintf(sb, "%s: %v", name, inc.verdict)
 		if inc.verdict == .No {
-			fmt.sbprintf(sb, ", %s passes %s and fails %s", witness, from, to)
+			if has_witness {
+				fmt.sbprintf(sb, ", %s passes %s and fails %s", witness, from, to)
+			} else {
+				fmt.sbprintf(sb, ", %s schema is not a subset of %s schema", from, to)
+			}
 		} else if inc.verdict == .Unknown && inc.reason != "" {
 			fmt.sbprintf(sb, ", not proven at %s", inc.reason)
 		}
@@ -139,7 +146,14 @@ print_inclusion :: proc(osink: ^Out_Stream, sb: ^strings.Builder, as_json: bool,
 infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, loaded_src: Maybe([]u8) = nil, xml_transcoded := false) -> (engine.Schema_Description, int) {
 	inf := schema.Inferred{ranges = o.ranges}
 	defer schema.inferred_destroy(&inf)
-	if code := infer_file_into(&inf, o, path, stdin_override, runner, stderr_w, alloc, xml_desc, loaded_src, xml_transcoded); code != EXIT_OK {
+	sc_cache: Schema_Cache
+	sc_cache_ptr: ^Schema_Cache
+	if xml_desc == nil {
+		schema_cache_init(&sc_cache, alloc)
+		sc_cache_ptr = &sc_cache
+	}
+	defer if sc_cache_ptr != nil { schema_cache_destroy(&sc_cache) }
+	if code := infer_file_into(&inf, o, path, stdin_override, runner, stderr_w, alloc, xml_desc, sc_cache_ptr, loaded_src, xml_transcoded); code != EXIT_OK {
 		return {}, code
 	}
 	out, ierr := schema.inferred(&inf, alloc)
@@ -147,10 +161,15 @@ infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), r
 }
 
 @(private = "file", optimization_mode = "favor_size")
-infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, loaded_src: Maybe([]u8) = nil, xml_transcoded := false, qw: ^Quarantine_Writer = nil, bad_cnt: ^int = nil) -> int {
-	path, fpc := file_policy_ctx_resolve(o, raw_path, alloc)
-	defer file_policy_ctx_destroy(&fpc)
-	file_o := fpc.opts
+infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, xml_sc_cache: ^Schema_Cache = nil, loaded_src: Maybe([]u8) = nil, xml_transcoded := false, qw: ^Quarantine_Writer = nil, bad_cnt: ^int = nil) -> int {
+	path := raw_path
+	file_o := o^
+	fpc: File_Policy_Ctx
+	if loaded_src == nil {
+		path, fpc = file_policy_ctx_resolve(o, raw_path, alloc)
+		file_o = fpc.opts
+	}
+	defer if loaded_src == nil { file_policy_ctx_destroy(&fpc) }
 
 	display := "<stdin>" if path == "-" else path
 	sp, fr, explicit_spec := detect_file_spec_info(&file_o, path, alloc)
@@ -175,80 +194,35 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, st
 	}
 
 	eff_xml_desc := xml_desc
-	local_xml_sc: ^schema.Compiled
-	defer if local_xml_sc != nil { schema.destroy(local_xml_sc) }
 	if eff_xml_desc == nil && ok_e && .Xml_Arrays in se.caps && file_o.xml_arrays == .Schema {
-		if !check_xml_arrays_schema_binding(&file_o, sp, path, stderr_w) {
-			return EXIT_USAGE
-		}
-		sc, _, sc_ok := compile_schema_file(&file_o, file_o.schema_file, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
-		if !sc_ok { return EXIT_USAGE }
-		local_xml_sc = sc
-		eff_xml_desc = sc.description
+		if !check_xml_arrays_schema_binding(&file_o, sp, path, stderr_w) { return EXIT_USAGE }
+		xd, xok := resolve_file_xml_schema_desc(&file_o, o, se.caps, nil, xml_sc_cache, stdin_override, stderr_w)
+		if !xok { return EXIT_USAGE }
+		eff_xml_desc = xd
 	}
 	ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded if has_view else xml_transcoded)
 	eff_fr := promote_single_framing(se, fr) if ok_e else fr
-	if ok_e && fr == .Single && se.family == .Json {
-		eff_fr = .Concatenated
-	}
 	no_snip := len(file_o.redact_paths) > 0
 	if ok_e && !se.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
 		it, ok := rec_loop_open(src, sp, eff_fr, ro, file_o.skip_bad, display, stderr_w, alloc, no_snippet = no_snip)
 		if !ok { return EXIT_RUNTIME }
 		defer rec_loop_close(&it)
+
+		tt: engine.Write_Token_Tape
 		if file_o.slurp {
-			tt: engine.Write_Token_Tape
 			if terr := engine.token_tape_start(&tt, true, int(file_o.budget.depth), alloc); terr != nil {
 				return EXIT_RUNTIME
 			}
-			defer engine.token_tape_drop(&tt)
-			rec_no := i64(0)
-			for rec, rinfo, err in rec_loop_next(&it) {
-				rec_no += 1
-				if err != nil {
-					if file_o.skip_bad {
-						_ = print_tape_error(stderr_w, display, err, src, sp, ignoring = true, no_snippet = no_snip)
-						if qw != nil && qw.active {
-							_ = quarantine_write_bad(qw, rec_no, display, err, rec, sp, alloc, src, 0)
-						}
-						if bad_cnt != nil { bad_cnt^ += 1 }
-						continue
-					}
-					_ = print_tape_error(stderr_w, display, err, src, sp, no_snippet = no_snip)
-					return EXIT_RUNTIME
-				}
-				doc, berr := engine.build(rec, sp, ro, alloc)
-				if berr != nil {
-					if file_o.skip_bad {
-						_ = print_tape_error(stderr_w, display, berr, rec, sp, ignoring = true, place_src = src, place_off = rinfo.lo, no_snippet = no_snip)
-						if qw != nil && qw.active {
-							_ = quarantine_write_bad(qw, rec_no, display, berr, rec, sp, alloc, src, rinfo.lo)
-						}
-						if bad_cnt != nil { bad_cnt^ += 1 }
-						continue
-					}
-					_ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip)
-					return EXIT_RUNTIME
-				}
-				terr := engine.tokens_of(&doc, tape.ROOT, &tt, engine.token_tape_take, alloc)
-				tape.destroy_document(&doc)
-				if terr != nil { return EXIT_RUNTIME }
-			}
-			if it.tail_err != nil { return EXIT_RUNTIME }
-			if !engine.token_tape_done(&tt) { return EXIT_RUNTIME }
-			tdoc, derr := engine.token_tape_document(&tt)
-			if derr != nil { return EXIT_RUNTIME }
-			return EXIT_OK if schema.infer_document(inf, &tdoc, tape.ROOT, alloc) == nil else EXIT_RUNTIME
 		}
+		defer if file_o.slurp { engine.token_tape_drop(&tt) }
+
 		rec_no := i64(0)
 		for rec, rinfo, err in rec_loop_next(&it) {
 			rec_no += 1
 			if err != nil {
 				if file_o.skip_bad {
 					_ = print_tape_error(stderr_w, display, err, src, sp, ignoring = true, no_snippet = no_snip)
-					if qw != nil && qw.active {
-						_ = quarantine_write_bad(qw, rec_no, display, err, rec, sp, alloc, src, 0)
-					}
+					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, display, err, rec, sp, alloc, src, 0) }
 					if bad_cnt != nil { bad_cnt^ += 1 }
 					continue
 				}
@@ -259,35 +233,32 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, st
 			if berr != nil {
 				if file_o.skip_bad {
 					_ = print_tape_error(stderr_w, display, berr, rec, sp, ignoring = true, place_src = src, place_off = rinfo.lo, no_snippet = no_snip)
-					if qw != nil && qw.active {
-						_ = quarantine_write_bad(qw, rec_no, display, berr, rec, sp, alloc, src, rinfo.lo)
-					}
+					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, display, berr, rec, sp, alloc, src, rinfo.lo) }
 					if bad_cnt != nil { bad_cnt^ += 1 }
 					continue
 				}
 				_ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip)
 				return EXIT_RUNTIME
 			}
-			ierr := schema.infer_document(inf, &doc, tape.ROOT, alloc)
+			step_ok := engine.tokens_of(&doc, tape.ROOT, &tt, engine.token_tape_take, alloc) == nil if file_o.slurp else schema.infer_document(inf, &doc, tape.ROOT, alloc) == nil
 			tape.destroy_document(&doc)
-			if ierr != nil { return EXIT_RUNTIME }
+			if !step_ok { return EXIT_RUNTIME }
 		}
-		return EXIT_OK if it.tail_err == nil else EXIT_RUNTIME
+		if it.tail_err != nil { return EXIT_RUNTIME }
+		if file_o.slurp {
+			if !engine.token_tape_done(&tt) { return EXIT_RUNTIME }
+			tdoc, derr := engine.token_tape_document(&tt)
+			if derr != nil { return EXIT_RUNTIME }
+			return EXIT_OK if schema.infer_document(inf, &tdoc, tape.ROOT, alloc) == nil else EXIT_RUNTIME
+		}
+		return EXIT_OK
 	}
 	doc, berr := engine.build(src, sp, ro, alloc)
 	if berr != nil { _ = print_tape_error(stderr_w, display, berr, src, sp, no_snippet = no_snip); return EXIT_RUNTIME }
 	defer tape.destroy_document(&doc)
-	if ok_e && .Xml_Arrays in se.caps && file_o.xml_arrays == .Schema && eff_xml_desc != nil {
-		if nerr := engine.apply_xml_arrays(&doc, .Schema, eff_xml_desc, alloc); nerr != nil {
-			_ = print_tape_error(stderr_w, display, nerr, src, sp, no_snippet = no_snip)
-			return EXIT_RUNTIME
-		}
-	}
-	if file_o.with_attrs && doc.format != nil && .Attribute in doc.format.facts {
-		if aerr := engine.materialize_attrs(&doc, alloc); aerr != nil {
-			_ = print_tape_error(stderr_w, display, aerr, src, sp, no_snippet = no_snip)
-			return EXIT_RUNTIME
-		}
+	if perr := engine.postprocess_xml_doc(&doc, file_o.xml_arrays, eff_xml_desc, file_o.with_attrs, alloc); perr != nil {
+		_ = print_tape_error(stderr_w, display, perr, src, sp, no_snippet = no_snip)
+		return EXIT_RUNTIME
 	}
 	if file_o.records && len(doc.nodes) > 0 && doc.nodes[tape.ROOT].kind == .Array {
 		cur := tape.Node_Index(tape.ROOT) + 1
@@ -303,29 +274,27 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, st
 	return EXIT_OK if schema.infer_document(inf, &doc, tape.ROOT, alloc) == nil else EXIT_RUNTIME
 }
 
-// Writes schema document `doc` as the output format asks, or as JSON spelled by `json_opts` for none. `ind` is the indent
-// of another format's text. `formatted_ok` is false when the document cannot be spelled that way, and `io_ok` when
-// the output failed.
+// Writes schema document `doc` as the output format asks, or as JSON with `default_indent`.
+// `formatted_ok` is false when the document cannot be spelled that way, and `io_ok` when output failed.
 @(private = "file", optimization_mode = "favor_size")
-emit_schema_doc :: proc(osink: ^Out_Stream, doc: ^tape.Document, o: ^Options, json_opts: engine.Write_Options, ind: i8, alloc: runtime.Allocator) -> (formatted_ok, io_ok: bool) {
+emit_schema_doc :: proc(osink: ^Out_Stream, doc: ^tape.Document, o: ^Options, default_indent: i8, alloc: runtime.Allocator) -> (formatted_ok, io_ok: bool) {
 	if o.to_render != .None {
-		ft, werr := write_doc_render(doc, o.to_render, {sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, alloc)
+		ft, werr := write_doc_render(doc, o.to_render, cli_render_opts(o), alloc)
 		if werr != nil { return false, true }
 		defer delete(ft, alloc)
 		return true, out_stream_bytes_nl(osink, ft)
 	}
-	to, wopts := engine.spec_of_id(.Json), json_opts
-	if o.has_to && !(o.to_spec == engine.spec_of_id(.Json) && o.to_framing == .Single) {
-		to, wopts = o.to_spec, make_write_opts(o, o.to_spec, ind)
-	}
+	ind := i8(0) if o.compact else default_indent
+	to := o.to_spec if o.has_to else engine.spec_of_id(.Json)
+	wopts := make_write_opts(o, to, ind)
 	ft, _, ferr := engine.write(doc, to, wopts, alloc)
 	if ferr != nil { return false, true }
 	defer delete(ft, alloc)
 	to_e, _ := engine.entry_of_spec(to)
-	if to_e.binary {
+	if to_e.binary || o.to_jcs {
 		return true, out_stream_bytes(osink, ft)
 	}
-	if o.has_to && o.to_framing == .Seq {
+	if o.has_to && o.to_framing == .Seq && wopts.framing != .Seq {
 		rs := [1]u8{0x1e}
 		if !out_stream_write(osink, rs[:]) { return true, false }
 	}
@@ -348,10 +317,13 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 	case .Infer:
 		inf := schema.Inferred{ranges = o.ranges}
 		defer if !fast_exit { schema.inferred_destroy(&inf) }
+		sc_cache: Schema_Cache
+		schema_cache_init(&sc_cache, alloc)
+		defer if !fast_exit { schema_cache_destroy(&sc_cache) }
 		paths := input_paths_or_stdin(o)
 		qw: Quarantine_Writer
 		if o.quarantine != "" {
-			if !quarantine_open(&qw, o.quarantine, stderr_w, alloc, redact = len(o.redact_paths) > 0) { return EXIT_USAGE }
+			if !quarantine_open(&qw, o.quarantine, stderr_w, redact = len(o.redact_paths) > 0) { return EXIT_USAGE }
 		}
 		defer if qw.active { quarantine_close(&qw, stderr_w) }
 		has_open_err, has_fault := false, false
@@ -361,12 +333,8 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 				has_open_err = true
 				continue
 			}
-			if code := infer_file_into(&inf, o, p, stdin_override, runner, stderr_w, alloc, qw = &qw, bad_cnt = &total_bad); code != EXIT_OK {
-				if code == EXIT_USAGE {
-					has_open_err = true
-				} else {
-					has_fault = true
-				}
+			if code := infer_file_into(&inf, o, p, stdin_override, runner, stderr_w, alloc, xml_sc_cache = &sc_cache, qw = &qw, bad_cnt = &total_bad); code != EXIT_OK {
+				if code == EXIT_USAGE { has_open_err = true } else { has_fault = true }
 			}
 		}
 		print_bad_records_skipped(&osink, stderr_w, u64(total_bad))
@@ -375,7 +343,6 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		desc, ierr := schema.inferred(&inf, alloc)
 		if ierr != nil { return EXIT_RUNTIME }
 		defer if !fast_exit { engine.destroy_schema_description(&desc) }
-		jopts := engine.Write_Options{indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact, sort_keys = o.sort_keys, ascii = o.ascii}
 		sdoc, werr := schema.write_schema(&desc, alloc)
 		if werr.kind != .None {
 			fmt.wprintf(stderr_w, "stury: error: %s\n", werr.message)
@@ -383,7 +350,7 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 			return EXIT_RUNTIME
 		}
 		defer if !fast_exit { tape.destroy_document(&sdoc) }
-		fok, iok := emit_schema_doc(&osink, &sdoc, o, jopts, i8(jopts.indent), alloc)
+		fok, iok := emit_schema_doc(&osink, &sdoc, o, o.indent, alloc)
 		if !fok { fmt.wprintln(stderr_w, "stury: error formatting inferred schema"); return EXIT_RUNTIME }
 		if !iok || !out_stream_flush(&osink) {
 			return report_stdout_error(stderr_w, osink.io_err)
@@ -404,7 +371,7 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 			fmt.wprintf(stderr_w, "stury: schema %s takes one schema file\n", verb_name)
 			return EXIT_USAGE
 		}
-		sc, _, ok := compile_schema_file(o, spath, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
+		sc, ok := compile_schema_file(o, spath, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
 		if !ok { return EXIT_USAGE }
 		defer if !fast_exit { schema.destroy(sc) }
 
@@ -414,24 +381,21 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 			if o.has_to && o.to_render == .None {
 				if te, tok := engine.entry_of_spec(o.to_spec); tok {
 					if te.family == .Yaml { to_is_yaml = true }
-					if sopts.count > 1 && (.Single_Doc_Write in te.caps || .Columnar_Buffered_Write in te.caps || te.tabular) {
+					if sopts.count > 1 && (o.to_jcs || .Single_Doc_Write in te.caps || .Columnar_Buffered_Write in te.caps || te.tabular) {
 						fmt.wprintf(stderr_w, "stury: error: schema sample --count %d cannot emit multiple %s documents; use --count 1 or a multi-document format\n", sopts.count, o.to_name)
 						return EXIT_USAGE
 					}
 				}
 			}
-			SOut :: struct { osink: ^Out_Stream, stderr_w: io.Writer, o: ^Options, json_opts: engine.Write_Options, alloc: runtime.Allocator, is_yaml: bool, emitted: int, fmt_failed: bool }
-			sout := SOut{
-				osink = &osink, stderr_w = stderr_w, o = o, alloc = alloc, is_yaml = to_is_yaml,
-				json_opts = {indent = u8(max(o.indent, 0)) if o.indent_set && !o.compact else 0, tab = o.tab && !o.compact, sort_keys = o.sort_keys, ascii = o.ascii},
-			}
+			SOut :: struct { osink: ^Out_Stream, o: ^Options, alloc: runtime.Allocator, is_yaml: bool, emitted: int, fmt_failed: bool }
+			sout := SOut{osink = &osink, o = o, alloc = alloc, is_yaml = to_is_yaml}
 			serr := schema.sample_each(sc.description, sopts, proc(doc: ^tape.Document, user: rawptr) {
 				so := (^SOut)(user)
 				if so.osink.failed || so.fmt_failed { return }
 				if so.is_yaml && so.emitted > 0 {
 					if !out_stream_write(so.osink, transmute([]u8)string("---\n")) { return }
 				}
-				if fok, _ := emit_schema_doc(so.osink, doc, so.o, so.json_opts, so.o.indent if so.o.indent_set else 0, so.alloc); !fok {
+				if fok, _ := emit_schema_doc(so.osink, doc, so.o, so.o.indent if so.o.indent_set else 0, so.alloc); !fok {
 					so.fmt_failed = true
 					return
 				}

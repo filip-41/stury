@@ -231,7 +231,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 			}
 			// The depth limit is judged before the head and its count.
 			if d >= w.depth {
-				if k := deepen(w, &hs, i); k != 0 {
+				if k := binary.deepen(w, &hs, i); k != 0 {
 					return hook.walk_result(i, k)
 				}
 			}
@@ -356,7 +356,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 				return fault(at, .Bad_Char, .Bad_Tag_Content)
 			}
 			if d >= w.depth {
-				if k := deepen(w, &hs, start); k != 0 {
+				if k := binary.deepen(w, &hs, start); k != 0 {
 					return hook.walk_result(start, k)
 				}
 			}
@@ -410,7 +410,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 			}
 		case .Indefinite_Container:
 			if d >= w.depth {
-				if k := deepen(w, &hs, i); k != 0 {
+				if k := binary.deepen(w, &hs, i); k != 0 {
 					return hook.walk_result(i, k)
 				}
 			}

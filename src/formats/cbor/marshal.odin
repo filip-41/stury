@@ -6,7 +6,6 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:io"
 import "stury:lib/base/kernel"
-import "stury:lib/base/spell"
 import "stury:lib/codec/binary"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
@@ -76,15 +75,12 @@ Cbor_Sort_Key :: struct {
 	head_len: u8,
 }
 
-// Sorted map key for `.Text` (`opts.sort_keys` under `.Cbor`/`.Preferred`): carries both CBOR head and decimal text for ordering.
+// Sorted map key for `.Text` (`opts.sort_keys` under `.Cbor`/`.Preferred`): carries both CBOR head and decimal/text sort key.
 @(private = "file")
 Cbor_Text_Sort_Key :: struct {
-	text:     string,
+	key:      typed.Text_Sort_Key,
 	head:     [9]u8,
-	dec_buf:  [24]u8,
 	head_len: u8,
-	dec_len:  u8,
-	is_text:  bool,
 }
 
 @(private = "file")
@@ -110,9 +106,20 @@ marshal_out :: proc(fc: ^write.Fast_Out, value: rawptr, T: typeid, spec: Spec, o
 cbor_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool, $INDEFINITE: bool) -> ([^]u8, u32) #no_bounds_check {
 	major := u8(5) if is_obj else u8(4)
 	if empty {
-		return cbor_put_empty(p, major, INDEFINITE), 0
+		when INDEFINITE {
+			p[0], p[1] = (major << 5) | 31, 0xFF
+			return p[2:], 0
+		} else {
+			p[0] = major << 5
+			return p[1:], 0
+		}
 	}
-	return cbor_put_open(p, major, count, INDEFINITE), 0
+	when INDEFINITE {
+		p[0] = (major << 5) | 31
+		return p[1:], 0
+	} else {
+		return p[cbor_put_head(p, major, count):], 0
+	}
 }
 
 @(private)
@@ -127,12 +134,6 @@ cbor_close_container :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [
 	} else {
 		return buf, p, limit
 	}
-}
-
-@(private)
-cbor_noop_sep :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) {
-	_, _, _ = fc, aux, depth
-	return buf, p, limit, false
 }
 
 @(private = "file")
@@ -153,9 +154,6 @@ cbor_marshal_mode :: #force_no_inline proc(
 	close_container :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 		_, _, _ = is_obj, aux, depth
 		return cbor_close_container(fc, buf, p, limit, INDEFINITE)
-	}
-	noop_after :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 {
-		return p
 	}
 	put_fast_key :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 		_, _, _ = fc, aux, depth
@@ -179,9 +177,6 @@ cbor_marshal_mode :: #force_no_inline proc(
 		return {}, nil, nil
 	}
 	noop_unprep :: #force_inline proc(_: ^write.Fast_Out) {}
-	noop_order :: #force_inline proc "contextless" (_: struct{}, _: u32) -> u32 {
-		return 0
-	}
 
 	Sort_Key :: Cbor_Text_Sort_Key when KEY_ORDER == .Text else Cbor_Sort_Key
 	make_sort_key :: #force_inline proc "contextless" (dk: typed.Direct_Key) -> (Sort_Key, bool) {
@@ -193,7 +188,7 @@ cbor_marshal_mode :: #force_no_inline proc(
 	}
 	sort_key_less :: #force_inline proc "contextless" (a, b: ^Sort_Key) -> bool {
 		when KEY_ORDER == .Text {
-			return cbor_text_sort_key_less(a, b)
+			return typed.text_sort_key_less(&a.key, &b.key)
 		} else when KEY_ORDER == .Length_First {
 			return cbor_key_less_bytes(a, b, true)
 		} else {
@@ -201,9 +196,13 @@ cbor_marshal_mode :: #force_no_inline proc(
 		}
 	}
 	put_sort_key :: #force_inline proc(fc: ^write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^Sort_Key) -> ([^]u8, [^]u8, [^]u8, bool) {
-		_ = aux
-		_ = depth
-		return cbor_put_head_and_text(fc, buf, p, limit, &k.head[0], int(k.head_len), k.text)
+		_, _ = aux, depth
+		when KEY_ORDER == .Text {
+			text := k.key.text.s if k.key.text.dec_len == 0 else ""
+		} else {
+			text := k.text
+		}
+		return cbor_put_head_and_text(fc, buf, p, limit, &k.head[0], int(k.head_len), text)
 	}
 
 	return typed.marshal_direct(
@@ -212,9 +211,9 @@ cbor_marshal_mode :: #force_no_inline proc(
 		write.fast_buf_state, write.fast_sync_cursor, write.fast_grow, write.fast_has_err,
 		cbor_put_null, cbor_put_bool, cbor_put_i64_ptr, cbor_put_f64_ptr, cbor_put_rare,
 		cbor_put_text_inline, cbor_put_string_sync,
-		open_container, close_container, cbor_noop_sep, cbor_noop_sep, noop_after,
+		open_container, close_container, write.fast_noop_sep, write.fast_noop_sep, typed.marshal_noop_after,
 		put_fast_key, put_member_key,
-		noop_prep, noop_unprep, noop_order,
+		noop_prep, noop_unprep, typed.marshal_noop_order,
 		make_sort_key, sort_key_less, put_sort_key,
 		allocator,
 		keys = cbor_key,
@@ -244,29 +243,6 @@ cbor_put_head :: #force_inline proc "contextless" (p: [^]u8, major: u8, arg: u64
 		p[0] = m | 27
 		intrinsics.unaligned_store((^u64be)(p[1:]), u64be(arg))
 		return 9
-	}
-}
-
-// Requires >= 9 writable bytes at `p`.
-@(private, require_results)
-cbor_put_open :: #force_inline proc "contextless" (p: [^]u8, major: u8, n: u64, $INDEFINITE: bool) -> [^]u8 #no_bounds_check {
-	when INDEFINITE {
-		p[0] = (major << 5) | 31
-		return p[1:]
-	} else {
-		return p[cbor_put_head(p, major, n):]
-	}
-}
-
-// Requires >= 2 writable bytes at `p`.
-@(private, require_results)
-cbor_put_empty :: #force_inline proc "contextless" (p: [^]u8, major: u8, $INDEFINITE: bool) -> [^]u8 #no_bounds_check {
-	when INDEFINITE {
-		p[0], p[1] = (major << 5) | 31, 0xFF
-		return p[2:]
-	} else {
-		p[0] = major << 5
-		return p[1:]
 	}
 }
 
@@ -440,29 +416,10 @@ cbor_key_less_bytes :: #force_inline proc "contextless" (a, b: ^Cbor_Sort_Key, $
 
 @(private = "file")
 cbor_make_text_sort_key :: proc "contextless" (dk: typed.Direct_Key) -> (k: Cbor_Text_Sort_Key, ok: bool) #no_bounds_check {
-	switch dk.kind {
-	case .Text:
-		if !kernel.utf8_valid(transmute([]u8)dk.text) {
-			return {}, false
-		}
-		k.head_len = u8(cbor_put_head(&k.head[0], 3, u64(len(dk.text))))
-		k.is_text = true
-		k.text = dk.text
-	case .Int:
-		k.head_len = u8(cbor_put_i64(&k.head[0], i64(dk.raw)))
-		k.dec_len = u8(spell.put_i64(&k.dec_buf[0], i64(dk.raw)))
-	case .Uint:
-		k.head_len = u8(cbor_put_head(&k.head[0], 0, dk.raw))
-		k.dec_len = u8(spell.put_u64(&k.dec_buf[0], dk.raw))
-	}
+	base := cbor_make_sort_key(dk) or_return
+	k.head, k.head_len = base.head, base.head_len
+	k.key, _ = typed.make_text_sort_key(dk)
 	return k, true
-}
-
-@(private = "file")
-cbor_text_sort_key_less :: proc "contextless" (a, b: ^Cbor_Text_Sort_Key) -> bool #no_bounds_check {
-	sa := a.text if a.is_text else string(a.dec_buf[:a.dec_len])
-	sb := b.text if b.is_text else string(b.dec_buf[:b.dec_len])
-	return sa < sb
 }
 
 @(private = "file")

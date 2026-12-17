@@ -563,7 +563,7 @@ validate_row_no_dup_keys :: proc(
 			vn := pos + 1
 			if vn >= end { break }
 			kn := nodes[pos]
-			h := key_hash(slab, kn)
+			h := tape.lax_key_hash(slab, kn)
 			slot := h & mask
 			for {
 				sl := tab[slot]
@@ -571,7 +571,7 @@ validate_row_no_dup_keys :: proc(
 					tab[slot] = {hash = h, node = u32(pos + 1)}
 					break
 				}
-				if sl.hash == h && same_text(slab, nodes[sl.node - 1], slab, kn) {
+				if sl.hash == h && tape.lax_same_text(slab, nodes[sl.node - 1], slab, kn) {
 					return fault_at(0, .Duplicate_Column)
 				}
 				slot = (slot + 1) & mask

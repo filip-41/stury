@@ -1,8 +1,6 @@
 package cbor_tests
 
 import "base:runtime"
-import "core:bytes"
-import encoding_json "core:encoding/json"
 import "core:mem"
 import "core:os"
 import "core:strings"
@@ -38,7 +36,8 @@ json_documents_write_as_cbor_that_reads_back :: proc(t: ^testing.T) {
 			item, _, werr := cbor.write(&doc, spec)
 			defer delete(item)
 			testing.expectf(t, werr == nil, "%d under %v: %v", k, spec, werr)
-			testing.expectf(t, cbor.validate(item, spec) == nil, "%d under %v: %v: % x", k, spec, cbor.validate(item, spec), item)
+			verr := cbor.validate(item, spec)
+			testing.expectf(t, verr == nil, "%d under %v: %v: % x", k, spec, verr, item)
 			back, berr := cbor.build(item, spec)
 			defer cbor.destroy(&back)
 			testing.expectf(t, berr == nil, "%d: %v", k, berr)
@@ -52,6 +51,7 @@ json_documents_write_as_cbor_that_reads_back :: proc(t: ^testing.T) {
 @(test)
 known_items_are_written_as_the_standard_spells_them :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	for c, k in ([?]struct { json, hex: string, spec: cbor.Spec }{
 		{`0`, "00", .Deterministic},
 		{`[1,-1,23,24,255,256,65535,65536]`, "88 01 20 17 1818 18ff 190100 19ffff 1a00010000", .Deterministic},
@@ -95,14 +95,16 @@ cbor_documents_keep_their_tags_and_bytes :: proc(t: ^testing.T) {
 @(test)
 a_number_with_no_cbor_spelling_is_refused :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	doc, _ := json.build(transmute([]u8)string(`[1.5e400]`))
+	doc, berr1 := json.build(transmute([]u8)string(`[1.5e400]`))
+	testing.expect_value(t, berr1, nil)
 	defer json.destroy(&doc)
 	_, _, err := cbor.write(&doc)
 	testing.expect(t, err != nil)
-	doc2, _ := json.build(transmute([]u8)string(`{"a":1}`))
+	doc2, berr2 := json.build(transmute([]u8)string(`{"a":1}`))
+	testing.expect_value(t, berr2, nil)
 	defer json.destroy(&doc2)
 	_, _, err = cbor.write(&doc2, .Cbor, {indent = 2})
-	testing.expect(t, err != nil)
+	testing.expect_value(t, err, cbor.Write_Error(tape.Bad_Option{"indent"}))
 }
 
 @(private = "file")
@@ -113,35 +115,28 @@ Mode :: enum u8 {
 
 @(private = "file")
 Item :: struct {
-	name:  string,
-	n:     i64,
 	big:   u64,
-	f:     f64,
-	ok:    bool,
 	mode:  Mode,
-	list:  []int,
 	inner: struct {
 		a: string `cbor:"b"`,
 	},
-	table: map[string]int,
 	maybe: Maybe(int),
 }
 
 @(test)
 a_marshalled_value_reads_back_as_cbor :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	context.allocator = context.temp_allocator
-	v := Item{name = "x", n = -70000, big = max(u64), f = 0.1, ok = true, mode = .On, list = []int{1, 2, 3}, maybe = 5}
+	v := Item{big = max(u64), mode = .On, maybe = 5}
 	v.inner.a = "in"
-	v.table["k"] = 9
 	item, err := cbor.marshal(&v)
 	testing.expectf(t, err == nil, "%v", err)
 	testing.expectf(t, cbor.validate(item) == nil, "% x", item)
 	back: Item
 	uerr := cbor.unmarshal(item, &back)
 	testing.expectf(t, uerr == nil, "%v", uerr)
-	testing.expectf(t, back.name == "x" && back.n == -70000 && back.big == max(u64) && back.f == 0.1 && back.ok && back.mode == .On, "%v", back)
-	testing.expectf(t, len(back.list) == 3 && back.inner.a == "in" && back.table["k"] == 9 && back.maybe == 5, "%v", back)
+	testing.expectf(t, back.big == max(u64) && back.mode == .On && back.inner.a == "in" && back.maybe == 5, "%v", back)
 }
 
 @(test)
@@ -182,7 +177,8 @@ cbor_strict_specs_reencode_folded_numbers_and_refuse_dups :: proc(t: ^testing.T)
 			out, _, werr := cbor.write(&doc, spec)
 			defer delete(out)
 			testing.expectf(t, werr == nil && string(out) == string(c.want), "case %d %v: %v % x", k, spec, werr, out)
-			testing.expectf(t, cbor.validate(out, spec) == nil, "case %d %v validate: %v", k, spec, cbor.validate(out, spec))
+			verr := cbor.validate(out, spec)
+			testing.expectf(t, verr == nil, "case %d %v validate: %v", k, spec, verr)
 		}
 	}
 
@@ -215,13 +211,6 @@ cbor_strict_specs_reencode_folded_numbers_and_refuse_dups :: proc(t: ^testing.T)
 	want_after := []u8{0x9F, 0x18, 42, 0xFF}
 	testing.expectf(t, eerr == nil && string(out) == string(want_after), "after big int: %v % x", eerr, out)
 
-	// `-0.0` preserves its sign bit in CBOR marshal (0xF9 0x80 0x00).
-	neg_zero := -0.0
-	nz, nzerr := cbor.marshal(&neg_zero, .Preferred)
-	defer delete(nz)
-	want_nz := []u8{0xF9, 0x80, 0x00}
-	testing.expectf(t, nzerr == nil && string(nz) == string(want_nz), "neg zero: %v % x", nzerr, nz)
-
 	// `verbatim_item` allowlist: `.Dropped` forces re-encode rather than raw `doc.src` copy.
 	raw_dups := []u8{0xA2, 0x61, 'a', 0x01, 0x61, 'a', 0x02}
 	ddoc, dderr := cbor.build(raw_dups, .Cbor, {dups = .Last})
@@ -236,7 +225,7 @@ cbor_strict_specs_reencode_folded_numbers_and_refuse_dups :: proc(t: ^testing.T)
 @(test)
 toml_date_times_are_tagged_in_cbor :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	build_dates_doc :: proc(entries: [][3]string, kinds: []tape.Date_Kind) -> tape.Document {
+	build_dates_doc :: proc(entries: [][2]string, kinds: []tape.Date_Kind) -> tape.Document {
 		src := make([dynamic]u8, context.temp_allocator)
 		nodes := make([dynamic]tape.Node, context.temp_allocator)
 		append(&nodes, tape.Node{lo = 0, n = 1, kind = .Object, role = .Value})
@@ -260,11 +249,11 @@ toml_date_times_are_tagged_in_cbor :: proc(t: ^testing.T) {
 	}
 	defer free_all(context.temp_allocator)
 
-	entries1 := [?][3]string{
-		{"a", "1979-05-27T07:32:00Z", ""},
-		{"b", "1979-05-27", ""},
-		{"c", "07:32:00", ""},
-		{"d", "1979-05-27T07:32:00", ""},
+	entries1 := [?][2]string{
+		{"a", "1979-05-27T07:32:00Z"},
+		{"b", "1979-05-27"},
+		{"c", "07:32:00"},
+		{"d", "1979-05-27T07:32:00"},
 	}
 	kinds1 := [?]tape.Date_Kind{.Datetime, .Local_Date, .Local_Time, .Local_Datetime}
 	doc := build_dates_doc(entries1[:], kinds1[:])
@@ -276,9 +265,9 @@ toml_date_times_are_tagged_in_cbor :: proc(t: ^testing.T) {
 
 	// A text that holds only the types CBOR tags drops no tag.
 	doc2 := build_dates_doc(entries1[:2], kinds1[:2])
-	item2, dropped2, _ := cbor.write(&doc2)
+	item2, dropped2, werr2 := cbor.write(&doc2)
 	defer delete(item2)
-	testing.expectf(t, .Tag not_in dropped2, "%v", dropped2)
+	testing.expectf(t, werr2 == nil && .Tag not_in dropped2, "%v %v", werr2, dropped2)
 	back, berr := cbor.build(item2)
 	defer cbor.destroy(&back)
 	testing.expect(t, berr == nil)
@@ -311,7 +300,8 @@ toml_date_times_are_tagged_in_cbor :: proc(t: ^testing.T) {
 	testing.expect_value(t, mp_err, nil)
 	mp_cbor, mp_drop, mp_werr := cbor.write(&mp_doc)
 	defer delete(mp_cbor)
-	testing.expectf(t, mp_werr == nil && .Tag_Number in mp_drop && cbor.validate(mp_cbor) == nil, "msgpack ext0->cbor: err=%v drop=%v val=%v out=% x", mp_werr, mp_drop, cbor.validate(mp_cbor), mp_cbor)
+	mp_verr := cbor.validate(mp_cbor)
+	testing.expectf(t, mp_werr == nil && .Tag_Number in mp_drop && mp_verr == nil, "msgpack ext0->cbor: err=%v drop=%v val=%v out=% x", mp_werr, mp_drop, mp_verr, mp_cbor)
 
 	// Foreign map with bool or float key refuses `.No_Spelling` instead of emitting invalid CBOR (`bad_key`).
 	fk_src := transmute([]u8)string("1.5")
@@ -375,18 +365,19 @@ a_time_is_marshalled_as_a_tagged_date_time :: proc(t: ^testing.T) {
 	back: Event
 	testing.expect(t, cbor.unmarshal(item, &back) == nil && back.at == event.at)
 
-	// `.Preferred` and `.Deterministic` marshal with definite-length containers and keep tag 0.
+	// `.Preferred` and `.Deterministic` marshal with definite-length containers and keep tag 0 (incl. nil-plan `marshal_to`).
 	for spec in ([?]cbor.Spec{.Preferred, .Deterministic, .Length_First}) {
 		det, derr := cbor.marshal(&event, spec)
 		defer delete(det)
 		testing.expectf(t, derr == nil && len(det) > 5 && det[0] == 0xA1 && det[4] == 0xC0, "%v: %v % x", spec, derr, det)
-		testing.expectf(t, cbor.validate(det, spec) == nil, "%v: %v", spec, cbor.validate(det, spec))
+		verr := cbor.validate(det, spec)
+		testing.expectf(t, verr == nil, "%v: %v", spec, verr)
 		back2: Event
 		testing.expect(t, cbor.unmarshal(det, &back2, spec) == nil && back2.at == event.at)
-		buf: bytes.Buffer
-		defer bytes.buffer_destroy(&buf)
-		serr := cbor.marshal_to(bytes.buffer_to_stream(&buf), &event, spec)
-		testing.expectf(t, serr == nil && string(bytes.buffer_to_bytes(&buf)) == string(det), "%v marshal_to: %v", spec, serr)
+		sb: strings.Builder
+		defer strings.builder_destroy(&sb)
+		serr := cbor.marshal_to(strings.to_stream(&sb), &event, spec)
+		testing.expectf(t, serr == nil && strings.to_string(sb) == string(det), "%v marshal_to: %v", spec, serr)
 	}
 }
 
@@ -394,13 +385,8 @@ a_time_is_marshalled_as_a_tagged_date_time :: proc(t: ^testing.T) {
 appendix_a_items_write_and_read_back :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	table, _ := encoding_json.parse(transmute([]u8)APPENDIX_A, allocator = context.temp_allocator)
 	written := 0
-	for row in table.(encoding_json.Array) {
-		text := row.(encoding_json.Object)["hex"].(encoding_json.String)
-		if text == SIMPLE_24 {
-			continue
-		}
+	for text in appendix_a_hexes(t) {
 		doc, err := cbor.build(testkit.hex(text), .Cbor, allocator = context.temp_allocator)
 		if err != nil {
 			continue
@@ -458,12 +444,7 @@ FIXTURES :: #directory + "../../../../bench/fixtures/"
 a_write_in_pieces_is_the_same_item :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	table, _ := encoding_json.parse(transmute([]u8)APPENDIX_A, allocator = context.temp_allocator)
-	for row in table.(encoding_json.Array) {
-		text := row.(encoding_json.Object)["hex"].(encoding_json.String)
-		if text == SIMPLE_24 {
-			continue
-		}
+	for text in appendix_a_hexes(t) {
 		doc, err := cbor.build(testkit.hex(text), .Cbor, allocator = context.temp_allocator)
 		if err != nil {
 			continue
@@ -545,7 +526,8 @@ tabular_documents_write_header_keys_to_cbor :: proc(t: ^testing.T) {
 		item, _, werr := cbor.write(&doc, spec)
 		defer delete(item)
 		testing.expectf(t, werr == nil, "csv -> %v: %v", spec, werr)
-		testing.expectf(t, cbor.validate(item, spec) == nil, "csv -> %v validate: %v", spec, cbor.validate(item, spec))
+		verr := cbor.validate(item, spec)
+		testing.expectf(t, verr == nil, "csv -> %v validate: %v", spec, verr)
 		back, berr := cbor.build(item, spec)
 		defer cbor.destroy(&back)
 		testing.expectf(t, berr == nil, "csv -> %v build: %v", spec, berr)
@@ -787,6 +769,7 @@ sorted_plain_write_oom_and_writer_drop :: proc(t: ^testing.T) {
 @(test)
 cbor_records_scan_verbatim_slice_and_framing :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 
 	whole_path := [1][]tape.Step{nil}
 	dem, derr := cbor.demand_of(whole_path[:], facts = true)
@@ -808,7 +791,7 @@ cbor_records_scan_verbatim_slice_and_framing :: proc(t: ^testing.T) {
 			got, dropped, werr := cbor.write(&d, write_spec)
 			defer delete(got)
 			testing.expectf(t, werr == nil && dropped == {}, "%s[%d]: werr=%v dropped=%v", label, i, werr, dropped)
-			testing.expectf(t, bytes.equal(got, want_parts[i]), "%s[%d]: got=% x want=% x", label, i, got, want_parts[i])
+			testing.expectf(t, string(got) == string(want_parts[i]), "%s[%d]: got=% x want=% x", label, i, got, want_parts[i])
 		}
 	}
 

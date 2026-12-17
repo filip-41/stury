@@ -123,6 +123,11 @@ Spine_Jsonc_Summary :: struct {
 }
 
 @(private = "file")
+is_json5_line_sep :: #force_inline proc "contextless" (src: []u8, at: int) -> bool #no_bounds_check {
+	return src[at] == 0xe2 && at + 2 < len(src) && src[at + 1] == 0x80 && (src[at + 2] | 1) == 0xa9
+}
+
+@(private = "file")
 skip_line_comment_end :: #force_inline proc "contextless" (src: []u8, from: int, $JSON5: bool) -> (next: int, ended: bool) #no_bounds_check {
 	n := len(src)
 	for p := from; p < n; {
@@ -139,7 +144,7 @@ skip_line_comment_end :: #force_inline proc "contextless" (src: []u8, from: int,
 				if (nl & (u64(1) << uint(idx))) != 0 {
 					return at + 1, true
 				}
-				if at + 2 < n && src[at + 1] == 0x80 && (src[at + 2] | 1) == 0xa9 {
+				if is_json5_line_sep(src, at) {
 					return at + 3, true
 				}
 				p = at + 1
@@ -392,30 +397,6 @@ spine_jsonc_walk_impl :: #force_inline proc "contextless" (
 	return
 }
 
-@(private = "file")
-spine_jsonc_scan_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, entry: Spine_Lex_State) -> Spine_Jsonc_Summary {
-	summary, _, _ := spine_jsonc_walk_impl(T, false, false, src, entry, 0)
-	return summary
-}
-
-@(private = "file")
-spine_jsonc_commas_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (int, u64) {
-	_, first_comma, trailing_commas := spine_jsonc_walk_impl(T, true, false, src, entry, entry_depth)
-	return first_comma, trailing_commas
-}
-
-@(private = "file")
-spine_json5_scan_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, entry: Spine_Lex_State) -> Spine_Jsonc_Summary {
-	summary, _, _ := spine_jsonc_walk_impl(T, false, true, src, entry, 0)
-	return summary
-}
-
-@(private = "file")
-spine_json5_commas_impl :: #force_inline proc "contextless" ($T: kernel.Tier, src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (int, u64) {
-	_, first_comma, trailing_commas := spine_jsonc_walk_impl(T, true, true, src, entry, entry_depth)
-	return first_comma, trailing_commas
-}
-
 // x86-64 `.V3` (AVX2 + BMI2 + PCLMUL) kernels kept out-of-line so `.V2` stays clean of AVX instructions.
 when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
 	@(private = "file", enable_target_feature = kernel.FEATURES[.V3])
@@ -429,23 +410,15 @@ when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
 	}
 
 	@(private = "file", enable_target_feature = kernel.FEATURES[.V3])
-	spine_jsonc_scan_v3 :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State) -> Spine_Jsonc_Summary {
-		return spine_jsonc_scan_impl(.V3, src, entry)
+	spine_jsonc_scan_v3 :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State, $JSON5: bool) -> Spine_Jsonc_Summary {
+		s, _, _ := spine_jsonc_walk_impl(.V3, false, JSON5, src, entry, 0)
+		return s
 	}
 
 	@(private = "file", enable_target_feature = kernel.FEATURES[.V3])
-	spine_jsonc_commas_v3 :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (int, u64) {
-		return spine_jsonc_commas_impl(.V3, src, entry, entry_depth)
-	}
-
-	@(private = "file", enable_target_feature = kernel.FEATURES[.V3])
-	spine_json5_scan_v3 :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State) -> Spine_Jsonc_Summary {
-		return spine_json5_scan_impl(.V3, src, entry)
-	}
-
-	@(private = "file", enable_target_feature = kernel.FEATURES[.V3])
-	spine_json5_commas_v3 :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (int, u64) {
-		return spine_json5_commas_impl(.V3, src, entry, entry_depth)
+	spine_jsonc_commas_v3 :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State, entry_depth: int, $JSON5: bool) -> (int, u64) {
+		_, first, trail := spine_jsonc_walk_impl(.V3, true, JSON5, src, entry, entry_depth)
+		return first, trail
 	}
 }
 
@@ -460,23 +433,15 @@ spine_scan_commas_base :: #force_no_inline proc "contextless" (src: []u8, entry_
 }
 
 @(private = "file", enable_target_feature = kernel.FEATURES[kernel.Tier(0)])
-spine_jsonc_scan_base :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State) -> Spine_Jsonc_Summary {
-	return spine_jsonc_scan_impl(kernel.Tier(0), src, entry)
+spine_jsonc_scan_base :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State, $JSON5: bool) -> Spine_Jsonc_Summary {
+	s, _, _ := spine_jsonc_walk_impl(kernel.Tier(0), false, JSON5, src, entry, 0)
+	return s
 }
 
 @(private = "file", enable_target_feature = kernel.FEATURES[kernel.Tier(0)])
-spine_jsonc_commas_base :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (int, u64) {
-	return spine_jsonc_commas_impl(kernel.Tier(0), src, entry, entry_depth)
-}
-
-@(private = "file", enable_target_feature = kernel.FEATURES[kernel.Tier(0)])
-spine_json5_scan_base :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State) -> Spine_Jsonc_Summary {
-	return spine_json5_scan_impl(kernel.Tier(0), src, entry)
-}
-
-@(private = "file", enable_target_feature = kernel.FEATURES[kernel.Tier(0)])
-spine_json5_commas_base :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (int, u64) {
-	return spine_json5_commas_impl(kernel.Tier(0), src, entry, entry_depth)
+spine_jsonc_commas_base :: #force_no_inline proc "contextless" (src: []u8, entry: Spine_Lex_State, entry_depth: int, $JSON5: bool) -> (int, u64) {
+	_, first, trail := spine_jsonc_walk_impl(kernel.Tier(0), true, JSON5, src, entry, entry_depth)
+	return first, trail
 }
 
 @(private)
@@ -500,76 +465,27 @@ spine_scan_commas :: #force_inline proc "contextless" (tier: kernel.Tier, src: [
 }
 
 @(private)
-spine_jsonc_scan :: #force_inline proc "contextless" (tier: kernel.Tier, src: []u8, entry: Spine_Lex_State) -> Spine_Jsonc_Summary {
+spine_jsonc_scan :: #force_inline proc "contextless" (tier: kernel.Tier, src: []u8, entry: Spine_Lex_State, $JSON5: bool) -> Spine_Jsonc_Summary {
 	when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
 		if tier == .V3 {
-			return spine_jsonc_scan_v3(src, entry)
+			return spine_jsonc_scan_v3(src, entry, JSON5)
 		}
 	}
-	return spine_jsonc_scan_base(src, entry)
+	return spine_jsonc_scan_base(src, entry, JSON5)
 }
 
 @(private)
-spine_jsonc_commas :: #force_inline proc "contextless" (tier: kernel.Tier, src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (int, u64) {
+spine_jsonc_commas :: #force_inline proc "contextless" (tier: kernel.Tier, src: []u8, entry: Spine_Lex_State, entry_depth: int, $JSON5: bool) -> (int, u64) {
 	when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
 		if tier == .V3 {
-			return spine_jsonc_commas_v3(src, entry, entry_depth)
+			return spine_jsonc_commas_v3(src, entry, entry_depth, JSON5)
 		}
 	}
-	return spine_jsonc_commas_base(src, entry, entry_depth)
+	return spine_jsonc_commas_base(src, entry, entry_depth, JSON5)
 }
 
 @(private)
-spine_json5_scan :: #force_inline proc "contextless" (tier: kernel.Tier, src: []u8, entry: Spine_Lex_State) -> Spine_Jsonc_Summary {
-	when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
-		if tier == .V3 {
-			return spine_json5_scan_v3(src, entry)
-		}
-	}
-	return spine_json5_scan_base(src, entry)
-}
-
-@(private)
-spine_json5_commas :: #force_inline proc "contextless" (tier: kernel.Tier, src: []u8, entry: Spine_Lex_State, entry_depth: int) -> (int, u64) {
-	when !kernel.NO_SIMD && ODIN_ARCH == .amd64 {
-		if tier == .V3 {
-			return spine_json5_commas_v3(src, entry, entry_depth)
-		}
-	}
-	return spine_json5_commas_base(src, entry, entry_depth)
-}
-
-@(private)
-find_spine_close :: proc "contextless" (sub: []u8, start_depth: int, start_quoted: bool) -> (rel: int, is_arr_close: bool) #no_bounds_check {
-	depth, quoted, esc := start_depth, start_quoted, false
-	for b, i in sub {
-		if esc {
-			esc = false
-			continue
-		}
-		if quoted {
-			if b == '\\' {
-				esc = true
-			} else if b == '"' {
-				quoted = false
-			}
-			continue
-		}
-		switch b {
-		case '"':      quoted = true
-		case '[', '{': depth += 1
-		case ']', '}':
-			depth -= 1
-			if depth < 0 {
-				return i, b == ']'
-			}
-		}
-	}
-	return -1, false
-}
-
-@(private)
-find_spine_close_jsonc :: proc "contextless" (sub: []u8, start_depth: int, start_state: Spine_Lex_State, json5 := false) -> (rel: int, is_arr_close: bool) #no_bounds_check {
+find_spine_close :: proc "contextless" (sub: []u8, start_depth: int, start_state: Spine_Lex_State, $ALLOW_COMMENTS, $JSON5: bool) -> (rel: int, is_arr_close: bool) #no_bounds_check {
 	depth := start_depth
 	state := start_state
 	esc := false
@@ -577,39 +493,38 @@ find_spine_close_jsonc :: proc "contextless" (sub: []u8, start_depth: int, start
 	for i := 0; i < n; {
 		switch state {
 		case .Line:
-			if sub[i] == '\n' || sub[i] == '\r' {
-				state = .Out
-				i += 1
-			} else if json5 && sub[i] == 0xe2 && i + 2 < n && sub[i + 1] == 0x80 && (sub[i + 2] | 1) == 0xa9 {
-				state = .Out
-				i += 3
+			when ALLOW_COMMENTS {
+				if sub[i] == '\n' || sub[i] == '\r' {
+					state = .Out
+					i += 1
+				} else if JSON5 && is_json5_line_sep(sub, i) {
+					state = .Out
+					i += 3
+				} else {
+					i += 1
+				}
 			} else {
 				i += 1
 			}
 		case .Block:
-			if sub[i] == '*' && i + 1 < n && sub[i + 1] == '/' {
-				state = .Out
-				i += 2
+			when ALLOW_COMMENTS {
+				if sub[i] == '*' && i + 1 < n && sub[i + 1] == '/' {
+					state = .Out
+					i += 2
+				} else {
+					i += 1
+				}
 			} else {
 				i += 1
 			}
-		case .Quoted:
+		case .Quoted, .Single_Quoted:
 			b := sub[i]
+			quote := u8('\'') if (JSON5 && state == .Single_Quoted) else u8('"')
 			if esc {
 				esc = false
 			} else if b == '\\' {
 				esc = true
-			} else if b == '"' {
-				state = .Out
-			}
-			i += 1
-		case .Single_Quoted:
-			b := sub[i]
-			if esc {
-				esc = false
-			} else if b == '\\' {
-				esc = true
-			} else if b == '\'' {
+			} else if b == quote {
 				state = .Out
 			}
 			i += 1
@@ -619,17 +534,21 @@ find_spine_close_jsonc :: proc "contextless" (sub: []u8, start_depth: int, start
 				state = .Quoted
 				i += 1
 			case '\'':
-				if json5 {
+				when JSON5 {
 					state = .Single_Quoted
 				}
 				i += 1
 			case '/':
-				if i + 1 < n && sub[i + 1] == '/' {
-					state = .Line
-					i += 2
-				} else if i + 1 < n && sub[i + 1] == '*' {
-					state = .Block
-					i += 2
+				when ALLOW_COMMENTS {
+					if i + 1 < n && sub[i + 1] == '/' {
+						state = .Line
+						i += 2
+					} else if i + 1 < n && sub[i + 1] == '*' {
+						state = .Block
+						i += 2
+					} else {
+						i += 1
+					}
 				} else {
 					i += 1
 				}

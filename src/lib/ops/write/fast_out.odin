@@ -323,3 +323,15 @@ fast_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, b
 	n, ok := spell.put_f64(p, f)
 	return p[n:], ok
 }
+
+// No-op container-close callback for binary `marshal_direct` / `dump_direct_raw` emitters without closing delimiters.
+fast_noop_close :: #force_inline proc(f: ^Fast_Out, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
+	_, _, _, _ = f, is_obj, aux, depth
+	return buf, p, limit
+}
+
+// No-op separator callback for binary `marshal_direct` / `dump_direct_raw` emitters without element separators.
+fast_noop_sep :: #force_inline proc(f: ^Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
+	_, _, _ = f, aux, depth
+	return buf, p, limit, false
+}

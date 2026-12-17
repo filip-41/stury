@@ -16,24 +16,7 @@ can_fast_project_flat_row :: proc "contextless" (
 	if demand.deep || demand.limited || demand.facts || dups == .All || ncols_total >= int(tape.MAX_CHILDREN) {
 		return false
 	}
-	if len(demand.nodes) == 0 { return false }
-	droot := &demand.nodes[0]
-	if droot.n_ends != 0 || droot.descend != 0 || droot.n_edges == 0 || droot.n_edges != droot.names {
-		return false
-	}
-	for ei in droot.edges ..< droot.edges + droot.n_edges {
-		if _, is_name := demand.edges[ei].step.(tape.Name); !is_name {
-			return false
-		}
-		to := &demand.nodes[demand.edges[ei].to]
-		if to.n_edges != 0 || to.descend != 0 || to.n_ends == 0 {
-			return false
-		}
-		if .Keys in to.flags || .Whole not_in to.flags {
-			return false
-		}
-	}
-	return true
+	return tape.demand_is_flat_row_fields(demand, 0)
 }
 
 @(private = "file")
@@ -551,7 +534,7 @@ records_next_flat_rg :: proc(
 		all_cols = all_kept
 	}
 
-	pred_buf: [MAX_PUSHED_PREDS]Resolved_Pred = ---
+	pred_buf: [tape.MAX_PUSHED_PREDS]Resolved_Pred = ---
 	n_preds := 0
 	if r.filter != nil && len(r.filter.preds) > 0 {
 		always_false: bool

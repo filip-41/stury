@@ -8,7 +8,7 @@ import "core:io"
 import "stury:lib/base/zstd"
 
 // Bounded-memory streaming output compression (`Compress_Writer`) and one-shot `compress_bytes`
-// supporting `.None`, `.Gzip` (1 MiB chunked RFC 1952 members), `.Zstd` (with optional `Zstd_Dict`),
+// supporting `.Gzip` (1 MiB chunked RFC 1952 members), `.Zstd` (with optional `Zstd_Dict`),
 // and `.Lz4` (frame format).
 
 @(private = "file")
@@ -30,19 +30,19 @@ Compress_Options :: struct {
 }
 
 @(private = "file")
-deflate_level_of :: proc "contextless" (level: int) -> deflate.Deflate_Level {
-	if level == 0 {
-		return .Default
-	}
-	return deflate.Deflate_Level(clamp(level, 1, 9))
+level_of :: proc "contextless" ($T: typeid, level: int) -> T {
+	return .Default if level == 0 else T(clamp(level, 1, 9))
 }
 
 @(private = "file")
-lz4_level_of :: proc "contextless" (level: int) -> lz4.Level {
-	if level == 0 {
-		return .Default
-	}
-	return lz4.Level(clamp(level, 1, 9))
+zstd_opts_of :: proc "contextless" (opts: Compress_Options) -> zstd.Compress_Options {
+	return {level = opts.level, checksum = opts.checksum, dict = opts.zstd_dict}
+}
+
+@(private = "file")
+map_zstd_err :: proc "contextless" (zerr: zstd.Error) -> Compress_Error {
+	if zerr == .Io_Error { return .Io_Error }
+	return .Out_Of_Memory if zerr == .Out_Of_Memory else .Failed
 }
 
 @(private = "file")
@@ -54,12 +54,23 @@ map_stdlib_compress_err :: proc "contextless" (cerr: compress.Error) -> Compress
 }
 
 @(private = "file")
+compress_block_into :: proc(dst: ^[dynamic]u8, comp: Compression_Kind, src: []u8, level: int, allocator: runtime.Allocator) -> Compress_Error {
+	cerr: compress.Error
+	#partial switch comp {
+	case .Gzip: cerr = deflate.compress_gzip_to_dynamic(dst, src, level_of(deflate.Deflate_Level, level), allocator = allocator)
+	case .Lz4:  cerr = lz4.compress_frame_to_dynamic(dst, src, level_of(lz4.Level, level), allocator = allocator)
+	case:       return .Unsupported
+	}
+	return map_stdlib_compress_err(cerr) if cerr != nil else .None
+}
+
+@(private = "file")
 validate_compress_opts :: proc "contextless" (comp: Compression_Kind, opts: Compress_Options) -> Compress_Error {
 	if opts.level < 0 || opts.level > 9 {
 		return .Invalid_Level
 	}
 	#partial switch comp {
-	case .None, .Gzip, .Zstd, .Lz4:
+	case .Gzip, .Zstd, .Lz4:
 		return .None
 	}
 	return .Unsupported
@@ -81,48 +92,21 @@ compress_bytes :: proc(
 		return nil, verr
 	}
 	#partial switch comp {
-	case .None:
-		if len(src) == 0 {
-			return nil, .None
-		}
-		buf, aerr := make([]u8, len(src), allocator)
-		if aerr != nil {
-			return nil, .Out_Of_Memory
-		}
-		copy(buf, src)
-		return buf, .None
-
-	case .Gzip:
+	case .Gzip, .Lz4:
 		buf := make([dynamic]u8, allocator)
-		cerr := deflate.compress_gzip_to_dynamic(&buf, src, deflate_level_of(opts.level), allocator = allocator)
-		if cerr != nil {
+		if cerr := compress_block_into(&buf, comp, src, opts.level, allocator); cerr != .None {
 			delete(buf)
-			return nil, map_stdlib_compress_err(cerr)
+			return nil, cerr
 		}
 		shrink(&buf)
 		return buf[:], .None
 
 	case .Zstd:
-		zopts := zstd.Compress_Options {
-			level    = opts.level,
-			checksum = opts.checksum,
-			dict     = opts.zstd_dict,
-		}
-		res, zerr := zstd.compress(src, zopts, allocator)
+		res, zerr := zstd.compress(src, zstd_opts_of(opts), allocator)
 		if zerr != .None {
-			return nil, .Out_Of_Memory if zerr == .Out_Of_Memory else .Failed
+			return nil, map_zstd_err(zerr)
 		}
 		return res, .None
-
-	case .Lz4:
-		buf := make([dynamic]u8, allocator)
-		cerr := lz4.compress_frame_to_dynamic(&buf, src, lz4_level_of(opts.level), allocator = allocator)
-		if cerr != nil {
-			delete(buf)
-			return nil, map_stdlib_compress_err(cerr)
-		}
-		shrink(&buf)
-		return buf[:], .None
 	}
 	return nil, .Unsupported
 }
@@ -163,15 +147,10 @@ compress_writer_init :: proc(
 	cw.comp_scratch.allocator = allocator
 
 	if comp == .Zstd {
-		zopts := zstd.Compress_Options {
-			level    = opts.level,
-			checksum = opts.checksum,
-			dict     = opts.zstd_dict,
-		}
-		zerr := zstd.stream_writer_init(&cw.zstd_sw, w, zopts, allocator)
+		zerr := zstd.stream_writer_init(&cw.zstd_sw, w, zstd_opts_of(opts), allocator)
 		if zerr != .None {
 			cw^ = {}
-			cw.err = .Out_Of_Memory if zerr == .Out_Of_Memory else .Failed
+			cw.err = map_zstd_err(zerr)
 			return cw.err
 		}
 	}
@@ -192,49 +171,37 @@ compress_writer_destroy :: proc(cw: ^Compress_Writer) {
 }
 
 @(private = "file")
-cw_write_all :: proc(cw: ^Compress_Writer, data: []u8) -> Compress_Error {
-	rem := data
-	for len(rem) > 0 {
-		n, werr := io.write(cw.w, rem)
-		if werr != nil {
-			cw.io_err = werr
-			cw.err = .Io_Error
-			return .Io_Error
-		}
-		if n <= 0 {
-			cw.io_err = .Short_Write
-			cw.err = .Io_Error
-			return .Io_Error
-		}
-		rem = rem[n:]
+cw_fail_zstd :: proc "contextless" (cw: ^Compress_Writer, zerr: zstd.Error, fallback_io: io.Error = nil) -> Compress_Error {
+	cw.io_err = cw.zstd_sw.io_err
+	if zerr == .Out_Of_Memory {
+		cw.err = .Out_Of_Memory
+	} else if zerr == .Io_Error || cw.io_err != nil {
+		cw.err = .Io_Error
+		if cw.io_err == nil { cw.io_err = fallback_io }
+	} else {
+		cw.err = .Failed
 	}
-	return .None
+	return cw.err
 }
 
 @(private = "file")
 cw_flush_chunk :: proc(cw: ^Compress_Writer) -> Compress_Error {
 	clear(&cw.comp_scratch)
-	#partial switch cw.comp {
-	case .Gzip:
-		cerr := deflate.compress_gzip_to_dynamic(&cw.comp_scratch, cw.pending[:], deflate_level_of(cw.opts.level), allocator = cw.allocator)
-		if cerr != nil {
-			cw.err = map_stdlib_compress_err(cerr)
-			return cw.err
-		}
-	case .Lz4:
-		cerr := lz4.compress_frame_to_dynamic(&cw.comp_scratch, cw.pending[:], lz4_level_of(cw.opts.level), allocator = cw.allocator)
-		if cerr != nil {
-			cw.err = map_stdlib_compress_err(cerr)
-			return cw.err
-		}
-	case:
-		return .Unsupported
+	if cerr := compress_block_into(&cw.comp_scratch, cw.comp, cw.pending[:], cw.opts.level, cw.allocator); cerr != .None {
+		cw.err = cerr
+		return cerr
 	}
 	clear(&cw.pending)
 	cw.emitted_chunk = true
-	return cw_write_all(cw, cw.comp_scratch[:])
+	if _, werr := io.write_full(cw.w, cw.comp_scratch[:]); werr != nil {
+		cw.io_err = werr
+		cw.err = .Io_Error
+		return .Io_Error
+	}
+	return .None
 }
 
+@(private = "file")
 compress_writer_write :: proc(cw: ^Compress_Writer, data: []u8) -> (written: int, err: io.Error) {
 	if cw == nil || cw.closed {
 		return 0, .Closed
@@ -247,39 +214,10 @@ compress_writer_write :: proc(cw: ^Compress_Writer, data: []u8) -> (written: int
 	}
 
 	#partial switch cw.comp {
-	case .None:
-		rem := data
-		for len(rem) > 0 {
-			n, werr := io.write(cw.w, rem)
-			if werr != nil {
-				cw.io_err = werr
-				cw.err = .Io_Error
-				return written, werr
-			}
-			if n <= 0 {
-				cw.io_err = .Short_Write
-				cw.err = .Io_Error
-				return written, .Short_Write
-			}
-			written += n
-			rem = rem[n:]
-		}
-		return written, nil
-
 	case .Zstd:
 		n, werr := zstd.stream_writer_write(&cw.zstd_sw, data)
 		if werr != nil {
-			cw.io_err = cw.zstd_sw.io_err
-			if cw.zstd_sw.err == .Out_Of_Memory {
-				cw.err = .Out_Of_Memory
-			} else if cw.zstd_sw.err == .Io_Error || cw.zstd_sw.io_err != nil {
-				cw.err = .Io_Error
-				if cw.io_err == nil {
-					cw.io_err = werr
-				}
-			} else {
-				cw.err = .Failed
-			}
+			_ = cw_fail_zstd(cw, cw.zstd_sw.err, werr)
 		}
 		return n, werr
 
@@ -319,14 +257,9 @@ compress_writer_close :: proc(cw: ^Compress_Writer) -> Compress_Error {
 		return cw.err
 	}
 	#partial switch cw.comp {
-	case .None:
-		return .None
 	case .Zstd:
-		zerr := zstd.stream_writer_close(&cw.zstd_sw)
-		if zerr != .None {
-			cw.io_err = cw.zstd_sw.io_err
-			cw.err = .Io_Error if zerr == .Io_Error else (.Out_Of_Memory if zerr == .Out_Of_Memory else .Failed)
-			return cw.err
+		if zerr := zstd.stream_writer_close(&cw.zstd_sw); zerr != .None {
+			return cw_fail_zstd(cw, zerr)
 		}
 		return .None
 	case .Gzip, .Lz4:

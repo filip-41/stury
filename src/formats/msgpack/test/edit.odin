@@ -14,22 +14,17 @@ import "stury:testkit"
 // `.Raw`, reorder validation, incremental `commit_document`, depth limits, and OOM sweep.
 
 @(private = "file")
-Mp_Cfg :: struct {
-	build_spec, commit_spec: msgpack.Spec,
-}
-
-@(private = "file")
-mp_ops :: proc(cfg: ^Mp_Cfg) -> testkit.Edit_Ops {
+mp_ops :: proc(build_spec := msgpack.Spec.Msgpack, commit_spec := msgpack.Spec.Msgpack) -> testkit.Edit_Ops {
 	return {
-		ctx = cfg,
+		ctx = rawptr(uintptr(u8(build_spec)) | (uintptr(u8(commit_spec)) << 8)),
 		build = proc(ctx: rawptr, src: []u8, a: runtime.Allocator) -> (tape.Document, tape.Error) {
-			return msgpack.build(src, (^Mp_Cfg)(ctx).build_spec, {}, a)
+			return msgpack.build(src, msgpack.Spec(uintptr(ctx) & 0xff), {}, a)
 		},
 		commit = proc(ctx: rawptr, ov: ^edit.Overlay, opts: edit.Options, a: runtime.Allocator) -> (edit.Commit_Result, edit.Error) {
-			return msgpack.commit(ov, (^Mp_Cfg)(ctx).commit_spec, opts, a)
+			return msgpack.commit(ov, msgpack.Spec((uintptr(ctx) >> 8) & 0xff), opts, a)
 		},
 		commit_document = proc(ctx: rawptr, ov: ^edit.Overlay, opts: edit.Options, a: runtime.Allocator) -> (tape.Document, edit.Commit_Result, edit.Error) {
-			return msgpack.commit_document(ov, (^Mp_Cfg)(ctx).commit_spec, opts, a)
+			return msgpack.commit_document(ov, msgpack.Spec((uintptr(ctx) >> 8) & 0xff), opts, a)
 		},
 	}
 }
@@ -40,10 +35,9 @@ msgpack_edit_preserves_untouched_and_upgrades_compact :: proc(t: ^testing.T) {
 
 	// 1. {"a": 1, "raw": [cc 0x02 (non-compact!), 3]} -> editing "a" preserves "raw" bytes verbatim under `.Msgpack`.
 	{
-		cfg := Mp_Cfg{.Msgpack, .Msgpack}
 		src := []u8{0x82, 0xa1, 'a', 0x01, 0xa3, 'r', 'a', 'w', 0x92, 0xcc, 0x02, 0x03}
 		want := []u8{0x82, 0xa1, 'a', 0x2a, 0xa3, 'r', 'a', 'w', 0x92, 0xcc, 0x02, 0x03}
-		spliced, res, ok := testkit.run_edit_doc(t, mp_ops(&cfg), src, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		spliced, res, ok := testkit.run_edit_doc(t, mp_ops(), src, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 			_, e1 := edit.set_path(ov, {tape.Name("a")}, edit.val_int(42))
 			testing.expect(t, e1 == nil)
 		})
@@ -61,10 +55,9 @@ msgpack_edit_preserves_untouched_and_upgrades_compact :: proc(t: ^testing.T) {
 	// 2. `.Msgpack -> .Compact` upgrade also compacts non-compact integer & binary sibling keys inside an edited map!
 	// {0xd0 0x01 (non-compact int 1): 0xcc 0x02, c4 01 'b': 0x01, "x": 0x00}
 	{
-		cfg := Mp_Cfg{.Msgpack, .Compact}
 		ksrc := []u8{0x83, 0xd0, 0x01, 0xcc, 0x02, 0xc4, 0x01, 'b', 0x01, 0xa1, 'x', 0x00}
 		kwant := []u8{0x83, 0x01, 0x02, 0xc4, 0x01, 'b', 0x01, 0xa1, 'x', 0x09}
-		cspliced, cres, ok := testkit.run_edit_doc(t, mp_ops(&cfg), ksrc, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		cspliced, cres, ok := testkit.run_edit_doc(t, mp_ops(.Msgpack, .Compact), ksrc, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 			_, e2 := edit.set_path(ov, {tape.Name("x")}, edit.val_int(9))
 			testing.expect(t, e2 == nil)
 		})
@@ -81,10 +74,10 @@ msgpack_edit_preserves_untouched_and_upgrades_compact :: proc(t: ^testing.T) {
 msgpack_edit_tags_timestamps_deltas_and_refusals :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := []u8{0x82, 0xa1, 'b', 0xc4, 0x02, 0xde, 0xad, 0xa1, 't', 0xd6, 0xff, 0x51, 0x4b, 0x67, 0xb0}
-	cfg := Mp_Cfg{.Compact, .Compact}
+	ops_c := mp_ops(.Compact, .Compact)
 
 	// 1. Tag edits: `.Tag_Number` 42 on `.Bytes`, `"datetime"` on RFC 3339 `.String`, delete `.Tag_Number` on ext, and `.Base_Ref`
-	if spliced, res, ok := testkit.run_edit_doc(t, mp_ops(&cfg), src, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+	if spliced, res, ok := testkit.run_edit_doc(t, ops_c, src, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		root_h, _ := edit.ensure_root(ov)
 		_, b_base, b_ok := edit.lookup_member(ov, root_h, "b")
 		testing.expect(t, b_ok)
@@ -116,11 +109,11 @@ msgpack_edit_tags_timestamps_deltas_and_refusals :: proc(t: ^testing.T) {
 	}
 
 	// 2. Group 1 refusals (ext on container, Bad_Order, Bad_Option spec/target) + explicit `budget.depth` + OOM sweep
-	testkit.expect_edit_refusal(t, mp_ops(&cfg), src, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+	testkit.expect_edit_refusal(t, ops_c, src, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		rh, _ := edit.ensure_root(ov)
 		testing.expect(t, edit.set_tag_number(ov, rh, 1) == nil)
 	}, .Format_Impossible, .Fact_No_Place, {reflow = true})
-	testkit.expect_edit_refusal(t, mp_ops(&cfg), []u8{0x92, 0x01, 0x02}, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+	testkit.expect_edit_refusal(t, ops_c, []u8{0x92, 0x01, 0x02}, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		rh, _ := edit.ensure_root(ov)
 		testing.expect(t, edit.reorder(ov, rh, {0, 0}) == nil)
 	}, .Format_Impossible, .Bad_Order)
@@ -133,9 +126,9 @@ msgpack_edit_tags_timestamps_deltas_and_refusals :: proc(t: ^testing.T) {
 		testing.expect_value(t, msgpack.edit_init(&ov2, &doc), nil)
 		defer msgpack.edit_destroy(&ov2)
 		_, bad_spec := msgpack.commit(&ov2, msgpack.Spec(99), {})
-		testing.expect_value(t, bad_spec, msgpack.Edit_Error(tape.Bad_Option{"spec"}))
+		testing.expect_value(t, bad_spec, edit.Error(tape.Bad_Option{"spec"}))
 		_, bad_tgt := msgpack.commit(&ov2, nil, {target = json.as(.Json)})
-		testing.expect_value(t, bad_tgt, msgpack.Edit_Error(tape.Bad_Option{"target"}))
+		testing.expect_value(t, bad_tgt, edit.Error(tape.Bad_Option{"target"}))
 		leaf, _ := edit.new_node(&ov2, edit.val_int(1))
 		in1, _ := edit.new_node(&ov2, edit.val_array({leaf}))
 		in2, _ := edit.new_node(&ov2, edit.val_array({in1}))
@@ -166,8 +159,8 @@ msgpack_edit_tags_timestamps_deltas_and_refusals :: proc(t: ^testing.T) {
 @(test)
 msgpack_edit_base_ref_structural_shrunk_header_and_foreign_docs :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	cfg_c := Mp_Cfg{.Compact, .Compact}
-	cfg_m := Mp_Cfg{.Msgpack, .Msgpack}
+	ops_c := mp_ops(.Compact, .Compact)
+	ops_m := mp_ops()
 
 	// 1. Structural edits (`insert_member`, `del_member`, `reorder`, `insert_element`) on `.Base_Ref` containers
 	//    both newly created (`n.base == NO_NODE`) and replacing an existing node (`n.base != NO_NODE`).
@@ -178,7 +171,7 @@ msgpack_edit_base_ref_structural_shrunk_header_and_foreign_docs :: proc(t: ^test
 			0xa3, 'o', 'b', 'j', 0x82, 0xa1, 'k', 0x01, 0xa1, 'm', 0x02,
 			0xa1, 's', 0x2a,
 		}
-		spliced, res, ok := testkit.run_edit_doc(t, mp_ops(&cfg_c), src, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		spliced, res, ok := testkit.run_edit_doc(t, ops_c, src, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 			root_h, _ := edit.ensure_root(ov)
 			_, arr_base, _ := edit.lookup_member(ov, root_h, "arr")
 			_, obj_base, _ := edit.lookup_member(ov, root_h, "obj")
@@ -224,7 +217,7 @@ msgpack_edit_base_ref_structural_shrunk_header_and_foreign_docs :: proc(t: ^test
 	//    plus `opts.budget` propagation into `commit` and `commit_document`.
 	{
 		ksrc := []u8{0xdc, 0x00, 0x02, 0x01, 0x02}
-		spliced, res, ok := testkit.run_edit_doc(t, mp_ops(&cfg_m), ksrc, proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		spliced, res, ok := testkit.run_edit_doc(t, ops_m, ksrc, proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 			_, _ = edit.set_path(ov, {tape.Index(1)}, edit.val_int(3))
 		})
 		if ok {
@@ -314,7 +307,7 @@ msgpack_edit_base_ref_structural_shrunk_header_and_foreign_docs :: proc(t: ^test
 	// Regression tests:
 	// 1) `.Delete` tag override on a `.Base_Ref` container succeeds (does not fail as "ext tag cannot wrap containers").
 	// 2) `.Bytes` edit with numeric tag `-1` and a 12-byte non-compact timestamp payload canonicalizes under `.Compact`.
-	if sdoc, res, ok := testkit.run_edit_doc(t, mp_ops(&cfg_c), testkit.hex("82 a1 61 92 01 02 a1 62 00"), proc(t: ^testing.T, ov: ^edit.Overlay, bdoc: ^tape.Document) {
+	if sdoc, res, ok := testkit.run_edit_doc(t, ops_c, testkit.hex("82 a1 61 92 01 02 a1 62 00"), proc(t: ^testing.T, ov: ^edit.Overlay, bdoc: ^tape.Document) {
 		a_node, ap := msgpack.member({bdoc, nil}, msgpack.ROOT, "a")
 		testing.expect_value(t, ap, msgpack.Presence.Found)
 		ch, cerr := edit.set_path(ov, {tape.Name("c")}, edit.val_base_ref(a_node))

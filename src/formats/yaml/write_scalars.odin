@@ -97,6 +97,23 @@ facts_of_text :: proc "contextless" (s: string, ascii: bool) -> (f: Text_Facts) 
 	return
 }
 
+// Reports whether `b` is printable UTF-8 allowed in YAML scalar text (no ASCII control/DEL, C1, or invalid UTF-8).
+@(require_results)
+text_printable :: proc "contextless" (b: []u8, ascii := false) -> bool {
+	f := facts_of_text(string(b), ascii)
+	return !f.invalid && !f.escapes && !f.line_ends && !f.tab
+}
+
+// Reports whether `b` can be emitted as an unquoted YAML plain scalar in block or flow context.
+@(require_results)
+plain_safe_bytes :: proc "contextless" (b: []u8, flow, is_key: bool, ascii := false) -> bool {
+	if len(b) == 0 || (is_key && len(b) > 1024) {
+		return false
+	}
+	s := string(b)
+	return text_printable(b, ascii) && plain_fits(s, flow) && !reads_as_other_fast(s)
+}
+
 @(private)
 plain_fits :: proc "contextless" (s: string, flow: bool) -> bool #no_bounds_check {
 	if len(s) == 0 || s[0] == ' ' || s[len(s) - 1] == ' ' || s[len(s) - 1] == ':' { return false }

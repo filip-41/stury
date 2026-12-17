@@ -16,7 +16,7 @@ import "stury:lib/query"
 @(private = "file")
 eval_dsv_num_pred_cell :: #force_inline proc "contextless" (
 	b: []u8,
-	pred: Numeric_Pred,
+	pred: query.Numeric_Pred,
 ) -> (matched, astray: bool) #no_bounds_check {
 	n := len(b)
 	if n == 0 {
@@ -68,11 +68,7 @@ eval_dsv_num_pred_cell :: #force_inline proc "contextless" (
 		if pred.rhs_is_int {
 			return compare_ord_op(v, pred.rhs_i64, pred.op), false
 		}
-		// Fall back past 2^53 so `f64(v)` rounding cannot miscompare against a float literal.
-		if v < -(1 << 53) || v > (1 << 53) {
-			return false, true
-		}
-		return compare_ord_op(f64(v), pred.rhs_f64, pred.op), false
+		return compare_ord_op(-query.int_against_double(pred.rhs_f64, v), 0, pred.op), false
 	case .Uint:
 		if pred.rhs_is_int {
 			if pred.rhs_i64 < 0 {
@@ -89,6 +85,12 @@ eval_dsv_num_pred_cell :: #force_inline proc "contextless" (
 		return compare_ord_op(f64(num.bits), pred.rhs_f64, pred.op), false
 	case .Float:
 		v := transmute(f64)num.bits
+		if v != v {
+			return false, true
+		}
+		if pred.rhs_is_int {
+			return compare_ord_op(query.int_against_double(v, pred.rhs_i64), 0, pred.op), false
+		}
 		return compare_ord_op(v, pred.rhs_f64, pred.op), false
 	case .Wide:
 		return false, true
@@ -104,12 +106,12 @@ eval_dsv_cmp_cell :: proc(
 	c: dsv.Cell,
 	cmp: query.Simple_Compare,
 	infer: bool,
-	cmp_num_pred: Numeric_Pred,
+	cmp_num_pred: query.Numeric_Pred,
 	stack: []u8,
 	scratch: ^[dynamic]u8,
 ) -> (matched, astray: bool, aerr: runtime.Allocator_Error) {
 	lit_type := query.type_of(cmp.literal)
-	if nm, slow, nh := compare_null_prologue(!has_col || ((dspec != .Csv || infer) && c.lo == c.hi && !c.quoted), lit_type, cmp); nh {
+	if nm, slow, nh := compare_null_prologue(!has_col || dsv_is_null_cell(c, dspec, infer), lit_type, cmp); nh {
 		return nm, slow, nil
 	}
 	if infer && !c.quoted && !c.has_esc {
@@ -208,7 +210,7 @@ append_dsv_full_row_as_tabular :: #force_inline proc(
 			append(buf, out_delim) or_return
 		}
 		if out_mode == .Csv {
-			append_dsv_cell_as_csv(buf, src, dspec, in_delim, c, stack, scratch, quote_empty_string = true) or_return
+			append_dsv_cell_as_csv(buf, src, dspec, in_delim, c, stack, scratch) or_return
 		} else {
 			append_dsv_cell_as_tsv(buf, src, dspec, in_delim, c, stack, scratch) or_return
 		}
@@ -233,10 +235,7 @@ exec_dsv_conditional_parallel :: proc(
 	if !opts.coalesce_emit {
 		return {}, 0, false
 	}
-	infer := false
-	if dopts, has_d := ro.format.(tape.Dsv_Options); has_d {
-		infer = dopts.infer
-	}
+	infer := dsv_infer_opt(ro)
 
 	// Determine whether we can emit matching rows directly as CSV/TSV or compact/pretty2 JSON.
 	direct_tab := !infer && opts.direct_tabular_cond && (opts.direct_out == .Csv || opts.direct_out == .Tsv) && opts.direct_append_nl
@@ -254,8 +253,8 @@ exec_dsv_conditional_parallel :: proc(
 	}
 	pmode := Pred_Mode.None
 	pred_col_name := ""
-	num_pred := opts.direct_num_pred if opts.direct_num_pred.active else cw.num_pred
-	if num_pred.active && !num_pred.sql_nulls && num_pred.op != .None && len(num_pred.field) > 0 {
+	num_pred := cw.num_pred
+	if num_pred.active && num_pred.op != .None && len(num_pred.field) > 0 {
 		pmode = .Numeric
 		pred_col_name = num_pred.field
 	} else if cw.cmp.op != .None && len(cw.cmp.path) == 1 {
@@ -268,36 +267,14 @@ exec_dsv_conditional_parallel :: proc(
 		return {}, 0, false
 	}
 
-	hdr, hdr_err, empty_done, hdr_ok := parse_dsv_header(src, dspec, ro, opts.allocator)
-	if !hdr_ok {
-		if hdr_err.err != .None {
-			return hdr_err, 0, true
-		}
-		return {}, 0, false
-	}
-	if empty_done {
-		return {}, 0, true
-	}
+	hdr, hdr_err, hdr_handled, hdr_ok := open_dsv_fast_header(src, dspec, ro, allow_dups = false, alloc = opts.allocator)
+	if hdr_handled { return hdr_err, 0, true }
+	if !hdr_ok { return {}, 0, false }
 	defer destroy_dsv_header(&hdr, opts.allocator)
-	if hdr.has_dups {
-		return {}, 0, false
-	}
 
-	pred_ci := cw.num_pred.ci if pmode == .Numeric else cw.cmp.ci
-	pred_strict := cw.num_pred.strict_columns if pmode == .Numeric else cw.cmp.strict_columns
-	pred_col := -1
-	for k, ci in hdr.keys {
-		if k == pred_col_name {
-			pred_col = ci
-		}
-	}
-	if pred_col < 0 && pred_ci {
-		for k, ci in hdr.keys {
-			if ascii_eq_fold(k, pred_col_name) {
-				pred_col = ci
-			}
-		}
-	}
+	pred_ci := false if pmode == .Numeric else cw.cmp.ci
+	pred_strict := false if pmode == .Numeric else cw.cmp.strict_columns
+	pred_col := dsv_find_header_col(hdr.keys, pred_col_name, pred_ci, keep_first = false)
 	// If column is missing under `tonumber` or strict SQL columns, fall back to evaluator.
 	if pred_col < 0 && (pmode == .Numeric || pred_strict) {
 		return {}, 0, false
@@ -309,7 +286,7 @@ exec_dsv_conditional_parallel :: proc(
 	leads: [][]u8
 	if direct_json {
 		lerr: runtime.Allocator_Error
-		leads_buf, leads, lerr = build_json_obj_leads(hdr.keys, nil, pretty, opts.allocator)
+		leads_buf, leads, lerr = build_json_obj_leads(hdr.keys, pretty, opts.allocator)
 		if lerr != nil {
 			return {err = .No_Memory, read_err = lerr}, 0, true
 		}
@@ -321,10 +298,10 @@ exec_dsv_conditional_parallel :: proc(
 
 	need_header := direct_tab && opts.direct_csv_header
 
-	cmp_num_pred: Numeric_Pred
+	cmp_num_pred: query.Numeric_Pred
 	if pmode == .Simple_Cmp && infer && query.type_of(cw.cmp.literal) == .Number {
 		if lit_i, ok_i := query.as_i64(cw.cmp.literal); ok_i {
-			cmp_num_pred = {active = true, op = cw.cmp.op, rhs_is_int = true, rhs_i64 = lit_i}
+			cmp_num_pred = {active = true, op = cw.cmp.op, rhs_is_int = true, rhs_i64 = lit_i, rhs_f64 = f64(lit_i)}
 		} else {
 			lit_f := query.as_f64(cw.cmp.literal)
 			if !math.is_nan(lit_f) {
@@ -338,10 +315,9 @@ exec_dsv_conditional_parallel :: proc(
 		dspec:        dsv.Spec,
 		delim:        u8,
 		width:        int,
-		opts:         ^Exec_Options,
-		cw:           ^query.Conditional_Whole,
-		num_pred:     Numeric_Pred,
-		cmp_num_pred: Numeric_Pred,
+		cmp:          query.Simple_Compare,
+		num_pred:     query.Numeric_Pred,
+		cmp_num_pred: query.Numeric_Pred,
 		pmode:        Pred_Mode,
 		pred_col:     int,
 		direct_tab:   bool,
@@ -359,8 +335,7 @@ exec_dsv_conditional_parallel :: proc(
 		dspec        = dspec,
 		delim        = hdr.delim,
 		width        = hdr.width,
-		opts         = opts,
-		cw           = cw,
+		cmp          = cw.cmp,
 		num_pred     = num_pred,
 		cmp_num_pred = cmp_num_pred,
 		pmode        = pmode,
@@ -383,13 +358,13 @@ exec_dsv_conditional_parallel :: proc(
 		stack_dec: []u8,
 	) -> bool #no_bounds_check {
 		if j.direct_tab {
-			if j.width == 1 && dsv_cell_is_null(0, cells, j.dspec, j.infer) {
+			if j.width == 1 && dsv_cell_is_null(0, cells, j.dspec, false) {
 				slot.astray = true
 				return false
 			}
-			if j.out_mode == .Tsv && (row.had_quoted || (j.dspec == .Csv && !j.infer)) {
+			if j.out_mode == .Tsv && (row.had_quoted || j.dspec == .Csv) {
 				for ci in 0 ..< j.width {
-					if dsv_cell_is_empty_str(ci, cells, j.dspec, j.infer) {
+					if dsv_cell_is_empty_str(ci, cells, j.dspec, false) {
 						slot.astray = true
 						return false
 					}
@@ -406,7 +381,7 @@ exec_dsv_conditional_parallel :: proc(
 			slot.has_last, slot.last_falsy = true, false
 			return true
 		}
-		if !append_dsv_row_as_json_obj(slot, j.src, j.dspec, j.leads, j.leads_total, j.pretty, row, cells, stack_dec, j.infer) {
+		if !append_dsv_row_as_json_obj(slot, j.src, j.dspec, j.leads, j.leads_total, j.pretty, row, cells, stack_dec, j.infer, false) {
 			return false
 		}
 		slot.emitted += 1
@@ -420,26 +395,17 @@ exec_dsv_conditional_parallel :: proc(
 		lalloc := j.alloc_wrap.backing if w.serial else hook.locked_allocator(&j.alloc_wrap)
 		slot := &w.slots[k]
 		c := w.chunks[k]
-		if c.lo >= c.hi {
-			slot.end_pos = c.lo
-			return
-		}
 		chunk_bytes := min(int(c.hi - c.lo), w.serial_step) if w.serial else int(c.hi - c.lo)
 		want_cap := max(chunk_bytes / 4, 256)
 		stack_cells: [64]dsv.Cell = ---
-		cells, prep_ok := dsv_prepare_chunk_slot(slot, want_cap, j.width, stack_cells[:], lalloc)
-		if !prep_ok {
-			return
-		}
+		cells, pos, stop_at, end, prep_ok := dsv_chunk_begin(slot, c, w.serial, w.serial_step, want_cap, j.width, stack_cells[:], lalloc)
+		if !prep_ok { return }
 		stack_dec: [256]u8 = ---
 
 		// Zero-VM fast loop for `Numeric` (`tonumber` compare) and `Simple_Cmp` (`.col <op> <lit>`).
-		pos := int(c.lo)
-		end := int(c.hi)
-		stop_at := min(pos + w.serial_step, end) if w.serial else end
 		pred_col := j.pred_col
 		num_pred := j.num_pred
-		cmp := j.cw.cmp
+		cmp := j.cmp
 		cur := dsv.row_cursor_init()
 		for pos < stop_at {
 			row: dsv.Row
@@ -462,10 +428,6 @@ exec_dsv_conditional_parallel :: proc(
 			matched := false
 			if j.pmode == .Numeric {
 				cell := cells[pred_col]
-				if cell.lo == cell.hi && !cell.quoted {
-					slot.astray = true
-					return
-				}
 				text_b: []u8
 				if !cell.has_esc {
 					text_b = j.src[cell.lo:cell.hi]
@@ -504,10 +466,7 @@ exec_dsv_conditional_parallel :: proc(
 				return
 			}
 		}
-		slot.end_pos = u64(pos)
-		if !dsv.row_cursor_valid_utf8(&cur, j.src[c.lo:pos]) {
-			slot.astray = true
-		}
+		dsv_chunk_finish(slot, &cur, j.src, c.lo, pos)
 	}
 
 	return run_dsv_slot_waves(src, hdr.data_start, dspec, hdr.delim, ro.runner if dec.parallel else nil, opts, &job, run_cond_chunk, need_header, nil, hdr.keys)

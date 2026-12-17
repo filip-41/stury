@@ -35,22 +35,16 @@ validate_field_data :: proc(
 	src: []u8,
 	rb: ^Record_Batch_Meta,
 	fld: ^Field,
-	ni, bi: ^int,
+	co: Col_Offsets,
 	lax_utf8: bool,
 	budget: tape.Budget,
 	steps: ^u64,
-	depth: u64,
 	scratch: ^[dynamic]u8,
+	tmp: ^[dynamic]u8,
 	allocator: runtime.Allocator,
-	zdec: ^zstd.Decoder = nil,
+	zdec: ^zstd.Decoder,
 	dups: tape.Duplicates = .Last,
 ) -> tape.Error {
-	node_lo := ni^
-	buf_lo := bi^
-	cn, cb := field_layout_counts(fld)
-	ni^ += cn
-	bi^ += cb
-
 	stack_bufs: [64]Buf_Span = ---
 	bufs: []Buf_Span
 	heap_bufs: []Buf_Span
@@ -68,45 +62,17 @@ validate_field_data :: proc(
 		delete(heap_bufs, allocator)
 	}
 
-	max_decomp := effective_decomp_limit(budget)
-	backing: []u8
-	if rb.compression == .None {
-		for k in buf_lo ..< buf_lo + cb {
-			if k < 0 || k >= len(rb.buffers) {
-				return fault_at(rb.body_offset, .Bad_Batch)
-			}
+	need_slab := rb.compression != .None
+	if !need_slab {
+		for k in co.buf_lo ..< co.buf_lo + co.buf_n {
 			bdesc := rb.buffers[k]
 			bufs[k] = {lo = rb.body_offset + u64(bdesc.offset), n = u64(bdesc.length)} if bdesc.length > 0 else {}
 		}
-		backing = src
 	} else {
 		clear(scratch)
-		tmp: [dynamic]u8
-		tmp.allocator = allocator
-		defer delete(tmp)
-		for k in buf_lo ..< buf_lo + cb {
-			if k < 0 || k >= len(rb.buffers) {
-				return fault_at(rb.body_offset, .Bad_Batch)
-			}
-			bdesc := rb.buffers[k]
-			if bdesc.length == 0 {
-				bufs[k] = {}
-				continue
-			}
-			raw := load_buffer_raw(src, rb, k, &tmp, max_decomp, allocator, zdec) or_return
-			if budget.memory > 0 && u64(len(scratch^)) + u64(len(raw)) > budget.memory {
-				return tape.Exceeded{at = rb.body_offset, kind = .Memory}
-			}
-			lo := u64(len(scratch^))
-			if len(raw) > 0 {
-				if _, aerr := append(scratch, ..raw); aerr != nil {
-					return aerr
-				}
-			}
-			bufs[k] = {lo = lo, n = u64(len(raw))}
-		}
-		backing = scratch[:]
+		load_column_buffers(src, rb, co, true, scratch, tmp, zdec, bufs, budget, tape.effective_decomp_limit(budget), allocator) or_return
 	}
+	backing := scratch[:] if need_slab else src
 
 	bd := Batch_Data{
 		length      = rb.length,
@@ -116,9 +82,9 @@ validate_field_data :: proc(
 		raw_bufs    = rb.buffers,
 		bufs        = bufs,
 	}
-	validate_prepared_field(backing, fld, &bd, node_lo, buf_lo, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = dups, budget = budget, steps = steps, depth = depth, allocator = allocator) or_return
+	validate_prepared_field(backing, fld, &bd, co.node_lo, co.buf_lo, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = dups, budget = budget, steps = steps, depth = 2, allocator = allocator) or_return
 	if field_needs_format(fld) {
-		validate_field_format(backing, fld, &bd, node_lo, buf_lo) or_return
+		format_field_into_slab(backing, nil, fld, &bd, co.node_lo, co.buf_lo) or_return
 	}
 	return nil
 }
@@ -141,22 +107,7 @@ validate_map_no_dup_keys_prepared :: proc(
 		return nil
 	}
 	kfn := bd.nodes[k_ni]
-	kval_span := bd.bufs[k_bi]
-	koff_span := bd.bufs[k_bi + 1]
 	kdat_span := bd.bufs[k_bi + 2]
-	is_large := key_fld.kind == .Large_Utf8
-	stride := u64(8 if is_large else 4)
-	if kfn.length < 0 || kfn.null_count < 0 || kfn.null_count > kfn.length || u64(kfn.length) > max(u64) / stride - 1 {
-		return fault_at(batch_buf_src_off(bd, k_bi + 1), .Bad_Offsets)
-	}
-	need_kbm := u64(kfn.length / 8 + (1 if (kfn.length & 7) != 0 else 0))
-	if (kfn.null_count > 0 && kval_span.n == 0) || (kval_span.n > 0 && kval_span.n < need_kbm) {
-		return fault_at(batch_buf_src_off(bd, k_bi), .Bad_Batch)
-	}
-	if kfn.length > 0 && koff_span.n < (u64(kfn.length) + 1) * stride {
-		return fault_at(batch_buf_src_off(bd, k_bi + 1), .Bad_Offsets)
-	}
-	kdat_b := backing[kdat_span.lo:][:kdat_span.n] if kdat_span.n > 0 else nil
 	Map_Dup_Slot :: struct {
 		hash: u32,
 		idx:  u32, // 1-based index into `seen`, 0 = empty
@@ -209,35 +160,17 @@ validate_map_no_dup_keys_prepared :: proc(
 		runtime.mem_zero(raw_data(tab), cap_slots * size_of(Map_Dup_Slot))
 		mask := u32(cap_slots - 1)
 		for ei := int(lo); ei < int(hi); ei += 1 {
-			ktok: tape.Token
+			ktok, _, kerr := scalar_node_for_cell(backing, key_fld, bd, k_ni, k_bi, ei, lax_utf8)
+			if kerr != nil { return kerr }
 			dup_at := batch_buf_src_off(bd, k_bi)
-			if !bit_is_valid(backing, kval_span, ei) {
+			if ktok.kind == .Null {
 				// Match `emit_value_nodes`, which materializes null Map keys as empty string `""`.
-				ktok = {lo = 0, n = 0, kind = .String, role = .Key}
+				ktok = {kind = .String, role = .Key}
 			} else {
-				klo, khi: i64
-				if is_large {
-					klo = i64(intrinsics.unaligned_load((^i64le)(raw_data(backing)[koff_span.lo + u64(ei) * 8:])))
-					khi = i64(intrinsics.unaligned_load((^i64le)(raw_data(backing)[koff_span.lo + u64(ei + 1) * 8:])))
-				} else {
-					klo = i64(i32(intrinsics.unaligned_load((^i32le)(raw_data(backing)[koff_span.lo + u64(ei) * 4:]))))
-					khi = i64(i32(intrinsics.unaligned_load((^i32le)(raw_data(backing)[koff_span.lo + u64(ei + 1) * 4:]))))
-				}
-				if klo < 0 || khi < klo || u64(khi) > kdat_span.n || u64(khi - klo) > u64(max(u32)) {
-					return fault_at(batch_buf_src_off(bd, k_bi + 1), .Bad_Offsets)
-				}
-				kn := u32(khi - klo)
-				dup_at = batch_utf8_src_off(bd, k_bi + 2, u64(klo))
-				sp := u16(0)
-				if kn > 0 && !kernel.utf8_valid(kdat_b[u64(klo):][:kn]) {
-					if !lax_utf8 {
-						return fault_at(dup_at, .Invalid_Utf8)
-					}
-					sp = tape.SPELLING_DECODE | tape.SPELLING_LAX
-				}
-				ktok = {lo = u64(klo), n = kn, kind = .String, role = .Key, spelling = sp}
+				ktok.role = .Key
+				dup_at = batch_utf8_src_off(bd, k_bi + 2, ktok.lo - kdat_span.lo)
 			}
-			h := key_hash(kdat_b, ktok)
+			h := tape.lax_key_hash(backing, ktok)
 			slot := h & mask
 			for {
 				sl := tab[slot]
@@ -246,10 +179,87 @@ validate_map_no_dup_keys_prepared :: proc(
 					tab[slot] = {hash = h, idx = u32(len(seen))}
 					break
 				}
-				if sl.hash == h && same_text(kdat_b, seen[sl.idx - 1], kdat_b, ktok) {
+				if sl.hash == h && tape.lax_same_text(backing, seen[sl.idx - 1], backing, ktok) {
 					return fault_at(dup_at, .Duplicate_Column)
 				}
 				slot = (slot + 1) & mask
+			}
+		}
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+validate_offsets :: #force_inline proc "contextless" (
+	$T: typeid,
+	backing: []u8,
+	ospan: Buf_Span,
+	length, max_end: i64,
+) -> (first, prev: i64, ok: bool) #no_bounds_check {
+	w :: u64(size_of(T))
+	V :: i32 when size_of(T) == 4 else i64
+	if length <= 0 {
+		return 0, 0, true
+	}
+	if u64(length) > max(u64) / w - 1 || ospan.n < (u64(length) + 1) * w {
+		return 0, 0, false
+	}
+	offs_base := raw_data(backing)[ospan.lo:]
+	first_v := V(intrinsics.unaligned_load((^T)(offs_base)))
+	if first_v < 0 {
+		return 0, 0, false
+	}
+	prev_v := first_v
+	for r in 1 ..= int(length) {
+		cur_v := V(intrinsics.unaligned_load((^T)(offs_base[u64(r) * w:])))
+		when size_of(T) == 8 {
+			if cur_v < prev_v || u64(cur_v - prev_v) > u64(max(u32)) {
+				return 0, 0, false
+			}
+		} else {
+			if cur_v < prev_v {
+				return 0, 0, false
+			}
+		}
+		prev_v = cur_v
+	}
+	if i64(prev_v) > max_end {
+		return 0, 0, false
+	}
+	return i64(first_v), i64(prev_v), true
+}
+
+@(private = "file", require_results)
+validate_utf8_offsets :: #force_inline proc "contextless" (
+	$T: typeid,
+	backing: []u8,
+	bd: ^Batch_Data,
+	buf_lo: int,
+	vspan, ospan, dspan: Buf_Span,
+	length: i64,
+	check_utf8: bool,
+) -> tape.Error #no_bounds_check {
+	w :: u64(size_of(T))
+	if length <= 0 {
+		return nil
+	}
+	first, prev, ok := validate_offsets(T, backing, ospan, length, i64(dspan.n))
+	if !ok {
+		return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
+	}
+	if check_utf8 && prev > first {
+		span := backing[dspan.lo + u64(first):][:u64(prev - first)]
+		if kernel.ascii_prefix(span) != len(span) {
+			offs_base := raw_data(backing)[ospan.lo:]
+			lo := first
+			for r in 0 ..< int(length) {
+				hi := i64(intrinsics.unaligned_load((^T)(offs_base[u64(r + 1) * w:])))
+				if hi > lo && bit_is_valid(backing, vspan, r) {
+					if !kernel.utf8_valid(backing[dspan.lo + u64(lo):][:u32(hi - lo)]) {
+						return fault_at(batch_utf8_src_off(bd, buf_lo + 2, u64(lo)), .Invalid_Utf8)
+					}
+				}
+				lo = hi
 			}
 		}
 	}
@@ -289,24 +299,21 @@ validate_prepared_field :: proc(
 	}
 	need_bitmap := u64(fn.length / 8 + (1 if (fn.length & 7) != 0 else 0))
 
-	#partial switch fld.kind {
-	case .Null:
+	if fld.kind == .Null {
 		return nil
+	}
+	vspan := bd.bufs[buf_lo]
+	if (fn.null_count > 0 && vspan.n == 0) || (vspan.n > 0 && vspan.n < need_bitmap) {
+		return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
+	}
+	#partial switch fld.kind {
 	case .Bool:
-		vspan := bd.bufs[buf_lo]
-		if (fn.null_count > 0 && vspan.n == 0) || (vspan.n > 0 && vspan.n < need_bitmap) {
-			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
-		}
 		dspan := bd.bufs[buf_lo + 1]
 		if dspan.n < need_bitmap {
 			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
 		}
 		return nil
 	case .Int, .Floating_Point, .Date, .Time, .Timestamp, .Decimal, .Fixed_Size_Bin:
-		vspan := bd.bufs[buf_lo]
-		if (fn.null_count > 0 && vspan.n == 0) || (vspan.n > 0 && vspan.n < need_bitmap) {
-			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
-		}
 		w := fixed_byte_width(fld)
 		if w < 0 || (w > 0 && u64(fn.length) > max(u64) / u64(w)) {
 			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
@@ -317,165 +324,34 @@ validate_prepared_field :: proc(
 		}
 		return nil
 	case .Utf8, .Binary:
-		vspan := bd.bufs[buf_lo]
-		if (fn.null_count > 0 && vspan.n == 0) || (vspan.n > 0 && vspan.n < need_bitmap) {
-			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
-		}
-		ospan := bd.bufs[buf_lo + 1]
-		dspan := bd.bufs[buf_lo + 2]
-		if fn.length > 0 {
-			if u64(fn.length) > max(u64) / 4 - 1 || ospan.n < (u64(fn.length) + 1) * 4 {
-				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-			}
-			offs_base := raw_data(backing)[ospan.lo:]
-			first := i32(intrinsics.unaligned_load((^i32le)(offs_base)))
-			if first < 0 {
-				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-			}
-			prev := first
-			#no_bounds_check for r in 1 ..= int(fn.length) {
-				cur := i32(intrinsics.unaligned_load((^i32le)(offs_base[u64(r) * 4:])))
-				if cur < prev {
-					return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-				}
-				prev = cur
-			}
-			if u64(prev) > dspan.n {
-				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-			}
-			if check_utf8 && fld.kind == .Utf8 && !lax_utf8 && prev > first {
-				span := backing[dspan.lo + u64(first):][:u64(prev - first)]
-				if kernel.ascii_prefix(span) != len(span) {
-					lo := first
-					#no_bounds_check for r in 0 ..< int(fn.length) {
-						hi := i32(intrinsics.unaligned_load((^i32le)(offs_base[u64(r + 1) * 4:])))
-						if hi > lo && bit_is_valid(backing, vspan, r) {
-							if !kernel.utf8_valid(backing[dspan.lo + u64(lo):][:u32(hi - lo)]) {
-								return fault_at(batch_utf8_src_off(bd, buf_lo + 2, u64(lo)), .Invalid_Utf8)
-							}
-						}
-						lo = hi
-					}
-				}
-			}
-		}
-		return nil
+		return validate_utf8_offsets(i32le, backing, bd, buf_lo, vspan, bd.bufs[buf_lo + 1], bd.bufs[buf_lo + 2], fn.length, check_utf8 && fld.kind == .Utf8 && !lax_utf8)
 	case .Large_Utf8, .Large_Binary:
-		vspan := bd.bufs[buf_lo]
-		if (fn.null_count > 0 && vspan.n == 0) || (vspan.n > 0 && vspan.n < need_bitmap) {
-			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
-		}
-		ospan := bd.bufs[buf_lo + 1]
-		dspan := bd.bufs[buf_lo + 2]
-		if fn.length > 0 {
-			if u64(fn.length) > max(u64) / 8 - 1 || ospan.n < (u64(fn.length) + 1) * 8 {
-				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-			}
-			offs_base := raw_data(backing)[ospan.lo:]
-			first := i64(intrinsics.unaligned_load((^i64le)(offs_base)))
-			if first < 0 {
-				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-			}
-			prev := first
-			#no_bounds_check for r in 1 ..= int(fn.length) {
-				cur := i64(intrinsics.unaligned_load((^i64le)(offs_base[u64(r) * 8:])))
-				if cur < prev || u64(cur - prev) > u64(max(u32)) {
-					return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-				}
-				prev = cur
-			}
-			if u64(prev) > dspan.n {
-				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-			}
-			if check_utf8 && fld.kind == .Large_Utf8 && !lax_utf8 && prev > first {
-				span := backing[dspan.lo + u64(first):][:u64(prev - first)]
-				if kernel.ascii_prefix(span) != len(span) {
-					lo := first
-					#no_bounds_check for r in 0 ..< int(fn.length) {
-						hi := i64(intrinsics.unaligned_load((^i64le)(offs_base[u64(r + 1) * 8:])))
-						if hi > lo && bit_is_valid(backing, vspan, r) {
-							if !kernel.utf8_valid(backing[dspan.lo + u64(lo):][:u32(hi - lo)]) {
-								return fault_at(batch_utf8_src_off(bd, buf_lo + 2, u64(lo)), .Invalid_Utf8)
-							}
-						}
-						lo = hi
-					}
-				}
-			}
-		}
-		return nil
+		return validate_utf8_offsets(i64le, backing, bd, buf_lo, vspan, bd.bufs[buf_lo + 1], bd.bufs[buf_lo + 2], fn.length, check_utf8 && fld.kind == .Large_Utf8 && !lax_utf8)
 	case .List, .Map:
-		vspan := bd.bufs[buf_lo]
-		if (fn.null_count > 0 && vspan.n == 0) || (vspan.n > 0 && vspan.n < need_bitmap) {
-			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
-		}
 		if len(fld.children) != 1 || node_lo + 1 >= len(bd.nodes) {
 			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
 		}
 		ospan := bd.bufs[buf_lo + 1]
-		child_len := bd.nodes[node_lo + 1].length
-		if fn.length > 0 {
-			if u64(fn.length) > max(u64) / 4 - 1 || ospan.n < (u64(fn.length) + 1) * 4 {
-				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-			}
-			offs_base := raw_data(backing)[ospan.lo:]
-			prev := i32(intrinsics.unaligned_load((^i32le)(offs_base)))
-			if prev < 0 {
-				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-			}
-			#no_bounds_check for r in 1 ..= int(fn.length) {
-				cur := i32(intrinsics.unaligned_load((^i32le)(offs_base[u64(r) * 4:])))
-				if cur < prev {
-					return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-				}
-				prev = cur
-			}
-			if i64(prev) > child_len {
-				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-			}
+		if _, _, ok := validate_offsets(i32le, backing, ospan, fn.length, bd.nodes[node_lo + 1].length); !ok {
+			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
 		}
 		validate_prepared_field(backing, &fld.children[0], bd, node_lo + 1, buf_lo + 2, check_utf8, lax_utf8, dups, budget, steps, depth + 1, allocator) or_return
-		if fld.kind == .Map && dups == .Refuse && fld.children[0].kind == .Struct && len(fld.children[0].children) == 2 &&
-		   (fld.children[0].children[0].kind == .Utf8 || fld.children[0].children[0].kind == .Large_Utf8) {
+		if fld.kind == .Map && dups == .Refuse && map_is_string_keyed(fld) {
+			prev_utf8 := bd.utf8_checked
+			bd.utf8_checked = check_utf8 && !lax_utf8
+			defer bd.utf8_checked = prev_utf8
 			validate_map_no_dup_keys_prepared(backing, bd, vspan, ospan, int(fn.length), &fld.children[0].children[0], node_lo + 2, buf_lo + 3, lax_utf8, budget, steps, allocator) or_return
 		}
 		return nil
 	case .Large_List:
-		vspan := bd.bufs[buf_lo]
-		if (fn.null_count > 0 && vspan.n == 0) || (vspan.n > 0 && vspan.n < need_bitmap) {
-			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
-		}
 		if len(fld.children) != 1 || node_lo + 1 >= len(bd.nodes) {
 			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
 		}
-		ospan := bd.bufs[buf_lo + 1]
-		child_len := bd.nodes[node_lo + 1].length
-		if fn.length > 0 {
-			if u64(fn.length) > max(u64) / 8 - 1 || ospan.n < (u64(fn.length) + 1) * 8 {
-				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-			}
-			offs_base := raw_data(backing)[ospan.lo:]
-			prev := i64(intrinsics.unaligned_load((^i64le)(offs_base)))
-			if prev < 0 {
-				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-			}
-			#no_bounds_check for r in 1 ..= int(fn.length) {
-				cur := i64(intrinsics.unaligned_load((^i64le)(offs_base[u64(r) * 8:])))
-				if cur < prev || u64(cur - prev) > u64(max(u32)) {
-					return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-				}
-				prev = cur
-			}
-			if prev > child_len {
-				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-			}
+		if _, _, ok := validate_offsets(i64le, backing, bd.bufs[buf_lo + 1], fn.length, bd.nodes[node_lo + 1].length); !ok {
+			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
 		}
 		return validate_prepared_field(backing, &fld.children[0], bd, node_lo + 1, buf_lo + 2, check_utf8, lax_utf8, dups, budget, steps, depth + 1, allocator)
 	case .Fixed_Size_List:
-		vspan := bd.bufs[buf_lo]
-		if (fn.null_count > 0 && vspan.n == 0) || (vspan.n > 0 && vspan.n < need_bitmap) {
-			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
-		}
 		if len(fld.children) != 1 || node_lo + 1 >= len(bd.nodes) || fld.bit_width < 0 {
 			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
 		}
@@ -485,10 +361,6 @@ validate_prepared_field :: proc(
 		}
 		return validate_prepared_field(backing, &fld.children[0], bd, node_lo + 1, buf_lo + 1, check_utf8, lax_utf8, dups, budget, steps, depth + 1, allocator)
 	case .Struct:
-		vspan := bd.bufs[buf_lo]
-		if (fn.null_count > 0 && vspan.n == 0) || (vspan.n > 0 && vspan.n < need_bitmap) {
-			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
-		}
 		c_ni := node_lo + 1
 		c_bi := buf_lo + 1
 		for &cf in fld.children {
@@ -501,55 +373,4 @@ validate_prepared_field :: proc(
 	case:
 		return fault_at(bd.body_offset, .Unsupported_Type)
 	}
-}
-
-// Validates temporal/decimal values without allocating a slab (matching `format_field_into_slab`).
-@(private = "file", require_results)
-validate_field_format :: proc "contextless" (
-	backing: []u8,
-	fld: ^Field,
-	bd: ^Batch_Data,
-	node_lo, buf_lo: int,
-) -> tape.Error {
-	#partial switch fld.kind {
-	case .Date, .Time, .Timestamp, .Decimal:
-		fn := bd.nodes[node_lo]
-		w := u64(fixed_byte_width(fld))
-		vspan := bd.bufs[buf_lo + 1]
-		if fn.length < 0 || w == 0 || fn.length > max(i64) / max(i64(w), 4) - 1 || u64(fn.length) > vspan.n / w || u64(fn.length) > u64(max(int)) {
-			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
-		}
-		n := int(fn.length)
-		tmp_buf: [256]u8 = ---
-		for r in 0 ..< n {
-			if !bit_is_valid(backing, bd.bufs[buf_lo], r) {
-				continue
-			}
-			_, fok := format_temporal_decimal_cell(backing, fld, vspan.lo + u64(r) * w, tmp_buf[:])
-			if !fok {
-				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
-			}
-		}
-		return nil
-	case .List, .Large_List, .Map:
-		if len(fld.children) == 1 {
-			return validate_field_format(backing, &fld.children[0], bd, node_lo + 1, buf_lo + 2)
-		}
-	case .Fixed_Size_List:
-		if len(fld.children) == 1 {
-			return validate_field_format(backing, &fld.children[0], bd, node_lo + 1, buf_lo + 1)
-		}
-	case .Struct:
-		c_ni := node_lo + 1
-		c_bi := buf_lo + 1
-		for &cf in fld.children {
-			if field_needs_format(&cf) {
-				validate_field_format(backing, &cf, bd, c_ni, c_bi) or_return
-			}
-			cn, cb := field_layout_counts(&cf)
-			c_ni += cn
-			c_bi += cb
-		}
-	}
-	return nil
 }

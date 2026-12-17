@@ -5,6 +5,7 @@ import "core:math/big"
 import "core:math/rand"
 import "core:testing"
 import "stury:formats/cbor"
+import "stury:lib/core/tape"
 import "stury:testkit"
 
 // The values and the texts of number nodes.
@@ -117,21 +118,16 @@ numbers_read_as_their_exact_text :: proc(t: ^testing.T) {
 		_, fits := cbor.node_text(&doc, cbor.ROOT, short)
 		testing.expectf(t, !fits, "%s: a buffer too short", r.hex)
 	}
-	// A bigfloat of the largest exponent spelled has its digits, one past it has none.
-	last, _ := cbor.build(testkit.hex("c5 82 19 1388 01"), allocator = context.temp_allocator)
+	// A bigfloat of the largest exponent spelled has its digits (past-cap refusal is tested in `bigfloat_exponent_bounds_and_zero_mantissa`).
+	last, lerr := cbor.build(testkit.hex("c5 82 19 1388 01"), allocator = context.temp_allocator)
+	testing.expect_value(t, lerr, nil)
 	digits := make([]u8, cbor.text_room(&last, cbor.ROOT), context.temp_allocator)
 	text, fits := cbor.node_text(&last, cbor.ROOT, digits)
 	testing.expect_value(t, len(text), 1506)
 	testing.expect(t, fits)
-	past, _ := cbor.build(testkit.hex("c5 82 19 1389 01"), allocator = context.temp_allocator)
-	testing.expect_value(t, cbor.text_room(&past, cbor.ROOT), 0)
-	// A bigfloat's exponent past what the readers spell gives no text.
-	doc, _ := cbor.build(testkit.hex("c5 82 19 ffff 01"), allocator = context.temp_allocator)
-	buf: [64]u8
-	_, ok := cbor.node_text(&doc, cbor.ROOT, buf[:])
-	testing.expect(t, !ok)
 	// `number_exact` gives a bignum's value where an integer type holds it.
-	exact, _ := cbor.build(testkit.hex("c3 48 7fffffffffffffff"), allocator = context.temp_allocator)
+	exact, eerr := cbor.build(testkit.hex("c3 48 7fffffffffffffff"), allocator = context.temp_allocator)
+	testing.expect_value(t, eerr, nil)
 	i, _, unsigned, held := cbor.number_exact(&exact, cbor.ROOT)
 	testing.expect(t, held && !unsigned && i == min(i64))
 }
@@ -144,7 +140,8 @@ bignum_text_is_exact_to_its_cap :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	state: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &state, 0xcb6)
-	for size in ([]int{1, 3, 4, 5, 8, 9, 31, 100, 1000, 4097, cbor.BIGNUM_BYTES_MAX}) {
+	BIGNUM_MAX :: 8192
+	for size in ([]int{1, 3, 4, 5, 8, 9, 31, 100, 1000, 4097, BIGNUM_MAX}) {
 		payload := make([]u8, size, context.temp_allocator)
 		for &b in payload {
 			b = u8(rand.uint32())
@@ -165,18 +162,20 @@ bignum_text_is_exact_to_its_cap :: proc(t: ^testing.T) {
 		text, ok := cbor.node_text(&doc, cbor.ROOT, buf)
 		testing.expectf(t, ok && text == want, "%d bytes: %d digits, want %d", size, len(text), len(want))
 		item[0] = 0xc3
-		negative, _ := cbor.build(item[:], allocator = context.temp_allocator)
+		negative, nerr := cbor.build(item[:], allocator = context.temp_allocator)
+		testing.expect_value(t, nerr, nil)
 		testing.expect_value(t, big.int_add_digit(&reference, &reference, 1), nil)
 		want, _ = big.int_itoa_string(&reference, 10, false, context.temp_allocator)
 		text, ok = cbor.node_text(&negative, cbor.ROOT, buf[:cbor.text_room(&negative, cbor.ROOT)])
 		testing.expectf(t, ok && text == fmt.tprintf("-%s", want), "%d bytes negative", size)
 	}
 	past := make([dynamic]u8, context.temp_allocator)
-	append(&past, 0xc2, 0x59, u8((cbor.BIGNUM_BYTES_MAX + 1) >> 8), u8((cbor.BIGNUM_BYTES_MAX + 1) & 0xff), 1)
-	for _ in 0 ..< cbor.BIGNUM_BYTES_MAX {
+	append(&past, 0xc2, 0x59, u8((BIGNUM_MAX + 1) >> 8), u8((BIGNUM_MAX + 1) & 0xff), 1)
+	for _ in 0 ..< BIGNUM_MAX {
 		append(&past, 0)
 	}
-	doc, _ := cbor.build(past[:], allocator = context.temp_allocator)
+	doc, perr := cbor.build(past[:], allocator = context.temp_allocator)
+	testing.expect_value(t, perr, nil)
 	testing.expect_value(t, cbor.text_room(&doc, cbor.ROOT), 0)
 	buf: [64]u8
 	_, ok := cbor.node_text(&doc, cbor.ROOT, buf[:])
@@ -235,4 +234,35 @@ bigfloat_exponent_bounds_and_zero_mantissa :: proc(t: ^testing.T) {
 	testing.expect_value(t, cbor.text_room(&doc, cbor.ROOT), 0)
 	_, ok := cbor.node_text(&doc, cbor.ROOT, buf[:])
 	testing.expect(t, !ok)
+}
+
+@(test)
+decimal_exact_no_u128_overflow :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	// 3 * 2^48 * 10^27 has 65 significant bits (inexact in f64) and overflows u128 if multiplied naively by 10^27.
+	inexact, err1 := cbor.build(testkit.hex("c4 82 18 1b 1b 0003000000000000"), allocator = context.temp_allocator)
+	testing.expect_value(t, err1, nil)
+	n1, ok1 := cbor.node_number(&inexact, cbor.ROOT)
+	testing.expectf(t, ok1 && n1.kind == .Wide, "expected .Wide for 3*2^48*10^27, got %v (ok=%v)", n1, ok1)
+
+	// -2^64 * 10^22 = -5^22 * 2^86 has 52 significant bits (exact in f64) despite overflowing u128 if multiplied by 10^22.
+	exact, err2 := cbor.build(testkit.hex("c4 82 16 3b ffffffffffffffff"), allocator = context.temp_allocator)
+	testing.expect_value(t, err2, nil)
+	n2, ok2 := cbor.node_number(&exact, cbor.ROOT)
+	want2 := transmute(u64)f64(-18446744073709551616.0 * 1e22)
+	testing.expectf(t, ok2 && n2.kind == .Float && n2.bits == want2, "expected .Float %x for -2^64*10^22, got %v (ok=%v)", want2, n2, ok2)
+
+	// CBOR tag heads (major type 6) decoded as `.Number` tokens must spell their exact tag number without adding `major` (6).
+	buf: [32]u8
+	for tc in ([?]struct { hex, want: string }{
+		{"c0", "0"},
+		{"d8 20", "32"},
+		{"db ffffffffffffffff", "18446744073709551615"},
+	}) {
+		raw := testkit.hex(tc.hex)
+		tok := tape.Token{lo = 0, n = u32(len(raw)), kind = .Number, role = .Tag_Number}
+		s, ok := cbor.node_text(cbor.as(.Cbor), raw, tok, buf[:])
+		testing.expectf(t, ok && s == tc.want, "tag %s: got %q (ok=%v), want %q", tc.hex, s, ok, tc.want)
+	}
 }

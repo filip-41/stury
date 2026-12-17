@@ -255,17 +255,11 @@ pass_run :: proc(
 					i = s.end
 				}
 			} else {
-				for i += 1; i >= n || src[i] != 0xff; {
-					if i >= n {
-						return .Ended
-					}
-					arg, hl, read := read_head(src, i, src[i] & 31)
-					if src[i] >> 5 != b >> 5 || src[i] & 31 > 27 || !read || arg > n - i - hl {
-						return .Ended
-					}
-					i += hl + arg
+				end, ok := skip_indef_string(src, i, n, b >> 5)
+				if !ok {
+					return .Ended
 				}
-				i += 1
+				i = end
 				part.nodes += 1
 			}
 		case .Break:
@@ -368,12 +362,16 @@ plan_carry :: proc($S: Spec, st: ^Pass(S, false), sm: ^Pass(S, true)) -> bool {
 }
 
 @(private)
+is_container_head :: #force_inline proc "contextless" (b: u8) -> bool {
+	return b >> 5 | 1 == 5
+}
+
+@(private)
 plan_parts :: proc(src: []u8, $S: Spec, want: int, plan: ^Part_Plan, runner: ^tape.Runner) -> bool {
 	start_rel :: proc "contextless" (st: ^Pass(S, true), i: u64) { pass_start(st, i) }
 	start_abs :: proc "contextless" (st: ^Pass(S, false), i: u64) { pass_start(st, i) }
 	run_rel :: proc(src: []u8, st: ^Pass(S, true), stop: u64) -> Pass_End { return pass_run(src, S, true, false, st, stop) }
 	run_abs :: proc(src: []u8, st: ^Pass(S, false), stop: u64, plan: ^Part_Plan) -> Pass_End { return pass_run(src, S, false, false, st, stop, plan) }
-	is_container :: proc "contextless" (b: u8) -> bool { return b >> 5 | 1 == 5 }
 	carry :: proc(st: ^Pass(S, false), sm: ^Pass(S, true)) -> bool { return plan_carry(S, st, sm) }
-	return binary.plan_chunks(src, want, plan, runner, Pass(S, true), Pass(S, false), SEAM_LEVELS, FLAG_TAG, is_container, start_rel, start_abs, run_rel, run_abs, carry)
+	return binary.plan_chunks(src, want, plan, runner, Pass(S, true), Pass(S, false), SEAM_LEVELS, FLAG_TAG, is_container_head, start_rel, start_abs, run_rel, run_abs, carry)
 }

@@ -218,20 +218,10 @@ build_flat_parallel :: proc(
 	allocator: runtime.Allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
 	ncols := len(tree.leaves)
-	if meta.num_rows < 0 || meta.num_rows > i64(max(int)) || meta.num_rows > max(i64) / i64(1 + ncols) - 1 {
-		return {}, tape.Exceeded{at = 0, kind = .Nodes}
-	}
-	nrows := int(meta.num_rows)
-	total_nodes_u64 := 1 + u64(nrows) * u64(1 + ncols)
-	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
-	if total_nodes_u64 > max_nodes || total_nodes_u64 > u64(max(int)) / size_of(tape.Node) {
-		return {}, tape.Exceeded{at = 0, kind = .Nodes}
-	}
-	total_nodes := int(total_nodes_u64)
 	mem_cap := effective_decomp_limit(opts.budget)
-	if total_nodes_u64 * size_of(tape.Node) > mem_cap {
-		return {}, tape.Exceeded{at = 0, kind = .Memory}
-	}
+	nodes, nrows, _ := build.alloc_flat_table_nodes(meta.num_rows, ncols, opts.budget, mem_cap, allocator) or_return
+	defer if err != nil { free(raw_data(nodes), allocator) }
+	total_nodes := len(nodes)
 
 	nrg := len(meta.row_groups)
 	row_starts, rserr := make([]int, nrg, allocator)
@@ -242,14 +232,6 @@ build_flat_parallel :: proc(
 		row_starts[rgi] = acc
 		acc += int(rg.num_rows)
 	}
-
-	nodes_raw, nerr := tape.alloc_exact(total_nodes * size_of(tape.Node), align_of(tape.Node), allocator)
-	if nerr != nil { return {}, nerr }
-	nodes := ([^]tape.Node)(raw_data(nodes_raw))[:total_nodes]
-	defer if err != nil { free(raw_data(nodes), allocator) }
-
-	root_sp := u16(min(nrows, int(tape.MAX_CHILDREN)))
-	nodes[0] = {n = u32(total_nodes), kind = .Array, role = .Value, spelling = root_sp}
 
 	RG_Result :: struct #align(tape.CACHE_LINE) {
 		slab:      []u8,

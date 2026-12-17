@@ -20,6 +20,16 @@ Col_Builder :: struct {
 	children:   []Col_Builder,
 }
 
+@(private = "file")
+init_offsets :: proc(cb: ^Col_Builder) -> runtime.Allocator_Error {
+	if cb.field.kind == .Utf8 || cb.field.kind == .Binary || cb.field.kind == .List {
+		// Arrow offsets start with leading 0 (`i32le`).
+		z := [4]u8{}
+		append(&cb.values, ..z[:]) or_return
+	}
+	return nil
+}
+
 @(private)
 init_col_builder :: proc(cb: ^Col_Builder, f: ^Field, row_hint: int, a: runtime.Allocator) -> runtime.Allocator_Error {
 	cb^ = {field = f, row_hint = row_hint}
@@ -46,11 +56,7 @@ init_col_builder :: proc(cb: ^Col_Builder, f: ^Field, row_hint: int, a: runtime.
 			}
 		}
 	}
-	if f.kind == .Utf8 || f.kind == .Binary || f.kind == .List {
-		// Arrow offsets start with leading 0 (`i32le`).
-		z := [4]u8{}
-		append(&cb.values, ..z[:]) or_return
-	}
+	init_offsets(cb) or_return
 	if len(f.children) > 0 {
 		ch := alloc_slice(Col_Builder, len(f.children), a) or_return
 		cb.children = ch
@@ -71,10 +77,7 @@ reset_col_builder :: proc(cb: ^Col_Builder) -> runtime.Allocator_Error {
 	clear(&cb.validity)
 	clear(&cb.values)
 	clear(&cb.data)
-	if cb.field.kind == .Utf8 || cb.field.kind == .Binary || cb.field.kind == .List {
-		z := [4]u8{}
-		append(&cb.values, ..z[:]) or_return
-	}
+	init_offsets(cb) or_return
 	for &c in cb.children {
 		reset_col_builder(&c) or_return
 	}
@@ -95,10 +98,10 @@ destroy_col_builder :: proc(cb: ^Col_Builder, a: runtime.Allocator) {
 
 // Geometrically grows `buf` so bit `idx` fits, zero-filling any newly exposed bytes, and sets bit `idx` when `val` is true.
 @(private)
-set_bitmap_bit :: #force_inline proc(buf: ^[dynamic]u8, idx: int, val: bool, row_hint := 0) -> runtime.Allocator_Error #no_bounds_check {
+set_bitmap_bit :: #force_inline proc(buf: ^[dynamic]u8, idx: int, val: bool, row_hint: int) -> runtime.Allocator_Error #no_bounds_check {
 	byte_idx := idx >> 3
 	if byte_idx >= len(buf^) {
-		grow_bitmap_bytes(buf, byte_idx + 1, row_hint) or_return
+		grow_bitmap_bytes(buf, byte_idx + 1, row_hint, true) or_return
 	}
 	if val {
 		buf[byte_idx] |= u8(1) << uint(idx & 7)
@@ -107,15 +110,14 @@ set_bitmap_bit :: #force_inline proc(buf: ^[dynamic]u8, idx: int, val: bool, row
 }
 
 @(private = "file")
-grow_bitmap_bytes :: proc(buf: ^[dynamic]u8, need: int, row_hint: int) -> runtime.Allocator_Error {
+grow_bitmap_bytes :: proc(buf: ^[dynamic]u8, need, row_hint: int, zero: bool) -> runtime.Allocator_Error {
 	old := len(buf^)
 	if need > cap(buf^) {
 		hint_bytes := (row_hint + 7) >> 3
-		new_cap := max(cap(buf^) * 2, need, hint_bytes, 64)
-		reserve(buf, new_cap) or_return
+		reserve(buf, max(cap(buf^) * 2, need, hint_bytes, 64)) or_return
 	}
 	non_zero_resize(buf, need) or_return
-	if need > old {
+	if zero && need > old {
 		runtime.mem_zero(&buf[old], need - old)
 	}
 	return nil
@@ -126,13 +128,8 @@ grow_bitmap_bytes :: proc(buf: ^[dynamic]u8, need: int, row_hint: int) -> runtim
 @(private)
 validity_mark_null :: proc(cb: ^Col_Builder, idx: int) -> runtime.Allocator_Error {
 	byte_idx := idx >> 3
-	need := byte_idx + 1
 	if len(cb.validity) == 0 {
-		hint_bytes := (cb.row_hint + 7) >> 3
-		if need > cap(cb.validity) {
-			reserve(&cb.validity, max(cap(cb.validity) * 2, need, hint_bytes, 64)) or_return
-		}
-		non_zero_resize(&cb.validity, need) or_return
+		grow_bitmap_bytes(&cb.validity, byte_idx + 1, cb.row_hint, false) or_return
 		for k in 0 ..< byte_idx {
 			cb.validity[k] = 0xFF
 		}
@@ -140,6 +137,68 @@ validity_mark_null :: proc(cb: ^Col_Builder, idx: int) -> runtime.Allocator_Erro
 		return nil
 	}
 	return set_bitmap_bit(&cb.validity, idx, false, cb.row_hint)
+}
+
+@(private, require_results)
+find_builder_slot :: #force_inline proc "contextless" (builders: []Col_Builder, kname: string, hint: ^int) -> int {
+	if hint^ < len(builders) && builders[hint^].field.name == kname {
+		ci := hint^
+		hint^ += 1
+		return ci
+	}
+	for &cb, j in builders {
+		if cb.field.name == kname {
+			hint^ = j + 1
+			return j
+		}
+	}
+	return -1
+}
+
+// Fast RFC 8259 signed integer parse for unheld `tape.number_strict` nodes (digit-hint fold, fallback to `spell.number_strict`).
+@(private, require_results)
+parse_strict_i64 :: #force_inline proc "contextless" (src: []u8, t: tape.Node) -> (v: i64, ok: bool) #no_bounds_check {
+	sp := t.spelling
+	if intrinsics.expect(sp & (tape.NUMBER_KIND | tape.NUMBER_EXP | tape.NUMBER_POINT) == 0, true) {
+		idig, fdig := tape.number_digits(sp)
+		if intrinsics.expect(fdig == 0 && idig > 0 && idig <= 18, true) {
+			if num, nok := spell.number_int(src, t.lo, t.lo + u64(t.n), idig); intrinsics.expect(nok && num.kind == .Int, true) {
+				return i64(num.bits), true
+			}
+		}
+	}
+	num, nok := spell.number_strict(src, t.lo, t.lo + u64(t.n))
+	if !nok || num.kind != .Int {
+		return 0, false
+	}
+	return i64(num.bits), true
+}
+
+// Fast RFC 8259 binary64 parse for unheld `tape.number_strict` nodes (digit-hint fold, fallback to `spell.number_strict`).
+@(private, require_results)
+parse_strict_f64_bits :: #force_inline proc "contextless" (src: []u8, t: tape.Node) -> (bits: u64, ok: bool) #no_bounds_check {
+	sp := t.spelling
+	if intrinsics.expect(sp & (tape.NUMBER_KIND | tape.NUMBER_EXP | tape.NUMBER_POINT) == 0, true) {
+		idig, fdig := tape.number_digits(sp)
+		if intrinsics.expect(idig > 0 && idig < 31 && fdig > 0 && fdig < 31, true) {
+			if num := spell.number_fraction(src, t.lo, t.lo + u64(t.n), idig, fdig); intrinsics.expect(num.kind == .Float, true) {
+				return num.bits, true
+			}
+		} else if fdig == 0 && idig > 0 && idig <= 18 {
+			if num, nok := spell.number_int(src, t.lo, t.lo + u64(t.n), idig); nok && num.kind == .Int {
+				return transmute(u64)f64(i64(num.bits)), true
+			}
+		}
+	}
+	num, nok := spell.number_strict(src, t.lo, t.lo + u64(t.n))
+	if !nok { return 0, false }
+	switch num.kind {
+	case .Int:   return transmute(u64)f64(i64(num.bits)), true
+	case .Uint:  return transmute(u64)f64(num.bits), true
+	case .Float: return num.bits, true
+	case .Wide:  return 0, false
+	}
+	return 0, false
 }
 
 @(private = "file", cold)
@@ -265,32 +324,21 @@ col_append_node :: proc(
 			return ops_write.Refused{at, .No_Spelling}
 		}
 		w := fixed_byte_width(cb.field)
-		if w == 8 && cb.field.is_signed && .Held not_in doc.flags && doc.format != nil && doc.format.number == tape.number_strict {
-			sp := t.spelling
-			if sp & (tape.NUMBER_KIND | tape.NUMBER_EXP | tape.NUMBER_POINT) == 0 {
-				idig, fdig := tape.number_digits(sp)
-				if fdig == 0 && idig > 0 && idig <= 18 {
-					if num, nok := spell.number_int(doc.src, t.lo, t.lo + u64(t.n), idig); nok && num.kind == .Int {
-						push_i64_le(&cb.values, i64(num.bits)) or_return
-						return nil
-					}
-				}
-			}
-			if v, fok := fast_parse_i64(doc.src, t); fok {
-				push_i64_le(&cb.values, v) or_return
-				return nil
-			}
+		strict_num := .Held not_in doc.flags && doc.format != nil && doc.format.number == tape.number_strict
+		if w == 8 && cb.field.is_signed && strict_num {
+			v, fok := parse_strict_i64(doc.src, t)
+			if !fok { return ops_write.Refused{at, .No_Spelling} }
+			push_i64_le(&cb.values, v) or_return
+			return nil
 		}
 		num: spell.Number
-		if .Held not_in doc.flags && doc.format != nil && doc.format.number == tape.number_strict {
-			nok: bool
+		nok: bool
+		if strict_num {
 			num, nok = spell.number_strict(doc.src, t.lo, t.lo + u64(t.n))
-			if !nok { return ops_write.Refused{at, .No_Spelling} }
 		} else {
-			nok: bool
 			num, nok = tape.node_number(doc, at)
-			if !nok { return ops_write.Refused{at, .No_Spelling} }
 		}
+		if !nok { return ops_write.Refused{at, .No_Spelling} }
 		raw: [8]u8 = ---
 		if cb.field.is_signed {
 			if num.kind != .Int {
@@ -347,25 +395,10 @@ col_append_node :: proc(
 			return ops_write.Refused{at, .No_Spelling}
 		}
 		if cb.field.precision == .Double && .Held not_in doc.flags && doc.format != nil && doc.format.number == tape.number_strict {
-			sp := t.spelling
-			if sp & (tape.NUMBER_KIND | tape.NUMBER_EXP | tape.NUMBER_POINT) == 0 {
-				idig, fdig := tape.number_digits(sp)
-				if idig > 0 && idig < 31 && fdig > 0 && fdig < 31 {
-					if num := spell.number_fraction(doc.src, t.lo, t.lo + u64(t.n), idig, fdig); num.kind == .Float {
-						push_u64_le(&cb.values, num.bits) or_return
-						return nil
-					}
-				} else if fdig == 0 && idig > 0 && idig <= 18 {
-					if num, nok := spell.number_int(doc.src, t.lo, t.lo + u64(t.n), idig); nok && num.kind == .Int {
-						push_u64_le(&cb.values, transmute(u64)f64(i64(num.bits))) or_return
-						return nil
-					}
-				}
-			}
-			if bits, fok := fast_parse_f64(doc.src, t); fok {
-				push_u64_le(&cb.values, bits) or_return
-				return nil
-			}
+			bits, fok := parse_strict_f64_bits(doc.src, t)
+			if !fok { return ops_write.Refused{at, .No_Spelling} }
+			push_u64_le(&cb.values, bits) or_return
+			return nil
 		}
 		num, ok := tape.node_number(doc, at)
 		if !ok { return ops_write.Refused{at, .No_Spelling} }
@@ -503,32 +536,29 @@ col_append_node :: proc(
 			}
 			c, p, cerr := tape.children(r, at, a)
 			if cerr != nil { return cerr }
-			if p == .Found {
-				defer tape.destroy_children(&c)
-				hint := 0
-				for {
-					key, val, cp := tape.next_child(r, &c)
-					if cp == .Missing { break }
-					if cp != .Found { return ops_write.Refused{at, .Partial} }
-					kname := ops_write.columnar_read_key_into(doc, r, c, key, text_scratch) or_return
-					if hint < nch && cb.children[hint].field.name == kname {
-						svals[hint] = val
-						hint += 1
-					} else {
-						for &ch, j in cb.children {
-							if ch.field.name == kname {
-								svals[j] = val
-								hint = j + 1
-								break
-							}
-						}
+			defer tape.destroy_children(&c)
+			if p != .Found { return ops_write.Refused{at, .Partial} }
+			dups_policy := tape.read_dups(doc.format, .Default) if doc.format != nil else .Last
+			keep_first_dup := dups_policy == .First || dups_policy == .Group
+			hint := 0
+			for {
+				key, val, cp := tape.next_child(r, &c)
+				if cp == .Missing { break }
+				if cp != .Found { return ops_write.Refused{at, .Partial} }
+				kname := ops_write.columnar_read_key_into(doc, r, c, key, text_scratch) or_return
+				if j := find_builder_slot(cb.children, kname, &hint); j >= 0 {
+					if !keep_first_dup || svals[j] == tape.NO_NODE {
+						svals[j] = val
 					}
 				}
-				for &ch, j in cb.children {
-					col_append_node(&ch, doc, svals[j], text_scratch, a, depth + 1) or_return
-				}
-				return nil
 			}
+			for &ch, j in cb.children {
+				col_append_node(&ch, doc, svals[j], text_scratch, a, depth + 1) or_return
+			}
+			return nil
+		}
+		if t.spelling & tape.CONTAINER_PARTIAL != 0 {
+			return ops_write.Refused{at, .Partial}
 		}
 		for &ch in cb.children {
 			val, p := tape.member(r, at, ch.field.name)

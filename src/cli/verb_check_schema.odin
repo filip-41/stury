@@ -6,6 +6,7 @@ import "core:io"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
+import "stury:lib/schema/model"
 import "stury:lib/schema/schema"
 import "stury:stury"
 
@@ -162,20 +163,16 @@ check_bytes_schema :: proc(
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return EXIT_RUNTIME
 		}
-		me, owned_ptrs, me_ok := make_problem_entries(sink.entries[:], alloc)
-		if !me_ok { return bl_oom(stderr_w) }
-		defer free_problem_entries(me, owned_ptrs, alloc)
-
 		norm_file, norm_err := ci_normalize_path(display, alloc, bl_filter.base_dir)
 		if norm_err != nil { return bl_oom(stderr_w) }
 		defer delete(norm_file, alloc)
 		kept, kerr := make([dynamic]engine.Check_Error, 0, len(sink.entries), alloc)
 		if kerr != nil { return bl_oom(stderr_w) }
 		defer delete(kept)
-		for me_item, idx in me {
-			ce := sink.entries[idx]
-			code, _ := ci_schema_rule(me_item.kind, ce.keyword)
-			dk, dk_err := ci_schema_detail_key(me_item.kind, ce.keyword, ce.expected, alloc)
+		for ce in sink.entries {
+			mk := model.map_rules_kind(ce.kind)
+			code, _ := ci_schema_rule(mk, ce.keyword)
+			dk, dk_err := ci_schema_detail_key(mk, ce.keyword, ce.expected, alloc)
 			if dk_err != nil { return bl_oom(stderr_w) }
 			fp_buf: [64]u8
 			inst_loc := ce.instance_location if ce.instance_location != "" else "/"
@@ -240,21 +237,13 @@ check_bytes_schema :: proc(
 				strings.builder_init(&coord_sb, alloc)
 			}
 			defer if e.family == .Sheet && active_doc != nil { strings.builder_destroy(&coord_sb) }
-			for ce, idx in entries {
+			for ce in entries {
 				loc := ce.instance_location if ce.instance_location != "" else "/"
-				redacted := len(o.redact_paths) > 0 && pointer_matches_redact(loc, o.redact_paths[:])
-				msg: string
-				if redacted {
-					me, owned_ptrs, me_ok := make_problem_entries(entries[idx:idx + 1], alloc)
-					if me_ok {
-						msg = resolve_schema_error_msg(me[0], entries[idx:idx + 1], 0, o.redact_paths[:], alloc)
-						free_problem_entries(me, owned_ptrs, alloc)
-					} else {
-						msg, _ = schema.error_message(ce, alloc)
-					}
-				} else {
-					msg, _ = schema.error_message(ce, alloc)
-				}
+				mk := model.map_rules_kind(ce.kind)
+				ptr, ptr_owned, _ := schema_problem_pointer(ce, mk, alloc)
+				redacted := len(o.redact_paths) > 0 && model.redact_pointer_matches(ptr, o.redact_paths[:])
+				msg, _ := schema_error_msg_for(ce, mk, ptr, o.redact_paths[:], alloc)
+				if ptr_owned { delete(ptr, alloc) }
 				if e.binary {
 					if e.family == .Sheet && active_doc != nil {
 						if coord, cok := resolve_schema_error_sheet_coord(active_doc, ce, &coord_sb, pre_node); cok {
@@ -288,11 +277,37 @@ check_bytes_schema :: proc(
 		if len(entries) == 0 && truncated {
 			return EXIT_FALSY
 		}
-		local_ci: CI_Report
-		ci_report_init(&local_ci, alloc)
-		defer ci_report_destroy(&local_ci)
-		if !ci_record_schema_errors(&local_ci, display, entries, psrc, place_off, e.binary, o.redact_paths[:], alloc, lidx, rec_no, line_offset = line_offset, col_offset = col_offset) ||
-		   !emit_problem_object(osink, display, local_ci.findings[:], truncated, false, alloc) {
+		items, ierr := make([]Problem_Item, len(entries), alloc)
+		owned_ptrs, perr := make([]bool, len(entries), alloc)
+		if ierr != nil || perr != nil {
+			delete(items, alloc)
+			delete(owned_ptrs, alloc)
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return EXIT_RUNTIME
+		}
+		defer {
+			for it, idx in items {
+				if owned_ptrs[idx] { delete(it.pointer, alloc) }
+				delete(it.message, alloc)
+			}
+			delete(items, alloc)
+			delete(owned_ptrs, alloc)
+		}
+		build_ok := true
+		for ce, idx in entries {
+			mk := model.map_rules_kind(ce.kind)
+			ptr, pown, pok := schema_problem_pointer(ce, mk, alloc)
+			if !pok { build_ok = false; break }
+			msg, mok := schema_error_msg_for(ce, mk, ptr, o.redact_paths[:], alloc)
+			if !mok {
+				if pown { delete(ptr, alloc) }
+				build_ok = false
+				break
+			}
+			items[idx] = {pointer = ptr, code = model.error_code(mk), message = msg}
+			owned_ptrs[idx] = pown
+		}
+		if !build_ok || !emit_problem_items(osink, display, items, truncated, false, alloc) {
 			if osink.failed { return EXIT_USAGE }
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return EXIT_RUNTIME

@@ -209,6 +209,7 @@ handles_of_id :: proc "contextless" (id: Format_Id) -> (^tape.Format, ^tape.Read
 	return handles_of_spec(FORMATS[id].spec)
 }
 
+@(private)
 id_of_spec :: proc "contextless" (spec: Spec) -> (id: Format_Id, ok: bool) {
 	if spec == nil {
 		return {}, false
@@ -230,14 +231,10 @@ format_handle_of_id :: proc "contextless" (id: Format_Id) -> ^tape.Format {
 	return f
 }
 
+@(private)
 format_of :: proc "contextless" (spec: Spec) -> ^tape.Format {
 	f, _ := handles_of_spec(spec)
 	return f
-}
-
-reads_of :: proc "contextless" (spec: Spec) -> ^tape.Reads {
-	_, r := handles_of_spec(spec)
-	return r
 }
 
 entry_of_id :: proc "contextless" (id: Format_Id) -> (entry: Format_Entry, ok: bool) {
@@ -257,6 +254,7 @@ entry_of_spec :: proc "contextless" (spec: Spec) -> (entry: Format_Entry, ok: bo
 	return entry_of_id(id)
 }
 
+@(private)
 entry_of_tape_id :: proc "contextless" (tid: tape.Format_Id) -> (entry: Format_Entry, ok: bool) {
 	for m in FORMATS {
 		if m.tape_id == tid {
@@ -266,6 +264,7 @@ entry_of_tape_id :: proc "contextless" (tid: tape.Format_Id) -> (entry: Format_E
 	return {}, false
 }
 
+@(private)
 entry_of_format :: proc "contextless" (fmt_handle: ^tape.Format) -> (entry: Format_Entry, ok: bool) {
 	if fmt_handle == nil {
 		return {}, false
@@ -273,21 +272,9 @@ entry_of_format :: proc "contextless" (fmt_handle: ^tape.Format) -> (entry: Form
 	return entry_of_tape_id(fmt_handle.id)
 }
 
-entry_of :: proc {
-	entry_of_id,
-	entry_of_spec,
-	entry_of_tape_id,
-	entry_of_format,
-}
-
 spec_of :: proc "contextless" (fmt_handle: ^tape.Format) -> (spec: Spec, ok: bool) {
 	e, found := entry_of_format(fmt_handle)
 	return e.spec if found else nil, found
-}
-
-supports_scan :: proc "contextless" (spec: Spec) -> bool {
-	id, ok := id_of_spec(spec)
-	return ok && FORMATS[id].supports_scan
 }
 
 @(private)
@@ -348,4 +335,10 @@ format_and_framing_by_ext :: proc "contextless" (ext: string) -> (entry: Format_
 		}
 	}
 	return {}, .Single, false
+}
+
+@(require_results)
+is_binary_spec :: proc "contextless" (spec: Spec) -> bool {
+	e, ok := entry_of_spec(spec)
+	return ok && e.binary
 }

@@ -12,26 +12,23 @@ import "stury:lib/core/tape"
 Column_Info :: struct {
 	name:        string,
 	type_name:   string,
-	kind:        Type_Kind,
 	nullable:    bool,
 	null_count:  i64,
 	child_count: int,
 }
 
 Batch_Info :: struct {
-	index:       int,
 	num_rows:    i64,
 	body_length: u64,
 	compression: Compression_Codec,
 }
 
 Inspect_Info :: struct {
-	is_file:     bool,
-	num_rows:    i64,
-	num_batches: int,
-	columns:     []Column_Info,
-	batches:     []Batch_Info,
-	allocator:   runtime.Allocator,
+	is_file:   bool,
+	num_rows:  i64,
+	columns:   []Column_Info,
+	batches:   []Batch_Info,
+	allocator: runtime.Allocator,
 }
 
 // Frees all allocations owned by `info` and zeroes the struct.
@@ -61,13 +58,7 @@ Inspect_Ctx :: struct {
 
 @(private = "file", require_results)
 bump_inspect_steps :: #force_inline proc "contextless" (ctx: ^Inspect_Ctx, n: u64 = 1) -> tape.Error {
-	limit := ctx.budget.steps
-	if limit == 0 { return nil }
-	if n > max(u64) - ctx.steps || ctx.steps + n > limit {
-		return tape.Exceeded{at = 0, kind = .Steps}
-	}
-	ctx.steps += n
-	return nil
+	return tape.step_charge(&ctx.steps, ctx.budget.steps, n)
 }
 
 // Inspects an Arrow IPC File or Stream buffer by reading only schema and RecordBatch headers.
@@ -82,29 +73,14 @@ inspect :: proc(
 		string(src[:6]) == MAGIC &&
 		src[6] == 0 && src[7] == 0
 	spec := Spec.File if is_file else .Stream
-	f := &FORMATS[spec]
-	if e := tape.options_refused(f, opts); e != nil {
-		return {}, e
-	}
-	if opts.pieces != nil {
-		return {}, tape.Bad_Option{"pieces"}
-	}
-
-	max_depth := tape.read_depth(opts)
 	ctx := Inspect_Ctx{budget = opts.budget}
-	meta := parse_metadata(src, spec, allocator, max_depth, opts.budget, &ctx.mem_used) or_return
+	_, meta := open_meta(src, spec, opts, allocator, check_dups = false, mem_used_out = &ctx.mem_used) or_return
 	defer destroy_file_info(&meta)
 
-	check_fields_utf8(meta.schema.fields, .Invalid_Utf8 in opts.tolerate, nil) or_return
-
-	col_offs := compute_col_offsets(&meta.schema, allocator) or_return
-	defer delete(col_offs, allocator)
-
 	info = Inspect_Info{
-		is_file     = is_file,
-		num_rows    = meta.num_rows,
-		num_batches = len(meta.batches),
-		allocator   = allocator,
+		is_file   = is_file,
+		num_rows  = meta.num_rows,
+		allocator = allocator,
 	}
 	defer if err != nil {
 		inspect_destroy(&info)
@@ -112,31 +88,30 @@ inspect :: proc(
 
 	ncols := len(meta.schema.fields)
 	if ncols > 0 {
-		charge_meta_mem(&ctx.mem_used, u64(ncols) * size_of(Column_Info), opts.budget, 0) or_return
-		cols := make([]Column_Info, ncols, allocator) or_return
+		tape.charge_meta_mem(&ctx.mem_used, u64(ncols) * size_of(Column_Info), opts.budget, 0) or_return
+		cols := alloc_slice(Column_Info, ncols, allocator) or_return
 		info.columns = cols
 		ctx.sb = strings.builder_make(allocator)
 		defer strings.builder_destroy(&ctx.sb)
 
+		node_idx := 0
 		for &fld, ci in meta.schema.fields {
 			bump_inspect_steps(&ctx) or_return
 			col := &cols[ci]
 			if len(fld.name) > 0 {
-				charge_meta_mem(&ctx.mem_used, u64(len(fld.name)), opts.budget, 0) or_return
+				tape.charge_meta_mem(&ctx.mem_used, u64(len(fld.name)), opts.budget, 0) or_return
 				col.name = strings.clone(fld.name, allocator) or_return
 			}
 			strings.builder_reset(&ctx.sb)
 			format_arrow_type(&ctx, &fld) or_return
 			tstr := strings.to_string(ctx.sb)
 			if len(tstr) > 0 {
-				charge_meta_mem(&ctx.mem_used, u64(len(tstr)), opts.budget, 0) or_return
+				tape.charge_meta_mem(&ctx.mem_used, u64(len(tstr)), opts.budget, 0) or_return
 				col.type_name = strings.clone(tstr, allocator) or_return
 			}
-			col.kind = fld.kind
 			col.nullable = fld.nullable
 			col.child_count = len(fld.children)
 
-			node_idx := col_offs[ci].node_lo
 			nulls := i64(0)
 			for &rb in meta.batches {
 				bump_inspect_steps(&ctx) or_return
@@ -145,17 +120,18 @@ inspect :: proc(
 				}
 			}
 			col.null_count = nulls
+			cn, _ := field_layout_counts(&fld)
+			node_idx += cn
 		}
 	}
 
 	if len(meta.batches) > 0 {
-		charge_meta_mem(&ctx.mem_used, u64(len(meta.batches)) * size_of(Batch_Info), opts.budget, 0) or_return
-		batches := make([]Batch_Info, len(meta.batches), allocator) or_return
+		tape.charge_meta_mem(&ctx.mem_used, u64(len(meta.batches)) * size_of(Batch_Info), opts.budget, 0) or_return
+		batches := alloc_slice(Batch_Info, len(meta.batches), allocator) or_return
 		info.batches = batches
 		for &rb, bi in meta.batches {
 			bump_inspect_steps(&ctx) or_return
 			batches[bi] = {
-				index       = bi,
 				num_rows    = rb.length,
 				body_length = rb.body_length,
 				compression = rb.compression,
@@ -172,10 +148,20 @@ sb_charge_growth :: #force_inline proc "contextless" (ctx: ^Inspect_Ctx, add: u6
 	if add > max(u64) - cur {
 		return tape.Exceeded{at = 0, kind = .Memory}
 	}
-	next := cur + add
+	next := max(cur + add, u64(cap(ctx.sb.buf)))
 	if next > ctx.sb_peak {
-		charge_meta_mem(&ctx.mem_used, next - ctx.sb_peak, ctx.budget, 0) or_return
+		tape.charge_meta_mem(&ctx.mem_used, next - ctx.sb_peak, ctx.budget, 0) or_return
 		ctx.sb_peak = next
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+sb_charge_cap :: #force_inline proc "contextless" (ctx: ^Inspect_Ctx) -> tape.Error {
+	c := u64(cap(ctx.sb.buf))
+	if c > ctx.sb_peak {
+		tape.charge_meta_mem(&ctx.mem_used, c - ctx.sb_peak, ctx.budget, 0) or_return
+		ctx.sb_peak = c
 	}
 	return nil
 }
@@ -185,14 +171,14 @@ sb_put_str :: proc(ctx: ^Inspect_Ctx, s: string) -> tape.Error {
 	if len(s) == 0 { return nil }
 	sb_charge_growth(ctx, u64(len(s))) or_return
 	append(&ctx.sb.buf, ..transmute([]u8)s) or_return
-	return nil
+	return sb_charge_cap(ctx)
 }
 
 @(private = "file", require_results, optimization_mode = "favor_size")
 sb_put_byte :: proc(ctx: ^Inspect_Ctx, b: u8) -> tape.Error {
 	sb_charge_growth(ctx, 1) or_return
 	append(&ctx.sb.buf, b) or_return
-	return nil
+	return sb_charge_cap(ctx)
 }
 
 @(private = "file", require_results, optimization_mode = "favor_size")
@@ -213,15 +199,11 @@ time_unit_short :: proc "contextless" (u: Time_Unit) -> string {
 	return "us"
 }
 
-// Formats an Arrow `Field` type signature into `ctx.sb` (hard-capped at depth 64).
+// Formats an Arrow `Field` type signature into `ctx.sb` (schema depth is already capped at 64 during decode).
 @(private = "file", require_results, optimization_mode = "favor_size")
-format_arrow_type :: proc(ctx: ^Inspect_Ctx, f: ^Field, depth := 0) -> tape.Error {
+format_arrow_type :: proc(ctx: ^Inspect_Ctx, f: ^Field) -> tape.Error {
 	bump_inspect_steps(ctx) or_return
-	if depth > 64 {
-		return sb_put_str(ctx, "...")
-	}
-	switch f.kind {
-	case .None:   return sb_put_str(ctx, "none")
+	#partial switch f.kind {
 	case .Null:   return sb_put_str(ctx, "null")
 	case .Bool:   return sb_put_str(ctx, "bool")
 	case .Int:
@@ -262,19 +244,16 @@ format_arrow_type :: proc(ctx: ^Inspect_Ctx, f: ^Field, depth := 0) -> tape.Erro
 			sb_put_str(ctx, f.timezone) or_return
 		}
 		return sb_put_byte(ctx, ']')
-	case .Interval: return sb_put_str(ctx, "interval")
-	case .Duration: return sb_put_str(ctx, "duration")
-	case .Union:    return sb_put_str(ctx, "union")
 	case .List, .Large_List:
 		sb_put_str(ctx, "list<" if f.kind == .List else "large_list<") or_return
 		if len(f.children) > 0 {
-			format_arrow_type(ctx, &f.children[0], depth + 1) or_return
+			format_arrow_type(ctx, &f.children[0]) or_return
 		}
 		return sb_put_byte(ctx, '>')
 	case .Fixed_Size_List:
 		sb_put_str(ctx, "fixed_size_list<") or_return
 		if len(f.children) > 0 {
-			format_arrow_type(ctx, &f.children[0], depth + 1) or_return
+			format_arrow_type(ctx, &f.children[0]) or_return
 		}
 		sb_put_str(ctx, ">[") or_return
 		sb_put_i64(ctx, i64(f.bit_width)) or_return
@@ -287,15 +266,15 @@ format_arrow_type :: proc(ctx: ^Inspect_Ctx, f: ^Field, depth := 0) -> tape.Erro
 			}
 			sb_put_str(ctx, c.name) or_return
 			sb_put_str(ctx, ": ") or_return
-			format_arrow_type(ctx, &c, depth + 1) or_return
+			format_arrow_type(ctx, &c) or_return
 		}
 		return sb_put_byte(ctx, '>')
 	case .Map:
 		sb_put_str(ctx, "map<") or_return
 		if len(f.children) == 1 && len(f.children[0].children) == 2 {
-			format_arrow_type(ctx, &f.children[0].children[0], depth + 1) or_return
+			format_arrow_type(ctx, &f.children[0].children[0]) or_return
 			sb_put_str(ctx, ", ") or_return
-			format_arrow_type(ctx, &f.children[0].children[1], depth + 1) or_return
+			format_arrow_type(ctx, &f.children[0].children[1]) or_return
 		}
 		return sb_put_byte(ctx, '>')
 	}

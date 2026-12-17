@@ -123,14 +123,9 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 		owned_dirs = make([dynamic]string, 0, len(o.lib_dirs), alloc)
 		for d in o.lib_dirs {
 			if !strings.has_prefix(d, "~") && !strings.has_prefix(d, "$ORIGIN") && os.exists(d) {
-				if real, rok := canonical_path_of(d, alloc); rok && real != "" {
+				if real, rok := canonical_or_abs_clean(d, alloc); rok {
 					append(&owned_dirs, real)
 					append(&resolved_dirs, real)
-					continue
-				}
-				if clean_d, cerr := ci_resolve_abs_clean(d, alloc); cerr == nil && clean_d != "" {
-					append(&owned_dirs, clean_d)
-					append(&resolved_dirs, clean_d)
 					continue
 				}
 			}

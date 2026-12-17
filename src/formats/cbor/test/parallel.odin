@@ -329,4 +329,32 @@ parallel_cbor_validate_and_typed :: proc(t: ^testing.T) {
 		perr := cbor.unmarshal(src, &p_got, .Cbor, {}, {budget = {memory = lim}, runner = &pool.runner}, mem.dynamic_arena_allocator(&va_p))
 		testing.expectf(t, perr == serr, "cbor budget %d: perr=%v serr=%v", lim, perr, serr)
 	}
+
+	// Strict `.Preferred` parallel unmarshal rejects indefinite (0x9f) and overlong definite (0x9b) root arrays.
+	{
+		indef := make([dynamic]u8, context.allocator)
+		defer delete(indef)
+		append(&indef, 0x9f)
+		append(&indef, ..src[3:]) // strip 3-byte `99 36 b0` head (14000 items)
+		append(&indef, 0xff)
+		va1, va2: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&va1); defer mem.dynamic_arena_destroy(&va1)
+		mem.dynamic_arena_init(&va2); defer mem.dynamic_arena_destroy(&va2)
+		s1, p1: []Cbor_Item
+		se1 := cbor.unmarshal(indef[:], &s1, .Preferred, {}, {}, mem.dynamic_arena_allocator(&va1))
+		pe1 := cbor.unmarshal(indef[:], &p1, .Preferred, {}, {runner = &pool.runner}, mem.dynamic_arena_allocator(&va2))
+		testing.expectf(t, se1 != nil && pe1 == se1, "preferred indef root: pe=%v se=%v", pe1, se1)
+
+		overlong := make([dynamic]u8, context.allocator)
+		defer delete(overlong)
+		append(&overlong, 0x9b, 0, 0, 0, 0, 0, 0, 0x36, 0xb0) // 14000 encoded in 8 bytes instead of 2
+		append(&overlong, ..src[3:])
+		va3, va4: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&va3); defer mem.dynamic_arena_destroy(&va3)
+		mem.dynamic_arena_init(&va4); defer mem.dynamic_arena_destroy(&va4)
+		s2, p2: []Cbor_Item
+		se2 := cbor.unmarshal(overlong[:], &s2, .Preferred, {}, {}, mem.dynamic_arena_allocator(&va3))
+		pe2 := cbor.unmarshal(overlong[:], &p2, .Preferred, {}, {runner = &pool.runner}, mem.dynamic_arena_allocator(&va4))
+		testing.expectf(t, se2 != nil && pe2 == se2, "preferred overlong root: pe=%v se=%v", pe2, se2)
+	}
 }

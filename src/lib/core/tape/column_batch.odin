@@ -69,6 +69,88 @@ Col_Pred :: struct {
 	value:  Col_Value,
 }
 
+// Maximum number of pushed-down scalar predicates retained per columnar scan.
+MAX_PUSHED_PREDS :: 16
+
+// Scalar storage category for sound columnar predicate pushdown.
+Col_Scalar_Kind :: enum u8 {
+	Unsupported,
+	Int32, // signed/unsigned integer < 64 bits (fits exactly in f64)
+	Int64, // 64-bit integer (exact f64 comparison only below 2^53)
+	Float, // floating-point (exact integer comparison only below 2^53)
+	Bool,
+	Utf8,
+}
+
+// True iff `pred` can be soundly evaluated against a column of `kind`.
+@(require_results)
+col_pred_matches_kind :: proc "contextless" (kind: Col_Scalar_Kind, pred: Col_Pred) -> bool {
+	if kind == .Unsupported { return false }
+	if pred.op == .Is_Null || pred.op == .Is_Not_Null { return true }
+	switch kind {
+	case .Unsupported:
+		return false
+	case .Int32:
+		#partial switch v in pred.value {
+		case i64, u64: return true
+		case f64:      return v == v
+		}
+	case .Int64:
+		#partial switch v in pred.value {
+		case i64, u64: return true
+		case f64:      return v == v && v > -9_007_199_254_740_992.0 && v < 9_007_199_254_740_992.0
+		}
+	case .Float:
+		#partial switch v in pred.value {
+		case i64: return v > -(i64(1) << 53) && v < (i64(1) << 53)
+		case u64: return v < (u64(1) << 53)
+		case f64: return v == v
+		}
+	case .Bool:
+		_, ok := pred.value.(bool)
+		return ok
+	case .Utf8:
+		_, ok := pred.value.(string)
+		return ok
+	}
+	return false
+}
+
+// Resolves `want` against `n` schema columns using exact match first and optional case-folded fallback.
+// Returns the matched column index, `-1` if missing, or `-2` if ambiguous.
+@(require_results)
+agg_resolve_column :: proc(
+	n: int,
+	want: string,
+	ci: bool,
+	ctx: $C,
+	$col_info: proc "contextless" (ctx: C, i: int) -> (name: string, invalid_utf8: bool),
+	$fold_eq: proc(a, b: string) -> bool,
+) -> int {
+	found := -1
+	wt := Token{lo = 0, n = u32(len(want)), kind = .String}
+	for i in 0 ..< n {
+		name, inv := col_info(ctx, i)
+		matched := name == want if !inv else lax_same_text(transmute([]u8)name, Token{lo = 0, n = u32(len(name)), kind = .String, spelling = SPELLING_DECODE | SPELLING_LAX}, transmute([]u8)want, wt)
+		if matched {
+			if found >= 0 { return -2 }
+			found = i
+		}
+	}
+	if found >= 0 || !ci {
+		return found
+	}
+	for i in 0 ..< n {
+		name, inv := col_info(ctx, i)
+		if inv { continue }
+		if fold_eq(name, want) {
+			if found >= 0 { return -2 }
+			found = i
+		}
+	}
+	return found
+}
+
 // Conjunctive (`AND`) predicate filter for columnar scans.
 Col_Filter :: struct {
 	preds:       []Col_Pred,

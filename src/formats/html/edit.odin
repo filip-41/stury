@@ -294,14 +294,6 @@ is_split_text :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) ->
 	return false
 }
 
-@(private)
-is_void_ci :: proc "contextless" (name: string) -> bool {
-	if len(name) < 2 || len(name) > 8 { return false }
-	lower: [8]u8 = ---
-	for i in 0 ..< len(name) { c := name[i]; lower[i] = c | 0x20 if c - 'A' < 26 else c }
-	return is_void_name(string(lower[:len(name)]))
-}
-
 @(private = "file")
 html_is_markup_name_bytes :: proc "contextless" (name: []u8) -> bool {
 	if len(name) == 0 { return false }

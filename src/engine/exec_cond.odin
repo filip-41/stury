@@ -9,16 +9,10 @@ import "stury:lib/query"
 // `.Conditional_Whole`: scans only predicate demand first, building and emitting the whole
 // record or document only when the predicate matches.
 @(private)
-exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options, start_pos: u64 = 0) -> Exec_Result {
-	if plan == nil {
-		fb := opts^
-		fb.fast_json = .None
-		return exec_whole(dec, src, &fb) if dec.framing == .Single else exec_records(plan, dec, src, &fb, dec.parallel)
-	}
-	cw := &plan.hints.conditional
-	num_pred := opts.direct_num_pred if opts.direct_num_pred.active else cw.num_pred
-	can_dsv_num := num_pred.active && .Tabular_Header in dec.entry.caps && dec.framing == .Lines && opts.coalesce_emit && (opts.direct_tabular_cond || opts.fast_json != .None)
-	if !cw.active || (!query.conditional_has_fast_pred(cw) && opts.pred_eval == nil && !can_dsv_num) || dec.keep_origins || dups_needs_build(dec.entry, opts.read.dups) {
+exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Result {
+	cw := &plan.hints.conditional if plan != nil else nil
+	can_dsv_num := cw != nil && cw.num_pred.active && .Tabular_Header in dec.entry.caps && dec.framing == .Lines && opts.coalesce_emit && (opts.direct_tabular_cond || opts.fast_json != .None)
+	if cw == nil || !cw.active || (!query.conditional_has_fast_pred(cw) && opts.pred_eval == nil && !can_dsv_num) || dec.keep_origins || dups_needs_build(dec.entry, opts.read.dups) {
 		fb := opts^
 		fb.fast_json = .None
 		return exec_whole(dec, src, &fb) if dec.framing == .Single else exec_records(plan, dec, src, &fb, dec.parallel)
@@ -46,7 +40,7 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			opts.stats.parse_ms += stats_tick_ms(t_parse)
 		}
 		if serr != nil {
-			return {err = .No_Memory if is_alloc_err(serr) else .Read_Error, read_err = serr}
+			return {err = tape_err_kind(serr), read_err = serr}
 		}
 		if track_stats {
 			stats_add_nodes(opts.stats, u64(len(pdoc.nodes)))
@@ -85,8 +79,8 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 
 	ro := build_tape_opts(opts, allow_parallel = opts.runner != nil && opts.runner.threads > 0)
 	res: Exec_Result
-	cur_start := start_pos
-	if cur_start == 0 && .Tabular_Header in dec.entry.caps && tf == .Lines && ro.pieces == nil {
+	cur_start := u64(0)
+	if .Tabular_Header in dec.entry.caps && tf == .Lines && ro.pieces == nil {
 		if cres, tail_pos, handled := exec_dsv_conditional_parallel(dec, src, ro, cw, opts); handled {
 			if opts.stats != nil {
 				matched := min(cres.emitted, cres.records)
@@ -142,11 +136,13 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			break
 		}
 		t_eval := stats_tick_now() if track_stats else {}
+		defer if track_stats {
+			opts.stats.eval_ms += stats_tick_ms(t_eval)
+		}
 		for i in 0 ..< n {
 			r_info := out_recs[i]
 			if r_info.err != nil {
 				if !handle_bad_record(opts, src, r_info, &res) {
-					if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 					return res
 				}
 				continue
@@ -161,19 +157,16 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			is_tainted := perr == .Tainted
 			if wrong || is_tainted {
 				if is_tainted && (res.emitted > 0 || (!opts.rerun_whole_on_taint && !dec.rerun_safe)) {
-					if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 					res.err = .Tainted
 					res.tainted = true
 					return res
 				}
 				if opts.eval == nil {
-					if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 					res.err = .Failed
 					return res
 				}
 				stats_set_fallback(opts.stats, "partial_scan_tainted" if is_tainted else "predicate_type_mismatch")
 			} else if perr != .None {
-				if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 				res.err = perr
 				return res
 			} else if !matched {
@@ -188,22 +181,8 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 				tot_matched += 1
 			}
 
-			sub: Exec_Result
-			ok: bool
-			eff_opts := opts
-			fb_opts: Exec_Options = ---
-			if intrinsics.expect(wrong || is_tainted, false) {
-				fb_opts = opts^
-				fb_opts.fast_json = .None
-				eff_opts = &fb_opts
-			}
-			if .Tabular_Header in dec.entry.caps && len(raw) > 0 {
-				sub, ok = exec_single_dsv_row_reused(&dsv_reb, dec, src, dsv_header_end, r_info, raw, meta, eff_opts), true
-			} else {
-				sub, ok = rerun_record_whole(dec, src, dsv_header_end, raw, nil, meta, eff_opts)
-			}
+			sub, ok := rerun_record_whole(dec, src, dsv_header_end, raw, meta, opts, r_info = r_info, dsv_reb = &dsv_reb)
 			if !ok {
-				if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 				res.err = .Failed if (wrong || is_tainted) else .Unsupported
 				return res
 			}
@@ -212,17 +191,12 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 				res.reran_whole = true
 			}
 			if sub.err != .None {
-				if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 				return res
 			}
 		}
-		if track_stats {
-			opts.stats.eval_ms += stats_tick_ms(t_eval)
-		}
 	}
 	if recs.err != nil {
-		res.err = .No_Memory if is_alloc_err(recs.err) else .Read_Error
-		res.read_err = recs.err
+		res.err, res.read_err = tape_err_kind(recs.err), recs.err
 	}
 	return res
 }
@@ -264,7 +238,7 @@ eval_predicate_doc :: proc(
 			return eval_cond_op(doc, cw.pred_ops, len(cw.pred_ops) - 1, opts, pred_heap, pred_heap_ready)
 		}
 		if opts.pred_eval == nil {
-			if opts.direct_num_pred.active || cw.num_pred.active {
+			if cw.num_pred.active {
 				return false, true, .None
 			}
 			return false, false, .Unsupported
@@ -312,7 +286,6 @@ compare_null_prologue :: #force_inline proc "contextless" (
 	return false, false, false
 }
 
-// Allocation-free fast path for `Simple_Compare` over non-binary scalar nodes on `tape.Document`.
 @(private = "file")
 find_object_member_ci :: proc(doc: ^tape.Document, obj: tape.Node_Index, name: string, dups: tape.Duplicates, alloc: runtime.Allocator) -> (val: tape.Node_Index, found: bool) {
 	r := tape.Reader{doc = doc}
@@ -431,13 +404,13 @@ eval_cond_op :: proc(
 		if m, w, e, handled := eval_cond_contains_fast(doc, &op.cmp, opts.read.dups, opts.allocator); handled {
 			return m, w, e
 		}
-		ensure_pred_heap(pred_heap, pred_heap_ready, opts.allocator)
+		ensure_pred_heap(pred_heap, pred_heap_ready, opts.allocator, opts.read.seed)
 		return eval_cond_contains_slow(pred_heap, doc, op.cmp)
 	case .Truthy:
 		if m, w, e, handled := eval_cond_truthy_fast(doc, &op.cmp, opts.read.dups, opts.allocator); handled {
 			return m, w, e
 		}
-		ensure_pred_heap(pred_heap, pred_heap_ready, opts.allocator)
+		ensure_pred_heap(pred_heap, pred_heap_ready, opts.allocator, opts.read.seed)
 		return eval_cond_truthy_slow(pred_heap, doc, op.cmp)
 	case .And:
 		lm, lw, le := eval_cond_op(doc, ops, int(op.left), opts, pred_heap, pred_heap_ready, depth + 1)
@@ -469,11 +442,8 @@ eval_cond_contains_fast :: proc(
 	alloc: runtime.Allocator,
 ) -> (matched: bool, wrong_kind: bool, err: Exec_Error, handled: bool) {
 	cur, is_null, wk, rerr, ok := resolve_simple_path(doc, cmp, dups, alloc)
-	if !ok {
-		return false, false, .None, false
-	}
-	if wk || rerr != .None {
-		return false, wk, rerr, true
+	if !ok || wk || rerr != .None {
+		return false, wk, rerr, ok
 	}
 	if is_null {
 		return false, true, .None, true
@@ -512,11 +482,8 @@ eval_cond_truthy_fast :: proc(
 	alloc: runtime.Allocator,
 ) -> (matched: bool, wrong_kind: bool, err: Exec_Error, handled: bool) {
 	cur, is_null, wk, rerr, ok := resolve_simple_path(doc, cmp, dups, alloc)
-	if !ok {
-		return false, false, .None, false
-	}
-	if wk || rerr != .None {
-		return false, wk, rerr, true
+	if !ok || wk || rerr != .None {
+		return false, wk, rerr, ok
 	}
 	if is_null {
 		return false, false, .None, true
@@ -525,6 +492,7 @@ eval_cond_truthy_fast :: proc(
 	return k != .Null && k != .False, false, .None, true
 }
 
+// Allocation-free fast path for `Simple_Compare` over non-binary scalar nodes on `tape.Document`.
 @(private = "file")
 eval_simple_compare_fast :: proc(
 	doc: ^tape.Document,
@@ -533,11 +501,8 @@ eval_simple_compare_fast :: proc(
 	alloc := context.allocator,
 ) -> (matched: bool, wrong_kind: bool, err: Exec_Error, handled: bool) {
 	cur, is_null, wk, rerr, ok := resolve_simple_path(doc, cmp, dups, alloc)
-	if !ok {
-		return false, false, .None, false
-	}
-	if wk || rerr != .None {
-		return false, wk, rerr, true
+	if !ok || wk || rerr != .None {
+		return false, wk, rerr, ok
 	}
 
 	lit_type := query.type_of(cmp.literal)
@@ -623,22 +588,6 @@ compare_number_node_literal :: #force_inline proc(doc: ^tape.Document, cur: tape
 			return 0, false
 		}
 	}
-	if lit.kind == .Int {
-		lit_i := lit.i
-		#partial switch num.kind {
-		case .Int:
-			ni := i64(num.bits)
-			return int(ni > lit_i) - int(ni < lit_i), true
-		case .Uint:
-			if lit_i < 0 { return 1, true }
-			return int(num.bits > u64(lit_i)) - int(num.bits < u64(lit_i)), true
-		case .Float:
-			f := transmute(f64)num.bits
-			if f != f { return 0, false }
-			return query.int_against_double(f, lit_i), true
-		}
-		return 0, false
-	}
 	if lit.kind == .Double {
 		lit_f := lit.f
 		if lit_f != lit_f { return 0, false }
@@ -652,7 +601,9 @@ compare_number_node_literal :: #force_inline proc(doc: ^tape.Document, cur: tape
 		}
 		return 0, false
 	}
-	if lit_i, lok := query.as_i64(lit); lok {
+	lit_i, lok := lit.i, true
+	if lit.kind != .Int { lit_i, lok = query.as_i64(lit) }
+	if lok {
 		#partial switch num.kind {
 		case .Int:
 			ni := i64(num.bits)

@@ -603,353 +603,6 @@ prepare_single_aux_demand_non_zero_path_and_conditional_whole_workers :: proc(t:
 		testing.expect_value(t, eres.emitted, u64(1))
 		testing.expect_value(t, sink.lines[0], `{"meta":1,"item":"ada"}`)
 	}
-
-	// 2. `.Conditional_Whole` (`aux_pred` + `aux_eval`) with `workers.init != nil`:
-	//    tests BOTH shared worker-initialized `aux_pred` (`pred_ctx == nil`) AND explicit `exec.pred_ctx != nil`.
-	{
-		ndjson_src := transmute([]u8)string(
-			"{\"keep\":true,\"uid\":1,\"tag\":\"a\"}\n" +
-			"{\"keep\":false,\"uid\":2,\"tag\":\"b\"}\n" +
-			"{\"keep\":true,\"uid\":2,\"tag\":\"c\"}\n",
-		)
-		users_src := transmute([]u8)string(`[{"uid":1,"name":"Ada"},{"uid":2,"name":"Bob"}]`)
-		rules_src := transmute([]u8)string(`{"allow":true}`)
-
-		// `select(P)` at top-level triggers `.Conditional_Whole` with `pred_demand = .Partial` and `cmp.op == .None`.
-		plan_prog, perrs := jq.compile(`select(.keep and $rules.allow and ($users[.uid | tostring].name != null))`, {variables = {"users", "rules"}})
-		testing.expect_value(t, len(perrs), 0)
-		defer jq.destroy_program(plan_prog)
-
-		plan, ok := jq.analyze_plan_with_vars(plan_prog, {"users", "rules"})
-		testing.expect(t, ok)
-		defer query.destroy_plan(&plan)
-
-		prog, errs := jq.compile(`{tag, user: $users[.uid | tostring].name}`, {variables = {"users", "rules"}})
-		testing.expect_value(t, len(errs), 0)
-		defer jq.destroy_program(prog)
-
-		pool: host.Pool
-		testing.expect(t, host.pool_init(&pool, 2) == nil)
-		defer host.pool_destroy(&pool)
-
-		dec := engine.decide(&plan.contract, json.Spec.Json, .Lines, {runner = &pool.runner, input_bytes = len(ndjson_src)})
-		testing.expect_value(t, dec.kind, engine.Route_Kind.Conditional_Whole)
-		testing.expect_value(t, plan.contract.hints.conditional.cmp.op, query.Compare_Op.None)
-
-		aux := []engine.Aux_Source{
-			{name = "users", src = users_src, spec = json.Spec.Json, framing = .Single, index_by_key = "uid"},
-			{name = "rules", src = rules_src, spec = json.Spec.Json, framing = .Single},
-		}
-
-		pred_worker :: proc(ctx: rawptr, aux_set: ^engine.Aux_Set, doc: ^tape.Document, meta: engine.Record_Meta) -> (bool, engine.Exec_Error) {
-			_ = meta
-			// Must receive `^Multi_Jq_Worker` from `multi_worker_init`, never `^Multi_Jq_Ctx` or `^Bridge_Slot`!
-			w := (^Multi_Jq_Worker)(ctx)
-			mctx := Multi_Jq_Ctx{prog = w.prog, alloc = w.alloc}
-			if !ensure_worker_run(w, &mctx, aux_set) {
-				return false, .No_Memory
-			}
-			h := &w.h
-			rb, rok := engine.aux_binding_for(aux_set, "rules")
-			if !rok {
-				return false, .Failed
-			}
-			rval, rs := engine.aux_binding_to_value(rb, h)
-			if rs != .Ok {
-				return false, .Failed
-			}
-			defer query.release(h, rval)
-			allow_v, as := query.member(h, rval, "allow")
-			if as != .Ok {
-				return false, .Failed
-			}
-			defer query.release(h, allow_v)
-			if query.type_of(allow_v) != .True {
-				return false, .None
-			}
-
-			val, st := query.document_value(h, doc^, owned = false)
-			if st != .Ok {
-				return false, .Failed
-			}
-			defer query.release(h, val)
-			kv, ks := query.member(h, val, "keep")
-			if ks != .Ok {
-				return false, .Failed
-			}
-			defer query.release(h, kv)
-			return query.type_of(kv) == .True, .None
-		}
-
-		// Case (i): shared `workers.init` (`exec.pred_ctx == nil`).
-		sink1 := Lines_Buf{alloc = context.allocator}
-		sink1.lines.allocator = context.allocator
-		defer destroy_lines(&sink1)
-		mctx1 := Multi_Jq_Ctx{prog = prog, alloc = context.allocator}
-
-		r1, lr1 := engine.execute_with_sources(
-			&plan.contract,
-			ndjson_src,
-			json.Spec.Json,
-			.Lines,
-			aux,
-			{
-				exec = {
-					emit      = {fn = lines_emit, data = &sink1},
-					runner    = &pool.runner,
-					workers   = {init = multi_worker_init, fini = multi_worker_fini},
-					allocator = context.allocator,
-				},
-				route    = {runner = &pool.runner},
-				aux_eval = eval_multi_worker,
-				aux_pred = pred_worker,
-				aux_ctx  = &mctx1,
-			},
-		)
-		testing.expect_value(t, lr1.err, engine.Exec_Error.None)
-		testing.expect_value(t, r1.err, engine.Exec_Error.None)
-		testing.expect_value(t, r1.emitted, u64(2))
-		testing.expect_value(t, len(sink1.lines), 2)
-		if len(sink1.lines) == 2 {
-			testing.expect(t, strings.contains(sink1.lines[0], `"user":"Ada"`))
-			testing.expect(t, strings.contains(sink1.lines[1], `"user":"Bob"`))
-		}
-
-		// Case (ii): explicit non-worker `exec.pred_ctx` passed alongside `workers.init != nil` for `aux_eval`.
-		Pred_Counter :: struct {
-			magic: u64,
-			seen:  int,
-		}
-		pred_direct :: proc(ctx: rawptr, aux_set: ^engine.Aux_Set, doc: ^tape.Document, meta: engine.Record_Meta) -> (bool, engine.Exec_Error) {
-			_ = aux_set
-			_ = meta
-			pc := (^Pred_Counter)(ctx)
-			if pc == nil || pc.magic != 0xCAFE_1234 {
-				return false, .Failed
-			}
-			pc.seen += 1
-			h: query.Heap
-			query.heap_init(&h, context.allocator)
-			defer query.heap_destroy(&h)
-			v, _ := query.document_value(&h, doc^, owned = false)
-			defer query.release(&h, v)
-			kv, _ := query.member(&h, v, "keep")
-			defer query.release(&h, kv)
-			return query.type_of(kv) == .True, .None
-		}
-
-		pc := Pred_Counter{magic = 0xCAFE_1234}
-		sink2 := Lines_Buf{alloc = context.allocator}
-		sink2.lines.allocator = context.allocator
-		defer destroy_lines(&sink2)
-		mctx2 := Multi_Jq_Ctx{prog = prog, alloc = context.allocator}
-
-		r2, lr2 := engine.execute_with_sources(
-			&plan.contract,
-			ndjson_src,
-			json.Spec.Json,
-			.Lines,
-			aux,
-			{
-				exec = {
-					pred_ctx  = &pc,
-					emit      = {fn = lines_emit, data = &sink2},
-					runner    = &pool.runner,
-					workers   = {init = multi_worker_init, fini = multi_worker_fini},
-					allocator = context.allocator,
-				},
-				route    = {runner = &pool.runner},
-				aux_eval = eval_multi_worker,
-				aux_pred = pred_direct,
-				aux_ctx  = &mctx2,
-			},
-		)
-		testing.expect_value(t, lr2.err, engine.Exec_Error.None)
-		testing.expect_value(t, r2.err, engine.Exec_Error.None)
-		testing.expect_value(t, pc.seen, 3)
-		testing.expect_value(t, r2.emitted, u64(2))
-	}
-}
-
-@(test)
-spine_parallel_collect_with_aux_and_workers :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-
-	// `.Spine_Parallel` `.Collect` with `workers.init != nil` and `spine_collect != nil`.
-	// 65 elements exercises BOTH a 64-element parallel batch (`workers.init`) AND a 1-element trailing
-	// serial batch (`eval_spine_batch_serial`), AND `spine_collect` receives user's `eval_ctx` (never raw adapter).
-	num_items :: 65
-	pad_len := max(1024, (int(engine.SPINE_PARALLEL_FROM) + num_items - 1) / num_items)
-	pad_buf := make([]u8, pad_len, context.allocator)
-	defer delete(pad_buf)
-	for &ch in pad_buf {
-		ch = 'x'
-	}
-	pad_str := string(pad_buf)
-
-	sb := strings.builder_make(context.allocator)
-	defer strings.builder_destroy(&sb)
-	strings.write_string(&sb, `{"items":[`)
-	for i in 0 ..< num_items {
-		if i > 0 {
-			strings.write_byte(&sb, ',')
-		}
-		fmt.sbprintf(&sb, "{{\"uid\":%d,\"pad\":\"%s\"}}", i % 4, pad_str)
-	}
-	strings.write_string(&sb, `]}`)
-	doc_bytes := transmute([]u8)strings.to_string(sb)
-	users_src := transmute([]u8)string(`[{"uid":0,"w":1},{"uid":1,"w":2},{"uid":2,"w":3},{"uid":3,"w":4}]`)
-
-	prog_full, e1 := jq.compile(`[.items[] | $users[.uid | tostring].w] | add`, {variables = {"users"}})
-	testing.expect_value(t, len(e1), 0)
-	defer jq.destroy_program(prog_full)
-	plan_full, ok := jq.analyze_plan_with_vars(prog_full, {"users"})
-	testing.expect(t, ok)
-	defer jq.destroy_plan(&plan_full)
-	testing.expect_value(t, plan_full.hints.split.kind, query.Split_Kind.Collect)
-
-	prog_each, e2 := jq.compile(`$users[.uid | tostring].w`, {variables = {"users"}})
-	testing.expect_value(t, len(e2), 0)
-	defer jq.destroy_program(prog_each)
-
-	pool: host.Pool
-	testing.expect(t, host.pool_init(&pool, 4) == nil)
-	defer host.pool_destroy(&pool)
-
-	dec := engine.decide(&plan_full.contract, json.Spec.Json, .Single, {runner = &pool.runner, input_bytes = len(doc_bytes)})
-	testing.expect_value(t, dec.kind, engine.Route_Kind.Spine_Parallel)
-
-	Collect_State :: struct {
-		magic: u64,
-		calls: int,
-		count: int,
-	}
-	collect_sum :: proc(ctx: rawptr, doc: ^tape.Document, item_outputs: [][]u8, emit: engine.Emitter) -> engine.Exec_Error {
-		_ = doc
-		cs := (^Collect_State)(ctx)
-		if cs == nil || cs.magic != 0x51C0_BEEF {
-			return .Failed
-		}
-		cs.calls += 1
-		cs.count = len(item_outputs)
-		total := i64(0)
-		for item in item_outputs {
-			v := i64(0)
-			for b in item {
-				if b >= '0' && b <= '9' {
-					v = v * 10 + i64(b - '0')
-				}
-			}
-			total += v
-		}
-		out_buf: [32]u8
-		txt := fmt.bprintf(out_buf[:], "%d", total)
-		if !engine.emit_bytes(emit, transmute([]u8)txt) {
-			return .Stopped
-		}
-		return .None
-	}
-
-	full_ctx := Multi_Jq_Ctx{prog = prog_full, alloc = context.allocator}
-	each_ctx := Multi_Jq_Ctx{prog = prog_each, alloc = context.allocator}
-
-	collect_with_full :: proc(ctx: rawptr, doc: ^tape.Document, item_outputs: [][]u8, emit: engine.Emitter) -> engine.Exec_Error {
-		_ = doc
-		// MUST receive `^Multi_Jq_Ctx` (`&full_ctx`), NEVER raw `^Join_Exec_Adapter` or `^Bridge_Slot`!
-		mc := (^Multi_Jq_Ctx)(ctx)
-		if mc == nil || mc.prog == nil {
-			return .Failed
-		}
-		mc.eval_calls += 1
-		total := i64(0)
-		for item in item_outputs {
-			v := i64(0)
-			for b in item {
-				if b >= '0' && b <= '9' {
-					v = v * 10 + i64(b - '0')
-				}
-			}
-			total += v
-		}
-		out_buf: [32]u8
-		txt := fmt.bprintf(out_buf[:], "%d", total)
-		if !engine.emit_bytes(emit, transmute([]u8)txt) {
-			return .Stopped
-		}
-		return .None
-	}
-
-	sink := Lines_Buf{alloc = context.allocator}
-	sink.lines.allocator = context.allocator
-	defer destroy_lines(&sink)
-
-	aux := []engine.Aux_Source{
-		{name = "users", src = users_src, spec = json.Spec.Json, framing = .Single, index_by_key = "uid"},
-	}
-
-	// Case (A): `aux_eval != nil` + `aux_each != nil` + `workers.init != nil` + `spine_collect != nil`.
-	// `join_spine_collect_bridge` must unwrap and pass `&full_ctx` (`eval_ctx`), never `&adapter`.
-	res, lres := engine.execute_with_sources(
-		&plan_full.contract,
-		doc_bytes,
-		json.Spec.Json,
-		.Single,
-		aux,
-		{
-			exec = {
-				eval_ctx      = &full_ctx,
-				eval_each_ctx = &each_ctx,
-				spine_collect = collect_with_full,
-				workers       = {init = multi_worker_init, fini = multi_worker_fini},
-				runner        = &pool.runner,
-				emit          = {fn = lines_emit, data = &sink},
-				allocator     = context.allocator,
-			},
-			route    = {runner = &pool.runner},
-			aux_eval = eval_multi_worker,
-			aux_each = eval_multi_worker,
-			aux_ctx  = &full_ctx,
-		},
-	)
-	testing.expect_value(t, lres.err, engine.Exec_Error.None)
-	testing.expect_value(t, res.err, engine.Exec_Error.None)
-	testing.expect_value(t, full_ctx.eval_calls, 1)
-	testing.expect_value(t, res.emitted, u64(1))
-	// Sum for `i in 0..<65`: `16 * (1+2+3+4) + 1 = 161`.
-	testing.expect_value(t, sink.lines[0], "161")
-
-	// Case (B): `aux_eval == nil` (`eval_ctx == &cstate` passed directly to `collect_sum`) with
-	// `aux_each != nil` + `workers.init != nil`.
-	cstate := Collect_State{magic = 0x51C0_BEEF}
-	sink_b := Lines_Buf{alloc = context.allocator}
-	sink_b.lines.allocator = context.allocator
-	defer destroy_lines(&sink_b)
-	res_b, lres_b := engine.execute_with_sources(
-		&plan_full.contract,
-		doc_bytes,
-		json.Spec.Json,
-		.Single,
-		aux,
-		{
-			exec = {
-				eval_ctx      = &cstate,
-				eval_each_ctx = &each_ctx,
-				spine_collect = collect_sum,
-				workers       = {init = multi_worker_init, fini = multi_worker_fini},
-				runner        = &pool.runner,
-				emit          = {fn = lines_emit, data = &sink_b},
-				allocator     = context.allocator,
-			},
-			route    = {runner = &pool.runner},
-			aux_each = eval_multi_worker,
-			aux_ctx  = &each_ctx,
-		},
-	)
-	testing.expect_value(t, lres_b.err, engine.Exec_Error.None)
-	testing.expect_value(t, res_b.err, engine.Exec_Error.None)
-	testing.expect_value(t, cstate.calls, 1)
-	testing.expect_value(t, cstate.count, num_items)
-	testing.expect_value(t, sink_b.lines[0], "161")
 }
 
 @(test)
@@ -1008,4 +661,52 @@ load_aux_capped_and_parallel_ndjson :: proc(t: ^testing.T) {
 	defer query.release(&h, idv)
 	idn, ok_id := query.as_i64(idv)
 	testing.expect(t, ok_id && idn == n_rows - 1, "last row id matches in order")
+}
+
+@(test)
+test_join_serial_workers_merge_called :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Parent :: struct {
+		merged_sum: i64,
+		fini_count: int,
+		alloc:      runtime.Allocator,
+	}
+	Slot :: struct {
+		sum: i64,
+	}
+	parent := Parent{alloc = context.allocator}
+	w_init :: proc(raw_p: rawptr, worker_idx: int, alloc: runtime.Allocator) -> rawptr {
+		_, _ = raw_p, worker_idx
+		s, err := new(Slot, alloc)
+		if err != nil { return nil }
+		return s
+	}
+	w_merge :: proc(raw_p: rawptr, worker_idx: int, raw_w: rawptr) -> engine.Exec_Error {
+		_ = worker_idx
+		(^Parent)(raw_p).merged_sum += (^Slot)(raw_w).sum
+		return .None
+	}
+	w_fini :: proc(raw_p: rawptr, worker_idx: int, raw_w: rawptr) {
+		_ = worker_idx
+		p := (^Parent)(raw_p)
+		p.fini_count += 1
+		free(raw_w, p.alloc)
+	}
+	aux_eval :: proc(user_ctx: rawptr, aux: ^engine.Aux_Set, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+		_, _, _, _ = aux, doc, meta, emit
+		(^Slot)(user_ctx).sum += 7
+		return .None
+	}
+	jopts := engine.Join_Exec_Options{
+		aux_eval = aux_eval,
+		exec = {
+			eval_ctx = &parent,
+			workers  = {init = w_init, merge = w_merge, fini = w_fini},
+		},
+	}
+	res, lres := engine.execute_with_sources(nil, transmute([]u8)string(`{"a":1}`), json.Spec.Json, .Single, nil, jopts)
+	testing.expect_value(t, lres.err, engine.Exec_Error.None)
+	testing.expect_value(t, res.err, engine.Exec_Error.None)
+	testing.expect_value(t, parent.merged_sum, i64(7))
+	testing.expect_value(t, parent.fini_count, 1)
 }

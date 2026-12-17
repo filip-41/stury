@@ -108,13 +108,11 @@ token :: proc(w: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
 		if !ok {
 			return write.Refused{index, .No_Spelling}
 		}
-		if number.kind == .Wide || (number.kind == .Float && number.bits != 0x8000_0000_0000_0000 && is_integer_text(text)) {
-			digits := text[1:] if len(text) > 0 && text[0] == '-' else text
-			if !is_integer_text(text) || len(digits) > 4096 {
-				return write.Refused{index, .No_Spelling}
-			}
-			is_bignum = true
+		big, big_ok := classify_bignum(number, text)
+		if !big_ok {
+			return write.Refused{index, .No_Spelling}
 		}
+		is_bignum = big
 	case .Object, .Array, .True, .False, .Null, .Close:
 	}
 	if _, err := write.sequence_take(&w.seq, kind); err != nil {

@@ -1,5 +1,6 @@
 package engine_tests
 
+import "core:strings"
 import "core:testing"
 import "stury:formats/dsv"
 import "stury:engine"
@@ -25,6 +26,36 @@ doc_to_json :: proc(t: ^testing.T, doc: ^tape.Document, loc := #caller_location)
 	txt, _, err := json.write(doc, .Json)
 	testing.expectf(t, err == nil, "json.write failed: %v", err, loc = loc)
 	return string(txt)
+}
+
+@(private = "file")
+path_wraps_array :: proc(t: ^testing.T, d: ^rules.Description, path: []string, loc := #caller_location) -> bool {
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	for seg in path {
+		strings.write_byte(&sb, '<')
+		strings.write_string(&sb, seg)
+		strings.write_byte(&sb, '>')
+	}
+	strings.write_string(&sb, "v")
+	for i := len(path) - 1; i >= 0; i -= 1 {
+		strings.write_string(&sb, "</")
+		strings.write_string(&sb, path[i])
+		strings.write_byte(&sb, '>')
+	}
+	doc, berr := xml.build(transmute([]u8)strings.to_string(sb), .Xml)
+	testing.expectf(t, berr == nil, "xml.build failed: %v", berr, loc = loc)
+	defer tape.destroy(&doc)
+	aerr := engine.apply_xml_arrays(&doc, .Schema, d)
+	testing.expectf(t, aerr == nil, "apply_xml_arrays failed: %v", aerr, loc = loc)
+	cur := tape.ROOT
+	for seg in path {
+		if doc.nodes[cur].kind == .Array { cur += 1 }
+		next, p := tape.member({doc = &doc}, cur, seg)
+		if p != .Found { return false }
+		cur = next
+	}
+	return doc.nodes[cur].kind == .Array
 }
 
 @(test)
@@ -56,20 +87,20 @@ schema_expects_array_core_types_and_keywords :: proc(t: ^testing.T) {
 	defer schema.destroy(sc)
 	d := sc.description
 
-	testing.expect(t, !engine.schema_expects_array(d, {"root"}))
-	testing.expect(t, engine.schema_expects_array(d, {"root", "arr"}))
-	testing.expect(t, engine.schema_expects_array(d, {"root", "nullable_arr"}))
-	testing.expect(t, engine.schema_expects_array(d, {"root", "items_only"}))
-	testing.expect(t, engine.schema_expects_array(d, {"root", "prefix_only"}))
-	testing.expect(t, engine.schema_expects_array(d, {"root", "min_items"}))
-	testing.expect(t, engine.schema_expects_array(d, {"root", "max_items"}))
-	testing.expect(t, engine.schema_expects_array(d, {"root", "unique_items"}))
-	testing.expect(t, engine.schema_expects_array(d, {"root", "contains_only"}))
-	testing.expect(t, !engine.schema_expects_array(d, {"root", "scalar"}))
-	testing.expect(t, !engine.schema_expects_array(d, {"root", "obj"}))
-	testing.expect(t, !engine.schema_expects_array(d, {"root", "any_schema"}))
-	testing.expect(t, !engine.schema_expects_array(d, {"root", "false_schema"}))
-	testing.expect(t, !engine.schema_expects_array(d, {"root", "unknown"}))
+	testing.expect(t, !path_wraps_array(t, d, {"root"}))
+	testing.expect(t, path_wraps_array(t, d, {"root", "arr"}))
+	testing.expect(t, path_wraps_array(t, d, {"root", "nullable_arr"}))
+	testing.expect(t, path_wraps_array(t, d, {"root", "items_only"}))
+	testing.expect(t, path_wraps_array(t, d, {"root", "prefix_only"}))
+	testing.expect(t, path_wraps_array(t, d, {"root", "min_items"}))
+	testing.expect(t, path_wraps_array(t, d, {"root", "max_items"}))
+	testing.expect(t, path_wraps_array(t, d, {"root", "unique_items"}))
+	testing.expect(t, path_wraps_array(t, d, {"root", "contains_only"}))
+	testing.expect(t, !path_wraps_array(t, d, {"root", "scalar"}))
+	testing.expect(t, !path_wraps_array(t, d, {"root", "obj"}))
+	testing.expect(t, !path_wraps_array(t, d, {"root", "any_schema"}))
+	testing.expect(t, !path_wraps_array(t, d, {"root", "false_schema"}))
+	testing.expect(t, !path_wraps_array(t, d, {"root", "unknown"}))
 }
 
 @(test)
@@ -123,24 +154,23 @@ schema_expects_array_nested_arrays_refs_combinators_and_patterns :: proc(t: ^tes
 		defer schema.destroy(sc)
 		d := sc.description
 
-		testing.expect(t, engine.schema_expects_array(d, {"root", "orders"}))
-		testing.expect(t, engine.schema_expects_array(d, {"root", "orders", "order"}))
-		testing.expect(t, !engine.schema_expects_array(d, {"root", "orders", "order", "id"}))
-		testing.expect(t, engine.schema_expects_array(d, {"root", "orders", "order", "line"}))
+		testing.expect(t, path_wraps_array(t, d, {"root", "orders"}))
+		testing.expect(t, path_wraps_array(t, d, {"root", "orders", "order"}))
+		testing.expect(t, !path_wraps_array(t, d, {"root", "orders", "order", "id"}))
+		testing.expect(t, path_wraps_array(t, d, {"root", "orders", "order", "line"}))
 
 		// Recursive `$ref`: arbitrarily deep `child` expects array, `name` stays scalar.
-		testing.expect(t, !engine.schema_expects_array(d, {"root", "tree"}))
-		testing.expect(t, engine.schema_expects_array(d, {"root", "tree", "child"}))
-		testing.expect(t, !engine.schema_expects_array(d, {"root", "tree", "child", "name"}))
-		testing.expect(t, engine.schema_expects_array(d, {"root", "tree", "child", "child"}))
-		testing.expect(t, !engine.schema_expects_array(d, {"root", "tree", "child", "child", "name"}))
+		testing.expect(t, !path_wraps_array(t, d, {"root", "tree"}))
+		testing.expect(t, path_wraps_array(t, d, {"root", "tree", "child"}))
+		testing.expect(t, !path_wraps_array(t, d, {"root", "tree", "child", "name"}))
+		testing.expect(t, path_wraps_array(t, d, {"root", "tree", "child", "child"}))
+		testing.expect(t, !path_wraps_array(t, d, {"root", "tree", "child", "child", "name"}))
 
 		// Direct synthetic `$ref` cycle terminates cleanly and returns `false`.
 		cyc := rules.Description{root = 0, allocator = context.allocator}
 		defer rules.description_destroy(&cyc)
 		append(&cyc.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, ref = rules.Node_Index(0)})
-		testing.expect(t, !engine.schema_expects_array(&cyc, {}))
-		testing.expect(t, !engine.schema_expects_array(&cyc, {"root"}))
+		testing.expect(t, !path_wraps_array(t, &cyc, {"root"}))
 	}
 
 	// 2. `allOf`, `anyOf`, `oneOf`, `additionalProperties`, `patternProperties`.
@@ -178,13 +208,13 @@ schema_expects_array_nested_arrays_refs_combinators_and_patterns :: proc(t: ^tes
 		defer schema.destroy(sc)
 		d := sc.description
 
-		testing.expect(t, engine.schema_expects_array(d, {"root", "via_allof"}))
-		testing.expect(t, !engine.schema_expects_array(d, {"root", "conflict"}))
-		testing.expect(t, engine.schema_expects_array(d, {"root", "via_anyof"}))
-		testing.expect(t, engine.schema_expects_array(d, {"root", "via_oneof"}))
-		testing.expect(t, !engine.schema_expects_array(d, {"root", "plain"}))
-		testing.expect(t, engine.schema_expects_array(d, {"root", "list_items"}))
-		testing.expect(t, engine.schema_expects_array(d, {"root", "extra_field"}))
+		testing.expect(t, path_wraps_array(t, d, {"root", "via_allof"}))
+		testing.expect(t, !path_wraps_array(t, d, {"root", "conflict"}))
+		testing.expect(t, path_wraps_array(t, d, {"root", "via_anyof"}))
+		testing.expect(t, path_wraps_array(t, d, {"root", "via_oneof"}))
+		testing.expect(t, !path_wraps_array(t, d, {"root", "plain"}))
+		testing.expect(t, path_wraps_array(t, d, {"root", "list_items"}))
+		testing.expect(t, path_wraps_array(t, d, {"root", "extra_field"}))
 	}
 }
 
@@ -320,9 +350,9 @@ schema_expects_array_disjunctions_and_unevaluated_properties :: proc(t: ^testing
 		defer schema.destroy(sc)
 		d := sc.description
 
-		testing.expect(t, engine.schema_expects_array(d, {"root", "item"}))
-		testing.expect(t, !engine.schema_expects_array(d, {"root", "other"}))
-		testing.expect(t, !engine.schema_expects_array(d, {"root", "unknown"}))
+		testing.expect(t, path_wraps_array(t, d, {"root", "item"}))
+		testing.expect(t, !path_wraps_array(t, d, {"root", "other"}))
+		testing.expect(t, !path_wraps_array(t, d, {"root", "unknown"}))
 	}
 
 	// Repro 2: root has `n.object == -1`, `allOf` defines `id`, and `unevaluatedProperties` expects array.
@@ -336,8 +366,8 @@ schema_expects_array_disjunctions_and_unevaluated_properties :: proc(t: ^testing
 		defer schema.destroy(sc)
 		d := sc.description
 
-		testing.expect(t, engine.schema_expects_array(d, {"anything"}))
-		testing.expect(t, !engine.schema_expects_array(d, {"id"}))
+		testing.expect(t, path_wraps_array(t, d, {"anything"}))
+		testing.expect(t, !path_wraps_array(t, d, {"id"}))
 	}
 
 	// Repro 3: `properties` + `allOf` (`item: {type: "array"}`) + `unevaluatedProperties: false`.
@@ -354,8 +384,8 @@ schema_expects_array_disjunctions_and_unevaluated_properties :: proc(t: ^testing
 		defer schema.destroy(sc)
 		d := sc.description
 
-		testing.expect(t, engine.schema_expects_array(d, {"item"}))
-		testing.expect(t, !engine.schema_expects_array(d, {"id"}))
-		testing.expect(t, !engine.schema_expects_array(d, {"unknown"}))
+		testing.expect(t, path_wraps_array(t, d, {"item"}))
+		testing.expect(t, !path_wraps_array(t, d, {"id"}))
+		testing.expect(t, !path_wraps_array(t, d, {"unknown"}))
 	}
 }

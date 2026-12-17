@@ -47,11 +47,11 @@ SOURCE_NAMES := [Source_Kind]string {
 
 @(private, rodata)
 SERIAL_NAMES := [Serial]string {
-	.Inputs   = "inputs",
-	.Position = "position",
-	.Messages = "messages",
-	.Halts    = "halts",
-	.Recurses = "recurses",
+	.Inputs   = query.SERIAL_WHY_INPUTS,
+	.Position = query.SERIAL_WHY_POSITION,
+	.Messages = query.SERIAL_WHY_MESSAGES,
+	.Halts    = query.SERIAL_WHY_HALTS,
+	.Recurses = query.SERIAL_WHY_RECURSES,
 }
 
 // The query contract plus what only jq programs have: the sources of `-n`, `-s` and `-R`, and the typed serial flags.

@@ -12,10 +12,8 @@ import "stury:lib/ops/typed"
 
 @(private)
 validate_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> tape.Error {
-	if opts.budget.memory == 0 && caller.procedure != nil {
-		if validate_single_pass(src, S, opts, caller) {
-			return nil
-		}
+	if validate_single_pass(src, S, opts, caller) {
+		return nil
 	}
 	walk_fn :: proc "contextless" (src: []u8, from, to: int, opts: Options, plan: ^Part_Plan, k: int, h: ^hook.No_Hooks, regs: ^hook.Regs) -> (hook.Walk_Result, bool) {
 		return walk_part(src, from, to, S, opts, plan, k, h, regs, hook.no_hook)

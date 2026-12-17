@@ -6,10 +6,9 @@ import "stury:lib/base/encoding"
 
 // Input character encoding detection and UTF-8 transcoding wired into the engine pipeline.
 
-Encoding             :: encoding.Encoding
-Transcode_Error_Kind :: encoding.Error_Kind
-Transcode_Error      :: encoding.Error
-Transcode_Options    :: encoding.Options
+Encoding          :: encoding.Encoding
+Transcode_Error   :: encoding.Error
+Transcode_Options :: encoding.Options
 
 parse_encoding      :: encoding.parse_encoding
 encoding_name       :: encoding.encoding_name
@@ -38,8 +37,8 @@ detect_declared_encoding :: proc "contextless" (src: []u8, spec: Spec = nil) -> 
 		}
 		return .Auto, false
 	}
-	if len(src) >= 6 && string(src[:5]) == "<?xml" {
-		return xml.declared_encoding(src)
+	if xenc, xok := xml.declared_encoding(src); xok {
+		return xenc, true
 	}
 	i := 0
 	for i < len(src) && is_ascii_ws(src[i]) {
@@ -93,13 +92,9 @@ maybe_transcode_to_utf8 :: proc(
 			}
 		} else if bom_enc == .Utf_8 && !opts.replace_invalid {
 			// Preserve a UTF-8 BOM on XML declaring a non-UTF-8 encoding so XML rejects the BOM conflict.
-			is_xml := false
-			if spec != nil {
-				if e, ok := entry_of_spec(spec); ok && e.family == .Xml {
-					is_xml = true
-				}
-			} else if len(src) >= bom_len + 6 && string(src[bom_len:bom_len + 5]) == "<?xml" {
-				is_xml = true
+			is_xml := spec == nil
+			if !is_xml {
+				if e, ok := entry_of_spec(spec); ok && e.family == .Xml { is_xml = true }
 			}
 			if is_xml {
 				if _, dok := xml.declared_encoding(src[bom_len:]); dok {

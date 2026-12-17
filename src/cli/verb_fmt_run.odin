@@ -32,9 +32,12 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		return EXIT_USAGE
 	}
 
+	to_e: engine.Format_Entry
+	has_to_e := false
 	to_one_doc := false
 	if o.has_to && !o.in_place && !o.check && !o.diff_preview && o.to_render == .None {
-		if te, ok := engine.entry_of_spec(o.to_spec); ok && (o.to_jcs || .Single_Doc_Write in te.caps || .Columnar_Buffered_Write in te.caps) {
+		to_e, has_to_e = engine.entry_of_spec(o.to_spec)
+		if has_to_e && (o.to_jcs || .Single_Doc_Write in to_e.caps || .Columnar_Buffered_Write in to_e.caps) {
 			to_one_doc = true
 		}
 	}
@@ -53,6 +56,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	one_doc_buf: bytes.Buffer
 	one_doc_osink: Out_Stream
 	target_osink := &osink
+	has_rules := has_project_rules(o)
 	// Streaming columnar output (Parquet/Arrow) to a regular file bypasses
 	// the one-doc buffer; fmt_file re-checks eligibility against the real
 	// sink.
@@ -60,12 +64,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	// Single-input runs may bypass the one-doc buffer for streaming; with
 	// several inputs the buffer preserves all-or-nothing output and the
 	// second-text error ordering.
-	stream_to_file := false
-	if to_one_doc && len(paths) == 1 && o.compress == .None {
-		if te, ok := engine.entry_of_spec(o.to_spec); ok && (te.family == .Parquet || te.family == .Arrow) && out_stream_is_regular_file(&osink, alloc) {
-			stream_to_file = true
-		}
-	}
+	stream_to_file := to_one_doc && len(paths) == 1 && has_to_e && fmt_can_stream_columnar_opts(o, to_e, has_rules) && out_stream_is_regular_file(&osink, alloc)
 	if to_one_doc && !stream_to_file {
 		init_cap := int(min(u64(256), o.budget.memory)) if o.budget.memory > 0 else 256
 		bytes.buffer_init_allocator(&one_doc_buf, 0, init_cap, vci.budget.alloc)
@@ -78,10 +77,9 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	docs_written, changed_count, total_bad := 0, 0, 0
 	qw: Quarantine_Writer
 	if o.quarantine != "" {
-		if !quarantine_open(&qw, o.quarantine, stderr_w, alloc, redact = len(o.redact_paths) > 0) { return EXIT_USAGE }
+		if !quarantine_open(&qw, o.quarantine, stderr_w, redact = len(o.redact_paths) > 0) { return EXIT_USAGE }
 	}
 	defer if qw.active { quarantine_close(&qw, stderr_w) }
-	has_rules := has_project_rules(o)
 
 	can_par_files := runner != nil && runner.threads > 0 && len(paths) >= 2 &&
 		!to_one_doc && !o.unbuffered && !o.explain_config && !o.skip_bad && o.quarantine == "" &&
@@ -145,7 +143,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		}
 	}
 	if vci.use_ci && !has_open_err {
-		if ecode, eok := ci_report_finish_emit(&vci.ci, o.report, &osink, stderr_w, alloc); !eok { return ecode }
+		if ecode := ci_report_finish_emit(&vci.ci, o.report, &osink, stderr_w, alloc); ecode != EXIT_OK { return ecode }
 	}
 	if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
 	if !vci.use_ci && (o.check || o.in_place) && len(paths) > 1 && stderr_w.procedure != nil {
@@ -228,7 +226,6 @@ Fmt_Wave_Ctx :: struct {
 	sc_cache:         ^Schema_Cache,
 	stdin_override:   Maybe([]u8),
 	base_sc:          ^schema.Compiled,
-	has_rules:        bool,
 	cli_schema:       bool,
 	shared_stdout:    bool,
 	par_docs_written: int,
@@ -252,16 +249,9 @@ fmt_files_parallel :: proc(
 	fast_exit: bool,
 	ip_batch: ^In_Place_Batch,
 ) -> (fatal_code: int, has_open_err: bool, worst, changed_count: int, handled, fatal_ret: bool) {
-	if par_file_wave_cap(len(paths), runner) < 2 { return EXIT_OK, false, EXIT_OK, 0, false, false }
-
 	cli_schema := .Schema in o.cli_set
-	schema_shape_dep := !has_rules && cli_schema && o.schema_file != "" && (is_ddl_schema_path(o.schema_file) || o.schema_file == "-" || o.schema_table != "")
-	base_sc: ^schema.Compiled
-	if !has_rules && o.schema_file != "" && cli_schema && !schema_shape_dep {
-		sc_ok: bool
-		base_sc, sc_ok = schema_cache_get(sc_cache, o, o.schema_file, stderr_w, stdin_override)
-		if !sc_ok { return EXIT_USAGE, false, EXIT_OK, 0, true, true }
-	}
+	base_sc, sc_ok := par_prepare_base_schema(o, sc_cache, has_rules, cli_schema, stdin_override, stderr_w)
+	if !sc_ok { return EXIT_USAGE, false, EXIT_OK, 0, true, true }
 
 	w := Par_Wave_State{
 		osink = osink, stderr_w = stderr_w, alloc = alloc, lalloc = lalloc,
@@ -270,7 +260,7 @@ fmt_files_parallel :: proc(
 	}
 	wctx := Fmt_Wave_Ctx{
 		o = o, sc_cache = sc_cache, stdin_override = stdin_override, base_sc = base_sc,
-		has_rules = has_rules, cli_schema = cli_schema, shared_stdout = !o.check && !o.in_place && !o.diff_preview,
+		cli_schema = cli_schema, shared_stdout = !o.check && !o.in_place && !o.diff_preview,
 		ip_batch = ip_batch,
 	}
 	ops := Par_File_Wave_Ops(Fmt_File_Slot, Fmt_Wave_Ctx){
@@ -280,9 +270,9 @@ fmt_files_parallel :: proc(
 		prepare_slot = proc(w: ^Par_Wave_State, c: ^Fmt_Wave_Ctx, s: ^Fmt_File_Slot, raw_path: string, _: int, usage_w: io.Writer) -> bool {
 			s.io_fatal, s.io_err, s.changed, s.stage = false, .None, false, {}
 			s.path, s.fpc = file_policy_ctx_resolve(c.o, raw_path, w.alloc)
-			if c.has_rules && schema_table_without_schema(&s.fpc.opts, s.path, usage_w) { return false }
+			if file_spec_is_explicit(&s.fpc.opts, s.path, w.alloc) && schema_table_without_schema(&s.fpc.opts, s.path, usage_w) { return false }
 			sc_ok: bool
-			s.sc, sc_ok = fmt_resolve_file_schema(&s.fpc.opts, c.sc_cache, s.path, c.cli_schema, nil if c.has_rules else c.base_sc, c.stdin_override, usage_w, w.alloc)
+			s.sc, sc_ok = fmt_resolve_file_schema(&s.fpc.opts, c.sc_cache, s.path, c.cli_schema, c.base_sc, c.stdin_override, usage_w, w.alloc)
 			if !sc_ok { return false }
 			s.fpc.opts.threads = 1
 			return true
@@ -317,6 +307,7 @@ fmt_files_parallel :: proc(
 			c.par_docs_written += s.local_docs
 			if c.ip_batch != nil {
 				if !in_place_batch_adopt(c.ip_batch, &s.stage) {
+					if w.stderr_w.procedure != nil { fmt.wprintln(w.stderr_w, "stury: error: out of memory") }
 					w.fatal_code = EXIT_RUNTIME
 					return false
 				}

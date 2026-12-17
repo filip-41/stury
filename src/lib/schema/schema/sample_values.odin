@@ -203,7 +203,7 @@ draw_string :: proc(g: ^Gen, list: []^rules.Rules) -> (v: rules.Value, ok: bool)
 			if rerr.kind != .None { return }
 			s = sampled
 			if re != nil {
-				hit, serr := regex.search(re, s, 0, nil, &g.re_scratch, 10_000)
+				hit, serr := regex.search(re, s, 0, nil, &g.re_scratch, rules.REGEX_STEP_LIMIT)
 				if serr.kind != .None || !hit { continue }
 			}
 		} else {

@@ -192,7 +192,8 @@ jq_embeds_sql_jsonpath_css_and_demand_pushdown :: proc(t: ^testing.T) {
 		testing.expect(t, !has_path(&plan.main, {tape.Name("users"), tape.All{}, tape.Name("secret")}))
 
 		// `--explain` includes `embed [transform _] ~sql(...)`!
-		exp := engine.explain_plan(&plan.contract)
+		dec := engine.decide(&plan.contract, json.Spec.Json, .Single)
+		exp := engine.explain(&plan.contract, &dec)
 		defer delete(exp)
 		testing.expect(t, strings.contains(exp, "embed [transform _] ~sql("), exp)
 	}
@@ -293,7 +294,8 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 		testing.expect_value(t, prog.doc_plan.hints.split.kind, query.Split_Kind.Stream)
 		testing.expect(t, tape.steps_equal(prog.doc_plan.hints.split.prefix, {tape.Name("orders")}))
 
-		exp := engine.explain_plan(&prog.doc_plan)
+		dec := engine.decide(&prog.doc_plan, json.Spec.Json, .Single)
+		exp := engine.explain(&prog.doc_plan, &dec)
 		defer delete(exp)
 		testing.expect(t, strings.contains(exp, "embed [table main] ~jq("), exp)
 

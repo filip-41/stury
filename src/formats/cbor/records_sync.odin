@@ -22,7 +22,7 @@ CONCAT_SKIP_DEPTH :: 256
 
 @(private = "file")
 is_cbor_container :: #force_inline proc "contextless" (b: u8, $S: Spec) -> bool {
-	return (b >> 5 | 1) == 5 && (b & 31 <= 27 || (S == .Cbor && b & 31 == 31))
+	return is_container_head(b) && (b & 31 <= 27 || (S == .Cbor && b & 31 == 31))
 }
 
 // Header-only single-item skipper for `.Concatenated` boundary synchronization and record counting, bounded by `lim`.
@@ -116,26 +116,11 @@ skip_one_item :: proc "contextless" (src: []u8, pos, lim: u64, $S: Spec) -> (u64
 			if STRICT {
 				return 0, false
 			}
-			major := b >> 5
-			i += 1
-			for {
-				if i >= lim {
-					return 0, false
-				}
-				if src[i] == 0xff {
-					i += 1
-					break
-				}
-				cai := src[i] & 31
-				if src[i] >> 5 != major || cai > 27 {
-					return 0, false
-				}
-				arg, hl, ok := read_head(src[:lim], i, cai)
-				if !ok || arg > lim - i - hl {
-					return 0, false
-				}
-				i += hl + arg
+			end, ok := skip_indef_string(src, i, lim, b >> 5)
+			if !ok {
+				return 0, false
 			}
+			i = end
 		case .Break:
 			if break_refused(top) {
 				return 0, false

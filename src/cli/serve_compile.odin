@@ -298,20 +298,23 @@ serve_compile_or_get_schema :: proc(
 	case .Json, .Yaml:
 		fmt_id := engine.Format_Id.Yaml if sfmt == .Yaml else .Json
 		deny_ctx := Serve_Ref_Deny_Ctx{}
-		rc := Ref_Ctx{
-			dir        = srv.root_dir,
-			index      = &srv.ref_index if srv.allow_files else nil,
-			index_lock = &srv.ref_index_lock if srv.allow_files else nil,
-			default_id = fmt_id,
-			dups       = dups,
-			budget     = budget,
-			alloc      = ca,
-		}
+		rc: Ref_Ctx
 		loader: schema.Ref_Loader
 		if srv.allow_files {
-			loader = {data = &rc, load_doc = schema_vfs_load_doc, load_bytes = schema_vfs_load_bytes}
+			rc = {
+				dir          = srv.root_dir,
+				mounts       = srv.o.schema_ref_maps[:],
+				index        = &srv.ref_index,
+				index_lock   = &srv.ref_index_lock,
+				index_budget = srv.budget,
+				default_id   = fmt_id,
+				dups         = dups,
+				budget       = budget,
+				alloc        = ca,
+			}
+			loader = {data = &rc, load_doc = schema_vfs_load_doc}
 		} else {
-			loader = {data = &deny_ctx, load_doc = serve_ref_deny_doc, load_bytes = serve_ref_deny_bytes}
+			loader = {data = &deny_ctx, load_doc = serve_ref_deny_doc}
 		}
 		sopts := schema.Options{
 			format_assert = format_assert,

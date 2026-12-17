@@ -231,7 +231,6 @@ Repl_Emit_Collector :: struct {
 	output_from_mem: bool,
 	output_exceeded: bool,
 	bguard:          ^Locked_Allocator,
-	balloc:          runtime.Allocator,
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -561,7 +560,7 @@ repl_load_inputs :: proc(
 	// If `--slurp` (without `-R`), collect all records across inputs into one cached JSON array once.
 	if o.slurp && !o.raw_input {
 		bguard_ptr := load_guard if o.budget.memory > 0 else nil
-		col := Repl_Emit_Collector{bguard = bguard_ptr, balloc = load_alloc}
+		col := Repl_Emit_Collector{bguard = bguard_ptr}
 		col.items_buf.allocator = load_alloc
 		defer delete(col.items_buf)
 
@@ -574,7 +573,7 @@ repl_load_inputs :: proc(
 		for &inp in inputs {
 			inp_o := o^
 			if inp.has_sheet_in { inp_o.sheet_in = inp.sheet_in }
-			ro := read_opts_of(&inp_o, inp.sp, nil)
+			ro := read_opts_of(&inp_o, inp.sp, nil, xml_transcoded = inp.transcoded)
 			if o.budget.memory > 0 {
 				ro.scratch = load_alloc
 			}
@@ -986,7 +985,6 @@ repl_run_filter :: proc(
 		output_limit    = out_limit,
 		output_from_mem = out_from_mem,
 		bguard          = eval_guard_ptr,
-		balloc          = eval_alloc,
 	}
 	col.items_buf.allocator = eval_alloc
 	defer delete(col.items_buf)

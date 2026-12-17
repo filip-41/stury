@@ -5,7 +5,7 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
-// Format specification union, lookup, detection, route planning/explain, and cross-format conversion over the engine registry.
+// Format specification union, lookup, detection, and cross-format conversion over the engine registry.
 
 Spec :: engine.Spec
 Format_Error :: engine.Format_Error

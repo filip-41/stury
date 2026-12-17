@@ -31,6 +31,7 @@ Spec :: enum u8 {
 // a runner counts the blocks of its parts.
 Options :: tape.Options
 
+@(private = "file")
 CAPS :: tape.Caps{.Rewalk, .Walks_Alone, .Binary}
 
 @(private, rodata)
@@ -88,8 +89,8 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Cbor, opts := Options{}, 
 // a map that repeat a key as `opts.dups` says. Its nodes point into `src`. An integer key reads as its decimal digits
 // and a byte string key as the base64 of its payload, and a key keeps its kind, so `1` and `"1"` are two keys. A number
 // node reads as a `spell.Number` and its text is its value in decimal, a bignum with every digit and a decimal
-// fraction or bigfloat as `<digits>e<exponent>`, and none past `BIGNUM_BYTES_MAX` payload bytes or an exponent past
-// `EXPONENT_MAX`. With `opts.runner` a long text is built on its threads, and `allocator` is called on the calling
+// fraction or bigfloat as `<digits>e<exponent>`, and none past 8192 payload bytes or an exponent past
+// 5000. With `opts.runner` a long text is built on its threads, and `allocator` is called on the calling
 // thread only. The document and the error are those of a build on one thread. Under `Budget.memory` a build on a runner
 // counts its parts' blocks, so it may build a text a build on one thread is refused, and a block it is refused has the
 // text built on one thread. Needs `READ_STACK` bytes of stack and faults on a thread with less.
@@ -215,19 +216,31 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 }
 
 @(private)
+scanner_rewalk :: proc "contextless" ($S: Spec, $LAX: bool) -> proc "contextless" (h: ^ops_build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
+	return proc "contextless" (h: ^ops_build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
+		return walk_again((^Walk(S, ops_build.Scanner, LAX, ops_build.SCANNER_CAPS))(h.walk), lo, regs, ops_build.scanner_hook)
+	}
+}
+
+@(private)
+finder_rewalk :: proc "contextless" ($S: Spec, $LAX: bool) -> proc "contextless" (h: ^ops_build.Finder, lo: u64) -> hook.Walk_Result {
+	return proc "contextless" (h: ^ops_build.Finder, lo: u64) -> hook.Walk_Result {
+		regs: hook.Regs
+		return walk_again((^Walk(S, ops_build.Finder, LAX, ops_build.FINDER_CAPS))(h.walk), lo, &regs, ops_build.finder_hook)
+	}
+}
+
+@(private)
 scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX: bool, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	when LAX {
 		if opts.pieces != nil && tape.path_dups(&FORMATS[S], opts) {
 			return scan_pieces(src, demand, S, read, opts, caller)
 		}
 	}
-	rewalk :: proc "contextless" (h: ^ops_build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
-		return walk_again((^Walk(S, ops_build.Scanner, LAX, ops_build.SCANNER_CAPS))(h.walk), h.b.doc.src, lo, regs, ops_build.scanner_hook)
-	}
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.scanner_hook)
 	}
-	return ops_build.read_scan(src, demand, &FORMATS[S], read, opts, caller, rewalk, node_bound, walk)
+	return ops_build.read_scan(src, demand, &FORMATS[S], read, opts, caller, scanner_rewalk(S, LAX), node_bound, walk)
 }
 
 @(private)
@@ -237,14 +250,10 @@ find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: b
 			return find_pieces(src, path, S, read, opts, caller)
 		}
 	}
-	rewalk :: proc "contextless" (h: ^ops_build.Finder, lo: u64) -> hook.Walk_Result {
-		regs: hook.Regs
-		return walk_again((^Walk(S, ops_build.Finder, LAX, ops_build.FINDER_CAPS))(h.walk), h.src, lo, &regs, ops_build.finder_hook)
-	}
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.finder_hook)
 	}
-	return ops_build.read_find(src, path, &FORMATS[S], read, opts, caller, respell, rewalk, walk)
+	return ops_build.read_find(src, path, &FORMATS[S], read, opts, caller, nil, finder_rewalk(S, LAX), walk)
 }
 
 // Validates `src`, a CBOR item of `spec`, against compiled schema `plan` by streaming tokens

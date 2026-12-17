@@ -52,18 +52,14 @@ win_find_pattern :: proc(path: string, alloc: runtime.Allocator) -> (pat: string
 	base := path
 	owned_abs := ""
 	defer if owned_abs != "" { delete(owned_abs, alloc) }
-	is_ext := strings.has_prefix(path, `\\?\`)
-	is_drive := len(path) >= 3 && path[1] == ':' && os.is_path_separator(path[2])
-	is_unc := !is_ext && strings.has_prefix(path, `\\`)
-	if len(path) >= 200 && !is_ext && !is_drive && !is_unc {
-		if abs, aerr := os.get_absolute_path(path, alloc); aerr == nil && len(abs) > 0 {
-			owned_abs = abs
-			base = abs
-			is_ext = strings.has_prefix(base, `\\?\`)
-			is_drive = len(base) >= 3 && base[1] == ':' && os.is_path_separator(base[2])
-			is_unc = !is_ext && strings.has_prefix(base, `\\`)
+	if len(base) >= 200 && !strings.has_prefix(base, `\\`) && !(len(base) >= 3 && base[1] == ':' && os.is_path_separator(base[2])) {
+		if abs, aerr := os.get_absolute_path(base, alloc); aerr == nil && len(abs) > 0 {
+			owned_abs, base = abs, abs
 		}
 	}
+	is_ext := strings.has_prefix(base, `\\?\`)
+	is_drive := len(base) >= 3 && base[1] == ':' && os.is_path_separator(base[2])
+	is_unc := !is_ext && strings.has_prefix(base, `\\`)
 
 	needs_prefix := len(base) >= 200 && !is_ext && (is_drive || is_unc)
 	sb: strings.Builder

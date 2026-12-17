@@ -3,6 +3,7 @@ package engine
 import "base:runtime"
 import "core:fmt"
 import "core:strings"
+import "core:time"
 import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -32,12 +33,14 @@ ROUTE_NAMES := [Route_Kind]string {
 	.Unsupported       = "unsupported",
 }
 
-@(private = "file", rodata)
-HINT_NAMES := [Active_Hint]string {
-	.None              = "none",
-	.Spine_Split       = "spine_split",
-	.Projection_Direct = "projection_direct",
-	.Conditional_Whole = "conditional_whole",
+@(private = "file")
+hint_name_of :: proc "contextless" (kind: Route_Kind) -> string {
+	#partial switch kind {
+	case .Spine_Parallel:    return "spine_split"
+	case .Projection_Direct: return "projection_direct"
+	case .Conditional_Whole: return "conditional_whole"
+	}
+	return "none"
 }
 
 @(private = "file", rodata)
@@ -75,9 +78,6 @@ WHY_TEXT := [Route_Why]string {
 	.Unknown_Spec          = "unrecognized format specification",
 }
 
-route_kind_name :: proc "contextless" (kind: Route_Kind) -> string { return ROUTE_NAMES[kind] }
-route_why_text :: proc "contextless" (why: Route_Why) -> string { return WHY_TEXT[why] }
-
 explain_to :: proc(b: ^strings.Builder, plan: ^query.Plan, decision: ^Decision) {
 	if decision == nil {
 		return
@@ -90,7 +90,7 @@ explain_to :: proc(b: ^strings.Builder, plan: ^query.Plan, decision: ^Decision) 
 		b,
 		"route: %s (hint=%s, parallel=%s, facts=%s, origins=%s)\n",
 		ROUTE_NAMES[decision.kind],
-		HINT_NAMES[decision.active_hint],
+		hint_name_of(decision.kind),
 		"yes" if decision.parallel else "no",
 		"yes" if decision.keep_facts else "no",
 		"yes" if decision.keep_origins else "no",
@@ -101,14 +101,6 @@ explain_to :: proc(b: ^strings.Builder, plan: ^query.Plan, decision: ^Decision) 
 			fmt.sbprintf(b, "because: %s\n", WHY_TEXT[w])
 		}
 	}
-}
-
-// The plan's own lines of `explain`, without the format, route and why lines.
-@(require_results)
-explain_plan :: proc(plan: ^query.Plan, allocator := context.allocator) -> string {
-	b := strings.builder_make(allocator)
-	format_plan(&b, plan)
-	return strings.to_string(b)
 }
 
 @(require_results)
@@ -183,7 +175,7 @@ format_plan :: proc(b: ^strings.Builder, p: ^query.Plan) {
 		strings.write_byte(b, '\n')
 	}
 	if len(p.embeds) > 0 {
-		format_embed_summaries(b, p.embeds, 0)
+		format_embed_summaries(b, p.embeds)
 	}
 	if len(p.serial_why) > 0 {
 		strings.write_string(b, "serial:")
@@ -232,19 +224,18 @@ format_plan :: proc(b: ^strings.Builder, p: ^query.Plan) {
 }
 
 @(private = "file", cold)
-format_embed_summaries :: #force_no_inline proc(b: ^strings.Builder, embeds: []query.Embed_Plan_Summary, indent: int) {
+format_embed_summaries :: #force_no_inline proc(b: ^strings.Builder, embeds: []query.Embed_Plan_Summary) {
 	if len(embeds) == 0 {
 		return
 	}
 	Frame :: struct {
-		items:  []query.Embed_Plan_Summary,
-		idx:    int,
-		indent: int,
+		items: []query.Embed_Plan_Summary,
+		idx:   int,
 	}
 	alloc := b.buf.allocator if b.buf.allocator.procedure != nil else context.allocator
 	stack := make([dynamic]Frame, 0, 8, alloc)
 	defer delete(stack)
-	if _, err := append(&stack, Frame{items = embeds, idx = 0, indent = indent}); err != nil {
+	if _, err := append(&stack, Frame{items = embeds}); err != nil {
 		return
 	}
 	for len(stack) > 0 {
@@ -254,7 +245,7 @@ format_embed_summaries :: #force_no_inline proc(b: ^strings.Builder, embeds: []q
 			continue
 		}
 		em := &top.items[top.idx]
-		cur_indent := top.indent
+		cur_indent := len(stack) - 1
 		top.idx += 1
 		for _ in 0 ..< cur_indent {
 			strings.write_string(b, "  ")
@@ -271,7 +262,7 @@ format_embed_summaries :: #force_no_inline proc(b: ^strings.Builder, embeds: []q
 		format_source_demand(b, &em.demand)
 		strings.write_byte(b, '\n')
 		if len(em.children) > 0 {
-			if _, err := append(&stack, Frame{items = em.children, idx = 0, indent = cur_indent + 1}); err != nil {
+			if _, err := append(&stack, Frame{items = em.children}); err != nil {
 				return
 			}
 		}
@@ -313,6 +304,43 @@ format_source_demand :: proc(b: ^strings.Builder, s: ^query.Source_Demand) {
 	}
 }
 
+append_step_text :: proc(b: ^strings.Builder, s: tape.Step, bracket_quote := false, show_bounds := true) {
+	switch step in s {
+	case tape.Name:
+		if is_simple_ident(string(step)) {
+			strings.write_byte(b, '.')
+			strings.write_string(b, string(step))
+		} else if bracket_quote {
+			fmt.sbprintf(b, "[%q]", string(step))
+		} else {
+			fmt.sbprintf(b, ".%q", string(step))
+		}
+	case tape.Index:
+		fmt.sbprintf(b, "[%d]", int(step))
+	case tape.All:
+		if show_bounds && step.limit > 0 {
+			fmt.sbprintf(b, "[:%d][]", step.limit)
+		} else {
+			strings.write_string(b, "[]")
+		}
+	case tape.Slice:
+		if !show_bounds {
+			strings.write_string(b, "[:]")
+			return
+		}
+		if hi, has_hi := step.hi.?; has_hi {
+			fmt.sbprintf(b, "[%d:%d]", step.lo, hi)
+		} else {
+			fmt.sbprintf(b, "[%d:]", step.lo)
+		}
+		if step.limit > 0 {
+			fmt.sbprintf(b, "[:%d]", step.limit)
+		}
+	case tape.Descend:
+		strings.write_string(b, "..")
+	}
+}
+
 @(private = "file")
 format_steps :: proc(b: ^strings.Builder, steps: []tape.Step) {
 	if len(steps) == 0 {
@@ -320,34 +348,7 @@ format_steps :: proc(b: ^strings.Builder, steps: []tape.Step) {
 		return
 	}
 	for s in steps {
-		switch step in s {
-		case tape.Name:
-			if is_simple_ident(string(step)) {
-				strings.write_byte(b, '.')
-				strings.write_string(b, string(step))
-			} else {
-				fmt.sbprintf(b, ".%q", string(step))
-			}
-		case tape.Index:
-			fmt.sbprintf(b, "[%d]", int(step))
-		case tape.All:
-			if step.limit > 0 {
-				fmt.sbprintf(b, "[:%d][]", step.limit)
-			} else {
-				strings.write_string(b, "[]")
-			}
-		case tape.Slice:
-			if hi, has_hi := step.hi.?; has_hi {
-				fmt.sbprintf(b, "[%d:%d]", step.lo, hi)
-			} else {
-				fmt.sbprintf(b, "[%d:]", step.lo)
-			}
-			if step.limit > 0 {
-				fmt.sbprintf(b, "[:%d]", step.limit)
-			}
-		case tape.Descend:
-			strings.write_string(b, "..")
-		}
+		append_step_text(b, s)
 	}
 }
 
@@ -358,6 +359,7 @@ Plan_Pin :: struct {
 	hint:        string,
 	demand_kind: string,
 	format:      string,
+	owned:       bool,
 }
 
 @(require_results)
@@ -369,7 +371,7 @@ plan_pin_of :: proc "contextless" (decision: ^Decision) -> Plan_Pin {
 		route       = ROUTE_NAMES[decision.kind],
 		framing     = FRAMING_NAMES[decision.framing],
 		parallel    = decision.parallel,
-		hint        = HINT_NAMES[decision.active_hint],
+		hint        = hint_name_of(decision.kind),
 		demand_kind = DEMAND_KIND_NAMES[decision.demand_mode],
 		format      = decision.entry.name,
 	}
@@ -379,11 +381,13 @@ destroy_plan_pin :: proc(pin: ^Plan_Pin, allocator := context.allocator) {
 	if pin == nil {
 		return
 	}
-	delete(pin.route, allocator)
-	delete(pin.framing, allocator)
-	delete(pin.hint, allocator)
-	delete(pin.demand_kind, allocator)
-	delete(pin.format, allocator)
+	if pin.owned {
+		delete(pin.route, allocator)
+		delete(pin.framing, allocator)
+		delete(pin.hint, allocator)
+		delete(pin.demand_kind, allocator)
+		delete(pin.format, allocator)
+	}
 	pin^ = {}
 }
 
@@ -403,6 +407,71 @@ Exec_Stats :: struct {
 	eval_ms:         f64,
 	write_ms:        f64,
 	fallback_reason: string,
+}
+
+stats_tick_now :: #force_inline proc "contextless" () -> time.Tick {
+	when ODIN_ARCH == .wasm32 && ODIN_OS == .Freestanding {
+		return {}
+	} else {
+		return time.tick_now()
+	}
+}
+
+stats_tick_ms :: #force_inline proc "contextless" (t0: time.Tick) -> f64 {
+	when ODIN_ARCH == .wasm32 && ODIN_OS == .Freestanding {
+		return 0
+	} else {
+		return time.duration_milliseconds(time.tick_since(t0))
+	}
+}
+
+@(private)
+stats_add_nodes :: #force_inline proc "contextless" (s: ^Exec_Stats, n: u64) {
+	if s != nil {
+		s.nodes_built += n
+	}
+}
+
+@(private)
+stats_add_records :: #force_inline proc "contextless" (s: ^Exec_Stats, scanned, matched, pruned: u64) {
+	if s != nil {
+		s.records_scanned += scanned
+		s.records_matched += matched
+		s.rows_pruned += pruned
+	}
+}
+
+@(private)
+stats_flush :: #force_inline proc "contextless" (s: ^Exec_Stats, nodes, scanned, matched, pruned: u64) {
+	stats_add_nodes(s, nodes)
+	stats_add_records(s, scanned, matched, pruned)
+}
+
+stats_merge :: proc "contextless" (dst: ^Exec_Stats, src: Exec_Stats) {
+	if dst == nil {
+		return
+	}
+	dst.bytes_in += src.bytes_in
+	dst.bytes_scanned += src.bytes_scanned
+	dst.nodes_built += src.nodes_built
+	dst.records_scanned += src.records_scanned
+	dst.records_matched += src.records_matched
+	dst.rows_pruned += src.rows_pruned
+	dst.read_ms += src.read_ms
+	dst.plan_ms += src.plan_ms
+	dst.parse_ms += src.parse_ms
+	dst.eval_ms += src.eval_ms
+	dst.write_ms += src.write_ms
+	if dst.fallback_reason == "" && src.fallback_reason != "" {
+		dst.fallback_reason = src.fallback_reason
+	}
+}
+
+@(private)
+stats_set_fallback :: #force_inline proc "contextless" (s: ^Exec_Stats, reason: string) {
+	if s != nil && reason != "" && s.fallback_reason == "" {
+		s.fallback_reason = reason
+	}
 }
 
 explain_analyze_to :: proc(b: ^strings.Builder, stats: ^Exec_Stats) {
@@ -448,37 +517,33 @@ explain_pin_json :: proc(decision: ^Decision, allocator := context.allocator, st
 	append(&buf, `,"format":`)
 	_ = append_json_string(&buf, pin.format)
 	if stats != nil {
-		append(&buf, `,"analyze":{"source":`)
-		_ = append_json_string(&buf, stats.source if stats.source != "" else "<input>")
-		num_buf: [512]u8
-		append(&buf, fmt.bprintf(
+		append(&buf, `,"analyze":{`)
+		af := true
+		_ = jb_field_str(&buf, &af, "source", stats.source if stats.source != "" else "<input>")
+		_ = jb_field_u64(&buf, &af, "bytes_in", stats.bytes_in)
+		_ = jb_field_u64(&buf, &af, "bytes_scanned", stats.bytes_scanned)
+		_ = jb_field_u64(&buf, &af, "nodes_built", stats.nodes_built)
+		_ = jb_field_u64(&buf, &af, "records_scanned", stats.records_scanned)
+		_ = jb_field_u64(&buf, &af, "records_matched", stats.records_matched)
+		_ = jb_field_u64(&buf, &af, "rows_pruned", stats.rows_pruned)
+		num_buf: [256]u8
+		_ = jb_str(&buf, fmt.bprintf(
 			num_buf[:],
-			`,"bytes_in":%d,"bytes_scanned":%d,"nodes_built":%d,"records_scanned":%d,"records_matched":%d,"rows_pruned":%d,"elapsed_ms":%.3f`,
-			stats.bytes_in,
-			stats.bytes_scanned,
-			stats.nodes_built,
-			stats.records_scanned,
-			stats.records_matched,
-			stats.rows_pruned,
+			`,"elapsed_ms":%.3f,"stages_ms":{{"read":%.3f,"plan":%.3f,"parse":%.3f,"eval":%.3f,"write":%.3f}}`,
 			stats.elapsed_ms,
-		))
-		append(&buf, `,"stages_ms":{"read":`)
-		append(&buf, fmt.bprintf(
-			num_buf[:],
-			`%.3f,"plan":%.3f,"parse":%.3f,"eval":%.3f,"write":%.3f`,
 			stats.read_ms,
 			stats.plan_ms,
 			stats.parse_ms,
 			stats.eval_ms,
 			stats.write_ms,
 		))
-		append(&buf, `},"fallback_reason":`)
+		_ = jb_key(&buf, &af, "fallback_reason")
 		if stats.fallback_reason != "" {
-			_ = append_json_string(&buf, stats.fallback_reason)
+			_ = jb_json_string(&buf, stats.fallback_reason)
 		} else {
-			append(&buf, "null")
+			_ = jb_str(&buf, "null")
 		}
-		append(&buf, "}")
+		append(&buf, '}')
 	}
 	append(&buf, "}\n")
 	return string(buf[:])
@@ -496,7 +561,7 @@ parse_plan_pin_json :: proc(src: string, allocator := context.allocator) -> (pin
 	}
 
 	Field_Bit :: enum u8 { Route, Framing, Parallel, Hint, Demand_Kind, Format }
-	res: Plan_Pin
+	res := Plan_Pin{owned = true}
 	seen: bit_set[Field_Bit; u8]
 	ok_parse := false
 	defer if !ok_parse {
@@ -579,23 +644,20 @@ compare_plan_pin :: proc(expected, actual: Plan_Pin, diff_out: ^strings.Builder 
 		}
 		matched^ = false
 	}
+	route_ok, hint_ok := false, false
 	if ignore_parallel {
-		route_ok, hint_ok := pin_thread_equiv(expected, actual)
-		if !route_ok {
-			check_str(diff_out, &matched, "route", expected.route, actual.route)
-		}
-		check_str(diff_out, &matched, "framing", expected.framing, actual.framing)
-		if !hint_ok {
-			check_str(diff_out, &matched, "hint", expected.hint, actual.hint)
-		}
-		check_str(diff_out, &matched, "demand_kind", expected.demand_kind, actual.demand_kind)
-		check_str(diff_out, &matched, "format", expected.format, actual.format)
-		return matched
+		route_ok, hint_ok = pin_thread_equiv(expected, actual)
 	}
-	check_str(diff_out, &matched, "route", expected.route, actual.route)
+	if !route_ok {
+		check_str(diff_out, &matched, "route", expected.route, actual.route)
+	}
 	check_str(diff_out, &matched, "framing", expected.framing, actual.framing)
-	check_str(diff_out, &matched, "parallel", "true" if expected.parallel else "false", "true" if actual.parallel else "false")
-	check_str(diff_out, &matched, "hint", expected.hint, actual.hint)
+	if !ignore_parallel {
+		check_str(diff_out, &matched, "parallel", "true" if expected.parallel else "false", "true" if actual.parallel else "false")
+	}
+	if !hint_ok {
+		check_str(diff_out, &matched, "hint", expected.hint, actual.hint)
+	}
 	check_str(diff_out, &matched, "demand_kind", expected.demand_kind, actual.demand_kind)
 	check_str(diff_out, &matched, "format", expected.format, actual.format)
 	return matched

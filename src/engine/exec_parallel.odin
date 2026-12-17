@@ -5,105 +5,40 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
-// Parallel execution slot buffers and `.Files_Parallel` worker dispatch.
+// Parallel execution worker lifecycle helpers and `.Files_Parallel` worker dispatch.
 // Preserves deterministic output order, per-worker allocator/scratch locking, and OOM checks.
 
 @(private)
-Slot_Buffer :: struct #align(tape.CACHE_LINE) {
-	chunks:      [dynamic]u8,
-	offs:        [dynamic]int,
-	lens:        [dynamic]int,
-	wctx:        rawptr,
-	read_err:    tape.Error,
-	res:         Exec_Result,
-	err:         Exec_Error,
-	need_serial: bool,
-}
-
-@(private)
-slot_buffer_destroy :: proc(sb: ^Slot_Buffer) {
-	delete(sb.chunks)
-	delete(sb.offs)
-	delete(sb.lens)
-}
-
-@(private)
-slot_buffer_init_alloc :: proc(sb: ^Slot_Buffer, a: runtime.Allocator) {
-	sb.chunks.allocator = a
-	sb.offs.allocator = a
-	sb.lens.allocator = a
-}
-
-@(private)
-slot_emit_fn :: proc(data: rawptr, bytes: []u8) -> bool {
-	sb := (^Slot_Buffer)(data)
-	off := len(sb.chunks)
-	if _, aerr := append(&sb.chunks, ..bytes); aerr != nil {
-		sb.err, sb.read_err = .No_Memory, aerr
-		return false
-	}
-	if _, a1 := append(&sb.offs, off); a1 != nil {
-		resize(&sb.chunks, off)
-		sb.err, sb.read_err = .No_Memory, a1
-		return false
-	}
-	if _, a2 := append(&sb.lens, len(bytes)); a2 != nil {
-		resize(&sb.chunks, off)
-		pop(&sb.offs)
-		sb.err, sb.read_err = .No_Memory, a2
-		return false
-	}
-	return true
-}
-
-@(private)
-drain_slot_chunks :: proc(sb: ^Slot_Buffer, emit: Emitter, total: ^Exec_Result) -> bool {
-	for idx in 0 ..< len(sb.offs) {
-		off, sz := sb.offs[idx], sb.lens[idx]
-		if off < 0 || sz < 0 || off + sz > len(sb.chunks) {
-			total.err = .No_Memory
-			return false
-		}
-		if !emit_bytes(emit, sb.chunks[off:][:sz]) {
-			total.err = .Stopped
-			return false
-		}
-		total.emitted += 1
-	}
-	return true
-}
-
-@(private)
-release_slot_worker :: proc(sb: ^Slot_Buffer, idx: int, opts: ^Exec_Options) {
-	if sb.wctx == nil {
-		return
-	}
-	wctx := sb.wctx
-	sb.wctx = nil
-	if opts.workers.fini != nil {
+release_wctx :: proc(wctx_slot: ^rawptr, idx: int, opts: ^Exec_Options) {
+	if wctx_slot^ == nil { return }
+	wctx := wctx_slot^
+	wctx_slot^ = nil
+	if opts != nil && opts.workers.fini != nil {
 		opts.workers.fini(opts.eval_ctx, idx, wctx)
 	}
 }
 
 @(private)
-release_slot_workers :: proc(slots: []Slot_Buffer, opts: ^Exec_Options) {
-	for &sb, k in slots {
-		release_slot_worker(&sb, k, opts)
-	}
-}
-
-@(private)
-merge_slot_worker :: proc(sb: ^Slot_Buffer, idx: int, opts: ^Exec_Options) -> Exec_Error {
-	if opts.workers.merge == nil || sb.wctx == nil {
-		return .None
-	}
-	wctx := sb.wctx
-	sb.wctx = nil
-	merr := opts.workers.merge(opts.eval_ctx, idx, wctx)
+merge_wctx :: proc(wctx_slot: ^rawptr, idx: int, opts: ^Exec_Options) -> Exec_Error {
+	if wctx_slot^ == nil { return .None }
+	wctx := wctx_slot^
+	wctx_slot^ = nil
+	merr := opts.workers.merge(opts.eval_ctx, idx, wctx) if opts.workers.merge != nil else Exec_Error.None
 	if opts.workers.fini != nil {
 		opts.workers.fini(opts.eval_ctx, idx, wctx)
 	}
 	return merr
+}
+
+@(private)
+handoff_worker_ctx :: proc(wctx_slot: ^rawptr, widx_slot: ^int, idx: int, wctx: rawptr, has_wctx: bool, workers: Worker_Hooks, eval_ctx: rawptr) {
+	if !has_wctx { return }
+	if workers.merge != nil {
+		wctx_slot^ = wctx
+		if widx_slot != nil { widx_slot^ = idx }
+	} else if workers.fini != nil {
+		workers.fini(eval_ctx, idx, wctx)
+	}
 }
 
 // Parallel multi-file execution with locked shared allocator/scratch and deterministic file output order.
@@ -116,16 +51,17 @@ execute_files_parallel :: proc(
 	runner: ^tape.Runner,
 	alloc: runtime.Allocator,
 ) -> Exec_Result {
-	slots, serr := make([]Slot_Buffer, len(files), alloc)
+	slots, serr := coarse_slots_make(len(files), alloc, {})
 	if serr != nil {
 		return {err = .No_Memory, read_err = serr}
 	}
-	defer {
-		for &s in slots {
-			slot_buffer_destroy(&s)
-		}
-		delete(slots, alloc)
+	defer coarse_slots_destroy(slots, alloc)
+
+	file_res, rerr := make([]Exec_Result, len(files), alloc)
+	if rerr != nil {
+		return {err = .No_Memory, read_err = rerr}
 	}
+	defer delete(file_res, alloc)
 
 	file_stats: []Exec_Stats
 	if opts.stats != nil {
@@ -144,7 +80,8 @@ execute_files_parallel :: proc(
 		files:          []File_Input,
 		route_opts:     Route_Options,
 		opts:           Exec_Options,
-		slots:          []Slot_Buffer,
+		slots:          []Coarse_Chunk_Slot,
+		file_res:       []Exec_Result,
 		file_stats:     []Exec_Stats,
 		alloc_wrap:     hook.Locked_Allocator,
 		scratch_wrap:   hook.Locked_Allocator,
@@ -157,6 +94,7 @@ execute_files_parallel :: proc(
 		route_opts = r_opts,
 		opts       = opts,
 		slots      = slots,
+		file_res   = file_res,
 		file_stats = file_stats,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, alloc)
@@ -166,14 +104,11 @@ execute_files_parallel :: proc(
 		j := (^File_Job)(arg)
 		lalloc := hook.locked_allocator(&j.alloc_wrap)
 		sb := &j.slots[k]
-		slot_buffer_init_alloc(sb, lalloc)
+		coarse_chunk_slot_init_alloc(sb, lalloc)
 
-		wctx := j.opts.workers.init(j.opts.eval_ctx, k, lalloc) if j.opts.workers.init != nil else j.opts.eval_ctx
-		defer if j.opts.workers.merge != nil {
-			sb.wctx = wctx
-		} else if j.opts.workers.fini != nil {
-			j.opts.workers.fini(j.opts.eval_ctx, k, wctx)
-		}
+		has_wctx := j.opts.workers.init != nil
+		wctx := j.opts.workers.init(j.opts.eval_ctx, k, lalloc) if has_wctx else j.opts.eval_ctx
+		defer handoff_worker_ctx(&sb.wctx, &sb.wctx_idx, k, wctx, has_wctx, j.opts.workers, j.opts.eval_ctx)
 
 		f := j.files[k]
 		f_route := j.route_opts
@@ -187,55 +122,61 @@ execute_files_parallel :: proc(
 		if j.locked_scratch.procedure != nil {
 			f_opts.read.scratch = j.locked_scratch
 		}
-		f_opts.emit = Emitter{fn = slot_emit_fn, data = sb}
+		ec := Coarse_Emit_Ctx{slot = sb, coalesce = false}
+		f_opts.emit = Emitter{fn = coarse_emit_fn, data = &ec}
 
 		f_res := execute(j.plan, &dec, f.src, f_opts)
 		if sb.err == .No_Memory {
 			f_res.err, f_res.read_err = .No_Memory, sb.read_err
 		}
-		sb.res = f_res
+		j.file_res[k] = f_res
 	}
 
 	tape.fan_each(runner, len(files), run_file, &job)
 	defer if opts.workers.merge != nil {
-		release_slot_workers(slots, &job.opts)
+		release_coarse_slot_workers(slots, &job.opts)
 	}
 
 	total: Exec_Result
 	for &sb, k in slots {
-		if opts.stats != nil && k < len(file_stats) {
+		f_res := file_res[k]
+		if opts.stats != nil {
 			stats_merge(opts.stats, file_stats[k])
 		}
-		if sb.err == .No_Memory || sb.res.err == .No_Memory {
+		if sb.err == .No_Memory || f_res.err == .No_Memory {
 			if k + 1 < len(slots) { notify_worker_fallback(&job.opts, k + 1, 0) }
 			total.err = .No_Memory
 			total.err_file_index = k
-			total.read_err = sb.read_err if sb.read_err != nil else sb.res.read_err
+			total.read_err = sb.read_err if sb.read_err != nil else f_res.read_err
 			return total
 		}
-		total.tainted ||= sb.res.tainted
-		total.reran_whole ||= sb.res.reran_whole
-		if !drain_slot_chunks(&sb, opts.emit, &total) {
+		total.tainted ||= f_res.tainted
+		total.reran_whole ||= f_res.reran_whole
+		before_emitted := total.emitted
+		if !emit_coarse_slot_buf(&sb, false, opts.emit, &total) {
 			if k + 1 < len(slots) { notify_worker_fallback(&job.opts, k + 1, 0) }
 			total.err_file_index = k
 			return total
 		}
-		total.records += sb.res.records
-		total.bad_records += sb.res.bad_records
-		if sb.res.has_last {
+		total.emitted = before_emitted + f_res.emitted
+		total.records += f_res.records
+		total.bad_records += f_res.bad_records
+		if f_res.has_last {
 			total.has_last = true
-			total.last_falsy = sb.res.last_falsy
+			total.last_falsy = f_res.last_falsy
 		}
-		if sb.res.err != .None {
+		if f_res.err != .None {
 			if k + 1 < len(slots) { notify_worker_fallback(&job.opts, k + 1, 0) }
-			total.err, total.err_file_index, total.read_err, total.write_err = sb.res.err, k, sb.res.read_err, sb.res.write_err
+			total.err, total.err_file_index, total.read_err, total.write_err = f_res.err, k, f_res.read_err, f_res.write_err
 			return total
 		}
-		if merr := merge_slot_worker(&sb, k, &job.opts); merr != .None {
-			if k + 1 < len(slots) { notify_worker_fallback(&job.opts, k + 1, 0) }
-			total.err = merr
-			total.err_file_index = k
-			return total
+		if opts.workers.merge != nil {
+			if merr := merge_coarse_slot_worker(&sb, &job.opts); merr != .None {
+				if k + 1 < len(slots) { notify_worker_fallback(&job.opts, k + 1, 0) }
+				total.err = merr
+				total.err_file_index = k
+				return total
+			}
 		}
 	}
 	return total

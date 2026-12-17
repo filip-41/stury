@@ -294,6 +294,19 @@ read_steps :: #force_inline proc "contextless" (opts: Options) -> u64 {
 	return opts.budget.steps + 1 if opts.budget.steps != 0 && opts.budget.steps < max(u64) else max(u64)
 }
 
+// Charges `n` steps against `limit` (no-op when `limit == 0`), returning `Exceeded{.Steps}` on overflow or overrun.
+@(require_results)
+step_charge :: #force_inline proc "contextless" (steps: ^u64, limit: u64, n: u64 = 1, at: u64 = 0) -> Error {
+	if limit == 0 {
+		return nil
+	}
+	if n > max(u64) - steps^ || steps^ + n > limit {
+		return Exceeded{at = at, kind = .Steps}
+	}
+	steps^ += n
+	return nil
+}
+
 // Maximum node count a read may allocate, clamped by `bound`, `Budget.nodes`, 32-bit `Node_Index`, and `int` byte size.
 @(require_results)
 node_most :: #force_inline proc "contextless" (bound: u64, opts: Options) -> int {

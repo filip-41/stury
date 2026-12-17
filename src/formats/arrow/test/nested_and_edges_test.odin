@@ -505,7 +505,7 @@ arrow_zstd_ipc_real_vectors_and_parallel_parity :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(json_par), string(json_serial))
 
 	// Column-pruned ZSTD scan reads only `tag` column!
-	dem, derr := arrow.demand_of({{arrow.All{}, arrow.Name("tag")}})
+	dem, derr := arrow.demand_of({{tape.All{}, tape.Name("tag")}})
 	testing.expect_value(t, derr, nil)
 	defer tape.destroy(&dem)
 	stats: arrow.Scan_Stats
@@ -683,12 +683,6 @@ arrow_temporal_decimal_fixed_and_nested_types :: proc(t: ^testing.T) {
 	testing.expect_value(t, pk2, tape.Presence.Found)
 	k2n, _ := tape.node_number(&doc, k2)
 	testing.expect_value(t, i64(k2n.bits), i64(22))
-
-	// Zero-data `schema_description` captures temporal/decimal/fixed/map types cleanly.
-	desc, serr := arrow.schema_description(stream, .Stream)
-	testing.expect_value(t, serr, nil)
-	defer rules.description_destroy(&desc)
-	testing.expect(t, desc.root != rules.NONE)
 }
 
 @(test)
@@ -750,7 +744,7 @@ arrow_streaming_records_across_batches :: proc(t: ^testing.T) {
 		r3: [4]tape.Record
 		found := 0
 		for {
-			n := arrow.records_find(&rec3, {arrow.Name("s")}, r3[:], ans[:])
+			n := arrow.records_find(&rec3, {tape.Name("s")}, r3[:], ans[:])
 			if n == 0 { break }
 			for i in 0 ..< n {
 				testing.expect_value(t, ans[i].outcome, tape.Presence.Found)
@@ -786,7 +780,7 @@ arrow_unmarshal_marshal_check_and_edit_refusal :: proc(t: ^testing.T) {
 	testing.expect_value(t, perr, nil)
 	defer arrow.plan_destroy(&plan)
 
-	ipc, merr := arrow.marshal(&in_rows, .File, {}, &plan)
+	ipc, merr := arrow.marshal(&in_rows, .File, {}, {}, &plan)
 	testing.expect_value(t, merr, nil)
 	defer delete(ipc)
 
@@ -794,7 +788,7 @@ arrow_unmarshal_marshal_check_and_edit_refusal :: proc(t: ^testing.T) {
 	var_buf: bytes.Buffer
 	bytes.buffer_init_allocator(&var_buf, 0, 256)
 	defer bytes.buffer_destroy(&var_buf)
-	mterr := arrow.marshal_to(bytes.buffer_to_stream(&var_buf), &in_rows, .File, {}, &plan)
+	mterr := arrow.marshal_to(bytes.buffer_to_stream(&var_buf), &in_rows, .File, {}, {}, &plan)
 	testing.expect_value(t, mterr, nil)
 	testing.expect_value(t, string(bytes.buffer_to_bytes(&var_buf)), string(ipc))
 
@@ -814,10 +808,22 @@ arrow_unmarshal_marshal_check_and_edit_refusal :: proc(t: ^testing.T) {
 		testing.expect_value(t, out_rows[i].val, in_rows[i].val)
 	}
 
-	// `schema_description` -> `schema_check.compile` -> `arrow.check` succeeds on valid data.
-	desc, derr := arrow.schema_description(ipc, .File)
-	testing.expect_value(t, derr, nil)
+	// `rules.Description` -> `schema_check.compile` -> `arrow.check` succeeds on valid data.
+	desc := rules.description_init()
 	defer rules.description_destroy(&desc)
+	n_id := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Integer}, array = -1, object = -1})
+	n_lbl := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.String}, array = -1, object = -1})
+	n_ok := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Bool}, array = -1, object = -1})
+	n_val := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Number, .Integer}, array = -1, object = -1})
+	ms := make([]rules.Member, 4)
+	ms[0] = {name = "id", node = n_id, required = true}
+	ms[1] = {name = "label", node = n_lbl, required = true}
+	ms[2] = {name = "ok", node = n_ok, required = true}
+	ms[3] = {name = "val", node = n_val, required = true}
+	obj_i := i32(len(desc.objects)); append(&desc.objects, rules.Object{members = ms, additional = rules.NONE, keys = rules.NONE})
+	n_row := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Object}, array = -1, object = obj_i})
+	arr_i := i32(len(desc.arrays)); append(&desc.arrays, rules.Array{items = n_row})
+	desc.root = rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Array}, array = arr_i, object = -1})
 
 	cplan, cerr := schema_check.compile(&desc)
 	testing.expect_value(t, cerr.kind, schema_check.Error_Kind.None)
@@ -1072,7 +1078,7 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 		d.root = 0
 
 		_, merr := arrow.from_rules_description(&d)
-		testing.expect_value(t, merr, arrow.Schema_Map_Error.Unsupported_Rule)
+		testing.expect_value(t, merr, rules.Schema_Map_Error.Unsupported_Rule)
 	}
 
 	// 8. Explicit schema integer overflow and invalid compression codec refused cleanly.

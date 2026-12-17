@@ -278,7 +278,7 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, $LAX
 		}
 	}
 	rewalk :: proc "contextless" (h: ^ops_build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
-		return walk_again((^Walk(S, ops_build.Scanner, LAX, ops_build.SCANNER_CAPS))(h.walk), h.b.doc.src, lo, regs, ops_build.scanner_hook)
+		return walk_again((^Walk(S, ops_build.Scanner, LAX, ops_build.SCANNER_CAPS))(h.walk), lo, regs, ops_build.scanner_hook)
 	}
 	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.scanner_hook)
@@ -303,7 +303,7 @@ find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, $LAX: b
 	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^ops_build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, ops_build.finder_hook)
 	}
-	return ops_build.read_find(src, path, &FORMATS[S], read, opts, caller, respell, rewalk, walk_fn)
+	return ops_build.read_find(src, path, &FORMATS[S], read, opts, caller, nil, rewalk, walk_fn)
 }
 
 @(private)
@@ -314,7 +314,7 @@ finder_rewalk :: #force_inline proc "contextless" (h: ^ops_build.Finder, lo: u64
 		at = finder_resolve_ext_lo(h, lo)
 	}
 	regs: hook.Regs
-	return walk_again(w, h.src, at, &regs, ops_build.finder_hook)
+	return walk_again(w, at, &regs, ops_build.finder_hook)
 }
 
 // Resolves the true MessagePack item start offset when `Finder` replays an element of an array that may contain

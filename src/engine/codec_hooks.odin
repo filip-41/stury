@@ -1,6 +1,7 @@
 package engine
 
 import "base:runtime"
+import "core:bytes"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
@@ -59,10 +60,10 @@ resolve_codec_target :: proc "contextless" (name: string, for_encode: bool) -> C
 
 @(private = "file")
 fail_tape_err :: proc(h: ^query.Heap, fmt_name: string, err: tape.Error, src: []u8) -> query.Status {
-	if b, ok := err.(tape.Exceeded); ok && b.kind == .Memory {
-		return query.fail(h, .Memory, .None)
-	}
 	if b, ok := err.(tape.Exceeded); ok {
+		if b.kind == .Memory {
+			return query.fail(h, .Memory, .None)
+		}
 		query.clear_error(h)
 		h.err = {kind = .Budget, budget = b.kind}
 		return .Error
@@ -75,22 +76,31 @@ fail_tape_err :: proc(h: ^query.Heap, fmt_name: string, err: tape.Error, src: []
 }
 
 @(private = "file")
-fail_write_err :: proc(h: ^query.Heap, fmt_name: string, err: ops_write.Error) -> query.Status {
+fail_write_err :: proc(h: ^query.Heap, fmt_name: string, err: ops_write.Error, doc: ^tape.Document = nil, spec: Spec = nil) -> query.Status {
 	if _, is_oom := err.(runtime.Allocator_Error); is_oom {
 		return query.fail(h, .Memory, .None)
 	}
 	if r, ok := err.(ops_write.Refused); ok {
-		why := "value cannot be represented in target format"
-		switch r.why {
-		case .No_Spelling: why = "value cannot be represented in target format"
-		case .Not_A_Table: why = "format requires an array of flat objects or arrays"
-		case .Row_Keys:    why = "row keys do not match table header"
-		case .Partial:     why = "cannot encode partial container"
-		case .Malformed:   why = "nesting depth exceeded or malformed structure"
-		}
-		return query.raise_text(h, "encode(", fmt_name, "): ", why)
+		return query.raise_text(h, "encode(", fmt_name, "): ", write_refusal_message(r, doc, spec))
 	}
 	return query.raise_text(h, "encode(", fmt_name, "): write failed")
+}
+
+@(private = "file")
+yaml_chunk_has_doc_start :: proc "contextless" (b: []u8) -> bool {
+	i := 0
+	for i < len(b) {
+		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') { i += 1 }
+		if i < len(b) && b[i] == '#' {
+			for i < len(b) && b[i] != '\n' { i += 1 }
+			continue
+		}
+		break
+	}
+	if i >= len(b) { return false }
+	if b[i] == '%' { return true }
+	return i + 3 <= len(b) && b[i] == '-' && b[i + 1] == '-' && b[i + 2] == '-' &&
+		(i + 3 == len(b) || b[i + 3] == ' ' || b[i + 3] == '\t' || b[i + 3] == '\r' || b[i + 3] == '\n')
 }
 
 // Multi-format `decode($fmt)` callback for `query.Embed_Host`.
@@ -131,53 +141,43 @@ decode_hook :: proc(_: rawptr, h: ^query.Heap, fmt_name: string, input: query.Va
 		if len(raw_in) == 0 {
 			return query.make_array(h, 0)
 		}
-		dem, dem_owned, dem_err := prepare_demand(nil, true, alloc)
-		if dem_err != nil {
-			return query.NULL, query.fail(h, .Memory, .None)
-		}
-		defer if dem_owned { tape.destroy_demand(&dem) }
-
-		recs, oerr := records_open(raw_in, tgt.entry.spec, tgt.framing, opts, nil, alloc)
-		if oerr != nil {
-			return query.NULL, fail_tape_err(h, fmt_name, oerr, raw_in)
-		}
-		defer tape.destroy_records(recs)
-
 		out := query.make_array(h, 8) or_return
 		defer if status != .Ok { query.release(h, out) }
 
-		batch_r: [16]tape.Record
-		batch_d: [16]tape.Document
-		for {
-			n := tape.records_scan(recs, &dem, batch_r[:], batch_d[:], allocator = alloc)
-			for i in 0 ..< n {
-				// Deep-detach every nested key, container, and scalar before destroying `batch_d[i]`.
-				dv, dst := query.document_value(h, batch_d[i], owned = false, synthetic = true)
-				if dst != .Ok {
-					for j in i ..< n { tape.destroy(&batch_d[j]) }
-					return query.NULL, dst
-				}
-				bv, bst := query.NULL, query.Status.Ok
-				if dv.kind != .Absent {
-					bv, bst = query.built_deep(h, dv)
-				}
-				query.release(h, dv)
-				tape.destroy(&batch_d[i])
-				if bst != .Ok {
-					for j in i + 1 ..< n { tape.destroy(&batch_d[j]) }
-					return query.NULL, bst
-				}
-				if ast := query.append_owned(h, &out, bv); ast != .Ok {
-					for j in i + 1 ..< n { tape.destroy(&batch_d[j]) }
-					return query.NULL, ast
-				}
+		Dec_Ctx :: struct {
+			h:   ^query.Heap,
+			out: ^query.Value,
+			st:  query.Status,
+		}
+		dctx := Dec_Ctx{h = h, out = &out, st = .Ok}
+		on_doc :: proc(raw: rawptr, d: ^tape.Document) -> (bool, tape.Error) {
+			c := (^Dec_Ctx)(raw)
+			// Deep-detach every nested key, container, and scalar before `scan_all_records` destroys `d`.
+			dv, dst := query.document_value(c.h, d^, owned = false, synthetic = true)
+			if dst != .Ok {
+				c.st = dst
+				return true, nil
 			}
-			if recs.err != nil {
-				return query.NULL, fail_tape_err(h, fmt_name, recs.err, raw_in)
+			bv, bst := query.NULL, query.Status.Ok
+			if dv.kind != .Absent {
+				bv, bst = query.built_deep(c.h, dv)
 			}
-			if n == 0 {
-				break
+			query.release(c.h, dv)
+			if bst != .Ok {
+				c.st = bst
+				return true, nil
 			}
+			if ast := query.append_owned(c.h, c.out, bv); ast != .Ok {
+				c.st = ast
+				return true, nil
+			}
+			return false, nil
+		}
+		if serr := scan_all_records(raw_in, tgt.entry.spec, tgt.framing, opts, alloc, &dctx, on_doc); serr != nil {
+			return query.NULL, fail_tape_err(h, fmt_name, serr, raw_in)
+		}
+		if dctx.st != .Ok {
+			return query.NULL, dctx.st
 		}
 		return out, .Ok
 	}
@@ -191,14 +191,12 @@ decode_hook :: proc(_: rawptr, h: ^query.Heap, fmt_name: string, input: query.Va
 	copy(src_copy, raw_in)
 	doc, derr := build(src_copy, tgt.entry.spec, opts, alloc)
 	if derr != nil {
-		if raw_data(doc.src) != raw_data(src_copy) || .Owns_Src not_in doc.flags {
-			delete(src_copy, alloc)
-		}
+		tape.unadopt_src(&doc, src_copy)
 		tape.destroy(&doc)
+		delete(src_copy, alloc)
 		return query.NULL, fail_tape_err(h, fmt_name, derr, raw_in)
 	}
 	if !tape.adopt_src(&doc, src_copy) {
-		tape.clear_borrowed_archive(&doc, src_copy)
 		delete(src_copy, alloc)
 	}
 	val, vst := query.document_value(h, doc, owned = true, synthetic = true)
@@ -222,42 +220,22 @@ encode_hook :: proc(_: rawptr, h: ^query.Heap, fmt_name: string, input: query.Va
 	alloc := query.heap_allocator(h)
 	depth_cap := int(budget.depth) if budget.depth > 0 else query.depth_limit(h)
 
-	// NDJSON / JSONL encodes an array of values as compact `\n`-terminated JSON lines.
-	if tgt.is_framed && tgt.entry.family == .Json {
-		if query.type_of(input) != .Array {
-			return query.NULL, query.raise_text(h, "encode(", fmt_name, "): expected array input")
-		}
-		xs := query.built(h, input) or_return
-		defer query.release(h, xs)
-		items := query.items_of(xs)
-		if len(items) == 0 {
-			return query.text_value(h, "")
-		}
-		buf := make([dynamic]u8, 0, len(items) * 32, alloc)
-		defer delete(buf)
-		for it in items {
-			if st := query.write_json(h, &buf, it); st != .Ok {
-				return query.NULL, st
-			}
-			if _, aerr := append(&buf, '\n'); aerr != nil {
-				return query.NULL, query.fail(h, .Memory, .None)
-			}
-		}
-		return query.text_value(h, string(buf[:]))
+	if tgt.is_framed && query.type_of(input) != .Array {
+		return query.NULL, query.raise_text(h, "encode(", fmt_name, "): expected array input")
 	}
 
 	// YAML multi-document stream encodes an array of values as `---`-separated YAML documents.
 	if tgt.is_framed && tgt.entry.family == .Yaml {
-		if query.type_of(input) != .Array {
-			return query.NULL, query.raise_text(h, "encode(", fmt_name, "): expected array input")
-		}
 		xs := query.built(h, input) or_return
 		defer query.release(h, xs)
 		items := query.items_of(xs)
 		if len(items) == 0 {
 			return query.text_value(h, "")
 		}
-		buf := make([dynamic]u8, 0, len(items) * 32, alloc)
+		buf, berr := make([dynamic]u8, 0, min(len(items), 1024) * 32, alloc)
+		if berr != nil {
+			return query.NULL, query.fail(h, .Memory, .None)
+		}
 		defer delete(buf)
 		for it, idx in items {
 			doc, derr := value_to_document(h, it, preserve_bytes = true, max_depth = depth_cap, allocator = alloc)
@@ -266,12 +244,14 @@ encode_hook :: proc(_: rawptr, h: ^query.Heap, fmt_name: string, input: query.Va
 				return query.NULL, fail_write_err(h, fmt_name, derr)
 			}
 			out, _, werr := write(&doc, tgt.entry.spec, {indent = 2}, alloc)
-			tape.destroy(&doc)
 			if werr != nil {
+				status = fail_write_err(h, fmt_name, werr, &doc, tgt.entry.spec)
+				tape.destroy(&doc)
 				delete(out, alloc)
-				return query.NULL, fail_write_err(h, fmt_name, werr)
+				return query.NULL, status
 			}
-			if idx > 0 {
+			tape.destroy(&doc)
+			if idx > 0 && !yaml_chunk_has_doc_start(out) {
 				if _, aerr := append(&buf, "---\n"); aerr != nil {
 					delete(out, alloc)
 					return query.NULL, query.fail(h, .Memory, .None)
@@ -299,6 +279,16 @@ encode_hook :: proc(_: rawptr, h: ^query.Heap, fmt_name: string, input: query.Va
 	}
 	defer tape.destroy(&doc)
 
+	if tgt.is_framed && tgt.entry.family == .Json {
+		sb: bytes.Buffer
+		bytes.buffer_init_allocator(&sb, 0, 0, alloc)
+		defer bytes.buffer_destroy(&sb)
+		if _, werr := write_json_array_records_to(bytes.buffer_to_stream(&sb), &doc, tgt.entry.spec, {}, alloc); werr != nil {
+			return query.NULL, fail_write_err(h, fmt_name, werr, &doc, tgt.entry.spec)
+		}
+		return query.text_value(h, bytes.buffer_to_string(&sb))
+	}
+
 	if tgt.is_table || tgt.is_md {
 		out: []u8
 		werr: ops_write.Error
@@ -309,7 +299,7 @@ encode_hook :: proc(_: rawptr, h: ^query.Heap, fmt_name: string, input: query.Va
 		}
 		if werr != nil {
 			delete(out, alloc)
-			return query.NULL, fail_write_err(h, fmt_name, werr)
+			return query.NULL, fail_write_err(h, fmt_name, werr, &doc)
 		}
 		defer delete(out, alloc)
 		return query.text_value(h, string(out))
@@ -319,7 +309,7 @@ encode_hook :: proc(_: rawptr, h: ^query.Heap, fmt_name: string, input: query.Va
 	out, _, werr := write(&doc, tgt.entry.spec, {indent = indent}, alloc)
 	if werr != nil {
 		delete(out, alloc)
-		return query.NULL, fail_write_err(h, fmt_name, werr)
+		return query.NULL, fail_write_err(h, fmt_name, werr, &doc, tgt.entry.spec)
 	}
 	defer delete(out, alloc)
 	if tgt.entry.binary {

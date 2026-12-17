@@ -12,7 +12,6 @@ Scan_Stats :: struct {
 	row_groups_skipped:         int,
 	columns_total:              int,
 	columns_read:               int,
-	rows_total:                 i64,
 	rows_scanned:               i64,
 	rows_returned:              i64,
 	compressed_bytes_read:      u64,
@@ -293,7 +292,7 @@ nested_row_matches_filter :: proc "contextless" (
 				matched = string(slab[kn.lo:][:kn.n]) == pred.column
 			} else {
 				ptok := tape.Token{lo = 0, n = u32(len(pred.column)), kind = .String}
-				matched = same_text(slab, kn, transmute([]u8)pred.column, ptok)
+				matched = tape.lax_same_text(slab, kn, transmute([]u8)pred.column, ptok)
 			}
 			if matched {
 				matched_val = vn
@@ -314,9 +313,6 @@ nested_row_matches_filter :: proc "contextless" (
 }
 
 @(private)
-MAX_PUSHED_PREDS :: 16
-
-@(private)
 Resolved_Pred :: struct {
 	col_idx:  int, // index in `tree.nodes[tree.root].children`
 	leaf_idx: int, // index in `tree.leaves`
@@ -332,32 +328,15 @@ pred_matches_schema_elem :: proc "contextless" (se: ^Schema_Element, pred: Stat_
 	if pred.op == .Is_Null || pred.op == .Is_Not_Null {
 		return true
 	}
+	kind: tape.Col_Scalar_Kind
 	#partial switch se.phys_type {
-	case .Int32:
-		#partial switch v in pred.value {
-		case i64, u64: return true
-		case f64:      return !math.is_nan(v)
-		}
-	case .Int64:
-		#partial switch v in pred.value {
-		case i64, u64: return true
-		case f64:      return !math.is_nan(v) && math.abs(v) < 9_007_199_254_740_992.0
-		}
-	case .Float, .Double:
-		#partial switch v in pred.value {
-		case i64: return v > -(i64(1) << 53) && v < (i64(1) << 53)
-		case u64: return v < (u64(1) << 53)
-		case f64: return !math.is_nan(v)
-		}
-	case .Boolean:
-		_, ok := pred.value.(bool)
-		return ok
-	case .Byte_Array:
-		if !schema_element_is_utf8(se) { return false }
-		_, ok := pred.value.(string)
-		return ok
+	case .Int32:          kind = .Int32
+	case .Int64:          kind = .Int64
+	case .Float, .Double: kind = .Float
+	case .Boolean:        kind = .Bool
+	case .Byte_Array:     if schema_element_is_utf8(se) { kind = .Utf8 }
 	}
-	return false
+	return tape.col_pred_matches_kind(kind, pred)
 }
 
 // Resolves sound pushdown predicates from `filter` against `tree`. Sets `always_false` when a missing

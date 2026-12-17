@@ -148,7 +148,6 @@ keep_scopes :: proc(doc: ^tape.Document, whole: bool) -> (err: tape.Error) {
 }
 
 // Whether a step of `path` is a name in `{uri}local` form.
-@(private)
 expanded_step :: proc "contextless" (path: []tape.Step) -> bool {
 	for step in path {
 		if name, ok := step.(tape.Name); ok && len(name) > 0 && name[0] == '{' {

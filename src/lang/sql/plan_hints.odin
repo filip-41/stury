@@ -372,9 +372,8 @@ extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_all
 		if pdem.mode == .Partial {
 			plan.hints.conditional.active = true
 			plan.hints.conditional.pred_demand = pdem
-			if cmp, np, ok := extract_sql_simple_compare(s.where_expr, strict_cols, out_alloc); ok {
+			if cmp, ok := extract_sql_simple_compare(s.where_expr, strict_cols, out_alloc); ok {
 				plan.hints.conditional.cmp = cmp
-				plan.hints.conditional.num_pred = np
 			}
 		} else {
 			query.destroy_source_demand(&pdem)
@@ -395,9 +394,9 @@ flip_compare_op :: proc "contextless" (op: query.Compare_Op) -> query.Compare_Op
 }
 
 @(private = "file")
-extract_sql_simple_compare :: proc(e: ^Expr, strict_columns: bool, out_alloc: runtime.Allocator) -> (cmp: query.Simple_Compare, np: query.Numeric_Pred, ok: bool) {
+extract_sql_simple_compare :: proc(e: ^Expr, strict_columns: bool, out_alloc: runtime.Allocator) -> (cmp: query.Simple_Compare, ok: bool) {
 	if e == nil || e.kind != .Binary {
-		return {}, {}, false
+		return {}, false
 	}
 	op: query.Compare_Op
 	#partial switch e.binary_op {
@@ -408,7 +407,7 @@ extract_sql_simple_compare :: proc(e: ^Expr, strict_columns: bool, out_alloc: ru
 	case .Gt: op = .Gt
 	case .Ge: op = .Ge
 	case:
-		return {}, {}, false
+		return {}, false
 	}
 	path_e, lit_e: ^Expr
 	if is_static_path_expr(e.a) && e.b != nil && e.b.kind == .Literal && e.b.lit_num_raw == "" {
@@ -417,31 +416,21 @@ extract_sql_simple_compare :: proc(e: ^Expr, strict_columns: bool, out_alloc: ru
 		path_e, lit_e = e.b, e.a
 		op = flip_compare_op(op)
 	} else {
-		return {}, {}, false
+		return {}, false
 	}
 	lt := query.type_of(lit_e.literal)
 	if lt == .Null || lt == .Absent || lt == .Array || lt == .Object {
-		return {}, {}, false
+		return {}, false
 	}
 	ci0, uok := step_ci_uniform(path_e)
 	if !uok {
-		return {}, {}, false
+		return {}, false
 	}
 	cloned, cerr := slice.clone(path_e.steps, out_alloc)
 	if cerr != nil {
-		return {}, {}, false
+		return {}, false
 	}
-	cmp = {path = cloned, op = op, sql_nulls = true, strict_columns = strict_columns, ci = ci0, literal = lit_e.literal}
-	if lt == .Number && len(path_e.steps) == 1 {
-		if nm, is_name := path_e.steps[0].(tape.Name); is_name {
-			if iv, iok := query.as_i64(lit_e.literal); iok {
-				np = {active = true, field = string(nm), op = op, rhs_i64 = iv, rhs_f64 = f64(iv), rhs_is_int = true, sql_nulls = true, strict_columns = strict_columns, ci = ci0}
-			} else {
-				np = {active = true, field = string(nm), op = op, rhs_f64 = query.as_f64(lit_e.literal), rhs_is_int = false, sql_nulls = true, strict_columns = strict_columns, ci = ci0}
-			}
-		}
-	}
-	return cmp, np, true
+	return {path = cloned, op = op, sql_nulls = true, strict_columns = strict_columns, ci = ci0, literal = lit_e.literal}, true
 }
 
 @(private)

@@ -16,9 +16,6 @@ Column_Info :: struct {
 	path:                     string,
 	phys_type:                Physical_Type,
 	logical_type:             string,
-	converted:                Converted_Type,
-	logical:                  Logical_Type,
-	repetition:               Repetition_Type,
 	nullable:                 bool,
 	repeated:                 bool,
 	max_def:                  u32,
@@ -37,7 +34,6 @@ Column_Info :: struct {
 }
 
 Column_Chunk_Info :: struct {
-	path:                   string,
 	phys_type:              Physical_Type,
 	codec:                  Compression_Codec,
 	encodings:              []Encoding,
@@ -56,7 +52,6 @@ Column_Chunk_Info :: struct {
 }
 
 Row_Group_Info :: struct {
-	index:           int,
 	num_rows:        i64,
 	total_byte_size: i64,
 	compressed_size: i64,
@@ -67,7 +62,6 @@ Inspect_Info :: struct {
 	format_version:           i32,
 	created_by:               string,
 	num_rows:                 i64,
-	num_row_groups:           int,
 	total_compressed_bytes:   i64,
 	total_uncompressed_bytes: i64,
 	columns:                  []Column_Info,
@@ -94,7 +88,6 @@ inspect_destroy :: proc(info: ^Inspect_Info) {
 	delete(info.columns, a)
 	for rg in info.row_groups {
 		for cc in rg.columns {
-			delete(cc.path, a)
 			delete(cc.encodings, a)
 			delete(cc.min_value, a)
 			delete(cc.max_value, a)
@@ -116,18 +109,12 @@ Inspect_Ctx :: struct {
 
 @(private = "file", require_results)
 bump_inspect_steps :: #force_inline proc "contextless" (ctx: ^Inspect_Ctx, n: u64 = 1) -> tape.Error {
-	limit := ctx.budget.steps
-	if limit == 0 { return nil }
-	if n > max(u64) - ctx.steps || ctx.steps + n > limit {
-		return tape.Exceeded{at = 0, kind = .Steps}
-	}
-	ctx.steps += n
-	return nil
+	return tape.step_charge(&ctx.steps, ctx.budget.steps, n)
 }
 
 @(private = "file", require_results)
 charge_inspect_mem :: #force_inline proc "contextless" (ctx: ^Inspect_Ctx, add: u64) -> tape.Error {
-	return charge_thrift_mem(&ctx.mem_used, add, ctx.budget, 0)
+	return tape.charge_meta_mem(&ctx.mem_used, add, ctx.budget, 0)
 }
 
 @(private = "file", require_results)
@@ -199,7 +186,6 @@ inspect :: proc(
 	info = Inspect_Info{
 		format_version = meta.version,
 		num_rows       = meta.num_rows,
-		num_row_groups = len(meta.row_groups),
 		allocator      = allocator,
 	}
 	defer if err != nil {
@@ -260,9 +246,6 @@ inspect_build_columns :: proc(
 		col.path = join_dotted_path(ctx, leaf_paths[li]) or_return
 		col.phys_type = se.phys_type
 		col.logical_type = format_logical_type(ctx, se) or_return
-		col.converted = se.converted
-		col.logical = se.logical
-		col.repetition = se.repetition
 		col.nullable = lf.max_def > 0
 		col.repeated = lf.max_rep > 0
 		col.max_def = lf.max_def
@@ -430,7 +413,6 @@ inspect_build_row_groups :: proc(
 	for &rg, rgi in meta.row_groups {
 		bump_inspect_steps(ctx) or_return
 		rgi_out := &rgs[rgi]
-		rgi_out.index = rgi
 		rgi_out.num_rows = rg.num_rows
 		rgi_out.total_byte_size = rg.total_byte_size
 
@@ -444,7 +426,6 @@ inspect_build_row_groups :: proc(
 			for &cc, ci in rg.columns {
 				bump_inspect_steps(ctx) or_return
 				out_cc := &chunks[ci]
-				out_cc.path = clone_budgeted_str(ctx, info.columns[ci].path) or_return
 				if !cc.has_meta { continue }
 				cm := &cc.meta_data
 				out_cc.phys_type = cm.phys_type

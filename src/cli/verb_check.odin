@@ -29,15 +29,12 @@ report_empty_json_check :: proc(o: ^Options, ci_rep: ^CI_Report, bl_filter: ^Bas
 	if ci_rep != nil {
 		_ = ci_record_empty_json(ci_rep, disp)
 	} else if bl_filter != nil {
-		norm, nerr := ci_normalize_path(disp, alloc, bl_filter.base_dir)
-		if nerr != nil {
+		suppressed, oom := baseline_filter_match(bl_filter, disp, "parse.empty_input", "empty_input", "empty input", alloc)
+		if oom {
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return EXIT_RUNTIME
 		}
-		defer delete(norm, alloc)
-		fp_buf: [64]u8
-		fp := ci_compute_fingerprint({code = "parse.empty_input", file = norm, detail_key = "empty_input", message = "empty input"}, &fp_buf)
-		if baseline_filter_take(bl_filter, fp) { return EXIT_OK }
+		if suppressed { return EXIT_OK }
 		fmt.wprintf(stderr_w, "stury: parse error (%s): empty input\n", disp)
 	} else {
 		if disp == "<stdin>" && o.project_config != nil && o.project_config.loaded {
@@ -462,24 +459,7 @@ check_one_file :: proc(
 		e, _ = engine.entry_of_spec(sp)
 	}
 	eff_o := o^
-	if o.schema_table != "" && o.schema_file == "" && sc == nil {
-		if e.family == .Sheet {
-			if eff_o.sheet_in.sheet != "" && eff_o.sheet_in.selector != .Table {
-				fmt.wprintln(stderr_w, "stury: --table cannot be combined with --sheet, --range, or --defined-name")
-				return EXIT_USAGE, false
-			}
-			if eff_o.sheet_in.all_sheets {
-				fmt.wprintln(stderr_w, "stury: --table and --all-sheets are mutually exclusive")
-				return EXIT_USAGE, false
-			}
-			eff_o.sheet_in.sheet = o.schema_table
-			eff_o.sheet_in.selector = .Table
-			eff_o.schema_table = ""
-		} else {
-			fmt.wprintln(stderr_w, "stury: --table requires --schema <file> with a SQL DDL schema")
-			return EXIT_USAGE, false
-		}
-	}
+	if !apply_sheet_table_opt(&eff_o, o, sc, e, stderr_w) { return EXIT_USAGE, false }
 
 	caps := check_caps_of(o, e, single_file, qw, ci_rep, bl_filter)
 	cur_runner := runner
@@ -672,7 +652,7 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 	bf_ptr := &bf if basic_bl else nil
 
 	qw: Quarantine_Writer
-	if o.quarantine != "" && !quarantine_open(&qw, o.quarantine, stderr_w, alloc, len(o.redact_paths) > 0) {
+	if o.quarantine != "" && !quarantine_open(&qw, o.quarantine, stderr_w, len(o.redact_paths) > 0) {
 		return EXIT_USAGE
 	}
 	defer quarantine_close(&qw, stderr_w)
@@ -729,7 +709,7 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 		if ci_ptr != nil && ci_ptr.oom { break }
 		p, fpc := file_policy_ctx_resolve(o, raw_p, alloc, o.explain_config, stderr_w, for_fmt = false)
 		defer file_policy_ctx_destroy(&fpc)
-		sc, sc_ok := check_prepare_file_schema(&fpc, o, p, &sc_cache, nil, false, true, stdin_override, stderr_w, alloc)
+		sc, sc_ok := check_prepare_file_schema(&fpc, o, p, &sc_cache, nil, stdin_override, stderr_w, alloc)
 		if !sc_ok { return EXIT_USAGE }
 
 		is_last := fast_exit && pidx == len(paths) - 1 && len(o.filter_files) == 0
@@ -768,7 +748,7 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 		return baseline_finish_check(o, &ci_rep, &bl, bl_existed, false, false, unrecorded_worst, &osink, stderr_w, alloc)
 	}
 	if use_ci {
-		if ecode, eok := ci_report_finish_emit(&ci_rep, o.report, &osink, stderr_w, alloc); !eok { return ecode }
+		if ecode := ci_report_finish_emit(&ci_rep, o.report, &osink, stderr_w, alloc); ecode != EXIT_OK { return ecode }
 	}
 	if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
 	if !use_ci { print_bad_records_skipped(nil, stderr_w, u64(total_bad)) }

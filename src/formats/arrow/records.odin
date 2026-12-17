@@ -9,12 +9,6 @@ import "stury:lib/ops/build"
 // Decodes at most one `RecordBatch` into memory at a time, yielding row `tape.Document`s allocated
 // in `r.block` (reused across batch calls, bounded peak memory).
 
-// Predicate pushdown types for Arrow `Records` row pre-filtering.
-Col_Op :: tape.Col_Op
-Col_Value :: tape.Col_Value
-Col_Pred :: tape.Col_Pred
-Col_Filter :: tape.Col_Filter
-
 Records :: struct {
 	using records:      tape.Records,
 	spec:               Spec,
@@ -27,7 +21,7 @@ Records :: struct {
 	batch_idx:          int,
 	batch_end:          int,         // exclusive upper RecordBatch bound (-1 = all batches)
 	row_in_batch:       int,
-	filter:             ^Col_Filter, // optional borrowed pushdown filter (caller keeps alive)
+	filter:             ^tape.Col_Filter, // optional borrowed pushdown filter (caller keeps alive)
 	// Currently loaded single RecordBatch state (valid while iterating rows within `loaded_batch`).
 	loaded_batch:       int,
 	cur_backing:        []u8,
@@ -116,11 +110,11 @@ records_open :: proc(src: []u8, framing := tape.Framing.Elements, spec := Spec.F
 	return r
 }
 
-// Opens a streaming row reader over RecordBatches `[b_lo, b_hi)` (exclusive) with an optional borrowed `Col_Filter`.
+// Opens a streaming row reader over RecordBatches `[b_lo, b_hi)` (exclusive) with an optional borrowed `tape.Col_Filter`.
 records_open_range :: proc(
 	src: []u8,
 	b_lo, b_hi: int,
-	filter: ^Col_Filter = nil,
+	filter: ^tape.Col_Filter = nil,
 	framing := tape.Framing.Elements,
 	spec := Spec.File,
 	opts := Options{},
@@ -150,23 +144,8 @@ records_total_rows :: proc "contextless" (r: ^Records) -> u64 {
 // Returns the number of RecordBatches in `src` after running the same schema UTF-8 and duplicate-column checks as `records_scan`.
 @(require_results)
 batch_count :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := context.allocator) -> (count: int, err: tape.Error) {
-	if u8(spec) > u8(max(Spec)) {
-		return 0, tape.Bad_Option{"spec"}
-	}
-	info, merr := parse_metadata(src, spec, allocator, tape.read_depth(opts), opts.budget)
-	if merr != nil {
-		return 0, merr
-	}
+	_, info := open_meta(src, spec, opts, allocator) or_return
 	defer destroy_file_info(&info)
-	tolerated := false
-	if uerr := check_fields_utf8(info.schema.fields, .Invalid_Utf8 in opts.tolerate, &tolerated); uerr != nil {
-		return 0, uerr
-	}
-	if opts.dups == .Refuse {
-		if dup_at, has_dup := find_duplicate_column(&info.schema); has_dup {
-			return 0, fault_at(dup_at, .Duplicate_Column)
-		}
-	}
 	return len(info.batches), nil
 }
 
@@ -174,30 +153,9 @@ batch_count :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator :
 // and duplicate-column checks as `records_scan`.
 @(require_results)
 count_rows :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := context.allocator) -> (count: u64, err: tape.Error) {
-	if u8(spec) > u8(max(Spec)) {
-		return 0, tape.Bad_Option{"spec"}
-	}
-	info, merr := parse_metadata(src, spec, allocator, tape.read_depth(opts), opts.budget)
-	if merr != nil {
-		return 0, merr
-	}
+	_, info := open_meta(src, spec, opts, allocator) or_return
 	defer destroy_file_info(&info)
-	tolerated := false
-	if uerr := check_fields_utf8(info.schema.fields, .Invalid_Utf8 in opts.tolerate, &tolerated); uerr != nil {
-		return 0, uerr
-	}
-	if opts.dups == .Refuse {
-		if dup_at, has_dup := find_duplicate_column(&info.schema); has_dup {
-			return 0, fault_at(dup_at, .Duplicate_Column)
-		}
-	}
-	for &b in info.batches {
-		if b.length < 0 || u64(b.length) > max(u64) - count {
-			return 0, fault_at(b.body_offset, .Bad_Batch)
-		}
-		count += u64(b.length)
-	}
-	return count, nil
+	return u64(info.num_rows), nil
 }
 
 @(private)
@@ -322,6 +280,24 @@ records_load_batch :: proc(r: ^Records, bi: int, retire_prev: bool, keep_cols: [
 	return true
 }
 
+// Advances `r` past any finished batches; returns false when no more rows remain.
+@(private, require_results)
+records_advance_batch :: #force_inline proc "contextless" (r: ^Records) -> bool {
+	for r.batch_idx < r.batch_end && r.row_in_batch >= int(r.info.batches[r.batch_idx].length) {
+		r.batch_idx += 1
+		r.row_in_batch = 0
+	}
+	return r.batch_idx < r.batch_end
+}
+
+@(private, require_results)
+all_bools_true :: #force_inline proc "contextless" (s: []bool) -> bool {
+	for b in s {
+		if !b { return false }
+	}
+	return true
+}
+
 // Validates all rows across batches, recording any faulting record in `out` and counting every row in `r.index`.
 @(require_results)
 records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
@@ -332,16 +308,15 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	steps := u64(0)
 	scratch := make([dynamic]u8, allocator)
 	defer delete(scratch)
+	tmp := make([dynamic]u8, allocator)
+	defer delete(tmp)
 	zdec: zstd.Decoder
 	defer zstd.decoder_destroy(&zdec)
 
 	for r.batch_idx < r.batch_end {
 		rb := &r.info.batches[r.batch_idx]
 		for &fld, ci in r.info.schema.fields {
-			co := r.col_offs[ci]
-			ni := co.node_lo
-			bi := co.buf_lo
-			if err := validate_field_data(r.src, rb, &fld, &ni, &bi, lax_utf8, r.opts.budget, &steps, 2, &scratch, allocator, &zdec, r.opts.dups); err != nil {
+			if err := validate_field_data(r.src, rb, &fld, r.col_offs[ci], lax_utf8, r.opts.budget, &steps, &scratch, &tmp, allocator, &zdec, r.opts.dups); err != nil {
 				r.err, r.at = err, .Done
 				if len(out) > 0 {
 					out[0] = {lo = rb.body_offset, hi = rb.body_offset + rb.body_length, err = err}
@@ -383,12 +358,7 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 	if len(path) > 0 {
 		if cname, ok := path[0].(tape.Name); ok {
 			is_name = true
-			for &fld, ci in r.info.schema.fields {
-				if field_name_equals(&fld, string(cname)) {
-					col_idx = ci
-					if dups == .First { break }
-				}
-			}
+			col_idx = find_field_index(r.info.schema.fields, string(cname), dups)
 		}
 	}
 
@@ -396,82 +366,39 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 	bufs: []Buf_Span
 	defer delete(bufs, allocator)
 	bd: Batch_Data
+	steps := u64(0)
 
-	for filled < limit && r.batch_idx < r.batch_end {
+	for filled < limit && records_advance_batch(r) {
 		rb := &r.info.batches[r.batch_idx]
-		if r.row_in_batch >= int(rb.length) {
-			r.batch_idx += 1
-			r.row_in_batch = 0
-			continue
-		}
+		ans: tape.Span_Answer
 		if len(path) == 0 {
-			out[filled] = {lo = rb.body_offset, hi = rb.body_offset + rb.body_length}
-			answers[filled] = {lo = rb.body_offset, hi = rb.body_offset + rb.body_length, kind = .Object, outcome = .Found}
-			filled += 1
-			r.row_in_batch += 1
-			r.index += 1
-			continue
-		}
-		if rb.compression != .None {
+			ans = {lo = rb.body_offset, hi = rb.body_offset + rb.body_length, kind = .Object, outcome = .Found, tolerated = r.schema_tolerated}
+		} else if rb.compression != .None {
 			r.err, r.at = fault_at(rb.body_offset, .Unsupported_Compression), .Done
 			return filled
-		}
-		if !is_name {
-			out[filled] = {lo = rb.body_offset, hi = rb.body_offset + rb.body_length}
-			answers[filled] = {kind = .Object, outcome = .Wrong_Kind}
-			filled += 1
-			r.row_in_batch += 1
-			r.index += 1
-			continue
-		}
-		if col_idx < 0 {
-			out[filled] = {lo = rb.body_offset, hi = rb.body_offset + rb.body_length}
-			answers[filled] = {outcome = .Missing}
-			filled += 1
-			r.row_in_batch += 1
-			r.index += 1
-			continue
-		}
-
-		co := r.col_offs[col_idx]
-		if validated_bi != r.batch_idx {
-			// Map column buffers directly onto `r.src` (never a private slab) so `Span_Answer{lo, hi}` always indexes `r.src`.
-			if len(bufs) < len(rb.buffers) {
-				delete(bufs, allocator)
-				nbufs, berr := alloc_slice(Buf_Span, len(rb.buffers), allocator)
-				if berr != nil {
-					r.err, r.at = berr, .Done
+		} else if !is_name {
+			ans = {kind = .Object, outcome = .Wrong_Kind, tolerated = r.schema_tolerated}
+		} else if col_idx < 0 {
+			ans = {outcome = .Missing, tolerated = r.schema_tolerated}
+		} else {
+			co := r.col_offs[col_idx]
+			if validated_bi != r.batch_idx {
+				// Map column buffers directly onto `r.src` (never a private slab) so `Span_Answer{lo, hi}` always indexes `r.src`.
+				perr: tape.Error
+				bd, perr = prepare_single_column_uncompressed(r.src, rb, &r.info.schema.fields[col_idx], co, &bufs, lax_utf8, r.opts.dups, r.opts.budget, &steps, allocator)
+				if perr != nil {
+					r.err, r.at = perr, .Done
 					return filled
 				}
-				bufs = nbufs
+				validated_bi = r.batch_idx
 			}
-			for k in co.buf_lo ..< co.buf_lo + co.buf_n {
-				bdesc := rb.buffers[k]
-				bufs[k] = {lo = rb.body_offset + u64(bdesc.offset), n = u64(bdesc.length)} if bdesc.length > 0 else {}
-			}
-			bd = Batch_Data{
-				length      = rb.length,
-				body_offset = rb.body_offset,
-				compression = rb.compression,
-				nodes       = rb.nodes,
-				raw_bufs    = rb.buffers,
-				bufs        = bufs[:len(rb.buffers)],
-			}
-			if verr := validate_prepared_field(
-				r.src, &r.info.schema.fields[col_idx], &bd, co.node_lo, co.buf_lo,
-				check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = r.opts.dups, budget = r.opts.budget, allocator = allocator,
-			); verr != nil {
-				r.err, r.at = verr, .Done
+			ferr: tape.Error
+			ans, ferr = find_in_field(r.src, &r.info.schema.fields[col_idx], &bd, co.node_lo, co.buf_lo, r.row_in_batch, path[1:], dups, lax_utf8)
+			if ferr != nil {
+				r.err, r.at = ferr, .Done
 				return filled
 			}
-			bd.utf8_checked = !lax_utf8
-			validated_bi = r.batch_idx
-		}
-
-		ans, ferr := find_in_field(r.src, &r.info.schema.fields[col_idx], &bd, co.node_lo, co.buf_lo, r.row_in_batch, path[1:], dups, lax_utf8)
-		if ferr != nil {
-			r.err, r.at = ferr, .Done
-			return filled
+			ans.tolerated ||= r.schema_tolerated
 		}
 		out[filled] = {lo = rb.body_offset, hi = rb.body_offset + rb.body_length}
 		answers[filled] = ans
@@ -528,7 +455,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		}
 	}
 
-	pred_buf: [MAX_PUSHED_PREDS]Resolved_Col_Pred = ---
+	pred_buf: [tape.MAX_PUSHED_PREDS]Resolved_Col_Pred = ---
 	n_preds := 0
 	filter_rows := false
 	if r.filter != nil && len(r.filter.preds) > 0 {
@@ -546,20 +473,10 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		for rp in active_preds {
 			keep_cols[rp.col_idx] = true
 		}
-		all_kept := true
-		for k in keep_cols {
-			if !k { all_kept = false; break }
-		}
-		if all_kept {
-			all_cols = true
-		}
+		all_cols = all_bools_true(keep_cols)
 	}
 
-	for r.batch_idx < r.batch_end && r.row_in_batch >= int(r.info.batches[r.batch_idx].length) {
-		r.batch_idx += 1
-		r.row_in_batch = 0
-	}
-	if r.batch_idx < r.batch_end && r.loaded_batch == r.batch_idx && !build.keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
+	if records_advance_batch(r) && r.loaded_batch == r.batch_idx && !build.keep_cols_covered(r.cur_keep_cols, keep_cols, all_cols) {
 		if !records_load_batch(r, r.batch_idx, false, keep_cols, all_cols) {
 			return 0
 		}
@@ -569,20 +486,15 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	lax_utf8 := .Invalid_Utf8 in r.opts.tolerate
 	max_nodes := u64(r.opts.budget.nodes) if r.opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
 
-	if !r.info.schema.has_nested && demand != nil && !demand.deep && !demand.limited && !demand.facts && dups != .All && r.opts.budget.steps == 0 && is_fast_row_demand(demand) {
+	if !r.info.schema.has_nested && demand != nil && !demand.deep && !demand.limited && !demand.facts && dups != .All && r.opts.budget.steps == 0 && tape.demand_is_flat_row_fields(demand, 0) {
 		return records_scan_fast_flat(r, f, demand, out[:limit], docs[:limit], keep_cols, all_cols, dups, lax_utf8, max_nodes, balloc, active_preds, filter_rows)
 	}
 
 	max_depth := tape.read_depth(r.opts)
 	filled := 0
 
-	for filled < limit && r.batch_idx < r.batch_end {
+	for filled < limit && records_advance_batch(r) {
 		rb := &r.info.batches[r.batch_idx]
-		if r.row_in_batch >= int(rb.length) {
-			r.batch_idx += 1
-			r.row_in_batch = 0
-			continue
-		}
 		// Retire previous batch's slab if this `records_scan` call already emitted rows pointing into it.
 		if r.loaded_batch != r.batch_idx {
 			if !records_load_batch(r, r.batch_idx, filled > 0, keep_cols, all_cols) {

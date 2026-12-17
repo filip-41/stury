@@ -223,84 +223,26 @@ parallel_concatenated_records_agree_with_serial :: proc(t: ^testing.T) {
 	defer host.pool_destroy(&pool)
 	runner := &pool.runner
 
-	// 1. Validate parity (valid sequence + mid-stream fault + truncated tail).
-	{
-		rs := msgpack.records_open(src, .Concatenated, .Msgpack)
-		defer tape.destroy_records(&rs)
-		rp := msgpack.records_open(src, .Concatenated, .Msgpack, {runner = runner})
-		defer tape.destroy_records(&rp)
-		out_s, out_p: [16]tape.Record
-		ns := msgpack.records_validate(&rs, out_s[:])
-		np := msgpack.records_validate(&rp, out_p[:])
-		testing.expectf(t, ns == 0 && np == 0 && rs.err == nil && rp.err == nil && rs.index == N_RECS && rp.index == N_RECS, "validate valid: s=(%d,%v,%d) p=(%d,%v,%d)", ns, rs.err, rs.index, np, rp.err, rp.index)
-	}
+	// 1. Validate parity (valid sequence + mid-stream fault).
+	idx, verr := testkit.records_parallel_validate_agree(t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack), src, .Concatenated, runner, batch_size = 16, label = "valid")
+	testing.expectf(t, verr == nil && idx == N_RECS, "validate valid: idx=%d err=%v", idx, verr)
 	{
 		bad := make([]u8, len(src), context.temp_allocator)
 		copy(bad, src)
 		// Corrupt a string byte in the second half with invalid UTF-8 (`0xff`).
 		bad[len(bad) - 5] = 0xff
-		rs := msgpack.records_open(bad, .Concatenated, .Msgpack)
-		defer tape.destroy_records(&rs)
-		rp := msgpack.records_open(bad, .Concatenated, .Msgpack, {runner = runner})
-		defer tape.destroy_records(&rp)
-		out_s, out_p: [16]tape.Record
-		_ = msgpack.records_validate(&rs, out_s[:])
-		_ = msgpack.records_validate(&rp, out_p[:])
-		testing.expectf(t, rs.err != nil && rp.err == rs.err && rs.index == rp.index && rs.pos == rp.pos, "validate fault: s=(%v,%d,%d) p=(%v,%d,%d)", rs.err, rs.index, rs.pos, rp.err, rp.index, rp.pos)
+		_, ferr := testkit.records_parallel_validate_agree(t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack), bad, .Concatenated, runner, batch_size = 16, label = "fault")
+		testing.expect(t, ferr != nil)
 	}
 
 	// 2. Find parity across batches.
-	{
-		path := [?]tape.Step{tape.Name("id")}
-		rs := msgpack.records_open(src, .Concatenated, .Msgpack)
-		defer tape.destroy_records(&rs)
-		rp := msgpack.records_open(src, .Concatenated, .Msgpack, {runner = runner})
-		defer tape.destroy_records(&rp)
-		os, op: [512]tape.Record
-		as, ap: [512]tape.Span_Answer
-		total := 0
-		for {
-			ns := msgpack.records_find(&rs, path[:], os[:], as[:])
-			np := msgpack.records_find(&rp, path[:], op[:], ap[:])
-			testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err, "find batch: ns=%d np=%d", ns, np)
-			for i in 0 ..< ns {
-				testing.expect(t, os[i] == op[i] && as[i] == ap[i])
-			}
-			total += ns
-			if ns == 0 {
-				break
-			}
-		}
-		testing.expect_value(t, total, N_RECS)
-	}
+	p_id := [1]tape.Step{tape.Name("id")}
+	testing.expect_value(t, testkit.records_parallel_find_agree(t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack), src, .Concatenated, p_id[:], runner, 512, "mp"), N_RECS)
 
 	// 3. Scan parity across batches (with `ts` timestamp fact so `mark_dates` is verified too!).
-	{
-		p_id := [1]tape.Step{tape.Name("id")}
-		p_ts := [1]tape.Step{tape.Name("ts")}
-		dem, derr := msgpack.demand_of([][]tape.Step{p_id[:], p_ts[:]}, facts = true)
-		testing.expect_value(t, derr, nil)
-		defer msgpack.destroy(&dem)
-
-		rs := msgpack.records_open(src, .Concatenated, .Msgpack)
-		defer tape.destroy_records(&rs)
-		rp := msgpack.records_open(src, .Concatenated, .Msgpack, {runner = runner})
-		defer tape.destroy_records(&rp)
-		os, op: [512]tape.Record
-		ds, dp: [512]tape.Document
-		total := 0
-		for {
-			ns := msgpack.records_scan(&rs, &dem, os[:], ds[:])
-			np := msgpack.records_scan(&rp, &dem, op[:], dp[:])
-			testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err, "scan batch: ns=%d np=%d", ns, np)
-			for i in 0 ..< ns {
-				testing.expect(t, os[i] == op[i] && len(ds[i].nodes) == len(dp[i].nodes) && ds[i].present == dp[i].present && ds[i].flags == dp[i].flags)
-			}
-			total += ns
-			if ns == 0 {
-				break
-			}
-		}
-		testing.expect_value(t, total, N_RECS)
-	}
+	p_ts := [1]tape.Step{tape.Name("ts")}
+	dem, derr := msgpack.demand_of([][]tape.Step{p_id[:], p_ts[:]}, facts = true)
+	testing.expect_value(t, derr, nil)
+	defer msgpack.destroy(&dem)
+	testing.expect_value(t, testkit.records_parallel_scan_agree(t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack), src, .Concatenated, &dem, runner, 512, "mp"), N_RECS)
 }

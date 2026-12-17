@@ -12,7 +12,7 @@ import "stury:lib/schema/rules"
 @(private = "file")
 EDIT_DIST_MAX_LEN :: 96
 
-// Expands `ids`, keeps satisfiable branches, and appends into `out` up to `fc.max_branches`.
+// Expands `ids`, keeps satisfiable branches, and appends into `out`.
 // Returns `(added_any, became_open)`.
 @(private)
 filter_expand_into :: proc(fc: ^Filter_Checker, ids: []rules.Node_Index, out: ^[dynamic]Filter_Branch) -> (added_any, is_open: bool) {
@@ -24,28 +24,69 @@ filter_expand_into :: proc(fc: ^Filter_Checker, ids: []rules.Node_Index, out: ^[
 	}
 	for sb in sub {
 		if filter_branch_kinds(fc.desc, sb) == {} { continue }
-		added_any = true
-		if len(out^) >= fc.max_branches {
+		if len(out^) >= DEFAULT_FILTER_CHECK_BRANCHES {
 			fc.truncated = true
 			return true, true
 		}
-		append(out, sb)
+		if _, aerr := append(out, sb); aerr != nil {
+			fc.err = aerr
+			return true, true
+		}
+		added_any = true
 	}
 	return added_any, false
+}
+
+// Maximum valid array length allowed by conjunction `br` when bounded by `maxItems`, `items: false`,
+// or `unevaluatedItems: false` (without `contains` evaluation).
+@(private)
+filter_branch_max_len :: proc "contextless" (d: ^rules.Description, br: Filter_Branch) -> (max_len: int, bounded: bool) {
+	max_len = -1
+	has_items, has_eval_contains := false, false
+	for id in br {
+		if id < 0 || int(id) >= len(d.nodes) { continue }
+		n := &d.nodes[id]
+		if mi, has_mi := n.rules.max_items.?; has_mi {
+			clamped := int(min(mi, u64(max(int))))
+			if !bounded || clamped < max_len { max_len, bounded = clamped, true }
+		}
+		if n.array < 0 { continue }
+		arr := &d.arrays[n.array]
+		if arr.evaluates_contains && arr.contains != nil { has_eval_contains = true }
+		if arr.items != rules.NONE {
+			has_items = true
+			if is_false_node(d, arr.items) {
+				plen := len(arr.prefix)
+				if !bounded || plen < max_len { max_len, bounded = plen, true }
+			}
+		}
+	}
+	if !has_items && !has_eval_contains {
+		for id in br {
+			if id < 0 || int(id) >= len(d.nodes) { continue }
+			if ui, has_ui := d.nodes[id].unevaluated_items.?; has_ui && ui != rules.NONE && is_false_node(d, ui) {
+				plen := filter_max_prefix_len_in_branch(d, br)
+				if !bounded || plen < max_len { max_len, bounded = plen, true }
+			}
+		}
+	}
+	return max_len, bounded
 }
 
 // Resolves non-negative array index `idx` across conjunction `br`, appending child nodes to `child_ids`.
 @(private)
 filter_resolve_branch_index :: proc(d: ^rules.Description, br: Filter_Branch, idx: int, child_ids: ^[dynamic]rules.Node_Index) -> (oob: bool, oob_len: int) {
 	oob_len = -1
-	evaluated := false
+	evaluated, has_eval_contains := false, false
 	for id in br {
+		if id < 0 || int(id) >= len(d.nodes) { continue }
 		n := &d.nodes[id]
 		if mi, has_mi := n.rules.max_items.?; has_mi && u64(idx) >= mi {
 			return true, int(min(mi, u64(max(int))))
 		}
 		if n.array < 0 { continue }
 		arr := &d.arrays[n.array]
+		if arr.evaluates_contains && arr.contains != nil { has_eval_contains = true }
 		if idx < len(arr.prefix) {
 			evaluated = true
 			if pnode := arr.prefix[idx]; pnode != rules.NONE {
@@ -58,8 +99,9 @@ filter_resolve_branch_index :: proc(d: ^rules.Description, br: Filter_Branch, id
 			append_unique_node(child_ids, arr.items)
 		}
 	}
-	if !evaluated {
+	if !evaluated && !has_eval_contains {
 		for id in br {
+			if id < 0 || int(id) >= len(d.nodes) { continue }
 			if ui, has_ui := d.nodes[id].unevaluated_items.?; has_ui && ui != rules.NONE {
 				if is_false_node(d, ui) { return true, filter_max_prefix_len_in_branch(d, br) }
 				append_unique_node(child_ids, ui)
@@ -107,6 +149,7 @@ filter_collect_branch_object_values :: proc(fc: ^Filter_Checker, br: Filter_Bran
 	member_names := make([dynamic]string, 0, 8, fc.scratch)
 
 	for id in br {
+		if id < 0 || int(id) >= len(d.nodes) { continue }
 		n := &d.nodes[id]
 		if n.object < 0 { continue }
 		o := &d.objects[n.object]
@@ -148,7 +191,7 @@ filter_collect_branch_object_values :: proc(fc: ^Filter_Checker, br: Filter_Bran
 
 @(private)
 filter_expand_nodes :: proc(fc: ^Filter_Checker, ids: []rules.Node_Index) -> (out: []Filter_Branch, complete: bool) {
-	raw, ok := rules.branches(fc.desc, ids, choices = true, limit = fc.max_branches, allocator = fc.scratch, scratch = fc.scratch)
+	raw, ok := rules.branches(fc.desc, ids, choices = true, limit = DEFAULT_FILTER_CHECK_BRANCHES, allocator = fc.scratch, scratch = fc.scratch)
 	if !ok { return nil, false }
 	res, err := make([]Filter_Branch, len(raw), fc.scratch)
 	if err != nil { fc.err = err; return nil, false }
@@ -192,10 +235,9 @@ filter_branch_kinds :: proc "contextless" (d: ^rules.Description, ids: Filter_Br
 @(private)
 filter_state_kinds :: proc "contextless" (d: ^rules.Description, st: Filter_State) -> rules.Kinds {
 	if st.outer_array || st.kind == .Array_Of_Kinds { return {.Array} }
-	switch st.kind {
-	case .Any:            return rules.EVERY_KIND
-	case .Kinds:          return st.kinds
-	case .Array_Of_Kinds: return {.Array}
+	#partial switch st.kind {
+	case .Any:   return rules.EVERY_KIND
+	case .Kinds: return st.kinds
 	case .Branches:
 		k: rules.Kinds
 		for br in st.branches { k |= filter_branch_kinds(d, br) }
@@ -208,22 +250,27 @@ filter_state_kinds :: proc "contextless" (d: ^rules.Description, st: Filter_Stat
 filter_max_prefix_len_in_branch :: proc "contextless" (d: ^rules.Description, br: Filter_Branch) -> int {
 	best := 0
 	for id in br {
+		if id < 0 || int(id) >= len(d.nodes) { continue }
 		if n := &d.nodes[id]; n.array >= 0 { best = max(best, len(d.arrays[n.array].prefix)) }
 	}
 	return best
 }
 
-@(private = "file")
-append_unique_node :: proc(dst: ^[dynamic]rules.Node_Index, id: rules.Node_Index) {
-	if id != rules.NONE && !slice.contains(dst[:], id) { append(dst, id) }
-}
-
 @(private)
-filter_collect_branch_member_candidates :: proc(d: ^rules.Description, br: Filter_Branch, exclude: string, out: ^[dynamic]string) {
+filter_collect_branch_member_candidates :: proc(d: ^rules.Description, br: Filter_Branch, exclude: string, out: ^[dynamic]string, attributes := false) {
 	for id in br {
+		if id < 0 || int(id) >= len(d.nodes) { continue }
 		n := &d.nodes[id]
-		if n.object < 0 { continue }
-		for m in d.objects[n.object].members {
+		obj_idx: i32
+		if attributes {
+			ao, has_a := rules.node_attributes(n)
+			if !has_a { continue }
+			obj_idx = ao
+		} else {
+			if n.object < 0 { continue }
+			obj_idx = n.object
+		}
+		for m in d.objects[obj_idx].members {
 			if m.only_required || m.name == exclude || m.name == "" { continue }
 			if m.node != rules.NONE && is_false_node(d, m.node) { continue }
 			if !slice.contains(out[:], m.name) { append(out, m.name) }
@@ -239,6 +286,7 @@ ascii_lower :: #force_inline proc "contextless" (c: u8) -> u8 {
 }
 
 // Bounded Damerau-Levenshtein edit distance (transpositions cost 1); returns `> 96` when either input exceeds 96 bytes.
+@(private = "file")
 damerau_levenshtein :: proc "contextless" (a, b: string, fold_case: bool) -> int {
 	na, nb := len(a), len(b)
 	if na == 0 { return nb }
@@ -264,6 +312,20 @@ damerau_levenshtein :: proc "contextless" (a, b: string, fold_case: bool) -> int
 	return prev1[nb]
 }
 
+// Evaluates whether `cand` is a closer Damerau-Levenshtein match to `key` than `(best, best_ci, best_cs)`
+// within `max_dist`, updating `best_ci`/`best_cs` on improvement. Zero-alloc for streaming key scans.
+did_you_mean_better :: proc "contextless" (key, cand, best: string, max_dist: int, best_ci, best_cs: ^int) -> bool {
+	if len(cand) == 0 || len(cand) > EDIT_DIST_MAX_LEN || abs(len(key) - len(cand)) > max_dist { return false }
+	ci := damerau_levenshtein(key, cand, fold_case = true)
+	if ci > max_dist { return false }
+	cs := damerau_levenshtein(key, cand, fold_case = false)
+	if best == "" || ci < best_ci^ || (ci == best_ci^ && (cs < best_cs^ || (cs == best_cs^ && cand < best))) {
+		best_ci^, best_cs^ = ci, cs
+		return true
+	}
+	return false
+}
+
 // Closest candidate to `key` under Damerau-Levenshtein distance, or `""` if none is close.
 // When `max_dist <= 0`, uses a length-scaled threshold (1 for <=2, 2 for <=5, up to 3).
 did_you_mean :: proc "contextless" (key: string, candidates: []string, max_dist := 0) -> string {
@@ -271,13 +333,7 @@ did_you_mean :: proc "contextless" (key: string, candidates: []string, max_dist 
 	lim := max_dist if max_dist > 0 else (1 if len(key) <= 2 else (2 if len(key) <= 5 else min(3, len(key) / 2)))
 	best, best_ci, best_cs := "", lim + 1, lim + 2
 	for cand in candidates {
-		if len(cand) == 0 || len(cand) > EDIT_DIST_MAX_LEN || abs(len(key) - len(cand)) > lim { continue }
-		ci := damerau_levenshtein(key, cand, fold_case = true)
-		if ci > lim { continue }
-		cs := damerau_levenshtein(key, cand, fold_case = false)
-		if best == "" || ci < best_ci || (ci == best_ci && (cs < best_cs || (cs == best_cs && cand < best))) {
-			best, best_ci, best_cs = cand, ci, cs
-		}
+		if did_you_mean_better(key, cand, best, lim, &best_ci, &best_cs) { best = cand }
 	}
 	return best
 }
@@ -294,26 +350,37 @@ is_simple_ident :: proc "contextless" (s: string) -> bool {
 	return true
 }
 
+@(private = "file")
+append_step_label :: proc(sb: ^strings.Builder, lang: Filter_Lang, step: tape.Step, first_in_path := false) {
+	switch s in step {
+	case tape.Name:
+		if first_in_path && lang == .Sql {
+			if is_simple_ident(string(s)) { strings.write_string(sb, string(s)) } else { fmt.sbprintf(sb, "%q", string(s)) }
+			return
+		}
+		if first_in_path && lang == .Jq && !is_simple_ident(string(s)) { strings.write_byte(sb, '.') }
+		append_step_text(sb, step, bracket_quote = true)
+	case tape.Index:
+		if first_in_path && lang == .Jq { strings.write_byte(sb, '.') }
+		append_step_text(sb, step, bracket_quote = true)
+	case tape.Descend:
+		append_step_text(sb, step, bracket_quote = true)
+	case tape.All:
+		strings.write_string(sb, "[*]" if lang == .Jsonpath else (".[]" if first_in_path else "[]"))
+	case tape.Slice:
+		if first_in_path && lang == .Jq { strings.write_byte(sb, '.') }
+		strings.write_byte(sb, '[')
+		if s.lo != 0 || s.hi == nil { fmt.sbprintf(sb, "%d", s.lo) }
+		strings.write_byte(sb, ':')
+		if hi, ok := s.hi.?; ok { fmt.sbprintf(sb, "%d", hi) }
+		strings.write_byte(sb, ']')
+	}
+}
+
 @(private)
 filter_format_step_label :: proc(fc: ^Filter_Checker, step: tape.Step) -> string {
 	sb := strings.builder_make(0, 24, fc.scratch)
-	switch s in step {
-	case tape.Name:
-		name := string(s)
-		if is_simple_ident(name) { fmt.sbprintf(&sb, ".%s", name) } else { fmt.sbprintf(&sb, "[%q]", name) }
-	case tape.Index:
-		fmt.sbprintf(&sb, "[%d]", int(s))
-	case tape.All:
-		strings.write_string(&sb, "[*]" if fc.opts.lang == .Jsonpath else "[]")
-	case tape.Slice:
-		strings.write_byte(&sb, '[')
-		if s.lo != 0 || s.hi == nil { fmt.sbprintf(&sb, "%d", s.lo) }
-		strings.write_byte(&sb, ':')
-		if hi, ok := s.hi.?; ok { fmt.sbprintf(&sb, "%d", hi) }
-		strings.write_byte(&sb, ']')
-	case tape.Descend:
-		strings.write_string(&sb, "..")
-	}
+	append_step_label(&sb, fc.opts.lang, step)
 	return strings.to_string(sb)
 }
 
@@ -322,23 +389,7 @@ format_path :: proc(fc: ^Filter_Checker, steps: []tape.Step) -> string {
 	sb := strings.builder_make(0, 48, fc.scratch)
 	if fc.opts.lang == .Jsonpath { strings.write_byte(&sb, '$') }
 	for step, i in steps {
-		switch s in step {
-		case tape.Name:
-			name := string(s)
-			if fc.opts.lang == .Sql && i == 0 {
-				if is_simple_ident(name) { strings.write_string(&sb, name) } else { fmt.sbprintf(&sb, "%q", name) }
-			} else if is_simple_ident(name) { fmt.sbprintf(&sb, ".%s", name) } else if fc.opts.lang == .Jq && i == 0 { fmt.sbprintf(&sb, ".[%q]", name) } else { fmt.sbprintf(&sb, "[%q]", name) }
-		case tape.Index:
-			if fc.opts.lang == .Jq && i == 0 { strings.write_byte(&sb, '.') }
-			fmt.sbprintf(&sb, "[%d]", int(s))
-		case tape.All:
-			strings.write_string(&sb, "[*]" if fc.opts.lang == .Jsonpath else (".[]" if i == 0 else "[]"))
-		case tape.Slice:
-			if fc.opts.lang == .Jq && i == 0 { strings.write_byte(&sb, '.') }
-			strings.write_string(&sb, filter_format_step_label(fc, s))
-		case tape.Descend:
-			strings.write_string(&sb, "..")
-		}
+		append_step_label(&sb, fc.opts.lang, step, first_in_path = (i == 0))
 	}
 	if strings.builder_len(sb) == 0 { strings.write_byte(&sb, '.') }
 	return strings.to_string(sb)

@@ -249,8 +249,8 @@ arrow_range_filter_count_and_flat_chunk :: proc(t: ^testing.T) {
 	testing.expect_value(t, berr, nil)
 	testing.expect_value(t, nb, 3)
 
-	preds := [1]arrow.Col_Pred{{column = "id", op = .Ge, value = i64(45)}}
-	flt := arrow.Col_Filter{preds = preds[:], filter_rows = true}
+	preds := [1]tape.Col_Pred{{column = "id", op = .Ge, value = i64(45)}}
+	flt := tape.Col_Filter{preds = preds[:], filter_rows = true}
 	dem, derr := tape.demand_of({{tape.Name("id")}, {tape.Name("tag")}})
 	testing.expect_value(t, derr, nil)
 	defer tape.destroy(&dem)
@@ -271,8 +271,8 @@ arrow_range_filter_count_and_flat_chunk :: proc(t: ^testing.T) {
 	testing.expect_value(t, got, 15)
 
 	// Type-mismatched predicate (`tag > 10`) on UTF-8 column must be ignored conservatively.
-	mis_preds := [1]arrow.Col_Pred{{column = "tag", op = .Gt, value = i64(10)}}
-	mis_flt := arrow.Col_Filter{preds = mis_preds[:], filter_rows = true}
+	mis_preds := [1]tape.Col_Pred{{column = "tag", op = .Gt, value = i64(10)}}
+	mis_flt := tape.Col_Filter{preds = mis_preds[:], filter_rows = true}
 	r2 := arrow.records_open_range(ipc, 0, 3, &mis_flt, .Elements, .File)
 	defer tape.destroy_records(&r2)
 	got2 := 0
@@ -307,4 +307,56 @@ arrow_range_filter_count_and_flat_chunk :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, r3.err, nil)
 	testing.expect_value(t, total_flat, 60)
+
+	// `batch_count` and `count_rows` reject `opts.pieces != nil` cleanly.
+	pieces: tape.Pieces
+	_, bc_perr := arrow.batch_count(ipc, .File, {pieces = &pieces})
+	testing.expect_value(t, bc_perr, tape.Error(tape.Bad_Option{"pieces"}))
+	_, cr_perr := arrow.count_rows(ipc, .File, {pieces = &pieces})
+	testing.expect_value(t, cr_perr, tape.Error(tape.Bad_Option{"pieces"}))
+}
+
+@(test)
+arrow_scan_and_records_preserve_date_flags :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Build an Arrow IPC File with a Date32 column (`d`) and Int64 column (`id`).
+	sch := arrow.Schema{
+		fields = []arrow.Field{
+			{name = "id", kind = .Int, bit_width = 64, is_signed = true},
+			{name = "d",  kind = .Date, date_unit = .Day},
+		},
+	}
+	jdoc, jerr := json.build(transmute([]u8)string(`[{"id":1,"d":"2026-01-15"},{"id":2,"d":"2026-02-20"}]`))
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+	ipc, _, werr := arrow.write(&jdoc, .File, {}, {schema = &sch})
+	testing.expect_value(t, werr, nil)
+	defer delete(ipc)
+
+	// 1. `arrow.scan` (fast flat demand on Date column) sets `.Dates` & `present += {.Tag}`.
+	dem_d, derr := tape.demand_of({{tape.All{}, tape.Name("d")}})
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&dem_d)
+	sdoc, serr := arrow.scan(ipc, &dem_d, .File)
+	testing.expect_value(t, serr, nil)
+	defer tape.destroy(&sdoc)
+	testing.expect(t, .Dates in sdoc.flags && .Tag in sdoc.present)
+
+	// 2. `arrow.records_scan` (whole & fast flat row demand) sets `.Dates` & `present += {.Tag}`.
+	rec_w := arrow.records_open(ipc, .Elements, .File)
+	defer tape.destroy_records(&rec_w)
+	out: [4]tape.Record
+	docs: [4]tape.Document
+	nw := arrow.records_scan(&rec_w, nil, out[:], docs[:])
+	testing.expect_value(t, nw, 2)
+	testing.expect(t, .Dates in docs[0].flags && .Tag in docs[0].present)
+
+	rdem, rderr := tape.demand_of({{tape.Name("d")}})
+	testing.expect_value(t, rderr, nil)
+	defer tape.destroy(&rdem)
+	rec_p := arrow.records_open(ipc, .Elements, .File)
+	defer tape.destroy_records(&rec_p)
+	np := arrow.records_scan(&rec_p, &rdem, out[:], docs[:])
+	testing.expect_value(t, np, 2)
+	testing.expect(t, .Dates in docs[0].flags && .Tag in docs[0].present)
 }

@@ -129,41 +129,13 @@ hex5_u64_text :: proc "contextless" (dst, b: []u8, at: int) -> string #no_bounds
 // Converts hex integer `b[at:]` (<= `MAX_HEX_DIGITS`) to decimal limbs in `dst` (`len(dst) >= (len(b) - at) * 5 / 4 + 4`).
 @(private = "file")
 decimal_of_hex5 :: proc "contextless" (dst, b: []u8, at: int) -> int #no_bounds_check {
-	LIMB :: 1_000_000_000
 	limbs: [MAX_HEX_DIGITS / 7 + 2]u32 = ---
-	held := 1
-	limbs[0] = 0
+	d := spell.Dec_Limbs{limbs = limbs[:]}
 	for i := at; i < len(b); i += 1 {
-		carry := u64(spell.HEX_NIBBLE[b[i]])
-		for k in 0 ..< held {
-			v := u64(limbs[k]) * 16 + carry
-			limbs[k], carry = u32(v % LIMB), v / LIMB
-		}
-		if carry != 0 {
-			limbs[held] = u32(carry)
-			held += 1
-		}
+		_ = spell.dec_limbs_mul_add(&d, 16, u64(spell.HEX_NIBBLE[b[i]]))
 	}
-	n := 0
-	if b[0] == '-' && (held > 1 || limbs[0] != 0) {
-		dst[0] = '-'
-		n = 1
-	}
-	for k := held - 1; k >= 0; k -= 1 {
-		digits: [9]u8 = ---
-		v := limbs[k]
-		d := len(digits)
-		for {
-			d -= 1
-			digits[d] = '0' + u8(v % 10)
-			v /= 10
-			if v == 0 && (k == held - 1 || d == 0) {
-				break
-			}
-		}
-		n += copy(dst[n:], digits[d:])
-	}
-	return n
+	s, _ := spell.dec_limbs_text(&d, dst, b[0] == '-')
+	return len(s)
 }
 
 // The value of a JSON5 number outside JSON's grammar: a loose decimal, hex, `Infinity` or `NaN`.

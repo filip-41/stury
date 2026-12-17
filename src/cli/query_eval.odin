@@ -296,7 +296,7 @@ maybe_record_dropped_facts :: #force_inline proc(cfg: ^Render_Config, o: ^Option
 @(private = "file")
 ensure_serial_buffered_writer :: proc(sh: ^Shared_Query_State, w: ^Query_Worker, serial_msg, start_msg: string, started: bool) -> engine.Exec_Error {
 	if w != sh.serial_worker || w.alloc.procedure == nil {
-		w.err_msg = strings.clone(serial_msg, w.alloc)
+		if w.alloc.procedure != nil { w.err_msg = strings.clone(serial_msg, w.alloc) }
 		return .Write_Error
 	}
 	if !started {
@@ -394,7 +394,7 @@ cli_value_emit :: proc(
 		val_dropped: tape.Facts
 		balloc := sh.budget_alloc if sh.budget_alloc.procedure != nil else w.alloc
 		buf_yaml := e.family == .Yaml && sync.atomic_load(&cfg.docs_emitted) >= 1
-		ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, {} if buf_yaml else ew_w, int(sh.budget.depth), balloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped, to_render = cfg.to_render, render_opts = cfg.render_opts)
+		ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, {} if buf_yaml else ew_w, int(sh.budget.depth), balloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped)
 		if !ok {
 			defer delete(emsg, balloc)
 			if w.h.tainted { return .Tainted }

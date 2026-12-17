@@ -69,7 +69,7 @@ glob_match :: proc(p, s: string, ignore_case := DEFAULT_IGNORE_CASE) -> bool {
 						continue
 					}
 				} else if ce := class_end(p[pi:]) if p[pi] == '[' else 0; ce > 0 {
-					if s[si] != '/' && class_match(p[pi:], s[si], ignore_case) {
+					if s[si] != '/' && class_match(p[pi:pi + ce], s[si], ignore_case) {
 						pi += ce
 						si += 1
 						seg = false
@@ -148,7 +148,7 @@ class_end :: proc(p: string) -> int {
 
 @(private = "file", optimization_mode = "favor_size")
 class_match :: proc(p: string, c: byte, ignore_case: bool) -> bool {
-	end := class_end(p) - 1
+	end := len(p) - 1
 	negated := p[1] == '!' || p[1] == '^'
 	in_class := false
 	i := 1 + int(negated)
@@ -169,6 +169,7 @@ class_match :: proc(p: string, c: byte, ignore_case: bool) -> bool {
 			}
 			i += 1
 		}
+		if lo > hi { continue }
 		if lo <= c && c <= hi {
 			in_class = true
 		} else if ignore_case {
@@ -188,9 +189,9 @@ class_match :: proc(p: string, c: byte, ignore_case: bool) -> bool {
 }
 
 @(private, optimization_mode = "favor_size")
-glob_matches_dir_ancestor :: proc(g: Glob, rel: string, ignore_case: bool) -> bool {
+glob_matches_dir_ancestor :: proc(g: Glob, rel: string) -> bool {
 	for i := 0; i < len(rel); i += 1 {
-		if rel[i] == '/' && glob_matches(g, rel[:i], true, ignore_case) {
+		if rel[i] == '/' && glob_matches(g, rel[:i], true, DEFAULT_IGNORE_CASE) {
 			return true
 		}
 	}
@@ -218,23 +219,11 @@ cfg_dir_excluded :: proc(excludes: []Glob, cfg_rel: string) -> bool {
 }
 
 @(private, optimization_mode = "favor_size")
-cfg_file_excluded :: proc(excludes: []Glob, cfg_rel: string) -> bool {
-	#reverse for g in excludes {
+cfg_glob_list_matches :: proc(globs: []Glob, cfg_rel: string, fallback: bool) -> bool {
+	#reverse for g in globs {
 		if cfg_glob_matches_path(g, cfg_rel, false) { return !g.negated }
 	}
-	return false
-}
-
-@(private = "file", optimization_mode = "favor_size")
-cfg_file_included :: proc(includes: []Glob, cfg_rel: string) -> bool {
-	has_pos := false
-	for g in includes {
-		if !g.negated { has_pos = true; break }
-	}
-	#reverse for g in includes {
-		if cfg_glob_matches_path(g, cfg_rel, false) { return !g.negated }
-	}
-	return !has_pos
+	return fallback
 }
 
 @(private, optimization_mode = "favor_size")
@@ -245,24 +234,37 @@ has_positive_glob :: proc(globs: []Glob) -> bool {
 	return false
 }
 
+@(private)
+Cli_Glob_Hit :: enum u8 { None, Include, Exclude, Dir_Match }
+
 @(private, optimization_mode = "favor_size")
-walk_cli_globs_allow :: proc(globs: []Glob, rel: string, has_pos := true) -> bool {
+cli_glob_match_file :: proc(globs: []Glob, rel: string) -> Cli_Glob_Hit {
 	#reverse for g in globs {
 		if glob_matches(g, rel, false, DEFAULT_IGNORE_CASE) {
-			return !g.negated
+			return .Exclude if g.negated else .Include
 		}
-		if g.dir_only && !g.negated && glob_matches_dir_ancestor(g, rel, DEFAULT_IGNORE_CASE) {
-			return true
+		if g.dir_only && !g.negated && glob_matches_dir_ancestor(g, rel) {
+			return .Dir_Match
 		}
 	}
-	return !has_pos
+	return .None
 }
 
 @(private, optimization_mode = "favor_size")
-walk_match_filter_rel :: proc(cfg: ^Project_Config, cfg_rel: string) -> (idx: int, ok: bool) {
+walk_cli_globs_allow :: proc(globs: []Glob, rel: string, has_pos := true) -> bool {
+	switch cli_glob_match_file(globs, rel) {
+	case .Include, .Dir_Match: return true
+	case .Exclude:             return false
+	case .None:                return !has_pos
+	}
+	return false
+}
+
+@(private, optimization_mode = "favor_size")
+walk_match_filter_rel :: proc(cfg: ^Project_Config, cfg_rel: string, outside := false) -> (idx: int, ok: bool) {
 	if cfg == nil || !cfg.loaded || cfg_rel == "" { return -1, false }
 	#reverse for &fl, fi in cfg.filters {
-		if rule_matches_rel(fl.files, fl.exclude, cfg_rel, false) {
+		if rule_matches_rel(fl.files, fl.exclude, cfg_rel, outside) {
 			return fi, true
 		}
 	}
@@ -279,26 +281,45 @@ walk_match_named_filter :: proc(cfg: ^Project_Config, path: string, alloc: runti
 	defer delete(rel, alloc)
 	if outside && !cfg.explicit { return -1, false }
 	if _, _, is_rule_fmt := config_rule_format_for_rel(cfg, rel, outside); is_rule_fmt { return -1, false }
-	return walk_match_filter_rel(cfg, rel)
+	return walk_match_filter_rel(cfg, rel, outside)
 }
 
 @(private, optimization_mode = "favor_size")
-walk_reads :: proc(w: ^Walker, rel, name, cfg_rel: string) -> bool {
-	dir_matched := false
-	#reverse for g in w.globs {
-		if glob_matches(g, rel, false, DEFAULT_IGNORE_CASE) {
-			return !g.negated
-		}
-		if g.dir_only && !g.negated && glob_matches_dir_ancestor(g, rel, DEFAULT_IGNORE_CASE) {
-			dir_matched = true
-			break
-		}
+walk_file_format :: proc(w: ^Walker, name, cfg_rel: string) -> (sp: engine.Spec, fr: engine.Framing, ok: bool) {
+	if w.in_cfg_root {
+		sp, fr, ok = config_rule_format_for_rel(w.cfg, cfg_rel)
 	}
-	if w.includes && !dir_matched {
-		return false
+	if !ok {
+		sp, fr, ok = detect_path_format(name)
 	}
-	if !w.includes && w.in_cfg_root && w.cfg != nil && len(w.cfg.files.include) > 0 {
-		if !cfg_file_included(w.cfg.files.include, cfg_rel) {
+	return
+}
+
+@(private, optimization_mode = "favor_size")
+walk_reads :: proc(w: ^Walker, glob_hit: Cli_Glob_Hit, name, cfg_rel: string) -> bool {
+	if !walk_reads_pre(w, glob_hit, name, cfg_rel) { return false }
+	if w.accept_any_ext || glob_hit == .Include { return true }
+	sp, fr, ok := walk_file_format(w, name, cfg_rel)
+	return walk_reads_fmt_ok(w, sp, fr, ok)
+}
+
+@(private, optimization_mode = "favor_size")
+walk_reads_with_fmt :: proc(w: ^Walker, glob_hit: Cli_Glob_Hit, name, cfg_rel: string, sp: engine.Spec, fr: engine.Framing, fmt_ok: bool) -> bool {
+	if !walk_reads_pre(w, glob_hit, name, cfg_rel) { return false }
+	if w.accept_any_ext || glob_hit == .Include { return true }
+	return walk_reads_fmt_ok(w, sp, fr, fmt_ok)
+}
+
+@(private = "file", optimization_mode = "favor_size")
+walk_reads_pre :: proc(w: ^Walker, glob_hit: Cli_Glob_Hit, name, cfg_rel: string) -> bool {
+	switch glob_hit {
+	case .Include:   return true
+	case .Exclude:   return false
+	case .None:      if w.includes { return false }
+	case .Dir_Match:
+	}
+	if !w.includes && w.in_cfg_root && len(w.cfg.files.include) > 0 {
+		if !cfg_glob_list_matches(w.cfg.files.include, cfg_rel, !w.cfg_inc_pos) {
 			return false
 		}
 	}
@@ -312,21 +333,12 @@ walk_reads :: proc(w: ^Walker, rel, name, cfg_rel: string) -> bool {
 			return false
 		}
 	}
-	if w.accept_any_ext {
-		return true
-	}
-	sp: engine.Spec
-	fr: engine.Framing
-	ok := false
-	if w.in_cfg_root && w.cfg != nil {
-		sp, fr, ok = config_rule_format_for_rel(w.cfg, cfg_rel)
-	}
-	if !ok {
-		sp, fr, ok = detect_path_format(name)
-	}
-	if !ok {
-		return false
-	}
+	return true
+}
+
+@(private = "file", optimization_mode = "favor_size")
+walk_reads_fmt_ok :: proc(w: ^Walker, sp: engine.Spec, fr: engine.Framing, ok: bool) -> bool {
+	if !ok { return false }
 	if !w.has_from {
 		if w.seq {
 			fe, fok := engine.entry_of_spec(sp)
@@ -366,9 +378,9 @@ walk_matches_from :: proc(file_sp: engine.Spec, file_fr: engine.Framing, want_sp
 }
 
 @(private, optimization_mode = "favor_size")
-last_negated :: proc(globs: []Glob, rel: string, dir: bool, ignore_case: bool) -> bool {
+last_negated :: proc(globs: []Glob, rel: string) -> bool {
 	#reverse for g in globs {
-		if glob_matches(g, rel, dir, ignore_case) {
+		if glob_matches(g, rel, true, DEFAULT_IGNORE_CASE) {
 			return g.negated
 		}
 	}

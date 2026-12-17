@@ -24,7 +24,7 @@ SERVE_CHECK_FIELDS := [?]Serve_Field_Bit{
 
 @(private, optimization_mode = "favor_size")
 handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
-	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, "failed to inspect request", alloc)
+	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, alloc)
 	if !iok { return }
 	defer serve_obj_close(&it)
 
@@ -128,8 +128,7 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	defer locked_allocator_destroy(&bguard)
 
 	if !has_schema && !has_schema_file && !has_key {
-		ro := tape.Options{budget = eff_budget, dups = inp.dups, seed = tape.random_seed()}
-		if eff_budget.memory > 0 { ro.scratch = balloc }
+		ro := serve_read_opts(eff_budget, inp.dups, balloc)
 		if !serve_apply_sheet_opts(&inp.sheet_opts, from_spec, nil, &ro, w, id_raw, alloc) { return }
 		doc_h, dok := serve_acquire_doc(srv, doc, inp.has_data, inp.data_node, inp.has_file, inp.file_path, inp.has_from, from_spec, false, ro, eff_budget, &bguard, w, id_raw, balloc, alloc)
 		if !dok { return }
@@ -188,7 +187,7 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	engine.check_sink_init(&sink, balloc)
 	defer engine.check_sink_destroy(&sink)
 
-	chk_ro := tape.Options{budget = eff_budget, dups = inp.dups}
+	chk_ro := serve_read_opts(eff_budget, inp.dups, balloc)
 	if !serve_apply_sheet_opts(&inp.sheet_opts, from_spec, nil, &chk_ro, w, id_raw, alloc) { return }
 	chk_sheet_opts, _ := chk_ro.format.(tape.Sheet_Options)
 	chk_dsv_opts, _ := chk_ro.format.(tape.Dsv_Options)
@@ -197,8 +196,8 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		best_match   = true,
 		skip_formats = srv.o.no_formats,
 		budget       = eff_budget,
-		scratch      = balloc if eff_budget.memory > 0 else {},
-		seed         = tape.random_seed(),
+		scratch      = chk_ro.scratch,
+		seed         = chk_ro.seed,
 	}, &sink, balloc, dsv_opts = chk_dsv_opts, sheet_opts = chk_sheet_opts)
 	defer stury.destroy_check_result(&res)
 
@@ -227,23 +226,29 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			entries = entries[:max_errors]
 			truncated = true
 		}
-		me, owned_ptrs, me_ok := make_problem_entries(entries, alloc)
-		if !me_ok {
-			strings.builder_destroy(&sb)
-			serve_write_error(w, id_raw, "INTERNAL_ERROR", "out of memory formatting validation errors", alloc = alloc)
-			return
-		}
-		defer free_problem_entries(me, owned_ptrs, alloc)
-
-		for e, idx in me {
+		from_e, from_e_ok := engine.entry_of_spec(from_spec)
+		emit_place := from_e_ok && !from_e.binary && len(raw_data) > 0
+		for ce, idx in entries {
 			if idx > 0 { strings.write_byte(&sb, ',') }
-			ce := entries[idx]
-			msg := resolve_schema_error_msg(e, entries, idx, nil, alloc)
+			mk := model.map_rules_kind(ce.kind)
+			ptr, ptr_owned, ptr_ok := schema_problem_pointer(ce, mk, alloc)
+			if !ptr_ok {
+				strings.builder_destroy(&sb)
+				serve_write_error(w, id_raw, "INTERNAL_ERROR", "out of memory formatting validation errors", alloc = alloc)
+				return
+			}
+			defer if ptr_owned { delete(ptr, alloc) }
+			msg, mok := schema_error_msg_for(ce, mk, ptr, nil, alloc)
+			if !mok {
+				strings.builder_destroy(&sb)
+				serve_write_error(w, id_raw, "INTERNAL_ERROR", "out of memory formatting validation errors", alloc = alloc)
+				return
+			}
 			defer delete(msg, alloc)
 			strings.write_string(&sb, `{"pointer":`)
-			write_json_escaped_string(&sb, e.pointer)
+			write_json_escaped_string(&sb, ptr)
 			strings.write_string(&sb, `,"code":`)
-			write_json_escaped_string(&sb, model.error_code(e.kind))
+			write_json_escaped_string(&sb, model.error_code(mk))
 			if ce.keyword != "" {
 				strings.write_string(&sb, `,"keyword":`)
 				write_json_escaped_string(&sb, ce.keyword)
@@ -254,7 +259,7 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			}
 			strings.write_string(&sb, `,"message":`)
 			write_json_escaped_string(&sb, msg)
-			if ce.at != tape.NO_BYTE && len(raw_data) > 0 {
+			if emit_place && ce.at != tape.NO_BYTE {
 				pl := tape.offset_place(raw_data, nil, min(ce.at, u64(len(raw_data))))
 				if pl.line > 0 {
 					fmt.sbprintf(&sb, `,"line":%d,"col":%d`, pl.line, pl.col)

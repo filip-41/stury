@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:strconv"
 import "core:strings"
+import "stury:formats/html"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/css"
@@ -21,12 +22,10 @@ Css_Embed_Program :: struct {
 
 css_embed_provider :: proc "contextless" () -> query.Embed_Provider {
 	return {
-		compile       = css_embed_compile,
-		destroy       = css_embed_destroy,
-		compose_plan  = css_embed_compose_plan,
-		static_paths  = css_embed_static_paths,
-		output_prefix = css_embed_output_prefix,
-		run           = css_embed_run,
+		compile      = css_embed_compile,
+		destroy      = css_embed_destroy,
+		compose_plan = css_embed_compose_plan,
+		run          = css_embed_run,
 	}
 }
 
@@ -105,57 +104,6 @@ css_embed_compose_plan :: proc(_: rawptr, _: rawptr, _: query.Source_Demand, _: 
 		main      = query.whole_demand(facts = true, reason = .Whole_Op),
 		allocator = allocator,
 	}, true
-}
-
-@(private = "file")
-css_embed_static_paths :: proc(_: rawptr, _: rawptr, _: runtime.Allocator) -> ([]query.Demand_Path, runtime.Allocator_Error) {
-	return nil, nil
-}
-
-@(private = "file")
-css_embed_output_prefix :: proc(_: rawptr, _: rawptr, _: runtime.Allocator) -> ([]tape.Step, bool, runtime.Allocator_Error) {
-	return nil, false, nil
-}
-
-@(private = "file")
-ascii_eq_fold :: proc "contextless" (a, b: string, fold: bool) -> bool {
-	return spell.ascii_eq_fold(a, b) if fold else a == b
-}
-
-@(private = "file")
-is_html_void_tag :: proc "contextless" (tag: string) -> bool {
-	switch len(tag) {
-	case 2:
-		return ascii_eq_fold(tag, "br", true) || ascii_eq_fold(tag, "hr", true)
-	case 3:
-		return ascii_eq_fold(tag, "img", true) || ascii_eq_fold(tag, "col", true) || ascii_eq_fold(tag, "wbr", true)
-	case 4:
-		return ascii_eq_fold(tag, "area", true) || ascii_eq_fold(tag, "base", true) || ascii_eq_fold(tag, "link", true) || ascii_eq_fold(tag, "meta", true)
-	case 5:
-		return ascii_eq_fold(tag, "embed", true) || ascii_eq_fold(tag, "input", true) || ascii_eq_fold(tag, "param", true) || ascii_eq_fold(tag, "track", true)
-	case 6:
-		return ascii_eq_fold(tag, "source", true)
-	}
-	return false
-}
-
-@(private = "file")
-is_html_rawtext_tag :: proc "contextless" (tag: string) -> bool {
-	switch len(tag) {
-	case 3:
-		return ascii_eq_fold(tag, "xmp", true)
-	case 5:
-		return ascii_eq_fold(tag, "style", true)
-	case 6:
-		return ascii_eq_fold(tag, "script", true) || ascii_eq_fold(tag, "iframe", true)
-	case 7:
-		return ascii_eq_fold(tag, "noembed", true)
-	case 8:
-		return ascii_eq_fold(tag, "noframes", true)
-	case 9:
-		return ascii_eq_fold(tag, "plaintext", true)
-	}
-	return false
 }
 
 @(private = "file")
@@ -249,6 +197,12 @@ decode_scalar_into :: proc(doc: ^tape.Document, idx: tape.Node_Index, scratch: ^
 	t := doc.nodes[idx]
 	if t.kind == .Null || t.kind >= .Array {
 		return "", true
+	}
+	if t.kind == .True {
+		return "true", true
+	}
+	if t.kind == .False {
+		return "false", true
 	}
 	if t.kind == .String || t.kind == .Plain {
 		ds, st := tape.decode_text_into(doc, idx, scratch)
@@ -469,38 +423,25 @@ css_pup_json_elem :: proc(
 }
 
 @(private = "file")
-buf_put_str :: #force_inline proc(b: ^strings.Builder, s: string) -> bool {
-	_, err := append(&b.buf, ..transmute([]u8)s)
-	return err == nil
-}
-
-@(private = "file")
-buf_put_byte :: #force_inline proc(b: ^strings.Builder, c: u8) -> bool {
-	_, err := append(&b.buf, c)
-	return err == nil
-}
-
-@(private = "file")
-write_escaped_markup :: proc(b: ^strings.Builder, s: string, attr: bool) -> bool {
+append_markup_escaped :: proc(b: ^[dynamic]u8, s: string, attr, is_xml: bool) -> bool {
+	start := 0
 	for i in 0 ..< len(s) {
+		esc := ""
 		switch s[i] {
-		case '&':
-			if !buf_put_str(b, "&amp;") { return false }
-		case '<':
-			if !buf_put_str(b, "&lt;") { return false }
-		case '>':
-			if !buf_put_str(b, "&gt;") { return false }
-		case '"':
-			if attr {
-				if !buf_put_str(b, "&quot;") { return false }
-			} else {
-				if !buf_put_byte(b, '"') { return false }
-			}
-		case:
-			if !buf_put_byte(b, s[i]) { return false }
+		case '&':  esc = "&amp;"
+		case '<':  esc = "&lt;"
+		case '>':  esc = "&gt;"
+		case '"':  if attr { esc = "&quot;" }
+		case '\r': if is_xml { esc = "&#13;" }
+		case '\n': if attr && is_xml { esc = "&#10;" }
+		case '\t': if attr && is_xml { esc = "&#9;" }
 		}
+		if len(esc) == 0 { continue }
+		if i > start && jb_str(b, s[start:i]) != nil { return false }
+		if jb_str(b, esc) != nil { return false }
+		start = i + 1
 	}
-	return true
+	return start == len(s) || jb_str(b, s[start:]) == nil
 }
 
 @(private = "file")
@@ -511,17 +452,17 @@ Markup_Frame :: struct {
 }
 
 @(private = "file")
-emit_closing_tag :: proc(b: ^strings.Builder, doc: ^tape.Document, key_idx: tape.Node_Index, scratch_k: ^[dynamic]u8) -> bool {
+emit_closing_tag :: proc(b: ^[dynamic]u8, doc: ^tape.Document, key_idx: tape.Node_Index, scratch_k: ^[dynamic]u8) -> bool {
 	tag_str, tst := tape.decode_text_into(doc, key_idx, scratch_k)
 	if tst != .Ok {
 		return false
 	}
-	return buf_put_str(b, "</") && buf_put_str(b, tag_str) && buf_put_byte(b, '>')
+	return jb_str(b, "</") == nil && jb_str(b, tag_str) == nil && jb_byte(b, '>') == nil
 }
 
 @(private = "file")
 markup_open_elem :: proc(
-	b: ^strings.Builder,
+	b: ^[dynamic]u8,
 	doc: ^tape.Document,
 	key_idx: tape.Node_Index,
 	val_idx: tape.Node_Index,
@@ -537,10 +478,10 @@ markup_open_elem :: proc(
 	if tst != .Ok {
 		return {}, false, false
 	}
-	void_elem := is_html && is_html_void_tag(tag_str)
-	rawtext := is_html && is_html_rawtext_tag(tag_str)
+	void_elem := is_html && html.is_void_ci(tag_str)
+	rawtext := is_html && html.is_raw_ci(tag_str)
 
-	if !buf_put_byte(b, '<') || !buf_put_str(b, tag_str) {
+	if jb_byte(b, '<') != nil || jb_str(b, tag_str) != nil {
 		return {}, false, false
 	}
 	for f in tape.facts_of(doc, val_idx) {
@@ -552,30 +493,30 @@ markup_open_elem :: proc(
 		if nst != .Ok { return {}, false, false }
 		aval, vst := tape.decode_text_into(doc, vt, scratch_v)
 		if vst != .Ok { return {}, false, false }
-		if !buf_put_byte(b, ' ') || !buf_put_str(b, aname) || !buf_put_str(b, `="`) {
+		if jb_byte(b, ' ') != nil || jb_str(b, aname) != nil || jb_str(b, `="`) != nil {
 			return {}, false, false
 		}
-		if !write_escaped_markup(b, aval, true) || !buf_put_byte(b, '"') {
+		if !append_markup_escaped(b, aval, true, !is_html) || jb_byte(b, '"') != nil {
 			return {}, false, false
 		}
 	}
 
 	if void_elem {
-		return {}, false, buf_put_byte(b, '>')
+		return {}, false, jb_byte(b, '>') == nil
 	}
 
 	vnode := doc.nodes[val_idx]
 	if vnode.kind == .Null {
 		if !is_html {
-			return {}, false, buf_put_str(b, "/>")
+			return {}, false, jb_str(b, "/>") == nil
 		}
-		if !buf_put_byte(b, '>') {
+		if jb_byte(b, '>') != nil {
 			return {}, false, false
 		}
 		return {}, false, emit_closing_tag(b, doc, key_idx, scratch_k)
 	}
 
-	if !buf_put_byte(b, '>') {
+	if jb_byte(b, '>') != nil {
 		return {}, false, false
 	}
 	if vnode.kind == .Object {
@@ -591,9 +532,9 @@ markup_open_elem :: proc(
 			return {}, false, false
 		}
 		if rawtext {
-			if !buf_put_str(b, ts) { return {}, false, false }
+			if jb_str(b, ts) != nil { return {}, false, false }
 		} else {
-			if !write_escaped_markup(b, ts, false) { return {}, false, false }
+			if !append_markup_escaped(b, ts, false, !is_html) { return {}, false, false }
 		}
 	}
 	return {}, false, emit_closing_tag(b, doc, key_idx, scratch_k)
@@ -601,7 +542,7 @@ markup_open_elem :: proc(
 
 @(private = "file")
 serialize_elem_markup :: proc(
-	b: ^strings.Builder,
+	b: ^[dynamic]u8,
 	h: ^query.Heap,
 	doc: ^tape.Document,
 	root_key: tape.Node_Index,
@@ -630,7 +571,7 @@ serialize_elem_markup :: proc(
 		case .Text:
 			ts, dok := decode_scalar_into(doc, child_val, scratch_v)
 			if !dok { return fail_mem(h) }
-			wrote := buf_put_str(b, ts) if top.rawtext else write_escaped_markup(b, ts, false)
+			wrote := jb_str(b, ts) == nil if top.rawtext else append_markup_escaped(b, ts, false, !is_html)
 			if !wrote { return fail_mem(h) }
 		case .Child:
 			if len(stack) > max_depth {
@@ -724,10 +665,11 @@ css_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed
 	defer delete(scratch_k)
 	defer delete(scratch_v)
 
-	html_buf: strings.Builder
-	html_buf.buf.allocator = alloc
-	defer strings.builder_destroy(&html_buf)
+	html_buf: [dynamic]u8
+	html_buf.allocator = alloc
+	defer delete(html_buf)
 
+	is_html := d.doc.format != nil && d.doc.format.options == .Html
 	emitted: u64
 	for match in found.matches {
 		if step_end := embed_check_step(req); step_end != .Done {
@@ -749,16 +691,14 @@ css_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed
 		case .Attr:
 			emit_this = false
 			facts_slice := tape.facts_of(&d.doc, match.value)
-			base_fi := u32(0)
-			if len(facts_slice) > 0 && len(d.doc.facts) > 0 {
-				base_fi = u32((uintptr(raw_data(facts_slice)) - uintptr(raw_data(d.doc.facts))) / size_of(tape.Fact))
-			}
+			base_fi := tape.facts_base_index(&d.doc, facts_slice)
 			for f, f_off in facts_slice {
 				if f.kind != .Attribute { continue }
 				kt, vt := tape.attribute(&d.doc, f)
 				aname, nst := tape.decode_text_into(&d.doc, kt, &scratch_k)
 				if nst != .Ok { return fail_mem(h) }
-				if ascii_eq_fold(aname, prog.display.attr, opts.fold) {
+				matched := spell.ascii_eq_fold(aname, prog.display.attr) if opts.fold else aname == prog.display.attr
+				if matched {
 					v, st = query.fact_token_text_value(h, d, vt, base_fi + u32(f_off))
 					emit_this = true
 					break
@@ -778,11 +718,11 @@ css_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed
 			if match.value == 0 || d.doc.nodes[match.value - 1].role != .Key {
 				return .Failed
 			}
-			strings.builder_reset(&html_buf)
-			if hend := serialize_elem_markup(&html_buf, h, &d.doc, match.value - 1, match.value, opts.fold, &scratch_k, &scratch_v, req); hend != .Done {
+			clear(&html_buf)
+			if hend := serialize_elem_markup(&html_buf, h, &d.doc, match.value - 1, match.value, is_html, &scratch_k, &scratch_v, req); hend != .Done {
 				return hend
 			}
-			v, st = query.copy_text_origin(h, d, match.value, strings.to_string(html_buf))
+			v, st = query.copy_text_origin(h, d, match.value, string(html_buf[:]))
 		}
 
 		if !emit_this {

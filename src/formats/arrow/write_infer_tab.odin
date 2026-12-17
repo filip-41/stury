@@ -47,6 +47,8 @@ infer_uniform_tabular_col :: proc(
 		if has_dates {
 			dst.date_kind, _ = ops_write.columnar_node_date_kind(doc, at, key_scratch)
 		}
+		at += stride
+		k += 1
 		for k < nrows {
 			tk := nodes[at].kind
 			if tk == .String || tk == .Plain {
@@ -72,6 +74,8 @@ infer_uniform_tabular_col :: proc(
 
 	case .True, .False:
 		dst.kind, dst.seen = .Boolean, true
+		at += stride
+		k += 1
 		for k < nrows {
 			tk := nodes[at].kind
 			if tk == .True || tk == .False {
@@ -91,6 +95,8 @@ infer_uniform_tabular_col :: proc(
 
 	case .Bytes:
 		dst.kind, dst.seen = .Binary, true
+		at += stride
+		k += 1
 		for k < nrows {
 			tk := nodes[at].kind
 			if tk == .Bytes {
@@ -168,8 +174,8 @@ infer_uniform_tabular_col :: proc(
 
 		dst.nullable = nullable
 		dst.num = domain
-		dst.seen = domain != .None
-		dst.kind = .Double if domain == .Float else (.Int64 if domain != .None else .Null)
+		dst.seen = true
+		dst.kind = .Double if domain == .Float else .Int64
 		return nil
 	}
 

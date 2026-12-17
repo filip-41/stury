@@ -133,7 +133,7 @@ pass_run :: proc(
 				return .Ended
 			}
 			when STRICT {
-				if b == 0xcb && double_fits_single(u64(intrinsics.unaligned_load((^u64be)(raw_data(src)[i + 1:])))) {
+				if b == 0xcb && binary.double_fits_single(u64(intrinsics.unaligned_load((^u64be)(raw_data(src)[i + 1:])))) {
 					return .Ended
 				}
 			}

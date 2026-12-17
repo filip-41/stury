@@ -81,14 +81,6 @@ string_item :: proc "contextless" (src: []u8, i: u64, major: u8, tolerate: bool,
 		return
 	}
 	s.lo, s.n, s.end, s.spelling = i + hl, arg, i + hl + arg, head_spelling(hl)
-	if major == 3 && !spell.ascii_16(src, s.lo, arg) {
-		bad, lax := spell.text_scan(src, s.lo, arg, tolerate)
-		if bad >= 0 {
-			s.fault = fault(i + hl + u64(bad), .Bad_Char, .Invalid_Utf8)
-		} else if lax {
-			s.spelling |= tape.SPELLING_DECODE | tape.SPELLING_LAX
-		}
-	}
 	return
 }
 
@@ -109,4 +101,27 @@ one_chunk :: #force_no_inline proc "contextless" (src: []u8, i: u64, major: u8) 
 		return 0
 	}
 	return head + arg + 2
+}
+
+// Skips an indefinite-length byte or text string of `major` starting at `i` within `src[:lim]`.
+@(private)
+skip_indef_string :: #force_inline proc "contextless" (src: []u8, i, lim: u64, major: u8) -> (end: u64, ok: bool) {
+	pos := i + 1
+	for {
+		if pos >= lim {
+			return 0, false
+		}
+		if src[pos] == 0xff {
+			return pos + 1, true
+		}
+		cai := src[pos] & 31
+		if src[pos] >> 5 != major || cai > 27 {
+			return 0, false
+		}
+		arg, hl, rok := read_head(src[:lim], pos, cai)
+		if !rok || arg > lim - pos - hl {
+			return 0, false
+		}
+		pos += hl + arg
+	}
 }

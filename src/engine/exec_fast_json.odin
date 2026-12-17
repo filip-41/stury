@@ -22,9 +22,6 @@ Fast_Json_Frame :: struct {
 // formatting normalizes or escapes differently from the authored source bytes.
 @(private)
 has_noncanonical_json_bytes :: proc "contextless" (b: []u8) -> bool {
-	if len(b) == 0 {
-		return false
-	}
 	if kernel.index_byte(b, 0x7f) >= 0 {
 		return true
 	}
@@ -42,12 +39,18 @@ has_noncanonical_json_bytes :: proc "contextless" (b: []u8) -> bool {
 	return false
 }
 
+@(private = "file")
+fast_json_doc_eligible :: #force_inline proc "contextless" (doc: ^tape.Document) -> bool {
+	return doc != nil && doc.format != nil && doc.format.id == tape.FORMAT_ID_JSON &&
+		doc.partial == nil && doc.flags & {.Tolerated, .Held, .Stopped, .Cut} == {}
+}
+
 @(private)
 can_fast_json_doc :: proc "contextless" (dec: ^Decision, doc: ^tape.Document, mode: Fast_Json_Mode, opts: ^Exec_Options) -> bool {
-	if mode == .None || .Fast_Json_Emit not_in dec.entry.caps || opts.read.tolerate != {} || opts.read.budget != {} || opts.max_bytes != 0 || opts.read.dups == .All {
+	if mode == .None || .Fast_Json_Emit not_in dec.entry.caps || opts.read.tolerate != {} || opts.read.budget != {} || opts.read.dups == .All {
 		return false
 	}
-	if dec.keep_facts || dec.keep_origins || doc.format == nil || doc.flags & {.Tolerated, .Held, .Stopped, .Cut} != {} || len(doc.nodes) == 0 {
+	if dec.keep_facts || dec.keep_origins || !fast_json_doc_eligible(doc) || len(doc.nodes) == 0 {
 		return false
 	}
 	root := doc.nodes[0]
@@ -69,12 +72,47 @@ append_spaces :: #force_inline proc(out: ^[dynamic]u8, n: int) -> runtime.Alloca
 	return nil
 }
 
-@(private = "file")
+@(private)
 is_canonical_json_str :: #force_inline proc "contextless" (raw: []u8, spelling: u16) -> bool {
 	if spelling & tape.SPELLING_DECODE != 0 {
 		return !has_noncanonical_json_bytes(raw)
 	}
 	return kernel.index_byte(raw, 0x7f) < 0
+}
+
+@(private)
+check_record_obj_key :: #force_inline proc "contextless" (
+	src: []u8,
+	t: tape.Token,
+	obj_keys: []tape.Token,
+	key_start: int,
+	key_count: ^int,
+	key_bloom: ^u64,
+) -> (dup: bool) #no_bounds_check {
+	h := u32(t.n) * 0x9e3779b1
+	if t.n > 0 {
+		h ~= u32(src[t.lo]) * 0x85ebca6b ~ u32(src[t.lo + u64(t.n) - 1]) * 0xc2b2ae35
+	}
+	bit := u64(1) << (h & 63)
+	if intrinsics.expect(key_bloom^ & bit != 0, false) {
+		kraw := src[t.lo:][:t.n]
+		for k in obj_keys[key_start:key_count^] {
+			if k.n == t.n && (t.n == 0 || runtime.memory_compare(raw_data(src[k.lo:]), raw_data(kraw), int(t.n)) == 0) {
+				return true
+			}
+		}
+	}
+	key_bloom^ |= bit
+	obj_keys[key_count^] = t
+	key_count^ += 1
+	return false
+}
+
+@(private = "file")
+Fast_Json_Check :: enum u8 {
+	Prechecked,    // whole strict JSON doc: bloom dedup, strings/numbers already canonical
+	Bloom_Subtree, // strict JSON subtree: bloom dedup + canonical string/number checks
+	Full_Node,     // arbitrary node: `tape.children` dedup + canonical string/number checks
 }
 
 @(private = "file")
@@ -86,12 +124,14 @@ append_fast_json_impl :: #force_inline proc(
 	append_nl: bool,
 	index: ^tape.Doc_Index,
 	alloc: runtime.Allocator,
-	$PRECHECKED: bool,
+	$CHECK: Fast_Json_Check,
 ) -> bool #no_bounds_check {
+	USE_BLOOM :: CHECK != .Full_Node
+	CHECK_CANON :: CHECK != .Prechecked
 	saved := len(buf)
 	frames: [64]Fast_Json_Frame = ---
 	depth := 0
-	when PRECHECKED {
+	when USE_BLOOM {
 		_ = index
 		_ = alloc
 		obj_keys: [64]tape.Node = ---
@@ -107,7 +147,7 @@ append_fast_json_impl :: #force_inline proc(
 		for depth > 0 && idx >= frames[depth - 1].end_idx {
 			depth -= 1
 			f := &frames[depth]
-			when PRECHECKED {
+			when USE_BLOOM {
 				if f.is_obj { key_count = f.key_start }
 			}
 			if pretty {
@@ -136,29 +176,15 @@ append_fast_json_impl :: #force_inline proc(
 		if t.role == .Key {
 			if depth <= 0 || !frames[depth - 1].is_obj { resize(buf, saved); return false }
 			top := &frames[depth - 1]
-			when PRECHECKED {
-				if intrinsics.expect(key_count >= len(obj_keys), false) { resize(buf, saved); return false }
-				h := u32(t.n) * 0x9e3779b1
-				if t.n > 0 {
-					h ~= u32(src[t.lo]) * 0x85ebca6b ~ u32(src[t.lo + u64(t.n) - 1]) * 0xc2b2ae35
-				}
-				bit := u64(1) << (h & 63)
-				if intrinsics.expect(top.key_bloom & bit != 0, false) {
-					kraw := src[t.lo:][:t.n]
-					for k in obj_keys[top.key_start:key_count] {
-						if k.n == t.n && (t.n == 0 || runtime.memory_compare(raw_data(src[k.lo:]), raw_data(kraw), int(t.n)) == 0) {
-							resize(buf, saved)
-							return false
-						}
-					}
-				}
-				top.key_bloom |= bit
-				obj_keys[key_count] = t
-				key_count += 1
-				raw := src[t.lo:][:t.n]
-			} else {
-				raw := src[t.lo:][:t.n]
+			raw := src[t.lo:][:t.n]
+			when CHECK_CANON {
 				if !is_canonical_json_str(raw, t.spelling) { resize(buf, saved); return false }
+			}
+			when USE_BLOOM {
+				if intrinsics.expect(key_count >= len(obj_keys), false) || check_record_obj_key(src, t, obj_keys[:], top.key_start, &key_count, &top.key_bloom) {
+					resize(buf, saved)
+					return false
+				}
 			}
 			if _, aerr := append(buf, '"'); aerr != nil { resize(buf, saved); return false }
 			if _, aerr := append(buf, ..raw); aerr != nil { resize(buf, saved); return false }
@@ -175,13 +201,13 @@ append_fast_json_impl :: #force_inline proc(
 		case .True:
 			if _, aerr := append(buf, "true"); aerr != nil { resize(buf, saved); return false }
 		case .Number:
-			when !PRECHECKED {
+			when CHECK_CANON {
 				if t.spelling & (tape.SPELLING_DECODE | tape.NUMBER_KIND) != 0 { resize(buf, saved); return false }
 			}
 			if _, aerr := append(buf, ..src[t.lo:][:t.n]); aerr != nil { resize(buf, saved); return false }
 		case .String:
 			raw := src[t.lo:][:t.n]
-			when !PRECHECKED {
+			when CHECK_CANON {
 				if !is_canonical_json_str(raw, t.spelling) { resize(buf, saved); return false }
 			}
 			if _, aerr := append(buf, '"'); aerr != nil { resize(buf, saved); return false }
@@ -193,7 +219,7 @@ append_fast_json_impl :: #force_inline proc(
 			if t.n <= 1 {
 				if _, aerr := append(buf, "{}" if is_obj else "[]"); aerr != nil { resize(buf, saved); return false }
 			} else {
-				when !PRECHECKED {
+				when !USE_BLOOM {
 					if is_obj && (t.spelling & tape.MAX_CHILDREN) != 1 {
 						c, p, cerr := tape.children(reader, tape.Node_Index(idx), alloc)
 						unique := cerr == nil && p == .Found && c.once && c.keys_n == 0
@@ -203,7 +229,7 @@ append_fast_json_impl :: #force_inline proc(
 				}
 				if depth >= len(frames) { resize(buf, saved); return false }
 				if _, aerr := append(buf, '{' if is_obj else '['); aerr != nil { resize(buf, saved); return false }
-				frames[depth] = {end_idx = idx + int(t.n), key_start = key_count when PRECHECKED else 0, is_obj = is_obj}
+				frames[depth] = {end_idx = idx + int(t.n), key_start = key_count when USE_BLOOM else 0, is_obj = is_obj}
 				depth += 1
 			}
 		case:
@@ -238,7 +264,22 @@ append_fast_json_doc :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Docu
 	if non_zero_reserve(buf, len(buf) + max(est, 16)) != nil {
 		return false
 	}
-	return append_fast_json_impl(buf, doc, 0, len(doc.nodes), mode, append_nl, nil, {}, true)
+	return append_fast_json_impl(buf, doc, 0, len(doc.nodes), mode, append_nl, nil, {}, .Prechecked)
+}
+
+// Single-pass compact JSON serializer for a strict-JSON container subtree (stack bloom dedup,
+// canonical string/number check, zero extra allocations). Restores `buf` and returns false on fallback.
+@(private)
+append_fast_json_subtree :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Document, root: tape.Node_Index) -> bool #no_bounds_check {
+	if doc.format == nil || doc.format.id != tape.FORMAT_ID_JSON || .Held in doc.flags {
+		return false
+	}
+	t0 := doc.nodes[root]
+	end_idx := int(root) + int(t0.n)
+	if end_idx > len(doc.nodes) || end_idx <= int(root) {
+		return false
+	}
+	return append_fast_json_impl(buf, doc, int(root), end_idx, .Compact, false, nil, {}, .Bloom_Subtree)
 }
 
 // Single-pass strict JSON serializer for a document subtree (`Compact` or `Pretty2`) without
@@ -253,8 +294,7 @@ append_fast_json_node :: #force_no_inline proc(
 	index: ^tape.Doc_Index = nil,
 	alloc := context.allocator,
 ) -> bool #no_bounds_check {
-	if mode == .None || doc == nil || doc.format == nil || doc.format.id != tape.FORMAT_ID_JSON || doc.partial != nil ||
-	   doc.flags & {.Tolerated, .Held, .Stopped, .Cut} != {} || root_idx < 0 || root_idx >= len(doc.nodes) {
+	if mode == .None || !fast_json_doc_eligible(doc) || root_idx < 0 || root_idx >= len(doc.nodes) {
 		return false
 	}
 	root := doc.nodes[root_idx]
@@ -265,17 +305,16 @@ append_fast_json_node :: #force_no_inline proc(
 	if end_idx > len(doc.nodes) || end_idx <= root_idx {
 		return false
 	}
-	return append_fast_json_impl(buf, doc, root_idx, end_idx, mode, append_nl, index, alloc, false)
+	return append_fast_json_impl(buf, doc, root_idx, end_idx, mode, append_nl, index, alloc, .Full_Node)
 }
 
 @(private)
 emit_fast_json_doc :: proc(doc: ^tape.Document, mode: Fast_Json_Mode, emit: Emitter, alloc: runtime.Allocator) -> (res: Exec_Result, ok: bool) {
-	span := int(doc.root_close - doc.nodes[0].lo) if doc.root_close >= doc.nodes[0].lo else 0
+	if len(doc.nodes) == 0 {
+		return {}, false
+	}
 	buf: [dynamic]u8
 	buf.allocator = alloc
-	if berr := non_zero_reserve(&buf, max(span + 16, 64)); berr != nil {
-		return {err = .No_Memory, read_err = berr}, true
-	}
 	defer delete(buf)
 	if !append_fast_json_doc(&buf, doc, mode, true) {
 		return {}, false

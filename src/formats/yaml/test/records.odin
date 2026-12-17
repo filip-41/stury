@@ -212,47 +212,13 @@ parallel_concatenated_streams_agree_with_serial :: proc(t: ^testing.T) {
 	src := transmute([]u8)strings.to_string(sb)
 
 	// 1. Validate: parallel vs serial agreement.
-	{
-		rs := yaml.records_open(src, .Concatenated)
-		defer yaml.destroy(&rs)
-		rp := yaml.records_open(src, .Concatenated, .Yaml_1_2, {runner = runner})
-		defer yaml.destroy(&rp)
-		bs, bp: [16]yaml.Record
-		ns := yaml.records_validate(&rs, bs[:])
-		np := yaml.records_validate(&rp, bp[:])
-		testing.expect_value(t, ns, 0)
-		testing.expect_value(t, np, 0)
-		expect_nil(t, rs.err)
-		expect_nil(t, rp.err)
-		testing.expect_value(t, rp.index, rs.index)
-		testing.expect_value(t, rp.index, u64(N_DOCS))
-	}
+	idx, verr := testkit.records_parallel_validate_agree(t, yaml.reads(.Yaml_1_2), yaml.as(.Yaml_1_2), src, .Concatenated, runner, batch_size = 16, label = "yaml")
+	expect_nil(t, verr)
+	testing.expect_value(t, idx, u64(N_DOCS))
 
 	// 2. Find: batched parallel vs serial agreement on every document.
-	{
-		path := []yaml.Step{yaml.Name("id")}
-		rs := yaml.records_open(src, .Concatenated)
-		defer yaml.destroy(&rs)
-		rp := yaml.records_open(src, .Concatenated, .Yaml_1_2, {runner = runner})
-		defer yaml.destroy(&rp)
-		recs_s, recs_p: [256]yaml.Record
-		ans_s, ans_p: [256]yaml.Span_Answer
-		total := 0
-		for {
-			ns := yaml.records_find(&rs, path, recs_s[:], ans_s[:])
-			np := yaml.records_find(&rp, path, recs_p[:], ans_p[:])
-			testing.expect_value(t, np, ns)
-			expect_nil(t, rs.err)
-			expect_nil(t, rp.err)
-			if ns == 0 { break }
-			for j in 0 ..< ns {
-				testing.expect_value(t, ans_p[j].outcome, ans_s[j].outcome)
-				testing.expect_value(t, string(src[ans_p[j].lo:ans_p[j].hi]), string(src[ans_s[j].lo:ans_s[j].hi]))
-			}
-			total += ns
-		}
-		testing.expect_value(t, total, N_DOCS)
-	}
+	path := []yaml.Step{yaml.Name("id")}
+	testing.expect_value(t, testkit.records_parallel_find_agree(t, yaml.reads(.Yaml_1_2), yaml.as(.Yaml_1_2), src, .Concatenated, path, runner, 256, "yaml"), N_DOCS)
 
 	// 3. Scan: batched parallel vs serial agreement on every document.
 	{
@@ -303,19 +269,8 @@ parallel_concatenated_streams_agree_with_serial :: proc(t: ^testing.T) {
 			}
 		}
 		bad_src := transmute([]u8)strings.to_string(bad_sb)
-		rs := yaml.records_open(bad_src, .Concatenated)
-		defer yaml.destroy(&rs)
-		rp := yaml.records_open(bad_src, .Concatenated, .Yaml_1_2, {runner = runner})
-		defer yaml.destroy(&rp)
-		bs, bp: [16]yaml.Record
-		ns := yaml.records_validate(&rs, bs[:])
-		np := yaml.records_validate(&rp, bp[:])
-		testing.expect_value(t, np, ns)
-		testing.expect_value(t, rp.index, rs.index)
-		testing.expect(t, (rp.err == nil) == (rs.err == nil))
-		if rs.err != nil && rp.err != nil {
-			testing.expect_value(t, testkit.code_of(rp.err), testkit.code_of(rs.err))
-		}
+		_, bad_err := testkit.records_parallel_validate_agree(t, yaml.reads(.Yaml_1_2), yaml.as(.Yaml_1_2), bad_src, .Concatenated, runner, batch_size = 16, label = "astray")
+		testing.expect(t, bad_err != nil)
 	}
 
 	// 5. `records_validate` accepts YAML 1.2 complex collection keys (matching `yaml.validate`), while `records_scan` refuses them.

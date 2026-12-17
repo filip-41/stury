@@ -283,7 +283,7 @@ parquet_rules_description_roundtrip :: proc(t: ^testing.T) {
 	defer rules.description_destroy(&desc)
 
 	rt, rerr := parquet.from_rules_description(&desc)
-	testing.expect_value(t, rerr, parquet.Schema_Map_Error.None)
+	testing.expect_value(t, rerr, rules.Schema_Map_Error.None)
 	defer parquet.destroy_schema_elements(rt)
 
 	testing.expect_value(t, len(rt), len(orig))
@@ -951,7 +951,7 @@ parquet_agg_scan_stats :: proc(t: ^testing.T) {
 	defer delete(pq)
 
 	sc: Agg_Scan_Sink
-	stats: parquet.Agg_Scan_Stats
+	stats: tape.Agg_Scan_Stats
 	cols := []tape.Batch_Col{{name = "cat"}, {name = "v"}}
 	handled, aerr := parquet.agg_scan_rgs(pq, 0, 3, nil, .Parquet, {}, cols, agg_scan_sink, &sc, context.allocator, &stats)
 	testing.expect_value(t, aerr, nil)
@@ -1364,5 +1364,15 @@ parquet_agg_scan_ci_names_float_pred_and_budget :: proc(t: ^testing.T) {
 		testing.expect(t, handled)
 		ex, is_ex := aerr.(tape.Exceeded)
 		testing.expectf(t, is_ex && ex.kind == .Memory, "expected memory budget exceeded, got %v", aerr)
+	}
+
+	// 4. Short numeric token (`n < physical width`) returns `"", false` instead of decoding as zero.
+	{
+		f := parquet.as(.Parquet)
+		short_src := [2]u8{1, 2}
+		out_buf: [64]u8
+		tok := tape.Node{lo = 0, n = 2, kind = .Number, role = .Value, spelling = 1} // NUM_I64 (needs 8 bytes)
+		s, ok := f.decode(short_src[:], tok, out_buf[:], nil)
+		testing.expect(t, !ok && s == "")
 	}
 }

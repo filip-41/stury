@@ -18,36 +18,27 @@ build_flat_parallel :: proc(
 	allocator: runtime.Allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
 	ncols := len(info.schema.fields)
-	if info.num_rows > i64(max(int)) || info.num_rows > max(i64) / i64(1 + ncols) - 1 {
-		return {}, tape.Exceeded{at = 0, kind = .Nodes}
+	nodes, nrows, need_counts := alloc_flat_nodes(info, opts, allocator) or_return
+	defer if err != nil {
+		free(raw_data(nodes), allocator)
 	}
-	nrows := int(info.num_rows)
-	total_nodes_u64 := 1 + u64(nrows) * u64(1 + ncols)
-	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
-	if total_nodes_u64 > max_nodes || total_nodes_u64 > u64(max(int)) / size_of(tape.Node) {
-		return {}, tape.Exceeded{at = 0, kind = .Nodes}
+	total_nodes := len(nodes)
+
+	need_slab := batches_need_slab(info, 0, len(info.batches))
+
+	names_bytes := u64(0)
+	if need_slab {
+		for &fld in info.schema.fields {
+			names_bytes += u64(len(fld.name))
+		}
 	}
-	total_nodes := int(total_nodes_u64)
-	need_counts := (1 if nrows >= int(tape.MAX_CHILDREN) else 0) + (nrows if ncols >= int(tape.MAX_CHILDREN) else 0)
-	if total_nodes_u64 * size_of(tape.Node) + u64(need_counts) * size_of(tape.Child_Count) > effective_decomp_limit(opts.budget) {
+	base_mem := u64(total_nodes) * size_of(tape.Node) + u64(need_counts) * size_of(tape.Child_Count) + names_bytes
+	if opts.budget.memory > 0 && base_mem > opts.budget.memory {
 		return {}, tape.Exceeded{at = 0, kind = .Memory}
 	}
 
-	need_slab := info.schema.has_formatted
-	if !need_slab {
-		for &rb in info.batches {
-			if rb.compression != .None {
-				need_slab = true
-				break
-			}
-		}
-	}
-
 	nb := len(info.batches)
-	row_starts, rserr := alloc_slice(int, nb, allocator)
-	if rserr != nil {
-		return {}, rserr
-	}
+	row_starts := alloc_slice(int, nb, allocator) or_return
 	defer delete(row_starts, allocator)
 	acc := 0
 	for &rb, bi in info.batches {
@@ -55,31 +46,16 @@ build_flat_parallel :: proc(
 		acc += int(rb.length)
 	}
 
-	nodes_raw, nerr := tape.alloc_exact(total_nodes * size_of(tape.Node), align_of(tape.Node), allocator)
-	if nerr != nil {
-		return {}, nerr
-	}
-	nodes := ([^]tape.Node)(raw_data(nodes_raw))[:total_nodes]
-	defer if err != nil {
-		free(raw_data(nodes), allocator)
-	}
-	root_sp := u16(min(nrows, int(tape.MAX_CHILDREN)))
-	nodes[0] = {n = u32(total_nodes), kind = .Array, role = .Value, spelling = root_sp}
-
-	Batch_Result :: struct {
-		slab:      []u8, // non-nil only when `need_slab`
+	Batch_Result :: struct #align(tape.CACHE_LINE) {
+		slab:      [dynamic]u8, // populated only when `need_slab`
 		tolerated: bool,
 		err:       tape.Error,
 	}
-	results, res_err := alloc_slice(Batch_Result, nb, allocator)
-	if res_err != nil {
-		return {}, res_err
-	}
+	results := alloc_slice(Batch_Result, nb, allocator) or_return
 	defer {
 		for &br in results {
-			if raw_data(br.slab) != nil {
-				free(raw_data(br.slab), allocator)
-			}
+			br.slab.allocator = allocator
+			delete(br.slab)
 		}
 		delete(results, allocator)
 	}
@@ -95,6 +71,7 @@ build_flat_parallel :: proc(
 		dups:       tape.Duplicates,
 		lax_utf8:   bool,
 		need_slab:  bool,
+		shared_mem: u64,
 		allocator:  runtime.Allocator,
 	}
 	locked: hook.Locked_Allocator
@@ -112,6 +89,7 @@ build_flat_parallel :: proc(
 		dups       = opts.dups,
 		lax_utf8   = .Invalid_Utf8 in opts.tolerate,
 		need_slab  = need_slab,
+		shared_mem = base_mem,
 		allocator  = w_alloc,
 	}
 
@@ -120,7 +98,7 @@ build_flat_parallel :: proc(
 		res := &c.results[idx]
 		rb := &c.info.batches[idx]
 		ncols := len(c.info.schema.fields)
-		max_decomp := effective_decomp_limit(c.budget)
+		max_decomp := tape.effective_decomp_limit(c.budget)
 
 		bufs, berr := alloc_slice(Buf_Span, len(rb.buffers), c.allocator)
 		if berr != nil {
@@ -131,7 +109,8 @@ build_flat_parallel :: proc(
 
 		slab: [dynamic]u8
 		slab.allocator = c.allocator
-		defer delete(slab)
+		kept_slab := false
+		defer if !kept_slab { delete(slab) }
 
 		tmp := make([dynamic]u8, c.allocator)
 		defer delete(tmp)
@@ -147,80 +126,26 @@ build_flat_parallel :: proc(
 			raw_bufs     = rb.buffers,
 			bufs         = bufs,
 		}
-		for &fld, ci in c.info.schema.fields {
-			co := c.col_offs[ci]
-			for k in co.buf_lo ..< co.buf_lo + co.buf_n {
-				bdesc := rb.buffers[k]
-				if bdesc.length == 0 { continue }
-				if !c.need_slab {
-					bufs[k] = {lo = rb.body_offset + u64(bdesc.offset), n = u64(bdesc.length)}
-				} else {
-					raw, lerr := load_buffer_raw(c.src, rb, k, &tmp, max_decomp, c.allocator, &zdec)
-					if lerr != nil {
-						res.err = lerr
-						return
-					}
-					if c.budget.memory > 0 && u64(len(slab)) + u64(len(raw)) > c.budget.memory {
-						res.err = tape.Exceeded{at = rb.body_offset, kind = .Memory}
-						return
-					}
-					lo := u64(len(slab))
-					if len(raw) > 0 {
-						if _, aerr := append(&slab, ..raw); aerr != nil {
-							res.err = aerr
-							return
-						}
-					}
-					bufs[k] = {lo = lo, n = u64(len(raw))}
-				}
-			}
-			pre_backing := slab[:] if c.need_slab else c.src
-			if verr := validate_prepared_field(pre_backing, &fld, &bd, co.node_lo, co.buf_lo, check_utf8 = !c.lax_utf8, lax_utf8 = c.lax_utf8, dups = c.dups, budget = c.budget, allocator = c.allocator); verr != nil {
-				res.err = verr
-				return
-			}
-			if c.need_slab && field_needs_format(&fld) {
-				if ferr := format_field_into_slab(&slab, &fld, &bd, co.node_lo, co.buf_lo, c.budget); ferr != nil {
-					res.err = ferr
-					return
-				}
-			}
+		if perr := prepare_batch_columns(
+			c.src, c.info, rb, c.col_offs, nil, c.need_slab, &slab, &tmp, &zdec, &bd,
+			c.budget, max_decomp, c.allocator, check_utf8 = !c.lax_utf8, lax_utf8 = c.lax_utf8,
+			dups = c.dups, shared_mem = &c.shared_mem if c.budget.memory > 0 else nil,
+		); perr != nil {
+			res.err = perr
+			return
 		}
 
 		backing := slab[:] if c.need_slab else c.src
-		row_sp := u16(min(ncols, int(tape.MAX_CHILDREN)))
-		row_stride := 1 + ncols
-		w := 1 + c.row_starts[idx] * row_stride
-		tol_any := false
-		blen := int(rb.length)
-		#no_bounds_check for r_base := 0; r_base < blen; r_base += FLAT_CHUNK_ROWS {
-			r_end := min(r_base + FLAT_CHUNK_ROWS, blen)
-			chunk_n := r_end - r_base
-			p := raw_data(c.nodes)[w:]
-			for _ in 0 ..< chunk_n {
-				p[0] = {n = u32(row_stride), kind = .Object, role = .Value, spelling = row_sp}
-				p = p[row_stride:]
-			}
-			for &fld, ci in c.info.schema.fields {
-				tol, serr := fill_flat_column(backing, &fld, &bd, c.col_offs[ci].node_lo, c.col_offs[ci].buf_lo, r_base, r_end, raw_data(c.nodes)[w + 1 + ci:], row_stride, c.lax_utf8)
-				if serr != nil {
-					res.err = serr
-					return
-				}
-				tol_any ||= tol
-			}
-			w += chunk_n * row_stride
+		start_w := 1 + c.row_starts[idx] * (1 + ncols)
+		tol_any, _, ferr := fill_flat_batch_nodes(backing, c.info.schema.fields, c.col_offs, &bd, c.nodes, start_w, c.lax_utf8)
+		if ferr != nil {
+			res.err = ferr
+			return
 		}
 		res.tolerated = tol_any
-
 		if c.need_slab && len(slab) > 0 {
-			exact, eerr := tape.alloc_exact(len(slab), 8, c.allocator)
-			if eerr != nil {
-				res.err = eerr
-				return
-			}
-			copy(exact, slab[:])
-			res.slab = exact[:len(slab)]
+			res.slab = slab
+			kept_slab = true
 		}
 	}
 
@@ -277,8 +202,11 @@ build_flat_parallel :: proc(
 		for &br, bi in results {
 			base := off
 			if len(br.slab) > 0 {
-				copy(merged[off:], br.slab)
+				copy(merged[off:], br.slab[:])
 				off += u64(len(br.slab))
+				br.slab.allocator = allocator
+				delete(br.slab)
+				br.slab = nil
 			}
 			// Relocate `lo` for every non-null cell in batch `bi`.
 			lo_node := 1 + row_starts[bi] * (1 + ncols)
@@ -294,51 +222,5 @@ build_flat_parallel :: proc(
 		backing = src
 	}
 
-	counts: []tape.Child_Count
-	if need_counts > 0 {
-		craw, cerr := tape.alloc_exact(need_counts * size_of(tape.Child_Count), align_of(tape.Child_Count), allocator)
-		if cerr != nil {
-			return {}, cerr
-		}
-		counts = ([^]tape.Child_Count)(raw_data(craw))[:need_counts]
-		ci_w := 0
-		if nrows >= int(tape.MAX_CHILDREN) {
-			counts[ci_w] = {node = tape.ROOT, count = u32(nrows)}
-			ci_w += 1
-		}
-		if ncols >= int(tape.MAX_CHILDREN) {
-			for ri in 0 ..< nrows {
-				counts[ci_w] = {node = tape.Node_Index(1 + ri * (1 + ncols)), count = u32(ncols)}
-				ci_w += 1
-			}
-		}
-	}
-	defer if err != nil && raw_data(counts) != nil {
-		free(raw_data(counts), allocator)
-	}
-
-	ext, eerr := make_tabular_ext(backing, &info.schema, col_offs, name_spans, opts.dups, nrows, allocator, opts.seed)
-	if eerr != nil {
-		return {}, eerr
-	}
-	flags: tape.Doc_Flags
-	present: tape.Facts
-	if need_slab { flags += {.Owns_Src} }
-	if tolerated { flags += {.Tolerated} }
-	if schema_fields_have_dates(info.schema.fields) {
-		flags += {.Dates}
-		present += {.Tag}
-	}
-	doc = {
-		src        = backing,
-		nodes      = nodes,
-		format     = f,
-		ext        = ext,
-		flags      = flags,
-		present    = present,
-		counts     = counts,
-		root_close = u64(len(backing)) if need_slab else u64(len(src)),
-		allocator  = allocator,
-	}
-	return doc, nil
+	return finalize_flat_doc(src, backing, need_slab, tolerated, f, info, col_offs, name_spans, nodes, nrows, opts, allocator)
 }

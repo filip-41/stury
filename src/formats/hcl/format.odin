@@ -7,6 +7,10 @@ import "stury:lib/core/tape"
 
 // HCL2 token spelling flags, on-demand string/heredoc decoding, identifier checks, and container close offsets.
 
+// Re-exports of HCL template/heredoc lexers for format-range tooling without breaking `engine` layer rules.
+skip_template_span :: config.skip_hcl_template_span
+skip_heredoc :: config.skip_hcl_heredoc
+
 // Private HCL string/heredoc/key spelling flags stored in format-defined bits of `tape.Token.spelling`.
 @(private)
 SPELLING_CLEAN_QUOTED :: u16(1 << 5) // `"..."` string with pure clean ASCII (no `\`, `$`, `%`, control/DEL, or non-ASCII)

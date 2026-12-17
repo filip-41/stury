@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:io"
 import "core:unicode/utf8"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -412,16 +413,6 @@ js_fail :: proc(js: ^Json_Streamer, h: ^query.Heap, raw_msg: string, stderr_w: i
 }
 
 @(private = "file")
-js_hex_val :: proc "contextless" (c: u8) -> (u32, bool) {
-	switch c {
-	case '0'..='9': return u32(c - '0'), true
-	case 'a'..='f': return u32(c - 'a' + 10), true
-	case 'A'..='F': return u32(c - 'A' + 10), true
-	}
-	return 0, false
-}
-
-@(private = "file")
 Js_Hex_Status :: enum u8 { Ok, Eof, Seq_Rs, Bad }
 
 @(private = "file")
@@ -431,12 +422,12 @@ js_read_hex4 :: proc(js: ^Json_Streamer) -> (u32, Js_Hex_Status) {
 		c, ok := js_next_byte(js)
 		if !ok { return 0, .Eof }
 		if js.seq && c == 0x1e { js_unread_byte(js, c); return 0, .Seq_Rs }
-		d, dok := js_hex_val(c)
-		if !dok {
+		d := spell.HEX_NIBBLE[c]
+		if d > 15 {
 			if c == '\n' { js_unread_byte(js, c) }
 			return 0, .Bad
 		}
-		val = (val << 4) | d
+		val = (val << 4) | u32(d)
 	}
 	return val, .Ok
 }

@@ -97,11 +97,14 @@ serialize_patched_value :: proc(
 		row_ok := true
 		row_err: engine.Write_Error
 		if query.type_of(val) == .Array {
-			if c, cs := query.cursor_open(h, val); cs == .Ok {
+			if c, cs := query.cursor_open(h, val); cs != .Ok {
+				row_ok = false
+			} else {
 				defer query.cursor_close(&c)
 				for {
 					ck, rv, more, ns := query.cursor_next(h, &c)
-					if ns != .Ok || !more { break }
+					if ns != .Ok { row_ok = false; break }
+					if !more { break }
 					query.release(h, ck)
 					row_ok, row_err = write_table_row(h, rv, &tw)
 					query.release(h, rv)
@@ -148,34 +151,6 @@ serialize_patched_value :: proc(
 		}
 	}
 	return buf[:], true
-}
-
-@(private = "file")
-patch_build_doc :: proc(
-	file_o: ^Options,
-	src: []u8,
-	sp: engine.Spec,
-	ro: tape.Options,
-	disp: string,
-	stderr_w: io.Writer,
-	ci_ptr: ^CI_Report,
-	bguard: ^Locked_Allocator,
-	alloc: runtime.Allocator,
-	place_src: []u8 = nil,
-	place_off: u64 = 0,
-) -> (doc: tape.Document, ok: bool) {
-	berr: tape.Error
-	doc, berr = engine.build(src, sp, ro, alloc)
-	if berr != nil {
-		is_a := tape_err_is_alloc(berr)
-		if edit_budget_exceeded(bguard, file_o, is_a) {
-			edit_report_oom(ci_ptr, stderr_w, disp, file_o, bguard, is_a)
-		} else {
-			_ = report_tape_error(ci_ptr, stderr_w, disp, berr, src, sp, false, place_src, place_off, no_snippet = len(file_o.redact_paths) > 0)
-		}
-		return {}, false
-	}
-	return doc, true
 }
 
 @(private = "file")
@@ -230,7 +205,7 @@ patch_one_doc :: proc(
 	unshared_alloc: runtime.Allocator = {},
 ) -> (out: []u8, code: int) {
 	u_alloc := unshared_alloc if unshared_alloc.procedure != nil else alloc
-	doc, dok := patch_build_doc(file_o, src, sp, ro, disp, stderr_w, ci_ptr, bguard, alloc, place_src, place_off)
+	doc, dok := edit_build_doc(file_o, src, sp, ro, disp, stderr_w, ci_ptr, bguard, alloc, place_src, place_off)
 	if !dok { return nil, EXIT_RUNTIME }
 	doc_owned := true
 	defer if doc_owned { tape.destroy_document(&doc) }
@@ -253,14 +228,13 @@ patch_one_doc :: proc(
 	defer if out_val.kind != .Absent { query.release(&h, out_val) }
 
 	if same_fmt || (file_eopts.edit_anchors && .Alias in doc.present) {
-		inp, ov, ost := query.overlay_from_doc(&h, doc, doc_owned = true)
-		if ost != .Ok {
+		doc_owned = false
+		inp, ov, doc_inp, ov_ok := edit_overlay_from_doc(&h, doc)
+		if !ov_ok {
 			edit_report_oom(ci_ptr, stderr_w, disp, file_o, bguard, true)
 			return nil, EXIT_RUNTIME
 		}
-		doc_owned = false
 		defer query.release(&h, inp)
-		doc_inp, _ := query.overlay_base_root(inp)
 		defer query.release(&h, doc_inp)
 
 		patched, pok := apply_patch_to_value(&h, doc_inp, patch_val, is_merge, disp, stderr_w, ci_ptr, any_out, last_falsy)
@@ -269,30 +243,13 @@ patch_one_doc :: proc(
 		}
 		defer query.release(&h, patched)
 
-		cres, cerr := engine.reconcile_edit(&h, ov, patched, sp, file_eopts, alloc, file_yopts)
-		if cerr != nil {
-			engine.destroy_commit_result(&cres)
-			if edit_budget_exceeded(bguard, file_o, edit_err_is_alloc(cerr)) {
-				edit_report_oom(ci_ptr, stderr_w, disp, file_o, bguard, edit_err_is_alloc(cerr))
-			} else {
-				msg := edit_error_text(cerr, u_alloc)
-				edit_fail_msg(ci_ptr, stderr_w, disp, "stury: edit refused", msg)
-				delete(msg, u_alloc)
-			}
-			return nil, EXIT_RUNTIME
-		}
-		edit_append_unshared(unshared_out, cres.unshared, u_alloc)
-		cloned, cl_err := slice.clone(cres.bytes, alloc)
-		engine.destroy_commit_result(&cres)
-		if cl_err != nil {
-			edit_report_oom(ci_ptr, stderr_w, disp, file_o, bguard, true)
-			return nil, EXIT_RUNTIME
-		}
+		rec_bytes, rok := edit_reconcile_bytes(file_o, &h, ov, patched, sp, file_eopts, file_yopts, disp, stderr_w, ci_ptr, bguard, alloc, alloc, u_alloc, unshared_out)
+		if !rok { return nil, EXIT_RUNTIME }
 		if same_fmt {
-			return cloned, EXIT_OK
+			return rec_bytes, EXIT_OK
 		}
-		anchor_src = cloned
-		doc2, d2ok := patch_build_doc(file_o, anchor_src, sp, ro, disp, stderr_w, ci_ptr, bguard, alloc)
+		anchor_src = rec_bytes
+		doc2, d2ok := edit_build_doc(file_o, anchor_src, sp, ro, disp, stderr_w, ci_ptr, bguard, alloc)
 		if !d2ok { return nil, EXIT_RUNTIME }
 		v2, v2st := query.document_value(&h, doc2, owned = true)
 		if v2st != .Ok {
@@ -323,28 +280,15 @@ patch_one_doc :: proc(
 	}
 	if ci_ptr == nil && in_facts != {} && dropped_out != nil {
 		comment_mask :: tape.Facts{.Comment, .Comment_Inline, .Comment_Foot}
-		if (in_facts & comment_mask) != {} {
-			keeps_comments := false
-			if file_o.to_render == .None {
-				if te, tok := engine.entry_of_spec(file_o.to_spec); tok && te.format != nil {
-					keeps_comments = (.Comment in te.format.facts) if !te.tabular else (file_o.dsv_out.comment != 0)
-				}
-			}
-			if !keeps_comments {
-				dropped_out^ += {.Comment}
+		keeps_comments, keeps_attrs := false, false
+		if file_o.to_render == .None {
+			if te, tok := engine.entry_of_spec(file_o.to_spec); tok && te.format != nil {
+				keeps_comments = (.Comment in te.format.facts) if !te.tabular else (file_o.dsv_out.comment != 0)
+				keeps_attrs = .Attribute in te.format.facts
 			}
 		}
-		if .Attribute in in_facts {
-			keeps_attrs := false
-			if file_o.to_render == .None {
-				if te, tok := engine.entry_of_spec(file_o.to_spec); tok && te.format != nil {
-					keeps_attrs = .Attribute in te.format.facts
-				}
-			}
-			if !keeps_attrs {
-				dropped_out^ += {.Attribute}
-			}
-		}
+		if (in_facts & comment_mask) != {} && !keeps_comments { dropped_out^ += {.Comment} }
+		if .Attribute in in_facts && !keeps_attrs { dropped_out^ += {.Attribute} }
 	}
 	return ser, EXIT_OK
 }
@@ -367,7 +311,7 @@ format_unpatched_doc :: proc(
 ) -> (out: []u8, ok: bool) {
 	no_snip := len(file_o.redact_paths) > 0
 	if file_o.to_render != .None {
-		udoc, uok := patch_build_doc(file_o, src, sp, ro, disp, stderr_w, ci_ptr, bguard, balloc, place_src, place_off)
+		udoc, uok := edit_build_doc(file_o, src, sp, ro, disp, stderr_w, ci_ptr, bguard, balloc, place_src, place_off)
 		if !uok { return nil, false }
 		uh: query.Heap
 		query.heap_init(&uh, balloc, memory_limit = file_o.budget.memory, depth = int(file_o.budget.depth))
@@ -425,12 +369,8 @@ collect_patch_docs :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, is_merg
 	}
 	e, _ := engine.entry_of_spec(sp)
 	if is_merge || e.family != .Json { return {}, serr, false }
-	cdocs, cok := collect_record_docs(src, sp, .Concatenated, ro, alloc, no_snippet = no_snip)
-	if !cok || len(cdocs) <= 1 {
-		for &d in cdocs { tape.destroy_document(&d) }
-		delete(cdocs)
-		return {}, serr, false
-	}
+	cdocs, cok := collect_record_docs(src, sp, .Concatenated, ro, alloc, no_snippet = no_snip, min_docs = 2)
+	if !cok { return {}, serr, false }
 	return cdocs, nil, true
 }
 
@@ -502,13 +442,9 @@ run_edit_patch :: proc(
 	patch_path := o.patch_file if o.patch_file != "" else o.merge_patch_file
 	is_merge := o.merge_patch_file != ""
 	paths := input_paths_or_stdin(o)
-	if patch_path == "-" {
-		for p in paths {
-			if p == "-" {
-				fmt.wprintln(stderr_w, "stury: edit cannot read stdin (-) for both patch and input")
-				return EXIT_USAGE
-			}
-		}
+	if patch_path == "-" && paths_contain_stdin(paths) {
+		fmt.wprintln(stderr_w, "stury: edit cannot read stdin (-) for both patch and input")
+		return EXIT_USAGE
 	}
 
 	patch_sp := engine.spec_of_id(.Json)
@@ -564,7 +500,7 @@ run_edit_patch :: proc(
 		fpc := file_policy_ctx_init(&frag_o, p, alloc)
 		defer file_policy_ctx_destroy(&fpc)
 		file_o := fpc.opts
-		file_eopts := engine.Edit_Options{budget = file_o.budget, reflow = file_o.reflow, edit_anchors = file_o.edit_anchors, overwrite_formulas = file_o.overwrite_formulas, indent = 0 if file_o.compact else u8(max(file_o.indent, 0)), tab = file_o.tab && !file_o.compact}
+		file_eopts := edit_options_of(&file_o)
 		out_ydialect, out_yset := effective_out_yaml_schema(&file_o)
 		file_yopts := tape.Yaml_Options{dialect = out_ydialect} if out_yset else {}
 		disp := "<stdin>" if p == "-" else p
@@ -620,75 +556,33 @@ run_edit_patch :: proc(
 				worst = max(worst, dw_ec)
 				continue
 			}
+			edited_fm: []u8
+			edited_fm_owned := false
+			defer if edited_fm_owned && !skip_rel { delete(edited_fm, balloc) }
 			if skip_fm {
 				any_out = true
-				file_changed := false
-				out_code := commit_file_output(o, p, disp, src, src, "would change", osink, stderr_w, alloc, &file_changed, ci_ptr, "edit.changed", "File would change under edit", false, iv = &v, ip = {batch = ip_ptr})
-				if file_changed { changed_count += 1 }
-				if out_code == EXIT_USAGE && osink.failed {
-					return report_stdout_error(stderr_w, osink.io_err)
+				if !fm_same_fmt {
+					uok: bool
+					edited_fm, uok = format_unpatched_doc(&file_o, fm_eff, fm_sp, fm_ro, disp, osink, stderr_w, ci_ptr, balloc, alloc, nil if fm_eff_owned else src, 0 if fm_eff_owned else u64(fm.fm_lo), &fm_dropped, bguard)
+					if !uok {
+						worst = max(worst, EXIT_RUNTIME)
+						continue
+					}
+					edited_fm_owned = true
 				}
-				worst = max(worst, out_code)
-				continue
-			}
-			edited_fm, pcode := patch_one_doc(o, &file_o, fm_eff, fm_sp, fm_ro, patch_docs[0], is_merge, fm_same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, balloc, nil if fm_eff_owned else src, 0 if fm_eff_owned else u64(fm.fm_lo), &fm_dropped, &fm_unshared, bguard = bguard, unshared_alloc = alloc)
-			if pcode != EXIT_OK {
-				worst = max(worst, pcode)
-				continue
-			}
-			defer if !skip_rel { delete(edited_fm, balloc) }
-			stripped_fm, st_err := markdown_fm_strip_synth(edited_fm, fm_synth_prefix if fm_same_fmt else "", balloc)
-			if st_err != nil {
-				edit_report_oom(ci_ptr, stderr_w, disp, &file_o, bguard, st_err != .None)
-				worst = max(worst, EXIT_RUNTIME)
-				continue
-			}
-			defer if fm_same_fmt && fm_synth_prefix != "" { delete(stripped_fm, balloc) }
-			out_bytes: []u8
-			out_owned := false
-			if fm_same_fmt {
-				jerr: runtime.Allocator_Error
-				out_bytes, jerr = markdown_frontmatter_rejoin(src, fm, stripped_fm, balloc)
-				if jerr != nil {
-					edit_report_oom(ci_ptr, stderr_w, disp, &file_o, bguard, jerr != .None)
-					worst = max(worst, EXIT_RUNTIME)
+			} else {
+				pcode: int
+				edited_fm, pcode = patch_one_doc(o, &file_o, fm_eff, fm_sp, fm_ro, patch_docs[0], is_merge, fm_same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, balloc, nil if fm_eff_owned else src, 0 if fm_eff_owned else u64(fm.fm_lo), &fm_dropped, &fm_unshared, bguard = bguard, unshared_alloc = alloc)
+				if pcode != EXIT_OK {
+					worst = max(worst, pcode)
 					continue
 				}
-				out_owned = true
-			} else {
-				out_bytes = edited_fm
-			}
-			defer if out_owned && !skip_rel { delete(out_bytes, balloc) }
-			if ci_ptr == nil && fm_dropped != {} {
-				write_dropped_facts_note(stderr_w, disp, fm_dropped)
-			}
-			maybe_write_inferred_facts_note(&file_o, ci_ptr, stderr_w, disp, fm_sp)
-			edit_emit_unshare_notes(fm_unshared[:], disp, stderr_w, ci_ptr, alloc)
-			if file_o.diff_preview {
-				out_sp := fm_sp if fm_same_fmt else file_o.to_spec
-				out_fr := engine.Framing.Single if fm_same_fmt else file_o.to_framing
-				db_eff: []u8
-				db_owned := false
-				if file_o.to_render == .None {
-					db_eff, _, db_owned, _ = markdown_fm_build_bytes(fm.kind if fm_same_fmt else .None, fm.eol, stripped_fm if fm_same_fmt else edited_fm, alloc)
-				}
-				defer if db_owned { delete(db_eff, alloc) }
-				diff_a := src if file_o.to_render != .None else fm_eff
-				diff_b := out_bytes if file_o.to_render != .None else db_eff
-				if !edit_emit_diff_preview(&file_o, diff_a, diff_b, disp, fm_sp, .Single, out_sp, out_fr, fm_ro, runner, fm_unshared[:], multi_files, file_o.to_render != .None, false, fm_same_fmt, false, 1, 1, osink, stderr_w, alloc) {
-					if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
-					edit_report_oom(ci_ptr, stderr_w, disp, &file_o, bguard, true)
-					return EXIT_RUNTIME
-				}
+				edited_fm_owned = true
 			}
 			file_changed := false
-			out_e, _ := engine.entry_of_spec(fm_sp if fm_same_fmt else file_o.to_spec)
-			out_bin := out_e.binary if (!fm_same_fmt && file_o.to_render == .None) else false
-			out_code := commit_file_output(o, p, disp, src, out_bytes, "would change", osink, stderr_w, alloc, &file_changed, ci_ptr, "edit.changed", "File would change under edit", out_bin, iv = &v, ip = {batch = ip_ptr})
+			out_code, io_f := edit_markdown_finish(o, &file_o, p, disp, src, fm_eff, edited_fm, fm, fm_sp, fm_ro, fm_synth_prefix, fm_same_fmt, skip_fm, multi_files, skip_rel, fm_dropped, fm_unshared[:], &v, ip_ptr, runner, osink, stderr_w, ci_ptr, &file_changed, bguard, balloc, alloc)
 			if file_changed { changed_count += 1 }
-			if out_code == EXIT_USAGE && osink.failed {
-				return report_stdout_error(stderr_w, osink.io_err)
-			}
+			if io_f { return report_out_stream_error(osink, stderr_w) }
 			worst = max(worst, out_code)
 			continue
 		}
@@ -698,12 +592,7 @@ run_edit_patch :: proc(
 		}
 		ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
 		if file_o.budget.memory > 0 { ro.scratch = balloc }
-		if e.family == .Json && fr == .Single && is_empty_after_bom(src) {
-			if ci_ptr != nil {
-				_ = ci_record_empty_json(ci_ptr, disp)
-			} else {
-				fmt.wprintf(stderr_w, "stury: parse error (%s): empty input\n", disp)
-			}
+		if edit_is_empty_json(src, e, fr, disp, ci_ptr, stderr_w) {
 			worst = max(worst, EXIT_RUNTIME)
 			continue
 		}
@@ -756,7 +645,7 @@ run_edit_patch :: proc(
 						}
 					}
 					if doc_failed { continue }
-					joined, jok := edit_join_records(src, recs[:], outs[:], rec_fr, balloc)
+					joined, jok := edit_join_records(src, recs[:], outs[:], rec_fr, e, balloc)
 					if !jok {
 						edit_report_oom(ci_ptr, stderr_w, disp, &file_o, bguard, true)
 						worst = max(worst, EXIT_RUNTIME)
@@ -764,54 +653,32 @@ run_edit_patch :: proc(
 					}
 					edited = joined
 				} else {
-					out, oerr := make([dynamic]u8, 0, 0 if file_o.budget.memory > 0 else len(src), balloc)
-					if oerr != nil {
-						edit_report_oom(ci_ptr, stderr_w, disp, &file_o, bguard, true)
-						worst = max(worst, EXIT_RUNTIME)
-						continue
+					outs := make([dynamic]Edit_Part, 0, len(recs), alloc)
+					defer {
+						for pt in outs { if pt.owned { delete(pt.bytes, balloc) } }
+						delete(outs)
 					}
-					keep := false
-					defer if !keep { delete(out) }
 					doc_failed := false
-					if same_fmt && len(recs) > 0 && recs[0].lo > 0 {
-						if _, aerr := append(&out, ..src[:recs[0].lo]); aerr != nil {
-							edit_report_oom(ci_ptr, stderr_w, disp, &file_o, bguard, true)
-							doc_failed = true
-							worst = max(worst, EXIT_RUNTIME)
-						}
-					}
 					for spn, doc_idx in recs {
-						if doc_failed { break }
 						pb, pb_owned, skipped, hlt, ec := patch_or_skip_doc(&dw, o, &file_o, doc_idx, pidx, src[spn.lo:spn.end], src, spn.lo, sp, ro, patch_docs[:], is_merge, same_fmt, false, file_eopts, file_yopts, disp, osink, stderr_w, ci_ptr, &any_out, &last_falsy, &file_dropped, &unshared, bguard, balloc, alloc)
 						if hlt { return ec }
 						if ec != EXIT_OK { doc_failed = true; worst = max(worst, ec); break }
-						defer if pb_owned { delete(pb, balloc) }
-						aerr: runtime.Allocator_Error
-						if out_e.family == .Yaml && doc_idx > 0 {
-							aerr = append_yaml_doc_sep(&out, pb)
-						}
-						if aerr == nil { _, aerr = append(&out, ..pb) }
-						if aerr == nil && !out_e.binary {
-							need_nl := ((doc_idx + 1 < len(recs) || !same_fmt) && len(pb) > 0 && pb[len(pb) - 1] != '\n') if skipped else (len(pb) == 0 || pb[len(pb) - 1] != '\n')
-							if need_nl { _, aerr = append(&out, '\n') }
-						}
-						if aerr != nil {
-							edit_report_oom(ci_ptr, stderr_w, disp, &file_o, bguard, true)
+						if _, aerr := append(&outs, Edit_Part{span_idx = doc_idx, bytes = pb, passthrough = skipped, owned = pb_owned}); aerr != nil {
+							if pb_owned { delete(pb, balloc) }
+							edit_report_oom(ci_ptr, stderr_w, disp, &file_o, bguard, aerr != .None)
 							doc_failed = true
 							worst = max(worst, EXIT_RUNTIME)
 							break
 						}
 					}
-					if !doc_failed && same_fmt && len(recs) > 0 && recs[len(recs) - 1].end < u64(len(src)) {
-						if _, aerr := append(&out, ..src[recs[len(recs) - 1].end:]); aerr != nil {
-							edit_report_oom(ci_ptr, stderr_w, disp, &file_o, bguard, true)
-							doc_failed = true
-							worst = max(worst, EXIT_RUNTIME)
-						}
-					}
 					if doc_failed { continue }
-					keep = true
-					edited = out[:]
+					joined, jok := edit_join_multidoc_non_json(src, recs[:], outs[:], out_e, file_o.budget.memory > 0, balloc, same_fmt = same_fmt)
+					if !jok {
+						edit_report_oom(ci_ptr, stderr_w, disp, &file_o, bguard, true)
+						worst = max(worst, EXIT_RUNTIME)
+						continue
+					}
+					edited = joined
 				}
 			}
 		}
@@ -863,7 +730,7 @@ run_edit_patch :: proc(
 			out_sp := sp if same_fmt else file_o.to_spec
 			out_fr := fr if same_fmt else file_o.to_framing
 			if !edit_emit_diff_preview(&file_o, src, edited, disp, sp, fr, out_sp, out_fr, ro, runner, unshared[:], multi_files, file_o.to_render != .None, e.binary, same_fmt, false, 1, 1, osink, stderr_w, alloc) {
-				if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
+				if osink.failed { return report_out_stream_error(osink, stderr_w) }
 				fmt.wprintln(stderr_w, "stury: error: out of memory")
 				return EXIT_RUNTIME
 			}
@@ -873,7 +740,7 @@ run_edit_patch :: proc(
 		out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, &file_changed, ci_ptr, "edit.changed", "File would change under edit", out_e.binary, iv = &v, ip = {batch = ip_ptr})
 		if file_changed { changed_count += 1 }
 		if out_code == EXIT_USAGE && osink.failed {
-			return report_stdout_error(stderr_w, osink.io_err)
+			return report_out_stream_error(osink, stderr_w)
 		}
 		worst = max(worst, out_code)
 	}

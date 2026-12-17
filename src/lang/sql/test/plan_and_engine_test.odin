@@ -190,7 +190,7 @@ engine_route_decisions_and_explain :: proc(t: ^testing.T) {
 		testing.expect(t, keep_open)
 	}
 
-	// 4b. Numeric comparisons (`>`) set both `Simple_Compare{sql_nulls = true}` and `Numeric_Pred{sql_nulls = true}`.
+	// 4b. Numeric comparisons (`>`) set `Simple_Compare{sql_nulls = true}`.
 	{
 		prog, cerr := sql.compile(`SELECT * FROM _ WHERE score > 90`)
 		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
@@ -200,8 +200,6 @@ engine_route_decisions_and_explain :: proc(t: ^testing.T) {
 		testing.expect(t, cond.active)
 		testing.expect_value(t, cond.cmp.op, query.Compare_Op.Gt)
 		testing.expect(t, cond.cmp.sql_nulls)
-		testing.expect(t, cond.num_pred.active)
-		testing.expect(t, cond.num_pred.sql_nulls)
 	}
 
 	// 5. Algebraic GROUP BY and pure streaming LIMIT clear serial_why -> Records_Parallel (with partial demand!),

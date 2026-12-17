@@ -1,7 +1,6 @@
 package engine
 
 import "base:runtime"
-import "core:time"
 import "stury:formats/json"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -37,6 +36,7 @@ Record_Meta :: struct {
 	key:          tape.Token,
 }
 
+@(private)
 Emit_Proc :: #type proc(ctx: rawptr, bytes: []u8) -> bool
 
 Emitter :: struct {
@@ -49,12 +49,11 @@ emit_bytes :: #force_inline proc(e: Emitter, bytes: []u8) -> bool {
 }
 
 Eval_Doc_Proc :: #type proc(ctx: rawptr, doc: ^tape.Document, meta: Record_Meta, emit: Emitter) -> Exec_Error
-Agg_Batch_Proc :: #type proc(ctx: rawptr, batch: ^tape.Column_Batch) -> Exec_Error
-Pred_Doc_Proc :: #type proc(ctx: rawptr, doc: ^tape.Document, meta: Record_Meta) -> (matched: bool, err: Exec_Error)
-Count_Doc_Proc :: #type proc(ctx: rawptr, doc: ^tape.Document, meta: Record_Meta) -> (count: u64, err: Exec_Error)
-Emit_Total_Proc :: #type proc(ctx: rawptr, total: u64, emit: Emitter) -> Exec_Error
-Spine_Collect_Proc :: #type proc(ctx: rawptr, doc: ^tape.Document, item_outputs: [][]u8, emit: Emitter) -> Exec_Error
-Spine_Reduce_Proc :: Spine_Collect_Proc
+@(private) Agg_Batch_Proc :: #type proc(ctx: rawptr, batch: ^tape.Column_Batch) -> Exec_Error
+@(private) Pred_Doc_Proc :: #type proc(ctx: rawptr, doc: ^tape.Document, meta: Record_Meta) -> (matched: bool, err: Exec_Error)
+@(private) Count_Doc_Proc :: #type proc(ctx: rawptr, doc: ^tape.Document, meta: Record_Meta) -> (count: u64, err: Exec_Error)
+@(private) Emit_Total_Proc :: #type proc(ctx: rawptr, total: u64, emit: Emitter) -> Exec_Error
+@(private) Spine_Collect_Proc :: #type proc(ctx: rawptr, doc: ^tape.Document, item_outputs: [][]u8, emit: Emitter) -> Exec_Error
 Bad_Record_Proc :: #type proc(ctx: rawptr, bad: tape.Bad_Record) -> bool
 
 Fast_Json_Mode :: enum u8 {
@@ -77,9 +76,6 @@ Direct_Output :: enum u8 {
 	Raw,
 }
 
-// Direct numeric comparison predicate for `.Conditional_Whole` over tabular text cells (`select(.col | tonumber <op> <num>)`).
-Numeric_Pred :: query.Numeric_Pred
-
 File_Input :: struct {
 	path:    string,
 	src:     []u8,
@@ -97,10 +93,8 @@ Exec_Options :: struct {
 	pred_eval:               Pred_Doc_Proc,
 	pred_ctx:                rawptr,
 	pred_eval_worker:        Pred_Doc_Proc,
-	direct_num_pred:         Numeric_Pred,
 	direct_tabular_cond:     bool,
 	spine_collect:           Spine_Collect_Proc,
-	spine_reduce:            Spine_Reduce_Proc,
 	agg_batch:               Agg_Batch_Proc,
 	on_bad_record:           Bad_Record_Proc,
 	bad_ctx:                 rawptr,
@@ -114,7 +108,6 @@ Exec_Options :: struct {
 	direct_csv_header:       bool,
 	skip_bad:                bool,
 	skip_budget_errors:      bool,
-	max_bytes:               u64,
 	fast_json:               Fast_Json_Mode,
 	fast_json_each:          Fast_Json_Mode,
 	coalesce_emit:           bool,
@@ -122,81 +115,11 @@ Exec_Options :: struct {
 	spine_collect_compact:   bool,
 	rerun_whole_on_taint:    bool,
 	eval_ctx_thread_safe:    bool,
-	spine_collect_needs_doc: bool,
 	need_record_index:       bool,
 	file_index:              int,
 	file_path:               string,
 	stats:                   ^Exec_Stats,
 	allocator:               runtime.Allocator,
-}
-
-stats_tick_now :: #force_inline proc "contextless" () -> time.Tick {
-	when ODIN_ARCH == .wasm32 && ODIN_OS == .Freestanding {
-		return {}
-	} else {
-		return time.tick_now()
-	}
-}
-
-stats_tick_ms :: #force_inline proc "contextless" (t0: time.Tick) -> f64 {
-	when ODIN_ARCH == .wasm32 && ODIN_OS == .Freestanding {
-		return 0
-	} else {
-		return time.duration_milliseconds(time.tick_since(t0))
-	}
-}
-
-@(private)
-stats_add_nodes :: #force_inline proc "contextless" (s: ^Exec_Stats, n: u64) {
-	if s != nil {
-		s.nodes_built += n
-	}
-}
-
-@(private)
-stats_add_records :: #force_inline proc "contextless" (s: ^Exec_Stats, scanned, matched, pruned: u64) {
-	if s != nil {
-		s.records_scanned += scanned
-		s.records_matched += matched
-		s.rows_pruned += pruned
-	}
-}
-
-@(private)
-stats_flush :: #force_inline proc "contextless" (s: ^Exec_Stats, nodes, scanned, matched, pruned: u64) {
-	if s != nil {
-		s.nodes_built += nodes
-		s.records_scanned += scanned
-		s.records_matched += matched
-		s.rows_pruned += pruned
-	}
-}
-
-stats_merge :: proc "contextless" (dst: ^Exec_Stats, src: Exec_Stats) {
-	if dst == nil {
-		return
-	}
-	dst.bytes_in += src.bytes_in
-	dst.bytes_scanned += src.bytes_scanned
-	dst.nodes_built += src.nodes_built
-	dst.records_scanned += src.records_scanned
-	dst.records_matched += src.records_matched
-	dst.rows_pruned += src.rows_pruned
-	dst.read_ms += src.read_ms
-	dst.plan_ms += src.plan_ms
-	dst.parse_ms += src.parse_ms
-	dst.eval_ms += src.eval_ms
-	dst.write_ms += src.write_ms
-	if dst.fallback_reason == "" && src.fallback_reason != "" {
-		dst.fallback_reason = src.fallback_reason
-	}
-}
-
-@(private)
-stats_set_fallback :: #force_inline proc "contextless" (s: ^Exec_Stats, reason: string) {
-	if s != nil && reason != "" && s.fallback_reason == "" {
-		s.fallback_reason = reason
-	}
 }
 
 Exec_Result :: struct {
@@ -243,8 +166,7 @@ execute :: proc(
 	case .Spine_Parallel:    res = exec_spine_parallel(plan, decision, src, &eff)
 	case .Projection_Direct: res = exec_projection_direct(plan, decision, src, &eff)
 	case .Conditional_Whole: res = exec_conditional_whole(plan, decision, src, &eff)
-	case .Files_Parallel:    res = {err = .Unsupported}
-	case .Unsupported:       res = {err = .Unsupported}
+	case .Files_Parallel, .Unsupported: res = {err = .Unsupported}
 	}
 	if eff.stats != nil {
 		if eff.stats.bytes_scanned == 0 && len(src) > 0 {
@@ -286,7 +208,7 @@ execute_files :: proc(
 	}
 	runner := r_opts.runner
 	if len(files) > 1 && parallel_eval_ok && runner != nil && runner.threads > 0 {
-		if first_dec := decide(plan, files[0].spec, files[0].framing, r_opts); first_dec.file_parallel {
+		if first_dec := decide(plan, files[0].spec, files[0].framing, r_opts); first_dec.kind == .Files_Parallel {
 			return execute_files_parallel(plan, files, r_opts, opts, runner, alloc)
 		}
 	}
@@ -305,7 +227,14 @@ execute_files :: proc(
 		if f_opts.runner == nil {
 			f_opts.runner = runner
 		}
+		f_stats: Exec_Stats
+		if opts.stats != nil {
+			f_opts.stats = &f_stats
+		}
 		sub := execute(plan, &dec, f.src, f_opts)
+		if opts.stats != nil {
+			stats_merge(opts.stats, f_stats)
+		}
 		merge_result(&total, sub)
 		if sub.err != .None {
 			total.err_file_index = idx
@@ -455,20 +384,19 @@ open_json_chunk_records :: proc(
 	}
 	lr = json.records_open(chunk_src, tf, jspec, ro)
 	lr.skip_bad = opts.skip_bad
-	lr.max_bytes = opts.max_bytes
 	// Only chunk 0 may strip a leading UTF-8 BOM; mid-file BOM bytes at `c.lo` must be rejected.
 	if tf == .Lines && k > 0 && lr.pos > 0 {
 		lr.pos = 0
 	}
 	if lr.err != nil {
 		err_val = adjust_err_offset(lr.err, base_off)
-		err_kind = .No_Memory if is_alloc_err(err_val) else .Read_Error
+		err_kind = tape_err_kind(err_val)
 		tape.destroy_records(&lr)
 	}
 	return
 }
 
-// Opens framed records with `skip_bad`, `max_bytes`, and initial `r.err` validation.
+// Opens framed records with `skip_bad` and initial `r.err` validation.
 @(private)
 open_framed_records :: proc(
 	src: []u8,
@@ -484,17 +412,16 @@ open_framed_records :: proc(
 ) {
 	r, oerr := records_open(src, spec, tf, ro, path, opts.allocator)
 	if oerr != nil {
-		return nil, {err = .No_Memory if is_alloc_err(oerr) else .Read_Error, read_err = oerr}, false
+		return nil, {err = tape_err_kind(oerr), read_err = oerr}, false
 	}
 	if r == nil {
 		return nil, {err = .Unsupported}, false
 	}
 	r.skip_bad = opts.skip_bad
-	r.max_bytes = opts.max_bytes
 	if r.err != nil {
 		r_err := r.err
 		tape.destroy_records(r)
-		return nil, {err = .No_Memory if is_alloc_err(r_err) else .Read_Error, read_err = r_err}, false
+		return nil, {err = tape_err_kind(r_err), read_err = r_err}, false
 	}
 	return r, {}, true
 }
@@ -503,6 +430,11 @@ open_framed_records :: proc(
 is_alloc_err :: proc "contextless" (e: tape.Error) -> bool {
 	_, is_a := e.(runtime.Allocator_Error)
 	return is_a
+}
+
+@(private)
+tape_err_kind :: #force_inline proc "contextless" (e: tape.Error) -> Exec_Error {
+	return .No_Memory if is_alloc_err(e) else .Read_Error
 }
 
 // Per-record error handling: skips syntax faults (`tape.Fault`) under `skip_bad`,
@@ -520,7 +452,7 @@ handle_bad_record :: proc(opts: ^Exec_Options, src: []u8, r_info: tape.Record, r
 		cont = opts.on_bad_record(opts.bad_ctx, tape.Bad_Record{lo = r_info.lo, hi = r_info.hi, err = r_info.err, text = raw})
 	}
 	if !cont {
-		res.err = .No_Memory if is_alloc_err(r_info.err) else .Read_Error
+		res.err = tape_err_kind(r_info.err)
 		res.read_err = r_info.err
 		return false
 	}
@@ -545,13 +477,11 @@ prepare_demand :: proc(s: ^query.Source_Demand, keep_facts: bool, alloc: runtime
 			return s.demand, false, nil
 		}
 		raw_steps := make([][]tape.Step, len(s.paths), alloc) or_return
+		defer delete(raw_steps, alloc)
 		grains := make([]tape.Grain, len(s.paths), alloc) or_return
+		defer delete(grains, alloc)
 		limits := make([]int, len(s.paths), alloc) or_return
-		defer {
-			delete(raw_steps, alloc)
-			delete(grains, alloc)
-			delete(limits, alloc)
-		}
+		defer delete(limits, alloc)
 		for p, i in s.paths {
 			raw_steps[i], grains[i], limits[i] = p.steps, p.grain, p.limit
 		}
@@ -560,8 +490,54 @@ prepare_demand :: proc(s: ^query.Source_Demand, keep_facts: bool, alloc: runtime
 	}
 	whole_paths := [1][]tape.Step{{}}
 	whole_grains := [1]tape.Grain{.Whole}
-	d := tape.demand_of(whole_paths[:], whole_grains[:], nil, true if s != nil else keep_facts, alloc) or_return
+	d := tape.demand_of(whole_paths[:], whole_grains[:], nil, keep_facts || (s != nil && s.facts), alloc) or_return
 	return d, true, nil
+}
+
+// Scans every record of a framed stream in batches of 16, invoking `on_doc(ctx, &doc)` per record
+// and destroying all documents in each batch even on error or early stop.
+@(private)
+scan_all_records :: proc(
+	src: []u8,
+	spec: Spec,
+	tf: tape.Framing,
+	opts: tape.Options,
+	alloc: runtime.Allocator,
+	ctx: rawptr,
+	on_doc: proc(ctx: rawptr, doc: ^tape.Document) -> (stop: bool, err: tape.Error),
+) -> tape.Error {
+	dem, dem_owned, dem_err := prepare_demand(nil, true, alloc)
+	if dem_err != nil { return dem_err }
+	defer if dem_owned { tape.destroy_demand(&dem) }
+
+	recs, oerr := records_open(src, spec, tf, opts, nil, alloc)
+	if oerr != nil { return oerr }
+	defer tape.destroy_records(recs)
+
+	batch_r: [16]tape.Record
+	batch_d: [16]tape.Document
+	for {
+		n := tape.records_scan(recs, &dem, batch_r[:], batch_d[:], allocator = alloc)
+		for i in 0 ..< n {
+			if rerr := batch_r[i].err; rerr != nil {
+				for j in i ..< n { tape.destroy_document(&batch_d[j]) }
+				return rerr
+			}
+			stop, cerr := on_doc(ctx, &batch_d[i])
+			tape.destroy_document(&batch_d[i])
+			if cerr != nil {
+				for j in i + 1 ..< n { tape.destroy_document(&batch_d[j]) }
+				return cerr
+			}
+			if stop {
+				for j in i + 1 ..< n { tape.destroy_document(&batch_d[j]) }
+				return nil
+			}
+		}
+		if recs.err != nil { return recs.err }
+		if n == 0 { break }
+	}
+	return nil
 }
 
 @(private)

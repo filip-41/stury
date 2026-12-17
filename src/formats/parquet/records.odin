@@ -461,7 +461,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 		}
 	}
 
-	pred_buf: [MAX_PUSHED_PREDS]Resolved_Pred = ---
+	pred_buf: [tape.MAX_PUSHED_PREDS]Resolved_Pred = ---
 	n_preds := 0
 	filter_rows := false
 	if r.filter != nil && len(r.filter.preds) > 0 {

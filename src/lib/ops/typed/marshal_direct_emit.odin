@@ -118,6 +118,15 @@ struct_member_info :: #force_inline proc "contextless" (plan: ^Plan, st: Plan_St
 	return member.meta, plan.meta[member.meta].name
 }
 
+// Shared no-op callbacks for `marshal_direct` emitters without key-after delimiters or custom key-order prep.
+marshal_noop_after :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
+	return p
+}
+
+marshal_noop_order :: #force_inline proc "contextless" (_: struct{}, _: u32) -> u32 {
+	return 0
+}
+
 // Copies pre-encoded key bytes `src[:size]` to `p` using a single-branch `<= 16` B fast path.
 // Invariant: caller guarantees `>= 16` readable bytes at `src` (including tail pad) and `>= max(size, 16)` writable bytes at `p`.
 @(require_results)

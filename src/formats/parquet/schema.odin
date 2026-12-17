@@ -517,7 +517,7 @@ name_equals :: proc "contextless" (name: string, invalid_utf8: bool, target: str
 	}
 	t := tape.Token{lo = 0, n = u32(len(name)), kind = .String, spelling = key_spelling_for(true)}
 	o := tape.Token{lo = 0, n = u32(len(target)), kind = .String}
-	return same_text(transmute([]u8)name, t, transmute([]u8)target, o)
+	return tape.lax_same_text(transmute([]u8)name, t, transmute([]u8)target, o)
 }
 
 // Checks for duplicate column names among root's top-level children, nested structs, and non-string-keyed map entries.
@@ -536,7 +536,7 @@ tree_has_duplicate_column :: proc "contextless" (tree: ^Schema_Tree) -> bool {
 				} else {
 					ti := tape.Token{lo = 0, n = u32(len(ni.name)), kind = .String, spelling = key_spelling_for(ni.name_invalid_utf8)}
 					tj := tape.Token{lo = 0, n = u32(len(nj.name)), kind = .String, spelling = key_spelling_for(nj.name_invalid_utf8)}
-					if same_text(transmute([]u8)ni.name, ti, transmute([]u8)nj.name, tj) {
+					if tape.lax_same_text(transmute([]u8)ni.name, ti, transmute([]u8)nj.name, tj) {
 						return true
 					}
 				}

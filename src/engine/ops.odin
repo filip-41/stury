@@ -45,7 +45,6 @@ Diff_Error :: union {
 Write_Options :: ops_write.Options
 Write_Error :: ops_write.Error
 Write_Refused :: ops_write.Refused
-Write_Refusal :: ops_write.Refusal
 Write_Record_Framing :: ops_write.Record_Framing
 Write_Token_Tape :: ops_write.Token_Tape
 Write_Token_Kind :: ops_write.Token_Kind
@@ -101,7 +100,6 @@ Diff_Arrays :: diff.Arrays
 Diff_Key_Rule :: diff.Key_Rule
 Diff_Options :: diff.Options
 Diff_Change :: diff.Change
-Diff_Op :: diff.Op
 Diff_Patch :: diff.Patch
 diff_to_patch :: diff.diff_to_patch
 destroy_diff_result :: diff.destroy_result
@@ -115,7 +113,7 @@ DIFF_OP_NAMES := [diff.Op]string{
 	.Fact    = "fact",
 }
 
-@(rodata)
+@(private = "file", rodata)
 PATCH_OP_NAMES := [diff.Patch_Op_Kind]string{
 	.Add     = "add",
 	.Remove  = "remove",
@@ -178,7 +176,6 @@ Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Edit_Refusal :: edit.Refusal
 Edit_Unshare_Event :: edit.Unshare_Event
-edit_init :: edit.init
 edit_get_node_by_idx :: edit.get_node_by_idx
 destroy_commit_result :: edit.destroy_commit_result
 
@@ -201,11 +198,6 @@ markup_hook :: proc(_: rawptr, doc: ^tape.Document) -> (css.Options, bool) {
 // XML element name validation and W3C XInclude 1.0 expansion re-exports for thin shells.
 xml_is_valid_name             :: xml.is_valid_name
 Xinclude_Load_Status          :: xml.Xinclude_Load_Status
-Xinclude_Error_Kind           :: xml.Xinclude_Error_Kind
-Xinclude_Error                :: xml.Xinclude_Error
-Xinclude_Load_Proc            :: xml.Xinclude_Load_Proc
-Xinclude_Transcode_Proc       :: xml.Xinclude_Transcode_Proc
-Xinclude_Xpointer_Proc        :: xml.Xinclude_Xpointer_Proc
 Xinclude_Options              :: xml.Xinclude_Options
 expand_xinclude               :: xml.expand_xinclude
 DEFAULT_XINCLUDE_MAX_DEPTH    :: xml.DEFAULT_XINCLUDE_MAX_DEPTH
@@ -230,10 +222,7 @@ validate :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := con
 	return r.validate(f, src, opts, allocator) if f != nil && r != nil else tape.Bad_Option{"spec"}
 }
 
-@(require_results)
-validate_jcs :: proc(src: []u8, opts := tape.Options{}, allocator := context.allocator) -> tape.Error {
-	return json.validate_jcs(src, opts, allocator)
-}
+validate_jcs :: json.validate_jcs
 
 // Counts rows directly from columnar container metadata (Parquet footer / Arrow IPC batches)
 // without materializing row documents. Returns `supported = false` for non-columnar specs.
@@ -402,31 +391,20 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_wri
 
 // Streaming columnar writer (Parquet/Arrow): the schema is frozen before
 // the first chunk via a whole-input prescan (`Stream_Prescan` ->
-// `Stream_Preschema`), then later chunks append RowGroups/RecordBatches
+// Streaming columnar writer facade: commit a prescanned schema with
+// `stream_writer_begin_prescan`, then append RowGroups/RecordBatches
 // straight to the sink.
 Stream_Writer :: struct {
-	spec:   Spec,
-	pq:     parquet.Stream_Writer,
-	ar:     arrow.Stream_Writer,
-	active: bool,
+	spec: Spec,
+	pq:   parquet.Stream_Writer,
+	ar:   arrow.Stream_Writer,
 }
 
 // Whole-input schema prescan for the streaming columnar writer, behind the
 // facade so callers never import the format packages directly.
 Stream_Prescan :: struct {
 	spec: Spec,
-	pq:   parquet.Schema_Accum,
-	ar:   arrow.Schema_Accum,
-}
-
-// Finished prescan schema. On `stream_writer_begin_preschema` returning
-// `ok == true`, ownership transfers to `sw` (zeroing `sc^`); on `ok == false`
-// or error, `sc` stays owned by the caller so `defer preschema_destroy(&sc)`
-// is always safe.
-Stream_Preschema :: struct {
-	spec: Spec,
-	pq:   parquet.Stream_Schema,
-	ar:   arrow.Schema,
+	acc:  ops_write.Columnar_Accum,
 }
 
 prescan_init :: proc(ps: ^Stream_Prescan, spec: Spec, allocator: runtime.Allocator) -> bool {
@@ -436,11 +414,11 @@ prescan_init :: proc(ps: ^Stream_Prescan, spec: Spec, allocator: runtime.Allocat
 	ps^ = {}
 	#partial switch _ in spec {
 	case parquet.Spec:
-		parquet.schema_accum_init(&ps.pq, allocator)
+		parquet.schema_accum_init(&ps.acc, allocator)
 		ps.spec = spec
 		return true
 	case arrow.Spec:
-		arrow.schema_accum_init(&ps.ar, allocator)
+		arrow.schema_accum_init(&ps.acc, allocator)
 		ps.spec = spec
 		return true
 	}
@@ -448,92 +426,63 @@ prescan_init :: proc(ps: ^Stream_Prescan, spec: Spec, allocator: runtime.Allocat
 }
 
 prescan_add :: proc(ps: ^Stream_Prescan, doc: ^tape.Document, root: tape.Node_Index) -> bool {
-	if ps == nil {
+	if ps == nil || ps.spec == nil {
 		return false
 	}
-	#partial switch _ in ps.spec {
-	case parquet.Spec: return parquet.schema_accum_add(&ps.pq, doc, root)
-	case arrow.Spec:   return arrow.schema_accum_add(&ps.ar, doc, root)
-	}
-	return false
+	return ops_write.columnar_accum_add(&ps.acc, doc, root)
 }
 
 prescan_add_docs :: proc(ps: ^Stream_Prescan, docs: []tape.Document) -> bool {
-	if ps == nil {
+	if ps == nil || ps.spec == nil {
 		return false
 	}
-	#partial switch _ in ps.spec {
-	case parquet.Spec: return parquet.schema_accum_add_docs(&ps.pq, docs)
-	case arrow.Spec:   return arrow.schema_accum_add_docs(&ps.ar, docs)
-	}
-	return false
-}
-
-prescan_finish :: proc(ps: ^Stream_Prescan) -> Stream_Preschema {
-	if ps == nil {
-		return {}
-	}
-	spec := ps.spec
-	ps.spec = nil
-	#partial switch _ in spec {
-	case parquet.Spec: return {spec = spec, pq = parquet.schema_accum_finish(&ps.pq)}
-	case arrow.Spec:   return {spec = spec, ar = arrow.schema_accum_finish(&ps.ar)}
-	}
-	return {}
+	return ops_write.columnar_accum_add_docs(&ps.acc, docs)
 }
 
 prescan_destroy :: proc(ps: ^Stream_Prescan) {
 	if ps == nil {
 		return
 	}
-	parquet.schema_accum_destroy(&ps.pq)
-	arrow.schema_accum_destroy(&ps.ar)
+	ops_write.columnar_accum_destroy(&ps.acc)
 	ps^ = {}
 }
 
-preschema_destroy :: proc(sc: ^Stream_Preschema) {
-	if sc == nil {
-		return
-	}
-	parquet.destroy_stream_schema(&sc.pq)
-	arrow.destroy_schema(&sc.ar)
-	sc^ = {}
-}
-
-stream_writer_begin_preschema :: proc(
+// Finalizes `ps` (consuming and destroying it) and begins writing to `sink`.
+// Returns `ok == false` with `err == nil` when the prescanned schema requires the buffered writer.
+stream_writer_begin_prescan :: proc(
 	sw: ^Stream_Writer,
-	sc: ^Stream_Preschema,
+	ps: ^Stream_Prescan,
 	sink: io.Writer,
 	opts: Write_Options,
 	allocator: runtime.Allocator,
 ) -> (ok: bool, err: Write_Error) {
-	if sw == nil || sc == nil {
+	if sw == nil || ps == nil {
 		return false, nil
 	}
-	#partial switch target in sc.spec {
+	spec := ps.spec
+	ps.spec = nil
+	#partial switch target in spec {
 	case parquet.Spec:
-		enc := parquet.DEFAULT_ENCODE_OPTIONS
-		enc.runner = nil
-		ok, err = parquet.stream_writer_begin_inferred(&sw.pq, sink, opts, enc, &sc.pq, allocator)
+		sc := parquet.schema_accum_finish(&ps.acc)
+		defer parquet.destroy_stream_schema(&sc)
+		ok, err = parquet.stream_writer_begin_inferred(&sw.pq, sink, opts, parquet.DEFAULT_ENCODE_OPTIONS, &sc, allocator)
 	case arrow.Spec:
-		ok, err = arrow.stream_writer_begin_schema(&sw.ar, sink, target, opts, arrow.DEFAULT_ENCODE_OPTIONS, &sc.ar, allocator)
+		sc := arrow.schema_accum_finish(&ps.acc)
+		defer arrow.destroy_schema(&sc)
+		ok, err = arrow.stream_writer_begin_schema(&sw.ar, sink, target, opts, arrow.DEFAULT_ENCODE_OPTIONS, &sc, allocator)
 	case:
+		ops_write.columnar_accum_destroy(&ps.acc)
 		return false, nil
 	}
 	if err != nil || !ok {
 		stream_writer_destroy(sw)
 		return false, err
 	}
-	sw.spec = sc.spec
-	sw.active = true
-	sc^ = {}
+	sw.spec = spec
 	return true, nil
 }
 
 stream_writer_write_doc :: proc(sw: ^Stream_Writer, doc: ^tape.Document, root: tape.Node_Index) -> ops_write.Error {
-	if !sw.active {
-		return tape.Bad_Option{"stream_writer"}
-	}
 	#partial switch _ in sw.spec {
 	case parquet.Spec:
 		return parquet.stream_writer_write_doc(&sw.pq, doc, root)
@@ -544,9 +493,6 @@ stream_writer_write_doc :: proc(sw: ^Stream_Writer, doc: ^tape.Document, root: t
 }
 
 stream_writer_finish :: proc(sw: ^Stream_Writer) -> ops_write.Error {
-	if !sw.active {
-		return tape.Bad_Option{"stream_writer"}
-	}
 	#partial switch _ in sw.spec {
 	case parquet.Spec:
 		return parquet.stream_writer_finish(&sw.pq)
@@ -623,7 +569,7 @@ marshal :: proc(
 	case yaml.Spec:    return yaml.marshal(value, s, opts, plan, allocator)
 	case html.Spec:    return html.marshal(value, s, opts, plan, allocator)
 	case msgpack.Spec: return msgpack.marshal(value, s, opts, plan, allocator)
-	case arrow.Spec:   return arrow.marshal(value, s, opts, plan, allocator, arrow.DEFAULT_ENCODE_OPTIONS)
+	case arrow.Spec:   return arrow.marshal(value, s, opts, arrow.DEFAULT_ENCODE_OPTIONS, plan, allocator)
 	case parquet.Spec: return parquet.marshal(value, s, opts, parquet.DEFAULT_ENCODE_OPTIONS, plan, allocator)
 	case sheet.Spec:   return sheet.marshal(value, s, opts, plan, allocator)
 	case dotenv.Spec:  return dotenv.marshal(value, s, opts, plan, allocator)
@@ -652,7 +598,7 @@ marshal_to :: proc(
 	case yaml.Spec:    return yaml.marshal_to(sink, value, s, opts, plan, allocator)
 	case html.Spec:    return html.marshal_to(sink, value, s, opts, plan, allocator)
 	case msgpack.Spec: return msgpack.marshal_to(sink, value, s, opts, plan, allocator)
-	case arrow.Spec:   return arrow.marshal_to(sink, value, s, opts, plan, allocator, arrow.DEFAULT_ENCODE_OPTIONS)
+	case arrow.Spec:   return arrow.marshal_to(sink, value, s, opts, arrow.DEFAULT_ENCODE_OPTIONS, plan, allocator)
 	case parquet.Spec: return parquet.marshal_to(sink, value, s, opts, parquet.DEFAULT_ENCODE_OPTIONS, plan, allocator)
 	case sheet.Spec:   return sheet.marshal_to(sink, value, s, opts, plan, allocator)
 	case dotenv.Spec:  return dotenv.marshal_to(sink, value, s, opts, plan, allocator)
@@ -661,19 +607,6 @@ marshal_to :: proc(
 	case nil:
 	}
 	return tape.Bad_Option{"to"}
-}
-
-@(private = "file")
-parquet_schema_writable :: proc(elems: []parquet.Schema_Element) -> bool {
-	if len(elems) <= 1 {
-		return false
-	}
-	for se in elems {
-		if se.phys_type == .Int96 {
-			return false
-		}
-	}
-	return true
 }
 
 @(private = "file")
@@ -702,7 +635,7 @@ parquet_preserved_encode :: proc(
 	enc = parquet.DEFAULT_ENCODE_OPTIONS
 	enc.runner = read.runner
 	enc.key_value_metadata = kvs
-	if opts.sort_keys || !parquet_schema_writable(elems) {
+	if opts.sort_keys || !parquet.schema_writable(elems, allocator) {
 		parquet.destroy_schema_elements(elems, allocator)
 		return pq_to, enc, true
 	}
@@ -777,15 +710,8 @@ check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := sc
 	return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
 }
 
-@(require_results)
-check_document :: proc(doc: ^tape.Document, plan: ^schema_check.Plan, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
-	return schema_check.check_document(doc, plan, opts, sink, allocator)
-}
-
-@(require_results)
-check_document_node :: proc(doc: ^tape.Document, node: tape.Node_Index, plan: ^schema_check.Plan, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
-	return schema_check.check_document_node(doc, node, plan, opts, sink, allocator)
-}
+check_document :: schema_check.check_document
+check_document_node :: schema_check.check_document_node
 
 @(require_results)
 schema_root_is_array :: proc "contextless" (d: ^Schema_Description) -> bool {
@@ -796,10 +722,7 @@ schema_root_is_array :: proc "contextless" (d: ^Schema_Description) -> bool {
 	return ri != rules.NONE && int(ri) < len(d.nodes) && (.Array in d.nodes[ri].kinds)
 }
 
-@(require_results)
-diff_documents :: proc(a, b: ^tape.Document, opts := diff.Options{}, allocator := context.allocator) -> (diff.Result, diff.Error) {
-	return diff.diff_documents(a, b, opts, allocator)
-}
+diff_documents :: diff.diff_documents
 
 @(require_results)
 diff_bytes :: proc(
@@ -929,17 +852,6 @@ commit_same_family_any :: proc(want_doc: bool, ov: ^edit.Overlay, resolved: Spec
 }
 
 @(private = "file")
-commit_same_family :: #force_inline proc(ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Options, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> (res: edit.Commit_Result, err: edit.Error) {
-	_, res, err = commit_same_family_any(false, ov, resolved, eff_opts, allocator, yaml_opts)
-	return
-}
-
-@(private = "file")
-commit_same_family_document :: #force_inline proc(ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Options, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
-	return commit_same_family_any(true, ov, resolved, eff_opts, allocator, yaml_opts)
-}
-
-@(private = "file")
 commit_cross_format :: proc(ov: ^edit.Overlay, base_spec: Spec, has_base: bool, resolved: Spec, eff_opts: edit.Options, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> (res: edit.Commit_Result, err: edit.Error) {
 	src_doc: ^tape.Document
 	mat_doc: tape.Document
@@ -968,7 +880,7 @@ commit_cross_format :: proc(ov: ^edit.Overlay, base_spec: Spec, has_base: bool, 
 			src_doc = &mat_doc
 		} else {
 			base_opts := edit.Options{budget = eff_opts.budget, target = ov.base.format, reflow = true, edit_anchors = eff_opts.edit_anchors, overwrite_formulas = eff_opts.overwrite_formulas}
-			base_doc, base_res = commit_same_family_document(ov, base_spec, base_opts, allocator, yaml_opts) or_return
+			base_doc, base_res = commit_same_family_any(true, ov, base_spec, base_opts, allocator, yaml_opts) or_return
 			has_base_doc = true
 			base_dropped = base_res.dropped
 			src_doc = &base_doc
@@ -997,26 +909,10 @@ commit_cross_format :: proc(ov: ^edit.Overlay, base_spec: Spec, has_base: bool, 
 	}, nil
 }
 
-@(require_results)
-edit_commit :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit.Options{}, allocator := context.allocator, yaml_opts := tape.Yaml_Options{}) -> (res: edit.Commit_Result, err: edit.Error) {
+@(private = "file")
+edit_commit_any :: proc(want_doc: bool, ov: ^edit.Overlay, target: Spec, opts: edit.Options, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
 	if ov == nil || ov.base == nil {
-		return {}, edit.refuse(.No_Document, "edit_commit requires an initialized overlay")
-	}
-	resolved, eff_opts, ok := resolve_edit_target(ov, target, opts)
-	if !ok {
-		return {}, tape.Bad_Option{"target"}
-	}
-	base_spec, has_base := spec_of(ov.base.format)
-	if has_base && same_edit_family(base_spec, resolved) {
-		return commit_same_family(ov, resolved, eff_opts, allocator, yaml_opts)
-	}
-	return commit_cross_format(ov, base_spec, has_base, resolved, eff_opts, allocator, yaml_opts)
-}
-
-@(require_results)
-edit_commit_document :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit.Options{}, allocator := context.allocator, yaml_opts := tape.Yaml_Options{}) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
-	if ov == nil || ov.base == nil {
-		return {}, {}, edit.refuse(.No_Document, "edit_commit_document requires an initialized overlay")
+		return {}, {}, edit.refuse(.No_Document, "edit_commit_document requires an initialized overlay" if want_doc else "edit_commit requires an initialized overlay")
 	}
 	resolved, eff_opts, ok := resolve_edit_target(ov, target, opts)
 	if !ok {
@@ -1024,9 +920,12 @@ edit_commit_document :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit
 	}
 	base_spec, has_base := spec_of(ov.base.format)
 	if has_base && same_edit_family(base_spec, resolved) {
-		return commit_same_family_document(ov, resolved, eff_opts, allocator, yaml_opts)
+		return commit_same_family_any(want_doc, ov, resolved, eff_opts, allocator, yaml_opts)
 	}
 	res = commit_cross_format(ov, base_spec, has_base, resolved, eff_opts, allocator, yaml_opts) or_return
+	if !want_doc {
+		return {}, res, nil
+	}
 	bopts := tape.Options{budget = eff_opts.budget}
 	if _, is_yaml := resolved.(yaml.Spec); is_yaml {
 		bopts.format = yaml_opts
@@ -1048,6 +947,17 @@ edit_commit_document :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit
 		tape.clear_borrowed_archive(&d, res.bytes)
 	}
 	return d, res, nil
+}
+
+@(require_results)
+edit_commit :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit.Options{}, allocator := context.allocator, yaml_opts := tape.Yaml_Options{}) -> (res: edit.Commit_Result, err: edit.Error) {
+	_, res, err = edit_commit_any(false, ov, target, opts, allocator, yaml_opts)
+	return
+}
+
+@(require_results)
+edit_commit_document :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit.Options{}, allocator := context.allocator, yaml_opts := tape.Yaml_Options{}) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
+	return edit_commit_any(true, ov, target, opts, allocator, yaml_opts)
 }
 
 @(require_results)
@@ -1080,7 +990,4 @@ reconcile_edit_document :: proc(
 
 // Materializes `.Attribute` facts on XML/HTML elements into regular `"@attr": "val"` object members
 // (and `"#text"` for scalar elements carrying attributes), stripping `.Attribute` from `doc.facts`/`doc.present`.
-@(require_results)
-materialize_attrs :: proc(doc: ^tape.Document, allocator := context.allocator) -> tape.Error {
-	return ops_write.materialize_attrs(doc, allocator)
-}
+materialize_attrs :: ops_write.materialize_attrs

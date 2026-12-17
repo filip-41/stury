@@ -54,7 +54,7 @@ CI_FILTER_RULES := [engine.Filter_Error_Kind]struct{ code, pcode, rule: string }
 	.Index_Out_Of_Bounds = {"filter.index_out_of_bounds", "index_out_of_bounds", "Filter tuple index is out of bounds"},
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(private, optimization_mode = "favor_size")
 ci_filter_rule :: proc "contextless" (kind: engine.Filter_Error_Kind) -> (code, problem_code, rule_name: string) {
 	r := CI_FILTER_RULES[kind]
 	return r.code, r.pcode, r.rule
@@ -230,15 +230,9 @@ record_input_err_ci :: proc(
 	}
 	if msg == "" { msg = "input read or decompression error" }
 	if bl_filter != nil {
-		norm, nerr := ci_normalize_path(disp, alloc, bl_filter.base_dir)
-		if nerr == nil {
-			defer delete(norm, alloc)
-			fp_buf: [64]u8
-			fp := ci_compute_fingerprint({code = "io.read_error", file = norm, detail_key = msg, message = msg}, &fp_buf)
-			if baseline_filter_take(bl_filter, fp) {
-				if suppressed != nil { suppressed^ = true }
-				return
-			}
+		if matched, oom := baseline_filter_match(bl_filter, disp, "io.read_error", msg, msg, alloc); !oom && matched {
+			if suppressed != nil { suppressed^ = true }
+			return
 		}
 		if len(captured) > 0 && stderr_w.procedure != nil {
 			_, _ = io.write_string(stderr_w, captured)
@@ -372,12 +366,6 @@ ci_record_schema_errors :: proc(
 	col_offset: i64 = 0,
 ) -> bool {
 	if len(entries) == 0 { return true }
-	me, owned_ptrs, me_ok := make_problem_entries(entries, alloc)
-	if !me_ok {
-		r.oom = true
-		return false
-	}
-	defer free_problem_entries(me, owned_ptrs, alloc)
 
 	local_lidx: tape.Line_Index
 	use_lidx := lidx
@@ -388,36 +376,47 @@ ci_record_schema_errors :: proc(
 	defer if lidx == nil { tape.destroy_line_index(&local_lidx) }
 
 	snip_buf: [1024]u8
-	for e, idx in me {
-		ce := entries[idx]
+	for ce in entries {
+		mk := model.map_rules_kind(ce.kind)
+		ptr, ptr_owned, ptr_ok := schema_problem_pointer(ce, mk, alloc)
+		if !ptr_ok {
+			r.oom = true
+			return false
+		}
 		inst_loc := ce.instance_location if ce.instance_location != "" else "/"
 		line, col := 0, 0
 		snippet := ""
 		if !is_binary && len(psrc) > 0 {
 			off := min(place_off + ce.at, u64(len(psrc)))
-			want_snip := r.keep_snippets && !(len(redact_paths) > 0 && pointer_matches_redact(inst_loc, redact_paths)) && !snippet_overlaps_redacted(redact_spans, psrc, place_off, off)
+			want_snip := r.keep_snippets && !(len(redact_paths) > 0 && model.redact_pointer_matches(inst_loc, redact_paths)) && !snippet_overlaps_redacted(redact_spans, psrc, place_off, off)
 			line, col, snippet = locate_error_snippet(psrc, use_lidx, off, line_offset, col_offset, want_snip, snip_buf[:], alloc)
 		}
-		base_msg := resolve_schema_error_msg(e, entries, idx, redact_paths, alloc)
-		full_msg := fmt.aprintf("%s at %s", base_msg, inst_loc, allocator = alloc)
-		detail_key, dk_err := ci_schema_detail_key(e.kind, ce.keyword, ce.expected, alloc)
-		if dk_err != nil {
-			delete(full_msg, alloc)
-			delete(base_msg, alloc)
+		base_msg, mok := schema_error_msg_for(ce, mk, ptr, redact_paths, alloc)
+		if !mok {
+			if ptr_owned { delete(ptr, alloc) }
 			r.oom = true
 			return false
 		}
-		code, rule_name := ci_schema_rule(e.kind, ce.keyword)
+		full_msg := fmt.aprintf("%s at %s", base_msg, inst_loc, allocator = alloc)
+		detail_key, dk_err := ci_schema_detail_key(mk, ce.keyword, ce.expected, alloc)
+		if dk_err != nil {
+			delete(full_msg, alloc)
+			delete(base_msg, alloc)
+			if ptr_owned { delete(ptr, alloc) }
+			r.oom = true
+			return false
+		}
+		code, rule_name := ci_schema_rule(mk, ce.keyword)
 		ok := ci_report_push(r, {
 			code                = code,
-			problem_code        = model.error_code(e.kind),
+			problem_code        = model.error_code(mk),
 			rule_name           = rule_name,
 			level               = .Error,
 			file                = file,
 			line                = line,
 			col                 = col,
 			pointer             = inst_loc,
-			problem_pointer     = e.pointer,
+			problem_pointer     = ptr,
 			has_problem_pointer = true,
 			schema_path         = ce.keyword_location,
 			detail_key          = detail_key,
@@ -430,6 +429,7 @@ ci_record_schema_errors :: proc(
 		delete(detail_key, alloc)
 		delete(full_msg, alloc)
 		delete(base_msg, alloc)
+		if ptr_owned { delete(ptr, alloc) }
 		if !ok { return false }
 	}
 	return true
@@ -485,10 +485,12 @@ ci_record_compat_findings :: proc(
 	o: ^Options,
 	new_file: string,
 	cmp: ^schema.Comparison,
+	back_failed: bool,
+	fwd_failed: bool,
 	alloc: runtime.Allocator,
 ) -> bool {
-	need_back := (o.compat == .Backward || o.compat == .Full) && cmp.old_in_new.verdict != .Yes
-	need_fwd := (o.compat == .Forward || o.compat == .Full) && cmp.new_in_old.verdict != .Yes
+	need_back := (o.compat == .Backward || o.compat == .Full) && back_failed
+	need_fwd := (o.compat == .Forward || o.compat == .Full) && fwd_failed
 	if !need_back && !need_fwd {
 		return true
 	}
@@ -502,14 +504,7 @@ ci_record_compat_findings :: proc(
 		if !hits_back && !hits_fwd {
 			continue
 		}
-		os_txt, ns_txt := "none", "none"
-		os_own, ns_own := false, false
-		if ov, ok := ch.old.?; ok {
-			if jt, jok := value_json_text(ov, alloc); jok { os_txt, os_own = jt, true }
-		}
-		if nv, ok := ch.new.?; ok {
-			if jt, jok := value_json_text(nv, alloc); jok { ns_txt, ns_own = jt, true }
-		}
+		os_txt, os_own, ns_txt, ns_own := schema_change_texts(ch, alloc)
 		strings.builder_reset(&sb)
 		write_steps(&sb, ch.path, false)
 		fmt.sbprintf(&sb, " %s: %s -> %s (%v)", ch.keyword, os_txt, ns_txt, ch.effect)
@@ -560,10 +555,7 @@ ci_record_compat_findings :: proc(
 		if inc.verdict == .No {
 			code = "compat.breaking" if dir == "backward" else "compat.forward_breaking"
 			rule_name = "Backward-incompatible schema change" if dir == "backward" else "Forward-incompatible schema change"
-			witness_doc := inc.witness
-			w, wok := "", false
-			if len(witness_doc.nodes) > 0 { w, wok = json_text(&witness_doc, alloc) }
-			if wok {
+			if w, wok := witness_json_text(inc, alloc); wok {
 				fmt.sbprintf(sb, "%s compatibility broken: witness %s passes %s and fails %s", dir, w, from, to)
 				delete(w, alloc)
 			} else {

@@ -7,6 +7,7 @@ import "core:io"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
+import "stury:lib/schema/schema"
 
 @(private)
 commit_file_output :: proc(
@@ -133,8 +134,12 @@ report_format_error :: proc(
 		return print_tape_error(stderr_w, display, err, src, sp, false, place_src, place_off, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
 	case engine.Write_Error:
 		if ioe, is_io := err.(io.Error); is_io {
-			osink.failed, osink.io_err = true, ioe
-			return EXIT_USAGE
+			if osink != nil {
+				osink.failed, osink.io_err = true, ioe
+				return EXIT_USAGE
+			}
+			fmt.wprintf(stderr_w, "stury: error (%s): I/O error: %v\n", display, ioe)
+			return EXIT_RUNTIME
 		}
 		msg: string
 		if _, is_ref := err.(engine.Write_Refused); is_ref {
@@ -200,12 +205,12 @@ Par_File_Buffers :: struct {
 }
 
 @(private)
-par_file_buffers_init :: proc(b: ^Par_File_Buffers, lalloc: runtime.Allocator, ci_proto: ^CI_Report, suite_name, base_dir: string) {
+par_file_buffers_init :: proc(b: ^Par_File_Buffers, lalloc: runtime.Allocator, ci_proto: ^CI_Report, suite_name, base_dir: string, ci_alloc := runtime.Allocator{}) {
 	bytes.buffer_init_allocator(&b.out_buf, 0, 0, lalloc)
 	b.err_sb = strings.builder_make(lalloc)
 	if ci_proto != nil {
 		b.has_ci = true
-		ci_report_init(&b.ci, lalloc, suite_name, base_dir)
+		ci_report_init(&b.ci, ci_alloc if ci_alloc.procedure != nil else lalloc, suite_name, base_dir)
 		b.ci.keep_snippets = ci_proto.keep_snippets
 	}
 }
@@ -267,7 +272,6 @@ Par_Wave_State :: struct {
 	ci_suite:        string,
 	report_base_dir: string,
 	skip_cleanup:    bool,
-	use_out_err:     bool,
 	stop_on_usage:   bool,
 	fatal_code:      int,
 	has_open_err:    bool,
@@ -286,18 +290,13 @@ Par_File_Wave_Ops :: struct($Slot, $Ctx: typeid) {
 	on_drain:     proc(w: ^Par_Wave_State, ctx: ^Ctx, s: ^Slot) -> bool,
 }
 
-@(private)
-par_file_wave_cap :: proc "contextless" (num_paths: int, runner: ^tape.Runner) -> int {
-	return min(num_paths, (runner.threads + 1) * 4)
-}
-
 // Generic multi-file parallel wave driver: allocates up to `wave_cap` reusable slots,
 // prepares each wave sequentially on the coordinator thread, runs `fan_each` over ready
 // slots, drains outputs/CI in deterministic file order, and flushes deferred usage errors
 // only after draining any preceding slots in a partial wave.
 @(private)
 par_file_wave_run :: proc($Slot: typeid, paths: []string, runner: ^tape.Runner, w: ^Par_Wave_State, ctx: ^$Ctx, ops: Par_File_Wave_Ops(Slot, Ctx)) {
-	wave_cap := par_file_wave_cap(len(paths), runner)
+	wave_cap := min(len(paths), (runner.threads + 1) * 4)
 	if wave_cap < 2 { return }
 	slots, serr := make([]Slot, wave_cap, w.lalloc)
 	if serr != nil { return }
@@ -354,7 +353,7 @@ par_file_wave_run :: proc($Slot: typeid, paths: []string, runner: ^tape.Runner, 
 			s := &slots[k]
 			if ops.pre_flush != nil && !ops.pre_flush(w, ctx, s) { w.fatal_ret = true; return }
 			if !par_file_buffers_flush_io(&s.bufs, w.osink, w.stderr_w) {
-				w.fatal_code = report_out_stream_error(w.osink, w.stderr_w) if w.use_out_err else report_stdout_error(w.stderr_w, w.osink.io_err)
+				w.fatal_code = report_out_stream_error(w.osink, w.stderr_w)
 				w.fatal_ret = true
 				return
 			}
@@ -365,11 +364,6 @@ par_file_wave_run :: proc($Slot: typeid, paths: []string, runner: ^tape.Runner, 
 			}
 			if !par_file_buffers_merge_ci(&s.bufs, w.ci_ptr, s.path) { break }
 			w.worst = max(w.worst, s.code)
-			if w.osink.failed {
-				w.fatal_code = report_out_stream_error(w.osink, w.stderr_w) if w.use_out_err else report_stdout_error(w.stderr_w, w.osink.io_err)
-				w.fatal_ret = true
-				return
-			}
 			if w.stop_on_usage && s.code == EXIT_USAGE { w.fatal_code = EXIT_USAGE; w.fatal_ret = true; return }
 		}
 		if usage_failed {
@@ -438,6 +432,40 @@ verb_ci_ctx_destroy :: proc(c: ^Verb_CI_Ctx, skip := false) {
 	if c.base_dir != "" { delete(c.base_dir, c.base_dir_alloc) }
 	verb_budget_destroy(&c.budget)
 	c^ = {}
+}
+
+@(private, optimization_mode = "favor_size")
+apply_sheet_table_opt :: proc(eff_o: ^Options, o: ^Options, sc: ^schema.Compiled, e: engine.Format_Entry, stderr_w: io.Writer) -> bool {
+	if o.schema_table == "" || o.schema_file != "" || sc != nil { return true }
+	if e.family != .Sheet {
+		fmt.wprintln(stderr_w, "stury: --table requires --schema <file> with a SQL DDL schema")
+		return false
+	}
+	if eff_o.sheet_in.sheet != "" && eff_o.sheet_in.selector != .Table {
+		fmt.wprintln(stderr_w, "stury: --table cannot be combined with --sheet, --range, or --defined-name")
+		return false
+	}
+	if eff_o.sheet_in.all_sheets {
+		fmt.wprintln(stderr_w, "stury: --table and --all-sheets are mutually exclusive")
+		return false
+	}
+	eff_o.sheet_in.sheet = o.schema_table
+	eff_o.sheet_in.selector = .Table
+	eff_o.schema_table = ""
+	return true
+}
+
+@(private, optimization_mode = "favor_size")
+par_prepare_base_schema :: proc(
+	o: ^Options,
+	sc_cache: ^Schema_Cache,
+	has_rules, enable_schema: bool,
+	stdin_override: Maybe([]u8),
+	stderr_w: io.Writer,
+) -> (base_sc: ^schema.Compiled, ok: bool) {
+	if has_rules || !enable_schema || o.schema_file == "" { return nil, true }
+	if is_ddl_schema_path(o.schema_file) || o.schema_file == "-" || o.schema_table != "" { return nil, true }
+	return schema_cache_get(sc_cache, o, o.schema_file, stderr_w, stdin_override)
 }
 
 @(private, optimization_mode = "favor_size")

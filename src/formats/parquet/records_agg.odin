@@ -12,48 +12,10 @@ import "stury:lib/core/tape"
 // unresolved or date-typed columns — so the caller falls back to the generic
 // per-row records path.
 
-Agg_Sink_Proc :: tape.Agg_Sink_Proc
-Agg_Scan_Stats :: tape.Agg_Scan_Stats
-
-@(private, require_results)
-agg_resolve_col :: proc(r: ^Records, want: string, ci: bool) -> int {
-	root := &r.tree.nodes[r.tree.root]
-	found := -1
-	for cidx, ci2 in root.children {
-		sn := &r.tree.nodes[cidx]
-		if name_equals(sn.name, sn.name_invalid_utf8, want) {
-			if found >= 0 {
-				return -2 // ambiguous duplicate
-			}
-			found = ci2
-		}
-	}
-	if found >= 0 || !ci {
-		return found
-	}
-	for cidx, ci2 in root.children {
-		sn := &r.tree.nodes[cidx]
-		if sn.name_invalid_utf8 {
-			continue
-		}
-		if strings.equal_fold(sn.name, want) {
-			if found >= 0 {
-				return -2
-			}
-			found = ci2
-		}
-	}
-	return found
-}
-
-
-// `tape.Error` values are plain data (tags, offsets, static messages); copying
-// through bytes breaks stack-provenance tracking for errors that flowed from
-// allocator/sink arguments of the scan.
 @(private = "file", require_results)
-agg_error_detached :: #force_no_inline proc(e: tape.Error) -> tape.Error {
-	buf := transmute([size_of(tape.Error)]u8)e
-	return transmute(tape.Error)buf
+agg_tree_col_info :: proc "contextless" (tree: ^Schema_Tree, i: int) -> (string, bool) {
+	sn := &tree.nodes[tree.nodes[tree.root].children[i]]
+	return sn.name, sn.name_invalid_utf8
 }
 
 @(private = "file", require_results)
@@ -120,7 +82,7 @@ agg_decode_rg_col :: proc(
 		out_ids,
 		out_has_d,
 	); derr != nil {
-		return agg_error_detached(derr)
+		return tape.error_detached(derr)
 	}
 	if projected {
 		if has_d {
@@ -140,10 +102,10 @@ agg_scan_rgs :: #force_no_inline proc(
 	spec: Spec,
 	opts: Options,
 	cols: []tape.Batch_Col,
-	sink: Agg_Sink_Proc,
+	sink: tape.Agg_Sink_Proc,
 	sink_ctx: rawptr,
 	allocator := context.allocator,
-	scan_stats: ^Agg_Scan_Stats = nil,
+	scan_stats: ^tape.Agg_Scan_Stats = nil,
 ) -> (handled: bool, err: tape.Error) {
 	if sink == nil {
 		return false, nil
@@ -155,7 +117,7 @@ agg_scan_rgs :: #force_no_inline proc(
 			if _, is_bad_opt := r.err.(tape.Bad_Option); is_bad_opt {
 				return false, nil
 			}
-			return true, agg_error_detached(r.err)
+			return true, tape.error_detached(r.err)
 		}
 		return true, nil
 	}
@@ -178,7 +140,7 @@ agg_scan_rgs :: #force_no_inline proc(
 	}
 	defer delete(proj_cols, allocator)
 	for c, i in cols {
-		ci := agg_resolve_col(&r, c.name, c.ci)
+		ci := tape.agg_resolve_column(len(r.tree.nodes[r.tree.root].children), c.name, c.ci, &r.tree, agg_tree_col_info, strings.equal_fold)
 		if ci < 0 {
 			return false, nil
 		}
@@ -190,7 +152,7 @@ agg_scan_rgs :: #force_no_inline proc(
 		resolved[i] = ci
 		proj_cols[ci] = true
 	}
-	pred_buf: [MAX_PUSHED_PREDS]Resolved_Pred = ---
+	pred_buf: [tape.MAX_PUSHED_PREDS]Resolved_Pred = ---
 	n_preds := 0
 	filter_rows := false
 	if filter != nil && len(filter.preds) > 0 {

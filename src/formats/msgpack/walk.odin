@@ -268,7 +268,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 			}
 		case .Fixarray, .Fixmap:
 			if d >= w.depth {
-				if k := deepen(w, &hs, i); k != 0 {
+				if k := binary.deepen(w, &hs, i); k != 0 {
 					return hook.walk_result(i, k)
 				}
 			}
@@ -303,7 +303,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 				return short(w, start, d, top, false)
 			}
 			if d >= w.depth {
-				if k := deepen(w, &hs, i); k != 0 {
+				if k := binary.deepen(w, &hs, i); k != 0 {
 					return hook.walk_result(i, k)
 				}
 			}
@@ -351,7 +351,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 			}
 			if STRICT && b == 0xcb {
 				bits := u64(intrinsics.unaligned_load((^u64be)(raw_data(src)[i + 1:])))
-				if double_fits_single(bits) {
+				if binary.double_fits_single(bits) {
 					return fault(i, .Bad_Char, .Not_Preferred)
 				}
 			}

@@ -428,6 +428,20 @@ is_raw_name :: #force_inline proc "contextless" (name: string) -> bool {
 	return false
 }
 
+is_void_ci :: proc "contextless" (name: string) -> bool {
+	if len(name) < 2 || len(name) > 8 { return false }
+	lower: [8]u8 = ---
+	for i in 0 ..< len(name) { c := name[i]; lower[i] = c | 0x20 if c - 'A' < 26 else c }
+	return is_void_name(string(lower[:len(name)]))
+}
+
+is_raw_ci :: proc "contextless" (name: string) -> bool {
+	if len(name) < 3 || len(name) > 9 { return false }
+	lower: [9]u8 = ---
+	for i in 0 ..< len(name) { c := name[i]; lower[i] = c | 0x20 if c - 'A' < 26 else c }
+	return is_raw_name(string(lower[:len(name)]))
+}
+
 @(private)
 keeps_space_name :: #force_inline proc "contextless" (name: string) -> bool {
 	return name == "pre" || name == "listing" || name == "textarea"

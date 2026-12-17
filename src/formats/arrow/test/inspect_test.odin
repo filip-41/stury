@@ -32,13 +32,10 @@ arrow_inspect_file_and_stream_flat_and_nested :: proc(t: ^testing.T) {
 
 			testing.expect_value(t, info.is_file, spec == .File)
 			testing.expect_value(t, info.num_rows, i64(4))
-			testing.expect_value(t, info.num_batches, 2)
 			testing.expect_value(t, len(info.batches), 2)
-			testing.expect_value(t, info.batches[0].index, 0)
 			testing.expect_value(t, info.batches[0].num_rows, i64(2))
 			testing.expect(t, info.batches[0].body_length > 0)
 			testing.expect_value(t, info.batches[0].compression, comp)
-			testing.expect_value(t, info.batches[1].index, 1)
 			testing.expect_value(t, info.batches[1].num_rows, i64(2))
 
 			testing.expect_value(t, len(info.columns), 6)
@@ -88,7 +85,7 @@ arrow_inspect_explicit_types_zero_rows_and_errors :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, info.is_file, true)
 	testing.expect_value(t, info.num_rows, i64(0))
-	testing.expect_value(t, info.num_batches, 0)
+	testing.expect_value(t, len(info.batches), 0)
 	testing.expect_value(t, len(info.columns), 3)
 	testing.expect_value(t, info.columns[0].type_name, "uint16")
 	testing.expect_value(t, info.columns[1].type_name, "float32")
@@ -188,4 +185,22 @@ arrow_inspect_budgets_utf8_and_truncated_file :: proc(t: ^testing.T) {
 	_, cum_err := arrow.inspect(ipc, {budget = {memory = 4800}})
 	cum_ex, is_cum_ex := cum_err.(tape.Exceeded)
 	testing.expectf(t, is_cum_ex && cum_ex.kind == .Memory, "got %v", cum_err)
+}
+
+@(test)
+arrow_text_decoded_rejects_oob_and_short_numeric_tokens :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	f := arrow.as(.File)
+	src := [?]u8{1, 2, 3, 4}
+	buf: [64]u8
+	// Out-of-bounds offset for NUM_I32 (spelling = 2).
+	_, ok_oob := f.decode(src[:], tape.Node{lo = 99, n = 4, kind = .Number, spelling = 2}, buf[:], nil)
+	testing.expect(t, !ok_oob)
+	// Truncated byte count for NUM_I32 (n = 2 < 4).
+	_, ok_short := f.decode(src[:], tape.Node{lo = 0, n = 2, kind = .Number, spelling = 2}, buf[:], nil)
+	testing.expect(t, !ok_short)
+	// Valid NUM_I32 succeeds.
+	s, ok_valid := f.decode(src[:], tape.Node{lo = 0, n = 4, kind = .Number, spelling = 2}, buf[:], nil)
+	testing.expect(t, ok_valid)
+	testing.expect_value(t, s, "67305985")
 }

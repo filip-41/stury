@@ -1,6 +1,7 @@
 package cli
 
 import "base:runtime"
+import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:math"
@@ -11,39 +12,6 @@ import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/schema"
-
-@(private = "file")
-value_date_kind :: proc(h: ^query.Heap, v: query.Value) -> tape.Date_Kind {
-	if d, at, ok := query.value_origin_doc(v); ok && d != nil {
-		if dk := tape.date_kind(d, at); dk != .None {
-			return dk
-		}
-		if v.kind == .Node {
-			return .None
-		}
-	}
-	if !query.value_may_have_facts(v) {
-		return .None
-	}
-	prev_tainted := h.tainted
-	defer if h.tainted && !prev_tainted {
-		h.tainted = prev_tainted
-	}
-	tv, st := query.fact_read(h, v, .Tag)
-	if h.tainted && !prev_tainted {
-		if st == .Ok { query.release(h, tv) }
-		return .None
-	}
-	if st != .Ok {
-		query.clear_error(h)
-		return .None
-	}
-	defer query.release(h, tv)
-	if !query.is_text(tv) {
-		return .None
-	}
-	return tape.date_kind_from_tag(query.text_of(tv))
-}
 
 // Unified iterative walker emitting tokens from `root` to `sink`.
 @(private)
@@ -108,7 +76,7 @@ value_emit_tokens :: proc(
 		case .False:         if take(sink, .False, "") != nil { return false }
 		case .True:          if take(sink, .True, "") != nil { return false }
 		case .String:
-			dk := value_date_kind(h, v) if take_date != nil else .None
+			dk := query.value_date_kind(h, v) if take_date != nil else .None
 			if dk != .None {
 				if take_date(sink, query.text_of(v), dk) != nil { return false }
 			} else if take(sink, .String, query.text_of(v)) != nil {
@@ -158,11 +126,7 @@ value_emit_tokens :: proc(
 			clear(ch)
 			for {
 				ck, cx, more, ns := query.cursor_next(h, &c)
-				if ns != .Ok {
-					for item in ch^ { query.release(h, item.k); query.release(h, item.v) }
-					clear(ch)
-					return false
-				}
+				if ns != .Ok { return false }
 				if !more { break }
 				append(ch, Token_Task{k = ck if is_obj else query.ABSENT, v = cx})
 				if !is_obj { query.release(h, ck) }
@@ -200,11 +164,7 @@ write_table_row :: proc(h: ^query.Heap, v: query.Value, tw: ^engine.Dsv_Writer, 
 @(private)
 Render_Table_Writer :: struct {
 	kind:      Output_Render,
-	sort_keys: bool,
-	compact:   bool,
-	no_header: bool,
-	max_width: int,
-	color:     bool,
+	ropts:     engine.Render_Options,
 	tokens:    engine.Write_Token_Tape,
 	count:     u64,
 	failed:    bool,
@@ -215,8 +175,7 @@ Render_Table_Writer :: struct {
 
 @(private)
 render_table_writer_start :: proc(rtw: ^Render_Table_Writer, kind: Output_Render, o: ^Options, sink_w: io.Writer, alloc: runtime.Allocator) -> bool {
-	ro := cli_render_opts(o)
-	rtw^ = {kind = kind, sort_keys = ro.sort_keys, compact = ro.compact, no_header = ro.no_header, max_width = ro.max_width, color = ro.color, sink = sink_w, allocator = alloc}
+	rtw^ = {kind = kind, ropts = cli_render_opts(o), sink = sink_w, allocator = alloc}
 	if kind != .Table && kind != .Markdown {
 		rtw.err = tape.Bad_Option{"to"}
 		return false
@@ -312,7 +271,9 @@ render_table_writer_end :: proc(rtw: ^Render_Table_Writer) -> (err: engine.Write
 	doc, derr := engine.token_tape_document(&rtw.tokens)
 	if derr != nil { return derr, "" }
 	root := tape.Node_Index(1) if rtw.count == 1 else tape.ROOT
-	werr := write_doc_render_to(rtw.sink, &doc, rtw.kind, {node = root, sort_keys = rtw.sort_keys, compact = rtw.compact, no_header = rtw.no_header, max_width = rtw.max_width, color = rtw.color}, rtw.allocator)
+	ro := rtw.ropts
+	ro.node = root
+	werr := write_doc_render_to(rtw.sink, &doc, rtw.kind, ro, rtw.allocator)
 	if werr != nil {
 		if _, is_io := werr.(io.Error); !is_io {
 			return werr, write_error_string_ctx(werr, &doc, nil, rtw.allocator, root)
@@ -521,7 +482,7 @@ watch_facts_for :: proc "contextless" (o: ^Options, cfg: ^Render_Config, sp: eng
 	if o.has_to && cfg.to_spec != nil {
 		if te, ok := engine.entry_of_spec(cfg.to_spec); ok && te.family == .Sheet {
 			// Token-mediated query writes emit cell values only (stripping formulas, merges, styles, hidden, tables, defined names, auto-filters).
-			sheet_subset = {.Formula, .Merge, .Style, .Hidden, .Table, .Defined_Name, .Auto_Filter}
+			sheet_subset = SHEET_WORKBOOK_EXTRA_FACTS
 		}
 	}
 	if o.facts {
@@ -676,11 +637,8 @@ write_value_as_format :: proc(
 	alloc: runtime.Allocator,
 	no_doc_bypass := false,
 	dropped_out: ^tape.Facts = nil,
-	to_render := Output_Render.None,
-	render_opts := engine.Render_Options{},
 ) -> (bool, string) {
-	rkind := to_render
-	if rkind == .None && !no_doc_bypass {
+	if !no_doc_bypass {
 		entry, found := engine.entry_of_spec(to)
 		if found && !entry.tabular {
 			if ov, ov_h, is_ov := query.overlay_handle(v); is_ov && ov != nil && ov.base != nil {
@@ -719,21 +677,13 @@ write_value_as_format :: proc(
 		}
 	}
 
-	preserve_bytes := rkind == .None && engine.is_binary_spec(to)
-	doc, derr := engine.value_to_document(h, v, preserve_bytes = preserve_bytes, max_depth = max_depth, double_fmt = jq.jq_double, allocator = alloc)
+	doc, derr := engine.value_to_document(h, v, preserve_bytes = engine.is_binary_spec(to), max_depth = max_depth, double_fmt = jq.jq_double, allocator = alloc)
 	if derr != nil {
 		return false, write_error_string(derr, alloc)
 	}
 	defer tape.destroy_document(&doc)
 	dst := sink_w if sink_w.procedure != nil else dyn_bytes_writer(out)
-	wdr: tape.Facts
-	werr: engine.Write_Error
-	if rkind != .None {
-		werr = write_doc_render_to(dst, &doc, rkind, render_opts, alloc)
-		if werr == nil { wdr = doc_fact_kinds(&doc) }
-	} else {
-		wdr, werr = engine.write_to(dst, &doc, to, wopts, alloc)
-	}
+	wdr, werr := engine.write_to(dst, &doc, to, wopts, alloc)
 	if werr != nil { return false, write_error_string_ctx(werr, &doc, to, alloc) }
 	if dropped_out != nil { dropped_out^ += wdr }
 	return true, ""
@@ -798,6 +748,78 @@ write_error_string_ctx :: proc(werr: engine.Write_Error, doc: ^tape.Document, to
 		return fmt.aprintf("I/O error: %v", e, allocator = alloc)
 	}
 	return strings.clone("write failed", alloc)
+}
+
+@(private)
+SHEET_WORKBOOK_EXTRA_FACTS :: tape.Facts{.Formula, .Merge, .Style, .Hidden, .Table, .Defined_Name, .Auto_Filter}
+
+@(private = "file")
+yaml_skip_leading :: proc "contextless" (b: []u8) -> int {
+	i := 0
+	if len(b) >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { i = 3 }
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i += 1
+		case '#':
+			for i < len(b) && b[i] != '\n' && b[i] != '\r' { i += 1 }
+		case:
+			return i
+		}
+	}
+	return i
+}
+
+@(private)
+yaml_is_empty_or_comments :: proc "contextless" (src: []u8) -> bool {
+	return yaml_skip_leading(src) >= len(src)
+}
+
+// Reports whether YAML bytes already start with a directive (`%...`) or document-start marker (`---`),
+// skipping an optional UTF-8 BOM, whitespace, and leading `# ...` comment lines.
+@(private)
+yaml_has_doc_start :: proc "contextless" (b: []u8) -> bool {
+	i := yaml_skip_leading(b)
+	if i >= len(b) { return false }
+	if b[i] == '%' { return true }
+	if i + 3 <= len(b) && b[i] == '-' && b[i + 1] == '-' && b[i + 2] == '-' {
+		return i + 3 == len(b) || b[i + 3] == ' ' || b[i + 3] == '\t' || b[i + 3] == '\r' || b[i + 3] == '\n'
+	}
+	return false
+}
+
+// Reports whether YAML bytes end with an explicit document-end marker (`...`), ignoring trailing whitespace/comments.
+@(private)
+yaml_ends_with_doc_end :: proc(b: []u8) -> bool {
+	end := len(b)
+	for end > 0 {
+		ls := bytes.last_index_byte(b[:end], '\n') + 1
+		line := b[ls:end]
+		if len(line) > 0 && line[len(line) - 1] == '\r' { line = line[:len(line) - 1] }
+		i := 0
+		for i < len(line) && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+		if i == len(line) || line[i] == '#' {
+			if ls == 0 { break }
+			end = ls - 1
+			continue
+		}
+		if len(line) >= 3 && line[0] == '.' && line[1] == '.' && line[2] == '.' {
+			return len(line) == 3 || line[3] == ' ' || line[3] == '\t'
+		}
+		return false
+	}
+	return false
+}
+
+@(private)
+append_yaml_doc_sep :: proc(out: ^[dynamic]u8, next: []u8, check_end := true) -> runtime.Allocator_Error {
+	if len(out^) > 0 && out^[len(out^) - 1] != '\n' {
+		append(out, '\n') or_return
+	}
+	if !yaml_has_doc_start(next) && (!check_end || !yaml_ends_with_doc_end(out^[:])) {
+		append(out, "---\n") or_return
+	}
+	return nil
 }
 
 @(private, optimization_mode = "favor_size")

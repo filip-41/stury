@@ -88,6 +88,21 @@ cuts_by :: proc(n, size: int) -> []int {
 	return cuts[:]
 }
 
+// Single-byte cut sets `{1}, {2}, ..., {n - 1}` plus the every-byte cut set `{1, 2, ..., n - 1}` in `temp_allocator`.
+single_and_every_cuts :: proc(n: int) -> [][]int {
+	if n <= 1 {
+		return nil
+	}
+	every := make([]int, n - 1, context.temp_allocator)
+	out := make([dynamic][]int, 0, n, context.temp_allocator)
+	for cut in 1 ..< n {
+		every[cut - 1] = cut
+		append(&out, every[cut - 1:cut])
+	}
+	append(&out, every)
+	return out[:]
+}
+
 // The code of `err` a test compares: a fault's rule code, or a word for each other error.
 code_of :: proc(err: tape.Error) -> string {
 	switch e in err {

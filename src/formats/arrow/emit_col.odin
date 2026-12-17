@@ -24,16 +24,43 @@ arrow_field_date_kind :: proc "contextless" (fld: ^Field) -> tape.Date_Kind {
 }
 
 @(private, require_results)
-schema_fields_have_dates :: proc "contextless" (fields: []Field) -> bool {
-	for &f in fields {
-		if arrow_field_date_kind(&f) != .None {
-			return true
-		}
-		if len(f.children) > 0 && schema_fields_have_dates(f.children) {
+field_has_dates :: proc "contextless" (f: ^Field) -> bool {
+	if arrow_field_date_kind(f) != .None {
+		return true
+	}
+	for &c in f.children {
+		if field_has_dates(&c) {
 			return true
 		}
 	}
 	return false
+}
+
+// Validates and unpacks the `(offsets, text)` slab layout for a pre-formatted Date/Time/Timestamp/Decimal column.
+@(private, require_results)
+formatted_slab_layout :: #force_inline proc "contextless" (
+	fld: ^Field,
+	bd: ^Batch_Data,
+	node_lo, buf_lo: int,
+	row_end: i64,
+) -> (fspan: Buf_Span, text_base, text_max: u64, kind: tape.Kind, sp: u16, ok: bool) #no_bounds_check {
+	fspan = bd.bufs[buf_lo + 1]
+	n_i64 := bd.nodes[node_lo].length
+	if n_i64 < 0 || row_end > n_i64 || u64(n_i64) > max(u64) / 4 - 1 {
+		return
+	}
+	offs_bytes := (u64(n_i64) + 1) * 4
+	if offs_bytes > fspan.n {
+		return
+	}
+	text_base = fspan.lo + offs_bytes
+	text_max = fspan.n - offs_bytes
+	if fld.kind == .Decimal {
+		kind, sp = .Number, NUM_TEXT | tape.BINARY_NUM_TEXT
+	} else {
+		kind, sp = .String, tape.date_bits(arrow_field_date_kind(fld))
+	}
+	return fspan, text_base, text_max, kind, sp, true
 }
 
 @(private = "file", require_results)
@@ -214,20 +241,10 @@ fill_flat_column :: proc "contextless" (
 	case .Date, .Time, .Timestamp, .Decimal:
 		val_span := bd.bufs[buf_lo]
 		has_nulls := val_span.n != 0
-		fspan := bd.bufs[buf_lo + 1]
-		n_i64 := bd.nodes[node_lo].length
-		if n_i64 < 0 || i64(r_hi) > n_i64 || u64(n_i64) > max(u64) / 4 - 1 {
+		fspan, text_base, text_max, kind, sp, lok := formatted_slab_layout(fld, bd, node_lo, buf_lo, i64(r_hi))
+		if !lok || (has_nulls && u64((r_hi - 1) >> 3) >= val_span.n) {
 			return fill_flat_column_fallback(backing, fld, bd, node_lo, buf_lo, r_lo, r_hi, dst, stride, lax_utf8)
 		}
-		offs_bytes := (u64(n_i64) + 1) * 4
-		if offs_bytes > fspan.n || (has_nulls && u64((r_hi - 1) >> 3) >= val_span.n) {
-			return fill_flat_column_fallback(backing, fld, bd, node_lo, buf_lo, r_lo, r_hi, dst, stride, lax_utf8)
-		}
-		text_base := fspan.lo + offs_bytes
-		text_max := fspan.n - offs_bytes
-		kind := tape.Kind.Number if fld.kind == .Decimal else tape.Kind.String
-		dk := arrow_field_date_kind(fld)
-		sp := (NUM_TEXT | tape.BINARY_NUM_TEXT) if fld.kind == .Decimal else (tape.date_bits(dk) if dk != .None else u16(0))
 		op := ([^]u32le)(raw_data(backing)[fspan.lo:])
 		prev := u32(intrinsics.unaligned_load(&op[r_lo]))
 		p := dst

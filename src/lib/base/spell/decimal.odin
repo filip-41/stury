@@ -507,3 +507,98 @@ long_step :: proc "contextless" (remainder, divisor: []u8, digit: u8) {
 		}
 	}
 }
+
+// Base-10^9 decimal limb accumulator (least-significant limb first) for cold multi-word integer spelling.
+Dec_Limbs :: struct {
+	limbs: []u32,
+	n:     int,
+}
+
+@(private = "file")
+DEC_LIMB_BASE :: u64(1_000_000_000)
+
+// Sets `d` to `d * mul + add` (`mul <= 1 << 32`, `add < 1 << 63`). Returns false if `d.limbs` overflows.
+@(require_results)
+dec_limbs_mul_add :: proc "contextless" (d: ^Dec_Limbs, mul: u64, add: u64) -> bool #no_bounds_check {
+	carry := add
+	for k in 0 ..< d.n {
+		v := u64(d.limbs[k]) * mul + carry
+		d.limbs[k], carry = u32(v % DEC_LIMB_BASE), v / DEC_LIMB_BASE
+	}
+	for carry > 0 {
+		if d.n == len(d.limbs) {
+			return false
+		}
+		d.limbs[d.n] = u32(carry % DEC_LIMB_BASE)
+		d.n += 1
+		carry /= DEC_LIMB_BASE
+	}
+	return true
+}
+
+// Formats `d` into `buf` as base-10 ASCII with optional leading `'-'` (omitted for zero). False if `buf` is too short.
+@(require_results)
+dec_limbs_text :: proc "contextless" (d: ^Dec_Limbs, buf: []u8, negative: bool) -> (s: string, ok: bool) #no_bounds_check {
+	if d.n == 0 {
+		if len(buf) < 1 {
+			return
+		}
+		buf[0] = '0'
+		return string(buf[:1]), true
+	}
+	top := d.limbs[d.n - 1]
+	width := 1
+	for v := top; v >= 10; v /= 10 {
+		width += 1
+	}
+	sign := 1 if negative else 0
+	need := sign + width + 9 * (d.n - 1)
+	if len(buf) < need {
+		return
+	}
+	if negative {
+		buf[0] = '-'
+	}
+	at := sign
+	for k := width - 1; k >= 0; k -= 1 {
+		buf[at + k] = '0' + u8(top % 10)
+		top /= 10
+	}
+	at += width
+	for l := d.n - 2; l >= 0; l -= 1 {
+		v := d.limbs[l]
+		for k := 8; k >= 0; k -= 1 {
+			buf[at + k] = '0' + u8(v % 10)
+			v /= 10
+		}
+		at += 9
+	}
+	return string(buf[:at]), true
+}
+
+// Streams base-10 ASCII digits of `limbs` (least-significant limb first) through `emit`.
+dec_limbs_emit :: proc "contextless" (limbs: []u32, state: rawptr, $emit: proc "contextless" (state: rawptr, b: u8) -> bool) -> bool #no_bounds_check {
+	if len(limbs) == 0 {
+		return emit(state, '0')
+	}
+	dec: [9]u8 = ---
+	w := 0
+	for v := limbs[len(limbs) - 1]; v > 0; v /= 10 {
+		dec[w] = '0' + u8(v % 10)
+		w += 1
+	}
+	for k := w - 1; k >= 0; k -= 1 {
+		if !emit(state, dec[k]) { return false }
+	}
+	for l := len(limbs) - 2; l >= 0; l -= 1 {
+		v := limbs[l]
+		for k := 8; k >= 0; k -= 1 {
+			dec[k] = '0' + u8(v % 10)
+			v /= 10
+		}
+		for k in 0 ..< 9 {
+			if !emit(state, dec[k]) { return false }
+		}
+	}
+	return true
+}

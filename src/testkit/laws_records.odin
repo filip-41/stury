@@ -503,3 +503,150 @@ records_alone_agree :: proc(t: ^testing.T, run: Piece_Run, alone: Alone, paths: 
 	}
 	return true
 }
+
+// Serial-vs-parallel parity check for `records_validate` across batches (including `index`, `pos`, `err`, `at`, and `max_bytes`).
+records_parallel_validate_agree :: proc(
+	t: ^testing.T,
+	reads: ^tape.Reads,
+	f: ^tape.Format,
+	src: []u8,
+	framing: tape.Framing,
+	runner: ^tape.Runner,
+	opts := tape.Options{},
+	max_bytes := u64(0),
+	batch_size := 64,
+	label := "",
+	loc := #caller_location,
+) -> (index: u64, err: tape.Error) {
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	par_opts := opts
+	par_opts.runner = runner
+	rs, ser := reads.records(f, src, framing, opts, nil, context.allocator)
+	defer tape.destroy_records(rs)
+	rp, per := reads.records(f, src, framing, par_opts, nil, context.allocator)
+	defer tape.destroy_records(rp)
+	if !testing.expectf(t, ser == nil && per == nil, "%s open: s=%v p=%v", label, ser, per, loc = loc) {
+		return 0, ser if ser != nil else per
+	}
+	rs.max_bytes, rp.max_bytes = max_bytes, max_bytes
+	out_s := make([]tape.Record, batch_size, context.temp_allocator)
+	out_p := make([]tape.Record, batch_size, context.temp_allocator)
+	for {
+		ns := tape.records_validate(rs, out_s)
+		np := tape.records_validate(rp, out_p)
+		testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err && rs.at == rp.at,
+			"%s validate: serial=(%d idx=%d pos=%d err=%v) par=(%d idx=%d pos=%d err=%v)",
+			label, ns, rs.index, rs.pos, rs.err, np, rp.index, rp.pos, rp.err, loc = loc)
+		if ns != np {
+			break
+		}
+		for i in 0 ..< ns {
+			testing.expectf(t, out_s[i] == out_p[i], "%s validate[%d] mismatch", label, i, loc = loc)
+		}
+		if ns < batch_size {
+			break
+		}
+	}
+	return rs.index, rs.err
+}
+
+// Serial-vs-parallel parity check for `records_find` across batched calls.
+records_parallel_find_agree :: proc(
+	t: ^testing.T,
+	reads: ^tape.Reads,
+	f: ^tape.Format,
+	src: []u8,
+	framing: tape.Framing,
+	path: []tape.Step,
+	runner: ^tape.Runner,
+	batch_size := 256,
+	label := "",
+	opts := tape.Options{},
+	read := tape.Read_Options{},
+	loc := #caller_location,
+) -> (total: int) {
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	par_opts := opts
+	par_opts.runner = runner
+	rs, ser := reads.records(f, src, framing, opts, nil, context.allocator)
+	defer tape.destroy_records(rs)
+	rp, per := reads.records(f, src, framing, par_opts, nil, context.allocator)
+	defer tape.destroy_records(rp)
+	if !testing.expectf(t, ser == nil && per == nil, "%s open: s=%v p=%v", label, ser, per, loc = loc) {
+		return 0
+	}
+	out_s := make([]tape.Record, batch_size, context.temp_allocator)
+	out_p := make([]tape.Record, batch_size, context.temp_allocator)
+	ans_s := make([]tape.Span_Answer, batch_size, context.temp_allocator)
+	ans_p := make([]tape.Span_Answer, batch_size, context.temp_allocator)
+	for {
+		ns := tape.records_find(rs, path, out_s, ans_s, read)
+		np := tape.records_find(rp, path, out_p, ans_p, read)
+		testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err,
+			"%s find: serial=(%d idx=%d pos=%d err=%v) par=(%d idx=%d pos=%d err=%v)",
+			label, ns, rs.index, rs.pos, rs.err, np, rp.index, rp.pos, rp.err, loc = loc)
+		if ns != np {
+			break
+		}
+		for i in 0 ..< ns {
+			testing.expectf(t, out_s[i] == out_p[i] && ans_s[i] == ans_p[i], "%s find[%d] mismatch", label, i, loc = loc)
+		}
+		total += ns
+		if ns < batch_size {
+			break
+		}
+	}
+	return total
+}
+
+// Serial-vs-parallel parity check for `records_scan` across batched calls.
+records_parallel_scan_agree :: proc(
+	t: ^testing.T,
+	reads: ^tape.Reads,
+	f: ^tape.Format,
+	src: []u8,
+	framing: tape.Framing,
+	demand: ^tape.Demand,
+	runner: ^tape.Runner,
+	batch_size := 256,
+	label := "",
+	opts := tape.Options{},
+	read := tape.Read_Options{},
+	loc := #caller_location,
+) -> (total: int) {
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	par_opts := opts
+	par_opts.runner = runner
+	rs, ser := reads.records(f, src, framing, opts, nil, context.allocator)
+	defer tape.destroy_records(rs)
+	rp, per := reads.records(f, src, framing, par_opts, nil, context.allocator)
+	defer tape.destroy_records(rp)
+	if !testing.expectf(t, ser == nil && per == nil, "%s open: s=%v p=%v", label, ser, per, loc = loc) {
+		return 0
+	}
+	out_s := make([]tape.Record, batch_size, context.temp_allocator)
+	out_p := make([]tape.Record, batch_size, context.temp_allocator)
+	doc_s := make([]tape.Document, batch_size, context.temp_allocator)
+	doc_p := make([]tape.Document, batch_size, context.temp_allocator)
+	for {
+		ns := tape.records_scan(rs, demand, out_s, doc_s, read)
+		np := tape.records_scan(rp, demand, out_p, doc_p, read)
+		testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err,
+			"%s scan: serial=(%d idx=%d pos=%d err=%v) par=(%d idx=%d pos=%d err=%v)",
+			label, ns, rs.index, rs.pos, rs.err, np, rp.index, rp.pos, rp.err, loc = loc)
+		if ns != np {
+			break
+		}
+		for i in 0 ..< ns {
+			testing.expectf(t, out_s[i] == out_p[i] && len(doc_s[i].nodes) == len(doc_p[i].nodes) &&
+				doc_s[i].root_close == doc_p[i].root_close && doc_s[i].present == doc_p[i].present && doc_s[i].flags == doc_p[i].flags,
+				"%s scan[%d] mismatch: s=(%d close=%d) p=(%d close=%d)",
+				label, i, len(doc_s[i].nodes), doc_s[i].root_close, len(doc_p[i].nodes), doc_p[i].root_close, loc = loc)
+		}
+		total += ns
+		if ns < batch_size {
+			break
+		}
+	}
+	return total
+}

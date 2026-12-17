@@ -48,7 +48,6 @@ Render_Config :: struct {
 	to_spec:      engine.Spec,
 	to_name:      string,
 	write_opts:          engine.Write_Options,
-	render_opts:         engine.Render_Options,
 	docs_emitted:        u64,
 	non_clamping_json:   bool,
 	guard_non_finite:    bool,

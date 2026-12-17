@@ -51,12 +51,13 @@ put_item :: proc(b: ^[dynamic]u8, depth: int) {
 		put_head(b, 1, u64(rand.int_max(1000)))
 	case 2:
 		n := rand.int_max(20)
-		put_head(b, 3, u64(n))
+		utf8 := rand.int_max(3) == 0
+		put_head(b, 3, u64(n + (2 if utf8 else 0)))
 		for _ in 0 ..< n {
 			append(b, u8('a' + rand.int_max(26)))
 		}
-		if rand.int_max(3) == 0 {
-			append(b, 0x62, 0xc3, 0xa9)
+		if utf8 {
+			append(b, 0xc3, 0xa9)
 		}
 	case 3:
 		n := rand.int_max(6)
@@ -83,30 +84,19 @@ put_item :: proc(b: ^[dynamic]u8, depth: int) {
 		append(b, 0x7f, 0x62, 0x68, 0x69, 0x61, 0x21, 0xff)
 	case 9:
 		append(b, 0xf0 + u8(rand.int_max(4)))
-	case 10, 11:
+	case 10 ..= 13:
+		is_map := pick >= 12
 		n := rand.int_max(6)
 		indefinite := rand.int_max(4) == 0
 		if indefinite {
-			append(b, 0x9f)
+			append(b, 0xbf if is_map else 0x9f)
 		} else {
-			put_head(b, 4, u64(n))
+			put_head(b, 5 if is_map else 4, u64(n))
 		}
 		for _ in 0 ..< n {
-			put_item(b, depth - 1)
-		}
-		if indefinite {
-			append(b, 0xff)
-		}
-	case 12, 13:
-		n := rand.int_max(6)
-		indefinite := rand.int_max(4) == 0
-		if indefinite {
-			append(b, 0xbf)
-		} else {
-			put_head(b, 5, u64(n))
-		}
-		for _ in 0 ..< n {
-			put_key(b)
+			if is_map {
+				put_key(b)
+			}
 			put_item(b, depth - 1)
 		}
 		if indefinite {
@@ -169,17 +159,22 @@ put_nest :: proc(b: ^[dynamic]u8, depth: int) {
 		return
 	}
 	n := 1 + rand.int_max(4)
-	if rand.int_max(3) == 0 {
-		put_head(b, 5, u64(n))
-		for _ in 0 ..< n {
+	is_map := rand.int_max(3) == 0
+	put_head(b, 5 if is_map else 4, u64(n))
+	for _ in 0 ..< n {
+		if is_map {
 			put_key(b)
-			put_nest(b, depth - 1)
 		}
-	} else {
-		put_head(b, 4, u64(n))
-		for _ in 0 ..< n {
-			put_nest(b, depth - 1)
-		}
+		put_nest(b, depth - 1)
+	}
+}
+
+@(private = "file")
+put_long_text :: proc(b: ^[dynamic]u8) {
+	n := 200 + rand.int_max(1300)
+	put_head(b, 3, u64(n))
+	for _ in 0 ..< n {
+		append(b, u8(0x20 + rand.int_max(0x60)))
 	}
 }
 
@@ -188,9 +183,9 @@ put_nest :: proc(b: ^[dynamic]u8, depth: int) {
 put_value :: proc(b: ^[dynamic]u8) {
 	switch rand.int_max(9) {
 	case 0:
+		put_long_text(b)
 	case 1 ..< 5:
 		put_nest(b, 5)
-		return
 	case:
 		// An item the format reads, as a text with a fault ends its build at the first.
 		item := make([dynamic]u8, context.temp_allocator)
@@ -200,12 +195,6 @@ put_value :: proc(b: ^[dynamic]u8) {
 		} else {
 			append(b, 0x01)
 		}
-		return
-	}
-	n := 200 + rand.int_max(1300)
-	put_head(b, 3, u64(n))
-	for _ in 0 ..< n {
-		append(b, u8(0x20 + rand.int_max(0x60)))
 	}
 }
 
@@ -250,17 +239,13 @@ put_sorted :: proc(b: ^[dynamic]u8, depth: int) {
 		return
 	}
 	n := 1 + rand.int_max(4)
-	if rand.int_max(2) == 0 {
-		put_head(b, 5, u64(n))
-		for k in 0 ..< n {
+	is_map := rand.int_max(2) == 0
+	put_head(b, 5 if is_map else 4, u64(n))
+	for k in 0 ..< n {
+		if is_map {
 			append(b, 0x62, 'k', u8('0' + k))
-			put_sorted(b, depth - 1)
 		}
-	} else {
-		put_head(b, 4, u64(n))
-		for _ in 0 ..< n {
-			put_sorted(b, depth - 1)
-		}
+		put_sorted(b, depth - 1)
 	}
 }
 
@@ -275,11 +260,7 @@ sorted_text :: proc(kind, items: int) -> []u8 {
 			append(&b, ..transmute([]u8)fmt.tprintf("%06d", k))
 		}
 		if rand.int_max(9) == 0 {
-			n := 200 + rand.int_max(1300)
-			put_head(&b, 3, u64(n))
-			for _ in 0 ..< n {
-				append(&b, u8(0x20 + rand.int_max(0x60)))
-			}
+			put_long_text(&b)
 		} else {
 			put_sorted(&b, 5)
 		}

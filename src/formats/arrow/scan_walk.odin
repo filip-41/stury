@@ -1,6 +1,5 @@
 package arrow
 
-import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -14,11 +13,25 @@ arrow_scan_bound :: proc "contextless" (src: []u8, depth: u64) -> u64 {
 	return u64(tape.NO_NODE) - 1
 }
 
+@(private = "file")
+Scan_Walk_Ctx :: struct {
+	info:             ^File_Info,
+	keep_cols:        []bool,
+	col_offs:         []Col_Offsets,
+	stats:            ^Scan_Stats,
+	schema_tolerated: bool,
+}
+
 @(private, require_results)
 scan_via_read_scan :: proc(
 	src: []u8,
 	demand: ^tape.Demand,
-	$S: Spec,
+	f: ^tape.Format,
+	info: ^File_Info,
+	keep_cols: []bool,
+	col_offs: []Col_Offsets,
+	stats: ^Scan_Stats,
+	schema_tolerated: bool,
 	read: tape.Read_Options,
 	opts: Options,
 	allocator: runtime.Allocator,
@@ -32,34 +45,15 @@ scan_via_read_scan :: proc(
 		ctx: ^runtime.Context,
 	) -> (u64, tape.Error, bool) {
 		context = ctx^
-		info, perr := parse_metadata(src, S, a, tape.read_depth(opts), opts.budget)
-		if perr != nil {
-			return 0, perr, false
-		}
-		defer destroy_file_info(&info)
-
+		sctx := (^Scan_Walk_Ctx)(context.user_ptr)
+		info := sctx.info
+		keep_cols := sctx.keep_cols
+		col_offs := sctx.col_offs
 		lax_utf8 := .Invalid_Utf8 in opts.tolerate
-		tolerated := false
-		if uerr := check_fields_utf8(info.schema.fields, lax_utf8, &tolerated); uerr != nil {
-			return 0, uerr, false
-		}
-
-		ncols := len(info.schema.fields)
-		keep_cols, kerr := alloc_slice(bool, ncols, a)
-		if kerr != nil {
-			return 0, kerr, false
-		}
-		defer delete(keep_cols, a)
-		_ = analyze_demand(h.demand, &info.schema, info.num_rows, keep_cols)
-
-		col_offs, coerr := compute_col_offsets(&info.schema, a)
-		if coerr != nil {
-			return 0, coerr, false
-		}
-		defer delete(col_offs, a)
+		tolerated := sctx.schema_tolerated
 
 		steps := u64(0)
-		backing, owns_src, bdata, name_spans, berr := prepare_batches(src, &info, col_offs, keep_cols, 0, len(info.batches), opts.budget, a, nil, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups, steps = &steps)
+		backing, owns_src, bdata, name_spans, berr := prepare_batches(src, info, col_offs, keep_cols, 0, len(info.batches), opts.budget, a, sctx.stats, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = opts.dups, steps = &steps)
 		if berr != nil {
 			return 0, berr, false
 		}
@@ -75,6 +69,14 @@ scan_via_read_scan :: proc(
 			h.b.doc.src = backing
 			h.b.doc.flags += {.Owns_Src}
 			h.key_text = backing
+		}
+		if info.schema.has_dates {
+			for &fld, ci in info.schema.fields {
+				if keep_cols[ci] && field_has_dates(&fld) {
+					set_doc_date_flags(&h.b.doc.flags, &h.b.doc.present, true)
+					break
+				}
+			}
 		}
 
 		werr: tape.Error
@@ -116,7 +118,17 @@ scan_via_read_scan :: proc(
 		regs^ = r
 		return u64(len(backing)), werr, tolerated
 	}
-	return build.read_scan(src, demand, &FORMATS[S], read, opts, allocator, nil, arrow_scan_bound, walk)
+	sctx := Scan_Walk_Ctx{
+		info             = info,
+		keep_cols        = keep_cols,
+		col_offs         = col_offs,
+		stats            = stats,
+		schema_tolerated = schema_tolerated,
+	}
+	prev_user := context.user_ptr
+	context.user_ptr = &sctx
+	defer context.user_ptr = prev_user
+	return build.read_scan(src, demand, f, read, opts, allocator, nil, arrow_scan_bound, walk)
 }
 
 @(private = "file")
@@ -230,45 +242,14 @@ feed_scanner_value :: proc(
 	tolerated: ^bool,
 ) -> tape.Error {
 	#partial switch fld.kind {
-	case .List:
+	case .List, .Large_List:
 		if row < 0 { return fault_at(bd.body_offset, .Bad_Batch) }
 		if !bit_is_valid(backing, bd.bufs[buf_lo], row) {
 			act^ = scan_emit_token(h, regs, {kind = .Null, role = .Value}, mode)
 			return nil
 		}
-		ospan := bd.bufs[buf_lo + 1]
-		if ospan.n < 8 || u64(row) > (ospan.n - 8) / 4 {
-			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-		}
-		lo := i32(intrinsics.unaligned_load((^i32le)(raw_data(backing)[ospan.lo + u64(row) * 4:])))
-		hi := i32(intrinsics.unaligned_load((^i32le)(raw_data(backing)[ospan.lo + (u64(row) + 1) * 4:])))
-		if lo < 0 || hi < lo || len(fld.children) != 1 || i64(hi) > bd.nodes[node_lo + 1].length {
-			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-		}
-		cm, emit, send_end, oact := scan_open_container(h, regs, {kind = .Array, role = .Value}, mode)
-		act^ = oact
-		if !emit { return nil }
-		for ei := int(lo); ei < int(hi); ei += 1 {
-			feed_scanner_value(h, regs, act, cm, backing, name_spans, &fld.children[0], bd, node_lo + 1, buf_lo + 2, ei, lax_utf8, tolerated) or_return
-			if act^ == .Stop || act^ == .Rest { return nil }
-		}
-		act^ = scan_close_container(h, regs, cm, send_end)
-		return nil
-	case .Large_List:
-		if row < 0 { return fault_at(bd.body_offset, .Bad_Batch) }
-		if !bit_is_valid(backing, bd.bufs[buf_lo], row) {
-			act^ = scan_emit_token(h, regs, {kind = .Null, role = .Value}, mode)
-			return nil
-		}
-		ospan := bd.bufs[buf_lo + 1]
-		if ospan.n < 16 || u64(row) > (ospan.n - 16) / 8 {
-			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-		}
-		lo := i64(intrinsics.unaligned_load((^i64le)(raw_data(backing)[ospan.lo + u64(row) * 8:])))
-		hi := i64(intrinsics.unaligned_load((^i64le)(raw_data(backing)[ospan.lo + (u64(row) + 1) * 8:])))
-		if lo < 0 || hi < lo || len(fld.children) != 1 || hi > bd.nodes[node_lo + 1].length || hi > i64(max(int)) {
-			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-		}
+		lo, hi, ook := read_list_offsets(backing, bd, fld, node_lo, buf_lo, row, fld.kind == .Large_List)
+		if !ook { return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets) }
 		cm, emit, send_end, oact := scan_open_container(h, regs, {kind = .Array, role = .Value}, mode)
 		act^ = oact
 		if !emit { return nil }
@@ -286,7 +267,7 @@ feed_scanner_value :: proc(
 		}
 		lsz := i64(fld.bit_width)
 		if lsz < 0 || len(fld.children) != 1 || (lsz > 0 && (i64(row) >= max(i64) / lsz || (i64(row) + 1) * lsz > bd.nodes[node_lo + 1].length || (i64(row) + 1) * lsz > i64(max(int)))) {
-			return fault_at(bd.body_offset, .Bad_Batch)
+			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
 		}
 		cm, emit, send_end, oact := scan_open_container(h, regs, {kind = .Array, role = .Value}, mode)
 		act^ = oact
@@ -305,23 +286,15 @@ feed_scanner_value :: proc(
 			act^ = scan_emit_token(h, regs, {kind = .Null, role = .Value}, mode)
 			return nil
 		}
-		ospan := bd.bufs[buf_lo + 1]
-		if ospan.n < 8 || u64(row) > (ospan.n - 8) / 4 {
-			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-		}
-		lo := i32(intrinsics.unaligned_load((^i32le)(raw_data(backing)[ospan.lo + u64(row) * 4:])))
-		hi := i32(intrinsics.unaligned_load((^i32le)(raw_data(backing)[ospan.lo + (u64(row) + 1) * 4:])))
-		if lo < 0 || hi < lo || len(fld.children) != 1 || i64(hi) > bd.nodes[node_lo + 1].length {
-			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
-		}
+		lo, hi, ook := read_list_offsets(backing, bd, fld, node_lo, buf_lo, row)
+		if !ook { return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets) }
 		entries := &fld.children[0]
-		if entries.kind == .Struct && len(entries.children) == 2 &&
-		   (entries.children[0].kind == .Utf8 || entries.children[0].kind == .Large_Utf8) {
+		if map_is_string_keyed(fld) {
 			key_fld := &entries.children[0]
 			val_fld := &entries.children[1]
 			k_ni := node_lo + 2
 			k_bi := buf_lo + 3
-			kn, kb := field_layout_counts(key_fld)
+			kn, kb := field_layout_counts_fast(key_fld)
 			v_ni := k_ni + kn
 			v_bi := k_bi + kb
 			cm, emit, send_end, oact := scan_open_container(h, regs, {kind = .Object, role = .Value}, mode)
@@ -370,7 +343,7 @@ feed_scanner_value :: proc(
 				feed_scanner_value(h, regs, act, cm, backing, name_spans, &cf, bd, c_ni, c_bi, row, lax_utf8, tolerated) or_return
 				if act^ == .Stop || act^ == .Rest { return nil }
 			}
-			cn, cb := field_layout_counts(&cf)
+			cn, cb := field_layout_counts_fast(&cf)
 			c_ni += cn
 			c_bi += cb
 		}

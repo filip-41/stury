@@ -68,6 +68,7 @@ fault_at :: #force_inline proc "contextless" (at: u64, d: Detail) -> tape.Fault 
 	return {at = at, rules = &RULES, kind = kind, detail = u8(d)}
 }
 
+@(private)
 CAPS :: tape.Caps{.Names_Ahead, .Binary}
 
 @(private = "file")
@@ -146,14 +147,21 @@ number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number #no
 	return {}
 }
 
+@(private = "file", rodata)
+NUM_WIDTHS := [NUM_TEXT]u8{4, 8, 4, 8, 4, 8}
+
 @(private)
 text_decoded :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (s: string, ok: bool) #no_bounds_check {
 	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
 		return "", false
 	}
 	if t.kind == .Number {
-		if (t.spelling & tape.NUMBER_KIND) == NUM_TEXT {
+		nk := t.spelling & tape.NUMBER_KIND
+		if nk == NUM_TEXT {
 			return string(src[t.lo:][:t.n]), true
+		}
+		if nk >= NUM_TEXT || u64(t.n) < u64(NUM_WIDTHS[nk]) {
+			return "", false
 		}
 		n := number_value(src, t)
 		switch n.kind {
@@ -189,16 +197,6 @@ decode_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext)
 		return max(int) if u64(t.n) > u64(max(int)) / 3 else 3 * int(t.n)
 	}
 	return int(t.n)
-}
-
-@(private)
-same_text :: #force_inline proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-	return tape.lax_same_text(src, t, other, o)
-}
-
-@(private)
-key_hash :: #force_inline proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	return tape.lax_key_hash(src, t)
 }
 
 @(private)

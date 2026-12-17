@@ -111,10 +111,7 @@ dump_raw :: proc(
 		return nil, model.Model_Error{kind = .Bad_Option, want = {text = "value"}}
 	}
 	stack_buf: [DUMP_STACK_BYTES]u8 = ---
-	oom_buf: [CBOR_SLOP]u8 = ---
 	fc: write.Fast_Out
-	fc.oom_scratch = &oom_buf[0]
-	defer fc.oom_scratch = nil
 	if oerr := write.fast_start_stack(&fc, &stack_buf[0], DUMP_STACK_BYTES, dst, allocator); oerr != nil {
 		return nil, oerr
 	}
@@ -146,7 +143,7 @@ dump_mode :: #force_no_inline proc(
 		write.fast_buf_state, write.fast_sync_cursor, write.fast_grow, write.fast_has_err,
 		cbor_put_null, cbor_put_bool, cbor_put_i64_ptr, dump_put_u64, dump_put_f64, dump_put_f32, dump_put_raw_number,
 		cbor_put_text_inline, cbor_put_string_sync,
-		open_container, close_container, cbor_noop_sep, dump_put_fast_key, dump_put_member_key,
+		open_container, close_container, write.fast_noop_sep, dump_put_fast_key, dump_put_member_key,
 	)
 }
 
@@ -207,11 +204,11 @@ dump_put_raw_number :: #force_no_inline proc(fc: ^write.Fast_Out, buf, p, limit:
 	if !ok {
 		return buf, p, limit, false
 	}
-	if number.kind == .Wide || (number.kind == .Float && number.bits != 0x8000_0000_0000_0000 && is_integer_text(text)) {
-		digits := text[1:] if len(text) > 0 && text[0] == '-' else text
-		if !is_integer_text(text) || len(digits) > 4096 {
-			return buf, p, limit, false
-		}
+	is_big, big_ok := classify_bignum(number, text)
+	if !big_ok {
+		return buf, p, limit, false
+	}
+	if is_big {
 		fc.out.cursor = int(intrinsics.ptr_sub(p, buf))
 		// Bignum of <= 4096 decimal digits takes at most 1 + 3 + 1792 = 1796 bytes.
 		if !write.fast_ensure_heap(fc, 1800 + slop) {
@@ -223,14 +220,13 @@ dump_put_raw_number :: #force_no_inline proc(fc: ^write.Fast_Out, buf, p, limit:
 		}
 		return write.fast_resync_room(fc, slop)
 	}
-	switch number.kind {
+	#partial switch number.kind {
 	case .Int:
 		return buf, p[cbor_put_i64(p, i64(number.bits)):], limit, true
 	case .Uint:
 		return buf, p[cbor_put_head(p, 0, number.bits):], limit, true
 	case .Float:
 		return buf, p[cbor_put_f64(p, transmute(f64)number.bits):], limit, true
-	case .Wide:
 	}
 	return buf, p, limit, false
 }

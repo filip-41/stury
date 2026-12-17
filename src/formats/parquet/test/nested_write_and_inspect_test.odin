@@ -71,7 +71,7 @@ parquet_write_nested_structs_and_heterogeneous_nulls :: proc(t: ^testing.T) {
 		defer parquet.inspect_destroy(&info)
 
 		testing.expect_value(t, info.num_rows, i64(4))
-		testing.expect_value(t, info.num_row_groups, 2)
+		testing.expect_value(t, len(info.row_groups), 2)
 		testing.expect_value(t, len(info.columns), 5)
 		testing.expect_value(t, info.columns[0].path, "id")
 		testing.expect_value(t, info.columns[1].path, "user.name")
@@ -428,7 +428,7 @@ parquet_write_nested_marshal_and_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, derr, nil)
 	defer rules.description_destroy(&desc)
 	rt_schema, rerr := parquet.from_rules_description(&desc)
-	testing.expect_value(t, rerr, parquet.Schema_Map_Error.None)
+	testing.expect_value(t, rerr, rules.Schema_Map_Error.None)
 	defer parquet.destroy_schema_elements(rt_schema)
 
 	rsrc := `[{"k":1,"tags":["x","y"]},{"k":2,"tags":[]}]`
@@ -473,7 +473,7 @@ parquet_inspect_footer_only_and_kv_metadata :: proc(t: ^testing.T) {
 	testing.expect_value(t, info.format_version, i32(2))
 	testing.expect_value(t, info.created_by, "stury")
 	testing.expect_value(t, info.num_rows, i64(4))
-	testing.expect_value(t, info.num_row_groups, 2)
+	testing.expect_value(t, len(info.row_groups), 2)
 	testing.expect(t, info.total_compressed_bytes > 0)
 	testing.expect(t, info.total_uncompressed_bytes > 0)
 	testing.expect_value(t, len(info.columns), 3)

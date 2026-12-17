@@ -242,11 +242,7 @@ reachable :: proc(d: ^rules.Description, scratch: runtime.Allocator) -> []bool {
 subschemas :: proc(d: ^rules.Description, node: rules.Node_Index, out: ^[dynamic]rules.Node_Index, in_place: bool) {
 	n := &d.nodes[node]
 	if y, has := n.dynamic_ref.?; has && .Dynamic_Static not_in n.spelled {
-		for a in d.anchors {
-			if a.node == y {
-				for b in d.anchors { if b.name == a.name { append(out, b.node) } }
-			}
-		}
+		_ = rules.dynamic_anchor_targets(d, y, out, fallback_self = false)
 	}
 	rules.node_children(d, n, out, in_place)
 }
@@ -437,6 +433,118 @@ position_below :: proc(here: Position, name: string, doc: ^tape.Document, at: ta
 		}
 	}
 	return .None
+}
+
+// Walks `doc` iteratively (bounded by `max_depth`) in schema-keyword positions (`position_below`) and
+// calls `on_id` with each resolved non-fragment `$id` / Draft-4 `id` URI found at or below `tape.ROOT`.
+each_document_id :: proc(
+	doc: ^tape.Document,
+	dups: tape.Duplicates,
+	max_depth: int,
+	alloc: runtime.Allocator,
+	user: rawptr,
+	on_id: proc(user: rawptr, uri: string),
+) {
+	if doc == nil || len(doc.nodes) == 0 || doc.nodes[tape.ROOT].kind != .Object || on_id == nil { return }
+	eff_depth := max_depth if max_depth > 0 else 64
+	Frame :: struct {
+		it:         tape.Children,
+		pos:        Position,
+		base:       string,
+		base_owned: bool,
+	}
+	rd := tape.Reader{doc = doc}
+	stack, serr := make([dynamic]Frame, 0, 8, alloc)
+	if serr != nil { return }
+	defer {
+		for &f in stack {
+			tape.destroy_children(&f.it)
+			if f.base_owned { delete(f.base, alloc) }
+		}
+		delete(stack)
+	}
+
+	enter_node :: proc(
+		doc: ^tape.Document,
+		rd: tape.Reader,
+		dups: tape.Duplicates,
+		at: tape.Node_Index,
+		pos: Position,
+		cur_base: string,
+		eff_depth: int,
+		stack: ^[dynamic]Frame,
+		alloc: runtime.Allocator,
+		user: rawptr,
+		on_id: proc(user: rawptr, uri: string),
+	) {
+		if at == tape.NO_NODE || uint(at) >= uint(len(doc.nodes)) { return }
+		nk := doc.nodes[at].kind
+		if (pos == .List && nk != .Array) || (pos != .List && nk != .Object) { return }
+		next_base, next_owned := cur_base, false
+		if pos == .Schema {
+			head := scan_frame_head(doc, at, dups)
+			id_node := head.dollar_id if head.dollar_id != tape.NO_NODE else head.id
+			if id_node != tape.NO_NODE && uint(id_node) < uint(len(doc.nodes)) {
+				id_tok := doc.nodes[id_node]
+				if id_tok.kind == .String || id_tok.kind == .Plain {
+					id_buf: [256]u8 = ---
+					if id_raw, id_owned, id_st := tape.decode_text(doc, id_tok, id_buf[:], alloc); id_st == .Ok {
+						defer delete(id_owned, alloc)
+						if len(id_raw) > 0 && id_raw[0] != '#' {
+							resolved := uri_resolve(cur_base, id_raw, alloc)
+							res_clean, _, _ := strings.partition(resolved, "#")
+							if res_clean != "" {
+								on_id(user, res_clean)
+								next_base, next_owned = resolved, true
+							} else {
+								delete(resolved, alloc)
+							}
+						}
+					}
+				}
+			}
+		}
+		if len(stack^) >= eff_depth {
+			if next_owned { delete(next_base, alloc) }
+			return
+		}
+		it, cp, cerr := tape.children(rd, at, alloc, dups)
+		if cerr != nil || cp != .Found {
+			if next_owned { delete(next_base, alloc) }
+			return
+		}
+		if _, aerr := append(stack, Frame{it = it, pos = pos, base = next_base, base_owned = next_owned}); aerr != nil {
+			tape.destroy_children(&it)
+			if next_owned { delete(next_base, alloc) }
+		}
+	}
+
+	enter_node(doc, rd, dups, tape.ROOT, .Schema, "", eff_depth, &stack, alloc, user, on_id)
+	key_buf: [32]u8 = ---
+	for len(stack) > 0 {
+		f := &stack[len(stack) - 1]
+		ck, cv, cp := tape.next_child(rd, &f.it, dups)
+		if cp != .Found {
+			tape.destroy_children(&f.it)
+			if f.base_owned { delete(f.base, alloc) }
+			pop(&stack)
+			continue
+		}
+		if cv == tape.NO_NODE || uint(cv) >= uint(len(doc.nodes)) { continue }
+		cur_pos, cur_base := f.pos, f.base
+		next_pos: Position
+		if cur_pos == .Map || cur_pos == .List {
+			next_pos = .Schema
+		} else {
+			if ck == tape.NO_NODE || uint(ck) >= uint(len(doc.nodes)) { continue }
+			kstr, kok := tape.node_text(doc, doc.nodes[ck], key_buf[:])
+			if !kok { continue }
+			next_pos = position_below(cur_pos, kstr, doc, cv)
+		}
+		if next_pos != .None {
+			enter_node(doc, rd, dups, cv, next_pos, cur_base, eff_depth, &stack, alloc, user, on_id)
+		}
+	}
 }
 
 @(private = "file")

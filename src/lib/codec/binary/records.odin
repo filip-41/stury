@@ -223,6 +223,21 @@ walk_again :: #force_inline proc "contextless" (
 	return r
 }
 
+// Refunds one step in `w.steps` when `W` tracks `Budget.steps` (before re-entering a container head).
+step_again :: #force_inline proc "contextless" (w: ^$W) {
+	when size_of(intrinsics.type_field_type(W, "steps")) > 0 {
+		w.steps[0] += 1
+	}
+}
+
+// Grows the level stack of a binary walk (`cbor`/`msgpack`) when nesting exceeds stack room.
+deepen :: #force_inline proc "contextless" (w: ^$W, hs: ^hook.Regs, at: u64) -> u8 {
+	r := hs^
+	k := hook.deepen(w, &r, int(r.c), at)
+	hs^ = r
+	return k
+}
+
 // Whether more bytes follow the current window of a piece-streamed record reader.
 window_more :: #force_inline proc "contextless" (r: ^tape.Records) -> bool {
 	return r.opts.pieces != nil && !r.opts.pieces.last

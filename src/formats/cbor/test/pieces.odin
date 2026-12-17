@@ -20,8 +20,7 @@ pieces_agree_with_whole_reads :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	specs := cbor_specs()
-	hexes := PIECE_HEX
-	testkit.binary_expect_pieces_agree_hex(t, specs[:], hexes[:])
+	testkit.binary_expect_pieces_agree_hex(t, specs[:], PIECE_HEX[:])
 }
 
 @(test)
@@ -93,7 +92,7 @@ container_records_in_pieces_agree_with_whole_records :: proc(t: ^testing.T) {
 		"c2 41 01",
 		"a1 61 61 c2 41 01",
 		"82 81 81 81 01 a1 61 62 81 02",
-		"9b 0000000000000100 01 02 03",
+		PIECE_HEX[5],
 		"a2 61 61 9f 01 7f 61 78 ff ff 61 62 82 63 e282ac 63 ff6162",
 		"84 38 a7 c2 49 00 00 00 00 00 00 00 34 f1 d8 18 40",
 		"a3 61 61 01 61 62 02",
@@ -103,7 +102,7 @@ container_records_in_pieces_agree_with_whole_records :: proc(t: ^testing.T) {
 }
 
 // The chunks of an indefinite string a window held whole are read once: a read of the text in windows that start at the
-// first byte, with the payload of every chunk the last window held whole overwritten by a byte no text holds, is the
+// first byte, with every completed chunk (head + payload) overwritten by illegal head `0x1c`, is the
 // whole read's. The chunk the window cut is read again from its head.
 @(test)
 indefinite_chunks_are_read_once_across_windows :: proc(t: ^testing.T) {
@@ -131,6 +130,7 @@ indefinite_chunks_are_read_once_across_windows :: proc(t: ^testing.T) {
 				run := opts
 				run.pieces = &p
 				err: cbor.Error
+				done := 2
 				for to := size; ; to += size {
 					to = min(to, len(text))
 					p.last = to == len(text)
@@ -138,14 +138,10 @@ indefinite_chunks_are_read_once_across_windows :: proc(t: ^testing.T) {
 					if !p.more || err != nil {
 						break
 					}
-					// Every chunk this window held whole, as the next window's read of its payload is not to be.
-					for at := 2; at + 2 <= to; {
-						n := int(text[at + 1])
-						if at + 2 + n > to {
-							break
-						}
-						slice.fill(text[at + 2:][:n], 0xff)
-						at += 2 + n
+					// Poison completed chunks (head + payload) with illegal head `0x1c` so any re-read faults across all matrix cells.
+					for done + 2 + CHUNK <= min(to, len(text) - 2) {
+						slice.fill(text[done:][:2 + CHUNK], 0x1c)
+						done += 2 + CHUNK
 					}
 				}
 				testing.expectf(t, err == nil, "window %d, %v, major %x: %v", size, opts.tolerate, major, err)
@@ -177,8 +173,5 @@ so_far_drops_facts_past_cut :: proc(t: ^testing.T) {
 		testing.expectf(t, err == nil, "%s cut %d: %v", c.full, c.cut, err)
 		testing.expect_value(t, len(doc.facts), 0)
 		testing.expect(t, .Tag_Number not_in doc.present)
-		for f in doc.facts {
-			testing.expectf(t, int(f.node) < len(doc.nodes), "%s: OOB fact node %d >= %d", c.full, f.node, len(doc.nodes))
-		}
 	}
 }

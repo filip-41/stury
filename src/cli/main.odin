@@ -465,6 +465,14 @@ run_with_options :: proc(
 	case .Schema:
 		code = run_schema(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
 	case .Serve:
+		if eff.serve_allow_files {
+			for m in eff.schema_ref_maps {
+				if !os.is_dir(m.dir) {
+					fmt.wprintf(stderr_w, "stury: error: --schema-ref %s=%s: %q is not an accessible directory\n", m.prefix, m.dir, m.dir)
+					return EXIT_USAGE
+				}
+			}
+		}
 		if eff.serve_stdio {
 			code = run_serve_stdio(&eff, stdin_override, eff_stdout_w, alloc)
 		} else {
@@ -587,8 +595,10 @@ run_process :: proc() -> int {
 	need_stdin_kind := !opts.show_help && !opts.show_version && !opts.show_build_config && opts.command != .Completions && opts.command != .Config && opts.command != .Serve &&
 		((opts.command == .Run && (opts.repl || (opts.filter == nil && !opts.from_file))) ||
 		 (is_check_cmd && opts.check_filter == nil && len(opts.files) == 0 && opts.files_from == "") ||
+		 (opts.command == .Schema && opts.schema_verb == .Infer && len(opts.files) == 0 && opts.files_from == "") ||
 		 (opts.command == .Fmt && len(opts.files) == 0 && opts.files_from == "") ||
-		 (opts.command == .Inspect && len(opts.files) == 0 && opts.files_from == ""))
+		 (opts.command == .Inspect && len(opts.files) == 0 && opts.files_from == "") ||
+		 (opts.in_place && !opts.yes && (opts.command == .Fmt || opts.command == .Edit)))
 	need_stdout_tty := opts.show_help || (!opts.show_version && !opts.show_build_config && opts.command != .Completions && opts.command != .Config && opts.command != .Serve &&
 		(need_stdin_kind || opts.has_to || opts.compress != .None || (opts.color_mode == .Auto && !opts.raw)))
 	stdout_tty := os.is_tty(os.stdout) if need_stdout_tty else false

@@ -40,6 +40,20 @@ valid_write_codec :: proc "contextless" (c: Compression_Codec) -> bool {
 @(private)
 DEFAULT_ROW_GROUP_ROWS :: 65_536
 
+@(private, require_results)
+check_write_options :: proc(spec: Spec, opts: Write_Options, enc: Encode_Options) -> Write_Error {
+	if cerr := ops_write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys, .Node}); cerr != nil {
+		return cerr
+	}
+	if !valid_write_codec(enc.codec) {
+		return tape.Bad_Option{"codec"}
+	}
+	if enc.row_group_rows < 0 {
+		return tape.Bad_Option{"row_group_rows"}
+	}
+	return nil
+}
+
 @(require_results)
 write :: proc(
 	doc: ^tape.Document,
@@ -48,15 +62,7 @@ write :: proc(
 	enc := Encode_Options{},
 	allocator := context.allocator,
 ) -> (text: []u8, dropped: tape.Facts, err: Write_Error) {
-	if cerr := ops_write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys, .Node}); cerr != nil {
-		return nil, {}, cerr
-	}
-	if !valid_write_codec(enc.codec) {
-		return nil, {}, tape.Bad_Option{"codec"}
-	}
-	if enc.row_group_rows < 0 {
-		return nil, {}, tape.Bad_Option{"row_group_rows"}
-	}
+	check_write_options(spec, opts, enc) or_return
 	out: ops_write.Out
 	if serr := ops_write.out_start(&out, allocator, {}, 4096); serr != nil {
 		return nil, {}, serr
@@ -81,15 +87,7 @@ write_to :: proc(
 	allocator := context.allocator,
 ) -> (dropped: tape.Facts, err: Write_Error) {
 	if sink.procedure == nil { return {}, tape.Bad_Option{"sink"} }
-	if cerr := ops_write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys, .Node}); cerr != nil {
-		return {}, cerr
-	}
-	if !valid_write_codec(enc.codec) {
-		return {}, tape.Bad_Option{"codec"}
-	}
-	if enc.row_group_rows < 0 {
-		return {}, tape.Bad_Option{"row_group_rows"}
-	}
+	check_write_options(spec, opts, enc) or_return
 	out: ops_write.Out
 	if serr := ops_write.out_start(&out, allocator, sink, 0); serr != nil {
 		return {}, serr
@@ -104,20 +102,16 @@ write_to :: proc(
 	return dropped, err
 }
 
-@(private, require_results)
-find_tabular_table :: proc "contextless" (doc: ^tape.Document, root: tape.Node_Index) -> (tbl_val: tape.Table, tab_keys: []tape.Node, ok: bool) {
-	if doc.ext == nil {
-		return {}, nil, false
-	}
-	if tab_ext, is_tab := &doc.ext.format.(tape.Tabular_Ext); is_tab {
-		for tbl in tab_ext.tables {
-			if tbl.node == root && tbl.width > 0 && tbl.keys_n == tbl.width && bool(tbl.unique_keys) &&
-			   int(tbl.keys_lo) + int(tbl.keys_n) <= len(tab_ext.keys) {
-				return tbl, tab_ext.keys[tbl.keys_lo:][:tbl.keys_n], true
-			}
+@(private)
+destroy_row_groups :: proc(row_groups: ^[dynamic]Row_Group, a: runtime.Allocator) {
+	for rg in row_groups^ {
+		for cc in rg.columns {
+			delete(cc.meta_data.statistics.min_value, a)
+			delete(cc.meta_data.statistics.max_value, a)
 		}
+		delete(rg.columns, a)
 	}
-	return {}, nil, false
+	delete(row_groups^)
 }
 
 @(private, require_results)
@@ -354,7 +348,7 @@ write_doc_to_out :: proc(
 	}
 
 	// Detect `Tabular_Ext` once upfront for row pre-sizing, schema inference, and positional column access.
-	tab_tbl_val, tab_keys, has_tab_tbl := find_tabular_table(doc, root)
+	tab_tbl_val, tab_keys, has_tab_tbl := tape.find_unique_table(doc, root)
 	tab_tbl := &tab_tbl_val if has_tab_tbl else nil
 
 	rows_hint := 1
@@ -366,58 +360,8 @@ write_doc_to_out :: proc(
 			rows_hint = c_cnt if c_cnt > 0 && c_cnt < int(tape.MAX_CHILDREN) else 64
 		}
 	}
-	rows := make([dynamic]tape.Node_Index, 0, rows_hint, a) or_return
+	rows := ops_write.collect_table_rows(doc, root, a, rows_hint) or_return
 	defer delete(rows)
-	r := tape.Reader{doc = doc}
-	if rn.kind == .Array {
-		if .Held not_in doc.flags && rn.spelling & tape.CONTAINER_PARTIAL == 0 {
-			nodes_p := raw_data(doc.nodes)
-			cur := root + 1
-			arr_end := root + tape.Node_Index(rn.n)
-			rw := 0
-			rcap := cap(rows)
-			rp := raw_data(rows)
-			#no_bounds_check for cur < arr_end {
-				cn := nodes_p[cur]
-				if cn.role != .Value {
-					cur = tape.node_after(doc, cur)
-					continue
-				}
-				if cn.kind != .Object {
-					return {}, ops_write.Refused{cur, .Not_A_Table}
-				}
-				if rw == rcap {
-					non_zero_resize(&rows, rw) or_return
-					grow := max(rcap * 2, 64) if rcap <= max(int) / 2 else rw + 1
-					non_zero_reserve(&rows, grow) or_return
-					rcap = cap(rows)
-					rp = raw_data(rows)
-				}
-				rp[rw] = cur
-				rw += 1
-				cur += tape.Node_Index(cn.n)
-			}
-			non_zero_resize(&rows, rw) or_return
-		} else {
-			c, p, cerr := tape.children(r, root, a)
-			if cerr != nil { return {}, cerr }
-			if p != .Found { return {}, ops_write.Refused{root, .Partial} }
-			defer tape.destroy_children(&c)
-			for {
-				_, val, cp := tape.next_child(r, &c)
-				if cp == .Missing { break }
-				if cp != .Found { return {}, ops_write.Refused{root, .Partial} }
-				if doc.nodes[val].kind != .Object {
-					return {}, ops_write.Refused{val, .Not_A_Table}
-				}
-				append(&rows, val) or_return
-			}
-		}
-	} else if rn.kind == .Object {
-		append(&rows, root) or_return
-	} else {
-		return {}, ops_write.Refused{root, .Not_A_Table}
-	}
 
 	text_scratch := make([dynamic]u8, 0, 256, a) or_return
 	defer delete(text_scratch)
@@ -471,16 +415,7 @@ write_doc_to_out :: proc(
 	rg_size := enc.row_group_rows if enc.row_group_rows > 0 else DEFAULT_ROW_GROUP_ROWS
 	n_rgs := (len(rows) - 1) / rg_size + 1 if len(rows) > 0 else 0
 	row_groups := make([dynamic]Row_Group, 0, n_rgs, a) or_return
-	defer {
-		for rg in row_groups {
-			for cc in rg.columns {
-				delete(cc.meta_data.statistics.min_value, a)
-				delete(cc.meta_data.statistics.max_value, a)
-			}
-			delete(rg.columns, a)
-		}
-		delete(row_groups)
-	}
+	defer destroy_row_groups(&row_groups, a)
 
 	tab_stride := tape.Node_Index(tab_tbl.width + 1) if has_tab else 0
 	tw: Thrift_Writer

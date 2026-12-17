@@ -93,4 +93,13 @@ engine_inspect_malformed_ndjson_returns_error :: proc(t: ^testing.T) {
 		testing.expect(t, ierr != nil, "expected error on malformed stream")
 		delete(jb)
 	}
+
+	// `0x7f` in label must be escaped as `\u007f` without under-sizing the JSON buffer.
+	jb7f, err7f := engine.inspect_to_json(transmute([]u8)string(`{"a":1}`), engine.spec_of_id(.Json), file_label = "a\x7fb.json", allow_generic = true)
+	testing.expect_value(t, err7f, nil)
+	defer delete(jb7f)
+	testing.expect(t, strings.contains(string(jb7f), `"file":"a\u007fb.json"`), string(jb7f))
+	jdoc7f, jerr7f := engine.build(jb7f, engine.spec_of_id(.Json))
+	testing.expect_value(t, jerr7f, nil)
+	tape.destroy_document(&jdoc7f)
 }

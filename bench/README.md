@@ -70,7 +70,7 @@ Useful `stury-bench ab` flags:
 | `--target host,x86` | `host` | Comma-separated targets (`--tier N` forces x86 `-define:TIER=<n>`) |
 | `--opt speed\|minimal\|none` | `speed` | Odin optimization level (`--define K=V` adds `-define:K=V`) |
 | `--control MODE` | `builtin` | Control-loop normalization: `builtin` (harness loop), `none`, or an external command |
-| `--sym REGEX` / `--no-asm` | all symbols | Filter or skip disassembly diffing (`a.asm`, `b.asm`, `asm.diff`) |
+| `--asm` / `--sym REGEX` | off | Opt into disassembly diffing (`a.asm`, `b.asm`, `asm.diff`); `--sym` implies `--asm` |
 | `--profile` | off | Run a separate hotspot sampling pass (`--profiler auto\|sample\|xctrace\|perf`) |
 | `--profile-seconds N` | `2` | Sampling duration in seconds per side when `--profile` is enabled |
 | `--out DIR` | `build/bench/runs/...` | Directory for `summary.md`, `result.json`, `parity.diff`, asm, and profiles |

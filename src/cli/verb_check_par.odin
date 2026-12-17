@@ -21,23 +21,11 @@ CHECK_MAX_CHUNKS :: 64
 
 @(private = "file")
 Check_Chunk_Slot :: struct {
-	out_buf:       bytes.Buffer,
-	err_sb:        strings.Builder,
+	bufs:          Par_File_Buffers,
 	worst:         int,
 	stopped_fatal: bool,
 	had_records:   bool,
 	oom:           bool,
-}
-
-@(private = "file")
-check_slot_reset :: proc(s: ^Check_Chunk_Slot, ci: ^CI_Report) {
-	bytes.buffer_reset(&s.out_buf)
-	strings.builder_reset(&s.err_sb)
-	if ci != nil { ci_report_reset(ci) }
-	s.worst = EXIT_OK
-	s.stopped_fatal = false
-	s.had_records = false
-	s.oom = false
 }
 
 @(private)
@@ -84,32 +72,12 @@ check_lines_parallel :: proc(
 	if serr != nil {
 		return EXIT_OK, false
 	}
-	ci_slots: []CI_Report
-	if ci_rep != nil {
-		cs, cserr := make([]CI_Report, max_slots, lalloc)
-		if cserr != nil {
-			delete(slots, lalloc)
-			return EXIT_OK, false
-		}
-		ci_slots = cs
-	}
-	for &s, si in slots {
-		bytes.buffer_init_allocator(&s.out_buf, 0, 0, lalloc)
-		s.err_sb = strings.builder_make(lalloc)
-		if ci_rep != nil {
-			ci_report_init(&ci_slots[si], balloc, "stury check", ci_rep.base_dir)
-			ci_slots[si].keep_snippets = ci_rep.keep_snippets
-		}
+	ci_base := ci_rep.base_dir if ci_rep != nil else ""
+	for &s in slots {
+		par_file_buffers_init(&s.bufs, lalloc, ci_rep, "stury check", ci_base, ci_alloc = balloc)
 	}
 	defer if !skip_release {
-		for &s, si in slots {
-			bytes.buffer_destroy(&s.out_buf)
-			strings.builder_destroy(&s.err_sb)
-			if ci_rep != nil {
-				ci_report_destroy(&ci_slots[si])
-			}
-		}
-		delete(ci_slots, lalloc)
+		for &s in slots { par_file_buffers_destroy(&s.bufs) }
 		delete(slots, lalloc)
 	}
 
@@ -122,10 +90,8 @@ check_lines_parallel :: proc(
 		ro:           tape.Options,
 		chunks:       []tape.Record_Chunk,
 		slots:        []Check_Chunk_Slot,
-		ci_slots:     []CI_Report,
 		lalloc:       runtime.Allocator,
 		include_file: bool,
-		use_ci:       bool,
 		allow_bom:    bool,
 		line_offset:  i64,
 		byte_offset:  u64,
@@ -150,10 +116,8 @@ check_lines_parallel :: proc(
 		sp           = sp,
 		ro           = chunk_ro,
 		slots        = slots,
-		ci_slots     = ci_slots,
 		lalloc       = balloc,
 		include_file = include_file,
-		use_ci       = ci_rep != nil,
 		allow_bom    = allow_bom,
 		line_offset  = line_offset,
 		byte_offset  = byte_offset,
@@ -162,9 +126,7 @@ check_lines_parallel :: proc(
 	}
 
 	ensure_src_readable :: proc(j: ^Check_Job) {
-		if j.released_val == 0 {
-			return
-		}
+		if j.released_val == 0 { return }
 		sync.mutex_guard(j.release_mu)
 		if !j.restored^ {
 			restore_readonly_file_prefix(j.src, j.released_val)
@@ -176,21 +138,21 @@ check_lines_parallel :: proc(
 		j := (^Check_Job)(arg)
 		c := j.chunks[k]
 		slot := &j.slots[k]
-		slot_ci := &j.ci_slots[k] if j.use_ci else nil
+		slot_ci := &slot.bufs.ci if slot.bufs.has_ci else nil
 		chunk_src := j.src[c.lo:c.hi]
-		err_w := strings.to_writer(&slot.err_sb)
+		err_w := strings.to_writer(&slot.bufs.err_sb)
 		slot_osink: Out_Stream
-		out_stream_init(&slot_osink, bytes.buffer_to_stream(&slot.out_buf), false, false)
+		out_stream_init(&slot_osink, bytes.buffer_to_stream(&slot.bufs.out_buf), false, false)
 		chunk_lidx := tape.Line_Index{allocator = j.lalloc}
 		defer tape.destroy_line_index(&chunk_lidx)
 
 		no_snip := len(j.o.redact_paths) > 0
-		it, ok := rec_loop_open(chunk_src, j.sp, .Lines, j.ro, j.o.skip_bad, j.disp, io.Writer{}, j.lalloc, line_offset = j.line_offset, allow_bom = j.allow_bom && c.lo == 0)
+		it, ok := rec_loop_open(chunk_src, j.sp, .Lines, j.ro, false, j.disp, io.Writer{}, j.lalloc, line_offset = j.line_offset, allow_bom = j.allow_bom && c.lo == 0)
 		if !ok {
 			ensure_src_readable(j)
 			if !report_tape_error(slot_ci, err_w, j.disp, it.open_err, chunk_src, j.sp, false, j.src, c.lo, &chunk_lidx, no_snippet = no_snip, line_offset = j.line_offset) { slot.oom = true }
 			slot.worst = max(slot.worst, EXIT_RUNTIME)
-			slot.stopped_fatal = !j.o.skip_bad
+			slot.stopped_fatal = true
 			return
 		}
 		defer rec_loop_close(&it)
@@ -203,7 +165,7 @@ check_lines_parallel :: proc(
 			}
 			if err != nil {
 				ensure_src_readable(j)
-				if !report_tape_error(slot_ci, err_w, j.disp, err, chunk_src, j.sp, j.o.skip_bad, j.src, c.lo, &chunk_lidx, no_snippet = no_snip, line_offset = j.line_offset) { slot.oom = true; return }
+				if !report_tape_error(slot_ci, err_w, j.disp, err, chunk_src, j.sp, false, j.src, c.lo, &chunk_lidx, no_snippet = no_snip, line_offset = j.line_offset) { slot.oom = true; return }
 				slot.worst = max(slot.worst, EXIT_RUNTIME)
 				continue
 			}
@@ -230,7 +192,7 @@ check_lines_parallel :: proc(
 			ensure_src_readable(j)
 			if !report_tape_error(slot_ci, err_w, j.disp, it.tail_err, chunk_src, j.sp, false, j.src, c.lo, &chunk_lidx, no_snippet = no_snip, line_offset = j.line_offset) { slot.oom = true }
 			slot.worst = max(slot.worst, EXIT_RUNTIME)
-			slot.stopped_fatal = !j.o.skip_bad
+			slot.stopped_fatal = true
 		}
 		if !out_stream_flush(&slot_osink) {
 			slot.oom = true
@@ -242,7 +204,9 @@ check_lines_parallel :: proc(
 		wave_n := len(wave_chunks)
 		if wave_idx > 0 {
 			for k in 0 ..< wave_n {
-				check_slot_reset(&slots[k], &ci_slots[k] if ci_rep != nil else nil)
+				s := &slots[k]
+				par_file_buffers_reset(&s.bufs)
+				s.worst, s.stopped_fatal, s.had_records, s.oom = EXIT_OK, false, false, false
 			}
 		}
 		job.chunks = wave_chunks
@@ -251,18 +215,13 @@ check_lines_parallel :: proc(
 
 		for k in 0 ..< wave_n {
 			slot := &slots[k]
-			if bytes.buffer_length(&slot.out_buf) > 0 {
-				if !out_stream_write(osink, bytes.buffer_to_bytes(&slot.out_buf)) {
-					return EXIT_USAGE, true
-				}
+			if !par_file_buffers_flush_io(&slot.bufs, osink, stderr_w) {
+				return EXIT_USAGE, true
 			}
-			if ci_rep != nil && (len(ci_slots[k].findings) > 0 || ci_slots[k].oom) {
-				if !ci_report_merge(ci_rep, &ci_slots[k]) {
+			if ci_rep != nil && (len(slot.bufs.ci.findings) > 0 || slot.bufs.ci.oom) {
+				if !ci_report_merge(ci_rep, &slot.bufs.ci) {
 					slot.oom = true
 				}
-			}
-			if strings.builder_len(slot.err_sb) > 0 && stderr_w.procedure != nil {
-				_, _ = io.write_string(stderr_w, strings.to_string(slot.err_sb))
 			}
 			if slot.oom {
 				if ci_rep != nil {
@@ -289,80 +248,34 @@ check_lines_parallel :: proc(
 }
 
 @(private)
-bl_filter_tape_error :: proc(
-	bf: ^Baseline_Filter,
-	stderr_w: io.Writer,
-	disp: string,
-	err: tape.Error,
-	src: []u8,
-	sp: engine.Spec,
-	ignoring := false,
-	place_src: []u8 = nil,
-	place_off: u64 = 0,
-	alloc: runtime.Allocator = context.allocator,
-	no_snippet := false,
-	line_offset: i64 = 0,
-	col_offset: i64 = 0,
-) -> int {
-	err_buf: [512]u8
-	note_buf: [1024]u8
-	id_buf: [96]u8
-	_, _, code, _, final_msg, detail_key := ci_tape_finding_parts(err, src, sp, place_src, &err_buf, &note_buf, &id_buf)
-	norm, nerr := ci_normalize_path(disp, alloc, bf.base_dir)
-	if nerr != nil {
-		fmt.wprintln(stderr_w, "stury: error: out of memory")
-		return EXIT_RUNTIME
-	}
-	defer delete(norm, alloc)
-	fp_buf: [64]u8
-	fp := ci_compute_fingerprint({code = code, file = norm, detail_key = detail_key, message = final_msg}, &fp_buf)
-	if baseline_filter_take(bf, fp) {
-		return EXIT_OK
-	}
-	_ = report_tape_error(nil, stderr_w, disp, err, src, sp, ignoring = ignoring, place_src = place_src, place_off = place_off, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
-	return EXIT_RUNTIME
-}
-
-@(private)
 check_prepare_file_schema :: proc(
 	fpc: ^File_Policy_Ctx,
 	base_o: ^Options,
 	path: string,
 	sc_cache: ^Schema_Cache,
 	base_sc: ^schema.Compiled,
-	schema_shape_dep: bool,
-	require_explicit_for_table: bool,
 	stdin_override: Maybe([]u8),
 	err_w: io.Writer,
 	alloc: runtime.Allocator,
 ) -> (sc: ^schema.Compiled, ok: bool) {
 	file_o := &fpc.opts
-	sc = base_sc
-	if fpc.applied {
-		if e, eok := engine.entry_of_spec(fpc.spec); eok {
-			if !check_xml_arrays_schema_binding(file_o, fpc.spec, path, err_w) { return nil, false }
-			if file_o.quarantine != "" && file_o.schema_file != "" && e.tabular && !file_o.records {
-				fmt.wprintln(err_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema (pass --records for per-row checking)")
-				return nil, false
-			}
-		}
-		sc = nil
-	} else if (base_o.quarantine != "" && base_o.schema_file != "") || (file_o.xml_arrays == .Schema && file_o.schema_file == "") {
-		sp, _ := detect_file_spec(file_o, path, alloc)
+	sc = nil if fpc.applied else base_sc
+	need_check := fpc.applied || (base_o.quarantine != "" && base_o.schema_file != "") || (file_o.xml_arrays == .Schema && file_o.schema_file == "")
+	if need_check {
+		sp := fpc.spec
+		if !fpc.applied { sp, _ = detect_file_spec(file_o, path, alloc) }
 		if !check_xml_arrays_schema_binding(file_o, sp, path, err_w) { return nil, false }
-		if base_o.quarantine != "" && base_o.schema_file != "" && !base_o.records {
+		if file_o.quarantine != "" && file_o.schema_file != "" && !file_o.records {
 			if e, eok := engine.entry_of_spec(sp); eok && e.tabular {
 				fmt.wprintln(err_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema (pass --records for per-row checking)")
 				return nil, false
 			}
 		}
 	}
-	if (!require_explicit_for_table || file_spec_is_explicit(file_o, path, alloc)) &&
-	   (fpc.applied || require_explicit_for_table) &&
-	   schema_table_without_schema(file_o, path, err_w) {
+	if file_spec_is_explicit(file_o, path, alloc) && schema_table_without_schema(file_o, path, err_w) {
 		return nil, false
 	}
-	if file_o.schema_file != "" && (sc == nil || schema_shape_dep) {
+	if file_o.schema_file != "" && sc == nil {
 		file_o.schema_as_array = schema_array_for_file(file_o, path, alloc)
 		sc, ok = schema_cache_get(sc_cache, file_o, file_o.schema_file, err_w, stdin_override)
 		return
@@ -384,7 +297,6 @@ Check_Wave_Ctx :: struct {
 	sc_cache:         ^Schema_Cache,
 	stdin_override:   Maybe([]u8),
 	base_sc:          ^schema.Compiled,
-	schema_shape_dep: bool,
 	unrecorded_worst: int,
 	total_bad:        i64,
 }
@@ -404,15 +316,8 @@ check_files_parallel :: proc(
 	has_rules: bool,
 	fast_exit: bool,
 ) -> (fatal_code: int, has_open_err: bool, worst, unrecorded_worst: int, total_bad: i64, handled, fatal_ret: bool) {
-	if par_file_wave_cap(len(paths), runner) < 2 { return EXIT_OK, false, EXIT_OK, EXIT_OK, 0, false, false }
-
-	schema_shape_dep := !has_rules && o.schema_file != "" && (is_ddl_schema_path(o.schema_file) || o.schema_file == "-" || o.schema_table != "")
-	base_sc: ^schema.Compiled
-	if !has_rules && o.schema_file != "" && !schema_shape_dep {
-		sc_ok: bool
-		base_sc, sc_ok = schema_cache_get(sc_cache, o, o.schema_file, stderr_w, stdin_override)
-		if !sc_ok { return EXIT_USAGE, false, EXIT_OK, EXIT_OK, 0, true, true }
-	}
+	base_sc, sc_ok := par_prepare_base_schema(o, sc_cache, has_rules, true, stdin_override, stderr_w)
+	if !sc_ok { return EXIT_USAGE, false, EXIT_OK, EXIT_OK, 0, true, true }
 
 	w := Par_Wave_State{
 		osink = osink, stderr_w = stderr_w, alloc = alloc, lalloc = lalloc,
@@ -421,14 +326,14 @@ check_files_parallel :: proc(
 	}
 	wctx := Check_Wave_Ctx{
 		o = o, sc_cache = sc_cache, stdin_override = stdin_override,
-		base_sc = base_sc, schema_shape_dep = schema_shape_dep,
+		base_sc = base_sc,
 	}
 	ops := Par_File_Wave_Ops(Check_File_Slot, Check_Wave_Ctx){
 		prepare_slot = proc(w: ^Par_Wave_State, c: ^Check_Wave_Ctx, s: ^Check_File_Slot, raw_path: string, _: int, usage_w: io.Writer) -> bool {
 			s.bad_cnt, s.unrecorded_worst = 0, EXIT_OK
 			s.path, s.fpc = file_policy_ctx_resolve(c.o, raw_path, w.alloc)
 			sc_ok: bool
-			s.sc, sc_ok = check_prepare_file_schema(&s.fpc, c.o, s.path, c.sc_cache, c.base_sc, c.schema_shape_dep, false, c.stdin_override, usage_w, w.alloc)
+			s.sc, sc_ok = check_prepare_file_schema(&s.fpc, c.o, s.path, c.sc_cache, c.base_sc, c.stdin_override, usage_w, w.alloc)
 			if !sc_ok { return false }
 			s.fpc.opts.threads = 1
 			return true

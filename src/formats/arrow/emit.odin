@@ -58,13 +58,7 @@ number_spelling_for :: #force_inline proc "contextless" (f: ^Field) -> u16 {
 
 @(private = "file", require_results)
 time_unit_frac_digits :: #force_inline proc "contextless" (unit: Time_Unit) -> int {
-	switch unit {
-	case .Second:      return 0
-	case .Millisecond: return 3
-	case .Microsecond: return 6
-	case .Nanosecond:  return 9
-	}
-	return 0
+	return int(unit) * 3
 }
 
 @(private, require_results)
@@ -103,15 +97,92 @@ format_temporal_decimal_cell :: proc "contextless" (
 	return fl, fok
 }
 
+@(private, require_results)
+read_list_offsets :: #force_inline proc "contextless" (
+	src: []u8,
+	bd: ^Batch_Data,
+	fld: ^Field,
+	node_lo, buf_lo, row: int,
+	is_large := false,
+) -> (lo, hi: i64, ok: bool) #no_bounds_check {
+	ospan := bd.bufs[buf_lo + 1]
+	if !is_large {
+		if ospan.n < 8 || u64(row) > (ospan.n - 8) >> 2 {
+			return 0, 0, false
+		}
+		lo = i64(i32(intrinsics.unaligned_load((^i32le)(raw_data(src)[ospan.lo + u64(row) * 4:]))))
+		hi = i64(i32(intrinsics.unaligned_load((^i32le)(raw_data(src)[ospan.lo + (u64(row) + 1) * 4:]))))
+		if lo < 0 || hi < lo || len(fld.children) != 1 || hi > bd.nodes[node_lo + 1].length {
+			return 0, 0, false
+		}
+		return lo, hi, true
+	}
+	if ospan.n < 16 || u64(row) > (ospan.n - 16) >> 3 {
+		return 0, 0, false
+	}
+	lo = i64(intrinsics.unaligned_load((^i64le)(raw_data(src)[ospan.lo + u64(row) * 8:])))
+	hi = i64(intrinsics.unaligned_load((^i64le)(raw_data(src)[ospan.lo + (u64(row) + 1) * 8:])))
+	if lo < 0 || hi < lo || len(fld.children) != 1 || hi > bd.nodes[node_lo + 1].length || hi > i64(max(int)) || u64(hi - lo) > u64(max(u32)) {
+		return 0, 0, false
+	}
+	return lo, hi, true
+}
+
+// Fills flat row object headers and column cells for one batch in cache-sized chunks.
+@(private, require_results)
+fill_flat_batch_nodes :: #force_inline proc "contextless" (
+	backing: []u8,
+	fields: []Field,
+	col_offs: []Col_Offsets,
+	bd: ^Batch_Data,
+	nodes: []tape.Node,
+	start_w: int,
+	lax_utf8: bool,
+	steps: ^u64 = nil,
+	max_steps := u64(0),
+) -> (tolerated: bool, next_w: int, err: tape.Error) #no_bounds_check {
+	blen := int(bd.length)
+	if max_steps > 0 && steps != nil {
+		if u64(blen) > max_steps - steps^ {
+			return false, start_w, tape.Exceeded{at = 0, kind = .Steps}
+		}
+		steps^ += u64(blen)
+	}
+	ncols := len(fields)
+	row_sp := u16(min(ncols, int(tape.MAX_CHILDREN)))
+	row_stride := 1 + ncols
+	w := start_w
+	for r_base := 0; r_base < blen; r_base += FLAT_CHUNK_ROWS {
+		r_end := min(r_base + FLAT_CHUNK_ROWS, blen)
+		chunk_n := r_end - r_base
+		p := raw_data(nodes)[w:]
+		for _ in 0 ..< chunk_n {
+			p[0] = {n = u32(row_stride), kind = .Object, role = .Value, spelling = row_sp}
+			p = p[row_stride:]
+		}
+		for &fld, ci in fields {
+			tol, serr := fill_flat_column(backing, &fld, bd, col_offs[ci].node_lo, col_offs[ci].buf_lo, r_base, r_end, raw_data(nodes)[w + 1 + ci:], row_stride, lax_utf8)
+			if serr != nil {
+				return false, w, serr
+			}
+			tolerated ||= tol
+		}
+		w += chunk_n * row_stride
+	}
+	return tolerated, w, nil
+}
+
 // Formats temporal/decimal buffers into `(offsets, text)` tables in `slab` and replaces
-// `bd.bufs[buf_lo + 1]` so `scalar_node_for_cell` reads them in O(1).
+// `bd.bufs[buf_lo + 1]` so `scalar_node_for_cell` reads them in O(1). When `slab == nil`, validates only.
 @(private, require_results)
 format_field_into_slab :: proc(
+	backing: []u8,
 	slab: ^[dynamic]u8,
 	fld: ^Field,
 	bd: ^Batch_Data,
 	node_lo, buf_lo: int,
-	budget: tape.Budget,
+	budget: tape.Budget = {},
+	shared_mem: ^u64 = nil,
 ) -> tape.Error {
 	#partial switch fld.kind {
 	case .Date, .Time, .Timestamp, .Decimal:
@@ -122,6 +193,18 @@ format_field_into_slab :: proc(
 			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
 		}
 		n := int(fn.length)
+		tmp_buf: [256]u8 = ---
+		if slab == nil {
+			for r in 0 ..< n {
+				if !bit_is_valid(backing, bd.bufs[buf_lo], r) {
+					continue
+				}
+				if _, fok := format_temporal_decimal_cell(backing, fld, vspan.lo + u64(r) * w, tmp_buf[:]); !fok {
+					return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
+				}
+			}
+			return nil
+		}
 		// Layout appended to `slab`: `(n + 1) * u32le` offsets followed by concatenated formatted text bytes.
 		offs_lo := u64(len(slab^))
 		offs_bytes_u64 := u64(n + 1) * 4
@@ -129,14 +212,11 @@ format_field_into_slab :: proc(
 			return tape.Exceeded{at = bd.body_offset, kind = .Memory}
 		}
 		offs_bytes := int(offs_bytes_u64)
-		if budget.memory > 0 && (offs_bytes_u64 > budget.memory || u64(len(slab^)) > budget.memory - offs_bytes_u64) {
-			return tape.Exceeded{at = bd.body_offset, kind = .Memory}
-		}
+		charge_slab_mem(len(slab^), offs_bytes_u64, budget, shared_mem, bd.body_offset) or_return
 		if rerr := resize(slab, len(slab^) + offs_bytes); rerr != nil {
 			return rerr
 		}
 		text_start := u64(len(slab^))
-		tmp_buf: [256]u8 = ---
 		for r in 0 ..< n {
 			cur_rel_u64 := u64(len(slab^)) - text_start
 			if cur_rel_u64 > u64(max(u32)) {
@@ -150,9 +230,7 @@ format_field_into_slab :: proc(
 			if !fok {
 				return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
 			}
-			if budget.memory > 0 && u64(len(slab^)) + u64(fl) > budget.memory {
-				return tape.Exceeded{at = bd.body_offset, kind = .Memory}
-			}
+			charge_slab_mem(len(slab^), u64(fl), budget, shared_mem, bd.body_offset) or_return
 			if fl > 0 {
 				if _, aerr := append(slab, ..tmp_buf[:fl]); aerr != nil {
 					return aerr
@@ -169,18 +247,18 @@ format_field_into_slab :: proc(
 		return nil
 	case .List, .Large_List, .Map:
 		if len(fld.children) == 1 {
-			return format_field_into_slab(slab, &fld.children[0], bd, node_lo + 1, buf_lo + 2, budget)
+			return format_field_into_slab(backing, slab, &fld.children[0], bd, node_lo + 1, buf_lo + 2, budget, shared_mem)
 		}
 	case .Fixed_Size_List:
 		if len(fld.children) == 1 {
-			return format_field_into_slab(slab, &fld.children[0], bd, node_lo + 1, buf_lo + 1, budget)
+			return format_field_into_slab(backing, slab, &fld.children[0], bd, node_lo + 1, buf_lo + 1, budget, shared_mem)
 		}
 	case .Struct:
 		c_ni := node_lo + 1
 		c_bi := buf_lo + 1
 		for &cf in fld.children {
 			if field_needs_format(&cf) {
-				format_field_into_slab(slab, &cf, bd, c_ni, c_bi, budget) or_return
+				format_field_into_slab(backing, slab, &cf, bd, c_ni, c_bi, budget, shared_mem) or_return
 			}
 			cn, cb := field_layout_counts(&cf)
 			c_ni += cn
@@ -231,28 +309,16 @@ scalar_node_for_cell :: #force_inline proc "contextless" (
 		if !bit_is_valid(backing, bd.bufs[buf_lo], row) {
 			return {kind = .Null, role = .Value}, false, nil
 		}
-		// Pre-formatted in `format_field_into_slab`: `fspan.lo` holds `(n+1)*u32le` offsets followed by text.
-		fspan := bd.bufs[buf_lo + 1]
-		n_i64 := bd.nodes[node_lo].length
-		if n_i64 < 0 || i64(row) >= n_i64 || u64(n_i64) > max(u64) / 4 - 1 {
-			return {}, false, fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
-		}
-		offs_bytes := (u64(n_i64) + 1) * 4
-		if offs_bytes > fspan.n {
+		fspan, text_base, text_max, kind, sp, lok := formatted_slab_layout(fld, bd, node_lo, buf_lo, i64(row) + 1)
+		if !lok {
 			return {}, false, fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Batch)
 		}
 		lo := u32(intrinsics.unaligned_load((^u32le)(raw_data(backing)[fspan.lo + u64(row) * 4:])))
 		hi := u32(intrinsics.unaligned_load((^u32le)(raw_data(backing)[fspan.lo + (u64(row) + 1) * 4:])))
-		text_base := fspan.lo + offs_bytes
-		if hi < lo || u64(hi) > fspan.n - offs_bytes {
+		if hi < lo || u64(hi) > text_max {
 			return {}, false, fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
 		}
-		if fld.kind == .Decimal {
-			return {lo = text_base + u64(lo), n = hi - lo, kind = .Number, role = .Value, spelling = NUM_TEXT | tape.BINARY_NUM_TEXT}, false, nil
-		}
-		dk := arrow_field_date_kind(fld)
-		sp := tape.date_bits(dk) if dk != .None else u16(0)
-		return {lo = text_base + u64(lo), n = hi - lo, kind = .String, role = .Value, spelling = sp}, false, nil
+		return {lo = text_base + u64(lo), n = hi - lo, kind = kind, role = .Value, spelling = sp}, false, nil
 	case .Fixed_Size_Bin:
 		if !bit_is_valid(backing, bd.bufs[buf_lo], row) {
 			return {kind = .Null, role = .Value}, false, nil
@@ -416,10 +482,11 @@ emit_value_nodes :: proc(
 			return fault_at(batch_buf_src_off(bd, buf_lo), .Bad_Batch)
 		}
 		arr_idx := len(nodes^)
-		sp := u16(min(u32(lsz), u32(tape.MAX_CHILDREN)))
+		elem_n := u32(lsz)
+		sp := u16(min(elem_n, u32(tape.MAX_CHILDREN)))
 		push_node(nodes, tape.Node{kind = .Array, role = .Value, spelling = sp}) or_return
-		if u32(lsz) >= u32(tape.MAX_CHILDREN) {
-			if _, aerr := append(counts, tape.Child_Count{node = tape.Node_Index(arr_idx), count = u32(lsz)}); aerr != nil { return aerr }
+		if elem_n >= u32(tape.MAX_CHILDREN) {
+			if _, aerr := append(counts, tape.Child_Count{node = tape.Node_Index(arr_idx), count = elem_n}); aerr != nil { return aerr }
 		}
 		base := int(i64(row) * lsz)
 		end_i := int((i64(row) + 1) * lsz)
@@ -443,10 +510,11 @@ emit_value_nodes :: proc(
 			return fault_at(batch_buf_src_off(bd, buf_lo + 1), .Bad_Offsets)
 		}
 		entries := &fld.children[0]
+		elem_n := u32(hi - lo)
+		sp := u16(min(elem_n, u32(tape.MAX_CHILDREN)))
 		// Arrow Map has 1 child: Struct<key, value>. Emit as JSON Object when keys are Utf8/Large_Utf8,
 		// else as Array of `{key, value}` objects.
-		if entries.kind == .Struct && len(entries.children) == 2 &&
-		   (entries.children[0].kind == .Utf8 || entries.children[0].kind == .Large_Utf8) {
+		if map_is_string_keyed(fld) {
 			key_fld := &entries.children[0]
 			val_fld := &entries.children[1]
 			k_ni := node_lo + 2
@@ -456,11 +524,9 @@ emit_value_nodes :: proc(
 			v_bi := k_bi + kb
 
 			obj_idx := len(nodes^)
-			ent_n := u32(hi - lo)
-			sp := u16(min(ent_n, u32(tape.MAX_CHILDREN)))
 			push_node(nodes, tape.Node{kind = .Object, role = .Value, spelling = sp}) or_return
-			if ent_n >= u32(tape.MAX_CHILDREN) {
-				if _, aerr := append(counts, tape.Child_Count{node = tape.Node_Index(obj_idx), count = ent_n}); aerr != nil { return aerr }
+			if elem_n >= u32(tape.MAX_CHILDREN) {
+				if _, aerr := append(counts, tape.Child_Count{node = tape.Node_Index(obj_idx), count = elem_n}); aerr != nil { return aerr }
 			}
 			for ei := int(lo); ei < int(hi); ei += 1 {
 				kn_node, ktol, kerr := scalar_node_for_cell(backing, key_fld, bd, k_ni, k_bi, ei, lax_utf8)
@@ -476,11 +542,9 @@ emit_value_nodes :: proc(
 			return nil
 		}
 		arr_idx := len(nodes^)
-		ent_n := u32(hi - lo)
-		sp := u16(min(ent_n, u32(tape.MAX_CHILDREN)))
 		push_node(nodes, tape.Node{kind = .Array, role = .Value, spelling = sp}) or_return
-		if ent_n >= u32(tape.MAX_CHILDREN) {
-			if _, aerr := append(counts, tape.Child_Count{node = tape.Node_Index(arr_idx), count = ent_n}); aerr != nil { return aerr }
+		if elem_n >= u32(tape.MAX_CHILDREN) {
+			if _, aerr := append(counts, tape.Child_Count{node = tape.Node_Index(arr_idx), count = elem_n}); aerr != nil { return aerr }
 		}
 		for ei := int(lo); ei < int(hi); ei += 1 {
 			emit_value_nodes(nodes, counts, backing, name_spans, entries, bd, node_lo + 1, buf_lo + 2, ei, lax_utf8, tolerated, max_nodes, depth + 1, max_depth, steps, max_steps) or_return
@@ -492,11 +556,11 @@ emit_value_nodes :: proc(
 			return push_node(nodes, tape.Node{kind = .Null, role = .Value})
 		}
 		obj_idx := len(nodes^)
-		child_n := u32(len(fld.children))
-		sp := u16(min(child_n, u32(tape.MAX_CHILDREN)))
+		nch := u32(len(fld.children))
+		sp := u16(min(nch, u32(tape.MAX_CHILDREN)))
 		push_node(nodes, tape.Node{kind = .Object, role = .Value, spelling = sp}) or_return
-		if child_n >= u32(tape.MAX_CHILDREN) {
-			if _, aerr := append(counts, tape.Child_Count{node = tape.Node_Index(obj_idx), count = child_n}); aerr != nil { return aerr }
+		if nch >= u32(tape.MAX_CHILDREN) {
+			if _, aerr := append(counts, tape.Child_Count{node = tape.Node_Index(obj_idx), count = nch}); aerr != nil { return aerr }
 		}
 		c_ni := node_lo + 1
 		c_bi := buf_lo + 1

@@ -23,22 +23,22 @@ put_float :: #force_inline proc(out: ^write.Out, f: f64) #no_bounds_check {
 	}
 }
 
-// Writes a CBOR `.Bytes` node `t` (definite or indefinite) as one definite byte string, preserving raw bytes even for
+// Writes a CBOR `.Bytes` payload `span` (definite or indefinite) as one definite byte string, preserving raw bytes even for
 // map keys whose `node_text` reads as base64.
 @(private)
-put_cbor_bytes :: proc(out: ^write.Out, src: []u8, t: tape.Node) {
-	if t.spelling & STR_INDEF == 0 {
-		put_head(out, 2, u64(t.n))
-		write.put(out, src[t.lo:][:t.n])
+put_cbor_bytes :: proc(out: ^write.Out, span: []u8, indef: bool) {
+	if !indef {
+		put_head(out, 2, u64(len(span)))
+		write.put(out, span)
 		return
 	}
-	r := Text_Run{src = src, next = t.lo, last = t.lo + u64(t.n), mode = .Bytes}
+	r := Text_Run{src = span, next = 0, last = u64(len(span)), mode = .Bytes}
 	total: u64
 	for chunk in text_next(&r) {
 		total += u64(len(chunk))
 	}
 	put_head(out, 2, total)
-	r2 := Text_Run{src = src, next = t.lo, last = t.lo + u64(t.n), mode = .Bytes}
+	r2 := Text_Run{src = span, next = 0, last = u64(len(span)), mode = .Bytes}
 	for chunk in text_next(&r2) {
 		write.put(out, chunk)
 	}
@@ -58,16 +58,22 @@ put_scalar :: proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, strict,
 	case .Number:
 		return put_number(out, w, at, t, strict, folded_tag_emitted)
 	case .Bytes:
-		if read_as_cbor(w.doc) && .Held not_in w.doc.flags {
-			put_cbor_bytes(out, w.doc.src, t)
+		if read_as_cbor(w.doc) {
+			put_cbor_bytes(out, tape.span_bytes(w.doc, t.lo, t.n), t.spelling & STR_INDEF != 0)
 			return true
 		}
-		s, ok := write.text_of(w, at)
-		if !ok {
-			return false
+		if t.role == .Value && t.spelling & tape.SPELLING_DECODE != 0 {
+			s, ok := write.text_of(w, at)
+			if !ok {
+				return false
+			}
+			put_head(out, 2, u64(len(s)))
+			write.put(out, transmute([]u8)s)
+			return true
 		}
-		put_head(out, 2, u64(len(s)))
-		write.put(out, transmute([]u8)s)
+		span := tape.span_bytes(w.doc, t.lo, t.n)
+		put_head(out, 2, u64(len(span)))
+		write.put(out, span)
 	case .String, .Plain:
 		s, ok := write.text_of(w, at)
 		if !ok {
@@ -141,10 +147,8 @@ put_cbor_folded :: proc(out: ^write.Out, span: []u8, kind: u16) {
 	case NUMBER_DECIMAL, NUMBER_BIGFLOAT:
 		put_head(out, 6, 5 if kind == NUMBER_BIGFLOAT else 4)
 		write.put_byte(out, 0x82)
-		pos := array_body(span)
-		emajor, earg, ehl := head_of(span[pos:])
+		_, m, emajor, earg := fraction_parts(span)
 		put_head(out, emajor, earg)
-		m := span[pos + ehl:]
 		if m[0] >> 5 <= 1 {
 			mmajor, marg, _ := head_of(m)
 			put_head(out, mmajor, marg)
@@ -219,6 +223,23 @@ put_number :: proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, t: tape
 		w.err = write.Refused{at, .No_Spelling}
 	}
 	return false
+}
+
+// Classifies a parsed strict number for bignum emission: `(true, true)` = emit as bignum,
+// `(false, true)` = emit as normal int/uint/float, `(_, false)` = unspellable wide/oversized number.
+@(private, require_results)
+classify_bignum :: proc "contextless" (number: spell.Number, text: string) -> (is_bignum, ok: bool) {
+	if number.kind != .Wide && !(number.kind == .Float && number.bits != 0x8000_0000_0000_0000) {
+		return false, true
+	}
+	if !is_integer_text(text) {
+		return false, number.kind == .Float
+	}
+	digits := text[1:] if len(text) > 0 && text[0] == '-' else text
+	if len(digits) > 4096 {
+		return false, false
+	}
+	return true, true
 }
 
 // Writes the integer `text` (an optional minus sign and digits) as a bignum, tag 2 or 3 and its magnitude as a byte

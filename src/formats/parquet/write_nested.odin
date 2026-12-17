@@ -275,6 +275,20 @@ validate_write_schema :: proc(schema: []Schema_Element, a: runtime.Allocator) ->
 	return t, nil
 }
 
+// Returns true iff `schema` is accepted as an explicit write schema by `parquet.write` / `write_to`.
+@(require_results)
+schema_writable :: proc(schema: []Schema_Element, allocator := context.allocator) -> bool {
+	if len(schema) <= 1 {
+		return false
+	}
+	t, err := validate_write_schema(schema, allocator)
+	if err != nil {
+		return false
+	}
+	destroy_schema_tree(&t)
+	return true
+}
+
 // Computes the `path_in_schema` (`[]string`) for every leaf in pre-order (matching `tree.leaves`).
 // Callers on untrusted footers must have validated `schema` via `build_schema_tree` and pass `budget` + `mem_used`.
 @(private, require_results)
@@ -286,7 +300,7 @@ build_leaf_paths :: proc(
 	mem_used: ^u64 = nil,
 ) -> (paths: [][]string, err: tape.Error) {
 	if mem_used != nil {
-		charge_thrift_mem(mem_used, u64(n_leaves) * size_of([]string), budget, 0) or_return
+		tape.charge_meta_mem(mem_used, u64(n_leaves) * size_of([]string), budget, 0) or_return
 	}
 	paths = make([][]string, n_leaves, a) or_return
 	defer if err != nil {
@@ -323,7 +337,7 @@ build_leaf_paths :: proc(
 			if li < n_leaves {
 				plen := len(cur_path) + 1
 				if mem_used != nil {
-					charge_thrift_mem(mem_used, u64(plen) * size_of(string), budget, 0) or_return
+					tape.charge_meta_mem(mem_used, u64(plen) * size_of(string), budget, 0) or_return
 				}
 				p := make([]string, plen, a) or_return
 				copy(p, cur_path[:])

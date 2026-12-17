@@ -268,14 +268,9 @@ parse_hex_u64 :: proc "contextless" (s: string) -> (val: u64, ok: bool) {
 	if len(s) != 16 { return 0, false }
 	v: u64
 	for b in transmute([]u8)s {
-		d: u64
-		switch b {
-		case '0' ..= '9': d = u64(b - '0')
-		case 'a' ..= 'f': d = u64(b - 'a' + 10)
-		case 'A' ..= 'F': d = u64(b - 'A' + 10)
-		case: return 0, false
-		}
-		v = (v << 4) | d
+		d := spell.HEX_NIBBLE[b]
+		if d > 15 { return 0, false }
+		v = (v << 4) | u64(d)
 	}
 	return v, true
 }
@@ -1078,11 +1073,17 @@ Serve_Mod_Compile_Ctx :: struct {
 serve_read_module_in_dirs :: proc(dirs: []string, budget: tape.Budget, path: string, alloc: runtime.Allocator) -> (text: string, ok, exceeded: bool) {
 	for d in dirs {
 		if d == "" { continue }
-		rc := Ref_Ctx{dir = d, budget = budget, alloc = alloc}
-		ex := false
-		if raw, rok := schema_vfs_read_contained(&rc, path, alloc, &ex); rok {
-			return string(raw), true, false
+		tf, op, tfi, ost := open_contained_in_dir(d, path, budget.memory, alloc)
+		if ost != .Ok {
+			if ost == .Too_Large { return "", false, true }
+			continue
 		}
+		ex := false
+		raw, rok := read_open_file_heap(tf, op, int(tfi.size), {}, alloc, budget.memory, &ex)
+		os.file_info_delete(tfi, alloc)
+		_ = os.close(tf)
+		delete(op, alloc)
+		if rok { return string(raw), true, false }
 		if ex { return "", false, true }
 	}
 	return "", false, false
@@ -1125,12 +1126,6 @@ serve_ref_deny_doc :: proc(data: rawptr, _: string, _: runtime.Allocator) -> (ta
 }
 
 @(private, optimization_mode = "favor_size")
-serve_ref_deny_bytes :: proc(data: rawptr, _: string, _: runtime.Allocator) -> ([]u8, bool, bool) {
-	if ctx := (^Serve_Ref_Deny_Ctx)(data); ctx != nil { ctx.denied = true }
-	return nil, false, false
-}
-
-@(private, optimization_mode = "favor_size")
 serve_contained_io_err :: proc(path: string, exceeded: bool, alloc: runtime.Allocator) -> (err_code, err_msg: string) {
 	if exceeded {
 		return "BUDGET_EXCEEDED", strings.clone("file size exceeds memory budget", alloc)
@@ -1160,10 +1155,9 @@ serve_open_contained_file :: proc(
 	if path == "" || strings.contains(path, "://") {
 		return nil, "", 0, 0, {}, "FORBIDDEN_IO", strings.clone("invalid or unsupported file path", alloc)
 	}
-	rc := Ref_Ctx{dir = srv.root_dir, budget = budget, alloc = alloc}
-	tf, cp, tfi, ok, exceeded := schema_vfs_open_contained(&rc, path, alloc)
-	if !ok {
-		ec, em := serve_contained_io_err(path, exceeded, alloc)
+	tf, cp, tfi, ost := open_contained_in_dir(srv.root_dir, path, budget.memory, alloc)
+	if ost != .Ok {
+		ec, em := serve_contained_io_err(path, ost == .Too_Large, alloc)
 		return nil, "", 0, 0, {}, ec, em
 	}
 	mtime_ns = time.time_to_unix_nano(tfi.modification_time)

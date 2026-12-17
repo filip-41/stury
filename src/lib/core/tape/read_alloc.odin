@@ -206,7 +206,9 @@ markup_content :: proc(doc: ^Document, at: Node_Index, allocator: runtime.Alloca
 			continue
 		}
 		add := u64(t.n)
-		if needs_decode(doc.format, t) {
+		if t.n == 0 && (t.kind == .True || t.kind == .False) {
+			add = 4 if t.kind == .True else 5
+		} else if needs_decode(doc.format, t) {
 			room := text_room_token(doc, t)
 			if room < 0 {
 				return "", false
@@ -231,7 +233,9 @@ markup_content :: proc(doc: ^Document, at: Node_Index, allocator: runtime.Alloca
 			continue
 		}
 		dst := buf[w:]
-		if needs_decode(doc.format, t) {
+		if t.n == 0 && (t.kind == .True || t.kind == .False) {
+			w += copy(dst, "true" if t.kind == .True else "false")
+		} else if needs_decode(doc.format, t) {
 			s, read_ok := node_text_token(doc, t, dst)
 			if !read_ok || len(s) > len(dst) {
 				delete(buf, allocator)

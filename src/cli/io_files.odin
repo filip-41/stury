@@ -218,14 +218,21 @@ In_Place_Target :: struct {
 	stage: ^In_Place_Stage,
 }
 
+@(private, optimization_mode = "favor_size")
+canonical_or_abs_clean :: proc(path: string, alloc: runtime.Allocator) -> (string, bool) {
+	if rp, rpok := canonical_path_of(path, alloc); rpok && rp != "" {
+		return rp, true
+	}
+	if ap, aerr := ci_resolve_abs_clean(path, alloc); aerr == nil && ap != "" {
+		return ap, true
+	}
+	return "", false
+}
+
 @(private)
 in_place_canon_key :: proc(path: string, alloc: runtime.Allocator) -> (key: string, ok: bool) {
-	raw, rok := canonical_path_of(path, alloc)
-	if !rok {
-		cerr: runtime.Allocator_Error
-		raw, cerr = ci_resolve_abs_clean(path, alloc)
-		if cerr != nil { return "", false }
-	}
+	raw, rok := canonical_or_abs_clean(path, alloc)
+	if !rok { return "", false }
 	clean, clerr := ci_clean_slashes(raw, alloc)
 	delete(raw, alloc)
 	if clerr != nil { return "", false }

@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:hash"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
+import ops_build "stury:lib/ops/build"
 
 // Zero-copy span lookup for uncompressed PLAIN unformatted Parquet pages;
 // refuses compressed, dictionary, or formatted pages where no raw source span exists.
@@ -58,19 +59,9 @@ find_in_meta :: proc(
 		return {lo = 0, hi = u64(len(src)), kind = .Array, outcome = .Found}, nil
 	}
 
-	row_idx: i64
-	#partial switch s0 in path[0] {
-	case tape.Index:
-		resolved, ok := tape.index_in(i64(s0), u64(meta.num_rows))
-		if !ok { return {outcome = .Missing}, nil }
-		row_idx = i64(resolved)
-	case tape.All:
-		if meta.num_rows == 0 { return {outcome = .Missing}, nil }
-		row_idx = 0
-	case tape.Name:
-		return {kind = .Array, outcome = .Wrong_Kind}, nil
-	case:
-		return {}, tape.Bad_Option{"path"}
+	row_idx, early, rerr, resolved := ops_build.resolve_columnar_row_step(path[0], meta.num_rows, allow_slice = false)
+	if !resolved {
+		return early, rerr
 	}
 
 	target_rgi := -1

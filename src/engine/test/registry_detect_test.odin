@@ -18,8 +18,8 @@ registry_entries_and_handles_complete :: proc(t: ^testing.T) {
 	seen := make(map[tape.Format_Id]engine.Format_Id)
 	defer delete(seen)
 	for id in engine.Format_Id {
-		e, ok := engine.entry_of(id)
-		testing.expectf(t, ok, "entry_of(%v) failed", id)
+		e, ok := engine.entry_of_id(id)
+		testing.expectf(t, ok, "entry_of_id(%v) failed", id)
 		testing.expect_value(t, e.id, id)
 		testing.expect(t, e.format != nil)
 		testing.expect(t, e.reads != nil)
@@ -28,55 +28,42 @@ registry_entries_and_handles_complete :: proc(t: ^testing.T) {
 		testing.expectf(t, !dup, "tape Format_Id %d collides between %v and %v", e.tape_id, prev, id)
 		seen[e.tape_id] = id
 
-		// Round-trip Spec <-> Format_Id <-> ^tape.Format <-> tape.Format_Id.
+		// Round-trip Spec <-> Format_Id <-> ^tape.Format.
 		spec_from_id := engine.spec_of_id(id)
-		id_back, id_ok := engine.id_of_spec(spec_from_id)
-		testing.expect(t, id_ok)
-		testing.expect_value(t, id_back, id)
-
-		e_spec, spec_ok := engine.entry_of(spec_from_id)
+		e_spec, spec_ok := engine.entry_of_spec(spec_from_id)
 		testing.expect(t, spec_ok)
 		testing.expect_value(t, e_spec.id, id)
 
-		e_fmt, fmt_ok := engine.entry_of(e.format)
-		testing.expect(t, fmt_ok)
-		testing.expect_value(t, e_fmt.id, id)
-
-		e_tid, tid_ok := engine.entry_of(e.tape_id)
-		testing.expect(t, tid_ok)
-		testing.expect_value(t, e_tid.id, id)
-
-		testing.expect_value(t, engine.format_of(e.spec), e.format)
-		testing.expect_value(t, engine.reads_of(e.spec), e.reads)
-
 		rt_spec, rt_ok := engine.spec_of(e.format)
 		testing.expect(t, rt_ok)
-		rt_id, _ := engine.id_of_spec(rt_spec)
-		testing.expect_value(t, rt_id, id)
+		rt_e, _ := engine.entry_of_spec(rt_spec)
+		testing.expect_value(t, rt_e.id, id)
 	}
 	testing.expect_value(t, len(seen), 27)
 
 	// Scan support & format traits match v2 design (`analysis.md` §3).
-	testing.expect(t, engine.supports_scan(json.Spec.Json))
-	testing.expect(t, engine.supports_scan(json.Spec.Jsonc))
-	testing.expect(t, engine.supports_scan(json.Spec.Json5))
-	testing.expect(t, !engine.supports_scan(toml.Spec.Toml_1_0))
-	testing.expect(t, !engine.supports_scan(toml.Spec.Toml_1_1))
-	testing.expect(t, engine.supports_scan(xml.Spec.Xml))
-	testing.expect(t, engine.supports_scan(dsv.Spec.Csv))
-	testing.expect(t, engine.supports_scan(dsv.Spec.Tsv))
-	testing.expect(t, engine.supports_scan(dsv.Spec.Plain))
-	testing.expect(t, engine.supports_scan(cbor.Spec.Cbor))
-	testing.expect(t, engine.supports_scan(cbor.Spec.Deterministic))
+	spec_supports_scan :: proc(sp: engine.Spec) -> bool {
+		e, ok := engine.entry_of_spec(sp)
+		return ok && e.supports_scan
+	}
+	testing.expect(t, spec_supports_scan(json.Spec.Json))
+	testing.expect(t, spec_supports_scan(json.Spec.Jsonc))
+	testing.expect(t, spec_supports_scan(json.Spec.Json5))
+	testing.expect(t, !spec_supports_scan(toml.Spec.Toml_1_0))
+	testing.expect(t, !spec_supports_scan(toml.Spec.Toml_1_1))
+	testing.expect(t, spec_supports_scan(xml.Spec.Xml))
+	testing.expect(t, spec_supports_scan(dsv.Spec.Csv))
+	testing.expect(t, spec_supports_scan(dsv.Spec.Tsv))
+	testing.expect(t, spec_supports_scan(dsv.Spec.Plain))
+	testing.expect(t, spec_supports_scan(cbor.Spec.Cbor))
+	testing.expect(t, spec_supports_scan(cbor.Spec.Deterministic))
 
 	// Zero / nil guards.
-	_, nil_spec_ok := engine.entry_of(engine.Spec(nil))
+	_, nil_spec_ok := engine.entry_of_spec(nil)
 	testing.expect(t, !nil_spec_ok)
-	_, nil_fmt_ok := engine.entry_of((^tape.Format)(nil))
+	_, nil_fmt_ok := engine.spec_of(nil)
 	testing.expect(t, !nil_fmt_ok)
-	testing.expect(t, engine.format_of(nil) == nil)
-	testing.expect(t, engine.reads_of(nil) == nil)
-	testing.expect(t, !engine.supports_scan(nil))
+	testing.expect(t, !spec_supports_scan(nil))
 
 	// `to_tape_framing` covers every engine Framing variant.
 	tf_single, is_framed_single := engine.to_tape_framing(.Single)
@@ -608,7 +595,7 @@ probe_content_bounded_and_broken_json_safety :: proc(t: ^testing.T) {
 engine_jsonc_json5_concat_promote_capability :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	for fid in ([2]engine.Format_Id{.Jsonc, .Json5}) {
-		e, ok := engine.entry_of(fid)
+		e, ok := engine.entry_of_id(fid)
 		testing.expect(t, ok)
 		testing.expect(t, .Concat_Promote in e.caps)
 		testing.expect(t, .Concat_Try_Single in e.caps)

@@ -2,6 +2,7 @@ package query
 
 import "core:strings"
 import "stury:lib/core/tape"
+import "stury:lib/ops/edit"
 
 // Fact reading and path-step helpers: `.@comment`, `.@tag`, `.@anchor`, `.@alias`, `.@style`,
 // `.@name`, `.@namespace`, `.@content`, `.@pi`, `.@doctype`, `.@directives`, `.@attrs`, and `.&attr`.
@@ -541,7 +542,7 @@ read_attributes :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, name: stri
 	if len(facts) == 0 {
 		return NULL, .Ok
 	}
-	base_idx := u32((uintptr(raw_data(facts)) - uintptr(raw_data(doc.facts))) / size_of(tape.Fact))
+	base_idx := tape.facts_base_index(doc, facts)
 	for f, fi in facts {
 		if f.kind != .Attribute {
 			continue
@@ -602,4 +603,53 @@ read_content :: proc(h: ^Heap, doc: ^tape.Document, at: tape.Node_Index) -> (res
 	}
 	defer delete(text, heap_allocator(h))
 	return text_value(h, text)
+}
+
+// Returns the native `tape.Date_Kind` of `v`, checking live document origins first
+// (including synthetic documents such as `decode("yaml")`) and falling back to `.Tag` facts.
+@(require_results)
+value_date_kind :: proc(h: ^Heap, v: Value) -> tape.Date_Kind {
+	#partial switch v.kind {
+	case .Node:
+		if d := (^Doc_Block)(v.p); d != nil {
+			return tape.date_kind(&d.doc, tape.Node_Index(v.n))
+		}
+		return .None
+	case .Overlay:
+		if ob, eh, en, ok := resolve_overlay(v); ok && ob.ov.base != nil {
+			_, has_tag_ov := edit.find_fact_override(ob.ov, eh, .Tag)
+			_, has_num_ov := edit.find_fact_override(ob.ov, eh, .Tag_Number)
+			if !has_tag_ov && !has_num_ov {
+				if bn := edit.node_base_container(en); bn != tape.NO_NODE {
+					if dk := tape.date_kind(ob.ov.base, bn); dk != .None {
+						return dk
+					}
+				}
+			}
+		}
+	case:
+		if d, at, ok := value_doc_origin(v, allow_synthetic = true); ok && d != nil {
+			if dk := tape.date_kind(&d.doc, at); dk != .None {
+				return dk
+			}
+		}
+	}
+	if !value_may_have_facts(v) {
+		return .None
+	}
+	prev_tainted := h.tainted
+	defer if h.tainted && !prev_tainted {
+		h.tainted = prev_tainted
+	}
+	tv, st := fact_read(h, v, .Tag)
+	if h.tainted && !prev_tainted {
+		if st == .Ok { release(h, tv) }
+		return .None
+	}
+	if st != .Ok {
+		clear_error(h)
+		return .None
+	}
+	defer release(h, tv)
+	return tape.date_kind_from_tag(text_of(tv)) if is_text(tv) else .None
 }

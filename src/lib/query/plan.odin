@@ -13,6 +13,13 @@ import "stury:lib/core/tape"
 MAX_DEMAND_PATHS :: 1024
 MAX_DEMAND_NODES :: 4096
 
+// Canonical `Plan.serial_why` reason strings shared by query frontends and the engine.
+SERIAL_WHY_INPUTS   :: "inputs"
+SERIAL_WHY_POSITION :: "position"
+SERIAL_WHY_MESSAGES :: "messages"
+SERIAL_WHY_HALTS    :: "halts"
+SERIAL_WHY_RECURSES :: "recurses"
+
 // How much of an input source a program needs.
 Demand_Mode :: enum u8 {
 	None,    // source is unused
@@ -113,15 +120,12 @@ Simple_Compare :: struct {
 
 // Direct numeric comparison predicate over tabular text cells (`select(.col | tonumber <op> <num>)`).
 Numeric_Pred :: struct {
-	active:         bool,
-	field:          string, // borrowed from the program AST
-	op:             Compare_Op,
-	rhs_i64:        i64,
-	rhs_f64:        f64,
-	rhs_is_int:     bool,
-	sql_nulls:      bool, // SQL 3-valued NULL semantics
-	strict_columns: bool,
-	ci:             bool,
+	active:     bool,
+	field:      string, // borrowed from the program AST
+	op:         Compare_Op,
+	rhs_i64:    i64,
+	rhs_f64:    f64,
+	rhs_is_int: bool,
 }
 
 // Maximum operators in a `Conditional_Whole.pred_ops` compound predicate tree.

@@ -160,25 +160,10 @@ build :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := c
 	}
 
 	ncols := len(tree.leaves)
-	if meta.num_rows < 0 || meta.num_rows > i64(max(int)) || meta.num_rows > max(i64) / i64(1 + ncols) - 1 {
-		return {}, tape.Exceeded{at = 0, kind = .Nodes}
-	}
-	nrows := int(meta.num_rows)
-	total_nodes_u64 := 1 + u64(nrows) * u64(1 + ncols)
-	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
-	if total_nodes_u64 > max_nodes || total_nodes_u64 > u64(max(int)) / size_of(tape.Node) {
-		return {}, tape.Exceeded{at = 0, kind = .Nodes}
-	}
-	total_nodes := int(total_nodes_u64)
 	mem_cap := effective_decomp_limit(opts.budget)
-	if total_nodes_u64 * size_of(tape.Node) > mem_cap {
-		return {}, tape.Exceeded{at = 0, kind = .Memory}
-	}
-
-	nodes_raw, nerr := tape.alloc_exact(total_nodes * size_of(tape.Node), align_of(tape.Node), allocator)
-	if nerr != nil { return {}, nerr }
-	nodes := ([^]tape.Node)(raw_data(nodes_raw))[:total_nodes]
+	nodes, nrows, _ := build.alloc_flat_table_nodes(meta.num_rows, ncols, opts.budget, mem_cap, allocator) or_return
 	defer if err != nil { free(raw_data(nodes), allocator) }
+	total_nodes := len(nodes)
 
 	counts, cerr := tape.alloc_flat_counts(nrows, ncols, allocator)
 	if cerr != nil { return {}, cerr }
@@ -212,8 +197,6 @@ build :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := c
 		key_nodes[ci] = {lo = lo, n = u32(len(lf.elem.name)), kind = .String, role = .Key, spelling = key_spelling_for(lf.elem.name_invalid_utf8)}
 	}
 
-	root_sp := u16(min(nrows, int(tape.MAX_CHILDREN)))
-	nodes[0] = {n = u32(total_nodes), kind = .Array, role = .Value, spelling = root_sp}
 	row_sp := u16(min(ncols, int(tape.MAX_CHILDREN)))
 	#no_bounds_check for r in 0 ..< nrows {
 		nodes[1 + r * (1 + ncols)] = {n = u32(1 + ncols), kind = .Object, role = .Value, spelling = row_sp}

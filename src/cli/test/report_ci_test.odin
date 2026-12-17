@@ -234,13 +234,13 @@ ci_report_sarif_github_gitlab_units_and_escaping :: proc(t: ^testing.T) {
 			message   = "warn on stdin",
 		}))
 		testing.expect(t, cli.ci_report_push(&rep, {
-			code      = "custom.note",
-			rule_name = "Note rule",
-			level     = .Note,
+			code      = "custom.warn2",
+			rule_name = "Warn rule 2",
+			level     = .Warning,
 			file      = "plain.json",
 			line      = 0,
 			col       = 0,
-			message   = "file-level notice",
+			message   = "file-level warning",
 		}))
 
 		// Emit GitHub
@@ -250,7 +250,7 @@ ci_report_sarif_github_gitlab_units_and_escaping :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(lines), 3)
 		testing.expect_value(t, lines[0], "::error file=dir/a%3Ab%2Cc%251.json,line=4,col=9,title=custom.rule%3A1%2C2%25x::100%25 bad: <tag & \"q\" 's'>, b%0D%0Anext line")
 		testing.expect_value(t, lines[1], "::warning title=custom.rule%3A1%2C2%25x::warn on stdin")
-		testing.expect_value(t, lines[2], "::notice file=plain.json,title=custom.note::file-level notice")
+		testing.expect_value(t, lines[2], "::warning file=plain.json,title=custom.warn2::file-level warning")
 
 		// Emit JSON
 		js_out := emit_ci_report_str(t, &rep, "json"); defer delete(js_out)
@@ -258,7 +258,7 @@ ci_report_sarif_github_gitlab_units_and_escaping :: proc(t: ^testing.T) {
 		testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("version")}), 1)
 		testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("summary"), tape.Name("total")}), 3)
 		testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("summary"), tape.Name("errors")}), 1)
-		testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("summary"), tape.Name("warnings")}), 1)
+		testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("summary"), tape.Name("warnings")}), 2)
 		testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("summary"), tape.Name("baselined")}), 0)
 		testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("summary"), tape.Name("new")}), 3)
 		testing.expect_value(t, json_len_at(t, &jdoc, {tape.Name("diagnostics")}), 3)
@@ -290,13 +290,13 @@ ci_report_sarif_github_gitlab_units_and_escaping :: proc(t: ^testing.T) {
 		testing.expect_value(t, sp0, "/properties/a/type")
 		testing.expect_value(t, s0, "fix")
 
-		// Emit GitLab (major / minor / info, <stdin> fallback, line >= 1 fallback, exact fingerprint match).
+		// Emit GitLab (major / minor, <stdin> fallback, line >= 1 fallback, exact fingerprint match).
 		gl_out := emit_ci_report_str(t, &rep, "gitlab"); defer delete(gl_out)
 		gdoc := parse_json_doc(t, gl_out); defer tape.destroy_document(&gdoc)
 		testing.expect_value(t, json_len_at(t, &gdoc, nil), 3)
 		glfp0 := json_str_at(t, &gdoc, {tape.Index(0), tape.Name("fingerprint")}); defer delete(glfp0)
 		testing.expect_value(t, glfp0, jfp0)
-		for want_sev, idx in ([3]string{"major", "minor", "info"}) {
+		for want_sev, idx in ([3]string{"major", "minor", "minor"}) {
 			sev := json_str_at(t, &gdoc, {tape.Index(idx), tape.Name("severity")}); defer delete(sev)
 			testing.expect_value(t, sev, want_sev)
 		}

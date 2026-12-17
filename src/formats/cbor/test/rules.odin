@@ -117,13 +117,8 @@ long_dates_are_judged_whole_in_chunks :: proc(t: ^testing.T) {
 			rest = rest[n:]
 		}
 		append(&chunked, 0xff)
-		for spec in cbor.Spec {
-			if spec != .Cbor {
-				continue
-			}
-			a, b := cbor.validate(whole[:], spec), cbor.validate(chunked[:], spec)
-			testing.expectf(t, (a == nil) == valid && testkit.same_refusal(a, b) || !valid && a != nil && b != nil, "%s: definite %v, chunked %v", name, a, b)
-		}
+		a, b := cbor.validate(whole[:], .Cbor), cbor.validate(chunked[:], .Cbor)
+		testing.expectf(t, (a == nil) == valid && testkit.same_refusal(a, b), "%s: definite %v, chunked %v", name, a, b)
 	}
 	text := make([dynamic]u8, context.temp_allocator)
 	for n in ([]int{1, 8, 11, 12, 13, 20, 31, 32, 33, 39, 40, 41, 100, 5000}) {
@@ -223,14 +218,7 @@ counts_larger_than_the_text_are_refused :: proc(t: ^testing.T) {
 @(test)
 nesting_is_limited :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	nest :: proc(prefix: byte, depth: int) -> []u8 {
-		b := make([]u8, depth + 1, context.temp_allocator)
-		for i in 0 ..< depth {
-			b[i] = prefix
-		}
-		b[depth] = 0
-		return b
-	}
+	defer free_all(context.temp_allocator)
 	deep :: proc(t: ^testing.T, src: []u8, opts: cbor.Options, loc := #caller_location) {
 		err := cbor.validate(src, .Cbor, opts)
 		e, ok := err.(tape.Exceeded)
@@ -238,11 +226,11 @@ nesting_is_limited :: proc(t: ^testing.T) {
 		_, berr := cbor.build(src, .Cbor, opts, context.temp_allocator)
 		testing.expectf(t, testkit.same_refusal(berr, err), "build %v", berr, loc = loc)
 	}
-	testing.expect_value(t, cbor.validate(nest(0x81, 5000), .Cbor), nil)
-	deep(t, nest(0x81, 20000), {})
-	deep(t, nest(0x81, 20), {budget = {depth = 10}})
-	testing.expect_value(t, cbor.validate(nest(0x81, 10), .Cbor, {budget = {depth = 10}}), nil)
-	doc, err := cbor.build(nest(0x81, 5000), .Cbor, {}, context.temp_allocator)
+	testing.expect_value(t, cbor.validate(testkit.deep_nested_byte_prefix(tape.DEFAULT_DEPTH, 0x81), .Cbor), nil)
+	deep(t, testkit.deep_nested_byte_prefix(tape.DEFAULT_DEPTH + 1, 0x81), {})
+	deep(t, testkit.deep_nested_byte_prefix(20, 0x81), {budget = {depth = 10}})
+	testing.expect_value(t, cbor.validate(testkit.deep_nested_byte_prefix(10, 0x81), .Cbor, {budget = {depth = 10}}), nil)
+	doc, err := cbor.build(testkit.deep_nested_byte_prefix(5000, 0x81), .Cbor, {}, context.temp_allocator)
 	testing.expect_value(t, err, nil)
 	testing.expect_value(t, len(doc.nodes), 5001)
 
@@ -317,6 +305,7 @@ chunks_join_and_faults_have_messages :: proc(t: ^testing.T) {
 @(test)
 limits_and_repeats_come_first :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	for text in ([]string{"81 98 01 00", "81 9f ff", "81 99 ffff 00", "81 bf ff"}) {
 		for spec in ([]cbor.Spec{.Preferred, .Deterministic, .Length_First}) {
 			err := cbor.validate(testkit.hex(text), spec, {budget = {depth = 1}})
@@ -342,6 +331,7 @@ limits_and_repeats_come_first :: proc(t: ^testing.T) {
 @(test)
 early_finds_judge_the_bytes_they_read :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	paths := [][]tape.Step{{tape.Name("a")}, {tape.Index(0)}, {tape.Index(1)}, {tape.Index(0), tape.Index(0)}}
 	for c in MALFORMED {
 		src := testkit.hex(c.hex)

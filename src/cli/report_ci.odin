@@ -19,7 +19,6 @@ JSON_REPORT_VERSION :: 1
 CI_Level :: enum u8 {
 	Error,
 	Warning,
-	Note,
 }
 
 CI_Finding :: struct {
@@ -129,7 +128,7 @@ ci_clone_opt :: proc(s: string, alloc: runtime.Allocator) -> (string, runtime.Al
 	return strings.clone(s, alloc)
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(private, optimization_mode = "favor_size")
 ci_trim_trailing_slash :: proc "contextless" (s: string) -> string {
 	n := len(s)
 	for n > 1 && s[n - 1] == '/' {
@@ -325,7 +324,7 @@ ci_normalize_path :: proc(
 	return ci_clean_slashes(raw, alloc, salloc)
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(private, optimization_mode = "favor_size")
 ci_add_target_label :: proc(r: ^CI_Report, lbl_src: string) -> bool {
 	if lbl_src in r.target_idx { return true }
 	if rerr := reserve(&r.target_idx, len(r.target_idx) + 1); rerr != nil { r.oom = true; return false }

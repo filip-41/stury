@@ -19,7 +19,7 @@ SERVE_CONVERT_FIELDS := [?]Serve_Field_Bit{
 
 @(private, optimization_mode = "favor_size")
 handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, is_fmt: bool, alloc: runtime.Allocator) {
-	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, "failed to inspect request", alloc)
+	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, alloc)
 	if !iok { return }
 	defer serve_obj_close(&it)
 
@@ -131,8 +131,7 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	balloc := locked_allocator_of(&bguard, alloc, eff_budget.memory)
 	defer locked_allocator_destroy(&bguard)
 
-	ro := tape.Options{budget = eff_budget, dups = inp.dups, seed = tape.random_seed()}
-	if eff_budget.memory > 0 { ro.scratch = balloc }
+	ro := serve_read_opts(eff_budget, inp.dups, balloc)
 	if !serve_apply_sheet_opts(&inp.sheet_opts, from_spec, nil, &ro, w, id_raw, alloc) { return }
 
 	doc_h, dok := serve_acquire_doc(srv, doc, inp.has_data, inp.data_node, inp.has_file, inp.file_path, inp.has_from, from_spec, true, ro, eff_budget, &bguard, w, id_raw, balloc, alloc)
@@ -146,7 +145,7 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	rendered := make([dynamic]u8, 0, init_cap, balloc)
 	defer delete(rendered)
 
-	out_cap := fmt_output_cap_bytes(eff_budget.memory, u64(raw_len))
+	out_cap, _ := fmt_output_cap_bytes(eff_budget.memory, u64(raw_len))
 	cap_w := Cap_Writer{dst = dyn_bytes_writer(&rendered), limit = out_cap, armed = true}
 	dst_w := cap_writer(&cap_w)
 
@@ -156,7 +155,7 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	} else {
 		eff_indent := u8(0) if compact else u8(max(indent, 0))
 		eff_tab := tab && !compact
-		if (te.family == .Toml || te.family == .Dotenv || te.family == .Ini || te.family == .Dsv) && !has_indent && !tab {
+		if serve_no_indent_family(te.family) && !has_indent && !tab {
 			eff_indent = 0
 		}
 		wopts := engine.Write_Options{

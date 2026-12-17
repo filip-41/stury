@@ -7,19 +7,6 @@ import "stury:lib/core/tape"
 
 // Apache Parquet `FileMetaData` Thrift footer decoder with memory-budget accounting.
 
-@(private)
-DEFAULT_MAX_META_BYTES :: u64(64 * 1024 * 1024)
-
-@(private, require_results)
-charge_thrift_mem :: #force_inline proc "contextless" (used: ^u64, add: u64, budget: tape.Budget, at: u64) -> tape.Error {
-	cap_mem := budget.memory if budget.memory > 0 else DEFAULT_MAX_META_BYTES
-	if add > max(u64) - used^ || used^ + add > cap_mem {
-		return tape.Exceeded{at = at, kind = .Memory}
-	}
-	used^ += add
-	return nil
-}
-
 // Extracts the owned `[]Schema_Element` slice from a Parquet buffer's footer without decoding any pages.
 // Free the returned slice with `destroy_schema_elements(elems, allocator)`.
 @(require_results)
@@ -87,7 +74,7 @@ decode_file_meta_data :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budg
 			if ft != CT_LIST || m.schema != nil { return {}, fault_at(base_at, .Bad_Thrift) }
 			et, count, lok := tr_list_header(r)
 			if !lok || et != CT_STRUCT || count < 0 || count > len(r.buf) - r.pos { return {}, fault_at(base_at, .Bad_Thrift) }
-			charge_thrift_mem(mem_used, u64(count) * size_of(Schema_Element), budget, base_at) or_return
+			tape.charge_meta_mem(mem_used, u64(count) * size_of(Schema_Element), budget, base_at) or_return
 			elems, aerr := make([]Schema_Element, count, a)
 			if aerr != nil { return {}, aerr }
 			m.schema = elems
@@ -103,7 +90,7 @@ decode_file_meta_data :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budg
 			if ft != CT_LIST || m.row_groups != nil { return {}, fault_at(base_at, .Bad_Thrift) }
 			et, count, lok := tr_list_header(r)
 			if !lok || et != CT_STRUCT || count < 0 || count > len(r.buf) - r.pos { return {}, fault_at(base_at, .Bad_Thrift) }
-			charge_thrift_mem(mem_used, u64(count) * size_of(Row_Group), budget, base_at) or_return
+			tape.charge_meta_mem(mem_used, u64(count) * size_of(Row_Group), budget, base_at) or_return
 			rgs, aerr := make([]Row_Group, count, a)
 			if aerr != nil { return {}, aerr }
 			m.row_groups = rgs
@@ -114,7 +101,7 @@ decode_file_meta_data :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budg
 			if ft != CT_LIST || m.key_value_metadata != nil { return {}, fault_at(base_at, .Bad_Thrift) }
 			et, count, lok := tr_list_header(r)
 			if !lok || et != CT_STRUCT || count < 0 || count > len(r.buf) - r.pos { return {}, fault_at(base_at, .Bad_Thrift) }
-			charge_thrift_mem(mem_used, u64(count) * size_of(Key_Value), budget, base_at) or_return
+			tape.charge_meta_mem(mem_used, u64(count) * size_of(Key_Value), budget, base_at) or_return
 			kvs, aerr := make([]Key_Value, count, a)
 			if aerr != nil { return {}, aerr }
 			m.key_value_metadata = kvs
@@ -125,7 +112,7 @@ decode_file_meta_data :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budg
 			if ft != CT_BINARY { return {}, fault_at(base_at, .Bad_Thrift) }
 			raw, bok := tr_bytes(r)
 			if !bok { return {}, fault_at(base_at, .Bad_Thrift) }
-			charge_thrift_mem(mem_used, u64(len(raw)), budget, base_at) or_return
+			tape.charge_meta_mem(mem_used, u64(len(raw)), budget, base_at) or_return
 			cp, aerr := strings.clone(string(raw), a)
 			if aerr != nil { return {}, aerr }
 			delete(m.created_by, a)
@@ -158,7 +145,7 @@ decode_key_value :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budget, m
 			if ft != CT_BINARY { return {}, fault_at(base_at, .Bad_Thrift) }
 			raw, bok := tr_bytes(r)
 			if !bok { return {}, fault_at(base_at, .Bad_Thrift) }
-			charge_thrift_mem(mem_used, u64(len(raw)), budget, base_at) or_return
+			tape.charge_meta_mem(mem_used, u64(len(raw)), budget, base_at) or_return
 			cp, aerr := strings.clone(string(raw), a)
 			if aerr != nil { return {}, aerr }
 			delete(kv.key, a)
@@ -168,7 +155,7 @@ decode_key_value :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budget, m
 			if ft != CT_BINARY { return {}, fault_at(base_at, .Bad_Thrift) }
 			raw, bok := tr_bytes(r)
 			if !bok { return {}, fault_at(base_at, .Bad_Thrift) }
-			charge_thrift_mem(mem_used, u64(len(raw)), budget, base_at) or_return
+			tape.charge_meta_mem(mem_used, u64(len(raw)), budget, base_at) or_return
 			cp, aerr := strings.clone(string(raw), a)
 			if aerr != nil { return {}, aerr }
 			delete(kv.value, a)
@@ -215,7 +202,7 @@ decode_schema_element :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budg
 			if ft != CT_BINARY { return {}, fault_at(base_at, .Bad_Thrift) }
 			raw, bok := tr_bytes(r)
 			if !bok { return {}, fault_at(base_at, .Bad_Thrift) }
-			charge_thrift_mem(mem_used, u64(len(raw)), budget, base_at) or_return
+			tape.charge_meta_mem(mem_used, u64(len(raw)), budget, base_at) or_return
 			cp, aerr := strings.clone(string(raw), a)
 			if aerr != nil { return {}, aerr }
 			delete(se.name, a)
@@ -403,7 +390,7 @@ decode_row_group :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budget, m
 			if ft != CT_LIST || rg.columns != nil { return {}, fault_at(base_at, .Bad_Thrift) }
 			et, count, lok := tr_list_header(r)
 			if !lok || et != CT_STRUCT || count < 0 || count > len(r.buf) - r.pos { return {}, fault_at(base_at, .Bad_Thrift) }
-			charge_thrift_mem(mem_used, u64(count) * size_of(Column_Chunk), budget, base_at) or_return
+			tape.charge_meta_mem(mem_used, u64(count) * size_of(Column_Chunk), budget, base_at) or_return
 			cols, aerr := make([]Column_Chunk, count, a)
 			if aerr != nil { return {}, aerr }
 			rg.columns = cols
@@ -453,7 +440,7 @@ decode_column_chunk :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budget
 			if ft != CT_BINARY { return {}, fault_at(base_at, .Bad_Thrift) }
 			raw, bok := tr_bytes(r)
 			if !bok { return {}, fault_at(base_at, .Bad_Thrift) }
-			charge_thrift_mem(mem_used, u64(len(raw)), budget, base_at) or_return
+			tape.charge_meta_mem(mem_used, u64(len(raw)), budget, base_at) or_return
 			cp, aerr := strings.clone(string(raw), a)
 			if aerr != nil { return {}, aerr }
 			delete(cc.file_path, a)
@@ -495,7 +482,7 @@ decode_column_meta_data :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Bu
 			if ft != CT_LIST || cm.encodings != nil { return {}, fault_at(base_at, .Bad_Thrift) }
 			et, count, lok := tr_list_header(r)
 			if !lok || et != CT_I32 || count < 0 || count > len(r.buf) - r.pos { return {}, fault_at(base_at, .Bad_Thrift) }
-			charge_thrift_mem(mem_used, u64(count) * size_of(Encoding), budget, base_at) or_return
+			tape.charge_meta_mem(mem_used, u64(count) * size_of(Encoding), budget, base_at) or_return
 			encs, aerr := make([]Encoding, count, a)
 			if aerr != nil { return {}, aerr }
 			cm.encodings = encs
@@ -508,14 +495,14 @@ decode_column_meta_data :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Bu
 			if ft != CT_LIST || cm.path_in_schema != nil { return {}, fault_at(base_at, .Bad_Thrift) }
 			et, count, lok := tr_list_header(r)
 			if !lok || et != CT_BINARY || count < 0 || count > len(r.buf) - r.pos { return {}, fault_at(base_at, .Bad_Thrift) }
-			charge_thrift_mem(mem_used, u64(count) * size_of(string), budget, base_at) or_return
+			tape.charge_meta_mem(mem_used, u64(count) * size_of(string), budget, base_at) or_return
 			path, aerr := make([]string, count, a)
 			if aerr != nil { return {}, aerr }
 			cm.path_in_schema = path
 			for i in 0 ..< count {
 				raw, bok := tr_bytes(r)
 				if !bok { return {}, fault_at(base_at, .Bad_Thrift) }
-				charge_thrift_mem(mem_used, u64(len(raw)), budget, base_at) or_return
+				tape.charge_meta_mem(mem_used, u64(len(raw)), budget, base_at) or_return
 				cp, cerr := strings.clone(string(raw), a)
 				if cerr != nil { return {}, cerr }
 				cm.path_in_schema[i] = cp
@@ -611,7 +598,7 @@ decode_statistics :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budget, 
 			if ft != CT_BINARY { return {}, fault_at(base_at, .Bad_Thrift) }
 			raw, bok := tr_bytes(r)
 			if !bok { return {}, fault_at(base_at, .Bad_Thrift) }
-			charge_thrift_mem(mem_used, u64(len(raw)), budget, base_at) or_return
+			tape.charge_meta_mem(mem_used, u64(len(raw)), budget, base_at) or_return
 			cp, aerr := clone_bytes(raw, a)
 			if aerr != nil { return {}, aerr }
 			delete(st.max_value, a)
@@ -621,7 +608,7 @@ decode_statistics :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budget, 
 			if ft != CT_BINARY { return {}, fault_at(base_at, .Bad_Thrift) }
 			raw, bok := tr_bytes(r)
 			if !bok { return {}, fault_at(base_at, .Bad_Thrift) }
-			charge_thrift_mem(mem_used, u64(len(raw)), budget, base_at) or_return
+			tape.charge_meta_mem(mem_used, u64(len(raw)), budget, base_at) or_return
 			cp, aerr := clone_bytes(raw, a)
 			if aerr != nil { return {}, aerr }
 			delete(st.min_value, a)
@@ -632,7 +619,7 @@ decode_statistics :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budget, 
 		}
 	}
 	if !st.has_min && has_lmin {
-		charge_thrift_mem(mem_used, u64(len(legacy_min)), budget, base_at) or_return
+		tape.charge_meta_mem(mem_used, u64(len(legacy_min)), budget, base_at) or_return
 		cp, aerr := clone_bytes(legacy_min, a)
 		if aerr != nil { return {}, aerr }
 		st.min_value = cp
@@ -640,7 +627,7 @@ decode_statistics :: proc(r: ^Thrift_Reader, base_at: u64, budget: tape.Budget, 
 		st.is_legacy = true
 	}
 	if !st.has_max && has_lmax {
-		charge_thrift_mem(mem_used, u64(len(legacy_max)), budget, base_at) or_return
+		tape.charge_meta_mem(mem_used, u64(len(legacy_max)), budget, base_at) or_return
 		cp, aerr := clone_bytes(legacy_max, a)
 		if aerr != nil { return {}, aerr }
 		st.max_value = cp

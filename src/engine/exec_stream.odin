@@ -16,7 +16,7 @@ exec_whole :: proc(dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Resul
 		opts.stats.parse_ms += stats_tick_ms(t_parse)
 	}
 	if err != nil {
-		return {err = .No_Memory if is_alloc_err(err) else .Read_Error, read_err = err}
+		return {err = tape_err_kind(err), read_err = err}
 	}
 	defer tape.destroy(&doc)
 
@@ -64,7 +64,7 @@ exec_scan :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Opti
 		opts.stats.parse_ms += stats_tick_ms(t_parse)
 	}
 	if err != nil {
-		return {err = .No_Memory if is_alloc_err(err) else .Read_Error, read_err = err}
+		return {err = tape_err_kind(err), read_err = err}
 	}
 	if opts.eval == nil {
 		tape.destroy(&doc)
@@ -104,13 +104,11 @@ eval_serial_batch :: proc(
 	out_recs: []tape.Record,
 	docs: []tape.Document,
 	clear_partial: bool,
-	base_off: u64,
-	dsv_header_end: u64,
 	allow_fast_json: bool,
-	dsv_row_buf: ^[dynamic]u8,
 	fast_buf: ^[dynamic]u8,
 	opts: ^Exec_Options,
 	res: ^Exec_Result,
+	rec_idx_bias: u64 = 0,
 ) -> bool {
 	track_stats := opts.stats != nil
 	batch_nodes, batch_scanned, batch_matched: u64
@@ -118,7 +116,7 @@ eval_serial_batch :: proc(
 		stats_flush(opts.stats, batch_nodes, batch_scanned, batch_matched, 0)
 	}
 	for i in 0 ..< len(out_recs) {
-		r_info := adjust_rec_offset(out_recs[i], base_off)
+		r_info := out_recs[i]
 		if r_info.err != nil {
 			if !handle_bad_record(opts, src, r_info, res) {
 				return false
@@ -126,7 +124,7 @@ eval_serial_batch :: proc(
 			continue
 		}
 		raw := record_slice(src, r_info)
-		meta := make_record_meta(opts, res.records, r_info, raw)
+		meta := make_record_meta(opts, rec_idx_bias + res.records, r_info, raw)
 		res.records += 1
 		doc_ptr := &docs[i]
 		whole_rec_doc: tape.Document
@@ -162,34 +160,85 @@ eval_serial_batch :: proc(
 			batch_scanned += 1
 			if r.emitted > 0 { batch_matched += 1 }
 		}
-		if r.err == .Tainted {
-			if res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
-				if !clear_partial {
-					res.err = .Tainted
-					res.tainted = true
-					return false
-				}
-				if sub, ok := rerun_record_whole(dec, src, dsv_header_end, raw, dsv_row_buf, meta, opts); ok {
-					merge_result(res, sub)
-					res.reran_whole = true
-					if sub.err != .None {
-						return false
-					}
-					continue
-				}
-			}
-			res.err = .Tainted
-			res.tainted = true
-			return false
-		}
 		if r.err != .None {
 			res.err = r.err
+			res.tainted ||= r.err == .Tainted
 			res.read_err = r.read_err
 			res.write_err = r.write_err
 			return false
 		}
 	}
 	return true
+}
+
+@(private)
+eval_serial_whole_batch :: proc(
+	dec: ^Decision,
+	src: []u8,
+	out_recs: []tape.Record,
+	rec_ro: tape.Options,
+	opts: ^Exec_Options,
+	res: ^Exec_Result,
+	rec_idx_bias: u64 = 0,
+	time_stages := false,
+) -> bool {
+	track_stats := opts.stats != nil
+	batch_nodes, batch_scanned, batch_matched: u64
+	defer if track_stats {
+		stats_flush(opts.stats, batch_nodes, batch_scanned, batch_matched, 0)
+	}
+	for r_info in out_recs {
+		if r_info.err != nil {
+			if !handle_bad_record(opts, src, r_info, res) {
+				return false
+			}
+			continue
+		}
+		raw := record_slice(src, r_info)
+		t_build := stats_tick_now() if (track_stats && time_stages) else {}
+		doc, berr := build(raw, dec.spec, rec_ro, opts.allocator)
+		if track_stats && time_stages {
+			opts.stats.parse_ms += stats_tick_ms(t_build)
+		}
+		if berr != nil {
+			bad := r_info
+			bad.err = adjust_err_offset(berr, r_info.lo)
+			if !handle_bad_record(opts, src, bad, res) {
+				return false
+			}
+			continue
+		}
+		meta := make_record_meta(opts, rec_idx_bias + res.records, r_info, raw)
+		res.records += 1
+		if track_stats {
+			batch_nodes += u64(len(doc.nodes))
+		}
+		t_eval := stats_tick_now() if (track_stats && time_stages) else {}
+		r := eval_or_emit_doc(&doc, meta, opts)
+		if track_stats {
+			if time_stages {
+				opts.stats.eval_ms += stats_tick_ms(t_eval)
+			}
+			batch_scanned += 1
+			if r.emitted > 0 { batch_matched += 1 }
+		}
+		tape.destroy(&doc)
+		merge_result(res, r)
+		if r.err != .None {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+can_eval_records_parallel :: proc "contextless" (parallel: bool, ro: tape.Options, plan: ^query.Plan, opts: ^Exec_Options) -> bool {
+	return parallel &&
+		ro.runner != nil &&
+		ro.runner.threads > 0 &&
+		opts.eval != nil &&
+		(plan == nil || len(plan.serial_why) == 0) &&
+		can_parallel_eval(opts.workers.init != nil, opts.eval_ctx, true, opts.eval_ctx_thread_safe)
 }
 
 @(private)
@@ -235,12 +284,7 @@ exec_records :: proc(
 	}
 	scan_dem := &dem if (!is_columnar || use_partial) else nil
 
-	can_eval_par := parallel &&
-		ro.runner != nil &&
-		ro.runner.threads > 0 &&
-		opts.eval != nil &&
-		(plan == nil || len(plan.serial_why) == 0) &&
-		can_parallel_eval(opts.workers.init != nil, opts.eval_ctx, true, opts.eval_ctx_thread_safe)
+	can_eval_par := can_eval_records_parallel(parallel, ro, plan, opts)
 
 	res: Exec_Result
 	cur_start := start_pos
@@ -259,6 +303,13 @@ exec_records :: proc(
 		if can_eval_par && len(src) >= max(RECORDS_PARALLEL_FROM, 4096) {
 			if (tf == .Lines && .Parallel_Lines in dec.entry.caps && .Tabular_Header not_in dec.entry.caps) || (tf == .Seq && .Parallel_Seq in dec.entry.caps) {
 				if cres, handled := exec_records_coarse_parallel(dec, src, tf, ro, &dem, !use_partial, opts); handled {
+					if cres.err == .Tainted && use_partial && cres.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
+						stats_set_fallback(opts.stats, "partial_scan_tainted")
+						notify_worker_fallback(opts, opts.file_index, 0)
+						wres := exec_records(plan, dec, src, opts, parallel, start_pos, force_whole = true)
+						wres.reran_whole = true
+						return wres
+					}
 					return cres
 				}
 			} else if .Tabular_Header in dec.entry.caps && tf == .Lines {
@@ -296,13 +347,9 @@ exec_records :: proc(
 	}
 	defer tape.destroy_records(recs)
 
-	dsv_header_end := dsv_header_end_of(dec, ro, recs)
 	if cur_start > recs.pos {
 		recs.pos, recs.at = cur_start, .Open
 	}
-	dsv_row_buf: [dynamic]u8
-	dsv_row_buf.allocator = opts.allocator
-	defer delete(dsv_row_buf)
 	fast_buf: [dynamic]u8
 	fast_buf.allocator = opts.allocator
 	defer delete(fast_buf)
@@ -320,30 +367,19 @@ exec_records :: proc(
 		if n == 0 {
 			break
 		}
-		if can_eval_par && n > 1 {
-			t_eval := stats_tick_now() if track_stats else {}
-			sub := eval_record_batch_parallel(dec, src, out_recs[:n], docs[:n], !use_partial, res.records, res.emitted, true, dsv_header_end, opts)
-			if track_stats {
-				opts.stats.eval_ms += stats_tick_ms(t_eval)
-			}
-			merge_result(&res, sub)
-			if sub.err != .None {
-				if res.err == .Tainted && use_partial && res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
-					notify_worker_fallback(opts, opts.file_index, 0)
-					wres := exec_records(plan, dec, src, opts, parallel, start_pos, force_whole = true)
-					wres.reran_whole = true
-					return wres
-				}
-				return res
-			}
-			continue
-		}
 		t_eval := stats_tick_now() if track_stats else {}
-		ok_batch := eval_serial_batch(dec, src, out_recs[:n], docs[:n], !use_partial, 0, dsv_header_end, true, &dsv_row_buf, &fast_buf, opts, &res)
+		failed := false
+		if can_eval_par && n > 1 {
+			sub := eval_record_batch_parallel(dec, src, out_recs[:n], opts, docs = docs[:n], clear_partial = !use_partial, base_rec_idx = res.records)
+			merge_result(&res, sub)
+			failed = sub.err != .None
+		} else {
+			failed = !eval_serial_batch(dec, src, out_recs[:n], docs[:n], !use_partial, true, &fast_buf, opts, &res)
+		}
 		if track_stats {
 			opts.stats.eval_ms += stats_tick_ms(t_eval)
 		}
-		if !ok_batch {
+		if failed {
 			if res.err == .Tainted && use_partial && res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
 				stats_set_fallback(opts.stats, "partial_scan_tainted")
 				notify_worker_fallback(opts, opts.file_index, 0)
@@ -355,7 +391,7 @@ exec_records :: proc(
 		}
 	}
 	if recs.err != nil {
-		res.err = .No_Memory if is_alloc_err(recs.err) else .Read_Error
+		res.err = tape_err_kind(recs.err)
 		res.read_err = recs.err
 	}
 	return res
@@ -386,20 +422,11 @@ exec_records_find_whole :: proc(
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
 	answers: [RECORD_BATCH_SIZE]tape.Span_Answer
 	res: Exec_Result
-	can_eval_par := parallel &&
-		ro.runner != nil &&
-		ro.runner.threads > 0 &&
-		opts.eval != nil &&
-		(plan == nil || len(plan.serial_why) == 0) &&
-		can_parallel_eval(opts.workers.init != nil, opts.eval_ctx, true, opts.eval_ctx_thread_safe)
+	can_eval_par := can_eval_records_parallel(parallel, ro, plan, opts)
 
 	rec_ro := ro
 	rec_ro.runner = nil
 	track_stats := opts.stats != nil
-	tot_nodes, tot_scanned, tot_matched: u64
-	defer if track_stats {
-		stats_flush(opts.stats, tot_nodes, tot_scanned, tot_matched, 0)
-	}
 	for {
 		t_find := stats_tick_now() if track_stats else {}
 		n := tape.records_find(recs, nil, out_recs[:], answers[:], {}, opts.allocator)
@@ -411,7 +438,7 @@ exec_records_find_whole :: proc(
 		}
 		if can_eval_par && n > 1 {
 			t_eval := stats_tick_now() if track_stats else {}
-			sub := eval_record_batch_whole_parallel(dec, src, out_recs[:n], rec_ro, res.records, opts)
+			sub := eval_record_batch_parallel(dec, src, out_recs[:n], opts, rec_ro = rec_ro, base_rec_idx = res.records)
 			if track_stats {
 				opts.stats.eval_ms += stats_tick_ms(t_eval)
 			}
@@ -421,49 +448,12 @@ exec_records_find_whole :: proc(
 			}
 			continue
 		}
-		for i in 0 ..< n {
-			r_info := out_recs[i]
-			if r_info.err != nil {
-				if !handle_bad_record(opts, src, r_info, &res) {
-					return res
-				}
-				continue
-			}
-			raw := record_slice(src, r_info)
-			t_build := stats_tick_now() if track_stats else {}
-			doc, berr := build(raw, dec.spec, rec_ro, opts.allocator)
-			if track_stats {
-				opts.stats.parse_ms += stats_tick_ms(t_build)
-			}
-			if berr != nil {
-				bad := r_info
-				bad.err = adjust_err_offset(berr, r_info.lo)
-				if !handle_bad_record(opts, src, bad, &res) {
-					return res
-				}
-				continue
-			}
-			meta := make_record_meta(opts, res.records, r_info, raw)
-			res.records += 1
-			if track_stats {
-				tot_nodes += u64(len(doc.nodes))
-			}
-			t_eval := stats_tick_now() if track_stats else {}
-			r := eval_or_emit_doc(&doc, meta, opts)
-			if track_stats {
-				opts.stats.eval_ms += stats_tick_ms(t_eval)
-				tot_scanned += 1
-				if r.emitted > 0 { tot_matched += 1 }
-			}
-			tape.destroy(&doc)
-			merge_result(&res, r)
-			if r.err != .None {
-				return res
-			}
+		if !eval_serial_whole_batch(dec, src, out_recs[:n], rec_ro, opts, &res, time_stages = true) {
+			return res
 		}
 	}
 	if recs.err != nil {
-		res.err = .No_Memory if is_alloc_err(recs.err) else .Read_Error
+		res.err = tape_err_kind(recs.err)
 		res.read_err = recs.err
 	}
 	return res
@@ -478,7 +468,7 @@ can_build_single_record :: proc "contextless" (dec: ^Decision, raw: []u8) -> boo
 exec_single_record_whole :: proc(dec: ^Decision, raw: []u8, meta: Record_Meta, opts: ^Exec_Options) -> Exec_Result {
 	doc, err := build(raw, dec.spec, build_tape_opts(opts, allow_parallel = false), opts.allocator)
 	if err != nil {
-		return {err = .No_Memory if is_alloc_err(err) else .Read_Error, read_err = adjust_err_offset(err, meta.lo)}
+		return {err = tape_err_kind(err), read_err = adjust_err_offset(err, meta.lo)}
 	}
 	defer tape.destroy(&doc)
 	return eval_or_emit_doc(&doc, meta, opts)
@@ -506,6 +496,20 @@ dsv_row_rebuilder_destroy :: proc(reb: ^Dsv_Row_Rebuilder) {
 	}
 	delete(reb.buf)
 	reb^ = {}
+}
+
+@(private = "file")
+scan_and_eval_dsv_row :: proc(r: ^dsv.Records, dem: ^tape.Demand, meta: Record_Meta, opts: ^Exec_Options) -> Exec_Result {
+	rec: [1]tape.Record
+	doc: [1]tape.Document
+	n := dsv.records_scan(r, dem, rec[:], doc[:], {}, opts.allocator)
+	if n == 0 || rec[0].err != nil {
+		rerr := rec[0].err if n > 0 else r.err
+		return {err = tape_err_kind(rerr), read_err = rerr}
+	}
+	row_doc := doc[0]
+	row_doc.partial = nil
+	return eval_or_emit_doc(&row_doc, meta, opts)
 }
 
 @(private)
@@ -544,16 +548,7 @@ exec_single_dsv_row_reused :: proc(
 		reb.recs.at = .Open
 		reb.recs.err = nil
 		reb.recs.index = 0
-		rec: [1]tape.Record
-		doc: [1]tape.Document
-		n := dsv.records_scan(&reb.recs, &reb.dem, rec[:], doc[:], {}, opts.allocator)
-		if n == 0 || rec[0].err != nil {
-			rerr := rec[0].err if n > 0 else reb.recs.err
-			return {err = .No_Memory if is_alloc_err(rerr) else .Read_Error, read_err = rerr}
-		}
-		row_doc := doc[0]
-		row_doc.partial = nil
-		return eval_or_emit_doc(&row_doc, meta, opts)
+		return scan_and_eval_dsv_row(&reb.recs, &reb.dem, meta, opts)
 	}
 	return exec_single_dsv_row_from_raw(dec, src, dsv_header_end, raw, &reb.buf, meta, opts, &reb.dem)
 }
@@ -567,22 +562,8 @@ exec_single_dsv_row_from_raw :: proc(
 	buf: ^[dynamic]u8,
 	meta: Record_Meta,
 	opts: ^Exec_Options,
-	cached_dem: ^tape.Demand = nil,
+	dem_ptr: ^tape.Demand,
 ) -> Exec_Result {
-	dem_ptr := cached_dem
-	local_dem: tape.Demand
-	if dem_ptr == nil {
-		wd, _, werr := prepare_demand(nil, dec.keep_facts, opts.allocator)
-		if werr != nil {
-			return {err = .No_Memory, read_err = werr}
-		}
-		local_dem = wd
-		dem_ptr = &local_dem
-	}
-	defer if cached_dem == nil {
-		tape.destroy_demand(&local_dem)
-	}
-
 	clear(buf)
 	if dsv_header_end > 0 {
 		if _, aerr := append(buf, ..src[:dsv_header_end]); aerr != nil {
@@ -595,18 +576,9 @@ exec_single_dsv_row_from_raw :: proc(
 	r := dsv.records_open(buf[:], .Lines, dec.spec.(dsv.Spec), build_tape_opts(opts, false))
 	defer tape.destroy_records(&r)
 	if r.err != nil {
-		return {err = .No_Memory if is_alloc_err(r.err) else .Read_Error, read_err = r.err}
+		return {err = tape_err_kind(r.err), read_err = r.err}
 	}
-	rec: [1]tape.Record
-	doc: [1]tape.Document
-	n := dsv.records_scan(&r, dem_ptr, rec[:], doc[:], {}, opts.allocator)
-	if n == 0 || rec[0].err != nil {
-		rerr := rec[0].err if n > 0 else r.err
-		return {err = .No_Memory if is_alloc_err(rerr) else .Read_Error, read_err = rerr}
-	}
-	row_doc := doc[0]
-	row_doc.partial = nil
-	return eval_or_emit_doc(&row_doc, meta, opts)
+	return scan_and_eval_dsv_row(&r, dem_ptr, meta, opts)
 }
 
 // Re-builds and evaluates one record whole (handles single non-DSV records and DSV rows with header).
@@ -616,10 +588,10 @@ rerun_record_whole :: proc(
 	src: []u8,
 	dsv_header_end: u64,
 	raw: []u8,
-	dsv_row_buf: ^[dynamic]u8,
 	meta: Record_Meta,
 	opts: ^Exec_Options,
-	cached_dem: ^tape.Demand = nil,
+	r_info := tape.Record{},
+	dsv_reb: ^Dsv_Row_Rebuilder = nil,
 ) -> (
 	Exec_Result,
 	bool,
@@ -627,8 +599,8 @@ rerun_record_whole :: proc(
 	if can_build_single_record(dec, raw) {
 		return exec_single_record_whole(dec, raw, meta, opts), true
 	}
-	if .Tabular_Header in dec.entry.caps && len(raw) > 0 && dsv_row_buf != nil {
-		return exec_single_dsv_row_from_raw(dec, src, dsv_header_end, raw, dsv_row_buf, meta, opts, cached_dem), true
+	if .Tabular_Header in dec.entry.caps && len(raw) > 0 && dsv_reb != nil {
+		return exec_single_dsv_row_reused(dsv_reb, dec, src, dsv_header_end, r_info, raw, meta, opts), true
 	}
 	return {}, false
 }

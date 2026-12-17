@@ -64,7 +64,7 @@ is_bzip2_stream :: proc "contextless" (data: []u8) -> bool #no_bounds_check {
 
 // Detects the compression container of `data` from magic bytes using `core:compress.which` plus RFC 8878 Zstd framing
 // (including lookahead past Zstd/LZ4 skippable frames `0x184D2A50..0x184D2A5F`).
-// When `allow_weak` is false, short/printable-ASCII-colliding headers (2-byte Zlib, 4-byte Lzip) are skipped.
+// When `allow_weak` is false, short/printable-ASCII-colliding headers (2-byte Zlib) are skipped.
 detect_compression :: proc "contextless" (data: []u8, allow_weak := true) -> Compression_Kind {
 	view := data
 	// Skip up to 64 leading skippable frames (0x184D2A50..0x184D2A5F LE: 50..5F 2A 4D 18).
@@ -182,6 +182,16 @@ detect_binary_magic :: proc "contextless" (src: []u8) -> Binary_Magic {
 	return .None
 }
 
+@(private = "file")
+detect_sheet_zip :: proc(src: []u8, allocator: runtime.Allocator) -> (entry: Format_Entry, framing: Framing, ok: bool) {
+	if len(src) >= 22 {
+		if sp, sok := sheet.detect(src, allocator); sok {
+			return entry_of_detect(.Xlsx if sp == .Xlsx else .Ods, .Elements)
+		}
+	}
+	return {}, .Single, false
+}
+
 // Detects the format and framing of `src` by inspecting magic bytes, UTF-8 validity, and leading structure.
 detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Format_Entry, framing: Framing, ok: bool) {
 	if len(src) == 0 {
@@ -201,10 +211,8 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 			return entry_of_detect(.Arrow_Stream, .Elements)
 		}
 	case .Zip:
-		if len(src) >= 22 {
-			if sp, sok := sheet.detect(src, allocator); sok {
-				return entry_of_detect(.Xlsx if sp == .Xlsx else .Ods, .Elements)
-			}
+		if e, fr, sok := detect_sheet_zip(src, allocator); sok {
+			return e, fr, true
 		}
 	case .None:
 	}
@@ -228,15 +236,13 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 
 	first := src[p]
 	if first == 0x1E {
-		for sp in ([3]struct{id: Format_Id, js: json.Spec}{{.Json, .Json}, {.Jsonc, .Jsonc}, {.Json5, .Json5}}) {
-			if valid_json_records(src, .Seq, sp.js, allocator) {
-				return entry_of_detect(sp.id, .Seq)
-			}
+		if e, fr, hit := detect_json_seq(src, allocator); hit {
+			return e, fr, true
 		}
 	}
 
 	if first == '<' {
-		if looks_like_html(src[p:]) && html.validate(src, .Html, {}, allocator) == nil {
+		if looks_like_html(src[p:]) && probe_validate_html(src, src[p:], truncated = false, allocator = allocator) {
 			return entry_of_detect(.Html, .Single)
 		}
 		if xml.validate(src, .Xml, {}, allocator) == nil {
@@ -506,10 +512,18 @@ detect_toml :: proc(src: []u8, allocator: runtime.Allocator) -> (Format_Entry, F
 	if toml.validate(src, .Toml_1_1, {}, allocator) == nil {
 		return entry_of_detect(.Toml_1_1, .Single)
 	}
-	if toml.validate(src, .Toml_1_0, {}, allocator) == nil {
-		return entry_of_detect(.Toml_1_0, .Single)
-	}
 	return {}, .Single, false
+}
+
+// Backs `end` off any split multi-byte UTF-8 sequence when slicing a prefix of `src`.
+@(private = "file")
+utf8_floor_end :: proc "contextless" (src: []u8, end, min_pos: int) -> int #no_bounds_check {
+	if end >= len(src) { return end }
+	res := end
+	for backed := 0; backed < 3 && res > min_pos && (src[res] & 0xC0) == 0x80; backed += 1 {
+		res -= 1
+	}
+	return res
 }
 
 @(private = "file")
@@ -522,22 +536,7 @@ looks_binary_cbor :: proc "contextless" (src: []u8) -> bool #no_bounds_check {
 			return true
 		}
 	}
-	utf_len := min(len(src), 512)
-	if utf_len < len(src) && (src[utf_len] & 0xC0) == 0x80 {
-		for step in 1 ..= min(utf_len, 3) {
-			b := src[utf_len - step]
-			if b >= 0xC2 && b <= 0xF4 {
-				seq_len := 2 if b < 0xE0 else (3 if b < 0xF0 else 4)
-				if utf_len - step + seq_len > utf_len {
-					utf_len -= step
-				}
-				break
-			}
-			if (b & 0xC0) != 0x80 {
-				break
-			}
-		}
-	}
+	utf_len := utf8_floor_end(src, min(len(src), 512), 0)
 	return !utf8.valid_string(string(src[:utf_len]))
 }
 
@@ -586,7 +585,7 @@ detect_msgpack :: proc(src: []u8, allocator: runtime.Allocator) -> (Framing, boo
 	return .Concatenated, valid_records_8(src, .Concatenated, msgpack.Spec.Msgpack, msgpack.records_open, msgpack.records_validate, allocator)
 }
 
-@(private)
+@(private = "file")
 looks_like_html :: proc "contextless" (s: []u8) -> bool {
 	if len(s) >= 14 && ascii_eq_fold(string(s[:14]), "<!doctype html") {
 		return len(s) == 14 || is_ascii_ws(s[14]) || s[14] == '>'
@@ -641,20 +640,33 @@ yaml_framing :: proc(src: []u8, allocator: runtime.Allocator) -> Framing {
 }
 
 @(private = "file")
-detect_json_family :: proc(src: []u8, allocator: runtime.Allocator) -> (entry: Format_Entry, framing: Framing, ok: bool) {
-	for b in src[:min(len(src), 64)] {
-		if b == 0x1E && valid_json_records(src, .Seq, .Json, allocator) {
-			return entry_of_detect(.Json, .Seq)
+JSON_DETECT_SPECS :: [3]struct{id: Format_Id, js: json.Spec}{{.Json, .Json}, {.Jsonc, .Jsonc}, {.Json5, .Json5}}
+
+@(private = "file")
+detect_json_seq :: proc(src: []u8, allocator: runtime.Allocator) -> (entry: Format_Entry, framing: Framing, ok: bool) {
+	for sp in JSON_DETECT_SPECS {
+		if valid_json_records(src, .Seq, sp.js, allocator) {
+			return entry_of_detect(sp.id, .Seq)
 		}
 	}
-	specs := [3]struct{id: Format_Id, js: json.Spec}{{.Json, .Json}, {.Jsonc, .Jsonc}, {.Json5, .Json5}}
-	for sp in specs {
+	return {}, .Single, false
+}
+
+@(private = "file")
+detect_json_family :: proc(src: []u8, allocator: runtime.Allocator) -> (entry: Format_Entry, framing: Framing, ok: bool) {
+	for b in src[:min(len(src), 64)] {
+		if b == 0x1E {
+			if e, fr, hit := detect_json_seq(src, allocator); hit { return e, fr, true }
+			break
+		}
+	}
+	for sp in JSON_DETECT_SPECS {
 		if json.validate(src, sp.js, {}, allocator) == nil {
 			return entry_of_detect(sp.id, .Single)
 		}
 	}
 	for fr in ([2]struct{tf: tape.Framing, f: Framing}{{.Lines, .Lines}, {.Concatenated, .Concatenated}}) {
-		for sp in specs {
+		for sp in JSON_DETECT_SPECS {
 			if valid_json_records(src, fr.tf, sp.js, allocator) {
 				return entry_of_detect(sp.id, fr.f)
 			}
@@ -677,7 +689,8 @@ is_toml_key_char :: #force_inline proc "contextless" (c: u8) -> bool {
 looks_like_toml :: proc "contextless" (s: []u8) -> bool {
 	line := s[:min(len(s), 1024)]
 	in_q: u8
-	for c, idx in line {
+	for i := 0; i < len(line); i += 1 {
+		c := line[i]
 		if in_q == 0 {
 			if c == '"' || c == '\'' {
 				in_q = c
@@ -686,11 +699,13 @@ looks_like_toml :: proc "contextless" (s: []u8) -> bool {
 			} else if c == '\n' {
 				break
 			}
-		} else if c == in_q && (in_q == '\'' || idx == 0 || line[idx - 1] != '\\') {
+		} else if c == '\\' && in_q == '"' {
+			i += 1
+		} else if c == in_q {
 			in_q = 0
 		}
 	}
-	return strings.index_byte(string(line), '=') >= 0
+	return false
 }
 
 @(private = "file")
@@ -720,24 +735,28 @@ detect_dsv_spec :: proc "contextless" (s: []u8) -> (id: Format_Id, ok: bool) {
 // Maximum byte window (after UTF-8 BOM) inspected by `probe_content_format` for stdin and extensionless files.
 PROBE_MAX_BYTES :: 8 * 1024
 
+@(private = "file")
+probe_window :: proc "contextless" (src: []u8, utf8_align: bool) -> (win, rest: []u8, p: int, truncated, ok: bool) {
+	if len(src) == 0 { return nil, nil, 0, false, false }
+	bom := spell.bom_length(src)
+	truncated = len(src) > bom + PROBE_MAX_BYTES
+	end := min(len(src), bom + PROBE_MAX_BYTES)
+	if utf8_align && truncated {
+		end = utf8_floor_end(src, end, bom)
+	}
+	win = src[:end]
+	p = bom
+	for p < len(win) && is_ascii_ws(win[p]) { p += 1 }
+	if p >= len(win) { return nil, nil, 0, false, false }
+	return win, win[p:], p, truncated, true
+}
+
 // Reports whether `src` begins with a token that should stay JSON immediately without buffering
 // additional bytes from a live pipe (`{`, `"`, digits, `-<digit>`, standalone `true`/`false`/`null`,
 // RFC 7464 RS, or a `[` that does not look like a TOML `[section]` header).
 probe_is_fast_json_start :: proc "contextless" (src: []u8) -> bool {
-	if len(src) == 0 {
-		return false
-	}
-	bom := spell.bom_length(src)
-	end := min(len(src), bom + PROBE_MAX_BYTES)
-	p := bom
-	for p < end && is_ascii_ws(src[p]) {
-		p += 1
-	}
-	if p >= end {
-		return false
-	}
-	rest := src[p:end]
-	return probe_rest_is_fast_json(rest)
+	_, rest, _, _, ok := probe_window(src, utf8_align = false)
+	return ok && probe_rest_is_fast_json(rest)
 }
 
 @(private = "file")
@@ -835,6 +854,16 @@ probe_header_inner_is_json :: proc "contextless" (inner: []u8) -> bool {
 		}
 		if frac == 0 { return false }
 	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i += 1
+		if i < len(s) && (s[i] == '+' || s[i] == '-') { i += 1 }
+		exp := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i += 1
+			exp += 1
+		}
+		if exp == 0 { return false }
+	}
 	return i == len(s)
 }
 
@@ -866,7 +895,11 @@ probe_toml_section_header_end :: proc "contextless" (s: []u8) -> (next_line: int
 			if c == '\n' || c == '\r' {
 				return 0, false, false
 			}
-			if c == in_q && (in_q == '\'' || s[i - 1] != '\\') {
+			if c == '\\' && in_q == '"' {
+				i += 2
+				continue
+			}
+			if c == in_q {
 				in_q = 0
 			}
 			i += 1
@@ -961,9 +994,6 @@ probe_looks_like_html_tag :: proc "contextless" (s: []u8) -> bool {
 	if len(s) < 3 || s[0] != '<' {
 		return false
 	}
-	if looks_like_html(s) {
-		return true
-	}
 	// Match common HTML root/fragment tags (case-insensitive) followed by whitespace, `>`, or `/`.
 	i := 1
 	for i < len(s) && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= '0' && s[i] <= '9')) {
@@ -978,7 +1008,7 @@ probe_looks_like_html_tag :: proc "contextless" (s: []u8) -> bool {
 	}
 	tag := string(s[1:i])
 	HTML_TAGS := [?]string{
-		"html", "head", "body", "div", "span", "p", "a", "ul", "ol", "li",
+		"head", "body", "div", "span", "p", "a", "ul", "ol", "li",
 		"table", "thead", "tbody", "tr", "td", "th", "section", "article",
 		"main", "header", "footer", "nav", "form", "input", "button",
 		"h1", "h2", "h3", "h4", "h5", "h6", "br", "hr", "img", "meta",
@@ -993,37 +1023,8 @@ probe_looks_like_html_tag :: proc "contextless" (s: []u8) -> bool {
 }
 
 @(private = "file")
-probe_has_gt :: proc "contextless" (s: []u8) -> bool {
-	for b in s {
-		if b == '>' {
-			return true
-		}
-	}
-	return false
-}
-
-@(private = "file")
-probe_validate_xml :: proc(win, rest: []u8, truncated: bool, allocator: runtime.Allocator) -> bool {
-	if !probe_has_gt(rest) {
-		return false
-	}
-	err := xml.validate(win, .Xml, {}, allocator)
-	if err == nil {
-		return true
-	}
-	if truncated {
-		if f, is_f := err.(tape.Fault); is_f && f.kind == .Truncated && f.at + 1 >= u64(len(win)) {
-			return true
-		}
-	}
-	return false
-}
-
-@(private = "file")
-probe_html_err_ok :: proc "contextless" (err: tape.Error, win_len: int, truncated: bool) -> bool {
-	if err == nil {
-		return true
-	}
+probe_markup_err_ok :: proc "contextless" (err: tape.Error, win_len: int, truncated: bool) -> bool {
+	if err == nil { return true }
 	if truncated {
 		if f, is_f := err.(tape.Fault); is_f && f.kind == .Truncated && f.at + 1 >= u64(win_len) {
 			return true
@@ -1033,14 +1034,18 @@ probe_html_err_ok :: proc "contextless" (err: tape.Error, win_len: int, truncate
 }
 
 @(private = "file")
+probe_validate_xml :: proc(win, rest: []u8, truncated: bool, allocator: runtime.Allocator) -> bool {
+	if strings.index_byte(string(rest), '>') < 0 { return false }
+	return probe_markup_err_ok(xml.validate(win, .Xml, {}, allocator), len(win), truncated)
+}
+
+@(private = "file")
 probe_validate_html :: proc(win, rest: []u8, truncated: bool, allocator: runtime.Allocator) -> bool {
-	if !probe_has_gt(rest) {
-		return false
-	}
-	if probe_html_err_ok(html.validate(win, .Html, {}, allocator), len(win), truncated) {
+	if strings.index_byte(string(rest), '>') < 0 { return false }
+	if probe_markup_err_ok(html.validate(win, .Html, {}, allocator), len(win), truncated) {
 		return true
 	}
-	if probe_html_err_ok(html.validate(win, .Fragment, {}, allocator), len(win), truncated) {
+	if probe_markup_err_ok(html.validate(win, .Fragment, {}, allocator), len(win), truncated) {
 		return true
 	}
 	// Doctype-less HTML documents (e.g. `<html><body>...</body></html>`) fail strict
@@ -1052,7 +1057,7 @@ probe_validate_html :: proc(win, rest: []u8, truncated: bool, allocator: runtime
 			defer delete(buf, allocator)
 			copy(buf[:len(prefix)], prefix)
 			copy(buf[len(prefix):], rest)
-			if probe_html_err_ok(html.validate(buf, .Html, {}, allocator), len(buf), truncated) {
+			if probe_markup_err_ok(html.validate(buf, .Html, {}, allocator), len(buf), truncated) {
 				return true
 			}
 		}
@@ -1100,103 +1105,43 @@ probe_looks_like_yaml_seq :: proc "contextless" (s: []u8) -> bool {
 }
 
 @(private = "file")
-probe_looks_like_yaml_mapping_line :: proc "contextless" (s: []u8) -> bool {
-	if len(s) < 2 {
-		return false
-	}
-	// Scan first line for `key:` (where `:` is followed by horizontal ws, newline, or EOF)
-	// before any unquoted `=`. Rejects JSON-looking `{...}` / `[...]`.
-	if s[0] == '{' || s[0] == '[' || s[0] == '<' {
+probe_looks_like_kv_line :: proc "contextless" (s: []u8, toml: bool) -> bool {
+	if len(s) < (3 if toml else 2) || s[0] == '{' || s[0] == '[' || s[0] == '<' {
 		return false
 	}
 	in_q: u8
 	has_key := false
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
-		if c == '\n' || c == '\r' {
-			break
-		}
+		if c == '\n' || c == '\r' { break }
 		if in_q != 0 {
-			if c == in_q && (in_q == '\'' || s[i - 1] != '\\') {
-				in_q = 0
-			}
+			if c == '\\' && in_q == '"' { i += 1 } else if c == in_q { in_q = 0 }
 			continue
 		}
 		if c == '"' || c == '\'' {
-			if i == 0 {
-				in_q = c
-				has_key = true
-				continue
-			}
+			if !toml && i != 0 { return false }
+			in_q, has_key = c, true
+			continue
+		}
+		if toml {
+			if c == '=' { return has_key && !(i + 1 < len(s) && s[i + 1] == '=') }
+			if is_toml_key_char(c) { has_key = true; continue }
+			if c == ' ' || c == '\t' { continue }
 			return false
 		}
-		if c == '=' {
-			return false
-		}
+		if c == '=' { return false }
 		if c == ':' {
-			if !has_key {
-				return false
-			}
-			if i + 1 >= len(s) || s[i + 1] == ' ' || s[i + 1] == '\t' || s[i + 1] == '\n' || s[i + 1] == '\r' {
-				return true
-			}
-			return false
+			return has_key && (i + 1 >= len(s) || s[i + 1] == ' ' || s[i + 1] == '\t' || s[i + 1] == '\n' || s[i + 1] == '\r')
 		}
-		if c == '#' && has_key && i > 0 && (s[i - 1] == ' ' || s[i - 1] == '\t') {
-			return false
-		}
-		if c != ' ' && c != '\t' {
-			has_key = true
-		}
+		if c == '#' && has_key && i > 0 && (s[i - 1] == ' ' || s[i - 1] == '\t') { return false }
+		if c != ' ' && c != '\t' { has_key = true }
 	}
 	return false
 }
 
 @(private = "file")
-probe_looks_like_toml_kv_line :: proc "contextless" (s: []u8) -> bool {
-	if len(s) < 3 {
-		return false
-	}
-	if s[0] == '{' || s[0] == '[' || s[0] == '<' {
-		return false
-	}
-	in_q: u8
-	has_key := false
-	for i := 0; i < len(s); i += 1 {
-		c := s[i]
-		if c == '\n' || c == '\r' {
-			break
-		}
-		if in_q != 0 {
-			if c == in_q && (in_q == '\'' || s[i - 1] != '\\') {
-				in_q = 0
-			}
-			continue
-		}
-		if c == '"' || c == '\'' {
-			in_q = c
-			has_key = true
-			continue
-		}
-		if c == '=' {
-			if !has_key {
-				return false
-			}
-			if i + 1 < len(s) && s[i + 1] == '=' {
-				return false
-			}
-			return true
-		}
-		if is_toml_key_char(c) {
-			has_key = true
-			continue
-		}
-		if c == ' ' || c == '\t' {
-			continue
-		}
-		return false
-	}
-	return false
+probe_looks_like_toml_kv_line :: #force_inline proc "contextless" (s: []u8) -> bool {
+	return probe_looks_like_kv_line(s, toml = true)
 }
 
 @(private = "file")
@@ -1217,30 +1162,13 @@ probe_content_format :: proc(src: []u8, allocator := context.allocator) -> (entr
 		return {}, .Single, false
 	}
 	// 0. Binary spreadsheet archives (`PK\x03\x04`): distinguish `.xlsx` vs `.ods` via `sheet.detect`.
-	if len(src) >= 22 && detect_binary_magic(src) == .Zip {
-		if sp, ok_s := sheet.detect(src, allocator); ok_s {
-			return entry_of_detect(.Xlsx if sp == .Xlsx else .Ods, .Elements)
-		}
+	if detect_binary_magic(src) == .Zip {
+		return detect_sheet_zip(src, allocator)
+	}
+	win, rest, p, truncated, win_ok := probe_window(src, utf8_align = true)
+	if !win_ok {
 		return {}, .Single, false
 	}
-	bom := spell.bom_length(src)
-	truncated := len(src) > bom + PROBE_MAX_BYTES
-	end := min(len(src), bom + PROBE_MAX_BYTES)
-	if truncated {
-		for backed := 0; backed < 3 && end > bom && (src[end] & 0xC0) == 0x80; backed += 1 {
-			end -= 1
-		}
-	}
-	win := src[:end]
-
-	p := bom
-	for p < len(win) && is_ascii_ws(win[p]) {
-		p += 1
-	}
-	if p >= len(win) {
-		return {}, .Single, false
-	}
-	rest := win[p:]
 	first := rest[0]
 
 	// Fast JSON check first: valid JSON and JSON-shaped broken inputs stay JSON with zero false positives.
@@ -1272,7 +1200,7 @@ probe_content_format :: proc(src: []u8, allocator := context.allocator) -> (entr
 	}
 
 	// 2. `---` / `%YAML` / `key: ...` / `- ...` -> YAML candidate (verified by candidate parse).
-	if looks_like_yaml_marker(body) || probe_looks_like_yaml_mapping_line(body) || probe_looks_like_yaml_seq(body) {
+	if looks_like_yaml_marker(body) || probe_looks_like_kv_line(body, toml = false) || probe_looks_like_yaml_seq(body) {
 		cand := probe_trim_last_nl(win, p + 1) if truncated else win
 		if yaml.validate(cand, .Yaml_1_2, {}, allocator) == nil {
 			return entry_of_detect(.Yaml, yaml_framing(cand, allocator))

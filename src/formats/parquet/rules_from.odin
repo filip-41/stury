@@ -6,13 +6,6 @@ import "stury:lib/schema/rules"
 
 // Maps tabular stury `rules.Description` (flat or nested Struct/List/Map) into Parquet `[]Schema_Element`.
 
-Schema_Map_Error :: enum u8 {
-	None,
-	Out_Of_Memory,
-	Not_A_Table,
-	Unsupported_Rule,
-}
-
 // Converts a tabular `rules.Description` (flat or nested Struct/List/Map) into a Parquet `[]Schema_Element`
 // (index 0 = root `schema` group). Free with `destroy_schema_elements`.
 @(require_results)
@@ -21,24 +14,10 @@ from_rules_description :: proc(
 	allocator := context.allocator,
 ) -> (
 	elems: []Schema_Element,
-	err: Schema_Map_Error,
+	err: rules.Schema_Map_Error,
 ) {
-	if d == nil || d.root == rules.NONE || int(d.root) >= len(d.nodes) {
-		return nil, .Not_A_Table
-	}
-	root_idx, _ := rules.ref_end(d, d.root)
-	if root_idx == rules.NONE { return nil, .Not_A_Table }
-	row_idx := root_idx
-	rn := &d.nodes[root_idx]
-	if .Array in rn.kinds && rn.array >= 0 {
-		arr := &d.arrays[rn.array]
-		if arr.items == rules.NONE { return nil, .Not_A_Table }
-		row_idx, _ = rules.ref_end(d, arr.items)
-	}
-	if row_idx == rules.NONE || int(row_idx) >= len(d.nodes) { return nil, .Not_A_Table }
-	row_node := &d.nodes[row_idx]
-	if row_node.object < 0 { return nil, .Not_A_Table }
-	obj := &d.objects[row_node.object]
+	row_idx, obj, ok := rules.tabular_row_object(d)
+	if !ok { return nil, .Not_A_Table }
 
 	list := make([dynamic]Schema_Element, allocator)
 	defer if err != .None {
@@ -83,7 +62,7 @@ append_rule_schema_elements :: proc(
 	visited: []bool,
 	out: ^[dynamic]Schema_Element,
 	allocator: runtime.Allocator,
-) -> Schema_Map_Error {
+) -> rules.Schema_Map_Error {
 	if depth > 64 {
 		return .Unsupported_Rule
 	}

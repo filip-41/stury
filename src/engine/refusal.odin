@@ -8,28 +8,13 @@ import ops_write "stury:lib/ops/write"
 
 NON_FINITE_JSON_MSG :: "non-finite number cannot be spelled in JSON"
 
-@(private = "file")
-tabular_table_of :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (tape.Table, bool) {
-	if doc == nil || doc.ext == nil {
-		return {}, false
-	}
-	ext, is_tab := &doc.ext.format.(tape.Tabular_Ext)
-	if !is_tab {
-		return {}, false
-	}
-	lo, hi := 0, len(ext.tables)
-	for lo < hi {
-		mid := lo + (hi - lo) >> 1
-		if ext.tables[mid].node < at {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo < len(ext.tables) && ext.tables[lo].node == at {
-		return ext.tables[lo], true
-	}
-	return {}, false
+@(private = "file", rodata)
+REFUSAL_MSGS := [ops_write.Refusal]string{
+	.No_Spelling = "value cannot be spelled in target format",
+	.Not_A_Table = "target format requires an array of table rows",
+	.Row_Keys    = "row keys do not match table header",
+	.Partial     = "cannot write partial value",
+	.Malformed   = "malformed output sequence",
 }
 
 @(private = "file")
@@ -47,15 +32,11 @@ columnar_is_empty :: proc(doc: ^tape.Document, root: tape.Node_Index) -> bool {
 	if tape.child_count(doc, root, rn) == 0 {
 		return true
 	}
-	if tbl, is_tbl := tabular_table_of(doc, root); is_tbl {
+	if tbl, is_tbl := tape.table_of(doc, root); is_tbl {
 		return tbl.keys_n == 0
 	}
-	end := root + tape.Node_Index(rn.n)
-	if int(end) > len(doc.nodes) {
-		end = tape.Node_Index(len(doc.nodes))
-	}
-	child := root + 1
-	for child < end {
+	end := min(root + tape.Node_Index(rn.n), tape.Node_Index(len(doc.nodes)))
+	for child := root + 1; child < end; {
 		cn := doc.nodes[child]
 		if cn.kind != .Object || tape.child_count(doc, child, cn) > 0 {
 			return false
@@ -69,62 +50,43 @@ columnar_is_empty :: proc(doc: ^tape.Document, root: tape.Node_Index) -> bool {
 	return true
 }
 
+// Reports whether `target` sits at depth >= 2 beneath `root` (i.e. inside a direct child of `root`).
 @(private = "file")
-refusal_node_depth :: proc(doc: ^tape.Document, target: tape.Node_Index, root: tape.Node_Index) -> int {
-	if doc == nil || target == tape.NO_NODE || target == root || int(target) >= len(doc.nodes) || int(root) >= len(doc.nodes) {
-		return 0
+is_nested_under_root :: proc(doc: ^tape.Document, target: tape.Node_Index, root: tape.Node_Index) -> bool {
+	if doc == nil || target == tape.NO_NODE || target <= root || int(target) >= len(doc.nodes) || int(root) >= len(doc.nodes) {
+		return false
 	}
-	cur := root
-	depth := 0
-	for cur != target && int(cur) < len(doc.nodes) {
-		n := doc.nodes[cur]
-		if n.kind != .Array && n.kind != .Object {
-			break
-		}
-		end := cur + tape.Node_Index(n.n)
-		if int(end) > len(doc.nodes) {
-			end = tape.Node_Index(len(doc.nodes))
-		}
-		child := cur + 1
-		if n.kind == .Array {
-			if tbl, is_tbl := tabular_table_of(doc, cur); is_tbl {
-				if tbl.width != 0 && target >= tbl.first_row && target < end {
-					stride := tape.Node_Index(tbl.width + 1)
-					row_node := tbl.first_row + ((target - tbl.first_row) / stride) * stride
-					if row_node == target {
-						return depth + 1
-					}
-					if row_node < end {
-						cur = row_node
-						depth += 1
-						continue
-					}
-				}
-				child = tbl.first_row
+	rn := doc.nodes[root]
+	if rn.kind != .Array && rn.kind != .Object {
+		return false
+	}
+	end := min(root + tape.Node_Index(rn.n), tape.Node_Index(len(doc.nodes)))
+	if target >= end {
+		return false
+	}
+	child := root + 1
+	if rn.kind == .Array {
+		if tbl, is_tbl := tape.table_of(doc, root); is_tbl {
+			if tbl.width != 0 && target >= tbl.first_row {
+				return (target - tbl.first_row) % tape.Node_Index(tbl.width + 1) != 0
 			}
-		}
-		found := false
-		for child < end {
-			if child == target {
-				return depth + 1
-			}
-			after := tape.node_after(doc, child)
-			if after <= child {
-				break
-			}
-			if child < target && target < after {
-				cur = child
-				depth += 1
-				found = true
-				break
-			}
-			child = after
-		}
-		if !found {
-			break
+			child = tbl.first_row
 		}
 	}
-	return depth
+	for child < end {
+		if child == target {
+			return false
+		}
+		after := tape.node_after(doc, child)
+		if after <= child {
+			return false
+		}
+		if child < target && target < after {
+			return true
+		}
+		child = after
+	}
+	return false
 }
 
 @(require_results)
@@ -135,33 +97,20 @@ write_refusal_message :: proc(
 	root := tape.ROOT,
 	depth := -1,
 ) -> string {
-	msgs := [ops_write.Refusal]string{
-		.No_Spelling = "value cannot be spelled in target format",
-		.Not_A_Table = "target format requires an array of table rows",
-		.Row_Keys    = "row keys do not match table header",
-		.Partial     = "cannot write partial value",
-		.Malformed   = "malformed output sequence",
-	}
 	has_node := doc != nil && e.node != tape.NO_NODE && int(e.node) < len(doc.nodes)
-	eff_depth := depth
 	if e.why == .Not_A_Table && has_node {
 		nk := doc.nodes[e.node].kind
-		if nk == .Array || nk == .Object {
-			if eff_depth < 0 {
-				eff_depth = refusal_node_depth(doc, e.node, root)
-			}
-			if eff_depth >= 2 {
-				return "nested array or object cannot be spelled as a table cell"
-			}
+		if (nk == .Array || nk == .Object) && (depth >= 2 || (depth < 0 && is_nested_under_root(doc, e.node, root))) {
+			return "nested array or object cannot be spelled as a table cell"
 		}
-		return msgs[e.why]
+		return REFUSAL_MSGS[e.why]
 	}
 	if e.why != .No_Spelling || !has_node || to == nil {
-		return msgs[e.why]
+		return REFUSAL_MSGS[e.why]
 	}
 	te, ok := entry_of_spec(to)
 	if !ok {
-		return msgs[e.why]
+		return REFUSAL_MSGS[e.why]
 	}
 	nk := doc.nodes[e.node].kind
 	switch te.family {
@@ -176,7 +125,7 @@ write_refusal_message :: proc(
 		if nk == .Null { return "null cannot be spelled in XML" }
 		if nk == .Array { return "array value cannot be spelled in XML" }
 		if nk == .Number { return "non-finite number cannot be spelled in XML" }
-		if nk == .String {
+		if nk == .String || nk == .Plain {
 			if doc.nodes[e.node].role == .Key {
 				kbuf: [256]u8 = ---
 				if ktext, kok := tape.node_text(doc, e.node, kbuf[:]); kok {
@@ -221,19 +170,12 @@ write_refusal_message :: proc(
 		if nk == .String || nk == .Plain { return "string contains characters unspellable in spreadsheet XML" }
 		if nk == .Bytes { return "binary byte string cannot be spelled as a spreadsheet cell" }
 		if e.node == root { return "document cannot be spelled as a spreadsheet (exceeds sheet limits or unsupported root shape)" }
-	case .Parquet:
+	case .Parquet, .Arrow:
 		if e.node == root && (nk == .Array || nk == .Object) && columnar_is_empty(doc, root) {
-			return "Parquet requires at least one column (cannot infer schema from empty input)"
+			return "Parquet requires at least one column (cannot infer schema from empty input)" if te.family == .Parquet else "Arrow requires at least one column (cannot infer schema from empty input)"
 		}
 		if e.node != root {
-			return "column values have incompatible types for Parquet"
-		}
-	case .Arrow:
-		if e.node == root && (nk == .Array || nk == .Object) && columnar_is_empty(doc, root) {
-			return "Arrow requires at least one column (cannot infer schema from empty input)"
-		}
-		if e.node != root {
-			return "column values have incompatible types for Arrow"
+			return "column values have incompatible types for Parquet" if te.family == .Parquet else "column values have incompatible types for Arrow"
 		}
 	case .Dotenv:
 		if e.node == root && nk != .Object { return "dotenv root must be an object" }
@@ -266,5 +208,5 @@ write_refusal_message :: proc(
 		if nk == .Bytes { return "byte string exceeds MessagePack size limit" }
 		if nk == .Array || nk == .Object { return "container exceeds MessagePack limits" }
 	}
-	return msgs[e.why]
+	return REFUSAL_MSGS[e.why]
 }

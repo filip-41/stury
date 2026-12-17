@@ -174,9 +174,9 @@ records_find_one :: #force_inline proc(r: ^Records, path: []tape.Step, out: []ta
 		stack: [WALK_LEVELS]Level = ---
 		r.walk_stack = raw_data(stack[:])
 		defer r.walk_stack = nil
-		return build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, respell, rewalk, frame, walk_fn)
+		return build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, nil, rewalk, frame, walk_fn)
 	}
-	return build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, respell, rewalk, frame, walk_fn)
+	return build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, nil, rewalk, frame, walk_fn)
 }
 
 @(private = "file")
@@ -193,7 +193,7 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 @(private)
 records_scan_one :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator, doc_alloc := runtime.Allocator{}, keep_block := false, lent_inout: ^[]tape.Node = nil) -> int {
 	rewalk :: proc "contextless" (h: ^build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
-		return walk_again((^Walk(S, build.Scanner, LAX, build.SCANNER_CAPS))(h.walk), h.b.doc.src, lo, regs, build.scanner_hook)
+		return walk_again((^Walk(S, build.Scanner, LAX, build.SCANNER_CAPS))(h.walk), lo, regs, build.scanner_hook)
 	}
 	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
 		return record_frame(container_of(r, Records, "records"), S, a)

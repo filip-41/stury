@@ -57,6 +57,7 @@ elements_are_records :: proc(t: ^testing.T) {
 @(test)
 tagged_roots_hold_records :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	reads, f := cbor.reads(.Cbor), cbor.as(.Cbor)
 	got := testkit.read_binary_records(t, reads, f, testkit.hex("d9d9f7 83 01 02 03"), .Elements)
 	testing.expectf(t, len(got.spans) == 3 && got.spans[0] == {4, 5} && got.err == nil, "%v", got)
@@ -74,12 +75,15 @@ tagged_roots_hold_records :: proc(t: ^testing.T) {
 	testing.expectf(t, len(members.spans) == 2 && members.err == nil, "%v", members)
 	number := testkit.read_binary_records(t, reads, f, testkit.hex("c4 82 20 01"), .Elements)
 	testing.expectf(t, len(number.spans) == 0 && number.err == tape.Error(tape.Bad_Option{"framing"}), "%v", number)
-	strict := testkit.read_binary_records(t, cbor.reads(.Preferred), cbor.as(.Preferred), testkit.hex("d8 02 83 01 02 03"), .Elements)
-	testing.expect(t, len(strict.spans) == 0)
+	strict_src := testkit.hex("d8 02 83 01 02 03")
+	strict := testkit.read_binary_records(t, cbor.reads(.Preferred), cbor.as(.Preferred), strict_src, .Elements)
+	testing.expectf(t, len(strict.spans) == 0 && strict.err != nil && testkit.same_refusal(strict.err, cbor.validate(strict_src, .Preferred)), "strict: %v", strict)
 	for text in ([]string{"dc", "dd", "de", "df", "df 83 01 02 03", "d8"}) {
+		rsrc := testkit.hex(text)
+		want := cbor.validate(rsrc)
 		for framing in ([]tape.Framing{.Elements, .Members}) {
-			reserved := testkit.read_binary_records(t, reads, f, testkit.hex(text), framing)
-			testing.expectf(t, len(reserved.spans) == 0, "%s: %v", text, reserved)
+			reserved := testkit.read_binary_records(t, reads, f, rsrc, framing)
+			testing.expectf(t, len(reserved.spans) == 0 && reserved.err != nil && testkit.same_refusal(reserved.err, want), "%s: %v (validate %v)", text, reserved, want)
 		}
 	}
 }
@@ -88,6 +92,7 @@ tagged_roots_hold_records :: proc(t: ^testing.T) {
 @(test)
 members_are_records :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	reads, f := cbor.reads(.Cbor), cbor.as(.Cbor)
 	got := testkit.read_binary_records(t, reads, f, testkit.hex("a3 61 61 01 0a 82 02 03 41 ff f6"), .Members)
 	testing.expect_value(t, len(got.keys), 3)
@@ -148,6 +153,7 @@ members_report_the_tolerance_their_key_takes :: proc(t: ^testing.T) {
 @(test)
 records_at_a_long_path_read_through_every_step :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	DEPTH :: 100
 	src := make([dynamic]u8, context.temp_allocator)
 	path := make([dynamic]tape.Step, context.temp_allocator)
@@ -169,6 +175,7 @@ records_at_a_long_path_read_through_every_step :: proc(t: ^testing.T) {
 @(test)
 records_in_pieces_end_at_a_fault_the_window_holds :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	src := make([dynamic]u8, context.temp_allocator)
 	append(&src, 0x01, 0x1c)
 	for _ in 0 ..< 4096 {
@@ -189,6 +196,7 @@ records_in_pieces_end_at_a_fault_the_window_holds :: proc(t: ^testing.T) {
 @(test)
 records_in_pieces_keep_only_the_child_a_window_cuts :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	WINDOW :: 12
 	src := make([dynamic]u8, context.temp_allocator)
 	append(&src, 0xa2, 0x61, 's', 0x99, 0x01, 0x2c)
@@ -216,15 +224,8 @@ records_in_pieces_keep_only_the_child_a_window_cuts :: proc(t: ^testing.T) {
 	// A count the text does not reach is refused at its head, before a fault in the container, at every cut.
 	for text in ([]string{"a2 61 73 99 01 2c 82 01 ff 61 61 83 01 02 03", "a2 61 73 99 01 2c 82 01 02 61 61 83 01 02 03", "a2 61 73 83 82 01 02 01 02 61 61 83 01 02 03"}) {
 		bad := testkit.hex(text)
-		every := make([]int, len(bad) - 1, context.temp_allocator)
-		cuts_list := make([dynamic][]int, 0, len(bad), context.temp_allocator)
-		for cut in 1 ..< len(bad) {
-			every[cut - 1] = cut
-			append(&cuts_list, every[cut - 1:cut])
-		}
-		append(&cuts_list, every)
 		run := testkit.Piece_Run{bad, cbor.reads(.Cbor), cbor.as(.Cbor), {}, nil}
-		if !testkit.records_pieces_agree_cuts(t, run, cuts_list[:], .Elements, nil, nil, text, {tape.Name("a")}) {
+		if !testkit.records_pieces_agree_cuts(t, run, testkit.single_and_every_cuts(len(bad)), .Elements, nil, nil, text, {tape.Name("a")}) {
 			return
 		}
 	}
@@ -254,7 +255,7 @@ concat_records_parallel_agree :: proc(t: ^testing.T) {
 		append(&seq, 0x66, 's', 't', 'a', 't', 'u', 's', 0x19, 0x00, 0xc8)
 	}
 
-	// Build a >= 256 KB sequence of pure scalars.
+	// Build a >= 128 KiB sequence of pure scalars.
 	scalars := make([dynamic]u8, 0, 200 * 1024, context.temp_allocator)
 	for i in 0 ..< 200_000 {
 		append(&scalars, u8(i % 24))
@@ -263,117 +264,35 @@ concat_records_parallel_agree :: proc(t: ^testing.T) {
 	// 1. Validate parity across all 4 specs (valid, earliest faults, and max_bytes).
 	for spec in cbor.Spec {
 		for src in ([][]u8{seq[:], scalars[:]}) {
-			rs := cbor.records_open(src, .Concatenated, spec)
-			defer tape.destroy_records(&rs)
-			rp := cbor.records_open(src, .Concatenated, spec, {runner = &pool.runner})
-			defer tape.destroy_records(&rp)
-			out_s, out_p: [64]tape.Record
-			ns := cbor.records_validate(&rs, out_s[:])
-			np := cbor.records_validate(&rp, out_p[:])
-			testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err && rs.at == rp.at,
-				"validate %v: serial=(%d idx=%d pos=%d err=%v) par=(%d idx=%d pos=%d err=%v)",
-				spec, ns, rs.index, rs.pos, rs.err, np, rp.index, rp.pos, rp.err)
+			testkit.records_parallel_validate_agree(t, cbor.reads(spec), cbor.as(spec), src, .Concatenated, &pool.runner, label = fmt.tprintf("%v", spec))
 		}
 	}
-
-	// Earliest-fault parity at start, middle, and tail.
 	for bad_pos in ([?]int{0, len(seq) / 3, (len(seq) * 2) / 3, len(seq) - 3}) {
 		corrupt := make([]u8, len(seq), context.temp_allocator)
 		copy(corrupt, seq[:])
 		corrupt[bad_pos] = 0xff
 		for spec in ([?]cbor.Spec{.Cbor, .Preferred, .Deterministic}) {
-			rs := cbor.records_open(corrupt, .Concatenated, spec)
-			defer tape.destroy_records(&rs)
-			rp := cbor.records_open(corrupt, .Concatenated, spec, {runner = &pool.runner})
-			defer tape.destroy_records(&rp)
-			out_s, out_p: [64]tape.Record
-			_ = cbor.records_validate(&rs, out_s[:])
-			_ = cbor.records_validate(&rp, out_p[:])
-			testing.expectf(t, rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err,
-				"fault at %d (%v): serial=(idx=%d pos=%d err=%v) par=(idx=%d pos=%d err=%v)",
-				bad_pos, spec, rs.index, rs.pos, rs.err, rp.index, rp.pos, rp.err)
+			testkit.records_parallel_validate_agree(t, cbor.reads(spec), cbor.as(spec), corrupt, .Concatenated, &pool.runner, label = fmt.tprintf("fault@%d %v", bad_pos, spec))
 		}
 	}
-
-	// `max_bytes` parity.
-	{
-		rs := cbor.records_open(seq[:], .Concatenated, .Cbor)
-		rs.max_bytes = 20
-		defer tape.destroy_records(&rs)
-		rp := cbor.records_open(seq[:], .Concatenated, .Cbor, {runner = &pool.runner})
-		rp.max_bytes = 20
-		defer tape.destroy_records(&rp)
-		out_s, out_p: [64]tape.Record
-		_ = cbor.records_validate(&rs, out_s[:])
-		_ = cbor.records_validate(&rp, out_p[:])
-		testing.expectf(t, rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err,
-			"max_bytes: serial=(idx=%d pos=%d err=%v) par=(idx=%d pos=%d err=%v)",
-			rs.index, rs.pos, rs.err, rp.index, rp.pos, rp.err)
-	}
+	testkit.records_parallel_validate_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), seq[:], .Concatenated, &pool.runner, max_bytes = 20, label = "max_bytes")
 
 	// 2. Parallel `records_find` parity across batches.
-	{
-		path := [1]tape.Step{tape.Name("id")}
-		rs := cbor.records_open(seq[:], .Concatenated, .Cbor)
-		defer tape.destroy_records(&rs)
-		rp := cbor.records_open(seq[:], .Concatenated, .Cbor, {runner = &pool.runner})
-		defer tape.destroy_records(&rp)
-		out_s, out_p: [256]tape.Record
-		ans_s, ans_p: [256]tape.Span_Answer
-		for {
-			ns := cbor.records_find(&rs, path[:], out_s[:], ans_s[:])
-			np := cbor.records_find(&rp, path[:], out_p[:], ans_p[:])
-			testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err,
-				"find batch: serial=(%d idx=%d pos=%d err=%v) par=(%d idx=%d pos=%d err=%v)",
-				ns, rs.index, rs.pos, rs.err, np, rp.index, rp.pos, rp.err)
-			if ns != np {
-				break
-			}
-			for i in 0 ..< ns {
-				testing.expectf(t, out_s[i] == out_p[i] && ans_s[i] == ans_p[i], "find[%d] mismatch", i)
-			}
-			if ns < len(out_s) {
-				break
-			}
-		}
-	}
+	p_id := [1]tape.Step{tape.Name("id")}
+	testkit.records_parallel_find_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), seq[:], .Concatenated, p_id[:], &pool.runner, 256, "seq")
 
 	// 3. Parallel `records_scan` parity for both whole-root demand `{{}}` and field demand.
 	dem_whole, derr1 := cbor.demand_of([][]tape.Step{{}})
 	testing.expect_value(t, derr1, nil)
 	defer cbor.destroy(&dem_whole)
 
-	p_id := [1]tape.Step{tape.Name("id")}
 	p_st := [1]tape.Step{tape.Name("status")}
 	dem_fields, derr2 := cbor.demand_of([][]tape.Step{p_id[:], p_st[:]})
 	testing.expect_value(t, derr2, nil)
 	defer cbor.destroy(&dem_fields)
 
 	for dem in ([2]^tape.Demand{&dem_whole, &dem_fields}) {
-		rs := cbor.records_open(seq[:], .Concatenated, .Cbor)
-		defer tape.destroy_records(&rs)
-		rp := cbor.records_open(seq[:], .Concatenated, .Cbor, {runner = &pool.runner})
-		defer tape.destroy_records(&rp)
-		out_s, out_p: [256]tape.Record
-		doc_s, doc_p: [256]tape.Document
-		for {
-			ns := cbor.records_scan(&rs, dem, out_s[:], doc_s[:])
-			np := cbor.records_scan(&rp, dem, out_p[:], doc_p[:])
-			testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err,
-				"scan batch: serial=(%d idx=%d pos=%d err=%v) par=(%d idx=%d pos=%d err=%v)",
-				ns, rs.index, rs.pos, rs.err, np, rp.index, rp.pos, rp.err)
-			if ns != np {
-				break
-			}
-			for i in 0 ..< ns {
-				testing.expectf(t, out_s[i] == out_p[i] && len(doc_s[i].nodes) == len(doc_p[i].nodes) && doc_s[i].root_close == doc_p[i].root_close,
-					"scan[%d] mismatch: s=(%d close=%d) p=(%d close=%d)",
-					i, len(doc_s[i].nodes), doc_s[i].root_close, len(doc_p[i].nodes), doc_p[i].root_close)
-			}
-			if ns < len(out_s) {
-				break
-			}
-		}
+		testkit.records_parallel_scan_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), seq[:], .Concatenated, dem, &pool.runner, 256, "seq")
 	}
 }
 
@@ -442,69 +361,11 @@ concat_records_parallel_decoys_and_nested_agree :: proc(t: ^testing.T) {
 	defer cbor.destroy(&dem_id)
 
 	for src, case_i in ([][]u8{decoy_seq[:], nested_same_lead[:], hetero[:]}) {
-		// Validate parity
-		rs := cbor.records_open(src, .Concatenated, .Cbor)
-		defer tape.destroy_records(&rs)
-		rp := cbor.records_open(src, .Concatenated, .Cbor, {runner = &pool.runner})
-		defer tape.destroy_records(&rp)
-		out_s, out_p: [64]tape.Record
-		ns := cbor.records_validate(&rs, out_s[:])
-		np := cbor.records_validate(&rp, out_p[:])
-		testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err && rs.at == rp.at,
-			"case %d validate: serial=(%d idx=%d pos=%d err=%v) par=(%d idx=%d pos=%d err=%v)",
-			case_i, ns, rs.index, rs.pos, rs.err, np, rp.index, rp.pos, rp.err)
-
-		// Find parity
-		{
-			fs := cbor.records_open(src, .Concatenated, .Cbor)
-			defer tape.destroy_records(&fs)
-			fp := cbor.records_open(src, .Concatenated, .Cbor, {runner = &pool.runner})
-			defer tape.destroy_records(&fp)
-			ro_s, ro_p: [512]tape.Record
-			an_s, an_p: [512]tape.Span_Answer
-			for {
-				fns := cbor.records_find(&fs, p_id[:], ro_s[:], an_s[:])
-				fnp := cbor.records_find(&fp, p_id[:], ro_p[:], an_p[:])
-				testing.expectf(t, fns == fnp && fs.index == fp.index && fs.pos == fp.pos && fs.err == fp.err,
-					"case %d find: serial=(%d idx=%d pos=%d) par=(%d idx=%d pos=%d)",
-					case_i, fns, fs.index, fs.pos, fnp, fp.index, fp.pos)
-				if fns != fnp {
-					break
-				}
-				for i in 0 ..< fns {
-					testing.expectf(t, ro_s[i] == ro_p[i] && an_s[i] == an_p[i], "case %d find[%d] mismatch", case_i, i)
-				}
-				if fns < len(ro_s) {
-					break
-				}
-			}
-		}
-
-		// Scan parity (whole-root & field)
+		lbl := fmt.tprintf("case %d", case_i)
+		testkit.records_parallel_validate_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), src, .Concatenated, &pool.runner, label = lbl)
+		testkit.records_parallel_find_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), src, .Concatenated, p_id[:], &pool.runner, 512, lbl)
 		for dem in ([2]^tape.Demand{&dem_whole, &dem_id}) {
-			ss := cbor.records_open(src, .Concatenated, .Cbor)
-			defer tape.destroy_records(&ss)
-			sp := cbor.records_open(src, .Concatenated, .Cbor, {runner = &pool.runner})
-			defer tape.destroy_records(&sp)
-			ro_s, ro_p: [512]tape.Record
-			dc_s, dc_p: [512]tape.Document
-			for {
-				sns := cbor.records_scan(&ss, dem, ro_s[:], dc_s[:])
-				snp := cbor.records_scan(&sp, dem, ro_p[:], dc_p[:])
-				testing.expectf(t, sns == snp && ss.index == sp.index && ss.pos == sp.pos && ss.err == sp.err,
-					"case %d scan: serial=(%d idx=%d pos=%d err=%v) par=(%d idx=%d pos=%d err=%v)",
-					case_i, sns, ss.index, ss.pos, ss.err, snp, sp.index, sp.pos, sp.err)
-				if sns != snp {
-					break
-				}
-				for i in 0 ..< sns {
-					testing.expectf(t, ro_s[i] == ro_p[i] && len(dc_s[i].nodes) == len(dc_p[i].nodes) && dc_s[i].root_close == dc_p[i].root_close,
-						"case %d scan[%d] mismatch", case_i, i)
-				}
-				if sns < len(ro_s) {
-					break
-				}
-			}
+			testkit.records_parallel_scan_agree(t, cbor.reads(.Cbor), cbor.as(.Cbor), src, .Concatenated, dem, &pool.runner, 512, lbl)
 		}
 	}
 }

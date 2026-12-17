@@ -3,6 +3,7 @@ package fuzz_compress
 import "base:runtime"
 import "core:bytes"
 import "core:c"
+import "core:io"
 import "core:slice"
 import fc "fuzz:harness/common"
 import "stury:engine"
@@ -36,10 +37,8 @@ run_compress :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 		max_out = u64(int(flags2 & 0x1F) * 256)
 	}
 	dopts := engine.Decompress_Options{
-		max_output = max_out,
-		max_window = 1024 * 1024,
-		max_ratio  = 64 if (flags & 0x40) != 0 else 0,
-		force      = (flags & 0x20) != 0,
+		max_output   = max_out,
+		no_ratio_cap = (flags & 0x40) != 0,
 	}
 
 	mode := flags & 0x07
@@ -47,7 +46,7 @@ run_compress :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 	case 0:
 		bopts := bzip2.Options{
 			max_output_size      = max_out,
-			max_ratio            = dopts.max_ratio,
+			max_ratio            = 64 if (flags & 0x40) != 0 else 0,
 			enforce_output_limit = true,
 		}
 		if out, err := bzip2.decompress(src, bopts, alloc); err == .None {
@@ -112,11 +111,11 @@ run_compress :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 			step := max(1 + int(flags2 & 0x3F), len(src) / 128)
 			for pos := 0; pos < len(src); pos += step {
 				end := min(pos + step, len(src))
-				if _, werr := engine.compress_writer_write(&cw, src[pos:end]); werr != nil {
+				if _, werr := io.write(engine.compress_writer_io(&cw), src[pos:end]); werr != nil {
 					if cw.err == .Out_Of_Memory {
 						return
 					}
-					fc.fuzz_abort("engine.compress_writer_write(%v) failed: io=%v, err=%v", ckind, werr, cw.err)
+					fc.fuzz_abort("engine.compress_writer_io write(%v) failed: io=%v, err=%v", ckind, werr, cw.err)
 				}
 			}
 			if cerr := engine.compress_writer_close(&cw); cerr != .None {
@@ -135,7 +134,7 @@ run_compress :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 
 		dec := make([dynamic]u8, alloc)
 		defer delete(dec)
-		ropts := engine.Decompress_Options{max_output = u64(len(src)) + 64, max_window = 4 * 1024 * 1024, force = true}
+		ropts := engine.Decompress_Options{max_output = u64(len(src)) + 64}
 		if derr := engine.decompress_into(&dec, ckind, comp, ropts, alloc); derr != .None {
 			if derr == .Out_Of_Memory {
 				return

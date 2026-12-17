@@ -46,14 +46,26 @@ redact_steps_match :: proc(steps: []tape.Step, patterns: []string) -> bool {
 }
 
 // A failure is redacted when its pointer lies at or under a pattern's path.
-@(private)
 redact_pointer_matches :: proc(pointer: string, patterns: []string) -> bool {
-	return redact_match(patterns, pointer, strings.count(pointer, "/"), true, proc(pointer: string, i: int, seg: string) -> bool {
-		rest := pointer[1:]
-		for _ in 0 ..< i { rest = rest[strings.index_byte(rest, '/') + 1:] }
-		end := strings.index_byte(rest, '/')
-		return (rest[:end] if end >= 0 else rest) == seg
-	})
+	for pat in patterns {
+		if len(pat) == 0 { return true }
+		if pat[0] != '/' { continue }
+		if len(pointer) == 0 || pointer[0] != '/' { continue }
+		prest, irest := pat[1:], pointer[1:]
+		ok := true
+		for {
+			pslash := strings.index_byte(prest, '/')
+			pseg := prest[:pslash] if pslash >= 0 else prest
+			islash := strings.index_byte(irest, '/')
+			iseg := irest[:islash] if islash >= 0 else irest
+			if pseg != "*" && pseg != iseg { ok = false; break }
+			if pslash < 0 { break }
+			if islash < 0 { ok = false; break }
+			prest, irest = prest[pslash + 1:], irest[islash + 1:]
+		}
+		if ok { return true }
+	}
+	return false
 }
 
 // The bytes `~0`, `~1` and `~2` stand for in a pattern segment. `~2` is this package's spelling of a name `*`, which the

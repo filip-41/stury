@@ -160,51 +160,14 @@ exact_int_text_to :: proc "contextless" (text, buf: []u8) -> (out: string, ok, i
 }
 
 @(private = "file")
-LIMB_BASE :: u64(1_000_000_000)
-
-@(private = "file")
-radix_push_digit :: #force_inline proc "contextless" (limbs: []u32, n: ^int, base, d: u64) -> bool #no_bounds_check {
-	carry := d
-	for k in 0 ..< n^ {
-		v := u64(limbs[k]) * base + carry
-		limbs[k], carry = u32(v % LIMB_BASE), v / LIMB_BASE
-	}
-	for carry > 0 {
-		if n^ == len(limbs) { return false }
-		limbs[n^] = u32(carry % LIMB_BASE)
-		n^ += 1
-		carry /= LIMB_BASE
-	}
-	return true
-}
-
-@(private = "file")
-emit_limbs_dec :: proc "contextless" (limbs: []u32, state: rawptr, $emit: proc "contextless" (state: rawptr, b: u8) -> bool) -> bool #no_bounds_check {
-	if len(limbs) == 0 { return emit(state, '0') }
-	dec: [9]u8 = ---
-	w := 0
-	for v := limbs[len(limbs) - 1]; v > 0; v /= 10 { dec[w] = '0' + u8(v % 10); w += 1 }
-	for k := w - 1; k >= 0; k -= 1 { if !emit(state, dec[k]) { return false } }
-	for l := len(limbs) - 2; l >= 0; l -= 1 {
-		v := limbs[l]
-		for k := 8; k >= 0; k -= 1 { dec[k] = '0' + u8(v % 10); v /= 10 }
-		for k in 0 ..< 9 { if !emit(state, dec[k]) { return false } }
-	}
-	return true
-}
-
-@(private = "file")
 radix_decimal_to :: proc "contextless" (digits: []u8, base: u64, neg: bool, buf: []u8) -> (string, bool) #no_bounds_check {
 	limbs: [2600]u32 = ---
-	n := 0
+	d := spell.Dec_Limbs{limbs = limbs[:]}
 	for b in digits {
 		if b == '_' { continue }
-		if !radix_push_digit(limbs[:], &n, base, u64(spell.HEX_NIBBLE[b])) { return "", false }
+		if !spell.dec_limbs_mul_add(&d, base, u64(spell.HEX_NIBBLE[b])) { return "", false }
 	}
-	o := Decoded{buf = buf}
-	if neg && n > 0 { _ = decoded_emit(&o, '-') }
-	_ = emit_limbs_dec(limbs[:n], &o, decoded_emit)
-	return string(buf[:o.n]), !o.over
+	return spell.dec_limbs_text(&d, buf, neg)
 }
 
 @(private)
@@ -347,18 +310,19 @@ stream_canonical_number :: #force_no_inline proc "contextless" (src: []u8, t: ta
 		}
 	}
 	if radix_base != 0 {
-		Base_State :: struct { limbs: [2048]u32, n, skip, skip_n: int, base: u64, overflow: bool }
-		bs := Base_State{base = radix_base, skip_n = radix_skip}
+		Base_State :: struct { d: spell.Dec_Limbs, skip, skip_n: int, base: u64, overflow: bool }
+		limbs: [2048]u32 = ---
+		bs := Base_State{d = {limbs = limbs[:]}, base = radix_base, skip_n = radix_skip}
 		_ = stream_num(src, t, &bs, proc "contextless" (st: rawptr, b: u8) -> bool {
 			s := (^Base_State)(st)
 			if s.skip < s.skip_n { s.skip += 1; return true }
 			if b == '_' { return true }
-			if !radix_push_digit(s.limbs[:], &s.n, s.base, u64(spell.HEX_NIBBLE[b])) { s.overflow = true; return false }
+			if !spell.dec_limbs_mul_add(&s.d, s.base, u64(spell.HEX_NIBBLE[b])) { s.overflow = true; return false }
 			return true
 		})
 		if !bs.overflow {
-			if pr.neg && bs.n > 0 && !emit(state, '-') { return }
-			_ = emit_limbs_dec(bs.limbs[:bs.n], state, emit)
+			if pr.neg && bs.d.n > 0 && !emit(state, '-') { return }
+			_ = spell.dec_limbs_emit(bs.d.limbs[:bs.d.n], state, emit)
 			return
 		}
 		Raw_Radix :: struct { inner: rawptr, skip, skip_n: int, started: bool, emit_cb: proc "contextless" (state: rawptr, b: u8) -> bool }

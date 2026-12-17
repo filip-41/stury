@@ -1,5 +1,6 @@
 package build
 
+import "base:runtime"
 import "stury:lib/core/tape"
 
 // Shared top-level row-range and column-projection analysis for columnar formats (Arrow & Parquet).
@@ -102,4 +103,69 @@ analyze_columnar_demand :: proc(
 		plan.row_lo, plan.row_hi = 0, 0
 	}
 	return plan
+}
+
+// Resolves the top-level row selector step (`path[0]`) for columnar `find` (Arrow and Parquet).
+// Returns `resolved = true` with `row_idx` in `[0, num_rows)` when a row is selected, or `resolved = false`
+// with an immediate `early` answer or `err`.
+@(require_results)
+resolve_columnar_row_step :: proc "contextless" (
+	step: tape.Step,
+	num_rows: i64,
+	allow_slice := true,
+) -> (row_idx: i64, early: tape.Span_Answer, err: tape.Error, resolved: bool) {
+	#partial switch s0 in step {
+	case tape.Index:
+		idx, ok := tape.index_in(i64(s0), u64(num_rows))
+		if !ok { return 0, {outcome = .Missing}, nil, false }
+		return i64(idx), {}, nil, true
+	case tape.All:
+		if num_rows == 0 { return 0, {outcome = .Missing}, nil, false }
+		return 0, {}, nil, true
+	case tape.Slice:
+		if !allow_slice { return 0, {}, tape.Bad_Option{"path"}, false }
+		lo := i64(s0.lo)
+		if lo < 0 { lo = max(num_rows + lo, 0) }
+		hi := num_rows
+		if h, ok := s0.hi.?; ok {
+			hi = i64(h)
+			if hi < 0 { hi = max(num_rows + hi, 0) }
+		}
+		if lo >= min(hi, num_rows) { return 0, {outcome = .Missing}, nil, false }
+		return lo, {}, nil, true
+	case tape.Name:
+		return 0, {kind = .Array, outcome = .Wrong_Kind}, nil, false
+	case:
+		return 0, {}, tape.Bad_Option{"path"}, false
+	}
+}
+
+// Validates flat-table node/memory budgets, allocates the node array, and initializes the root `.Array` node.
+// Shared by Arrow and Parquet flat `build` / `build_flat_parallel` paths.
+@(require_results)
+alloc_flat_table_nodes :: proc(
+	num_rows: i64,
+	ncols: int,
+	budget: tape.Budget,
+	mem_limit: u64,
+	allocator: runtime.Allocator,
+) -> (nodes: []tape.Node, nrows, need_counts: int, err: tape.Error) {
+	if num_rows < 0 || num_rows > i64(max(int)) || num_rows > max(i64) / i64(1 + ncols) - 1 {
+		return nil, 0, 0, tape.Exceeded{at = 0, kind = .Nodes}
+	}
+	nrows = int(num_rows)
+	total_nodes_u64 := 1 + u64(nrows) * u64(1 + ncols)
+	max_nodes := u64(budget.nodes) if budget.nodes != 0 else u64(tape.NO_NODE) - 1
+	if total_nodes_u64 > max_nodes || total_nodes_u64 > u64(max(int)) / size_of(tape.Node) {
+		return nil, 0, 0, tape.Exceeded{at = 0, kind = .Nodes}
+	}
+	total_nodes := int(total_nodes_u64)
+	need_counts = (1 if nrows >= int(tape.MAX_CHILDREN) else 0) + (nrows if ncols >= int(tape.MAX_CHILDREN) else 0)
+	if total_nodes_u64 * size_of(tape.Node) + u64(need_counts) * size_of(tape.Child_Count) > mem_limit {
+		return nil, 0, 0, tape.Exceeded{at = 0, kind = .Memory}
+	}
+	nodes_raw := tape.alloc_exact(total_nodes * size_of(tape.Node), align_of(tape.Node), allocator) or_return
+	nodes = ([^]tape.Node)(raw_data(nodes_raw))[:total_nodes]
+	nodes[0] = {n = u32(total_nodes), kind = .Array, role = .Value, spelling = u16(min(nrows, int(tape.MAX_CHILDREN)))}
+	return nodes, nrows, need_counts, nil
 }

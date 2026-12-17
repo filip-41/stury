@@ -3,6 +3,8 @@ package engine
 import "base:runtime"
 import "core:bytes"
 import "core:slice"
+import "stury:formats/hcl"
+import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import ops_write "stury:lib/ops/write"
@@ -32,8 +34,59 @@ Range_Item :: struct {
 	is_member:  bool,
 }
 
-@(private) is_ascii_ws :: #force_inline proc "contextless" (b: u8) -> bool { return b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+@(private) is_ascii_ws :: #force_inline proc "contextless" (b: u8) -> bool { return kernel.is_ws(b) }
 @(private) is_hws :: #force_inline proc "contextless" (b: u8) -> bool { return b == ' ' || b == '\t' }
+
+@(private = "file")
+trim_eol_end :: #force_inline proc "contextless" (src: []u8, lo, hi: u64) -> u64 {
+	return lo + u64(len(trim_trailing_eols(src[lo:hi])))
+}
+
+@(private = "file")
+fits_inline_80 :: proc "contextless" (src: []u8, line_pos, span_lo, span_hi: u64, formatted: []u8) -> bool {
+	le := trim_eol_end(src, span_hi, edit.next_line(src, span_hi))
+	return bytes.index_byte(src[span_lo:span_hi], '\n') < 0 && bytes.index_byte(formatted, '\n') < 0 &&
+		line_byte_col(src, line_pos) + utf8_cols(formatted) + utf8_cols(src[span_hi:le]) <= 80
+}
+
+@(private = "file")
+clone_trimmed_buf :: proc(raw: []u8, scratch: runtime.Allocator) -> (out: [dynamic]u8, err: runtime.Allocator_Error) {
+	trimmed := trim_trailing_eols(raw)
+	out = make([dynamic]u8, len(trimmed), scratch) or_return
+	copy(out[:], trimmed)
+	return out, nil
+}
+
+@(private = "file")
+reindent_and_push_splice :: proc(
+	splices: ^[dynamic]edit.Splice,
+	owned: ^[dynamic][dynamic]u8,
+	lo, hi: u64,
+	vn: tape.Node_Index,
+	fam: Family,
+	text, indent: []u8,
+	style: Range_Style,
+	align_eq: bool,
+	scratch: runtime.Allocator,
+) -> Format_Error {
+	buf, buf_err := make([dynamic]u8, 0, len(text) + 32, scratch)
+	if buf_err != nil { return ops_write.Error(buf_err) }
+	pushed := false
+	defer if !pushed { delete(buf) }
+	if rerr := reindent_lines(&buf, fam, text, indent, style.eol, false); rerr != nil {
+		return ops_write.Error(rerr)
+	}
+	if align_eq {
+		if aerr := apply_member_alignment(&buf, indent, style.align_col, scratch); aerr != nil {
+			return ops_write.Error(aerr)
+		}
+	}
+	if aerr := push_owned_splice(splices, owned, lo, hi, buf, vn); aerr != nil {
+		return ops_write.Error(aerr)
+	}
+	pushed = true
+	return nil
+}
 
 @(private = "file")
 col_to_offset :: proc "contextless" (src: []u8, ls, content_end: int, col: u32, clamp_past_end: bool) -> (u64, bool) {
@@ -120,7 +173,7 @@ reindent_lines :: proc(out: ^[dynamic]u8, fam: Family, text, base_indent: []u8, 
 					}
 				}
 				if fam == .Hcl && b == '<' && j + 1 < len(line) && line[j + 1] == '<' {
-					if end, matched := skip_hcl_heredoc(text, i + j); matched {
+					if end, matched := hcl.skip_heredoc(text, i + j, true); matched {
 						verbatim_until = end
 						break
 					}
@@ -297,23 +350,13 @@ write_with_width_check :: proc(write_doc: ^tape.Document, sp: Spec, fam: Family,
 	}
 	raw, drop, werr := write(write_doc, sp, opts, scratch)
 	if werr != nil { return nil, drop, werr }
-	trimmed := trim_trailing_eols(raw)
-	out, berr := make([dynamic]u8, len(trimmed), scratch)
-	if berr != nil {
-		delete(raw, scratch)
-		return nil, drop, ops_write.Error(berr)
-	}
-	copy(out[:], trimmed)
+	out, berr := clone_trimmed_buf(raw, scratch)
 	delete(raw, scratch)
-	if is_yaml_flow {
-		le := edit.next_line(src, v_hi)
-		for le > v_hi && (src[le - 1] == '\n' || src[le - 1] == '\r') { le -= 1 }
-		fits := bytes.index_byte(src[v_lo:v_hi], '\n') < 0 && bytes.index_byte(out[:], '\n') < 0 && line_byte_col(src, v_lo) + utf8_cols(out[:]) + utf8_cols(src[v_hi:le]) <= 80
-		if !fits {
-			if br := break_inline_container(&out, fam, style.indent_char, style.indent_width, "\n", style.trailing_comma, scratch); br != nil {
-				delete(out)
-				return nil, drop, ops_write.Error(br)
-			}
+	if berr != nil { return nil, drop, ops_write.Error(berr) }
+	if is_yaml_flow && !fits_inline_80(src, v_lo, v_lo, v_hi, out[:]) {
+		if br := break_inline_container(&out, fam, style, scratch); br != nil {
+			delete(out)
+			return nil, drop, ops_write.Error(br)
 		}
 	}
 	return out, drop, nil
@@ -386,7 +429,7 @@ build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Fa
 	defer delete(fmt_buf)
 	dropped^ += sub_drop
 
-	if (id == .Json5 || fam == .Yaml) && (style.has_quote || style.has_key_quote) {
+	if (id == .Json5 || fam == .Yaml) && (style.quote != .Default || style.key_quote != .Default) {
 		if qerr := normalize_quotes(&fmt_buf, id, fam, style, wopts.ascii, cur_in_flow, scratch); qerr != nil {
 			return false, ops_write.Error(qerr)
 		}
@@ -419,8 +462,7 @@ build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Fa
 			if aerr := fill(&ci, &buf, fam, base_indent, trimmed, step, style.eol); aerr != nil {
 				return false, ops_write.Error(aerr)
 			}
-			vhi := it.v_hi
-			for vhi > colon + 1 && (src[vhi - 1] == '\n' || src[vhi - 1] == '\r') { vhi -= 1 }
+			vhi := trim_eol_end(src, colon + 1, it.v_hi)
 			if aerr := push_owned_splice(splices, owned, colon + 1, vhi, buf, it.vn); aerr != nil {
 				return false, ops_write.Error(aerr)
 			}
@@ -429,7 +471,7 @@ build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Fa
 		}
 	}
 
-	if (id == .Json5 || fam == .Yaml) && it.is_member && eff_lo <= it.k_lo && (style.has_key_quote || style.has_quote) && it.k_hi > it.k_lo {
+	if (id == .Json5 || fam == .Yaml) && it.is_member && eff_lo <= it.k_lo && (style.key_quote != .Default || style.quote != .Default) && it.k_hi > it.k_lo {
 		kbuf, kerr := make([dynamic]u8, 0, int(it.k_hi - it.k_lo) + 4, scratch)
 		if kerr != nil { return false, ops_write.Error(kerr) }
 		pushed_k := false
@@ -455,7 +497,7 @@ build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Fa
 
 	if it.is_member && eff_lo <= it.k_hi && it.k_hi < it.v_lo && only_colon_and_ws(src[it.k_hi:it.v_lo]) {
 		sep_slice := src[it.k_hi:it.v_lo]
-		if style.align_col > 0 && !style.align_is_op && bytes.index_byte(src[it.k_lo:it.v_lo], '\n') < 0 {
+		if style.align_col > 0 && bytes.index_byte(src[it.k_lo:it.v_lo], '\n') < 0 {
 			pad := max(1, style.align_col - (line_byte_col(src, it.k_hi) + 1))
 			sbuf, serr := make([dynamic]u8, 0, pad + 1, scratch)
 			if serr != nil { return false, ops_write.Error(serr) }
@@ -481,21 +523,10 @@ build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Fa
 	}
 
 	val_indent := transmute([]u8)edit.line_indent(src, it.v_lo) if (it.is_member && it.k_hi < it.v_lo && bytes.index_byte(src[it.k_hi:it.v_lo], '\n') >= 0) else base_indent
-	buf, buf_err := make([dynamic]u8, 0, len(trimmed) + 32, scratch)
-	if buf_err != nil { return false, ops_write.Error(buf_err) }
-	pushed := false
-	defer if !pushed { delete(buf) }
-	if rerr := reindent_lines(&buf, fam, trimmed, val_indent, style.eol, false); rerr != nil {
-		return false, ops_write.Error(rerr)
+	vhi := trim_eol_end(src, it.v_lo, it.v_hi) if fam == .Yaml else it.v_hi
+	if rerr := reindent_and_push_splice(splices, owned, it.v_lo, vhi, it.vn, fam, trimmed, val_indent, style, false, scratch); rerr != nil {
+		return false, rerr
 	}
-	vhi := it.v_hi
-	if fam == .Yaml {
-		for vhi > it.v_lo && (src[vhi - 1] == '\n' || src[vhi - 1] == '\r') { vhi -= 1 }
-	}
-	if aerr := push_owned_splice(splices, owned, it.v_lo, vhi, buf, it.vn); aerr != nil {
-		return false, ops_write.Error(aerr)
-	}
-	pushed = true
 	return true, nil
 }
 
@@ -503,8 +534,7 @@ build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Fa
 build_standalone_item_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Family, it: Range_Item, ro: tape.Options, wopts: ops_write.Options, style: Range_Style, splices: ^[dynamic]edit.Splice, owned: ^[dynamic][dynamic]u8, dropped: ^tape.Facts, scratch: runtime.Allocator) -> (ok: bool, err: Format_Error) {
 	src := doc.src
 	lo := it.item_lo
-	hi := it.item_hi
-	for hi > lo && (src[hi - 1] == '\n' || src[hi - 1] == '\r') { hi -= 1 }
+	hi := trim_eol_end(src, lo, it.item_hi)
 	if hi <= lo { return false, nil }
 	base_indent := transmute([]u8)edit.line_indent(src, lo)
 
@@ -515,13 +545,13 @@ build_standalone_item_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_I
 		if berr != nil { return false, ops_write.Error(berr) }
 		pushed := false
 		defer if !pushed { delete(buf) }
-		emit_num :: proc(b: ^[dynamic]u8, k, v, base: []u8, align_col: int, align_op: bool, s: runtime.Allocator) -> runtime.Allocator_Error {
+		emit_num :: proc(b: ^[dynamic]u8, k, v, base: []u8, align_col: int, s: runtime.Allocator) -> runtime.Allocator_Error {
 			append(b, ..k) or_return
 			append(b, " = ") or_return
 			append(b, ..v) or_return
-			return apply_member_alignment(b, base, align_col, true, s) if (align_col > 0 && align_op) else nil
+			return apply_member_alignment(b, base, align_col, s) if align_col > 0 else nil
 		}
-		if aerr := emit_num(&buf, src[it.k_lo:it.k_hi], src[it.v_lo:hi], base_indent, style.align_col, style.align_is_op, scratch); aerr != nil {
+		if aerr := emit_num(&buf, src[it.k_lo:it.k_hi], src[it.v_lo:hi], base_indent, style.align_col, scratch); aerr != nil {
 			return false, ops_write.Error(aerr)
 		}
 		if aerr := push_owned_splice(splices, owned, lo, hi, buf, it.vn); aerr != nil {
@@ -540,13 +570,11 @@ build_standalone_item_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_I
 	if werr != nil { return false, nil }
 	defer delete(raw_fmt, scratch)
 	dropped^ += sub_drop
-	trimmed := trim_trailing_eols(raw_fmt)
-	fmt_buf, fb_err := make([dynamic]u8, len(trimmed), scratch)
+	fmt_buf, fb_err := clone_trimmed_buf(raw_fmt, scratch)
 	if fb_err != nil { return false, ops_write.Error(fb_err) }
 	defer delete(fmt_buf)
-	copy(fmt_buf[:], trimmed)
 
-	if fam == .Toml && (style.has_quote || style.has_key_quote) {
+	if fam == .Toml && (style.quote != .Default || style.key_quote != .Default) {
 		if qerr := normalize_quotes(&fmt_buf, id, fam, style, wopts.ascii, false, scratch); qerr != nil {
 			return false, ops_write.Error(qerr)
 		}
@@ -557,13 +585,11 @@ build_standalone_item_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_I
 			val_at := eq + 1
 			for val_at < len(fmt_buf) && is_hws(fmt_buf[val_at]) { val_at += 1 }
 			if val_at < len(fmt_buf) && (fmt_buf[val_at] == '[' || (fmt_buf[val_at] == '{' && id == .Toml_1_1)) {
-				le := edit.next_line(src, hi)
-				for le > hi && (src[le - 1] == '\n' || src[le - 1] == '\r') { le -= 1 }
-				if bytes.index_byte(src[it.v_lo:hi], '\n') >= 0 || line_byte_col(src, lo) + utf8_cols(fmt_buf[:]) + utf8_cols(src[hi:le]) > 80 {
+				if !fits_inline_80(src, lo, it.v_lo, hi, fmt_buf[:]) {
 					vs, verr := make([dynamic]u8, len(fmt_buf) - val_at, scratch)
 					if verr != nil { return false, ops_write.Error(verr) }
 					copy(vs[:], fmt_buf[val_at:])
-					br := break_inline_container(&vs, fam, style.indent_char, style.indent_width, "\n", style.trailing_comma, scratch)
+					br := break_inline_container(&vs, fam, style, scratch)
 					if br != nil {
 						delete(vs)
 						return false, ops_write.Error(br)
@@ -583,22 +609,10 @@ build_standalone_item_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_I
 			return false, ops_write.Error(terr)
 		}
 	}
-	buf, buf_err := make([dynamic]u8, 0, len(fmt_buf) + 32, scratch)
-	if buf_err != nil { return false, ops_write.Error(buf_err) }
-	pushed := false
-	defer if !pushed { delete(buf) }
-	if rerr := reindent_lines(&buf, fam, fmt_buf[:], base_indent, style.eol, false); rerr != nil {
-		return false, ops_write.Error(rerr)
+	align_eq := .Align_Eq in RANGE_SYNTAX[fam] && style.align_col > 0
+	if rerr := reindent_and_push_splice(splices, owned, lo, hi, it.vn, fam, fmt_buf[:], base_indent, style, align_eq, scratch); rerr != nil {
+		return false, rerr
 	}
-	if .Align_Eq in RANGE_SYNTAX[fam] && style.align_col > 0 && style.align_is_op {
-		if aerr := apply_member_alignment(&buf, base_indent, style.align_col, true, scratch); aerr != nil {
-			return false, ops_write.Error(aerr)
-		}
-	}
-	if aerr := push_owned_splice(splices, owned, lo, hi, buf, it.vn); aerr != nil {
-		return false, ops_write.Error(aerr)
-	}
-	pushed = true
 	return true, nil
 }
 
@@ -608,39 +622,38 @@ format_whole_doc :: proc(doc: ^tape.Document, src: []u8, sp: Spec, wopts: ops_wr
 	whole.node = tape.ROOT
 	wbytes, wdrop, werr := write(doc, sp, whole, allocator)
 	if werr != nil { return nil, wdrop, werr }
-	if eol == "\r\n" {
-		crlf, cerr := make([dynamic]u8, 0, len(wbytes) + 16, allocator)
-		if cerr != nil {
-			delete(wbytes, allocator)
-			return nil, wdrop, ops_write.Error(cerr)
+	need_crlf := eol == "\r\n"
+	need_nl := len(src) > 0 && src[len(src) - 1] == '\n' && (len(wbytes) == 0 || wbytes[len(wbytes) - 1] != '\n')
+	if !need_crlf && !need_nl {
+		return wbytes, wdrop, nil
+	}
+	defer delete(wbytes, allocator)
+	extra := len(eol) if need_nl else 0
+	if need_crlf {
+		for ch, idx in wbytes {
+			if ch == '\n' && (idx == 0 || wbytes[idx - 1] != '\r') { extra += 1 }
 		}
-		convert :: proc(out: ^[dynamic]u8, b: []u8) -> runtime.Allocator_Error {
-			for ch, idx in b {
-				if ch == '\n' && (idx == 0 || b[idx - 1] != '\r') { append(out, '\r') or_return }
-				append(out, ch) or_return
+	}
+	out, aerr := make([]u8, len(wbytes) + extra, allocator)
+	if aerr != nil { return nil, wdrop, ops_write.Error(aerr) }
+	w := 0
+	if need_crlf {
+		for ch, idx in wbytes {
+			if ch == '\n' && (idx == 0 || wbytes[idx - 1] != '\r') {
+				out[w] = '\r'
+				w += 1
 			}
-			return nil
+			out[w] = ch
+			w += 1
 		}
-		if aerr := convert(&crlf, wbytes); aerr != nil {
-			delete(crlf)
-			delete(wbytes, allocator)
-			return nil, wdrop, ops_write.Error(aerr)
-		}
-		delete(wbytes, allocator)
-		wbytes = crlf[:]
+	} else {
+		copy(out, wbytes)
+		w = len(wbytes)
 	}
-	if len(src) > 0 && src[len(src) - 1] == '\n' && (len(wbytes) == 0 || wbytes[len(wbytes) - 1] != '\n') {
-		with_nl, aerr := make([]u8, len(wbytes) + len(eol), allocator)
-		if aerr != nil {
-			delete(wbytes, allocator)
-			return nil, wdrop, ops_write.Error(aerr)
-		}
-		copy(with_nl, wbytes)
-		copy(with_nl[len(wbytes):], eol)
-		delete(wbytes, allocator)
-		wbytes = with_nl
+	if need_nl {
+		copy(out[w:], eol)
 	}
-	return wbytes, wdrop, nil
+	return out, wdrop, nil
 }
 
 // Formats only the minimal syntax node(s) covering the 1-based line:col range `rng`
@@ -675,10 +688,9 @@ format_range :: proc(src: []u8, sp: Spec, rng: Range_Spec, ro := tape.Options{},
 	}
 	if eff_lo >= eff_hi { return clone_src(src, {}, allocator) }
 
-	eol := edit.detect_eol(src)
 	root_lo, root_hi, has_root_span := edit.node_byte_span(&doc, tape.ROOT)
 	if has_root_span && root_hi > root_lo && eff_lo <= root_lo && eff_hi >= root_hi {
-		wbytes, wdrop, werr := format_whole_doc(&doc, src, sp, wopts, eol, allocator)
+		wbytes, wdrop, werr := format_whole_doc(&doc, src, sp, wopts, edit.detect_eol(src), allocator)
 		return wbytes, wdrop, .None, werr
 	}
 
@@ -801,10 +813,6 @@ format_range :: proc(src: []u8, sp: Spec, rng: Range_Spec, ro := tape.Options{},
 	cur_in_flow := e.family == .Yaml && cur != tape.ROOT && tape.style(&doc, cur) == .Flow
 	all_spliced := true
 	for it in targets {
-		if it.vn == tape.ROOT {
-			all_spliced = false
-			break
-		}
 		sok: bool
 		serr: Format_Error
 		if .Value_Splice in RANGE_SYNTAX[e.family] {
@@ -825,8 +833,7 @@ format_range :: proc(src: []u8, sp: Spec, rng: Range_Spec, ro := tape.Options{},
 			if !is_hcl_heredoc {
 				if c_lo, c_hi, cok := edit.node_byte_span(&doc, cur); cok && c_hi > c_lo + 1 && c_hi <= u64(len(src)) && (src[c_hi - 1] == ']' || src[c_hi - 1] == '}') && bytes.index_byte(src[c_lo:c_hi], '\n') >= 0 {
 					if hc, vs := container_has_trailing_comma(&doc, e.family, cur); vs && !hc {
-						last_end := last_t.item_hi
-						for last_end > 0 && (src[last_end - 1] == '\n' || src[last_end - 1] == '\r') { last_end -= 1 }
+						last_end := trim_eol_end(src, 0, last_t.item_hi)
 						if last_end <= c_hi && last_end >= env_lo {
 							if _, aerr := append(&splices, edit.Splice{lo = last_end, hi = last_end, text = transmute([]u8)string(","), seq = len(splices), base_node = cur_last_child}); aerr != nil {
 								return nil, dropped, .None, ops_write.Error(aerr)

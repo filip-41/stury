@@ -575,12 +575,7 @@ unmarshal_agrees_with_the_build :: proc(t: ^testing.T) {
 		bad := testkit.mutate(src)
 		testkit.unmarshal_agrees(t, cbor.reads(.Cbor), cbor.as(.Cbor), read_value, bad, {}, "mutated", &a)
 	}
-	rows := [?]string {
-		"a201020304", "a26161016162820203", "826161a161626163", "a56161614161626142616361436164614461656145",
-		"5f42010243030405ff", "7f657374726561646d696e67ff", "9fff", "9f018202039f0405ffff", "9f01820203820405ff",
-		"83018202039f0405ff", "83019f0203ff820405", "bf61610161629f0203ffff", "826161bf61626163ff", "bf6346756ef563416d7421ff",
-	}
-	for r in rows {
+	for r in APPENDIX_A_CONTAINERS {
 		testkit.unmarshal_agrees(t, cbor.reads(.Cbor), cbor.as(.Cbor), read_value, testkit.hex(r), {}, r, &a)
 	}
 	testing.expectf(t, a.read > 50 && a.refused > 50, "%v", a)

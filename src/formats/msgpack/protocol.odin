@@ -21,7 +21,7 @@ opened :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, a: hoo
 			r = pass_over(w, start, d)
 		case .Rest:
 			#assert(size_of(Walk(S, H, LAX, C)) == size_of(Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS | C & WINDOWS)))
-			step_again(w)
+			binary.step_again(w)
 			when .Windows in C {
 				if s := w.piece[0]; s != nil {
 					s.skip_open = true
@@ -58,7 +58,7 @@ opened :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, a: hoo
 
 @(private = "file", cold)
 pass_over :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), start, d: u64) -> hook.Walk_Result {
-	step_again(w)
+	binary.step_again(w)
 	return judge_item(w, start, d, 0, 0)
 }
 
@@ -151,25 +151,9 @@ keep_through :: #force_no_inline proc "contextless" ($Inner: typeid, $of: proc "
 	return binary.keep_through(w, (^IW)(w), Inner, LAX, C, IC, of, go, start, d, hs, d0, top0, again)
 }
 
-@(private = "file")
-step_again :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C)) {
-	when LAX {
-		w.steps[0] += 1
-	}
-}
-
 @(private)
-walk_again :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: []u8, lo: u64, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
-	_ = src
+walk_again :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo: u64, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	#assert(.Rooms not_in C)
 	go :: #force_inline proc "contextless" (w: ^Walk(S, H, LAX, C), i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result { return run(w, i, d, top, hs, on) }
 	return binary.walk_again(w, Level, REWALK_LEVELS, MAX_LEVELS, lo, regs, go)
-}
-
-@(private)
-deepen :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), hs: ^hook.Regs, at: u64) -> u8 {
-	r := hs^
-	k := hook.deepen(w, &r, int(r.c), at)
-	hs^ = r
-	return k
 }

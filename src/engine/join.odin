@@ -13,7 +13,6 @@ Aux_Source :: struct {
 	opts:            tape.Options,
 	framing:         Framing,
 	index_by_key:    string,
-	group_dups:      bool,
 	has_max_records: bool,
 	max_records:     u64,
 }
@@ -33,16 +32,12 @@ Aux_Member :: struct {
 Aux_Binding :: struct {
 	name:           string,
 	spec:           Spec,
-	framing:        Framing,
-	demand_mode:    query.Demand_Mode,
 	kind:           Aux_Kind,
 	index_key:      string,
-	group_dups:     bool,
 	doc:            tape.Document,
 	docs:           []tape.Document,
-	blocks:         []tape.Worker_Record_Block, // backing bump slabs for `docs` when `docs_in_blocks` is true
-	docs_in_blocks: bool,
-	members:        []Aux_Member,
+	blocks:     []tape.Worker_Record_Block, // backing bump slabs for `docs` when non-empty
+	members:    []Aux_Member,
 	partial:        bool,
 	records:        u64,
 	allocator:      runtime.Allocator,
@@ -60,14 +55,11 @@ Aux_Load_Result :: struct {
 }
 
 Join_Eval_Doc_Proc :: #type proc(ctx: rawptr, aux: ^Aux_Set, doc: ^tape.Document, meta: Record_Meta, emit: Emitter) -> Exec_Error
-Join_Pred_Doc_Proc :: #type proc(ctx: rawptr, aux: ^Aux_Set, doc: ^tape.Document, meta: Record_Meta) -> (matched: bool, err: Exec_Error)
 
 Join_Exec_Options :: struct {
 	exec:     Exec_Options,
 	route:    Route_Options,
 	aux_eval: Join_Eval_Doc_Proc,
-	aux_each: Join_Eval_Doc_Proc,
-	aux_pred: Join_Pred_Doc_Proc,
 	aux_ctx:  rawptr,
 }
 
@@ -128,9 +120,7 @@ aux_binding_to_value :: proc(b: ^Aux_Binding, h: ^query.Heap) -> (val: query.Val
 		return query.NULL, .Ok
 	}
 	raw_val := query.NULL
-	switch b.kind {
-	case .None:
-		return query.NULL, .Ok
+	#partial switch b.kind {
 	case .Single_Doc:
 		raw_val = query.make_array(h, 0) or_return if len(b.doc.nodes) == 0 else query.document_value(h, b.doc, owned = false) or_return
 	case .Record_Array:
@@ -169,14 +159,11 @@ aux_binding_to_value :: proc(b: ^Aux_Binding, h: ^query.Heap) -> (val: query.Val
 			}
 		}
 	}
-	if b.index_key == "" {
+	if b.index_key == "" || (query.type_of(raw_val) != .Array && query.type_of(raw_val) != .Object) {
 		return raw_val, .Ok
 	}
 	defer query.release(h, raw_val)
-	if query.type_of(raw_val) != .Array && query.type_of(raw_val) != .Object {
-		return query.retain(raw_val), .Ok
-	}
-	return query.index_by_field(h, raw_val, b.index_key, b.group_dups)
+	return query.index_by_field(h, raw_val, b.index_key)
 }
 
 @(require_results)
@@ -185,13 +172,7 @@ aux_binding_hash_index :: proc(b: ^Aux_Binding, h: ^query.Heap, key_field := "")
 		return {}, .Error
 	}
 	field := key_field if key_field != "" else b.index_key
-	if b.kind == .None || (b.kind == .Single_Doc && len(b.doc.nodes) == 0) {
-		empty_idx: query.Hash_Index
-		query.hash_index_init(&empty_idx, h)
-		_ = query.hash_index_seal(&empty_idx)
-		return empty_idx, .Ok
-	}
-	if b.kind == .Single_Doc {
+	if b.kind == .Single_Doc && len(b.doc.nodes) > 0 {
 		coll := query.document_value(h, b.doc, owned = false) or_return
 		defer query.release(h, coll)
 		if field == "" {
@@ -239,31 +220,20 @@ execute_with_sources :: proc(
 
 	eff := opts.exec
 	eff.allocator = alloc
-	adapter: ^Join_Exec_Adapter
+	adapter: Join_Exec_Adapter
 
-	if opts.aux_eval != nil || opts.aux_each != nil || opts.aux_pred != nil {
-		aerr: runtime.Allocator_Error
-		adapter, aerr = new(Join_Exec_Adapter, alloc)
-		if aerr != nil {
-			return {err = .No_Memory, read_err = aerr}, {err = .No_Memory, read_err = aerr}
-		}
+	if opts.aux_eval != nil {
 		has_workers := opts.exec.workers.init != nil
 		eval_parent := opts.exec.eval_ctx if opts.exec.eval_ctx != nil else opts.aux_ctx
-		each_parent := opts.exec.eval_each_ctx if opts.exec.eval_each_ctx != nil else opts.aux_ctx
-		pred_parent := opts.exec.pred_ctx if opts.exec.pred_ctx != nil else opts.aux_ctx
 
-		adapter^ = {
+		adapter = {
 			user_workers       = opts.exec.workers,
 			user_spine_collect = opts.exec.spine_collect,
-			user_spine_reduce  = opts.exec.spine_reduce,
-			user_spine_ctx     = eval_parent,
 			alloc              = alloc,
-			eval_slot          = {hdr = {aux = &aux_set, user_ctx = eval_parent, aux_eval = opts.aux_eval}, adapter = adapter, parent_ctx = eval_parent, use_workers = has_workers, raw_eval = opts.exec.eval},
-			each_slot          = {hdr = {aux = &aux_set, user_ctx = each_parent, aux_each = opts.aux_each}, adapter = adapter, parent_ctx = each_parent, use_workers = has_workers, raw_eval = opts.exec.eval_each},
-			pred_slot          = {hdr = {aux = &aux_set, user_ctx = pred_parent, aux_pred = opts.aux_pred}, adapter = adapter, parent_ctx = pred_parent, use_workers = has_workers && opts.exec.pred_ctx == nil},
+			eval_slot          = {hdr = {aux = &aux_set, user_ctx = eval_parent, aux_eval = opts.aux_eval}, adapter = &adapter},
 		}
-		thread_safe_user := opts.exec.eval_ctx_thread_safe || opts.aux_ctx == nil || has_workers
-		r_opts.serial_eval_ctx = r_opts.serial_eval_ctx || !thread_safe_user || (opts.exec.pred_ctx != nil && !opts.exec.eval_ctx_thread_safe)
+		thread_safe_user := opts.exec.eval_ctx_thread_safe || eval_parent == nil || has_workers
+		r_opts.serial_eval_ctx = r_opts.serial_eval_ctx || !thread_safe_user
 
 		if has_workers {
 			eff.workers = {
@@ -272,38 +242,29 @@ execute_with_sources :: proc(
 				merge       = join_worker_merge if opts.exec.workers.merge != nil else nil,
 				on_fallback = join_worker_on_fallback if opts.exec.workers.on_fallback != nil else nil,
 			}
+			// `join_worker_init` expects `^Bridge_Slot`; prevent raw `eval_each` from receiving wrapped workers.
+			eff.eval_each = nil
 		} else {
 			eff.eval_ctx_thread_safe = thread_safe_user
-			if opts.exec.workers.on_fallback != nil && (opts.aux_eval != nil) {
+			if opts.exec.workers.on_fallback != nil {
 				eff.workers.on_fallback = join_worker_on_fallback
 			}
 		}
-		if opts.aux_eval != nil || (has_workers && opts.exec.eval != nil) {
-			eff.eval, eff.eval_ctx = join_eval_bridge, &adapter.eval_slot
-		}
-		if opts.aux_each != nil || (has_workers && opts.exec.eval_each != nil) {
-			eff.eval_each, eff.eval_each_ctx = join_each_bridge, &adapter.each_slot
-		}
-		if opts.aux_pred != nil {
-			eff.pred_eval, eff.pred_ctx = join_pred_bridge, &adapter.pred_slot
-		}
-		if opts.exec.spine_collect != nil && eff.eval_ctx == &adapter.eval_slot {
+		eff.eval, eff.eval_ctx = join_eval_bridge, &adapter.eval_slot
+		if opts.exec.spine_collect != nil {
 			eff.spine_collect = join_spine_collect_bridge
 		}
-		if opts.exec.spine_reduce != nil && eff.eval_ctx == &adapter.eval_slot {
-			eff.spine_reduce = join_spine_reduce_bridge
-		}
 	}
-	defer if adapter != nil {
-		fini := adapter.user_workers.fini
-		destroy_slot_serial_ctx(&adapter.eval_slot, fini)
-		destroy_slot_serial_ctx(&adapter.each_slot, fini)
-		destroy_slot_serial_ctx(&adapter.pred_slot, fini)
-		free(adapter, alloc)
-	}
+	defer destroy_slot_serial_ctx(&adapter.eval_slot, adapter.user_workers.fini)
 
 	dec := decide(plan, spec, framing, r_opts)
-	return execute(plan, &dec, src, eff), {}
+	exec_res := execute(plan, &dec, src, eff)
+	if exec_res.err == .None && adapter.eval_slot.serial_ready && adapter.user_workers.merge != nil {
+		if merr := adapter.user_workers.merge(adapter.eval_slot.hdr.user_ctx, 0, adapter.eval_slot.serial_ctx); merr != .None {
+			exec_res.err = merr
+		}
+	}
+	return exec_res, {}
 }
 
 // ---- Adapter hooks for `execute_with_sources`
@@ -313,8 +274,6 @@ Bridge_Header :: struct {
 	aux:       ^Aux_Set,
 	user_ctx:  rawptr,
 	aux_eval:  Join_Eval_Doc_Proc,
-	aux_each:  Join_Eval_Doc_Proc,
-	aux_pred:  Join_Pred_Doc_Proc,
 	is_worker: bool,
 }
 
@@ -322,22 +281,15 @@ Bridge_Header :: struct {
 Bridge_Slot :: struct {
 	using hdr:    Bridge_Header,
 	adapter:      ^Join_Exec_Adapter,
-	parent_ctx:   rawptr,
-	raw_eval:     Eval_Doc_Proc,
 	serial_ctx:   rawptr,
 	serial_ready: bool,
-	use_workers:  bool,
 }
 
 @(private = "file")
 Join_Exec_Adapter :: struct {
 	eval_slot:          Bridge_Slot,
-	each_slot:          Bridge_Slot,
-	pred_slot:          Bridge_Slot,
 	user_workers:       Worker_Hooks,
 	user_spine_collect: Spine_Collect_Proc,
-	user_spine_reduce:  Spine_Reduce_Proc,
-	user_spine_ctx:     rawptr,
 	alloc:              runtime.Allocator,
 }
 
@@ -354,11 +306,11 @@ slot_effective_user_ctx :: proc(h: ^Bridge_Header) -> rawptr {
 		return h.user_ctx
 	}
 	slot := (^Bridge_Slot)(h)
-	if !slot.use_workers || slot.adapter == nil || slot.adapter.user_workers.init == nil {
-		return slot.parent_ctx
+	if slot.adapter == nil || slot.adapter.user_workers.init == nil {
+		return slot.hdr.user_ctx
 	}
 	if !slot.serial_ready {
-		slot.serial_ctx = slot.adapter.user_workers.init(slot.parent_ctx, 0, slot.adapter.alloc)
+		slot.serial_ctx = slot.adapter.user_workers.init(slot.hdr.user_ctx, 0, slot.adapter.alloc)
 		slot.serial_ready = true
 	}
 	return slot.serial_ctx
@@ -368,7 +320,7 @@ slot_effective_user_ctx :: proc(h: ^Bridge_Header) -> rawptr {
 destroy_slot_serial_ctx :: proc(slot: ^Bridge_Slot, fini: proc(parent_ctx: rawptr, worker_idx: int, worker_ctx: rawptr)) {
 	if slot.serial_ready {
 		if fini != nil {
-			fini(slot.parent_ctx, 0, slot.serial_ctx)
+			fini(slot.hdr.user_ctx, 0, slot.serial_ctx)
 		}
 		slot.serial_ctx, slot.serial_ready = nil, false
 	}
@@ -383,7 +335,7 @@ join_worker_init :: proc(parent_ctx: rawptr, worker_idx: int, alloc: runtime.All
 	}
 	ws^ = {hdr = slot.hdr, slot = slot, alloc = alloc}
 	ws.hdr.is_worker = true
-	ws.hdr.user_ctx = slot.adapter.user_workers.init(slot.parent_ctx, worker_idx, alloc)
+	ws.hdr.user_ctx = slot.adapter.user_workers.init(slot.hdr.user_ctx, worker_idx, alloc)
 	return ws
 }
 
@@ -394,7 +346,7 @@ join_worker_fini :: proc(_: rawptr, worker_idx: int, worker_ctx: rawptr) {
 		return
 	}
 	if fini := ws.slot.adapter.user_workers.fini; fini != nil {
-		fini(ws.slot.parent_ctx, worker_idx, ws.hdr.user_ctx)
+		fini(ws.slot.hdr.user_ctx, worker_idx, ws.hdr.user_ctx)
 	}
 	free(ws, ws.alloc)
 }
@@ -406,7 +358,7 @@ join_worker_merge :: proc(_: rawptr, worker_idx: int, worker_ctx: rawptr) -> Exe
 		return .No_Memory
 	}
 	if merge := ws.slot.adapter.user_workers.merge; merge != nil {
-		return merge(ws.slot.parent_ctx, worker_idx, ws.hdr.user_ctx)
+		return merge(ws.slot.hdr.user_ctx, worker_idx, ws.hdr.user_ctx)
 	}
 	return .None
 }
@@ -418,65 +370,27 @@ join_worker_on_fallback :: proc(parent_ctx: rawptr, discard_file_idx: int, disca
 		return
 	}
 	if on_fb := slot.adapter.user_workers.on_fallback; on_fb != nil {
-		on_fb(slot.parent_ctx, discard_file_idx, discard_from_lo)
+		on_fb(slot.hdr.user_ctx, discard_file_idx, discard_from_lo)
 	}
-}
-
-@(private = "file")
-join_bridge_run :: proc(ctx: rawptr, doc: ^tape.Document, meta: Record_Meta, emit: Emitter, use_each: bool) -> Exec_Error {
-	if ctx == nil {
-		return .No_Memory
-	}
-	h := (^Bridge_Header)(ctx)
-	uctx := slot_effective_user_ctx(h)
-	if aux_fn := h.aux_each if use_each else h.aux_eval; aux_fn != nil {
-		return aux_fn(uctx, h.aux, doc, meta, emit)
-	}
-	raw_eval := (^Bridge_Slot)(ctx).raw_eval if !h.is_worker else (^Join_Worker_Ctx)(ctx).slot.raw_eval
-	return raw_eval(uctx, doc, meta, emit) if raw_eval != nil else .Unsupported
 }
 
 @(private = "file")
 join_eval_bridge :: proc(ctx: rawptr, doc: ^tape.Document, meta: Record_Meta, emit: Emitter) -> Exec_Error {
-	return join_bridge_run(ctx, doc, meta, emit, false)
-}
-
-@(private = "file")
-join_each_bridge :: proc(ctx: rawptr, doc: ^tape.Document, meta: Record_Meta, emit: Emitter) -> Exec_Error {
-	return join_bridge_run(ctx, doc, meta, emit, true)
-}
-
-@(private = "file")
-join_pred_bridge :: proc(ctx: rawptr, doc: ^tape.Document, meta: Record_Meta) -> (matched: bool, err: Exec_Error) {
 	if ctx == nil {
-		return false, .Unsupported
+		return .No_Memory
 	}
 	h := (^Bridge_Header)(ctx)
-	if h.aux_pred == nil {
-		return false, .Unsupported
-	}
-	return h.aux_pred(slot_effective_user_ctx(h), h.aux, doc, meta)
-}
-
-@(private = "file")
-join_spine_bridge_run :: proc(ctx: rawptr, doc: ^tape.Document, item_outputs: [][]u8, emit: Emitter, is_reduce: bool) -> Exec_Error {
-	if ctx == nil {
-		return .Unsupported
-	}
-	slot := (^Bridge_Slot)(ctx)
-	if slot.adapter == nil {
-		return .Unsupported
-	}
-	cb := slot.adapter.user_spine_reduce if is_reduce else slot.adapter.user_spine_collect
-	return cb(slot.adapter.user_spine_ctx, doc, item_outputs, emit) if cb != nil else .Unsupported
+	return h.aux_eval(slot_effective_user_ctx(h), h.aux, doc, meta, emit) if h.aux_eval != nil else .Unsupported
 }
 
 @(private = "file")
 join_spine_collect_bridge :: proc(ctx: rawptr, doc: ^tape.Document, item_outputs: [][]u8, emit: Emitter) -> Exec_Error {
-	return join_spine_bridge_run(ctx, doc, item_outputs, emit, false)
-}
-
-@(private = "file")
-join_spine_reduce_bridge :: proc(ctx: rawptr, doc: ^tape.Document, item_outputs: [][]u8, emit: Emitter) -> Exec_Error {
-	return join_spine_bridge_run(ctx, doc, item_outputs, emit, true)
+	if ctx == nil {
+		return .Unsupported
+	}
+	slot := (^Bridge_Slot)(ctx)
+	if slot.adapter == nil || slot.adapter.user_spine_collect == nil {
+		return .Unsupported
+	}
+	return slot.adapter.user_spine_collect(slot.hdr.user_ctx, doc, item_outputs, emit)
 }

@@ -27,7 +27,7 @@ VALUE_DOC_FORMAT := tape.Format {
 	name      = "values",
 	id        = 0,
 	options   = .None,
-	facts     = tape.COMMENTS + VD_READONLY_FACTS + {.Attribute, .Tag, .Tag_Number, .Style, .Anchor, .Alias},
+	facts     = tape.COMMENTS + VD_READONLY_FACTS + {.Attribute, .Tag, .Tag_Number, .Style, .Anchor, .Alias, .Formula, .Link, .Template_Syntax},
 	caps      = {},
 	dups      = .Last,
 	number    = docbuf.extended_number,
@@ -36,60 +36,51 @@ VALUE_DOC_FORMAT := tape.Format {
 }
 
 @(private = "file")
-vd_non_finite_f64 :: proc "contextless" (v: query.Value) -> (f: f64, non_finite: bool) {
+vd_live_base :: proc "contextless" (v: query.Value) -> (base: ^tape.Document, bn: tape.Node_Index, ok: bool) {
 	#partial switch v.kind {
-	case .Double:
-		if math.is_nan(v.f) || math.is_inf(v.f) {
-			return v.f, true
-		}
 	case .Node:
 		if d := (^query.Doc_Block)(v.p); d != nil {
-			if n, ok := tape.node_number(&d.doc, tape.Node_Index(v.n)); ok && n.kind == .Float {
-				f = transmute(f64)n.bits
-				if math.is_nan(f) || math.is_inf(f) {
-					return f, true
+			return &d.doc, tape.Node_Index(v.n), true
+		}
+	case .Overlay:
+		if ob := (^query.Overlay_Block)(v.p); ob != nil && ob.ov != nil && ob.ov.base != nil {
+			if en, nok := edit.get_node_by_idx(ob.ov, v.n); nok {
+				if idx := edit.node_base_container(en); idx != tape.NO_NODE {
+					return ob.ov.base, idx, true
 				}
 			}
 		}
-	case .Overlay:
+	}
+	return nil, tape.NO_NODE, false
+}
+
+@(private = "file")
+vd_non_finite_f64 :: proc "contextless" (v: query.Value) -> (f: f64, non_finite: bool) {
+	if v.kind == .Double {
+		if math.is_nan(v.f) || math.is_inf(v.f) {
+			return v.f, true
+		}
+		return 0, false
+	}
+	if v.kind == .Overlay {
 		if ob := (^query.Overlay_Block)(v.p); ob != nil && ob.ov != nil {
-			if en, ok := edit.get_node_by_idx(ob.ov, v.n); ok {
-				if en.state == .Replaced {
-					if en.val.kind == .Float && (math.is_nan(en.val.f) || math.is_inf(en.val.f)) {
-						return en.val.f, true
-					}
-				} else if bn := edit.node_base_container(en); bn != tape.NO_NODE && ob.ov.base != nil {
-					if n, nok := tape.node_number(ob.ov.base, bn); nok && n.kind == .Float {
-						f = transmute(f64)n.bits
-						if math.is_nan(f) || math.is_inf(f) {
-							return f, true
-						}
-					}
+			if en, ok := edit.get_node_by_idx(ob.ov, v.n); ok && en.state == .Replaced && en.val.kind == .Float {
+				if math.is_nan(en.val.f) || math.is_inf(en.val.f) {
+					return en.val.f, true
 				}
+				return 0, false
+			}
+		}
+	}
+	if base, bn, ok := vd_live_base(v); ok {
+		if n, nok := tape.node_number(base, bn); nok && n.kind == .Float {
+			f = transmute(f64)n.bits
+			if math.is_nan(f) || math.is_inf(f) {
+				return f, true
 			}
 		}
 	}
 	return 0, false
-}
-
-@(private = "file")
-vd_date_name_kind :: proc "contextless" (name: string) -> tape.Date_Kind {
-	for dk in tape.Date_Kind.Datetime ..= tape.Date_Kind.Local_Time {
-		if name == tape.DATE_NAMES[dk] {
-			return dk
-		}
-	}
-	return .None
-}
-
-@(private = "file")
-vd_style_name_kind :: proc "contextless" (name: string) -> tape.Style {
-	for st in tape.Style.Plain ..= tape.Style.Implicit {
-		if name == tape.STYLE_NAMES[st] {
-			return st
-		}
-	}
-	return .None
 }
 
 @(private = "file")
@@ -188,13 +179,6 @@ value_to_document :: proc(
 		v := t.v
 		defer query.release(h, v)
 		may_facts := query.value_may_have_facts(v)
-		val_idx := tape.Node_Index(len(b.nodes) + (1 if t.k.kind != .Absent else 0))
-		if may_facts {
-			if ferr := append_comment_facts(h, v, val_idx, .Comment, &b); ferr != nil {
-				query.release(h, t.k)
-				return {}, ferr
-			}
-		}
 		if t.k.kind != .Absent {
 			ks := query.text_of(t.k)
 			if !utf8.valid_string(ks) {
@@ -220,10 +204,10 @@ value_to_document :: proc(
 		vt := query.type_of(v)
 		dk: tape.Date_Kind
 		if may_facts && vt == .String {
-			dk = vd_read_date_kind(h, v)
+			dk = query.value_date_kind(h, v)
 		}
 		if may_facts {
-			append_value_other_facts(h, v, val_idx, dk != .None, &b, &num_buf) or_return
+			append_value_other_facts(h, v, tape.Node_Index(len(b.nodes)), dk != .None, &b, &num_buf) or_return
 		}
 
 		switch vt {
@@ -306,6 +290,7 @@ value_to_document :: proc(
 
 			c, cs := query.cursor_open(h, v)
 			if cs != .Ok {
+				query.clear_error(h)
 				return {}, runtime.Allocator_Error.Out_Of_Memory
 			}
 			defer query.cursor_close(&c)
@@ -314,6 +299,7 @@ value_to_document :: proc(
 			for {
 				ck, cx, more, ns := query.cursor_next(h, &c)
 				if ns != .Ok {
+					query.clear_error(h)
 					return {}, runtime.Allocator_Error.Out_Of_Memory
 				}
 				if !more {
@@ -341,9 +327,11 @@ value_to_document :: proc(
 }
 
 @(private = "file")
-vd_read_fact_opt :: proc(h: ^query.Heap, v: query.Value, kind: tape.Fact_Kind, prev_tainted: bool) -> (res: query.Value, ok: bool, partial_skip: bool) {
+vd_read_fact_opt :: proc(h: ^query.Heap, v: query.Value, kind: tape.Fact_Kind) -> (res: query.Value, ok: bool, partial_skip: bool) {
+	prev_tainted := h.tainted
 	rv, st := query.fact_read(h, v, kind)
 	if h.tainted && !prev_tainted {
+		h.tainted = false
 		if st == .Ok {
 			query.release(h, rv)
 		}
@@ -361,21 +349,6 @@ vd_read_fact_opt :: proc(h: ^query.Heap, v: query.Value, kind: tape.Fact_Kind, p
 }
 
 @(private = "file")
-vd_read_date_kind :: proc(h: ^query.Heap, v: query.Value) -> tape.Date_Kind {
-	prev_tainted := h.tainted
-	defer if h.tainted && !prev_tainted {
-		h.tainted = prev_tainted
-	}
-	if tv, ok, _ := vd_read_fact_opt(h, v, .Tag, prev_tainted); ok {
-		defer query.release(h, tv)
-		if query.is_text(tv) {
-			return vd_date_name_kind(query.text_of(tv))
-		}
-	}
-	return .None
-}
-
-@(private = "file")
 append_comment_facts :: proc(
 	h: ^query.Heap,
 	v: query.Value,
@@ -383,11 +356,7 @@ append_comment_facts :: proc(
 	kind: tape.Fact_Kind,
 	b: ^docbuf.Buffer,
 ) -> ops_write.Error {
-	prev_tainted := h.tainted
-	defer if h.tainted && !prev_tainted {
-		h.tainted = prev_tainted
-	}
-	cv, ok, _ := vd_read_fact_opt(h, v, kind, prev_tainted)
+	cv, ok, _ := vd_read_fact_opt(h, v, kind)
 	if !ok {
 		return nil
 	}
@@ -438,23 +407,8 @@ append_comment_facts :: proc(
 
 @(private = "file")
 append_readonly_base_facts :: proc(v: query.Value, node: tape.Node_Index, b: ^docbuf.Buffer) -> runtime.Allocator_Error {
-	base: ^tape.Document
-	bn := tape.NO_NODE
-	#partial switch v.kind {
-	case .Node:
-		if d := (^query.Doc_Block)(v.p); d != nil {
-			base = &d.doc
-			bn = tape.Node_Index(v.n)
-		}
-	case .Overlay:
-		if ob := (^query.Overlay_Block)(v.p); ob != nil && ob.ov != nil && ob.ov.base != nil {
-			if en, ok := edit.get_node_by_idx(ob.ov, v.n); ok && en.state != .Replaced {
-				base = ob.ov.base
-				bn = edit.node_base_container(en)
-			}
-		}
-	}
-	if base == nil || (base.partial != nil && !base.partial.facts) || bn == tape.NO_NODE || (base.present & VD_READONLY_FACTS) == {} {
+	base, bn, ok := vd_live_base(v)
+	if !ok || (base.partial != nil && !base.partial.facts) || (base.present & VD_READONLY_FACTS) == {} {
 		return nil
 	}
 	for bf in tape.facts_of(base, bn) {
@@ -480,16 +434,12 @@ append_value_other_facts :: proc(
 	b: ^docbuf.Buffer,
 	num_buf: ^[dynamic]u8,
 ) -> ops_write.Error {
-	prev_tainted := h.tainted
-	defer if h.tainted && !prev_tainted {
-		h.tainted = prev_tainted
-	}
-
+	append_comment_facts(h, v, node, .Comment, b) or_return
 	append_comment_facts(h, v, node, .Comment_Inline, b) or_return
 	append_comment_facts(h, v, node, .Comment_Foot, b) or_return
 
 	// Attributes (`.&attr` / `.@attrs`).
-	if av, ok, skip := vd_read_fact_opt(h, v, .Attribute, prev_tainted); skip {
+	if av, ok, skip := vd_read_fact_opt(h, v, .Attribute); skip {
 		return nil
 	} else if ok {
 		defer query.release(h, av)
@@ -534,7 +484,7 @@ append_value_other_facts :: proc(
 
 	// Tag (string `.Tag` or numeric `.Tag_Number`, including wide tags via `Doc_Ext`).
 	if !date_emitted {
-		if tv, ok, skip := vd_read_fact_opt(h, v, .Tag, prev_tainted); skip {
+		if tv, ok, skip := vd_read_fact_opt(h, v, .Tag); skip {
 			return nil
 		} else if ok {
 			defer query.release(h, tv)
@@ -560,20 +510,20 @@ append_value_other_facts :: proc(
 	}
 
 	// Scalar/container `.Style`.
-	if sv, ok, skip := vd_read_fact_opt(h, v, .Style, prev_tainted); skip {
+	if sv, ok, skip := vd_read_fact_opt(h, v, .Style); skip {
 		return nil
 	} else if ok {
 		defer query.release(h, sv)
 		if query.is_text(sv) {
-			if st := vd_style_name_kind(query.text_of(sv)); st != .None {
+			if st, sok := query.style_named(query.text_of(sv)); sok {
 				docbuf.append_style(b, node, st) or_return
 			}
 		}
 	}
 
-	// Anchor and Alias.
-	for pk in ([2]tape.Fact_Kind{.Anchor, .Alias}) {
-		if pv, ok, skip := vd_read_fact_opt(h, v, pk, prev_tainted); skip {
+	// Anchor, Alias, Formula, and Link.
+	for pk in ([4]tape.Fact_Kind{.Anchor, .Alias, .Formula, .Link}) {
+		if pv, ok, skip := vd_read_fact_opt(h, v, pk); skip {
 			return nil
 		} else if ok {
 			defer query.release(h, pv)
@@ -583,13 +533,18 @@ append_value_other_facts :: proc(
 		}
 	}
 
+	// HCL `.Template_Syntax` marker.
+	if tv, ok, skip := vd_read_fact_opt(h, v, .Template_Syntax); skip {
+		return nil
+	} else if ok {
+		defer query.release(h, tv)
+		if tv.kind == .True {
+			append(&b.facts, tape.Fact{node = node, kind = .Template_Syntax, value_at = 1}) or_return
+			b.present += {.Template_Syntax}
+		}
+	}
+
 	// Read-only raw document facts (`.Doctype`, `.Instruction`, `.Instruction_Foot`, `.Directive`, `.Namespace`).
 	append_readonly_base_facts(v, node, b) or_return
 	return nil
-}
-
-@(require_results)
-is_binary_spec :: proc "contextless" (spec: Spec) -> bool {
-	e, ok := entry_of_spec(spec)
-	return ok && e.format != nil && .Binary in e.format.caps
 }

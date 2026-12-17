@@ -35,13 +35,6 @@ number_in_place :: #force_inline proc "contextless" (src: []u8, t: tape.Node) ->
 }
 
 @(private)
-respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
-	_ = hi
-	b := src[lo]
-	return NUMBER_FLOAT if b == 0xca || b == 0xcb else NUMBER_INT
-}
-
-@(private)
 integer_value :: #force_inline proc "contextless" (span: []u8) -> spell.Number #no_bounds_check {
 	b := span[0]
 	if b < 0x80 {

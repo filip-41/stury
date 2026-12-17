@@ -15,10 +15,10 @@ import "stury:lib/core/tape"
 // Bzip2, and XZ / LZMA2, all guarded by uniform output, window, and expansion-ratio limits.
 
 // Default decompressed output ceiling when callers do not set `Budget.memory` or `Budget.expansion` (256 MiB).
-DEFAULT_MAX_DECOMPRESS_BYTES :: u64(256 * 1024 * 1024)
+@(private)
+DEFAULT_MAX_DECOMPRESS_BYTES :: tape.DEFAULT_MAX_DECOMP_BYTES
 
-// Default expansion ratio ceiling above a 64 KiB floor when `Decompress_Options.max_ratio` is 0
-// and `no_ratio_cap` is false. Stops decompression bombs early before hitting `DEFAULT_MAX_DECOMPRESS_BYTES`.
+@(private = "file")
 DEFAULT_MAX_DECOMPRESS_RATIO :: u64(100)
 
 // Re-exported immutable Zstandard dictionary handle and lifecycle procs.
@@ -36,10 +36,7 @@ Decompress_Error :: enum u8 {
 
 Decompress_Options :: struct {
 	max_output:   u64,        // maximum decompressed bytes allowed (0 = `DEFAULT_MAX_DECOMPRESS_BYTES`)
-	max_window:   u64,        // maximum codec history window size (0 = codec default, 128 MiB)
-	max_ratio:    u64,        // expansion ratio ceiling above a 64 KiB floor (0 = `DEFAULT_MAX_DECOMPRESS_RATIO` unless `no_ratio_cap`)
-	no_ratio_cap: bool,       // disable default expansion ratio ceiling when `max_ratio == 0`
-	force:        bool,       // bypass `.Magic_Decomp_Collide` check (e.g. explicit filename suffix)
+	no_ratio_cap: bool,       // disable default expansion ratio ceiling (100x above 64 KiB)
 	zstd_dict:    ^Zstd_Dict, // optional Zstandard dictionary for `.Zstd` frames
 }
 
@@ -80,28 +77,11 @@ compression_name :: proc "contextless" (k: Compression_Kind) -> string {
 }
 
 @(private = "file")
-effective_ratio_cap :: proc "contextless" (opts: Decompress_Options) -> u64 {
-	if opts.max_ratio > 0 {
-		return opts.max_ratio
-	}
-	if opts.no_ratio_cap {
-		return 0
-	}
-	return DEFAULT_MAX_DECOMPRESS_RATIO
-}
-
-@(private = "file")
 effective_output_cap :: proc "contextless" (src_len: int, opts: Decompress_Options) -> (eff: u64, ratio_limited: bool) {
 	eff = opts.max_output if opts.max_output > 0 else DEFAULT_MAX_DECOMPRESS_BYTES
-	ratio := effective_ratio_cap(opts)
-	if ratio > 0 {
+	if !opts.no_ratio_cap {
 		RATIO_FLOOR :: u64(64 * 1024)
-		ratio_cap: u64
-		if u64(src_len) > max(u64) / ratio {
-			ratio_cap = max(u64)
-		} else {
-			ratio_cap = max(u64(src_len) * ratio, RATIO_FLOOR)
-		}
+		ratio_cap := max(u64) if u64(src_len) > max(u64) / DEFAULT_MAX_DECOMPRESS_RATIO else max(u64(src_len) * DEFAULT_MAX_DECOMPRESS_RATIO, RATIO_FLOOR)
 		if ratio_cap < eff {
 			eff = ratio_cap
 			ratio_limited = true
@@ -206,17 +186,13 @@ decompress_into :: proc(
 		resize(dst, init_len)
 	}
 	eff_max, ratio_limited := effective_output_cap(len(src), opts)
-	eff_ratio := effective_ratio_cap(opts)
 	#partial switch comp {
-	case .None:
-		return .None
-
 	case .Gzip, .Zlib, .Lz4, .Xz:
 		lim := int(min(eff_max, u64(max(int))))
-		default_mem := 128 * 1024 * 1024 if comp == .Xz else 0
+		xz_mem := int(min(opts.max_output, u64(128 * 1024 * 1024))) if opts.max_output > 0 else (128 * 1024 * 1024)
 		copts := compress.Options {
 			max_output_size = lim,
-			max_memory      = int(min(opts.max_window, u64(max(int)))) if opts.max_window > 0 else default_mem,
+			max_memory      = xz_mem if comp == .Xz else 0,
 		}
 		inp := src
 		// `core:compress` replaces `output`; decode directly into `dst` when empty to avoid double-buffering.
@@ -266,8 +242,7 @@ decompress_into :: proc(
 	case .Zstd:
 		zopts := zstd.Options {
 			max_output_size = eff_max,
-			max_window_size = opts.max_window if opts.max_window > 0 else zstd.DEFAULT_MAX_WINDOW_SIZE,
-			max_ratio       = eff_ratio,
+			max_window_size = zstd.DEFAULT_MAX_WINDOW_SIZE,
 			dict            = opts.zstd_dict,
 		}
 		zerr := zstd.decompress_into(dst, src, zopts, allocator)
@@ -310,7 +285,6 @@ decompress_into :: proc(
 	case .Bzip2:
 		bopts := bzip2.Options {
 			max_output_size = eff_max,
-			max_ratio       = eff_ratio,
 		}
 		berr := bzip2.decompress_into(dst, src, bopts, allocator)
 		#partial switch berr {
@@ -344,7 +318,7 @@ decompress_into :: proc(
 }
 
 // Inspects `src` for supported compression framing and transparently decompresses it when present.
-// Formats with `.Magic_Decomp_Collide` (CBOR, MessagePack) skip magic-byte sniffing unless `opts.force` is true.
+// Formats with `.Magic_Decomp_Collide` (CBOR, MessagePack) skip magic-byte sniffing.
 // When `owned` is true, caller frees `out` with `delete(out, allocator)`.
 @(require_results)
 maybe_decompress :: proc(
@@ -361,19 +335,14 @@ maybe_decompress :: proc(
 	if len(src) == 0 {
 		return src, .None, false, .None
 	}
-	if !opts.force && spec != nil {
+	if spec != nil {
 		if e, ok := entry_of_spec(spec); ok && .Magic_Decomp_Collide in e.caps {
 			return src, .None, false, .None
 		}
 	}
-	comp = detect_compression(src, allow_weak = opts.force)
+	comp = detect_compression(src, allow_weak = false)
 	if comp == .None {
 		return src, .None, false, .None
-	}
-	#partial switch comp {
-	case .Gzip, .Zstd, .Zlib, .Lz4, .Bzip2, .Xz:
-	case:
-		return nil, comp, false, .Unsupported
 	}
 	buf := make([dynamic]u8, allocator)
 	derr := decompress_into(&buf, comp, src, opts, allocator)

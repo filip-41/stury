@@ -288,9 +288,16 @@ preorder_put_text_cold :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Docu
 		write.put(out, doc.src[n.lo:][:n.n])
 		return nil
 	}
-	if is_cbor && n.kind == .Bytes {
-		put_cbor_bytes(out, doc.src, n)
-		return nil
+	if n.kind == .Bytes {
+		if is_cbor {
+			put_cbor_bytes(out, doc.src[n.lo:][:n.n], n.spelling & STR_INDEF != 0)
+			return nil
+		}
+		if n.role != .Value {
+			put_head(out, 2, u64(n.n))
+			write.put(out, doc.src[n.lo:][:n.n])
+			return nil
+		}
 	}
 	s, st := tape.decode_text_into(doc, at, scratch)
 	if st != .Ok {

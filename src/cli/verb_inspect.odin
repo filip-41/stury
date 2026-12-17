@@ -17,13 +17,11 @@ emit_inspect_json :: proc(
 	osink: ^Out_Stream,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
-) -> (code: int, io_fatal: bool) {
+) -> int {
 	if !o.has_to && o.to_render == .None && o.compact && !o.sort_keys && !o.ascii {
-		if !out_stream_bytes_nl(osink, json_bytes) {
-			return EXIT_USAGE, true
-		}
+		if !out_stream_bytes_nl(osink, json_bytes) { return EXIT_USAGE }
 		emitted_docs^ += 1
-		return EXIT_OK, false
+		return EXIT_OK
 	}
 
 	json_sp := engine.spec_of_id(.Json)
@@ -31,51 +29,33 @@ emit_inspect_json :: proc(
 		doc, berr := engine.build(json_bytes, json_sp, {}, alloc)
 		if berr != nil {
 			_ = print_tape_error(stderr_w, disp, berr, json_bytes, json_sp)
-			return EXIT_RUNTIME, false
+			return EXIT_RUNTIME
 		}
 		defer tape.destroy_document(&doc)
 		if werr := write_doc_render_to(out_stream_writer(osink), &doc, o.to_render, cli_render_opts(o), alloc); werr != nil {
-			if ioe, is_io := werr.(io.Error); is_io {
-				osink.failed, osink.io_err = true, ioe
-				return EXIT_USAGE, true
-			}
-			msg := write_error_string_ctx(werr, &doc, nil, alloc)
-			fmt.wprintf(stderr_w, "stury: error (%s): %s\n", disp, msg)
-			delete(msg, alloc)
-			return EXIT_RUNTIME, false
+			return report_format_error(werr, disp, json_bytes, json_sp, osink, stderr_w, alloc, ref_doc = &doc)
 		}
 		emitted_docs^ += 1
-		return EXIT_OK, false
+		return EXIT_OK
 	}
 
 	to_sp := o.to_spec if o.has_to else json_sp
 	to_e, _ := engine.entry_of_spec(to_sp)
-	if emitted_docs^ > 0 {
-		if .Single_Doc_Write in to_e.caps || .Columnar_Buffered_Write in to_e.caps {
-			fmt.wprintf(stderr_w, "stury: error (%s): %s can only hold one document (cannot emit multiple inspect outputs)\n", disp, to_e.name)
-			return EXIT_RUNTIME, false
-		}
-		if to_e.family == .Yaml {
-			if !out_stream_bytes(osink, transmute([]u8)string("---\n")) {
-				return EXIT_USAGE, true
-			}
-		}
+	if emitted_docs^ > 0 && to_e.family == .Yaml {
+		if !out_stream_bytes(osink, transmute([]u8)string("---\n")) { return EXIT_USAGE }
 	}
 	wopts := make_write_opts(o, to_sp, 0 if o.compact else o.indent)
 	before := osink.total_written
 	_, ferr := engine.format_to(out_stream_writer(osink), json_bytes, json_sp, to_sp, {}, wopts, alloc)
 	if ferr != nil {
-		fcode := report_format_error(ferr, disp, json_bytes, json_sp, osink, stderr_w, alloc, to_sp = to_sp)
-		return fcode, fcode == EXIT_USAGE && osink.failed
+		return report_format_error(ferr, disp, json_bytes, json_sp, osink, stderr_w, alloc, to_sp = to_sp)
 	}
-	if !to_e.binary && (osink.total_written == before || osink.last_byte != '\n') {
+	if !to_e.binary && !o.to_jcs && (osink.total_written == before || osink.last_byte != '\n') {
 		nl := [1]u8{'\n'}
-		if !out_stream_write(osink, nl[:]) {
-			return EXIT_USAGE, true
-		}
+		if !out_stream_write(osink, nl[:]) { return EXIT_USAGE }
 	}
 	emitted_docs^ += 1
-	return EXIT_OK, false
+	return EXIT_OK
 }
 
 @(private, optimization_mode = "favor_size")
@@ -93,14 +73,13 @@ run_inspect :: proc(
 	paths := input_paths_or_stdin(o)
 	multi := len(paths) > 1
 	if multi && o.has_to && o.to_render == .None {
-		if to_e, tok := engine.entry_of_spec(o.to_spec); tok && (.Single_Doc_Write in to_e.caps || .Columnar_Buffered_Write in to_e.caps) {
-			fmt.wprintf(stderr_w, "stury: error: --to %s can only hold one document (cannot emit multiple inspect outputs)\n", to_e.name)
+		if to_e, tok := engine.entry_of_spec(o.to_spec); tok && (o.to_jcs || to_e.tabular || .Single_Doc_Write in to_e.caps || .Columnar_Buffered_Write in to_e.caps) {
+			fmt.wprintf(stderr_w, "stury: error: --to %s can only hold one document (cannot emit multiple inspect outputs)\n", "json:jcs" if o.to_jcs else to_e.name)
 			return EXIT_USAGE
 		}
 	}
 
-	has_open_err := false
-	has_exec_err := false
+	has_open_err, has_exec_err := false, false
 	emitted_docs := 0
 	for raw_p in paths {
 		if walk_report_unlisted(o, raw_p, stderr_w) {
@@ -116,20 +95,17 @@ run_inspect :: proc(
 		fe, _ := engine.entry_of_spec(sp)
 		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = &file_o, spec_hint = sp if explicit_spec else nil)
 		if !rok {
-			if v.data_err {
-				has_exec_err = true
-			} else {
-				has_open_err = true
-			}
+			if v.data_err { has_exec_err = true } else { has_open_err = true }
 			continue
 		}
 		defer input_view_release(&v)
 
 		if !explicit_spec {
-			if de, dfr, dok := engine.detect_format(v.data, alloc); dok {
-				sp, fr = de.spec, dfr
-			} else {
-				sp, fr, _ = resolve_input_spec(&file_o, p, v.data, alloc)
+			de, dfr, dok := engine.detect_format(v.data, alloc)
+			if !dok && len(v.data) > 0 { de, dfr, dok = engine.probe_content_format(v.data, alloc) }
+			if dok {
+				sp = promote_yaml_spec(&file_o, de.spec)
+				fr = .Single if (file_o.sheet_in.all_sheets && de.family == .Sheet) else dfr
 			}
 		}
 		ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
@@ -147,21 +123,15 @@ run_inspect :: proc(
 		}
 		defer delete(json_bytes, alloc)
 
-		code, io_fatal := emit_inspect_json(&file_o, json_bytes, disp, &emitted_docs, &osink, stderr_w, alloc)
-		if io_fatal || osink.failed {
-			return report_out_stream_error(&osink, stderr_w)
-		}
-		if code != EXIT_OK {
-			has_exec_err = true
-		}
+		code := emit_inspect_json(&file_o, json_bytes, disp, &emitted_docs, &osink, stderr_w, alloc)
+		if osink.failed { return report_out_stream_error(&osink, stderr_w) }
+		if code != EXIT_OK { has_exec_err = true }
 		if file_o.unbuffered && !out_stream_flush(&osink) {
 			return report_out_stream_error(&osink, stderr_w)
 		}
 	}
 
-	if !out_stream_flush(&osink) {
-		return report_out_stream_error(&osink, stderr_w)
-	}
+	if !out_stream_flush(&osink) { return report_out_stream_error(&osink, stderr_w) }
 	if has_open_err { return EXIT_USAGE }
 	if has_exec_err { return EXIT_RUNTIME }
 	return EXIT_OK

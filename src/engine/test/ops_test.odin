@@ -579,7 +579,7 @@ ops_edit_commit_all_formats :: proc(t: ^testing.T) {
 		testing.expect_value(t, berr, tape.Error(nil))
 		defer tape.destroy(&doc)
 		ov: edit.Overlay
-		testing.expect_value(t, engine.edit_init(&ov, &doc), edit.Error(nil))
+		testing.expect_value(t, edit.init(&ov, &doc), edit.Error(nil))
 		defer edit.destroy(&ov)
 		_, serr := edit.set_path(&ov, tc.path, tc.val)
 		testing.expect_value(t, serr, edit.Error(nil))
@@ -1729,4 +1729,100 @@ engine_jcs_format_write_and_validate :: proc(t: ^testing.T) {
 	csv_we, is_csv_we := csv_err.(write.Error)
 	_, csv_ref := csv_we.(write.Refused)
 	testing.expect(t, is_csv_we && csv_ref)
+}
+
+@(test)
+codec_hooks_ndjson_malformed_record_returns_error :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+	v, st := engine.decode_hook(nil, &h, "ndjson", query.text_borrowed("{\"a\":1}\n{bad\n"), {})
+	defer query.release(&h, v)
+	testing.expect(t, st != .Ok)
+}
+
+@(test)
+value_doc_facts_and_materialized_bool_markup :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+
+	// 1. `value_to_document` preserves `.Formula`, `.Link`, `.Template_Syntax` facts from a base document.
+	src_text := "\"hello\"=SUM(A1:A2)https://example.com"
+	src_nodes := [1]tape.Node{{lo = 0, n = 7, kind = .String, role = .Value}}
+	src_facts := [3]tape.Fact{
+		{node = tape.ROOT, kind = .Formula, lo = 7, n = 11},
+		{node = tape.ROOT, kind = .Link, lo = 18, n = 19},
+		{node = tape.ROOT, kind = .Template_Syntax, value_at = 1},
+	}
+	src_doc := tape.Document{
+		src     = transmute([]u8)src_text,
+		nodes   = src_nodes[:],
+		format  = json.as(.Json),
+		facts   = src_facts[:],
+		present = {.Formula, .Link, .Template_Syntax},
+	}
+	qv, qst := query.document_value(&h, src_doc, owned = false)
+	testing.expect_value(t, qst, query.Status.Ok)
+	defer query.release(&h, qv)
+
+	doc, derr := engine.value_to_document(&h, qv, allocator = context.allocator)
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy_document(&doc)
+	testing.expect(t, .Formula in doc.present && .Link in doc.present && .Template_Syntax in doc.present)
+	f_ok, l_ok := false, false
+	for fc in tape.facts_of(&doc, tape.ROOT) {
+		body := string(tape.fact_body(&doc, fc))
+		#partial switch fc.kind {
+		case .Formula: f_ok = body == "=SUM(A1:A2)"
+		case .Link:    l_ok = body == "https://example.com"
+		}
+	}
+	testing.expect(t, f_ok && l_ok && tape.template_syntax(&doc, tape.ROOT))
+
+	// 2. Materialized `.True` / `.False` nodes (`t.n == 0`) render as `"true"` / `"false"` in `tape.markup_content`.
+	ov_doc, oberr := engine.build(transmute([]u8)string(`<r><a/><b/></r>`), xml.Spec.Xml)
+	testing.expect_value(t, oberr, nil)
+	defer tape.destroy_document(&ov_doc)
+	ov: edit.Overlay
+	testing.expect_value(t, edit.init(&ov, &ov_doc), nil)
+	defer edit.destroy(&ov)
+	xr := tape.Reader{doc = &ov_doc}
+	rn, _ := tape.member(xr, tape.ROOT, "r")
+	rh, _ := edit.handle_for_base(&ov, rn)
+	_, _ = edit.set_member(&ov, rh, "a", edit.val_bool(true))
+	_, _ = edit.set_member(&ov, rh, "b", edit.val_bool(false))
+	mdoc, merr := edit.materialize_subtree(&ov, rh, rn, {}, context.allocator)
+	testing.expect_value(t, merr, nil)
+	defer tape.destroy_document(&mdoc)
+	mr := tape.Reader{doc = &mdoc}
+	an, _ := tape.member(mr, tape.ROOT, "a")
+	bn, _ := tape.member(mr, tape.ROOT, "b")
+	atxt, aok := tape.markup_content(&mdoc, an, context.allocator)
+	btxt, bok := tape.markup_content(&mdoc, bn, context.allocator)
+	defer delete(atxt)
+	defer delete(btxt)
+	testing.expect(t, aok && atxt == "true", atxt)
+	testing.expect(t, bok && btxt == "false", btxt)
+
+	// 3. `encode_hook("yaml:stream")` does not duplicate `---` when a YAML chunk already begins with `---` or `%YAML`.
+	arr, ast := query.make_array(&h, 2)
+	testing.expect_value(t, ast, query.Status.Ok)
+	defer query.release(&h, arr)
+	o1, _ := query.make_object(&h, 1)
+	k1, _ := query.text_value(&h, "a")
+	_ = query.object_put(&h, &o1, k1, query.int_value(1))
+	_ = query.append_owned(&h, &arr, o1)
+	o2, _ := query.make_object(&h, 1)
+	k2, _ := query.text_value(&h, "b")
+	_ = query.object_put(&h, &o2, k2, query.int_value(2))
+	_ = query.append_owned(&h, &arr, o2)
+	enc, est := engine.encode_hook(nil, &h, "yaml:stream", arr, {})
+	testing.expect_value(t, est, query.Status.Ok)
+	defer query.release(&h, enc)
+	ys := query.text_of(enc)
+	testing.expect(t, !strings.contains(ys, "---\n---"), ys)
+	testing.expect(t, strings.contains(ys, "a: 1") && strings.contains(ys, "b: 2"), ys)
 }

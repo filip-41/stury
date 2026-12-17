@@ -315,7 +315,7 @@ taint_multibatch_and_spine_collect_fallback :: proc(t: ^testing.T) {
 		dec := engine.Decision {
 			kind        = .Records_Parallel,
 			spec        = json.Spec.Json,
-			entry       = engine.entry_of(engine.Format_Id.Json) or_else engine.Format_Entry{},
+			entry       = engine.entry_of_id(engine.Format_Id.Json) or_else engine.Format_Entry{},
 			framing     = .Lines,
 			demand_mode = .Partial,
 			parallel    = true,
@@ -360,12 +360,11 @@ taint_multibatch_and_spine_collect_fallback :: proc(t: ^testing.T) {
 		defer jq.destroy_plan(&plan)
 
 		dec := engine.Decision {
-			kind        = .Spine_Parallel,
-			active_hint = .Spine_Split,
-			spec        = json.Spec.Json,
-			entry       = engine.entry_of(engine.Format_Id.Json) or_else engine.Format_Entry{},
-			framing     = .Single,
-			parallel    = true,
+			kind     = .Spine_Parallel,
+			spec     = json.Spec.Json,
+			entry    = engine.entry_of_id(engine.Format_Id.Json) or_else engine.Format_Entry{},
+			framing  = .Single,
+			parallel = true,
 		}
 
 		each_taint_on_3 :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
@@ -430,12 +429,11 @@ spine_nil_eval_each_fallback_and_batch_errors :: proc(t: ^testing.T) {
 		defer jq.destroy_plan(&plan)
 
 		dec := engine.Decision {
-			kind        = .Spine_Parallel,
-			active_hint = .Spine_Split,
-			spec        = json.Spec.Json,
-			entry       = engine.entry_of(engine.Format_Id.Json) or_else engine.Format_Entry{},
-			framing     = .Single,
-			parallel    = true,
+			kind     = .Spine_Parallel,
+			spec     = json.Spec.Json,
+			entry    = engine.entry_of_id(engine.Format_Id.Json) or_else engine.Format_Entry{},
+			framing  = .Single,
+			parallel = true,
 		}
 
 		Whole_Probe :: struct {
@@ -496,12 +494,11 @@ spine_nil_eval_each_fallback_and_batch_errors :: proc(t: ^testing.T) {
 		defer jq.destroy_plan(&plan)
 
 		dec := engine.Decision {
-			kind        = .Spine_Parallel,
-			active_hint = .Spine_Split,
-			spec        = json.Spec.Json,
-			entry       = engine.entry_of(engine.Format_Id.Json) or_else engine.Format_Entry{},
-			framing     = .Single,
-			parallel    = true,
+			kind     = .Spine_Parallel,
+			spec     = json.Spec.Json,
+			entry    = engine.entry_of_id(engine.Format_Id.Json) or_else engine.Format_Entry{},
+			framing  = .Single,
+			parallel = true,
 		}
 
 		each_fn :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
@@ -524,7 +521,7 @@ spine_nil_eval_each_fallback_and_batch_errors :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(lb.lines), 2)
 	}
 
-	// 3. `.Collect` passes `doc == nil` when `spine_collect_needs_doc == false` and non-nil when opted in.
+	// 3. `.Collect` passes `doc == nil` (never rebuilds the whole document).
 	{
 		sb := strings.builder_make()
 		defer strings.builder_destroy(&sb)
@@ -572,22 +569,6 @@ spine_nil_eval_each_fallback_and_batch_errors :: proc(t: ^testing.T) {
 		testing.expect_value(t, res.err, engine.Exec_Error.None)
 		testing.expect(t, !saw_doc)
 		testing.expect_value(t, lb.lines[0], "3")
-
-		saw_doc = false
-		lb_doc := Lines_Buf{alloc = context.allocator}
-		defer destroy_lines(&lb_doc)
-		res_doc := engine.execute(&plan.contract, &dec, src, {
-			eval                    = each_el,
-			eval_ctx                = &saw_doc,
-			eval_each               = each_el,
-			spine_collect           = collect_check_nil,
-			spine_collect_needs_doc = true,
-			runner                  = runner,
-			emit                    = {fn = lines_emit, data = &lb_doc},
-		})
-		testing.expect_value(t, res_doc.err, engine.Exec_Error.None)
-		testing.expect(t, saw_doc)
-		testing.expect_value(t, lb_doc.lines[0], "3")
 	}
 }
 
@@ -914,7 +895,13 @@ spine_coarse_parallel_json5_edges_parity :: proc(t: ^testing.T) {
 	defer strings.builder_destroy(&sb)
 	strings.write_string(&sb, "{\n  // header comment\n  logs: [\n")
 	n_elems := 600
+	pad_len := max(0, (int(engine.SPINE_PARALLEL_FROM) + n_elems - 1) / n_elems)
+	pad_buf := make([]u8, pad_len, context.allocator)
+	defer delete(pad_buf)
+	for &ch in pad_buf { ch = ' ' }
+	pad_str := string(pad_buf)
 	for i in 0 ..< n_elems {
+		strings.write_string(&sb, pad_str)
 		switch i % 6 {
 		case 0:
 			// Pure single-quoted strings with embedded `"]},///*` and escaped `\'` / `\\`

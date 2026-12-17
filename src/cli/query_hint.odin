@@ -34,23 +34,7 @@ should_emit_tty_hint :: proc "contextless" (o: ^Options, csv_infer := false) -> 
 
 @(private = "file", optimization_mode = "favor_size")
 tty_hint_append_step :: proc(sb: ^strings.Builder, step: tape.Step) {
-	switch s in step {
-	case tape.Name:
-		name := string(s)
-		if engine.is_simple_ident(name) {
-			fmt.sbprintf(sb, ".%s", name)
-		} else {
-			fmt.sbprintf(sb, "[%q]", name)
-		}
-	case tape.Index:
-		fmt.sbprintf(sb, "[%d]", int(s))
-	case tape.All:
-		strings.write_string(sb, "[]")
-	case tape.Slice:
-		strings.write_string(sb, "[:]")
-	case tape.Descend:
-		strings.write_string(sb, "..")
-	}
+	engine.append_step_text(sb, step, bracket_quote = true, show_bounds = false)
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -106,14 +90,9 @@ tty_hint_closest_key :: proc(r: tape.Reader, obj: tape.Node_Index, wanted: strin
 		cand, kowned, kst := tape.decode_text(r.doc, tok, key_buf[:], alloc)
 		defer if kowned != nil { delete(kowned, alloc) }
 		if kst != .Ok || len(cand) == 0 || len(cand) > TTY_HINT_MAX_KEY_LEN || cand == wanted { continue }
-		ci := engine.damerau_levenshtein(wanted, cand, fold_case = true)
-		if ci > max_dist { continue }
-		cs := engine.damerau_levenshtein(wanted, cand, fold_case = false)
-		if best_len == 0 || ci < best_ci || (ci == best_ci && (cs < best_cs || (cs == best_cs && cand < string(best_buf[:best_len])))) {
+		if engine.did_you_mean_better(wanted, cand, string(best_buf[:best_len]), max_dist, &best_ci, &best_cs) {
 			copy(best_buf[:], cand)
 			best_len = len(cand)
-			best_ci = ci
-			best_cs = cs
 		}
 	}
 	if best_len == 0 {

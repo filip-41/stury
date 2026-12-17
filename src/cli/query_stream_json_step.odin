@@ -372,6 +372,7 @@ json_streamer_next :: proc(
 				continue
 			}
 			if js.seq && is_num && len(js.stack) == 0 && !ended_ws {
+				query.release(h, val)
 				tok_back := len(js.tok_buf) + (0 if (hit_eof || js.line_reset_next) else 1)
 				if e, eh, ef := js_fail(js, h, "Potentially truncated top-level numeric value", stderr_w, osink, hit_eof, caret_back = tok_back); ef || eh { return e, eh, ef }
 				continue
@@ -389,7 +390,13 @@ json_streamer_next :: proc(
 				// so `{"k":[1   tru]}` fails before emitting the `1` leaf (matching jq).
 				for {
 					nx, nok := js_next_byte(js)
-					if !nok { break }
+					if !nok {
+						if js.bs.budget_exceeded {
+							query.release(h, val)
+							return js_fail_oom(js, h, stderr_w, osink)
+						}
+						break
+					}
 					if nx == ' ' || nx == '\t' || nx == '\r' || nx == '\n' { continue }
 					js_unread_byte(js, nx)
 					if nx != ',' && nx != ']' && nx != '}' {

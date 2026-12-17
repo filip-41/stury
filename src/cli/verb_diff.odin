@@ -8,6 +8,7 @@ import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/query"
+import "stury:lib/schema/model"
 import "stury:lib/schema/schema"
 
 // Structural and schema diffing (`stury diff`).
@@ -220,8 +221,8 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		pa := o.old_schema if two_named else o.files[0]
 		pb := o.new_schema if two_named else o.files[1]
 		if diff_reject_double_stdin(pa, pb, stderr_w) { return EXIT_USAGE }
-		sa, _, oka := compile_schema_file(o, pa, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
-		sb, _, okb := compile_schema_file(o, pb, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
+		sa, oka := compile_schema_file(o, pa, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
+		sb, okb := compile_schema_file(o, pb, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
 		defer if !fast_exit { schema.destroy(sa) }
 		defer if !fast_exit { schema.destroy(sb) }
 		if !oka || !okb { return EXIT_USAGE }
@@ -240,7 +241,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		file_o := fpc.opts
 		sc_o := file_o
 		sc_o.schema_as_array = schema_array_for_file(&sc_o, open_p, alloc)
-		sc, _, ok := compile_schema_file(&sc_o, sp_file, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
+		sc, ok := compile_schema_file(&sc_o, sp_file, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
 		defer if !fast_exit { schema.destroy(sc) }
 		if !ok { return EXIT_USAGE }
 		sp, fr, explicit_spec := detect_file_spec_info(&file_o, open_p, alloc)
@@ -466,7 +467,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		for ch in res.changes {
 			strings.builder_reset(&ptr_sb)
 			ptr := steps_to_rfc6901_ptr(&ptr_sb, ch.path)
-			if !pointer_matches_redact(ptr, o.diff_ignore_paths[:]) {
+			if !model.redact_pointer_matches(ptr, o.diff_ignore_paths[:]) {
 				append(&filtered_changes, ch)
 			}
 		}
@@ -490,8 +491,8 @@ steps_to_rfc6901_ptr :: proc(sb: ^strings.Builder, steps: []tape.Step) -> string
 patch_op_ignored :: proc(path, from: string, has_from: bool, ctx: rawptr) -> bool {
 	ignore_paths := (^[]string)(ctx)^
 	if len(ignore_paths) == 0 { return false }
-	if pointer_matches_redact(path, ignore_paths) { return true }
-	return has_from && pointer_matches_redact(from, ignore_paths)
+	if model.redact_pointer_matches(path, ignore_paths) { return true }
+	return has_from && model.redact_pointer_matches(from, ignore_paths)
 }
 
 @(private, optimization_mode = "favor_size")
@@ -665,6 +666,16 @@ write_diff_change_json :: proc(
 }
 
 @(private, optimization_mode = "favor_size")
+diff_change_texts :: proc(doc_a, doc_b: ^tape.Document, c: engine.Diff_Change, alloc: runtime.Allocator) -> (ot: string, ow: bool, nt: string, nw: bool) {
+	ot, nt = c.old_text, c.new_text
+	if c.op != .Fact {
+		if c.op != .Added { ot, ow = node_json_text(doc_a, c.old_node, c.old_text, alloc) }
+		if c.op != .Removed { nt, nw = node_json_text(doc_b, c.new_node, c.new_text, alloc) }
+	}
+	return
+}
+
+@(private, optimization_mode = "favor_size")
 print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, changes: []engine.Diff_Change, as_json: bool, file: string, alloc: runtime.Allocator, inferred_a := false, inferred_b := false, color := false) -> bool {
 	sb := strings.builder_make(alloc)
 	defer strings.builder_destroy(&sb)
@@ -681,12 +692,7 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 	}
 	for c in changes {
 		strings.builder_reset(&sb)
-		ot, ow := c.old_text, false
-		nt, nw := c.new_text, false
-		if c.op != .Fact {
-			if c.op != .Added { ot, ow = node_json_text(doc_a, c.old_node, c.old_text, alloc) }
-			if c.op != .Removed { nt, nw = node_json_text(doc_b, c.new_node, c.new_text, alloc) }
-		}
+		ot, ow, nt, nw := diff_change_texts(doc_a, doc_b, c, alloc)
 		defer {
 			if ow { delete(ot, alloc) }
 			if nw { delete(nt, alloc) }

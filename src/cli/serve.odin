@@ -19,11 +19,6 @@ import "stury:lib/schema/schema"
 @(private)
 SERVE_PLATFORM_SUPPORTED :: ODIN_OS == .Darwin || ODIN_OS == .Linux || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD || ODIN_OS == .Windows
 
-@(private, optimization_mode = "favor_size")
-serve_platform_supported :: proc "contextless" () -> bool {
-	return SERVE_PLATFORM_SUPPORTED
-}
-
 when !SERVE_PLATFORM_SUPPORTED {
 	@(private)
 	serve_max_socket_path_len :: proc "contextless" () -> int {
@@ -389,7 +384,7 @@ Serve_Obj_Iter :: struct {
 }
 
 @(private, optimization_mode = "favor_size")
-serve_obj_open :: proc(doc: ^tape.Document, node: tape.Node_Index, w: ^Serve_Writer, id_raw, open_err: string, alloc: runtime.Allocator) -> (it: Serve_Obj_Iter, ok: bool) {
+serve_obj_open :: proc(doc: ^tape.Document, node: tape.Node_Index, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, open_err := "failed to inspect request") -> (it: Serve_Obj_Iter, ok: bool) {
 	it = {r = {doc = doc}, alloc = alloc}
 	cerr: runtime.Allocator_Error
 	it.ch, _, cerr = tape.children(it.r, node, alloc, .Group)
@@ -828,7 +823,8 @@ format_tape_err_for_serve :: proc(src: []u8, err: tape.Error, sp: engine.Spec, a
 	if _, is_ex := err.(tape.Exceeded); is_ex {
 		return "BUDGET_EXCEEDED", strings.clone(m if m != "" else "budget exceeded", alloc), 0, 0
 	}
-	if has_place && len(src) > 0 {
+	fe, fe_ok := engine.entry_of_spec(sp)
+	if has_place && fe_ok && !fe.binary && len(src) > 0 {
 		pl := tape.offset_place(src, nil, min(at, u64(len(src))))
 		line, col = pl.line, pl.col
 	}

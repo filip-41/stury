@@ -18,15 +18,7 @@ Stream_Writer :: struct {
 	spec:           Spec,
 	enc:            Encode_Options,
 	schema:         Schema,
-	builders:       []Col_Builder,
-	row_vals:       []tape.Node_Index,
-	fbb:            Fb_Builder,
-	fnodes:         [dynamic]Field_Node,
-	fbufs:          [dynamic]Buffer_Desc,
-	body:           [dynamic]u8,
-	comp_buf:       [dynamic]u8,
-	text_scratch:   [dynamic]u8,
-	blocks:         [dynamic]Block_Desc,
+	scratch:        Batch_Scratch,
 	written_offset: i64,
 	batches:        int,
 	started:        bool,
@@ -41,21 +33,8 @@ stream_begin_sink_arrow :: proc(sw: ^Stream_Writer, sink: io.Writer, spec: Spec,
 		return serr
 	}
 	sw.started = true
-	write_ipc_header_and_schema(&sw.out, spec, &sw.fbb, schema, &sw.written_offset, allocator) or_return
-	ncols := len(schema.fields)
-	builders := alloc_slice(Col_Builder, ncols, allocator) or_return
-	sw.builders = builders
-	for &fld, ci in schema.fields {
-		init_col_builder(&builders[ci], &fld, first_batch_rows, allocator) or_return
-	}
-	sw.row_vals = alloc_slice(tape.Node_Index, ncols, allocator) or_return
-	sw.fnodes = make([dynamic]Field_Node, 0, ncols * 2, allocator) or_return
-	sw.fbufs = make([dynamic]Buffer_Desc, 0, ncols * 3, allocator) or_return
-	sw.body = make([dynamic]u8, allocator) or_return
-	sw.comp_buf = make([dynamic]u8, allocator) or_return
-	if spec == .File {
-		sw.blocks = make([dynamic]Block_Desc, 0, 4, allocator) or_return
-	}
+	write_ipc_header_and_schema(&sw.out, spec, &sw.scratch.fbb, schema, &sw.written_offset, allocator) or_return
+	batch_scratch_init(&sw.scratch, schema, first_batch_rows, true, 4 if spec == .File else 0, allocator) or_return
 	return nil
 }
 
@@ -74,11 +53,8 @@ stream_writer_begin_schema :: proc(
 	if sink.procedure == nil {
 		return false, tape.Bad_Option{"sink"}
 	}
-	if cerr := ops_write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys, .Node}); cerr != nil {
+	if cerr := check_write_options(spec, opts, enc); cerr != nil {
 		return false, cerr
-	}
-	if enc.compression > max(Compression_Codec) {
-		return false, tape.Bad_Option{"compression"}
 	}
 	if schema == nil {
 		return false, nil
@@ -100,12 +76,6 @@ stream_writer_begin_schema :: proc(
 	sw.allocator = allocator
 	sw.spec = spec
 	sw.enc = enc
-	ts, tserr := make([dynamic]u8, 0, 256, allocator)
-	if tserr != nil {
-		stream_writer_destroy(sw)
-		return false, tserr
-	}
-	sw.text_scratch = ts
 	if opts.sort_keys && len(schema.fields) > 1 {
 		base_sort.by(schema.fields, proc(a, b: Field) -> bool { return a.name < b.name })
 	}
@@ -137,19 +107,18 @@ stream_writer_write_doc :: proc(sw: ^Stream_Writer, doc: ^tape.Document, root: t
 		return nil
 	}
 	batch_size := sw.enc.batch_rows if sw.enc.batch_rows > 0 else DEFAULT_BATCH_ROWS
-	dups_policy := tape.read_dups(doc.format, .Default) if doc.format != nil else .Last
-	keep_first_dup := dups_policy == .First || dups_policy == .Group
 	r := tape.Reader{doc = doc}
 	for start := 0; start < len(rows); {
 		end := min(start + batch_size, len(rows))
 		batch_rows := end - start
 		if sw.batches > 0 {
-			for &cb in sw.builders {
+			for &cb in sw.scratch.builders {
 				reset_col_builder(&cb) or_return
 			}
 		}
-		append_object_rows_to_builders(doc, r, rows[start:end], sw.builders, sw.row_vals, &sw.text_scratch, keep_first_dup, true, a) or_return
-		flush_record_batch(&sw.out, sw.spec, sw.enc.compression, batch_rows, sw.builders, &sw.fbb, &sw.fnodes, &sw.fbufs, &sw.body, &sw.comp_buf, &sw.blocks, &sw.written_offset, a) or_return
+		// Streaming commits the schema before writing chunks, so an unexpected key must be refused.
+		append_object_rows_to_builders(doc, r, rows[start:end], sw.scratch.builders, sw.scratch.row_vals, &sw.scratch.text_scratch, true, a) or_return
+		flush_record_batch(&sw.out, sw.spec, sw.enc.compression, batch_rows, &sw.scratch, &sw.written_offset, a) or_return
 		sw.batches += 1
 		start = end
 	}
@@ -160,7 +129,7 @@ stream_writer_finish :: proc(sw: ^Stream_Writer) -> Write_Error {
 	if !sw.started || sw.finished {
 		return ops_write.Refused{0, .Not_A_Table}
 	}
-	write_ipc_footer(&sw.out, sw.spec, &sw.fbb, &sw.schema, sw.blocks[:], &sw.written_offset, sw.allocator) or_return
+	write_ipc_footer(&sw.out, sw.spec, &sw.scratch.fbb, &sw.schema, sw.scratch.blocks[:], &sw.written_offset, sw.allocator) or_return
 	if _, werr := ops_write.out_finish(&sw.out); werr != nil {
 		return werr
 	}
@@ -181,67 +150,39 @@ stream_writer_destroy :: proc(sw: ^Stream_Writer) {
 	if sw.started && !sw.finished {
 		ops_write.out_drop(&sw.out)
 	}
-	for &cb in sw.builders {
-		destroy_col_builder(&cb, a)
-	}
-	delete(sw.builders, a)
-	delete(sw.row_vals, a)
-	delete(sw.fnodes)
-	delete(sw.fbufs)
-	delete(sw.body)
-	delete(sw.comp_buf)
-	delete(sw.text_scratch)
-	delete(sw.blocks)
-	fbb_destroy(&sw.fbb)
+	batch_scratch_destroy(&sw.scratch, a)
 	sw^ = {}
 }
 
 // Whole-input schema prescan for streaming writes, backed by `ops_write.Columnar_Accum`.
-Schema_Accum :: struct {
-	raw: ops_write.Columnar_Accum,
-}
+Schema_Accum :: ops_write.Columnar_Accum
 
 schema_accum_init :: proc(acc: ^Schema_Accum, allocator: runtime.Allocator) {
-	ops_write.columnar_accum_init(&acc.raw, ARROW_FLAT_INFER_CFG, false, allocator)
+	ops_write.columnar_accum_init(acc, ARROW_FLAT_INFER_CFG, false, allocator)
 }
 
-// Accumulates one document's rows into the prescan. Returns `false` on
-// inference refusals or nested values.
-schema_accum_add :: proc(acc: ^Schema_Accum, doc: ^tape.Document, root := tape.ROOT) -> bool {
-	return ops_write.columnar_accum_add(&acc.raw, doc, root)
-}
-
-// Adds a batch of single-row documents (e.g. one `records_scan` batch) in
-// one call, reusing accumulator scratch across all of them.
-schema_accum_add_docs :: proc(acc: ^Schema_Accum, docs: []tape.Document) -> bool {
-	return ops_write.columnar_accum_add_docs(&acc.raw, docs)
-}
+schema_accum_add :: ops_write.columnar_accum_add
+schema_accum_add_docs :: ops_write.columnar_accum_add_docs
+schema_accum_destroy :: ops_write.columnar_accum_destroy
 
 schema_accum_finish :: proc(acc: ^Schema_Accum) -> Schema {
-	a := acc.raw.allocator
+	a := acc.allocator
 	s := Schema{allocator = a}
-	fields, ferr := alloc_slice(Field, len(acc.raw.root.children), a)
+	fields, ferr := alloc_slice(Field, len(acc.root.children), a)
 	if ferr != nil {
-		schema_accum_destroy(acc)
+		ops_write.columnar_accum_destroy(acc)
 		return s
 	}
 	s.fields = fields
-	for f, i in acc.raw.root.children {
+	for f, i in acc.root.children {
 		mf, merr := materialize_inferred_field(f, a)
 		if merr != nil {
 			destroy_schema(&s)
-			schema_accum_destroy(acc)
+			ops_write.columnar_accum_destroy(acc)
 			return Schema{allocator = a}
 		}
 		s.fields[i] = mf
 	}
-	schema_accum_destroy(acc)
+	ops_write.columnar_accum_destroy(acc)
 	return s
-}
-
-schema_accum_destroy :: proc(acc: ^Schema_Accum) {
-	if acc == nil {
-		return
-	}
-	ops_write.columnar_accum_destroy(&acc.raw)
 }

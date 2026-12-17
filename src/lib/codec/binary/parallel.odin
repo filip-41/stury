@@ -7,6 +7,16 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 import "stury:lib/ops/typed"
 
+// True iff the IEEE-754 float64 bit pattern `bits` round-trips identically through float32
+// (including Inf, -0.0, and NaN payloads whose low 29 bits are zero).
+@(require_results)
+double_fits_single :: #force_inline proc "contextless" (bits: u64) -> bool {
+	if transmute(u64)f64(f32(transmute(f64)bits)) == bits {
+		return true
+	}
+	return intrinsics.expect((bits >> 52) & 0x7ff == 0x7ff && bits & 0x1fff_ffff == 0, false)
+}
+
 // Parallel chunk planning and multi-threaded validate, build, and unmarshal for binary formats.
 
 WARM_BYTES  :: 256
@@ -179,6 +189,9 @@ validate_single_pass :: #force_no_inline proc(
 	$run_rel: proc(src: []u8, st: ^Rel_Pass, stop: u64, lax_utf8: bool, stop_below_d: u64) -> Pass_End,
 	$carry_safe: proc(src: []u8, st: ^Abs_Pass, sm: ^Rel_Pass, limit: u64, lax_utf8: bool) -> (ok, closed: bool),
 ) -> bool {
+	if opts.budget.memory != 0 || caller.procedure == nil {
+		return false
+	}
 	INLINE_META :: 16
 	workers := min(opts.runner.threads, max(int) - 1) + 1
 	want := min(workers, len(src) / max(tape.PARALLEL_FROM, 1))

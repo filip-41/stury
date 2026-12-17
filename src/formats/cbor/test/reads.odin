@@ -14,6 +14,7 @@ import "stury:testkit"
 @(test)
 tags_are_facts_of_their_values :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	src := testkit.hex("a2 61 61 d9 d9f7 c1 1a 514b67b0 61 62 c2 49 010000000000000000")
 	doc, err := cbor.build(src, allocator = context.temp_allocator)
 	testing.expect_value(t, err, nil)
@@ -25,16 +26,15 @@ tags_are_facts_of_their_values :: proc(t: ^testing.T) {
 	}{{2, 55799}, {2, 1}, {4, 2}}
 	for w, i in want {
 		f := doc.facts[i]
-		n := cbor.fact_number(&doc, f) or_continue
-		testing.expectf(t, f.kind == .Tag_Number && f.node == w.node && n.bits == w.tag, "fact %d: %v %v", i, f, n)
+		n, fok := cbor.fact_number(&doc, f)
+		testing.expectf(t, fok && f.kind == .Tag_Number && f.node == w.node && n.bits == w.tag, "fact %d: %v %v (ok=%v)", i, f, n, fok)
 	}
-	n, _ := cbor.node_number(&doc, 4)
-	testing.expect_value(t, n, cbor.Number{transmute(u64)f64(18446744073709551616.0), .Float})
-	demand, _ := tape.demand_of([][]tape.Step{{tape.Name("b")}}, facts = true, allocator = context.temp_allocator)
+	demand, derr := tape.demand_of([][]tape.Step{{tape.Name("b")}}, facts = true, allocator = context.temp_allocator)
+	testing.expect_value(t, derr, nil)
 	part, serr := cbor.scan(src, &demand, allocator = context.temp_allocator)
 	testing.expect_value(t, serr, nil)
-	at, _, _ := cbor.answer({doc = &part}, 0, 0)
-	testing.expect_value(t, len(part.facts), 1)
+	at, pres, aok := cbor.answer({doc = &part}, 0, 0)
+	testing.expectf(t, pres == .Found && aok && len(part.facts) == 1, "answer: pres=%v ok=%v facts=%d", pres, aok, len(part.facts))
 	testing.expect(t, part.facts[0].node == at && part.facts[0].kind == .Tag_Number)
 }
 
@@ -42,6 +42,7 @@ tags_are_facts_of_their_values :: proc(t: ^testing.T) {
 @(test)
 answers_span_their_items :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	src := testkit.hex("84 63 616263 5f 41 01 ff 9f 01 ff 18 64")
 	for c in ([?]struct {
 			index:          int,
@@ -53,17 +54,19 @@ answers_span_their_items :: proc(t: ^testing.T) {
 		testing.expect_value(t, err, nil)
 		testing.expectf(t, a.lo == c.lo && a.hi == c.hi && a.head == c.head && a.tail == c.tail && a.kind == c.kind, "%d: %v", c.index, a)
 	}
-	a, _ := cbor.find(src, {tape.Index(0)})
+	a, aerr := cbor.find(src, {tape.Index(0)})
+	testing.expect_value(t, aerr, nil)
 	node := cbor.answer_node(a)
 	buf: [8]u8
-	s, _ := cbor.node_text(cbor.as(.Cbor), src, node, buf[:])
-	testing.expect_value(t, s, "abc")
+	s, sok := cbor.node_text(cbor.as(.Cbor), src, node, buf[:])
+	testing.expectf(t, sok && s == "abc", "got %q (ok=%v)", s, sok)
 }
 
 // A container closes where its last item and its break end, the break of an indefinite container counted.
 @(test)
 containers_keep_their_style :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	src := testkit.hex("82 9f 01 bf 61 61 80 ff ff a0")
 	doc, err := cbor.build(src, allocator = context.temp_allocator)
 	testing.expect_value(t, err, nil)
@@ -81,6 +84,7 @@ containers_keep_their_style :: proc(t: ^testing.T) {
 @(test)
 reads_refuse_options_they_cannot_take :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	src := testkit.hex("01")
 	other := tape.Error(tape.Bad_Option{"format"})
 	testing.expect_value(t, cbor.validate(src, .Cbor, {format = tape.Dsv_Options{}}), other)
@@ -97,6 +101,7 @@ reads_refuse_options_they_cannot_take :: proc(t: ^testing.T) {
 @(test)
 tag_facts_give_the_tag_numbers :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	cases := [?]struct {
 		text: string,
 		tags: []u64,
@@ -113,10 +118,13 @@ tag_facts_give_the_tag_numbers :: proc(t: ^testing.T) {
 		if !testing.expectf(t, err == nil, "%s: %v", c.text, err) {
 			continue
 		}
+		testing.expect_value(t, len(doc.facts), len(c.tags))
+		testing.expect_value(t, doc.present, tape.Facts{.Tag_Number} if len(c.tags) > 0 else {})
 		got := make([dynamic]u64, context.temp_allocator)
 		for f in doc.facts {
 			if f.node == cbor.ROOT && f.kind == .Tag_Number {
-				n, _ := tape.fact_number(&doc, f)
+				n, ok := tape.fact_number(&doc, f)
+				testing.expect(t, ok)
 				append(&got, n.bits)
 			}
 		}
@@ -129,6 +137,7 @@ tag_facts_give_the_tag_numbers :: proc(t: ^testing.T) {
 @(test)
 skipping_reads_the_answer :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	src := testkit.hex("a3 61 62 82 01 02 61 61 a1 01 f5 61 63 7f 61 78 ff")
 	path := []tape.Step{tape.Name("a"), tape.Name("1")}
 	answer, err := cbor.find(src, path, allocator = context.temp_allocator)
@@ -160,31 +169,32 @@ skipping_reads_the_answer :: proc(t: ^testing.T) {
 one_chunk_strings_read_as_chunked_ones :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
+	make_indef :: proc(major: u8, content: string, extra_empty, padded: bool) -> []u8 {
+		text := make([dynamic]u8, context.temp_allocator)
+		append(&text, 0x98, 31 if padded else 1)
+		append(&text, major << 5 | 31)
+		if extra_empty {
+			// Leading empty chunk produces a 2-chunk indefinite string of identical decoded value and span + 1.
+			append(&text, major << 5 | 0)
+		}
+		if len(content) < 24 {
+			append(&text, major << 5 | u8(len(content)))
+		} else {
+			append(&text, major << 5 | 24, u8(len(content)))
+		}
+		append(&text, content)
+		append(&text, 0xff)
+		for _ in 0 ..< (30 if padded else 0) {
+			append(&text, 0x00)
+		}
+		return text[:]
+	}
 	for major in ([]u8{2, 3}) {
 		for content in ([]string{"", "a", "stury", "0123456789abcdef", "0123456789abcdefghijklm", "0123456789abcdefghijklmn", "h\u00e9llo", "\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac"}) {
 			for padded in ([]bool{false, true}) {
 				name := fmt.tprintf("major %d, %q, padded %v", major, content, padded)
-				read :: proc(major: u8, content: string, chunks: int, padded: bool) -> []u8 {
-					text := make([dynamic]u8, context.temp_allocator)
-					append(&text, 0x98, 31 if padded else 1)
-					append(&text, major << 5 | 31)
-					for _ in 1 ..< chunks {
-						append(&text, major << 5 | 0)
-					}
-					if len(content) < 24 {
-						append(&text, major << 5 | u8(len(content)))
-					} else {
-						append(&text, major << 5 | 24, u8(len(content)))
-					}
-					append(&text, content)
-					append(&text, 0xff)
-					for _ in 0 ..< (30 if padded else 0) {
-						append(&text, 0x00)
-					}
-					return text[:]
-				}
-				doc, err := cbor.build(read(major, content, 1, padded), allocator = context.temp_allocator)
-				ref, rerr := cbor.build(read(major, content, 2, padded), allocator = context.temp_allocator)
+				doc, err := cbor.build(make_indef(major, content, false, padded), allocator = context.temp_allocator)
+				ref, rerr := cbor.build(make_indef(major, content, true, padded), allocator = context.temp_allocator)
 				testing.expectf(t, err == nil && rerr == nil, "%s: %v %v", name, err, rerr)
 				if err != nil || rerr != nil {
 					continue

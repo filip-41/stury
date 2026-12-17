@@ -97,15 +97,10 @@ stream_writer_begin_inferred :: proc(
 	if sink.procedure == nil {
 		return false, tape.Bad_Option{"sink"}
 	}
-	if cerr := ops_write.check_options(u8(Spec.Parquet), u8(max(Spec)), opts, {.Sort_Keys, .Node}); cerr != nil {
+	if cerr := check_write_options(.Parquet, opts, enc); cerr != nil {
 		return false, cerr
 	}
-	#partial switch enc.codec {
-	case .Uncompressed, .Snappy, .Gzip, .Lz4_Raw, .Zstd:
-	case:
-		return false, tape.Bad_Option{"codec"}
-	}
-	if sc == nil || enc.row_group_rows < 0 || len(enc.schema) > 0 || len(enc.key_value_metadata) > 0 || len(sc.cols) == 0 {
+	if sc == nil || len(enc.schema) > 0 || len(enc.key_value_metadata) > 0 || len(sc.cols) == 0 {
 		return false, nil
 	}
 	sw^ = {}
@@ -277,7 +272,7 @@ stream_writer_write_doc :: proc(sw: ^Stream_Writer, doc: ^tape.Document, root: t
 		return nil
 	}
 	rg_size := sw.enc.row_group_rows if sw.enc.row_group_rows > 0 else DEFAULT_ROW_GROUP_ROWS
-	tab_tbl_val, tab_keys, has_tab_tbl := find_tabular_table(doc, root)
+	tab_tbl_val, tab_keys, has_tab_tbl := tape.find_unique_table(doc, root)
 	tab_col_map: []int
 	defer delete(tab_col_map, a)
 	has_tab := false
@@ -521,14 +516,7 @@ stream_writer_destroy :: proc(sw: ^Stream_Writer) {
 	if sw.started && !sw.finished {
 		ops_write.out_drop(&sw.out)
 	}
-	for rg in sw.row_groups {
-		for cc in rg.columns {
-			delete(cc.meta_data.statistics.min_value, a)
-			delete(cc.meta_data.statistics.max_value, a)
-		}
-		delete(rg.columns, a)
-	}
-	delete(sw.row_groups)
+	destroy_row_groups(&sw.row_groups, a)
 	delete(sw.schema, a)
 	delete(sw.path_names, a)
 	delete(sw.page_buf)
@@ -553,39 +541,22 @@ stream_writer_destroy :: proc(sw: ^Stream_Writer) {
 }
 
 // Whole-input schema prescan for streaming writes, backed by `ops_write.Columnar_Accum`.
-Schema_Accum :: struct {
-	raw: ops_write.Columnar_Accum,
-}
+Schema_Accum :: ops_write.Columnar_Accum
 
 schema_accum_init :: proc(acc: ^Schema_Accum, allocator: runtime.Allocator) {
-	ops_write.columnar_accum_init(&acc.raw, PARQUET_FLAT_INFER_CFG, true, allocator)
+	ops_write.columnar_accum_init(acc, PARQUET_FLAT_INFER_CFG, true, allocator)
 }
 
-// Accumulates one document's rows into the prescan. Returns `false` on
-// inference refusals or nested values (callers fall back buffered).
-schema_accum_add :: proc(acc: ^Schema_Accum, doc: ^tape.Document, root := tape.ROOT) -> bool {
-	return ops_write.columnar_accum_add(&acc.raw, doc, root)
-}
-
-// Adds a batch of single-row documents (e.g. one `records_scan` batch) in
-// one call, reusing accumulator scratch across all of them.
-schema_accum_add_docs :: proc(acc: ^Schema_Accum, docs: []tape.Document) -> bool {
-	return ops_write.columnar_accum_add_docs(&acc.raw, docs)
-}
+schema_accum_add :: ops_write.columnar_accum_add
+schema_accum_add_docs :: ops_write.columnar_accum_add_docs
+schema_accum_destroy :: ops_write.columnar_accum_destroy
 
 schema_accum_finish :: proc(acc: ^Schema_Accum) -> Stream_Schema {
-	a := acc.raw.allocator
-	cols, merr := materialize_flat_cols(acc.raw.root.children[:], a)
-	ops_write.columnar_accum_destroy(&acc.raw)
+	a := acc.allocator
+	cols, merr := materialize_flat_cols(acc.root.children[:], a)
+	ops_write.columnar_accum_destroy(acc)
 	if merr != nil {
 		return {allocator = a}
 	}
 	return {cols = cols, allocator = a}
-}
-
-schema_accum_destroy :: proc(acc: ^Schema_Accum) {
-	if acc == nil {
-		return
-	}
-	ops_write.columnar_accum_destroy(&acc.raw)
 }

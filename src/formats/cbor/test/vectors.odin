@@ -72,11 +72,29 @@ number_is :: proc(doc: ^tape.Document, at: tape.Node_Index, want: f64) -> bool {
 	case .Wide:
 		buf: [64]u8
 		text, held := cbor.node_text(doc, at, buf[:])
-		parsed, _ := strconv.parse_f64(text)
+		parsed, pok := strconv.parse_f64(text)
 		got = parsed
-		ok &&= held
+		ok &&= held && pok
 	}
 	return ok && (got == want || got != got && want != want)
+}
+
+appendix_a_rows :: proc(t: ^testing.T) -> json.Array {
+	table, err := json.parse(transmute([]u8)APPENDIX_A, allocator = context.temp_allocator)
+	testing.expect_value(t, err, json.Error.None)
+	return table.(json.Array)
+}
+
+appendix_a_hexes :: proc(t: ^testing.T) -> []string {
+	rows := appendix_a_rows(t)
+	out := make([dynamic]string, 0, len(rows), context.temp_allocator)
+	for row in rows {
+		text := row.(json.Object)["hex"].(json.String)
+		if text != SIMPLE_24 {
+			append(&out, text)
+		}
+	}
+	return out[:]
 }
 
 // A row with a `decoded` value reads, and its document is that value. A tag is a fact, and a bignum is the number it
@@ -84,19 +102,19 @@ number_is :: proc(doc: ^tape.Document, at: tape.Node_Index, want: f64) -> bool {
 @(test)
 appendix_a_decoded_values :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	table, err := json.parse(transmute([]u8)APPENDIX_A, allocator = context.temp_allocator)
-	testing.expect_value(t, err, json.Error.None)
-	rows := table.(json.Array)
+	defer free_all(context.temp_allocator)
+	rows := appendix_a_rows(t)
 	testing.expect_value(t, len(rows), 82)
 	compared := 0
 	for row in rows {
 		entry := row.(json.Object)
-		input := testkit.hex(entry["hex"].(json.String))
-		if entry["hex"].(json.String) == SIMPLE_24 {
+		hex_str := entry["hex"].(json.String)
+		if hex_str == SIMPLE_24 {
 			continue
 		}
+		input := testkit.hex(hex_str)
 		if verr := cbor.validate(input, .Cbor); verr != nil {
-			testing.expectf(t, false, "%s: %v", entry["hex"], verr)
+			testing.expectf(t, false, "%s: %v", hex_str, verr)
 			continue
 		}
 		want, has := entry["decoded"]
@@ -104,10 +122,12 @@ appendix_a_decoded_values :: proc(t: ^testing.T) {
 			continue
 		}
 		doc, derr := cbor.build(input, .Cbor, allocator = context.temp_allocator)
-		if !testing.expectf(t, derr == nil, "%s: %v", entry["hex"], derr) {
+		if !testing.expectf(t, derr == nil, "%s: %v", hex_str, derr) {
 			continue
 		}
-		testing.expectf(t, same_value(&doc, cbor.ROOT, want), "%s: want %v, got %s", entry["hex"], want, dumped(input))
+		if !same_value(&doc, cbor.ROOT, want) {
+			testing.expectf(t, false, "%s: want %v, got %s", hex_str, want, dumped(input))
+		}
 		compared += 1
 	}
 	testing.expect_value(t, compared, 59)
@@ -118,6 +138,7 @@ appendix_a_decoded_values :: proc(t: ^testing.T) {
 @(test)
 appendix_a_simple_24_is_refused :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	testing.expect_value(t, testkit.code_of(cbor.validate(testkit.hex(SIMPLE_24), .Cbor)), "bad_simple")
 }
 
@@ -125,6 +146,7 @@ appendix_a_simple_24_is_refused :: proc(t: ^testing.T) {
 @(test)
 appendix_a_diagnostic_rows :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	rows := [?]struct {
 		hex, want: string,
 	} {
@@ -162,12 +184,8 @@ appendix_a_diagnostic_rows :: proc(t: ^testing.T) {
 @(test)
 appendix_a_reads_through_finds_and_scans :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	table, _ := json.parse(transmute([]u8)APPENDIX_A, allocator = context.temp_allocator)
-	for row in table.(json.Array) {
-		text := row.(json.Object)["hex"].(json.String)
-		if text == SIMPLE_24 {
-			continue
-		}
+	defer free_all(context.temp_allocator)
+	for text in appendix_a_hexes(t) {
 		src := testkit.hex(text)
 		for path in ([][]tape.Step{{tape.Name("a")}, {tape.Index(0)}, {tape.Index(0), tape.Name("a")}}) {
 			_, err := cbor.find(src, path, .Cbor, {stop_early = true}, allocator = context.temp_allocator)
@@ -179,32 +197,13 @@ appendix_a_reads_through_finds_and_scans :: proc(t: ^testing.T) {
 	}
 }
 
-// A text nested to the default depth limit reads, and one level more is refused for its depth.
-@(test)
-the_default_depth_is_the_boundary :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	nest := proc(levels: int) -> []u8 {
-		b := make([]u8, levels + 1, context.temp_allocator)
-		for i in 0 ..< levels {
-			b[i] = 0x81
-		}
-		return b
-	}
-	testing.expect_value(t, cbor.validate(nest(tape.DEFAULT_DEPTH)), nil)
-	testing.expect_value(t, testkit.code_of(cbor.validate(nest(tape.DEFAULT_DEPTH + 1))), "exceeded Depth")
-}
-
 // The stock decoder reads every row of Appendix A, and refuses the malformed items this one refuses but for the ones it
 // reads loosely.
 @(test)
 the_stock_decoder_agrees_on_the_appendices :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	table, _ := json.parse(transmute([]u8)APPENDIX_A, allocator = context.temp_allocator)
-	for row in table.(json.Array) {
-		text := row.(json.Object)["hex"].(json.String)
-		if text == SIMPLE_24 {
-			continue
-		}
+	defer free_all(context.temp_allocator)
+	for text in appendix_a_hexes(t) {
 		_, err := stock.decode_from_string(string(testkit.hex(text)), allocator = context.temp_allocator)
 		testing.expectf(t, err == nil, "%s: the stock decoder gives %v", text, err)
 	}

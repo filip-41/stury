@@ -23,7 +23,7 @@ destroy_aux_binding :: proc(b: ^Aux_Binding) {
 	case .Single_Doc:
 		tape.destroy(&b.doc)
 	case .Record_Array:
-		if b.docs_in_blocks {
+		if len(b.blocks) > 0 {
 			for &blk in b.blocks {
 				tape.record_block_free(&blk.block)
 			}
@@ -56,7 +56,7 @@ hash_index_add_doc :: proc(idx: ^query.Hash_Index, h: ^query.Heap, d: tape.Docum
 	if ks != .Ok {
 		return ks
 	}
-	if has_key && key.kind != .Absent {
+	if has_key {
 		return query.hash_index_add(idx, key, row)
 	}
 	return .Ok
@@ -96,7 +96,7 @@ load_one_aux_source :: proc(plan: ^query.Plan, s: Aux_Source, alloc: runtime.All
 			return {}, {err = .No_Memory, read_err = kerr}
 		}
 	}
-	b := Aux_Binding{name = name_copy, spec = entry.spec, framing = s.framing, index_key = key_copy, group_dups = s.group_dups, allocator = alloc}
+	b := Aux_Binding{name = name_copy, spec = entry.spec, index_key = key_copy, allocator = alloc}
 	cleanup := true
 	defer if cleanup {
 		destroy_aux_binding(&b)
@@ -104,10 +104,7 @@ load_one_aux_source :: proc(plan: ^query.Plan, s: Aux_Source, alloc: runtime.All
 
 	aux_named, has_named := query.aux_named_for(plan, s.name)
 	aux_dem := &aux_named.demand if has_named else nil
-	has_dem := has_named
-	eff_mode := aux_dem.mode if (plan != nil && has_dem) else query.Demand_Mode.Whole
-	b.demand_mode = eff_mode
-	if plan != nil && has_dem && eff_mode == .None {
+	if has_named && aux_dem.mode == .None {
 		b.kind = .None
 		cleanup = false
 		return b, {}
@@ -128,7 +125,7 @@ load_one_aux_source :: proc(plan: ^query.Plan, s: Aux_Source, alloc: runtime.All
 
 	is_tabular := .Tabular_Header in entry.caps
 	is_columnar := .Columnar_Buffered_Write in entry.caps
-	use_framed := s.framing != .Single && !is_columnar && (!is_tabular || (has_cap && !dups_needs_build(entry, s.opts.dups)))
+	use_framed := s.framing != .Single && !is_columnar && (!is_tabular || (has_cap && !dups_needs_build(entry, s.opts.dups) && s.opts.dups != .First))
 	lres := load_aux_framed(&b, entry, s, aux_dem, has_cap, max_recs, alloc) if use_framed else load_aux_single_doc(&b, entry, s, aux_dem, alloc)
 	if lres.err != .None {
 		return {}, lres
@@ -139,7 +136,7 @@ load_one_aux_source :: proc(plan: ^query.Plan, s: Aux_Source, alloc: runtime.All
 
 @(private = "file")
 load_aux_single_doc :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source, aux_dem: ^query.Source_Demand, alloc: runtime.Allocator) -> Aux_Load_Result {
-	if aux_dem != nil && aux_dem.mode == .Partial && entry.supports_scan && !dups_needs_build(entry, s.opts.dups) {
+	if aux_dem != nil && aux_dem.mode == .Partial && entry.supports_scan && !dups_needs_build(entry, s.opts.dups) && s.opts.dups != .First {
 		ro := s.opts
 		ro.runner = nil
 		dem, dem_owned, derr := prepare_single_aux_demand(aux_dem, s.index_by_key, alloc)
@@ -151,7 +148,7 @@ load_aux_single_doc :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source,
 		}
 		doc, ser := scan(s.src, &dem, entry.spec, {}, ro, alloc)
 		if ser != nil {
-			return {err = .No_Memory if is_alloc_err(ser) else .Read_Error, read_err = ser}
+			return {err = tape_err_kind(ser), read_err = ser}
 		}
 		if aux_all_mismatched(&doc, aux_dem.paths) {
 			tape.destroy(&doc)
@@ -162,7 +159,7 @@ load_aux_single_doc :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source,
 	}
 	doc, ber := build(s.src, entry.spec, s.opts, alloc)
 	if ber != nil {
-		return {err = .No_Memory if is_alloc_err(ber) else .Read_Error, read_err = ber}
+		return {err = tape_err_kind(ber), read_err = ber}
 	}
 	b.kind, b.doc, b.partial, b.records = .Single_Doc, doc, false, 1
 	return {}
@@ -298,6 +295,38 @@ push_aux_record :: proc(
 }
 
 @(private = "file")
+materialize_aux_record :: proc(
+	src: []u8,
+	spec: Spec,
+	ro: tape.Options,
+	r_info: tape.Record,
+	scanned_doc: ^tape.Document,
+	from_scan, clear_partial, in_slab: bool,
+	doc_alloc: runtime.Allocator,
+) -> (doc: tape.Document, err: Exec_Error, read_err: tape.Error) {
+	if from_scan {
+		cerr: runtime.Allocator_Error
+		doc, cerr = tape.clone_document(scanned_doc, doc_alloc)
+		if cerr != nil {
+			return {}, .No_Memory, cerr
+		}
+		if clear_partial && doc.partial != nil {
+			if !in_slab {
+				free(doc.partial, doc_alloc)
+			}
+			doc.partial = nil
+		}
+		return doc, .None, nil
+	}
+	berr: tape.Error
+	doc, berr = build(record_slice(src, r_info), spec, ro, doc_alloc)
+	if berr != nil {
+		return {}, tape_err_kind(berr), adjust_err_offset(berr, r_info.lo)
+	}
+	return doc, .None, nil
+}
+
+@(private = "file")
 load_aux_json_lines_parallel :: proc(
 	b: ^Aux_Binding,
 	s: Aux_Source,
@@ -326,7 +355,6 @@ load_aux_json_lines_parallel :: proc(
 	}
 	Par_Aux_Job :: struct {
 		src:       []u8,
-		jspec:     json.Spec,
 		ro:        tape.Options,
 		use_scan:  bool,
 		rec_dem:   ^tape.Demand,
@@ -349,7 +377,6 @@ load_aux_json_lines_parallel :: proc(
 	}
 	job := Par_Aux_Job{
 		src      = s.src,
-		jspec    = jspec,
 		ro       = s.opts,
 		use_scan = use_scan,
 		rec_dem  = rec_dem,
@@ -393,15 +420,14 @@ load_aux_json_lines_parallel :: proc(
 		if !j.use_scan {
 			frame_ro.dups = .Last
 		}
-		lr := json.records_open(j.src[:c.hi], .Lines, j.jspec, frame_ro)
+		lr := json.records_open(j.src[:c.hi], .Lines, .Json, frame_ro)
 		if k > 0 {
 			lr.pos = c.lo
 			lr.at = .Open
 		}
 		defer tape.destroy_records(&lr)
 		if lr.err != nil {
-			co.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
-			co.read_err = lr.err
+			co.err, co.read_err = tape_err_kind(lr.err), lr.err
 			return
 		}
 
@@ -416,26 +442,13 @@ load_aux_json_lines_parallel :: proc(
 			for i in 0 ..< n {
 				r_info := out_recs[i]
 				if r_info.err != nil {
-					co.err = .No_Memory if is_alloc_err(r_info.err) else .Read_Error
-					co.read_err = r_info.err
+					co.err, co.read_err = tape_err_kind(r_info.err), r_info.err
 					return
 				}
-				rec_doc: tape.Document
-				if j.use_scan {
-					cerr: runtime.Allocator_Error
-					rec_doc, cerr = tape.clone_document(&batch_docs[i], slab_alloc)
-					if cerr != nil {
-						co.err, co.read_err = .No_Memory, cerr
-						return
-					}
-				} else {
-					berr: tape.Error
-					rec_doc, berr = json.build(record_slice(j.src, r_info), j.jspec, chunk_ro, slab_alloc)
-					if berr != nil {
-						co.err = .No_Memory if is_alloc_err(berr) else .Read_Error
-						co.read_err = berr
-						return
-					}
+				rec_doc, merr, mrerr := materialize_aux_record(j.src, json.Spec.Json, chunk_ro, r_info, &batch_docs[i], j.use_scan, false, true, slab_alloc)
+				if merr != .None {
+					co.err, co.read_err = merr, mrerr
+					return
 				}
 				if _, aerr := append(&co.docs, rec_doc); aerr != nil {
 					co.err, co.read_err = .No_Memory, aerr
@@ -444,8 +457,7 @@ load_aux_json_lines_parallel :: proc(
 			}
 		}
 		if lr.err != nil {
-			co.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
-			co.read_err = lr.err
+			co.err, co.read_err = tape_err_kind(lr.err), lr.err
 		}
 	}
 
@@ -483,7 +495,6 @@ load_aux_json_lines_parallel :: proc(
 	b.kind = .Record_Array
 	b.docs = all_docs
 	b.blocks = blocks
-	b.docs_in_blocks = true
 	b.records = u64(total)
 	return {}, true
 }
@@ -532,14 +543,14 @@ load_aux_framed :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source, aux
 	}
 	recs, oerr := records_open(s.src, entry.spec, tf, frame_ro, nil, alloc)
 	if oerr != nil {
-		return {err = .No_Memory if is_alloc_err(oerr) else .Read_Error, read_err = oerr}
+		return {err = tape_err_kind(oerr), read_err = oerr}
 	}
 	if recs == nil {
 		return {err = .Unsupported}
 	}
 	defer tape.destroy_records(recs)
 	if recs.err != nil {
-		return {err = .No_Memory if is_alloc_err(recs.err) else .Read_Error, read_err = recs.err}
+		return {err = tape_err_kind(recs.err), read_err = recs.err}
 	}
 
 	is_members := s.framing == .Members
@@ -598,40 +609,20 @@ load_aux_framed :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source, aux
 		for i in 0 ..< n {
 			r_info := out_recs[i]
 			if r_info.err != nil {
-				return {err = .No_Memory if is_alloc_err(r_info.err) else .Read_Error, read_err = r_info.err}
+				return {err = tape_err_kind(r_info.err), read_err = r_info.err}
 			}
-			rec_doc: tape.Document
-			if scan_records {
-				cerr: runtime.Allocator_Error
-				rec_doc, cerr = tape.clone_document(&batch_docs[i], doc_alloc)
-				if cerr != nil {
-					return {err = .No_Memory, read_err = cerr}
-				}
-				if !use_scan {
-					// Whole-row tabular scan used a synthetic root demand; drop `partial` metadata.
-					if !use_slab && rec_doc.partial != nil {
-						free(rec_doc.partial, doc_alloc)
-					}
-					rec_doc.partial = nil
-				}
-			} else {
-				berr: tape.Error
-				rec_doc, berr = build(record_slice(s.src, r_info), entry.spec, ro, doc_alloc)
-				if berr != nil {
-					return {err = .No_Memory if is_alloc_err(berr) else .Read_Error, read_err = berr}
-				}
+			rec_doc, merr, mrerr := materialize_aux_record(s.src, entry.spec, ro, r_info, &batch_docs[i], scan_records, !use_scan, use_slab, doc_alloc)
+			if merr != .None {
+				return {err = merr, read_err = mrerr}
 			}
 			if pres := push_aux_record(&docs_dyn, &members_dyn, is_members, entry.format, s.src, r_info, rec_doc, alloc); pres.err != .None {
 				return pres
 			}
 			b.records += 1
-			if has_cap && b.records >= max_recs {
-				break
-			}
 		}
 	}
 	if recs.err != nil && !(has_cap && b.records >= max_recs) {
-		return {err = .No_Memory if is_alloc_err(recs.err) else .Read_Error, read_err = recs.err}
+		return {err = tape_err_kind(recs.err), read_err = recs.err}
 	}
 
 	b.partial = use_scan
@@ -641,7 +632,6 @@ load_aux_framed :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source, aux
 		b.kind, b.docs = .Record_Array, docs_dyn[:]
 		if use_slab {
 			b.blocks = slab_blocks
-			b.docs_in_blocks = true
 		}
 	}
 	clean_partial = false
@@ -657,7 +647,7 @@ prepare_framed_aux_demand :: proc(
 	dups: tape.Duplicates,
 	alloc: runtime.Allocator,
 ) -> (use_scan: bool, rec_dem: tape.Demand, dem_owned: bool, err: runtime.Allocator_Error) {
-	if !entry.supports_scan || dups_needs_build(entry, dups) || aux_dem == nil || aux_dem.mode != .Partial {
+	if !entry.supports_scan || dups_needs_build(entry, dups) || dups == .First || aux_dem == nil || aux_dem.mode != .Partial {
 		return false, {}, false, nil
 	}
 	steps_list := make([dynamic][]tape.Step, 0, len(aux_dem.paths) + 1, alloc) or_return

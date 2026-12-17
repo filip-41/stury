@@ -160,36 +160,6 @@ expect_line_find_scan_parity :: proc(
 	}
 }
 
-@(private = "file")
-expect_parallel_scan_parity :: proc(
-	t: ^testing.T, src: []u8, framing: tape.Framing, runner: ^tape.Runner,
-	dem: ^tape.Demand, batch: int, read := tape.Read_Options{}, loc := #caller_location,
-) -> int {
-	rs := json.records_open(src, framing, .Json)
-	rp := json.records_open(src, framing, .Json, {runner = runner})
-	defer tape.destroy_records(&rs)
-	defer tape.destroy_records(&rp)
-	out_s := make([]tape.Record, batch, context.temp_allocator)
-	docs_s := make([]tape.Document, batch, context.temp_allocator)
-	out_p := make([]tape.Record, batch, context.temp_allocator)
-	docs_p := make([]tape.Document, batch, context.temp_allocator)
-	total := 0
-	for {
-		ns := json.records_scan(&rs, dem, out_s, docs_s, read)
-		np := json.records_scan(&rp, dem, out_p, docs_p, read)
-		testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err, "scan parity: ns=%d np=%d idx=%d/%d err=%v/%v", ns, np, rs.index, rp.index, rs.err, rp.err, loc = loc)
-		for i in 0 ..< min(ns, np) {
-			testing.expect_value(t, out_p[i], out_s[i], loc = loc)
-			testing.expect_value(t, len(docs_p[i].nodes), len(docs_s[i].nodes), loc = loc)
-		}
-		for i in 0 ..< ns { tape.destroy(&docs_s[i]) }
-		for i in 0 ..< np { tape.destroy(&docs_p[i]) }
-		total += ns
-		if ns == 0 { break }
-	}
-	return total
-}
-
 // Each line's record is judged, found and scanned as a read of the line alone does, with its offsets in the text, and
 // a refused record leaves the records going on at the next line.
 @(test)
@@ -1236,20 +1206,7 @@ parallel_records_worker_reuse_and_gaps :: proc(t: ^testing.T) {
 	src := transmute([]u8)strings.to_string(b)
 
 	// 1. Validate parity (also exercises `.Lines` attached fast loop in both serial and parallel).
-	{
-		rs := json.records_open(src, .Lines, .Json)
-		rp := json.records_open(src, .Lines, .Json, {runner = &pool.runner})
-		defer tape.destroy_records(&rs)
-		defer tape.destroy_records(&rp)
-		out_s: [16]tape.Record
-		out_p: [16]tape.Record
-		ns := json.records_validate(&rs, out_s[:])
-		np := json.records_validate(&rp, out_p[:])
-		testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err, "validate parity: ns=%d np=%d idx=%d/%d pos=%d/%d err=%v/%v", ns, np, rs.index, rp.index, rs.pos, rp.pos, rs.err, rp.err)
-		for i in 0 ..< min(ns, np) {
-			testing.expect_value(t, out_p[i], out_s[i])
-		}
-	}
+	testkit.records_parallel_validate_agree(t, json.reads(.Json), json.as(.Json), src, .Lines, &pool.runner, batch_size = 16, label = "lines")
 
 	// 2. Whole-root and projected `records_scan` parity across multiple 256-record batches (per-worker Record_Block + lent reuse).
 	dem_whole, derr_w := tape.demand_of({{}})
@@ -1262,46 +1219,14 @@ parallel_records_worker_reuse_and_gaps :: proc(t: ^testing.T) {
 	defer tape.destroy_demand(&dem_proj)
 
 	for dem in ([]^tape.Demand{&dem_whole, &dem_proj}) {
-		expect_parallel_scan_parity(t, src, .Lines, &pool.runner, dem, 256)
+		testkit.records_parallel_scan_agree(t, json.reads(.Json), json.as(.Json), src, .Lines, dem, &pool.runner, 256, "lines")
 	}
 
 	// 3. `records_find` parity across multiple batches (per-worker `Records` reuse).
-	{
-		rs := json.records_open(src, .Lines, .Json)
-		rp := json.records_open(src, .Lines, .Json, {runner = &pool.runner})
-		defer tape.destroy_records(&rs)
-		defer tape.destroy_records(&rp)
-		out_s := make([]tape.Record, 256, context.temp_allocator)
-		ans_s := make([]tape.Span_Answer, 256, context.temp_allocator)
-		out_p := make([]tape.Record, 256, context.temp_allocator)
-		ans_p := make([]tape.Span_Answer, 256, context.temp_allocator)
-		for {
-			ns := json.records_find(&rs, p_id[:], out_s, ans_s)
-			np := json.records_find(&rp, p_id[:], out_p, ans_p)
-			testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err, "find parity: ns=%d np=%d", ns, np)
-			for i in 0 ..< min(ns, np) {
-				testing.expect_value(t, out_p[i], out_s[i])
-				testing.expect_value(t, ans_p[i], ans_s[i])
-			}
-			if ns == 0 {
-				break
-			}
-		}
-	}
+	testkit.records_parallel_find_agree(t, json.reads(.Json), json.as(.Json), src, .Lines, p_id[:], &pool.runner, 256, "lines")
 
 	// 4. First-chunk fatal error (`max_bytes`) wins even when multiple later chunks also exceed `max_bytes`.
-	{
-		rs := json.records_open(src, .Lines, .Json)
-		rp := json.records_open(src, .Lines, .Json, {runner = &pool.runner})
-		rs.max_bytes, rp.max_bytes = 120, 120
-		defer tape.destroy_records(&rs)
-		defer tape.destroy_records(&rp)
-		out_s: [16]tape.Record
-		out_p: [16]tape.Record
-		ns := json.records_validate(&rs, out_s[:])
-		np := json.records_validate(&rp, out_p[:])
-		testing.expectf(t, ns == np && rs.index == rp.index && rs.pos == rp.pos && rs.err == rp.err, "max_bytes validate parity: ns=%d np=%d idx=%d/%d pos=%d/%d err=%v/%v", ns, np, rs.index, rp.index, rs.pos, rp.pos, rs.err, rp.err)
-	}
+	testkit.records_parallel_validate_agree(t, json.reads(.Json), json.as(.Json), src, .Lines, &pool.runner, max_bytes = 120, batch_size = 16, label = "max_bytes")
 }
 
 // Whole-root `.Lines` `records_scan` fast path: chunk refill across >64 KiB of nodes, huge single-line fallback,
@@ -1386,7 +1311,7 @@ records_whole_lines_fast_path_edge_cases :: proc(t: ^testing.T) {
 	pool: host.Pool
 	testing.expect(t, host.pool_init(&pool, 4) == nil)
 	defer host.pool_destroy(&pool)
-	expect_parallel_scan_parity(t, src, .Lines, &pool.runner, &whole, 256)
+	testkit.records_parallel_scan_agree(t, json.reads(.Json), json.as(.Json), src, .Lines, &whole, &pool.runner, 256, "whole")
 }
 
 @(test)
@@ -1460,25 +1385,9 @@ records_seq_walk_stopped_and_parallel_prefix_recovery :: proc(t: ^testing.T) {
 		defer host.pool_destroy(&pool)
 
 		for stop in ([?]bool{false, true}) {
-			rs := json.records_open(src, .Seq, .Json)
-			rp := json.records_open(src, .Seq, .Json, {runner = &pool.runner})
-			defer tape.destroy_records(&rs)
-			defer tape.destroy_records(&rp)
-
-			out_s := make([]tape.Record, total_want + 16, context.temp_allocator)
-			ans_s := make([]tape.Span_Answer, total_want + 16, context.temp_allocator)
-			out_p := make([]tape.Record, total_want + 16, context.temp_allocator)
-			ans_p := make([]tape.Span_Answer, total_want + 16, context.temp_allocator)
-
-			ns := json.records_find(&rs, path[:], out_s, ans_s, {stop_early = stop})
-			np := json.records_find(&rp, path[:], out_p, ans_p, {stop_early = stop})
-			testing.expectf(t, ns == total_want && np == total_want && rs.err == nil && rp.err == nil, "stop=%v find par parity: ns=%d np=%d want=%d errs=%v/%v", stop, ns, np, total_want, rs.err, rp.err)
-			for i in 0 ..< min(ns, np) {
-				testing.expect_value(t, out_p[i], out_s[i])
-				testing.expect_value(t, ans_p[i], ans_s[i])
-			}
-
-			got_scan := expect_parallel_scan_parity(t, src, .Seq, &pool.runner, &demand, total_want + 16, {stop_early = stop})
+			got_find := testkit.records_parallel_find_agree(t, json.reads(.Json), json.as(.Json), src, .Seq, path[:], &pool.runner, total_want + 16, "seq", read = {stop_early = stop})
+			testing.expect_value(t, got_find, total_want)
+			got_scan := testkit.records_parallel_scan_agree(t, json.reads(.Json), json.as(.Json), src, .Seq, &demand, &pool.runner, total_want + 16, "seq", read = {stop_early = stop})
 			testing.expect_value(t, got_scan, total_want)
 		}
 	}

@@ -1,5 +1,6 @@
 package engine
 
+import "stury:formats/xml"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -52,13 +53,6 @@ Route_Why :: enum u8 {
 
 Route_Whys :: bit_set[Route_Why; u32]
 
-Active_Hint :: enum u8 {
-	None,
-	Spine_Split,
-	Projection_Direct,
-	Conditional_Whole,
-}
-
 Route_Options :: struct {
 	runner:            ^tape.Runner,
 	where_mode:        bool,
@@ -88,13 +82,11 @@ Decision :: struct {
 	spec:          Spec,
 	entry:         Format_Entry,
 	framing:       Framing,
-	keep_facts:    bool,
-	keep_origins:  bool,
-	demand_mode:   query.Demand_Mode,
-	active_hint:   Active_Hint,
-	parallel:      bool,
-	file_parallel: bool,
-	rerun_safe:    bool,
+	keep_facts:   bool,
+	keep_origins: bool,
+	demand_mode:  query.Demand_Mode,
+	parallel:     bool,
+	rerun_safe:   bool,
 }
 
 // True when `dups` requires full container builds instead of partial scan / path reads.
@@ -207,6 +199,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 	}
 	if opts.null_input {
 		d.kind = .Whole
+		d.whys += {.Demand_None}
 		d.primary_why = .Demand_None
 		return d
 	}
@@ -217,7 +210,6 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 		if has_runner && !parallel_eval_blocked {
 			d.kind = .Files_Parallel
 			d.parallel = true
-			d.file_parallel = true
 			d.whys += {.Parallel_Worker_Pool}
 			d.primary_why = .Many_Files
 			return d
@@ -229,14 +221,8 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 		// Direct leaf/column projection without invoking the evaluator.
 		if can_use_projection_direct(plan, entry, opts) && !(.Clark_Namespaces in entry.caps && xml_demand_has_clark(main)) {
 			d.kind = .Projection_Direct
-			d.active_hint = .Projection_Direct
-			par_delim := ((framing == .Lines && .Parallel_Lines in entry.caps) || (framing == .Seq && .Parallel_Seq in entry.caps)) &&
-				(opts.input_bytes == 0 || opts.input_bytes >= RECORDS_PARALLEL_FROM)
-			par_elem := framing == .Elements && .Parallel_Elements in entry.caps &&
-				(opts.input_bytes == 0 || opts.input_bytes >= COLUMNAR_PARALLEL_FROM)
-			d.parallel = (par_delim || par_elem) &&
-				has_runner &&
-				!opts.serial_eval_ctx
+			min_par, can_par_fr := parallel_framing_min_bytes(entry, framing)
+			d.parallel = can_par_fr && has_runner && !opts.serial_eval_ctx && (opts.input_bytes == 0 || opts.input_bytes >= min_par)
 			if d.parallel {
 				d.whys += {.Parallel_Worker_Pool}
 			}
@@ -248,7 +234,6 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 		// Conditional whole: scan predicate demand first, build whole only on match.
 		if can_use_conditional_whole(plan, entry, framing, opts, serial_blocked) {
 			d.kind = .Conditional_Whole
-			d.active_hint = .Conditional_Whole
 			cond_par_fmt := (framing == .Lines && .Tabular_Header in entry.caps) ||
 				((framing == .Lines || framing == .Seq) && entry.id == .Json)
 			d.parallel = cond_par_fmt &&
@@ -274,9 +259,8 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 			return d
 		}
 		d.whys += {.Records_Framing}
-		is_elem_par := framing == .Elements && .Parallel_Elements in entry.caps
-		min_par_bytes := COLUMNAR_PARALLEL_FROM if is_elem_par else RECORDS_PARALLEL_FROM
-		records_eligible := (((framing == .Lines && .Parallel_Lines in entry.caps) || (framing == .Seq && .Parallel_Seq in entry.caps)) || is_elem_par) &&
+		min_par_bytes, can_par_fr := parallel_framing_min_bytes(entry, framing)
+		records_eligible := can_par_fr &&
 			has_runner &&
 			!serial_blocked &&
 			(opts.input_bytes == 0 || opts.input_bytes >= min_par_bytes)
@@ -289,7 +273,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 		} else {
 			if !has_runner || parallel_eval_blocked {
 				// Reason already recorded in `whys`.
-			} else if opts.input_bytes > 0 && opts.input_bytes < min_par_bytes {
+			} else if can_par_fr && opts.input_bytes > 0 && opts.input_bytes < min_par_bytes {
 				d.whys += {.Input_Too_Small}
 			}
 			d.kind = .Records_Serial
@@ -312,7 +296,6 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 	// 7. Per-element spine split over array elements in a single JSON/CBOR document.
 	if plan != nil && !opts.force_whole && !dups_build && can_use_spine_parallel(plan, entry, has_runner, parallel_eval_blocked, opts) {
 		d.kind = .Spine_Parallel
-		d.active_hint = .Spine_Split
 		d.parallel = true
 		d.whys += {.Spine_Split_Hit, .Parallel_Worker_Pool}
 		d.primary_why = .Spine_Split_Hit
@@ -323,6 +306,7 @@ decide :: proc(plan: ^query.Plan, spec: Spec, framing := Framing.Single, opts :=
 	if !entry.supports_scan || (.Clark_Namespaces in entry.caps && xml_demand_has_clark(main)) {
 		d.kind = .Whole
 		d.demand_mode = .Whole
+		d.whys += {.Format_No_Scan}
 		d.primary_why = .Format_No_Scan
 		return d
 	}
@@ -372,14 +356,22 @@ can_use_projection_direct :: proc "contextless" (plan: ^query.Plan, entry: Forma
 	return true
 }
 
+@(private = "file")
+parallel_framing_min_bytes :: proc "contextless" (entry: Format_Entry, framing: Framing) -> (int, bool) {
+	#partial switch framing {
+	case .Lines:    return RECORDS_PARALLEL_FROM, .Parallel_Lines in entry.caps
+	case .Seq:      return RECORDS_PARALLEL_FROM, .Parallel_Seq in entry.caps
+	case .Elements: return COLUMNAR_PARALLEL_FROM, .Parallel_Elements in entry.caps
+	}
+	return 0, false
+}
+
 // True when any XML demand path uses Clark notation (`{uri}local`), which requires a built document for namespace resolution.
 @(private = "file")
 xml_demand_has_clark :: proc "contextless" (main: query.Source_Demand) -> bool {
 	for p in main.paths {
-		for s in p.steps {
-			if name, ok := s.(tape.Name); ok && len(name) > 0 && name[0] == '{' {
-				return true
-			}
+		if xml.expanded_step(p.steps) {
+			return true
 		}
 	}
 	return false
@@ -397,12 +389,12 @@ can_use_conditional_whole :: proc "contextless" (plan: ^query.Plan, entry: Forma
 	if !cw.active || !entry.supports_scan || serial_blocked || opts.where_mode || opts.comments_out || opts.facts {
 		return false
 	}
-	return cw.pred_demand.mode == .Partial
+	return cw.pred_demand.mode == .Partial && !(.Clark_Namespaces in entry.caps && xml_demand_has_clark(cw.pred_demand))
 }
 
 @(private = "file")
 can_use_spine_parallel :: proc "contextless" (plan: ^query.Plan, entry: Format_Entry, has_runner, parallel_blocked: bool, opts: Route_Options) -> bool {
-	if opts.disable_spine_parallel || len(plan.serial_why) > 0 || opts.where_mode {
+	if opts.disable_spine_parallel || opts.where_mode {
 		return false
 	}
 	sp := &plan.hints.split

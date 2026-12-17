@@ -139,3 +139,32 @@ serve_inspect_diff_edit_and_file_inference :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(lines[12], `"ok":true`) && strings.contains(lines[12], `// keep me`) && strings.contains(lines[12], `3`) && !strings.contains(lines[12], `\"b\"`), lines[12])
 	testing.expect(t, strings.contains(lines[13], `"ok":true`) && strings.contains(lines[13], `"changed":false`) && strings.contains(lines[13], `# header comment`), lines[13])
 }
+
+@(test)
+serve_schema_ref_mount_map :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	p_sub := write_tmp_file(t, dir, "pos.json", transmute([]u8)string(`{"type":"integer","minimum":5}`))
+	defer delete(p_sub)
+	mount := fmt.aprintf("https://example.com/schemas=%s", dir); defer delete(mount)
+	reqs :=
+		`{"id":1,"op":"check","schema":{"$ref":"https://example.com/schemas/pos.json"},"data":10}` + "\n" +
+		`{"id":2,"op":"check","schema":{"$ref":"https://example.com/schemas/pos.json"},"data":2}` + "\n"
+
+	rs := invoke({"serve", "--stdio", "--allow-files", "--schema-ref", mount}, transmute([]u8)reqs)
+	defer run_out_destroy(&rs)
+	testing.expectf(t, rs.code == 0, "serve mount failed: %s", rs.stderr)
+	lines := strings.split_lines(strings.trim_space(rs.stdout)); defer delete(lines)
+	if testing.expectf(t, len(lines) == 2, "expected 2 responses, got %d:\n%s", len(lines), rs.stdout) {
+		testing.expect(t, strings.contains(lines[0], `"valid":true`), lines[0])
+		testing.expect(t, strings.contains(lines[1], `"valid":false`), lines[1])
+	}
+
+	// Non-directory mount target is rejected upfront at serve startup.
+	bad_mount := fmt.aprintf("https://example.com/schemas=%s", p_sub); defer delete(bad_mount)
+	rb := invoke({"serve", "--stdio", "--allow-files", "--schema-ref", bad_mount}, transmute([]u8)string(`{"id":1,"op":"ping"}` + "\n"))
+	defer run_out_destroy(&rb)
+	testing.expect_value(t, rb.code, 2)
+	testing.expect(t, strings.contains(rb.stderr, "not an accessible directory"), rb.stderr)
+}

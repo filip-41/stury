@@ -82,12 +82,23 @@ compile_and_check_filter :: proc(
 
 @(private = "file")
 emit_filter_problem :: proc(osink: ^Out_Stream, file_path: string, res: ^stury.Filter_Check_Result, flush: bool, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
-	local_ci: CI_Report
-	ci_report_init(&local_ci, alloc)
-	defer ci_report_destroy(&local_ci)
-	if !ci_record_filter_errors(&local_ci, file_path, res.errors, alloc) ||
-	   !emit_problem_object(osink, file_path, local_ci.findings[:], res.truncated, true, alloc) ||
-	   (flush && !out_stream_flush(osink)) {
+	items, ierr := make([]Problem_Item, len(res.errors), alloc)
+	if ierr != nil {
+		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
+		return EXIT_RUNTIME
+	}
+	defer {
+		for it in items { delete(it.message, alloc) }
+		delete(items, alloc)
+	}
+	build_ok := true
+	for fe, idx in res.errors {
+		msg, merr := engine.check_filter_error_message(fe, alloc)
+		if merr != nil { build_ok = false; break }
+		_, pcode, _ := ci_filter_rule(fe.kind)
+		items[idx] = {pointer = fe.path, code = pcode, message = msg, suggestion = fe.suggestion}
+	}
+	if !build_ok || !emit_problem_items(osink, file_path, items, res.truncated, true, alloc) || (flush && !out_stream_flush(osink)) {
 		if osink.failed {
 			return report_stdout_error(stderr_w, osink.io_err) if flush else EXIT_USAGE
 		}
@@ -140,7 +151,7 @@ run_check_filter :: proc(
 	}
 
 	ddl_table := ""
-	sc, _, sc_ok := compile_schema_file(o, o.schema_file, stderr_w, alloc, stdin_override, ddl_table_out = &ddl_table)
+	sc, sc_ok := compile_schema_file(o, o.schema_file, stderr_w, alloc, stdin_override, ddl_table_out = &ddl_table)
 	if !sc_ok {
 		if ddl_table != "" { delete(ddl_table, alloc) }
 		return EXIT_USAGE
@@ -183,7 +194,7 @@ run_check_filter :: proc(
 		if bl_mode {
 			return baseline_finish_check(o, &ci_rep, &bl, bl_existed, true, res.truncated, EXIT_OK, &osink, stderr_w, alloc)
 		}
-		if ecode, eok := ci_report_finish_emit(&ci_rep, o.report, &osink, stderr_w, alloc); !eok { return ecode }
+		if ecode := ci_report_finish_emit(&ci_rep, o.report, &osink, stderr_w, alloc); ecode != EXIT_OK { return ecode }
 		if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
 		return EXIT_OK if res.valid else EXIT_FALSY
 	}
@@ -252,7 +263,7 @@ check_config_filter_file :: proc(
 	ddl_table := ""
 	if fo.sql && is_ddl_schema_path(schema_path) {
 		sc_ok: bool
-		sc, _, sc_ok = compile_schema_file(&fo, schema_path, stderr_w, alloc, ddl_table_out = &ddl_table)
+		sc, sc_ok = compile_schema_file(&fo, schema_path, stderr_w, alloc, ddl_table_out = &ddl_table)
 		if !sc_ok {
 			if ddl_table != "" { delete(ddl_table, alloc) }
 			return EXIT_USAGE, true

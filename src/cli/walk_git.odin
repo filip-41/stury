@@ -5,34 +5,30 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 
+@(private, rodata)
+IGNORE_FILE_NAMES := [3]string{".gitignore", ".ignore", ".sturyignore"}
+
+@(private, optimization_mode = "favor_size")
+read_dir_ignores :: proc(w: ^Walker, dir, sep, base: string, mask := [3]bool{true, true, true}) {
+	for name, i in IGNORE_FILE_NAMES {
+		if !mask[i] { continue }
+		ig := strings.concatenate({dir, sep, name}, w.alloc)
+		read_ignores(w, ig, base)
+		delete(ig, w.alloc)
+	}
+}
+
 // Locates the git work tree containing `root` (a directory holding `.git` at or above `root`)
 // and loads global excludes, repository `info/exclude`, and `.gitignore` files from the work
 // tree root down to `root`'s parent. Returns true if `root` itself or an ancestor is ignored.
 @(private, optimization_mode = "favor_size")
 open_work_tree :: proc(w: ^Walker, root: string) -> (skipped: bool) {
-	abs, aerr := os.get_absolute_path(root, w.alloc)
-	if aerr != nil {
-		if filepath.is_abs(root) {
-			abs, aerr = filepath.clean(root, w.alloc)
-		} else if cwd, cerr := os.get_working_directory(w.alloc); cerr == nil {
-			abs, aerr = filepath.join({cwd, root}, w.alloc)
-			delete(cwd, w.alloc)
-		}
-		if aerr != nil {
-			return false
-		}
+	abs, aerr := ci_resolve_abs_clean(root, w.alloc)
+	if aerr != nil || abs == "" {
+		return false
 	}
 	defer delete(abs, w.alloc)
-
-	trimmed := abs
-	for len(trimmed) > 1 && os.is_path_separator(trimmed[len(trimmed) - 1]) {
-		when ODIN_OS == .Windows {
-			if len(trimmed) == 3 && trimmed[1] == ':' {
-				break
-			}
-		}
-		trimmed = trimmed[:len(trimmed) - 1]
-	}
+	trimmed := ci_trim_trailing_slash(abs)
 
 	top := trimmed
 	found := false
@@ -51,12 +47,8 @@ open_work_tree :: proc(w: ^Walker, root: string) -> (skipped: bool) {
 		return false
 	}
 
-	rel_raw := strings.trim_left(trimmed[len(top):], "/\\")
-	above_s, was_alloc := strings.replace_all(rel_raw, "\\", "/", w.alloc)
-	if !was_alloc && above_s != "" {
-		above_s = strings.clone(above_s, w.alloc)
-	}
-	w.above = above_s
+	rel_raw := strings.trim_left(trimmed[len(top):], "/")
+	w.above = strings.clone(rel_raw, w.alloc) if rel_raw != "" else ""
 	w.in_work_tree = true
 
 	top_sep := path_join_sep(top)
@@ -98,25 +90,19 @@ open_work_tree :: proc(w: ^Walker, root: string) -> (skipped: bool) {
 	read_ignores(w, excl_path, "")
 	delete(excl_path, w.alloc)
 
-	load_ancestor_ignores :: proc(w: ^Walker, top, top_sep, prefix: string) {
-		names := [3]string{".gitignore", ".ignore", ".sturyignore"}
-		for name in names {
-			ig := strings.concatenate({top, top_sep, name}, w.alloc) if prefix == "" else strings.concatenate({top, top_sep, prefix, "/", name}, w.alloc)
-			read_ignores(w, ig, prefix)
-			delete(ig, w.alloc)
-		}
-	}
 	if w.above != "" {
-		load_ancestor_ignores(w, top, top_sep, "")
+		read_dir_ignores(w, top, top_sep, "")
 	}
 	for i := 0; i < len(w.above); i += 1 {
 		if w.above[i] == '/' {
 			prefix := w.above[:i]
-			skipped ||= ignored(w, prefix, true)
-			load_ancestor_ignores(w, top, top_sep, prefix)
+			if ignored(w, prefix, true) { return true }
+			anc_dir := strings.concatenate({top, top_sep, prefix}, w.alloc)
+			read_dir_ignores(w, anc_dir, "/", prefix)
+			delete(anc_dir, w.alloc)
 		}
 	}
-	return skipped || (w.above != "" && ignored(w, w.above, true))
+	return w.above != "" && ignored(w, w.above, true)
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -254,7 +240,7 @@ trim_unescaped_trailing_spaces :: proc "contextless" (line: string) -> string {
 }
 
 // Loads ignore rules from `path` scoped to `base` (relative to git work tree root).
-@(private, optimization_mode = "favor_size")
+@(private = "file", optimization_mode = "favor_size")
 read_ignores :: proc(w: ^Walker, path, base: string) {
 	text, err := os.read_entire_file(path, w.alloc)
 	if err != nil {
@@ -263,10 +249,7 @@ read_ignores :: proc(w: ^Walker, path, base: string) {
 	base_owned := strings.clone(base, w.alloc) if base != "" else ""
 	append(&w.ignore_files, Ignore_File{text = text, base = base_owned})
 
-	s := string(text)
-	if len(s) >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF {
-		s = s[3:]
-	}
+	s := strings.trim_prefix(string(text), "\xEF\xBB\xBF")
 	for raw in strings.split_lines_iterator(&s) {
 		line := trim_unescaped_trailing_spaces(raw)
 		if line == "" || line[0] == '#' {
@@ -277,17 +260,6 @@ read_ignores :: proc(w: ^Walker, path, base: string) {
 			append(&w.ignores, Ignore_Rule{glob = g, base = base_owned})
 		}
 	}
-}
-
-@(private, optimization_mode = "favor_size")
-under_work_tree :: proc(w: ^Walker, rel: string) -> (string, bool) {
-	if w.above == "" {
-		return rel, false
-	}
-	if rel == "" {
-		return w.above, false
-	}
-	return strings.concatenate({w.above, "/", rel}, w.alloc), true
 }
 
 @(private, optimization_mode = "favor_size")

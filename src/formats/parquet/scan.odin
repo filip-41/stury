@@ -178,7 +178,6 @@ scan_filtered :: proc(
 		stats.row_groups_skipped = rgs_skipped
 		stats.columns_total = ncols
 		stats.columns_read = cols_decoded
-		stats.rows_total = meta.num_rows
 	}
 
 	decoded_rgs, drgerr := make([]Decoded_RG, rgs_read, allocator)

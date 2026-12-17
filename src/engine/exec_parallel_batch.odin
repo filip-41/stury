@@ -16,59 +16,20 @@ eval_record_batch_parallel :: proc(
 	dec: ^Decision,
 	src: []u8,
 	out_recs: []tape.Record,
-	docs: []tape.Document,
-	clear_partial: bool,
-	base_rec_idx: u64,
-	prior_emitted: u64,
-	allow_taint_rerun: bool,
-	dsv_header_end: u64,
 	opts: ^Exec_Options,
-) -> Exec_Result {
-	return eval_record_batch_slice_par(dec, src, out_recs, docs, {}, clear_partial, base_rec_idx, prior_emitted, allow_taint_rerun, dsv_header_end, opts)
-}
-
-@(private)
-eval_record_batch_whole_parallel :: proc(
-	dec: ^Decision,
-	src: []u8,
-	out_recs: []tape.Record,
-	rec_ro: tape.Options,
-	base_rec_idx: u64,
-	opts: ^Exec_Options,
-) -> Exec_Result {
-	return eval_record_batch_slice_par(dec, src, out_recs, nil, rec_ro, false, base_rec_idx, 0, false, 0, opts)
-}
-
-@(private = "file")
-eval_record_batch_slice_par :: proc(
-	dec: ^Decision,
-	src: []u8,
-	out_recs: []tape.Record,
-	docs: []tape.Document,
-	rec_ro: tape.Options,
-	clear_partial: bool,
-	base_rec_idx: u64,
-	prior_emitted: u64,
-	allow_taint_rerun: bool,
-	dsv_header_end: u64,
-	opts: ^Exec_Options,
+	docs: []tape.Document = nil,
+	rec_ro := tape.Options{},
+	clear_partial := false,
+	base_rec_idx := u64(0),
 ) -> Exec_Result {
 	n := len(out_recs)
-	if n == 0 {
-		return {}
-	}
 	threads := opts.runner.threads if (opts.runner != nil && opts.runner.threads > 0) else 0
 	nw := min(n, threads + 1)
-	slots, serr := make([]Slot_Buffer, nw, opts.allocator)
+	slots, serr := coarse_slots_make(nw, opts.allocator, {})
 	if serr != nil {
 		return {err = .No_Memory, read_err = serr}
 	}
-	defer {
-		for &s in slots {
-			slot_buffer_destroy(&s)
-		}
-		delete(slots, opts.allocator)
-	}
+	defer coarse_slots_destroy(slots, opts.allocator, opts)
 
 	Batch_Slot_Stats :: struct #align(tape.CACHE_LINE) {
 		nodes_built: u64,
@@ -97,7 +58,7 @@ eval_record_batch_slice_par :: proc(
 		base_rec_idx:   u64,
 		nw:             int,
 		opts:           ^Exec_Options,
-		slots:          []Slot_Buffer,
+		slots:          []Coarse_Chunk_Slot,
 		slot_stats:     []Batch_Slot_Stats,
 		alloc_wrap:     hook.Locked_Allocator,
 		scratch_wrap:   hook.Locked_Allocator,
@@ -134,17 +95,15 @@ eval_record_batch_slice_par :: proc(
 	slice_worker :: proc(arg: rawptr, k: int) {
 		j := (^Slice_Job)(arg)
 		lo, hi := slice_bounds(k, j.nw, len(j.out_recs))
-		if lo >= hi {
-			return
-		}
 		lalloc := hook.locked_allocator(&j.alloc_wrap)
 		sb := &j.slots[k]
-		slot_buffer_init_alloc(sb, lalloc)
+		coarse_chunk_slot_init_alloc(sb, lalloc)
 
 		wctx := j.opts.eval_ctx
 		if j.opts.workers.init != nil {
 			wctx = j.opts.workers.init(j.opts.eval_ctx, k, lalloc)
 			sb.wctx = wctx
+			sb.wctx_idx = k
 		}
 
 		track_stats := len(j.slot_stats) > 0
@@ -194,14 +153,15 @@ eval_record_batch_slice_par :: proc(
 			if track_stats {
 				local_nodes += u64(len(doc_val.nodes))
 			}
-			ret_err := j.opts.eval(wctx, &doc_val, meta, Emitter{fn = slot_emit_fn, data = sb})
+			ec := Coarse_Emit_Ctx{slot = sb, coalesce = false}
+			ret_err := j.opts.eval(wctx, &doc_val, meta, Emitter{fn = coarse_emit_fn, data = &ec})
 			if built_doc {
 				tape.destroy(&doc_val)
 				if j.build_use_arena {
 					ops_build.worker_arena_reset(&arena)
 				}
 			}
-			sb.res.records += 1
+			sb.records += 1
 			if track_stats && len(sb.offs) > before_offs {
 				local_matched += 1
 			}
@@ -209,7 +169,7 @@ eval_record_batch_slice_par :: proc(
 				sb.err = .No_Memory
 				return
 			}
-			if ret_err == .Stopped || sb.err == .Stopped {
+			if ret_err == .Stopped {
 				sb.err = .Stopped
 				return
 			}
@@ -221,11 +181,6 @@ eval_record_batch_slice_par :: proc(
 	}
 
 	tape.fan_each(opts.runner, nw, slice_worker, &job)
-	defer release_slot_workers(slots, opts)
-
-	dsv_row_buf: [dynamic]u8
-	dsv_row_buf.allocator = opts.allocator
-	defer delete(dsv_row_buf)
 
 	res: Exec_Result
 	track_stats := opts.stats != nil
@@ -235,36 +190,33 @@ eval_record_batch_slice_par :: proc(
 	}
 	for k in 0 ..< nw {
 		lo, hi := slice_bounds(k, nw, n)
-		if lo >= hi {
-			continue
-		}
 		sb := &slots[k]
 		if sb.err == .No_Memory {
 			res.err, res.read_err = .No_Memory, sb.read_err
 			return res
 		}
 		if !sb.need_serial {
-			if !drain_slot_chunks(sb, opts.emit, &res) {
+			if !emit_coarse_slot_buf(sb, false, opts.emit, &res) {
 				notify_worker_fallback(opts, opts.file_index, out_recs[lo].lo)
 				return res
 			}
-			res.records += sb.res.records
+			res.records += sb.records
 			if track_stats {
 				tot_nodes += slot_stats[k].nodes_built
-				tot_scanned += sb.res.records
+				tot_scanned += sb.records
 				tot_matched += slot_stats[k].matched
 			}
-			if merr := merge_slot_worker(sb, k, opts); merr != .None {
-				notify_worker_fallback(opts, opts.file_index, out_recs[lo].lo)
-				res.err = merr
-				return res
+			if opts.workers.merge != nil {
+				if merr := merge_coarse_slot_worker(sb, opts); merr != .None {
+					notify_worker_fallback(opts, opts.file_index, out_recs[lo].lo)
+					res.err = merr
+					return res
+				}
 			}
 			if sb.err == .Stopped {
 				if k + 1 < nw {
 					next_lo, _ := slice_bounds(k + 1, nw, n)
-					if next_lo < n {
-						notify_worker_fallback(opts, opts.file_index, out_recs[next_lo].lo)
-					}
+					notify_worker_fallback(opts, opts.file_index, out_recs[next_lo].lo)
 				}
 				res.err = .Stopped
 				return res
@@ -274,88 +226,22 @@ eval_record_batch_slice_par :: proc(
 
 		// Discard failed/tainted slice's worker state when merging and replay `[lo ..< hi)` serially on parent.
 		// When `workers.merge == nil` and `workers.init != nil`, `opts.eval_ctx` may be a parent template only,
-		// so reuse the slot's initialized `sb.wctx` for serial replay before `defer release_slot_workers`.
+		// so reuse the slot's initialized `sb.wctx` for serial replay before `defer release_coarse_slot_workers`.
 		replay_opts := opts^
 		if opts.workers.merge != nil {
-			release_slot_worker(sb, k, opts)
+			release_wctx(&sb.wctx, sb.wctx_idx, opts)
 		} else if sb.wctx != nil {
 			replay_opts.eval_ctx = sb.wctx
 		}
 		notify_worker_fallback(opts, opts.file_index, out_recs[lo].lo)
-		for i in lo ..< hi {
-			r_info := out_recs[i]
-			if r_info.err != nil {
-				if !handle_bad_record(&replay_opts, src, r_info, &res) {
-					return res
-				}
-				continue
-			}
-			raw := record_slice(src, r_info)
-			meta := make_record_meta(&replay_opts, base_rec_idx + u64(i), r_info, raw)
-			if build_whole {
-				w_ro := rec_ro
-				w_ro.runner = nil
-				doc_val, berr := build(raw, dec.spec, w_ro, opts.allocator)
-				if berr != nil {
-					bad := r_info
-					bad.err = adjust_err_offset(berr, r_info.lo)
-					if !handle_bad_record(&replay_opts, src, bad, &res) {
-						return res
-					}
-					continue
-				}
-				res.records += 1
-				if track_stats {
-					tot_nodes += u64(len(doc_val.nodes))
-				}
-				sub := eval_or_emit_doc(&doc_val, meta, &replay_opts)
-				if track_stats {
-					tot_scanned += 1
-					if sub.emitted > 0 { tot_matched += 1 }
-				}
-				tape.destroy(&doc_val)
-				merge_result(&res, sub)
-				if sub.err != .None {
-					return res
-				}
-				continue
-			}
-			res.records += 1
-			doc_val := docs[i]
-			if clear_partial && doc_val.partial != nil {
-				doc_val.partial = nil
-			}
-			if track_stats {
-				tot_nodes += u64(len(doc_val.nodes))
-			}
-			sub := eval_or_emit_doc(&doc_val, meta, &replay_opts)
-			if track_stats {
-				tot_scanned += 1
-				if sub.emitted > 0 { tot_matched += 1 }
-			}
-			res.emitted += sub.emitted
-			if sub.err == .Tainted {
-				if allow_taint_rerun && (prior_emitted + res.emitted) == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
-					if !clear_partial {
-						res.err, res.tainted = .Tainted, true
-						return res
-					}
-					if rsub, ok := rerun_record_whole(dec, src, dsv_header_end, raw, &dsv_row_buf, meta, &replay_opts); ok {
-						merge_result(&res, rsub)
-						res.reran_whole = true
-						if rsub.err != .None {
-							return res
-						}
-						continue
-					}
-				}
-				res.err, res.tainted = .Tainted, true
+		if build_whole {
+			w_ro := rec_ro
+			w_ro.runner = nil
+			if !eval_serial_whole_batch(dec, src, out_recs[lo:hi], w_ro, &replay_opts, &res, rec_idx_bias = base_rec_idx) {
 				return res
 			}
-			if sub.err != .None {
-				res.err, res.read_err, res.write_err = sub.err, sub.read_err, sub.write_err
-				return res
-			}
+		} else if !eval_serial_batch(dec, src, out_recs[lo:hi], docs[lo:hi], clear_partial, false, nil, &replay_opts, &res, rec_idx_bias = base_rec_idx) {
+			return res
 		}
 	}
 	return res

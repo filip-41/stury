@@ -10,6 +10,139 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:stury"
 
+@(private = "file")
+Serve_Query_Emit :: struct {
+	w:               ^Serve_Writer,
+	id_raw:          string,
+	stream:          bool,
+	to_is_json:      bool,
+	to_spec:         engine.Spec,
+	to_framing:      engine.Framing,
+	budget:          tape.Budget,
+	balloc:          runtime.Allocator,
+	bguard:          ^Locked_Allocator,
+	count:           u64,
+	items_buf:       [dynamic]u8,
+	item_sb:         strings.Builder,
+	write_failed:    bool,
+	oom:             bool,
+	fmt_err_msg:     string,
+	alloc:           runtime.Allocator,
+	// Query-output amplification cap for this request (see `query_output_limit_for`):
+	// `output_bytes` counts logical output bytes only (JSON values / rendered output),
+	// never NDJSON envelope overhead, and never both compact and rendered forms.
+	output_limit:    u64,
+	output_from_mem: bool,
+	output_exceeded: bool,
+	output_bytes:    u64,
+}
+
+// Counts `n` logical output bytes against the request cap; on exceed flags the
+// request and returns false so the caller stops emission without sending more.
+@(private = "file", optimization_mode = "favor_size")
+serve_output_note :: proc(em: ^Serve_Query_Emit, n: u64) -> bool {
+	if em.output_limit == 0 || n == 0 {
+		return true
+	}
+	room := em.output_limit - em.output_bytes
+	if n > room {
+		em.output_exceeded = true
+		return false
+	}
+	em.output_bytes += n
+	return true
+}
+
+@(private = "file", optimization_mode = "favor_size")
+serve_query_emit_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
+	em := (^Serve_Query_Emit)(ctx)
+	if em.write_failed || em.oom || em.output_exceeded || em.fmt_err_msg != "" {
+		return false
+	}
+	if em.stream {
+		if em.to_is_json && !serve_output_note(em, u64(len(json_bytes))) {
+			return false
+		}
+		strings.builder_reset(&em.item_sb)
+		strings.write_byte(&em.item_sb, '{')
+		serve_write_id_prefix(&em.item_sb, em.id_raw)
+		if em.to_is_json {
+			strings.write_string(&em.item_sb, `"event":"item","value":`)
+			strings.write_bytes(&em.item_sb, json_bytes)
+		} else {
+			doc, berr := engine.build(json_bytes, engine.spec_of_id(.Json), {budget = em.budget}, em.balloc)
+			if berr != nil {
+				_, is_a := berr.(runtime.Allocator_Error)
+				if locked_allocator_exceeded(em.bguard) || is_tape_exceeded(berr) || is_a {
+					em.oom = true
+				} else {
+					em.fmt_err_msg = strings.clone("failed to decode emitted value for output format", em.alloc)
+				}
+				return false
+			}
+			defer tape.destroy_document(&doc)
+			te, _ := engine.entry_of_spec(em.to_spec)
+			no_indent := em.to_framing == .Lines || serve_no_indent_family(te.family)
+			eff_indent := u8(0) if no_indent else u8(2)
+			wopts := engine.Write_Options{indent = eff_indent, framing = write_framing_of(em.to_spec, em.to_framing)}
+			rem_limit := em.output_limit - em.output_bytes if em.output_limit > 0 else u64(0)
+			out_buf := make([dynamic]u8, 0, 256 if em.budget.memory == 0 else 0, em.balloc)
+			defer delete(out_buf)
+			cap_w := Cap_Writer{dst = dyn_bytes_writer(&out_buf), limit = rem_limit, armed = em.output_limit > 0}
+			_, werr := engine.write_to(cap_writer(&cap_w), &doc, em.to_spec, wopts, em.balloc)
+			if cap_w.exceeded {
+				em.output_exceeded = true
+				return false
+			}
+			if werr != nil {
+				_, is_a := werr.(runtime.Allocator_Error)
+				if locked_allocator_exceeded(em.bguard) || is_a {
+					em.oom = true
+				} else {
+					em.fmt_err_msg = write_error_string_ctx(werr, &doc, em.to_spec, em.alloc)
+				}
+				return false
+			}
+			if !serve_output_note(em, u64(len(out_buf))) {
+				return false
+			}
+			strings.write_string(&em.item_sb, `"event":"item","output":`)
+			write_json_escaped_string(&em.item_sb, string(out_buf[:]))
+		}
+		strings.write_string(&em.item_sb, "}\n")
+		if !serve_writer_send(em.w, transmute([]u8)strings.to_string(em.item_sb)) {
+			em.write_failed = true
+			return false
+		}
+		em.count += 1
+		return true
+	}
+
+	// Count before appending so an over-cap request never buffers partial results.
+	// For non-JSON `--to` this compact count is only a collection guard; the final
+	// rendered output is judged separately (rendered bytes alone, no double count).
+	if !serve_output_note(em, u64(len(json_bytes)) + (1 if em.count > 0 else 0)) {
+		return false
+	}
+	if em.count > 0 {
+		if _, err := append(&em.items_buf, ','); err != nil {
+			em.oom = true
+			return false
+		}
+	}
+	if _, err := append(&em.items_buf, ..json_bytes); err != nil {
+		em.oom = true
+		return false
+	}
+	em.count += 1
+	return true
+}
+
+@(private = "file", optimization_mode = "favor_size")
+serve_jp_emit_cb :: proc(ctx: rawptr, json_bytes: []u8, _: string) -> bool {
+	return serve_query_emit_cb(ctx, json_bytes)
+}
+
 @(private = "file", rodata)
 SERVE_QUERY_FIELDS := [?]Serve_Field_Bit{
 	{"lang",                 1 << 0},
@@ -23,7 +156,7 @@ SERVE_QUERY_FIELDS := [?]Serve_Field_Bit{
 
 @(private, optimization_mode = "favor_size")
 handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
-	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, "failed to inspect request", alloc)
+	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, alloc)
 	if !iok { return }
 	defer serve_obj_close(&it)
 
@@ -270,10 +403,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		if em_state.fmt_err_msg != "" { delete(em_state.fmt_err_msg, alloc) }
 	}
 
-	read_opts := tape.Options{budget = eff_budget, dups = inp.dups, seed = tape.random_seed()}
-	if eff_budget.memory > 0 {
-		read_opts.scratch = balloc
-	}
+	read_opts := serve_read_opts(eff_budget, inp.dups, balloc)
 	if !serve_apply_sheet_opts(&inp.sheet_opts, from_spec, &from_framing, &read_opts, w, id_raw, alloc) { return }
 
 	qerr := stury.Query_Error.None
@@ -296,17 +426,8 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	}
 	if len(svars) > 0 {
 		for vn, idx in var_names {
-			vdoc, vderr := engine.build(var_raws[idx], engine.spec_of_id(.Json), {budget = eff_budget, seed = tape.random_seed()}, balloc)
-			if vderr != nil {
-				if locked_allocator_exceeded(&bguard) {
-					serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
-					return
-				}
-				tc, tm, tl, tcol := format_tape_err_for_serve(var_raws[idx], vderr, engine.spec_of_id(.Json), alloc)
-				defer delete(tm, alloc)
-				serve_write_error(w, id_raw, tc, tm, tl, tcol, alloc)
-				return
-			}
+			vdoc, vdok := serve_build_doc(var_raws[idx], engine.spec_of_id(.Json), serve_read_opts(eff_budget, .Default, balloc), &bguard, w, id_raw, balloc, alloc)
+			if !vdok { return }
 			svars[idx] = {name = vn, kind = .Document, doc = vdoc, has_doc = true}
 		}
 	}
@@ -429,9 +550,9 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			serve_write_errorf(w, id_raw, "RUNTIME_ERROR", alloc, "format %q can only hold one document (query emitted %d results)", to_disp, em_state.count)
 			return
 		}
-		no_indent := to_framing == .Lines || te.family == .Toml || te.family == .Dotenv || te.family == .Ini || te.family == .Dsv
+		no_indent := to_framing == .Lines || serve_no_indent_family(te.family)
 		multi_yaml = em_state.count > 1 && te.family == .Yaml
-		wopts.indent = 2 if multi_yaml else (0 if (no_indent || to_jcs) else 2)
+		wopts.indent = 0 if (no_indent || to_jcs) else 2
 		wopts.sort_keys = to_jcs
 		wopts.jcs = to_jcs
 	}

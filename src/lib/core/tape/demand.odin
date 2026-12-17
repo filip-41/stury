@@ -485,6 +485,31 @@ fill_path_meta :: #force_inline proc "contextless" (d: ^Demand, paths: [][]Step,
 	d.cuts = any_cuts && all_settle
 }
 
+// True iff `demand.nodes[node_idx]` selects only flat named whole fields (no nested steps, `.Keys`, or `Descend`).
+@(require_results)
+demand_is_flat_row_fields :: proc "contextless" (demand: ^Demand, node_idx: u32) -> bool {
+	if demand == nil || int(node_idx) >= len(demand.nodes) {
+		return false
+	}
+	rn := &demand.nodes[node_idx]
+	if rn.n_ends != 0 || rn.descend != 0 || rn.n_edges == 0 || rn.n_edges != rn.names {
+		return false
+	}
+	for cei in rn.edges ..< rn.edges + rn.n_edges {
+		if _, is_name := demand.edges[cei].step.(Name); !is_name {
+			return false
+		}
+		to := &demand.nodes[demand.edges[cei].to]
+		if to.n_edges != 0 || to.descend != 0 || to.n_ends == 0 {
+			return false
+		}
+		if .Keys in to.flags || .Whole not_in to.flags {
+			return false
+		}
+	}
+	return true
+}
+
 // Frees what `demand_of` allocated and leaves `d` zero.
 destroy_demand :: proc(d: ^Demand) {
 	if d == nil {

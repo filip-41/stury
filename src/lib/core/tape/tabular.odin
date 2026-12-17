@@ -112,10 +112,23 @@ cell_dropped :: proc "contextless" (doc: ^Document, keys: []Node, j, cells: int,
 }
 
 // Returns the table whose root array node is `at`, or false if `at` is not a table root.
-@(private)
 table_of :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) -> (Table, bool) {
 	t, inside := row_of(doc, at)
 	return t, inside && t.node == at
+}
+
+// Returns the unique-key `Tabular_Ext` table rooted at `root` and its header key slice, if present and valid.
+@(require_results)
+find_unique_table :: proc "contextless" (doc: ^Document, root: Node_Index) -> (tbl: Table, keys: []Node, ok: bool) {
+	t, found := table_of(doc, root)
+	if !found || t.width == 0 || t.keys_n != t.width || !bool(t.unique_keys) {
+		return {}, nil, false
+	}
+	ext := &doc.ext.format.(Tabular_Ext)
+	if u64(t.keys_lo) + u64(t.keys_n) > u64(len(ext.keys)) {
+		return {}, nil, false
+	}
+	return t, ext.keys[t.keys_lo:][:t.keys_n], true
 }
 
 // Finds the table whose subtree contains `at` (tables are sorted by node and never nest).

@@ -12,10 +12,8 @@ import "stury:lib/ops/typed"
 
 @(private)
 validate_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> tape.Error {
-	if opts.budget.memory == 0 && caller.procedure != nil {
-		if validate_single_pass(src, S, opts, caller) {
-			return nil
-		}
+	if validate_single_pass(src, S, opts, caller) {
+		return nil
 	}
 	plan_fn :: proc(src: []u8, want: int, plan: ^Part_Plan, runner: ^tape.Runner) -> bool {
 		return plan_parts(src, S, want, plan, runner)
@@ -35,15 +33,16 @@ validate_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Al
 @(private = "file")
 val_carry_safe :: proc(src: []u8, st: ^Pass($S, false, true), sm: ^Pass(S, true, true), limit: u64, lax_utf8: bool) -> (ok, closed: bool) #no_bounds_check {
 	virtual := sm.top if sm.d == 0 else sm.stack[0].frame
+	tail_items := INDEF_COUNT - (virtual & COUNT_MASK)
 	breaks := sm.breaks[0]
 	if breaks == 0 {
 		run_stop :: proc(src: []u8, st: ^Pass(S, false, true), stop: u64, lax_utf8: bool, stop_below_d: u64) -> Pass_End {
 			return pass_run(src, S, false, true, st, stop, lax_utf8 = lax_utf8, stop_below_d = stop_below_d)
 		}
-		return binary.val_carry_definite(src, st, sm, INDEF_COUNT - (virtual & COUNT_MASK), limit, lax_utf8, COUNT_MASK, FLAG_OBJECT | FLAG_TAG, FLAG_INDEF, FLAG_TAG, key_is_due, run_stop)
+		return binary.val_carry_definite(src, st, sm, tail_items, limit, lax_utf8, COUNT_MASK, FLAG_OBJECT | FLAG_TAG, FLAG_INDEF, FLAG_TAG, key_is_due, run_stop)
 	}
 	for k in 0 ..= breaks {
-		m := sm.runs[k] if k < breaks else INDEF_COUNT - (virtual & COUNT_MASK)
+		m := sm.runs[k] if k < breaks else tail_items
 		step_ok, step_closed := binary.val_complete_safe(st, m, false, COUNT_MASK, FLAG_OBJECT | FLAG_TAG)
 		if !step_ok {
 			return false, false
@@ -61,7 +60,6 @@ val_carry_safe :: proc(src: []u8, st: ^Pass($S, false, true), sm: ^Pass(S, true,
 				return false, false
 			}
 			if brk_closed {
-				tail_items := INDEF_COUNT - (virtual & COUNT_MASK)
 				return k == breaks - 1 && sm.d == 0 && tail_items == 0, true
 			}
 		}
@@ -74,7 +72,6 @@ val_carry_safe :: proc(src: []u8, st: ^Pass($S, false, true), sm: ^Pass(S, true,
 
 @(private = "file")
 validate_single_pass :: #force_inline proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> bool {
-	is_cont :: #force_inline proc "contextless" (b: u8) -> bool { return b >> 5 | 1 == 5 }
 	start_abs :: #force_inline proc "contextless" (st: ^Pass(S, false, true), i: u64) { pass_start(st, i) }
 	start_rel :: #force_inline proc "contextless" (st: ^Pass(S, true, true), i: u64) { pass_start(st, i) }
 	run_abs :: proc(src: []u8, st: ^Pass(S, false, true), stop: u64, lax_utf8: bool) -> Pass_End {
@@ -86,7 +83,7 @@ validate_single_pass :: #force_inline proc(src: []u8, $S: Spec, opts: Options, c
 	carry :: proc(src: []u8, st: ^Pass(S, false, true), sm: ^Pass(S, true, true), limit: u64, lax_utf8: bool) -> (bool, bool) {
 		return val_carry_safe(src, st, sm, limit, lax_utf8)
 	}
-	return binary.validate_single_pass(src, opts, caller, Pass(S, false, true), Pass(S, true, true), MAX_LEVELS, VAL_LEVELS, is_cont, start_abs, start_rel, run_abs, run_rel, carry)
+	return binary.validate_single_pass(src, opts, caller, Pass(S, false, true), Pass(S, true, true), MAX_LEVELS, VAL_LEVELS, is_container_head, start_abs, start_rel, run_abs, run_rel, carry)
 }
 
 @(private)
@@ -104,7 +101,7 @@ build_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Alloc
 	return binary.build_parallel(src, &FORMATS[S], &RULES, opts, caller, plan_fn, walk_fn, fallback_fn, DETAILS)
 }
 
-@(private)
+@(private = "file")
 walk_part :: proc "contextless" (src: []u8, from, to: int, $S: Spec, opts: Options, plan: ^Part_Plan, k: int, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (hook.Walk_Result, bool) {
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	W :: Walk(S, H, false, C)
@@ -123,9 +120,12 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 	}
 	head_len: u64
 	if src[0] == 0x9f {
+		if S != .Cbor {
+			return false
+		}
 		head_len = 1
 	} else {
-		arg, hl, ok := read_head(src, 0, src[0] & 31)
+		arg, hl, ok := pass_head(src, 0, src[0] & 31, S != .Cbor)
 		if !ok || arg == 0 {
 			return false
 		}

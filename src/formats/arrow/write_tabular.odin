@@ -8,109 +8,7 @@ import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
-// Column-major tabular writer fast path, bit-exact inline decimal parsers,
-// and RecordBatch buffer planning / zero-copy streaming / compressed collection.
-
-@(private = "file", rodata)
-FAST_POW10_F64 := [16]f64{
-	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
-	1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-}
-
-// Fast inline parser for unheld RFC 8259 decimal integers of 1..18 bytes (fallback to `spell.number_strict`).
-@(private, require_results)
-fast_parse_i64 :: #force_inline proc "contextless" (src: []u8, t: tape.Node) -> (v: i64, ok: bool) #no_bounds_check {
-	n := int(t.n)
-	if t.spelling & (tape.NUMBER_KIND | tape.SPELLING_DECODE) != 0 || n == 0 || n > 18 {
-		return 0, false
-	}
-	p := raw_data(src)[t.lo:]
-	i := 0
-	neg := false
-	if p[0] == '-' {
-		if n < 2 { return 0, false }
-		neg = true
-		i = 1
-	}
-	d0 := p[i] - '0'
-	if d0 > 9 { return 0, false }
-	if d0 == 0 {
-		return 0, i + 1 == n
-	}
-	acc := u64(d0)
-	for i += 1; i < n; i += 1 {
-		d := p[i] - '0'
-		if d > 9 { return 0, false }
-		acc = acc * 10 + u64(d)
-	}
-	return -i64(acc) if neg else i64(acc), true
-}
-
-// Bit-exact inline parser for unheld RFC 8259 decimal numbers with <= 15 total digits and no exponent:
-// both `sig` (< 10^15 < 2^53) and `10^frac_digits` (frac_digits <= 15) are exact in f64, so one hardware
-// `fdiv` yields the exact IEEE-754 rounded result identical to `spell.number_strict`.
-@(private, require_results)
-fast_parse_f64 :: #force_inline proc "contextless" (src: []u8, t: tape.Node) -> (bits: u64, ok: bool) #no_bounds_check {
-	n := int(t.n)
-	if t.spelling & (tape.NUMBER_KIND | tape.SPELLING_DECODE) != 0 || n == 0 || n > 17 {
-		return 0, false
-	}
-	p := raw_data(src)[t.lo:]
-	i := 0
-	neg := false
-	if p[0] == '-' {
-		if n < 2 { return 0, false }
-		neg = true
-		i = 1
-	}
-	d0 := p[i] - '0'
-	if d0 > 9 { return 0, false }
-	sig := u64(d0)
-	digits := 1
-	i += 1
-	if d0 == 0 {
-		if i == n {
-			return 0, true // "0" and "-0" both come from `.Int(0)` -> +0.0
-		}
-		if p[i] != '.' {
-			return 0, false
-		}
-	}
-	for i < n {
-		c := p[i]
-		d := c - '0'
-		if d <= 9 {
-			sig = sig * 10 + u64(d)
-			digits += 1
-			i += 1
-			continue
-		}
-		if c == '.' {
-			break
-		}
-		return 0, false
-	}
-	if i == n {
-		if digits > 15 { return 0, false }
-		v := f64(sig)
-		return transmute(u64)(-v if neg else v), true
-	}
-	i += 1 // skip '.'
-	if i >= n { return 0, false }
-	frac_digits := 0
-	for i < n {
-		d := p[i] - '0'
-		if d > 9 { return 0, false }
-		sig = sig * 10 + u64(d)
-		frac_digits += 1
-		i += 1
-	}
-	if digits + frac_digits > 15 {
-		return 0, false
-	}
-	v := f64(sig) / FAST_POW10_F64[frac_digits]
-	return transmute(u64)(-v if neg else v), true
-}
+// Column-major tabular writer fast path and RecordBatch buffer planning / zero-copy streaming / compressed collection.
 
 // Column-major encoder for a contiguous uniform tabular batch (`row_at[k] = first_row + k * stride`).
 @(private, require_results)
@@ -136,53 +34,41 @@ append_tabular_column :: proc(
 		if cb.field.bit_width == 64 && batch_rows <= max(int) / 8 {
 			non_zero_resize(&cb.values, batch_rows * 8) or_return
 			if cb.field.is_signed {
-				dst := ([^]i64le)(raw_data(cb.values))
-				at := first_cell
-				for k in 0 ..< batch_rows {
-					t := nodes[at]
-					if t.kind == .Null {
-						if !cb.field.nullable { return ops_write.Refused{at, .No_Spelling} }
-						cb.null_count += 1
-						validity_mark_null(cb, k) or_return
-						dst[k] = 0
-					} else {
-						if t.kind != .Number { return ops_write.Refused{at, .No_Spelling} }
-						v: i64
-						if strict_num {
-							sp := t.spelling
-							if sp & (tape.NUMBER_KIND | tape.NUMBER_EXP | tape.NUMBER_POINT) == 0 {
-								idig, fdig := tape.number_digits(sp)
-								if fdig == 0 && idig > 0 && idig <= 18 {
-									num, nok := spell.number_int(src, t.lo, t.lo + u64(t.n), idig)
-									if nok && num.kind == .Int {
-										v = i64(num.bits)
-										if cb.null_count > 0 {
-											set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
-										}
-										dst[k] = i64le(v)
-										at += stride
-										continue
-									}
-								}
-							}
-							if fv, fok := fast_parse_i64(src, t); fok {
-								v = fv
+				fill_i64 :: #force_inline proc(cb: ^Col_Builder, doc: ^tape.Document, nodes: [^]tape.Node, src: []u8, first_cell, stride: tape.Node_Index, batch_rows: int, $STRICT: bool) -> Write_Error #no_bounds_check {
+					dst := ([^]i64le)(raw_data(cb.values))
+					at := first_cell
+					for k in 0 ..< batch_rows {
+						t := nodes[at]
+						if t.kind == .Null {
+							if !cb.field.nullable { return ops_write.Refused{at, .No_Spelling} }
+							cb.null_count += 1
+							validity_mark_null(cb, k) or_return
+							dst[k] = 0
+						} else {
+							if intrinsics.expect(t.kind != .Number, false) { return ops_write.Refused{at, .No_Spelling} }
+							v: i64
+							when STRICT {
+								fok: bool
+								v, fok = parse_strict_i64(src, t)
+								if intrinsics.expect(!fok, false) { return ops_write.Refused{at, .No_Spelling} }
 							} else {
-								num, nok := spell.number_strict(src, t.lo, t.lo + u64(t.n))
+								num, nok := tape.node_number(doc, at)
 								if !nok || num.kind != .Int { return ops_write.Refused{at, .No_Spelling} }
 								v = i64(num.bits)
 							}
-						} else {
-							num, nok := tape.node_number(doc, at)
-							if !nok || num.kind != .Int { return ops_write.Refused{at, .No_Spelling} }
-							v = i64(num.bits)
+							if intrinsics.expect(cb.null_count > 0, false) {
+								set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
+							}
+							dst[k] = i64le(v)
 						}
-						if cb.null_count > 0 {
-							set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
-						}
-						dst[k] = i64le(v)
+						at += stride
 					}
-					at += stride
+					return nil
+				}
+				if strict_num {
+					fill_i64(cb, doc, nodes, src, first_cell, stride, batch_rows, true) or_return
+				} else {
+					fill_i64(cb, doc, nodes, src, first_cell, stride, batch_rows, false) or_return
 				}
 			} else {
 				dst := ([^]u64le)(raw_data(cb.values))
@@ -197,35 +83,34 @@ append_tabular_column :: proc(
 					} else {
 						if t.kind != .Number { return ops_write.Refused{at, .No_Spelling} }
 						u: u64
-						if strict_num {
-							if fv, fok := fast_parse_i64(src, t); fok {
+						if strict_num && t.spelling & tape.NUMBER_KIND == 0 {
+							if fv, fok := spell.integer_short(src, t.lo, t.lo + u64(t.n)); fok {
 								if fv < 0 { return ops_write.Refused{at, .No_Spelling} }
 								u = u64(fv)
-							} else {
-								num, nok := spell.number_strict(src, t.lo, t.lo + u64(t.n))
-								if !nok { return ops_write.Refused{at, .No_Spelling} }
-								#partial switch num.kind {
-								case .Int:
-									if i64(num.bits) < 0 { return ops_write.Refused{at, .No_Spelling} }
-									u = num.bits
-								case .Uint:
-									u = num.bits
-								case:
-									return ops_write.Refused{at, .No_Spelling}
+								if cb.null_count > 0 {
+									set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
 								}
+								dst[k] = u64le(u)
+								at += stride
+								continue
 							}
+						}
+						num: spell.Number
+						nok: bool
+						if strict_num {
+							num, nok = spell.number_strict(src, t.lo, t.lo + u64(t.n))
 						} else {
-							num, nok := tape.node_number(doc, at)
-							if !nok { return ops_write.Refused{at, .No_Spelling} }
-							#partial switch num.kind {
-							case .Int:
-								if i64(num.bits) < 0 { return ops_write.Refused{at, .No_Spelling} }
-								u = num.bits
-							case .Uint:
-								u = num.bits
-							case:
-								return ops_write.Refused{at, .No_Spelling}
-							}
+							num, nok = tape.node_number(doc, at)
+						}
+						if !nok { return ops_write.Refused{at, .No_Spelling} }
+						#partial switch num.kind {
+						case .Int:
+							if i64(num.bits) < 0 { return ops_write.Refused{at, .No_Spelling} }
+							u = num.bits
+						case .Uint:
+							u = num.bits
+						case:
+							return ops_write.Refused{at, .No_Spelling}
 						}
 						if cb.null_count > 0 {
 							set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
@@ -242,48 +127,25 @@ append_tabular_column :: proc(
 	case .Floating_Point:
 		if cb.field.precision == .Double && batch_rows <= max(int) / 8 {
 			non_zero_resize(&cb.values, batch_rows * 8) or_return
-			dst := ([^]u64le)(raw_data(cb.values))
-			at := first_cell
-			for k in 0 ..< batch_rows {
-				t := nodes[at]
-				if t.kind == .Null {
-					if !cb.field.nullable { return ops_write.Refused{at, .No_Spelling} }
-					cb.null_count += 1
-					validity_mark_null(cb, k) or_return
-					dst[k] = 0
-				} else {
-					if t.kind != .Number { return ops_write.Refused{at, .No_Spelling} }
-					bits: u64
-					if strict_num {
-						sp := t.spelling
-						if sp & (tape.NUMBER_KIND | tape.NUMBER_EXP | tape.NUMBER_POINT) == 0 {
-							idig, fdig := tape.number_digits(sp)
-							if idig > 0 && idig < 31 && fdig > 0 && fdig < 31 {
-								num := spell.number_fraction(src, t.lo, t.lo + u64(t.n), idig, fdig)
-								if num.kind == .Float {
-									if cb.null_count > 0 {
-										set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
-									}
-									dst[k] = u64le(num.bits)
-									at += stride
-									continue
-								}
-							} else if fdig == 0 && idig > 0 && idig <= 18 {
-								num, nok := spell.number_int(src, t.lo, t.lo + u64(t.n), idig)
-								if nok && num.kind == .Int {
-									if cb.null_count > 0 {
-										set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
-									}
-									dst[k] = u64le(transmute(u64)f64(i64(num.bits)))
-									at += stride
-									continue
-								}
-							}
-						}
-						if fb, fok := fast_parse_f64(src, t); fok {
-							bits = fb
+			fill_f64 :: #force_inline proc(cb: ^Col_Builder, doc: ^tape.Document, nodes: [^]tape.Node, src: []u8, first_cell, stride: tape.Node_Index, batch_rows: int, $STRICT: bool) -> Write_Error #no_bounds_check {
+				dst := ([^]u64le)(raw_data(cb.values))
+				at := first_cell
+				for k in 0 ..< batch_rows {
+					t := nodes[at]
+					if t.kind == .Null {
+						if !cb.field.nullable { return ops_write.Refused{at, .No_Spelling} }
+						cb.null_count += 1
+						validity_mark_null(cb, k) or_return
+						dst[k] = 0
+					} else {
+						if intrinsics.expect(t.kind != .Number, false) { return ops_write.Refused{at, .No_Spelling} }
+						bits: u64
+						when STRICT {
+							fok: bool
+							bits, fok = parse_strict_f64_bits(src, t)
+							if intrinsics.expect(!fok, false) { return ops_write.Refused{at, .No_Spelling} }
 						} else {
-							num, nok := spell.number_strict(src, t.lo, t.lo + u64(t.n))
+							num, nok := tape.node_number(doc, at)
 							if !nok { return ops_write.Refused{at, .No_Spelling} }
 							switch num.kind {
 							case .Int:   bits = transmute(u64)f64(i64(num.bits))
@@ -292,22 +154,19 @@ append_tabular_column :: proc(
 							case .Wide:  return ops_write.Refused{at, .No_Spelling}
 							}
 						}
-					} else {
-						num, nok := tape.node_number(doc, at)
-						if !nok { return ops_write.Refused{at, .No_Spelling} }
-						switch num.kind {
-						case .Int:   bits = transmute(u64)f64(i64(num.bits))
-						case .Uint:  bits = transmute(u64)f64(num.bits)
-						case .Float: bits = num.bits
-						case .Wide:  return ops_write.Refused{at, .No_Spelling}
+						if intrinsics.expect(cb.null_count > 0, false) {
+							set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
 						}
+						dst[k] = u64le(bits)
 					}
-					if cb.null_count > 0 {
-						set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return
-					}
-					dst[k] = u64le(bits)
+					at += stride
 				}
-				at += stride
+				return nil
+			}
+			if strict_num {
+				fill_f64(cb, doc, nodes, src, first_cell, stride, batch_rows, true) or_return
+			} else {
+				fill_f64(cb, doc, nodes, src, first_cell, stride, batch_rows, false) or_return
 			}
 			cb.length = i64(batch_rows)
 			return nil
@@ -315,7 +174,7 @@ append_tabular_column :: proc(
 
 	case .Bool:
 		nbytes := (batch_rows + 7) >> 3
-		resize(&cb.values, nbytes) or_return
+		non_zero_resize(&cb.values, nbytes) or_return
 		runtime.mem_zero(raw_data(cb.values), nbytes)
 		vals_p := raw_data(cb.values)
 		at := first_cell
@@ -398,88 +257,77 @@ append_tabular_column :: proc(
 	return nil
 }
 
-// Plans uncompressed `Field_Node` and 8-byte aligned `Buffer_Desc` metadata without copying payload bytes.
-@(private)
-plan_builder_buffers :: proc(
+// Walks `cb` in Arrow IPC preorder, emitting `Field_Node`s (when `nodes_out != nil`) and calling `visit` on every buffer.
+@(private = "file")
+walk_builder_buffers :: proc(
 	cb: ^Col_Builder,
 	nodes_out: ^[dynamic]Field_Node,
-	bufs_out: ^[dynamic]Buffer_Desc,
-	cur_off: ^i64,
+	ctx: ^$C,
+	$visit: proc(ctx: ^C, raw: []u8) -> runtime.Allocator_Error,
 ) -> runtime.Allocator_Error {
-	append(nodes_out, Field_Node{length = cb.length, null_count = cb.null_count}) or_return
-
-	plan_buf :: #force_inline proc(n: int, bufs_out: ^[dynamic]Buffer_Desc, cur_off: ^i64) -> runtime.Allocator_Error {
-		cur_off^ = (cur_off^ + 7) & ~i64(7)
-		append(bufs_out, Buffer_Desc{offset = cur_off^, length = i64(n)}) or_return
-		cur_off^ += i64(n)
-		return nil
+	if nodes_out != nil {
+		append(nodes_out, Field_Node{length = cb.length, null_count = cb.null_count}) or_return
 	}
-
-	val_len := len(cb.validity) if cb.null_count > 0 else 0
+	val_slice := cb.validity[:] if cb.null_count > 0 else nil
 	#partial switch cb.field.kind {
 	case .Null:
 	case .Struct:
-		plan_buf(val_len, bufs_out, cur_off) or_return
+		visit(ctx, val_slice) or_return
 		for &ch in cb.children {
-			plan_builder_buffers(&ch, nodes_out, bufs_out, cur_off) or_return
+			walk_builder_buffers(&ch, nodes_out, ctx, visit) or_return
 		}
 	case .List:
-		plan_buf(val_len, bufs_out, cur_off) or_return
-		plan_buf(len(cb.values), bufs_out, cur_off) or_return
+		visit(ctx, val_slice) or_return
+		visit(ctx, cb.values[:]) or_return
 		for &ch in cb.children {
-			plan_builder_buffers(&ch, nodes_out, bufs_out, cur_off) or_return
+			walk_builder_buffers(&ch, nodes_out, ctx, visit) or_return
 		}
 	case .Utf8, .Binary:
-		plan_buf(val_len, bufs_out, cur_off) or_return
-		plan_buf(len(cb.values), bufs_out, cur_off) or_return
-		plan_buf(len(cb.data), bufs_out, cur_off) or_return
+		visit(ctx, val_slice) or_return
+		visit(ctx, cb.values[:]) or_return
+		visit(ctx, cb.data[:]) or_return
 	case:
-		plan_buf(val_len, bufs_out, cur_off) or_return
-		plan_buf(len(cb.values), bufs_out, cur_off) or_return
+		visit(ctx, val_slice) or_return
+		visit(ctx, cb.values[:]) or_return
 	}
 	return nil
+}
+
+// Plans uncompressed `Field_Node` and 8-byte aligned `Buffer_Desc` metadata without copying payload bytes.
+@(private)
+plan_builder_buffers :: proc(cb: ^Col_Builder, nodes_out: ^[dynamic]Field_Node, bufs_out: ^[dynamic]Buffer_Desc, cur_off: ^i64) -> runtime.Allocator_Error {
+	Ctx :: struct { bufs: ^[dynamic]Buffer_Desc, off: ^i64 }
+	visit :: proc(c: ^Ctx, raw: []u8) -> runtime.Allocator_Error {
+		c.off^ = (c.off^ + 7) & ~i64(7)
+		append(c.bufs, Buffer_Desc{offset = c.off^, length = i64(len(raw))}) or_return
+		c.off^ += i64(len(raw))
+		return nil
+	}
+	ctx := Ctx{bufs_out, cur_off}
+	return walk_builder_buffers(cb, nodes_out, &ctx, visit)
 }
 
 // Streams uncompressed column buffers directly to `out` with 8-byte alignment matching `plan_builder_buffers`.
 @(private)
 stream_builder_buffers :: proc(out: ^ops_write.Out, cb: ^Col_Builder, cur_off: ^i64) {
-	put_buf :: #force_inline proc(out: ^ops_write.Out, raw: []u8, cur_off: ^i64) {
-		pad := int((-cur_off^) & 7)
-		if pad > 0 {
+	Ctx :: struct { out: ^ops_write.Out, off: ^i64 }
+	visit :: proc(c: ^Ctx, raw: []u8) -> runtime.Allocator_Error {
+		if pad := int((-c.off^) & 7); pad > 0 {
 			zeros: [8]u8
-			ops_write.put(out, zeros[:pad])
-			cur_off^ += i64(pad)
+			ops_write.put(c.out, zeros[:pad])
+			c.off^ += i64(pad)
 		}
 		if len(raw) > 0 {
-			ops_write.put(out, raw)
-			cur_off^ += i64(len(raw))
+			ops_write.put(c.out, raw)
+			c.off^ += i64(len(raw))
 		}
+		return nil
 	}
-
-	val_slice := cb.validity[:] if cb.null_count > 0 else nil
-	#partial switch cb.field.kind {
-	case .Null:
-	case .Struct:
-		put_buf(out, val_slice, cur_off)
-		for &ch in cb.children {
-			stream_builder_buffers(out, &ch, cur_off)
-		}
-	case .List:
-		put_buf(out, val_slice, cur_off)
-		put_buf(out, cb.values[:], cur_off)
-		for &ch in cb.children {
-			stream_builder_buffers(out, &ch, cur_off)
-		}
-	case .Utf8, .Binary:
-		put_buf(out, val_slice, cur_off)
-		put_buf(out, cb.values[:], cur_off)
-		put_buf(out, cb.data[:], cur_off)
-	case:
-		put_buf(out, val_slice, cur_off)
-		put_buf(out, cb.values[:], cur_off)
-	}
+	ctx := Ctx{out, cur_off}
+	_ = walk_builder_buffers(cb, nil, &ctx, visit)
 }
 
+// Collects compressed column buffers (`compression != .None`) into `body` with 8-byte alignment and length headers.
 @(private)
 collect_builder_buffers :: proc(
 	cb: ^Col_Builder,
@@ -490,37 +338,35 @@ collect_builder_buffers :: proc(
 	compression: Compression_Codec,
 	a: runtime.Allocator,
 ) -> runtime.Allocator_Error {
-	append(nodes_out, Field_Node{length = cb.length, null_count = cb.null_count}) or_return
-
-	push_buf :: proc(raw: []u8, bufs_out: ^[dynamic]Buffer_Desc, body: ^[dynamic]u8, comp_buf: ^[dynamic]u8, comp: Compression_Codec, a: runtime.Allocator) -> runtime.Allocator_Error {
-		// Align body offset to 8 bytes.
-		pad := (-len(body^)) & 7
-		if pad > 0 {
+	Ctx :: struct {
+		bufs:        ^[dynamic]Buffer_Desc,
+		body:        ^[dynamic]u8,
+		comp_buf:    ^[dynamic]u8,
+		compression: Compression_Codec,
+		a:           runtime.Allocator,
+	}
+	visit :: proc(c: ^Ctx, raw: []u8) -> runtime.Allocator_Error {
+		if pad := (-len(c.body^)) & 7; pad > 0 {
 			zeros: [8]u8
-			append(body, ..zeros[:pad]) or_return
+			append(c.body, ..zeros[:pad]) or_return
 		}
-		off := i64(len(body^))
+		off := i64(len(c.body^))
 		if len(raw) == 0 {
-			append(bufs_out, Buffer_Desc{offset = off, length = 0}) or_return
+			append(c.bufs, Buffer_Desc{offset = off, length = 0}) or_return
 			return nil
 		}
-		if comp == .None {
-			append(body, ..raw) or_return
-			append(bufs_out, Buffer_Desc{offset = off, length = i64(len(raw))}) or_return
-			return nil
-		}
-		// Arrow IPC compressed buffer: 8-byte i64le uncompressed length (or -1 if stored raw) + compressed payload.
-		clear(comp_buf)
+		// Arrow IPC compressed buffer: 8-byte i64le uncompressed length (or -1 if stored raw) + payload.
+		clear(c.comp_buf)
 		comp_ok := false
-		#partial switch comp {
+		#partial switch c.compression {
 		case .LZ4_Frame:
-			if lerr := lz4.compress_frame(comp_buf, raw, allocator = a); lerr == nil {
+			if lerr := lz4.compress_frame(c.comp_buf, raw, allocator = c.a); lerr == nil {
 				comp_ok = true
 			} else if _, is_oom := lerr.(runtime.Allocator_Error); is_oom {
 				return .Out_Of_Memory
 			}
 		case .Zstd:
-			zerr := zstd.compress_into(comp_buf, raw, {level = 1}, a)
+			zerr := zstd.compress_into(c.comp_buf, raw, {level = 1}, c.a)
 			if zerr == .None {
 				comp_ok = true
 			} else if zerr == .Out_Of_Memory {
@@ -528,43 +374,14 @@ collect_builder_buffers :: proc(
 			}
 		}
 		hdr: [8]u8 = ---
-		if !comp_ok || len(comp_buf^) >= len(raw) {
-			// Store uncompressed with -1 header when compression does not shrink.
-			intrinsics.unaligned_store((^i64le)(&hdr[0]), i64le(-1))
-			append(body, ..hdr[:]) or_return
-			append(body, ..raw) or_return
-			append(bufs_out, Buffer_Desc{offset = off, length = i64(8 + len(raw))}) or_return
-			return nil
-		}
-		intrinsics.unaligned_store((^i64le)(&hdr[0]), i64le(i64(len(raw))))
-		append(body, ..hdr[:]) or_return
-		append(body, ..comp_buf[:]) or_return
-		append(bufs_out, Buffer_Desc{offset = off, length = i64(8 + len(comp_buf^))}) or_return
+		payload := c.comp_buf[:] if (comp_ok && len(c.comp_buf^) < len(raw)) else raw
+		hdr_val := i64(len(raw)) if (comp_ok && len(c.comp_buf^) < len(raw)) else i64(-1)
+		intrinsics.unaligned_store((^i64le)(&hdr[0]), i64le(hdr_val))
+		append(c.body, ..hdr[:]) or_return
+		append(c.body, ..payload) or_return
+		append(c.bufs, Buffer_Desc{offset = off, length = i64(8 + len(payload))}) or_return
 		return nil
 	}
-
-	val_slice := cb.validity[:] if cb.null_count > 0 else nil
-	#partial switch cb.field.kind {
-	case .Null:
-		// 0 buffers
-	case .Struct:
-		push_buf(val_slice, bufs_out, body, comp_buf, compression, a) or_return
-		for &ch in cb.children {
-			collect_builder_buffers(&ch, nodes_out, bufs_out, body, comp_buf, compression, a) or_return
-		}
-	case .List:
-		push_buf(val_slice, bufs_out, body, comp_buf, compression, a) or_return
-		push_buf(cb.values[:], bufs_out, body, comp_buf, compression, a) or_return
-		for &ch in cb.children {
-			collect_builder_buffers(&ch, nodes_out, bufs_out, body, comp_buf, compression, a) or_return
-		}
-	case .Utf8, .Binary:
-		push_buf(val_slice, bufs_out, body, comp_buf, compression, a) or_return
-		push_buf(cb.values[:], bufs_out, body, comp_buf, compression, a) or_return
-		push_buf(cb.data[:], bufs_out, body, comp_buf, compression, a) or_return
-	case:
-		push_buf(val_slice, bufs_out, body, comp_buf, compression, a) or_return
-		push_buf(cb.values[:], bufs_out, body, comp_buf, compression, a) or_return
-	}
-	return nil
+	ctx := Ctx{bufs_out, body, comp_buf, compression, a}
+	return walk_builder_buffers(cb, nodes_out, &ctx, visit)
 }

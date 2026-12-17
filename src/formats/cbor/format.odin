@@ -21,6 +21,11 @@ bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
 	return head_of_spelling(t.spelling), u8(t.spelling & STR_INDEF != 0)
 }
 
+@(private)
+cbor_head_len :: proc "contextless" (src: []u8, at: u64) -> u64 {
+	return max(u64(HEAD_LEN[src[at] & 31]), 1) if at < u64(len(src)) else 0
+}
+
 // The offset just past the close of container node `at` of `doc`: past its last descendant, and the break of each
 // indefinite container that ends with it. False for a container other than the root of a `.Held` document, which
 // holds no byte between its nodes.
@@ -36,7 +41,7 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 	t := doc.nodes[last]
 	end := t.lo + u64(t.n)
 	if t.kind > .Plain {
-		end = t.lo + max(u64(HEAD_LEN[doc.src[t.lo] & 31]), 1)
+		end = t.lo + cbor_head_len(doc.src, t.lo)
 	} else {
 		_, tail := bounds(doc.src, t)
 		end += u64(tail)

@@ -126,7 +126,6 @@ scan_nested :: proc(
 			stats.row_groups_read = len(meta.row_groups)
 			stats.columns_total = ncols
 			stats.columns_read = ncols
-			stats.rows_total = meta.num_rows
 			stats.rows_scanned = meta.num_rows
 			stats.rows_returned = meta.num_rows
 		}
@@ -174,7 +173,6 @@ scan_nested :: proc(
 				stats.row_groups_skipped = rgs_skipped
 				stats.columns_total = ncols
 				stats.columns_read = cols_read
-				stats.rows_total = meta.num_rows
 				stats.rows_scanned = par_stats.rows_scanned
 				stats.rows_returned = par_stats.rows_returned
 				stats.compressed_bytes_read = par_stats.compressed_bytes_read
@@ -250,7 +248,6 @@ scan_nested :: proc(
 				stats.row_groups_skipped = rgs_skipped
 				stats.columns_total = ncols
 				stats.columns_read = cols_read
-				stats.rows_total = meta.num_rows
 				stats.rows_scanned = rows_scanned
 				stats.rows_returned = i64(rows_returned)
 			}

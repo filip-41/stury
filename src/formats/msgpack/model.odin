@@ -120,8 +120,7 @@ dump :: #force_inline proc(
 	if m == nil || v == nil { return nil, model.Model_Error{kind = .Bad_Option, want = {text = "value"}} }
 	if werr := check_write_opts(u8(spec), wopts); werr != nil { return nil, werr }
 	if wopts.sort_keys || wopts.node != tape.ROOT {
-		fn := dump_write_compact if spec == .Compact else dump_write_msgpack
-		return model.dump(m, v, fn, opts, wopts, sink, allocator)
+		return model.dump_out(m, v, u8(spec), write_out, opts, wopts, sink, allocator)
 	}
 	return dump_raw(model.model_view(m), rawptr(v), {}, opts, sink, allocator)
 }
@@ -136,31 +135,10 @@ dump_to :: #force_inline proc(
 	if m == nil || v == nil { return model.Model_Error{kind = .Bad_Option, want = {text = "value"}} }
 	if werr := check_write_opts(u8(spec), wopts); werr != nil { return werr }
 	if wopts.sort_keys || wopts.node != tape.ROOT {
-		fn := dump_write_compact_to if spec == .Compact else dump_write_msgpack_to
-		return model.dump_stream(w, m, v, fn, opts, wopts, sink, allocator)
+		return model.dump_to_out(w, m, v, u8(spec), write_out, opts, wopts, sink, allocator)
 	}
 	_, err := dump_raw(model.model_view(m), rawptr(v), w, opts, sink, allocator)
 	return err
-}
-
-@(private = "file")
-dump_write_msgpack :: proc(doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator) -> ([]u8, tape.Facts, Write_Error) {
-	return write(doc, .Msgpack, opts, allocator)
-}
-
-@(private = "file")
-dump_write_compact :: proc(doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator) -> ([]u8, tape.Facts, Write_Error) {
-	return write(doc, .Compact, opts, allocator)
-}
-
-@(private = "file")
-dump_write_msgpack_to :: proc(w: io.Writer, doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, Write_Error) {
-	return write_to(w, doc, .Msgpack, opts, allocator)
-}
-
-@(private = "file")
-dump_write_compact_to :: proc(w: io.Writer, doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, Write_Error) {
-	return write_to(w, doc, .Compact, opts, allocator)
 }
 
 @(private = "file")
@@ -187,7 +165,7 @@ dump_raw :: proc(
 		ops_write.fast_buf_state, ops_write.fast_sync_cursor, ops_write.fast_grow, ops_write.fast_has_err,
 		mp_put_null, mp_put_bool, mp_put_i64, mp_put_u64, dump_put_f64, dump_put_f32, dump_put_raw_number,
 		mp_put_string_inline, mp_put_string_sync,
-		dump_open_container, dump_noop_close, dump_noop_sep, dump_put_fast_key, dump_put_member_key,
+		dump_open_container, ops_write.fast_noop_close, ops_write.fast_noop_sep, dump_put_fast_key, dump_put_member_key,
 	)
 	return model.dump_finish_fast(&fm, ok, err_slot)
 }
@@ -217,18 +195,6 @@ dump_put_f32 :: #force_inline proc "contextless" (p: [^]u8, f: f32) -> ([^]u8, b
 dump_open_container :: #force_inline proc "contextless" (p: [^]u8, is_obj: bool, count: u64, empty: bool) -> ([^]u8, u32) #no_bounds_check {
 	_ = empty
 	return p[encode_container_head(p, is_obj, u32(count)):], 0
-}
-
-@(private = "file")
-dump_noop_close :: #force_inline proc(fm: ^ops_write.Fast_Out, buf, p, limit: [^]u8, is_obj: bool, aux: u32, depth: int) -> ([^]u8, [^]u8, [^]u8) {
-	_, _, _, _ = fm, is_obj, aux, depth
-	return buf, p, limit
-}
-
-@(private = "file")
-dump_noop_sep :: #force_inline proc(fm: ^ops_write.Fast_Out, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) {
-	_, _, _ = fm, aux, depth
-	return buf, p, limit, false
 }
 
 // Emits a pre-validated ASCII struct field key from `plan.wire_keys` (`1 <= size <= 252`, padded by 16 trailing bytes).

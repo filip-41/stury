@@ -406,30 +406,7 @@ detach_scalar :: proc(h: ^Heap, v: Value) -> (Value, Status) {
 	case .Number: return number_of(h, v)
 	case .String:
 		s := text_of(v)
-		dk := tape.Date_Kind.None
-		if d, at, ok := value_origin_doc(v); ok && d != nil {
-			dk = tape.date_kind(d, at)
-		}
-		if dk == .None && v.kind == .Overlay {
-			prev_tainted := h.tainted
-			tv, st := fact_read(h, v, .Tag)
-			if st == .Ok {
-				if is_text(tv) {
-					tag := text_of(tv)
-					for k in tape.Date_Kind.Datetime ..= tape.Date_Kind.Local_Time {
-						if tag == tape.DATE_NAMES[k] {
-							dk = k
-							break
-						}
-					}
-				}
-				release(h, tv)
-			} else {
-				clear_error(h)
-				if !prev_tainted { h.tainted = false }
-			}
-		}
-		if dk != .None {
+		if dk := value_date_kind(h, v); dk != .None {
 			return date_tagged_value(h, s, dk)
 		}
 		return text_value(h, s)

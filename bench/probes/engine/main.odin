@@ -665,7 +665,7 @@ bench_edit :: proc(c: ^Edit_Case) -> u64 {
 	}
 	defer tape.destroy(&doc)
 	ov: edit.Overlay
-	if oerr := engine.edit_init(&ov, &doc); oerr != nil {
+	if oerr := edit.init(&ov, &doc); oerr != nil {
 		probe_fail("engine probe: edit init failed: %v", oerr)
 	}
 	defer edit.destroy(&ov)

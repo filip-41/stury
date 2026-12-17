@@ -55,18 +55,7 @@ count_short :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), 
 @(private)
 date_short :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), q: u64) -> bool {
 	when .Windows in C {
-		if w.piece[0] != nil && w.piece[0].more {
-			src := w.src
-			b := src[q]
-			if b >> 5 != 3 || b & 31 > 27 && b & 31 != 31 {
-				return false
-			}
-			if b & 31 == 31 {
-				return date_chunks_open(src, q)
-			}
-			arg, hl, ok := read_head(src, q, b & 31)
-			return !ok || arg > u64(len(src)) - q - hl
-		}
+		return w.piece[0] != nil && w.piece[0].more && date_open(w.src, q)
 	}
 	return false
 }
@@ -180,7 +169,7 @@ build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocat
 @(private)
 find_pieces :: proc(src: []u8, path: []tape.Step, $S: Spec, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Span_Answer, tape.Error) {
 	walk :: proc(src: []u8, opts: Options, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) { return piece_read(src, S, opts, h, regs, a, ctx, build.finder_hook) }
-	return build.read_find_pieces(src, path, &FORMATS[S], read, opts, caller, respell, Piece, walk)
+	return build.read_find_pieces(src, path, &FORMATS[S], read, opts, caller, nil, Piece, walk)
 }
 
 @(private)

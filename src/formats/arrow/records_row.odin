@@ -1,7 +1,6 @@
 package arrow
 
 import "base:runtime"
-import "core:math"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
@@ -48,54 +47,47 @@ build_row_doc :: proc(
 		counts: []tape.Child_Count
 		if kept >= int(tape.MAX_CHILDREN) {
 			craw, cerr := tape.alloc_exact(size_of(tape.Child_Count), align_of(tape.Child_Count), balloc)
-			if cerr != nil { return {}, cerr }
+			if cerr != nil {
+				free(raw_data(nodes), balloc)
+				return {}, cerr
+			}
 			counts = ([^]tape.Child_Count)(raw_data(craw))[:1]
 			counts[0] = {node = tape.ROOT, count = u32(kept)}
 		}
 		w := 1
-		if pruned {
-			#no_bounds_check for ci in r.cur_kept_indices {
-				fld := &r.info.schema.fields[ci]
-				if r.opts.budget.steps > 0 {
-					steps += 1
-					if steps > r.opts.budget.steps {
-						return {}, tape.Exceeded{at = 0, kind = .Steps}
-					}
+		#no_bounds_check for i in 0 ..< kept {
+			ci := r.cur_kept_indices[i] if pruned else i
+			fld := &r.info.schema.fields[ci]
+			if r.opts.budget.steps > 0 {
+				steps += 1
+				if steps > r.opts.budget.steps {
+					free(raw_data(nodes), balloc)
+					if raw_data(counts) != nil { free(raw_data(counts), balloc) }
+					return {}, tape.Exceeded{at = 0, kind = .Steps}
 				}
-				klo, kn := field_name_span(fld, r.cur_names, r.col_offs[ci].node_lo)
-				nodes[w] = {lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(fld)}
-				w += 1
-				n, tol, serr := scalar_node_for_cell(backing, fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, row, lax_utf8)
-				if serr != nil { return {}, serr }
-				tolerated ||= tol
-				nodes[w] = n
-				w += 1
 			}
-		} else {
-			#no_bounds_check for &fld, ci in r.info.schema.fields {
-				if r.opts.budget.steps > 0 {
-					steps += 1
-					if steps > r.opts.budget.steps {
-						return {}, tape.Exceeded{at = 0, kind = .Steps}
-					}
-				}
-				klo, kn := field_name_span(&fld, r.cur_names, r.col_offs[ci].node_lo)
-				nodes[w] = {lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(&fld)}
-				w += 1
-				n, tol, serr := scalar_node_for_cell(backing, &fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, row, lax_utf8)
-				if serr != nil { return {}, serr }
-				tolerated ||= tol
-				nodes[w] = n
-				w += 1
+			klo, kn := field_name_span(fld, r.cur_names, r.col_offs[ci].node_lo)
+			nodes[w] = {lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(fld)}
+			n, tol, serr := scalar_node_for_cell(backing, fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, row, lax_utf8)
+			if serr != nil {
+				free(raw_data(nodes), balloc)
+				if raw_data(counts) != nil { free(raw_data(counts), balloc) }
+				return {}, serr
 			}
+			tolerated ||= tol
+			nodes[w + 1] = n
+			w += 2
 		}
 		flags: tape.Doc_Flags
+		present: tape.Facts
 		if tolerated { flags += {.Tolerated} }
+		set_doc_date_flags(&flags, &present, r.info.schema.has_dates)
 		doc = {
 			src        = backing,
 			nodes      = nodes,
 			format     = f,
 			flags      = flags,
+			present    = present,
 			counts     = counts,
 			root_close = u64(len(backing)),
 			allocator  = balloc,
@@ -112,83 +104,50 @@ build_row_doc :: proc(
 	counts_dyn := make([dynamic]tape.Child_Count, r.alloc)
 	defer delete(counts_dyn)
 	row_sp := u16(min(kept, int(tape.MAX_CHILDREN)))
-	if _, aerr := append(&nodes_dyn, tape.Node{kind = .Object, role = .Value, spelling = row_sp}); aerr != nil { return {}, aerr }
+	push_node(&nodes_dyn, tape.Node{kind = .Object, role = .Value, spelling = row_sp}) or_return
 	if kept >= int(tape.MAX_CHILDREN) {
 		if _, aerr := append(&counts_dyn, tape.Child_Count{node = tape.ROOT, count = u32(kept)}); aerr != nil { return {}, aerr }
 	}
-	if pruned {
-		for ci in r.cur_kept_indices {
-			if u64(len(nodes_dyn)) >= max_nodes {
-				return {}, tape.Exceeded{at = 0, kind = .Nodes}
-			}
-			fld := &r.info.schema.fields[ci]
-			klo, kn := field_name_span(fld, r.cur_names, r.col_offs[ci].node_lo)
-			if _, aerr := append(&nodes_dyn, tape.Node{lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(fld)}); aerr != nil { return {}, aerr }
-			emit_value_nodes(&nodes_dyn, &counts_dyn, backing, r.cur_names, fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, row, lax_utf8, &tolerated, max_nodes, 2, max_depth, &steps, r.opts.budget.steps) or_return
+	for i in 0 ..< kept {
+		if u64(len(nodes_dyn)) >= max_nodes {
+			return {}, tape.Exceeded{at = 0, kind = .Nodes}
 		}
-	} else {
-		for &fld, ci in r.info.schema.fields {
-			if u64(len(nodes_dyn)) >= max_nodes {
-				return {}, tape.Exceeded{at = 0, kind = .Nodes}
-			}
-			klo, kn := field_name_span(&fld, r.cur_names, r.col_offs[ci].node_lo)
-			if _, aerr := append(&nodes_dyn, tape.Node{lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(&fld)}); aerr != nil { return {}, aerr }
-			emit_value_nodes(&nodes_dyn, &counts_dyn, backing, r.cur_names, &fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, row, lax_utf8, &tolerated, max_nodes, 2, max_depth, &steps, r.opts.budget.steps) or_return
-		}
+		ci := r.cur_kept_indices[i] if pruned else i
+		fld := &r.info.schema.fields[ci]
+		klo, kn := field_name_span(fld, r.cur_names, r.col_offs[ci].node_lo)
+		push_node(&nodes_dyn, tape.Node{lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(fld)}) or_return
+		emit_value_nodes(&nodes_dyn, &counts_dyn, backing, r.cur_names, fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, row, lax_utf8, &tolerated, max_nodes, 2, max_depth, &steps, r.opts.budget.steps) or_return
 	}
 	nodes_dyn[0].n = u32(len(nodes_dyn))
-
-	nodes_raw, nerr := tape.alloc_exact(len(nodes_dyn) * size_of(tape.Node), align_of(tape.Node), balloc)
-	if nerr != nil { return {}, nerr }
-	out_nodes := ([^]tape.Node)(raw_data(nodes_raw))[:len(nodes_dyn)]
-	copy(out_nodes, nodes_dyn[:])
-
-	out_counts: []tape.Child_Count
-	if len(counts_dyn) > 0 {
-		craw, cerr := tape.alloc_exact(len(counts_dyn) * size_of(tape.Child_Count), align_of(tape.Child_Count), balloc)
-		if cerr != nil { return {}, cerr }
-		out_counts = ([^]tape.Child_Count)(raw_data(craw))[:len(counts_dyn)]
-		copy(out_counts, counts_dyn[:])
-	}
-	flags: tape.Doc_Flags
-	if tolerated { flags += {.Tolerated} }
-	doc = {
-		src        = backing,
-		nodes      = out_nodes,
-		format     = f,
-		flags      = flags,
-		counts     = out_counts,
-		root_close = u64(len(backing)),
-		allocator  = balloc,
-	}
-	if derr := build.builder_dups(&doc, r.opts.dups, nil, r.opts.seed); derr != nil {
-		return {}, derr
-	}
-	return doc, nil
+	return finish_dyn_doc(backing, nil, u64(len(backing)), tolerated, r.info.schema.has_dates, f, nodes_dyn[:], counts_dyn[:], r.opts.dups, r.opts.seed, balloc)
 }
 
-@(private, require_results)
-is_fast_row_demand :: proc "contextless" (demand: ^tape.Demand) -> bool {
-	if demand == nil || len(demand.nodes) == 0 {
-		return false
+@(private = "file", require_results)
+fill_projected_row :: #force_inline proc(
+	r: ^Records,
+	backing: []u8,
+	bd: ^Batch_Data,
+	picks: []Flat_Pick,
+	hdr_node: tape.Node,
+	rn: []tape.Node,
+	row: int,
+	lax_utf8: bool,
+) -> (row_tol: bool, err: tape.Error) {
+	rn[0] = hdr_node
+	row_tol = r.schema_tolerated
+	w := 1
+	#no_bounds_check for pk in picks {
+		if pk.col_idx < 0 { continue }
+		ci := pk.col_idx
+		fld := &r.info.schema.fields[ci]
+		klo, kn := field_name_span(fld, r.cur_names, r.col_offs[ci].node_lo)
+		rn[w] = {lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(fld)}
+		n, tol := scalar_node_for_cell(backing, fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, row, lax_utf8) or_return
+		row_tol ||= tol
+		rn[w + 1] = n
+		w += 2
 	}
-	root := &demand.nodes[0]
-	if root.n_ends != 0 || root.descend != 0 || root.n_edges == 0 || root.n_edges != root.names {
-		return false
-	}
-	for cei in root.edges ..< root.edges + root.n_edges {
-		if _, is_name := demand.edges[cei].step.(tape.Name); !is_name {
-			return false
-		}
-		to := &demand.nodes[demand.edges[cei].to]
-		if to.n_edges != 0 || to.descend != 0 || to.n_ends == 0 {
-			return false
-		}
-		if .Keys in to.flags || .Whole not_in to.flags {
-			return false
-		}
-	}
-	return true
+	return row_tol, nil
 }
 
 // Direct column-major flat-row projection for `records_scan`, bypassing per-row `build_row_doc` + `build.query` + `builder_dups`.
@@ -214,21 +173,14 @@ records_scan_fast_flat :: proc(
 		return 0
 	}
 
-	Row_Pick :: struct {
-		name:    string,
-		col_idx: int,
-		path_lo: u32,
-		path_n:  u32,
-	}
-
 	root := &demand.nodes[0]
 	n_edges := int(root.n_edges)
-	picks_stack: [16]Row_Pick = ---
-	picks: []Row_Pick
+	picks_stack: [16]Flat_Pick = ---
+	picks: []Flat_Pick
 	if n_edges <= len(picks_stack) {
 		picks = picks_stack[:n_edges]
 	} else {
-		p, perr := alloc_slice(Row_Pick, n_edges, balloc)
+		p, perr := alloc_slice(Flat_Pick, n_edges, balloc)
 		if perr != nil {
 			r.err, r.at = perr, .Done
 			return 0
@@ -237,54 +189,16 @@ records_scan_fast_flat :: proc(
 	}
 
 	ncols := len(r.info.schema.fields)
-	kept_cols := 0
-	missing_cols := 0
-	missing_name_bytes := 0
-	total_answers := 0
-	for i in 0 ..< n_edges {
-		ce := demand.edges[root.edges + u32(i)]
-		cname := string(ce.step.(tape.Name))
-		to := &demand.nodes[ce.to]
-		found_ci := -1
-		for &fld, ci in r.info.schema.fields {
-			if field_name_equals(&fld, cname) {
-				found_ci = ci
-				if dups == .First { break }
-			}
-		}
-		picks[i] = {name = cname, col_idx = found_ci, path_lo = to.ends, path_n = to.n_ends}
-		total_answers += int(to.n_ends)
-		if found_ci >= 0 {
-			kept_cols += 1
-		} else {
-			missing_cols += 1
-			missing_name_bytes += len(cname)
-		}
-	}
-
-	row_stride := 1 + 2 * kept_cols
+	ps := resolve_flat_picks(demand, 0, r.info.schema.fields, dups, picks)
+	row_stride := 1 + 2 * ps.kept_cols
 	if u64(row_stride) > max_nodes {
 		r.err, r.at = tape.Exceeded{at = 0, kind = .Nodes}, .Done
 		return 0
 	}
 
-	in_schema_order := kept_cols == ncols && missing_cols == 0
-	if in_schema_order {
-		seen_idx := 0
-		for pk in picks {
-			if pk.col_idx != seen_idx {
-				in_schema_order = false
-				break
-			}
-			seen_idx += 1
-		}
-	}
-	row_partial_flag := tape.CONTAINER_PARTIAL if !in_schema_order else u16(0)
-	row_sp := u16(min(ncols, int(tape.MAX_CHILDREN))) | row_partial_flag
-
 	// Build a single read-only `Partial` template and optional `counts` slice in `balloc` shared by all rows in this call.
 	n_paths := len(demand.paths)
-	partial, part_err := tape.partial_block(n_paths, total_answers, 0, missing_cols, missing_name_bytes, dups, balloc)
+	partial, part_err := tape.partial_block(n_paths, ps.ans_per_row, 0, ps.missing_cols, ps.missing_name_bytes, dups, balloc)
 	if part_err != nil {
 		r.err, r.at = part_err, .Done
 		return 0
@@ -301,18 +215,7 @@ records_scan_fast_flat :: proc(
 		}
 		path_counts = pc
 	}
-	for pk in picks {
-		for pi in pk.path_lo ..< pk.path_lo + pk.path_n {
-			path_counts[demand.ends[pi]] += 1
-		}
-	}
-	acc := u32(0)
-	for p in 0 ..< n_paths {
-		partial.starts[p] = acc
-		acc += path_counts[p]
-		path_counts[p] = partial.starts[p]
-	}
-	partial.starts[n_paths] = acc
+	init_partial_starts(demand, picks, 1, partial, path_counts)
 
 	ki := 0
 	miss_w := 0
@@ -351,17 +254,14 @@ records_scan_fast_flat :: proc(
 	}
 
 	base_flags: tape.Doc_Flags
+	base_present: tape.Facts
 	if r.schema_tolerated { base_flags += {.Tolerated} }
-	hdr_node := tape.Node{n = u32(row_stride), kind = .Object, role = .Value, spelling = row_sp}
+	set_doc_date_flags(&base_flags, &base_present, ps.has_dates)
+	hdr_node := tape.Node{n = u32(row_stride), kind = .Object, role = .Value, spelling = ps.row_sp}
 
 	filled := 0
-	#no_bounds_check for filled < limit && r.batch_idx < r.batch_end {
+	#no_bounds_check for filled < limit && records_advance_batch(r) {
 		rb := &r.info.batches[r.batch_idx]
-		if r.row_in_batch >= int(rb.length) {
-			r.batch_idx += 1
-			r.row_in_batch = 0
-			continue
-		}
 		if r.loaded_batch != r.batch_idx {
 			if !records_load_batch(r, r.batch_idx, filled > 0, keep_cols, all_cols) {
 				return filled
@@ -428,34 +328,20 @@ records_scan_fast_flat :: proc(
 			}
 			chunk_nodes := ([^]tape.Node)(raw_data(nodes_raw))[:m_cnt * row_stride]
 			for k in 0 ..< m_cnt {
-				mrow := match_rows[k]
 				off := k * row_stride
 				rn := chunk_nodes[off : off + row_stride]
-				rn[0] = hdr_node
-				row_tol := r.schema_tolerated
-				w := 1
-				for pk in picks {
-					if pk.col_idx < 0 { continue }
-					ci := pk.col_idx
-					fld := &r.info.schema.fields[ci]
-					klo, kn := field_name_span(fld, r.cur_names, r.col_offs[ci].node_lo)
-					rn[w] = {lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(fld)}
-					n, tol, serr := scalar_node_for_cell(backing, fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, mrow, lax_utf8)
-					if serr != nil {
-						r.err, r.at = serr, .Done
-						return filled
-					}
-					row_tol ||= tol
-					rn[w + 1] = n
-					w += 2
+				row_tol, ferr := fill_projected_row(r, backing, bd, picks, hdr_node, rn, match_rows[k], lax_utf8)
+				if ferr != nil {
+					r.err, r.at = ferr, .Done
+					return filled
 				}
-				flags := tape.Doc_Flags{.Tolerated} if row_tol else tape.Doc_Flags{}
 				docs[filled + k] = {
 					src        = backing,
 					nodes      = rn,
 					format     = f,
 					partial    = partial,
-					flags      = flags,
+					flags      = base_flags | ({.Tolerated} if row_tol else {}),
+					present    = base_present,
 					counts     = shared_counts,
 					root_close = root_close,
 					allocator  = balloc,
@@ -510,6 +396,7 @@ records_scan_fast_flat :: proc(
 					format     = f,
 					partial    = partial,
 					flags      = base_flags,
+					present    = base_present,
 					counts     = shared_counts,
 					root_close = root_close,
 					allocator  = balloc,
@@ -523,31 +410,18 @@ records_scan_fast_flat :: proc(
 			for k in 0 ..< chunk_n {
 				off := k * row_stride
 				rn := chunk_nodes[off : off + row_stride]
-				rn[0] = hdr_node
-				row_tol := r.schema_tolerated
-				w := 1
-				for pk in picks {
-					if pk.col_idx < 0 { continue }
-					ci := pk.col_idx
-					fld := &r.info.schema.fields[ci]
-					klo, kn := field_name_span(fld, r.cur_names, r.col_offs[ci].node_lo)
-					rn[w] = {lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(fld)}
-					n, tol, serr := scalar_node_for_cell(backing, fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, r_lo + k, true)
-					if serr != nil {
-						r.err, r.at = serr, .Done
-						return filled
-					}
-					row_tol ||= tol
-					rn[w + 1] = n
-					w += 2
+				row_tol, ferr := fill_projected_row(r, backing, bd, picks, hdr_node, rn, r_lo + k, true)
+				if ferr != nil {
+					r.err, r.at = ferr, .Done
+					return filled
 				}
-				flags := tape.Doc_Flags{.Tolerated} if row_tol else tape.Doc_Flags{}
 				docs[filled] = {
 					src        = backing,
 					nodes      = rn,
 					format     = f,
 					partial    = partial,
-					flags      = flags,
+					flags      = base_flags | ({.Tolerated} if row_tol else {}),
+					present    = base_present,
 					counts     = shared_counts,
 					root_close = root_close,
 					allocator  = balloc,
@@ -567,47 +441,30 @@ records_scan_fast_flat :: proc(
 }
 
 @(private)
-MAX_PUSHED_PREDS :: 16
-
-@(private)
 Resolved_Col_Pred :: struct {
 	col_idx: int,
-	pred:    Col_Pred,
+	pred:    tape.Col_Pred,
 }
 
 @(private = "file", require_results)
-pred_matches_field :: proc "contextless" (fld: ^Field, pred: Col_Pred) -> bool {
+pred_matches_field :: proc "contextless" (fld: ^Field, pred: tape.Col_Pred) -> bool {
 	if pred.op == .Is_Null || pred.op == .Is_Not_Null {
 		return true
 	}
+	kind: tape.Col_Scalar_Kind
 	#partial switch fld.kind {
-	case .Int:
-		#partial switch v in pred.value {
-		case i64, u64: return true
-		case f64:
-			if math.is_nan(v) { return false }
-			return fld.bit_width < 64 || math.abs(v) < 9_007_199_254_740_992.0
-		}
-	case .Floating_Point:
-		#partial switch v in pred.value {
-		case i64: return v > -(i64(1) << 53) && v < (i64(1) << 53)
-		case u64: return v < (u64(1) << 53)
-		case f64: return !math.is_nan(v)
-		}
-	case .Bool:
-		_, ok := pred.value.(bool)
-		return ok
-	case .Utf8, .Large_Utf8:
-		_, ok := pred.value.(string)
-		return ok
+	case .Int:               kind = .Int64 if fld.bit_width >= 64 else .Int32
+	case .Floating_Point:    kind = .Float
+	case .Bool:              kind = .Bool
+	case .Utf8, .Large_Utf8: kind = .Utf8
 	}
-	return false
+	return tape.col_pred_matches_kind(kind, pred)
 }
 
 @(private, require_results)
 resolve_col_preds :: proc "contextless" (
 	schema: ^Schema,
-	filter: ^Col_Filter,
+	filter: ^tape.Col_Filter,
 	has_dup_cols: bool,
 	out: []Resolved_Col_Pred,
 ) -> (n: int, always_false: bool) {
@@ -615,13 +472,7 @@ resolve_col_preds :: proc "contextless" (
 		return 0, false
 	}
 	for pred in filter.preds {
-		found_ci := -1
-		for &fld, ci in schema.fields {
-			if field_name_equals(&fld, pred.column) {
-				found_ci = ci
-				break
-			}
-		}
+		found_ci := find_field_index(schema.fields, pred.column, .First)
 		if found_ci < 0 {
 			if pred.op != .Is_Null {
 				return 0, true
@@ -641,11 +492,10 @@ resolve_col_preds :: proc "contextless" (
 
 // Column-major flat batch chunk view borrowed from `Records` until the next call or `tape.destroy_records`.
 Flat_Batch_Chunk :: struct {
-	backing:   []u8,
-	cols:      [][]tape.Node, // one slice per requested `col_names` entry (`nil` when absent)
-	num_rows:  int,
-	tolerated: bool,
-	format:    ^tape.Format,
+	backing:  []u8,
+	cols:     [][]tape.Node, // one slice per requested `col_names` entry (`nil` when absent)
+	num_rows: int,
+	format:   ^tape.Format,
 }
 
 // Advances `r` by up to `max_rows` rows in flat column-major form, decoding only `col_names` into caller-owned `col_bufs`.
@@ -669,66 +519,61 @@ records_next_flat_chunk :: proc(
 		return {}, false, false
 	}
 	ncols := len(r.info.schema.fields)
-	if ncols > 0 {
-		if len(r.demand_keep_buf) < ncols {
-			if rerr := resize(&r.demand_keep_buf, ncols); rerr != nil {
-				r.err, r.at = rerr, .Done
-				return {}, false, true
-			}
+	if ncols > 0 && len(r.demand_keep_buf) < ncols {
+		if rerr := resize(&r.demand_keep_buf, ncols); rerr != nil {
+			r.err, r.at = rerr, .Done
+			return {}, false, true
 		}
 	}
 	keep_cols := r.demand_keep_buf[:ncols]
 	if ncols > 0 {
 		runtime.mem_zero(raw_data(keep_cols), ncols * size_of(bool))
 	}
-	all_cols := ncols == 0
-	for name in col_names {
-		for &fld, ci in r.info.schema.fields {
-			if field_name_equals(&fld, name) {
-				keep_cols[ci] = true
-				break
-			}
+	ci_stack: [32]int = ---
+	col_indices: []int
+	heap_ci: []int
+	if len(col_names) <= len(ci_stack) {
+		col_indices = ci_stack[:len(col_names)]
+	} else {
+		hi, herr := alloc_slice(int, len(col_names), r.alloc)
+		if herr != nil {
+			r.err, r.at = herr, .Done
+			return {}, false, true
+		}
+		heap_ci = hi
+		col_indices = hi
+	}
+	defer delete(heap_ci, r.alloc)
+	for name, i in col_names {
+		ci := find_field_index(r.info.schema.fields, name, .First)
+		col_indices[i] = ci
+		if ci >= 0 {
+			keep_cols[ci] = true
 		}
 	}
-	if !all_cols {
-		all_kept := true
-		for k in keep_cols {
-			if !k { all_kept = false; break }
-		}
-		all_cols = all_kept
-	}
+	all_cols := all_bools_true(keep_cols)
 
-	for r.batch_idx < r.batch_end {
+	if records_advance_batch(r) {
 		rb := &r.info.batches[r.batch_idx]
-		if r.row_in_batch >= int(rb.length) {
-			r.batch_idx += 1
-			r.row_in_batch = 0
-			continue
-		}
-		if r.loaded_batch != r.batch_idx {
-			if !records_load_batch(r, r.batch_idx, false, keep_cols, all_cols) {
-				return {}, false, true
-			}
+		if !records_load_batch(r, r.batch_idx, false, keep_cols, all_cols) {
+			return {}, false, true
 		}
 		r_lo := r.row_in_batch
 		take := min(max_rows, int(rb.length) - r_lo)
 		r_hi := r_lo + take
 		backing := r.cur_backing
 		bd := &r.cur_bdata[0]
-		for name, i in col_names {
+		for ci, i in col_indices {
 			out_cols[i] = nil
-			for &fld, ci in r.info.schema.fields {
-				if field_name_equals(&fld, name) {
-					if len(col_bufs[i]) < take {
-						return {}, false, false
-					}
-					if _, serr := fill_flat_column(backing, &fld, bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, r_lo, r_hi, raw_data(col_bufs[i]), 1, false); serr != nil {
-						r.err, r.at = serr, .Done
-						return {}, false, true
-					}
-					out_cols[i] = col_bufs[i][:take]
-					break
+			if ci >= 0 {
+				if len(col_bufs[i]) < take {
+					return {}, false, false
 				}
+				if _, serr := fill_flat_column(backing, &r.info.schema.fields[ci], bd, r.col_offs[ci].node_lo, r.col_offs[ci].buf_lo, r_lo, r_hi, raw_data(col_bufs[i]), 1, false); serr != nil {
+					r.err, r.at = serr, .Done
+					return {}, false, true
+				}
+				out_cols[i] = col_bufs[i][:take]
 			}
 		}
 		r.row_in_batch = r_hi
@@ -741,11 +586,10 @@ records_next_flat_chunk :: proc(
 			}
 		}
 		return {
-			backing   = backing,
-			cols      = out_cols[:len(col_names)],
-			num_rows  = take,
-			tolerated = r.schema_tolerated,
-			format    = &FORMATS[r.spec],
+			backing  = backing,
+			cols     = out_cols[:len(col_names)],
+			num_rows = take,
+			format   = &FORMATS[r.spec],
 		}, true, true
 	}
 	r.at = .Done

@@ -18,7 +18,7 @@ cfg_glob_matches_path :: proc(g: Glob, rel: string, outside_explicit: bool) -> b
 		if g.anchored || g.dir_only { return false }
 		return glob_matches(g, rel, false, DEFAULT_IGNORE_CASE)
 	}
-	return glob_matches(g, rel, false, DEFAULT_IGNORE_CASE) || (g.dir_only && glob_matches_dir_ancestor(g, rel, DEFAULT_IGNORE_CASE))
+	return glob_matches(g, rel, false, DEFAULT_IGNORE_CASE) || (g.dir_only && glob_matches_dir_ancestor(g, rel))
 }
 
 @(private, optimization_mode = "favor_size")
@@ -550,7 +550,7 @@ schema_cache_get :: proc(
 			}
 		}
 	}
-	compiled, _, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, eff_override, strict_ddl_checks = strict_ddl_checks, ref_index = schema_cache_ref_index(cache, o, schema_path), stdin_capture = capture)
+	compiled, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, eff_override, strict_ddl_checks = strict_ddl_checks, ref_index = schema_cache_ref_index(cache, o, schema_path), stdin_capture = capture)
 	if captured != nil {
 		cache.stdin_bytes = captured
 	}

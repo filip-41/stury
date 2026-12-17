@@ -1,32 +1,108 @@
 package cli
 
+import "base:intrinsics"
 import "base:runtime"
+import "core:bytes"
 import "core:fmt"
 import "core:io"
+import "core:strconv"
 import "core:strings"
+import "core:unicode/utf8"
 import "stury:engine"
 
-// CI report output serializers.
+// CI report output serializers and shared token-tape JSON helpers.
+
+@(private, optimization_mode = "favor_size")
+tt_kv :: proc(tt: ^engine.Write_Token_Tape, k: string, kind: engine.Write_Token_Kind, v: string) -> bool {
+	return engine.token_tape_take(tt, .Key, k) == nil && engine.token_tape_take(tt, kind, v) == nil
+}
+
+@(private, optimization_mode = "favor_size")
+tt_open :: proc(tt: ^engine.Write_Token_Tape, kind: engine.Write_Token_Kind) -> bool {
+	return engine.token_tape_take(tt, kind, "") == nil
+}
+
+@(private, optimization_mode = "favor_size")
+tt_key_open :: proc(tt: ^engine.Write_Token_Tape, k: string, kind: engine.Write_Token_Kind) -> bool {
+	return engine.token_tape_take(tt, .Key, k) == nil && engine.token_tape_take(tt, kind, "") == nil
+}
+
+@(private, optimization_mode = "favor_size")
+tt_close :: proc(tt: ^engine.Write_Token_Tape) -> bool {
+	return engine.token_tape_take(tt, .Close, "") == nil
+}
+
+@(private, optimization_mode = "favor_size")
+sanitize_utf8_text :: proc(text: []u8, alloc: runtime.Allocator) -> (s: string, owned: bool) {
+	raw := string(text)
+	if utf8.valid_string(raw) { return raw, false }
+	sb := strings.builder_make(0, len(text) + 16, alloc)
+	for i := 0; i < len(text); {
+		r, n := utf8.decode_rune(text[i:])
+		if r == utf8.RUNE_ERROR && n == 1 {
+			strings.write_rune(&sb, utf8.RUNE_ERROR)
+			i += 1
+		} else {
+			strings.write_bytes(&sb, text[i:i + n])
+			i += n
+		}
+	}
+	return strings.to_string(sb), true
+}
+
+@(private, optimization_mode = "favor_size")
+tt_kv_safe :: proc(tt: ^engine.Write_Token_Tape, k, v: string, alloc: runtime.Allocator) -> bool {
+	s, owned := sanitize_utf8_text(transmute([]u8)v, alloc)
+	defer if owned { delete(s, alloc) }
+	return tt_kv(tt, k, .String, s)
+}
+
+@(private, optimization_mode = "favor_size")
+tt_kv_int :: proc(tt: ^engine.Write_Token_Tape, k: string, v: $T) -> bool where intrinsics.type_is_integer(T) {
+	num_buf: [24]u8
+	return tt_kv(tt, k, .Number, strconv.write_int(num_buf[:], i64(v), 10))
+}
+
+@(private, optimization_mode = "favor_size")
+tt_to_json_bytes :: proc(tt: ^engine.Write_Token_Tape, indent: u8, alloc: runtime.Allocator) -> (out: []u8, ok: bool) {
+	doc, derr := engine.token_tape_document(tt)
+	if derr != nil { return nil, false }
+	buf: bytes.Buffer
+	bytes.buffer_init_allocator(&buf, 0, 256, alloc)
+	if _, werr := engine.write_to(bytes.buffer_to_stream(&buf), &doc, engine.spec_of_id(.Json), {indent = indent}, alloc); werr != nil {
+		bytes.buffer_destroy(&buf)
+		return nil, false
+	}
+	if bytes.buffer_write_byte(&buf, '\n') != nil {
+		bytes.buffer_destroy(&buf)
+		return nil, false
+	}
+	return bytes.buffer_to_bytes(&buf), true
+}
+
+@(private, optimization_mode = "favor_size")
+tt_finish_json :: proc(tt: ^engine.Write_Token_Tape, osink: ^Out_Stream, indent: u8, alloc: runtime.Allocator) -> bool {
+	doc, derr := engine.token_tape_document(tt)
+	if derr != nil { return false }
+	return write_doc_line(osink, &doc, engine.spec_of_id(.Json), {indent = indent}, alloc)
+}
 
 @(private = "file", rodata)
 CI_LEVEL_NAMES := [CI_Level]string{
 	.Error   = "error",
 	.Warning = "warning",
-	.Note    = "note",
 }
 
 @(private = "file", rodata)
 CI_GITHUB_CMDS := [CI_Level]string{
 	.Error   = "::error",
 	.Warning = "::warning",
-	.Note    = "::notice",
 }
 
 @(private = "file", rodata)
 CI_GITLAB_SEVERITIES := [CI_Level]string{
 	.Error   = "major",
 	.Warning = "minor",
-	.Note    = "info",
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -91,10 +167,8 @@ finding_visible :: proc "contextless" (f: CI_Finding) -> bool {
 @(private = "file", optimization_mode = "favor_size")
 emit_json_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
 	err_cnt, warn_cnt, new_cnt := 0, 0, 0
-	any_trunc := r.truncated
 	for f in r.findings {
 		if f.baselined { continue }
-		if f.truncated_out { any_trunc = true }
 		new_cnt += 1
 		if f.level == .Error {
 			err_cnt += 1
@@ -118,7 +192,7 @@ emit_json_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Alloc
 		tt_kv_int(&tt, "warnings", warn_cnt) &&
 		tt_kv_int(&tt, "baselined", r.baselined_count) &&
 		tt_kv_int(&tt, "new", new_cnt)
-	if ok && any_trunc {
+	if ok && r.truncated {
 		ok = tt_kv(&tt, "truncated", .True, "")
 	}
 	ok = ok &&
@@ -161,6 +235,7 @@ emit_sarif_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allo
 	for f in r.findings {
 		if !finding_visible(f) { continue }
 		if f.code not_in rule_idx {
+			if reserve(&rule_idx, len(rule_idx) + 1) != nil { return false }
 			rule_idx[f.code] = len(rules)
 			if _, aerr := append(&rules, CI_Rule{id = f.code, desc = f.rule_name if f.rule_name != "" else f.code}); aerr != nil {
 				return false
@@ -198,13 +273,9 @@ emit_sarif_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allo
 	for f in r.findings {
 		if !ok { break }
 		if !finding_visible(f) { continue }
-		ok = tt_open(&tt, .Object) && tt_kv_safe(&tt, "ruleId", f.code, alloc)
-		if ok {
-			if ridx, found := rule_idx[f.code]; found {
-				ok = tt_kv_int(&tt, "ruleIndex", ridx)
-			}
-		}
-		ok = ok &&
+		ok = tt_open(&tt, .Object) &&
+			tt_kv_safe(&tt, "ruleId", f.code, alloc) &&
+			tt_kv_int(&tt, "ruleIndex", rule_idx[f.code]) &&
 			tt_kv(&tt, "level", .String, CI_LEVEL_NAMES[f.level]) &&
 			tt_key_open(&tt, "message", .Object) &&
 			tt_kv_safe(&tt, "text", f.message, alloc) &&
@@ -298,13 +369,6 @@ emit_github_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.All
 
 @(private = "file", optimization_mode = "favor_size")
 emit_gitlab_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
-	visible := 0
-	for f in r.findings {
-		if finding_visible(f) { visible += 1 }
-	}
-	if visible == 0 {
-		return out_stream_write(osink, transmute([]u8)string("[]\n"))
-	}
 	tt: engine.Write_Token_Tape
 	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return false }
 	defer engine.token_tape_drop(&tt)
@@ -332,6 +396,132 @@ emit_gitlab_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.All
 	return ok && tt_finish_json(&tt, osink, 2, alloc)
 }
 
+// ---- RFC 9457 Problem Details emitter (normal and baselined)
+
+@(private)
+Problem_Item :: struct {
+	pointer:    string,
+	code:       string,
+	message:    string,
+	suggestion: string,
+}
+
+@(private, optimization_mode = "favor_size")
+emit_problem_items :: proc(
+	osink: ^Out_Stream,
+	display: string,
+	items: []Problem_Item,
+	truncated: bool,
+	is_filter: bool,
+	alloc: runtime.Allocator,
+) -> bool {
+	if len(items) == 0 && truncated { return true }
+	tt: engine.Write_Token_Tape
+	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return false }
+	defer engine.token_tape_drop(&tt)
+
+	detail_buf: [64]u8
+	detail: string
+	noun := "filter error" if is_filter else "validation error"
+	if len(items) == 0 && !is_filter {
+		detail = "input failed schema validation"
+	} else {
+		pfx := "at least " if truncated else ""
+		detail = fmt.bprintf(detail_buf[:], "%s%d %s%s", pfx, len(items), noun, "" if len(items) == 1 else "s")
+	}
+
+	ok := tt_open(&tt, .Object) &&
+		tt_kv(&tt, "type", .String, "about:blank") &&
+		tt_kv(&tt, "title", .String, "Invalid filter" if is_filter else "Invalid input") &&
+		tt_kv(&tt, "status", .Number, "422") &&
+		tt_kv(&tt, "detail", .String, detail)
+	if !is_filter {
+		if ok && display != "" && display != "<stdin>" { ok = tt_kv_safe(&tt, "instance", display, alloc) }
+		if ok && display != "" { ok = tt_kv_safe(&tt, "file", display, alloc) }
+	}
+	ok = ok && tt_key_open(&tt, "errors", .Array)
+
+	for it in items {
+		if !ok { break }
+		ok = tt_open(&tt, .Object) &&
+			tt_kv_safe(&tt, "path" if is_filter else "pointer", it.pointer, alloc) &&
+			tt_kv_safe(&tt, "code", it.code, alloc) &&
+			tt_kv_safe(&tt, "message", it.message, alloc)
+		if ok && is_filter && it.suggestion != "" {
+			ok = tt_kv_safe(&tt, "suggestion", it.suggestion, alloc)
+		}
+		ok = ok && tt_close(&tt)
+	}
+	ok = ok && tt_close(&tt)
+	if ok && truncated { ok = tt_kv(&tt, "truncated", .True, "") }
+	ok = ok && tt_close(&tt)
+	return ok && tt_finish_json(&tt, osink, 0, alloc)
+}
+
+@(private = "file", optimization_mode = "favor_size")
+finding_to_problem_item :: proc "contextless" (f: CI_Finding, is_filter: bool) -> Problem_Item {
+	return {
+		pointer    = f.pointer if is_filter else (f.problem_pointer if f.has_problem_pointer else f.pointer),
+		code       = f.problem_code,
+		message    = f.raw_message,
+		suggestion = f.suggestion,
+	}
+}
+
+@(private, optimization_mode = "favor_size")
+emit_problem_report :: proc(
+	r: ^CI_Report,
+	osink: ^Out_Stream,
+	is_filter: bool,
+	truncated: bool,
+	alloc: runtime.Allocator,
+) -> bool {
+	group, gerr := make([dynamic]Problem_Item, 0, min(len(r.findings), 16), alloc)
+	if gerr != nil { return false }
+	defer delete(group)
+
+	if is_filter {
+		any_trunc := truncated
+		for f in r.findings {
+			if f.baselined { continue }
+			if f.truncated_out { any_trunc = true; continue }
+			if _, aerr := append(&group, finding_to_problem_item(f, true)); aerr != nil { return false }
+		}
+		if len(group) == 0 { return true }
+		return emit_problem_items(osink, "", group[:], any_trunc, true, alloc)
+	}
+
+	// Emit one Problem Details JSON line per contiguous `(file, record_id)` group of visible findings.
+	i := 0
+	for i < len(r.findings) {
+		f0 := r.findings[i]
+		if !finding_visible(f0) {
+			i += 1
+			continue
+		}
+		clear(&group)
+		file_key, rec_key := f0.file, f0.record_id
+		group_trunc := false
+		for i < len(r.findings) {
+			fi := r.findings[i]
+			if fi.file != file_key || fi.record_id != rec_key { break }
+			if !fi.baselined {
+				if fi.truncated_out {
+					group_trunc = true
+				} else if _, aerr := append(&group, finding_to_problem_item(fi, false)); aerr != nil {
+					return false
+				}
+			}
+			i += 1
+		}
+		disp := file_key if file_key != "" else "<stdin>"
+		if !emit_problem_items(osink, disp, group[:], group_trunc, false, alloc) {
+			return false
+		}
+	}
+	return true
+}
+
 @(optimization_mode = "favor_size")
 ci_report_emit :: proc(r: ^CI_Report, kind: Report_Kind, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
 	if r == nil || r.oom { return false }
@@ -341,9 +531,15 @@ ci_report_emit :: proc(r: ^CI_Report, kind: Report_Kind, osink: ^Out_Stream, all
 	case .Github: return emit_github_report(r, osink, alloc)
 	case .Gitlab: return emit_gitlab_report(r, osink, alloc)
 	case .Junit:  return emit_junit_report(r, osink, alloc)
-	case .Ndjson: return true // diff payload format, never emitted as a CI report
 	}
 	return true
+}
+
+@(private, optimization_mode = "favor_size")
+ci_emit_failure_code :: proc(osink: ^Out_Stream, stderr_w: io.Writer) -> int {
+	if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
+	if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
+	return EXIT_RUNTIME
 }
 
 @(private, optimization_mode = "favor_size")
@@ -353,11 +549,9 @@ ci_report_finish_emit :: proc(
 	osink: ^Out_Stream,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
-) -> (code: int, ok: bool) {
+) -> int {
 	if r.oom || !ci_report_emit(r, kind, osink, alloc) {
-		if osink.failed { return report_stdout_error(stderr_w, osink.io_err), false }
-		fmt.wprintln(stderr_w, "stury: error: out of memory")
-		return EXIT_RUNTIME, false
+		return ci_emit_failure_code(osink, stderr_w)
 	}
-	return EXIT_OK, true
+	return EXIT_OK
 }

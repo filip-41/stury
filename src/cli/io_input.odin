@@ -449,11 +449,10 @@ effective_transcode_limit :: proc "contextless" (max_memory: u64, opts: ^Options
 	return lim
 }
 
-// Effective decompression output cap: smallest explicit limit, or `engine.DEFAULT_MAX_DECOMPRESS_BYTES` (256 MiB).
+// Effective decompression output cap: smallest explicit limit, or `engine.decompress_limit`'s default (256 MiB).
 @(private)
 effective_decompress_limit :: proc "contextless" (max_memory: u64, opts: ^Options) -> u64 {
-	lim := effective_transcode_limit(max_memory, opts)
-	return lim if lim > 0 else engine.DEFAULT_MAX_DECOMPRESS_BYTES
+	return engine.decompress_limit({memory = effective_transcode_limit(max_memory, opts)})
 }
 
 @(private = "file")

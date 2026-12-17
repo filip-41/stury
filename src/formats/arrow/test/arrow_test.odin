@@ -443,34 +443,46 @@ arrow_column_pruning_and_batch_skipping :: proc(t: ^testing.T) {
 }
 
 @(test)
-arrow_rules_description_roundtrip :: proc(t: ^testing.T) {
+arrow_from_rules_description :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	child_item := []arrow.Field{{name = "item", kind = .Int, bit_width = 32, is_signed = true, nullable = false}}
-	struct_fields := []arrow.Field{
-		{name = "x", kind = .Floating_Point, precision = .Double, nullable = false},
-		{name = "y", kind = .Utf8, nullable = true},
-	}
-	orig := arrow.Schema{
-		fields = []arrow.Field{
-			{name = "id",      kind = .Int, bit_width = 64, is_signed = true, nullable = false},
-			{name = "u8_col",  kind = .Int, bit_width = 8, is_signed = false, nullable = true},
-			{name = "flag",    kind = .Bool, nullable = false},
-			{name = "price",   kind = .Decimal, dec_prec = 10, dec_scale = 2, bit_width = 128, nullable = true},
-			{name = "created", kind = .Timestamp, time_unit = .Microsecond, timezone = "UTC", nullable = false},
-			{name = "nums",    kind = .List, children = child_item, nullable = true},
-			{name = "pt",      kind = .Struct, children = struct_fields, nullable = true},
-		},
-	}
+	d := rules.description_init()
+	defer rules.description_destroy(&d)
 
-	desc, derr := arrow.to_rules_description(&orig)
-	testing.expect_value(t, derr, nil)
-	defer rules.description_destroy(&desc)
+	// Build a rules.Description exercising scalar types, Decimal, Timestamp, List, and Struct.
+	n_id := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Integer}, scalar = {kind = .Int64}, array = -1, object = -1})
+	n_u8 := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Integer, .Null}, scalar = {kind = .UInt8}, array = -1, object = -1})
+	n_flag := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Bool}, array = -1, object = -1})
+	n_price := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Number, .Null}, scalar = {kind = .Decimal, precision = 10, scale = 2}, array = -1, object = -1})
+	n_created := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.String}, scalar = {kind = .Timestamp, with_tz = true}, array = -1, object = -1})
+	n_i32 := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Integer}, scalar = {kind = .Int32}, array = -1, object = -1})
+	arr_nums := i32(len(d.arrays)); append(&d.arrays, rules.Array{items = n_i32})
+	n_nums := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Array, .Null}, array = arr_nums, object = -1})
+	n_x := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Number}, scalar = {kind = .F64}, array = -1, object = -1})
+	n_y := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.String, .Null}, array = -1, object = -1})
+	pt_members := make([]rules.Member, 2)
+	pt_members[0] = {name = "x", node = n_x, required = true}
+	pt_members[1] = {name = "y", node = n_y, required = false}
+	obj_pt := i32(len(d.objects)); append(&d.objects, rules.Object{members = pt_members, additional = rules.NONE, keys = rules.NONE})
+	n_pt := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Object, .Null}, array = -1, object = obj_pt})
 
-	rt, rerr := arrow.from_rules_description(&desc)
-	testing.expect_value(t, rerr, arrow.Schema_Map_Error.None)
+	row_members := make([]rules.Member, 7)
+	row_members[0] = {name = "id", node = n_id, required = true}
+	row_members[1] = {name = "u8_col", node = n_u8, required = false}
+	row_members[2] = {name = "flag", node = n_flag, required = true}
+	row_members[3] = {name = "price", node = n_price, required = false}
+	row_members[4] = {name = "created", node = n_created, required = true}
+	row_members[5] = {name = "nums", node = n_nums, required = false}
+	row_members[6] = {name = "pt", node = n_pt, required = false}
+	obj_row := i32(len(d.objects)); append(&d.objects, rules.Object{members = row_members, additional = rules.NONE, keys = rules.NONE})
+	n_row := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = obj_row})
+	arr_root := i32(len(d.arrays)); append(&d.arrays, rules.Array{items = n_row})
+	d.root = rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Array}, array = arr_root, object = -1})
+
+	rt, rerr := arrow.from_rules_description(&d)
+	testing.expect_value(t, rerr, rules.Schema_Map_Error.None)
 	defer arrow.destroy_schema(&rt)
 
-	testing.expect_value(t, len(rt.fields), len(orig.fields))
+	testing.expect_value(t, len(rt.fields), 7)
 	testing.expect(t, rt.fields[0].name == "id" && rt.fields[0].kind == .Int && rt.fields[0].bit_width == 64 && rt.fields[0].is_signed && !rt.fields[0].nullable)
 	testing.expect(t, rt.fields[1].name == "u8_col" && rt.fields[1].kind == .Int && rt.fields[1].bit_width == 8 && !rt.fields[1].is_signed && rt.fields[1].nullable)
 	testing.expect(t, rt.fields[2].name == "flag" && rt.fields[2].kind == .Bool && !rt.fields[2].nullable)
@@ -801,18 +813,17 @@ arrow_nil_allocator_oom_safety :: proc(t: ^testing.T) {
 	Row :: struct { id: i64 `arrow:"id"` }
 	rows := [1]Row{{id = 7}}
 	s := rows[:]
-	_, merr := arrow.marshal(&s, .File, {}, nil, nil_a)
+	_, merr := arrow.marshal(&s, .File, {}, {}, nil, nil_a)
 	testing.expect_value(t, merr, oom_write)
-	_, sderr := arrow.schema_description(ipc, .File, true, nil_a)
-	testing.expect_value(t, sderr, oom_tape)
-	sch := arrow.Schema{fields = []arrow.Field{{name = "id", kind = .Int, bit_width = 64, is_signed = true}}}
-	_, trerr := arrow.to_rules_description(&sch, true, nil_a)
-	testing.expect_value(t, trerr, runtime.Allocator_Error.Out_Of_Memory)
-	desc, ok_sd := arrow.schema_description(ipc, .File)
-	testing.expect_value(t, ok_sd, nil)
+	desc := rules.description_init()
 	defer rules.description_destroy(&desc)
+	n_id := rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Integer}, array = -1, object = -1})
+	row_m := make([]rules.Member, 1)
+	row_m[0] = {name = "id", node = n_id, required = true}
+	obj_i := i32(len(desc.objects)); append(&desc.objects, rules.Object{members = row_m, additional = rules.NONE, keys = rules.NONE})
+	desc.root = rules.Node_Index(len(desc.nodes)); append(&desc.nodes, rules.Node{kinds = {.Object}, array = -1, object = obj_i})
 	_, frerr := arrow.from_rules_description(&desc, nil_a)
-	testing.expect_value(t, frerr, arrow.Schema_Map_Error(runtime.Allocator_Error.Out_Of_Memory))
+	testing.expect_value(t, frerr, rules.Schema_Map_Error.Out_Of_Memory)
 }
 
 @(test)
@@ -1149,12 +1160,12 @@ arrow_agg_scan_ci_and_dedup :: proc(t: ^testing.T) {
 		{name = "amount", ci = true},
 		{name = "DEPT", ci = true},
 	}
-	preds := []arrow.Col_Pred{
+	preds := []tape.Col_Pred{
 		{column = "Amount", op = .Ge, value = i64(10)},
 	}
-	flt := arrow.Col_Filter{preds = preds, filter_rows = true}
+	flt := tape.Col_Filter{preds = preds, filter_rows = true}
 	st := Sink_State{t = t}
-	stats: arrow.Agg_Scan_Stats
+	stats: tape.Agg_Scan_Stats
 	handled, aerr := arrow.agg_scan_batches(ipc, 0, 2, &flt, .File, {}, cols, sink_cb, &st, context.allocator, &stats)
 	testing.expect_value(t, aerr, nil)
 	testing.expect(t, handled, "ci + dedup arrow agg scan must be handled")
@@ -1171,10 +1182,10 @@ arrow_agg_scan_ci_and_dedup :: proc(t: ^testing.T) {
 	testing.expect_value(t, fwerr, nil)
 	defer delete(fipc)
 
-	big_preds := []arrow.Col_Pred{
+	big_preds := []tape.Col_Pred{
 		{column = "x", op = .Eq, value = (i64(1) << 53) + 1},
 	}
-	big_flt := arrow.Col_Filter{preds = big_preds, filter_rows = true}
+	big_flt := tape.Col_Filter{preds = big_preds, filter_rows = true}
 	fcols := []tape.Batch_Col{{name = "x"}}
 	fst := Sink_State{t = t}
 	fhandled, faerr := arrow.agg_scan_batches(fipc, 0, 1, &big_flt, .File, {}, fcols, sink_cb, &fst)
@@ -1266,5 +1277,81 @@ arrow_stream_group_dup_and_validation :: proc(t: ^testing.T) {
 		testing.expect(t, is_ref_nil, "nil doc must be refused")
 		_, is_ref_oob := arrow.stream_writer_write_doc(&sw3, &d1, tape.Node_Index(9999)).(ops_write.Refused)
 		testing.expect(t, is_ref_oob, "OOB root must be refused")
+	}
+}
+
+@(test)
+arrow_debloat_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Decimal256 width (>38 digits -> 256-bit, <=38 -> 128-bit) in `from_rules_description`.
+	{
+		d := rules.description_init()
+		defer rules.description_destroy(&d)
+		n128 := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Number}, scalar = {kind = .Decimal, precision = 38, scale = 4}, array = -1, object = -1})
+		n256 := rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Number}, scalar = {kind = .Decimal, precision = 50, scale = 6}, array = -1, object = -1})
+		ms := make([]rules.Member, 2)
+		ms[0] = {name = "d128", node = n128, required = true}
+		ms[1] = {name = "d256", node = n256, required = true}
+		oi := i32(len(d.objects)); append(&d.objects, rules.Object{members = ms, additional = rules.NONE, keys = rules.NONE})
+		d.root = rules.Node_Index(len(d.nodes)); append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = oi})
+		sc, serr := arrow.from_rules_description(&d)
+		testing.expect_value(t, serr, rules.Schema_Map_Error.None)
+		defer arrow.destroy_schema(&sc)
+		testing.expect_value(t, sc.fields[0].bit_width, i32(128))
+		testing.expect_value(t, sc.fields[1].bit_width, i32(256))
+	}
+
+	// 2. Nested Struct `.First` duplicate-key policy in `arrow.write` (nch <= 16).
+	{
+		jdoc, jerr := json.build(transmute([]u8)string(`[{"s":{"x":1,"x":2}}]`), .Json, {dups = .First})
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+		ipc, _, werr := arrow.write(&jdoc, .File)
+		testing.expect_value(t, werr, nil)
+		defer delete(ipc)
+		adoc, berr := arrow.build(ipc, .File)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&adoc)
+		js, _, jwerr := json.write(&adoc)
+		testing.expect_value(t, jwerr, nil)
+		defer delete(js)
+		testing.expect_value(t, string(js), `[{"s":{"x":1}}]`)
+	}
+
+	// 3. `scan_fast_flat` keeps row objects non-partial when all schema cols are demanded in order + a missing col,
+	//    and `records_next_flat_chunk` reloads when a second call requests a wider column subset on the same batch.
+	{
+		jdoc, jerr := json.build(transmute([]u8)string(`[{"a":1,"b":10},{"a":2,"b":20}]`))
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+		ipc, _, werr := arrow.write(&jdoc, .File)
+		testing.expect_value(t, werr, nil)
+		defer delete(ipc)
+
+		dem, derr := arrow.demand_of({{tape.All{}, tape.Name("a")}, {tape.All{}, tape.Name("b")}, {tape.All{}, tape.Name("missing")}})
+		testing.expect_value(t, derr, nil)
+		defer tape.destroy(&dem)
+		sdoc, serr := arrow.scan(ipc, &dem, .File)
+		testing.expect_value(t, serr, nil)
+		defer tape.destroy(&sdoc)
+		testing.expect(t, len(sdoc.nodes) > 1 && sdoc.nodes[1].spelling & tape.CONTAINER_PARTIAL == 0,
+			"complete row with extra missing demand must not set CONTAINER_PARTIAL")
+
+		rec := arrow.records_open(ipc, .Elements, .File)
+		defer tape.destroy_records(&rec)
+		buf_a: [2]tape.Node
+		buf_b: [2]tape.Node
+		cb1 := [1][]tape.Node{buf_a[:]}
+		oc1: [1][]tape.Node
+		ch1, ok1, sup1 := arrow.records_next_flat_chunk(&rec, {"a"}, cb1[:], oc1[:], 1)
+		testing.expect(t, ok1 && sup1 && ch1.num_rows == 1)
+
+		cb2 := [2][]tape.Node{buf_a[:], buf_b[:]}
+		oc2: [2][]tape.Node
+		ch2, ok2, sup2 := arrow.records_next_flat_chunk(&rec, {"a", "b"}, cb2[:], oc2[:], 1)
+		testing.expect(t, ok2 && sup2 && ch2.num_rows == 1)
+		nb, ok_nb := tape.node_number(&tape.Document{src = ch2.backing, format = ch2.format, nodes = ch2.cols[1]}, 0)
+		testing.expect(t, ok_nb && nb.kind == .Int && i64(nb.bits) == 20, "wider second chunk must load col b")
 	}
 }

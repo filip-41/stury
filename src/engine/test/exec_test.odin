@@ -317,7 +317,7 @@ exec_taint_guard_strict_contract :: proc(t: ^testing.T) {
 	dec := engine.Decision {
 		kind        = .Scan,
 		spec        = json.Spec.Json,
-		entry       = engine.entry_of(engine.Format_Id.Json) or_else engine.Format_Entry{},
+		entry       = engine.entry_of_id(engine.Format_Id.Json) or_else engine.Format_Entry{},
 		framing     = .Single,
 		demand_mode = .Partial,
 	}
@@ -1062,7 +1062,6 @@ exec_spine_parallel_hint1_reduce_parity :: proc(t: ^testing.T) {
 	for input in ([?][]u8{small_bytes, big_bytes}) {
 		dec := engine.decide(&plan_sum.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = max(len(input), int(engine.SPINE_PARALLEL_FROM))})
 		testing.expect_value(t, dec.kind, engine.Route_Kind.Spine_Parallel)
-		testing.expect_value(t, dec.active_hint, engine.Active_Hint.Spine_Split)
 
 		lb_sp := Lines_Buf{alloc = context.allocator}
 		defer destroy_lines(&lb_sp)
@@ -1071,7 +1070,7 @@ exec_spine_parallel_hint1_reduce_parity :: proc(t: ^testing.T) {
 			eval_ctx      = &full_st,
 			eval_each     = jq_doc_eval,
 			eval_each_ctx = &each_st,
-			spine_reduce  = reduce_sum_cb,
+			spine_collect = reduce_sum_cb,
 			workers       = {init = worker_eval_init, fini = worker_eval_fini},
 			runner        = runner,
 			emit          = {fn = lines_emit, data = &lb_sp},
@@ -1109,7 +1108,7 @@ exec_spine_parallel_hint1_reduce_parity :: proc(t: ^testing.T) {
 			eval_ctx      = &ord_full_st,
 			eval_each     = jq_doc_eval,
 			eval_each_ctx = &each_st,
-			spine_reduce  = reduce_ordered_cb,
+			spine_collect = reduce_ordered_cb,
 			workers       = {init = worker_eval_init, fini = worker_eval_fini},
 			runner        = runner,
 			emit          = {fn = lines_emit, data = &lb_sp},
@@ -1135,7 +1134,7 @@ exec_spine_parallel_hint1_reduce_parity :: proc(t: ^testing.T) {
 			eval_ctx      = &full_st,
 			eval_each     = jq_doc_eval,
 			eval_each_ctx = &each_st,
-			spine_reduce  = reduce_sum_cb,
+			spine_collect = reduce_sum_cb,
 			workers       = {init = worker_eval_init, fini = worker_eval_fini},
 			runner        = runner,
 			emit          = {fn = lines_emit, data = &lb_empty},
@@ -1153,7 +1152,7 @@ exec_spine_parallel_hint1_reduce_parity :: proc(t: ^testing.T) {
 			eval_ctx      = &full_st,
 			eval_each     = jq_doc_eval,
 			eval_each_ctx = &each_st,
-			spine_reduce  = reduce_sum_cb,
+			spine_collect = reduce_sum_cb,
 			workers       = {init = worker_eval_init, fini = worker_eval_fini},
 			runner        = runner,
 			emit          = {fn = lines_emit, data = &lb_bad},
@@ -2069,21 +2068,22 @@ exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
 			direct_append_nl    = true,
 			direct_tabular_cond = true,
 			coalesce_emit       = true,
-			direct_num_pred     = {active = true, field = "qty", op = .Ge, rhs_i64 = 9500, rhs_f64 = 9500, rhs_is_int = true},
 			emit                = {fn = byte_sink_emit, data = &out_hit},
 		})
 		testing.expect_value(t, r_hit.err, engine.Exec_Error.None)
 		testing.expect_value(t, r_hit.records, u64(n_rows))
 		testing.expect(t, strings.has_prefix(string(out_hit.buf[:]), "id,qty,tag,quote,note\n"))
 
-		r_zero := engine.execute(&plan.contract, &dec_p, csv_bytes, {
+		plan_zero := plan.contract
+		plan_zero.hints.conditional.num_pred.rhs_i64 = 999999
+		plan_zero.hints.conditional.num_pred.rhs_f64 = 999999
+		r_zero := engine.execute(&plan_zero, &dec_p, csv_bytes, {
 			runner              = runner,
 			direct_out          = .Csv,
 			direct_csv_header   = true,
 			direct_append_nl    = true,
 			direct_tabular_cond = true,
 			coalesce_emit       = true,
-			direct_num_pred     = {active = true, field = "qty", op = .Ge, rhs_i64 = 999999, rhs_f64 = 999999, rhs_is_int = true},
 			emit                = {fn = byte_sink_emit, data = &out_zero},
 		})
 		testing.expect_value(t, r_zero.err, engine.Exec_Error.None)
@@ -2102,7 +2102,6 @@ exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
 			direct_append_nl    = true,
 			direct_tabular_cond = true,
 			coalesce_emit       = true,
-			direct_num_pred     = {active = true, field = "qty", op = .Ge, rhs_i64 = 9500, rhs_f64 = 9500, rhs_is_int = true},
 			emit                = {fn = byte_sink_emit, data = &out_s_hit},
 		})
 		testing.expect_value(t, rs_hit.err, engine.Exec_Error.None)
@@ -2299,7 +2298,7 @@ exec_budget_nodes_enforced_on_flat_arrays :: proc(t: ^testing.T) {
 	}
 
 	small := build_flat_array(2500)
-	big := build_flat_array(60_000)
+	big := build_flat_array(100_000)
 	testing.expect(t, len(big) > tape.PARALLEL_FROM)
 
 	expect_nodes_exceeded :: proc(t: ^testing.T, res: engine.Exec_Result, label: string, loc := #caller_location) {
@@ -2424,7 +2423,7 @@ exec_budget_nodes_enforced_on_flat_arrays :: proc(t: ^testing.T) {
 		defer destroy_lines(&l_len_ok)
 		testing.expect_value(t, r_len_ok.err, engine.Exec_Error.None)
 		testing.expect_value(t, len(l_len_ok.lines), 1)
-		testing.expect_value(t, l_len_ok.lines[0], "60000")
+		testing.expect_value(t, l_len_ok.lines[0], "100000")
 
 		r_idx_ok, _, l_idx_ok := run_jq_engine(t, `.[0]`, json.Spec.Json, .Single, big, ro, {runner = runner})
 		defer destroy_lines(&l_idx_ok)
@@ -2598,6 +2597,7 @@ exec_pipeline_release_input_early_stop_and_pred_worker :: proc(t: ^testing.T) {
 
 @(test)
 exec_length_compare_and_json5_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
 	pool: host.Pool
 	testing.expect(t, host.pool_init(&pool, 4) == nil)
 	defer host.pool_destroy(&pool)
@@ -2704,5 +2704,36 @@ exec_length_compare_and_json5_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, r5.err, engine.Exec_Error.None)
 		testing.expect_value(t, r5.records, u64(n_recs))
 		testing.expect_value(t, len(l5.lines), n_recs / 10)
+	}
+
+	// 4. DSV conditional fast path under `--infer`: float cell compared against integer literal
+	// must compare against `f64(lit_i)` (never `0.0`) and stay exact on large integers.
+	{
+		csv_data := transmute([]u8)string("id,val\na,10.5\nb,0.0\nc,50.5\nd,50.0\ne,50\nf,-5.5\n")
+		ro := engine.Exec_Options{read = {format = tape.Dsv_Options{infer = true}}}
+
+		r_gt, d_gt, l_gt := run_jq_engine(t, `select(.val > 50)`, dsv.Spec.Csv, .Lines, csv_data, {}, ro)
+		defer destroy_lines(&l_gt)
+		testing.expect_value(t, d_gt.kind, engine.Route_Kind.Conditional_Whole)
+		testing.expect_value(t, r_gt.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(l_gt.lines), 1)
+		testing.expect(t, strings.contains(l_gt.lines[0], `"c"`))
+
+		r_eq, d_eq, l_eq := run_jq_engine(t, `select(.val == 50)`, dsv.Spec.Csv, .Lines, csv_data, {}, ro)
+		defer destroy_lines(&l_eq)
+		testing.expect_value(t, d_eq.kind, engine.Route_Kind.Conditional_Whole)
+		testing.expect_value(t, r_eq.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(l_eq.lines), 2)
+		testing.expect(t, strings.contains(l_eq.lines[0], `"d"`))
+		testing.expect(t, strings.contains(l_eq.lines[1], `"e"`))
+
+		r_lt, d_lt, l_lt := run_jq_engine(t, `select(.val < 50)`, dsv.Spec.Csv, .Lines, csv_data, {}, ro)
+		defer destroy_lines(&l_lt)
+		testing.expect_value(t, d_lt.kind, engine.Route_Kind.Conditional_Whole)
+		testing.expect_value(t, r_lt.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(l_lt.lines), 3)
+		testing.expect(t, strings.contains(l_lt.lines[0], `"a"`))
+		testing.expect(t, strings.contains(l_lt.lines[1], `"b"`))
+		testing.expect(t, strings.contains(l_lt.lines[2], `"f"`))
 	}
 }

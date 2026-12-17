@@ -4,6 +4,8 @@ package rules
 import "base:runtime"
 import "core:slice"
 
+REGEX_STEP_LIMIT :: u64(10_000)
+
 @(private = "file", require_results)
 push_one :: #force_inline proc(xs: ^[dynamic]$T, v: T) -> runtime.Allocator_Error {
 	prev := len(xs^)
@@ -234,18 +236,31 @@ branches :: proc(
 	return done[:], true
 }
 
-@(private = "file")
-dynamic_targets :: proc(d: ^Description, target: Node_Index, ways: ^[dynamic][2]Node_Index) -> runtime.Allocator_Error {
+// Appends every node carrying the same `$dynamicAnchor` name as `target` (or `target` itself when
+// `fallback_self` is true and no matching anchor exists).
+dynamic_anchor_targets :: proc(d: ^Description, target: Node_Index, out: ^[dynamic]Node_Index, fallback_self := true) -> runtime.Allocator_Error {
+	start := len(out^)
 	for x in d.anchors {
 		if x.node != target { continue }
 		for y in d.anchors {
-			pair := [2]Node_Index{y.node, NONE}
-			if y.name == x.name && !slice.contains(ways[:], pair) {
-				push_one(ways, pair) or_return
+			if y.name == x.name && !slice.contains(out[start:], y.node) {
+				push_one(out, y.node) or_return
 			}
 		}
 	}
-	if len(ways) == 0 { push_one(ways, [2]Node_Index{target, NONE}) or_return }
+	if fallback_self && len(out^) == start { push_one(out, target) or_return }
+	return nil
+}
+
+@(private = "file")
+dynamic_targets :: proc(d: ^Description, target: Node_Index, ways: ^[dynamic][2]Node_Index) -> runtime.Allocator_Error {
+	ids: [dynamic]Node_Index
+	ids.allocator = ways.allocator
+	defer delete(ids)
+	dynamic_anchor_targets(d, target, &ids, fallback_self = true) or_return
+	for id in ids {
+		push_one(ways, [2]Node_Index{id, NONE}) or_return
+	}
 	return nil
 }
 

@@ -156,6 +156,25 @@ comment_run :: #force_inline proc "contextless" (p, end: [^]u8, comma: bool, $S:
 	}
 }
 
+// Returns whether `src` consists solely of whitespace (and comments for `.Jsonc`/`.Json5`).
+@(require_results)
+is_trivia_only :: proc "contextless" (src: []u8, spec: Spec) -> bool #no_bounds_check {
+	if len(src) == 0 { return true }
+	base := raw_data(src)
+	end := base[len(src):]
+	switch spec {
+	case .Json:
+		return kernel.skip_ws(base, end) == end
+	case .Jsonc:
+		q, _, kind := comment_run(base, end, false, .Jsonc)
+		return kind == .None && q == end
+	case .Json5:
+		q, _, kind := comment_run(base, end, false, .Json5)
+		return kind == .None && q == end
+	}
+	return false
+}
+
 // Emits the comments of the run from `p` to `q`, which `comment_run` judged. With `inline` a comment on the run's
 // first line is `Comment_Inline` and the rest have role `rest`. Returns one past the last comment emitted and whether
 // the hook stopped the walk.

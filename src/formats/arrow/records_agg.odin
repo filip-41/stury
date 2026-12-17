@@ -10,67 +10,25 @@ import "stury:lib/core/tape"
 // as a `tape.Column_Batch`. Returns `handled=false` (before any sink call)
 // when the request cannot be served fused.
 
-Agg_Sink_Proc :: tape.Agg_Sink_Proc
-Agg_Scan_Stats :: tape.Agg_Scan_Stats
-
 @(private = "file")
 AGG_CHUNK_ROWS :: 65536
 
-@(private, require_results)
-agg_error_detached :: #force_no_inline proc(e: tape.Error) -> tape.Error {
-	buf := transmute([size_of(tape.Error)]u8)e
-	return transmute(tape.Error)buf
-}
-
-@(private, require_results)
-agg_resolve_field :: proc(r: ^Records, want: string, ci: bool) -> int {
-	found := -1
-	for &fld, ci2 in r.info.schema.fields {
-		if field_name_equals(&fld, want) {
-			if found >= 0 {
-				return -2
-			}
-			found = ci2
-		}
-	}
-	if found >= 0 || !ci {
-		return found
-	}
-	for &fld, ci2 in r.info.schema.fields {
-		if fld.name_invalid_utf8 {
-			continue
-		}
-		if strings.equal_fold(fld.name, want) {
-			if found >= 0 {
-				return -2
-			}
-			found = ci2
-		}
-	}
-	return found
-}
-
-@(private, require_results)
-agg_field_excluded :: proc(fld: ^Field) -> bool {
-	#partial switch fld.kind {
-	case .Date, .Time, .Timestamp, .Decimal, .Interval, .Duration:
-		return true
-	case:
-		return false
-	}
+@(private = "file", require_results)
+agg_field_info :: proc "contextless" (fields: []Field, i: int) -> (string, bool) {
+	return fields[i].name, fields[i].name_invalid_utf8
 }
 
 agg_scan_batches :: #force_no_inline proc(
 	src: []u8,
 	b_lo, b_hi: int,
-	filter: ^Col_Filter,
+	filter: ^tape.Col_Filter,
 	spec: Spec,
 	opts: Options,
 	cols: []tape.Batch_Col,
-	sink: Agg_Sink_Proc,
+	sink: tape.Agg_Sink_Proc,
 	sink_ctx: rawptr,
 	allocator := context.allocator,
-	scan_stats: ^Agg_Scan_Stats = nil,
+	scan_stats: ^tape.Agg_Scan_Stats = nil,
 ) -> (handled: bool, err: tape.Error) {
 	if sink == nil {
 		return false, nil
@@ -82,7 +40,7 @@ agg_scan_batches :: #force_no_inline proc(
 			if _, is_bad_opt := r.err.(tape.Bad_Option); is_bad_opt {
 				return false, nil
 			}
-			return true, agg_error_detached(r.err)
+			return true, tape.error_detached(r.err)
 		}
 		return true, nil
 	}
@@ -91,25 +49,25 @@ agg_scan_batches :: #force_no_inline proc(
 	}
 	f := &FORMATS[spec]
 	ncols_schema := len(r.info.schema.fields)
-	resolved, rerr := make([]int, len(cols), allocator)
+	resolved, rerr := alloc_slice(int, len(cols), allocator)
 	if rerr != nil {
 		return true, rerr
 	}
 	defer delete(resolved, allocator)
-	keep_cols, kerr := make([]bool, ncols_schema, allocator)
+	keep_cols, kerr := alloc_slice(bool, ncols_schema, allocator)
 	if kerr != nil {
 		return true, kerr
 	}
 	defer delete(keep_cols, allocator)
 	for c, i in cols {
-		ci := agg_resolve_field(&r, c.name, c.ci)
-		if ci < 0 || agg_field_excluded(&r.info.schema.fields[ci]) {
+		ci := tape.agg_resolve_column(ncols_schema, c.name, c.ci, r.info.schema.fields, agg_field_info, strings.equal_fold)
+		if ci < 0 || field_needs_format(&r.info.schema.fields[ci]) {
 			return false, nil
 		}
 		resolved[i] = ci
 		keep_cols[ci] = true
 	}
-	pred_buf: [MAX_PUSHED_PREDS]Resolved_Col_Pred = ---
+	pred_buf: [tape.MAX_PUSHED_PREDS]Resolved_Col_Pred = ---
 	n_preds := 0
 	filter_rows := false
 	if filter != nil && len(filter.preds) > 0 {
@@ -132,8 +90,12 @@ agg_scan_batches :: #force_no_inline proc(
 
 	max_batch_rows := i64(0)
 	for bi in r.batch_idx ..< r.batch_end {
-		if r.info.batches[bi].length > max_batch_rows {
-			max_batch_rows = r.info.batches[bi].length
+		blen := r.info.batches[bi].length
+		if blen > max_batch_rows {
+			max_batch_rows = blen
+		}
+		if scan_stats != nil {
+			scan_stats.total_rows += u64(max(blen, 0))
 		}
 	}
 	if max_batch_rows <= 0 {
@@ -142,20 +104,16 @@ agg_scan_batches :: #force_no_inline proc(
 	chunk_rows := int(min(max_batch_rows, i64(AGG_CHUNK_ROWS)))
 
 	nf := 0
-	all_cols := true
 	for k in keep_cols {
-		if k {
-			nf += 1
-		} else {
-			all_cols = false
-		}
+		if k { nf += 1 }
 	}
-	col_slot, cserr := make([]int, ncols_schema, allocator)
+	all_cols := nf == ncols_schema
+	col_slot, cserr := alloc_slice(int, ncols_schema, allocator)
 	if cserr != nil {
 		return true, cserr
 	}
 	defer delete(col_slot, allocator)
-	decode_ci, dcerr := make([]int, nf, allocator)
+	decode_ci, dcerr := alloc_slice(int, nf, allocator)
 	if dcerr != nil {
 		return true, dcerr
 	}
@@ -171,7 +129,7 @@ agg_scan_batches :: #force_no_inline proc(
 		}
 	}
 
-	names, nerr := make([]string, len(cols), allocator)
+	names, nerr := alloc_slice(string, len(cols), allocator)
 	if nerr != nil {
 		return true, nerr
 	}
@@ -179,12 +137,16 @@ agg_scan_batches :: #force_no_inline proc(
 	for ci, i in resolved {
 		names[i] = r.info.schema.fields[ci].name
 	}
-	node_pool, perr := make([]tape.Node, nf * chunk_rows, allocator)
+	mem_limit := tape.effective_decomp_limit(opts.budget)
+	if nf > 0 && (u64(chunk_rows) > u64(max(int)) / u64(nf) || u64(nf) * u64(chunk_rows) > mem_limit / size_of(tape.Node)) {
+		return true, tape.Exceeded{at = 0, kind = .Memory}
+	}
+	node_pool, perr := alloc_slice(tape.Node, nf * chunk_rows, allocator)
 	if perr != nil {
 		return true, perr
 	}
 	defer delete(node_pool, allocator)
-	batch_cols, bcerr := make([][]tape.Node, len(cols), allocator)
+	batch_cols, bcerr := alloc_slice([]tape.Node, len(cols), allocator)
 	if bcerr != nil {
 		return true, bcerr
 	}
@@ -192,24 +154,19 @@ agg_scan_batches :: #force_no_inline proc(
 	row_mask_buf: []bool
 	if filter_rows {
 		merr: runtime.Allocator_Error
-		row_mask_buf, merr = make([]bool, chunk_rows, allocator)
+		row_mask_buf, merr = alloc_slice(bool, chunk_rows, allocator)
 		if merr != nil {
 			return true, merr
 		}
 	}
 	defer delete(row_mask_buf, allocator)
 
-	for r.batch_idx < r.batch_end {
+	for records_advance_batch(&r) {
 		rb := &r.info.batches[r.batch_idx]
 		rb_len := int(rb.length)
-		if r.row_in_batch >= rb_len {
-			r.batch_idx += 1
-			r.row_in_batch = 0
-			continue
-		}
 		if r.loaded_batch != r.batch_idx {
 			if !records_load_batch(&r, r.batch_idx, false, keep_cols, all_cols) {
-				return true, agg_error_detached(r.err)
+				return true, tape.error_detached(r.err)
 			}
 		}
 		backing := r.cur_backing
@@ -222,7 +179,7 @@ agg_scan_batches :: #force_no_inline proc(
 				fld := &r.info.schema.fields[ci]
 				co := r.col_offs[ci]
 				if _, serr := fill_flat_column(backing, fld, bd, co.node_lo, co.buf_lo, r_lo, r_hi, raw_data(node_pool)[s * chunk_rows:], 1, false); serr != nil {
-					return true, agg_error_detached(serr)
+					return true, tape.error_detached(serr)
 				}
 			}
 			row_mask: []bool
@@ -250,9 +207,6 @@ agg_scan_batches :: #force_no_inline proc(
 				cols     = batch_cols,
 				row_mask = row_mask,
 				nrows    = take,
-			}
-			if scan_stats != nil {
-				scan_stats.total_rows += u64(take)
 			}
 			r.row_in_batch = r_hi
 			r.index += u64(take)

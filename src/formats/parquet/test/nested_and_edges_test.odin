@@ -586,7 +586,7 @@ parquet_nested_struct_list_map_and_nulls :: proc(t: ^testing.T) {
 	testing.expectf(t, cres.valid, "nested parquet check failed: %v", cres.err)
 
 	rt_schema, rserr := parquet.from_rules_description(&desc)
-	testing.expect_value(t, rserr, parquet.Schema_Map_Error.None)
+	testing.expect_value(t, rserr, rules.Schema_Map_Error.None)
 	defer parquet.destroy_schema_elements(rt_schema)
 	testing.expect_value(t, len(rt_schema), len(schema))
 }
@@ -1024,7 +1024,7 @@ parquet_safety_filter_stats_and_schema_regressions :: proc(t: ^testing.T) {
 		append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = 0})
 		d.root = 0
 		elems, serr := parquet.from_rules_description(&d)
-		testing.expect_value(t, serr, parquet.Schema_Map_Error.Unsupported_Rule)
+		testing.expect_value(t, serr, rules.Schema_Map_Error.Unsupported_Rule)
 		testing.expect(t, elems == nil)
 	}
 

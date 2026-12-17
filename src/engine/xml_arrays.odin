@@ -17,15 +17,6 @@ MAX_SCHEMA_STATES :: 64
 @(private = "file")
 Schema_State :: [dynamic]rules.Node_Index
 
-// Decides whether the JSON Schema `desc` expects an `.Array` at `path` (decoded element names from root).
-@(require_results)
-schema_expects_array :: proc(desc: ^rules.Description, path: []string, allocator := context.allocator) -> bool {
-	cache: Regex_Cache
-	regex_cache_init(&cache, allocator)
-	defer regex_cache_destroy(&cache)
-	return schema_expects_array_cached(desc, path, &cache, allocator)
-}
-
 @(private = "file", require_results)
 schema_expects_array_cached :: proc(desc: ^rules.Description, path: []string, cache: ^Regex_Cache, allocator: runtime.Allocator) -> bool {
 	if desc == nil || desc.root < 0 || int(desc.root) >= len(desc.nodes) {
@@ -106,9 +97,8 @@ schema_expects_array_cached :: proc(desc: ^rules.Description, path: []string, ca
 			tmp.allocator = allocator
 			if _, aerr := append(&tmp, ..st[:]); aerr == nil {
 				expand_nodes_flat(desc, &tmp, visited)
-				for id in tmp {
-					n := &desc.nodes[id]
-					if .Array in n.kinds && (n.kinds <= {.Array, .Null} || node_has_array_keyword(n)) {
+				for i in 0 ..< len(tmp) {
+					if conjunction_expects_array(desc, tmp[i:i + 1]) {
 						delete(tmp)
 						return true
 					}
@@ -291,9 +281,7 @@ expand_states_for_step :: proc(desc: ^rules.Description, states: ^[dynamic]Schem
 				if n.array >= 0 && int(n.array) < len(desc.arrays) {
 					if item := desc.arrays[n.array].items; item != rules.NONE {
 						has_items = true
-						if !slice.contains(items_conj[:], item) {
-							_, _ = append(&items_conj, item)
-						}
+						append_unique_node(&items_conj, item)
 					}
 				}
 			}
@@ -302,8 +290,8 @@ expand_states_for_step :: proc(desc: ^rules.Description, states: ^[dynamic]Schem
 			for j in 0 ..< len(out[i]) {
 				nid := out[i][j]
 				if nid >= 0 && int(nid) < node_count {
-					if ui, has_ui := desc.nodes[nid].unevaluated_items.?; has_ui && ui != rules.NONE && !slice.contains(items_conj[:], ui) {
-						_, _ = append(&items_conj, ui)
+					if ui, has_ui := desc.nodes[nid].unevaluated_items.?; has_ui && ui != rules.NONE {
+						append_unique_node(&items_conj, ui)
 					}
 				}
 			}
@@ -376,6 +364,9 @@ expand_nodes_flat :: proc(desc: ^rules.Description, nodes: ^[dynamic]rules.Node_
 			visited[id] = true
 		}
 	}
+	dyn_targets: [dynamic]rules.Node_Index
+	dyn_targets.allocator = nodes.allocator
+	defer delete(dyn_targets)
 	for i := 0; i < len(nodes); i += 1 {
 		id := nodes[i]
 		if id < 0 || int(id) >= node_count {
@@ -387,14 +378,10 @@ expand_nodes_flat :: proc(desc: ^rules.Description, nodes: ^[dynamic]rules.Node_
 		}
 		if dr, has := n.dynamic_ref.?; has {
 			add_unique_node(nodes, visited, dr, node_count)
-			for a in desc.anchors {
-				if a.node == dr {
-					for b in desc.anchors {
-						if b.name == a.name {
-							add_unique_node(nodes, visited, b.node, node_count)
-						}
-					}
-				}
+			if .Dynamic_Static not_in n.spelled {
+				clear(&dyn_targets)
+				_ = rules.dynamic_anchor_targets(desc, dr, &dyn_targets, fallback_self = false)
+				for tid in dyn_targets { add_unique_node(nodes, visited, tid, node_count) }
 			}
 		}
 		for arm in n.all_of { add_unique_node(nodes, visited, arm, node_count) }

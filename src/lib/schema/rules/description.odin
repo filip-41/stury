@@ -99,6 +99,43 @@ Node :: struct {
 	xsd_builtin:            u8,             // `xsd.Builtin_Type` ID (`> 0` when node is an XSD built-in type; `0` otherwise)
 }
 
+// Error returned when mapping a `Description` to a tabular schema (Arrow, Parquet).
+Schema_Map_Error :: enum u8 {
+	None,
+	Out_Of_Memory,
+	Not_A_Table,
+	Unsupported_Rule,
+}
+
+// Resolves a tabular `Description` (either an object row or an array of object rows) to its row `Object`.
+@(require_results)
+tabular_row_object :: proc "contextless" (d: ^Description) -> (row_idx: Node_Index, obj: ^Object, ok: bool) {
+	if d == nil || d.root == NONE || int(d.root) >= len(d.nodes) {
+		return NONE, nil, false
+	}
+	root_idx, _ := ref_end(d, d.root)
+	if root_idx == NONE {
+		return NONE, nil, false
+	}
+	row_idx = root_idx
+	rn := &d.nodes[root_idx]
+	if .Array in rn.kinds && rn.array >= 0 && int(rn.array) < len(d.arrays) {
+		arr := &d.arrays[rn.array]
+		if arr.items == NONE {
+			return NONE, nil, false
+		}
+		row_idx, _ = ref_end(d, arr.items)
+	}
+	if row_idx == NONE || int(row_idx) >= len(d.nodes) {
+		return NONE, nil, false
+	}
+	row_node := &d.nodes[row_idx]
+	if row_node.object < 0 || int(row_node.object) >= len(d.objects) {
+		return NONE, nil, false
+	}
+	return row_idx, &d.objects[row_node.object], true
+}
+
 // Returns the raw index into `Description.objects` for `n`'s XML attribute object block, if present.
 @(require_results)
 node_attributes :: #force_inline proc "contextless" (n: ^Node) -> (i32, bool) {

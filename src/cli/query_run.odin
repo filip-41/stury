@@ -175,7 +175,6 @@ build_render_config :: proc(o: ^Options, allow_color: bool, stderr_w: io.Writer,
 		to_columnar      = o.has_to && to_ok && (.Columnar_Buffered_Write in to_e.caps || is_xml_root),
 		one_doc          = (o.has_to && to_ok && .Single_Doc_Write in to_e.caps && !is_xml_root) || o.to_jcs,
 		write_opts       = make_write_opts(o, o.to_spec, o.indent),
-		render_opts      = cli_render_opts(o),
 		guard_non_finite = .Non_Finite not_in o.json_tolerate,
 	}
 	if cfg.color || parse_colors_always {
@@ -221,6 +220,11 @@ query_preloaded_input :: proc(o: ^Options, stdin_override: Maybe([]u8), alloc: r
 }
 
 @(private)
+query_should_flush :: #force_inline proc "contextless" (o: ^Options, code: int, commit_skip_bad: bool) -> bool {
+	return code == EXIT_OK || (o.exit_status && code == EXIT_FALSY) || (o.skip_bad && code == EXIT_RUNTIME && commit_skip_bad)
+}
+
+@(private)
 run_query :: proc(
 	o: ^Options,
 	stdin_override: Maybe([]u8),
@@ -259,7 +263,7 @@ run_query :: proc(
 
 	code := run_query_into(o, &cfg, target_osink, stdin_override, stderr_w, base_runner, alloc, fast_exit, rctx)
 	if stage_one_doc {
-		if code == EXIT_OK || (o.exit_status && code == EXIT_FALSY) || (o.skip_bad && code == EXIT_RUNTIME && rctx_commit_on_skip_bad(rctx)) {
+		if query_should_flush(o, code, rctx_commit_on_skip_bad(rctx)) {
 			if !out_stream_flush(&one_doc_osink) {
 				return report_out_stream_error(&one_doc_osink, stderr_w)
 			}
@@ -411,7 +415,7 @@ run_query_into :: proc(
 	defer if !fast_exit { plan_pin_destroy(&pin) }
 
 	qw: Quarantine_Writer
-	if (!o.jsonpath || o.follow) && o.quarantine != "" && !quarantine_open(&qw, o.quarantine, stderr_w, alloc, len(o.redact_paths) > 0) { return EXIT_USAGE }
+	if (!o.jsonpath || o.follow) && o.quarantine != "" && !quarantine_open(&qw, o.quarantine, stderr_w, len(o.redact_paths) > 0) { return EXIT_USAGE }
 	defer quarantine_close(&qw, stderr_w)
 
 	paths := input_paths_or_stdin(o)
@@ -522,7 +526,7 @@ run_query_into :: proc(
 		osink: ^Out_Stream, qw: ^Quarantine_Writer, paths: []string, code_in: int,
 		stderr_w: io.Writer, alloc: runtime.Allocator, rctx: ^Run_Ctx,
 	) -> int {
-		flush_ok := code_in == EXIT_OK || (o.exit_status && code_in == EXIT_FALSY) || (o.skip_bad && code_in == EXIT_RUNTIME && rctx_commit_on_skip_bad(rctx))
+		flush_ok := query_should_flush(o, code_in, rctx_commit_on_skip_bad(rctx))
 		code := flush_and_teardown(worker, osink, stderr_w, alloc, code_in, flush_ok)
 		if code == EXIT_OK || (o.exit_status && code == EXIT_FALSY) {
 			disp0 := "<stdin>" if (len(paths) == 0 || paths[0] == "-") else paths[0]

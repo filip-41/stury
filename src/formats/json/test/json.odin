@@ -789,11 +789,11 @@ budget_nodes_enforced_on_flat_arrays_and_skipped_siblings :: proc(t: ^testing.T)
 		expect_nodes_at(t, got_err, want_at, "validate pieces")
 	}
 
-	// 4. Large (>256 KiB) flat array with parallel runner: enforces `budget.nodes` on validate/build/scan/find and
+	// 4. Large (> PARALLEL_FROM) flat array with parallel runner: enforces `budget.nodes` on validate/build/scan/find and
 	// succeeds when `budget.nodes == 0`.
 	big_sb := strings.builder_make(context.temp_allocator)
 	strings.write_byte(&big_sb, '[')
-	join_each(&big_sb, 60_000, ",", "%[0]d")
+	join_each(&big_sb, 100_000, ",", "%[0]d")
 	strings.write_byte(&big_sb, ']')
 	big := transmute([]u8)strings.to_string(big_sb)
 	testing.expect(t, len(big) > tape.PARALLEL_FROM)

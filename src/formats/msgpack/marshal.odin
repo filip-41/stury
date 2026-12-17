@@ -105,15 +105,6 @@ marshal_mode :: #force_no_inline proc(
 ) -> (typed.Marshal_Refusal, tape.Error) {
 	ORDER :: typed.Key_Order.Text when SORT_KEYS else typed.Key_Order.None
 
-	noop_close :: #force_inline proc(_: ^write.Fast_Out, buf, p, limit: [^]u8, _: bool, _: u32, _: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
-		return buf, p, limit
-	}
-	noop_sep :: #force_inline proc(_: ^write.Fast_Out, buf, p, limit: [^]u8, _: ^u32, _: int) -> ([^]u8, [^]u8, [^]u8, bool) #no_bounds_check {
-		return buf, p, limit, false
-	}
-	noop_key_after :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
-		return p
-	}
 	put_fast_key :: #force_inline proc(_: ^write.Fast_Out, buf, p, limit: [^]u8, _: ^u32, _: int, src: [^]u8, size: int) -> ([^]u8, [^]u8, [^]u8) #no_bounds_check {
 		return buf, p[typed.put_fast_bytes(p, src, size):], limit
 	}
@@ -130,9 +121,6 @@ marshal_mode :: #force_no_inline proc(
 		return {}, nil, nil
 	}
 	noop_unprep :: #force_inline proc(_: ^write.Fast_Out) {}
-	noop_order :: #force_inline proc "contextless" (_: struct{}, _: u32) -> u32 {
-		return 0
-	}
 
 	return typed.marshal_direct(
 		value, T, TAG, plan, fm,
@@ -140,9 +128,9 @@ marshal_mode :: #force_no_inline proc(
 		write.fast_buf_state, write.fast_sync_cursor, write.fast_grow, write.fast_has_err,
 		mp_put_null, mp_put_bool, mp_put_i64, mp_put_f64, mp_put_rare,
 		mp_put_string_inline, mp_put_string_sync,
-		mp_open_container, noop_close, noop_sep, noop_sep, noop_key_after,
+		mp_open_container, write.fast_noop_close, write.fast_noop_sep, write.fast_noop_sep, typed.marshal_noop_after,
 		put_fast_key, put_member_key,
-		noop_prep, noop_unprep, noop_order,
+		noop_prep, noop_unprep, typed.marshal_noop_order,
 		typed.make_text_sort_key, typed.text_sort_key_less, put_sort_key,
 		allocator,
 		keys = msgpack_key,

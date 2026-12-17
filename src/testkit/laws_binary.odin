@@ -472,12 +472,6 @@ binary_expect_members_key_tolerance :: proc(t: ^testing.T, s: Binary_Spec, src: 
 binary_expect_long_path_records :: proc(t: ^testing.T, s: Binary_Spec, src: []u8, path: []tape.Step, loc := #caller_location) {
 	got := read_binary_records(t, s.reads, s.format, src, .Elements, at = path, loc = loc)
 	testing.expectf(t, len(got.spans) == 3 && got.spans[0] == {u64(len(src)) - 3, u64(len(src)) - 2} && got.err == nil, "%v", got, loc = loc)
-	singles := make([]int, len(src) - 1, context.temp_allocator)
-	cuts_list := make([][]int, len(src) - 1, context.temp_allocator)
-	for cut in 1 ..< len(src) {
-		singles[cut - 1] = cut
-		cuts_list[cut - 1] = singles[cut - 1:cut]
-	}
 	run := Piece_Run{src, s.reads, s.format, {}, nil}
-	records_pieces_agree_cuts(t, run, cuts_list, .Elements, nil, nil, "long path", path)
+	records_pieces_agree_cuts(t, run, single_and_every_cuts(len(src)), .Elements, nil, nil, "long path", path)
 }

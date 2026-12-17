@@ -1,7 +1,6 @@
 package cli
 
 import "base:runtime"
-import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:os"
@@ -331,27 +330,31 @@ baseline_write :: proc(
 	tok_ok = tok_ok && tt_close(&tt) && tt_close(&tt)
 	if !tok_ok { return fail_oom(stderr_w) }
 
-	doc, derr := engine.token_tape_document(&tt)
-	if derr != nil { return fail_oom(stderr_w) }
-	out_buf: bytes.Buffer
-	bytes.buffer_init_allocator(&out_buf, 0, 256, alloc)
-	defer bytes.buffer_destroy(&out_buf)
-	if _, werr := engine.write_to(bytes.buffer_to_stream(&out_buf), &doc, engine.spec_of_id(.Json), {indent = 2}, alloc); werr != nil {
-		return fail_oom(stderr_w)
-	}
-	if bytes.buffer_write_byte(&out_buf, '\n') != nil { return fail_oom(stderr_w) }
+	out_bytes, jok := tt_to_json_bytes(&tt, 2, alloc)
+	if !jok { return fail_oom(stderr_w) }
+	defer delete(out_bytes, alloc)
 
-	if !write_baseline_file(path, bytes.buffer_to_bytes(&out_buf), stderr_w, alloc) {
+	if !write_baseline_file(path, out_bytes, stderr_w, alloc) {
 		return 0, 0, 0, false, false
 	}
 	return unique_written, len(idxs), pruned, true, false
+}
+
+@(private, optimization_mode = "favor_size")
+baseline_filter_match :: proc(bf: ^Baseline_Filter, disp, code, detail_key, message: string, alloc: runtime.Allocator) -> (suppressed, oom: bool) {
+	norm, nerr := ci_normalize_path(disp, alloc, bf.base_dir)
+	if nerr != nil { return false, true }
+	defer delete(norm, alloc)
+	fp_buf: [64]u8
+	fp := ci_compute_fingerprint({code = code, file = norm, detail_key = detail_key, message = message}, &fp_buf)
+	return baseline_filter_take(bf, fp), false
 }
 
 @(private = "file", optimization_mode = "favor_size")
 emit_baselined_lines :: proc(r: ^CI_Report, stderr_w: io.Writer, is_filter: bool, baselined, active, max_errors: int, truncated: bool) {
 	if stderr_w.procedure == nil { return }
 	for f in r.findings {
-		if f.baselined || f.truncated_out { continue }
+		if !finding_visible(f) { continue }
 		if is_filter {
 			fmt.wprintf(stderr_w, "stury: filter error: %s\n", f.message)
 			continue
@@ -431,11 +434,39 @@ baseline_finish_check :: proc(
 		emit_ok = ci_report_emit(ci_rep, o.report, osink, alloc)
 	}
 	if !emit_ok {
-		if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return EXIT_RUNTIME
+		return ci_emit_failure_code(osink, stderr_w)
 	}
 	if !out_stream_flush(osink) { return report_stdout_error(stderr_w, osink.io_err) }
 	final_worst := max(worst_active, unrecorded_worst)
 	return EXIT_OK if (active == 0 && unrecorded_worst == EXIT_OK) else final_worst
+}
+
+@(private, optimization_mode = "favor_size")
+bl_filter_tape_error :: proc(
+	bf: ^Baseline_Filter,
+	stderr_w: io.Writer,
+	disp: string,
+	err: tape.Error,
+	src: []u8,
+	sp: engine.Spec,
+	ignoring := false,
+	place_src: []u8 = nil,
+	place_off: u64 = 0,
+	alloc: runtime.Allocator = context.allocator,
+	no_snippet := false,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
+) -> int {
+	err_buf: [512]u8
+	note_buf: [1024]u8
+	id_buf: [96]u8
+	_, _, code, _, final_msg, detail_key := ci_tape_finding_parts(err, src, sp, place_src, &err_buf, &note_buf, &id_buf)
+	suppressed, oom := baseline_filter_match(bf, disp, code, detail_key, final_msg, alloc)
+	if oom {
+		fmt.wprintln(stderr_w, "stury: error: out of memory")
+		return EXIT_RUNTIME
+	}
+	if suppressed { return EXIT_OK }
+	_ = report_tape_error(nil, stderr_w, disp, err, src, sp, ignoring = ignoring, place_src = place_src, place_off = place_off, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
+	return EXIT_RUNTIME
 }

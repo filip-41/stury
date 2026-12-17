@@ -112,36 +112,10 @@ records_validate_concat :: #force_no_inline proc(r: ^Records, $S: Spec, caller: 
 	regs: hook.Regs
 	ctx := context
 	w: Walk(S, hook.No_Hooks, false, hook.NO_HOOKS_CAPS)
-	limit := min(tape.read_depth(r.opts), MAX_LEVELS)
-	walk_init(&w, r.src, &h, raw_data(stack[:]), limit, WALK_LEVELS, r.opts)
-	w.allocator, w.ctx = caller, &ctx
-	base_depth := min(w.limit, WALK_LEVELS)
-	w.depth = base_depth
+	base_depth := validate_concat_walk_init(&w, r.src, &h, stack[:], r.opts, caller, &ctx)
 
-	n := u64(len(r.src))
 	pos := r.pos
-	max_bytes := r.max_bytes
-	for pos < n {
-		w.tolerated = false
-		res := run(&w, pos, 0, 0, &regs, hook.no_hook)
-		if intrinsics.expect(w.owned, false) {
-			hook.levels_free(&w)
-			w.stack, w.room, w.depth, w.owned = raw_data(stack[:]), WALK_LEVELS, base_depth, false
-		}
-		if intrinsics.expect(u8(res) != 0, false) {
-			_, r.err, _ = hook.walk_error(res, &RULES)
-			r.pos, r.at = pos, .Done
-			return 0
-		}
-		hi := u64(res) >> 16
-		if intrinsics.expect(max_bytes != 0 && hi - pos > max_bytes, false) {
-			r.err = tape.Fault{at = pos, rules = &tape.RECORDS_RULES, kind = .Too_Wide, detail = 1}
-			r.pos, r.at = pos, .Done
-			return 0
-		}
-		pos = hi
-		r.index += 1
-	}
+	r.err = validate_concat_span(&w, stack[:], base_depth, &regs, &pos, u64(len(r.src)), r.max_bytes, &r.index)
 	r.pos, r.at = pos, .Done
 	return 0
 }
@@ -159,17 +133,13 @@ records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []
 
 @(private)
 records_find_one :: #force_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
-	rewalk :: proc "contextless" (h: ^build.Finder, lo: u64) -> hook.Walk_Result {
-		regs: hook.Regs
-		return walk_again((^Walk(S, build.Finder, LAX, build.FINDER_CAPS))(h.walk), h.src, lo, &regs, build.finder_hook)
-	}
 	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
 		return record_frame(container_of(r, Records, "records"), S, a)
 	}
 	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		return record_walk(container_of(r, Records, "records"), S, LAX, lo, h, regs, a, ctx, build.finder_hook)
 	}
-	return build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, respell, rewalk, frame, walk)
+	return build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, nil, finder_rewalk(S, LAX), frame, walk)
 }
 
 @(private)
@@ -199,16 +169,13 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 
 @(private)
 records_scan_one :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator, doc_alloc := runtime.Allocator{}, keep_block := false, lent_inout: ^[]tape.Node = nil) -> int {
-	rewalk :: proc "contextless" (h: ^build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
-		return walk_again((^Walk(S, build.Scanner, LAX, build.SCANNER_CAPS))(h.walk), h.b.doc.src, lo, regs, build.scanner_hook)
-	}
 	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
 		return record_frame(container_of(r, Records, "records"), S, a)
 	}
 	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		return record_walk(container_of(r, Records, "records"), S, LAX, lo, h, regs, a, ctx, build.scanner_hook)
 	}
-	return build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, rewalk, node_bound, frame, walk, doc_alloc, keep_block, lent_inout)
+	return build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, scanner_rewalk(S, LAX), node_bound, frame, walk, doc_alloc, keep_block, lent_inout)
 }
 
 // Fast path for whole-root `.Concatenated` `records_scan` without memory budget: keeps `stack`, `Walk`, and `Builder`

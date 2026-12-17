@@ -23,12 +23,13 @@ Coarse_Event_Kind :: enum u8 {
 
 @(private)
 Coarse_Event :: struct {
-	kind:    Coarse_Event_Kind,
-	off, sz: int,
-	count:   u64,
-	recs:    u64,
-	rec_idx: u64,
-	rec:     tape.Record,
+	kind:       Coarse_Event_Kind,
+	has_last:   bool,
+	last_falsy: bool,
+	off, sz:    int,
+	count:      u64,
+	recs:       u64,
+	rec:        tape.Record,
 }
 
 @(private)
@@ -47,6 +48,53 @@ Coarse_Chunk_Slot :: struct #align(tape.CACHE_LINE) {
 	write_err:         write.Error,
 	tainted:           bool,
 	read_err_fallback: bool,
+	need_serial:       bool,
+	has_last:          bool,
+	last_falsy:        bool,
+}
+
+@(private)
+coarse_chunk_slot_init_alloc :: proc(s: ^Coarse_Chunk_Slot, a: runtime.Allocator) {
+	s.out_buf.allocator = a
+	s.offs.allocator = a
+	s.lens.allocator = a
+	s.events.allocator = a
+}
+
+@(private)
+coarse_slots_make :: proc(n: int, alloc, buf_alloc: runtime.Allocator) -> ([]Coarse_Chunk_Slot, runtime.Allocator_Error) {
+	slots, err := make([]Coarse_Chunk_Slot, n, alloc)
+	if err != nil {
+		return nil, err
+	}
+	if buf_alloc.procedure != nil {
+		for &s in slots {
+			coarse_chunk_slot_init_alloc(&s, buf_alloc)
+		}
+	}
+	return slots, nil
+}
+
+@(private)
+coarse_slots_destroy :: proc(slots: []Coarse_Chunk_Slot, alloc: runtime.Allocator, opts: ^Exec_Options = nil) {
+	if opts != nil {
+		release_coarse_slot_workers(slots, opts)
+	}
+	for &s in slots {
+		coarse_chunk_slot_destroy(&s)
+	}
+	delete(slots, alloc)
+}
+
+@(private)
+reserve_slot_buf :: #force_inline proc(buf: ^[dynamic]u8, want_cap: int, slot_err: ^Exec_Error, slot_rerr: ^tape.Error) -> bool {
+	if cap(buf^) < want_cap {
+		if rerr := non_zero_reserve(buf, want_cap); rerr != nil {
+			slot_err^, slot_rerr^ = .No_Memory, rerr
+			return false
+		}
+	}
+	return true
 }
 
 @(private)
@@ -88,48 +136,58 @@ coarse_chunk_slot_reset :: proc(s: ^Coarse_Chunk_Slot, base_idx := u64(0)) {
 	s.write_err = nil
 	s.tainted = false
 	s.read_err_fallback = false
+	s.need_serial = false
+	s.has_last = false
+	s.last_falsy = false
 }
 
 @(private)
 release_coarse_slot_workers :: proc(slots: []Coarse_Chunk_Slot, opts: ^Exec_Options) {
-	if opts == nil || opts.workers.fini == nil {
-		for &s in slots {
-			s.wctx = nil
-		}
-		return
-	}
 	for &s in slots {
-		if s.wctx != nil {
-			wctx, widx := s.wctx, s.wctx_idx
-			s.wctx = nil
-			opts.workers.fini(opts.eval_ctx, widx, wctx)
-		}
+		release_wctx(&s.wctx, s.wctx_idx, opts)
 	}
 }
 
 @(private)
-merge_coarse_slot_worker :: proc(slot: ^Coarse_Chunk_Slot, opts: ^Exec_Options) -> Exec_Error {
-	if slot.wctx == nil {
-		return .None
+merge_coarse_slot_worker :: #force_inline proc(slot: ^Coarse_Chunk_Slot, opts: ^Exec_Options) -> Exec_Error {
+	return merge_wctx(&slot.wctx, slot.wctx_idx, opts)
+}
+
+@(private)
+Coarse_Emit_Ctx :: struct {
+	slot:     ^Coarse_Chunk_Slot,
+	coalesce: bool,
+}
+
+@(private)
+coarse_emit_fn :: proc(data: rawptr, bytes: []u8) -> bool {
+	ec := (^Coarse_Emit_Ctx)(data)
+	off := len(ec.slot.out_buf)
+	if _, aerr := append(&ec.slot.out_buf, ..bytes); aerr != nil {
+		ec.slot.err, ec.slot.read_err = .No_Memory, aerr
+		return false
 	}
-	wctx, widx := slot.wctx, slot.wctx_idx
-	slot.wctx = nil
-	merr := opts.workers.merge(opts.eval_ctx, widx, wctx) if opts.workers.merge != nil else Exec_Error.None
-	if opts.workers.fini != nil {
-		opts.workers.fini(opts.eval_ctx, widx, wctx)
+	ec.slot.emitted_items += 1
+	if !ec.coalesce && !slot_push_slice(ec.slot, off, len(bytes)) {
+		resize(&ec.slot.out_buf, off)
+		return false
 	}
-	return merr
+	return true
 }
 
 @(private)
 emit_coarse_slot_buf :: proc(slot: ^Coarse_Chunk_Slot, coalesce: bool, emit: Emitter, res: ^Exec_Result) -> bool {
 	if coalesce {
-		if len(slot.out_buf) > 0 {
+		if len(slot.out_buf) > 0 || slot.emitted_items > 0 {
 			if !emit_bytes(emit, slot.out_buf[:]) {
 				res.err = .Stopped
 				return false
 			}
 			res.emitted += slot.emitted_items
+			if slot.has_last {
+				res.has_last = true
+				res.last_falsy = slot.last_falsy
+			}
 		}
 		return true
 	}
@@ -139,6 +197,10 @@ emit_coarse_slot_buf :: proc(slot: ^Coarse_Chunk_Slot, coalesce: bool, emit: Emi
 			return false
 		}
 		res.emitted += 1
+	}
+	if slot.has_last {
+		res.has_last = true
+		res.last_falsy = slot.last_falsy
 	}
 	return true
 }
@@ -158,11 +220,11 @@ stack_or_heap_slice :: #force_inline proc(stack: []$T, n: int, alloc: runtime.Al
 COARSE_WAVE_BYTES :: 4 << 20
 
 // Advances `pos` by approximately `wave_bytes` to the next `delim` boundary, merging any short tail
-// (< wave_bytes / 2) into the current wave so every wave retains full chunk parallelism.
+// (`<= merge_tail`) into the current wave so every wave retains full chunk parallelism.
 @(private)
-next_delim_wave :: proc "contextless" (src: []u8, pos: u64, delim: u8, wave_bytes: u64) -> u64 {
+next_delim_wave :: proc "contextless" (src: []u8, pos: u64, delim: u8, wave_bytes: u64, merge_tail: u64 = 0) -> u64 {
 	n := u64(len(src))
-	if wave_bytes == 0 || n <= pos || wave_bytes >= n - pos || n - pos - wave_bytes <= wave_bytes / 2 {
+	if wave_bytes == 0 || n <= pos || wave_bytes >= n - pos || n - pos - wave_bytes <= merge_tail {
 		return n
 	}
 	target := pos + wave_bytes
@@ -186,27 +248,30 @@ Delim_Wave :: struct {
 	delim:      u8,
 }
 
-// Plans the first delimiter-aligned parallel wave over `src` (past any leading UTF-8 BOM).
+// Plans the first delimiter-aligned parallel wave over `src` starting at `start_pos`.
 // Returns `ok = false` when fewer than 2 parallel chunks exist.
-delim_wave_open :: proc(src: []u8, delim: u8, wave_bytes: u64, runner: ^tape.Runner, max_chunks := tape.MAX_RECORD_CHUNKS) -> (w: Delim_Wave, ok: bool) {
-	if runner == nil || runner.threads <= 0 {
-		return {}, false
-	}
-	bom := u64(spell.bom_length(src))
-	if bom >= u64(len(src)) {
+@(private)
+delim_wave_open_from :: proc(src: []u8, start_pos: u64, delim: u8, wave_bytes: u64, runner: ^tape.Runner, max_chunks := tape.MAX_RECORD_CHUNKS) -> (w: Delim_Wave, ok: bool) {
+	if runner == nil || runner.threads <= 0 || start_pos >= u64(len(src)) {
 		return {}, false
 	}
 	cap_n := clamp(max_chunks, 0, tape.MAX_RECORD_CHUNKS)
 	if cap_n < 2 {
 		return {}, false
 	}
-	first_hi := next_delim_wave(src, bom, delim, wave_bytes)
-	nc := tape.cut_delim_chunks(src[:first_hi], bom, delim, runner, w.chunks[:cap_n])
+	first_hi := next_delim_wave(src, start_pos, delim, wave_bytes, wave_bytes / 2)
+	nc := tape.cut_delim_chunks(src[:first_hi], start_pos, delim, runner, w.chunks[:cap_n])
 	if nc < 2 {
 		return {}, false
 	}
-	w.src, w.runner, w.wave_bytes, w.win_lo, w.win_hi, w.first_nc, w.max_chunks, w.delim = src, runner, wave_bytes, bom, first_hi, nc, cap_n, delim
+	w.src, w.runner, w.wave_bytes, w.win_lo, w.win_hi, w.first_nc, w.max_chunks, w.delim = src, runner, wave_bytes, start_pos, first_hi, nc, cap_n, delim
 	return w, true
+}
+
+// Plans the first delimiter-aligned parallel wave over `src` (past any leading UTF-8 BOM).
+// Returns `ok = false` when fewer than 2 parallel chunks exist.
+delim_wave_open :: proc(src: []u8, delim: u8, wave_bytes: u64, runner: ^tape.Runner, max_chunks := tape.MAX_RECORD_CHUNKS) -> (w: Delim_Wave, ok: bool) {
+	return delim_wave_open_from(src, u64(spell.bom_length(src)), delim, wave_bytes, runner, max_chunks)
 }
 
 // Advances `w` to the next delimiter-aligned wave of chunks (`ok = false` when `w.src` is exhausted).
@@ -218,7 +283,7 @@ delim_wave_next :: proc(w: ^Delim_Wave) -> (wave_chunks: []tape.Record_Chunk, wa
 	wave_n := w.first_nc
 	if wave_idx > 0 {
 		cap_n := clamp(w.max_chunks, 0, tape.MAX_RECORD_CHUNKS)
-		w.win_hi = next_delim_wave(w.src, w.win_lo, w.delim, w.wave_bytes)
+		w.win_hi = next_delim_wave(w.src, w.win_lo, w.delim, w.wave_bytes, w.wave_bytes / 2)
 		wave_n = tape.cut_delim_chunks(w.src[:w.win_hi], w.win_lo, w.delim, w.runner, w.chunks[:cap_n]) if cap_n >= 2 else 0
 		if wave_n < 2 {
 			w.chunks[0] = {lo = w.win_lo, hi = w.win_hi, end_pos = w.win_hi}
@@ -251,11 +316,8 @@ PIPE_SLOT_BUSY_WAIT :: sync.Futex(2)
 @(private = "file")
 PIPE_SLOT_READY :: sync.Futex(3)
 
-@(private = "file")
-PIPE_CACHE_LINE :: tape.CACHE_LINE
-
 @(private)
-Pipe_Slot :: struct #align(PIPE_CACHE_LINE) {
+Pipe_Slot :: struct #align(tape.CACHE_LINE) {
 	state:     sync.Futex,
 	chunk_idx: int,
 	lo, hi:    u64,
@@ -278,28 +340,12 @@ Pipeline :: struct {
 	cursor:        u64,
 	next_idx:      int,
 	eof:           bool,
-	_pad_coord:    [PIPE_CACHE_LINE]u8,
+	_pad_coord:    [tape.CACHE_LINE]u8,
 	drained:       int,
 	stop:          u32,
 	wait_gen:      sync.Futex,
 	waiters:       int,
 	slots:         [PIPELINE_MAX_WINDOW]Pipe_Slot,
-}
-
-@(private = "file")
-next_delim_cut :: proc "contextless" (src: []u8, pos, bom: u64, delim: u8, chunk_bytes: u64) -> u64 {
-	n := u64(len(src))
-	if pos >= n || chunk_bytes >= n - pos {
-		return n
-	}
-	if pos > bom && n - pos - chunk_bytes < chunk_bytes / 4 {
-		return n
-	}
-	target := pos + chunk_bytes
-	if i := kernel.index_byte(src[target:], delim); i >= 0 {
-		return target + u64(i) + 1
-	}
-	return n
 }
 
 // Plans a pipelined sliding-window parallel run over `src` cut at `delim`.
@@ -339,7 +385,7 @@ pipeline_open :: proc(
 		want := min(clamp(total_threads * 2, 2, PIPELINE_MAX_WINDOW), int(rem / min_bytes))
 		chunk_bytes = max(rem / u64(max(want, 2)), 1)
 	}
-	first_hi := next_delim_cut(src, bom, bom, delim, chunk_bytes)
+	first_hi := next_delim_wave(src, bom, delim, chunk_bytes)
 	if first_hi >= n {
 		return false
 	}
@@ -363,8 +409,7 @@ pipeline_open :: proc(
 }
 
 @(private = "file")
-pipeline_stop :: proc(p: ^Pipeline) {
-	intrinsics.atomic_store_explicit(&p.stop, 1, .Seq_Cst)
+pipeline_wake :: proc(p: ^Pipeline) {
 	intrinsics.atomic_add_explicit(&p.wait_gen, 1, .Seq_Cst)
 	if intrinsics.atomic_load_explicit(&p.waiters, .Seq_Cst) > 0 {
 		sync.futex_broadcast(&p.wait_gen)
@@ -372,12 +417,15 @@ pipeline_stop :: proc(p: ^Pipeline) {
 }
 
 @(private = "file")
+pipeline_stop :: proc(p: ^Pipeline) {
+	intrinsics.atomic_store_explicit(&p.stop, 1, .Seq_Cst)
+	pipeline_wake(p)
+}
+
+@(private = "file")
 pipeline_advance_drained :: proc(p: ^Pipeline, new_dr: int) {
 	intrinsics.atomic_store_explicit(&p.drained, new_dr, .Seq_Cst)
-	intrinsics.atomic_add_explicit(&p.wait_gen, 1, .Seq_Cst)
-	if intrinsics.atomic_load_explicit(&p.waiters, .Seq_Cst) > 0 {
-		sync.futex_broadcast(&p.wait_gen)
-	}
+	pipeline_wake(p)
 }
 
 @(private = "file")
@@ -434,7 +482,8 @@ pipeline_claim :: proc(p: ^Pipeline, is_coordinator: bool) -> (slot_idx, chunk_i
 			continue
 		}
 		lo := p.cursor
-		hi := p.first_hi if idx == 0 else next_delim_cut(p.src, lo, p.bom, p.delim, p.chunk_bytes)
+		merge_tail := (p.chunk_bytes / 4 - 1) if (lo > p.bom && p.chunk_bytes >= 4) else 0
+		hi := p.first_hi if idx == 0 else next_delim_wave(p.src, lo, p.delim, p.chunk_bytes, merge_tail)
 		p.cursor = hi
 		p.next_idx = idx + 1
 		if hi >= u64(len(p.src)) {

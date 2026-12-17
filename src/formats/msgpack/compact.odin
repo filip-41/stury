@@ -1,7 +1,5 @@
 package msgpack
 
-import "base:intrinsics"
-
 // Shortest-encoding (`.Compact`) validation rules for MessagePack items and Timestamps.
 
 @(private)
@@ -85,15 +83,6 @@ compact_ext_ok :: #force_inline proc "contextless" (b: u8, n: u64) -> bool {
 		return n >= 65536
 	}
 	return true
-}
-
-// Includes Inf, -0.0, and canonical qNaN bits.
-@(private)
-double_fits_single :: #force_inline proc "contextless" (bits: u64) -> bool {
-	if transmute(u64)f64(f32(transmute(f64)bits)) == bits {
-		return true
-	}
-	return intrinsics.expect((bits >> 52) & 0x7ff == 0x7ff && bits & 0x1fff_ffff == 0, false)
 }
 
 @(private)

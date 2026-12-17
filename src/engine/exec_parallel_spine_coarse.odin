@@ -15,7 +15,6 @@ Spine_Quote_Chunk :: struct #align(tape.CACHE_LINE) {
 	lo, hi:          int,
 	q:               Spine_Quotes,
 	js:              Spine_Jsonc_Summary,
-	entry_quoted:    bool,
 	entry_state:     Spine_Lex_State,
 	entry_depth:     int,
 	comma_rel:       int,
@@ -30,8 +29,15 @@ Spine_Part :: struct {
 
 // Coarse 3-wave `.Spine_Parallel` execution for strict JSON, JSONC, and JSON5 arrays.
 @(private)
-exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> (res: Exec_Result, handled: bool) {
-	if plan == nil || .Coarse_Spine_Json not_in dec.entry.caps || opts.read.pieces != nil || opts.read.tolerate != {} || opts.read.budget != {} || opts.max_bytes != 0 || dec.keep_origins {
+exec_spine_coarse_parallel :: proc(
+	plan: ^query.Plan,
+	dec: ^Decision,
+	src: []u8,
+	opts: ^Exec_Options,
+	is_length, is_count, is_gather: bool,
+	gather_cb: Spine_Collect_Proc,
+) -> (res: Exec_Result, handled: bool) {
+	if dec.keep_origins {
 		return {}, false
 	}
 	jspec, is_json := dec.spec.(json.Spec)
@@ -41,7 +47,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	is_commented := jspec == .Jsonc || jspec == .Json5
 	is_json5 := jspec == .Json5
 	sp := &plan.hints.split
-	at, _, sok := json.spine(src, jspec, {dups = opts.read.dups, budget = opts.read.budget})
+	at, _, sok := json.spine(src, jspec)
 	if !sok || int(at) + 1 >= len(src) {
 		return {}, false
 	}
@@ -49,14 +55,13 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	n_inner := len(inner)
 	workers := opts.runner.threads + 1
 	wave_parts := clamp(workers * 6, 16, tape.MAX_RECORD_CHUNKS)
-	is_gather := sp.kind == .Collect || sp.kind == .Reduce
 	chunk_min := max(min(SPINE_PARALLEL_FROM / 16, 16384), 2048)
 	want: int
 	if !is_gather && n_inner > COARSE_WAVE_BYTES + COARSE_WAVE_BYTES / 2 {
 		n_waves := max(n_inner / COARSE_WAVE_BYTES, 2)
 		want = min(n_waves * wave_parts, n_inner / chunk_min, 1024)
 	} else {
-		want = min(wave_parts, n_inner / chunk_min, tape.MAX_RECORD_CHUNKS)
+		want = min(wave_parts, n_inner / chunk_min)
 	}
 	if want < 2 {
 		return {}, false
@@ -120,9 +125,9 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		j := (^Quote_Job)(arg)
 		c := &j.chunks[k]
 		if j.is_json5 {
-			c.js = spine_json5_scan(j.tier, j.inner[c.lo:c.hi], .Out)
+			c.js = spine_jsonc_scan(j.tier, j.inner[c.lo:c.hi], .Out, true)
 		} else if j.is_commented {
-			c.js = spine_jsonc_scan(j.tier, j.inner[c.lo:c.hi], .Out)
+			c.js = spine_jsonc_scan(j.tier, j.inner[c.lo:c.hi], .Out, false)
 		} else {
 			c.q = spine_quote_run(j.tier, j.inner[c.lo:c.hi])
 		}
@@ -136,7 +141,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 			c := &qchunks[k]
 			c.entry_state, c.entry_depth = state, depth
 			if state != .Out {
-				c.js = spine_json5_scan(tier, inner[c.lo:c.hi], state) if is_json5 else spine_jsonc_scan(tier, inner[c.lo:c.hi], state)
+				c.js = spine_jsonc_scan(tier, inner[c.lo:c.hi], state, true) if is_json5 else spine_jsonc_scan(tier, inner[c.lo:c.hi], state, false)
 			}
 			if depth + c.js.low < 0 {
 				close_chunk = k
@@ -144,12 +149,19 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 			}
 			depth += c.js.depth
 			state = c.js.end_state
+			if k < qnc - 1 && c.hi < n_inner {
+				last := inner[c.hi - 1]
+				if last == '\\' || last == '/' || last == '*' ||
+				   (is_json5 && (last == 0xe2 || (c.hi >= c.lo + 2 && inner[c.hi - 2] == 0xe2 && last == 0x80))) {
+					return {}, false
+				}
+			}
 		}
 	} else {
 		quoted, depth := false, 0
 		for k in 0 ..< qnc {
 			c := &qchunks[k]
-			c.entry_quoted, c.entry_depth = quoted, depth
+			c.entry_state, c.entry_depth = .Quoted if quoted else .Out, depth
 			g := 1 if quoted else 0
 			if depth + c.q.low[g] < 0 {
 				close_chunk = k
@@ -168,10 +180,12 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	cc := qchunks[close_chunk]
 	close_rel: int
 	is_arr_close: bool
-	if is_commented {
-		close_rel, is_arr_close = find_spine_close_jsonc(inner[cc.lo:cc.hi], cc.entry_depth, cc.entry_state, is_json5)
+	if is_json5 {
+		close_rel, is_arr_close = find_spine_close(inner[cc.lo:cc.hi], cc.entry_depth, cc.entry_state, true, true)
+	} else if is_commented {
+		close_rel, is_arr_close = find_spine_close(inner[cc.lo:cc.hi], cc.entry_depth, cc.entry_state, true, false)
 	} else {
-		close_rel, is_arr_close = find_spine_close(inner[cc.lo:cc.hi], cc.entry_depth, cc.entry_quoted)
+		close_rel, is_arr_close = find_spine_close(inner[cc.lo:cc.hi], cc.entry_depth, cc.entry_state, false, false)
 	}
 	if close_rel < 0 || !is_arr_close {
 		return {}, false
@@ -203,27 +217,26 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 	Comma_Job :: struct {
 		inner:           []u8,
 		chunks:          []Spine_Quote_Chunk,
-		close_chunk:     int,
 		close_inner_off: int,
 		tier:            kernel.Tier,
 		is_commented:    bool,
 		is_json5:        bool,
 	}
-	cjob := Comma_Job{inner = inner, chunks = qchunks[:close_chunk + 1], close_chunk = close_chunk, close_inner_off = close_inner_off, tier = tier, is_commented = is_commented, is_json5 = is_json5}
+	cjob := Comma_Job{inner = inner, chunks = qchunks[:close_chunk + 1], close_inner_off = close_inner_off, tier = tier, is_commented = is_commented, is_json5 = is_json5}
 	tape.fan_each(opts.runner, close_chunk + 1, proc(arg: rawptr, k: int) {
 		j := (^Comma_Job)(arg)
 		c := &j.chunks[k]
-		hi := j.close_inner_off if k == j.close_chunk else c.hi
+		hi := j.close_inner_off if k == len(j.chunks) - 1 else c.hi
 		if hi <= c.lo {
 			c.comma_rel, c.trailing_commas = -1, 0
 			return
 		}
 		if j.is_json5 {
-			c.comma_rel, c.trailing_commas = spine_json5_commas(j.tier, j.inner[c.lo:hi], c.entry_state, c.entry_depth)
+			c.comma_rel, c.trailing_commas = spine_jsonc_commas(j.tier, j.inner[c.lo:hi], c.entry_state, c.entry_depth, true)
 		} else if j.is_commented {
-			c.comma_rel, c.trailing_commas = spine_jsonc_commas(j.tier, j.inner[c.lo:hi], c.entry_state, c.entry_depth)
+			c.comma_rel, c.trailing_commas = spine_jsonc_commas(j.tier, j.inner[c.lo:hi], c.entry_state, c.entry_depth, false)
 		} else {
-			c.comma_rel, c.trailing_commas = spine_scan_commas(j.tier, j.inner[c.lo:hi], c.entry_quoted, c.entry_depth)
+			c.comma_rel, c.trailing_commas = spine_scan_commas(j.tier, j.inner[c.lo:hi], c.entry_state == .Quoted, c.entry_depth)
 		}
 	}, &cjob)
 
@@ -253,8 +266,6 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		return {}, false
 	}
 
-	is_length := sp.kind == .Length
-	is_count := is_length && !sp.has_each
 	use_partial := false
 	dem: tape.Demand
 	dem_owned := false
@@ -270,23 +281,20 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		tape.destroy_demand(&dem)
 	}
 
-	gather_cb := spine_gather_cb(sp.kind, opts)
 	collect_compact := sp.kind == .Collect && opts.spine_collect_compact && !sp.has_tail
+	if is_gather && !collect_compact && gather_cb == nil {
+		return {}, false
+	}
 	// Stream balanced waves incrementally for `.Stream` and `.Length` to bound peak RSS while keeping full per-wave parallelism.
 	use_waves := !is_gather
 	max_wave_parts := wave_parts + wave_parts / 2
 	slot_count := min(np, max_wave_parts) if use_waves else np
 
-	slots, serr := make([]Coarse_Chunk_Slot, slot_count, opts.allocator)
+	slots, serr := coarse_slots_make(slot_count, opts.allocator, {})
 	if serr != nil {
 		return {err = .No_Memory, read_err = serr}, true
 	}
-	defer {
-		for &s in slots {
-			coarse_chunk_slot_destroy(&s)
-		}
-		delete(slots, opts.allocator)
-	}
+	defer coarse_slots_destroy(slots, opts.allocator)
 
 	Spine_Eval_Job :: struct {
 		dec:             ^Decision,
@@ -324,6 +332,10 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		collect_compact = collect_compact,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
+	lalloc_init := hook.locked_allocator(&job.alloc_wrap)
+	for &s in slots {
+		coarse_chunk_slot_init_alloc(&s, lalloc_init)
+	}
 
 	Spine_Emit_Ctx :: struct {
 		slot:            ^Coarse_Chunk_Slot,
@@ -372,29 +384,16 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		is_last := part_idx == j.total_parts - 1
 		store_slices := (j.is_gather && !j.collect_compact) || (!j.is_length && !j.is_gather && !j.opts.coalesce_emit)
 		if !j.is_length {
-			if slot.out_buf.allocator.procedure == nil {
-				slot.out_buf.allocator = lalloc
-			}
 			want_cap := max(plen * (2 if j.opts.fast_json_each == .Pretty2 else 1), 256)
-			if cap(slot.out_buf) < want_cap {
-				if rerr := non_zero_reserve(&slot.out_buf, want_cap); rerr != nil {
-					slot.err, slot.read_err = .No_Memory, rerr
-					return
-				}
-			}
-		}
-		if store_slices {
-			if slot.offs.allocator.procedure == nil {
-				slot.offs.allocator = lalloc
-			}
-			if slot.lens.allocator.procedure == nil {
-				slot.lens.allocator = lalloc
+			if !reserve_slot_buf(&slot.out_buf, want_cap, &slot.err, &slot.read_err) {
+				return
 			}
 		}
 
 		lr, open_ok := open_spine_part_records(j.src, p.lo, p.hi, is_last, j.jspec, j.opts.read.dups, lalloc)
 		if !open_ok {
 			slot.read_err_fallback = true
+			slot.read_err = tape.Fault{at = u64(p.lo), kind = .Bad_Char}
 			return
 		}
 		defer tape.destroy_records(&lr)
@@ -412,14 +411,14 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 			}
 			if !spine_part_ended_cleanly(j.src, &lr, p.hi, is_last, count, j.jspec) {
 				slot.read_err_fallback = true
-				slot.read_err = lr.err
+				slot.read_err = lr.err if lr.err != nil else tape.Fault{at = u64(p.hi), kind = .Bad_Char}
 			}
 			return
 		}
 
 		wctx := j.opts.eval_each_ctx
 		has_wctx := false
-		defer if has_wctx && j.opts.workers.fini != nil {
+		defer if has_wctx && j.opts.workers.init != nil && j.opts.workers.fini != nil {
 			j.opts.workers.fini(j.opts.eval_each_ctx, part_idx, wctx)
 		}
 
@@ -435,8 +434,12 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 			for i in 0 ..< n {
 				r_info := out_recs[i]
 				if r_info.err != nil {
-					slot.read_err_fallback = true
-					slot.read_err = r_info.err
+					if tape_err_kind(r_info.err) == .No_Memory {
+						slot.err, slot.read_err = .No_Memory, r_info.err
+					} else {
+						slot.read_err_fallback = true
+						slot.read_err = r_info.err
+					}
 					return
 				}
 				slot.records += 1
@@ -459,6 +462,8 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 							return
 						}
 						slot.emitted_items += 1
+						k := docs[i].nodes[0].kind if len(docs[i].nodes) > 0 else tape.Kind.Null
+						slot.has_last, slot.last_falsy = true, k == .Null || k == .False
 						continue
 					}
 					resize(&slot.out_buf, off)
@@ -474,14 +479,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 				if j.clear_partial && doc_val.partial != nil {
 					doc_val.partial = nil
 				}
-				meta := Record_Meta{
-					file_index   = j.opts.file_index,
-					file_path    = j.opts.file_path,
-					record_index = rec_idx,
-					lo           = r_info.lo,
-					hi           = r_info.hi,
-					raw_bytes    = raw,
-				}
+				meta := make_record_meta(j.opts, rec_idx, r_info, raw)
 				if j.is_length {
 					cnt, cerr := j.opts.eval_each_count(wctx, &doc_val, meta)
 					if cerr != .None {
@@ -491,6 +489,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 					slot.item_count += cnt
 					continue
 				}
+				slot.has_last = false
 				eval_err := j.opts.eval_each(wctx, &doc_val, meta, Emitter{fn = spine_chunk_emit_fn, data = &sc})
 				if slot.err == .No_Memory {
 					return
@@ -504,7 +503,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		if !spine_part_ended_cleanly(j.src, &lr, p.hi, is_last, slot.records, j.jspec) {
 			slot.read_err_fallback = true
 			if slot.read_err == nil {
-				slot.read_err = lr.err
+				slot.read_err = lr.err if lr.err != nil else tape.Fault{at = u64(p.hi), kind = .Bad_Char}
 			}
 		}
 	}
@@ -529,7 +528,8 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 			slot := &slots[k]
 			if slot.err == .No_Memory {
 				if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, u64(parts[job.wave_base + k + 1].lo)) }
-				return {err = .No_Memory, read_err = slot.read_err}, true
+				res.err, res.read_err = .No_Memory, slot.read_err
+				return res, true
 			}
 			if slot.read_err_fallback && res.emitted == 0 {
 				notify_worker_fallback(opts, opts.file_index, 0)
@@ -549,8 +549,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 					if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, u64(parts[job.wave_base + k + 1].lo)) }
 					res.records += 1
 					res.bad_records += 1
-					res.err = .No_Memory if is_alloc_err(slot.read_err) else .Read_Error
-					res.read_err = slot.read_err
+					res.err, res.read_err = tape_err_kind(slot.read_err), slot.read_err
 					return res, true
 				}
 			}
@@ -600,6 +599,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 			return res, true
 		}
 		res.emitted = 1
+		res.has_last, res.last_falsy = true, false
 		return res, true
 	}
 
@@ -616,6 +616,58 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 			idx += 1
 		}
 	}
-	finish_spine_gather(dec, src, item_outputs, gather_cb, opts, &res)
+	finish_spine_gather(item_outputs, gather_cb, opts, &res)
 	return res, true
+}
+
+// Opens a zero-copy `.Elements` reader positioned directly at `src[lo:hi]` (interior part ending at `,`)
+// or `src[lo:hi + 1]` (last part ending at `]`), avoiding full-payload allocation and copy.
+@(private = "file", rodata)
+SPINE_PRIME_ARRAY := [?]u8{'[', '0', ',', '0', ']'}
+
+@(private = "file")
+open_spine_part_records :: proc(
+	src: []u8,
+	lo, hi: int,
+	is_last: bool,
+	spec: json.Spec,
+	dups: tape.Duplicates,
+	alloc: runtime.Allocator,
+) -> (lr: json.Records, ok: bool) {
+	lr = json.records_open(SPINE_PRIME_ARRAY[:], .Elements, spec, {dups = dups})
+	if lr.err != nil {
+		tape.destroy_records(&lr)
+		return {}, false
+	}
+	prime_rec: [1]tape.Record = ---
+	prime_ans: [1]tape.Span_Answer = ---
+	if json.records_find(&lr, nil, prime_rec[:], prime_ans[:], {}, alloc) != 1 || lr.err != nil {
+		tape.destroy_records(&lr)
+		return {}, false
+	}
+	lr.src = src[:hi + 1] if is_last else src[:hi]
+	lr.pos = u64(lo)
+	lr.at = .Open
+	lr.index = 0
+	lr.err = nil
+	lr.frame.record = false
+	lr.frame.given = false
+	lr.frame.from = u64(lo)
+	lr.frame.room[0].passed = 0
+	return lr, true
+}
+
+@(private = "file")
+spine_part_ended_cleanly :: proc "contextless" (src: []u8, lr: ^json.Records, hi: int, is_last: bool, records: u64, spec: json.Spec) -> bool #no_bounds_check {
+	if records == 0 {
+		return is_last && (spec == .Jsonc || spec == .Json5) && lr.err == nil
+	}
+	if is_last {
+		return lr.err == nil
+	}
+	f, is_fault := lr.err.(tape.Fault)
+	if !is_fault || f.kind != .Truncated || f.at != u64(hi) || lr.pos > u64(hi) {
+		return false
+	}
+	return json.is_trivia_only(src[lr.pos:hi], spec)
 }

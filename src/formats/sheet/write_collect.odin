@@ -187,23 +187,11 @@ try_collect_tabular :: proc(
 	scratch: ^[dynamic]u8,
 	allocator: runtime.Allocator,
 ) -> (matched: bool, err: Write_Error) {
-	if sort_keys || doc.ext == nil {
+	if sort_keys {
 		return false, nil
 	}
-	ext, is_tab := &doc.ext.format.(tape.Tabular_Ext)
-	if !is_tab {
-		return false, nil
-	}
-	tbl: tape.Table
-	found := false
-	for t in ext.tables {
-		if t.node == arr_node {
-			tbl = t
-			found = true
-			break
-		}
-	}
-	if !found || tbl.keys_n == 0 || !bool(tbl.unique_keys) || tbl.width == 0 || tbl.width != tbl.keys_n {
+	tbl, keys, found := tape.find_unique_table(doc, arr_node)
+	if !found {
 		return false, nil
 	}
 	r := tape.Reader{doc = doc}
@@ -222,7 +210,6 @@ try_collect_tabular :: proc(
 	if u64(tbl.first_row) + u64(nrows) * stride > u64(len(doc.nodes)) {
 		return false, nil
 	}
-	keys := ext.keys[tbl.keys_lo:][:tbl.keys_n]
 	reserve(&ws.headers, ncols) or_return
 	for k in keys {
 		h := decode_token_text_temp(doc, k, arr_node, scratch) or_return

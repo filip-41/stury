@@ -47,7 +47,7 @@ diff_line_equal :: proc "contextless" (a, b: Diff_Line) -> bool {
 }
 
 @(private = "file", optimization_mode = "favor_size")
-write_hunk_header :: proc(osink: ^Out_Stream, old_start, old_cnt, new_start, new_cnt: int) -> bool {
+write_hunk_header :: proc(w: io.Writer, old_start, old_cnt, new_start, new_cnt: int) -> bool {
 	buf: [96]u8
 	s: string
 	if old_cnt == 1 && new_cnt == 1 {
@@ -59,19 +59,17 @@ write_hunk_header :: proc(osink: ^Out_Stream, old_start, old_cnt, new_start, new
 	} else {
 		s = fmt.bprintf(buf[:], "@@ -%d,%d +%d,%d @@\n", old_start, old_cnt, new_start, new_cnt)
 	}
-	return out_stream_write(osink, transmute([]u8)s)
+	return write_all_to(w, transmute([]u8)s)
 }
 
 @(private = "file", optimization_mode = "favor_size")
-write_diff_line :: proc(osink: ^Out_Stream, tag: u8, ln: Diff_Line) -> bool {
+write_diff_line :: proc(w: io.Writer, tag: u8, ln: Diff_Line) -> bool {
 	t := [1]u8{tag}
 	nl := [1]u8{'\n'}
-	if !out_stream_write(osink, t[:]) { return false }
-	if len(ln.text) > 0 && !out_stream_write(osink, transmute([]u8)ln.text) { return false }
-	if !out_stream_write(osink, nl[:]) { return false }
-	if !ln.has_nl {
-		if !out_stream_write(osink, transmute([]u8)string("\\ No newline at end of file\n")) { return false }
-	}
+	if !write_all_to(w, t[:]) { return false }
+	if len(ln.text) > 0 && !write_all_to(w, transmute([]u8)ln.text) { return false }
+	if !write_all_to(w, nl[:]) { return false }
+	if !ln.has_nl && !write_all_to(w, transmute([]u8)string("\\ No newline at end of file\n")) { return false }
 	return true
 }
 
@@ -168,6 +166,13 @@ write_unified_diff :: proc(
 			out_stream_write(osink, transmute([]u8)string(" differ\n"))
 	}
 
+	cs: Color_Diff_Stream
+	if color {
+		cs = {osink = osink, line = make([dynamic]u8, 0, 128, alloc)}
+	}
+	defer delete(cs.line)
+	w := io.Writer{procedure = color_diff_stream_proc, data = &cs} if color else out_stream_writer(osink)
+
 	// Fast path: `core:diff` matches POSIX unified output and fits normal budgets; tight budgets or OOM
 	// fall through to the streaming single-hunk fallback below.
 	fits_budget := true
@@ -181,12 +186,6 @@ write_unified_diff :: proc(
 		d, derr := cdiff.diff_text(string(orig), string(data), alloc, alloc)
 		if derr == nil {
 			defer cdiff.text_diff_destroy(d, alloc)
-			cs: Color_Diff_Stream
-			if color {
-				cs = {osink = osink, line = make([dynamic]u8, 0, 128, alloc)}
-			}
-			defer delete(cs.line)
-			w := io.Writer{procedure = color_diff_stream_proc, data = &cs} if color else out_stream_writer(osink)
 			werr := cdiff.write_unified(w, d, display, display, context_len = UNIFIED_CONTEXT)
 			return color_diff_finish(&cs, werr == nil) if color else (werr == nil && !osink.failed)
 		}
@@ -212,21 +211,11 @@ write_unified_diff :: proc(
 	a_mid := a[prefix:len(a) - suffix]
 	b_mid := b[prefix:len(b) - suffix]
 
-	target_osink := osink
-	color_s: Color_Diff_Stream
-	color_osink: Out_Stream
-	if color {
-		color_s = {osink = osink, line = make([dynamic]u8, 0, 128, alloc)}
-		out_stream_init(&color_osink, io.Writer{procedure = color_diff_stream_proc, data = &color_s}, false, false)
-		target_osink = &color_osink
-	}
-	defer delete(color_s.line)
-
-	if !out_stream_write(target_osink, transmute([]u8)string("--- ")) ||
-		!out_stream_write(target_osink, transmute([]u8)display) ||
-		!out_stream_write(target_osink, transmute([]u8)string("\n+++ ")) ||
-		!out_stream_write(target_osink, transmute([]u8)display) ||
-		!out_stream_write(target_osink, transmute([]u8)string("\n")) {
+	if !write_all_to(w, transmute([]u8)string("--- ")) ||
+		!write_all_to(w, transmute([]u8)display) ||
+		!write_all_to(w, transmute([]u8)string("\n+++ ")) ||
+		!write_all_to(w, transmute([]u8)display) ||
+		!write_all_to(w, transmute([]u8)string("\n")) {
 		return false
 	}
 
@@ -237,22 +226,19 @@ write_unified_diff :: proc(
 	old_start := (prefix - pre_ctx) + 1 if old_cnt > 0 else (prefix - pre_ctx)
 	new_start := (prefix - pre_ctx) + 1 if new_cnt > 0 else (prefix - pre_ctx)
 
-	if !write_hunk_header(target_osink, old_start, old_cnt, new_start, new_cnt) { return false }
+	if !write_hunk_header(w, old_start, old_cnt, new_start, new_cnt) { return false }
 	for k in (prefix - pre_ctx) ..< prefix {
-		if !write_diff_line(target_osink, ' ', a[k]) { return false }
+		if !write_diff_line(w, ' ', a[k]) { return false }
 	}
 	for ln in a_mid {
-		if !write_diff_line(target_osink, '-', ln) { return false }
+		if !write_diff_line(w, '-', ln) { return false }
 	}
 	for ln in b_mid {
-		if !write_diff_line(target_osink, '+', ln) { return false }
+		if !write_diff_line(w, '+', ln) { return false }
 	}
 	suf_start := len(a) - suffix
 	for k in 0 ..< suf_ctx {
-		if !write_diff_line(target_osink, ' ', a[suf_start + k]) { return false }
+		if !write_diff_line(w, ' ', a[suf_start + k]) { return false }
 	}
-	if color {
-		return color_diff_finish(&color_s, out_stream_flush(&color_osink))
-	}
-	return !osink.failed
+	return color_diff_finish(&cs, true) if color else !osink.failed
 }

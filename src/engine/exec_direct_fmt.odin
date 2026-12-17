@@ -3,11 +3,9 @@ package engine
 import "base:intrinsics"
 import "base:runtime"
 import "stury:formats/json"
-import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
-import "stury:lib/query"
 
 // Leaf and subtree value serialization (compact JSON, raw, DSV cells) for direct projection.
 
@@ -41,131 +39,42 @@ decode_scalar_text :: proc(doc: ^tape.Document, node: tape.Node_Index, stack_buf
 }
 
 @(private = "file")
-append_node_raw_decoded :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: tape.Node_Index, scratch: ^[dynamic]u8) -> write.Error {
-	stack_buf: [256]u8 = ---
-	text, dok, aerr := decode_scalar_text(doc, node, stack_buf[:], scratch)
-	if aerr != nil {
-		return aerr
-	}
-	if dok {
-		append(buf, text) or_return
-		return nil
-	}
-	return write.Refused{node = node, why = .No_Spelling}
+Decode_Sink_Mode :: enum u8 {
+	Raw,
+	Json,
+	Dsv,
 }
 
 @(private = "file")
-append_node_json_decoded :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: tape.Node_Index, scratch: ^[dynamic]u8) -> (ok: bool, err: write.Error) {
+append_node_decoded :: #force_no_inline proc(
+	$MODE: Decode_Sink_Mode,
+	buf: ^[dynamic]u8,
+	doc: ^tape.Document,
+	node: tape.Node_Index,
+	scratch: ^[dynamic]u8,
+	delim: u8 = 0,
+	flags: Dsv_Cell_Flags = {},
+) -> (ok: bool, err: write.Error) {
 	stack_buf: [256]u8 = ---
 	text, dok, aerr := decode_scalar_text(doc, node, stack_buf[:], scratch)
 	if aerr != nil {
 		return false, aerr
 	}
 	if !dok {
-		return false, nil
+		when MODE == .Json {
+			return false, nil
+		} else {
+			return false, write.Refused{node = node, why = .No_Spelling}
+		}
 	}
-	append_json_string(buf, text) or_return
+	when MODE == .Raw {
+		append(buf, text) or_return
+	} else when MODE == .Json {
+		append_json_string(buf, text) or_return
+	} else {
+		append_dsv_text_cell(buf, text, delim, flags, node) or_return
+	}
 	return true, nil
-}
-
-@(private = "file")
-append_node_dsv_decoded :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: tape.Node_Index, delim: u8, flags: Dsv_Cell_Flags, scratch: ^[dynamic]u8) -> write.Error {
-	stack_buf: [256]u8 = ---
-	text, dok, aerr := decode_scalar_text(doc, node, stack_buf[:], scratch)
-	if aerr != nil {
-		return aerr
-	}
-	if dok {
-		return append_dsv_text_cell(buf, text, delim, flags, node)
-	}
-	return write.Refused{node = node, why = .No_Spelling}
-}
-
-@(private = "file")
-subtree_needs_dedup_json :: proc "contextless" (doc: ^tape.Document, root: tape.Node_Index) -> bool #no_bounds_check {
-	t0 := doc.nodes[root]
-	if t0.kind != .Object && t0.kind != .Array {
-		return false
-	}
-	end := int(root) + int(t0.n)
-	if end > len(doc.nodes) {
-		return true
-	}
-	if doc.format == nil || doc.format.id != tape.FORMAT_ID_JSON || .Held in doc.flags {
-		return true
-	}
-	Frame :: struct {
-		end_idx:   int,
-		key_start: int,
-		key_bloom: u64,
-		is_obj:    bool,
-	}
-	frames: [64]Frame = ---
-	obj_keys: [64]tape.Node = ---
-	depth := 0
-	key_count := 0
-	nodes := doc.nodes
-	src := doc.src
-	for idx := int(root); idx < end; idx += 1 {
-		for depth > 0 && idx >= frames[depth - 1].end_idx {
-			depth -= 1
-			if frames[depth].is_obj {
-				key_count = frames[depth].key_start
-			}
-		}
-		t := nodes[idx]
-		if t.role == .Key {
-			if depth <= 0 || !frames[depth - 1].is_obj || key_count >= len(obj_keys) {
-				return true
-			}
-			raw := src[t.lo:][:t.n]
-			if t.spelling & tape.SPELLING_DECODE != 0 && has_noncanonical_json_bytes(raw) {
-				return true
-			}
-			if kernel.index_byte(raw, 0x7f) >= 0 {
-				return true
-			}
-			top := &frames[depth - 1]
-			h := u32(t.n) * 0x9e3779b1
-			if t.n > 0 {
-				h ~= u32(src[t.lo]) * 0x85ebca6b ~ u32(src[t.lo + u64(t.n) - 1]) * 0xc2b2ae35
-			}
-			bit := u64(1) << (h & 63)
-			if top.key_bloom & bit != 0 {
-				for k in obj_keys[top.key_start:key_count] {
-					if k.n == t.n && (t.n == 0 || runtime.memory_compare(raw_data(src[k.lo:]), raw_data(raw), int(t.n)) == 0) {
-						return true
-					}
-				}
-			}
-			top.key_bloom |= bit
-			obj_keys[key_count] = t
-			key_count += 1
-			continue
-		}
-		#partial switch t.kind {
-		case .String, .Plain:
-			raw := src[t.lo:][:t.n]
-			if kernel.index_byte(raw, 0x7f) >= 0 {
-				return true
-			}
-			if t.spelling & tape.SPELLING_DECODE != 0 && has_noncanonical_json_bytes(raw) {
-				return true
-			}
-		case .Array, .Object:
-			if t.spelling & tape.CONTAINER_PARTIAL != 0 {
-				return true
-			}
-			if t.n > 1 {
-				if depth >= len(frames) {
-					return true
-				}
-				frames[depth] = {end_idx = idx + int(t.n), key_start = key_count, is_obj = t.kind == .Object}
-				depth += 1
-			}
-		}
-	}
-	return false
 }
 
 @(private = "file")
@@ -214,7 +123,6 @@ append_node_dedup_json :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Do
 	}
 
 	push_val(buf, &stack, doc, r, root, dups, scratch, alloc) or_return
-	key_stack_buf: [256]u8 = ---
 	for len(stack) > 0 {
 		top := &stack[len(stack) - 1]
 		key, val, p := tape.next_child(r, &top.c, dups)
@@ -236,28 +144,15 @@ append_node_dedup_json :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Do
 			if key == tape.NO_NODE {
 				// Tabular cell key stored in header tokens.
 				kt := tape.cell_key(r, top.c)
-				if kt.spelling & tape.SPELLING_DECODE == 0 && (doc.format == nil || .Binary not_in doc.format.caps) {
-					append_json_string(buf, string(tape.span_bytes(doc, kt.lo, kt.n))) or_return
-				} else {
-					fext := &doc.ext.format if doc.ext != nil else nil
-					room := doc.format.room(doc.src, kt, fext) if doc.format != nil && doc.format.room != nil else int(kt.n)
-					need := max(room, int(kt.n), 64)
-					if need <= len(key_stack_buf) {
-						s, ok := doc.format.decode(doc.src, kt, key_stack_buf[:], fext)
-						if !ok { return write.Refused{node = top.c.container, why = .No_Spelling} }
-						append_json_string(buf, s) or_return
-					} else {
-						non_zero_resize(scratch, need) or_return
-						s, ok := doc.format.decode(doc.src, kt, scratch[:need], fext)
-						if !ok { return write.Refused{node = top.c.container, why = .No_Spelling} }
-						append_json_string(buf, s) or_return
-					}
-				}
+				ks, kst := tape.decode_text_into(doc, kt, scratch)
+				if kst == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
+				if kst != .Ok { return write.Refused{node = top.c.container, why = .No_Spelling} }
+				append_json_string(buf, ks) or_return
 			} else {
 				kn := doc.nodes[key]
 				if kn.kind == .String || kn.kind == .Plain {
 					if doc.format != nil && .Binary in doc.format.caps {
-						ok, derr := append_node_json_decoded(buf, doc, key, scratch)
+						ok, derr := append_node_decoded(.Json, buf, doc, key, scratch)
 						if derr != nil {
 							return derr
 						}
@@ -290,19 +185,33 @@ append_node_raw :: proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: tape.Node_
 			append(buf, ..tape.span_bytes(doc, t.lo, t.n)) or_return
 			return nil
 		}
-		return append_node_raw_decoded(buf, doc, node, scratch)
+		_, derr := append_node_decoded(.Raw, buf, doc, node, scratch)
+		return derr
 	}
 	return append_node_compact_json(buf, doc, node, scratch, alloc, dups)
 }
 
 @(private = "file", cold)
-append_node_json_fallback :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: tape.Node_Index, alloc: runtime.Allocator) -> write.Error {
+append_node_json_fallback :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: tape.Node_Index, alloc: runtime.Allocator, escape_delim: u8 = 0) -> write.Error {
 	text, _, err := json.write(doc, .Json, {node = node}, alloc)
 	if err != nil {
 		return err
 	}
 	defer delete(text, alloc)
+	if escape_delim != 0 && escape_delim != ',' && escape_delim != '\t' {
+		append_dsv_escaped(buf, string(text), escape_delim) or_return
+		return nil
+	}
 	append(buf, ..text) or_return
+	return nil
+}
+
+@(private)
+buf_put_u32le :: #force_inline proc(buf: ^[dynamic]u8, word: u32le) -> runtime.Allocator_Error #no_bounds_check {
+	buf_ensure(buf, 4) or_return
+	cur := len(buf^)
+	intrinsics.unaligned_store((^u32le)(&raw_data(buf^)[cur]), word)
+	(^runtime.Raw_Dynamic_Array)(buf).len = cur + 4
 	return nil
 }
 
@@ -321,31 +230,28 @@ append_binary_number :: #force_inline proc(buf: ^[dynamic]u8, doc: ^tape.Documen
 	return true, nil
 }
 
+@(private = "file")
+can_copy_raw_number :: #force_inline proc "contextless" (doc: ^tape.Document, t: tape.Node) -> bool {
+	return doc.format != nil && .Json_Numbers in doc.format.caps && !is_toml_format_id(doc.format.id) &&
+		(t.spelling & (tape.SPELLING_DECODE | tape.NUMBER_KIND)) == 0
+}
+
 @(private)
 append_node_compact_json :: proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: tape.Node_Index, scratch: ^[dynamic]u8, alloc: runtime.Allocator, dups := tape.Duplicates.Default) -> write.Error #no_bounds_check {
 	if intrinsics.expect(node == tape.NO_NODE || int(node) >= len(doc.nodes), false) {
-		buf_ensure(buf, 4) or_return
-		cur := len(buf^)
-		intrinsics.unaligned_store((^u32le)(&raw_data(buf^)[cur]), 0x6c6c756e) // "null"
-		(^runtime.Raw_Dynamic_Array)(buf).len = cur + 4
+		buf_put_u32le(buf, 0x6c6c756e) or_return // "null"
 		return nil
 	}
 	t := doc.nodes[node]
 	#partial switch t.kind {
 	case .Null:
-		buf_ensure(buf, 4) or_return
-		cur := len(buf^)
-		intrinsics.unaligned_store((^u32le)(&raw_data(buf^)[cur]), 0x6c6c756e)
-		(^runtime.Raw_Dynamic_Array)(buf).len = cur + 4
+		buf_put_u32le(buf, 0x6c6c756e) or_return
 		return nil
 	case .False:
 		append(buf, "false") or_return
 		return nil
 	case .True:
-		buf_ensure(buf, 4) or_return
-		cur := len(buf^)
-		intrinsics.unaligned_store((^u32le)(&raw_data(buf^)[cur]), 0x65757274) // "true"
-		(^runtime.Raw_Dynamic_Array)(buf).len = cur + 4
+		buf_put_u32le(buf, 0x65757274) or_return // "true"
 		return nil
 	}
 	if intrinsics.expect(doc.format == nil || .Binary not_in doc.format.caps, true) {
@@ -353,12 +259,7 @@ append_node_compact_json :: proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: t
 		case .String, .Plain:
 			raw := tape.span_bytes(doc, t.lo, t.n)
 			if doc.format != nil && doc.format.id == tape.FORMAT_ID_JSON {
-				if t.spelling & tape.SPELLING_DECODE == 0 {
-					if intrinsics.expect(kernel.index_byte(raw, 0x7f) < 0, true) {
-						append_quoted_raw(buf, raw) or_return
-						return nil
-					}
-				} else if !has_noncanonical_json_bytes(raw) {
+				if intrinsics.expect(is_canonical_json_str(raw, t.spelling), true) {
 					append_quoted_raw(buf, raw) or_return
 					return nil
 				}
@@ -366,25 +267,19 @@ append_node_compact_json :: proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: t
 				append_json_string(buf, string(raw)) or_return
 				return nil
 			}
-			if ok, derr := append_node_json_decoded(buf, doc, node, scratch); derr != nil || ok {
+			if ok, derr := append_node_decoded(.Json, buf, doc, node, scratch); derr != nil || ok {
 				return derr
 			}
 		case .Number:
-			if doc.format != nil && .Json_Numbers in doc.format.caps && !is_toml_format_id(doc.format.id) && (t.spelling & (tape.SPELLING_DECODE | tape.NUMBER_KIND)) == 0 {
-				raw := tape.span_bytes(doc, t.lo, t.n)
-				n := len(raw)
-				buf_ensure(buf, n) or_return
-				cur := len(buf^)
-				if n > 0 {
-					kernel.copy_short(&raw_data(buf^)[cur], raw_data(raw), n)
-				}
-				(^runtime.Raw_Dynamic_Array)(buf).len = cur + n
+			if can_copy_raw_number(doc, t) {
+				buf_put_short(buf, tape.span_bytes(doc, t.lo, t.n)) or_return
 				return nil
 			}
 		case .Object, .Array:
-			if subtree_needs_dedup_json(doc, node) {
-				return append_node_dedup_json(buf, doc, node, dups, scratch, alloc)
+			if append_fast_json_subtree(buf, doc, node) {
+				return nil
 			}
+			return append_node_dedup_json(buf, doc, node, dups, scratch, alloc)
 		}
 	} else {
 		#partial switch t.kind {
@@ -393,7 +288,7 @@ append_node_compact_json :: proc(buf: ^[dynamic]u8, doc: ^tape.Document, node: t
 				return nerr
 			}
 		case .String, .Plain:
-			if ok, derr := append_node_json_decoded(buf, doc, node, scratch); derr != nil || ok {
+			if ok, derr := append_node_decoded(.Json, buf, doc, node, scratch); derr != nil || ok {
 				return derr
 			}
 		case .Object, .Array:
@@ -416,9 +311,10 @@ append_node_dsv_cell :: #force_inline proc(buf: ^[dynamic]u8, doc: ^tape.Documen
 		if intrinsics.expect(t.spelling & tape.SPELLING_DECODE == 0 && (doc.format == nil || .Binary not_in doc.format.caps), true) {
 			return append_dsv_text_cell(buf, string(tape.span_bytes(doc, t.lo, t.n)), delim, flags, node)
 		}
-		return append_node_dsv_decoded(buf, doc, node, delim, flags, scratch)
+		_, derr := append_node_decoded(.Dsv, buf, doc, node, scratch, delim, flags)
+		return derr
 	}
-	if t.kind == .Number && (doc.format == nil || .Binary not_in doc.format.caps) && (t.spelling & tape.NUMBER_KIND) == 0 && doc.format != nil && !is_toml_format_id(doc.format.id) && (delim == ',' || delim == '\t') {
+	if t.kind == .Number && can_copy_raw_number(doc, t) && (delim == ',' || delim == '\t') {
 		append(buf, ..tape.span_bytes(doc, t.lo, t.n)) or_return
 		return nil
 	}
@@ -437,32 +333,17 @@ append_node_dsv_cell_slow :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape
 	case .True:  append(buf, "true") or_return; return nil
 	case .False: append(buf, "false") or_return; return nil
 	case .Number:
-		is_binary := doc.format != nil && .Binary in doc.format.caps
-		if is_binary && (delim == ',' || delim == '\t') {
-			if ok, nerr := append_binary_number(buf, doc, t); nerr != nil || ok {
-				return nerr
-			}
-		}
-		if !is_binary && (t.spelling & tape.NUMBER_KIND) == 0 && doc.format != nil && !is_toml_format_id(doc.format.id) {
-			raw := tape.span_bytes(doc, t.lo, t.n)
+		if doc.format != nil && .Binary in doc.format.caps {
 			if delim == ',' || delim == '\t' {
-				append(buf, ..raw) or_return
-				return nil
+				if ok, nerr := append_binary_number(buf, doc, t); nerr != nil || ok {
+					return nerr
+				}
 			}
-			append_dsv_escaped(buf, string(raw), delim) or_return
+		} else if can_copy_raw_number(doc, t) {
+			append_dsv_escaped(buf, string(tape.span_bytes(doc, t.lo, t.n)), delim) or_return
 			return nil
 		}
-		text, _, err := json.write(doc, .Json, {node = node}, alloc)
-		if err != nil {
-			return err
-		}
-		defer delete(text, alloc)
-		if delim == ',' || delim == '\t' {
-			append(buf, ..text) or_return
-			return nil
-		}
-		append_dsv_escaped(buf, string(text), delim) or_return
-		return nil
+		return append_node_json_fallback(buf, doc, node, alloc, escape_delim = delim)
 	case .Bytes:
 		raw: []u8
 		stack_buf: [256]u8 = ---
@@ -491,7 +372,6 @@ append_node_dsv_cell_slow :: #force_no_inline proc(buf: ^[dynamic]u8, doc: ^tape
 @(private)
 build_json_obj_leads :: proc(
 	keys: []string,
-	fields: []query.Projection_Field,
 	pretty: bool,
 	alloc: runtime.Allocator,
 ) -> (
@@ -499,14 +379,13 @@ build_json_obj_leads :: proc(
 	slices: [][]u8,
 	err: runtime.Allocator_Error,
 ) {
-	n := len(keys) if len(keys) > 0 else len(fields)
+	n := len(keys)
 	buf.allocator = alloc
 	offs := make([][2]int, n, alloc) or_return
 	defer delete(offs, alloc)
-	for i in 0 ..< n {
+	for key, i in keys {
 		lo := len(buf)
 		prefix := ("{\n  " if i == 0 else ",\n  ") if pretty else ("{" if i == 0 else ",")
-		key := keys[i] if len(keys) > 0 else fields[i].key
 		if _, e := append(&buf, prefix); e != nil {
 			delete(buf)
 			return {}, nil, e

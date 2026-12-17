@@ -405,6 +405,30 @@ decompress_exact :: proc(src: []u8, expected_size: int, dst: ^[dynamic]u8, scrat
 	return decoder_decompress_exact(&d, src, expected_size, dst, opts)
 }
 
+// Lazily initializes `d` (when non-nil and uninitialized) and decompresses an exact-sized payload.
+@(require_results)
+decompress_exact_with :: proc(
+	d: ^Decoder,
+	src: []u8,
+	expected_size: int,
+	dst: ^[dynamic]u8,
+	allocator := context.allocator,
+	opts := Options{},
+) -> Error {
+	if d == nil {
+		return decompress_exact(src, expected_size, dst, allocator, opts)
+	}
+	if d.st == nil {
+		da := d.allocator if d.allocator.procedure != nil else allocator
+		inited, derr := decoder_init(da)
+		if derr != .None {
+			return derr
+		}
+		d^ = inited
+	}
+	return decoder_decompress_exact(d, src, expected_size, dst, opts)
+}
+
 // Reuses `d` across pages when the exact total uncompressed size is known from page metadata.
 @(require_results)
 decoder_decompress_exact :: proc(d: ^Decoder, src: []u8, expected_size: int, dst: ^[dynamic]u8, opts := Options{}) -> Error {

@@ -15,7 +15,7 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:stury"
 
-// Request operation handlers (`ping`, `stats`, `compile`, `query`, `check`, `convert`/`fmt`) for `stury serve`.
+// Shared request helpers and core handlers (`ping`, `stats`, `compile`) for `stury serve`.
 
 @(private, optimization_mode = "favor_size")
 handle_ping :: proc(w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
@@ -120,7 +120,7 @@ SERVE_COMPILE_SCHEMA_OPTS := [?]Serve_Field_Bit{
 
 @(private, optimization_mode = "favor_size")
 handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
-	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, "failed to inspect request", alloc)
+	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, alloc)
 	if !iok { return }
 	defer serve_obj_close(&it)
 
@@ -180,7 +180,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			delete(vars)
 		}
 		if has_opts {
-			oit, oiok := serve_obj_open(doc, opts_node, w, id_raw, `invalid "opts" object`, alloc)
+			oit, oiok := serve_obj_open(doc, opts_node, w, id_raw, alloc, `invalid "opts" object`)
 			if !oiok { return }
 			defer serve_obj_close(&oit)
 			oseen: u32
@@ -213,7 +213,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		format_assert := srv.o.format_assert
 		dups := srv.o.dups
 		if has_opts {
-			oit, oiok := serve_obj_open(doc, opts_node, w, id_raw, `invalid "opts" object`, alloc)
+			oit, oiok := serve_obj_open(doc, opts_node, w, id_raw, alloc, `invalid "opts" object`)
 			if !oiok { return }
 			defer serve_obj_close(&oit)
 			oseen: u32
@@ -276,49 +276,13 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	serve_ok_finish_cached(w, &sb, cached)
 }
 
-// ---- Query execution
+// ---- Shared execution and read helpers
 
-@(private)
-Serve_Query_Emit :: struct {
-	w:             ^Serve_Writer,
-	id_raw:        string,
-	stream:        bool,
-	to_is_json:    bool,
-	to_spec:       engine.Spec,
-	to_framing:    engine.Framing,
-	budget:        tape.Budget,
-	balloc:        runtime.Allocator,
-	bguard:        ^Locked_Allocator,
-	count:         u64,
-	items_buf:     [dynamic]u8,
-	item_sb:       strings.Builder,
-	write_failed:  bool,
-	oom:           bool,
-	fmt_err_msg:   string,
-	alloc:         runtime.Allocator,
-	// Query-output amplification cap for this request (see `query_output_limit_for`):
-	// `output_bytes` counts logical output bytes only (JSON values / rendered output),
-	// never NDJSON envelope overhead, and never both compact and rendered forms.
-	output_limit:     u64,
-	output_from_mem:  bool,
-	output_exceeded:  bool,
-	output_bytes:     u64,
-}
-
-// Counts `n` logical output bytes against the request cap; on exceed flags the
-// request and returns false so the caller stops emission without sending more.
 @(private, optimization_mode = "favor_size")
-serve_output_note :: proc(em: ^Serve_Query_Emit, n: u64) -> bool {
-	if em.output_limit == 0 || n == 0 {
-		return true
-	}
-	room := em.output_limit - min(em.output_bytes, em.output_limit)
-	if n > room {
-		em.output_exceeded = true
-		return false
-	}
-	em.output_bytes += n
-	return true
+serve_read_opts :: proc(budget: tape.Budget, dups: tape.Duplicates, balloc: runtime.Allocator) -> tape.Options {
+	ro := tape.Options{budget = budget, dups = dups, seed = tape.random_seed()}
+	if budget.memory > 0 { ro.scratch = balloc }
+	return ro
 }
 
 @(private, optimization_mode = "favor_size")
@@ -329,96 +293,6 @@ write_framing_of :: proc "contextless" (sp: engine.Spec, fr: engine.Framing) -> 
 	if fr == .Seq { return .Seq }
 	if fr == .Lines { return .Lines }
 	return .None
-}
-
-@(private, optimization_mode = "favor_size")
-serve_query_emit_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
-	em := (^Serve_Query_Emit)(ctx)
-	if em.write_failed || em.oom || em.output_exceeded || em.fmt_err_msg != "" {
-		return false
-	}
-	if em.stream {
-		if em.to_is_json && !serve_output_note(em, u64(len(json_bytes))) {
-			return false
-		}
-		strings.builder_reset(&em.item_sb)
-		strings.write_byte(&em.item_sb, '{')
-		serve_write_id_prefix(&em.item_sb, em.id_raw)
-		if em.to_is_json {
-			strings.write_string(&em.item_sb, `"event":"item","value":`)
-			strings.write_bytes(&em.item_sb, json_bytes)
-		} else {
-			doc, berr := engine.build(json_bytes, engine.spec_of_id(.Json), {budget = em.budget}, em.balloc)
-			if berr != nil {
-				_, is_a := berr.(runtime.Allocator_Error)
-				if locked_allocator_exceeded(em.bguard) || is_tape_exceeded(berr) || is_a {
-					em.oom = true
-				} else {
-					em.fmt_err_msg = strings.clone("failed to decode emitted value for output format", em.alloc)
-				}
-				return false
-			}
-			defer tape.destroy_document(&doc)
-			te, _ := engine.entry_of_spec(em.to_spec)
-			no_indent := em.to_framing == .Lines || te.family == .Toml || te.family == .Dotenv || te.family == .Ini || te.family == .Dsv
-			eff_indent := u8(0) if no_indent else u8(2)
-			wopts := engine.Write_Options{indent = eff_indent, framing = write_framing_of(em.to_spec, em.to_framing)}
-			rem_limit := em.output_limit - min(em.output_bytes, em.output_limit) if em.output_limit > 0 else u64(0)
-			out_buf := make([dynamic]u8, 0, 256 if em.budget.memory == 0 else 0, em.balloc)
-			defer delete(out_buf)
-			cap_w := Cap_Writer{dst = dyn_bytes_writer(&out_buf), limit = rem_limit, armed = em.output_limit > 0}
-			_, werr := engine.write_to(cap_writer(&cap_w), &doc, em.to_spec, wopts, em.balloc)
-			if cap_w.exceeded {
-				em.output_exceeded = true
-				return false
-			}
-			if werr != nil {
-				_, is_a := werr.(runtime.Allocator_Error)
-				if locked_allocator_exceeded(em.bguard) || is_a {
-					em.oom = true
-				} else {
-					em.fmt_err_msg = write_error_string_ctx(werr, &doc, em.to_spec, em.alloc)
-				}
-				return false
-			}
-			if !serve_output_note(em, u64(len(out_buf))) {
-				return false
-			}
-			strings.write_string(&em.item_sb, `"event":"item","output":`)
-			write_json_escaped_string(&em.item_sb, string(out_buf[:]))
-		}
-		strings.write_string(&em.item_sb, "}\n")
-		if !serve_writer_send(em.w, transmute([]u8)strings.to_string(em.item_sb)) {
-			em.write_failed = true
-			return false
-		}
-		em.count += 1
-		return true
-	}
-
-	// Count before appending so an over-cap request never buffers partial results.
-	// For non-JSON `--to` this compact count is only a collection guard; the final
-	// rendered output is judged separately (rendered bytes alone, no double count).
-	if !serve_output_note(em, u64(len(json_bytes)) + (1 if em.count > 0 else 0)) {
-		return false
-	}
-	if em.count > 0 {
-		if _, err := append(&em.items_buf, ','); err != nil {
-			em.oom = true
-			return false
-		}
-	}
-	if _, err := append(&em.items_buf, ..json_bytes); err != nil {
-		em.oom = true
-		return false
-	}
-	em.count += 1
-	return true
-}
-
-@(private, optimization_mode = "favor_size")
-serve_jp_emit_cb :: proc(ctx: rawptr, json_bytes: []u8, _: string) -> bool {
-	return serve_query_emit_cb(ctx, json_bytes)
 }
 
 @(private, optimization_mode = "favor_size")
@@ -449,13 +323,10 @@ serve_jq_worker_setup :: proc(_: rawptr, w: ^stury.Query_Worker) -> bool {
 
 @(private)
 Serve_Sheet_Opts :: struct {
-	so:             tape.Sheet_Options,
-	sel_cnt:        int,
-	seen:           u32,
-	owned:          string,
-	any_set:        bool,
-	has_sheet_only: bool,
-	has_no_header:  bool,
+	so:      tape.Sheet_Options,
+	sel_cnt: int,
+	seen:    u32,
+	owned:   string,
 }
 
 @(private, optimization_mode = "favor_size")
@@ -496,12 +367,6 @@ serve_try_parse_sheet_field :: proc(
 	if dup {
 		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, "duplicate field %q", k)
 		return true, false
-	}
-	ss.any_set = true
-	if k == "no_header" {
-		ss.has_no_header = true
-	} else {
-		ss.has_sheet_only = true
 	}
 	switch k {
 	case "sheet", "table", "range", "defined_name":
@@ -558,18 +423,17 @@ serve_apply_sheet_opts :: proc(
 	sp2: engine.Spec = nil,
 	ro2: ^tape.Options = nil,
 ) -> bool {
-	if !ss.any_set { return true }
+	if ss.seen == 0 { return true }
 	if ss.sel_cnt > 1 {
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `"sheet", "table", "range", "defined_name", and "all_sheets" are mutually exclusive`, alloc = alloc)
 		return false
 	}
+	has_no_header := (ss.seen & (1 << 10)) != 0
+	has_sheet_only := (ss.seen & ~(u32(1) << 10)) != 0
 	apply_dsv :: proc(dst: ^tape.Options, no_header: bool) {
-		if d, is_dsv := dst.format.(tape.Dsv_Options); is_dsv {
-			d.no_header = no_header
-			dst.format = d
-		} else {
-			dst.format = tape.Dsv_Options{no_header = no_header}
-		}
+		d, _ := dst.format.(tape.Dsv_Options)
+		d.no_header = no_header
+		dst.format = d
 	}
 	e1, ok1 := engine.entry_of_spec(sp)
 	e2, ok2 := engine.entry_of_spec(sp2)
@@ -581,12 +445,16 @@ serve_apply_sheet_opts :: proc(
 			if ss.so.all_sheets && fr != nil { fr^ = .Single }
 		}
 		if s2 && ro2 != nil { ro2.format = ss.so }
+		if has_no_header {
+			if !s1 && ok1 && e1.tabular { apply_dsv(ro, ss.so.no_header) }
+			if !s2 && sp2 != nil && ok2 && e2.tabular && ro2 != nil { apply_dsv(ro2, ss.so.no_header) }
+		}
 		return true
 	}
 	if !ok1 && sp2 == nil { return true }
 	t1 := ok1 && e1.tabular
 	t2 := sp2 != nil && ok2 && e2.tabular
-	if ss.has_no_header && !ss.has_sheet_only && (t1 || t2) {
+	if has_no_header && !has_sheet_only && (t1 || t2) {
 		if t1 { apply_dsv(ro, ss.so.no_header) }
 		if t2 && ro2 != nil { apply_dsv(ro2, ss.so.no_header) }
 		return true
@@ -601,6 +469,11 @@ serve_apply_sheet_opts :: proc(
 
 // Resolves an optional `"from"` format string plus filename inference for `serve` ops.
 // When `allow_framed` is false, rejects non-single framing unless tabular or columnar-buffered.
+@(private)
+serve_no_indent_family :: #force_inline proc "contextless" (fam: engine.Family) -> bool {
+	return fam == .Toml || fam == .Dotenv || fam == .Ini || fam == .Dsv
+}
+
 @(private, optimization_mode = "favor_size")
 serve_resolve_from_spec :: proc(
 	has_from: bool,
@@ -617,24 +490,24 @@ serve_resolve_from_spec :: proc(
 ) -> (sp: engine.Spec, fr: engine.Framing, ok: bool) {
 	sp = default_spec if default_spec != nil else engine.spec_of_id(.Json)
 	fr = .Single
+	disp := from_str
 	if has_from {
 		psp, pfr, pok := parse_format(from_str)
 		if !pok {
 			serve_write_errorf(w, id_raw, "UNSUPPORTED_FORMAT", alloc, "unsupported %s format %q", field_label, from_str)
 			return nil, .Single, false
 		}
-		if !allow_framed && pfr != .Single {
-			fe, _ := engine.entry_of_spec(psp)
-			if !fe.tabular && .Columnar_Buffered_Write not_in fe.caps {
-				serve_write_errorf(w, id_raw, "UNSUPPORTED_FORMAT", alloc, "framed input format %q is not supported for %s", from_str, op_name)
-				return nil, .Single, false
-			}
-		}
-		return psp, pfr, true
-	}
-	if has_file {
+		sp, fr = psp, pfr
+	} else if has_file {
 		if fe, ffr, fok := engine.format_of_path(file_path); fok {
-			return fe.spec, ffr, true
+			sp, fr, disp = fe.spec, ffr, fe.name
+		}
+	}
+	if !allow_framed && fr != .Single {
+		fe, _ := engine.entry_of_spec(sp)
+		if !fe.tabular && .Columnar_Buffered_Write not_in fe.caps {
+			serve_write_errorf(w, id_raw, "UNSUPPORTED_FORMAT", alloc, "framed input format %q is not supported for %s", disp, op_name)
+			return nil, .Single, false
 		}
 	}
 	return sp, fr, true
@@ -696,21 +569,11 @@ serve_build_doc :: proc(
 @(private = "file", optimization_mode = "favor_size")
 serve_format_opts_key :: proc(ro: tape.Options, buf: []u8, alloc: runtime.Allocator) -> (key: string, owned: bool) {
 	sb := strings.builder_from_bytes(buf)
-	switch o in ro.format {
+	#partial switch o in ro.format {
 	case nil:
 		return "", false
 	case tape.Dsv_Options:
 		fmt.sbprintf(&sb, "dsv:%d:%d:%d:%d:%d", o.delimiter, o.comment, 1 if o.no_header else 0, 1 if o.infer else 0, 1 if o.crlf else 0)
-		return strings.to_string(sb), false
-	case tape.Xml_Options:
-		XML_FMT :: "xml:%d:%d:%d:%d:%s"
-		if 32 + len(o.root) <= len(buf) {
-			fmt.sbprintf(&sb, XML_FMT, 1 if o.infer else 0, int(o.arrays), 1 if o.transcoded else 0, 1 if o.allow_mixed else 0, o.root)
-			return strings.to_string(sb), false
-		}
-		return fmt.aprintf(XML_FMT, 1 if o.infer else 0, int(o.arrays), 1 if o.transcoded else 0, 1 if o.allow_mixed else 0, o.root, allocator = alloc), true
-	case tape.Yaml_Options:
-		fmt.sbprintf(&sb, "yaml:%d:%d", int(o.dialect), 1 if o.no_merge else 0)
 		return strings.to_string(sb), false
 	case tape.Sheet_Options:
 		SHEET_FMT :: "sheet:%d:%d:%d:%x:%d:%s"
@@ -1014,7 +877,10 @@ render_collected_json_items :: proc(
 			_, elem, p := tape.next_child(r, &it, .All)
 			if p != .Found { break }
 			if idx > 0 && has_te && to_e.family == .Yaml {
-				_, _ = io.write_string(out_w, "---\n")
+				if _, ierr := io.write_string(out_w, "---\n"); ierr != nil || cap_w.exceeded {
+					if !cap_w.exceeded { werr = ierr }
+					break
+				}
 			}
 			wo := write_opts
 			wo.node = elem
@@ -1022,7 +888,10 @@ render_collected_json_items :: proc(
 			_, werr = engine.write_to(out_w, doc, to_spec, wo, balloc)
 			if werr != nil || cap_w.exceeded { break }
 			if (!has_te || !to_e.binary) && len(out_buf^) > before && out_buf^[len(out_buf^) - 1] != '\n' {
-				_ = io.write_byte(out_w, '\n')
+				if ierr := io.write_byte(out_w, '\n'); ierr != nil || cap_w.exceeded {
+					if !cap_w.exceeded { werr = ierr }
+					break
+				}
 			}
 			idx += 1
 		}
@@ -1033,7 +902,9 @@ render_collected_json_items :: proc(
 	before := len(out_buf^)
 	_, werr = engine.write_to(out_w, doc, to_spec, wo, balloc)
 	if werr == nil && !cap_w.exceeded && ensure_newline && has_te && !to_e.binary && len(out_buf^) > before && out_buf^[len(out_buf^) - 1] != '\n' {
-		_ = io.write_byte(out_w, '\n')
+		if ierr := io.write_byte(out_w, '\n'); ierr != nil && !cap_w.exceeded {
+			werr = ierr
+		}
 	}
 	return werr, cap_w.exceeded, false
 }

@@ -132,8 +132,9 @@ def _run_one(
         run.steps = [step(i - 1, i) for i in range(1, len(sides))]
 
     first, last = builds[0], builds[-1]
-    if args.no_asm:
-        run.asm_note = "asm skipped (--no-asm)"
+    want_asm = args.asm or bool(args.sym)
+    if not want_asm:
+        run.asm_note = "asm skipped (pass --asm or --sym to enable)"
     elif run.peer:
         run.asm_note = "asm skipped: a side is another program"
     else:
@@ -307,8 +308,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ab.add_argument("--define", action="append", help="Extra Odin -define:KEY=VAL (repeatable)")
     p_ab.add_argument("--control", default="builtin",
                       help="`builtin` (default: each case over the harness's control loop), `none`, or a command")
-    p_ab.add_argument("--sym", help="Regex selecting symbols for disassembly comparison")
-    p_ab.add_argument("--no-asm", action="store_true", help="Skip disassembly comparison")
+    p_ab.add_argument("--asm", action="store_true", help="Enable disassembly comparison (slow on large binaries)")
+    p_ab.add_argument("--sym", help="Regex selecting symbols for disassembly comparison (implies --asm)")
     p_ab.add_argument("--profile", action="store_true", help="Run separate hotspot profiling pass")
     p_ab.add_argument("--profiler", choices=("auto", "sample", "xctrace", "perf"), default="auto")
     p_ab.add_argument("--profile-seconds", type=int, default=2, help="Sampling duration per side (default: 2)")

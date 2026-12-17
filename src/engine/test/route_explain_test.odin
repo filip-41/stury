@@ -65,6 +65,22 @@ route_decisions_all_kinds_and_whys :: proc(t: ^testing.T) {
 		dn := engine.decide(&plan.contract, json.Spec.Json, .Single, {null_input = true})
 		testing.expect_value(t, dn.kind, engine.Route_Kind.Whole)
 		testing.expect_value(t, dn.primary_why, engine.Route_Why.Demand_None)
+		testing.expect(t, .Demand_None in dn.whys)
+
+		// XML Clark notation in a conditional filter must fall back to `.Whole` (not `.Conditional_Whole`),
+		// and a partial XML Clark projection falls back to `.Whole` with `.Format_No_Scan` in `whys`.
+		xp, xpl := plan_for(t, `select(.["{http://example.com}a"] == 1)`)
+		defer jq.destroy_program(xp)
+		defer jq.destroy_plan(&xpl)
+		xd := engine.decide(&xpl.contract, xml.Spec.Xml, .Single)
+		testing.expect_value(t, xd.kind, engine.Route_Kind.Whole)
+
+		xp2, xpl2 := plan_for(t, `.["{http://example.com}a"]`)
+		defer jq.destroy_program(xp2)
+		defer jq.destroy_plan(&xpl2)
+		xd2 := engine.decide(&xpl2.contract, xml.Spec.Xml, .Single)
+		testing.expect_value(t, xd2.kind, engine.Route_Kind.Whole)
+		testing.expect(t, .Format_No_Scan in xd2.whys)
 
 		// `force_whole = true` on framed inputs keeps framed record iteration while forcing whole per-record build.
 		df_lines := engine.decide(&plan.contract, json.Spec.Json, .Lines, {force_whole = true, runner = runner, input_bytes = 1 << 20})
@@ -128,7 +144,6 @@ route_decisions_all_kinds_and_whys :: proc(t: ^testing.T) {
 
 		d_json := engine.decide(&plan.contract, json.Spec.Json, .Single)
 		testing.expect_value(t, d_json.kind, engine.Route_Kind.Projection_Direct)
-		testing.expect_value(t, d_json.active_hint, engine.Active_Hint.Projection_Direct)
 		testing.expect_value(t, d_json.primary_why, engine.Route_Why.Projection_Direct_Hit)
 
 		d_csv := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {runner = runner, input_bytes = 1 << 20})
@@ -153,7 +168,6 @@ route_decisions_all_kinds_and_whys :: proc(t: ^testing.T) {
 
 		d_hit := engine.decide(&plan.contract, json.Spec.Json, .Lines, {runner = runner})
 		testing.expect_value(t, d_hit.kind, engine.Route_Kind.Conditional_Whole)
-		testing.expect_value(t, d_hit.active_hint, engine.Active_Hint.Conditional_Whole)
 		testing.expect_value(t, d_hit.primary_why, engine.Route_Why.Conditional_Whole_Hit)
 
 		d_toml := engine.decide(&plan.contract, toml.Spec.Toml_1_0, .Single)
@@ -209,7 +223,6 @@ route_decisions_all_kinds_and_whys :: proc(t: ^testing.T) {
 
 		d_sp := engine.decide(&plan.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = 1 << 20})
 		testing.expect_value(t, d_sp.kind, engine.Route_Kind.Spine_Parallel)
-		testing.expect_value(t, d_sp.active_hint, engine.Active_Hint.Spine_Split)
 		testing.expect(t, d_sp.parallel)
 		testing.expect_value(t, d_sp.primary_why, engine.Route_Why.Spine_Split_Hit)
 
@@ -225,14 +238,13 @@ route_decisions_all_kinds_and_whys :: proc(t: ^testing.T) {
 
 		d_mf := engine.decide(&plan.contract, json.Spec.Json, .Single, {runner = runner, file_count = 4})
 		testing.expect_value(t, d_mf.kind, engine.Route_Kind.Files_Parallel)
-		testing.expect(t, d_mf.file_parallel)
 		testing.expect_value(t, d_mf.primary_why, engine.Route_Why.Many_Files)
 
 		prog_ser, plan_ser := plan_for(t, `halt`)
 		defer jq.destroy_program(prog_ser)
 		defer jq.destroy_plan(&plan_ser)
 		d_mf_ser := engine.decide(&plan_ser.contract, json.Spec.Json, .Single, {runner = runner, file_count = 4})
-		testing.expect(t, !d_mf_ser.file_parallel)
+		testing.expect(t, d_mf_ser.kind != .Files_Parallel)
 		testing.expect(t, .Serial_Program in d_mf_ser.whys)
 	}
 }
@@ -256,8 +268,8 @@ explain_output_determinism_and_contents :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(txt1, "route: records_serial"))
 	testing.expect(t, strings.contains(txt1, "why: "))
 	testing.expect(t, strings.contains(txt1, "facts=yes"))
-	testing.expect(t, strings.contains(txt1, engine.route_why_text(.Facts_Need_Scan)))
-	testing.expect_value(t, engine.route_kind_name(.Projection_Direct), "projection_direct")
+	testing.expect(t, strings.contains(txt1, "output comments/facts keep facts along scanned paths"))
+	testing.expect_value(t, engine.plan_pin_of(&engine.Decision{kind = .Projection_Direct}).route, "projection_direct")
 }
 
 @(test)
@@ -267,7 +279,8 @@ explain_plan_lists_main_and_aux_demands :: proc(t: ^testing.T) {
 	p := query.Plan{allocator = context.allocator}
 	p.main = query.finalize_source_demand({{steps = {tape.Name("id")}, grain = .Whole}}, false, context.allocator)
 	defer query.destroy_plan(&p)
-	single := engine.explain_plan(&p)
+	d := engine.decide(&p, json.Spec.Json, .Single)
+	single := engine.explain(&p, &d)
 	defer delete(single)
 	testing.expect(t, strings.contains(single, "source main: partial [.id]"))
 	testing.expect(t, !strings.contains(single, "aux "))
@@ -275,7 +288,7 @@ explain_plan_lists_main_and_aux_demands :: proc(t: ^testing.T) {
 	aux := query.finalize_source_demand({{steps = {tape.All{}, tape.Name("name")}, grain = .Whole}}, false, context.allocator)
 	entries := []query.Named_Demand{{name = "users", demand = aux}, {name = "cfg", demand = query.whole_demand(false, .Whole_Op)}}
 	testing.expect_value(t, query.set_aux_demands(&p, entries), nil)
-	multi := engine.explain_plan(&p)
+	multi := engine.explain(&p, &d)
 	defer delete(multi)
 	testing.expect(t, strings.contains(multi, "aux users: partial [[].name]"))
 	testing.expect(t, strings.contains(multi, "aux cfg: whole (whole-value operation)"))
@@ -337,7 +350,6 @@ route_dups_where_facts_and_serial_eval_ctx :: proc(t: ^testing.T) {
 		for ro in ([?]engine.Route_Options{{where_mode = true}, {comments_out = true}, {facts = true}, {dups = .All}}) {
 			d := engine.decide(&plan.contract, json.Spec.Json, .Single, ro)
 			testing.expect_value(t, d.kind, engine.Route_Kind.Whole)
-			testing.expect_value(t, d.active_hint, engine.Active_Hint.None)
 		}
 	}
 
@@ -354,10 +366,10 @@ route_dups_where_facts_and_serial_eval_ctx :: proc(t: ^testing.T) {
 
 		exp := engine.explain(&plan.contract, &d_recs)
 		defer delete(exp)
-		testing.expect(t, strings.contains(exp, engine.route_why_text(.Eval_Ctx_Serial)))
+		testing.expect(t, strings.contains(exp, "unsynchronized evaluation context requires serial execution"))
 
 		d_files := engine.decide(&plan.contract, json.Spec.Json, .Single, {runner = runner, file_count = 4, serial_eval_ctx = true})
-		testing.expect(t, !d_files.file_parallel)
+		testing.expect(t, d_files.kind != .Files_Parallel)
 		testing.expect(t, .Eval_Ctx_Serial in d_files.whys)
 	}
 }
@@ -455,7 +467,6 @@ plan_pin_json_roundtrip_and_comparison :: proc(t: ^testing.T) {
 		dec := engine.Decision{
 			kind        = .Whole,
 			framing     = .Single,
-			active_hint = .None,
 			demand_mode = .Whole,
 			entry       = {name = "f\x1fx"},
 		}
@@ -536,7 +547,6 @@ route_projection_direct_parallel_and_length_each :: proc(t: ^testing.T) {
 		testing.expect_value(t, plan.hints.split.kind, query.Split_Kind.Reduce)
 		d_red := engine.decide(&plan.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = 1 << 20})
 		testing.expect_value(t, d_red.kind, engine.Route_Kind.Spine_Parallel)
-		testing.expect_value(t, d_red.active_hint, engine.Active_Hint.Spine_Split)
 		testing.expect_value(t, d_red.primary_why, engine.Route_Why.Spine_Split_Hit)
 		testing.expect(t, d_red.parallel)
 
@@ -552,7 +562,8 @@ explain_prints_slice_limits_and_quotes_names :: proc(t: ^testing.T) {
 	p := query.Plan{allocator = context.allocator}
 	p.main = query.finalize_source_demand({{steps = {tape.Name("a b"), tape.Slice{lo = 1, hi = 9, limit = 3}, tape.Name("q\"x")}, grain = .Whole}}, false, context.allocator)
 	defer query.destroy_plan(&p)
-	text := engine.explain_plan(&p)
+	d := engine.decide(&p, json.Spec.Json, .Single)
+	text := engine.explain(&p, &d)
 	defer delete(text)
 	testing.expectf(t, strings.contains(text, `[."a b"[1:9][:3]."q\"x"]`), "got %q", text)
 }
@@ -579,7 +590,6 @@ route_hint_disable_options_preserve_explain_and_fallback :: proc(t: ^testing.T) 
 			disable_projection_direct = true,
 		})
 		testing.expect_value(t, d_serial.kind, engine.Route_Kind.Records_Serial)
-		testing.expect_value(t, d_serial.active_hint, engine.Active_Hint.None)
 		testing.expect(t, !d_serial.parallel)
 		testing.expect(t, .Projection_Direct_Hit not_in d_serial.whys)
 
@@ -606,7 +616,6 @@ route_hint_disable_options_preserve_explain_and_fallback :: proc(t: ^testing.T) 
 			disable_spine_parallel = true,
 		})
 		testing.expect_value(t, d.kind, engine.Route_Kind.Scan)
-		testing.expect_value(t, d.active_hint, engine.Active_Hint.None)
 		testing.expect(t, !d.parallel)
 		testing.expect(t, .Spine_Split_Hit not_in d.whys)
 	}
@@ -623,14 +632,12 @@ route_hint_disable_options_preserve_explain_and_fallback :: proc(t: ^testing.T) 
 			disable_conditional_whole = true,
 		})
 		testing.expect_value(t, d_lines.kind, engine.Route_Kind.Records_Parallel)
-		testing.expect_value(t, d_lines.active_hint, engine.Active_Hint.None)
 		testing.expect(t, .Conditional_Whole_Hit not_in d_lines.whys)
 
 		d_single := engine.decide(&plan.contract, json.Spec.Json, .Single, {
 			disable_conditional_whole = true,
 		})
 		testing.expect_value(t, d_single.kind, engine.Route_Kind.Whole)
-		testing.expect_value(t, d_single.active_hint, engine.Active_Hint.None)
 	}
 }
 
@@ -748,7 +755,10 @@ explain_analyze_stats_and_pin_json_roundtrip :: proc(t: ^testing.T) {
 	parsed, pok := engine.parse_plan_pin_json(pin_json)
 	defer engine.destroy_plan_pin(&parsed)
 	testing.expect(t, pok, "parse_plan_pin_json must accept pin JSON with analyze object")
-	testing.expect(t, engine.compare_plan_pin(parsed, engine.plan_pin_of(&dec)))
+	borrowed_pin := engine.plan_pin_of(&dec)
+	testing.expect(t, engine.compare_plan_pin(parsed, borrowed_pin))
+	// `destroy_plan_pin` on a borrowed `plan_pin_of` value must be a safe no-op.
+	engine.destroy_plan_pin(&borrowed_pin)
 }
 
 @(test)

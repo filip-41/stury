@@ -9,10 +9,6 @@ import "stury:lib/core/tape"
 // Apache Arrow IPC buffer decompression (None, LZ4_Frame, ZSTD), column layout helpers,
 // duplicate column checks, and batch materialization.
 
-// Default per-buffer decompressed cap when `Budget.memory == 0` (256 MiB against malformed length bombs).
-@(private = "file")
-DEFAULT_MAX_DECOMP_BYTES :: u64(256 * 1024 * 1024)
-
 // Per-buffer resolved byte slice inside the active backing buffer (`doc.src`).
 @(private)
 Buf_Span :: struct {
@@ -36,9 +32,9 @@ Batch_Data :: struct {
 @(private)
 Col_Offsets :: struct {
 	node_lo: int,
-	node_n:  int,
 	buf_lo:  int,
 	buf_n:   int,
+	_pad:    int, // keep 32-byte power-of-2 stride for shift indexing in hot row loops
 }
 
 @(private, require_results)
@@ -47,7 +43,7 @@ compute_col_offsets :: proc(schema: ^Schema, allocator: runtime.Allocator) -> (o
 	ni, bi := 0, 0
 	for &f, i in schema.fields {
 		cn, cb := field_layout_counts(&f)
-		offs[i] = {node_lo = ni, node_n = cn, buf_lo = bi, buf_n = cb}
+		offs[i] = {node_lo = ni, buf_lo = bi, buf_n = cb}
 		ni += cn
 		bi += cb
 	}
@@ -67,39 +63,13 @@ fields_have_duplicate_name :: proc "contextless" (fields: []Field) -> (at: u64, 
 			} else {
 				ti := tape.Token{lo = 0, n = u32(len(fi.name)), kind = .String, spelling = field_key_spelling(fi)}
 				tj := tape.Token{lo = 0, n = u32(len(fj.name)), kind = .String, spelling = field_key_spelling(fj)}
-				if same_text(transmute([]u8)fi.name, ti, transmute([]u8)fj.name, tj) {
+				if tape.lax_same_text(transmute([]u8)fi.name, ti, transmute([]u8)fj.name, tj) {
 					return fi.name_lo, true
 				}
 			}
 		}
-		if fi.kind == .Struct {
-			if cat, cf := fields_have_duplicate_name(fi.children); cf {
-				return cat, true
-			}
-		} else if fi.kind == .List || fi.kind == .Large_List || fi.kind == .Fixed_Size_List {
-			for &c in fi.children {
-				if c.kind == .Struct {
-					if cat, cf := fields_have_duplicate_name(c.children); cf {
-						return cat, true
-					}
-				} else if len(c.children) > 0 {
-					if cat, cf := field_subtree_has_duplicate_struct_name(&c); cf {
-						return cat, true
-					}
-				}
-			}
-		} else if fi.kind == .Map && len(fi.children) == 1 && fi.children[0].kind == .Struct && len(fi.children[0].children) == 2 {
-			entries := &fi.children[0]
-			if entries.children[0].kind != .Utf8 && entries.children[0].kind != .Large_Utf8 {
-				// Non-string-keyed Map emits each entry as an object `{key_field, val_field}`: check entry field names and both subtrees.
-				if cat, cf := fields_have_duplicate_name(entries.children); cf {
-					return cat, true
-				}
-			} else {
-				if cat, cf := field_subtree_has_duplicate_struct_name(&entries.children[1]); cf {
-					return cat, true
-				}
-			}
+		if cat, cf := field_subtree_has_duplicate_struct_name(fi); cf {
+			return cat, true
 		}
 	}
 	return 0, false
@@ -119,7 +89,7 @@ field_subtree_has_duplicate_struct_name :: proc "contextless" (f: ^Field) -> (at
 	case .Map:
 		if len(f.children) == 1 && f.children[0].kind == .Struct && len(f.children[0].children) == 2 {
 			entries := &f.children[0]
-			if entries.children[0].kind != .Utf8 && entries.children[0].kind != .Large_Utf8 {
+			if !map_is_string_keyed(f) {
 				return fields_have_duplicate_name(entries.children)
 			}
 			return field_subtree_has_duplicate_struct_name(&entries.children[1])
@@ -133,14 +103,6 @@ find_duplicate_column :: proc "contextless" (s: ^Schema) -> (at: u64, found: boo
 	return fields_have_duplicate_name(s.fields)
 }
 
-@(private, require_results)
-effective_decomp_limit :: #force_inline proc "contextless" (budget: tape.Budget) -> u64 {
-	if budget.memory > 0 {
-		return budget.memory
-	}
-	return DEFAULT_MAX_DECOMP_BYTES
-}
-
 // Loads buffer `bi` from `rb` into `scratch` when compressed or returns a slice of `src`, capping output at `max_decomp`.
 @(private, require_results)
 load_buffer_raw :: proc(
@@ -150,7 +112,7 @@ load_buffer_raw :: proc(
 	scratch: ^[dynamic]u8,
 	max_decomp: u64,
 	allocator: runtime.Allocator,
-	zdec: ^zstd.Decoder = nil,
+	zdec: ^zstd.Decoder,
 ) -> (data: []u8, err: tape.Error) {
 	if bi < 0 || bi >= len(rb.buffers) {
 		return nil, fault_at(rb.body_offset, .Bad_Batch)
@@ -178,7 +140,7 @@ load_buffer_raw :: proc(
 		return nil, tape.Exceeded{at = raw_off, kind = .Memory}
 	}
 	clear(scratch)
-	switch rb.compression {
+	#partial switch rb.compression {
 	case .LZ4_Frame:
 		max_lz4 := int(uncomp_len) if uncomp_len > 0 else 1
 		if derr := lz4.decompress_frame(scratch, raw[8:], max_lz4, allocator = allocator); derr != nil {
@@ -192,25 +154,8 @@ load_buffer_raw :: proc(
 		}
 		return scratch[:], nil
 	case .Zstd:
-		zopts := zstd.Options{
-			max_output_size      = u64(uncomp_len),
-			enforce_output_limit = true,
-			max_window_size      = min(max_decomp, zstd.DEFAULT_MAX_WINDOW_SIZE),
-		}
-		zerr: zstd.Error
-		if zdec != nil {
-			if zdec.st == nil {
-				init_dec, init_err := zstd.decoder_init(allocator)
-				if init_err != .None {
-					return nil, runtime.Allocator_Error.Out_Of_Memory
-				}
-				zdec^ = init_dec
-			}
-			zerr = zstd.decoder_decompress_into(zdec, scratch, raw[8:], zopts)
-		} else {
-			zerr = zstd.decompress_into(scratch, raw[8:], zopts, allocator)
-		}
-		if zerr != .None {
+		zopts := zstd.Options{max_window_size = min(max_decomp, zstd.DEFAULT_MAX_WINDOW_SIZE)}
+		if zerr := zstd.decompress_exact_with(zdec, raw[8:], int(uncomp_len), scratch, allocator, zopts); zerr != .None {
 			if zerr == .Output_Limit_Exceeded || zerr == .Window_Too_Large {
 				return nil, tape.Exceeded{at = raw_off, kind = .Memory}
 			}
@@ -219,12 +164,7 @@ load_buffer_raw :: proc(
 			}
 			return nil, fault_at(raw_off, .Bad_Compression)
 		}
-		if i64(len(scratch^)) != uncomp_len {
-			return nil, fault_at(raw_off, .Bad_Compression)
-		}
 		return scratch[:], nil
-	case .None:
-		return raw, nil
 	}
 	return nil, fault_at(raw_off, .Unsupported_Compression)
 }
@@ -268,6 +208,154 @@ bit_is_valid :: #force_inline proc "contextless" (backing: []u8, span: Buf_Span,
 }
 
 @(private, require_results)
+batches_need_slab :: proc "contextless" (info: ^File_Info, batch_lo, batch_hi: int) -> bool {
+	if info.schema.has_formatted {
+		return true
+	}
+	for bi in batch_lo ..< batch_hi {
+		if info.batches[bi].compression != .None {
+			return true
+		}
+	}
+	return false
+}
+
+@(private, require_results)
+charge_slab_mem :: #force_inline proc "contextless" (slab_len: int, add: u64, budget: tape.Budget, shared_mem: ^u64, at: u64) -> tape.Error {
+	if budget.memory == 0 {
+		return nil
+	}
+	if shared_mem != nil {
+		prev := intrinsics.atomic_add(shared_mem, add)
+		if add > max(u64) - prev || prev + add > budget.memory {
+			return tape.Exceeded{at = at, kind = .Memory}
+		}
+		return nil
+	}
+	if add > budget.memory || u64(slab_len) > budget.memory - add {
+		return tape.Exceeded{at = at, kind = .Memory}
+	}
+	return nil
+}
+
+// Loads/decompresses one column's buffers into `bufs` (mapped onto `src` or appended into `slab`).
+@(private, require_results)
+load_column_buffers :: proc(
+	src: []u8,
+	rb: ^Record_Batch_Meta,
+	co: Col_Offsets,
+	need_slab: bool,
+	slab: ^[dynamic]u8,
+	tmp: ^[dynamic]u8,
+	zdec: ^zstd.Decoder,
+	bufs: []Buf_Span,
+	budget: tape.Budget,
+	max_decomp: u64,
+	allocator: runtime.Allocator,
+	stats: ^Scan_Stats = nil,
+	shared_mem: ^u64 = nil,
+) -> tape.Error {
+	for k in co.buf_lo ..< co.buf_lo + co.buf_n {
+		bdesc := rb.buffers[k]
+		if bdesc.length == 0 {
+			bufs[k] = {}
+			continue
+		}
+		if stats != nil {
+			stats.bytes_touched += u64(bdesc.length)
+		}
+		if rb.compression == .None && !need_slab {
+			bufs[k] = {lo = rb.body_offset + u64(bdesc.offset), n = u64(bdesc.length)}
+		} else {
+			raw := load_buffer_raw(src, rb, k, tmp, max_decomp, allocator, zdec) or_return
+			charge_slab_mem(len(slab^), u64(len(raw)), budget, shared_mem, rb.body_offset) or_return
+			lo := u64(len(slab^))
+			if len(raw) > 0 {
+				if _, serr := append(slab, ..raw); serr != nil {
+					return serr
+				}
+			}
+			bufs[k] = {lo = lo, n = u64(len(raw))}
+		}
+	}
+	return nil
+}
+
+// Loads/decompresses, validates, and (if needed) slab-formats columns of `rb` into `dst`.
+@(private, require_results)
+prepare_batch_columns :: proc(
+	src: []u8,
+	info: ^File_Info,
+	rb: ^Record_Batch_Meta,
+	col_offs: []Col_Offsets,
+	keep_cols: []bool,
+	need_slab: bool,
+	slab: ^[dynamic]u8,
+	tmp: ^[dynamic]u8,
+	zdec: ^zstd.Decoder,
+	dst: ^Batch_Data,
+	budget: tape.Budget,
+	max_decomp: u64,
+	allocator: runtime.Allocator,
+	stats: ^Scan_Stats = nil,
+	check_utf8 := false,
+	lax_utf8 := false,
+	dups := tape.Duplicates.Last,
+	steps: ^u64 = nil,
+	shared_mem: ^u64 = nil,
+) -> tape.Error {
+	for &fld, ci in info.schema.fields {
+		if keep_cols != nil && !keep_cols[ci] {
+			continue
+		}
+		co := col_offs[ci]
+		load_column_buffers(src, rb, co, need_slab, slab, tmp, zdec, dst.bufs, budget, max_decomp, allocator, stats, shared_mem) or_return
+		cur_backing := slab[:] if need_slab else src
+		validate_prepared_field(cur_backing, &fld, dst, co.node_lo, co.buf_lo, check_utf8 = check_utf8, lax_utf8 = lax_utf8, dups = dups, budget = budget, steps = steps, depth = 2, allocator = allocator) or_return
+		if need_slab && field_needs_format(&fld) {
+			format_field_into_slab(cur_backing, slab, &fld, dst, co.node_lo, co.buf_lo, budget, shared_mem) or_return
+		}
+	}
+	return nil
+}
+
+// Maps one uncompressed column's buffers directly onto `src` and validates it (shared by `find` & `records_find`).
+@(private, require_results)
+prepare_single_column_uncompressed :: proc(
+	src: []u8,
+	rb: ^Record_Batch_Meta,
+	fld: ^Field,
+	co: Col_Offsets,
+	bufs: ^[]Buf_Span,
+	lax_utf8: bool,
+	dups: tape.Duplicates,
+	budget: tape.Budget,
+	steps: ^u64,
+	allocator: runtime.Allocator,
+) -> (bd: Batch_Data, err: tape.Error) {
+	if len(bufs^) < len(rb.buffers) {
+		delete(bufs^, allocator)
+		bufs^ = nil
+		bufs^ = alloc_slice(Buf_Span, len(rb.buffers), allocator) or_return
+	}
+	for k in co.buf_lo ..< co.buf_lo + co.buf_n {
+		bdesc := rb.buffers[k]
+		bufs^[k] = {lo = rb.body_offset + u64(bdesc.offset), n = u64(bdesc.length)} if bdesc.length > 0 else {}
+	}
+	bd = Batch_Data{
+		length      = rb.length,
+		body_offset = rb.body_offset,
+		compression = rb.compression,
+		nodes       = rb.nodes,
+		raw_bufs    = rb.buffers,
+		bufs        = bufs^[:len(rb.buffers)],
+	}
+	validate_prepared_field(src, fld, &bd, co.node_lo, co.buf_lo, check_utf8 = !lax_utf8, lax_utf8 = lax_utf8, dups = dups, budget = budget, steps = steps, allocator = allocator) or_return
+	bd.utf8_checked = !lax_utf8
+	return bd, nil
+}
+
+@(private, require_results)
 prepare_batches :: proc(
 	src: []u8,
 	info: ^File_Info,
@@ -282,27 +370,24 @@ prepare_batches :: proc(
 	dups := tape.Duplicates.Last,
 	steps: ^u64 = nil,
 ) -> (out_backing: []u8, out_owns_src: bool, out_bdata: []Batch_Data, out_name_spans: []Buf_Span, err: tape.Error) {
-	need_slab := info.schema.has_formatted
-	if !need_slab {
-		for bi in batch_lo ..< batch_hi {
-			if info.batches[bi].compression != .None {
-				need_slab = true
-				break
-			}
-		}
-	}
-	max_decomp := effective_decomp_limit(budget)
+	need_slab := batches_need_slab(info, batch_lo, batch_hi)
+	max_decomp := tape.effective_decomp_limit(budget)
 
-	bcount := batch_hi - batch_lo
-	bdata, aerr := alloc_slice(Batch_Data, bcount, allocator)
-	if aerr != nil {
-		return nil, false, nil, nil, aerr
-	}
-
+	bdata: []Batch_Data
 	owns_src := false
 	name_spans: []Buf_Span
 	slab: [dynamic]u8
 	slab.allocator = allocator
+	defer if err != nil {
+		for bd in bdata {
+			delete(bd.bufs, allocator)
+		}
+		delete(bdata, allocator)
+		delete(name_spans, allocator)
+		delete(slab)
+	}
+
+	bdata = alloc_slice(Batch_Data, batch_hi - batch_lo, allocator) or_return
 	if need_slab {
 		owns_src = true
 		total_nodes := 0
@@ -310,30 +395,9 @@ prepare_batches :: proc(
 			cn, _ := field_layout_counts(&fld)
 			total_nodes += cn
 		}
-		ns, nerr := alloc_slice(Buf_Span, total_nodes, allocator)
-		if nerr != nil {
-			delete(bdata, allocator)
-			return nil, false, nil, nil, nerr
-		}
-		name_spans = ns
+		name_spans = alloc_slice(Buf_Span, total_nodes, allocator) or_return
 		ni := 0
-		if cerr := copy_all_names(info.schema.fields, &slab, name_spans, &ni, budget); cerr != nil {
-			delete(slab)
-			delete(name_spans, allocator)
-			delete(bdata, allocator)
-			return nil, false, nil, nil, cerr
-		}
-	}
-
-	defer if err != nil {
-		for bd in bdata {
-			delete(bd.bufs, allocator)
-		}
-		delete(bdata, allocator)
-		delete(name_spans, allocator)
-		if owns_src {
-			delete(slab)
-		}
+		copy_all_names(info.schema.fields, &slab, name_spans, &ni, budget) or_return
 	}
 
 	tmp := make([dynamic]u8, allocator)
@@ -355,42 +419,7 @@ prepare_batches :: proc(
 			return nil, false, nil, nil, berr
 		}
 		dst.bufs = bufs
-
-		for &fld, ci in info.schema.fields {
-			if keep_cols != nil && !keep_cols[ci] {
-				continue
-			}
-			co := col_offs[ci]
-			for k in co.buf_lo ..< co.buf_lo + co.buf_n {
-				bdesc := rb.buffers[k]
-				if bdesc.length == 0 {
-					continue
-				}
-				if stats != nil {
-					stats.bytes_touched += u64(bdesc.length)
-				}
-				if rb.compression == .None && !need_slab {
-					dst.bufs[k] = {lo = rb.body_offset + u64(bdesc.offset), n = u64(bdesc.length)}
-				} else {
-					raw := load_buffer_raw(src, rb, k, &tmp, max_decomp, allocator, &zdec) or_return
-					if budget.memory > 0 && u64(len(slab)) + u64(len(raw)) > budget.memory {
-						return nil, false, nil, nil, tape.Exceeded{at = rb.body_offset, kind = .Memory}
-					}
-					lo := u64(len(slab))
-					if len(raw) > 0 {
-						if _, serr := append(&slab, ..raw); serr != nil {
-							return nil, false, nil, nil, serr
-						}
-					}
-					dst.bufs[k] = {lo = lo, n = u64(len(raw))}
-				}
-			}
-			cur_backing := slab[:] if need_slab else src
-			validate_prepared_field(cur_backing, &fld, dst, co.node_lo, co.buf_lo, check_utf8 = check_utf8, lax_utf8 = lax_utf8, dups = dups, budget = budget, steps = steps, depth = 2, allocator = allocator) or_return
-			if need_slab && field_needs_format(&fld) {
-				format_field_into_slab(&slab, &fld, dst, co.node_lo, co.buf_lo, budget) or_return
-			}
-		}
+		prepare_batch_columns(src, info, rb, col_offs, keep_cols, need_slab, &slab, &tmp, &zdec, dst, budget, max_decomp, allocator, stats, check_utf8, lax_utf8, dups, steps) or_return
 	}
 
 	backing: []u8
@@ -416,9 +445,7 @@ prepare_batches :: proc(
 @(private = "file", require_results)
 copy_all_names :: proc(fields: []Field, slab: ^[dynamic]u8, out_spans: []Buf_Span, ni: ^int, budget: tape.Budget) -> tape.Error {
 	for &f in fields {
-		if budget.memory > 0 && u64(len(slab^)) + u64(len(f.name)) > budget.memory {
-			return tape.Exceeded{at = f.name_lo, kind = .Memory}
-		}
+		charge_slab_mem(len(slab^), u64(len(f.name)), budget, nil, f.name_lo) or_return
 		lo := u64(len(slab^))
 		if len(f.name) > 0 {
 			if _, aerr := append(slab, ..transmute([]u8)f.name); aerr != nil {

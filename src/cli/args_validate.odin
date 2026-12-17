@@ -329,7 +329,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		return strings.clone("--socket, --stdio, --max-cache, --max-request-bytes, --idle-timeout, --conn-timeout, --request-timeout, --max-conns, and --allow-files only apply to serve", a)
 	}
 	if cmd == .Serve {
-		if !o.serve_stdio && !serve_platform_supported() {
+		if !o.serve_stdio && !SERVE_PLATFORM_SUPPORTED {
 			return strings.clone("serve --socket is only supported on Unix (domain sockets) and Windows (named pipes); use --stdio instead", a)
 		}
 		if o.non_serve_flag_seen {

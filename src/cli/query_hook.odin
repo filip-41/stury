@@ -196,7 +196,19 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 				hc.has_open_err = true
 				continue
 			}
-			_ = byte_stream_strip_leading_bom(&bs)
+			if berr := byte_stream_strip_leading_bom(&bs); berr != nil {
+				byte_stream_close(&bs)
+				_ = report_stdin_read_err(hc.osink, hc.stderr_w, berr)
+				hc.has_open_err = true
+				continue
+			}
+			if bs.budget_exceeded {
+				byte_stream_close(&bs)
+				if !hc.quiet_parse_err { _ = report_stream_mem_budget(hc.osink, hc.stderr_w) }
+				hc.open_err_msg = strings.clone("memory limit exceeded", hc.alloc)
+				hook_ctx_close_file(hc)
+				return false
+			}
 			if hc.pipe_buf.allocator.procedure == nil { hc.pipe_buf = make([dynamic]u8, 0, 1024, hc.alloc) }
 			hc.raw_stream, hc.stream_open, hc.pipe_json, hc.pipe_lines_prev, hc.pipe_col_prev = bs, true, true, 0, 0
 			hc.file_path, hc.line_number, hc.cur_spec, hc.cur_framing, hc.cur_tabular = disp, 0, sp, fr, false
@@ -326,6 +338,12 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				}
 				line: string
 				has, had_nl, err := byte_stream_next_raw_line(&hc.raw_stream, &line)
+				if hc.raw_stream.budget_exceeded {
+					if !hc.quiet_parse_err { _ = report_stream_mem_budget(hc.osink, hc.stderr_w) }
+					_ = query.fail(h, .Memory, .None)
+					hook_ctx_close_file(hc)
+					return query.NULL, true, .Error
+				}
 				if err != nil {
 					raw_p := hc.paths[hc.file_idx - 1] if hc.file_idx > 0 && hc.file_idx <= len(hc.paths) else hc.file_path
 					emsg := format_os_error(err)
@@ -388,6 +406,12 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 		}
 		if hc.pipe_json {
 			has, start_line, start_col, rerr := byte_stream_next_json_value(&hc.raw_stream, &hc.pipe_buf, &hc.pipe_lines_prev, &hc.pipe_col_prev)
+			if hc.raw_stream.budget_exceeded {
+				if !hc.quiet_parse_err { _ = report_stream_mem_budget(hc.osink, hc.stderr_w) }
+				_ = query.fail(h, .Memory, .None)
+				hook_ctx_close_file(hc)
+				return query.NULL, true, .Error
+			}
 			if rerr != nil {
 				hook_raise_msg(h, format_os_error(rerr))
 				hook_ctx_close_file(hc)

@@ -29,8 +29,8 @@ Direct_Event :: struct {
 	rec:        tape.Record,
 }
 
-@(private = "file")
-Direct_Chunk_Slot :: struct #align(tape.CACHE_LINE) {
+@(private)
+Direct_Slot :: struct #align(tape.CACHE_LINE) {
 	buf:          [dynamic]u8,
 	events:       [dynamic]Direct_Event,
 	scratch:      [dynamic]u8,
@@ -38,13 +38,42 @@ Direct_Chunk_Slot :: struct #align(tape.CACHE_LINE) {
 	emitted_rows: u64,
 	has_last:     bool,
 	last_falsy:   bool,
+	wrong_kind:   bool,
 	err:          Exec_Error,
 	read_err:     tape.Error,
 	write_err:    write.Error,
 }
 
+@(private)
+direct_slots_make :: proc(n: int, alloc, buf_alloc: runtime.Allocator, with_events := true) -> ([]Direct_Slot, runtime.Allocator_Error) {
+	slots, err := make([]Direct_Slot, n, alloc)
+	if err != nil {
+		return nil, err
+	}
+	if buf_alloc.procedure != nil {
+		for &s in slots {
+			s.buf.allocator = buf_alloc
+			s.scratch.allocator = buf_alloc
+			if with_events {
+				s.events.allocator = buf_alloc
+			}
+		}
+	}
+	return slots, nil
+}
+
+@(private)
+direct_slots_destroy :: proc(slots: []Direct_Slot, alloc: runtime.Allocator) {
+	for &s in slots {
+		delete(s.buf)
+		delete(s.events)
+		delete(s.scratch)
+	}
+	delete(slots, alloc)
+}
+
 @(private = "file")
-reset_direct_slot :: proc(s: ^Direct_Chunk_Slot) {
+reset_direct_slot :: proc(s: ^Direct_Slot) {
 	ops_build.reset_buf_capped(&s.buf)
 	clear(&s.events)
 	ops_build.reset_buf_capped(&s.scratch)
@@ -52,9 +81,43 @@ reset_direct_slot :: proc(s: ^Direct_Chunk_Slot) {
 	s.emitted_rows = 0
 	s.has_last = false
 	s.last_falsy = false
+	s.wrong_kind = false
 	s.err = .None
 	s.read_err = nil
 	s.write_err = nil
+}
+
+@(private)
+emit_direct_slice :: #force_inline proc(
+	bytes: []u8,
+	count: u64,
+	has_last, last_falsy: bool,
+	need_header: bool,
+	header_emitted: ^bool,
+	hdr_buf: ^[dynamic]u8,
+	pr: ^query.Projection_Template,
+	hdr_names: []string,
+	opts: ^Exec_Options,
+	res: ^Exec_Result,
+) -> bool {
+	if len(bytes) == 0 && count == 0 {
+		return true
+	}
+	hok, herr := emit_direct_header(need_header, header_emitted, hdr_buf, pr, opts.direct_out, opts.direct_append_nl, opts.emit, &res.emitted, hdr_names)
+	if !hok {
+		finish_projected_error(res, herr, false)
+		return false
+	}
+	if !emit_bytes(opts.emit, bytes) {
+		res.err = .Stopped
+		return false
+	}
+	res.emitted += count
+	if has_last {
+		res.has_last = true
+		res.last_falsy = last_falsy
+	}
+	return true
 }
 
 @(private)
@@ -66,7 +129,6 @@ exec_direct_coarse_parallel :: proc(
 	pr: ^query.Projection_Template,
 	dem: ^tape.Demand,
 	need_header: bool,
-	dsv_infer: bool,
 	dups: tape.Duplicates,
 	obj_prefixes: [][]u8,
 	opts: ^Exec_Options,
@@ -92,12 +154,11 @@ exec_direct_coarse_parallel :: proc(
 		pr:              ^query.Projection_Template,
 		dem:             ^tape.Demand,
 		need_header:     bool,
-		dsv_infer:       bool,
 		dups:            tape.Duplicates,
 		obj_prefixes:    [][]u8,
 		use_arena:       bool,
 		opts:            ^Exec_Options,
-		slots:           []Direct_Chunk_Slot,
+		slots:           []Direct_Slot,
 		alloc_wrap:      hook.Locked_Allocator,
 		scratch_wrap:    hook.Locked_Allocator,
 		locked_scratch:  runtime.Allocator,
@@ -116,7 +177,6 @@ exec_direct_coarse_parallel :: proc(
 		pr           = pr,
 		dem          = dem,
 		need_header  = need_header,
-		dsv_infer    = dsv_infer,
 		dups         = dups,
 		obj_prefixes = obj_prefixes,
 		use_arena    = use_arena,
@@ -126,23 +186,11 @@ exec_direct_coarse_parallel :: proc(
 	job.locked_scratch = locked_scratch_init(&job.alloc_wrap, &job.scratch_wrap, ro.scratch)
 	lalloc := hook.locked_allocator(&job.alloc_wrap)
 
-	slots, serr := make([]Direct_Chunk_Slot, pipe.window, opts.allocator)
+	slots, serr := direct_slots_make(pipe.window, opts.allocator, lalloc)
 	if serr != nil {
 		return {err = .No_Memory, read_err = serr}, true
 	}
-	for &s in slots {
-		s.buf.allocator = lalloc
-		s.events.allocator = lalloc
-		s.scratch.allocator = lalloc
-	}
-	defer {
-		for &s in slots {
-			delete(s.buf)
-			delete(s.events)
-			delete(s.scratch)
-		}
-		delete(slots, opts.allocator)
-	}
+	defer direct_slots_destroy(slots, opts.allocator)
 	job.slots = slots
 	job.hdr_buf.allocator = opts.allocator
 	defer delete(job.hdr_buf)
@@ -151,11 +199,8 @@ exec_direct_coarse_parallel :: proc(
 		j := (^Direct_Job)(ctx)
 		slot := &j.slots[slot_idx]
 		want_cap := max(int(c.hi - c.lo) / 2, 256)
-		if cap(slot.buf) < want_cap {
-			if rerr := non_zero_reserve(&slot.buf, want_cap); rerr != nil {
-				slot.err, slot.read_err = .No_Memory, rerr
-				return true
-			}
+		if !reserve_slot_buf(&slot.buf, want_cap, &slot.err, &slot.read_err) {
+			return true
 		}
 
 		chunk_ro := chunk_read_opts(j.ro, j.locked_scratch, chunk_alloc, j.use_arena)
@@ -169,9 +214,16 @@ exec_direct_coarse_parallel :: proc(
 		flushed := 0
 		pending_rows, pending_recs := u64(0), u64(0)
 		pending_has_last, pending_falsy := false, false
-		flush_pending :: proc(slot: ^Direct_Chunk_Slot, flushed: ^int, rows, recs: ^u64, p_has, p_falsy: ^bool) -> bool {
-			if len(slot.buf) > flushed^ || recs^ > 0 {
-				if _, aerr := append(&slot.events, Direct_Event{
+		push_direct_event :: proc(slot: ^Direct_Slot, ev: Direct_Event) -> bool {
+			if _, aerr := append(&slot.events, ev); aerr != nil {
+				slot.err, slot.read_err = .No_Memory, aerr
+				return false
+			}
+			return true
+		}
+		flush_pending :: proc(slot: ^Direct_Slot, flushed: ^int, rows, recs: ^u64, p_has, p_falsy: ^bool) -> bool {
+			if len(slot.buf) > flushed^ || rows^ > 0 || recs^ > 0 {
+				push_direct_event(slot, {
 					kind       = .Emit_Slice,
 					off        = flushed^,
 					sz         = len(slot.buf) - flushed^,
@@ -179,10 +231,7 @@ exec_direct_coarse_parallel :: proc(
 					recs       = recs^,
 					has_last   = p_has^,
 					last_falsy = p_falsy^,
-				}); aerr != nil {
-					slot.err, slot.read_err = .No_Memory, aerr
-					return false
-				}
+				}) or_return
 				flushed^, rows^, recs^ = len(slot.buf), 0, 0
 				p_has^, p_falsy^ = false, false
 			}
@@ -192,7 +241,6 @@ exec_direct_coarse_parallel :: proc(
 		row_cfg := Direct_Row_Cfg{
 			pr           = j.pr,
 			mode         = j.opts.direct_out,
-			dsv_infer    = j.dsv_infer,
 			dups         = j.dups,
 			append_nl    = j.opts.direct_append_nl,
 			alloc        = chunk_alloc,
@@ -208,11 +256,8 @@ exec_direct_coarse_parallel :: proc(
 			for i in 0 ..< n {
 				r_info := adjust_rec_offset(out_recs[i], base_off)
 				if r_info.err != nil {
-					if !flush_pending(slot, &flushed, &pending_rows, &pending_recs, &pending_has_last, &pending_falsy) {
-						return slot.err != .None
-					}
-					if _, aerr := append(&slot.events, Direct_Event{kind = .Bad_Record, rec = r_info}); aerr != nil {
-						slot.err, slot.read_err = .No_Memory, aerr
+					if !flush_pending(slot, &flushed, &pending_rows, &pending_recs, &pending_has_last, &pending_falsy) ||
+					   !push_direct_event(slot, {kind = .Bad_Record, rec = r_info}) {
 						return true
 					}
 					continue
@@ -220,15 +265,12 @@ exec_direct_coarse_parallel :: proc(
 				row_start := len(slot.buf)
 				row_count := u64(0)
 				row_falsy := false
-				at_start := chunk_idx == 0 && slot.records == 0 && !j.need_header
+				at_start := chunk_idx == 0 && slot.emitted_rows == 0 && !j.need_header
 				wrong, werr := format_projected_row(&row_cfg, &docs[i], at_start, &slot.buf, &slot.scratch, &row_count, &row_falsy)
 				if wrong {
 					resize(&slot.buf, row_start)
-					if !flush_pending(slot, &flushed, &pending_rows, &pending_recs, &pending_has_last, &pending_falsy) {
-						return slot.err != .None
-					}
-					if _, aerr := append(&slot.events, Direct_Event{kind = .Wrong_Kind, rec = r_info}); aerr != nil {
-						slot.err, slot.read_err = .No_Memory, aerr
+					if !flush_pending(slot, &flushed, &pending_rows, &pending_recs, &pending_has_last, &pending_falsy) ||
+					   !push_direct_event(slot, {kind = .Wrong_Kind, rec = r_info}) {
 						return true
 					}
 					continue
@@ -245,28 +287,23 @@ exec_direct_coarse_parallel :: proc(
 					if row_count == 0 {
 						resize(&slot.buf, row_start)
 					}
-					if len(slot.events) > 0 {
-						_ = flush_pending(slot, &flushed, &pending_rows, &pending_recs, &pending_has_last, &pending_falsy)
+					if len(slot.events) > 0 && !flush_pending(slot, &flushed, &pending_rows, &pending_recs, &pending_has_last, &pending_falsy) {
+						return true
 					}
-					if aerr, is_a := werr.(runtime.Allocator_Error); is_a {
-						slot.err, slot.read_err = .No_Memory, aerr
-					} else {
-						slot.err, slot.write_err = .Write_Error, werr
-					}
+					classify_write_err(werr, &slot.err, &slot.read_err, &slot.write_err)
 					return true
 				}
 				if !j.opts.coalesce_emit && !flush_pending(slot, &flushed, &pending_rows, &pending_recs, &pending_has_last, &pending_falsy) {
-					return slot.err != .None
+					return true
 				}
 			}
 		}
 		if len(slot.events) > 0 && !flush_pending(slot, &flushed, &pending_rows, &pending_recs, &pending_has_last, &pending_falsy) {
-			return slot.err != .None
+			return true
 		}
 		if lr.err != nil {
 			err_v := adjust_err_offset(lr.err, base_off)
-			slot.err = .No_Memory if is_alloc_err(err_v) else .Read_Error
-			slot.read_err = err_v
+			slot.err, slot.read_err = tape_err_kind(err_v), err_v
 		}
 		return slot.err != .None
 	}
@@ -276,26 +313,13 @@ exec_direct_coarse_parallel :: proc(
 		slot := &j.slots[slot_idx]
 		o := j.opts
 		r := &j.res
-		if !j.need_header && (o.direct_out == .Csv || o.direct_out == .Tsv) && r.emitted == 0 && chunk_idx > 0 && len(slot.buf) >= 3 && spell.bom_length(slot.buf[:]) > 0 {
+		if !j.need_header && (o.direct_out == .Csv || o.direct_out == .Tsv) && r.emitted == 0 && chunk_idx > 0 && spell.bom_length(slot.buf[:]) > 0 {
 			j.fallback_serial = true
 			return false, false
 		}
 		if len(slot.events) == 0 {
-			if len(slot.buf) > 0 {
-				hok, herr := emit_direct_header(j.need_header, &j.header_emitted, &j.hdr_buf, j.pr, o.direct_out, o.direct_append_nl, o.emit, &r.emitted)
-				if !hok {
-					finish_projected_error(r, herr, false)
-					return false, false
-				}
-				if !emit_bytes(o.emit, slot.buf[:]) {
-					r.err = .Stopped
-					return false, false
-				}
-				r.emitted += slot.emitted_rows
-				if slot.has_last {
-					r.has_last = true
-					r.last_falsy = slot.last_falsy
-				}
+			if !emit_direct_slice(slot.buf[:], slot.emitted_rows, slot.has_last, slot.last_falsy, j.need_header, &j.header_emitted, &j.hdr_buf, j.pr, nil, o, r) {
+				return false, false
 			}
 			r.records += slot.records
 		} else {
@@ -303,21 +327,8 @@ exec_direct_coarse_parallel :: proc(
 				switch ev.kind {
 				case .Emit_Slice:
 					r.records += ev.recs
-					if ev.sz > 0 {
-						hok, herr := emit_direct_header(j.need_header, &j.header_emitted, &j.hdr_buf, j.pr, o.direct_out, o.direct_append_nl, o.emit, &r.emitted)
-						if !hok {
-							finish_projected_error(r, herr, false)
-							return false, false
-						}
-						if !emit_bytes(o.emit, slot.buf[ev.off:][:ev.sz]) {
-							r.err = .Stopped
-							return false, false
-						}
-						r.emitted += ev.count
-						if ev.has_last {
-							r.has_last = true
-							r.last_falsy = ev.last_falsy
-						}
+					if !emit_direct_slice(slot.buf[ev.off:][:ev.sz], ev.count, ev.has_last, ev.last_falsy, j.need_header, &j.header_emitted, &j.hdr_buf, j.pr, nil, o, r) {
+						return false, false
 					}
 				case .Bad_Record:
 					if !handle_bad_record(o, j.src, ev.rec, r) {

@@ -51,7 +51,7 @@ jb_u64 :: proc(b: ^[dynamic]u8, v: u64) -> runtime.Allocator_Error {
 	return jb_str(b, string(tmp[:k]))
 }
 
-@(optimization_mode = "favor_size")
+@(private = "file", optimization_mode = "favor_size")
 jb_bool :: proc(b: ^[dynamic]u8, v: bool) -> runtime.Allocator_Error {
 	return jb_str(b, "true" if v else "false")
 }
@@ -97,7 +97,7 @@ jb_json_string_len :: proc "contextless" (s: string) -> u64 {
 		if b < 0x80 {
 			switch b {
 			case '"', '\\', '\b', '\f', '\n', '\r', '\t': total += 2
-			case: total += 6 if b < 0x20 else 1
+			case: total += 6 if (b < 0x20 || b == 0x7f) else 1
 			}
 			i += 1
 			continue
@@ -136,7 +136,7 @@ jb_field_opt_str :: proc(b: ^[dynamic]u8, first: ^bool, key: string, has: bool, 
 	return jb_json_string(b, val) if has else jb_str(b, "null")
 }
 
-@(optimization_mode = "favor_size")
+@(private = "file", optimization_mode = "favor_size")
 jb_field_i64 :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: i64) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	return jb_i64(b, val)
@@ -154,7 +154,7 @@ jb_field_u64 :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: u64) -> ru
 	return jb_u64(b, val)
 }
 
-@(optimization_mode = "favor_size")
+@(private = "file", optimization_mode = "favor_size")
 jb_field_bool :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: bool) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	return jb_bool(b, val)
@@ -227,7 +227,7 @@ SHEET_STATE_NAMES := [sheet.Sheet_State]string {
 }
 
 @(private = "file", optimization_mode = "favor_size")
-enum_name :: proc "contextless" (tbl: ^[$E]string, v: E, fallback: string) -> string {
+enum_name :: proc "contextless" (tbl: ^$A, v: $E, fallback: string) -> string {
 	idx := int(v)
 	if idx >= 0 && idx < len(tbl) {
 		if s := tbl[v]; len(s) > 0 { return s }
@@ -236,21 +236,12 @@ enum_name :: proc "contextless" (tbl: ^[$E]string, v: E, fallback: string) -> st
 }
 
 @(private = "file", optimization_mode = "favor_size")
-parquet_enc_name :: proc "contextless" (enc: parquet.Encoding) -> string {
-	idx := int(enc)
-	if idx >= 0 && idx < len(PARQUET_ENC_NAMES) {
-		if s := PARQUET_ENC_NAMES[enc]; len(s) > 0 { return s }
-	}
-	return "UNKNOWN"
-}
-
-@(private = "file", optimization_mode = "favor_size")
 jb_parquet_encodings :: proc(b: ^[dynamic]u8, first: ^bool, encs: []parquet.Encoding) -> runtime.Allocator_Error {
 	jb_key(b, first, "encodings") or_return
 	jb_byte(b, '[') or_return
 	for enc, ei in encs {
 		if ei > 0 { jb_byte(b, ',') or_return }
-		jb_json_string(b, parquet_enc_name(enc)) or_return
+		jb_json_string(b, enum_name(&PARQUET_ENC_NAMES, enc, "UNKNOWN")) or_return
 	}
 	return jb_byte(b, ']')
 }
@@ -274,7 +265,7 @@ inspect_parquet_json :: proc(
 	jb_field_i64(b, &first, "format_version", i64(info.format_version)) or_return
 	jb_field_opt_str(b, &first, "created_by", len(info.created_by) > 0, info.created_by) or_return
 	jb_field_i64(b, &first, "num_rows", info.num_rows) or_return
-	jb_field_i64(b, &first, "num_row_groups", i64(info.num_row_groups)) or_return
+	jb_field_i64(b, &first, "num_row_groups", i64(len(info.row_groups))) or_return
 	jb_field_i64(b, &first, "total_compressed_bytes", info.total_compressed_bytes) or_return
 	jb_field_i64(b, &first, "total_uncompressed_bytes", info.total_uncompressed_bytes) or_return
 
@@ -307,7 +298,7 @@ inspect_parquet_json :: proc(
 		if rgi > 0 { jb_byte(b, ',') or_return }
 		jb_byte(b, '{') or_return
 		rf := true
-		jb_field_i64(b, &rf, "index", i64(rg.index)) or_return
+		jb_field_i64(b, &rf, "index", i64(rgi)) or_return
 		jb_field_i64(b, &rf, "num_rows", rg.num_rows) or_return
 		jb_field_i64(b, &rf, "compressed_bytes", rg.compressed_size) or_return
 		jb_field_i64(b, &rf, "uncompressed_bytes", rg.total_byte_size) or_return
@@ -317,7 +308,7 @@ inspect_parquet_json :: proc(
 			if cci > 0 { jb_byte(b, ',') or_return }
 			jb_byte(b, '{') or_return
 			ccf := true
-			jb_field_str(b, &ccf, "path", cc.path) or_return
+			jb_field_str(b, &ccf, "path", info.columns[cci].path if cci < len(info.columns) else "") or_return
 			jb_field_str(b, &ccf, "physical_type", enum_name(&PARQUET_PHYS_NAMES, cc.phys_type, "UNKNOWN")) or_return
 			jb_field_str(b, &ccf, "codec", enum_name(&PARQUET_CODEC_NAMES, cc.codec, "UNKNOWN")) or_return
 			jb_parquet_encodings(b, &ccf, cc.encodings) or_return
@@ -365,7 +356,7 @@ inspect_arrow_json :: proc(
 	jb_open_inspect(b, &first, file_label, "arrow" if info.is_file else "arrow:stream", len(src)) or_return
 	jb_field_bool(b, &first, "is_file", info.is_file) or_return
 	jb_field_i64(b, &first, "num_rows", info.num_rows) or_return
-	jb_field_i64(b, &first, "num_batches", i64(info.num_batches)) or_return
+	jb_field_i64(b, &first, "num_batches", i64(len(info.batches))) or_return
 
 	jb_key(b, &first, "columns") or_return
 	jb_byte(b, '[') or_return
@@ -388,7 +379,7 @@ inspect_arrow_json :: proc(
 		if bi > 0 { jb_byte(b, ',') or_return }
 		jb_byte(b, '{') or_return
 		bf := true
-		jb_field_i64(b, &bf, "index", i64(rb.index)) or_return
+		jb_field_i64(b, &bf, "index", i64(bi)) or_return
 		jb_field_i64(b, &bf, "num_rows", rb.num_rows) or_return
 		jb_field_u64(b, &bf, "body_length", rb.body_length) or_return
 		jb_field_str(b, &bf, "compression", enum_name(&ARROW_CODEC_NAMES, rb.compression, "unknown")) or_return
@@ -573,33 +564,6 @@ inspect_dsv_json :: proc(
 	if !has_header && num_cols == 0 && rec.width > 0 {
 		num_cols = rec.width
 	}
-	if !has_header && num_cols == 0 && num_rows > 0 {
-		rec0 := dsv.records_open(src, .Lines, sp, opts)
-		defer tape.destroy_records(&rec0)
-		r1: [1]tape.Record
-		a1: [1]tape.Span_Answer
-		if dsv.records_find(&rec0, nil, r1[:], a1[:], allocator = allocator) > 0 {
-			if rec0.width > 0 {
-				num_cols = rec0.width
-			} else if r1[0].hi > r1[0].lo && r1[0].hi <= u64(len(src)) {
-				rdoc, rerr := dsv.build(src[r1[0].lo:r1[0].hi], sp, opts, allocator)
-				if rerr == nil {
-					defer tape.destroy_document(&rdoc)
-					rr := tape.Reader{doc = &rdoc}
-					if row0, rp := tape.element(rr, tape.ROOT, 0); rp == .Found {
-						cnt, lp, lerr := tape.length(rr, row0, allocator)
-						if lerr != nil { return lerr }
-						if lp == .Found { num_cols = int(cnt) }
-					}
-				} else if _, is_ae := rerr.(runtime.Allocator_Error); is_ae {
-					return rerr
-				}
-			}
-		}
-		if _, is_ae := rec0.err.(runtime.Allocator_Error); is_ae {
-			return rec0.err
-		}
-	}
 
 	fmt_name := "csv" if sp == .Csv else ("tsv" if sp == .Tsv else "dsv")
 	delim_bytes := [1]u8{delim}
@@ -671,12 +635,10 @@ inspect_doc_max_depth :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> 
 
 @(private = "file")
 Inspect_Root_Meta :: struct {
-	has_doc:    bool,
-	root_kind:  tape.Kind,
-	has_rows:   bool,
-	num_rows:   u64,
-	keys:       [dynamic]string,
-	columns:    [dynamic]string,
+	root_kind: tape.Kind,
+	num_rows:  u64,
+	keys:      [dynamic]string,
+	columns:   [dynamic]string,
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -709,7 +671,6 @@ inspect_collect_obj_keys :: proc(dst: ^[dynamic]string, r: tape.Reader, obj: tap
 
 @(private = "file", optimization_mode = "favor_size")
 inspect_collect_root_meta :: proc(m: ^Inspect_Root_Meta, doc: ^tape.Document, alloc: runtime.Allocator) -> runtime.Allocator_Error {
-	m.has_doc = true
 	if len(doc.nodes) == 0 {
 		m.root_kind = .Null
 		return nil
@@ -721,7 +682,6 @@ inspect_collect_root_meta :: proc(m: ^Inspect_Root_Meta, doc: ^tape.Document, al
 	if m.root_kind == .Array {
 		cnt, _, lerr := tape.length(r, tape.ROOT, alloc)
 		if lerr != nil { return lerr }
-		m.has_rows = true
 		m.num_rows = u64(cnt)
 		if elem0, ep := tape.element(r, tape.ROOT, 0); ep == .Found && doc.nodes[elem0].kind == .Object {
 			return inspect_collect_obj_keys(&m.columns, r, elem0, &decode_scratch, alloc)
@@ -767,45 +727,33 @@ inspect_generic_json :: proc(
 		if entry.family == .Yaml && framing == .Single {
 			tf = .Concatenated
 		}
-		dem, dem_owned, dem_err := prepare_demand(nil, true, allocator)
-		if dem_err != nil { return dem_err }
-		defer if dem_owned { tape.destroy_demand(&dem) }
-
-		recs, oerr := records_open(src, spec, tf, opts, nil, allocator)
-		if oerr != nil { return oerr }
-		defer tape.destroy_records(recs)
-
-		batch_r: [16]tape.Record
-		batch_d: [16]tape.Document
-		for {
-			n := tape.records_scan(recs, &dem, batch_r[:], batch_d[:], allocator = allocator)
-			for i in 0 ..< n {
-				if batch_r[i].err != nil {
-					rerr := batch_r[i].err
-					for j in i ..< n { tape.destroy_document(&batch_d[j]) }
-					return rerr
-				}
-				d := &batch_d[i]
-				if num_docs == 0 {
-					if merr := inspect_collect_root_meta(&meta, d, allocator); merr != nil {
-						for j in i ..< n { tape.destroy_document(&batch_d[j]) }
-						return merr
-					}
-				}
-				num_docs += 1
-				total_nodes += u64(len(d.nodes))
-				present += d.present
-				dd, derr := inspect_doc_max_depth(d, allocator)
-				if derr != nil {
-					for j in i ..< n { tape.destroy_document(&batch_d[j]) }
-					return derr
-				}
-				if dd > max_depth { max_depth = dd }
-				tape.destroy_document(d)
-			}
-			if recs.err != nil { return recs.err }
-			if n == 0 { break }
+		Scan_Ctx :: struct {
+			meta:        ^Inspect_Root_Meta,
+			num_docs:    ^u64,
+			total_nodes: ^u64,
+			max_depth:   ^int,
+			present:     ^tape.Facts,
+			alloc:       runtime.Allocator,
 		}
+		sctx := Scan_Ctx{&meta, &num_docs, &total_nodes, &max_depth, &present, allocator}
+		on_doc :: proc(raw: rawptr, d: ^tape.Document) -> (stop: bool, err: tape.Error) {
+			c := (^Scan_Ctx)(raw)
+			if c.num_docs^ == 0 {
+				if merr := inspect_collect_root_meta(c.meta, d, c.alloc); merr != nil {
+					return false, merr
+				}
+			}
+			c.num_docs^ += 1
+			c.total_nodes^ += u64(len(d.nodes))
+			c.present^ += d.present
+			dd, derr := inspect_doc_max_depth(d, c.alloc)
+			if derr != nil {
+				return false, derr
+			}
+			if dd > c.max_depth^ { c.max_depth^ = dd }
+			return false, nil
+		}
+		scan_all_records(src, spec, tf, opts, allocator, &sctx, on_doc) or_return
 	} else {
 		doc, berr := build(src, spec, opts, allocator)
 		if berr != nil { return berr }
@@ -824,15 +772,15 @@ inspect_generic_json :: proc(
 	first: bool
 	jb_open_inspect(b, &first, file_label, fmt_name, len(src)) or_return
 	jb_field_u64(b, &first, "num_documents", num_docs) or_return
-	jb_field_str(b, &first, "root_kind", enum_name(&INSPECT_KIND_NAMES, meta.root_kind, "unknown") if meta.has_doc else "empty") or_return
+	jb_field_str(b, &first, "root_kind", enum_name(&INSPECT_KIND_NAMES, meta.root_kind, "unknown") if num_docs > 0 else "empty") or_return
 	jb_field_u64(b, &first, "node_count", total_nodes) or_return
 	jb_field_u64(b, &first, "max_depth", u64(max_depth)) or_return
-	if meta.has_rows {
+	if num_docs > 0 && meta.root_kind == .Array {
 		jb_field_u64(b, &first, "num_rows", meta.num_rows) or_return
 		if len(meta.columns) > 0 {
 			jb_field_str_array(b, &first, "columns", meta.columns[:]) or_return
 		}
-	} else if meta.has_doc && meta.root_kind == .Object {
+	} else if num_docs > 0 && meta.root_kind == .Object {
 		jb_field_str_array(b, &first, "keys", meta.keys[:]) or_return
 	}
 	jb_key(b, &first, "facts") or_return
@@ -867,6 +815,13 @@ inspect_to_json :: proc(
 	if !ok {
 		return nil, tape.Error(tape.Bad_Option{"spec"})
 	}
+	if !allow_generic {
+		#partial switch _ in spec {
+		case parquet.Spec, arrow.Spec, sheet.Spec, dsv.Spec:
+		case:
+			return nil, Inspect_Unsupported{format_name = entry.name}
+		}
+	}
 	buf := make([dynamic]u8, 0, 512, allocator)
 	defer if err != nil {
 		delete(buf)
@@ -883,9 +838,6 @@ inspect_to_json :: proc(
 	case dsv.Spec:
 		terr = inspect_dsv_json(&buf, src, s, opts, file_label, allocator)
 	case:
-		if !allow_generic {
-			return nil, Inspect_Unsupported{format_name = entry.name}
-		}
 		terr = inspect_generic_json(&buf, src, entry, spec, framing, opts, file_label, allocator)
 	}
 	if terr != nil {

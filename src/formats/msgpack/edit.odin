@@ -14,10 +14,6 @@ import ops_write "stury:lib/ops/write"
 // `.Base_Ref`, structural deltas, reorder validation, cross-spec `.Compact` upgrades, and incremental splicing.
 
 Overlay :: edit.Overlay
-Handle :: edit.Handle
-Edit_Options :: edit.Options
-Edit_Error :: edit.Error
-Commit_Result :: edit.Commit_Result
 
 edit_init :: edit.init
 edit_destroy :: edit.destroy
@@ -25,11 +21,11 @@ edit_destroy :: edit.destroy
 commit :: proc(
 	ov: ^Overlay,
 	spec: Maybe(Spec) = nil,
-	opts := Edit_Options{},
+	opts := edit.Options{},
 	allocator := context.allocator,
 ) -> (
-	res: Commit_Result,
-	err: Edit_Error,
+	res: edit.Commit_Result,
+	err: edit.Error,
 ) {
 	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
 	same_family := ov != nil && ov.base != nil && read_as_msgpack(ov.base)
@@ -63,12 +59,12 @@ commit :: proc(
 commit_document :: proc(
 	ov: ^Overlay,
 	spec: Maybe(Spec) = nil,
-	opts := Edit_Options{},
+	opts := edit.Options{},
 	allocator := context.allocator,
 ) -> (
 	doc: tape.Document,
-	res: Commit_Result,
-	err: Edit_Error,
+	res: edit.Commit_Result,
+	err: edit.Error,
 ) {
 	resolved := edit.resolve_spec(ov, spec, opts, ID) or_return
 	res = commit(ov, resolved, opts, allocator) or_return
@@ -106,7 +102,7 @@ msgpack_head_len :: proc "contextless" (src: []u8, at: u64) -> u64 {
 }
 
 @(private = "file")
-msgpack_put_head :: proc(data: rawptr, is_obj: bool, count: u64, dst: ^[dynamic]u8) -> Edit_Error {
+msgpack_put_head :: proc(data: rawptr, is_obj: bool, count: u64, dst: ^[dynamic]u8) -> edit.Error {
 	_ = data
 	if count > u64(max(u32)) {
 		return edit.refuse(.Unspellable_Value, "container exceeds MessagePack max count")
@@ -118,7 +114,7 @@ msgpack_put_head :: proc(data: rawptr, is_obj: bool, count: u64, dst: ^[dynamic]
 }
 
 @(private = "file")
-msgpack_put_key :: proc(data: rawptr, key: string, node: tape.Node_Index, dst: ^[dynamic]u8) -> Edit_Error {
+msgpack_put_key :: proc(data: rawptr, key: string, node: tape.Node_Index, dst: ^[dynamic]u8) -> edit.Error {
 	_ = data
 	return append_msgpack_str(dst, key, node)
 }
@@ -132,7 +128,7 @@ msgpack_check_container_tags :: proc(
 	tags_lo, item_lo: u64,
 	dropped: ^tape.Facts,
 	dst: ^[dynamic]u8,
-) -> Edit_Error {
+) -> edit.Error {
 	_ = data
 	_ = tags_lo
 	_ = item_lo
@@ -156,7 +152,7 @@ msgpack_check_container_tags :: proc(
 }
 
 @(private = "file")
-msgpack_put_base_key :: proc(data: rawptr, doc: ^tape.Document, base_key: tape.Node_Index, dropped: ^tape.Facts, dst: ^[dynamic]u8) -> Edit_Error {
+msgpack_put_base_key :: proc(data: rawptr, doc: ^tape.Document, base_key: tape.Node_Index, dropped: ^tape.Facts, dst: ^[dynamic]u8) -> edit.Error {
 	cc := (^Edit_Ctx)(data)
 	bnode := doc.nodes[base_key]
 	is_mp := read_as_msgpack(doc)
@@ -191,7 +187,7 @@ msgpack_put_base_key :: proc(data: rawptr, doc: ^tape.Document, base_key: tape.N
 }
 
 @(private = "file")
-spell_base_or_verbatim :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index, verbatim_ok: bool, dropped: ^tape.Facts, allocator: runtime.Allocator, dst: ^[dynamic]u8) -> Edit_Error {
+spell_base_or_verbatim :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index, verbatim_ok: bool, dropped: ^tape.Facts, allocator: runtime.Allocator, dst: ^[dynamic]u8) -> edit.Error {
 	if verbatim_ok {
 		tlo, _, ihi := binary.item_span(doc, at)
 		append(dst, ..doc.src[tlo:ihi]) or_return
@@ -204,12 +200,12 @@ spell_base_or_verbatim :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_In
 msgpack_spell_value :: proc(
 	data: rawptr,
 	ov: ^Overlay,
-	h: Handle,
+	h: edit.Handle,
 	base_node: tape.Node_Index,
 	verbatim_ok: bool,
 	dropped: ^tape.Facts,
 	dst: ^[dynamic]u8,
-) -> Edit_Error {
+) -> edit.Error {
 	cc := (^Edit_Ctx)(data)
 	doc := ov.base
 	if h == edit.NO_HANDLE {
@@ -257,7 +253,7 @@ is_datetime_tag_name :: proc "contextless" (name: string) -> bool {
 }
 
 @(private = "file")
-parse_tag_override :: proc(dropped: ^tape.Facts, n: ^edit.Edit_Node) -> (mode: Tag_Edit, ext_type: i8, err: Edit_Error) {
+parse_tag_override :: proc(dropped: ^tape.Facts, n: ^edit.Edit_Node) -> (mode: Tag_Edit, ext_type: i8, err: edit.Error) {
 	has_num, has_tag := false, false
 	num_fo, tag_fo: edit.Fact_Override
 	for f in n.facts {
@@ -304,7 +300,7 @@ parse_tag_override :: proc(dropped: ^tape.Facts, n: ^edit.Edit_Node) -> (mode: T
 }
 
 @(private = "file")
-write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index, dropped: ^tape.Facts, allocator: runtime.Allocator, dst: ^[dynamic]u8) -> Edit_Error {
+write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index, dropped: ^tape.Facts, allocator: runtime.Allocator, dst: ^[dynamic]u8) -> edit.Error {
 	if bnode := doc.nodes[at]; bnode.kind <= .Plain && (doc.present == {} || len(tape.facts_of(doc, at)) == 0) && tape.date_kind(doc, at) == .None {
 		#partial switch bnode.kind {
 		case .Null:
@@ -359,7 +355,7 @@ write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index,
 }
 
 @(private = "file")
-append_msgpack_str :: proc(dst: ^[dynamic]u8, s: string, node: tape.Node_Index) -> Edit_Error {
+append_msgpack_str :: proc(dst: ^[dynamic]u8, s: string, node: tape.Node_Index) -> edit.Error {
 	if !kernel.utf8_valid(transmute([]u8)s) || u64(len(s)) > u64(max(u32)) {
 		return edit.refuse(.Unspellable_Value, "invalid UTF-8 or oversized string", node)
 	}
@@ -371,7 +367,7 @@ append_msgpack_str :: proc(dst: ^[dynamic]u8, s: string, node: tape.Node_Index) 
 }
 
 @(private = "file")
-append_msgpack_bin :: proc(dst: ^[dynamic]u8, raw: []u8, node: tape.Node_Index) -> Edit_Error {
+append_msgpack_bin :: proc(dst: ^[dynamic]u8, raw: []u8, node: tape.Node_Index) -> edit.Error {
 	if u64(len(raw)) > u64(max(u32)) {
 		return edit.refuse(.Unspellable_Value, "oversized binary payload", node)
 	}
@@ -383,7 +379,7 @@ append_msgpack_bin :: proc(dst: ^[dynamic]u8, raw: []u8, node: tape.Node_Index) 
 }
 
 @(private = "file")
-append_msgpack_ext :: proc(dst: ^[dynamic]u8, ext_type: i8, raw: []u8, node: tape.Node_Index) -> Edit_Error {
+append_msgpack_ext :: proc(dst: ^[dynamic]u8, ext_type: i8, raw: []u8, node: tape.Node_Index) -> edit.Error {
 	if u64(len(raw)) > u64(max(u32)) {
 		return edit.refuse(.Unspellable_Value, "oversized ext payload", node)
 	}
@@ -408,7 +404,7 @@ append_msgpack_timestamp :: proc(dst: ^[dynamic]u8, sec: i64, nsec: u32) -> runt
 }
 
 @(private = "file")
-emit_scalar_node :: proc(n: ^edit.Edit_Node, dropped: ^tape.Facts, dst: ^[dynamic]u8) -> Edit_Error {
+emit_scalar_node :: proc(n: ^edit.Edit_Node, dropped: ^tape.Facts, dst: ^[dynamic]u8) -> edit.Error {
 	tag_mode, ext_type := parse_tag_override(dropped, n) or_return
 	tagged := tag_mode == .Ext_Int || tag_mode == .Datetime
 	#partial switch n.val.kind {
@@ -470,7 +466,7 @@ emit_scalar_node :: proc(n: ^edit.Edit_Node, dropped: ^tape.Facts, dst: ^[dynami
 }
 
 @(private = "file")
-base_bytes_tmp :: proc(doc: ^tape.Document, at: tape.Node_Index, allocator: runtime.Allocator) -> (tk: edit.Tmp_Text, err: Edit_Error) {
+base_bytes_tmp :: proc(doc: ^tape.Document, at: tape.Node_Index, allocator: runtime.Allocator) -> (tk: edit.Tmp_Text, err: edit.Error) {
 	bnode := doc.nodes[at]
 	if !read_as_msgpack(doc) && bnode.role == .Value && bnode.spelling & tape.SPELLING_DECODE != 0 {
 		tk = edit.decode_node_text_tmp(doc, at, allocator) or_return
@@ -489,7 +485,7 @@ apply_tag_on_base_leaf :: proc(
 	dropped: ^tape.Facts,
 	allocator: runtime.Allocator,
 	dst: ^[dynamic]u8,
-) -> Edit_Error {
+) -> edit.Error {
 	bnode := doc.nodes[base_idx]
 	switch mode {
 	case .Keep:

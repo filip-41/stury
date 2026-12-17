@@ -32,6 +32,29 @@ Budget_Kind :: enum u8 {
 // Default maximum nesting depth when `Budget.depth` is 0.
 DEFAULT_DEPTH :: 10_000
 
+// Default ceiling for uncompressed columnar/codec payloads when `Budget.memory` is 0.
+DEFAULT_MAX_DECOMP_BYTES :: u64(256 * 1024 * 1024)
+
+// Default metadata allocation cap when `Budget.memory` is 0 (64 MiB).
+DEFAULT_MAX_META_BYTES :: u64(64 * 1024 * 1024)
+
+// Returns `budget.memory` when non-zero, else `DEFAULT_MAX_DECOMP_BYTES`.
+@(require_results)
+effective_decomp_limit :: #force_inline proc "contextless" (budget: Budget) -> u64 {
+	return budget.memory if budget.memory > 0 else DEFAULT_MAX_DECOMP_BYTES
+}
+
+// Charges `add` bytes of metadata memory against `budget.memory` (or `DEFAULT_MAX_META_BYTES`).
+@(require_results)
+charge_meta_mem :: #force_inline proc "contextless" (used: ^u64, add: u64, budget: Budget, at: u64) -> Error {
+	lim := budget.memory if budget.memory > 0 else DEFAULT_MAX_META_BYTES
+	if add > max(u64) - used^ || used^ + add > lim {
+		return Exceeded{at = at, kind = .Memory}
+	}
+	used^ += add
+	return nil
+}
+
 // Default reference-expansion cap for an `n`-byte input: `max(1 MiB, 100 * n)` (saturating).
 @(require_results)
 default_expansion :: proc "contextless" (n: u64) -> u64 {
@@ -104,6 +127,13 @@ Error :: union {
 	Exceeded,
 	Piece_Gap,
 	Bad_Option,
+}
+
+// Plain-data byte copy that breaks stack-provenance tracking for errors flowing from callback/sink paths.
+@(require_results)
+error_detached :: #force_no_inline proc "contextless" (e: Error) -> Error {
+	buf := transmute([size_of(Error)]u8)e
+	return transmute(Error)buf
 }
 when size_of(uintptr) == 8 {
 	#assert(size_of(Exceeded) == 16)

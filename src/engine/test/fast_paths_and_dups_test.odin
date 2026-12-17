@@ -111,7 +111,7 @@ exec_dups_all_and_refuse_framed :: proc(t: ^testing.T) {
 		dec_recs := engine.Decision {
 			kind    = .Records_Serial,
 			spec    = dsv.Spec.Csv,
-			entry   = engine.entry_of(engine.Format_Id.Csv) or_else engine.Format_Entry{},
+			entry   = engine.entry_of_id(engine.Format_Id.Csv) or_else engine.Format_Entry{},
 			framing = .Lines,
 		}
 		lb2 := Lines_Buf{alloc = context.allocator}
@@ -169,12 +169,11 @@ exec_dups_all_and_refuse_framed :: proc(t: ^testing.T) {
 		pl_sp := jq.analyze(p_sp)
 		defer jq.destroy_plan(&pl_sp)
 		d_sp := engine.Decision {
-			kind        = .Spine_Parallel,
-			active_hint = .Spine_Split,
-			spec        = json.Spec.Json,
-			entry       = engine.entry_of(engine.Format_Id.Json) or_else engine.Format_Entry{},
-			framing     = .Single,
-			parallel    = true,
+			kind     = .Spine_Parallel,
+			spec     = json.Spec.Json,
+			entry    = engine.entry_of_id(engine.Format_Id.Json) or_else engine.Format_Entry{},
+			framing  = .Single,
+			parallel = true,
 		}
 		lb3 := Lines_Buf{alloc = context.allocator}
 		defer destroy_lines(&lb3)
@@ -262,11 +261,10 @@ conditional_whole_edge_cases :: proc(t: ^testing.T) {
 		plan := jq.analyze(prog)
 		defer jq.destroy_plan(&plan)
 		dec := engine.Decision {
-			kind        = .Conditional_Whole,
-			active_hint = .Conditional_Whole,
-			spec        = xml.Spec.Xml,
-			entry       = engine.entry_of(engine.Format_Id.Xml) or_else engine.Format_Entry{},
-			framing     = .Concatenated,
+			kind    = .Conditional_Whole,
+			spec    = xml.Spec.Xml,
+			entry   = engine.entry_of_id(engine.Format_Id.Xml) or_else engine.Format_Entry{},
+			framing = .Concatenated,
 		}
 		lb := Lines_Buf{alloc = context.allocator}
 		defer destroy_lines(&lb)

@@ -36,7 +36,7 @@ folded :: proc "contextless" (src: []u8, i: u64, tag: u64, strict: bool) -> (r: 
 			return
 		}
 		r.end, r.spelling = s.end, NUMBER_BIG_NEGATIVE if tag == 3 else NUMBER_BIG
-	case:
+	case 4, 5:
 		r.end, r.fault = decimal_item(src, i, strict)
 		r.spelling = NUMBER_BIGFLOAT if tag == 5 else NUMBER_DECIMAL
 	}
@@ -173,6 +173,22 @@ DATE_HEAD :: 32
 @(private = "file")
 DATE_TAIL :: 8
 
+// Steps over one definite text chunk of an indefinite major-3 string at `pos^`.
+// Returns st = 1 (chunk), 0 (break/done), -1 (truncated), -2 (malformed chunk).
+@(private = "file")
+next_text_chunk :: #force_inline proc "contextless" (src: []u8, pos: ^u64) -> (chunk: []u8, st: i8) {
+	n := u64(len(src))
+	p := pos^
+	if p >= n { return nil, -1 }
+	if src[p] == 0xff { return nil, 0 }
+	cai := src[p] & 31
+	if src[p] >> 5 != 3 || cai > 27 { return nil, -2 }
+	arg, hl, ok := read_head(src, p, cai)
+	if !ok || arg > n - p - hl { return nil, -1 }
+	pos^ = p + hl + arg
+	return src[p + hl:][:arg], 1
+}
+
 // `tag_content_fault` for tag 0 over the indefinite text at `i`: the chunks joined are judged as a definite text is,
 // whatever their length. A chunk the item reader refuses, or a text that runs past the bytes, gives no fault here.
 @(private = "file")
@@ -182,16 +198,11 @@ date_chunks_fault :: proc "contextless" (src: []u8, i: u64) -> u64 {
 	n := 0 // the bytes joined
 	between := true // the bytes past the head and before the tail are all digits
 	pos := i + 1
-	for pos < u64(len(src)) && src[pos] != 0xff {
-		cai := src[pos] & 31
-		if src[pos] >> 5 != 3 || cai > 27 {
-			return NO_FAULT
-		}
-		arg, hl, ok := read_head(src, pos, cai)
-		if !ok || arg > u64(len(src)) - pos - hl {
-			return NO_FAULT
-		}
-		for b in src[pos + hl:][:arg] {
+	for {
+		chunk, st := next_text_chunk(src, &pos)
+		if st == 0 { break }
+		if st < 0 { return NO_FAULT }
+		for b in chunk {
 			if n < DATE_HEAD {
 				head[n] = b
 			} else {
@@ -204,10 +215,6 @@ date_chunks_fault :: proc "contextless" (src: []u8, i: u64) -> u64 {
 			}
 			n += 1
 		}
-		pos += hl + arg
-	}
-	if pos >= u64(len(src)) {
-		return NO_FAULT
 	}
 	// A text of no more than head and tail is judged as it is, a longer one by its head and tail, whose middle is digits.
 	joined: [DATE_HEAD + DATE_TAIL]u8 = ---
@@ -220,34 +227,26 @@ date_chunks_fault :: proc "contextless" (src: []u8, i: u64) -> u64 {
 		}
 		m += kept
 	}
-	if !between {
-		return i
-	}
-	if !spell.is_date_time(string(joined[:m])) {
-		return i
-	}
-	return NO_FAULT
+	return i if !between || !spell.is_date_time(string(joined[:m])) else NO_FAULT
 }
 
-// Whether the chunks of the date text at `q` run past the window before the break that ends them, so that the tag is
-// read in a later window. A chunk the item reader refuses is judged now.
+// Whether the definite or chunked date text at `q` runs past the window so the tag must wait for a later window.
+// Any malformed head/chunk is returned as `false` so the item reader reports its fault now.
 @(private)
-date_chunks_open :: proc "contextless" (src: []u8, q: u64) -> bool {
+date_open :: proc "contextless" (src: []u8, q: u64) -> bool {
 	n := u64(len(src))
-	pos := q + 1
-	for pos < n && src[pos] != 0xff {
-		cai := src[pos] & 31
-		if src[pos] >> 5 != 3 || cai > 27 {
-			return false
-		}
-		arg, hl, ok := read_head(src, pos, cai)
-		if !ok {
-			return true
-		}
-		if arg > n - pos - hl {
-			return true
-		}
-		pos += hl + arg
+	b := src[q]
+	ai := b & 31
+	if b >> 5 != 3 || (ai > 27 && ai != 31) {
+		return false
 	}
-	return pos >= n
+	if ai != 31 {
+		arg, hl, ok := read_head(src, q, ai)
+		return !ok || arg > n - q - hl
+	}
+	pos := q + 1
+	for {
+		_, st := next_text_chunk(src, &pos)
+		if st <= 0 { return st == -1 }
+	}
 }

@@ -132,7 +132,7 @@ explain_and_pin_serial_records :: proc(
 		dups = o.dups, where_mode = needs_provenance(o),
 		disable_projection_direct = true, disable_conditional_whole = true, disable_spine_parallel = true,
 	})
-	dec.kind, dec.active_hint, dec.parallel, dec.primary_why = .Records_Serial, .None, false, .Records_Framing
+	dec.kind, dec.parallel, dec.primary_why = .Records_Serial, false, .Records_Framing
 	dec.demand_mode = .Partial if use_partial else .Whole
 	dec.whys += {.Records_Framing}
 	if dec_out != nil { dec_out^ = dec }
@@ -189,7 +189,7 @@ exec_record_staged :: proc(
 	return eval(eval_ctx, &doc, meta, emit), nil
 }
 
-@(private = "file")
+@(private)
 report_stdin_read_err :: proc(osink: ^Out_Stream, stderr_w: io.Writer, err: os.Error) -> int {
 	if osink != nil { _ = out_stream_flush(osink) }
 	if stderr_w.procedure != nil {
@@ -198,7 +198,7 @@ report_stdin_read_err :: proc(osink: ^Out_Stream, stderr_w: io.Writer, err: os.E
 	return EXIT_USAGE
 }
 
-@(private = "file")
+@(private)
 report_stream_mem_budget :: proc(osink: ^Out_Stream, stderr_w: io.Writer) -> int {
 	if osink != nil { _ = out_stream_flush(osink) }
 	if stderr_w.procedure != nil {

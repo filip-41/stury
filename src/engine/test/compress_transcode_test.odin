@@ -109,12 +109,10 @@ engine_decompress_all_codecs_and_multi_member_gzip :: proc(t: ^testing.T) {
 		testing.expect(t, !owned_txt)
 		testing.expect_value(t, string(out_txt), "x = 1\n")
 
-		out, comp, owned, derr := engine.maybe_decompress(zbuf[:], opts = {force = true})
-		testing.expect_value(t, derr, engine.Decompress_Error.None)
-		testing.expect_value(t, comp, engine.Compression_Kind.Zlib)
-		testing.expect(t, owned)
-		defer delete(out)
-		testing.expect_value(t, string(out), "hello, stury zlib!")
+		zout := make([dynamic]u8)
+		defer delete(zout)
+		testing.expect_value(t, engine.decompress_into(&zout, .Zlib, zbuf[:]), engine.Decompress_Error.None)
+		testing.expect_value(t, string(zout[:]), "hello, stury zlib!")
 	}
 
 	// 3. LZ4 frame.
@@ -252,7 +250,7 @@ engine_compress_writer_streaming_and_zstd_dict :: proc(t: ^testing.T) {
 		append(&big, ..line)
 	}
 
-	for comp in ([?]engine.Compression_Kind{.None, .Gzip, .Zstd, .Lz4}) {
+	for comp in ([?]engine.Compression_Kind{.Gzip, .Zstd, .Lz4}) {
 		out_buf: bytes.Buffer
 		defer bytes.buffer_destroy(&out_buf)
 
@@ -338,7 +336,7 @@ engine_maybe_transcode_skips_binary_and_transcodes_text :: proc(t: ^testing.T) {
 	{
 		u16 := [?]u8{0xFF, 0xFE, '{', 0, '"', 0, 'a', 0, '"', 0, ':', 0, '1', 0, '}', 0}
 		out, det, owned, err := engine.maybe_transcode_to_utf8(u16[:], json.Spec.Json, .Auto)
-		testing.expect_value(t, err.kind, engine.Transcode_Error_Kind.None)
+		testing.expect_value(t, err.kind, .None)
 		testing.expect_value(t, det, engine.Encoding.Utf_16_Le)
 		testing.expect(t, owned)
 		defer delete(out)
@@ -350,7 +348,7 @@ engine_maybe_transcode_skips_binary_and_transcodes_text :: proc(t: ^testing.T) {
 		raw := [?]u8{0xFF, 0xFE, 0x00, 0x00, 0x81, 0x82}
 		for sp in ([?]engine.Spec{cbor.Spec.Cbor, parquet.Spec.Parquet, arrow.Spec.File, sheet.Spec.Xlsx}) {
 			out, _, owned, err := engine.maybe_transcode_to_utf8(raw[:], sp, .Auto)
-			testing.expect_value(t, err.kind, engine.Transcode_Error_Kind.None)
+			testing.expect_value(t, err.kind, .None)
 			testing.expect(t, !owned)
 			testing.expect(t, bytes.equal(out, raw[:]))
 		}
@@ -365,7 +363,7 @@ engine_maybe_transcode_skips_binary_and_transcodes_text :: proc(t: ^testing.T) {
 
 		for sample in ([?][]u8{par1[:], arrow1[:], pk[:], astream[:]}) {
 			out, _, owned, err := engine.maybe_transcode_to_utf8(sample, nil, .Auto)
-			testing.expect_value(t, err.kind, engine.Transcode_Error_Kind.None)
+			testing.expect_value(t, err.kind, .None)
 			testing.expect(t, !owned)
 			testing.expect(t, bytes.equal(out, sample))
 		}
@@ -375,7 +373,7 @@ engine_maybe_transcode_skips_binary_and_transcodes_text :: proc(t: ^testing.T) {
 	{
 		cbor_bytes := [?]u8{0xA1, 0x61, 'a', 0x01} // {"a": 1} in CBOR (0xA1 is invalid UTF-8)
 		out, _, owned, err := engine.maybe_transcode_to_utf8(cbor_bytes[:], nil, .Auto)
-		testing.expect_value(t, err.kind, engine.Transcode_Error_Kind.None)
+		testing.expect_value(t, err.kind, .None)
 		testing.expect(t, !owned)
 		testing.expect(t, bytes.equal(out, cbor_bytes[:]))
 	}
@@ -384,7 +382,7 @@ engine_maybe_transcode_skips_binary_and_transcodes_text :: proc(t: ^testing.T) {
 	{
 		cp1252 := [?]u8{'"', 0x80, '5', '"'}
 		out, det, owned, err := engine.maybe_transcode_to_utf8(cp1252[:], json.Spec.Json, .Windows_1252)
-		testing.expect_value(t, err.kind, engine.Transcode_Error_Kind.None)
+		testing.expect_value(t, err.kind, .None)
 		testing.expect_value(t, det, engine.Encoding.Windows_1252)
 		testing.expect(t, owned)
 		defer delete(out)
@@ -395,7 +393,7 @@ engine_maybe_transcode_skips_binary_and_transcodes_text :: proc(t: ^testing.T) {
 	{
 		bad_u8 := [?]u8{'"', 0xFF, '"'}
 		out, det, owned, err := engine.maybe_transcode_to_utf8(bad_u8[:], json.Spec.Json, .Auto)
-		testing.expect_value(t, err.kind, engine.Transcode_Error_Kind.None)
+		testing.expect_value(t, err.kind, .None)
 		testing.expect_value(t, det, engine.Encoding.Utf_8)
 		testing.expect(t, !owned)
 		testing.expect(t, bytes.equal(out, bad_u8[:]))
@@ -421,14 +419,14 @@ engine_compress_decompress_edge_cases :: proc(t: ^testing.T) {
 		cw: engine.Compress_Writer
 		testing.expect_value(t, engine.compress_writer_init(&cw, io.Writer{data = &fw, procedure = fw_proc}, .Zstd), engine.Compress_Error.None)
 		defer engine.compress_writer_destroy(&cw)
-		_, werr := engine.compress_writer_write(&cw, transmute([]u8)string("small payload buffered until close"))
+		_, werr := io.write(engine.compress_writer_io(&cw), transmute([]u8)string("small payload buffered until close"))
 		testing.expect_value(t, werr, io.Error.None)
 		cerr := engine.compress_writer_close(&cw)
 		testing.expect_value(t, cerr, engine.Compress_Error.Io_Error)
 		testing.expect_value(t, cw.io_err, io.Error.Closed)
 	}
 
-	// 2. Compress_Writer `.None` treats zero-progress write as `.Short_Write`.
+	// 2. Compress_Writer `.Gzip` treats zero-progress flush write as `.Short_Write`.
 	{
 		zero_proc :: proc(_: rawptr, mode: io.Stream_Mode, _: []u8, _: i64, _: io.Seek_From) -> (i64, io.Error) {
 			#partial switch mode {
@@ -438,10 +436,12 @@ engine_compress_decompress_edge_cases :: proc(t: ^testing.T) {
 			return 0, .Empty
 		}
 		cw: engine.Compress_Writer
-		testing.expect_value(t, engine.compress_writer_init(&cw, io.Writer{procedure = zero_proc}, .None), engine.Compress_Error.None)
+		testing.expect_value(t, engine.compress_writer_init(&cw, io.Writer{procedure = zero_proc}, .Gzip), engine.Compress_Error.None)
 		defer engine.compress_writer_destroy(&cw)
-		_, werr := engine.compress_writer_write(&cw, transmute([]u8)string("abc"))
-		testing.expect_value(t, werr, io.Error.Short_Write)
+		_, werr := io.write(engine.compress_writer_io(&cw), transmute([]u8)string("abc"))
+		testing.expect_value(t, werr, io.Error.None)
+		cerr := engine.compress_writer_close(&cw)
+		testing.expect_value(t, cerr, engine.Compress_Error.Io_Error)
 		testing.expect_value(t, cw.io_err, io.Error.Short_Write)
 	}
 
@@ -513,9 +513,9 @@ engine_compress_decompress_edge_cases :: proc(t: ^testing.T) {
 			raw_out, comp, owned, merr := engine.maybe_decompress(pair.data, pair.spec)
 			testing.expect(t, merr == .None && comp == .None && !owned && raw_data(raw_out) == raw_data(pair.data))
 
-			forced, fcomp, fown, ferr := engine.maybe_decompress(pair.data, pair.spec, {force = true})
-			testing.expect(t, ferr == .None && fcomp == pair.want && fown && string(forced) == plain)
-			if fown { delete(forced) }
+			unspec, fcomp, fown, ferr := engine.maybe_decompress(pair.data)
+			testing.expect(t, ferr == .None && fcomp == pair.want && fown && string(unspec) == plain)
+			if fown { delete(unspec) }
 		}
 
 		// Empty compressed streams (0-byte payload).
@@ -578,13 +578,9 @@ engine_decompress_default_ratio_cap :: proc(t: ^testing.T) {
 		testing.expect_value(t, derr2, engine.Decompress_Error.Limit_Exceeded)
 		testing.expect(t, len(detail) > 0, "expected default ratio cap detail")
 
-		// Explicit `no_ratio_cap` or a higher `max_ratio` permits expansion.
+		// Explicit `no_ratio_cap` permits expansion.
 		ok_out, _, ok_owned, ok_err := engine.maybe_decompress(comp, json.Spec.Json, {no_ratio_cap = true})
 		testing.expect(t, ok_err == .None && ok_owned && len(ok_out) == len(plain))
 		if ok_owned { delete(ok_out) }
-
-		hi_out, _, hi_owned, hi_err := engine.maybe_decompress(comp, json.Spec.Json, {max_ratio = 20000})
-		testing.expect(t, hi_err == .None && hi_owned && len(hi_out) == len(plain))
-		if hi_owned { delete(hi_out) }
 	}
 }

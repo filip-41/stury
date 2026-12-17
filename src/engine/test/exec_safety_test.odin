@@ -67,7 +67,7 @@ exec_skip_bad_budget_emitter_stop_and_slot_buffer_oom :: proc(t: ^testing.T) {
 		dec := engine.Decision {
 			kind    = .Whole,
 			spec    = json.Spec.Json,
-			entry   = engine.entry_of(engine.Format_Id.Json) or_else engine.Format_Entry{},
+			entry   = engine.entry_of_id(engine.Format_Id.Json) or_else engine.Format_Entry{},
 			framing = .Single,
 		}
 		res := engine.execute(nil, &dec, transmute([]u8)string(`{}`), {
@@ -98,7 +98,7 @@ exec_skip_bad_budget_emitter_stop_and_slot_buffer_oom :: proc(t: ^testing.T) {
 		dec := engine.Decision {
 			kind        = .Records_Parallel,
 			spec        = json.Spec.Json,
-			entry       = engine.entry_of(engine.Format_Id.Json) or_else engine.Format_Entry{},
+			entry       = engine.entry_of_id(engine.Format_Id.Json) or_else engine.Format_Entry{},
 			framing     = .Lines,
 			demand_mode = .Whole,
 			parallel    = true,

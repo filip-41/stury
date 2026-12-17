@@ -674,3 +674,48 @@ dsv_projection_direct_repeated_empty_column_does_not_overflow :: proc(t: ^testin
 	testing.expect_value(t, len(out.buf), 500 * len(expected_row))
 	testing.expect_value(t, string(out.buf[:len(expected_row)]), expected_row)
 }
+
+@(test)
+projection_direct_zero_byte_raw_rows_preserve_counters :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	for _ in 0 ..< 65_536 {
+		strings.write_string(&sb, "{\"a\":\"\"}\n")
+	}
+	ndjson := transmute([]u8)strings.to_string(sb)
+
+	prog, perrs := jq.compile(`.a`)
+	testing.expect_value(t, len(perrs), 0)
+	defer jq.destroy_program(prog)
+	plan := jq.analyze(prog)
+	defer jq.destroy_plan(&plan)
+
+	pool: host.Pool
+	host.pool_init(&pool, 2)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	dec := engine.decide(&plan.contract, json.Spec.Json, .Lines, {
+		runner      = runner,
+		input_bytes = len(ndjson),
+	})
+	testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+	testing.expect(t, dec.parallel)
+
+	out := Byte_Sink{alloc = context.allocator}
+	defer delete(out.buf)
+	res := engine.execute(&plan.contract, &dec, ndjson, {
+		read             = {runner = runner},
+		direct_out       = .Raw,
+		direct_append_nl = false,
+		coalesce_emit    = true,
+		emit             = {fn = byte_sink_emit, data = &out},
+	})
+	testing.expect_value(t, res.err, engine.Exec_Error.None)
+	testing.expect_value(t, res.records, u64(65_536))
+	testing.expect_value(t, res.emitted, u64(65_536))
+	testing.expect(t, res.has_last)
+	testing.expect(t, !res.last_falsy)
+	testing.expect_value(t, len(out.buf), 0)
+}

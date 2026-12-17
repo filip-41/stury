@@ -211,7 +211,6 @@ destroy :: proc {
 	destroy_commit_result,
 	destroy_check_result,
 	filter_check_result_destroy,
-	engine.destroy_plan_pin,
 	edit_destroy,
 	schema_destroy,
 	schema_error_destroy,
