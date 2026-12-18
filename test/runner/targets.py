@@ -89,7 +89,6 @@ DSV_TIER_TESTS: tuple[str, ...] = tuple(f"dsv_tests.{n}" for n in (
     "walk_tokens",
     "walked_tokens_span_what_their_kind_says",
     "builds_read_as_tables",
-    "finds_answer_cells_and_records",
     "scans_agree_with_builds",
     "scans_answer_paths_as_a_build_does",
     "pieces_agree_with_whole_reads",

@@ -232,7 +232,7 @@ backward: No, {"id":0} passes old and fails new
 forward: Yes
 ```
 
-Repo-wide rules (`stury.toml`), CI annotations (`--report github|gitlab|sarif|junit|problem`), `--redact`, and line-independent baselines:
+Repo-wide rules (`stury.toml`), CI annotations (`--report github|gitlab|sarif|junit|json`), `--redact`, and line-independent baselines:
 
 ```console
 $ cd project
@@ -295,7 +295,7 @@ project/deploy/worker.yaml:{"image":"worker:2.0","replicas":0}
 ```
 
 - Multi-record inputs (NDJSON, CSV, Parquet RowGroups, large arrays) and multi-file runs auto-scale across cores (`--threads N` overrides; output order is deterministic).
-- `.gz`, `.zst` (including `--zstd-dict`), `.zlib`, `.lz4`, `.bz2`, and `.xz` inputs decompress on the fly (`--decompress`), `--compress gz|zst|lz4|auto` compresses output, and `--encoding` transcodes UTF-16/UTF-32/Latin-1/Windows-1252. `--follow` tails growing files, and `stury inspect` summarizes Parquet/Arrow/XLSX/ODS/CSV metadata.
+- `.gz`, `.zst` (including `--zstd-dict`), `.zlib`, `.lz4`, `.bz2`, and `.xz` inputs decompress on the fly (`--decompress`), `--compress gz|zst|lz4|auto` compresses output, and `--encoding` transcodes UTF-16/UTF-32/Latin-1/Windows-1252. `--follow` tails growing files, and `stury inspect` summarizes Parquet/Arrow/XLSX/ODS/`.bstury`/CSV metadata.
 - Untrusted input can be bounded with `--max-memory`, `--max-depth`, `--max-nodes`, and `--max-steps`. `stury serve --socket PATH` keeps compiled filters and schemas warm over a local Unix socket or Windows named pipe.
 
 </details>
@@ -304,7 +304,7 @@ project/deploy/worker.yaml:{"image":"worker:2.0","replicas":0}
 
 ## Formats
 
-Supports JSON (JSONC, JSON5, NDJSON), YAML, TOML, dotenv, INI, HCL, XML, HTML, CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS, plus table and Markdown output.
+Supports JSON (JSONC, JSON5, NDJSON), YAML, TOML, dotenv, INI, HCL, XML, HTML, CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, ODS, and native `.bstury`, plus table and Markdown output.
 
 <details>
 <summary>Full format matrix, compression, and edit support</summary>
@@ -327,6 +327,7 @@ Every format below supports strict `validate`, DOM `build`, `write`, and typed O
 | Arrow IPC (`stury:formats/arrow`) | `arrow` (file), `arrow:stream` | None | Rewrite only | Column-pruned scan | ✓ |
 | Parquet (`stury:formats/parquet`) | `parquet` | None | Rewrite only | Column-pruned scan; parallel RowGroups | ✓ |
 | Spreadsheets (`stury:formats/sheet`) | `xlsx`, `ods` (`--sheet`, `--all-sheets`, `--header-row`, `--skip-hidden-*`) | None | Rewrite only | Row scan | ✓ |
+| Native `.bstury` (`stury:lib/core/bstury`) | `bstury` (`.bstury`, `--compress zstd`) | All facts (lossless across every format) | Lossless (multi-doc) | O(1) multi-doc directory; zero-copy borrow | ✓ |
 
 - **Output-only renderers:** `--to table` (aligned text table) and `--to markdown` (Markdown pipe table).
 - **Compression & encoding:** `.gz`, `.zst` (with optional `--zstd-dict`), `.zlib`, `.lz4`, `.bz2`, and `.xz` inputs decompress automatically for all formats (128 MiB max Zstd window, bounded by `--max-memory` / 256 MiB default); `--compress gz|zst|lz4|auto` compresses output, and `--encoding` transcodes UTF-16/UTF-32/Latin-1/Windows-1252.
@@ -448,6 +449,7 @@ Core and format packages build for freestanding `wasm32` with SIMD128 (`make tes
 | [docs/stury.1](docs/stury.1) | Unix manual page (`man ./docs/stury.1`) |
 | [docs/schema-conformance.md](docs/schema-conformance.md) | JSON-Schema-Test-Suite pass matrix (drafts 4 to 2020-12) |
 | [docs/guide.md](docs/guide.md) | Odin library packages and APIs |
+| [docs/native.md](docs/native.md) | Native `.bstury` canonical binary container format (and future native formats/languages) |
 | [docs/capi.md](docs/capi.md) | `libstury` C99/C11/C\+\+11 ABI and Python `ctypes` |
 | [docs/architecture.md](docs/architecture.md) | Layered design and package layout |
 | [docs/benchmarks.md](docs/benchmarks.md) | Benchmark figures, methodology, and where peers win |

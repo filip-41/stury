@@ -214,8 +214,8 @@ stury check --schema user.schema.json users.ndjson
 # Emit GitHub Actions annotations.
 stury check --report github --schema user.schema.json users.ndjson
 
-# Emit RFC 9457 Problem Details JSON with sensitive paths redacted.
-stury check --schema user.schema.json --report problem --redact /name users.ndjson`,
+# Emit structured JSON report with sensitive paths redacted.
+stury check --schema user.schema.json --report json --redact /name users.ndjson`,
   },
   {
     id: 'ddl-xsd',
