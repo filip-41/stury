@@ -1,11 +1,13 @@
 package stury
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:bytes"
 import "core:sync"
 import "stury:engine"
 import "stury:lang/jq"
 import "stury:lang/sql"
+import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -431,7 +433,7 @@ exec_sq_raw_only :: proc(
 	for fi, fidx in finputs {
 		t_eval := engine.stats_tick_now() if opts.stats != nil else {}
 		meta := engine.Record_Meta{file_index = base_file_idx + fidx, file_path = fi.path}
-		ee := session_eval_sq_value(worker, query.NULL, false, meta, opts.emit, raw_source = string(fi.src))
+		ee := session_eval_sq_value(worker, query.NULL, false, meta, opts.emit, raw_source = string(fi.src), has_raw_source = true)
 		res.emitted += worker.out_count
 		res.records += 1
 		if opts.stats != nil {
@@ -447,6 +449,29 @@ exec_sq_raw_only :: proc(
 		}
 	}
 	return res
+}
+
+@(private)
+SQ_LINE_BLOCK :: 4096
+
+@(private = "file")
+sq_build_line_blocks :: proc(src: []u8, alloc: runtime.Allocator) -> []u64 {
+	if len(src) < SQ_LINE_BLOCK {
+		return nil
+	}
+	n_blocks := len(src) / SQ_LINE_BLOCK + 1
+	blocks, err := make([]u64, n_blocks, alloc)
+	if err != nil {
+		return nil
+	}
+	acc: u64
+	for b in 0 ..< n_blocks - 1 {
+		blocks[b] = acc
+		lo := b * SQ_LINE_BLOCK
+		acc += u64(kernel.count_byte(src[lo : lo + SQ_LINE_BLOCK], '\n'))
+	}
+	blocks[n_blocks - 1] = acc
+	return blocks
 }
 
 // Executes a planned query over `src`.
@@ -498,6 +523,35 @@ session_execute_bytes :: proc(
 	defer sql_limit_guard_end(&lim_guard)
 
 	eopts := session_make_exec_opts(s, worker, plan, eff_opts)
+	sq_needs_origin := s.lang == .Sq && s.sq_prog != nil && s.sq_prog.prog != nil &&
+		(s.sq_prog.prog.uses_provenance || len(s.sq_prog.prog.pegs) > 0) &&
+		eff_dec.framing != .Single && len(src) > 0
+	if sq_needs_origin {
+		// Prefix bytes must stay readable while workers resolve chunk-start line/column origins.
+		eopts.release_input = nil
+		eopts.release_input_ctx = nil
+	}
+	prev_sq_src, prev_sq_blocks, prev_sq_finputs, prev_sq_fidx, prev_sq_has_origin := s.sq_exec_src, s.sq_exec_line_blocks, s.sq_exec_finputs, s.sq_exec_file_idx, s.sq_has_origin
+	cur_blocks: []u64
+	if sq_needs_origin {
+		if eff_dec.parallel || s.sq_prog.prog.uses_provenance {
+			cur_blocks = sq_build_line_blocks(src, s.alloc)
+		}
+		s.sq_exec_src = src
+		s.sq_exec_line_blocks = cur_blocks
+		s.sq_exec_finputs = nil
+		s.sq_exec_file_idx = opts.file_index
+		s.sq_has_origin = true
+		s.sq_exec_gen += 1
+	}
+	defer {
+		s.sq_exec_src = prev_sq_src
+		s.sq_exec_line_blocks = prev_sq_blocks
+		s.sq_exec_finputs = prev_sq_finputs
+		s.sq_exec_file_idx = prev_sq_fidx
+		s.sq_has_origin = prev_sq_has_origin
+		if cur_blocks != nil { delete(cur_blocks, s.alloc) }
+	}
 	res = engine.execute(plan, &eff_dec, src, eopts)
 	if lim_guard.active {
 		res.emitted = lim_guard.lim_ctx.emitted_to_caller
@@ -565,6 +619,28 @@ session_execute_files :: proc(
 	defer sql_limit_guard_end(&lim_guard)
 
 	eopts := session_make_exec_opts(s, worker, plan, eff_opts)
+	sq_needs_origin := s.lang == .Sq && s.sq_prog != nil && s.sq_prog.prog != nil &&
+		(s.sq_prog.prog.uses_provenance || len(s.sq_prog.prog.pegs) > 0) && len(finputs) > 0
+	if sq_needs_origin {
+		eopts.release_input = nil
+		eopts.release_input_ctx = nil
+	}
+	prev_sq_src, prev_sq_blocks, prev_sq_finputs, prev_sq_fidx, prev_sq_has_origin := s.sq_exec_src, s.sq_exec_line_blocks, s.sq_exec_finputs, s.sq_exec_file_idx, s.sq_has_origin
+	if sq_needs_origin {
+		s.sq_exec_src = nil
+		s.sq_exec_line_blocks = nil
+		s.sq_exec_finputs = finputs
+		s.sq_exec_file_idx = -1
+		s.sq_has_origin = true
+		s.sq_exec_gen += 1
+	}
+	defer {
+		s.sq_exec_src = prev_sq_src
+		s.sq_exec_line_blocks = prev_sq_blocks
+		s.sq_exec_finputs = prev_sq_finputs
+		s.sq_exec_file_idx = prev_sq_fidx
+		s.sq_has_origin = prev_sq_has_origin
+	}
 	res = engine.execute_files(plan, finputs, eff_route, eopts)
 	if lim_guard.active {
 		res.emitted = lim_guard.lim_ctx.emitted_to_caller

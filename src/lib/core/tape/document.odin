@@ -212,6 +212,7 @@ ext_lists :: proc "contextless" (base: [^]u8, ext: ^Doc_Ext) -> int {
 	size := size_of(Doc_Ext)
 	ext.held = ext_list(&size, base, ext.held)
 	ext.tag_numbers = ext_list(&size, base, ext.tag_numbers)
+	ext.origin_spans = ext_list(&size, base, ext.origin_spans)
 	switch &f in ext.format {
 	case Tabular_Ext:
 		f.tables, f.keys, f.slots = ext_list(&size, base, f.tables), ext_list(&size, base, f.keys), ext_list(&size, base, f.slots)
@@ -485,13 +486,16 @@ Doc_Flags :: bit_set[Doc_Flag; u32]
 // Optional side data attached to a `Document`, allocated in one block with all nested slices and freed whole by `destroy`.
 Doc_Ext :: struct {
 	// Under `.Held`, maps original input offsets to packed offsets in `Document.src`, sorted by `lo`.
-	held:        []Held_Span,
+	held:         []Held_Span,
 	// The numbers of the `.Tag_Number` facts marked `.Wide`, each at its fact's `value_at`.
-	tag_numbers: []spell.Number,
-	origin:      Origin,
-	format:      Format_Ext,
+	tag_numbers:  []spell.Number,
+	origin:       Origin,
+	// Optional decoded-offset -> source-`Place` projection table for sub-documents parsed from decoded strings
+	// (e.g. escaped JSON/TOML strings, YAML block/folded scalars, XML/HTML entities & CDATA); nil when unused.
+	origin_spans: []Origin_Span,
+	format:       Format_Ext,
 	// Compact spreadsheet archive & packed OOXML coordinate map (XLSX/XLSM surgical editing); zero for other formats.
-	sheet:       Sheet_Map,
+	sheet:        Sheet_Map,
 }
 
 Sheet_Archive_Mode :: enum u8 {
@@ -964,13 +968,13 @@ node_raw_span :: proc "contextless" (doc: ^Document, at: Node_Index) -> (lo, hi:
 	}
 	src := doc.src
 	n_src := u64(len(src))
-	if at == ROOT {
-		return 0, n_src, true
-	}
-	if doc.format != nil && doc.format.raw_span != nil {
+	if doc.format != nil && doc.format.raw_span != nil && (at != ROOT || doc.format.id == 0) {
 		if rlo, rhi, rok := doc.format.raw_span(doc, at); rok {
 			return rlo, rhi, true
 		}
+	}
+	if at == ROOT {
+		return 0, n_src, true
 	}
 	t := doc.nodes[at]
 	if t.kind >= .Array {

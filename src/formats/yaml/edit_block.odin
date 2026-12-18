@@ -363,7 +363,7 @@ reorder_block :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []I
 	return nil
 }
 
-@(private = "file")
+@(private)
 first_comment_line :: proc "contextless" (src: []u8, lo, hi: u64) -> (c_ls: u64, found: bool) #no_bounds_check {
 	p := lo
 	if p > 0 && p < hi && src[p - 1] != '\n' {

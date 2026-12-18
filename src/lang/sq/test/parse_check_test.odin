@@ -754,7 +754,7 @@ let c = ~r/(?<x>a)(?<y>b)/;
 			glob_count += 1
 			testing.expect(t, strings.has_prefix(pat.pattern, `\A(?s:`))
 			testing.expect(t, strings.has_suffix(pat.pattern, `)\z`))
-		case .Structural:
+		case .Structural, .Peg:
 		}
 	}
 	testing.expect_value(t, regex_count, 2)
@@ -767,7 +767,8 @@ let c = ~r/(?<x>a)(?<y>b)/;
 
 	// Invalid regex and glob syntax are compile-time pattern errors.
 	expect_err_kind(t, `~r/(/`, .Pattern)
-	expect_err_kind(t, `~r/[/`, .Pattern)
+	expect_err_kind(t, `~r/[z-a]/`, .Pattern)
+	expect_err_kind(t, `~r/[/`, .Lexical)
 	expect_err_kind(t, `~g/[abc/`, .Pattern)
 	expect_err_kind(t, `~g/{a,b/`, .Pattern)
 	expect_err_kind(t, `let p = ~g/[/; p`, .Pattern)

@@ -367,17 +367,17 @@ exec_records :: proc(
 		if n == 0 {
 			break
 		}
-		t_eval := stats_tick_now() if track_stats else {}
 		failed := false
 		if can_eval_par && n > 1 {
 			sub := eval_record_batch_parallel(dec, src, out_recs[:n], opts, docs = docs[:n], clear_partial = !use_partial, base_rec_idx = res.records)
 			merge_result(&res, sub)
 			failed = sub.err != .None
 		} else {
+			t_eval := stats_tick_now() if track_stats else {}
 			failed = !eval_serial_batch(dec, src, out_recs[:n], docs[:n], !use_partial, true, &fast_buf, opts, &res)
-		}
-		if track_stats {
-			opts.stats.eval_ms += stats_tick_ms(t_eval)
+			if track_stats {
+				opts.stats.eval_ms += stats_tick_ms(t_eval)
+			}
 		}
 		if failed {
 			if res.err == .Tainted && use_partial && res.emitted == 0 && (opts.rerun_whole_on_taint || dec.rerun_safe) {
@@ -436,11 +436,7 @@ exec_records_next_whole :: proc(
 			break
 		}
 		if can_eval_par && n > 1 {
-			t_eval := stats_tick_now() if track_stats else {}
 			sub := eval_record_batch_parallel(dec, src, out_recs[:n], opts, rec_ro = rec_ro, base_rec_idx = res.records)
-			if track_stats {
-				opts.stats.eval_ms += stats_tick_ms(t_eval)
-			}
 			merge_result(&res, sub)
 			if sub.err != .None {
 				return res

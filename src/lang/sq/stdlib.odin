@@ -1,8 +1,10 @@
 package sq
 
+import "core:fmt"
 import "core:math"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/peg"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -670,9 +672,15 @@ builtin_dispatch :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, args: []query.Value) ->
 		if args[0].kind == .Absent { return query.ABSENT, .Ok }
 		return query.built_deep(h, args[0])
 	case .Decode:
-		return codec_builtin(ctx, args, true)
+		return codec_builtin(ctx, args, true, false)
+	case .Try_Decode:
+		return codec_builtin(ctx, args, true, true)
 	case .Encode:
-		return codec_builtin(ctx, args, false)
+		return codec_builtin(ctx, args, false, false)
+	case .Parse:
+		return parse_builtin(ctx, args, false)
+	case .Try_Parse:
+		return parse_builtin(ctx, args, true)
 	case .Host_Input, .Host_Inputs, .Host_Args, .Host_Sources:
 		return query.NULL, ctx_raise(ctx, "host bindings are not callable")
 	case .Zip, .Search, .Css, .Xpath, .Jsonpath:
@@ -968,7 +976,7 @@ conversion_strict :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, v: query.Value) -> (qu
 	if v.kind == .Absent {
 		return query.ABSENT, ctx_raise(ctx, "absent cannot be converted")
 	}
-	if _, is_pat := is_pattern_marker(v); is_pat {
+	if is_pattern_marker(v) {
 		return query.NULL, ctx_raise(ctx, "pattern values cannot be converted to string" if id == .To_String else "pattern values cannot be converted")
 	}
 	#partial switch id {
@@ -1328,7 +1336,7 @@ source_format_builtin :: proc(ctx: ^Eval_Ctx, x: query.Value) -> (query.Value, q
 // ---------------------------------------------------------------------------
 
 @(private)
-codec_builtin :: proc(ctx: ^Eval_Ctx, args: []query.Value, is_decode: bool) -> (query.Value, query.Status) {
+codec_builtin :: proc(ctx: ^Eval_Ctx, args: []query.Value, is_decode: bool, is_try := false) -> (query.Value, query.Status) {
 	h := ctx.h
 	fmt_name, fst := req_text(ctx, args[1], "format name")
 	if fst != .Ok { return query.NULL, fst }
@@ -1337,14 +1345,138 @@ codec_builtin :: proc(ctx: ^Eval_Ctx, args: []query.Value, is_decode: bool) -> (
 	budget := tape.Budget{depth = u32(query.depth_limit(h)), memory = mem_limit}
 	if is_decode {
 		if host == nil || host.decode == nil {
-			return query.NULL, ctx_raise(ctx, "decode is not available without a host codec")
+			fn_name := "try_decode" if is_try else "decode"
+			return query.NULL, ctx_raise(ctx, fn_name, " is not available without a host codec")
 		}
-		return host.decode(host.data, h, fmt_name, args[0], budget)
+		if args[0].kind == .Absent { return query.ABSENT, .Ok }
+		v, st := host.decode(host.data, h, fmt_name, args[0], budget)
+		if st == .Ok || !is_try {
+			return v, st
+		}
+		if h.err.kind == .Budget || h.err.kind == .Depth || h.err.kind == .Memory {
+			return query.ABSENT, st
+		}
+		if h.err.kind == .Parse || (h.err.op == .Format && (h.err.sub == u8(query.Codec_Fault.Parse) || h.err.sub == u8(query.Codec_Fault.Bad_Input))) {
+			query.clear_error(h)
+			return query.ABSENT, .Ok
+		}
+		return query.ABSENT, st
 	}
 	if host == nil || host.encode == nil {
 		return query.NULL, ctx_raise(ctx, "encode is not available without a host codec")
 	}
 	return host.encode(host.data, h, fmt_name, args[0], budget)
+}
+
+// ---------------------------------------------------------------------------
+// PEG parsing (`parse` / `try_parse`)
+// ---------------------------------------------------------------------------
+
+@(private)
+parse_builtin :: proc(ctx: ^Eval_Ctx, args: []query.Value, is_try: bool) -> (query.Value, query.Status) {
+	h := ctx.h
+	fn_name := "try_parse" if is_try else "parse"
+	kind, idx, ok := pattern_marker_decode(args[1])
+	if !ok || kind != .Peg {
+		return query.ABSENT, ctx_raise(ctx, fn_name, " requires a PEG grammar as second argument, got ", type_name_of(ctx, args[1]))
+	}
+	pp, ppst := get_compiled_peg(ctx, idx)
+	if ppst != .Ok { return query.ABSENT, ppst }
+
+	rule_id := pp.entry_rule
+	partial := false
+	if len(args) >= 3 && args[2].kind != .Absent && query.type_of(args[2]) != .Null {
+		opt_val := args[2]
+		if query.type_of(opt_val) != .Object {
+			return query.ABSENT, ctx_raise(ctx, fn_name, " options must be an object, got ", type_name_of(ctx, opt_val))
+		}
+		c, cst := query.cursor_open(h, opt_val)
+		if cst != .Ok { return query.ABSENT, cst }
+		defer query.cursor_close(&c)
+		for {
+			if sst := ctx_step(ctx); sst != .Ok { return query.ABSENT, sst }
+			k, v, more, nst := query.cursor_next(h, &c)
+			defer { query.release(h, k); query.release(h, v) }
+			if nst != .Ok { return query.ABSENT, nst }
+			if !more { break }
+			key := query.text_of(k) if query.type_of(k) == .String else ""
+			switch key {
+			case "rule":
+				if query.type_of(v) != .String {
+					return query.ABSENT, ctx_raise(ctx, fn_name, " option 'rule' must be a string")
+				}
+				rname := query.text_of(v)
+				if rname == "%skip" {
+					return query.ABSENT, ctx_raise(ctx, "cannot use '%skip' as a parse entry rule")
+				}
+				rid, found := peg.find_rule(pp, rname)
+				if !found {
+					return query.ABSENT, ctx_raise(ctx, "unknown PEG rule '", rname, "'")
+				}
+				rule_id = rid
+			case "partial":
+				vt := query.type_of(v)
+				if vt != .True && vt != .False {
+					return query.ABSENT, ctx_raise(ctx, fn_name, " option 'partial' must be a boolean")
+				}
+				partial = (vt == .True)
+			case:
+				return query.ABSENT, ctx_raise(ctx, "unknown ", fn_name, " option '", key, "'")
+			}
+		}
+	}
+
+	text: string
+	if is_try {
+		if args[0].kind == .Absent || query.type_of(args[0]) != .String {
+			return query.ABSENT, .Ok
+		}
+		text = query.text_of(args[0])
+	} else {
+		t, tst := req_text(ctx, args[0], "parse input")
+		if tst != .Ok { return query.ABSENT, tst }
+		text = t
+	}
+
+	sc, scst := ensure_peg_scratch(ctx)
+	if scst != .Ok { return query.ABSENT, scst }
+	origin, spans, has_source := peg_provenance_for_value(ctx, args[0])
+	defer if spans != nil { delete(spans, query.heap_allocator(h)) }
+	val, res, st := query.peg_parse_to_document(
+		h, pp, sc, text, rule_id,
+		partial = partial, start = 0,
+		budget = ctx.steps, max_nodes = ctx.opts.max_nodes, origin = origin, synthetic = !has_source, origin_spans = spans,
+	)
+	if st != .Ok { return query.ABSENT, st }
+	if res.status == .Ok {
+		return val, .Ok
+	}
+	if is_try {
+		return query.ABSENT, .Ok
+	}
+	if !(ctx.prog.uses_provenance || ctx.opts.need_provenance) {
+		origin, spans, _ = peg_provenance_for_value(ctx, args[0], force = true)
+	}
+	line, col: int
+	if len(spans) > 0 {
+		pl := tape.origin_map_place(spans, transmute([]u8)text, u64(res.furthest_pos))
+		line, col = int(pl.line), int(pl.col)
+	} else {
+		line, col = line_col_of(text, res.furthest_pos)
+		if orig, has_orig := origin.?; has_orig {
+			if line == 1 {
+				col += int(orig.col)
+			}
+			line += int(orig.line)
+		}
+	}
+	rule_name := pp.rules[res.furthest_rule].name if int(res.furthest_rule) < len(pp.rules) else ""
+	loc_buf: [64]u8
+	loc_str := fmt.bprintf(loc_buf[:], "PEG parse failed at line %d, col %d", line, col)
+	if len(rule_name) > 0 {
+		return query.ABSENT, ctx_raise(ctx, loc_str, " (rule '", rule_name, "')")
+	}
+	return query.ABSENT, ctx_raise(ctx, loc_str)
 }
 
 // ---------------------------------------------------------------------------

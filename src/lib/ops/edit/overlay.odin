@@ -72,13 +72,14 @@ Container_Delta :: struct {
 // A fact an edit sets or deletes, with one value for its kind's shape: the lines of a text, an attribute's name in
 // `attr` and its value as the one line, a `.Tag_Number`'s `number`, or a `.Style`'s `style`.
 Fact_Override :: struct {
-	values:  []string,
-	attr:    string,
-	number:  i64,
-	kind:    tape.Fact_Kind,
-	style:   tape.Style,
-	deleted: bool,
-	padded:  bool,
+	values:    []string,
+	attr:      string,
+	number:    i64,
+	kind:      tape.Fact_Kind,
+	style:     tape.Style,
+	deleted:   bool,
+	padded:    bool,
+	preserved: bool,
 }
 
 // Self-referential pointer invariant: when `val_inline` is true, `val.text` / `val.raw` slices directly
@@ -109,8 +110,8 @@ Overlay :: struct {
 	by_base:                                 map[tape.Node_Index]Handle,
 	parents:                                 []tape.Node_Index,
 	// Conservative superset (`base.present | active_overrides`): deleting a base fact does not clear its bit.
-	present:                                 tape.Facts,
-	dirty, unlinked_parents, has_structural: bool,
+	present:                                                      tape.Facts,
+	dirty, unlinked_parents, has_structural, has_preserved_facts: bool,
 }
 
 @(require_results)

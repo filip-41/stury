@@ -1,9 +1,11 @@
 package sq
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/peg"
 import "stury:lib/base/regex"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -15,16 +17,19 @@ import schema_check "stury:lib/schema/check"
 Emit_Proc :: #type proc(user: rawptr, v: query.Value) -> (keep_going: bool, status: query.Status)
 
 Eval_Options :: struct {
-	input:        query.Value,
-	inputs:       query.Value,
-	args:         query.Value,
-	sources:      map[string]query.Value,
-	source_files: map[string]string,
-	host:         ^query.Embed_Host,
-	steps:        ^query.Step_Budget,
-	max_depth:    int,
-	raw_source:   string,
-	source_file:  string,
+	input:          query.Value,
+	inputs:         query.Value,
+	args:           query.Value,
+	sources:        map[string]query.Value,
+	source_files:   map[string]string,
+	host:           ^query.Embed_Host,
+	steps:          ^query.Step_Budget,
+	max_depth:       int,
+	raw_source:      string,
+	source_file:     string,
+	max_nodes:       u32,
+	has_raw_source:  bool,
+	need_provenance: bool,
 }
 
 // Persistent per-worker evaluation state reused across records for the same program.
@@ -40,6 +45,10 @@ Run :: struct {
 	seq_exprs:           []^Expr,
 	regex_scratch_ready: bool,
 	regex_scratch:       regex.Scratch,
+	peg_scratch:         peg.Scratch,
+	origin_lines:        tape.Line_Index,
+	origin_src_ptr:      rawptr,
+	origin_src_len:      int,
 	regex_cache_ready:   bool,
 	regex_cache:         query.Regex_Cache,
 	empty_args:          query.Value,
@@ -127,29 +136,26 @@ ctx_wrap_query_err :: proc(ctx: ^Eval_Ctx, offset: int) -> query.Status {
 
 @(private)
 resolve_doc_file :: proc(ctx: ^Eval_Ctx, doc: ^tape.Document) -> string {
-	if len(ctx.cur_source_file) > 0 {
-		return ctx.cur_source_file
-	}
-	if doc != nil && len(ctx.opts.sources) > 0 {
-		if inp_doc, _, idok := query.value_origin_doc(ctx.opts.input); idok && inp_doc == doc {
-			return ctx.opts.source_file
-		}
-		for name, sv in ctx.opts.sources {
-			if sdoc, _, sdok := query.value_origin_doc(sv); sdok && sdoc == doc {
-				if sf, ok := ctx.opts.source_files[name]; ok && len(sf) > 0 { return sf }
-				return name
-			}
-			if sv.kind == .Array {
-				for elem in query.items_of(sv) {
-					if edoc, _, edok := query.value_origin_doc(elem); edok && edoc == doc {
-						if sf, ok := ctx.opts.source_files[name]; ok && len(sf) > 0 { return sf }
-						return name
+	file := ctx.cur_source_file if len(ctx.cur_source_file) > 0 else ctx.opts.source_file
+	if len(ctx.cur_source_file) == 0 && doc != nil && len(ctx.opts.sources) > 0 {
+		if inp_doc, _, idok := query.value_origin_doc(ctx.opts.input); !idok || inp_doc != doc {
+			for name, sv in ctx.opts.sources {
+				sdoc, _, sdok := query.value_origin_doc(sv)
+				hit := sdok && sdoc == doc
+				if !hit && sv.kind == .Array {
+					for elem in query.items_of(sv) {
+						if edoc, _, edok := query.value_origin_doc(elem); edok && edoc == doc { hit = true; break }
 					}
+				}
+				if hit {
+					sf := ctx.opts.source_files[name]
+					file = sf if len(sf) > 0 else name
+					break
 				}
 			}
 		}
 	}
-	return ctx.opts.source_file
+	return "" if file == "<null>" else file
 }
 
 @(private)
@@ -229,6 +235,17 @@ ctx_scratch :: proc(ctx: ^Eval_Ctx) -> (^regex.Scratch, query.Status) {
 }
 
 @(private)
+ensure_peg_scratch :: proc(ctx: ^Eval_Ctx) -> (^peg.Scratch, query.Status) {
+	run := ctx.run
+	if !run.peg_scratch.initialized {
+		if !peg.scratch_init(&run.peg_scratch, query.heap_allocator(ctx.h)) {
+			return nil, query.fail_memory(ctx.h)
+		}
+	}
+	return &run.peg_scratch, .Ok
+}
+
+@(private)
 ctx_regex_cache :: proc(ctx: ^Eval_Ctx) -> ^query.Regex_Cache {
 	run := ctx.run
 	if !run.regex_cache_ready {
@@ -281,6 +298,12 @@ run_release_heap_state :: proc(run: ^Run) {
 		regex.scratch_destroy(&run.regex_scratch)
 		run.regex_scratch_ready = false
 	}
+	if run.peg_scratch.initialized {
+		peg.scratch_destroy(&run.peg_scratch)
+	}
+	tape.destroy_line_index(&run.origin_lines)
+	run.origin_src_ptr = nil
+	run.origin_src_len = 0
 	if run.regex_cache_ready {
 		query.regex_cache_destroy(&run.regex_cache)
 		run.regex_cache_ready = false
@@ -373,6 +396,15 @@ ctx_build_sources_value :: proc(ctx: ^Eval_Ctx, h: ^query.Heap, opts: Eval_Optio
 	return .Ok
 }
 
+@(private = "file", cold)
+mark_raw_string_input :: proc(ctx: ^Eval_Ctx) {
+	if ctx.opts.input.mark == 0 && ctx.opts.source_file != "<null>" {
+		if _, _, has_doc := query.value_origin_doc(ctx.opts.input, allow_synthetic = true); !has_doc {
+			ctx.opts.input.mark = SQ_RAW_INPUT_MARK
+		}
+	}
+}
+
 @(private)
 ctx_init_run :: proc(ctx: ^Eval_Ctx, run: ^Run, h: ^query.Heap, opts: Eval_Options) -> query.Status {
 	if run == nil || run.prog == nil || h == nil { return .Error }
@@ -395,6 +427,9 @@ ctx_init_run :: proc(ctx: ^Eval_Ctx, run: ^Run, h: ^query.Heap, opts: Eval_Optio
 		max_depth  = max_d,
 		run        = run,
 		cur_offset = -1,
+	}
+	if intrinsics.expect(ctx.opts.input.kind == .String, false) {
+		mark_raw_string_input(ctx)
 	}
 	ctx.steps = opts.steps if opts.steps != nil else &ctx.local_budget
 	if prog.uses_args {
@@ -576,7 +611,7 @@ eval_let_clause :: proc(ctx: ^Eval_Ctx, cl: ^Clause) -> query.Status {
 	prev_off := ctx.cur_offset
 	ctx.cur_offset = cl.offset
 	defer ctx.cur_offset = prev_off
-	return eval_let_binding(ctx, cl.name, cl.pattern, cl.expr, cl.has_type, cl.type_expr, cl.offset, cl.slot, "let clause", emit_findings = false)
+	return eval_let_binding(ctx, cl.name, cl.pattern, cl.expr, cl.has_type, cl.type_expr, cl.offset, cl.slot, "let clause", emit_findings = ctx.check_findings != nil)
 }
 
 // ---------------------------------------------------------------------------
@@ -678,7 +713,7 @@ emit_single_value :: proc(ctx: ^Eval_Ctx, v: query.Value, sink: Emit_Proc, user:
 		return true, .Ok
 	}
 	if check_pattern {
-		if _, is_pat := is_pattern_marker(v); is_pat {
+		if is_pattern_marker(v) {
 			query.release(ctx.h, v)
 			return false, ctx_raise(ctx, "pattern values cannot be emitted")
 		}
@@ -1120,7 +1155,7 @@ eval_source_seq :: proc(ctx: ^Eval_Ctx, e: ^Expr, sink: Emit_Proc, user: rawptr)
 			query.release(ctx.h, elem)
 			return false, ctx_raise(ctx, "array literal cannot contain absent")
 		}
-		if _, pl := is_pattern_marker(elem); pl {
+		if is_pattern_marker(elem) {
 			query.release(ctx.h, elem)
 			return false, ctx_raise(ctx, "array literal cannot contain a pattern value")
 		}
@@ -1599,8 +1634,8 @@ eval_builtin_args_from :: proc(ctx: ^Eval_Ctx, e: ^Expr, out: []query.Value, sta
 				for k in start ..< i { query.release(ctx.h, out[k]) }
 				return st
 			}
-			if _, is_pat := is_pattern_marker(v); is_pat {
-				allowed := e.call_builtin == .Matches || e.call_builtin == .Regex_Match || e.call_builtin == .Regex_Capture || e.call_builtin == .Regex_Replace || e.call_builtin == .Regex_Replace_All || e.call_builtin == .Type_Of
+			if is_pattern_marker(v) {
+				allowed := e.call_builtin == .Matches || e.call_builtin == .Parse || e.call_builtin == .Try_Parse || e.call_builtin == .Regex_Match || e.call_builtin == .Regex_Capture || e.call_builtin == .Regex_Replace || e.call_builtin == .Regex_Replace_All || e.call_builtin == .Type_Of
 				if !allowed {
 					query.release(ctx.h, v)
 					for k in start ..< i { query.release(ctx.h, out[k]) }
@@ -1869,7 +1904,7 @@ scalar_text_to_buffer :: proc(ctx: ^Eval_Ctx, out: ^[dynamic]u8, v: query.Value)
 	case .False:
 		return append_text_raw(out, "false"), .Ok
 	case .Number:
-		if _, is_pat := is_pattern_marker(v); is_pat {
+		if is_pattern_marker(v) {
 			return false, ctx_raise(ctx, "pattern values cannot be formatted as scalar text")
 		}
 		if st := query.write_json(ctx.h, out, v, {}); st != .Ok {

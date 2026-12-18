@@ -257,7 +257,7 @@ member_end :: proc "contextless" (cx: ^Cx, it: Item, col: int) -> u64 #no_bounds
 	}
 }
 
-@(private = "file")
+@(private)
 blank_line :: proc "contextless" (src: []u8, ls: u64) -> bool #no_bounds_check {
 	for i := ls; i < u64(len(src)); i += 1 {
 		if src[i] == '\n' { return true }

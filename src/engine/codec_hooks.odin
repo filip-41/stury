@@ -59,6 +59,14 @@ resolve_codec_target :: proc "contextless" (name: string, for_encode: bool) -> C
 }
 
 @(private = "file")
+raise_codec_fault :: proc(h: ^query.Heap, fmt_name, msg: string, fault: query.Codec_Fault) -> query.Status {
+	st := query.raise_text(h, "decode(", fmt_name, "): ", msg)
+	h.err.op = .Format
+	h.err.sub = u8(fault)
+	return st
+}
+
+@(private = "file")
 fail_tape_err :: proc(h: ^query.Heap, fmt_name: string, err: tape.Error, src: []u8) -> query.Status {
 	if b, ok := err.(tape.Exceeded); ok {
 		if b.kind == .Memory {
@@ -72,7 +80,7 @@ fail_tape_err :: proc(h: ^query.Heap, fmt_name: string, err: tape.Error, src: []
 		return query.fail(h, .Memory, .None)
 	}
 	buf: [256]u8
-	return query.raise_text(h, "decode(", fmt_name, "): ", tape.error_message(buf[:], err, src))
+	return raise_codec_fault(h, fmt_name, tape.error_message(buf[:], err, src), .Parse)
 }
 
 @(private = "file")
@@ -111,20 +119,14 @@ decode_hook :: proc(_: rawptr, h: ^query.Heap, fmt_name: string, input: query.Va
 	}
 
 	raw_in: []u8
-	if tgt.entry.binary {
-		if query.type_of(input) != .Bytes {
-			return query.NULL, query.raise_text(h, "decode(", fmt_name, "): binary format requires bytes input")
-		}
+	in_type := query.type_of(input)
+	if in_type == .Bytes {
 		raw_in = query.bytes_of(input)
+	} else if !tgt.entry.binary && in_type == .String {
+		raw_in = transmute([]u8)query.text_of(input)
 	} else {
-		t := query.type_of(input)
-		if t == .String {
-			raw_in = transmute([]u8)query.text_of(input)
-		} else if t == .Bytes {
-			raw_in = query.bytes_of(input)
-		} else {
-			return query.NULL, query.raise_text(h, "decode(", fmt_name, "): expected string or bytes input")
-		}
+		msg := "binary format requires bytes input" if tgt.entry.binary else "expected string or bytes input"
+		return query.NULL, raise_codec_fault(h, fmt_name, msg, .Bad_Input)
 	}
 
 	alloc := query.heap_allocator(h)

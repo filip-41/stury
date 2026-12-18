@@ -3,12 +3,64 @@ package cli
 import "base:runtime"
 import "core:fmt"
 import "core:io"
+import "core:strconv"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:stury"
 
 // `sq` check finding formatting, location remapping, and per-record check execution.
+
+@(private = "file")
+scan_digits :: proc "contextless" (s: string, start := 0) -> int {
+	i := start
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' { i += 1 }
+	return i
+}
+
+// Splits a leading `<line>:<col>: ` query-position prefix produced by `sq` runtime errors.
+@(private = "file")
+split_sq_query_loc :: proc(msg: string) -> (q_loc, rest: string, ok: bool) {
+	i := scan_digits(msg)
+	if i == 0 || i >= len(msg) || msg[i] != ':' { return "", msg, false }
+	col_start := i + 1
+	i = scan_digits(msg, col_start)
+	if i == col_start || i + 1 >= len(msg) || msg[i] != ':' || msg[i + 1] != ' ' { return "", msg, false }
+	return msg[:i], msg[i + 2:], true
+}
+
+@(private)
+write_sq_runtime_error :: proc(stderr_w: io.Writer, file, msg: string) {
+	if stderr_w.procedure == nil { return }
+	if q_loc, rest, ok := split_sq_query_loc(msg); ok {
+		fmt.wprintf(stderr_w, "stury: sq error (%s, query %s): %s\n", file, q_loc, rest)
+	} else {
+		fmt.wprintf(stderr_w, "stury: sq error (%s): %s\n", file, msg)
+	}
+}
+
+@(private = "file")
+parse_peg_err_loc :: proc(msg: string) -> (line, col, loc_lo, loc_hi: int, ok: bool) {
+	q_loc, body, has_q := split_sq_query_loc(msg)
+	body_off := len(q_loc) + 2 if has_q else 0
+	PREFIX :: "PEG parse failed at line "
+	if !strings.has_prefix(body, PREFIX) { return 0, 0, 0, 0, false }
+	line_lo := body_off + len(PREFIX)
+	s := body[len(PREFIX):]
+	i := scan_digits(s)
+	if i == 0 { return 0, 0, 0, 0, false }
+	l, lok := strconv.parse_int(s[:i], 10)
+	if !lok || l <= 0 { return 0, 0, 0, 0, false }
+	COL_PREFIX :: ", col "
+	if !strings.has_prefix(s[i:], COL_PREFIX) { return 0, 0, 0, 0, false }
+	col_start := i + len(COL_PREFIX)
+	s2 := s[col_start:]
+	j := scan_digits(s2)
+	if j == 0 { return 0, 0, 0, 0, false }
+	c, cok := strconv.parse_int(s2[:j], 10)
+	if !cok || c <= 0 { return 0, 0, 0, 0, false }
+	return l, c, line_lo, line_lo + col_start + j, true
+}
 
 @(private)
 Sq_Check_State :: struct {
@@ -85,10 +137,18 @@ sq_remap_finding_loc :: proc(
 	line_offset, col_offset: i64,
 	is_binary: bool,
 	file_lidx: ^tape.Line_Index,
+	raw_line_fallback := false,
+	raw_line_len := 0,
 ) {
-	if !f.has_loc { return }
 	if f.file != "" && f.file != disp { return }
-	if place_off > 0 {
+	if !f.has_loc {
+		if !raw_line_fallback || len(full_src) == 0 { return }
+		f.has_loc = true
+		f.offset = int(place_off)
+		f.length = raw_line_len
+		pl := tape.offset_place(full_src, file_lidx, min(place_off, u64(len(full_src))))
+		f.line, f.col = int(pl.line), int(pl.col)
+	} else if place_off > 0 {
 		file_off := place_off + u64(max(f.offset, 0))
 		f.offset = int(file_off)
 		if !is_binary && f.line > 0 && len(full_src) > 0 {
@@ -118,11 +178,13 @@ sq_check_emit_findings :: proc(
 	worst: ^int,
 	ci_rep: ^CI_Report,
 	stderr_w: io.Writer,
+	raw_line_fallback := false,
+	raw_line_len := 0,
 ) -> bool {
 	unbounded_ci := ci_rep != nil && (o.baseline_file != "" || o.update_baseline_file != "")
 	cap := 0 if unbounded_ci else o.max_errors
 	for &f in findings {
-		sq_remap_finding_loc(&f, disp, full_src, place_off, line_offset, col_offset, is_binary, file_lidx)
+		sq_remap_finding_loc(&f, disp, full_src, place_off, line_offset, col_offset, is_binary, file_lidx, raw_line_fallback, raw_line_len)
 		if f.severity == .Error { worst^ = max(worst^, EXIT_FALSY) }
 		if cap > 0 && findings_shown^ >= cap {
 			if ci_rep != nil {
@@ -175,6 +237,8 @@ check_bytes_sq :: proc(
 	xml_transcoded := false,
 	pre_doc: ^tape.Document = nil,
 	pre_node := tape.ROOT,
+	raw_mode := false,
+	raw_as_string := false,
 ) -> int {
 	unbounded_ci := o.baseline_file != "" || o.update_baseline_file != ""
 	cap_errs := 0 if unbounded_ci else o.max_errors
@@ -187,35 +251,69 @@ check_bytes_sq :: proc(
 	built_doc: tape.Document
 	has_built := false
 	defer if has_built { tape.destroy_document(&built_doc) }
-	doc_ptr := pre_doc
-	if doc_ptr == nil {
-		ro := read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded)
-		berr: tape.Error
-		built_doc, berr = engine.build(src, sp, ro, alloc)
-		if berr != nil {
-			if osink != nil { _ = out_stream_flush(osink) }
-			_ = report_tape_error(ci_rep, stderr_w, disp, berr, src, sp, o.skip_bad, place_src, place_off, lidx, cap_errs, shown, no_snippet = no_snip, line_offset = line_offset, col_offset = col_offset)
-			if qw != nil && qw.active {
-				_ = quarantine_write_bad(qw, rec_no, disp, berr, src, sp, alloc, place_src, place_off, line_offset = line_offset, col_offset = col_offset, lidx = lidx)
-			}
-			return EXIT_RUNTIME
-		}
-		has_built, doc_ptr = true, &built_doc
-	}
 
-	raw_src := string(src) if pre_doc == nil else string(pre_doc.src)
-	findings, res := stury.session_sq_check_doc(sq_chk.worker, doc_ptr, source_file = disp, raw_source = raw_src, slurp = o.slurp, node = pre_node, allocator = alloc)
+	findings: []stury.Sq_Check_Finding
+	res: stury.Query_Result
+	if raw_mode {
+		findings, res = stury.session_sq_check_raw(sq_chk.worker, string(src), source_file = disp, as_string = raw_as_string, slurp = o.slurp, allocator = alloc)
+	} else {
+		doc_ptr := pre_doc
+		if doc_ptr == nil {
+			ro := read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded)
+			berr: tape.Error
+			built_doc, berr = engine.build(src, sp, ro, alloc)
+			if berr != nil {
+				if osink != nil { _ = out_stream_flush(osink) }
+				_ = report_tape_error(ci_rep, stderr_w, disp, berr, src, sp, o.skip_bad, place_src, place_off, lidx, cap_errs, shown, no_snippet = no_snip, line_offset = line_offset, col_offset = col_offset)
+				if qw != nil && qw.active {
+					_ = quarantine_write_bad(qw, rec_no, disp, berr, src, sp, alloc, place_src, place_off, line_offset = line_offset, col_offset = col_offset, lidx = lidx)
+				}
+				return EXIT_RUNTIME
+			}
+			has_built, doc_ptr = true, &built_doc
+		}
+
+		raw_src := string(src) if pre_doc == nil else string(pre_doc.src)
+		findings, res = stury.session_sq_check_doc(sq_chk.worker, doc_ptr, source_file = disp, raw_source = raw_src, slurp = o.slurp, node = pre_node, allocator = alloc)
+	}
 	defer stury.query_result_destroy(&res)
+	full_src := place_src if len(place_src) > 0 else src
 	if res.err != .None {
 		if res.err == .Stopped { return EXIT_OK }
 		if osink != nil { _ = out_stream_flush(osink) }
 		msg := res.message if len(res.message) > 0 else ("budget exceeded" if res.err == .Exceeded else "execution failed")
+		peg_line, peg_col, loc_lo, loc_hi, has_peg := parse_peg_err_loc(msg)
+		remapped_msg: string
+		defer if len(remapped_msg) > 0 { delete(remapped_msg, alloc) }
+		if has_peg {
+			orig_line, orig_col := peg_line, peg_col
+			if place_off > 0 && len(full_src) > 0 {
+				pl := tape.offset_place(full_src, lidx, min(place_off, u64(len(full_src))))
+				if pl.line > 0 {
+					if peg_line == 1 && pl.col > 1 { peg_col += int(pl.col) - 1 }
+					peg_line += int(pl.line) - 1
+				}
+			}
+			if peg_line == 1 && col_offset > 0 { peg_col += int(col_offset) }
+			if line_offset > 0 { peg_line += int(line_offset) }
+			if peg_line != orig_line || peg_col != orig_col {
+				coord_buf: [64]u8
+				coord_str := fmt.bprintf(coord_buf[:], "%d, col %d", peg_line, peg_col)
+				if rm, rerr := strings.concatenate({msg[:loc_lo], coord_str, msg[loc_hi:]}, alloc); rerr == nil {
+					remapped_msg = rm
+					msg = remapped_msg
+				}
+			}
+		}
 		if ci_rep != nil {
 			_ = ci_report_push(ci_rep, {
 				code       = "sq.budget_exceeded" if res.err == .Exceeded else "sq.runtime",
 				rule_name  = "sq budget exceeded" if res.err == .Exceeded else "sq runtime error",
 				level      = .Error,
 				file       = disp,
+				line       = peg_line if has_peg else 0,
+				col        = peg_col if has_peg else 0,
+				format     = "peg" if has_peg else "",
 				detail_key = msg,
 				message    = msg,
 				record_id  = rec_no,
@@ -224,7 +322,7 @@ check_bytes_sq :: proc(
 		} else if res.err == .Exceeded {
 			fmt.wprintf(stderr_w, "stury: budget exceeded (%s): %s%s\n", disp, msg, budget_flag_hint(o.budget, msg))
 		} else {
-			fmt.wprintf(stderr_w, "stury: sq error (%s): %s\n", disp, msg)
+			write_sq_runtime_error(stderr_w, disp, msg)
 		}
 		if qw != nil && qw.active {
 			_ = quarantine_write_sq_invalid(qw, rec_no, disp, nil, msg, src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc, place_src, place_off, o.redact_paths[:], line_offset, col_offset, lidx)
@@ -233,8 +331,8 @@ check_bytes_sq :: proc(
 	}
 	defer stury.sq_destroy_check_findings(findings, alloc)
 	worst := EXIT_OK
-	full_src := place_src if len(place_src) > 0 else src
-	if !sq_check_emit_findings(o, findings, disp, full_src, place_off, line_offset, col_offset, e.binary, lidx, rec_no, shown, noted, &worst, ci_rep, stderr_w) {
+	raw_line_fallback := raw_mode && raw_as_string && !o.slurp
+	if !sq_check_emit_findings(o, findings, disp, full_src, place_off, line_offset, col_offset, false if raw_mode else e.binary, lidx, rec_no, shown, noted, &worst, ci_rep, stderr_w, raw_line_fallback = raw_line_fallback, raw_line_len = len(src)) {
 		return EXIT_RUNTIME
 	}
 	if worst != EXIT_OK && qw != nil && qw.active {

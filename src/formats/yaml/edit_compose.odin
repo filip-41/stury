@@ -260,6 +260,10 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 			append(&b, ..pair) or_return
 		} else {
 			ft := flow_text(cx, v, t, sh) or_return
+			if !need_colon && !need_prefix_space && len(ft) > 0 && ft[0] == '#' && lo > 0 && !kernel.is_ws(src[lo - 1]) {
+				append(&b, ' ') or_return
+				need_prefix_space = true
+			}
 			append(&b, ..ft) or_return
 		}
 		return add_splice(cx, lo, hi, b[:], tape.Node_Index(v), subtree_only && !need_prefix_space && !need_colon)
@@ -308,11 +312,21 @@ place :: proc(cx: ^Cx, v: u32, t_in: []u8, sh_in: Text_Shape, subtree_only_in :=
 		put_spaces_to(&b, int(lo - from)) or_return
 		put_lines(cx, &b, t, column_of(src, lo)) or_return
 	case lead_end(src, lo) < lo && src[lead_end(src, lo) - 1] == '-' && bytes.index_byte(src[lead_end(src, lo):lo], '\t') < 0:
-		put_lines(cx, &b, t, column_of(src, lo)) or_return
+		if has_trailing_hash_comment(src, lo, hi) {
+			return insert_block_after_comment(cx, &b, lead_end(src, lo), hi, t, sh.head, column_of(src, lo), tape.Node_Index(v))
+		}
+		if sh.head == 0 && len(t) > 0 && t[0] == '#' {
+			from = lead_end(src, lo)
+			col := column_of(src, cx.lo[p]) + 2
+			append_eol_indent(cx, &b, col) or_return
+			put_lines(cx, &b, t, col) or_return
+		} else {
+			put_lines(cx, &b, t, column_of(src, lo)) or_return
+		}
 	case:
 		from = lead_end(src, lo)
 		col := column_of(src, cx.lo[p]) + 2
-		if from > 0 && src[from - 1] == '-' {
+		if from > 0 && src[from - 1] == '-' && !(sh.head == 0 && len(t) > 0 && t[0] == '#') {
 			append(&b, ' ') or_return
 			col = column_of(src, from) + 1
 		} else {
@@ -334,25 +348,33 @@ has_trailing_hash_comment :: proc "contextless" (src: []u8, lo, hi: u64) -> bool
 }
 
 @(private)
+insert_block_after_comment :: proc(cx: ^Cx, b: ^[dynamic]u8, from, hi: u64, t: []u8, head, col: int, node: tape.Node_Index) -> Edit_Error {
+	body := t
+	if head > 0 {
+		append(b, ' ') or_return
+		append(b, ..t[:head]) or_return
+		body = t[min(len(t), bytes.index_byte(t, '\n') + 1):]
+	}
+	add_splice(cx, from, hi, b[:], node, false) or_return
+	nl := edit.next_line(cx.src, hi)
+	lines := make([dynamic]u8, 0, len(body) + col + 4, cx.a) or_return
+	eof_no_nl := nl == u64(len(cx.src)) && (nl == 0 || cx.src[nl - 1] != '\n')
+	if eof_no_nl { append(&lines, cx.eol) or_return }
+	if len(body) > 0 && body[0] != '\n' && body[0] != '\r' { put_spaces_to(&lines, col) or_return }
+	put_lines(cx, &lines, body, col) or_return
+	if !eof_no_nl { append(&lines, cx.eol) or_return }
+	return add_splice(cx, nl, nl, lines[:], node, false, end_insert = true)
+}
+
+@(private)
 place_literal_with_comment :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, lo, hi: u64, t: []u8, col: int) -> Edit_Error {
-	src := cx.src
 	nl_in := bytes.index_byte(t, '\n')
 	if nl_in < 0 {
 		put_lines(cx, b, t, col) or_return
 		return add_splice(cx, lo, hi, b[:], tape.Node_Index(v), false)
 	}
-	hdr := trim_break(t[:nl_in + 1])
-	body := t[nl_in + 1:]
-	append(b, ..hdr) or_return
-	add_splice(cx, lo, hi, b[:], tape.Node_Index(v), false) or_return
-	nl := edit.next_line(src, hi)
-	lines := make([dynamic]u8, 0, len(body) + col + 4, cx.a) or_return
-	eof_no_nl := nl == u64(len(src)) && (nl == 0 || src[nl - 1] != '\n')
-	if eof_no_nl { append(&lines, cx.eol) or_return }
-	if len(body) > 0 && body[0] != '\n' && body[0] != '\r' { put_spaces_to(&lines, col) or_return }
-	put_lines(cx, &lines, body, col) or_return
-	if !eof_no_nl { append(&lines, cx.eol) or_return }
-	return add_splice(cx, nl, nl, lines[:], tape.Node_Index(v), false, end_insert = true)
+	append(b, ..trim_break(t[:nl_in + 1])) or_return
+	return insert_block_after_comment(cx, b, lo, hi, t[nl_in + 1:], 0, col, tape.Node_Index(v))
 }
 
 @(private)
@@ -381,21 +403,14 @@ place_value :: proc(cx: ^Cx, b: ^[dynamic]u8, v: u32, t: []u8, sh: Text_Shape) -
 		}
 		learn_layout(cx)
 		bcol := kcol + (cx.seq_off if sh.seq else cx.step)
+		if has_trailing_hash_comment(src, lo, hi) {
+			insert_block_after_comment(cx, b, lead_end(src, lo), hi, t, sh.head, bcol, tape.Node_Index(v)) or_return
+			return hi, true, true, nil
+		}
 		body := t
 		if sh.head > 0 {
 			append(b, ' ') or_return; append(b, ..t[:sh.head]) or_return
 			body = t[min(len(t), bytes.index_byte(t, '\n') + 1):]
-		}
-		if hi > 0 && hi < u64(len(src)) && src[hi - 1] != '\n' && rest_is_blank(src, hi) && bytes.index_byte(src[hi:content_end(src, hi)], '#') >= 0 {
-			add_splice(cx, lead_end(src, lo), hi, b[:], tape.Node_Index(v), false) or_return
-			nl := edit.next_line(src, hi)
-			lines := make([dynamic]u8, 0, len(body) + bcol + 4, cx.a) or_return
-			if nl == u64(len(src)) && src[nl - 1] != '\n' { append(&lines, cx.eol) or_return }
-			put_spaces_to(&lines, bcol) or_return
-			put_lines(cx, &lines, body, bcol) or_return
-			if nl < u64(len(src)) || src[nl - 1] == '\n' { append(&lines, cx.eol) or_return }
-			add_splice(cx, nl, nl, lines[:], tape.Node_Index(v), false, end_insert = true) or_return
-			return hi, true, true, nil
 		}
 		append_eol_indent(cx, b, bcol) or_return
 		put_lines(cx, b, body, bcol) or_return
@@ -448,15 +463,75 @@ anchor_name_of :: proc "contextless" (doc: ^tape.Document, node: u32) -> (name: 
 }
 
 @(private)
-extract_node_source :: proc(cx: ^Cx, a: u32, include_anchor, include_tag: bool) -> (out: []u8, sh: Text_Shape, err: Edit_Error) {
+block_source_end :: proc "contextless" (cx: ^Cx, a: u32) -> u64 #no_bounds_check {
+	src := cx.src
+	hi := cx.hi[a]
+	if has_trailing_hash_comment(src, cx.lo[a], hi) {
+		hi = content_end(src, hi)
+	}
+	basis := column_of(src, cx.lo[a])
+	foot_min_col := basis
+	if p := cx.parent[a]; p != NIL && is_block(cx, p) {
+		foot_min_col = max(basis, column_of(src, cx.lo[p]) + 1)
+	}
+	q := hi
+	if !(q > 0 && src[q - 1] == '\n') { q = edit.next_line(src, q) }
+	for q < u64(len(src)) {
+		r := q
+		for r < u64(len(src)) && blank_line(src, r) { r = edit.next_line(src, r) }
+		if r >= u64(len(src)) { break }
+		i := r
+		for i < u64(len(src)) && (src[i] == ' ' || src[i] == '\t') { i += 1 }
+		if i >= u64(len(src)) || src[i] != '#' || int(i - r) < foot_min_col { break }
+		hi = content_end(src, r)
+		q = edit.next_line(src, r)
+	}
+	return hi
+}
+
+@(private = "file")
+append_dedented_lines :: proc(b: ^[dynamic]u8, src: []u8, basis: int, dedent_first: bool) -> Edit_Error {
+	for ls := 0; ls < len(src); {
+		nl := bytes.index_byte(src[ls:], '\n')
+		stop := len(src) if nl < 0 else ls + nl + 1
+		line := src[ls:stop]
+		if dedent_first || ls > 0 {
+			cut := 0
+			for cut < basis && cut < len(line) && line[cut] == ' ' { cut += 1 }
+			line = line[cut:]
+		}
+		append(b, ..line) or_return
+		ls = stop
+	}
+	return nil
+}
+
+@(private)
+extract_node_source :: proc(cx: ^Cx, a: u32, include_anchor, include_tag: bool, include_comments := true) -> (out: []u8, sh: Text_Shape, err: Edit_Error) {
 	doc := cx.doc
 	nd := doc.nodes[a]
+	blk := is_block(cx, a)
 	b := make([dynamic]u8, 0, int(cx.hi[a] - cx.lo[a]) + 32, cx.a) or_return
 	prop_facts: [2]tape.Fact
 	prop_n := 0
+	hdr_comment: []u8
+	prop_end := u64(0)
+	after_hdr := u64(0)
 	for f in tape.facts_of(doc, tape.Node_Index(a)) {
+		if (f.kind == .Tag || f.kind == .Anchor) && f.lo + u64(f.n) <= cx.lo[a] {
+			prop_end = max(prop_end, f.lo + u64(f.n))
+			after_hdr = max(after_hdr, edit.next_line(cx.src, f.lo + u64(f.n)))
+		}
 		if (f.kind == .Tag && include_tag) || (f.kind == .Anchor && include_anchor) {
 			if prop_n < 2 { prop_facts[prop_n] = f; prop_n += 1 }
+		} else if blk && include_comments && f.kind == .Comment_Inline && f.lo < cx.lo[a] && len(hdr_comment) == 0 {
+			hdr_comment = cx.src[f.lo : f.lo + u64(f.n)]
+		}
+	}
+	if blk && include_comments && len(hdr_comment) == 0 && prop_end > 0 && prop_end < cx.lo[a] && rest_is_blank(cx.src, prop_end) {
+		end_line := content_end(cx.src, prop_end)
+		if hash := bytes.index_byte(cx.src[prop_end:end_line], '#'); hash >= 0 {
+			hdr_comment = cx.src[prop_end + u64(hash) : end_line]
 		}
 	}
 	if prop_n == 2 && prop_facts[1].lo < prop_facts[0].lo {
@@ -467,36 +542,70 @@ extract_node_source :: proc(cx: ^Cx, a: u32, include_anchor, include_tag: bool) 
 		if i > 0 { append(&b, ' ') or_return }
 		append(&b, ..tape.span_bytes(doc, prop_facts[i].lo, prop_facts[i].n)) or_return
 	}
+	if blk && len(hdr_comment) > 0 {
+		if len(b) > 0 { append(&b, ' ') or_return }
+		append(&b, ..hdr_comment) or_return
+	}
 	prop_head := len(b)
 	empty_scalar := nd.kind <= .Plain && nd.n == 0
 	if empty_scalar {
 		if !has_prop { append(&b, "null") or_return }
+		if include_comments && has_trailing_hash_comment(cx.src, cx.lo[a], cx.hi[a]) {
+			tail := cx.src[cx.hi[a]:content_end(cx.src, cx.hi[a])]
+			if len(tail) > 0 && tail[0] == '#' { append(&b, ' ') or_return }
+			append(&b, ..tail) or_return
+		}
 		return b[:], {form = .Inline}, nil
 	}
 	basis := basis_of(cx, a)
-	src := trim_break(cx.src[cx.lo[a]:cx.hi[a]])
-	if has_prop {
-		if is_block(cx, a) { append(&b, cx.eol) or_return } else { append(&b, ' ') or_return }
+	if blk {
+		if prop_head > 0 { append(&b, cx.eol) or_return }
+		if include_comments {
+			if p := cx.parent[a]; p != NIL {
+				if doc.nodes[p].kind == .Object && nd.role == .Value {
+					colon := colon_after(cx.src, cx.hi[a - 1])
+					if colon < cx.lo[a] {
+						after_hdr = max(after_hdr, edit.next_line(cx.src, colon + 1))
+					}
+				} else if doc.nodes[p].kind == .Array && after_hdr == 0 {
+					if ms, merr := member_start(cx, a); merr == nil && ms < yaml_line_start(cx.src, cx.lo[a]) {
+						after_hdr = edit.next_line(cx.src, ms)
+					}
+				}
+			}
+			first_ls := yaml_line_start(cx.src, cx.lo[a])
+			if after_hdr > 0 && after_hdr < first_ls {
+				if c_ls, has_c := first_comment_line(cx.src, after_hdr, first_ls); has_c {
+					append_dedented_lines(&b, cx.src[c_ls:first_ls], basis, dedent_first = true) or_return
+				}
+			}
+		}
+		src_hi := block_source_end(cx, a) if include_comments else cx.hi[a]
+		src := trim_break(cx.src[cx.lo[a]:src_hi])
+		append_dedented_lines(&b, src, basis, dedent_first = false) or_return
+		t := trim_break(b[:])
+		return t, {form = .Block, seq = nd.kind == .Array, head = prop_head}, nil
 	}
 	pair := nd.kind == .Object && (cx.flags[a] & {.Flow, .Bracket} == {.Flow})
-	if pair { append(&b, '{') or_return }
-	for ls := 0; ls < len(src); {
-		nl := bytes.index_byte(src[ls:], '\n')
-		stop := len(src) if nl < 0 else ls + nl + 1
-		line := src[ls:stop]
-		if ls > 0 {
-			cut := 0
-			for cut < basis && cut < len(line) && line[cut] == ' ' { cut += 1 }
-			line = line[cut:]
+	src_hi := cx.hi[a]
+	trailing_cmt: []u8
+	if include_comments && has_trailing_hash_comment(cx.src, cx.lo[a], cx.hi[a]) {
+		end_line := content_end(cx.src, cx.hi[a])
+		if pair {
+			trailing_cmt = cx.src[cx.hi[a]:end_line]
+		} else {
+			src_hi = end_line
 		}
-		append(&b, ..line) or_return
-		ls = stop
 	}
-	if pair { append(&b, '}') or_return }
+	src := trim_break(cx.src[cx.lo[a]:src_hi])
+	if has_prop { append(&b, ' ') or_return }
+	if pair { append(&b, '{') or_return }
+	append_dedented_lines(&b, src, basis, dedent_first = false) or_return
+	if pair {
+		append(&b, '}') or_return
+		if len(trailing_cmt) > 0 { append(&b, ..trailing_cmt) or_return }
+	}
 	t := trim_break(b[:])
-	if is_block(cx, a) {
-		return t, {form = .Block, seq = nd.kind == .Array, head = prop_head if has_prop else 0}, nil
-	}
 	if nd.kind == .String && is_block_scalar_style(text_style_of(nd.spelling)) {
 		return t, {form = .Literal}, nil
 	}
@@ -506,22 +615,13 @@ extract_node_source :: proc(cx: ^Cx, a: u32, include_anchor, include_tag: bool) 
 @(private)
 emit_anchor_as_alias :: proc(cx: ^Cx, a: u32, name: string) -> Edit_Error {
 	old_lo := props_lo(cx.doc, a, cx.lo[a])
-	old_hi := cx.hi[a]
+	old_hi := block_source_end(cx, a) if is_block(cx, a) else cx.hi[a]
 	if old_hi > old_lo && cx.src[old_hi - 1] == '\n' {
 		old_hi -= 1
 		if old_hi > old_lo && cx.src[old_hi - 1] == '\r' { old_hi -= 1 }
 	}
-	b := make([dynamic]u8, 0, len(name) + 16, cx.a) or_return
+	b := make([dynamic]u8, 0, len(name) + 2, cx.a) or_return
 	append(&b, '*') or_return
 	append(&b, name) or_return
-	if is_block(cx, a) {
-		for f in tape.facts_of(cx.doc, tape.Node_Index(a)) {
-			if f.kind == .Comment_Inline && yaml_line_start(cx.src, f.lo) == yaml_line_start(cx.src, old_lo) {
-				append(&b, ' ') or_return
-				append(&b, ..cx.src[f.lo : f.lo + u64(f.n)]) or_return
-				break
-			}
-		}
-	}
 	return add_splice(cx, old_lo, old_hi, b[:], tape.Node_Index(a), false)
 }

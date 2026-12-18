@@ -377,7 +377,7 @@ eval_for_simple :: proc(ctx: ^Eval_Ctx, fb: ^For_Block, sink: Emit_Proc, user: r
 			if elem.kind == .Absent {
 				return false, ctx_raise(ctx, "array literal cannot contain absent")
 			}
-			if _, pl := is_pattern_marker(elem); pl {
+			if is_pattern_marker(elem) {
 				return false, ctx_raise(ctx, "array literal cannot contain a pattern value")
 			}
 			return for_simple_row(ctx, fb, slot, elem, yield_self, is_top, sink, user)
@@ -390,7 +390,7 @@ eval_for_simple :: proc(ctx: ^Eval_Ctx, fb: ^For_Block, sink: Emit_Proc, user: r
 			if elem.kind == .Absent {
 				return false, ctx_raise(ctx, "array literal cannot contain absent")
 			}
-			if _, pl := is_pattern_marker(elem); pl {
+			if is_pattern_marker(elem) {
 				return false, ctx_raise(ctx, "array literal cannot contain a pattern value")
 			}
 			return for_simple_row(ctx, fb, slot, elem, yield_self, is_top, sink, user)

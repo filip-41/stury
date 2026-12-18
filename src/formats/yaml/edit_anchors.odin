@@ -5,6 +5,7 @@ import "core:bytes"
 import "core:fmt"
 import "core:slice"
 import "core:strings"
+import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -141,7 +142,8 @@ plan_anchor_reorder :: proc(cx: ^Cx, h: Handle, c: u32, items: []Item, removed: 
 
 	for sw in swaps {
 		if sw.skip { continue }
-		t, sh := extract_node_source(cx, sw.anchor, true, true) or_return
+		include_comments := is_block(cx, sw.anchor) && doc.nodes[sw.alias].role != .Key
+		t, sh := extract_node_source(cx, sw.anchor, true, true, include_comments) or_return
 		if doc.nodes[sw.alias].role == .Key {
 			add_splice(cx, cx.lo[sw.alias], cx.hi[sw.alias], t, tape.Node_Index(sw.alias), false) or_return
 		} else {
@@ -208,7 +210,8 @@ unshare_anchor :: proc(cx: ^Cx, a: u32, strip_source := true) -> Edit_Error {
 	detail := "unshared anchor into standalone node"
 	if live_count > 0 {
 		need_anch := live_count >= 2 || cx.writes_alias
-		t, sh := extract_node_source(cx, root_a, need_anch, true) or_return
+		include_comments := first_u == NIL || nodes[first_u].role != .Key
+		t, sh := extract_node_source(cx, root_a, need_anch, true, include_comments) or_return
 		before_len := len(cx.splices)
 		if first_u != NIL {
 			target_path := yaml_node_path(cx, first_u) or_return
@@ -361,38 +364,42 @@ strip_anchor_fact :: proc(cx: ^Cx, v: u32, f: tape.Fact) -> Edit_Error {
 
 @(private = "file")
 place_merge_alias :: proc(cx: ^Cx, ma: Merge_Alias, t: []u8, sh: Text_Shape) -> Edit_Error {
+	src := cx.src
 	if ma.flow || sh.form != .Block {
 		ft := t
 		if ma.flow {
-			parse_src := t
-			if sh.head > 0 {
-				pb := make([dynamic]u8, 0, len(t) + 4, cx.a) or_return
-				append(&pb, "--- ") or_return
-				append(&pb, ..t) or_return
-				parse_src = pb[:]
-			}
-			doc, berr := build(parse_src, cx.spec, {format = cx.yaml_opts}, cx.a)
-			defer tape.destroy_document(&doc)
-			if berr == nil {
-				if written, _, werr := write(&doc, cx.spec, {format = cx.yaml_opts}, cx.a); werr == nil {
-					if sh.head > 0 && len(written) >= 4 && string(written[:3]) == "---" && (written[3] == ' ' || written[3] == '\n') {
-						written = written[4:]
-					}
-					ft = bytes.trim_right(written, transmute([]u8)string(" \t\r\n"))
-				}
-			}
+			ft, _ = rewrite_flow_fragment(cx, t, sh, trim_cutset = " \t\r\n") or_return
+		}
+		need_sp := ma.flow && len(ft) > 0 && ft[0] == '#' && ma.alias_lo > 0 && !kernel.is_ws(src[ma.alias_lo - 1])
+		if bytes.index_byte(ft, '\n') >= 0 || need_sp {
+			fb := make([dynamic]u8, 0, len(ft) + 16, cx.a) or_return
+			if need_sp { append(&fb, ' ') or_return }
+			put_lines(cx, &fb, ft, ma.parent_col + 2) or_return
+			ft = fb[:]
 		}
 		return add_splice(cx, ma.alias_lo, ma.alias_hi, ft, tape.ROOT, false)
 	}
-	le := lead_end(cx.src, ma.alias_lo)
-	if le > 0 && cx.src[le - 1] == '-' && bytes.index_byte(cx.src[le:ma.alias_lo], '\t') < 0 {
+	le := lead_end(src, ma.alias_lo)
+	if le > 0 && src[le - 1] == '-' && bytes.index_byte(src[le:ma.alias_lo], '\t') < 0 {
+		col := column_of(src, ma.alias_lo)
 		b := make([dynamic]u8, 0, len(t) + 16, cx.a) or_return
-		put_lines(cx, &b, t, column_of(cx.src, ma.alias_lo)) or_return
+		if has_trailing_hash_comment(src, ma.alias_lo, ma.alias_hi) {
+			return insert_block_after_comment(cx, &b, le, ma.alias_hi, t, sh.head, col, tape.ROOT)
+		}
+		if sh.head == 0 && len(t) > 0 && t[0] == '#' {
+			append_eol_indent(cx, &b, col) or_return
+			put_lines(cx, &b, t, col) or_return
+			return add_splice(cx, le, ma.alias_hi, b[:], tape.ROOT, false)
+		}
+		put_lines(cx, &b, t, col) or_return
 		return add_splice(cx, ma.alias_lo, ma.alias_hi, b[:], tape.ROOT, false)
 	}
 	learn_layout(cx)
 	bcol := ma.parent_col + cx.step
 	b := make([dynamic]u8, 0, len(t) + 16, cx.a) or_return
+	if has_trailing_hash_comment(src, ma.alias_lo, ma.alias_hi) {
+		return insert_block_after_comment(cx, &b, le, ma.alias_hi, t, sh.head, bcol, tape.ROOT)
+	}
 	body := t
 	if sh.head > 0 {
 		append(&b, ' ') or_return; append(&b, ..t[:sh.head]) or_return

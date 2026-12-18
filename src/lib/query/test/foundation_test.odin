@@ -368,6 +368,32 @@ statistics_skip_nulls_and_bivariate_pairwise :: proc(t: ^testing.T) {
 	_, bad_len := query.bivariate(h, xs, short_y, .Corr, skip_nulls = true)
 	testing.expect_value(t, bad_len, query.Status.Error)
 	query.clear_error(h)
+
+	// `summary` skips null elements in numeric arrays, returns null when all elements are null,
+	// and still rejects non-null non-numeric elements.
+	sum_nulls, sn_st := query.summary(h, with_nulls)
+	testing.expect_value(t, sn_st, query.Status.Ok)
+	defer query.release(h, sum_nulls)
+	sum_clean := read_text(t, h, `[1, 3, 5]`)
+	defer query.release(h, sum_clean)
+	sum_expected, se_st := query.summary(h, sum_clean)
+	testing.expect_value(t, se_st, query.Status.Ok)
+	defer query.release(h, sum_expected)
+	testing.expect_value(t, as_json(h, sum_nulls), as_json(h, sum_expected))
+
+	all_nulls := read_text(t, h, `[null, null]`)
+	defer query.release(h, all_nulls)
+	sum_all_null, san_st := query.summary(h, all_nulls)
+	testing.expect_value(t, san_st, query.Status.Ok)
+	defer query.release(h, sum_all_null)
+	testing.expect_value(t, query.type_of(sum_all_null), query.Type.Null)
+
+	mixed_bad := read_text(t, h, `[1, null, "x"]`)
+	defer query.release(h, mixed_bad)
+	_, bad_sum_st := query.summary(h, mixed_bad)
+	testing.expect_value(t, bad_sum_st, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Types)
+	query.clear_error(h)
 }
 
 @(test)

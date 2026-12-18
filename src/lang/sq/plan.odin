@@ -138,7 +138,7 @@ sq_add_pattern_flow :: proc(env: ^Sq_Env, pat: ^Pattern, depth := 0) {
 		if pat.has_rest {
 			sq_env_add_flow(env, pat.rest_slot)
 		}
-	case .Regex:
+	case .Regex, .Peg:
 		for cap in pat.captures {
 			sq_env_add_flow(env, cap.slot)
 		}
@@ -215,7 +215,7 @@ sq_lift_pattern_need :: proc(a: ^Sq_Analyzer, pat: ^Pattern, env: ^Sq_Env, prefi
 			}
 		}
 		return acc
-	case .Regex:
+	case .Regex, .Peg:
 		facts := false
 		for cap in pat.captures {
 			n := sq_flow_slot_need(env, cap.slot)
@@ -1169,9 +1169,17 @@ sq_raw_scan_visit :: proc(e: ^Expr, user: rawptr) -> Walk_Action {
 }
 
 // Reports whether `prog` only reads `input` as the direct argument of `raw(input)`,
-// allowing the driver to run raw-source search without building a full document.
+// allowing the driver to run raw-source queries or checks without building a full document.
 program_raw_only :: proc(prog: ^Program) -> bool {
-	if prog == nil || prog.body_kind != .Expr || prog.body == nil || prog.input_type != nil {
+	if prog == nil || prog.input_type != nil {
+		return false
+	}
+	switch prog.body_kind {
+	case .Expr:
+		if prog.body == nil { return false }
+	case .Check:
+		if prog.check == nil { return false }
+	case .Update:
 		return false
 	}
 	s: Raw_Scan

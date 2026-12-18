@@ -123,8 +123,9 @@ TARGETS: dict[str, TargetSpec] = {
     "diff_patch": TargetSpec("diff_patch", "diff", "ops", dict_name="json", max_len=16384, min_cov=120),
     "fmt_range": TargetSpec("fmt_range", "edit", "ops", dict_name="json", max_len=16384, min_cov=120),
     "html_rewrite": TargetSpec("html_rewrite", "html_rw", "ops", dict_name="html", max_len=16384, min_cov=120),
-    # Query: regex engine and all 5 query languages (+ cross-language embeds).
+    # Query: regex/PEG engines and all 5 query languages (+ cross-language embeds).
     "regex": TargetSpec("regex", "regex", "query", dict_name="regex", max_len=4096, min_cov=120),
+    "peg": TargetSpec("peg", "peg", "query", dict_name="peg", max_len=6144, min_cov=100),
     "jq": TargetSpec("jq", "query", "query", dict_name="jq", max_len=16384, min_cov=120),
     "sql": TargetSpec("sql", "query", "query", dict_name="sql", max_len=16384, min_cov=120),
     "jsonpath": TargetSpec("jsonpath", "jsonpath", "query", dict_name="jsonpath", max_len=16384, min_cov=100),

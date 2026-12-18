@@ -43,6 +43,11 @@ Coarse_Chunk_Slot :: struct #align(tape.CACHE_LINE) {
 	records:           u64,
 	emitted_items:     u64,
 	item_count:        u64,
+	nodes_built:       u64,
+	matched:           u64,
+	pruned:            u64,
+	parse_ms:          f64,
+	eval_ms:           f64,
 	err:               Exec_Error,
 	read_err:          tape.Error,
 	write_err:         write.Error,
@@ -131,6 +136,11 @@ coarse_chunk_slot_reset :: proc(s: ^Coarse_Chunk_Slot, base_idx := u64(0)) {
 	s.records = 0
 	s.emitted_items = 0
 	s.item_count = 0
+	s.nodes_built = 0
+	s.matched = 0
+	s.pruned = 0
+	s.parse_ms = 0
+	s.eval_ms = 0
 	s.err = .None
 	s.read_err = nil
 	s.write_err = nil
@@ -151,6 +161,14 @@ release_coarse_slot_workers :: proc(slots: []Coarse_Chunk_Slot, opts: ^Exec_Opti
 @(private)
 merge_coarse_slot_worker :: #force_inline proc(slot: ^Coarse_Chunk_Slot, opts: ^Exec_Options) -> Exec_Error {
 	return merge_wctx(&slot.wctx, slot.wctx_idx, opts)
+}
+
+@(private)
+flush_coarse_slot_stats :: #force_inline proc "contextless" (opts: ^Exec_Options, slot: ^Coarse_Chunk_Slot) {
+	if opts.stats == nil { return }
+	stats_flush(opts.stats, slot.nodes_built, slot.records, slot.matched, slot.pruned)
+	opts.stats.parse_ms += slot.parse_ms
+	opts.stats.eval_ms += slot.eval_ms
 }
 
 @(private)

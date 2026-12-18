@@ -101,10 +101,6 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	}
 	if cur_start == 0 && dec.parallel && ro.runner != nil && ro.runner.threads > 0 && ro.pieces == nil && (tf == .Lines || tf == .Seq) {
 		if cres, handled := exec_json_conditional_parallel(plan, dec, src, tf, ro, &dem, cw, opts); handled {
-			if opts.stats != nil {
-				matched := min(cres.emitted, cres.records)
-				stats_add_records(opts.stats, cres.records, matched, cres.records - matched)
-			}
 			return cres
 		}
 	}

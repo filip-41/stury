@@ -217,7 +217,7 @@ run_jq_special :: proc(
 		wex.file_name = last_disp
 		if sh.lang == .Sq {
 			raw_str := query.text_of(sv) if query.type_of(sv) == .String else ""
-			ee := stury.session_eval_sq_value(w, sv, false, {file_path = last_disp}, emit, raw_source = raw_str)
+			ee := stury.session_eval_sq_value(w, sv, false, {file_path = last_disp}, emit, raw_source = raw_str, has_raw_source = true)
 			query.release(&w.h, sv)
 			if ee != .None && ee != .Stopped {
 				_ = out_stream_flush(osink)
@@ -242,7 +242,10 @@ run_jq_special :: proc(
 	if collect_slurp {
 		as: query.Status
 		arr, as = query.make_array(&w.h, 8)
-		if as != .Ok { return EXIT_RUNTIME }
+		if as != .Ok {
+			disp0 := "<stdin>" if (len(paths) == 0 || paths[0] == "-") else paths[0]
+			return handle_shared_result(o, sh, {err = .No_Memory}, disp0, nil, engine.spec_of_id(.Json), stderr_w, alloc)
+		}
 	}
 	defer if arr.kind != .Absent { query.release(&w.h, arr) }
 

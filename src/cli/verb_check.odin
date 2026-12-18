@@ -504,7 +504,7 @@ check_one_file :: proc(
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true }
 	sp, fr, explicit_spec := detect_file_spec_info(o, p, alloc)
 	e, _ := engine.entry_of_spec(sp)
-	if p == "-" && stdin_override == nil && e.id == .Json && !o.canonical_jcs && !(o.schema_table != "" && o.schema_file == "") && !(sq_chk != nil && (o.slurp || o.explain)) {
+	if p == "-" && stdin_override == nil && e.id == .Json && !o.canonical_jcs && !(o.schema_table != "" && o.schema_file == "") && !(sq_chk != nil && (o.slurp || o.explain || o.raw_input || sq_chk.prog.raw_only)) {
 		is_pipe := !stdin_is_regular(alloc)
 		if fr == .Lines || fr == .Seq || (fr == .Single && is_pipe) {
 			return check_stream_stdin(o, sc, sq_chk, sp, e, fr, is_pipe, qw, osink, stderr_w, runner, lazy_pool, has_lazy_pool, bad_cnt, alloc, single_file, ci_rep, unrecorded_worst)
@@ -517,8 +517,9 @@ check_one_file :: proc(
 	}
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
+	sq_raw_mode := sq_chk != nil && (o.raw_input || sq_chk.prog.raw_only)
 	probed := false
-	if !explicit_spec {
+	if !explicit_spec && !sq_raw_mode {
 		sp, fr, probed = resolve_input_spec(o, p, src, alloc)
 		e, _ = engine.entry_of_spec(sp)
 	}
@@ -528,14 +529,41 @@ check_one_file :: proc(
 	if sq_chk == nil && !require_schema_for_table(o, sc, stderr_w) { return EXIT_USAGE, false }
 
 	caps := check_caps_of(o, e, qw, ci_rep)
+	file_lidx := tape.Line_Index{allocator = alloc}
+	defer tape.destroy_line_index(&file_lidx)
+
+	if sq_raw_mode {
+		prev_f := len(ci_rep.findings) if ci_rep != nil else 0
+		rc: int
+		if o.raw_input && !o.slurp {
+			errs_shown := 0
+			max_errs_noted := false
+			rec_no := i64(0)
+			pos := 0
+			for pos < len(src) {
+				line_lo := pos
+				for pos < len(src) && src[pos] != '\n' { pos += 1 }
+				line_hi := pos
+				if line_hi > line_lo && src[line_hi - 1] == '\r' { line_hi -= 1 }
+				if pos < len(src) && src[pos] == '\n' { pos += 1 }
+				rec_no += 1
+				lrc := check_bytes_sq(o, sq_chk, disp, src[line_lo:line_hi], sp, e, rec_no, qw, osink, stderr_w, alloc, place_src = src, place_off = u64(line_lo), errs_shown = &errs_shown, max_errs_noted = &max_errs_noted, ci_rep = ci_rep, lidx = &file_lidx, raw_mode = true, raw_as_string = true)
+				if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, false }
+				rc = max(rc, lrc)
+				if lrc == EXIT_RUNTIME && !o.skip_bad { break }
+			}
+		} else {
+			rc = check_bytes_sq(o, sq_chk, disp, src, sp, e, 0, qw, osink, stderr_w, alloc, place_src = src, ci_rep = ci_rep, lidx = &file_lidx, raw_mode = true, raw_as_string = o.raw_input)
+		}
+		note_check_unrecorded(ci_rep, caps.cap_ci_errs, prev_f, rc, unrecorded_worst)
+		return rc, false
+	}
+
 	cur_runner := runner
 	if cur_runner == nil && o.threads != 1 && fr == .Lines && len(src) >= CHECK_PARALLEL_MIN_BYTES && caps.can_parallel {
 		cur_runner = ensure_lazy_pool(nil, lazy_pool, has_lazy_pool, o, i64(len(src)) if single_file else 0)
 	}
 	ro := read_opts_of(o, sp, cur_runner, xml_transcoded = v.transcoded)
-
-	file_lidx := tape.Line_Index{allocator = alloc}
-	defer tape.destroy_line_index(&file_lidx)
 
 	if !o.canonical_jcs && e.family == .Json && fr == .Single && is_empty_after_bom(src) {
 		return report_empty_json_check(o, ci_rep, disp, stderr_w), false

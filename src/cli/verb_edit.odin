@@ -643,7 +643,11 @@ edit_run_doc :: proc(
 				edit_fail_msg(ci_rep, stderr_w, display, "stury: edit refused", msg)
 			} else {
 				msg := sq_res.message if len(sq_res.message) > 0 else "execution failed"
-				edit_fail_msg(ci_rep, stderr_w, display, "stury: sq error", msg)
+				if ci_rep == nil {
+					write_sq_runtime_error(stderr_w, display, msg)
+				} else {
+					edit_fail_msg(ci_rep, stderr_w, display, "stury: sq error", msg)
+				}
 			}
 			return parts, false, false, EXIT_RUNTIME
 		}

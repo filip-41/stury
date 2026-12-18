@@ -323,6 +323,7 @@ stream_stdin_delim :: proc(
 	sh := sh_of(worker)
 	wex := cw_extra(worker)
 	if plan != nil && .Inputs in sh.serial_flags { return false, false, EXIT_OK }
+	if sh.lang == .Sq && stury.sq_program_raw_only(sh.session.sq_prog) { return false, false, EXIT_OK }
 
 	sp, fr, explicit_spec := detect_file_spec_info(o, "-", alloc)
 	e, _ := engine.entry_of_spec(sp)

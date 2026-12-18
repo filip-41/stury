@@ -1226,3 +1226,139 @@ splice_document_nil_res_and_wide_tag_fallback :: proc(t: ^testing.T) {
 	testing.expect(t, serr == nil && full_called)
 	defer tape.destroy_document(&spliced)
 }
+
+@(test)
+splice_hws_full_rewalk_and_preserved_comments :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// 1. `.Full_Rewalk` replacement with matching leading indentation does not overlap an
+	//    insertion or move block anchored at the first non-whitespace byte of the same line.
+	{
+		src := transmute([]u8)string("{\n  // old\n  \"port\": 8080,\n  \"hosts\": [\"a\"]\n}\n")
+		// Insert `"tls": true,\n  ` at byte 4 (start of `// old`) while replacing `[2, 11)` with `"  // new\n"`.
+		flat := [3]edit.Splice{
+			{lo = 4, hi = 4, text = transmute([]u8)string("\"tls\": true,\n  "), seq = 0},
+			{lo = 2, hi = 11, text = transmute([]u8)string("  // new\n"), seq = 1, flags = {.Full_Rewalk}},
+			{lo = 21, hi = 25, text = transmute([]u8)string("9090"), seq = 2, flags = {.Subtree_Only}},
+		}
+		out, recs, rew, err := edit.apply_splices(src, flat[:], alloc)
+		testing.expect_value(t, err, nil)
+		defer delete(out, alloc)
+		defer delete(recs, alloc)
+		defer delete(rew, alloc)
+		testing.expect_value(t, string(out), "{\n  \"tls\": true,\n  // new\n  \"port\": 9090,\n  \"hosts\": [\"a\"]\n}\n")
+
+		// Same comment edit inside a reordered move block starting at byte 4.
+		moves := [5]edit.Move{
+			{lo = 4, hi = 26},
+			{text = transmute([]u8)string("\n  "), written = true},
+			{text = transmute([]u8)string("\"tls\": true,"), written = true},
+			{text = transmute([]u8)string("\n  "), written = true},
+			{lo = 29, hi = 44},
+		}
+		moved := [3]edit.Splice{
+			{lo = 4, hi = 44, seq = 0, moves = moves[:]},
+			{lo = 2, hi = 11, text = transmute([]u8)string("  // new\n"), seq = 1, flags = {.Full_Rewalk}},
+			{lo = 21, hi = 25, text = transmute([]u8)string("9090"), seq = 2, flags = {.Subtree_Only}},
+		}
+		mout, mrecs, mrew, merr := edit.apply_splices(src, moved[:], alloc)
+		testing.expect_value(t, merr, nil)
+		defer delete(mout, alloc)
+		defer delete(mrecs, alloc)
+		defer delete(mrew, alloc)
+		testing.expect_value(t, string(mout), "{\n  // new\n  \"port\": 9090,\n  \"tls\": true,\n  \"hosts\": [\"a\"]\n}\n")
+	}
+
+	// 2. Pure-deletion `.Full_Rewalk` splices (single and multi-line) shift across matching
+	//    indentation boundaries to clear sibling insertions and move boundaries; mismatched
+	//    following bytes still refuse.
+	{
+		src := transmute([]u8)string("{\n  // c1\n  // c2\n  \"port\": 8080\n}\n")
+		dels := [3]edit.Splice{
+			{lo = 2, hi = 10, seq = 0, flags = {.Full_Rewalk}},
+			{lo = 10, hi = 18, seq = 1, flags = {.Full_Rewalk}},
+			{lo = 4, hi = 4, text = transmute([]u8)string("\"tls\": true,\n  "), seq = 2},
+		}
+		out, recs, rew, err := edit.apply_splices(src, dels[:], alloc)
+		testing.expect_value(t, err, nil)
+		defer delete(out, alloc)
+		defer delete(recs, alloc)
+		defer delete(rew, alloc)
+		testing.expect_value(t, string(out), "{\n  \"tls\": true,\n  \"port\": 8080\n}\n")
+
+		// Mismatched indent on next line (`"port"` at col 0) must not shift and must refuse.
+		bad_src := transmute([]u8)string("{\n  // c1\n\"port\": 8080\n}\n")
+		bad := [2]edit.Splice{
+			{lo = 2, hi = 10, seq = 0, flags = {.Full_Rewalk}},
+			{lo = 4, hi = 4, text = transmute([]u8)string("\"tls\": true,\n  "), seq = 1},
+		}
+		_, _, _, berr := edit.apply_splices(bad_src, bad[:], alloc)
+		ref, is_ref := berr.(edit.Refusal)
+		testing.expect(t, is_ref && ref.kind == .Layout_Reflow_Needed)
+	}
+
+	// 3. `run_text_commit` hides `preserved = true` `.Comment`/`.Comment_Inline` overrides on live
+	//    base nodes during emission while restoring them on the overlay afterward, and keeps explicit
+	//    (non-preserved) comment overrides visible.
+	{
+		src := transmute([]u8)string(`{"port":8080,"name":"x"}`)
+		doc, derr := mj_build(src, alloc)
+		testing.expect_value(t, derr, nil)
+		defer tape.destroy_document(&doc)
+
+		// Attach a base `.Comment` fact on `port` (node 2) and `name` (node 4).
+		port_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "port")
+		name_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "name")
+		base_facts := make([]tape.Fact, 2, alloc)
+		base_facts[0] = {node = port_n, lo = 0, n = 0, kind = .Comment}
+		base_facts[1] = {node = name_n, lo = 0, n = 0, kind = .Comment}
+		delete(doc.facts, alloc)
+		doc.facts = base_facts
+		doc.present += {.Comment}
+
+		ov: edit.Overlay
+		testing.expect_value(t, edit.init(&ov, &doc, alloc), nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+
+		ph, perr := edit.resolve_path(&ov, rh, {tape.Name("port")})
+		testing.expect_value(t, perr, nil)
+		testing.expect_value(t, edit.set(&ov, ph, edit.val_int(9090)), nil)
+		testing.expect_value(t, edit.preserve_base_facts(&ov, ph, port_n), nil)
+
+		nh, nerr := edit.resolve_path(&ov, rh, {tape.Name("name")})
+		testing.expect_value(t, nerr, nil)
+		testing.expect_value(t, edit.set(&ov, nh, edit.val_string("y")), nil)
+		testing.expect_value(t, edit.preserve_base_facts(&ov, nh, name_n), nil)
+		explicit_lines := [1]string{"explicit"}
+		testing.expect_value(t, edit.set_fact(&ov, nh, .Comment, explicit_lines[:]), nil)
+
+		Check_State :: struct {
+			ph, nh:      edit.Handle,
+			port_facts:  int,
+			name_facts:  int,
+		}
+		st := Check_State{ph = ph, nh = nh, port_facts = -1, name_facts = -1}
+		tc := edit.Text_Composer{
+			req_root = .End,
+			struct_emit = proc(user: rawptr, o: ^edit.Overlay, d: ^tape.Document, eol: string, splices: ^[dynamic]edit.Splice, dropped: ^tape.Facts, scratch: runtime.Allocator) -> edit.Error {
+				_ = d; _ = eol; _ = splices; _ = dropped; _ = scratch
+				cs := (^Check_State)(user)
+				if pn, ok := edit.get_node(o, cs.ph); ok { cs.port_facts = len(pn.facts) }
+				if nn, ok := edit.get_node(o, cs.nh); ok { cs.name_facts = len(nn.facts) }
+				return nil
+			},
+			user = &st,
+		}
+		res, cerr := edit.run_text_commit(&ov, &tc, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		// Preserved comment on `port` was hidden; explicit override on `name` remained visible.
+		testing.expect_value(t, st.port_facts, 0)
+		testing.expect_value(t, st.name_facts, 1)
+		// After commit returns, the preserved comment on `port` is restored on the overlay.
+		pn_after, ok_after := edit.get_node(&ov, ph)
+		testing.expect(t, ok_after && len(pn_after.facts) == 1 && pn_after.facts[0].preserved)
+	}
+}

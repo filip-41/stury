@@ -32,14 +32,107 @@ Move :: struct {
 	written: bool,
 }
 
+@(private = "file")
+is_hws_rewalk_splice :: #force_inline proc "contextless" (s: Splice, src_len: u64) -> bool {
+	return len(s.moves) == 0 &&
+		.Full_Rewalk in s.flags && .Subtree_Only not_in s.flags && .Rewritten not_in s.flags &&
+		s.lo < s.hi && s.hi <= src_len
+}
+
+// Shifts a pure-deletion `.Full_Rewalk` splice right across a leading horizontal-whitespace prefix
+// `[s.lo, target_lo)` when identical whitespace immediately follows `s.hi`, preserving exact output
+// bytes while clearing a sibling insertion or move boundary at `target_lo`.
+@(private = "file")
+try_shift_hws_delete :: proc "contextless" (src: []u8, s: ^Splice, target_lo: u64) -> bool #no_bounds_check {
+	if target_lo <= s.lo || target_lo >= s.hi || s.hi > u64(len(src)) {
+		return false
+	}
+	d := target_lo - s.lo
+	if s.hi + d > u64(len(src)) {
+		return false
+	}
+	for k := u64(0); k < d; k += 1 {
+		b := src[s.lo + k]
+		if (b != ' ' && b != '\t') || src[s.hi + k] != b {
+			return false
+		}
+	}
+	s.lo = target_lo
+	s.hi += d
+	return true
+}
+
+@(private = "file")
+shift_straddling_hws_deletes :: proc(src: []u8, splices: []Splice, allocator: runtime.Allocator) -> Error {
+	src_len := u64(len(src))
+	for _ in 0 ..< len(splices) {
+		shifted := false
+		for i in 0 ..< len(splices) {
+			if len(splices[i].moves) > 0 {
+				for m in splices[i].moves {
+					if m.written || m.lo >= m.hi {
+						continue
+					}
+					for &s in splices {
+						if is_hws_rewalk_splice(s, src_len) && len(s.text) == 0 && try_shift_hws_delete(src, &s, m.lo) {
+							shifted = true
+						}
+					}
+				}
+				continue
+			}
+			if !is_hws_rewalk_splice(splices[i], src_len) || len(splices[i].text) != 0 {
+				continue
+			}
+			if i + 1 < len(splices) && try_shift_hws_delete(src, &splices[i], splices[i + 1].lo) {
+				shifted = true
+				continue
+			}
+			if i > 0 && len(splices[i - 1].moves) == 0 && try_shift_hws_delete(src, &splices[i], splices[i - 1].hi) {
+				shifted = true
+			}
+		}
+		if !shifted {
+			break
+		}
+		sort_splices(splices, allocator) or_return
+	}
+	return nil
+}
+
 // Applies `splices` to `src` into a fresh byte buffer from `allocator`, recording output `Splice_Record`s
 // and `rewritten` ranges. Sorts `splices` in place.
 @(require_results)
 apply_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allocator) -> (out: []u8, records: []Splice_Record, rewritten: []Byte_Range, err: Error) {
-	has_moves, strictly_sorted, prev_lo := false, true, u64(0)
-	for s, i in splices {
+	src_len := u64(len(src))
+	multi := len(splices) > 1
+	has_moves, has_hws_del, strictly_sorted, prev_lo := false, false, true, u64(0)
+	for &s, i in splices {
 		if len(s.moves) > 0 {
 			has_moves = true
+		} else if multi && is_hws_rewalk_splice(s, src_len) {
+			if len(s.text) == 0 {
+				has_hws_del = true
+			} else {
+				// Trim unchanged leading horizontal whitespace from `.Full_Rewalk` non-move replacements so
+				// line-start comment edits do not falsely overlap sibling insertions or move blocks.
+				max_k := min(s.hi - s.lo, u64(len(s.text)))
+				k := u64(0)
+				for k < max_k {
+					b := src[s.lo + k]
+					if (b != ' ' && b != '\t') || s.text[k] != b {
+						break
+					}
+					k += 1
+				}
+				if k > 0 {
+					s.lo += k
+					s.text = s.text[k:]
+					if len(s.text) == 0 && s.lo < s.hi {
+						has_hws_del = true
+					}
+				}
+			}
 		}
 		if i > 0 && s.lo <= prev_lo {
 			strictly_sorted = false
@@ -51,6 +144,9 @@ apply_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allocator
 		// sort before narrower ones (`a.hi > b.hi`) so nested move blocks enclose their children, whereas
 		// non-move splices sort shorter first (`[lo, lo)` insertion before `[lo, hi)` replacement).
 		sort_splices(splices, allocator) or_return
+	}
+	if has_hws_del {
+		shift_straddling_hws_deletes(src, splices, allocator) or_return
 	}
 	if has_moves {
 		return apply_move_splices(src, splices, allocator)

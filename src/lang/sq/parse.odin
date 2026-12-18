@@ -927,6 +927,11 @@ parse_pattern_atom :: proc(p: ^Parser) -> ^Pattern {
 		pat := p_new_pattern(p, .Structural, tok.lo)
 		if pat != nil { pat.inner = inner }
 		return pat
+	case .Peg_Literal:
+		p_advance(p)
+		pat := p_new_pattern(p, .Peg, tok.lo)
+		if pat != nil { pat.text = p_clone(p, string(p.src[tok.lo:tok.hi])) }
+		return pat
 	case .LBracket:
 		p_advance(p)
 		items: [dynamic]^Pattern

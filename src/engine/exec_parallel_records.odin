@@ -158,6 +158,7 @@ drain_coarse_slot :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: tape.
 	}
 	if len(slot.events) == 0 {
 		res.records += slot.records
+		flush_coarse_slot_stats(opts, slot)
 		if !emit_coarse_slot_buf(slot, true, opts.emit, res) {
 			return false
 		}
@@ -231,6 +232,7 @@ drain_coarse_slot :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: tape.
 			}
 		}
 	}
+	flush_coarse_slot_stats(opts, slot)
 	if tainted_reran {
 		if tainted_rec.hi < c.hi {
 			tail_opts := opts^
@@ -312,11 +314,16 @@ process_coarse_chunk :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: ta
 	}
 
 	ec := Rec_Emit_Ctx{slot = slot, coalesce = j.opts.coalesce_emit}
+	track_stats := j.opts.stats != nil
 	local_idx := u64(0)
 	out_recs: [RECORD_BATCH_SIZE]tape.Record = ---
 	docs: [RECORD_BATCH_SIZE]tape.Document = ---
 	for {
+		t_parse := stats_tick_now() if track_stats else {}
 		n := json.records_scan(&lr, j.dem, out_recs[:], docs[:], {}, chunk_alloc)
+		if track_stats {
+			slot.parse_ms += stats_tick_ms(t_parse)
+		}
 		if n == 0 {
 			break
 		}
@@ -337,11 +344,23 @@ process_coarse_chunk :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: ta
 				tape.destroy(&doc_val)
 			}
 			allow_fast := true
+			doc_nodes := u64(0)
+			if track_stats {
+				doc_nodes = u64(len(docs[i].nodes))
+				slot.nodes_built += doc_nodes
+			}
 
 			if j.cw != nil {
 				meta := make_record_meta(j.opts, rec_idx, r_info, raw)
+				t_pred := stats_tick_now() if track_stats else {}
 				matched, wrong, perr := eval_predicate_doc(&docs[i], j.cw, meta, &chunk_opts, &pred_heap, &pred_heap_ready)
+				if track_stats {
+					slot.eval_ms += stats_tick_ms(t_pred)
+				}
 				if perr == .Tainted {
+					if track_stats {
+						slot.nodes_built -= doc_nodes
+					}
 					if slot.emitted_items > 0 || (!j.opts.rerun_whole_on_taint && !j.dec.rerun_safe) || j.opts.eval == nil {
 						return fail_coarse_chunk(&ec, .Tainted, tainted = true)
 					}
@@ -357,13 +376,20 @@ process_coarse_chunk :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: ta
 				if !matched && !wrong {
 					local_idx += 1
 					slot.records += 1
+					if track_stats {
+						slot.pruned += 1
+					}
 					ec.pending_recs += 1
 					continue
 				}
 				if wrong && j.opts.eval == nil {
 					return fail_coarse_chunk(&ec, .Failed)
 				}
+				t_wparse := stats_tick_now() if track_stats else {}
 				wdoc, werr := json.build(raw, j.jspec, chunk_ro, chunk_alloc)
+				if track_stats {
+					slot.parse_ms += stats_tick_ms(t_wparse)
+				}
 				if werr != nil {
 					return fail_coarse_chunk(&ec, tape_err_kind(werr), adjust_err_offset(werr, r_info.lo))
 				}
@@ -373,7 +399,12 @@ process_coarse_chunk :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: ta
 
 			if allow_fast && can_fast_json_doc(j.dec, &doc_val, j.opts.fast_json, j.opts) {
 				off := len(slot.out_buf)
+				t_fast := stats_tick_now() if track_stats else {}
 				if append_fast_json_doc(&slot.out_buf, &doc_val, j.opts.fast_json, true) {
+					if track_stats {
+						slot.eval_ms += stats_tick_ms(t_fast)
+						slot.matched += 1
+					}
 					k := doc_val.nodes[0].kind if len(doc_val.nodes) > 0 else tape.Kind.Null
 					falsy := k == .Null || k == .False
 					slot.records += 1
@@ -405,11 +436,19 @@ process_coarse_chunk :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: ta
 			ec.pending_recs += 1
 			ec.pending_has_last = false
 			slot.has_last = false
+			before_emitted := slot.emitted_items if track_stats else 0
+			t_eval := stats_tick_now() if track_stats else {}
 			eval_err := j.opts.eval(wctx, &doc_val, make_record_meta(j.opts, rec_idx, r_info, raw), Emitter{fn = rec_emit_fn, data = &ec})
+			if track_stats {
+				slot.eval_ms += stats_tick_ms(t_eval)
+			}
 			if slot.err == .No_Memory {
 				return true
 			}
 			if eval_err == .Tainted {
+				if track_stats {
+					slot.nodes_built -= doc_nodes
+				}
 				if slot.emitted_items > 0 {
 					return fail_coarse_chunk(&ec, .Tainted, tainted = true)
 				}
@@ -423,6 +462,9 @@ process_coarse_chunk :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: ta
 			}
 			if eval_err != .None {
 				return fail_coarse_chunk(&ec, eval_err)
+			}
+			if track_stats && (slot.emitted_items > before_emitted || j.cw != nil) {
+				slot.matched += 1
 			}
 		}
 	}

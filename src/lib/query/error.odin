@@ -59,6 +59,13 @@ Op :: enum u8 {
 	Reshape, // a melt or pivot of an array of objects
 }
 
+// Sub-codes in `Error.sub` when `op == .Format` (e.g. host `decode` callbacks).
+Codec_Fault :: enum u8 {
+	None = 0, // fatal or unsupported format
+	Bad_Input, // wrong input type for format (e.g. non-string/bytes, or non-bytes for binary format)
+	Parse, // malformed input payload
+}
+
 Error :: struct {
 	kind:   Error_Kind,
 	op:     Op,

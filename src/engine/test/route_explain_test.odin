@@ -701,6 +701,64 @@ exec_stats_stage_breakdown_routes :: proc(t: ^testing.T) {
 		testing.expect_value(t, st.records_scanned, u64(2))
 		testing.expect(t, st.parse_ms > 0 && st.eval_ms > 0, fmt.tprintf("expected non-zero parse/eval: %#v", st))
 	}
+
+	// 4. `.Records_Parallel` (coarse multi-threaded NDJSON) rolls up `nodes_built`, `records_scanned`, `parse_ms`, `eval_ms`.
+	{
+		eval_rec_ok :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+			_ = ctx
+			_ = meta
+			if len(doc.nodes) == 0 { return .Failed }
+			out := [2]u8{'1', '\n'}
+			if !engine.emit_bytes(emit, out[:]) { return .Stopped }
+			return .None
+		}
+
+		pool: host.Pool
+		testing.expect(t, host.pool_init(&pool, 4) == nil)
+		defer host.pool_destroy(&pool)
+		runner := &pool.runner
+
+		p, pl := plan_for(t, `.x + 1`)
+		defer jq.destroy_program(p)
+		defer jq.destroy_plan(&pl)
+
+		b := strings.builder_make()
+		defer strings.builder_destroy(&b)
+		n_recs := 5000
+		for i in 0 ..< n_recs {
+			fmt.sbprintf(&b, `{{"x":%d,"pad":"abcdefghijklmnop"}}` + "\n", i)
+		}
+		nd := transmute([]u8)strings.to_string(b)
+
+		dec1 := engine.decide(&pl.contract, json.Spec.Json, .Lines, {input_bytes = len(nd)})
+		testing.expect_value(t, dec1.kind, engine.Route_Kind.Records_Serial)
+		st1: engine.Exec_Stats
+		cnt1 := u64(0)
+		res1 := engine.execute(&pl.contract, &dec1, nd, {
+			eval  = eval_rec_ok,
+			emit  = {fn = noop_emit, data = &cnt1},
+			stats = &st1,
+		})
+		testing.expect_value(t, res1.err, engine.Exec_Error.None)
+
+		dec4 := engine.decide(&pl.contract, json.Spec.Json, .Lines, {runner = runner, input_bytes = len(nd)})
+		testing.expect_value(t, dec4.kind, engine.Route_Kind.Records_Parallel)
+		st4: engine.Exec_Stats
+		cnt4 := u64(0)
+		res4 := engine.execute(&pl.contract, &dec4, nd, {
+			runner               = runner,
+			eval                 = eval_rec_ok,
+			eval_ctx_thread_safe = true,
+			emit                 = {fn = noop_emit, data = &cnt4},
+			stats                = &st4,
+		})
+		testing.expect_value(t, res4.err, engine.Exec_Error.None)
+		testing.expect_value(t, cnt4, u64(n_recs))
+		testing.expect_value(t, st4.nodes_built, st1.nodes_built)
+		testing.expect_value(t, st4.records_scanned, u64(n_recs))
+		testing.expect_value(t, st4.records_matched, u64(n_recs))
+		testing.expect(t, st4.nodes_built > 0 && st4.parse_ms > 0 && st4.eval_ms > 0, fmt.tprintf("expected non-zero parallel stats: %#v", st4))
+	}
 }
 
 @(test)

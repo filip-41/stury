@@ -1,6 +1,7 @@
 package edit
 
 import "base:runtime"
+import "core:container/handle_map"
 import "core:mem"
 import "core:slice"
 import "stury:lib/base/kernel"
@@ -371,6 +372,55 @@ Text_Composer :: struct {
 	user:               rawptr,
 }
 
+@(private = "file")
+Saved_Preserved_Facts :: struct {
+	h:         Handle,
+	old_facts: [dynamic]Fact_Override,
+}
+
+@(private = "file")
+hide_preserved_comments :: proc(ov: ^Overlay, saved: ^[dynamic]Saved_Preserved_Facts, scratch: runtime.Allocator) -> runtime.Allocator_Error {
+	if !ov.has_preserved_facts {
+		return nil
+	}
+	it := handle_map.dynamic_iterator_make(&ov.nodes)
+	for n in dynamic_iter_next(&it) {
+		if !n.has_edits || len(n.facts) == 0 || !is_live_base_node(n) {
+			continue
+		}
+		keep_n := 0
+		for f in n.facts {
+			if !(f.preserved && (f.kind == .Comment || f.kind == .Comment_Inline)) {
+				keep_n += 1
+			}
+		}
+		if keep_n == len(n.facts) {
+			continue
+		}
+		kept: [dynamic]Fact_Override
+		if keep_n > 0 {
+			kept = make([dynamic]Fact_Override, 0, keep_n, scratch) or_return
+			for f in n.facts {
+				if !(f.preserved && (f.kind == .Comment || f.kind == .Comment_Inline)) {
+					append(&kept, f) or_return
+				}
+			}
+		}
+		append(saved, Saved_Preserved_Facts{h = n.handle, old_facts = n.facts}) or_return
+		n.facts = kept
+	}
+	return nil
+}
+
+@(private = "file")
+restore_preserved_comments :: proc(ov: ^Overlay, saved: []Saved_Preserved_Facts) {
+	for sf in saved {
+		if n, ok := get_node(ov, sf.h); ok {
+			n.facts = sf.old_facts
+		}
+	}
+}
+
 // Shared text-composer commit runner: guards clean overlays, runs fast/structural emitters on a
 // scratch arena, applies splices, and validates modified fragments or the full output.
 @(require_results)
@@ -394,6 +444,11 @@ run_text_commit :: proc(ov: ^Overlay, tc: ^Text_Composer, opts: Options, allocat
 	arena := runtime.Arena{backing_allocator = allocator, minimum_block_size = block_size}
 	defer runtime.arena_destroy(&arena)
 	scratch := runtime.arena_allocator(&arena)
+
+	saved_preserved: [dynamic]Saved_Preserved_Facts
+	saved_preserved.allocator = scratch
+	defer restore_preserved_comments(ov, saved_preserved[:])
+	hide_preserved_comments(ov, &saved_preserved, scratch) or_return
 
 	splices := make([dynamic]Splice, 0, max(8, overlay_node_count(ov)), scratch) or_return
 	dropped: tape.Facts

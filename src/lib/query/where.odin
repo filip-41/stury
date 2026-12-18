@@ -49,8 +49,8 @@ value_doc_origin :: #force_inline proc "contextless" (v: Value, allow_synthetic 
 // Returns the backing `^tape.Document` and `Node_Index` of a document-backed value `v`
 // (for provenance callers such as spreadsheet `--where` coordinate formatting).
 @(require_results)
-value_origin_doc :: #force_inline proc "contextless" (v: Value) -> (doc: ^tape.Document, at: tape.Node_Index, ok: bool) {
-	if d, idx, has := value_doc_origin(v); has && d != nil {
+value_origin_doc :: #force_inline proc "contextless" (v: Value, allow_synthetic := false) -> (doc: ^tape.Document, at: tape.Node_Index, ok: bool) {
+	if d, idx, has := value_doc_origin(v, allow_synthetic); has && d != nil {
 		return &d.doc, idx, true
 	}
 	return nil, tape.NO_NODE, false
@@ -71,6 +71,16 @@ value_fact_origin :: #force_inline proc "contextless" (v: Value) -> (d: ^Doc_Blo
 	return nil, 0, false
 }
 
+// Returns the backing `^tape.Document` and fact index of a fact-backed string/bytes value `v`
+// (such as an XML/HTML attribute value).
+@(require_results)
+value_origin_fact :: #force_inline proc "contextless" (v: Value) -> (doc: ^tape.Document, fact_idx: u32, ok: bool) {
+	if d, fi, has := value_fact_origin(v); has && d != nil {
+		return &d.doc, fi, true
+	}
+	return nil, 0, false
+}
+
 // Whether `v` carries a source document origin (not synthesized or constructed).
 has_doc_origin :: #force_inline proc "contextless" (v: Value) -> bool {
 	if _, _, ok := value_doc_origin(v); ok {
@@ -85,6 +95,9 @@ has_doc_origin :: #force_inline proc "contextless" (v: Value) -> bool {
 @(require_results)
 value_place :: proc(h: ^Heap, v: Value) -> (place: tape.Place, ok: bool) {
 	if d, at, from_doc := value_doc_origin(v); from_doc {
+		if d.doc.format == &PEG_FORMAT && u64(at) < u64(len(d.doc.nodes)) && d.doc.nodes[at].lo > d.doc.root_close {
+			return {}, false
+		}
 		place = tape.node_place(&d.doc, &d.index, at)
 		return place, place.ok
 	}

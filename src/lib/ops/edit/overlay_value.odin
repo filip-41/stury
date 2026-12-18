@@ -191,13 +191,18 @@ recompute_present :: proc(ov: ^Overlay) {
 }
 
 @(private = "file")
-put_fact_override :: proc(ov: ^Overlay, target: Handle, from: Fact_Override) -> Error {
+put_fact_override :: proc(ov: ^Overlay, target: Handle, from: Fact_Override, structural := true) -> Error {
 	n, ok := get_node(ov, target)
 	if !ok {
 		return refuse(.Bad_Handle, "invalid overlay handle")
 	}
 	fo := make_fact_override(ov, from) or_return
-	ov.has_structural = true
+	if structural {
+		ov.has_structural = true
+	}
+	if from.preserved {
+		ov.has_preserved_facts = true
+	}
 	for &f in n.facts {
 		if f.kind == from.kind && (from.kind != .Attribute || f.attr == from.attr) {
 			free_fact_override(ov, &f)
@@ -219,6 +224,85 @@ put_fact_override :: proc(ov: ^Overlay, target: Handle, from: Fact_Override) -> 
 		ov.present += {from.kind}
 	}
 	mark_edited(ov, target)
+	return nil
+}
+
+// Copies existing facts from `ov.base` at `base_node` onto `target`, skipping any fact kind/attribute
+// already overridden on `target`. Copied entries are marked `preserved = true` so overlay reads keep
+// seeing them after a value replacement while text composers leave untouched base comments byte-identical.
+preserve_base_facts :: proc(ov: ^Overlay, target: Handle, base_node: tape.Node_Index) -> Error {
+	if ov == nil || ov.base == nil || base_node == tape.NO_NODE || uint(base_node) >= uint(len(ov.base.nodes)) {
+		return nil
+	}
+	doc := ov.base
+	if doc.present == {} || len(doc.facts) == 0 {
+		return nil
+	}
+	facts := tape.facts_of(doc, base_node)
+	if len(facts) == 0 {
+		return nil
+	}
+	comment_kinds := [3]tape.Fact_Kind{.Comment, .Comment_Inline, .Comment_Foot}
+	lines: [dynamic]string
+	lines.allocator = ov.allocator
+	defer delete(lines)
+	for ck in comment_kinds {
+		if ck not_in doc.present {
+			continue
+		}
+		if _, has := find_fact_override(ov, target, ck); has {
+			continue
+		}
+		clear(&lines)
+		for f in facts {
+			if f.kind != ck {
+				continue
+			}
+			body := string(tape.fact_body(doc, f))
+			if tape.fact_lead(f.spelling) > 0 && len(body) > 0 && body[0] == ' ' {
+				body = body[1:]
+			}
+			if tape.fact_tail(f.spelling) > 0 && len(body) > 0 && body[len(body) - 1] == ' ' {
+				body = body[:len(body) - 1]
+			}
+			append(&lines, body) or_return
+		}
+		if len(lines) > 0 {
+			is_inline_or_head := ck == .Comment || ck == .Comment_Inline
+			put_fact_override(ov, target, {kind = ck, values = lines[:], padded = true, preserved = true}, structural = !is_inline_or_head) or_return
+		}
+	}
+	for f in facts {
+		#partial switch f.kind {
+		case .Attribute:
+			kt, vt := tape.attribute(doc, f)
+			ks := decode_token_text_tmp(doc, kt, ov.allocator) or_return
+			defer free_tmp_text(ks, ov.allocator)
+			if len(ks.text) == 0 {
+				continue
+			}
+			if _, has := find_fact_override(ov, target, .Attribute, ks.text); has {
+				continue
+			}
+			vs := decode_token_text_tmp(doc, vt, ov.allocator) or_return
+			defer free_tmp_text(vs, ov.allocator)
+			vals := [1]string{vs.text}
+			put_fact_override(ov, target, {kind = .Attribute, values = vals[:], attr = ks.text, padded = true, preserved = true}) or_return
+		case .Tag_Number:
+			if _, has := find_fact_override(ov, target, .Tag_Number); has {
+				continue
+			}
+			if num, ok := tape.fact_number(doc, f); ok && (num.kind == .Int || (num.kind == .Uint && num.bits <= u64(max(i64)))) {
+				put_fact_override(ov, target, {kind = .Tag_Number, number = i64(num.bits), preserved = true}) or_return
+			}
+		case .Tag, .Anchor, .Alias, .Formula, .Link:
+			if _, has := find_fact_override(ov, target, f.kind); has {
+				continue
+			}
+			vals := [1]string{string(tape.fact_body(doc, f))}
+			put_fact_override(ov, target, {kind = f.kind, values = vals[:], padded = true, preserved = true}) or_return
+		}
+	}
 	return nil
 }
 
@@ -623,7 +707,7 @@ clone_overlay :: proc(src: ^Overlay, remap_handles: []Handle, allocator: runtime
 	if src.parents != nil {
 		out.parents = alloc_exact_slice(src.parents, allocator) or_return
 	}
-	out.present, out.dirty, out.unlinked_parents, out.has_structural = src.present, src.dirty, src.unlinked_parents, src.has_structural
+	out.present, out.dirty, out.unlinked_parents, out.has_structural, out.has_preserved_facts = src.present, src.dirty, src.unlinked_parents, src.has_structural, src.has_preserved_facts
 	for &rh in remap_handles {
 		if nh, ok := remap[rh]; ok {
 			rh = nh

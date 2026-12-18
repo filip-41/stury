@@ -2,6 +2,7 @@ package sq
 
 import "base:runtime"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -100,12 +101,63 @@ check_loc_length :: proc(doc: ^tape.Document, at: tape.Node_Index) -> int {
 Check_Loc_Keep :: struct {
 	format_val: query.Value,
 	file_val:   query.Value,
+	path_val:   query.Value,
+	path_owned: string,
+	path_alloc: runtime.Allocator,
 }
 
 @(private = "file")
 check_loc_keep_release :: proc(h: ^query.Heap, keep: ^Check_Loc_Keep) {
 	if keep.format_val.kind != .Absent { query.release(h, keep.format_val) }
 	if keep.file_val.kind != .Absent { query.release(h, keep.file_val) }
+	if keep.path_val.kind != .Absent { query.release(h, keep.path_val) }
+	if len(keep.path_owned) > 0 && keep.path_alloc.procedure != nil {
+		delete(keep.path_owned, keep.path_alloc)
+		keep.path_owned = ""
+	}
+}
+
+@(private = "file")
+origin_json_pointer :: proc(h: ^query.Heap, target: query.Value, alloc: runtime.Allocator) -> string {
+	np: tape.Node_Path
+	defer tape.destroy_node_path(&np)
+	if pok, err := query.value_origin_path(h, target, &np); err != nil || !pok || len(np.segs) == 0 {
+		return ""
+	}
+	buf, aerr := make([dynamic]u8, 0, len(np.segs) * 8, alloc)
+	if aerr != nil {
+		return ""
+	}
+	ok := false
+	defer if !ok { delete(buf) }
+	for seg in np.segs {
+		switch seg.kind {
+		case .Index:
+			num_buf: [32]u8
+			num_buf[0] = '/'
+			n := spell.put_i64(&num_buf[1], i64(seg.index))
+			if _, e := append(&buf, ..num_buf[:1 + n]); e != nil { return "" }
+		case .Key, .Text:
+			if tape.append_pointer_seg(&buf, tape.node_path_seg_key(&np, seg)) != nil { return "" }
+		case .Attribute:
+			if _, e1 := append(&buf, "/@"); e1 != nil { return "" }
+			if tape.append_pointer_token(&buf, tape.node_path_seg_key(&np, seg)) != nil { return "" }
+		}
+	}
+	ok = true
+	return string(buf[:])
+}
+
+@(private = "file")
+read_obj_str_keep :: proc(h: ^query.Heap, obj: query.Value, key: string, dst: ^string, slot: ^query.Value) {
+	v, st := query.member(h, obj, key)
+	if st != .Ok { return }
+	if v.kind != .Absent && query.type_of(v) == .String && len(query.text_of(v)) > 0 {
+		slot^ = v
+		dst^ = query.text_of(v)
+	} else {
+		query.release(h, v)
+	}
 }
 
 @(private = "file")
@@ -122,7 +174,7 @@ read_obj_int :: proc(h: ^query.Heap, obj: query.Value, key: string) -> (int, boo
 }
 
 @(private = "file")
-fill_loc_from_origin :: proc(ctx: ^Eval_Ctx, f: ^Check_Finding, target: query.Value) -> bool {
+fill_loc_from_origin :: proc(ctx: ^Eval_Ctx, f: ^Check_Finding, target: query.Value, keep: ^Check_Loc_Keep = nil) -> bool {
 	h := ctx.h
 	place, ok := query.value_place(h, target)
 	if !ok {
@@ -141,6 +193,14 @@ fill_loc_from_origin :: proc(ctx: ^Eval_Ctx, f: ^Check_Finding, target: query.Va
 	}
 	if file := resolve_doc_file(ctx, doc if dok else nil); len(file) > 0 {
 		f.file = file
+	}
+	if keep != nil && len(f.path) == 0 {
+		alloc := query.heap_allocator(h)
+		if ptr := origin_json_pointer(h, target, alloc); len(ptr) > 0 {
+			keep.path_owned = ptr
+			keep.path_alloc = alloc
+			f.path = ptr
+		}
 	}
 	return true
 }
@@ -169,21 +229,10 @@ fill_loc_from_record :: proc(ctx: ^Eval_Ctx, f: ^Check_Finding, target: query.Va
 				if col, cok := read_obj_int(h, loc_v, "column"); cok {
 					f.col = col
 				}
-				if fv, fst := query.member(h, loc_v, "format"); fst == .Ok {
-					if fv.kind != .Absent && query.type_of(fv) == .String && len(query.text_of(fv)) > 0 {
-						keep.format_val = fv
-						f.format = query.text_of(fv)
-					} else {
-						query.release(h, fv)
-					}
-				}
-				if flv, flst := query.member(h, loc_v, "file"); flst == .Ok {
-					if flv.kind != .Absent && query.type_of(flv) == .String && len(query.text_of(flv)) > 0 {
-						keep.file_val = flv
-						f.file = query.text_of(flv)
-					} else {
-						query.release(h, flv)
-					}
+				read_obj_str_keep(h, loc_v, "format", &f.format, &keep.format_val)
+				read_obj_str_keep(h, loc_v, "file", &f.file, &keep.file_val)
+				if len(f.path) == 0 {
+					read_obj_str_keep(h, target, "path", &f.path, &keep.path_val)
 				}
 				return true
 			}
@@ -192,7 +241,7 @@ fill_loc_from_record :: proc(ctx: ^Eval_Ctx, f: ^Check_Finding, target: query.Va
 	node_v, nst := query.member(h, target, "node")
 	if nst == .Ok {
 		defer query.release(h, node_v)
-		if node_v.kind != .Absent && fill_loc_from_origin(ctx, f, node_v) {
+		if node_v.kind != .Absent && fill_loc_from_origin(ctx, f, node_v, keep) {
 			return true
 		}
 	}
@@ -202,7 +251,7 @@ fill_loc_from_record :: proc(ctx: ^Eval_Ctx, f: ^Check_Finding, target: query.Va
 // Populates location fields with borrowed `format` and `file` views valid across the sink call.
 @(private)
 fill_loc_from_target :: proc(ctx: ^Eval_Ctx, f: ^Check_Finding, target: query.Value, keep: ^Check_Loc_Keep = nil) -> bool {
-	if fill_loc_from_origin(ctx, f, target) {
+	if fill_loc_from_origin(ctx, f, target, keep) {
 		return true
 	}
 	if keep != nil {
@@ -444,21 +493,37 @@ eval_check :: proc(
 	if prog == nil || h == nil {
 		return nil, .Error
 	}
-	alloc := findings_alloc if findings_alloc.procedure != nil else query.heap_allocator(h)
-	if prog.body_kind != .Check {
-		return nil, query.raise_text(h, "program is not a check block")
-	}
 	eval_run: Run
 	if !run_init(&eval_run, prog, query.heap_allocator(h)) {
 		return nil, query.fail_memory(h)
 	}
 	defer run_destroy(&eval_run)
+	return eval_check_with_run(&eval_run, h, opts, findings_alloc)
+}
+
+// Evaluates a compiled `check { ... }` program reusing persistent `run` state (slots, regex/PEG scratch).
+// Free the returned slice with destroy_findings.
+@(require_results)
+eval_check_with_run :: proc(
+	eval_run: ^Run,
+	h: ^query.Heap,
+	opts: Eval_Options,
+	findings_alloc: runtime.Allocator,
+) -> (findings: []Check_Finding, status: query.Status) {
+	if eval_run == nil || eval_run.prog == nil || h == nil {
+		return nil, .Error
+	}
+	prog := eval_run.prog
+	alloc := findings_alloc if findings_alloc.procedure != nil else query.heap_allocator(h)
+	if prog.body_kind != .Check {
+		return nil, query.raise_text(h, "program is not a check block")
+	}
 
 	fc := Findings_Collect{h = h, alloc = alloc}
 	fc.items.allocator = alloc
 
 	ctx: Eval_Ctx
-	if st := ctx_prepare_run(&ctx, &eval_run, h, opts, &fc); st != .Ok {
+	if st := ctx_prepare_run(&ctx, eval_run, h, opts, &fc); st != .Ok {
 		destroy_findings_dyn(&fc.items, alloc)
 		return nil, st
 	}

@@ -862,3 +862,70 @@ test_resolve_path_and_format_error :: proc(t: ^testing.T) {
 	expect_fmt(t, runtime.Allocator_Error.Out_Of_Memory, "out of memory", alloc)
 	expect_fmt(t, nil, "edit failed", alloc)
 }
+
+@(test)
+test_apply_container_plan_positional_without_moves :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	doc, derr := mj_build(transmute([]u8)string(`{"obj":{"a":1,"b":2,"c":3},"arr":[10,20,30]}`), alloc)
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy_document(&doc)
+
+	ov: edit.Overlay
+	testing.expect_value(t, edit.init(&ov, &doc, alloc), nil)
+	defer edit.destroy(&ov)
+	rh, _ := edit.ensure_root(&ov)
+
+	// Object plan with deletes, prepends, appends, and anchored before/after inserts (no moves)
+	// must keep `delta.order` empty while preserving exact member order and returned handle order.
+	obj_h, _ := edit.resolve_path(&ov, rh, {tape.Name("obj")})
+	obj_plan := edit.Container_Plan{
+		deletes  = {1}, // delete "b"
+		prepends = {{key = "pre", val = edit.val_int(0)}},
+		appends  = {{key = "app", val = edit.val_int(9)}},
+		anchored = {
+			{anchor_slot = 2, is_after = false, key = "pre_c", val = edit.val_int(25)},
+			{anchor_slot = 0, is_after = true, key = "post_a", val = edit.val_int(15)},
+		},
+	}
+	obj_handles, oerr := edit.apply_container_plan(&ov, obj_h, obj_plan, alloc)
+	testing.expect_value(t, oerr, nil)
+	defer delete(obj_handles, alloc)
+	testing.expect_value(t, len(obj_handles), 4)
+	if len(obj_handles) == 4 {
+		// Returned handles must stay in [prepends..., appends..., anchored...] order.
+		n0, _ := edit.get_node(&ov, obj_handles[0])
+		n1, _ := edit.get_node(&ov, obj_handles[1])
+		n2, _ := edit.get_node(&ov, obj_handles[2])
+		n3, _ := edit.get_node(&ov, obj_handles[3])
+		testing.expect_value(t, n0.val.i, i64(0))
+		testing.expect_value(t, n1.val.i, i64(9))
+		testing.expect_value(t, n2.val.i, i64(25))
+		testing.expect_value(t, n3.val.i, i64(15))
+	}
+	obj_n, _ := edit.get_node(&ov, obj_h)
+	testing.expect(t, obj_n.delta != nil && len(obj_n.delta.order) == 0)
+
+	eff_m, owned_m, merr := edit.effective_members(&ov, obj_h, alloc)
+	testing.expect_value(t, merr, nil)
+	defer edit.destroy_effective_members(eff_m, owned_m, alloc)
+	want_keys := []string{"pre", "a", "post_a", "pre_c", "c", "app"}
+	testing.expect_value(t, len(eff_m), len(want_keys))
+	for wk, i in want_keys {
+		testing.expect_value(t, eff_m[i].key, wk)
+	}
+
+	// Array plan with anchored insert after slot 0 keeps `delta.order` empty.
+	arr_h, _ := edit.resolve_path(&ov, rh, {tape.Name("arr")})
+	arr_handles, aerr := edit.apply_container_plan(&ov, arr_h, {anchored = {{anchor_slot = 0, is_after = true, val = edit.val_int(15)}}}, alloc)
+	testing.expect_value(t, aerr, nil)
+	defer delete(arr_handles, alloc)
+	arr_n, _ := edit.get_node(&ov, arr_h)
+	testing.expect(t, arr_n.delta != nil && len(arr_n.delta.order) == 0)
+	eff_e, eerr := edit.effective_elements(&ov, arr_h, alloc)
+	testing.expect_value(t, eerr, nil)
+	defer delete(eff_e, alloc)
+	testing.expect_value(t, len(eff_e), 4)
+	testing.expect(t, eff_e[0].base_idx == 0 && eff_e[1].is_inserted && eff_e[2].base_idx == 1 && eff_e[3].base_idx == 2)
+}

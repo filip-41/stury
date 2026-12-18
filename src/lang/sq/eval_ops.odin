@@ -25,9 +25,29 @@ val_is_null :: #force_inline proc "contextless" (v: query.Value) -> bool {
 // ---------------------------------------------------------------------------
 
 @(private)
-is_pattern_marker :: #force_inline proc "contextless" (v: query.Value) -> (code: int, ok: bool) {
-	if v.mark != SQ_PATTERN_MARK || v.kind != .Int { return 0, false }
-	return int(v.i), true
+Pattern_Marker_Kind :: enum u8 {
+	Regex_Or_Glob = 0,
+	Structural    = 1,
+	Peg           = 2,
+}
+
+@(private)
+pattern_marker_encode :: #force_inline proc "contextless" (kind: Pattern_Marker_Kind, index: int) -> query.Value {
+	v := query.int_value((i64(kind) << 32) | i64(u32(index)))
+	v.mark = SQ_PATTERN_MARK
+	return v
+}
+
+@(private)
+pattern_marker_decode :: #force_inline proc "contextless" (v: query.Value) -> (kind: Pattern_Marker_Kind, index: int, ok: bool) {
+	if v.mark != SQ_PATTERN_MARK || v.kind != .Int { return .Regex_Or_Glob, 0, false }
+	raw := u64(v.i)
+	return Pattern_Marker_Kind(raw >> 32), int(u32(raw)), true
+}
+
+@(private)
+is_pattern_marker :: #force_inline proc "contextless" (v: query.Value) -> bool {
+	return v.mark == SQ_PATTERN_MARK && v.kind == .Int
 }
 
 @(private)
@@ -35,21 +55,22 @@ eval_pattern_literal_value :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (query.Value, qu
 	if e.pattern_kind == .Regex && len(e.pattern_flags) > 0 && !valid_regex_flags(e.pattern_flags) {
 		return query.ABSENT, ctx_raise(ctx, "invalid regex flag in pattern literal")
 	}
-	code := 0
-	if e.pattern_kind == .Structural {
+	switch e.pattern_kind {
+	case .Structural:
 		if e.pattern_index < 0 || e.pattern_index >= len(ctx.prog.struct_patterns) {
 			return query.ABSENT, ctx_raise(ctx, "invalid structural pattern literal")
 		}
-		code = -(e.pattern_index + 1)
-	} else {
+		return pattern_marker_encode(.Structural, e.pattern_index), .Ok
+	case .Peg:
+		if _, st := get_compiled_peg(ctx, e.pattern_index); st != .Ok { return query.ABSENT, st }
+		return pattern_marker_encode(.Peg, e.pattern_index), .Ok
+	case .Regex, .Glob:
 		if e.pattern_index < 0 || e.pattern_index >= len(ctx.prog.patterns) {
 			return query.ABSENT, ctx_raise(ctx, "invalid compiled pattern literal")
 		}
-		code = e.pattern_index
+		return pattern_marker_encode(.Regex_Or_Glob, e.pattern_index), .Ok
 	}
-	v := query.int_value(i64(code))
-	v.mark = SQ_PATTERN_MARK
-	return v, .Ok
+	return query.ABSENT, ctx_raise(ctx, "invalid compiled pattern literal")
 }
 
 @(private)
@@ -63,8 +84,8 @@ value_temporal_kind :: #force_inline proc(ctx: ^Eval_Ctx, v: query.Value) -> tap
 
 @(private)
 type_name_of :: proc(ctx: ^Eval_Ctx, v: query.Value) -> string {
-	if _, ok := is_pattern_marker(v); ok {
-		return "pattern"
+	if kind, _, ok := pattern_marker_decode(v); ok {
+		return "grammar" if kind == .Peg else "pattern"
 	}
 	switch query.type_of(v) {
 	case .Absent:       return "absent"
@@ -292,7 +313,7 @@ eval_unary :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (query.Value, query.Status) {
 		if v.kind == .Absent {
 			return query.ABSENT, ctx_raise(ctx, "unary '-' cannot take absent")
 		}
-		if _, is_pat := is_pattern_marker(v); is_pat {
+		if is_pattern_marker(v) {
 			return query.ABSENT, ctx_raise(ctx, "pattern values cannot be operated on")
 		}
 		if val_is_null(v) {
@@ -553,7 +574,7 @@ eval_interp_value :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (query.Value, query.Statu
 			query.release(h, v)
 			return query.NULL, ctx_raise(ctx, "cannot interpolate a container value")
 		}
-		if _, is_pat := is_pattern_marker(v); is_pat {
+		if is_pattern_marker(v) {
 			query.release(h, v)
 			return query.NULL, ctx_raise(ctx, "cannot interpolate a pattern value")
 		}
@@ -583,9 +604,9 @@ array_append_sink :: proc(raw: rawptr, v: query.Value) -> (bool, query.Status) {
 @(private)
 eval_array_literal :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (out: query.Value, status: query.Status) {
 	h := ctx.h
-	out = query.make_array(h, len(e.items)) or_return
-	defer if status != .Ok { query.release(h, out) }
-	ac := Array_Append_Ctx{ctx = ctx, array = &out}
+	arr := query.make_array(h, len(e.items)) or_return
+	defer if status != .Ok { query.release(h, arr) }
+	ac := Array_Append_Ctx{ctx = ctx, array = &arr}
 	for item in e.items {
 		if expr_is_seq_runtime(ctx, item.expr) {
 			_, sst := eval_seq_expr(ctx, item.expr, array_append_sink, &ac)
@@ -613,13 +634,13 @@ eval_array_literal :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (out: query.Value, statu
 			query.release(h, v)
 			return query.NULL, ctx_raise(ctx, "array literal cannot contain absent")
 		}
-		if _, pl := is_pattern_marker(v); pl {
+		if is_pattern_marker(v) {
 			query.release(h, v)
 			return query.NULL, ctx_raise(ctx, "array literal cannot contain a pattern value")
 		}
-		query.append_owned(h, &out, v) or_return
+		query.append_owned(h, &arr, v) or_return
 	}
-	return out, .Ok
+	return arr, .Ok
 }
 
 @(private = "file")
@@ -637,19 +658,19 @@ eval_object_field_fast :: #force_inline proc(ctx: ^Eval_Ctx, val_e: ^Expr) -> (q
 @(private)
 eval_object_literal :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (out: query.Value, status: query.Status) {
 	h := ctx.h
-	out = query.make_object(h, len(e.fields)) or_return
-	defer if status != .Ok { query.release(h, out) }
+	obj := query.make_object(h, len(e.fields)) or_return
+	defer if status != .Ok { query.release(h, obj) }
 	if e.static_unique_keys {
 		for f in e.fields {
 			val := eval_object_field_fast(ctx, f.value) or_return
 			if val.kind == .Absent { continue }
-			if _, pl := is_pattern_marker(val); pl {
+			if is_pattern_marker(val) {
 				query.release(h, val)
 				return query.NULL, ctx_raise(ctx, "object literal cannot contain a pattern value")
 			}
-			query.object_put_fresh(h, &out, query.text_borrowed(f.key), val) or_return
+			query.object_put_fresh(h, &obj, query.text_borrowed(f.key), val) or_return
 		}
-		return out, .Ok
+		return obj, .Ok
 	}
 	for f in e.fields {
 		if f.spread {
@@ -663,7 +684,7 @@ eval_object_literal :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (out: query.Value, stat
 				query.release(h, v)
 				return query.NULL, ctx_raise(ctx, "object spread requires an object, got ", t)
 			}
-			mst := query.object_merge_into(h, &out, v)
+			mst := query.object_merge_into(h, &obj, v)
 			query.release(h, v)
 			if mst != .Ok { return query.NULL, mst }
 			continue
@@ -696,14 +717,14 @@ eval_object_literal :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (out: query.Value, stat
 			if f.key_expr != nil { query.release(h, key_val) }
 			continue
 		}
-		if _, pl := is_pattern_marker(val); pl {
+		if is_pattern_marker(val) {
 			query.release(h, val)
 			if f.key_expr != nil { query.release(h, key_val) }
 			return query.NULL, ctx_raise(ctx, "object literal cannot contain a pattern value")
 		}
-		query.object_put(h, &out, key_val, val) or_return
+		query.object_put(h, &obj, key_val, val) or_return
 	}
-	return out, .Ok
+	return obj, .Ok
 }
 
 // ---------------------------------------------------------------------------
@@ -957,7 +978,7 @@ eval_with :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (query.Value, query.Status) {
 			query.release(h, base)
 			return query.ABSENT, vst
 		}
-		if _, is_pat := is_pattern_marker(val); is_pat {
+		if is_pattern_marker(val) {
 			query.release(h, val)
 			query.release(h, base)
 			return query.ABSENT, ctx_raise(ctx, "pattern values cannot be used as fact values")

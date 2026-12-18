@@ -255,6 +255,27 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 	return false
 }
 
+@(private = "file")
+hook_fail_mem_budget :: proc(hc: ^Hook_Ctx, h: ^query.Heap, disp: string, fail_heap := true) -> (query.Value, bool, query.Status) {
+	if !hc.quiet_parse_err && hc.stderr_w.procedure != nil {
+		d := disp if disp != "" else "<stdin>"
+		fmt.wprintf(hc.stderr_w, "stury: budget exceeded (%s): input exceeds memory limit (--max-memory)\n", d)
+	}
+	if fail_heap {
+		_ = query.fail(h, .Memory, .None)
+	}
+	return query.NULL, true, .Error
+}
+
+@(private = "file")
+hook_raw_text_val :: proc(hc: ^Hook_Ctx, h: ^query.Heap, raw: []u8, force_budget_msg := false) -> (query.Value, bool, query.Status) {
+	v, st := make_sanitized_text_val(h, raw, hc.alloc)
+	if st != .Ok && (h.err.kind == .Memory || force_budget_msg) {
+		_, _, _ = hook_fail_mem_budget(hc, h, hc.file_path, fail_heap = false)
+	}
+	return v, true, st
+}
+
 @(private)
 hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, query.Status) {
 	if hc.slurp_inputs {
@@ -263,13 +284,22 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 		if hc.raw_lines {
 			sb := strings.builder_make(hc.alloc)
 			defer strings.builder_destroy(&sb)
+			max_mem := hc.o.budget.memory
 			for p, pi in hc.paths {
 				if walk_report_unlisted(hc.o, p, hc.stderr_w) {
 					hc.has_open_err = true
 					continue
 				}
 				disp := "<stdin>" if p == "-" else p
-				v, rok := read_input_view(p, hc.stdin_override, hc.stderr_w, hc.alloc, max_memory = hc.o.budget.memory, opts = hc.o)
+				rem_mem := max_mem
+				if max_mem > 0 {
+					used := u64(strings.builder_len(sb))
+					if used >= max_mem {
+						return hook_fail_mem_budget(hc, h, disp)
+					}
+					rem_mem = max_mem - used
+				}
+				v, rok := read_input_view(p, hc.stdin_override, hc.stderr_w, hc.alloc, allow_mmap = max_mem == 0, max_memory = rem_mem, opts = hc.o)
 				if !rok {
 					if v.data_err {
 						hook_raise_msg(h, "compressed input error")
@@ -277,6 +307,10 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 					}
 					hc.has_open_err = true
 					continue
+				}
+				if max_mem > 0 && u64(len(v.data)) > rem_mem {
+					input_view_release(&v)
+					return hook_fail_mem_budget(hc, h, disp)
 				}
 				out_stream_note_input(hc.osink, u64(len(v.data)))
 				hc.file_path = disp
@@ -286,8 +320,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				_, _ = io.write(strings.to_writer(&sb), v.data)
 				input_view_release(&v)
 			}
-			v, st := make_sanitized_text_val(h, transmute([]u8)strings.to_string(sb), hc.alloc)
-			return v, true, st
+			return hook_raw_text_val(hc, h, transmute([]u8)strings.to_string(sb), max_mem > 0)
 		}
 		arr, ast := query.make_array(h, 8)
 		if ast != .Ok { return query.NULL, true, ast }
@@ -329,9 +362,9 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 							hc.file_path, hc.line_number = hc.pending_raw_file, hc.pending_raw_line
 							hc.doc_index = hc.next_doc_index
 							hc.next_doc_index += 1
-							v, st := make_sanitized_text_val(h, hc.pending_raw[:], hc.alloc)
+							v, more, st := hook_raw_text_val(hc, h, hc.pending_raw[:])
 							clear(&hc.pending_raw)
-							return v, true, st
+							return v, more, st
 						}
 						return query.ABSENT, false, .Ok
 					}
@@ -370,10 +403,10 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 					append(&hc.pending_raw, line)
 					raw = hc.pending_raw[:]
 				}
-				v, st := make_sanitized_text_val(h, raw, hc.alloc)
+				v, more, st := hook_raw_text_val(hc, h, raw)
 				out_stream_note_input(hc.osink, u64(len(raw)))
 				clear(&hc.pending_raw)
-				return v, true, st
+				return v, more, st
 			}
 		}
 		if hc.json_streamer_open {

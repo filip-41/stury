@@ -577,6 +577,197 @@ run_update_block :: proc() {
 	bench.run_with("sq_update_commit", len(src), &c, bench_sq_edit, parity_sq_edit)
 }
 
+PEG_LOG_LINES :: 2000
+
+PEG_NGINX_QUERY :: `
+let nginx = ~peg##{
+	%skip     := ([ \t\r\n] / '#' [^\n]*)+
+	file      <- @[ stmt* ] !.
+	stmt      <- block / directive
+	block     <- { kind = 'block', name: ident, args: @[ arg* ], '{' body: @[ stmt* ] '}' }
+	directive <- { kind = 'directive', name: ident, args: @[ arg+ ] ';' }
+	ident     := [a-zA-Z_][a-zA-Z0-9_-]*
+	arg       <- num / bool_kw / quoted / bare
+	num       := [0-9]+ ![^ \t\r\n;{}#"] :int
+	bool_kw   := ('on' / 'off') ![^ \t\r\n;{}#"] :bool
+	quoted    := '"' <~r/(?:[^"\\]|\\.)*/> '"'
+	bare      := [^ \t\r\n;{}#"]+
+}##;
+let cfg = parse(raw(input), nginx);
+count(for srv in cfg[*] where srv.name == 'server' {
+	for loc_blk in srv.body[*] where loc_blk.name == 'location' {
+		for d in loc_blk.body[*] where d.name == 'proxy_pass' { yield d.args[0] }
+	}
+})
+`
+
+PEG_SEXP_QUERY :: `
+let sexp = ~peg{
+	%skip := ([ \t\r\n] / ';' [^\n]*)+
+	expr  <- list / num / str / bool / sym
+	list  <- '(' @[ expr* ] ')'
+	num   := '-'? [0-9]+ ('.' [0-9]+)? :float
+	str   := '"' <~r/(?:[^"\\]|\\.)*/> '"'
+	bool  := ('#t' / '#f')
+	sym   := [^() \t\r\n";]+
+};
+let tree = parse(raw(input), sexp);
+count(tree)
+`
+
+PEG_LOG_GRAMMAR :: `
+let log_g = ~peg{
+	line  <- { ts: ts, ' ', level: level, ' svc=', svc: ident, ' region=', region: ident, ' status=', status: uint, ' bytes=', bytes: uint, ' ms=', ms: num }
+	ts    := [0-9]{4} '-' [0-9]{2} '-' [0-9]{2} 'T' [0-9]{2} ':' [0-9]{2} ':' [0-9]{2} 'Z'
+	level := 'INFO' / 'WARN' / 'ERROR'
+	ident := [a-z][a-z0-9-]*
+	uint  := [0-9]+ :int
+	num   := [0-9]+ ('.' [0-9]+)? :float
+};
+`
+
+PEG_LOG_MATCHES_QUERY :: PEG_LOG_GRAMMAR + `
+count(for s in split(raw(input), "\n") where s != '' and matches(s, log_g) { yield 1 })
+`
+
+PEG_LOG_PARSE_QUERY :: PEG_LOG_GRAMMAR + `
+sum(for s in split(raw(input), "\n") where s != '' { let p = parse(s, log_g); yield p.bytes })
+`
+
+@(private = "file")
+build_peg_nginx_config :: proc() -> []u8 {
+	sb := strings.builder_make(0, 4096)
+	strings.write_string(&sb, "# Edge reverse-proxy configuration\n")
+	for i in 0 ..< 8 {
+		svc := SERVICES[i % len(SERVICES)]
+		port := 8080 + i * 10
+		fmt.sbprintf(&sb, "server {{\n")
+		fmt.sbprintf(&sb, "    listen %d;\n", 80 + i)
+		fmt.sbprintf(&sb, "    server_name %s.example.com;\n", svc)
+		strings.write_string(&sb, "    gzip on;\n")
+		strings.write_string(&sb, "    keepalive_timeout 65;\n")
+		fmt.sbprintf(&sb, "    location /api/%s {{\n", svc)
+		fmt.sbprintf(&sb, "        proxy_pass http://%s-upstream:%d;\n", svc, port)
+		strings.write_string(&sb, "        proxy_set_header Host \"example.com\";\n")
+		strings.write_string(&sb, "    }\n")
+		fmt.sbprintf(&sb, "    location /static/%s {{\n", svc)
+		fmt.sbprintf(&sb, "        root /var/www/%s;\n", svc)
+		strings.write_string(&sb, "        autoindex off;\n")
+		strings.write_string(&sb, "    }\n")
+		strings.write_string(&sb, "}\n")
+	}
+	return transmute([]u8)strings.to_string(sb)
+}
+
+@(private = "file")
+write_sexp_node :: proc(sb: ^strings.Builder, depth: int, seed: int) {
+	if depth <= 0 {
+		switch seed % 4 {
+		case 0: fmt.sbprintf(sb, "%d", (seed * 17 + 3) % 997)
+		case 1: fmt.sbprintf(sb, "%d.%d", (seed * 13 + 1) % 97, (seed * 7 + 5) % 100)
+		case 2: fmt.sbprintf(sb, `"node-%d"`, seed)
+		case 3: strings.write_string(sb, "#t" if (seed & 1) == 0 else "#f")
+		}
+		return
+	}
+	ops := [4]string{"add", "mul", "let", "seq"}
+	fmt.sbprintf(sb, "(%s ", ops[seed % len(ops)])
+	write_sexp_node(sb, depth - 1, seed * 3 + 1)
+	strings.write_byte(sb, ' ')
+	write_sexp_node(sb, depth - 1, seed * 3 + 2)
+	strings.write_byte(sb, ')')
+}
+
+@(private = "file")
+build_peg_sexp_tree :: proc() -> []u8 {
+	sb := strings.builder_make(0, 4096)
+	strings.write_string(&sb, "; Nested expression tree\n(program\n")
+	for i in 0 ..< 6 {
+		strings.write_string(&sb, "  ")
+		write_sexp_node(&sb, 6, i + 1)
+		strings.write_byte(&sb, '\n')
+	}
+	strings.write_string(&sb, ")\n")
+	return transmute([]u8)strings.to_string(sb)
+}
+
+@(private = "file")
+build_peg_log_lines :: proc(count: int) -> []u8 {
+	levels := [3]string{"INFO", "WARN", "ERROR"}
+	sb := strings.builder_make(0, count * 88)
+	for i in 0 ..< count {
+		svc := SERVICES[i % len(SERVICES)]
+		region := REGIONS[(i * 3 + i / 7) % len(REGIONS)]
+		level := levels[0]
+		status := 200
+		if i % 29 == 0 {
+			level = levels[2]
+			status = 502
+		} else if i % 11 == 0 {
+			level = levels[1]
+			status = 429
+		}
+		nbytes := 128 + (i * 197) % 4096
+		ms_whole := 1 + (i * 13) % 250
+		ms_frac := (i * 7) % 10
+		fmt.sbprintf(
+			&sb,
+			"2026-10-03T04:%02d:%02dZ %s svc=%s region=%s status=%d bytes=%d ms=%d.%d\n",
+			(i / 60) % 60, i % 60, level, svc, region, status, nbytes, ms_whole, ms_frac,
+		)
+	}
+	return transmute([]u8)strings.to_string(sb)
+}
+
+@(private = "file")
+run_peg_block :: proc() {
+	names := [?]string{"peg_nginx_parse", "peg_sexp_parse", "peg_log_matches", "peg_log_parse"}
+	if !any_selected(names[:]) { return }
+
+	if bench.selected("peg_nginx_parse") {
+		src := build_peg_nginx_config()
+		defer delete(src)
+		prog := must_sq_compile(PEG_NGINX_QUERY)
+		defer stury.sq_destroy(prog)
+		if !stury.sq_program_raw_only(prog) {
+			probe_fail("sq probe: peg_nginx_parse did not plan raw-only")
+		}
+		run_query_case("peg_nginx_parse", prog, src, json.Spec.Json)
+	}
+
+	if bench.selected("peg_sexp_parse") {
+		src := build_peg_sexp_tree()
+		defer delete(src)
+		prog := must_sq_compile(PEG_SEXP_QUERY)
+		defer stury.sq_destroy(prog)
+		if !stury.sq_program_raw_only(prog) {
+			probe_fail("sq probe: peg_sexp_parse did not plan raw-only")
+		}
+		run_query_case("peg_sexp_parse", prog, src, json.Spec.Json)
+	}
+
+	if bench.selected("peg_log_matches", "peg_log_parse") {
+		src := build_peg_log_lines(PEG_LOG_LINES)
+		defer delete(src)
+		if bench.selected("peg_log_matches") {
+			prog := must_sq_compile(PEG_LOG_MATCHES_QUERY)
+			defer stury.sq_destroy(prog)
+			if !stury.sq_program_raw_only(prog) {
+				probe_fail("sq probe: peg_log_matches did not plan raw-only")
+			}
+			run_query_case("peg_log_matches", prog, src, json.Spec.Json)
+		}
+		if bench.selected("peg_log_parse") {
+			prog := must_sq_compile(PEG_LOG_PARSE_QUERY)
+			defer stury.sq_destroy(prog)
+			if !stury.sq_program_raw_only(prog) {
+				probe_fail("sq probe: peg_log_parse did not plan raw-only")
+			}
+			run_query_case("peg_log_parse", prog, src, json.Spec.Json)
+		}
+	}
+}
+
 main :: proc() {
 	fixtures := os.args[1] if len(os.args) > 1 else "bench/fixtures"
 	run_compile_block()
@@ -586,4 +777,5 @@ main :: proc() {
 	run_csv_block(fixtures)
 	run_events_block()
 	run_update_block()
+	run_peg_block()
 }

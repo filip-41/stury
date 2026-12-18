@@ -492,6 +492,15 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 		e.pattern = inner
 		return e
 
+	case .Peg_Literal:
+		p_advance(p)
+		raw := string(p.src[tok.lo:tok.hi])
+		e := p_new_expr(p, .Pattern_Literal, tok.lo)
+		if e == nil { return nil }
+		e.pattern_kind = .Peg
+		e.pattern_text = p_clone(p, raw)
+		return e
+
 	case .LParen:
 		p_advance(p)
 		inner := parse_expr(p)

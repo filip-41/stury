@@ -884,12 +884,12 @@ sq_cli_round2_regressions :: proc(t: ^testing.T) {
 		r_date := invoke({"--sq", `to_date("2026-02-30")`}, transmute([]u8)string(`{}`))
 		defer run_out_destroy(&r_date)
 		testing.expect_value(t, r_date.code, 5)
-		testing.expect(t, strings.contains(r_date.stderr, "1:1:") && strings.contains(r_date.stderr, "parse error"), r_date.stderr)
+		testing.expect(t, strings.contains(r_date.stderr, "query 1:1):") && strings.contains(r_date.stderr, "parse error"), r_date.stderr)
 
 		r_upd := invoke({"edit", "--sq", "update {\n  set input.a = 1\n  set input.a = 2\n}"}, transmute([]u8)string(`{"a":0}`))
 		defer run_out_destroy(&r_upd)
 		testing.expect_value(t, r_upd.code, 5)
-		testing.expect(t, strings.contains(r_upd.stderr, "3:3:") && strings.contains(r_upd.stderr, "conflicting value edits"), r_upd.stderr)
+		testing.expect(t, strings.contains(r_upd.stderr, "query 3:3):") && strings.contains(r_upd.stderr, "conflicting value edits"), r_upd.stderr)
 	}
 }
 
@@ -1434,6 +1434,6 @@ cli_sq_unified_edit_and_check_features :: proc(t: ^testing.T) {
 		r_ln := invoke({"--sq", "-f", sqf, "-n"})
 		defer run_out_destroy(&r_ln)
 		testing.expect_value(t, r_ln.code, 5)
-		testing.expect(t, strings.contains(r_ln.stderr, "4:3: division by zero"), r_ln.stderr)
+		testing.expect(t, strings.contains(r_ln.stderr, "query 4:3): division by zero"), r_ln.stderr)
 	}
 }

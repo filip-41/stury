@@ -81,7 +81,7 @@ Release archives (including Windows zips and Linux `.deb`/`.rpm`/`.apk`/static `
 
 ### Query and convert across formats
 
-Query any supported format with jq, SQL, JSONPath, XPath, or CSS, and convert between formats while keeping comments, tags, and dates where the target allows.
+Query any supported format with jq, `sq`, SQL, JSONPath, XPath, or CSS — or parse custom configs, logs, and diffs inline with [`~peg` grammars](docs/sq/peg.md) — and convert between formats while keeping comments, tags, and dates where the target allows.
 
 ![Querying CSV with SQL, converting TOML to YAML with comments intact, and round-tripping through Parquet](docs/demo/formats.gif)
 
@@ -446,6 +446,8 @@ Core and format packages build for freestanding `wasm32` with SIMD128 (`make tes
 | --- | --- |
 | [docs/install.md](docs/install.md) | Package managers, containers, CI integrations, and building from source |
 | [docs/cli.md](docs/cli.md) | CLI options, subcommands (`stury help [subcommand]`), formats, facts, and differences from jq |
+| [docs/sq/README.md](docs/sq/README.md) | `sq` query, lossless update, and declarative `check` language guide |
+| [docs/sq/peg.md](docs/sq/peg.md) | Inline `~peg` grammars for parsing custom configs, diffs, and multi-line logs |
 | [docs/stury.1](docs/stury.1) | Unix manual page (`man ./docs/stury.1`) |
 | [docs/schema-conformance.md](docs/schema-conformance.md) | JSON-Schema-Test-Suite pass matrix (drafts 4 to 2020-12) |
 | [docs/guide.md](docs/guide.md) | Odin library packages and APIs |

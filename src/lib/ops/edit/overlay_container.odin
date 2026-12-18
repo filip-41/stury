@@ -937,50 +937,68 @@ apply_container_plan :: proc(
 		}
 	}
 
-	// 2. Append all newly inserted items in exact `[prepends..., appends..., anchored...]` order.
+	// 2. Insert newly added items in positional base-slot order when no moves or prior order/inserts
+	// exist (keeping `d.order` empty so composers emit surgical in-place splices instead of full-block
+	// reorders); otherwise append all inserts and reorder via `reorder_effective_slots`.
 	if total_ins > 0 {
 		inserted_handles = make([]Handle, total_ins, alloc) or_return
-		if len(inserted_handles) < total_ins {
-			return nil, .Out_Of_Memory
-		}
 	}
 	defer if err != nil {
 		delete(inserted_handles, alloc)
 		inserted_handles = nil
 	}
-	ins_pos := 0
-	for item in plan.prepends {
-		v := item.val if item.val.kind != .None else val_null()
-		nh: Handle
-		if is_array {
-			nh = insert_element(ov, container_h, -1, v) or_return
+
+	insert_plan_item :: proc(ov: ^Overlay, container_h: Handle, is_array: bool, plan: Container_Plan, n_pre, n_app, k, at: int) -> (Handle, Error) {
+		key: string
+		raw_val: Edit_Value
+		if k < n_pre {
+			key, raw_val = plan.prepends[k].key, plan.prepends[k].val
+		} else if k < n_pre + n_app {
+			item := plan.appends[k - n_pre]
+			key, raw_val = item.key, item.val
 		} else {
-			nh = insert_member(ov, container_h, -1, item.key, v) or_return
+			item := plan.anchored[k - n_pre - n_app]
+			key, raw_val = item.key, item.val
 		}
-		inserted_handles[ins_pos] = nh
-		ins_pos += 1
+		v := raw_val if raw_val.kind != .None else val_null()
+		if is_array {
+			return insert_element(ov, container_h, at, v)
+		}
+		return insert_member(ov, container_h, at, key, v)
 	}
-	for item in plan.appends {
-		v := item.val if item.val.kind != .None else val_null()
-		nh: Handle
-		if is_array {
-			nh = insert_element(ov, container_h, -1, v) or_return
-		} else {
-			nh = insert_member(ov, container_h, -1, item.key, v) or_return
+
+	n_after_del, _ := get_node(ov, container_h)
+	can_positional := len(plan.moves) == 0 && total_ins > 0 &&
+		!(n_after_del.state == .Replaced && (n_after_del.val.kind == .Array || n_after_del.val.kind == .Object)) &&
+		(n_after_del.delta == nil || (len(n_after_del.delta.order) == 0 && len(n_after_del.delta.inserted_members) == 0 && len(n_after_del.delta.inserted_elems) == 0))
+	if can_positional {
+		ins_at := make([]int, total_ins, alloc) or_return
+		defer delete(ins_at, alloc)
+		next_base := -1
+		#reverse for id in seq {
+			if id < n_eff {
+				next_base = eff_elems[id].base_idx if is_array else eff_members[id].base_idx
+			} else {
+				ins_at[id - n_eff] = next_base
+			}
 		}
-		inserted_handles[ins_pos] = nh
-		ins_pos += 1
+		for k in 0 ..< n_pre {
+			ins_at[k] = next_base
+		}
+		for k in 0 ..< n_pre {
+			inserted_handles[k] = insert_plan_item(ov, container_h, is_array, plan, n_pre, n_app, k, ins_at[k]) or_return
+		}
+		for id in seq {
+			if id >= n_eff {
+				k := id - n_eff
+				inserted_handles[k] = insert_plan_item(ov, container_h, is_array, plan, n_pre, n_app, k, ins_at[k]) or_return
+			}
+		}
+		return inserted_handles, nil
 	}
-	for item in plan.anchored {
-		v := item.val if item.val.kind != .None else val_null()
-		nh: Handle
-		if is_array {
-			nh = insert_element(ov, container_h, -1, v) or_return
-		} else {
-			nh = insert_member(ov, container_h, -1, item.key, v) or_return
-		}
-		inserted_handles[ins_pos] = nh
-		ins_pos += 1
+
+	for k in 0 ..< total_ins {
+		inserted_handles[k] = insert_plan_item(ov, container_h, is_array, plan, n_pre, n_app, k, -1) or_return
 	}
 
 	// 3. Reorder effective slots whenever the final order differs from `[0 ..< total_len)`.

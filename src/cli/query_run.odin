@@ -53,10 +53,11 @@ finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out
 			}
 			return EXIT_RUNTIME
 		case .Failed, .Tainted, .Read_Error, .Write_Error, .Unsupported:
-			if m.err_msg != "" && stderr_w.procedure != nil {
-				if m.err_query_kind == .Exceeded {
-					fmt.wprintf(stderr_w, "stury: budget exceeded: %s%s\n", m.err_msg, budget_flag_hint(o.budget, m.err_msg))
-				} else {
+			if stderr_w.procedure != nil {
+				if mem_hit := eval_budget_exceeded(sh); m.err_query_kind == .Exceeded || mem_hit {
+					msg := m.err_msg if m.err_msg != "" else ("Exceeds the memory limit (--max-memory)" if mem_hit else "Exceeds resource limit")
+					fmt.wprintf(stderr_w, "stury: budget exceeded: %s%s\n", msg, budget_flag_hint(o.budget, msg))
+				} else if m.err_msg != "" {
 					prefix := "stury" if (sh.lang != .Jq || m.err_kind == .Write_Error || m.err_kind == .Read_Error) else "jq"
 					fmt.wprintf(stderr_w, "%s: error: %s\n", prefix, m.err_msg)
 				}
@@ -131,7 +132,11 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 			err_prefix := "sql error" if sh.lang == .Sql else ("sq error" if sh.lang == .Sq else "error")
 			rt_label := "sql" if sh.lang == .Sql else ("sq" if sh.lang == .Sq else "jsonpath")
 			if sh.merge.err_msg != "" {
-				fmt.wprintf(stderr_w, "stury: %s (%s): %s\n", err_prefix, file, sh.merge.err_msg)
+				if sh.lang == .Sq {
+					write_sq_runtime_error(stderr_w, file, sh.merge.err_msg)
+				} else {
+					fmt.wprintf(stderr_w, "stury: %s (%s): %s\n", err_prefix, file, sh.merge.err_msg)
+				}
 			} else if res.err == .Tainted {
 				fmt.wprintf(stderr_w, "stury: %s (%s): partial scan did not load a required field\n", err_prefix, file)
 			} else {
@@ -564,7 +569,8 @@ run_query_into :: proc(
 		return code
 	}
 
-	if len(paths) == 1 && paths[0] == "-" && stdin_override == nil && !o.xinclude && !o.slurp && !o.null_input && !o.raw_input && !o.stream && !sh.has_aux && !stury.session_is_pipeline(&sh.session) {
+	sq_raw_only := sh.lang == .Sq && stury.sq_program_raw_only(sh.session.sq_prog)
+	if len(paths) == 1 && paths[0] == "-" && stdin_override == nil && !o.xinclude && !o.slurp && !o.null_input && !o.raw_input && !o.stream && !sh.has_aux && !stury.session_is_pipeline(&sh.session) && !sq_raw_only {
 		first_rec: [dynamic]u8
 		if want_tty_hint { first_rec.allocator = alloc }
 		defer delete(first_rec)

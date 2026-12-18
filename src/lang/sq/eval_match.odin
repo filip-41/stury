@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:math"
 import "core:strconv"
 import "core:strings"
+import "stury:lib/base/peg"
 import "stury:lib/base/regex"
 import "stury:lib/base/spell"
 import "stury:lib/query"
@@ -283,6 +284,117 @@ regex_match_compiled :: proc(
 }
 
 @(private)
+get_compiled_peg :: proc(ctx: ^Eval_Ctx, idx: int) -> (^peg.Program, query.Status) {
+	if idx < 0 || idx >= len(ctx.prog.pegs) || ctx.prog.pegs[idx].prog == nil {
+		return nil, ctx_raise(ctx, "invalid compiled PEG grammar")
+	}
+	return ctx.prog.pegs[idx].prog, .Ok
+}
+
+@(private = "file")
+collect_peg_object_captures :: proc(
+	ctx: ^Eval_Ctx,
+	pp: ^peg.Program,
+	doc_val: query.Value,
+	caps: ^Pattern_Caps,
+) -> query.Status {
+	h := ctx.h
+	c, cst := query.cursor_open(h, doc_val)
+	if cst != .Ok { return cst }
+	defer query.cursor_close(&c)
+	for {
+		if sst := ctx_step(ctx); sst != .Ok { return sst }
+		k, x, more, nst := query.cursor_next(h, &c)
+		if nst != .Ok {
+			query.release(h, k)
+			query.release(h, x)
+			return nst
+		}
+		if !more {
+			query.release(h, k)
+			query.release(h, x)
+			break
+		}
+		key_s := query.text_of(k) if query.type_of(k) == .String else ""
+		stable_name := ""
+		for pk in pp.keys {
+			if pk == key_s {
+				stable_name = pk
+				break
+			}
+		}
+		query.release(h, k)
+		if cs := pattern_caps_put(ctx, caps, stable_name, x); cs != .Ok {
+			return cs
+		}
+	}
+	return .Ok
+}
+
+@(private)
+peg_match_compiled :: proc(
+	ctx: ^Eval_Ctx,
+	peg_idx: int,
+	val: query.Value,
+	pat_captures: []Pattern_Capture,
+	bind_slots: bool,
+	caps: ^Pattern_Caps,
+) -> (bool, query.Status) {
+	h := ctx.h
+	pp, ppst := get_compiled_peg(ctx, peg_idx)
+	if ppst != .Ok { return false, ppst }
+	if val.kind == .Absent || query.type_of(val) != .String {
+		return false, .Ok
+	}
+	s := query.text_of(val)
+	sc, scst := ensure_peg_scratch(ctx)
+	if scst != .Ok { return false, scst }
+	need_caps := (bind_slots && len(pat_captures) > 0) || caps != nil
+	if !need_caps {
+		res, st := query.peg_match_full(h, pp, sc, s, pp.entry_rule, emit = false, budget = ctx.steps)
+		if st != .Ok { return false, st }
+		return res.status == .Ok, .Ok
+	}
+	origin, spans, has_source := peg_provenance_for_value(ctx, val)
+	defer if spans != nil { delete(spans, query.heap_allocator(h)) }
+	doc_val, res, st := query.peg_parse_to_document(
+		h, pp, sc, s, pp.entry_rule,
+		partial = false, start = 0,
+		budget = ctx.steps, max_nodes = ctx.opts.max_nodes,
+		origin = origin, synthetic = !has_source, origin_spans = spans,
+	)
+	if st != .Ok { return false, st }
+	if res.status != .Ok { return false, .Ok }
+	defer query.release(h, doc_val)
+	is_obj := query.type_of(doc_val) == .Object
+	for cap in pat_captures {
+		cv := query.ABSENT
+		if is_obj {
+			mv, mst := query.member(h, doc_val, cap.name)
+			if mst != .Ok { return false, mst }
+			cv = mv
+		}
+		if bind_slots && cap.slot >= 0 {
+			if caps != nil {
+				ctx_set_slot(ctx, cap.slot, query.retain(cv))
+			} else {
+				ctx_set_slot(ctx, cap.slot, cv)
+				cv = query.ABSENT
+			}
+		}
+		if caps != nil {
+			if cs := pattern_caps_put(ctx, caps, cap.name, cv); cs != .Ok { return false, cs }
+			cv = query.ABSENT
+		}
+		if cv.kind != .Absent { query.release(h, cv) }
+	}
+	if caps != nil && len(pat_captures) == 0 && is_obj {
+		if cs := collect_peg_object_captures(ctx, pp, doc_val, caps); cs != .Ok { return false, cs }
+	}
+	return true, .Ok
+}
+
+@(private)
 Mismatch_Step :: struct {
 	is_index: bool,
 	index:    int,
@@ -301,6 +413,7 @@ Mismatch_Kind :: enum u8 {
 	Missing_Field,
 	Regex,
 	Glob,
+	Peg,
 	Or_None,
 }
 
@@ -344,6 +457,7 @@ format_mismatch_info :: proc(alloc: runtime.Allocator, m: ^Mismatch_Info) -> str
 	case .Missing_Field: fmt.sbprintf(&b, "missing field '%s'", m.field)
 	case .Regex:         strings.write_string(&b, "regex pattern did not match")
 	case .Glob:          strings.write_string(&b, "glob pattern did not match")
+	case .Peg:           strings.write_string(&b, "PEG grammar did not match")
 	case .Or_None:       strings.write_string(&b, "no alternative matched")
 	}
 	return strings.to_string(b)
@@ -397,7 +511,10 @@ match_pattern :: proc(
 		if (t == .True) != pat.bool_val { set_mismatch(mismatch, .Literal); return false, .Ok }
 		return true, .Ok
 	case .Int, .Float:
-		if !query.is_number(val) { set_mismatch(mismatch, .Expected_Type, "number", type_name_of(ctx, val)); return false, .Ok }
+		if is_pattern_marker(val) || !query.is_number(val) {
+			set_mismatch(mismatch, .Expected_Type, "number", type_name_of(ctx, val))
+			return false, .Ok
+		}
 		target := query.int_value(pat.int_val) if pat.kind == .Int else query.double_value(pat.float_val)
 		if query.is_nan_value(val) || query.compare_numbers(h, val, target) != 0 {
 			set_mismatch(mismatch, .Literal)
@@ -562,6 +679,12 @@ match_pattern :: proc(
 		return hit, .Ok
 	case .Structural:
 		return match_pattern(ctx, pat.inner, val, depth + 1, bind_slots, caps, mismatch)
+	case .Peg:
+		if val.kind == .Absent { set_mismatch(mismatch, .Absent); return false, .Ok }
+		if query.type_of(val) != .String { set_mismatch(mismatch, .Expected_Type, "string", type_name_of(ctx, val)); return false, .Ok }
+		ok, st := peg_match_compiled(ctx, pat.pattern_index, val, pat.captures, bind_slots, caps)
+		if st == .Ok && !ok { set_mismatch(mismatch, .Peg) }
+		return ok, st
 	case .Or:
 		sub_m := mismatch if len(pat.alts) == 1 else nil
 		for alt in pat.alts {
@@ -593,7 +716,7 @@ bind_pattern_absent :: proc(ctx: ^Eval_Ctx, pat: ^Pattern) {
 	case .Record:
 		for f in pat.fields { bind_pattern_absent(ctx, f.pattern) }
 		if pat.has_rest && pat.rest_name != "" { ctx_bind_slot_absent(ctx, pat.rest_slot) }
-	case .Regex:
+	case .Regex, .Peg:
 		for c in pat.captures { ctx_bind_slot_absent(ctx, c.slot) }
 	case .Structural:
 		bind_pattern_absent(ctx, pat.inner)
@@ -622,7 +745,7 @@ collect_pattern_slots :: proc(pat: ^Pattern, out: ^[dynamic]int) -> bool {
 		if pat.has_rest && pat.rest_name != "" && pat.rest_slot >= 0 {
 			if _, err := append(out, pat.rest_slot); err != nil { return false }
 		}
-	case .Regex:
+	case .Regex, .Peg:
 		for c in pat.captures {
 			if c.slot >= 0 {
 				if _, err := append(out, c.slot); err != nil { return false }
@@ -668,15 +791,18 @@ match_pattern_value :: proc(
 	subject: query.Value,
 	caps: ^Pattern_Caps = nil,
 ) -> (bool, query.Status) {
-	if code, ok := is_pattern_marker(pattern_val); ok {
-		if code >= 0 {
-			return regex_match_compiled(ctx, code, subject, nil, false, caps, "invalid compiled pattern")
+	if kind, idx, ok := pattern_marker_decode(pattern_val); ok {
+		switch kind {
+		case .Regex_Or_Glob:
+			return regex_match_compiled(ctx, idx, subject, nil, false, caps, "invalid compiled pattern")
+		case .Structural:
+			if idx < 0 || idx >= len(ctx.prog.struct_patterns) {
+				return false, ctx_raise(ctx, "invalid structural pattern")
+			}
+			return match_pattern(ctx, ctx.prog.struct_patterns[idx], subject, 0, false, caps)
+		case .Peg:
+			return peg_match_compiled(ctx, idx, subject, nil, false, caps)
 		}
-		idx := -code - 1
-		if idx < 0 || idx >= len(ctx.prog.struct_patterns) {
-			return false, ctx_raise(ctx, "invalid structural pattern")
-		}
-		return match_pattern(ctx, ctx.prog.struct_patterns[idx], subject, 0, false, caps)
 	}
 	if query.type_of(pattern_val) == .String {
 		if query.type_of(subject) != .String { return false, .Ok }
@@ -696,14 +822,18 @@ get_regex_for_call :: proc(
 	if !valid_regex_flags(flags_text) {
 		return nil, nil, ctx_raise(ctx, "invalid regex flag")
 	}
-	if code, ok := is_pattern_marker(pattern_val); ok {
-		if code < 0 {
+	if kind, idx, ok := pattern_marker_decode(pattern_val); ok {
+		switch kind {
+		case .Structural:
 			return nil, nil, ctx_raise(ctx, "a structural pattern cannot be used where a regular expression is required")
+		case .Peg:
+			return nil, nil, ctx_raise(ctx, "a PEG grammar cannot be used where a regular expression is required")
+		case .Regex_Or_Glob:
 		}
-		if code >= len(ctx.prog.patterns) {
+		if idx < 0 || idx >= len(ctx.prog.patterns) {
 			return nil, nil, ctx_raise(ctx, "invalid compiled pattern")
 		}
-		cp := &ctx.prog.patterns[code]
+		cp := &ctx.prog.patterns[idx]
 		if cp.kind != .Regex {
 			return nil, nil, ctx_raise(ctx, "a glob pattern cannot be used where a regular expression is required")
 		}

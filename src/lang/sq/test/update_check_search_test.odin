@@ -1674,3 +1674,82 @@ update_container_plan_fact_validation_and_small_fast_path :: proc(t: ^testing.T)
 		}
 	}
 }
+
+@(test)
+update_commented_jsonc_set_and_sibling_insert :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+
+	cfg := "{\n  // the port the server listens on\n  \"port\": 8080,\n  \"hosts\": [\"a\", \"b\"]\n}\n"
+
+	// 1. `set` + `insert after` and `insert before` on a commented JSONC key preserve comment,
+	//    indentation, sibling formatting, and trailing newline byte-identically without `--reflow`.
+	expect_update_jsonc(
+		t, &h, cfg,
+		`update { set input.port = 9090; insert tls = true after input.port }`,
+		"{\n  // the port the server listens on\n  \"port\": 9090,\n  \"tls\": true,\n  \"hosts\": [\"a\", \"b\"]\n}\n",
+	)
+	expect_update_jsonc(
+		t, &h, cfg,
+		`update { set input.port = 9090; insert tls = true before input.port }`,
+		"{\n  \"tls\": true,\n  // the port the server listens on\n  \"port\": 9090,\n  \"hosts\": [\"a\", \"b\"]\n}\n",
+	)
+
+	// 2. Explicit `@comment` edit or drop combined with `set` + `insert before/after`.
+	expect_update_jsonc(
+		t, &h, cfg,
+		`update { set input.port = 9090; set input.port.@comment = "listen port"; insert tls = true before input.port }`,
+		"{\n  \"tls\": true,\n  // listen port\n  \"port\": 9090,\n  \"hosts\": [\"a\", \"b\"]\n}\n",
+	)
+	expect_update_jsonc(
+		t, &h, cfg,
+		`update { drop input.port.@comment; insert tls = true before input.port }`,
+		"{\n  \"tls\": true,\n  \"port\": 8080,\n  \"hosts\": [\"a\", \"b\"]\n}\n",
+	)
+
+	// 3. Commented second member with `set` + `insert after` first member / `insert before` second member.
+	cfg2 := "{\n  \"port\": 8080,\n  // list of hosts\n  \"hosts\": [\"a\", \"b\"]\n}\n"
+	expect_update_jsonc(
+		t, &h, cfg2,
+		`update { set input.hosts = ["x"]; insert tls = true after input.port }`,
+		"{\n  \"port\": 8080,\n  \"tls\": true,\n  // list of hosts\n  \"hosts\": [\n    \"x\"\n  ]\n}\n",
+	)
+	expect_update_jsonc(
+		t, &h, cfg2,
+		`update { set input.hosts.@comment = "new hosts"; insert tls = true before input.hosts }`,
+		"{\n  \"port\": 8080,\n  \"tls\": true,\n  // new hosts\n  \"hosts\": [\"a\", \"b\"]\n}\n",
+	)
+
+	// 4. Plain `set` preserves original block/no-space comment spelling byte-identically on commit
+	//    while `query.fact_read` on the uncommitted overlay still reads the preserved comment.
+	expect_update_jsonc(
+		t, &h, "{ /* the port */ \"port\": 8080 }\n",
+		`update { set input.port = 9090 }`,
+		"{ /* the port */ \"port\": 9090 }\n",
+	)
+	expect_update_jsonc(
+		t, &h, "{\n  //no space\n  \"port\": 8080\n}\n",
+		`update { set input.port = 9090 }`,
+		"{\n  //no space\n  \"port\": 9090\n}\n",
+	)
+	inp, ok := build_jsonc_input(&h, cfg)
+	testing.expect(t, ok)
+	if ok {
+		defer query.release(&h, inp)
+		res := run_eval_src(t, `update { set input.port = 9090; insert tls = true after input.port }`, &h, inp)
+		defer release_result(&h, &res)
+		testing.expect_value(t, res.status, query.Status.Ok)
+		if len(res.vals) > 0 {
+			pval, _ := query.member(&h, res.vals[0], "port")
+			defer query.release(&h, pval)
+			cm, _ := query.fact_read(&h, pval, .Comment)
+			defer query.release(&h, cm)
+			testing.expect_value(t, query.length_of(&h, cm), 1)
+			c0, _ := query.element(&h, cm, 0)
+			defer query.release(&h, c0)
+			testing.expect_value(t, query.text_of(c0), "the port the server listens on")
+		}
+	}
+}

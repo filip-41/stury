@@ -36,6 +36,9 @@ Direct_Slot :: struct #align(tape.CACHE_LINE) {
 	scratch:      [dynamic]u8,
 	records:      u64,
 	emitted_rows: u64,
+	nodes_built:  u64,
+	parse_ms:     f64,
+	write_ms:     f64,
 	has_last:     bool,
 	last_falsy:   bool,
 	wrong_kind:   bool,
@@ -79,6 +82,9 @@ reset_direct_slot :: proc(s: ^Direct_Slot) {
 	ops_build.reset_buf_capped(&s.scratch)
 	s.records = 0
 	s.emitted_rows = 0
+	s.nodes_built = 0
+	s.parse_ms = 0
+	s.write_ms = 0
 	s.has_last = false
 	s.last_falsy = false
 	s.wrong_kind = false
@@ -248,8 +254,13 @@ exec_direct_coarse_parallel :: proc(
 		}
 		out_recs: [RECORD_BATCH_SIZE]tape.Record = ---
 		docs: [RECORD_BATCH_SIZE]tape.Document = ---
+		track_stats := j.opts.stats != nil
 		for {
+			t_parse := stats_tick_now() if track_stats else {}
 			n := json.records_scan(&lr, j.dem, out_recs[:], docs[:], {}, chunk_alloc)
+			if track_stats {
+				slot.parse_ms += stats_tick_ms(t_parse)
+			}
 			if n == 0 {
 				break
 			}
@@ -262,11 +273,18 @@ exec_direct_coarse_parallel :: proc(
 					}
 					continue
 				}
+				if track_stats {
+					slot.nodes_built += u64(len(docs[i].nodes))
+				}
 				row_start := len(slot.buf)
 				row_count := u64(0)
 				row_falsy := false
 				at_start := chunk_idx == 0 && slot.emitted_rows == 0 && !j.need_header
+				t_write := stats_tick_now() if track_stats else {}
 				wrong, werr := format_projected_row(&row_cfg, &docs[i], at_start, &slot.buf, &slot.scratch, &row_count, &row_falsy)
+				if track_stats {
+					slot.write_ms += stats_tick_ms(t_write)
+				}
 				if wrong {
 					resize(&slot.buf, row_start)
 					if !flush_pending(slot, &flushed, &pending_rows, &pending_recs, &pending_has_last, &pending_falsy) ||
@@ -355,6 +373,11 @@ exec_direct_coarse_parallel :: proc(
 					return false, false
 				}
 			}
+		}
+		if o.stats != nil {
+			stats_flush(o.stats, slot.nodes_built, slot.records, slot.records, 0)
+			o.stats.parse_ms += slot.parse_ms
+			o.stats.write_ms += slot.write_ms
 		}
 		if slot.err != .None {
 			r.err, r.read_err, r.write_err = slot.err, slot.read_err, slot.write_err

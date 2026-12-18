@@ -573,3 +573,89 @@ token_fact_and_read_edges :: proc(t: ^testing.T) {
 	delete(mc_nr, nr_alloc)
 	testing.expect_value(t, nr.held, 0)
 }
+
+@(test)
+origin_spans_place_rebase_and_doc_size :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// Document MUST stay 120 bytes on 64-bit targets.
+	when size_of(rawptr) == 8 {
+		testing.expect_value(t, size_of(tape.Document), 120)
+	}
+
+	// Empty spans & NO_BYTE return empty Place.
+	testing.expect(t, !tape.origin_map_place(nil, nil, 0).ok)
+	spans := [?]tape.Origin_Span{
+		// Decoded "café\nworld":
+		// [0..5) = "café" (5 UTF-8 bytes, 4 codepoints) starting at source byte 10, line 2, col 5.
+		{dec_lo = 0, byte = 10, line = 2, col = 5, fixed = false},
+		// [5..6) = "\n" decoded from `\n` escape at source byte 15, line 2, col 9.
+		{dec_lo = 5, byte = 15, line = 2, col = 9, fixed = true},
+		// [6..11) = "world" starting at source byte 17, line 2, col 11.
+		{dec_lo = 6, byte = 17, line = 2, col = 11, fixed = false},
+	}
+	dec := transmute([]u8)string("café\nworld")
+	testing.expect(t, !tape.origin_map_place(spans[:], dec, tape.NO_BYTE).ok)
+
+	// Direct `origin_map_place`: ASCII, UTF-8 multi-byte, fixed escape, and post-escape run.
+	testing.expect_value(t, tape.origin_map_place(spans[:], dec, 0), tape.Place{byte = 10, line = 2, col = 5, ok = true})
+	testing.expect_value(t, tape.origin_map_place(spans[:], dec, 3), tape.Place{byte = 13, line = 2, col = 8, ok = true})
+	// Byte 5 is after 2-byte 'é' (1 codepoint), hitting the fixed `\n` span.
+	testing.expect_value(t, tape.origin_map_place(spans[:], dec, 5), tape.Place{byte = 15, line = 2, col = 9, ok = true})
+	testing.expect_value(t, tape.origin_map_place(spans[:], dec, 6), tape.Place{byte = 17, line = 2, col = 11, ok = true})
+	testing.expect_value(t, tape.origin_map_place(spans[:], dec, 9), tape.Place{byte = 20, line = 2, col = 14, ok = true})
+
+	// Multi-byte fixed escape (e.g. `\uD83D\uDE00` -> 4-byte emoji) maps every interior byte to escape start.
+	emoji_spans := [?]tape.Origin_Span{
+		{dec_lo = 0, byte = 1, line = 1, col = 2, fixed = true},
+		{dec_lo = 4, byte = 13, line = 1, col = 14, fixed = false},
+	}
+	emoji_dec := transmute([]u8)string("😀ok")
+	for k in u64(0) ..< 4 {
+		testing.expect_value(t, tape.origin_map_place(emoji_spans[:], emoji_dec, k), tape.Place{byte = 1, line = 1, col = 2, ok = true})
+	}
+	testing.expect_value(t, tape.origin_map_place(emoji_spans[:], emoji_dec, 4), tape.Place{byte = 13, line = 1, col = 14, ok = true})
+	testing.expect_value(t, tape.origin_map_place(emoji_spans[:], emoji_dec, 5), tape.Place{byte = 14, line = 1, col = 15, ok = true})
+
+	// `place_at` uses `doc.ext.origin_spans`, and `clone_document` / `destroy_document` preserve and free it cleanly.
+	ext, eerr := tape.ext_make({origin = {byte = 10, line = 1, col = 4}, origin_spans = spans[:]}, alloc)
+	testing.expect_value(t, eerr, nil)
+	src_copy := make([]u8, len(dec), alloc)
+	copy(src_copy, dec)
+	nodes := make([]tape.Node, 1, alloc)
+	nodes[0] = scalar(6, 5, .String)
+	doc := tape.Document{
+		src       = src_copy,
+		nodes     = nodes,
+		ext       = ext,
+		flags     = {.Owns_Src},
+		allocator = alloc,
+	}
+	defer tape.destroy_document(&doc)
+
+	testing.expect_value(t, tape.place_at(&doc, nil, 0), tape.Place{byte = 10, line = 2, col = 5, ok = true})
+	testing.expect_value(t, tape.place_at(&doc, nil, 5), tape.Place{byte = 15, line = 2, col = 9, ok = true})
+	testing.expect_value(t, tape.place_at(&doc, nil, 6), tape.Place{byte = 17, line = 2, col = 11, ok = true})
+	testing.expect_value(t, tape.node_place(&doc, nil, 0), tape.Place{byte = 17, line = 2, col = 11, ok = true})
+
+	cloned, cerr := tape.clone_document(&doc, alloc)
+	testing.expect_value(t, cerr, nil)
+	defer tape.destroy_document(&cloned)
+	testing.expect(t, cloned.ext != nil && len(cloned.ext.origin_spans) == len(spans))
+	testing.expect_value(t, tape.place_at(&cloned, nil, 8), tape.Place{byte = 19, line = 2, col = 13, ok = true})
+
+	// Binary/held documents zero line/col even when `origin_spans` is set.
+	bin_fmt := tape.Format{name = "bin", caps = {.Binary}}
+	bin_doc := tape.Document{src = dec, ext = ext, format = &bin_fmt}
+	testing.expect_value(t, tape.place_at(&bin_doc, nil, 8), tape.Place{byte = 19, line = 0, col = 0, ok = true})
+
+	// `rebase_origin_spans` over subslice `[3, 9)` ("é\nwor") agrees with `origin_map_place` at every offset.
+	rebased, rerr := tape.rebase_origin_spans(spans[:], dec, 3, 9, alloc)
+	testing.expect_value(t, rerr, nil)
+	defer delete(rebased, alloc)
+	sub := dec[3:9]
+	for off in u64(0) ..= u64(len(sub)) {
+		testing.expect_value(t, tape.origin_map_place(rebased, sub, off), tape.origin_map_place(spans[:], dec, 3 + off))
+	}
+}

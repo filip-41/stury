@@ -1,5 +1,7 @@
 package query
 
+import "stury:lib/base/peg"
+
 // Zero-allocation, language-aware scanner for unquoted balanced embeds:
 //   `~<lang>{ ... }`   (balanced braces, skipping strings/comments & nested `~<inner>{...}`)
 //   `~<lang>#{ ... }#` (Rust-style raw delimiter with `k >= 1` hashes, zero inner interpretation)
@@ -84,22 +86,8 @@ scan_embed_raw_inner :: proc "contextless" (
 	}
 	body_lo := brace_pos + 1
 	if hashes > 0 {
-		// Raw `#`-delimited form: scan raw bytes until `}` followed immediately by `hashes` `#` bytes.
-		i := body_lo
-		for i < len(src) {
-			if src[i] == '}' && i + hashes < len(src) {
-				ok := true
-				for k in 1 ..= hashes {
-					if src[i + k] != '#' {
-						ok = false
-						break
-					}
-				}
-				if ok {
-					return {body_lo = body_lo, body_hi = i, end_pos = i + 1 + hashes, err = .None}, true
-				}
-			}
-			i += 1
+		if body_hi, end_pos, ok := scan_raw_hash_close(src, body_lo, hashes); ok {
+			return {body_lo = body_lo, body_hi = body_hi, end_pos = end_pos, err = .None}, true
 		}
 		return {body_lo = body_lo, body_hi = len(src), end_pos = len(src), err = .Unterminated}, true
 	}
@@ -553,22 +541,36 @@ scan_sq_fstring :: proc "contextless" (src: []u8, quote_pos: int, depth_rem: int
 	return len(src), .Unterminated
 }
 
-// `~r/.../flags` regex, `~g/.../` glob, and `~p{...}` structural pattern literals.
+// `~r/.../flags` regex, `~g/.../` glob, `~p{...}` structural pattern, and `~peg{...}` / `~peg#+{...}#` grammar literals.
 @(private = "file")
 try_scan_sq_pattern :: proc "contextless" (src: []u8, tilde_pos, depth_rem, interp_rem: int) -> (end_pos: int, err: Embed_Scan_Error, matched: bool) {
 	if tilde_pos + 2 >= len(src) {
 		return 0, .None, false
 	}
 	kind := src[tilde_pos + 1]
-	if kind == 'p' && src[tilde_pos + 2] == '{' {
-		if interp_rem <= 0 {
-			return tilde_pos + 3, .Depth_Exceeded, true
+	if kind == 'p' {
+		if src[tilde_pos + 2] == '{' {
+			if interp_rem <= 0 {
+				return tilde_pos + 3, .Depth_Exceeded, true
+			}
+			_, end, serr := scan_sq_braced(src, tilde_pos + 3, depth_rem, interp_rem - 1)
+			return end, serr, true
 		}
-		_, end, serr := scan_sq_braced(src, tilde_pos + 3, depth_rem, interp_rem - 1)
-		return end, serr, true
+		if tilde_pos + 4 < len(src) && src[tilde_pos + 2] == 'e' && src[tilde_pos + 3] == 'g' {
+			_, _, end, _, err_msg, ok := scan_peg_literal(string(src), tilde_pos)
+			if !ok {
+				return 0, .None, false
+			}
+			return end, .Unterminated if len(err_msg) > 0 else .None, true
+		}
+		return 0, .None, false
 	}
 	if (kind != 'r' && kind != 'g') || src[tilde_pos + 2] != '/' {
 		return 0, .None, false
+	}
+	if kind == 'r' {
+		_, _, _, _, rx_end, ok := peg.scan_regex_literal(string(src), tilde_pos)
+		return rx_end, .None if ok else .Unterminated, true
 	}
 	i := tilde_pos + 3
 	for i < len(src) {
@@ -581,17 +583,101 @@ try_scan_sq_pattern :: proc "contextless" (src: []u8, tilde_pos, depth_rem, inte
 			continue
 		}
 		if c == '/' {
-			i += 1
-			if kind == 'r' {
-				for i < len(src) && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z')) {
-					i += 1
-				}
-			}
-			return i, .None, true
+			return i + 1, .None, true
 		}
 		i += 1
 	}
 	return len(src), .Unterminated, true
+}
+
+@(private = "file")
+scan_raw_hash_close :: proc "contextless" (src: []u8, body_lo, hashes: int) -> (body_hi, end_pos: int, ok: bool) {
+	for i := body_lo; i + hashes < len(src); i += 1 {
+		if src[i] != '}' { continue }
+		matched := true
+		for k in 1 ..= hashes {
+			if src[i + k] != '#' { matched = false; break }
+		}
+		if matched { return i, i + 1 + hashes, true }
+	}
+	return len(src), len(src), false
+}
+
+// Scans a `~peg{...}` (balanced braces matching `lib/base/peg/parse.odin` lexical rules) or
+// `~peg#+{...}#` (raw `#`-delimited) grammar literal starting at `src[tilde_pos] == '~'`.
+scan_peg_literal :: proc "contextless" (src: string, tilde_pos: int) -> (body_lo, body_hi, end_pos, err_pos: int, err: string, matched: bool) {
+	n := len(src)
+	if tilde_pos < 0 || tilde_pos + 4 >= n || src[tilde_pos:tilde_pos + 4] != "~peg" {
+		return 0, 0, 0, 0, "", false
+	}
+	hashes := 0
+	for tilde_pos + 4 + hashes < n && src[tilde_pos + 4 + hashes] == '#' { hashes += 1 }
+	brace_pos := tilde_pos + 4 + hashes
+	if brace_pos >= n || src[brace_pos] != '{' { return 0, 0, 0, 0, "", false }
+	body_lo = brace_pos + 1
+	if hashes > 0 {
+		if bhi, end, ok := scan_raw_hash_close(transmute([]u8)src, body_lo, hashes); ok {
+			return body_lo, bhi, end, 0, "", true
+		}
+		return body_lo, n, n, tilde_pos, "unterminated ~peg literal", true
+	}
+
+	i, depth := body_lo, 1
+	for i < n {
+		switch c := src[i]; c {
+		case '{':
+			depth += 1; i += 1
+		case '}':
+			depth -= 1
+			if depth == 0 { return body_lo, i, i + 1, 0, "", true }
+			i += 1
+		case '#':
+			i += 1
+			for i < n && src[i] != '\n' { i += 1 }
+		case '\'', '"':
+			str_start := i
+			i += 1
+			closed := false
+			for i < n {
+				ch := src[i]
+				if ch == '\\' {
+					if i + 1 >= n { break }
+					i += 2; continue
+				}
+				if ch == c {
+					if c == '\'' && i + 1 < n && src[i + 1] == '\'' { i += 2; continue }
+					i += 1; closed = true; break
+				}
+				i += 1
+			}
+			if !closed { return body_lo, n, n, str_start, "unterminated string literal in ~peg", true }
+		case '@':
+			i += 2 if (i + 1 < n && src[i + 1] == '[') else 1
+		case '[':
+			cls_start := i
+			i += 1
+			if i < n && src[i] == '^' { i += 1 }
+			closed := false
+			for i < n {
+				ch := src[i]
+				if ch == '\\' {
+					if i + 1 >= n { break }
+					i += 2; continue
+				}
+				if ch == ']' { i += 1; closed = true; break }
+				i += 1
+			}
+			if !closed { return body_lo, n, n, cls_start, "unterminated character class in ~peg", true }
+		case '~':
+			if i + 2 >= n || src[i + 1] != 'r' || src[i + 2] != '/' { i += 1; continue }
+			_, _, _, _, rx_end, rx_ok := peg.scan_regex_literal(src, i)
+			if !rx_ok { return body_lo, n, n, i, "unterminated regex literal in ~peg", true }
+			i = rx_end
+		case:
+			i += 1
+		}
+	}
+	return body_lo, n, n, tilde_pos, "unterminated ~peg literal", true
 }
 
 @(private = "file")

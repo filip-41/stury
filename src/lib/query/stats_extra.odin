@@ -135,12 +135,17 @@ summary_numeric :: proc(h: ^Heap, items: []Value) -> (res: Value, status: Status
 	w_mean := f64(0)
 	w_m2 := f64(0)
 	sum := f64(0)
-	for it, i in items {
+	n := 0
+	for it in items {
+		if is_null_or_absent(it) {
+			continue
+		}
 		if !is_number(it) {
 			return NULL, fail(h, .Types, .Aggregate, it)
 		}
 		x := as_f64(it)
-		vals[i] = x
+		vals[n] = x
+		n += 1
 		sum += x
 		if math.is_nan(x) {
 			has_nan = true
@@ -148,12 +153,15 @@ summary_numeric :: proc(h: ^Heap, items: []Value) -> (res: Value, status: Status
 			has_inf = true
 		} else {
 			delta := x - w_mean
-			w_mean += delta / f64(i + 1)
+			w_mean += delta / f64(n)
 			w_m2 += delta * (x - w_mean)
 		}
 	}
+	if n == 0 {
+		return NULL, .Ok
+	}
+	used := vals[:n]
 
-	n := len(vals)
 	mean_v := sum / f64(n) if (has_nan || has_inf) else w_mean
 	sd_v := math.nan_f64() if (has_nan || has_inf) else math.sqrt(w_m2 / f64(n))
 
@@ -162,12 +170,12 @@ summary_numeric :: proc(h: ^Heap, items: []Value) -> (res: Value, status: Status
 		nan := math.nan_f64()
 		min_v, p25_v, med_v, p75_v, max_v = nan, nan, nan, nan, nan
 	} else {
-		base_sort.by(vals, f64_total_less)
-		min_v = vals[0]
-		p25_v = sorted_quantile(vals, 0.25)
-		med_v = sorted_quantile(vals, 0.50)
-		p75_v = sorted_quantile(vals, 0.75)
-		max_v = vals[n - 1]
+		base_sort.by(used, f64_total_less)
+		min_v = used[0]
+		p25_v = sorted_quantile(used, 0.25)
+		med_v = sorted_quantile(used, 0.50)
+		p75_v = sorted_quantile(used, 0.75)
+		max_v = used[n - 1]
 	}
 
 	obj := make_object(h, 9) or_return

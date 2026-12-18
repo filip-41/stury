@@ -2,6 +2,7 @@ package sq
 
 import "base:runtime"
 import "core:strings"
+import "stury:lib/base/peg"
 import "stury:lib/base/regex"
 import "stury:lib/query"
 
@@ -114,6 +115,7 @@ Checker :: struct {
 	warnings:   [dynamic]Compile_Warning,
 	patterns:   [dynamic]Compiled_Pattern,
 	struct_patterns: [dynamic]^Pattern,
+	pegs:       [dynamic]Compiled_Peg,
 	shapes:     [dynamic]Compiled_Shape,
 	shape_asts: [dynamic]Shape_Ref,
 	shape_names:     [dynamic]string,
@@ -818,6 +820,104 @@ intern_pattern :: proc(
 }
 
 @(private)
+intern_peg :: proc(c: ^Checker, body: string, body_lo: int) -> int {
+	for p, i in c.pegs {
+		if p.source == body {
+			return i
+		}
+	}
+	backing := c.prog.backing
+	compiled, perr, ok := peg.compile(body, backing)
+	if !ok || compiled == nil {
+		defer peg.error_destroy(&perr, backing)
+		err_off := body_lo + max(perr.offset, 0)
+		if perr.message == "out of memory" {
+			c_error(c, .Memory, err_off, "out of memory compiling PEG grammar")
+		} else if len(perr.message) > 0 {
+			c_error_parts(c, .Pattern, err_off, "invalid PEG grammar", "invalid PEG grammar: ", perr.message)
+		} else {
+			c_error(c, .Pattern, err_off, "invalid PEG grammar")
+		}
+		return -1
+	}
+	idx := len(c.pegs)
+	if _, aerr := append(&c.pegs, Compiled_Peg{
+		source = body,
+		prog   = compiled,
+	}); aerr != nil {
+		peg.destroy_program(compiled)
+		c_error(c, .Memory, body_lo, "out of memory")
+		return -1
+	}
+	return idx
+}
+
+@(private = "file")
+regex_capture_name_offset :: proc "contextless" (src: string, pat_lo: int, name: string) -> int {
+	if pat_lo < 0 || pat_lo >= len(src) || len(name) == 0 { return pat_lo }
+	n := len(src)
+	i := pat_lo
+	in_class := false
+	class_first := false
+	for i < n {
+		c := src[i]
+		if c == '\\' {
+			i += 2
+			class_first = false
+			continue
+		}
+		if in_class {
+			if c == ']' && !class_first { in_class = false }
+			class_first = false
+			i += 1
+			continue
+		}
+		if c == '/' {
+			break
+		}
+		if c == '[' {
+			in_class = true
+			class_first = true
+			i += 1
+			continue
+		}
+		if c == '(' && i + 2 < n && src[i + 1] == '?' {
+			name_lo := -1
+			close_ch := u8(0)
+			if src[i + 2] == '<' && (i + 3 >= n || (src[i + 3] != '=' && src[i + 3] != '!')) {
+				name_lo = i + 3
+				close_ch = '>'
+			} else if src[i + 2] == '\'' {
+				name_lo = i + 3
+				close_ch = '\''
+			} else if src[i + 2] == 'P' && i + 3 < n && src[i + 3] == '<' {
+				name_lo = i + 4
+				close_ch = '>'
+			}
+			if name_lo >= 0 && name_lo + len(name) < n && src[name_lo + len(name)] == close_ch && src[name_lo:name_lo + len(name)] == name {
+				return name_lo
+			}
+		}
+		i += 1
+	}
+	return pat_lo
+}
+
+@(private = "file")
+bind_capture_name :: proc(c: ^Checker, name: string, offset: int, is_row: bool) -> (slot: int, ok: bool) {
+	switch name {
+	case "absent", "null", "true", "false":
+		c_error_parts(c, .Scope, offset, "cannot bind reserved literal capture", "cannot bind capture named '", name, "' (reserved literal)")
+		return -1, false
+	}
+	if is_keyword(name) && name != "input" {
+		c_error_parts(c, .Scope, offset, "cannot bind reserved keyword capture", "cannot bind capture named '", name, "' (reserved keyword)")
+		return -1, false
+	}
+	return add_binding(c, name, .Var, .Value, offset, is_row = is_row)
+}
+
+@(private)
 bind_pattern_depth :: proc(c: ^Checker, pat: ^Pattern, depth: int, is_row: bool) -> bool {
 	if pat == nil { return true }
 	if depth >= c.max_depth {
@@ -854,6 +954,7 @@ bind_pattern_depth :: proc(c: ^Checker, pat: ^Pattern, depth: int, is_row: bool)
 	case .Regex:
 		pat.pattern_index = intern_pattern(c, .Regex, pat.text, pat.flags, pat.regex_flags, pat.offset)
 		if pat.pattern_index < 0 { return false }
+		all_ok := true
 		re := c.patterns[pat.pattern_index].regex
 		if re != nil {
 			names := regex.group_names(re)
@@ -862,18 +963,44 @@ bind_pattern_depth :: proc(c: ^Checker, pat: ^Pattern, depth: int, is_row: bool)
 			for i in 1 ..< len(names) {
 				nm := names[i]
 				if nm == "" { continue }
-				if slot, ok := add_binding(c, nm, .Var, .Value, pat.offset, is_row = is_row); ok {
+				cap_off := regex_capture_name_offset(c.source, pat.offset, nm)
+				if slot, ok := bind_capture_name(c, nm, cap_off, is_row); ok {
 					append(&caps, Pattern_Capture{name = c_clone(c, nm), slot = slot})
+				} else {
+					all_ok = false
 				}
 			}
 			pat.captures = caps[:]
 		}
-		return true
+		return all_ok
 	case .Glob:
 		pat.pattern_index = intern_pattern(c, .Glob, pat.text, "", {}, pat.offset)
 		return pat.pattern_index >= 0
 	case .Structural:
 		return bind_pattern_depth(c, pat.inner, depth + 1, is_row)
+	case .Peg:
+		pat.pattern_index = intern_peg(c, pat.text, pat.offset)
+		if pat.pattern_index < 0 { return false }
+		all_ok := true
+		pp := c.pegs[pat.pattern_index].prog
+		if pp != nil {
+			ecaps := peg.entry_captures(pp)
+			if len(ecaps) > 0 {
+				caps: [dynamic]Pattern_Capture
+				caps.allocator = c.alloc
+				for ec in ecaps {
+					if ec.name == "" { continue }
+					cap_off := pat.offset + max(ec.offset, 0)
+					if slot, ok := bind_capture_name(c, ec.name, cap_off, is_row); ok {
+						append(&caps, Pattern_Capture{name = c_clone(c, ec.name), slot = slot})
+					} else {
+						all_ok = false
+					}
+				}
+				pat.captures = caps[:]
+			}
+		}
+		return all_ok
 	case .Or:
 		if len(pat.alts) == 0 { return true }
 		scope_idx := c.cur_scope
@@ -944,7 +1071,7 @@ remap_pattern_slots :: proc(pat: ^Pattern, expected: []Binding) {
 		if pat.has_rest && pat.rest_name != "" {
 			pat.rest_slot = find_slot(expected, pat.rest_name)
 		}
-	case .Regex:
+	case .Regex, .Peg:
 		for &cap in pat.captures {
 			cap.slot = find_slot(expected, cap.name)
 		}
@@ -973,6 +1100,8 @@ check_pattern_literal_depth :: proc(c: ^Checker, pat: ^Pattern, depth: int) {
 		pat.pattern_index = intern_pattern(c, .Regex, pat.text, pat.flags, pat.regex_flags, pat.offset)
 	case .Glob:
 		pat.pattern_index = intern_pattern(c, .Glob, pat.text, "", {}, pat.offset)
+	case .Peg:
+		pat.pattern_index = intern_peg(c, pat.text, pat.offset)
 	case .Array:
 		for item in pat.items { check_pattern_literal_depth(c, item, depth + 1) }
 	case .Record:
@@ -1020,6 +1149,8 @@ check_expr :: proc(c: ^Checker, e: ^Expr) -> Category {
 				c_error(c, .Memory, e.offset, "out of memory")
 			}
 			e.pattern_index = idx
+		} else if e.pattern_kind == .Peg {
+			e.pattern_index = intern_peg(c, e.pattern_text, e.offset)
 		} else {
 			e.pattern_index = intern_pattern(c, e.pattern_kind, e.pattern_text, e.pattern_flags, e.regex_flags, e.offset)
 		}
@@ -1262,6 +1393,10 @@ check_call :: proc(c: ^Checker, e: ^Expr) -> Category {
 		e.call_builtin = id
 		meta := builtin_meta(id)
 		if .Needs_Facts in meta.flags { c.prog.uses_facts = true }
+		#partial switch id {
+		case .Loc, .Facts, .Search, .Raw:
+			c.prog.uses_provenance = true
+		}
 		if len(e.args) < int(meta.min_args) || (meta.max_args != BUILTIN_VARIADIC && len(e.args) > int(meta.max_args)) {
 			c_error_parts(c, .Type, e.offset, "wrong number of arguments", "wrong number of arguments to '", e.call_name, "'")
 		}
@@ -1839,6 +1974,7 @@ check_check_item :: proc(c: ^Checker, item: ^Check_Item) {
 @(private)
 check_check_block :: proc(c: ^Checker, cb: ^Check_Block) {
 	c.prog.uses_facts = true
+	c.prog.uses_provenance = true
 	if cb == nil { return }
 	outer := c.cur_scope
 	push_scope(c, .Block, outer)

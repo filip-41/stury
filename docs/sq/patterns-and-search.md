@@ -20,7 +20,8 @@ All pattern forms compile once with the program:
 | `{ a: p1, ...rest }` | Object containing key `a` | `rest` to an object of all remaining keys (or `..._` to ignore extras) |
 | `~r/pattern/flags` | String matching Oniguruma regex (anywhere unless anchored with `^`/`$`/`\A`/`\z`). Flags: `i` (case-fold), `m` (multiline `^`/`$`), `s` (`.` matches `\n`), `x` (extended whitespace/comments). Supports compile-time fragment interpolation `%{frag}`, `%{frag:name}`, and `%{frag:name:int\|float\|bool}`. | Named capture groups `(?<name>...)` and `%{frag:name[:type]}` bind directly in `match` arms! |
 | `~g/pattern/` | Whole string matching glob (`*`, `?`, `[...]`) | Nothing |
-| `~p{ ... }` | First-class structural pattern value (wrapping any pattern above) | Captures when used in `search()` or `match` |
+| `~p{ ... }` | Structural pattern value (wrapping any pattern above) | Captures when used in `search()` or `match` |
+| `~peg{ ... }` / `~peg#{ ... }#` | Whole string matching a compile-once [PEG grammar](peg.md) | Top-level named fields (`k:expr`, `k = lit`) in the entry rule bind directly in `match` arms |
 
 > **Note:** Patterns inside `{ ... }` records check only the listed keys unless closed or matched structurally; unnamed extra keys are allowed even without `...rest`, and writing `...rest` collects those remaining members into an object binding.
 
@@ -54,14 +55,14 @@ match input {
   - `200 or 201 or 204 -> 'ok',`
   - `{ status: 'ok', value: v } or { result: v } -> v,` (every `or` alternative in an arm must bind the same set of variable names).
 - **Guards (`if cond`):** Evaluated only if the arm's pattern matched, with all pattern and regex capture bindings in scope. If the guard is falsy (`false`, `null`, or `absent`), evaluation continues to the next arm.
-- **Bare identifiers always bind (pattern-shadowing warning):** Writing a bare identifier arm `pat -> ...` binds a new local variable named `pat` to the matched value rather than comparing against an outer variable. If an outer `let` bound `pat` to a pattern literal (`~r/.../`, `~g/.../`, or `~p{...}`), `sq` emits a compile-time warning (unless `--sq-shadowing-keywords=disabled`) reminding you to match via a guard (`x if matches(x, pat) -> ...`) or inline the pattern literal directly in the arm.
+- **Bare identifiers always bind (pattern-shadowing warning):** Writing a bare identifier arm `pat -> ...` binds a new local variable named `pat` to the matched value rather than comparing against an outer variable. If an outer `let` bound `pat` to a pattern or grammar literal (`~r/.../`, `~g/.../`, `~p{...}`, or `~peg{...}`), `sq` emits a compile-time warning (unless `--sq-shadowing-keywords=disabled`) reminding you to match via a guard (`x if matches(x, pat) -> ...`) or inline the pattern literal directly in the arm.
 - **Exhaustiveness:** If no arm matches at runtime, `match` raises a runtime error unless a catch-all arm (`_` for present values, or `absent or _`) is present.
 
 ---
 
 ## `matches(subject, pattern)`
 
-Use `matches(subject, pattern)` anywhere a boolean condition is needed (`where`, `if`, `assert`, `warn`). It accepts `~r/.../flags`, `~g/.../`, or `~p{ ... }` patterns (including `~p{ absent }` and `{ key: absent }` for missing values/keys):
+Use `matches(subject, pattern)` anywhere a boolean condition is needed (`where`, `if`, `assert`, `warn`). It accepts `~r/.../flags`, `~g/.../`, `~p{ ... }`, or [PEG grammars](peg.md) (`~peg{ ... }` / `~peg#{ ... }#`), including `~p{ absent }` and `{ key: absent }` for missing values/keys. For `~peg` grammars, `matches()` checks a whole-string match without building a parse tree:
 
 ```sq
 for s in input.services {
@@ -72,7 +73,7 @@ for s in input.services {
 }
 ```
 
-First-class pattern values (`~r/.../`, `~g/.../`, `~p{ ... }`) can also be bound to `let` variables or passed to `def` helpers:
+Pattern and grammar values (`~r/.../`, `~g/.../`, `~p{ ... }`, `~peg{ ... }`) can also be bound to `let` variables or passed to `def` helpers:
 
 ```sq
 let prod_shape = ~p{ env: ~g/prod-*/, image: ~r/:latest$/ };
@@ -137,13 +138,13 @@ match input {
 
 ## Universal `search(subject, pattern[, options])`
 
-`search` returns a lazy **Sequence** of match records over any string, raw source slice, or arbitrary document tree (JSON, YAML, TOML, XML, HTML, CSV, etc.). `pattern` may be a regex (`~r/.../flags`), a glob (`~g/.../`), a structural pattern (`~p{ ... }`), or a plain string (literal substring search).
+`search` returns a lazy **Sequence** of match records over any string, raw source slice, or arbitrary document tree (JSON, YAML, TOML, XML, HTML, CSV, etc.). `pattern` may be a regex (`~r/.../flags`), a glob (`~g/.../`), a structural pattern (`~p{ ... }`), a [PEG grammar](peg.md) (`~peg{ ... }` / `~peg#{ ... }#`), or a plain string (literal substring search).
 
 ### Search scopes
 
 | Scope | Default for | Walks | Match record shape |
 | --- | --- | --- | --- |
-| `'text'` | `~r/.../`, `~g/.../`, literal string | On a string: leftmost non-overlapping matches (whole string for globs). On a document tree: every string scalar leaf in document order. | `{ kind: 'text', value, node, path, offset, length, captures, loc }` (on a plain string: `node` and `path` are omitted). `offset` and `length` are UTF-8 **codepoint** units. |
+| `'text'` | `~r/.../`, `~g/.../`, `~peg{...}`, literal string | On a string: leftmost non-overlapping matches (whole string for globs). On a document tree: every string scalar leaf in document order. | `{ kind: 'text', value, node, path, offset, length, captures, loc }` (on a plain string: `node` and `path` are omitted). `offset` and `length` are UTF-8 **codepoint** units. For `~peg`, `value` is the parsed document value and `captures` mirrors its top-level keys if it is an object (else `{}`). |
 | `'tree'` | `~p{ ... }` | Every node in pre-order across the document tree. | `{ kind: 'node', value, path, captures, loc }` |
 | `'source'` | `search(raw(doc), ...)` or `{ scope: 'source' }` | Raw source bytes directly, with exact byte offsets and 1-based line/column `loc`. | `{ kind: 'text', value, offset, length, captures, loc }` |
 

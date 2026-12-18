@@ -3,6 +3,7 @@ package sq
 import "base:runtime"
 import "core:mem"
 import "core:strings"
+import "stury:lib/base/peg"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
@@ -14,10 +15,11 @@ line_col_of :: proc(src: string, offset: int) -> (line, col: int) {
 	line = 1
 	col = 1
 	for i in 0 ..< off {
-		if src[i] == '\n' {
+		b := src[i]
+		if b == '\n' {
 			line += 1
 			col = 1
-		} else {
+		} else if (b & 0xc0) != 0x80 {
 			col += 1
 		}
 	}
@@ -121,6 +123,7 @@ compile :: proc(src: string, opts := Compile_Options{}, allocator := context.all
 	checker.warnings.allocator = prog.allocator
 	checker.patterns.allocator = prog.allocator
 	checker.struct_patterns.allocator = prog.allocator
+	checker.pegs.allocator = prog.allocator
 	checker.shapes.allocator = prog.allocator
 	checker.shape_asts.allocator = prog.allocator
 	checker.shape_names.allocator = prog.allocator
@@ -140,6 +143,7 @@ compile :: proc(src: string, opts := Compile_Options{}, allocator := context.all
 
 	prog.patterns = checker.patterns[:]
 	prog.struct_patterns = checker.struct_patterns[:]
+	prog.pegs = checker.pegs[:]
 	prog.shapes = checker.shapes[:]
 	prog.warnings = checker.warnings[:]
 	prog.slot_count = checker.next_slot
@@ -162,6 +166,10 @@ compile :: proc(src: string, opts := Compile_Options{}, allocator := context.all
 // Frees a compiled Program and every AST, compiled pattern, and compiled shape it owns.
 destroy_program :: proc(prog: ^Program) {
 	if prog == nil { return }
+	for &p in prog.pegs {
+		peg.destroy_program(p.prog)
+		p.prog = nil
+	}
 	for &s in prog.shapes {
 		check.plan_destroy(&s.plan)
 		rules.description_destroy(&s.description)

@@ -534,7 +534,7 @@ resolve_doc_parent_if_needed :: proc(b: ^Update_Builder, rv: ^Resolved_LValue) {
 eval_update_rhs :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (rhs: query.Value, skip: bool, status: query.Status) {
 	rhs, status = eval_value_expr(ctx, expr)
 	if status != .Ok { return query.ABSENT, false, status }
-	if _, is_pat := is_pattern_marker(rhs); is_pat {
+	if is_pattern_marker(rhs) {
 		query.release(ctx.h, rhs)
 		return query.ABSENT, false, ctx_raise(ctx, "pattern values cannot be used in updates")
 	}
@@ -1117,8 +1117,17 @@ apply_fact_edit :: proc(ctx: ^Eval_Ctx, ov: ^edit.Overlay, target_h: edit.Handle
 
 @(private = "file")
 write_semantic :: proc(h: ^query.Heap, ov: ^edit.Overlay, target_h: edit.Handle, rhs: query.Value) -> query.Status {
-	if err := query.write_value_to_handle(h, ov, target_h, rhs, fact_mode = .Explicit_Overlay, preserve_target_facts = true); err != nil {
+	base_node := tape.NO_NODE
+	if tn, ok := edit.get_node(ov, target_h); ok && tn.state == .Ancestor && tn.base != tape.NO_NODE {
+		base_node = tn.base
+	}
+	if err := query.write_value_to_handle(h, ov, target_h, rhs, fact_mode = .Explicit_Overlay, preserve_target_facts = false); err != nil {
 		return query.overlay_fail_edit(h, err)
+	}
+	if base_node != tape.NO_NODE {
+		if err := edit.preserve_base_facts(ov, target_h, base_node); err != nil {
+			return query.overlay_fail_edit(h, err)
+		}
 	}
 	return .Ok
 }

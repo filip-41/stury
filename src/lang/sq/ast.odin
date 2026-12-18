@@ -2,6 +2,7 @@ package sq
 
 import "base:runtime"
 import "core:mem"
+import "stury:lib/base/peg"
 import "stury:lib/base/regex"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
@@ -133,7 +134,10 @@ Builtin_Id :: enum u8 {
 	Xpath,
 	Jsonpath,
 	Decode,
+	Try_Decode,
 	Encode,
+	Parse,
+	Try_Parse,
 	Ltrim,
 	Rtrim,
 	Substr,
@@ -349,7 +353,10 @@ BUILTINS := [Builtin_Id]Builtin_Meta {
 	.Xpath              = {name = "xpath", min_args = 2, max_args = 3, result = .Sequence},
 	.Jsonpath           = {name = "jsonpath", min_args = 2, max_args = 3, result = .Sequence},
 	.Decode             = {name = "decode", min_args = 2, max_args = 3},
+	.Try_Decode         = {name = "try_decode", min_args = 2, max_args = 3},
 	.Encode             = {name = "encode", min_args = 2, max_args = 3},
+	.Parse              = {name = "parse", min_args = 2, max_args = 3},
+	.Try_Parse          = {name = "try_parse", min_args = 2, max_args = 3},
 	.Ltrim              = {name = "ltrim", min_args = 1, max_args = 2},
 	.Rtrim              = {name = "rtrim", min_args = 1, max_args = 2},
 	.Substr             = {name = "substr", min_args = 2, max_args = 3},
@@ -557,6 +564,7 @@ Pattern_Literal_Kind :: enum u8 {
 	Regex,
 	Glob,
 	Structural,
+	Peg,
 }
 
 @(private)
@@ -671,6 +679,7 @@ Pattern_Kind :: enum u8 {
 	Regex,
 	Glob,
 	Structural,
+	Peg,
 	Or,
 }
 
@@ -1059,6 +1068,12 @@ Compiled_Pattern :: struct {
 }
 
 @(private)
+Compiled_Peg :: struct {
+	source: string,
+	prog:   ^peg.Program,
+}
+
+@(private)
 Compiled_Shape :: struct {
 	name:        string,
 	description: rules.Description,
@@ -1077,6 +1092,7 @@ Program :: struct {
 
 	patterns:        []Compiled_Pattern,
 	struct_patterns: []^Pattern,
+	pegs:            []Compiled_Peg,
 	shapes:          []Compiled_Shape,
 	warnings:        []Compile_Warning,
 	source:          string,
@@ -1085,6 +1101,7 @@ Program :: struct {
 	uses_args:       bool,
 	uses_sources:    bool,
 	uses_facts:      bool,
+	uses_provenance: bool,
 	referenced_args: []string,
 
 	arena:     mem.Dynamic_Arena,

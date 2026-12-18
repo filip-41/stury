@@ -358,4 +358,27 @@ p1_explain_analyze_json_ndjson_csv_parquet :: proc(t: ^testing.T) {
 		defer run_out_destroy(&r)
 		testing.expect(t, strings.contains(r.stderr, "fallback="), r.stderr)
 	}
+
+	// 6. Multi-threaded `--threads 4 --explain-analyze` rolls up worker counters matching `--threads 1`.
+	{
+		big_nd := strings.builder_make(); defer strings.builder_destroy(&big_nd)
+		for i in 0 ..< 4000 {
+			fmt.sbprintf(&big_nd, `{{"id":%d,"val":%d,"pad":"0123456789abcdef"}}` + "\n", i, i * 2)
+		}
+		ndpath := write_tmp_file(t, dir, "parallel.ndjson", transmute([]u8)strings.to_string(big_nd)); defer delete(ndpath)
+
+		r1 := invoke({"--threads", "1", "--explain-analyze", "-c", ".val + 1", ndpath}); defer run_out_destroy(&r1)
+		r4 := invoke({"--threads", "4", "--explain-analyze", "-c", ".val + 1", ndpath}); defer run_out_destroy(&r4)
+		testing.expect_value(t, r1.code, 0)
+		testing.expect_value(t, r4.code, 0)
+		testing.expect_value(t, r4.stdout, r1.stdout)
+
+		n1, ok1 := parse_analyze_u64(r1.stderr, "nodes_built=")
+		n4, ok4 := parse_analyze_u64(r4.stderr, "nodes_built=")
+		s4, oks4 := parse_analyze_u64(r4.stderr, "records_scanned=")
+		testing.expectf(t, ok1 && ok4 && n4 > 0 && n4 == n1, "threads=1 (%d) vs threads=4 (%d) stderr=%s", n1, n4, r4.stderr)
+		testing.expectf(t, oks4 && s4 == 4000, "records_scanned=%d stderr=%s", s4, r4.stderr)
+		testing.expect(t, !strings.contains(r4.stderr, "parse_ms=0.000 "), r4.stderr)
+		testing.expect(t, !strings.contains(r4.stderr, "eval_ms=0.000 "), r4.stderr)
+	}
 }

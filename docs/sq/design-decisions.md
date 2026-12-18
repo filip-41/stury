@@ -62,7 +62,7 @@ def pass(x)     with { @accepts: both }     = x;
 - `first` and `last` are **standard prelude builtins** (which are also accepted positionally after `nulls` in `order by ... nulls first|last`). Because they are builtins, `let first = 1;` and `let last = 2;` trigger the builtin-shadowing diagnostic under `warn`/`enforce`/`strict-enforce` rather than being silent contextual keywords.
 - Host bindings (`input`, `inputs`, `args`, `sources`) can never be shadowed.
 - Shadowing a prelude builtin (e.g. `let count = 5;`, `def f(count) = count;`) or contextual keyword is controlled by a 4-level policy via `--sq-shadowing-keywords <mode>` (CLI) or `sq_shadowing_keywords = "<mode>"` under `[defaults]` in `stury.toml`, with diagnostics pointing directly at the binding's identifier token:
-  - `warn` (default): silent on contextual keywords, emits a deterministic warning on shadowing builtins and when a `match` arm bare identifier shadows a `let`-bound pattern literal (`~r/.../`, `~g/.../`, `~p{...}`).
+  - `warn` (default): silent on contextual keywords, emits a deterministic warning on shadowing builtins and when a `match` arm bare identifier shadows a `let`-bound pattern or grammar literal (`~r/.../`, `~g/.../`, `~p{...}`, `~peg{...}`).
   - `disabled`: silent on all shadows and `match` pattern-binding warnings.
   - `enforce`: silent on contextual keywords, compile error (exit `3`) on shadowing builtins.
   - `strict-enforce`: compile error (exit `3`) on shadowing both builtins and contextual keywords.
@@ -116,7 +116,18 @@ Bare `where <cond>` clauses inside `{ ... }` remain valid and compose cleanly wi
 
 ---
 
-## 8. Deliberate non-features
+## 8. Ordered-choice PEG bytecode VM with explicit tree constructors
+
+**Decision:** User-defined [PEG grammars](peg.md) (`~peg{ ... }` and raw `~peg#{ ... }#` / `~peg##{ ... }##`) compile once to an immutable ordered-choice bytecode program executed by an iterative VM with explicit call/choice stacks and bounded selective memoization. At compile time, `sq` statically rejects direct and mutual left recursion as well as nullable repetitions (`e*`, `e+`, `e{m,}`). Tree construction uses explicit `{ ... }` (objects), `@[ ... ]` (arrays), and `< ... >` (atomic text spans), keeping `[ ... ]` unconditionally a character class everywhere. `parse()` materializes results as native `tape.Document` values (`format: "peg"`) with real source `loc()` spans and origin propagation.
+
+**Rationale:**
+- **Predictable, bounded execution:** An iterative bytecode VM with static left-recursion and empty-loop rejection prevents stack overflows on deeply nested inputs and infinite zero-width loops, while bounded memoization and full `--max-steps` / `--max-depth` / `--max-memory` / `--max-nodes` integration keep untrusted inputs safe.
+- **No syntax ambiguity:** Separating `@[ ... ]` array constructors from `[ ... ]` character classes eliminates context-sensitive parsing inside the grammar DSL, and explicit constructors avoid noisy parse trees cluttered with punctuation tokens.
+- **Native tape integration:** Materializing PEG output as a standard `tape.Document` (without changing core tape node layout) lets parsed custom formats flow directly into `for`, `group`, `join`, `match`, `~p{ ... }`, `loc()`, `raw()`, `check { assert on ... }`, and `--to json/yaml/toml/csv/parquet` with no format-specific special cases.
+
+---
+
+## 9. Deliberate non-features
 
 Certain features from general-purpose scripting languages are intentionally excluded from `sq`:
 

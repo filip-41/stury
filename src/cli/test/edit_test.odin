@@ -2018,3 +2018,106 @@ edit_doc_where_predicate_and_out_yaml_schema :: proc(t: ^testing.T) {
 		testing.expect_value(t, rchk_s.stdout, "{\"tag\":\"yes\"}\n")
 	}
 }
+
+@(test)
+edit_sq_commented_set_and_sibling_insert :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t)
+	defer drop_tmp_dir(dir)
+
+	// 1. JSONC commented key: `set` + `insert after` and `insert before` without `--reflow`,
+	//    verifying exact byte preservation and `--diff` output.
+	jsonc_src :=
+		"{\n" +
+		"  // the port the server listens on\n" +
+		"  \"port\": 8080,\n" +
+		"  \"hosts\": [\"a\", \"b\"]\n" +
+		"}\n"
+	jf := write_tmp_str(t, dir, "config.jsonc", jsonc_src)
+	defer delete(jf)
+
+	ra_diff := invoke({"edit", "--sq", "--diff", "set input.port = 9090; insert tls = true after input.port", jf})
+	defer run_out_destroy(&ra_diff)
+	testing.expectf(t, ra_diff.code == 0, "stderr=%q", ra_diff.stderr)
+	testing.expect_value(t, ra_diff.stdout, "~ .port: 8080 -> 9090\n+ .tls: true\n")
+
+	ra := invoke({"edit", "--sq", "set input.port = 9090; insert tls = true after input.port", jf})
+	defer run_out_destroy(&ra)
+	testing.expectf(t, ra.code == 0, "stderr=%q", ra.stderr)
+	testing.expect_value(t, ra.stdout,
+		"{\n" +
+		"  // the port the server listens on\n" +
+		"  \"port\": 9090,\n" +
+		"  \"tls\": true,\n" +
+		"  \"hosts\": [\"a\", \"b\"]\n" +
+		"}\n")
+
+	rb := invoke({"edit", "--sq", "set input.port = 9090; insert tls = true before input.port", jf})
+	defer run_out_destroy(&rb)
+	testing.expectf(t, rb.code == 0, "stderr=%q", rb.stderr)
+	testing.expect_value(t, rb.stdout,
+		"{\n" +
+		"  \"tls\": true,\n" +
+		"  // the port the server listens on\n" +
+		"  \"port\": 9090,\n" +
+		"  \"hosts\": [\"a\", \"b\"]\n" +
+		"}\n")
+
+	// 2. YAML commented key: `set` + `insert after` and `insert before`.
+	yaml_src :=
+		"server:\n" +
+		"  # the port the server listens on\n" +
+		"  port: 8080\n" +
+		"  hosts:\n" +
+		"    - a\n" +
+		"    - b\n"
+	ry_after := invoke_str({"edit", "--sq", "--from", "yaml", "set input.server.port = 9090; insert tls = true after input.server.port"}, yaml_src)
+	defer run_out_destroy(&ry_after)
+	testing.expectf(t, ry_after.code == 0, "stderr=%q", ry_after.stderr)
+	testing.expect_value(t, ry_after.stdout,
+		"server:\n" +
+		"  # the port the server listens on\n" +
+		"  port: 9090\n" +
+		"  tls: true\n" +
+		"  hosts:\n" +
+		"    - a\n" +
+		"    - b\n")
+
+	ry_before := invoke_str({"edit", "--sq", "--from", "yaml", "set input.server.port = 9090; insert tls = true before input.server.port"}, yaml_src)
+	defer run_out_destroy(&ry_before)
+	testing.expectf(t, ry_before.code == 0, "stderr=%q", ry_before.stderr)
+	testing.expect_value(t, ry_before.stdout,
+		"server:\n" +
+		"  tls: true\n" +
+		"  # the port the server listens on\n" +
+		"  port: 9090\n" +
+		"  hosts:\n" +
+		"    - a\n" +
+		"    - b\n")
+
+	// 3. TOML commented key (including indented comment): `set` + `insert after` and `insert before`.
+	toml_src :=
+		"[server]\n" +
+		"  # the port the server listens on\n" +
+		"  port = 8080\n" +
+		"  hosts = [\"a\", \"b\"]\n"
+	rt_after := invoke_str({"edit", "--sq", "--from", "toml", "set input.server.port = 9090; insert tls = true after input.server.port"}, toml_src)
+	defer run_out_destroy(&rt_after)
+	testing.expectf(t, rt_after.code == 0, "stderr=%q", rt_after.stderr)
+	testing.expect_value(t, rt_after.stdout,
+		"[server]\n" +
+		"  # the port the server listens on\n" +
+		"  port = 9090\n" +
+		"tls = true\n" +
+		"  hosts = [\"a\", \"b\"]\n")
+
+	rt_before := invoke_str({"edit", "--sq", "--from", "toml", "set input.server.port = 9090; insert tls = true before input.server.port"}, toml_src)
+	defer run_out_destroy(&rt_before)
+	testing.expectf(t, rt_before.code == 0, "stderr=%q", rt_before.stderr)
+	testing.expect_value(t, rt_before.stdout,
+		"[server]\n" +
+		"tls = true\n" +
+		"  # the port the server listens on\n" +
+		"  port = 9090\n" +
+		"  hosts = [\"a\", \"b\"]\n")
+}

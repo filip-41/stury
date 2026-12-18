@@ -348,10 +348,10 @@ emit_baselined_lines :: proc(r: ^CI_Report, stderr_w: io.Writer, is_filter: bool
 		}
 		disp := f.file if f.file != "" else "<stdin>"
 		if f.exit_code == EXIT_RUNTIME {
-			if f.line > 0 {
+			if strings.has_prefix(f.code, "sq.") {
+				write_sq_runtime_error(stderr_w, disp, f.message)
+			} else if f.line > 0 {
 				fmt.wprintf(stderr_w, "stury: parse error: %s:%d:%d: %s\n", disp, f.line, f.col, f.message)
-			} else if strings.has_prefix(f.code, "sq.") {
-				fmt.wprintf(stderr_w, "stury: sq error (%s): %s\n", disp, f.message)
 			} else {
 				fmt.wprintf(stderr_w, "stury: parse error (%s): %s\n", disp, f.message)
 			}

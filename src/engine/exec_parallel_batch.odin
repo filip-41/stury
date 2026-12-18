@@ -31,38 +31,21 @@ eval_record_batch_parallel :: proc(
 	}
 	defer coarse_slots_destroy(slots, opts.allocator, opts)
 
-	Batch_Slot_Stats :: struct #align(tape.CACHE_LINE) {
-		nodes_built: u64,
-		matched:     u64,
-	}
-	slot_stats: []Batch_Slot_Stats
-	if opts.stats != nil {
-		sserr: runtime.Allocator_Error
-		slot_stats, sserr = make([]Batch_Slot_Stats, nw, opts.allocator)
-		if sserr != nil {
-			return {err = .No_Memory, read_err = sserr}
-		}
-	}
-	defer if slot_stats != nil {
-		delete(slot_stats, opts.allocator)
-	}
-
 	Slice_Job :: struct {
-		dec:            ^Decision,
-		src:            []u8,
-		out_recs:       []tape.Record,
-		docs:           []tape.Document,
-		rec_ro:         tape.Options,
-		clear_partial:  bool,
+		dec:             ^Decision,
+		src:             []u8,
+		out_recs:        []tape.Record,
+		docs:            []tape.Document,
+		rec_ro:          tape.Options,
+		clear_partial:   bool,
 		build_use_arena: bool,
-		base_rec_idx:   u64,
-		nw:             int,
-		opts:           ^Exec_Options,
-		slots:          []Coarse_Chunk_Slot,
-		slot_stats:     []Batch_Slot_Stats,
-		alloc_wrap:     hook.Locked_Allocator,
-		scratch_wrap:   hook.Locked_Allocator,
-		locked_scratch: runtime.Allocator,
+		base_rec_idx:    u64,
+		nw:              int,
+		opts:            ^Exec_Options,
+		slots:           []Coarse_Chunk_Slot,
+		alloc_wrap:      hook.Locked_Allocator,
+		scratch_wrap:    hook.Locked_Allocator,
+		locked_scratch:  runtime.Allocator,
 	}
 
 	build_whole := docs == nil
@@ -79,7 +62,6 @@ eval_record_batch_parallel :: proc(
 		nw              = nw,
 		opts            = opts,
 		slots           = slots,
-		slot_stats      = slot_stats,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
 	if build_whole {
@@ -106,11 +88,7 @@ eval_record_batch_parallel :: proc(
 			sb.wctx_idx = k
 		}
 
-		track_stats := len(j.slot_stats) > 0
-		local_nodes, local_matched: u64
-		defer if track_stats {
-			j.slot_stats[k] = {nodes_built = local_nodes, matched = local_matched}
-		}
+		track_stats := j.opts.stats != nil
 
 		arena: mem.Dynamic_Arena
 		if j.build_use_arena {
@@ -132,7 +110,11 @@ eval_record_batch_parallel :: proc(
 			built_doc := false
 			if j.docs == nil {
 				w_ro := chunk_read_opts(j.rec_ro, j.locked_scratch, doc_alloc, j.build_use_arena)
+				t_parse := stats_tick_now() if track_stats else {}
 				d, berr := build(raw, j.dec.spec, w_ro, doc_alloc)
+				if track_stats {
+					sb.parse_ms += stats_tick_ms(t_parse)
+				}
 				if berr != nil {
 					if is_alloc_err(berr) {
 						sb.err, sb.read_err = .No_Memory, berr
@@ -151,10 +133,14 @@ eval_record_batch_parallel :: proc(
 			meta := make_record_meta(j.opts, j.base_rec_idx + u64(i), r_info, raw)
 			before_offs := len(sb.offs) if track_stats else 0
 			if track_stats {
-				local_nodes += u64(len(doc_val.nodes))
+				sb.nodes_built += u64(len(doc_val.nodes))
 			}
 			ec := Coarse_Emit_Ctx{slot = sb, coalesce = false}
+			t_eval := stats_tick_now() if track_stats else {}
 			ret_err := j.opts.eval(wctx, &doc_val, meta, Emitter{fn = coarse_emit_fn, data = &ec})
+			if track_stats {
+				sb.eval_ms += stats_tick_ms(t_eval)
+			}
 			if built_doc {
 				tape.destroy(&doc_val)
 				if j.build_use_arena {
@@ -163,7 +149,7 @@ eval_record_batch_parallel :: proc(
 			}
 			sb.records += 1
 			if track_stats && len(sb.offs) > before_offs {
-				local_matched += 1
+				sb.matched += 1
 			}
 			if sb.err == .No_Memory || ret_err == .No_Memory {
 				sb.err = .No_Memory
@@ -184,10 +170,6 @@ eval_record_batch_parallel :: proc(
 
 	res: Exec_Result
 	track_stats := opts.stats != nil
-	tot_nodes, tot_scanned, tot_matched: u64
-	defer if track_stats {
-		stats_flush(opts.stats, tot_nodes, tot_scanned, tot_matched, 0)
-	}
 	for k in 0 ..< nw {
 		lo, hi := slice_bounds(k, nw, n)
 		sb := &slots[k]
@@ -201,11 +183,7 @@ eval_record_batch_parallel :: proc(
 				return res
 			}
 			res.records += sb.records
-			if track_stats {
-				tot_nodes += slot_stats[k].nodes_built
-				tot_scanned += sb.records
-				tot_matched += slot_stats[k].matched
-			}
+			flush_coarse_slot_stats(opts, sb)
 			if opts.workers.merge != nil {
 				if merr := merge_coarse_slot_worker(sb, opts); merr != .None {
 					notify_worker_fallback(opts, opts.file_index, out_recs[lo].lo)
@@ -237,11 +215,18 @@ eval_record_batch_parallel :: proc(
 		if build_whole {
 			w_ro := rec_ro
 			w_ro.runner = nil
-			if !eval_serial_whole_batch(dec, src, out_recs[lo:hi], w_ro, &replay_opts, &res, rec_idx_bias = base_rec_idx) {
+			if !eval_serial_whole_batch(dec, src, out_recs[lo:hi], w_ro, &replay_opts, &res, rec_idx_bias = base_rec_idx, time_stages = true) {
 				return res
 			}
-		} else if !eval_serial_batch(dec, src, out_recs[lo:hi], docs[lo:hi], clear_partial, false, nil, &replay_opts, &res, rec_idx_bias = base_rec_idx) {
-			return res
+		} else {
+			t_replay := stats_tick_now() if track_stats else {}
+			ok_ser := eval_serial_batch(dec, src, out_recs[lo:hi], docs[lo:hi], clear_partial, false, nil, &replay_opts, &res, rec_idx_bias = base_rec_idx)
+			if track_stats {
+				opts.stats.eval_ms += stats_tick_ms(t_replay)
+			}
+			if !ok_ser {
+				return res
+			}
 		}
 	}
 	return res

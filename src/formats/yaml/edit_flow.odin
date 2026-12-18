@@ -7,12 +7,45 @@ import "stury:lib/ops/edit"
 
 // YAML flow container deltas, inline formatting, comment scanning, and subtree reflow.
 
-@(private)
-flow_text :: proc(cx: ^Cx, at: u32, t: []u8, sh: Text_Shape) -> (out: []u8, err: Edit_Error) {
-	if (sh.form == .Inline || sh.form == .Lines) &&
-		(len(t) == 0 || bytes.index_byte(transmute([]u8)string("\"'[{*"), t[0]) >= 0 || bytes.index_any(t, transmute([]u8)string(",[]{}")) < 0) {
-		return t, nil
+@(private = "file")
+has_yaml_comment :: proc "contextless" (t: []u8) -> bool #no_bounds_check {
+	in_single, in_double := false, false
+	for i := 0; i < len(t); i += 1 {
+		c := t[i]
+		if in_single {
+			if c == '\'' {
+				if i + 1 < len(t) && t[i + 1] == '\'' {
+					i += 1
+				} else {
+					in_single = false
+				}
+			}
+			continue
+		}
+		if in_double {
+			if c == '\\' && i + 1 < len(t) {
+				i += 1
+			} else if c == '"' {
+				in_double = false
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			if i == 0 || kernel.is_ws(t[i - 1]) || is_flow_indicator(t[i - 1]) || t[i - 1] == ':' {
+				if c == '\'' { in_single = true } else { in_double = true }
+			}
+		case '#':
+			if i == 0 || kernel.is_ws(t[i - 1]) {
+				return true
+			}
+		}
 	}
+	return false
+}
+
+@(private)
+rewrite_flow_fragment :: proc(cx: ^Cx, t: []u8, sh: Text_Shape, spell_string := false, trim_cutset := " \t") -> (out: []u8, rewritten: bool, err: Edit_Error) {
 	parse_src := t
 	if sh.head > 0 {
 		pb := make([dynamic]u8, 0, len(t) + 4, cx.a) or_return
@@ -21,19 +54,42 @@ flow_text :: proc(cx: ^Cx, at: u32, t: []u8, sh: Text_Shape) -> (out: []u8, err:
 		parse_src = pb[:]
 	}
 	doc, berr := build(parse_src, cx.spec, {format = cx.yaml_opts}, cx.a)
-	defer tape.destroy_document(&doc)
-	if berr != nil { return t, nil }
-	if root := doc.nodes[tape.ROOT]; root.kind == .String && len(doc.facts) == 0 {
-		tk_tmp := edit.decode_node_text_tmp(&doc, tape.ROOT, cx.a) or_return
-		if spelled, ok := spell_scalar_bytes(tk_tmp.text, Place{flow = true}, cx.a); ok { return spelled, nil }
+	orig_facts := doc.facts
+	defer {
+		doc.facts = orig_facts
+		tape.destroy_document(&doc)
 	}
-	text, _, werr := write(&doc, cx.spec, {format = cx.yaml_opts}, cx.a)
-	if werr != nil { return t, nil }
-	if sh.head > 0 && len(text) >= 4 && string(text[:3]) == "---" && (text[3] == ' ' || text[3] == '\n') {
-		text = text[4:]
+	if berr != nil { return t, false, nil }
+	if sh.head > 0 && len(orig_facts) > 0 {
+		w := 0
+		for f in orig_facts {
+			if f.node == tape.ROOT && f.kind == .Directive { continue }
+			orig_facts[w] = f
+			w += 1
+		}
+		doc.facts = orig_facts[:w]
 	}
-	text = bytes.trim_right(text, transmute([]u8)string(" \t"))
-	if bytes.index_byte(text, '\n') < 0 { return text, nil }
+	if spell_string {
+		if root := doc.nodes[tape.ROOT]; root.kind == .String && len(doc.facts) == 0 {
+			tk_tmp := edit.decode_node_text_tmp(&doc, tape.ROOT, cx.a) or_return
+			if spelled, ok := spell_scalar_bytes(tk_tmp.text, Place{flow = true}, cx.a); ok { return spelled, false, nil }
+		}
+	}
+	text, dropped, werr := write(&doc, cx.spec, {format = cx.yaml_opts}, cx.a)
+	if werr != nil { return t, false, nil }
+	cx.dropped += dropped
+	return bytes.trim_right(text, transmute([]u8)trim_cutset), true, nil
+}
+
+@(private)
+flow_text :: proc(cx: ^Cx, at: u32, t: []u8, sh: Text_Shape) -> (out: []u8, err: Edit_Error) {
+	if (sh.form == .Inline || sh.form == .Lines) &&
+		!has_yaml_comment(t) &&
+		(len(t) == 0 || bytes.index_byte(transmute([]u8)string("\"'[{*"), t[0]) >= 0 || bytes.index_any(t, transmute([]u8)string(",[]{}")) < 0) {
+		return t, nil
+	}
+	text, wrote := rewrite_flow_fragment(cx, t, sh, spell_string = true) or_return
+	if !wrote || bytes.index_byte(text, '\n') < 0 { return text, nil }
 	top := at
 	for p := cx.parent[top]; p != NIL && (.Flow in cx.flags[p]); p = cx.parent[p] { top = p }
 	from := yaml_line_start(cx.src, cx.lo[top])
@@ -47,7 +103,7 @@ flow_text :: proc(cx: ^Cx, at: u32, t: []u8, sh: Text_Shape) -> (out: []u8, err:
 
 @(private)
 pair_text :: proc(cx: ^Cx, v: u32, t: []u8) -> (inner_out: []u8, ok: bool, err: Edit_Error) {
-	if cx.doc.nodes[v].kind != .Object || cx.flags[v] & {.Flow, .Bracket} != {.Flow} { return nil, false, nil }
+	if cx.doc.nodes[v].kind != .Object || cx.flags[v] & {.Flow, .Bracket} != {.Flow} || has_yaml_comment(t) { return nil, false, nil }
 	pair, perr := build(t, cx.spec, {format = cx.yaml_opts}, cx.a)
 	defer tape.destroy_document(&pair)
 	if perr != nil || pair.nodes[tape.ROOT].kind != .Object || tape.child_count(&pair, tape.ROOT, pair.nodes[tape.ROOT]) != 1 {

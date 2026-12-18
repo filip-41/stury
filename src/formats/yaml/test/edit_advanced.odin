@@ -537,3 +537,378 @@ yaml_delete_preserves_floating_comments :: proc(t: ^testing.T) {
 		{src = "a: 1\n\n  # indented floating\n\nb: 2\n", op = .Remove, path = "b", want = "a: 1\n\n  # indented floating\n\n"},
 	})
 }
+
+@(private = "file")
+doc_has_comment_fact :: proc(doc: ^tape.Document, kind: tape.Fact_Kind, want: string) -> bool {
+	for f in doc.facts {
+		if f.kind != kind { continue }
+		if string(tape.span_bytes(doc, f.lo, f.n)) == want { return true }
+	}
+	return false
+}
+
+@(test)
+yaml_reflow_unshare_preserves_comments :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	drop_a :: proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		testing.expect_value(t, edit.del_member(ov, rh, "a"), nil)
+	}
+	drop_base :: proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		testing.expect_value(t, edit.del_member(ov, rh, "base"), nil)
+	}
+
+	// 1. Repro: `drop input.a` on anchored block mapping preserves inline comment on last child.
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x\n  v: 1 # comment v\nb: *x\n",
+		"b: {v: 1}\n",
+		drop_a,
+		opts = {reflow = true},
+		want_bytes = "b:\n  v: 1 # comment v\n",
+		label = "drop anchor preserves last-child inline comment",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# comment v"), string(res.bytes))
+	}
+
+	// 2. `drop input.a` with anchor inline + head before first child + child inlines + foot + 2 surviving aliases.
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x # anchor inline\n  # head v\n  v: 1 # comment v\n  w: 2 # comment w\n  # foot x\nb: *x\nc: *x\n",
+		"b: {v: 1, w: 2}\nc: {v: 1, w: 2}\n",
+		drop_a,
+		opts = {reflow = true},
+		want_bytes = "b: &x # anchor inline\n  # head v\n  v: 1 # comment v\n  w: 2 # comment w\n  # foot x\nc: *x\n",
+		label = "drop anchor moves &x and all comments to first alias",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment, "# anchor inline") || doc_has_comment_fact(&rebuilt, .Comment_Inline, "# anchor inline"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment, "# head v"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# comment v"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# comment w"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Foot, "# foot x"), string(res.bytes))
+	}
+
+	// 3. `drop input.a` with 1 surviving alias inlines standalone block node with anchor inline + head + child inline + foot.
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x # anchor inline\n  # head v\n  v: 1 # comment v\n  # foot x\nb: *x\n",
+		"b: {v: 1}\n",
+		drop_a,
+		opts = {reflow = true},
+		want_bytes = "b: # anchor inline\n  # head v\n  v: 1 # comment v\n  # foot x\n",
+		label = "drop anchor single alias preserves all comments",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, !strings.contains(string(res.bytes), "&x"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# anchor inline"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment, "# head v"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# comment v"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Foot, "# foot x"), string(res.bytes))
+	}
+
+	// 4. `drop input.a` on scalar & empty anchors with inline comments (1 alias and 2 aliases).
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x 42 # scalar cmt\nb: *x\n",
+		"b: 42\n",
+		drop_a,
+		opts = {reflow = true},
+		want_bytes = "b: 42 # scalar cmt\n",
+		label = "drop scalar anchor preserves inline comment",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# scalar cmt"), string(res.bytes))
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x 42 # scalar cmt\nb: *x\nc: *x\n",
+		"b: 42\nc: 42\n",
+		drop_a,
+		opts = {reflow = true},
+		want_bytes = "b: &x 42 # scalar cmt\nc: *x\n",
+		label = "drop scalar anchor 2 aliases preserves inline comment",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# scalar cmt"), string(res.bytes))
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x # empty cmt\nb: *x\n",
+		"b: null\n",
+		drop_a,
+		opts = {reflow = true},
+		want_bytes = "b: null # empty cmt\n",
+		label = "drop empty scalar anchor preserves inline comment",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# empty cmt"), string(res.bytes))
+	}
+
+	// 5. Flow alias targets (`b: [*x]`, `b: [*x, *x]`, `b: { k: *x }`) stay valid YAML when unsharing commented anchors.
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x # anchor inline\n  # head v\n  v: 1 # comment v\n  # foot x\nb: [*x]\n",
+		"b: [{v: 1}]\n",
+		drop_a,
+		opts = {reflow = true},
+		label = "flow seq target commented block anchor",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment, "# anchor inline"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment, "# head v"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# comment v"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Foot, "# foot x"), string(res.bytes))
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x # anchor inline\n  # head v\n  v: 1 # comment v\nb: [*x, *x]\n",
+		"b: [{v: 1}, {v: 1}]\n",
+		drop_a,
+		opts = {reflow = true},
+		label = "flow seq target 2 aliases commented block anchor",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, strings.contains(string(res.bytes), "&x") && strings.contains(string(res.bytes), "*x"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# comment v"), string(res.bytes))
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x\n  v: 1 # comment v\nb: { k: *x }\n",
+		"b: {k: {v: 1}}\n",
+		drop_a,
+		opts = {reflow = true},
+		label = "flow map target commented block anchor",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# comment v"), string(res.bytes))
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x 42 # scalar cmt\nb: [*x]\n",
+		"b: [42]\n",
+		drop_a,
+		opts = {reflow = true},
+		label = "flow seq target commented scalar anchor",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# scalar cmt"), string(res.bytes))
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x 42 # scalar cmt\nb: [*x, 99]\n",
+		"b: [42, 99]\n",
+		drop_a,
+		opts = {reflow = true},
+		label = "flow seq target with trailing sibling commented scalar anchor",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# scalar cmt"), string(res.bytes))
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x 42 # scalar cmt\nb: { k: *x, m: 2 }\n",
+		"b: {k: 42, m: 2}\n",
+		drop_a,
+		opts = {reflow = true},
+		label = "flow map target with trailing sibling commented scalar anchor",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# scalar cmt"), string(res.bytes))
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x 42 # scalar cmt\nb: [*x]\nc: *x\n",
+		"b: [42]\nc: 42\n",
+		drop_a,
+		opts = {reflow = true},
+		label = "flow seq target 2 aliases commented scalar anchor",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, strings.contains(string(res.bytes), "&x 42") && strings.contains(string(res.bytes), "c: *x\n"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# scalar cmt"), string(res.bytes))
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x | # lit cmt\n  one\n  two\nb: [*x]\n",
+		"b: [\"one\\ntwo\\n\"]\n",
+		drop_a,
+		opts = {reflow = true},
+		label = "flow seq target commented block scalar anchor",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment, "# lit cmt"), string(res.bytes))
+	}
+
+	// 6. Block sequence targets and sibling-comment boundary isolation (never steal `# about b`).
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x\n  # head v\n  v: 1 # comment v\nitems:\n  - *x\n",
+		"items: [{v: 1}]\n",
+		drop_a,
+		opts = {reflow = true},
+		want_bytes = "items:\n  -\n    # head v\n    v: 1 # comment v\n",
+		label = "block seq target head comment stays head",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment, "# head v"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# comment v"), string(res.bytes))
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x\n  # head v\n  v: 1 # comment v\nitems:\n  - *x # item cmt\n",
+		"items: [{v: 1}]\n",
+		drop_a,
+		opts = {reflow = true},
+		want_bytes = "items:\n  - # item cmt\n    # head v\n    v: 1 # comment v\n",
+		label = "block seq target preserves existing item inline comment",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# item cmt"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment, "# head v"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# comment v"), string(res.bytes))
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x\n  v: 1 # comment v\n# about b\nb: *x\n",
+		"b: {v: 1}\n",
+		drop_a,
+		opts = {reflow = true},
+		want_bytes = "# about b\nb:\n  v: 1 # comment v\n",
+		label = "sibling comment at parent col not stolen",
+	); ok {
+		edit.destroy_commit_result(&res)
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x\n- 1 # elem 1\n# about b\nb: *x\n",
+		"b: [1]\n",
+		drop_a,
+		opts = {reflow = true},
+		want_bytes = "# about b\nb:\n- 1 # elem 1\n",
+		label = "0-indented seq sibling comment not stolen",
+	); ok {
+		edit.destroy_commit_result(&res)
+	}
+
+	// 7. Anchor unshare via `set` on anchor, `<<:` merge alias unshare (block + flow), and anchor reorder with comments.
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x # anchor inline\n  # head v\n  v: 1 # comment v\nb: *x\nc: *x\n",
+		"a: {v: 99}\nb: {v: 1}\nc: {v: 1}\n",
+		proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			_, serr := edit.set_path(ov, path_steps("a.v"), edit.val_int(99))
+			testing.expect_value(t, serr, nil)
+		},
+		opts = {reflow = true},
+		want_bytes = "a: # anchor inline\n  # head v\n  v: 99 # comment v\nb: &x # anchor inline\n  # head v\n  v: 1 # comment v\nc: *x\n",
+		label = "set on anchor preserves comments on both anchor and moved alias",
+	); ok {
+		edit.destroy_commit_result(&res)
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"base: &b # base inline\n  # head x\n  x: 1 # comment x\nchild:\n  <<: *b\n  y: 2 # comment y\n",
+		"child: {y: 2, x: 1}\n",
+		drop_base,
+		.Yaml_Merge,
+		opts = {reflow = true},
+		want_bytes = "child:\n  <<: # base inline\n    # head x\n    x: 1 # comment x\n  y: 2 # comment y\n",
+		label = "drop merge anchor block target preserves comments",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes, .Yaml_Merge)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment, "# head x"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# comment x"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# comment y"), string(res.bytes))
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"base: &b\n  x: 1 # comment x\nchild:\n  <<: [*b]\n  y: 2\n",
+		"child: {y: 2, x: 1}\n",
+		drop_base,
+		.Yaml_Merge,
+		opts = {reflow = true},
+		label = "drop merge anchor flow seq target stays valid and preserves comment",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes, .Yaml_Merge)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# comment x"), string(res.bytes))
+	}
+	if res, ok := expect_yaml_edit_parity(
+		t,
+		"a: &x # anchor inline\n  # head v\n  v: 1 # comment v\n  # foot x\nb: *x\n",
+		"b: {v: 1}\na: {v: 1}\n",
+		proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			rh, _ := edit.ensure_root(ov)
+			testing.expect_value(t, edit.reorder(ov, rh, {1, 0}), nil)
+		},
+		want_bytes = "b: &x # anchor inline\n  # head v\n  v: 1 # comment v\n  # foot x\na: *x\n",
+		label = "anchor reorder moves block comments cleanly without duplicating",
+	); ok {
+		defer edit.destroy_commit_result(&res)
+		rebuilt, rerr := yaml.build(res.bytes)
+		defer tape.destroy(&rebuilt)
+		expect_nil(t, rerr)
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment, "# anchor inline") || doc_has_comment_fact(&rebuilt, .Comment_Inline, "# anchor inline"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment, "# head v"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Inline, "# comment v"), string(res.bytes))
+		testing.expect(t, doc_has_comment_fact(&rebuilt, .Comment_Foot, "# foot x"), string(res.bytes))
+	}
+}

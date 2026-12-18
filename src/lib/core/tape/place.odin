@@ -25,6 +25,22 @@ Origin :: struct {
 	col:  u64,
 }
 
+// Piece of a monotonic decoded-offset -> source-`Place` projection table stored on `Doc_Ext.origin_spans`.
+// Sorted ascending by `dec_lo`; each span covers decoded byte offsets `[dec_lo, next.dec_lo)`.
+// `line` and `col` are 1-based source coordinates (`0` for binary/held sources).
+// When `fixed` is true, every byte in the span maps to `(byte, line, col)` (multi-byte escapes, entities, folded breaks).
+// When `fixed` is false, bytes correspond 1:1 to a single source line starting at `(byte, line, col)` (never crossing `\n`).
+Origin_Span :: struct {
+	dec_lo: u64,
+	byte:   u64,
+	line:   u32,
+	col:    u32,
+	fixed:  bool,
+}
+
+#assert(size_of(Origin_Span) == 32)
+#assert(align_of(Origin_Span) <= align_of(Doc_Ext))
+
 // A position in a document's source: 0-based `byte` offset, 1-based `line` and UTF-8 scalar `col`.
 // Binary formats (`.Binary`) and `.Held` documents without original inter-token bytes report `line = 0, col = 0`
 // with their exact `byte` offset. `ok` is false when no source position exists.
@@ -466,12 +482,95 @@ node_offset :: proc "contextless" (doc: ^Document, at: Node_Index) -> (off: u64,
 	return off, true
 }
 
+// Index of the last span in sorted `spans` with `dec_lo <= off` (or `0` when `off < spans[0].dec_lo`).
+// Invariant: `len(spans) > 0`.
+@(private = "file", require_results)
+origin_span_index :: #force_inline proc "contextless" (spans: []Origin_Span, off: u64) -> int #no_bounds_check {
+	lo, hi := 0, len(spans)
+	for lo < hi {
+		mid := lo + (hi - lo) >> 1
+		if spans[mid].dec_lo <= off {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo - 1 if lo > 0 else 0
+}
+
+@(private = "file", require_results)
+origin_span_place_at :: #force_inline proc "contextless" (sp: Origin_Span, src: []u8, off: u64) -> Place #no_bounds_check {
+	if sp.fixed || off <= sp.dec_lo {
+		return {byte = sp.byte, line = u64(sp.line), col = u64(sp.col), ok = true}
+	}
+	delta := off - sp.dec_lo
+	if sp.line == 0 {
+		return {byte = sp.byte + delta, line = 0, col = 0, ok = true}
+	}
+	clamped_lo := min(sp.dec_lo, u64(len(src)))
+	clamped_hi := min(off, u64(len(src)))
+	cp_delta := u64(kernel.count_chars(src[clamped_lo:clamped_hi])) if clamped_hi > clamped_lo else u64(0)
+	if off > u64(len(src)) {
+		cp_delta += off - max(sp.dec_lo, u64(len(src)))
+	}
+	return {byte = sp.byte + delta, line = u64(sp.line), col = u64(sp.col) + cp_delta, ok = true}
+}
+
+// Projects decoded byte offset `off` in `src` through sorted `spans` into a source `Place`.
+// Returns `{}` when `len(spans) == 0` or `off == NO_BYTE`.
+// Invariant: `spans` is sorted ascending by `dec_lo`, and non-`fixed` spans cover 1:1 runs on a single source line.
+@(require_results)
+origin_map_place :: proc "contextless" (spans: []Origin_Span, src: []u8, off: u64) -> Place #no_bounds_check {
+	if len(spans) == 0 || off == NO_BYTE {
+		return {}
+	}
+	return origin_span_place_at(spans[origin_span_index(spans, off)], src, off)
+}
+
+// Slices and rebases `spans` covering `src` to the subrange `[lo, hi]` (shifting `dec_lo` by `-lo` and anchoring
+// `dec_lo = 0` at `origin_map_place(spans, src, lo)`). Allocates the returned slice from `allocator`.
+@(require_results)
+rebase_origin_spans :: proc(
+	spans: []Origin_Span,
+	src: []u8,
+	lo, hi: u64,
+	allocator := context.allocator,
+) -> (out: []Origin_Span, err: runtime.Allocator_Error) {
+	if len(spans) == 0 {
+		return nil, nil
+	}
+	i0 := origin_span_index(spans, lo)
+	i1 := origin_span_index(spans, max(hi, lo)) + 1
+	out = alloc_slice(Origin_Span, i1 - i0, allocator) or_return
+	sp0 := spans[i0]
+	p0 := origin_span_place_at(sp0, src, lo)
+	out[0] = {
+		dec_lo = 0,
+		byte   = p0.byte,
+		line   = u32(p0.line),
+		col    = u32(p0.col),
+		fixed  = sp0.fixed || lo < sp0.dec_lo,
+	}
+	copy(out[1:], spans[i0 + 1 : i1])
+	for &s in out[1:] {
+		s.dec_lo -= lo
+	}
+	return out, nil
+}
+
 // Returns the `Place` of byte offset `off` in `doc`, using `idx.lines` when `idx` is non-nil.
 // Binary formats (`.Binary` in `doc.format.caps`) and `.Held` documents return `line = 0, col = 0` with `byte`.
 @(require_results)
 place_at :: proc(doc: ^Document, idx: ^Doc_Index, off: u64) -> Place {
 	if doc == nil || off == NO_BYTE {
 		return {}
+	}
+	if doc.ext != nil && len(doc.ext.origin_spans) > 0 {
+		p := origin_map_place(doc.ext.origin_spans, doc.src, off)
+		if (doc.format != nil && .Binary in doc.format.caps) || .Held in doc.flags {
+			p.line, p.col = 0, 0
+		}
+		return p
 	}
 	origin := doc.ext.origin if doc.ext != nil else {}
 	if (doc.format != nil && .Binary in doc.format.caps) || .Held in doc.flags || (len(doc.src) == 0 && off > 0) {

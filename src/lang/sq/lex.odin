@@ -1,5 +1,8 @@
 package sq
 
+import "stury:lib/base/peg"
+import "stury:lib/query"
+
 // Zero-allocation sq lexer with recursive interpolated-string mode tracking.
 
 @(private)
@@ -20,6 +23,7 @@ Token_Kind :: enum u8 {
 	Regex,
 	Glob,
 	Pattern_Start,
+	Peg_Literal,
 	LParen,
 	RParen,
 	LBracket,
@@ -337,13 +341,33 @@ lex_scan_number :: proc(l: ^Lexer, nl: bool) -> Token {
 
 @(private)
 lex_scan_slash_pattern :: proc(l: ^Lexer, start: int, nl: bool, is_regex: bool) -> Token {
+	if is_regex {
+		pat_lo, pat_hi, flags_lo, flags_hi, end_pos, ok := peg.scan_regex_literal(string(l.src), start)
+		if !ok {
+			return lex_fail(l, "unterminated regex literal", start)
+		}
+		for j := flags_lo; j < flags_hi; j += 1 {
+			fc := l.src[j]
+			if !(fc == 'i' || fc == 'm' || fc == 's' || fc == 'x') {
+				return lex_fail(l, "invalid regex flag (expected i, m, s, or x)", j)
+			}
+		}
+		l.pos = end_pos
+		return {
+			kind           = .Regex,
+			lo             = pat_lo,
+			hi             = pat_hi,
+			flags_lo       = flags_lo,
+			flags_hi       = flags_hi,
+			newline_before = nl,
+		}
+	}
 	n := len(l.src)
 	pat_start := l.pos + 3
 	i := pat_start
-	unterm := "unterminated regex literal" if is_regex else "unterminated glob literal"
 	for i < n {
 		if l.src[i] == '\\' {
-			if i + 1 >= n { return lex_fail(l, unterm, start) }
+			if i + 1 >= n { return lex_fail(l, "unterminated glob literal", start) }
 			i += 2
 			continue
 		}
@@ -351,32 +375,10 @@ lex_scan_slash_pattern :: proc(l: ^Lexer, start: int, nl: bool, is_regex: bool) 
 		i += 1
 	}
 	if i >= n || l.src[i] != '/' {
-		return lex_fail(l, unterm, start)
+		return lex_fail(l, "unterminated glob literal", start)
 	}
-	pat_end := i
-	i += 1
-	if !is_regex {
-		l.pos = i
-		return {kind = .Glob, lo = pat_start, hi = pat_end, newline_before = nl}
-	}
-	flags_start := i
-	for i < n && is_alpha(l.src[i]) { i += 1 }
-	flags_end := i
-	for j := flags_start; j < flags_end; j += 1 {
-		fc := l.src[j]
-		if !(fc == 'i' || fc == 'm' || fc == 's' || fc == 'x') {
-			return lex_fail(l, "invalid regex flag (expected i, m, s, or x)", j)
-		}
-	}
-	l.pos = i
-	return {
-		kind = .Regex,
-		lo = pat_start,
-		hi = pat_end,
-		flags_lo = flags_start,
-		flags_hi = flags_end,
-		newline_before = nl,
-	}
+	l.pos = i + 1
+	return {kind = .Glob, lo = pat_start, hi = i, newline_before = nl}
 }
 
 @(private)
@@ -490,7 +492,14 @@ lexer_next :: proc(l: ^Lexer) -> Token {
 			l.pos += 2
 			return {kind = .Pattern_Start, lo = start, hi = l.pos, newline_before = nl}
 		}
-		return lex_fail(l, "invalid pattern literal (expected ~r/, ~g/, or ~p{)", start)
+		if body_lo, body_hi, end_pos, err_pos, err_msg, ok := query.scan_peg_literal(string(l.src), start); ok {
+			if len(err_msg) > 0 {
+				return lex_fail(l, err_msg, err_pos)
+			}
+			l.pos = end_pos
+			return {kind = .Peg_Literal, lo = body_lo, hi = body_hi, newline_before = nl}
+		}
+		return lex_fail(l, "invalid pattern literal (expected ~r/, ~g/, ~p{, or ~peg{)", start)
 
 	case '!':
 		if l.pos + 1 < n && l.src[l.pos + 1] == '=' {

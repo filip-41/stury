@@ -433,11 +433,16 @@ exec_spine_coarse_parallel :: proc(
 		}
 
 		sc := Spine_Emit_Ctx{slot = slot, collect_compact = j.collect_compact, store_slices = store_slices}
+		track_stats := j.opts.stats != nil
 		local_idx := u64(0)
 		out_recs: [RECORD_BATCH_SIZE]tape.Record = ---
 		docs: [RECORD_BATCH_SIZE]tape.Document = ---
 		for {
+			t_parse := stats_tick_now() if track_stats else {}
 			n := json.records_scan(&lr, j.dem, out_recs[:], docs[:], {}, lalloc)
+			if track_stats {
+				slot.parse_ms += stats_tick_ms(t_parse)
+			}
 			if n == 0 {
 				break
 			}
@@ -453,6 +458,9 @@ exec_spine_coarse_parallel :: proc(
 					return
 				}
 				slot.records += 1
+				if track_stats {
+					slot.nodes_built += u64(len(docs[i].nodes))
+				}
 				raw := record_slice(j.src, r_info)
 				rec_idx := p.base_idx + local_idx
 				local_idx += 1
@@ -465,7 +473,12 @@ exec_spine_coarse_parallel :: proc(
 							return
 						}
 					}
+					t_fast := stats_tick_now() if track_stats else {}
 					if append_fast_json_doc(&slot.out_buf, &docs[i], .Compact if j.is_gather else j.opts.fast_json_each, !j.is_gather) {
+						if track_stats {
+							slot.eval_ms += stats_tick_ms(t_fast)
+							slot.matched += 1
+						}
 						if j.collect_compact {
 							slot.item_count += 1
 						} else if store_slices && !slot_push_slice(slot, off, len(slot.out_buf) - off) {
@@ -491,22 +504,37 @@ exec_spine_coarse_parallel :: proc(
 				}
 				meta := make_record_meta(j.opts, rec_idx, r_info, raw)
 				if j.is_length {
+					t_eval := stats_tick_now() if track_stats else {}
 					cnt, cerr := j.opts.eval_each_count(wctx, &doc_val, meta)
+					if track_stats {
+						slot.eval_ms += stats_tick_ms(t_eval)
+					}
 					if cerr != .None {
 						slot.err, slot.tainted = cerr, cerr == .Tainted
 						return
 					}
 					slot.item_count += cnt
+					if track_stats && cnt > 0 {
+						slot.matched += 1
+					}
 					continue
 				}
 				slot.has_last = false
+				before_emitted := slot.emitted_items if track_stats else 0
+				t_eval := stats_tick_now() if track_stats else {}
 				eval_err := j.opts.eval_each(wctx, &doc_val, meta, Emitter{fn = spine_chunk_emit_fn, data = &sc})
+				if track_stats {
+					slot.eval_ms += stats_tick_ms(t_eval)
+				}
 				if slot.err == .No_Memory {
 					return
 				}
 				if eval_err != .None {
 					slot.err, slot.tainted = eval_err, eval_err == .Tainted
 					return
+				}
+				if track_stats && slot.emitted_items > before_emitted {
+					slot.matched += 1
 				}
 			}
 		}
@@ -550,6 +578,7 @@ exec_spine_coarse_parallel :: proc(
 		for k in 0 ..< wave_n {
 			slot := &slots[k]
 			res.records += slot.records
+			flush_coarse_slot_stats(opts, slot)
 			if !is_length && !is_gather {
 				if !emit_coarse_slot_buf(slot, opts.coalesce_emit, opts.emit, &res) {
 					if k + 1 < wave_n { notify_worker_fallback(opts, opts.file_index, u64(parts[job.wave_base + k + 1].lo)) }
