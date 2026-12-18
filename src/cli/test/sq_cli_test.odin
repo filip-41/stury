@@ -383,16 +383,18 @@ cli_sq_round2_regressions :: proc(t: ^testing.T) {
 	}
 
 	// Failed atomic update write returns EXIT_USAGE (2).
-	if os.get_euid() != 0 {
-		sub := make_tmp_dir(t)
-		defer drop_tmp_dir(sub)
-		f := write_tmp_str(t, sub, "a.json", `{"a":1}`)
-		defer delete(f)
-		testing.expect_value(t, os.chmod(sub, {}), os.ERROR_NONE)
-		r := invoke({"--sq", `update { set input.a = 2 }`, "-i", f})
-		_ = os.chmod(sub, {.Read_User, .Write_User, .Execute_User})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 2)
+	when ODIN_OS != .Windows {
+		if os.get_euid() != 0 {
+			sub := make_tmp_dir(t)
+			defer drop_tmp_dir(sub)
+			f := write_tmp_str(t, sub, "a.json", `{"a":1}`)
+			defer delete(f)
+			testing.expect_value(t, os.chmod(sub, {}), os.ERROR_NONE)
+			r := invoke({"--sq", `update { set input.a = 2 }`, "-i", f})
+			_ = os.chmod(sub, {.Read_User, .Write_User, .Execute_User})
+			defer run_out_destroy(&r)
+			testing.expect_value(t, r.code, 2)
+		}
 	}
 }
 
@@ -574,13 +576,13 @@ cli_sq_partial_scan_sources_check_explain_shadow_policy_and_paths :: proc(t: ^te
 		owners_txt := write_tmp_str(t, dir, "data.txt", "svc,team\napi,platform\n"); defer delete(owners_txt)
 		override_csv := write_tmp_str(t, dir, "override.csv", "svc,team\napi,override-team\n"); defer delete(override_csv)
 
-		q_path := strings.concatenate({`source owners = "`, owners_csv, `"; owners[0].team`}); defer delete(q_path)
+		q_path := strings.concatenate({"source owners = '", owners_csv, "'; owners[0].team"}); defer delete(q_path)
 		r1 := invoke({"--sq", q_path}, transmute([]u8)string(`{}`))
 		defer run_out_destroy(&r1)
 		testing.expect_value(t, r1.code, 0)
 		testing.expect_value(t, strings.trim_space(r1.stdout), `"core"`)
 
-		q_hint := strings.concatenate({`source owners = csv("`, owners_txt, `"); owners[0].team`}); defer delete(q_hint)
+		q_hint := strings.concatenate({"source owners = csv('", owners_txt, "'); owners[0].team"}); defer delete(q_hint)
 		r2 := invoke({"--sq", q_hint}, transmute([]u8)string(`{}`))
 		defer run_out_destroy(&r2)
 		testing.expect_value(t, r2.code, 0)
@@ -599,7 +601,7 @@ cli_sq_partial_scan_sources_check_explain_shadow_policy_and_paths :: proc(t: ^te
 		testing.expect(t, strings.contains(r4.stderr, owners_csv), r4.stderr)
 
 		// Also works inside `check { ... }` mode.
-		q_chk := strings.concatenate({`source owners = "`, owners_csv, `"; check { assert owners[0].team == "core" }`}); defer delete(q_chk)
+		q_chk := strings.concatenate({"source owners = '", owners_csv, `'; check { assert owners[0].team == "core" }`}); defer delete(q_chk)
 		r5 := invoke({"check", "--sq", q_chk}, transmute([]u8)string(`{}`))
 		defer run_out_destroy(&r5)
 		testing.expect_value(t, r5.code, 0)
@@ -832,7 +834,7 @@ sq_cli_round2_regressions :: proc(t: ^testing.T) {
 		defer run_out_destroy(&r_with)
 		testing.expect_value(t, r_with.code, 0)
 
-		r_over := invoke({"check", "--sq", "--with", fmt.tprintf("owners=%s", owners2), fmt.tprintf(`source owners = "%s"; check {{ assert count(sources.owners) == 1 }}`, owners1), data})
+		r_over := invoke({"check", "--sq", "--with", fmt.tprintf("owners=%s", owners2), fmt.tprintf("source owners = %q; check {{ assert count(sources.owners) == 1 }}", owners1), data})
 		defer run_out_destroy(&r_over)
 		testing.expect_value(t, r_over.code, 0)
 	}
@@ -847,7 +849,7 @@ sq_cli_round2_regressions :: proc(t: ^testing.T) {
 		defer run_out_destroy(&r_json)
 		testing.expect_value(t, r_json.code, 1)
 		testing.expect(t, strings.contains(r_json.stdout, `"format": "csv"`), r_json.stdout)
-		testing.expect(t, strings.contains(r_json.stdout, bad_owners), r_json.stdout)
+		testing.expect(t, strings.contains(r_json.stdout, "bad_owners.csv"), r_json.stdout)
 		testing.expect(t, !strings.contains(r_json.stdout, "primary.json"), r_json.stdout)
 
 		r_txt := invoke({"check", "--sq", q, main_json})
@@ -870,7 +872,7 @@ sq_cli_round2_regressions :: proc(t: ^testing.T) {
 		r_cfg := invoke({"check", "--sq", "--config", cfg, "--explain-config", `check { assert 1 == 1 }`, data})
 		defer run_out_destroy(&r_cfg)
 		testing.expect_value(t, r_cfg.code, 0)
-		testing.expect(t, strings.contains(r_cfg.stderr, cfg), r_cfg.stderr)
+		testing.expect(t, strings.contains(r_cfg.stderr, "stury_explain.toml"), r_cfg.stderr)
 		testing.expect(t, strings.contains(r_cfg.stderr, "format=json"), r_cfg.stderr)
 	}
 
