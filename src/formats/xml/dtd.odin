@@ -259,8 +259,17 @@ dtd_push :: proc "contextless" (d: ^Dtd, items: ^[]$T, cap: ^u32, v: T) -> u32 {
 // The replacement text of entity `e`.
 @(private)
 entity_text :: #force_inline proc "contextless" (v: ^Dtd_View, src: []u8, e: ^Entity) -> []u8 #no_bounds_check {
+	if e.text_n == 0 {
+		return nil
+	}
 	if .Stored in e.flags {
+		if e.text_lo > u64(len(v.bytes)) || u64(e.text_n) > u64(len(v.bytes)) - e.text_lo {
+			return nil
+		}
 		return v.bytes[e.text_lo:][:e.text_n]
+	}
+	if e.text_lo > u64(len(src)) || u64(e.text_n) > u64(len(src)) - e.text_lo {
+		return nil
 	}
 	return src[e.text_lo:][:e.text_n]
 }

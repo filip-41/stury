@@ -106,13 +106,7 @@ extract_array_map_select :: proc(lhs: ^Node, steps: ^[dynamic]tape.Step, allow_p
 
 @(private = "file")
 alloc_fold_pred :: proc(a: ^Analyzer, pred: ^Node, allocator: runtime.Allocator) -> (^query.Conditional_Whole, bool) {
-	cw := build_conditional_whole(a, pred, allocator)
-	cw_ptr, perr := new_clone(cw, allocator)
-	if perr != nil {
-		query.destroy_conditional_whole(&cw, allocator)
-		return nil, false
-	}
-	return cw_ptr, true
+	return query.alloc_fold_pred(build_conditional_whole(a, pred, allocator), allocator)
 }
 
 @(private)
@@ -501,22 +495,9 @@ extract_projection :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: ru
 		shape = .Single
 	}
 	if shape != .None {
-		out, oerr := make([]query.Projection_Field, len(fields), allocator)
-		if oerr != nil {
-			return
+		if out, oerr := query.clone_projection_fields(fields[:], allocator); oerr == nil {
+			plan.hints.projection = {shape = shape, fields = out}
 		}
-		for f, i in fields {
-			cloned, cerr := slice.clone(f.path, allocator)
-			if cerr != nil {
-				for j in 0 ..< i {
-					delete(out[j].path, allocator)
-				}
-				delete(out, allocator)
-				return
-			}
-			out[i] = {key = f.key, path = cloned}
-		}
-		plan.hints.projection = {shape = shape, fields = out}
 	}
 }
 
@@ -540,17 +521,6 @@ collect_path_comma :: proc(a: ^Analyzer, root: ^Node, fields: ^[dynamic]query.Pr
 		append(fields, query.Projection_Field{path = steps[:]})
 	}
 	return true
-}
-
-@(private = "file")
-flip_compare_op :: proc "contextless" (op: query.Compare_Op) -> query.Compare_Op {
-	#partial switch op {
-	case .Lt: return .Gt
-	case .Le: return .Ge
-	case .Gt: return .Lt
-	case .Ge: return .Le
-	}
-	return op
 }
 
 @(private = "file")
@@ -629,7 +599,7 @@ extract_numeric_pred :: proc "contextless" (pred: ^Node) -> query.Numeric_Pred {
 		if is_tonumber_call(pred.b.a) {
 			field, cmp_op, num_node = f, op, pred.b.b
 		} else if is_tonumber_call(pred.b.b) {
-			field, cmp_op, num_node = f, flip_compare_op(op), pred.b.a
+			field, cmp_op, num_node = f, query.flip_compare_op(op), pred.b.a
 		}
 	} else if pred.kind == .Binary && pred.op >= .Eq && pred.op <= .Ge {
 		op := query.Compare_Op(int(pred.op) - int(Op.Eq) + int(query.Compare_Op.Eq))
@@ -639,7 +609,7 @@ extract_numeric_pred :: proc "contextless" (pred: ^Node) -> query.Numeric_Pred {
 			}
 		} else if pred.b != nil && pred.b.kind == .Pipe && is_tonumber_call(pred.b.b) {
 			if f, fok := single_root_field(pred.b.a); fok {
-				field, cmp_op, num_node = f, flip_compare_op(op), pred.a
+				field, cmp_op, num_node = f, query.flip_compare_op(op), pred.a
 			}
 		}
 	}
@@ -746,7 +716,7 @@ extract_cond_op :: proc(n: ^Node, ops: ^[dynamic]query.Cond_Op, scratch: runtime
 		}
 		clear(&steps)
 		if lit, lok := extract_scalar_literal(n.a); lok && collect_static_steps(n.b, &steps, .Any_Idx) {
-			append(ops, query.Cond_Op{kind = .Compare, cmp = {path = steps[:] if len(steps) > 0 else nil, op = flip_compare_op(cmp_op), literal = lit}})
+			append(ops, query.Cond_Op{kind = .Compare, cmp = {path = steps[:] if len(steps) > 0 else nil, op = query.flip_compare_op(cmp_op), literal = lit}})
 			return u16(len(ops) - 1), true
 		}
 		return 0, false
@@ -769,28 +739,8 @@ build_conditional_whole :: proc(a: ^Analyzer, pred: ^Node, allocator: runtime.Al
 	}
 	ops := make([dynamic]query.Cond_Op, 0, 8, a.scratch)
 	if _, ok := extract_cond_op(pred, &ops, a.scratch); ok && len(ops) > 0 {
-		if out, oerr := make([]query.Cond_Op, len(ops), allocator); oerr == nil {
-			cloned_ok := true
-			for op, i in ops {
-				out[i] = op
-				if len(op.cmp.path) > 0 {
-					cloned, cerr := slice.clone(op.cmp.path, allocator)
-					if cerr != nil {
-						for j in 0 ..< i {
-							delete(out[j].cmp.path, allocator)
-						}
-						delete(out, allocator)
-						cloned_ok = false
-						break
-					}
-					out[i].cmp.path = cloned
-				} else {
-					out[i].cmp.path = nil
-				}
-			}
-			if cloned_ok {
-				cw.pred_ops = out
-			}
+		if out, oerr := query.clone_cond_ops(ops[:], allocator); oerr == nil {
+			cw.pred_ops = out
 		}
 	}
 	if !query.conditional_has_fast_pred(&cw) {

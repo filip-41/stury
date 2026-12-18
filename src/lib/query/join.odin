@@ -46,11 +46,11 @@ extract_join_key :: proc(h: ^Heap, extractor: Key_Extractor, ctx: rawptr, row: V
 }
 
 @(private)
-join_key_matchable :: proc(h: ^Heap, v: Value) -> (ok: bool, status: Status) {
+join_key_matchable :: proc(h: ^Heap, v: Value, mode: Key_Mode = {}) -> (ok: bool, status: Status) {
 	if v.kind == .Absent {
-		return false, .Ok
+		return .Distinct_Absent in mode, .Ok
 	}
-	if type_of(v) != .Number || v.kind == .Int || v.kind == .Big {
+	if .Nan_Equal in mode || type_of(v) != .Number || v.kind == .Int || v.kind == .Big {
 		return true, .Ok
 	}
 	if v.kind == .Double {

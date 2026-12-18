@@ -158,6 +158,11 @@ FOLD_NAMES := [query.Fold_Kind]string {
 	.First    = "first",
 	.Last     = "last",
 	.Index    = "index",
+	.First_If = "first_if",
+	.Sum      = "sum",
+	.Avg      = "avg",
+	.Min      = "min",
+	.Max      = "max",
 }
 
 @(private = "file")
@@ -230,12 +235,19 @@ format_plan :: proc(b: ^strings.Builder, p: ^query.Plan, extra_sources: []query.
 		} else {
 			format_steps(b, fh.prefix)
 		}
+		if len(fh.field_path) > 0 {
+			strings.write_string(b, " field=")
+			format_steps(b, fh.field_path)
+		}
 		if fh.kind == .Index {
 			fmt.sbprintf(b, " index=%d", fh.index)
 		}
-		if fh.kind == .Count_If && fh.pred != nil {
+		if (fh.kind == .Count_If || fh.kind == .First_If) && fh.pred != nil {
 			strings.write_string(b, " pred=")
 			format_source_demand(b, &fh.pred.pred_demand)
+		}
+		if fh.kind == .First_If && fh.absent_on_empty {
+			strings.write_string(b, " absent_on_empty")
 		}
 		strings.write_byte(b, '\n')
 	}

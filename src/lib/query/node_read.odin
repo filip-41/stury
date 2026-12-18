@@ -31,7 +31,7 @@ length_of :: proc(h: ^Heap, v: Value) -> int {
 		return int((^Object_Block)(v.p).len)
 	case .Node:
 		d := (^Doc_Block)(v.p)
-		n, p, err := tape.length(reader(d), tape.Node_Index(v.n), h.allocator)
+		n, p, err := tape.length(reader(d), tape.Node_Index(v.n), heap_allocator(h))
 		if err != nil {
 			// No key table: the member count, which any cursor opened next reports as the same failure.
 			_ = fail_memory(h)
@@ -408,6 +408,68 @@ member :: proc(h: ^Heap, v: Value, key: string) -> (res: Value, status: Status) 
 		return {p = d, n = u32(at), kind = .Node, held = true}, .Ok
 	}
 	return node_value(h, d, at)
+}
+
+// Hot-path object-member lookup parameterized by `$retain_node`. When `$retain_node == false`,
+// returns a borrowed `.Node` (or inline scalar / borrowed built-object entry) with zero refcount traffic;
+// callers must release `val` iff `owned` is true.
+@(require_results)
+member_fast :: #force_inline proc(
+	h: ^Heap,
+	base: Value,
+	key: string,
+	$retain_node: bool,
+) -> (val: Value, owned: bool, st: Status) #no_bounds_check {
+	if base.kind == .Object {
+		o := (^Object_Block)(base.p)
+		k := find_key(o, key)
+		if k < 0 {
+			return ABSENT, false, .Ok
+		}
+		v := object_entries(o)[k].value
+		when retain_node {
+			return retain(v), true, .Ok
+		} else {
+			return v, false, .Ok
+		}
+	}
+	if intrinsics.expect(base.kind == .Overlay, false) {
+		v, s := overlay_member(h, base, key)
+		return v, v.kind != .Absent && s == .Ok, s
+	}
+	d := (^Doc_Block)(base.p)
+	if intrinsics.expect(groups_names(d, base.n), false) {
+		v, s := group_member(h, d, tape.Node_Index(base.n), key)
+		return v, v.kind != .Absent && s == .Ok, s
+	}
+	at, p := tape.member(reader(d), tape.Node_Index(base.n), key)
+	if p != .Found {
+		note_presence(h, p)
+		return ABSENT, false, .Ok
+	}
+	t := d.doc.nodes[at]
+	when retain_node {
+		if dv, ok := detach_scalar_node(h, d, at); ok {
+			return dv, true, .Ok
+		}
+		if token_is_direct_node(t) {
+			d.rc += 1
+			return {p = d, n = u32(at), kind = .Node, held = true}, true, .Ok
+		}
+		v, s := node_value(h, d, at)
+		return v, s == .Ok, s
+	} else {
+		if token_is_direct_node(t) {
+			return {p = d, n = u32(at), kind = .Node}, false, .Ok
+		}
+		#partial switch t.kind {
+		case .Null:  return NULL, false, .Ok
+		case .False: return FALSE, false, .Ok
+		case .True:  return TRUE, false, .Ok
+		}
+		v, s := node_value(h, d, at)
+		return v, s == .Ok, s
+	}
 }
 
 // Whether document object `d`'s node `at` reads its repeated names as one member holding an array, as markup does.

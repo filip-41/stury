@@ -359,15 +359,18 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.max_errors > 0 && !is_check && cmd != .Fmt, "--max-errors only applies to check and fmt"},
 		{o.jsonpath && cmd != .Run && !(is_check && has_cf), "--jsonpath can only be used with query execution or check --filter"},
 		{o.sql && cmd != .Run && !(is_check && has_cf), "--sql can only be used with query execution or check --filter"},
+		{o.sq && cmd != .Run && cmd != .Edit && cmd != .Check, "--sq can only be used with query execution, edit, or check"},
+		{o.sq && has_cf, "--sq cannot be combined with check --filter"},
 		{o.xpath && cmd != .Run, "--xpath can only be used with query execution"},
 		{o.css && cmd != .Run, "--css can only be used with query execution"},
 		{len(o.xpath_ns) > 0 && !o.xpath, "--xpath-ns requires --xpath"},
-		{(int(o.jsonpath) + int(o.sql) + int(o.xpath) + int(o.css)) > 1, "--jsonpath, --sql, --xpath, and --css are mutually exclusive"},
+		{(int(o.jsonpath) + int(o.sql) + int(o.sq) + int(o.xpath) + int(o.css)) > 1, "--jsonpath, --sql, --sq, --xpath, and --css are mutually exclusive"},
 		{o.xpath && xc_bad, "--xpath cannot be combined with -n, -R, -s, --seq, --stream, --follow, --sample, --skip-bad, --quarantine, --with, -L, --explain, or --arg variables"},
 		{o.css && xc_bad, "--css cannot be combined with -n, -R, -s, --seq, --stream, --follow, --sample, --skip-bad, --quarantine, --with, -L, --explain, or --arg variables"},
 		{o.sql && o.raw_input, "--sql cannot be combined with --raw-input"},
 		{o.sql && len(o.lib_dirs) > 0, "-L/--library-path cannot be combined with --sql"},
 		{o.null_missing_columns && !o.sql, "--null-missing-columns requires --sql"},
+		{(.Sq_Shadowing_Keywords in o.cli_set) && cmd != .Run && cmd != .Check && cmd != .Edit, "--sq-shadowing-keywords only applies to query execution, check, and edit"},
 		{o.dups == .All && (cmd == .Run || (is_check && has_cf)), "--dups all is not supported in query mode or check --filter (duplicates would be lost); use fmt, check, or edit to preserve them"},
 		{cmd == .Run && o.jsonpath && (o.raw_input && !o.follow), "--jsonpath cannot be combined with -R (except with --follow)"},
 		{cmd == .Run && o.jsonpath && !o.follow && (o.skip_bad || o.quarantine != ""), "--skip-bad and --quarantine cannot be combined with --jsonpath (except with --follow)"},
@@ -379,7 +382,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.compress != .None && (is_check || cmd == .Config || cmd == .Serve || cmd == .Completions), "--compress does not apply to this command"},
 		{o.compress != .None && (o.check || o.diff_preview), "--compress cannot be combined with --check or --diff"},
 		{o.compress == .Auto && !o.in_place, "--compress auto requires --in-place"},
-		{len(o.with_sources) > 0 && cmd != .Run && !(is_check && has_cf), "--with can only be used with query execution or check --filter"},
+		{len(o.with_sources) > 0 && cmd != .Run && !(is_check && has_cf) && !((is_check || cmd == .Edit) && o.sq), "--with can only be used with query execution, check --filter, or --sq"},
 		{len(o.with_sources) > 0 && o.jsonpath, "--with cannot be combined with --jsonpath"},
 		{len(o.with_sources) > 0 && o.stream, "--with cannot be combined with --stream"},
 		{o.canonical_jcs && !is_check, "--canonical-jcs only applies to check"},
@@ -441,7 +444,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	rules2 := [?]Rule{
 		{used_pos_args && !((cmd == .Run && !o.sql && !o.jsonpath && !o.xpath && !o.css) || (cmd == .Edit && !has_edit_patch)), "--args and --jsonargs only apply to jq query and jq edit"},
 		{len(o.redact_paths) > 0 && !is_check && cmd != .Fmt && cmd != .Edit && !is_diff, "--redact only applies to check, fmt, edit, and diff"},
-		{o.in_place && cmd != .Fmt && cmd != .Edit, "--in-place only applies to fmt and edit"},
+		{o.in_place && cmd != .Fmt && cmd != .Edit && !(cmd == .Run && o.sq), "--in-place only applies to fmt, edit, and --sq update"},
 		{o.recursive && cmd != .Fmt && cmd != .Edit, "--recursive only applies to fmt and edit"},
 		{o.recursive && !o.in_place, "--recursive requires --in-place"},
 		{o.yes && cmd != .Fmt && cmd != .Edit, "--yes only applies to fmt and edit"},
@@ -522,7 +525,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			{"-n/--null-input",                       o.null_input,                                                 {.Root, .Check, .Edit}},
 			{"-R/--raw-input",                        o.raw_input,                                                  {.Root, .Check, .Edit}},
 			{"-s/--slurp",                            o.slurp,                                                      {.Root, .Check, .Edit, .Infer}},
-			{"-f/--from-file",                        o.from_file,                                                  {.Root, .Edit} + (Comp_Scopes{.Check} if has_cf else Comp_Scopes{})},
+			{"-f/--from-file",                        o.from_file,                                                  {.Root, .Edit} + (Comp_Scopes{.Check} if (has_cf || o.sq) else Comp_Scopes{})},
 			{"-e/--exit-status",                      o.exit_status,                                                {.Root, .Edit}},
 			{"--stream",                              o.stream,                                                     {.Root, .Edit}},
 			{"--each",                                o.each,                                                       {.Root, .Check}},
@@ -576,15 +579,15 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			}
 		}
 	}
-	filter_from_stdin := o.from_file && ((is_check && o.check_filter == "-") || (!is_check && o.filter == "-"))
+	filter_from_stdin := o.from_file && ((is_check && !o.sq && o.check_filter == "-") || ((!is_check || o.sq) && o.filter == "-"))
 	if filter_from_stdin {
 		if o.schema_file == "-" { return strings.clone("-f - and --schema - cannot both read from standard input", a) }
 		if o.files_from == "-" { return strings.clone("-f - and --files-from - cannot both read from standard input", a) }
-		if !is_check && !o.null_input && len(o.files) == 0 && o.files_from == "" {
+		if (!is_check || o.sq) && !o.null_input && len(o.files) == 0 && o.files_from == "" {
 			return strings.clone("-f - reads the filter from standard input; pass input files or -n/--null-input", a)
 		}
 	}
-	if (cmd == .Run || (cmd == .Edit && !has_edit_patch)) && o.from_file && o.filter == nil {
+	if (cmd == .Run || (cmd == .Edit && !has_edit_patch) || (cmd == .Check && o.sq)) && o.from_file && o.filter == nil {
 		return strings.clone("-f/--from-file requires a filter file path", a)
 	}
 	for p in o.files {
@@ -713,7 +716,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	tail_rules := [?]Rule{
 		{o.quarantine != "" && o.stream && o.stream_errors, "--stream-errors tells a bad record as an event, so --quarantine cannot go with it"},
 		{o.skip_bad && o.stream && o.stream_errors, "--stream-errors with --stream cannot be combined with --skip-bad"},
-		{cmd == .Edit && o.has_to && !has_edit_patch, "edit rewrites each file in its own format, so --to cannot be used"},
+		{cmd == .Edit && o.has_to && !has_edit_patch && !o.sq, "edit rewrites each file in its own format, so --to cannot be used"},
 		{cmd == .Edit && (o.raw || o.join || o.raw0), "--raw-output, --join-output, and --raw-output0 cannot be combined with edit"},
 		{cmd == .Edit && o.color_mode == .Always && !o.diff_preview, "--color-output with edit requires --diff"},
 		{cmd == .Edit && o.null_input, "--null-input cannot be combined with edit"},

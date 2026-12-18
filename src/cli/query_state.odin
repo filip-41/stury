@@ -500,6 +500,35 @@ shared_query_finish_jq_session :: proc(sh: ^Shared_Query_State, o: ^Options, cfg
 	zone_cache_init(&sh.zones, sh.locked_alloc)
 }
 
+
+@(private)
+shared_query_init_sq :: proc(
+	o: ^Options,
+	cfg: ^Render_Config,
+	prog: ^stury.Sq_Program,
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> (sh: ^Shared_Query_State, err: string) {
+	balloc: runtime.Allocator
+	sh, balloc = shared_query_alloc_base(o, cfg, osink, stderr_w, alloc)
+	if verr := preload_shared_vars(sh, o, alloc); verr != "" {
+		shared_query_destroy_uninit(sh, alloc)
+		return nil, verr
+	}
+	if perr := preload_shared_pos(sh, o, alloc); perr != "" {
+		shared_query_destroy_uninit(sh, alloc)
+		return nil, perr
+	}
+	scfg := base_session_config(sh, o, balloc)
+	scfg.vars = sh.cli_vars
+	scfg.pos = sh.cli_pos
+	scfg.sq_slurp = o.slurp
+	scfg.fast_json = fast_json_mode_of(o, cfg)
+	stury.session_init_sq(&sh.session, prog, scfg, alloc)
+	return sh, ""
+}
+
 @(private)
 shared_query_init_jq :: proc(o: ^Options, cfg: ^Render_Config, prog: ^jq.Program, plan: ^jq.Plan, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> (sh: ^Shared_Query_State, err: string) {
 	balloc: runtime.Allocator

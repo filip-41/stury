@@ -20,7 +20,7 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR file ]
 [\-L
 .IR dir ]
-[\-\-seq] [\-\-stream] [\-\-stream\-errors] [\-\-repl] [\-\-jsonpath|\-\-sql|\-\-xpath [\-\-xpath\-ns
+[\-\-seq] [\-\-stream] [\-\-stream\-errors] [\-\-repl] [\-\-jsonpath|\-\-sql|\-\-sq [\-\-sq\-shadowing\-keywords \fImode\fR]|\-\-xpath [\-\-xpath\-ns
 .IR p=uri ]...|\-\-css]
 [\-\-from
 .IR format ]
@@ -132,6 +132,28 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .I file
 [...]
 .br
+.B stury check
+\-\-sq
+(\fIfilter\fR | \-f \fIfile\fR)
+[\-\-sq\-shadowing\-keywords
+.IR mode ]
+[\-\-arg
+.IR name " " value ] [\-\-with
+.IR name=[format:]path ]
+[\-\-from
+.IR format ]
+[\-\-max\-errors
+.IR n ]
+[\-\-report lines|json|sarif|github|gitlab|junit]
+[\-\-baseline
+.IR file |\-\-update\-baseline
+.IR file ]
+[\-\-no\-baseline] [\-\-baseline\-root
+.IR dir ]
+[\-\-explain\-config]
+[\fIbudget options\fR]
+[\fIfile\fR...]
+.br
 .B stury fmt
 [\-\-from
 .IR format ]
@@ -157,6 +179,17 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR file ]
 [\-\-no\-ignore] [\-\-threads
 .IR n ]
+[\fIfile\fR...]
+.br
+.B stury edit
+\-\-sq
+[\-i|\-\-in\-place|\-\-check|\-d|\-\-diff]
+[\-\-sq\-shadowing\-keywords
+.IR mode ]
+[\-\-arg
+.IR name " " value ] [\-\-with
+.IR name=[format:]path ]
+(\-f \fIfile\fR | \fIexpr\fR)
 [\fIfile\fR...]
 .br
 .B stury edit
@@ -331,13 +364,13 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .I infer|sample|odin|check|diff
 .br
 .B stury help
-.I sql|jsonpath|xpath|css|json|csv|yaml|xml|html|toml|columnar|sheet
+.I sql|sq|jsonpath|xpath|css|json|csv|yaml|xml|html|toml|columnar|sheet
 .br
 .B stury
 \-h | \-\-help | \-V | \-\-version | \-\-build\-configuration
 .SH DESCRIPTION
 .B stury
-evaluates jq 1.8.2 filters, stateless SQL queries, RFC 9535 JSONPath
+evaluates jq 1.8.2 filters, Stury Query (\fBsq\fR) programs, stateless SQL queries, RFC 9535 JSONPath
 queries, W3C XPath 1.0 queries, and CSS selector queries over JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON text sequences,
 CSV, TSV, plain DSV, TOML (1.0 and 1.1, defaulting to 1.1), dotenv, INI, HCL, YAML 1.2,
 XML 1.0, HTML5, CBOR, MessagePack, Apache Arrow IPC, Apache Parquet,
@@ -407,11 +440,29 @@ supports \fB\-f\fR, \fB\-n\fR, \fB\-s\fR, \fB\-R\fR, \fB\-\-from\fR,
 \fB\-\-no\-header\fR, \fB\-\-infer\fR, \fB\-\-max\-errors\fR,
 \fB\-\-baseline\fR/\fB\-\-update\-baseline\fR, and
 \fB\-\-report lines|json|sarif|github|gitlab|junit\fR).
+\fB\-\-sq\fR cannot be combined with \fBcheck \-\-filter\fR; use standalone
+\fBstury check \-\-sq\fR \fBcheck { ... }\fR rules instead.
 Pass \fB\-\-baseline\fR \fIfile\fR to suppress findings matching
 line\-independent SHA\-256 fingerprints recorded by
 \fB\-\-update\-baseline\fR \fIfile\fR.
 Syntax errors exit 5; valid syntax failing the schema exits 1; schema
 or baseline load/compile errors exit 2.
+With \fB\-\-sq\fR and a check program (inline \fIfilter\fR or
+\fB\-f\fR \fIrules.sq\fR, where relative \fBsource\fR paths resolve against the
+\fB.sq\fR script's directory; explicit \fBcheck { ... }\fR wrappers are optional so
+shape\-only programs, unwrapped \fBassert\fR/\fBwarn\fR/\fBfor\fR statements,
+and plain boolean expressions work directly), evaluates \fBshape\fR contracts
+and \fBassert\fR/\fBwarn\fR rules against
+each input — iterating record by record on framed streams (NDJSON, \fB\-\-seq\fR,
+multi\-doc YAML \fB\-\-\-\fR, CBOR/MessagePack sequences) with file\-accurate
+line/column/offset provenance (or slurping records under \fB\-s\fR) — and reports
+findings through the shared check/baseline/report pipeline
+(\fB\-\-report lines|json|sarif|github|gitlab|junit\fR, \fB\-\-baseline\fR,
+\fB\-\-update\-baseline\fR, \fB\-\-no\-baseline\fR, \fB\-\-baseline\-root\fR,
+\fB\-\-max\-errors\fR, \fB\-\-explain\-config\fR); \fBassert\fR failures emit
+\fBsq.check\fR errors (exit 1) and \fBwarn\fR failures emit \fBsq.warning\fR
+warnings (exit 0 without errors).
+Supports \fB\-\-sq\-shadowing\-keywords\fR \fImode\fR to configure shadowing policy.
 .TP
 .B fmt
 Reformats inputs or transcodes them with \fB\-\-to\fR.
@@ -430,9 +481,21 @@ multiple documents on stdout; use \fB\-i\fR/\fB\-\-in\-place\fR to format
 multiple files.
 .TP
 .B edit
-Applies a jq filter to each input and splices changes back into the
-original bytes, preserving untouched formatting, key/number spellings, and
-comments.
+Applies a jq filter (or, with \fB\-\-sq\fR, a Stury Query \fBupdate { ... }\fR
+block) to each input and splices changes back into the original
+bytes, preserving untouched formatting, key/number spellings, and comments.
+With \fB\-\-sq\fR, the snapshot update overlay (\fBset\fR, \fBdrop\fR,
+\fBrename\fR, \fBinsert\fR, \fBappend\fR, \fBprepend\fR, \fBmove\fR,
+\fBmerge\fR; explicit \fBupdate { ... }\fR wrappers are optional under
+\fBedit \-\-sq\fR) commits only changed regions across single\-document files
+and framed streams (NDJSON, \fB\-\-seq\fR, multi\-doc YAML \fB\-\-\-\fR,
+concatenated JSON, and CBOR/MessagePack sequences, preserving \fB\-\-\-\fR
+separators and untouched record bytes); supports \fB\-i\fR/\fB\-\-in\-place\fR,
+\fB\-\-arg\fR/\fB\-\-argjson\fR, and \fB\-\-with\fR
+(\fBstury edit \-\-sq [\-i|\-\-in\-place] [\-\-arg/\-\-with] \fIexpr\fR [\fIfile\fR...]).
+\fB\-f\fR \fIquery.sq\fR reads the program from a file (resolving relative
+\fBsource\fR paths against the \fB.sq\fR script's directory) and selects \fBsq\fR from
+the \fB.sq\fR extension when no mode flag is given.
 Single\-document formats require exactly one output; multi\-document streams
 (YAML \fB\-\-\-\fR, concatenated JSON/JSONC/JSON5, CBOR/MessagePack) enforce
 a 1\-to\-1 document invariant (use \fB\-\-doc\-where\fR \fIexpr\fR to select
@@ -556,7 +619,7 @@ to standard output, dynamically including all formats and options.
 .B help \fR[\fIsubcommand\fR]
 Prints top\-level, per\-subcommand, \fBschema\fR subverb, query-mode, or
 format usage (\fBstury help schema \fIinfer|sample|odin|check|diff\fR;
-\fBstury help sql|jsonpath|xpath|css|json|csv|yaml|xml|html|toml|columnar|sheet\fR), wrapped to
+\fBstury help sql|sq|jsonpath|xpath|css|json|csv|yaml|xml|html|toml|columnar|sheet\fR), wrapped to
 \fB$COLUMNS\fR or terminal width (default 80).
 .SH OPTIONS
 Single\-argument long options accept both \fB\-\-opt value\fR and
@@ -655,7 +718,7 @@ than arbitrary single\-document input streaming.
 .B \-\-jsonpath
 Evaluate an RFC 9535 JSONPath query (default \fB$\fR) instead of a jq
 filter.
-Cannot combine with \fB\-\-with\fR or \fB\-\-sql\fR.
+Cannot combine with \fB\-\-with\fR, \fB\-\-sql\fR, or \fB\-\-sq\fR.
 .TP
 .B \-\-sql
 Evaluate a read\-only, in\-memory stateless SQL subset for joining and
@@ -669,15 +732,44 @@ window functions \fBOVER (...)\fR including \fBPERCENT_RANK\fR and
 correlated/scalar/\fBIN\fR/\fBEXISTS\fR
 subqueries, \fBORDER BY\fR, \fBLIMIT\fR/\fBOFFSET\fR, \fBDESCRIBE\fR/\fBSUMMARIZE\fR,
 SQL 3\-valued \fBNULL\fR, and
-\fB~jq\fR/\fB~jsonpath\fR/\fB~css\fR/\fB~xpath\fR/\fB~sql\fR embeds).
+\fB~jq\fR/\fB~jsonpath\fR/\fB~css\fR/\fB~xpath\fR/\fB~sql\fR/\fB~sq\fR embeds,
+in quoted \fB~sq("...")\fR, raw\-brace \fB~sq{ ... }\fR, or hash\-delimited
+\fB~sq#{ ... }#\fR/\fB~sq##{ ... }##\fR form).
 No spill\-to\-disk and no native \fBDECIMAL\fR or \fBTIMESTAMP\fR types
 (dates/times are ISO\-8601 strings compared lexicographically; use
 \fBEPOCH_SECONDS(col)\fR to compare mixed timezones by instant;
 \fBCAST(... AS INT)\fR rounds floats to nearest integer per
 DuckDB/PostgreSQL semantics; and use DuckDB for heavy analytics).
-Cannot combine with \fB\-\-jsonpath\fR, \fB\-\-xpath\fR, \fB\-\-css\fR, \fB\-\-stream\fR,
+Cannot combine with \fB\-\-jsonpath\fR, \fB\-\-sq\fR, \fB\-\-xpath\fR, \fB\-\-css\fR, \fB\-\-stream\fR,
 \fB\-\-raw\-input\fR, \fB\-\-each\fR, or non\-query subcommands other than
 \fBcheck \-\-filter\fR.
+.TP
+.B \-\-sq
+Evaluate a Stury Query (\fBsq\fR) program over the input (default
+\fBinput\fR). Supports expressions, \fBfor\fR/\fBgroup\fR/join blocks,
+\fBmatch\fR (\fBor\fR\-patterns and guards), destructuring \fBlet\fR,
+polymorphic/overloaded \fBdef\fR, data\-first \fB|\fR pipes (postfix RHS
+and sequence auto\-map), \fBwith\fR fact annotations, lossless \fBupdate { ... }\fR
+blocks via \fBstury edit \-\-sq\fR, declarative \fBcheck { ... }\fR blocks
+via \fBstury check \-\-sq\fR, universal pattern \fBsearch\fR, and shared
+\fBsnake_case\fR builtins. Host bindings \fBinput\fR, \fBinputs\fR,
+\fBargs\fR (from \fB\-\-arg\fR/\fB\-\-argjson\fR), and \fBsources\fR (from
+\fB\-\-with\fR) are prebound. Passing a \fB.sq\fR file to \fB\-f\fR selects
+\fBsq\fR. Supports \fB\-\-where\fR, \fB\-\-path\-out\fR, \fB\-\-each\fR,
+\fB\-s\fR/\fB\-\-slurp\fR, and multi\-file inputs. Mutually exclusive with
+\fB\-\-jsonpath\fR, \fB\-\-sql\fR, \fB\-\-xpath\fR, and \fB\-\-css\fR.
+See \fIdocs/sq/README.md\fR for the full language guide.
+.TP
+.B \-\-sq\-shadowing\-keywords \fImode\fR
+Under \fB\-\-sq\fR (including \fBedit \-\-sq\fR and \fBcheck \-\-sq\fR) as well as
+embedded \fB~sq{...}\fR inside jq or \fB\-\-sql\fR,
+set the policy for bindings shadowing builtins or contextual keywords:
+\fBwarn\fR (default: silent on contextual keywords, warn on builtins),
+\fBdisabled\fR (silent on all shadows; calling a shadowed builtin still errors),
+\fBenforce\fR (compile error on builtins, exit 3), or
+\fBstrict\-enforce\fR (compile error on both builtins and contextual keywords, exit 3).
+Also configurable via \fIsq_shadowing_keywords\fR under \fI[defaults]\fR in
+\fIstury.toml\fR.
 .TP
 .B \-\-null\-missing\-columns
 Under \fB\-\-sql\fR, treat a missing column as \fBNULL\fR instead of failing.
@@ -686,7 +778,7 @@ Unknown tables always error; bind them with \fB_\fR/\fBinput\fR or
 .TP
 .B \-\-no\-file\-refs
 Disable SQL quoted file URI table loads (\fBFROM 'file.json'\fR) in direct
-\fB\-\-sql\fR and embedded \fB~sql(...)\fR.
+\fB\-\-sql\fR and embedded \fB~sql(...)\fR, as well as \fBsource\fR file paths under \fB\-\-sq\fR.
 .TP
 \fB\-\-sample\fR \fIn\fR, \fB\-\-seed\fR \fIn\fR
 Uniformly reservoir\-sample \fIn\fR records (\fIn\fR >= 1) in original input
@@ -701,24 +793,25 @@ Cannot combine with \fB\-\-where\fR or \fB\-\-path\-out\fR.
 .B \-\-xpath\fR, \fB\-\-xpath\-ns \fIprefix=uri\fR
 Evaluate a W3C XPath 1.0 query over XML, HTML, or any parsed document.
 \fB\-\-xpath\-ns\fR (repeatable) binds namespace prefixes.
-Mutually exclusive with \fB\-\-jsonpath\fR, \fB\-\-sql\fR, and \fB\-\-css\fR.
+Mutually exclusive with \fB\-\-jsonpath\fR, \fB\-\-sql\fR, \fB\-\-sq\fR, and \fB\-\-css\fR.
 .TP
 .B \-\-css
 Evaluate a CSS selector query with optional \fBpup\fR\-style display specifiers
 (\fBtext{}\fR, \fBattr{name}\fR, \fBjson{}\fR, \fBhtml{}\fR) over HTML or XML.
-Mutually exclusive with \fB\-\-jsonpath\fR, \fB\-\-sql\fR, and \fB\-\-xpath\fR.
+Mutually exclusive with \fB\-\-jsonpath\fR, \fB\-\-sql\fR, \fB\-\-sq\fR, and \fB\-\-xpath\fR.
 .TP
 .BI \-\-with " name=[format:]path"
 Load an auxiliary file into jq variable \fB$name\fR (bringing join helpers
-into scope) or SQL table \fBname\fR.
+into scope), SQL table \fBname\fR, or \fBsq\fR source \fBsources.name\fR
+(also addressable through \fBsource name = '...'\fR).
 May be repeated.
 .TP
 .B \-\-where
 Prefix each output value with its source provenance (\fIfile:line:col: \fR
 for text formats, \fIfile:byte N: \fR for binary formats, plus the
 normalized path under \fB\-\-jsonpath\fR).
-Supported across all five query modes (\fBjq\fR, \fB\-\-jsonpath\fR,
-\fB\-\-sql\fR, \fB\-\-xpath\fR, \fB\-\-css\fR); computed values fall back to
+Supported across all query modes (\fBjq\fR, \fB\-\-jsonpath\fR,
+\fB\-\-sql\fR, \fB\-\-sq\fR, \fB\-\-xpath\fR, \fB\-\-css\fR); computed values fall back to
 record\-level origin (\fIfile:line:col (computed): \fR) with an
 \fB\-\-explain\fR fallback note.
 Refused with \fB\-\-sample\fR, \fB\-\-repl\fR, and non\-JSON \fB\-\-to\fR
@@ -726,7 +819,9 @@ targets.
 .TP
 .BI \-\-path\-out " jq|jsonpath|xpath|css"
 Emit each matched value's origin path in the chosen query dialect,
-standalone or combined with \fB\-\-where\fR, across all five query modes.
+standalone or combined with \fB\-\-where\fR, across all query modes
+(\fBjq\fR, \fB\-\-jsonpath\fR, \fB\-\-sql\fR, \fB\-\-sq\fR, \fB\-\-xpath\fR,
+\fB\-\-css\fR).
 Refused with \fB\-\-sample\fR, \fB\-\-repl\fR, and non\-JSON \fB\-\-to\fR
 targets.
 .TP
@@ -741,7 +836,7 @@ output before waiting.
 Implies \fB\-\-unbuffered\fR and \fB\-\-skip\-bad\fR.
 .TP
 .B \-\-repl
-Interactive TTY\-gated pipeline REPL for \fBjq\fR, \fB\-\-jsonpath\fR, and
+Interactive TTY\-gated pipeline REPL for \fBjq\fR, \fB\-\-sq\fR, \fB\-\-jsonpath\fR, and
 \fB\-\-sql\fR filters over piped or file input with raw\-mode line editing and an
 in\-session compile cache, supporting \fB:mode\fR, \fB:raw\fR, \fB:compact\fR,
 \fB:history\fR, \fB:save\fR, \fB:more\fR, \fB:explain\fR, \fB:analyze\fR,
@@ -779,7 +874,8 @@ honoured.
 .BI \-\-filter " expr"
 In \fBcheck\fR with \fB\-\-schema\fR, statically
 check a jq filter, stateless SQL query (\fB\-\-sql\fR), or RFC 9535 JSONPath
-(\fB\-\-jsonpath\fR) against the schema without reading input files
+(\fB\-\-jsonpath\fR) query against the schema
+without reading input files
 (\fB\-\-filter \-f\fR \fIfile\fR, \fB\-\-filter \-\-from\-file\fR \fIfile\fR,
 or \fB\-f \-\-filter\fR \fIfile\fR reads the filter from a file or \fB\-\fR).
 .TP
@@ -1011,6 +1107,8 @@ to override the path root for baselines and CI reports, \fB\-\-explain\-config\f
 When a config is loaded and stdin is a terminal or \fI/dev/null\fR,
 \fBstury check\fR, \fBstury fmt \-\-check\fR, and \fBstury fmt \-\-diff\fR
 walk \fI.\fR automatically while piped stdin still validates stdin.
+Setting \fIsq_shadowing_keywords = "disabled"|"warn"|"enforce"|"strict-enforce"\fR under \fI[defaults]\fR configures
+\fB\-\-sq\-shadowing\-keywords\fR project\-wide for all \fBsq\fR invocations.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -1028,7 +1126,7 @@ Usage error, invalid option combination, unreadable file, schema compile
 failure, binary output to a terminal, or I/O write error.
 .TP
 .B 3
-jq, JSONPath, SQL, XPath, or CSS compile error.
+jq, JSONPath, SQL, Stury Query (\fBsq\fR), XPath, or CSS compile error.
 .TP
 .B 4
 No output produced under \fB\-e\fR.
@@ -1058,6 +1156,17 @@ Evaluate an RFC 9535 JSONPath query with source provenance:
 .RS
 .EX
 stury \-\-jsonpath \-\-where '$.items[?@.ok].id' data.yaml
+.EE
+.RE
+.PP
+Evaluate a Stury Query program with \fBsq\fR:
+.PP
+.RS
+.EX
+stury \-\-sq 'for s in input.services { where s.enabled; yield s.name }' services.yaml
+stury edit \-\-sq \-\-in\-place 'update { set input.replicas = 3 }' deploy.yaml
+stury check \-\-sq 'check { assert input.port > 0 else "bad port" }' server.toml
+stury check \-\-sq \-f rules.sq \-\-max\-errors 10 \-\-report json server.toml
 .EE
 .RE
 .PP
@@ -1155,4 +1264,4 @@ Regular expressions use stury's Oniguruma\-compatible engine with Unicode
 .UR https://github.com/filip\-41/stury
 stury repository and documentation
 .UE
-(\fIdocs/cli.md\fR, \fIdocs/guide.md\fR, \fIdocs/capi.md\fR)
+(\fIdocs/cli.md\fR, \fIdocs/sq/README.md\fR, \fIdocs/native.md\fR, \fIdocs/guide.md\fR, \fIdocs/capi.md\fR)

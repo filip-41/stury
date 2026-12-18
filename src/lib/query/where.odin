@@ -12,7 +12,7 @@ import "stury:lib/ops/edit"
 value_doc_origin :: #force_inline proc "contextless" (v: Value, allow_synthetic := false) -> (d: ^Doc_Block, at: tape.Node_Index, ok: bool) {
 	if v.kind == .Node {
 		d = (^Doc_Block)(v.p)
-		if !allow_synthetic && d.flags & BLOCK_SYNTHETIC != 0 {
+		if d == nil || (!allow_synthetic && d.flags & BLOCK_SYNTHETIC != 0) {
 			return nil, tape.NO_NODE, false
 		}
 		return d, tape.Node_Index(v.n), true
@@ -20,6 +20,9 @@ value_doc_origin :: #force_inline proc "contextless" (v: Value, allow_synthetic 
 	if v.kind == .Overlay {
 		ob := (^Overlay_Block)(v.p)
 		if ob != nil && ob.doc_block != nil {
+			if !allow_synthetic && ob.synthetic {
+				return nil, tape.NO_NODE, false
+			}
 			if n, nok := edit.get_node_by_idx(ob.ov, v.n); nok && n.base != tape.NO_NODE {
 				d = ob.doc_block
 				if !allow_synthetic && d.flags & BLOCK_SYNTHETIC != 0 {
@@ -53,7 +56,7 @@ value_origin_doc :: #force_inline proc "contextless" (v: Value) -> (doc: ^tape.D
 	return nil, tape.NO_NODE, false
 }
 
-@(private = "file")
+@(private)
 value_fact_origin :: #force_inline proc "contextless" (v: Value) -> (d: ^Doc_Block, fact_idx: u32, ok: bool) {
 	if (v.kind == .String || v.kind == .Bytes) && v.held {
 		sb := (^Str_Block)(block_of(v))
@@ -108,7 +111,7 @@ value_origin_path :: proc(h: ^Heap, v: Value, out: ^tape.Node_Path, count_siblin
 	if out == nil {
 		return false, nil
 	}
-	alloc := out.allocator if out.allocator.procedure != nil else (h.allocator if h != nil else context.allocator)
+	alloc := out.allocator if out.allocator.procedure != nil else (heap_allocator(h) if h != nil else context.allocator)
 	if d, at, from_doc := value_doc_origin(v); from_doc {
 		return tape.node_path(&d.doc, at, out, alloc, count_siblings = count_siblings, group_same_keys = d.flags & BLOCK_GROUPS_NAMES != 0)
 	}

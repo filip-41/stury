@@ -92,6 +92,15 @@ jq_avail_callbacks :: proc "contextless" (plan: ^jq.Plan, compact_collect := fal
 	return jq_avail_from_flags(&plan.contract, has_each, has_tail, has_pred, compact_collect)
 }
 
+@(private = "file")
+plan_needs_pred_eval :: proc "contextless" (plan: ^query.Plan, include_first_if := false) -> bool {
+	if plan == nil { return false }
+	fold := &plan.hints.fold
+	return (plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional)) ||
+		(fold.kind == .Count_If && !query.conditional_has_fast_pred(fold.pred)) ||
+		(include_first_if && fold.kind == .First_If && !query.conditional_has_fast_pred(fold.pred))
+}
+
 sql_avail_callbacks :: proc "contextless" (prog: ^Sql_Program, plan: ^query.Plan) -> engine.Avail_Callbacks {
 	avail := engine.AVAIL_EVAL_ONLY
 	if prog != nil && prog.doc_plan.hints.split.kind == .Stream {
@@ -99,14 +108,27 @@ sql_avail_callbacks :: proc "contextless" (prog: ^Sql_Program, plan: ^query.Plan
 	}
 	if plan != nil {
 		fold := &plan.hints.fold
-		if fold.kind == .Count || fold.kind == .Count_If {
-			avail += {.Emit_Total}
-		}
-		need_pred := (plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional)) ||
-			(fold.kind == .Count_If && !query.conditional_has_fast_pred(fold.pred))
-		if need_pred {
-			avail += {.Eval_Pred}
-		}
+		if fold.kind == .Count || fold.kind == .Count_If { avail += {.Emit_Total} }
+		if plan_needs_pred_eval(plan) { avail += {.Eval_Pred} }
+	}
+	return avail
+}
+
+sq_avail_callbacks :: proc "contextless" (prog: ^Sq_Program, plan: ^query.Plan) -> engine.Avail_Callbacks {
+	_ = prog
+	avail := engine.AVAIL_EVAL_ONLY
+	if plan == nil { return avail }
+	fold := &plan.hints.fold
+	split := &plan.hints.split
+	if fold.kind == .First || fold.kind == .Last || fold.kind == .Index || fold.kind == .First_If ||
+		split.kind == .Stream || split.kind == .Collect || split.kind == .Length {
+		avail += {.Eval_Each}
+	}
+	if fold.kind == .Count || fold.kind == .Count_If || split.kind == .Length {
+		avail += {.Emit_Total}
+	}
+	if plan_needs_pred_eval(plan, include_first_if = true) {
+		avail += {.Eval_Pred}
 	}
 	return avail
 }
@@ -131,6 +153,8 @@ session_avail_callbacks :: proc "contextless" (s: ^Query_Session, plan: ^query.P
 		return sql_avail_callbacks(s.sql_prog, plan)
 	case .Jq:
 		return jq_avail_from_flags(plan, s.each_prog != nil, s.tail_prog != nil, s.pred_prog != nil, compact_collect)
+	case .Sq:
+		return sq_avail_callbacks(s.sq_prog, plan)
 	}
 	return engine.AVAIL_EVAL_ONLY
 }
@@ -240,6 +264,22 @@ session_make_exec_opts :: proc(
 			eopts.coalesce_emit = false
 		}
 
+	case .Sq:
+		sp_hint := &plan.hints.split if plan != nil else nil
+		avail := sq_avail_callbacks(s.sq_prog, plan)
+		sq_need_each := .Eval_Each in avail
+		sq_need_total := .Emit_Total in avail
+		sq_need_pred := .Eval_Pred in avail
+		eopts.eval = session_eval_sq_doc
+		eopts.eval_each = session_eval_sq_each if sq_need_each else nil
+		eopts.eval_each_ctx = worker if sq_need_each else nil
+		eopts.emit_total = session_emit_total if sq_need_total else nil
+		eopts.pred_eval = session_eval_sq_pred if sq_need_pred else nil
+		eopts.pred_ctx = s if sq_need_pred else nil
+		eopts.pred_eval_worker = session_eval_sq_pred_worker if (sq_need_pred && !opts.disable_workers) else nil
+		eopts.fast_json = s.fast_json if sq_program_is_identity(s.sq_prog) else .None
+		eopts.fast_json_each = s.fast_json if (sp_hint != nil && sp_hint.kind == .Stream && !sp_hint.has_each) else .None
+
 	case .Jq:
 		sp_hint := &plan.hints.split if plan != nil else nil
 		fold_hint := &plan.hints.fold if plan != nil else nil
@@ -249,7 +289,7 @@ session_make_exec_opts :: proc(
 		eopts.eval_each = session_eval_jq_each if s.each_prog != nil else nil
 		eopts.eval_each_ctx = worker if s.each_prog != nil else nil
 		eopts.eval_each_count = session_eval_jq_each_count if has_count else nil
-		eopts.emit_total = session_emit_jq_total if has_total else nil
+		eopts.emit_total = session_emit_total if has_total else nil
 		eopts.pred_eval = session_eval_jq_pred if s.pred_prog != nil else nil
 		eopts.pred_ctx = s if s.pred_prog != nil else nil
 		eopts.pred_eval_worker = session_eval_jq_pred_worker if (s.pred_prog != nil && !opts.disable_workers) else nil
@@ -381,6 +421,34 @@ sql_limit_has_partial_offset :: proc "contextless" (s: ^Query_Session, plan: ^qu
 	return s.sql_prog != nil && s.sql_prog.stmt != nil && s.sql_prog.stmt.has_offset && s.sql_prog.stmt.offset > 0 && plan != nil && plan.main.mode == .Partial
 }
 
+@(private = "file")
+exec_sq_raw_only :: proc(
+	worker: ^Query_Worker,
+	finputs: []engine.File_Input,
+	base_file_idx: int,
+	opts: Session_Exec_Options,
+) -> (res: engine.Exec_Result) {
+	for fi, fidx in finputs {
+		t_eval := engine.stats_tick_now() if opts.stats != nil else {}
+		meta := engine.Record_Meta{file_index = base_file_idx + fidx, file_path = fi.path}
+		ee := session_eval_sq_value(worker, query.NULL, false, meta, opts.emit, raw_source = string(fi.src))
+		res.emitted += worker.out_count
+		res.records += 1
+		if opts.stats != nil {
+			opts.stats.eval_ms += engine.stats_tick_ms(t_eval)
+			opts.stats.bytes_in += u64(len(fi.src))
+			opts.stats.bytes_scanned += u64(len(fi.src))
+			opts.stats.records_scanned += 1
+			if worker.out_count > 0 { opts.stats.records_matched += 1 }
+		}
+		if ee != .None {
+			res.err = ee
+			return res
+		}
+	}
+	return res
+}
+
 // Executes a planned query over `src`.
 session_execute_bytes :: proc(
 	s: ^Query_Session,
@@ -398,6 +466,10 @@ session_execute_bytes :: proc(
 		s.merge.cancelled = true
 		sync.mutex_unlock(&s.merge_lock)
 		return {err = .Stopped}
+	}
+	if s.lang == .Sq && s.sq_prog != nil && s.sq_prog.raw_only {
+		single := [1]engine.File_Input{{src = src, path = opts.file_path}}
+		return exec_sq_raw_only(worker, single[:], opts.file_index, opts)
 	}
 	eff_dec := dec^
 	eff_opts := opts
@@ -466,6 +538,9 @@ session_execute_files :: proc(
 		s.merge.cancelled = true
 		sync.mutex_unlock(&s.merge_lock)
 		return {err = .Stopped}
+	}
+	if s.lang == .Sq && s.sq_prog != nil && s.sq_prog.raw_only {
+		return exec_sq_raw_only(worker, finputs, 0, opts)
 	}
 	eff_route := route_opts
 	eff_opts := opts

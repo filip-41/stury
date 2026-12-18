@@ -298,14 +298,10 @@ index_keys :: proc(h: ^Heap, o: ^Object_Block) -> Status #no_bounds_check {
 	seed := h.seed
 	slots_bytes := u64(count) * size_of(u32)
 	bytes := slots_bytes + (u64(size_of(u64)) if seed != 0 else 0)
-	if h.limit != 0 && h.used + bytes > h.limit {
-		return fail_memory(h)
-	}
-	mem, err := runtime.mem_alloc(int(bytes), align_of(u64) if seed != 0 else align_of(u32), h.allocator)
+	mem, err := runtime.mem_alloc(int(bytes), align_of(u64) if seed != 0 else align_of(u32), heap_allocator(h))
 	if err != nil {
 		return fail_memory(h)
 	}
-	h.used += bytes
 	if seed != 0 {
 		(^u64)(uintptr(raw_data(mem)) + uintptr(slots_bytes))^ = seed
 	}

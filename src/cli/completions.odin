@@ -76,6 +76,7 @@ Comp_Val :: enum u8 {
 	Decompress,
 	Encoding,
 	Path_Out,
+	Sq_Shadowing,
 	Pair_Any,  // arity 2: NAME VALUE
 	Pair_File, // arity 2: NAME FILE
 }
@@ -147,6 +148,8 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"jsonargs",        "",  "Remaining arguments as JSON array", .None, {.Root, .Edit}, .Query, "", false, false},
 	{"jsonpath",        "",  "Evaluate filter as RFC 9535 JSONPath", .None, {.Root, .Check}, .Query, "", false, false},
 	{"sql",             "",  "Evaluate filter as stateless SQL", .None, {.Root, .Check}, .Query, "", false, false},
+	{"sq",              "",  "Evaluate filter as Stury Query (sq)", .None, {.Root, .Check, .Edit}, .Query, "", false, false},
+	{"sq-shadowing-keywords", "", "sq keyword/builtin shadowing policy (disabled, warn, enforce, strict-enforce)", .Sq_Shadowing, {.Root, .Check, .Edit}, .Query, "", false, false},
 	{"null-missing-columns", "", "Treat missing SQL columns as NULL instead of errors", .None, {.Root, .Check}, .Query, "", false, false},
 	{"xpath",           "",  "Evaluate filter as W3C XPath 1.0", .None, {.Root}, .Query, "", false, false},
 	{"xpath-ns",        "",  "Bind XML namespace prefix=uri for --xpath", .Any, {.Root}, .Query, "<p=uri>", true, false},
@@ -388,6 +391,7 @@ Comp_Domains :: struct {
 	decompress:        string,
 	encodings:         string,
 	path_outs:         string,
+	sq_shadowings:     string,
 	shells:            string,
 	subcmds:           string,
 	subcmds_pat:       string,
@@ -436,6 +440,7 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 		decompress        = strings.join(DECOMPRESS_CHOICES[:], " ", alloc),
 		encodings         = strings.join(ENCODING_CHOICES[:], " ", alloc),
 		path_outs         = strings.join(PATH_OUT_CHOICES[:], " ", alloc),
+		sq_shadowings     = strings.join(SQ_SHADOWING_CHOICES[:], " ", alloc),
 		shells            = strings.join(SHELL_CHOICES[:], " ", alloc),
 		subcmds           = join_cmd_names(COMP_SUBCOMMANDS[:], ' ', alloc),
 		subcmds_pat       = join_cmd_names(COMP_SUBCOMMANDS[:], '|', alloc),
@@ -447,7 +452,7 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 		for s in ([?]string{
 			dom.from_fmts, dom.to_fmts, dom.reports,
 			dom.compats, dom.xml_arrays, dom.xml_mixed, dom.yaml_schemas, dom.out_yaml_schemas,
-			dom.dups, dom.drafts, dom.compress, dom.decompress, dom.encodings, dom.path_outs, dom.shells,
+			dom.dups, dom.drafts, dom.compress, dom.decompress, dom.encodings, dom.path_outs, dom.sq_shadowings, dom.shells,
 			dom.subcmds, dom.subcmds_pat, dom.sverbs, dom.sverbs_pat, dom.help_topics,
 		}) { delete(s, alloc) }
 	}

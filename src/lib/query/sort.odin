@@ -8,19 +8,44 @@ import "stury:lib/core/tape"
 
 @(require_results)
 hash :: proc(h: ^Heap, v: Value) -> (res: u64, status: Status) #no_bounds_check {
-	return hash_seeded(h, v, h.seed)
+	return hash_seeded_with(h, v, h.seed, Key_Mode{})
+}
+
+// Compile-time-specialized structural hash parameterized by `Key_Mode`.
+@(require_results)
+hash_with :: #force_inline proc(h: ^Heap, v: Value, $mode: Key_Mode) -> (res: u64, status: Status) #no_bounds_check {
+	return hash_seeded_with(h, v, h.seed, mode)
+}
+
+// Runtime-dispatched structural hash parameterized by `Key_Mode`.
+@(require_results)
+hash_mode :: proc(h: ^Heap, v: Value, mode: Key_Mode) -> (res: u64, status: Status) #no_bounds_check {
+	return hash_seeded_mode(h, v, h.seed, mode)
 }
 
 @(private, require_results)
 hash_seeded :: #force_inline proc(h: ^Heap, v: Value, seed: u64) -> (res: u64, status: Status) #no_bounds_check {
-	if t := type_of(v); t != .Array && t != .Object {
-		return hash_scalar(v, seed), .Ok
+	return hash_seeded_with(h, v, seed, Key_Mode{})
+}
+
+@(private, require_results)
+hash_seeded_mode :: proc(h: ^Heap, v: Value, seed: u64, mode: Key_Mode) -> (res: u64, status: Status) #no_bounds_check {
+	if .Temporal in mode {
+		return hash_seeded_with(h, v, seed, Key_Mode{.Temporal})
 	}
-	return hash_container(h, v, seed)
+	return hash_seeded_with(h, v, seed, Key_Mode{})
+}
+
+@(private, require_results)
+hash_seeded_with :: #force_inline proc(h: ^Heap, v: Value, seed: u64, $mode: Key_Mode) -> (res: u64, status: Status) #no_bounds_check {
+	if t := type_of(v); t != .Array && t != .Object {
+		return hash_scalar_with(h, v, seed, mode), .Ok
+	}
+	return hash_container(h, v, seed, mode)
 }
 
 @(private = "file", require_results)
-hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64) -> (res: u64, status: Status) #no_bounds_check {
+hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64, $mode: Key_Mode) -> (res: u64, status: Status) #no_bounds_check {
 	Hash_Frame :: struct {
 		v:          Value,
 		c:          Cursor,
@@ -94,7 +119,7 @@ hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64) -> (res: 
 					pushed = true
 					break
 				}
-				fold_hash(&f.acc, hash_scalar(x, seed), false)
+				fold_hash(&f.acc, hash_scalar_with(h, x, seed, mode), false)
 			}
 			if !pushed {
 				finish(h, &st, f, &result)
@@ -118,7 +143,7 @@ hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64) -> (res: 
 					pushed = true
 					break
 				}
-				fold_hash(&f.acc, spell.mix64(hash_scalar(e.value, seed) ~ kh), true)
+				fold_hash(&f.acc, spell.mix64(hash_scalar_with(h, e.value, seed, mode) ~ kh), true)
 			}
 			if !pushed {
 				finish(h, &st, f, &result)
@@ -169,15 +194,24 @@ hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64) -> (res: 
 						hx = hash_number({p = d, n = u32(val_at), kind = .Node}, seed)
 					case .String, .Plain:
 						if vt.spelling & tape.SPELLING_DECODE == 0 {
-							hx = hash_text(string(d.doc.src[vt.lo:][:vt.n]), seed)
+							when .Temporal in mode {
+								nv := Value{p = d, n = u32(val_at), kind = .Node}
+								if value_may_have_facts(nv) {
+									hx = hash_temporal_string(h, nv, seed)
+								} else {
+									hx = hash_text(string(d.doc.src[vt.lo:][:vt.n]), seed)
+								}
+							} else {
+								hx = hash_text(string(d.doc.src[vt.lo:][:vt.n]), seed)
+							}
 						} else {
 							xv := node_value(h, d, val_at) or_return
-							hx = hash_scalar(xv, seed)
+							hx = hash_scalar_with(h, xv, seed, mode)
 							release(h, xv)
 						}
 					case:
 						xv := node_value(h, d, val_at) or_return
-						hx = hash_scalar(xv, seed)
+						hx = hash_scalar_with(h, xv, seed, mode)
 						release(h, xv)
 					}
 					fold_hash(&f.acc, spell.mix64(hx ~ kh), true)
@@ -206,7 +240,7 @@ hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64) -> (res: 
 			open(h, &st, x, seed) or_return
 			continue
 		}
-		hx := hash_scalar(x, seed)
+		hx := hash_scalar_with(h, x, seed, mode)
 		if k.kind != .Absent {
 			hx = spell.mix64(hx ~ hash_text(text_of(k), seed))
 		}
@@ -224,6 +258,36 @@ fold_hash :: #force_inline proc "contextless" (acc: ^u64, x: u64, unordered: boo
 	} else {
 		acc^ = spell.mix64(acc^ ~ x)
 	}
+}
+
+@(private = "file", cold)
+hash_temporal_string :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64) -> u64 {
+	dk := value_date_kind(h, v)
+	if dk == .None {
+		return hash_text(text_of(v), seed)
+	}
+	if k, ok := parse_temporal_key(text_of(v), dk); ok {
+		th := temporal_hash(k)
+		return th if seed == 0 else spell.mix64(th ~ seed)
+	}
+	return spell.mix64(hash_text(text_of(v), seed) ~ (u64(dk) * 0x9E3779B97F4A7C15))
+}
+
+@(private)
+hash_scalar_with :: #force_inline proc(h: ^Heap, v: Value, seed: u64, $mode: Key_Mode) -> u64 {
+	t := type_of(v)
+	#partial switch t {
+	case .Number: return hash_number(v, seed)
+	case .String:
+		when .Temporal in mode {
+			if value_may_have_facts(v) {
+				return hash_temporal_string(h, v, seed)
+			}
+		}
+		return hash_text(text_of(v), seed)
+	case .Bytes:  return hash_bytes(bytes_of(v), seed)
+	}
+	return spell.mix64((u64(t) + 1) ~ seed)
 }
 
 @(private)
@@ -308,7 +372,7 @@ radix_key :: #force_inline proc "contextless" (v: Value) -> (u64, bool) #no_boun
 
 // Stable 8-bit LSD radix sort when every key is absent, null, boolean, or an IEEE-754-exact number under `JSON_ORDER`.
 @(private = "file", require_results)
-radix_number_order :: proc(h: ^Heap, keys: []Value, out: []int, descending: bool, ties: []bool) -> (done: bool, status: Status) #no_bounds_check {
+radix_number_order :: proc(h: ^Heap, keys: []Value, out: []int, descending: bool, ties: []bool, steps: ^Step_Budget) -> (done: bool, status: Status) #no_bounds_check {
 	if _, ok := radix_key(keys[0]); !ok {
 		return false, .Ok
 	}
@@ -325,7 +389,11 @@ radix_number_order :: proc(h: ^Heap, keys: []Value, out: []int, descending: bool
 	a, b := buf[:n], buf[n:]
 	counts: [8][256]u32
 	all_of, any_of := ~u64(0), u64(0)
+	has_steps := steps != nil && steps.active
 	for v, i in keys {
+		if has_steps && i & 255 == 0 {
+			step_budget_charge(h, steps, .Sort, u64(min(256, n - i))) or_return
+		}
 		u, ok := radix_key(v)
 		if !ok {
 			return false, .Ok
@@ -356,6 +424,9 @@ radix_number_order :: proc(h: ^Heap, keys: []Value, out: []int, descending: bool
 		shift := 8 * uint(d)
 		if (diff >> shift) & 0xFF == 0 {
 			continue
+		}
+		if has_steps {
+			step_budget_charge(h, steps, .Sort, u64(n)) or_return
 		}
 		c := &counts[d]
 		at := u32(0)
@@ -393,8 +464,8 @@ radix_number_order :: proc(h: ^Heap, keys: []Value, out: []int, descending: bool
 // when given, is whether `out[k]` equals `out[k - 1]` in that order. A document's numbers and unescaped strings are read
 // once before the sort, so that no compare parses text. A long list of strings is grouped by hash,
 // and only the distinct ones are sorted.
-@(private, require_results)
-order_values :: proc(h: ^Heap, keys: []Value, out: []int, coll := JSON_ORDER, descending := false, ties: []bool = nil) -> Status {
+@(require_results)
+order_values :: proc(h: ^Heap, keys: []Value, out: []int, coll := JSON_ORDER, descending := false, ties: []bool = nil, steps: ^Step_Budget = nil) -> Status {
 	n := len(keys)
 	if n < 2 {
 		if n == 1 {
@@ -402,16 +473,20 @@ order_values :: proc(h: ^Heap, keys: []Value, out: []int, coll := JSON_ORDER, de
 		}
 		return .Ok
 	}
-	if n >= RADIX_MIN && coll == JSON_ORDER {
-		if radix_number_order(h, keys, out, descending, ties) or_return {
+	has_steps := steps != nil && steps.active
+	if has_steps {
+		step_budget_charge(h, steps, .Sort) or_return
+	}
+	if n >= RADIX_MIN && coll.rank == JSON_ORDER.rank && !coll.nan_less && (!coll.nulls_first || !descending) {
+		if radix_number_order(h, keys, out, descending, ties, steps) or_return {
 			return .Ok
 		}
 	}
 	alloc := heap_allocator(h)
-	settled := settled_keys(h, keys) or_return
+	settled := settled_keys(h, keys, coll.temporal) or_return
 	defer delete(settled, alloc)
 	by := settled if settled != nil else keys
-	if ties != nil && n >= GROUP_MIN && all_strings(by) {
+	if ties != nil && n >= GROUP_MIN && !coll.temporal && !has_steps && all_strings(by) {
 		return group_order(h, by, out, descending, ties)
 	}
 	for i in 0 ..< n {
@@ -423,15 +498,29 @@ order_values :: proc(h: ^Heap, keys: []Value, out: []int, coll := JSON_ORDER, de
 	}
 	defer delete(buf, alloc)
 	src, tmp := out, buf
-	o := ordering_init(h, by, coll) or_return
+	o := ordering_init(h, by, coll, steps) or_return
 	defer ordering_destroy(&o)
+	keep_nulls_first := descending && coll.nulls_first
 	for width := 1; width < n; width *= 2 {
 		for lo := 0; lo < n; lo += 2 * width {
 			mid, hi := min(lo + width, n), min(lo + 2 * width, n)
 			i, j, k := lo, mid, lo
 			for i < mid && j < hi {
+				if has_steps {
+					step_budget_charge(h, steps, .Sort) or_return
+				}
 				r := ordering_compare(&o, src[j], src[i]) or_return
-				if descending ? r > 0 : r < 0 {
+				less: bool
+				if descending {
+					if keep_nulls_first && (is_null_or_absent(by[src[j]]) || is_null_or_absent(by[src[i]])) {
+						less = r < 0
+					} else {
+						less = r > 0
+					}
+				} else {
+					less = r < 0
+				}
+				if less {
 					tmp[k], j = src[j], j + 1
 				} else {
 					tmp[k], i = src[i], i + 1
@@ -447,6 +536,9 @@ order_values :: proc(h: ^Heap, keys: []Value, out: []int, coll := JSON_ORDER, de
 		copy(out, src)
 	}
 	for k in 1 ..< len(ties) {
+		if has_steps {
+			step_budget_charge(h, steps, .Sort) or_return
+		}
 		ties[k] = (ordering_compare(&o, out[k], out[k - 1]) or_return) == 0
 	}
 	return .Ok
@@ -465,12 +557,12 @@ all_strings :: proc(by: []Value) -> bool {
 // `keys` with each document number and unescaped string read into a value of its own: a number as an Int or Double, a
 // string as text borrowed from the document, which outlives the copy. Nil when no key needed reading.
 @(private = "file", require_results)
-settled_keys :: proc(h: ^Heap, keys: []Value) -> (res: []Value, status: Status) {
+settled_keys :: proc(h: ^Heap, keys: []Value, preserve_facts := false) -> (res: []Value, status: Status) {
 	for v, i in keys {
 		if v.kind != .Node {
 			continue
 		}
-		r := scalar_view(v)
+		r := scalar_view(v, preserve_facts)
 		if r.kind == .Node {
 			continue
 		}
@@ -487,7 +579,7 @@ settled_keys :: proc(h: ^Heap, keys: []Value) -> (res: []Value, status: Status) 
 }
 
 @(require_results)
-sort_values :: proc(h: ^Heap, xs: []Value, keys: []Value = nil, coll := JSON_ORDER, descending := false, ties: []bool = nil) -> Status {
+sort_values :: proc(h: ^Heap, xs: []Value, keys: []Value = nil, coll := JSON_ORDER, descending := false, ties: []bool = nil, steps: ^Step_Budget = nil) -> Status {
 	n := len(xs)
 	if n < 2 {
 		return .Ok
@@ -498,7 +590,7 @@ sort_values :: proc(h: ^Heap, xs: []Value, keys: []Value = nil, coll := JSON_ORD
 		return fail_memory(h)
 	}
 	defer delete(order, alloc)
-	order_values(h, keys if keys != nil else xs, order, coll, descending, ties) or_return
+	order_values(h, keys if keys != nil else xs, order, coll, descending, ties, steps) or_return
 	permute(h, xs, order) or_return
 	if keys != nil {
 		permute(h, keys, order) or_return

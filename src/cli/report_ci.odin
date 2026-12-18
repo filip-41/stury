@@ -28,6 +28,10 @@ CI_Finding :: struct {
 	file:          string, // normalized forward-slash path ("" for stdin / inline filter)
 	line:          int,    // 1-based; 0 when unknown
 	col:           int,    // 1-based; 0 when unknown
+	has_offset:    bool,   // true when byte `offset` / `length` are populated (e.g. `sq` findings)
+	offset:        int,    // 0-based byte offset in source
+	length:        int,    // byte length of highlighted span
+	format:        string, // optional source format name (e.g. "csv", "yaml")
 	pointer:       string, // RFC 6901 JSON Pointer (or filter path)
 	schema_path:   string, // schema keyword location (e.g. "/properties/id/minimum")
 	detail_key:    string, // line- and redact-independent discriminator for fingerprinting
@@ -47,9 +51,10 @@ CI_Report :: struct {
 	targets:         [dynamic]string,
 	target_idx:      map[string]int,
 	findings:        [dynamic]CI_Finding,
-	baselined_count: int,
-	omitted_errors:  int,  // active error findings dropped by `--max-errors` before recording
-	truncated:       bool, // true when diagnostics were capped by `--max-errors`
+	baselined_count:  int,
+	omitted_errors:   int,  // active error findings dropped by `--max-errors` before recording
+	omitted_warnings: int,  // active warning findings dropped by `--max-errors` before recording
+	truncated:        bool, // true when diagnostics were capped by `--max-errors`
 	keep_snippets:   bool,
 	arena:           mem.Dynamic_Arena,
 	arena_ready:     bool,
@@ -102,6 +107,7 @@ ci_report_reset :: proc(r: ^CI_Report) {
 	clear(&r.findings)
 	r.baselined_count = 0
 	r.omitted_errors = 0
+	r.omitted_warnings = 0
 	r.truncated = false
 	if r.arena_ready {
 		mem.dynamic_arena_reset(&r.arena)
@@ -406,6 +412,10 @@ ci_report_push :: proc(r: ^CI_Report, f: CI_Finding, pre_normalized := false) ->
 		file          = file,
 		line          = max(f.line, 0),
 		col           = f.col if (f.line > 0 && f.col > 0) else 0,
+		has_offset    = f.has_offset,
+		offset        = max(f.offset, 0) if f.has_offset else 0,
+		length        = max(f.length, 0) if f.has_offset else 0,
+		format        = clone_field(r, f.format, aa),
 		pointer       = clone_field(r, f.pointer, aa),
 		schema_path   = clone_field(r, f.schema_path, aa),
 		detail_key    = clone_field(r, f.detail_key, aa),
@@ -413,7 +423,7 @@ ci_report_push :: proc(r: ^CI_Report, f: CI_Finding, pre_normalized := false) ->
 		suggestion    = clone_field(r, f.suggestion, aa),
 		snippet       = clone_field(r, f.snippet, aa),
 		record_id     = f.record_id,
-		exit_code     = f.exit_code if f.exit_code != 0 else EXIT_FALSY,
+		exit_code     = f.exit_code if (f.exit_code != 0 || f.level == .Warning) else EXIT_FALSY,
 		baselined     = f.baselined,
 		truncated_out = f.truncated_out,
 	}
@@ -447,6 +457,7 @@ ci_report_merge :: proc(dst: ^CI_Report, src: ^CI_Report) -> bool {
 		}
 	}
 	dst.omitted_errors += src.omitted_errors
+	dst.omitted_warnings += src.omitted_warnings
 	dst.truncated = dst.truncated || src.truncated
 	return true
 }

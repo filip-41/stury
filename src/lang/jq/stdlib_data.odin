@@ -156,43 +156,7 @@ v_data_num :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value
 			}
 			dig = i64(clamp(df, -310, 310))
 		}
-		if dig >= 0 && query.is_integer(x) {
-			return query.retain(x), .Ok
-		}
-		a := query.as_f64(x)
-		if math.is_nan(a) || math.is_inf(a, 0) {
-			return query.double_value(a), .Ok
-		}
-		if dig == 0 {
-			r := math.round(a)
-			if r == 0 { return query.int_value(0), .Ok }
-			if r >= -9007199254740992 && r <= 9007199254740992 {
-				return query.int_value(i64(r)), .Ok
-			}
-			return query.double_value(r), .Ok
-		}
-		if dig > 0 {
-			if dig > 300 {
-				return query.double_value(a), .Ok
-			}
-			scale := math.pow10_f64(f64(dig))
-			scaled := a * scale
-			if math.is_inf(scaled, 0) || abs(scaled) >= 4503599627370496.0 {
-				return query.double_value(a), .Ok
-			}
-			r := math.round(scaled) / scale
-			return query.double_value(0 if r == 0 else r), .Ok
-		}
-		if dig < -308 {
-			return query.int_value(0), .Ok
-		}
-		scale := math.pow10_f64(f64(-dig))
-		r := math.round(a / scale) * scale
-		if r == 0 { return query.int_value(0), .Ok }
-		if !math.is_inf(r, 0) && r >= -9007199254740992 && r <= 9007199254740992 {
-			return query.int_value(i64(r)), .Ok
-		}
-		return query.double_value(r), .Ok
+		return query.num_round(x, dig, js_int_cap = true), .Ok
 
 	case "clamp":
 		if query.type_of(x) != .Number {
@@ -202,34 +166,7 @@ v_data_num :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value
 		if query.type_of(lo) != .Number || query.type_of(hi) != .Number {
 			return query.NULL, raise_text(m, "clamp: bounds must be numbers")
 		}
-		if math.is_nan(query.as_f64(lo)) || math.is_nan(query.as_f64(hi)) {
-			return query.NULL, raise_text(m, "clamp: bounds must not be NaN")
-		}
-		cmp_lh := query.compare_numbers(h, lo, hi)
-		if h.err.kind != .None {
-			return query.NULL, .Error
-		}
-		if cmp_lh > 0 {
-			return query.NULL, raise_text(m, "clamp: lower bound must not exceed upper bound")
-		}
-		if math.is_nan(query.as_f64(x)) {
-			return query.double_value(math.nan_f64()), .Ok
-		}
-		cmp_xl := query.compare_numbers(h, x, lo)
-		if h.err.kind != .None {
-			return query.NULL, .Error
-		}
-		if cmp_xl < 0 {
-			return query.retain(lo), .Ok
-		}
-		cmp_xh := query.compare_numbers(h, x, hi)
-		if h.err.kind != .None {
-			return query.NULL, .Error
-		}
-		if cmp_xh > 0 {
-			return query.retain(hi), .Ok
-		}
-		return query.retain(x), .Ok
+		return query.num_clamp(h, x, lo, hi)
 	}
 	return query.NULL, .Ok
 }

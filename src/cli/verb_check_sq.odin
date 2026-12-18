@@ -1,0 +1,252 @@
+package cli
+
+import "base:runtime"
+import "core:fmt"
+import "core:io"
+import "core:strings"
+import "stury:engine"
+import "stury:lib/core/tape"
+import "stury:stury"
+
+// `sq` check finding formatting, location remapping, and per-record check execution.
+
+@(private)
+Sq_Check_State :: struct {
+	prog:   ^stury.Sq_Program,
+	sh:     ^Shared_Query_State,
+	worker: ^Query_Worker,
+}
+
+@(private)
+sq_explain_mode :: proc(
+	is_update: bool,
+	o: ^Options,
+	prog: ^stury.Sq_Program,
+	sp: engine.Spec,
+	fr: engine.Framing,
+	input_bytes: int,
+	probed: bool,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) {
+	if stderr_w.procedure == nil || prog == nil { return }
+	dec := engine.decide(&prog.plan, sp, fr, {
+		edit            = is_update,
+		in_place        = o.in_place,
+		force_whole     = true,
+		dups            = o.dups,
+		slurp           = o.slurp,
+		input_bytes     = input_bytes,
+		serial_eval_ctx = true,
+	})
+	eb := strings.builder_make(alloc)
+	defer strings.builder_destroy(&eb)
+	if probed {
+		fmt.sbprintf(&eb, "detected %s (probed)\n", dec.entry.name)
+	}
+	fmt.sbprintf(&eb, "mode: %s\n", "update" if is_update else "check")
+	engine.explain_to(&eb, &prog.plan, &dec)
+	_, _ = io.write_string(stderr_w, strings.to_string(eb))
+}
+
+// Shared text formatter for `sq` check findings (used by `--report lines` and `--baseline --report lines`).
+@(private)
+sq_write_finding_line :: proc(
+	stderr_w: io.Writer,
+	file: string,
+	line, col: int,
+	has_offset: bool,
+	offset: int,
+	level: CI_Level,
+	message, pointer: string,
+) {
+	if stderr_w.procedure == nil { return }
+	sev := "error" if level == .Error else "warning"
+	if line > 0 {
+		fmt.wprintf(stderr_w, "%s:%d:%d: %s: %s", file, line, col, sev, message)
+	} else if has_offset {
+		fmt.wprintf(stderr_w, "%s:offset %d: %s: %s", file, offset, sev, message)
+	} else {
+		fmt.wprintf(stderr_w, "%s: %s: %s", file, sev, message)
+	}
+	if len(pointer) > 0 && !strings.contains(message, pointer) {
+		fmt.wprintf(stderr_w, " (at %s)\n", pointer)
+	} else {
+		_ = io.write_byte(stderr_w, '\n')
+	}
+}
+
+@(private = "file")
+sq_remap_finding_loc :: proc(
+	f: ^stury.Sq_Check_Finding,
+	disp: string,
+	full_src: []u8,
+	place_off: u64,
+	line_offset, col_offset: i64,
+	is_binary: bool,
+	file_lidx: ^tape.Line_Index,
+) {
+	if !f.has_loc { return }
+	if f.file != "" && f.file != disp { return }
+	if place_off > 0 {
+		file_off := place_off + u64(max(f.offset, 0))
+		f.offset = int(file_off)
+		if !is_binary && f.line > 0 && len(full_src) > 0 {
+			pl := tape.offset_place(full_src, file_lidx, min(file_off, u64(len(full_src))))
+			f.line, f.col = int(pl.line), int(pl.col)
+		}
+	}
+	if !is_binary && f.line > 0 {
+		if f.line == 1 && col_offset > 0 { f.col += int(col_offset) }
+		if line_offset > 0 { f.line += int(line_offset) }
+	}
+}
+
+@(private = "file")
+sq_check_emit_findings :: proc(
+	o: ^Options,
+	findings: []stury.Sq_Check_Finding,
+	disp: string,
+	full_src: []u8,
+	place_off: u64,
+	line_offset, col_offset: i64,
+	is_binary: bool,
+	file_lidx: ^tape.Line_Index,
+	record_id: i64,
+	findings_shown: ^int,
+	max_errs_noted: ^bool,
+	worst: ^int,
+	ci_rep: ^CI_Report,
+	stderr_w: io.Writer,
+) -> bool {
+	unbounded_ci := ci_rep != nil && (o.baseline_file != "" || o.update_baseline_file != "")
+	cap := 0 if unbounded_ci else o.max_errors
+	for &f in findings {
+		sq_remap_finding_loc(&f, disp, full_src, place_off, line_offset, col_offset, is_binary, file_lidx)
+		if f.severity == .Error { worst^ = max(worst^, EXIT_FALSY) }
+		if cap > 0 && findings_shown^ >= cap {
+			if ci_rep != nil {
+				ci_rep.truncated = true
+				if f.severity == .Error { ci_rep.omitted_errors += 1 } else { ci_rep.omitted_warnings += 1 }
+			} else if !max_errs_noted^ {
+				max_errs_noted^ = true
+				if stderr_w.procedure != nil {
+					fmt.wprintf(stderr_w, "%s: more failures past --max-errors %d\n", disp, cap)
+				}
+			}
+			continue
+		}
+		findings_shown^ += 1
+		if ci_rep != nil {
+			if !ci_record_sq_finding(ci_rep, f, disp, record_id) {
+				ci_rep.oom = true
+				return false
+			}
+			continue
+		}
+		file := f.file if f.file != "" else disp
+		lvl := CI_Level.Error if f.severity == .Error else CI_Level.Warning
+		sq_write_finding_line(stderr_w, file, f.line if f.has_loc else 0, f.col if f.has_loc else 0, f.has_loc, f.offset, lvl, f.message, f.path)
+	}
+	return true
+}
+
+@(private)
+check_bytes_sq :: proc(
+	o: ^Options,
+	sq_chk: ^Sq_Check_State,
+	disp: string,
+	src: []u8,
+	sp: engine.Spec,
+	e: engine.Format_Entry,
+	rec_no: i64,
+	qw: ^Quarantine_Writer,
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	place_src: []u8 = nil,
+	place_off: u64 = 0,
+	errs_shown: ^int = nil,
+	max_errs_noted: ^bool = nil,
+	ci_rep: ^CI_Report = nil,
+	lidx: ^tape.Line_Index = nil,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
+	xml_transcoded := false,
+	pre_doc: ^tape.Document = nil,
+	pre_node := tape.ROOT,
+) -> int {
+	unbounded_ci := o.baseline_file != "" || o.update_baseline_file != ""
+	cap_errs := 0 if unbounded_ci else o.max_errors
+	no_snip := len(o.redact_paths) > 0
+	local_shown := 0
+	shown := errs_shown if errs_shown != nil else &local_shown
+	local_noted := false
+	noted := max_errs_noted if max_errs_noted != nil else &local_noted
+
+	built_doc: tape.Document
+	has_built := false
+	defer if has_built { tape.destroy_document(&built_doc) }
+	doc_ptr := pre_doc
+	if doc_ptr == nil {
+		ro := read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded)
+		berr: tape.Error
+		built_doc, berr = engine.build(src, sp, ro, alloc)
+		if berr != nil {
+			if osink != nil { _ = out_stream_flush(osink) }
+			_ = report_tape_error(ci_rep, stderr_w, disp, berr, src, sp, o.skip_bad, place_src, place_off, lidx, cap_errs, shown, no_snippet = no_snip, line_offset = line_offset, col_offset = col_offset)
+			if qw != nil && qw.active {
+				_ = quarantine_write_bad(qw, rec_no, disp, berr, src, sp, alloc, place_src, place_off, line_offset = line_offset, col_offset = col_offset, lidx = lidx)
+			}
+			return EXIT_RUNTIME
+		}
+		has_built, doc_ptr = true, &built_doc
+	}
+
+	raw_src := string(src) if pre_doc == nil else string(pre_doc.src)
+	findings, res := stury.session_sq_check_doc(sq_chk.worker, doc_ptr, source_file = disp, raw_source = raw_src, slurp = o.slurp, node = pre_node, allocator = alloc)
+	defer stury.query_result_destroy(&res)
+	if res.err != .None {
+		if res.err == .Stopped { return EXIT_OK }
+		if osink != nil { _ = out_stream_flush(osink) }
+		msg := res.message if len(res.message) > 0 else ("budget exceeded" if res.err == .Exceeded else "execution failed")
+		if ci_rep != nil {
+			_ = ci_report_push(ci_rep, {
+				code       = "sq.budget_exceeded" if res.err == .Exceeded else "sq.runtime",
+				rule_name  = "sq budget exceeded" if res.err == .Exceeded else "sq runtime error",
+				level      = .Error,
+				file       = disp,
+				detail_key = msg,
+				message    = msg,
+				record_id  = rec_no,
+				exit_code  = EXIT_RUNTIME,
+			})
+		} else if res.err == .Exceeded {
+			fmt.wprintf(stderr_w, "stury: budget exceeded (%s): %s%s\n", disp, msg, budget_flag_hint(o.budget, msg))
+		} else {
+			fmt.wprintf(stderr_w, "stury: sq error (%s): %s\n", disp, msg)
+		}
+		if qw != nil && qw.active {
+			_ = quarantine_write_sq_invalid(qw, rec_no, disp, nil, msg, src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc, place_src, place_off, o.redact_paths[:], line_offset, col_offset, lidx)
+		}
+		return EXIT_RUNTIME
+	}
+	defer stury.sq_destroy_check_findings(findings, alloc)
+	worst := EXIT_OK
+	full_src := place_src if len(place_src) > 0 else src
+	if !sq_check_emit_findings(o, findings, disp, full_src, place_off, line_offset, col_offset, e.binary, lidx, rec_no, shown, noted, &worst, ci_rep, stderr_w) {
+		return EXIT_RUNTIME
+	}
+	if worst != EXIT_OK && qw != nil && qw.active {
+		if osink != nil { _ = out_stream_flush(osink) }
+		if pre_doc != nil && pre_node != tape.ROOT {
+			if row_json, _, werr := engine.write(pre_doc, engine.spec_of_id(.Json), {node = pre_node}, alloc); werr == nil {
+				defer delete(row_json, alloc)
+				_ = quarantine_write_sq_invalid(qw, rec_no, disp, findings, "", row_json, engine.spec_of_id(.Json), {}, alloc, nil if e.binary else place_src, 0 if e.binary else place_off, o.redact_paths[:], line_offset, col_offset, lidx)
+			}
+		} else {
+			_ = quarantine_write_sq_invalid(qw, rec_no, disp, findings, "", src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc, place_src, place_off, o.redact_paths[:], line_offset, col_offset, lidx)
+		}
+	}
+	return worst
+}

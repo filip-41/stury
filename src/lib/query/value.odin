@@ -1,7 +1,6 @@
 package query
 
 import "base:intrinsics"
-import "base:runtime"
 import "core:math/big"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -187,9 +186,7 @@ object_slot_count :: #force_inline proc "contextless" (o: ^Object_Block) -> u32 
 @(private)
 free_object_slots :: #force_inline proc(h: ^Heap, o: ^Object_Block) {
 	if o.slot_log2 != 0 {
-		bytes := (u64(1) << o.slot_log2) * size_of(u32) + (u64(size_of(u64)) if o.seeded else 0)
-		runtime.mem_free_with_size(o.next_or_slots, int(bytes), h.allocator)
-		h.used -= bytes
+		free(o.next_or_slots, heap_allocator(h))
 		o.next_or_slots, o.slot_log2, o.seeded = nil, 0, false
 	}
 }

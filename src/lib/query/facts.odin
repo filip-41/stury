@@ -7,14 +7,12 @@ import "stury:lib/ops/edit"
 // `.@name`, `.@namespace`, `.@content`, `.@pi`, `.@doctype`, `.@directives`, `.@attrs`, and `.&attr`.
 // In a path, a fact step is `{"fact": "<name>"}` or `{"fact": "attribute", "name": "<attr>"}` and must be last.
 
-@(private)
 Fact_Class :: enum u8 {
 	Comment,
 	Property,
 	Markup,
 }
 
-@(private)
 Fact_Info :: struct {
 	name:      string,
 	kind:      tape.Fact_Kind,
@@ -69,6 +67,8 @@ fact_named :: proc "contextless" (name: string) -> (tape.Fact_Kind, bool) {
 		return .Comment_Inline, true
 	case "foot_comment":
 		return .Comment_Foot, true
+	case "tag_number":
+		return .Tag_Number, true
 	}
 	return .Comment, false
 }
@@ -91,6 +91,9 @@ fact_info :: proc "contextless" (kind: tape.Fact_Kind) -> (Fact_Info, bool) {
 		if info.kind == kind {
 			return info, true
 		}
+	}
+	if kind == .Tag_Number {
+		return {"tag_number", .Tag_Number, false, .Property}, true
 	}
 	return {}, false
 }
@@ -314,6 +317,14 @@ read_base_node_fact :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, kind: 
 		return read_fact_array(h, doc, at, {kind}, trim_comment = true)
 	case .Tag:
 		return read_tag(h, doc, at)
+	case .Tag_Number:
+		if .Tag_Number in doc.present {
+			for f in tape.facts_of(doc, at) {
+				if f.kind == .Tag_Number {
+					return read_tag_number(h, doc, f)
+				}
+			}
+		}
 	case .Anchor, .Alias, .Doctype, .Formula, .Merge, .Link:
 		if kind in doc.present {
 			for f in tape.facts_of(doc, at) {
@@ -385,6 +396,11 @@ fact_write :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_at
 		} else if (t == .True || t == .False) && type_of(v) != .String {
 			err_msg = "template_syntax applies only to strings"
 		}
+	case kind == .Tag_Number:
+		t := type_of(nv)
+		if t != .Number && t != .Null && t != .Absent {
+			err_msg = "a tag number is an integer or null"
+		}
 	case:
 		t := type_of(nv)
 		if t != .String && t != .Null && t != .Absent && !(kind == .Tag && t == .Number) {
@@ -408,6 +424,21 @@ fact_write :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_at
 	release(h, v)
 	release(h, nv)
 	return NULL, raise_text(h, err_msg)
+}
+
+// Validates and writes a fact, first wrapping any synthetic value in a fresh overlay so constructed
+// values can carry facts. `fact_write` itself keeps refusing values that are not already overlays.
+@(require_results)
+fact_write_any :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_attr: bool, nv: Value, overlay_depth := 0) -> (res: Value, status: Status) {
+	if !value_is_synthetic(v) {
+		return fact_write(h, v, kind, attr, is_attr, nv, overlay_depth)
+	}
+	wrapped, ws := overlay_wrap_value(h, v)
+	if ws != .Ok {
+		release(h, nv)
+		return NULL, ws
+	}
+	return fact_write(h, wrapped, kind, attr, is_attr, nv, overlay_depth)
 }
 
 @(private = "file")
@@ -477,25 +508,30 @@ read_fact_array :: proc(
 }
 
 @(private = "file")
+read_tag_number :: proc(h: ^Heap, doc: ^tape.Document, f: tape.Fact) -> (res: Value, status: Status) {
+	if num, ok := tape.fact_number(doc, f); ok {
+		#partial switch num.kind {
+		case .Int:
+			return int_value(i64(num.bits)), .Ok
+		case .Uint:
+			if num.bits <= u64(max(i64)) {
+				return int_value(i64(num.bits)), .Ok
+			}
+			return big_from_u64(h, num.bits)
+		case .Float:
+			return double_value(transmute(f64)num.bits), .Ok
+		}
+	}
+	return NULL, raise_text(h, "tag number out of range")
+}
+
+@(private = "file")
 read_tag :: proc(h: ^Heap, doc: ^tape.Document, at: tape.Node_Index) -> (res: Value, status: Status) {
 	if doc.present & {.Tag, .Tag_Number} != {} {
 		for f in tape.facts_of(doc, at) {
 			#partial switch f.kind {
 			case .Tag_Number:
-				if num, ok := tape.fact_number(doc, f); ok {
-					#partial switch num.kind {
-					case .Int:
-						return int_value(i64(num.bits)), .Ok
-					case .Uint:
-						if num.bits <= u64(max(i64)) {
-							return int_value(i64(num.bits)), .Ok
-						}
-						return big_from_u64(h, num.bits)
-					case .Float:
-						return double_value(transmute(f64)num.bits), .Ok
-					}
-				}
-				return NULL, raise_text(h, "tag number out of range")
+				return read_tag_number(h, doc, f)
 			case .Tag:
 				return text_value(h, string(tape.fact_body(doc, f)))
 			}
@@ -590,10 +626,16 @@ read_content :: proc(h: ^Heap, doc: ^tape.Document, at: tape.Node_Index) -> (res
 value_date_kind :: proc(h: ^Heap, v: Value) -> tape.Date_Kind {
 	#partial switch v.kind {
 	case .Node:
-		if d := (^Doc_Block)(v.p); d != nil {
-			return tape.date_kind(&d.doc, tape.Node_Index(v.n))
+		d := (^Doc_Block)(v.p)
+		if d == nil {
+			return .None
 		}
-		return .None
+		if dk := tape.date_kind(&d.doc, tape.Node_Index(v.n)); dk != .None {
+			return dk
+		}
+		if .Tag not_in d.doc.present {
+			return .None
+		}
 	case .Overlay:
 		if ob, eh, en, ok := resolve_overlay(v); ok && ob.ov.base != nil {
 			_, has_tag_ov := edit.find_fact_override(ob.ov, eh, .Tag)
@@ -631,4 +673,194 @@ value_date_kind :: proc(h: ^Heap, v: Value) -> tape.Date_Kind {
 	}
 	defer release(h, tv)
 	return tape.date_kind_from_tag(text_of(tv)) if is_text(tv) else .None
+}
+
+@(private = "file")
+overlay_has_explicit_fact :: proc "contextless" (v: Value, kind: tape.Fact_Kind) -> bool {
+	if ov, eh, ok := overlay_handle(v); ok {
+		fo, fok := edit.find_fact_override(ov, eh, kind)
+		return fok && !fo.deleted
+	}
+	return false
+}
+
+@(private = "file")
+fact_is_repeated_kind :: proc "contextless" (kind: tape.Fact_Kind) -> bool {
+	#partial switch kind {
+	case .Comment, .Comment_Inline, .Comment_Foot, .Instruction, .Instruction_Foot, .Directive:
+		return true
+	}
+	return false
+}
+
+// Copies all writable facts and attributes from `src` onto a retained copy of `dst` (wrapping `dst` in an overlay
+// when needed). Both `dst` and `src` are borrowed; the returned value is owned by the caller.
+@(require_results)
+fact_copy_all :: proc(h: ^Heap, dst, src: Value) -> (res: Value, status: Status) {
+	if dst.kind == .Absent {
+		return ABSENT, raise_text(h, "copy_facts value cannot be absent")
+	}
+	base := retain(dst)
+	defer if status != .Ok {
+		release(h, base)
+	}
+	if src.kind == .Absent || !value_may_have_facts(src) {
+		return base, .Ok
+	}
+	for info in FACT_CATALOG {
+		if info.read_only || info.kind == .Attribute {
+			continue
+		}
+		val := fact_read(h, src, info.kind) or_return
+		if val.kind == .Null || val.kind == .Absent {
+			release(h, val)
+			continue
+		}
+		if type_of(val) == .Array && length_of(h, val) == 0 {
+			release(h, val)
+			continue
+		}
+		if info.kind == .Template_Syntax {
+			if type_of(val) != .True && !overlay_has_explicit_fact(src, .Template_Syntax) {
+				release(h, val)
+				continue
+			}
+			if type_of(val) == .False && type_of(base) != .String {
+				release(h, val)
+				continue
+			}
+		}
+		nb, nst := fact_write_any(h, base, info.kind, "", false, val)
+		if nst != .Ok {
+			base = ABSENT
+			return NULL, nst
+		}
+		base = nb
+	}
+	attrs := fact_read(h, src, .Attribute) or_return
+	defer release(h, attrs)
+	if type_of(attrs) == .Object {
+		for e in entries_of(attrs) {
+			nb, nst := fact_write_any(h, base, .Attribute, text_of(e.key), true, retain(e.value))
+			if nst != .Ok {
+				base = ABSENT
+				return NULL, nst
+			}
+			base = nb
+		}
+	}
+	return base, .Ok
+}
+
+// Lists the facts attached to `v` as an array of `{kind, name?, value}` objects, omitting synthesized defaults
+// (`template_syntax: false` unless explicitly set on an overlay) and non-markup `@name`/`@content`.
+@(require_results)
+fact_entries :: proc(h: ^Heap, v: Value, steps: ^Step_Budget = nil) -> (res: Value, status: Status) {
+	is_markup := false
+	if doc, _, dok := value_origin_doc(v); dok && doc != nil && doc.format != nil && .Attribute in doc.format.facts {
+		is_markup = true
+	} else if v.kind == .Overlay {
+		if ob := (^Overlay_Block)(v.p); ob != nil && ob.doc_block != nil && ob.doc_block.doc.format != nil && .Attribute in ob.doc_block.doc.format.facts {
+			is_markup = true
+		}
+	}
+	if !value_may_have_facts(v) && !is_markup {
+		return make_array(h, 0)
+	}
+	out := make_array(h, 0) or_return
+	defer if status != .Ok {
+		release(h, out)
+	}
+
+	make_rec :: proc(h: ^Heap, kind_name: string, attr_key: Value, has_attr: bool, val: Value) -> (rec: Value, st: Status) {
+		n := 3 if has_attr else 2
+		o, ost := make_object(h, n)
+		if ost != .Ok {
+			if has_attr { release(h, attr_key) }
+			release(h, val)
+			return NULL, ost
+		}
+		if ps := object_put_fresh(h, &o, text_borrowed("kind"), text_borrowed(kind_name)); ps != .Ok {
+			if has_attr { release(h, attr_key) }
+			release(h, val)
+			release(h, o)
+			return NULL, ps
+		}
+		if has_attr {
+			if ps := object_put_fresh(h, &o, text_borrowed("name"), attr_key); ps != .Ok {
+				release(h, val)
+				release(h, o)
+				return NULL, ps
+			}
+		}
+		if ps := object_put_fresh(h, &o, text_borrowed("value"), val); ps != .Ok {
+			release(h, o)
+			return NULL, ps
+		}
+		return o, .Ok
+	}
+
+	for info in FACT_CATALOG {
+		if (info.kind == .Name || info.kind == .Content) && !is_markup && !overlay_has_explicit_fact(v, info.kind) {
+			continue
+		}
+		val := fact_read(h, v, info.kind) or_return
+		if val.kind == .Null || val.kind == .Absent {
+			release(h, val)
+			continue
+		}
+		if info.kind == .Template_Syntax && type_of(val) != .True && !overlay_has_explicit_fact(v, .Template_Syntax) {
+			release(h, val)
+			continue
+		}
+		if info.kind == .Attribute {
+			if type_of(val) == .Object {
+				for e in entries_of(val) {
+					if sst := step_budget_charge(h, steps, .None); sst != .Ok {
+						release(h, val)
+						return NULL, sst
+					}
+					arec, arst := make_rec(h, "attribute", retain(e.key), true, retain(e.value))
+					if arst != .Ok {
+						release(h, val)
+						return NULL, arst
+					}
+					if ap := append_owned(h, &out, arec); ap != .Ok {
+						release(h, val)
+						return NULL, ap
+					}
+				}
+			}
+			release(h, val)
+			continue
+		}
+		if fact_is_repeated_kind(info.kind) && type_of(val) == .Array {
+			n := length_of(h, val)
+			for i in 0 ..< n {
+				if sst := step_budget_charge(h, steps, .None); sst != .Ok {
+					release(h, val)
+					return NULL, sst
+				}
+				elem, est := element(h, val, i)
+				if est != .Ok {
+					release(h, val)
+					return NULL, est
+				}
+				rec, rst := make_rec(h, info.name, ABSENT, false, elem)
+				if rst != .Ok {
+					release(h, val)
+					return NULL, rst
+				}
+				if ap := append_owned(h, &out, rec); ap != .Ok {
+					release(h, val)
+					return NULL, ap
+				}
+			}
+			release(h, val)
+			continue
+		}
+		rec := make_rec(h, info.name, ABSENT, false, val) or_return
+		append_owned(h, &out, rec) or_return
+	}
+	return out, .Ok
 }

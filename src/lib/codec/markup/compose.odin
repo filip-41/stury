@@ -186,9 +186,12 @@ markup_contains_name :: proc "contextless" (names: []string, want: string, case_
 }
 
 @(private, require_results)
-markup_delta_status :: proc "contextless" (d: ^edit.Container_Delta, name: string, case_fold: bool) -> (deleted: bool, renamed_to: string, renamed: bool) {
+markup_delta_status :: proc "contextless" (d: ^edit.Container_Delta, name: string, idx: u32, case_fold: bool) -> (deleted: bool, renamed_to: string, renamed: bool) {
 	if d == nil { return false, "", false }
-	if !case_fold { return edit.base_delta_status(d, name, 0, true) }
+	if !case_fold { return edit.base_delta_status(d, name, idx, true) }
+	for di in d.deleted_indices {
+		if di == idx { return true, "", false }
+	}
 	for dk in d.deleted_keys {
 		if markup_name_eq(dk, name, true) { return true, "", false }
 	}

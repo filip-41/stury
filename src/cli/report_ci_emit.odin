@@ -177,7 +177,8 @@ emit_json_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Alloc
 		}
 	}
 	err_cnt += r.omitted_errors
-	new_cnt += r.omitted_errors
+	warn_cnt += r.omitted_warnings
+	new_cnt += r.omitted_errors + r.omitted_warnings
 	total_cnt := new_cnt + r.baselined_count
 
 	tt: engine.Write_Token_Tape
@@ -212,6 +213,12 @@ emit_json_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Alloc
 			tt_kv_safe(&tt, "pointer", f.pointer, alloc) &&
 			tt_kv_safe(&tt, "schema_path", f.schema_path, alloc) &&
 			tt_kv(&tt, "fingerprint", .String, f.fingerprint)
+		if ok && f.has_offset {
+			ok = tt_kv_int(&tt, "offset", f.offset) && tt_kv_int(&tt, "length", f.length)
+		}
+		if ok && f.format != "" {
+			ok = tt_kv_safe(&tt, "format", f.format, alloc)
+		}
 		if ok && f.suggestion != "" {
 			ok = tt_kv_safe(&tt, "suggestion", f.suggestion, alloc)
 		}

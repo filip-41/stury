@@ -12,12 +12,12 @@ Case_Style :: enum u8 {
 	Pascal,
 }
 
-// Literal (non-regex) string replacement of every occurrence of `old` with `repl`.
-// Empty `old` or no match returns `retain(v)` with zero allocation.
+// Literal (non-regex) string replacement of up to `limit` occurrences of `old` with `repl` (`limit < 0` replaces all).
+// Empty `old`, `limit == 0`, or no match returns `retain(v)` with zero allocation.
 @(require_results)
-replace_literal :: proc(h: ^Heap, v: Value, old, repl: string) -> (res: Value, status: Status) {
+replace_literal :: proc(h: ^Heap, v: Value, old, repl: string, limit := -1) -> (res: Value, status: Status) {
 	s := text_of(v)
-	if len(old) == 0 {
+	if limit == 0 || len(old) == 0 {
 		return retain(v), .Ok
 	}
 	first := strings.index(s, old)
@@ -31,17 +31,19 @@ replace_literal :: proc(h: ^Heap, v: Value, old, repl: string) -> (res: Value, s
 	if len(repl) > max(int) - len(out) { return NULL, fail_memory(h) }
 	if _, err := append(&out, repl); err != nil { return NULL, fail_memory(h) }
 	rest := s[first + len(old):]
-	for {
+	done := 1
+	for limit < 0 || done < limit {
 		idx := strings.index(rest, old)
 		if idx < 0 {
-			if _, err := append(&out, rest); err != nil { return NULL, fail_memory(h) }
 			break
 		}
 		if _, err := append(&out, rest[:idx]); err != nil { return NULL, fail_memory(h) }
 		if len(repl) > max(int) - len(out) { return NULL, fail_memory(h) }
 		if _, err := append(&out, repl); err != nil { return NULL, fail_memory(h) }
 		rest = rest[idx + len(old):]
+		done += 1
 	}
+	if _, err := append(&out, rest); err != nil { return NULL, fail_memory(h) }
 	return text_value(h, string(out[:]))
 }
 
@@ -229,106 +231,15 @@ convert_case :: proc(h: ^Heap, s: string, style: Case_Style) -> (res: Value, sta
 // walking nested arrays and objects on an explicit heap stack bounded by `depth_limit(h)`.
 @(require_results)
 infer_type :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
-	t := type_of(v)
-	if t == .String {
-		return infer_scalar_string(h, v)
-	}
-	if t != .Array && t != .Object {
+	return rebuild_tree(h, v, drop_nulls = false, drop_empty = false, map_scalar = infer_scalar_value)
+}
+
+@(private = "file")
+infer_scalar_value :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
+	if type_of(v) != .String {
 		return retain(v), .Ok
 	}
-
-	Frame :: struct {
-		src:      Value, // owned built container
-		dst:      Value, // owned destination container
-		key:      Value, // owned key in parent object (ABSENT for array parent)
-		idx:      int,
-		is_array: bool,
-	}
-
-	limit := depth_limit(h)
-	alloc := heap_allocator(h)
-	stack := make([dynamic]Frame, 0, 16, alloc)
-	defer {
-		for f in stack {
-			release(h, f.src)
-			release(h, f.dst)
-			release(h, f.key)
-		}
-		delete(stack)
-	}
-
-	open_frame :: proc(h: ^Heap, stack: ^[dynamic]Frame, val, key: Value, limit: int) -> Status {
-		if len(stack) > limit {
-			return fail(h, .Depth, .None)
-		}
-		is_arr := type_of(val) == .Array
-		src := built(h, val) or_return
-		dst: Value
-		dst_st: Status
-		if is_arr {
-			dst, dst_st = make_array(h, len(items_of(src)))
-		} else {
-			dst, dst_st = make_object(h, len(entries_of(src)))
-		}
-		if dst_st != .Ok {
-			release(h, src)
-			return dst_st
-		}
-		if _, aerr := append(stack, Frame{src = src, dst = dst, key = retain(key), idx = 0, is_array = is_arr}); aerr != nil {
-			release(h, src)
-			release(h, dst)
-			release(h, key)
-			return fail_memory(h)
-		}
-		return .Ok
-	}
-
-	open_frame(h, &stack, v, ABSENT, limit) or_return
-
-	for len(stack) > 0 {
-		top := &stack[len(stack) - 1]
-		done := top.idx >= (len(items_of(top.src)) if top.is_array else len(entries_of(top.src)))
-		if done {
-			finished := pop(&stack)
-			release(h, finished.src)
-			if len(stack) == 0 {
-				release(h, finished.key)
-				return finished.dst, .Ok
-			}
-			parent := &stack[len(stack) - 1]
-			if parent.is_array {
-				release(h, finished.key)
-				append_owned(h, &parent.dst, finished.dst) or_return
-			} else {
-				object_put_fresh(h, &parent.dst, finished.key, finished.dst) or_return
-			}
-			continue
-		}
-
-		child_val: Value
-		child_key := ABSENT
-		if top.is_array {
-			child_val = items_of(top.src)[top.idx]
-		} else {
-			e := entries_of(top.src)[top.idx]
-			child_key = e.key
-			child_val = e.value
-		}
-		top.idx += 1
-
-		ct := type_of(child_val)
-		if ct == .Array || ct == .Object {
-			open_frame(h, &stack, child_val, child_key, limit) or_return
-			continue
-		}
-		nv := infer_scalar_string(h, child_val) or_return if ct == .String else retain(child_val)
-		if top.is_array {
-			append_owned(h, &top.dst, nv) or_return
-		} else {
-			object_put_fresh(h, &top.dst, retain(child_key), nv) or_return
-		}
-	}
-	return NULL, .Ok
+	return infer_scalar_string(h, v)
 }
 
 @(private = "file")

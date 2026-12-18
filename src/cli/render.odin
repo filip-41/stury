@@ -438,6 +438,7 @@ render_value_to_emitter :: proc(
 	rs: ^Render_Scratch,
 ) -> (st: query.Status, stopped: bool) {
 	clear(scratch)
+	if h.tainted { return .Error, false }
 	if rs.nf_err != "" { clear_nf_err(h, rs) }
 	clear(&rs.frames)
 	if len(prefix) > 0 { append(scratch, ..prefix) }
@@ -469,7 +470,7 @@ render_value_to_emitter :: proc(
 			if st = open_render_container(h, scratch, stack, query.retain(v), cfg); st != .Ok { return st, false }
 			depth_cap := query.depth_limit(h)
 			for len(stack^) > 0 {
-				if stream_chunks && emit.fn != nil && len(scratch) >= STREAM_CHUNK_FLUSH {
+				if stream_chunks && !query.value_has_partial(v) && emit.fn != nil && len(scratch) >= STREAM_CHUNK_FLUSH {
 					if !engine.emit_bytes(emit, scratch[:]) { return .Ok, true }
 					clear(scratch)
 				}
@@ -526,6 +527,9 @@ render_value_to_emitter :: proc(
 			}
 		}
 	}
+	if h.tainted {
+		return .Error, false
+	}
 	if cfg.raw0 {
 		append(scratch, 0)
 	} else if !cfg.join {
@@ -554,6 +558,10 @@ open_render_container :: proc(h: ^query.Heap, out: ^[dynamic]u8, stack: ^[dynami
 	object := query.type_of(v) == .Object
 	cslot := 6 if object else 5
 	n := query.length_of(h, v)
+	if h.tainted {
+		query.release(h, v)
+		return .Error
+	}
 	if n == 0 {
 		query.release(h, v)
 		append_colored(out, cfg, cslot, "{}" if object else "[]")

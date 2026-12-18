@@ -5,7 +5,6 @@ import "core:math"
 import "core:mem"
 import "core:strings"
 import "core:testing"
-import "stury:lang/jq"
 import "stury:formats/json"
 import "stury:lib/query"
 import "stury:testkit"
@@ -73,17 +72,17 @@ digests_are_lowercase_hex_of_the_bytes :: proc(t: ^testing.T) {
 	x: Stdlib_Heap
 	stdlib_heap_start(&x)
 	defer stdlib_heap_done(t, &x)
-	v, s := jq.digest_hex(&x.h, "abc", .Sha256)
+	v, s := query.digest_hex(&x.h, "abc", .Sha256)
 	testing.expect_value(t, text_answer(&x, t, v, s), `"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`)
-	v, s = jq.digest_hex(&x.h, "abc", .Sha1)
+	v, s = query.digest_hex(&x.h, "abc", .Sha1)
 	testing.expect_value(t, text_answer(&x, t, v, s), `"a9993e364706816aba3e25717850c26c9cd0d89d"`)
-	v, s = jq.digest_hex(&x.h, "abc", .Md5)
+	v, s = query.digest_hex(&x.h, "abc", .Md5)
 	testing.expect_value(t, text_answer(&x, t, v, s), `"900150983cd24fb0d6963f7d28e17f72"`)
-	v, s = jq.digest_hex(&x.h, "", .Sha512)
+	v, s = query.digest_hex(&x.h, "", .Sha512)
 	testing.expect_value(t, text_answer(&x, t, v, s), `"cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"`)
-	v, s = jq.hmac_hex(&x.h, "what do ya want for nothing?", "Jefe", .Sha256)
+	v, s = query.hmac_hex(&x.h, "what do ya want for nothing?", "Jefe", .Sha256)
 	testing.expect_value(t, text_answer(&x, t, v, s), `"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"`)
-	testing.expect_value(t, jq.crc32("123456789"), 3421780262)
+	testing.expect_value(t, query.crc32("123456789"), 3421780262)
 }
 
 @(test)
@@ -96,9 +95,9 @@ identifiers_set_their_version_and_variant :: proc(t: ^testing.T) {
 	for &b, i in random {
 		b = u8(i)
 	}
-	v, s := jq.uuid_text(&x.h, random)
+	v, s := query.uuid_text(&x.h, random)
 	testing.expect_value(t, text_answer(&x, t, v, s), `"00010203-0405-4607-8809-0a0b0c0d0e0f"`)
-	v, s = jq.uuid_text(&x.h, random, 1717238096123)
+	v, s = query.uuid_text(&x.h, random, 1717238096123)
 	testing.expect_value(t, text_answer(&x, t, v, s), `"018fd35d-e0fb-7607-8809-0a0b0c0d0e0f"`)
 }
 
@@ -118,7 +117,7 @@ a_url_reads_into_its_parts :: proc(t: ^testing.T) {
 	}
 	for c in cases {
 		url := query.text_borrowed(c[0])
-		v, s := jq.parse_url(h, url)
+		v, s := query.parse_url(h, url)
 		testing.expect_value(t, text_answer(&x, t, v, s), c[1])
 	}
 	faults := [?][2]string {
@@ -127,7 +126,7 @@ a_url_reads_into_its_parts :: proc(t: ^testing.T) {
 		{"http://[::1/", "is not a URL: its host is a bad IP literal"},
 	}
 	for c in faults {
-		_, s := jq.parse_url(h, query.text_borrowed(c[0]))
+		_, s := query.parse_url(h, query.text_borrowed(c[0]))
 		testing.expect_value(t, s, query.Status.Error)
 		testing.expect_value(t, h.err.detail, c[1])
 		testing.expect_value(t, h.err.op, query.Op.Url)
@@ -150,7 +149,7 @@ a_query_string_reads_into_strings_and_lists :: proc(t: ^testing.T) {
 		{"a=%ff", "{\"a\":\"\uFFFD\"}"},
 	}
 	for c in cases {
-		v, s := jq.parse_query_string(&x.h, query.text_borrowed(c[0]))
+		v, s := query.parse_query_string(&x.h, query.text_borrowed(c[0]))
 		testing.expect_value(t, text_answer(&x, t, v, s), c[1])
 	}
 }
@@ -162,9 +161,9 @@ logfmt_reads_pairs_and_names_its_faults :: proc(t: ^testing.T) {
 	stdlib_heap_start(&x)
 	defer stdlib_heap_done(t, &x)
 	h := &x.h
-	v, s := jq.parse_logfmt(h, query.text_borrowed(`level=info msg="hello world" ok dur=3ms empty= q="a\"b\n"`))
+	v, s := query.parse_logfmt(h, query.text_borrowed(`level=info msg="hello world" ok dur=3ms empty= q="a\"b\n"`))
 	testing.expect_value(t, text_answer(&x, t, v, s), `{"level":"info","msg":"hello world","ok":true,"dur":"3ms","empty":"","q":"a\"b\n"}`)
-	v, s = jq.parse_logfmt(h, query.text_borrowed("a=1 a=2"))
+	v, s = query.parse_logfmt(h, query.text_borrowed("a=1 a=2"))
 	testing.expect_value(t, text_answer(&x, t, v, s), `{"a":"2"}`)
 	faults := [?][3]string {
 		{`a="x`, "unclosed", "0"},
@@ -173,7 +172,7 @@ logfmt_reads_pairs_and_names_its_faults :: proc(t: ^testing.T) {
 		{`b=1 a="\q"`, "unknown escape", "4"},
 	}
 	for c in faults {
-		_, st := jq.parse_logfmt(h, query.text_borrowed(c[0]))
+		_, st := query.parse_logfmt(h, query.text_borrowed(c[0]))
 		testing.expect_value(t, st, query.Status.Error)
 		testing.expect_value(t, h.err.detail, c[1])
 		testing.expect_value(t, stdlib_as_json(h, h.err.b), c[2])
@@ -195,7 +194,7 @@ a_pointer_splits_into_unescaped_tokens :: proc(t: ^testing.T) {
 		{"/a//0", `["a","","0"]`},
 	}
 	for c in cases {
-		v, s := jq.pointer_tokens(h, query.text_borrowed(c[0]))
+		v, s := query.pointer_tokens(h, query.text_borrowed(c[0]))
 		testing.expect_value(t, text_answer(&x, t, v, s), c[1])
 	}
 	for bad in ([]query.Value {
@@ -207,14 +206,14 @@ a_pointer_splits_into_unescaped_tokens :: proc(t: ^testing.T) {
 			query.text_borrowed("/~"),
 			query.text_borrowed("/a~x"),
 		}) {
-		_, s := jq.pointer_tokens(h, bad)
+		_, s := query.pointer_tokens(h, bad)
 		testing.expect_value(t, s, query.Status.Error)
 		testing.expect_value(t, h.err.op, query.Op.Pointer)
 		query.clear_error(h)
 	}
 	deep, _ := strings.repeat("/a", 10_001)
 	defer delete(deep)
-	_, deep_status := jq.pointer_tokens(h, query.text_borrowed(deep))
+	_, deep_status := query.pointer_tokens(h, query.text_borrowed(deep))
 	testing.expect_value(t, deep_status, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Depth)
 	query.clear_error(h)
@@ -223,7 +222,7 @@ a_pointer_splits_into_unescaped_tokens :: proc(t: ^testing.T) {
 		index: i64,
 		ok:    bool,
 	}{{"0", 0, true}, {"12", 12, true}, {"01", 0, false}, {"-", 0, false}, {"", 0, false}, {"2147483647", 2147483647, true}, {"2147483648", 0, false}}) {
-		i, ok := jq.pointer_index(c.token)
+		i, ok := query.pointer_index(c.token)
 		testing.expectf(t, ok == c.ok && (!ok || i == c.index), "%q", c.token)
 	}
 }
@@ -248,15 +247,15 @@ addresses_are_read_classed_and_written_canonically :: proc(t: ^testing.T) {
 	h := &x.h
 	valid := [?]string{"1.2.3.4", "::ffff:1.2.3.4", "2001:db8::", "::", "::1", "1:2:3:4:5:6:7:8", "255.255.255.255"}
 	for s in valid {
-		testing.expect(t, jq.ip_valid(query.text_borrowed(s)), s)
+		testing.expect(t, query.ip_valid(query.text_borrowed(s)), s)
 	}
 	for s in INVALID_ADDRESSES {
-		testing.expect(t, !jq.ip_valid(query.text_borrowed(s)), s)
-		_, cs := jq.ip_canonical(h, query.text_borrowed(s))
+		testing.expect(t, !query.ip_valid(query.text_borrowed(s)), s)
+		_, cs := query.ip_canonical(h, query.text_borrowed(s))
 		testing.expectf(t, cs == .Error, "expected canonical error for %q", s)
 		query.clear_error(h)
 	}
-	testing.expect(t, !jq.ip_valid(query.int_value(1)))
+	testing.expect(t, !query.ip_valid(query.int_value(1)))
 	classes := [?][2]string {
 		{"10.0.0.1", "private"},
 		{"172.31.0.1", "private"},
@@ -273,7 +272,7 @@ addresses_are_read_classed_and_written_canonically :: proc(t: ^testing.T) {
 		{"2001:db8::1", "global"},
 	}
 	for c in classes {
-		v, s := jq.ip_class(h, query.text_borrowed(c[0]))
+		v, s := query.ip_class(h, query.text_borrowed(c[0]))
 		testing.expect_value(t, text_answer(&x, t, v, s), text_quoted(c[1]))
 	}
 	canonical := [?][2]string {
@@ -287,10 +286,10 @@ addresses_are_read_classed_and_written_canonically :: proc(t: ^testing.T) {
 		{"0:0:1:0:0:0:0:0", "0:0:1::"},
 	}
 	for c in canonical {
-		v, s := jq.ip_canonical(h, query.text_borrowed(c[0]))
+		v, s := query.ip_canonical(h, query.text_borrowed(c[0]))
 		testing.expect_value(t, text_answer(&x, t, v, s), text_quoted(c[1]))
 	}
-	_, s := jq.ip_class(h, query.text_borrowed("x"))
+	_, s := query.ip_class(h, query.text_borrowed("x"))
 	testing.expect_value(t, s, query.Status.Error)
 	testing.expect_value(t, h.err.detail, "is not an IP address")
 	query.clear_error(h)
@@ -336,7 +335,7 @@ a_network_holds_the_addresses_under_its_prefix :: proc(t: ^testing.T) {
 		{"192.0.2.1", "::ffff:192.0.2.0/120", false},
 	}
 	for c in cases {
-		in_network, s := jq.ip_in_cidr(h, query.text_borrowed(c.address), query.text_borrowed(c.cidr))
+		in_network, s := query.ip_in_cidr(h, query.text_borrowed(c.address), query.text_borrowed(c.cidr))
 		testing.expect_value(t, s, query.Status.Ok)
 		testing.expectf(t, in_network == c.inside, "%s in %s", c.address, c.cidr)
 	}
@@ -363,7 +362,7 @@ a_network_holds_the_addresses_under_its_prefix :: proc(t: ^testing.T) {
 		append(&bad_cidrs, query.text_borrowed(strings.concatenate({bad, "/8"}, context.temp_allocator)))
 	}
 	for bad in bad_cidrs {
-		_, s := jq.ip_in_cidr(h, query.text_borrowed("10.1.2.3"), bad)
+		_, s := query.ip_in_cidr(h, query.text_borrowed("10.1.2.3"), bad)
 		testing.expectf(t, s == .Error, "%v", bad)
 		testing.expect_value(t, h.err.detail, "is not a CIDR network")
 		query.clear_error(h)
@@ -400,22 +399,22 @@ a_format_text_writes_a_number :: proc(t: ^testing.T) {
 		{12, "n=%03d.", "n=012."},
 	}
 	for c in cases {
-		v, s := jq.number_format(h, query.double_value(c.n), query.text_borrowed(c.spec))
+		v, s := query.number_format(h, query.double_value(c.n), query.text_borrowed(c.spec))
 		testing.expect_value(t, text_answer(&x, t, v, s), text_quoted(c.want))
 	}
 	for spec in ([]string{"%x", "abc", "%d%d", "", "%", "%2000d", "%.200f"}) {
-		_, s := jq.number_format(h, query.int_value(1), query.text_borrowed(spec))
+		_, s := query.number_format(h, query.int_value(1), query.text_borrowed(spec))
 		testing.expect_value(t, s, query.Status.Error)
 		testing.expect_value(t, h.err.kind, query.Error_Kind.Parse)
 		query.clear_error(h)
 	}
-	_, _ = jq.number_format(h, query.int_value(1), query.int_value(1))
+	_, _ = query.number_format(h, query.int_value(1), query.int_value(1))
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Types)
 	query.clear_error(h)
-	_, _ = jq.number_format(h, query.text_borrowed("abc"), query.text_borrowed("%d"))
+	_, _ = query.number_format(h, query.text_borrowed("abc"), query.text_borrowed("%d"))
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Types)
 	query.clear_error(h)
-	_, _ = jq.number_format(h, query.double_value(math.inf_f64(1)), query.text_borrowed("%d"))
+	_, _ = query.number_format(h, query.double_value(math.inf_f64(1)), query.text_borrowed("%d"))
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Range)
 	query.clear_error(h)
 }
@@ -432,7 +431,7 @@ a_format_text_fails_cleanly_when_the_heap_is_full :: proc(t: ^testing.T) {
 	h: query.Heap
 	query.heap_init(&h, mem.tracking_allocator(&track), 64)
 	defer query.heap_destroy(&h)
-	_, s := jq.number_format(&h, query.int_value(1), query.text_borrowed("%1000d"))
+	_, s := query.number_format(&h, query.int_value(1), query.text_borrowed("%1000d"))
 	testing.expect_value(t, s, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
 	query.clear_error(&h)
@@ -459,7 +458,7 @@ number_format_d_preserves_exact_integers_and_big_ints :: proc(t: ^testing.T) {
 		{min(i64), "%d", "-9223372036854775808"},
 		{min(i64), "%,d", "-9,223,372,036,854,775,808"},
 	}) {
-		v, s := jq.number_format(h, query.int_value(c.n), query.text_borrowed(c.spec))
+		v, s := query.number_format(h, query.int_value(c.n), query.text_borrowed(c.spec))
 		testing.expect_value(t, text_answer(&x, t, v, s), text_quoted(c.want))
 	}
 
@@ -477,17 +476,17 @@ number_format_d_preserves_exact_integers_and_big_ints :: proc(t: ^testing.T) {
 	big_pos, ok_p, sp := query.parse_number(h, big_pos_str)
 	testing.expect(t, ok_p && sp == .Ok)
 	defer query.release(h, big_pos)
-	v_pos, s_pos := jq.number_format(h, big_pos, query.text_borrowed("%d"))
+	v_pos, s_pos := query.number_format(h, big_pos, query.text_borrowed("%d"))
 	testing.expect_value(t, text_answer(&x, t, v_pos, s_pos), text_quoted(big_pos_str))
 
 	big_neg, ok_n, sn := query.parse_number(h, big_neg_str)
 	testing.expect(t, ok_n && sn == .Ok)
 	defer query.release(h, big_neg)
-	v_neg, s_neg := jq.number_format(h, big_neg, query.text_borrowed("%d"))
+	v_neg, s_neg := query.number_format(h, big_neg, query.text_borrowed("%d"))
 	testing.expect_value(t, text_answer(&x, t, v_neg, s_neg), text_quoted(big_neg_str))
 
 	// %f on a 400-digit Big integer still fails with .Range because it overflows f64.
-	_, sf := jq.number_format(h, big_pos, query.text_borrowed("%f"))
+	_, sf := query.number_format(h, big_pos, query.text_borrowed("%f"))
 	testing.expect_value(t, sf, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Range)
 	query.clear_error(h)
@@ -495,22 +494,22 @@ number_format_d_preserves_exact_integers_and_big_ints :: proc(t: ^testing.T) {
 	// Document .Node numbers: Int (>2^53), Uint (max u64), Wide (400-digit), and Float (truncates).
 	node_int := stdlib_read_json(t, h, `9007199254740993`)
 	defer query.release(h, node_int)
-	vn1, sn1 := jq.number_format(h, node_int, query.text_borrowed("%d"))
+	vn1, sn1 := query.number_format(h, node_int, query.text_borrowed("%d"))
 	testing.expect_value(t, text_answer(&x, t, vn1, sn1), text_quoted("9007199254740993"))
 
 	node_uint := stdlib_read_json(t, h, `18446744073709551615`)
 	defer query.release(h, node_uint)
-	vn2, sn2 := jq.number_format(h, node_uint, query.text_borrowed("%d"))
+	vn2, sn2 := query.number_format(h, node_uint, query.text_borrowed("%d"))
 	testing.expect_value(t, text_answer(&x, t, vn2, sn2), text_quoted("18446744073709551615"))
 
 	node_wide := stdlib_read_json(t, h, big_pos_str)
 	defer query.release(h, node_wide)
-	vn3, sn3 := jq.number_format(h, node_wide, query.text_borrowed("%d"))
+	vn3, sn3 := query.number_format(h, node_wide, query.text_borrowed("%d"))
 	testing.expect_value(t, text_answer(&x, t, vn3, sn3), text_quoted(big_pos_str))
 
 	node_flt := stdlib_read_json(t, h, `-3.9`)
 	defer query.release(h, node_flt)
-	vn4, sn4 := jq.number_format(h, node_flt, query.text_borrowed("%d"))
+	vn4, sn4 := query.number_format(h, node_flt, query.text_borrowed("%d"))
 	testing.expect_value(t, text_answer(&x, t, vn4, sn4), text_quoted("-3"))
 }
 
@@ -531,45 +530,45 @@ statistics_keep_integers_exact_and_refuse_non_numbers :: proc(t: ^testing.T) {
 		testing.expect_value(t, stdlib_as_json(h, got), want)
 		query.release(h, got)
 	}
-	v, s := jq.mean(h, nums)
+	v, s := query.mean(h, nums)
 	one(t, h, "mean", v, s, "4")
-	v, s = jq.variance(h, nums)
+	v, s = query.variance(h, nums)
 	one(t, h, "variance", v, s, "12.5")
-	v, s = jq.median(h, nums)
+	v, s = query.median(h, nums)
 	one(t, h, "median", v, s, "2.5")
-	v, s = jq.quantile(h, nums, query.int_value(0))
+	v, s = query.quantile(h, nums, query.int_value(0))
 	one(t, h, "quantile 0", v, s, "1")
-	v, s = jq.quantile(h, nums, query.int_value(1))
+	v, s = query.quantile(h, nums, query.int_value(1))
 	one(t, h, "quantile 1", v, s, "10")
-	v, s = jq.mean(h, empty)
+	v, s = query.mean(h, empty)
 	one(t, h, "mean of none", v, s, "null")
-	v, s = jq.deviation(h, empty)
+	v, s = query.stddev(h, empty)
 	one(t, h, "deviation of none", v, s, "null")
-	v, s = jq.quantile(h, empty, query.double_value(0.5))
+	v, s = query.quantile(h, empty, query.double_value(0.5))
 	one(t, h, "quantile of none", v, s, "null")
 
 	spread := stdlib_read_json(t, h, `[2,4,4,4,5,5,7,9]`)
 	defer query.release(h, spread)
-	dev, ds := jq.deviation(h, spread)
+	dev, ds := query.stddev(h, spread)
 	testing.expect_value(t, ds, query.Status.Ok)
 	testing.expect_value(t, dev.f, 2)
 
 	freq := stdlib_read_json(t, h, `["b","a","b","c","a","b"]`)
 	defer query.release(h, freq)
-	v, s = jq.frequency(h, freq)
+	v, s = query.frequency(h, freq)
 	one(t, h, "frequency", v, s, `[{"value":"b","count":3},{"value":"a","count":2},{"value":"c","count":1}]`)
 
 	mixed := stdlib_read_json(t, h, `[1,"x"]`)
 	defer query.release(h, mixed)
-	_, s = jq.mean(h, mixed)
+	_, s = query.mean(h, mixed)
 	testing.expect_value(t, s, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Types)
 	query.clear_error(h)
-	_, s = jq.mean(h, query.int_value(1))
+	_, s = query.mean(h, query.int_value(1))
 	testing.expect_value(t, s, query.Status.Error)
 	query.clear_error(h)
 	for p in ([]f64{-0.1, 1.5, math.nan_f64()}) {
-		_, s = jq.quantile(h, nums, query.double_value(p))
+		_, s = query.quantile(h, nums, query.double_value(p))
 		testing.expect_value(t, s, query.Status.Error)
 		testing.expect_value(t, h.err.kind, query.Error_Kind.Range)
 		query.clear_error(h)
@@ -583,7 +582,7 @@ number_format_refuses_nan :: proc(t: ^testing.T) {
 	stdlib_heap_start(&x)
 	defer stdlib_heap_done(t, &x)
 	h := &x.h
-	_, s := jq.number_format(h, query.double_value(math.nan_f64()), query.text_borrowed("%d"))
+	_, s := query.number_format(h, query.double_value(math.nan_f64()), query.text_borrowed("%d"))
 	testing.expect_value(t, s, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Range)
 	query.clear_error(h)
@@ -618,7 +617,7 @@ quantile_by_selection_equals_the_sorted_array :: proc(t: ^testing.T) {
 	defer query.release(h, sorted)
 	items := query.items_of(sorted)
 	for p in ([?]f64{0, 0.1, 0.25, 0.5, 0.75, 0.9, 1}) {
-		got, s := jq.quantile(h, nums, query.double_value(p))
+		got, s := query.quantile(h, nums, query.double_value(p))
 		testing.expect_value(t, s, query.Status.Ok)
 		at := f64(len(items) - 1) * p
 		lo := int(at)
@@ -631,7 +630,7 @@ quantile_by_selection_equals_the_sorted_array :: proc(t: ^testing.T) {
 	}
 	small := stdlib_read_json(t, h, `[5,1,4,2]`)
 	defer query.release(h, small)
-	m, ms := jq.median(h, small)
+	m, ms := query.median(h, small)
 	testing.expect_value(t, ms, query.Status.Ok)
 	testing.expect_value(t, stdlib_as_json(h, m), `3`)
 }
@@ -648,7 +647,7 @@ pivot_non_string_key_error_has_no_uaf_or_leak :: proc(t: ^testing.T) {
 	defer query.release(h, rows)
 	id_cols := stdlib_read_json(t, h, `["id"]`)
 	defer query.release(h, id_cols)
-	_, s := jq.pivot(h, rows, id_cols, query.text_borrowed("k"), query.text_borrowed("v"))
+	_, s := query.pivot(h, rows, id_cols, query.text_borrowed("k"), query.text_borrowed("v"))
 	testing.expect_value(t, s, query.Status.Error)
 	e := query.take_error(h)
 	testing.expect_value(t, e.kind, query.Error_Kind.Types)
@@ -664,7 +663,7 @@ rfc3339_tiny_negative_and_cidr_v4mapped :: proc(t: ^testing.T) {
 	h := &x.h
 
 	// -1e-70 | torfc3339 must not overflow buffer or emit ':'.
-	ts, ts_s := jq.rfc3339_text(h, query.double_value(-1e-70))
+	ts, ts_s := query.to_rfc3339(h, query.double_value(-1e-70))
 	testing.expect_value(t, ts_s, query.Status.Ok)
 	defer query.release(h, ts)
 	ts_str := query.text_of(ts)
@@ -675,12 +674,12 @@ rfc3339_tiny_negative_and_cidr_v4mapped :: proc(t: ^testing.T) {
 	}
 
 	// Non-number rejected cleanly before as_f64.
-	_, bad_ts := jq.rfc3339_text(h, query.text_borrowed("nope"))
+	_, bad_ts := query.to_rfc3339(h, query.text_borrowed("nope"))
 	testing.expect_value(t, bad_ts, query.Status.Error)
 	query.clear_error(h)
 
 	// ip_in_cidr with leading :: + 5 groups + dotted IPv4 tail.
-	in_net, cs := jq.ip_in_cidr(h, query.text_borrowed("::1:2:3:4:5:1.2.3.4"), query.text_borrowed("::1:2:3:4:5:1.2.3.4/128"))
+	in_net, cs := query.ip_in_cidr(h, query.text_borrowed("::1:2:3:4:5:1.2.3.4"), query.text_borrowed("::1:2:3:4:5:1.2.3.4/128"))
 	testing.expect_value(t, cs, query.Status.Ok)
 	testing.expect(t, in_net)
 }
@@ -693,8 +692,8 @@ pure_odin_digests_and_hmac_vectors :: proc(t: ^testing.T) {
 	defer stdlib_heap_done(t, &x)
 	h := &x.h
 
-	check_digest :: proc(t: ^testing.T, h: ^query.Heap, input: string, kind: jq.Digest, want: string) {
-		v, s := jq.digest_hex(h, input, kind)
+	check_digest :: proc(t: ^testing.T, h: ^query.Heap, input: string, kind: query.Digest, want: string) {
+		v, s := query.digest_hex(h, input, kind)
 		testing.expect_value(t, s, query.Status.Ok)
 		defer query.release(h, v)
 		testing.expect_value(t, query.text_of(v), want)
@@ -702,7 +701,7 @@ pure_odin_digests_and_hmac_vectors :: proc(t: ^testing.T) {
 	check_digest(t, h, "abc", .Sha512, "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
 
 	// RFC 4231 test case 2 (key = "Jefe", data = "what do ya want for nothing?")
-	hm512, s512 := jq.hmac_hex(h, "what do ya want for nothing?", "Jefe", .Sha512)
+	hm512, s512 := query.hmac_hex(h, "what do ya want for nothing?", "Jefe", .Sha512)
 	testing.expect_value(t, s512, query.Status.Ok)
 	defer query.release(h, hm512)
 	testing.expect_value(t, query.text_of(hm512), "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737")
@@ -712,13 +711,13 @@ pure_odin_digests_and_hmac_vectors :: proc(t: ^testing.T) {
 	for &b in long_key_bytes {
 		b = 0xaa
 	}
-	hm256_long, s256l := jq.hmac_hex(h, "Test Using Larger Than Block-Size Key - Hash Key First", string(long_key_bytes[:]), .Sha256)
+	hm256_long, s256l := query.hmac_hex(h, "Test Using Larger Than Block-Size Key - Hash Key First", string(long_key_bytes[:]), .Sha256)
 	testing.expect_value(t, s256l, query.Status.Ok)
 	defer query.release(h, hm256_long)
 	testing.expect_value(t, query.text_of(hm256_long), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
 
-	for kind in ([]jq.Digest{.Md5, .Sha1}) {
-		_, refused := jq.hmac_hex(h, "data", "key", kind)
+	for kind in ([]query.Digest{.Md5, .Sha1}) {
+		_, refused := query.hmac_hex(h, "data", "key", kind)
 		testing.expect_value(t, refused, query.Status.Error)
 		testing.expect_value(t, h.err.kind, query.Error_Kind.Types)
 		query.clear_error(h)

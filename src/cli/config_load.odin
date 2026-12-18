@@ -390,6 +390,7 @@ load_config_defaults :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File),
 	if model.was_set(m, Config_Defaults, d.set, "max_steps") { cd.has_max_steps, cd.max_steps = true, d.max_steps }
 	if model.was_set(m, Config_Defaults, d.set, "max_nodes") { cd.has_max_nodes, cd.max_nodes = true, d.max_nodes }
 	if model.was_set(m, Config_Defaults, d.set, "expansion_limit") { cd.has_expansion_limit, cd.expansion_limit = true, d.expansion_limit }
+	if model.was_set(m, Config_Defaults, d.set, "sq_shadowing_keywords") { cd.has_sq_shadowing_keywords, cd.sq_shadowing_keywords = true, d.sq_shadowing_keywords }
 	return true
 }
 

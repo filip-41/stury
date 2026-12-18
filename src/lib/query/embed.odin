@@ -4,7 +4,7 @@ import "base:runtime"
 import "core:strings"
 import "stury:lib/core/tape"
 
-// Cross-language query composition contract (`~sql(...)`, `~jq(...)`, `~jsonpath(...)`, `~css(...)`, `~xpath(...)`).
+// Cross-language query composition contract (`~sql(...)`, `~jq(...)`, `~jsonpath(...)`, `~css(...)`, `~xpath(...)`, `~sq(...)`).
 // Callers assemble a stack-allocated `Embed_Registry` at compile time, and each compiled `Embed_Program`
 // copies its `Embed_Provider` by value so query frontends stay decoupled with no global state.
 
@@ -19,6 +19,7 @@ Embed_Lang :: enum u8 {
 	Jsonpath,
 	Css,
 	Xpath,
+	Sq,
 }
 
 Embed_Role :: enum u8 {
@@ -74,6 +75,16 @@ embed_step_budget :: #force_inline proc "contextless" (steps_remaining: ^u64) ->
 	return budget, true
 }
 
+// Writes remaining steps from `sb` back to `steps_remaining` after an embedded query run.
+embed_step_budget_finish :: #force_inline proc "contextless" (steps_remaining: ^u64, sb: ^Step_Budget) {
+	if steps_remaining == nil || sb == nil {
+		return
+	}
+	if rem, limited := step_budget_remaining(sb); limited {
+		steps_remaining^ = min(steps_remaining^, rem)
+	}
+}
+
 // Output-capped emit wrapper shared by embedded language providers (`jq`, `jsonpath`, `xpath`, `css`).
 Embed_Emit_Limit :: struct {
 	emit:        Emit_Proc,
@@ -117,6 +128,7 @@ Embed_Compile_Request :: struct {
 	aux_names:       []string,        // visible outer `--with` aux source names
 	visible_vars:    []string,        // visible outer lexical/global `$var` names (jq -> ~sql)
 	has_dynamic_aux: bool,            // true when 2nd-arg binding object keys are dynamic at compile time
+	provider_config: u32,             // forwarded from `Embed_Provider.config`
 	allocator:       runtime.Allocator,
 }
 
@@ -169,11 +181,18 @@ Embed_Provider :: struct {
 	output_prefix: proc(handle: rawptr, alloc: runtime.Allocator) -> (steps: []tape.Step, ok: bool, err: runtime.Allocator_Error),
 	// Executes `handle` on `req.input`, pushing owned `Value`s to `emit`.
 	run:           proc(req: Embed_Run_Request, emit: Emit_Proc, emit_data: rawptr) -> Run_End,
+	// Provider-defined configuration bits forwarded into `Embed_Compile_Request.provider_config`.
+	config:        u32,
 }
+
+// Optional compile-time warning callback (valid ONLY during compile(); never retained).
+Embed_Warning_Proc :: #type proc(data: rawptr, lang: Embed_Lang, line, col: int, message: string)
 
 // Stack-allocated compile-time dispatch table (no global state).
 Embed_Registry :: struct {
-	providers: [Embed_Lang]Embed_Provider,
+	providers:    [Embed_Lang]Embed_Provider,
+	warning_cb:   Embed_Warning_Proc,
+	warning_data: rawptr,
 }
 
 // Self-contained immutable embedded program stored inside outer `jq.Program` or `sql.Program`.
@@ -208,6 +227,7 @@ embed_lang_name :: proc "contextless" (lang: Embed_Lang) -> string {
 	case .Jsonpath: return "jsonpath"
 	case .Css:      return "css"
 	case .Xpath:    return "xpath"
+	case .Sq:       return "sq"
 	}
 	return "unknown"
 }
@@ -258,6 +278,9 @@ embed_lang_from_tag :: proc "contextless" (tag: string, case_insensitive := fals
 	}
 	if eq(tag, "xpath", case_insensitive) {
 		return .Xpath, false, true
+	}
+	if eq(tag, "sq", case_insensitive) {
+		return .Sq, false, true
 	}
 
 	// Format-name guardrail (always case-insensitive so `~JSON` and `~json` both get the targeted message).
@@ -368,6 +391,7 @@ compile_embed :: proc(
 	sub_req.registry = reg
 	sub_req.embed_depth = req.embed_depth + 1
 	sub_req.max_embed_depth = cap_d
+	sub_req.provider_config = prov.config
 	cres, cerr := prov.compile(sub_req)
 	if cerr.kind != .None {
 		return {}, cerr

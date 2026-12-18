@@ -436,16 +436,29 @@ can_use_conditional_whole :: proc "contextless" (plan: ^query.Plan, entry: Forma
 	return true
 }
 
+// A record-path prefix step the executors can walk to their records container: `Name` or a non-negative
+// `Index`. `Slice` is rejected even when bounded and non-negative because `exec_parallel_spine` and
+// `exec_fold` open the prefix through `open_framed_records` (`tape.records_path_refused`), whose framing
+// (`build.frame_take`/`frame_object`) and held/tree path walkers only walk `Name`/`Index`. Accepting a
+// `Slice` here would route to `Bad_Option{"path"}` (fold) or an immediate whole fallback (spine). To
+// support it, those shared record-path walkers would first need to select an array's children range
+// as the records source and the executors would need to account for the sliced record span.
+@(private = "file")
+prefix_step_is_static_nonneg :: proc "contextless" (step: tape.Step) -> bool {
+	#partial switch s in step {
+	case tape.Name:
+		return true
+	case tape.Index:
+		return s >= 0
+	case:
+		return false
+	}
+}
+
 @(private = "file")
 prefix_is_static_nonneg :: proc "contextless" (prefix: []tape.Step) -> bool {
-	for s in prefix {
-		#partial switch step in s {
-		case tape.Name:
-		case tape.Index:
-			if step < 0 {
-				return false
-			}
-		case:
+	for step in prefix {
+		if !prefix_step_is_static_nonneg(step) {
 			return false
 		}
 	}
@@ -463,12 +476,20 @@ try_decide_fold :: proc "contextless" (
 	serial_blocked, dups_build: bool,
 	want_source: query.Fold_Source,
 ) -> bool {
-	if plan == nil || plan.hints.fold.source != want_source ||
-	   !can_use_fold(plan, entry, framing, opts, serial_blocked, dups_build, &d.whys) {
+	if plan == nil {
+		return false
+	}
+	fold := &plan.hints.fold
+	root_array := want_source == .Array_Prefix && fold.source == .Records &&
+		len(fold.prefix) == 0 && framing == .Single && !opts.slurp
+	if fold.source != want_source && !root_array {
+		return false
+	}
+	if !can_use_fold(plan, entry, framing, opts, serial_blocked, dups_build, &d.whys, root_array = root_array) {
 		return false
 	}
 	d.kind = .Fold
-	d.parallel = fold_can_parallel(&plan.hints.fold, entry, framing, has_runner, opts)
+	d.parallel = fold_can_parallel(fold, entry, framing, has_runner, opts)
 	if d.parallel {
 		d.whys += {.Parallel_Worker_Pool}
 	}
@@ -505,9 +526,13 @@ can_use_fold :: proc "contextless" (
 	opts: Route_Options,
 	serial_blocked, dups_build: bool,
 	whys: ^Route_Whys,
+	root_array := false,
 ) -> bool {
 	fold := &plan.hints.fold
 	if fold.kind == .None || opts.disable_fold || opts.where_mode || opts.facts || opts.comments_out || serial_blocked || opts.force_whole || dups_build {
+		return false
+	}
+	if fold.slurp_only && !opts.slurp {
 		return false
 	}
 	if opts.dups == .First && (.Tabular_Header in entry.caps || .Columnar_Buffered_Write in entry.caps) {
@@ -515,7 +540,7 @@ can_use_fold :: proc "contextless" (
 	}
 	switch fold.source {
 	case .Records:
-		if framing == .Single {
+		if framing == .Single && !root_array {
 			return false
 		}
 	case .Array_Prefix:
@@ -523,15 +548,23 @@ can_use_fold :: proc "contextless" (
 			return false
 		}
 	}
-	if fold.kind == .Count_If {
-		if !entry.supports_scan || opts.dups == .First || fold.pred == nil || fold.pred.pred_demand.mode != .Partial {
+	if len(fold.field_path) > 0 && !prefix_is_static_nonneg(fold.field_path) {
+		return false
+	}
+	if fold.kind == .Count_If || fold.kind == .First_If {
+		if opts.dups == .First || fold.pred == nil {
 			return false
+		}
+		if fold.kind == .Count_If {
+			if !entry.supports_scan || fold.pred.pred_demand.mode != .Partial {
+				return false
+			}
+			// Preserve columnar RowGroup pruning + batch aggregation when `column_agg` applies.
+			if .Parallel_Elements in entry.caps && framing == .Elements && plan.hints.column_agg.active {
+				return false
+			}
 		}
 		if .Clark_Namespaces in entry.caps && xml_demand_has_clark(fold.pred.pred_demand) {
-			return false
-		}
-		// Preserve columnar RowGroup pruning + batch aggregation when `column_agg` applies.
-		if .Parallel_Elements in entry.caps && framing == .Elements && plan.hints.column_agg.active {
 			return false
 		}
 		if !query.conditional_has_fast_pred(fold.pred) && !has_cb(opts.avail_callbacks, .Eval_Pred) {
@@ -545,12 +578,16 @@ can_use_fold :: proc "contextless" (
 			whys^ += {.Hint_No_Emit_Total}
 			return false
 		}
-	case .First, .Last, .Index:
-		if opts.dups == .First && (framing == .Members || .Cross_Record_Refs in entry.caps) {
+	case .First, .Last, .Index, .First_If:
+		if fold.kind != .First_If && opts.dups == .First && (framing == .Members || .Cross_Record_Refs in entry.caps) {
 			return false
 		}
 		if !has_cb(opts.avail_callbacks, .Eval_Each) {
 			whys^ += {.Hint_No_Eval_Each}
+			return false
+		}
+	case .Sum, .Avg, .Min, .Max:
+		if opts.dups == .First || opts.disable_projection_direct {
 			return false
 		}
 	}

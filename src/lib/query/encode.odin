@@ -1,23 +1,29 @@
 package query
 
+import "base:runtime"
 import "core:encoding/base32"
 import "core:encoding/base64"
 import "core:encoding/hex"
+import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
-// Byte encodings of texts: base64 (standard and URL alphabets), base32, hex and percent encoding, each way.
+// Byte encodings of texts: base64 (standard and URL alphabets), base32, base58, hex and percent encoding, each way.
 
 Base :: enum u8 {
 	Base64,
 	Base64_Url,
 	Base32,
+	Base58,
 }
 
-// `s` in `base`, `pad` filling the last group with `=`.
+// `s` in `base`, `pad` filling the last group with `=` (ignored for `.Base58`).
 @(require_results)
 encode_base :: proc(h: ^Heap, s: string, base: Base, pad: bool) -> (res: Value, status: Status) {
 	data := transmute([]u8)s
+	if base == .Base58 {
+		return encode_base58(h, data)
+	}
 	if base == .Base64 && pad {
 		n, ok := spell.base64_room(len(data))
 		if !ok {
@@ -49,6 +55,8 @@ encode_base :: proc(h: ^Heap, s: string, base: Base, pad: bool) -> (res: Value, 
 	case .Base32:
 		_, err := base32.encode_into_buf(out, data, options = options32)
 		ensure(err == nil, "the text holds the length the encoder gave")
+	case .Base58:
+		unreachable()
 	}
 	return v, .Ok
 }
@@ -59,10 +67,13 @@ Decode_Fault :: enum u8 {
 	Lone_Digit, // a last digit that holds no whole byte
 }
 
-// The text of the bytes base 64 or 32 text `s` in `base` holds, padding optional, each ill-formed UTF-8 sequence one
-// U+FFFD, or the fault that is in `s`.
+// The text of the bytes base 64, 32, or 58 text `s` in `base` holds, padding optional, each ill-formed UTF-8
+// sequence one U+FFFD, or the fault that is in `s`.
 @(require_results)
 decode_base :: proc(h: ^Heap, s: string, base: Base) -> (res: Value, fault: Decode_Fault, status: Status) {
+	if base == .Base58 {
+		return decode_base58(h, s)
+	}
 	alloc := heap_allocator(h)
 	room := len(s) / 8 * 5 + 4 if base == .Base32 else len(s) / 4 * 3 + 2
 	out := make([]u8, room, alloc)
@@ -82,6 +93,8 @@ decode_base :: proc(h: ^Heap, s: string, base: Base) -> (res: Value, fault: Deco
 		err: base32.Error
 		decoded, err = base32.decode_into_buf(out, s)
 		malformed, failed = err == base32.Decode_Error.Malformed_Quantum, err != nil
+	case .Base58:
+		unreachable()
 	}
 	if failed {
 		if malformed && !has_bad_digit(s, base) {
@@ -108,12 +121,156 @@ has_bad_digit :: proc(s: string, base: Base) -> bool {
 			d = base64.DEC_URL_TABLE[c]
 		case .Base32:
 			d = base32.DEC_TABLE[c]
+		case .Base58:
+			d = BASE58_DEC_TABLE[c] - 1
 		}
 		if d < 0 {
 			return true
 		}
 	}
 	return false
+}
+
+@(private = "file")
+BASE58_ALPHABET :: "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+// Value is `digit + 1` (1..58); 0 marks bytes outside the Base58 alphabet.
+@(private = "file", rodata)
+BASE58_DEC_TABLE := [256]i8 {
+	'1' = 1,  '2' = 2,  '3' = 3,  '4' = 4,  '5' = 5,  '6' = 6,  '7' = 7,  '8' = 8,  '9' = 9,
+	'A' = 10, 'B' = 11, 'C' = 12, 'D' = 13, 'E' = 14, 'F' = 15, 'G' = 16, 'H' = 17,
+	'J' = 18, 'K' = 19, 'L' = 20, 'M' = 21, 'N' = 22, 'P' = 23, 'Q' = 24, 'R' = 25,
+	'S' = 26, 'T' = 27, 'U' = 28, 'V' = 29, 'W' = 30, 'X' = 31, 'Y' = 32, 'Z' = 33,
+	'a' = 34, 'b' = 35, 'c' = 36, 'd' = 37, 'e' = 38, 'f' = 39, 'g' = 40, 'h' = 41,
+	'i' = 42, 'j' = 43, 'k' = 44, 'm' = 45, 'n' = 46, 'o' = 47, 'p' = 48, 'q' = 49,
+	'r' = 50, 's' = 51, 't' = 52, 'u' = 53, 'v' = 54, 'w' = 55, 'x' = 56, 'y' = 57, 'z' = 58,
+}
+
+@(private = "file", require_results)
+encode_base58 :: proc(h: ^Heap, data: []u8) -> (res: Value, status: Status) {
+	if len(data) == 0 {
+		return text_value(h, "")
+	}
+	zeros := 0
+	for zeros < len(data) && data[zeros] == 0 {
+		zeros += 1
+	}
+	rem := data[zeros:]
+	if len(rem) == 0 {
+		v, out := make_text(h, zeros) or_return
+		for i in 0 ..< zeros {
+			out[i] = '1'
+		}
+		return v, .Ok
+	}
+	if len(rem) > (max(int) - 100) / 138 {
+		return NULL, fail_memory(h)
+	}
+	size := len(rem) * 138 / 100 + 1
+	alloc := heap_allocator(h)
+	buf, berr := make([]u8, size, alloc)
+	if berr != nil {
+		return NULL, fail_memory(h)
+	}
+	defer delete(buf, alloc)
+
+	length := 0
+	for b in rem {
+		carry := int(b)
+		i := 0
+		for j := size - 1; (carry != 0 || i < length) && j >= 0; j -= 1 {
+			carry += 256 * int(buf[j])
+			buf[j] = u8(carry % 58)
+			carry /= 58
+			i += 1
+		}
+		length = i
+	}
+	start := size - length
+	for start < size && buf[start] == 0 {
+		start += 1
+	}
+	n := zeros + (size - start)
+	v, out := make_text(h, n) or_return
+	for i in 0 ..< zeros {
+		out[i] = '1'
+	}
+	alpha := BASE58_ALPHABET
+	for i := start; i < size; i += 1 {
+		out[zeros + (i - start)] = alpha[buf[i]]
+	}
+	return v, .Ok
+}
+
+@(private = "file", require_results)
+decode_base58 :: proc(h: ^Heap, s: string) -> (res: Value, fault: Decode_Fault, status: Status) {
+	if len(s) == 0 {
+		v := text_value(h, "") or_return
+		return v, .None, .Ok
+	}
+	raw := transmute([]u8)s
+	zeros := 0
+	for zeros < len(raw) && raw[zeros] == '1' {
+		zeros += 1
+	}
+	rem := raw[zeros:]
+	for c in rem {
+		if BASE58_DEC_TABLE[c] == 0 {
+			return NULL, .Bad_Digit, .Ok
+		}
+	}
+	alloc := heap_allocator(h)
+	if len(rem) == 0 {
+		out, oerr := make([]u8, zeros, alloc)
+		if oerr != nil {
+			return NULL, .None, fail_memory(h)
+		}
+		defer delete(out, alloc)
+		v := text_lossy(h, out) or_return
+		return v, .None, .Ok
+	}
+	if len(rem) > (max(int) - 1000) / 733 {
+		return NULL, .None, fail_memory(h)
+	}
+	size := len(rem) * 733 / 1000 + 1
+	buf, berr := make([]u8, size, alloc)
+	if berr != nil {
+		return NULL, .None, fail_memory(h)
+	}
+	defer delete(buf, alloc)
+
+	length := 0
+	for c in rem {
+		carry := int(BASE58_DEC_TABLE[c] - 1)
+		i := 0
+		for j := size - 1; (carry != 0 || i < length) && j >= 0; j -= 1 {
+			carry += 58 * int(buf[j])
+			buf[j] = u8(carry & 0xFF)
+			carry >>= 8
+			i += 1
+		}
+		length = i
+	}
+	start := size - length
+	for start < size && buf[start] == 0 {
+		start += 1
+	}
+	if zeros <= start {
+		for i in start - zeros ..< start {
+			buf[i] = 0
+		}
+		v := text_lossy(h, buf[start - zeros:size]) or_return
+		return v, .None, .Ok
+	}
+	total := zeros + (size - start)
+	out, oerr := make([]u8, total, alloc)
+	if oerr != nil {
+		return NULL, .None, fail_memory(h)
+	}
+	defer delete(out, alloc)
+	copy(out[zeros:], buf[start:size])
+	v := text_lossy(h, out) or_return
+	return v, .None, .Ok
 }
 
 // A string of `bytes`, each ill-formed UTF-8 sequence one U+FFFD, as `utf8_sequence` reads them.
@@ -209,4 +366,73 @@ percent_encode :: proc(h: ^Heap, s: string, keep: string) -> (res: Value, status
 		}
 	}
 	return v, .Ok
+}
+
+// RFC 3986 percent-encoding of `s`: ASCII letters, digits and `-_.~` stay as they are.
+@(require_results)
+uri_encode :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
+	return percent_encode(h, s, "-_.~")
+}
+
+// Percent-decodes `s` and rejects invalid UTF-8 byte sequences.
+@(require_results)
+uri_decode :: proc(h: ^Heap, s: string) -> (res: Value, ok: bool, status: Status) {
+	out, aerr := make([dynamic]u8, 0, len(s), heap_allocator(h))
+	if aerr != nil {
+		return NULL, false, fail(h, .Memory, .None)
+	}
+	defer delete(out)
+	raw := transmute([]u8)s
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b == '%' {
+			if i + 2 >= len(raw) {
+				return NULL, false, .Ok
+			}
+			hi := spell.HEX_NIBBLE[raw[i + 1]]
+			lo := spell.HEX_NIBBLE[raw[i + 2]]
+			if (hi | lo) & 0xF0 != 0 {
+				return NULL, false, .Ok
+			}
+			b = (hi << 4) | lo
+			i += 3
+		} else {
+			i += 1
+		}
+		if _, err := append(&out, b); err != nil {
+			return NULL, false, fail(h, .Memory, .None)
+		}
+	}
+	decoded := string(out[:])
+	if !utf8.valid_string(decoded) {
+		return NULL, false, .Ok
+	}
+	v := text_value(h, decoded) or_return
+	return v, true, .Ok
+}
+
+// Escapes `&<>'"` and NUL as jq's `@html` does.
+@(require_results)
+html_escape :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
+	out, aerr := make([dynamic]u8, 0, len(s), heap_allocator(h))
+	if aerr != nil {
+		return NULL, fail(h, .Memory, .None)
+	}
+	defer delete(out)
+	for c in transmute([]u8)s {
+		err: runtime.Allocator_Error
+		switch c {
+		case '<':  _, err = append(&out, "&lt;")
+		case '>':  _, err = append(&out, "&gt;")
+		case '&':  _, err = append(&out, "&amp;")
+		case '\'': _, err = append(&out, "&apos;")
+		case '"':  _, err = append(&out, "&quot;")
+		case 0:    _, err = append(&out, `\0`)
+		case:      _, err = append(&out, c)
+		}
+		if err != nil {
+			return NULL, fail(h, .Memory, .None)
+		}
+	}
+	return text_value(h, string(out[:]))
 }

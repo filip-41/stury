@@ -68,6 +68,8 @@ Options :: struct {
 	// Use `.First` to let a path read stop at the first matching key; `.Last` must scan to the closing brace.
 	// `validate` refuses `.Refuse` unless the format has `.Names_Ahead`.
 	dups:       Duplicates,
+	// Caller hint for record-stream reads to stop once an answer is settled instead of validating trailing bytes.
+	stop_early: bool,
 	// Grammar relaxations allowed during the read (see `Tolerance`).
 	tolerate:   Tolerances,
 	// Streaming piece-by-piece state, or nil when reading a complete buffer.
@@ -249,8 +251,8 @@ when size_of(rawptr) == 8 {
 // Static descriptor for one format specification (e.g. JSON, JSONC, JSON5), stored in rodata.
 // Provides everything needed to read an already-built `Document`; entry points for parsing live on `Reads` so
 // document-only consumers do not link unused parsers.
-// Hot metadata and callbacks sit in the first 64 bytes; cold fields (`name`, `text_ext`, `close_end`) sit past byte 64.
-// Optional callbacks (`bounds`, `decode`, `room`, `text_ext`, `close_end`) are nil-guarded by callers;
+// Hot metadata and callbacks sit in the first 64 bytes; cold fields (`name`, `text_ext`, `close_end`, `raw_span`) sit past byte 64.
+// Optional callbacks (`bounds`, `decode`, `room`, `text_ext`, `close_end`, `raw_span`) are nil-guarded by callers;
 // `number`, `same_text`, and `key_hash` must be non-nil whenever a document holds numbers or decoded/mixed-kind keys.
 Format :: struct {
 	caps:      Caps,
@@ -277,6 +279,8 @@ Format :: struct {
 	text_ext:  proc(src: []u8, allocator: runtime.Allocator) -> (ext: ^Doc_Ext, ok: bool),
 	// Optional: byte offset just past container `at`'s closing delimiter, or false when unavailable (e.g. `.Held`).
 	close_end: proc "contextless" (doc: ^Document, at: Node_Index) -> (end: u64, ok: bool),
+	// Optional: authored byte span `[lo, hi)` of node `at` in `doc.src` (e.g. markup open/close tags), or false to use the default span.
+	raw_span:  proc "contextless" (doc: ^Document, at: Node_Index) -> (lo, hi: u64, ok: bool),
 }
 
 // Runtime dispatch table for parsing a format selected dynamically. Kept separate from `Format` so programs that only
@@ -386,7 +390,7 @@ Runner :: struct {
 when size_of(rawptr) == 8 {
 	#assert(size_of(Format_Options) == 32)
 	#assert(size_of(Options) == 112)
-	#assert(size_of(Format) == 96 && offset_of(Format, name) == 64)
+	#assert(size_of(Format) == 104 && offset_of(Format, name) == 64)
 	#assert(size_of(Reads) == 32)
 	#assert(size_of(Runner) == 32)
 }

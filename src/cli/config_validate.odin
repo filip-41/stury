@@ -313,7 +313,8 @@ enum_choices_for_ptr :: proc(ptr: string) -> []string {
 	case "schema_draft": return SCHEMA_DRAFT_CHOICES[:]
 	case "encoding":     return ENCODING_CHOICES[:]
 	case "lang":         return FILTER_LANG_CHOICES[:]
-	case "report":       return REPORT_CHOICES[:]
+	case "report":                return REPORT_CHOICES[:]
+	case "sq_shadowing_keywords": return SQ_SHADOWING_CHOICES[:]
 	}
 	return nil
 }

@@ -28,7 +28,7 @@ cursor_open :: proc(h: ^Heap, v: Value) -> (c: Cursor, s: Status) {
 	d := (^Doc_Block)(v.p)
 	p: tape.Presence
 	err: runtime.Allocator_Error
-	c.children, p, err = tape.children(reader(d), tape.Node_Index(v.n), h.allocator)
+	c.children, p, err = tape.children(reader(d), tape.Node_Index(v.n), heap_allocator(h))
 	if err != nil {
 		return c, fail_memory(h)
 	}
@@ -169,7 +169,7 @@ grouped :: #force_no_inline proc(h: ^Heap, v: Value) -> (res: Value, status: Sta
 	defer if status != .Ok {
 		release(h, out)
 	}
-	c, p, err := tape.children(reader(d), tape.Node_Index(v.n), h.allocator)
+	c, p, err := tape.children(reader(d), tape.Node_Index(v.n), heap_allocator(h))
 	if err != nil {
 		return NULL, fail_memory(h)
 	}

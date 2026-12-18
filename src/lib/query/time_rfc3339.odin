@@ -1,29 +1,56 @@
-package jq
+package query
 
 import "core:math"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
-import "stury:lib/query"
 
 // RFC 3339 date-times: `YYYY-MM-DDThh:mm:ss[.fraction](Z|+hh:mm|-hh:mm)` and seconds since the Unix epoch.
 
+// What a time operation's error says in `Error.sub`, with `op` `.Time`.
+Time_Fault :: enum u8 {
+	None,
+	Number, // the input is no number
+	Array, // the input is no array
+	Datetime, // the array is no broken-down time
+	Format, // the format is no string
+	Strings, // the input or the format is no string
+	Calendar, // the instant has no broken-down time
+	Representation, // the broken-down time names no instant
+	Unsupported, // the instant two seconds before the epoch, which timegm cannot tell from its error value
+	Mismatch, // text `a` does not read as format `b`
+	Failure, // the formatted text is empty or too long
+	Rfc3339, // `a` is no RFC 3339 date-time
+	Years, // the instant is outside the years 0000 to 9999
+	Date_Literal, // `a` is not a valid RFC 3339 / TOML date, time, or date-time
+}
+
+fail_time :: proc(h: ^Heap, kind: Error_Kind, fault: Time_Fault, a := ABSENT, b := ABSENT) -> Status {
+	status := fail(h, kind, .Time, a, b)
+	h.err.sub = u8(fault)
+	return status
+}
+
+@(private = "file")
+RFC3339_DAY :: 86400
+
 // Seconds since the epoch of RFC 3339 date-time `text` with any offset, the fraction kept. The `T` and `Z` may be
 // lower case, a space for the `T` is not read, and second 60 is read only as the last second of a UTC day.
-rfc3339_seconds :: proc(h: ^query.Heap, text: query.Value) -> (res: query.Value, status: query.Status) {
-	if !query.is_text(text) {
-		return query.NULL, fail_time(h, .Types, .Strings, text)
+@(require_results)
+from_rfc3339 :: proc(h: ^Heap, text: Value) -> (res: Value, status: Status) {
+	if !is_text(text) {
+		return NULL, fail_time(h, .Types, .Strings, text)
 	}
-	s := query.text_of(text)
+	s := text_of(text)
 	secs, fraction, ok := read_rfc3339(s)
 	if !ok {
-		return query.NULL, fail_time(h, .Parse, .Rfc3339, text)
+		return NULL, fail_time(h, .Parse, .Rfc3339, text)
 	}
 	if fraction == 0 {
-		return query.int_value(secs), .Ok
+		return int_value(secs), .Ok
 	}
-	return query.double_value(f64(secs) + fraction), .Ok
+	return double_value(f64(secs) + fraction), .Ok
 }
 
 @(private = "file")
@@ -42,18 +69,38 @@ read_rfc3339 :: proc(s: string) -> (secs: i64, fraction: f64, ok: bool) {
 	return secs, fraction, true
 }
 
-// Number `v`, seconds since the epoch, as an RFC 3339 date-time in UTC, years 0000 to 9999: the fraction is written
-// only when there is one, in the digits of the number's shortest spelling.
-rfc3339_text :: proc(h: ^query.Heap, v: query.Value) -> (res: query.Value, status: query.Status) {
-	if !query.is_number(v) {
-		return query.NULL, fail_time(h, .Types, .Number, v)
+// Formats `v` (Unix epoch seconds, an ISO-8601 date/date-time string, or a temporal date/datetime value)
+// as an RFC 3339 date-time in UTC, years 0000 to 9999. For numbers, any fraction is written in the digits
+// of the number's shortest spelling.
+@(require_results)
+to_rfc3339 :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
+	if type_of(v) == .String {
+		s := text_of(v)
+		if secs, ok := parse_iso8601_utc_sec(s); ok {
+			return to_rfc3339(h, int_value(secs))
+		}
+		if value_may_have_facts(v) {
+			dk := value_date_kind(h, v)
+			if dk == .Datetime || dk == .Local_Datetime || dk == .Local_Date {
+				if tk, tok := parse_temporal_key(s, dk); tok {
+					if tk.nsec == 0 {
+						return to_rfc3339(h, int_value(tk.sec))
+					}
+					return to_rfc3339(h, double_value(f64(tk.sec) + f64(tk.nsec) * 1e-9))
+				}
+			}
+		}
+		return NULL, fail_time(h, .Types, .Number, v)
 	}
-	f := query.as_f64(v)
+	if !is_number(v) {
+		return NULL, fail_time(h, .Types, .Number, v)
+	}
+	f := as_f64(v)
 	if math.is_nan(f) {
-		return query.NULL, fail_time(h, .Types, .Number, v)
+		return NULL, fail_time(h, .Types, .Number, v)
 	}
 	if f < -62167219200 || f >= 253402300800 {
-		return query.NULL, fail_time(h, .Range, .Years, v)
+		return NULL, fail_time(h, .Range, .Years, v)
 	}
 	spelled: [400]u8
 	text := strconv.write_float(spelled[:], abs(f), 'f', -1, 64, {})
@@ -80,8 +127,8 @@ rfc3339_text :: proc(h: ^query.Heap, v: query.Value) -> (res: query.Value, statu
 			fraction = string(complement[:len(fraction)])
 		}
 	}
-	days := math.floor_div(secs, DAY)
-	rest := secs - days * DAY
+	days := math.floor_div(secs, RFC3339_DAY)
+	rest := secs - days * RFC3339_DAY
 	y, m, d := spell.civil_from_days_i64(days)
 	// 19 bytes of date and time, the fraction at most as long as `spelled`, and the `Z`.
 	room: [24 + len(spelled)]u8
@@ -110,23 +157,21 @@ rfc3339_text :: proc(h: ^query.Heap, v: query.Value) -> (res: query.Value, statu
 		strings.write_string(&out, fraction)
 	}
 	strings.write_byte(&out, 'Z')
-	return query.text_value(h, strings.to_string(out))
+	return text_value(h, strings.to_string(out))
 }
 
 // Validates `text` as an RFC 3339 / TOML date-time, local date-time, local date, or local time,
 // and returns a string value tagged with its corresponding `tape.DATE_NAMES` `.Tag` fact so formats
 // with native datetime literals (such as TOML) serialize it as a native unquoted date/time value.
-@(private)
-date_literal_value :: proc(h: ^query.Heap, text: query.Value) -> (res: query.Value, status: query.Status) {
-	if !query.is_text(text) {
-		return query.NULL, fail_time(h, .Types, .Strings, text)
+@(require_results)
+date_literal_value :: proc(h: ^Heap, text: Value) -> (res: Value, status: Status) {
+	if !is_text(text) {
+		return NULL, fail_time(h, .Types, .Strings, text)
 	}
-	s := query.text_of(text)
+	s := text_of(text)
 	dk := spell.classify_toml_datetime(s, optional_seconds = true)
 	if dk == .None {
-		return query.NULL, fail_time(h, .Parse, .Date_Literal, text)
+		return NULL, fail_time(h, .Parse, .Date_Literal, text)
 	}
-	sv := query.text_value(h, s) or_return
-	ov_v := query.overlay_wrap_value(h, sv) or_return
-	return query.fact_write(h, ov_v, .Tag, "", false, query.text_borrowed(tape.DATE_NAMES[tape.Date_Kind(dk)]))
+	return date_tagged_value(h, s, tape.Date_Kind(dk))
 }

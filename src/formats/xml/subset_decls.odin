@@ -380,7 +380,13 @@ replacement_text :: proc "contextless" (d: ^Dtd, value: []u8) -> (lo: u64, n: u3
 		c := value[i]
 		switch {
 		case c == '&' && value[i + 1] == '#':
-			k, r, _ := decode_reference(value[i:])
+			k, r, _, ref_ok := decode_reference(value[i:])
+			if !ref_ok {
+				out[w] = c
+				w += 1
+				i += 1
+				break
+			}
 			w += rune_text(out[w:][:4], r)
 			i += k
 		case c == '\r':

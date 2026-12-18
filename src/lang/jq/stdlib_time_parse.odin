@@ -75,7 +75,7 @@ name :: proc(r: ^Reading, names: []string) -> (int, bool) {
 
 parse_time :: proc(h: ^query.Heap, text, format: query.Value, zones: Zones) -> (res: query.Value, status: query.Status) {
 	if !query.is_text(text) || !query.is_text(format) {
-		return query.NULL, fail_time(h, .Types, .Strings, text, format)
+		return query.NULL, query.fail_time(h, .Types, .Strings, text, format)
 	}
 	r := Reading{
 		zones = zones, text = time_c_str(query.text_of(text)),
@@ -83,7 +83,7 @@ parse_time :: proc(h: ^query.Heap, text, format: query.Value, zones: Zones) -> (
 		week_no = -1, century = -1, year2 = -1, pm = -1,
 	}
 	if !conversions(&r, time_c_str(query.text_of(format))) || (r.at < len(r.text) && !is_blank(r.text[r.at])) {
-		return query.NULL, fail_time(h, .Parse, .Mismatch, text, format)
+		return query.NULL, query.fail_time(h, .Parse, .Mismatch, text, format)
 	}
 	finish(&r)
 	out := civil_value(h, r.civil, 0) or_return

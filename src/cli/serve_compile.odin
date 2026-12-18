@@ -218,6 +218,33 @@ serve_compile_or_get_jsonpath :: proc(
 	return serve_cache_finish_entry(srv, {kind = .Jsonpath, jp_prog = prog}, opts_key, source, req_alloc)
 }
 
+
+@(private, optimization_mode = "favor_size")
+serve_compile_or_get_sq :: proc(
+	srv: ^Serve_State,
+	source: string,
+	req_alloc: runtime.Allocator,
+) -> (
+	entry: ^Serve_Cache_Entry,
+	cached: bool,
+	err_code, err_msg: string,
+	err_line, err_col: u64,
+) {
+	opts_key := "sq"
+	if hit, ok := serve_cache_get(&srv.cache, .Sq, opts_key, source); ok {
+		return hit, true, "", "", 0, 0
+	}
+	ca := srv.cache.s3.alloc
+	prog, cerr, cmsg := stury.sq_compile(source, {}, ca)
+	if cerr != .None || prog == nil {
+		if prog != nil { stury.sq_destroy(prog) }
+		msg := strings.clone(cmsg if cmsg != "" else "invalid sq program", req_alloc)
+		if cmsg != "" { delete(cmsg, ca) }
+		return nil, false, "COMPILE_ERROR", msg, 0, 0
+	}
+	return serve_cache_finish_entry(srv, {kind = .Sq, sq_prog = prog}, opts_key, source, req_alloc)
+}
+
 @(private, optimization_mode = "favor_size")
 serve_compile_or_get_sql :: proc(
 	srv: ^Serve_State,

@@ -215,6 +215,18 @@ run_jq_special :: proc(
 		}
 		last_disp := wex.hook_ctx.file_path
 		wex.file_name = last_disp
+		if sh.lang == .Sq {
+			raw_str := query.text_of(sv) if query.type_of(sv) == .String else ""
+			ee := stury.session_eval_sq_value(w, sv, false, {file_path = last_disp}, emit, raw_source = raw_str)
+			query.release(&w.h, sv)
+			if ee != .None && ee != .Stopped {
+				_ = out_stream_flush(osink)
+				fcode := handle_shared_result(o, sh, {err = ee}, last_disp, nil, engine.spec_of_id(.Json), stderr_w, alloc)
+				return EXIT_USAGE if wex.hook_ctx.has_open_err else fcode
+			}
+			if wex.hook_ctx.has_open_err { return EXIT_USAGE }
+			return finalize_shared_status(o, sh, osink, stderr_w)
+		}
 		ee := stury.session_run_jq_value(w, &w.run, sv, {file_path = last_disp}, emit, true)
 		stury.session_merge_outcome(&sh.session, w, {}, ee, true)
 		if wex.hook_ctx.has_open_err && ee != .Halted { return EXIT_USAGE }
@@ -592,7 +604,7 @@ run_jq_special :: proc(
 		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = last_disp, last_disp, last_nl
 		wex.hook_ctx.doc_index, wex.hook_ctx.cur_file_index = 0, last_fidx
 		ee, _ := eval_session_value_owned(sh, w, run_arr, false, {file_path = last_disp}, emit)
-		if sh.lang == .Sql || sh.lang == .Jsonpath {
+		if sh.lang == .Sql || sh.lang == .Jsonpath || sh.lang == .Sq {
 			if sh.lang == .Sql && ee == .None && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline {
 				_, ee = stury.session_finish_sql_pipeline(w, emit, wex.file_name)
 			}

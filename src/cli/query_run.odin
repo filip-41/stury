@@ -127,9 +127,9 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 			fmt.wprintf(stderr_w, "stury: budget exceeded (%s): %s%s\n", file, msg, budget_flag_hint(o.budget, msg))
 			return EXIT_RUNTIME
 		}
-		if sh.lang == .Jsonpath || sh.lang == .Sql {
-			err_prefix := "sql error" if sh.lang == .Sql else "error"
-			rt_label := "sql" if sh.lang == .Sql else "jsonpath"
+		if sh.lang == .Jsonpath || sh.lang == .Sql || sh.lang == .Sq {
+			err_prefix := "sql error" if sh.lang == .Sql else ("sq error" if sh.lang == .Sq else "error")
+			rt_label := "sql" if sh.lang == .Sql else ("sq" if sh.lang == .Sq else "jsonpath")
 			if sh.merge.err_msg != "" {
 				fmt.wprintf(stderr_w, "stury: %s (%s): %s\n", err_prefix, file, sh.merge.err_msg)
 			} else if res.err == .Tainted {
@@ -264,7 +264,7 @@ run_query :: proc(
 	}
 	defer if stage_one_doc && !fast_exit { bytes.buffer_destroy(&one_doc_buf) }
 
-	code := run_query_into(o, &cfg, target_osink, stdin_override, stderr_w, base_runner, alloc, fast_exit, rctx)
+	code := run_query_into(o, &cfg, target_osink, stdout_w, stdin_override, stderr_w, base_runner, alloc, fast_exit, rctx)
 	if stage_one_doc {
 		if query_should_flush(o, code, rctx_commit_on_skip_bad(rctx)) {
 			if !out_stream_flush(&one_doc_osink) {
@@ -290,6 +290,7 @@ run_query_into :: proc(
 	o: ^Options,
 	cfg: ^Render_Config,
 	osink: ^Out_Stream,
+	stdout_w: io.Writer,
 	stdin_override: Maybe([]u8),
 	stderr_w: io.Writer,
 	base_runner: ^tape.Runner,
@@ -307,10 +308,38 @@ run_query_into :: proc(
 	jq_plan: jq.Plan
 	jp_prog: ^stury.Jsonpath_Program
 	sql_prog: ^stury.Sql_Program
+	sq_prog: ^stury.Sq_Program
 	plan_ptr: ^query.Plan
 	sh: ^Shared_Query_State
 
-	if o.jsonpath {
+	if o.sq {
+		sq_ok: bool
+		sq_code: int
+		sq_prog, sq_ok, sq_code = compile_sq_cmd(o, o.filter, stderr_w, alloc, default_src = "input", stdin_override = stdin_override)
+		if !sq_ok { return sq_code }
+		if stury.sq_program_is_update(sq_prog) {
+			defer stury.sq_destroy(sq_prog)
+			return run_edit_compiled_sq(o, sq_prog, stdin_override, osink, stdout_w, stderr_w, base_runner, alloc, rctx)
+		}
+		if o.in_place {
+			stury.sq_destroy(sq_prog)
+			fmt.wprintln(stderr_w, "stury: error: --in-place with --sq requires an update { ... } program")
+			return EXIT_USAGE
+		}
+		if stury.sq_program_is_check(sq_prog) {
+			defer stury.sq_destroy(sq_prog)
+			return run_check_compiled_sq(o, sq_prog, stdin_override, stdout_w, stderr_w, base_runner, alloc, rctx)
+		}
+		plan_ptr = &sq_prog.plan
+		serr: string
+		sh, serr = shared_query_init_sq(o, cfg, sq_prog, osink, stderr_w, alloc)
+		if serr != "" {
+			fmt.wprintf(stderr_w, "stury: error: %s\n", serr)
+			delete(serr, alloc)
+			stury.sq_destroy(sq_prog)
+			return EXIT_USAGE
+		}
+	} else if o.jsonpath {
 		jp_ok: bool
 		jp_code: int
 		jp_prog, jp_ok, jp_code = compile_jsonpath_cmd(o, o.filter, stderr_w, alloc, stdin_override = stdin_override)
@@ -358,7 +387,7 @@ run_query_into :: proc(
 	}
 	defer if !fast_exit {
 		shared_query_destroy(sh)
-		if o.jsonpath { stury.jsonpath_destroy(jp_prog) } else if o.sql { stury.sql_destroy(sql_prog) } else { jq.destroy_plan(&jq_plan); jq.destroy_program(jq_prog) }
+		if o.sq { stury.sq_destroy(sq_prog) } else if o.jsonpath { stury.jsonpath_destroy(jp_prog) } else if o.sql { stury.sql_destroy(sql_prog) } else { jq.destroy_plan(&jq_plan); jq.destroy_program(jq_prog) }
 	}
 
 	xml_sc_cache: Schema_Cache
@@ -435,11 +464,11 @@ run_query_into :: proc(
 	sql_no_main := o.sql && !stury.sql_uses_main_input(sql_prog)
 
 	has_cfg_rules := has_project_rules(o)
-	want_tty_hint := should_emit_tty_hint(o) && stderr_w.procedure != nil && len(jq_plan.contract.main.paths) > 0
+	want_tty_hint := !o.sq && should_emit_tty_hint(o) && stderr_w.procedure != nil && len(jq_plan.contract.main.paths) > 0
 	if want_tty_hint {
 		sh.track_exit_status = true
 	}
-	want_csv_hint := should_emit_tty_hint(o, csv_infer = true) && stderr_w.procedure != nil &&
+	want_csv_hint := !o.sq && should_emit_tty_hint(o, csv_infer = true) && stderr_w.procedure != nil &&
 		((!o.jsonpath && !o.sql && jq.program_has_field_num_cmp(jq_prog)) || sql_static_num_cmp)
 	if o.sample > 0 && !sql_no_main {
 		code := run_sampled_query(o, cfg, sh, worker, osink, emit, &qw, paths, stdin_override, stderr_w, alloc, &xml_sc_cache, want_csv_hint, &csv_hint_emitted, rctx)
@@ -449,7 +478,7 @@ run_query_into :: proc(
 		return EXIT_USAGE if qw.write_failed else code
 	}
 	if o.each && !sql_no_main {
-		code := run_jq_each_files(o, cfg, plan_ptr, &jq_plan if (!o.jsonpath && !o.sql) else nil, sh, worker, osink, emit, &qw, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &xml_sc_cache, rctx)
+		code := run_jq_each_files(o, cfg, plan_ptr, &jq_plan if (!o.jsonpath && !o.sql && !o.sq) else nil, sh, worker, osink, emit, &qw, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &xml_sc_cache, rctx)
 		if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
 		return EXIT_USAGE if qw.write_failed else code
 	}
@@ -484,7 +513,7 @@ run_query_into :: proc(
 	}
 
 	if o.null_input || sql_no_main {
-		hpaths := paths if (!o.jsonpath && !o.sql && (len(o.files) > 0 || o.walked)) else (STDIN_FALLBACK_PATHS[:] if (!o.jsonpath && !o.sql && (.Inputs in jq_plan.serial)) else nil)
+		hpaths := paths if (!o.jsonpath && !o.sql && !o.sq && (len(o.files) > 0 || o.walked)) else (STDIN_FALLBACK_PATHS[:] if (!o.jsonpath && !o.sql && !o.sq && (.Inputs in jq_plan.serial)) else nil)
 		_ = take_dropped_facts(cfg)
 		null_extra := aux_set_source_facts(sh)
 		if !o.raw_input && len(hpaths) > 0 {
@@ -504,7 +533,7 @@ run_query_into :: proc(
 		return EXIT_USAGE if qw.write_failed else code
 	}
 
-	is_inputs_loop := !o.jsonpath && !o.sql && !o.slurp && (.Inputs in jq_plan.serial)
+	is_inputs_loop := !o.jsonpath && !o.sql && !o.sq && !o.slurp && (.Inputs in jq_plan.serial)
 	if is_inputs_loop || o.raw_input || o.slurp || o.stream {
 		_ = take_dropped_facts(cfg)
 		sp0, _ := detect_file_spec(o, paths[0] if len(paths) > 0 else "-", alloc)

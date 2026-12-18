@@ -1,5 +1,6 @@
 package query
 
+import "base:runtime"
 import "core:math"
 import base_sort "stury:lib/base/sort"
 
@@ -13,7 +14,6 @@ Bivariate_Op :: enum u8 {
 	Linreg,
 }
 
-@(private)
 Scale_Op :: enum u8 {
 	Fractions,
 	Zscore,
@@ -419,21 +419,69 @@ build_hist_bin :: proc(h: ^Heap, lo, hi: f64, cnt: i64) -> (res: Value, status: 
 
 // Bivariate statistics (`corr`, `cov`, `linreg`) over parallel numeric arrays `xs` and `ys`.
 // Divides by `sqrt(sxx)` and `sqrt(syy)` separately to avoid overflow/underflow in `sxx * syy`.
+// When `skip_nulls` is true, drops any index where either array has `null`/`absent` (still requiring equal lengths
+// and rejecting non-numeric non-null elements).
 @(require_results)
-bivariate :: proc(h: ^Heap, xs_v, ys_v: Value, op: Bivariate_Op) -> (res: Value, status: Status) {
-	xs, ok1 := extract_f64_slice(h, xs_v) or_return
-	if !ok1 { return NULL, .Error }
+bivariate :: proc(h: ^Heap, xs_v, ys_v: Value, op: Bivariate_Op, skip_nulls := false) -> (res: Value, status: Status) {
 	alloc := heap_allocator(h)
+	xs, ys: []f64
 	defer if xs != nil { delete(xs, alloc) }
-
-	ys, ok2 := extract_f64_slice(h, ys_v) or_return
-	if !ok2 { return NULL, .Error }
 	defer if ys != nil { delete(ys, alloc) }
+	n := 0
 
-	if len(xs) != len(ys) {
-		return NULL, raise_text(h, "bivariate stats: arrays must have equal length")
+	if !skip_nulls {
+		ok1, ok2: bool
+		xs, ok1 = extract_f64_slice(h, xs_v) or_return
+		if !ok1 { return NULL, .Error }
+		ys, ok2 = extract_f64_slice(h, ys_v) or_return
+		if !ok2 { return NULL, .Error }
+		if len(xs) != len(ys) {
+			return NULL, raise_text(h, "bivariate stats: arrays must have equal length")
+		}
+		n = len(xs)
+	} else {
+		if type_of(xs_v) != .Array {
+			return NULL, fail(h, .Types, .Iterate, xs_v)
+		}
+		if type_of(ys_v) != .Array {
+			return NULL, fail(h, .Types, .Iterate, ys_v)
+		}
+		xa := built(h, xs_v) or_return
+		defer release(h, xa)
+		ya := built(h, ys_v) or_return
+		defer release(h, ya)
+		ia, ib := items_of(xa), items_of(ya)
+		if len(ia) != len(ib) {
+			return NULL, raise_text(h, "bivariate stats: arrays must have equal length")
+		}
+		if len(ia) > 0 {
+			err1, err2: runtime.Allocator_Error
+			xs, err1 = make([]f64, len(ia), alloc)
+			if err1 != nil {
+				return NULL, fail_memory(h)
+			}
+			ys, err2 = make([]f64, len(ib), alloc)
+			if err2 != nil {
+				return NULL, fail_memory(h)
+			}
+			for i in 0 ..< len(ia) {
+				va, vb := ia[i], ib[i]
+				na, nb := is_null_or_absent(va), is_null_or_absent(vb)
+				if !na && !is_number(va) {
+					return NULL, fail(h, .Types, .Aggregate, va)
+				}
+				if !nb && !is_number(vb) {
+					return NULL, fail(h, .Types, .Aggregate, vb)
+				}
+				if na || nb {
+					continue
+				}
+				xs[n] = as_f64(va)
+				ys[n] = as_f64(vb)
+				n += 1
+			}
+		}
 	}
-	n := len(xs)
 	if n == 0 || (op != .Cov && n < 2) {
 		return NULL, .Ok
 	}

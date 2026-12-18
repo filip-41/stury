@@ -39,16 +39,17 @@ Hash_Index :: struct {
 	buckets: []i32,             // open-addressing slots holding (group_idx + 1), 0 = empty
 	extra:   ^Hash_Index_Extra, // lazily allocated only for ordinal/frozen indexes
 	seed:    u64,
+	mode:    Key_Mode,
 	sealed:  bool,
 	frozen:  bool,              // immutable & safe for lock-free concurrent `hash_index_lookup_indices`
 }
 
 // Initializes an empty incremental `Hash_Index` backed by `h`.
-hash_index_init :: proc(idx: ^Hash_Index, h: ^Heap) {
+hash_index_init :: proc(idx: ^Hash_Index, h: ^Heap, mode := Key_Mode{}) {
 	if idx == nil {
 		return
 	}
-	idx^ = {h = h, seed = h.seed if h != nil else 0}
+	idx^ = {h = h, seed = h.seed if h != nil else 0, mode = mode}
 	if h != nil {
 		alloc := heap_allocator(h)
 		idx.groups.allocator = alloc
@@ -121,7 +122,7 @@ hash_index_insert :: proc(idx: ^Hash_Index, key, row: Value, has_ordinal: bool, 
 	if idx.sealed {
 		hash_index_unseal(idx) or_return
 	}
-	if !(join_key_matchable(h, key) or_return) {
+	if !(join_key_matchable(h, key, idx.mode) or_return) {
 		return .Ok
 	}
 	ex: ^Hash_Index_Extra
@@ -134,7 +135,7 @@ hash_index_insert :: proc(idx: ^Hash_Index, key, row: Value, has_ordinal: bool, 
 			}
 		}
 	}
-	kh := hash_seeded(h, key, idx.seed) or_return
+	kh := (hash_seeded(h, key, idx.seed) or_return) if idx.mode == {} else (hash_seeded_mode(h, key, idx.seed, idx.mode) or_return)
 	if (len(idx.groups) + 1) * 2 > len(idx.buckets) {
 		rehash_groups(idx, max(16, len(idx.buckets) * 2)) or_return
 	}
@@ -146,13 +147,16 @@ hash_index_insert :: proc(idx: ^Hash_Index, key, row: Value, has_ordinal: bool, 
 			break
 		}
 		gi := int(slot - 1)
-		if idx.groups[gi].hash == kh && (equal(h, idx.groups[gi].key, key) or_return) {
-			row_idx := stage_row(idx, ex, row, has_ordinal, ordinal) or_return
-			g := &idx.groups[gi]
-			idx.next[g.tail] = row_idx
-			g.tail = row_idx
-			g.count += 1
-			return .Ok
+		if idx.groups[gi].hash == kh {
+			eq := (equal(h, idx.groups[gi].key, key) or_return) if idx.mode == {} else (equal_mode(h, idx.groups[gi].key, key, idx.mode) or_return)
+			if eq {
+				row_idx := stage_row(idx, ex, row, has_ordinal, ordinal) or_return
+				g := &idx.groups[gi]
+				idx.next[g.tail] = row_idx
+				g.tail = row_idx
+				g.count += 1
+				return .Ok
+			}
 		}
 		at = (at + 1) & mask
 	}
@@ -339,7 +343,7 @@ lookup_group_on :: #force_inline proc(idx: ^Hash_Index, probe_h: ^Heap, key: Val
 	if h == nil {
 		return 0, false, .Error
 	}
-	if !(join_key_matchable(h, key) or_return) {
+	if !(join_key_matchable(h, key, idx.mode) or_return) {
 		return 0, false, .Ok
 	}
 	if need_seal && !idx.sealed {
@@ -408,7 +412,7 @@ rehash_groups :: proc(idx: ^Hash_Index, new_cap: int) -> Status {
 
 @(private = "file")
 find_group_on :: #force_inline proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value) -> (gi: int, found: bool, status: Status) {
-	kh := hash_seeded(probe_h, key, idx.seed) or_return
+	kh := (hash_seeded(probe_h, key, idx.seed) or_return) if idx.mode == {} else (hash_seeded_mode(probe_h, key, idx.seed, idx.mode) or_return)
 	if len(idx.buckets) == 0 {
 		return 0, false, .Ok
 	}
@@ -419,8 +423,11 @@ find_group_on :: #force_inline proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value
 			return 0, false, .Ok
 		}
 		cand := int(slot - 1)
-		if idx.groups[cand].hash == kh && (equal(probe_h, idx.groups[cand].key, key) or_return) {
-			return cand, true, .Ok
+		if idx.groups[cand].hash == kh {
+			eq := (equal(probe_h, idx.groups[cand].key, key) or_return) if idx.mode == {} else (equal_mode(probe_h, idx.groups[cand].key, key, idx.mode) or_return)
+			if eq {
+				return cand, true, .Ok
+			}
 		}
 	}
 }

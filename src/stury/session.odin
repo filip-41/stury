@@ -12,6 +12,7 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/rules"
 import "stury:lang/sql"
+import "stury:lang/sq"
 
 // Parallel-capable query session types, lifecycle (`session_init_*`, `session_destroy`),
 // deterministic `Order_Key` merge/fallback state, and `session_eval_doc` dispatch.
@@ -21,6 +22,7 @@ Query_Lang :: enum u8 {
 	Jq,
 	Jsonpath,
 	Sql,
+	Sq,
 }
 
 Order_Key :: struct {
@@ -120,12 +122,15 @@ Session_Config :: struct {
 	need_stream_prog:  bool,
 	with_attrs:        bool,
 	seed:              u64,
+	sq_slurp:          bool,
+	sq_source_file:    string,
 }
 
 // Unified immutable-after-init shared session for jq, JSONPath, and SQL queries.
 Query_Session :: struct {
 	jp_prog:           ^jsonpath.Program,
 	sql_prog:          ^sql.Program,
+	sq_prog:           ^Sq_Program,
 	main_prog:         ^jq.Program,
 	ident_prog:        ^jq.Program,
 	stream_prog:       ^jq.Program,
@@ -170,6 +175,8 @@ Query_Session :: struct {
 	init_oom:          bool,
 	with_attrs:        bool,
 	seed:              u64,
+	sq_slurp:          bool,
+	sq_source_file:    string,
 }
 
 @(private)
@@ -201,6 +208,7 @@ Query_Worker :: struct {
 	pred_run:           jq.Run,
 	jp_run:             jsonpath.Run,
 	sql_run:            sql.Run,
+	sq_run:             sq.Run,
 	sql_aux:            []sql.Aux_Table,
 	sql_params:         []query.Embed_Var,
 	jq_embed_aux:       []query.Embed_Var,
@@ -219,6 +227,9 @@ Query_Worker :: struct {
 	err_query_kind:     Query_Error,
 	sql_framed:         bool,
 	sql_reset_on_taint: bool,
+	sq_args:            query.Value,
+	sq_sources:         map[string]query.Value,
+	sq_source_files:    map[string]string,
 	has_each_run:       bool,
 	has_pred_run:       bool,
 	has_halt:           bool,
@@ -266,6 +277,8 @@ session_init_common :: proc(s: ^Query_Session, lang: Query_Lang, cfg: Session_Co
 		hooks             = cfg.hooks,
 		alloc             = alloc,
 		seed              = cfg.seed,
+		sq_slurp          = cfg.sq_slurp,
+		sq_source_file    = cfg.sq_source_file,
 	}
 	if cfg.embed_host != nil {
 		s.default_host = cfg.embed_host^
@@ -367,6 +380,11 @@ session_init_jsonpath :: proc(s: ^Query_Session, prog: ^Jsonpath_Program, cfg: S
 session_init_sql :: proc(s: ^Query_Session, prog: ^Sql_Program, cfg: Session_Config, alloc: runtime.Allocator) {
 	session_init_common(s, .Sql, cfg, alloc)
 	s.sql_prog = prog
+}
+
+session_init_sq :: proc(s: ^Query_Session, prog: ^Sq_Program, cfg: Session_Config, alloc: runtime.Allocator) {
+	session_init_common(s, .Sq, cfg, alloc)
+	s.sq_prog = prog
 }
 
 session_destroy :: proc(s: ^Query_Session) {
@@ -475,28 +493,38 @@ session_format_halt_text :: proc(h: ^query.Heap, hs: jq.Halt_State, alloc: runti
 	return strings.clone(string(buf[:]), alloc)
 }
 
+@(private)
+classify_query_heap_err :: proc "contextless" (
+	e: ^query.Error,
+	mem_budget: u64,
+	budget_hit := false,
+	fallback_qerr := Query_Error.Failed,
+	fallback_exec := engine.Exec_Error.Failed,
+) -> (qerr: Query_Error, exec_err: engine.Exec_Error) {
+	if e.kind == .Memory || budget_hit {
+		if mem_budget > 0 {
+			return .Exceeded, .Failed
+		}
+		return .No_Memory, .No_Memory
+	}
+	if e.kind == .Depth || e.kind == .Budget {
+		return .Exceeded, .Failed
+	}
+	return fallback_qerr, fallback_exec
+}
+
 worker_write_json :: proc(w: ^Query_Worker, v: query.Value) -> engine.Exec_Error {
 	clear(&w.buf)
-	if query.write_json(&w.h, &w.buf, v) != .Ok {
+	if query.write_json(&w.h, &w.buf, v) != .Ok || w.h.tainted {
 		if w.h.tainted {
 			return .Tainted
 		}
 		e := query.take_error(&w.h)
 		defer query.destroy_error(&w.h, &e)
-		if e.kind == .Memory {
-			if w.session != nil && w.session.budget.memory > 0 {
-				w.err_query_kind = .Exceeded
-				return .Failed
-			}
-			w.err_query_kind = .No_Memory
-			return .No_Memory
-		}
-		if e.kind == .Depth || e.kind == .Budget {
-			w.err_query_kind = .Exceeded
-			return .Failed
-		}
-		w.err_query_kind = .Write_Error
-		return .Write_Error
+		mem_budget := w.session.budget.memory if w.session != nil else 0
+		qerr, exec_err := classify_query_heap_err(&e, mem_budget, fallback_qerr = .Write_Error, fallback_exec = .Write_Error)
+		w.err_query_kind = qerr
+		return exec_err
 	}
 	return .None
 }
@@ -541,12 +569,39 @@ emit_session_value :: proc(
 	return emit_compact_json_value(w, v, emit)
 }
 
+@(private)
+emit_bridge_value :: proc(
+	w: ^Query_Worker,
+	v: query.Value,
+	meta: engine.Record_Meta,
+	emit: engine.Emitter,
+	norm_path := "",
+	allow_tabular := true,
+	compact_override := false,
+	count_before := false,
+) -> engine.Exec_Error {
+	vt := query.type_of(v)
+	if count_before {
+		w.out_count += 1
+		w.last_falsy = (vt == .Null || vt == .False || vt == .Absent)
+	}
+	if err := emit_session_value(w, v, meta, emit, norm_path, allow_tabular, compact_override); err != .None {
+		return err
+	}
+	if !count_before {
+		w.out_count += 1
+		w.last_falsy = (vt == .Null || vt == .False || vt == .Absent)
+	}
+	return .None
+}
+
 session_eval_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 	if w == nil || w.session == nil { return .No_Memory }
 	switch w.session.lang {
 	case .Jq:       return session_eval_jq_doc(w, doc, meta, emit)
 	case .Jsonpath: return session_eval_jp_doc(w, doc, meta, emit)
 	case .Sql:      return session_eval_sql_doc(w, doc, meta, emit)
+	case .Sq:       return session_eval_sq_doc(w, doc, meta, emit)
 	}
 	return .Unsupported
 }

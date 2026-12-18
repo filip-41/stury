@@ -36,6 +36,7 @@ Shape :: struct {
 Ordering :: struct {
 	h:      ^Heap,
 	coll:   Collation,
+	steps:  ^Step_Budget,
 	by:     []Value,
 	forms:  []Form, // empty when no value of `by` is an object
 	pool:   [dynamic]Value, // the values of every form, owned
@@ -48,8 +49,8 @@ Ordering :: struct {
 
 // Prepares `by` for `ordering_compare`, `by[i]` being value `i`. `by` outlives the ordering and is not changed.
 @(private, require_results)
-ordering_init :: proc(h: ^Heap, by: []Value, coll: Collation) -> (o: Ordering, status: Status) {
-	o = {h = h, coll = coll, by = by}
+ordering_init :: proc(h: ^Heap, by: []Value, coll: Collation, steps: ^Step_Budget = nil) -> (o: Ordering, status: Status) {
+	o = {h = h, coll = coll, steps = steps, by = by}
 	has_object := false
 	for v in by {
 		if _, ok := object_of(v); ok {
@@ -76,6 +77,9 @@ ordering_init :: proc(h: ^Heap, by: []Value, coll: Collation) -> (o: Ordering, s
 	entries := make([dynamic]Entry, 0, 16, alloc)
 	defer delete(entries)
 	for v, i in by {
+		if steps != nil && steps.active && i & 63 == 0 {
+			step_budget_charge(h, steps, .Sort, u64(min(64, len(by) - i))) or_return
+		}
 		obj, ok := object_of(v)
 		if !ok {
 			o.forms[i].shape = NO_SHAPE
@@ -120,7 +124,7 @@ ordering_compare :: proc(o: ^Ordering, i, j: int) -> (res: int, status: Status) 
 			return #force_inline compare_forms(o, x, y, 2 if x.wrapped else 1)
 		}
 	}
-	return compare(o.h, o.by[i], o.by[j], o.coll)
+	return compare(o.h, o.by[i], o.by[j], o.coll, o.steps)
 }
 
 // The object of `v`, which is `v` or the one element of the array `v`.
@@ -170,7 +174,7 @@ compare_members :: #force_no_inline proc(o: ^Ordering, i, j: int, above: int) ->
 		x, y := o.nest[i], o.nest[j]
 		return compare_forms(o, o.subs[x - 1], o.subs[y - 1], above + 1)
 	}
-	return compare_below(o.h, o.pool[i], o.pool[j], o.coll, above)
+	return compare_below(o.h, o.pool[i], o.pool[j], o.coll, above, o.steps)
 }
 
 // The form of object `obj`: its shape and its values in key order.
@@ -211,7 +215,7 @@ form_object :: proc(o: ^Ordering, entries: ^[dynamic]Entry, obj: Value, form: ^F
 	form.shape = u32(intern_shape(o, entries[:]))
 	form.at, form.n = u32(len(o.pool)), u32(n)
 	for e in entries {
-		append(&o.pool, scalar_form(h, e.value))
+		append(&o.pool, scalar_form(h, e.value, o.coll.temporal))
 	}
 	clear(entries)
 	return .Ok
@@ -256,8 +260,8 @@ room :: proc(a: ^[dynamic]$T, n: int) -> bool {
 // `v` as it is compared: a document's number as an integer or double, its string with no escape as borrowed text. The
 // document outlives the ordering, as `by` holds it.
 @(private = "file")
-scalar_form :: proc(h: ^Heap, v: Value) -> Value {
-	r := scalar_view(v)
+scalar_form :: proc(h: ^Heap, v: Value, preserve_facts := false) -> Value {
+	r := scalar_view(v, preserve_facts)
 	if v.kind == .Node && r.kind != .Node {
 		release(h, v)
 	}
@@ -265,15 +269,19 @@ scalar_form :: proc(h: ^Heap, v: Value) -> Value {
 }
 
 // `v` as `scalar_form` has it, with `v` still owned by the caller. `v` itself when it is no scalar read out, or a big
-// integer.
+// integer. When `preserve_facts` is true, string nodes that may carry facts stay as `.Node` so temporal collation reads them.
 @(private)
-scalar_view :: proc(v: Value) -> Value {
+scalar_view :: proc(v: Value, preserve_facts := false) -> Value {
 	if v.kind != .Node {
 		return v
 	}
 	#partial switch node_token(v).kind {
 	case .Number: return settle(v)
-	case .String, .Plain: return text_borrowed(text_of(v))
+	case .String, .Plain:
+		if preserve_facts && value_may_have_facts(v) {
+			return v
+		}
+		return text_borrowed(text_of(v))
 	case .Bytes: return bytes_borrowed(bytes_of(v))
 	}
 	return v

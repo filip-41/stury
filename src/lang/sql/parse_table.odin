@@ -206,7 +206,7 @@ compile_sql_embed :: proc(
 		return -1, false
 	}
 	if !lang_ok {
-		p_fail(p, .Semantic, "unknown embedded query language; expected ~sql, ~jq, ~jsonpath, ~css, or ~xpath", tilde_tok)
+		p_fail(p, .Semantic, "unknown embedded query language; expected ~sql, ~jq, ~jsonpath, ~css, ~xpath, or ~sq", tilde_tok)
 		return -1, false
 	}
 	ep, cerr := query.compile_embed(p.opts.embed, lang, {

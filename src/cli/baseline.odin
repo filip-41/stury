@@ -219,7 +219,7 @@ baseline_apply :: proc(
 			f.baselined = false
 			f.truncated_out = false
 			active += 1
-			ec := f.exit_code if f.exit_code != 0 else EXIT_FALSY
+			ec := f.exit_code if (f.exit_code != 0 || f.level == .Warning) else EXIT_FALSY
 			worst_active = max(worst_active, ec)
 			if max_errors > 0 {
 				shown, found_f := per_file[f.file]
@@ -350,9 +350,13 @@ emit_baselined_lines :: proc(r: ^CI_Report, stderr_w: io.Writer, is_filter: bool
 		if f.exit_code == EXIT_RUNTIME {
 			if f.line > 0 {
 				fmt.wprintf(stderr_w, "stury: parse error: %s:%d:%d: %s\n", disp, f.line, f.col, f.message)
+			} else if strings.has_prefix(f.code, "sq.") {
+				fmt.wprintf(stderr_w, "stury: sq error (%s): %s\n", disp, f.message)
 			} else {
 				fmt.wprintf(stderr_w, "stury: parse error (%s): %s\n", disp, f.message)
 			}
+		} else if strings.has_prefix(f.code, "sq.") {
+			sq_write_finding_line(stderr_w, disp, f.line, f.col, f.has_offset, f.offset, f.level, f.message, f.pointer)
 		} else {
 			if f.line > 0 {
 				fmt.wprintf(stderr_w, "%s:%d:%d: %s\n", disp, f.line, f.col, f.message)
@@ -423,5 +427,5 @@ baseline_finish_check :: proc(
 	}
 	if !out_stream_flush(osink) { return report_stdout_error(stderr_w, osink.io_err) }
 	final_worst := max(worst_active, unrecorded_worst)
-	return EXIT_OK if (active == 0 && unrecorded_worst == EXIT_OK) else final_worst
+	return EXIT_OK if (worst_active == EXIT_OK && unrecorded_worst == EXIT_OK) else final_worst
 }

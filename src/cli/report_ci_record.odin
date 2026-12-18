@@ -8,6 +8,7 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 import "stury:lib/schema/schema"
+import "stury:stury"
 
 // Rule mapping and finding recorders.
 
@@ -603,5 +604,37 @@ ci_record_check_diff :: proc(
 		detail_key = code,
 		message    = msg,
 		exit_code  = EXIT_FALSY,
+	})
+}
+
+@(private, optimization_mode = "favor_size")
+ci_record_sq_finding :: proc(
+	r: ^CI_Report,
+	f: stury.Sq_Check_Finding,
+	disp: string,
+	record_id: i64 = 0,
+) -> bool {
+	is_err := f.severity == .Error
+	code := "sq.check" if is_err else "sq.warning"
+	rule_name := "sq check assertion failed" if is_err else "sq check warning"
+	file := f.file if f.file != "" else disp
+	line := f.line if (f.has_loc && f.line > 0) else 0
+	col := f.col if (f.has_loc && f.line > 0 && f.col > 0) else 0
+	return ci_report_push(r, {
+		code       = code,
+		rule_name  = rule_name,
+		level      = .Error if is_err else .Warning,
+		file       = file,
+		line       = line,
+		col        = col,
+		has_offset = f.has_loc,
+		offset     = f.offset if f.has_loc else 0,
+		length     = f.length if f.has_loc else 0,
+		format     = f.format if f.has_loc else "",
+		pointer    = f.path,
+		detail_key = f.message,
+		message    = f.message,
+		record_id  = record_id,
+		exit_code  = EXIT_FALSY if is_err else EXIT_OK,
 	})
 }

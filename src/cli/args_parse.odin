@@ -249,7 +249,7 @@ Help_Topic_Entry :: struct {
 
 @(private, rodata)
 HELP_TOPICS := [?]Help_Topic_Entry{
-	{"sql", .Sql, true}, {"jsonpath", .Jsonpath, true}, {"xpath", .Xpath, true}, {"css", .Css, true},
+	{"sql", .Sql, true}, {"sq", .Sq, true}, {"jsonpath", .Jsonpath, true}, {"xpath", .Xpath, true}, {"css", .Css, true},
 	{"json", .Json, true}, {"jsonc", .Json, true}, {"json5", .Json, true}, {"ndjson", .Json, false}, {"jsonl", .Json, false},
 	{"csv", .Csv, true}, {"tsv", .Csv, false},
 	{"yaml", .Yaml, true}, {"yml", .Yaml, false},
@@ -284,7 +284,7 @@ parse_schema_verb :: proc(val: string, a: runtime.Allocator) -> (Schema_Verb, st
 
 @(private = "file", optimization_mode = "favor_size")
 parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
-	TOPICS_HINT :: "(topics: sql, jsonpath, xpath, css, json, csv, yaml, xml, html, toml, dotenv, ini, hcl, cbor, msgpack, columnar, sheet, bstury, plus subcommands)"
+	TOPICS_HINT :: "(topics: sq, sql, jsonpath, xpath, css, json, csv, yaml, xml, html, toml, dotenv, ini, hcl, cbor, msgpack, columnar, sheet, bstury, plus subcommands)"
 	a := o.allocator
 	topics: [2]string
 	n_topics := 0
@@ -447,6 +447,8 @@ parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := fa
 				} else {
 					return o, fmt.aprintf("config takes no positional arguments (or 'schema'), not %s", a, allocator = allocator)
 				}
+			case (o.command == .Check && (o.sq || (o.from_file && o.check_filter == nil && strings.has_suffix(a, ".sq"))) && o.filter == nil):
+				o.filter = a
 			case ((o.command == .Run && !o.repl) || (o.command == .Edit && o.patch_file == "" && o.merge_patch_file == "")) && o.filter == nil:
 				o.filter = a
 			case rest_mode == .Args:
@@ -486,6 +488,11 @@ parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := fa
 		}
 		if e := apply_flag(&o, flag[2:], val, args[i], &rest_mode); e != "" {
 			return o, e
+		}
+	}
+	if o.from_file && o.filter != nil && !o.jsonpath && !o.sql && !o.xpath && !o.css {
+		if ft, has_f := o.filter.?; has_f && strings.has_suffix(ft, ".sq") {
+			o.sq = true
 		}
 	}
 	if ke := compile_key_rules(&o); ke != "" {
@@ -607,6 +614,12 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 	case "null-missing-columns": o.null_missing_columns = true
 	case "jsonpath":            o.jsonpath = true
 	case "sql":                 o.sql = true
+	case "sq":                  o.sq = true
+	case "sq-shadowing-keywords":
+		idx, ok := choice_idx(val, SQ_SHADOWING_CHOICES[:])
+		if !ok { return invalid_choice_err("invalid --sq-shadowing-keywords", val, SQ_SHADOWING_CHOICES[:], a) }
+		o.sq_shadowing_keywords = stury.Sq_Shadow_Policy(idx)
+		o.cli_set += {.Sq_Shadowing_Keywords}
 	case "xpath":               o.xpath = true
 	case "css":                 o.css = true
 	case "xpath-ns":

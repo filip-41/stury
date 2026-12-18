@@ -107,6 +107,8 @@ FORMAT_DRAFTS := [rules.String_Format]Draft {
 	.Json_Pointer          = .D06,
 	.Relative_Json_Pointer = .D07,
 	.Regex                 = .D07,
+	.Local_Time            = .D2020_12,
+	.Local_Date_Time       = .D2020_12,
 }
 
 // The keywords of every draft, each spelled once. `.None` is a name no draft knows.

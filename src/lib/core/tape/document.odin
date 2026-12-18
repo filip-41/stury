@@ -863,3 +863,129 @@ nodes_mapped_bytes :: proc "contextless" (n: int) -> int {
 	aligned, ok := align_up(n * size_of(Node), page)
 	return aligned if ok else 0
 }
+
+// Builds a parent-index table over `doc.nodes`, mapping each node to its enclosing container (or `NO_NODE` for the root).
+// Returns `nil, nil` when `doc == nil` or `len(doc.nodes) == 0`.
+@(require_results)
+build_parents :: proc(doc: ^Document, allocator := context.allocator) -> (parents: []Node_Index, err: runtime.Allocator_Error) {
+	if doc == nil || len(doc.nodes) == 0 {
+		return nil, nil
+	}
+	n := len(doc.nodes)
+	parents = make([]Node_Index, n, allocator) or_return
+	if len(parents) < n {
+		return nil, .Out_Of_Memory
+	}
+	defer if err != nil {
+		delete(parents, allocator)
+		parents = nil
+	}
+	for i in 0 ..< n {
+		parents[i] = NO_NODE
+	}
+	Frame :: struct {
+		container, end: Node_Index,
+	}
+	stack_buf: [64]Frame = ---
+	stack_len := 0
+	stack_dyn: [dynamic]Frame
+	stack_dyn.allocator = allocator
+	defer delete(stack_dyn)
+	for t, i in doc.nodes {
+		idx := Node_Index(i)
+		if len(stack_dyn) > 0 {
+			for len(stack_dyn) > 0 && idx >= stack_dyn[len(stack_dyn) - 1].end {
+				pop(&stack_dyn)
+			}
+			if len(stack_dyn) > 0 {
+				parents[i] = stack_dyn[len(stack_dyn) - 1].container
+			} else {
+				stack_len = 0
+			}
+		} else {
+			for stack_len > 0 && idx >= stack_buf[stack_len - 1].end {
+				stack_len -= 1
+			}
+			if stack_len > 0 {
+				parents[i] = stack_buf[stack_len - 1].container
+			}
+		}
+		if t.kind >= .Array && t.n > 1 {
+			fr := Frame{idx, idx + Node_Index(t.n)}
+			if len(stack_dyn) > 0 {
+				append(&stack_dyn, fr) or_return
+			} else if stack_len < len(stack_buf) {
+				stack_buf[stack_len] = fr
+				stack_len += 1
+			} else {
+				reserve(&stack_dyn, len(stack_buf) * 2) or_return
+				append(&stack_dyn, ..stack_buf[:]) or_return
+				append(&stack_dyn, fr) or_return
+			}
+		}
+	}
+	return parents, nil
+}
+
+// Byte offset immediately past the closing delimiter (or last leaf) of node `at` in `doc`.
+@(require_results)
+node_end :: proc "contextless" (doc: ^Document, at: Node_Index) -> u64 {
+	if doc == nil || uint(at) >= uint(len(doc.nodes)) {
+		return 0
+	}
+	t := doc.nodes[at]
+	if t.kind < .Array {
+		return t.lo + u64(t.n)
+	}
+	if doc.format != nil && doc.format.close_end != nil {
+		if ce, cok := doc.format.close_end(doc, at); cok {
+			return ce if ce >= t.lo else t.lo
+		}
+	}
+	end := u64(len(doc.src))
+	if at == ROOT && doc.root_close > t.lo && doc.root_close <= end {
+		end = doc.root_close
+	} else if end_idx := int(at) + int(t.n); end_idx > 0 && end_idx <= len(doc.nodes) {
+		if last := doc.nodes[end_idx - 1]; last.kind < .Array {
+			end = last.lo + u64(last.n)
+		} else if end_idx < len(doc.nodes) {
+			end = doc.nodes[end_idx].lo
+		}
+	}
+	return end if end >= t.lo else t.lo
+}
+
+// Authored byte span `[lo, hi)` of node `at` in `doc.src` (including scalar delimiters/quotes or
+// format-specific markup open/close tags). Returns `ok = false` when `doc == nil` or `at` is out of range.
+@(require_results)
+node_raw_span :: proc "contextless" (doc: ^Document, at: Node_Index) -> (lo, hi: u64, ok: bool) {
+	if doc == nil || uint(at) >= uint(len(doc.nodes)) {
+		return 0, 0, false
+	}
+	src := doc.src
+	n_src := u64(len(src))
+	if at == ROOT {
+		return 0, n_src, true
+	}
+	if doc.format != nil && doc.format.raw_span != nil {
+		if rlo, rhi, rok := doc.format.raw_span(doc, at); rok {
+			return rlo, rhi, true
+		}
+	}
+	t := doc.nodes[at]
+	if t.kind >= .Array {
+		lo = t.lo
+		hi = node_end(doc, at)
+		if lo <= hi && hi <= n_src {
+			return lo, hi, true
+		}
+		return 0, n_src, true
+	}
+	head, tail: u8
+	if doc.format != nil && doc.format.bounds != nil {
+		head, tail = doc.format.bounds(src, t)
+	}
+	lo = t.lo - u64(head) if t.lo >= u64(head) else 0
+	hi = min(t.lo + u64(t.n) + u64(tail), n_src)
+	return lo, hi, hi >= lo
+}

@@ -33,11 +33,11 @@ FORMAT_CODECS = {
     "formats/ini": "lib/codec/config",
     "formats/hcl": "lib/codec/config",
 }
-QUERY_FRONTENDS = {"lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath"}
+QUERY_FRONTENDS = {"lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath", "lang/sq"}
 RENDER = "render"
 RENDER_ALLOWED_LIB = {"lib/base/kernel", "lib/base/sort", "lib/base/spell", "lib/core/tape", "lib/ops/write"}
 TOP_EDGES = {
-    "stury": {"engine", "lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath"},
+    "stury": {"engine", "lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath", "lang/sq"},
     "engine": {RENDER},
     "cli": {"stury", "engine", "host", "lang/jq"},
     "capi": {"stury", "engine"},
@@ -54,13 +54,13 @@ CLI_ALLOWED_LIB = {
     "lib/schema/model",
 }
 HOST = "host"
-STDLIB_CLEAN_TOP = frozenset({"stury", "render", "lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath", "engine", "capi"})
+STDLIB_CLEAN_TOP = frozenset({"stury", "render", "lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath", "lang/sq", "engine", "capi"})
 TEMP_ALLOC_RE = re.compile(r"\bcontext\.temp_allocator\b")
 DEADLINE_RE = re.compile(r"\b(?:testkit|util)\.deadline\(t\)")
 TOP_VAR_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:(?!:)")
 RODATA_ATTR_RE = re.compile(r"@\([^)]*\brodata\b")
 ROUTE_FMT_ID_RE = re.compile(r"\bentry\.(?:id|family)\b")
-ROUTE_LANG_RE = re.compile(r"\b(?:jq|jsonpath|sql|xpath)\b", re.IGNORECASE)
+ROUTE_LANG_RE = re.compile(r"\b(?:jq|jsonpath|sql|xpath|sq)\b", re.IGNORECASE)
 ALLOWED_LIBRARY_GLOBALS = frozenset({
     ("lib/base/kernel/tier_amd64.odin", "cached_tier"),
     ("lib/core/tape/reserve_unix.odin", "cached_page_size"),

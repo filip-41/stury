@@ -83,7 +83,7 @@ has_session_var :: proc "contextless" (vars: []Session_Var, name: string) -> boo
 	return false
 }
 
-@(private = "file")
+@(private)
 session_var_to_value :: proc(h: ^query.Heap, pv: Session_Var) -> (val: query.Value, st: query.Status) {
 	switch pv.kind {
 	case .Text:
@@ -330,6 +330,15 @@ init_jq_worker :: proc(w: ^Query_Worker, s: ^Query_Session, alloc: runtime.Alloc
 	return true
 }
 
+@(private)
+default_embed_host :: proc "contextless" (override: ^query.Embed_Host) -> query.Embed_Host {
+	h := override^ if override != nil else query.Embed_Host{}
+	if h.parse_json == nil { h.parse_json = engine.parse_json_hook }
+	if h.decode == nil     { h.decode = engine.decode_hook }
+	if h.encode == nil     { h.encode = engine.encode_hook }
+	return h
+}
+
 session_new_worker :: proc(s: ^Query_Session, alloc: runtime.Allocator) -> (^Query_Worker, bool) {
 	if s == nil || s.init_oom || is_budget_exceeded(s) { return nil, false }
 	w, werr := new(Query_Worker, alloc)
@@ -346,14 +355,7 @@ session_new_worker :: proc(s: ^Query_Session, alloc: runtime.Allocator) -> (^Que
 	}
 	query.heap_init(&w.h, s.budget_alloc, memory_limit = s.budget.memory, depth = clamp_depth(s.budget.depth), seed = s.seed)
 
-	w.embed_host = s.default_host if s.has_default_host else query.Embed_Host{
-		parse_json = engine.parse_json_hook,
-		decode     = engine.decode_hook,
-		encode     = engine.encode_hook,
-	}
-	if w.embed_host.parse_json == nil { w.embed_host.parse_json = engine.parse_json_hook }
-	if w.embed_host.decode == nil { w.embed_host.decode = engine.decode_hook }
-	if w.embed_host.encode == nil { w.embed_host.encode = engine.encode_hook }
+	w.embed_host = default_embed_host(&s.default_host if s.has_default_host else nil)
 	w.hooks = {
 		host   = w.embed_host,
 		markup = engine.markup_hook,
@@ -374,6 +376,8 @@ session_new_worker :: proc(s: ^Query_Session, alloc: runtime.Allocator) -> (^Que
 		ok = init_sql_worker(w, s, alloc)
 	case .Jq:
 		ok = init_jq_worker(w, s, alloc)
+	case .Sq:
+		ok = init_sq_worker(w, s)
 	}
 	if !ok {
 		if s.hooks.worker_drop != nil {
@@ -412,6 +416,8 @@ session_free_worker :: proc(w: ^Query_Worker) {
 			delete(w.jq_embed_aux, a)
 			for g in w.globals { query.release(&w.h, g) }
 			delete(w.globals, a)
+		case .Sq:
+			free_sq_worker(w)
 		}
 	}
 	delete(w.buf)
@@ -436,7 +442,6 @@ session_reset_worker_errs :: #force_inline proc(w: ^Query_Worker) {
 	}
 }
 
-@(private)
 session_acquire_worker :: proc(s: ^Query_Session) -> (^Query_Worker, bool) {
 	sync.mutex_lock(&s.pool_lock)
 	if len(s.free_workers) > 0 {
@@ -448,7 +453,6 @@ session_acquire_worker :: proc(s: ^Query_Session) -> (^Query_Worker, bool) {
 	return session_new_worker(s, s.locked_alloc)
 }
 
-@(private)
 session_release_worker :: proc(s: ^Query_Session, w: ^Query_Worker) {
 	if w == nil { return }
 	if w.has_ok_rec {
@@ -551,4 +555,27 @@ prepare_worker_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.R
 		return .No_Memory if perr == runtime.Allocator_Error.Out_Of_Memory else .Failed
 	}
 	return .None
+}
+
+@(private)
+open_worker_doc :: proc(
+	w: ^Query_Worker,
+	doc: ^tape.Document,
+	meta: engine.Record_Meta,
+	track_last: bool,
+) -> (inp: query.Value, release_inp: bool, err: engine.Exec_Error) {
+	s := w.session
+	if perr := prepare_worker_doc(w, doc, meta); perr != .None {
+		session_merge_outcome(s, w, order_key_of(meta), perr, track_last)
+		return query.NULL, false, perr
+	}
+	if doc != nil && len(doc.nodes) > 0 {
+		st: query.Status
+		inp, st = query.document_value(&w.h, doc^, owned = false)
+		if st != .Ok {
+			return query.NULL, false, doc_value_fail(s, w, order_key_of(meta), track_last)
+		}
+		return inp, true, .None
+	}
+	return query.NULL, false, .None
 }

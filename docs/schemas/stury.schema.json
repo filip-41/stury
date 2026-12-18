@@ -77,6 +77,15 @@
         },
         "expansion_limit": {
           "$ref": "#/$defs/n13"
+        },
+        "sq_shadowing_keywords": {
+          "type": "string",
+          "enum": [
+            "warn",
+            "disabled",
+            "enforce",
+            "strict-enforce"
+          ]
         }
       },
       "additionalProperties": false
@@ -100,7 +109,7 @@
       "type": "object",
       "properties": {
         "report": {
-          "$ref": "#/$defs/n18"
+          "$ref": "#/$defs/n19"
         },
         "baseline": {
           "$ref": "#/$defs/n11"
@@ -112,7 +121,7 @@
           "$ref": "#/$defs/n11"
         },
         "schema_draft": {
-          "$ref": "#/$defs/n19"
+          "$ref": "#/$defs/n20"
         },
         "format_assert": {
           "$ref": "#/$defs/n6"
@@ -130,7 +139,7 @@
       "type": "object",
       "properties": {
         "indent": {
-          "$ref": "#/$defs/n22"
+          "$ref": "#/$defs/n23"
         },
         "tab": {
           "$ref": "#/$defs/n6"
@@ -160,7 +169,7 @@
           "$ref": "#/$defs/n6"
         },
         "report": {
-          "$ref": "#/$defs/n18"
+          "$ref": "#/$defs/n19"
         }
       },
       "additionalProperties": false
@@ -190,7 +199,7 @@
             "$ref": "#/$defs/n11"
           },
           "schema_draft": {
-            "$ref": "#/$defs/n19"
+            "$ref": "#/$defs/n20"
           },
           "format_assert": {
             "$ref": "#/$defs/n6"
@@ -241,7 +250,7 @@
             "$ref": "#/$defs/n6"
           },
           "indent": {
-            "$ref": "#/$defs/n22"
+            "$ref": "#/$defs/n23"
           },
           "tab": {
             "$ref": "#/$defs/n6"
@@ -398,7 +407,7 @@
       "minimum": 1,
       "maximum": 18446744073709551615
     },
-    "n18": {
+    "n19": {
       "type": "string",
       "enum": [
         "lines",
@@ -409,7 +418,7 @@
         "junit"
       ]
     },
-    "n19": {
+    "n20": {
       "type": "string",
       "enum": [
         "4",
@@ -419,7 +428,7 @@
         "2020-12"
       ]
     },
-    "n22": {
+    "n23": {
       "type": "integer",
       "minimum": 0,
       "maximum": 7

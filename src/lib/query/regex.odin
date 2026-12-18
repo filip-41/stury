@@ -1,8 +1,10 @@
 package query
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
 import "core:strings"
+import "core:unicode/utf8"
 import "stury:lib/base/regex"
 
 // Regular expressions over a value's text, by dialect: a pattern compiled once and kept for the run, its matches as
@@ -143,6 +145,503 @@ regex_search :: proc(h: ^Heap, c: ^Regex_Cache, re: ^Regex, s: string, at: int, 
 		return false, regex_failed(h, c, err)
 	}
 	return hit, .Ok
+}
+
+// Compiles `pattern` under Oniguruma syntax into an immutable owned `^regex.Regex` allocated from
+// `allocator` (with both its DFA and span automata built), independent of a per-worker `Regex_Cache`.
+@(require_results)
+regex_compile_owned :: proc(pattern: string, flags: regex.Flags, allocator: runtime.Allocator) -> (re: ^regex.Regex, err: regex.Error) {
+	if allocator.procedure == nil {
+		return nil, {.Memory, "out of memory"}
+	}
+	allocated: runtime.Allocator_Error
+	re, allocated = new(regex.Regex, allocator)
+	if allocated != nil || re == nil {
+		return nil, {.Memory, "out of memory"}
+	}
+	compiled: regex.Regex
+	compiled, err = regex.compile(pattern, .Oniguruma, flags, allocator, allocator, automaton = true, spans = true)
+	if err.kind != .None {
+		free(re, allocator)
+		return nil, err
+	}
+	re^ = compiled
+	return re, err
+}
+
+// Searches `re` from `start` against `steps`, deducting the work the base engine took. Returns the
+// match, whether the engine's own per-start retry cap fired rather than the caller's step budget, and
+// `.Error` for caller budget exhaustion, cancellation, engine memory failure, or the retry cap.
+@(require_results)
+regex_search_bounded :: proc(
+	re: ^regex.Regex,
+	sc: ^regex.Scratch,
+	text: string,
+	start: int,
+	captures: []int,
+	steps: ^Step_Budget,
+) -> (found: bool, retry_exceeded: bool, status: Status) {
+	if re == nil || sc == nil || sc.held.gate == nil {
+		return false, false, .Error
+	}
+	if steps != nil && steps.cancel != nil && intrinsics.atomic_load_explicit(steps.cancel, .Relaxed) != 0 {
+		return false, false, .Error
+	}
+	limit: u64 = 0
+	limited := false
+	if steps != nil {
+		rem, bounded := step_budget_remaining(steps)
+		if bounded {
+			if rem == 0 {
+				return false, false, .Error
+			}
+			limit, limited = rem, true
+		}
+	}
+	err: regex.Error
+	found, err = regex.search(re, text, start, captures, sc, limit)
+	if limited {
+		step_budget_spend(steps, sc.spent)
+	}
+	if steps != nil && steps.cancel != nil && intrinsics.atomic_load_explicit(steps.cancel, .Relaxed) != 0 {
+		return false, false, .Error
+	}
+	if err.kind == .None {
+		return found, false, .Ok
+	}
+	if err.kind == .Steps {
+		// With a caller bound, work below it means the engine's per-start retry cap fired.
+		if limited && sc.spent >= limit {
+			return false, false, .Error
+		}
+		return false, true, .Error
+	}
+	return false, false, .Error
+}
+
+// Chooses the first participating group of `name` (for duplicate Oniguruma names), or the
+// first group with that name when none participated; returns -1 if unknown.
+regex_find_capture_group :: proc "contextless" (names: []string, name: string, found: []int) -> int {
+	fallback := -1
+	for i in 1 ..< len(names) {
+		if names[i] != name {
+			continue
+		}
+		if fallback < 0 {
+			fallback = i
+		}
+		if 2 * i + 1 < len(found) && found[2 * i] >= 0 {
+			return i
+		}
+	}
+	return fallback
+}
+
+// Expands a `$1` / `${1}` / `${name}` / `$$` replacement template for a regex match into `out`.
+regex_expand_template :: proc(
+	h: ^Heap,
+	out: ^[dynamic]u8,
+	repl, subject: string,
+	names: []string,
+	found: []int,
+) -> Status {
+	put_str :: #force_inline proc(out: ^[dynamic]u8, s: string) -> bool {
+		if len(s) == 0 {
+			return true
+		}
+		_, err := append(out, ..transmute([]u8)s)
+		return err == nil
+	}
+	i := 0
+	for i < len(repl) {
+		if repl[i] != '$' {
+			start := i
+			for i < len(repl) && repl[i] != '$' {
+				i += 1
+			}
+			if !put_str(out, repl[start:i]) {
+				return fail_memory(h)
+			}
+			continue
+		}
+		if i + 1 >= len(repl) {
+			if !put_str(out, "$") {
+				return fail_memory(h)
+			}
+			break
+		}
+		c := repl[i + 1]
+		if c == '$' {
+			if !put_str(out, "$") {
+				return fail_memory(h)
+			}
+			i += 2
+			continue
+		}
+		if c == '{' {
+			j := i + 2
+			for j < len(repl) && repl[j] != '}' {
+				j += 1
+			}
+			if j >= len(repl) {
+				return raise_text(h, "regex_replace: unclosed ${...} group")
+			}
+			gname := repl[i + 2:j]
+			g := -1
+			all_digits := len(gname) > 0
+			for b in transmute([]u8)gname {
+				if b < '0' || b > '9' {
+					all_digits = false
+					break
+				}
+			}
+			if all_digits {
+				idx := 0
+				overflow := false
+				for b in transmute([]u8)gname {
+					if idx > (max(int) - 9) / 10 {
+						overflow = true
+						break
+					}
+					idx = idx * 10 + int(b - '0')
+				}
+				if overflow || idx >= len(names) {
+					return raise_text(h, "regex_replace: unknown numeric capture group")
+				}
+				g = idx
+			} else {
+				g = regex_find_capture_group(names, gname, found)
+				if g < 0 {
+					return raise_text(h, "regex_replace: unknown capture group '", gname, "'")
+				}
+			}
+			if 2 * g + 1 < len(found) && found[2 * g] >= 0 {
+				if !put_str(out, subject[found[2 * g]:found[2 * g + 1]]) {
+					return fail_memory(h)
+				}
+			}
+			i = j + 1
+			continue
+		}
+		if c >= '0' && c <= '9' {
+			j := i + 1
+			idx := 0
+			digits := 0
+			for j < len(repl) && repl[j] >= '0' && repl[j] <= '9' && digits < 2 {
+				idx = idx * 10 + int(repl[j] - '0')
+				j += 1
+				digits += 1
+			}
+			if idx >= len(names) {
+				return raise_text(h, "regex_replace: unknown numeric capture group")
+			}
+			if 2 * idx + 1 < len(found) && found[2 * idx] >= 0 {
+				if !put_str(out, subject[found[2 * idx]:found[2 * idx + 1]]) {
+					return fail_memory(h)
+				}
+			}
+			i = j
+			continue
+		}
+		return raise_text(h, "regex_replace: invalid replacement escape")
+	}
+	return .Ok
+}
+
+// Replaces the first match (or all non-overlapping matches when `all` is true) of `re` in `subject`
+// using `$1` / `${1}` / `${name}` / `$$` template expansion. When no match occurred, returns `matched = false`
+// with `res = ABSENT` (zero string allocation). If `sc` is nil, allocates temporary scratch from `h`.
+@(require_results)
+regex_replace_template :: proc(
+	h: ^Heap,
+	re: ^Regex,
+	sc: ^regex.Scratch,
+	subject, repl: string,
+	all: bool,
+	steps: ^Step_Budget = nil,
+) -> (res: Value, matched: bool, status: Status) {
+	alloc := heap_allocator(h)
+	local_sc: regex.Scratch
+	use_sc := sc
+	if use_sc == nil || use_sc.held.gate == nil {
+		s, serr := regex.scratch_make(alloc)
+		if serr.kind != .None {
+			return NULL, false, fail_memory(h)
+		}
+		local_sc = s
+		use_sc = &local_sc
+	}
+	defer if local_sc.held.gate != nil {
+		regex.scratch_destroy(&local_sc)
+	}
+
+	found_stack: [64]int
+	need_found := max(len(re.names), 1) * 2
+	found := found_stack[:need_found] if need_found <= len(found_stack) else nil
+	found_heap: []int
+	if found == nil {
+		ferr: runtime.Allocator_Error
+		found_heap, ferr = make([]int, need_found, alloc)
+		if ferr != nil {
+			return NULL, false, fail_memory(h)
+		}
+		found = found_heap
+	}
+	defer if found_heap != nil {
+		delete(found_heap, alloc)
+	}
+
+	out: [dynamic]u8
+	defer delete(out)
+
+	put_raw :: #force_inline proc(out: ^[dynamic]u8, s: string) -> bool {
+		if len(s) == 0 {
+			return true
+		}
+		_, err := append(out, ..transmute([]u8)s)
+		return err == nil
+	}
+
+	cursor := 0
+	at := 0
+	for at <= len(subject) {
+		step_budget_charge(h, steps, .Match) or_return
+		hit, retry, hst := regex_search_bounded(re, use_sc, subject, at, found, steps)
+		if hst != .Ok {
+			if h.err.kind != .None {
+				return NULL, false, .Error
+			}
+			if retry {
+				return NULL, false, raise_text(h, "regular expression match exceeded the retry limit")
+			}
+			_ = fail(h, .Budget, .Match)
+			h.err.budget = .Steps
+			return NULL, false, .Error
+		}
+		if !hit {
+			break
+		}
+		lo, hi := found[0], found[1]
+		if lo < cursor {
+			break
+		}
+		if !matched {
+			out.allocator = alloc
+			if reserve(&out, len(subject) + 16) != nil {
+				return NULL, false, fail_memory(h)
+			}
+			matched = true
+		}
+		if !put_raw(&out, subject[cursor:lo]) {
+			return NULL, false, fail_memory(h)
+		}
+		regex_expand_template(h, &out, repl, subject, re.names, found) or_return
+		cursor = hi
+		if !all {
+			break
+		}
+		if hi == lo {
+			if hi < len(subject) {
+				_, rw := utf8.decode_rune_in_string(subject[hi:])
+				if rw <= 0 {
+					rw = 1
+				}
+				if !put_raw(&out, subject[hi:hi + rw]) {
+					return NULL, false, fail_memory(h)
+				}
+				cursor = hi + rw
+				at = cursor
+			} else {
+				break
+			}
+		} else {
+			at = hi
+		}
+	}
+	if !matched {
+		return ABSENT, false, .Ok
+	}
+	if !put_raw(&out, subject[cursor:]) {
+		return NULL, false, fail_memory(h)
+	}
+	res = text_value(h, string(out[:])) or_return
+	return res, true, .Ok
+}
+
+@(private = "file")
+glob_put_byte :: proc(b: ^strings.Builder, c: u8) -> bool {
+	_, err := strings.write_byte(b, c)
+	return err == nil
+}
+
+@(private = "file")
+glob_put_str :: proc(b: ^strings.Builder, s: string) -> bool {
+	_, err := strings.write_string(b, s)
+	return err == nil
+}
+
+@(private = "file")
+glob_literal :: proc(b: ^strings.Builder, c: u8) -> bool {
+	switch c {
+	case '.', '^', '$', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '\\':
+		if !glob_put_byte(b, '\\') { return false }
+	}
+	return glob_put_byte(b, c)
+}
+
+@(private = "file")
+glob_put_rune :: proc(b: ^strings.Builder, r: rune) -> bool {
+	_, err := strings.write_rune(b, r)
+	return err == nil
+}
+
+@(private = "file")
+glob_class_char :: proc(b: ^strings.Builder, r: rune) -> bool {
+	switch r {
+	case '\\', ']', '[', '^', '-':
+		if !glob_put_byte(b, '\\') { return false }
+	}
+	return glob_put_rune(b, r)
+}
+
+@(private = "file")
+glob_class_atom :: proc(g: string, at: ^int) -> (rune, bool) {
+	if at^ >= len(g) { return 0, false }
+	if g[at^] == '\\' {
+		if at^ + 1 >= len(g) { return 0, false }
+		r, w := utf8.decode_rune_in_string(g[at^ + 1:])
+		if w <= 0 || (r == utf8.RUNE_ERROR && w == 1) { return 0, false }
+		at^ += 1 + w
+		return r, true
+	}
+	if g[at^] == ']' { return 0, false }
+	r, w := utf8.decode_rune_in_string(g[at^:])
+	if w <= 0 || (r == utf8.RUNE_ERROR && w == 1) { return 0, false }
+	at^ += w
+	return r, true
+}
+
+@(private = "file")
+glob_emit_class :: proc(b: ^strings.Builder, g: string, at: ^int) -> bool {
+	n, i := len(g), at^ + 1
+	if i >= n || !glob_put_byte(b, '[') { return false }
+	if g[i] == '!' || g[i] == '^' {
+		i += 1
+		if !glob_put_byte(b, '^') { return false }
+	}
+	if i >= n { return false }
+	first, count := true, 0
+	for i < n {
+		if g[i] == ']' {
+			if !first { break }
+			if !glob_class_char(b, ']') { return false }
+			i += 1
+			first, count = false, count + 1
+			continue
+		}
+		c, cok := glob_class_atom(g, &i)
+		if !cok { return false }
+		if i < n && g[i] == '-' {
+			if i + 1 < n && g[i + 1] != ']' {
+				j := i + 1
+				e, eok := glob_class_atom(g, &j)
+				if !eok || c > e { return false }
+				if !glob_class_char(b, c) || !glob_put_byte(b, '-') || !glob_class_char(b, e) { return false }
+				i = j
+				first, count = false, count + 1
+				continue
+			}
+			if !glob_class_char(b, c) || !glob_class_char(b, '-') { return false }
+			i += 1
+			first, count = false, count + 1
+			continue
+		}
+		if !glob_class_char(b, c) { return false }
+		first, count = false, count + 1
+	}
+	if count == 0 || i >= n || g[i] != ']' || !glob_put_byte(b, ']') {
+		return false
+	}
+	at^ = i + 1
+	return true
+}
+
+MAX_GLOB_BRACE_DEPTH :: 64
+
+@(private = "file")
+glob_emit_until :: proc(b: ^strings.Builder, g: string, at: ^int, in_brace: bool, depth: int) -> bool {
+	for at^ < len(g) {
+		c := g[at^]
+		switch c {
+		case '{':
+			if depth >= MAX_GLOB_BRACE_DEPTH { return false }
+			at^ += 1
+			if !glob_put_str(b, "(?:") || !glob_emit_brace(b, g, at, depth + 1) || !glob_put_byte(b, ')') { return false }
+		case '}':
+			if in_brace { return true }
+			return false
+		case ',':
+			if in_brace { return true }
+			at^ += 1
+			if !glob_put_byte(b, ',') { return false }
+		case '*':
+			at^ += 1
+			if !glob_put_str(b, ".*") { return false }
+		case '?':
+			at^ += 1
+			if !glob_put_byte(b, '.') { return false }
+		case '[':
+			if !glob_emit_class(b, g, at) { return false }
+		case '\\':
+			at^ += 1
+			if at^ >= len(g) { return false }
+			if !glob_literal(b, g[at^]) { return false }
+			at^ += 1
+		case:
+			at^ += 1
+			if !glob_literal(b, c) { return false }
+		}
+	}
+	return true
+}
+
+@(private = "file")
+glob_emit_brace :: proc(b: ^strings.Builder, g: string, at: ^int, depth: int) -> bool {
+	for {
+		if !glob_emit_until(b, g, at, true, depth) || at^ >= len(g) { return false }
+		if g[at^] == '}' {
+			at^ += 1
+			return true
+		}
+		if g[at^] == ',' {
+			at^ += 1
+			if !glob_put_byte(b, '|') { return false }
+			continue
+		}
+		return false
+	}
+}
+
+// Translates glob syntax (`*`, `?`, `[...]` classes with `!`/`^` negation, nested `{a,b}`
+// alternation, and `\` escapes) into an anchored dot-all Oniguruma pattern `\A(?s:...)\z`
+// allocated from `allocator`. Malformed classes and unbalanced braces return `ok = false`.
+@(require_results)
+glob_to_regex :: proc(glob: string, allocator: runtime.Allocator) -> (pattern: string, ok: bool) {
+	if allocator.procedure == nil {
+		return "", false
+	}
+	sb, berr := strings.builder_make_len_cap(0, len(glob) * 3 + 32, allocator)
+	if berr != nil {
+		return "", false
+	}
+	success := false
+	defer if !success { strings.builder_destroy(&sb) }
+	if !glob_put_str(&sb, `\A(?s:`) { return "", false }
+	at := 0
+	if !glob_emit_until(&sb, glob, &at, false, 0) || at != len(glob) { return "", false }
+	if !glob_put_str(&sb, `)\z`) { return "", false }
+	success = true
+	return strings.to_string(sb), true
 }
 
 regex_cache_destroy :: proc(c: ^Regex_Cache) {

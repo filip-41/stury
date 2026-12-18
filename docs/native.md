@@ -1,6 +1,6 @@
 # Native stury formats and languages
 
-This document specifies stury's native formats and languages. It currently covers **`.bstury`**, stury's canonical lossless binary container format, and is structured to house future native text representations (`.stury`) and query languages alongside it.
+This document specifies stury's native formats and languages. It covers **`.bstury`**, stury's canonical lossless binary container format, and **`sq` (Stury Query)**, stury's query language over every supported format.
 
 ---
 
@@ -154,6 +154,314 @@ For multi-document containers, use `stury.save_bstury_documents`, `stury.peek_bs
 
 ---
 
+## `sq` (Stury Query)
+
+> For the full language guide, tutorials, jq/SQL cheat-sheet, complete builtins reference, and settled design rationale, see the [**`sq` documentation suite**](sq/README.md).
+
+`sq` is stury's expression-oriented query language for every supported format. A program consists of ordered declarations followed by one body: an expression, a top-level `update { ... }` block, or a top-level `check { ... }` block. The value of the final expression is the query output. Sequences stream as multiple outputs, and a top-level `absent` emits nothing.
+
+`sq` is statically checked before evaluation: there are no closures, no recursion, and no dynamic runtime `eval` (`def` helpers are strictly ordered, non-recursive, and may be overloaded or polymorphic over Value/Sequence). Every expression has a static category, **Value** or **Sequence**. A sequence may flow through `for`/`group` sources, `yield`, `|` (reducing into sequence-accepting functions or auto-mapping over single-value functions), `let`, a sole array slot `[seq]`, array spread `...seq`, and sequence-consuming builtins; using a sequence in a single-value position (scalar argument, operator operand, object field value, `if`/`match` branch, `with` base, `limit`/`offset`) is a compile-time error. `sq` lowers into stury's shared query planner and engine routes.
+
+### Lexical structure
+
+- Whitespace separates tokens; `#` starts a line comment.
+- Identifiers are ASCII `[A-Za-z_][A-Za-z0-9_]*`. Clause, ordering, and verb keywords (`order`, `limit`, `offset`, `set`, `drop`, `rename`, `insert`, `append`, `prepend`, `move`, `merge`, `assert`, `warn`, `before`, `after`, `by`, `into`, `on`, `asc`, `desc`, `nulls`, `first`, `last`) are contextual so they remain usable as field names (`.order`, `{ drop: true }`) and ordinary variables outside clause-head positions. After `.` and in object-key or shape-field positions, any identifier or keyword is accepted.
+- `"..."` strings use JSON escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`). `'...'` strings are raw verbatim bytes with no backslash escapes; `''` produces a literal `'`.
+- Interpolated `f"..."` and `f'...'` strings contain `{expr}` slots; `{{` and `}}` escape literal braces. Interpolated expressions must produce scalar values (`absent`, arrays, and objects error unless converted or coalesced with `??`).
+- Numbers are unsigned JSON numbers with unary `-` for signs; integer literals stay exact and fractional or exponent literals are IEEE `f64`.
+- Static pattern literals: `~r/pattern/flags` (Oniguruma regex; flags `i`, `m`, `s`, `x`; matches anywhere unless anchored), `~g/pattern/` (glob over the whole string), and `~p{ ... }` (structural pattern). Patterns compile once with the program.
+- Inside `{ ... }` blocks, every clause starts with a clause keyword. Continuation tokens (`+`, `-`, `*`, `/`, `%`, `??`, `|`, `with`, comparisons, `in`, `not`, `and`, `or`, `.`, `?.`, `.@`, `.&`, `[`) always continue the current expression across newlines. `;` separates clauses written on one line and is optional between clauses on separate lines; trailing commas are allowed in lists and blocks.
+- Accessors are adjacent to the dot: `.field`, `?.field`, `.@fact`, `.&attr`, `.&"attr"`. `a. field` is a syntax error.
+
+### Host bindings and declarations
+
+`input`, `inputs`, `args`, and `sources` are prebound host identifiers and cannot be shadowed.
+
+| Binding | Value |
+| --- | --- |
+| `input` | Primary input document. On framed inputs (NDJSON, CSV/TSV/DSV, Parquet, Arrow, record-framed streams), `input` binds one record per evaluation (use `for r in [input]` to filter/project per record, or `-s`/`--slurp` with `inputs` to operate across the whole stream). |
+| `inputs` | Sequence of input documents in multi-file slurp mode. |
+| `args` | Object of named host parameters (`--arg env=prod`, `--argjson min=100` → `args.env`, `args.min ?? 0`). |
+| `sources` | Object of named external sources (`--with customers=customers.csv` → `sources.customers`). |
+
+Declarations are ordered (no forward references and no self-recursion in `def` helpers):
+
+```text
+shape Customer { id: string, name: string }
+
+shape Service {
+  name: string,
+  team: string,
+  replicas: int,
+  note?: string?,
+  labels: { [string]: string },
+  ...
+}
+
+input: [Service];
+
+source customers: [Customer] = 'customers.csv';
+
+let paid = for o in input { where o.paid; yield o };
+def label(o) = f"{o.id}: {lower(o.name)}";
+
+for o in paid {
+  yield { o.id, label: label(o), customer: customers[0].name }
+}
+```
+
+- **`input: Type;`** optionally declares and validates the primary input type.
+- **`let pat[: Type] = expr;`** binds a lexical value, destructured pattern (`let { host, port } = input.server;`, `let [head, ...rest] = xs;`), or a lazy sequence alias. A typed `let` validates semantic values without string-to-number coercion; use `to_*` or `try_*`.
+- **`def name(params) [with { @accepts: value | sequence | both }] = expr;`** defines a reusable, non-recursive helper (declarations are ordered and cannot call themselves). Omitting `with` always defaults explicitly to `@accepts: value` (no body inference): the first parameter accepts a single Value and `seq | f()` automatically maps element-wise (e.g. `def row_max(x) = max(x); [[1,9],[2,3]][*] | row_max()` -> `9, 3`), while direct `f(seq)` is a compile error. Use bare mode atoms `with { @accepts: sequence }` to consume a whole sequence, or `with { @accepts: both }` for a polymorphic helper accepting either a Value or a Sequence. A function name may overload both `value` (default or explicit) and `sequence` (`def biggest(x) with { @accepts: value } = max(x); def biggest(xs) with { @accepts: sequence } = max(xs);`), resolved statically at compile time from the first argument's category (mixing `both` with another overload or duplicating a mode is a compile error). Host bindings (`input`, `inputs`, `args`, `sources`) cannot be shadowed. Shadowing a prelude builtin emits a deterministic warning by default while contextual keywords are silent (and calling a shadowed builtin name in that scope is always a compile-time error); configure `--sq-shadowing-keywords <disabled|warn|enforce|strict-enforce>` (or `[defaults]` `sq_shadowing_keywords` in `stury.toml`) to silence or enforce shadowing rules.
+- **`source name[: Type] = 'path';`** binds a host-provided source by name, optionally typed; `source name = provider(args...)` is accepted for host-provided source providers. External sources also participate in demand analysis and joins.
+- **`shape Name { ... }`** is a closed structural contract unless a trailing `...` opens it. Fields are required by default; `field?: T` marks the field optional and `T?` marks the value nullable. Types are `bool`, `int` (exact integer), `float` and `number` (any JSON number), `string`, `bytes`, `date`, `time`, `datetime`, `any`, arrays `[T]`, maps `{ [K]: V }`, and named shapes. Shapes lower directly to stury's native schema engine, validating inputs up front with rich diagnostics (RFC 6901 field path, expected/actual types, and source `loc`).
+- **`source` and `--with`:** sources declared statically and sources passed through `--with` both resolve through `sources.<name>` and `source` declarations.
+
+### Values, views, and facts
+
+- **Kinds:** `absent`, `null`, `bool`, `int` (exact), `float` (`f64`), `string`, `bytes`, temporal (`date`, `time`, `datetime`), `array`, `object`, and `pattern` (an opaque compiled pattern handle; not serializable to JSON).
+- **`absent` is missing-only and distinct from `null`.** Missing members, indices, facts, and attributes; `first([])` and `last([])`; failed `try_*` conversions; omitted `if` `else` branches; and an unmatched `break` produce `absent`.
+  - `absent` is skipped in object entries (it never overwrites an earlier key), `with` entries, `yield`, and `break` (non-`absent` stops; `absent` continues).
+  - `absent` is an error in array literal slots, arithmetic, ordinary single-value function arguments (except `try_*` and `present`), `limit`/`offset`, `same`, `is`, and interpolation slots.
+  - `absent` is false in conditions (`where`, `if`, `and`, `or`, `not`, `< <= > >=`, `in`, `not in`).
+  - `==`, `!=`, `??`, and `present(x)` test or recover it. `??` coalesces both `null` and `absent` and preserves views and facts. `present(x)` is `false` only for `absent`; `present(null)` is `true`.
+- **Views:** values read from documents stay views carrying origin, source span, format, and facts until they become computed values or are stripped with `plain(x)`. Access, `for`/`let`/`def`/`group`/`if`/`??`/`with`/`first`/`last`/`min`/`max`, and conversions preserve view origin and facts.
+- **Equality:**
+  - `==` and `!=` compare by key/semantic equality, ignoring facts and origin: `absent == absent` is true, `absent == null` is false, numbers compare mathematically, objects compare by unique-key membership, and temporal values compare by canonical chronological instant within the same temporal kind.
+  - `same` compares semantic values plus all attached facts and attributes, member order, duplicate members, content order, and fact order, ignoring source spans and layout trivia. It errors on `absent`.
+  - `is` is true only when both operands are views of the same source node, document, or overlay origin; synthetic values return false. It errors on `absent`.
+- **Conditions** are strictly two-valued: `null` and `absent` are false, and non-boolean values in condition positions are runtime errors.
+- **Facts and attributes:**
+  - Read facts with `.@name`: `.@comment`, `.@comment_inline`, `.@comment_foot`, `.@tag`, `.@tag_number`, `.@anchor`, `.@alias`, `.@style`, `.@template_syntax`, `.@name`, `.@namespace`, `.@content`, `.@attrs`, `.@formula`, `.@link`, `.@doctype`, `.@pi`, `.@directives`, and `.@merge`. Read markup attributes with `.&name` or `.&"name"`. `facts(x)`, `fact(x, name)`, and `attr(x, name)` read them dynamically.
+  - Repeated fact kinds (comments, `@directives`, `@pi`) return arrays, empty when absent; scalar facts and attributes return their value or `absent` when missing.
+- **Write annotation `expr with { @kind: value, &attr: value }`** returns a derived view for document-backed inputs or a lightweight synthetic fact carrier for computed values, without mutating the source. It shares the same left-associative precedence level as `|` (below `??` and arithmetic, above comparisons), so `with` and `|` chain directly in either order without parentheses (`input with { @comment: 'a' } | .@comment`).
+  - An `absent` entry value is skipped.
+  - For repeated fact kinds, a string sets one item, a non-empty array sets items in order, and `[]` clears that fact kind.
+  - `absent with { ... }` evaluates its entries for errors and remains `absent`.
+
+### Expressions, access, and precedence
+
+- **Constructors:** arrays `[...]` with `...seq` spread, objects `{ key: value, shorthand, ['computed']: value, ...obj }`, `null`, booleans, numbers, and strings.
+- **Paths:** `base.field` returns a view or `absent` on missing, `null`, or `absent`; `base?.field` returns `absent` on any non-object. `base[index]` reads an object string key or an array 0-based/negative index (`absent` out of range; `?[index]` suppresses wrong-type errors).
+- **Slices:** `base[lo:hi]` defaults `lo` to `0` and `hi` to length, accepts negative bounds from the end, clamps to `[0, len]`, and yields an empty container when `lo >= hi`. Slices preserve container kind: arrays slice elements, bytes slice bytes, and strings slice UTF-8 codepoints without splitting multi-byte sequences.
+- **Projection:** `base[*]` produces a lazy Sequence of elements (`null`/`absent` produce an empty sequence; non-array inputs error). Postfix operations on a sequence (`.field`, `?.field`, `.@fact`, `.&attr`, `[i]`, `?[i]`, `[lo:hi]`) apply element-wise and omit `absent` results, so `input.users[:10][*].email` slices the first ten users and projects `.email`.
+- **Data-first pipe:** `lhs | fn(a, b)` desugars to `fn(lhs, a, b)` (explicit `()` is always required on calls, e.g. `x | count()`). The right side may also be a postfix accessor (`lhs | .field`, `lhs | ?.field`, `lhs | [0]`, `lhs | [*]`, `lhs | .@comment`, `lhs | .&attr`). When `lhs` is a Sequence, piping into a sequence-accepting function passes the sequence whole (`input.prices[*] | sum()`), while piping into a single-value function automatically maps element-wise and omits `absent` (`input.tags[*] | trim() | lower()`). Pipes chain left-to-right and work with any builtin or `def`.
+- **Operators:** unary `-`; multiplicative `* / %`; additive `+ -` (`+` adds numbers, concatenates two strings, or concatenates two arrays; `null` propagates and `absent` errors); left-associative coalesce `??`; pipe `|`; fact annotation `with { ... }`; non-associative comparisons `== != < <= > >= in not in same is`; `not`; short-circuit `and`; short-circuit `or`; and conditional `if cond then a [else b]` (omitted `else` yields `absent`).
+- **Precedence, highest to lowest:**
+
+| Level | Operators |
+| --- | --- |
+| Primary | literals, `[...]`, `{...}`, `(expr)`, identifiers, calls, `for`, `group`, `match` |
+| Postfix (left-associative) | `.field`, `?.field`, `.@fact`, `.&attr`, `[index]`, `?[index]`, `[lo:hi]`, `?[lo:hi]`, `[*]` |
+| Unary | `-` |
+| Multiplicative | `*`, `/`, `%` |
+| Additive | `+`, `-` |
+| Coalesce | `??` (left-associative) |
+| Pipe | `|` (left-associative) |
+| Fact annotation | `with { ... }` (left-associative) |
+| Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, `same`, `is` (non-associative) |
+| Logical NOT | `not` |
+| Logical AND | `and` (short-circuit) |
+| Logical OR | `or` (short-circuit) |
+| Conditional | `if cond then a [else b]` |
+
+Because `??` and `|` bind tighter than `with`, which binds tighter than comparisons, `s.name | trim() | lower() == 'core'` needs no parentheses, and `x.port ?? 8080 | to_string() with { @style: 'double' }` annotates the string result of the pipeline.
+
+### Braced scope blocks
+
+- **`for pat in seq [where cond] { ... }`** iterates a sequence or array, binding `pat` for the block. An optional header `where <cond>` immediately before `{` gates entry identically to a leading body `where` (including full scan/Parquet predicate pushdown) and composes with body clauses. Clauses before the terminal are `let`, `where`, join clauses (`join`, `left_join`, `semi_join`, `anti_join`), `order by` (items support `asc`/`desc` and `nulls first`/`nulls last`), `limit`, and `offset`. `let`, `where`, and joins may interleave before `order by` → `limit` → `offset` → terminal; `where` or joins after `order by`/`limit`/`offset` are compile errors.
+  - `yield expr` makes the block a Sequence; `absent` items are omitted and yielded sequences flatten.
+  - `break expr` makes the block a single Value; evaluation stops on the first non-`absent` result and triggers early-stop execution, or evaluates to `absent` if no iteration produces one. `break` exits only its immediately enclosing `for` or `group`.
+  - `limit` and `offset` evaluate once in the enclosing scope (they cannot reference row or group bindings). Offset is applied before limit.
+  - A nested `for` or `group` may be the terminal of another block, propagating its result and sequence category.
+
+```text
+for o in input.orders {
+  where o.paid and o.total > 10
+  let label = o.name + '-' + o.id
+  left_join c in sources.customers on o.cid == c.id
+  order by o.total desc, o.name asc nulls last
+  limit 5
+  offset 1
+  yield { o.id, label, customer: c.name ?? null }
+}
+```
+
+- **`group ... into rows [where cond] { ... }`** groups rows into a Sequence array `rows` with key bindings. It may be nested inside a `for` (`group elem by k = expr, ... into rows [where cond] { ... }`) or standalone (`group pat in seq [by k = expr, ...] into rows [where cond] { ... }`). Group bodies support an optional header `where` immediately before `{` as well as body `let`, `where`, `order by`, `limit`, `offset`, and a `yield`/`break` terminal.
+  - Inside a nested group body, enclosing `for` row variables are out of scope; only the group keys, `rows`, and outer declarations/`let` bindings remain visible. In a standalone group, the pattern is in scope only in `by` expressions.
+  - `rows` is a Sequence: aggregates and sequence builtins consume it directly, while scalar builtins reject it.
+
+```text
+for o in input.orders {
+  where o.paid
+  group o by k = o.region into rows {
+    order by k
+    yield { region: k, n: count(rows), amount: sum(rows[*].amt) }
+  }
+}
+
+group o in input.orders by k = o.region into rows {
+  yield { region: k, n: count(rows) }
+}
+```
+
+- **Joins** are clauses `join pat in expr on cond`, `left_join`, `semi_join`, and `anti_join` inside a `for` block. `on` uses condition semantics; equality conjuncts use the shared hash join, and non-equi or lateral joins fall back to nested loops. Output order is deterministic left-then-right. `left_join` binds unmatched right-side identifiers to `absent` (test with `present(c)`). Use `~sql(...)` or swap sides for right or full outer joins.
+- **`match expr { ... }`** evaluates ordered pattern arms `pattern [or pattern ...] [if cond] -> expr,` separated by explicit `,` terminators (trailing comma optional before `}`), and returns the first arm whose pattern matches and whose guard is truthy. Multi-pattern arms combine alternatives with `or` (not `|`, which is reserved for the pipe operator); every alternative in an `or` arm must bind the same variables. No matching arm is a runtime error unless a wildcard `_` catch-all is present. Patterns share one grammar across `match`, `matches(subject, pattern)`, `~p{ ... }`, `for`/`join`, and destructuring `let`: identifier binding, `_` wildcard, literal values, arrays `[p1, ...rest]`, records `{ k: p, shorthand, ...rest }`, `~r/.../flags` (named captures `(?<name>...)` bind in the arm), and `~g/.../`.
+
+```text
+match input {
+  null -> 'none',
+  'dev' or 'staging' -> 'non-prod',
+  { type: 'svc', value: v } if v > 0 -> v,
+  ~r/(?<year>[0-9]{4})-(?<month>[0-9]{2})/ -> f"{year}-{month}",
+  [head, ...rest] -> head,
+  _ -> 'other',
+}
+```
+
+### Lossless `update { ... }`
+
+A top-level `update { ... }` block is a snapshot-edit program. Every `for`, `where`, `let`, lvalue, and right-hand side evaluates against the original `input` snapshot; the block produces an overlay that the host commits back into the source bytes, preserving untouched formatting, comments, and spellings. `stury edit --sq` applies it losslessly across every editable format.
+
+The eight verbs are:
+
+| Verb | Form | Effect |
+| --- | --- | --- |
+| `set` | `set lvalue = expr` | Set a value, fact (`.@name`), or attribute (`.&name`); `set x = absent` is a no-op. |
+| `drop` | `drop lvalue` | Remove a member, element, fact, or attribute; dropping a missing target is a no-op. |
+| `rename` | `rename member_lvalue -> name` | Rename an object member (`name` may be an identifier or string). |
+| `insert` | `insert <val> before\|after <arr[i]>` <br> `insert <key> = <val> before\|after <obj.k>` | Insert a new array element or object `key = val` member before or after an existing anchor. |
+| `append` | `append lvalue = expr` | Append to an array. |
+| `prepend` | `prepend lvalue = expr` | Prepend to an array. |
+| `move` | `move <target> before\|after <anchor>` | Move an existing array element or object member relative to a sibling anchor. |
+| `merge` | `merge lvalue = expr` | Merge an object into an object target. |
+
+```text
+update {
+  for s in input.services where s.replicas > 1 {
+    set s.replicas = 3
+    set s.replicas.@style = 'plain'
+  }
+  set input.title = 'api'
+  drop input.temp
+  rename input.old -> new_name
+  insert 'z' before input.tags[0]
+  insert region = 'eu-west' after input.title
+  append input.tags = 'x'
+  prepend input.tags = 'y'
+  move input.items[1] before input.items[0]
+  move input.debug after input.title
+  merge input.labels = { env: 'prod' }
+}
+```
+
+- **Snapshot semantics and conflicts:** conflicts error before commit instead of partially applying. Examples include setting the same target twice, mutating a child under a replaced parent, renaming onto an existing member, dropping and re-inserting the same anchor, or assigning the same fact twice. Because all reads use the snapshot, `set input.a = input.b; set input.b = input.a` swaps cleanly. Multiple inserts at the same anchor preserve authored order.
+- **Facets:** a value change composes with its own fact and attribute facets (`set s.replicas = 3; set s.replicas.@style = 'plain'`). A view on the right-hand side contributes only its semantic value; facts travel only through explicit `with { ... }` annotations or `copy_facts(value, from)`.
+- **Repeated facts and no-ops:** `set x.@comment = []` clears comments, matching `with { @comment: [] }`. `set x = absent` and `drop` on missing targets are no-ops.
+- **Root rules:** mutating the root document value itself (`set input = ...`, `drop input`, ...) is refused. Root facts and attributes (`set input.@comment = 'doc'`) and root `merge` (`merge input = { ... }`) are allowed.
+
+### Declarative `check { ... }`
+
+A top-level `check { ... }` block validates `input` and emits structured findings instead of values. It supports `assert` and `warn` rules, each optionally targeting a view with `on <view>:` and supplying a message with `else <expr>`, plus nested `for pat in seq [where cond] { where/let; items }` loops.
+
+```text
+check {
+  assert input.port > 0 else 'bad port'
+  warn on input.name: present(input.name)
+  for s in input.services where present(s.name) {
+    let n = s.replicas
+    assert n >= 1 else f"bad {s.name}"
+    warn on s: s.replicas > 0
+    for p in s.ports {
+      assert p > 0 and p < 65536
+    }
+  }
+}
+```
+
+- `assert` failures are `error` findings; `warn` failures are `warning` findings. When `else` is omitted or produces `null`/`absent`, the finding uses the fallback message (`assertion failed` or `warning`); non-string messages error.
+- Provenance comes from `on <view>` when supplied, otherwise from the innermost enclosing `for` binding, otherwise `input`. Findings carry severity, message, and a `loc` object with offset, length, 1-based line and column, source format, and file where available.
+- Under plain evaluation each finding emits `{ severity, message, loc }`; `stury check --sq` (inline or `-f rules.sq`, with optional `--max-errors N`) prints text findings to stderr by default or emits a JSON array of findings to stdout with `--report json`. The library API `sq.eval_check` returns structured `sq.Check_Finding` records.
+
+### Universal pattern search
+
+`search`, `raw`, and `text` build on stury's native regex engine and structural pattern matcher across any text or document tree:
+
+- **`search(subject, pattern[, options])`** returns a Sequence of match records. `pattern` may be a regex `~r/.../flags`, a glob `~g/.../`, a structural pattern `~p{ ... }`, or a literal string (substring search).
+  - **Text matches (default for regex, glob, and literal patterns):** on a string, finds leftmost non-overlapping matches (or tests the whole string for globs). On a document tree, walks string scalar leaves in document order and yields `{ kind: 'text', value, node, path, offset, length, captures, loc }`. Offsets and lengths are codepoint units on string leaves. `comments: true` also scans comment facts in document order.
+  - **Tree matches (default for `~p{ ... }`):** walks every node in pre-order and yields `{ kind: 'node', value, path, captures, loc }` for every node matching the pattern.
+  - **Source matches (`scope: 'source'`, or `search(raw(doc), ...)`):** scans raw source text directly with exact source byte offsets and 1-based line/column `loc`, yielding `{ kind: 'text', value, offset, length, captures, loc }`.
+  - **Options:** `{ scope?: 'text' | 'source' | 'tree', max_matches?: int, overlap?: bool, comments?: bool, ignore_case?: bool }`; unknown keys and invalid values error. `max_matches` stops early, and every match step debits the step budget and honors cancellation.
+- **`raw(v)`** returns the original source text slice for a document-backed view, or `absent` for synthetic or binary values.
+- **`text(v)`** returns the concatenated plain text content of a view: a string as-is, markup character data in document order, or array/object scalar text joined by `\n`.
+
+```text
+# Search any format with a regex and named captures:
+for m in search(input, ~r/TODO:\s*(?<owner>\w+)/) {
+  yield { owner: m.captures.owner, path: m.path, at: m.loc }
+}
+
+# Raw source search with exact line/column locations:
+for m in search(raw(input), ~r/^##\s+(?<heading>.+)$/m) {
+  yield { heading: m.captures.heading, line: m.loc.line }
+}
+
+# Structural tree search combining shape, glob, and regex:
+for m in search(input, ~p{ env: ~g/prod-*/, image: ~r/:latest$/ }) {
+  yield { path: m.path, svc: m.value.name }
+}
+```
+
+### Builtins
+
+Builtins live once in the shared query library and use canonical `snake_case` names; the same operations are available to jq under jq names. Builtins are pure value-level operations unless noted:
+
+- **Strings and text:** `trim`, `ltrim`, `rtrim`, `lower`, `upper`, `split`, `str_join`, `replace`, `starts_with`, `ends_with`, `substr`, `clean_whitespace`, `pad_left`, `pad_right`, `to_snake`, `to_camel`, `to_kebab`, `to_pascal`, `graphemes`, `grapheme_length`, `grapheme_slice`, `byte_length`, `codepoint_length`.
+- **Containers and sets:** `keys`, `values`, `members`, `has`, `type`, `present`, `entry_count`, `is_empty`, `nullif`, `distinct`, `sort`, `reverse`, `flatten`, `chunk`, `union`, `intersect`, `except`, `deep_merge`, `flatten_keys`, `unflatten_keys`, `rename_keys`, `prune_nulls`, `zip`.
+- **Conversions:** `to_string`, `to_int`, `to_float`, `to_number`, `to_bool`, `to_date`, `to_time`, `to_datetime`, `to_bytes`, `try_int`, `try_float`, `try_number`, `try_bool`, `try_date`, `try_time`, `try_datetime`, `try_string`, `try_bytes`.
+- **Aggregates and statistics:** `count`, `sum`, `avg`, `min`, `max`, `first`, `last`, `collect`, `any`, `all`, `percentile`, `median`, `variance`, `stddev`, `sample_variance`, `sample_stddev`, `iqr`, `mad`, `mode`, `corr`, `cov`, `linreg`, `zscore`, `minmax_scale`, `frequency`, `histogram`, `ewma`, `summary`.
+- **Regex and patterns:** `matches`, `regex_match`, `regex_capture`, `regex_replace`, `regex_replace_all`, plus `search`, `raw`, and `text`.
+- **Facts and provenance:** `facts`, `fact`, `attr`, `copy_facts`, `loc`, `source_format`, `plain`.
+- **Math:** `abs`, `floor`, `ceil`, `round`, `trunc`, `sqrt`, `pow`, `clamp`, `log`, `log10`, `log2`, `exp`, `sin`, `cos`, `tan`.
+- **Hashing, encoding, time, and network helpers:** `md5`, `sha1`, `sha256`, `sha512`, `crc32`, `hmac_sha256`, `hmac_sha512`, `hex_encode`, `hex_decode`, `base64_encode`, `base64_decode`, `base64url_encode`, `base64url_decode`, `uri_encode`, `uri_decode`, `html_escape`, `to_rfc3339`, `from_rfc3339`, `date_trunc`, `date_part`, `parse_duration`, `format_duration`, `parse_url`, `parse_query_string`, `parse_logfmt`, `numfmt`, `ip_valid`, `ip_class`, `ip_canonical`, `ip_in_cidr`, `infer_type`.
+- **Host-injected codecs:** `decode` and `encode` dispatch to the host codec hooks. Selector calls `css`, `xpath`, and `jsonpath` are not wired in `sq` programs (they error without a host selector provider); use the shared `~css{ ... }` / `~xpath{ ... }` / `~jsonpath{ ... }` embeds (and their quoted `~css("...")` / `~xpath("...")` / `~jsonpath("...")` forms) from jq or SQL instead.
+
+### CLI usage
+
+`sq` is exposed through the `stury` binary:
+
+```sh
+# Evaluate a query expression
+stury --sq 'for s in input.services { where s.enabled; yield { s.name, replicas: s.replicas } }' services.yaml
+
+# Read a query from a .sq file (extension selects sq)
+stury -f query.sq data.json
+stury --sq -f query.sq data.json
+
+# Apply a lossless update block through edit
+stury edit --sq 'update { set input.version = 2; drop input.deprecated }' config.jsonc
+stury edit --sq -f update.sq config.yaml
+
+# Run declarative checks (text findings on stderr by default, JSON array with --report json)
+stury check --sq 'check { assert input.port > 0 else "bad port" }' server.toml
+stury check --sq -f checks.sq --report json --max-errors 10 config.yaml
+
+# Configure builtin/keyword shadowing policy (disabled | warn | enforce | strict-enforce)
+stury --sq --sq-shadowing-keywords enforce -f query.sq data.json
+
+# Embed sq inside jq or SQL with quoted or raw-brace forms
+stury -c '.services | ~sq("for s in input { where s.enabled; yield s.name }")' services.yaml
+stury --sql "SELECT * FROM ~sq{ input.services[*] } WHERE replicas >= 2" services.yaml
+```
+
+- `--arg NAME VALUE` and `--argjson NAME JSON` populate `args`; `--with NAME=[FORMAT:]PATH` populates `sources`.
+- `--sq-shadowing-keywords <disabled|warn|enforce|strict-enforce>` (or `sq_shadowing_keywords` under `[defaults]` in `stury.toml`) configures `sq` builtin/keyword shadowing diagnostics (default `warn`: silent on contextual keywords, warning on builtins; `enforce`/`strict-enforce` exit `3`).
+- `--sq` is mutually exclusive with `--jsonpath`, `--sql`, `--xpath`, `--css`, and `check --filter`; use standalone `stury check --sq [-f rules.sq] [--max-errors N] [file...]` rules for declarative validation.
+- `~sq("...")` and `~sq{ ... }` run inside jq and SQL (raw-brace form accepts unmatched quotes/braces inside strings with balanced scanning, and `~sq#{ ... }#` is available as a raw hash-delimited form). Demand analysis propagates paths across `sq` embeds.
+- Cross-language selector embeds `~css{ ... }`, `~xpath{ ... }`, and `~jsonpath{ ... }` (or quoted `~css("...")`, `~xpath("...")`, `~jsonpath("...")`) run inside jq and SQL; `sq` programs do not wire `css()`, `xpath()`, or `jsonpath()` calls.
+
+---
+
 ## Benchmarks
 
 Reproducible benchmarks for `.bstury` live in:
@@ -165,6 +473,7 @@ Reproducible benchmarks for `.bstury` live in:
 
 ## See also
 
+- [`sq` (Stury Query) documentation suite](sq/README.md)
 - [CLI reference](cli.md)
 - [Library guide](guide.md)
 - [C API](capi.md)

@@ -3,7 +3,6 @@ package edit
 import "base:runtime"
 import "core:container/handle_map"
 import "core:container/xar"
-import "core:slice"
 import "core:strings"
 import "stury:lib/core/tape"
 
@@ -466,30 +465,7 @@ ensure_parents :: proc(ov: ^Overlay) -> (err: runtime.Allocator_Error) {
 	if ov.parents != nil {
 		return nil
 	}
-	n := len(ov.base.nodes)
-	parents := alloc_exact_uninit(tape.Node_Index, n, ov.allocator) or_return
-	defer if err != nil {
-		delete(parents, ov.allocator)
-	}
-	slice.fill(parents, tape.NO_NODE)
-	Frame :: struct {
-		container, end: tape.Node_Index,
-	}
-	stack := make([dynamic]Frame, 0, 32, ov.allocator) or_return
-	defer delete(stack)
-	for t, i in ov.base.nodes {
-		idx := tape.Node_Index(i)
-		for len(stack) > 0 && idx >= stack[len(stack) - 1].end {
-			pop(&stack)
-		}
-		if len(stack) > 0 {
-			parents[i] = stack[len(stack) - 1].container
-		}
-		if t.kind >= .Array && t.n > 1 {
-			append(&stack, Frame{idx, idx + tape.Node_Index(t.n)}) or_return
-		}
-	}
-	ov.parents = parents
+	ov.parents = tape.build_parents(ov.base, ov.allocator) or_return
 	return nil
 }
 

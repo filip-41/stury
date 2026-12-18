@@ -168,6 +168,103 @@ conditional_single_cmp :: #force_inline proc "contextless" (cw: ^Conditional_Who
 	return nil, false
 }
 
+// Reverses the direction of an ordering comparison operator (`.Eq`/`.Ne`/`.None` unchanged).
+flip_compare_op :: proc "contextless" (op: Compare_Op) -> Compare_Op {
+	#partial switch op {
+	case .Lt: return .Gt
+	case .Le: return .Ge
+	case .Gt: return .Lt
+	case .Ge: return .Le
+	}
+	return op
+}
+
+// Clones `ops` and each operator's `cmp.path` slice into `allocator` with all-or-nothing OOM cleanup.
+@(require_results)
+clone_cond_ops :: proc(ops: []Cond_Op, allocator: runtime.Allocator) -> (out: []Cond_Op, err: runtime.Allocator_Error) {
+	if len(ops) == 0 {
+		return nil, nil
+	}
+	out = make([]Cond_Op, len(ops), allocator) or_return
+	for op, i in ops {
+		out[i] = op
+		if len(op.cmp.path) > 0 {
+			cloned, cerr := slice.clone(op.cmp.path, allocator)
+			if cerr != nil {
+				for j in 0 ..< i {
+					delete(out[j].cmp.path, allocator)
+				}
+				delete(out, allocator)
+				return nil, cerr
+			}
+			out[i].cmp.path = cloned
+		} else {
+			out[i].cmp.path = nil
+		}
+	}
+	return out, nil
+}
+
+// Moves `cw` into a heap-allocated `^Conditional_Whole` in `allocator`; destroys `cw` on OOM.
+@(require_results)
+alloc_fold_pred :: proc(cw: Conditional_Whole, allocator: runtime.Allocator) -> (ptr: ^Conditional_Whole, ok: bool) {
+	p, err := new_clone(cw, allocator)
+	if err != nil {
+		tmp := cw
+		destroy_conditional_whole(&tmp, allocator)
+		return nil, false
+	}
+	return p, true
+}
+
+// Clones `fields` and each field's `path` slice into `allocator` with all-or-nothing OOM cleanup.
+@(require_results)
+clone_projection_fields :: proc(fields: []Projection_Field, allocator: runtime.Allocator) -> (out: []Projection_Field, err: runtime.Allocator_Error) {
+	if len(fields) == 0 {
+		return nil, nil
+	}
+	out = make([]Projection_Field, len(fields), allocator) or_return
+	for f, i in fields {
+		cloned: []tape.Step
+		if len(f.path) > 0 {
+			cerr: runtime.Allocator_Error
+			cloned, cerr = slice.clone(f.path, allocator)
+			if cerr != nil {
+				for j in 0 ..< i {
+					delete(out[j].path, allocator)
+				}
+				delete(out, allocator)
+				return nil, cerr
+			}
+		}
+		out[i] = {key = f.key, path = cloned, ci = f.ci}
+	}
+	return out, nil
+}
+
+// Whether every step in `steps` is a static `Name`, non-negative `Index`, or non-negative `Slice`.
+steps_static_nonneg :: proc "contextless" (steps: []tape.Step) -> bool {
+	for step in steps {
+		#partial switch s in step {
+		case tape.Name:
+		case tape.Index:
+			if s < 0 {
+				return false
+			}
+		case tape.Slice:
+			if s.lo < 0 {
+				return false
+			}
+			if hi, has_hi := s.hi.?; has_hi && hi < 0 {
+				return false
+			}
+		case:
+			return false
+		}
+	}
+	return true
+}
+
 // Conjunctive top-level scalar column filter (`col <op> literal`) for columnar RowGroup/RecordBatch pruning.
 Column_Pred :: struct {
 	column:         string, // borrowed top-level column name
@@ -212,6 +309,11 @@ Fold_Kind :: enum u8 {
 	First,    // element 0 (or null if empty)
 	Last,     // last element (or null if empty)
 	Index,    // element at non-negative `index` (or null if out of range)
+	First_If, // first element matching `pred` (early stop; null/absent if none)
+	Sum,      // numeric sum over elements or `field_path`
+	Avg,      // numeric mean over elements or `field_path`
+	Min,      // total-order minimum over scalar elements or `field_path`
+	Max,      // total-order maximum over scalar elements or `field_path`
 }
 
 Fold_Source :: enum u8 {
@@ -220,12 +322,15 @@ Fold_Source :: enum u8 {
 }
 
 Fold_Hint :: struct {
-	kind:     Fold_Kind,
-	source:   Fold_Source,
-	prefix:   []tape.Step,       // for `.Array_Prefix`
-	index:    i64,               // for `.Index` (`>= 0`)
-	pred:     ^Conditional_Whole, // allocated in `Plan.allocator` only for `.Count_If`
-	has_tail: bool,              // true when caller post-processes the total (e.g. SQL `SELECT COUNT(*) AS n`)
+	kind:            Fold_Kind,
+	source:          Fold_Source,
+	prefix:          []tape.Step,          // for `.Array_Prefix`
+	field_path:      []tape.Step,          // optional per-element path for `.Sum`/`.Avg`/`.Min`/`.Max` (empty = whole element)
+	index:           i64,                  // for `.Index` (`>= 0`)
+	pred:            ^Conditional_Whole,   // allocated in `Plan.allocator` only for `.Count_If` / `.First_If`
+	has_tail:        bool,                 // true when caller post-processes the total (e.g. SQL `SELECT COUNT(*) AS n`)
+	absent_on_empty: bool,                 // `.First_If`: skip emission instead of emitting null when no element matches
+	slurp_only:      bool,                 // source is `inputs`, which is populated only when slurping
 }
 
 Hints :: struct {
@@ -240,8 +345,10 @@ Hints :: struct {
 // What a program reads of one named auxiliary input source.
 Named_Demand :: struct {
 	name:            string,
+	path:            string, // optional file/URI path declared by `source name = "path"` or `source name = fmt("path")`
+	format_hint:     string, // optional format name declared by `source name = csv("path")`
 	demand:          Source_Demand,
-	is_uri:          bool, // true when `name` came from a quoted file/URI literal in SQL (`FROM 'users.json'`)
+	is_uri:          bool, // true when `name` came from a quoted file/URI literal in SQL (`FROM 'users.json'`) or a `source` path
 	has_max_records: bool, // true when every reference to this source is statically bounded to at most `max_records` rows
 	max_records:     u64,
 }
@@ -447,6 +554,8 @@ destroy_source_demand :: proc(s: ^Source_Demand) {
 destroy_aux :: proc(p: ^Plan, alloc: runtime.Allocator) {
 	for &a in p.aux {
 		delete(a.name, alloc)
+		delete(a.path, alloc)
+		delete(a.format_hint, alloc)
 		destroy_source_demand(&a.demand)
 	}
 	delete(p.aux, alloc)
@@ -481,6 +590,7 @@ destroy_plan :: proc(p: ^Plan) {
 	delete(p.hints.projection.fields, p.allocator)
 	destroy_conditional_whole(&p.hints.conditional, p.allocator)
 	delete(p.hints.fold.prefix, p.allocator)
+	delete(p.hints.fold.field_path, p.allocator)
 	if p.hints.fold.pred != nil {
 		destroy_conditional_whole(p.hints.fold.pred, p.allocator)
 		free(p.hints.fold.pred, p.allocator)
@@ -519,15 +629,32 @@ set_aux_demands :: proc(p: ^Plan, entries: []Named_Demand) -> runtime.Allocator_
 	out := make([]Named_Demand, len(entries), alloc) or_return
 	for e, i in entries {
 		name_copy, nerr := strings.clone(e.name, alloc)
-		if nerr != nil {
+		path_copy: string
+		perr: runtime.Allocator_Error
+		if nerr == nil && len(e.path) > 0 {
+			path_copy, perr = strings.clone(e.path, alloc)
+		}
+		fmt_copy: string
+		ferr: runtime.Allocator_Error
+		if nerr == nil && perr == nil && len(e.format_hint) > 0 {
+			fmt_copy, ferr = strings.clone(e.format_hint, alloc)
+		}
+		if nerr != nil || perr != nil || ferr != nil {
+			delete(name_copy, alloc)
+			delete(path_copy, alloc)
+			delete(fmt_copy, alloc)
 			for j in 0 ..< i {
 				delete(out[j].name, alloc)
+				delete(out[j].path, alloc)
+				delete(out[j].format_hint, alloc)
 			}
 			delete(out, alloc)
-			return nerr
+			return nerr if nerr != nil else (perr if perr != nil else ferr)
 		}
 		out[i] = {
 			name            = name_copy,
+			path            = path_copy,
+			format_hint     = fmt_copy,
 			demand          = e.demand,
 			is_uri          = e.is_uri,
 			has_max_records = e.has_max_records,

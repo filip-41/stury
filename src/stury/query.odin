@@ -38,12 +38,17 @@ Query_Options :: struct {
 	vars:            []Session_Var,
 	pos:             []Session_Pos,
 	aux:             []engine.Aux_Source,
+	preloaded_aux:   ^engine.Aux_Set, // optional pre-parsed aux sources reused across framed records
 	build_config:    string,
 	embed_host:      ^query.Embed_Host,
 	namespaces:      []Xpath_Ns_Binding,
 	fold:            bool,
 	hooks:           Session_Hooks,
 	stats:           ^engine.Exec_Stats,
+	source_file:     string,
+	slurp:           bool,
+	edit:            ops_edit.Options,
+	target_spec:     Spec,
 }
 
 Query_Result :: struct {
@@ -89,6 +94,7 @@ query_route :: proc(
 	disable_direct_extra := false,
 	serial_eval_ctx := true,
 	where_mode := false,
+	slurp := false,
 ) -> (eff_read: tape.Options, dec: engine.Decision) {
 	eff_read = read
 	eff_read.budget = tape.merge_budget(read.budget, budget)
@@ -98,12 +104,13 @@ query_route :: proc(
 		where_mode                = where_mode,
 		serial_eval_ctx           = serial_eval_ctx,
 		disable_projection_direct = disable_direct_extra,
+		slurp                     = slurp,
 		avail_callbacks           = avail_callbacks,
 	}))
 	return
 }
 
-@(private = "file")
+@(private)
 extract_query_outcome :: proc(
 	s: ^Query_Session,
 	w: ^Query_Worker,
@@ -130,7 +137,7 @@ extract_query_outcome :: proc(
 	return
 }
 
-@(private = "file")
+@(private)
 prepare_query_input :: proc(
 	src: []u8,
 	spec: Spec,
@@ -151,7 +158,7 @@ prepare_query_input :: proc(
 	return dec, is_owned, merged_budget, true
 }
 
-@(private = "file")
+@(private)
 Session_Run_Args :: struct {
 	plan:                 ^query.Plan,
 	spec:                 Spec,
@@ -167,7 +174,7 @@ Session_Run_Args :: struct {
 	sql_framed:           bool,
 }
 
-@(private = "file")
+@(private)
 run_session_query :: proc(
 	s: ^Query_Session,
 	args: Session_Run_Args,
@@ -205,6 +212,7 @@ run_session_query :: proc(
 		disable_direct_extra = args.disable_direct_extra,
 		serial_eval_ctx = serial_eval,
 		where_mode = opts.want_paths,
+		slurp = opts.slurp,
 	)
 	if track_stats {
 		opts.stats.plan_ms += engine.stats_tick_ms(t_plan)
@@ -641,7 +649,7 @@ xinclude_xpointer_xpath :: proc(
 	return ns, true
 }
 
-@(private = "file")
+@(private)
 decompress_query_err :: proc "contextless" (err: engine.Decompress_Error) -> (qerr: Query_Error, rerr: tape.Error) {
 	switch err {
 	case .None:           return .None, nil
@@ -653,7 +661,7 @@ decompress_query_err :: proc "contextless" (err: engine.Decompress_Error) -> (qe
 	return .Read_Error, tape.Fault{at = 0, kind = .Bad_Char}
 }
 
-@(private = "file")
+@(private)
 map_exec_error :: proc "contextless" (eres: engine.Exec_Result, inner: Query_Error, budget: tape.Budget) -> Query_Error {
 	switch eres.err {
 	case .None:        return .None

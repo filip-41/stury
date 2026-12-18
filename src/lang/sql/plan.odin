@@ -92,24 +92,19 @@ merge_source_demand_into :: proc(ds: ^Demand_Set, sc: ^Source_Collector, prefix:
 	if ds.err != nil || sc == nil || sd == nil {
 		return
 	}
-	if sd.facts {
+	n := query.need_prefix(ds.scratch, prefix, query.need_from_source_demand(ds.scratch, sd^), max_depth = 0)
+	if n.facts {
 		sc.facts = true
 	}
-	switch sd.mode {
-	case .None:
-	case .Whole:
-		if len(prefix) == 0 {
-			sc.whole = true
-			if sc.reason == .None {
-				sc.reason = sd.reason if sd.reason != .None else .Whole_Op
-			}
-		} else {
-			add_source_path(ds, sc, prefix, nil, .Whole)
+	if n.whole {
+		sc.whole = true
+		if sc.reason == .None {
+			sc.reason = n.reason if n.reason != .None else .Whole_Op
 		}
-	case .Partial:
-		for p in sd.paths {
-			add_source_path(ds, sc, prefix, p.steps, p.grain)
-		}
+		return
+	}
+	for p in n.paths {
+		add_source_path(ds, sc, nil, p.steps, p.grain)
 	}
 }
 
@@ -613,13 +608,7 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 
 @(private)
 finalize_collector :: proc(sc: ^Source_Collector, out_alloc: runtime.Allocator) -> (res: query.Source_Demand, err: runtime.Allocator_Error) {
-	if sc.whole {
-		return query.whole_demand(sc.facts, sc.reason if sc.reason != .None else .Identity), nil
-	}
-	if len(sc.paths) == 0 {
-		return {mode = .None, facts = sc.facts, allocator = out_alloc}, nil
-	}
-	return query.finalize_source_demand(sc.paths[:], sc.facts, out_alloc), nil
+	return query.finalize_need({whole = sc.whole, facts = sc.facts, reason = sc.reason, paths = sc.paths[:]}, out_alloc, facts_only_whole = false), nil
 }
 
 @(private = "file")

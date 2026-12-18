@@ -9,6 +9,7 @@ String_Format :: enum u8 {
 	None, Date_Time, Date, Time, Duration, Email, Idn_Email, Hostname, Idn_Hostname,
 	Ipv4, Ipv6, Uri, Uri_Reference, Iri, Iri_Reference, Uri_Template, Uuid,
 	Json_Pointer, Relative_Json_Pointer, Regex,
+	Local_Time, Local_Date_Time,
 }
 
 String_Formats :: bit_set[String_Format; u32]
@@ -59,6 +60,8 @@ format_of :: proc "contextless" (name: string) -> String_Format {
 	case "json-pointer":          return .Json_Pointer
 	case "relative-json-pointer": return .Relative_Json_Pointer
 	case "regex":                 return .Regex
+	case "local-time":            return .Local_Time
+	case "local-date-time":       return .Local_Date_Time
 	}
 	return .None
 }
@@ -95,6 +98,11 @@ format_valid_ex :: proc(fmt: String_Format, s: string, scratch := context.alloca
 	case .Relative_Json_Pointer: return relative_pointer_valid(s), false
 	case .Regex:
 		return regex_format_valid(s, scratch)
+	case .Local_Time:
+		return spell.classify_toml_datetime(s) == .Local_Time, false
+	case .Local_Date_Time:
+		k := spell.classify_toml_datetime(s)
+		return k == .Local_Datetime || k == .Datetime, false
 	}
 	return false, false
 }

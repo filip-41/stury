@@ -1,6 +1,7 @@
 // The entries a failed `oneOf` or `anyOf` gives with a sink, over factored and held arms.
 package check_test
 
+import "base:runtime"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -576,4 +577,37 @@ test_best_match_wide_oneof_does_not_overcharge_memory_budget :: proc(t: ^testing
 			testing.expect_value(t, sink.entries[1].instance_location, "/val")
 		}
 	}
+}
+
+@(test)
+test_check_error_message_and_buf :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	expect_msg :: proc(t: ^testing.T, e: check.Check_Error, actual_type, want: string, alloc: runtime.Allocator) {
+		got, err := check.error_message(e, alloc, actual_type)
+		testing.expect_value(t, err, nil)
+		defer delete(got, alloc)
+		testing.expect_value(t, got, want)
+
+		buf: [128]u8 = ---
+		bgot, owned, berr := check.error_message_buf(e, buf[:], alloc, actual_type)
+		testing.expect(t, berr == nil && !owned)
+		testing.expect_value(t, bgot, want)
+	}
+
+	expect_msg(t, {kind = .Wrong_Kind, expected = "integer"}, "", "expected integer", alloc)
+	expect_msg(t, {kind = .Wrong_Kind, expected = "integer"}, "string", "expected integer, got string", alloc)
+	expect_msg(t, {kind = .Wrong_Kind}, "null", "expected a different type, got null", alloc)
+	expect_msg(t, {kind = .Missing_Field, expected = "name"}, "", `missing required property "name"`, alloc)
+	expect_msg(t, {kind = .Not_Allowed, keyword = "check", expected = "a < b"}, "", "check constraint failed: a < b", alloc)
+	expect_msg(t, {kind = .No_Arm, keyword = "oneOf", expected = "branch 1"}, "", "value did not match any branch of oneOf; closest: branch 1", alloc)
+	expect_msg(t, {kind = .Not_Allowed, keyword = "false", keyword_path = {tape.Name("additionalProperties")}}, "", "additional property not allowed", alloc)
+	expect_msg(t, {kind = .Bad_Format}, "", "string does not match format", alloc)
+
+	// Stack buffer overflow falls back to allocator with `owned = true`.
+	tiny: [4]u8 = ---
+	msg, owned, err := check.error_message_buf({kind = .Wrong_Kind, expected = "integer"}, tiny[:], alloc, "string")
+	testing.expect(t, err == nil && owned && msg == "expected integer, got string")
+	delete(msg, alloc)
 }

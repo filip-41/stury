@@ -57,7 +57,7 @@ write_basic_report :: proc(
 			delete(owned_base, allocator)
 			delete(owned_steps, allocator)
 			tw_key(&w, "instanceLocation"); tw_string(&w, e.instance_location)
-			if msg, owned_msg, err := error_message_buf(e, msg_buf[:], allocator); err == nil {
+			if msg, owned_msg, err := check.error_message_buf(e, msg_buf[:], allocator); err == nil {
 				tw_key(&w, "error"); tw_string(&w, msg)
 				if owned_msg { delete(msg, allocator) }
 			} else {
@@ -74,136 +74,8 @@ write_basic_report :: proc(
 	return out, {}
 }
 
-@(private = "file")
-Message_Detail :: enum u8 { None, Expected, Keyword, Quoted_Expected }
-
-// `fallback` follows `prefix` when the detail source is empty, which is the case when the checker passes no `expected`.
-@(private = "file")
-Message :: struct {
-	prefix, fallback: string,
-	detail:           Message_Detail,
-}
-
-@(private = "file", rodata)
-MESSAGES := [check.Error_Kind]Message {
-	.None              = {"ok", "", .None},
-	.Wrong_Kind        = {"expected ", "a different type", .Expected},
-	.Not_Allowed       = {"value is not allowed", "", .None},
-	.Below_Minimum     = {"number must be ", "at least minimum", .Expected},
-	.Above_Maximum     = {"number must be ", "at most maximum", .Expected},
-	.Not_Multiple      = {"number is not a multiple of divisor", "", .None},
-	.Too_Short         = {"string must have ", "at least minLength characters", .Expected},
-	.Too_Long          = {"string must have ", "at most maxLength characters", .Expected},
-	.No_Match          = {"string does not match pattern", "", .None},
-	.Pattern_Undecided = {"pattern match exceeded budget", "", .None},
-	.Bad_Format        = {"string does not match format", "", .None},
-	.Too_Few           = {"must have ", "at least minimum items", .Expected},
-	.Too_Many          = {"must have ", "at most maximum items", .Expected},
-	.Not_Unique        = {"array items must be unique", "", .None},
-	.Not_A_Member      = {"value does not match ", "enum", .Keyword},
-	.Missing_Field     = {"missing required property", "", .Quoted_Expected},
-	.No_Arm            = {"value did not match any branch of ", "anyOf", .Keyword},
-	.Many_Arms         = {"value matched more than one branch of oneOf", "", .None},
-	.Duplicate_Key     = {"duplicate object key", "", .None},
-	.Exceeded          = {"validation budget exceeded", "", .None},
-	.Walk              = {"document walk error", "", .None},
-	.No_Memory         = {"out of memory", "", .None},
-	.Bad_Option        = {"invalid option", "", .None},
-	.Unsupported       = {"unsupported schema feature", "", .None},
-	.Foreign_Key       = {"foreign key constraint failed", "", .None},
-}
-
-@(private = "file", require_results)
-clone_nonempty :: #force_inline proc(s: string, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
-	out, err := strings.clone(s, allocator)
-	if err != nil || (len(s) > 0 && len(out) < len(s)) { return "", .Out_Of_Memory }
-	return out, nil
-}
-
-@(private = "file", require_results)
-error_message_parts :: proc "contextless" (e: check.Check_Error) -> (prefix, detail: string, quoted: bool) {
-	if e.kind == .No_Arm && e.expected != "" {
-		if e.keyword == "oneOf" {
-			return "value did not match any branch of oneOf; closest: ", e.expected, false
-		}
-		return "value did not match any branch of anyOf; closest: ", e.expected, false
-	}
-	if e.kind == .Not_Allowed && e.keyword == "check" && e.expected != "" {
-		return "check constraint failed: ", e.expected, false
-	}
-	if e.kind == .Foreign_Key && e.expected != "" {
-		return "foreign key constraint failed: ", e.expected, false
-	}
-	if e.kind == .Not_Unique && e.keyword == "primaryKey" {
-		if e.expected != "" {
-			return "duplicate primary key value: ", e.expected, false
-		}
-		return "duplicate primary key value", "", false
-	}
-	if e.kind == .Not_Unique && e.keyword == "uniqueKeys" {
-		if e.expected != "" {
-			return "duplicate unique key value: ", e.expected, false
-		}
-		return "duplicate unique key value", "", false
-	}
-	if e.kind == .Not_Allowed && e.keyword == "false" {
-		if len(e.keyword_path) > 0 {
-			if last, ok := e.keyword_path[len(e.keyword_path) - 1].(tape.Name); ok {
-				switch string(last) {
-				case "additionalProperties":     return "additional property not allowed", "", false
-				case "items", "additionalItems": return "item not allowed", "", false
-				case "unevaluatedProperties":    return "unevaluated property not allowed", "", false
-				case "unevaluatedItems":         return "unevaluated item not allowed", "", false
-				}
-			}
-		}
-		return "false schema", "", false
-	}
-	m := MESSAGES[e.kind]
-	switch m.detail {
-	case .None:
-	case .Expected, .Quoted_Expected: detail = e.expected
-	case .Keyword:                    detail = e.keyword
-	}
-	if detail == "" { detail = m.fallback }
-	return m.prefix, detail, detail != "" && m.detail == .Quoted_Expected
-}
-
-@(private = "file", require_results)
-error_message_buf :: proc(e: check.Check_Error, buf: []u8, allocator: runtime.Allocator) -> (string, bool, runtime.Allocator_Error) {
-	prefix, detail, quoted := error_message_parts(e)
-	if detail == "" { return prefix, false, nil }
-	need := len(prefix) + len(detail) + (3 if quoted else 0)
-	if need <= len(buf) {
-		n := copy(buf, prefix)
-		if quoted {
-			n += copy(buf[n:], " \"")
-			n += copy(buf[n:], detail)
-			buf[n] = '"'
-			n += 1
-		} else {
-			n += copy(buf[n:], detail)
-		}
-		return string(buf[:n]), false, nil
-	}
-	msg, err := error_message(e, allocator)
-	return msg, err == nil, err
-}
-
-// The message of `e`, owned by the caller.
-@(require_results)
-error_message :: proc(e: check.Check_Error, allocator := context.allocator) -> (string, runtime.Allocator_Error) {
-	prefix, detail, quoted := error_message_parts(e)
-	if detail == "" { return clone_nonempty(prefix, allocator) }
-	if quoted {
-		out, err := strings.concatenate({prefix, " \"", detail, "\""}, allocator)
-		if err != nil || len(out) == 0 { return "", .Out_Of_Memory }
-		return out, nil
-	}
-	out, err := strings.concatenate({prefix, detail}, allocator)
-	if err != nil || len(out) == 0 { return "", .Out_Of_Memory }
-	return out, nil
-}
+// Re-export `check.error_message` for callers using the `schema` facade.
+error_message :: check.error_message
 
 // The document, the fragment so far and the steps below it that `steps` is located by, or false when it has no absolute
 // location. Follows embedded `$id`s and resolved `$ref` targets recorded in `bases` (including cross-document `$ref`s,

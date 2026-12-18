@@ -9,6 +9,7 @@ import "stury:engine"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
+import "stury:stury"
 import "stury:lib/schema/model"
 
 // Additional `stury serve` operations: `inspect`, `diff`, and `edit`.
@@ -578,7 +579,7 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
 			return
 		}
-		msg := edit_error_text(rerr, alloc)
+		msg := stury.edit_format_error(rerr, alloc)
 		defer delete(msg, alloc)
 		serve_write_error(w, id_raw, "RUNTIME_ERROR", msg, alloc = alloc)
 		return

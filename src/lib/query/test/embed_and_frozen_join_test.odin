@@ -32,6 +32,13 @@ embed_registry_tags_brief_and_depth_cap :: proc(t: ^testing.T) {
 		testing.expect(t, ok && !fmt_flag && l == .Jsonpath)
 		l, fmt_flag, ok = query.embed_lang_from_tag("css", false)
 		testing.expect(t, ok && !fmt_flag && l == .Css)
+		l, fmt_flag, ok = query.embed_lang_from_tag("sq", false)
+		testing.expect(t, ok && !fmt_flag && l == .Sq)
+		testing.expect_value(t, query.embed_lang_name(.Sq), "sq")
+		l, fmt_flag, ok = query.embed_lang_from_tag("SQ", false)
+		testing.expect(t, !ok && !fmt_flag)
+		l, fmt_flag, ok = query.embed_lang_from_tag("SQ", true)
+		testing.expect(t, ok && !fmt_flag && l == .Sq)
 	}
 
 	// Data format guardrails MUST be refused with `is_format == true`.
@@ -492,6 +499,76 @@ scan_embed_raw_profiles_raw_hashes_nesting_and_errors :: proc(t: ^testing.T) {
 	dres, dmatch := query.scan_embed_raw(transmute([]u8)deep, "jq", 3, false, max_depth = 2)
 	testing.expect(t, dmatch)
 	testing.expect_value(t, dres.err, query.Embed_Scan_Error.Depth_Exceeded)
+}
+
+@(test)
+scan_embed_raw_sq_profile_comments_strings_patterns_and_nesting :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Case :: struct {
+		src, want_body: string,
+	}
+	cases := [?]Case{
+		// `#` line comments hide braces and quotes through the newline.
+		{`~sq{ # } not a close` + "\n" + ` 1 }`, " # } not a close\n 1 "},
+		// `"..."` with `\"` and `\\` escapes.
+		{`~sq{ "a\"}" + "b\\" }`, ` "a\"}" + "b\\" `},
+		// `'...'` raw strings with doubled-quote escapes.
+		{`~sq{ 'it''s }' }`, ` 'it''s }' `},
+		// `f"..."` interpolation with nested braces and nested quoted strings.
+		{`~sq{ f"x={ {a: "}"} }" }`, ` f"x={ {a: "}"} }" `},
+		// `f'...'` interpolation with doubled quotes and inner strings.
+		{`~sq{ f'it''s { "}" }' }`, ` f'it''s { "}" }' `},
+		// `~r/.../flags` regex patterns mask braces and `#` inside the pattern.
+		{`~sq{ ~r/}/g + ~r/#[}]+/i }`, ` ~r/}/g + ~r/#[}]+/i `},
+		// `~g/.../` glob patterns mask braces and `#` inside the pattern.
+		{`~sq{ ~g/a}#b/ }`, ` ~g/a}#b/ `},
+		// `~p{...}` structural patterns use sq lexical rules (`#` comments, `'...'` raw strings, `~r/}/`), not generic embed scanning.
+		{`~sq{ match x { ~p{ a: '#' } => 1 } }`, ` match x { ~p{ a: '#' } => 1 } `},
+		{`~sq{ match x { ~p{ a: 'it''s }' # } comment` + "\n" + ` b: ~r/}/ } => 1 } }`, " match x { ~p{ a: 'it''s }' # } comment\n b: ~r/}/ } => 1 } "},
+		// Nested embeds: balanced, raw hash-delimited, and inside f-string interpolation.
+		{`~sq{ ~jq{ "a\"}" } }`, ` ~jq{ "a\"}" } `},
+		{`~sq{ ~sql#{ '}' }# }`, ` ~sql#{ '}' }# `},
+		{`~sq{ f"{ ~jq{ "}" } }" }`, ` f"{ ~jq{ "}" } }" `},
+		// Raw `#`-delimited embed skips all interpretation.
+		{`~sq#{ '"}' }#`, ` '"}' `},
+	}
+	for c in cases {
+		res, matched := query.scan_embed_raw(transmute([]u8)c.src, "sq", 3, false)
+		testing.expectf(t, matched, "src=%q not matched", c.src)
+		testing.expectf(t, res.err == .None, "src=%q err=%v", c.src, res.err)
+		testing.expectf(t, c.src[res.body_lo:res.body_hi] == c.want_body, "src=%q body=%q want=%q", c.src, c.src[res.body_lo:res.body_hi], c.want_body)
+		testing.expectf(t, res.end_pos == len(c.src), "src=%q end=%d want=%d", c.src, res.end_pos, len(c.src))
+	}
+
+	bad := [?]string{
+		`~sq{ "abc}`,
+		`~sq{ 'abc}`,
+		`~sq{ f"{ "x }`,
+		`~sq{ ~r/abc }`,
+		`~sq{ ~g/abc }`,
+		`~sq{ # comment to eof }`,
+	}
+	for s in bad {
+		res, matched := query.scan_embed_raw(transmute([]u8)s, "sq", 3, false)
+		testing.expectf(t, matched, "src=%q not matched", s)
+		testing.expectf(t, res.err == .Unterminated, "src=%q err=%v", s, res.err)
+	}
+
+	// Interpolation nesting depth is capped.
+	sb := strings.builder_make(context.temp_allocator)
+	strings.write_string(&sb, "~sq{ ")
+	for _ in 0 ..< 70 {
+		strings.write_string(&sb, `f"{ `)
+	}
+	strings.write_string(&sb, "1")
+	for _ in 0 ..< 70 {
+		strings.write_string(&sb, ` }"`)
+	}
+	strings.write_string(&sb, " }")
+	deep_interp := strings.to_string(sb)
+	res, matched := query.scan_embed_raw(transmute([]u8)deep_interp, "sq", 3, false)
+	testing.expect(t, matched)
+	testing.expect_value(t, res.err, query.Embed_Scan_Error.Depth_Exceeded)
 }
 
 @(test)

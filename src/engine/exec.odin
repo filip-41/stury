@@ -106,6 +106,7 @@ Exec_Options :: struct {
 	runner:                  ^tape.Runner,
 	direct_out:              Direct_Output,
 	direct_csv_header:       bool,
+	stop_early:              bool,
 	skip_bad:                bool,
 	skip_budget_errors:      bool,
 	fast_json:               Fast_Json_Mode,

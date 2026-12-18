@@ -123,3 +123,27 @@ step_budget_spend :: #force_inline proc "contextless" (sb: ^Step_Budget, spent: 
 		sb.left -= spent
 	}
 }
+
+// Debits `n` steps from `steps` (when non-nil and active) and fails `h` with `.Budget` (`.Steps`) on stop/exhaustion.
+@(private)
+step_budget_charge :: #force_inline proc(h: ^Heap, steps: ^Step_Budget, op: Op, n: u64 = 1) -> Status {
+	if steps == nil || !steps.active {
+		return .Ok
+	}
+	if n > 1 && !steps.unlimited {
+		rem, limited := step_budget_remaining(steps)
+		if limited && n > rem {
+			step_budget_spend(steps, rem)
+			_ = fail(h, .Budget, op)
+			h.err.budget = .Steps
+			return .Error
+		}
+		step_budget_spend(steps, n - 1)
+	}
+	if step_budget_take(steps) != .Ok {
+		_ = fail(h, .Budget, op)
+		h.err.budget = .Steps
+		return .Error
+	}
+	return .Ok
+}

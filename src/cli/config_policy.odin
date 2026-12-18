@@ -193,6 +193,10 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 		o.budget.expansion = d.expansion_limit
 		o.config_affected = true
 	}
+	if d.has_sq_shadowing_keywords && .Sq_Shadowing_Keywords not_in o.cli_set {
+		o.sq_shadowing_keywords = d.sq_shadowing_keywords
+		o.config_affected = true
+	}
 
 	// [files]
 	if cfg.files.has_respect_gitignore && !cfg.files.respect_gitignore && .No_Ignore not_in o.cli_set {

@@ -23,6 +23,7 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
 	case .Compress, .Decompress:           return "<codec>"
 	case .Encoding:                        return "<enc>"
 	case .Path_Out:                        return "<dialect>"
+	case .Sq_Shadowing:                    return "<mode>"
 	case .Pair_Any:                        return "<k> <v>"
 	case .Pair_File:                       return "<k> <file>"
 	case .Any:                             return "<val>"
@@ -272,7 +273,7 @@ write_concise_root_flags :: proc(w: io.Writer, width: int) -> bool {
 		if .Root not_in f.scopes || f.hidden { continue }
 		switch f.long {
 		case "from", "to", "compact-output", "raw-output", "slurp", "null-input", "raw-input",
-		     "from-file", "sql", "jsonpath", "xpath", "css", "repl", "follow", "each",
+		     "from-file", "sq", "sql", "jsonpath", "xpath", "css", "repl", "follow", "each",
 		     "where", "explain", "sort-keys", "color-output", "monochrome-output",
 		     "exit-status", "threads", "version", "help":
 			if !write_flag_row(w, f, col, width) { return false }
@@ -331,6 +332,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 		switch topic {
 		case .None:
 		case .Sql:      return write_wrapped_lines(w, HELP_SQL, eff_w)
+		case .Sq:       return write_wrapped_lines(w, "Usage: stury --sq [options] <sq> [file...]\n       stury edit --sq [options] <sq> [file...]\n       stury check --sq [options] <sq> [file...]\n\n  Stury Query (sq) query, update { ... }, or check { ... } program.\n  Under 'stury edit --sq', top-level update statements (set, drop, insert, for, ...) work without wrapping in update { ... }.\n  Under 'stury check --sq', shape-only programs, check statements (assert, warn, for, ...), and plain boolean expressions work without wrapping in check { ... }.\n  Use -f/--from-file to load an sq program from a file (or - for stdin).\n  Use --sq-shadowing-keywords <disabled|warn|enforce|strict-enforce> (or defaults.sq_shadowing_keywords in stury.toml) to configure builtin/keyword shadowing policy.\n", eff_w)
 		case .Jsonpath: return write_wrapped_lines(w, HELP_JSONPATH, eff_w)
 		case .Xpath:    return write_wrapped_lines(w, HELP_XPATH, eff_w)
 		case .Css:      return write_wrapped_lines(w, HELP_CSS, eff_w)
@@ -353,13 +355,14 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, INI, HCL, XML, CSV/TSV, CBOR, YAML, HTML, MessagePack, Arrow, Parquet, XLSX, ODS, and .bstury processor [version " + VERSION + "]\n" +
 `Usage:  stury [options] <jq filter> [file...]
         stury --repl [options] [file...]
+        stury --sq [options] <sq> [file...]
         stury --sql [options] <sql> [file...]
         stury --jsonpath [options] <jsonpath> [file...]
         stury --xpath [options] <xpath> [file...]
         stury --css [options] <selector> [file...]
         stury <subcommand> [options] ...
         stury help [subcommand]
-        stury help <sql|jsonpath|xpath|css>
+        stury help <sq|sql|jsonpath|xpath|css>
         stury help <json|csv|yaml|xml|html|toml|columnar|sheet>
         stury help <dotenv|ini|hcl|cbor|msgpack|bstury>
         stury help schema <infer|sample|odin|diff>
@@ -373,6 +376,7 @@ HELP_MAIN_FOOT :: "Notes:\n  --schema accepts JSON Schema, SQL DDL (.sql/.ddl), 
 
 @(private = "file")
 HELP_CHECK_HEAD :: `Usage: stury check [options] [file...]
+       stury check --sq [options] <sq> [file...]
        stury check --filter <expr> [--jsonpath|--sql] --schema <file>
        stury check --filter -f FILTER_FILE [--jsonpath|--sql] --schema FILE
        stury check -f --filter FILTER_FILE [--jsonpath|--sql] --schema FILE
@@ -386,6 +390,7 @@ HELP_FMT_HEAD :: "Usage: stury fmt [options] [file...]\n"
 
 @(private = "file")
 HELP_EDIT_HEAD :: `Usage: stury edit [options] <jq filter> [file...]
+       stury edit --sq [options] <sq> [file...]
        stury edit [options] --patch <file> | --merge-patch <file> [file...]
 `
 

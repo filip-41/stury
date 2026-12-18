@@ -11,6 +11,7 @@ Overlay_Block :: struct {
 	ov:          ^edit.Overlay,
 	doc_block:   ^Doc_Block,
 	owned:       bool,
+	synthetic:   bool, // true when wrapping a constructed (non-document) value
 }
 
 @(private = "file", require_results)
@@ -18,7 +19,7 @@ alloc_overlay_block :: proc(h: ^Heap, ov: ^edit.Overlay, db: ^Doc_Block, owned: 
 	ob_raw := alloc_block(h, size_of(Overlay_Block)) or_return
 	db.rc += 1
 	ob = (^Overlay_Block)(ob_raw)
-	ob.ov, ob.doc_block, ob.owned = ov, db, owned
+	ob.ov, ob.doc_block, ob.owned, ob.synthetic = ov, db, owned, false
 	return ob, .Ok
 }
 
@@ -73,8 +74,10 @@ ensure_overlay_decoded_scalar :: proc(h: ^Heap, ob: ^Overlay_Block, eh: edit.Han
 	return .Ok
 }
 
-@(private = "file", cold, require_results)
-cow_clone_overlay :: #force_no_inline proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
+// Clones an `.Overlay` value (taking ownership of `v`) into a fresh heap-owned overlay while
+// retaining `ob.doc_block` and preserving `v.n` (including non-root handles).
+@(cold, require_results)
+overlay_clone_value :: #force_no_inline proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	defer release(h, v)
 	ob, eh, _, ok := resolve_overlay(v)
 	if !ok {
@@ -98,6 +101,7 @@ cow_clone_overlay :: #force_no_inline proc(h: ^Heap, v: Value) -> (res: Value, s
 		free(ov_ptr, alloc)
 		return NULL, s
 	}
+	new_ob.synthetic = ob.synthetic
 	return Value{p = new_ob, n = handles[0].idx, kind = .Overlay, held = true}, .Ok
 }
 
@@ -106,7 +110,7 @@ ensure_unique_overlay :: proc(h: ^Heap, v: Value, extra_refs := 0) -> (Value, St
 	if overlay_is_unique(v, extra_refs) {
 		return v, .Ok
 	}
-	return cow_clone_overlay(h, v)
+	return overlay_clone_value(h, v)
 }
 
 @(require_results)
@@ -244,6 +248,11 @@ overlay_wrap_value :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 		release(h, v)
 		return NULL, st
 	}
+	ob := (^Overlay_Block)(ov_val.p)
+	ob.synthetic = true
+	if ob.doc_block != nil {
+		ob.doc_block.flags |= BLOCK_SYNTHETIC
+	}
 	if rerr := reconcile_overlay(h, ov, v); rerr != nil {
 		release(h, ov_val)
 		release(h, v)
@@ -251,6 +260,28 @@ overlay_wrap_value :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	}
 	release(h, v)
 	return ov_val, .Ok
+}
+
+// Whether `v` is a constructed (non-document-view) value or a synthetic overlay. Document nodes,
+// doc-origin strings/bytes, and document-backed overlays are views rather than synthetic values.
+@(require_results)
+value_is_synthetic :: proc "contextless" (v: Value) -> bool {
+	#partial switch v.kind {
+	case .Node:
+		return false
+	case .Overlay:
+		ob := (^Overlay_Block)(v.p)
+		return ob == nil || ob.synthetic
+	case .String, .Bytes:
+		if v.held {
+			sb := (^Str_Block)(block_of(v))
+			if sb != nil && sb.flags & BLOCK_HAS_ORIGIN != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	return true
 }
 
 // Constructs an owned string value tagged with a `tape.Date_Kind` (`.Tag = tape.DATE_NAMES[dk]`),
@@ -265,11 +296,15 @@ date_tagged_value :: proc(h: ^Heap, s: string, dk: tape.Date_Kind) -> (res: Valu
 	return fact_write(h, ov_v, .Tag, "", false, text_borrowed(tape.DATE_NAMES[dk]))
 }
 
-@(private, cold)
+@(cold)
 overlay_fail_edit :: proc(h: ^Heap, err: edit.Error) -> Status {
 	switch e in err {
 	case runtime.Allocator_Error: return fail_memory(h)
-	case edit.Refusal:            return raise_text(h, e.detail if len(e.detail) > 0 else "overlay edit refused")
+	case edit.Refusal:
+		if e.kind == .Partial_Document {
+			h.tainted = true
+		}
+		return raise_text(h, e.detail if len(e.detail) > 0 else "overlay edit refused")
 	case tape.Fault:              return raise_text(h, "invalid syntax in edited value")
 	case tape.Exceeded:           return raise_text(h, "edit exceeded format limits")
 	case tape.Bad_Option:         return raise_text(h, "invalid edit option")

@@ -407,3 +407,124 @@ fold_name_equal :: proc "contextless" (written: []u8, name: string) -> bool {
 	for c, i in written { if (c | 0x20 if c - 'A' < 26 else c) != name[i] { return false } }
 	return true
 }
+
+@(private = "file")
+tag_end :: proc "contextless" (src: []u8, lo: u64) -> u64 {
+	n := u64(len(src))
+	p := lo
+	if p < n && src[p] == '<' { p += 1 }
+	quote: u8
+	for p < n {
+		c := src[p]
+		p += 1
+		if quote != 0 {
+			if c == quote { quote = 0 }
+		} else if c == '"' || c == '\'' {
+			quote = c
+		} else if c == '>' {
+			return p
+		}
+	}
+	return n
+}
+
+@(private = "file")
+tag_name_at :: proc "contextless" (src: []u8, pos: u64) -> []u8 {
+	n := u64(len(src))
+	e := pos
+	for e < n {
+		c := src[e]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '>' || c == '/' { break }
+		e += 1
+	}
+	return src[pos:e]
+}
+
+@(private = "file")
+fold_names_equal :: proc "contextless" (a, b: []u8) -> bool {
+	if len(a) != len(b) { return false }
+	for i in 0 ..< len(a) {
+		ca := a[i] | 0x20 if a[i] - 'A' < 26 else a[i]
+		cb := b[i] | 0x20 if b[i] - 'A' < 26 else b[i]
+		if ca != cb { return false }
+	}
+	return true
+}
+
+@(private = "file")
+skip_misc :: proc "contextless" (src: []u8, pos: u64) -> u64 {
+	n := u64(len(src))
+	p := pos
+	for p < n {
+		if p + 4 <= n && src[p] == '<' && src[p + 1] == '!' && src[p + 2] == '-' && src[p + 3] == '-' {
+			q := p + 4
+			for q + 3 <= n && !(src[q] == '-' && src[q + 1] == '-' && src[q + 2] == '>') { q += 1 }
+			p = min(q + 3, n)
+			continue
+		}
+		if p + 2 <= n && src[p] == '<' && src[p + 1] == '?' {
+			q := p + 2
+			for q + 2 <= n && !(src[q] == '?' && src[q + 1] == '>') { q += 1 }
+			p = min(q + 2, n)
+			continue
+		}
+		break
+	}
+	return p
+}
+
+// Authored byte span `[lo, hi)` of HTML node `at` in `doc.src`, including opening and optional case-folded closing tags.
+@(private)
+raw_span :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (lo, hi: u64, ok: bool) {
+	if doc == nil || uint(at) >= uint(len(doc.nodes)) {
+		return 0, 0, false
+	}
+	src := doc.src
+	n_src := u64(len(src))
+	t := doc.nodes[at]
+	if t.kind >= .Array {
+		lo = t.lo
+		if t.kind == .Object && at > 0 && doc.nodes[at - 1].role == .Key && doc.nodes[at - 1].n > 0 {
+			k := doc.nodes[at - 1]
+			if k.lo > 0 && k.lo <= n_src && src[k.lo - 1] == '<' && (lo >= n_src || src[lo] != '<') {
+				lo = k.lo - 1
+			}
+		}
+		hi = tape.node_end(doc, at)
+		if lo <= hi && hi <= n_src {
+			return lo, hi, true
+		}
+		return 0, n_src, true
+	}
+	has_key := at > 0 && doc.nodes[at - 1].role == .Key
+	if has_key && tape.is_text_key(doc.nodes[at - 1]) {
+		lo = min(t.lo, n_src)
+		hi = min(t.lo + u64(t.n), n_src)
+		return lo, hi, hi >= lo
+	}
+	lo = min(t.lo, n_src)
+	if has_key && doc.nodes[at - 1].n > 0 && doc.nodes[at - 1].lo > 0 && doc.nodes[at - 1].lo <= n_src && src[doc.nodes[at - 1].lo - 1] == '<' {
+		lo = doc.nodes[at - 1].lo - 1
+	} else {
+		for lo > 0 {
+			lo -= 1
+			if src[lo] == '<' { break }
+		}
+	}
+	open_end := tag_end(src, lo)
+	if t.n == 0 && t.lo < n_src && src[t.lo] == '/' {
+		hi = min(max(open_end, t.lo + 2), n_src)
+		return lo, hi, hi >= lo
+	}
+	p := max(open_end, min(t.lo + u64(t.n), n_src))
+	p = skip_misc(src, p)
+	hi = p
+	if p + 2 <= n_src && src[p] == '<' && src[p + 1] == '/' {
+		open_name := tag_name_at(src, lo + 1) if lo + 1 < n_src && src[lo] == '<' else nil
+		close_name := tag_name_at(src, p + 2)
+		if len(open_name) == 0 || fold_names_equal(open_name, close_name) {
+			hi = tag_end(src, p)
+		}
+	}
+	return lo, min(hi, n_src), hi >= lo
+}

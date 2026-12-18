@@ -9,6 +9,7 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 import "stury:lib/schema/schema"
+import "stury:stury"
 
 // `--quarantine` JSONL writer.
 
@@ -567,6 +568,68 @@ quarantine_write_invalid :: proc(
 		qw.write_failed = true
 		return false
 	}
+	defer delete(line, alloc)
+	return quarantine_write_line(qw, line)
+}
+
+@(private, optimization_mode = "favor_size")
+quarantine_write_sq_invalid :: proc(
+	qw: ^Quarantine_Writer,
+	rec_no: i64,
+	display: string,
+	findings: []stury.Sq_Check_Finding,
+	runtime_msg: string,
+	src: []u8,
+	sp: engine.Spec,
+	ro: tape.Options,
+	alloc: runtime.Allocator,
+	place_src: []u8 = nil,
+	place_off: u64 = 0,
+	redact_paths: []string = nil,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
+	lidx: ^tape.Line_Index = nil,
+) -> bool {
+	if qw == nil || !qw.active || qw.write_failed { return false }
+	psrc := place_src if len(place_src) > 0 else src
+	e, _ := engine.entry_of_spec(sp)
+	first_at := u64(findings[0].offset) if (len(findings) > 0 && findings[0].has_loc && findings[0].offset >= 0) else tape.NO_BYTE
+	at_str, at_owned := quarantine_format_at(display, e.binary, psrc, place_off, first_at, line_offset, col_offset, lidx, default_line1 = true, alloc = alloc)
+	defer if at_owned { delete(at_str, alloc) }
+
+	rec_text, rec_owned, rec_ok := redact_record_bytes(src, sp, ro, redact_paths, alloc)
+	defer if rec_owned { delete(rec_text, alloc) }
+	if !rec_ok { rec_text = transmute([]u8)string(REDACTED_RECORD_FALLBACK) }
+
+	tt: engine.Write_Token_Tape
+	if !quarantine_begin_entry(&tt, rec_no, at_str, rec_text, "Invalid input", "422", alloc) {
+		engine.token_tape_drop(&tt)
+		qw.write_failed = true
+		return false
+	}
+	defer engine.token_tape_drop(&tt)
+	ok := true
+	if len(findings) > 0 {
+		for f in findings {
+			if !ok { break }
+			code := "sq.check" if f.severity == .Error else "sq.warning"
+			ok = tt_open(&tt, .Object) &&
+				tt_kv_safe(&tt, "pointer", f.path, alloc) &&
+				tt_kv(&tt, "code", .String, code) &&
+				tt_kv_safe(&tt, "message", f.message, alloc) &&
+				tt_close(&tt)
+		}
+	} else if runtime_msg != "" {
+		ok = tt_open(&tt, .Object) &&
+			tt_kv(&tt, "pointer", .String, "") &&
+			tt_kv(&tt, "code", .String, "sq.runtime") &&
+			tt_kv_safe(&tt, "message", runtime_msg, alloc) &&
+			tt_close(&tt)
+	}
+	ok = ok && tt_close(&tt) && tt_close(&tt) && tt_close(&tt)
+	if !ok { qw.write_failed = true; return false }
+	line, lok := tt_to_json_bytes(&tt, 0, alloc)
+	if !lok { qw.write_failed = true; return false }
 	defer delete(line, alloc)
 	return quarantine_write_line(qw, line)
 }

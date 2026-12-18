@@ -554,11 +554,64 @@ collect_patch_docs :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, is_merg
 }
 
 @(private)
+run_edit_compiled_sq :: proc(
+	o: ^Options,
+	sq_prog: ^stury.Sq_Program,
+	stdin_override: Maybe([]u8),
+	ext_osink: ^Out_Stream,
+	stdout_w, stderr_w: io.Writer,
+	runner: ^tape.Runner,
+	alloc: runtime.Allocator,
+	rctx: ^Run_Ctx = nil,
+) -> int {
+	return run_edit_inner(o, stdin_override, ext_osink, stdout_w, stderr_w, runner, alloc, rctx, pre_sq_prog = sq_prog)
+}
+
+@(private)
 run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
-	has_patch := o.patch_file != "" || o.merge_patch_file != ""
-	if !preflight_in_place(o, has_patch, stderr_w, alloc) { return EXIT_USAGE }
+	return run_edit_inner(o, stdin_override, nil, stdout_w, stderr_w, runner, alloc, rctx)
+}
+
+@(private = "file")
+run_edit_inner :: proc(
+	o: ^Options,
+	stdin_override: Maybe([]u8),
+	ext_osink: ^Out_Stream,
+	stdout_w, stderr_w: io.Writer,
+	runner: ^tape.Runner,
+	alloc: runtime.Allocator,
+	rctx: ^Run_Ctx = nil,
+	pre_sq_prog: ^stury.Sq_Program = nil,
+) -> int {
 	fast_exit := rctx_fast_exit(rctx)
 	paths := input_paths_or_stdin(o)
+	has_patch := o.patch_file != "" || o.merge_patch_file != ""
+
+	sq_prog := pre_sq_prog
+	sq_prog_owned := false
+	if o.sq && sq_prog == nil {
+		if has_patch {
+			fmt.wprintln(stderr_w, "stury: --sq cannot be combined with --patch/--merge-patch")
+			return EXIT_USAGE
+		}
+		sq_ok: bool
+		sq_code: int
+		sq_prog, sq_ok, sq_code = compile_sq_cmd(o, o.filter, stderr_w, alloc, default_src = "update {}", stdin_override = stdin_override)
+		if !sq_ok { return sq_code }
+		sq_prog_owned = true
+		if !stury.sq_program_is_update(sq_prog) {
+			stury.sq_destroy(sq_prog)
+			fmt.wprintln(stderr_w, "stury: edit --sq requires an update { ... } program")
+			return EXIT_USAGE
+		}
+	}
+	defer if sq_prog_owned && !fast_exit { stury.sq_destroy(sq_prog) }
+
+	if sq_prog != nil && o.in_place && (len(o.files) == 0 || paths_contain_stdin(paths)) {
+		fmt.wprintln(stderr_w, "stury: error: --in-place requires regular file paths (cannot rewrite stdin)")
+		return EXIT_USAGE
+	}
+	if !preflight_in_place(o, has_patch, stderr_w, alloc) { return EXIT_USAGE }
 
 	patch_view: Input_View
 	has_patch_view := false
@@ -571,66 +624,83 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	patch_var: [1]stury.Session_Var
 
 	prog: ^jq.Program
-	if has_patch {
-		patch_path := o.patch_file if o.patch_file != "" else o.merge_patch_file
-		is_merge := o.merge_patch_file != ""
-		if patch_path == "-" && paths_contain_stdin(paths) {
-			fmt.wprintln(stderr_w, "stury: edit cannot read stdin (-) for both patch and input")
-			return EXIT_USAGE
-		}
-		patch_sp := engine.spec_of_id(.Json)
-		if dsp, _, pok := detect_path_format(patch_path); pok { patch_sp = dsp }
-		pe, _ := engine.entry_of_spec(patch_sp)
-		patch_o := o^
-		pv, pv_ok := read_input_view(patch_path, stdin_override if patch_path == "-" else nil, stderr_w, alloc, max_memory = patch_o.budget.memory, is_binary = entry_skips_magic_decomp(pe), opts = &patch_o, spec_hint = patch_sp)
-		if !pv_ok { return EXIT_RUNTIME if pv.data_err else EXIT_USAGE }
-		patch_view, has_patch_view = pv, true
+	plan: jq.Plan
+	has_jq_plan := false
+	if sq_prog == nil {
+		if has_patch {
+			patch_path := o.patch_file if o.patch_file != "" else o.merge_patch_file
+			is_merge := o.merge_patch_file != ""
+			if patch_path == "-" && paths_contain_stdin(paths) {
+				fmt.wprintln(stderr_w, "stury: edit cannot read stdin (-) for both patch and input")
+				return EXIT_USAGE
+			}
+			patch_sp := engine.spec_of_id(.Json)
+			if dsp, _, pok := detect_path_format(patch_path); pok { patch_sp = dsp }
+			pe, _ := engine.entry_of_spec(patch_sp)
+			patch_o := o^
+			pv, pv_ok := read_input_view(patch_path, stdin_override if patch_path == "-" else nil, stderr_w, alloc, max_memory = patch_o.budget.memory, is_binary = entry_skips_magic_decomp(pe), opts = &patch_o, spec_hint = patch_sp)
+			if !pv_ok { return EXIT_RUNTIME if pv.data_err else EXIT_USAGE }
+			patch_view, has_patch_view = pv, true
 
-		no_snip := len(o.redact_paths) > 0
-		patch_disp := "<stdin>" if patch_path == "-" else patch_path
-		pberr: tape.Error
-		pok: bool
-		patch_docs, pberr, pok = collect_patch_docs(patch_view.data, patch_sp, read_opts_of(&patch_o, patch_sp, nil, xml_transcoded = patch_view.transcoded), is_merge, no_snip, alloc)
-		if !pok {
-			_ = print_tape_error(stderr_w, patch_disp, pberr, patch_view.data, patch_sp, no_snippet = no_snip)
-			return EXIT_RUNTIME
-		}
+			no_snip := len(o.redact_paths) > 0
+			patch_disp := "<stdin>" if patch_path == "-" else patch_path
+			pberr: tape.Error
+			pok: bool
+			patch_docs, pberr, pok = collect_patch_docs(patch_view.data, patch_sp, read_opts_of(&patch_o, patch_sp, nil, xml_transcoded = patch_view.transcoded), is_merge, no_snip, alloc)
+			if !pok {
+				_ = print_tape_error(stderr_w, patch_disp, pberr, patch_view.data, patch_sp, no_snippet = no_snip)
+				return EXIT_RUNTIME
+			}
 
-		expr := "merge_patch($__stury_patch)" if is_merge else ("patch($__stury_patch)" if len(patch_docs) == 1 else "patch($__stury_patch[$DOCINDEX])")
-		perrs: []jq.Compile_Error
-		prog, perrs = jq.compile(expr, {variables = {"__stury_patch"}}, alloc)
-		if len(perrs) > 0 || prog == nil {
-			if prog != nil { jq.destroy_program(prog) }
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-			return EXIT_RUNTIME
-		}
-		if len(patch_docs) == 1 {
-			patch_var[0] = {name = "__stury_patch", kind = .Document, doc = patch_docs[0], has_doc = true}
+			expr := "merge_patch($__stury_patch)" if is_merge else ("patch($__stury_patch)" if len(patch_docs) == 1 else "patch($__stury_patch[$DOCINDEX])")
+			perrs: []jq.Compile_Error
+			prog, perrs = jq.compile(expr, {variables = {"__stury_patch"}}, alloc)
+			if len(perrs) > 0 || prog == nil {
+				if prog != nil { jq.destroy_program(prog) }
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return EXIT_RUNTIME
+			}
+			if len(patch_docs) == 1 {
+				patch_var[0] = {name = "__stury_patch", kind = .Document, doc = patch_docs[0], has_doc = true}
+			} else {
+				patch_var[0] = {name = "__stury_patch", kind = .Doc_List, doc_list = patch_docs[:], has_doc = true}
+			}
 		} else {
-			patch_var[0] = {name = "__stury_patch", kind = .Doc_List, doc_list = patch_docs[:], has_doc = true}
+			if o.filter == nil && !o.from_file {
+				fmt.wprintln(stderr_w, "stury: edit requires a jq filter")
+				return EXIT_USAGE
+			}
+			cok: bool
+			ccode: int
+			prog, cok, ccode = compile_jq_cmd(o, stderr_w, alloc, stdin_override)
+			if !cok { return ccode }
 		}
-	} else {
-		if o.filter == nil && !o.from_file {
-			fmt.wprintln(stderr_w, "stury: edit requires a jq filter")
-			return EXIT_USAGE
-		}
-		cok: bool
-		ccode: int
-		prog, cok, ccode = compile_jq_cmd(o, stderr_w, alloc, stdin_override)
-		if !cok { return ccode }
+		plan = jq.analyze(prog, {slurp = o.slurp, raw_input = o.raw_input}, alloc)
+		has_jq_plan = true
 	}
-	defer if !fast_exit { jq.destroy_program(prog) }
+	defer if !fast_exit {
+		if has_jq_plan { jq.destroy_plan(&plan) }
+		if prog != nil { jq.destroy_program(prog) }
+	}
 
-	plan := jq.analyze(prog, {slurp = o.slurp, raw_input = o.raw_input}, alloc)
-	defer if !fast_exit { jq.destroy_plan(&plan) }
-
-	osink: Out_Stream
-	out_stream_init_stdout(&osink, stdout_w, o, rctx)
-	dw, dw_ok, dw_code := edit_doc_where_init(o, &osink, stderr_w, alloc)
+	local_osink: Out_Stream
+	osink_ptr := ext_osink
+	if osink_ptr == nil {
+		out_stream_init_stdout(&local_osink, stdout_w, o, rctx)
+		osink_ptr = &local_osink
+	}
+	dw, dw_ok, dw_code := edit_doc_where_init(o, osink_ptr, stderr_w, alloc)
 	if !dw_ok { return dw_code }
 	defer edit_doc_where_destroy(&dw, fast_exit)
+
 	cfg := Render_Config{compact = o.compact, indent = o.indent, tab = o.tab, sort_keys = o.sort_keys, ascii = o.ascii, colors = DEFAULT_COLORS}
-	sh, serr := shared_query_init_jq(o, &cfg, prog, &plan, &osink, stderr_w, alloc)
+	sh: ^Shared_Query_State
+	serr: string
+	if sq_prog != nil {
+		sh, serr = shared_query_init_sq(o, &cfg, sq_prog, osink_ptr, stderr_w, alloc)
+	} else {
+		sh, serr = shared_query_init_jq(o, &cfg, prog, &plan, osink_ptr, stderr_w, alloc)
+	}
 	if serr != "" {
 		fmt.wprintf(stderr_w, "stury: error: %s\n", serr)
 		delete(serr, alloc)
@@ -640,6 +710,14 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	if has_patch {
 		sh.session.vars = patch_var[:]
 	}
+	if sq_prog != nil && (len(o.with_sources) > 0 || plan_has_uri_aux(&sq_prog.plan)) {
+		if acode := load_shared_aux(sh, o, &sq_prog.plan, stderr_w, alloc, stdin_override = stdin_override, main_reads_stdin = paths_contain_stdin(paths), base_runner = runner); acode != EXIT_OK {
+			return acode
+		}
+		for av in sh.aux_views {
+			out_stream_note_input(osink_ptr, u64(len(av.data)))
+		}
+	}
 
 	worker, wok := stury.session_new_worker(&sh.session, alloc)
 	if !wok {
@@ -647,6 +725,10 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		return EXIT_RUNTIME
 	}
 	defer if !fast_exit { stury.session_free_worker(worker) }
+
+	if o.explain_config || (sq_prog != nil && o.explain && o.config_affected && o.project_config != nil && o.project_config.loaded) {
+		explain_print_config_header(stderr_w, o.project_config)
+	}
 
 	vci: Verb_CI_Ctx
 	ci_ptr, vci_ok := verb_ci_ctx_init(&vci, o, o.check && is_ci_report(o.report), "stury edit --check", stderr_w, alloc)
@@ -666,12 +748,12 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 
 	for raw_p, pidx in paths {
 		if ci_ptr != nil && ci_ptr.oom { break }
-		p, fpc := file_policy_ctx_resolve(o, raw_p, alloc)
+		p, fpc := file_policy_ctx_resolve(o, raw_p, alloc, o.explain_config, stderr_w, for_fmt = false)
 		defer file_policy_ctx_destroy(&fpc)
 		file_changed := false
-		code, oerr, hlt, io_fatal := edit_one_file(&fpc.opts, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, file_idx = pidx, ip_batch = ip_ptr, dw = &dw, patch_doc_count = len(patch_docs))
+		code, oerr, hlt, io_fatal := edit_one_file(&fpc.opts, sh, worker, p, len(paths) > 1, stdin_override, osink_ptr, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, file_idx = pidx, ip_batch = ip_ptr, dw = &dw, patch_doc_count = len(patch_docs))
 		if hlt { return code }
-		if io_fatal { return report_out_stream_error(&osink, stderr_w) }
+		if io_fatal { return report_out_stream_error(osink_ptr, stderr_w) }
 		if file_changed { changed_count += 1 }
 		if oerr { has_open_err = true; continue }
 		if ci_ptr != nil {
@@ -683,5 +765,5 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	if o.in_place {
 		in_place_batch_finish(&ip_batch, !has_open_err && worst == EXIT_OK, &worst, &changed_count, stderr_w, alloc)
 	}
-	return edit_finish_verb(o, vci.use_ci, &vci.ci, len(paths), changed_count, has_open_err, any_out, last_falsy, worst, &osink, stderr_w, alloc)
+	return edit_finish_verb(o, vci.use_ci, &vci.ci, len(paths), changed_count, has_open_err, any_out, last_falsy, worst, osink_ptr, stderr_w, alloc)
 }

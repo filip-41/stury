@@ -96,10 +96,7 @@ session_run_jq_value :: proc(
 	end := jq.run_value(run_ptr, inp, proc(d: rawptr, v: query.Value, h: ^query.Heap) -> bool {
 		b := (^Jq_Eval_Bridge)(d)
 		defer query.release(h, v)
-		vt := query.type_of(v)
-		b.w.out_count += 1
-		b.w.last_falsy = (vt == .Null || vt == .False || vt == .Absent)
-		if err := emit_session_value(b.w, v, b.meta, b.emit, "", b.allow_tabular, b.compact_override); err != .None {
+		if err := emit_bridge_value(b.w, v, b.meta, b.emit, "", b.allow_tabular, b.compact_override, count_before = true); err != .None {
 			b.err = err
 			return false
 		}
@@ -172,18 +169,8 @@ session_eval_jq_each_count :: proc(ctx: rawptr, doc: ^tape.Document, meta: engin
 	w := (^Query_Worker)(ctx)
 	if w == nil { return 0, .No_Memory }
 	s := w.session
-	if perr := prepare_worker_doc(w, doc, meta); perr != .None {
-		session_merge_outcome(s, w, order_key_of(meta), perr, false)
-		return 0, perr
-	}
-	inp := query.NULL
-	if doc != nil && len(doc.nodes) > 0 {
-		st: query.Status
-		inp, st = query.document_value(&w.h, doc^, owned = false)
-		if st != .Ok {
-			return 0, doc_value_fail(s, w, order_key_of(meta), false)
-		}
-	}
+	inp, _, oerr := open_worker_doc(w, doc, meta, false)
+	if oerr != .None { return 0, oerr }
 	run_ptr := &w.each_run if w.has_each_run else &w.run
 	cnt, end := jq.run_count(run_ptr, inp)
 	ee := finish_jq_end(w, run_ptr, end)
@@ -195,7 +182,7 @@ session_eval_jq_each_count :: proc(ctx: rawptr, doc: ^tape.Document, meta: engin
 }
 
 @(private)
-session_emit_jq_total :: proc(ctx: rawptr, total: u64, emit: engine.Emitter) -> engine.Exec_Error {
+session_emit_total :: proc(ctx: rawptr, total: u64, emit: engine.Emitter) -> engine.Exec_Error {
 	w := (^Query_Worker)(ctx)
 	if w == nil || w.session == nil { return .No_Memory }
 	s := w.session
@@ -224,18 +211,8 @@ eval_jq_pred_with :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.Re
 	if w == nil { return false, .No_Memory }
 	s := w.session
 	if s == nil || s.pred_prog == nil { return false, .Unsupported }
-	if perr := prepare_worker_doc(w, doc, meta); perr != .None {
-		session_merge_outcome(s, w, order_key_of(meta), perr, false)
-		return false, perr
-	}
-	inp := query.NULL
-	if doc != nil && len(doc.nodes) > 0 {
-		st: query.Status
-		inp, st = query.document_value(&w.h, doc^, owned = false)
-		if st != .Ok {
-			return false, doc_value_fail(s, w, order_key_of(meta), false)
-		}
-	}
+	inp, _, oerr := open_worker_doc(w, doc, meta, false)
+	if oerr != .None { return false, oerr }
 	ps := Jq_Pred_State{}
 	end := jq.run_value(&w.pred_run, inp, proc(d: rawptr, v: query.Value, h: ^query.Heap) -> bool {
 		p := (^Jq_Pred_State)(d)
@@ -365,10 +342,7 @@ session_eval_jp_value :: proc(cur_w: ^Query_Worker, inp: query.Value, meta: engi
 	jp_emit_cb :: proc(d: rawptr, val: query.Value, norm_path: string) -> bool {
 		b := (^Eval_Bridge)(d)
 		defer query.release(&b.w.h, val)
-		vt := query.type_of(val)
-		b.w.out_count += 1
-		b.w.last_falsy = (vt == .Null || vt == .False || vt == .Absent)
-		if err := emit_session_value(b.w, val, b.meta, b.emit, norm_path, true, false); err != .None {
+		if err := emit_bridge_value(b.w, val, b.meta, b.emit, norm_path, true, false, count_before = true); err != .None {
 			b.err = err
 			return false
 		}
@@ -392,13 +366,10 @@ session_eval_jp_value :: proc(cur_w: ^Query_Worker, inp: query.Value, meta: engi
 		case .Failed:
 			e := query.take_error(&cur_w.h)
 			defer query.destroy_error(&cur_w.h, &e)
-			if e.kind == .Memory || is_budget_exceeded(s) {
-				cur_w.err_query_kind = .Exceeded if (s != nil && s.budget.memory > 0) else .No_Memory
-				ret = .Failed if cur_w.err_query_kind == .Exceeded else .No_Memory
-			} else {
-				cur_w.err_query_kind = .Failed
-				ret = .Failed
-			}
+			mem_budget := s.budget.memory if s != nil else 0
+			qerr, exec_err := classify_query_heap_err(&e, mem_budget, is_budget_exceeded(s))
+			cur_w.err_query_kind = qerr
+			ret = exec_err
 		}
 	}
 	if s.hooks.post_eval != nil {

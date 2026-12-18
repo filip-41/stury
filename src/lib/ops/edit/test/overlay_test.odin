@@ -579,3 +579,286 @@ overlay_base_ref_del_set_move_present_and_nil_alloc :: proc(t: ^testing.T) {
 	_, c_oom := edit.clone_overlay(&ov, nil, runtime.nil_allocator())
 	testing.expect(t, c_oom == .Out_Of_Memory)
 }
+
+@(test)
+del_member_at_deletes_single_repeated_sibling :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// Construct an object document with three repeated `"book"` sibling keys.
+	dup_fmt := MOCK_JSON_FMT
+	dup_fmt.dups = .Group
+	doc, derr := mj_build(transmute([]u8)string(`{"book": 1, "book": 2, "book": 3}`), alloc, &dup_fmt)
+	testing.expect(t, derr == nil)
+	defer tape.destroy_document(&doc)
+
+	// Collect base child value nodes for the three `"book"` entries.
+	vals: [3]tape.Node_Index
+	count := 0
+	r := tape.Reader{doc = &doc}
+	ch, p, cerr := tape.children(r, tape.ROOT, alloc)
+	testing.expect(t, cerr == nil && p == .Found)
+	defer tape.destroy_children(&ch)
+	for {
+		_, vn, np := tape.next_child(r, &ch)
+		if np != .Found { break }
+		if count < 3 { vals[count] = vn }
+		count += 1
+	}
+	testing.expect_value(t, count, 3)
+
+	ov: edit.Overlay
+	testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+	defer edit.destroy(&ov)
+	rh, rerr := edit.ensure_root(&ov)
+	testing.expect(t, rerr == nil)
+
+	// Delete only the middle sibling (`vals[1]`).
+	testing.expect(t, edit.del_member_at(&ov, rh, vals[1]) == nil)
+
+	eff, owned, eerr := edit.effective_members(&ov, rh, alloc)
+	testing.expect(t, eerr == nil)
+	defer edit.destroy_effective_members(eff, owned, alloc)
+	testing.expect_value(t, len(eff), 2)
+	if len(eff) == 2 {
+		testing.expect_value(t, eff[0].base_val, vals[0])
+		testing.expect_value(t, eff[1].base_val, vals[2])
+	}
+
+	// lookup_member skips the deleted sibling and still finds a surviving `"book"`.
+	_, cb, found := edit.lookup_member(&ov, rh, "book")
+	testing.expect(t, found && cb == vals[2])
+}
+
+@(test)
+test_apply_container_plan_and_reorder_effective_slots :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	elem_int :: proc(ov: ^edit.Overlay, e: edit.Effective_Element) -> i64 {
+		if e.handle != edit.NO_HANDLE {
+			if n, ok := edit.get_node(ov, e.handle); ok && n.state == .Replaced && n.val.kind == .Int {
+				return n.val.i
+			}
+		}
+		if e.base != tape.NO_NODE {
+			num, _ := tape.node_number(ov.base, e.base)
+			return i64(num.bits)
+		}
+		return -999
+	}
+
+	// 1. Array plan on live base, replaced, and `.Base_Ref` containers.
+	{
+		doc, derr := mj_build(transmute([]u8)string(`{"live":[10,20,30,40],"rep":[],"ref":null}`), alloc)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+
+		live_h, lerr := edit.resolve_path(&ov, rh, {tape.Name("live")})
+		testing.expect(t, lerr == nil && live_h != edit.NO_HANDLE)
+
+		// Build a replaced array [10, 20, 30, 40].
+		rep_h, rperr := edit.resolve_path(&ov, rh, {tape.Name("rep")})
+		testing.expect(t, rperr == nil)
+		testing.expect(t, edit.set(&ov, rep_h, edit.val_array()) == nil)
+		for v in ([]i64{10, 20, 30, 40}) {
+			_, ierr := edit.insert_element(&ov, rep_h, -1, edit.val_int(v))
+			testing.expect(t, ierr == nil)
+		}
+
+		// Build a `.Base_Ref` array pointing at `live`'s base node.
+		_, live_bn, _ := edit.lookup_member(&ov, rh, "live")
+		ref_h, rferr := edit.set_path(&ov, {tape.Name("ref")}, edit.val_base_ref(live_bn))
+		testing.expect(t, rferr == nil && ref_h != edit.NO_HANDLE)
+
+		// On `[10, 20, 30, 40]`:
+		// - delete slot 1 (20) -> surviving: [10(0), 30(2), 40(3)]
+		// - move slot 3 (40) before slot 0 (10) -> [40(3), 10(0), 30(2)]
+		// - prepend 1 -> [1, ...]
+		// - append 99 -> [..., 99]
+		// - anchored before slot 2 (30): 25; anchored after slot 2 (30): 35
+		// Final expected order: [1, 40, 10, 25, 30, 35, 99].
+		plan := edit.Container_Plan {
+			deletes  = {1},
+			moves    = {{from = 3, to = 0, before = true}},
+			prepends = {{val = edit.val_int(1)}},
+			appends  = {{val = edit.val_int(99)}},
+			anchored = {
+				{anchor_slot = 2, is_after = false, val = edit.val_int(25)},
+				{anchor_slot = 2, is_after = true, val = edit.val_int(35)},
+			},
+		}
+		want := []i64{1, 40, 10, 25, 30, 35, 99}
+
+		for target in ([]edit.Handle{live_h, rep_h, ref_h}) {
+			// Invalid move / anchor must fail atomically before mutating.
+			_, bad_mv := edit.apply_container_plan(&ov, target, {moves = {{from = 99, to = 0, before = true}}}, alloc)
+			testing.expect(t, bad_mv != nil)
+			_, bad_anc := edit.apply_container_plan(&ov, target, {deletes = {1}, anchored = {{anchor_slot = 1, is_after = true}}}, alloc)
+			testing.expect(t, bad_anc != nil)
+			testing.expect_value(t, edit.container_len(&ov, target), 4)
+
+			handles, perr := edit.apply_container_plan(&ov, target, plan, alloc)
+			testing.expect(t, perr == nil)
+			defer delete(handles, alloc)
+			testing.expect_value(t, len(handles), 4)
+			// Verify returned handle order: [prepends..., appends..., anchored...].
+			if len(handles) == 4 {
+				n0, _ := edit.get_node(&ov, handles[0])
+				n1, _ := edit.get_node(&ov, handles[1])
+				n2, _ := edit.get_node(&ov, handles[2])
+				n3, _ := edit.get_node(&ov, handles[3])
+				testing.expect_value(t, n0.val.i, i64(1))
+				testing.expect_value(t, n1.val.i, i64(99))
+				testing.expect_value(t, n2.val.i, i64(25))
+				testing.expect_value(t, n3.val.i, i64(35))
+			}
+
+			eff, eerr := edit.effective_elements(&ov, target, alloc)
+			testing.expect(t, eerr == nil)
+			defer delete(eff, alloc)
+			testing.expect_value(t, len(eff), len(want))
+			for w, idx in want {
+				testing.expect_value(t, elem_int(&ov, eff[idx]), w)
+			}
+		}
+
+		// `reorder_effective_slots` reverses `live_h` (a `Container_Delta` with prior deletes+inserts+order) and `rep_h`.
+		rev := []u32{6, 5, 4, 3, 2, 1, 0}
+		for target in ([]edit.Handle{live_h, rep_h}) {
+			testing.expect(t, edit.reorder_effective_slots(&ov, target, rev, alloc) == nil)
+			eff, eerr := edit.effective_elements(&ov, target, alloc)
+			testing.expect(t, eerr == nil)
+			defer delete(eff, alloc)
+			for idx in 0 ..< len(want) {
+				testing.expect_value(t, elem_int(&ov, eff[idx]), want[len(want) - 1 - idx])
+			}
+			// Bad order rejected.
+			testing.expect(t, edit.reorder_effective_slots(&ov, target, []u32{0, 0, 1, 2, 3, 4, 5}, alloc) != nil)
+			testing.expect(t, edit.reorder_effective_slots(&ov, target, []u32{0, 1}, alloc) != nil)
+		}
+	}
+
+	// 2. Object plan on both live base and replaced objects (deletes, moves, prepends, appends, anchored).
+	{
+		doc, derr := mj_build(transmute([]u8)string(`{"live":{"a":1,"b":2,"c":3,"d":4},"rep":{}}`), alloc)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_document(&doc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+
+		live_h, _ := edit.resolve_path(&ov, rh, {tape.Name("live")})
+		rep_h, _ := edit.resolve_path(&ov, rh, {tape.Name("rep")})
+		testing.expect(t, edit.set(&ov, rep_h, edit.val_object()) == nil)
+		for kv in ([]struct{ k: string, v: i64 }{{"a", 1}, {"b", 2}, {"c", 3}, {"d", 4}}) {
+			_, _ = edit.insert_member(&ov, rep_h, -1, kv.k, edit.val_int(kv.v))
+		}
+
+		// Delete "b"(1), move "d"(3) before "a"(0), prepend "head", append "tail",
+		// insert "pre_c" before "c"(2) and "post_c" after "c"(2).
+		// Expected key order: ["head", "d", "a", "pre_c", "c", "post_c", "tail"].
+		plan := edit.Container_Plan {
+			deletes  = {1},
+			moves    = {{from = 3, to = 0, before = true}},
+			prepends = {{key = "head", val = edit.val_int(0)}},
+			appends  = {{key = "tail", val = edit.val_int(9)}},
+			anchored = {
+				{anchor_slot = 2, is_after = false, key = "pre_c", val = edit.val_int(20)},
+				{anchor_slot = 2, is_after = true, key = "post_c", val = edit.val_int(30)},
+			},
+		}
+		want_keys := []string{"head", "d", "a", "pre_c", "c", "post_c", "tail"}
+
+		for target in ([]edit.Handle{live_h, rep_h}) {
+			handles, perr := edit.apply_container_plan(&ov, target, plan, alloc)
+			testing.expect(t, perr == nil)
+			defer delete(handles, alloc)
+			testing.expect_value(t, len(handles), 4)
+
+			eff, owned, eerr := edit.effective_members(&ov, target, alloc)
+			testing.expect(t, eerr == nil)
+			defer edit.destroy_effective_members(eff, owned, alloc)
+			testing.expect_value(t, len(eff), len(want_keys))
+			for wk, idx in want_keys {
+				testing.expect_value(t, eff[idx].key, wk)
+			}
+
+			// Swap first two effective members via `reorder_effective_slots`.
+			testing.expect(t, edit.reorder_effective_slots(&ov, target, []u32{1, 0, 2, 3, 4, 5, 6}, alloc) == nil)
+			eff2, owned2, eerr2 := edit.effective_members(&ov, target, alloc)
+			testing.expect(t, eerr2 == nil)
+			defer edit.destroy_effective_members(eff2, owned2, alloc)
+			testing.expect_value(t, eff2[0].key, "d")
+			testing.expect_value(t, eff2[1].key, "head")
+		}
+	}
+}
+
+@(test)
+test_resolve_path_and_format_error :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	doc, derr := mj_build(transmute([]u8)string(`{"a":{"b":[10,20]},"n":null,"num":5}`), alloc)
+	testing.expect(t, derr == nil)
+	defer tape.destroy_document(&doc)
+
+	ov: edit.Overlay
+	testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+	defer edit.destroy(&ov)
+
+	// 1. Live-base `resolve_path` never triggers `ensure_parents` and links parents cleanly.
+	h, err := edit.resolve_path(&ov, edit.NO_HANDLE, {tape.Name("a"), tape.Name("b"), tape.Index(1)})
+	testing.expect(t, err == nil && h != edit.NO_HANDLE)
+	testing.expect(t, ov.parents == nil && !ov.unlinked_parents)
+	testing.expect(t, edit.set(&ov, h, edit.val_int(22)) == nil)
+	testing.expect(t, ov.parents == nil)
+
+	// Starting from a non-root handle resolves relative steps.
+	ah, aerr := edit.resolve_path(&ov, edit.NO_HANDLE, {tape.Name("a")})
+	testing.expect(t, aerr == nil && ah != edit.NO_HANDLE)
+	b0, b0err := edit.resolve_path(&ov, ah, {tape.Name("b"), tape.Index(0)})
+	testing.expect(t, b0err == nil && b0 != edit.NO_HANDLE)
+
+	// Missing member with `create = false` returns `NO_HANDLE, nil`.
+	miss, merr := edit.resolve_path(&ov, edit.NO_HANDLE, {tape.Name("a"), tape.Name("nope")}, create = false)
+	testing.expect(t, merr == nil && miss == edit.NO_HANDLE)
+
+	// Wrong container kind refused with `.Wrong_Container`.
+	_, wc_err := edit.resolve_path(&ov, edit.NO_HANDLE, {tape.Name("num"), tape.Name("x")}, create = true, promote_null = true)
+	wc_ref, is_wc := wc_err.(edit.Refusal)
+	testing.expect(t, is_wc && wc_ref.kind == .Wrong_Container)
+
+	// Null promotion: refused when `promote_null = false`, promoted to object when `promote_null = true`.
+	_, no_prom := edit.resolve_path(&ov, edit.NO_HANDLE, {tape.Name("n"), tape.Name("k")}, create = true, promote_null = false)
+	testing.expect(t, no_prom != nil)
+	nh, nerr := edit.resolve_path(&ov, edit.NO_HANDLE, {tape.Name("n"), tape.Name("k")}, create = true, promote_null = true)
+	testing.expect(t, nerr == nil && nh != edit.NO_HANDLE)
+	testing.expect(t, edit.set(&ov, nh, edit.val_int(7)) == nil)
+	found_h, _, found_ok := edit.lookup_member(&ov, ov.root, "n")
+	testing.expect(t, found_ok && edit.node_kind(&ov, found_h) == .Object)
+
+	// 2. `format_error` hints across refusal groups and other error arms.
+	expect_fmt :: proc(t: ^testing.T, e: edit.Error, want: string, alloc: runtime.Allocator) {
+		got := edit.format_error(e, alloc)
+		defer delete(got, alloc)
+		testing.expect_value(t, got, want)
+	}
+	expect_fmt(t, edit.refuse(.Layout_Reflow_Needed, "multiline flow"), "multiline flow (re-run with --reflow)", alloc)
+	expect_fmt(t, edit.refuse(.Alias_Edit_Requires_Reflow, "editing an anchored node"), "editing an anchored node (re-run with --reflow to unshare, or --edit-anchors to update aliases too)", alloc)
+	expect_fmt(t, edit.refuse(.Alias_Edit_Requires_Reflow, "alias path"), "alias path (re-run with --reflow; unshares this path only)", alloc)
+	expect_fmt(t, edit.refuse(.Formula_Cell, "cell has formula"), "cell has formula (re-run with --overwrite-formulas)", alloc)
+	expect_fmt(t, edit.refuse(.Bad_Path, ""), "edit refused", alloc)
+	expect_fmt(t, tape.Exceeded{kind = .Depth}, "budget exceeded: Exceeds the depth limit (--max-depth)", alloc)
+	expect_fmt(t, tape.Bad_Option{option = "x"}, "invalid edit target or syntax", alloc)
+	expect_fmt(t, runtime.Allocator_Error.Out_Of_Memory, "out of memory", alloc)
+	expect_fmt(t, nil, "edit failed", alloc)
+}

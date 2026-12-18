@@ -6,6 +6,7 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 import schema_pkg "stury:lib/schema/schema"
+import "stury:stury"
 
 // Project configuration types (`stury.toml`).
 
@@ -84,9 +85,10 @@ Config_Defaults :: struct {
 	max_depth:       u32        `model:"optional, >=1"`,
 	max_memory:      u64        `model:"optional, >=1"`,
 	max_steps:       u64        `model:"optional, >=1"`,
-	max_nodes:       u32        `model:"optional, >=1"`,
-	expansion_limit: u64        `model:"optional, >=1"`,
-	set:             model.Fields_Set,
+	max_nodes:             u32                    `model:"optional, >=1"`,
+	expansion_limit:       u64                    `model:"optional, >=1"`,
+	sq_shadowing_keywords: stury.Sq_Shadow_Policy `model:"optional"`,
+	set:                   model.Fields_Set,
 }
 
 @(private)
@@ -240,8 +242,10 @@ Compiled_Defaults :: struct {
 	max_steps:           u64,
 	has_max_nodes:       bool,
 	max_nodes:           u32,
-	has_expansion_limit: bool,
-	expansion_limit:     u64,
+	has_expansion_limit:       bool,
+	expansion_limit:           u64,
+	has_sq_shadowing_keywords: bool,
+	sq_shadowing_keywords:     stury.Sq_Shadow_Policy,
 }
 
 @(private)
@@ -395,6 +399,9 @@ compile_config_model :: proc(alloc: runtime.Allocator) -> (m: model.Model(Config
 		{"Utf_32_Le", "utf-32le"},
 		{"Utf_32_Be", "utf-32be"},
 		{"Windows_1252", "windows-1252"},
+	}}) != nil { return {}, false }
+	if model.register_enum(&reg, {type = stury.Sq_Shadow_Policy, renames = {
+		{"Strict_Enforce", "strict-enforce"},
 	}}) != nil { return {}, false }
 
 	if model.register_extra(&reg, Config_File, .Forbid) != nil { return {}, false }

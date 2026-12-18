@@ -3,7 +3,7 @@ package edit
 import "core:slice"
 import "stury:lib/core/tape"
 
-// Concrete path-based overlay mutations (`set_path`, `del_path`) and read-only overlay lookups
+// Concrete path-based overlay mutations (`resolve_path`, `set_path`, `del_path`) and read-only overlay lookups
 // (`node_kind`, `lookup_member`, `lookup_element`, `container_len`, `base_subtree_has_edits`).
 
 @(private, require_results)
@@ -107,6 +107,19 @@ lookup_member :: proc(ov: ^Overlay, obj: Handle, key: string) -> (Handle, tape.N
 			return lookup_base_member(ov, base_obj, d.renamed_members[ri].old_key, live_base)
 		}
 		if find_rename(d, key, false) >= 0 || slice.contains(d.deleted_keys[:], key) {
+			return NO_HANDLE, tape.NO_NODE, false
+		}
+		if len(d.deleted_indices) > 0 {
+			eff, owned, err := effective_members(ov, obj, ov.allocator)
+			if err != nil {
+				return NO_HANDLE, tape.NO_NODE, false
+			}
+			defer destroy_effective_members(eff, owned, ov.allocator)
+			for i := len(eff) - 1; i >= 0; i -= 1 {
+				if eff[i].key == key {
+					return eff[i].handle, eff[i].base_val, true
+				}
+			}
 			return NO_HANDLE, tape.NO_NODE, false
 		}
 	}
@@ -265,30 +278,6 @@ child_handle_for_edit :: proc(ov: ^Overlay, parent: Handle, step: tape.Step, ch:
 }
 
 @(private = "file")
-step_lookup :: proc(ov: ^Overlay, cur: Handle, step: tape.Step) -> (ch: Handle, cb: tape.Node_Index, found, ok_step: bool) {
-	#partial switch s in step {
-	case tape.Name:
-		ch, cb, found = lookup_member(ov, cur, string(s))
-		return ch, cb, found, true
-	case tape.Index:
-		ch, cb, found = lookup_element(ov, cur, int(s))
-		return ch, cb, found, true
-	}
-	return NO_HANDLE, tape.NO_NODE, false, false
-}
-
-@(private = "file")
-step_set :: proc(ov: ^Overlay, cur: Handle, step: tape.Step, val: Edit_Value) -> (Handle, Error) {
-	#partial switch s in step {
-	case tape.Name:
-		return set_member(ov, cur, string(s), val)
-	case tape.Index:
-		return set_element(ov, cur, int(s), val)
-	}
-	return NO_HANDLE, refuse(.Bad_Path, "path edit requires concrete Name/Index steps")
-}
-
-@(private = "file")
 validate_concrete_steps :: proc "contextless" (steps: []tape.Step, msg: string) -> Error {
 	for step in steps {
 		#partial switch _ in step {
@@ -300,25 +289,86 @@ validate_concrete_steps :: proc "contextless" (steps: []tape.Step, msg: string) 
 	return nil
 }
 
-set_path :: proc(ov: ^Overlay, steps: []tape.Step, val: Edit_Value) -> (res: Handle, err: Error) {
+// Walks concrete `Name`/`Index` `steps` from `start` (or root when `start == NO_HANDLE`), returning the resolved
+// handle. On live-base nodes, descends via `lookup_member`/`lookup_element` + `handle_for_base(ov, cb, cur)` so
+// parent links stay intact without triggering `ensure_parents`.
+// - When `create` is true, missing object members and out-of-bounds non-negative array indices are created as
+//   intermediate `.Object`/`.Array` containers (or `.Null` for the final step).
+// - When `promote_null` is true (with `create == true`), a `.Null` intermediate node is promoted to `.Object` or
+//   `.Array` to match the step; otherwise stepping through a non-matching container kind returns `.Wrong_Container`.
+// - When `create` is false and a member or element does not exist, returns `NO_HANDLE, nil`.
+@(require_results)
+resolve_path :: proc(
+	ov: ^Overlay,
+	start: Handle,
+	steps: []tape.Step,
+	create := false,
+	promote_null := false,
+) -> (res: Handle, err: Error) {
 	validate_concrete_steps(steps, "path edit requires concrete Name/Index steps") or_return
-	cur := ensure_root(ov) or_return
-	if len(steps) == 0 {
-		set(ov, cur, val) or_return
-		return cur, nil
+	cur := start
+	if cur == NO_HANDLE {
+		cur = ensure_root(ov) or_return
+	} else if _, ok := get_node(ov, cur); !ok {
+		return NO_HANDLE, refuse(.Bad_Handle, "invalid overlay handle")
 	}
 	for step, i in steps {
-		if i + 1 == len(steps) {
-			return step_set(ov, cur, step, val)
-		}
-		ch, cb, found, _ := step_lookup(ov, cur, step)
-		if found {
-			cur = child_handle_for_edit(ov, cur, step, ch, cb) or_return
-		} else {
-			_, next_idx := steps[i + 1].(tape.Index)
-			cur = step_set(ov, cur, step, val_array() if next_idx else val_object()) or_return
+		is_last := i + 1 == len(steps)
+		k := node_kind(ov, cur)
+		#partial switch s in step {
+		case tape.Name:
+			if k != .Object {
+				if create && promote_null && k == .Null {
+					set(ov, cur, val_object()) or_return
+				} else {
+					n, _ := get_node(ov, cur)
+					return NO_HANDLE, refuse(.Wrong_Container, "cannot access member on non-object", n.base if n != nil else tape.NO_NODE)
+				}
+			}
+			ch, cb, found := lookup_member(ov, cur, string(s))
+			if found {
+				cur = child_handle_for_edit(ov, cur, step, ch, cb) or_return
+			} else if create {
+				next_val := val_null()
+				if !is_last {
+					_, next_idx := steps[i + 1].(tape.Index)
+					next_val = val_array() if next_idx else val_object()
+				}
+				cur = set_member(ov, cur, string(s), next_val) or_return
+			} else {
+				return NO_HANDLE, nil
+			}
+		case tape.Index:
+			if k != .Array {
+				if create && promote_null && k == .Null {
+					set(ov, cur, val_array()) or_return
+				} else {
+					n, _ := get_node(ov, cur)
+					return NO_HANDLE, refuse(.Wrong_Container, "cannot index non-array", n.base if n != nil else tape.NO_NODE)
+				}
+			}
+			ch, cb, found := lookup_element(ov, cur, int(s))
+			if found {
+				cur = child_handle_for_edit(ov, cur, step, ch, cb) or_return
+			} else if create {
+				next_val := val_null()
+				if !is_last {
+					_, next_idx := steps[i + 1].(tape.Index)
+					next_val = val_array() if next_idx else val_object()
+				}
+				cur = set_element(ov, cur, int(s), next_val) or_return
+			} else {
+				return NO_HANDLE, nil
+			}
 		}
 	}
+	return cur, nil
+}
+
+set_path :: proc(ov: ^Overlay, steps: []tape.Step, val: Edit_Value) -> (res: Handle, err: Error) {
+	validate_concrete_steps(steps, "path edit requires concrete Name/Index steps") or_return
+	cur := resolve_path(ov, NO_HANDLE, steps, create = true) or_return
+	set(ov, cur, val) or_return
 	return cur, nil
 }
 
@@ -327,13 +377,15 @@ del_path :: proc(ov: ^Overlay, steps: []tape.Step) -> Error {
 		return refuse(.Bad_Path, "cannot delete root")
 	}
 	validate_concrete_steps(steps, "path delete requires concrete Name/Index steps") or_return
-	cur := ensure_root(ov) or_return
-	for step in steps[:len(steps) - 1] {
-		ch, cb, found, _ := step_lookup(ov, cur, step)
-		if !found {
+	cur, rerr := resolve_path(ov, NO_HANDLE, steps[:len(steps) - 1], create = false)
+	if rerr != nil {
+		if ref, is_ref := rerr.(Refusal); is_ref && ref.kind == .Wrong_Container {
 			return nil
 		}
-		cur = child_handle_for_edit(ov, cur, step, ch, cb) or_return
+		return rerr
+	}
+	if cur == NO_HANDLE {
+		return nil
 	}
 	#partial switch s in steps[len(steps) - 1] {
 	case tape.Name:

@@ -9,6 +9,7 @@ import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
+import "stury:stury"
 
 // Parallel check execution (`stury check`).
 
@@ -32,6 +33,7 @@ Check_Chunk_Slot :: struct {
 check_lines_parallel :: proc(
 	o: ^Options,
 	sc: ^schema.Compiled,
+	sq_chk: ^Sq_Check_State,
 	disp: string,
 	src: []u8,
 	sp: engine.Spec,
@@ -83,9 +85,11 @@ check_lines_parallel :: proc(
 	Check_Job :: struct {
 		o:            ^Options,
 		sc:           ^schema.Compiled,
+		sq_chk:       ^Sq_Check_State,
 		disp:         string,
 		src:          []u8,
 		sp:           engine.Spec,
+		e:            engine.Format_Entry,
 		ro:           tape.Options,
 		chunks:       []tape.Record_Chunk,
 		slots:        []Check_Chunk_Slot,
@@ -98,7 +102,7 @@ check_lines_parallel :: proc(
 		restored:     ^bool,
 	}
 
-	can_release := sc == nil && is_mapped
+	can_release := sc == nil && sq_chk == nil && is_mapped
 	released := u64(0)
 	release_mu: sync.Mutex
 	restored := false
@@ -106,12 +110,15 @@ check_lines_parallel :: proc(
 	chunk_ro := ro
 	chunk_ro.runner = nil
 	if o.budget.memory > 0 { chunk_ro.scratch = balloc }
+	fe, _ := engine.entry_of_spec(sp)
 	job := Check_Job{
 		o            = o,
 		sc           = sc,
+		sq_chk       = sq_chk,
 		disp         = disp,
 		src          = src,
 		sp           = sp,
+		e            = fe,
 		ro           = chunk_ro,
 		slots        = slots,
 		lalloc       = balloc,
@@ -143,6 +150,19 @@ check_lines_parallel :: proc(
 		chunk_lidx := tape.Line_Index{allocator = j.lalloc}
 		defer tape.destroy_line_index(&chunk_lidx)
 
+		chunk_sq: Sq_Check_State
+		chunk_sq_ptr: ^Sq_Check_State
+		if j.sq_chk != nil {
+			w_sq, wok := stury.session_acquire_worker(&j.sq_chk.sh.session)
+			if !wok {
+				slot.oom = true
+				return
+			}
+			chunk_sq = {prog = j.sq_chk.prog, sh = j.sq_chk.sh, worker = w_sq}
+			chunk_sq_ptr = &chunk_sq
+		}
+		defer if chunk_sq.worker != nil { stury.session_release_worker(&j.sq_chk.sh.session, chunk_sq.worker) }
+
 		no_snip := len(j.o.redact_paths) > 0
 		it, ok := rec_loop_open(chunk_src, j.sp, .Lines, j.ro, false, j.disp, io.Writer{}, j.lalloc, line_offset = j.line_offset, allow_bom = j.allow_bom && c.lo == 0)
 		if !ok {
@@ -166,7 +186,19 @@ check_lines_parallel :: proc(
 				slot.worst = max(slot.worst, EXIT_RUNTIME)
 				continue
 			}
-			if j.sc != nil {
+			if chunk_sq_ptr != nil {
+				rec_id := i64(j.byte_offset + c.lo + rinfo.lo) + 1
+				rc := check_bytes_sq(j.o, chunk_sq_ptr, j.disp, rec, j.sp, j.e, rec_id, nil, &slot_osink, err_w, j.lalloc, j.src, c.lo + rinfo.lo, ci_rep = slot_ci, lidx = &chunk_lidx, line_offset = j.line_offset)
+				slot.worst = max(slot.worst, rc)
+				if slot_osink.failed || (slot_ci != nil && slot_ci.oom) {
+					slot.oom = true
+					return
+				}
+				if rc == EXIT_RUNTIME && !j.o.skip_bad {
+					slot.stopped_fatal = true
+					return
+				}
+			} else if j.sc != nil {
 				// 1-based file byte offset is unique across all chunks and waves (>8 MiB files).
 				rec_id := i64(j.byte_offset + c.lo + rinfo.lo) + 1
 				rc := check_bytes_schema(j.o, j.sc, j.disp, rec, j.sp, rec_id, nil, &slot_osink, err_w, j.lalloc, j.src, c.lo + rinfo.lo, ci_rep = slot_ci, lidx = &chunk_lidx, line_offset = j.line_offset)
@@ -292,6 +324,7 @@ Check_File_Slot :: struct {
 Check_Wave_Ctx :: struct {
 	o:                ^Options,
 	sc_cache:         ^Schema_Cache,
+	sq_chk:           ^Sq_Check_State,
 	stdin_override:   Maybe([]u8),
 	base_sc:          ^schema.Compiled,
 	unrecorded_worst: int,
@@ -302,6 +335,7 @@ Check_Wave_Ctx :: struct {
 check_files_parallel :: proc(
 	o: ^Options,
 	sc_cache: ^Schema_Cache,
+	sq_chk: ^Sq_Check_State,
 	paths: []string,
 	stdin_override: Maybe([]u8),
 	osink: ^Out_Stream,
@@ -313,8 +347,12 @@ check_files_parallel :: proc(
 	has_rules: bool,
 	fast_exit: bool,
 ) -> (fatal_code: int, has_open_err: bool, worst, unrecorded_worst: int, total_bad: i64, handled, fatal_ret: bool) {
-	base_sc, sc_ok := par_prepare_base_schema(o, sc_cache, has_rules, true, stdin_override, stderr_w)
-	if !sc_ok { return EXIT_USAGE, false, EXIT_OK, EXIT_OK, 0, true, true }
+	base_sc: ^schema.Compiled
+	if sq_chk == nil {
+		sc_ok: bool
+		base_sc, sc_ok = par_prepare_base_schema(o, sc_cache, has_rules, true, stdin_override, stderr_w)
+		if !sc_ok { return EXIT_USAGE, false, EXIT_OK, EXIT_OK, 0, true, true }
+	}
 
 	w := Par_Wave_State{
 		osink = osink, stderr_w = stderr_w, alloc = alloc, lalloc = lalloc,
@@ -322,16 +360,18 @@ check_files_parallel :: proc(
 		skip_cleanup = fast_exit, stop_on_usage = true,
 	}
 	wctx := Check_Wave_Ctx{
-		o = o, sc_cache = sc_cache, stdin_override = stdin_override,
+		o = o, sc_cache = sc_cache, sq_chk = sq_chk, stdin_override = stdin_override,
 		base_sc = base_sc,
 	}
 	ops := Par_File_Wave_Ops(Check_File_Slot, Check_Wave_Ctx){
 		prepare_slot = proc(w: ^Par_Wave_State, c: ^Check_Wave_Ctx, s: ^Check_File_Slot, raw_path: string, _: int, usage_w: io.Writer) -> bool {
 			s.bad_cnt, s.unrecorded_worst = 0, EXIT_OK
 			s.path, s.fpc = file_policy_ctx_resolve(c.o, raw_path, w.alloc)
-			sc_ok: bool
-			s.sc, sc_ok = check_prepare_file_schema(&s.fpc, c.o, s.path, c.sc_cache, c.base_sc, c.stdin_override, usage_w, w.alloc)
-			if !sc_ok { return false }
+			if c.sq_chk == nil {
+				sc_ok: bool
+				s.sc, sc_ok = check_prepare_file_schema(&s.fpc, c.o, s.path, c.sc_cache, c.base_sc, c.stdin_override, usage_w, w.alloc)
+				if !sc_ok { return false }
+			}
 			s.fpc.opts.threads = 1
 			return true
 		},
@@ -340,8 +380,21 @@ check_files_parallel :: proc(
 			out_stream_init(&slot_osink, bytes.buffer_to_stream(&s.bufs.out_buf), false, false)
 			dummy_qw: Quarantine_Writer
 			slot_ci := &s.bufs.ci if w.ci_ptr != nil else nil
+			slot_sq: Sq_Check_State
+			slot_sq_ptr: ^Sq_Check_State
+			if c.sq_chk != nil {
+				w_sq, wok := stury.session_acquire_worker(&c.sq_chk.sh.session)
+				if !wok {
+					s.code = EXIT_RUNTIME
+					fmt.wprintln(strings.to_writer(&s.bufs.err_sb), "stury: error: out of memory")
+					return
+				}
+				slot_sq = {prog = c.sq_chk.prog, sh = c.sq_chk.sh, worker = w_sq}
+				slot_sq_ptr = &slot_sq
+			}
+			defer if slot_sq.worker != nil { stury.session_release_worker(&c.sq_chk.sh.session, slot_sq.worker) }
 			s.code, s.open_err = check_one_file(
-				&s.fpc.opts, s.sc, s.path, c.stdin_override, &dummy_qw,
+				&s.fpc.opts, s.sc, slot_sq_ptr, s.path, c.stdin_override, &dummy_qw,
 				&slot_osink, strings.to_writer(&s.bufs.err_sb),
 				nil, nil, nil, &s.bad_cnt, w.lalloc,
 				single_file = false, skip_release = false,

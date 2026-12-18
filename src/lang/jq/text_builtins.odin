@@ -25,15 +25,15 @@ v_digest :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) 
 	}
 	switch b.name {
 	case "sha1":
-		return digest_hex(m.h, s, .Sha1)
+		return query.digest_hex(m.h, s, .Sha1)
 	case "sha256":
-		return digest_hex(m.h, s, .Sha256)
+		return query.digest_hex(m.h, s, .Sha256)
 	case "sha512":
-		return digest_hex(m.h, s, .Sha512)
+		return query.digest_hex(m.h, s, .Sha512)
 	case "md5":
-		return digest_hex(m.h, s, .Md5)
+		return query.digest_hex(m.h, s, .Md5)
 	}
-	return query.int_value(i64(crc32(s))), .Ok
+	return query.int_value(i64(query.crc32(s))), .Ok
 }
 
 // hmac_sha256(key) and hmac_sha512(key).
@@ -45,7 +45,7 @@ v_hmac :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) ->
 	if !query.is_text(args[0]) {
 		return query.NULL, raise_joined(m, b.name, " key must be a string")
 	}
-	return hmac_hex(m.h, query.text_of(x), query.text_of(args[0]), .Sha256 if b.name == "hmac_sha256" else .Sha512)
+	return query.hmac_hex(m.h, query.text_of(x), query.text_of(args[0]), .Sha256 if b.name == "hmac_sha256" else .Sha512)
 }
 
 // hex_encode, hex_decode, base64url_encode and base64url_decode.
@@ -82,17 +82,18 @@ v_text_code :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Valu
 // uuid_v4 and uuid_v7, from the hooks' random bytes and time.
 @(private)
 v_uuid :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
-	v7 := b.name == "uuid_v7"
-	hooks := m.hooks
-	if hooks == nil || hooks.random == nil || v7 && hooks.now == nil {
+	host: ^query.Embed_Host = &m.hooks.host if m.hooks != nil else nil
+	v: query.Value
+	ok: bool
+	if b.name == "uuid_v7" {
+		v, ok = query.uuid_v7(m.h, host) or_return
+	} else {
+		v, ok = query.uuid_v4(m.h, host) or_return
+	}
+	if !ok {
 		return query.NULL, raise_joined(m, b.name, "/0 not implemented on this platform")
 	}
-	bytes: [16]u8
-	hooks.random(hooks.data, bytes[:])
-	if v7 {
-		return uuid_text(m.h, bytes, i64(hooks.now(hooks.data) * 1000))
-	}
-	return uuid_text(m.h, bytes)
+	return v, .Ok
 }
 
 // parse_url, parse_query_string and parse_logfmt.
@@ -109,11 +110,11 @@ v_parse_text :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Val
 	}
 	switch b.name {
 	case "parse_url":
-		return parse_url(m.h, x)
+		return query.parse_url(m.h, x)
 	case "parse_query_string":
-		return parse_query_string(m.h, x)
+		return query.parse_query_string(m.h, x)
 	}
-	return parse_logfmt(m.h, x)
+	return query.parse_logfmt(m.h, x)
 }
 
 // numfmt(spec).
@@ -122,25 +123,25 @@ v_numfmt :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) 
 	if query.type_of(x) != .Number {
 		return query.NULL, raise_typed(m, x, " number required")
 	}
-	return number_format(m.h, x, args[0])
+	return query.number_format(m.h, x, args[0])
 }
 
 // ip_valid, ip_class, ip_canonical and ip_in_cidr(cidr).
 @(private)
 v_address :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
 	if b.name == "ip_valid" {
-		return query.bool_value(ip_valid(x)), .Ok
+		return query.bool_value(query.ip_valid(x)), .Ok
 	}
 	if !query.is_text(x) {
 		return query.NULL, raise_typed(m, x, " cannot be read as an IP address, only a string")
 	}
 	switch b.name {
 	case "ip_class":
-		return ip_class(m.h, x)
+		return query.ip_class(m.h, x)
 	case "ip_canonical":
-		return ip_canonical(m.h, x)
+		return query.ip_canonical(m.h, x)
 	}
-	in_network := ip_in_cidr(m.h, x, args[0]) or_return
+	in_network := query.ip_in_cidr(m.h, x, args[0]) or_return
 	return query.bool_value(in_network), .Ok
 }
 
@@ -148,12 +149,12 @@ v_address :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value)
 @(private)
 v_pointer :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
 	if b.name == "_pointer_tokens" {
-		return pointer_tokens(m.h, args[0])
+		return query.pointer_tokens(m.h, args[0])
 	}
 	if !query.is_text(x) {
 		return query.NULL, .Ok
 	}
-	if i, ok := pointer_index(query.text_of(x)); ok {
+	if i, ok := query.pointer_index(query.text_of(x)); ok {
 		return query.int_value(i), .Ok
 	}
 	return query.NULL, .Ok
@@ -228,22 +229,24 @@ grapheme_bound :: proc(v: query.Value, def: int, is_hi: bool) -> (int, bool) {
 	return int(r), true
 }
 
-// avg, variance, stddev, median, quantile, frequency.
+// avg, variance, stddev, median, iqr, quantile, frequency.
 @(private)
 v_statistic :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
 	switch b.name {
 	case "avg":
-		return mean(m.h, x)
+		return query.mean(m.h, x)
 	case "variance":
-		return variance(m.h, x)
+		return query.variance(m.h, x)
 	case "stddev":
-		return deviation(m.h, x)
+		return query.stddev(m.h, x)
 	case "median":
-		return median(m.h, x)
+		return query.median(m.h, x)
+	case "iqr":
+		return query.iqr(m.h, x)
 	case "quantile":
-		return quantile(m.h, x, args[0])
+		return query.quantile(m.h, x, args[0])
 	}
-	return frequency(m.h, x)
+	return query.frequency(m.h, x)
 }
 
 // union, intersect, except.
@@ -266,10 +269,10 @@ v_reshape :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value)
 	case "fill_forward":
 		return query.fill_missing(m.h, x, backward = false)
 	case "pivot":
-		return pivot(m.h, x, args[0], args[1], args[2])
+		return query.pivot(m.h, x, args[0], args[1], args[2])
 	}
 	if len(args) == 1 {
-		return melt(m.h, x, args[0], query.text_borrowed("variable"), query.text_borrowed("value"))
+		return query.melt(m.h, x, args[0], query.text_borrowed("variable"), query.text_borrowed("value"))
 	}
-	return melt(m.h, x, args[0], args[1], args[2])
+	return query.melt(m.h, x, args[0], args[1], args[2])
 }

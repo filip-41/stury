@@ -441,6 +441,38 @@ date_kind_from_tag :: proc "contextless" (tag: string) -> Date_Kind {
 	return .None
 }
 
+// Reports whether node `at` of `doc` carries date/timestamp typing via native `.Dates` spelling (`date_kind`),
+// an explicit date/timestamp `.Tag` (`"datetime"`, `"date-local"`, YAML `!!timestamp`), or a CBOR `.Tag_Number` (`0`, `1004`).
+@(require_results)
+is_date_tagged :: proc "contextless" (doc: ^Document, at: Node_Index) -> bool {
+	if doc == nil || uint(at) >= uint(len(doc.nodes)) {
+		return false
+	}
+	if date_kind(doc, at) != .None {
+		return true
+	}
+	if doc.present & {.Tag, .Tag_Number} == {} {
+		return false
+	}
+	for f in facts_of(doc, at) {
+		#partial switch f.kind {
+		case .Tag:
+			body := string(fact_body(doc, f))
+			if date_kind_from_tag(body) != .None || body == "!!timestamp" || body == "!<tag:yaml.org,2002:timestamp>" || body == "tag:yaml.org,2002:timestamp" {
+				return true
+			}
+		case .Tag_Number:
+			if doc.format != nil && .Ext_Tags in doc.format.caps {
+				continue
+			}
+			if num, ok := fact_number(doc, f); ok && num.kind == .Int && (num.bits == 0 || num.bits == 1004) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Decoded attribute name/value pair owned by the caller's allocator.
 Attr_KV :: struct {
 	name, val: string,

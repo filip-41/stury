@@ -7,6 +7,7 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 import "stury:cli"
+import "stury:engine"
 import "stury:testkit"
 
 // Streams > 96 KiB of varied lines from a real file through `Byte_Stream` across multiple 32 KiB
@@ -760,6 +761,80 @@ cli_fold_and_f3_piped_ndjson_parallel :: proc(t: ^testing.T) {
 		testing.expect_value(t, rls.code, 0)
 		testing.expect_value(t, rlp.stdout, rls.stdout)
 		testing.expect_value(t, rlp.stdout, "{\"id\":1502}\n{\"id\":1503}\n{\"id\":1504}\n")
+	}
+}
+
+@(test)
+cli_f2_conditional_parallel_jsonc_json5 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	jc := strings.builder_make()
+	defer strings.builder_destroy(&jc)
+	j5 := strings.builder_make()
+	defer strings.builder_destroy(&j5)
+	pad := "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+	for i := 0; strings.builder_len(jc) <= engine.RECORDS_PARALLEL_FROM + 8192; i += 1 {
+		status := 503 if i % 11 == 0 else 200
+		fmt.sbprintf(&jc, "\x1e/* row %d */ {{\"id\":%d,\"status\":%d,\"pad\":\"%s\"}}\n", i, i, status, pad)
+		fmt.sbprintf(&j5, "\x1e{{id:%d,status:%d,pad:\"%s\",}}\n", i, status, pad)
+	}
+	testing.expect(t, strings.builder_len(jc) > engine.RECORDS_PARALLEL_FROM)
+	testing.expect(t, strings.builder_len(j5) > engine.RECORDS_PARALLEL_FROM)
+
+	for tc in ([?]struct {
+		name: string,
+		src:  string,
+	}{
+		{"jsonc", strings.to_string(jc)},
+		{"json5", strings.to_string(j5)},
+	}) {
+		serial := invoke_str({"--from", tc.name, "--seq", "--threads", "1", "-c", `select(.status == 503)`}, tc.src)
+		defer run_out_destroy(&serial)
+		parallel := invoke_str({"--from", tc.name, "--seq", "--threads", "4", "--explain", "-c", `select(.status == 503)`}, tc.src)
+		defer run_out_destroy(&parallel)
+		testing.expectf(t, serial.code == 0, "%s serial: code=%d stderr=%q", tc.name, serial.code, serial.stderr)
+		testing.expectf(t, parallel.code == 0, "%s parallel: code=%d stderr=%q", tc.name, parallel.code, parallel.stderr)
+		testing.expectf(t, parallel.stdout == serial.stdout, "%s: parallel output mismatch", tc.name)
+		testing.expect(t, len(serial.stdout) > 0, tc.name)
+		testing.expectf(t, strings.contains(parallel.stderr, "route: conditional_whole (hint=conditional_whole, parallel=yes"), "%s: explain=%q", tc.name, parallel.stderr)
+	}
+}
+
+@(test)
+cli_f4_piped_dsv_stdin_all_languages_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "id,x,flag\n")
+	for i in 0 ..< 200 {
+		fmt.sbprintf(&sb, "%d,%d,%s\n", i, i * 3, "true" if i % 2 == 0 else "false")
+	}
+	csv := transmute([]u8)strings.to_string(sb)
+
+	// JSONPath and jq select the same cell and whole row; SQL emits the row object for `SELECT *`.
+	for jp_args in ([?]struct {
+		jpath: string,
+		jq:    string,
+		sql:   string,
+	}{
+		{`$`, `.`, `SELECT * FROM _`},
+		{`$.x`, `.x`, `SELECT x FROM _`},
+	}) {
+		r_jp := invoke_pipe_stdin(t, {"--from", "csv", "-c", "--jsonpath", jp_args.jpath}, csv)
+		defer run_out_destroy(&r_jp)
+		r_jq := invoke_pipe_stdin(t, {"--from", "csv", "-c", jp_args.jq}, csv)
+		defer run_out_destroy(&r_jq)
+		r_sql := invoke_pipe_stdin(t, {"--from", "csv", "-c", "--sql", jp_args.sql}, csv)
+		defer run_out_destroy(&r_sql)
+		testing.expectf(t, r_jp.code == 0, "jsonpath %s: code=%d stderr=%q", jp_args.jpath, r_jp.code, r_jp.stderr)
+		testing.expectf(t, r_jq.code == 0, "jq %s: code=%d stderr=%q", jp_args.jq, r_jq.code, r_jq.stderr)
+		testing.expectf(t, r_sql.code == 0, "sql %s: code=%d stderr=%q", jp_args.sql, r_sql.code, r_sql.stderr)
+		testing.expect_value(t, r_jp.stdout, r_jq.stdout)
+		testing.expect(t, len(r_jp.stdout) > 0)
+		if jp_args.jpath == `$` {
+			testing.expect_value(t, r_sql.stdout, r_jq.stdout)
+		}
 	}
 }
 

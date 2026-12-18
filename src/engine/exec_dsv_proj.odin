@@ -56,7 +56,7 @@ exec_dsv_projection_direct_parallel :: proc(
 	has_dup_cols := false
 	for f, fi in pr.fields {
 		idx := dsv_find_header_col(hdr.keys, string(f.path[0].(tape.Name)), f.ci, keep_first)
-		if idx < 0 && pr.strict_columns {
+		if idx < 0 && (pr.strict_columns || pr.omit_absent) {
 			return {}, 0, false
 		}
 		if idx >= 0 {

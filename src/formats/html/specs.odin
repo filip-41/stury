@@ -44,6 +44,7 @@ FORMATS := [Spec]tape.Format {
 		room      = decode_room_node,
 		text_ext  = html_text_ext,
 		close_end = close_end,
+		raw_span  = raw_span,
 	},
 	.Fragment = {
 		name      = "html_fragment",
@@ -61,6 +62,7 @@ FORMATS := [Spec]tape.Format {
 		room      = decode_room_node,
 		text_ext  = fragment_text_ext,
 		close_end = close_end,
+		raw_span  = raw_span,
 	},
 }
 

@@ -21,14 +21,14 @@ resolve_embed_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
 			compile_error(
 				r,
 				n,
-				"%s(...) is a data format, not a query language; supported embedded query languages are ~sql, ~jq, ~jsonpath, ~css, ~xpath",
+				"%s(...) is a data format, not a query language; supported embedded query languages are ~sql, ~jq, ~jsonpath, ~css, ~xpath, ~sq",
 				n.name,
 			)
 		} else {
 			compile_error(
 				r,
 				n,
-				"unknown embedded query language %s; supported: ~sql, ~jq, ~jsonpath, ~css, ~xpath",
+				"unknown embedded query language %s; supported: ~sql, ~jq, ~jsonpath, ~css, ~xpath, ~sq",
 				n.name,
 			)
 		}

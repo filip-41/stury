@@ -53,7 +53,7 @@ collect_sql_column_preds :: proc(e: ^Expr, strict_columns: bool, out: ^[dynamic]
 		path_e, lit_e = e.a, e.b
 	} else if is_static_path_expr(e.b) && !e.b.is_outer && e.b.table_idx <= 0 && e.a != nil && e.a.kind == .Literal && e.a.lit_num_raw == "" {
 		path_e, lit_e = e.b, e.a
-		op = flip_compare_op(op)
+		op = query.flip_compare_op(op)
 	} else {
 		return
 	}
@@ -422,10 +422,9 @@ extract_sql_fold_hint :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_al
 	}
 	cw, cw_ok := extract_sql_where_cond(prog, s.where_expr, !prog.permissive, scratch, out_alloc) or_return
 	if cw_ok {
-		cw_ptr, perr := new_clone(cw, out_alloc)
-		if perr != nil {
-			query.destroy_conditional_whole(&cw, out_alloc)
-			return perr
+		cw_ptr, ok := query.alloc_fold_pred(cw, out_alloc)
+		if !ok {
+			return .Out_Of_Memory
 		}
 		plan.hints.fold = {kind = .Count_If, source = .Records, pred = cw_ptr, has_tail = true}
 	}
@@ -465,19 +464,12 @@ extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_all
 			}
 		}
 		if all_static {
-			fields := make([]query.Projection_Field, len(s.items), out_alloc) or_return
+			scratch_fields := make([]query.Projection_Field, len(s.items), scratch) or_return
 			for item, i in s.items {
-				cloned, cerr := slice.clone(item.expr.steps, out_alloc)
-				if cerr != nil {
-					for j in 0 ..< i {
-						delete(fields[j].path, out_alloc)
-					}
-					delete(fields, out_alloc)
-					return cerr
-				}
 				ci, _ := step_ci_uniform(item.expr)
-				fields[i] = {key = item.alias, path = cloned, ci = ci}
+				scratch_fields[i] = {key = item.alias, path = item.expr.steps, ci = ci}
 			}
+			fields := query.clone_projection_fields(scratch_fields, out_alloc) or_return
 			plan.hints.projection = {shape = .Object, omit_absent = false, strict_columns = strict_cols, fields = fields}
 			return nil
 		}
@@ -491,17 +483,6 @@ extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_all
 		}
 	}
 	return nil
-}
-
-@(private = "file")
-flip_compare_op :: proc "contextless" (op: query.Compare_Op) -> query.Compare_Op {
-	#partial switch op {
-	case .Lt: return .Gt
-	case .Le: return .Ge
-	case .Gt: return .Lt
-	case .Ge: return .Le
-	}
-	return op
 }
 
 @(private = "file")
@@ -525,7 +506,7 @@ extract_sql_simple_compare :: proc(e: ^Expr, strict_columns: bool, out_alloc: ru
 		path_e, lit_e = e.a, e.b
 	} else if is_static_path_expr(e.b) && e.a != nil && e.a.kind == .Literal && e.a.lit_num_raw == "" {
 		path_e, lit_e = e.b, e.a
-		op = flip_compare_op(op)
+		op = query.flip_compare_op(op)
 	} else {
 		return {}, false
 	}

@@ -144,14 +144,30 @@ places_of :: proc(h: ^Heap, t, sub: Value) -> (res: Value, status: Status) {
 	return out, .Ok
 }
 
+@(private = "file")
+strict_slice_int :: proc(v: Value) -> (int, bool) {
+	if i, ok := as_i64(v); ok {
+		if i < i64(min(int)) { return min(int), true }
+		if i > i64(max(int)) { return max(int), true }
+		return int(i), true
+	}
+	f := as_f64(v)
+	if math.is_nan(f) || math.is_inf(f, 0) || math.trunc(f) != f {
+		return 0, false
+	}
+	if f < f64(min(int)) { return min(int), true }
+	if f > f64(max(int)) { return max(int), true }
+	return int(f), true
+}
+
 @(require_results)
-slice :: proc(h: ^Heap, t, from, to: Value) -> (res: Value, status: Status) {
+slice :: proc(h: ^Heap, t, from, to: Value, strict_int := false) -> (res: Value, status: Status) {
 	tt := type_of(t)
 	if tt == .Null || tt == .Absent {
 		return NULL, .Ok
 	}
 	ft, tot := type_of(from), type_of(to)
-	if tt != .Array && tt != .String {
+	if tt != .Array && tt != .String && tt != .Bytes {
 		step := make_object(h, 2) or_return
 		defer release(h, step)
 		object_put(h, &step, text_borrowed("start"), retain(from) if from.kind != .Absent else NULL) or_return
@@ -162,10 +178,37 @@ slice :: proc(h: ^Heap, t, from, to: Value) -> (res: Value, status: Status) {
 	if bad_bound(ft) || bad_bound(tot) {
 		return NULL, fail(h, .Types, .Slice, t, from if bad_bound(ft) else to)
 	}
-	n := length_of(h, t) if tt == .Array else codepoint_count_of(t)
-	lo, hi := slice_bounds(from, to, n)
+	n := length_of(h, t) if tt == .Array else (len(bytes_of(t)) if tt == .Bytes else codepoint_count_of(t))
+	lo, hi: int
+	if strict_int {
+		lo, hi = 0, n
+		if ft == .Number {
+			i, ok := strict_slice_int(from)
+			if !ok {
+				return NULL, fail(h, .Types, .Slice, t, from)
+			}
+			if i < 0 { i = n + i }
+			lo = clamp(i, 0, n)
+		}
+		if tot == .Number {
+			i, ok := strict_slice_int(to)
+			if !ok {
+				return NULL, fail(h, .Types, .Slice, t, to)
+			}
+			if i < 0 { i = n + i }
+			hi = clamp(i, 0, n)
+		}
+		if hi < lo {
+			hi = lo
+		}
+	} else {
+		lo, hi = slice_bounds(from, to, n)
+	}
 	if tt == .String {
 		return text_slice(h, t, lo, hi)
+	}
+	if tt == .Bytes {
+		return bytes_value(h, bytes_of(t)[lo:hi])
 	}
 	if lo == 0 && hi == n && !value_has_partial(t) {
 		return retain(t), .Ok
@@ -178,6 +221,40 @@ slice :: proc(h: ^Heap, t, from, to: Value) -> (res: Value, status: Status) {
 		append_owned(h, &out, element(h, t, i) or_return) or_return
 	}
 	return out, .Ok
+}
+
+// Walks a static sequence of `tape.Name` / `tape.Index` steps from `v`, returning an owned value when every step succeeds.
+@(require_results)
+walk_value_steps :: proc(h: ^Heap, v: Value, steps: []tape.Step) -> (val: Value, ok: bool) {
+	cur := retain(v)
+	for st in steps {
+		nxt := ABSENT
+		qst := Status.Ok
+		#partial switch s in st {
+		case tape.Name:
+			if type_of(cur) != .Object {
+				release(h, cur)
+				return ABSENT, false
+			}
+			nxt, qst = member(h, cur, string(s))
+		case tape.Index:
+			if type_of(cur) != .Array {
+				release(h, cur)
+				return ABSENT, false
+			}
+			nxt, qst = element(h, cur, int(s))
+		case:
+			release(h, cur)
+			return ABSENT, false
+		}
+		release(h, cur)
+		if qst != .Ok || nxt.kind == .Absent {
+			release(h, nxt)
+			return ABSENT, false
+		}
+		cur = nxt
+	}
+	return cur, true
 }
 
 @(private)

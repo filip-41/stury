@@ -256,7 +256,7 @@ emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edi
 			name := tape.TEXT_KEY if is_txt else string(tape.span_bytes(cx.doc, cx.doc.nodes[kn].lo, cx.doc.nodes[kn].n))
 			lead, lo, hi := markup_extent(cx, vn)
 			head_lo, inline_hi := edit.base_item_comment_bounds(cx.doc, vn, lo, hi)
-			is_del, ren_to, is_ren := markup_delta_status(d, name, cx.spec.case_fold)
+			is_del, ren_to, is_ren := markup_delta_status(d, name, u32(len(items)), cx.spec.case_fold)
 			append(&items, Child_Item{kn, vn, name, ren_to, lead, lo, hi, head_lo, inline_hi, is_del, is_ren, is_txt}) or_return
 		}
 	}

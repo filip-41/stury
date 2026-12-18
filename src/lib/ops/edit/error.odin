@@ -94,6 +94,53 @@ refuse :: proc "contextless" (kind: Refusal_Kind, detail := "", node := tape.NO_
 	return Refusal{detail = detail, at = at, node = node, kind = kind, group = refusal_group(kind)}
 }
 
+// Formats an `edit.Error` into a human-readable owned string (freed with `delete(s, alloc)`),
+// including actionable `--reflow`, `--edit-anchors`, and `--overwrite-formulas` hints for refusals.
+@(require_results)
+format_error :: proc(err: Error, alloc := context.allocator) -> string {
+	switch e in err {
+	case Refusal:
+		detail := e.detail if e.detail != "" else "edit refused"
+		#partial switch e.group {
+		case .Layout_Conflict:
+			out, _ := strings.concatenate({detail, " (re-run with --reflow)"}, alloc)
+			return out
+		case .Alias_Unshare:
+			if strings.contains(detail, "editing an anchored node") || strings.contains(detail, "renaming an anchored YAML key") {
+				out, _ := strings.concatenate({detail, " (re-run with --reflow to unshare, or --edit-anchors to update aliases too)"}, alloc)
+				return out
+			}
+			out, _ := strings.concatenate({detail, " (re-run with --reflow; unshares this path only)"}, alloc)
+			return out
+		case .Formula_Protected:
+			out, _ := strings.concatenate({detail, " (re-run with --overwrite-formulas)"}, alloc)
+			return out
+		}
+		out, _ := strings.clone(detail, alloc)
+		return out
+	case tape.Exceeded:
+		kind_msg: string
+		switch e.kind {
+		case .Depth:     kind_msg = "Exceeds the depth limit (--max-depth)"
+		case .Nodes:     kind_msg = "Exceeds the node limit (--max-nodes)"
+		case .Memory:    kind_msg = "Exceeds the memory limit (--max-memory)"
+		case .Steps:     kind_msg = "Exceeds the step limit (--max-steps)"
+		case .Expansion: kind_msg = "Exceeds the expansion limit (--expansion-limit)"
+		case .None:      kind_msg = "Exceeds limit"
+		}
+		out, _ := strings.concatenate({"budget exceeded: ", kind_msg}, alloc)
+		return out
+	case tape.Fault, tape.Bad_Option:
+		out, _ := strings.clone("invalid edit target or syntax", alloc)
+		return out
+	case runtime.Allocator_Error:
+		out, _ := strings.clone("out of memory", alloc)
+		return out
+	}
+	out, _ := strings.clone("edit failed", alloc)
+	return out
+}
+
 // A half-open byte range `[lo, hi)` in source or output bytes.
 Byte_Range :: struct {
 	lo, hi: u64,

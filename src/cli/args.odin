@@ -51,7 +51,7 @@ Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Diff }
 @(private)
 Config_Action :: enum u8 { Show, Schema }
 @(private)
-Help_Topic :: enum u8 { None, Sql, Jsonpath, Xpath, Css, Json, Csv, Yaml, Xml, Html, Toml, Dotenv, Ini, Hcl, Cbor, Msgpack, Columnar, Sheet, Bstury }
+Help_Topic :: enum u8 { None, Sql, Jsonpath, Xpath, Css, Sq, Json, Csv, Yaml, Xml, Html, Toml, Dotenv, Ini, Hcl, Cbor, Msgpack, Columnar, Sheet, Bstury }
 @(private)
 Compat :: enum u8 { None, Backward, Forward, Full }
 @(private)
@@ -99,6 +99,9 @@ DECOMPRESS_CHOICES := [?]string{"auto", "none", "gz", "zst", "zlib", "lz4", "bz2
 ENCODING_CHOICES := [?]string{"auto", "utf-8", "utf-16", "utf-16le", "utf-16be", "utf-32", "utf-32le", "utf-32be", "latin1", "windows-1252"}
 @(private, rodata)
 PATH_OUT_CHOICES := [?]string{"jq", "jsonpath", "xpath", "css"}
+
+@(private, rodata)
+SQ_SHADOWING_CHOICES := [?]string{"warn", "disabled", "enforce", "strict-enforce"}
 
 @(private)
 Var_Spec :: struct {
@@ -172,6 +175,7 @@ Cli_Flag :: enum u8 {
 	Encoding,
 	Encoding_Lossy,
 	Fill_Merged,
+	Sq_Shadowing_Keywords,
 }
 
 @(private)
@@ -190,6 +194,8 @@ Options :: struct {
 	help_topic:        Help_Topic,
 	jsonpath:          bool,
 	sql:               bool,
+	sq:                    bool,
+	sq_shadowing_keywords: stury.Sq_Shadow_Policy,
 	xpath:             bool,
 	css:               bool,
 	xpath_ns:          [dynamic]stury.Xpath_Ns_Binding,

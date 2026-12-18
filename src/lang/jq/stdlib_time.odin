@@ -55,29 +55,7 @@ Zones :: struct {
 UTC :: Zone{name = "UTC"}
 
 // What a time operation's error says in `Error.sub`, with `op` `.Time`.
-Time_Fault :: enum u8 {
-	None,
-	Number, // the input is no number
-	Array, // the input is no array
-	Datetime, // the array is no broken-down time
-	Format, // the format is no string
-	Strings, // the input or the format is no string
-	Calendar, // the instant has no broken-down time
-	Representation, // the broken-down time names no instant
-	Unsupported, // the instant two seconds before the epoch, which timegm cannot tell from its error value
-	Mismatch, // text `a` does not read as format `b`
-	Failure, // the formatted text is empty or too long
-	Rfc3339, // `a` is no RFC 3339 date-time
-	Years, // the instant is outside the years 0000 to 9999
-	Date_Literal, // `a` is not a valid RFC 3339 / TOML date, time, or date-time
-}
-
-@(private, cold)
-fail_time :: proc(h: ^query.Heap, kind: query.Error_Kind, fault: Time_Fault, a := query.ABSENT, b := query.ABSENT) -> query.Status {
-	status := query.fail(h, kind, .Time, a, b)
-	h.err.sub = u8(fault)
-	return status
-}
+Time_Fault :: query.Time_Fault
 
 @(private)
 DAY :: 86400
@@ -186,7 +164,7 @@ Instant :: struct {
 @(private)
 instant_of :: proc(h: ^query.Heap, v: query.Value, zones: Zones, local: bool) -> (at: Instant, status: query.Status) {
 	if !query.is_number(v) {
-		return {}, fail_time(h, .Types, .Number, v)
+		return {}, query.fail_time(h, .Types, .Number, v)
 	}
 	f := query.as_f64(v)
 	at.secs = query.trunc_i64(v)
@@ -203,7 +181,7 @@ instant_of :: proc(h: ^query.Heap, v: query.Value, zones: Zones, local: bool) ->
 		ok = false
 	}
 	if !ok {
-		return {}, fail_time(h, .Range, .Calendar, v)
+		return {}, query.fail_time(h, .Range, .Calendar, v)
 	}
 	return at, .Ok
 }
@@ -238,18 +216,18 @@ civil_of_array :: proc(h: ^query.Heap, v: query.Value) -> (c: Civil, ok: bool, s
 // the instants one and two seconds before the epoch, which timegm cannot tell from its error values, name no instant.
 make_time :: proc(h: ^query.Heap, v: query.Value) -> (res: query.Value, status: query.Status) {
 	if query.type_of(v) != .Array {
-		return query.NULL, fail_time(h, .Types, .Array, v)
+		return query.NULL, query.fail_time(h, .Types, .Array, v)
 	}
 	c, ok := civil_of_array(h, v) or_return
 	if !ok {
-		return query.NULL, fail_time(h, .Types, .Datetime, v)
+		return query.NULL, query.fail_time(h, .Types, .Datetime, v)
 	}
 	t, fits := civil_normalize(&c)
 	if !fits || t == -1 {
-		return query.NULL, fail_time(h, .Range, .Representation, v)
+		return query.NULL, query.fail_time(h, .Range, .Representation, v)
 	}
 	if t == -2 {
-		return query.NULL, fail_time(h, .Range, .Unsupported, v)
+		return query.NULL, query.fail_time(h, .Range, .Unsupported, v)
 	}
 	return query.int_value(t) if abs(t) <= 1 << 53 else query.double_value(f64(t)), .Ok
 }

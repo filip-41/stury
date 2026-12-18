@@ -257,7 +257,7 @@ respelled :: proc "contextless" (lit: []u8) -> bool #no_bounds_check {
 			if place == .Tag || place == .Close {
 				return true
 			}
-			_, r, _ := decode_reference(lit[i:])
+			_, r, _, _ := decode_reference(lit[i:])
 			switch place {
 			case .Data:
 				if r == '<' || r == '&' || r == '>' || r == ']' {

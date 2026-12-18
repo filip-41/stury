@@ -6,6 +6,7 @@ import "stury:engine"
 import "stury:lang/jq"
 import "stury:lang/jsonpath"
 import "stury:lib/query"
+import "stury:lang/sq"
 import "stury:lang/sql"
 import "stury:lang/xpath"
 
@@ -43,14 +44,15 @@ wrap_jq_program :: proc(inner: ^jq.Program, errors: []jq.Compile_Error, allocato
 	return w, errors
 }
 
-// Builds the standard 5-language `query.Embed_Registry` (`~jq`, `~sql`, `~jsonpath`, `~css`, `~xpath`).
-embed_registry :: proc "contextless" () -> query.Embed_Registry {
+// Builds the standard `query.Embed_Registry` (`~jq`, `~sql`, `~jsonpath`, `~css`, `~xpath`, `~sq`).
+embed_registry :: proc "contextless" (sq_shadow_policy: Sq_Shadow_Policy = .Warn) -> query.Embed_Registry {
 	reg: query.Embed_Registry
 	reg.providers[.Jq] = jq.embed_provider()
 	reg.providers[.Sql] = sql.embed_provider()
 	reg.providers[.Jsonpath] = jsonpath.embed_provider()
 	reg.providers[.Css] = engine.css_embed_provider()
 	reg.providers[.Xpath] = xpath.embed_provider()
+	reg.providers[.Sq] = sq.embed_provider(sq_shadow_policy)
 	return reg
 }
 

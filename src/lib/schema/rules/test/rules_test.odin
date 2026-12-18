@@ -1800,3 +1800,33 @@ test_regressions_graft_none_wide_destroy_and_nil_allocator :: proc(t: ^testing.T
 	ch_node := rules.Node{kinds = rules.EVERY_KIND, ref = 0, array = -1, object = -1}
 	testing.expect_value(t, rules.node_children(&into, &ch_node, &ch_nil, false), runtime.Allocator_Error.Out_Of_Memory)
 }
+
+@(test)
+local_time_and_local_date_time_formats :: proc(t: ^testing.T) {
+	util.deadline(t)
+	testing.expect_value(t, rules.format_of("local-time"), rules.String_Format.Local_Time)
+	testing.expect_value(t, rules.format_of("local-date-time"), rules.String_Format.Local_Date_Time)
+
+	// Zero allocations: passes with `nil_allocator`.
+	nil_a := mem.nil_allocator()
+	for s in ([]string{"00:00", "23:59", "12:34:56", "23:59:60", "08:09:10.123456789"}) {
+		testing.expectf(t, rules.format_valid(.Local_Time, s, nil_a), "expected valid local-time: %q", s)
+	}
+	for s in ([]string{"", "12:30:00Z", "12:30:00+02:00", "24:00:00", "12:60", "12:34:56.", "2026-01-01", "2026-01-01T12:00:00"}) {
+		testing.expectf(t, !rules.format_valid(.Local_Time, s, nil_a), "expected invalid local-time: %q", s)
+	}
+
+	for s in ([]string{
+		"2026-12-18 12:30",
+		"2026-12-18T12:30:00",
+		"2026-12-18t12:30:00.5",
+		"2026-12-18T12:30:00Z",
+		"2026-12-18 12:30+02:00",
+		"2024-02-29T23:59:60Z",
+	}) {
+		testing.expectf(t, rules.format_valid(.Local_Date_Time, s, nil_a), "expected valid local-date-time: %q", s)
+	}
+	for s in ([]string{"", "2026-12-18", "12:30:00", "2023-02-29T12:00:00", "2026-12-18T24:00:00", "2026-12-18T12:30:00+25:00", "not-a-dt"}) {
+		testing.expectf(t, !rules.format_valid(.Local_Date_Time, s, nil_a), "expected invalid local-date-time: %q", s)
+	}
+}

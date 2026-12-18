@@ -254,6 +254,7 @@ run_with_options :: proc(
 		if opts.command == .Run && topic == .None {
 			switch {
 			case opts.sql:      topic = .Sql
+			case opts.sq:       topic = .Sq
 			case opts.jsonpath: topic = .Jsonpath
 			case opts.xpath:    topic = .Xpath
 			case opts.css:      topic = .Css
@@ -479,7 +480,7 @@ run_with_options :: proc(
 			code = run_repl(&eff, stdin_override, eff_stdout_w, stderr_w, stdin_kind, stderr_is_tty, alloc, eff_rctx)
 		} else {
 			code = run_query(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
-			if eff.walked_dir && len(eff.files) > 0 && !eff.each && !eff.jsonpath && !eff.sql && !eff.xpath && !eff.css && code == EXIT_RUNTIME && stderr_w.procedure != nil {
+			if eff.walked_dir && len(eff.files) > 0 && !eff.each && !eff.jsonpath && !eff.sql && !eff.sq && !eff.xpath && !eff.css && code == EXIT_RUNTIME && stderr_w.procedure != nil {
 				fmt.wprintln(stderr_w, "stury: hint: --each runs each file on its own")
 			}
 		}

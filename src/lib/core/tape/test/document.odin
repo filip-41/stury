@@ -292,3 +292,136 @@ document_clone_oom_borrowed_and_ext_edges :: proc(t: ^testing.T) {
 	}, mem.nil_allocator())
 	testing.expect_value(t, nil_ext_err, runtime.Allocator_Error.Out_Of_Memory)
 }
+
+@(test)
+test_build_parents_node_end_raw_span_and_date_tagged :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `build_parents` on nil/empty, nested tree, and deep (>64) nesting spilling to heap stack.
+	{
+		p_nil, e_nil := tape.build_parents(nil, context.allocator)
+		testing.expect(t, e_nil == nil && p_nil == nil)
+
+		empty_doc: tape.Document
+		p_emp, e_emp := tape.build_parents(&empty_doc, context.allocator)
+		testing.expect(t, e_emp == nil && p_emp == nil)
+
+		// Root object: {"a": [1, 2], "b": "hi"}
+		src := transmute([]u8)string(`{"a":[1,2],"b":"hi"}`)
+		nodes := [?]tape.Node {
+			{lo = 0, n = 8, kind = .Object, role = .Value, spelling = 2},
+			{lo = 2, n = 1, kind = .String, role = .Key},
+			{lo = 5, n = 3, kind = .Array, role = .Value, spelling = 2},
+			{lo = 6, n = 1, kind = .Number, role = .Value},
+			{lo = 8, n = 1, kind = .Number, role = .Value},
+			{lo = 12, n = 1, kind = .String, role = .Key},
+			{lo = 16, n = 2, kind = .String, role = .Value},
+			{lo = 19, n = 0, kind = .Null, role = .Value},
+		}
+		// Fix root subtree size to 7 nodes (indices 0..6).
+		nodes_small := nodes[:7]
+		nodes_small[0].n = 7
+		bounds_fn :: proc "contextless" (_: []u8, tok: tape.Token) -> (u8, u8) {
+			if tok.kind == .String { return 1, 1 }
+			return 0, 0
+		}
+		close_fn :: proc "contextless" (d: ^tape.Document, at: tape.Node_Index) -> (u64, bool) {
+			if at == 2 { return 10, true }
+			return 0, false
+		}
+		f := tape.Format{name = "mock", bounds = bounds_fn, close_end = close_fn}
+		doc := tape.Document{src = src, nodes = nodes_small, format = &f, root_close = u64(len(src))}
+
+		parents, perr := tape.build_parents(&doc, context.allocator)
+		testing.expect_value(t, perr, nil)
+		defer delete(parents)
+		testing.expect_value(t, len(parents), 7)
+		testing.expect_value(t, parents[0], tape.NO_NODE)
+		testing.expect_value(t, parents[1], tape.Node_Index(0))
+		testing.expect_value(t, parents[2], tape.Node_Index(0))
+		testing.expect_value(t, parents[3], tape.Node_Index(2))
+		testing.expect_value(t, parents[4], tape.Node_Index(2))
+		testing.expect_value(t, parents[5], tape.Node_Index(0))
+		testing.expect_value(t, parents[6], tape.Node_Index(0))
+
+		// OOM returns error without leak.
+		_, oom_err := tape.build_parents(&doc, mem.nil_allocator())
+		testing.expect_value(t, oom_err, runtime.Allocator_Error.Out_Of_Memory)
+
+		// `node_end` and `node_raw_span`.
+		testing.expect_value(t, tape.node_end(&doc, 0), u64(len(src)))
+		testing.expect_value(t, tape.node_end(&doc, 2), u64(10))
+		testing.expect_value(t, tape.node_end(&doc, 3), u64(7))
+		testing.expect_value(t, tape.node_end(&doc, 99), u64(0))
+
+		lo0, hi0, ok0 := tape.node_raw_span(&doc, 0)
+		testing.expect(t, ok0 && string(doc.src[lo0:hi0]) == `{"a":[1,2],"b":"hi"}`)
+		lo2, hi2, ok2 := tape.node_raw_span(&doc, 2)
+		testing.expect(t, ok2 && string(doc.src[lo2:hi2]) == `[1,2]`)
+		lo6, hi6, ok6 := tape.node_raw_span(&doc, 6)
+		testing.expect(t, ok6 && string(doc.src[lo6:hi6]) == `"hi"`)
+		_, _, ok_bad := tape.node_raw_span(&doc, 99)
+		testing.expect(t, !ok_bad)
+	}
+
+	// Deep (>64) nested arrays spill `build_parents` stack cleanly.
+	{
+		DEPTH :: 80
+		deep_nodes := make([]tape.Node, DEPTH + 1)
+		defer delete(deep_nodes)
+		for i in 0 ..< DEPTH {
+			deep_nodes[i] = {kind = .Array, role = .Value, n = u32(DEPTH + 1 - i), spelling = 1}
+		}
+		deep_nodes[DEPTH] = {kind = .Null, role = .Value, n = 0}
+		ddoc := tape.Document{nodes = deep_nodes}
+		dp, derr := tape.build_parents(&ddoc, context.allocator)
+		testing.expect_value(t, derr, nil)
+		defer delete(dp)
+		testing.expect_value(t, dp[0], tape.NO_NODE)
+		for i in 1 ..= DEPTH {
+			testing.expect_value(t, dp[i], tape.Node_Index(i - 1))
+		}
+	}
+
+	// 2. `is_date_tagged`: native `.Dates` flag, YAML `!!timestamp` / date `.Tag`, CBOR tag 0/1004, and MsgPack `.Ext_Tags` exclusion.
+	{
+		src := transmute([]u8)string("2026-01-01!!timestampdate-local!custom")
+		nodes := [?]tape.Node {
+			{lo = 0, n = 7, kind = .Array, role = .Value, spelling = 6},
+			{lo = 0, n = 10, kind = .String, role = .Value, spelling = tape.date_bits(.Local_Date)}, // native .Dates
+			{lo = 0, n = 10, kind = .String, role = .Value},                                         // YAML !!timestamp
+			{lo = 0, n = 10, kind = .String, role = .Value},                                         // date-local tag
+			{lo = 0, n = 10, kind = .String, role = .Value},                                         // CBOR tag 0
+			{lo = 0, n = 10, kind = .String, role = .Value},                                         // CBOR tag 1004
+			{lo = 0, n = 10, kind = .String, role = .Value},                                         // custom non-date tag
+		}
+		facts := [?]tape.Fact {
+			{lo = 10, n = 11, node = 2, kind = .Tag},
+			{lo = 21, n = 10, node = 3, kind = .Tag},
+			{node = 4, value_at = 0, kind = .Tag_Number},
+			{node = 5, value_at = 1004, kind = .Tag_Number},
+			{lo = 31, n = 7, node = 6, kind = .Tag},
+		}
+		doc := tape.Document {
+			src     = src,
+			nodes   = nodes[:],
+			facts   = facts[:],
+			present = {.Tag, .Tag_Number},
+			flags   = {.Dates},
+		}
+		testing.expect(t, !tape.is_date_tagged(&doc, 0))
+		testing.expect(t, tape.is_date_tagged(&doc, 1))
+		testing.expect(t, tape.is_date_tagged(&doc, 2))
+		testing.expect(t, tape.is_date_tagged(&doc, 3))
+		testing.expect(t, tape.is_date_tagged(&doc, 4))
+		testing.expect(t, tape.is_date_tagged(&doc, 5))
+		testing.expect(t, !tape.is_date_tagged(&doc, 6))
+		testing.expect(t, !tape.is_date_tagged(&doc, 99))
+
+		// MessagePack `.Ext_Tags` ignores `.Tag_Number` 0 (user extension type, not CBOR timestamp).
+		mp_fmt := tape.Format{name = "msgpack", caps = {.Ext_Tags}}
+		doc.format = &mp_fmt
+		testing.expect(t, !tape.is_date_tagged(&doc, 4))
+		testing.expect(t, !tape.is_date_tagged(&doc, 5))
+	}
+}

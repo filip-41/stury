@@ -135,7 +135,7 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			if cres, handled := exec_direct_coarse_parallel(dec, src, tf, ro, pr, &dem, need_header, dups, obj_prefixes, opts); handled {
 				return cres
 			}
-		} else if .Tabular_Header in dec.entry.caps && tf == .Lines && !pr.omit_absent {
+		} else if .Tabular_Header in dec.entry.caps && tf == .Lines {
 			if cres, tail_pos, handled := exec_dsv_projection_direct_parallel(dec, src, ro, pr, need_header, obj_prefixes, len(obj_prefix_buf), opts); handled {
 				if tail_pos == 0 {
 					return cres

@@ -359,6 +359,17 @@ a_container_ends_at_its_end_tag :: proc(t: ^testing.T) {
 	testing.expect_value(t, span(&doc, b), "<b x='1'>t<c/>u<!--k--></b>")
 	testing.expect_value(t, span(&doc, d), "<d><e/></d>")
 	testing.expect_value(t, span(&doc, a), "<a><b x='1'>t<c/>u<!--k--></b> <d><e/></d><!--z--></a>")
+
+	// `tape.node_raw_span` returns full element tags for containers, leaf elements, and self-closing tags.
+	c, _ := testkit.member_at(&doc, {"a", "b", "c"})
+	e, _ := testkit.member_at(&doc, {"a", "d", "e"})
+	raw_of :: proc(doc: ^tape.Document, at: tape.Node_Index) -> string {
+		lo, hi, ok := tape.node_raw_span(doc, at)
+		return string(doc.src[lo:hi]) if ok else "?"
+	}
+	testing.expect_value(t, raw_of(&doc, b), "<b x='1'>t<c/>u<!--k--></b>")
+	testing.expect_value(t, raw_of(&doc, c), "<c/>")
+	testing.expect_value(t, raw_of(&doc, e), "<e/>")
 }
 
 @(test)

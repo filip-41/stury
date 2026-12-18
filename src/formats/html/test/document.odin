@@ -89,6 +89,16 @@ document_shapes_names_and_merged_text :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(doc.src[doc.nodes[div].lo:end]), "<div id=a><p>x</p><p>y</div>")
 		p, _ := testkit.member_at(&doc, {"div", "p"})
 		testing.expect_value(t, string(tape.span_bytes(&doc, doc.nodes[p].lo, doc.nodes[p].n)), "x")
+		dlo, dhi, dok := tape.node_raw_span(&doc, div)
+		testing.expect(t, dok && string(doc.src[dlo:dhi]) == "<div id=a><p>x</p><p>y</div>")
+		plo, phi, pok := tape.node_raw_span(&doc, p)
+		testing.expect(t, pok && string(doc.src[plo:phi]) == "<p>x</p>")
+	}
+	// Case-folded HTML closing tag in `tape.node_raw_span`.
+	if doc, ok := built(t, "<P>hello</p>", .Fragment); ok {
+		p, _ := testkit.member_at(&doc, {"p"})
+		lo, hi, pok := tape.node_raw_span(&doc, p)
+		testing.expect(t, pok && string(doc.src[lo:hi]) == "<P>hello</p>")
 	}
 }
 

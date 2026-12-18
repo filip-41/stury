@@ -72,11 +72,7 @@ Plan :: struct {
 @(private) MAX_CALL_DEPTH     :: 64
 
 @(private)
-Need :: struct {
-	whole, facts: bool,
-	reason:       query.Whole_Reason,
-	paths:        []query.Demand_Path,
-}
+Need :: query.Need
 
 @(private)
 Var_Frame :: struct {
@@ -309,58 +305,26 @@ destroy_plan :: proc(p: ^Plan) {
 	p^ = {}
 }
 
-// ---- Need algebra
+// ---- Need algebra (backed by shared `query.Need` in `src/lib/query/plan_need.odin`)
 
 @(private)
 whole_need :: #force_inline proc "contextless" (reason: query.Whole_Reason, facts := false) -> Need {
-	return {whole = true, facts = facts, reason = reason}
-}
-
-@(private)
-grain_need :: proc(a: ^Analyzer, grain: tape.Grain, facts := false) -> Need {
-	if grain == .Whole {
-		return whole_need(.Identity, facts)
-	}
-	ps := make([]query.Demand_Path, 1, a.scratch)
-	ps[0] = {grain = grain}
-	return {facts = facts, paths = ps}
+	return query.whole_need(reason, facts)
 }
 
 @(private)
 need_is_empty :: #force_inline proc "contextless" (n: Need) -> bool {
-	return !n.whole && len(n.paths) == 0 && !n.facts
+	return query.need_is_empty(n)
 }
 
 @(private)
-need_join :: proc(a: ^Analyzer, x, y: Need) -> Need {
-	facts := x.facts || y.facts
-	if x.whole || y.whole {
-		r := x.reason if (x.whole && x.reason != .None) else (y.reason if y.whole && y.reason != .None else (x.reason if x.reason != .None else y.reason))
-		return {whole = true, facts = facts, reason = r}
-	}
-	if len(x.paths) == 0 || len(y.paths) == 0 {
-		out := y if len(x.paths) == 0 else x
-		out.facts = facts
-		return out
-	}
-	out := make([dynamic]query.Demand_Path, 0, len(x.paths) + len(y.paths), a.scratch)
-	append(&out, ..x.paths)
-	for p in y.paths {
-		merged := false
-		for &k in out {
-			if tape.steps_equal(k.steps, p.steps) {
-				k.grain, k.limit, merged = query.broader_grain(k.grain, p.grain), query.merge_limit(k.limit, p.limit), true
-				break
-			}
-		}
-		if !merged {
-			if len(out) >= query.MAX_DEMAND_PATHS {
-				return whole_need(.Analysis_Cap, facts)
-			}
-			append(&out, p)
-		}
-	}
-	return {facts = facts, paths = out[:]}
+grain_need :: #force_inline proc(a: ^Analyzer, grain: tape.Grain, facts := false) -> Need {
+	return query.grain_need(a.scratch, grain, facts)
+}
+
+@(private)
+need_join :: #force_inline proc(a: ^Analyzer, x, y: Need) -> Need {
+	return query.need_join(a.scratch, x, y)
 }
 
 @(private)
@@ -412,34 +376,8 @@ need_hash :: proc "contextless" (n: Need) -> u64 {
 }
 
 @(private)
-need_prepend :: proc(a: ^Analyzer, step: tape.Step, child: Need, min_grain := tape.Grain.Exists) -> Need {
-	if child.whole || len(child.paths) == 0 {
-		steps, e1 := make([]tape.Step, 1, a.scratch)
-		ps, e2 := make([]query.Demand_Path, 1, a.scratch)
-		if e1 != nil || len(steps) == 0 || e2 != nil || len(ps) == 0 {
-			return whole_need(.Analysis_Cap, child.facts)
-		}
-		steps[0] = step
-		ps[0] = {steps = steps, grain = .Whole if child.whole else min_grain}
-		return {facts = child.facts, paths = ps}
-	}
-	ps, ep := make([]query.Demand_Path, len(child.paths), a.scratch)
-	if ep != nil || len(ps) < len(child.paths) {
-		return whole_need(.Analysis_Cap, child.facts)
-	}
-	for p, i in child.paths {
-		if len(p.steps) + 1 > MAX_ANALYSIS_DEPTH {
-			return whole_need(.Analysis_Cap, child.facts)
-		}
-		steps, es := make([]tape.Step, len(p.steps) + 1, a.scratch)
-		if es != nil || len(steps) < len(p.steps) + 1 {
-			return whole_need(.Analysis_Cap, child.facts)
-		}
-		steps[0] = step
-		copy(steps[1:], p.steps)
-		ps[i] = {steps = steps, grain = p.grain, limit = p.limit}
-	}
-	return {facts = child.facts, paths = ps}
+need_prepend :: #force_inline proc(a: ^Analyzer, step: tape.Step, child: Need, min_grain := tape.Grain.Exists) -> Need {
+	return query.need_prepend(a.scratch, step, child, min_grain, MAX_ANALYSIS_DEPTH)
 }
 
 @(private)
@@ -511,47 +449,12 @@ need_limit :: proc(a: ^Analyzer, n: Need, limit: int) -> Need {
 }
 
 @(private)
-unwrap_container_need :: proc(a: ^Analyzer, out: Need, is_object: bool, key_name: string) -> Need {
-	if out.whole {
-		return whole_need(out.reason, out.facts)
-	}
-	acc: Need
-	for p in out.paths {
-		if len(p.steps) == 0 {
-			if p.grain == .Whole {
-				return whole_need(.Identity, out.facts)
-			}
-			continue
-		}
-		matched := false
-		switch step in p.steps[0] {
-		case tape.Descend:            return whole_need(.Whole_Op, out.facts)
-		case tape.All:                matched = true
-		case tape.Index, tape.Slice:  matched = !is_object
-		case tape.Name:               matched = is_object && string(step) == key_name
-		}
-		if !matched {
-			continue
-		}
-		rest := p.steps[1:]
-		if len(rest) == 0 && p.grain == .Whole {
-			return whole_need(.Identity, out.facts)
-		}
-		sub := make([]query.Demand_Path, 1, a.scratch)
-		sub[0] = {steps = rest, grain = p.grain}
-		acc = need_join(a, acc, {facts = out.facts, paths = sub})
-	}
-	return acc
+unwrap_container_need :: #force_inline proc(a: ^Analyzer, out: Need, is_object: bool, key_name: string) -> Need {
+	return query.need_unwrap_container(a.scratch, out, is_object, key_name)
 }
 
 @(private)
-finalize_need :: proc(a: ^Analyzer, n: Need, allocator: runtime.Allocator) -> query.Source_Demand {
-	if n.whole {
-		return query.whole_demand(n.facts, n.reason if n.reason != .None else .Identity)
-	}
-	if len(n.paths) == 0 {
-		return query.whole_demand(true, .Whole_Op) if n.facts else {mode = .None, allocator = allocator}
-	}
-	return query.finalize_source_demand(n.paths, n.facts, allocator)
+finalize_need :: #force_inline proc(_: ^Analyzer, n: Need, allocator: runtime.Allocator) -> query.Source_Demand {
+	return query.finalize_need(n, allocator)
 }
 

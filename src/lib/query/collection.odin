@@ -440,12 +440,15 @@ flatten :: proc(h: ^Heap, v: Value, depth: int) -> (res: Value, status: Status) 
 	return out, .Ok
 }
 
-Set_Op :: enum u8 { Union, Intersect, Except }
+Set_Op :: enum u8 { Union, Intersect, Except, Distinct }
 
 @(require_results)
 set_of :: proc(h: ^Heap, a, b: Value, op: Set_Op, coll := JSON_ORDER) -> (res: Value, status: Status) {
-	if type_of(a) != .Array || type_of(b) != .Array {
+	if type_of(a) != .Array || (op != .Distinct && type_of(b) != .Array) {
 		return NULL, fail(h, .Types, .Set, a, b)
+	}
+	if op == .Distinct {
+		return runs_by(h, a, ABSENT, .First, coll)
 	}
 	if op == .Union {
 		both := array_concat(h, a, b) or_return
@@ -460,4 +463,220 @@ set_of :: proc(h: ^Heap, a, b: Value, op: Set_Op, coll := JSON_ORDER) -> (res: V
 	only_a := array_without(h, ua, b) or_return
 	defer release(h, only_a)
 	return array_without(h, ua, only_a)
+}
+
+// First-appearance-ordered set operation (`.Distinct`, `.Union`, `.Intersect`, `.Except`) over arrays `a` (and `b`),
+// using `Value_Set` configured with `mode`. Optional `steps` debits once per visited element.
+@(require_results)
+set_ordered :: proc(
+	h: ^Heap,
+	a, b: Value,
+	op: Set_Op,
+	mode: Key_Mode = {},
+	steps: ^Step_Budget = nil,
+) -> (res: Value, status: Status) {
+	if type_of(a) != .Array || (op != .Distinct && type_of(b) != .Array) {
+		return NULL, fail(h, .Types, .Set, a, b)
+	}
+	out := make_array(h, 0) or_return
+	defer if status != .Ok {
+		release(h, out)
+	}
+	seen_out: Value_Set
+	value_set_init(&seen_out, h, mode)
+	defer value_set_destroy(&seen_out)
+
+	seen_b: Value_Set
+	has_seen_b := op == .Intersect || op == .Except
+	if has_seen_b {
+		value_set_init(&seen_b, h, mode)
+	}
+	defer if has_seen_b {
+		value_set_destroy(&seen_b)
+	}
+	if has_seen_b {
+		c := cursor_open(h, b) or_return
+		defer cursor_close(&c)
+		for {
+			step_budget_charge(h, steps, .Set) or_return
+			k, x, more, nst := cursor_next(h, &c)
+			release(h, k)
+			if nst != .Ok {
+				release(h, x)
+				return NULL, nst
+			}
+			if !more {
+				break
+			}
+			_, _, ast := value_set_add(&seen_b, x)
+			release(h, x)
+			if ast != .Ok {
+				return NULL, ast
+			}
+		}
+	}
+
+	emit_unique_from :: proc(
+		h: ^Heap,
+		arr: Value,
+		out: ^Value,
+		seen_out, seen_b: ^Value_Set,
+		op: Set_Op,
+		steps: ^Step_Budget,
+	) -> Status {
+		c := cursor_open(h, arr) or_return
+		defer cursor_close(&c)
+		for {
+			step_budget_charge(h, steps, .Set) or_return
+			k, x, more, nst := cursor_next(h, &c)
+			release(h, k)
+			if nst != .Ok {
+				release(h, x)
+				return nst
+			}
+			if !more {
+				return .Ok
+			}
+			if seen_b != nil {
+				_, found, fst := value_set_find(seen_b, x)
+				if fst != .Ok || (op == .Intersect && !found) || (op == .Except && found) {
+					release(h, x)
+					if fst != .Ok {
+						return fst
+					}
+					continue
+				}
+			}
+			_, added, ast := value_set_add(seen_out, x)
+			if ast != .Ok {
+				release(h, x)
+				return ast
+			}
+			if added {
+				append_owned(h, out, x) or_return
+			} else {
+				release(h, x)
+			}
+		}
+	}
+
+	emit_unique_from(h, a, &out, &seen_out, &seen_b if has_seen_b else nil, op, steps) or_return
+	if op == .Union {
+		emit_unique_from(h, b, &out, &seen_out, nil, op, steps) or_return
+	}
+	return out, .Ok
+}
+
+// Fresh array of all values of an array or object `v` in iteration order.
+@(require_results)
+values_of :: proc(h: ^Heap, v: Value, steps: ^Step_Budget = nil) -> (res: Value, status: Status) {
+	t := type_of(v)
+	if t != .Object && t != .Array {
+		return NULL, fail(h, .Types, .Iterate, v)
+	}
+	out := make_array(h, length_of(h, v)) or_return
+	defer if status != .Ok {
+		release(h, out)
+	}
+	if v.kind == .Array {
+		for x in items_of(v) {
+			step_budget_charge(h, steps, .Iterate) or_return
+			append_owned(h, &out, retain(x)) or_return
+		}
+		return out, .Ok
+	}
+	if v.kind == .Object {
+		for e in entries_of(v) {
+			step_budget_charge(h, steps, .Iterate) or_return
+			append_owned(h, &out, retain(e.value)) or_return
+		}
+		return out, .Ok
+	}
+	c := cursor_open(h, v) or_return
+	defer cursor_close(&c)
+	for {
+		step_budget_charge(h, steps, .Iterate) or_return
+		k, x, more, nst := cursor_next(h, &c)
+		release(h, k)
+		if nst != .Ok {
+			release(h, x)
+			return NULL, nst
+		}
+		if !more {
+			break
+		}
+		append_owned(h, &out, x) or_return
+	}
+	return out, .Ok
+}
+
+// Array of `{key, value}` objects for every member of object `v` in iteration order.
+@(require_results)
+entries_array :: proc(h: ^Heap, v: Value, steps: ^Step_Budget = nil) -> (res: Value, status: Status) {
+	if type_of(v) != .Object {
+		return NULL, fail(h, .Types, .Iterate, v)
+	}
+	out := make_array(h, length_of(h, v)) or_return
+	defer if status != .Ok {
+		release(h, out)
+	}
+	c := cursor_open(h, v) or_return
+	defer cursor_close(&c)
+	for {
+		step_budget_charge(h, steps, .Iterate) or_return
+		k, x, more, nst := cursor_next(h, &c)
+		if nst != .Ok {
+			release(h, k)
+			release(h, x)
+			return NULL, nst
+		}
+		if !more {
+			release(h, k)
+			release(h, x)
+			break
+		}
+		rec, rst := make_object(h, 2)
+		if rst != .Ok {
+			release(h, k)
+			release(h, x)
+			return NULL, rst
+		}
+		if ps := object_put_fresh(h, &rec, text_borrowed("key"), k); ps != .Ok {
+			release(h, x)
+			release(h, rec)
+			return NULL, ps
+		}
+		if ps := object_put_fresh(h, &rec, text_borrowed("value"), x); ps != .Ok {
+			release(h, rec)
+			return NULL, ps
+		}
+		append_owned(h, &out, rec) or_return
+	}
+	return out, .Ok
+}
+
+// Fresh array containing the elements of array `v` in reverse order.
+@(require_results)
+array_reverse :: proc(h: ^Heap, v: Value, steps: ^Step_Budget = nil) -> (res: Value, status: Status) {
+	if type_of(v) != .Array {
+		return NULL, fail(h, .Types, .Iterate, v)
+	}
+	if v.kind == .Array {
+		items := items_of(v)
+		out := make_array(h, len(items)) or_return
+		defer if status != .Ok {
+			release(h, out)
+		}
+		for i := len(items) - 1; i >= 0; i -= 1 {
+			step_budget_charge(h, steps, .Iterate) or_return
+			append_owned(h, &out, retain(items[i])) or_return
+		}
+		return out, .Ok
+	}
+	out := values_of(h, v, steps) or_return
+	items := items_of(out)
+	for i, j := 0, len(items) - 1; i < j; i, j = i + 1, j - 1 {
+		items[i], items[j] = items[j], items[i]
+	}
+	return out, .Ok
 }

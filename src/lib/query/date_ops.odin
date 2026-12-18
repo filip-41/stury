@@ -3,9 +3,157 @@ package query
 import "core:math"
 import "core:strconv"
 import "stury:lib/base/spell"
+import "stury:lib/core/tape"
 
-// Shared UTC date/time bucketing (`date_trunc`, `date_part`) and duration parsing/formatting
-// (`parse_duration`, `format_duration`), zero OS calls and freestanding-WASM clean.
+// Shared UTC date/time bucketing (`date_trunc`, `date_part`), canonical temporal keys, and duration
+// parsing/formatting (`parse_duration`, `format_duration`), zero OS calls and freestanding-WASM clean.
+
+// A canonical temporal value shared by `<`, `==`, ordering, grouping, and join hashing.
+// Offset date-times normalize to UTC `(sec, nsec)`; local kinds keep their civil `(sec, nsec)`.
+Temporal_Key :: struct {
+	kind: tape.Date_Kind,
+	sec:  i64,
+	nsec: u32,
+}
+
+@(private = "file")
+temporal_digits2 :: proc "contextless" (a, b: u8) -> (int, bool) {
+	da := u32(a) - '0'
+	db := u32(b) - '0'
+	return int(da * 10 + db), da < 10 && db < 10
+}
+
+@(private = "file")
+parse_local_time_key :: proc "contextless" (s: string) -> (sec: i64, nsec: u32, ok: bool) {
+	if len(s) < 5 || s[2] != ':' {
+		return 0, 0, false
+	}
+	h, hok := temporal_digits2(s[0], s[1])
+	mi, mok := temporal_digits2(s[3], s[4])
+	if !hok || !mok || h > 23 || mi > 59 {
+		return 0, 0, false
+	}
+	if len(s) == 5 {
+		return i64(h * 3600 + mi * 60), 0, true
+	}
+	if len(s) < 8 || s[5] != ':' {
+		return 0, 0, false
+	}
+	se, sok := temporal_digits2(s[6], s[7])
+	if !sok || se > 59 {
+		return 0, 0, false
+	}
+	if len(s) > 8 {
+		if s[8] != '.' || len(s) == 9 {
+			return 0, 0, false
+		}
+		digits := 0
+		for i := 9; i < len(s); i += 1 {
+			c := s[i]
+			if c < '0' || c > '9' {
+				return 0, 0, false
+			}
+			if digits < 9 {
+				nsec = nsec * 10 + u32(c - '0')
+				digits += 1
+			}
+		}
+		for digits < 9 {
+			nsec *= 10
+			digits += 1
+		}
+	}
+	return i64(h * 3600 + mi * 60 + se), nsec, true
+}
+
+// Parses temporal text `s` into its canonical key for `dk`: RFC 3339 offset date-times normalize to UTC,
+// while `.Local_Datetime`, `.Local_Date`, and `.Local_Time` keep civil seconds and nanoseconds.
+@(require_results)
+parse_temporal_key :: proc "contextless" (s: string, dk: tape.Date_Kind) -> (key: Temporal_Key, ok: bool) {
+	switch dk {
+	case .None:
+		return {}, false
+	case .Datetime:
+		sec, nsec, tok := spell.date_time_utc(s, optional_seconds = true)
+		if !tok {
+			return {}, false
+		}
+		return Temporal_Key{kind = .Datetime, sec = sec, nsec = nsec}, true
+	case .Local_Datetime:
+		if len(s) < 16 {
+			return {}, false
+		}
+		sep := s[10]
+		if sep != 'T' && sep != 't' && sep != ' ' {
+			return {}, false
+		}
+		date_s := s[:10]
+		if !spell.is_full_date(date_s) {
+			return {}, false
+		}
+		time_sec, nsec, tok := parse_local_time_key(s[11:])
+		if !tok {
+			return {}, false
+		}
+		buf: [20]u8
+		copy(buf[:10], date_s)
+		copy(buf[10:], "T00:00:00Z")
+		day_sec, _, dok := spell.date_time_utc(string(buf[:]))
+		if !dok {
+			return {}, false
+		}
+		return Temporal_Key{kind = .Local_Datetime, sec = day_sec + time_sec, nsec = nsec}, true
+	case .Local_Date:
+		if !spell.is_full_date(s) {
+			return {}, false
+		}
+		buf: [20]u8
+		copy(buf[:10], s)
+		copy(buf[10:], "T00:00:00Z")
+		sec, _, tok := spell.date_time_utc(string(buf[:]))
+		if !tok {
+			return {}, false
+		}
+		return Temporal_Key{kind = .Local_Date, sec = sec, nsec = 0}, true
+	case .Local_Time:
+		sec, nsec, tok := parse_local_time_key(s)
+		if !tok {
+			return {}, false
+		}
+		return Temporal_Key{kind = .Local_Time, sec = sec, nsec = nsec}, true
+	}
+	return {}, false
+}
+
+// Orders canonical temporal keys of the same kind. Cross-kind comparison returns `ok = false`.
+@(require_results)
+temporal_compare :: proc "contextless" (a, b: Temporal_Key) -> (cmp: int, ok: bool) {
+	if a.kind == .None || a.kind != b.kind {
+		return 0, false
+	}
+	if a.sec != b.sec {
+		return int(a.sec > b.sec) - int(a.sec < b.sec), true
+	}
+	if a.nsec != b.nsec {
+		return int(a.nsec > b.nsec) - int(a.nsec < b.nsec), true
+	}
+	return 0, true
+}
+
+@(require_results)
+temporal_equal :: proc "contextless" (a, b: Temporal_Key) -> bool {
+	cmp, ok := temporal_compare(a, b)
+	return ok && cmp == 0
+}
+
+// Stable domain-separated hash of a canonical temporal key; equal instants hash identically.
+@(require_results)
+temporal_hash :: proc "contextless" (k: Temporal_Key) -> u64 {
+	h := spell.mix64(u64(k.kind) ~ 0x9E3779B97F4A7C15)
+	h = spell.mix64(h ~ u64(k.sec))
+	h = spell.mix64(h ~ u64(k.nsec))
+	return h
+}
 
 // Parses `YYYY-MM-DD`, RFC 3339 `YYYY-MM-DD[T| ]HH:MM:SS[.frac][Z|±HH:MM]`, or naive UTC
 // `YYYY-MM-DD[T| ]HH:MM:SS[.frac]` into Unix epoch seconds.

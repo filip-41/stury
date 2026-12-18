@@ -240,57 +240,16 @@ compare_output_rows_stable :: proc(run: ^Run, order_by: []Order_Item, a, b: Outp
 	return int(a.orig_idx > b.orig_idx) - int(a.orig_idx < b.orig_idx), .Done
 }
 
-// Sifts element at `pos` upward in max-heap `heap` (`heap[0]` holds the largest/worst row).
 @(private = "file")
-topk_sift_up :: proc(run: ^Run, order_by: []Order_Item, heap: []Output_Row, start: int) -> query.Run_End {
-	pos := start
-	for pos > 0 {
-		parent := (pos - 1) >> 1
-		cmp, cend := compare_output_rows_stable(run, order_by, heap[pos], heap[parent])
-		if cend != .Done {
-			return cend
-		}
-		if cmp <= 0 {
-			break
-		}
-		heap[pos], heap[parent] = heap[parent], heap[pos]
-		pos = parent
-	}
-	return .Done
+Topk_Heap_Ctx :: struct {
+	run:      ^Run,
+	order_by: []Order_Item,
 }
 
-// Sifts element at `start` downward in max-heap `heap`.
 @(private = "file")
-topk_sift_down :: proc(run: ^Run, order_by: []Order_Item, heap: []Output_Row, start: int) -> query.Run_End {
-	n := len(heap)
-	pos := start
-	for {
-		left := pos * 2 + 1
-		if left >= n {
-			break
-		}
-		best := left
-		right := left + 1
-		if right < n {
-			rcmp, rend := compare_output_rows_stable(run, order_by, heap[right], heap[left])
-			if rend != .Done {
-				return rend
-			}
-			if rcmp > 0 {
-				best = right
-			}
-		}
-		cmp, cend := compare_output_rows_stable(run, order_by, heap[best], heap[pos])
-		if cend != .Done {
-			return cend
-		}
-		if cmp <= 0 {
-			break
-		}
-		heap[pos], heap[best] = heap[best], heap[pos]
-		pos = best
-	}
-	return .Done
+topk_row_less :: proc(c: ^Topk_Heap_Ctx, a, b: Output_Row) -> (bool, query.Run_End) {
+	cmp, end := compare_output_rows_stable(c.run, c.order_by, a, b)
+	return cmp < 0, end
 }
 
 @(private)
@@ -427,7 +386,8 @@ buffer_output_row :: proc(
 		filled = 0
 		dst[0].val = out_val
 		dst[0].orig_idx = seq
-		return topk_sift_down(run, s.order_by, dst[:], 0)
+		hctx := Topk_Heap_Ctx{run = run, order_by = s.order_by}
+		return base_sort.heap_sift_down_by(dst[:], 0, &hctx, topk_row_less)
 	}
 
 	sel_vals := run.select_scratch
@@ -497,7 +457,8 @@ buffer_output_row :: proc(
 				run.err_msg = "memory budget exceeded"
 				return .Exceeded
 			}
-			return topk_sift_up(run, s.order_by, dst[:], len(dst^) - 1)
+			hctx := Topk_Heap_Ctx{run = run, order_by = s.order_by}
+			return base_sort.heap_sift_up_by(dst[:], len(dst^) - 1, &hctx, topk_row_less)
 		}
 		cmp, cend := compare_output_rows_stable(run, s.order_by, cand, dst[0])
 		if cend != .Done {
@@ -510,7 +471,8 @@ buffer_output_row :: proc(
 		}
 		release_output_row_parts(h, dst[0].val, dst[0].keys)
 		dst[0] = cand
-		return topk_sift_down(run, s.order_by, dst[:], 0)
+		hctx := Topk_Heap_Ctx{run = run, order_by = s.order_by}
+		return base_sort.heap_sift_down_by(dst[:], 0, &hctx, topk_row_less)
 	}
 
 	if _, aerr := append(dst, Output_Row{val = out_val, keys = keys, orig_idx = len(dst^)}); aerr != nil {
@@ -556,38 +518,15 @@ merge_sort_indices :: proc(run: ^Run, order: []int, ctx: rawptr, cmp_fn: Index_C
 	}
 	defer delete(tmp, alloc)
 
-	src, dst := order, tmp
-	for width := 1; width < n; {
-		for lo := 0; lo < n; {
-			mid := lo + width if width < n - lo else n
-			hi := mid + width if width < n - mid else n
-			i, j, k := lo, mid, lo
-			for i < mid && j < hi {
-				c, cend := cmp_fn(ctx, src[j], src[i])
-				if cend != .Done {
-					return cend
-				}
-				if c < 0 {
-					dst[k], j = src[j], j + 1
-				} else {
-					dst[k], i = src[i], i + 1
-				}
-				k += 1
-			}
-			for ; i < mid; i += 1 { dst[k] = src[i]; k += 1 }
-			for ; j < hi; j += 1 { dst[k] = src[j]; k += 1 }
-			lo = hi
-		}
-		src, dst = dst, src
-		if width >= n - width {
-			break
-		}
-		width *= 2
+	Merge_Ctx :: struct {
+		ctx:    rawptr,
+		cmp_fn: Index_Compare_Proc,
 	}
-	if raw_data(src) != raw_data(order) {
-		copy(order, src)
-	}
-	return .Done
+	mc := Merge_Ctx{ctx = ctx, cmp_fn = cmp_fn}
+	return base_sort.merge_sort_by(order, tmp, &mc, proc(c: ^Merge_Ctx, a, b: int) -> (bool, query.Run_End) {
+		cmp, end := c.cmp_fn(c.ctx, a, b)
+		return cmp < 0, end
+	})
 }
 
 @(private)
@@ -787,13 +726,15 @@ topk_merge_into :: proc(dst, src: ^Run) -> query.Run_End {
 				dst.err_msg = "memory budget exceeded"
 				return .Exceeded
 			}
-			if uend := topk_sift_up(dst, order_by, dst.out_rows[:], len(dst.out_rows) - 1); uend != .Done {
+			hctx := Topk_Heap_Ctx{run = dst, order_by = order_by}
+			if uend := base_sort.heap_sift_up_by(dst.out_rows[:], len(dst.out_rows) - 1, &hctx, topk_row_less); uend != .Done {
 				return uend
 			}
 		} else {
 			release_output_row_parts(dh, dst.out_rows[0].val, dst.out_rows[0].keys)
 			dst.out_rows[0] = cand
-			if dend := topk_sift_down(dst, order_by, dst.out_rows[:], 0); dend != .Done {
+			hctx := Topk_Heap_Ctx{run = dst, order_by = order_by}
+			if dend := base_sort.heap_sift_down_by(dst.out_rows[:], 0, &hctx, topk_row_less); dend != .Done {
 				return dend
 			}
 		}

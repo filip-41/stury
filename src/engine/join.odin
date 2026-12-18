@@ -7,11 +7,12 @@ import "stury:lib/query"
 // Multi-source auxiliary loading (`--with name=file`) over any format spec.
 
 Aux_Source :: struct {
-	name:    string,
-	src:     []u8,
-	spec:    Spec,
-	opts:    tape.Options,
-	framing: Framing,
+	name:      string,
+	file_path: string,
+	src:       []u8,
+	spec:      Spec,
+	opts:      tape.Options,
+	framing:   Framing,
 }
 
 Aux_Kind :: enum u8 {
@@ -22,6 +23,7 @@ Aux_Kind :: enum u8 {
 
 Aux_Binding :: struct {
 	name:      string,
+	file_path: string,
 	spec:      Spec,
 	kind:      Aux_Kind,
 	doc:       tape.Document,

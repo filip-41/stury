@@ -159,19 +159,15 @@ extract_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: run
 	prefix_n := static_prefix_len(segs)
 
 	if prefix_n == len(segs) {
-		fields := make([]query.Projection_Field, 1, out_alloc) or_return
-		cloned_prefix, cerr := alloc_static_prefix(segs, out_alloc)
-		if cerr != nil {
-			delete(fields, out_alloc)
-			return cerr
-		}
-		fields[0] = {path = cloned_prefix}
+		pfx := alloc_static_prefix(segs, scratch) or_return
+		f := [1]query.Projection_Field{{path = pfx}}
+		fields := query.clone_projection_fields(f[:], out_alloc) or_return
 		plan.hints.projection = {shape = .Single, omit_absent = true, fields = fields}
 		return nil
 	}
 	if prefix_n == len(segs) - 1 && segs[prefix_n].kind == .Child && len(segs[prefix_n].selectors) > 1 {
 		sels := segs[prefix_n].selectors
-		tail_steps := make([]tape.Step, len(sels), scratch) or_return
+		scratch_fields := make([]query.Projection_Field, len(sels), scratch) or_return
 		all_static := true
 		for sel, k in sels {
 			st, ok := static_selector_step(sel)
@@ -179,23 +175,13 @@ extract_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: run
 				all_static = false
 				break
 			}
-			tail_steps[k] = st
+			p := make([]tape.Step, prefix_n + 1, scratch) or_return
+			fill_static_prefix(p[:prefix_n], segs[:prefix_n])
+			p[prefix_n] = st
+			scratch_fields[k] = {path = p}
 		}
 		if all_static {
-			fields := make([]query.Projection_Field, len(sels), out_alloc) or_return
-			for st, k in tail_steps {
-				p, perr := make([]tape.Step, prefix_n + 1, out_alloc)
-				if perr != nil {
-					for j in 0 ..< k {
-						delete(fields[j].path, out_alloc)
-					}
-					delete(fields, out_alloc)
-					return perr
-				}
-				fill_static_prefix(p[:prefix_n], segs[:prefix_n])
-				p[prefix_n] = st
-				fields[k] = {path = p}
-			}
+			fields := query.clone_projection_fields(scratch_fields, out_alloc) or_return
 			plan.hints.projection = {shape = .Stream, omit_absent = true, fields = fields}
 			return nil
 		}

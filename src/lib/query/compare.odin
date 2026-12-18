@@ -5,9 +5,19 @@ import "stury:lib/core/tape"
 
 // Order and structural equality of values, with no recursion over their depth.
 
+Key_Mode_Flag :: enum u8 {
+	Temporal,        // compare/hash temporal strings by canonical `Temporal_Key` (UTC instant / civil value)
+	Distinct_Absent, // `.Absent` is distinct from `.Null` and matchable as a key
+	Nan_Equal,       // `NaN == NaN` for equality, hashing, and index matching
+}
+
+Key_Mode :: bit_set[Key_Mode_Flag; u8]
+
 Collation :: struct {
-	rank:     [Type]u8,
-	nan_less: bool, // jq `<`/`<=`/`>`/`>=` semantics: `NaN` orders strictly less than `NaN` (not equal)
+	rank:        [Type]u8,
+	nan_less:    bool, // jq `<`/`<=`/`>`/`>=` semantics: `NaN` orders strictly less than `NaN` (not equal)
+	temporal:    bool, // compare temporal strings by canonical `Temporal_Key` (UTC instant / civil value)
+	nulls_first: bool, // place `.Absent`/`.Null` before all other types (even when sorting descending)
 }
 
 JSON_ORDER :: Collation{
@@ -38,18 +48,18 @@ Compare_Frame :: struct {
 }
 
 @(require_results)
-compare :: proc(h: ^Heap, a, b: Value, coll := JSON_ORDER) -> (res: int, status: Status) {
-	return compare_below(h, a, b, coll, 0)
+compare :: proc(h: ^Heap, a, b: Value, coll := JSON_ORDER, steps: ^Step_Budget = nil) -> (res: int, status: Status) {
+	return compare_below(h, a, b, coll, 0, steps)
 }
 
 @(private)
-compare_below :: proc(h: ^Heap, a, b: Value, coll: Collation, below: int) -> (res: int, status: Status) {
+compare_below :: proc(h: ^Heap, a, b: Value, coll: Collation, below: int, steps: ^Step_Budget = nil) -> (res: int, status: Status) {
 	if h.err.kind != .None {
 		earlier := take_error(h)
 		defer keep_earlier_error(h, &earlier)
-		return compare_below(h, a, b, coll, below)
+		return compare_below(h, a, b, coll, below, steps)
 	}
-	res, status = compare_walk(h, a, b, coll, below)
+	res, status = compare_walk(h, a, b, coll, below, steps)
 	if status == .Ok && h.err.kind == .Memory {
 		return 0, .Error
 	}
@@ -67,7 +77,7 @@ keep_earlier_error :: proc(h: ^Heap, earlier: ^Error) {
 }
 
 @(private = "file")
-compare_walk :: proc(h: ^Heap, a, b: Value, coll: Collation, below: int) -> (res: int, status: Status) {
+compare_walk :: proc(h: ^Heap, a, b: Value, coll: Collation, below: int, steps: ^Step_Budget) -> (res: int, status: Status) {
 	r, open := compare_head(h, a, b, coll)
 	if !open {
 		return r, .Ok
@@ -75,11 +85,13 @@ compare_walk :: proc(h: ^Heap, a, b: Value, coll: Collation, below: int) -> (res
 	if h.err.kind == .Memory {
 		return 0, .Error
 	}
-	if r, open = compare_flat(h, a, b, coll); !open {
-		return r, .Ok
-	}
-	if h.err.kind == .Memory {
-		return 0, .Error
+	if steps == nil || !steps.active {
+		if r, open = compare_flat(h, a, b, coll); !open {
+			return r, .Ok
+		}
+		if h.err.kind == .Memory {
+			return 0, .Error
+		}
 	}
 	stack, serr := make([dynamic]Compare_Frame, 0, 8, heap_allocator(h))
 	if serr != nil {
@@ -93,6 +105,9 @@ compare_walk :: proc(h: ^Heap, a, b: Value, coll: Collation, below: int) -> (res
 	}
 	push_frame(h, &stack, retain(a), retain(b)) or_return
 	for len(stack) > 0 {
+		if steps != nil && steps.active {
+			step_budget_charge(h, steps, .Compare) or_return
+		}
 		f := &stack[len(stack) - 1]
 		x, y: Value
 		if type_of(f.a) == .Array {
@@ -165,9 +180,45 @@ compare_flat :: proc(h: ^Heap, a, b: Value, coll: Collation) -> (int, bool) #no_
 	return int(len(xs) > len(ys)) - int(len(xs) < len(ys)), false
 }
 
+@(private = "file", cold)
+compare_temporal_strings :: #force_no_inline proc(h: ^Heap, a, b: Value) -> int {
+	dka := value_date_kind(h, a) if value_may_have_facts(a) else .None
+	dkb := value_date_kind(h, b) if value_may_have_facts(b) else .None
+	isa, isb := dka != .None, dkb != .None
+	if isa || isb {
+		if isa && isb && dka == dkb {
+			ka, oka := parse_temporal_key(text_of(a), dka)
+			kb, okb := parse_temporal_key(text_of(b), dkb)
+			if oka && okb {
+				if cmp, ok := temporal_compare(ka, kb); ok {
+					return cmp
+				}
+			}
+		}
+		if isa != isb {
+			return int(isa) - int(isb)
+		}
+		if dka != dkb {
+			return int(dka) - int(dkb)
+		}
+	}
+	x, y := text_of(a), text_of(b)
+	return int(x > y) - int(x < y)
+}
+
 @(private)
 compare_head :: proc(h: ^Heap, a, b: Value, coll: Collation) -> (int, bool) {
 	ta, tb := type_of(a), type_of(b)
+	if coll.nulls_first {
+		an := ta == .Absent || ta == .Null
+		bn := tb == .Absent || tb == .Null
+		if an || bn {
+			if an && bn {
+				return int(ta > tb) - int(ta < tb), false
+			}
+			return (-1 if an else 1), false
+		}
+	}
 	ra, rb := coll.rank[ta], coll.rank[tb]
 	if ra != rb {
 		return int(ra > rb) - int(ra < rb), false
@@ -187,7 +238,12 @@ compare_head :: proc(h: ^Heap, a, b: Value, coll: Collation) -> (int, bool) {
 			}
 		}
 		return r, false
-	case .String:         x, y := text_of(a), text_of(b); return int(x > y) - int(x < y), false
+	case .String:
+		if coll.temporal && (value_may_have_facts(a) || value_may_have_facts(b)) {
+			return compare_temporal_strings(h, a, b), false
+		}
+		x, y := text_of(a), text_of(b)
+		return int(x > y) - int(x < y), false
 	case .Bytes:          return compare_bytes(bytes_of(a), bytes_of(b)), false
 	case .Array, .Object: return 0, true
 	}
@@ -228,21 +284,51 @@ compare_keys :: proc(h: ^Heap, f: ^Compare_Frame) -> (res: int, status: Status) 
 
 @(require_results)
 equal :: #force_inline proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) {
-	return equal_impl(h, a, b, false)
+	return equal_impl(h, a, b, false, Key_Mode{})
 }
 
 // Structural equality with grouping semantics: `NaN == NaN` and `Absent == Null` at every nesting level.
 @(require_results)
 equal_group :: #force_inline proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) {
-	return equal_impl(h, a, b, true)
+	return equal_impl(h, a, b, true, Key_Mode{.Nan_Equal})
+}
+
+// Compile-time-specialized structural equality parameterized by `Key_Mode`.
+@(require_results)
+equal_with :: #force_inline proc(h: ^Heap, a, b: Value, $mode: Key_Mode) -> (res: bool, status: Status) {
+	return equal_impl(h, a, b, false, mode)
+}
+
+// Runtime-dispatched structural equality parameterized by `Key_Mode`.
+@(require_results)
+equal_mode :: proc(h: ^Heap, a, b: Value, mode: Key_Mode) -> (res: bool, status: Status) {
+	if .Temporal in mode {
+		if .Nan_Equal in mode {
+			return equal_impl(h, a, b, false, Key_Mode{.Temporal, .Nan_Equal})
+		}
+		return equal_impl(h, a, b, false, Key_Mode{.Temporal})
+	}
+	if .Nan_Equal in mode {
+		return equal_impl(h, a, b, false, Key_Mode{.Nan_Equal})
+	}
+	return equal_impl(h, a, b, false, Key_Mode{})
+}
+
+// Grouping structural equality (`Absent == Null`, `NaN == NaN`) with optional `.Temporal` semantics.
+@(private, require_results)
+equal_group_mode :: proc(h: ^Heap, a, b: Value, mode: Key_Mode) -> (res: bool, status: Status) {
+	if .Temporal in mode {
+		return equal_impl(h, a, b, true, Key_Mode{.Temporal, .Nan_Equal})
+	}
+	return equal_impl(h, a, b, true, Key_Mode{.Nan_Equal})
 }
 
 @(private = "file")
-equal_impl :: #force_inline proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (res: bool, status: Status) {
+equal_impl :: #force_inline proc(h: ^Heap, a, b: Value, $group_eq: bool, $mode: Key_Mode) -> (res: bool, status: Status) {
 	if h.err.kind != .None {
-		return equal_after_error(h, a, b, group_eq)
+		return equal_after_error(h, a, b, group_eq, mode)
 	}
-	res, status = equal_walk(h, a, b, group_eq)
+	res, status = equal_walk(h, a, b, group_eq, mode)
 	when group_eq {
 		if h.tainted {
 			return false, .Error
@@ -256,10 +342,10 @@ equal_impl :: #force_inline proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (res
 
 // `equal` / `equal_group` while `h` holds an earlier call's error, which a memory failure of this call replaces.
 @(private = "file", cold)
-equal_after_error :: proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (res: bool, status: Status) {
+equal_after_error :: proc(h: ^Heap, a, b: Value, $group_eq: bool, $mode: Key_Mode) -> (res: bool, status: Status) {
 	earlier := take_error(h)
 	defer keep_earlier_error(h, &earlier)
-	res, status = equal_walk(h, a, b, group_eq)
+	res, status = equal_walk(h, a, b, group_eq, mode)
 	when group_eq {
 		if h.tainted {
 			return false, .Error
@@ -272,8 +358,8 @@ equal_after_error :: proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (res: bool,
 }
 
 @(private = "file")
-equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (res: bool, status: Status) #no_bounds_check {
-	same, open := equal_head(h, a, b, group_eq)
+equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool, $mode: Key_Mode) -> (res: bool, status: Status) #no_bounds_check {
+	same, open := equal_head(h, a, b, group_eq, mode)
 	when group_eq {
 		if h.tainted {
 			return false, .Error
@@ -287,7 +373,7 @@ equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (res: bool, status
 		if (ba.flags | bb.flags) & BLOCK_HAS_CONTAINER == 0 {
 			xs, ys := array_items(ba), array_items(bb)
 			for i in 0 ..< len(xs) {
-				if eq, _ := equal_head(h, xs[i], ys[i], group_eq); !eq {
+				if eq, _ := equal_head(h, xs[i], ys[i], group_eq, mode); !eq {
 					return false, .Ok
 				}
 			}
@@ -303,7 +389,7 @@ equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (res: bool, status
 				if j < 0 {
 					return false, .Ok
 				}
-				if eq, _ := equal_head(h, e.value, entries_b[j].value, group_eq); !eq {
+				if eq, _ := equal_head(h, e.value, entries_b[j].value, group_eq, mode); !eq {
 					return false, .Ok
 				}
 			}
@@ -397,7 +483,7 @@ equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (res: bool, status
 					if small_stack_len(&st) > limit {
 						return false, fail(h, .Depth, .Equal)
 					}
-					same, open = equal_head(h, e.value, eb[idx].value, group_eq)
+					same, open = equal_head(h, e.value, eb[idx].value, group_eq, mode)
 					when group_eq {
 						if h.tainted {
 							return false, .Error
@@ -454,14 +540,14 @@ equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (res: bool, status
 					}
 					yv := eb[idx].value
 					if vt.kind <= .Plain && vt.spelling & tape.SPELLING_DECODE == 0 {
-						same, _ = equal_head(h, Value{p = d, n = u32(val_at), kind = .Node}, yv, group_eq)
+						same, _ = equal_head(h, Value{p = d, n = u32(val_at), kind = .Node}, yv, group_eq, mode)
 						if !same {
 							return false, .Ok
 						}
 						continue
 					}
 					xv := node_value(h, d, val_at) or_return
-					same, open = equal_head(h, xv, yv, group_eq)
+					same, open = equal_head(h, xv, yv, group_eq, mode)
 					if open {
 						push_eq(h, &st, xv, retain(yv)) or_return
 						pushed = true
@@ -521,7 +607,7 @@ equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (res: bool, status
 			release(h, y)
 			return false, fail(h, .Depth, .Equal)
 		}
-		same, open = equal_head(h, x, y, group_eq)
+		same, open = equal_head(h, x, y, group_eq, mode)
 		when group_eq {
 			if h.tainted {
 				release(h, x)
@@ -542,8 +628,28 @@ equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (res: bool, status
 	return true, .Ok
 }
 
+@(private = "file", cold)
+temporal_strings_equal :: #force_no_inline proc(h: ^Heap, a, b: Value) -> bool {
+	dka := value_date_kind(h, a) if value_may_have_facts(a) else .None
+	dkb := value_date_kind(h, b) if value_may_have_facts(b) else .None
+	if dka != .None || dkb != .None {
+		if dka != dkb {
+			return false
+		}
+		ka, oka := parse_temporal_key(text_of(a), dka)
+		kb, okb := parse_temporal_key(text_of(b), dkb)
+		if oka != okb {
+			return false
+		}
+		if oka {
+			return temporal_equal(ka, kb)
+		}
+	}
+	return text_of(a) == text_of(b)
+}
+
 @(private = "file")
-equal_head :: proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (same, open: bool) {
+equal_head :: proc(h: ^Heap, a, b: Value, $group_eq: bool, $mode: Key_Mode) -> (same, open: bool) {
 	when group_eq {
 		an, bn := is_null_or_absent(a), is_null_or_absent(b)
 		if an || bn {
@@ -556,20 +662,26 @@ equal_head :: proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (same, open: bool)
 	}
 	#partial switch ta {
 	case .Number:
-		when group_eq {
+		when group_eq || (.Nan_Equal in mode) {
 			na, nb := is_nan_value(a), is_nan_value(b)
 			if na || nb {
 				return na && nb, false
 			}
 		}
 		return numbers_equal(h, a, b), false
-	case .String: return text_of(a) == text_of(b), false
+	case .String:
+		when .Temporal in mode {
+			if value_may_have_facts(a) || value_may_have_facts(b) {
+				return temporal_strings_equal(h, a, b), false
+			}
+		}
+		return text_of(a) == text_of(b), false
 	case .Bytes:
 		x, y := bytes_of(a), bytes_of(b)
 		return len(x) == len(y) && (len(x) == 0 || runtime.memory_compare(raw_data(x), raw_data(y), len(x)) == 0), false
 	case .Array, .Object:
-		if a.kind == b.kind && a.p == b.p {
-			when group_eq {
+		if a.kind == b.kind && a.p == b.p && (a.kind == .Array || a.kind == .Object || a.n == b.n) {
+			when group_eq || (.Nan_Equal in mode) {
 				return true, false
 			} else {
 				if a.kind == .Array {

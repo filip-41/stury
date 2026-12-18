@@ -17,6 +17,7 @@ destroy_aux_binding :: proc(b: ^Aux_Binding) {
 	}
 	alloc := b.allocator if b.allocator.procedure != nil else context.allocator
 	delete(b.name, alloc)
+	if len(b.file_path) > 0 { delete(b.file_path, alloc) }
 	switch b.kind {
 	case .None:
 	case .Single_Doc:
@@ -47,7 +48,16 @@ load_one_aux_source :: proc(plan: ^query.Plan, s: Aux_Source, alloc: runtime.All
 	if nerr != nil {
 		return {}, {err = .No_Memory, read_err = nerr}
 	}
-	b := Aux_Binding{name = name_copy, spec = entry.spec, allocator = alloc}
+	file_copy := ""
+	if len(s.file_path) > 0 {
+		fc, ferr := strings.clone(s.file_path, alloc)
+		if ferr != nil {
+			delete(name_copy, alloc)
+			return {}, {err = .No_Memory, read_err = ferr}
+		}
+		file_copy = fc
+	}
+	b := Aux_Binding{name = name_copy, file_path = file_copy, spec = entry.spec, allocator = alloc}
 	cleanup := true
 	defer if cleanup {
 		destroy_aux_binding(&b)

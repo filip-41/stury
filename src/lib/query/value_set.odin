@@ -14,10 +14,11 @@ Value_Set :: struct {
 	h:       ^Heap,
 	entries: [dynamic]Value_Set_Entry,
 	buckets: []int, // (entry_idx + 1), 0 = empty
+	mode:    Key_Mode,
 }
 
-value_set_init :: proc(vs: ^Value_Set, h: ^Heap) {
-	vs^ = {h = h}
+value_set_init :: proc(vs: ^Value_Set, h: ^Heap, mode := Key_Mode{}) {
+	vs^ = {h = h, mode = mode}
 	vs.entries.allocator = heap_allocator(h)
 }
 
@@ -68,29 +69,37 @@ value_set_probe :: proc(vs: ^Value_Set, v: Value, hv: u64) -> (idx: int, found: 
 		}
 		cand := slot - 1
 		if vs.entries[cand].hash == hv {
-			if equal_group(vs.h, vs.entries[cand].val, v) or_return {
+			eq: bool
+			if vs.mode == {} {
+				eq = equal_group(vs.h, vs.entries[cand].val, v) or_return
+			} else if .Distinct_Absent in vs.mode {
+				eq = equal_mode(vs.h, vs.entries[cand].val, v, vs.mode) or_return
+			} else {
+				eq = equal_group_mode(vs.h, vs.entries[cand].val, v, vs.mode) or_return
+			}
+			if eq {
 				return cand, true, .Ok
 			}
 		}
 	}
 }
 
-// Looks up `val` (normalizing `.Absent` to `NULL`) in `vs`, returning its entry index if present.
+// Looks up `val` (normalizing `.Absent` to `NULL` unless `.Distinct_Absent in vs.mode`) in `vs`, returning its entry index if present.
 value_set_find :: proc(vs: ^Value_Set, val: Value) -> (idx: int, found: bool, status: Status) {
 	if len(vs.buckets) == 0 {
 		return -1, false, .Ok
 	}
-	v := NULL if val.kind == .Absent else val
-	hv := hash(vs.h, v) or_return
+	v := val if (.Distinct_Absent in vs.mode || val.kind != .Absent) else NULL
+	hv := (hash(vs.h, v) or_return) if vs.mode == {} else (hash_mode(vs.h, v, vs.mode) or_return)
 	return value_set_probe(vs, v, hv)
 }
 
-// Inserts `val` into `vs` (normalizing `.Absent` to `NULL`), incrementing its `count`.
+// Inserts `val` into `vs` (normalizing `.Absent` to `NULL` unless `.Distinct_Absent in vs.mode`), incrementing its `count`.
 // Returns `(entry_idx, added, status)`.
 value_set_add :: proc(vs: ^Value_Set, val: Value, detach := false) -> (idx: int, added: bool, status: Status) {
 	h := vs.h
-	v := NULL if val.kind == .Absent else val
-	hv := hash(h, v) or_return
+	v := val if (.Distinct_Absent in vs.mode || val.kind != .Absent) else NULL
+	hv := (hash(h, v) or_return) if vs.mode == {} else (hash_mode(h, v, vs.mode) or_return)
 
 	if existing, found := value_set_probe(vs, v, hv) or_return; found {
 		vs.entries[existing].count += 1

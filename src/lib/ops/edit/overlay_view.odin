@@ -1,6 +1,7 @@
 package edit
 
 import "base:runtime"
+import "core:slice"
 import base_sort "stury:lib/base/sort"
 import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
@@ -341,7 +342,7 @@ effective_members :: proc(ov: ^Overlay, obj: Handle, allocator: runtime.Allocato
 	defer tape.destroy_children(&c)
 	any_deleted := false
 	if p == .Found {
-		for {
+		for bi := u32(0); ; bi += 1 {
 			kn, vn, np := tape.next_child(r, &c)
 			if np != .Found {
 				break
@@ -357,11 +358,11 @@ effective_members :: proc(ov: ^Overlay, obj: Handle, allocator: runtime.Allocato
 			ren_key: string
 			if delta_keys != nil {
 				code := delta_keys[key_text] or_else DELTA_NONE
-				is_del = code == DELTA_DELETED
-				is_ren = code >= 0
+				is_del = code == DELTA_DELETED || (d != nil && slice.contains(d.deleted_indices[:], bi))
+				is_ren = !is_del && code >= 0
 				ren_key = d.renamed_members[code].new_key if is_ren else ""
 			} else {
-				is_del, ren_key, is_ren = base_delta_status(d, key_text, 0, true)
+				is_del, ren_key, is_ren = base_delta_status(d, key_text, bi, true)
 			}
 			if is_del {
 				any_deleted = true

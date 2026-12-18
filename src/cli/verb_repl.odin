@@ -26,6 +26,7 @@ Repl_Mode :: enum u8 {
 	Jq,
 	Sql,
 	Jsonpath,
+	Sq,
 }
 
 @(private = "file")
@@ -42,6 +43,7 @@ REPL_MODE_NAMES := [Repl_Mode]string {
 	.Jq       = "jq",
 	.Sql      = "sql",
 	.Jsonpath = "jsonpath",
+	.Sq       = "sq",
 }
 
 @(private = "file")
@@ -682,6 +684,8 @@ repl_compile_entry :: proc(
 		entry, _, ec, em, el, ecol = serve_compile_or_get_jsonpath(srv, expr, alloc)
 	case .Sql:
 		entry, _, ec, em, el, ecol = serve_compile_or_get_sql(srv, expr, alloc, null_missing_columns = eff_o.null_missing_columns, var_names = var_names, aux_names = aux_names)
+	case .Sq:
+		entry, _, ec, em, el, ecol = serve_compile_or_get_sq(srv, expr, alloc)
 	case .Jq:
 		entry, _, ec, em, el, ecol = serve_compile_or_get_jq(srv, expr, var_names, alloc)
 	}
@@ -692,6 +696,13 @@ repl_compile_entry :: proc(
 			repl_errf(stderr_w, "stury: compile error: %s\n", em)
 		}
 		delete(em, alloc)
+		return nil, false
+	}
+	if mode == .Sq && entry != nil && entry.sq_prog != nil &&
+	   (stury.sq_program_is_update(entry.sq_prog) || stury.sq_program_is_check(entry.sq_prog)) {
+		kind_name := "update" if stury.sq_program_is_update(entry.sq_prog) else "check"
+		serve_cache_entry_release(entry)
+		repl_errf(stderr_w, "stury: error: sq %s blocks are not supported in --repl (use `stury edit --sq` or `stury check --sq`)\n", kind_name)
 		return nil, false
 	}
 	return entry, true
@@ -724,6 +735,9 @@ repl_build_explain :: proc(
 			plan = stury.sql_plan_for_framing(entry.sql_prog, is_fr)
 			avail = stury.sql_avail_callbacks(entry.sql_prog, plan)
 			is_sql_pipe = entry.sql_prog != nil && entry.sql_prog.exec_mode == .Pipeline
+		case .Sq:
+			plan = stury.sq_plan(entry.sq_prog)
+			avail = stury.sq_avail_callbacks(entry.sq_prog, plan)
 		case .Schema:
 		}
 		inp_o := o^
@@ -790,18 +804,23 @@ repl_eval_cached_entry :: proc(
 			aux             = aux,
 			hooks           = {ctx = &gctx, value_emit = repl_guarded_value_emit if guard_json_out else nil},
 			stats           = inp_stats_ptr,
+			source_file     = inp.disp,
+			slurp           = o.slurp,
 		}
 		switch entry.kind {
-		case .Jq, .Sql:
+		case .Jq, .Sql, .Sq:
 			qres: stury.Query_Result
-			if entry.kind == .Jq {
+			#partial switch entry.kind {
+			case .Jq:
 				qopts.pos = spos
 				qopts.build_config = BUILD_CONFIG
 				qopts.hooks.worker_setup = serve_jq_worker_setup
 				qres = stury.jq_run(entry.jq_prog, inp.raw, inp.sp, repl_emit_collect_cb, col, qopts, balloc)
 				halt_code = qres.halt_code
-			} else {
+			case .Sql:
 				qres = stury.sql_eval(entry.sql_prog, inp.raw, inp.sp, repl_emit_collect_cb, col, qopts, balloc)
+			case .Sq:
+				qres = stury.sq_eval(entry.sq_prog, inp.raw, inp.sp, repl_emit_collect_cb, col, qopts, balloc)
 			}
 			defer stury.query_result_destroy(&qres)
 			qerr = qres.err
@@ -907,7 +926,7 @@ repl_write_preview :: proc(w: io.Writer, preview: []u8, cap_lines: int) {
 @(private = "file")
 REPL_HELP_TEXT :: `REPL commands:
   <filter>             Evaluate filter live against cached input and preview results
-  :mode [jq|sql|jsonpath]  Show or switch query language mode
+  :mode [jq|sql|jsonpath|sq]  Show or switch query language mode
   :raw                 Toggle raw string output (-r)
   :compact             Toggle compact output (-c)
   :filter              Show the last successful filter expression
@@ -1115,26 +1134,10 @@ run_repl :: proc(
 		repl_errf(stderr_w, "stury: error: %s\n", perr, flush = false)
 		return EXIT_USAGE
 	}
-	aux_views := make([dynamic]Input_View, 0, len(o.with_sources), alloc)
-	aux_sources := make([dynamic]engine.Aux_Source, 0, len(o.with_sources), alloc)
-	defer {
-		for &av in aux_views { input_view_release(&av) }
-		delete(aux_views)
-		delete(aux_sources)
-	}
-	for ws in o.with_sources {
-		if ws.path == "-" {
-			repl_errf(stderr_w, "stury: error: --with %s=- cannot read stdin in --repl mode\n", ws.name, flush = false)
-			return EXIT_USAGE
-		}
-		av, aux, acode := load_one_aux_source(o, ws.name, ws.path, ws.has_fmt, ws.spec, ws.framing, nil, false, stderr_w, load_alloc, alloc)
-		if acode != EXIT_OK {
-			return acode
-		}
-		append(&aux_views, av)
-		append(&aux_sources, aux)
-		repl_input_bytes += u64(len(av.data))
-	}
+	loaded_aux, aux_code := cli_load_aux_sources(o, nil, stderr_w, load_alloc, alloc, "cannot read stdin in --repl mode", &repl_input_bytes)
+	if aux_code != EXIT_OK { return aux_code }
+	defer cli_aux_destroy(&loaded_aux)
+	aux_sources := loaded_aux.sources
 
 	aux_names := collect_names(o.with_sources[:], alloc)
 	defer delete(aux_names, alloc)
@@ -1158,7 +1161,7 @@ run_repl :: proc(
 	defer serve_state_destroy(&srv)
 
 	eff_o := o^
-	mode := Repl_Mode.Sql if eff_o.sql else (.Jsonpath if eff_o.jsonpath else .Jq)
+	mode := Repl_Mode.Sq if eff_o.sq else (.Sql if eff_o.sql else (.Jsonpath if eff_o.jsonpath else .Jq))
 	rebuild_cfgs :: proc(eo: ^Options, stderr_is_tty: bool, stderr_w: io.Writer, pcfg, scfg: ^Render_Config, alloc: runtime.Allocator) {
 		render_config_destroy(pcfg, alloc)
 		render_config_destroy(scfg, alloc)
@@ -1327,7 +1330,7 @@ run_repl :: proc(
 					}
 				}
 				if !matched {
-					repl_errf(stderr_w, "stury: repl: unknown mode %q (expected jq, sql, or jsonpath)\n", cmd_arg)
+					repl_errf(stderr_w, "stury: repl: unknown mode %q (expected jq, sql, sq, or jsonpath)\n", cmd_arg)
 					continue
 				}
 				repl_errf(stderr_w, "mode: %s\n", cmd_arg)

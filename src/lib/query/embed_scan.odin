@@ -34,6 +34,7 @@ Scan_Profile :: enum u8 {
 	Css,
 	Jsonpath,
 	Xpath,
+	Sq,
 }
 
 @(private = "file")
@@ -48,6 +49,7 @@ scan_profile_of :: proc "contextless" (tag: string, case_insensitive: bool) -> S
 	case .Css:      return .Css
 	case .Jsonpath: return .Jsonpath
 	case .Xpath:    return .Xpath
+	case .Sq:       return .Sq
 	}
 	return .Generic
 }
@@ -108,20 +110,22 @@ scan_embed_raw_inner :: proc "contextless" (
 		return scan_balanced_sql(src, body_lo, depth_rem), true
 	case .Jq:
 		return scan_balanced_jq(src, body_lo, depth_rem), true
+	case .Sq:
+		return scan_balanced_sq(src, body_lo, depth_rem), true
 	case .Css:
-		return scan_balanced_css(src, body_lo), true
+		return scan_balanced_simple(src, body_lo, {.Quote_Escapes, .Outer_Escapes, .Block_Comments}), true
 	case .Xpath:
-		return scan_balanced_xpath(src, body_lo), true
+		return scan_balanced_simple(src, body_lo, {}), true
 	case .Jsonpath:
-		r := scan_balanced_escaped(src, body_lo)
+		r := scan_balanced_simple(src, body_lo, {.Quote_Escapes})
 		if r.err == .None {
 			r.body_lo, r.body_hi = trim_ascii_ws(src, r.body_lo, r.body_hi)
 		}
 		return r, true
 	case .Generic:
-		return scan_balanced_escaped(src, body_lo), true
+		return scan_balanced_simple(src, body_lo, {.Quote_Escapes}), true
 	}
-	return scan_balanced_escaped(src, body_lo), true
+	return scan_balanced_simple(src, body_lo, {.Quote_Escapes}), true
 }
 
 // Extracts `(tag_lo, tag_hi, body_lo, body_hi)` from a validated `~<lang>{...}` or `~<lang>#{...}#` span `src[lo:hi]`.
@@ -278,42 +282,50 @@ scan_balanced_sql :: proc "contextless" (src: []u8, body_lo: int, depth_rem: int
 // `#...\n` comments respecting `\` line continuations, and recursive nested embeds.
 @(private = "file")
 scan_balanced_jq :: proc "contextless" (src: []u8, body_lo: int, depth_rem: int) -> Embed_Scan_Result {
-	i := body_lo
-	brace_depth := 1
+	close_pos, end_pos, err := scan_jq_delim(src, body_lo, '{', '}', depth_rem, interp_rem = 64)
+	return {body_lo = body_lo, body_hi = close_pos, end_pos = end_pos, err = err}
+}
+
+@(private = "file")
+scan_jq_delim :: proc "contextless" (src: []u8, start_pos: int, open_ch, close_ch: u8, depth_rem, interp_rem: int) -> (close_pos, end_pos: int, err: Embed_Scan_Error) {
+	i := start_pos
+	depth := 1
 	for i < len(src) {
 		c := src[i]
-		switch c {
-		case '{':
-			brace_depth += 1
+		if c == open_ch {
+			depth += 1
 			i += 1
-		case '}':
-			brace_depth -= 1
-			if brace_depth == 0 {
-				return {body_lo = body_lo, body_hi = i, end_pos = i + 1, err = .None}
+		} else if c == close_ch {
+			depth -= 1
+			if depth == 0 {
+				return i, i + 1, .None
 			}
 			i += 1
-		case '"':
-			next_i, serr := scan_jq_string(src, i, depth_rem, interp_rem = 64)
-			if serr != .None {
-				return {body_lo = body_lo, body_hi = next_i, end_pos = next_i, err = serr}
-			}
-			i = next_i
-		case '#':
-			i = skip_jq_comment(src, i)
-		case '~':
-			if next_i, serr, matched := try_scan_nested_embed(src, i, case_insensitive = false, depth_rem = depth_rem); matched {
+		} else {
+			switch c {
+			case '"':
+				next_i, serr := scan_jq_string(src, i, depth_rem, interp_rem)
 				if serr != .None {
-					return {body_lo = body_lo, body_hi = next_i, end_pos = next_i, err = serr}
+					return next_i, next_i, serr
 				}
 				i = next_i
-			} else {
+			case '#':
+				i = skip_jq_comment(src, i)
+			case '~':
+				if next_i, serr, matched := try_scan_nested_embed(src, i, case_insensitive = false, depth_rem = depth_rem); matched {
+					if serr != .None {
+						return next_i, next_i, serr
+					}
+					i = next_i
+				} else {
+					i += 1
+				}
+			case:
 				i += 1
 			}
-		case:
-			i += 1
 		}
 	}
-	return {body_lo = body_lo, body_hi = len(src), end_pos = len(src), err = .Unterminated}
+	return len(src), len(src), .Unterminated
 }
 
 @(private = "file")
@@ -357,7 +369,7 @@ scan_jq_string :: proc "contextless" (src: []u8, quote_pos: int, depth_rem: int,
 				if interp_rem <= 0 {
 					return i + 2, .Depth_Exceeded
 				}
-				next_i, serr := scan_jq_interp(src, i + 2, depth_rem, interp_rem - 1)
+				_, next_i, serr := scan_jq_delim(src, i + 2, '(', ')', depth_rem, interp_rem - 1)
 				if serr != .None {
 					return next_i, serr
 				}
@@ -372,36 +384,70 @@ scan_jq_string :: proc "contextless" (src: []u8, quote_pos: int, depth_rem: int,
 	return len(src), .Unterminated
 }
 
+// Sq profile: `#` line comments, `"..."` (`\"`/`\\` escapes), `'...'` raw strings (`''` escape),
+// `f"..."` / `f'...'` interpolated strings with recursive `{...}` interpolation, `~r/.../flags` and `~g/.../`
+// pattern literals, and recursive nested embeds.
 @(private = "file")
-scan_jq_interp :: proc "contextless" (src: []u8, start_pos: int, depth_rem: int, interp_rem: int) -> (int, Embed_Scan_Error) {
+scan_balanced_sq :: proc "contextless" (src: []u8, body_lo: int, depth_rem: int) -> Embed_Scan_Result {
+	close_pos, end_pos, err := scan_sq_braced(src, body_lo, depth_rem, interp_rem = 65)
+	return {body_lo = body_lo, body_hi = close_pos, end_pos = end_pos, err = err}
+}
+
+@(private = "file")
+scan_sq_braced :: proc "contextless" (src: []u8, start_pos: int, depth_rem: int, interp_rem: int) -> (close_pos: int, end_pos: int, err: Embed_Scan_Error) {
 	i := start_pos
-	paren_depth := 1
+	brace_depth := 1
 	for i < len(src) {
 		c := src[i]
 		switch c {
-		case '(':
-			paren_depth += 1
+		case '{':
+			brace_depth += 1
 			i += 1
-		case ')':
-			paren_depth -= 1
-			if paren_depth == 0 {
-				return i + 1, .None
+		case '}':
+			brace_depth -= 1
+			if brace_depth == 0 {
+				return i, i + 1, .None
 			}
 			i += 1
+		case '#':
+			i = skip_sq_comment(src, i)
 		case '"':
-			next_i, serr := scan_jq_string(src, i, depth_rem, interp_rem)
+			next_i, serr := scan_sq_double_string(src, i)
 			if serr != .None {
-				return next_i, serr
+				return next_i, next_i, serr
 			}
 			i = next_i
-		case '#':
-			i = skip_jq_comment(src, i)
-		case '~':
-			if next_i, serr, matched := try_scan_nested_embed(src, i, case_insensitive = false, depth_rem = depth_rem); matched {
+		case '\'':
+			next_i, serr := scan_sq_raw_string(src, i)
+			if serr != .None {
+				return next_i, next_i, serr
+			}
+			i = next_i
+		case 'f':
+			if i + 1 < len(src) && (src[i + 1] == '"' || src[i + 1] == '\'') &&
+			   (i == start_pos || !is_embed_tag_byte(src[i - 1])) {
+				if interp_rem <= 0 {
+					return i + 2, i + 2, .Depth_Exceeded
+				}
+				next_i, serr := scan_sq_fstring(src, i + 1, depth_rem, interp_rem - 1)
 				if serr != .None {
-					return next_i, serr
+					return next_i, next_i, serr
 				}
 				i = next_i
+			} else {
+				i += 1
+			}
+		case '~':
+			if p_next, p_err, p_ok := try_scan_sq_pattern(src, i, depth_rem, interp_rem); p_ok {
+				if p_err != .None {
+					return p_next, p_next, p_err
+				}
+				i = p_next
+			} else if e_next, e_err, e_ok := try_scan_nested_embed(src, i, case_insensitive = false, depth_rem = depth_rem); e_ok {
+				if e_err != .None {
+					return e_next, e_next, e_err
+				}
+				i = e_next
 			} else {
 				i += 1
 			}
@@ -409,12 +455,158 @@ scan_jq_interp :: proc "contextless" (src: []u8, start_pos: int, depth_rem: int,
 			i += 1
 		}
 	}
+	return len(src), len(src), .Unterminated
+}
+
+@(private = "file")
+skip_sq_comment :: proc "contextless" (src: []u8, pos: int) -> int {
+	i := pos + 1
+	for i < len(src) {
+		if src[i] == '\n' {
+			return i + 1
+		}
+		if src[i] == '\r' && i + 1 < len(src) && src[i + 1] == '\n' {
+			return i + 2
+		}
+		i += 1
+	}
+	return i
+}
+
+@(private = "file")
+scan_sq_double_string :: proc "contextless" (src: []u8, quote_pos: int) -> (int, Embed_Scan_Error) {
+	i := quote_pos + 1
+	for i < len(src) {
+		c := src[i]
+		if c == '"' {
+			return i + 1, .None
+		}
+		if c == '\\' {
+			if i + 1 >= len(src) {
+				return len(src), .Unterminated
+			}
+			i += 2
+			continue
+		}
+		i += 1
+	}
 	return len(src), .Unterminated
 }
 
-// CSS profile: `"..."` / `'...'` with `\` escapes, `/*...*/` comments, and `\`-pair escapes (`\\`, `\}`).
 @(private = "file")
-scan_balanced_css :: proc "contextless" (src: []u8, body_lo: int) -> Embed_Scan_Result {
+scan_sq_raw_string :: proc "contextless" (src: []u8, quote_pos: int) -> (int, Embed_Scan_Error) {
+	i := quote_pos + 1
+	for i < len(src) {
+		if src[i] == '\'' {
+			if i + 1 < len(src) && src[i + 1] == '\'' {
+				i += 2
+				continue
+			}
+			return i + 1, .None
+		}
+		i += 1
+	}
+	return len(src), .Unterminated
+}
+
+@(private = "file")
+scan_sq_fstring :: proc "contextless" (src: []u8, quote_pos: int, depth_rem: int, interp_rem: int) -> (int, Embed_Scan_Error) {
+	quote := src[quote_pos]
+	i := quote_pos + 1
+	for i < len(src) {
+		c := src[i]
+		if quote == '"' && c == '\\' {
+			if i + 1 >= len(src) {
+				return len(src), .Unterminated
+			}
+			i += 2
+			continue
+		}
+		if c == quote {
+			if quote == '\'' && i + 1 < len(src) && src[i + 1] == '\'' {
+				i += 2
+				continue
+			}
+			return i + 1, .None
+		}
+		if c == '{' {
+			if i + 1 < len(src) && src[i + 1] == '{' {
+				i += 2
+				continue
+			}
+			if interp_rem <= 0 {
+				return i + 1, .Depth_Exceeded
+			}
+			_, next_i, serr := scan_sq_braced(src, i + 1, depth_rem, interp_rem - 1)
+			if serr != .None {
+				return next_i, serr
+			}
+			i = next_i
+			continue
+		}
+		if c == '}' && i + 1 < len(src) && src[i + 1] == '}' {
+			i += 2
+			continue
+		}
+		i += 1
+	}
+	return len(src), .Unterminated
+}
+
+// `~r/.../flags` regex, `~g/.../` glob, and `~p{...}` structural pattern literals.
+@(private = "file")
+try_scan_sq_pattern :: proc "contextless" (src: []u8, tilde_pos, depth_rem, interp_rem: int) -> (end_pos: int, err: Embed_Scan_Error, matched: bool) {
+	if tilde_pos + 2 >= len(src) {
+		return 0, .None, false
+	}
+	kind := src[tilde_pos + 1]
+	if kind == 'p' && src[tilde_pos + 2] == '{' {
+		if interp_rem <= 0 {
+			return tilde_pos + 3, .Depth_Exceeded, true
+		}
+		_, end, serr := scan_sq_braced(src, tilde_pos + 3, depth_rem, interp_rem - 1)
+		return end, serr, true
+	}
+	if (kind != 'r' && kind != 'g') || src[tilde_pos + 2] != '/' {
+		return 0, .None, false
+	}
+	i := tilde_pos + 3
+	for i < len(src) {
+		c := src[i]
+		if c == '\\' {
+			if i + 1 >= len(src) {
+				return len(src), .Unterminated, true
+			}
+			i += 2
+			continue
+		}
+		if c == '/' {
+			i += 1
+			if kind == 'r' {
+				for i < len(src) && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z')) {
+					i += 1
+				}
+			}
+			return i, .None, true
+		}
+		i += 1
+	}
+	return len(src), .Unterminated, true
+}
+
+@(private = "file")
+Simple_Scan_Flag :: enum u8 {
+	Quote_Escapes,  // `\` escapes next byte inside `"..."` / `'...'`
+	Outer_Escapes,  // `\` escapes next byte outside quotes (CSS `\}`, `\\`)
+	Block_Comments, // non-nested `/* ... */` block comments (CSS)
+}
+
+@(private = "file")
+Simple_Scan_Flags :: bit_set[Simple_Scan_Flag; u8]
+
+// Shared balanced-brace scanner for CSS, XPath, JSONPath, and generic fallback embeds.
+@(private = "file")
+scan_balanced_simple :: proc "contextless" (src: []u8, body_lo: int, flags: Simple_Scan_Flags) -> Embed_Scan_Result {
 	i := body_lo
 	brace_depth := 1
 	for i < len(src) {
@@ -430,12 +622,12 @@ scan_balanced_css :: proc "contextless" (src: []u8, body_lo: int) -> Embed_Scan_
 			}
 			i += 1
 		case '\\':
-			i += 2 if i + 1 < len(src) else 1
+			i += 2 if (.Outer_Escapes in flags && i + 1 < len(src)) else 1
 		case '"', '\'':
 			i += 1
 			closed := false
 			for i < len(src) {
-				if src[i] == '\\' {
+				if .Quote_Escapes in flags && src[i] == '\\' {
 					i += 2 if i + 1 < len(src) else 1
 					continue
 				}
@@ -450,7 +642,7 @@ scan_balanced_css :: proc "contextless" (src: []u8, body_lo: int) -> Embed_Scan_
 				return {body_lo = body_lo, body_hi = len(src), end_pos = len(src), err = .Unterminated}
 			}
 		case '/':
-			if i + 1 < len(src) && src[i + 1] == '*' {
+			if .Block_Comments in flags && i + 1 < len(src) && src[i + 1] == '*' {
 				i += 2
 				closed := false
 				for i + 1 < len(src) {
@@ -466,86 +658,6 @@ scan_balanced_css :: proc "contextless" (src: []u8, body_lo: int) -> Embed_Scan_
 				}
 			} else {
 				i += 1
-			}
-		case:
-			i += 1
-		}
-	}
-	return {body_lo = body_lo, body_hi = len(src), end_pos = len(src), err = .Unterminated}
-}
-
-// XPath 1.0 profile: `"..."` and `'...'` raw strings (no backslash escapes).
-@(private = "file")
-scan_balanced_xpath :: proc "contextless" (src: []u8, body_lo: int) -> Embed_Scan_Result {
-	i := body_lo
-	brace_depth := 1
-	for i < len(src) {
-		c := src[i]
-		switch c {
-		case '{':
-			brace_depth += 1
-			i += 1
-		case '}':
-			brace_depth -= 1
-			if brace_depth == 0 {
-				return {body_lo = body_lo, body_hi = i, end_pos = i + 1, err = .None}
-			}
-			i += 1
-		case '"', '\'':
-			i += 1
-			closed := false
-			for i < len(src) {
-				if src[i] == c {
-					i += 1
-					closed = true
-					break
-				}
-				i += 1
-			}
-			if !closed {
-				return {body_lo = body_lo, body_hi = len(src), end_pos = len(src), err = .Unterminated}
-			}
-		case:
-			i += 1
-		}
-	}
-	return {body_lo = body_lo, body_hi = len(src), end_pos = len(src), err = .Unterminated}
-}
-
-// JSONPath & fallback profile: `"..."` and `'...'` with backslash escapes.
-@(private = "file")
-scan_balanced_escaped :: proc "contextless" (src: []u8, body_lo: int) -> Embed_Scan_Result {
-	i := body_lo
-	brace_depth := 1
-	for i < len(src) {
-		c := src[i]
-		switch c {
-		case '{':
-			brace_depth += 1
-			i += 1
-		case '}':
-			brace_depth -= 1
-			if brace_depth == 0 {
-				return {body_lo = body_lo, body_hi = i, end_pos = i + 1, err = .None}
-			}
-			i += 1
-		case '"', '\'':
-			i += 1
-			closed := false
-			for i < len(src) {
-				if src[i] == '\\' {
-					i += 2 if i + 1 < len(src) else 1
-					continue
-				}
-				if src[i] == c {
-					i += 1
-					closed = true
-					break
-				}
-				i += 1
-			}
-			if !closed {
-				return {body_lo = body_lo, body_hi = len(src), end_pos = len(src), err = .Unterminated}
 			}
 		case:
 			i += 1

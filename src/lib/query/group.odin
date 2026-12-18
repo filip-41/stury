@@ -115,8 +115,10 @@ runs_by :: proc(h: ^Heap, v: Value, keys: Value, pick: Run_Pick, coll := JSON_OR
 	xs, ks := keyed(h, v, keys, move) or_return
 	defer release(h, xs)
 	defer release(h, ks)
-	if fast_res, fast_ok := runs_by_strings(h, xs, &ks, pick) or_return; fast_ok {
-		return fast_res, .Ok
+	if !coll.temporal {
+		if fast_res, fast_ok := runs_by_strings(h, xs, &ks, pick) or_return; fast_ok {
+			return fast_res, .Ok
+		}
 	}
 	alloc, items := heap_allocator(h), items_of(xs)
 	ties := make([]bool, len(items), alloc)

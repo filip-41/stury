@@ -30,20 +30,20 @@ format_time :: proc(h: ^query.Heap, tm, format: query.Value, zones: Zones, local
 		at := instant_of(h, tm, zones, local) or_return
 		lay = {civil = at.civil, zone = at.zone if local else lay.zone, secs = at.secs}
 	} else if query.type_of(tm) != .Array {
-		return query.NULL, fail_time(h, .Types, .Datetime, tm)
+		return query.NULL, query.fail_time(h, .Types, .Datetime, tm)
 	}
 	if !query.is_text(format) {
-		return query.NULL, fail_time(h, .Types, .Format, format)
+		return query.NULL, query.fail_time(h, .Types, .Format, format)
 	}
 	if !query.is_number(tm) {
 		c, ok := civil_of_array(h, tm) or_return
 		if !ok {
-			return query.NULL, fail_time(h, .Types, .Datetime, tm)
+			return query.NULL, query.fail_time(h, .Types, .Datetime, tm)
 		}
 		if local {
 			t, z, found := local_instant(zones, c)
 			if !found {
-				return query.NULL, fail_time(h, .Types, .Datetime, tm)
+				return query.NULL, query.fail_time(h, .Types, .Datetime, tm)
 			}
 			lay.zone, lay.secs = z, t
 			lay.civil, _ = civil_of_seconds(t + z.offset)
@@ -64,7 +64,7 @@ format_time :: proc(h: ^query.Heap, tm, format: query.Value, zones: Zones, local
 		return query.NULL, query.fail_memory(h)
 	}
 	if (len(out) == 0 && len(f) > 0) || len(out) >= lay.limit {
-		return query.NULL, fail_time(h, .Range, .Failure, format)
+		return query.NULL, query.fail_time(h, .Range, .Failure, format)
 	}
 	return query.text_value(h, string(out[:]))
 }

@@ -865,6 +865,64 @@ avail_callbacks_ignored_hints_and_explain :: proc(t: ^testing.T) {
 		})
 		testing.expect(t, d.kind != .Spine_Parallel)
 	}
+
+	// 5b. Bounded non-negative `tape.Slice` in a split/fold prefix is declined too: the record-path
+	// walkers executors use only walk `Name`/`Index` (see `prefix_step_is_static_nonneg`).
+	{
+		bounded := [1]tape.Step{tape.Slice{lo = 1, hi = 3}}
+		p_split := query.Plan{
+			main = {mode = .Whole},
+			hints = {
+				split = {kind = .Stream, prefix = bounded[:]},
+			},
+		}
+		d_split := engine.decide(&p_split, json.Spec.Json, .Single, {
+			runner      = runner,
+			input_bytes = 1 << 20,
+		})
+		testing.expect(t, d_split.kind != .Spine_Parallel)
+
+		p_fold := query.Plan{
+			main = {mode = .Whole},
+			hints = {
+				fold = {kind = .Count, source = .Array_Prefix, prefix = bounded[:]},
+			},
+		}
+		d_fold := engine.decide(&p_fold, json.Spec.Json, .Single, {
+			runner          = runner,
+			input_bytes     = 1 << 20,
+			avail_callbacks = {.Specified, .Emit_Total},
+		})
+		testing.expect(t, d_fold.kind != .Fold)
+	}
+
+	// 6. Routing follows plan hints and supplied callbacks, not the frontend or format identity:
+	// the same synthetic `.Collect` hint routes identically for JSON5 and JSONC specs.
+	{
+		items := [1]tape.Step{tape.Name("items")}
+		p := query.Plan{
+			main = {mode = .Whole},
+			hints = {
+				split = {kind = .Collect, prefix = items[:], has_each = false, has_tail = false},
+			},
+		}
+		for sp in ([2]engine.Spec{json.Spec.Json5, json.Spec.Jsonc}) {
+			d_ok := engine.decide(&p, sp, .Single, {
+				runner          = runner,
+				input_bytes     = 1 << 20,
+				avail_callbacks = {.Specified, .Eval_Each, .Spine_Collect},
+			})
+			testing.expect_value(t, d_ok.kind, engine.Route_Kind.Spine_Parallel)
+
+			d_no := engine.decide(&p, sp, .Single, {
+				runner          = runner,
+				input_bytes     = 1 << 20,
+				avail_callbacks = {.Specified, .Eval_Each},
+			})
+			testing.expect(t, d_no.kind != .Spine_Parallel)
+			testing.expect(t, .Hint_No_Spine_Collect in d_no.whys)
+		}
+	}
 }
 
 @(test)

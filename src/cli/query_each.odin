@@ -101,6 +101,8 @@ run_null_input :: proc(
 		if ee == .None && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline {
 			_, ee = stury.session_finish_sql_pipeline(worker, emit, disp)
 		}
+	case .Sq:
+		ee = stury.session_eval_sq_value(worker, query.NULL, false, meta, emit)
 	}
 	if o.explain_analyze {
 		stats := engine.Exec_Stats{

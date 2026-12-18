@@ -95,6 +95,9 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 	for i in 0 ..< ins_n {
 		raw_val := d.inserted_members[i].value if is_obj else d.inserted_elems[i].value
 		raw_at := d.inserted_members[i].at if is_obj else d.inserted_elems[i].at
+		if inserted_has_comment(cx, raw_val) {
+			return edit.refuse(.Unspellable_Value, "a comment on an inserted value cannot be spelled inside a YAML flow collection")
+		}
 		t := trim_break(spell_inserted_value(cx, raw_val) or_return)
 		ft := flow_text(cx, c, t, shape_text(cx, t)) or_return
 		if is_obj {

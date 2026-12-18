@@ -1,9 +1,7 @@
 package jq
 
-import "base:runtime"
 import "core:math"
 import "core:strings"
-import "core:unicode/utf8"
 import "stury:lib/base/spell"
 import "stury:lib/query"
 
@@ -80,11 +78,11 @@ format_value :: proc(m: ^Machine, name: string, v: query.Value) -> (res: query.V
 	s := query.text_of(t)
 	switch name {
 	case "html":
-		return escape_html(h, s)
+		return query.html_escape(h, s)
 	case "uri":
-		return query.percent_encode(h, s, "-_.~")
+		return query.uri_encode(h, s)
 	case "urid":
-		x, ok := decode_uri_utf8(h, s) or_return
+		x, ok := query.uri_decode(h, s) or_return
 		if !ok {
 			return query.NULL, raise_typed(m, t, " is not a valid uri encoding")
 		}
@@ -117,68 +115,6 @@ base_fault_text :: proc(fault: query.Decode_Fault, base: string) -> string {
 		return " trailing base64 byte found"
 	}
 	return " is not valid base64 data" if base == "base64" else " is not valid base32 data"
-}
-
-// Percent-decodes `s` and rejects invalid UTF-8 byte sequences, matching jq 1.8.2's `@urid`.
-@(private = "file")
-decode_uri_utf8 :: proc(h: ^query.Heap, s: string) -> (res: query.Value, ok: bool, status: query.Status) {
-	out, aerr := make([dynamic]u8, 0, len(s), query.heap_allocator(h))
-	if aerr != nil {
-		return query.NULL, false, query.fail(h, .Memory, .None)
-	}
-	defer delete(out)
-	raw := transmute([]u8)s
-	for i := 0; i < len(raw); {
-		b := raw[i]
-		if b == '%' {
-			if i + 2 >= len(raw) {
-				return query.NULL, false, .Ok
-			}
-			hi := spell.HEX_NIBBLE[raw[i + 1]]
-			lo := spell.HEX_NIBBLE[raw[i + 2]]
-			if (hi | lo) & 0xF0 != 0 {
-				return query.NULL, false, .Ok
-			}
-			b = (hi << 4) | lo
-			i += 3
-		} else {
-			i += 1
-		}
-		if _, err := append(&out, b); err != nil {
-			return query.NULL, false, query.fail(h, .Memory, .None)
-		}
-	}
-	decoded := string(out[:])
-	if !utf8.valid_string(decoded) {
-		return query.NULL, false, .Ok
-	}
-	v := query.text_value(h, decoded) or_return
-	return v, true, .Ok
-}
-
-@(private = "file")
-escape_html :: proc(h: ^query.Heap, s: string) -> (query.Value, query.Status) {
-	out, aerr := make([dynamic]u8, 0, len(s), query.heap_allocator(h))
-	if aerr != nil {
-		return query.NULL, query.fail(h, .Memory, .None)
-	}
-	defer delete(out)
-	for c in transmute([]u8)s {
-		err: runtime.Allocator_Error
-		switch c {
-		case '<':  _, err = append(&out, "&lt;")
-		case '>':  _, err = append(&out, "&gt;")
-		case '&':  _, err = append(&out, "&amp;")
-		case '\'': _, err = append(&out, "&apos;")
-		case '"':  _, err = append(&out, "&quot;")
-		case 0:    _, err = append(&out, `\0`)
-		case:      _, err = append(&out, c)
-		}
-		if err != nil {
-			return query.NULL, query.fail(h, .Memory, .None)
-		}
-	}
-	return query.text_value(h, string(out[:]))
 }
 
 @(private = "file")

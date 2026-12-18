@@ -64,20 +64,7 @@ v_length :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) 
 	case .False, .True:
 		return query.NULL, raise_typed(m, x, " has no length")
 	case .Number:
-		negative := query.compare_numbers(m.h, x, query.int_value(0)) < 0
-		if m.h.err.kind != .None {
-			return query.NULL, .Error
-		}
-		if negative {
-			return query.num_neg(m.h, x)
-		}
-		if x.kind != .Int && x.kind != .Big {
-			f := query.as_f64(x)
-			if f == 0 && math.sign_bit(f) {
-				return query.double_value(0.0), .Ok
-			}
-		}
-		return query.retain(x), .Ok
+		return query.num_abs(m.h, x)
 	case .String:
 		return query.int_value(i64(query.codepoint_count_of(x))), .Ok
 	case .Bytes:
@@ -571,6 +558,6 @@ round_even :: proc(a: f64) -> f64 {
 // bsearch: the index of the target in the sorted input, or minus one minus where it would go.
 @(private)
 v_bsearch :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -> (res: query.Value, status: query.Status) {
-	at := search_sorted(m.h, x, args[0]) or_return
+	at := query.search_sorted(m.h, x, args[0]) or_return
 	return query.int_value(at), .Ok
 }

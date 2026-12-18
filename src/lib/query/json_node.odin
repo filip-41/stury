@@ -59,7 +59,7 @@ write_node_json :: proc(h: ^Heap, out: ^[dynamic]u8, d: ^Doc_Block, root: tape.N
 			put_byte(h, out, '[') or_return
 			return small_stack_push(h, st, Node_Frame{next = at + 1, end = at + tape.Node_Index(t.n), first = true})
 		}
-		c, p, cerr := tape.children(reader(d), at, h.allocator)
+		c, p, cerr := tape.children(reader(d), at, heap_allocator(h))
 		if cerr != nil {
 			return fail_memory(h)
 		}

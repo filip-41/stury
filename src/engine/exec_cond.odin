@@ -3,6 +3,7 @@ package engine
 import "base:intrinsics"
 import "base:runtime"
 import "core:bytes"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -320,6 +321,66 @@ find_object_member_ci :: proc(doc: ^tape.Document, obj: tape.Node_Index, name: s
 	return
 }
 
+@(private)
+resolve_static_path :: #force_inline proc(
+	doc: ^tape.Document,
+	path: []tape.Step,
+	dups: tape.Duplicates,
+	allow_neg_index := false,
+	null_propagates := false,
+	ci := false,
+	strict_columns := false,
+	alloc := context.allocator,
+) -> (node: tape.Node_Index, pres: tape.Presence, is_null: bool) {
+	r := tape.Reader{doc = doc}
+	node, pres = tape.root(r)
+	if pres != .Found {
+		return node, pres, false
+	}
+	for step in path {
+		if null_propagates && doc.nodes[node].kind == .Null {
+			return node, .Found, true
+		}
+		next: tape.Node_Index
+		p: tape.Presence
+		switch s in step {
+		case tape.Name:
+			next, p = tape.member(r, node, string(s), dups)
+		case tape.Index:
+			if !allow_neg_index && s < 0 {
+				return node, .Wrong_Kind, false
+			}
+			next, p = tape.element(r, node, int(s))
+		case tape.All, tape.Slice, tape.Descend:
+			return node, .Wrong_Kind, false
+		}
+		switch p {
+		case .Found:
+			node = next
+		case .Missing:
+			if ci && doc.partial == nil {
+				if step_name, is_n := step.(tape.Name); is_n {
+					if ci_next, ci_ok := find_object_member_ci(doc, node, string(step_name), dups, alloc); ci_ok {
+						node = ci_next
+						continue
+					}
+					if strict_columns {
+						return node, .Wrong_Kind, false
+					}
+					return node, .Found if null_propagates else .Missing, null_propagates
+				}
+			}
+			if strict_columns || ci {
+				return node, .Wrong_Kind, false
+			}
+			return node, .Found if null_propagates else .Missing, null_propagates
+		case .Wrong_Kind, .Not_Loaded:
+			return next, p, false
+		}
+	}
+	return node, .Found, false
+}
+
 @(private = "file")
 resolve_simple_path :: #force_inline proc(
 	doc: ^tape.Document,
@@ -330,61 +391,21 @@ resolve_simple_path :: #force_inline proc(
 	if len(doc.nodes) == 0 || doc.format == nil || .Binary in doc.format.caps || doc.format.dups == .Group {
 		return 0, false, false, .None, false
 	}
-	r := tape.Reader{doc = doc}
-	cur = tape.ROOT
-	for step in cmp.path {
-		if is_null {
-			break
-		}
-		k := doc.nodes[cur].kind
-		if k == .Null {
-			is_null = true
-			break
-		}
-		next: tape.Node_Index
-		p: tape.Presence
-		switch s in step {
-		case tape.Name:
-			if k != .Object {
-				return 0, false, true, .None, true
-			}
-			next, p = tape.member(r, cur, string(s), dups)
-		case tape.Index:
-			if k != .Array {
-				return 0, false, true, .None, true
-			}
-			next, p = tape.element(r, cur, int(s))
-		case tape.All, tape.Slice, tape.Descend:
-			return 0, false, true, .None, true
-		}
-		switch p {
-		case .Found:
-			cur = next
-		case .Missing:
-			if cmp.ci && doc.partial == nil {
-				if step_name, is_n := step.(tape.Name); is_n {
-					if ci_next, ci_ok := find_object_member_ci(doc, cur, string(step_name), dups, alloc); ci_ok {
-						cur = ci_next
-						continue
-					}
-					if cmp.strict_columns {
-						return 0, false, true, .None, true
-					}
-					is_null = true
-					continue
-				}
-			}
-			if cmp.strict_columns || cmp.ci {
-				return 0, false, true, .None, true
-			}
-			is_null = true
-		case .Wrong_Kind:
-			return 0, false, true, .None, true
-		case .Not_Loaded:
-			return 0, false, false, .Tainted, true
-		}
+	node, pres, null_hit := resolve_static_path(
+		doc, cmp.path, dups,
+		allow_neg_index = true,
+		null_propagates = true,
+		ci = cmp.ci,
+		strict_columns = cmp.strict_columns,
+		alloc = alloc,
+	)
+	switch pres {
+	case .Found:      return node, null_hit, false, .None, true
+	case .Missing:    return node, true, false, .None, true
+	case .Wrong_Kind: return 0, false, true, .None, true
+	case .Not_Loaded: return 0, false, false, .Tainted, true
 	}
-	return cur, is_null, false, .None, true
+	return 0, false, true, .None, true
 }
 
 @(private = "file")
@@ -590,48 +611,36 @@ compare_escaped_str :: #force_no_inline proc(doc: ^tape.Document, cur: tape.Node
 	return compare_ord_op(query.compare_bytes(transmute([]u8)s, transmute([]u8)lit_s), 0, op), true
 }
 
+// Plain integer tokens that overflowed `u64` decode as `.Float`; callers defer to exact big-int handling.
+@(private)
+is_overflowed_int_float :: #force_inline proc(doc: ^tape.Document, node: tape.Node_Index, num: spell.Number) -> bool {
+	if num.kind != .Float || (doc.format != nil && .Binary in doc.format.caps) {
+		return false
+	}
+	form, _ := tape.number_form(doc, node)
+	return form.frac_digits == 0 && !form.exponent && !form.point && form.kind == 0
+}
+
 // Compares a number node against a numeric literal, returning -1, 0, 1, or `ok = false` for wide/NaN/big-int cases.
 @(private = "file")
 compare_number_node_literal :: #force_inline proc(doc: ^tape.Document, cur: tape.Node_Index, lit: query.Value) -> (res: int, ok: bool) {
 	num, nok := tape.node_number(doc, cur)
-	if !nok { return 0, false }
-	if num.kind == .Float && (doc.format == nil || .Binary not_in doc.format.caps) {
-		// Plain integer tokens that overflowed `u64` decode as `.Float`; defer to exact big-int comparison.
-		form, _ := tape.number_form(doc, cur)
-		if form.frac_digits == 0 && !form.exponent && !form.point && form.kind == 0 {
-			return 0, false
-		}
+	if !nok || num.kind == .Wide { return 0, false }
+	if num.kind == .Float {
+		f := transmute(f64)num.bits
+		if f != f || is_overflowed_int_float(doc, cur, num) { return 0, false }
 	}
+	lit_num: spell.Number
 	if lit.kind == .Double {
-		lit_f := lit.f
-		if lit_f != lit_f { return 0, false }
-		#partial switch num.kind {
-		case .Int:
-			return -query.int_against_double(lit_f, i64(num.bits)), true
-		case .Float:
-			f := transmute(f64)num.bits
-			if f != f { return 0, false }
-			return int(f > lit_f) - int(f < lit_f), true
-		}
-		return 0, false
+		if lit.f != lit.f { return 0, false }
+		lit_num = {kind = .Float, bits = transmute(u64)lit.f}
+	} else {
+		lit_i, lok := lit.i, true
+		if lit.kind != .Int { lit_i, lok = query.as_i64(lit) }
+		if !lok { return 0, false }
+		lit_num = {kind = .Int, bits = u64(lit_i)}
 	}
-	lit_i, lok := lit.i, true
-	if lit.kind != .Int { lit_i, lok = query.as_i64(lit) }
-	if lok {
-		#partial switch num.kind {
-		case .Int:
-			ni := i64(num.bits)
-			return int(ni > lit_i) - int(ni < lit_i), true
-		case .Uint:
-			if lit_i < 0 { return 1, true }
-			return int(num.bits > u64(lit_i)) - int(num.bits < u64(lit_i)), true
-		case .Float:
-			f := transmute(f64)num.bits
-			if f != f { return 0, false }
-			return query.int_against_double(f, lit_i), true
-		}
-	}
-	return 0, false
+	return query.compare_spell_numbers(num, lit_num), true
 }
 
 @(private = "file")

@@ -167,7 +167,7 @@ decide_file_route :: proc(
 	ropts := route_opts_for(o, cfg, sh, plan, sp, runner, file_count, input_bytes, total_files, disable_direct_extra, par_tabular_ok)
 	dec = engine.decide(plan, sp, eff_fr, ropts)
 	if e, ok := engine.entry_of_spec(sp); ok && eff_fr == .Single && !o.seq {
-		keep_single := (.Concat_Try_Single in e.caps && !o.skip_bad) ||
+		keep_single := o.sq || (.Concat_Try_Single in e.caps && !o.skip_bad) ||
 			dec.kind == .Spine_Parallel ||
 			dec.kind == .Conditional_Whole ||
 			dec.kind == .Projection_Direct ||
@@ -253,6 +253,9 @@ eval_session_value_owned :: proc(
 		query.release(&worker.h, val)
 	case .Sql:
 		ee = stury.session_eval_sql_value(worker, val, is_framed, meta, emit)
+		query.release(&worker.h, val)
+	case .Sq:
+		ee = stury.session_eval_sq_value(worker, val, is_framed, meta, emit)
 		query.release(&worker.h, val)
 	case .Jq:
 		ee = stury.session_run_jq_value(worker, &worker.run, val, meta, emit, true)

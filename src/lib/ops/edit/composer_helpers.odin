@@ -320,8 +320,11 @@ base_delta_status :: proc "contextless" (d: ^Container_Delta, key: string, idx: 
 	if d == nil {
 		return false, "", false
 	}
+	if slice.contains(d.deleted_indices[:], idx) {
+		return true, "", false
+	}
 	if !is_obj {
-		return slice.contains(d.deleted_indices[:], idx), "", false
+		return false, "", false
 	}
 	if slice.contains(d.deleted_keys[:], key) {
 		return true, "", false

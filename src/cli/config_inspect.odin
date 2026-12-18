@@ -306,6 +306,7 @@ emit_cfg_defaults :: proc(em: ^Cfg_Emitter, d: ^Compiled_Defaults) {
 	if d.has_max_steps { cfg_emit_u64(em, "max_steps", d.max_steps) }
 	if d.has_max_nodes { cfg_emit_u64(em, "max_nodes", u64(d.max_nodes)) }
 	if d.has_expansion_limit { cfg_emit_u64(em, "expansion_limit", d.expansion_limit) }
+	if d.has_sq_shadowing_keywords { cfg_emit_str(em, "sq_shadowing_keywords", SQ_SHADOWING_CHOICES[int(d.sq_shadowing_keywords)]) }
 }
 
 @(private = "file", optimization_mode = "favor_size")

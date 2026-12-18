@@ -36,7 +36,7 @@ plan_has_uri_aux :: proc "contextless" (plan: ^query.Plan) -> bool {
 		return false
 	}
 	for a in plan.aux {
-		if a.is_uri {
+		if a.is_uri || a.path != "" {
 			return true
 		}
 	}
@@ -45,6 +45,20 @@ plan_has_uri_aux :: proc "contextless" (plan: ^query.Plan) -> bool {
 
 @(private = "file", rodata)
 DEFAULT_MOD_SEARCH := [3]string{"~/.jq", "$ORIGIN/../lib/jq", "$ORIGIN/../lib"}
+
+@(private = "file")
+Embed_Warning_Ctx :: struct {
+	stderr_w: io.Writer,
+	disp:     string,
+}
+
+@(private = "file")
+cli_embed_warning_cb :: proc(data: rawptr, lang: query.Embed_Lang, line, col: int, message: string) {
+	if data == nil { return }
+	ctx := (^Embed_Warning_Ctx)(data)
+	if ctx.stderr_w.procedure == nil { return }
+	fmt.wprintf(ctx.stderr_w, "stury: %s warning (%s): %d:%d: %s\n", query.embed_lang_name(lang), ctx.disp, line, col, message)
+}
 
 @(private)
 collect_names :: proc(items: []$T, alloc: runtime.Allocator) -> []string {
@@ -134,7 +148,12 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 		search_list = resolved_dirs[:]
 	}
 	mods := jq.Modules{loader = {read = mod_read_hook, parse_json = engine.parse_json_hook}, search = search_list, origin = origin_dir, jq_origin = exe_dir, home = home_dir}
-	embed_reg := stury.embed_registry()
+	embed_reg := stury.embed_registry(o.sq_shadowing_keywords)
+	ew_ctx := Embed_Warning_Ctx{stderr_w = stderr_w, disp = disp}
+	if stderr_w.procedure != nil {
+		embed_reg.warning_cb = cli_embed_warning_cb
+		embed_reg.warning_data = &ew_ctx
+	}
 	p, errs := jq.compile(filter_text, {variables = var_names[:], modules = mods, embed = &embed_reg}, alloc)
 	if len(errs) > 0 {
 		defer jq.destroy_program(p)
@@ -335,6 +354,12 @@ compile_sql_cmd :: proc(
 	vis_vars := collect_names(o.vars[:], alloc)
 	defer delete(vis_vars, alloc)
 
+	embed_reg := stury.embed_registry(o.sq_shadowing_keywords)
+	ew_ctx := Embed_Warning_Ctx{stderr_w = stderr_w, disp = sql_disp}
+	if stderr_w.procedure != nil {
+		embed_reg.warning_cb = cli_embed_warning_cb
+		embed_reg.warning_data = &ew_ctx
+	}
 	cerr: query.Compile_Error
 	prog, cerr = stury.sql_compile(sql_src, {
 		max_depth         = int(o.budget.depth),
@@ -342,6 +367,7 @@ compile_sql_cmd :: proc(
 		visible_vars      = vis_vars,
 		permissive        = o.null_missing_columns,
 		allow_main_tables = allow_main_tables,
+		embed             = &embed_reg,
 	}, alloc)
 	defer query.destroy_compile_error(&cerr)
 	if cerr.kind != .None {
@@ -350,6 +376,61 @@ compile_sql_cmd :: proc(
 		return nil, false, EXIT_COMPILE
 	}
 	return prog, true, EXIT_OK
+}
+
+
+@(private)
+compile_sq_cmd :: proc(
+	o: ^Options,
+	src_opt: Maybe(string),
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	default_src := "input",
+	ci_rep: ^CI_Report = nil,
+	stdin_override: Maybe([]u8) = nil,
+) -> (prog: ^stury.Sq_Program, ok: bool, code: int) {
+	sq_src, sq_raw, sq_disp, sq_owned, lok := load_program_source(src_opt, o.from_file, default_src, "<sq>", stderr_w, alloc, stdin_override)
+	if !lok { return nil, false, EXIT_USAGE }
+	defer if sq_owned { delete(sq_raw, alloc) }
+
+	implicit_mode: stury.Sq_Body_Kind = .Expr
+	if o.command == .Check {
+		implicit_mode = .Check
+	} else if o.command == .Edit {
+		implicit_mode = .Update
+	}
+	p, cerr, cmsg := stury.sq_compile(sq_src, {
+		max_depth     = int(o.budget.depth),
+		shadow_policy = o.sq_shadowing_keywords,
+		implicit_mode = implicit_mode,
+	}, alloc)
+	if cerr != .None {
+		if ci_rep != nil {
+			_ = ci_report_push(ci_rep, {
+				code       = "filter.compile",
+				rule_name  = "Filter compile error",
+				level      = .Error,
+				file       = sq_disp,
+				detail_key = cmsg,
+				message    = cmsg,
+				exit_code  = EXIT_COMPILE,
+			})
+		} else if stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: sq error (%s): %s\n", sq_disp, cmsg)
+		}
+		if cmsg != "" { delete(cmsg, alloc) }
+		stury.sq_destroy(p)
+		return nil, false, EXIT_COMPILE
+	}
+	if stderr_w.procedure != nil {
+		for w in stury.sq_warnings(p) {
+			fmt.wprintf(stderr_w, "stury: sq warning (%s): %d:%d: %s\n", sq_disp, w.line, w.col, w.message)
+		}
+		if stury.sq_uses_inputs(p) && !o.slurp && !o.null_input {
+			fmt.wprintf(stderr_w, "stury: sq warning (%s): 'inputs' is empty without -s/--slurp\n", sq_disp)
+		}
+	}
+	return p, true, EXIT_OK
 }
 
 @(private)

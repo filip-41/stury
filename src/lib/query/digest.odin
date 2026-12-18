@@ -1,13 +1,12 @@
-package jq
+package query
 
 import "core:crypto/legacy/md5"
 import "core:crypto/legacy/sha1"
 import "core:crypto/sha2"
 import hashing "core:hash"
-import "stury:lib/query"
 
-// Pure-Odin digests (SHA-1, SHA-256, SHA-512, MD5, RFC 2104 HMAC, IEEE CRC-32) as lowercase hex, and UUID formatting.
-// Uses leaf `core:crypto/*` packages directly rather than `core:crypto/hash` so linking `jq` brings in no
+// Pure-Odin digests (SHA-1, SHA-256, SHA-512, MD5, RFC 2104 HMAC, IEEE CRC-32) as lowercase hex.
+// Uses leaf `core:crypto/*` packages directly rather than `core:crypto/hash` so linking query brings in no
 // `core:os` or WASI `fd_*` imports and stays `freestanding_wasm32` clean.
 
 Digest :: enum u8 {
@@ -20,12 +19,9 @@ Digest :: enum u8 {
 @(private = "file")
 MOST_DIGEST :: 64
 
-@(private = "file")
-HEX_DIGITS :: "0123456789abcdef"
-
 // The digest of the bytes of `s` by `kind`, as hex.
 @(require_results)
-digest_hex :: proc(h: ^query.Heap, s: string, kind: Digest) -> (res: query.Value, status: query.Status) {
+digest_hex :: proc(h: ^Heap, s: string, kind: Digest) -> (res: Value, status: Status) {
 	data := transmute([]u8)s
 	buf: [MOST_DIGEST]u8
 	n: int
@@ -55,12 +51,12 @@ digest_hex :: proc(h: ^query.Heap, s: string, kind: Digest) -> (res: query.Value
 		md5.final(&ctx, buf[:md5.DIGEST_SIZE])
 		n = md5.DIGEST_SIZE
 	}
-	return query.encode_hex(h, string(buf[:n]))
+	return encode_hex(h, string(buf[:n]))
 }
 
 // The HMAC (RFC 2104) of the bytes of `s` under the bytes of `key` by `kind`, which is `.Sha256` or `.Sha512`, as hex.
 @(require_results)
-hmac_hex :: proc(h: ^query.Heap, s, key: string, kind: Digest) -> (res: query.Value, status: query.Status) {
+hmac_hex :: proc(h: ^Heap, s, key: string, kind: Digest) -> (res: Value, status: Status) {
 	msg, kb := transmute([]u8)s, transmute([]u8)key
 	buf: [MOST_DIGEST]u8
 	n: int
@@ -70,9 +66,9 @@ hmac_hex :: proc(h: ^query.Heap, s, key: string, kind: Digest) -> (res: query.Va
 	case .Sha512:
 		n = hmac_sha2(sha2.Context_512, sha2.BLOCK_SIZE_512, sha2.DIGEST_SIZE_512, sha2.init_512, msg, kb, buf[:sha2.DIGEST_SIZE_512])
 	case:
-		return {}, query.fail(h, .Types, .Encode, detail = "hmac takes sha256 or sha512")
+		return {}, fail(h, .Types, .Encode, detail = "hmac takes sha256 or sha512")
 	}
-	return query.encode_hex(h, string(buf[:n]))
+	return encode_hex(h, string(buf[:n]))
 }
 
 // The IEEE CRC-32 of the bytes of `s`.
@@ -80,32 +76,28 @@ crc32 :: proc "contextless" (s: string) -> u32 {
 	return hashing.crc32(transmute([]u8)s)
 }
 
-// An RFC 9562 identifier from 16 random bytes, version 4, or version 7 when `unix_ms` is not negative, which takes the
-// first six bytes for the Unix time in milliseconds.
+// Value-level digest accepting text or bytes inputs.
 @(require_results)
-uuid_text :: proc(h: ^query.Heap, random: [16]u8, unix_ms := i64(-1)) -> (res: query.Value, status: query.Status) {
-	id := random
-	version := u8(0x40)
-	if unix_ms >= 0 {
-		for i in 0 ..< 6 {
-			id[i] = u8(u64(unix_ms) >> uint(40 - 8 * i))
-		}
-		version = 0x70
+digest_value :: proc(h: ^Heap, v: Value, kind: Digest) -> (res: Value, status: Status) {
+	if is_text(v) {
+		return digest_hex(h, text_of(v), kind)
 	}
-	id[6] = id[6] & 0x0F | version
-	id[8] = id[8] & 0x3F | 0x80
-	v, out := query.make_text(h, 36) or_return
-	digits := HEX_DIGITS
-	at := 0
-	for b, i in id {
-		if i == 4 || i == 6 || i == 8 || i == 10 {
-			out[at] = '-'
-			at += 1
-		}
-		out[at], out[at + 1] = digits[b >> 4], digits[b & 15]
-		at += 2
+	if is_bytes(v) {
+		return digest_hex(h, string(bytes_of(v)), kind)
 	}
-	return v, .Ok
+	return NULL, fail(h, .Types, .Encode, v)
+}
+
+// Value-level HMAC accepting text inputs (`kind` is `.Sha256` or `.Sha512`).
+@(require_results)
+hmac_value :: proc(h: ^Heap, v, key: Value, kind: Digest) -> (res: Value, status: Status) {
+	if !is_text(v) {
+		return NULL, fail(h, .Types, .Encode, v)
+	}
+	if !is_text(key) {
+		return NULL, fail(h, .Types, .Encode, key)
+	}
+	return hmac_hex(h, text_of(v), text_of(key), kind)
 }
 
 @(private = "file")

@@ -1,30 +1,13 @@
 package jq
 
-import "core:slice"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
 // Backward demand and static path composition for embedded `~<lang>(...)` queries inside `jq`.
 
 @(private)
-need_from_source_demand :: proc(a: ^Analyzer, sd: query.Source_Demand) -> Need {
-	switch sd.mode {
-	case .None:
-		return {facts = sd.facts}
-	case .Whole:
-		return whole_need(sd.reason if sd.reason != .None else .Whole_Op, sd.facts)
-	case .Partial:
-		if len(sd.paths) == 0 {
-			return {facts = sd.facts}
-		}
-		ps := make([]query.Demand_Path, len(sd.paths), a.scratch)
-		for p, i in sd.paths {
-			st, _ := slice.clone(p.steps, a.scratch)
-			ps[i] = {steps = st, grain = p.grain, limit = p.limit}
-		}
-		return {facts = sd.facts, paths = ps}
-	}
-	return whole_need(.Whole_Op, sd.facts)
+need_from_source_demand :: #force_inline proc(a: ^Analyzer, sd: query.Source_Demand) -> Need {
+	return query.need_from_source_demand(a.scratch, sd)
 }
 
 @(private)

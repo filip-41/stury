@@ -287,7 +287,7 @@ ascii_case :: proc(h: ^Heap, v: Value, upper: bool) -> (res: Value, status: Stat
 }
 
 // The part of string `v` from code point `from` to before `to`, both clamped to it.
-@(private, require_results)
+@(require_results)
 text_slice :: proc(h: ^Heap, v: Value, from, to: int) -> (res: Value, status: Status) {
 	s := text_of(v)
 	if to <= from {
@@ -340,31 +340,48 @@ text_repeat :: proc(h: ^Heap, v: Value, n: int) -> (res: Value, status: Status) 
 	return w, .Ok
 }
 
-// The parts of string `v` between the occurrences of `sep`, as an array of strings, an empty `sep` splitting it into
-// its code points. An empty `v` has no part.
+// The parts of string `v` between up to `max_splits` occurrences of `sep` (`max_splits < 0` splits all),
+// as an array of strings, an empty `sep` splitting it into its code points. An empty `v` has no part when `max_splits != 0`.
 @(require_results)
-text_split :: proc(h: ^Heap, v: Value, sep: string) -> (res: Value, status: Status) {
+text_split :: proc(h: ^Heap, v: Value, sep: string, max_splits := -1) -> (res: Value, status: Status) {
 	s := text_of(v)
+	if max_splits == 0 {
+		a := make_array(h, 1) or_return
+		defer if status != .Ok {
+			release(h, a)
+		}
+		append_owned(h, &a, retain(v)) or_return
+		return a, .Ok
+	}
 	if sp, held := tape_spelling(v); len(sep) != 0 && (!held || sp & tape.SPELLING_LAX != 0) && !kernel.utf8_valid(transmute([]u8)s) {
 		// jq splits the text its ill-formed sequences are replaced in, so a separator never matches inside one.
 		lossy := text_lossy(h, transmute([]u8)s) or_return
 		defer release(h, lossy)
-		return text_split(h, lossy, sep)
+		return text_split(h, lossy, sep, max_splits)
 	}
 	if len(s) == 0 {
 		return make_array(h, 0)
 	}
 	if len(sep) == 0 {
-		a := make_array(h, codepoint_count(s)) or_return
+		total_cps := codepoint_count(s)
+		cap_n := min(max_splits, total_cps - 1) + 1 if max_splits >= 0 else total_cps
+		a := make_array(h, cap_n) or_return
 		defer if status != .Ok {
 			release(h, a)
 		}
 		replacement := spell.REPLACEMENT
+		splits := 0
 		for i := 0; i < len(s); {
+			if max_splits >= 0 && splits >= max_splits {
+				tail := text_lossy(h, transmute([]u8)s[i:]) or_return
+				append_owned(h, &a, tail) or_return
+				break
+			}
 			_, w, ok := utf8_sequence(s, i)
 			part := text_value(h, s[i:i + w] if ok else string(replacement[:])) or_return
 			append_owned(h, &a, part) or_return
 			i += w
+			splits += 1
 		}
 		return a, .Ok
 	}
@@ -380,14 +397,15 @@ text_split :: proc(h: ^Heap, v: Value, sep: string) -> (res: Value, status: Stat
 			append_owned(h, &a, retain(v)) or_return
 			return a, .Ok
 		}
-		a := make_array(h, 8) or_return
+		a := make_array(h, 8 if max_splits < 0 else min(max_splits, 7) + 1) or_return
 		defer if status != .Ok {
 			release(h, a)
 		}
 		part := text_value(h, s[:first]) or_return
 		append_owned(h, &a, part) or_return
 		at := first + 1
-		for at < len(s) {
+		splits := 1
+		for at < len(s) && (max_splits < 0 || splits < max_splits) {
 			rel := kernel.index_byte(raw[at:], sep0)
 			if rel < 0 {
 				break
@@ -395,6 +413,7 @@ text_split :: proc(h: ^Heap, v: Value, sep: string) -> (res: Value, status: Stat
 			part = text_value(h, s[at:at + rel]) or_return
 			append_owned(h, &a, part) or_return
 			at += rel + 1
+			splits += 1
 		}
 		part = text_value(h, s[at:]) or_return
 		append_owned(h, &a, part) or_return
@@ -405,7 +424,8 @@ text_split :: proc(h: ^Heap, v: Value, sep: string) -> (res: Value, status: Stat
 		release(h, a)
 	}
 	at := 0
-	for i := 0; i + len(sep) <= len(s); {
+	splits := 0
+	for i := 0; i + len(sep) <= len(s) && (max_splits < 0 || splits < max_splits); {
 		rel := kernel.index_byte(raw[i:len(s) - len(sep) + 1], sep0)
 		if rel < 0 {
 			break
@@ -416,6 +436,7 @@ text_split :: proc(h: ^Heap, v: Value, sep: string) -> (res: Value, status: Stat
 			append_owned(h, &a, part) or_return
 			i += len(sep)
 			at = i
+			splits += 1
 		} else {
 			i += 1
 		}

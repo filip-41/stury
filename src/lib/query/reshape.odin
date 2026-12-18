@@ -564,15 +564,25 @@ fill_missing_one :: proc(h: ^Heap, x: Value, last_scalar, seen: ^Value) -> (res:
 	return row, .Ok
 }
 
-// Iteratively strips `null`, empty `[]`, and empty `{}` bottom-up from arrays and objects
-// using an explicit heap stack bounded by `depth_limit(h)` (zero native stack recursion).
-@(require_results)
-prune :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
+// Shared iterative bottom-up container tree rebuilder bounded by `depth_limit(h)`.
+// Drops null/absent values when `drop_nulls`, drops empty non-root containers when `drop_empty`,
+// and transforms scalar leaves through `map_scalar` when non-nil.
+@(private, require_results)
+rebuild_tree :: proc(
+	h: ^Heap,
+	v: Value,
+	drop_nulls: bool,
+	drop_empty: bool,
+	map_scalar: proc(h: ^Heap, v: Value) -> (Value, Status) = nil,
+) -> (res: Value, status: Status) {
 	t := type_of(v)
-	if t == .Null || t == .Absent {
+	if drop_nulls && (t == .Null || t == .Absent) {
 		return NULL, .Ok
 	}
 	if t != .Array && t != .Object {
+		if map_scalar != nil {
+			return map_scalar(h, v)
+		}
 		return retain(v), .Ok
 	}
 
@@ -634,11 +644,13 @@ prune :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 				release(h, finished.key)
 				return finished.dst, .Ok
 			}
-			is_empty := len(items_of(finished.dst)) == 0 if finished.is_array else len(entries_of(finished.dst)) == 0
-			if is_empty {
-				release(h, finished.dst)
-				release(h, finished.key)
-				continue
+			if drop_empty {
+				is_empty := len(items_of(finished.dst)) == 0 if finished.is_array else len(entries_of(finished.dst)) == 0
+				if is_empty {
+					release(h, finished.dst)
+					release(h, finished.key)
+					continue
+				}
 			}
 			parent := &stack[len(stack) - 1]
 			if parent.is_array {
@@ -662,20 +674,28 @@ prune :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 		top.idx += 1
 
 		ct := type_of(child_val)
-		if ct == .Null || ct == .Absent {
+		if drop_nulls && (ct == .Null || ct == .Absent) {
 			continue
 		}
 		if ct == .Array || ct == .Object {
 			open_frame(h, &stack, child_val, child_key, limit) or_return
 			continue
 		}
+		nv := map_scalar(h, child_val) or_return if map_scalar != nil else retain(child_val)
 		if top.is_array {
-			append_owned(h, &top.dst, retain(child_val)) or_return
+			append_owned(h, &top.dst, nv) or_return
 		} else {
-			object_put_fresh(h, &top.dst, retain(child_key), retain(child_val)) or_return
+			object_put_fresh(h, &top.dst, retain(child_key), nv) or_return
 		}
 	}
 	return NULL, .Ok
+}
+
+// Iteratively strips `null`, empty `[]`, and empty `{}` bottom-up from arrays and objects
+// using an explicit heap stack bounded by `depth_limit(h)` (zero native stack recursion).
+@(require_results)
+prune :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
+	return rebuild_tree(h, v, drop_nulls = true, drop_empty = true)
 }
 
 // Order-preserving O(n) hash deduplication over array `v` using `Value_Set` (O(distinct) memory, NaN-safe).
@@ -719,6 +739,13 @@ dedup :: proc(h: ^Heap, v: Value, keys := ABSENT) -> (res: Value, status: Status
 		}
 	}
 	return out, .Ok
+}
+
+// Iteratively removes `null` members and elements from objects and arrays, keeping empty containers and other values;
+// uses an explicit heap stack bounded by `depth_limit(h)`.
+@(require_results)
+prune_nulls :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
+	return rebuild_tree(h, v, drop_nulls = true, drop_empty = false)
 }
 
 // Non-overlapping fixed-size batching of array `v` into chunks of size `width >= 1`.

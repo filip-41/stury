@@ -45,6 +45,7 @@ BASH_VAL_VARS := #partial [Comp_Val]string{
 	.Decompress      = "decompress_modes",
 	.Encoding        = "encodings",
 	.Path_Out        = "path_outs",
+	.Sq_Shadowing    = "sq_shadowings",
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -62,6 +63,7 @@ comp_val_domain :: proc "contextless" (val: Comp_Val, dom: Comp_Domains) -> (lab
 	case .Decompress:      return "codec", dom.decompress
 	case .Encoding:        return "encoding", dom.encodings
 	case .Path_Out:        return "dialect", dom.path_outs
+	case .Sq_Shadowing:    return "mode", dom.sq_shadowings
 	}
 	return "", ""
 }

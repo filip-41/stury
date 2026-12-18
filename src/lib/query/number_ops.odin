@@ -568,3 +568,288 @@ hash_number :: proc(v: Value, seed: u64 = 0) -> u64 {
 	}
 	return h if seed == 0 else spell.mix64(h ~ seed)
 }
+
+// Shared numeric rounding with `digits` decimal places (negative rounds left of the decimal point).
+// When `js_int_cap` is true (jq), integer results stay within `±2^53`; otherwise `[-2^63, 2^63)` (sq).
+@(require_results)
+num_round :: proc(x: Value, digits: i64, js_int_cap := false) -> Value {
+	if digits >= 0 && is_integer(x) {
+		if x.kind != .Int && x.kind != .Big {
+			if a := as_f64(x); a == 0 {
+				return int_value(0) if digits == 0 else double_value(0)
+			}
+			if digits == 0 {
+				if iv, ok := as_i64(x); ok {
+					TWO_53 :: i64(1 << 53)
+					if !js_int_cap || (iv >= -TWO_53 && iv <= TWO_53) {
+						return int_value(iv)
+					}
+				}
+			}
+		}
+		return retain(x)
+	}
+	a := as_f64(x)
+	if math.is_nan(a) || math.is_inf(a, 0) {
+		return double_value(a)
+	}
+	TWO_53 :: f64(1 << 53)
+	fits_int :: #force_inline proc "contextless" (r: f64, js_cap: bool) -> bool {
+		return (r >= -TWO_53 && r <= TWO_53) if js_cap else (r >= -TWO_63 && r < TWO_63)
+	}
+	if digits == 0 {
+		r := math.round(a)
+		if r == 0 {
+			return int_value(0)
+		}
+		if fits_int(r, js_int_cap) {
+			return int_value(i64(r))
+		}
+		return double_value(r)
+	}
+	if digits > 0 {
+		if digits > 300 {
+			return double_value(a)
+		}
+		scale := math.pow10_f64(f64(digits))
+		scaled := a * scale
+		if math.is_inf(scaled, 0) || abs(scaled) >= 4503599627370496.0 {
+			return double_value(a)
+		}
+		r := math.round(scaled) / scale
+		return double_value(0 if r == 0 else r)
+	}
+	if digits < -308 {
+		return int_value(0)
+	}
+	scale := math.pow10_f64(f64(-digits))
+	r := math.round(a / scale) * scale
+	if r == 0 {
+		return int_value(0)
+	}
+	if !math.is_inf(r, 0) && fits_int(r, js_int_cap) {
+		return int_value(i64(r))
+	}
+	return double_value(r)
+}
+
+// Clamps numeric value `x` to `[lo, hi]`, rejecting NaN or inverted bounds and propagating NaN `x`.
+@(require_results)
+num_clamp :: proc(h: ^Heap, x, lo, hi: Value) -> (res: Value, status: Status) {
+	if is_nan_value(lo) || is_nan_value(hi) {
+		return NULL, raise_text(h, "clamp: bounds must not be NaN")
+	}
+	cmp_lh := compare_numbers(h, lo, hi)
+	if h.err.kind != .None {
+		return NULL, .Error
+	}
+	if cmp_lh > 0 {
+		return NULL, raise_text(h, "clamp: lower bound must not exceed upper bound")
+	}
+	if is_nan_value(x) {
+		return double_value(math.nan_f64()), .Ok
+	}
+	cmp_xl := compare_numbers(h, x, lo)
+	if h.err.kind != .None {
+		return NULL, .Error
+	}
+	if cmp_xl < 0 {
+		return retain(lo), .Ok
+	}
+	cmp_xh := compare_numbers(h, x, hi)
+	if h.err.kind != .None {
+		return NULL, .Error
+	}
+	if cmp_xh > 0 {
+		return retain(hi), .Ok
+	}
+	return retain(x), .Ok
+}
+
+// Exact magnitude of numeric value `x` (keeps exact `i64`/`Big` and converts `-0.0` to `+0.0`).
+@(require_results)
+num_abs :: proc(h: ^Heap, x: Value) -> (res: Value, status: Status) {
+	if x.kind == .Int {
+		if x.i >= 0 {
+			return x, .Ok
+		}
+		return num_neg(h, x)
+	}
+	if x.kind == .Double {
+		return double_value(abs(x.f)), .Ok
+	}
+	if is_nan_value(x) {
+		return double_value(math.nan_f64()), .Ok
+	}
+	negative := compare_numbers(h, x, int_value(0)) < 0
+	if h.err.kind != .None {
+		return NULL, .Error
+	}
+	if negative {
+		return num_neg(h, x)
+	}
+	if x.kind != .Big {
+		f := as_f64(x)
+		if f == 0 && math.sign_bit(f) {
+			return double_value(0.0), .Ok
+		}
+	}
+	return retain(x), .Ok
+}
+
+// Exact `i64` fast-path + Neumaier compensated `f64` numeric accumulator for `sum` / `avg`.
+Num_Accum :: struct {
+	count:    u64,
+	is_float: bool,
+	sum_i:    i64,
+	sum_f:    f64,
+	comp_f:   f64,
+}
+
+@(private = "file")
+num_accum_neumaier :: #force_inline proc "contextless" (a: ^Num_Accum, x: f64) {
+	t := a.sum_f + x
+	if math.is_nan(t) || math.is_inf(t) {
+		a.sum_f, a.comp_f = t, 0
+		return
+	}
+	if abs(a.sum_f) >= abs(x) {
+		a.comp_f += (a.sum_f - t) + x
+	} else {
+		a.comp_f += (x - t) + a.sum_f
+	}
+	a.sum_f = t
+}
+
+num_accum_add_i64 :: proc "contextless" (a: ^Num_Accum, v: i64) {
+	if a.count == 0 {
+		a.count, a.is_float, a.sum_i = 1, false, v
+		return
+	}
+	a.count += 1
+	if a.is_float {
+		num_accum_neumaier(a, f64(v))
+		return
+	}
+	if r, ov := intrinsics.overflow_add(a.sum_i, v); !ov {
+		a.sum_i = r
+		return
+	}
+	a.is_float = true
+	a.sum_f, a.comp_f = f64(a.sum_i), 0
+	num_accum_neumaier(a, f64(v))
+}
+
+num_accum_add_f64 :: proc "contextless" (a: ^Num_Accum, x: f64) {
+	if a.count == 0 {
+		a.count, a.is_float, a.sum_f, a.comp_f = 1, true, x, 0
+		return
+	}
+	a.count += 1
+	if !a.is_float {
+		a.is_float = true
+		a.sum_f, a.comp_f = f64(a.sum_i), 0
+	}
+	num_accum_neumaier(a, x)
+}
+
+num_accum_add_spell :: proc "contextless" (a: ^Num_Accum, num: spell.Number) -> bool {
+	switch num.kind {
+	case .Int:
+		num_accum_add_i64(a, i64(num.bits))
+	case .Uint:
+		if num.bits <= u64(max(i64)) {
+			num_accum_add_i64(a, i64(num.bits))
+		} else {
+			num_accum_add_f64(a, f64(num.bits))
+		}
+	case .Float:
+		num_accum_add_f64(a, transmute(f64)num.bits)
+	case .Wide:
+		return false
+	}
+	return true
+}
+
+num_accum_add_value :: proc(a: ^Num_Accum, v: Value) {
+	if iv, exact := as_exact_i64(v); exact {
+		num_accum_add_i64(a, iv)
+	} else {
+		num_accum_add_f64(a, as_f64(v))
+	}
+}
+
+num_accum_sum :: proc "contextless" (a: ^Num_Accum) -> Value {
+	if a.count == 0 {
+		return NULL
+	}
+	if !a.is_float {
+		return int_value(a.sum_i)
+	}
+	return double_value(a.sum_f + a.comp_f)
+}
+
+num_accum_avg :: proc "contextless" (a: ^Num_Accum) -> Value {
+	if a.count == 0 {
+		return NULL
+	}
+	if !a.is_float {
+		if a.count <= u64(max(i64)) {
+			den := i64(a.count)
+			if a.sum_i % den == 0 {
+				return int_value(a.sum_i / den)
+			}
+		}
+		return double_value(f64(a.sum_i) / f64(a.count))
+	}
+	return double_value((a.sum_f + a.comp_f) / f64(a.count))
+}
+
+@(private = "file")
+uint_against_double :: #force_inline proc "contextless" (u: u64, f: f64) -> int {
+	if f != f || f < 0 {
+		return 1
+	}
+	TWO_64 :: f64(18446744073709551616.0)
+	if f >= TWO_64 {
+		return -1
+	}
+	tr := math.trunc(f)
+	if tr == f {
+		tu := u64(tr)
+		return int(u > tu) - int(u < tu)
+	}
+	fl := u64(tr)
+	return -1 if u <= fl else 1
+}
+
+// Deterministic total order over non-wide `spell.Number` values (`NaN` orders below every number and equal to itself).
+compare_spell_numbers :: proc "contextless" (a, b: spell.Number) -> int {
+	switch a.kind {
+	case .Int:
+		ai := i64(a.bits)
+		#partial switch b.kind {
+		case .Int:   bi := i64(b.bits); return int(ai > bi) - int(ai < bi)
+		case .Uint:  return -1 if ai < 0 else (int(u64(ai) > b.bits) - int(u64(ai) < b.bits))
+		case .Float: return -int_against_double(transmute(f64)b.bits, ai)
+		}
+	case .Uint:
+		#partial switch b.kind {
+		case .Int:   bi := i64(b.bits); return 1 if bi < 0 else (int(a.bits > u64(bi)) - int(a.bits < u64(bi)))
+		case .Uint:  return int(a.bits > b.bits) - int(a.bits < b.bits)
+		case .Float: return uint_against_double(a.bits, transmute(f64)b.bits)
+		}
+	case .Float:
+		af := transmute(f64)a.bits
+		#partial switch b.kind {
+		case .Int:   return int_against_double(af, i64(b.bits))
+		case .Uint:  return -uint_against_double(b.bits, af)
+		case .Float:
+			bf := transmute(f64)b.bits
+			an, bn := af != af, bf != bf
+			return (int(bn) - int(an)) if (an || bn) else (int(af > bf) - int(af < bf))
+		}
+	case .Wide:
+	}
+	return 0
+}

@@ -12,13 +12,10 @@ import "stury:lang/sql"
 sql_bridge_sink :: proc(d: rawptr, val: query.Value) -> bool {
 	b := (^Eval_Bridge)(d)
 	defer query.release(&b.w.h, val)
-	vt := query.type_of(val)
-	if err := emit_session_value(b.w, val, b.meta, b.emit, "", true, false); err != .None {
+	if err := emit_bridge_value(b.w, val, b.meta, b.emit); err != .None {
 		b.err = err
 		return false
 	}
-	b.w.out_count += 1
-	b.w.last_falsy = (vt == .Null || vt == .False || vt == .Absent)
 	return true
 }
 
@@ -183,19 +180,9 @@ eval_sql_pred_with :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.R
 	if w == nil { return false, .No_Memory }
 	s := w.session
 	if s == nil || s.sql_prog == nil { return false, .Unsupported }
-	if perr := prepare_worker_doc(w, doc, meta); perr != .None {
-		session_merge_outcome(s, w, order_key_of(meta), perr, false)
-		return false, perr
-	}
-	inp := query.NULL
-	if doc != nil && len(doc.nodes) > 0 {
-		st: query.Status
-		inp, st = query.document_value(&w.h, doc^, owned = false)
-		if st != .Ok {
-			return false, doc_value_fail(s, w, order_key_of(meta), false)
-		}
-	}
-	defer query.release(&w.h, inp)
+	inp, release_inp, oerr := open_worker_doc(w, doc, meta, false)
+	if oerr != .None { return false, oerr }
+	defer if release_inp { query.release(&w.h, inp) }
 	m, end := sql.eval_where(s.sql_prog, &w.h, inp, {
 		budget     = s.budget,
 		params     = w.sql_params,

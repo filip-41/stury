@@ -67,3 +67,28 @@ Error :: struct {
 	a, b:   Value, // held
 	detail: string, // borrowed, rodata or the run's
 }
+
+// Concise human-readable summary of `e`, preferring a raised string or `e.detail` before falling back to `e.kind`.
+error_summary :: proc "contextless" (e: ^Error, fallback := "query failed") -> string {
+	if e == nil {
+		return fallback
+	}
+	if e.kind == .Raised && type_of(e.a) == .String && len(text_of(e.a)) > 0 {
+		return text_of(e.a)
+	}
+	if len(e.detail) > 0 {
+		return e.detail
+	}
+	switch e.kind {
+	case .Types:        return "type error"
+	case .Zero_Divisor: return "division by zero"
+	case .Range:        return "index out of range"
+	case .Parse:        return "parse error"
+	case .Pattern:      return "invalid pattern"
+	case .Memory:       return "out of memory"
+	case .Budget:       return "budget exceeded"
+	case .Depth:        return "depth limit exceeded"
+	case .Raised, .None:
+	}
+	return fallback
+}

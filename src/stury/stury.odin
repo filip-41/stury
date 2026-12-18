@@ -85,6 +85,7 @@ diff_bytes_auto :: proc(
 }
 
 commit :: engine.edit_commit
+edit_format_error :: ops_edit.format_error
 namespace :: tape.namespace
 
 // Unified resource destructor across facade-returned documents, diffs, schemas, and queries.
@@ -105,6 +106,8 @@ destroy :: proc {
 	jsonpath_destroy,
 	xpath_destroy,
 	sql_destroy,
+	sq_destroy,
+	sq_destroy_check_findings,
 }
 destroy_diff :: ops_diff.destroy_result
 

@@ -278,7 +278,7 @@ rfc3339_reads_and_writes_date_times :: proc(t: ^testing.T) {
 	defer stdlib_heap_done(t, &x)
 	h := &x.h
 	seconds :: proc(h: ^query.Heap, text: string) -> string {
-		v, s := jq.rfc3339_seconds(h, query.text_borrowed(text))
+		v, s := query.from_rfc3339(h, query.text_borrowed(text))
 		if s != .Ok {
 			query.clear_error(h)
 			return "<error>"
@@ -287,7 +287,7 @@ rfc3339_reads_and_writes_date_times :: proc(t: ^testing.T) {
 		return stdlib_as_json(h, v)
 	}
 	text :: proc(h: ^query.Heap, secs: f64) -> string {
-		v, s := jq.rfc3339_text(h, query.double_value(secs))
+		v, s := query.to_rfc3339(h, query.double_value(secs))
 		if s != .Ok {
 			query.clear_error(h)
 			return "<error>"
@@ -325,7 +325,7 @@ a_sorted_array_is_searched_by_halves :: proc(t: ^testing.T) {
 	sorted := stdlib_read_json(t, h, "[0,0,1,2,2,2,3,4,4,4,6,6,6]")
 	defer query.release(h, sorted)
 	for target in ([]i64{-1, 0, 1, 5, 7}) {
-		at, s := jq.search_sorted(h, sorted, query.int_value(target))
+		at, s := query.search_sorted(h, sorted, query.int_value(target))
 		testing.expect(t, s == .Ok)
 		switch target {
 		case -1:
@@ -341,7 +341,7 @@ a_sorted_array_is_searched_by_halves :: proc(t: ^testing.T) {
 		}
 	}
 	text := query.text_borrowed("aa")
-	_, s := jq.search_sorted(h, text, query.int_value(0))
+	_, s := query.search_sorted(h, text, query.int_value(0))
 	testing.expect_value(t, s, query.Status.Error)
 	e := query.take_error(h)
 	testing.expect_value(t, e.op, query.Op.Search)
@@ -359,11 +359,11 @@ infinite_seconds_have_no_calendar_date :: proc(t: ^testing.T) {
 	testing.expect_value(t, broken_json(h, nan), "[1970,0,1,0,0,null,4,0]")
 	testing.expect_value(t, broken_json(h, inf), "<error>")
 	testing.expect_value(t, broken_json(h, -inf), "<error>")
-	r, s := jq.rfc3339_text(h, query.double_value(nan))
+	r, s := query.to_rfc3339(h, query.double_value(nan))
 	testing.expect_value(t, s, query.Status.Error)
 	query.clear_error(h)
 	query.release(h, r)
-	r, s = jq.rfc3339_text(h, query.double_value(inf))
+	r, s = query.to_rfc3339(h, query.double_value(inf))
 	testing.expect_value(t, s, query.Status.Error)
 	query.clear_error(h)
 	query.release(h, r)
@@ -426,7 +426,7 @@ searching_an_empty_array_finds_the_slot_before_everything :: proc(t: ^testing.T)
 	h := &x.h
 	empty := stdlib_read_json(t, h, "[]")
 	defer query.release(h, empty)
-	at, s := jq.search_sorted(h, empty, query.int_value(1))
+	at, s := query.search_sorted(h, empty, query.int_value(1))
 	testing.expect_value(t, s, query.Status.Ok)
 	testing.expect_value(t, at, -1)
 }

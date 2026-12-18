@@ -17,29 +17,46 @@ content_text :: proc "contextless" (span: []u8, buf: []u8, dtd: ^Dtd_View = nil,
 }
 
 // Decodes the comment, instruction or CDATA section at `span[i]`, a `<`, into `buf` at `w^`: a CDATA section's bytes,
-// with its line ends read as LF when `lines`, and nothing for the others. Returns the index past it.
+// with its line ends read as LF when `lines`, and nothing for the others. Returns the index past it and false when the
+// construct does not close inside `span`, is not a comment, instruction or CDATA section, or `buf` is too short for
+// a CDATA section's bytes. A decoded span from the walk always holds closed constructs; a span read from wire data
+// is not trusted here.
 @(private = "file")
-markup_text :: proc "contextless" (span: []u8, i: int, buf: []u8, w: ^int, lines: bool) -> int #no_bounds_check {
-	i := i
-	if span[i + 1] == '!' && span[i + 2] == '[' {
-		i += len("<![CDATA[")
-		for !(span[i] == ']' && span[i + 1] == ']' && span[i + 2] == '>') {
-			b := span[i]
+markup_text :: proc "contextless" (span: []u8, i: int, buf: []u8, w: ^int, lines: bool) -> (past: int, ok: bool) #no_bounds_check {
+	if i >= len(span) || span[i] != '<' {
+		return 0, false
+	}
+	if i + 2 < len(span) && span[i + 1] == '!' && span[i + 2] == '[' {
+		if i + len("<![CDATA[") > len(span) || string(span[i:i + len("<![CDATA[")]) != "<![CDATA[" {
+			return 0, false
+		}
+		j := i + len("<![CDATA[")
+		for j + 2 < len(span) {
+			if span[j] == ']' && span[j + 1] == ']' && span[j + 2] == '>' {
+				return j + 3, true
+			}
+			b := span[j]
 			if b == '\r' && lines {
 				b = '\n'
-				if span[i + 1] == '\n' {
-					i += 1
+				if j + 1 < len(span) && span[j + 1] == '\n' {
+					j += 1
 				}
+			}
+			if w^ >= len(buf) {
+				return 0, false
 			}
 			buf[w^] = b
 			w^ += 1
-			i += 1
+			j += 1
 		}
-		return i + 3
+		return 0, false
 	}
 	p := raw_data(span)
-	past, _ := markup_end(p[i:], p[len(span):])
-	return intrinsics.ptr_sub(past, p)
+	endp, closed := markup_end(p[i:], p[len(span):])
+	if !closed {
+		return 0, false
+	}
+	return int(intrinsics.ptr_sub(endp, p)), true
 }
 
 // Decodes the value of an attribute, the bytes between its quotes: references are replaced by their characters, and a
@@ -55,9 +72,10 @@ attribute_text :: proc "contextless" (span: []u8, buf: []u8, dtd: ^Dtd_View = ni
 decode_text :: #force_inline proc "contextless" (span, buf: []u8, dtd: ^Dtd_View, src: []u8, $ATTR: bool, tokenized: bool) -> (s: string, ok: bool) #no_bounds_check {
 	if dtd != nil {
 		x := Expander{dtd, src, buf, 0}
-		ok = expand(&x, span, true, ATTR, 0)
-		s = collapse(buf[:x.w]) if ATTR && tokenized else string(buf[:x.w])
-		return
+		if !expand(&x, span, true, ATTR, 0) {
+			return "", false
+		}
+		return collapse(buf[:x.w]) if ATTR && tokenized else string(buf[:x.w]), true
 	}
 	if len(buf) < len(span) {
 		return "", false
@@ -66,7 +84,10 @@ decode_text :: #force_inline proc "contextless" (span, buf: []u8, dtd: ^Dtd_View
 	for i < len(span) {
 		switch c := span[i]; c {
 		case '&':
-			n, r, named := decode_reference(span[i:])
+			n, r, named, ref_ok := decode_reference(span[i:])
+			if !ref_ok {
+				return "", false
+			}
 			if named {
 				copy(buf[w:], span[i:i + n])
 				w += n
@@ -84,7 +105,11 @@ decode_text :: #force_inline proc "contextless" (span, buf: []u8, dtd: ^Dtd_View
 			i += 1
 		case '<':
 			when !ATTR {
-				i = markup_text(span, i, buf, &w, true)
+				past, mok := markup_text(span, i, buf, &w, true)
+				if !mok {
+					return "", false
+				}
+				i = past
 			} else {
 				buf[w] = c
 				w += 1
@@ -118,13 +143,16 @@ expand :: proc "contextless" (x: ^Expander, span: []u8, top, attr: bool, nest: i
 		c := span[i]
 		switch {
 		case c == '&':
-			n, r, named := decode_reference(span[i:])
+			n, r, named, ref_ok := decode_reference(span[i:])
+			if !ref_ok {
+				return false
+			}
 			i += n
 			if !named {
-				if x.w + utf8.rune_size(r) > len(x.buf) {
+				s, sz := utf8.encode_rune(r)
+				if !put_bytes(x, s[:sz]) {
 					return false
 				}
-				x.w += rune_text(x.buf[x.w:], r)
 				continue
 			}
 			name := span[i - n + 1:i - 1]
@@ -159,12 +187,11 @@ expand :: proc "contextless" (x: ^Expander, span: []u8, top, attr: bool, nest: i
 			i += 1
 		case c == '<' && !attr:
 			// A comment or an instruction decodes to nothing and a CDATA section to fewer bytes than it spans.
-			p := raw_data(span)
-			past, _ := markup_end(p[i:], p[len(span):])
-			if len(x.buf) - x.w < intrinsics.ptr_sub(past, p[i:]) {
+			past, mok := markup_text(span, i, x.buf, &x.w, top)
+			if !mok {
 				return false
 			}
-			i = markup_text(span, i, x.buf, &x.w, top)
+			i = past
 		case:
 			if !put_bytes(x, span[i:i + 1]) {
 				return false
@@ -206,30 +233,51 @@ collapse :: proc "contextless" (b: []u8) -> string #no_bounds_check {
 	return string(b[:w])
 }
 
-// Returns the length of the reference at `p`, where `p[0]` is `&` and the walk has judged it, and the character it
-// stands for, or `named` for a reference to an entity other than the predefined ones.
+// Returns the length of the reference at `p`, where `p[0]` is `&`, the character it stands for, or `named` for a
+// reference to an entity other than the predefined ones, and false unless the `;` closes inside `p`. A span from the
+// walk always holds a closed reference; a span read from wire data is not trusted here. Numeric values past U+10FFFF
+// saturate (they decode to U+FFFD), so arbitrary digit runs cannot overflow the accumulator.
 @(private)
-decode_reference :: proc "contextless" (p: []u8) -> (n: int, r: rune, named: bool) #no_bounds_check {
+decode_reference :: proc "contextless" (p: []u8) -> (n: int, r: rune, named: bool, ok: bool) #no_bounds_check {
+	if len(p) < 2 {
+		return 0, 0, false, false
+	}
 	if p[1] != '#' {
 		n = 1
-		for p[n] != ';' {
+		for n < len(p) && p[n] != ';' {
 			n += 1
 		}
-		ok: bool
-		r, ok = spell.xml_predefined_entity(p[1:n])
-		return n + 1, r, !ok
+		if n >= len(p) {
+			return 0, 0, false, false
+		}
+		pre, is_pre := spell.xml_predefined_entity(p[1:n])
+		return n + 1, pre, !is_pre, true
 	}
-	base := rune(10)
+	base := u64(10)
 	n = 2
-	if p[n] == 'x' {
+	if n < len(p) && p[n] == 'x' {
 		base = 16
 		n += 1
 	}
-	for p[n] != ';' {
-		r = r * base + rune(spell.HEX_NIBBLE[p[n]])
+	start := n
+	value := u64(0)
+	for n < len(p) && p[n] != ';' {
+		d := u64(spell.HEX_NIBBLE[p[n]])
+		if d >= base {
+			return 0, 0, false, false
+		}
+		if value <= 0x10FFFF {
+			value = value * base + d
+			if value > 0x10FFFF {
+				value = 0x110000
+			}
+		}
 		n += 1
 	}
-	return n + 1, r, false
+	if n >= len(p) || n == start {
+		return 0, 0, false, false
+	}
+	return n + 1, rune(value), false, true
 }
 
 // Writes code point `r` as UTF-8 at the start of `buf`, which has room for it, and returns its length. A surrogate or a

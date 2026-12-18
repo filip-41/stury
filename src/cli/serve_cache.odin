@@ -26,6 +26,7 @@ Serve_Cache_Kind :: enum u8 {
 	Jq,
 	Jsonpath,
 	Sql,
+	Sq,
 	Schema,
 }
 
@@ -110,6 +111,7 @@ Serve_Cache_Entry :: struct {
 	jq_prog:     ^stury.Jq_Program,
 	jp_prog:     ^stury.Jsonpath_Program,
 	sql_prog:    ^stury.Sql_Program,
+	sq_prog:     ^stury.Sq_Program,
 	schema_prog: ^schema.Compiled,
 	allocator:   runtime.Allocator,
 }
@@ -627,6 +629,7 @@ serve_cache_entry_destroy_fields :: proc(e: ^Serve_Cache_Entry) {
 	if e.jq_prog != nil { stury.jq_destroy(e.jq_prog) }
 	if e.jp_prog != nil { stury.jsonpath_destroy(e.jp_prog) }
 	if e.sql_prog != nil { stury.sql_destroy(e.sql_prog) }
+	if e.sq_prog != nil { stury.sq_destroy(e.sq_prog) }
 	if e.schema_prog != nil { stury.schema_destroy(e.schema_prog) }
 	if len(e.opts_key) > 0 { delete(e.opts_key, a) }
 	if len(e.source) > 0 { delete(e.source, a) }

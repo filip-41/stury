@@ -99,16 +99,180 @@ spell_inserted_value :: proc(cx: ^Cx, ins_h: Handle) -> (out: []u8, err: Edit_Er
 	return b[:], nil
 }
 
+// Splits leading `#` comment lines (emitted by root-comment materialization) off an inserted
+// value's text. The caller places the first line at the item column; the remaining lines need the
+// item column pre-indented because a block sequence's `- ` follows the comments.
+@(private)
+split_leading_comments :: proc(text: []u8) -> (head, rest: []u8) {
+	i := 0
+	for i < len(text) {
+		line_start := i
+		for i < len(text) && text[i] != '\n' {
+			i += 1
+		}
+		line_end := i
+		if i < len(text) && text[i] == '\n' {
+			i += 1
+		}
+		j := line_start
+		for j < line_end && (text[j] == ' ' || text[j] == '\t') {
+			j += 1
+		}
+		if j >= line_end || text[j] != '#' {
+			return text[:line_start], text[line_start:]
+		}
+	}
+	return text, nil
+}
+
+@(private = "file")
+base_subtree_has_comment :: proc(cx: ^Cx, bn: tape.Node_Index, skip_root_kinds: tape.Facts, check_by_base: bool, depth: int) -> bool {
+	doc := cx.doc
+	if doc == nil || bn == tape.NO_NODE || uint(bn) >= uint(len(doc.nodes)) {
+		return false
+	}
+	if doc.present & tape.COMMENTS == {} && (!check_by_base || cx.ov.present & tape.COMMENTS == {}) {
+		return false
+	}
+	end := tape.node_after(doc, bn)
+	for idx := bn; idx < end; idx += 1 {
+		if idx > bn && check_by_base {
+			if ch, has := cx.ov.by_base[idx]; has {
+				if inserted_has_comment_depth(cx, ch, depth + 1) {
+					return true
+				}
+				idx = tape.node_after(doc, idx) - 1
+				continue
+			}
+		}
+		if doc.present & tape.COMMENTS != {} {
+			for f in tape.facts_of(doc, idx) {
+				if f.kind not_in tape.COMMENTS {
+					continue
+				}
+				if idx == bn && f.kind in skip_root_kinds {
+					continue
+				}
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+inserted_has_comment_depth :: proc(cx: ^Cx, ins_h: Handle, depth: int) -> bool {
+	if depth > 256 {
+		return true
+	}
+	n, ok := edit.get_node(cx.ov, ins_h)
+	if !ok {
+		return false
+	}
+	deleted_comments: tape.Facts
+	for f in n.facts {
+		if f.kind not_in tape.COMMENTS {
+			continue
+		}
+		if f.deleted {
+			deleted_comments += {f.kind}
+			continue
+		}
+		return true
+	}
+	switch n.state {
+	case .Replaced:
+		#partial switch n.val.kind {
+		case .Array:
+			for eh in n.elems {
+				if inserted_has_comment_depth(cx, eh, depth + 1) {
+					return true
+				}
+			}
+		case .Object:
+			for m in n.members {
+				if inserted_has_comment_depth(cx, m.value, depth + 1) {
+					return true
+				}
+			}
+		case .Base_Ref:
+			return base_subtree_has_comment(cx, n.val.base_ref, deleted_comments, false, depth)
+		}
+	case .Ancestor:
+		bn := edit.node_base_container(n)
+		return base_subtree_has_comment(cx, bn, deleted_comments, edit.is_live_base_node(n), depth)
+	case .Container_Delta:
+		if d := n.delta; d != nil {
+			for ins in d.inserted_elems {
+				if inserted_has_comment_depth(cx, ins.value, depth + 1) {
+					return true
+				}
+			}
+			for ins in d.inserted_members {
+				if inserted_has_comment_depth(cx, ins.value, depth + 1) {
+					return true
+				}
+			}
+		}
+		bn := edit.node_base_container(n)
+		return base_subtree_has_comment(cx, bn, deleted_comments, edit.is_live_base_node(n), depth)
+	}
+	return false
+}
+
+// Whether an inserted value or any of its descendants / base references carries a comment fact.
+// Flow collections cannot hold comments between their items, so the flow composer refuses such an
+// insert instead of emitting invalid YAML.
+@(private)
+inserted_has_comment :: proc(cx: ^Cx, ins_h: Handle) -> bool {
+	return inserted_has_comment_depth(cx, ins_h, 0)
+}
+
+@(private = "file")
+block_insert_text :: proc(cx: ^Cx, key: string, is_obj: bool, vt: []u8, col: int) -> (out: []u8, err: Edit_Error) {
+	head, rest := split_leading_comments(vt)
+	if len(head) == 0 {
+		return member_text(cx, key, vt, is_obj, col)
+	}
+	// Materialized block values carry a separating newline after their root comments; the comment
+	// lines are already placed above the key/`- `, so the value text starts at its first line.
+	if len(rest) >= 2 && rest[0] == '\r' && rest[1] == '\n' {
+		rest = rest[2:]
+	} else if len(rest) > 0 && rest[0] == '\n' {
+		rest = rest[1:]
+	}
+	b := make([dynamic]u8, 0, len(vt) + col + 8, cx.a) or_return
+	hs := 0
+	for hs < len(head) {
+		le := hs
+		for le < len(head) && head[le] != '\n' {
+			le += 1
+		}
+		line_hi := le - 1 if le > hs && head[le - 1] == '\r' else le
+		if hs > 0 {
+			append(&b, cx.eol) or_return
+			put_spaces_to(&b, col) or_return
+		}
+		append(&b, ..head[hs:line_hi]) or_return
+		hs = le + 1 if le < len(head) else le
+	}
+	append(&b, cx.eol) or_return
+	put_spaces_to(&b, col) or_return
+	mt := member_text(cx, key, rest, is_obj, col) or_return
+	append(&b, ..mt) or_return
+	return b[:], nil
+}
+
 @(private = "file")
 spell_block_insert :: proc(cx: ^Cx, d: ^edit.Container_Delta, is_obj: bool, ins_idx, col: int) -> (text: []u8, at: int, err: Edit_Error) {
 	if is_obj {
 		ins := d.inserted_members[ins_idx]
 		vt := spell_inserted_value(cx, ins.value) or_return
-		return member_text(cx, ins.key, vt, true, col) or_return, ins.at, nil
+		return block_insert_text(cx, ins.key, true, vt, col) or_return, ins.at, nil
 	}
 	ins := d.inserted_elems[ins_idx]
 	vt := spell_inserted_value(cx, ins.value) or_return
-	return member_text(cx, "", vt, false, col) or_return, ins.at, nil
+	return block_insert_text(cx, "", false, vt, col) or_return, ins.at, nil
 }
 
 @(private = "file")

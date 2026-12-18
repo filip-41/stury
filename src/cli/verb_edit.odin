@@ -224,7 +224,7 @@ edit_reconcile_bytes :: proc(
 		if edit_budget_exceeded(bguard, o, is_a) {
 			edit_report_oom(ci_rep, stderr_w, disp, o, bguard, is_a)
 		} else {
-			msg := edit_error_text(cerr, err_alloc)
+			msg := stury.edit_format_error(cerr, err_alloc)
 			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit refused", msg)
 			delete(msg, err_alloc)
 		}
@@ -611,6 +611,98 @@ edit_run_doc :: proc(
 	root_is_flow := tape.style(&doc, tape.ROOT) == .Flow
 	has_alias := .Alias in doc.present
 	in_facts := doc_fact_kinds(&doc) if !same_fmt else {}
+	if sh.lang == .Sq {
+		defer tape.destroy_document(&doc)
+		out_sp := sp if same_fmt else o.to_spec
+		need_render_ser := false
+		if !same_fmt {
+			if o.to_render != .None {
+				need_render_ser = true
+			} else if te, tok := engine.entry_of_spec(o.to_spec); tok && te.tabular {
+				need_render_ser = true
+			}
+		}
+		commit_sp := sp if need_render_ser else out_sp
+		eopts := edit_options_for_spec(o, commit_sp)
+		cres, sq_res := stury.session_sq_edit_doc(worker, &doc, commit_sp, eopts, source_file = display, raw_source = string(src), allocator = balloc)
+		defer stury.query_result_destroy(&sq_res)
+		if sq_res.err != .None {
+			engine.destroy_commit_result(&cres)
+			is_a := sq_res.err == .No_Memory || (sq_res.edit_err != nil && edit_err_is_alloc(sq_res.edit_err))
+			if edit_budget_exceeded(bguard, o, is_a) {
+				edit_report_oom(ci_rep, stderr_w, display, o, bguard, is_a)
+			} else if sq_res.err == .Exceeded {
+				msg := sq_res.message if len(sq_res.message) > 0 else "budget exceeded"
+				if ci_rep != nil {
+					edit_fail_msg(ci_rep, stderr_w, display, "stury: budget exceeded", msg)
+				} else {
+					fmt.wprintf(stderr_w, "stury: budget exceeded (%s): %s%s\n", display, msg, budget_flag_hint(o.budget, msg))
+				}
+			} else if sq_res.edit_err != nil {
+				msg := sq_res.message if len(sq_res.message) > 0 else "edit refused"
+				edit_fail_msg(ci_rep, stderr_w, display, "stury: edit refused", msg)
+			} else {
+				msg := sq_res.message if len(sq_res.message) > 0 else "execution failed"
+				edit_fail_msg(ci_rep, stderr_w, display, "stury: sq error", msg)
+			}
+			return parts, false, false, EXIT_RUNTIME
+		}
+		defer engine.destroy_commit_result(&cres)
+		edit_append_unshared(unshared_out, cres.unshared, alloc)
+		out_bytes: []u8
+		if need_render_ser {
+			doc2, d2ok := edit_build_doc(o, cres.bytes, sp, ro, display, stderr_w, ci_rep, bguard, balloc)
+			if !d2ok { return parts, false, false, EXIT_RUNTIME }
+			uh: query.Heap
+			query.heap_init(&uh, balloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
+			defer query.heap_destroy(&uh)
+			uval, ust := query.document_value(&uh, doc2, owned = true)
+			if ust != .Ok {
+				tape.destroy_document(&doc2)
+				edit_report_oom(ci_rep, stderr_w, display, o, bguard, true)
+				return parts, false, false, EXIT_RUNTIME
+			}
+			defer query.release(&uh, uval)
+			sok: bool
+			out_bytes, sok = edit_serialize_to_format(o, &uh, uval, o.to_spec, display, stderr_w, balloc, alloc, alloc, ci_rep, bguard)
+			if !sok { return parts, false, false, EXIT_RUNTIME }
+			edit_note_dropped_facts(o, ci_rep, in_facts, dropped_out)
+		} else {
+			if !same_fmt {
+				if dropped_out != nil { dropped_out^ += cres.dropped }
+				edit_note_dropped_facts(o, ci_rep, in_facts, dropped_out)
+			}
+			need_nl := false
+			if !same_fmt {
+				if te, tok := engine.entry_of_spec(out_sp); tok && !te.binary && (len(cres.bytes) == 0 || cres.bytes[len(cres.bytes) - 1] != '\n') {
+					need_nl = true
+				}
+			}
+			if need_nl {
+				nb, nerr := make([]u8, len(cres.bytes) + 1, alloc)
+				if nerr != nil {
+					edit_report_oom(ci_rep, stderr_w, display, o, bguard, true)
+					return parts, false, false, EXIT_RUNTIME
+				}
+				copy(nb, cres.bytes)
+				nb[len(cres.bytes)] = '\n'
+				out_bytes = nb
+			} else {
+				raw := cres.bytes
+				cres.bytes = nil
+				tx_ok: bool
+				out_bytes, tx_ok = edit_transfer_bytes(raw, balloc, alloc, o, display, stderr_w, ci_rep, bguard)
+				if !tx_ok { return parts, false, false, EXIT_RUNTIME }
+			}
+		}
+		if _, aerr := append(&parts, out_bytes); aerr != nil {
+			delete(out_bytes, alloc)
+			edit_report_oom(ci_rep, stderr_w, display, o, bguard, aerr != .None)
+			return parts, false, false, EXIT_RUNTIME
+		}
+		keep_parts = true
+		return parts, false, false, EXIT_OK
+	}
 	ev: Edit_Eval_Ctx
 	if !edit_eval_ctx_init(&ev, o, sh, worker, display, alloc, doc_idx = max(doc_index, 0), file_idx = file_idx) {
 		tape.destroy_document(&doc)
@@ -1483,9 +1575,16 @@ edit_one_file :: proc(
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false, false }
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
+	probed := false
 	if !explicit_spec {
-		sp, fr, _ = resolve_input_spec(o, p, src, alloc)
+		sp, fr, probed = resolve_input_spec(o, p, src, alloc)
 		e, _ = engine.entry_of_spec(sp)
+	}
+	if sh.lang == .Sq && o.explain {
+		sq_explain_mode(true, o, sh.sq_prog, sp, fr, len(src), probed, stderr_w, alloc)
+	}
+	if osink != nil {
+		out_stream_note_input(osink, u64(len(src)))
 	}
 	no_snip := len(o.redact_paths) > 0
 	balloc := edit_budget_alloc(sh, alloc)
@@ -1563,8 +1662,9 @@ edit_one_file :: proc(
 	out_doc_count := 1
 
 	need_single_doc := false
-	use_tabular_edit := !is_patch && (e.tabular || (e.family == .Sheet && !o.sheet_in.all_sheets))
-	if o.raw_input || use_tabular_edit || o.slurp {
+	is_sq := sh.lang == .Sq
+	use_tabular_edit := !is_patch && !is_sq && (e.tabular || (e.family == .Sheet && !o.sheet_in.all_sheets))
+	if !is_sq && (o.raw_input || use_tabular_edit || o.slurp) {
 		ed: []u8
 		hlt: bool
 		ec: int
@@ -1986,27 +2086,4 @@ edit_finish_verb :: proc(
 		if last_falsy { return EXIT_FALSY }
 	}
 	return worst
-}
-
-@(private)
-edit_error_text :: proc(err: engine.Edit_Error, alloc: runtime.Allocator) -> string {
-	switch e in err {
-	case engine.Edit_Refusal:
-		if e.group == .Layout_Conflict { return fmt.aprintf("%s (re-run with --reflow)", e.detail, allocator = alloc) }
-		if e.group == .Alias_Unshare {
-			if strings.contains(e.detail, "editing an anchored node") || strings.contains(e.detail, "renaming an anchored YAML key") {
-				return fmt.aprintf("%s (re-run with --reflow to unshare, or --edit-anchors to update aliases too)", e.detail, allocator = alloc)
-			}
-			return fmt.aprintf("%s (re-run with --reflow; unshares this path only)", e.detail, allocator = alloc)
-		}
-		if e.group == .Formula_Protected { return fmt.aprintf("%s (re-run with --overwrite-formulas)", e.detail, allocator = alloc) }
-		return strings.clone(e.detail if e.detail != "" else "edit refused", alloc)
-	case tape.Exceeded:
-		return fmt.aprintf("budget exceeded: %s", exceeded_message(e.kind), allocator = alloc)
-	case tape.Fault, tape.Bad_Option:
-		return strings.clone("invalid edit target or syntax", alloc)
-	case runtime.Allocator_Error:
-		return strings.clone("out of memory", alloc)
-	}
-	return strings.clone("edit failed", alloc)
 }

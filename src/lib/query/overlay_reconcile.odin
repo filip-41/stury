@@ -427,46 +427,31 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 
 // Puts the members of `target` in the order of `keys`, when they hold the same distinct keys.
 @(private = "file")
-base_child_count :: #force_inline proc "contextless" (ov: ^edit.Overlay, n: ^edit.Edit_Node) -> int {
-	if bc := edit.node_base_container(n); bc != tape.NO_NODE && uint(bc) < uint(len(ov.base.nodes)) {
-		return max(0, tape.child_count(ov.base, bc, ov.base.nodes[bc]))
-	}
-	return 0
-}
-
-@(private = "file")
-effective_slot_id :: #force_inline proc "contextless" (n_base: int, is_inserted: bool, insert_idx, base_idx: int) -> u32 {
-	return u32(n_base + insert_idx if is_inserted else base_idx)
-}
-
-@(private = "file")
 reorder_members_to :: proc(ov: ^edit.Overlay, target: edit.Handle, keys: []string, alloc: runtime.Allocator) -> edit.Error {
 	eff, owned_keys, merr := edit.effective_members(ov, target, alloc)
 	if merr != nil { return merr }
 	defer edit.destroy_effective_members(eff, owned_keys, alloc)
 	if len(eff) != len(keys) { return nil }
-	n, _ := edit.get_node(ov, target)
-	n_base := base_child_count(ov, n)
 	slot_of, so_err := make(map[string]u32, len(eff), alloc)
 	if so_err != nil { return so_err }
 	defer delete(slot_of)
-	for m in eff {
+	for m, i in eff {
 		if m.key in slot_of { return nil }
 		_, slot_ptr, _, me_err := map_entry(&slot_of, m.key)
 		if me_err != nil { return me_err }
-		slot_ptr^ = effective_slot_id(n_base, m.is_inserted, m.insert_idx, m.base_idx)
+		slot_ptr^ = u32(i)
 	}
-	order, ord_err := make([]u32, len(keys), alloc)
+	perm, ord_err := make([]u32, len(keys), alloc)
 	if ord_err != nil { return ord_err }
-	defer delete(order, alloc)
+	defer delete(perm, alloc)
 	moved := false
 	for k, i in keys {
 		slot, found := slot_of[k]
 		if !found { return nil }
-		order[i] = slot
-		moved ||= k != eff[i].key
+		perm[i] = slot
+		moved ||= slot != u32(i)
 	}
-	if moved { return edit.reorder(ov, target, order) }
+	if moved { return edit.reorder_effective_slots(ov, target, perm, alloc) }
 	return nil
 }
 
@@ -611,33 +596,21 @@ reconcile_array :: proc(h: ^Heap, ov: ^edit.Overlay, stack: ^[dynamic]Reconcile_
 	// Pure permutation of all existing elements: reconcile any per-element edits and emit a reorder.
 	if new_len == old_len && matched_count == old_len {
 		moved := false
-		arr_materialized := false
 		for j in 0 ..< new_len {
 			oi := match_old[j]
 			if oi != j { moved = true }
 			xv := new_vals[j]
 			new_vals[j] = ABSENT
-			mat := reconcile_push_child(h, ov, stack, target, eff[oi].handle, eff[oi].base, xv, elem_idx = oi, is_member = false) or_return
-			arr_materialized ||= mat
+			_ = reconcile_push_child(h, ov, stack, target, eff[oi].handle, eff[oi].base, xv, elem_idx = oi, is_member = false) or_return
 		}
 		if moved {
-			cur_eff := eff
-			eff_refetched: []edit.Effective_Element
-			defer if len(eff_refetched) > 0 { delete(eff_refetched, alloc) }
-			if arr_materialized {
-				eff_refetched = edit.effective_elements(ov, target, alloc) or_return
-				cur_eff = eff_refetched
-			}
-			n, _ := edit.get_node(ov, target)
-			n_base := base_child_count(ov, n)
-			order, ord_err := make([]u32, new_len, alloc)
+			perm, ord_err := make([]u32, new_len, alloc)
 			if ord_err != nil { return ord_err }
-			defer delete(order, alloc)
+			defer delete(perm, alloc)
 			for j in 0 ..< new_len {
-				e := cur_eff[match_old[j]]
-				order[j] = effective_slot_id(n_base, e.is_inserted, e.insert_idx, e.base_idx)
+				perm[j] = u32(match_old[j])
 			}
-			edit.reorder(ov, target, order) or_return
+			edit.reorder_effective_slots(ov, target, perm, alloc) or_return
 		}
 		return nil
 	}
@@ -758,16 +731,14 @@ reconcile_array :: proc(h: ^Heap, ov: ^edit.Overlay, stack: ^[dynamic]Reconcile_
 			}
 			if has_prior_ins {
 				// Materialize surviving slot order so subsequent inserts address exact effective indices.
-				surv := edit.effective_elements(ov, target, alloc) or_return
-				defer delete(surv, alloc)
-				n_base := base_child_count(ov, tn)
-				cur_order, co_err := make([]u32, len(surv), alloc)
+				surv_n := edit.container_len(ov, target)
+				cur_order, co_err := make([]u32, surv_n, alloc)
 				if co_err != nil { return co_err }
 				defer delete(cur_order, alloc)
-				for se, si in surv {
-					cur_order[si] = effective_slot_id(n_base, se.is_inserted, se.insert_idx, se.base_idx)
+				for si in 0 ..< surv_n {
+					cur_order[si] = u32(si)
 				}
-				edit.reorder(ov, target, cur_order) or_return
+				edit.reorder_effective_slots(ov, target, cur_order, alloc) or_return
 				use_eff_idx = true
 			}
 		}
