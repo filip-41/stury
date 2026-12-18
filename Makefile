@@ -115,7 +115,7 @@ fuzz-smoke:
 fuzz-replay:
 	@python3 tools/run_fuzz.py --replay --targets $(if $(FUZZ_TARGETS),$(FUZZ_TARGETS),all)
 
-STURY_VERSION ?= 0.4.5
+STURY_VERSION ?= 0.5.0
 ifeq ($(origin STURY_GIT_HASH), undefined)
 STURY_GIT_HASH := $(shell git rev-parse --short HEAD 2>/dev/null)
 endif

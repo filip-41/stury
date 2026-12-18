@@ -340,3 +340,33 @@ stury_overlay_apply_jq :: proc "c" (
 	}
 	return err_ok()
 }
+
+@(export)
+stury_overlay_apply_sq :: proc "c" (
+	a: ^Arena,
+	ov: ^edit.Overlay,
+	prog: ^Query_Handle,
+	budget: ^Budget,
+) -> Err {
+	context = runtime.default_context()
+	if ov == nil {
+		return err_static(.Invalid_Arg, "null overlay")
+	}
+	if prog == nil || prog.lang != .Sq {
+		return err_static(.Invalid_Arg, "expected a compiled sq query")
+	}
+	sq_prog, ok := prog.prog.(^stury.Sq_Program)
+	if !ok || sq_prog == nil {
+		return err_static(.Invalid_Arg, "expected a compiled sq query")
+	}
+	res := stury.overlay_apply_sq(ov, sq_prog, budget_from_c(budget), runtime.default_allocator())
+	defer stury.query_result_destroy(&res)
+
+	if res.edit_err != nil {
+		return err_from_edit(a, res.edit_err)
+	}
+	if res.err != .None {
+		return err_from_query(a, res.err, nil, res.message, nil, .Json, "sq update program halted", "sq update runtime error", false)
+	}
+	return err_ok()
+}

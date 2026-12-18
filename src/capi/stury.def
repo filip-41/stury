@@ -38,6 +38,7 @@ EXPORTS
   stury_html_text_remove
   stury_inspect
   stury_overlay_apply_jq
+  stury_overlay_apply_sq
   stury_overlay_commit
   stury_overlay_del_path
   stury_overlay_free

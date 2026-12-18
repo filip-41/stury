@@ -148,8 +148,8 @@ capi_arena_format_lookup_detect_and_caps :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Library version.
-	testing.expect_value(t, capi.STURY_VERSION, "0.4.5")
-	testing.expect_value(t, string(capi.stury_version()), "0.4.5")
+	testing.expect_value(t, capi.STURY_VERSION, "0.5.0")
+	testing.expect_value(t, string(capi.stury_version()), "0.5.0")
 
 	a := test_arena(t)
 	capi.stury_arena_reset(a)
@@ -1540,4 +1540,128 @@ capi_fmt_range :: proc(t: ^testing.T) {
 		testing.expect_value(t, err_ws.code, capi.Err_Code.Ok)
 		testing.expect_value(t, string(out[:out_len]), cmt_src)
 	}
+}
+
+@(test)
+capi_sq_query_and_overlay :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	a := test_arena(t)
+	defer capi.stury_arena_free(a)
+
+	// 1. Compile and evaluate an `sq` query expression across YAML (including comments) + STURY_EVAL_WHERE.
+	yaml_src := "# header\nservices:\n  - name: api\n    replicas: 3\n  - name: web # edge\n    replicas: 2\n"
+	q_src := `for s in input.services where s.replicas >= 2 { yield { s.name, note: first(s.name.@comment_inline) ?? null } }`
+	qp, qn := c_slice(q_src)
+	prog: ^capi.Query_Handle
+	testing.expect_value(t, capi.stury_query_compile(a, qp, qn, capi.STURY_QUERY_SQ, &prog).code, capi.Err_Code.Ok)
+	defer capi.stury_query_free(prog)
+
+	Col :: struct {
+		vals:  [dynamic]string,
+		alloc: runtime.Allocator,
+	}
+	collect_cb :: proc "c" (ctx: rawptr, ptr: [^]u8, n: c.size_t) -> bool {
+		context = runtime.default_context()
+		col := (^Col)(ctx)
+		append(&col.vals, strings.clone(string(ptr[:n]), col.alloc))
+		return true
+	}
+
+	col := Col{vals = make([dynamic]string, context.allocator), alloc = context.allocator}
+	defer {
+		for s in col.vals { delete(s, col.alloc) }
+		delete(col.vals)
+	}
+	yp, yn := c_slice(yaml_src)
+	testing.expect_value(t, capi.stury_query_eval(a, prog, yp, yn, u32(engine.Format_Id.Yaml), nil, collect_cb, &col).code, capi.Err_Code.Ok)
+	testing.expect_value(t, len(col.vals), 2)
+	if len(col.vals) == 2 {
+		testing.expect_value(t, col.vals[0], `{"name":"api","note":null}`)
+		testing.expect_value(t, col.vals[1], `{"name":"web","note":"edge"}`)
+	}
+
+	// STURY_EVAL_WHERE provenance on an sq leaf projection.
+	wp, wn := c_slice(`input.services[1].name`)
+	wprog: ^capi.Query_Handle
+	testing.expect_value(t, capi.stury_query_compile(a, wp, wn, capi.STURY_QUERY_SQ, &wprog).code, capi.Err_Code.Ok)
+	defer capi.stury_query_free(wprog)
+	wcol := Col{vals = make([dynamic]string, context.allocator), alloc = context.allocator}
+	defer {
+		for s in wcol.vals { delete(s, wcol.alloc) }
+		delete(wcol.vals)
+	}
+	wopts := capi.Eval_Opts{flags = capi.STURY_EVAL_WHERE}
+	testing.expect_value(t, capi.stury_query_eval(a, wprog, yp, yn, u32(engine.Format_Id.Yaml), &wopts, collect_cb, &wcol).code, capi.Err_Code.Ok)
+	testing.expect_value(t, len(wcol.vals), 1)
+	if len(wcol.vals) == 1 {
+		testing.expect(t, strings.contains(wcol.vals[0], `"value":"web"`), wcol.vals[0])
+		testing.expect(t, strings.contains(wcol.vals[0], `"path":"/services/1/name"`), wcol.vals[0])
+		testing.expect(t, strings.contains(wcol.vals[0], `"line":5`), wcol.vals[0])
+	}
+
+	// 2. External source resolution via `opts.resolve` in `sq`.
+	src_q := `for s in input.services { join o in sources.owners on s.name == o.svc; yield { s.name, o.owner } }`
+	sqp, sqn := c_slice(src_q)
+	sprog: ^capi.Query_Handle
+	testing.expect_value(t, capi.stury_query_compile(a, sqp, sqn, capi.STURY_QUERY_SQ, &sprog).code, capi.Err_Code.Ok)
+	defer capi.stury_query_free(sprog)
+
+	Res_Ctx :: struct { csv: string }
+	resolve_owners :: proc "c" (ctx: rawptr, name: [^]u8, nlen: c.size_t, out_b: ^[^]u8, out_n: ^c.size_t, out_fmt: ^u32, out_opts: ^capi.Build_Opts) -> bool {
+		if string(name[:nlen]) != "owners" { return false }
+		rc := (^Res_Ctx)(ctx)
+		out_b^ = raw_data(rc.csv)
+		out_n^ = c.size_t(len(rc.csv))
+		out_fmt^ = u32(engine.Format_Id.Csv)
+		return true
+	}
+	rctx := Res_Ctx{csv = "svc,owner\napi,ada\nweb,grace\n"}
+	ropts := capi.Eval_Opts{resolve = resolve_owners, resolve_ctx = &rctx}
+	scol := Col{vals = make([dynamic]string, context.allocator), alloc = context.allocator}
+	defer {
+		for s in scol.vals { delete(s, scol.alloc) }
+		delete(scol.vals)
+	}
+	testing.expect_value(t, capi.stury_query_eval(a, sprog, yp, yn, u32(engine.Format_Id.Yaml), &ropts, collect_cb, &scol).code, capi.Err_Code.Ok)
+	testing.expect_value(t, len(scol.vals), 2)
+	if len(scol.vals) == 2 {
+		testing.expect_value(t, scol.vals[0], `{"name":"api","owner":"ada"}`)
+		testing.expect_value(t, scol.vals[1], `{"name":"web","owner":"grace"}`)
+	}
+
+	// 3. `stury_overlay_apply_sq` preserves comments/layout and chains with `stury_overlay_set_json`.
+	toml_src := "[server]\nhost = \"a.example\" # primary\nport = 8080\n"
+	doc := test_build(t, a, toml_src, u32(engine.Format_Id.Toml_1_1))
+	defer capi.stury_doc_free(doc)
+	ov := test_overlay_new(t, a, doc)
+	defer capi.stury_overlay_free(ov)
+
+	// Pre-seed an overlay edit, then apply an `sq` update block on top of it.
+	hp, hn := c_slice(`"b.example"`)
+	ptp, ptn := c_slice("/server/host")
+	testing.expect_value(t, capi.stury_overlay_set_json(a, ov, ptp, ptn, hp, hn).code, capi.Err_Code.Ok)
+
+	upd_src := `update { set input.server.port = 9090; insert tls = true after input.server.port }`
+	up, un := c_slice(upd_src)
+	uprog: ^capi.Query_Handle
+	testing.expect_value(t, capi.stury_query_compile(a, up, un, capi.STURY_QUERY_SQ, &uprog).code, capi.Err_Code.Ok)
+	defer capi.stury_query_free(uprog)
+
+	testing.expect_value(t, capi.stury_overlay_apply_sq(a, ov, uprog, nil).code, capi.Err_Code.Ok)
+	committed := test_overlay_commit(t, a, ov)
+	testing.expect_value(t, committed, "[server]\nhost = \"b.example\" # primary\nport = 9090\ntls = true\n")
+
+	// 4. Error paths: syntax error, non-update program to apply_sq, update program to query_eval, wrong lang, null overlay.
+	bp, bn := c_slice("for x in {")
+	bad_prog: ^capi.Query_Handle
+	testing.expect_value(t, capi.stury_query_compile(a, bp, bn, capi.STURY_QUERY_SQ, &bad_prog).code, capi.Err_Code.Syntax)
+	testing.expect(t, bad_prog == nil)
+
+	testing.expect_value(t, capi.stury_overlay_apply_sq(a, nil, uprog, nil).code, capi.Err_Code.Invalid_Arg)
+	testing.expect_value(t, capi.stury_overlay_apply_sq(a, ov, prog, nil).code, capi.Err_Code.Invalid_Arg)
+	testing.expect_value(t, capi.stury_query_eval(a, uprog, yp, yn, u32(engine.Format_Id.Yaml), nil, nil, nil).code, capi.Err_Code.Invalid_Arg)
+
+	jq_prog := test_jq_compile(t, a, ".")
+	defer capi.stury_query_free(jq_prog)
+	testing.expect_value(t, capi.stury_overlay_apply_sq(a, ov, jq_prog, nil).code, capi.Err_Code.Invalid_Arg)
 }

@@ -397,6 +397,86 @@ sq_edit :: proc(prog: ^Sq_Program, src: []u8, spec: Spec, opts := Query_Options{
 	return
 }
 
+// Evaluates a compiled `sq` `update { ... }` program against the current state of `ov`
+// and updates `ov` in place with all resulting mutations and fact edits.
+@(require_results)
+overlay_apply_sq :: proc(
+	ov: ^ops_edit.Overlay,
+	prog: ^Sq_Program,
+	budget := tape.Budget{},
+	allocator := context.allocator,
+) -> (res: Query_Result) {
+	res.allocator = allocator
+	if ov == nil || ov.base == nil {
+		res.err, res.message = .Bad_Option, "overlay_apply_sq requires an initialized overlay"
+		return res
+	}
+	if prog == nil || prog.prog == nil || !prog.is_update {
+		res.err, res.message = .Bad_Option, "overlay_apply_sq requires a compiled sq update program"
+		return res
+	}
+	orig_base := ov.base
+	if len(orig_base.nodes) == 0 {
+		res.err, res.message = .Failed, "overlay base document is empty"
+		return res
+	}
+	orig_index := ov.index if (ov.index != nil && ov.index != &ov.own_index) else nil
+
+	h: query.Heap
+	query.heap_init(&h, allocator, budget.memory, clamp_depth(budget.depth))
+	defer query.heap_destroy(&h)
+
+	ov_val, _, ost := query.overlay_from_existing(&h, ov)
+	if ost != .Ok {
+		e := query.take_error(&h)
+		defer query.destroy_error(&h, &e)
+		res.err = .Exceeded if (e.kind == .Memory && budget.memory > 0) else (.No_Memory if e.kind == .Memory else .Failed)
+		return res
+	}
+	defer query.release(&h, ov_val)
+
+	sb := query.step_budget_init(budget.steps, nil)
+	host := default_embed_host(nil)
+	eo := sq.Eval_Options{
+		input          = ov_val,
+		inputs         = query.ABSENT,
+		args           = query.ABSENT,
+		host           = &host,
+		steps          = &sb,
+		max_nodes      = budget.nodes,
+		raw_source     = string(orig_base.src),
+		has_raw_source = true,
+	}
+
+	cap_ctx := Sq_Capture_Ctx{h = &h}
+	defer if cap_ctx.count > 0 { query.release(&h, cap_ctx.val) }
+	status := sq.eval(prog.prog, &h, eo, sq_capture_sink, &cap_ctx)
+	if status != .Ok {
+		sq_fill_eval_error(&h, nil, budget.memory, false, allocator, &res)
+		return res
+	}
+	if cap_ctx.count != 1 {
+		res.err, res.message = .Failed, "sq update must produce exactly 1 overlay"
+		return res
+	}
+	new_ov, _, vok := query.overlay_handle(cap_ctx.val)
+	if !vok || new_ov == nil {
+		res.err, res.message = .Failed, "sq update did not produce an overlay"
+		return res
+	}
+
+	cloned, cerr := ops_edit.clone_overlay(new_ov, nil, ov.allocator)
+	if cerr != nil {
+		res.edit_err = cerr
+		return res
+	}
+	cloned.base = orig_base
+	cloned.index = orig_index
+	ops_edit.destroy(ov)
+	ov^ = cloned
+	return res
+}
+
 // Runs a compiled `sq` `check { ... }` program over `src` in `spec`, returning all findings
 // with source-location provenance. Free `findings` with `sq_destroy_check_findings`.
 @(require_results)

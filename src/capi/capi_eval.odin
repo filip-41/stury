@@ -13,7 +13,7 @@ import schema_pkg "stury:lib/schema/schema"
 import "stury:stury"
 
 // Unified query evaluation (`stury_query_eval`) across jq, RFC 9535 JSONPath,
-// stateless SQL, and W3C XPath 1.0, and multi-mode document diffing (`stury_diff`).
+// stateless SQL, W3C XPath 1.0, and sq, and multi-mode document diffing (`stury_diff`).
 
 Source_Resolve_Fn :: #type proc "c" (
 	ctx: rawptr,
@@ -369,6 +369,7 @@ run_prepared_eval :: proc(
 	emit_ctx: rawptr,
 	sql_prog: ^stury.Sql_Program,
 	jq_prog: ^stury.Jq_Program,
+	sq_prog: ^stury.Sq_Program = nil,
 	has_primary := true,
 ) -> Err {
 	heap_alloc := runtime.default_allocator()
@@ -380,11 +381,25 @@ run_prepared_eval :: proc(
 	spec := engine.spec_of_id(id)
 	hooks := stury.Session_Hooks{ctx = &prep.wctx, value_emit = where_value_emit} if prep.want_where else {}
 	qopts := stury.Query_Options{
-		want_paths = prep.want_where, read = prep.primary_opts, budget = prep.eff_budget, aux = prep.aux_sources[:], hooks = hooks,
+		want_paths = prep.want_where,
+		slurp      = stury.sq_uses_inputs(sq_prog) if sq_prog != nil else false,
+		read       = prep.primary_opts,
+		budget     = prep.eff_budget,
+		aux        = prep.aux_sources[:],
+		hooks      = hooks,
 	}
-	res := stury.sql_eval(sql_prog, bytes, spec, c_emit_bridge, &bridge, qopts, heap_alloc) if is_sql else
-		stury.jq_run(jq_prog, bytes, spec, c_emit_bridge, &bridge, qopts, heap_alloc)
+	res: stury.Query_Result
+	if sq_prog != nil {
+		res = stury.sq_eval(sq_prog, bytes, spec, c_emit_bridge, &bridge, qopts, heap_alloc)
+	} else if is_sql {
+		res = stury.sql_eval(sql_prog, bytes, spec, c_emit_bridge, &bridge, qopts, heap_alloc)
+	} else {
+		res = stury.jq_run(jq_prog, bytes, spec, c_emit_bridge, &bridge, qopts, heap_alloc)
+	}
 	defer stury.query_result_destroy(&res)
+	if sq_prog != nil {
+		return err_from_query(a, res.err, res.read_err, res.message, bytes, id, "sq program halted", "sq runtime error", has_primary)
+	}
 	if is_sql {
 		return err_from_query(a, res.err, res.read_err, res.message, bytes, id, "SQL evaluation halted", "SQL runtime error", has_primary)
 	}
@@ -573,10 +588,15 @@ stury_query_eval :: proc "c" (
 			if arg_err.code != .Ok { return arg_err }
 			bytes, id = b, fid
 		}
-		return run_prepared_eval(a, id, bytes, p.plan.aux, opts, true, emit, emit_ctx, p, nil, has_primary)
+		return run_prepared_eval(a, id, bytes, p.plan.aux, opts, true, emit, emit_ctx, p, nil, nil, has_primary)
 	case ^stury.Xpath_Program:
 		if p == nil { return err_static(.Invalid_Arg, "null query program") }
 		return eval_xpath_query(a, p, src, n, fmt_id, opts, emit, emit_ctx)
+	case ^stury.Sq_Program:
+		if p == nil { return err_static(.Invalid_Arg, "null query program") }
+		bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
+		if arg_err.code != .Ok { return arg_err }
+		return run_prepared_eval(a, id, bytes, p.plan.aux, opts, false, emit, emit_ctx, nil, nil, p)
 	}
 	return err_static(.Invalid_Arg, "invalid query program")
 }

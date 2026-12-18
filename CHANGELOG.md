@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.0 (2026-12-18)
+
+### `sq` (Stury Query) & inline `~peg` grammars
+
+- Added **`sq` (Stury Query)** (`stury --sq`, `stury edit --sq`, `stury check --sq`, `.sq` files via `-f`, and `~sq{...}` cross-language embedding inside `jq` and SQL): a statically checked expression language with `for`/`group`/`join`/`match`, snapshot lossless `update { ... }` blocks (`set`, `drop`, `rename`, `insert`, `move`, `append`, `prepend`, `merge`), `shape` and declarative `check { ... }` (`assert`/`warn`) rules with source provenance, universal pattern search (`~p{}`, `~r//`, `~g//`), and direct format fact access (`.@comment*`, `.&attr`, `.@tag`).
+- Added inline **`~peg{ ... }`** / **`~peg#{ ... }#`** Parsing Expression Grammars inside `sq` for parsing custom configs, diffs, and multi-line logs into typed values with `%skip`, typed coercions (`:int`, `:float`, `:bool`, `:null`, `:str`), backtracking, and `loc()` line/column provenance.
+
+### Native `.bstury` binary container
+
+- Added **`.bstury`**, a canonical lossless binary container format across CLI (`fmt`, `check`, `edit`, `diff`, `inspect`, queries, and stdin magic sniffing), Odin (`stury:lib/core/bstury`, `stury:stury`), and C API (`STURY_FORMAT_BSTURY`).
+- Supports adaptive tree and columnar tabular streams, optional per-stream Zstandard compression (`--compress zstd`), hardware-accelerated CRC-32C checksums, an O(1) multi-document directory, zero-copy borrow loading, resource bounds, and full cross-format metadata/provenance round-trips.
+
+### C API (`libstury`) consolidation & `sq` parity (breaking pre-1.0)
+
+- Consolidated per-language query APIs (`stury_jq_*`, `stury_sql_*`, `stury_jsonpath_*`, `stury_xpath_*`) into unified `stury_query_compile` / `stury_query_eval` / `stury_query_free` with `STURY_QUERY_JQ`, `STURY_QUERY_JSONPATH`, `STURY_QUERY_SQL`, `STURY_QUERY_XPATH`, and new **`STURY_QUERY_SQ`** (including `STURY_EVAL_WHERE` provenance and `opts->resolve` external source loading).
+- Added **`stury_overlay_apply_sq`** for lossless `sq` `update { ... }` overlays alongside `stury_overlay_apply_jq`.
+- Unified `_ex` and HTML insertion variants (`stury_build`, `stury_write`, `stury_overlay_commit`, `stury_schema_compile`, `stury_schema_check`, `stury_html_*_insert`), and removed `stury_convert` (use `stury_build` + `stury_write`), `stury_abi_version`, `stury_doc_page_json`, and typed overlay setters (use `stury_overlay_set_json`).
+
+### Engine, performance, playground & fixes
+
+- Shared the query planner across languages, reworked the `host` worker pool, and deduplicated engine, format, and CLI internals.
+- Optimized Zstandard, Parquet, regex, CSV, binary formats, and SQL execution, and fixed edge cases across markup, binary, config, CSV, YAML, streaming, XSD, and schema compatibility.
+- Rebuilt `README.md` with a refreshed colorized hero demo, and added `sq`, `~peg`, and `.bstury` walkthroughs to the browser playground.
+
 ## 0.4.5 (2026-12-15)
 
 ### Breaking & behavior changes

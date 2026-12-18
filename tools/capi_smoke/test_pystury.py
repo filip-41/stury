@@ -91,6 +91,7 @@ STURY_QUERY_JQ = 0
 STURY_QUERY_JSONPATH = 1
 STURY_QUERY_SQL = 2
 STURY_QUERY_XPATH = 3
+STURY_QUERY_SQ = 4
 
 STURY_EVAL_WHERE = 1 << 0
 
@@ -213,6 +214,8 @@ def bind_lib(path: str) -> ctypes.CDLL:
     lib.stury_overlay_set_json.restype = SturyErr
     lib.stury_overlay_del_path.argtypes = [vp, vp, cp, sz]
     lib.stury_overlay_del_path.restype = SturyErr
+    lib.stury_overlay_apply_sq.argtypes = [vp, vp, vp, vp]
+    lib.stury_overlay_apply_sq.restype = SturyErr
     lib.stury_overlay_commit.argtypes = [
         vp,
         vp,
@@ -264,7 +267,7 @@ def run_smoke(lib_path: str) -> None:
 
     lib = bind_lib(lib_path)
 
-    assert lib.stury_version() == b"0.4.5", f"unexpected stury_version: {lib.stury_version()!r}"
+    assert lib.stury_version() == b"0.5.0", f"unexpected stury_version: {lib.stury_version()!r}"
 
     arena = lib.stury_arena_new()
     assert arena, "stury_arena_new returned NULL"
@@ -783,6 +786,43 @@ def run_smoke(lib_path: str) -> None:
             assert html_hits == [b'{"value":"ada","path":"$[\'html\'][\'body\'][\'div\'][\'p\']"}']
         finally:
             lib.stury_query_free(q_jp)
+
+        # sq query + lossless overlay update
+        sq_prog = ctypes.c_void_p()
+        sq_src = b"{ host: input.host }"
+        assert lib.stury_query_compile(arena, sq_src, len(sq_src), STURY_QUERY_SQ, ctypes.byref(sq_prog)).code == STURY_OK
+        try:
+            sq_hits: list[bytes] = []
+
+            @EMIT_FN
+            def on_sq(_ctx, ptr, length):
+                sq_hits.append(ctypes.string_at(ptr, length))
+                return True
+
+            assert lib.stury_query_eval(arena, sq_prog, yaml_in, len(yaml_in), STURY_FORMAT_YAML, None, on_sq, None).code == STURY_OK
+            assert sq_hits == [b'{"host":"db"}']
+        finally:
+            lib.stury_query_free(sq_prog)
+
+        sq_upd = ctypes.c_void_p()
+        sq_upd_src = b'update { set input.host = "primary" }'
+        assert lib.stury_query_compile(arena, sq_upd_src, len(sq_upd_src), STURY_QUERY_SQ, ctypes.byref(sq_upd)).code == STURY_OK
+        try:
+            ydoc = ctypes.c_void_p()
+            assert lib.stury_build(arena, yaml_in, len(yaml_in), STURY_FORMAT_YAML, None, ctypes.byref(ydoc)).code == STURY_OK
+            try:
+                yov = ctypes.c_void_p()
+                assert lib.stury_overlay_new(arena, ydoc, ctypes.byref(yov)).code == STURY_OK
+                try:
+                    assert lib.stury_overlay_apply_sq(arena, yov, sq_upd, None).code == STURY_OK
+                    assert lib.stury_overlay_commit(arena, yov, STURY_FORMAT_UNKNOWN, 0, ctypes.byref(out_p), ctypes.byref(out_len), None).code == STURY_OK
+                    assert b"primary" in ctypes.string_at(out_p, out_len.value)
+                finally:
+                    lib.stury_overlay_free(yov)
+            finally:
+                lib.stury_doc_free(ydoc)
+        finally:
+            lib.stury_query_free(sq_upd)
 
         # 11. NULL arena rejection on output-allocating call
         err = _test_convert(lib, 

@@ -1,6 +1,6 @@
 # C API (`libstury`)
 
-`src/capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` engine across all supported formats, with caller owned arenas and no mutable global state. It covers validation, document inspection, cross format conversion, range formatting, surgical overlay editing (including jq updates), document diffing, multi-language schema validation/inference/diffing (JSON Schema, SQL DDL, XSD, DTD), jq/JSONPath/SQL/XPath queries (with sandboxed external source resolution and `--where` provenance), streaming HTML rewriting, and Zstandard compression.
+`src/capi/stury.h` exposes a C99/C11/C\+\+11 ABI for the `stury` engine across all supported formats, with caller owned arenas and no mutable global state. It covers validation, document inspection, cross format conversion, range formatting, surgical overlay editing (including jq and `sq` updates), document diffing, multi-language schema validation/inference/diffing (JSON Schema, SQL DDL, XSD, DTD), jq/JSONPath/SQL/XPath/`sq` queries (with sandboxed external source resolution and `--where` provenance), streaming HTML rewriting, and Zstandard compression.
 
 ## Building `libstury`
 
@@ -29,10 +29,10 @@ python3 tools/test_capi.py
 
 ### Version
 
-`src/capi/stury.h` defines `STURY_VERSION_MAJOR` (`0`), `STURY_VERSION_MINOR` (`4`), `STURY_VERSION_PATCH` (`5`), and `STURY_VERSION_STRING` (`"0.4.5"`), and exports:
+`src/capi/stury.h` defines `STURY_VERSION_MAJOR` (`0`), `STURY_VERSION_MINOR` (`5`), `STURY_VERSION_PATCH` (`0`), and `STURY_VERSION_STRING` (`"0.5.0"`), and exports:
 
 ```c
-const char *stury_version(void);     /* returns static NUL-terminated "0.4.5" */
+const char *stury_version(void);     /* returns static NUL-terminated "0.5.0" */
 ```
 
 ## Ownership, lifetimes, and thread safety
@@ -183,8 +183,8 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 - **Formats**: `stury_format_by_name`, `stury_format_of_path`, `stury_format_detect`, `stury_format_caps`, `stury_format_facts`
 - **Documents, inspection, & formatting**: `stury_validate`, `stury_build`, `stury_inspect`, `stury_doc_free`, `stury_doc_facts`, `stury_doc_node_count`, `stury_write`, `stury_fmt_range` (formats only the minimal syntax node(s) covering a 1-based half-open line:col range `[start_line:start_col, end_line:end_col)` and splices the result back into `src`, taking optional `const stury_write_opts_t *opts` and `const stury_build_opts_t *build_opts`), `stury_diff`
 - **Schemas (JSON Schema Drafts 4–2020-12, SQL DDL, XSD, DTD)**: `stury_schema_compile`, `stury_schema_free`, `stury_schema_check`, `stury_schema_infer`, `stury_schema_diff`
-- **Lossless overlay editing (RFC 6901 JSON Pointer paths & jq updates)**: `stury_overlay_new`, `stury_overlay_free`, `stury_overlay_set_json`, `stury_overlay_del_path` (deleting a missing path is an idempotent no-op and returns `STURY_OK`), `stury_overlay_apply_jq`, `stury_overlay_commit` (pass `STURY_FORMAT_UNKNOWN` as `target` to commit in the base document's own format, or another format ID to convert the edited document)
-- **Queries (jq, RFC 9535 JSONPath, stateless SQL, W3C XPath 1.0)**: `stury_query_compile`, `stury_query_free`, `stury_query_eval`
+- **Lossless overlay editing (RFC 6901 JSON Pointer paths, jq & `sq` updates)**: `stury_overlay_new`, `stury_overlay_free`, `stury_overlay_set_json`, `stury_overlay_del_path` (deleting a missing path is an idempotent no-op and returns `STURY_OK`), `stury_overlay_apply_jq`, `stury_overlay_apply_sq`, `stury_overlay_commit` (pass `STURY_FORMAT_UNKNOWN` as `target` to commit in the base document's own format, or another format ID to convert the edited document)
+- **Queries (jq, RFC 9535 JSONPath, stateless SQL, W3C XPath 1.0, `sq`)**: `stury_query_compile`, `stury_query_free`, `stury_query_eval`
 - **Streaming HTML Rewriter (`lol_html`-style)**: `stury_html_rewriter_new`, `stury_html_rewriter_free`, `stury_html_rewriter_on_element`, `stury_html_rewriter_on_text`, `stury_html_rewriter_write`, `stury_html_rewriter_end`, plus element (`stury_html_el_*`), text chunk (`stury_html_text_*`), and end-tag (`stury_html_end_tag_*`) mutation handles
 - **Zstandard (RFC 8878) dictionaries, compression, and decompression**: `stury_zstd_dict_new` (accepts both RFC 8878 §5 formatted dictionaries and raw content dictionaries), `stury_zstd_dict_free`, `stury_zstd_decompress` (supports concatenated frames and optional `stury_budget_t.memory` output limit), `stury_zstd_compress` (`level` `0` = default `3`, or `1..9`)
 
@@ -220,15 +220,15 @@ Schema language selector `stury_schema_lang_t`: `STURY_SCHEMA_JSON` (`0`), `STUR
 
 ### Unified queries, sandboxed cross-file resolution, and provenance (`stury_query_compile`, `stury_query_eval`)
 
-Query language selector `stury_query_lang_t`: `STURY_QUERY_JQ` (`0`), `STURY_QUERY_JSONPATH` (`1`), `STURY_QUERY_SQL` (`2`), and `STURY_QUERY_XPATH` (`3`).
+Query language selector `stury_query_lang_t`: `STURY_QUERY_JQ` (`0`), `STURY_QUERY_JSONPATH` (`1`), `STURY_QUERY_SQL` (`2`), `STURY_QUERY_XPATH` (`3`), and `STURY_QUERY_SQ` (`4`).
 
-- `stury_query_compile(a, src, len, lang, &out)` / `stury_query_free(prog)`: compiles a query in `lang` into an immutable, thread-safe `stury_query_t` handle.
+- `stury_query_compile(a, src, len, lang, &out)` / `stury_query_free(prog)`: compiles a query in `lang` into an immutable, thread-safe `stury_query_t` handle. For `STURY_QUERY_SQ`, query expressions run with `stury_query_eval` and `update { ... }` blocks run with `stury_overlay_apply_sq`.
 - `stury_query_eval(a, prog, src, len, fmt, opts, emit, emit_ctx)`: evaluates `prog` against `src` with optional `stury_eval_opts_t`. For `STURY_QUERY_SQL`, `src == NULL`, `len == 0`, and `fmt == STURY_FORMAT_UNKNOWN` are permitted when querying solely resolved external sources.
 
 `stury_eval_opts_t` configures query evaluation:
 
 - `flags`: bitmask supporting `STURY_EVAL_WHERE` (`1u << 0`).
-  - For jq and SQL, when `STURY_EVAL_WHERE` is set, each emitted result is wrapped in a compact JSON provenance envelope `{"value":<v>,"path":"/...","line":N,"col":M,"at":B}` delivered via `stury_emit_fn` (constructed or aggregated values omit `path`; binary formats and unplaced values omit `line`, `col`, and `at`).
+  - For jq, SQL, and `sq`, when `STURY_EVAL_WHERE` is set, each emitted result is wrapped in a compact JSON provenance envelope `{"value":<v>,"path":"/...","line":N,"col":M,"at":B}` delivered via `stury_emit_fn` (constructed or aggregated values omit `path`; binary formats and unplaced values omit `line`, `col`, and `at`).
   - For JSONPath, when `STURY_EVAL_WHERE` is set, each emitted result is wrapped in `{"value":<v>,"path":"<RFC 9535 normalized path>"}`.
   - XPath currently accepts only `flags == 0`.
 - `budget`: `stury_budget_t` resource limits.
@@ -243,6 +243,7 @@ Query language selector `stury_query_lang_t`: `STURY_QUERY_JQ` (`0`), `STURY_QUE
   - `STURY_COMMIT_EDIT_ANCHORS` (`1u << 1`): allow editing YAML anchor definitions.
   - `STURY_COMMIT_OVERWRITE_FORMULAS` (`1u << 2`): allow value-only writes to overwrite spreadsheet formula cells.
 - `stury_overlay_apply_jq(a, ov, prog, budget)`: evaluates a compiled `STURY_QUERY_JQ` update filter `prog` against `ov` and reconciles the single output back onto `ov` in place while preserving document-origin formatting. Returns `STURY_ERR_INVALID_ARG` if `prog` was not compiled with `STURY_QUERY_JQ`.
+- `stury_overlay_apply_sq(a, ov, prog, budget)`: evaluates a compiled `STURY_QUERY_SQ` `update { ... }` program `prog` against `ov` and applies the resulting surgical mutations and metadata fact edits onto `ov` in place while preserving document-origin formatting. Returns `STURY_ERR_INVALID_ARG` if `prog` was not compiled with `STURY_QUERY_SQ` or is not an `update` program.
 - `stury_diff(a, old_doc, new_doc, mode, &out_json, &out_json_len)`: compares two parsed documents into `a` according to `stury_diff_mode_t`:
   - `STURY_DIFF_VALUE` (`0`): JSON array of structural changes `[{"path":...,"op":...,"old"?:...,"new"?:...}]`.
   - `STURY_DIFF_SHAPE` (`1`): schema compatibility report `{"backward":...,"forward":...,"changes":[...],"witness_backward"?:...,"witness_forward"?:...}`.

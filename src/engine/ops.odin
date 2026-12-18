@@ -91,7 +91,7 @@ dsv_writer_drop :: dsv.writer_drop
 dsv_writer_headed :: dsv.writer_headed
 
 @(private = "file")
-VERSION_DEFINE :: #config(STURY_VERSION, "0.4.5")
+VERSION_DEFINE :: #config(STURY_VERSION, "0.5.0")
 STURY_VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && (VERSION_DEFINE[0] == '"' || VERSION_DEFINE[0] == '\'') && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == VERSION_DEFINE[0] else VERSION_DEFINE
 
 Diff_Arrays :: diff.Arrays

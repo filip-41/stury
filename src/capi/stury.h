@@ -63,9 +63,9 @@ extern "C" {
 
 /* Library version. */
 #define STURY_VERSION_MAJOR  0
-#define STURY_VERSION_MINOR  4
-#define STURY_VERSION_PATCH  5
-#define STURY_VERSION_STRING "0.4.5"
+#define STURY_VERSION_MINOR  5
+#define STURY_VERSION_PATCH  0
+#define STURY_VERSION_STRING "0.5.0"
 
 /* Sentinel value. */
 #define STURY_NO_BYTE UINT64_MAX
@@ -205,7 +205,7 @@ typedef bool (*stury_emit_fn)(void *ctx, const uint8_t *bytes, size_t len);
  * Version
  * ------------------------------------------------------------------------- */
 
-/* Returns the NUL-terminated library version string (e.g. "0.4.5"). */
+/* Returns the NUL-terminated library version string (e.g. "0.5.0"). */
 STURY_API const char *stury_version(void);
 
 /* -------------------------------------------------------------------------
@@ -525,6 +525,18 @@ STURY_API stury_err_t stury_overlay_apply_jq(
     const stury_budget_t *budget
 );
 
+/*
+ * Applies a compiled `sq` `update { ... }` program `prog` (compiled with `STURY_QUERY_SQ`)
+ * onto `ov` in place while preserving document-origin formatting and metadata facts.
+ * `a` and `budget` are optional.
+ */
+STURY_API stury_err_t stury_overlay_apply_sq(
+    stury_arena_t        *a,
+    stury_overlay_t      *ov,
+    const stury_query_t  *prog,
+    const stury_budget_t *budget
+);
+
 /* Flags for `stury_overlay_commit`. */
 enum {
     STURY_COMMIT_REFLOW             = 1u << 0,
@@ -548,7 +560,7 @@ STURY_API stury_err_t stury_overlay_commit(
 );
 
 /* -------------------------------------------------------------------------
- * Queries: shared eval options, jq, RFC 9535 JSONPath, SQL, and W3C XPath 1.0
+ * Queries: shared eval options, jq, RFC 9535 JSONPath, SQL, W3C XPath 1.0, and sq
  * ------------------------------------------------------------------------- */
 
 /*
@@ -587,12 +599,15 @@ enum {
     STURY_QUERY_JQ       = 0,
     STURY_QUERY_JSONPATH = 1,
     STURY_QUERY_SQL      = 2,
-    STURY_QUERY_XPATH    = 3
+    STURY_QUERY_XPATH    = 3,
+    STURY_QUERY_SQ       = 4
 };
 
 /*
  * Compiles a query program in `lang` (`STURY_QUERY_JQ`, `STURY_QUERY_JSONPATH`,
- * `STURY_QUERY_SQL`, or `STURY_QUERY_XPATH`).
+ * `STURY_QUERY_SQL`, `STURY_QUERY_XPATH`, or `STURY_QUERY_SQ`).
+ * For `STURY_QUERY_SQ`, query expressions run with `stury_query_eval` and
+ * `update { ... }` programs run with `stury_overlay_apply_sq`.
  * `a` is optional (used only for formatted error messages).
  */
 STURY_API stury_err_t stury_query_compile(

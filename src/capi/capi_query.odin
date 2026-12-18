@@ -8,18 +8,20 @@ import "stury:lib/query"
 import "stury:stury"
 
 // Unified query compilation and handle management (`stury_query_compile`, `stury_query_free`)
-// across jq, RFC 9535 JSONPath, stateless SQL, and W3C XPath 1.0, plus shared emit/error bridges.
+// across jq, RFC 9535 JSONPath, stateless SQL, W3C XPath 1.0, and sq, plus shared emit/error bridges.
 
 STURY_QUERY_JQ       :: u32(0)
 STURY_QUERY_JSONPATH :: u32(1)
 STURY_QUERY_SQL      :: u32(2)
 STURY_QUERY_XPATH    :: u32(3)
+STURY_QUERY_SQ       :: u32(4)
 
 Query_Lang :: enum u32 {
 	Jq       = STURY_QUERY_JQ,
 	Jsonpath = STURY_QUERY_JSONPATH,
 	Sql      = STURY_QUERY_SQL,
 	Xpath    = STURY_QUERY_XPATH,
+	Sq       = STURY_QUERY_SQ,
 }
 
 Query_Handle :: struct {
@@ -29,6 +31,7 @@ Query_Handle :: struct {
 		^stury.Jsonpath_Program,
 		^stury.Sql_Program,
 		^stury.Xpath_Program,
+		^stury.Sq_Program,
 	},
 }
 
@@ -159,6 +162,17 @@ stury_query_compile :: proc "c" (
 		handle, err = compile_query_prog(a, text, .Sql, stury.sql_compile, stury.sql_destroy, "SQL compile error", alloc)
 	case STURY_QUERY_XPATH:
 		handle, err = compile_query_prog(a, text, .Xpath, stury.xpath_compile, stury.xpath_destroy, "XPath compile error", alloc)
+	case STURY_QUERY_SQ:
+		prog, qerr, msg := stury.sq_compile(text, {}, alloc)
+		if qerr != .None || prog == nil {
+			defer if len(msg) > 0 { delete(msg, alloc) }
+			if prog != nil { stury.sq_destroy(prog) }
+			if qerr == .No_Memory || (prog == nil && qerr == .None) {
+				return err_static(.No_Memory, "out of memory")
+			}
+			return Err{code = .Syntax, at = tape.NO_BYTE, message = arena_cstring(a, msg, "sq compile error")}
+		}
+		handle, err = wrap_query_handle(.Sq, prog, stury.sq_destroy, alloc)
 	case:
 		return err_static(.Invalid_Arg, "unknown query language")
 	}
@@ -180,6 +194,7 @@ stury_query_free :: proc "c" (prog: ^Query_Handle) {
 	case ^stury.Jsonpath_Program: stury.jsonpath_destroy(p)
 	case ^stury.Sql_Program:      stury.sql_destroy(p)
 	case ^stury.Xpath_Program:    stury.xpath_destroy(p)
+	case ^stury.Sq_Program:       stury.sq_destroy(p)
 	}
 	free(prog, runtime.default_allocator())
 }

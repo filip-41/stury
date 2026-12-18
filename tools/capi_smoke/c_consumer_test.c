@@ -118,9 +118,9 @@ static stury_err_t test_set_int(stury_arena_t *a, stury_overlay_t *ov, const cha
  * ------------------------------------------------------------------------- */
 static void test_abi_layout(void) {
     CHECK_EQ_U64(STURY_VERSION_MAJOR, 0);
-    CHECK_EQ_U64(STURY_VERSION_MINOR, 4);
-    CHECK_EQ_U64(STURY_VERSION_PATCH, 5);
-    CHECK(strcmp(STURY_VERSION_STRING, "0.4.5") == 0);
+    CHECK_EQ_U64(STURY_VERSION_MINOR, 5);
+    CHECK_EQ_U64(STURY_VERSION_PATCH, 0);
+    CHECK(strcmp(STURY_VERSION_STRING, "0.5.0") == 0);
     CHECK(stury_version() != NULL);
     CHECK(strcmp(stury_version(), STURY_VERSION_STRING) == 0);
 
@@ -1844,6 +1844,39 @@ static void test_extended_api(void) {
         CHECK(bytes_contains(out, out_len, "a: 1"));
         stury_overlay_free(jov);
         stury_doc_free(jdoc);
+    }
+
+    /* 7. STURY_QUERY_SQ query eval + stury_overlay_apply_sq lossless update */
+    {
+        const char *toml_in = "[server]\nhost = \"a.example\" # primary\nport = 8080\n";
+        const char *sq_q = "{ host: input.server.host, port: input.server.port }";
+        const char *sq_upd = "update { set input.server.port = 9090; insert tls = true after input.server.port }";
+        stury_query_t *qprog = NULL;
+        stury_query_t *uprog = NULL;
+        stury_doc_t *tdoc = NULL;
+        stury_overlay_t *tov = NULL;
+        ext_buf_t sbuf;
+
+        CHECK_EQ_U64(STURY_QUERY_SQ, 4u);
+        memset(&sbuf, 0, sizeof(sbuf));
+        CHECK_EQ_U64(stury_query_compile(a, sq_q, strlen(sq_q), STURY_QUERY_SQ, &qprog).code, STURY_OK);
+        CHECK_EQ_U64(stury_query_eval(a, qprog, u8_ptr(toml_in), strlen(toml_in), STURY_FORMAT_TOML_1_1, NULL, ext_emit_collect, &sbuf).code, STURY_OK);
+        CHECK(sbuf.buf != NULL && strstr(sbuf.buf, "\"host\":\"a.example\"") != NULL && strstr(sbuf.buf, "\"port\":8080") != NULL);
+        free(sbuf.buf);
+
+        CHECK_EQ_U64(stury_query_compile(a, sq_upd, strlen(sq_upd), STURY_QUERY_SQ, &uprog).code, STURY_OK);
+        CHECK_EQ_U64(stury_build(a, u8_ptr(toml_in), strlen(toml_in), STURY_FORMAT_TOML_1_1, NULL, &tdoc).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_new(a, tdoc, &tov).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_apply_sq(a, tov, qprog, NULL).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_overlay_apply_sq(a, tov, uprog, NULL).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_commit(a, tov, STURY_FORMAT_UNKNOWN, 0, &out, &out_len, NULL).code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "# primary"));
+        CHECK(bytes_contains(out, out_len, "port = 9090\ntls = true\n"));
+
+        stury_overlay_free(tov);
+        stury_doc_free(tdoc);
+        stury_query_free(uprog);
+        stury_query_free(qprog);
     }
 
     stury_arena_free(a);

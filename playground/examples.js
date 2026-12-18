@@ -54,8 +54,69 @@ stury --sql --infer --to table "SELECT n.name, SUM(c.population) AS population
 stury -s -r --infer '~sql("SELECT country, SUM(population) AS pop FROM input GROUP BY country ORDER BY pop DESC") | "\\(.country): \\(.pop)"' cities.csv
 stury --sql --to table "SELECT * FROM ~css('a.story')" page.html
 
-# RFC 9535 JSONPath is the third built-in query language.
+# RFC 9535 JSONPath is another built-in query language.
 stury --jsonpath '$.countries[?@.code == "NO"].name' countries.json`,
+  },
+  {
+    id: 'sq',
+    group: 'Query',
+    title: 'Stury Query (sq): query, update and check',
+    files: ['services.yaml', 'owners.csv', 'server.toml'],
+    script: `# Query YAML, join with CSV, and read YAML inline comments (.@comment_inline) into a table.
+stury --sq --with owners=owners.csv --to table '
+  for s in input.services {
+    join o in sources.owners on s.team == o.team
+    yield { s.name, o.owner, replicas: try_int(s.replicas) ?? 0, note: first(s.name.@comment_inline) ?? "" }
+  }' services.yaml
+
+# Lossless update block: set a value and insert a sibling key while keeping comments & timestamps.
+stury edit --sq 'set input.server.port = 9090; insert tls = true after input.server.port' server.toml
+
+# Declarative assertions and warnings with exact file:line:col provenance.
+stury check --sq '
+  assert on input.server.port: input.server.port < 1024 else "privileged port expected"
+  warn on input.server.host: not ends_with(input.server.host, ".example") else "placeholder host"
+' server.toml
+
+# Embed ~sq{...} directly inside a jq pipeline.
+stury -c '.services | ~sq{ for s in input where s.team == "core" { yield s.name } }' services.yaml`,
+  },
+  {
+    id: 'peg',
+    group: 'Query',
+    title: 'Inline ~peg grammars for custom text',
+    files: ['server.toml'],
+    script: `# Parse an ad-hoc block config into typed JSON with an inline ~peg{...} grammar.
+stury -n --sq '
+  let g = ~peg{
+    %skip := [ \\t\\r\\n]+
+    block <- { name: ident, "{" rules: @[ stmt* ] "}" } !.
+    stmt  <- { key: ident, val: ([0-9]+ :int / [^\\s;]+), ";" }
+    ident := [a-z_]+
+  };
+  parse("server { listen 8080; upstream api:9000; }", g)
+'
+
+# Typed coercions (:int, :bool, :null) backtrack cleanly to the next choice on mismatch.
+stury -n -c --sq '
+  let g = ~peg{
+    %skip := [ \\t]+
+    items <- @[ item+ ] !.
+    item  <- tok :int / tok :bool / tok :null / tok
+    tok   := [^\\s]+
+  };
+  parse("42 on ~ 42px offline", g)
+'
+
+# Run a ~peg grammar over raw file text (-R -s) and keep line provenance via loc().
+stury -R -s -c --sq '
+  let g = ~peg{
+    %skip := ([ \\t\\r\\n] / "#" [^\\n]* / "[" [^\\n]*)+
+    file  <- @[ pair* ] !.
+    pair  <- { key: [a-z_]+, "=", val: [^\\n#]+ }
+  };
+  for p in parse(raw(input), g)[*] { yield { key: p.key, val: trim(p.val), line: loc(p).line } }
+' server.toml`,
   },
   {
     id: 'with',
@@ -152,6 +213,24 @@ stury fmt --to cbor old.json | stury --from cbor -c .
 
 # Normalize JSON5 (comments, unquoted keys, hex literals, trailing commas) to strict JSON.
 stury fmt --from json5 --to json app.json5`,
+  },
+  {
+    id: 'bstury',
+    group: 'Convert',
+    title: 'Lossless .bstury binary container',
+    files: ['server.toml', 'cities.csv'],
+    script: `# Pack TOML into a lossless .bstury container with per-stream zstd compression.
+stury fmt --to bstury --compress zstd server.toml > server.bstury
+
+# Inspect container metadata, origin format, and preserved facts without decoding.
+stury inspect server.bstury
+
+# Restore the original format verbatim (comments, styles, and native timestamp intact).
+stury fmt server.bstury
+
+# Pack tabular CSV into columnar .bstury and query it directly with SQL.
+stury fmt --infer --to bstury --compress zstd cities.csv > cities.bstury
+stury --sql --to table "SELECT country, SUM(population) AS population FROM input GROUP BY country ORDER BY population DESC" cities.bstury`,
   },
 
   {
