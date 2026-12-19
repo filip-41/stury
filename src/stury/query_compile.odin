@@ -12,7 +12,7 @@ import "stury:lang/sql"
 import "stury:lang/xpath"
 
 // Compiled query program lifecycle (`jq`, RFC 9535 `jsonpath`, stateless `sql`),
-// standard 4-language `embed_registry`, relational hash-join helpers, and multi-source auxiliary forwards.
+// standard cross-language `embed_registry`, relational hash-join helpers, and multi-source auxiliary forwards.
 
 // Cached analyzed `jq.Plan` lets `jq_run` avoid re-analyzing the AST per invocation
 // and safely share a single `^Jq_Program` concurrently across threads.
@@ -45,7 +45,7 @@ wrap_jq_program :: proc(inner: ^jq.Program, errors: []jq.Compile_Error, allocato
 	return w, errors
 }
 
-// Builds the standard `query.Embed_Registry` (`~jq`, `~sql`, `~jsonpath`, `~css`, `~xpath`, `~sq`).
+// Builds the standard `query.Embed_Registry` (`~jq`, `~sql`, `~jsonpath`, `~css`, `~xpath`, `~sq`, `~peg`).
 embed_registry :: proc "contextless" (sq_shadow_policy: Sq_Shadow_Policy = .Warn) -> query.Embed_Registry {
 	reg: query.Embed_Registry
 	reg.providers[.Jq] = jq.embed_provider()
@@ -54,6 +54,7 @@ embed_registry :: proc "contextless" (sq_shadow_policy: Sq_Shadow_Policy = .Warn
 	reg.providers[.Css] = engine.css_embed_provider()
 	reg.providers[.Xpath] = xpath.embed_provider()
 	reg.providers[.Sq] = sq.embed_provider(sq_shadow_policy)
+	reg.providers[.Peg] = query.peg_embed_provider()
 	return reg
 }
 

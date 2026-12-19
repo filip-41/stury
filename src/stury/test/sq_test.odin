@@ -224,28 +224,28 @@ sq_route_decisions :: proc(t: ^testing.T) {
 	}
 
 	// `.Fold` count on slurped NDJSON (`inputs`) and single-doc root JSON array (`input`),
-	// while unslurped NDJSON `input | count()` never misroutes to cross-record `.Fold`.
+	// while unslurped NDJSON `count(input)` never misroutes to cross-record `.Fold`.
 	{
-		prog := compile_ok(t, `inputs | count()`)
+		prog := compile_ok(t, `count(inputs)`)
 		defer stury.sq_destroy(prog)
 		testing.expect_value(t, decide_for(t, prog, json.Spec.Json, .Lines, nil, 128, slurp = true), engine.Route_Kind.Fold)
 		testing.expect_value(t, decide_for(t, prog, json.Spec.Json, .Lines, nil, 128, slurp = false), engine.Route_Kind.Records_Serial)
 	}
 	{
-		prog := compile_ok(t, `input | count()`)
+		prog := compile_ok(t, `count(input)`)
 		defer stury.sq_destroy(prog)
 		testing.expect_value(t, decide_for(t, prog, json.Spec.Json, .Single, nil, 128), engine.Route_Kind.Fold)
 		testing.expect_value(t, decide_for(t, prog, json.Spec.Json, .Lines, nil, 128), engine.Route_Kind.Records_Serial)
 	}
 	// `.Fold` array sum over slurped records or root array.
 	{
-		prog := compile_ok(t, `inputs[*].amt | sum()`)
+		prog := compile_ok(t, `sum(inputs[*].amt)`)
 		defer stury.sq_destroy(prog)
 		testing.expect_value(t, decide_for(t, prog, json.Spec.Json, .Concatenated, nil, 128, slurp = true), engine.Route_Kind.Fold)
 	}
 	// `.Fold` first-if over slurped records.
 	{
-		prog := compile_ok(t, `for o in inputs { where o.id == 42; break o }`)
+		prog := compile_ok(t, `first(for o in inputs { where o.id == 42; yield o })`)
 		defer stury.sq_destroy(prog)
 		testing.expect_value(t, decide_for(t, prog, json.Spec.Json, .Lines, nil, 128, slurp = true), engine.Route_Kind.Fold)
 	}
@@ -289,7 +289,7 @@ sq_eval_routes_execute_correctly :: proc(t: ^testing.T) {
 
 	// Fold count/sum/first_if actually execute on slurped NDJSON (`inputs`) and root JSON arrays (`input`).
 	{
-		prog := compile_ok(t, `inputs | count()`)
+		prog := compile_ok(t, `count(inputs)`)
 		defer stury.sq_destroy(prog)
 		items, res := eval_sq_items(t, prog, transmute([]u8)string("{\"x\":1}\n{\"x\":2}\n{\"x\":3}\n"), json.Spec.Json, {framing = .Lines, slurp = true})
 		defer delete(items)
@@ -297,7 +297,7 @@ sq_eval_routes_execute_correctly :: proc(t: ^testing.T) {
 		assert_items_equal(t, items, {`3`})
 	}
 	{
-		prog := compile_ok(t, `input | count()`)
+		prog := compile_ok(t, `count(input)`)
 		defer stury.sq_destroy(prog)
 		items, res := eval_sq_items(t, prog, transmute([]u8)string(`[{"x":1},{"x":2},{"x":3}]`), json.Spec.Json)
 		defer delete(items)
@@ -305,7 +305,7 @@ sq_eval_routes_execute_correctly :: proc(t: ^testing.T) {
 		assert_items_equal(t, items, {`3`})
 	}
 	{
-		prog := compile_ok(t, `for o in inputs { where o.id == 42; break o }`)
+		prog := compile_ok(t, `first(for o in inputs { where o.id == 42; yield o })`)
 		defer stury.sq_destroy(prog)
 		items, res := eval_sq_items(t, prog, transmute([]u8)string("{\"id\":1}\n{\"id\":42}\n{\"id\":43}\n"), json.Spec.Json, {framing = .Lines, slurp = true})
 		defer delete(items)
@@ -314,7 +314,7 @@ sq_eval_routes_execute_correctly :: proc(t: ^testing.T) {
 	}
 	// Complex predicate routes through residual `.Eval_Pred`.
 	{
-		prog := compile_ok(t, `for o in inputs { where lower(o.name) == "bob"; break o }`)
+		prog := compile_ok(t, `first(for o in inputs { where lower(o.name) == "bob"; yield o })`)
 		defer stury.sq_destroy(prog)
 		items, res := eval_sq_items(t, prog, transmute([]u8)string("{\"name\":\"Ada\"}\n{\"name\":\"bob\"}\n"), json.Spec.Json, {framing = .Lines, slurp = true})
 		defer delete(items)
@@ -338,6 +338,117 @@ sq_eval_routes_execute_correctly :: proc(t: ^testing.T) {
 		defer delete(items)
 		defer stury.query_result_destroy(&res)
 		assert_items_equal(t, items, {`"bob"`})
+	}
+}
+
+// Fold, conditional-whole, and residual predicate routes raise the same positioned error as plain evaluation.
+@(test)
+sq_absent_ordering_raises_on_every_route :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Case :: struct {
+		src, data, want: string,
+		opts:            stury.Query_Options,
+	}
+	rows := "{\"x\":5}\n{\"y\":1}\n{\"x\":7}\n"
+	for c in ([?]Case{
+		{`count(for o in input { where o.x > 1; yield o })`, `[{"x":5},{"y":1}]`, "1:34: absent is not allowed in comparison '>'", {}},
+		{`first(for o in input { where o.x > 6; yield o })`, `[{"x":5},{"y":1},{"x":7}]`, "1:34: absent is not allowed in comparison '>'", {}},
+		{`first(for o in inputs { where o.x > 6; yield o })`, rows, "1:35: absent is not allowed in comparison '>'", {framing = .Lines, slurp = true}},
+		{`for o in input { where o.x > 1; yield o }`, `[{"x":5},{"y":1}]`, "1:28: absent is not allowed in comparison '>'", {}},
+		{`count([for o in input { where o.x > 1; yield o }])`, `[{"x":5},{"y":1}]`, "1:35: absent", {}},
+		{`if input.x > 1 then input`, `{}`, "1:12: absent is not allowed in comparison '>'", {}},
+		{`if input.x > 1 then input`, rows, "1:12: absent is not allowed in comparison '>'", {framing = .Lines}},
+		{`for o in [input] { where o.x > 1; yield o }`, rows, "1:30: absent", {framing = .Lines}},
+		{`for o in [input] { where o.y == 1 and o.x > 1; yield o }`, rows, "1:43: absent is not allowed in comparison '>'", {framing = .Lines}},
+		{`count(for o in inputs { where o.x > 1; yield o })`, rows, "1:35: absent", {framing = .Lines, slurp = true}},
+	}) {
+		prog := compile_ok(t, c.src)
+		col: Test_Collect
+		r := stury.sq_eval(prog, transmute([]u8)c.data, json.Spec.Json, test_emit, &col, c.opts)
+		testing.expectf(t, r.err != .None && strings.contains(r.message, c.want), "%s: %v %q", c.src, r.err, r.message)
+		stury.query_result_destroy(&r)
+		test_collect_destroy(&col)
+		stury.sq_destroy(prog)
+	}
+
+	// >320 KiB parallel NDJSON exercises parallel Count_If and Conditional_Whole error reporting
+	// and deterministic earliest-row (`order_key`) tie-breaking across worker chunks.
+	pool: host.Pool
+	testing.expect_value(t, host.pool_init(&pool, 4), nil)
+	defer host.pool_destroy(&pool)
+	min_bytes := max(int(engine.RECORDS_PARALLEL_FROM) + 64 * 1024, 320 * 1024)
+	build_big := proc(early_bad, late_bad: string, target: int) -> string {
+		sb := strings.builder_make(context.allocator)
+		for i := 0; strings.builder_len(sb) < target; i += 1 {
+			if i == 25 {
+				strings.write_string(&sb, early_bad)
+			} else {
+				strings.write_string(&sb, "{\"x\":5,\"pad\":\"0123456789abcdef0123456789abcdef\"}\n")
+			}
+		}
+		strings.write_string(&sb, late_bad)
+		return strings.to_string(sb)
+	}
+	// Early chunk fails with absent comparison, late chunk fails with string/int type error -> absent wins.
+	big_absent_first := build_big("{\"y\":1}\n", "{\"x\":\"bad\"}\n", min_bytes)
+	defer delete(big_absent_first)
+	// Early chunk fails with string/int type error, late chunk fails with absent comparison -> type error wins.
+	big_type_first := build_big("{\"x\":\"bad\"}\n", "{\"y\":1}\n", min_bytes)
+	defer delete(big_type_first)
+	for pc in ([?]struct {
+		src, data, want: string,
+		slurp:           bool,
+	}{
+		{`count(for o in inputs { where o.x > 1; yield o })`, big_absent_first, "absent is not allowed in comparison '>'", true},
+		{`count(for o in inputs { where o.x > 1; yield o })`, big_type_first, "cannot compare", true},
+		{`if input.x > 1 then input`, big_absent_first, "absent is not allowed in comparison '>'", false},
+		{`if input.x > 1 then input`, big_type_first, "cannot compare", false},
+	}) {
+		prog := compile_ok(t, pc.src)
+		col: Test_Collect
+		r := stury.sq_eval(prog, transmute([]u8)pc.data, json.Spec.Json, test_emit, &col, {
+			framing = .Lines,
+			slurp   = pc.slurp,
+			read    = {runner = &pool.runner},
+		})
+		testing.expectf(t, r.err != .None && strings.contains(r.message, pc.want), "parallel %s: %v %q", pc.src, r.err, r.message)
+		stury.query_result_destroy(&r)
+		test_collect_destroy(&col)
+		stury.sq_destroy(prog)
+	}
+}
+
+// Typed `def` parameters demand whole objects under partial-build routing so extra bogus keys fail validation.
+@(test)
+sq_typed_def_param_validates_under_partial_routing :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	{
+		prog := compile_ok(t, `shape User { name: string, age: int } def get_name(u: User) = u.name; get_name(input)`)
+		defer stury.sq_destroy(prog)
+		items, ok_res := eval_sq_items(t, prog, transmute([]u8)string(`{"name":"alice","age":30}`), json.Spec.Json)
+		defer delete(items)
+		defer stury.query_result_destroy(&ok_res)
+		assert_items_equal(t, items, {`"alice"`})
+
+		col: Test_Collect
+		defer test_collect_destroy(&col)
+		bad_res := stury.sq_eval(prog, transmute([]u8)string(`{"name":"alice","age":30,"bogus":1}`), json.Spec.Json, test_emit, &col)
+		defer stury.query_result_destroy(&bad_res)
+		testing.expectf(t, bad_res.err != .None, "expected validation error on bogus key, got ok")
+	}
+	{
+		prog := compile_ok(t, `shape User { name: string, age: int } def get_name(u: User) = u.name; get_name(input.users[*])`)
+		defer stury.sq_destroy(prog)
+		items, ok_res := eval_sq_items(t, prog, transmute([]u8)string(`{"users":[{"name":"a","age":1},{"name":"b","age":2}]}`), json.Spec.Json)
+		defer delete(items)
+		defer stury.query_result_destroy(&ok_res)
+		assert_items_equal(t, items, {`"a"`, `"b"`})
+
+		col: Test_Collect
+		defer test_collect_destroy(&col)
+		bad_res := stury.sq_eval(prog, transmute([]u8)string(`{"users":[{"name":"a","age":1},{"name":"b","age":2,"bogus":1}]}`), json.Spec.Json, test_emit, &col)
+		defer stury.query_result_destroy(&bad_res)
+		testing.expectf(t, bad_res.err != .None, "expected validation error on mapped bogus key, got ok")
 	}
 }
 
@@ -674,7 +785,7 @@ sq_review_batch5b_regressions :: proc(t: ^testing.T) {
 		defer stury.query_result_destroy(&r1)
 		assert_items_equal(t, items1, {`1`})
 
-		p2 := compile_ok(t, `let t = input.limit; for o in input.items { where o.score > t; break o }`)
+		p2 := compile_ok(t, `let t = input.limit; first(for o in input.items { where o.score > t; yield o })`)
 		defer stury.sq_destroy(p2)
 		items2, r2 := eval_sq_items(t, p2, doc, json.Spec.Json)
 		defer delete(items2)
@@ -698,9 +809,9 @@ sq_review_batch5b_regressions :: proc(t: ^testing.T) {
 		testing.expect(t, rerr.err != .None, "expected error indexing object records with inputs[0]")
 	}
 
-	// P1-5: Polymorphic sequence-returning `yield xs` inside a `def` streams all elements.
+	// P1-5: `yield xs` of a `seq` parameter inside a `def` streams all elements.
 	{
-		prog := compile_ok(t, `def f(xs) with { @accepts: both } = for r in [1] { yield xs }; f(input.items[*].name)`)
+		prog := compile_ok(t, `def f(xs: seq) = for r in [1] { yield xs }; f(input.items[*].name)`)
 		defer stury.sq_destroy(prog)
 		items, res := eval_sq_items(t, prog, transmute([]u8)string(`{"items":[{"name":"ada"},{"name":"bob"}]}`), json.Spec.Json)
 		defer delete(items)
@@ -846,14 +957,14 @@ sq_round2_raw_spans_and_sibling_edit_regressions :: proc(t: ^testing.T) {
 	// while `raw(input)` preserves the full document source.
 	{
 		xml_src := transmute([]u8)string(`<catalog><book id="b1"><title>A</title></book></catalog>`)
-		p_title := compile_ok(t, `input.catalog.book.title | raw()`)
+		p_title := compile_ok(t, `raw(input.catalog.book.title)`)
 		defer stury.sq_destroy(p_title)
 		items1, r1 := eval_sq_items(t, p_title, xml_src, xml.Spec.Xml)
 		defer delete(items1)
 		defer stury.query_result_destroy(&r1)
 		assert_items_equal(t, items1, {`"<title>A</title>"`})
 
-		p_book := compile_ok(t, `input.catalog.book | raw()`)
+		p_book := compile_ok(t, `raw(input.catalog.book)`)
 		defer stury.sq_destroy(p_book)
 		items2, r2 := eval_sq_items(t, p_book, xml_src, xml.Spec.Xml)
 		defer delete(items2)
@@ -869,14 +980,14 @@ sq_round2_raw_spans_and_sibling_edit_regressions :: proc(t: ^testing.T) {
 	}
 	{
 		html_src := transmute([]u8)string(`<div><p class="x">Hi</p><span>Ok</span></div>`)
-		p_p := compile_ok(t, `input.html.body.div.p | raw()`)
+		p_p := compile_ok(t, `raw(input.html.body.div.p)`)
 		defer stury.sq_destroy(p_p)
 		items1, r1 := eval_sq_items(t, p_p, html_src, html.Spec.Html)
 		defer delete(items1)
 		defer stury.query_result_destroy(&r1)
 		assert_items_equal(t, items1, {`"<p class=\"x\">Hi</p>"`})
 
-		p_div := compile_ok(t, `input.html.body.div | raw()`)
+		p_div := compile_ok(t, `raw(input.html.body.div)`)
 		defer stury.sq_destroy(p_div)
 		items2, r2 := eval_sq_items(t, p_div, html_src, html.Spec.Html)
 		defer delete(items2)

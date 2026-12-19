@@ -371,6 +371,69 @@ cli_sq_peg_cross_language_embeds :: proc(t: ^testing.T) {
 		testing.expectf(t, r.code == 0, "sql embed failed: %s", r.stderr)
 		testing.expect_value(t, r.stdout, `{"k":"beta","v":200}` + "\n" + `{"k":"gamma","v":100}` + "\n")
 	}
+
+	// Direct `~peg` Embed_Lang inside `jq`: raw-brace, raw-hash, quoted, `-R -s`, `where`, and nested inside `~sql{...}`.
+	{
+		r := invoke_str({"-c", `.msg | ~peg#{ blk <- { '{', key: [a-z]+, ':', val: [0-9]+ :int, '}' } !. }#`}, `{"msg":"{port:8080}"}`)
+		defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "jq direct ~peg#{} failed: %s", r.stderr)
+		testing.expect_value(t, r.stdout, `{"key":"port","val":8080}` + "\n")
+	}
+	{
+		// `where` builtin inside jq propagates exact content-start provenance through `~peg{...}`.
+		r := invoke_str({"-c", `.msg | ~peg{ p <- { k: [a-z]+, '=', v: [0-9]+ :int } !. } | .v | where`}, `{"msg":"port=8080"}`)
+		defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "jq ~peg{} where failed: %s", r.stderr)
+		testing.expect_value(t, r.stdout, `{"file":"<stdin>","line":1,"column":14}` + "\n")
+	}
+	{
+		r := invoke_str({"-c", "-R", "-s", `~peg{ %skip := [ \t\n]+; doc <- @[ pair+ ] !.; pair <- { k: [a-z]+, '=', v: [0-9]+ :int } }`}, "a=1\nb=2\n")
+		defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "jq -R -s ~peg{} failed: %s", r.stderr)
+		testing.expect_value(t, r.stdout, `[{"k":"a","v":1},{"k":"b","v":2}]` + "\n")
+	}
+	{
+		// Nested `jq -> ~sql{ ... ~peg{...} ... }`
+		r := invoke_str({"-c", `~sql{ SELECT id, ~peg{ p <- [a-z]+ '=' [0-9]+ :int !. }(msg) AS v FROM _ ORDER BY id }`}, `[{"id":1,"msg":"x=10"},{"id":2,"msg":null}]`)
+		defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "jq -> ~sql -> ~peg failed: %s", r.stderr)
+		testing.expect_value(t, r.stdout, `{"id":1,"v":10}` + "\n" + `{"id":2,"v":null}` + "\n")
+	}
+
+	// Direct `~peg` Embed_Lang inside `SQL`: `UNNEST(~peg{...})` over string column / raw-input via jq + compile/runtime errors.
+	{
+		sql_prog := `SELECT p.k, p.v FROM UNNEST(~peg{ %skip := [ \t\n]+; doc <- @[ pair+ ] !.; pair <- { k: [a-z]+, '=', v: [0-9]+ :int } }(body)) AS p WHERE p.v >= 100 ORDER BY p.k`
+		r := invoke_str({"-c", "--sql", sql_prog}, `{"body":"alpha=50\nbeta=200\ngamma=100\n"}`)
+		defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "sql UNNEST(~peg{}) failed: %s", r.stderr)
+		testing.expect_value(t, r.stdout, `{"k":"beta","v":200}` + "\n" + `{"k":"gamma","v":100}` + "\n")
+	}
+	{
+		// Compile error exits 3.
+		r := invoke_str({"-c", `. | ~peg{ e <- e '+' '1' / '1' }`}, `"1"`)
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 3)
+		testing.expect(t, strings.contains(r.stderr, "left-recursive"), r.stderr)
+	}
+	{
+		// Runtime parse failure reports line/col and rule name.
+		r := invoke_str({"-c", `. | ~peg{ pair <- { k: [a-z]+, '=', v: num } !.; num := [0-9]+ :int }`}, `"x=bad"`)
+		defer run_out_destroy(&r)
+		testing.expect(t, r.code != 0)
+		testing.expect(t, strings.contains(r.stderr, "~peg: PEG parse failed at line 1, col 3 (rule 'num')"), r.stderr)
+	}
+	{
+		// Non-string input in jq fails cleanly (and `try ~peg{...}` catches it).
+		r_err := invoke_str({"-c", `. | ~peg{ r <- 'a' }`}, `42`)
+		defer run_out_destroy(&r_err)
+		testing.expect(t, r_err.code != 0)
+		testing.expect(t, strings.contains(r_err.stderr, "~peg: requires string input"), r_err.stderr)
+
+		r_try := invoke_str({"-c", `try ~peg{ r <- 'a' } catch "nope"`}, `42`)
+		defer run_out_destroy(&r_try)
+		testing.expectf(t, r_try.code == 0, "try ~peg failed: %s", r_try.stderr)
+		testing.expect_value(t, r_try.stdout, `"nope"` + "\n")
+	}
 }
 
 @(test)
@@ -746,7 +809,7 @@ check {
 			ok: try_decode('{"x":1}', 'json'),
 			bad: try_decode('{bad', 'json') ?? { fb: true },
 			bin_bad: try_decode('not-bytes', 'cbor') ?? 'not-bin',
-			seq: ['{"a":1}', 'oops', 99, '{"a":2}'][*] | try_decode('json') | collect()
+			seq: collect(try_decode(['{"a":1}', 'oops', 99, '{"a":2}'][*], 'json'))
 		}`}, "")
 		defer run_out_destroy(&r_ok)
 		testing.expectf(t, r_ok.code == 0, "code=%d stderr=%s", r_ok.code, r_ok.stderr)

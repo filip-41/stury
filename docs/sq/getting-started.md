@@ -4,26 +4,26 @@ This 5-minute tour introduces `sq` through runnable `stury --sq` commands across
 
 ---
 
-## 1. JSON: paths, defaults, and pipes
+## 1. JSON: paths, defaults, and sequence auto-mapping
 
-In `sq`, the current document is bound to `input`. Use `.field` to read members, `??` to coalesce `null` or missing (`absent`) values, and `|` to pass values left-to-right into functions or postfix steps.
+In `sq`, the current document is bound to `input`. Use `.field` to read members, `??` to coalesce `null` or missing (`absent`) values, and prefix function calls (`lower(trim(s))`) to transform values.
 
 ```sh
 # Read a nested field with a fallback default
 echo '{"user": {"name": "  Ada  ", "role": null}}' \
-  | stury --sq '{ name: input.user.name | trim() | lower(), role: input.user.role ?? "member" }'
+  | stury --sq '{ name: lower(trim(input.user.name)), role: input.user.role ?? "member" }'
 # {
 #   "name": "ada",
 #   "role": "member"
 # }
 ```
 
-Project an array into a lazy sequence with `[*]`, and pipe a sequence into either a single-value function (which maps element-wise) or an aggregate function (which reduces the sequence):
+Project an array into a lazy sequence with `[*]`. Passing a sequence to a single-value function maps element-wise automatically, while aggregates consume the sequence whole:
 
 ```sh
 # Auto-map trim() and upper() over elements, then collect into an array
 echo '{"tags": [" api ", " core", "web "]}' \
-  | stury --sq '[input.tags[*] | trim() | upper()]'
+  | stury --sq '[upper(trim(input.tags[*]))]'
 # [
 #   "API",
 #   "CORE",
@@ -32,7 +32,7 @@ echo '{"tags": [" api ", " core", "web "]}' \
 
 # Reduce a sequence with aggregates
 echo '{"prices": [12, 25, 8, 15]}' \
-  | stury --sq '{ n: input.prices[*] | count(), total: input.prices[*] | sum(), avg: input.prices[*] | avg() }'
+  | stury --sq '{ n: count(input.prices[*]), total: sum(input.prices[*]), avg: avg(input.prices[*]) }'
 # {
 #   "n": 4,
 #   "total": 60,
@@ -173,7 +173,7 @@ stury -s --sq -c '
     yield {
       path,
       requests: count(rows),
-      avg_ms: avg(rows[*].ms) | round(1),
+      avg_ms: round(avg(rows[*].ms), 1),
       p95_ms: percentile(rows[*].ms, 0.95),
     }
   }
@@ -220,5 +220,5 @@ stury -f report.sq docs/demo/files/services.yaml
 ## Next steps
 
 - Already know `jq` or `SQL`? Read [Coming from jq & SQL](coming-from-jq-sql.md) for a side-by-side translation table.
-- Dive into the language semantics in [Expressions, Values, and Pipes](expressions-and-pipes.md).
+- Dive into the language semantics in [Expressions and Values](expressions.md).
 - Explore [Queries, Grouping, and Joins](queries-and-joins.md), [Patterns and Universal Search](patterns-and-search.md), [Lossless Updates and Metadata Facts](update-and-facts.md), and [Shapes and Declarative Checks](shapes-and-check.md).

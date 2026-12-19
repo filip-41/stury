@@ -96,21 +96,9 @@ eval_scalar_call :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if query.type_of(v) != .Number {
 			return ec_fail(ec, .Failed, "ABS requires a numeric operand")
 		}
-		if query.is_nan_value(v) {
-			return query.double_value(math.nan_f64()), true
-		}
-		if query.compare_numbers(h, v, query.int_value(0)) < 0 {
-			neg, st := query.num_neg(h, v)
-			if st != .Ok { return ec_fail_heap(ec) }
-			return neg, true
-		}
-		if v.kind != .Int && v.kind != .Big {
-			f := query.as_f64(v)
-			if f == 0 && (transmute(u64)f >> 63) != 0 {
-				return query.double_value(0.0), true
-			}
-		}
-		return query.retain(v), true
+		out, st := query.num_abs(h, v)
+		if st != .Ok { return ec_fail_heap(ec) }
+		return out, true
 
 	case .Round:
 		v, ok1 := eval_expr(ec, e.list[0])

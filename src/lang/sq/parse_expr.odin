@@ -163,7 +163,7 @@ peek_comparison_op :: proc(p: ^Parser) -> (op: Bin_Op, two_tokens: bool, ok: boo
 
 @(private)
 parse_comparison :: proc(p: ^Parser) -> ^Expr {
-	lhs := parse_pipe(p)
+	lhs := parse_with(p)
 	if p.has_err { return nil }
 	op, two_tokens, has_op := peek_comparison_op(p)
 	if !has_op {
@@ -175,7 +175,7 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 	}
 	op_tok := p_advance(p)
 	if two_tokens { p_advance(p) }
-	rhs := parse_pipe(p)
+	rhs := parse_with(p)
 	if p.has_err { return nil }
 	e := p_new_expr(p, .Binary, op_tok.lo)
 	if e == nil { return nil }
@@ -228,50 +228,12 @@ parse_with_clause :: proc(p: ^Parser, lhs: ^Expr) -> ^Expr {
 }
 
 @(private)
-parse_pipe :: proc(p: ^Parser) -> ^Expr {
+parse_with :: proc(p: ^Parser) -> ^Expr {
 	lhs := parse_left_binop(p, 3, 5, parse_unary)
 	if p.has_err { return nil }
-	for p.cur.kind == .Pipe || p_kw(p, "with") {
-		if p_kw(p, "with") {
-			lhs = parse_with_clause(p, lhs)
-			if p.has_err { return nil }
-			continue
-		}
-		pipetok := p_advance(p)
-		#partial switch p.cur.kind {
-		case .Dot, .Opt_Dot, .Dot_Fact, .Dot_Attr, .Star_Bracket, .LBracket, .Opt_Bracket:
-			lhs = parse_postfix_chain(p, lhs)
-			if p.has_err { return nil }
-			continue
-		}
-		if p.cur.kind == .Ident {
-			if p_peek(p).kind != .LParen {
-				name := token_text(p.src, p.cur)
-				p_fail_parts(p, .Syntax, p.cur, "function calls on the right side of '|' require '()'",
-					"function calls on the right side of '|' require '()' (use '| ", name, "()')")
-				return nil
-			}
-			ntok := p_advance(p)
-			name := p_clone(p, token_text(p.src, ntok))
-			_ = p_advance(p) // '('
-			extra_args, aok := parse_call_args(p, "expected ')' after call arguments")
-			if !aok { return nil }
-			new_args := make([]^Expr, len(extra_args) + 1, p.alloc)
-			if new_args == nil {
-				p_fail(p, .Memory, "out of memory", pipetok)
-				return nil
-			}
-			new_args[0] = lhs
-			copy(new_args[1:], extra_args)
-			call := p_new_expr(p, .Call, pipetok.lo)
-			if call == nil { return nil }
-			call.call_name, call.args, call.from_pipe = name, new_args, true
-			lhs = parse_postfix_chain(p, call)
-			if p.has_err { return nil }
-			continue
-		}
-		p_fail(p, .Syntax, "right side of '|' must be a function call with '()' or a postfix accessor", pipetok)
-		return nil
+	for p_kw(p, "with") {
+		lhs = parse_with_clause(p, lhs)
+		if p.has_err { return nil }
 	}
 	return lhs
 }
@@ -355,6 +317,7 @@ parse_postfix_chain :: proc(p: ^Parser, initial: ^Expr) -> ^Expr {
 			ne.base = e
 			e = ne
 		case .LBracket, .Opt_Bracket:
+			if p.cur.newline_before { return e }
 			btok := p_advance(p)
 			opt := btok.kind == .Opt_Bracket
 			lo: ^Expr
@@ -435,12 +398,12 @@ parse_primary :: proc(p: ^Parser) -> ^Expr {
 	case .Ident:
 		p_advance(p)
 		name := p_clone(p, token_text(p.src, tok))
-		if p.cur.kind == .LBrace && (name == "update" || name == "check") {
+		if !p.cur.newline_before && p.cur.kind == .LBrace && (name == "update" || name == "check") {
 			msg := "update blocks are only allowed at the top level of a program" if name == "update" else "check blocks are only allowed at the top level of a program"
 			p_fail(p, .Syntax, msg, tok)
 			return nil
 		}
-		if p_eat_kind(p, .LParen) {
+		if !p.cur.newline_before && p_eat_kind(p, .LParen) {
 			args, aok := parse_call_args(p, "expected ')' after call arguments")
 			if !aok { return nil }
 			e := p_new_expr(p, .Call, tok.lo)

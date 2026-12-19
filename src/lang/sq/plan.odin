@@ -597,9 +597,6 @@ sq_demand_clauses :: proc(
 	switch terminal {
 	case .Yield:
 		acc = query.need_join(a.scratch, acc, sq_demand_expr(a, terminal_expr, out, frame))
-	case .Break:
-		sq_add_serial(a, "break")
-		acc = query.need_join(a.scratch, acc, sq_demand_expr(a, terminal_expr, out, frame))
 	case .Nested:
 		if terminal_expr != nil {
 			acc = query.need_join(a.scratch, acc, sq_demand_expr(a, terminal_expr, out, frame))
@@ -734,27 +731,35 @@ sq_demand_call :: proc(a: ^Sq_Analyzer, e: ^Expr, out: query.Need, env: ^Sq_Env)
 	if frame == nil {
 		return query.whole_need(.Analysis_Cap, out.facts)
 	}
-	if e.pipe_map && len(e.args) > 0 && len(def.param_ids) > 0 {
-		append(&frame.slots, Sq_Slot_Bind{key = def.param_ids[0], is_param = true, kind = .Flow})
-		for i in 1 ..< len(e.args) {
-			if i >= len(def.param_ids) { break }
-			sq_env_add_alias(frame, def.param_ids[i], true, e.args[i], env)
-		}
-		acc := sq_demand_expr(a, def.expr, out, frame)
-		elem_need: query.Need
-		if b := sq_env_find(frame, def.param_ids[0], true); b != nil {
-			elem_need = b.need
-		}
-		src_out := sq_propagate_iter_source(a, e.args[0], elem_need, acc.facts || elem_need.facts)
-		return query.need_join(a.scratch, acc, sq_demand_expr(a, e.args[0], src_out, env))
+	mapped := e.map_arg_idx >= 0 && e.map_arg_idx < len(e.args) && e.map_arg_idx < len(def.param_ids)
+	m := e.map_arg_idx if mapped else -1
+	if mapped {
+		append(&frame.slots, Sq_Slot_Bind{key = def.param_ids[m], is_param = true, kind = .Flow})
 	}
 	for arg, i in e.args {
-		if i >= len(def.param_ids) {
-			break
-		}
+		if i == m || i >= len(def.param_ids) { continue }
 		sq_env_add_alias(frame, def.param_ids[i], true, arg, env)
 	}
-	return sq_demand_expr(a, def.expr, out, frame)
+	acc := sq_demand_expr(a, def.expr, out, frame)
+	if mapped {
+		elem_need: query.Need
+		if b := sq_env_find(frame, def.param_ids[m], true); b != nil {
+			elem_need = b.need
+		}
+		if m < len(def.params) && def.params[m].type_expr != nil {
+			elem_need = query.whole_need(.Whole_Op, elem_need.facts)
+		}
+		src_out := sq_propagate_iter_source(a, e.args[m], elem_need, acc.facts || elem_need.facts)
+		acc = query.need_join(a.scratch, acc, sq_demand_expr(a, e.args[m], src_out, env))
+	}
+	for arg, i in e.args {
+		if i == m || i >= len(def.params) || i >= len(def.param_ids) { continue }
+		b := sq_env_find(frame, def.param_ids[i], true)
+		if def.params[i].type_expr != nil || ((b == nil || !b.used) && arg.cat != .Sequence) {
+			acc = query.need_join(a.scratch, acc, sq_demand_expr(a, arg, query.whole_need(.Whole_Op), env))
+		}
+	}
+	return acc
 }
 
 @(private)
@@ -771,22 +776,27 @@ sq_demand_builtin :: proc(a: ^Sq_Analyzer, e: ^Expr, out: query.Need, env: ^Sq_E
 	args := e.args
 	arg0 := args[0] if len(args) > 0 else nil
 	acc: query.Need
-	if e.pipe_map && arg0 != nil {
+	if e.map_arg_idx >= 0 && e.map_arg_idx < len(args) {
+		m := e.map_arg_idx
 		facts := false if .Plain_Strip_Facts in flags else (true if .Needs_Facts in flags else out.facts)
 		elem_need: query.Need
-		if .Grain_Keys in flags {
+		if m == 0 && .Grain_Keys in flags {
 			elem_need = query.grain_need(a.scratch, .Keys, facts)
-		} else if .Grain_Exists in flags {
+		} else if m == 0 && .Grain_Exists in flags {
 			elem_need = query.grain_need(a.scratch, .Exists, facts)
 		} else {
 			elem_need = query.whole_need(.Whole_Op, facts)
 		}
-		src_out := sq_propagate_iter_source(a, arg0, elem_need, elem_need.facts)
-		acc = sq_demand_expr(a, arg0, src_out, env)
-		for i in 1 ..< len(args) {
-			acc = query.need_join(a.scratch, acc, sq_demand_expr(a, args[i], query.whole_need(.Whole_Op, out.facts), env))
+		src_out := sq_propagate_iter_source(a, args[m], elem_need, elem_need.facts)
+		acc = sq_demand_expr(a, args[m], src_out, env)
+		for arg, i in args {
+			if i == m { continue }
+			acc = query.need_join(a.scratch, acc, sq_demand_expr(a, arg, query.whole_need(.Whole_Op, facts), env))
 		}
 		if elem_need.facts { acc.facts = true }
+		if .Serial in flags {
+			sq_add_serial(a, meta.name)
+		}
 		return acc
 	}
 	if .Serial in flags {
@@ -1293,19 +1303,19 @@ analyze_plan :: proc(
 		sq_extract_hints(&a, prog, &plan)
 	}
 
-	skip_break := plan.hints.fold.kind == .First_If
+	skip_first := plan.hints.fold.kind == .First_If
 	skip_inputs := plan.hints.fold.kind != .None && plan.hints.fold.slurp_only
 	if len(a.serial) > 0 {
 		kept := 0
 		for s in a.serial {
-			if (skip_break && s == "break") || (skip_inputs && s == query.SERIAL_WHY_INPUTS) { continue }
+			if (skip_first && s == "first") || (skip_inputs && s == query.SERIAL_WHY_INPUTS) { continue }
 			kept += 1
 		}
 		if kept > 0 {
 			if sw, err := make([]string, kept, allocator); err == nil {
 				n := 0
 				for s in a.serial {
-					if (skip_break && s == "break") || (skip_inputs && s == query.SERIAL_WHY_INPUTS) { continue }
+					if (skip_first && s == "first") || (skip_inputs && s == query.SERIAL_WHY_INPUTS) { continue }
 					sw[n] = s
 					n += 1
 				}

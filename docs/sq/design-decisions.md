@@ -6,16 +6,15 @@ This document records the settled language design choices in `sq` and the ration
 
 ## 1. Explicit `()` required on function calls
 
-**Decision:** Every function call — standalone or on the right side of `|` — must include explicit parentheses: `x | count()`, `s | trim() | lower()`, never `x | count` or `s | trim`.
+**Decision:** Every function call uses prefix syntax with explicit parentheses: `count(xs)`, `lower(trim(s))`, `loc()`, never bare function names without `()`.
 
 **Rationale:**
-- **Eliminates variable-vs-call ambiguity:** Bare identifiers always denote lexical variables or host bindings (`input`, `inputs`, `args`, `sources`). If `x | count` could invoke a zero-extra-argument function, shadowing `count` with a local variable would silently change meaning or require complex resolution rules.
-- **Uniform syntax everywhere:** A call looks identical whether written prefix (`trim(s)`), piped (`s | trim()`), or with extra arguments (`s | replace('a', 'b')`).
-- **Clear room for postfix pipe RHS:** Because bare names are never calls, postfix pipe steps (`lhs | .field`, `lhs | [0]`, `lhs | [*]`) parse cleanly without colliding with function names.
+- **Eliminates variable-vs-call ambiguity:** Bare identifiers always denote lexical variables or host bindings (`input`, `inputs`, `args`, `sources`), and zero-argument calls like `loc()` or `uuid_v7()` are visually unmistakable from variable reads.
+- **Uniform syntax everywhere:** Builtins and user-defined `def` functions share one calling convention, whether taking zero, one, or many arguments.
 
 ---
 
-## 2. Explicit `,` arm terminators and `or` (not `|`) in `match`
+## 2. Explicit `,` arm terminators and `or` in `match`
 
 **Decision:** `match` arms are separated by explicit `,` terminators (trailing comma optional before `}`), and multi-pattern arms combine alternatives with `or`:
 
@@ -28,30 +27,28 @@ match status {
 ```
 
 **Rationale:**
-- **No collision with `|` pipe:** Using `|` for pattern alternation would conflict visually and syntactically with `sq`'s data-first pipe operator inside arm bodies and guards. `or` already expresses logical disjunction everywhere else in `sq`.
-- **No whitespace fragility:** Requiring `,` between arms allows arm bodies to span multiple lines, contain chained `|` pipes, or contain nested `for`/`match` expressions without newline-sensitive heuristics.
+- **Consistent disjunction syntax:** `or` expresses disjunction everywhere in `sq` (boolean expressions and pattern alternatives alike).
+- **No whitespace fragility:** Requiring `,` between arms allows arm bodies to span multiple lines or contain nested `for`/`match` expressions without newline-sensitive heuristics.
 
 ---
 
-## 3. Sequence auto-map on `lhs | fn(...)` and `def ... with { @accepts }`
+## 3. Sequence auto-mapping on prefix calls and typed `def` parameters
 
 **Decision:**
-- When `lhs` has static category **Sequence** and `fn` expects a single **Value** in its first parameter, `lhs | fn(a, b)` automatically maps `fn(_, a, b)` element-wise over `lhs`, omitting any `absent` results and producing a **Sequence**. When `fn` accepts a **Sequence** in its first parameter (such as `count`, `sum`, `distinct`, `str_join`, or a `def` declared `with { @accepts: sequence }` / `with { @accepts: both }`), `lhs` is passed whole.
-- On `def`, an optional `with { @accepts: value | sequence | both }` clause (reusing `sq`'s `with { @key: val }` metadata syntax with bare mode atoms — **not** strings) declares first-parameter acceptance explicitly and enables static Value/Sequence overloading:
+- When a call (builtin or user `def`) receives a **Sequence**-category expression in a **single-value parameter** (any parameter not declared `seq`), it automatically maps element-wise over that Sequence argument, omitting `absent` results, flattening any sequence returned by the callee, and producing a **Sequence** (`lower(input.tags[*])`, `replace(input.tags[*], ' ', '-')`, `round(input.scores[*], 1)`). Passing a Sequence to two or more single-value parameters in one call is a compile-time error (use `zip(...)` or a `for` block).
+- When a parameter accepts a Sequence (builtins such as `count`, `sum`, `distinct`, `str_join`, `union`, `zip`, or a `def` parameter declared `xs: seq`), the Sequence is passed whole without mapping.
+- `def` parameters carry the same annotations as `let`: `p: T` with any value type (checked at call time like a typed `let`, and propagating closed-shape field checks inside the body), or the category keyword `p: seq`. A `seq` parameter takes a Sequence or an array's elements, like a builtin whose signature says `seq`; any parameter may be `seq`. An untyped parameter takes a single Value.
+- **Static overloading:** one name may have one definition whose first parameter is a Value parameter and one whose first parameter is `seq`, resolved at compile time from the first argument's category (`f(seq)` picks the `seq` overload, values pick the value overload; if only a value overload exists, `f(seq)` auto-maps over the sequence). Two definitions with the same first-parameter kind are a compile-time error.
 
 ```sq
-def biggest(x)  with { @accepts: value }    = max(x);
-def biggest(xs) with { @accepts: sequence } = max(xs);
-def pass(x)     with { @accepts: both }     = x;
+def biggest(x) = max(x)
+def biggest(xs: seq) = max(xs)
+def scale(p: { x: number, ... }, k: number) = p.x * k
 ```
 
-- **Default is always explicit `value`:** Omitting `with` is always equivalent to `with { @accepts: value }` — there is no body-based mode inference. Any unannotated `def f(x) = ...;` accepts a single Value and auto-maps element-wise under `seq | f()`.
-- **Closed bare atoms, not strings:** `@accepts` takes `value`, `sequence`, or `both` without quotes because the set of modes is closed at the language level; string literals imply open-ended text and are rejected.
-- **Static overloading:** Defining both `value` (explicit or default) and `sequence` overloads resolves statically at compile time from the first argument's category (`seq | f()` picks `sequence`, `val | f()` picks `value`). Mixing `both` with a `value`/`sequence` overload, or duplicating the same mode, is a compile error.
-
 **Rationale:**
-- **Sequences are always intentional:** Unlike `jq`, `sq` never turns a single array into a stream implicitly — a Sequence only exists because the author wrote `[*]`, `for ... yield`, `inputs`, `search(...)`, or `zip(...)`.
-- **Zero surprise on polymorphic wrappers:** Defaulting unannotated `def`s to `value` means `def row_max(x) = max(x);` behaves predictably (`[[1, 9], [2, 3]][*] | row_max()` maps per row -> `9, 3`), while opting into `with { @accepts: sequence }` or `with { @accepts: both }` makes whole-sequence consumption explicit at the declaration site.
+- **Sequences are always intentional:** Unlike `jq`, `sq` never turns a single array into a stream implicitly — a Sequence only exists because the author wrote `[*]`, `for ... yield`, `inputs`, `search(...)`, or `zip(...)`. Auto-mapping on prefix calls makes single-value transforms compose naturally over sequences (`distinct(lower(trim(input.tags[*])))`) while keeping single-value vs whole-sequence consumption explicit at every parameter.
+- **One annotation syntax:** `x: T` reads the same on `let`, `input:`, `source`, and `def` parameters; the Value/Sequence category is part of the parameter, not separate metadata, so whole-sequence consumption is explicit where the parameter is declared.
 
 ---
 
@@ -88,7 +85,7 @@ def pass(x)     with { @accepts: both }     = x;
 
 ## 6. Strict `absent` vs `null` third state + `??` coalescing
 
-**Decision:** Missing members, out-of-range indices, missing facts/attributes, `first([])`, failed `try_*`, omitted `if` `else`, unmatched `break`, and unmatched `left_join` right-hand bindings produce `absent`, which is distinct from `null`. `??` coalesces both `null` and `absent`, and never coalesces `false`, `0`, or `""`. In `match` and `~p{ ... }` patterns, `_` matches only present values (never silently swallowing `absent`), while the explicit `absent` pattern matches `absent` directly (`absent -> ...`, `absent or null -> ...`, `{ host: h, tls: absent } -> h`).
+**Decision:** Missing members, out-of-range indices, missing facts/attributes, `first([])`, failed `try_*`, omitted `if` `else`, and unmatched `left_join` right-hand bindings produce `absent`, which is distinct from `null`. `??` coalesces both `null` and `absent`, and never coalesces `false`, `0`, or `""`. In `match` and `~p{ ... }` patterns, `_` matches only present values (never silently swallowing `absent`), while the explicit `absent` pattern matches `absent` directly (`absent -> ...`, `absent or null -> ...`, `{ host: h, tls: absent } -> h`).
 
 **Rationale:**
 - **Config files care about missing vs explicit `null`:** In JSON/YAML/TOML patches and schema checks, `{ "timeout": null }` (explicitly cleared) means something different from `{}` (unspecified / inherit default). Collapsing missing keys into `null` makes that distinction impossible to preserve cleanly in object construction (`{ k: x }` omits `absent` but keeps `null`), `update` (`set x = absent` is a no-op), and `check` (`present(x)`).
@@ -107,7 +104,7 @@ update { for s in input.services where s.env == 'prod' { set s.tls = true } }
 check  { for s in input.services where s.env == 'prod' { assert s.replicas >= 2 } }
 ```
 
-Bare `where <cond>` clauses inside `{ ... }` remain valid and compose cleanly with a header `where` (the header `where` simply prepends a leading `.Where` clause before body clauses, preserving identical evaluation and scan/Parquet predicate pushdown). Meanwhile, `with { @... }` remains strictly reserved for metadata and annotations (`expr with { @comment: ... }`, `def f(x) with { @accepts: ... }`), never control-flow filtering.
+Bare `where <cond>` clauses inside `{ ... }` remain valid and compose cleanly with a header `where` (the header `where` simply prepends a leading `.Where` clause before body clauses, preserving identical evaluation and scan/Parquet predicate pushdown). Meanwhile, `with { @... }` remains strictly reserved for metadata and annotations (`expr with { @comment: ... }`), never control-flow filtering.
 
 **Rationale:**
 - **One rule everywhere:** Putting `where <cond>` right before `{` on every `for` and `group` keeps simple filters concise and readable without introducing a separate keyword or special-case syntax for `HAVING`.
@@ -134,4 +131,4 @@ Certain features from general-purpose scripting languages are intentionally excl
 - **No walrus operator (`:=`):** Assignment-inside-expression syntax blurs expression evaluation order and obscures scope boundaries. `sq` uses explicit `let` clauses (including destructuring `let`) at top level, directly inside `check { ... }` blocks, and inside `for`, `group`, `update for`, and `check for` blocks.
 - **Inline object types and raw hash embeds:** Type annotations accept inline object shapes (`input: { services: [Svc] };`, nested `{ env: string, tags?: { [string]: string } }`, open `{ id: int, ... }`) without needing throwaway `shape` names, and embedded `~sq` literals support repeated `#` raw delimiters (`~sq#{ ... }#`, `~sq##{ ... }##`, etc.) when the body contains `}#`.
 - **No `*args` / `**kwargs` variadic parameter lists on `def`:** User-defined functions take fixed positional parameters. Optional named settings belong in a plain options object (just like `search(subject, pattern, { comments: true, max_matches: 10 })`), which stays self-documenting and statically checkable without runtime keyword-argument machinery.
-- **No `return` keyword:** `sq` is expression-oriented. `def` bodies are single expressions (using `if`/`match`/`for` directly), and loops terminate explicitly with `yield` (streaming a Sequence) or `break` (early-stopping to a single Value). Keeping `yield` and `break` as the only flow terminals makes Value vs Sequence categories statically decidable everywhere.
+- **No `return` or `break` keyword:** `sq` is expression-oriented. `def` bodies are single expressions (using `if`/`match`/`for` directly), and every loop ends in `yield` (or a nested `for`/`group`), so every `for` and `group` is a Sequence. Taking the first result and stopping early is `first(for ... yield ...)`, which keeps one spelling for it and leaves no terminal whose result depends on the type of its expression.

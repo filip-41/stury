@@ -51,6 +51,12 @@ depth_limit :: #force_inline proc "contextless" (h: ^Heap) -> int {
 	return h.depth if h.depth > 0 else tape.DEFAULT_DEPTH
 }
 
+// Remaining depth and memory budget of `h` for sub-parses and codec hooks (`memory == 0` means unbounded).
+remaining_budget :: #force_inline proc "contextless" (h: ^Heap) -> tape.Budget {
+	mem_limit := (h.limit - h.used if h.limit > h.used else 1) if h.limit > 0 else u64(0)
+	return {depth = u32(depth_limit(h)), memory = mem_limit}
+}
+
 // Frees the heap's blocks and the error. Values still held lose their blocks, so the caller releases them first.
 heap_destroy :: proc(h: ^Heap) {
 	clear_error(h)

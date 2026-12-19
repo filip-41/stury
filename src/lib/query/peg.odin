@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:strconv"
+import "core:strings"
 import "stury:lib/base/peg"
 import "stury:lib/base/spell"
 import "stury:lib/core/docbuf"
@@ -503,4 +504,189 @@ peg_events_to_value :: proc(
 		return ABSENT, status
 	}
 	return val, .Ok
+}
+
+// `Embed_Provider` adapter for `~peg(...)` / `~peg{...}` / `~peg#{...}#` across jq and SQL.
+peg_embed_provider :: proc "contextless" () -> Embed_Provider {
+	return {
+		compile      = peg_embed_compile,
+		destroy      = peg_embed_destroy,
+		compose_plan = peg_embed_compose_plan,
+		run          = peg_embed_run,
+	}
+}
+
+@(private = "file")
+peg_embed_compile :: proc(req: Embed_Compile_Request) -> (res: Embed_Compile_Result, err: Compile_Error) {
+	prog, perr, ok := peg.compile(req.src, req.allocator)
+	if !ok {
+		defer peg.error_destroy(&perr, req.allocator)
+		kind: Compile_Error_Kind = .Memory if perr.message == "out of memory" else .Syntax
+		return {}, compile_error(kind, perr.offset, perr.message, req.allocator)
+	}
+	return {handle = prog}, {}
+}
+
+@(private = "file")
+peg_embed_destroy :: proc(handle: rawptr, _: runtime.Allocator) {
+	if handle != nil {
+		peg.destroy_program((^peg.Program)(handle))
+	}
+}
+
+@(private = "file")
+peg_embed_compose_plan :: proc(_: rawptr, _: Source_Demand, _: []string, allocator: runtime.Allocator) -> (Plan, bool) {
+	return Plan{
+		main      = whole_demand(facts = false, reason = .Whole_Op),
+		allocator = allocator,
+	}, true
+}
+
+@(private = "file")
+peg_embed_set_err :: proc(req: Embed_Run_Request, h: ^Heap, msg: string, fallback: string) {
+	if req.err_msg == nil { return }
+	if req.err_msg_owned != nil {
+		if cl, cerr := strings.clone(msg, heap_allocator(h)); cerr == nil {
+			req.err_msg^ = cl
+			req.err_msg_owned^ = true
+			return
+		}
+		req.err_msg_owned^ = false
+	}
+	req.err_msg^ = fallback
+}
+
+@(private = "file")
+peg_embed_origin :: proc(
+	v: Value,
+	text: string,
+	keep_origins: bool,
+	alloc: runtime.Allocator,
+) -> (origin: Maybe(tape.Origin), spans: []tape.Origin_Span, synthetic: bool) {
+	if !keep_origins {
+		return nil, nil, true
+	}
+	d, at, from_doc := value_doc_origin(v)
+	if !from_doc || d == nil || uint(at) >= uint(len(d.doc.nodes)) {
+		return nil, nil, true
+	}
+	if d.doc.format != nil && .Binary in d.doc.format.caps {
+		return nil, nil, true
+	}
+	t := d.doc.nodes[at]
+	if d.doc.format == &PEG_FORMAT && t.lo > d.doc.root_close {
+		return nil, nil, true
+	}
+	if t.spelling & tape.SPELLING_PLACED != 0 || tape.text_decodes(t) {
+		return nil, nil, true
+	}
+	if t.lo > u64(len(d.doc.src)) || u64(t.n) > u64(len(d.doc.src)) - t.lo {
+		return nil, nil, true
+	}
+	if string(d.doc.src[t.lo : t.lo + u64(t.n)]) != text {
+		return nil, nil, true
+	}
+	if d.doc.format == &PEG_FORMAT && d.doc.ext != nil && len(d.doc.ext.origin_spans) > 0 {
+		rebased, rerr := tape.rebase_origin_spans(d.doc.ext.origin_spans, d.doc.src, t.lo, t.lo + u64(t.n), alloc)
+		if rerr == nil && len(rebased) > 0 {
+			return origin_from_1based(rebased[0].byte, u64(rebased[0].line), u64(rebased[0].col)), rebased, false
+		}
+		delete(rebased, alloc)
+	}
+	pl := tape.place_at(&d.doc, &d.index, t.lo)
+	if !pl.ok || pl.line == 0 || pl.col == 0 {
+		return nil, nil, true
+	}
+	return origin_from_1based(pl.byte, pl.line, pl.col), nil, false
+}
+
+@(private = "file")
+peg_embed_line_col :: proc "contextless" (src: string, offset: int) -> (line, col: int) {
+	off := clamp(offset, 0, len(src))
+	line, col = 1, 1
+	for i in 0 ..< off {
+		b := src[i]
+		if b == '\n' {
+			line += 1
+			col = 1
+		} else if (b & 0xc0) != 0x80 {
+			col += 1
+		}
+	}
+	return line, col
+}
+
+@(private = "file")
+peg_embed_run :: proc(req: Embed_Run_Request, emit: Emit_Proc, emit_data: rawptr) -> Run_End {
+	prog := (^peg.Program)(req.handle)
+	h := req.h
+	if prog == nil || h == nil { return .Failed }
+
+	budget, bok := embed_step_budget(req.steps_remaining)
+	if !bok { return .Exceeded }
+	sb := step_budget_init(budget.steps, req.cancel)
+	defer embed_step_budget_finish(req.steps_remaining, &sb)
+
+	if req.input.kind == .Absent || type_of(req.input) != .String {
+		if req.err_msg != nil {
+			req.err_msg^ = "~peg: requires string input"
+			if req.err_msg_owned != nil { req.err_msg_owned^ = false }
+		}
+		return .Failed
+	}
+
+	alloc := heap_allocator(h)
+	text, text_owned, derr := decoded_text_of(req.input, alloc)
+	if derr != nil { return .Exceeded }
+	defer if text_owned { delete(text, alloc) }
+
+	origin, origin_spans, synthetic := peg_embed_origin(req.input, text, req.keep_origins, alloc)
+	defer if origin_spans != nil { delete(origin_spans, alloc) }
+
+	sc: peg.Scratch
+	defer peg.scratch_destroy(&sc)
+	val, res, st := peg_parse_to_document(
+		h, prog, &sc, text, prog.entry_rule,
+		partial = false, start = 0,
+		budget = &sb, origin = origin, synthetic = synthetic, origin_spans = origin_spans,
+	)
+	if st != .Ok {
+		if h.tainted {
+			clear_error(h)
+			return .Tainted
+		}
+		if req.cancel != nil && intrinsics.atomic_load_explicit(req.cancel, .Relaxed) != 0 {
+			clear_error(h)
+			return .Stopped
+		}
+		if h.err.kind == .Budget || h.err.kind == .Memory {
+			if req.err_msg != nil && h.err.kind == .Budget && len(h.err.detail) > 0 {
+				buf: [256]u8 = ---
+				msg := fmt.bprintf(buf[:], "~peg: %s", h.err.detail)
+				peg_embed_set_err(req, h, msg, "~peg: budget exceeded")
+			}
+			clear_error(h)
+			return .Exceeded
+		}
+		e := take_error(h)
+		defer destroy_error(h, &e)
+		buf: [256]u8 = ---
+		msg := fmt.bprintf(buf[:], "~peg: %s", error_summary(&e, "PEG parse failed"))
+		peg_embed_set_err(req, h, msg, "~peg: PEG parse failed")
+		return .Failed
+	}
+	if res.status != .Ok {
+		line, col := peg_embed_line_col(text, res.furthest_pos)
+		rule_name := prog.rules[res.furthest_rule].name if int(res.furthest_rule) < len(prog.rules) else ""
+		buf: [256]u8 = ---
+		msg := fmt.bprintf(buf[:], "~peg: PEG parse failed at line %d, col %d (rule '%s')", line, col, rule_name) if len(rule_name) > 0 else fmt.bprintf(buf[:], "~peg: PEG parse failed at line %d, col %d", line, col)
+		peg_embed_set_err(req, h, msg, "~peg: PEG parse failed")
+		return .Failed
+	}
+	if emit == nil {
+		release(h, val)
+		return .Done
+	}
+	_ = emit(emit_data, val)
+	return .Done
 }

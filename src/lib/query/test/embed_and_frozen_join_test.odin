@@ -39,6 +39,13 @@ embed_registry_tags_brief_and_depth_cap :: proc(t: ^testing.T) {
 		testing.expect(t, !ok && !fmt_flag)
 		l, fmt_flag, ok = query.embed_lang_from_tag("SQ", true)
 		testing.expect(t, ok && !fmt_flag && l == .Sq)
+		l, fmt_flag, ok = query.embed_lang_from_tag("peg", false)
+		testing.expect(t, ok && !fmt_flag && l == .Peg)
+		testing.expect_value(t, query.embed_lang_name(.Peg), "peg")
+		l, fmt_flag, ok = query.embed_lang_from_tag("PEG", false)
+		testing.expect(t, !ok && !fmt_flag)
+		l, fmt_flag, ok = query.embed_lang_from_tag("PEG", true)
+		testing.expect(t, ok && !fmt_flag && l == .Peg)
 	}
 
 	// Data format guardrails MUST be refused with `is_format == true`.
@@ -707,4 +714,223 @@ keyed_heap_seed_objects_hashes_and_frozen_index :: proc(t: ^testing.T) {
 	defer query.release(&h_rand, probe_k)
 	hits, hit_st := query.hash_index_lookup_indices(&idx, &h_rand, probe_k)
 	testing.expect(t, hit_st == .Ok && len(hits) == 2 && hits[0] == 0 && hits[1] == 2)
+}
+
+@(test)
+peg_embed_provider_scan_compile_run_and_budgets :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `scan_embed_raw` scans balanced `~peg{...}` (ignoring braces in classes/strings/comments/regex)
+	//    and raw `~peg#{...}#` delimiters.
+	{
+		src := `~peg{ blk <- { k: [^{}]+, '=', v: [0-9]+ :int } # } comment` + "\n}"
+		res, matched := query.scan_embed_raw(transmute([]u8)src, "peg", 4, case_insensitive = false)
+		testing.expect(t, matched && res.err == .None)
+		testing.expect_value(t, res.end_pos, len(src))
+		testing.expect(t, strings.contains(src[res.body_lo:res.body_hi], "k: [^{}]+"))
+
+		raw_src := `~peg#{ blk <- '{' k: [a-z]+ '}' }#`
+		rres, rmatched := query.scan_embed_raw(transmute([]u8)raw_src, "peg", 4, case_insensitive = false)
+		testing.expect(t, rmatched && rres.err == .None)
+		testing.expect_value(t, rres.end_pos, len(raw_src))
+		testing.expect_value(t, raw_src[rres.body_lo:rres.body_hi], ` blk <- '{' k: [a-z]+ '}' `)
+	}
+
+	// 2. Compile errors (syntax and left recursion) map cleanly through `compile_embed`.
+	reg: query.Embed_Registry
+	reg.providers[.Peg] = query.peg_embed_provider()
+	{
+		_, bad_err := query.compile_embed(&reg, .Peg, {src = `a <- a 'x' / 'x'`, allocator = context.allocator})
+		defer query.destroy_compile_error(&bad_err)
+		testing.expect_value(t, bad_err.kind, query.Compile_Error_Kind.Syntax)
+		testing.expect(t, strings.contains(bad_err.message, "left-recursive"), bad_err.message)
+	}
+
+	// 3. Compile, compose_plan, run on plain string, escaped JSON `.Node`, mismatch, non-string, and step cap.
+	ep, cerr := query.compile_embed(&reg, .Peg, {
+		src       = `doc <- { a: [a-z]+, '\n', k: [a-z]+, '=', v: [0-9]+ :int } !.`,
+		allocator = context.allocator,
+	})
+	testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
+	defer query.destroy_embed_program(&ep)
+
+	plan, plan_ok := ep.provider.compose_plan(ep.handle, {}, nil, context.allocator)
+	testing.expect(t, plan_ok && plan.main.mode == .Whole && !plan.main.facts)
+	query.destroy_plan(&plan)
+
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer {
+		testing.expect_value(t, query.heap_live(&h), u64(0))
+		query.heap_destroy(&h)
+	}
+
+	Capture :: struct {
+		h:     ^query.Heap,
+		val:   query.Value,
+		count: int,
+	}
+	cap_emit :: proc(raw: rawptr, v: query.Value) -> bool {
+		c := (^Capture)(raw)
+		c.count += 1
+		if c.count == 1 {
+			c.val = v
+		} else {
+			query.release(c.h, v)
+		}
+		return true
+	}
+
+	// Escaped JSON string `.Node` decodes `\n` before PEG matching and does not fabricate flat coordinates.
+	{
+		doc, derr := json.build(transmute([]u8)string(`{"msg":"hi\nport=8080"}`))
+		testing.expect(t, derr == nil)
+		root, rst := query.document_value(&h, doc, owned = true)
+		testing.expect_value(t, rst, query.Status.Ok)
+		defer query.release(&h, root)
+		msg, mst := query.member(&h, root, "msg")
+		testing.expect_value(t, mst, query.Status.Ok)
+		defer query.release(&h, msg)
+
+		cap_state := Capture{h = &h, val = query.ABSENT}
+		end := ep.provider.run({
+			handle       = ep.handle,
+			h            = &h,
+			input        = msg,
+			keep_origins = true,
+		}, cap_emit, &cap_state)
+		testing.expect_value(t, end, query.Run_End.Done)
+		testing.expect_value(t, cap_state.count, 1)
+		defer query.release(&h, cap_state.val)
+
+		vv, vst := query.member(&h, cap_state.val, "v")
+		testing.expect_value(t, vst, query.Status.Ok)
+		defer query.release(&h, vv)
+		n, nok := query.as_i64(vv)
+		testing.expect(t, nok && n == 8080)
+		_, has_pl := query.value_place(&h, vv)
+		testing.expect(t, !has_pl)
+	}
+
+	// Verbatim JSON string `.Node` preserves exact content-start `(byte, line, col)` when `keep_origins` is true,
+	// and omits provenance when `keep_origins` is false.
+	{
+		ep_v, verr := query.compile_embed(&reg, .Peg, {
+			src       = `doc <- { k: [a-z]+, '=', v: [0-9]+ :int, tag = 'fixed' } !.`,
+			allocator = context.allocator,
+		})
+		testing.expect_value(t, verr.kind, query.Compile_Error_Kind.None)
+		defer query.destroy_embed_program(&ep_v)
+
+		doc, derr := json.build(transmute([]u8)string(`{"msg":"port=8080"}`))
+		testing.expect(t, derr == nil)
+		root, rst := query.document_value(&h, doc, owned = true)
+		testing.expect_value(t, rst, query.Status.Ok)
+		defer query.release(&h, root)
+		msg, mst := query.member(&h, root, "msg")
+		testing.expect_value(t, mst, query.Status.Ok)
+		defer query.release(&h, msg)
+
+		cap_orig := Capture{h = &h, val = query.ABSENT}
+		end := ep_v.provider.run({handle = ep_v.handle, h = &h, input = msg, keep_origins = true}, cap_emit, &cap_orig)
+		testing.expect_value(t, end, query.Run_End.Done)
+		defer query.release(&h, cap_orig.val)
+
+		vv, vst := query.member(&h, cap_orig.val, "v")
+		testing.expect_value(t, vst, query.Status.Ok)
+		defer query.release(&h, vv)
+		pl, has_pl := query.value_place(&h, vv)
+		testing.expect(t, has_pl)
+		testing.expect_value(t, pl.byte, u64(13))
+		testing.expect_value(t, pl.line, u64(1))
+		testing.expect_value(t, pl.col, u64(14))
+
+		// Parsing a PEG constant string (`tag = 'fixed'`) must not fabricate `{byte:0, line:1, col:1}`.
+		tag_v, tst := query.member(&h, cap_orig.val, "tag")
+		testing.expect_value(t, tst, query.Status.Ok)
+		defer query.release(&h, tag_v)
+		ep_const, cerr2 := query.compile_embed(&reg, .Peg, {src = `r <- [a-z]+ !.`, allocator = context.allocator})
+		testing.expect_value(t, cerr2.kind, query.Compile_Error_Kind.None)
+		defer query.destroy_embed_program(&ep_const)
+		cap_c := Capture{h = &h, val = query.ABSENT}
+		testing.expect_value(t, ep_const.provider.run({handle = ep_const.handle, h = &h, input = tag_v, keep_origins = true}, cap_emit, &cap_c), query.Run_End.Done)
+		defer query.release(&h, cap_c.val)
+		_, const_pl := query.value_place(&h, cap_c.val)
+		testing.expect(t, !const_pl)
+
+		// `keep_origins = false` produces synthetic values with no fabricated origin.
+		cap_no := Capture{h = &h, val = query.ABSENT}
+		testing.expect_value(t, ep_v.provider.run({handle = ep_v.handle, h = &h, input = msg, keep_origins = false}, cap_emit, &cap_no), query.Run_End.Done)
+		defer query.release(&h, cap_no.val)
+		vv2, _ := query.member(&h, cap_no.val, "v")
+		defer query.release(&h, vv2)
+		_, no_pl := query.value_place(&h, vv2)
+		testing.expect(t, !no_pl)
+	}
+
+	// Parse mismatch with `err_msg != nil, err_msg_owned == nil` returns static fallback without leaking.
+	{
+		bad_in, bist := query.text_value(&h, "hi\nport=bad")
+		testing.expect_value(t, bist, query.Status.Ok)
+		defer query.release(&h, bad_in)
+		err_msg := ""
+		end := ep.provider.run({
+			handle  = ep.handle,
+			h       = &h,
+			input   = bad_in,
+			err_msg = &err_msg,
+		}, nil, nil)
+		testing.expect_value(t, end, query.Run_End.Failed)
+		testing.expect_value(t, err_msg, "~peg: PEG parse failed")
+	}
+
+	// Parse mismatch reports line/col and rule name.
+	{
+		bad_in, bist := query.text_value(&h, "hi\nport=bad")
+		testing.expect_value(t, bist, query.Status.Ok)
+		defer query.release(&h, bad_in)
+		err_msg := ""
+		err_owned := false
+		defer if err_owned && len(err_msg) > 0 { delete(err_msg, query.heap_allocator(&h)) }
+		end := ep.provider.run({
+			handle        = ep.handle,
+			h             = &h,
+			input         = bad_in,
+			err_msg       = &err_msg,
+			err_msg_owned = &err_owned,
+		}, nil, nil)
+		testing.expect_value(t, end, query.Run_End.Failed)
+		testing.expect(t, strings.contains(err_msg, "~peg: PEG parse failed at line 2, col 6"), err_msg)
+	}
+
+	// Non-string input returns a clear error.
+	{
+		err_msg := ""
+		err_owned := false
+		end := ep.provider.run({
+			handle        = ep.handle,
+			h             = &h,
+			input         = query.int_value(7),
+			err_msg       = &err_msg,
+			err_msg_owned = &err_owned,
+		}, nil, nil)
+		testing.expect_value(t, end, query.Run_End.Failed)
+		testing.expect_value(t, err_msg, "~peg: requires string input")
+		testing.expect(t, !err_owned)
+	}
+
+	// Zero remaining steps fails with `.Exceeded`.
+	{
+		ok_in, oist := query.text_value(&h, "hi\nport=1")
+		testing.expect_value(t, oist, query.Status.Ok)
+		defer query.release(&h, ok_in)
+		rem := u64(0)
+		end := ep.provider.run({
+			handle          = ep.handle,
+			h               = &h,
+			input           = ok_in,
+			steps_remaining = &rem,
+		}, nil, nil)
+		testing.expect_value(t, end, query.Run_End.Exceeded)
+	}
 }

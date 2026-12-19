@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:strconv"
 import "core:strings"
 import "stury:engine"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
 import "stury:stury"
@@ -149,7 +150,7 @@ suggest_flag_from_list :: proc(name: string, cands: []string) -> string {
 		if best != "" { return best }
 	}
 	// 4. Edit-distance match (e.g. `--form` -> `--from`).
-	if cand := engine.did_you_mean(name, cands); cand != "" {
+	if cand := spell.did_you_mean(name, cands); cand != "" {
 		return cand
 	}
 	// 5. Edit-distance match against hyphen-suffix (e.g. `--patc` -> `--emit-patch`, `--dept` -> `--max-depth`).
@@ -164,7 +165,7 @@ suggest_flag_from_list :: proc(name: string, cands: []string) -> string {
 				sfx_n += 1
 			}
 		}
-		if m := engine.did_you_mean(name, sfx_buf[:sfx_n]); m != "" {
+		if m := spell.did_you_mean(name, sfx_buf[:sfx_n]); m != "" {
 			best := ""
 			for i in 0 ..< sfx_n {
 				if sfx_buf[i] == m { pick(&best, sfx_map[i]) }
@@ -237,7 +238,7 @@ usage_help_hint :: proc(buf: []u8, cmd: Command, sv: Schema_Verb) -> string {
 suggest_format :: proc "contextless" (val: string, include_renderers: bool) -> string {
 	cands: [128]string = ---
 	n := collect_format_names(cands[:], include_renderers)
-	return engine.did_you_mean(val, cands[:n])
+	return spell.did_you_mean(val, cands[:n])
 }
 
 @(private)
@@ -278,7 +279,7 @@ parse_schema_verb :: proc(val: string, a: runtime.Allocator) -> (Schema_Verb, st
 		if val == sv.name { return Schema_Verb(i + 1), "" }
 		cands[i] = sv.name
 	}
-	if cand := engine.did_you_mean(val, cands[:]); cand != "" {
+	if cand := spell.did_you_mean(val, cands[:]); cand != "" {
 		return .None, fmt.aprintf("schema takes infer, sample, odin, or diff, not %s; did you mean %q?", val, cand, allocator = a)
 	}
 	return .None, fmt.aprintf("schema takes infer, sample, odin, or diff, not %s", val, allocator = a)
@@ -326,7 +327,7 @@ parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
 		n := 0
 		for sc in COMP_SUBCOMMANDS { cands[n] = sc.name; n += 1 }
 		for e in HELP_TOPICS { cands[n] = e.name; n += 1 }
-		if cand := engine.did_you_mean(topics[0], cands[:n]); cand != "" {
+		if cand := spell.did_you_mean(topics[0], cands[:n]); cand != "" {
 			return fmt.aprintf("unknown help topic %q; did you mean %q? %s", topics[0], cand, TOPICS_HINT, allocator = a)
 		}
 		return fmt.aprintf("unknown help topic %q %s", topics[0], TOPICS_HINT, allocator = a)
@@ -444,7 +445,7 @@ parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := fa
 			case o.command == .Config && o.config_action == .Show && len(o.files) == 0 && !args_done:
 				if idx, ok := choice_idx(a, CONFIG_ACTION_NAMES[:]); ok {
 					o.config_action = Config_Action(idx + 1)
-				} else if cand := engine.did_you_mean(a, CONFIG_ACTION_NAMES[:]); cand != "" {
+				} else if cand := spell.did_you_mean(a, CONFIG_ACTION_NAMES[:]); cand != "" {
 					return o, fmt.aprintf("config takes no positional arguments (or 'schema'), not %s; did you mean %q?", a, cand, allocator = allocator)
 				} else {
 					return o, fmt.aprintf("config takes no positional arguments (or 'schema'), not %s", a, allocator = allocator)
@@ -553,7 +554,7 @@ apply_output_file_inferences :: proc(opts: ^Options) {
 invalid_choice_err :: proc(prefix, val: string, choices: []string, a: runtime.Allocator) -> string {
 	expected, _ := strings.join(choices, ", ", a)
 	defer delete(expected, a)
-	if cand := engine.did_you_mean(val, choices); cand != "" {
+	if cand := spell.did_you_mean(val, choices); cand != "" {
 		return fmt.aprintf("%s %q (one of %s); did you mean %q?", prefix, val, expected, cand, allocator = a)
 	}
 	return fmt.aprintf("%s %q (one of %s)", prefix, val, expected, allocator = a)

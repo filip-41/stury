@@ -117,7 +117,6 @@ compile :: proc(src: string, opts := Compile_Options{}, allocator := context.all
 	checker.shadow_policy = opts.shadow_policy
 	checker.source = src
 	checker.scopes.allocator = prog.allocator
-	checker.params.allocator = prog.allocator
 	checker.defs.allocator = prog.allocator
 	checker.errors.allocator = prog.allocator
 	checker.warnings.allocator = prog.allocator

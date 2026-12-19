@@ -4,7 +4,7 @@ import "base:runtime"
 import "core:strings"
 import "stury:lib/core/tape"
 
-// Cross-language query composition contract (`~sql(...)`, `~jq(...)`, `~jsonpath(...)`, `~css(...)`, `~xpath(...)`, `~sq(...)`).
+// Cross-language query composition contract (`~sql(...)`, `~jq(...)`, `~jsonpath(...)`, `~css(...)`, `~xpath(...)`, `~sq(...)`, `~peg(...)`).
 // Callers assemble a stack-allocated `Embed_Registry` at compile time, and each compiled `Embed_Program`
 // copies its `Embed_Provider` by value so query frontends stay decoupled with no global state.
 
@@ -20,6 +20,7 @@ Embed_Lang :: enum u8 {
 	Css,
 	Xpath,
 	Sq,
+	Peg,
 }
 
 Embed_Role :: enum u8 {
@@ -228,6 +229,7 @@ embed_lang_name :: proc "contextless" (lang: Embed_Lang) -> string {
 	case .Css:      return "css"
 	case .Xpath:    return "xpath"
 	case .Sq:       return "sq"
+	case .Peg:      return "peg"
 	}
 	return "unknown"
 }
@@ -281,6 +283,9 @@ embed_lang_from_tag :: proc "contextless" (tag: string, case_insensitive := fals
 	}
 	if eq(tag, "sq", case_insensitive) {
 		return .Sq, false, true
+	}
+	if eq(tag, "peg", case_insensitive) {
+		return .Peg, false, true
 	}
 
 	// Format-name guardrail (always case-insensitive so `~JSON` and `~json` both get the targeted message).

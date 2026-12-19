@@ -6,6 +6,7 @@ import "core:io"
 import "core:strings"
 import "core:sync"
 import "stury:engine"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -90,7 +91,7 @@ tty_hint_closest_key :: proc(r: tape.Reader, obj: tape.Node_Index, wanted: strin
 		cand, kowned, kst := tape.decode_text(r.doc, tok, key_buf[:], alloc)
 		defer if kowned != nil { delete(kowned, alloc) }
 		if kst != .Ok || len(cand) == 0 || len(cand) > TTY_HINT_MAX_KEY_LEN || cand == wanted { continue }
-		if engine.did_you_mean_better(wanted, cand, string(best_buf[:best_len]), max_dist, &best_ci, &best_cs) {
+		if spell.did_you_mean_better(wanted, cand, string(best_buf[:best_len]), max_dist, &best_ci, &best_cs) {
 			copy(best_buf[:], cand)
 			best_len = len(cand)
 		}

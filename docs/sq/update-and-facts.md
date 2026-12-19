@@ -58,7 +58,7 @@ update {
 }
 ```
 
-`yield` and `break` are not permitted inside `update` blocks, and body `where`/`let` clauses must precede verbs within each `update for` block.
+`yield` is not permitted inside `update` blocks, and body `where`/`let` clauses must precede verbs within each `update for` block.
 
 ### Snapshot semantics, conflicts, and root rules
 
@@ -162,7 +162,7 @@ Outside `update` blocks, attach or override facts non-destructively using `expr 
 }
 ```
 
-- `with { ... }` shares the same left-associative precedence level as `|` (below `??` and arithmetic, above comparisons), so `with` and `|` chain directly in either order without parentheses (`input with { @comment: 'a' } | .@comment`, `input.name | trim() with { @comment: 'a' } | .@comment`).
+- `with { ... }` is left-associative, below `??` and arithmetic and above comparisons, so annotations attach cleanly before comparisons (`1 + 2 with { @comment: 'sum' } == 3`, `trim(input.name) with { @comment: 'a' } == 'hi'`).
 - An entry whose value is `absent` is skipped.
 - For repeated facts (like `@comment`), a single string sets one item, a non-empty array sets items in order, and `[]` clears that fact kind.
 - `absent with { ... }` evaluates entry expressions for errors and remains `absent`.

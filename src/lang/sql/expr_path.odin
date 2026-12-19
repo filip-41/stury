@@ -202,8 +202,14 @@ eval_embed_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 	}
 	defer query.release(h, target)
 
+	is_peg_null := e.embed_idx >= 0 && int(e.embed_idx) < len(ec.prog.embeds) &&
+		ec.prog.embeds[e.embed_idx].lang == .Peg && is_sql_null(target)
+
 	switch e.kind {
 	case .Exists_Embed:
+		if is_peg_null {
+			return query.FALSE, true
+		}
 		Exists_Sink :: struct {
 			h:   ^query.Heap,
 			hit: bool,
@@ -222,6 +228,13 @@ eval_embed_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		return query.bool_value(sink.hit), true
 
 	case .Array_Embed:
+		if is_peg_null {
+			arr, ast := query.make_array(h, 0)
+			if ast != .Ok {
+				return ec_fail_heap(ec)
+			}
+			return arr, true
+		}
 		Arr_Sink :: struct {
 			h:      ^query.Heap,
 			arr:    query.Value,
@@ -253,6 +266,9 @@ eval_embed_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		return sink.arr, true
 
 	case .Embed:
+		if is_peg_null {
+			return query.NULL, true
+		}
 		Scalar_Sink :: struct {
 			h:     ^query.Heap,
 			val:   query.Value,

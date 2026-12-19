@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/rules"
@@ -276,7 +277,7 @@ check_attr_step :: proc(fc: ^Filter_Checker, st: Filter_State, attr: string, pre
 	cands := make([dynamic]string, fc.scratch)
 	for br in st.branches { filter_collect_branch_member_candidates(d, br, attr, &cands, attributes = true) }
 	at_step := strings.concatenate({"@", attr}, fc.scratch)
-	sugg := did_you_mean(attr, cands[:])
+	sugg := spell.did_you_mean(attr, cands[:])
 	at_sugg := strings.concatenate({"@", sugg}, fc.scratch) if sugg != "" else ""
 	filter_emit_unknown_member(fc, prefix, at_step, at_sugg)
 }
@@ -350,7 +351,7 @@ step_name :: proc(fc: ^Filter_Checker, st: Filter_State, key: string, prefix: []
 		return {}, false
 	}
 	if !accepted {
-		filter_emit_unknown_member(fc, prefix, key, did_you_mean(key, candidates[:]))
+		filter_emit_unknown_member(fc, prefix, key, spell.did_you_mean(key, candidates[:]))
 		return {}, false
 	}
 	if st.csv_row { return {kind = .Kinds, kinds = {.String}}, true }

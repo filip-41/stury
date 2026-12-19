@@ -1,6 +1,7 @@
 package query
 
 import "base:runtime"
+import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
@@ -341,11 +342,12 @@ text_repeat :: proc(h: ^Heap, v: Value, n: int) -> (res: Value, status: Status) 
 }
 
 // The parts of string `v` between up to `max_splits` occurrences of `sep` (`max_splits < 0` splits all),
-// as an array of strings, an empty `sep` splitting it into its code points. An empty `v` has no part when `max_splits != 0`.
+// as an array of strings, an empty `sep` splitting it into its code points. When `keep_empty` is false (jq),
+// an empty `v` produces `[]`; when true (sq), empty `v` with non-empty `sep` produces `[v]`.
 @(require_results)
-text_split :: proc(h: ^Heap, v: Value, sep: string, max_splits := -1) -> (res: Value, status: Status) {
+text_split :: proc(h: ^Heap, v: Value, sep: string, max_splits := -1, keep_empty := false) -> (res: Value, status: Status) {
 	s := text_of(v)
-	if max_splits == 0 {
+	if max_splits == 0 || (keep_empty && len(s) == 0 && len(sep) != 0) {
 		a := make_array(h, 1) or_return
 		defer if status != .Ok {
 			release(h, a)
@@ -496,4 +498,21 @@ text_trim :: proc(h: ^Heap, v: Value, left, right: bool) -> (res: Value, status:
 		return retain(v), .Ok
 	}
 	return text_value(h, s[lo:hi])
+}
+
+// String `v` without leading (`left`) or trailing (`right`) runes present in `chars`.
+@(require_results)
+text_trim_chars :: proc(h: ^Heap, v: Value, chars: string, left, right: bool) -> (res: Value, status: Status) {
+	s := text_of(v)
+	trimmed := s
+	if left {
+		trimmed = strings.trim_left(trimmed, chars)
+	}
+	if right {
+		trimmed = strings.trim_right(trimmed, chars)
+	}
+	if len(trimmed) == len(s) {
+		return retain(v), .Ok
+	}
+	return text_value(h, trimmed)
 }

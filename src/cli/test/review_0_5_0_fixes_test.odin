@@ -96,12 +96,12 @@ review_0_5_0_formats_edits_and_queries :: proc(t: ^testing.T) {
 	// 5. sq elif, zero-record stdin, exact percentile(0.95), ~sq bindings & lexical capture, ~peg {rule}.
 	{
 		expect_cli(t, {"-n", "-c", "--sq", `let x = 2; if x == 1 then "a" elif x == 2 then "b" else "c"`}, want_stdout = "\"b\"\n")
-		expect_cli(t, {"-c", "--sq", `[3,1,2] | sort()`}, stdin_text = "", want_stdout = "[1,2,3]\n")
-		expect_cli(t, {"-n", "--sq", `[1,2,3,4,5,6,7,8,9,10] | percentile(0.95)`}, want_stdout = "9.55\n")
+		expect_cli(t, {"-c", "--sq", `sort([3,1,2])`}, stdin_text = "", want_stdout = "[1,2,3]\n")
+		expect_cli(t, {"-n", "--sq", `percentile([1,2,3,4,5,6,7,8,9,10], 0.95)`}, want_stdout = "9.55\n")
 		expect_cli(t, {"-n", "-c", `[1, null, 2, 3, 4] | quantile(0.5)`}, want_stdout = "2.5\n")
 		expect_cli(t, {"-n", "-c", `42 as $x | ~sq("args.x + 1")`}, want_stdout = "43\n")
 		expect_cli(t, {"-n", "-c", `{"o":[{"n":"ada"}]} | ~sq("for x in sources.o { yield x.n }"; {o: .o})`}, want_stdout = "\"ada\"\n")
-		expect_cli(t, {"-n", "--sq", `search("a=1 b=2", ~peg{ doc <- pair+; pair <- k: [a-z]+ "=" v: [0-9]+ }, {rule: "pair"}) | count()`}, want_stdout = "2\n")
+		expect_cli(t, {"-n", "--sq", `count(search("a=1 b=2", ~peg{ doc <- pair+; pair <- k: [a-z]+ "=" v: [0-9]+ }, {rule: "pair"}))`}, want_stdout = "2\n")
 	}
 
 	// 6. Mixed --args and --jsonargs, SQL ragged CSV, zero-row CSV/table headers, SQL date/stats/FILTER.

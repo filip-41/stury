@@ -310,25 +310,24 @@ serial_why_tokens :: proc(t: ^testing.T) {
 		{`for o in input { limit 2; yield o }`, "limit"},
 		{`for o in input { offset 1; yield o }`, "offset"},
 		{`group o in input by k = o.region into rows { yield k }`, "group"},
-		{`input.nums | distinct()`, "distinct"},
-		{`input.nums | sort()`, "sort"},
-		{`input.nums | reverse()`, "reverse"},
-		{`input | first()`, "first"},
-		{`input | last()`, "last"},
-		{`input.nums[*] | cumsum()`, "cumsum"},
-		{`input.nums[*] | cummin()`, "cummin"},
-		{`input.nums[*] | cummax()`, "cummax"},
-		{`input.nums[*] | deltas()`, "deltas"},
-		{`input.nums[*] | moving_avg(3)`, "moving_avg"},
-		{`input.nums[*] | pct_change()`, "pct_change"},
-		{`input.nums[*] | windows(2)`, "windows"},
-		{`input.nums[*] | fill_forward()`, "fill_forward"},
-		{`input.nums[*] | fill_backward()`, "fill_backward"},
-		{`input.nums[*] | dedup()`, "dedup"},
-		{`input.nums[*] | fractions()`, "fractions"},
-		{`input.rows[*] | pivot(['id'], 'k', 'v')`, "pivot"},
-		{`input.rows[*] | unsparsify()`, "unsparsify"},
-		{`for o in input { where o.ok; break o.name }`, "break"},
+		{`distinct(input.nums)`, "distinct"},
+		{`sort(input.nums)`, "sort"},
+		{`reverse(input.nums)`, "reverse"},
+		{`first(input)`, "first"},
+		{`last(input)`, "last"},
+		{`cumsum(input.nums[*])`, "cumsum"},
+		{`cummin(input.nums[*])`, "cummin"},
+		{`cummax(input.nums[*])`, "cummax"},
+		{`deltas(input.nums[*])`, "deltas"},
+		{`moving_avg(input.nums[*], 3)`, "moving_avg"},
+		{`pct_change(input.nums[*])`, "pct_change"},
+		{`windows(input.nums[*], 2)`, "windows"},
+		{`fill_forward(input.nums[*])`, "fill_forward"},
+		{`fill_backward(input.nums[*])`, "fill_backward"},
+		{`dedup(input.nums[*])`, "dedup"},
+		{`fractions(input.nums[*])`, "fractions"},
+		{`pivot(input.rows[*], ['id'], 'k', 'v')`, "pivot"},
+		{`unsparsify(input.rows[*])`, "unsparsify"},
 	}
 	for tc in cases {
 		prog, plan := plan_of(t, tc.src)
@@ -343,7 +342,7 @@ serial_why_tokens :: proc(t: ^testing.T) {
 fold_hints_count_and_aggregates :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	prog, plan := plan_of(t, `input | count()`)
+	prog, plan := plan_of(t, `count(input[*])`)
 	testing.expect_value(t, plan.hints.fold.kind, query.Fold_Kind.Count)
 	testing.expect_value(t, plan.hints.fold.source, query.Fold_Source.Array_Prefix)
 	testing.expect_value(t, len(plan.hints.fold.prefix), 0)
@@ -362,7 +361,7 @@ fold_hints_count_and_aggregates :: proc(t: ^testing.T) {
 	destroy_plan_prog(prog, &plan)
 
 	// Count_If with Conditional_Whole predicate (`o.paid == true` gets fast Cond_Op; bare `o.paid` uses eval_pred).
-	prog, plan = plan_of(t, `for o in input { where o.paid == true; yield o } | count()`)
+	prog, plan = plan_of(t, `count(for o in input { where o.paid == true; yield o })`)
 	testing.expect_value(t, plan.hints.fold.kind, query.Fold_Kind.Count_If)
 	testing.expect_value(t, plan.hints.fold.source, query.Fold_Source.Array_Prefix)
 	testing.expect(t, plan.hints.fold.pred != nil)
@@ -381,7 +380,7 @@ fold_hints_count_and_aggregates :: proc(t: ^testing.T) {
 	destroy_plan_prog(prog, &plan)
 
 	// Bare boolean condition does not emit jq `.Truthy` bytecode; falls back to eval_pred with partial pred_demand.
-	prog, plan = plan_of(t, `for o in input { where o.paid; yield o } | count()`)
+	prog, plan = plan_of(t, `count(for o in input { where o.paid; yield o })`)
 	testing.expect_value(t, plan.hints.fold.kind, query.Fold_Kind.Count_If)
 	testing.expect(t, plan.hints.fold.pred != nil)
 	if plan.hints.fold.pred != nil {
@@ -391,8 +390,8 @@ fold_hints_count_and_aggregates :: proc(t: ^testing.T) {
 	}
 	destroy_plan_prog(prog, &plan)
 
-	// Sum with field_path from projection, pipe, and comprehension.
-	for src in ([]string{`input[*].amt | sum()`, `sum(input[*].amt)`, `sum(for o in input { yield o.amt })`}) {
+	// Sum with field_path from projection and comprehension.
+	for src in ([]string{`sum(input[*].amt)`, `sum(for o in input { yield o.amt })`}) {
 		prog, plan = plan_of(t, src)
 		testing.expectf(t, plan.hints.fold.kind == query.Fold_Kind.Sum, "sum kind for %s", src)
 		testing.expectf(t, plan.hints.fold.source == query.Fold_Source.Array_Prefix, "sum source for %s", src)
@@ -431,7 +430,7 @@ fold_hints_count_and_aggregates :: proc(t: ^testing.T) {
 fold_hints_first_last_index_and_first_if :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	prog, plan := plan_of(t, `input | first()`)
+	prog, plan := plan_of(t, `first(input[*])`)
 	testing.expect_value(t, plan.hints.fold.kind, query.Fold_Kind.First)
 	testing.expect_value(t, plan.hints.fold.source, query.Fold_Source.Array_Prefix)
 	testing.expect_value(t, plan.hints.fold.absent_on_empty, true)
@@ -453,7 +452,7 @@ fold_hints_first_last_index_and_first_if :: proc(t: ^testing.T) {
 	testing.expect_value(t, plan.hints.fold.absent_on_empty, true)
 	destroy_plan_prog(prog, &plan)
 
-	prog, plan = plan_of(t, `input | last()`)
+	prog, plan = plan_of(t, `last(input[*])`)
 	testing.expect_value(t, plan.hints.fold.kind, query.Fold_Kind.Last)
 	testing.expect_value(t, plan.hints.fold.absent_on_empty, true)
 	destroy_plan_prog(prog, &plan)
@@ -469,8 +468,8 @@ fold_hints_first_last_index_and_first_if :: proc(t: ^testing.T) {
 	testing.expect(t, steps_are(plan.hints.fold.prefix, []tape.Step{tape.Name("items")}))
 	destroy_plan_prog(prog, &plan)
 
-	// First_If via break (`==` scalar gets fast Cond_Op; ordered `>` falls back to eval_pred).
-	prog, plan = plan_of(t, `for o in input { where o.x == 5; break o }`)
+	// First_If via `first(for ...)` (`==` scalar gets fast Cond_Op; ordered `>` falls back to eval_pred).
+	prog, plan = plan_of(t, `first(for o in input { where o.x == 5; yield o })`)
 	testing.expect_value(t, plan.hints.fold.kind, query.Fold_Kind.First_If)
 	testing.expect_value(t, plan.hints.fold.source, query.Fold_Source.Array_Prefix)
 	testing.expect_value(t, plan.hints.fold.absent_on_empty, true)
@@ -490,8 +489,8 @@ fold_hints_first_last_index_and_first_if :: proc(t: ^testing.T) {
 	}
 	destroy_plan_prog(prog, &plan)
 
-	// First_If via `| first()` with ordered comparison uses eval_pred fallback (no sql_nulls bytecode).
-	prog, plan = plan_of(t, `for o in input { where o.x > 5; yield o } | first()`)
+	// First_If with ordered comparison uses eval_pred fallback (no sql_nulls bytecode).
+	prog, plan = plan_of(t, `first(for o in input { where o.x > 5; yield o })`)
 	testing.expect_value(t, plan.hints.fold.kind, query.Fold_Kind.First_If)
 	testing.expect_value(t, plan.hints.fold.absent_on_empty, true)
 	testing.expect(t, plan.hints.fold.pred != nil && !query.conditional_has_fast_pred(plan.hints.fold.pred))
@@ -673,11 +672,11 @@ column_preds_and_column_agg :: proc(t: ^testing.T) {
 	}
 	destroy_plan_prog(prog, &plan)
 
-	// Whole-array `for o in input`, `let`/non-where clauses, `break`, nested `group`, and outer `input` refuse column_preds.
+	// Whole-array `for o in input`, `let`/non-where clauses, `first`, nested `group`, and outer `input` refuse column_preds.
 	for src in ([]string{
 		`for o in input { where o.x == 100; yield o }`,
 		`for o in [input] { let bad = 1 / 0; where o.x == 100; yield o }`,
-		`for o in [input] { where o.x == 100; break o }`,
+		`first(for o in [input] { where o.x == 100; yield o })`,
 		`for o in [input] { where o.x == 100; yield input.other }`,
 		`for o in [input] { where o.x == 100; group o by k = o.y into rows { yield k } }`,
 		`for o in [input] { where o.x > 100; yield o }`,
@@ -712,7 +711,7 @@ residual_metadata_and_edge_cases :: proc(t: ^testing.T) {
 	testing.expect(t, info.expr != nil)
 	destroy_plan_prog(prog, &plan)
 
-	prog, plan = plan_of(t, `for o in input { where o.x > 5; break o }`)
+	prog, plan = plan_of(t, `for o in input { where o.x > 5; yield o }`)
 	info = sq.program_extract_each_subprog(prog, &plan)
 	testing.expect(t, info.loop != nil)
 	testing.expect(t, info.predicate != nil)
@@ -738,14 +737,14 @@ plans_destroy_without_leaks :: proc(t: ^testing.T) {
 		`input.users[:10][*].email`,
 		`for r in input.items { yield r.id }`,
 		`for r in input { yield { k1: r.a, k2: r.b.c } }`,
-		`for o in input { where o.x > 5; break o }`,
-		`for o in input { where o.x > 5; yield o } | count()`,
-		`input | count()`,
-		`input[*].amt | sum()`,
+		`first(for o in input { where o.x > 5; yield o })`,
+		`count(for o in input { where o.x > 5; yield o })`,
+		`count(input)`,
+		`sum(input[*].amt)`,
 		`avg(input.items[*].amt)`,
 		`input[2]`,
-		`input | first()`,
-		`input | last()`,
+		`first(input)`,
+		`last(input)`,
 		`input.items[*].email`,
 		`for o in input { where o.status == 'paid' and o.x > 100; yield o }`,
 		`group o in input by k = o.region into rows { yield { k, n: count(rows), s: sum(rows[*].amount) } }`,
@@ -819,21 +818,21 @@ review_fixes_planner_hints_and_residual :: proc(t: ^testing.T) {
 	destroy_plan_prog(prog, &plan)
 
 	// Slurp folds recognize the `inputs` host sequence and mark them slurp-only.
-	prog, plan = plan_of(t, `inputs | count()`)
+	prog, plan = plan_of(t, `count(inputs)`)
 	testing.expect_value(t, plan.hints.fold.kind, query.Fold_Kind.Count)
 	testing.expect_value(t, plan.hints.fold.source, query.Fold_Source.Records)
 	testing.expect(t, plan.hints.fold.slurp_only)
 	destroy_plan_prog(prog, &plan)
 
-	prog, plan = plan_of(t, `input | count()`)
+	prog, plan = plan_of(t, `count(input)`)
 	testing.expect_value(t, plan.hints.fold.kind, query.Fold_Kind.Count)
 	testing.expect(t, !plan.hints.fold.slurp_only)
 	destroy_plan_prog(prog, &plan)
 
-	// First_If strips the `break` serial why; group keeps `group`.
-	prog, plan = plan_of(t, `for o in input { where o.id == 1; break o }`)
+	// First_If strips the `first` serial why; group keeps `group`.
+	prog, plan = plan_of(t, `first(for o in input { where o.id == 1; yield o })`)
 	testing.expect_value(t, plan.hints.fold.kind, query.Fold_Kind.First_If)
-	testing.expect(t, !has_serial(&plan, "break"))
+	testing.expect(t, !has_serial(&plan, "first"))
 	destroy_plan_prog(prog, &plan)
 
 	prog, plan = plan_of(t, `group o in input by k = o.region into rows { yield { k, n: count(rows) } }`)
@@ -1097,7 +1096,6 @@ planner_soundness_regressions :: proc(t: ^testing.T) {
 	// P0-3: Fold hints decline when for body/where references outer `input` (directly or via let alias).
 	for src in ([]string{
 		`count(for o in input.items { where o.score > input.limit; yield o })`,
-		`let t = input.limit; for o in input.items { where o.score > t; break o }`,
 		`let t = input.limit; first(for o in input.items { where o.score > t; yield o })`,
 		`sum(for o in input.items { where o.score > input.limit; yield o.score })`,
 	}) {
@@ -1204,7 +1202,7 @@ planner_soundness_regressions :: proc(t: ^testing.T) {
 }
 
 @(test)
-demand_source_path_format_hint_pipe_map_and_destructuring_let :: proc(t: ^testing.T) {
+demand_source_path_format_hint_call_map_and_destructuring_let :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Bug #3: `source owners = 'owners.csv'` and `source people = csv('owners.csv')` populate path & format_hint.
@@ -1224,9 +1222,15 @@ demand_source_path_format_hint_pipe_map_and_destructuring_let :: proc(t: ^testin
 		}
 	}
 
-	// `pipe_map` propagates partial element demand cleanly.
+	// Auto-mapped calls propagate partial element demand cleanly (builtin and def, any arg index).
 	{
-		prog, plan := plan_of(t, `input.items[*].name | trim()`)
+		prog, plan := plan_of(t, `trim(input.items[*].name)`)
+		defer destroy_plan_prog(prog, &plan)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
+		testing.expect(t, has_path(plan.main.paths, []tape.Step{tape.Name("items"), tape.All{}, tape.Name("name")}))
+	}
+	{
+		prog, plan := plan_of(t, `def label(p, u) = p + u.name; label('hi:', input.items[*])`)
 		defer destroy_plan_prog(prog, &plan)
 		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
 		testing.expect(t, has_path(plan.main.paths, []tape.Step{tape.Name("items"), tape.All{}, tape.Name("name")}))
@@ -1293,9 +1297,9 @@ header_where_matches_body_where_plan_and_pushdown :: proc(t: ^testing.T) {
 
 	// Fold `First_If` pushdown works identically with header `where`.
 	{
-		p_hdr, pl_hdr := plan_of(t, `for o in input where o.x == 5 { break o }`)
+		p_hdr, pl_hdr := plan_of(t, `first(for o in input where o.x == 5 { yield o })`)
 		defer destroy_plan_prog(p_hdr, &pl_hdr)
-		p_body, pl_body := plan_of(t, `for o in input { where o.x == 5; break o }`)
+		p_body, pl_body := plan_of(t, `first(for o in input { where o.x == 5; yield o })`)
 		defer destroy_plan_prog(p_body, &pl_body)
 
 		testing.expect_value(t, pl_hdr.hints.fold.kind, pl_body.hints.fold.kind)
@@ -1321,6 +1325,70 @@ header_where_matches_body_where_plan_and_pushdown :: proc(t: ^testing.T) {
 			testing.expect_value(t, pl_chk.aux[0].name, "ref")
 			testing.expect(t, pl_chk.aux[0].demand.mode != .None)
 			testing.expect(t, has_path(pl_chk.aux[0].demand.paths, []tape.Step{tape.Name("max_r")}))
+		}
+	}
+}
+
+@(test)
+typed_unused_def_params_and_mapped_facts_demand :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Typed `def` parameter demands the whole object, not just fields read by the body.
+	{
+		prog, plan := plan_of(t, `shape User { name: string, age: int } def get_name(u: User) = u.name; get_name(input)`)
+		defer destroy_plan_prog(prog, &plan)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Whole)
+	}
+	{
+		prog, plan := plan_of(t, `shape User { name: string, age: int } def get_name(u: User) = u.name; get_name(input.users[*])`)
+		defer destroy_plan_prog(prog, &plan)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
+		testing.expect(t, path_with_grain(plan.main.paths, []tape.Step{tape.Name("users"), tape.All{}}, .Whole))
+		testing.expect(t, !has_path(plan.main.paths, []tape.Step{tape.Name("users"), tape.All{}, tape.Name("name")}))
+	}
+
+	// Unused typed, value, and array-to-seq arguments are still demanded; unused lazy seq args are not.
+	{
+		prog, plan := plan_of(t, `def f(x: int) = 1; f(input.x)`)
+		defer destroy_plan_prog(prog, &plan)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
+		testing.expect(t, has_path(plan.main.paths, []tape.Step{tape.Name("x")}))
+	}
+	{
+		prog, plan := plan_of(t, `def f(x) = 1; f(input.x)`)
+		defer destroy_plan_prog(prog, &plan)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
+		testing.expect(t, has_path(plan.main.paths, []tape.Step{tape.Name("x")}))
+	}
+	{
+		prog, plan := plan_of(t, `def f(xs: seq) = 1; f(input.xs)`)
+		defer destroy_plan_prog(prog, &plan)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
+		testing.expect(t, has_path(plan.main.paths, []tape.Step{tape.Name("xs")}))
+	}
+	{
+		prog, plan := plan_of(t, `def f(xs: seq) = 1; f(input.xs[*])`)
+		defer destroy_plan_prog(prog, &plan)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.None)
+	}
+	{
+		prog, plan := plan_of(t, `def f(a, b: int) = a; f(input.items[*], input.n)`)
+		defer destroy_plan_prog(prog, &plan)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
+		testing.expect(t, has_path(plan.main.paths, []tape.Step{tape.Name("n")}))
+	}
+
+	// Auto-mapped `.Needs_Facts` builtins propagate `facts = true` to non-mapped source arguments.
+	for src in ([?]string{
+		`source other = 'other.yaml'; fact(sources.other.node, input.keys[*])`,
+		`source other = 'other.yaml'; copy_facts(input.targets[*], sources.other.src)`,
+	}) {
+		prog, plan := plan_of(t, src)
+		defer destroy_plan_prog(prog, &plan)
+		testing.expect_value(t, len(plan.aux), 1)
+		if len(plan.aux) == 1 {
+			testing.expect_value(t, plan.aux[0].name, "other")
+			testing.expect_value(t, plan.aux[0].demand.facts, true)
 		}
 	}
 }

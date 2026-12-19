@@ -7,6 +7,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "stury:engine"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 
@@ -352,7 +353,7 @@ report_model_errors :: proc(
 			key := e.operand if e.operand != "" else (ptr[last_slash + 1:] if last_slash >= 0 else ptr)
 			valid_keys := valid_keys_for_parent(parent, alloc)
 			defer delete(valid_keys)
-			if sug := engine.did_you_mean(key, valid_keys[:]); sug != "" {
+			if sug := spell.did_you_mean(key, valid_keys[:]); sug != "" {
 				msg = fmt.aprintf("unknown key %q at %s; did you mean %q?", key, ptr, sug, allocator = alloc)
 			} else {
 				msg = fmt.aprintf("unknown key %q at %s", key, ptr, allocator = alloc)
@@ -368,7 +369,7 @@ report_model_errors :: proc(
 				}
 			}
 			choices := enum_choices_for_ptr(ptr)
-			if sug := engine.did_you_mean(bad_val, choices); sug != "" {
+			if sug := spell.did_you_mean(bad_val, choices); sug != "" {
 				msg = fmt.aprintf("invalid value %q at %s; did you mean %q?", bad_val, ptr, sug, allocator = alloc)
 			} else if len(choices) > 0 {
 				joined := strings.join(choices, ", ", alloc)

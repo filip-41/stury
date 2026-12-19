@@ -156,21 +156,13 @@ eval_string_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		}
 		left := e.func_kind == .Trim || e.func_kind == .Ltrim
 		right := e.func_kind == .Trim || e.func_kind == .Rtrim
-		if !has_chars {
-			out, st := query.text_trim(h, sv, left, right)
-			if st != .Ok { return ec_fail_heap(ec) }
-			return out, true
+		out: query.Value
+		st: query.Status
+		if has_chars {
+			out, st = query.text_trim_chars(h, sv, query.text_of(chars_v), left, right)
+		} else {
+			out, st = query.text_trim(h, sv, left, right)
 		}
-		txt := query.text_of(sv)
-		cutset := query.text_of(chars_v)
-		trimmed := txt
-		if left {
-			trimmed = strings.trim_left(trimmed, cutset)
-		}
-		if right {
-			trimmed = strings.trim_right(trimmed, cutset)
-		}
-		out, st := query.text_value(h, trimmed)
 		if st != .Ok { return ec_fail_heap(ec) }
 		return out, true
 

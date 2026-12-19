@@ -326,10 +326,40 @@ set_ordered_and_collection_helpers :: proc(t: ^testing.T) {
 	defer query.release(h, ents)
 	testing.expect_value(t, as_json(h, ents), `[{"key":"b","value":2},{"key":"a","value":1}]`)
 
+	rebuilt, fault, culprit, rst_fe := query.object_from_entries(h, ents)
+	testing.expect_value(t, rst_fe, query.Status.Ok)
+	testing.expect_value(t, fault, query.Entries_Fault.None)
+	testing.expect_value(t, culprit.kind, query.Kind.Absent)
+	defer query.release(h, rebuilt)
+	testing.expect_value(t, as_json(h, rebuilt), `{"b":2,"a":1}`)
+
 	rev, rst := query.array_reverse(h, b)
 	testing.expect_value(t, rst, query.Status.Ok)
 	defer query.release(h, rev)
 	testing.expect_value(t, as_json(h, rev), "[1,4,2]")
+
+	tv, tst := query.text_trim_chars(h, query.text_borrowed("xxhiyy"), "xy", true, true)
+	testing.expect_value(t, tst, query.Status.Ok)
+	defer query.release(h, tv)
+	testing.expect_value(t, query.text_of(tv), "hi")
+
+	sp_jq, sp_jq_st := query.text_split(h, query.text_borrowed(""), ",")
+	testing.expect_value(t, sp_jq_st, query.Status.Ok)
+	defer query.release(h, sp_jq)
+	testing.expect_value(t, as_json(h, sp_jq), "[]")
+
+	sp_sq, sp_sq_st := query.text_split(h, query.text_borrowed(""), ",", keep_empty = true)
+	testing.expect_value(t, sp_sq_st, query.Status.Ok)
+	defer query.release(h, sp_sq)
+	testing.expect_value(t, as_json(h, sp_sq), `[""]`)
+
+	testing.expect(t, query.is_named_nonfinite("NaN"))
+	testing.expect(t, query.is_named_nonfinite("-nan"))
+	testing.expect(t, query.is_named_nonfinite("+Infinity"))
+	testing.expect(t, !query.is_named_nonfinite("123"))
+
+	bgt := query.remaining_budget(h)
+	testing.expect(t, bgt.depth > 0 && bgt.memory == 0)
 }
 
 @(test)
@@ -350,6 +380,16 @@ statistics_skip_nulls_and_bivariate_pairwise :: proc(t: ^testing.T) {
 	testing.expect_value(t, ok_st, query.Status.Ok)
 	defer query.release(h, nums)
 	testing.expect_value(t, as_json(h, nums), "[1,3,5]")
+
+	iqr_v, iqr_st := query.iqr(h, with_nulls)
+	testing.expect_value(t, iqr_st, query.Status.Ok)
+	defer query.release(h, iqr_v)
+	testing.expect_value(t, query.as_f64(iqr_v), 2.0)
+
+	ewma_v, ewma_st := query.ewma(h, with_nulls, query.double_value(0.5))
+	testing.expect_value(t, ewma_st, query.Status.Ok)
+	defer query.release(h, ewma_v)
+	testing.expect_value(t, query.as_f64(ewma_v), 3.5)
 
 	xs := read_text(t, h, `[1, null, 3, 4]`)
 	defer query.release(h, xs)

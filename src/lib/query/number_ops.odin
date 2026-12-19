@@ -57,19 +57,25 @@ num_rem :: proc(h: ^Heap, a, b: Value, truncate: bool) -> (res: Value, status: S
 		}
 		return int_value(0 if b.i == -1 else a.i % b.i), .Ok
 	}
-	x, y := as_f64(a), as_f64(b)
-	if math.is_nan(x) || math.is_nan(y) {
-		return double_value(math.nan_f64()), .Ok
-	}
-	if !truncate && (a.kind == .Double || b.kind == .Double || !is_integer(a) || !is_integer(b)) {
-		if y == 0 {
-			return NULL, fail(h, .Zero_Divisor, .Remainder, a, b)
+	na := number_of(h, a) or_return
+	defer release(h, na)
+	nb := number_of(h, b) or_return
+	defer release(h, nb)
+	if na.kind == .Double || nb.kind == .Double {
+		x, y := as_f64(na), as_f64(nb)
+		if math.is_nan(x) || math.is_nan(y) {
+			return double_value(math.nan_f64()), .Ok
 		}
-		return double_value(math.mod(x, y)), .Ok
+		if !truncate {
+			if y == 0 {
+				return NULL, fail(h, .Zero_Divisor, .Remainder, a, b)
+			}
+			return double_value(math.mod(x, y)), .Ok
+		}
 	}
-	ia := integer_part(h, a) or_return
+	ia := integer_part(h, na) or_return
 	defer release(h, ia)
-	ib := integer_part(h, b) or_return
+	ib := integer_part(h, nb) or_return
 	defer release(h, ib)
 	if ia.kind == .Int && ib.kind == .Int {
 		if ib.i == 0 {
@@ -81,10 +87,9 @@ num_rem :: proc(h: ^Heap, a, b: Value, truncate: bool) -> (res: Value, status: S
 }
 
 @(private = "file", require_results)
-integer_part :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
-	x := number_of(h, v) or_return
+integer_part :: proc(h: ^Heap, x: Value) -> (res: Value, status: Status) {
 	if x.kind != .Double {
-		return x, .Ok
+		return retain(x), .Ok
 	}
 	if math.is_nan(x.f) {
 		return int_value(0), .Ok

@@ -732,7 +732,7 @@ window functions \fBOVER (...)\fR including \fBPERCENT_RANK\fR and
 correlated/scalar/\fBIN\fR/\fBEXISTS\fR
 subqueries, \fBORDER BY\fR, \fBLIMIT\fR/\fBOFFSET\fR, \fBDESCRIBE\fR/\fBSUMMARIZE\fR,
 SQL 3\-valued \fBNULL\fR, and
-\fB~jq\fR/\fB~jsonpath\fR/\fB~css\fR/\fB~xpath\fR/\fB~sql\fR/\fB~sq\fR embeds,
+\fB~jq\fR/\fB~jsonpath\fR/\fB~css\fR/\fB~xpath\fR/\fB~sql\fR/\fB~sq\fR/\fB~peg\fR embeds,
 in quoted \fB~sq("...")\fR, raw\-brace \fB~sq{ ... }\fR, or hash\-delimited
 \fB~sq#{ ... }#\fR/\fB~sq##{ ... }##\fR form).
 No spill\-to\-disk and no native \fBDECIMAL\fR or \fBTIMESTAMP\fR types
@@ -748,8 +748,8 @@ Cannot combine with \fB\-\-jsonpath\fR, \fB\-\-sq\fR, \fB\-\-xpath\fR, \fB\-\-cs
 Evaluate a Stury Query (\fBsq\fR) program over the input (default
 \fBinput\fR). Supports expressions, \fBfor\fR/\fBgroup\fR/join blocks,
 \fBmatch\fR (\fBor\fR\-patterns and guards), destructuring \fBlet\fR,
-polymorphic/overloaded \fBdef\fR, data\-first \fB|\fR pipes (postfix RHS
-and sequence auto\-map), \fBwith\fR fact annotations, lossless \fBupdate { ... }\fR
+typed/overloaded \fBdef\fR, prefix call sequence auto\-mapping,
+\fBwith\fR fact annotations, lossless \fBupdate { ... }\fR
 blocks via \fBstury edit \-\-sq\fR, declarative \fBcheck { ... }\fR blocks
 via \fBstury check \-\-sq\fR, universal pattern \fBsearch\fR, and shared
 \fBsnake_case\fR builtins. Host bindings \fBinput\fR, \fBinputs\fR,
@@ -1165,7 +1165,7 @@ Evaluate a Stury Query program with \fBsq\fR:
 .EX
 stury \-\-sq 'for s in input.services { where s.enabled; yield s.name }' services.yaml
 stury edit \-\-sq \-\-in\-place 'update { set input.replicas = 3 }' deploy.yaml
-stury check \-\-sq 'check { assert input.port > 0 else "bad port" }' server.toml
+stury check \-\-sq 'check { assert input.server.port > 0 else "bad port" }' server.toml
 stury check \-\-sq \-f rules.sq \-\-max\-errors 10 \-\-report json server.toml
 .EE
 .RE

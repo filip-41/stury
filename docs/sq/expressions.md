@@ -1,6 +1,6 @@
-# Expressions, Values, and Pipes
+# Expressions and Values
 
-`sq` is statically checked before evaluation. Understanding its two expression categories (**Value** vs **Sequence**), its three-state missingness model (**present**, **`null`**, **`absent`**), and its data-first pipe (`|`) makes the rest of the language predictable.
+`sq` is statically checked before evaluation. Understanding its two expression categories (**Value** vs **Sequence**), its three-state missingness model (**present**, **`null`**, **`absent`**), and how function calls handle sequences makes the rest of the language predictable.
 
 ---
 
@@ -8,7 +8,7 @@
 
 Every runtime **Value** has one of twelve kinds (`type(v)` returns the name in parentheses):
 
-- `absent` (`"absent"`): missing member, out-of-range index, missing scalar fact/attribute, `first([])`/`last([])`, failed `try_*`, omitted `if ... else`, unmatched `break`, or unmatched `left_join` right-side binding.
+- `absent` (`"absent"`): missing member, out-of-range index, missing scalar fact/attribute, `first([])`/`last([])`, failed `try_*`, omitted `if ... else`, or unmatched `left_join` right-side binding.
 - `null` (`"null"`)
 - `bool` (`"boolean"`): `true` or `false`
 - `int` / `float` (`"number"`): integer literals stay exact (`i64` / exact integers); fractional or exponent literals are IEEE 754 `f64`.
@@ -30,10 +30,10 @@ Every expression has a static category checked at compile time: **Value** or **S
 | --- | --- |
 | Projection `arr[*]` | `for pat in seq { ... }` / `group pat in seq ...` |
 | `for ... { ...; yield expr }` | `yield seq` (flattens) |
-| `group ... { ...; yield expr }` | Data-first pipe `seq \| ...` (reduces or auto-maps) |
+| `group ... { ...; yield expr }` | Prefix calls `fn(seq)` (consumes whole for `seq` params, auto-maps for value params) |
 | Host binding `inputs` | Sole array literal slot `[seq]` or array spread `[a, ...seq, b]` |
-| `search(subject, pat[, opts])`, `zip(a, b, ...)` | Sequence-accepting builtins (`count`, `sum`, `avg`, `min`, `max`, `first`, `last`, `collect`, `any`, `all`, `str_join`, `distinct`, `sort`, `reverse`, `flatten`, `chunk`, `union`, `intersect`, `except`, statistics) |
-| `let s = seq;` (lazy sequence alias) | Polymorphic `def` parameters used in sequence positions |
+| `search(subject, pat[, opts])`, `zip(a, b, ...)` | Sequence-accepting builtins (`count`, `sum`, `avg`, `min`, `max`, `first`, `last`, `collect`, `any`, `all`, `str_join`, `distinct`, `sort`, `reverse`, `flatten`, `chunk`, `from_members`, `union`, `intersect`, `except`, statistics) |
+| `let s = seq` (lazy sequence alias) | `def` parameters declared `xs: seq` |
 
 Using a **Sequence** where a single **Value** is required — arithmetic operands, comparisons, object field values (`{ k: seq }`), `if`/`match` branches, `with` bases, or `limit`/`offset` — is a **compile-time error** (exit `3`). Wrap a sequence in `[seq]` or `collect(seq)` to materialize it as an array Value, or reduce it with `first(seq)`, `count(seq)`, `sum(seq)`, etc.
 
@@ -54,7 +54,7 @@ At the top level of a program, a **Sequence** streams each emitted value as a se
 | `is_empty(x)` | `true` | `true` |
 | `x == absent` / `x == null` | `true` / `false` | `false` / `true` |
 | `match x { absent -> ..., _ -> ... }` | matches `absent` arm (`_` never swallows `absent`) | matches `null` or `_` arm |
-| `x < y`, `<=`, `>`, `>=` | `false` | `false` |
+| `x < y`, `<=`, `>`, `>=` | **runtime error** | `false` |
 | `x in arr` / `v in null` | `false` | `null in arr` searches; `v in null` is `false` |
 | `x same y` / `x is y` | **runtime error** | compares normally |
 | Conditions (`if`, `where`, `and`, `or`, `not`) | falsy (`false`) | falsy (`false`) |
@@ -65,7 +65,6 @@ At the top level of a program, a **Sequence** streams each emitted value as a se
 | `with { @comment: x }` | **entry skipped** | clears / sets per fact rules |
 | `absent with { ... }` | evaluates entries for errors, stays `absent` | annotates `null` |
 | `yield x` | **omitted** from sequence | emits `null` |
-| `break x` | **continues** loop | stops loop and returns `null` |
 | Top-level program result | emits **nothing** | emits `null` |
 | `to_int(x)` (strict conversions) | **runtime error** | **runtime error** |
 | `try_int(x)` (fallible conversions) | `absent` | `absent` |
@@ -73,6 +72,10 @@ At the top level of a program, a **Sequence** streams each emitted value as a se
 | Ordinary scalar builtin `fn(x)` | **runtime error** | errors unless builtin accepts `null` |
 
 > **Tip:** Conditions in `sq` are strictly two-valued: `true` is truthy, `false`/`null`/`absent` are falsy, and any other value (such as `0` or `""`) in a condition position is a runtime error. Write `n != 0` or `not is_empty(s)` explicitly.
+
+An ordering comparison with `absent` on either side raises instead of yielding `false`, so `where s.replcas > 0` fails loudly rather than filtering every row; write `(s.replicas ?? 0) > 0` or `present(s.replicas) and s.replicas > 0` when the field is optional.
+
+> **Note:** A bare condition still reads `absent` as falsy, so a misspelled field in `where s.enabled`, `if x.flag`, or an `and`/`or`/`not` operand is silent, while ordering comparisons, arithmetic, interpolation, and array literals raise. Declare a closed `input:` shape to catch such typos at compile time.
 
 ---
 
@@ -133,20 +136,20 @@ Interpolated expressions must produce scalar values (`absent`, arrays, and objec
 | Multiplicative | `*`, `/`, `%` | left |
 | Additive | `+`, `-` | left |
 | Coalesce | `??` | left |
-| Pipe & fact annotation | `\|`, `with { ... }` | left |
+| Fact annotation | `with { ... }` | left |
 | Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, `same`, `is` | non-associative |
 | Logical NOT | `not` | right |
 | Logical AND | `and` (short-circuit) | left |
 | Logical OR | `or` (short-circuit) | left |
 | Conditional | `if cond then a [else b]` | right |
 
-Because `??` binds tighter than `|` and `with { ... }` (which share the same left-associative precedence level), and both bind tighter than comparisons, pipelines and fact annotations chain naturally in either order without extra parentheses:
+Because `??` and arithmetic bind tighter than `with { ... }`, and `with { ... }` binds tighter than comparisons, fact annotations attach cleanly to expressions before comparisons:
 
 ```sq
-input.name ?? 'anon' | trim() | lower() == 'core'
-input.port ?? 8080 | to_string() with { @style: 'double' }
-input with { @comment: 'a' } | .@comment                    # ["a"]
-input.name | trim() with { @comment: 'a' } | .@comment      # ["a"] (use first(...) for "a")
+lower(trim(input.name ?? 'anon')) == 'core'
+to_string(input.port ?? 8080) with { @style: 'double' }
+(input with { @comment: 'a' }).@comment                    # ["a"]
+(trim(input.name) with { @comment: 'a' }).@comment         # ["a"] (use first(...) for "a")
 ```
 
 ---
@@ -163,106 +166,71 @@ input.name | trim() with { @comment: 'a' } | .@comment      # ["a"] (use first(.
 
 ---
 
-## Data-first pipe (`|`)
+## Function calls and sequence auto-mapping
 
-The pipe operator `lhs | rhs` feeds the left expression left-to-right into the right step. It supports three forms:
+Every function call uses prefix syntax with explicit parentheses: `fn(a, b)`.
 
-### 1. Function call RHS (explicit `()` required)
+When a **Sequence** expression is passed as an argument to a builtin or `def` call:
 
-`lhs | fn(a, b)` desugars to `fn(lhs, a, b)`. Explicit parentheses are always required — write `x | count()`, not `x | count` (see [Design Decisions](design-decisions.md#explicit--on-function-calls)):
-
-```sq
-input.title | trim() | lower() | replace(' ', '-')
-```
-
-### 2. Postfix RHS
-
-When the right side of `|` is a postfix accessor (`.field`, `?.field`, `[i]`, `?[i]`, `[lo:hi]`, `[*]`, `.@fact`, `.&attr`), it applies directly to the piped value without requiring parentheses around the left pipeline:
-
-```sq
-input.payload | decode('json') | .items | [0] | .name
-input.raw_csv | decode('csv') | [*] | .email | distinct()
-```
-
-### 3. Sequence auto-map
-
-When the left side of `|` is a **Sequence**:
-
-- If the right-hand function **accepts a Sequence** in its first parameter (aggregates like `count()`, `sum()`, `avg()`, `distinct()`, `sort()`, `collect()`, `str_join()`, or a `def` declared `with { @accepts: sequence }` or `with { @accepts: both }`), the entire sequence is passed once to reduce or reshape it.
-- If the right-hand function **expects a single Value** in its first parameter (such as `trim()`, `lower()`, `round()`, `to_int()`, or any `def` with default `value` / explicit `with { @accepts: value }` and no `sequence` overload), `|` **automatically maps** the function element-wise over the sequence, omitting any `absent` results and producing a new Sequence!
+- If that parameter **accepts a Sequence** (aggregates and sequence builtins like `count`, `sum`, `avg`, `distinct`, `sort`, `collect`, `str_join`, `union`, `zip`, or a `def` parameter declared `xs: seq`), the entire sequence is consumed whole.
+- If that parameter expects a **single Value** (such as `trim`, `lower`, `replace`, `round`, `try_int`, or an untyped / value-typed `def` parameter), the call **automatically maps** element-wise over that sequence argument, omitting any `absent` results, flattening any sequence returned by the callee, and producing a new **Sequence**.
+- Auto-mapping works in **any** single-value parameter position (`lower(input.tags[*])`, `replace(input.tags[*], ' ', '-')`, `round(input.scores[*], 1)`). Passing a Sequence to **more than one** single-value parameter in the same call is a compile-time error — use `zip(...)` or a `for` block instead.
 
 ```sq
 # Element-wise auto-map, then reduce with a sequence builtin:
-input.tags[*] | trim() | lower() | distinct() | str_join(', ')
+str_join(distinct(lower(trim(input.tags[*]))), ', ')
 
 # Equivalent without intermediate arrays:
-input.scores[*] | round(1) | avg()
+avg(round(input.scores[*], 1))
+sum(try_int(input.items[*].qty))
 ```
 
 ---
 
 ## `def` functions
 
-Declare reusable helpers at the top of a program with `def name(params) [with { @accepts: value | sequence | both }] = expr;`:
+Declare reusable helpers at the top of a program with `def name(p1[: T1], p2[: T2], ...) = expr`:
 
 ```sq
-# Default `@accepts` is always explicit `value` — auto-maps over `seq | slug()`:
-def slug(s) = s | trim() | lower() | replace(' ', '-');
+def slug(s: string) = replace(lower(trim(s)), ' ', '-')
 
-# Sequence-consuming helper — explicitly opts into `sequence` or `both`:
-def top_n(xs, n) with { @accepts: both } = for x in xs { order by x desc; limit n; yield x };
+# A `seq` parameter takes a whole Sequence (or an array's elements):
+def top_n(xs: seq, n: int) = for x in xs { order by x desc; limit n; yield x }
 
 # Composable helper calling an earlier `def` (definitions are ordered and non-recursive):
-def service_url(svc) = f"https://{slug(svc.name)}.internal";
+def service_url(svc: { name: string, ... }) = f"https://{slug(svc.name)}.internal"
 
 {
-  slug: input.title | slug(),
-  top: [input.scores[*] | top_n(3)],
-  urls: [input.services[*] | service_url()],
+  slug: slug(input.title),
+  top: [top_n(input.scores[*], 3)],
+  urls: [service_url(input.services[*])],
 }
 ```
 
-- **Explicit default (`value`):** Omitting `with { ... }` always defaults to `@accepts: value` — there is no hidden inference. Every unannotated `def f(x) = ...;` takes a single Value and automatically maps element-wise under `seq | f()`.
+- **Parameter annotations:** each parameter may carry `: seq` or a value type using the same grammar as `let x: T` (scalars, named shapes, inline object types, `[T]`, `{ [K]: V }`, `T?`, `any`).
+  - **Untyped `x`:** takes a single Value; passing a Sequence auto-maps `f` element-wise over that argument.
+  - **Value-typed `x: T`:** checked at every call against `T` with the same validation as a typed `let` (including per element when auto-mapped over a Sequence); a mismatch raises `parameter 'x' of 'f' validation failed at <path>: ...` (inside `check`, it is reported as a finding). Field reads on closed shapes are also checked at compile time inside the `def` body.
+  - **`xs: seq`:** takes a Sequence, or an array value whose elements become the sequence. Any other single value is an error: at compile time for a non-array literal, otherwise at run time (`single value passed to sequence parameter 'xs' of 'f'`). Inside the body, `xs` is a Sequence (`for x in xs`, `count(xs)`, `xs.name`, `[xs]`). Any parameter may be `seq`.
 - **Non-recursive and ordered:** Declarations are strictly ordered with no forward references, and `def` functions are non-recursive (a `def` cannot call itself, preventing unbounded recursion at compile time). Helpers may call earlier `def` declarations; for deep tree queries, use `search(root, ~p{ ... })` or `flatten_keys(root)`.
-- **Pipe compatibility:** Because `lhs | fn(a, b)` passes `lhs` as the first argument, putting the primary data value first makes every `def` naturally pipe-friendly.
 
-### Explicit `@accepts` modes and Value/Sequence overloading
+### Overloading on the first parameter
 
-The `@accepts` metadata entry takes a **bare mode atom** (not a string) from the closed set `value`, `sequence`, or `both`:
-
-```sq
-# Default (`value`): maps per element when piped a sequence:
-def row_max(x) = max(x);
-[[1, 9], [2, 3]][*] | row_max()                  # streams: 9, 3
-
-# Explicit `sequence`: consumes a whole sequence (prefix or pipe):
-def total(xs) with { @accepts: sequence } = sum(xs);
-input.scores[*] | total()                        # single number
-
-# Explicit `both`: polymorphic over a single value OR a sequence:
-def pass(x) with { @accepts: both } = x;
-```
-
-- **`value` (default):** Accepts a single Value in prefix position (`row_max([1, 9])`). Under `seq | f()`, unpacks and maps element-wise (unless a `sequence` overload also exists). Passing a sequence directly in prefix position (`row_max(seq)`) is a compile-time error pointing to `|` or `@accepts: sequence`/`both`.
-- **`sequence`:** Accepts a Sequence in both prefix (`total(seq)`) and pipe (`seq | total()`) positions; passing a single Value is a compile-time error.
-- **`both`:** Accepts either a Value or a Sequence polymorphically; under `seq | f()`, passes the whole sequence without auto-mapping.
-- **Value/Sequence overloading:** A single function name may define both a `value` overload (explicit or default) and a `sequence` overload:
+One name may have two definitions whose first parameters differ in kind: one Value parameter (untyped or value-typed) and one `seq` parameter.
 
 ```sq
-def biggest(x)  with { @accepts: value }    = max(x);
-def biggest(xs) with { @accepts: sequence } = max(xs);
+def biggest(x) = max(x)
+def biggest(xs: seq) = max(xs);
 
-[1, 9, 3] | biggest()        # calls `value` overload -> 9
-input.scores[*] | biggest()  # calls `sequence` overload -> max across sequence
+[biggest([1, 9, 3]), biggest(input.scores[*])]    # value overload on the array, seq overload on the sequence
 ```
 
-Overload dispatch is resolved **statically at compile time** from the first argument's Value vs Sequence category: when both overloads exist, `seq | f()` selects the `sequence` overload and `val | f()` selects the `value` overload. Mixing `both` with a `value`/`sequence` overload on the same name, or duplicating the same mode, is a compile-time error.
+Dispatch is resolved **statically at compile time** from the first argument's category: a Sequence argument selects the `seq` overload (consuming the sequence whole rather than auto-mapping), and a Value selects the value overload (a Value argument falls back to a sole `seq` overload, which takes arrays). If only a value overload exists, passing a Sequence auto-maps element-wise. Two definitions whose first parameters are of the same kind are a compile-time error.
 
 ---
 
 ## Destructuring `let` and type annotations
 
-`let` binds names at the top level (terminated with `;`), directly inside `check { ... }` blocks (and unwrapped `stury check --sq` rules, including interleaved between `assert`/`warn`/`for` items), and inside `for`, `group`, `update for`, and `check for` blocks:
+`let` binds names at the top level, directly inside `check { ... }` blocks (and unwrapped `stury check --sq` rules, including interleaved between `assert`/`warn`/`for` items), and inside `for`, `group`, `update for`, and `check for` blocks:
 
 ```sq
 # Simple and typed bindings (including inline object types)
@@ -284,7 +252,8 @@ check {
 }
 ```
 
-- Typed `input: Type;`, `source s: Type = ...;`, and `let name: Type = expr;` validate semantic values without implicit string-to-number coercion (use `to_int()` / `try_int()` explicitly). Inline object types `{ field: Type, opt?: Type, ... }` reuse `shape` field syntax (optional fields `opt?: Type`, nullable types `Type?`, trailing commas, nested inline objects, and `...` for open objects) without requiring a separate `shape` declaration.
+- Statements end at `;` or a newline, at the top level and inside blocks alike: a newline ends a statement wherever the expression cannot continue, so a line starting with an operator or `.field` continues the previous one, while `[`, `(`, or `{` at the start of a new line begins a new statement. Two statements on one line need `;` between them; a `shape` declaration also ends at its closing `}`.
+- Typed `input: Type`, `source s: Type = ...`, `let name: Type = expr`, and `def f(p: Type)` validate semantic values without implicit string-to-number coercion (use `to_int()` / `try_int()` explicitly). Inline object types `{ field: Type, opt?: Type, ... }` reuse `shape` field syntax (optional fields `opt?: Type`, nullable types `Type?`, trailing commas, nested inline objects, and `...` for open objects) without requiring a separate `shape` declaration.
 - Sequence `let` bindings (`let active = for ... yield ...;`) create a lazy sequence alias rather than materializing an array immediately.
 - Destructuring `let` uses the unified pattern grammar (records, arrays, nested patterns, `...rest`, `_` wildcards) and raises a runtime error if the value does not match the pattern.
 - When embedding `sq` inside `jq` or `--sql`, use `~sq("...")`, `~sq{ ... }`, `~sq#{ ... }#`, or increase the `#` count (`~sq##{ ... }##`) whenever the embedded query body itself contains `}#`.

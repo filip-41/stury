@@ -1,7 +1,6 @@
 package jq
 
 import "core:math"
-import "stury:lib/core/tape"
 import "stury:lib/query"
 
 // Thin jq Value_Fn bindings for data reshaping, profiling, text, duration, and multi-format codec builtins
@@ -36,8 +35,7 @@ v_codec :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) -
 	if m.hooks == nil {
 		return query.NULL, raise_joined(m, b.name, " is not available")
 	}
-	mem_limit := (h.limit - h.used if h.limit > h.used else 1) if h.limit > 0 else u64(0)
-	budget := tape.Budget{depth = u32(query.depth_limit(h)), memory = mem_limit}
+	budget := query.remaining_budget(h)
 	if b.name == "decode" {
 		if m.hooks.decode == nil {
 			return query.NULL, raise_text(m, "decode is not available")

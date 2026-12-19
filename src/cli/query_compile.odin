@@ -10,6 +10,7 @@ import "core:slice"
 import "core:strings"
 import "stury:engine"
 import "stury:lang/jq"
+import "stury:lib/base/spell"
 import "stury:lib/query"
 import "stury:stury"
 
@@ -214,7 +215,7 @@ suggest_subcommand :: proc "contextless" (arg: string) -> string {
 	cands: [len(COMP_SUBCOMMANDS)]string = ---
 	for sc, i in COMP_SUBCOMMANDS { cands[i] = sc.name }
 	// Avoid noisy suggestions for short unrelated words (e.g. "foo" -> "fmt"); require distance <= 1.
-	return engine.did_you_mean(arg, cands[:], max_dist = 1 if len(arg) <= 3 else 0)
+	return spell.did_you_mean(arg, cands[:], max_dist = 1 if len(arg) <= 3 else 0)
 }
 
 @(private = "file")

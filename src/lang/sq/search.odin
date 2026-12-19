@@ -967,30 +967,40 @@ raw_input_borrowed :: proc(ctx: ^Eval_Ctx) -> (raw_s: string, raw_doc: ^tape.Doc
 }
 
 @(private)
-eval_search_sequence :: proc(ctx: ^Eval_Ctx, e: ^Expr, sink: Emit_Proc, user: rawptr) -> (bool, query.Status) {
+eval_search_sequence :: proc(
+	ctx: ^Eval_Ctx,
+	e: ^Expr,
+	sink: Emit_Proc,
+	user: rawptr,
+	override_idx := -1,
+	override_val := query.ABSENT,
+) -> (bool, query.Status) {
 	if len(e.args) < 2 { return false, ctx_raise(ctx, "search requires subject and pattern") }
+	if override_idx == 0 {
+		return eval_search_with_subject(ctx, override_val, e, sink, user)
+	}
 	if is_raw_call_expr(e.args[0]) {
 		if sq_is_input_ident(e.args[0].args[0]) {
 			if raw_s, raw_doc, ok := raw_input_borrowed(ctx); ok {
-				return eval_search_with_subject(ctx, query.ABSENT, e, sink, user, has_borrowed_raw = true, borrowed_raw_s = raw_s, borrowed_raw_doc = raw_doc)
+				return eval_search_with_subject(ctx, query.ABSENT, e, sink, user, has_borrowed_raw = true, borrowed_raw_s = raw_s, borrowed_raw_doc = raw_doc, override_idx = override_idx, override_val = override_val)
 			}
 		} else if !expr_is_seq_runtime(ctx, e.args[0].args[0]) {
 			arg_v, ast := eval_value_expr(ctx, e.args[0].args[0])
 			if ast != .Ok { return false, ast }
 			defer query.release(ctx.h, arg_v)
 			if raw_s, raw_doc, is_syn, ok := raw_doc_slice(arg_v); ok && !is_syn {
-				return eval_search_with_subject(ctx, query.ABSENT, e, sink, user, has_borrowed_raw = true, borrowed_raw_s = raw_s, borrowed_raw_doc = raw_doc)
+				return eval_search_with_subject(ctx, query.ABSENT, e, sink, user, has_borrowed_raw = true, borrowed_raw_s = raw_s, borrowed_raw_doc = raw_doc, override_idx = override_idx, override_val = override_val)
 			}
 			rv, rst := raw_builtin(ctx, arg_v)
 			if rst != .Ok { return false, rst }
 			defer query.release(ctx.h, rv)
-			return eval_search_with_subject(ctx, rv, e, sink, user)
+			return eval_search_with_subject(ctx, rv, e, sink, user, override_idx = override_idx, override_val = override_val)
 		}
 	}
 	subject, sst := eval_arg_collected(ctx, e.args[0])
 	if sst != .Ok { return false, sst }
 	defer query.release(ctx.h, subject)
-	return eval_search_with_subject(ctx, subject, e, sink, user)
+	return eval_search_with_subject(ctx, subject, e, sink, user, override_idx = override_idx, override_val = override_val)
 }
 
 @(private)
@@ -1003,6 +1013,8 @@ eval_search_with_subject :: proc(
 	has_borrowed_raw := false,
 	borrowed_raw_s := "",
 	borrowed_raw_doc: ^tape.Document = nil,
+	override_idx := -1,
+	override_val := query.ABSENT,
 ) -> (bool, query.Status) {
 	h := ctx.h
 	if len(e.args) < 2 { return false, ctx_raise(ctx, "search requires subject and pattern") }
@@ -1010,14 +1022,26 @@ eval_search_with_subject :: proc(
 	opts: Search_Options
 	defer if len(opts.rule) > 0 { delete(opts.rule, query.heap_allocator(h)) }
 	if len(e.args) >= 3 && e.args[2] != nil {
-		opt_val, ost := eval_value_expr(ctx, e.args[2])
+		opt_val: query.Value
+		ost: query.Status
+		if override_idx == 2 {
+			opt_val = query.retain(override_val)
+		} else {
+			opt_val, ost = eval_value_expr(ctx, e.args[2])
+		}
 		if ost != .Ok { return false, ost }
 		defer query.release(h, opt_val)
 		po, pst := parse_search_options(ctx, opt_val)
 		if pst != .Ok { return false, pst }
 		opts = po
 	}
-	pat_val, pst := eval_value_expr(ctx, e.args[1])
+	pat_val: query.Value
+	pst: query.Status
+	if override_idx == 1 {
+		pat_val = query.retain(override_val)
+	} else {
+		pat_val, pst = eval_value_expr(ctx, e.args[1])
+	}
 	if pst != .Ok { return false, pst }
 	defer query.release(h, pat_val)
 	if pat_val.kind == .Absent { return false, ctx_raise(ctx, "search pattern cannot be absent") }

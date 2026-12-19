@@ -37,6 +37,7 @@ Scan_Profile :: enum u8 {
 	Jsonpath,
 	Xpath,
 	Sq,
+	Peg,
 }
 
 @(private = "file")
@@ -52,6 +53,7 @@ scan_profile_of :: proc "contextless" (tag: string, case_insensitive: bool) -> S
 	case .Jsonpath: return .Jsonpath
 	case .Xpath:    return .Xpath
 	case .Sq:       return .Sq
+	case .Peg:      return .Peg
 	}
 	return .Generic
 }
@@ -100,6 +102,12 @@ scan_embed_raw_inner :: proc "contextless" (
 		return scan_balanced_jq(src, body_lo, depth_rem), true
 	case .Sq:
 		return scan_balanced_sq(src, body_lo, depth_rem), true
+	case .Peg:
+		bhi, end, _, _, ok := scan_peg_balanced_body(string(src), body_lo)
+		if ok {
+			return {body_lo = body_lo, body_hi = bhi, end_pos = end, err = .None}, true
+		}
+		return {body_lo = body_lo, body_hi = len(src), end_pos = len(src), err = .Unterminated}, true
 	case .Css:
 		return scan_balanced_simple(src, body_lo, {.Quote_Escapes, .Outer_Escapes, .Block_Comments}), true
 	case .Xpath:
@@ -603,25 +611,9 @@ scan_raw_hash_close :: proc "contextless" (src: []u8, body_lo, hashes: int) -> (
 	return len(src), len(src), false
 }
 
-// Scans a `~peg{...}` (balanced braces matching `lib/base/peg/parse.odin` lexical rules) or
-// `~peg#+{...}#` (raw `#`-delimited) grammar literal starting at `src[tilde_pos] == '~'`.
-scan_peg_literal :: proc "contextless" (src: string, tilde_pos: int) -> (body_lo, body_hi, end_pos, err_pos: int, err: string, matched: bool) {
+@(private = "file")
+scan_peg_balanced_body :: proc "contextless" (src: string, body_lo: int) -> (body_hi, end_pos, err_pos: int, err: string, ok: bool) {
 	n := len(src)
-	if tilde_pos < 0 || tilde_pos + 4 >= n || src[tilde_pos:tilde_pos + 4] != "~peg" {
-		return 0, 0, 0, 0, "", false
-	}
-	hashes := 0
-	for tilde_pos + 4 + hashes < n && src[tilde_pos + 4 + hashes] == '#' { hashes += 1 }
-	brace_pos := tilde_pos + 4 + hashes
-	if brace_pos >= n || src[brace_pos] != '{' { return 0, 0, 0, 0, "", false }
-	body_lo = brace_pos + 1
-	if hashes > 0 {
-		if bhi, end, ok := scan_raw_hash_close(transmute([]u8)src, body_lo, hashes); ok {
-			return body_lo, bhi, end, 0, "", true
-		}
-		return body_lo, n, n, tilde_pos, "unterminated ~peg literal (expected closing '}#' delimiter)", true
-	}
-
 	i, depth := body_lo, 1
 	for i < n {
 		switch c := src[i]; c {
@@ -629,7 +621,7 @@ scan_peg_literal :: proc "contextless" (src: string, tilde_pos: int) -> (body_lo
 			depth += 1; i += 1
 		case '}':
 			depth -= 1
-			if depth == 0 { return body_lo, i, i + 1, 0, "", true }
+			if depth == 0 { return i, i + 1, 0, "", true }
 			i += 1
 		case '#':
 			i += 1
@@ -650,7 +642,7 @@ scan_peg_literal :: proc "contextless" (src: string, tilde_pos: int) -> (body_lo
 				}
 				i += 1
 			}
-			if !closed { return body_lo, n, n, str_start, "unterminated string literal in ~peg", true }
+			if !closed { return n, n, str_start, "unterminated string literal in ~peg", false }
 		case '@':
 			i += 2 if (i + 1 < n && src[i + 1] == '[') else 1
 		case '[':
@@ -667,17 +659,43 @@ scan_peg_literal :: proc "contextless" (src: string, tilde_pos: int) -> (body_lo
 				if ch == ']' { i += 1; closed = true; break }
 				i += 1
 			}
-			if !closed { return body_lo, n, n, cls_start, "unterminated character class in ~peg", true }
+			if !closed { return n, n, cls_start, "unterminated character class in ~peg", false }
 		case '~':
 			if i + 2 >= n || src[i + 1] != 'r' || src[i + 2] != '/' { i += 1; continue }
 			_, _, _, _, rx_end, rx_ok := peg.scan_regex_literal(src, i)
-			if !rx_ok { return body_lo, n, n, i, "unterminated regex literal in ~peg", true }
+			if !rx_ok { return n, n, i, "unterminated regex literal in ~peg", false }
 			i = rx_end
 		case:
 			i += 1
 		}
 	}
-	return body_lo, n, n, tilde_pos, "unterminated ~peg literal (expected '}' to close grammar; use ~peg#{ ... }# for grammars containing literal braces)", true
+	return n, n, -1, "unterminated ~peg literal (expected '}' to close grammar; use ~peg#{ ... }# for grammars containing literal braces)", false
+}
+
+// Scans a `~peg{...}` (balanced braces matching `lib/base/peg/parse.odin` lexical rules) or
+// `~peg#+{...}#` (raw `#`-delimited) grammar literal starting at `src[tilde_pos] == '~'`.
+scan_peg_literal :: proc "contextless" (src: string, tilde_pos: int) -> (body_lo, body_hi, end_pos, err_pos: int, err: string, matched: bool) {
+	n := len(src)
+	if tilde_pos < 0 || tilde_pos + 4 >= n || src[tilde_pos:tilde_pos + 4] != "~peg" {
+		return 0, 0, 0, 0, "", false
+	}
+	hashes := 0
+	for tilde_pos + 4 + hashes < n && src[tilde_pos + 4 + hashes] == '#' { hashes += 1 }
+	brace_pos := tilde_pos + 4 + hashes
+	if brace_pos >= n || src[brace_pos] != '{' { return 0, 0, 0, 0, "", false }
+	body_lo = brace_pos + 1
+	if hashes > 0 {
+		if bhi, end, ok := scan_raw_hash_close(transmute([]u8)src, body_lo, hashes); ok {
+			return body_lo, bhi, end, 0, "", true
+		}
+		return body_lo, n, n, tilde_pos, "unterminated ~peg literal (expected closing '}#' delimiter)", true
+	}
+
+	bhi, end, epos, emsg, ok := scan_peg_balanced_body(src, body_lo)
+	if ok {
+		return body_lo, bhi, end, 0, "", true
+	}
+	return body_lo, bhi, end, tilde_pos if epos < 0 else epos, emsg, true
 }
 
 @(private = "file")

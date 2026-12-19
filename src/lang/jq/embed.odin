@@ -21,14 +21,14 @@ resolve_embed_call :: proc(r: ^Resolver, n: ^Node, w: Work) {
 			compile_error(
 				r,
 				n,
-				"%s(...) is a data format, not a query language; supported embedded query languages are ~sql, ~jq, ~jsonpath, ~css, ~xpath, ~sq",
+				"%s(...) is a data format, not a query language; supported embedded query languages are ~sql, ~jq, ~jsonpath, ~css, ~xpath, ~sq, ~peg",
 				n.name,
 			)
 		} else {
 			compile_error(
 				r,
 				n,
-				"unknown embedded query language %s; supported: ~sql, ~jq, ~jsonpath, ~css, ~xpath, ~sq",
+				"unknown embedded query language %s; supported: ~sql, ~jq, ~jsonpath, ~css, ~xpath, ~sq, ~peg",
 				n.name,
 			)
 		}
@@ -415,7 +415,7 @@ start_embed :: proc(m: ^Machine, r: ^Regs, n: ^Node, bindings_val: query.Value) 
 		max_outputs     = max_out,
 		embed_depth          = m.embed_depth + 1,
 		max_embed_depth      = max_d,
-		keep_origins         = m.keep_origins,
+		keep_origins         = m.keep_origins || m.track_origin,
 		allow_partial_output = m.allow_partial_output,
 		err_msg              = &err_msg,
 		err_msg_owned   = &err_msg_owned,

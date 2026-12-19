@@ -239,7 +239,7 @@ let p = parse('hello world', g, { partial: true });
 [p, raw(p)]
 `, `null`, `["hello","hello"]`)
 
-	// try_parse: returns value on match, absent on mismatch or absent input, auto-maps via pipe.
+	// try_parse: returns value on match, absent on mismatch or absent input, auto-maps over sequences.
 	expect_one(t, `
 let g = ~peg{ pair <- { k: [a-z]+, '=', v: [0-9]+ :int } };
 {
@@ -247,7 +247,7 @@ let g = ~peg{ pair <- { k: [a-z]+, '=', v: [0-9]+ :int } };
 	miss: present(try_parse('nope', g)),
 	fallback: try_parse('nope', g) ?? { k: 'none', v: 0 },
 	from_absent: present(try_parse(absent, g)),
-	mapped: [for x in (['a=1', 'bad', 'b=2'][*] | try_parse(g)) where present(x) { yield x }],
+	mapped: [for x in try_parse(['a=1', 'bad', 'b=2'][*], g) where present(x) { yield x }],
 }
 `, `null`, `{"ok":{"k":"a","v":1},"miss":false,"fallback":{"k":"none","v":0},"from_absent":false,"mapped":[{"k":"a","v":1},{"k":"b","v":2}]}`)
 
@@ -1126,7 +1126,7 @@ parse(input.msg, g)
 		testing.expect_value(t, res.err_budget, tape.Budget_Kind.Nodes)
 	}
 
-	// 5. `decode()` propagates scalar `absent` cleanly (matching pipe-mapped sequences).
+	// 5. `decode()` propagates scalar `absent` cleanly (matching auto-mapped sequences).
 	{
 		host := query.Embed_Host{decode = peg_json_decode_hook}
 		expect_one(t, `
@@ -1135,10 +1135,10 @@ let g = ~peg{
 	obj := '{' [^{}]* '}'
 };
 {
-	scalar_absent: present("bad" | try_parse(g) | .payload | decode("json")),
-	scalar_default: ("bad" | try_parse(g) | .payload | decode("json")) ?? { fallback: true },
-	scalar_ok: 'OK {"x":1}' | try_parse(g) | .payload | decode("json"),
-	seq_absent: ["bad"][*] | try_parse(g) | .payload | decode("json") | collect(),
+	scalar_absent: present(decode(try_parse("bad", g).payload, "json")),
+	scalar_default: decode(try_parse("bad", g).payload, "json") ?? { fallback: true },
+	scalar_ok: decode(try_parse('OK {"x":1}', g).payload, "json"),
+	seq_absent: collect(decode(try_parse(["bad"][*], g).payload, "json")),
 }
 `, `null`, `{"scalar_absent":false,"scalar_default":{"fallback":true},"scalar_ok":{"x":1},"seq_absent":[]}`, {host = &host})
 	}
@@ -1279,7 +1279,7 @@ check {
 sq_try_decode_utf8_cols_capture_shadow_and_check_let_shape :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. `try_decode`: valid, malformed, absent, wrong input type, sequence pipe-mapping, and fatal errors.
+	// 1. `try_decode`: valid, malformed, absent, wrong input type, sequence auto-mapping, and fatal errors.
 	{
 		host := query.Embed_Host{decode = peg_json_decode_hook}
 		expect_one(t, `{
@@ -1289,7 +1289,7 @@ sq_try_decode_utf8_cols_capture_shadow_and_check_let_shape :: proc(t: ^testing.T
 			from_absent: present(try_decode(absent, 'json')),
 			from_int: present(try_decode(123, 'json')),
 			from_null: present(try_decode(null, 'json')),
-			mapped: ['{"a":1}', '{bad', 42, '{"b":2}'][*] | try_decode('json') | collect(),
+			mapped: collect(try_decode(['{"a":1}', '{bad', 42, '{"b":2}'][*], 'json')),
 		}`, `null`, `{"ok":{"a":1},"bad":false,"fallback":{"fallback":true},"from_absent":false,"from_int":false,"from_null":false,"mapped":[{"a":1},{"b":2}]}`, {host = &host})
 		expect_eval_err_contains(t, `try_decode('{}', 'bogus')`, `null`, "unsupported format", {host = &host})
 		expect_eval_err_contains(t, `try_decode('{}', 123)`, `null`, "format name", {host = &host})

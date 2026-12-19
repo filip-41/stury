@@ -92,7 +92,7 @@ cli_sq_streaming_and_slurp :: proc(t: ^testing.T) {
 	}
 	// `-s` slurp provides `inputs`.
 	{
-		r := invoke({"--sq", "-s", `inputs | count()`}, transmute([]u8)string("{\"a\":1}\n{\"a\":2}\n"))
+		r := invoke({"--sq", "-s", `count(inputs)`}, transmute([]u8)string("{\"a\":1}\n{\"a\":2}\n"))
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, strings.trim_space(r.stdout), "2")
@@ -356,13 +356,13 @@ cli_sq_round2_regressions :: proc(t: ^testing.T) {
 	// `--dups first` falls back cleanly from First_If and Sum folds, reading the first duplicate.
 	expect_cli(
 		t,
-		{"--sq", "-c", "--dups", "first", `for o in input { where o.v == 1; break o }`},
+		{"--sq", "-c", "--dups", "first", `first(for o in input { where o.v == 1; yield o })`},
 		stdin_text = `[{"v":1,"v":2}]`,
 		want_stdout = "{\"v\":1}\n",
 	)
 	expect_cli(
 		t,
-		{"--sq", "--dups", "first", `input[*].v | sum()`},
+		{"--sq", "--dups", "first", `sum(input[*].v)`},
 		stdin_text = `[{"v":1,"v":2}]`,
 		want_stdout = "1\n",
 	)
@@ -957,14 +957,14 @@ cli_sq_round2_subcommand_shortcuts_absent_and_with :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r_xml.stdout, `id="b1"`) && !strings.contains(r_xml.stdout, `id="b2"`), r_xml.stdout)
 	}
 
-	// 3. `absent` pattern and `with { ... } | ...` end-to-end via CLI.
+	// 3. `absent` pattern and `with { ... }` end-to-end via CLI.
 	{
 		r_abs := invoke({"--sq", `match input { { host: h, tls: absent } -> h, _ -> "other" }`}, transmute([]u8)string(`{"host":"api"}`))
 		defer run_out_destroy(&r_abs)
 		testing.expect_value(t, r_abs.code, 0)
 		testing.expect_value(t, strings.trim_space(r_abs.stdout), `"api"`)
 
-		r_with := invoke({"--sq", "-c", `input.name | trim() with { @comment: "a" } | .@comment`}, transmute([]u8)string(`{"name":"  hi  "}`))
+		r_with := invoke({"--sq", "-c", `(trim(input.name) with { @comment: "a" }).@comment`}, transmute([]u8)string(`{"name":"  hi  "}`))
 		defer run_out_destroy(&r_with)
 		testing.expect_value(t, r_with.code, 0)
 		testing.expect_value(t, strings.trim_space(r_with.stdout), `["a"]`)

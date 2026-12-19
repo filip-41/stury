@@ -17,13 +17,14 @@ If you already use `jq` or `SQL`, most `sq` constructs map directly to idioms yo
 | Default / fallback value | `.port // 8080` | `input.port ?? 8080` |
 | Filter single record | `select(.ok)` | `if input.ok then input` or `for r in [input] { where r.ok; yield r }` |
 | Filter array elements | `.items[] \| select(.active)` | `for x in input.items { where x.active; yield x }` |
-| Map over array (produce array) | `map(.name \| ascii_downcase)` | `[input[*] \| .name \| lower()]` or `[for x in input { yield lower(x.name) }]` |
-| Map over elements (stream) | `.tags[] \| ascii_downcase` | `input.tags[*] \| lower()` |
-| Pipe into function call | `.name \| trim \| ascii_downcase` | `input.name \| trim() \| lower()` |
+| Map over array (produce array) | `map(.name \| ascii_downcase)` | `[lower(input[*].name)]` or `[for x in input { yield lower(x.name) }]` |
+| Map over elements (stream) | `.tags[] \| ascii_downcase` | `lower(input.tags[*])` |
+| Chain function calls | `.name \| trim \| ascii_downcase` | `lower(trim(input.name))` |
 | Object construction & shorthand | `{name, team: .team}` | `{ s.name, s.team }` or `{ name: s.name, team: s.team }` |
 | Omit missing key when building object | `if has("x") then {x: .x} else {} end` | `{ x: input.x }` (`absent` entries are skipped automatically) |
 | Length of array / string / object | `length` | `count(arr)`, `codepoint_length(s)` / `byte_length(s)`, `entry_count(obj)` |
 | Object keys / values / entries | `keys`, `[.[]]`, `to_entries` | `keys(obj)`, `values(obj)`, `members(obj)` |
+| Build object from entries | `from_entries`, `with_entries(.value += 1)` | `from_members(seq)`, `from_members(for {key, value} in members(obj) { yield { key, value: value + 1 } })` |
 | Test key existence | `has("k")` | `has(obj, 'k')` or `present(obj.k)` |
 | Group and aggregate | `group_by(.team) \| map({team: .[0].team, n: length})` | `group x in input by team = x.team into rows { yield { team, n: count(rows) } }` |
 | Sort by expression | `sort_by(.score) \| reverse` | `for x in input { order by x.score desc; yield x }` |
@@ -39,10 +40,11 @@ If you already use `jq` or `SQL`, most `sq` constructs map directly to idioms yo
 
 1. **Explicit `input` instead of implicit `.`:** Every expression names what it reads (`input.user.name`), so nested `for`, `group`, `join`, and `def` scopes never shadow an implicit dot.
 2. **`??` only coalesces `null` and `absent` (never `false`):** In `jq`, `false // true` evaluates to `true`. In `sq`, `false ?? true` evaluates to `false`, because `false` is a present boolean value.
-3. **Strict `absent` vs `null`:** Missing keys evaluate to `absent`, not `null`. `absent == null` is `false`, `present(null)` is `true`, and `present(absent)` is `false`. See [Expressions, Values, and Pipes](expressions-and-pipes.md#absent-vs-null).
-4. **Explicit `()` on all function calls:** Write `xs | count()` rather than `xs | count`. Bare names are always variables or host bindings, never zero-arg function calls.
+3. **Strict `absent` vs `null`:** Missing keys evaluate to `absent`, not `null`. `absent == null` is `false`, `present(null)` is `true`, and `present(absent)` is `false`. See [Expressions and Values](expressions.md#absent-vs-null).
+4. **Prefix function calls with explicit `()`:** Write `count(xs)` and `lower(trim(s))` rather than bare names. Bare names are always variables or host bindings, never zero-arg function calls. Passing a Sequence to a single-value parameter auto-maps element-wise (`distinct(lower(trim(input.tags[*])))`).
 5. **Explicit `[*]` and Value vs Sequence separation:** In `jq`, any expression can silently emit 0, 1, or N values. In `sq`, sequences are explicit (`[*]`, `for ... yield`, `inputs`, `search`, `zip`) and statically checked at compile time.
 6. **Framed inputs (`input` vs `inputs`):** Just like `jq`, framed formats (NDJSON, CSV, TSV, Parquet, Arrow, spreadsheets) evaluate once per record with `input` bound to one row. Pass `-s` / `--slurp` to evaluate once across the entire stream via the `inputs` sequence.
+7. **`%` on non-integers is a true remainder:** `7 % 2.5` is `2` and `7.5 % 2` is `1.5`, where `jq` truncates both operands to integers and answers `1`. Two integers stay exact and keep the dividend's sign (`-7 % 3` is `-1`).
 
 ---
 
@@ -69,7 +71,7 @@ If you already use `jq` or `SQL`, most `sq` constructs map directly to idioms yo
 ### Key differences from `SQL`
 
 1. **Nested documents are first-class:** `sq` navigates nested objects, arrays, slices, XML attributes, and YAML comments directly without flattening everything into rectangular rows.
-2. **Two-valued conditions instead of SQL 3-valued `UNKNOWN`:** In `sq`, `null` and `absent` are falsy in `where`, `if`, `and`, `or`, `not`, and comparisons (`< <= > >=` against `null`/`absent` return `false`). Non-boolean values in conditions are runtime errors.
+2. **Two-valued conditions instead of SQL 3-valued `UNKNOWN`:** In `sq`, `null` and `absent` are falsy in `where`, `if`, `and`, `or`, and `not`. Ordering comparisons (`< <= > >=`) against `null` return `false`, and against `absent` raise a runtime error (coalesce with `??` or test with `present()`). Non-boolean values in conditions are runtime errors.
 3. **Explicit `-s` for cross-row queries on CSV/NDJSON:** `stury --sql` automatically treats CSV/NDJSON as a table of rows. In `stury --sq`, framed formats stream one `input` record at a time by default; pass `-s` / `--slurp` and iterate `inputs` whenever you want cross-row `group`, `order by`, `limit`, or aggregates.
 4. **Built-in updates, checks, and search:** Beyond read-only querying, `sq` also handles lossless `update { ... }` overlays, `shape` + `check { ... }` validation, and universal `search(...)`.
 5. **Need window functions (`OVER (...)`), `PIVOT`, or `FULL OUTER JOIN`?** `stury --sql` remains available side by side, and you can embed `~sq{ ... }` directly inside SQL `FROM` clauses or expressions whenever you want both.

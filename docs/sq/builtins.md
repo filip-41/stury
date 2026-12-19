@@ -1,11 +1,11 @@
 # Builtins Reference
 
-All `sq` builtins live in stury's shared query library and use canonical `snake_case` names. Every builtin is pipe-friendly: `lhs | fn(a, b)` calls `fn(lhs, a, b)`.
+All `sq` builtins live in stury's shared query library and use canonical `snake_case` names.
 
 **Category notation in signatures:**
-- **`seq`**: accepts either a **Sequence** or an **array** (passing a Sequence via `|` reduces or reshapes the whole sequence).
-- **`x`, `s`, `n`, `obj`, `v`**: single **Value** parameter (when a **Sequence** is piped into a single-value function via `seq | fn(...)`, `|` automatically maps element-wise and omits `absent`).
-- **`-> Sequence`**: returns a lazy Sequence (must be consumed by `for`, `group`, `yield`, `|`, `[...]`, or a sequence builtin).
+- **`seq`**: accepts either a **Sequence** or an **array**, consuming it whole to reduce or reshape it.
+- **`x`, `s`, `n`, `obj`, `v`**: single **Value** parameter. Passing a **Sequence** to one single-value parameter automatically maps the call element-wise over that sequence, omitting `absent` results and returning a **Sequence** (passing a Sequence to more than one single-value parameter in the same call is a compile-time error).
+- **`-> Sequence`**: returns a lazy Sequence (consumed by `for`, `group`, `yield`, `[...]`, a sequence builtin, or an auto-mapped call).
 
 ---
 
@@ -76,9 +76,9 @@ All aggregate builtins consume a Sequence or array and return a single Value.
 
 ```sq
 # Examples
-['a', null, 'b', 'c'] | str_join(', ')         # "a, b, c"
-input.tags[*] | trim() | lower() | str_join('|')
-'hello world' | to_kebab()                     # "hello-world"
+str_join(['a', null, 'b', 'c'], ', ')          # "a, b, c"
+str_join(lower(trim(input.tags[*])), ', ')
+to_kebab('hello world')                        # "hello-world"
 ```
 
 ---
@@ -107,7 +107,7 @@ Strict `to_*` builtins raise a runtime error on incompatible values or `absent`.
 | --- | --- |
 | `matches(subject, pattern)` | Returns `true` if `subject` matches `~r/.../`, `~g/.../`, `~p{ ... }`, or a `~peg{ ... }` / `~peg#{ ... }#` grammar (whole-string recognition without tree allocation for PEG grammars; non-strings return `false`). |
 | `parse(text, grammar[, options])` | Parses `text` with a compiled `~peg{ ... }` / `~peg#{ ... }#` grammar into a native document value with `loc()` provenance. Options: `{ rule: 'name', partial: bool }`. Raises a runtime error with furthest failure `line:col` and rule name on mismatch. See [Parsing Expression Grammars](peg.md). |
-| `try_parse(text, grammar[, options])` | Fallible variant of `parse()`: returns `absent` on parse mismatch or non-string/`absent` input (composes with `??` and `seq \| try_parse(g)`), while still raising budget, depth, memory, and invalid-option errors. |
+| `try_parse(text, grammar[, options])` | Fallible variant of `parse()`: returns `absent` on parse mismatch or non-string/`absent` input (composes with `??` and `try_parse(seq, g)`), while still raising budget, depth, memory, and invalid-option errors. |
 | `regex_match(s, pattern[, flags])` | First match record `{ value, string, offset, length, captures }` (codepoint `offset`/`length`), or `null` on no match. `pattern` may be a `~r/.../` literal or string; `flags` is an optional string of `i`, `m`, `s`, `x`. |
 | `regex_capture(s, pattern[, flags])` | Named captures object `{ name: text \| null, ... }` for the first match, or `null` on no match. |
 | `regex_replace(s, pattern, repl[, flags])` | Replaces the **first** regex match. `repl` expands `$0`..`$99`, `${name}`, and `$$`. |
@@ -273,6 +273,7 @@ numfmt(0.00042, '%.2e')          # "4.20e-04"
 | `keys(x)` | Array of sorted/ordered keys for an object, or indices `0..n-1` for an array. |
 | `values(x)` | Array of member values for an object, or a shallow copy of array elements. |
 | `members(obj)` | Array of `{ key, value }` records for an object. |
+| `from_members(seq)` | Inverse of `members`: builds an object from `{ key, value }` records. `key` must be a string; a record whose `value` is `absent` is skipped, and a repeated key keeps its first position with the last value, as in an object literal. |
 | `has(x, key)` | `true` if object `x` has string member `key`, or array `x` has valid non-negative integer index `key`. Returns `false` for `null`/`absent`. |
 | `type(x)` | Type name string: `'absent'`, `'null'`, `'boolean'`, `'number'`, `'string'`, `'bytes'`, `'date'`, `'time'`, `'datetime'`, `'array'`, `'object'`, `'pattern'`, or `'grammar'`. |
 | `present(x)` | `false` only for `absent`; `true` for `null` and all other values. |
@@ -313,7 +314,7 @@ numfmt(0.00042, '%.2e')          # "4.20e-04"
 | Builtin | Description |
 | --- | --- |
 | `decode(data, format[, options])` | Parses a string or bytes payload using stury's host codec for `format` (e.g. `'json'`, `'yaml'`, `'toml'`, `'csv'`, `'xml'`, `'ini'`, `'dotenv'`, `'cbor'`, `'msgpack'`). |
-| `try_decode(data, format[, options])` | Like `decode`, but returns `absent` on malformed input, non-string/bytes input, or `absent` (still raises on unsupported formats or budget errors). Composes with `??` and drops failed items when piped over a sequence. |
+| `try_decode(data, format[, options])` | Like `decode`, but returns `absent` on malformed input, non-string/bytes input, or `absent` (still raises on unsupported formats or budget errors). Composes with `??` and drops failed items when mapped over a sequence (`try_decode(seq, 'json')`). |
 | `encode(value, format[, options])` | Serializes `value` into a string or bytes using stury's host codec for `format`. |
 
 > **Note on selectors:** `css`, `xpath`, and `jsonpath` are not wired as standalone builtins in `sq` (calling them raises an error without a host selector provider). Use stury's cross-language embeds `~css{ ... }`, `~xpath{ ... }`, and `~jsonpath{ ... }` from jq or SQL, or combine `~sq{ ... }` inside jq/SQL.

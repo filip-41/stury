@@ -88,7 +88,7 @@ add_source_path :: proc(ds: ^Demand_Set, sc: ^Source_Collector, prefix, steps: [
 }
 
 @(private)
-merge_source_demand_into :: proc(ds: ^Demand_Set, sc: ^Source_Collector, prefix: []tape.Step, sd: ^query.Source_Demand) {
+merge_source_demand_into :: proc(ds: ^Demand_Set, sc: ^Source_Collector, prefix: []tape.Step, sd: ^query.Source_Demand, insert_all := false) {
 	if ds.err != nil || sc == nil || sd == nil {
 		return
 	}
@@ -104,7 +104,7 @@ merge_source_demand_into :: proc(ds: ^Demand_Set, sc: ^Source_Collector, prefix:
 		return
 	}
 	for p in n.paths {
-		add_source_path(ds, sc, nil, p.steps, p.grain)
+		add_source_path(ds, sc, nil, p.steps, p.grain, insert_all = insert_all)
 	}
 }
 
@@ -219,7 +219,7 @@ record_slot_access :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, ti: int, is_o
 		}
 		return
 	}
-	if tmap == nil {
+	if tmap == nil || len(tmap.slots) == 0 {
 		if permissive_ci {
 			mark_slot_whole_ci(&ds.main)
 			mark_slot_whole_ci(&ds.main_doc)
@@ -292,6 +292,9 @@ collect_expr_demands :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, e: ^Expr, g
 			} else if tmap != nil && e.table_idx >= 0 && e.table_idx < len(tmap.slots) {
 				tmap.slots[e.table_idx].whole = true
 				tmap.slots[e.table_idx].reason = .Identity
+			} else if tmap == nil || len(tmap.slots) == 0 {
+				ds.main.whole, ds.main.reason = true, .Whole_Op
+				ds.main_doc.whole, ds.main_doc.reason = true, .Whole_Op
 			}
 			return
 		}
@@ -586,9 +589,9 @@ collect_stmt_demands :: proc(ds: ^Demand_Set, stmt: ^Select_Stmt, outer_map: ^Ta
 				pushed = true
 			}
 			if !pushed {
-				if i == 0 && ue != nil && ue.kind == .Path && !ue.is_outer && len(ue.steps) > 0 {
-					add_source_path(ds, &ds.main, nil, ue.steps, .Whole)
-					add_source_path(ds, &ds.main_doc, nil, ue.steps, .Whole, insert_all = true)
+				if i == 0 {
+					main_tmap := Table_Need_Map{outer_map = tmap.outer_map}
+					collect_expr_demands(ds, &main_tmap, ue, .Whole)
 				} else {
 					tmap.visible_slots = i
 					collect_expr_demands(ds, &tmap, ue, .Whole)

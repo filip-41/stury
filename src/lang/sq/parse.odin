@@ -76,6 +76,7 @@ p_new_expr :: proc(p: ^Parser, kind: Expr_Kind, offset: int) -> ^Expr {
 	e.slot = -1
 	e.param_id = -1
 	e.call_def = -1
+	e.map_arg_idx = -1
 	return e
 }
 
@@ -300,7 +301,7 @@ p_is_clause_start :: proc(p: ^Parser) -> bool {
 	s := token_text(p.src, p.cur)
 	if p.cur.kind == .Keyword {
 		switch s {
-		case "let", "where", "yield", "break", "for", "group":
+		case "let", "where", "yield", "for", "group":
 			return true
 		}
 		return false
@@ -424,7 +425,9 @@ flags_from_text :: proc(text: string) -> regex.Flags {
 parse_program :: proc(p: ^Parser) -> (decls: []Decl, body_kind: Body_Kind, body: ^Expr, update: ^Update_Block, check_blk: ^Check_Block) {
 	list: [dynamic]Decl
 	list.allocator = p.alloc
+	loop := block_begin()
 	decl_loop: for !p.has_err {
+		if !block_sep(p, &loop) { break }
 		d: Decl
 		if p.cur.kind == .Keyword {
 			switch token_text(p.src, p.cur) {
@@ -441,6 +444,7 @@ parse_program :: proc(p: ^Parser) -> (decls: []Decl, body_kind: Body_Kind, body:
 				pk := p_peek(p).kind
 				if pk != .Ident && pk != .LBrace { break decl_loop }
 				d = parse_shape_decl(p)
+				loop.separated = true // a shape ends at its closing '}'
 			case "source":
 				if p_peek(p).kind != .Ident { break decl_loop }
 				d = parse_source_decl(p)
@@ -452,6 +456,7 @@ parse_program :: proc(p: ^Parser) -> (decls: []Decl, body_kind: Body_Kind, body:
 		}
 		if p.has_err { break }
 		append(&list, d)
+		block_mark(&loop)
 	}
 	decls = list[:]
 	if p.has_err { return }
@@ -547,7 +552,6 @@ parse_input_decl :: proc(p: ^Parser) -> Decl {
 	tok := p_advance(p) // input
 	if !p_expect_kind(p, .Colon, "expected ':' after 'input'") { return {} }
 	te := parse_type_expr(p)
-	if !p.has_err && !p_expect_kind(p, .Semi, "expected ';' after input type declaration") { return {} }
 	return {kind = .Input, offset = tok.lo, name = "input", type_expr = te, has_type = true}
 }
 
@@ -555,12 +559,6 @@ parse_input_decl :: proc(p: ^Parser) -> Decl {
 parse_let_decl :: proc(p: ^Parser) -> Decl {
 	cl := parse_let_clause(p)
 	if p.has_err { return {} }
-	if !p_eat_kind(p, .Semi) {
-		if p.implicit_mode != .Check || (!p.cur.newline_before && p.cur.kind != .Eof) {
-			p_fail(p, .Syntax, "expected ';' after let declaration", p.cur)
-			return {}
-		}
-	}
 	return {kind = .Let, offset = cl.offset, name = cl.name, pattern = cl.pattern, type_expr = cl.type_expr, has_type = cl.has_type, expr = cl.expr, slot = -1}
 }
 
@@ -606,7 +604,6 @@ parse_shape_decl :: proc(p: ^Parser) -> Decl {
 	if !nok || !p_expect_kind(p, .LBrace, "expected '{' after shape name") { return {} }
 	fields, open, fok := parse_shape_fields(p, "expected '}' to close shape")
 	if !fok { return {} }
-	p_eat_kind(p, .Semi)
 	sd := p_new(p, Shape_Decl)
 	if sd == nil { return {} }
 	sd^ = Shape_Decl{name = name, fields = fields, open = open, offset = tok.lo}
@@ -647,7 +644,7 @@ parse_source_decl :: proc(p: ^Parser) -> Decl {
 	}
 	if !p_expect_kind(p, .Assign, "expected '=' in source declaration") { return {} }
 	spec := parse_source_spec(p)
-	if p.has_err || !p_expect_kind(p, .Semi, "expected ';' after source declaration") { return {} }
+	if p.has_err { return {} }
 	return {kind = .Source, offset = tok.lo, name = name, name_offset = ntok.lo, type_expr = te, has_type = has_type, source_spec = spec}
 }
 
@@ -656,15 +653,28 @@ parse_def_decl :: proc(p: ^Parser) -> Decl {
 	tok := p_advance(p) // def
 	name, ntok, nok := p_expect_ident(p, "expected function name after 'def'")
 	if !nok || !p_expect_kind(p, .LParen, "expected '(' after def name") { return {} }
-	params: [dynamic]string
+	params: [dynamic]Def_Param
 	params.allocator = p.alloc
-	param_offsets: [dynamic]int
-	param_offsets.allocator = p.alloc
 	for !p.has_err && p.cur.kind != .RParen {
 		pname, ptok, pok := p_expect_ident(p, "expected parameter name")
 		if !pok { return {} }
-		append(&params, pname)
-		append(&param_offsets, ptok.lo)
+		param := Def_Param{name = pname, offset = ptok.lo}
+		if p_eat_kind(p, .Colon) {
+			if p_is_contextual(p, "seq") {
+				p_advance(p)
+				param.is_seq = true
+			} else {
+				param.type_expr = parse_type_expr(p)
+				if p.has_err { return {} }
+			}
+			label, err := strings.concatenate({"parameter '", pname, "' of '", name, "'"}, p.alloc)
+			if err != nil {
+				p_fail(p, .Memory, "out of memory", ptok)
+				return {}
+			}
+			param.label = label
+		}
+		append(&params, param)
 		if p_eat_kind(p, .Comma) {
 			if p.cur.kind == .RParen { break }
 			continue
@@ -672,60 +682,10 @@ parse_def_decl :: proc(p: ^Parser) -> Decl {
 		break
 	}
 	if !p_expect_kind(p, .RParen, "expected ')' after def parameters") { return {} }
-	def_accepts := Def_Accepts.Value
-	has_def_accepts := false
-	if p_kw(p, "with") {
-		p_advance(p) // with
-		if !p_expect_kind(p, .LBrace, "expected '{' after 'with' in def declaration") { return {} }
-		seen_accepts := false
-		for !p.has_err && p.cur.kind != .RBrace {
-			if !p_eat_kind(p, .At) {
-				p_fail(p, .Syntax, "expected '@accepts' in def metadata block", p.cur)
-				return {}
-			}
-			if !p_is_word_token(p.cur.kind) {
-				p_fail(p, .Syntax, "expected metadata key after '@' in def", p.cur)
-				return {}
-			}
-			ktok := p_advance(p)
-			kname := token_text(p.src, ktok)
-			if kname != "accepts" {
-				p_fail_parts(p, .Syntax, ktok, "unknown def metadata key", "unknown def metadata key '@", kname, "' (expected '@accepts')")
-				return {}
-			}
-			if seen_accepts {
-				p_fail(p, .Syntax, "duplicate '@accepts' in def metadata block", ktok)
-				return {}
-			}
-			seen_accepts = true
-			has_def_accepts = true
-			if !p_expect_kind(p, .Colon, "expected ':' after '@accepts'") { return {} }
-			if p.cur.kind != .Ident {
-				p_fail(p, .Syntax, "@accepts expects bare mode: value, sequence, or both", p.cur)
-				return {}
-			}
-			vtok := p_advance(p)
-			vstr := token_text(p.src, vtok)
-			switch vstr {
-			case "value":    def_accepts = .Value
-			case "sequence": def_accepts = .Sequence
-			case "both":     def_accepts = .Both
-			case:
-				p_fail(p, .Syntax, "@accepts expects bare mode: value, sequence, or both", vtok)
-				return {}
-			}
-			if p_eat_kind(p, .Comma) {
-				if p.cur.kind == .RBrace { break }
-				continue
-			}
-			break
-		}
-		if !p_expect_kind(p, .RBrace, "expected '}' to close def metadata block") { return {} }
-	}
 	if !p_expect_kind(p, .Assign, "expected '=' in def declaration") { return {} }
 	body := parse_expr(p)
-	if p.has_err || !p_expect_kind(p, .Semi, "expected ';' after def declaration") { return {} }
-	return {kind = .Def, offset = tok.lo, name = name, name_offset = ntok.lo, params = params[:], param_offsets = param_offsets[:], def_accepts = def_accepts, has_def_accepts = has_def_accepts, expr = body, returns_param = -1}
+	if p.has_err { return {} }
+	return {kind = .Def, offset = tok.lo, name = name, name_offset = ntok.lo, params = params[:], expr = body}
 }
 
 @(private)
@@ -1053,7 +1013,7 @@ block_sep :: proc(p: ^Parser, loop: ^Block_Loop) -> bool {
 	}
 	if p.cur.kind == .RBrace || p.cur.kind == .Eof { return true }
 	if !loop.first && !p.cur.newline_before && !loop.separated {
-		p_fail(p, .Syntax, "expected ';' or newline between clauses", p.cur)
+		p_fail(p, .Syntax, "expected ';' or newline between statements", p.cur)
 		return false
 	}
 	loop.separated = false
@@ -1166,14 +1126,12 @@ parse_flow_body :: proc(
 			block_mark(&loop)
 			continue
 		}
-		if p_kw(p, "yield") || p_kw(p, "break") {
-			is_yield := p_kw(p, "yield")
+		if p_kw(p, "yield") {
 			p_advance(p)
 			te := parse_expr(p)
 			if p.has_err { return }
-			msg := "unexpected token after yield terminal" if is_yield else "unexpected token after break terminal"
-			if !p_finish_flow_terminal(p, msg) { return }
-			return list[:], .Yield if is_yield else .Break, te, nil
+			if !p_finish_flow_terminal(p, "unexpected token after yield terminal") { return }
+			return list[:], .Yield, te, nil
 		}
 		if allow_for_extras && (p_kw(p, "for") || p_kw(p, "group")) {
 			is_for := p_kw(p, "for")
@@ -1188,14 +1146,14 @@ parse_flow_body :: proc(
 			p_fail(p, .Syntax, "unclosed '{' block (expected '}')", p.cur)
 			return
 		}
-		p_fail(p, .Syntax, "expected for clause or terminal (yield/break/for/group)" if allow_for_extras else "expected group clause or terminal", p.cur)
+		p_fail(p, .Syntax, "expected for clause or terminal (yield/for/group)" if allow_for_extras else "expected group clause or terminal", p.cur)
 		return
 	}
 	if !p.has_err {
 		if p.cur.kind == .Eof {
 			p_fail(p, .Syntax, "unclosed '{' block (expected '}')", p.cur)
 		} else {
-			p_fail(p, .Syntax, "for block is missing a terminal yield/break/nested block" if allow_for_extras else "group block is missing a terminal yield/break", p.cur)
+			p_fail(p, .Syntax, "for block is missing a terminal yield/nested block" if allow_for_extras else "group block is missing a terminal yield", p.cur)
 		}
 	}
 	return
@@ -1584,8 +1542,8 @@ p_parse_stmt_body :: proc(
 			msg := "where/let clauses are only allowed inside update for blocks" if is_update else "where clauses are only allowed inside check for blocks"
 			p_fail(p, .Syntax, msg, p.cur)
 			return
-		} else if is_update && (p_kw(p, "yield") || p_kw(p, "break")) {
-			p_fail(p, .Syntax, "yield/break are not allowed inside update blocks", p.cur)
+		} else if is_update && p_kw(p, "yield") {
+			p_fail(p, .Syntax, "yield is not allowed inside update blocks", p.cur)
 			return
 		}
 		when is_update {

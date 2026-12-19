@@ -57,7 +57,6 @@ Token_Kind :: enum u8 {
 	Opt_Dot,
 	Dot_Fact,
 	Dot_Attr,
-	Pipe,
 }
 
 @(private)
@@ -130,7 +129,7 @@ is_digit :: #force_inline proc "contextless" (c: u8) -> bool {
 @(private)
 is_keyword :: proc "contextless" (s: string) -> bool {
 	switch s {
-	case "absent", "and", "break", "def", "elif", "else", "false", "for", "group",
+	case "absent", "and", "def", "elif", "else", "false", "for", "group",
 		"if", "in", "input", "is", "let", "match", "not", "null",
 		"or", "same", "then", "true", "where", "with", "yield":
 		return true
@@ -584,7 +583,6 @@ LEX_ONE_BYTE_OPS := #partial [256]Token_Kind{
 	'*' = .Star,
 	'/' = .Slash,
 	'%' = .Percent,
-	'|' = .Pipe,
 	'@' = .At,
 	'&' = .Amp,
 }

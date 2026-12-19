@@ -72,6 +72,20 @@ primary.name
 - `source name: Type = 'path';` validates the external source against `Type`.
 - `let name: Type = expr;` checks the bound value semantically without implicit string-to-number coercion.
 
+#### Field reads checked against closed shapes
+
+A typed root (`input: T`, `source s: T`, `let x: T`, or a typed `def` parameter `def f(x: T)`) also gives the compiler a static type. It follows member access (`.f`, `?.f`, `x['f']`), indexing and slicing of `[T]`, `[*]`, `for` and `group` bindings (identifiers and record/array patterns), untyped `let x = <typed expr>`, `group ... into rows`, and the left side of `??`. Reading a field that a closed shape does not declare is a compile error (exit `3`):
+
+```sq
+shape Service { name: string, replicas: int }
+input: { services: [Service] };
+
+for s in input.services { yield s.nmae }
+# error: shape 'Service' has no field 'nmae'; did you mean 'name'?
+```
+
+Open shapes (`...`), map types (`{ [string]: V }`, any key), `any`, and expressions of unknown type are never checked, nor are facts (`.@x`), attributes (`.&x`), or update targets (`set s.new = ...`, `insert`, `rename`, `drop`). Optional fields (`f?: T`) count as declared. The check is compile-time only; runtime validation is unchanged.
+
 ### Rich native schema diagnostics
 
 Because `shape` declarations lower directly to stury's schema validator, validation failures report precise native diagnostics rather than generic type errors:

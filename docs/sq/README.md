@@ -8,7 +8,7 @@ A single `sq` program consists of ordered declarations (`shape`, `input: Shape`,
 - **A snapshot `update { ... }` block** — applies surgical, comment- and layout-preserving edits (`stury edit --sq`).
 - **A declarative `check { ... }` block** — evaluates `assert` and `warn` rules with source provenance (`stury check --sq`).
 
-Every program is statically checked before evaluation: expressions have a compile-time **Value** or **Sequence** category, patterns and `shape` contracts compile once up front, and queries lower into stury's shared planner and streaming routes.
+Every program is statically checked before evaluation: expressions have a compile-time **Value** or **Sequence** category, patterns and `shape` contracts compile once up front, field reads on closed shapes are checked against their declared fields, and queries lower into stury's shared planner and streaming routes.
 
 ## Documentation guide
 
@@ -16,7 +16,7 @@ Every program is statically checked before evaluation: expressions have a compil
 | --- | --- |
 | [Getting Started](getting-started.md) | 5-minute hands-on tour with runnable `stury --sq` examples across JSON, YAML, TOML, XML, CSV, and NDJSON. |
 | [Coming from jq & SQL](coming-from-jq-sql.md) | Side-by-side cheat-sheet translating everyday `jq` and `SQL` idioms into `sq`. |
-| [Expressions, Values, and Pipes](expressions-and-pipes.md) | Values vs Sequences, `absent` vs `null`, safe accessors, strings, slices, three-way equality, data-first pipes (`\|`), `def` functions, destructuring `let`, and contextual keywords / shadowing rules. |
+| [Expressions and Values](expressions.md) | Values vs Sequences, `absent` vs `null`, safe accessors, strings, slices, three-way equality, sequence auto-mapping on calls, `def` functions, destructuring `let`, and contextual keywords / shadowing rules. |
 | [Queries, Grouping, and Joins](queries-and-joins.md) | `for` blocks, `group ... into rows`, `join`/`left_join`/`semi_join`/`anti_join`, `source` / `--with`, and framed vs slurped execution (`input` vs `inputs`). |
 | [Patterns and Universal Search](patterns-and-search.md) | Unified pattern grammar (`match` with `or`-patterns and guards, `matches()`, `~p{...}`, `~r/.../` with typed regex fragments `%{frag:name:int\|float\|bool}`, `~g/.../`, `~peg{...}`), universal `search()`, `raw()`, `text()`, and `loc()`. |
 | [Parsing Expression Grammars (`~peg`)](peg.md) | Inline `~peg{ ... }` / `~peg#{ ... }#` grammars for custom configs, diffs, and logs — rules, `%skip`, tree builders, typed coercions, `parse()` / `try_parse()` / `search()` / `match`, limits, and cookbook. |

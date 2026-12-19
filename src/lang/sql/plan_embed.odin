@@ -100,6 +100,9 @@ collect_scalar_embed_demand :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, e: ^
 			if tmap != nil && len(tmap.slots) > 0 {
 				tmap.slots[0].whole = true
 				tmap.slots[0].reason = .Whole_Op
+			} else {
+				ds.main.whole, ds.main.reason = true, .Whole_Op
+				ds.main_doc.whole, ds.main_doc.reason = true, .Whole_Op
 			}
 		} else {
 			collect_expr_demands(ds, tmap, e.a, .Whole, depth)
@@ -138,7 +141,7 @@ collect_scalar_embed_demand :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, e: ^
 	}
 	if tmap == nil || target_ti < 0 || target_ti >= len(tmap.slots) {
 		merge_source_demand_into(ds, &ds.main, target_prefix, &inner_plan.main)
-		merge_source_demand_into(ds, &ds.main_doc, target_prefix, &inner_plan.main)
+		merge_source_demand_into(ds, &ds.main_doc, target_prefix, &inner_plan.main, insert_all = true)
 		return
 	}
 	merge_source_demand_into(ds, &tmap.slots[target_ti], target_prefix, &inner_plan.main)

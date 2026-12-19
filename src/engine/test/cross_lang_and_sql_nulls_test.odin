@@ -23,6 +23,7 @@ make_full_embed_registry :: proc() -> query.Embed_Registry {
 	reg.providers[.Sql] = sql.embed_provider()
 	reg.providers[.Jsonpath] = jsonpath.embed_provider()
 	reg.providers[.Css] = engine.css_embed_provider()
+	reg.providers[.Peg] = query.peg_embed_provider()
 	return reg
 }
 
@@ -251,6 +252,47 @@ jq_embeds_sql_jsonpath_css_and_demand_pushdown :: proc(t: ^testing.T) {
 		{`["one","two"]`},
 		is_html = true,
 	)
+	run_jq_embed(
+		t,
+		`.msg | ~peg{ r <- { k: [a-z]+, '=', v: [0-9]+ :int } !. }`,
+		`{"msg":"port=8080"}`,
+		&reg,
+		{`{"k":"port","v":8080}`},
+	)
+	run_jq_embed(
+		t,
+		`.msg | ~peg#{ blk <- { '{', k: [a-z]+, ':', v: [0-9]+ :int, '}' } !. }#`,
+		`{"msg":"{port:8080}"}`,
+		&reg,
+		{`{"k":"port","v":8080}`},
+	)
+	run_jq_embed(
+		t,
+		`[.[] | try ~peg{ r <- [0-9]+ :int !. } catch null]`,
+		`["42","bad",7]`,
+		&reg,
+		{`[42,null,null]`},
+	)
+	run_jq_embed(
+		t,
+		`~jq{ .msg | ~peg("r <- { k: [a-z]+, '=', v: [0-9]+ :int } !.") }`,
+		`{"msg":"port=8080"}`,
+		&reg,
+		{`{"k":"port","v":8080}`},
+	)
+	{
+		p_peg, e_peg := jq.compile(`.msg | ~peg{ r <- [0-9]+ :int !. }`, {embed = &reg})
+		testing.expect_value(t, len(e_peg), 0)
+		defer jq.destroy_program(p_peg)
+		plan := jq.analyze(p_peg, {}, context.allocator)
+		defer jq.destroy_plan(&plan)
+		testing.expect_value(t, plan.main.mode, query.Demand_Mode.Partial)
+		testing.expect(t, has_path(&plan.main, {tape.Name("msg")}))
+		dec := engine.decide(&plan.contract, json.Spec.Json, .Single)
+		exp := explain_str(&plan.contract, &dec)
+		defer delete(exp)
+		testing.expect(t, strings.contains(exp, "embed [transform _] ~peg("), exp)
+	}
 
 	// 6. Compile-time guardrails in jq: `$typo`, format name `~json`, `def ~sql`, dynamic string, depth cap.
 	{
@@ -404,6 +446,144 @@ sql_embeds_jq_jsonpath_css_and_spine_parallel :: proc(t: ^testing.T) {
 		if len(col.rows) == 2 {
 			testing.expect_value(t, col.rows[0], `{"k":"a","v":"1"}`)
 			testing.expect_value(t, col.rows[1], `{"k":"b","v":"2"}`)
+		}
+	}
+
+	// 3b. SQL scalar `~peg{...}(col)` (NULL propagation across scalar/ARRAY/EXISTS, quoted, case-insensitive),
+	//     table-valued `FROM ~peg{...}`, `JOIN LATERAL ~peg{...}(t.msg)`, and `FROM UNNEST(~peg{...}(body))` on arrays + LATERAL!
+	{
+		prog, cerr := sql.compile(
+			`SELECT id, parsed.v AS port, ARRAY(~PEG('p <- [a-z]+ ''='' [0-9]+ :int !.', msg)) AS arr, EXISTS(~peg{ p <- [a-z]+ '=' [0-9]+ :int !. }(msg)) AS ok FROM (SELECT id, msg, ~peg{ p <- { k: [a-z]+, '=', v: [0-9]+ :int } !. }(msg) AS parsed FROM input) ORDER BY id`,
+			{embed = &reg},
+		)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
+		defer sql.destroy_program(prog)
+
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer {
+			testing.expect_value(t, query.heap_live(&h), u64(0))
+			query.heap_destroy(&h)
+		}
+		doc, derr := json.build(transmute([]u8)string(`[{"id":1,"msg":"port=8080"},{"id":2,"msg":null},{"id":3,"msg":"port=9000"}]`))
+		testing.expect(t, derr == nil)
+		root, _ := query.document_value(&h, doc, true)
+		defer query.release(&h, root)
+
+		col := Collected_Out{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+		defer destroy_collected_out(&col)
+		end := eval_sql_doc(prog, &h, root, collect_sql_out, &col)
+		testing.expect_value(t, end, query.Run_End.Done)
+		testing.expect_value(t, len(col.rows), 3)
+		if len(col.rows) == 3 {
+			testing.expect_value(t, col.rows[0], `{"id":1,"port":8080,"arr":[8080],"ok":true}`)
+			testing.expect_value(t, col.rows[1], `{"id":2,"port":null,"arr":[],"ok":false}`)
+			testing.expect_value(t, col.rows[2], `{"id":3,"port":9000,"arr":[9000],"ok":true}`)
+		}
+	}
+	{
+		// `FROM ~peg{...}` and `JOIN LATERAL ~peg{...}(t.msg)`
+		prog, cerr := sql.compile(
+			`SELECT t.id, p.k, p.v FROM input t JOIN LATERAL ~peg{ r <- { k: [a-z]+, '=', v: [0-9]+ :int } !. }(t.msg) AS p ON TRUE ORDER BY t.id`,
+			{embed = &reg},
+		)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
+		defer sql.destroy_program(prog)
+
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer {
+			testing.expect_value(t, query.heap_live(&h), u64(0))
+			query.heap_destroy(&h)
+		}
+		doc, derr := json.build(transmute([]u8)string(`[{"id":1,"msg":"a=1"},{"id":2,"msg":null},{"id":3,"msg":"b=2"}]`))
+		testing.expect(t, derr == nil)
+		root, _ := query.document_value(&h, doc, true)
+		defer query.release(&h, root)
+
+		col := Collected_Out{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+		defer destroy_collected_out(&col)
+		end := eval_sql_doc(prog, &h, root, collect_sql_out, &col)
+		testing.expect_value(t, end, query.Run_End.Done)
+		testing.expect_value(t, len(col.rows), 2)
+		if len(col.rows) == 2 {
+			testing.expect_value(t, col.rows[0], `{"id":1,"k":"a","v":1}`)
+			testing.expect_value(t, col.rows[1], `{"id":3,"k":"b","v":2}`)
+		}
+	}
+	{
+		// Standalone `FROM UNNEST(~peg{...}(body))` over a JSON array of objects (verifying `doc_plan` partial demand)
+		// and `FROM ~peg{...}` directly over a string root.
+		prog, cerr := sql.compile(
+			`SELECT p.k, p.v FROM UNNEST(~peg{ %skip := ' '+; doc <- @[ pair+ ] !.; pair <- { k: [a-z]+, '=', v: [0-9]+ :int } }(body)) AS p ORDER BY p.k`,
+			{embed = &reg},
+		)
+		testing.expect_value(t, cerr.kind, query.Compile_Error_Kind.None)
+		defer sql.destroy_program(prog)
+		testing.expect_value(t, prog.doc_plan.main.mode, query.Demand_Mode.Partial)
+		testing.expect(t, has_path(&prog.doc_plan.main, {tape.All{}, tape.Name("body")}))
+
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer {
+			testing.expect_value(t, query.heap_live(&h), u64(0))
+			query.heap_destroy(&h)
+		}
+		doc, derr := json.build(transmute([]u8)string(`[{"body":"b=2"},{"body":"a=1 c=3"}]`))
+		testing.expect(t, derr == nil)
+		root, _ := query.document_value(&h, doc, true)
+		defer query.release(&h, root)
+
+		col := Collected_Out{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+		defer destroy_collected_out(&col)
+		end := eval_sql_doc(prog, &h, root, collect_sql_out, &col)
+		testing.expect_value(t, end, query.Run_End.Done)
+		testing.expect_value(t, len(col.rows), 3)
+		if len(col.rows) == 3 {
+			testing.expect_value(t, col.rows[0], `{"k":"a","v":1}`)
+			testing.expect_value(t, col.rows[1], `{"k":"b","v":2}`)
+			testing.expect_value(t, col.rows[2], `{"k":"c","v":3}`)
+		}
+	}
+	{
+		// `FROM ~peg{...}` directly on a JSON string root + `CROSS JOIN LATERAL (SELECT ... FROM UNNEST(~peg{...}(a.body)))`.
+		prog_from, cf := sql.compile(`SELECT k, v FROM ~peg{ r <- { k: [a-z]+, '=', v: [0-9]+ :int } !. }`, {embed = &reg})
+		testing.expect_value(t, cf.kind, query.Compile_Error_Kind.None)
+		defer sql.destroy_program(prog_from)
+
+		prog_lat, cl := sql.compile(
+			`SELECT a.id, s.k FROM input a CROSS JOIN LATERAL (SELECT p.k FROM UNNEST(~peg{ %skip := ' '+; doc <- @[ pair+ ] !.; pair <- { k: [a-z]+, '=', v: [0-9]+ :int } }(a.body)) AS p) AS s ORDER BY a.id, s.k`,
+			{embed = &reg},
+		)
+		testing.expect_value(t, cl.kind, query.Compile_Error_Kind.None)
+		defer sql.destroy_program(prog_lat)
+
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer {
+			testing.expect_value(t, query.heap_live(&h), u64(0))
+			query.heap_destroy(&h)
+		}
+		d1, _ := json.build(transmute([]u8)string(`"port=8080"`))
+		r1, _ := query.document_value(&h, d1, true)
+		defer query.release(&h, r1)
+		c1 := Collected_Out{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+		defer destroy_collected_out(&c1)
+		testing.expect_value(t, eval_sql_doc(prog_from, &h, r1, collect_sql_out, &c1), query.Run_End.Done)
+		testing.expect_value(t, len(c1.rows), 1)
+		if len(c1.rows) == 1 { testing.expect_value(t, c1.rows[0], `{"k":"port","v":8080}`) }
+
+		d2, _ := json.build(transmute([]u8)string(`[{"id":1,"body":"x=1 y=2"},{"id":2,"body":"z=3"}]`))
+		r2, _ := query.document_value(&h, d2, true)
+		defer query.release(&h, r2)
+		c2 := Collected_Out{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+		defer destroy_collected_out(&c2)
+		testing.expect_value(t, eval_sql_doc(prog_lat, &h, r2, collect_sql_out, &c2), query.Run_End.Done)
+		testing.expect_value(t, len(c2.rows), 3)
+		if len(c2.rows) == 3 {
+			testing.expect_value(t, c2.rows[0], `{"id":1,"k":"x"}`)
+			testing.expect_value(t, c2.rows[1], `{"id":1,"k":"y"}`)
+			testing.expect_value(t, c2.rows[2], `{"id":2,"k":"z"}`)
 		}
 	}
 

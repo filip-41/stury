@@ -333,7 +333,7 @@ Rules for `host.Pool`:
 
 ### High-level execution via `stury:stury`
 
-`stury.jq_compile` + `stury.jq_run`, `stury.sql_compile` + `stury.sql_eval`, `stury.jsonpath_compile` + `stury.jsonpath_eval`, and `stury.sq_compile` + `stury.sq_eval`/`stury.sq_edit`/`stury.sq_check` route queries through `stury:engine` over any format spec, applying demand analysis, partial scanning, and fast paths automatically. They also wire `stury.embed_registry()` by default for cross-language `~sql(...)`/`~sql{ ... }`, `~jq(...)`/`~jq{ ... }`, `~jsonpath(...)`/`~jsonpath{ ... }`, `~xpath(...)`/`~xpath{ ... }`, `~css(...)`/`~css{ ... }`, and `~sq(...)`/`~sq{ ... }` calls:
+`stury.jq_compile` + `stury.jq_run`, `stury.sql_compile` + `stury.sql_eval`, `stury.jsonpath_compile` + `stury.jsonpath_eval`, and `stury.sq_compile` + `stury.sq_eval`/`stury.sq_edit`/`stury.sq_check` route queries through `stury:engine` over any format spec, applying demand analysis, partial scanning, and fast paths automatically. They also wire `stury.embed_registry()` by default for cross-language `~sql(...)`/`~sql{ ... }`, `~jq(...)`/`~jq{ ... }`, `~jsonpath(...)`/`~jsonpath{ ... }`, `~xpath(...)`/`~xpath{ ... }`, `~css(...)`/`~css{ ... }`, `~sq(...)`/`~sq{ ... }`, and `~peg(...)`/`~peg{ ... }` calls:
 
 ```odin
 import "core:fmt"

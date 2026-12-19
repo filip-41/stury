@@ -822,7 +822,9 @@ sq_eval_pred_with :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.Re
 		if w.h.tainted { return false, .Tainted }
 		return ok, .None
 	}
-	return false, sq_status_to_exec(w, status, s.cancel)
+	ee := sq_status_to_exec(w, status, s.cancel)
+	session_merge_outcome(s, w, order_key_of(meta), ee, false)
+	return false, ee
 }
 
 @(private)

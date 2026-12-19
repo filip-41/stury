@@ -59,9 +59,9 @@ expect_err :: proc(t: ^testing.T, src: string, opts := sq.Compile_Options{}, loc
 // ---------------------------------------------------------------------------
 
 @(test)
-precedence_pipe_coalesce_with :: proc(t: ^testing.T) {
+precedence_coalesce_with :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	prog := expect_ok(t, `input.port ?? 8080 | to_string() with { @style: 'double' }`)
+	prog := expect_ok(t, `to_string(input.port ?? 8080) with { @style: 'double' }`)
 	defer sq.destroy_program(prog)
 	testing.expect_value(t, prog.body_kind, .Expr)
 	root := prog.body
@@ -82,30 +82,30 @@ precedence_pipe_coalesce_with :: proc(t: ^testing.T) {
 	testing.expect_value(t, root.with_entries[0].value.text, "double")
 	testing.expect_value(t, root.cat, .Value)
 
-	// Left-associative chained pipes and with annotations.
-	p2 := expect_ok(t, `input.name | trim() | lower() with { @comment: 'a' } with { &href: 'u' }`)
+	// Left-associative chained with annotations and `??` binding tighter than `with`.
+	p2 := expect_ok(t, `input.port ?? 8080 with { @comment: 'a' } with { &href: 'u' }`)
 	defer sq.destroy_program(p2)
 	outer := p2.body
 	testing.expect_value(t, outer.kind, .With)
 	inner := outer.base
 	testing.expect_value(t, inner.kind, .With)
-	call := inner.base
-	testing.expect_value(t, call.kind, .Call)
-	testing.expect_value(t, call.call_name, "lower")
-	testing.expect_value(t, len(call.args), 1)
-	inner_call := call.args[0]
-	testing.expect_value(t, inner_call.kind, .Call)
-	testing.expect_value(t, inner_call.call_name, "trim")
-	testing.expect_value(t, len(inner_call.args), 1)
-	testing.expect_value(t, inner_call.args[0].kind, .Member)
+	coal := inner.base
+	testing.expect_value(t, coal.kind, .Binary)
+	testing.expect_value(t, coal.op, .Coalesce)
 
-	// Comparisons bind looser than pipe and with.
-	p3 := expect_ok(t, `input.name | trim() | lower() == 'core'`)
+	// Comparisons bind looser than `with`.
+	p3 := expect_ok(t, `lower(trim(input.name)) with { @comment: 'a' } == 'core'`)
 	defer sq.destroy_program(p3)
 	testing.expect_value(t, p3.body.kind, .Binary)
 	testing.expect_value(t, p3.body.op, .Eq)
-	testing.expect_value(t, p3.body.a.kind, .Call)
-	testing.expect_value(t, p3.body.a.call_name, "lower")
+	testing.expect_value(t, p3.body.a.kind, .With)
+	testing.expect_value(t, p3.body.a.base.kind, .Call)
+	testing.expect_value(t, p3.body.a.base.call_name, "lower")
+
+	// Pipe `|` is not an operator in sq.
+	expect_err_kind(t, `input | count()`, .Lexical)
+	expect_err_kind(t, `input.name | trim()`, .Lexical)
+	expect_err_kind(t, `input | .a`, .Lexical)
 
 	// Logical and/or/not and conditional precedence.
 	p4 := expect_ok(t, `if not input.a == 1 and input.b != 2 or input.c then 10 else -20`)
@@ -325,16 +325,17 @@ for a in input.a {
 	defer sq.destroy_program(pj)
 	testing.expect_value(t, len(pj.body.for_block.clauses), 4)
 
-	// break produces a single Value; yield produces a Sequence.
-	pb := expect_ok(t, `for x in input { where x.ok; break x }`)
+	// `first` of a yield is a single Value; `break` is not a terminal.
+	pb := expect_ok(t, `first(for x in input { where x.ok; yield x })`)
 	defer sq.destroy_program(pb)
-	testing.expect_value(t, pb.body.for_block.cat, .Value)
+	testing.expect_value(t, pb.body.args[0].for_block.cat, .Sequence)
 	testing.expect_value(t, pb.body.cat, .Value)
+	expect_err_kind(t, `for x in input { where x.ok; break x }`, .Syntax)
+	expect_err_kind(t, `group o in input by k = o.k into rows { break k }`, .Syntax)
 
-	// Sequence in scalar operator / if branch / break is an error.
+	// Sequence in scalar operator / if branch is an error.
 	expect_err_kind(t, `for x in input { yield x } + 1`, .Type)
 	expect_err_kind(t, `if input.ok then (for x in input { yield x }) else 0`, .Type)
-	expect_err_kind(t, `for x in input { break for y in input { yield y } }`, .Type)
 }
 
 @(test)
@@ -386,17 +387,16 @@ for o in input.orders {
 }
 `, .Scope)
 
-	// `rows` is a Sequence: sequence-consuming aggregates accept it, scalar builtins do not.
+	// `rows` is a Sequence: sequence-consuming aggregates accept it, scalar operators do not.
 	expect_err_kind(t, `
 group o in input.orders by k = o.region into rows {
-	yield lower(rows)
+	yield rows + 1
 }
 `, .Type)
 
-	// break in a group body produces a Value.
-	p3 := expect_ok(t, `group o in input.items by k = o.kind into rows { break k }`)
+	p3 := expect_ok(t, `group o in input.items by k = o.kind into rows { yield k }`)
 	defer sq.destroy_program(p3)
-	testing.expect_value(t, p3.body.group_block.cat, .Value)
+	testing.expect_value(t, p3.body.group_block.cat, .Sequence)
 
 	// Per-row for-block lets do not leak into nested group bodies.
 	expect_err_kind(t, `
@@ -598,8 +598,8 @@ input: [Order];
 source customers: [Customer] = 'customers.csv';
 source remote = csv('remote.csv');
 let paid = for o in input { where o.paid; yield o };
-def n(xs) with { @accepts: sequence } = count(xs);
-def low(s) = lower(s);
+def n(xs: seq) = count(xs)
+def low(s: string) = lower(s)
 let total = n(paid);
 let first_name = low(input[0].customer.name);
 for o in paid {
@@ -615,20 +615,19 @@ for o in paid {
 	testing.expect_value(t, p.input_type.element.name, "Order")
 	testing.expect_value(t, len(p.shapes), 2)
 
-	// Defs with `@accepts: sequence` accept sequences directly.
-	p2 := expect_ok(t, `def n(xs) with { @accepts: sequence } = count(xs); n(for x in input { yield x })`)
+	// A `seq` parameter takes a Sequence directly.
+	p2 := expect_ok(t, `def n(xs: seq) = count(xs); n(for x in input { yield x })`)
 	defer sq.destroy_program(p2)
 	testing.expect_value(t, p2.body.kind, .Call)
 	testing.expect_value(t, p2.body.cat, .Value)
 
-	// Default value defs reject direct sequence calls; pipe auto-maps element-wise.
+	// Value defs auto-map element-wise when given a Sequence argument.
 	expect_compiles(t, `def low(s) = lower(s); low('A')`)
-	expect_err_kind(t, `def low(s) = lower(s); low(for x in input { yield x })`, .Type)
 	{
-		p_map := expect_ok(t, `def low(s) = lower(s); for x in input { yield x } | low()`)
+		p_map := expect_ok(t, `def low(s) = lower(s); low(for x in input { yield x })`)
 		defer sq.destroy_program(p_map)
 		testing.expect_value(t, p_map.body.cat, .Sequence)
-		testing.expect(t, p_map.body.pipe_map)
+		testing.expect_value(t, p_map.body.map_arg_idx, 0)
 	}
 
 	// No recursion / forward references; host bindings cannot be shadowed; builtin shadowing warns (errors under Enforce).
@@ -668,32 +667,56 @@ sequence_vs_value_categories :: proc(t: ^testing.T) {
 	defer sq.destroy_program(p)
 	testing.expect_value(t, p.body.cat, .Sequence)
 
-	// Direct sequence into scalar builtin is a compile error; pipe auto-maps element-wise.
+	// Scalar builtins auto-map element-wise over a single Sequence argument in any parameter position.
 	{
-		pm := expect_ok(t, `input.users[*].email | lower()`)
+		pm := expect_ok(t, `lower(input.users[*].email)`)
 		defer sq.destroy_program(pm)
 		testing.expect_value(t, pm.body.cat, .Sequence)
-		testing.expect(t, pm.body.pipe_map)
+		testing.expect_value(t, pm.body.map_arg_idx, 0)
 	}
-	expect_err_kind(t, `lower(input.users[*].email)`, .Type)
+	{
+		pm_pos1 := expect_ok(t, `replace('a b', input.pats[*], '-')`)
+		defer sq.destroy_program(pm_pos1)
+		testing.expect_value(t, pm_pos1.body.cat, .Sequence)
+		testing.expect_value(t, pm_pos1.body.map_arg_idx, 1)
+	}
 	expect_err_kind(t, `input.users[*].email + 'x'`, .Type)
 	expect_err_kind(t, `{ emails: input.users[*].email }`, .Type)
 	expect_err_kind(t, `input.users[*].email with { @comment: 'x' }`, .Type)
 	{
-		pm2 := expect_ok(t, `input.users[*].email[0] | lower()`)
+		pm2 := expect_ok(t, `lower(input.users[*].email[0])`)
 		defer sq.destroy_program(pm2)
 		testing.expect_value(t, pm2.body.cat, .Sequence)
-		testing.expect(t, pm2.body.pipe_map)
+		testing.expect_value(t, pm2.body.map_arg_idx, 0)
+	}
+	// Passing more than one sequence to single-value parameters is a compile error.
+	{
+		p_err, errs := sq.compile(`replace(input.a[*], input.b[*], '-')`, {}, context.allocator)
+		testing.expect(t, p_err == nil && len(errs) > 0 && errs[0].kind == .Type)
+		if len(errs) > 0 {
+			testing.expect(t, strings.contains(errs[0].message, "cannot map a call over more than one sequence argument"))
+		}
+		sq.destroy_errors(errs, context.allocator)
+		sq.destroy_program(p_err)
+	}
+	{
+		p_err, errs := sq.compile(`def add(a, b) = a + b; add(input.a[*], input.b[*])`, {}, context.allocator)
+		testing.expect(t, p_err == nil && len(errs) > 0 && errs[0].kind == .Type)
+		if len(errs) > 0 {
+			testing.expect(t, strings.contains(errs[0].message, "cannot map a call over more than one sequence argument"))
+		}
+		sq.destroy_errors(errs, context.allocator)
+		sq.destroy_program(p_err)
 	}
 
 	// Sequence-consuming builtins accept sequences.
-	expect_compiles(t, `input.users[*].email | count()`)
+	expect_compiles(t, `count(input.users[*].email)`)
 	expect_compiles(t, `sum(for x in input.nums { yield x })`)
 	expect_compiles(t, `str_join(input.users[*].email, ',')`)
 	expect_compiles(t, `let emails = input.users[*].email; count(emails)`)
 	expect_compiles(t, `zip(for x in input.a { yield x }, for y in input.b { yield y })`)
 	expect_compiles(t, `count(inputs)`)
-	expect_err_kind(t, `lower(inputs)`, .Type)
+	expect_compiles(t, `lower(inputs)`)
 	expect_compiles(t, `count(search(input, ~r/x/))`)
 
 	// Walrus/f-string/interp and array rules.
@@ -701,7 +724,7 @@ sequence_vs_value_categories :: proc(t: ^testing.T) {
 	expect_err_kind(t, `[1, input.users[*].email]`, .Type)
 	expect_compiles(t, `[input.users[*].email]`)
 	expect_compiles(t, `[1, ...input.users[*].email]`)
-	expect_err_kind(t, `for x in input { yield x } | count(1)`, .Type)
+	expect_err_kind(t, `count(for x in input { yield x }, 1)`, .Type)
 
 	// Sequence-bound let aliases preserve their category.
 	p2 := expect_ok(t, `
@@ -716,9 +739,6 @@ for o in paid { yield o.id }
 	p3 := expect_ok(t, `for a in input { for b in input { yield b } }`)
 	defer sq.destroy_program(p3)
 	testing.expect_value(t, p3.body.for_block.cat, .Sequence)
-	p4 := expect_ok(t, `for a in input { for b in input { break b } }`)
-	defer sq.destroy_program(p4)
-	testing.expect_value(t, p4.body.for_block.cat, .Value)
 
 	// Object field values, index/slice bounds, unary operands require values.
 	expect_err_kind(t, `input.users[input.users[*].id]`, .Type)
@@ -1015,10 +1035,14 @@ review_fixes_lexer_parser_checker_and_limits :: proc(t: ^testing.T) {
 	expect_err_kind(t, "f\"a\nb\"", .Lexical)
 	expect_compiles(t, `f"a\tb"`)
 
-	// A polymorphic def returning its parameter directly propagates the argument's category.
-	expect_err_kind(t, `def id(x) with { @accepts: both } = x; lower(id(input[*]))`, .Type)
-	expect_compiles(t, `def id(x) with { @accepts: both } = x; count(id(input[*]))`)
-	expect_compiles(t, `def id(x) with { @accepts: both } = x; id(1)`)
+	// A def returning its `seq` parameter is a Sequence; a `seq` parameter refuses a non-array literal.
+	expect_err_kind(t, `def id(xs: seq) = xs; id(input[*]) + 1`, .Type)
+	expect_err_kind(t, `def id(xs: seq) = xs; id([1]) + 1`, .Type)
+	expect_compiles(t, `def id(xs: seq) = xs; count(id(input[*]))`)
+	expect_compiles(t, `def id(xs: seq) = xs; count(id([1]))`)
+	expect_err_kind(t, `def id(xs: seq) = xs; id(1)`, .Type)
+	expect_err_kind(t, `def id(xs: seq) = xs; id({a: 1})`, .Type)
+	expect_err_kind(t, `def f(k, xs: seq) = count(xs); f(1, 'abc')`, .Type)
 
 	// Per-row let bindings inside a for block do not leak into limit/offset or
 	// nested group bodies.
@@ -1038,12 +1062,12 @@ review_fixes_lexer_parser_checker_and_limits :: proc(t: ^testing.T) {
 	expect_err_kind(t, `input: { [string?]: int }; input`, .Shape)
 	expect_err_kind(t, `shape Bad { m: { [string?]: int } }; input`, .Shape)
 
-	// Def param category propagation through `[x, 1]` and `x.a`.
-	expect_err_kind(t, `def f(x) with { @accepts: both } = [x, 1]; f(input[*])`, .Type)
-	expect_err_kind(t, `def f(x) with { @accepts: both } = x.a + 1; f(input[*])`, .Type)
-	expect_err_kind(t, `def f(x) with { @accepts: both } = x.a; f(input[*]) + 1`, .Type)
-	expect_compiles(t, `def f(x) with { @accepts: both } = x.a; count(f(input[*]))`)
-	expect_compiles(t, `def f(x) with { @accepts: both } = [x]; f(input[*])`)
+	// `seq` param category propagation through `[x, 1]` and `x.a`.
+	expect_err_kind(t, `def f(xs: seq) = [xs, 1]; f(input[*])`, .Type)
+	expect_err_kind(t, `def f(xs: seq) = xs.a + 1; f(input[*])`, .Type)
+	expect_err_kind(t, `def f(xs: seq) = xs.a; f(input[*]) + 1`, .Type)
+	expect_compiles(t, `def f(xs: seq) = xs.a; count(f(input[*]))`)
+	expect_compiles(t, `def f(xs: seq) = [xs]; f(input[*])`)
 
 	// Default order clause has nulls_first = false when `!has_nulls`.
 	{
@@ -1114,103 +1138,83 @@ for x in input {
 	expect_err_kind(t, strings.to_string(lv_sb), .Depth, {max_depth = 32})
 
 	// P1-5: let aliases of def parameters propagate param_id for value checks and disable simple filter-map on polymorphic yield.
-	expect_err_kind(t, `def f(x) with { @accepts: both } = for r in [1] { let y = x; yield y + 1 }; f(input[*])`, .Type)
-	expect_err_kind(t, `def f(x) with { @accepts: both } = for r in [1] { let y = x.a; let z = y.b; yield z + 1 }; f(input[*])`, .Type)
-	expect_compiles(t, `def f(x) with { @accepts: both } = for r in [1] { let y = x; yield count(y) }; f(input[*])`)
+	expect_err_kind(t, `def f(xs: seq) = for r in [1] { let y = xs; yield y + 1 }; f(input[*])`, .Type)
+	expect_err_kind(t, `def f(xs: seq) = for r in [1] { let y = xs.a; let z = y.b; yield z + 1 }; f(input[*])`, .Type)
+	expect_compiles(t, `def f(xs: seq) = for r in [1] { let y = xs; yield count(y) }; f(input[*])`)
 	{
-		p_poly := expect_ok(t, `def f(xs) with { @accepts: both } = for r in [1] { yield xs.name }; f(input.items[*])`)
+		p_poly := expect_ok(t, `def f(xs: seq) = for r in [1] { yield xs.name }; f(input.items[*])`)
 		defer sq.destroy_program(p_poly)
 		testing.expect(t, !p_poly.defs[0].expr.for_block.is_simple_filter_map)
 	}
 	{
-		p_poly2 := expect_ok(t, `def f(xs) with { @accepts: both } = for r in [1] { let y = xs; yield y.name }; f(input.items[*])`)
+		p_poly2 := expect_ok(t, `def f(xs: seq) = for r in [1] { let y = xs; yield y.name }; f(input.items[*])`)
 		defer sq.destroy_program(p_poly2)
 		testing.expect(t, !p_poly2.defs[0].expr.for_block.is_simple_filter_map)
 	}
 }
 
 @(test)
-pipe_postfix_automap_and_def_accepts_overloading :: proc(t: ^testing.T) {
+call_automap_and_typed_def_params :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// Pipe supports postfix and chained postfix on RHS; bare function name without () is still an error.
-	expect_compiles(t, `input | .a`)
-	expect_compiles(t, `input | ?.a`)
-	expect_compiles(t, `input | [0]`)
-	expect_compiles(t, `input | ?[0]`)
-	expect_compiles(t, `input | [0:2]`)
-	expect_compiles(t, `input | [*]`)
-	expect_compiles(t, `input | .@comment`)
-	expect_compiles(t, `input | .&id`)
-	expect_compiles(t, `input | .a.b[0] | trim()`)
-	expect_compiles(t, `input | count()`)
-	{
-		p, errs := sq.compile(`input | count`, {}, context.allocator)
-		testing.expect(t, p == nil && len(errs) > 0 && errs[0].kind == .Syntax)
-		if len(errs) > 0 {
-			testing.expect(t, strings.contains(errs[0].message, "()"))
-		}
-		sq.destroy_errors(errs, context.allocator)
-		sq.destroy_program(p)
-	}
+	// Typed parameters: `seq`, any `let` type, on any parameter; `with { @accepts }` is gone.
+	expect_compiles(t, `def f(x: int) = x + 1; f(1)`)
+	expect_compiles(t, `def f(xs: seq) = count(xs); f(input[*])`)
+	expect_compiles(t, `shape P { x: int }; def f(p: P, q: { y: [string?] }?, n: any) = [p.x, q, n]; f(input, null, 1)`)
+	expect_compiles(t, `def f(k: int, xs: seq, ys: seq) = count(xs) + count(ys) + k; f(1, input[*], [2, 3])`)
+	expect_err_kind(t, `def f(x) with { @accepts: value } = x; f(1)`, .Syntax)
+	expect_err_kind(t, `def f(x: seq?) = x; f(1)`, .Syntax)
+	expect_err_kind(t, `def f(x: Missing) = x; f(1)`, .Scope)
 
-	// `def` `@accepts` bare modes (`value`, `sequence`, `both`) and rejection of string literals.
-	expect_compiles(t, `def f(x) with { @accepts: value } = x + 1; f(1)`)
-	expect_compiles(t, `def f(xs) with { @accepts: sequence } = count(xs); f(input[*])`)
-	expect_compiles(t, `def f(x) with { @accepts: both } = x; f(1)`)
-	expect_compiles(t, `def f(x) with { @accepts: both } = x; count(f(input[*]))`)
+	// A single-value parameter (typed or untyped, in any position) auto-maps over a Sequence argument.
 	{
-		p, errs := sq.compile(`def f(x) with { @accepts: "value" } = x; f(1)`, {}, context.allocator)
-		testing.expect(t, p == nil && len(errs) > 0 && errs[0].kind == .Syntax)
-		if len(errs) > 0 {
-			testing.expect(t, strings.contains(errs[0].message, "bare mode"))
-		}
-		sq.destroy_errors(errs, context.allocator)
-		sq.destroy_program(p)
-	}
-	expect_err_kind(t, `def f(x) with { @accepts: unknown } = x; f(1)`, .Syntax)
-	expect_err_kind(t, `def f(x) with { @other: value } = x; f(1)`, .Syntax)
-	expect_err_kind(t, `def f() with { @accepts: value } = 1; f()`, .Type)
-
-	// Default (omitted `with`) is explicit `.Value`: direct sequence call fails, pipe auto-maps.
-	{
-		p, errs := sq.compile(`def biggest(x) = max(x); biggest(input[*])`, {}, context.allocator)
-		testing.expect(t, p == nil && len(errs) > 0 && errs[0].kind == .Type)
-		if len(errs) > 0 {
-			testing.expect(t, strings.contains(errs[0].message, "@accepts: sequence"))
-		}
-		sq.destroy_errors(errs, context.allocator)
-		sq.destroy_program(p)
-	}
-	{
-		p := expect_ok(t, `def biggest(x) = max(x); input[*] | biggest()`)
+		p := expect_ok(t, `def f(x: int) = x; f(input[*])`)
 		defer sq.destroy_program(p)
-		testing.expect(t, p.body.pipe_map)
+		testing.expect_value(t, p.body.map_arg_idx, 0)
+		testing.expect_value(t, p.body.cat, .Sequence)
+	}
+	{
+		p := expect_ok(t, `def f(k, x: int) = k + x; f(1, input[*])`)
+		defer sq.destroy_program(p)
+		testing.expect_value(t, p.body.map_arg_idx, 1)
+		testing.expect_value(t, p.body.cat, .Sequence)
+	}
+	{
+		p := expect_ok(t, `def biggest(x) = max(x); biggest(input[*])`)
+		defer sq.destroy_program(p)
+		testing.expect_value(t, p.body.map_arg_idx, 0)
 		testing.expect_value(t, p.body.cat, .Sequence)
 	}
 
-	// Sequence-only def rejects single value.
-	expect_err_kind(t, `def biggest(xs) with { @accepts: sequence } = max(xs); biggest([1, 2])`, .Type)
-	expect_err_kind(t, `def biggest(xs) with { @accepts: sequence } = max(xs); [1, 2] | biggest()`, .Type)
+	// A `seq` parameter takes a Sequence or array whole, and refuses a non-array literal.
+	expect_compiles(t, `def biggest(xs: seq) = max(xs); biggest([1, 2])`)
+	{
+		p, errs := sq.compile(`def biggest(xs: seq) = max(xs); biggest('ab')`, {}, context.allocator)
+		testing.expect(t, p == nil && len(errs) > 0 && errs[0].kind == .Type)
+		if len(errs) > 0 {
+			testing.expect(t, strings.contains(errs[0].message, "parameter 'xs' of 'biggest'"))
+		}
+		sq.destroy_errors(errs, context.allocator)
+		sq.destroy_program(p)
+	}
 
-	// Deterministic overloading: one `.Value` + one `.Sequence` allowed; duplicates / mixing with `.Both` rejected.
+	// Overloading on the first parameter's kind: one value and one `seq` overload; same kinds rejected.
 	{
 		p := expect_ok(t, `
-def biggest(x) with { @accepts: value } = max(x);
-def biggest(xs) with { @accepts: sequence } = count(xs);
-[biggest([1, 9]), [1, 9][*] | biggest()]
+def biggest(x) = max(x)
+def biggest(xs: seq) = count(xs);
+[biggest([1, 9]), biggest([1, 9][*])]
 `)
 		defer sq.destroy_program(p)
 		testing.expect_value(t, len(p.defs), 2)
 		testing.expect_value(t, p.body.items[0].expr.call_def, 0)
+		testing.expect_value(t, p.body.items[0].expr.map_arg_idx, -1)
 		testing.expect_value(t, p.body.items[1].expr.call_def, 1)
-		testing.expect(t, !p.body.items[1].expr.pipe_map)
+		testing.expect_value(t, p.body.items[1].expr.map_arg_idx, -1)
 	}
-	expect_err_kind(t, `def f(x) = x; def f(x) with { @accepts: value } = x; f(1)`, .Scope)
-	expect_err_kind(t, `def f(xs) with { @accepts: sequence } = count(xs); def f(ys) with { @accepts: sequence } = count(ys); f(input[*])`, .Scope)
-	expect_err_kind(t, `def f(x) with { @accepts: both } = x; def f(xs) with { @accepts: sequence } = count(xs); f(input[*])`, .Scope)
-	expect_err_kind(t, `def f(x) with { @accepts: value } = x; def f(x) with { @accepts: both } = x; f(1)`, .Scope)
-	expect_err_kind(t, `def f(x) with { @accepts: both } = x; def f(x) with { @accepts: both } = x; f(1)`, .Scope)
+	expect_err_kind(t, `def f(x) = x; def f(y: int) = y; f(1)`, .Scope)
+	expect_err_kind(t, `def f(xs: seq) = count(xs); def f(ys: seq, n) = count(ys); f(input[*])`, .Scope)
+	expect_compiles(t, `def f(x, ys: seq) = x; def f(xs: seq) = count(xs); [f(1, [2]), f(input[*])]`)
 }
 
 @(test)
@@ -1444,19 +1448,19 @@ round2_implicit_modes_absent_pattern_and_with_precedence :: proc(t: ^testing.T) 
 		defer sq.destroy_program(p)
 	}
 
-	// 4. `with { ... }` left-associative at `|` precedence level.
+	// 4. `with { ... }` left-associative, tighter than comparisons and looser than `??` and arithmetic.
 	{
-		p1 := expect_ok(t, `input with { @comment: "a" } | .@comment`)
+		p1 := expect_ok(t, `(input with { @comment: "a" }).@comment`)
 		defer sq.destroy_program(p1)
 		testing.expect_value(t, p1.body.kind, .Fact)
 		testing.expect_value(t, p1.body.base.kind, .With)
 
-		p2 := expect_ok(t, `input.name | trim() with { @comment: "a" }`)
+		p2 := expect_ok(t, `trim(input.name) with { @comment: "a" }`)
 		defer sq.destroy_program(p2)
 		testing.expect_value(t, p2.body.kind, .With)
 		testing.expect_value(t, p2.body.base.kind, .Call)
 
-		p3 := expect_ok(t, `input.name | trim() with { @comment: "a" } | .@comment`)
+		p3 := expect_ok(t, `(trim(input.name) with { @comment: "a" }).@comment`)
 		defer sq.destroy_program(p3)
 		testing.expect_value(t, p3.body.kind, .Fact)
 		testing.expect_value(t, p3.body.base.kind, .With)
@@ -2066,7 +2070,7 @@ program_facts_args_and_string_escapes :: proc(t: ^testing.T) {
 	// 1. `prog.uses_facts` recorded during static checking.
 	for src in ([]string{
 		`input.a + 1`,
-		`input.items[*] | trim() | lower()`,
+		`lower(trim(input.items[*]))`,
 		`count(input.items[*])`,
 		`plain(input)`,
 	}) {
@@ -2134,4 +2138,37 @@ program_facts_args_and_string_escapes :: proc(t: ^testing.T) {
 	expect_err_kind(t, `"\uD800\u0041"`, .Lexical)
 	expect_err_kind(t, `"\u12"`, .Lexical)
 	expect_err_kind(t, `"\q"`, .Lexical)
+}
+
+@(test)
+top_level_statements_end_at_semicolon_or_newline :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	{
+		p := expect_ok(t, "let x = 1\nlet y = 2\nx + y")
+		defer sq.destroy_program(p)
+		testing.expect_value(t, len(p.decls), 2)
+	}
+	expect_compiles(t, "input: { a: int }\nsource s = 'x.json'\ndef f(v: int) = v + 1\nlet y = f(input.a)\n{ y, s }")
+	expect_compiles(t, "let x = 1;; let y = 2;\n\nx + y")
+	expect_compiles(t, "shape S { a: int } input: S\ninput.a")
+	// `.field` and binary operators bind across newlines; `[`, `(`, and `{` on a new line start a new statement.
+	expect_compiles(t, "let xs = input\n.a\n+ 1\nxs")
+	expect_compiles(t, "let x = 1\n[x]")
+	expect_compiles(t, "let a = 2\nlet b = a\n(a + b) * 2")
+	expect_compiles(t, "let update = 1\nlet y = update\n{ val: y }")
+	expect_err_kind(t, "let x = 1 let y = 2; x + y", .Syntax)
+	expect_err_kind(t, "def f(v) = v def g(v) = v; f(1)", .Syntax)
+	expect_err_kind(t, "let x = 1 x", .Syntax)
+	// Unwrapped `check --sq` and `edit --sq` programs follow the same rule.
+	expect_compiles(t, "shape S { a: int }\ninput: S\nlet lim = 3\nassert input.a < lim\nwarn input.a > 0", {implicit_mode = .Check})
+	expect_compiles(t, "let lim = 3\ninput.a < lim", {implicit_mode = .Check})
+	expect_err_kind(t, "let lim = 3 assert input.a < lim", .Syntax, {implicit_mode = .Check})
+	expect_compiles(t, "let v = 2\nset input.a = v\ndrop input.b", {implicit_mode = .Update})
+	expect_err_kind(t, "let v = 2 set input.a = v", .Syntax, {implicit_mode = .Update})
+	// Separators inside literals, patterns, and shapes stay commas.
+	expect_compiles(t, "match input {\n1 -> 'a',\n_ -> 'b'\n}")
+	expect_err_kind(t, "match input {\n1 -> 'a'\n_ -> 'b'\n}", .Syntax)
+	expect_err_kind(t, "[1\n2]", .Syntax)
+	expect_err_kind(t, "{a: 1\nb: 2}", .Syntax)
+	expect_err_kind(t, "shape S { a: int\nb: int }; 1", .Syntax)
 }

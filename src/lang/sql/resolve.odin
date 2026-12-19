@@ -74,7 +74,7 @@ resolve_table_ref :: proc(a: ^Analyzer, tbl: ^Table_Ref, ctes: []Cte, is_join: b
 	case .Subquery, .Unnest:
 		return
 	case .Embed:
-		if tbl.embed_src != nil {
+		if tbl.embed_src != nil && !(tbl.is_lateral && is_join) {
 			resolve_table_ref(a, tbl.embed_src, ctes, is_join = false, depth = depth + 1)
 		}
 		return
@@ -573,8 +573,16 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 				}
 				j.table.embed_src_table = 0
 			} else if !j.table.embed_src.is_uri && !j.table.embed_src.is_param {
-				if m := match_table_qualifier(stmt, j.table.embed_src.name, ji + 1); m >= 0 {
+				src_name := j.table.embed_src.name
+				if m := match_table_qualifier(stmt, src_name, ji + 1); m >= 0 {
 					j.table.embed_src_table = m
+				} else if find_cte(sub_ctes, src_name) >= 0 ||
+					is_main_placeholder(src_name) ||
+					in_name_list_fold(a.opts.allow_main_tables, src_name) ||
+					in_name_list_fold(a.opts.aux_names, src_name) ||
+					in_name_list_fold(a.opts.visible_vars, src_name) {
+					resolve_table_ref(a, j.table.embed_src, sub_ctes, is_join = false)
+					if a.err.kind != .None { return }
 				} else if ji + 1 == 1 {
 					// `JOIN LATERAL ~jq('.x', items)`: unqualified column `items` on table 0.
 					j.table.embed_src_table = 0
@@ -583,10 +591,16 @@ analyze_stmt :: proc(a: ^Analyzer, stmt: ^Select_Stmt, visible_ctes: []Cte, oute
 						a_fail(a, .Memory, j.offset, "out of memory")
 						return
 					}
-					new_path[0] = tape.Name(j.table.embed_src.name)
+					new_path[0] = tape.Name(src_name)
 					copy(new_path[1:], j.table.embed_src.path)
 					j.table.embed_src.path = new_path
+				} else {
+					resolve_table_ref(a, j.table.embed_src, sub_ctes, is_join = false)
+					if a.err.kind != .None { return }
 				}
+			} else {
+				resolve_table_ref(a, j.table.embed_src, sub_ctes, is_join = false)
+				if a.err.kind != .None { return }
 			}
 		} else if j.table.source == .Subquery {
 			prec, perr := build_outer_tables(a.outer_tables, stmt, ji + 1, a.prog.allocator)

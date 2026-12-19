@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:math"
 import "core:math/big"
 import "core:strconv"
+import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -301,6 +302,12 @@ write_integer :: proc(h: ^Heap, out: ^[dynamic]u8, v: Value) -> Status {
 	}
 	defer delete(s, alloc)
 	return put_bytes(h, out, s)
+}
+
+// Whether `s` is a signed or unsigned spelling of NaN or Infinity (case-insensitive).
+is_named_nonfinite :: proc(s: string) -> bool {
+	name := s[1:] if len(s) > 0 && (s[0] == '+' || s[0] == '-') else s
+	return strings.equal_fold(name, "nan") || strings.equal_fold(name, "inf") || strings.equal_fold(name, "infinity")
 }
 
 @(require_results)

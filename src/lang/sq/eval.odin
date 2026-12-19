@@ -522,13 +522,6 @@ expr_is_seq_runtime :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> bool {
 			return !cur.is_builtin && cur.slot >= 0 && cur.slot < len(ctx.seq_exprs) && ctx.seq_exprs[cur.slot] != nil
 		case .Member, .Opt_Member, .Index, .Opt_Index, .Slice, .Opt_Slice, .Fact, .Attr:
 			cur = cur.base
-		case .Call:
-			if cur.call_is_builtin { return false }
-			decl := sq_find_def_decl(ctx.prog, cur.call_def)
-			if decl == nil { return false }
-			rp := decl.returns_param
-			if rp < 0 || rp >= len(cur.args) { return false }
-			cur = cur.args[rp]
 		case:
 			return false
 		}
@@ -1057,10 +1050,8 @@ eval_value_expr :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (res_val: query.Value, res_
 		return eval_if(ctx, e)
 	case .Match:
 		return eval_match_value(ctx, e)
-	case .For:
-		return eval_for_value(ctx, e.for_block)
-	case .Group:
-		return eval_group_value(ctx, e.group_block)
+	case .For, .Group:
+		return query.ABSENT, ctx_raise(ctx, "sequence used where a single value is required")
 	}
 	return query.ABSENT, ctx_raise(ctx, "unsupported expression")
 }
@@ -1083,20 +1074,10 @@ eval_seq_expr :: proc(ctx: ^Eval_Ctx, e: ^Expr, sink: Emit_Proc, user: rawptr) -
 	#partial switch e.kind {
 	case .For:
 		if e.for_block == nil { return true, .Ok }
-		if e.for_block.cat == .Sequence {
-			return eval_for_stream(ctx, e.for_block, sink, user)
-		}
-		v, st := eval_for_value(ctx, e.for_block)
-		if st != .Ok { return false, st }
-		return emit_single_value(ctx, v, sink, user, check_pattern = false)
+		return eval_for_stream(ctx, e.for_block, sink, user)
 	case .Group:
 		if e.group_block == nil { return true, .Ok }
-		if e.group_block.cat == .Sequence {
-			return eval_group_stream(ctx, e.group_block, sink, user)
-		}
-		v, st := eval_group_value(ctx, e.group_block)
-		if st != .Ok { return false, st }
-		return emit_single_value(ctx, v, sink, user, check_pattern = false)
+		return eval_group_stream(ctx, e.group_block, sink, user)
 	case .Projection:
 		return eval_projection_seq(ctx, e, sink, user)
 	case .Ident:
@@ -1234,7 +1215,7 @@ eval_ident_value :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (query.Value, query.Status
 
 @(private)
 eval_call_value :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (query.Value, query.Status) {
-	if e.pipe_map {
+	if e.map_arg_idx >= 0 {
 		return query.ABSENT, ctx_raise_at(ctx, e.offset, "sequence used where a single value is required")
 	}
 	if e.call_is_builtin {
@@ -1252,8 +1233,8 @@ eval_def_args :: proc(
 	old_vals: []query.Value,
 	old_seqs: []^Expr,
 	bound: ^int,
-	has_first_override := false,
-	first_val := query.ABSENT,
+	override_idx := -1,
+	override_val := query.ABSENT,
 ) -> query.Status {
 	count := len(old_vals)
 	if count == 0 { return .Ok }
@@ -1283,21 +1264,34 @@ eval_def_args :: proc(
 		arg := call.args[i]
 		slot := decl.param_slots[i] if i < len(decl.param_slots) else -1
 		if slot < 0 || slot >= len(ctx.slots) { continue }
-		if i == 0 && has_first_override {
-			new_vals[i] = query.retain(first_val)
-			continue
-		}
-		needs_val := i < len(decl.param_needs_value) && decl.param_needs_value[i]
-		if !needs_val && expr_is_seq_runtime(ctx, arg) {
-			seq_e := arg
-			if arg.kind == .Ident && !arg.is_builtin && arg.slot >= 0 && arg.slot < len(ctx.seq_exprs) && ctx.seq_exprs[arg.slot] != nil {
-				seq_e = ctx.seq_exprs[arg.slot]
+		param := decl.params[i]
+		val: query.Value
+		if i == override_idx {
+			val = query.retain(override_val)
+		} else {
+			if param.is_seq && expr_is_seq_runtime(ctx, arg) {
+				seq_e := arg
+				if arg.kind == .Ident && !arg.is_builtin && arg.slot >= 0 && arg.slot < len(ctx.seq_exprs) && ctx.seq_exprs[arg.slot] != nil {
+					seq_e = ctx.seq_exprs[arg.slot]
+				}
+				new_seqs[i] = seq_e
+				continue
 			}
-			new_seqs[i] = seq_e
-			continue
+			vst: query.Status
+			if val, vst = eval_value_expr(ctx, arg); vst != .Ok {
+				for k in 0 ..< i { query.release(ctx.h, new_vals[k]) }
+				return vst
+			}
 		}
-		val, st := eval_value_expr(ctx, arg)
+		// A `seq` parameter given a value takes an array's elements; the slot keeps the array.
+		st: query.Status
+		if param.is_seq && query.type_of(val) != .Array {
+			st = ctx_raise_at(ctx, arg.offset, "single value passed to sequence ", param.label, " (got ", type_name_of(ctx, val), ")")
+		} else if param.type_expr != nil {
+			st = check_typed_value(ctx, val, param.type_expr, arg.offset, param.label, emit_findings = ctx.check_findings != nil)
+		}
 		if st != .Ok {
+			query.release(ctx.h, val)
 			for k in 0 ..< i { query.release(ctx.h, new_vals[k]) }
 			return st
 		}
@@ -1446,8 +1440,8 @@ eval_def_call :: proc(
 	sink: Emit_Proc,
 	user: rawptr,
 	stream: bool,
-	has_first_override := false,
-	first_val := query.ABSENT,
+	override_idx := -1,
+	override_val := query.ABSENT,
 ) -> (val: query.Value, keep: bool, status: query.Status) {
 	decl := sq_find_def_decl(ctx.prog, e.call_def)
 	if decl == nil {
@@ -1487,7 +1481,7 @@ eval_def_call :: proc(
 		if old_seqs_heap != nil { delete(old_seqs_heap, alloc) }
 	}
 	bound := 0
-	if st := eval_def_args(ctx, decl, e, old_vals, old_seqs, &bound, has_first_override, first_val); st != .Ok {
+	if st := eval_def_args(ctx, decl, e, old_vals, old_seqs, &bound, override_idx, override_val); st != .Ok {
 		restore_def_args(ctx, decl, old_vals, old_seqs, bound)
 		return query.ABSENT, false, st
 	}
@@ -1523,7 +1517,7 @@ eval_def_call :: proc(
 }
 
 @(private = "file")
-Pipe_Map_Ctx :: struct {
+Call_Map_Ctx :: struct {
 	ctx:  ^Eval_Ctx,
 	e:    ^Expr,
 	sink: Emit_Proc,
@@ -1531,22 +1525,23 @@ Pipe_Map_Ctx :: struct {
 }
 
 @(private = "file")
-pipe_map_cb :: proc(raw: rawptr, elem: query.Value) -> (bool, query.Status) {
-	pm := (^Pipe_Map_Ctx)(raw)
-	ctx := pm.ctx
-	e := pm.e
+call_map_cb :: proc(raw: rawptr, elem: query.Value) -> (bool, query.Status) {
+	cm := (^Call_Map_Ctx)(raw)
+	ctx := cm.ctx
+	e := cm.e
+	map_idx := e.map_arg_idx
 	if st := ctx_step(ctx); st != .Ok { return false, st }
 	if !e.call_is_builtin {
-		_, keep, st := eval_def_call(ctx, e, pm.sink, pm.user, true, has_first_override = true, first_val = elem)
+		_, keep, st := eval_def_call(ctx, e, cm.sink, cm.user, true, override_idx = map_idx, override_val = elem)
 		return keep, st
 	}
 	#partial switch e.call_builtin {
 	case .Raw:
 		res, st := raw_builtin(ctx, elem)
 		if st != .Ok { return false, st }
-		return emit_single_value(ctx, res, pm.sink, pm.user)
+		return emit_single_value(ctx, res, cm.sink, cm.user)
 	case .Search:
-		return eval_search_with_subject(ctx, elem, e, pm.sink, pm.user)
+		return eval_search_sequence(ctx, e, cm.sink, cm.user, override_idx = map_idx, override_val = elem)
 	case .Css, .Xpath, .Jsonpath:
 		return false, ctx_raise(ctx, "selector builtin is not available without a host selector provider")
 	}
@@ -1564,30 +1559,26 @@ pipe_map_cb :: proc(raw: rawptr, elem: query.Value) -> (bool, query.Status) {
 		args = args_heap
 		defer delete(args_heap, alloc)
 	}
-	args[0] = query.retain(elem)
-	if n > 1 {
-		if st := eval_builtin_args_from(ctx, e, args, 1); st != .Ok {
-			query.release(ctx.h, args[0])
-			return false, st
-		}
+	if st := eval_builtin_args_with_override(ctx, e, args, map_idx, elem); st != .Ok {
+		return false, st
 	}
 	res, st := builtin_dispatch(ctx, e.call_builtin, args)
 	release_args(ctx.h, args)
 	if st != .Ok { return false, st }
-	return emit_single_value(ctx, res, pm.sink, pm.user)
+	return emit_single_value(ctx, res, cm.sink, cm.user)
 }
 
 @(private)
-eval_pipe_map_seq :: proc(ctx: ^Eval_Ctx, e: ^Expr, sink: Emit_Proc, user: rawptr) -> (bool, query.Status) {
-	if len(e.args) == 0 { return true, .Ok }
-	pm := Pipe_Map_Ctx{ctx = ctx, e = e, sink = sink, user = user}
-	return eval_seq_expr(ctx, e.args[0], pipe_map_cb, &pm)
+eval_call_map_seq :: proc(ctx: ^Eval_Ctx, e: ^Expr, sink: Emit_Proc, user: rawptr) -> (bool, query.Status) {
+	if e.map_arg_idx < 0 || e.map_arg_idx >= len(e.args) { return true, .Ok }
+	cm := Call_Map_Ctx{ctx = ctx, e = e, sink = sink, user = user}
+	return eval_seq_expr(ctx, e.args[e.map_arg_idx], call_map_cb, &cm)
 }
 
 @(private)
 eval_seq_call :: proc(ctx: ^Eval_Ctx, e: ^Expr, sink: Emit_Proc, user: rawptr) -> (bool, query.Status) {
-	if e.pipe_map {
-		return eval_pipe_map_seq(ctx, e, sink, user)
+	if e.map_arg_idx >= 0 {
+		return eval_call_map_seq(ctx, e, sink, user)
 	}
 	if !e.call_is_builtin {
 		_, keep, st := eval_def_call(ctx, e, sink, user, true)
@@ -1604,41 +1595,51 @@ eval_seq_call :: proc(ctx: ^Eval_Ctx, e: ^Expr, sink: Emit_Proc, user: rawptr) -
 	}
 }
 
-// Evaluates the arguments of a builtin call starting at index `start`. Sequence arguments are
-// collected as arrays when the builtin's signature accepts them.
+// Evaluates the arguments of a builtin call, substituting `override_val` at `override_idx` when
+// auto-mapping over a sequence argument. Sequence arguments are collected as arrays when accepted.
 @(private)
-eval_builtin_args_from :: proc(ctx: ^Eval_Ctx, e: ^Expr, out: []query.Value, start: int) -> query.Status {
+eval_builtin_args_with_override :: proc(
+	ctx: ^Eval_Ctx,
+	e: ^Expr,
+	out: []query.Value,
+	override_idx := -1,
+	override_val := query.ABSENT,
+) -> query.Status {
 	meta := builtin_meta(e.call_builtin)
 	seq_any := .Seq_Any in meta.flags
-	for i := start; i < len(e.args); i += 1 {
+	for i := 0; i < len(e.args); i += 1 {
+		if i == override_idx {
+			out[i] = query.retain(override_val)
+			continue
+		}
 		arg := e.args[i]
 		if st := ctx_step(ctx); st != .Ok {
-			for k in start ..< i { query.release(ctx.h, out[k]) }
+			for k in 0 ..< i { query.release(ctx.h, out[k]) }
 			return st
 		}
 		accepts_seq := seq_any || (i < 8 && ((meta.seq_mask >> u8(i)) & 1) != 0)
 		if expr_is_seq_runtime(ctx, arg) {
 			if !accepts_seq {
-				for k in start ..< i { query.release(ctx.h, out[k]) }
+				for k in 0 ..< i { query.release(ctx.h, out[k]) }
 				return ctx_raise(ctx, "sequence passed to a single-value argument of '", e.call_name, "'")
 			}
 			v, st := collect_seq_value(ctx, arg)
 			if st != .Ok {
-				for k in start ..< i { query.release(ctx.h, out[k]) }
+				for k in 0 ..< i { query.release(ctx.h, out[k]) }
 				return st
 			}
 			out[i] = v
 		} else {
 			v, st := eval_value_expr(ctx, arg)
 			if st != .Ok {
-				for k in start ..< i { query.release(ctx.h, out[k]) }
+				for k in 0 ..< i { query.release(ctx.h, out[k]) }
 				return st
 			}
 			if is_pattern_marker(v) {
 				allowed := e.call_builtin == .Matches || e.call_builtin == .Parse || e.call_builtin == .Try_Parse || e.call_builtin == .Regex_Match || e.call_builtin == .Regex_Capture || e.call_builtin == .Regex_Replace || e.call_builtin == .Regex_Replace_All || e.call_builtin == .Type_Of
 				if !allowed {
 					query.release(ctx.h, v)
-					for k in start ..< i { query.release(ctx.h, out[k]) }
+					for k in 0 ..< i { query.release(ctx.h, out[k]) }
 					return ctx_raise(ctx, "pattern values cannot be used as values")
 				}
 			}
@@ -1650,7 +1651,7 @@ eval_builtin_args_from :: proc(ctx: ^Eval_Ctx, e: ^Expr, out: []query.Value, sta
 
 @(private)
 eval_builtin_args :: proc(ctx: ^Eval_Ctx, e: ^Expr, out: []query.Value) -> query.Status {
-	return eval_builtin_args_from(ctx, e, out, 0)
+	return eval_builtin_args_with_override(ctx, e, out)
 }
 
 @(private)

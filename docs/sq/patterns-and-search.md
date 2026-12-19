@@ -49,9 +49,9 @@ match input {
 
 ### `match` rules
 
-- **Explicit `,` arm terminators:** Every arm is separated by `,` (a trailing comma before `}` is optional). This keeps multi-line expressions and pipes inside arm bodies completely unambiguous.
+- **Explicit `,` arm terminators:** Every arm is separated by `,` (a trailing comma before `}` is optional). This keeps multi-line expressions inside arm bodies completely unambiguous.
 - **Explicit `absent` matching:** `_` matches only present values and never silently swallows `absent`. Match missing values or omitted record keys explicitly with `absent -> ...`, `absent or null -> ...`, or `{ host: h, tls: absent } -> h` (which matches `{ "host": "a" }` and does **not** match `{ "host": "a", "tls": false }`). If a `match` subject is `absent` and no arm matches, `sq` raises a targeted runtime error suggesting an `absent -> ...` arm or `??`.
-- **Multi-pattern `or` arms:** Combine alternative patterns in a single arm with `or` (not `|`, which is reserved for the pipe operator):
+- **Multi-pattern `or` arms:** Combine alternative patterns in a single arm with `or`:
   - `200 or 201 or 204 -> 'ok',`
   - `{ status: 'ok', value: v } or { result: v } -> v,` (every `or` alternative in an arm must bind the same set of variable names).
 - **Guards (`if cond`):** Evaluated only if the arm's pattern matched, with all pattern and regex capture bindings in scope. If the guard is falsy (`false`, `null`, or `absent`), evaluation continues to the next arm.

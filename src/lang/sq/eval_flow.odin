@@ -242,26 +242,6 @@ order_collector_finish :: proc(oc: ^Order_Collector, has_limit: bool, limit: i64
 }
 
 // ---------------------------------------------------------------------------
-// Capture-first sink used for value-category blocks
-// ---------------------------------------------------------------------------
-
-@(private)
-First_Capture :: struct {
-	result: query.Value,
-	got:    bool,
-}
-
-@(private)
-first_capture_sink :: proc(raw: rawptr, v: query.Value) -> (bool, query.Status) {
-	fc := (^First_Capture)(raw)
-	if !fc.got {
-		fc.result = query.retain(v)
-		fc.got = true
-	}
-	return false, .Ok
-}
-
-// ---------------------------------------------------------------------------
 // Limit / offset parsing
 // ---------------------------------------------------------------------------
 
@@ -509,7 +489,7 @@ for_terminal_emit :: proc(st: ^For_Row_State) -> (bool, query.Status) {
 	ctx := st.ctx
 	fb := st.fb
 	#partial switch fb.terminal {
-	case .Yield, .Break:
+	case .Yield:
 		return for_yield_value(ctx, fb.terminal_expr, st.sink, st.user)
 	case .Nested:
 		if fb.nested == nil { return true, .Ok }
@@ -761,23 +741,6 @@ for_source_cb :: proc(raw: rawptr, elem: query.Value) -> (bool, query.Status) {
 		return false, .Ok
 	}
 	return true, .Ok
-}
-
-@(private = "file")
-eval_first_result :: proc(ctx: ^Eval_Ctx, fc: ^First_Capture, st: query.Status) -> (query.Value, query.Status) {
-	if st != .Ok {
-		if fc.got { query.release(ctx.h, fc.result) }
-		return query.ABSENT, st
-	}
-	return (fc.result if fc.got else query.ABSENT), .Ok
-}
-
-@(private)
-eval_for_value :: proc(ctx: ^Eval_Ctx, fb: ^For_Block) -> (query.Value, query.Status) {
-	if fb == nil { return query.ABSENT, .Ok }
-	fc: First_Capture
-	_, st := eval_for_stream(ctx, fb, first_capture_sink, &fc)
-	return eval_first_result(ctx, &fc, st)
 }
 
 // ---------------------------------------------------------------------------
@@ -1341,7 +1304,7 @@ group_body_clause_let_where :: proc(ge: ^Group_Engine, stop_at_order: bool) -> (
 @(private)
 group_terminal_emit :: proc(ge: ^Group_Engine, sink: Emit_Proc, user: rawptr) -> (bool, query.Status) {
 	#partial switch ge.gb.terminal {
-	case .Yield, .Break:
+	case .Yield:
 		return for_yield_value(ge.ctx, ge.gb.terminal_expr, sink, user)
 	}
 	return true, .Ok
@@ -1468,12 +1431,4 @@ eval_group_stream :: proc(ctx: ^Eval_Ctx, gb: ^Group_Block, sink: Emit_Proc, use
 	}
 	if sst != .Ok { return false, sst }
 	return group_engine_emit(ge, sink, user)
-}
-
-@(private)
-eval_group_value :: proc(ctx: ^Eval_Ctx, gb: ^Group_Block) -> (query.Value, query.Status) {
-	if gb == nil { return query.ABSENT, .Ok }
-	fc: First_Capture
-	_, st := eval_group_stream(ctx, gb, first_capture_sink, &fc)
-	return eval_first_result(ctx, &fc, st)
 }

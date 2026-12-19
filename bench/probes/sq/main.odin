@@ -39,9 +39,9 @@ COMPILE_QUERIES := [10]string{
 	`input.a.b`,
 	`update { set input.a = 9 }`,
 	`for o in input { where o.status >= 450; yield { id: o.id, service: o.service, bytes: o.bytes } }`,
-	`inputs | count()`,
-	`inputs[*].amount | sum()`,
-	`for o in inputs { where o.id == 12345; break o }`,
+	`count(inputs)`,
+	`sum(inputs[*].amount)`,
+	`first(for o in inputs { where o.id == 12345; yield o })`,
 	`group o in input by k = o.region into rows { yield { k, n: count(rows), s: sum(rows[*].amount) } }`,
 	`for o in input { left_join s in sources.svcs on o.service == s.name; yield { id: o.id, owner: s.owner ?? 'none' } }`,
 	`search(raw(input), ~r/TODO:\s+(?<who>\w+)/)`,
@@ -462,7 +462,7 @@ run_logs_ndjson_block :: proc(fixtures: string) {
 	defer delete(src)
 
 	if bench.selected("sq_count_fold") {
-		prog := must_sq_compile(`inputs | count()`)
+		prog := must_sq_compile(`count(inputs)`)
 		defer stury.sq_destroy(prog)
 		expect_fold_hint("sq_count_fold", prog, query.Fold_Kind.Count)
 		expect_route("sq_count_fold", prog, json.Spec.Json, .Lines, len(src), .Fold, slurp = true)
@@ -506,7 +506,7 @@ run_events_block :: proc() {
 	defer if events_json != nil { delete(events_json) }
 
 	if bench.selected("sq_sum_fold") {
-		prog := must_sq_compile(`inputs[*].amount | sum()`)
+		prog := must_sq_compile(`sum(inputs[*].amount)`)
 		defer stury.sq_destroy(prog)
 		expect_fold_hint("sq_sum_fold", prog, query.Fold_Kind.Sum)
 		expect_route("sq_sum_fold", prog, json.Spec.Json, .Lines, len(events_ndjson), .Fold, slurp = true)
@@ -514,7 +514,7 @@ run_events_block :: proc() {
 	}
 
 	if bench.selected("sq_first_break") {
-		prog := must_sq_compile(`for o in inputs { where o.id == 12345; break o }`)
+		prog := must_sq_compile(`first(for o in inputs { where o.id == 12345; yield o })`)
 		defer stury.sq_destroy(prog)
 		expect_fold_hint("sq_first_break", prog, query.Fold_Kind.First_If)
 		expect_route("sq_first_break", prog, json.Spec.Json, .Lines, len(events_ndjson), .Fold, slurp = true)

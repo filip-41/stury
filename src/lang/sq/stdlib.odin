@@ -136,7 +136,8 @@ builtin_dispatch :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, args: []query.Value) ->
 		if len(args) >= 2 {
 			cs, cst := req_text(ctx, args[1], "trim characters")
 			if cst != .Ok { return query.ABSENT, cst }
-			return trim_with_chars(ctx, args[0], cs, left, right)
+			if step_st := ctx_step(ctx); step_st != .Ok { return query.NULL, step_st }
+			return query.text_trim_chars(h, args[0], cs, left, right)
 		}
 		return query.text_trim(h, args[0], left, right)
 	case .Lower, .Upper:
@@ -145,8 +146,7 @@ builtin_dispatch :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, args: []query.Value) ->
 		_ = s
 		return query.ascii_case(h, args[0], id == .Upper)
 	case .Split:
-		s, st := req_text(ctx, args[0], "split input")
-		if st != .Ok { return query.ABSENT, st }
+		if _, st := req_text(ctx, args[0], "split input"); st != .Ok { return query.ABSENT, st }
 		sep, sst := req_text(ctx, args[1], "split separator")
 		if sst != .Ok { return query.ABSENT, sst }
 		if step_st := ctx_step(ctx); step_st != .Ok { return query.NULL, step_st }
@@ -156,16 +156,7 @@ builtin_dispatch :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, args: []query.Value) ->
 			if lst != .Ok { return query.NULL, lst }
 			max_splits = 0 if limit <= 0 else int(min(limit, i64(max(int))))
 		}
-		if max_splits == 0 || (len(s) == 0 && len(sep) != 0) {
-			arr, ast := query.make_array(h, 1)
-			if ast != .Ok { return query.NULL, ast }
-			if ap := query.append_owned(h, &arr, query.retain(args[0])); ap != .Ok {
-				query.release(h, arr)
-				return query.NULL, ap
-			}
-			return arr, .Ok
-		}
-		return query.text_split(h, args[0], sep, max_splits)
+		return query.text_split(h, args[0], sep, max_splits, keep_empty = true)
 	case .Str_Join:
 		if st := req_array(ctx, args[0], "str_join"); st != .Ok { return query.ABSENT, st }
 		sep := ""
@@ -292,6 +283,17 @@ builtin_dispatch :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, args: []query.Value) ->
 	case .Members:
 		if args[0].kind == .Absent { return query.ABSENT, ctx_raise(ctx, "members requires an object") }
 		return query.entries_array(h, args[0], ctx.steps)
+	case .From_Members:
+		if st := req_array(ctx, args[0], "from_members"); st != .Ok { return query.ABSENT, st }
+		obj, fault, culprit, st := query.object_from_entries(h, args[0], ctx.steps)
+		if fault == .None { return obj, st }
+		t := type_name_of(ctx, culprit)
+		query.release(h, culprit)
+		#partial switch fault {
+		case .Not_Object: return query.ABSENT, ctx_raise(ctx, "from_members requires {key, value} objects, got ", t)
+		case .No_Key:     return query.ABSENT, ctx_raise(ctx, "from_members record has no 'key'")
+		}
+		return query.ABSENT, ctx_raise(ctx, "from_members key must be a string, got ", t)
 	case .Has:
 		return has_builtin(ctx, args[0], args[1])
 	case .Type_Of:
@@ -454,24 +456,17 @@ builtin_dispatch :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, args: []query.Value) ->
 		if p := query.as_f64(args[1]); p < 0 || p > 1 {
 			return query.NULL, ctx_raise(ctx, "percentile quantile p must be in [0, 1]")
 		}
-		nums, nst := query.numbers_in(h, args[0], skip_nulls = true)
-		if nst != .Ok { return query.NULL, nst }
-		defer query.release(h, nums)
-		if query.length_of(h, nums) == 0 { return query.NULL, .Ok }
-		return query.quantile(h, nums, args[1])
+		return query.quantile(h, args[0], args[1])
 	case .Median, .Variance, .Stddev, .Sample_Variance, .Sample_Stddev, .Iqr, .Mad:
 		if st := req_array(ctx, args[0], "statistics"); st != .Ok { return query.ABSENT, st }
-		nums, nst := query.numbers_in(h, args[0], skip_nulls = true)
-		if nst != .Ok { return query.NULL, nst }
-		defer query.release(h, nums)
 		#partial switch id {
-		case .Median:          return query.median(h, nums)
-		case .Variance:        return query.variance(h, nums)
-		case .Stddev:          return query.stddev(h, nums)
-		case .Sample_Variance: return query.variance(h, nums, sample = true)
-		case .Sample_Stddev:   return query.stddev(h, nums, sample = true)
-		case .Iqr:             return query.iqr(h, nums)
-		case .Mad:             return query.mad(h, nums)
+		case .Median:          return query.median(h, args[0])
+		case .Variance:        return query.variance(h, args[0])
+		case .Stddev:          return query.stddev(h, args[0])
+		case .Sample_Variance: return query.variance(h, args[0], sample = true)
+		case .Sample_Stddev:   return query.stddev(h, args[0], sample = true)
+		case .Iqr:             return query.iqr(h, args[0])
+		case .Mad:             return query.mad(h, args[0])
 		case:
 		}
 		return query.NULL, .Ok
@@ -485,11 +480,8 @@ builtin_dispatch :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, args: []query.Value) ->
 		return query.bivariate(h, args[0], args[1], op, skip_nulls = true)
 	case .Zscore, .Minmax_Scale, .Fractions:
 		if st := req_array(ctx, args[0], "scaling"); st != .Ok { return query.ABSENT, st }
-		nums, nst := query.numbers_in(h, args[0], skip_nulls = true)
-		if nst != .Ok { return query.NULL, nst }
-		defer query.release(h, nums)
 		op: query.Scale_Op = .Zscore if id == .Zscore else (.Minmax if id == .Minmax_Scale else .Fractions)
-		return query.scale_array(h, nums, op)
+		return query.scale_array(h, args[0], op)
 	case .Frequency:
 		if st := req_array(ctx, args[0], "frequency"); st != .Ok { return query.ABSENT, st }
 		return query.frequency(h, args[0], query.JSON_ORDER)
@@ -498,16 +490,10 @@ builtin_dispatch :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, args: []query.Value) ->
 		bins, bst := req_integer_arg(ctx, args[1], "histogram bins")
 		if bst != .Ok { return query.NULL, bst }
 		if bins < 1 { return query.NULL, ctx_raise(ctx, "histogram bins must be positive") }
-		nums, nst := query.numbers_in(h, args[0], skip_nulls = true)
-		if nst != .Ok { return query.NULL, nst }
-		defer query.release(h, nums)
-		return query.histogram(h, nums, int(min(bins, i64(max(int)))))
+		return query.histogram(h, args[0], int(min(bins, i64(max(int)))))
 	case .Ewma:
 		if st := req_array(ctx, args[0], "ewma"); st != .Ok { return query.ABSENT, st }
-		nums, nst := query.numbers_in(h, args[0], skip_nulls = true)
-		if nst != .Ok { return query.NULL, nst }
-		defer query.release(h, nums)
-		return query.ewma(h, nums, args[1])
+		return query.ewma(h, args[0], args[1])
 	case .Summary:
 		if st := req_array(ctx, args[0], "summary"); st != .Ok { return query.ABSENT, st }
 		if query.length_of(h, args[0]) == 0 { return query.NULL, .Ok }
@@ -692,17 +678,6 @@ builtin_dispatch :: proc(ctx: ^Eval_Ctx, id: Builtin_Id, args: []query.Value) ->
 // ---------------------------------------------------------------------------
 // String helpers
 // ---------------------------------------------------------------------------
-
-@(private)
-trim_with_chars :: proc(ctx: ^Eval_Ctx, v: query.Value, chars: string, left, right: bool) -> (query.Value, query.Status) {
-	if step_st := ctx_step(ctx); step_st != .Ok { return query.NULL, step_st }
-	s := query.text_of(v)
-	res := s
-	if left { res = strings.trim_left(res, chars) }
-	if right { res = strings.trim_right(res, chars) }
-	if len(res) == len(s) { return query.retain(v), .Ok }
-	return query.text_value(ctx.h, res)
-}
 
 @(private)
 input_text_or_bytes :: proc(ctx: ^Eval_Ctx, v: query.Value, what: string) -> (string, query.Status) {
@@ -923,20 +898,12 @@ trim_ascii_ws :: proc(s: string) -> string {
 @(private = "file")
 parse_number_text :: proc(ctx: ^Eval_Ctx, raw, label: string) -> (query.Value, query.Status) {
 	s := trim_ascii_ws(raw)
-	if is_named_nonfinite(s) { return query.NULL, ctx_raise(ctx, label, ": non-finite text is not accepted") }
+	if query.is_named_nonfinite(s) { return query.NULL, ctx_raise(ctx, label, ": non-finite text is not accepted") }
 	parse_s := s[1:] if len(s) > 1 && s[0] == '+' && s[1] != '+' && s[1] != '-' else s
 	nv, ok, nst := query.parse_number(ctx.h, parse_s, false)
 	if nst != .Ok { return query.NULL, nst }
 	if !ok { return query.NULL, ctx_raise(ctx, label, ": invalid number text") }
 	return nv, .Ok
-}
-
-@(private)
-is_named_nonfinite :: proc(s: string) -> bool {
-	return strings.equal_fold(s, "nan") || strings.equal_fold(s, "inf") ||
-		strings.equal_fold(s, "infinity") || strings.equal_fold(s, "+inf") ||
-		strings.equal_fold(s, "-inf") || strings.equal_fold(s, "+infinity") ||
-		strings.equal_fold(s, "-infinity")
 }
 
 @(private)
@@ -1341,8 +1308,7 @@ codec_builtin :: proc(ctx: ^Eval_Ctx, args: []query.Value, is_decode: bool, is_t
 	fmt_name, fst := req_text(ctx, args[1], "format name")
 	if fst != .Ok { return query.NULL, fst }
 	host := ctx.opts.host
-	mem_limit := (h.limit - h.used if h.limit > h.used else 1) if h.limit > 0 else u64(0)
-	budget := tape.Budget{depth = u32(query.depth_limit(h)), memory = mem_limit}
+	budget := query.remaining_budget(h)
 	if is_decode {
 		if host == nil || host.decode == nil {
 			fn_name := "try_decode" if is_try else "decode"

@@ -655,6 +655,65 @@ entries_array :: proc(h: ^Heap, v: Value, steps: ^Step_Budget = nil) -> (res: Va
 	return out, .Ok
 }
 
+// Why `object_from_entries` stopped; the culprit is the record, or its key for `.Key_Not_String`.
+Entries_Fault :: enum u8 {
+	None,
+	Not_Object,
+	No_Key,
+	Key_Not_String,
+}
+
+// Object from the `{key, value}` records of array `v`, the inverse of `entries_array`. Builds like an object
+// literal: a record without `value` is skipped and a repeated key keeps its first position with the last value.
+// A malformed record stops the build with `fault` set and `culprit` owned by the caller.
+@(require_results)
+object_from_entries :: proc(h: ^Heap, v: Value, steps: ^Step_Budget = nil) -> (res: Value, fault: Entries_Fault, culprit: Value, status: Status) {
+	out := make_object(h, length_of(h, v)) or_return
+	defer if status != .Ok || fault != .None {
+		release(h, out)
+	}
+	c := cursor_open(h, v) or_return
+	defer cursor_close(&c)
+	for {
+		step_budget_charge(h, steps, .Iterate) or_return
+		k, rec, more, nst := cursor_next(h, &c)
+		release(h, k)
+		if nst != .Ok || !more {
+			release(h, rec)
+			if nst != .Ok { return NULL, .None, ABSENT, nst }
+			return out, .None, ABSENT, .Ok
+		}
+		if type_of(rec) != .Object { return NULL, .Not_Object, rec, .Ok }
+		key, kst := member(h, rec, "key")
+		if kst != .Ok || key.kind == .Absent {
+			if kst == .Ok { return NULL, .No_Key, rec, .Ok }
+			release(h, rec)
+			return NULL, .None, ABSENT, kst
+		}
+		if type_of(key) != .String {
+			release(h, rec)
+			return NULL, .Key_Not_String, key, .Ok
+		}
+		x, xst := member(h, rec, "value")
+		release(h, rec)
+		if xst != .Ok || x.kind == .Absent {
+			release(h, key)
+			if xst != .Ok { return NULL, .None, ABSENT, xst }
+			continue
+		}
+		if key.kind != .String {
+			name, tst := text_value(h, text_of(key))
+			release(h, key)
+			if tst != .Ok {
+				release(h, x)
+				return NULL, .None, ABSENT, tst
+			}
+			key = name
+		}
+		object_put(h, &out, key, x) or_return
+	}
+}
+
 // Fresh array containing the elements of array `v` in reverse order.
 @(require_results)
 array_reverse :: proc(h: ^Heap, v: Value, steps: ^Step_Budget = nil) -> (res: Value, status: Status) {

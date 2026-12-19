@@ -253,6 +253,9 @@ eval_condition_value :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (bool, query.Status) {
 			if st != .Ok || la { return la, st }
 			return eval_condition_value(ctx, e.b)
 		case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .In, .Not_In:
+			prev_off := ctx.cur_offset
+			ctx.cur_offset = e.offset
+			defer ctx.cur_offset = prev_off
 			a, oa, ast := eval_borrowed_leaf(ctx, e.a)
 			if ast != .Ok { return false, ast }
 			b, ob, bst := eval_borrowed_leaf(ctx, e.b)
@@ -281,6 +284,9 @@ eval_condition_value :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (bool, query.Status) {
 			}
 		}
 	case .Member, .Opt_Member, .Ident:
+		prev_off := ctx.cur_offset
+		ctx.cur_offset = e.offset
+		defer ctx.cur_offset = prev_off
 		v, owned, st := eval_borrowed_leaf(ctx, e)
 		if st != .Ok { return false, st }
 		defer if owned { query.release(ctx.h, v) }
@@ -289,6 +295,9 @@ eval_condition_value :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (bool, query.Status) {
 	v, st := eval_value_expr(ctx, e)
 	if st != .Ok { return false, st }
 	defer query.release(ctx.h, v)
+	prev_off := ctx.cur_offset
+	ctx.cur_offset = e.offset
+	defer ctx.cur_offset = prev_off
 	return condition_of_value(ctx, v)
 }
 
@@ -333,7 +342,11 @@ eval_unary :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (query.Value, query.Status) {
 
 @(private)
 eval_ordering :: proc(ctx: ^Eval_Ctx, a, b: query.Value, op: Bin_Op) -> (bool, query.Status) {
-	if is_nullish(a) || is_nullish(b) { return false, .Ok }
+	if val_is_absent(a) || val_is_absent(b) {
+		name := "<" if op == .Lt else ("<=" if op == .Le else (">" if op == .Gt else ">="))
+		return false, ctx_raise(ctx, "absent is not allowed in comparison '", name, "' (coalesce with '??' or test with present())")
+	}
+	if val_is_null(a) || val_is_null(b) { return false, .Ok }
 	cmp := 0
 	if query.is_number(a) && query.is_number(b) {
 		if a.kind == .Int && b.kind == .Int {
@@ -517,7 +530,7 @@ eval_binary :: proc(ctx: ^Eval_Ctx, e: ^Expr) -> (query.Value, query.Status) {
 			return query.num_div(ctx.h, a, b)
 		case .Rem:
 			if !query.is_number(a) || !query.is_number(b) { return query.ABSENT, ctx_raise(ctx, "'%' requires numbers") }
-			return query.num_rem(ctx.h, a, b, true)
+			return query.num_rem(ctx.h, a, b, truncate = false)
 		}
 	case .Same:
 		if a.kind == .Absent || b.kind == .Absent {
@@ -1053,7 +1066,7 @@ eval_projection_seq :: proc(ctx: ^Eval_Ctx, e: ^Expr, sink: Emit_Proc, user: raw
 		// treat `[*]` as iterating their elements directly without flattening array-valued rows.
 		if e.base != nil && e.base.kind == .Ident {
 			if (e.base.is_builtin && e.base.host == .Inputs) ||
-			   (!e.base.is_builtin && e.base.slot >= 0 && e.base.slot < len(ctx.seq_exprs) && ctx.seq_exprs[e.base.slot] == nil) {
+			   (!e.base.is_builtin && !e.base.is_param && e.base.slot >= 0 && e.base.slot < len(ctx.seq_exprs) && ctx.seq_exprs[e.base.slot] == nil) {
 				return eval_seq_expr(ctx, e.base, sink, user)
 			}
 		}

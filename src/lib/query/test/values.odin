@@ -317,6 +317,30 @@ integer_arithmetic_overflows_into_big_and_refuses_zero :: proc(t: ^testing.T) {
 	testing.expect_value(t, rs, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Zero_Divisor)
 	query.clear_error(h)
+
+	// `.Node` integral floats take the float branch when `!truncate`.
+	for tc in ([?]struct {
+		a, b: string,
+		want: f64,
+	}{
+		{"5.0", "2", 1.0},
+		{"-5.0", "2", -1.0},
+		{"1e300", "3", math.mod(f64(1e300), f64(3))},
+		{"9007199254740993", "2.0", 0.0},
+	}) {
+		va := read_text(t, h, tc.a)
+		vb := read_text(t, h, tc.b)
+		defer query.release(h, va)
+		defer query.release(h, vb)
+		r, st := query.num_rem(h, va, vb, truncate = false)
+		testing.expect_value(t, st, query.Status.Ok)
+		testing.expect(t, r.kind == .Double && r.f == tc.want)
+		query.release(h, r)
+	}
+	_, fzs := query.num_rem(h, query.double_value(1.5), query.int_value(0), truncate = false)
+	testing.expect_value(t, fzs, query.Status.Error)
+	testing.expect_value(t, h.err.kind, query.Error_Kind.Zero_Divisor)
+	query.clear_error(h)
 }
 
 @(test)

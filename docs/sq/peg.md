@@ -246,11 +246,12 @@ let sexp = ~peg{
 
 ## Using grammars across `sq`
 
-- **`parse(text, g[, opts])` / `try_parse(text, g[, opts])`:** `opts` accepts `{ rule: 'name', partial: bool }` (defaults: first non-`%skip` rule, `partial: false`). On mismatch, `parse` raises a runtime error naming the furthest failure location and rule (e.g. `PEG parse failed at line 2, col 3 (rule 'num')`). `try_parse` returns `absent` on mismatch or non-string/`absent` input — composing with `??` and `seq | try_parse(g)` — while still raising budget and invalid-option errors.
+- **`parse(text, g[, opts])` / `try_parse(text, g[, opts])`:** `opts` accepts `{ rule: 'name', partial: bool }` (defaults: first non-`%skip` rule, `partial: false`). On mismatch, `parse` raises a runtime error naming the furthest failure location and rule (e.g. `PEG parse failed at line 2, col 3 (rule 'num')`). `try_parse` returns `absent` on mismatch or non-string/`absent` input — composing with `??` and auto-mapping over sequences (`try_parse(seq, g)`) — while still raising budget and invalid-option errors.
 - **`matches(subject, g)`:** Whole-string recognition without allocating a parse tree (`false` for non-strings and `absent`).
 - **`search(subject, g[, opts])`:** Scans strings, `raw(input)`, or document string leaves (`{ scope: 'tree' }` matches whole leaves), skipping non-starting bytes via a compiled `FIRST` byte set. Each hit has `{ kind: 'text', value, offset, length, captures, loc }` (plus `node`/`path` on trees; `captures` mirrors top-level keys of object `value`; honors `scope`, `max_matches`, `overlap`, `comments`).
 - **`match` arms:** Inline `~peg{ ... }` / `~peg#{ ... }#` literals bind top-level `k: e` and `k = lit` fields directly into guards and bodies (unmatched optionals bind `absent`; works in `or`-patterns with matching names, including alongside `~r/.../`). To match a `let`-bound grammar variable `g`, use a guard: `x if matches(x, g) -> parse(x, g)`.
 - **Provenance & export:** `type(g)` is `'grammar'`. `parse()` returns a native document (`format: "peg"`) whose nodes carry `loc()` (propagating origin from `raw(input)` or document string fields; `k = lit` returns `absent`) and `raw(root)`. Outputs convert via `--to json/yaml/toml/csv/parquet` (`--to toml` requires an object root).
+- **Direct embedding in `jq` and `SQL`:** `~peg{ ... }`, `~peg#{ ... }#`, and `~peg("...")` are also registered as a cross-language `Embed_Lang` (parses string input with the entry rule, raising a `line, col` error on mismatch or non-string input; SQL scalar position propagates `NULL`). Wrap in `try ~peg{ ... }` in jq for fallible parsing, `UNNEST(~peg{ ... }(col))` in SQL for array roots, or `~sq{ ... }` when you need `search()`, `try_parse()`, or `{ rule, partial }`.
 
 ```sq
 let kv = ~peg{
@@ -269,10 +270,10 @@ def route(s) = match s {
   parsed:  parse('port=8080', kv),
   subrule: parse('42', kv, { rule: 'num' }),
   prefix:  parse('port=9000 extra', kv, { partial: true }),
-  stream:  ['a=1', 'bad', 'b=2'][*] | try_parse(kv) | collect(),
+  stream:  collect(try_parse(['a=1', 'bad', 'b=2'][*], kv)),
   ok:      matches('x=7', kv),
   found:   [for m in search('noise a=1 b=22', kv) { yield m.captures }],
-  routes:  ['GET /ok 200', 'POST /pay 503', 'GET /ping', '#release'][*] | route() | collect(),
+  routes:  collect(route(['GET /ok 200', 'POST /pay 503', 'GET /ping', '#release'][*])),
 }
 ```
 

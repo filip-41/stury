@@ -426,7 +426,7 @@ HELP_JQ :: `Usage: stury [options] <jq filter> [file...]
 
 Default jq 1.8.2-compatible filter language across every supported format.
 Supports standard jq builtins plus date/stats/regex/hash/join extensions, fact access (.@comment, .&attr),
-cross-file lookups (--with name=file), and embedded ~sq{...}, ~sql{...}, ~jsonpath{...}, ~xpath{...}, ~css{...}.
+cross-file lookups (--with name=file), and embedded ~sq{...}, ~sql{...}, ~jsonpath{...}, ~xpath{...}, ~css{...}, ~peg{...}.
 
 Examples:
   stury '.services[] | {name, replicas}' services.yaml

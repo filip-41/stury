@@ -205,7 +205,7 @@ median :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 // quarter; null for none. Extracts and copies once, partitioning twice in place.
 @(require_results)
 iqr :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
-	xs := numbers_in(h, v) or_return
+	xs := numbers_in(h, v, skip_nulls = true) or_return
 	defer release(h, xs)
 	n := len(items_of(xs))
 	if n == 0 {
@@ -326,7 +326,7 @@ ewma :: proc(h: ^Heap, v: Value, alpha: Value) -> (res: Value, status: Status) {
 	if !(a > 0 && a <= 1) {
 		return NULL, fail(h, .Range, .Aggregate, alpha, detail = "ewma alpha must be a number in (0, 1]")
 	}
-	xs := numbers_in(h, v) or_return
+	xs := numbers_in(h, v, skip_nulls = true) or_return
 	defer release(h, xs)
 	items := items_of(xs)
 	if len(items) == 0 {

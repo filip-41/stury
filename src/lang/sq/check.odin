@@ -58,12 +58,13 @@ Binding :: struct {
 	cat:           Category,
 	slot:          int,
 	param_id:      int,
-	def_index:     int,
 	def_val_index: int,
 	def_seq_index: int,
 	is_row:         bool,
 	regex_pattern:  int, // >= 0 if bound to a compile-time ~r/.../ literal (index into c.patterns), -1 otherwise
 	is_pattern_val: bool, // true if bound to a pattern literal (~r, ~g, ~p) or alias thereof
+	stype:          ^Type_Expr, // static type (element type for a Sequence), nil when unknown
+	is_rows:        bool, // a group's materialized `into` sequence, where `[*]` iterates its elements
 }
 
 @(private)
@@ -74,18 +75,11 @@ Scope :: struct {
 }
 
 @(private)
-Param_State :: struct {
-	needs_value: bool,
-}
-
-@(private)
 Def_Info :: struct {
-	name:          string,
-	param_ids:     []int,
-	param_slots:   []int,
-	return_cat:    Category,
-	returns_param: int,
-	accepts:       Def_Accepts,
+	name:        string,
+	param_ids:   []int,
+	param_slots: []int,
+	return_cat:  Category,
 }
 
 @(private)
@@ -104,11 +98,11 @@ Checker :: struct {
 	suppress_shadow_warn: bool,
 	source:               string,
 
-	scopes:     [dynamic]Scope,
-	cur_scope:  int,
-	next_slot:  int,
+	scopes:        [dynamic]Scope,
+	cur_scope:     int,
+	next_slot:     int,
+	next_param_id: int,
 
-	params:     [dynamic]Param_State,
 	defs:       [dynamic]Def_Info,
 	def_decls:  [dynamic]^Decl,
 	errors:     [dynamic]Raw_Error,
@@ -274,12 +268,12 @@ add_binding :: proc(
 	cat: Category,
 	offset: int,
 	param_id := -1,
-	def_index := -1,
 	def_val_index := -1,
 	def_seq_index := -1,
 	is_row := false,
 	regex_pattern := -1,
 	is_pattern_val := false,
+	stype: ^Type_Expr = nil,
 ) -> (slot: int, ok: bool) {
 	if _, _, is_host := host_lookup(name); is_host {
 		c_error_parts(c, .Scope, offset, "cannot bind reserved name", "cannot bind host name '", name, "'")
@@ -300,12 +294,12 @@ add_binding :: proc(
 		cat            = cat,
 		slot           = slot,
 		param_id       = param_id,
-		def_index      = def_index,
 		def_val_index  = def_val_index,
 		def_seq_index  = def_seq_index,
 		is_row         = is_row,
 		regex_pattern  = regex_pattern,
 		is_pattern_val = is_pattern_val,
+		stype          = stype,
 	}
 	append(&c.scopes[c.cur_scope].bindings, b)
 	return slot, true
@@ -325,6 +319,14 @@ expr_regex_pattern :: proc(c: ^Checker, e: ^Expr) -> int {
 	return -1
 }
 
+@(private = "file")
+expr_is_non_array_literal :: proc(e: ^Expr) -> bool {
+	#partial switch e.kind {
+	case .Absent, .Null, .Bool, .Int, .Float, .String, .Interp, .Pattern_Literal, .Object: return true
+	}
+	return false
+}
+
 @(private)
 expr_is_pattern_val :: proc(c: ^Checker, e: ^Expr) -> bool {
 	if e == nil { return false }
@@ -337,39 +339,6 @@ expr_is_pattern_val :: proc(c: ^Checker, e: ^Expr) -> bool {
 		}
 	}
 	return false
-}
-
-@(private)
-expr_cat_param_id :: proc(c: ^Checker, e: ^Expr) -> int {
-	cur := e
-	for _ in 0 ..< c.max_depth {
-		if cur == nil { return -1 }
-		#partial switch cur.kind {
-		case .Ident:
-			return cur.param_id if !cur.is_builtin && cur.param_id >= 0 else -1
-		case .Member, .Opt_Member, .Fact, .Attr, .Index, .Opt_Index, .Slice, .Opt_Slice:
-			cur = cur.base
-		case .Call:
-			if !cur.call_is_builtin && cur.call_def >= 0 && cur.call_def < len(c.defs) {
-				rp := c.defs[cur.call_def].returns_param
-				if rp >= 0 && rp < len(cur.args) {
-					cur = cur.args[rp]
-					continue
-				}
-			}
-			return -1
-		case:
-			return -1
-		}
-	}
-	return -1
-}
-
-@(private)
-mark_param_value :: proc(c: ^Checker, e: ^Expr) {
-	if pid := expr_cat_param_id(c, e); pid >= 0 && pid < len(c.params) {
-		c.params[pid].needs_value = true
-	}
 }
 
 @(private)
@@ -398,9 +367,7 @@ require_value :: proc(c: ^Checker, e: ^Expr) {
 	if e == nil { return }
 	if e.cat == .Sequence {
 		c_error(c, .Type, e.offset, "sequence used where a single value is required (wrap in [...] to collect or aggregate with count/first)")
-		return
 	}
-	mark_param_value(c, e)
 }
 
 @(private)
@@ -1199,12 +1166,8 @@ check_expr :: proc(c: ^Checker, e: ^Expr) -> Category {
 		single_non_spread := len(e.items) == 1 && !e.items[0].spread
 		for item in e.items {
 			cat := check_expr(c, item.expr)
-			if !item.spread && !single_non_spread {
-				if cat == .Sequence {
-					c_error(c, .Type, e.offset, "sequence in array literal (use ...seq or iterate with for)")
-				} else {
-					mark_param_value(c, item.expr)
-				}
+			if !item.spread && !single_non_spread && cat == .Sequence {
+				c_error(c, .Type, e.offset, "sequence in array literal (use ...seq or iterate with for)")
 			}
 		}
 		e.cat = .Value
@@ -1272,6 +1235,7 @@ check_expr :: proc(c: ^Checker, e: ^Expr) -> Category {
 		} else if sq_is_host_ident(e.base, .Sources) {
 			record_referenced_source(c, e.name)
 		}
+		check_field(c, e.base, e.name, e.offset + (1 if e.kind == .Member else 2))
 		e.cat = .Sequence if base_cat == .Sequence else .Value
 		return e.cat
 
@@ -1289,6 +1253,7 @@ check_expr :: proc(c: ^Checker, e: ^Expr) -> Category {
 		} else if sq_is_host_ident(e.base, .Sources) && e.lo != nil && e.lo.kind == .String {
 			record_referenced_source(c, e.lo.text)
 		}
+		if e.lo != nil && e.lo.kind == .String { check_field(c, e.base, e.lo.text, e.lo.offset) }
 		e.cat = .Sequence if base_cat == .Sequence else .Value
 		return e.cat
 
@@ -1361,69 +1326,43 @@ check_call :: proc(c: ^Checker, e: ^Expr) -> Category {
 			if len(e.args) > 0 {
 				cat0 = check_expr(c, e.args[0])
 			}
-			has_both := b.def_index >= 0
-			has_val := b.def_val_index >= 0
-			has_seq := b.def_seq_index >= 0
-			arg0_is_seq := len(e.args) > 0 && cat0 == .Sequence
-			def_idx := -1
-			already_reported_arg0 := false
-			if has_both {
-				def_idx = b.def_index
-			} else if len(e.args) == 0 {
-				def_idx = b.def_val_index if has_val else b.def_seq_index
-			} else if arg0_is_seq {
-				if has_seq {
-					def_idx = b.def_seq_index
-				} else if has_val {
-					def_idx = b.def_val_index
-					if e.from_pipe {
-						e.pipe_map = true
-					} else {
-						c_error_parts(c, .Type, e.args[0].offset, "sequence passed to value function",
-							"sequence passed to value function '", e.call_name,
-							"'; declare 'with { @accepts: sequence }' or 'with { @accepts: both }', or use '|' to map element-wise")
-						already_reported_arg0 = true
-					}
-				}
-			} else if has_val {
-				def_idx = b.def_val_index
-			} else if has_seq {
+			def_idx := b.def_val_index
+			if def_idx < 0 || (len(e.args) > 0 && cat0 == .Sequence && b.def_seq_index >= 0) {
 				def_idx = b.def_seq_index
-				c_error_parts(c, .Type, e.args[0].offset, "single value passed to sequence function",
-					"single value passed to sequence function '", e.call_name, "'")
-				already_reported_arg0 = true
 			}
 			e.call_def = def_idx
 			if def_idx >= 0 && def_idx < len(c.defs) {
 				def := c.defs[def_idx]
-				if len(e.args) != len(def.param_ids) {
+				params := c.def_decls[def_idx].params
+				if len(e.args) != len(params) {
 					c_error_parts(c, .Type, e.offset, "wrong number of arguments", "function '", e.call_name, "' expects a different number of arguments")
 				}
+				map_idx := -1
+				multi_seq := false
 				for arg, i in e.args {
 					cat := cat0 if i == 0 else check_expr(c, arg)
-					if i == 0 && (e.pipe_map || already_reported_arg0) {
+					if i >= len(params) {
+						require_value(c, arg)
 						continue
 					}
-					if i < len(def.param_ids) {
-						pid := def.param_ids[i]
-						if pid >= 0 && pid < len(c.params) && c.params[pid].needs_value {
-							if cat == .Sequence {
-								c_error_parts(c, .Type, arg.offset, "sequence passed to single-value parameter", "sequence passed to single-value parameter of '", e.call_name, "'")
-							} else {
-								mark_param_value(c, arg)
-							}
+					if params[i].is_seq {
+						if cat != .Sequence && expr_is_non_array_literal(arg) {
+							c_error_parts(c, .Type, arg.offset, "single value passed to sequence parameter",
+								"single value passed to sequence ", params[i].label, " (pass a sequence or an array)")
 						}
-					} else {
-						require_value(c, arg)
+						continue
+					}
+					if cat == .Sequence {
+						if map_idx < 0 {
+							map_idx = i
+						} else if !multi_seq {
+							multi_seq = true
+							c_error(c, .Type, arg.offset, "cannot map a call over more than one sequence argument; use zip() or a for block")
+						}
 					}
 				}
-				if e.pipe_map {
-					e.cat = .Sequence
-				} else if def.returns_param >= 0 && def.returns_param < len(e.args) {
-					e.cat = e.args[def.returns_param].cat
-				} else {
-					e.cat = def.return_cat
-				}
+				e.map_arg_idx = map_idx
+				e.cat = .Sequence if map_idx >= 0 else def.return_cat
 			} else {
 				for i in 1 ..< len(e.args) { check_value_expr(c, e.args[i]) }
 				e.cat = .Value
@@ -1455,17 +1394,22 @@ check_call :: proc(c: ^Checker, e: ^Expr) -> Category {
 			c_error_parts(c, .Type, e.offset, "wrong number of arguments", "wrong number of arguments to '", e.call_name, "'")
 		}
 		seq_any := .Seq_Any in meta.flags
-		accepts0 := seq_any || (meta.seq_mask & 1) != 0
+		map_idx := -1
+		multi_seq := false
 		for arg, i in e.args {
 			cat := check_expr(c, arg)
-			if i == 0 && e.from_pipe && cat == .Sequence && !accepts0 {
-				e.pipe_map = true
-				continue
-			}
 			accepts := seq_any || (i < 8 && ((meta.seq_mask >> u8(i)) & 1) != 0)
-			if !accepts { require_value(c, arg) }
+			if !accepts && cat == .Sequence {
+				if map_idx < 0 {
+					map_idx = i
+				} else if !multi_seq {
+					multi_seq = true
+					c_error(c, .Type, arg.offset, "cannot map a call over more than one sequence argument; use zip() or a for block")
+				}
+			}
 		}
-		e.cat = .Sequence if e.pipe_map else meta.result
+		e.map_arg_idx = map_idx
+		e.cat = .Sequence if map_idx >= 0 else meta.result
 		return e.cat
 	}
 	if c.cur_def_name != "" && e.call_name == c.cur_def_name {
@@ -1500,6 +1444,7 @@ check_match :: proc(c: ^Checker, e: ^Expr) {
 		old := c.cur_scope
 		push_scope(c, .Block, old)
 		bind_pattern(c, arm.pattern)
+		type_pattern(c, arm.pattern, static_type(c, e.subject))
 		if arm.has_guard && arm.guard != nil { check_value_expr(c, arm.guard) }
 		check_value_expr(c, arm.body)
 		c.cur_scope = old
@@ -1523,31 +1468,28 @@ check_let_binding :: proc(
 	is_row: bool,
 ) {
 	cat := check_expr(c, expr)
+	st := type_expr if has_type else static_type(c, expr)
 	if pattern != nil && pattern.kind != .Bind {
 		if cat == .Sequence {
 			c_error(c, .Type, expr.offset, "cannot destructure a sequence in let (collect with [...] first)")
-		} else {
-			mark_param_value(c, expr)
 		}
 		if has_type {
 			check_type_ref(c, type_expr)
 		}
 		bind_pattern(c, pattern, is_row = is_row)
+		type_pattern(c, pattern, st)
 		slot_out^ = -1
 		return
 	}
-	pid := -1
 	if has_type {
 		check_type_ref(c, type_expr)
 		require_value(c, expr)
 		cat = .Value
-	} else if cat != .Sequence {
-		pid = expr_cat_param_id(c, expr)
 	}
 	re_pat := expr_regex_pattern(c, expr)
 	is_pat_val := expr_is_pattern_val(c, expr)
 	bind_off := pattern.offset if pattern != nil else offset
-	if slot, ok := add_binding(c, name, .Var, cat, bind_off, param_id = pid, is_row = is_row, regex_pattern = re_pat, is_pattern_val = is_pat_val); ok {
+	if slot, ok := add_binding(c, name, .Var, cat, bind_off, is_row = is_row, regex_pattern = re_pat, is_pattern_val = is_pat_val, stype = st); ok {
 		slot_out^ = slot
 		if pattern != nil { pattern.slot = slot }
 	}
@@ -1587,6 +1529,7 @@ check_flow_clauses :: proc(
 			if fb != nil { fb.has_join = true }
 			check_expr(c, cl.expr)
 			bind_pattern(c, cl.pattern, true)
+			type_pattern(c, cl.pattern, elem_type(c, cl.expr))
 			check_value_expr(c, cl.on)
 			if seen_order || seen_limit || seen_offset {
 				c_error(c, .Syntax, cl.offset, "join clause must precede order/limit/offset")
@@ -1630,10 +1573,12 @@ check_for_block :: proc(c: ^Checker, fb: ^For_Block) {
 	if fb == nil { return }
 	outer_scope := c.cur_scope
 	check_expr(c, fb.source)
+	et := elem_type(c, fb.source)
 
 	push_scope(c, .For, outer_scope)
 	block_scope := c.cur_scope
 	bind_pattern(c, fb.pattern, true)
+	type_pattern(c, fb.pattern, et)
 
 	fb.bind_slot = fb.pattern.slot if (fb.pattern != nil && fb.pattern.kind == .Bind && fb.pattern.slot >= 0) else -1
 	fb.has_join = false
@@ -1646,13 +1591,10 @@ check_for_block :: proc(c: ^Checker, fb: ^For_Block) {
 	case .Yield:
 		check_expr(c, fb.terminal_expr)
 		fb.cat = .Sequence
-	case .Break:
-		check_value_expr(c, fb.terminal_expr)
-		fb.cat = .Value
 	case .Nested:
 		fb.cat = check_expr(c, fb.nested) if fb.nested != nil else .Value
 	case .None:
-		c_error(c, .Syntax, fb.offset, "for block is missing a terminal yield/break")
+		c_error(c, .Syntax, fb.offset, "for block is missing a terminal yield")
 		fb.cat = .Value
 	}
 	fb.is_simple_filter_map =
@@ -1664,7 +1606,6 @@ check_for_block :: proc(c: ^Checker, fb: ^For_Block) {
 		fb.terminal == .Yield &&
 		fb.terminal_expr != nil &&
 		fb.terminal_expr.cat != .Sequence &&
-		expr_cat_param_id(c, fb.terminal_expr) < 0 &&
 		all_where_let
 	c.cur_scope = outer_scope
 }
@@ -1673,16 +1614,24 @@ check_for_block :: proc(c: ^Checker, fb: ^For_Block) {
 check_group_block :: proc(c: ^Checker, gb: ^Group_Block) {
 	if gb == nil { return }
 	outer_scope := c.cur_scope
+	et: ^Type_Expr
 	if gb.is_nested {
 		gb.bind_slot = -1
 		check_value_expr(c, gb.element)
+		et = static_type(c, gb.element)
 	} else {
 		check_expr(c, gb.source)
+		et = elem_type(c, gb.source)
 		push_scope(c, .Group_Key, outer_scope)
 		bind_pattern(c, gb.pattern)
+		type_pattern(c, gb.pattern, et)
 		gb.bind_slot = gb.pattern.slot if (gb.pattern != nil && gb.pattern.kind == .Bind && gb.pattern.slot >= 0) else -1
 	}
-	for &key in gb.keys { check_value_expr(c, key.expr) }
+	key_types := make([]^Type_Expr, len(gb.keys), c.alloc)
+	for &key, i in gb.keys {
+		check_value_expr(c, key.expr)
+		if i < len(key_types) { key_types[i] = static_type(c, key.expr) }
+	}
 	// Pop the temporary key scope before pushing the group body scope. The body keeps
 	// non-row bindings from enclosing scopes but hides enclosing for-row bindings in lookup.
 	c.cur_scope = outer_scope
@@ -1691,13 +1640,15 @@ check_group_block :: proc(c: ^Checker, gb: ^Group_Block) {
 
 	if gb.into_has_name {
 		into_off := gb.into_offset if gb.into_offset > 0 else gb.offset
-		if slot, ok := add_binding(c, gb.into_name, .Var, .Sequence, into_off); ok {
+		if slot, ok := add_binding(c, gb.into_name, .Var, .Sequence, into_off, stype = et); ok {
 			gb.into_slot = slot
+			if b := bind_find_ptr_in(c, c.cur_scope, gb.into_name); b != nil { b.is_rows = true }
 		}
 	}
-	for &key in gb.keys {
+	for &key, i in gb.keys {
 		if key.has_name {
-			if slot, ok := add_binding(c, key.name, .Var, .Value, key.offset); ok {
+			kt := key_types[i] if i < len(key_types) else nil
+			if slot, ok := add_binding(c, key.name, .Var, .Value, key.offset, stype = kt); ok {
 				key.slot = slot
 			}
 		}
@@ -1709,11 +1660,8 @@ check_group_block :: proc(c: ^Checker, gb: ^Group_Block) {
 	case .Yield:
 		check_expr(c, gb.terminal_expr)
 		gb.cat = .Sequence
-	case .Break:
-		check_value_expr(c, gb.terminal_expr)
-		gb.cat = .Value
 	case:
-		c_error(c, .Syntax, gb.offset, "group block is missing a terminal yield/break")
+		c_error(c, .Syntax, gb.offset, "group block is missing a terminal yield")
 		gb.cat = .Value
 	}
 	c.cur_scope = outer_scope
@@ -1758,107 +1706,71 @@ check_decl :: proc(c: ^Checker, decl: ^Decl) -> bool {
 			for arg in decl.source_spec.args { check_value_expr(c, arg) }
 		}
 		src_off := decl.name_offset if decl.name_offset > 0 else decl.offset
-		if slot, ok := add_binding(c, decl.name, .Var, .Value, src_off); ok {
+		if slot, ok := add_binding(c, decl.name, .Var, .Value, src_off, stype = decl.type_expr); ok {
 			decl.slot = slot
 		}
 		return true
 	case .Shape:
 		return compile_shape_decl(c, decl)
 	case .Def:
-		if decl.has_def_accepts && len(decl.params) == 0 {
-			c_error(c, .Type, decl.offset, "@accepts requires at least one parameter")
-		}
 		old := c.cur_scope
 		push_scope(c, .Def, old)
 		nparams := len(decl.params)
 		param_ids, err1 := make([]int, nparams, c.alloc)
 		param_slots, err2 := make([]int, nparams, c.alloc)
-		needs, err3 := make([]bool, nparams, c.alloc)
-		if (err1 != nil || err2 != nil || err3 != nil) && nparams > 0 {
+		if (err1 != nil || err2 != nil) && nparams > 0 {
 			c_error(c, .Memory, decl.offset, "out of memory")
 			c.cur_scope = old
 			return false
 		}
-		for pname, i in decl.params {
-			pid := len(c.params)
-			init_needs := i == 0 && decl.def_accepts == .Value
-			append(&c.params, Param_State{needs_value = init_needs})
+		for param, i in decl.params {
+			if param.type_expr != nil { check_type_ref(c, param.type_expr) }
+			pid := c.next_param_id
+			c.next_param_id += 1
 			param_ids[i] = pid
-			pcat := Category.Sequence if (i == 0 && decl.def_accepts == .Sequence) else Category.Value
-			poff := decl.param_offsets[i] if i < len(decl.param_offsets) else decl.offset
-			slot, ok := add_binding(c, pname, .Param, pcat, poff, param_id = pid)
+			pcat := Category.Sequence if param.is_seq else Category.Value
+			pstype := nil if param.is_seq else param.type_expr
+			slot, ok := add_binding(c, param.name, .Param, pcat, param.offset, param_id = pid, stype = pstype)
 			param_slots[i] = slot if ok else -1
 		}
 		prev_def_name := c.cur_def_name
 		c.cur_def_name = decl.name
 		body_cat := check_expr(c, decl.expr)
 		c.cur_def_name = prev_def_name
-		for i in 0 ..< nparams {
-			pid := param_ids[i]
-			if pid >= 0 && pid < len(c.params) {
-				needs[i] = c.params[pid].needs_value
-			}
-		}
-		decl.param_needs_value = needs
 		c.cur_scope = old
-		returns_param := -1
-		if ret_pid := expr_cat_param_id(c, decl.expr); ret_pid >= 0 {
-			for pid, i in param_ids {
-				if pid == ret_pid {
-					returns_param = i
-					break
-				}
-			}
-		}
 		def_index := len(c.defs)
 		append(&c.defs, Def_Info{
-			name          = decl.name,
-			param_ids     = param_ids,
-			param_slots   = param_slots,
-			return_cat    = body_cat,
-			returns_param = returns_param,
-			accepts       = decl.def_accepts,
+			name        = decl.name,
+			param_ids   = param_ids,
+			param_slots = param_slots,
+			return_cat  = body_cat,
 		})
 		decl.param_ids = param_ids
 		decl.param_slots = param_slots
 		decl.def_index = def_index
-		decl.returns_param = returns_param
 		if c.def_decls.allocator.procedure == nil {
 			c.def_decls.allocator = c.alloc
 		}
 		append(&c.def_decls, decl)
 		c.prog.defs = c.def_decls[:]
+		// The first parameter's kind picks the overload: a Sequence argument resolves to the `seq` one.
+		takes_seq := len(decl.params) > 0 && decl.params[0].is_seq
 		if existing := bind_find_ptr_in(c, c.cur_scope, decl.name); existing != nil {
+			index := &existing.def_seq_index if takes_seq else &existing.def_val_index
 			if existing.kind != .Def {
 				c_error_parts(c, .Scope, decl.offset, "duplicate binding", "duplicate binding '", decl.name, "'")
-			} else if decl.def_accepts == .Both || existing.def_index >= 0 {
-				if decl.def_accepts == .Both && existing.def_index >= 0 {
-					c_error_parts(c, .Scope, decl.offset, "duplicate binding", "duplicate binding '", decl.name, "'")
-				} else {
-					c_error_parts(c, .Scope, decl.offset, "cannot mix @accepts: both with overloads",
-						"cannot mix '@accepts: both' with value/sequence overloads for '", decl.name, "'")
-				}
-			} else if decl.def_accepts == .Value {
-				if existing.def_val_index >= 0 {
-					c_error_parts(c, .Scope, decl.offset, "duplicate value overload", "duplicate value overload for '", decl.name, "'")
-				} else {
-					existing.def_val_index = def_index
-					decl.slot = existing.slot
-				}
+			} else if index^ >= 0 {
+				c_error_parts(c, .Scope, decl.offset, "duplicate overload", "duplicate ",
+					"sequence" if takes_seq else "value", " overload for '", decl.name, "' (the first parameters of two overloads must differ in 'seq')")
 			} else {
-				if existing.def_seq_index >= 0 {
-					c_error_parts(c, .Scope, decl.offset, "duplicate sequence overload", "duplicate sequence overload for '", decl.name, "'")
-				} else {
-					existing.def_seq_index = def_index
-					decl.slot = existing.slot
-				}
+				index^ = def_index
+				decl.slot = existing.slot
 			}
 		} else {
-			di := def_index if decl.def_accepts == .Both else -1
-			dvi := def_index if decl.def_accepts == .Value else -1
-			dsi := def_index if decl.def_accepts == .Sequence else -1
+			dvi := -1 if takes_seq else def_index
+			dsi := def_index if takes_seq else -1
 			def_off := decl.name_offset if decl.name_offset > 0 else decl.offset
-			if slot, ok := add_binding(c, decl.name, .Def, body_cat, def_off, def_index = di, def_val_index = dvi, def_seq_index = dsi); ok {
+			if slot, ok := add_binding(c, decl.name, .Def, body_cat, def_off, def_val_index = dvi, def_seq_index = dsi); ok {
 				decl.slot = slot
 			}
 		}
@@ -1949,8 +1861,10 @@ check_change :: proc(c: ^Checker, ch: ^Change) {
 check_stmt_for_head :: proc(c: ^Checker, source: ^Expr, pattern: ^Pattern, clauses: []Clause, invalid_msg: string) -> (outer: int) {
 	outer = c.cur_scope
 	check_expr(c, source)
+	et := elem_type(c, source)
 	push_scope(c, .For, outer)
 	bind_pattern(c, pattern, true)
+	type_pattern(c, pattern, et)
 	for &cl in clauses {
 		#partial switch cl.kind {
 		case .Where:

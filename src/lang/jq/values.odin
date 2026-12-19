@@ -2,7 +2,6 @@ package jq
 
 import "base:runtime"
 import "core:math"
-import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -141,7 +140,7 @@ v_tonumber :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value
 		return query.retain(x), .Ok
 	case .String:
 		s := query.text_of(x)
-		if number_text(s) || named_number(s) {
+		if number_text(s) || query.is_named_nonfinite(s) {
 			v, ok := query.parse_number(m.h, s, true) or_return
 			if ok {
 				return v, .Ok
@@ -149,12 +148,6 @@ v_tonumber :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value
 		}
 	}
 	return query.NULL, raise_typed(m, x, " cannot be parsed as a number")
-}
-
-@(private)
-named_number :: proc(s: string) -> bool {
-	name := s[1:] if len(s) > 0 && (s[0] == '+' || s[0] == '-') else s
-	return strings.equal_fold(name, "nan") || strings.equal_fold(name, "inf") || strings.equal_fold(name, "infinity")
 }
 
 @(private)
@@ -197,8 +190,7 @@ read_json :: proc(m: ^Machine, s: string) -> (query.Value, query.Status) {
 		return query.NULL, query.fail(h, .Memory, .None)
 	}
 	copy(src, s)
-	mem_limit := (h.limit - h.used if h.limit > h.used else 1) if h.limit > 0 else u64(0)
-	doc, err := m.hooks.parse_json(m.hooks.data, src, {depth = u32(query.depth_limit(h)), memory = mem_limit}, alloc)
+	doc, err := m.hooks.parse_json(m.hooks.data, src, query.remaining_budget(h), alloc)
 	if err != nil {
 		defer {
 			delete(src, alloc)

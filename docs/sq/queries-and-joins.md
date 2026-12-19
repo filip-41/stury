@@ -6,7 +6,7 @@
 
 ## `for` blocks
 
-A `for` block iterates an array or Sequence, binds each element to a pattern, optionally gates entry with a header `where <cond>` right before `{`, runs ordered body clauses, and ends with a single terminal (`yield`, `break`, or a nested `for`/`group` block):
+A `for` block iterates an array or Sequence, binds each element to a pattern, optionally gates entry with a header `where <cond>` right before `{`, runs ordered body clauses, and ends with a single terminal (`yield` or a nested `for`/`group` block):
 
 ```sq
 # Concise header `where` gates which rows enter the block
@@ -29,7 +29,7 @@ for o in input.orders where o.paid {
 ### Clause ordering and syntax
 
 - An optional header `where <cond>` immediately before `{` is semantically identical to a leading `where <cond>` inside `{ ... }` (including full scan and Parquet predicate pushdown). Bare `where <cond>` clauses inside `{ ... }` remain valid for multi-stage filtering — especially after `let` bindings or `left_join` — and compose naturally with a header `where`.
-- Clauses on separate lines need no semicolons; `;` separates clauses written on a single line.
+- Clauses, like top-level statements, end at `;` or a newline: clauses on separate lines need no semicolons, and `;` separates clauses written on a single line.
 - `let`, `where`, and join clauses (`join`, `left_join`, `semi_join`, `anti_join`) may appear in any order **before** `order by`, `limit`, and `offset`.
 - `where` or join clauses after `order by`, `limit`, or `offset` are compile-time errors.
 - Pattern destructuring works directly in the `for` header: `for { name, replicas } in input.services { ... }`.
@@ -51,19 +51,19 @@ order by o.priority desc, o.updated_at asc nulls last, o.id asc
 - `limit` and `offset` expressions evaluate **once in the enclosing scope** (they cannot reference per-row or per-group bindings) and must produce non-negative integers (never `absent`).
 - **`limit` must precede `offset` in clause order** (`order by` -> `limit` -> `offset`; writing `offset` before `limit` is a compile-time error). At runtime, **`offset` is applied before `limit`**, matching SQL: `limit 5; offset 10` skips the first 10 rows and emits up to 5 rows after them.
 
-### `yield` vs `break` vs nested terminals
+### Terminals
 
-| Terminal | Block category | Behavior |
-| --- | --- | --- |
-| `yield expr` | **Sequence** | Emits each non-`absent` result; `absent` items are omitted, and yielding a Sequence flattens it into the outer stream. |
-| `break expr` | **Value** | Evaluates `expr` on each surviving row and **stops immediately** on the first non-`absent` value (triggering early-stop execution). Evaluates to `absent` if no iteration produces a non-`absent` value. Exits only its immediately enclosing `for` or `group`. |
-| Nested `for` / `group` | Inherited | Propagates the nested block's category and results cleanly without extra flattening boilerplate. |
+| Terminal | Behavior |
+| --- | --- |
+| `yield expr` | Emits each non-`absent` result; `absent` items are omitted, and yielding a Sequence flattens it into the outer stream. |
+| Nested `for` / `group` | Streams the nested block's results without extra flattening boilerplate. |
+
+Every `for` and `group` block is a **Sequence**. To take the first match and stop scanning, wrap the block in `first(...)`: it stops the loop at the first non-`absent` result and is `absent` when none survives.
 
 ```sq
-# Find the first unhealthy service and stop scanning immediately
-for s in input.services where not s.healthy {
-  break { s.name, reason: s.error ?? 'unknown' }
-}
+first(for s in input.services where not s.healthy {
+  yield { s.name, reason: s.error ?? 'unknown' }
+})
 ```
 
 ---
@@ -84,7 +84,7 @@ group o in input.orders by region = o.region, tier = o.tier ?? 'standard' into r
     tier,
     orders: count(rows),
     revenue: sum(rows[*].total),
-    avg_order: avg(rows[*].total) | round(2),
+    avg_order: round(avg(rows[*].total), 2),
   }
 }
 ```
@@ -116,8 +116,8 @@ for o in input.orders where o.paid {
 
 - Inside a nested `group` body, enclosing `for` row variables are **out of scope** — only group keys, the `into` sequence (`rows`), and outer declarations/`let` bindings are visible.
 - In a standalone `group pat in seq by ... into rows [where cond] { ... }`, `pat` is in scope only inside the `by` key expressions, not inside the header `where` or `{ ... }`.
-- `rows` has static category **Sequence**, so aggregates (`count(rows)`, `sum(rows[*].amt)`) consume it directly while single-value builtins reject it at compile time (unless piped with auto-map or collected with `[rows]`).
-- Group bodies support optional header `where` (immediately before `{`) as well as body `let`, `where` (both acting as SQL `HAVING`), `order by`, `limit`, `offset`, and `yield`/`break`.
+- `rows` has static category **Sequence**, so aggregates (`count(rows)`, `sum(rows[*].amt)`) consume it whole, single-value calls auto-map element-wise over it, and value-only operators (like `+` or object fields) reject it unless collected with `[rows]`.
+- Group bodies support optional header `where` (immediately before `{`) as well as body `let`, `where` (both acting as SQL `HAVING`), `order by`, `limit`, `offset`, and a `yield` terminal.
 
 ---
 

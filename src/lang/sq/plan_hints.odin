@@ -122,9 +122,9 @@ sq_for_uses_outer_input :: proc(a: ^Sq_Analyzer, fb: ^For_Block) -> bool {
 		return true
 	}
 	switch fb.terminal {
-	case .Yield, .Break: return sq_expr_uses_host_input(a, fb.terminal_expr)
-	case .Nested:        return sq_expr_uses_host_input(a, fb.nested)
-	case .None:          return false
+	case .Yield:  return sq_expr_uses_host_input(a, fb.terminal_expr)
+	case .Nested: return sq_expr_uses_host_input(a, fb.nested)
+	case .None:   return false
 	}
 	return false
 }
@@ -501,19 +501,6 @@ sq_extract_fold_hint :: proc(a: ^Sq_Analyzer, prog: ^Program, plan: ^query.Plan,
 		if sq_fold_set_source(&fh, &info, allocator) {
 			plan.hints.fold = fh
 		}
-		return
-	}
-
-	if top.kind == .For {
-		fb := top.for_block
-		if fb == nil || fb.terminal != .Break { return }
-		info: Sq_Seq_Source
-		sq_seq_source_init(&info, a.scratch)
-		if !sq_parse_seq_source(a, top, &info) { return }
-		if info.has_field || len(info.where_exprs) == 0 || !sq_is_slot_ident(fb.terminal_expr, info.row_slot) {
-			return
-		}
-		sq_set_fold_with_pred(a, prog, plan, .First_If, &info, allocator)
 		return
 	}
 

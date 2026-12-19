@@ -78,6 +78,7 @@ Builtin_Id :: enum u8 {
 	Keys,
 	Values,
 	Members,
+	From_Members,
 	Has,
 	Type_Of,
 	Present,
@@ -297,6 +298,7 @@ BUILTINS := [Builtin_Id]Builtin_Meta {
 	.Keys               = {name = "keys", flags = {.Grain_Keys}},
 	.Values             = {name = "values"},
 	.Members            = {name = "members"},
+	.From_Members       = {name = "from_members", seq_mask = 1},
 	.Has                = {name = "has", min_args = 2, max_args = 2, flags = {.Grain_Keys}},
 	.Type_Of            = {name = "type", flags = {.Needs_Facts, .Grain_Exists}},
 	.Present            = {name = "present", flags = {.Grain_Exists}},
@@ -636,8 +638,7 @@ Expr :: struct {
 	call_builtin:    Builtin_Id,
 	call_def:        int,
 	call_name:       string,
-	from_pipe:       bool,
-	pipe_map:        bool,
+	map_arg_idx:     int, // >= 0 when auto-mapping over a single Sequence argument
 
 	// Postfix access and operators.
 	base:     ^Expr,
@@ -783,7 +784,6 @@ Clause :: struct {
 Terminal_Kind :: enum u8 {
 	None,
 	Yield,
-	Break,
 	Nested,
 }
 
@@ -908,11 +908,14 @@ Decl_Kind :: enum u8 {
 	Def,
 }
 
+// A `def` parameter. `p: seq` takes a Sequence or an array's elements; `p: T` checks a value at call time.
 @(private)
-Def_Accepts :: enum u8 {
-	Value,
-	Sequence,
-	Both,
+Def_Param :: struct {
+	name:      string,
+	offset:    int,
+	type_expr: ^Type_Expr,
+	is_seq:    bool,
+	label:     string, // "parameter 'p' of 'f'" when annotated
 }
 
 @(private)
@@ -927,17 +930,12 @@ Decl :: struct {
 	has_type:      bool,
 	expr:          ^Expr,
 	source_spec:   Source_Spec,
-	params:        []string,
-	param_offsets: []int,
+	params:        []Def_Param,
 	param_slots:   []int,
 	param_ids:     []int,
-	param_needs_value: []bool,
-	def_accepts:     Def_Accepts,
-	has_def_accepts: bool,
 
 	shape:         ^Shape_Decl,
 	def_index:     int,
-	returns_param: int,
 	slot:          int,
 }
 
@@ -1203,8 +1201,8 @@ expr_walk :: proc(e: ^Expr, fn: Expr_Walk_Proc, user: rawptr, max_depth := DEFAU
 		if st := expr_walk(fb.source, fn, user, max_depth, next); st != .Done { return st }
 		if st := expr_walk_clauses(fb.clauses, fn, user, max_depth, next); st != .Done { return st }
 		switch fb.terminal {
-		case .Yield, .Break: return expr_walk(fb.terminal_expr, fn, user, max_depth, next)
-		case .Nested:        return expr_walk(fb.nested, fn, user, max_depth, next)
+		case .Yield:  return expr_walk(fb.terminal_expr, fn, user, max_depth, next)
+		case .Nested: return expr_walk(fb.nested, fn, user, max_depth, next)
 		case .None:
 		}
 	case .Group:
@@ -1216,7 +1214,7 @@ expr_walk :: proc(e: ^Expr, fn: Expr_Walk_Proc, user: rawptr, max_depth := DEFAU
 		}
 		if st := expr_walk_clauses(gb.clauses, fn, user, max_depth, next); st != .Done { return st }
 		switch gb.terminal {
-		case .Yield, .Break, .Nested: return expr_walk(gb.terminal_expr, fn, user, max_depth, next)
+		case .Yield, .Nested: return expr_walk(gb.terminal_expr, fn, user, max_depth, next)
 		case .None:
 		}
 	}

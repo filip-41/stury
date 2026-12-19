@@ -4,6 +4,7 @@ import "core:strings"
 import "core:testing"
 import "stury:formats/json"
 import "stury:formats/xml"
+import "stury:formats/yaml"
 import "stury:lang/sq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -169,6 +170,43 @@ absent_errors_in_arithmetic_and_conditions :: proc(t: ^testing.T) {
 }
 
 @(test)
+remainder_from_members_and_absent_ordering :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	expect_one(t, `[7 % 2.5, 7.5 % 2, -7 % 3, 7 % 3, -7.5 % 2, 7 % 0.5]`, `null`, `[2,1.5,-1,1,-1.5,0]`)
+	expect_one(t, `from_members([for {key, value} in members(input) { yield { key: upper(key), value: value * 10 } }])`, `{"b":1,"a":2}`, `{"B":10,"A":20}`)
+	expect_one(t, `from_members(members(input))`, `{"b":1,"a":{"c":[2]}}`, `{"b":1,"a":{"c":[2]}}`)
+	expect_one(t, `from_members(for m in members(input) { yield m })`, `{"b":1,"a":null}`, `{"b":1,"a":null}`)
+	expect_one(t, `from_members([{key: 'a', value: 1}, {key: 'b', value: 2}, {key: 'a', value: 3}, {key: 'b'}, {key: 'c'}])`, `null`, `{"a":3,"b":2}`)
+	expect_one(t, `from_members([]) == {}`, `null`, `true`)
+	expect_one(t, `[null < 3, 3 >= null, (input.x ?? 0) < 3, present(input.x) and input.x < 3, input.x == 3]`, `{}`, `[false,false,true,false,false]`)
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+	input, ok := build_json_input(&h, `{"a":1}`)
+	testing.expect(t, ok)
+	defer query.release(&h, input)
+	for c in ([?][2]string{
+		{`7 % 0.0`, "division by zero"},
+		{`from_members(input)`, "from_members requires an array or sequence, got object"},
+		{`from_members(input.none)`, "absent is not allowed for from_members"},
+		{`from_members([1])`, "from_members requires {key, value} objects, got number"},
+		{`from_members([{value: 1}])`, "from_members record has no 'key'"},
+		{`from_members([{key: 1, value: 1}])`, "from_members key must be a string, got number"},
+		{`input.none < 3`, "1:12: absent is not allowed in comparison '<' (coalesce with '??' or test with present())"},
+		{`3 >= absent`, "absent is not allowed in comparison '>='"},
+		{`not (input.none <= 3)`, "absent is not allowed in comparison '<='"},
+		{`[for x in [{a: 1}, {}] { where x.a > 0; yield x }]`, "1:36: absent is not allowed in comparison '>'"},
+	}) {
+		res := run_eval_src(t, c[0], &h, input)
+		testing.expectf(t, res.status == .Error, "expected error for %s", c[0])
+		msg := query.text_of(h.err.a) if (h.err.kind == .Raised && query.type_of(h.err.a) == .String) else h.err.detail
+		testing.expectf(t, strings.contains(msg, c[1]), "expected %q in %q for %s", c[1], msg, c[0])
+		release_result(&h, &res)
+		query.clear_error(&h)
+	}
+}
+
+@(test)
 equality_same_is_and_temporal :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	expect_one(t, `1 == 1.0`, `null`, `true`)
@@ -241,17 +279,18 @@ paths_slices_projections_and_strings :: proc(t: ^testing.T) {
 // ---------------------------------------------------------------------------
 
 @(test)
-for_streaming_yield_break_limit_order :: proc(t: ^testing.T) {
+for_streaming_yield_first_limit_order :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	expect_seq(t, `for x in input.xs { where x > 1; yield x * 10 }`, `{"xs":[1,2,3]}`, []string{`20`, `30`})
-	expect_one(t, `for x in input.xs { where x > 1; break x * 10 }`, `{"xs":[1,2,3]}`, `20`)
-	expect_one(t, `present(for x in input.xs { where x > 99; break x })`, `{"xs":[1,2]}`, `false`)
-	// placeholder for absent check below
+	expect_one(t, `first(for x in input.xs { where x > 1; yield x * 10 })`, `{"xs":[1,2,3]}`, `20`)
+	expect_one(t, `present(first(for x in input.xs { where x > 99; yield x }))`, `{"xs":[1,2]}`, `false`)
+	// `first` stops the loop at its first element: the raising `to_int('x')` is never evaluated.
+	expect_one(t, `first(for x in [1, 'x'] { yield to_int(x) })`, `null`, `1`)
 	expect_seq(t, `for x in input.xs { order by x desc; limit 2; yield x }`, `{"xs":[1,3,2]}`, []string{`3`, `2`})
 	expect_seq(t, `for x in input.xs { limit 2; offset 1; yield x }`, `{"xs":[1,2,3,4]}`, []string{`2`, `3`})
 	expect_seq(t, `for x in input.xs { limit 0; yield x }`, `{"xs":[1,2]}`, []string{})
 	expect_seq(t, `for a in [1,2] { for b in [10,20] { yield a + b } }`, `null`, []string{`11`, `21`, `12`, `22`})
-	expect_seq(t, `for a in [1,2,3] { yield for b in [a] { break b * 2 } }`, `null`, []string{`2`, `4`, `6`})
+	expect_seq(t, `for a in [1,2,3] { yield first(for b in [a] { yield b * 2 }) }`, `null`, []string{`2`, `4`, `6`})
 }
 
 @(test)
@@ -348,6 +387,34 @@ for o in input { yield o.amount }
 	res2 = run_eval_src(t, `let x: float? = null; x`, &h2, query.NULL)
 	expect_json_values(t, &h2, &res2, []string{`null`})
 	release_result(&h2, &res2)
+}
+
+@(test)
+typed_def_params_check_at_call :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+	cases := [?][3]string{
+		{`def f(x: int) = x; f(input)`, `"1"`, "parameter 'x' of 'f' validation failed at /"},
+		{`shape P { x: int }; def f(k, p: P) = p.x; f(1, input)`, `{"x":"a"}`, "parameter 'p' of 'f' validation failed at /x"},
+		{`def f(x: int) = x; [f(input[*])]`, `[1, "2"]`, "parameter 'x' of 'f' validation failed"},
+		{`def f(xs: seq) = count(xs); f(input)`, `{"a":1}`, "single value passed to sequence parameter 'xs' of 'f' (got object)"},
+		{`def f(k, xs: seq) = count(xs); f(1, input.missing)`, `{}`, "single value passed to sequence parameter 'xs' of 'f'"},
+	}
+	for tc in cases {
+		inp, ok := build_json_input(&h, tc[1])
+		testing.expect(t, ok)
+		res := run_eval_src(t, tc[0], &h, inp)
+		testing.expectf(t, res.status == .Error, "expected error for %s on %s", tc[0], tc[1])
+		msg := query.text_of(h.err.a) if (h.err.kind == .Raised && query.type_of(h.err.a) == .String) else h.err.detail
+		testing.expectf(t, strings.contains(msg, tc[2]), "%s: got %q", tc[0], msg)
+		release_result(&h, &res)
+		query.clear_error(&h)
+		query.release(&h, inp)
+	}
+	expect_one(t, `def f(x: int?, y: any) = [x, y]; f(null, absent ?? 2)`, `null`, `[null,2]`)
+	expect_one(t, `def f(p: { a: int, ... }) = p.a; f(input)`, `{"a":1,"b":2}`, `1`)
 }
 
 @(test)
@@ -452,12 +519,14 @@ regex_builtins :: proc(t: ^testing.T) {
 defs_sequence_lets_and_nested_flow :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	expect_one(t, `def twice(x) = x * 2; twice(21)`, `null`, `42`)
-	expect_one(t, `def total(xs) with { @accepts: sequence } = sum(xs); total(for x in [1,2,3] { yield x })`, `null`, `6`)
+	expect_one(t, `def total(xs: seq) = sum(xs); total(for x in [1,2,3] { yield x })`, `null`, `6`)
+	expect_one(t, `def total(xs: seq) = sum(xs); total([1, 2, 3])`, `null`, `6`)
+	expect_one(t, `def total(xs: seq) = sum(xs); total(input)`, `[4, 5]`, `9`)
 	expect_one(t, `def evens(xs) = for x in xs { where x % 2 == 0; yield x }; [evens([1,2,3,4])]`, `null`, `[2,4]`)
 	expect_one(t, `let ev = for x in [1,2,3,4] { where x % 2 == 0; yield x }; count(ev)`, `null`, `2`)
 	expect_one(t, `let ev = for x in [1,2,3,4] { where x % 2 == 0; yield x }; [ev]`, `null`, `[2,4]`)
 	expect_one(t, `[for a in [1,2,3] { for b in [a, a * 10] { yield b } }]`, `null`, `[1,10,2,20,3,30]`)
-	expect_one(t, `for a in [1,2,3] { where a > 1; break a }`, `null`, `2`)
+	expect_one(t, `first(for a in [1,2,3] { where a > 1; yield a })`, `null`, `2`)
 }
 
 @(test)
@@ -878,7 +947,7 @@ short_circuit_and_absent_edges :: proc(t: ^testing.T) {
 	expect_one(t, `1 ?? (1 / 0)`, `null`, `1`)
 	expect_one(t, `{ a: if false then 1, b: 2 }`, `null`, `{"b":2}`)
 	expect_one(t, `(absent with { @comment: 'x' }) ?? 'ok'`, `null`, `"ok"`)
-	expect_one(t, `for o in input.orders { group o by k = o.region into rows { break count(rows) } }`, `{"orders":[{"region":"b"},{"region":"a"},{"region":"b"}]}`, `2`)
+	expect_one(t, `first(for o in input.orders { group o by k = o.region into rows { yield count(rows) } })`, `{"orders":[{"region":"b"},{"region":"a"},{"region":"b"}]}`, `2`)
 	expect_one(t, `match input { ~r/^(?<x>a)/ -> 1, _ -> 2 }`, `{"v":"a"}`, `2`)
 	expect_one(t, `let x = 1; match x { ~r/1/ -> 'yes', _ -> 'no' }`, `null`, `"no"`)
 	h: query.Heap
@@ -1184,10 +1253,11 @@ regression_batch4c_eval_stdlib_join :: proc(t: ^testing.T) {
 
 	// P1-12: nested/re-entrant def argument evaluation evaluates all args before mutating param slots.
 	expect_one(t, `def pair(a, b) = [a, b]; pair(pair(1, 2), pair(3, 4))`, `null`, `[[1,2],[3,4]]`)
-	expect_one(t, `def use_both(s, v) with { @accepts: both } = [for x in s { yield x + v }]; use_both(for x in [1, 2] { yield x }, sum(use_both([10], 5)))`, `null`, `[16,17]`)
-	// P1-12: sequence-polymorphic def body.
-	expect_one(t, `def id(x) with { @accepts: both } = x; count(id(input[*]))`, `[10,20,30]`, `3`)
-	expect_one(t, `def id(x) with { @accepts: both } = x; [id(input[*])]`, `[10,20,30]`, `[10,20,30]`)
+	expect_one(t, `def use_both(s: seq, v) = [for x in s { yield x + v }]; use_both(for x in [1, 2] { yield x }, sum(use_both([10], 5)))`, `null`, `[16,17]`)
+	// P1-12: a `seq` parameter returned whole stays a Sequence, also when given an array.
+	expect_one(t, `def id(xs: seq) = xs; count(id(input[*]))`, `[10,20,30]`, `3`)
+	expect_one(t, `def id(xs: seq) = xs; [id(input[*])]`, `[10,20,30]`, `[10,20,30]`)
+	expect_one(t, `def id(xs: seq) = xs; [id(input)]`, `[10,20,30]`, `[10,20,30]`)
 
 	// Error cases for P1-10: mismatched bivariate lengths, >64-bit Node/Big to_int, glob passed to regex_*.
 	h: query.Heap
@@ -1220,15 +1290,17 @@ regression_batch5c_eval_flow_join_ops_fixes :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Sequence-polymorphic defs over postfix chains and nested def calls.
-	expect_one(t, `def a(x) with { @accepts: both } = x.a; collect(a(input[*]))`, `[{"a":1},{"a":2}]`, `[1,2]`)
-	expect_one(t, `def sum_a(x) with { @accepts: both } = sum(x.a); sum_a(input[*])`, `[{"a":1},{"a":2},{"a":3}]`, `6`)
-	expect_one(t, `def deep(x) with { @accepts: both } = x.a.b; collect(deep(input[*]))`, `[{"a":{"b":10}},{"a":{"b":20}}]`, `[10,20]`)
-	expect_one(t, `def id(x) with { @accepts: both } = x; def f(x) with { @accepts: both } = id(x); collect(f(input[*]))`, `[1,2,3]`, `[1,2,3]`)
-	expect_one(t, `def emit_a(x) with { @accepts: both } = for _ in [1] { yield x.a }; collect(emit_a(input[*]))`, `[{"a":5},{"a":6}]`, `[5,6]`)
+	expect_one(t, `def a(xs: seq) = xs.a; collect(a(input[*]))`, `[{"a":1},{"a":2}]`, `[1,2]`)
+	expect_one(t, `def a(xs: seq) = xs.a; collect(a(input))`, `[{"a":1},{"a":2}]`, `[1,2]`)
+	expect_one(t, `def sum_a(xs: seq) = sum(xs.a); sum_a(input[*])`, `[{"a":1},{"a":2},{"a":3}]`, `6`)
+	expect_one(t, `def deep(xs: seq) = xs.a.b; collect(deep(input[*]))`, `[{"a":{"b":10}},{"a":{"b":20}}]`, `[10,20]`)
+	expect_one(t, `def id(xs: seq) = xs; def f(xs: seq) = id(xs); collect(f(input[*]))`, `[1,2,3]`, `[1,2,3]`)
+	expect_one(t, `def id(xs: seq) = xs; def f(xs: seq) = id(xs); collect(f(input))`, `[1,2,3]`, `[1,2,3]`)
+	expect_one(t, `def emit_a(xs: seq) = for _ in [1] { yield xs.a }; collect(emit_a(input[*]))`, `[{"a":5},{"a":6}]`, `[5,6]`)
 
 	// Nested/re-entrant streaming defs preserve caller parameter and loop slots across sink emissions.
-	expect_one(t, `def add_all(k, xs) = for a in xs { yield a + k }; collect(add_all(100, add_all(1, [10, 20][*])))`, `null`, `[111,121]`)
-	expect_one(t, `def dup(xs) with { @accepts: sequence } = for r in xs { yield for i in [1, 2] { yield [r, i] } }; collect(dup(dup([10][*])))`, `null`, `[[[10,1],1],[[10,1],2],[[10,2],1],[[10,2],2]]`)
+	expect_one(t, `def add_all(k, xs: seq) = for a in xs { yield a + k }; collect(add_all(100, add_all(1, [10, 20][*])))`, `null`, `[111,121]`)
+	expect_one(t, `def dup(xs: seq) = for r in xs { yield for i in [1, 2] { yield [r, i] } }; collect(dup(dup([10][*])))`, `null`, `[[[10,1],1],[[10,1],2],[[10,2],1],[[10,2],2]]`)
 
 	// Hash join does not hoist fallible `.Member` past short-circuit `and`, and skips probe on empty right source.
 	expect_one(t, `[for l in [1, {"id": 2}] { join r in [{"id": 2}, 99] on type(l) == "object" and type(r) == "object" and l.id == r.id; yield [l, r] }]`, `null`, `[[{"id":2},{"id":2}]]`)
@@ -1275,30 +1347,42 @@ regression_batch5c_eval_flow_join_ops_fixes :: proc(t: ^testing.T) {
 }
 
 @(test)
-pipe_postfix_automap_and_def_accepts_eval :: proc(t: ^testing.T) {
+call_automap_and_typed_def_params_eval :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// Postfix & chained postfix on RHS of `|`.
-	expect_one(t, `input | .a.b[1]`, `{"a":{"b":[10,20,30]}}`, `20`)
-	expect_one(t, `(input | ?.missing) ?? 'fallback'`, `{"a":1}`, `"fallback"`)
-	expect_one(t, `input?.missing ?? '  hi  ' | trim()`, `{"a":1}`, `"hi"`)
-	expect_one(t, `input | [1:3]`, `[10,20,30,40]`, `[20,30]`)
-	expect_one(t, `[input | .tags | [*] | trim()]`, `{"tags":[" a "," b "]}`, `["a","b"]`)
-	expect_one(t, `[input.tags[*] | trim() | replace('-', '_')]`, `{"tags":[" foo-bar "," baz-qux "]}`, `["foo_bar","baz_qux"]`)
+	// Prefix calls auto-map element-wise over a single Sequence argument in any parameter position.
+	expect_one(t, `[lower(input.tags[*])]`, `{"tags":["A","B"]}`, `["a","b"]`)
+	expect_one(t, `[replace(trim(input.tags[*]), '-', '_')]`, `{"tags":[" foo-bar "," baz-qux "]}`, `["foo_bar","baz_qux"]`)
+	expect_one(t, `distinct(lower(trim(input.tags[*])))`, `{"tags":[" Foo ","bar","FOO"]}`, `["foo","bar"]`)
+	expect_one(t, `str_join(distinct(lower(trim(input.tags[*]))), ', ')`, `{"tags":[" Foo ","bar","FOO"]}`, `"foo, bar"`)
+	expect_one(t, `sum(try_int(input.s[*].v))`, `{"s":[{"v":"10"},{"v":"bad"},{"v":"5"}]}`, `15`)
+	expect_one(t, `avg(round(input.scores[*], 1))`, `{"scores":[1.14,2.86]}`, `2`)
+	// Auto-mapping in a non-zero argument position (builtin, mixed seq+value builtin, def, and search).
+	expect_one(t, `[replace('a-b-c', ['a', 'b'][*], 'X')]`, `null`, `["X-b-c","a-X-c"]`)
+	expect_one(t, `[str_join(input.tags[*], [', ', '; '][*])]`, `{"tags":["a","b"]}`, `["a, b","a; b"]`)
+	expect_one(t, `def tag(prefix, s) = prefix + lower(s); [tag('k:', input.tags[*])]`, `{"tags":["A","B"]}`, `["k:a","k:b"]`)
+	expect_one(t, `[for m in search('foo bar baz', ['foo', 'baz'][*]) { yield m.value }]`, `null`, `["foo","baz"]`)
+	expect_one(t, `[for m in search(['foo 1', 'bar 2', 'foo 3'][*], ~r/foo \d/) { yield m.value }]`, `null`, `["foo 1","foo 3"]`)
+	// Auto-mapping an empty sequence evaluates 0 times.
+	expect_one(t, `[lower(input.empty[*])]`, `{"empty":[]}`, `[]`)
 
-	// Auto-map skips `absent` results cleanly.
-	expect_one(t, `def keep_pos(x) = if x > 0 then x else absent; [[-1, 2, -3, 4][*] | keep_pos()]`, `null`, `[2,4]`)
+	// Auto-map skips `absent` results cleanly and flattens sequence-returning defs.
+	expect_one(t, `def keep_pos(x) = if x > 0 then x else absent; [keep_pos([-1, 2, -3, 4][*])]`, `null`, `[2,4]`)
+	expect_one(t, `def dup(x) = for _ in [1, 2] { yield x }; [dup([10, 20][*])]`, `null`, `[10,10,20,20]`)
 
-	// `def` `@accepts: value` (default & explicit), `sequence`, `both`, and overloading.
-	expect_one(t, `def biggest(x) = max(x); [[[1, 9], [2, 3]][*] | biggest()]`, `null`, `[9,3]`)
-	expect_one(t, `def biggest(x) with { @accepts: value } = max(x); [[[1, 9], [2, 3]][*] | biggest()]`, `null`, `[9,3]`)
-	expect_one(t, `def biggest(xs) with { @accepts: sequence } = max(xs); [1, 9, 2][*] | biggest()`, `null`, `9`)
-	expect_one(t, `def pass(x) with { @accepts: both } = x; [pass(42), count(pass([1, 2, 3][*]))]`, `null`, `[42,3]`)
+	// Untyped and typed value parameters, `seq` parameters, and overloading on the first one.
+	expect_one(t, `def biggest(x) = max(x); [biggest([[1, 9], [2, 3]][*])]`, `null`, `[9,3]`)
+	expect_one(t, `def biggest(x: [int]) = max(x); [biggest([[1, 9], [2, 3]][*])]`, `null`, `[9,3]`)
+	expect_one(t, `shape S { name: string }; def nm(s: S) = s.name; [nm(input.services[*])]`, `{"services":[{"name":"api"},{"name":"web"}]}`, `["api","web"]`)
+	expect_one(t, `def biggest(xs: seq) = max(xs); biggest([1, 9, 2][*])`, `null`, `9`)
+	expect_one(t, `def pass(x) = x; def pass(xs: seq) = xs; [pass(42), count(pass([1, 2, 3][*]))]`, `null`, `[42,3]`)
 	expect_one(t, `
-def biggest(x) with { @accepts: value } = max(x);
-def biggest(xs) with { @accepts: sequence } = count(xs);
-[biggest([1, 9]), [1, 9][*] | biggest()]
+def biggest(x) = max(x)
+def biggest(xs: seq) = count(xs);
+[biggest([1, 9]), biggest([1, 9][*])]
 `, `null`, `[9,2]`)
+	expect_one(t, `shape P { x: int }; def px(p: P, scale: number?) = p.x * (scale ?? 1); [px({x: 2}, null), px({x: 2}, 1.5)]`, `null`, `[2,3]`)
+	expect_one(t, `def scale(k: int, xs: seq) = [for x in xs { yield x * k }]; scale(10, [1, 2][*])`, `null`, `[10,20]`)
 }
 
 @(test)
@@ -1432,63 +1516,63 @@ input
 stury_over_jq_22_builtins_eval :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. Time-series (9): array forms AND sequence pipe forms.
+	// 1. Time-series (9): array forms AND sequence forms.
 	expect_one(t, `cumsum([1, 2, 3, 4])`, `null`, `[1,3,6,10]`)
-	expect_one(t, `input.nums[*] | cumsum()`, `{"nums":[1,2.5,3]}`, `[1,3.5,6.5]`)
+	expect_one(t, `cumsum(input.nums[*])`, `{"nums":[1,2.5,3]}`, `[1,3.5,6.5]`)
 	expect_one(t, `cummin([5, 3, 4, 1, 2])`, `null`, `[5,3,3,1,1]`)
-	expect_one(t, `input.nums[*] | cummin()`, `{"nums":[5,3,4,1]}`, `[5,3,3,1]`)
+	expect_one(t, `cummin(input.nums[*])`, `{"nums":[5,3,4,1]}`, `[5,3,3,1]`)
 	expect_one(t, `cummax([1, 4, 2, 5, 3])`, `null`, `[1,4,4,5,5]`)
-	expect_one(t, `input.nums[*] | cummax()`, `{"nums":[1,4,2,5]}`, `[1,4,4,5]`)
+	expect_one(t, `cummax(input.nums[*])`, `{"nums":[1,4,2,5]}`, `[1,4,4,5]`)
 	expect_one(t, `deltas([10, 13, 12, 20])`, `null`, `[3,-1,8]`)
-	expect_one(t, `input.nums[*] | deltas()`, `{"nums":[10,13,12,20]}`, `[3,-1,8]`)
+	expect_one(t, `deltas(input.nums[*])`, `{"nums":[10,13,12,20]}`, `[3,-1,8]`)
 	expect_one(t, `moving_avg([1, 2, 3, 4, 5], 3)`, `null`, `[2,3,4]`)
-	expect_one(t, `input.nums[*] | moving_avg(2)`, `{"nums":[1,2,3,4]}`, `[1.5,2.5,3.5]`)
+	expect_one(t, `moving_avg(input.nums[*], 2)`, `{"nums":[1,2,3,4]}`, `[1.5,2.5,3.5]`)
 	expect_one(t, `pct_change([100, 150, 75])`, `null`, `[0.5,-0.5]`)
-	expect_one(t, `input.nums[*] | pct_change()`, `{"nums":[0,10,20]}`, `[null,1]`)
+	expect_one(t, `pct_change(input.nums[*])`, `{"nums":[0,10,20]}`, `[null,1]`)
 	expect_one(t, `windows([1, 2, 3, 4], 2)`, `null`, `[[1,2],[2,3],[3,4]]`)
-	expect_one(t, `input.nums[*] | windows(3)`, `{"nums":[1,2,3,4]}`, `[[1,2,3],[2,3,4]]`)
+	expect_one(t, `windows(input.nums[*], 3)`, `{"nums":[1,2,3,4]}`, `[[1,2,3],[2,3,4]]`)
 	expect_one(t, `fill_forward([null, 1, null, null, 2, null])`, `null`, `[null,1,1,1,2,2]`)
-	expect_one(t, `input.vals[*] | fill_forward()`, `{"vals":[{"a":1,"b":null},{"a":null,"b":2}]}`, `[{"a":1,"b":null},{"a":1,"b":2}]`)
+	expect_one(t, `fill_forward(input.vals[*])`, `{"vals":[{"a":1,"b":null},{"a":null,"b":2}]}`, `[{"a":1,"b":null},{"a":1,"b":2}]`)
 	expect_one(t, `fill_backward([null, 1, null, 2, null])`, `null`, `[1,1,2,2,null]`)
-	expect_one(t, `input.vals[*] | fill_backward()`, `{"vals":[{"a":null,"b":2},{"a":1,"b":null}]}`, `[{"a":1,"b":2},{"a":1,"b":null}]`)
+	expect_one(t, `fill_backward(input.vals[*])`, `{"vals":[{"a":null,"b":2},{"a":1,"b":null}]}`, `[{"a":1,"b":2},{"a":1,"b":null}]`)
 
-	// 2. Row / tree reshaping (8): array/object AND sequence pipe forms.
+	// 2. Row / tree reshaping (8): array/object AND sequence forms.
 	expect_one(t, `pivot([{"id":1,"k":"x","v":5},{"id":2,"k":"y","v":6}], ['id'], 'k', 'v')`, `null`,
 		`[{"id":1,"x":5,"y":null},{"id":2,"x":null,"y":6}]`)
-	expect_one(t, `input.rows[*] | pivot('id', 'k', 'v')`,
+	expect_one(t, `pivot(input.rows[*], 'id', 'k', 'v')`,
 		`{"rows":[{"id":2,"k":"x","v":1},{"id":1,"k":"x","v":5},{"id":1,"k":"x","v":7}]}`,
 		`[{"id":1,"x":7},{"id":2,"x":1}]`)
 	expect_one(t, `melt([{"id":1,"x":5}], ['id'])`, `null`, `[{"id":1,"variable":"x","value":5}]`)
-	expect_one(t, `input.rows[*] | melt(['id'], 'k', 'v')`,
+	expect_one(t, `melt(input.rows[*], ['id'], 'k', 'v')`,
 		`{"rows":[{"id":1,"x":5,"y":6}]}`,
 		`[{"id":1,"k":"x","v":5},{"id":1,"k":"y","v":6}]`)
 	expect_one(t, `melt([{"id":1,"x":5}], 'id')`, `null`, `[{"id":1,"variable":"x","value":5}]`)
 	expect_one(t, `unnest({"id":1,"tags":["a","b"]}, 'tags')`, `null`, `[{"id":1,"tags":"a"},{"id":1,"tags":"b"}]`)
-	expect_one(t, `input.rows[*] | unnest('tags')`,
+	expect_one(t, `unnest(input.rows[*], 'tags')`,
 		`{"rows":[{"id":1,"tags":["a","b"]},{"id":2,"tags":[]},{"id":3,"tags":["c"]}]}`,
 		`[{"id":1,"tags":"a"},{"id":1,"tags":"b"},{"id":3,"tags":"c"}]`)
 	expect_one(t, `unsparsify([{"a":1},{"b":2}])`, `null`, `[{"a":1,"b":null},{"a":null,"b":2}]`)
-	expect_one(t, `input.rows[*] | unsparsify(0)`, `{"rows":[{"a":1},{"b":2,"a":null}]}`, `[{"a":1,"b":0},{"a":null,"b":2}]`)
+	expect_one(t, `unsparsify(input.rows[*], 0)`, `{"rows":[{"a":1},{"b":2,"a":null}]}`, `[{"a":1,"b":0},{"a":null,"b":2}]`)
 	expect_one(t, `merge_patch({"a":1,"b":{"c":2,"d":3}}, {"b":{"c":9,"d":null},"e":4})`, `null`,
 		`{"a":1,"b":{"c":9},"e":4}`)
-	expect_one(t, `{"a":1,"b":2} | merge_patch({"b":null,"c":3})`, `null`, `{"a":1,"c":3}`)
+	expect_one(t, `merge_patch({"a":1,"b":2}, {"b":null,"c":3})`, `null`, `{"a":1,"c":3}`)
 	expect_one(t, `prune({"a":1,"b":null,"c":[],"d":{},"e":{"x":null,"y":[]},"f":[1,null,{},[]]})`, `null`,
 		`{"a":1,"f":[1]}`)
 	expect_one(t, `prune(null)`, `null`, `null`)
 	expect_one(t, `prune_nulls(null)`, `null`, `null`)
 	expect_one(t, `dedup([3, 1, 2, 1, 3, 4])`, `null`, `[3,1,2,4]`)
-	expect_one(t, `input.nums[*] | dedup()`, `{"nums":[2,1,2,3,1]}`, `[2,1,3]`)
+	expect_one(t, `dedup(input.nums[*])`, `{"nums":[2,1,2,3,1]}`, `[2,1,3]`)
 	expect_one(t, `fractions([1, 3, 6])`, `null`, `[0.1,0.3,0.6]`)
-	expect_one(t, `input.nums[*] | fractions()`, `{"nums":[2,2,4]}`, `[0.25,0.25,0.5]`)
+	expect_one(t, `fractions(input.nums[*])`, `{"nums":[2,2,4]}`, `[0.25,0.25,0.5]`)
 
 	// 3. Encodings & IDs (5): value AND sequence auto-map forms.
 	expect_one(t, `base32_encode('abc')`, `null`, `"MFRGG==="`)
 	expect_one(t, `base32_decode('MFRGG===')`, `null`, `"abc"`)
 	expect_one(t, `base32_decode('MFRGG')`, `null`, `"abc"`)
-	expect_one(t, `[input.xs[*] | base32_encode() | base32_decode()]`, `{"xs":["hello","stury"]}`, `["hello","stury"]`)
+	expect_one(t, `[base32_decode(base32_encode(input.xs[*]))]`, `{"xs":["hello","stury"]}`, `["hello","stury"]`)
 	expect_one(t, `base58_encode('Hello World!')`, `null`, `"2NEpo7TZRRrLZSi2U"`)
 	expect_one(t, `base58_decode('2NEpo7TZRRrLZSi2U')`, `null`, `"Hello World!"`)
-	expect_one(t, `[input.xs[*] | base58_encode() | base58_decode()]`, `{"xs":["abc","stury"]}`, `["abc","stury"]`)
+	expect_one(t, `[base58_decode(base58_encode(input.xs[*]))]`, `{"xs":["abc","stury"]}`, `["abc","stury"]`)
 
 	// uuid_v7() and uuid_v7(ms) with host hooks, plus error without host.
 	{
@@ -1630,12 +1714,12 @@ round2_absent_pattern_and_with_precedence_eval :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 2. Tighter `with { ... }` precedence chaining directly with `|` in both directions.
-	expect_one(t, `input with { @comment: "a" } | .@comment`, `{"x":1}`, `["a"]`)
-	expect_one(t, `input.name | trim() with { @comment: "a" }`, `{"name":"  hi  "}`, `"hi"`)
-	expect_one(t, `input.name | trim() with { @comment: "a" } | .@comment`, `{"name":"  hi  "}`, `["a"]`)
+	// 2. `with { ... }` precedence with arithmetic, calls, and comparisons.
+	expect_one(t, `(input with { @comment: "a" }).@comment`, `{"x":1}`, `["a"]`)
+	expect_one(t, `trim(input.name) with { @comment: "a" }`, `{"name":"  hi  "}`, `"hi"`)
+	expect_one(t, `(trim(input.name) with { @comment: "a" }).@comment`, `{"name":"  hi  "}`, `["a"]`)
 	expect_one(t, `1 + 2 with { @comment: "sum" }`, `null`, `3`)
-	expect_one(t, `1 + 2 with { @comment: "sum" } | .@comment`, `null`, `["sum"]`)
+	expect_one(t, `(1 + 2 with { @comment: "sum" }).@comment`, `null`, `["sum"]`)
 	expect_one(t, `input with { @comment: "a" } == input`, `{"x":1}`, `true`)
 }
 
@@ -1820,9 +1904,7 @@ summary_empty_and_check_search_loc_eval :: proc(t: ^testing.T) {
 
 	// 1. `summary([])` and empty sequences return `null` (not `[]`).
 	expect_one(t, `summary([])`, `null`, `null`)
-	expect_one(t, `[] | summary()`, `null`, `null`)
 	expect_one(t, `summary(for x in [] { yield x })`, `null`, `null`)
-	expect_one(t, `(for x in [] { yield x }) | summary()`, `null`, `null`)
 
 	// 2. `assert on m:` (and default target `m`) inherit `m.loc` for `search()` comment/text matches,
 	//    and fall back to `m.node` origin when a synthesized object carries `node` without `loc`.
@@ -2137,6 +2219,136 @@ facts_only_genuinely_attached :: proc(t: ^testing.T) {
 				defer query.release(&h, inp)
 				res := run_eval_src(t, `[for f in facts(input.r) { yield [f.kind, f.value] }]`, &h, inp)
 				expect_json_values(t, &h, &res, []string{`[["name","r"],["content","plain"]]`})
+				release_result(&h, &res)
+			}
+		}
+	}
+}
+
+@(test)
+sq_review_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Newline-separated declarations followed by `[...]`, `(...)`, or `{...}` after `update`/`check`.
+	expect_one(t, "let x = 1\n[x]", `null`, `[1]`)
+	expect_one(t, "let items = input.items\n[for r in items { yield r.name }]", `{"items":[{"name":"a"},{"name":"b"}]}`, `["a","b"]`)
+	expect_one(t, "def f(x) = x + 1\n[f(1), f(2)]", `null`, `[2,3]`)
+	expect_one(t, "let a = 2\nlet b = a\n(a + b) * 2", `null`, `8`)
+	expect_one(t, "let update = 1\nlet y = update\n{ val: y }", `null`, `{"val":1}`)
+
+	// `def f(xs: seq) = [xs[*]]` behaves identically on Sequences and array values.
+	expect_one(t, `def flat(xs: seq) = [xs[*]]; flat([[1, 2], [3, 4]][*])`, `null`, `[1,2,3,4]`)
+	expect_one(t, `def flat(xs: seq) = [xs[*]]; flat([[1, 2], [3, 4]])`, `null`, `[1,2,3,4]`)
+	{
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer query.heap_destroy(&h)
+		for src in ([?]string{
+			`def flat(xs: seq) = [xs[*]]; flat([1, 2][*])`,
+			`def flat(xs: seq) = [xs[*]]; flat([1, 2])`,
+		}) {
+			r := run_eval_src(t, src, &h, query.NULL)
+			testing.expect_value(t, r.status, query.Status.Error)
+			msg := query.text_of(h.err.a) if (h.err.kind == .Raised && query.type_of(h.err.a) == .String) else h.err.detail
+			testing.expectf(t, strings.contains(msg, "element projection requires an array, got number"), "%s: got %q", src, msg)
+			release_result(&h, &r)
+			query.clear_error(&h)
+		}
+	}
+
+	// Mapped `search(raw(...), pats[*])` preserves source `loc()` on both `input` and aux `sources`.
+	{
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer query.heap_destroy(&h)
+
+		raw_txt := "line1\na=1 b=2\n"
+		res := run_eval_src(
+			t,
+			`[for m in search(raw(input), ["a=1", "b=2"][*]) { yield { v: m.value, line: m.loc.line, col: m.loc.column, file: m.loc.file } }]`,
+			&h,
+			query.ABSENT,
+			sq.Eval_Options{raw_source = raw_txt, source_file = "in.log"},
+		)
+		expect_json_values(t, &h, &res, []string{`[{"v":"a=1","line":2,"col":1,"file":"in.log"},{"v":"b=2","line":2,"col":5,"file":"in.log"}]`})
+		release_result(&h, &res)
+
+		doc, derr := json.build(transmute([]u8)string("{\n  \"a\": \"hello\",\n  \"b\": \"world\"\n}\n"), .Json, {})
+		testing.expect_value(t, derr, nil)
+		if derr == nil {
+			other, ost := query.document_value(&h, doc, owned = true)
+			testing.expect_value(t, ost, query.Status.Ok)
+			if ost == .Ok {
+				defer query.release(&h, other)
+				srcs := make(map[string]query.Value, 1, context.allocator)
+				defer delete(srcs)
+				srcs["other"] = other
+				res2 := run_eval_src(
+					t,
+					`[for m in search(raw(sources.other), ["hello", "world"][*]) { yield { v: m.value, line: m.loc.line, col: m.loc.column, fmt: m.loc.format } }]`,
+					&h,
+					query.NULL,
+					sq.Eval_Options{sources = srcs},
+				)
+				expect_json_values(t, &h, &res2, []string{`[{"v":"hello","line":2,"col":9,"fmt":"json"},{"v":"world","line":3,"col":9,"fmt":"json"}]`})
+				release_result(&h, &res2)
+			}
+		}
+	}
+
+	// Modulo on `.Node` integral floats matches float literals; null/absent/zero-divisor edge cases.
+	expect_one(t, `(input.x % 2) same 1.0`, `{"x": 5.0}`, `true`)
+	expect_one(t, `(input.x % 2) same -1.0`, `{"x": -5.0}`, `true`)
+	expect_one(t, `(input.x % 3) same (1e300 % 3)`, `{"x": 1e300}`, `true`)
+	expect_one(t, `(input.a % input.b) same 0.0`, `{"a": 9007199254740993, "b": 2.0}`, `true`)
+	expect_one(t, `null % 2`, `null`, `null`)
+	{
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer query.heap_destroy(&h)
+		for src in ([?]string{`absent % 2`, `1.5 % 0`}) {
+			r := run_eval_src(t, src, &h, query.NULL)
+			testing.expectf(t, r.status == .Error, "expected error for: %s", src)
+			release_result(&h, &r)
+			query.clear_error(&h)
+		}
+	}
+
+	// Bare `.Member` condition reports the member's own line:col offset on non-boolean error.
+	{
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer query.heap_destroy(&h)
+		doc, derr := json.build(transmute([]u8)string(`[{"name":"alice"}]`), .Json, {})
+		testing.expect_value(t, derr, nil)
+		if derr == nil {
+			inp, vst := query.document_value(&h, doc, owned = true)
+			testing.expect_value(t, vst, query.Status.Ok)
+			if vst == .Ok {
+				defer query.release(&h, inp)
+				res := run_eval_src(t, `for r in input { where r.name; yield r }`, &h, inp)
+				defer release_result(&h, &res)
+				testing.expect_value(t, res.status, query.Status.Error)
+				msg := query.text_of(h.err.a) if (h.err.kind == .Raised && query.type_of(h.err.a) == .String) else h.err.detail
+				testing.expectf(t, strings.contains(msg, "1:25:"), "got %q", msg)
+			}
+		}
+	}
+
+	// `from_members(members(input))` preserves YAML view provenance and facts.
+	{
+		h: query.Heap
+		query.heap_init(&h, context.allocator)
+		defer query.heap_destroy(&h)
+		ydoc, yerr := yaml.build(transmute([]u8)string("# note-a\na: 1\nb: 'quoted'\n"), .Yaml_1_2, {})
+		testing.expect_value(t, yerr, nil)
+		if yerr == nil {
+			inp, vst := query.document_value(&h, ydoc, owned = true)
+			testing.expect_value(t, vst, query.Status.Ok)
+			if vst == .Ok {
+				defer query.release(&h, inp)
+				res := run_eval_src(t, `let o = from_members(members(input)); [o.a is input.a, o.a.@comment, o.b.@style]`, &h, inp)
+				expect_json_values(t, &h, &res, []string{`[true,["note-a"],"single"]`})
 				release_result(&h, &res)
 			}
 		}
