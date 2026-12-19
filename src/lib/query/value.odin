@@ -394,6 +394,14 @@ free_one :: proc(h: ^Heap, kind: Kind, b: ^Block) {
 		free_block(h, b, size_of(Doc_Block))
 	case .Overlay:
 		ob := (^Overlay_Block)(b)
+		if len(ob.group_cache) > 0 || cap(ob.group_cache) > 0 {
+			alloc := heap_allocator(h)
+			for gk, ns in ob.group_cache {
+				delete(gk.key, alloc)
+				delete(ns, alloc)
+			}
+			delete(ob.group_cache)
+		}
 		if ob.owned && ob.ov != nil {
 			edit.destroy(ob.ov)
 			free(ob.ov, heap_allocator(h))

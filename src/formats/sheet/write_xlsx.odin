@@ -238,6 +238,14 @@ write_xlsx_zip :: proc(
 		delete(per_sheet_links)
 	}
 
+	sm_view: tape.Sheet_Map_View
+	sm_ptr: ^tape.Sheet_Map_View = nil
+	if doc.ext != nil && len(doc.ext.sheet.meta) > 0 {
+		if mv, mok := tape.sheet_map_view(&doc.ext.sheet); mok {
+			sm_view = mv
+			sm_ptr = &sm_view
+		}
+	}
 	preencode_all := len(sheets) == 1 || may_have_comments || may_have_links || use_shared
 	if preencode_all {
 		preencoded = make([dynamic][dynamic]u8, len(sheets), allocator) or_return
@@ -252,7 +260,7 @@ write_xlsx_zip :: proc(
 			per_sheet_comments[si].allocator = allocator
 			per_sheet_links[si].allocator = allocator
 			xlsx_encode_worksheet(
-				&preencoded[si], doc, &ws, no_header, flags, &sw if use_shared else nil,
+				&preencoded[si], doc, &ws, si, sm_ptr, no_header, flags, &sw if use_shared else nil,
 				&scratch, &f_scratch, &c_scratch, &per_sheet_comments[si], &per_sheet_links[si],
 				dropped_date_tag, allocator,
 			) or_return
@@ -402,7 +410,7 @@ write_xlsx_zip :: proc(
 			sheet_data = preencoded[si][:]
 		} else {
 			clear(&xml_buf)
-			xlsx_encode_worksheet(&xml_buf, doc, &ws, no_header, flags, nil, &scratch, &f_scratch, &c_scratch, nil, nil, dropped_date_tag, allocator) or_return
+			xlsx_encode_worksheet(&xml_buf, doc, &ws, si, sm_ptr, no_header, flags, nil, &scratch, &f_scratch, &c_scratch, nil, nil, dropped_date_tag, allocator) or_return
 			sheet_data = xml_buf[:]
 		}
 
@@ -478,6 +486,8 @@ xlsx_encode_worksheet :: proc(
 	dst: ^[dynamic]u8,
 	doc: ^tape.Document,
 	ws: ^Write_Sheet,
+	sheet_idx: int,
+	sm: ^tape.Sheet_Map_View,
 	no_header: bool,
 	flags: Sheet_Flags,
 	sw: ^Xlsx_Shared_Writer,
@@ -574,7 +584,8 @@ xlsx_encode_worksheet :: proc(
 					if !has_facts && doc.nodes[vn].kind == .Null {
 						continue
 					}
-					xlsx_append_node_cell(body_dst, doc, ci, row_num, vn, sw, widths_ptr, scratch, f_scratch, c_scratch, comments, links, dropped_date_tag, allocator) or_return
+					dcol, drow := sheet_cell_shift(sm, sheet_idx, ri, row_num, ci)
+					xlsx_append_node_cell(body_dst, doc, ci, row_num, vn, sw, widths_ptr, scratch, f_scratch, c_scratch, comments, links, dropped_date_tag, allocator, dcol, drow) or_return
 				}
 			}
 			append_str(body_dst, `</row>`) or_return
@@ -599,7 +610,7 @@ xlsx_encode_worksheet :: proc(
 		if rverr != nil { return rverr }
 		defer delete(row_vals, allocator)
 
-		for row_at in ws.rows {
+		for row_at, ri in ws.rows {
 			fill_object_row_vals(doc, row_at, col_map, row_vals, scratch, allocator) or_return
 
 			xlsx_append_row_open(body_dst, row_num) or_return
@@ -611,7 +622,8 @@ xlsx_encode_worksheet :: proc(
 				if plain_cells {
 					xlsx_append_node_cell_plain(body_dst, doc, ci, row_num, vn, scratch, dropped_date_tag) or_return
 				} else {
-					xlsx_append_node_cell(body_dst, doc, ci, row_num, vn, sw, widths_ptr, scratch, f_scratch, c_scratch, comments, links, dropped_date_tag, allocator) or_return
+					dcol, drow := sheet_cell_shift(sm, sheet_idx, ri, row_num, ci)
+					xlsx_append_node_cell(body_dst, doc, ci, row_num, vn, sw, widths_ptr, scratch, f_scratch, c_scratch, comments, links, dropped_date_tag, allocator, dcol, drow) or_return
 				}
 			}
 			append_str(body_dst, `</row>`) or_return
@@ -619,7 +631,7 @@ xlsx_encode_worksheet :: proc(
 		}
 
 	case .Arrays:
-		for row_at in ws.rows {
+		for row_at, ri in ws.rows {
 			xlsx_append_row_open(body_dst, row_num) or_return
 			c, p, cerr := tape.children(r, row_at, allocator)
 			if cerr != nil { return cerr }
@@ -634,7 +646,8 @@ xlsx_encode_worksheet :: proc(
 					if plain_cells {
 						xlsx_append_node_cell_plain(body_dst, doc, ci, row_num, val_n, scratch, dropped_date_tag) or_return
 					} else {
-						xlsx_append_node_cell(body_dst, doc, ci, row_num, val_n, sw, widths_ptr, scratch, f_scratch, c_scratch, comments, links, dropped_date_tag, allocator) or_return
+						dcol, drow := sheet_cell_shift(sm, sheet_idx, ri, row_num, ci)
+						xlsx_append_node_cell(body_dst, doc, ci, row_num, val_n, sw, widths_ptr, scratch, f_scratch, c_scratch, comments, links, dropped_date_tag, allocator, dcol, drow) or_return
 					}
 				}
 				ci += 1
@@ -897,11 +910,20 @@ xlsx_append_node_cell :: proc(
 	links: ^[dynamic]Xlsx_Write_Link,
 	dropped_date_tag: ^bool,
 	allocator: runtime.Allocator,
+	dcol := 0,
+	drow := 0,
 ) -> Write_Error {
 	formula, comment, link: string
 	has_f, has_c, has_l: bool
+	shifted_f: [dynamic]u8
+	defer delete(shifted_f)
 	if len(doc.facts) > 0 {
 		formula, comment, link, has_f, has_c, has_l = node_cell_facts(doc, node, f_scratch, c_scratch) or_return
+		if has_f && (dcol != 0 || drow != 0) {
+			shifted_f.allocator = allocator
+			translate_shared_formula(formula, dcol, drow, &shifted_f) or_return
+			formula = string(shifted_f[:])
+		}
 		if has_c && comments != nil {
 			cp := strings.clone(comment, allocator) or_return
 			if _, aerr := append(comments, Xlsx_Write_Comment{col = col, row = row, text = cp}); aerr != nil {

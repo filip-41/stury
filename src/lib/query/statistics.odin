@@ -52,7 +52,7 @@ numbers_in :: proc(h: ^Heap, v: Value, skip_nulls := false) -> (res: Value, stat
 // The mean of the numbers of array `v`, an integer when it is one; null for none.
 @(require_results)
 mean :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
-	xs := numbers_in(h, v) or_return
+	xs := numbers_in(h, v, skip_nulls = true) or_return
 	defer release(h, xs)
 	return mean_of(h, items_of(xs))
 }
@@ -61,7 +61,7 @@ mean :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 // null for empty (or fewer than two when `sample` is true).
 @(require_results)
 variance :: proc(h: ^Heap, v: Value, sample := false) -> (res: Value, status: Status) {
-	xs := numbers_in(h, v) or_return
+	xs := numbers_in(h, v, skip_nulls = true) or_return
 	defer release(h, xs)
 	items := items_of(xs)
 	if len(items) < (2 if sample else 1) {
@@ -101,12 +101,36 @@ stddev :: proc(h: ^Heap, v: Value, sample := false) -> (res: Value, status: Stat
 	return double_value(math.sqrt(as_f64(r))), .Ok
 }
 
+// Expresses clean decimal quantiles (up to 6 fractional digits, e.g. 0.95 -> 950000/1000000) as an exact ratio
+// so linear interpolation avoids binary float drift like `9.549999999999999` for `0.95` on `1..10`.
+quantile_decimal_ratio :: proc "contextless" (p: f64) -> (num, den: u64, ok: bool) {
+	SCALE :: u64(1_000_000)
+	scaled := p * f64(SCALE)
+	rounded := math.round(scaled)
+	if math.abs(scaled - rounded) <= 1e-9 && rounded >= 0 && rounded <= f64(SCALE) {
+		return u64(rounded), SCALE, true
+	}
+	return 0, 0, false
+}
+
 // Type-7 linear interpolation quantile over a mutable non-empty slice of already-validated numbers, partitioning in place.
 @(private = "file", require_results)
 quantile_from_slice :: proc(h: ^Heap, items: []Value, p: f64) -> (res: Value, status: Status) {
 	n := len(items)
-	at := f64(n - 1) * p
-	lo, hi := int(math.floor(at)), int(math.ceil(at))
+	p_num, p_den, exact_dec := quantile_decimal_ratio(p)
+	exact_dec &&= u64(n - 1) <= max(u64) / p_den
+	lo, hi: int
+	rem: u64
+	at: f64
+	if exact_dec {
+		prod := u64(n - 1) * p_num
+		lo = int(prod / p_den)
+		rem = prod % p_den
+		hi = lo if rem == 0 else lo + 1
+	} else {
+		at = f64(n - 1) * p
+		lo, hi = int(math.floor(at)), int(math.ceil(at))
+	}
 	select_nth(h, items, lo)
 	if lo == hi {
 		return number_of(h, items[lo])
@@ -119,10 +143,20 @@ quantile_from_slice :: proc(h: ^Heap, items: []Value, p: f64) -> (res: Value, st
 		}
 	}
 	gap := num_sub(h, items[hi], items[lo]) or_return
-	part, s := num_mul(h, gap, double_value(at - f64(lo)))
-	release(h, gap)
-	if s != .Ok {
-		return NULL, s
+	part: Value
+	s: Status
+	if exact_dec {
+		scaled: Value
+		scaled, s = num_mul(h, gap, int_value(i64(rem)))
+		release(h, gap)
+		if s != .Ok { return NULL, s }
+		part, s = num_div(h, scaled, int_value(i64(p_den)))
+		release(h, scaled)
+		if s != .Ok { return NULL, s }
+	} else {
+		part, s = num_mul(h, gap, double_value(at - f64(lo)))
+		release(h, gap)
+		if s != .Ok { return NULL, s }
 	}
 	defer release(h, part)
 	return num_add(h, items[lo], part)
@@ -135,7 +169,7 @@ quantile :: proc(h: ^Heap, v: Value, p: Value) -> (res: Value, status: Status) {
 	if !is_number(p) || !(as_f64(p) >= 0 && as_f64(p) <= 1) {
 		return NULL, fail(h, .Range, .Aggregate, p, detail = "quantile")
 	}
-	xs := numbers_in(h, v) or_return
+	xs := numbers_in(h, v, skip_nulls = true) or_return
 	defer release(h, xs)
 	n := len(items_of(xs))
 	if n == 0 {

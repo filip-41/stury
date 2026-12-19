@@ -56,10 +56,33 @@ sq_uses_inputs :: proc "contextless" (p: ^Sq_Program) -> bool {
 	return false
 }
 
-sq_compile :: proc(src: string, opts := Sq_Compile_Options{}, allocator := context.allocator) -> (prog: ^Sq_Program, err: Query_Error, msg: string) {
+sq_uses_main_input :: proc "contextless" (p: ^Sq_Program) -> bool {
+	if p == nil { return true }
+	return p.plan.main.mode != .None || sq_uses_inputs(p)
+}
+
+sq_referenced_sources :: proc "contextless" (p: ^Sq_Program) -> []string {
+	return p.prog.referenced_sources if (p != nil && p.prog != nil) else nil
+}
+
+sq_has_declared_source :: proc "contextless" (p: ^Sq_Program, name: string) -> bool {
+	if p == nil || p.prog == nil { return false }
+	for d in p.prog.decls {
+		if d.kind == .Source && d.name == name { return true }
+	}
+	return false
+}
+
+sq_compile :: proc(src: string, opts := Sq_Compile_Options{}, allocator := context.allocator, err_offset: ^int = nil) -> (prog: ^Sq_Program, err: Query_Error, msg: string) {
 	inner, errs := sq.compile(src, {max_depth = opts.max_depth, shadow_policy = opts.shadow_policy, implicit_mode = opts.implicit_mode}, allocator)
 	if len(errs) > 0 {
 		first := errs[0]
+		if err_offset != nil {
+			err_offset^ = first.offset
+			out_msg := strings.clone(first.message, allocator)
+			sq.destroy_errors(errs, allocator)
+			return nil, .Bad_Option, out_msg
+		}
 		sb := strings.builder_make(allocator)
 		fmt.sbprintf(&sb, "%d:%d: %s", first.line, first.col, first.message)
 		sq.destroy_errors(errs, allocator)

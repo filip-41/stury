@@ -218,7 +218,7 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 			return e, fr, true
 		}
 	case .Bstury:
-		if _, perr := bstury.peek(src); perr.kind == .None {
+		if _, perr := bstury.peek_prefix(src); perr.kind == .None {
 			return entry_of_detect(.Bstury, .Concatenated)
 		}
 	case .None:
@@ -312,6 +312,13 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 	}
 	if looks_like_dotenv(src[p:]) && dotenv.validate(src, .Dotenv, {}, allocator) == nil {
 		return entry_of_detect(.Dotenv, .Single)
+	}
+
+	yaml_body := skip_leading_hash_lines(src[p:])
+	if len(yaml_body) > 0 && (looks_like_yaml_marker(yaml_body) || probe_looks_like_kv_line(yaml_body, toml = false) || probe_looks_like_yaml_seq(yaml_body)) {
+		if yaml.validate(src, .Yaml_1_2, {}, allocator) == nil {
+			return entry_of_detect(.Yaml, yaml_framing(src, allocator))
+		}
 	}
 
 	if dsv_id, hit := detect_dsv_spec(src[p:]); hit {
@@ -1171,7 +1178,7 @@ probe_content_format :: proc(src: []u8, allocator := context.allocator) -> (entr
 	// 0. Binary containers (`BSTURY\r\n` and spreadsheet ZIP `PK\x03\x04`).
 	switch detect_binary_magic(src) {
 	case .Bstury:
-		if _, perr := bstury.peek(src); perr.kind == .None {
+		if _, perr := bstury.peek_prefix(src); perr.kind == .None {
 			return entry_of_detect(.Bstury, .Concatenated)
 		}
 	case .Zip:
@@ -1226,10 +1233,51 @@ probe_content_format :: proc(src: []u8, allocator := context.allocator) -> (entr
 		if first == '[' && (json.validate(win, .Json, {}, allocator) == nil || valid_json_records(cand, .Lines, .Json, allocator)) {
 			return {}, .Single, false
 		}
-		if e, fr, hit := detect_toml(cand, allocator); hit {
-			return e, fr, true
+		// Prefer dotenv for `export KEY=...` lines (invalid in TOML).
+		if !probe_looks_like_toml_section(body) {
+			if e, fr, hit := detect_toml(cand, allocator); hit {
+				return e, fr, true
+			}
+			// 4. `KEY=value` / `export KEY=value` -> Dotenv candidate (when TOML rejects unquoted values).
+			if probe_looks_like_dotenv_line(body) && dotenv.validate(cand, .Dotenv, {}, allocator) == nil {
+				return entry_of_detect(.Dotenv, .Single)
+			}
+		} else {
+			if e, fr, hit := detect_toml(cand, allocator); hit {
+				return e, fr, true
+			}
+		}
+	} else if probe_looks_like_dotenv_line(body) {
+		cand := probe_trim_last_nl(win, p + 1) if truncated else win
+		if dotenv.validate(cand, .Dotenv, {}, allocator) == nil {
+			return entry_of_detect(.Dotenv, .Single)
 		}
 	}
 
 	return {}, .Single, false
+}
+
+@(private = "file")
+probe_looks_like_dotenv_line :: proc "contextless" (b: []u8) -> bool {
+	if len(b) < 2 { return false }
+	i := 0
+	if len(b) >= 7 && string(b[:6]) == "export" && (b[6] == ' ' || b[6] == '\t') {
+		i = 7
+		for i < len(b) && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+	}
+	if i >= len(b) { return false }
+	c0 := b[i]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') {
+		return false
+	}
+	i += 1
+	for i < len(b) {
+		c := b[i]
+		if c == '=' { return true }
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
+			return false
+		}
+		i += 1
+	}
+	return false
 }

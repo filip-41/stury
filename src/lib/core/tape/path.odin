@@ -227,6 +227,7 @@ Node_Path_Kind :: enum u8 {
 // `key_lo` and `key_len` slice `Node_Path.text` for `.Key`, `.Text`, and `.Attribute` steps.
 Node_Path_Seg :: struct {
 	kind:           Node_Path_Kind,
+	default_ns:     bool, // unprefixed XML element in a non-empty default namespace
 	key_lo:         u32,
 	key_len:        u32,
 	index:          int, // 0-based array index for `.Index`
@@ -442,8 +443,20 @@ node_path :: proc(doc: ^Document, target: Node_Index, out: ^Node_Path, allocator
 								sk = node_after(doc, sv)
 							}
 						}
+						is_def_ns := false
+						if doc.ext != nil && (doc.format == nil || (doc.format.name != "html" && doc.format.name != "html:fragment")) {
+							if ns_uri, np := namespace(doc, v); np == .Found && len(ns_uri) > 0 {
+								key_s := string(out.text[lo : lo + n])
+								has_colon := false
+								for b in transmute([]u8)key_s {
+									if b == ':' { has_colon = true; break }
+								}
+								is_def_ns = !has_colon
+							}
+						}
 						append(&out.segs, Node_Path_Seg{
 							kind           = .Key,
+							default_ns     = is_def_ns,
 							key_lo         = lo,
 							key_len        = n,
 							same_key_index = same_idx,

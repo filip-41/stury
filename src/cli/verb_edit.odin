@@ -194,9 +194,15 @@ edit_build_doc :: proc(
 @(private)
 edit_options_for_spec :: proc "contextless" (o: ^Options, sp: engine.Spec) -> engine.Edit_Options {
 	eopts := edit_options_of(o)
-	if out_ydialect, out_yset := effective_out_yaml_schema(o); out_yset {
-		if es, ok_e := engine.entry_of_spec(sp); ok_e && es.family == .Yaml {
-			eopts.format = tape.Yaml_Options{dialect = out_ydialect}
+	if es, ok_e := engine.entry_of_spec(sp); ok_e {
+		if es.family == .Yaml {
+			if out_ydialect, out_yset := effective_out_yaml_schema(o); out_yset {
+				eopts.format = tape.Yaml_Options{dialect = out_ydialect}
+			}
+		} else if es.family == .Xml {
+			eopts.tolerate = o.xml_tolerate
+		} else if es.family == .Json {
+			eopts.tolerate = o.json_tolerate
 		}
 	}
 	return eopts
@@ -1245,6 +1251,8 @@ edit_handle_jq_end :: proc(
 			})
 		} else if is_budget {
 			fmt.wprintf(stderr_w, "stury: budget exceeded (%s): %s%s\n", display, msg, budget_flag_hint(o.budget, msg))
+		} else if o.patch_file != "" || o.merge_patch_file != "" {
+			fmt.wprintf(stderr_w, "stury: patch error (at %s): %s\n", display, msg)
 		} else {
 			fmt.wprintf(stderr_w, "jq: error (at %s): %s\n", display, msg)
 		}

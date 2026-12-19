@@ -270,12 +270,34 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	defer if !fast_exit { input_view_release(&vb) }
 	src_a, src_b := va.data, vb.data
 	if !explicit_a {
-		sp_a, fr_a, _ = resolve_input_spec(&file_oa, path_a, src_a, alloc)
-		ea, _ = engine.entry_of_spec(sp_a)
+		if is_markdown_path(path_a) {
+			if fm, fm_ok := detect_markdown_frontmatter(src_a); fm_ok {
+				src_a = src_a[fm.fm_lo:fm.fm_hi]
+				sp_a, fr_a = engine.spec_of_id(.Toml_1_0 if fm.kind == .Toml else .Yaml), .Single
+				ea, _ = engine.entry_of_spec(sp_a)
+			} else {
+				sp_a, fr_a, _ = resolve_input_spec(&file_oa, path_a, src_a, alloc)
+				ea, _ = engine.entry_of_spec(sp_a)
+			}
+		} else {
+			sp_a, fr_a, _ = resolve_input_spec(&file_oa, path_a, src_a, alloc)
+			ea, _ = engine.entry_of_spec(sp_a)
+		}
 	}
 	if !explicit_b {
-		sp_b, fr_b, _ = resolve_input_spec(&file_ob, path_b, src_b, alloc)
-		eb, _ = engine.entry_of_spec(sp_b)
+		if is_markdown_path(path_b) {
+			if fm, fm_ok := detect_markdown_frontmatter(src_b); fm_ok {
+				src_b = src_b[fm.fm_lo:fm.fm_hi]
+				sp_b, fr_b = engine.spec_of_id(.Toml_1_0 if fm.kind == .Toml else .Yaml), .Single
+				eb, _ = engine.entry_of_spec(sp_b)
+			} else {
+				sp_b, fr_b, _ = resolve_input_spec(&file_ob, path_b, src_b, alloc)
+				eb, _ = engine.entry_of_spec(sp_b)
+			}
+		} else {
+			sp_b, fr_b, _ = resolve_input_spec(&file_ob, path_b, src_b, alloc)
+			eb, _ = engine.entry_of_spec(sp_b)
+		}
 	}
 
 	// Sheet-to-sheet diff without an explicit per-side sheet selector diffs all worksheets
@@ -324,7 +346,24 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 			return EXIT_OK
 		}
 		any_ops := false
+		warned_attrs := false
 		for i in 0 ..< len(ads) {
+			if markup_attrs && !warned_attrs {
+				adopts := dopts
+				adopts.attributes = true
+				if adiff, aderr := engine.diff_documents(&ads[i], &bds[i], adopts, alloc); aderr == nil {
+					defer engine.destroy_diff_result(&adiff)
+					for ch in adiff.changes {
+						if ch.fact_kind == .Attribute {
+							warned_attrs = true
+							if stderr_w.procedure != nil {
+								fmt.wprintln(stderr_w, "stury: warning: XML/HTML attributes differ; RFC 6902 JSON Patch cannot represent attribute changes")
+							}
+							break
+						}
+					}
+				}
+			}
 			patch, perr := engine.diff_to_patch(&ads[i], &bds[i], dopts, alloc)
 			if perr != nil { return EXIT_RUNTIME }
 			if patch.too_deep {

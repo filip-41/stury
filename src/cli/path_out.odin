@@ -201,7 +201,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 			case .Key:
 				k := tape.node_path_seg_key(path, seg)
 				strings.write_byte(b, '/')
-				if is_xpath_qname(k) {
+				if is_xpath_qname(k) && !seg.default_ns {
 					strings.write_string(b, k)
 				} else {
 					strings.write_string(b, "*[local-name()=")

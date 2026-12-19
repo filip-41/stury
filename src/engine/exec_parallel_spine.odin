@@ -61,7 +61,8 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 	}
 
 	can_par_each := can_parallel_eval(opts.workers.init != nil, opts.eval_each_ctx, true, opts.eval_ctx_thread_safe)
-	if .Coarse_Spine_Json in dec.entry.caps && opts.read.pieces == nil && opts.read.tolerate == {} && opts.read.budget == {} &&
+	coarse_budget_ok := opts.read.budget.steps == 0 && opts.read.budget.nodes == 0 && opts.read.budget.depth == 0 && opts.read.budget.expansion == 0 && (opts.read.budget.memory == 0 || opts.read.budget.memory >= 16 << 20)
+	if .Coarse_Spine_Json in dec.entry.caps && opts.read.pieces == nil && opts.read.tolerate == {} && coarse_budget_ok &&
 	   len(src) >= max(SPINE_PARALLEL_FROM, 4096) && (can_par_each || is_count) && opts.workers.merge == nil {
 		if cres, handled := exec_spine_coarse_parallel(plan, dec, src, opts, is_length, is_count, is_gather, gather_cb); handled {
 			return cres

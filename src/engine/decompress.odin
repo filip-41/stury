@@ -226,7 +226,7 @@ decompress_into :: proc(
 		if derr != nil {
 			mapped, msg := map_stdlib_compress_error(derr, comp)
 			if mapped == .Limit_Exceeded && msg == "" && ratio_limited {
-				msg = "compressed input exceeds default expansion ratio limit"
+				msg = "compressed input exceeds default 100x expansion ratio limit (pass --expansion-limit to raise)"
 			}
 			set_detail(detail, msg)
 			return mapped
@@ -251,7 +251,7 @@ decompress_into :: proc(
 			return .None
 		case .Output_Limit_Exceeded:
 			if ratio_limited {
-				set_detail(detail, "compressed input exceeds default expansion ratio limit")
+				set_detail(detail, "compressed input exceeds default 100x expansion ratio limit (pass --expansion-limit to raise)")
 			}
 			return .Limit_Exceeded
 		case .Window_Too_Large:
@@ -292,7 +292,7 @@ decompress_into :: proc(
 			return .None
 		case .Output_Limit_Exceeded:
 			if ratio_limited {
-				set_detail(detail, "compressed input exceeds default expansion ratio limit")
+				set_detail(detail, "compressed input exceeds default 100x expansion ratio limit (pass --expansion-limit to raise)")
 			}
 			return .Limit_Exceeded
 		case .Out_Of_Memory:

@@ -112,11 +112,16 @@ run_config :: proc(
 			}
 			return EXIT_USAGE
 		}
-		if cfg.check.has_baseline && !os.exists(cfg.check.baseline) {
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: config error: baseline file %q not found (resolved to %s)\n", cfg.check.baseline_raw, cfg.check.baseline)
+		if cfg.check.has_baseline {
+			if !os.exists(cfg.check.baseline) {
+				if stderr_w.procedure != nil {
+					fmt.wprintf(stderr_w, "stury: config error: baseline file %q not found (resolved to %s)\n", cfg.check.baseline_raw, cfg.check.baseline)
+				}
+				return EXIT_USAGE
 			}
-			return EXIT_USAGE
+			bl, ok_bl, has_bl := baseline_load(cfg.check.baseline, false, stderr_w, alloc)
+			if has_bl { baseline_destroy(&bl) }
+			if !ok_bl { return EXIT_USAGE }
 		}
 		cache: Schema_Cache
 		schema_cache_init(&cache, alloc)

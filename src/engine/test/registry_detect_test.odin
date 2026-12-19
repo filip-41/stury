@@ -427,10 +427,13 @@ detect_content_all_formats_and_framings :: proc(t: ^testing.T) {
 	testing.expect_value(t, ec.id, engine.Format_Id.Cbor)
 	testing.expect_value(t, frc, engine.Framing.Concatenated)
 
-	// Multi-line delimiter-free prose/YAML must NOT be misclassified as `.Csv`.
+	// Plain YAML mappings are detected as `.Yaml` (not misclassified as `.Csv`), while plain prose stays unknown.
 	yaml_like := transmute([]u8)string("name: stury\nversion: 2\nnote: multi-line without commas or tabs\n")
-	_, _, yaml_ok := engine.detect_format(yaml_like)
-	testing.expect(t, !yaml_ok)
+	yaml_e, _, yaml_ok := engine.detect_format(yaml_like)
+	testing.expect(t, yaml_ok && yaml_e.id == .Yaml)
+	prose_like := transmute([]u8)string("plain multi-line prose\nwithout delimiters or colons\n")
+	_, _, prose_ok := engine.detect_format(prose_like)
+	testing.expect(t, !prose_ok)
 
 	// >= 513 consecutive UTF-8 continuation bytes (`0x80` = empty CBOR array) must be flagged non-UTF8 and detected as CBOR sequence!
 	long_cbor: [520]u8

@@ -345,7 +345,7 @@ SERVE_SHEET_FIELDS := [?]Serve_Field_Bit{
 	{"no_header",          1 << 10},
 }
 
-// Parses optional spreadsheet request fields shared across `query`, `check`, and `convert`.
+// Parses optional spreadsheet request fields shared across `query`, `check`, and `fmt`.
 // Returns `(matched, ok)`: when `matched && !ok`, an error response was already sent.
 @(private, optimization_mode = "favor_size")
 serve_try_parse_sheet_field :: proc(
@@ -827,11 +827,14 @@ build_collected_json_doc :: proc(
 ) -> (doc: tape.Document, err: tape.Error) {
 	arr, aerr := make([]u8, len(items_buf) + 2, balloc)
 	if aerr != nil { return {}, aerr }
-	defer delete(arr, balloc)
 	arr[0] = '['
 	copy(arr[1:], items_buf)
 	arr[len(arr) - 1] = ']'
-	return engine.build(arr, engine.spec_of_id(.Json), {budget = budget}, balloc)
+	doc, err = engine.build(arr, engine.spec_of_id(.Json), {budget = budget}, balloc)
+	if err != nil || !tape.adopt_src(&doc, arr) {
+		delete(arr, balloc)
+	}
+	return doc, err
 }
 
 // Renders a collected-items array document to a non-JSON target (`to_render` or `to_spec`),

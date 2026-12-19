@@ -152,6 +152,8 @@ Options :: struct {
 	budget:  tape.Budget,
 	// Format-specific options (e.g. `tape.Yaml_Options` for YAML commit dialect).
 	format:  tape.Format_Options,
+	// Format tolerances forwarded into post-commit verification (e.g. XML `.Unread_Entities`).
+	tolerate: tape.Tolerances,
 	// Target format handle when committing to a sibling spec (e.g., JSON -> JSONC or JSON5). Nil uses `base.format`.
 	target:  ^tape.Format,
 	// Default indentation width for reflowed or newly inserted multiline values when no neighbour shows one (1..=8; 0 or > 8 defaults to 2).

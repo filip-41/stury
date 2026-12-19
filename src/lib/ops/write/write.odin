@@ -19,6 +19,7 @@ Options :: struct {
 	framing:     Record_Framing,    // record framing for root values (`.Lines` = NDJSON, `.Seq` = RFC 7464)
 	grow_header: bool,              // buffer streaming delimited rows to emit the union of all keys as header at end
 	jcs:         bool,              // canonical RFC 8785 JSON Serialization (JSON only)
+	non_finite:  bool,              // allow non-finite floats in JSON output (NaN -> null, ±Inf -> ±max f64)
 }
 
 when size_of(int) == 8 {

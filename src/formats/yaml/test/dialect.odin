@@ -719,7 +719,7 @@ dialect_edit_and_unspellable_edges :: proc(t: ^testing.T) {
 	mov: yaml.Overlay
 	testing.expect_value(t, yaml.edit_init(&mov, &mf_doc), nil)
 	defer yaml.edit_destroy(&mov)
-	_, mserr := edit.set_path(&mov, {tape.Name("host"), tape.Name("a")}, edit.val_string("3"))
+	_, mserr := edit.set_path(&mov, {tape.Name("host"), tape.Name("k")}, edit.val_string("3"))
 	testing.expect_value(t, mserr, nil)
 	_, mcerr := yaml.commit(&mov, .Yaml_Merge, {format = tape.Yaml_Options{dialect = .Failsafe}}, context.allocator)
 	mref, is_mref := mcerr.(edit.Refusal)

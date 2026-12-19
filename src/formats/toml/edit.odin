@@ -266,6 +266,11 @@ toml_spell_value :: proc(
 		case .Float:
 			if fn, ok := spell.put_f64(&nbuf[0], n.val.f); ok {
 				append(out, ..nbuf[:fn]) or_return
+				has_dot_or_exp := false
+				for ch in nbuf[:fn] {
+					if ch == '.' || ch == 'e' || ch == 'E' { has_dot_or_exp = true; break }
+				}
+				if !has_dot_or_exp { append(out, ".0") or_return }
 				return nil
 			}
 			append(out, "nan" if n.val.f != n.val.f else ("inf" if n.val.f > 0 else "-inf")) or_return

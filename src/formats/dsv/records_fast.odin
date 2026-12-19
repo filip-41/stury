@@ -18,7 +18,7 @@ FAST_STACK_COLS :: 64
 @(private = "file")
 can_fast_records :: #force_inline proc "contextless" (r: ^Records, read: tape.Read_Options) -> bool {
 	return r.opts.pieces == nil &&
-		r.opts.budget.memory == 0 &&
+		(r.opts.budget.memory == 0 || r.opts.budget.memory >= 1 << 20) &&
 		r.opts.budget.nodes == 0 &&
 		r.opts.budget.steps == 0 &&
 		r.p.limit >= RECORD_DEPTH &&

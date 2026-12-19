@@ -474,7 +474,7 @@ exec_fold_json_parallel :: proc(
 		delete(slots, opts.allocator)
 	}
 
-	use_arena := ro.budget.memory == 0 && hook.allocator_has_free(opts.allocator)
+	use_arena := (ro.budget.memory == 0 || ro.budget.memory >= 16 << 20) && hook.allocator_has_free(opts.allocator)
 	track_stats := opts.stats != nil
 	job := Fold_Par_Job{
 		fold        = fold,

@@ -557,13 +557,13 @@ stream_errors_all_corrupt_exit_status :: proc(t: ^testing.T) {
 		err_sub:     string,
 	}
 	for ec in ([?]Err_Case{
-		{{"--stream-errors", "-c", "."}, "x", 2, nil, "", "", "--stream-errors requires --stream"},
+		{{"--stream-errors", "-c", "."}, "x", 5, nil, "Invalid numeric literal", "", ""},
 		{{"--stream", "--stream-errors", "-c", "."}, "x", 5, nil, "Invalid numeric literal", "", ""},
 		{{"--stream", "--stream-errors", "-s", "-c", "."}, "x", 5, nil, "Invalid numeric literal", "", ""},
 		{{"--stream", "--stream-errors", "-c", "."}, "[1,x]", 0, nil, `[[0],1]`, "Invalid numeric literal", ""},
 		{{"--stream", "--stream-errors", "-c", "."}, "", 0, "", "", "", ""},
 		{{"--from", "yaml", "--stream", "--stream-errors", "--dups", "refuse", "-c", "."}, "a: 1\na: 2\n", 5, nil, "Duplicate key", "", ""},
-		{{"--from", "ndjson", "--stream-errors", "-c", "."}, "{\"a\":1}\nxx\n{\"a\":2}\n", 2, nil, "", "", "--stream-errors requires --stream"},
+		{{"--from", "ndjson", "--stream-errors", "-c", "."}, "{\"a\":1}\nxx\n{\"a\":2}\n", 0, nil, `[["a"],1]`, "Invalid numeric literal", ""},
 		{{"--stream", "--stream-errors", "--skip-bad", "-c", "."}, "x", 2, nil, "", "", "cannot be combined with --skip-bad"},
 		{{"--seq", "--stream", "--stream-errors", "-c", "."}, "\x1e{\"a\":1}\n{\"a\":2}\n", 0, nil, `[["a"],1]`, "", ""},
 	}) {

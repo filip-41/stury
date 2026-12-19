@@ -65,11 +65,20 @@ infer_merge_number :: #force_inline proc(
 	col: ^Col_Infer,
 ) -> Write_Error {
 	cur := col.num
+	is_dsv := doc.format != nil && doc.format.options == .Dsv
 	if intrinsics.expect(cur == .None && col.seen, false) {
+		if is_dsv {
+			col.phys, col.is_utf8, col.num, col.date_kind, col.time_utc, col.seen = .Byte_Array, true, .None, .None, false, true
+			return nil
+		}
 		return ops_write.Refused{val, .No_Spelling}
 	}
 	next, ok := tape.widen_number_node(cur, doc, src, val, t, fast_text_num)
 	if intrinsics.expect(!ok, false) {
+		if is_dsv {
+			col.phys, col.is_utf8, col.num, col.date_kind, col.time_utc, col.seen = .Byte_Array, true, .None, .None, false, true
+			return nil
+		}
 		return ops_write.Refused{val, .No_Spelling}
 	}
 	if intrinsics.expect(next != cur, false) {
@@ -91,6 +100,7 @@ infer_cell :: #force_inline proc(
 	text_scratch: ^[dynamic]u8,
 	has_nested: ^bool,
 ) -> Write_Error {
+	is_dsv := doc.format != nil && doc.format.options == .Dsv
 	#partial switch t.kind {
 	case .Null:
 		col.nullable = true
@@ -98,7 +108,11 @@ infer_cell :: #force_inline proc(
 		if !col.seen {
 			col.phys, col.seen = .Boolean, true
 		} else if col.phys != .Boolean {
-			return ops_write.Refused{val, .No_Spelling}
+			if is_dsv {
+				col.phys, col.is_utf8, col.num, col.date_kind, col.time_utc = .Byte_Array, true, .None, .None, false
+			} else {
+				return ops_write.Refused{val, .No_Spelling}
+			}
 		}
 	case .Number:
 		return infer_merge_number(doc, src, val, t, fast_text_num, col)
@@ -113,7 +127,11 @@ infer_cell :: #force_inline proc(
 				}
 			}
 		} else if col.phys != .Byte_Array || !col.is_utf8 {
-			return ops_write.Refused{val, .No_Spelling}
+			if is_dsv {
+				col.phys, col.is_utf8, col.num, col.date_kind, col.time_utc = .Byte_Array, true, .None, .None, false
+			} else {
+				return ops_write.Refused{val, .No_Spelling}
+			}
 		} else if col.date_kind != .None {
 			if .Dates not_in doc.flags {
 				col.date_kind = .None

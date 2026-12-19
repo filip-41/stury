@@ -236,6 +236,7 @@ Named_Window :: struct {
 Win_Call_Spec :: struct {
 	args:        []^Expr,
 	over:        ^Window_Spec,
+	filter:      ^Expr,
 	func_kind:   Func_Kind,
 	star:        bool,
 	is_distinct: bool,
@@ -252,6 +253,11 @@ Agg_Kind :: enum u8 {
 	Array_Agg,
 	String_Agg,
 	Median,
+	Stddev_Samp,
+	Stddev_Pop,
+	Var_Samp,
+	Var_Pop,
+	Quantile,
 }
 
 @(private)
@@ -275,7 +281,8 @@ Set_Branch :: struct {
 Agg_Spec :: struct {
 	kind:        Agg_Kind,
 	arg:         ^Expr, // nil for `.Count_Star`
-	delim:       ^Expr, // delimiter expr for `.String_Agg`
+	delim:       ^Expr, // delimiter expr for `.String_Agg` or quantile `p` expr for `.Quantile`
+	filter:      ^Expr, // optional `FILTER (WHERE <expr>)` predicate
 	is_distinct: bool,
 }
 
@@ -416,8 +423,11 @@ Func_Kind :: enum u8 {
 	Json_Keys,
 	Array_Contains,
 	// Date / time (ISO-8601 UTC, zero OS calls)
+	Date,
 	Date_Part,
 	Date_Trunc,
+	Date_Diff,
+	Strftime,
 	Epoch_Seconds,
 	To_Timestamp,
 	// Aggregates (contiguous range checked by `is_agg_func`)
@@ -429,6 +439,11 @@ Func_Kind :: enum u8 {
 	Array_Agg,
 	String_Agg,
 	Median,
+	Stddev_Samp,
+	Stddev_Pop,
+	Var_Samp,
+	Var_Pop,
+	Quantile,
 	// Window-only functions (contiguous range checked by `is_window_only_func`)
 	Row_Number,
 	Rank,
@@ -503,6 +518,7 @@ Expr :: struct {
 	is_distinct:      bool,          // `.Call` (`COUNT(DISTINCT x)`, `ARRAY_AGG(DISTINCT x)`, `STRING_AGG(DISTINCT x, ',')`)
 	star:             bool,          // `.Call` (`COUNT(*)`)
 	agg_idx:          int,           // `.Call` index into `Select_Stmt.aggregates` (-1 if scalar/window)
+	filter:           ^Expr,         // `.Call` optional `FILTER (WHERE <expr>)` predicate
 	over:             ^Window_Spec,  // `.Call` non-nil when `OVER (...)` is attached
 	win_idx:          int,           // `.Call` index into `Select_Stmt.windows` (-1 if not window)
 	embed_idx:        int,           // `.Embed`, `.Array_Embed`, `.Exists_Embed` index into `Program.embeds`
@@ -565,7 +581,7 @@ plan_for_framing :: proc "contextless" (prog: ^Program, is_framed: bool) -> ^que
 
 @(private)
 is_agg_func :: #force_inline proc "contextless" (k: Func_Kind) -> bool {
-	return k >= .Count && k <= .Median
+	return k >= .Count && k <= .Quantile
 }
 
 @(private)
@@ -646,6 +662,7 @@ expr_any :: proc(
 		for arg in e.list {
 			if expr_any(arg, pred, ctx, max_depth, on_depth, depth + 1) { return true }
 		}
+		if e.filter != nil && expr_any(e.filter, pred, ctx, max_depth, on_depth, depth + 1) { return true }
 		if e.over != nil {
 			for pe in e.over.partition_by {
 				if expr_any(pe, pred, ctx, max_depth, on_depth, depth + 1) { return true }

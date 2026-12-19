@@ -228,6 +228,9 @@ error_message_parts :: proc "contextless" (e: Check_Error) -> (prefix, detail: s
 		}
 		return "value did not match any branch of anyOf; closest: ", e.expected, false
 	}
+	if e.kind == .Not_Allowed && e.keyword == "sequence" && e.expected != "" {
+		return "expected element", e.expected, true
+	}
 	if e.kind == .Not_Allowed && e.keyword == "check" && e.expected != "" {
 		return "check constraint failed: ", e.expected, false
 	}

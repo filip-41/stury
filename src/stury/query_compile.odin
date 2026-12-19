@@ -1,6 +1,7 @@
 package stury
 
 import "base:runtime"
+import "core:fmt"
 import "core:strings"
 import "stury:engine"
 import "stury:lang/jq"
@@ -79,29 +80,23 @@ jq_destroy :: proc(prog: ^Jq_Program) {
 }
 
 // Formats compile errors from `jq_compile` into a single diagnostic string owned by `allocator`.
-jq_compile_error_message :: proc(errors: []jq.Compile_Error, allocator := context.allocator) -> string {
+// When `src` is provided and an error carries a byte location, prepends `line:col: ` to each located error.
+jq_compile_error_message :: proc(errors: []jq.Compile_Error, allocator := context.allocator, src := "") -> string {
 	if len(errors) == 0 {
 		return ""
 	}
-	total := 0
-	for e, i in errors {
-		add := len(e.msg) + (2 if i > 0 else 0)
-		if add > max(int) - total {
-			return ""
-		}
-		total += add
-	}
-	if total == 0 {
-		return ""
-	}
-	b, berr := strings.builder_make_len_cap(0, total, allocator)
-	if berr != nil || cap(b.buf) < total {
-		strings.builder_destroy(&b)
-		return ""
-	}
+	b := strings.builder_make(0, 128, allocator)
 	for e, i in errors {
 		if i > 0 {
 			strings.write_string(&b, "; ")
+		}
+		if len(src) > 0 && e.kind == .Located && e.loc.start >= 0 {
+			off := min(e.loc.start, len(src))
+			line, col := 1, 1
+			for j in 0 ..< off {
+				if src[j] == '\n' { line += 1; col = 1 } else { col += 1 }
+			}
+			fmt.sbprintf(&b, "%d:%d: ", line, col)
 		}
 		strings.write_string(&b, e.msg)
 	}

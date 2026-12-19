@@ -100,9 +100,9 @@ ensure_columnar_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worke
 		free(cw, balloc)
 		return false
 	}
+	cw.out_opts = o
 	if sh != nil && sh.out_schema != nil {
 		cw.out_schema = sh.out_schema
-		cw.out_opts = o
 	}
 	ex.cw = cw
 	return true
@@ -197,6 +197,11 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 	if ex.tw != nil {
 		code = finish_tab_writer(w, osink, stderr_w, alloc)
 	}
+	if flush_render && code == EXIT_OK && sh != nil && sh.o != nil && sh.o.sql && len(sh.static_tab_header) > 0 && sh.cfg != nil && sh.cfg.to_tabular && !sh.o.dsv_out.no_header && osink.total_written == 0 && !sh.static_tab_sink.header_emitted {
+		sh.static_tab_sink.header_emitted = true
+		out_stream_write(osink, sh.static_tab_header)
+	}
+	emitted_rtw_rows := ex.rtw != nil && ex.rtw.count > 0
 	if ex.rtw != nil {
 		ra := ex.rtw.allocator if ex.rtw.allocator.procedure != nil else alloc
 		if flush_render {
@@ -208,6 +213,21 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 		}
 		free(ex.rtw, ra)
 		ex.rtw = nil
+	}
+	if flush_render && code == EXIT_OK && !emitted_rtw_rows && sh != nil && sh.o != nil && sh.o.sql && sh.cfg != nil && sh.cfg.to_render == .Table && len(sh.static_tab_cols) > 0 && osink.total_written == 0 {
+		hbuf := make([dynamic]u8, 0, 128, alloc)
+		defer delete(hbuf)
+		for cname, ci in sh.static_tab_cols {
+			if ci > 0 { append(&hbuf, "  ") }
+			append(&hbuf, cname)
+		}
+		append(&hbuf, '\n')
+		for cname, ci in sh.static_tab_cols {
+			if ci > 0 { append(&hbuf, "  ") }
+			for _ in 0 ..< max(len(cname), 1) { append(&hbuf, '-') }
+		}
+		append(&hbuf, '\n')
+		out_stream_write(osink, hbuf[:])
 	}
 	if flush_columnar {
 		flush_col := flush_render && (sh == nil || sync.atomic_load(&sh.had_any_err) == 0)

@@ -399,6 +399,8 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 
 	last_activity := time.tick_now()
 
+	poll_ms := windows.DWORD(min(max(srv.request_timeout_ms / 2, u64(1)), u64(SERVE_WIN_POLL_MS))) if srv.request_timeout_ms > 0 else windows.DWORD(SERVE_WIN_POLL_MS)
+
 	for !serve_is_stopped() {
 		if !serve_loop_tick(&srv, slots, invalid_handle, &last_activity) {
 			break
@@ -407,13 +409,13 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 		if listen_h == windows.INVALID_HANDLE_VALUE {
 			listen_h, connected, connect_pending = open_next_pipe(wname_ptr, &sec.sa, connect_ev, &connect_ov)
 			if listen_h == windows.INVALID_HANDLE_VALUE {
-				time.sleep(time.Duration(SERVE_WIN_POLL_MS) * time.Millisecond)
+				time.sleep(time.Duration(poll_ms) * time.Millisecond)
 				continue
 			}
 		}
 
 		if !connected && connect_pending {
-			wr := windows.WaitForSingleObject(connect_ev, SERVE_WIN_POLL_MS)
+			wr := windows.WaitForSingleObject(connect_ev, poll_ms)
 			if wr == windows.WAIT_TIMEOUT {
 				continue
 			}

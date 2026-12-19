@@ -357,9 +357,37 @@ tab_lookup_cell :: #force_inline proc(
 	}
 	cells := min(int(rn.n) - 1, int(ec.tab_tbl.keys_n))
 	if int(col) >= cells {
-		return 0, true, false
+		// Column exists in this ragged table's schema, just absent on this narrower row -> NULL.
+		return tape.NO_NODE, true, true
 	}
 	return row_at + 1 + tape.Node_Index(col), true, true
+}
+
+@(private = "file")
+is_pos_int_col :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 || s[0] < '1' || s[0] > '9' { return false }
+	for i in 1 ..< len(s) {
+		if s[i] < '0' || s[i] > '9' { return false }
+	}
+	return true
+}
+
+@(private = "file")
+is_ragged_doc_col :: proc(ec: ^Eval_Ctx, row: query.Value, name: string, ci: bool) -> bool {
+	if row.kind != .Node { return false }
+	d := (^query.Doc_Block)(row.p)
+	if d == nil || d.doc.ext == nil { return false }
+	ext, is_tab := &d.doc.ext.format.(tape.Tabular_Ext)
+	if !is_tab || len(ext.tables) == 0 || ext.tables[0].width != 0 { return false }
+	if tab_resolve_col(&d.doc, ext.tables[0], name, ci) >= 0 {
+		return true
+	}
+	// Streamed ragged DSV records parse one row per mini-document, so an extra positional column
+	// like `"3"` on a later row may not be in an earlier narrow row's header keys yet.
+	if d.doc.format != nil && d.doc.format.options == .Dsv && is_pos_int_col(name) {
+		return true
+	}
+	return false
 }
 
 @(private = "file")
@@ -545,12 +573,16 @@ eval_path_on_row :: proc(ec: ^Eval_Ctx, row: query.Value, steps: []tape.Step, st
 				return query.NULL, false, sname if si == 0 else "", true
 			}
 			ci := si < len(step_ci) && step_ci[si]
+			is_ragged_col := si == 0 && is_ragged_doc_col(ec, cur, sname, ci)
 			mv, mfound, mok := member_lookup(ec, cur, sname, ci)
 			query.release(h, cur)
 			if !mok {
 				return query.ABSENT, false, "", false
 			}
 			if !mfound {
+				if is_ragged_col {
+					return query.NULL, true, "", true
+				}
 				return query.NULL, false, sname if si == 0 else "", true
 			}
 			cur = mv
@@ -755,9 +787,15 @@ eval_operand_borrowed :: #force_inline proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.V
 					ci := len(e.step_ci) > 0 && e.step_ci[0]
 					if cell_at, hit, tab_found := tab_lookup_cell(ec, d, row_at, name, ci); hit {
 						if !tab_found {
+							if is_ragged_doc_col(ec, row, name, ci) {
+								return query.NULL, true
+							}
 							if !ec.permissive {
 								return ec_fail_unknown_col(ec, name)
 							}
+							return query.NULL, true
+						}
+						if cell_at == tape.NO_NODE {
 							return query.NULL, true
 						}
 						return node_as_value(ec, d, cell_at, borrow = true)

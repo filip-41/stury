@@ -304,7 +304,7 @@ edit_tabular_file :: proc(
 		}
 	}
 
-	eopts := edit_options_of(o)
+	eopts := edit_options_for_spec(o, sp)
 	out_bytes, rok := edit_reconcile_bytes(o, h, ov, result_val, sp, eopts, disp, stderr_w, ci_rep, bguard, balloc, balloc, alloc)
 	if !rok { return nil, false, EXIT_RUNTIME }
 	return out_bytes, false, EXIT_OK

@@ -441,6 +441,8 @@ overlay_built :: #force_no_inline proc(h: ^Heap, v: Value) -> (res: Value, statu
 		cv := overlay_wrap_child(h, ob, m.handle, m.base_val, eh) or_return
 		if grouped {
 			if prev, ps := member(h, out, m.key); ps == .Ok && prev.kind != .Absent {
+				// Release `out`'s ref so `prev` has rc == 1 and `append_grouped` mutates in place (O(1) amortized).
+				put_key_str(h, &out, m.key, NULL) or_return
 				cv = append_grouped(h, prev, cv) or_return
 			}
 		}

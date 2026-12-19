@@ -17,6 +17,18 @@ import "stury:stury"
 
 // Finalization and error reporting.
 
+@(private = "file")
+clean_budget_msg :: proc "contextless" (msg: string, b: tape.Budget, mem_hit := false) -> string {
+	if msg != "" && msg != "Budget exceeded" && msg != "budget exceeded" {
+		return msg
+	}
+	if mem_hit { return "Exceeds the memory limit (--max-memory)" }
+	if b.steps > 0 { return "step limit exceeded" }
+	if b.nodes > 0 { return "node limit exceeded" }
+	if b.memory > 0 { return "memory limit exceeded" }
+	return "Exceeds resource limit"
+}
+
 @(private)
 finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out_Stream, stderr_w: io.Writer) -> int {
 	if osink != nil && osink.failed { return report_out_stream_error(osink, stderr_w) }
@@ -55,7 +67,7 @@ finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out
 		case .Failed, .Tainted, .Read_Error, .Write_Error, .Unsupported:
 			if stderr_w.procedure != nil {
 				if mem_hit := eval_budget_exceeded(sh); m.err_query_kind == .Exceeded || mem_hit {
-					msg := m.err_msg if m.err_msg != "" else ("Exceeds the memory limit (--max-memory)" if mem_hit else "Exceeds resource limit")
+					msg := clean_budget_msg(m.err_msg, o.budget, mem_hit)
 					fmt.wprintf(stderr_w, "stury: budget exceeded: %s%s\n", msg, budget_flag_hint(o.budget, msg))
 				} else if m.err_msg != "" {
 					prefix := "stury" if (sh.lang != .Jq || m.err_kind == .Write_Error || m.err_kind == .Read_Error) else "jq"
@@ -124,7 +136,8 @@ handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.E
 		}
 		sync.mutex_guard(&sh.merge_lock)
 		if sh.merge.err_query_kind == .Exceeded {
-			msg := sh.merge.err_msg if (sh.merge.has_err && sh.merge.err_msg != "") else "Exceeds resource limit"
+			raw_msg := sh.merge.err_msg if sh.merge.has_err else ""
+			msg := clean_budget_msg(raw_msg, o.budget)
 			fmt.wprintf(stderr_w, "stury: budget exceeded (%s): %s%s\n", file, msg, budget_flag_hint(o.budget, msg))
 			return EXIT_RUNTIME
 		}
@@ -426,7 +439,7 @@ run_query_into :: proc(
 		for f in o.files {
 			if f == "-" { has_dash_file = true; break }
 		}
-		main_reads_stdin := has_dash_file || (len(o.files) == 0 && !o.walked && !o.null_input && (!o.sql || stury.sql_uses_main_input(sql_prog)))
+		main_reads_stdin := has_dash_file || (len(o.files) == 0 && !o.walked && !o.null_input && (!o.sql || stury.sql_uses_main_input(sql_prog)) && (!o.sq || stury.sq_uses_main_input(sq_prog)))
 		if acode := load_shared_aux(sh, o, aux_plan, stderr_w, alloc, stdin_override = stdin_override, main_reads_stdin = main_reads_stdin, base_runner = base_runner, lazy_pool = &lazy_pool, has_lazy_pool = &has_lazy_pool, parallel_min_bytes = parallel_min_bytes); acode != EXIT_OK { return acode }
 		if o.sql && sh.has_aux && (sql_prog.exec_mode == .Row_Stream_With_Aux || stury.sql_is_parallel_pipeline(sql_prog)) {
 			stury.session_build_sql_join_cache(&sh.session, alloc)
@@ -467,6 +480,7 @@ run_query_into :: proc(
 	csv_hint_emitted := false
 	sql_static_num_cmp := o.sql && stury.sql_has_field_num_cmp(sql_prog)
 	sql_no_main := o.sql && !stury.sql_uses_main_input(sql_prog)
+	sq_no_main := o.sq && !stury.sq_uses_main_input(sq_prog) && len(o.files) == 0 && !o.walked && !o.slurp && !sq_prog.is_update && !sq_prog.is_check
 
 	has_cfg_rules := has_project_rules(o)
 	want_tty_hint := !o.sq && should_emit_tty_hint(o) && stderr_w.procedure != nil && len(jq_plan.contract.main.paths) > 0
@@ -475,14 +489,14 @@ run_query_into :: proc(
 	}
 	want_csv_hint := !o.sq && should_emit_tty_hint(o, csv_infer = true) && stderr_w.procedure != nil &&
 		((!o.jsonpath && !o.sql && jq.program_has_field_num_cmp(jq_prog)) || sql_static_num_cmp)
-	if o.sample > 0 && !sql_no_main {
+	if o.sample > 0 && !sql_no_main && !sq_no_main {
 		code := run_sampled_query(o, cfg, sh, worker, osink, emit, &qw, paths, stdin_override, stderr_w, alloc, &xml_sc_cache, want_csv_hint, &csv_hint_emitted, rctx)
 		if o.sql && (code == EXIT_OK || (o.exit_status && code == EXIT_FALSY)) {
 			maybe_emit_sql_csv_infer_hint(o, sh, worker, paths_any_tabular(o, paths, alloc), sql_static_num_cmp, &csv_hint_emitted, stderr_w)
 		}
 		return EXIT_USAGE if qw.write_failed else code
 	}
-	if o.each && !sql_no_main {
+	if o.each && !sql_no_main && !sq_no_main {
 		code := run_jq_each_files(o, cfg, plan_ptr, &jq_plan if (!o.jsonpath && !o.sql && !o.sq) else nil, sh, worker, osink, emit, &qw, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &xml_sc_cache, rctx)
 		if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
 		return EXIT_USAGE if qw.write_failed else code
@@ -517,7 +531,7 @@ run_query_into :: proc(
 		return finalize_shared_status(o, sh, osink, stderr_w), false
 	}
 
-	if o.null_input || sql_no_main {
+	if o.null_input || sql_no_main || sq_no_main {
 		hpaths := paths if (!o.jsonpath && !o.sql && !o.sq && (len(o.files) > 0 || o.walked)) else (STDIN_FALLBACK_PATHS[:] if (!o.jsonpath && !o.sql && !o.sq && (.Inputs in jq_plan.serial)) else nil)
 		_ = take_dropped_facts(cfg)
 		null_extra := aux_set_source_facts(sh)

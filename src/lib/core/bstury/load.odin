@@ -31,12 +31,14 @@ tape_flags_from_doc :: proc "contextless" (df: u32) -> (out: tape.Doc_Flags) {
 }
 
 // Parses and validates the 64-byte file header without allocating.
+// When `prefix_only` is true, validates magic, version, flags, framing, codec, reserved bytes,
+// and the header CRC-32C without requiring `data` to contain the full file or directory.
 @(private)
-parse_file_header :: proc "contextless" (data: []u8, lim: Load_Limits, skip_crc: bool) -> (info: File_Info, err: Error) #no_bounds_check {
+parse_file_header :: proc "contextless" (data: []u8, lim: Load_Limits, skip_crc: bool, prefix_only := false) -> (info: File_Info, err: Error) #no_bounds_check {
 	if len(data) < FILE_HEADER_SIZE {
 		return {}, ierr(.Bad_Header, "file shorter than 64 B")
 	}
-	if u64(len(data)) > lim.max_file_bytes {
+	if !prefix_only && u64(len(data)) > lim.max_file_bytes {
 		return {}, ierr(.Limit, "file_bytes")
 	}
 	if string(data[0:MAGIC_SIZE]) != MAGIC {
@@ -55,7 +57,11 @@ parse_file_header :: proc "contextless" (data: []u8, lim: Load_Limits, skip_crc:
 		return {}, ierr(.Limit, "doc_count", 12)
 	}
 	file_size := get_u64(data, 16)
-	if file_size != u64(len(data)) {
+	if prefix_only {
+		if file_size < FILE_HEADER_SIZE || file_size < u64(len(data)) {
+			return {}, ierr(.Bad_Header, "file_size mismatch", 16)
+		}
+	} else if file_size != u64(len(data)) {
 		return {}, ierr(.Bad_Header, "file_size mismatch", 16)
 	}
 	origin_fid := tape.Format_Id(get_u16(data, 24))
@@ -80,7 +86,11 @@ parse_file_header :: proc "contextless" (data: []u8, lim: Load_Limits, skip_crc:
 		}
 	}
 	dir_end := u64(FILE_HEADER_SIZE) + u64(doc_count) * DOC_DIR_ENTRY_SIZE
-	if pad8(dir_end) > u64(len(data)) {
+	if prefix_only {
+		if pad8(dir_end) > file_size {
+			return {}, ierr(.Bad_Directory, "directory past EOF", FILE_HEADER_SIZE)
+		}
+	} else if pad8(dir_end) > u64(len(data)) {
 		return {}, ierr(.Bad_Directory, "directory past EOF", FILE_HEADER_SIZE)
 	}
 	return File_Info {
@@ -92,6 +102,12 @@ parse_file_header :: proc "contextless" (data: []u8, lim: Load_Limits, skip_crc:
 		origin_framing   = Framing(framing_b),
 		codec            = Compression(codec_b),
 	}, {}
+}
+
+// Validates a `.bstury` 64-byte header on a streaming prefix without requiring the full container.
+@(require_results)
+peek_prefix :: proc "contextless" (data: []u8, lim := Load_Limits{}, skip_crc := false) -> (File_Info, Error) {
+	return parse_file_header(data, effective_limits(lim), skip_crc, prefix_only = true)
 }
 
 @(private = "file")

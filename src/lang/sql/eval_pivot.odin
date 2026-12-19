@@ -11,7 +11,7 @@ import "stury:lib/query"
 
 @(private = "file")
 pivot_agg_spec :: proc "contextless" (e: ^Expr) -> Agg_Spec {
-	spec := Agg_Spec{is_distinct = e.is_distinct}
+	spec := Agg_Spec{is_distinct = e.is_distinct, filter = e.filter}
 	#partial switch e.func_kind {
 	case .Count:
 		if e.star {
@@ -20,13 +20,18 @@ pivot_agg_spec :: proc "contextless" (e: ^Expr) -> Agg_Spec {
 			spec.kind = .Count
 			spec.arg = e.list[0]
 		}
-	case .Sum:        spec.kind, spec.arg = .Sum, e.list[0]
-	case .Avg:        spec.kind, spec.arg = .Avg, e.list[0]
-	case .Min:        spec.kind, spec.arg = .Min, e.list[0]
-	case .Max:        spec.kind, spec.arg = .Max, e.list[0]
-	case .Array_Agg:  spec.kind, spec.arg = .Array_Agg, e.list[0]
-	case .String_Agg: spec.kind, spec.arg, spec.delim = .String_Agg, e.list[0], e.list[1]
-	case .Median:     spec.kind, spec.arg = .Median, e.list[0]
+	case .Sum:         spec.kind, spec.arg = .Sum, e.list[0]
+	case .Avg:         spec.kind, spec.arg = .Avg, e.list[0]
+	case .Min:         spec.kind, spec.arg = .Min, e.list[0]
+	case .Max:         spec.kind, spec.arg = .Max, e.list[0]
+	case .Array_Agg:   spec.kind, spec.arg = .Array_Agg, e.list[0]
+	case .String_Agg:  spec.kind, spec.arg, spec.delim = .String_Agg, e.list[0], e.list[1]
+	case .Median:      spec.kind, spec.arg = .Median, e.list[0]
+	case .Stddev_Samp: spec.kind, spec.arg = .Stddev_Samp, e.list[0]
+	case .Stddev_Pop:  spec.kind, spec.arg = .Stddev_Pop, e.list[0]
+	case .Var_Samp:    spec.kind, spec.arg = .Var_Samp, e.list[0]
+	case .Var_Pop:     spec.kind, spec.arg = .Var_Pop, e.list[0]
+	case .Quantile:    spec.kind, spec.arg, spec.delim = .Quantile, e.list[0], e.list[1]
 	}
 	return spec
 }
@@ -34,14 +39,19 @@ pivot_agg_spec :: proc "contextless" (e: ^Expr) -> Agg_Spec {
 @(private = "file")
 pivot_agg_default_label :: proc "contextless" (fk: Func_Kind) -> string {
 	#partial switch fk {
-	case .Count:      return "count"
-	case .Sum:        return "sum"
-	case .Avg:        return "avg"
-	case .Min:        return "min"
-	case .Max:        return "max"
-	case .Array_Agg:  return "array_agg"
-	case .String_Agg: return "string_agg"
-	case .Median:     return "median"
+	case .Count:       return "count"
+	case .Sum:         return "sum"
+	case .Avg:         return "avg"
+	case .Min:         return "min"
+	case .Max:         return "max"
+	case .Array_Agg:   return "array_agg"
+	case .String_Agg:  return "string_agg"
+	case .Median:      return "median"
+	case .Stddev_Samp: return "stddev"
+	case .Stddev_Pop:  return "stddev_pop"
+	case .Var_Samp:    return "variance"
+	case .Var_Pop:     return "var_pop"
+	case .Quantile:    return "quantile"
 	}
 	return "agg"
 }
@@ -367,6 +377,13 @@ pivot_update_cell_aggs :: proc(
 	h := run.h
 	for ai in 0 ..< n_aggs {
 		acc := &aggs[matched_pi * n_aggs + ai]
+		if acc.spec.filter != nil {
+			fv, fok := eval_expr(&run.ec, acc.spec.filter)
+			if !fok { return run.ec.end }
+			keep := fv.kind == .True
+			query.release(h, fv)
+			if !keep { continue }
+		}
 		if acc.spec.kind == .Count_Star {
 			if uend := update_agg_acc(run, acc, query.ABSENT, query.ABSENT); uend != .Done {
 				return uend
@@ -376,14 +393,32 @@ pivot_update_cell_aggs :: proc(
 		av, aok := eval_expr(&run.ec, acc.spec.arg)
 		if !aok { return run.ec.end }
 		if acc.spec.kind != .Array_Agg && !is_sql_null(av) {
-			if (acc.spec.kind == .Sum || acc.spec.kind == .Avg || acc.spec.kind == .Median) && query.type_of(av) != .Number {
+			if (acc.spec.kind == .Sum || acc.spec.kind == .Avg || acc.spec.kind == .Median ||
+			    acc.spec.kind == .Stddev_Samp || acc.spec.kind == .Stddev_Pop ||
+			    acc.spec.kind == .Var_Samp || acc.spec.kind == .Var_Pop || acc.spec.kind == .Quantile) && query.type_of(av) != .Number {
 				query.release(h, av)
-				run.err_msg = "MEDIAN requires numeric values" if acc.spec.kind == .Median else "SUM/AVG requires numeric values"
+				run.err_msg = "numeric aggregate requires numeric values"
 				return .Failed
 			}
 		}
 		dv := query.ABSENT
-		if acc.spec.kind == .String_Agg && !is_sql_null(av) {
+		if acc.spec.kind == .Quantile && !is_sql_null(av) {
+			pval, pok := eval_expr(&run.ec, acc.spec.delim)
+			if !pok { query.release(h, av); return run.ec.end }
+			if is_sql_null(pval) || query.type_of(pval) != .Number {
+				query.release(h, pval); query.release(h, av)
+				run.err_msg = "QUANTILE requires a numeric fraction in [0, 1]"
+				return .Failed
+			}
+			pf := query.as_f64(pval)
+			query.release(h, pval)
+			if !(pf >= 0 && pf <= 1) {
+				query.release(h, av)
+				run.err_msg = "QUANTILE fraction must be between 0 and 1"
+				return .Failed
+			}
+			dv = query.double_value(pf)
+		} else if acc.spec.kind == .String_Agg && !is_sql_null(av) {
 			tv, tok := value_to_text(&run.ec, av)
 			query.release(h, av)
 			if !tok { return run.ec.end }

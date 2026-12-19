@@ -102,6 +102,13 @@ parse_workbook :: proc(src: []u8, spec: Spec, opts: Options, wb: ^Parsed_Workboo
 	}
 	apply_fill_merged(wb, sopts, opts.budget) or_return
 	apply_hidden_filters(wb, sopts) or_return
+	if sopts.header_row == 0 && (sopts.selector == .Range || sopts.selector == .Defined_Name) {
+		for &ps in wb.sheets {
+			if len(ps.rows) == 1 {
+				ps.table_no_header_row = true
+			}
+		}
+	}
 	// An explicit single-sheet read whose only sheet was skipped as hidden is refused, not emptied.
 	if !sopts.all_sheets && len(wb.sheets) == 0 {
 		return fault_at(0, .Sheet_Not_Found)

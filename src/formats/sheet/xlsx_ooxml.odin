@@ -585,6 +585,136 @@ translate_shared_formula :: proc(
 	return nil
 }
 
+// Translates relative cell references in an ODF formula (`[.B5]`, `[.B5:.D10]`, `[Sheet1.B5]`)
+// or plain A1 formula by `(dcol, drow)` into `dst`.
+@(private, require_results)
+translate_ods_formula :: proc(
+	formula: string,
+	dcol: int,
+	drow: int,
+	dst: ^[dynamic]u8,
+) -> runtime.Allocator_Error {
+	clear(dst)
+	if dcol == 0 && drow == 0 {
+		append(dst, ..transmute([]u8)formula) or_return
+		return nil
+	}
+	b := transmute([]u8)formula
+	n := len(b)
+	// If there are no `[` ODF bracketed references, translate as plain A1 formula.
+	has_bracket := false
+	for ch in b {
+		if ch == '[' { has_bracket = true; break }
+	}
+	if !has_bracket {
+		return translate_shared_formula(formula, dcol, drow, dst)
+	}
+	i := 0
+	for i < n {
+		c := b[i]
+		if c == '"' {
+			start := i
+			i += 1
+			for i < n {
+				if b[i] == '"' {
+					i += 1
+					if i < n && b[i] == '"' { i += 1; continue }
+					break
+				}
+				i += 1
+			}
+			append(dst, ..b[start:i]) or_return
+			continue
+		}
+		if c == '[' {
+			end := i + 1
+			for end < n && b[end] != ']' {
+				if b[end] == '\'' {
+					end += 1
+					for end < n {
+						if b[end] == '\'' {
+							end += 1
+							if end < n && b[end] == '\'' { end += 1; continue }
+							break
+						}
+						end += 1
+					}
+					continue
+				}
+				end += 1
+			}
+			if end < n && b[end] == ']' {
+				append(dst, '[') or_return
+				inner := b[i + 1:end]
+				// Translate `.A1` tokens inside `[...]` (separated by `:`).
+				j := 0
+				for j < len(inner) {
+					if inner[j] == '.' {
+						append(dst, '.') or_return
+						j += 1
+						rs := j
+						for j < len(inner) && inner[j] != ':' && inner[j] != ' ' {
+							j += 1
+						}
+						tok := string(inner[rs:j])
+						if col, row, col_abs, row_abs, rok := parse_a1_ref_abs(tok); rok {
+							nc := col if col_abs else col + dcol
+							nr := i64(row) if row_abs else i64(row) + i64(drow)
+							if nc < 0 || nc >= MAX_SHEET_COLS || nr < 1 || nr > i64(MAX_SHEET_ROWS) {
+								append(dst, ..transmute([]u8)string("#REF!")) or_return
+							} else {
+								if col_abs { append(dst, '$') or_return }
+								cbuf: [8]u8
+								letters := col_index_to_letters(nc, cbuf[:])
+								append(dst, ..transmute([]u8)letters) or_return
+								if row_abs { append(dst, '$') or_return }
+								rbuf: [24]u8
+								rn := spell.put_i64(raw_data(rbuf[:]), nr)
+								append(dst, ..rbuf[:rn]) or_return
+							}
+						} else {
+							append(dst, ..inner[rs:j]) or_return
+						}
+						continue
+					}
+					append(dst, inner[j]) or_return
+					j += 1
+				}
+				append(dst, ']') or_return
+				i = end + 1
+				continue
+			}
+		}
+		append(dst, c) or_return
+		i += 1
+	}
+	return nil
+}
+
+// Computes the `(dcol, drow)` shift between a cell's source worksheet coordinate (from `doc.ext.sheet`)
+// and its destination `(out_col, out_row)` during spreadsheet writing.
+@(private)
+sheet_cell_shift :: proc "contextless" (
+	sm: ^tape.Sheet_Map_View,
+	sheet_idx, ri, out_row, out_col: int,
+) -> (dcol, drow: int) {
+	if sm == nil || sheet_idx < 0 || sheet_idx >= len(sm.sheets) {
+		return 0, 0
+	}
+	e := sm.sheets[sheet_idx]
+	rnums := sm.row_nums[e.row_lo:][:e.row_n]
+	if ri >= 0 && ri < len(rnums) {
+		drow = out_row - int(rnums[ri])
+	}
+	cmap := sm.col_map[e.col_lo:][:e.col_n]
+	if out_col >= 0 && out_col < len(cmap) {
+		dcol = out_col - int(cmap[out_col])
+	} else if e.col_offset > 0 {
+		dcol = -int(e.col_offset)
+	}
+	return dcol, drow
+}
+
 // Parses a worksheet's `_rels/*.rels` XML to locate linked tables, comments, drawings, and pivot tables.
 @(private, require_results)
 xlsx_parse_sheet_rels_xml :: proc(

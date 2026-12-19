@@ -267,11 +267,11 @@ prepare_doc_streams :: proc(
 		}
 	}
 
-	// Adaptive per-stream zstd compression: skips tiny streams (< 256 B), ZIP archives, and incompressible payloads.
+	// Adaptive per-stream zstd compression: skips tiny streams (< 48 B), ZIP archives, and incompressible payloads.
 	want_zstd := opts.compression == .Zstd
 	for i in 0 ..< es.ns {
 		s := &es.streams[i]
-		if want_zstd && !s.no_compress && len(s.raw) >= ZSTD_MIN_BYTES {
+		if want_zstd && !s.no_compress && len(s.raw) >= 48 {
 			comp, cerr := zstd.compress(s.raw, zstd.Compress_Options{level = opts.compression_level, checksum = false}, allocator)
 			if cerr != .None {
 				if len(comp) > 0 { delete(comp, allocator) }
@@ -280,7 +280,7 @@ prepare_doc_streams :: proc(
 				}
 				return {}, ierr(.Compress_Failed, "zstd compress")
 			}
-			if len(comp) + 16 < len(s.raw) {
+			if len(comp) < len(s.raw) {
 				s.stored = comp
 				s.owned_stored = true
 				s.codec = .Zstd

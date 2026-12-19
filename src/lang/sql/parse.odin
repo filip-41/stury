@@ -856,6 +856,11 @@ default_col_name :: proc(item: Select_Item, idx: int, alloc: runtime.Allocator) 
 			case .Array_Agg:   return "array_agg", nil
 			case .String_Agg:  return "string_agg", nil
 			case .Median:      return "median", nil
+			case .Stddev_Samp: return "stddev", nil
+			case .Stddev_Pop:  return "stddev_pop", nil
+			case .Var_Samp:    return "variance", nil
+			case .Var_Pop:     return "var_pop", nil
+			case .Quantile:    return "quantile", nil
 			case .Row_Number:   return "row_number", nil
 			case .Rank:         return "rank", nil
 			case .Dense_Rank:   return "dense_rank", nil

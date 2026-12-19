@@ -522,8 +522,29 @@ plan_sheet_edits :: proc(
 	}
 	has_mid_delete := kept_base > 0 && elems[kept_base - 1].base_idx != kept_base - 1
 	if has_mid_delete {
-		if sm.selector != .Sheet || entry.table_target_n > 0 || len(formulas) > 0 || len(merges) > 0 || (.Skip_Hidden_Rows in sm.flags) {
-			return edit.refuse(.Bad_Order, "mid-sheet row delete is unsupported when worksheet has formulas, merges, tables, or range/hidden-row filters")
+		// Only refuse if a formula or merge overlaps or sits below the first deleted row
+		// (rows strictly above the first deleted row are never shifted by compaction).
+		first_del_row := max(u32)
+		{
+			ki := 0
+			for j in 0 ..< n_base {
+				if ki < kept_base && elems[ki].base_idx == j {
+					ki += 1
+					continue
+				}
+				if row_nums[j] < first_del_row { first_del_row = row_nums[j] }
+			}
+		}
+		has_affected_formula := false
+		for f in formulas {
+			if f.row_num >= first_del_row { has_affected_formula = true; break }
+		}
+		has_affected_merge := false
+		for m in merges {
+			if m.row_hi >= first_del_row { has_affected_merge = true; break }
+		}
+		if sm.selector != .Sheet || entry.table_target_n > 0 || has_affected_formula || has_affected_merge || (.Skip_Hidden_Rows in sm.flags) {
+			return edit.refuse(.Bad_Order, "mid-sheet row delete is unsupported when worksheet has formulas, merges, tables, or range/hidden-row filters below the deleted row")
 		}
 		plan.compact_deleted_rows = true
 	}

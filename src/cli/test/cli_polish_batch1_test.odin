@@ -414,9 +414,9 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 cli_args_mutex_each_refusal_and_check_filter_hint :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. `--args` and `--jsonargs` are mutually exclusive.
-	expect_cli(t, {"-n", "$ARGS.positional", "--args", "a", "--jsonargs", "1"}, stdin_text = "", want_code = 2, stderr_contains = "--args and --jsonargs are mutually exclusive")
-	expect_cli(t, {"-n", "$ARGS.positional", "--jsonargs", "1", "--args", "a"}, stdin_text = "", want_code = 2, stderr_contains = "--args and --jsonargs are mutually exclusive")
+	// 1. `--args` and `--jsonargs` can be mixed per positional argument (jq 1.8.2 parity).
+	expect_cli(t, {"-n", "-c", "$ARGS.positional", "--args", "a", "--jsonargs", "1"}, stdin_text = "", want_stdout = "[\"a\",1]\n")
+	expect_cli(t, {"-n", "-c", "$ARGS.positional", "--jsonargs", "1", "--args", "a"}, stdin_text = "", want_stdout = "[1,\"a\"]\n")
 
 	// 2. `--each` without `--no-filename` is refused for tabular and table/markdown renderers.
 	for to_fmt in ([3]string{"csv", "table", "markdown"}) {

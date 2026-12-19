@@ -33,9 +33,9 @@ split_sq_query_loc :: proc(msg: string) -> (q_loc, rest: string, ok: bool) {
 write_sq_runtime_error :: proc(stderr_w: io.Writer, file, msg: string) {
 	if stderr_w.procedure == nil { return }
 	if q_loc, rest, ok := split_sq_query_loc(msg); ok {
-		fmt.wprintf(stderr_w, "stury: sq error (%s, query %s): %s\n", file, q_loc, rest)
+		fmt.wprintf(stderr_w, "stury: sq error (input %s, query %s): %s\n", file, q_loc, rest)
 	} else {
-		fmt.wprintf(stderr_w, "stury: sq error (%s): %s\n", file, msg)
+		fmt.wprintf(stderr_w, "stury: sq error (input %s): %s\n", file, msg)
 	}
 }
 

@@ -40,7 +40,7 @@ write_xml_escaped :: proc(sb: ^strings.Builder, s: string, is_attr: bool) {
 
 @(private, optimization_mode = "favor_size")
 emit_junit_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
-	Case_List :: struct { head, tail, count: int }
+	Case_List :: struct { head, tail, count, err_count: int }
 
 	empty_target_idx := -1
 	for t, idx in r.targets {
@@ -83,12 +83,17 @@ emit_junit_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allo
 		cl := &lists[ci]
 		if cl.head < 0 {
 			cl.head, cl.tail = fi, fi
-			fail_cases += 1
 		} else {
 			next[cl.tail] = fi
 			cl.tail = fi
 		}
 		cl.count += 1
+		if f.level == .Error {
+			if cl.err_count == 0 {
+				fail_cases += 1
+			}
+			cl.err_count += 1
+		}
 	}
 
 	suite := r.suite_name if r.suite_name != "" else "stury"
@@ -101,6 +106,35 @@ emit_junit_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allo
 	write_xml_escaped(&sb, suite, true)
 	fmt.sbprintf(&sb, "\" tests=\"%d\" failures=\"%d\" errors=\"0\">\n", len(r.targets), fail_cases)
 	if !out_stream_write(osink, transmute([]u8)strings.to_string(sb)) { return false }
+
+	write_finding_lines :: proc(sb: ^strings.Builder, r: ^CI_Report, cl: Case_List, next: []int) {
+		for fi := cl.head; fi >= 0; fi = next[fi] {
+			if fi != cl.head { strings.write_byte(sb, '\n') }
+			f := r.findings[fi]
+			if f.file != "" {
+				write_xml_escaped(sb, f.file, false)
+				if f.line > 0 {
+					fmt.sbprintf(sb, ":%d", f.line)
+					if f.col > 0 { fmt.sbprintf(sb, ":%d", f.col) }
+				}
+				strings.write_string(sb, ": ")
+			}
+			if f.level == .Warning {
+				strings.write_string(sb, "warning: ")
+			}
+			if cl.count > 1 && f.code != "" {
+				strings.write_byte(sb, '[')
+				write_xml_escaped(sb, f.code, false)
+				strings.write_string(sb, "] ")
+			}
+			write_xml_escaped(sb, f.message, false)
+			if f.schema_path != "" {
+				strings.write_string(sb, " (schema: ")
+				write_xml_escaped(sb, f.schema_path, false)
+				strings.write_byte(sb, ')')
+			}
+		}
+	}
 
 	for c, ci in r.targets {
 		cl := lists[ci]
@@ -115,13 +149,26 @@ emit_junit_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allo
 			continue
 		}
 		strings.write_string(&sb, "\">\n")
+		if cl.err_count == 0 {
+			strings.write_string(&sb, "      <system-out>")
+			write_finding_lines(&sb, r, cl, next)
+			strings.write_string(&sb, "</system-out>\n    </testcase>\n")
+			if !out_stream_write(osink, transmute([]u8)strings.to_string(sb)) { return false }
+			continue
+		}
 		// At most 1 `<failure>` per `<testcase>` (JUnit XSD `maxOccurs="1"`).
 		first := r.findings[cl.head]
+		for fi := cl.head; fi >= 0; fi = next[fi] {
+			if r.findings[fi].level == .Error {
+				first = r.findings[fi]
+				break
+			}
+		}
 		primary_code := first.code
-		if cl.count > 1 {
+		if cl.err_count > 1 {
 			for fi := cl.head; fi >= 0; fi = next[fi] {
 				ff := r.findings[fi]
-				if ff.exit_code == EXIT_RUNTIME || ff.code == "compat.breaking" || ff.code == "compat.forward_breaking" {
+				if ff.level == .Error && (ff.exit_code == EXIT_RUNTIME || ff.code == "compat.breaking" || ff.code == "compat.forward_breaking") {
 					primary_code = ff.code
 					break
 				}
@@ -130,37 +177,15 @@ emit_junit_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allo
 		strings.write_string(&sb, "      <failure type=\"")
 		write_xml_escaped(&sb, primary_code, true)
 		strings.write_string(&sb, "\" message=\"")
-		if cl.count == 1 {
+		if cl.err_count == 1 {
 			write_xml_escaped(&sb, first.message, true)
 		} else {
-			fmt.sbprintf(&sb, "%d failures (first: ", cl.count)
+			fmt.sbprintf(&sb, "%d failures (first: ", cl.err_count)
 			write_xml_escaped(&sb, first.message, true)
 			strings.write_byte(&sb, ')')
 		}
 		strings.write_string(&sb, "\">")
-		for fi := cl.head; fi >= 0; fi = next[fi] {
-			if fi != cl.head { strings.write_byte(&sb, '\n') }
-			f := r.findings[fi]
-			if f.file != "" {
-				write_xml_escaped(&sb, f.file, false)
-				if f.line > 0 {
-					fmt.sbprintf(&sb, ":%d", f.line)
-					if f.col > 0 { fmt.sbprintf(&sb, ":%d", f.col) }
-				}
-				strings.write_string(&sb, ": ")
-			}
-			if cl.count > 1 && f.code != "" {
-				strings.write_byte(&sb, '[')
-				write_xml_escaped(&sb, f.code, false)
-				strings.write_string(&sb, "] ")
-			}
-			write_xml_escaped(&sb, f.message, false)
-			if f.schema_path != "" {
-				strings.write_string(&sb, " (schema: ")
-				write_xml_escaped(&sb, f.schema_path, false)
-				strings.write_byte(&sb, ')')
-			}
-		}
+		write_finding_lines(&sb, r, cl, next)
 		strings.write_string(&sb, "</failure>\n    </testcase>\n")
 		if !out_stream_write(osink, transmute([]u8)strings.to_string(sb)) { return false }
 	}

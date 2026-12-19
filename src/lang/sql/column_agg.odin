@@ -316,7 +316,7 @@ merge_partial_dict_acc :: proc(run: ^Run, dacc, sacc: ^Agg_Acc) -> query.Run_End
 			return detach_borrowed_scalar(h, &dacc.ext_val)
 		}
 		return .Done
-	case .Array_Agg, .String_Agg, .Median:
+	case .Array_Agg, .String_Agg, .Median, .Stddev_Samp, .Stddev_Pop, .Var_Samp, .Var_Pop, .Quantile:
 		run.err_msg = "column batch unsupported aggregate"
 		return .Failed
 	}

@@ -133,6 +133,7 @@ eval_serial_batch :: proc(
 			whole_rec_doc.partial = nil
 			doc_ptr = &whole_rec_doc
 		}
+		res.nodes += u64(len(doc_ptr.nodes))
 		if track_stats {
 			batch_nodes += u64(len(doc_ptr.nodes))
 		}
@@ -181,12 +182,14 @@ eval_serial_whole_batch :: proc(
 	res: ^Exec_Result,
 	rec_idx_bias: u64 = 0,
 	time_stages := false,
+	nodes_acc: ^u64 = nil,
 ) -> bool {
 	track_stats := opts.stats != nil
 	batch_nodes, batch_scanned, batch_matched: u64
 	defer if track_stats {
 		stats_flush(opts.stats, batch_nodes, batch_scanned, batch_matched, 0)
 	}
+	cur_ro := rec_ro
 	for r_info in out_recs {
 		if r_info.err != nil {
 			if !handle_bad_record(opts, src, r_info, res) {
@@ -196,7 +199,7 @@ eval_serial_whole_batch :: proc(
 		}
 		raw := record_slice(src, r_info)
 		t_build := stats_tick_now() if (track_stats && time_stages) else {}
-		doc, berr := build(raw, dec.spec, rec_ro, opts.allocator)
+		doc, berr := build(raw, dec.spec, cur_ro, opts.allocator)
 		if track_stats && time_stages {
 			opts.stats.parse_ms += stats_tick_ms(t_build)
 		}
@@ -210,8 +213,19 @@ eval_serial_whole_batch :: proc(
 		}
 		meta := make_record_meta(opts, rec_idx_bias + res.records, r_info, raw)
 		res.records += 1
+		dn := u64(len(doc.nodes))
+		if nodes_acc != nil {
+			nodes_acc^ += dn
+			if cur_ro.budget.nodes > 0 {
+				if dn >= u64(cur_ro.budget.nodes) {
+					cur_ro.budget.nodes = 1
+				} else {
+					cur_ro.budget.nodes -= u32(dn)
+				}
+			}
+		}
 		if track_stats {
-			batch_nodes += u64(len(doc.nodes))
+			batch_nodes += dn
 		}
 		t_eval := stats_tick_now() if (track_stats && time_stages) else {}
 		r := eval_or_emit_doc(&doc, meta, opts)
@@ -358,6 +372,11 @@ exec_records :: proc(
 	docs: [RECORD_BATCH_SIZE]tape.Document
 	scan_read := tape.Read_Options{keep_origins = dec.keep_origins}
 	track_stats := opts.stats != nil
+	node_cap := u64(ro.budget.nodes)
+	nodes_used := u64(0)
+	if node_cap > 0 || ro.budget.steps > 0 {
+		can_eval_par = false
+	}
 	for {
 		t_parse := stats_tick_now() if track_stats else {}
 		n := tape.records_scan(recs, scan_dem, out_recs[:], docs[:], scan_read, opts.allocator)
@@ -366,6 +385,31 @@ exec_records :: proc(
 		}
 		if n == 0 {
 			break
+		}
+		if node_cap > 0 {
+			hit_idx := -1
+			for bi in 0 ..< n {
+				if out_recs[bi].err != nil { continue }
+				dn := u64(len(docs[bi].nodes))
+				if dn > node_cap - min(nodes_used, node_cap) {
+					hit_idx = bi
+					break
+				}
+				nodes_used += dn
+			}
+			if hit_idx >= 0 {
+				for bi in hit_idx ..< n {
+					tape.destroy(&docs[bi])
+				}
+				if hit_idx > 0 {
+					if !eval_serial_batch(dec, src, out_recs[:hit_idx], docs[:hit_idx], !use_partial, true, &fast_buf, opts, &res) {
+						return res
+					}
+				}
+				res.err = .Read_Error
+				res.read_err = tape.Exceeded{at = out_recs[hit_idx].lo, kind = .Nodes}
+				return res
+			}
 		}
 		failed := false
 		if can_eval_par && n > 1 {
@@ -426,6 +470,11 @@ exec_records_next_whole :: proc(
 	rec_ro := ro
 	rec_ro.runner = nil
 	track_stats := opts.stats != nil
+	node_cap := u64(ro.budget.nodes)
+	nodes_used := u64(0)
+	if node_cap > 0 || ro.budget.steps > 0 {
+		can_eval_par = false
+	}
 	for {
 		t_next := stats_tick_now() if track_stats else {}
 		n := tape.records_next(recs, out_recs[:], opts.allocator)
@@ -443,7 +492,16 @@ exec_records_next_whole :: proc(
 			}
 			continue
 		}
-		if !eval_serial_whole_batch(dec, src, out_recs[:n], rec_ro, opts, &res, time_stages = true) {
+		if node_cap > 0 {
+			rem := node_cap - min(nodes_used, node_cap)
+			rec_ro.budget.nodes = u32(min(rem, u64(max(u32))))
+			if rec_ro.budget.nodes == 0 {
+				res.err = .Read_Error
+				res.read_err = tape.Exceeded{at = out_recs[0].lo, kind = .Nodes}
+				return res
+			}
+		}
+		if !eval_serial_whole_batch(dec, src, out_recs[:n], rec_ro, opts, &res, time_stages = true, nodes_acc = &nodes_used) {
 			return res
 		}
 	}

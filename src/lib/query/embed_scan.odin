@@ -619,7 +619,7 @@ scan_peg_literal :: proc "contextless" (src: string, tilde_pos: int) -> (body_lo
 		if bhi, end, ok := scan_raw_hash_close(transmute([]u8)src, body_lo, hashes); ok {
 			return body_lo, bhi, end, 0, "", true
 		}
-		return body_lo, n, n, tilde_pos, "unterminated ~peg literal", true
+		return body_lo, n, n, tilde_pos, "unterminated ~peg literal (expected closing '}#' delimiter)", true
 	}
 
 	i, depth := body_lo, 1
@@ -677,7 +677,7 @@ scan_peg_literal :: proc "contextless" (src: string, tilde_pos: int) -> (body_lo
 			i += 1
 		}
 	}
-	return body_lo, n, n, tilde_pos, "unterminated ~peg literal", true
+	return body_lo, n, n, tilde_pos, "unterminated ~peg literal (expected '}' to close grammar; use ~peg#{ ... }# for grammars containing literal braces)", true
 }
 
 @(private = "file")

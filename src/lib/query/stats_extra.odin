@@ -32,7 +32,7 @@ f64_total_less :: proc(a, b: f64) -> bool {
 }
 
 @(private = "file")
-extract_f64_slice :: proc(h: ^Heap, v: Value) -> (nums: []f64, ok: bool, status: Status) {
+extract_f64_slice :: proc(h: ^Heap, v: Value, skip_nulls := true) -> (nums: []f64, ok: bool, status: Status) {
 	if type_of(v) != .Array {
 		return nil, false, fail(h, .Types, .Iterate, v)
 	}
@@ -42,17 +42,31 @@ extract_f64_slice :: proc(h: ^Heap, v: Value) -> (nums: []f64, ok: bool, status:
 	if len(items) == 0 {
 		return nil, true, .Ok
 	}
+	count := 0
+	for it in items {
+		if skip_nulls && is_null_or_absent(it) {
+			continue
+		}
+		if !is_number(it) {
+			return nil, false, fail(h, .Types, .Aggregate, it)
+		}
+		count += 1
+	}
+	if count == 0 {
+		return nil, true, .Ok
+	}
 	alloc := heap_allocator(h)
-	out, aerr := make([]f64, len(items), alloc)
+	out, aerr := make([]f64, count, alloc)
 	if aerr != nil {
 		return nil, false, fail_memory(h)
 	}
-	for it, i in items {
-		if !is_number(it) {
-			delete(out, alloc)
-			return nil, false, fail(h, .Types, .Aggregate, it)
+	n := 0
+	for it in items {
+		if skip_nulls && is_null_or_absent(it) {
+			continue
 		}
-		out[i] = as_f64(it)
+		out[n] = as_f64(it)
+		n += 1
 	}
 	return out, true, .Ok
 }
@@ -63,6 +77,19 @@ sorted_quantile :: proc "contextless" (sorted: []f64, p: f64) -> f64 {
 	n := len(sorted)
 	if n == 1 {
 		return sorted[0]
+	}
+	if p_num, p_den, exact := quantile_decimal_ratio(p); exact && u64(n - 1) <= max(u64) / p_den {
+		prod := u64(n - 1) * p_num
+		lo := int(prod / p_den)
+		rem := prod % p_den
+		if rem == 0 || sorted[lo] == sorted[lo + 1] {
+			return sorted[lo]
+		}
+		lo_v, hi_v := sorted[lo], sorted[lo + 1]
+		if math.abs(lo_v) < 1e200 && math.abs(hi_v) < 1e200 {
+			return (lo_v * f64(p_den - rem) + hi_v * f64(rem)) / f64(p_den)
+		}
+		return lo_v + (hi_v - lo_v) * (f64(rem) / f64(p_den))
 	}
 	at := f64(n - 1) * p
 	lo := int(math.floor(at))
@@ -439,9 +466,9 @@ bivariate :: proc(h: ^Heap, xs_v, ys_v: Value, op: Bivariate_Op, skip_nulls := f
 
 	if !skip_nulls {
 		ok1, ok2: bool
-		xs, ok1 = extract_f64_slice(h, xs_v) or_return
+		xs, ok1 = extract_f64_slice(h, xs_v, skip_nulls = false) or_return
 		if !ok1 { return NULL, .Error }
-		ys, ok2 = extract_f64_slice(h, ys_v) or_return
+		ys, ok2 = extract_f64_slice(h, ys_v, skip_nulls = false) or_return
 		if !ok2 { return NULL, .Error }
 		if len(xs) != len(ys) {
 			return NULL, raise_text(h, "bivariate stats: arrays must have equal length")

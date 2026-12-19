@@ -531,7 +531,7 @@ exec_json_coarse_wave :: proc(
 		return {}, false
 	}
 	delim := u8('\n') if tf == .Lines else 0x1e
-	use_arena := ro.budget.memory == 0 && hook.allocator_has_free(opts.allocator)
+	use_arena := (ro.budget.memory == 0 || ro.budget.memory >= 16 << 20) && hook.allocator_has_free(opts.allocator)
 	release_minus := u64(1) if tf == .Seq else 0
 
 	job := Coarse_Rec_Job{

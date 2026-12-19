@@ -367,7 +367,7 @@ write_scalar_entry :: proc(
 	indent: string,
 	ascii: bool,
 ) -> Write_Error {
-	_ = config.write_comments_before(w, out, m.val_node, indent)
+	_ = config.write_comments_before(w, out, m.val_node, indent, preserve_semi = true)
 	if len(indent) > 0 {
 		put_str(out, indent)
 	}
@@ -420,7 +420,7 @@ write_scalar_entry :: proc(
 		return Refused{vn, .No_Spelling}
 	}
 
-	_ = config.write_inline_comment(w, out, vn)
+	_ = config.write_inline_comment(w, out, vn, preserve_semi = true)
 	ops_write.put_byte(out, '\n')
 	return out.err
 }
@@ -499,7 +499,7 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 	}
 
 	// Emit root leading comments.
-	if config.write_comments_before(&w, out, root, "") && (len(scalars) > 0 || len(sections) > 0) {
+	if config.write_comments_before(&w, out, root, "", preserve_semi = true) && (len(scalars) > 0 || len(sections) > 0) {
 		ops_write.put_byte(out, '\n')
 	}
 
@@ -526,11 +526,11 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 		if wrote {
 			ops_write.put_byte(out, '\n')
 		}
-		_ = config.write_comments_before(&w, out, s.val_node, "")
+		_ = config.write_comments_before(&w, out, s.val_node, "", preserve_semi = true)
 		ops_write.put_byte(out, '[')
 		put_str(out, member_name(s, root_names[:]))
 		ops_write.put_byte(out, ']')
-		_ = config.write_inline_comment(&w, out, s.val_node)
+		_ = config.write_inline_comment(&w, out, s.val_node, preserve_semi = true)
 		ops_write.put_byte(out, '\n')
 
 		for m in sec_members {
@@ -538,11 +538,11 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 				return {}, err
 			}
 		}
-		_ = config.write_foot_comments(&w, out, s.val_node, sec_indent)
+		_ = config.write_foot_comments(&w, out, s.val_node, sec_indent, preserve_semi = true)
 		wrote = true
 	}
 
-	_ = config.write_foot_comments(&w, out, root, "")
+	_ = config.write_foot_comments(&w, out, root, "", preserve_semi = true)
 
 	// Report key-attached comments and any unemitted comment placements as dropped.
 	if ops_write.tree_facts(&w) {

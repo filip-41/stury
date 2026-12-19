@@ -133,22 +133,22 @@ when size_of(rawptr) == 8 {
 MAX_C_LEN :: c.size_t(max(int) >> 1)
 
 @(private)
-c_bytes :: proc "contextless" (p: [^]u8, n: c.size_t) -> (out: []u8, ok: bool) {
+c_bytes :: proc "contextless" (p: [^]u8, n: c.size_t, allow_null := false) -> (out: []u8, ok: bool) {
 	if n > MAX_C_LEN {
 		return nil, false
 	}
+	if p == nil {
+		return nil, allow_null && n == 0
+	}
 	if n == 0 {
 		return nil, true
-	}
-	if p == nil {
-		return nil, false
 	}
 	return p[:int(n)], true
 }
 
 @(private)
-c_string :: proc "contextless" (p: [^]u8, n: c.size_t) -> (out: string, ok: bool) {
-	b, valid := c_bytes(p, n)
+c_string :: proc "contextless" (p: [^]u8, n: c.size_t, allow_null := false) -> (out: string, ok: bool) {
+	b, valid := c_bytes(p, n, allow_null = allow_null)
 	if !valid {
 		return "", false
 	}

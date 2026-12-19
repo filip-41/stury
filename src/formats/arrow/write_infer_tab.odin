@@ -39,6 +39,22 @@ infer_uniform_tabular_col :: proc(
 	}
 
 	// Fast column-major specialization based on the first non-null value kind.
+	is_dsv := doc.format != nil && doc.format.options == .Dsv
+	widen_dsv_utf8 :: proc(nodes: [^]tape.Node, dst: ^ops_write.Columnar_Node, start_k, nrows: int, start_at, stride: tape.Node_Index) -> Write_Error {
+		dst.kind, dst.seen, dst.date_kind, dst.num = .Utf8, true, .None, .None
+		cur_at := start_at
+		for j := start_k; j < nrows; j += 1 {
+			tk := nodes[cur_at].kind
+			if tk == .Null {
+				dst.nullable = true
+			} else if tk == .Array || tk == .Object || tk == .Bytes {
+				return ops_write.Refused{cur_at, .No_Spelling}
+			}
+			cur_at += stride
+		}
+		return nil
+	}
+
 	first_kind := nodes[at].kind
 	#partial switch first_kind {
 	case .String, .Plain:
@@ -68,6 +84,9 @@ infer_uniform_tabular_col :: proc(
 				k += 1
 				continue
 			}
+			if is_dsv && (tk == .Number || tk == .True || tk == .False) {
+				return widen_dsv_utf8(nodes, dst, k, nrows, at, stride)
+			}
 			return ops_write.Refused{at, .No_Spelling}
 		}
 		return nil
@@ -88,6 +107,9 @@ infer_uniform_tabular_col :: proc(
 				at += stride
 				k += 1
 				continue
+			}
+			if is_dsv && (tk == .String || tk == .Plain || tk == .Number) {
+				return widen_dsv_utf8(nodes, dst, k, nrows, at, stride)
 			}
 			return ops_write.Refused{at, .No_Spelling}
 		}
@@ -128,6 +150,10 @@ infer_uniform_tabular_col :: proc(
 				continue
 			}
 			if t.kind != .Number {
+				if is_dsv && (t.kind == .String || t.kind == .Plain || t.kind == .True || t.kind == .False) {
+					dst.nullable = nullable
+					return widen_dsv_utf8(nodes, dst, k, nrows, at, stride)
+				}
 				return ops_write.Refused{at, .No_Spelling}
 			}
 
@@ -146,6 +172,10 @@ infer_uniform_tabular_col :: proc(
 							}
 						}
 						if _, ok := tape.widen_number_node(.Float, doc, src, at, tn, true); !ok {
+							if is_dsv {
+								dst.nullable = nullable
+								return widen_dsv_utf8(nodes, dst, k, nrows, at, stride)
+							}
 							return ops_write.Refused{at, .No_Spelling}
 						}
 						at += stride
@@ -158,6 +188,10 @@ infer_uniform_tabular_col :: proc(
 						k += 1
 						continue
 					}
+					if is_dsv && (tn.kind == .String || tn.kind == .Plain || tn.kind == .True || tn.kind == .False) {
+						dst.nullable = nullable
+						return widen_dsv_utf8(nodes, dst, k, nrows, at, stride)
+					}
 					return ops_write.Refused{at, .No_Spelling}
 				}
 				break
@@ -165,6 +199,10 @@ infer_uniform_tabular_col :: proc(
 
 			next, ok := tape.widen_number_node(domain, doc, src, at, t, fast_text_num)
 			if intrinsics.expect(!ok, false) {
+				if is_dsv {
+					dst.nullable = nullable
+					return widen_dsv_utf8(nodes, dst, k, nrows, at, stride)
+				}
 				return ops_write.Refused{at, .No_Spelling}
 			}
 			domain = next

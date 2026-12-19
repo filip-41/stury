@@ -282,13 +282,16 @@ group1_and_group2_refusals_and_reflow :: proc(t: ^testing.T) {
 		testing.expectf(t, err_yes == nil, "g3 reflow %q: got %v", r.src, err_yes)
 	}
 
-	// Active `<<` merge freeze under `.Yaml_Merge` refuses without reflow and succeeds under `reflow = true`; inactive literal does not block.
-	merge_rule := Edit_Rule{src = "a: &x {k: 1}\nb:\n  <<: *x\n  l: 2\n", path = "b.l", text = "3"}
+	// Active `<<` merge: editing an own key succeeds byte-locally without reflow, while editing an inherited/merged key refuses without reflow and succeeds under `reflow = true`.
+	own_merge_rule := Edit_Rule{src = "a: &x {k: 1}\nb:\n  <<: *x\n  l: 2\n", path = "b.l", text = "3"}
+	mout_own, merr_own := run_rule(own_merge_rule, .Yaml_Merge, {reflow = false})
+	testing.expectf(t, merr_own == nil && mout_own == "a: &x {k: 1}\nb:\n  <<: *x\n  l: 3\n", "merge own-key reflow=false: %q (%v)", mout_own, merr_own)
+	merge_rule := Edit_Rule{src = "a: &x {k: 1}\nb:\n  <<: *x\n  l: 2\n", path = "b.k", text = "3"}
 	_, merr := run_rule(merge_rule, .Yaml_Merge, {reflow = false})
 	mref, mok := merr.(edit.Refusal)
-	testing.expectf(t, mok && mref.group == .Alias_Unshare && mref.kind == .Alias_Edit_Requires_Reflow, "merge reflow=false: %v", merr)
+	testing.expectf(t, mok && mref.group == .Alias_Unshare && mref.kind == .Alias_Edit_Requires_Reflow, "merge inherited reflow=false: %v", merr)
 	mout, merr2 := run_rule(merge_rule, .Yaml_Merge, {reflow = true})
-	testing.expectf(t, merr2 == nil && mout == "a: &x {k: 1}\nb:\n  <<: *x\n  l: 3\n", "merge reflow=true: %q (%v)", mout, merr2)
+	testing.expectf(t, merr2 == nil && strings.contains(mout, "k: 3"), "merge inherited reflow=true: %q (%v)", mout, merr2)
 	_, ok_lit := run_rule({src = "a: 1\nb: \"<<\"\n", path = "a", text = "2"}, .Yaml_Merge)
 	testing.expect_value(t, ok_lit, nil)
 

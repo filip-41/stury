@@ -130,7 +130,7 @@ is_digit :: #force_inline proc "contextless" (c: u8) -> bool {
 @(private)
 is_keyword :: proc "contextless" (s: string) -> bool {
 	switch s {
-	case "absent", "and", "break", "def", "else", "false", "for", "group",
+	case "absent", "and", "break", "def", "elif", "else", "false", "for", "group",
 		"if", "in", "input", "is", "let", "match", "not", "null",
 		"or", "same", "then", "true", "where", "with", "yield":
 		return true
@@ -507,6 +507,16 @@ lexer_next :: proc(l: ^Lexer) -> Token {
 			return {kind = .Ne, lo = start, hi = l.pos, newline_before = nl}
 		}
 		return lex_fail(l, "unexpected '!' (use '!=' or 'not')", start)
+
+	case '&':
+		if l.pos + 1 < n && l.src[l.pos + 1] == '&' {
+			return lex_fail(l, "unexpected '&&' (use 'and')", start)
+		}
+
+	case '|':
+		if l.pos + 1 < n && l.src[l.pos + 1] == '|' {
+			return lex_fail(l, "unexpected '||' (use 'or')", start)
+		}
 
 	case '.':
 		if l.pos + 2 < n && l.src[l.pos + 1] == '.' && l.src[l.pos + 2] == '.' {

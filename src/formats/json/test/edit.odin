@@ -185,7 +185,7 @@ json_edit_dup_keys_multi_insert_comments_and_target_override :: proc(t: ^testing
 		testing.expect(t, strings.contains(string(res.bytes), "/* keep */"))
 		testing.expect(t, !strings.contains(string(res.bytes), ","))
 	}
-	testkit.expect_edit(t, json_ops(.Json), `[1]`, `[10, 20]`, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+	testkit.expect_edit(t, json_ops(.Json), `[1]`, `[10,20]`, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
 		root_h, _ := edit.ensure_root(ov)
 		testing.expect(t, edit.del_element(ov, root_h, 0) == nil)
 		_, _ = edit.insert_element(ov, root_h, -1, edit.val_int(10))

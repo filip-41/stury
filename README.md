@@ -178,8 +178,8 @@ $ stury check --sq '
     assert on input.server.port: input.server.port < 1024 else "privileged port expected"
     warn on input.server.host: not ends_with(input.server.host, ".example") else "placeholder host"
   ' server.toml
-server.toml:3:8: error: privileged port expected
-server.toml:2:8: warning: placeholder host
+server.toml:3:8: error: privileged port expected (at /server/port)
+server.toml:2:8: warning: placeholder host (at /server/host)
 $ stury check --filter '.nmae' --schema user.schema.json      # static filter check (no input file needed)
 stury: filter error: unknown property "nmae" at .nmae; did you mean "name"?
 $ stury schema diff --compat backward v1.schema.json v2.schema.json

@@ -365,7 +365,7 @@ compile_sql_cmd :: proc(
 		max_depth         = int(o.budget.depth),
 		aux_names         = aux_names,
 		visible_vars      = vis_vars,
-		permissive        = o.null_missing_columns,
+		permissive        = o.null_missing_columns || (.Ragged in o.dsv_tolerate),
 		allow_main_tables = allow_main_tables,
 		embed             = &embed_reg,
 	}, alloc)
@@ -399,25 +399,14 @@ compile_sq_cmd :: proc(
 	} else if o.command == .Edit {
 		implicit_mode = .Update
 	}
+	sq_err_off := 0
 	p, cerr, cmsg := stury.sq_compile(sq_src, {
 		max_depth     = int(o.budget.depth),
 		shadow_policy = o.sq_shadowing_keywords,
 		implicit_mode = implicit_mode,
-	}, alloc)
+	}, alloc, err_offset = &sq_err_off)
 	if cerr != .None {
-		if ci_rep != nil {
-			_ = ci_report_push(ci_rep, {
-				code       = "filter.compile",
-				rule_name  = "Filter compile error",
-				level      = .Error,
-				file       = sq_disp,
-				detail_key = cmsg,
-				message    = cmsg,
-				exit_code  = EXIT_COMPILE,
-			})
-		} else if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: sq error (%s): %s\n", sq_disp, cmsg)
-		}
+		report_filter_compile_err(ci_rep, stderr_w, "stury: sq error", sq_disp, sq_src, sq_err_off, cmsg)
 		if cmsg != "" { delete(cmsg, alloc) }
 		stury.sq_destroy(p)
 		return nil, false, EXIT_COMPILE
@@ -428,6 +417,16 @@ compile_sq_cmd :: proc(
 		}
 		if stury.sq_uses_inputs(p) && !o.slurp && !o.null_input {
 			fmt.wprintf(stderr_w, "stury: sq warning (%s): 'inputs' is empty without -s/--slurp\n", sq_disp)
+		}
+		for src_name in stury.sq_referenced_sources(p) {
+			if stury.sq_has_declared_source(p, src_name) { continue }
+			found_with := false
+			for ws in o.with_sources {
+				if ws.name == src_name { found_with = true; break }
+			}
+			if !found_with {
+				fmt.wprintf(stderr_w, "stury: sq warning (%s): unknown source 'sources.%s' (not declared with 'source' or '--with')\n", sq_disp, src_name)
+			}
 		}
 	}
 	return p, true, EXIT_OK
@@ -441,7 +440,32 @@ compile_xpath_cmd :: proc(
 	alloc: runtime.Allocator,
 	stdin_override: Maybe([]u8) = nil,
 ) -> (prog: ^stury.Xpath_Program, ok: bool, code: int) {
-	return compile_path_lang_cmd(o, src_opt, ".", "<xpath>", "stury: xpath error", stury.xpath_compile, stury.xpath_destroy, stderr_w, alloc, nil, stdin_override)
+	prog, ok, code = compile_path_lang_cmd(o, src_opt, ".", "<xpath>", "stury: xpath error", stury.xpath_compile, stury.xpath_destroy, stderr_w, alloc, nil, stdin_override)
+	if !ok || prog == nil {
+		return prog, ok, code
+	}
+	for step in prog.steps {
+		if len(step.prefix) == 0 || step.prefix == "xml" {
+			continue
+		}
+		bound := false
+		for b in o.xpath_ns {
+			if b.prefix == step.prefix { bound = true; break }
+		}
+		if !bound {
+			for b in prog.namespaces {
+				if b.prefix == step.prefix { bound = true; break }
+			}
+		}
+		if !bound {
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: xpath error: unbound XPath namespace prefix %q (bind it with --ns %s=URI)\n", step.prefix, step.prefix)
+			}
+			stury.xpath_destroy(prog)
+			return nil, false, EXIT_COMPILE
+		}
+	}
+	return prog, true, EXIT_OK
 }
 
 @(private)

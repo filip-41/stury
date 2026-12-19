@@ -29,6 +29,7 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 		case ascii_eq_fold(name, "CEIL"): return .Ceil
 		case ascii_eq_fold(name, "SQRT"): return .Sqrt
 		case ascii_eq_fold(name, "SIGN"): return .Sign
+		case ascii_eq_fold(name, "DATE"): return .Date
 		case ascii_eq_fold(name, "RANK"): return .Rank
 		case ascii_eq_fold(name, "LEAD"): return .Lead
 		}
@@ -59,17 +60,22 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 		case ascii_eq_fold(name, "STRPOS"): return .Instr
 		case ascii_eq_fold(name, "TYPEOF"): return .Typeof
 		case ascii_eq_fold(name, "MEDIAN"): return .Median
+		case ascii_eq_fold(name, "STDDEV"): return .Stddev_Samp
 		}
 	case 7:
 		switch {
 		case ascii_eq_fold(name, "REPLACE"): return .Replace
 		case ascii_eq_fold(name, "CEILING"): return .Ceil
+		case ascii_eq_fold(name, "VAR_POP"): return .Var_Pop
 		}
 	case 8:
 		switch {
 		case ascii_eq_fold(name, "COALESCE"): return .Coalesce
 		case ascii_eq_fold(name, "GREATEST"): return .Greatest
 		case ascii_eq_fold(name, "CONTAINS"): return .Contains
+		case ascii_eq_fold(name, "STRFTIME"): return .Strftime
+		case ascii_eq_fold(name, "VARIANCE"), ascii_eq_fold(name, "VAR_SAMP"): return .Var_Samp
+		case ascii_eq_fold(name, "QUANTILE"): return .Quantile
 		}
 	case 9:
 		switch {
@@ -79,6 +85,7 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 		case ascii_eq_fold(name, "JSON_TYPE"): return .Typeof
 		case ascii_eq_fold(name, "JSON_KEYS"): return .Json_Keys
 		case ascii_eq_fold(name, "DATE_PART"): return .Date_Part
+		case ascii_eq_fold(name, "DATE_DIFF"): return .Date_Diff
 		case ascii_eq_fold(name, "ARRAY_AGG"): return .Array_Agg
 		case ascii_eq_fold(name, "CUME_DIST"): return .Cume_Dist
 		case ascii_eq_fold(name, "NTH_VALUE"): return .Nth_Value
@@ -88,6 +95,7 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 		case ascii_eq_fold(name, "SPLIT_PART"): return .Split_Part
 		case ascii_eq_fold(name, "DATE_TRUNC"): return .Date_Trunc
 		case ascii_eq_fold(name, "STRING_AGG"): return .String_Agg
+		case ascii_eq_fold(name, "STDDEV_POP"): return .Stddev_Pop
 		case ascii_eq_fold(name, "ROW_NUMBER"): return .Row_Number
 		case ascii_eq_fold(name, "DENSE_RANK"): return .Dense_Rank
 		case ascii_eq_fold(name, "LAST_VALUE"): return .Last_Value
@@ -98,6 +106,8 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 			return .Length
 		case ascii_eq_fold(name, "STARTS_WITH"):
 			return .Starts_With
+		case ascii_eq_fold(name, "STDDEV_SAMP"):
+			return .Stddev_Samp
 		case ascii_eq_fold(name, "FIRST_VALUE"):
 			return .First_Value
 		}
@@ -111,6 +121,8 @@ classify_func :: proc "contextless" (name: string) -> Func_Kind {
 		if ascii_eq_fold(name, "EPOCH_SECONDS") { return .Epoch_Seconds }
 	case 14:
 		if ascii_eq_fold(name, "ARRAY_CONTAINS") { return .Array_Contains }
+	case 15:
+		if ascii_eq_fold(name, "PERCENTILE_CONT") { return .Quantile }
 	case 16:
 		if ascii_eq_fold(name, "CHARACTER_LENGTH") { return .Length }
 	}
@@ -353,6 +365,28 @@ parse_call :: proc(p: ^Parser) -> ^Expr {
 	if !p_expect(p, .RParen, "expected ')' to close function call") {
 		return nil
 	}
+	filter_expr: ^Expr
+	if p_is_kw(p, "FILTER") {
+		if !is_agg_func(fk) {
+			p_fail(p, .Syntax, "FILTER (WHERE ...) is only valid on aggregate functions", p.cur)
+			return nil
+		}
+		p_advance(p)
+		if !p_expect(p, .LParen, "expected '(' after FILTER") {
+			return nil
+		}
+		if !p_eat_kw(p, "WHERE") {
+			p_fail(p, .Syntax, "expected WHERE inside FILTER (...)", p.cur)
+			return nil
+		}
+		filter_expr = parse_expr(p)
+		if p.err.kind != .None {
+			return nil
+		}
+		if !p_expect(p, .RParen, "expected ')' after FILTER (WHERE ...)") {
+			return nil
+		}
+	}
 	over: ^Window_Spec
 	if p_is_kw(p, "OVER") {
 		if !is_window_capable_func(fk) {
@@ -386,6 +420,7 @@ parse_call :: proc(p: ^Parser) -> ^Expr {
 		list        = args[:],
 		is_distinct = is_distinct,
 		star        = star,
+		filter      = filter_expr,
 		over        = over,
 	})
 }
@@ -401,12 +436,12 @@ validate_func_arity :: proc(p: ^Parser, name: string, fk: Func_Kind, argc: int, 
 	case .Concat_Ws:
 		min_a, max_a = 2, 64
 	case .Nullif, .Ifnull, .Starts_With, .Ends_With, .Contains, .Left_Str, .Right_Str,
-	     .Instr, .Mod, .Power, .Array_Contains, .Date_Part, .Date_Trunc:
+	     .Instr, .Mod, .Power, .Array_Contains, .Date_Part, .Date_Trunc, .Strftime:
 		min_a, max_a = 2, 2
-	case .Replace, .Split_Part:
+	case .Replace, .Split_Part, .Date_Diff:
 		min_a, max_a = 3, 3
 	case .Lower, .Upper, .Length, .Abs, .Floor, .Ceil, .Sqrt, .Ln, .Log10, .Sign,
-	     .Typeof, .Json_Keys, .Epoch_Seconds, .To_Timestamp:
+	     .Typeof, .Json_Keys, .Date, .Epoch_Seconds, .To_Timestamp:
 		min_a, max_a = 1, 1
 	case .Trim, .Ltrim, .Rtrim, .Round:
 		min_a, max_a = 1, 2
@@ -417,9 +452,9 @@ validate_func_arity :: proc(p: ^Parser, name: string, fk: Func_Kind, argc: int, 
 			return true
 		}
 		min_a, max_a = 1, 1
-	case .Sum, .Avg, .Min, .Max, .Array_Agg, .Median:
+	case .Sum, .Avg, .Min, .Max, .Array_Agg, .Median, .Stddev_Samp, .Stddev_Pop, .Var_Samp, .Var_Pop:
 		min_a, max_a = 1, 1
-	case .String_Agg:
+	case .String_Agg, .Quantile:
 		min_a, max_a = 2, 2
 	case .Row_Number, .Rank, .Dense_Rank, .Percent_Rank, .Cume_Dist:
 		min_a, max_a = 0, 0

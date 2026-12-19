@@ -34,7 +34,7 @@ xml_reread_verify :: proc(ov: ^Overlay, spec: Spec, out: []u8, opts: Edit_Option
 	if ov == nil || ov.base == nil || len(ov.base.nodes) == 0 {
 		return false, nil
 	}
-	bopts := Options{budget = opts.budget}
+	bopts := Options{budget = opts.budget, tolerate = opts.tolerate}
 	if bopts.budget.depth != 0 && bopts.budget.depth < 256 {
 		bopts.budget.depth = 256
 	}

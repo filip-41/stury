@@ -13,15 +13,23 @@ match_preflight :: proc(
 	start: int,
 	rule_id: u16,
 	limits: Limits,
+	keep_memo := false,
 ) -> (memo_enabled: bool, max_slab_events: int, err_res: Run_Result, ok: bool) {
 	if p == nil || int(rule_id) >= len(p.rules) { return false, 0, Run_Result{status = .Invalid_Rule}, false }
 	if s == nil || !s.initialized || len(input) > int(max(i32)) { return false, 0, Run_Result{status = .Memory}, false }
 	if start < 0 || start > len(input) {
 		return false, 0, Run_Result{status = .No_Match, furthest_pos = start, furthest_rule = rule_id}, false
 	}
-	scratch_reset(s)
+	if keep_memo {
+		clear(&s.calls)
+		clear(&s.choices)
+		clear(&s.events)
+		clear(&s.cap_stack)
+	} else {
+		scratch_reset(s)
+	}
 	memo_ok: bool
-	memo_enabled, max_slab_events, memo_ok = prepare_memo(p, s, limits)
+	memo_enabled, max_slab_events, memo_ok = prepare_memo(p, s, limits, keep_memo)
 	if !memo_ok { return false, 0, Run_Result{status = .Memory}, false }
 	return memo_enabled, max_slab_events, {}, true
 }
@@ -53,10 +61,61 @@ vm_run :: proc(
 // When `emit` is true, tree construction events are recorded in `s.events` on `.Ok`.
 // When `emit` is false, all event opcodes are skipped (zero allocations on reused `Scratch`).
 @(require_results)
-match_at :: proc(p: ^Program, s: ^Scratch, input: string, start: int, rule_id: u16, emit: bool, limits: Limits = {}) -> Run_Result {
-	memo_enabled, max_slab_events, err_res, ok := match_preflight(p, s, input, start, rule_id, limits)
+match_at :: proc(p: ^Program, s: ^Scratch, input: string, start: int, rule_id: u16, emit: bool, limits: Limits = {}, keep_memo := false) -> Run_Result {
+	memo_enabled, max_slab_events, err_res, ok := match_preflight(p, s, input, start, rule_id, limits, keep_memo)
 	if !ok { return err_res }
 	return vm_run(p, s, input, start, rule_id, emit, limits, 0, memo_enabled, max_slab_events)
+}
+
+// If `rule_id` unconditionally begins with a possessive `Span_Class` (`+`, min_count >= 1)
+// with no prior `Choice` and no coercing `Cap_Start`, returns the class index. When `match_at`
+// fails at `pos`, any suffix inside that contiguous run reaches the same end offset and fails
+// identically, so `search()` can skip straight past the run in O(1) per byte.
+@(require_results)
+leading_greedy_class :: proc "contextless" (p: ^Program, rule_id: u16) -> (class_idx: int, ok: bool) {
+	if p == nil || int(rule_id) >= len(p.rules) { return -1, false }
+	pc := int(p.rules[rule_id].entry_pc)
+	hops := 0
+	for steps := 0; steps < 32 && pc >= 0 && pc < len(p.insts); steps += 1 {
+		inst := p.insts[pc]
+		#partial switch inst.op {
+		case .Emit:
+			pc += 1
+		case .Cap_Start:
+			if inst.a != 0 { return -1, false }
+			pc += 1
+		case .Jmp:
+			pc = int(inst.a)
+		case .Call:
+			if hops >= 4 { return -1, false }
+			rid := u16(inst.a)
+			if int(rid) >= len(p.rules) || (p.has_skip && rid == p.skip_rule) { return -1, false }
+			hops += 1
+			pc = int(p.rules[rid].entry_pc)
+		case .Span_Class:
+			if inst.b >= 1 && int(inst.a) >= 0 && int(inst.a) < len(p.classes) {
+				return int(inst.a), true
+			}
+			return -1, false
+		case:
+			return -1, false
+		}
+	}
+	return -1, false
+}
+
+// Advances `pos` past all contiguous bytes matching `p.classes[class_idx]` starting at `pos`.
+@(require_results)
+advance_class_run :: proc "contextless" (p: ^Program, class_idx: int, input: string, pos: int) -> int {
+	if p == nil || class_idx < 0 || class_idx >= len(p.classes) { return pos }
+	cc := &p.classes[class_idx]
+	cur := pos
+	for cur < len(input) {
+		w, ok := class_match(cc, input, cur)
+		if !ok || w <= 0 { break }
+		cur += w
+	}
+	return cur
 }
 
 // Matches `rule_id` across the entire `input`.
@@ -109,7 +168,7 @@ match_full :: proc(p: ^Program, s: ^Scratch, input: string, rule_id: u16, emit: 
 }
 
 @(private = "file", require_results)
-prepare_memo :: proc(p: ^Program, s: ^Scratch, limits: Limits) -> (enabled: bool, max_slab_events: int, ok: bool) {
+prepare_memo :: proc(p: ^Program, s: ^Scratch, limits: Limits, keep_memo := false) -> (enabled: bool, max_slab_events: int, ok: bool) {
 	if !p.has_memo || limits.max_memo_bytes < 0 { return false, 0, true }
 	table_bytes := MEMO_SLOTS * size_of(Memo_Entry)
 	budget := limits.max_memo_bytes if limits.max_memo_bytes > 0 else DEFAULT_MEMO_BYTES
@@ -118,7 +177,7 @@ prepare_memo :: proc(p: ^Program, s: ^Scratch, limits: Limits) -> (enabled: bool
 		tbl, aerr := make([]Memo_Entry, MEMO_SLOTS, s.alloc)
 		if aerr != nil { return false, 0, false }
 		s.memo, s.memo_gen = tbl, 1
-	} else {
+	} else if !keep_memo {
 		s.memo_gen += 1
 		if s.memo_gen == 0 { mem.zero_slice(s.memo); s.memo_gen = 1 }
 	}
@@ -475,7 +534,7 @@ vm_exec :: proc(
 				}
 				when EMIT { if rule.is_silent { suppress_depth += 1 } }
 				if p.has_skip && rid == p.skip_rule { in_skip = true }
-				if !in_skip { cur_rule = rid }
+				if !in_skip && !rule.is_silent { cur_rule = rid }
 				pc = int(rule.entry_pc)
 			}
 

@@ -316,7 +316,7 @@ init_jq_worker :: proc(w: ^Query_Worker, s: ^Query_Session, alloc: runtime.Alloc
 		w.jq_embed_aux = eaux
 	}
 	steps := int(min(s.budget.steps, u64(max(int))))
-	jq_ropts := jq.Run_Options{hooks = &w.hooks, steps = steps, cancel = s.cancel, keep_origins = s.want_paths, embed_vars = w.jq_embed_aux}
+	jq_ropts := jq.Run_Options{hooks = &w.hooks, steps = steps, cumulative_steps = steps > 0, cancel = s.cancel, keep_origins = s.want_paths, embed_vars = w.jq_embed_aux}
 	jq.run_init(&w.run, s.main_prog, &w.h, globs, jq_ropts)
 	if s.each_prog != nil {
 		jq.run_init(&w.each_run, s.each_prog, &w.h, globs, jq_ropts)

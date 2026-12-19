@@ -249,9 +249,10 @@ Help_Topic_Entry :: struct {
 
 @(private, rodata)
 HELP_TOPICS := [?]Help_Topic_Entry{
-	{"sql", .Sql, true}, {"sq", .Sq, true}, {"jsonpath", .Jsonpath, true}, {"xpath", .Xpath, true}, {"css", .Css, true},
-	{"json", .Json, true}, {"jsonc", .Json, true}, {"json5", .Json, true}, {"ndjson", .Json, false}, {"jsonl", .Json, false},
-	{"csv", .Csv, true}, {"tsv", .Csv, false},
+	{"jq", .Jq, true}, {"sql", .Sql, true}, {"sq", .Sq, true}, {"jsonpath", .Jsonpath, true}, {"xpath", .Xpath, true}, {"css", .Css, true},
+	{"json", .Json, true}, {"jsonc", .Json, true}, {"json5", .Json, true}, {"json:jcs", .Json, false}, {"jcs", .Json, false},
+	{"ndjson", .Json, false}, {"jsonl", .Json, false}, {"json-seq", .Json, false}, {"jsonseq", .Json, false}, {"rfc7464", .Json, false},
+	{"csv", .Csv, true}, {"tsv", .Csv, false}, {"plain", .Csv, false}, {"dsv", .Csv, false},
 	{"yaml", .Yaml, true}, {"yml", .Yaml, false},
 	{"xml", .Xml, true},
 	{"html", .Html, true}, {"htm", .Html, false},
@@ -264,6 +265,7 @@ HELP_TOPICS := [?]Help_Topic_Entry{
 	{"columnar", .Columnar, true}, {"parquet", .Columnar, false}, {"arrow", .Columnar, false},
 	{"sheet", .Sheet, true}, {"xlsx", .Sheet, false}, {"xlsm", .Sheet, false}, {"ods", .Sheet, false},
 	{"bstury", .Bstury, true},
+	{"table", .Table, true}, {"markdown", .Table, true}, {"md", .Table, false},
 }
 
 @(private = "file", rodata)
@@ -531,7 +533,7 @@ apply_output_file_inferences :: proc(opts: ^Options) {
 		}
 	}
 	if e, fr, ok := engine.format_of_path(stripped); ok {
-		if (e.binary || e.tabular) && (opts.ascii || opts.color_mode == .Always || opts.tab || opts.indent_set || opts.compact || opts.seq) {
+		if e.id != .Bstury && (e.binary || e.tabular) && (opts.ascii || opts.color_mode == .Always || opts.tab || opts.indent_set || opts.compact || opts.seq) {
 			return
 		}
 		if opts.seq && !(e.id == .Json && (fr == .Single || fr == .Seq)) {
@@ -691,7 +693,7 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 	case "from-file":           o.from_file = true
 	case "seq":                 o.seq = true
 	case "stream":              o.stream = true
-	case "stream-errors":       o.stream_errors = true
+	case "stream-errors":       o.stream = true; o.stream_errors = true
 	case "exit-status":         o.exit_status = true
 	case "where":               o.where_mode = true
 	case "path-out":
@@ -738,14 +740,8 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 		if val == "" { return strings.clone("--library-path takes a non-empty directory", a) }
 		append(&o.lib_dirs, val)
 	case "args":
-		if rest_mode^ == .Json_Args {
-			return strings.clone("--args and --jsonargs are mutually exclusive", a)
-		}
 		rest_mode^ = .Args
 	case "jsonargs":
-		if rest_mode^ == .Args {
-			return strings.clone("--args and --jsonargs are mutually exclusive", a)
-		}
 		rest_mode^ = .Json_Args
 	case "no-header":           o.dsv_in.no_header, o.dsv_in_set = true, true; o.cli_set += {.No_Header}
 	case "out-sheet":
@@ -884,7 +880,8 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 			if cand := suggest_format(val, is_to); cand != "" {
 				return fmt.aprintf("unknown format %q; did you mean %q?", val, cand, allocator = a)
 			}
-			return fmt.aprintf("unknown format %q", val, allocator = a)
+			extra := ", json:jcs, table, markdown" if is_to else ""
+			return fmt.aprintf("unknown format %q (supported: json, jsonc, json5, ndjson, json-seq, csv, tsv, plain, yaml, toml, xml, html, dotenv, ini, hcl, cbor, msgpack, parquet, arrow, xlsx, ods, bstury%s)", val, extra, allocator = a)
 		}
 		if is_to {
 			o.has_to, o.to_spec, o.to_framing, o.to_name, o.to_render, o.to_jcs = true, sp, fr, val, .None, false

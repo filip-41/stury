@@ -109,11 +109,12 @@ append_steps :: proc(pool: ^[dynamic]tape.Step, base: []tape.Step, extra: tape.S
 	if total == 0 {
 		return 0, 0, nil
 	}
-	if cap(pool^) == 0 {
-		reserve(pool, max(64, total)) or_return
-	}
 	off_int := len(pool)
-	resize(pool, off_int + total) or_return
+	need := off_int + total
+	if need > cap(pool^) {
+		reserve(pool, max(max(64, cap(pool^) * 2), need)) or_return
+	}
+	non_zero_resize(pool, need) or_return
 	copy(pool[off_int:off_int + len(base)], base)
 	if has_extra {
 		pool[off_int + len(base)] = extra
@@ -602,7 +603,7 @@ push_patch_array :: proc(
 					break
 				}
 				if cur_id >= 0 && seq.move_src[cur_id] >= 0 {
-					if seq.move_src[cur_id] >= target_pos {
+					if seq.move_src[cur_id] >= target_pos && live.total <= 256 {
 						dest := min(seq.move_src[cur_id], live.total - 1)
 						append(stack, Patch_Task{kind = .Emit_Op, op = .Move, from_idx = j, step = tape.Index(dest), has_from = true, has_s = true, depth = u32(depth + 1)}) or_return
 						live_move(&live, j, dest)
@@ -965,7 +966,7 @@ collapse_cross_moves :: proc(d: ^Differ, sink: ^Patch_Sink) -> Error #no_bounds_
 		return min(x.r, x.a) < min(y.r, y.a)
 	})
 
-	scan_budget := 1 << 20
+	scan_budget := 64 << 10
 	for pr in pairs {
 		r, a := pr.r, pr.a
 		if raw_ops[r].dead || raw_ops[a].dead {
@@ -997,7 +998,7 @@ collapse_cross_moves :: proc(d: ^Differ, sink: ^Patch_Sink) -> Error #no_bounds_
 			raw_ops[r].path_off = ao.path_off
 			raw_ops[r].path_len = ao.path_len
 			raw_ops[a].dead = true
-		} else if r < a && r_is_arr && can_defer_arr_remove(raw_ops, pool, r + 1, a, r_parent, int(r_idx_step), a_path, &scan_budget) {
+		} else if r < a && a - r <= 512 && r_is_arr && can_defer_arr_remove(raw_ops, pool, r + 1, a, r_parent, int(r_idx_step), a_path, &scan_budget) {
 			shift_arr_indices(raw_ops, pool, r + 1, a, r_parent, int(r_idx_step), 1)
 			raw_ops[a].op = .Move
 			raw_ops[a].from_off = ro.path_off

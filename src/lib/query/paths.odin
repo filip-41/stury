@@ -3,6 +3,7 @@ package query
 import "base:intrinsics"
 import "core:math"
 import "stury:lib/core/tape"
+import "stury:lib/ops/edit"
 
 // Reads, slices, and updates at paths: steps are member keys, array indexes, slices `{"start", "end"}`, or fact steps.
 
@@ -379,6 +380,78 @@ set_path :: proc(h: ^Heap, v, path, x: Value) -> (res: Value, status: Status) {
 	defer delete(chain_dyn)
 	cur, s := cur_root, Status.Ok
 	_, _, last_is_fact := fact_step(h, keys[len(keys) - 1])
+	// O(1) fast path for in-place fact/attribute writes through untouched grouped overlay containers
+	// (e.g. CSS multi-match edits `(css("li") | .&class) = "x"`), avoiding O(M) sibling array rebuilds.
+	if cur.kind == .Overlay && last_is_fact && len(keys) >= 2 {
+		if ob, eh, tn, ok := resolve_overlay(cur); ok && ob.ov != nil && ob.doc_block != nil {
+			cur_h := eh
+			cur_n := tn
+			ki := 0
+			fast_ok := true
+			for ki < len(keys) - 1 {
+				if cur_n == nil || cur_n.state != .Ancestor || cur_n.delta != nil {
+					fast_ok = false
+					break
+				}
+				bn := edit.node_base_container(cur_n)
+				if bn == tape.NO_NODE || !groups_names(ob.doc_block, u32(bn)) || type_of(keys[ki]) != .String {
+					fast_ok = false
+					break
+				}
+				key := text_of(keys[ki])
+				sibs, gs := overlay_group_nodes(h, ob, bn, key)
+				if gs != .Ok {
+					release(h, cur)
+					release(h, x)
+					return NULL, gs
+				}
+				if len(sibs) == 0 {
+					fast_ok = false
+					break
+				}
+				child_node := tape.NO_NODE
+				if len(sibs) == 1 && (ki + 1 == len(keys) - 1 || type_of(keys[ki + 1]) != .Number) {
+					child_node = sibs[0]
+					ki += 1
+				} else if ki + 1 < len(keys) - 1 && type_of(keys[ki + 1]) == .Number {
+					iv, iok := as_exact_i64(keys[ki + 1])
+					if !iok || iv < 0 || int(iv) >= len(sibs) {
+						fast_ok = false
+						break
+					}
+					child_node = sibs[int(iv)]
+					ki += 2
+				} else {
+					fast_ok = false
+					break
+				}
+				if ch_ex, has_ch := ob.ov.by_base[child_node]; has_ch {
+					if _, is_rep_arr := replaced_array_elems(ob.ov, ch_ex); is_rep_arr {
+						fast_ok = false
+						break
+					}
+				}
+				nh, herr := edit.handle_for_base(ob.ov, child_node, cur_h)
+				if herr != nil {
+					release(h, cur)
+					release(h, x)
+					return NULL, overlay_fail_edit(h, herr)
+				}
+				cur_h = nh
+				cur_n, _ = edit.get_node(ob.ov, cur_h)
+			}
+			if fast_ok && ki == len(keys) - 1 {
+				target_v := overlay_child_ref(ob, cur_h)
+				target_v_out, _, fs := write_fact_step(h, target_v, keys[len(keys) - 1], x, overlay_depth = 1)
+				if fs != .Ok {
+					release(h, cur)
+					return NULL, fs
+				}
+				release(h, target_v_out)
+				return cur, .Ok
+			}
+		}
+	}
 	for k in keys[:len(keys) - 1] {
 		child: Value
 		if type_of(k) == .Number && (type_of(cur) == .Array || type_of(cur) == .Null || type_of(cur) == .Absent) && index_past_limit(k) {

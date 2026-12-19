@@ -10,6 +10,8 @@ import "stury:lib/query"
 Median_State :: struct {
 	f64s:      [dynamic]f64,
 	exact:     [dynamic]query.Value,
+	q_p:       f64,
+	has_q_p:   bool,
 	use_exact: bool,
 	not_int:   bool,
 	has_nan:   bool,
@@ -22,6 +24,8 @@ Agg_Acc :: struct {
 	sum_int:      i128,
 	sum_big:      query.Value,
 	sum_dbl:      f64,
+	w_mean:       f64,
+	w_m2:         f64,
 	sum_is_big:   bool,
 	sum_is_dbl:   bool,
 	has_val:      bool,
@@ -29,7 +33,7 @@ Agg_Acc :: struct {
 	arr_val:      query.Value,
 	str_buf:      strings.Builder,
 	str_init:     bool,
-	med:          ^Median_State, // lazily allocated only for MEDIAN aggregates
+	med:          ^Median_State, // lazily allocated only for MEDIAN/QUANTILE aggregates
 	distinct_set: query.Value_Set,
 }
 
@@ -181,13 +185,16 @@ group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []
 	n_aggs := len(s.aggregates)
 	arg_stack: [16]query.Value = ---
 	del_stack: [16]query.Value = ---
+	skip_stack: [16]bool = ---
 	agg_args: []query.Value
 	agg_delims: []query.Value
+	agg_skip: []bool
 	agg_heap := false
 	if n_aggs > 0 {
 		if n_aggs <= len(arg_stack) {
 			agg_args = arg_stack[:n_aggs]
 			agg_delims = del_stack[:n_aggs]
+			agg_skip = skip_stack[:n_aggs]
 		} else {
 			as1, ae1 := make([]query.Value, n_aggs, alloc)
 			if ae1 != nil {
@@ -200,7 +207,14 @@ group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []
 				run.err_msg = "memory budget exceeded"
 				return .Exceeded
 			}
-			agg_args, agg_delims = as1, as2
+			as3, ae3 := make([]bool, n_aggs, alloc)
+			if ae3 != nil {
+				delete(as1, alloc)
+				delete(as2, alloc)
+				run.err_msg = "memory budget exceeded"
+				return .Exceeded
+			}
+			agg_args, agg_delims, agg_skip = as1, as2, as3
 			agg_heap = true
 		}
 	}
@@ -217,12 +231,24 @@ group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []
 		if agg_heap {
 			delete(agg_args, alloc)
 			delete(agg_delims, alloc)
+			delete(agg_skip, alloc)
 		}
 	}
 	for spec, ai in s.aggregates {
 		agg_args[ai] = query.ABSENT
 		agg_delims[ai] = query.ABSENT
+		agg_skip[ai] = false
 		filled_aggs = ai + 1
+		if spec.filter != nil {
+			fv, fok := eval_expr(&run.ec, spec.filter)
+			if !fok { return run.ec.end }
+			keep := fv.kind == .True
+			query.release(h, fv)
+			if !keep {
+				agg_skip[ai] = true
+				continue
+			}
+		}
 		if spec.kind == .Count_Star {
 			continue
 		}
@@ -263,11 +289,32 @@ group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []
 			} else {
 				agg_args[ai] = av
 			}
-		case .Sum, .Avg, .Median:
+		case .Sum, .Avg, .Median, .Stddev_Samp, .Stddev_Pop, .Var_Samp, .Var_Pop, .Quantile:
 			if query.type_of(av) != .Number {
 				if av.held { query.release(h, av) }
-				run.err_msg = "MEDIAN requires numeric values" if spec.kind == .Median else "SUM/AVG requires numeric values"
+				run.err_msg = "numeric aggregate requires numeric values"
 				return .Failed
+			}
+			if spec.kind == .Quantile {
+				pv, pok := eval_expr(&run.ec, spec.delim)
+				if !pok {
+					if av.held { query.release(h, av) }
+					return run.ec.end
+				}
+				if is_sql_null(pv) || query.type_of(pv) != .Number {
+					query.release(h, pv)
+					if av.held { query.release(h, av) }
+					run.err_msg = "QUANTILE requires a numeric fraction in [0, 1]"
+					return .Failed
+				}
+				pf := query.as_f64(pv)
+				query.release(h, pv)
+				if !(pf >= 0 && pf <= 1) {
+					if av.held { query.release(h, av) }
+					run.err_msg = "QUANTILE fraction must be between 0 and 1"
+					return .Failed
+				}
+				agg_delims[ai] = query.double_value(pf)
 			}
 			if spec.is_distinct {
 				dav, dst := query.detach_borrowed(h, av)
@@ -325,6 +372,7 @@ group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []
 
 	entry := &gt.entries[gi]
 	for &acc, ai in entry.aggs {
+		if agg_skip[ai] { continue }
 		if uend := update_agg_acc(run, &acc, agg_args[ai], agg_delims[ai]); uend != .Done {
 			return uend
 		}

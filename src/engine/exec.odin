@@ -130,6 +130,7 @@ Exec_Result :: struct {
 	write_err:      write.Error,
 	emitted:        u64,
 	records:        u64,
+	nodes:          u64,
 	bad_records:    u64,
 	tainted:        bool,
 	reran_whole:    bool,
@@ -263,6 +264,7 @@ can_parallel_eval :: proc "contextless" (has_worker_hooks: bool, ctx: rawptr, ha
 merge_result :: proc "contextless" (dst: ^Exec_Result, src: Exec_Result) {
 	dst.emitted += src.emitted
 	dst.records += src.records
+	dst.nodes += src.nodes
 	dst.bad_records += src.bad_records
 	dst.tainted ||= src.tainted
 	dst.reran_whole ||= src.reran_whole
@@ -308,15 +310,18 @@ guard_emit_fn :: proc(data: rawptr, bytes: []u8) -> bool {
 
 @(private)
 eval_or_emit_doc :: proc(doc: ^tape.Document, meta: Record_Meta, opts: ^Exec_Options) -> Exec_Result {
+	dn := u64(len(doc.nodes)) if doc != nil else u64(0)
 	if opts.eval == nil {
-		return exec_emit_default_doc(doc, opts.emit, opts.allocator)
+		r := exec_emit_default_doc(doc, opts.emit, opts.allocator)
+		r.nodes = dn
+		return r
 	}
 	g := Guard_Emit{inner = opts.emit}
 	e := opts.eval(opts.eval_ctx, doc, meta, Emitter{fn = guard_emit_fn, data = &g})
 	if g.stopped && e == .None {
 		e = .Stopped
 	}
-	return {err = e, emitted = g.emitted}
+	return {err = e, emitted = g.emitted, nodes = dn}
 }
 
 @(private)

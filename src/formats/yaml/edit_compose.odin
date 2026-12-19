@@ -68,7 +68,32 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 			}
 			if merge_of_node(cx, u32(bn)) >= 0 {
 				if !cx.opts.reflow {
-					return edit.refuse(.Alias_Edit_Requires_Reflow, "editing a YAML mapping with active merge keys (<<) requires reflow", bn, cx.lo[bn])
+					// Allow byte-local edits to explicit own keys inside a merge mapping without requiring --reflow.
+					own_only := n.state != .Replaced && len(n.facts) == 0
+					if own_only {
+						if d := n.delta; d != nil && (len(d.deleted_keys) > 0 || len(d.inserted_members) > 0 || len(d.order) > 0 || len(d.renamed_members) > 0) {
+							own_only = false
+						}
+					}
+					if own_only {
+						items, ierr := items_of(cx, u32(bn))
+						if ierr != nil { return ierr }
+						for it in items {
+							if .Merged_Member in cx.flags[it.value] {
+								if ch, has := cx.ov.by_base[tape.Node_Index(it.value)]; has {
+									if cn, cn_ok := edit.get_node(cx.ov, ch); cn_ok && cn.has_edits {
+										own_only = false
+										break
+									}
+								}
+							}
+						}
+					}
+					if !own_only {
+						return edit.refuse(.Alias_Edit_Requires_Reflow, "editing a YAML mapping with active merge keys (<<) requires reflow", bn, cx.lo[bn])
+					}
+					apply_merge_mapping(cx, h, n, u32(bn), &stack) or_return
+					continue
 				}
 				if n.state == .Replaced {
 					mpath := yaml_node_path(cx, u32(bn)) or_return

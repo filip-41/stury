@@ -454,7 +454,7 @@ fact_writes_refuse_what_a_fact_cannot_hold_with_a_reason :: proc(t: ^testing.T) 
 	_, s := query.fact_write(h, built, .Tag, "", false, query.text_borrowed("t"))
 	testing.expect_value(t, s, query.Status.Error)
 	e := query.take_error(h)
-	testing.expect_value(t, query.text_of(e.a), "cannot write fact on a value with no overlay node")
+	testing.expect_value(t, query.text_of(e.a), "cannot edit attribute or fact on a missing or restructured node")
 	query.destroy_error(h, &e)
 }
 

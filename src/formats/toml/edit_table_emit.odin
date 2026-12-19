@@ -156,8 +156,30 @@ emit_toml_table_reorder :: proc(
 			ins_dot_pref = rel
 		}
 	}
-	moves := make([dynamic]edit.Move, 0, len(d.order) * 2 + 1, cx.allocator) or_return
-	emitted_implicit_hdr, prev_no_nl := false, false
+	moves := make([dynamic]edit.Move, 0, len(d.order) * 2 + 2, cx.allocator) or_return
+	emitted_implicit_hdr, prev_no_nl, emitted_nonsec, emitted_sec_gap := false, false, false, false
+	// Check whether the original span had a blank line before its first `[section]` header.
+	orig_has_sec_gap := false
+	{
+		first_sec_lo := u64(max(u64))
+		for m in members {
+			for r in m.ranges {
+				if r.is_section && r.lo < first_sec_lo { first_sec_lo = r.lo }
+			}
+		}
+		if first_sec_lo < max(u64) && first_sec_lo > span_lo {
+			p := first_sec_lo
+			for p > span_lo && (cx.src[p - 1] == ' ' || cx.src[p - 1] == '\t') { p -= 1 }
+			if p > span_lo && cx.src[p - 1] == '\n' {
+				p -= 1
+				if p > span_lo && cx.src[p - 1] == '\r' { p -= 1 }
+				for p > span_lo && (cx.src[p - 1] == ' ' || cx.src[p - 1] == '\t') { p -= 1 }
+				if p > span_lo && cx.src[p - 1] == '\n' {
+					orig_has_sec_gap = true
+				}
+			}
+		}
+	}
 	// Emit non-section keys (pass 0) before `[section]` headers (pass 1) so section scoping never swallows sibling keys.
 	for pass in 0 ..< 2 {
 		want_sec := pass == 1
@@ -172,8 +194,13 @@ emit_toml_table_reorder :: proc(
 						append(&moves, edit.Move{text = transmute([]u8)cx.eol, written = true}) or_return
 						prev_no_nl = false
 					}
+					if want_sec && emitted_nonsec && !emitted_sec_gap && orig_has_sec_gap {
+						append(&moves, edit.Move{text = transmute([]u8)cx.eol, written = true}) or_return
+						emitted_sec_gap = true
+					}
 					append(&moves, edit.Move{lo = r.lo, hi = r.hi}) or_return
 					prev_no_nl = r.hi > r.lo && cx.src[r.hi - 1] != '\n'
+					if !want_sec { emitted_nonsec = true }
 				}
 			} else {
 				ins := d.inserted_members[k - len(members)]
@@ -184,6 +211,11 @@ emit_toml_table_reorder :: proc(
 					append(&moves, edit.Move{text = transmute([]u8)cx.eol, written = true}) or_return
 					prev_no_nl = false
 				}
+				if want_sec && emitted_nonsec && !emitted_sec_gap && orig_has_sec_gap {
+					append(&moves, edit.Move{text = transmute([]u8)cx.eol, written = true}) or_return
+					emitted_sec_gap = true
+				}
+				if !want_sec { emitted_nonsec = true }
 				if !want_sec && need_implicit_hdr && !use_dotted_ins && !emitted_implicit_hdr {
 					emitted_implicit_hdr = true
 					hb := make([dynamic]u8, 0, len(fr.out_path_pref) + 4, cx.allocator) or_return

@@ -46,14 +46,46 @@ sq_embed_compile :: proc(req: query.Embed_Compile_Request) -> (res: query.Embed_
 			req.registry.warning_cb(req.registry.warning_data, .Sq, w.line, w.col, w.message)
 		}
 	}
-	ref_vars, rerr := query.clone_strings(prog.referenced_args, req.allocator)
-	if rerr != nil {
+	ref_list: [dynamic]string
+	ref_list.allocator = req.allocator
+	add_ref_var :: proc(list: ^[dynamic]string, name: string, alloc: runtime.Allocator) -> runtime.Allocator_Error {
+		for prev in list^ {
+			if prev == name { return nil }
+		}
+		cl, cerr := strings.clone(name, alloc)
+		if cerr != nil { return cerr }
+		if _, aerr := append(list, cl); aerr != nil {
+			delete(cl, alloc)
+			return aerr
+		}
+		return nil
+	}
+	ref_err: runtime.Allocator_Error
+	for name in prog.referenced_args {
+		ref_err = add_ref_var(&ref_list, name, req.allocator)
+		if ref_err != nil { break }
+	}
+	if ref_err == nil {
+		for name in prog.referenced_sources {
+			ref_err = add_ref_var(&ref_list, name, req.allocator)
+			if ref_err != nil { break }
+		}
+	}
+	if ref_err == nil && ((prog.uses_args && len(prog.referenced_args) == 0) || (prog.uses_sources && len(prog.referenced_sources) == 0)) {
+		for name in req.visible_vars {
+			ref_err = add_ref_var(&ref_list, name, req.allocator)
+			if ref_err != nil { break }
+		}
+	}
+	if ref_err != nil {
+		for s in ref_list { delete(s, req.allocator) }
+		delete(ref_list)
 		destroy_program(prog)
 		return {}, query.compile_error(.Memory, 0, "out of memory", req.allocator)
 	}
 	return {
 		handle          = prog,
-		referenced_vars = ref_vars,
+		referenced_vars = ref_list[:],
 		uses_where      = false,
 		uses_facts      = prog.uses_facts,
 	}, {}
@@ -130,12 +162,17 @@ sq_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_d
 		if v.is_aux { aux_count += 1 } else { non_aux_count += 1 }
 	}
 	sources: map[string]query.Value
-	if aux_count > 0 {
-		mm, merr := make(map[string]query.Value, aux_count, query.heap_allocator(h))
+	if len(req.vars) > 0 {
+		mm, merr := make(map[string]query.Value, len(req.vars), query.heap_allocator(h))
 		if merr != nil { return .Exceeded }
 		sources = mm
 	}
 	defer delete(sources)
+	// Expose non-aux bindings in `sources` too (e.g. `~sq("sources.owners"; {owners: .})` and captured `$vars`),
+	// letting explicit aux sources take priority on name collisions.
+	for v in req.vars {
+		if !v.is_aux { sources[v.name] = v.value }
+	}
 	for v in req.vars {
 		if v.is_aux { sources[v.name] = v.value }
 	}
@@ -170,8 +207,10 @@ sq_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_d
 		wrap                 = query.Embed_Emit_Limit{emit = emit, emit_data = emit_data, max_outputs = req.max_outputs},
 		allow_partial_output = req.allow_partial_output,
 	}
+	inputs_val := req.input if query.type_of(req.input) == .Array else query.ABSENT
 	status := eval(prog, h, Eval_Options{
 		input   = req.input,
+		inputs  = inputs_val,
 		args    = args_val,
 		sources = sources,
 		host    = req.host,

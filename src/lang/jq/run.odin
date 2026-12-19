@@ -43,8 +43,9 @@ Run_End :: enum u8 {
 
 Run_Options :: struct {
 	hooks:           ^Hooks, // optional host callbacks
-	steps:           int,    // evaluations each `run_value` may take, 0 for no bound
-	cancel:          ^u32,   // optional external cancellation flag; non-zero aborts uncatchably
+	steps:            int,    // evaluations each `run_value` may take, 0 for no bound
+	cumulative_steps: bool,   // when true, `steps` bounds aggregate work across `run_value` calls on this `Run`
+	cancel:           ^u32,   // optional external cancellation flag; non-zero aborts uncatchably
 	keep_origins:    bool,              // preserve document-origin provenance on scalars (overlay edits)
 	embed_vars:      []query.Embed_Var, // borrowed aux/URI bindings forwarded into embedded `~<lang>(...)` queries
 	embed_depth:     u8,                // current cross-language nesting depth
@@ -59,8 +60,9 @@ run_init :: proc(run: ^Run, prog: ^Program, h: ^query.Heap, globals: []query.Val
 		prog            = prog,
 		hooks           = opts.hooks,
 		empty           = prog.empty,
-		budget          = opts.steps,
-		cancel          = opts.cancel,
+		budget           = opts.steps,
+		cumulative_steps = opts.cumulative_steps,
+		cancel           = opts.cancel,
 		keep_origins    = opts.keep_origins,
 		embed_vars      = opts.embed_vars,
 		embed_depth     = opts.embed_depth,
@@ -108,6 +110,11 @@ run_exec :: proc(run: ^Run, input: query.Value, out: Output, data: rawptr, count
 	m.count_mode = count_only
 	m.out_count = 0
 	m.brk, m.through, m.next_label, m.over, m.cancelled = nil, nil, 0, false, false
+	if m.cumulative_steps && m.budget_exhausted {
+		query.release(m.h, input)
+		_ = fail_budget(m)
+		return 0, .Failed
+	}
 	if m.cancel != nil {
 		if intrinsics.atomic_load_explicit(m.cancel, .Relaxed) != 0 {
 			m.cancelled = true
@@ -134,6 +141,15 @@ run_exec :: proc(run: ^Run, input: query.Value, out: Output, data: rawptr, count
 		m.origin = query.retain(input) if query.has_doc_origin(input) else query.ABSENT
 	}
 	defer {
+		if m.cumulative_steps && m.budget > 0 {
+			rem := max(m.steps, 0) + (max(m.steps_rem, 0) if m.cancel != nil else 0)
+			if rem <= 0 {
+				m.budget = 0
+				m.budget_exhausted = true
+			} else {
+				m.budget = rem
+			}
+		}
 		m.out, m.out_data = nil, nil
 		m.count_mode = false
 		m.h.detach_scalars = prev_detach

@@ -2,6 +2,7 @@ package query
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:fmt"
 import "core:math"
 import "core:strconv"
 import "stury:lib/base/peg"
@@ -92,7 +93,24 @@ peg_limits :: proc "contextless" (h: ^Heap, budget: ^Step_Budget, max_nodes: u32
 }
 
 @(private = "file", require_results)
-peg_fail_budget :: proc(h: ^Heap, kind: tape.Budget_Kind) -> Status {
+peg_fail_budget :: proc(h: ^Heap, kind: tape.Budget_Kind, prog: ^peg.Program = nil, input := "", res: peg.Run_Result = {}) -> Status {
+	if prog != nil && res.steps_used > 0 {
+		pos := clamp(res.furthest_pos, 0, len(input))
+		line, col := 1, 1
+		for i in 0 ..< pos {
+			if input[i] == '\n' { line += 1; col = 1 } else { col += 1 }
+		}
+		rule_name := prog.rules[res.furthest_rule].name if int(res.furthest_rule) < len(prog.rules) else ""
+		label := "PEG step limit exceeded" if kind == .Steps else "PEG node limit exceeded"
+		buf: [256]u8 = ---
+		msg := fmt.bprintf(buf[:], "%s at line %d, col %d (rule '%s', %d steps)", label, line, col, rule_name, res.steps_used) if len(rule_name) > 0 else fmt.bprintf(buf[:], "%s at line %d, col %d (%d steps)", label, line, col, res.steps_used)
+		if tv, tst := text_value(h, msg); tst == .Ok {
+			_ = fail(h, .Budget, .Match, a = tv, detail = text_of(tv))
+			release(h, tv)
+			h.err.budget = kind
+			return .Error
+		}
+	}
 	_ = fail(h, .Budget, .Match)
 	h.err.budget = kind
 	return .Error
@@ -102,7 +120,7 @@ peg_fail_budget :: proc(h: ^Heap, kind: tape.Budget_Kind) -> Status {
 peg_run :: proc(
 	h: ^Heap, prog: ^peg.Program, scratch: ^peg.Scratch,
 	input: string, start: int, rule_id: u16, emit, partial: bool,
-	budget: ^Step_Budget, max_nodes: u32,
+	budget: ^Step_Budget, max_nodes: u32, keep_memo := false,
 ) -> (res: peg.Run_Result, status: Status) {
 	if h == nil { return {status = .Memory}, .Error }
 	if scratch == nil || (!scratch.initialized && !peg.scratch_init(scratch, heap_allocator(h))) {
@@ -117,28 +135,28 @@ peg_run :: proc(
 		}
 	}
 	lim := peg_limits(h, budget, max_nodes)
-	res = peg.match_at(prog, scratch, input, start, rule_id, emit, lim) if partial else peg.match_full(prog, scratch, input, rule_id, emit, lim)
+	res = peg.match_at(prog, scratch, input, start, rule_id, emit, lim, keep_memo = keep_memo) if partial else peg.match_full(prog, scratch, input, rule_id, emit, lim)
 	if budget != nil && res.steps_used > 0 { step_budget_spend(budget, res.steps_used) }
 	switch res.status {
 	case .Ok, .No_Match, .Invalid_Rule: status = .Ok
-	case .Steps_Limit, .Cancelled:       status = peg_fail_budget(h, .Steps)
-	case .Events_Limit:                  status = peg_fail_budget(h, .Nodes)
+	case .Steps_Limit, .Cancelled:       status = peg_fail_budget(h, .Steps, prog, input, res)
+	case .Events_Limit:                  status = peg_fail_budget(h, .Nodes, prog, input, res)
 	case .Depth_Limit:                   status = fail(h, .Depth, .Match)
 	case .Memory:                        status = fail_memory(h)
 	}
-	if !emit || res.status != .Ok { peg.scratch_trim(scratch) }
+	if (!emit || res.status != .Ok) && !keep_memo { peg.scratch_trim(scratch) }
 	return res, status
 }
 
 // Runs `peg.match_at` with query budgets, deducting spent steps and mapping fatal VM statuses into `Heap.err`.
-// Trims `scratch` unless `emit && res.status == .Ok` (caller consumes `scratch.events` then calls `peg.scratch_trim`).
+// Trims `scratch` unless `emit && res.status == .Ok` or `keep_memo` (caller consumes `scratch.events` then calls `peg.scratch_trim`).
 @(require_results)
 peg_match_at :: proc(
 	h: ^Heap, prog: ^peg.Program, scratch: ^peg.Scratch,
 	input: string, start: int, rule_id: u16, emit: bool,
-	budget: ^Step_Budget = nil, max_nodes: u32 = 0,
+	budget: ^Step_Budget = nil, max_nodes: u32 = 0, keep_memo := false,
 ) -> (res: peg.Run_Result, status: Status) {
-	return peg_run(h, prog, scratch, input, start, rule_id, emit, true, budget, max_nodes)
+	return peg_run(h, prog, scratch, input, start, rule_id, emit, true, budget, max_nodes, keep_memo = keep_memo)
 }
 
 // Runs `peg.match_full` with query budgets, deducting spent steps and mapping fatal VM statuses into `Heap.err`.

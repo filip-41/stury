@@ -35,6 +35,8 @@ Serve_Query_Emit :: struct {
 	output_from_mem: bool,
 	output_exceeded: bool,
 	output_bytes:    u64,
+	cancel:          ^u32,
+	srv_cancel:      ^u32,
 }
 
 // Counts `n` logical output bytes against the request cap; on exceed flags the
@@ -57,6 +59,9 @@ serve_output_note :: proc(em: ^Serve_Query_Emit, n: u64) -> bool {
 serve_query_emit_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 	em := (^Serve_Query_Emit)(ctx)
 	if em.write_failed || em.oom || em.output_exceeded || em.fmt_err_msg != "" {
+		return false
+	}
+	if (em.cancel != nil && sync.atomic_load(em.cancel) != 0) || (em.srv_cancel != nil && sync.atomic_load(em.srv_cancel) != 0) {
 		return false
 	}
 	if em.stream {
@@ -395,6 +400,8 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		alloc      = alloc,
 		output_limit    = out_limit,
 		output_from_mem = out_from_mem,
+		cancel          = req_cancel,
+		srv_cancel      = &srv.cancel,
 	}
 	em_state.items_buf.allocator = balloc
 	defer {
@@ -486,7 +493,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		return
 	}
 	timed_out := req_timed_out != nil && sync.atomic_load(req_timed_out) != 0
-	if timed_out && qerr != .None {
+	if timed_out {
 		serve_write_error(w, id_raw, "TIMEOUT", "query execution deadline exceeded", alloc = alloc)
 		return
 	}
@@ -568,6 +575,10 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	}
 	if cap_ex {
 		serve_write_error(w, id_raw, "BUDGET_EXCEEDED", query_output_cap_msg(em_state.output_from_mem), alloc = alloc)
+		return
+	}
+	if req_timed_out != nil && sync.atomic_load(req_timed_out) != 0 {
+		serve_write_error(w, id_raw, "TIMEOUT", "query execution deadline exceeded", alloc = alloc)
 		return
 	}
 	if werr != nil || locked_allocator_exceeded(&bguard) {

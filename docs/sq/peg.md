@@ -112,7 +112,7 @@ let nginx = ~peg##{
   block     <- { name: ident, args: @[ arg* ], "{" body: @[ stmt* ] "}" }
   directive <- { name: ident, args: @[ arg+ ] ";" }
   ident     := [a-zA-Z_][a-zA-Z0-9_-]*
-  arg       := [^\s;{}#"]+
+  arg       := '"' ('\\' . / [^"\\\r\n])* '"' / "'" ('\\' . / [^'\\\r\n])* "'" / [^\s;{}#"']+
 }##;
 let cfg = parse(input.data["nginx.conf"], nginx);
 check {
@@ -141,20 +141,20 @@ printf 'diff --git a/app.go b/app.go\n--- a/app.go\n+++ b/app.go\n@@ -1,3 +1,4 @
 let git_diff = ~peg{
   diff      <- @[ file_blk* ] !.
   file_blk  <- {
-    _hdr*
-    "--- " old: line_val _nl
-    "+++ " new: line_val _nl
-    hunks: @[ hunk+ ]
+    "diff --git " _hdr_line
+    _meta*
+    ("--- " old: line_val _nl "+++ " new: line_val _nl hunks: @[ hunk+ ])?
   }
-  _hdr      := !("--- ") [^\r\n]* _nl
+  _hdr_line := [^\r\n]* _nl
+  _meta     := !("diff --git " / "--- ") [^\r\n]* _nl
   hunk      <- {
     "@@ -" old_start: uint ("," old_len: uint)?
     " +"   new_start: uint ("," new_len: uint)?
     " @@" [^\r\n]* _nl
     lines: @[ hunk_line* ]
   }
-  hunk_line <- { op: <[+\- ]>, text: line_val _nl } / _noeol
-  _noeol    := "\\ No newline at end of file" _nl?
+  hunk_line <- { op: <[+\- ]>, text: line_val (_nl / !.) } / _noeol
+  _noeol    := "\\ No newline at end of file" (_nl / !.)
   uint      := [0-9]+ :int
   line_val  := [^\r\n]*
   _nl       := "\r"? "\n"
@@ -316,8 +316,11 @@ Comments start with `#` to end of line; `;` between rules is optional.
 
 ### Gotchas
 
+- **Field capture `k: e` binds one term, not a sequence:** `key: [A-Za-z_][A-Za-z0-9_]*` captures only `[A-Za-z_]` (one character). Group with parentheses (`key: ([A-Za-z_][A-Za-z0-9_]*)`) or name a lexical rule (`ident := [A-Za-z_][A-Za-z0-9_]*` and `key: ident`).
 - **Bare terminals in `@[...]` are silent:** `@[ [a-z]+ ]` yields `[]`. Wrap in `<[a-z]+>`, a coercion, or a rule.
 - **Space before `:type` on rule calls:** Write `tok :int`, not `tok:int` (which parses as field `tok` calling rule `int`).
+- **Grammars containing `{` or `}`:** Use raw delimiters `~peg#{ ... }#` (or `~peg##{ ... }##` if the body contains `}#`) so a literal brace does not close the grammar prematurely.
+- **Negated classes across lines:** Exclude `\r\n` (e.g. `[^=\r\n]+`) in line-oriented rules so a missing delimiter cannot scan into following lines.
 - **Inline `~peg` in `match` arms:** `match` requires an inline literal so captures bind statically; for a `let`-bound `g`, use `x if matches(x, g) -> parse(x, g)`.
 - **`--to toml` needs an object root:** Wrap top-level parsed arrays in `{ items: ... }` before exporting to TOML.
 - **CRLF files:** Match `[^\r\n]*` (not `[^\n]*`) before `_nl := '\r'? '\n'`, otherwise `[^\n]*` consumes `\r`.

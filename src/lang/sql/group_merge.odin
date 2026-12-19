@@ -143,7 +143,7 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err
 			query.release(dst_h, sv)
 		}
 		return .Done
-	case .Median:
+	case .Median, .Quantile:
 		if !sacc.has_val || sacc.med == nil {
 			return .Done
 		}
@@ -153,6 +153,9 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err
 			return .Exceeded
 		}
 		sms := sacc.med
+		if sms.has_q_p && !dms.has_q_p {
+			dms.q_p, dms.has_q_p = sms.q_p, true
+		}
 		if !dms.use_exact && !sms.use_exact {
 			dms.not_int = dms.not_int || sms.not_int
 			dms.has_nan = dms.has_nan || sms.has_nan
@@ -195,6 +198,25 @@ merge_algebraic_acc :: proc(dst_h, src_h: ^query.Heap, dacc, sacc: ^Agg_Acc, err
 				}
 			}
 		}
+		dacc.has_val = true
+		return .Done
+	case .Stddev_Samp, .Stddev_Pop, .Var_Samp, .Var_Pop:
+		if !sacc.has_val || sacc.count == 0 {
+			return .Done
+		}
+		if !dacc.has_val || dacc.count == 0 {
+			dacc.count = sacc.count
+			dacc.w_mean = sacc.w_mean
+			dacc.w_m2 = sacc.w_m2
+			dacc.has_val = true
+			return .Done
+		}
+		na, nb := f64(dacc.count), f64(sacc.count)
+		tot := na + nb
+		delta := sacc.w_mean - dacc.w_mean
+		dacc.w_mean += delta * (nb / tot)
+		dacc.w_m2 += sacc.w_m2 + delta * delta * (na * nb / tot)
+		dacc.count += sacc.count
 		dacc.has_val = true
 		return .Done
 	case .Array_Agg, .String_Agg:
@@ -375,7 +397,7 @@ group_table_merge :: proc(dst, src: ^Group_Table, err_msg: ^string = nil) -> que
 						return map_heap_end(dst_h)
 					}
 					entry.aggs[ai].ext_val = ev
-				} else if sacc.has_val && sacc.spec.kind == .Median && sacc.med != nil {
+				} else if sacc.has_val && (sacc.spec.kind == .Median || sacc.spec.kind == .Quantile) && sacc.med != nil {
 					dms, dok := ensure_median_state(dst_h, &entry.aggs[ai])
 					if !dok {
 						destroy_one_group_entry(dst_h, &entry)
@@ -384,6 +406,8 @@ group_table_merge :: proc(dst, src: ^Group_Table, err_msg: ^string = nil) -> que
 					sms := sacc.med
 					dms.not_int = sms.not_int
 					dms.has_nan = sms.has_nan
+					dms.q_p = sms.q_p
+					dms.has_q_p = sms.has_q_p
 					if !sms.use_exact {
 						dms.f64s.allocator = alloc
 						if _, maerr := append(&dms.f64s, ..sms.f64s[:]); maerr != nil {

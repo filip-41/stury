@@ -444,7 +444,9 @@ step_slice :: proc(fc: ^Filter_Checker, st: Filter_State, sl: tape.Slice, prefix
 	}
 
 	all_kinds: rules.Kinds
-	matched, any_open := false, false
+	matched, any_open, any_in_bounds := false, false, false
+	max_tuple_len := -1
+	check_lo_oob := sl.lo >= 0
 	next_branches := make([dynamic]Filter_Branch, 0, 8, fc.scratch)
 	for br in st.branches {
 		if fc.steps_used >= fc.max_steps { fc.truncated = true; return {kind = .Any}, true }
@@ -454,6 +456,13 @@ step_slice :: proc(fc: ^Filter_Checker, st: Filter_State, sl: tape.Slice, prefix
 		all_kinds |= bk
 		if bk & allowed == {} { continue }
 		matched = true
+		if check_lo_oob && .Array in bk && !(allow_string && .String in bk) {
+			if max_len, bounded := filter_branch_max_len(fc.desc, br); bounded && int(sl.lo) >= max_len {
+				max_tuple_len = max(max_tuple_len, max_len)
+				continue
+			}
+		}
+		any_in_bounds = true
 		if fc.opts.lang == .Jsonpath && .Array in bk {
 			elem_open, _ := filter_collect_branch_array_elements(fc, br, &next_branches)
 			any_open ||= elem_open
@@ -463,6 +472,10 @@ step_slice :: proc(fc: ^Filter_Checker, st: Filter_State, sl: tape.Slice, prefix
 	}
 	if !matched {
 		filter_emit_wrong_type(fc, prefix, filter_format_step_label(fc, sl), expected, filter_format_kinds(fc, all_kinds))
+		return {}, false
+	}
+	if !any_in_bounds {
+		filter_emit_oob(fc, prefix, int(sl.lo), max(max_tuple_len, 0))
 		return {}, false
 	}
 	if st.csv_row && fc.opts.lang == .Jsonpath { return {kind = .Kinds, kinds = {.String}}, true }

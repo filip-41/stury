@@ -140,25 +140,77 @@ run_serve_stdio :: proc(
 
 	sctx := Stdio_Ctx{w = stdout_w}
 	sw := Serve_Writer{fn = stdio_write_fn, ctx = &sctx}
-	slot := Serve_Conn_Slot{srv = &srv, in_use = true}
+	slots := [1]Serve_Conn_Slot{{srv = &srv, in_use = true}}
+	slot := &slots[0]
 	sync.atomic_add(&srv.active_conns, 1)
 	defer sync.atomic_sub(&srv.active_conns, 1)
+
+	when ODIN_OS != .WASI {
+		Watchdog_State :: struct {
+			srv:         ^Serve_State,
+			slots:       []Serve_Conn_Slot,
+			mu:          sync.Mutex,
+			cv:          sync.Cond,
+			stop:        bool,
+			interval_ms: u64,
+		}
+		wd: Watchdog_State
+		wd_th: ^thread.Thread
+		if srv.request_timeout_ms > 0 {
+			wd = Watchdog_State{
+				srv         = &srv,
+				slots       = slots[:],
+				interval_ms = min(max(srv.request_timeout_ms / 2, u64(1)), u64(25)),
+			}
+			wd_proc :: proc(t: ^thread.Thread) {
+				st := (^Watchdog_State)(t.data)
+				sync.mutex_lock(&st.mu)
+				defer sync.mutex_unlock(&st.mu)
+				for !st.stop {
+					sync.cond_wait_with_timeout(&st.cv, &st.mu, time.Duration(st.interval_ms) * time.Millisecond)
+					if st.stop { break }
+					serve_check_slot_deadlines(st.srv, st.slots)
+				}
+			}
+			old_alloc := context.allocator
+			context.allocator = srv.lalloc
+			wd_th = thread.create(wd_proc)
+			context.allocator = old_alloc
+			if wd_th != nil {
+				wd_th.data = &wd
+				thread.start(wd_th)
+			}
+		}
+		defer if wd_th != nil {
+			sync.mutex_lock(&wd.mu)
+			wd.stop = true
+			sync.cond_signal(&wd.cv)
+			sync.mutex_unlock(&wd.mu)
+			old_alloc := context.allocator
+			context.allocator = srv.lalloc
+			thread.join(wd_th)
+			thread.destroy(wd_th)
+			context.allocator = old_alloc
+		}
+	}
 
 	buf := make([dynamic]u8, 0, 4096, srv.lalloc)
 	defer delete(buf)
 
 	if ov, has_ov := stdin_override.?; has_ov {
-		if len(ov) > 0 && serve_conn_feed_chunk(&slot, &buf, ov, &sw) {
-			serve_conn_flush_eof(&slot, buf[:], &sw)
+		if len(ov) > 0 && serve_conn_feed_chunk(slot, &buf, ov, &sw) {
+			serve_conn_flush_eof(slot, buf[:], &sw)
 		}
 		return EXIT_OK
 	}
 
 	tmp: [4096]u8
+	feed_ok := true
 	for !serve_is_stopped() && !sw.failed {
 		n, rerr := os.read(os.stdin, tmp[:])
 		if n > 0 {
-			if !serve_conn_feed_chunk(&slot, &buf, tmp[:n], &sw) {
+			if !serve_conn_feed_chunk(slot, &buf, tmp[:n], &sw) {
+				feed_ok = false
 				break
 			}
 			continue
@@ -169,8 +221,8 @@ run_serve_stdio :: proc(
 		}
 		break
 	}
-	if !sw.failed && !serve_is_stopped() {
-		serve_conn_flush_eof(&slot, buf[:], &sw)
+	if feed_ok && !sw.failed && !serve_is_stopped() {
+		serve_conn_flush_eof(slot, buf[:], &sw)
 	}
 	return EXIT_OK
 }
@@ -1274,14 +1326,154 @@ serve_conn_read_loop :: proc(slot: ^Serve_Conn_Slot, writer: ^Serve_Writer, read
 @(private = "file")
 SERVE_REQ_TOO_LARGE_MSG :: "request exceeds --max-request-bytes limit"
 
+// Bounded prefix scan to recover a top-level string or integer `"id"` from an oversized
+// request without buffering or full JSON parsing. Scans at most 4096 bytes.
+@(private = "file", optimization_mode = "favor_size")
+serve_extract_id_prefix :: proc(a: []u8, b: []u8 = nil) -> (out: [256]u8, n: int) {
+	MAX_SCAN :: 4096
+	total := min(len(a) + len(b), MAX_SCAN)
+	byte_at :: proc "contextless" (a, b: []u8, i: int) -> u8 {
+		return a[i] if i < len(a) else b[i - len(a)]
+	}
+	skip_ws :: proc "contextless" (a, b: []u8, i, total: int) -> int {
+		j := i
+		for j < total {
+			c := byte_at(a, b, j)
+			if c != ' ' && c != '\t' && c != '\r' && c != '\n' { break }
+			j += 1
+		}
+		return j
+	}
+	i := skip_ws(a, b, 0, total)
+	if i >= total || byte_at(a, b, i) != '{' { return }
+	i += 1
+	depth := 1
+	for i < total {
+		i = skip_ws(a, b, i, total)
+		if i >= total { return }
+		c := byte_at(a, b, i)
+		if c == '}' { return }
+		if c == ',' { i += 1; continue }
+		if c != '"' { return }
+		// Scan object key string at depth == 1.
+		key_start := i
+		i += 1
+		is_id := false
+		if depth == 1 && i + 2 < total && byte_at(a, b, i) == 'i' && byte_at(a, b, i + 1) == 'd' && byte_at(a, b, i + 2) == '"' {
+			is_id = true
+			i += 3
+		} else {
+			for i < total {
+				ch := byte_at(a, b, i)
+				i += 1
+				if ch == '\\' {
+					if i < total { i += 1 }
+				} else if ch == '"' {
+					break
+				}
+			}
+		}
+		_ = key_start
+		i = skip_ws(a, b, i, total)
+		if i >= total || byte_at(a, b, i) != ':' { return }
+		i = skip_ws(a, b, i + 1, total)
+		if i >= total { return }
+		val_start := i
+		vc := byte_at(a, b, i)
+		if is_id {
+			if vc == '"' {
+				i += 1
+				closed := false
+				for i < total {
+					ch := byte_at(a, b, i)
+					i += 1
+					if ch == '\\' {
+						if i < total { i += 1 }
+					} else if ch == '"' {
+						closed = true
+						break
+					}
+				}
+				if !closed { return }
+				vlen := i - val_start
+				if vlen > len(out) { return }
+				for k in 0 ..< vlen { out[k] = byte_at(a, b, val_start + k) }
+				return out, vlen
+			}
+			if vc == '-' || (vc >= '0' && vc <= '9') {
+				if vc == '-' { i += 1 }
+				digs := 0
+				for i < total {
+					ch := byte_at(a, b, i)
+					if ch < '0' || ch > '9' { break }
+					digs += 1
+					i += 1
+				}
+				if digs == 0 || i >= total { return }
+				nxt := byte_at(a, b, i)
+				if nxt != ',' && nxt != '}' && nxt != ' ' && nxt != '\t' && nxt != '\r' && nxt != '\n' { return }
+				vlen := i - val_start
+				if vlen > len(out) { return }
+				for k in 0 ..< vlen { out[k] = byte_at(a, b, val_start + k) }
+				return out, vlen
+			}
+			return
+		}
+		// Skip non-id value to check subsequent top-level fields.
+		if vc == '"' {
+			i += 1
+			for i < total {
+				ch := byte_at(a, b, i)
+				i += 1
+				if ch == '\\' {
+					if i < total { i += 1 }
+				} else if ch == '"' {
+					break
+				}
+			}
+		} else if vc == '{' || vc == '[' {
+			d := 1
+			i += 1
+			for i < total && d > 0 {
+				ch := byte_at(a, b, i)
+				i += 1
+				if ch == '"' {
+					for i < total {
+						sc := byte_at(a, b, i)
+						i += 1
+						if sc == '\\' {
+							if i < total { i += 1 }
+						} else if sc == '"' {
+							break
+						}
+					}
+				} else if ch == '{' || ch == '[' {
+					d += 1
+				} else if ch == '}' || ch == ']' {
+					d -= 1
+				}
+			}
+			if d > 0 { return }
+		} else {
+			for i < total {
+				ch := byte_at(a, b, i)
+				if ch == ',' || ch == '}' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' { break }
+				i += 1
+			}
+		}
+	}
+	return
+}
+
 @(private = "file", optimization_mode = "favor_size")
 serve_dispatch_trimmed_line :: proc(slot: ^Serve_Conn_Slot, line: []u8, w: ^Serve_Writer) -> bool {
 	srv := slot.srv
-	if u64(len(line)) > srv.max_request_bytes {
-		serve_write_error(w, "", "REQUEST_TOO_LARGE", SERVE_REQ_TOO_LARGE_MSG, alloc = srv.lalloc)
+	l := line[:len(line) - 1] if (len(line) > 0 && line[len(line) - 1] == '\r') else line
+	if u64(len(l)) > srv.max_request_bytes {
+		id_buf, id_n := serve_extract_id_prefix(l)
+		serve_write_error(w, string(id_buf[:id_n]), "REQUEST_TOO_LARGE", SERVE_REQ_TOO_LARGE_MSG, alloc = srv.lalloc)
 		return false
 	}
-	l := line[:len(line) - 1] if (len(line) > 0 && line[len(line) - 1] == '\r') else line
 	serve_dispatch_slot_line(slot, l, w)
 	return !w.failed
 }
@@ -1300,7 +1492,8 @@ serve_conn_feed_chunk :: proc(slot: ^Serve_Conn_Slot, buf: ^[dynamic]u8, chunk: 
 	// Check framing overflow before appending unbounded bytes.
 	nl_in_chunk := bytes.index_byte(chunk, '\n')
 	if nl_in_chunk < 0 && u64(len(buf^)) + u64(len(chunk)) > max_req {
-		serve_write_error(w, "", "REQUEST_TOO_LARGE", SERVE_REQ_TOO_LARGE_MSG, alloc = srv.lalloc)
+		id_buf, id_n := serve_extract_id_prefix(buf^[:], chunk)
+		serve_write_error(w, string(id_buf[:id_n]), "REQUEST_TOO_LARGE", SERVE_REQ_TOO_LARGE_MSG, alloc = srv.lalloc)
 		return false
 	}
 	if _, aerr := append(buf, ..chunk); aerr != nil {
@@ -1315,7 +1508,8 @@ serve_conn_feed_chunk :: proc(slot: ^Serve_Conn_Slot, buf: ^[dynamic]u8, chunk: 
 		nl := bytes.index_byte(buf^[:], '\n')
 		if nl < 0 {
 			if u64(len(buf^)) > max_req {
-				serve_write_error(w, "", "REQUEST_TOO_LARGE", SERVE_REQ_TOO_LARGE_MSG, alloc = srv.lalloc)
+				id_buf, id_n := serve_extract_id_prefix(buf^[:])
+				serve_write_error(w, string(id_buf[:id_n]), "REQUEST_TOO_LARGE", SERVE_REQ_TOO_LARGE_MSG, alloc = srv.lalloc)
 				return false
 			}
 			break

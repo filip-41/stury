@@ -109,8 +109,8 @@ stury serve (--socket PATH | --stdio) [--max-cache N] [--max-request-bytes N]
 
 stury completions <bash|zsh|fish>
 
-stury help [SUBCOMMAND] | stury help schema <infer|sample|odin|check|diff>
-stury help <sql|sq|jsonpath|xpath|css|json|csv|yaml|xml|html|toml|columnar|sheet>
+stury help [SUBCOMMAND] | stury help schema <infer|sample|odin|diff>
+stury help <jq|sql|sq|jsonpath|xpath|css|json|csv|yaml|xml|html|toml|columnar|sheet|table|markdown>
 
 stury -h | -V | --build-configuration
 ```
@@ -175,7 +175,7 @@ For filter execution:
 | Given | Behaviour |
 | --- | --- |
 | no `FILE` (or `-`) | reads standard input |
-| no `FILTER` | runs `.` (or `input` under `--sq`, `$` under `--jsonpath`, `SELECT * FROM _` under `--sql`) |
+| no `FILTER` (and no positional `FILE`) | runs `.` (or `input` under `--sq`, `$` under `--jsonpath`, `SELECT * FROM _` under `--sql`, `/*` under `--xpath`, `*` under `--css`) |
 | no `FILTER` and both stdin and stdout are terminals | prints short usage to stderr and exits `2` |
 
 `stury check` (without an active `stury.toml`) and `stury fmt` with no `FILE` when stdin is a terminal print a short usage hint (including `-` for explicit stdin) to stderr and exit `2`. Empty (or BOM-only) input produces zero records (exit `0`) in query mode matching jq 1.8.2; in `check`, `fmt`, and `edit`, empty/BOM-only single-document JSON fails consistently with `empty input` (exit `5`), while framed stream formats (`ndjson`, `--seq`) validly contain zero records (exit `0`).
@@ -205,7 +205,7 @@ jq's deprecated `--argfile` flag and internal test/debug flags (`--run-tests`, `
 
 #### Supported formats
 
-Format names are case-insensitive. When `--from` is omitted, each named file's extension picks the format after stripping an optional compression suffix (`.gz`, `.zst`, `.zlib`, `.lz4`, `.bz2`, `.xz`, `.br`, `.lzma`, `.lz`). Under `--decompress auto` (the default), `.gz` (gzip), `.zst` (Zstandard, including `--zstd-dict` formatted or raw dictionaries, 128 MiB max window), `.zlib`, `.lz4` (LZ4 frame), `.bz2` (bzip2), and `.xz` (XZ/LZMA2) inputs are detected by magic bytes (and extension) and decompressed transparently, bounded by `--max-memory` (256 MiB default). For stdin and extensionless or unknown-extension files without `--from`, `stury` probes up to the first 8 KiB to auto-detect binary magic (Parquet, Arrow, XLSX/ODS, CBOR/MessagePack) and unambiguous non-JSON formats (XML, HTML, YAML, TOML) while keeping valid or broken JSON as JSON; `--explain` prints `detected <fmt> (probed)` when probing selects a format.
+Format names are case-insensitive. When `--from` is omitted, each named file's extension picks the format after stripping an optional compression suffix (`.gz`, `.zst`, `.zlib`, `.lz4`, `.bz2`, `.xz`, `.br`, `.lzma`, `.lz`). Under `--decompress auto` (the default), `.gz` (gzip), `.zst` (Zstandard, including `--zstd-dict` formatted or raw dictionaries, 128 MiB max window), `.zlib`, `.lz4` (LZ4 frame), `.bz2` (bzip2), and `.xz` (XZ/LZMA2) inputs are detected by magic bytes (and extension) and decompressed transparently, bounded by `--max-memory` (256 MiB default) and a default 100× decompression-ratio guard (`max(1 MiB, 100 * compressed_bytes)`; raise with `--expansion-limit`). For stdin and extensionless or unknown-extension files without `--from`, `stury` probes up to the first 8 KiB to auto-detect binary magic (Parquet, Arrow, XLSX/ODS, CBOR/MessagePack) and unambiguous non-JSON formats (XML, HTML, YAML, TOML) while keeping valid or broken JSON as JSON; `--explain` prints `detected <fmt> (probed)` when probing selects a format.
 
 | Format | `--from` / `--to` names & aliases | Extensions | Notes |
 | --- | --- | --- | --- |
@@ -313,7 +313,7 @@ Passing `--xml-arrays`, `--unread-entities`, `--yaml-schema`, `--out-yaml-schema
 | `--xinclude-base DIR` | XML input with `--xinclude` | Override the sandbox root directory for XInclude `href` resolution (defaults to each input file's directory, or the current working directory for stdin). |
 | `--expansion-limit N` | YAML and XML input | Cap total expanded bytes from YAML aliases and internal-subset DTD entities (positive integer; default `max(1 MiB, 100 * input_bytes)`). |
 | `--unread-entities` | XML input | Keep references to undeclared entities as literal text instead of failing. |
-| `--non-finite` | JSON / JSONC input and JSON query/`fmt` output | Tolerate `NaN`, `Infinity`, and `-Infinity` tokens in JSON/JSONC input (also `non_finite = true` in `stury.toml`), and allow emitting non-finite floats from JSON5/YAML/CBOR/etc. to JSON output. Without `--non-finite`, query mode refuses non-finite JSON output values with exit `5` and the offending RFC 6901 JSON Pointer (matching `fmt --to json`). |
+| `--non-finite` | JSON / JSONC input and JSON query/`fmt` output | Tolerate `NaN`, `Infinity`, and `-Infinity` tokens in JSON/JSONC input (also `non_finite = true` in `stury.toml`), and map non-finite floats to RFC 8259 JSON in both query mode and `fmt --to json` (`NaN` → `null`, `+Infinity` → `1.7976931348623157e+308`, `-Infinity` → `-1.7976931348623157e+308`). Without `--non-finite`, non-finite JSON output values fail with exit `5` and the offending RFC 6901 JSON Pointer. |
 
 #### Compression and character encoding options
 
@@ -512,7 +512,7 @@ Three modes:
    - `--set` compares arrays as unordered sets; `--position` compares strictly by index (mutually exclusive; default is sequence LCS).
    - `--key [PATH=]MEMBER` (repeatable) matches array elements by object member `MEMBER` (optionally scoped to `PATH`, e.g. `--key .users=id`). Exits `2` if a `--key` rule matches no array element.
    - `--ignore-path /PTR` (repeatable) excludes matching RFC 6901 JSON Pointer subtrees (with `*` single-segment wildcard support, e.g. `--ignore-path /updated_at` or `--ignore-path /items/*/id`) from both default structural diffs and `--emit-patch` output.
-   - `-C` / `-M` control ANSI color highlighting on human diff output (and unified diffs in `fmt --diff` / `edit --diff`); auto-enabled on a TTY unless `NO_COLOR` or `-M`.
+   - `-C` / `-M` control ANSI color highlighting on human diff output (unified diffs in `fmt --diff` and structural diffs in `edit --diff`); auto-enabled on a TTY unless `NO_COLOR` or `-M`.
    - `--facts` includes all metadata fact differences (such as comments, tags, anchors, and attributes). XML and HTML attributes are compared by default even without `--facts` and render as `.&attr` paths.
 2. **Shape diff** (`stury diff --shape OLD NEW`): infers schemas for both inputs and compares their structure.
 3. **Schema compatibility diff** (`stury schema diff OLD NEW`): compares JSON Schema, SQL DDL, XSD, or DTD schemas (including XML attribute constraints), reports keyword changes, and proves backward (`old ⊆ new`) and forward (`new ⊆ old`) inclusion with counterexample witnesses when inclusion fails. For SQL DDL tables, primary-key (`primaryKey`), `UNIQUE` (`uniqueKeys`), and foreign-key (`foreignKey`) changes are reported as changes too (`old -> new` column lists, e.g. `org_id->orgs(id)`; constraint names and group order alone are not changes), so a key-only change still exits `1` without `--compat`. Identifier case alone is not a change, nor is key-group order, but column order within a key (index order) is reported as a change. Key changes also feed the `--compat` verdicts. Keys constrain whole datasets, not single rows, and the inclusion prover judges single rows: it can produce no dataset witness, and an added key may even be redundant (for example `UNIQUE` on the primary-key column), so no precise dataset-level `No` follows from the key lists alone. A key change therefore only ever downgrades a direction it contradicts, from `Yes` to `Unknown` at the key keyword, and `--compat` exits `1` for that direction: a pure addition of key groups (`Narrows`, such as a new `UNIQUE` or foreign key) under `backward`/`full`, a pure removal (`Widens`) under `forward`/`full`, and a changed or incomparable key set (`Both`) under either. The provable direction is kept: purely adding groups does not downgrade `forward` (every dataset valid under the new, larger key set is valid under the old), and purely removing groups does not downgrade `backward`. `--table NAME` selects the compared table in both files when either is multi-table.

@@ -73,7 +73,7 @@ parse_build_opts :: proc(
 	}
 	dups := tape.Duplicates(opts.dups_policy)
 	selector := tape.Sheet_Selector(opts.sheet_selector)
-	sheet_str, sheet_ok := c_string(opts.sheet_name, opts.sheet_name_len)
+	sheet_str, sheet_ok := c_string(opts.sheet_name, opts.sheet_name_len, allow_null = true)
 	if !sheet_ok {
 		return {}, err_static(.Invalid_Arg, "invalid sheet_name buffer or length")
 	}
@@ -215,11 +215,11 @@ parse_write_opts :: proc(
 	if opts.yaml_dialect > STURY_YAML_1_1 {
 		return {}, err_static(.Invalid_Arg, "invalid yaml_dialect")
 	}
-	xml_root, xml_ok := c_string(opts.xml_root, opts.xml_root_len)
+	xml_root, xml_ok := c_string(opts.xml_root, opts.xml_root_len, allow_null = true)
 	if !xml_ok {
 		return {}, err_static(.Invalid_Arg, "invalid xml_root buffer or length")
 	}
-	sheet_name, sheet_ok := c_string(opts.sheet_name, opts.sheet_name_len)
+	sheet_name, sheet_ok := c_string(opts.sheet_name, opts.sheet_name_len, allow_null = true)
 	if !sheet_ok {
 		return {}, err_static(.Invalid_Arg, "invalid sheet_name buffer or length")
 	}

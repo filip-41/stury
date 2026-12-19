@@ -22,6 +22,7 @@ Search_Options :: struct {
 	overlap:     bool,
 	comments:    bool,
 	ignore_case: bool,
+	rule:        string,
 }
 
 @(private)
@@ -160,6 +161,15 @@ parse_search_options :: proc(ctx: ^Eval_Ctx, opt_val: query.Value) -> (opts: Sea
 				case "comments":    opts.comments = flag
 				case "ignore_case": opts.ignore_case = flag
 				}
+			}
+		case "rule":
+			if query.type_of(v) != .String || len(query.text_of(v)) == 0 {
+				bad = true
+			} else {
+				cloned, cerr := strings.clone(query.text_of(v), query.heap_allocator(h))
+				if cerr != nil { return opts, query.fail_memory(h) }
+				if len(opts.rule) > 0 { delete(opts.rule, query.heap_allocator(h)) }
+				opts.rule = cloned
 			}
 		case:
 			return opts, ctx_raise(ctx, "unknown search option '", key, "'")
@@ -514,7 +524,18 @@ run_peg_text_search :: proc(sc: ^Text_Hit_Scan, s: string, prog: ^peg.Program) -
 	}
 	peg_sc, scst := ensure_peg_scratch(ctx)
 	if scst != .Ok { return false, scst }
-	entry, first := prog.entry_rule, prog.rules[prog.entry_rule].first
+	defer peg.scratch_trim(peg_sc)
+	entry := prog.entry_rule
+	if len(sc.st.rule) > 0 {
+		rid, rok := peg.find_rule(prog, sc.st.rule)
+		if !rok {
+			return false, ctx_raise(ctx, "unknown PEG rule '", sc.st.rule, "'")
+		}
+		entry = rid
+	}
+	first := prog.rules[entry].first
+	lead_cc, has_lead_cc := peg.leading_greedy_class(prog, entry)
+	tried_any := false
 
 	for pos := 0; pos <= len(s); {
 		if sc.st.has_max && sc.st.count >= sc.st.max_matches { sc.st.done = true; return false, .Ok }
@@ -537,9 +558,18 @@ run_peg_text_search :: proc(sc: ^Text_Hit_Scan, s: string, prog: ^peg.Program) -
 			rem := u64(hit_max_nodes) - sc.st.peg_nodes if u64(hit_max_nodes) > sc.st.peg_nodes else u64(1)
 			hit_max_nodes = u32(min(rem, u64(max(u32))))
 		}
-		res, pst := query.peg_match_at(h, prog, peg_sc, s, pos, entry, emit = true, budget = ctx.steps, max_nodes = hit_max_nodes)
+		res, pst := query.peg_match_at(h, prog, peg_sc, s, pos, entry, emit = true, budget = ctx.steps, max_nodes = hit_max_nodes, keep_memo = tried_any)
+		tried_any = true
 		if pst != .Ok { return false, pst }
-		if res.status != .Ok { pos = utf8_next_pos(s, pos); continue }
+		if res.status != .Ok {
+			if has_lead_cc {
+				next_pos := peg.advance_class_run(prog, lead_cc, s, pos)
+				pos = next_pos if next_pos > pos else utf8_next_pos(s, pos)
+			} else {
+				pos = utf8_next_pos(s, pos)
+			}
+			continue
+		}
 
 		if !sc.loc_ready { init_text_hit_loc(h, sc) }
 		byte_off, line, col: int
@@ -552,7 +582,7 @@ run_peg_text_search :: proc(sc: ^Text_Hit_Scan, s: string, prog: ^peg.Program) -
 		match_origin := tape.Origin{byte = u64(byte_off), line = u64(line - 1) if line > 0 else 0, col = u64(col - 1) if col > 0 else 0}
 		hi := clamp(res.end_pos, pos, len(s))
 		val, vst := query.peg_events_to_value(h, prog, peg_sc.events[:], s, pos, hi, hit_max_nodes, match_origin, synthetic = !sc.has_loc, origin_spans = sc.origin_spans)
-		peg.scratch_trim(peg_sc)
+		clear(&peg_sc.events)
 		if vst != .Ok { return false, vst }
 		if ctx.opts.max_nodes > 0 {
 			hit_nodes := u64(1)
@@ -978,6 +1008,7 @@ eval_search_with_subject :: proc(
 	if len(e.args) < 2 { return false, ctx_raise(ctx, "search requires subject and pattern") }
 	if !has_borrowed_raw && subject.kind == .Absent { return false, ctx_raise(ctx, "search subject cannot be absent") }
 	opts: Search_Options
+	defer if len(opts.rule) > 0 { delete(opts.rule, query.heap_allocator(h)) }
 	if len(e.args) >= 3 && e.args[2] != nil {
 		opt_val, ost := eval_value_expr(ctx, e.args[2])
 		if ost != .Ok { return false, ost }

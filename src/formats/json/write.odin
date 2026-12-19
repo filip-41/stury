@@ -622,6 +622,17 @@ put_number :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.No
 		when T == .Json5 {
 			write.put(out, tape.span_bytes(w.doc, t.lo, t.n))
 			return true
+		} else {
+			if w.non_finite {
+				if kind == .Nan {
+					write.put(out, transmute([]u8)string("null"))
+				} else {
+					raw := tape.span_bytes(w.doc, t.lo, t.n)
+					neg := len(raw) > 0 && raw[0] == '-'
+					write.put(out, transmute([]u8)string("-1.7976931348623157e+308" if neg else "1.7976931348623157e+308"))
+				}
+				return true
+			}
 		}
 	} else {
 		buf: [write.NUMBER_ROOM]u8
@@ -629,9 +640,9 @@ put_number :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.No
 			write.put(out, transmute([]u8)s)
 			return true
 		}
-		when T == .Json5 {
-			if nv, nok := tape.node_number(w.doc, at); nok && nv.kind == .Float {
-				f := transmute(f64)nv.bits
+		if nv, nok := tape.node_number(w.doc, at); nok && nv.kind == .Float {
+			f := transmute(f64)nv.bits
+			when T == .Json5 {
 				if f != f {
 					write.put(out, transmute([]u8)string("NaN"))
 					return true
@@ -643,6 +654,21 @@ put_number :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.No
 				if f < 0 && f * 2 == f {
 					write.put(out, transmute([]u8)string("-Infinity"))
 					return true
+				}
+			} else {
+				if w.non_finite {
+					if f != f {
+						write.put(out, transmute([]u8)string("null"))
+						return true
+					}
+					if f > 0 && f * 2 == f {
+						write.put(out, transmute([]u8)string("1.7976931348623157e+308"))
+						return true
+					}
+					if f < 0 && f * 2 == f {
+						write.put(out, transmute([]u8)string("-1.7976931348623157e+308"))
+						return true
+					}
 				}
 			}
 		}

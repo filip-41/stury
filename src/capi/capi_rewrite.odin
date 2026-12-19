@@ -134,7 +134,7 @@ rw_content_op :: proc "c" (
 ) -> Err {
 	context = runtime.default_context()
 	if handle == nil { return err_static(.Invalid_Arg, null_msg) }
-	s, ok := c_string(content, n)
+	s, ok := c_string(content, n, allow_null = true)
 	if !ok { return err_static(.Invalid_Arg, "invalid content") }
 	return err_from_rewriter(nil, op(handle, s, is_html))
 }
@@ -239,7 +239,7 @@ stury_html_rewriter_write :: proc "c" (
 	if rw == nil {
 		return err_static(.Invalid_Arg, "null rewriter")
 	}
-	bytes, ok := c_bytes(chunk, n)
+	bytes, ok := c_bytes(chunk, n, allow_null = true)
 	if !ok {
 		return err_static(.Invalid_Arg, "invalid chunk buffer or length")
 	}
@@ -294,7 +294,7 @@ stury_html_el_set_attr :: proc "c" (el: ^engine.Html_Rewriter_Element, name: [^]
 	context = runtime.default_context()
 	if el == nil { return err_static(.Invalid_Arg, "null element") }
 	ns, nok := c_string(name, name_len)
-	vs, vok := c_string(val, val_len)
+	vs, vok := c_string(val, val_len, allow_null = true)
 	if !nok || !vok { return err_static(.Invalid_Arg, "invalid attribute name or value") }
 	return err_from_rewriter(nil, engine.html_element_set_attr(el, ns, vs))
 }

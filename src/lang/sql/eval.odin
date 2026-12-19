@@ -181,7 +181,7 @@ is_parallel_algebraic_group :: proc(prog: ^Program) -> bool {
 			return false
 		}
 		switch spec.kind {
-		case .Count_Star, .Count, .Sum, .Avg, .Min, .Max, .Median:
+		case .Count_Star, .Count, .Sum, .Avg, .Min, .Max, .Median, .Stddev_Samp, .Stddev_Pop, .Var_Samp, .Var_Pop, .Quantile:
 		case .Array_Agg, .String_Agg:
 			return false
 		}

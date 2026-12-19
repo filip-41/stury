@@ -149,7 +149,7 @@ exec_direct_coarse_parallel :: proc(
 	if !pipeline_open(&pipe, src, delim, ro.runner, opts.release_input, opts.release_input_ctx, release_minus) {
 		return {}, false
 	}
-	use_arena := ro.budget.memory == 0 && hook.allocator_has_free(opts.allocator)
+	use_arena := (ro.budget.memory == 0 || ro.budget.memory >= 16 << 20) && hook.allocator_has_free(opts.allocator)
 
 	Direct_Job :: struct {
 		dec:             ^Decision,

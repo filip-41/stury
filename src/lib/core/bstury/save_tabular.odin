@@ -364,7 +364,7 @@ encode_num_tile :: proc(
 		if nbm != nil {
 			nbm[r >> 3] |= u8(1) << u32(r & 7)
 		}
-		if exact_numbers && t.spelling & tape.BINARY_NUM_TEXT != 0 {
+		if exact_numbers && (!is_bin || t.spelling & tape.BINARY_NUM_TEXT != 0) {
 			return true
 		}
 		num: spell.Number
@@ -433,7 +433,10 @@ encode_num_tile :: proc(
 				return true
 			}
 		case .Float:
-			if intrinsics.expect((is_bin && (t.spelling & tape.BINARY_NUM_TEXT != 0 || t.n > 9)) || (!is_bin && t.n >= 19), false) {
+			if intrinsics.expect((is_bin && (t.spelling & tape.BINARY_NUM_TEXT != 0 || t.n >= 9)) || (!is_bin && t.n >= 19), false) {
+				if is_bin && t.spelling & tape.BINARY_NUM_TEXT == 0 {
+					return true
+				}
 				raw := tape.span_bytes(doc, t.lo, t.n)
 				if (is_bin || needs_exact_decimal(raw)) && tape.is_json_number(raw) {
 					return true

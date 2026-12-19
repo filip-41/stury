@@ -400,10 +400,10 @@ repl_render_doc :: proc(
 @(private = "file", optimization_mode = "favor_size")
 repl_render_outputs :: proc(
 	o: ^Options,
-	preview_cfg, stdout_cfg: ^Render_Config,
+	preview_cfg, stdout_cfg, save_cfg: ^Render_Config,
 	items_buf: []u8,
 	count: u64,
-	preview_buf, next_stdout: ^[dynamic]u8,
+	preview_buf, next_stdout, next_save: ^[dynamic]u8,
 	eval_budget: tape.Budget,
 	bguard: ^Locked_Allocator,
 	balloc: runtime.Allocator,
@@ -412,6 +412,7 @@ repl_render_outputs :: proc(
 ) -> (err_msg: string) {
 	clear(preview_buf)
 	clear(next_stdout)
+	clear(next_save)
 	if count == 0 {
 		return ""
 	}
@@ -431,6 +432,11 @@ repl_render_outputs :: proc(
 	if preview_cfg.color != stdout_cfg.color {
 		if serr := repl_render_doc(o, stdout_cfg, &doc, count, next_stdout, eval_budget, bguard, balloc, input_bytes, alloc); serr != "" {
 			return serr
+		}
+	}
+	if preview_cfg.color && stdout_cfg.color {
+		if sv_err := repl_render_doc(o, save_cfg, &doc, count, next_save, eval_budget, bguard, balloc, input_bytes, alloc); sv_err != "" {
+			return sv_err
 		}
 	}
 	return ""
@@ -948,6 +954,7 @@ Repl_Ctx :: struct {
 	aux_sources:  []engine.Aux_Source,
 	preview_cfg:  ^Render_Config,
 	stdout_cfg:   ^Render_Config,
+	save_cfg:     ^Render_Config,
 	load_guard:   ^Locked_Allocator,
 	load_alloc:   runtime.Allocator,
 	input_bytes:  u64,
@@ -955,6 +962,7 @@ Repl_Ctx :: struct {
 	alloc:        runtime.Allocator,
 	preview_cap:  int,
 	last_stdout:  ^[]u8,
+	last_save:    ^[]u8,
 	last_preview: ^[]u8,
 }
 
@@ -1007,8 +1015,10 @@ repl_run_filter :: proc(
 	defer delete(preview_buf)
 	next_stdout := make([dynamic]u8, 0, 0 if eval_budget.memory > 0 else 1024, eval_alloc)
 	defer delete(next_stdout)
+	next_save := make([dynamic]u8, 0, 0 if eval_budget.memory > 0 else 1024, eval_alloc)
+	defer delete(next_save)
 	t_write := time.tick_now()
-	rerr := repl_render_outputs(rc.eff_o, rc.preview_cfg, rc.stdout_cfg, col.items_buf[:], col.count, &preview_buf, &next_stdout, eval_budget, eval_guard_ptr, eval_alloc, rc.input_bytes, rc.alloc)
+	rerr := repl_render_outputs(rc.eff_o, rc.preview_cfg, rc.stdout_cfg, rc.save_cfg, col.items_buf[:], col.count, &preview_buf, &next_stdout, &next_save, eval_budget, eval_guard_ptr, eval_alloc, rc.input_bytes, rc.alloc)
 	write_ms := time.duration_milliseconds(time.tick_since(t_write))
 	if rerr != "" {
 		repl_errf(rc.stderr_w, "stury: error: %s\n", rerr)
@@ -1032,6 +1042,18 @@ repl_run_filter :: proc(
 		}
 		delete(rc.last_stdout^, rc.load_alloc)
 		rc.last_stdout^ = new_stdout
+
+		src_save := next_save[:] if (rc.preview_cfg.color && rc.stdout_cfg.color) else (preview_buf[:] if !rc.preview_cfg.color else next_stdout[:])
+		delete(rc.last_save^, rc.load_alloc)
+		rc.last_save^ = nil
+		if rc.stdout_cfg.color && len(src_save) > 0 {
+			if ns, nserr := make([]u8, len(src_save), rc.load_alloc); nserr == nil {
+				copy(ns, src_save)
+				rc.last_save^ = ns
+			} else if rc.eff_o.budget.memory > 0 {
+				sync.atomic_store(&rc.load_guard.exceeded, 0)
+			}
+		}
 
 		delete(rc.last_preview^, rc.load_alloc)
 		rc.last_preview^ = nil
@@ -1162,18 +1184,22 @@ run_repl :: proc(
 
 	eff_o := o^
 	mode := Repl_Mode.Sq if eff_o.sq else (.Sql if eff_o.sql else (.Jsonpath if eff_o.jsonpath else .Jq))
-	rebuild_cfgs :: proc(eo: ^Options, stderr_is_tty: bool, stderr_w: io.Writer, pcfg, scfg: ^Render_Config, alloc: runtime.Allocator) {
+	rebuild_cfgs :: proc(eo: ^Options, stderr_is_tty: bool, stderr_w: io.Writer, pcfg, scfg, svcfg: ^Render_Config, alloc: runtime.Allocator) {
 		render_config_destroy(pcfg, alloc)
 		render_config_destroy(scfg, alloc)
+		render_config_destroy(svcfg, alloc)
 		preview_color := eo.color_mode == .Always || (eo.color_mode == .Auto && stderr_is_tty && !eo.raw && (!eo.has_to || eo.to_render == .Table))
 		pcfg^ = build_render_config(eo, preview_color, stderr_w, alloc)
 		scfg^ = build_render_config(eo, eo.color_mode == .Always, io.Writer{} if pcfg.color else stderr_w, alloc)
+		svcfg^ = build_render_config(eo, false, io.Writer{}, alloc)
 	}
 	preview_cfg: Render_Config
 	stdout_cfg: Render_Config
-	rebuild_cfgs(&eff_o, stderr_is_tty, stderr_w, &preview_cfg, &stdout_cfg, alloc)
+	save_cfg: Render_Config
+	rebuild_cfgs(&eff_o, stderr_is_tty, stderr_w, &preview_cfg, &stdout_cfg, &save_cfg, alloc)
 	defer render_config_destroy(&preview_cfg, alloc)
 	defer render_config_destroy(&stdout_cfg, alloc)
+	defer render_config_destroy(&save_cfg, alloc)
 
 	line_buf := make([dynamic]u8, 0, 0 if o.budget.memory > 0 else 256, load_alloc)
 	defer delete(line_buf)
@@ -1181,6 +1207,8 @@ run_repl :: proc(
 	defer delete(expr_buf)
 	last_stdout: []u8
 	defer delete(last_stdout, load_alloc)
+	last_save: []u8
+	defer delete(last_save, load_alloc)
 	last_preview: []u8
 	defer delete(last_preview, load_alloc)
 
@@ -1206,6 +1234,7 @@ run_repl :: proc(
 		aux_sources  = aux_sources[:],
 		preview_cfg  = &preview_cfg,
 		stdout_cfg   = &stdout_cfg,
+		save_cfg     = &save_cfg,
 		load_guard   = &load_guard,
 		load_alloc   = load_alloc,
 		input_bytes  = repl_input_bytes,
@@ -1213,6 +1242,7 @@ run_repl :: proc(
 		alloc        = alloc,
 		preview_cap  = preview_cap,
 		last_stdout  = &last_stdout,
+		last_save    = &last_save,
 		last_preview = &last_preview,
 	}
 
@@ -1337,12 +1367,12 @@ run_repl :: proc(
 				continue
 			case ":raw":
 				eff_o.raw = !eff_o.raw
-				rebuild_cfgs(&eff_o, stderr_is_tty, stderr_w, &preview_cfg, &stdout_cfg, alloc)
+				rebuild_cfgs(&eff_o, stderr_is_tty, stderr_w, &preview_cfg, &stdout_cfg, &save_cfg, alloc)
 				repl_errf(stderr_w, "raw: %s\n", "on" if eff_o.raw else "off")
 				continue
 			case ":compact":
 				eff_o.compact = !eff_o.compact
-				rebuild_cfgs(&eff_o, stderr_is_tty, stderr_w, &preview_cfg, &stdout_cfg, alloc)
+				rebuild_cfgs(&eff_o, stderr_is_tty, stderr_w, &preview_cfg, &stdout_cfg, &save_cfg, alloc)
 				repl_errf(stderr_w, "compact: %s\n", "on" if eff_o.compact else "off")
 				continue
 			case ":history":
@@ -1376,8 +1406,9 @@ run_repl :: proc(
 					repl_errln(stderr_w, "stury: repl: no evaluated output to save")
 					continue
 				}
-				if write_atomic_artifact(cmd_arg, last_stdout, ".stury-out-", "output file", stderr_w, alloc) {
-					repl_errf(stderr_w, "saved %d bytes to %s\n", len(last_stdout), cmd_arg, flush = false)
+				save_data := last_save if stdout_cfg.color else last_stdout
+				if write_atomic_artifact(cmd_arg, save_data, ".stury-out-", "output file", stderr_w, alloc) {
+					repl_errf(stderr_w, "saved %d bytes to %s\n", len(save_data), cmd_arg, flush = false)
 				}
 				repl_flush_writer(stderr_w)
 				continue

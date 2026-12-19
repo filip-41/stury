@@ -62,7 +62,7 @@ baseline_filter_take :: proc(bf: ^Baseline_Filter, fp: string) -> (suppressed: b
 
 // Loads a versioned JSON baseline file via stury's JSON engine.
 // When `allow_missing` is true (used by `--update-baseline`), a non-existent file returns `(ok = true, existed = false)`.
-@(private = "file", optimization_mode = "favor_size")
+@(private, optimization_mode = "favor_size")
 baseline_load :: proc(
 	path: string,
 	allow_missing: bool,
@@ -141,8 +141,17 @@ baseline_load :: proc(
 		fstr, heap_buf, fstat := tape.decode_text(&doc, fn, stack_buf[:], alloc)
 		defer if heap_buf != nil { delete(heap_buf, alloc) }
 		if fstat == .Out_Of_Memory { return fail_oom(stderr_w) }
-		if fstat != .Ok || fstr == "" {
-			return fail_invalid(stderr_w, path, "entry \"fingerprint\" must be a non-empty string")
+		is_valid_fp := len(fstr) == 64
+		if is_valid_fp {
+			for ch in transmute([]u8)fstr {
+				if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+					is_valid_fp = false
+					break
+				}
+			}
+		}
+		if fstat != .Ok || !is_valid_fp {
+			return fail_invalid(stderr_w, path, "entry \"fingerprint\" must be a 64-character lowercase SHA-256 hex string")
 		}
 		entry_count := 1
 		if cn, cnt_p := tape.member(r, elem, "count"); cnt_p == .Found {

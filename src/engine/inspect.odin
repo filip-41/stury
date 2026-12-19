@@ -388,7 +388,9 @@ inspect_sheet_json :: proc(
 	defer sheet.workbook_info_destroy(&info)
 
 	first: bool
-	jb_open_inspect(b, &first, file_label, "xlsx" if sp == .Xlsx else "ods", len(src)) or_return
+	is_xlsm := sp == .Xlsx && (info.has_macros || (len(file_label) >= 5 && strings.equal_fold(file_label[len(file_label) - 5:], ".xlsm")))
+	fmt_name := "xlsm" if is_xlsm else ("xlsx" if sp == .Xlsx else "ods")
+	jb_open_inspect(b, &first, file_label, fmt_name, len(src)) or_return
 	jb_field_bool(b, &first, "date_1904", info.date_1904) or_return
 	jb_field_bool(b, &first, "has_macros", info.has_macros) or_return
 	jb_field_bool(b, &first, "has_calc_chain", info.has_calc_chain) or_return

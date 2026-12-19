@@ -215,7 +215,18 @@ append_tabular_column :: proc(
 					offs[k + 1] = i32le(len(cb.data))
 				} else {
 					if is_utf8 {
-						if t.kind != .String && t.kind != .Plain { return ops_write.Refused{at, .No_Spelling} }
+						if t.kind != .String && t.kind != .Plain {
+							if doc.format != nil && doc.format.options == .Dsv && (t.kind == .Number || t.kind == .True || t.kind == .False) {
+								if cb.null_count > 0 { set_bitmap_bit(&cb.validity, k, true, batch_rows) or_return }
+								s := "true" if t.kind == .True else ("false" if t.kind == .False else (string(src[t.lo:][:t.n]) if not_held else string(tape.span_bytes(doc, t.lo, t.n))))
+								if u64(len(cb.data)) + u64(len(s)) > u64(max(i32)) { return ops_write.Refused{at, .No_Spelling} }
+								if len(s) > 0 { push_bytes(&cb.data, raw_data(s), len(s)) or_return }
+								offs[k + 1] = i32le(len(cb.data))
+								at += stride
+								continue
+							}
+							return ops_write.Refused{at, .No_Spelling}
+						}
 					} else {
 						if t.kind != .Bytes && t.kind != .String && t.kind != .Plain { return ops_write.Refused{at, .No_Spelling} }
 					}

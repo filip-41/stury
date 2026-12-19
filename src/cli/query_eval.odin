@@ -384,7 +384,12 @@ cli_value_emit :: proc(
 	}
 	if allow_tabular && cfg.to_non_json {
 		if cfg.one_doc && sync.atomic_load(&cfg.docs_emitted) >= 1 {
-			w.err_msg = fmt.aprintf("--to %s writes one document: the filter gave a second output; collect the outputs into one value with [...]", cfg.to_name, allocator = w.alloc)
+			e_one, _ := engine.entry_of_spec(cfg.to_spec)
+			if e_one.family == .Xml {
+				w.err_msg = fmt.aprintf("--to %s writes one document: the filter gave a second output; pass --root NAME to wrap multiple outputs in a root element", cfg.to_name, allocator = w.alloc)
+			} else {
+				w.err_msg = fmt.aprintf("--to %s writes one document: the filter gave a second output; collect the outputs into one value with [...]", cfg.to_name, allocator = w.alloc)
+			}
 			return .Write_Error
 		}
 		e, _ := engine.entry_of_spec(cfg.to_spec)
@@ -481,9 +486,16 @@ cli_value_emit :: proc(
 			w.err_msg = strings.clone("Cannot dump a string containing NUL with --raw-output0 option", w.alloc)
 			return .Failed
 		}
+		if w.h.err.kind == .Depth {
+			w.err_query_kind = .Exceeded
+		}
 		if sh.lang == .Jq {
 			e := query.take_error(&w.h)
 			w.err_msg = jq.error_message(&w.h, &e, w.alloc)
+			query.destroy_error(&w.h, &e)
+		} else if w.h.err.kind != .None {
+			e := query.take_error(&w.h)
+			w.err_msg = strings.clone(query.error_summary(&e), w.alloc)
 			query.destroy_error(&w.h, &e)
 		}
 		return .Failed

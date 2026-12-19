@@ -48,7 +48,7 @@ build_route_options :: proc "contextless" (req: Route_Request) -> engine.Route_O
 		input_bytes               = req.input_bytes,
 		serial_eval_ctx           = req.serial_eval_ctx,
 		allow_rerun_whole         = true,
-		disable_projection_direct = req.disable_projection_direct || budget.steps > 0 || budget.memory > 0,
+		disable_projection_direct = req.disable_projection_direct || budget.steps > 0 || (budget.memory > 0 && budget.memory < MEM_PARALLEL_MIN),
 		disable_fold              = req.disable_fold || budget.steps > 0,
 		avail_callbacks           = req.avail_callbacks,
 	}
@@ -165,12 +165,15 @@ session_is_pipeline :: proc(s: ^Query_Session) -> bool {
 	return s != nil && s.lang == .Sql && s.sql_prog != nil && s.sql_prog.exec_mode == .Pipeline && !sql.is_stream_limit(s.sql_prog)
 }
 
+@(private = "file")
+MEM_PARALLEL_MIN :: u64(16 << 20)
+
 session_needs_serial_eval :: proc "contextless" (s: ^Query_Session, budget: tape.Budget) -> bool {
-	return s != nil && s.lang == .Sql && (budget.steps > 0 || budget.memory > 0)
+	return s != nil && s.lang == .Sql && (budget.steps > 0 || (budget.memory > 0 && budget.memory < MEM_PARALLEL_MIN))
 }
 
 session_needs_serial_pipeline :: proc "contextless" (s: ^Query_Session, budget: tape.Budget) -> bool {
-	return s != nil && s.lang == .Sql && s.sql_prog != nil && s.sql_prog.exec_mode == .Pipeline && (budget.steps > 0 || budget.memory > 0)
+	return s != nil && s.lang == .Sql && s.sql_prog != nil && s.sql_prog.exec_mode == .Pipeline && (budget.steps > 0 || (budget.memory > 0 && budget.memory < MEM_PARALLEL_MIN))
 }
 
 Session_Exec_Options :: struct {

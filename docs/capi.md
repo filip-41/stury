@@ -223,7 +223,8 @@ Schema language selector `stury_schema_lang_t`: `STURY_SCHEMA_JSON` (`0`), `STUR
 Query language selector `stury_query_lang_t`: `STURY_QUERY_JQ` (`0`), `STURY_QUERY_JSONPATH` (`1`), `STURY_QUERY_SQL` (`2`), `STURY_QUERY_XPATH` (`3`), and `STURY_QUERY_SQ` (`4`).
 
 - `stury_query_compile(a, src, len, lang, &out)` / `stury_query_free(prog)`: compiles a query in `lang` into an immutable, thread-safe `stury_query_t` handle. For `STURY_QUERY_SQ`, query expressions run with `stury_query_eval` and `update { ... }` blocks run with `stury_overlay_apply_sq`.
-- `stury_query_eval(a, prog, src, len, fmt, opts, emit, emit_ctx)`: evaluates `prog` against `src` with optional `stury_eval_opts_t`. For `STURY_QUERY_SQL`, `src == NULL`, `len == 0`, and `fmt == STURY_FORMAT_UNKNOWN` are permitted when querying solely resolved external sources.
+- `stury_query_eval(a, prog, src, len, fmt, opts, emit, emit_ctx)`: evaluates `prog` against `src` with optional `stury_eval_opts_t`. In `STURY_QUERY_SQL`, the primary input document `src` is bound to both table names `input` and `_` (e.g. `SELECT * FROM _` or `SELECT * FROM input`). For `STURY_QUERY_SQL`, `src == NULL`, `len == 0`, and `fmt == STURY_FORMAT_UNKNOWN` are permitted when querying solely resolved external sources.
+- **Buffer pointer contract:** Required input buffers (`src`, `pointer`, `json`, `schema_src`, `name`, `path`) reject `NULL` with `STURY_ERR_INVALID_ARG` even when `len == 0` (to pass an empty RFC 6901 root pointer or empty string, pass a non-`NULL` pointer such as `""` with `len == 0`). Optional string fields inside option structs (`opts.sheet_name`, `opts.xml_root`) and optional attribute/chunk values may be `{NULL, 0}`.
 
 `stury_eval_opts_t` configures query evaluation:
 
@@ -248,6 +249,30 @@ Query language selector `stury_query_lang_t`: `STURY_QUERY_JQ` (`0`), `STURY_QUE
   - `STURY_DIFF_VALUE` (`0`): JSON array of structural changes `[{"path":...,"op":...,"old"?:...,"new"?:...}]`.
   - `STURY_DIFF_SHAPE` (`1`): schema compatibility report `{"backward":...,"forward":...,"changes":[...],"witness_backward"?:...,"witness_forward"?:...}`.
   - `STURY_DIFF_JSON_PATCH` (`2`): RFC 6902 JSON Patch array `[{"op":...,"path":...,"value"?:...}]`.
+
+### Streaming HTML rewriter (`stury_html_rewriter_*`)
+
+Rewrites HTML chunks in a single streaming pass via CSS selector callbacks, delivering output bytes through `stury_emit_fn`:
+
+- **Options (`stury_html_rewriter_opts_t`)**: `{ stury_budget_t budget; }` (`NULL` = defaults).
+- **Insertion positions (`stury_html_pos_t`)**: `STURY_HTML_POS_BEFORE` (`0`), `STURY_HTML_POS_AFTER` (`1`), `STURY_HTML_POS_PREPEND` (`2`), `STURY_HTML_POS_APPEND` (`3`), `STURY_HTML_POS_SET_INNER` (`4`), `STURY_HTML_POS_REPLACE` (`5`).
+- **Lifecycle & streaming**:
+  - `stury_html_rewriter_new(a, opts, emit, emit_ctx, &out)` / `stury_html_rewriter_free(rw)`
+  - `stury_html_rewriter_on_element(a, rw, selector, selector_len, fn, ctx)`
+  - `stury_html_rewriter_on_text(a, rw, selector, selector_len, fn, ctx)`
+  - `stury_html_rewriter_write(a, rw, chunk, n)` / `stury_html_rewriter_end(a, rw)`
+- **Element handles (`stury_html_el_t`, valid only inside `stury_html_el_fn`)**:
+  - `stury_html_el_tag_name(el, &out, &out_len)` / `stury_html_el_set_tag_name(el, name, len)`
+  - `stury_html_el_get_attr(el, name, name_len, &val, &val_len)` / `stury_html_el_set_attr(el, name, name_len, val, val_len)` / `stury_html_el_remove_attr(el, name, name_len)`
+  - `stury_html_el_insert(el, pos, content, len, is_html)` (all 6 `STURY_HTML_POS_*` positions)
+  - `stury_html_el_remove(el)` / `stury_html_el_remove_and_keep_content(el)`
+  - `stury_html_el_on_end_tag(el, fn, ctx)`
+- **Text chunk handles (`stury_html_text_t`, valid only inside `stury_html_text_fn`)**:
+  - `stury_html_text_bytes(tc, &out, &out_len)` / `stury_html_text_is_last(tc)`
+  - `stury_html_text_insert(tc, pos, content, len, is_html)` (`BEFORE`, `AFTER`, `REPLACE`) / `stury_html_text_remove(tc)`
+- **End-tag handles (`stury_html_end_tag_t`, valid only inside `stury_html_end_tag_fn`)**:
+  - `stury_html_end_tag_name(et, &out, &out_len)`
+  - `stury_html_end_tag_insert(et, pos, content, len, is_html)` (`BEFORE`, `AFTER`, `REPLACE`) / `stury_html_end_tag_remove(et)`
 
 ## C99 / C\+\+11 quickstart
 
@@ -321,9 +346,9 @@ int main(void) {
 Compile and link (macOS / Linux):
 
 ```sh
-cc -std=c99 -Wall -Wextra -Werror -Isrc main.c build/libstury.dylib -Wl,-rpath,build -o main
+cc -std=c99 -Wall -Wextra -Werror -Isrc main.c build/capi/libstury.dylib -Wl,-rpath,build/capi -o main
 # or with C++11:
-c++ -std=c++11 -Wall -Wextra -Werror -Isrc main.cpp build/libstury.so -Wl,-rpath,build -o main
+c++ -std=c++11 -Wall -Wextra -Werror -Isrc main.cpp build/capi/libstury.so -Wl,-rpath,build/capi -o main
 # or statically against build/capi/libstury.a (add -lm -ldl on Linux):
 cc -std=c99 -Wall -Wextra -Werror -Isrc main.c build/capi/libstury.a -pthread -o main
 ```
@@ -344,7 +369,7 @@ EMIT_FN = ctypes.CFUNCTYPE(
     ctypes.c_bool, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t
 )
 
-lib = ctypes.CDLL("./build/libstury.dylib")  # or libstury.so / stury.dll
+lib = ctypes.CDLL("./build/capi/libstury.dylib")  # or libstury.so / stury.dll
 vp, cp, sz, u32 = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32
 u8p = ctypes.POINTER(ctypes.c_uint8)
 

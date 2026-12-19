@@ -151,7 +151,10 @@ exprs_structurally_equal :: proc(a, b: ^Expr, depth, max_depth: int) -> bool {
 		}
 		return true
 	case .Call:
-		if a.func_kind != b.func_kind || a.is_distinct != b.is_distinct || a.star != b.star || len(a.list) != len(b.list) || (a.over != nil) != (b.over != nil) {
+		if a.func_kind != b.func_kind || a.is_distinct != b.is_distinct || a.star != b.star || len(a.list) != len(b.list) || (a.over != nil) != (b.over != nil) || (a.filter != nil) != (b.filter != nil) {
+			return false
+		}
+		if a.filter != nil && !exprs_structurally_equal(a.filter, b.filter, depth + 1, max_depth) {
 			return false
 		}
 		if a.over != nil {

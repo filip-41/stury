@@ -423,11 +423,13 @@ write_built_doc_to :: proc(
 	}
 	if to_e.family == .Bstury {
 		sopts := stury.Bstury_Save_Opts {
-			compression      = .Zstd if o.compress == .Zstd else .None,
-			origin_framing   = bstury_origin_framing,
-			origin_format_id = bstury_origin_fmt_id,
-			preserve_styles  = true,
-			preserve_archive = true,
+			compression       = .Zstd if o.compress == .Zstd else .None,
+			compression_level = int(o.compress_level),
+			origin_framing    = bstury_origin_framing,
+			origin_format_id  = bstury_origin_fmt_id,
+			preserve_styles   = true,
+			preserve_archive  = true,
+			exact_numbers     = true,
 		}
 		wdr, werr := engine.bstury_write_to(eff_w, doc, .Bstury, eff_wopts, sopts, alloc)
 		if werr != nil { return wdr, false, werr }
@@ -1402,6 +1404,7 @@ fmt_one_file :: proc(
 	}
 	eff_to_one_doc := to_one_doc
 	bstury_emit_seq := false
+	bstury_emit_lines := false
 	bstury_origin_framing := engine.bstury_framing_of(fr)
 	bstury_origin_fmt_id := tape.Format_Id(0)
 	if e.family == .Bstury {
@@ -1425,6 +1428,9 @@ fmt_one_file :: proc(
 			}
 			if info.origin_framing == .Seq && (!o.has_to || to_e.family == .Json) {
 				bstury_emit_seq = true
+			}
+			if info.origin_framing == .Lines && (!o.has_to || to_e.family == .Json) {
+				bstury_emit_lines = true
 			}
 		}
 	}
@@ -1458,8 +1464,12 @@ fmt_one_file :: proc(
 		return EXIT_RUNTIME, false, false
 	}
 
-	want_compact_default := !eff_o.indent_set && (eff_o.to_framing == .Lines || (!eff_o.has_to && fr == .Lines))
+	want_compact_default := !eff_o.indent_set && (eff_o.to_framing == .Lines || bstury_emit_lines || (!eff_o.has_to && fr == .Lines))
 	wopts := make_write_opts(&eff_o, to_sp, 0 if want_compact_default else eff_o.indent)
+	if bstury_emit_lines && to_e.family == .Json && !eff_o.indent_set && !eff_o.tab && eff_o.to_framing == .Single {
+		wopts.framing = .Lines
+		wopts.indent = 0
+	}
 	if preserve_yaml_merge {
 		ro_y, _ := ro.format.(tape.Yaml_Options)
 		ro_y.no_merge = true
@@ -1468,7 +1478,7 @@ fmt_one_file :: proc(
 		w_y.no_merge = true
 		wopts.format = w_y
 	}
-	if e.family == .Sheet && to_e.family == .Sheet && eff_o.sheet_in.sheet == "" && !eff_o.sheet_in.all_sheets && eff_o.out_sheet == "" {
+	if e.family == .Sheet && (to_e.family == .Sheet || to_e.family == .Bstury) && eff_o.sheet_in.sheet == "" && !eff_o.sheet_in.all_sheets && eff_o.out_sheet == "" {
 		fr = .Single
 		so := eff_o.sheet_in
 		so.no_header = eff_o.dsv_in.no_header
@@ -1700,16 +1710,25 @@ fmt_one_file :: proc(
 					return EXIT_RUNTIME, false, false
 				}
 				sopts := stury.Bstury_Save_Opts {
-					compression      = .Zstd if o.compress == .Zstd else .None,
-					origin_framing   = bstury_origin_framing,
-					origin_format_id = bstury_origin_fmt_id,
-					preserve_styles  = true,
-					preserve_archive = true,
+					compression       = .Zstd if o.compress == .Zstd else .None,
+					compression_level = int(o.compress_level),
+					origin_framing    = bstury_origin_framing,
+					origin_format_id  = bstury_origin_fmt_id,
+					preserve_styles   = true,
+					preserve_archive  = true,
+					exact_numbers     = true,
 				}
 				wtxt, werr = engine.bstury_write_documents(docs[:], sopts, dalloc)
 				if werr == nil { docs_written^ += 1 }
 			} else if to_e.tabular {
 				wtxt, wdr, werr = fmt_docs_to_tabular(docs[:], fr, o, to_sp, wopts, dalloc)
+			} else if to_e.family == .Sheet && len(docs) == 1 && !is_xml_root {
+				if eff_to_one_doc && docs_written^ >= 1 {
+					fmt_refuse_second_doc(o, to_e.name, osink, stderr_w)
+					return EXIT_RUNTIME, false, false
+				}
+				wtxt, wdr, werr = engine.write(&docs[0], to_sp, wopts, dalloc)
+				if werr == nil { docs_written^ += 1 }
 			} else if .Columnar_Buffered_Write in to_e.caps || is_xml_root {
 				if eff_to_one_doc && docs_written^ >= 1 {
 					fmt_refuse_second_doc(o, to_e.name, osink, stderr_w)

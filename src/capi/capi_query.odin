@@ -150,7 +150,7 @@ stury_query_compile :: proc "c" (
 			if prog == nil || (errs[0].kind == .Unlocated && errs[0].msg == "out of memory") {
 				return err_static(.No_Memory, "out of memory")
 			}
-			msg := stury.jq_compile_error_message(errs, alloc)
+			msg := stury.jq_compile_error_message(errs, alloc, text)
 			defer delete(msg, alloc)
 			at := u64(errs[0].loc.start) if (errs[0].kind == .Located && errs[0].loc.start >= 0) else tape.NO_BYTE
 			return Err{code = .Syntax, at = at, message = arena_cstring(a, msg, "jq compile error")}

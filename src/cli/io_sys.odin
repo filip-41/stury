@@ -237,17 +237,9 @@ out_stream_write_raw :: proc(s: ^Out_Stream, p: []u8) -> bool {
 	if s.output_limit > 0 {
 		room := s.output_limit - min(s.total_written, s.output_limit)
 		if u64(len(p)) > room {
-			// Emit only up to the limit, then fail the stream: unbounded pretty-printed
-			// output from a small input is stopped here instead of flooding stdout. Flag
-			// the exceed before the partial emit so a failed flush (e.g. a buffered
-			// sink hitting its own budget) still reports the cap, not a write error.
+			// Stop immediately without flushing the overflowing chunk or buffered partial output.
 			s.output_exceeded = true
-			if room > 0 && !out_stream_write_raw_inner(s, p[:int(room)]) {
-				return false
-			}
-			if s.cursor > 0 && !out_stream_flush(s) {
-				return false
-			}
+			s.cursor = 0
 			s.failed = true
 			if s.io_err == .None {
 				s.io_err = .Short_Write
@@ -390,8 +382,15 @@ report_out_stream_error :: proc(osink: ^Out_Stream, stderr_w: io.Writer) -> int 
 		if !osink.reported {
 			osink.reported = true
 			if stderr_w.procedure != nil {
-				msg := query_output_cap_msg(osink.output_from_mem) if osink.output_exceeded else "Exceeds the memory limit (--max-memory)"
-				fmt.wprintf(stderr_w, "stury: budget exceeded: %s\n", msg)
+				if osink.output_exceeded {
+					if osink.output_from_mem {
+						fmt.wprintf(stderr_w, "stury: budget exceeded: query output exceeds memory limit of %d bytes (--max-memory)\n", osink.output_limit)
+					} else {
+						fmt.wprintf(stderr_w, "stury: budget exceeded: query output exceeds amplification limit of %d bytes\n", osink.output_limit)
+					}
+				} else {
+					fmt.wprintln(stderr_w, "stury: budget exceeded: Exceeds the memory limit (--max-memory)")
+				}
 			}
 		}
 		return EXIT_RUNTIME
@@ -804,6 +803,14 @@ tape_error_hint :: proc "contextless" (err: tape.Error, src: []u8, sp: engine.Sp
 			}
 			if f.at != tape.NO_BYTE && f.at + 1 < u64(len(src)) && src[f.at] == '/' && (src[f.at + 1] == '/' || src[f.at + 1] == '*') {
 				return "hint: pass --from jsonc or --from json5 for comments and trailing commas"
+			}
+			if f.at == 0 && len(src) > 0 && ((src[0] >= 'A' && src[0] <= 'Z') || (src[0] >= 'a' && src[0] <= 'z')) {
+				for b in src[:min(len(src), 512)] {
+					if b == ',' {
+						return "hint: pass --from csv if this input is CSV/delimited text"
+					}
+					if b == '\n' { break }
+				}
 			}
 		}
 	} else if e.family == .Dsv {

@@ -81,6 +81,7 @@ Tree :: struct {
 	cell:          tape.Token,
 	row:           tape.Children,
 	utf16_sort:    bool, // with `sort_keys`, order decoded keys by UTF-16 code units (RFC 8785)
+	non_finite:    bool, // allow non-finite floats in JSON output (`--non-finite`)
 }
 
 when size_of(int) == 8 {
@@ -134,6 +135,7 @@ tree_start :: proc(w: ^Tree, doc: ^tape.Document, opts: Options, holds: tape.Fac
 	w.in_row, w.scratch, w.err = false, nil, nil
 	w.sort_keys, w.length_first, w.no_dups = opts.sort_keys || opts.jcs, false, opts.jcs
 	w.utf16_sort = opts.jcs
+	w.non_finite = opts.non_finite && !opts.jcs
 	w.pairs = {}
 	w.pairs.allocator = allocator
 	w.key_buf = {}

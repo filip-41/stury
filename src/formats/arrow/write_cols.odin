@@ -478,6 +478,15 @@ col_append_node :: proc(
 	case .Utf8, .Binary:
 		if cb.field.kind == .Utf8 {
 			if t.kind != .String && t.kind != .Plain {
+				if doc.format != nil && doc.format.options == .Dsv && (t.kind == .Number || t.kind == .True || t.kind == .False) {
+					s := "true" if t.kind == .True else ("false" if t.kind == .False else string(tape.span_bytes(doc, t.lo, t.n)))
+					if u64(len(cb.data)) + u64(len(s)) > u64(max(i32)) {
+						return ops_write.Refused{at, .No_Spelling}
+					}
+					if len(s) > 0 { push_bytes(&cb.data, raw_data(s), len(s)) or_return }
+					push_i32_le(&cb.values, i32(len(cb.data))) or_return
+					break
+				}
 				return ops_write.Refused{at, .No_Spelling}
 			}
 		} else {

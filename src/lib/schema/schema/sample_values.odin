@@ -249,53 +249,95 @@ format_text :: proc(g: ^Gen, name: string) -> string {
 break_value :: proc(g: ^Gen, plan: ^check.Plan, root: rules.Value) -> bool {
 	v, cerr := rules.clone_value(root, g.scratch, g.scratch, copy_strings = false)
 	if cerr != nil { return false }
+
+	try_mutate_target :: proc(g: ^Gen, plan: ^check.Plan, root_v: ^rules.Value, at: ^rules.Value, defer_null: bool) -> bool {
+		// Prefer domain-specific structural mutations before generic type replacements, and try `null` last
+		// so `--invalid` produces realistic violations rather than trivially emitting bare `null`.
+		structural := make([dynamic]rules.Value, g.scratch)
+		#partial switch x in at^ {
+		case []rules.Value:
+			if len(x) > 0 {
+				append(&structural, x[:len(x) - 1])
+				if dup, err := make([]rules.Value, len(x) + 1, g.scratch); err == nil {
+					copy(dup, x); dup[len(x)] = x[0]
+					append(&structural, dup)
+				}
+			}
+			if ext, err := make([]rules.Value, len(x) + 1, g.scratch); err == nil {
+				copy(ext, x); ext[len(x)] = rules.Null{}
+				append(&structural, ext)
+			}
+		case []rules.Member_Value:
+			for _, i in x {
+				if wo, err := make([]rules.Member_Value, len(x) - 1, g.scratch); err == nil {
+					copy(wo[:i], x[:i]); copy(wo[i:], x[i + 1:])
+					append(&structural, wo)
+				}
+			}
+			if ext, err := make([]rules.Member_Value, len(x) + 1, g.scratch); err == nil {
+				copy(ext, x); ext[len(x)] = {key = "stray", value = rules.Null{}}
+				append(&structural, ext)
+			}
+		case string:
+			append(&structural, strings.concatenate({x, x, "x"}, g.scratch))
+		}
+		for len(structural) > 0 {
+			idx := below(g, len(structural))
+			old := at^
+			at^ = structural[idx]
+			unordered_remove(&structural, idx)
+			if eval_sample(g, plan, root_v^, true) { return true }
+			at^ = old
+		}
+
+		generic := make([dynamic]rules.Value, g.scratch)
+		append(&generic, bool(true), rules.Number_Text{"-1e30"}, rules.Number_Text{"0.5"}, rules.Number_Text{"1e30"},
+			string(""), strings.repeat("x", 300, g.scratch), rules.Value(([]rules.Value)(nil)), rules.Value(([]rules.Member_Value)(nil)))
+		if !defer_null {
+			append(&generic, rules.Null{})
+		}
+		for len(generic) > 0 {
+			idx := below(g, len(generic))
+			old := at^
+			at^ = generic[idx]
+			unordered_remove(&generic, idx)
+			if eval_sample(g, plan, root_v^, true) { return true }
+			at^ = old
+		}
+		if defer_null {
+			old := at^
+			at^ = rules.Null{}
+			if eval_sample(g, plan, root_v^, true) { return true }
+			at^ = old
+		}
+		return false
+	}
+
+	// First try mutating a descendant leaf/child when the root is a non-empty container, so `--invalid`
+	// preserves the outer shape and breaks a concrete field or element instead of replacing the whole doc.
 	at := &v
+	descended := false
 	for {
 		#partial switch &x in at^ {
-		case []rules.Value:        if len(x) > 0 && below(g, 3) != 0 { at = &x[below(g, len(x))]; continue }
-		case []rules.Member_Value: if len(x) > 0 && below(g, 3) != 0 { at = &x[below(g, len(x))].value; continue }
+		case []rules.Value:
+			if len(x) > 0 && (!descended || below(g, 3) != 0) {
+				at = &x[below(g, len(x))]
+				descended = true
+				continue
+			}
+		case []rules.Member_Value:
+			if len(x) > 0 && (!descended || below(g, 3) != 0) {
+				at = &x[below(g, len(x))].value
+				descended = true
+				continue
+			}
 		}
 		break
 	}
-	mutants := make([dynamic]rules.Value, g.scratch)
-	append(&mutants, rules.Null{}, bool(true), rules.Number_Text{"-1e30"}, rules.Number_Text{"0.5"}, rules.Number_Text{"1e30"},
-		string(""), strings.repeat("x", 300, g.scratch), rules.Value(([]rules.Value)(nil)), rules.Value(([]rules.Member_Value)(nil)))
-	#partial switch x in at^ {
-	case []rules.Value:
-		if len(x) > 0 {
-			append(&mutants, x[:len(x) - 1])
-			if dup, err := make([]rules.Value, len(x) + 1, g.scratch); err == nil {
-				copy(dup, x); dup[len(x)] = x[0]
-				append(&mutants, dup)
-			}
-		}
-		if ext, err := make([]rules.Value, len(x) + 1, g.scratch); err == nil {
-			copy(ext, x); ext[len(x)] = rules.Null{}
-			append(&mutants, ext)
-		}
-	case []rules.Member_Value:
-		for _, i in x {
-			if wo, err := make([]rules.Member_Value, len(x) - 1, g.scratch); err == nil {
-				copy(wo[:i], x[:i]); copy(wo[i:], x[i + 1:])
-				append(&mutants, wo)
-			}
-		}
-		if ext, err := make([]rules.Member_Value, len(x) + 1, g.scratch); err == nil {
-			copy(ext, x); ext[len(x)] = {key = "stray", value = rules.Null{}}
-			append(&mutants, ext)
-		}
-	case string:
-		append(&mutants, strings.concatenate({x, x, "x"}, g.scratch))
+	if descended && try_mutate_target(g, plan, &v, at, defer_null = false) {
+		return true
 	}
-	for len(mutants) > 0 {
-		idx := below(g, len(mutants))
-		old := at^
-		at^ = mutants[idx]
-		unordered_remove(&mutants, idx)
-		if eval_sample(g, plan, v, true) { return true }
-		at^ = old
-	}
-	return false
+	return try_mutate_target(g, plan, &v, &v, defer_null = true)
 }
 
 @(private = "file")

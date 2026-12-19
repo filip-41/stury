@@ -217,31 +217,20 @@ p1_infer_facts_labels_inferred_scalars :: proc(t: ^testing.T) {
 }
 
 // =========================================================================
-// P1-2: --stream-errors requires --stream (jq 1.8.2 parity)
+// P1-2: --stream-errors implies --stream (jq 1.8.2 parity)
 // =========================================================================
 
 @(test)
 p1_stream_errors_requires_stream_and_jq_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
-	mixed := "{\"a\":1}\n{broken\n{\"a\":2}\n"
-	path := write_tmp_file(t, dir, "mixed.ndjson", transmute([]u8)mixed); defer delete(path)
-
-	// 1. `--stream-errors` without `--stream` exits 2 with clear usage error across inputs/modes.
-	for args in ([?][]string{
-		{"--stream-errors", "-c", "."},
-		{"--stream-errors", "--skip-bad", "--from", "ndjson", "-c", "."},
-		{"--stream-errors", "--from", "ndjson", "-c", ".", path},
-		{"--stream-errors", "-c", ".a", path},
-		{"--from", "json-seq", "--stream-errors", "-c", "."},
-		{"--sample", "2", "--seed", "1", "--stream-errors", "-c", ".", path},
-		{"--follow", "--stream-errors", "-c", ".", path},
-	}) {
-		r := invoke_str(args, mixed)
+	// 1. `--stream-errors` without `--stream` implies `--stream` (jq 1.8.2 parity).
+	{
+		r := invoke_str({"--stream-errors", "-c", "."}, "[1,2")
 		defer run_out_destroy(&r)
-		testing.expectf(t, r.code == 2, "args=%v: expected exit 2, got %d stderr=%q", args, r.code, r.stderr)
-		testing.expectf(t, strings.contains(r.stderr, "--stream-errors requires --stream"), "args=%v: stderr=%q", args, r.stderr)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stdout, "[[0],1]"), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, "[\"Unfinished JSON term"), r.stdout)
 	}
 
 	// 2. Existing jq 1.8.2 `--stream --stream-errors` behavior stays intact (`[msg, path]`, exit 0).

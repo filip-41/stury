@@ -1110,7 +1110,11 @@ parse_for_expr :: proc(p: ^Parser) -> ^Expr {
 p_finish_flow_terminal :: proc(p: ^Parser, err_msg: string) -> bool {
 	for p.cur.kind == .Semi { p_advance(p) }
 	if p.cur.kind != .RBrace {
-		p_fail(p, .Syntax, err_msg, p.cur)
+		if p.cur.kind == .Eof {
+			p_fail(p, .Syntax, "unclosed '{' block (expected '}')", p.cur)
+		} else {
+			p_fail(p, .Syntax, err_msg, p.cur)
+		}
 		return false
 	}
 	p_advance(p)
@@ -1180,11 +1184,19 @@ parse_flow_body :: proc(
 			return list[:], .Nested, nil, ne
 		}
 		if p_reject_misplaced_verb(p) { return }
+		if p.cur.kind == .Eof {
+			p_fail(p, .Syntax, "unclosed '{' block (expected '}')", p.cur)
+			return
+		}
 		p_fail(p, .Syntax, "expected for clause or terminal (yield/break/for/group)" if allow_for_extras else "expected group clause or terminal", p.cur)
 		return
 	}
 	if !p.has_err {
-		p_fail(p, .Syntax, "for block is missing a terminal yield/break/nested block" if allow_for_extras else "group block is missing a terminal yield/break", p.cur)
+		if p.cur.kind == .Eof {
+			p_fail(p, .Syntax, "unclosed '{' block (expected '}')", p.cur)
+		} else {
+			p_fail(p, .Syntax, "for block is missing a terminal yield/break/nested block" if allow_for_extras else "group block is missing a terminal yield/break", p.cur)
+		}
 	}
 	return
 }
@@ -1228,6 +1240,11 @@ parse_join_clause :: proc(p: ^Parser) -> Clause {
 	return {kind = .Join, offset = tok.lo, join_kind = jk, pattern = pat, expr = src, on = on}
 }
 
+@(private = "file")
+p_is_order_word :: proc(p: ^Parser, word: string) -> bool {
+	return p.cur.kind == .Ident && strings.equal_fold(token_text(p.src, p.cur), word)
+}
+
 @(private)
 parse_order_clause :: proc(p: ^Parser) -> Clause {
 	tok := p_advance(p) // order
@@ -1238,19 +1255,19 @@ parse_order_clause :: proc(p: ^Parser) -> Clause {
 		e := parse_expr(p)
 		if p.has_err { return {} }
 		item := Order_Item{expr = e}
-		if p_is_contextual(p, "asc") {
+		if p_is_order_word(p, "asc") {
 			p_advance(p)
-		} else if p_is_contextual(p, "desc") {
+		} else if p_is_order_word(p, "desc") {
 			p_advance(p)
 			item.descending = true
 		}
-		if p_is_contextual(p, "nulls") {
+		if p_is_order_word(p, "nulls") {
 			p_advance(p)
 			item.has_nulls = true
-			if p_is_contextual(p, "first") {
+			if p_is_order_word(p, "first") {
 				p_advance(p)
 				item.nulls_first = true
-			} else if p_is_contextual(p, "last") {
+			} else if p_is_order_word(p, "last") {
 				p_advance(p)
 				item.nulls_first = false
 			} else {

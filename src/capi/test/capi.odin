@@ -1333,7 +1333,9 @@ capi_all_formats_sheet_and_edge_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, test_set_int(a, ov, pneg, pnegn, 1).code, capi.Err_Code.Edit_Refused)
 		poob, poobn := c_slice("/arr/999")
 		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, poob, poobn).code, capi.Err_Code.Ok)
-		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, nil, 0).code, capi.Err_Code.Edit_Refused)
+		root_buf := [1]u8{0}
+		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, &root_buf[0], 0).code, capi.Err_Code.Edit_Refused)
+		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, nil, 0).code, capi.Err_Code.Invalid_Arg)
 
 		got := test_overlay_commit(t, a, ov)
 		testing.expect(t, strings.contains(got, `"k75":750`) && strings.contains(got, `751`) && strings.contains(got, `800`))

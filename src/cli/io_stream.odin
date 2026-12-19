@@ -485,10 +485,29 @@ byte_stream_decompress_if_needed :: proc(
 		if decomp_mode != .Auto {
 			comp = decompress_mode_to_kind(decomp_mode)
 		} else {
-			Peek_Ctx :: struct { bs: ^Byte_Stream, lim: u64 }
+			Peek_Ctx :: struct { bs: ^Byte_Stream, lim: u64, allow_weak: bool }
+			can_start_comp_magic :: proc "contextless" (b0: u8, allow_weak: bool) -> bool {
+				switch b0 {
+				case 0x1f, 0x28, 0x50..=0x5f, 0x78, 0x04, 'B', 0xfd, 'L':
+					return true
+				case 0x5d:
+					return allow_weak
+				}
+				return allow_weak && (b0 & 0x0f) == 8
+			}
 			peek_stream :: proc(raw_ctx: rawptr, off: u64, _: []u8) -> ([]u8, bool) {
 				c := (^Peek_Ctx)(raw_ctx)
 				if off > u64(max(int)) - 10 || (c.lim > 0 && off >= c.lim) { return nil, false }
+				if off == 0 {
+					if len(byte_stream_unread(c.bs)) == 0 && !c.bs.eof {
+						_ = byte_stream_fill(c.bs)
+					}
+					if c.bs.err != nil { return nil, true }
+					u0 := byte_stream_unread(c.bs)
+					if len(u0) == 0 || !can_start_comp_magic(u0[0], c.allow_weak) {
+						return u0 if len(u0) > 0 else nil, false
+					}
+				}
 				for need := int(off) + 10; len(byte_stream_unread(c.bs)) < need && !c.bs.eof; {
 					if (c.lim > 0 && u64(len(byte_stream_unread(c.bs))) >= c.lim) || !byte_stream_fill(c.bs) { break }
 				}
@@ -496,7 +515,7 @@ byte_stream_decompress_if_needed :: proc(
 				u := byte_stream_unread(c.bs)
 				return u[int(off):] if len(u) > int(off) else nil, false
 			}
-			pctx := Peek_Ctx{bs, read_lim}
+			pctx := Peek_Ctx{bs, read_lim, path_comp != .None}
 			io_err: bool
 			comp, io_err = probe_compression_with(peek_stream, &pctx, allow_weak = path_comp != .None)
 			if io_err { return false, false }
@@ -526,9 +545,14 @@ byte_stream_decompress_if_needed :: proc(
 
 	// 2. Transcoding (UTF-16/UTF-32 BOM auto-detection, declared XML/HTML encoding, explicit `--encoding`, or `--encoding-lossy`).
 	bs.transcoded = false
-	for len(byte_stream_unread(bs)) < 4 && !bs.eof {
-		if !byte_stream_fill(bs) {
-			break
+	if len(byte_stream_unread(bs)) == 0 && !bs.eof {
+		_ = byte_stream_fill(bs)
+	}
+	if u0 := byte_stream_unread(bs); len(u0) > 0 && (u0[0] == 0xef || u0[0] == 0xfe || u0[0] == 0xff || u0[0] == 0x00) {
+		for len(byte_stream_unread(bs)) < 4 && !bs.eof {
+			if !byte_stream_fill(bs) {
+				break
+			}
 		}
 	}
 	if bs.err != nil {

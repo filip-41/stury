@@ -130,7 +130,7 @@ validate_stream_from :: proc "contextless" (src: []u8, lo, steps: u64, $S: Spec,
 	sink_data: rawptr = &w when LAX else nil
 	inline_blocks: [INLINE_BLOCKS]Block = ---
 	inline_flows: [INLINE_FLOWS]Flow = ---
-	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, S == .Yaml_Merge && sink != nil, true, LAX, false, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], opts.seed)
+	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, opts.budget.memory, S == .Yaml_Merge && sink != nil, true, LAX, false, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], opts.seed)
 	defer parser_destroy(&w.p)
 	w.p.pos = lo
 	w.p.ls, w.p.start = lo, lo
@@ -171,7 +171,7 @@ probe_sealed_doc :: proc(
 	sink_data: rawptr = &w when LAX else nil
 	inline_blocks: [INLINE_BLOCKS]Block = ---
 	inline_flows: [INLINE_FLOWS]Flow = ---
-	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, S == .Yaml_Merge && sink != nil, allow_complex, LAX, false, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], opts.seed)
+	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, opts.budget.memory, S == .Yaml_Merge && sink != nil, allow_complex, LAX, false, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], opts.seed)
 	defer parser_destroy(&w.p)
 	w.p.pos, w.p.ls, w.p.start = lo, lo, lo
 	ok: bool
@@ -209,7 +209,7 @@ check_tail_from :: proc(src: []u8, lo: u64, $S: Spec, opts: Options, allow_compl
 	p: Parser
 	inline_blocks: [INLINE_BLOCKS]Block = ---
 	inline_flows: [INLINE_FLOWS]Flow = ---
-	parser_init(&p, src, opts.budget.depth, opts.budget.expansion, false, allow_complex, false, false, dialect_of(opts), scratch, nil, nil, &inline_blocks[0], &inline_flows[0])
+	parser_init(&p, src, opts.budget.depth, opts.budget.expansion, opts.budget.memory, false, allow_complex, false, false, dialect_of(opts), scratch, nil, nil, &inline_blocks[0], &inline_flows[0])
 	defer parser_destroy(&p)
 	if tf := tail_fault(&p, lo); tf != 0 {
 		_, werr, _ := hook.walk_error(tf, &RULES)
@@ -249,7 +249,7 @@ walk_text :: proc "contextless" (
 	sink_data: rawptr = &w if sink != nil else nil
 	inline_blocks: [INLINE_BLOCKS]Block = ---
 	inline_flows: [INLINE_FLOWS]Flow = ---
-	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, S == .Yaml_Merge && sink != nil, allow_complex, H != hook.No_Hooks || LAX, H != hook.No_Hooks, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], opts.seed)
+	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, opts.budget.memory, S == .Yaml_Merge && sink != nil, allow_complex, H != hook.No_Hooks || LAX, H != hook.No_Hooks, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], opts.seed)
 	defer parser_destroy(&w.p)
 	w.p.pos = lo
 	w.p.ls, w.p.start = lo, lo

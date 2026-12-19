@@ -415,10 +415,12 @@ columnar_writer_end :: proc(cw: ^Columnar_Writer, stderr_w: io.Writer = {}) -> (
 			}
 		}
 		sopts := stury.Bstury_Save_Opts {
-			compression      = .Zstd if (cw.out_opts != nil && cw.out_opts.compress == .Zstd) else .None,
-			origin_framing   = .Single if len(cw.bstury_docs) == 1 else .Lines,
-			preserve_styles  = true,
-			preserve_archive = true,
+			compression       = .Zstd if (cw.out_opts != nil && cw.out_opts.compress == .Zstd) else .None,
+			compression_level = int(cw.out_opts.compress_level) if cw.out_opts != nil else 0,
+			origin_framing    = .Single if len(cw.bstury_docs) == 1 else .Lines,
+			preserve_styles   = true,
+			preserve_archive  = true,
+			exact_numbers     = true,
 		}
 		werr := engine.bstury_write_documents_to(cw.sink, cw.bstury_docs[:], sopts, cw.allocator)
 		if werr != nil {

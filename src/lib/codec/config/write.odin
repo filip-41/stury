@@ -14,9 +14,19 @@ put_str :: #force_inline proc(out: ^write.Out, s: string) {
 	write.put(out, transmute([]u8)s)
 }
 
+@(private = "file")
+effective_comment_prefix :: #force_inline proc "contextless" (doc: ^tape.Document, f: tape.Fact, prefix: u8, preserve_semi: bool) -> u8 {
+	if preserve_semi && doc != nil && .Held not_in doc.flags && f.lo < u64(len(doc.src)) {
+		if doc.src[f.lo] == ';' || (f.lo > 0 && doc.src[f.lo - 1] == ';') {
+			return ';'
+		}
+	}
+	return prefix
+}
+
 // Writes leading `.Comment` facts attached to `node`, each prefixed with `indent` and `prefix` (e.g. `#`).
 // Returns true if at least one comment line was emitted.
-write_comments_before :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_Index, indent: string, prefix: u8 = '#') -> (wrote: bool) {
+write_comments_before :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_Index, indent: string, prefix: u8 = '#', preserve_semi := false) -> (wrote: bool) {
 	if .Comment not_in w.doc.present {
 		return false
 	}
@@ -24,7 +34,7 @@ write_comments_before :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_I
 		if f.kind != .Comment {
 			continue
 		}
-		write_comment_body(w.doc, f, out, indent, prefix, true)
+		write_comment_body(w.doc, f, out, indent, effective_comment_prefix(w.doc, f, prefix, preserve_semi), true)
 		wrote = true
 	}
 	return wrote
@@ -32,7 +42,7 @@ write_comments_before :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_I
 
 // Writes the first single-line `.Comment_Inline` fact attached to `node` as ` # body`, if present.
 // Any multi-line or extra `.Comment_Inline` fact that cannot be placed inline is recorded in `w.dropped`.
-write_inline_comment :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_Index, prefix: u8 = '#') -> (wrote: bool) {
+write_inline_comment :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_Index, prefix: u8 = '#', preserve_semi := false) -> (wrote: bool) {
 	if .Comment_Inline not_in w.doc.present {
 		return false
 	}
@@ -46,7 +56,7 @@ write_inline_comment :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_In
 			continue
 		}
 		write.put_byte(out, ' ')
-		write.put_byte(out, prefix)
+		write.put_byte(out, effective_comment_prefix(w.doc, f, prefix, preserve_semi))
 		if len(body) > 0 && body[0] != ' ' && body[0] != '\t' {
 			write.put_byte(out, ' ')
 		}
@@ -57,7 +67,7 @@ write_inline_comment :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_In
 }
 
 // Writes `.Comment_Foot` facts attached to container `node` (after its last child), each ending with `\n`.
-write_foot_comments :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_Index, indent: string, prefix: u8 = '#') -> (wrote: bool) {
+write_foot_comments :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_Index, indent: string, prefix: u8 = '#', preserve_semi := false) -> (wrote: bool) {
 	if .Comment_Foot not_in w.doc.present {
 		return false
 	}
@@ -65,7 +75,7 @@ write_foot_comments :: proc(w: ^write.Tree, out: ^write.Out, node: tape.Node_Ind
 		if f.kind != .Comment_Foot {
 			continue
 		}
-		write_comment_body(w.doc, f, out, indent, prefix, true)
+		write_comment_body(w.doc, f, out, indent, effective_comment_prefix(w.doc, f, prefix, preserve_semi), true)
 		wrote = true
 	}
 	return wrote

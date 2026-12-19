@@ -207,8 +207,12 @@ parse_alias :: proc(p: ^Parser, role: tape.Role) -> bool {
 	if a.open {
 		return fault(p, lo, .Bad_Char, .Alias_Cycle)
 	}
-	p.expanded += a.size
+	p.expanded = max(u64) if a.size > max(u64) - p.expanded else p.expanded + a.size
 	if p.expanded > p.limit {
+		p.fail = hook.walk_result(lo, hook.WALK_EXPANSION)
+		return false
+	}
+	if p.needs_log && p.mem_limit > 0 && p.expanded > p.mem_limit / 2 {
 		p.fail = hook.walk_result(lo, hook.WALK_EXPANSION)
 		return false
 	}

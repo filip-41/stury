@@ -49,8 +49,16 @@ write_ods_zip :: proc(
 	}
 	append_str(&xml_buf, `office:version="1.2"><office:body><office:spreadsheet>`) or_return
 
-	for &ws in sheets {
-		ods_encode_table(&xml_buf, doc, &ws, no_header, &scratch, &f_scratch, &c_scratch, dropped_date_tag, allocator) or_return
+	sm_view: tape.Sheet_Map_View
+	sm_ptr: ^tape.Sheet_Map_View = nil
+	if doc.ext != nil && len(doc.ext.sheet.meta) > 0 {
+		if mv, mok := tape.sheet_map_view(&doc.ext.sheet); mok {
+			sm_view = mv
+			sm_ptr = &sm_view
+		}
+	}
+	for &ws, si in sheets {
+		ods_encode_table(&xml_buf, doc, &ws, si, sm_ptr, no_header, &scratch, &f_scratch, &c_scratch, dropped_date_tag, allocator) or_return
 	}
 	append_str(&xml_buf, `</office:spreadsheet></office:body></office:document-content>`) or_return
 
@@ -79,6 +87,8 @@ ods_encode_table :: proc(
 	dst: ^[dynamic]u8,
 	doc: ^tape.Document,
 	ws: ^Write_Sheet,
+	sheet_idx: int,
+	sm: ^tape.Sheet_Map_View,
 	no_header: bool,
 	scratch, f_scratch, c_scratch: ^[dynamic]u8,
 	dropped_date_tag: ^bool,
@@ -90,6 +100,7 @@ ods_encode_table :: proc(
 
 	r := tape.Reader{doc = doc}
 	has_facts := len(doc.facts) > 0
+	row_num := 1
 	switch ws.kind {
 	case .Empty:
 	case .Tabular:
@@ -99,6 +110,7 @@ ods_encode_table :: proc(
 				ods_append_str_cell(dst, h, "", false, "", false, "", false) or_return
 			}
 			append_str(dst, `</table:table-row>`) or_return
+			row_num += 1
 		}
 		stride := ws.ncols + 1
 		for ri in 0 ..< ws.nrows {
@@ -119,10 +131,12 @@ ods_encode_table :: proc(
 						ods_append_node_cell_plain(dst, doc, vn, scratch, dropped_date_tag) or_return
 					}
 				} else {
-					ods_append_node_cell(dst, doc, vn, scratch, f_scratch, c_scratch, dropped_date_tag) or_return
+					dcol, drow := sheet_cell_shift(sm, sheet_idx, ri, row_num, ci)
+					ods_append_node_cell(dst, doc, vn, scratch, f_scratch, c_scratch, dropped_date_tag, allocator, dcol, drow) or_return
 				}
 			}
 			append_str(dst, `</table:table-row>`) or_return
+			row_num += 1
 		}
 
 	case .Objects:
@@ -132,6 +146,7 @@ ods_encode_table :: proc(
 				ods_append_str_cell(dst, h, "", false, "", false, "", false) or_return
 			}
 			append_str(dst, `</table:table-row>`) or_return
+			row_num += 1
 		}
 		col_map, cmerr := make_col_map(ws.headers[:], allocator)
 		if cmerr != nil { return cmerr }
@@ -140,29 +155,32 @@ ods_encode_table :: proc(
 		if rverr != nil { return rverr }
 		defer delete(row_vals, allocator)
 
-		for row_at in ws.rows {
+		for row_at, ri in ws.rows {
 			fill_object_row_vals(doc, row_at, col_map, row_vals, scratch, allocator) or_return
 
 			append_str(dst, `<table:table-row>`) or_return
-			for vn in row_vals {
+			for vn, ci in row_vals {
 				if vn == tape.NO_NODE || (!has_facts && doc.nodes[vn].kind == .Null) {
 					append_str(dst, `<table:table-cell/>`) or_return
 				} else if !has_facts {
 					ods_append_node_cell_plain(dst, doc, vn, scratch, dropped_date_tag) or_return
 				} else {
-					ods_append_node_cell(dst, doc, vn, scratch, f_scratch, c_scratch, dropped_date_tag) or_return
+					dcol, drow := sheet_cell_shift(sm, sheet_idx, ri, row_num, ci)
+					ods_append_node_cell(dst, doc, vn, scratch, f_scratch, c_scratch, dropped_date_tag, allocator, dcol, drow) or_return
 				}
 			}
 			append_str(dst, `</table:table-row>`) or_return
+			row_num += 1
 		}
 
 	case .Arrays:
-		for row_at in ws.rows {
+		for row_at, ri in ws.rows {
 			append_str(dst, `<table:table-row>`) or_return
 			c, p, cerr := tape.children(r, row_at, allocator)
 			if cerr != nil { return cerr }
 			if p != .Found { return ops_write.Refused{row_at, .Partial} }
 			defer tape.destroy_children(&c)
+			ci := 0
 			for {
 				_, val_n, cp := tape.next_child(r, &c)
 				if cp == .Missing { break }
@@ -174,10 +192,13 @@ ods_encode_table :: proc(
 						ods_append_node_cell_plain(dst, doc, val_n, scratch, dropped_date_tag) or_return
 					}
 				} else {
-					ods_append_node_cell(dst, doc, val_n, scratch, f_scratch, c_scratch, dropped_date_tag) or_return
+					dcol, drow := sheet_cell_shift(sm, sheet_idx, ri, row_num, ci)
+					ods_append_node_cell(dst, doc, val_n, scratch, f_scratch, c_scratch, dropped_date_tag, allocator, dcol, drow) or_return
 				}
+				ci += 1
 			}
 			append_str(dst, `</table:table-row>`) or_return
+			row_num += 1
 		}
 	}
 
@@ -397,10 +418,20 @@ ods_append_node_cell :: proc(
 	node: tape.Node_Index,
 	scratch, f_scratch, c_scratch: ^[dynamic]u8,
 	dropped_date_tag: ^bool,
+	allocator: runtime.Allocator,
+	dcol := 0,
+	drow := 0,
 ) -> Write_Error {
 	formula, comment, link, has_f, has_c, has_l := node_cell_facts(doc, node, f_scratch, c_scratch) or_return
 	if !has_f && !has_c && !has_l {
 		return ods_append_node_cell_plain(dst, doc, node, scratch, dropped_date_tag)
+	}
+	shifted_f: [dynamic]u8
+	defer delete(shifted_f)
+	if has_f && (dcol != 0 || drow != 0) {
+		shifted_f.allocator = allocator
+		translate_ods_formula(formula, dcol, drow, &shifted_f) or_return
+		formula = string(shifted_f[:])
 	}
 
 	t := doc.nodes[node]

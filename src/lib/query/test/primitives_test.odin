@@ -127,7 +127,7 @@ fact_write_any_wraps_synthetic_values_and_keeps_them_synthetic :: proc(t: ^testi
 	_, fs := query.fact_write(h, built, .Tag, "", false, query.text_borrowed("t"))
 	testing.expect_value(t, fs, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Raised)
-	testing.expect_value(t, query.text_of(h.err.a), "cannot write fact on a value with no overlay node")
+	testing.expect_value(t, query.text_of(h.err.a), "cannot edit attribute or fact on a missing or restructured node")
 	query.clear_error(h)
 
 	// Synthetic scalar carries a fact through an overlay and remains synthetic.

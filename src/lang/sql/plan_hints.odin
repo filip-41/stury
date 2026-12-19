@@ -237,7 +237,7 @@ extract_column_agg_hint :: proc(prog: ^Program, plan: ^query.Plan, out_alloc: ru
 	}
 	aggs := make([]query.Column_Agg_Spec, len(s.aggregates), out_alloc) or_return
 	for spec, i in s.aggregates {
-		if spec.is_distinct {
+		if spec.is_distinct || spec.filter != nil {
 			delete(group_cols, out_alloc)
 			delete(aggs, out_alloc)
 			return nil
@@ -250,7 +250,7 @@ extract_column_agg_hint :: proc(prog: ^Program, plan: ^query.Plan, out_alloc: ru
 		case .Avg:        kind = .Avg
 		case .Min:        kind = .Min
 		case .Max:        kind = .Max
-		case .Array_Agg, .String_Agg, .Median:
+		case .Array_Agg, .String_Agg, .Median, .Stddev_Samp, .Stddev_Pop, .Var_Samp, .Var_Pop, .Quantile:
 			delete(group_cols, out_alloc)
 			delete(aggs, out_alloc)
 			return nil
@@ -746,6 +746,9 @@ collect_static_expr :: proc(
 	case .Call:
 		for arg in e.list {
 			collect_static_expr(prog, out, stmt, arg, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
+		}
+		if e.filter != nil {
+			collect_static_expr(prog, out, stmt, e.filter, has_t0_prefix, t0_prefix, t0_wrap_col, include_single_aux, scratch, depth + 1) or_return
 		}
 		if e.over != nil {
 			for pe in e.over.partition_by {

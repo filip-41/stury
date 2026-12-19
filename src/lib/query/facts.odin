@@ -419,7 +419,7 @@ fact_write :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_at
 			}
 			return overlay_write_fact(h, ov_v, kind, attr, is_attr, nv, 0)
 		}
-		err_msg = "cannot write fact on a value with no overlay node"
+		err_msg = "cannot edit attribute or fact on a missing or restructured node"
 	}
 	release(h, v)
 	release(h, nv)

@@ -39,6 +39,8 @@ Machine :: struct {
 	over:                 bool, // the run ended as the step budget or cancellation ran out
 	cancelled:            bool, // the run ended because `cancel` became non-zero
 	budget:               int, // the evaluations a run may take, 0 for any
+	cumulative_steps:     bool, // deduct steps across repeated `run_value` calls on the same `Run`
+	budget_exhausted:     bool, // cumulative step budget reached 0 on a prior call
 	steps:                int, // the evaluations left before the step budget or cancel safepoint runs out, negative for no budget
 	steps_rem:            int, // remaining evaluations past the current cancel-check chunk (-1 for unlimited)
 	cancel:               ^u32, // optional external cancellation flag checked on chunk refill

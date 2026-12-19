@@ -147,8 +147,8 @@ encode_number_token :: #force_inline proc(
 		return true, false
 	case .Float:
 		// Preserve >64-bit integers, >17-digit decimals, pre-spelled binary decimals (Arrow/Parquet DECIMAL),
-		// and folded binary bignums (`is_binary_fmt && t.n > 9`) as exact decimal text automatically.
-		if intrinsics.expect((is_binary_fmt && (t.spelling & tape.BINARY_NUM_TEXT != 0 || t.n > 9)) || (!is_binary_fmt && t.n >= 19), false) {
+		// and folded binary bignums / 9-byte CBOR negative ints (`is_binary_fmt && t.n >= 9`) as exact decimal text automatically.
+		if intrinsics.expect((is_binary_fmt && (t.spelling & tape.BINARY_NUM_TEXT != 0 || t.n >= 9)) || (!is_binary_fmt && t.n >= 19), false) {
 			if is_binary_fmt && t.spelling & tape.BINARY_NUM_TEXT == 0 {
 				var_raw, dok, doom := decode_scalar_slow(doc, t, scratch)
 				if doom { return false, true }

@@ -175,6 +175,11 @@ spell_overlay_value :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, style: tape.
 			nbuf: [32]u8 = ---
 			if k, ok := spell.put_f64(&nbuf[0], n.val.f); ok {
 				append(out, ..nbuf[:k]) or_return
+				has_dot_or_exp := false
+				for ch in nbuf[:k] {
+					if ch == '.' || ch == 'e' || ch == 'E' { has_dot_or_exp = true; break }
+				}
+				if !has_dot_or_exp { append(out, ".0") or_return }
 				return nil
 			}
 			if cx.yaml_opts.dialect == .Json {

@@ -445,35 +445,37 @@ shared_query_init_sql :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stury.Sql
 	scfg.fast_json = fast_json_mode_of(o, cfg) if prog.is_select_star else .None
 	scfg.vars = sh.cli_vars
 	stury.session_init_sql(&sh.session, prog, scfg, alloc)
-	if can_direct_tabular(o, cfg, cfg.to_spec) {
+	if can_direct_tabular(o, cfg, cfg.to_spec) || cfg.to_render == .Table {
 		if cols, cok := stury.sql_static_select_columns(prog, alloc); cok {
-			delim := u8('\t')
-			if te, tok := engine.entry_of_spec(cfg.to_spec); tok && te.id == .Csv {
-				delim = ','
-			}
 			sh.static_tab_cols = cols
-			sh.static_tab_delim = delim
-			if !o.dsv_out.no_header {
-				hbuf := make([dynamic]u8, 0, 64, alloc)
-				hok := true
-				for cname, ci in cols {
-					if ci > 0 {
-						if _, aerr := append(&hbuf, delim); aerr != nil { hok = false; break }
-					}
-					if cerr := engine.append_dsv_cell_text(&hbuf, cname, delim, is_hdr = true, at_start = ci == 0); cerr != nil {
-						hok = false
-						break
-					}
+			if can_direct_tabular(o, cfg, cfg.to_spec) {
+				delim := u8('\t')
+				if te, tok := engine.entry_of_spec(cfg.to_spec); tok && te.id == .Csv {
+					delim = ','
 				}
-				if hok {
-					if _, aerr := append(&hbuf, '\n'); aerr != nil { hok = false }
-				}
-				if hok {
-					sh.static_tab_header = hbuf[:]
-				} else {
-					delete(hbuf)
-					delete(sh.static_tab_cols, alloc)
-					sh.static_tab_cols = nil
+				sh.static_tab_delim = delim
+				if !o.dsv_out.no_header {
+					hbuf := make([dynamic]u8, 0, 64, alloc)
+					hok := true
+					for cname, ci in cols {
+						if ci > 0 {
+							if _, aerr := append(&hbuf, delim); aerr != nil { hok = false; break }
+						}
+						if cerr := engine.append_dsv_cell_text(&hbuf, cname, delim, is_hdr = true, at_start = ci == 0); cerr != nil {
+							hok = false
+							break
+						}
+					}
+					if hok {
+						if _, aerr := append(&hbuf, '\n'); aerr != nil { hok = false }
+					}
+					if hok {
+						sh.static_tab_header = hbuf[:]
+					} else {
+						delete(hbuf)
+						delete(sh.static_tab_cols, alloc)
+						sh.static_tab_cols = nil
+					}
 				}
 			}
 		}

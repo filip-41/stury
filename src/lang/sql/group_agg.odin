@@ -274,6 +274,24 @@ update_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc, v, delim_val: query.Value) -> q
 		acc.has_val = true
 	case .Median:
 		return agg_feed_median(run, acc, v)
+	case .Quantile:
+		if acc.med == nil || !acc.med.has_q_p {
+			ms, mok := ensure_median_state(h, acc)
+			if !mok {
+				run.err_msg = "memory budget exceeded"
+				return .Exceeded
+			}
+			ms.q_p = query.as_f64(delim_val) if delim_val.kind == .Double else 0.5
+			ms.has_q_p = true
+		}
+		return agg_feed_median(run, acc, v)
+	case .Stddev_Samp, .Stddev_Pop, .Var_Samp, .Var_Pop:
+		x := query.as_f64(v)
+		acc.count += 1
+		acc.has_val = true
+		delta := x - acc.w_mean
+		acc.w_mean += delta / f64(acc.count)
+		acc.w_m2 += delta * (x - acc.w_mean)
 	}
 	return .Done
 }
@@ -407,8 +425,78 @@ finalize_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc) -> (val: query.Value, end: qu
 		return tv, .Done
 	case .Median:
 		return finalize_median_acc(run, acc)
+	case .Quantile:
+		return finalize_quantile_acc(run, acc)
+	case .Var_Pop:
+		if !acc.has_val || acc.count < 1 { return query.NULL, .Done }
+		return query.double_value(acc.w_m2 / f64(acc.count)), .Done
+	case .Stddev_Pop:
+		if !acc.has_val || acc.count < 1 { return query.NULL, .Done }
+		return query.double_value(math.sqrt(acc.w_m2 / f64(acc.count))), .Done
+	case .Var_Samp:
+		if !acc.has_val || acc.count < 2 { return query.NULL, .Done }
+		return query.double_value(acc.w_m2 / f64(acc.count - 1)), .Done
+	case .Stddev_Samp:
+		if !acc.has_val || acc.count < 2 { return query.NULL, .Done }
+		return query.double_value(math.sqrt(acc.w_m2 / f64(acc.count - 1))), .Done
 	}
 	return query.NULL, .Done
+}
+
+@(private = "file")
+finalize_quantile_acc :: #force_no_inline proc(run: ^Run, acc: ^Agg_Acc) -> (val: query.Value, end: query.Run_End) {
+	h := run.h
+	ms := acc.med
+	if !acc.has_val || ms == nil {
+		return query.NULL, .Done
+	}
+	p := ms.q_p if ms.has_q_p else 0.5
+	if !ms.use_exact {
+		xs := ms.f64s[:]
+		n := len(xs)
+		if n == 0 { return query.NULL, .Done }
+		if ms.has_nan { return query.double_value(math.nan_f64()), .Done }
+		p_num, p_den, exact_dec := query.quantile_decimal_ratio(p)
+		exact_dec &&= u64(n - 1) <= max(u64) / p_den
+		lo, hi: int
+		rem: u64
+		at: f64
+		if exact_dec {
+			prod := u64(n - 1) * p_num
+			lo = int(prod / p_den)
+			rem = prod % p_den
+			hi = lo if rem == 0 else lo + 1
+		} else {
+			at = f64(n - 1) * p
+			lo, hi = int(math.floor(at)), int(math.ceil(at))
+		}
+		a, aok := select_nth_f64_non_nan(&run.ec, xs, lo)
+		if !aok { return query.ABSENT, run.ec.end }
+		if lo == hi { return query.double_value(a), .Done }
+		b := xs[lo + 1]
+		for x, bi in xs[lo + 2:] {
+			if (bi & 1023) == 1023 && !tick_step(&run.ec) { return query.ABSENT, run.ec.end }
+			if x < b { b = x }
+		}
+		if exact_dec {
+			if math.abs(a) < 1e200 && math.abs(b) < 1e200 {
+				return query.double_value((a * f64(p_den - rem) + b * f64(rem)) / f64(p_den)), .Done
+			}
+			return query.double_value(a + (b - a) * (f64(rem) / f64(p_den))), .Done
+		}
+		return query.double_value(a + (b - a) * (at - f64(lo))), .Done
+	}
+	n := len(ms.exact)
+	if n == 0 { return query.NULL, .Done }
+	arr, ast := query.make_array(h, n)
+	if ast != .Ok { return query.ABSENT, map_heap_end(h) }
+	defer query.release(h, arr)
+	for v in ms.exact {
+		if query.append_owned(h, &arr, query.retain(v)) != .Ok { return query.ABSENT, map_heap_end(h) }
+	}
+	qv, qst := query.quantile(h, arr, query.double_value(p))
+	if qst != .Ok { return query.ABSENT, map_heap_end(h) }
+	return qv, .Done
 }
 
 @(private = "file")

@@ -1,10 +1,17 @@
 package query
 
 import "base:runtime"
+import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
 // Overlay values (`Kind.Overlay`): block lifecycle, COW cloning, handle resolution, and CSS/doc provenance helpers.
+
+@(private)
+Overlay_Group_Key :: struct {
+	parent: tape.Node_Index,
+	key:    string,
+}
 
 Overlay_Block :: struct {
 	using block: Block,
@@ -12,6 +19,7 @@ Overlay_Block :: struct {
 	doc_block:   ^Doc_Block,
 	owned:       bool,
 	synthetic:   bool, // true when wrapping a constructed (non-document) value
+	group_cache: map[Overlay_Group_Key][]tape.Node_Index,
 }
 
 @(private = "file", require_results)
@@ -20,7 +28,48 @@ alloc_overlay_block :: proc(h: ^Heap, ov: ^edit.Overlay, db: ^Doc_Block, owned: 
 	db.rc += 1
 	ob = (^Overlay_Block)(ob_raw)
 	ob.ov, ob.doc_block, ob.owned, ob.synthetic = ov, db, owned, false
+	ob.group_cache = {}
 	return ob, .Ok
+}
+
+@(private)
+overlay_group_nodes :: proc(h: ^Heap, ob: ^Overlay_Block, parent: tape.Node_Index, key: string) -> (nodes: []tape.Node_Index, status: Status) {
+	gk := Overlay_Group_Key{parent = parent, key = key}
+	if cached, found := ob.group_cache[gk]; found {
+		return cached, .Ok
+	}
+	alloc := heap_allocator(h)
+	if ob.group_cache.allocator.procedure == nil {
+		ob.group_cache.allocator = alloc
+	}
+	c, p := tape.named(reader(ob.doc_block), parent, key)
+	if p != .Found {
+		note_presence(h, p)
+		return nil, .Ok
+	}
+	dyn := make([dynamic]tape.Node_Index, 0, 4, alloc)
+	for {
+		_, node, q := tape.next_child(reader(ob.doc_block), &c, .Group)
+		if q != .Found {
+			note_presence(h, q)
+			break
+		}
+		if _, aerr := append(&dyn, node); aerr != nil {
+			delete(dyn)
+			return nil, fail_memory(h)
+		}
+	}
+	key_copy, kerr := strings.clone(key, alloc)
+	if kerr != nil {
+		delete(dyn)
+		return nil, fail_memory(h)
+	}
+	if _, merr := map_insert(&ob.group_cache, Overlay_Group_Key{parent = parent, key = key_copy}, dyn[:]); merr != nil {
+		delete(key_copy, alloc)
+		delete(dyn)
+		return nil, fail_memory(h)
+	}
+	return dyn[:], .Ok
 }
 
 @(private = "file", require_results)

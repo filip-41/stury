@@ -323,6 +323,9 @@ collect_expr_demands :: proc(ds: ^Demand_Set, tmap: ^Table_Need_Map, e: ^Expr, g
 		for arg in e.list {
 			collect_expr_demands(ds, tmap, arg, .Whole, depth + 1)
 		}
+		if e.filter != nil {
+			collect_expr_demands(ds, tmap, e.filter, .Whole, depth + 1)
+		}
 		if e.over != nil {
 			for pe in e.over.partition_by {
 				collect_expr_demands(ds, tmap, pe, .Whole, depth + 1)

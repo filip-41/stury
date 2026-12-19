@@ -637,6 +637,9 @@ resolve_expr :: proc(
 			for arg in e.list {
 				resolve_expr(a, stmt, arg, allow_agg = allow_agg, allow_alias = false, max_table = max_table, depth = depth + 1, allow_win = false, allow_cols = allow_cols)
 			}
+			if e.filter != nil {
+				resolve_expr(a, stmt, e.filter, allow_agg = allow_agg, allow_alias = false, max_table = max_table, depth = depth + 1, allow_win = false, allow_cols = allow_cols)
+			}
 			a.in_win = false
 			resolve_window_spec_exprs(a, stmt, e.over, allow_agg, max_table, depth)
 			if a.err.kind != .None {
@@ -645,6 +648,7 @@ resolve_expr :: proc(
 			wspec := Win_Call_Spec{
 				func_kind   = e.func_kind,
 				args        = e.list,
+				filter      = e.filter,
 				star        = e.star,
 				is_distinct = e.is_distinct,
 				over        = e.over,
@@ -671,11 +675,14 @@ resolve_expr :: proc(
 			for arg in e.list {
 				resolve_expr(a, stmt, arg, allow_agg = false, allow_alias = false, max_table = max_table, depth = depth + 1, allow_win = false)
 			}
+			if e.filter != nil {
+				resolve_expr(a, stmt, e.filter, allow_agg = false, allow_alias = false, max_table = max_table, depth = depth + 1, allow_win = false)
+			}
 			a.in_agg = false
 			if a.err.kind != .None {
 				return
 			}
-			spec := Agg_Spec{is_distinct = e.is_distinct}
+			spec := Agg_Spec{is_distinct = e.is_distinct, filter = e.filter}
 			#partial switch e.func_kind {
 			case .Count:
 				if e.star {
@@ -684,13 +691,18 @@ resolve_expr :: proc(
 					spec.kind = .Count
 					spec.arg = e.list[0]
 				}
-			case .Sum:        spec.kind, spec.arg = .Sum, e.list[0]
-			case .Avg:        spec.kind, spec.arg = .Avg, e.list[0]
-			case .Min:        spec.kind, spec.arg = .Min, e.list[0]
-			case .Max:        spec.kind, spec.arg = .Max, e.list[0]
-			case .Array_Agg:  spec.kind, spec.arg = .Array_Agg, e.list[0]
-			case .String_Agg: spec.kind, spec.arg, spec.delim = .String_Agg, e.list[0], e.list[1]
-			case .Median:     spec.kind, spec.arg = .Median, e.list[0]
+			case .Sum:         spec.kind, spec.arg = .Sum, e.list[0]
+			case .Avg:         spec.kind, spec.arg = .Avg, e.list[0]
+			case .Min:         spec.kind, spec.arg = .Min, e.list[0]
+			case .Max:         spec.kind, spec.arg = .Max, e.list[0]
+			case .Array_Agg:   spec.kind, spec.arg = .Array_Agg, e.list[0]
+			case .String_Agg:  spec.kind, spec.arg, spec.delim = .String_Agg, e.list[0], e.list[1]
+			case .Median:      spec.kind, spec.arg = .Median, e.list[0]
+			case .Stddev_Samp: spec.kind, spec.arg = .Stddev_Samp, e.list[0]
+			case .Stddev_Pop:  spec.kind, spec.arg = .Stddev_Pop, e.list[0]
+			case .Var_Samp:    spec.kind, spec.arg = .Var_Samp, e.list[0]
+			case .Var_Pop:     spec.kind, spec.arg = .Var_Pop, e.list[0]
+			case .Quantile:    spec.kind, spec.arg, spec.delim = .Quantile, e.list[0], e.list[1]
 			}
 			e.agg_idx = len(a.aggs)
 			if _, aerr := append(&a.aggs, spec); aerr != nil {

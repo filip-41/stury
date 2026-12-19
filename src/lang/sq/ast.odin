@@ -1101,8 +1101,9 @@ Program :: struct {
 	uses_args:       bool,
 	uses_sources:    bool,
 	uses_facts:      bool,
-	uses_provenance: bool,
-	referenced_args: []string,
+	uses_provenance:    bool,
+	referenced_args:    []string,
+	referenced_sources: []string,
 
 	arena:     mem.Dynamic_Arena,
 	arena_ready: bool,

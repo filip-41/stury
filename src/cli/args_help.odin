@@ -331,11 +331,13 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 	case .Run:
 		switch topic {
 		case .None:
+		case .Jq:       return write_wrapped_lines(w, HELP_JQ, eff_w)
 		case .Sql:      return write_wrapped_lines(w, HELP_SQL, eff_w)
-		case .Sq:       return write_wrapped_lines(w, "Usage: stury --sq [options] <sq> [file...]\n       stury edit --sq [options] <sq> [file...]\n       stury check --sq [options] <sq> [file...]\n\n  Stury Query (sq) query, update { ... }, or check { ... } program.\n  Under 'stury edit --sq', top-level update statements (set, drop, insert, for, ...) work without wrapping in update { ... }.\n  Under 'stury check --sq', shape-only programs, check statements (assert, warn, for, ...), and plain boolean expressions work without wrapping in check { ... }.\n  Use -f/--from-file to load an sq program from a file (or - for stdin).\n  Use --sq-shadowing-keywords <disabled|warn|enforce|strict-enforce> (or defaults.sq_shadowing_keywords in stury.toml) to configure builtin/keyword shadowing policy.\n", eff_w)
+		case .Sq:       return write_wrapped_lines(w, HELP_SQ, eff_w)
 		case .Jsonpath: return write_wrapped_lines(w, HELP_JSONPATH, eff_w)
 		case .Xpath:    return write_wrapped_lines(w, HELP_XPATH, eff_w)
 		case .Css:      return write_wrapped_lines(w, HELP_CSS, eff_w)
+		case .Table:    return write_wrapped_lines(w, HELP_TABLE, eff_w)
 		case .Json, .Csv, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl, .Cbor, .Msgpack, .Columnar, .Sheet, .Bstury:
 			return write_format_topic(w, topic, eff_w)
 		}
@@ -372,7 +374,24 @@ HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, INI, HCL, XML, CSV/
 HELP_CSV_LINE :: "CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.\n"
 
 @(private = "file")
-HELP_MAIN_FOOT :: "Notes:\n  --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).\n  " + HELP_CSV_LINE
+HELP_MAIN_FOOT :: `Examples:
+  stury '.items[] | .name' data.json
+  stury --infer --sql 'SELECT country, COUNT(*) FROM _ GROUP BY country' --to table cities.csv
+  stury --sq 'for s in input.services where s.replicas < 2 { yield s.name }' services.yaml
+  stury edit -i '.port = 9090' config.toml
+  stury check --schema schema.json data.yaml
+
+Exit codes:
+  0  ok / valid / clean
+  1  check/diff/schema findings, or falsy under -e
+  2  usage, flag, config, or I/O error
+  3  filter / query compile error
+  4  no output produced under -e
+  5  parse, runtime, or budget error
+
+Notes:
+  --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
+  ` + HELP_CSV_LINE
 
 @(private = "file")
 HELP_CHECK_HEAD :: `Usage: stury check [options] [file...]
@@ -398,6 +417,61 @@ HELP_EDIT_HEAD :: `Usage: stury edit [options] <jq filter> [file...]
 HELP_EDIT_FOOT :: `Notes:
   On multi-document streams (YAML '---', concatenated JSON), edit runs per document and refuses if any document yields != 1 output.
   Use date("...") in jq filters to construct native TOML date/time literals.
+  Access or edit format facts in jq and sq via .@comment, .@comment_inline, .@style, .@tag, and .&attr (XML/HTML attributes).
+  --facts applies to --patch / --merge-patch only; jq and sq edits carry fact changes directly.
+`
+
+@(private = "file")
+HELP_JQ :: `Usage: stury [options] <jq filter> [file...]
+
+Default jq 1.8.2-compatible filter language across every supported format.
+Supports standard jq builtins plus date/stats/regex/hash/join extensions, fact access (.@comment, .&attr),
+cross-file lookups (--with name=file), and embedded ~sq{...}, ~sql{...}, ~jsonpath{...}, ~xpath{...}, ~css{...}.
+
+Examples:
+  stury '.services[] | {name, replicas}' services.yaml
+  stury -c '.a.b' data.json
+  stury --with owners=owners.csv '.items[] | left_join($owners; .team; .team)' items.json
+`
+
+@(private = "file")
+HELP_SQ :: `Usage: stury --sq [options] <sq> [file...]
+       stury edit --sq [options] <sq> [file...]
+       stury check --sq [options] <sq> [file...]
+
+Stury Query (sq) is a readable query, lossless edit, and declarative validation language.
+
+Host bindings:
+  input          current record/document
+  inputs         slurped array of records (with -s/--slurp)
+  args.<name>    CLI --arg / --argjson variables
+  sources.<name> auxiliary files loaded via --with name=file or 'source' declarations
+
+Syntax overview:
+  for x in input.items where x.n > 0 { order by x.n desc; yield { x.name, n: x.n } }
+  group x in input[*] by k = x.team into rows { yield { team: k, total: sum(rows[*].n) } }
+  if a == 1 then "one" elif a == 2 then "two" else "other"
+  match x { {kind: "err", msg} -> msg, _ -> "ok" }
+  update { set input.port = 9090; drop input.debug }
+  check  { assert on input.port: input.port > 0 else "port must be positive" }
+
+Notes:
+  Under 'stury edit --sq', top-level update statements (set, drop, insert, for, ...) work without wrapping in update { ... }.
+  Under 'stury check --sq', shape-only programs, check statements (assert, warn, for, ...), and plain boolean expressions work without wrapping in check { ... }.
+  Use -f/--from-file to load an .sq file (auto-selects --sq).
+  Use --sq-shadowing-keywords <disabled|warn|enforce|strict-enforce> (or defaults.sq_shadowing_keywords in stury.toml) to configure builtin/keyword shadowing policy.
+`
+
+@(private = "file")
+HELP_TABLE :: `Usage: stury --to table [options] [filter] [file...]
+       stury --to markdown [options] [filter] [file...]
+       stury fmt --to table|markdown [options] [file...]
+
+Output-only human-readable renderers:
+  table         aligned terminal table (auto-fits TTY width; override with --max-width N; --out-no-header omits header)
+  markdown (md) GitHub-flavored Markdown pipe table (width-cappable via --max-width N)
+
+A single object renders as a two-column key/value table; arrays or streams of objects render one column per field.
 `
 
 @(private = "file")
@@ -456,7 +530,7 @@ On Windows, --socket accepts \\.\pipe\<name> directly or normalizes a plain name
 @(private = "file")
 HELP_SERVE_FOOT :: `
 Protocol (1 UTF-8 JSON object per line):
-  Ops: ping, stats, compile, query, check, convert, fmt, edit, diff, inspect
+  Ops: ping, stats, compile, query, check, fmt, edit, diff, inspect
   Req: {"id":1,"op":"query","lang":"jq","filter":".a","data":{"a":42}}
        {"id":2,"op":"query","key":"<compiled-key>","data":{"a":42}}
   Res: {"id":1,"ok":true,"results":[42],"cached":false}

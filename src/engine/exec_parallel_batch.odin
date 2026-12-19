@@ -49,7 +49,7 @@ eval_record_batch_parallel :: proc(
 	}
 
 	build_whole := docs == nil
-	use_arena := build_whole && rec_ro.budget.memory == 0 && hook.allocator_has_free(opts.allocator)
+	use_arena := build_whole && (rec_ro.budget.memory == 0 || rec_ro.budget.memory >= 16 << 20) && hook.allocator_has_free(opts.allocator)
 	job := Slice_Job{
 		dec             = dec,
 		src             = src,

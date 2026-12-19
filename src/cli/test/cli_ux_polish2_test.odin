@@ -111,7 +111,7 @@ cli_ux_polish2_hints_sql_where_empty_stdin_facts_tty_and_serve_help :: proc(t: ^
 			rs := invoke(args); defer run_out_destroy(&rs)
 			testing.expectf(t, rs.code == 0, "%v failed: %s", args, rs.stderr)
 			testing.expect(t, strings.contains(rs.stdout, "Protocol"), rs.stdout)
-			for op in ([7]string{"ping", "stats", "compile", "query", "check", "convert", "fmt"}) {
+			for op in ([6]string{"ping", "stats", "compile", "query", "check", "fmt"}) {
 				testing.expectf(t, strings.contains(rs.stdout, op), "%v missing op %q", args, op)
 			}
 			testing.expect(t, strings.contains(rs.stdout, `"op":"query"`), rs.stdout)

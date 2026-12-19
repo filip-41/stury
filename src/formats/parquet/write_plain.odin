@@ -189,6 +189,15 @@ read_node_bytes_fast :: #force_inline proc(
 	t := nodes[v]
 	if is_utf8 {
 		if t.kind != .String && t.kind != .Plain {
+			if doc.format != nil && doc.format.options == .Dsv {
+				#partial switch t.kind {
+				case .True:   return "true", nil
+				case .False:  return "false", nil
+				case .Number:
+					if not_held { return string(src[t.lo:][:t.n]), nil }
+					return string(tape.span_bytes(doc, t.lo, t.n)), nil
+				}
+			}
 			return "", ops_write.Refused{v, .No_Spelling}
 		}
 	} else {

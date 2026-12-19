@@ -153,7 +153,11 @@ validate_sheet_input_families :: proc(o: ^Options, cli_only: bool) -> string {
 		{.Fill_Merged,        .Fill_Merged in o.sheet_in.flags,        "--fill-merged"},
 	}) {
 		if (sc.flag in o.cli_set) if cli_only else sc.set {
-			if e := validate_input_family(o, sc.name, .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
+			if sc.flag == .All_Sheets {
+				if e := validate_input_families(o, sc.name, {.Sheet, .Bstury}, "XLSX/ODS/.bstury", "xlsx", allow_null = false); e != "" { return e }
+			} else {
+				if e := validate_input_family(o, sc.name, .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
+			}
 		}
 	}
 	return ""
@@ -312,7 +316,6 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	Rule :: struct { bad: bool, msg: string }
 	xc_bad := o.null_input || o.raw_input || o.slurp || o.seq || o.stream || o.follow || o.sample > 0 || o.skip_bad || o.quarantine != "" || len(o.vars) > 0 || len(o.lib_dirs) > 0 || len(o.with_sources) > 0 || o.explain
 	rules := [?]Rule{
-		{o.stream_errors && !o.stream, "--stream-errors requires --stream"},
 		{o.config_file != "" && o.no_config, "--config and --no-config are mutually exclusive"},
 		{o.no_baseline && !is_check, "--no-baseline only applies to check"},
 		{o.no_baseline && o.baseline_file != "", "--baseline and --no-baseline are mutually exclusive"},

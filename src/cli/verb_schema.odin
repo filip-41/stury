@@ -201,7 +201,7 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, st
 		eff_xml_desc = xd
 	}
 	ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded if has_view else xml_transcoded)
-	eff_fr := promote_single_framing(se, fr) if ok_e else fr
+	eff_fr := fr if (file_o.records && fr == .Single) else (promote_single_framing(se, fr) if ok_e else fr)
 	no_snip := len(file_o.redact_paths) > 0
 	if ok_e && !se.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
 		it, ok := rec_loop_open(src, sp, eff_fr, ro, file_o.skip_bad, display, stderr_w, alloc, no_snippet = no_snip)

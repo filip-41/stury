@@ -326,10 +326,11 @@ eval_scalar_call :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		}
 		return query.FALSE, true
 
-	case .Date_Part, .Date_Trunc, .Epoch_Seconds, .To_Timestamp:
+	case .Date, .Date_Part, .Date_Trunc, .Date_Diff, .Strftime, .Epoch_Seconds, .To_Timestamp:
 		return eval_date_func(ec, e)
 
 	case .Unknown, .Count, .Sum, .Avg, .Min, .Max, .Array_Agg, .String_Agg, .Median,
+	     .Stddev_Samp, .Stddev_Pop, .Var_Samp, .Var_Pop, .Quantile,
 	     .Row_Number, .Rank, .Dense_Rank, .Percent_Rank, .Cume_Dist, .Ntile, .Lag, .Lead, .First_Value, .Last_Value, .Nth_Value:
 		return ec_fail(ec, .Failed, "unexpected function call")
 	}

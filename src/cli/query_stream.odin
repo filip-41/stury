@@ -469,6 +469,7 @@ stream_stdin_delim :: proc(
 
 	json_framer: engine.Record_Framer
 	rec_no := i64(0)
+	stream_nodes_used := u64(0)
 	bad_cnt := 0
 	batch_idx := 0
 	cur_runner := runner
@@ -626,6 +627,16 @@ stream_stdin_delim :: proc(
 
 		prev_written := osink.total_written
 		bad_ctx: Quarantine_Bad_Ctx
+		orig_nodes_budget := o.budget.nodes
+		if orig_nodes_budget > 0 {
+			if stream_nodes_used >= u64(orig_nodes_budget) {
+				_ = out_stream_flush(osink)
+				_ = print_tape_error(stderr_w, "<stdin>", tape.Exceeded{at = 0, kind = .Nodes}, exec_buf, sp, line_offset = eff_line_off, col_offset = err_col_off)
+				return true, bad_cnt > 0, EXIT_RUNTIME
+			}
+			rem := u64(orig_nodes_budget) - stream_nodes_used
+			o.budget.nodes = u32(min(rem, u64(max(u32))))
+		}
 		res := exec_query_on_bytes(
 			o, cfg, plan, sh, worker, osink, emit, qw, cur_runner,
 			exec_buf, "<stdin>", sp, exec_fr, batch_idx, 1, &bad_ctx, stderr_w, alloc,
@@ -641,7 +652,9 @@ stream_stdin_delim :: proc(
 			stats_accum         = stats_accum_ptr,
 			xml_transcoded      = bs.transcoded,
 		)
+		o.budget.nodes = orig_nodes_budget
 		has_dec = true
+		stream_nodes_used += res.nodes
 		flush_deferred_errs(sh, osink, stderr_w)
 		if osink.failed {
 			return true, bad_cnt > 0, report_out_stream_error(osink, stderr_w)

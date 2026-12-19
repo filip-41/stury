@@ -46,26 +46,38 @@ parse_expr :: proc(p: ^Parser) -> ^Expr {
 	return parse_conditional(p)
 }
 
+@(private = "file")
+parse_if_chain :: proc(p: ^Parser) -> ^Expr {
+	if !p_enter(p) { return nil }
+	defer p_leave(p)
+	tok := p_advance(p) // if or elif
+	cond := parse_left_binop(p, 1, 2, parse_not)
+	if p.has_err || !p_expect_kw(p, "then", "expected 'then' after if condition") { return nil }
+	then_e := parse_expr(p)
+	if p.has_err { return nil }
+	e := p_new_expr(p, .If, tok.lo)
+	if e == nil { return nil }
+	e.cond = cond
+	e.then_expr = then_e
+	if p_kw(p, "elif") {
+		el := parse_if_chain(p)
+		if p.has_err { return nil }
+		e.else_expr = el
+		e.has_else = true
+	} else if p_kw(p, "else") {
+		p_advance(p)
+		el := parse_expr(p)
+		if p.has_err { return nil }
+		e.else_expr = el
+		e.has_else = true
+	}
+	return e
+}
+
 @(private)
 parse_conditional :: proc(p: ^Parser) -> ^Expr {
 	if p_kw(p, "if") {
-		tok := p_advance(p)
-		cond := parse_left_binop(p, 1, 2, parse_not)
-		if p.has_err || !p_expect_kw(p, "then", "expected 'then' after if condition") { return nil }
-		then_e := parse_expr(p)
-		if p.has_err { return nil }
-		e := p_new_expr(p, .If, tok.lo)
-		if e == nil { return nil }
-		e.cond = cond
-		e.then_expr = then_e
-		if p_kw(p, "else") {
-			p_advance(p)
-			el := parse_expr(p)
-			if p.has_err { return nil }
-			e.else_expr = el
-			e.has_else = true
-		}
-		return e
+		return parse_if_chain(p)
 	}
 	return parse_left_binop(p, 1, 2, parse_not)
 }
@@ -154,7 +166,13 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 	lhs := parse_pipe(p)
 	if p.has_err { return nil }
 	op, two_tokens, has_op := peek_comparison_op(p)
-	if !has_op { return lhs }
+	if !has_op {
+		if p.cur.kind == .Assign {
+			p_fail(p, .Syntax, "unexpected '=' in expression (did you mean '=='?)", p.cur)
+			return nil
+		}
+		return lhs
+	}
 	op_tok := p_advance(p)
 	if two_tokens { p_advance(p) }
 	rhs := parse_pipe(p)

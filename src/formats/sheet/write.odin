@@ -1,6 +1,7 @@
 package sheet
 
 import "base:runtime"
+import "core:bytes"
 import "core:io"
 import "core:math"
 import "stury:lib/base/spell"
@@ -123,6 +124,28 @@ write_doc_to_out :: proc(
 	}
 	if sopts.selector != .Sheet {
 		return {}, tape.Bad_Option{"sheet"}
+	}
+	// Lossless archive restore: when writing an unmodified workbook document (e.g. restored from
+	// `.bstury`) back to its original spreadsheet format without subsetting/sorting/re-heading,
+	// emit the preserved workbook archive directly so all sheets, formulas, merges, styles, and
+	// hidden sheets survive intact.
+	if root == tape.ROOT && !sopts.no_header && sopts.sheet == "" && !opts.sort_keys &&
+	   doc.ext != nil && len(doc.ext.sheet.archive) >= 4 && len(doc.ext.sheet.meta) > 0 &&
+	   doc.format != nil && doc.format.name == "bstury" {
+		if sm, mok := tape.sheet_map_view(&doc.ext.sheet); mok {
+			unfiltered := sm.selector == .Sheet && sm.header_row == 0 &&
+				(.Skip_Hidden_Sheets not_in sm.flags) && (.Skip_Hidden_Rows not_in sm.flags) &&
+				(.Skip_Hidden_Cols not_in sm.flags) && (.No_Header not_in sm.flags)
+			if unfiltered {
+				arch := doc.ext.sheet.archive
+				is_ods_arch := bytes.index(arch, transmute([]u8)string(ODS_MIMETYPE)) >= 0
+				if (spec == .Ods && is_ods_arch) || (spec == .Xlsx && !is_ods_arch) {
+					ops_write.put(out, arch)
+					if out.err != nil { return {}, out.err }
+					return {}, nil
+				}
+			}
+		}
 	}
 	default_name := sopts.sheet if sopts.sheet != "" else "Sheet1"
 	if xml_has_illegal_ctrl(default_name) {

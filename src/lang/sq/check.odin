@@ -119,7 +119,8 @@ Checker :: struct {
 	shapes:     [dynamic]Compiled_Shape,
 	shape_asts: [dynamic]Shape_Ref,
 	shape_names:     [dynamic]string,
-	referenced_args: [dynamic]string,
+	referenced_args:    [dynamic]string,
+	referenced_sources: [dynamic]string,
 	input_typed:     bool,
 	had_error:       bool,
 	hide_row_below:  int,
@@ -140,6 +141,22 @@ record_referenced_arg :: proc(c: ^Checker, name: string) {
 		return
 	}
 	c.prog.referenced_args = c.referenced_args[:]
+}
+
+@(private = "file")
+record_referenced_source :: proc(c: ^Checker, name: string) {
+	if len(name) == 0 { return }
+	for prev in c.referenced_sources {
+		if prev == name { return }
+	}
+	if c.referenced_sources.allocator.procedure == nil {
+		c.referenced_sources.allocator = c.alloc
+	}
+	if _, err := append(&c.referenced_sources, name); err != nil {
+		c_error(c, .Memory, 0, "out of memory")
+		return
+	}
+	c.prog.referenced_sources = c.referenced_sources[:]
 }
 
 @(private)
@@ -356,10 +373,31 @@ mark_param_value :: proc(c: ^Checker, e: ^Expr) {
 }
 
 @(private)
+lookup_hidden_row_binding :: proc(c: ^Checker, name: string) -> bool {
+	group_boundary := -1
+	scan := c.cur_scope
+	for scan >= 0 {
+		if c.scopes[scan].kind == .Group_Body && group_boundary < 0 { group_boundary = scan }
+		scan = c.scopes[scan].parent
+	}
+	hide_below := c.hide_row_below
+	if group_boundary > hide_below { hide_below = group_boundary }
+	if hide_below < 0 { return false }
+	idx := c.cur_scope
+	for idx >= 0 {
+		for b in c.scopes[idx].bindings {
+			if b.name == name && b.is_row && idx < hide_below { return true }
+		}
+		idx = c.scopes[idx].parent
+	}
+	return false
+}
+
+@(private)
 require_value :: proc(c: ^Checker, e: ^Expr) {
 	if e == nil { return }
 	if e.cat == .Sequence {
-		c_error(c, .Type, e.offset, "sequence used where a single value is required")
+		c_error(c, .Type, e.offset, "sequence used where a single value is required (wrap in [...] to collect or aggregate with count/first)")
 		return
 	}
 	mark_param_value(c, e)
@@ -1215,7 +1253,12 @@ check_expr :: proc(c: ^Checker, e: ^Expr) -> Category {
 			e.cat = b.cat
 			return b.cat
 		}
-		c_error_parts(c, .Scope, e.offset, "unknown identifier", "unknown identifier '", e.name, "'")
+		if lookup_hidden_row_binding(c, e.name) {
+			c_error_parts(c, .Scope, e.offset, "row variable out of scope",
+				"row variable '", e.name, "' is out of scope here (in group/limit/offset bodies, reference the group's 'into <rows>' sequence or rows[*])")
+		} else {
+			c_error_parts(c, .Scope, e.offset, "unknown identifier", "unknown identifier '", e.name, "'")
+		}
 		e.cat = .Value
 		return .Value
 
@@ -1226,6 +1269,8 @@ check_expr :: proc(c: ^Checker, e: ^Expr) -> Category {
 		base_cat := check_expr(c, e.base)
 		if sq_is_host_ident(e.base, .Args) {
 			record_referenced_arg(c, e.name)
+		} else if sq_is_host_ident(e.base, .Sources) {
+			record_referenced_source(c, e.name)
 		}
 		e.cat = .Sequence if base_cat == .Sequence else .Value
 		return e.cat
@@ -1241,6 +1286,8 @@ check_expr :: proc(c: ^Checker, e: ^Expr) -> Category {
 		check_value_expr(c, e.lo)
 		if sq_is_host_ident(e.base, .Args) && e.lo != nil && e.lo.kind == .String {
 			record_referenced_arg(c, e.lo.text)
+		} else if sq_is_host_ident(e.base, .Sources) && e.lo != nil && e.lo.kind == .String {
+			record_referenced_source(c, e.lo.text)
 		}
 		e.cat = .Sequence if base_cat == .Sequence else .Value
 		return e.cat
@@ -1384,6 +1431,13 @@ check_call :: proc(c: ^Checker, e: ^Expr) -> Category {
 			return e.cat
 		}
 		c_error_parts(c, .Scope, e.offset, "variable is not a function", "'", e.call_name, "' is a variable, not a function")
+		for arg in e.args { check_value_expr(c, arg) }
+		e.cat = .Value
+		return .Value
+	}
+	if c.cur_def_name != "" && e.call_name == c.cur_def_name {
+		c_error_parts(c, .Scope, e.offset, "def functions are non-recursive",
+			"def functions are non-recursive ('", e.call_name, "' cannot call itself)")
 		for arg in e.args { check_value_expr(c, arg) }
 		e.cat = .Value
 		return .Value

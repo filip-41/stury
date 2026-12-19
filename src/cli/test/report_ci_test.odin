@@ -304,12 +304,13 @@ ci_report_sarif_github_gitlab_units_and_escaping :: proc(t: ^testing.T) {
 		testing.expect_value(t, path1, "<stdin>")
 		testing.expect_value(t, json_int_at(t, &gdoc, {tape.Index(2), tape.Name("location"), tape.Name("lines"), tape.Name("begin")}), 1)
 
-		// Emit JUnit XML: valid XML 1.0, proper XML escaping, 4 tests (1 passing clean.json + 3 failing).
+		// Emit JUnit XML: valid XML 1.0, proper XML escaping, 4 tests (1 passing clean.json, 2 warnings-only, 1 failing error).
 		ju_xml := emit_ci_report_str(t, &rep, "junit"); defer delete(ju_xml)
 		xerr := engine.validate(transmute([]u8)ju_xml, engine.spec_of_id(.Xml), {})
 		testing.expectf(t, xerr == nil, "invalid JUnit XML (%v):\n%s", xerr, ju_xml)
-		testing.expect(t, strings.contains(ju_xml, `tests="4" failures="3" errors="0"`), ju_xml)
+		testing.expect(t, strings.contains(ju_xml, `tests="4" failures="1" errors="0"`), ju_xml)
 		testing.expect(t, strings.contains(ju_xml, `<testcase classname="stury unit" name="clean.json"/>`), ju_xml)
+		testing.expect(t, strings.contains(ju_xml, `<system-out>plain.json: warning: file-level warning</system-out>`), ju_xml)
 		testing.expect(t, strings.contains(ju_xml, `&lt;tag &amp; &quot;q&quot; &apos;s&apos;&gt;`), ju_xml)
 		testing.expect(t, strings.contains(ju_xml, `&#13;&#10;`), ju_xml)
 	}

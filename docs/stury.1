@@ -384,7 +384,7 @@ The jq filter language is described in
 This page covers stury's subcommands, options, formats, and differences
 from jq.
 .PP
-A subcommand (\fBcheck\fR, \fBvalidate\fR, \fBfmt\fR, \fBedit\fR,
+A subcommand (\fBcheck\fR, \fBfmt\fR, \fBedit\fR,
 \fBdiff\fR, \fBinspect\fR, \fBschema\fR, \fBconfig\fR, \fBserve\fR, \fBcompletions\fR, or \fBhelp\fR) is recognized when it is the first non\-option
 argument before \-\- (unless \-f or \-\-from\-file appeared earlier).
 With no
@@ -396,7 +396,7 @@ and both standard input and standard output connected to a terminal, short
 usage is printed to standard error and stury exits 2.
 .SH SUBCOMMANDS
 .TP
-.B check \fR(alias \fBvalidate\fR)
+.B check
 Validates every input without running a filter and prints nothing on
 success.
 An empty, whitespace\-only, or BOM\-only single\-document JSON input exits 5 (\fBempty input\fR),
@@ -610,7 +610,7 @@ rejected with \fBFORBIDDEN_IO\fR).
 Supported operations are \fBping\fR, \fBstats\fR, \fBcompile\fR,
 \fBquery\fR (including streaming \fB"stream":true\fR emitting \fB"value"\fR
 for JSON or \fB"output"\fR for non\-tabular text formats), \fBcheck\fR,
-\fBconvert\fR, \fBfmt\fR, \fBinspect\fR, \fBdiff\fR, and \fBedit\fR.
+\fBfmt\fR, \fBinspect\fR, \fBdiff\fR, and \fBedit\fR.
 .TP
 .B completions \fIbash|zsh|fish\fR
 Prints shell completion scripts for \fBbash\fR, \fBzsh\fR, or \fBfish\fR
@@ -618,8 +618,8 @@ to standard output, dynamically including all formats and options.
 .TP
 .B help \fR[\fIsubcommand\fR]
 Prints top\-level, per\-subcommand, \fBschema\fR subverb, query-mode, or
-format usage (\fBstury help schema \fIinfer|sample|odin|check|diff\fR;
-\fBstury help sql|sq|jsonpath|xpath|css|json|csv|yaml|xml|html|toml|columnar|sheet\fR), wrapped to
+format usage (\fBstury help schema \fIinfer|sample|odin|diff\fR;
+\fBstury help jq|sql|sq|jsonpath|xpath|css|json|csv|yaml|xml|html|toml|columnar|sheet|table|markdown\fR), wrapped to
 \fB$COLUMNS\fR or terminal width (default 80).
 .SH OPTIONS
 Single\-argument long options accept both \fB\-\-opt value\fR and

@@ -286,7 +286,7 @@ win_rows_are_peers :: proc(
 
 @(private = "file")
 win_build_agg_spec :: proc "contextless" (spec: Win_Call_Spec) -> Agg_Spec {
-	aspec := Agg_Spec{is_distinct = spec.is_distinct}
+	aspec := Agg_Spec{is_distinct = spec.is_distinct, filter = spec.filter}
 	#partial switch spec.func_kind {
 	case .Count:
 		if spec.star {
@@ -295,13 +295,18 @@ win_build_agg_spec :: proc "contextless" (spec: Win_Call_Spec) -> Agg_Spec {
 			aspec.kind = .Count
 			aspec.arg = spec.args[0]
 		}
-	case .Sum:        aspec.kind, aspec.arg = .Sum, spec.args[0]
-	case .Avg:        aspec.kind, aspec.arg = .Avg, spec.args[0]
-	case .Min:        aspec.kind, aspec.arg = .Min, spec.args[0]
-	case .Max:        aspec.kind, aspec.arg = .Max, spec.args[0]
-	case .Array_Agg:  aspec.kind, aspec.arg = .Array_Agg, spec.args[0]
-	case .String_Agg: aspec.kind, aspec.arg, aspec.delim = .String_Agg, spec.args[0], spec.args[1]
-	case .Median:     aspec.kind, aspec.arg = .Median, spec.args[0]
+	case .Sum:         aspec.kind, aspec.arg = .Sum, spec.args[0]
+	case .Avg:         aspec.kind, aspec.arg = .Avg, spec.args[0]
+	case .Min:         aspec.kind, aspec.arg = .Min, spec.args[0]
+	case .Max:         aspec.kind, aspec.arg = .Max, spec.args[0]
+	case .Array_Agg:   aspec.kind, aspec.arg = .Array_Agg, spec.args[0]
+	case .String_Agg:  aspec.kind, aspec.arg, aspec.delim = .String_Agg, spec.args[0], spec.args[1]
+	case .Median:      aspec.kind, aspec.arg = .Median, spec.args[0]
+	case .Stddev_Samp: aspec.kind, aspec.arg = .Stddev_Samp, spec.args[0]
+	case .Stddev_Pop:  aspec.kind, aspec.arg = .Stddev_Pop, spec.args[0]
+	case .Var_Samp:    aspec.kind, aspec.arg = .Var_Samp, spec.args[0]
+	case .Var_Pop:     aspec.kind, aspec.arg = .Var_Pop, spec.args[0]
+	case .Quantile:    aspec.kind, aspec.arg, aspec.delim = .Quantile, spec.args[0], spec.args[1]
 	}
 	return aspec
 }
@@ -329,7 +334,7 @@ eval_win_agg_partition :: proc(
 		return .Exceeded
 	}
 	delim_vals: []query.Value
-	if aspec.kind == .String_Agg {
+	if aspec.kind == .String_Agg || aspec.kind == .Quantile {
 		dv, derr := make([]query.Value, P, alloc)
 		if derr != nil {
 			delete(arg_vals, alloc)
@@ -337,6 +342,17 @@ eval_win_agg_partition :: proc(
 			return .Exceeded
 		}
 		delim_vals = dv
+	}
+	skip_vals: []bool
+	if aspec.filter != nil {
+		sv, serr := make([]bool, P, alloc)
+		if serr != nil {
+			delete(arg_vals, alloc)
+			delete(delim_vals, alloc)
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		skip_vals = sv
 	}
 	filled := 0
 	defer {
@@ -348,6 +364,7 @@ eval_win_agg_partition :: proc(
 		}
 		delete(arg_vals, alloc)
 		delete(delim_vals, alloc)
+		delete(skip_vals, alloc)
 	}
 
 	for j in 0 ..< P {
@@ -357,14 +374,24 @@ eval_win_agg_partition :: proc(
 		arg_vals[j] = query.ABSENT
 		if delim_vals != nil { delim_vals[j] = query.ABSENT }
 		filled = j + 1
-		if aspec.kind == .Count_Star {
-			continue
-		}
 		ri := part[j]
 		run.ec.rows = inputs[ri].tuple
 		run.ec.agg_vals = inputs[ri].agg_vals
 		run.ec.select_vals = nil
 		run.ec.win_vals = nil
+		if aspec.filter != nil {
+			fv, fok := eval_expr(&run.ec, aspec.filter)
+			if !fok { return run.ec.end }
+			keep := fv.kind == .True
+			query.release(h, fv)
+			if !keep {
+				skip_vals[j] = true
+				continue
+			}
+		}
+		if aspec.kind == .Count_Star {
+			continue
+		}
 		av, aok := eval_expr(&run.ec, aspec.arg)
 		if !aok {
 			return run.ec.end
@@ -377,10 +404,29 @@ eval_win_agg_partition :: proc(
 			arg_vals[j] = av
 			continue
 		}
-		if (aspec.kind == .Sum || aspec.kind == .Avg || aspec.kind == .Median) && query.type_of(av) != .Number {
+		if (aspec.kind == .Sum || aspec.kind == .Avg || aspec.kind == .Median ||
+		    aspec.kind == .Stddev_Samp || aspec.kind == .Stddev_Pop ||
+		    aspec.kind == .Var_Samp || aspec.kind == .Var_Pop || aspec.kind == .Quantile) && query.type_of(av) != .Number {
 			query.release(h, av)
-			run.err_msg = "MEDIAN requires numeric values" if aspec.kind == .Median else "SUM/AVG requires numeric values"
+			run.err_msg = "numeric aggregate requires numeric values"
 			return .Failed
+		}
+		if aspec.kind == .Quantile {
+			pv, pok := eval_expr(&run.ec, aspec.delim)
+			if !pok { query.release(h, av); return run.ec.end }
+			if is_sql_null(pv) || query.type_of(pv) != .Number {
+				query.release(h, pv); query.release(h, av)
+				run.err_msg = "QUANTILE requires a numeric fraction in [0, 1]"
+				return .Failed
+			}
+			pf := query.as_f64(pv)
+			query.release(h, pv)
+			if !(pf >= 0 && pf <= 1) {
+				query.release(h, av)
+				run.err_msg = "QUANTILE fraction must be between 0 and 1"
+				return .Failed
+			}
+			delim_vals[j] = query.double_value(pf)
 		}
 		if aspec.kind == .String_Agg {
 			tv, tok := value_to_text(&run.ec, av)
@@ -411,6 +457,7 @@ eval_win_agg_partition :: proc(
 		defer destroy_agg_acc(h, &acc)
 		for j in 0 ..< P {
 			if !tick_step(&run.ec) { return run.ec.end }
+			if skip_vals != nil && skip_vals[j] { continue }
 			dv := delim_vals[j] if delim_vals != nil else query.ABSENT
 			if uend := update_agg_acc(run, &acc, arg_vals[j], dv); uend != .Done {
 				return uend
@@ -437,8 +484,10 @@ eval_win_agg_partition :: proc(
 			if !tick_step(&run.ec) { return run.ec.end }
 			target_hi := i if fmode == .Rows else peer_end[i]
 			for fed <= target_hi {
-				if uend := update_agg_acc(run, &acc, arg_vals[fed], query.ABSENT); uend != .Done {
-					return uend
+				if skip_vals == nil || !skip_vals[fed] {
+					if uend := update_agg_acc(run, &acc, arg_vals[fed], query.ABSENT); uend != .Done {
+						return uend
+					}
 				}
 				fed += 1
 			}
@@ -466,6 +515,7 @@ eval_win_agg_partition :: proc(
 				destroy_agg_acc(h, &acc)
 				return run.ec.end
 			}
+			if skip_vals != nil && skip_vals[j] { continue }
 			dv := delim_vals[j] if delim_vals != nil else query.ABSENT
 			if uend := update_agg_acc(run, &acc, arg_vals[j], dv); uend != .Done {
 				destroy_agg_acc(h, &acc)

@@ -244,6 +244,12 @@ bstury_commit_any :: proc(
 	sopts := bstury.Save_Options {
 		preserve_styles  = true,
 		preserve_archive = true,
+		exact_numbers    = true,
+	}
+	if info, perr := bstury.peek(ov.base.src); perr.kind == .None {
+		sopts.origin_format_id = info.origin_format_id
+		sopts.origin_framing = info.origin_framing
+		sopts.compression = info.codec
 	}
 	blob, serr := bstury.save_document(&mat, sopts, allocator)
 	if serr.kind != .None {

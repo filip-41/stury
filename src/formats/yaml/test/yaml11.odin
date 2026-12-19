@@ -622,7 +622,13 @@ yaml11_write_roundtrip_check_and_edit :: proc(t: ^testing.T) {
 	defer yaml.edit_destroy(&ov)
 	_, serr := edit.set_path(&ov, {tape.Name("host"), tape.Name("name")}, edit.val_string("yes"))
 	testing.expect_value(t, serr, nil)
-	// Without reflow, active merge refuses cleanly; with reflow, commits and quotes string `"yes"`.
+	// Own-key edit under active merge commits cleanly without reflow, quoting string `"yes"`.
+	cres_own, err_own := yaml.commit(&ov, nil, {reflow = false, format = tape.Yaml_Options{dialect = .Yaml_1_1}}, context.allocator)
+	defer edit.destroy_commit_result(&cres_own)
+	testing.expect_value(t, err_own, nil)
+	// Editing a merged/inherited key refuses without reflow, and commits with `reflow = true`.
+	_, serr2 := edit.set_path(&ov, {tape.Name("host"), tape.Name("enabled")}, edit.val_bool(false))
+	testing.expect_value(t, serr2, nil)
 	_, err_noref := yaml.commit(&ov, nil, {reflow = false, format = tape.Yaml_Options{dialect = .Yaml_1_1}}, context.allocator)
 	testing.expect(t, err_noref != nil)
 	new_doc, cres, cerr := yaml.commit_document(&ov, nil, {reflow = true, format = tape.Yaml_Options{dialect = .Yaml_1_1}}, context.allocator)
@@ -633,7 +639,7 @@ yaml11_write_roundtrip_check_and_edit :: proc(t: ^testing.T) {
 	nname, _ := tape.member({&new_doc, nil}, nhost, "name")
 	nenabled, _ := tape.member({&new_doc, nil}, nhost, "enabled")
 	testing.expect_value(t, new_doc.nodes[nname].kind, tape.Kind.String)
-	testing.expect_value(t, new_doc.nodes[nenabled].kind, tape.Kind.True)
+	testing.expect_value(t, new_doc.nodes[nenabled].kind, tape.Kind.False)
 }
 
 @(test)

@@ -102,6 +102,7 @@ Parser_State :: struct {
 	expanded:           u64,
 	tok_count:          u64,
 	limit:              u64,
+	mem_limit:          u64,
 	last_end:           u64,
 	root_close:         u64,
 	open_roots:         u64,
@@ -133,12 +134,18 @@ Parser_State :: struct {
 	stage_alias:        bool,
 }
 
+// Default cap on YAML alias expansion when `Budget.expansion == 0`, preventing comment-padded
+// inputs from scaling default alias expansion into multi-gigabyte RSS.
+@(private = "file")
+YAML_DEFAULT_MAX_EXPANSION :: u64(16 << 20)
+
 @(private)
 parser_init :: proc(
 	p: ^Parser,
 	src: []u8,
 	depth: u32,
 	expansion: u64,
+	mem_limit: u64,
 	merge_keys: bool,
 	allow_complex_keys: bool,
 	needs_log: bool,
@@ -154,7 +161,8 @@ parser_init :: proc(
 	p.src = src
 	p.masks.at = NO_BLOCK
 	p.max_depth = depth if depth != 0 else tape.DEFAULT_DEPTH
-	p.limit = expansion if expansion != 0 else tape.default_expansion(u64(len(src)))
+	p.limit = expansion if expansion != 0 else min(tape.default_expansion(u64(len(src))), YAML_DEFAULT_MAX_EXPANSION)
+	p.mem_limit = mem_limit if mem_limit != 0 else tape.DEFAULT_MAX_DECOMP_BYTES
 	p.merge_keys = merge_keys
 	p.emit_slow = merge_keys
 	p.allow_complex_keys = allow_complex_keys

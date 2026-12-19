@@ -241,6 +241,15 @@ cbor_emit_tags :: proc(
 		}
 	}
 	if !has_tag_override {
+		if n.state == .Replaced && doc != nil && base_c != tape.NO_NODE && read_as_cbor(doc) {
+			bn := doc.nodes[base_c]
+			if bn.kind == .Number {
+				nk := bn.spelling & tape.NUMBER_KIND
+				if nk == NUMBER_BIG || nk == NUMBER_BIG_NEGATIVE || nk == NUMBER_DECIMAL || nk == NUMBER_BIGFLOAT {
+					return nil
+				}
+			}
+		}
 		if base_c != tape.NO_NODE {
 			return cbor_emit_base_tags(doc, base_c, cc.spec != .Cbor, dropped, out)
 		}

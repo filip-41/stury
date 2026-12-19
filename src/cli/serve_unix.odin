@@ -239,6 +239,8 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 
 	last_activity := time.tick_now()
 
+	poll_ms := c.int(min(max(srv.request_timeout_ms / 2, u64(1)), u64(SERVE_POLL_MS))) if srv.request_timeout_ms > 0 else c.int(SERVE_POLL_MS)
+
 	for !serve_is_stopped() {
 		if !serve_loop_tick(&srv, slots, SERVE_UNIX_INVALID_HANDLE, &last_activity) {
 			break
@@ -246,12 +248,12 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 
 		if serve_find_free_slot(slots) == nil {
 			// At `--max-conns` capacity: wait briefly before re-checking for completed workers.
-			_ = posix.poll(nil, 0, SERVE_POLL_MS)
+			_ = posix.poll(nil, 0, poll_ms)
 			continue
 		}
 
 		pfd := [1]posix.pollfd{{fd = listen_fd, events = {.IN}}}
-		pr := posix.poll(raw_data(pfd[:]), 1, SERVE_POLL_MS)
+		pr := posix.poll(raw_data(pfd[:]), 1, poll_ms)
 		if pr < 0 {
 			if posix.errno() == .EINTR {
 				continue

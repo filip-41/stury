@@ -421,6 +421,13 @@ is_neg_zero :: #force_inline proc(v: Value) -> bool {
 	return v.kind != .Int && v.kind != .Big && transmute(u64)as_f64(v) == 0x8000_0000_0000_0000
 }
 
+@(private = "file")
+node_is_float :: #force_inline proc(v: Value) -> bool {
+	if v.kind != .Node { return false }
+	n, nok := tape.node_number(&(^Doc_Block)(v.p).doc, tape.Node_Index(v.n))
+	return nok && n.kind == .Float
+}
+
 @(private)
 try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v: Value, fact_mode: Fact_Copy_Mode = .All) -> (done: bool, err: edit.Error) {
 	if fact_mode == .All {
@@ -439,17 +446,40 @@ try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v:
 	case .False:         edit.set(ov, target, edit.val_bool(false)) or_return
 	case .True:          edit.set(ov, target, edit.val_bool(true)) or_return
 	case .Number:
+		preserve_float := ov.base != nil && ov.base.format != nil && (ov.base.format.options == .Yaml || (len(ov.base.format.name) >= 4 && ov.base.format.name[:4] == "toml"))
+		if preserve_float && v.kind == .Overlay {
+			if _, _, sn, sok := resolve_overlay(v); sok && sn.state == .Replaced {
+				#partial switch sn.val.kind {
+				case .Int:         edit.set(ov, target, edit.val_int(sn.val.i)) or_return
+				case .Uint:        edit.set(ov, target, edit.Edit_Value{kind = .Uint, u = sn.val.u}) or_return
+				case .Float:       edit.set(ov, target, edit.val_float(sn.val.f)) or_return
+				case .Number_Text: edit.set(ov, target, edit.val_number_text(sn.val.text)) or_return
+				case:              edit.set(ov, target, edit.val_float(as_f64(v))) or_return
+				}
+				copy_value_facts(h, ov, target, v, fact_mode) or_return
+				return true, nil
+			}
+		}
 		if is_neg_zero(v) {
 			edit.set(ov, target, edit.val_float(as_f64(v))) or_return
-		} else if i, iok := as_i64(v); iok {
-			edit.set(ov, target, edit.val_int(i)) or_return
-		} else if v.kind == .Big || is_integer(v) {
-			buf := make([dynamic]u8, 0, 32, heap_allocator(h))
-			defer delete(buf)
-			if write_json(h, &buf, v) != .Ok { return true, runtime.Allocator_Error.Out_Of_Memory }
-			edit.set(ov, target, edit.val_number_text(string(buf[:]))) or_return
 		} else {
-			edit.set(ov, target, edit.val_float(as_f64(v))) or_return
+			i: i64
+			iok: bool
+			if preserve_float {
+				i, iok = as_exact_i64(v)
+			} else {
+				i, iok = as_i64(v)
+			}
+			if iok {
+				edit.set(ov, target, edit.val_int(i)) or_return
+			} else if v.kind == .Big || ((!preserve_float || (v.kind != .Double && v.kind != .Overlay && !node_is_float(v))) && is_integer(v)) {
+				buf := make([dynamic]u8, 0, 32, heap_allocator(h))
+				defer delete(buf)
+				if write_json(h, &buf, v) != .Ok { return true, runtime.Allocator_Error.Out_Of_Memory }
+				edit.set(ov, target, edit.val_number_text(string(buf[:]))) or_return
+			} else {
+				edit.set(ov, target, edit.val_float(as_f64(v))) or_return
+			}
 		}
 	case .String:        edit.set(ov, target, edit.val_string(text_of(v))) or_return
 	case .Bytes:         edit.set(ov, target, edit.val_bytes(bytes_of(v))) or_return

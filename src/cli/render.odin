@@ -121,7 +121,7 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 	case .Json:
 		fr := engine.Write_Record_Framing.Seq if (o.seq || o.to_framing == .Seq) else (.Lines if o.to_framing == .Lines else .None)
 		jcs := o.to_jcs && e.id == .Json
-		return {indent = 0 if (fr == .Lines || jcs) else ind, tab = false if (fr == .Lines || jcs) else tab, sort_keys = o.sort_keys || jcs, ascii = false if jcs else o.ascii, framing = fr, jcs = jcs}
+		return {indent = 0 if (fr == .Lines || jcs) else ind, tab = false if (fr == .Lines || jcs) else tab, sort_keys = o.sort_keys || jcs, ascii = false if jcs else o.ascii, framing = fr, jcs = jcs, non_finite = !jcs && .Non_Finite in o.json_tolerate}
 	case .Toml, .Ini: return {indent = ind if (o.indent_set || o.tab) else 0, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
 	case .Xml:
 		if o.xml_root != "" || o.xml_mixed_allow {
@@ -513,10 +513,9 @@ render_value_to_emitter :: proc(
 					if !cfg.compact { append(scratch, ' ') }
 				}
 				if xt := query.type_of(x); xt == .Array || xt == .Object {
-					if len(stack^) > depth_cap {
+					if len(stack^) >= depth_cap {
 						query.release(h, x)
-						append(scratch, TOO_DEEP_TEXT)
-						continue
+						return query.fail(h, .Depth, .To_Text, detail = "output exceeds maximum nesting depth"), false
 					}
 					if st = open_render_container(h, scratch, stack, x, cfg); st != .Ok { return st, false }
 					continue

@@ -432,11 +432,13 @@ baseline_root_relative_counts_and_multiwave_ndjson :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r3.stdout, `"baselined": 2`), r3.stdout)
 		testing.expect(t, strings.contains(r3.stdout, `"new": 1`), r3.stdout)
 
-		// Invalid `"count"` values exit 2.
-		for bad_cnt in ([3]string{
-			`{"version":1,"entries":[{"fingerprint":"abc","count":0}]}`,
-			`{"version":1,"entries":[{"fingerprint":"abc","count":-1}]}`,
-			`{"version":1,"entries":[{"fingerprint":"abc","count":1.5}]}`,
+		// Invalid `"count"` values and invalid `"fingerprint"` format exit 2.
+		VALID_FP :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		for bad_cnt in ([4]string{
+			`{"version":1,"entries":[{"fingerprint":"` + VALID_FP + `","count":0}]}`,
+			`{"version":1,"entries":[{"fingerprint":"` + VALID_FP + `","count":-1}]}`,
+			`{"version":1,"entries":[{"fingerprint":"` + VALID_FP + `","count":1.5}]}`,
+			`{"version":1,"entries":[{"fingerprint":"abc","count":1}]}`,
 		}) {
 			bad_bl := write_tmp_file(t, dir, "bad_cnt.json", transmute([]u8)bad_cnt); defer delete(bad_bl)
 			rb := invoke({"check", "--schema", sch, "--baseline", bad_bl, nd}); defer run_out_destroy(&rb)

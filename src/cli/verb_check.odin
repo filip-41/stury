@@ -504,7 +504,7 @@ check_one_file :: proc(
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true }
 	sp, fr, explicit_spec := detect_file_spec_info(o, p, alloc)
 	e, _ := engine.entry_of_spec(sp)
-	if p == "-" && stdin_override == nil && e.id == .Json && !o.canonical_jcs && !(o.schema_table != "" && o.schema_file == "") && !(sq_chk != nil && (o.slurp || o.explain || o.raw_input || sq_chk.prog.raw_only)) {
+	if p == "-" && stdin_override == nil && e.id == .Json && !o.canonical_jcs && !o.records && !(o.schema_table != "" && o.schema_file == "") && !(sq_chk != nil && (o.slurp || o.explain || o.raw_input || sq_chk.prog.raw_only)) {
 		is_pipe := !stdin_is_regular(alloc)
 		if fr == .Lines || fr == .Seq || (fr == .Single && is_pipe) {
 			return check_stream_stdin(o, sc, sq_chk, sp, e, fr, is_pipe, qw, osink, stderr_w, runner, lazy_pool, has_lazy_pool, bad_cnt, alloc, single_file, ci_rep, unrecorded_worst)
@@ -568,7 +568,7 @@ check_one_file :: proc(
 	if !o.canonical_jcs && e.family == .Json && fr == .Single && is_empty_after_bom(src) {
 		return report_empty_json_check(o, ci_rep, disp, stderr_w), false
 	}
-	eff_fr := promote_single_framing(e, fr)
+	eff_fr := fr if (o.records && fr == .Single) else promote_single_framing(e, fr)
 	if !o.canonical_jcs && fr == .Single && eff_fr == .Concatenated && .Concat_Try_Single in e.caps && !o.slurp && !o.skip_bad {
 		if verr := engine.validate(src, sp, ro, alloc); verr == nil || !is_bad_char_fault(verr) {
 			eff_fr = .Single
@@ -674,7 +674,17 @@ check_one_file :: proc(
 		err = engine.validate(src, sp, ro, alloc)
 	}
 	if err != nil {
-		return check_report_fatal_err(o, ci_rep, stderr_w, disp, err, src, err_sp, &file_lidx), false
+		rc := check_report_fatal_err(o, ci_rep, stderr_w, disp, err, src, err_sp, &file_lidx)
+		if o.canonical_jcs && ci_rep == nil && stderr_w.procedure != nil && len(src) > 0 && (src[len(src) - 1] == '\n' || src[len(src) - 1] == '\r') {
+			end := len(src)
+			for end > 0 && (src[end - 1] == '\n' || src[end - 1] == '\r' || src[end - 1] == ' ' || src[end - 1] == '\t') {
+				end -= 1
+			}
+			if end < len(src) && engine.validate_jcs(src[:end], ro, alloc) == nil {
+				fmt.wprintln(stderr_w, "hint: RFC 8785 JCS forbids trailing whitespace including a final newline")
+			}
+		}
+		return rc, false
 	}
 	return EXIT_OK, false
 }
