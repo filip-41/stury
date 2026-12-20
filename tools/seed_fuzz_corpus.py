@@ -318,12 +318,111 @@ def seed_ops_query_schema(cli: pathlib.Path | None) -> None:
     write_seed("jq", "00_pipe.seed", b'\x00.items[] | select(.n > 1) | {id, s: (.k | ascii_upcase)}\x00{"items":[{"id":1,"n":2,"k":"a"}]}')
     write_seed("jq", "01_embed_sql.seed", b'\x00~sql("SELECT k, SUM(v) AS s FROM input GROUP BY k")\x00[{"k":"a","v":1},{"k":"a","v":2}]')
     write_seed("jq", "02_aux_join.seed", b'\x20.id + $t2.offset\x00{"id":10}\x00{"offset":5}')
+    write_seed("jq", "03_embed_sq.seed", b'\x00.items | ~sq{ for x in input where x.v > 1 { yield x.k } }\x00{"items":[{"k":"a","v":2},{"k":"b","v":1}]}')
 
     write_seed("sql", "00_window.seed", b'\x00SELECT k, v, SUM(v) OVER (PARTITION BY k ORDER BY v) AS r FROM input\x00[{"k":"a","v":1},{"k":"a","v":3}]')
     write_seed("sql", "01_cte_join.seed", b'\x00WITH t AS (SELECT a, b FROM input) SELECT t.a, COUNT(*) FROM t GROUP BY t.a HAVING COUNT(*) > 0\x00[{"a":1,"b":2}]')
     write_seed("sql", "02_embed_jq.seed", b'\x00SELECT ~jq(".a + 1") AS x FROM input\x00[{"a":1},{"a":2}]')
     write_seed("sql", "03_aux_join.seed", b'\x20SELECT a.id, b.name FROM input a JOIN t2 b ON a.id = b.id\x00[{"id":1}]\x00[{"id":1,"name":"ada"}]')
     write_seed("sql", "04_parquet_agg.seed", b'\x04SELECT SUM(v), COUNT(*) FROM input WHERE v > 0\x00[{"v":1},{"v":2},{"v":3}]')
+    write_seed("sql", "05_embed_sq.seed", b'\x00SELECT k FROM ~sq{ input.items[*] } WHERE v > 1\x00{"items":[{"k":"a","v":2},{"k":"b","v":1}]}')
+
+    write_seed(
+        "sq",
+        "00_for_where_order.seed",
+        b'\x00\x00[for r in input.items where r.n > 0 { let tag = f"{r.k}:{r.n}"; order by r.n desc nulls last; limit 5; offset 0; yield { r.k, tag } }]'
+        b'\x00{"items":[{"k":"a","n":3},{"k":"b","n":1},{"k":"c","n":0}]}',
+    )
+    write_seed(
+        "sq",
+        "01_group_agg.seed",
+        b'\x00\x00[group r in input by k = r.k into rows where count(rows) >= 1 { yield { k, n: count(rows), s: sum(rows[*].v), a: avg(rows[*].v), p95: percentile(rows[*].v, 0.95) } }]'
+        b'\x00[{"k":"a","v":1},{"k":"a","v":3},{"k":"b","v":2}]',
+    )
+    write_seed(
+        "sq",
+        "02_join_aux.seed",
+        b'\x24\x40[for a in input { where a.k == args.k; join b in sources.t2 on a.id == b.id; left_join c in sources.t2 on a.id == c.id; semi_join s in sources.t2 on a.id == s.id; anti_join x in sources.t2 on a.id == 999; yield { a.id, name: b.name, opt: c.name ?? null } }]'
+        b'\x00[{"id":1,"k":"a"},{"id":2,"k":"b"}]'
+        b'\x00[{"id":1,"name":"ada"}]',
+    )
+    write_seed(
+        "sq",
+        "03_match_patterns.seed",
+        b'\x00\x00let uint = ~r/[0-9]+/; [for x in input { yield match x { absent -> "missing", { k: "err", ...rest } -> rest, [h, ..._] if h > 0 -> h, ~r/^n=%{uint:n:int}$/ -> n * 2, ~g/ok-*/ or "ok" -> 1, _ if matches(x, ~p{ a: _ }) -> 2, _ -> 0 } }]'
+        b'\x00[{"k":"err","d":1},"n=21","ok-1",[5,6],{"a":true},null]',
+    )
+    write_seed(
+        "sq",
+        "04_peg_parse.seed",
+        b'\x01\x00let kv = ~peg{ %skip := [ \\t\\r\\n]+; doc <- @[ pair* ] !.; pair <- { key: <[a-z]+>, "=", val: [0-9]+ :int } }; let p = parse(input.text, kv); { ok: present(try_parse(input.text, kv)), hits: [search(input.text, kv)], loc: loc(p[0]) }'
+        b'\x00{"text":"a=1 b=2"}',
+    )
+    write_seed(
+        "sq",
+        "05_search_comments_facts.seed",
+        b'\x01\x00{ c: input.a.@comment, hits: [for m in search(input, ~r/TODO:(?<who>[a-z]+)/, { comments: true }) { yield { who: m.captures.who, raw: raw(input.a), loc: loc(input.a) } }] }'
+        b'\x00{/* TODO:ada */ "a": 1, "b": "TODO:grace"}',
+    )
+    write_seed(
+        "sq",
+        "06_update_verbs.seed",
+        b'\x01\x00update { set input.title = "new"; drop input.temp; rename input.old -> renamed; insert "z" before input.tags[0]; append input.tags = "tail"; prepend input.tags = "head"; move input.items[1] before input.items[0]; merge input.labels = { env: "prod" }; set input.s.@comment = "note" }'
+        b'\x00{"title":"old","temp":1,"old":"x","tags":["a","b"],"items":[{"id":1},{"id":2}],"labels":{"env":"dev"},"s":1}',
+    )
+    write_seed(
+        "sq",
+        "07_implicit_update_yaml.seed",
+        b'\x02\x02set input.server.port = 9090; merge input.server = { tls: true }'
+        b'\x00# cfg\nserver:\n  host: localhost\n  port: 8080\n',
+    )
+    write_seed(
+        "sq",
+        "08_check_shape.seed",
+        b'\x00\x00shape Item { name: string, replicas: int, ... } shape Doc { items: [Item] } input: Doc; check { for s in input.items { assert on s.replicas: s.replicas >= 1 else f"bad {s.name}"; warn on s: s.name != "tmp" else "temp" } }'
+        b'\x00{"items":[{"name":"api","replicas":2},{"name":"tmp","replicas":0}]}',
+    )
+    write_seed(
+        "sq",
+        "09_implicit_check_toml.seed",
+        b'\x03\x03shape Srv { port: int, ... } input: { server: Srv }; assert on input.server.port: input.server.port > 0 else "bad port"; warn input.server.port < 65535 else "high port"'
+        b'\x00[server]\nport = 8080\n',
+    )
+    write_seed(
+        "sq",
+        "10_xml_markup.seed",
+        b'\x04\x00{ id: input.r.item.&id, txt: text(input.r.item), xp: [xpath(input, "//item/@id")], cs: [css(input, "item")] }'
+        b'\x00<r><item id="7">hello</item></r>',
+    )
+    write_seed(
+        "sq",
+        "11_ndjson_slurp_fold.seed",
+        b'\x00\x30{ total: sum(inputs[*].v), hit: first(for x in inputs where x.v > 1 { yield x }) }'
+        b'\x00{"k":"a","v":1}\n{"k":"b","v":3}\n{"k":"c","v":2}\n',
+    )
+    write_seed(
+        "sq",
+        "12_cbor_binary.seed",
+        b"\x07\x00" + pack_len_pair(b"{ a: input.a, b: input.b[0] }", b"\xa2\x61a\x01\x61b\x82\xf5\xf6"),
+    )
+    write_seed(
+        "sq",
+        "13_parquet_pushdown.seed",
+        b'\x08\x00[for r in input where r.v > 1 { yield r.k }]'
+        b'\x00[{"k":"a","v":1},{"k":"b","v":3},{"k":"c","v":2}]',
+    )
+    write_seed(
+        "sq",
+        "14_def_stdlib.seed",
+        b'\x00\x00def bump(x) = x + 1; { b: bump(1), m: deep_merge(input.a, input.b), fk: flatten_keys(input.a), cs: [cumsum(input.nums)], h: sha256("hi"), b64: base64_encode("hi"), sk: to_snake("HelloWorld"), u: parse_url("https://example.com/a?x=1"), cidr: ip_in_cidr("10.0.0.1", "10.0.0.0/8") }'
+        b'\x00{"a":{"x":1},"b":{"y":2},"nums":[1,2,3]}',
+    )
+    write_seed(
+        "sq",
+        "15_raw_only_check.seed",
+        b'\x00\x00check { for m in search(raw(input), ~r/ERROR/) { assert on m: false else m.value } }'
+        b'\x00{"msg":"ERROR here"}',
+    )
 
     write_seed("jsonpath", "00_filter.seed", b'\x40$.items[?@.price < 10 && match(@.name, "a.*")].name\x00{"items":[{"name":"apple","price":5}]}')
     write_seed("jsonpath", "01_cbor.seed", b"\x43" + pack_len_pair(b"$.a", b"\xa2\x61a\x01\x61b\x02"))
@@ -379,8 +478,19 @@ def seed_ops_query_schema(cli: pathlib.Path | None) -> None:
 
     # Query & Schema Dictionaries
     write_dict("regex", [b"(?:", b"(?=", b"(?!", b"(?<=", b"(?<!", b"(?<n>", b"\\k<n>", b"\\p{L}", b"\\P{N}", b"\\d", b"\\s", b"\\w", b"{1,3}", b"*?", b"+?", b"++", b"(*SKIP)"])
-    write_dict("jq", [b"select(", b"map(", b"group_by(", b"sort_by(", b"with_entries(", b"reduce ", b"foreach ", b"try ", b"catch ", b"def ", b"as $", b"$t2", b"recurse", b"walk(", b"paths", b"~sql(", b"~jsonpath(", b"~css(", b"~xpath(", b".@comment", b".&id"])
-    write_dict("sql", [b"SELECT ", b"FROM ", b"WHERE ", b"GROUP BY ", b"HAVING ", b"ORDER BY ", b"LIMIT ", b"OFFSET ", b"JOIN ", b"LEFT JOIN ", b"t2", b"OVER (", b"PARTITION BY ", b"WITH RECURSIVE ", b"UNION ", b"INTERSECT ", b"EXCEPT ", b"PIVOT ", b"UNPIVOT ", b"DESCRIBE ", b"SUMMARIZE ", b"CREATE TABLE ", b"PRIMARY KEY", b"CHECK (", b"~jq("])
+    write_dict("jq", [b"select(", b"map(", b"group_by(", b"sort_by(", b"with_entries(", b"reduce ", b"foreach ", b"try ", b"catch ", b"def ", b"as $", b"$t2", b"recurse", b"walk(", b"paths", b"~sql(", b"~sq{", b"~jsonpath(", b"~css(", b"~xpath(", b".@comment", b".&id"])
+    write_dict("sql", [b"SELECT ", b"FROM ", b"WHERE ", b"GROUP BY ", b"HAVING ", b"ORDER BY ", b"LIMIT ", b"OFFSET ", b"JOIN ", b"LEFT JOIN ", b"t2", b"OVER (", b"PARTITION BY ", b"WITH RECURSIVE ", b"UNION ", b"INTERSECT ", b"EXCEPT ", b"PIVOT ", b"UNPIVOT ", b"DESCRIBE ", b"SUMMARIZE ", b"CREATE TABLE ", b"PRIMARY KEY", b"CHECK (", b"~jq(", b"~sq{"])
+    write_dict("sq", [
+        b"for ", b" in ", b" where ", b" yield ", b" let ", b" def ", b"group ", b" by ", b" into ",
+        b"order by ", b" asc", b" desc", b" nulls first", b" nulls last", b"limit ", b"offset ",
+        b"join ", b"left_join ", b"semi_join ", b"anti_join ", b" on ",
+        b"match ", b" -> ", b"absent", b"null", b" and ", b" or ", b" not ", b" ?? ", b"with {", b"...",
+        b"input", b"inputs", b"args", b"sources.t2",
+        b"~r/", b"~g/", b"~p{", b"~peg{", b"%skip", b"<-", b":=", b"@[", b":int", b"%{",
+        b"update {", b"set ", b"drop ", b"rename ", b"insert ", b"before ", b"after ", b"append ", b"prepend ", b"move ", b"merge ",
+        b"shape ", b"check {", b"assert ", b"warn ", b"else ",
+        b".@comment", b".&id", b"count(", b"sum(", b"avg(", b"percentile(", b"first(", b"search(", b"parse(", b"try_parse(", b"matches(", b"raw(", b"text(", b"loc(", b"xpath(", b"css(", b"jsonpath(", b"deep_merge(", b"flatten_keys(", b"cumsum(", b"sha256(", b"base64_encode(",
+    ])
     write_dict("jsonpath", [b"$..", b"$[*]", b"[?@.", b"&&", b"||", b"match(", b"search(", b"length(", b"count(", b"value("])
     write_dict("xpath", [b"//", b"ns:", b"ancestor::", b"descendant::", b"following-sibling::", b"preceding-sibling::", b"contains(", b"starts-with(", b"string-length(", b"position()", b"last()", b"count("])
     write_dict("css", [b":nth-child(", b":not(", b":has(", b":is(", b":first-child", b":last-child", b":empty", b" > ", b" + ", b" ~ ", b"attr{", b"text{", b"json{", b"html{"])
@@ -456,6 +566,8 @@ def seed_runtime() -> None:
     write_seed("capi_hostile", "04_schema.seed", b'\x05\x00{"type":"object","required":["a"]}\x00{"a":1}')
     write_seed("capi_hostile", "05_html_rw.seed", b'\x06\x07a\x00<div><a class="c" href="/x">hi</a></div>')
     write_seed("capi_hostile", "06_zstd.seed", b"\x07\x01hello zstd roundtrip payload 1234567890")
+    write_seed("capi_hostile", "07_sq_eval.seed", b'\x14\x00[for x in input where x.v > 0 { yield x.k }]\x00[{"k":"a","v":2}]')
+    write_seed("capi_hostile", "08_overlay_sq.seed", b'\x31\x00update { set input.id = 9; set input.note = "sq" }\x00{"id":1,"drop":true}')
 
     # Runtime Dictionaries
     write_dict("serve", [b'"op":', b'"ping"', b'"stats"', b'"compile"', b'"query"', b'"check"', b'"convert"', b'"fmt"', b'"diff"', b'"edit"', b'"inspect"', b'"data":', b'"old":', b'"new":', b'"file":', b'"from":', b'"to":', b'"filter":', b'"lang":', b'"key":', b'"source":', b'"kind":', b'"vars":', b'"stream":', b'"merge_patch":', b'"budget":', b'"id":'])

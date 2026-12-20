@@ -14,7 +14,7 @@
 
 #include "stury.h"
 
-enum { FUZZ_FORMAT_COUNT = STURY_FORMAT_HCL + 1 };
+enum { FUZZ_FORMAT_COUNT = STURY_FORMAT_BSTURY + 1 };
 
 typedef struct {
     int count;
@@ -47,22 +47,6 @@ static bool capi_emit_cb(void *ctx, const uint8_t *bytes, size_t len) {
     capi_emit_ctx_t *c = (capi_emit_ctx_t *)ctx;
     (void)bytes;
     (void)len;
-    c->count += 1;
-    return c->count < c->limit;
-}
-
-static bool capi_jp_emit_cb(
-    void *ctx,
-    const uint8_t *bytes,
-    size_t len,
-    const char *norm_path,
-    size_t norm_path_len
-) {
-    capi_emit_ctx_t *c = (capi_emit_ctx_t *)ctx;
-    (void)bytes;
-    (void)len;
-    (void)norm_path;
-    (void)norm_path_len;
     c->count += 1;
     return c->count < c->limit;
 }
@@ -281,17 +265,17 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
                     assert_valid_json(a, insp, insp_len, &budget);
                 }
             }
-            stury_doc_free(doc);
-        }
-        {
-            stury_format_t dst = (stury_format_t)((fmt + 1u + (mode >> 3)) % FUZZ_FORMAT_COUNT);
-            uint8_t *conv = NULL;
-            size_t conv_len = 0;
-            stury_facts_t dropped = 0;
-            stury_err_t ce = stury_write(a, doc, dst, NULL, &conv, &conv_len, &dropped);
-            if (a == NULL && ce.code != STURY_ERR_INVALID_ARG) {
-                abort();
+            {
+                stury_format_t dst = (stury_format_t)((fmt + 1u + (mode >> 3)) % FUZZ_FORMAT_COUNT);
+                uint8_t *conv = NULL;
+                size_t conv_len = 0;
+                stury_facts_t conv_dropped = 0;
+                stury_err_t ce = stury_write(a, doc, dst, NULL, &conv, &conv_len, &conv_dropped);
+                if (a == NULL && ce.code != STURY_ERR_INVALID_ARG) {
+                    abort();
+                }
             }
+            stury_doc_free(doc);
         }
         break;
     }
@@ -317,13 +301,21 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
                 (void)stury_overlay_set_json(a, ov, "/id", 3, (const uint8_t *)"42", 2);
                 (void)stury_overlay_set_json(a, ov, "/name", 5, (const uint8_t *)"\"capi\"", 6);
                 (void)stury_overlay_set_json(a, ov, "/arr", 4, (const uint8_t *)"[1,2]", 5);
-                (void)stury_overlay_set_raw(a, ov, "/raw", 4, (const uint8_t *)"true", 4);
+                (void)stury_overlay_set_json(a, ov, "/raw", 4, (const uint8_t *)"true", 4);
                 (void)stury_overlay_del_path(a, ov, "/drop", 5);
                 if (q_b != NULL && qlen > 0) {
-                    stury_jq_t *jqp = NULL;
-                    if (stury_jq_compile(a, (const char *)q_b, qlen, &jqp).code == STURY_OK && jqp != NULL) {
-                        (void)stury_overlay_apply_jq(a, ov, jqp, &budget);
-                        stury_jq_free(jqp);
+                    if ((mode & 0x20u) != 0) {
+                        stury_query_t *sqp = NULL;
+                        if (stury_query_compile(a, (const char *)q_b, qlen, STURY_QUERY_SQ, &sqp).code == STURY_OK && sqp != NULL) {
+                            (void)stury_overlay_apply_sq(a, ov, sqp, &budget);
+                            stury_query_free(sqp);
+                        }
+                    } else {
+                        stury_query_t *jqp = NULL;
+                        if (stury_query_compile(a, (const char *)q_b, qlen, STURY_QUERY_JQ, &jqp).code == STURY_OK && jqp != NULL) {
+                            (void)stury_overlay_apply_jq(a, ov, jqp, &budget);
+                            stury_query_free(jqp);
+                        }
                     }
                 }
                 if (a != NULL) {
@@ -345,7 +337,7 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
             fopts.indent = 2;
             uint8_t *rout = NULL;
             size_t rlen = 0;
-            (void)stury_fmt_range(a, payload, plen, fmt, 1, 1, 2, 16, &fopts, &budget, &rout, &rlen);
+            (void)stury_fmt_range(a, payload, plen, fmt, 1, 1, 2, 16, &fopts, &bopts, &rout, &rlen);
         }
         break;
     }
@@ -355,8 +347,8 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
         const uint8_t *q, *doc_b;
         size_t qlen, dlen;
         split_nul(payload, plen, &q, &qlen, &doc_b, &dlen);
-        stury_jq_t *prog = NULL;
-        if (stury_jq_compile(a, (const char *)q, qlen, &prog).code == STURY_OK && prog != NULL) {
+        stury_query_t *prog = NULL;
+        if (stury_query_compile(a, (const char *)q, qlen, STURY_QUERY_JQ, &prog).code == STURY_OK && prog != NULL) {
             if (a != NULL) {
                 stury_arena_reset(a);
             }
@@ -370,8 +362,8 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
                 eopts.resolve = capi_source_resolve_cb;
                 eopts.resolve_ctx = &rctx;
             }
-            (void)stury_jq_eval(a, prog, doc_b, dlen, fmt, &eopts, capi_emit_cb, &ectx);
-            stury_jq_free(prog);
+            (void)stury_query_eval(a, prog, doc_b, dlen, fmt, &eopts, capi_emit_cb, &ectx);
+            stury_query_free(prog);
         }
         break;
     }
@@ -382,8 +374,8 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
         size_t qlen, dlen;
         split_nul(payload, plen, &q, &qlen, &doc_b, &dlen);
         if ((mode & 0x08u) == 0) {
-            stury_sql_t *sp = NULL;
-            if (stury_sql_compile(a, (const char *)q, qlen, &sp).code == STURY_OK && sp != NULL) {
+            stury_query_t *sp = NULL;
+            if (stury_query_compile(a, (const char *)q, qlen, STURY_QUERY_SQL, &sp).code == STURY_OK && sp != NULL) {
                 capi_emit_ctx_t ectx = {0, 16, 0};
                 capi_resolve_ctx_t rctx = {doc_b, dlen, STURY_FORMAT_JSON};
                 stury_eval_opts_t eopts;
@@ -394,31 +386,61 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
                     eopts.resolve = capi_source_resolve_cb;
                     eopts.resolve_ctx = &rctx;
                 }
-                (void)stury_sql_eval(a, sp, doc_b, dlen, fmt, &eopts, capi_emit_cb, &ectx);
-                stury_sql_free(sp);
+                (void)stury_query_eval(a, sp, doc_b, dlen, fmt, &eopts, capi_emit_cb, &ectx);
+                stury_query_free(sp);
             }
         } else {
-            stury_jsonpath_t *jp = NULL;
-            if (stury_jsonpath_compile(a, (const char *)q, qlen, &jp).code == STURY_OK && jp != NULL) {
+            stury_query_t *jp = NULL;
+            if (stury_query_compile(a, (const char *)q, qlen, STURY_QUERY_JSONPATH, &jp).code == STURY_OK && jp != NULL) {
                 capi_emit_ctx_t ectx = {0, 16, 0};
-                (void)stury_jsonpath_eval(a, jp, doc_b, dlen, fmt, &budget, true, capi_jp_emit_cb, &ectx);
-                stury_jsonpath_free(jp);
+                stury_eval_opts_t eopts;
+                memset(&eopts, 0, sizeof(eopts));
+                eopts.budget = budget;
+                eopts.flags = STURY_EVAL_WHERE;
+                (void)stury_query_eval(a, jp, doc_b, dlen, fmt, &eopts, capi_emit_cb, &ectx);
+                stury_query_free(jp);
             }
         }
         break;
     }
 
     case 4: {
-        /* XPath compile + eval. */
+        /* sq query compile + eval (when mode & 0x10) or XPath compile + eval. */
         const uint8_t *q, *doc_b;
         size_t qlen, dlen;
         split_nul(payload, plen, &q, &qlen, &doc_b, &dlen);
-        stury_xpath_t *xp = NULL;
-        if (stury_xpath_compile(a, (const char *)q, qlen, &xp).code == STURY_OK && xp != NULL) {
-            capi_emit_ctx_t ectx = {0, 16, 0};
-            stury_format_t mfmt = ((mode & 0x08u) != 0) ? STURY_FORMAT_HTML : STURY_FORMAT_XML;
-            (void)stury_xpath_eval(a, xp, doc_b, dlen, mfmt, &budget, capi_emit_cb, &ectx);
-            stury_xpath_free(xp);
+        if ((mode & 0x10u) != 0) {
+            stury_query_t *sqp = NULL;
+            if (stury_query_compile(a, (const char *)q, qlen, STURY_QUERY_SQ, &sqp).code == STURY_OK && sqp != NULL) {
+                if (a != NULL) {
+                    stury_arena_reset(a);
+                }
+                capi_emit_ctx_t ectx = {0, 16, 0};
+                capi_resolve_ctx_t rctx = {doc_b, dlen, STURY_FORMAT_JSON};
+                stury_eval_opts_t eopts;
+                memset(&eopts, 0, sizeof(eopts));
+                eopts.budget = budget;
+                if ((mode & 0x20u) != 0) {
+                    eopts.flags |= STURY_EVAL_WHERE;
+                }
+                if ((mode & 0x08u) != 0) {
+                    eopts.resolve = capi_source_resolve_cb;
+                    eopts.resolve_ctx = &rctx;
+                }
+                (void)stury_query_eval(a, sqp, doc_b, dlen, fmt, &eopts, capi_emit_cb, &ectx);
+                stury_query_free(sqp);
+            }
+        } else {
+            stury_query_t *xp = NULL;
+            if (stury_query_compile(a, (const char *)q, qlen, STURY_QUERY_XPATH, &xp).code == STURY_OK && xp != NULL) {
+                capi_emit_ctx_t ectx = {0, 16, 0};
+                stury_format_t mfmt = ((mode & 0x08u) != 0) ? STURY_FORMAT_HTML : STURY_FORMAT_XML;
+                stury_eval_opts_t eopts;
+                memset(&eopts, 0, sizeof(eopts));
+                eopts.budget = budget;
+                (void)stury_query_eval(a, xp, doc_b, dlen, mfmt, &eopts, capi_emit_cb, &ectx);
+                stury_query_free(xp);
+            }
         }
         break;
     }

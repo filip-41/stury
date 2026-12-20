@@ -22,14 +22,14 @@ import "stury:lib/ops/write"
 import "stury:lib/query"
 import "stury:stury"
 
-// Multi-format query languages (`jq`, `sql`) with:
+// Multi-format query languages (`jq`, `sql`, and `sq` in `sq.odin`) with:
 // - cross-language `~embeds(...)`
 // - unlocked fast-path & projection-direct execution (`steps=0, memory=0`) + fast-vs-whole differential oracle
 // - multi-table `Aux_Source` joins (`t2`)
 // - framed streaming modes (`.Single`, `.Lines`, `.Elements`)
 // - columnar SQL inputs (Parquet & Arrow IPC)
 
-@(private = "file")
+@(private)
 Query_Emit_Ctx :: struct {
 	count:     int,
 	cap_limit: int,
@@ -40,7 +40,7 @@ Query_Emit_Ctx :: struct {
 	hit_cap:   bool,
 }
 
-@(private = "file")
+@(private)
 emit_validate_json :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 	c_ctx := (^Query_Emit_Ctx)(ctx)
 	c_ctx.count += 1
@@ -72,7 +72,7 @@ JQ_SPECS :: [7]engine.Spec{
 	html.Spec.Html,
 }
 
-@(private = "file")
+@(private)
 pick_framing :: proc(flags: u8, spec: engine.Spec) -> engine.Framing {
 	if _, is_json := spec.(json.Spec); is_json {
 		switch (flags >> 3) & 0x03 {

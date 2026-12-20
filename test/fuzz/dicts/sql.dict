@@ -23,3 +23,4 @@
 "PRIMARY KEY"
 "CHECK ("
 "~jq("
+"~sq{"
