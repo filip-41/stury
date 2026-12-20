@@ -327,6 +327,9 @@
           },
           "null_input": {
             "$ref": "#/$defs/n6"
+          },
+          "merge_keys": {
+            "$ref": "#/$defs/n10"
           }
         },
         "required": [

@@ -313,6 +313,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 	case .Fmt:         return write_scoped_help(w, HELP_FMT_HEAD, .Fmt, "", eff_w)
 	case .Edit:        return write_scoped_help(w, HELP_EDIT_HEAD, .Edit, HELP_EDIT_FOOT, eff_w)
 	case .Diff:        return write_scoped_help(w, HELP_DIFF_HEAD, .Diff, HELP_DIFF_FOOT, eff_w)
+	case .Merge:       return write_scoped_help(w, HELP_MERGE_HEAD, .Merge, HELP_MERGE_FOOT, eff_w)
 	case .Inspect:     return write_scoped_help(w, HELP_INSPECT_HEAD, .Inspect, "", eff_w)
 	case .Completions: return write_wrapped_lines(w, HELP_COMPLETIONS, eff_w)
 	case .Config:      return write_scoped_help(w, HELP_CONFIG_HEAD, .Config, "", eff_w)
@@ -481,6 +482,27 @@ HELP_DIFF_HEAD :: `Usage: stury diff [options] <old> <new>
 
 @(private = "file")
 HELP_DIFF_FOOT :: "Note: 'stury schema diff' accepts JSON Schema, SQL DDL (.sql/.ddl), XSD (.xsd), and DTD (.dtd). Use --report json for machine-readable diff output.\n"
+
+@(private = "file")
+HELP_MERGE_HEAD :: `Usage: stury merge [options] <base> <ours> <theirs>
+       stury merge --git %O %A %B [--marker-size %L] [--target-path %P]
+       stury merge --install-git
+
+Syntax- and schema-aware 3-way structural merge across structured formats.
+Preserves untouched bytes and comments, supports keyed arrays (--key or stury.toml merge_keys),
+validates post-merge invariants (--schema), and falls back to line-based diff3 on parse errors.
+`
+
+@(private = "file")
+HELP_MERGE_FOOT :: `Exit codes:
+  0  clean merge (or --install-git)
+  1  merge conflict or post-merge schema violation (markers written to output / %A)
+  2  usage or config error
+  5  parse error with --no-fallback or I/O error
+
+Example Git setup (see 'stury merge --install-git'):
+  git config merge.stury.driver "stury merge --git %O %A %B --marker-size %L --target-path %P"
+`
 
 @(private = "file")
 HELP_INSPECT_HEAD :: `Usage: stury inspect [options] [file...]

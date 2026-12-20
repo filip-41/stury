@@ -1,0 +1,779 @@
+package engine
+
+import "base:runtime"
+import "core:bytes"
+import "stury:formats/yaml"
+import "stury:lib/core/tape"
+import diff "stury:lib/ops/diff"
+import "stury:lib/ops/edit"
+import schema_check "stury:lib/schema/check"
+
+// Freestanding syntax- and schema-aware 3-way structural merge engine.
+
+Check_Plan :: schema_check.Plan
+
+Merge_Strategy :: enum u8 {
+	Marker,
+	Ours,
+	Theirs,
+}
+
+Merge_Conflict_Kind :: enum u8 {
+	Modify_Modify,
+	Modify_Delete,
+	Delete_Modify,
+	Add_Add,
+	Array_Insert,
+	Fact_Conflict,
+	Schema_Violation,
+	Text_Conflict,
+}
+
+Merge_Conflict :: struct {
+	path:   string,
+	kind:   Merge_Conflict_Kind,
+	detail: string,
+}
+
+@(private)
+Tree_Conflict :: struct {
+	steps:           [dynamic]tape.Step,
+	path:            string,
+	kind:            Merge_Conflict_Kind,
+	detail:          string,
+	base_node:       tape.Node_Index,
+	ours_node:       tape.Node_Index,
+	theirs_node:     tape.Node_Index,
+	base_key_node:   tape.Node_Index,
+	ours_key_node:   tape.Node_Index,
+	theirs_key_node: tape.Node_Index,
+}
+
+Merge_Options :: struct {
+	strategy:       Merge_Strategy,
+	keys:           []diff.Key_Rule,
+	facts:          bool,
+	diff3_markers:  bool,
+	marker_size:    int,
+	ours_label:     string,
+	base_label:     string,
+	theirs_label:   string,
+	reflow:         bool,
+	edit_anchors:   bool,
+	fallback_diff3: bool,
+	schema_plan:    ^schema_check.Plan,
+	schema_opts:    schema_check.Options,
+	read:           tape.Options,
+	budget:         tape.Budget,
+	seed:           u64,
+}
+
+Merge_Outcome :: enum u8 {
+	Clean,
+	Conflict,
+	Fallback_Clean,
+	Fallback_Conflict,
+	Error,
+}
+
+Merge_Result :: struct {
+	bytes:      []u8,
+	outcome:    Merge_Outcome,
+	conflicts:  []Merge_Conflict,
+	schema_res: schema_check.Result,
+	err_detail: string,
+	allocator:  runtime.Allocator,
+}
+
+@(private)
+destroy_merge_conflicts :: proc(conflicts: []Merge_Conflict, alloc: runtime.Allocator) {
+	for c in conflicts {
+		if len(c.path) > 0 { delete(c.path, alloc) }
+		if len(c.detail) > 0 { delete(c.detail, alloc) }
+	}
+}
+
+@(private)
+destroy_tree_conflicts :: proc(conflicts: []Tree_Conflict, alloc: runtime.Allocator) {
+	for &c in conflicts {
+		for st in c.steps {
+			if name, ok := st.(tape.Name); ok && len(name) > 0 {
+				delete(string(name), alloc)
+			}
+		}
+		if len(c.steps) > 0 { delete(c.steps) }
+		if len(c.path) > 0 { delete(c.path, alloc) }
+		if len(c.detail) > 0 { delete(c.detail, alloc) }
+	}
+}
+
+merge_result_destroy :: proc(res: ^Merge_Result) {
+	if res == nil {
+		return
+	}
+	schema_check.result_destroy(&res.schema_res)
+	if res.allocator.procedure != nil {
+		if len(res.bytes) > 0 { delete(res.bytes, res.allocator) }
+		if len(res.conflicts) > 0 {
+			destroy_merge_conflicts(res.conflicts, res.allocator)
+			delete(res.conflicts, res.allocator)
+		}
+		if len(res.err_detail) > 0 { delete(res.err_detail, res.allocator) }
+	}
+	res^ = {}
+}
+
+@(private = "file")
+clone_bytes :: proc(src: []u8, alloc: runtime.Allocator) -> (out: []u8, err: runtime.Allocator_Error) {
+	if len(src) == 0 {
+		return nil, nil
+	}
+	out = make([]u8, len(src), alloc) or_return
+	copy(out, src)
+	return out, nil
+}
+
+@(private = "file")
+clone_str_opt :: proc(s: string, alloc: runtime.Allocator) -> string {
+	if len(s) == 0 { return "" }
+	b, err := make([]u8, len(s), alloc)
+	if err != nil { return "" }
+	copy(b, s)
+	return string(b)
+}
+
+@(private = "file")
+export_tree_conflicts :: proc(tcs: []Tree_Conflict, alloc: runtime.Allocator) -> (out: []Merge_Conflict, err: runtime.Allocator_Error) {
+	if len(tcs) == 0 {
+		return nil, nil
+	}
+	out = make([]Merge_Conflict, len(tcs), alloc) or_return
+	for &tc, i in tcs {
+		out[i] = {
+			path   = tc.path,
+			kind   = tc.kind,
+			detail = tc.detail,
+		}
+		tc.path = ""
+		tc.detail = ""
+	}
+	return out, nil
+}
+
+@(private = "file")
+run_schema_post_check :: proc(res: ^Merge_Result, spec: Spec, opts: Merge_Options, alloc: runtime.Allocator, allow_multidoc := true) {
+	if opts.schema_plan == nil || (res.outcome != .Clean && res.outcome != .Fallback_Clean) {
+		return
+	}
+	sopts := opts.schema_opts
+	if sopts.budget.depth == 0 && opts.budget.depth > 0 { sopts.budget.depth = opts.budget.depth }
+	if sopts.budget.memory == 0 && opts.budget.memory > 0 { sopts.budget.memory = opts.budget.memory }
+	if sopts.budget.nodes == 0 && opts.budget.nodes > 0 { sopts.budget.nodes = opts.budget.nodes }
+	if sopts.budget.expansion == 0 && opts.budget.expansion > 0 { sopts.budget.expansion = opts.budget.expansion }
+	if sopts.format == nil && opts.read.format != nil { sopts.format = opts.read.format }
+	sres := check_schema(res.bytes, spec, opts.schema_plan, sopts, nil, alloc)
+	if sres.valid {
+		schema_check.result_destroy(&sres)
+		return
+	}
+	if allow_multidoc {
+		if e, eok := entry_of_spec(spec); eok && e.family == .Yaml {
+			ro := opts.read
+			if ro.budget == {} { ro.budget = opts.budget }
+			if docs, ok := split_yaml_docs(res.bytes, spec, ro, alloc); ok && len(docs) > 1 {
+				defer { for &d in docs { tape.destroy_document(&d) }; delete(docs) }
+				schema_check.result_destroy(&sres)
+				all_conflicts: [dynamic]Merge_Conflict
+				all_conflicts.allocator = alloc
+				any_conflict := false
+				for &d in docs {
+					check_single_yaml_doc_schema(d.src, spec, opts, &all_conflicts, &any_conflict, alloc)
+				}
+				if any_conflict {
+					res.outcome = .Conflict
+					res.conflicts = all_conflicts[:]
+				} else {
+					delete(all_conflicts)
+				}
+				return
+			} else if ok {
+				for &d in docs { tape.destroy_document(&d) }
+				delete(docs)
+			}
+		}
+	}
+	res.outcome = .Conflict
+	res.schema_res = sres
+	conflicts, aerr := make([]Merge_Conflict, 1, alloc)
+	if aerr == nil {
+		conflicts[0] = {
+			path   = clone_str_opt(sres.err.instance_location, alloc),
+			kind   = .Schema_Violation,
+			detail = clone_str_opt("merged document violates schema", alloc),
+		}
+		res.conflicts = conflicts
+	}
+}
+
+@(private = "file")
+run_diff3_fallback :: proc(base_src, ours_src, theirs_src: []u8, spec: Spec, opts: Merge_Options, alloc: runtime.Allocator) -> Merge_Result {
+	out, has_c, err := merge_lines_diff3(base_src, ours_src, theirs_src, opts, alloc)
+	if err != nil {
+		return {outcome = .Error, err_detail = clone_str_opt("out of memory during diff3 fallback", alloc), allocator = alloc}
+	}
+	res := Merge_Result{
+		bytes     = out,
+		outcome   = .Fallback_Conflict if has_c else .Fallback_Clean,
+		allocator = alloc,
+	}
+	if has_c {
+		cs, cerr := make([]Merge_Conflict, 1, alloc)
+		if cerr == nil {
+			cs[0] = {
+				kind   = .Text_Conflict,
+				detail = clone_str_opt("line-based diff3 conflict", alloc),
+			}
+			res.conflicts = cs
+		}
+	} else {
+		run_schema_post_check(&res, spec, opts, alloc)
+	}
+	return res
+}
+
+// Performs a 3-way structural merge on already-built documents.
+@(require_results)
+merge_documents :: proc(
+	base_doc, ours_doc, theirs_doc: ^tape.Document,
+	spec: Spec,
+	opts := Merge_Options{},
+	allocator := context.allocator,
+) -> Merge_Result {
+	if base_doc == nil || ours_doc == nil || theirs_doc == nil {
+		return {outcome = .Error, err_detail = clone_str_opt("merge requires base, ours, and theirs documents", allocator), allocator = allocator}
+	}
+	e, eok := entry_of_spec(spec)
+	if !eok {
+		return {outcome = .Error, err_detail = clone_str_opt("unknown format spec", allocator), allocator = allocator}
+	}
+
+	ov: edit.Overlay
+	if ierr := edit.init(&ov, ours_doc, allocator); ierr != nil {
+		return {outcome = .Error, err_detail = clone_str_opt("cannot initialize overlay", allocator), allocator = allocator}
+	}
+	defer edit.destroy(&ov)
+
+	tconflicts, needs_fb, terr := merge_tree_into_overlay(base_doc, ours_doc, theirs_doc, &ov, opts, allocator)
+	if terr != nil {
+		if opts.fallback_diff3 && !e.binary {
+			return run_diff3_fallback(base_doc.src, ours_doc.src, theirs_doc.src, spec, opts, allocator)
+		}
+		return {outcome = .Error, err_detail = clone_str_opt("structural merge failed", allocator), allocator = allocator}
+	}
+	if needs_fb {
+		if opts.fallback_diff3 && !e.binary {
+			return run_diff3_fallback(base_doc.src, ours_doc.src, theirs_doc.src, spec, opts, allocator)
+		}
+		return {outcome = .Error, err_detail = clone_str_opt("duplicate object keys or alignment limit cannot be merged structurally", allocator), allocator = allocator}
+	}
+	defer {
+		destroy_tree_conflicts(tconflicts[:], allocator)
+		delete(tconflicts)
+	}
+
+	copts := edit.Options{
+		budget       = opts.budget,
+		format       = opts.read.format,
+		tolerate     = opts.read.tolerate,
+		reflow       = opts.reflow,
+		edit_anchors = opts.edit_anchors,
+	}
+	cres, cerr := edit_commit(&ov, spec, copts, allocator)
+	if cerr != nil {
+		if opts.fallback_diff3 && !e.binary {
+			return run_diff3_fallback(base_doc.src, ours_doc.src, theirs_doc.src, spec, opts, allocator)
+		}
+		msg := edit.format_error(cerr, allocator)
+		return {outcome = .Error, err_detail = msg, allocator = allocator}
+	}
+	defer edit.destroy_commit_result(&cres)
+
+	// Clean merge (0 structural conflicts).
+	if len(tconflicts) == 0 {
+		out_bytes, berr := clone_bytes(cres.bytes, allocator)
+		if berr != nil {
+			return {outcome = .Error, err_detail = clone_str_opt("out of memory", allocator), allocator = allocator}
+		}
+		res := Merge_Result{
+			bytes     = out_bytes,
+			outcome   = .Clean,
+			allocator = allocator,
+		}
+		run_schema_post_check(&res, spec, opts, allocator)
+		return res
+	}
+
+	// Conflicts exist: splice pinpoint markers into committed `ours` when line-isolated, else `diff3`.
+	if !e.binary {
+		ro := opts.read
+		if ro.budget == {} { ro.budget = opts.budget }
+		if cdoc, berr := build(cres.bytes, spec, ro, allocator); berr == nil {
+			defer tape.destroy_document(&cdoc)
+			if spliced, sok, serr := splice_pinpoint_conflicts(cres.bytes, &cdoc, base_doc, theirs_doc, spec, tconflicts[:], opts, allocator); serr == nil && sok {
+				pub_c, eerr := export_tree_conflicts(tconflicts[:], allocator)
+				if eerr != nil {
+					delete(spliced, allocator)
+					return {outcome = .Error, err_detail = clone_str_opt("out of memory", allocator), allocator = allocator}
+				}
+				return {
+					bytes     = spliced,
+					outcome   = .Conflict,
+					conflicts = pub_c,
+					allocator = allocator,
+				}
+			}
+		}
+		if opts.fallback_diff3 {
+			// Pass unmutated `ours_doc.src` so conflict markers faithfully reflect `ours`.
+			return run_diff3_fallback(base_doc.src, ours_doc.src, theirs_doc.src, spec, opts, allocator)
+		}
+		if opts.strategy == .Marker {
+			return {
+				outcome    = .Error,
+				err_detail = clone_str_opt("conflict cannot be isolated for pinpoint markers without diff3 fallback", allocator),
+				allocator  = allocator,
+			}
+		}
+	}
+
+	out_bytes, berr := clone_bytes(cres.bytes, allocator)
+	if berr != nil {
+		return {outcome = .Error, err_detail = clone_str_opt("out of memory", allocator), allocator = allocator}
+	}
+	pub_c, eerr := export_tree_conflicts(tconflicts[:], allocator)
+	if eerr != nil {
+		delete(out_bytes, allocator)
+		return {outcome = .Error, err_detail = clone_str_opt("out of memory", allocator), allocator = allocator}
+	}
+	return {
+		bytes     = out_bytes,
+		outcome   = .Conflict,
+		conflicts = pub_c,
+		allocator = allocator,
+	}
+}
+
+@(private = "file")
+read_k8s_doc_key :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> (key: string, ok: bool) {
+	if doc == nil || len(doc.nodes) == 0 || doc.nodes[tape.ROOT].kind != .Object {
+		return "", false
+	}
+	idx: tape.Doc_Index
+	idx.allocator = alloc
+	defer tape.destroy_index(&idx)
+	r := tape.Reader{doc = doc, index = &idx}
+	get_str :: proc(doc: ^tape.Document, r: tape.Reader, parent: tape.Node_Index, name: string, alloc: runtime.Allocator) -> (string, bool) {
+		vn, p := tape.member(r, parent, name)
+		if p != .Found || uint(vn) >= uint(len(doc.nodes)) || doc.nodes[vn].kind >= .Array {
+			return "", false
+		}
+		scratch: [128]u8 = ---
+		s, own, st := tape.decode_text(doc, doc.nodes[vn], scratch[:], alloc)
+		if st != .Ok { return "", false }
+		if len(own) > 0 { return string(own), true }
+		cp, err := make([]u8, len(s), alloc)
+		if err != nil { return "", false }
+		copy(cp, s)
+		return string(cp), true
+	}
+	api, aok := get_str(doc, r, tape.ROOT, "apiVersion", alloc)
+	defer if aok { delete(api, alloc) }
+	kind, kok := get_str(doc, r, tape.ROOT, "kind", alloc)
+	defer if kok { delete(kind, alloc) }
+	meta, mp := tape.member(r, tape.ROOT, "metadata")
+	if !aok || !kok || mp != .Found || doc.nodes[meta].kind != .Object {
+		return "", false
+	}
+	name, nok := get_str(doc, r, meta, "name", alloc)
+	defer if nok { delete(name, alloc) }
+	if !nok {
+		return "", false
+	}
+	ns, nsok := get_str(doc, r, meta, "namespace", alloc)
+	defer if nsok { delete(ns, alloc) }
+	sb, serr := make([dynamic]u8, 0, len(api) + len(kind) + len(ns) + len(name) + 3, alloc)
+	if serr != nil { return "", false }
+	if _, e := append(&sb, api); e != nil { delete(sb); return "", false }
+	if _, e := append(&sb, 0); e != nil { delete(sb); return "", false }
+	if _, e := append(&sb, kind); e != nil { delete(sb); return "", false }
+	if _, e := append(&sb, 0); e != nil { delete(sb); return "", false }
+	if _, e := append(&sb, ns); e != nil { delete(sb); return "", false }
+	if _, e := append(&sb, 0); e != nil { delete(sb); return "", false }
+	if _, e := append(&sb, name); e != nil { delete(sb); return "", false }
+	return string(sb[:]), true
+}
+
+@(private = "file")
+split_yaml_docs :: proc(src: []u8, spec: Spec, ro: tape.Options, alloc: runtime.Allocator) -> (docs: [dynamic]tape.Document, ok: bool) {
+	docs.allocator = alloc
+	ys, is_y := spec.(yaml.Spec)
+	if !is_y {
+		return docs, false
+	}
+	rec := yaml.records_open(src, .Concatenated, ys, ro)
+	defer tape.destroy_records(&rec)
+	spans: [16]tape.Record = ---
+	for {
+		n := yaml.records_next(&rec, spans[:], alloc)
+		if n == 0 {
+			break
+		}
+		for i in 0 ..< n {
+			sp := spans[i]
+			d, derr := build(src[sp.lo:sp.hi], spec, ro, alloc)
+			if derr != nil {
+				for &prev in docs { tape.destroy_document(&prev) }
+				delete(docs)
+				return nil, false
+			}
+			if _, aerr := append(&docs, d); aerr != nil {
+				tape.destroy_document(&d)
+				for &prev in docs { tape.destroy_document(&prev) }
+				delete(docs)
+				return nil, false
+			}
+		}
+	}
+	if rec.err != nil {
+		for &prev in docs { tape.destroy_document(&prev) }
+		delete(docs)
+		return nil, false
+	}
+	return docs, true
+}
+
+@(private = "file")
+check_single_yaml_doc_schema :: proc(
+	doc_bytes: []u8,
+	spec: Spec,
+	opts: Merge_Options,
+	all_conflicts: ^[dynamic]Merge_Conflict,
+	any_conflict: ^bool,
+	alloc: runtime.Allocator,
+) {
+	if opts.schema_plan == nil {
+		return
+	}
+	tmp := Merge_Result{bytes = doc_bytes, outcome = .Clean, allocator = alloc}
+	run_schema_post_check(&tmp, spec, opts, alloc, allow_multidoc = false)
+	if tmp.outcome == .Conflict {
+		any_conflict^ = true
+		for c in tmp.conflicts {
+			_, _ = append(all_conflicts, Merge_Conflict{
+				path   = clone_str_opt(c.path, alloc),
+				kind   = c.kind,
+				detail = clone_str_opt(c.detail, alloc),
+			})
+		}
+		tmp.bytes = nil // caller owns doc_bytes
+		merge_result_destroy(&tmp)
+	}
+}
+
+@(private = "file")
+emit_k8s_conflict_block :: proc(
+	out: ^[dynamic]u8,
+	base_src, ours_src, theirs_src: []u8,
+	opts: Merge_Options,
+) -> runtime.Allocator_Error {
+	eol := detect_merge_eol(ours_src if len(ours_src) > 0 else (theirs_src if len(theirs_src) > 0 else base_src))
+	ms := effective_marker_size(opts)
+	olbl := opts.ours_label if len(opts.ours_label) > 0 else "ours"
+	blbl := opts.base_label if len(opts.base_label) > 0 else "base"
+	tlbl := opts.theirs_label if len(opts.theirs_label) > 0 else "theirs"
+	write_side :: proc(out: ^[dynamic]u8, s: []u8, eol: string) -> runtime.Allocator_Error {
+		if len(s) == 0 { return nil }
+		append(out, ..s) or_return
+		if s[len(s) - 1] != '\n' {
+			append(out, eol) or_return
+		}
+		return nil
+	}
+	for _ in 0 ..< ms { append(out, '<') or_return }
+	append(out, ' ') or_return; append(out, olbl) or_return; append(out, eol) or_return
+	write_side(out, ours_src, eol) or_return
+	if opts.diff3_markers {
+		for _ in 0 ..< ms { append(out, '|') or_return }
+		append(out, ' ') or_return; append(out, blbl) or_return; append(out, eol) or_return
+		write_side(out, base_src, eol) or_return
+	}
+	for _ in 0 ..< ms { append(out, '=') or_return }
+	append(out, eol) or_return
+	write_side(out, theirs_src, eol) or_return
+	for _ in 0 ..< ms { append(out, '>') or_return }
+	append(out, ' ') or_return; append(out, tlbl) or_return; append(out, eol) or_return
+	return nil
+}
+
+@(private = "file")
+merge_yaml_multidoc :: proc(base_src, ours_src, theirs_src: []u8, spec: Spec, opts: Merge_Options, ro: tape.Options, alloc: runtime.Allocator) -> (res: Merge_Result, handled: bool) {
+	bd, bok := split_yaml_docs(base_src, spec, ro, alloc)
+	if !bok { return {}, false }
+	defer { for &d in bd { tape.destroy_document(&d) }; delete(bd) }
+	od, ook := split_yaml_docs(ours_src, spec, ro, alloc)
+	if !ook { return {}, false }
+	defer { for &d in od { tape.destroy_document(&d) }; delete(od) }
+	td, tok := split_yaml_docs(theirs_src, spec, ro, alloc)
+	if !tok { return {}, false }
+	defer { for &d in td { tape.destroy_document(&d) }; delete(td) }
+
+	if len(bd) <= 1 && len(od) <= 1 && len(td) <= 1 {
+		return {}, false
+	}
+
+	// Check if all docs carry unique Kubernetes identity keys.
+	all_k8s := true
+	bk := make([]string, len(bd), alloc); defer { for s in bk { delete(s, alloc) }; delete(bk, alloc) }
+	ok_keys := make([]string, len(od), alloc); defer { for s in ok_keys { delete(s, alloc) }; delete(ok_keys, alloc) }
+	tk := make([]string, len(td), alloc); defer { for s in tk { delete(s, alloc) }; delete(tk, alloc) }
+	for &d, i in bd { k, has := read_k8s_doc_key(&d, alloc); if !has { all_k8s = false; break }; bk[i] = k }
+	if all_k8s {
+		for &d, i in od { k, has := read_k8s_doc_key(&d, alloc); if !has { all_k8s = false; break }; ok_keys[i] = k }
+	}
+	if all_k8s {
+		for &d, i in td { k, has := read_k8s_doc_key(&d, alloc); if !has { all_k8s = false; break }; tk[i] = k }
+	}
+
+	out := make([dynamic]u8, 0, max(len(ours_src), len(theirs_src)) + 64, alloc)
+	all_conflicts: [dynamic]Merge_Conflict
+	all_conflicts.allocator = alloc
+	any_conflict := false
+
+	cleanup_err :: proc(out: ^[dynamic]u8, cs: ^[dynamic]Merge_Conflict, alloc: runtime.Allocator) {
+		destroy_merge_conflicts(cs[:], alloc)
+		delete(cs^)
+		delete(out^)
+	}
+
+	append_doc_bytes :: proc(out: ^[dynamic]u8, chunk: []u8, doc_idx: int) -> runtime.Allocator_Error {
+		if doc_idx > 0 {
+			if len(out^) > 0 && out^[len(out^) - 1] != '\n' {
+				append(out, '\n') or_return
+			}
+			append(out, "---\n") or_return
+		}
+		append(out, ..chunk) or_return
+		if len(chunk) > 0 && chunk[len(chunk) - 1] != '\n' {
+			append(out, '\n') or_return
+		}
+		return nil
+	}
+
+	push_conflict :: proc(cs: ^[dynamic]Merge_Conflict, kind: Merge_Conflict_Kind, detail: string, alloc: runtime.Allocator) {
+		_, _ = append(cs, Merge_Conflict{
+			path   = clone_str_opt("/", alloc),
+			kind   = kind,
+			detail = clone_str_opt(detail, alloc),
+		})
+	}
+
+	out_n := 0
+	if all_k8s {
+		bm := make(map[string]int, len(bd), alloc); defer delete(bm)
+		om := make(map[string]int, len(od), alloc); defer delete(om)
+		tm := make(map[string]int, len(td), alloc); defer delete(tm)
+		for k, i in bk { if k in bm { cleanup_err(&out, &all_conflicts, alloc); return {}, false }; bm[k] = i }
+		for k, i in ok_keys { if k in om { cleanup_err(&out, &all_conflicts, alloc); return {}, false }; om[k] = i }
+		for k, i in tk { if k in tm { cleanup_err(&out, &all_conflicts, alloc); return {}, false }; tm[k] = i }
+
+		seen := make(map[string]struct{}, len(od) + len(td), alloc); defer delete(seen)
+		order := make([dynamic]string, 0, len(od) + len(td), alloc); defer delete(order)
+		for k in ok_keys { if k not_in seen { seen[k] = {}; if _, e := append(&order, k); e != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false } } }
+		for k in tk { if k not_in seen { seen[k] = {}; if _, e := append(&order, k); e != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false } } }
+
+		eq_opts := diff.Options{max_depth = int(opts.budget.depth), seed = opts.seed, facts = false, attributes = true}
+		for k in order {
+			bi, has_b := bm[k]
+			oi, has_o := om[k]
+			ti, has_t := tm[k]
+			if has_o && has_t && has_b {
+				mr := merge_documents(&bd[bi], &od[oi], &td[ti], spec, opts, alloc)
+				defer merge_result_destroy(&mr)
+				if mr.outcome == .Error {
+					cleanup_err(&out, &all_conflicts, alloc)
+					return {}, false
+				}
+				if mr.outcome == .Conflict || mr.outcome == .Fallback_Conflict {
+					any_conflict = true
+					for c in mr.conflicts {
+						_, _ = append(&all_conflicts, Merge_Conflict{
+							path   = clone_str_opt(c.path, alloc),
+							kind   = c.kind,
+							detail = clone_str_opt(c.detail, alloc),
+						})
+					}
+				}
+				if append_doc_bytes(&out, mr.bytes, out_n) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+				out_n += 1
+			} else if has_o && !has_t && has_b {
+				eq, eq_err := diff.nodes_equal(&bd[bi], &od[oi], tape.ROOT, tape.ROOT, eq_opts, alloc)
+				if eq_err != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+				if eq || opts.strategy == .Theirs {
+					continue
+				}
+				if opts.strategy == .Ours {
+					check_single_yaml_doc_schema(od[oi].src, spec, opts, &all_conflicts, &any_conflict, alloc)
+					if append_doc_bytes(&out, od[oi].src, out_n) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+					out_n += 1
+				} else {
+					any_conflict = true
+					push_conflict(&all_conflicts, .Modify_Delete, "ours modified document that theirs deleted", alloc)
+					cblk: [dynamic]u8; cblk.allocator = alloc; defer delete(cblk)
+					if emit_k8s_conflict_block(&cblk, bd[bi].src, od[oi].src, nil, opts) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+					if append_doc_bytes(&out, cblk[:], out_n) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+					out_n += 1
+				}
+			} else if !has_o && has_t && has_b {
+				eq, eq_err := diff.nodes_equal(&bd[bi], &td[ti], tape.ROOT, tape.ROOT, eq_opts, alloc)
+				if eq_err != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+				if eq || opts.strategy == .Ours {
+					continue
+				}
+				if opts.strategy == .Theirs {
+					check_single_yaml_doc_schema(td[ti].src, spec, opts, &all_conflicts, &any_conflict, alloc)
+					if append_doc_bytes(&out, td[ti].src, out_n) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+					out_n += 1
+				} else {
+					any_conflict = true
+					push_conflict(&all_conflicts, .Delete_Modify, "ours deleted document that theirs modified", alloc)
+					cblk: [dynamic]u8; cblk.allocator = alloc; defer delete(cblk)
+					if emit_k8s_conflict_block(&cblk, bd[bi].src, nil, td[ti].src, opts) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+					if append_doc_bytes(&out, cblk[:], out_n) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+					out_n += 1
+				}
+			} else if has_o && has_t && !has_b {
+				eq, eq_err := diff.nodes_equal(&od[oi], &td[ti], tape.ROOT, tape.ROOT, eq_opts, alloc)
+				if eq_err != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+				if eq || opts.strategy == .Ours {
+					check_single_yaml_doc_schema(od[oi].src, spec, opts, &all_conflicts, &any_conflict, alloc)
+					if append_doc_bytes(&out, od[oi].src, out_n) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+					out_n += 1
+				} else if opts.strategy == .Theirs {
+					check_single_yaml_doc_schema(td[ti].src, spec, opts, &all_conflicts, &any_conflict, alloc)
+					if append_doc_bytes(&out, td[ti].src, out_n) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+					out_n += 1
+				} else {
+					any_conflict = true
+					push_conflict(&all_conflicts, .Add_Add, "both branches added document with different contents", alloc)
+					cblk: [dynamic]u8; cblk.allocator = alloc; defer delete(cblk)
+					if emit_k8s_conflict_block(&cblk, nil, od[oi].src, td[ti].src, opts) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+					if append_doc_bytes(&out, cblk[:], out_n) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+					out_n += 1
+				}
+			} else if has_o {
+				check_single_yaml_doc_schema(od[oi].src, spec, opts, &all_conflicts, &any_conflict, alloc)
+				if append_doc_bytes(&out, od[oi].src, out_n) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+				out_n += 1
+			} else if has_t {
+				check_single_yaml_doc_schema(td[ti].src, spec, opts, &all_conflicts, &any_conflict, alloc)
+				if append_doc_bytes(&out, td[ti].src, out_n) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+				out_n += 1
+			}
+		}
+	} else {
+		// Positional multi-doc merge.
+		if len(bd) != len(od) || len(bd) != len(td) {
+			cleanup_err(&out, &all_conflicts, alloc)
+			return {}, false
+		}
+		for i in 0 ..< len(bd) {
+			mr := merge_documents(&bd[i], &od[i], &td[i], spec, opts, alloc)
+			defer merge_result_destroy(&mr)
+			if mr.outcome == .Error {
+				cleanup_err(&out, &all_conflicts, alloc)
+				return {}, false
+			}
+			if mr.outcome == .Conflict || mr.outcome == .Fallback_Conflict {
+				any_conflict = true
+				for c in mr.conflicts {
+					_, _ = append(&all_conflicts, Merge_Conflict{
+						path   = clone_str_opt(c.path, alloc),
+						kind   = c.kind,
+						detail = clone_str_opt(c.detail, alloc),
+					})
+				}
+			}
+			if append_doc_bytes(&out, mr.bytes, out_n) != nil { cleanup_err(&out, &all_conflicts, alloc); return {}, false }
+			out_n += 1
+		}
+	}
+
+	res = {
+		bytes     = out[:],
+		outcome   = .Conflict if any_conflict else .Clean,
+		conflicts = all_conflicts[:],
+		allocator = alloc,
+	}
+	return res, true
+}
+
+// Performs a 3-way structural merge on raw formatted bytes with fast paths, multi-doc YAML support,
+// optional post-merge schema validation, and transparent line-based `diff3` fallback.
+@(require_results)
+merge_bytes :: proc(
+	base_src, ours_src, theirs_src: []u8,
+	spec: Spec,
+	opts := Merge_Options{},
+	allocator := context.allocator,
+) -> Merge_Result {
+	e, eok := entry_of_spec(spec)
+	if !eok {
+		return {outcome = .Error, err_detail = clone_str_opt("unknown format spec", allocator), allocator = allocator}
+	}
+
+	// Fast paths: identical sides.
+	if bytes.equal(ours_src, theirs_src) || bytes.equal(base_src, theirs_src) {
+		out, berr := clone_bytes(ours_src, allocator)
+		if berr != nil { return {outcome = .Error, err_detail = clone_str_opt("out of memory", allocator), allocator = allocator} }
+		res := Merge_Result{bytes = out, outcome = .Clean, allocator = allocator}
+		run_schema_post_check(&res, spec, opts, allocator)
+		return res
+	}
+	if bytes.equal(base_src, ours_src) {
+		out, berr := clone_bytes(theirs_src, allocator)
+		if berr != nil { return {outcome = .Error, err_detail = clone_str_opt("out of memory", allocator), allocator = allocator} }
+		res := Merge_Result{bytes = out, outcome = .Clean, allocator = allocator}
+		run_schema_post_check(&res, spec, opts, allocator)
+		return res
+	}
+
+	ro := opts.read
+	if ro.budget == {} { ro.budget = opts.budget }
+
+	base_doc, berr := build(base_src, spec, ro, allocator)
+	ours_doc, oerr := build(ours_src, spec, ro, allocator)
+	theirs_doc, terr := build(theirs_src, spec, ro, allocator)
+
+	if berr != nil || oerr != nil || terr != nil {
+		if berr == nil { tape.destroy_document(&base_doc) }
+		if oerr == nil { tape.destroy_document(&ours_doc) }
+		if terr == nil { tape.destroy_document(&theirs_doc) }
+
+		// Multi-document YAML (`---`) stream merge.
+		if e.family == .Yaml {
+			if mres, ok := merge_yaml_multidoc(base_src, ours_src, theirs_src, spec, opts, ro, allocator); ok {
+				return mres
+			}
+		}
+		if opts.fallback_diff3 && !e.binary {
+			return run_diff3_fallback(base_src, ours_src, theirs_src, spec, opts, allocator)
+		}
+		detail := "failed to parse base document" if berr != nil else ("failed to parse ours document" if oerr != nil else "failed to parse theirs document")
+		return {outcome = .Error, err_detail = clone_str_opt(detail, allocator), allocator = allocator}
+	}
+	defer tape.destroy_document(&base_doc)
+	defer tape.destroy_document(&ours_doc)
+	defer tape.destroy_document(&theirs_doc)
+
+	return merge_documents(&base_doc, &ours_doc, &theirs_doc, spec, opts, allocator)
+}

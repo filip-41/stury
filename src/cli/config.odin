@@ -138,6 +138,7 @@ Config_Rule :: struct {
 	slurp:              bool               `model:"optional"`,
 	raw_input:          bool               `model:"optional"`,
 	null_input:         bool               `model:"optional"`,
+	merge_keys:         []string           `model:"optional"`,
 	set:                model.Fields_Set,
 }
 
@@ -303,6 +304,7 @@ Compiled_Rule :: struct {
 	header_row:             u16,
 	sheet_flags_set:        tape.Sheet_Flags,
 	sheet_flags:            tape.Sheet_Flags,
+	merge_keys:             []string,
 }
 
 @(private)

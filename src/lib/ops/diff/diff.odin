@@ -34,7 +34,7 @@ Key_Rule :: struct {
 @(private = "file")
 DEFAULT_MAX_EDITS :: 1 << 12
 
-@(private = "file")
+@(private)
 MAX_WORK :: 1 << 26
 
 Options :: struct {

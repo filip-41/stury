@@ -354,6 +354,7 @@ emit_cfg_rule :: proc(em: ^Cfg_Emitter, r: ^Compiled_Rule) {
 	if .Skip_Hidden_Rows   in r.sheet_flags_set { cfg_emit_bool(em, "skip_hidden_rows",   .Skip_Hidden_Rows   in r.sheet_flags) }
 	if .Skip_Hidden_Cols   in r.sheet_flags_set { cfg_emit_bool(em, "skip_hidden_cols",   .Skip_Hidden_Cols   in r.sheet_flags) }
 	if .Fill_Merged        in r.sheet_flags_set { cfg_emit_bool(em, "fill_merged",        .Fill_Merged        in r.sheet_flags) }
+	if len(r.merge_keys) > 0 { cfg_emit_str_list(em, "merge_keys", r.merge_keys) }
 }
 
 @(private = "file", optimization_mode = "favor_size")

@@ -518,6 +518,36 @@ Three modes:
 3. **Schema compatibility diff** (`stury schema diff OLD NEW`): compares JSON Schema, SQL DDL, XSD, or DTD schemas (including XML attribute constraints), reports keyword changes, and proves backward (`old ⊆ new`) and forward (`new ⊆ old`) inclusion with counterexample witnesses when inclusion fails. For SQL DDL tables, primary-key (`primaryKey`), `UNIQUE` (`uniqueKeys`), and foreign-key (`foreignKey`) changes are reported as changes too (`old -> new` column lists, e.g. `org_id->orgs(id)`; constraint names and group order alone are not changes), so a key-only change still exits `1` without `--compat`. Identifier case alone is not a change, nor is key-group order, but column order within a key (index order) is reported as a change. Key changes also feed the `--compat` verdicts. Keys constrain whole datasets, not single rows, and the inclusion prover judges single rows: it can produce no dataset witness, and an added key may even be redundant (for example `UNIQUE` on the primary-key column), so no precise dataset-level `No` follows from the key lists alone. A key change therefore only ever downgrades a direction it contradicts, from `Yes` to `Unknown` at the key keyword, and `--compat` exits `1` for that direction: a pure addition of key groups (`Narrows`, such as a new `UNIQUE` or foreign key) under `backward`/`full`, a pure removal (`Widens`) under `forward`/`full`, and a changed or incomparable key set (`Both`) under either. The provable direction is kept: purely adding groups does not downgrade `forward` (every dataset valid under the new, larger key set is valid under the old), and purely removing groups does not downgrade `backward`. `--table NAME` selects the compared table in both files when either is multi-table.
    - `--compat backward|forward|full` sets the exit condition (`0` when the requested direction is proven `Yes`, `1` otherwise, including when a key change downgrades it as above). Pass `--allow-unknown` with `--compat` to exit `0` when the verdict is `Unknown` (failing with exit `1` only when proven `Incompatible`). Without `--compat`, exits `0` only when both directions hold and no keyword changed.
 
+### `merge`
+
+Performs a syntax- and schema-aware 3-way structural merge across structured formats (JSON, JSONC, JSON5, YAML including multi-document `---` streams matched by Kubernetes `apiVersion`/`kind`/`metadata.namespace`/`metadata.name`, TOML, XML, HCL, INI, Dotenv, CBOR, and MessagePack). Untouched bytes, comments, and formatting are preserved via `edit.Overlay`; non-conflicting sibling edits merge cleanly even when another key conflicts; unparseable input or duplicate object keys (including repeated XML sibling tags) fall back transparently to line-based `diff3` unless `--no-fallback` is passed.
+
+```sh
+stury merge [options] <base> <ours> <theirs>
+stury merge --git %O %A %B [--marker-size %L] [--target-path %P]
+stury merge --install-git
+```
+
+**Options:**
+
+- `--git`: Git custom merge driver mode. Atomically overwrites `<ours>` (`%A`) in place (preserving file mode) on both clean and conflicted merges, writing nothing to stdout.
+- `--install-git`: prints ready-to-paste `~/.gitconfig` (`[merge "stury"]`) and `.gitattributes` snippets for supported formats and exits `0`.
+- `--target-path PATH`: logical repository path (Git `%P`) used for format detection and `stury.toml` rule matching when temporary files lack the real extension.
+- `--marker-size N`: conflict marker width in characters (Git `%L`, default `7`).
+- `--ours` / `--theirs`: resolve structural conflicts automatically by favoring one side (mutually exclusive).
+- `--diff3`: include the `||||||| <base>` section in conflict markers.
+- `--ours-label S`, `--base-label S`, `--theirs-label S`: customize conflict marker labels.
+- `--no-fallback`: fail with exit `5` instead of falling back to line-based `diff3` on parse errors or duplicate keys.
+- `--key [path=]member`: match array elements by object member key (repeatable; appended after matching `stury.toml` `merge_keys` so CLI rules take precedence).
+- `--schema FILE` (plus `--schema-ref`, `--schema-draft`, `--format-assert`, `--no-format`): validate the merged document against a schema and exit `1` with a `[schema]` conflict diagnostic if semantic invariants are violated (e.g. `dependentRequired`).
+- `--facts`: merge comment facts and report conflicting comment changes.
+- `--reflow` / `--edit-anchors`: opt in to layout reflow (for example when adding new HCL labeled blocks) or YAML anchor editing.
+- Also accepts `--from`, `-o`/`--output`, `--dups`, `--yaml-schema`, `--non-finite`, `--unread-entities`, `--max-memory`, `--max-depth`, `--max-nodes`, `--config`, and `--no-config`.
+
+**Exit codes:** `0` clean merge (or `--install-git`), `1` merge conflict or post-merge schema violation (markers written to output or `%A`), `2` usage/config error, `5` I/O error or parse error with `--no-fallback`.
+
+**`stury.toml` integration:** `[[rules]]` accepts `merge_keys = ["services=name", "$.items=id"]` alongside `format`, `schema`, and read options; matching rules apply automatically to `stury merge`.
+
 ### `inspect`
 
 Inspects structural and storage metadata across all supported formats, emitting structured JSON (honoring `-c`, `--indent`, `--tab`, `-S`, `--to`, `-o`, directory walks, and stdin auto-detection):
@@ -605,6 +635,7 @@ lang = "jq"
 | `fmt` | `-d` / `--diff` | `--check --report json` |
 | `edit` | `-d` / `--diff` | `--check --report json` |
 | `diff` | default output | `--report json` (or `--compat ... --report json`) |
+| `merge` | — | exit `0` clean, `1` conflict/schema violation |
 | `config` | — | `--to json` |
 
 ### `serve`

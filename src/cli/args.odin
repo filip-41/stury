@@ -45,7 +45,7 @@ SERVE_DEFAULT_EXPANSION :: u64(1_000_000)
 OPT_MODE :: "-o:speed" when ODIN_OPTIMIZATION_MODE == .Speed else "-o:aggressive" when ODIN_OPTIMIZATION_MODE == .Aggressive else "-o:size" when ODIN_OPTIMIZATION_MODE == .Size else "-o:minimal" when ODIN_OPTIMIZATION_MODE == .Minimal else "-o:none"
 
 @(private)
-Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Inspect, Completions, Config, Serve }
+Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Merge, Inspect, Completions, Config, Serve }
 @(private)
 Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Diff }
 @(private)
@@ -351,6 +351,19 @@ Options :: struct {
 	diff_arrays:       engine.Diff_Arrays,
 	diff_keys_raw:     [dynamic]string,
 	diff_keys:         [dynamic]engine.Diff_Key_Rule,
+	merge_git:         bool,
+	merge_install_git: bool,
+	merge_strategy:    engine.Merge_Strategy,
+	merge_has_ours:    bool,
+	merge_has_theirs:  bool,
+	merge_diff3:       bool,
+	merge_no_fallback: bool,
+	merge_flag_seen:   bool,
+	merge_marker_size: int,
+	merge_target_path: string,
+	merge_ours_label:  string,
+	merge_base_label:  string,
+	merge_theirs_label: string,
 	filter:            Maybe(string),
 	check_filter:      Maybe(string),
 	files:             [dynamic]string,

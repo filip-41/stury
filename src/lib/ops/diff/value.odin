@@ -2,6 +2,7 @@ package ops_diff
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:mem"
 import "core:strings"
 import "stury:lib/core/tape"
 
@@ -554,4 +555,108 @@ vals_equal_containers :: #force_no_inline proc(d: ^Differ, a, b: Val, base_depth
 		}
 	}
 	return true
+}
+
+// Reusable comparator holding persistent node hashes, indexes, and scratch arena for repeated
+// equality and array-alignment queries over the same `(a, b)` document pair in O(N) total memory.
+Pair :: struct {
+	d:            Differ,
+	out_arena:    ^mem.Dynamic_Arena,
+	hashes_ready: bool,
+	ready:        bool,
+}
+
+@(require_results)
+pair_init :: proc(p: ^Pair, a, b: ^tape.Document, opts := Options{}, allocator := context.allocator) -> Error {
+	if p == nil || a == nil || b == nil {
+		return nil
+	}
+	p^ = {}
+	p.out_arena = open_differ(&p.d, a, b, opts, allocator) or_return
+	p.ready = true
+	return nil
+}
+
+pair_destroy :: proc(p: ^Pair) {
+	if p == nil || !p.ready {
+		return
+	}
+	mem.dynamic_arena_destroy(&p.d.scratch_arena)
+	destroy_arena(&p.out_arena)
+	p^ = {}
+}
+
+@(private, require_results)
+pair_ensure_hashes :: proc(p: ^Pair) -> Error {
+	if p.hashes_ready {
+		return nil
+	}
+	a, b := p.d.docs[0], p.d.docs[1]
+	if len(a.nodes) > 0 && len(b.nodes) > 0 {
+		p.d.hashes[0] = make([]u64, len(a.nodes), p.d.scratch) or_return
+		if a == b {
+			p.d.hashes[1] = p.d.hashes[0]
+		} else {
+			p.d.hashes[1] = make([]u64, len(b.nodes), p.d.scratch) or_return
+		}
+	}
+	p.hashes_ready = true
+	return nil
+}
+
+// Reports whether subtree `na` in `p.d.docs[0]` and subtree `nb` in `p.d.docs[1]` are semantically equal.
+@(require_results)
+pair_nodes_equal :: proc(p: ^Pair, na, nb: tape.Node_Index) -> (eq: bool, err: Error) {
+	if p == nil || !p.ready {
+		return false, nil
+	}
+	a, b := p.d.docs[0], p.d.docs[1]
+	if uint(na) >= uint(len(a.nodes)) || uint(nb) >= uint(len(b.nodes)) {
+		return false, nil
+	}
+	if a == b && na == nb {
+		return true, nil
+	}
+	va, vb := val_node(na), val_node(nb)
+	ca := val_class(a, va)
+	if ca != val_class(b, vb) {
+		return false, nil
+	}
+	p.d.work = MAX_WORK
+	p.d.too_deep = false
+	if ca == .Array || ca == .Object {
+		pair_ensure_hashes(p) or_return
+	}
+	eq = vals_equal_exact(&p.d, va, vb, 0, 0, 1)
+	if p.d.scratch_gate.refused {
+		return false, .Out_Of_Memory
+	}
+	if !eq || p.d.too_deep {
+		return false, nil
+	}
+	if p.d.active_facts != {} && !quiet(&p.d, va, vb) {
+		return false, nil
+	}
+	return true, nil
+}
+
+// Reports whether subtree `na` in `a` and subtree `nb` in `b` are semantically equal
+// (respecting numbers, strings, container order rules, and optional `opts.facts`/`opts.attributes`).
+@(require_results)
+nodes_equal :: proc(
+	a, b: ^tape.Document,
+	na, nb: tape.Node_Index,
+	opts := Options{},
+	allocator := context.allocator,
+) -> (eq: bool, err: Error) {
+	if a == nil || b == nil || uint(na) >= uint(len(a.nodes)) || uint(nb) >= uint(len(b.nodes)) {
+		return false, nil
+	}
+	if a == b && na == nb {
+		return true, nil
+	}
+	p: Pair
+	pair_init(&p, a, b, opts, allocator) or_return
+	defer pair_destroy(&p)
+	return pair_nodes_equal(&p, na, nb)
 }

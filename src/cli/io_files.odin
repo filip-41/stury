@@ -546,8 +546,8 @@ report_atomic_write_err :: proc(stderr_w: io.Writer, label, path: string, err: o
 }
 
 @(private)
-write_atomic_artifact :: proc(path: string, data: []u8, tmp_prefix, label: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
-	if err := atomic_write_impl(path, data, false, tmp_prefix, alloc); err != nil {
+write_atomic_artifact :: proc(path: string, data: []u8, tmp_prefix, label: string, stderr_w: io.Writer, alloc: runtime.Allocator, preserve_mode := false) -> bool {
+	if err := atomic_write_impl(path, data, preserve_mode, tmp_prefix, alloc); err != nil {
 		report_atomic_write_err(stderr_w, label, path, err)
 		return false
 	}

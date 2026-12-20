@@ -100,6 +100,7 @@ comp_scope_of :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> Comp_Scop
 	case .Fmt:         return .Fmt
 	case .Edit:        return .Edit
 	case .Diff:        return .Diff
+	case .Merge:       return .Merge
 	case .Inspect:     return .Inspect
 	case .Config:      return .Config
 	case .Serve:       return .Serve
@@ -214,7 +215,7 @@ suggest_long_flag :: proc(name: string, cmd: Command, sv: Schema_Verb) -> string
 @(private, rodata)
 CMD_NAMES := [Command]string{
 	.Run = "", .Check = "check", .Fmt = "fmt", .Edit = "edit", .Schema = "schema",
-	.Diff = "diff", .Inspect = "inspect", .Completions = "completions", .Config = "config", .Serve = "serve",
+	.Diff = "diff", .Merge = "merge", .Inspect = "inspect", .Completions = "completions", .Config = "config", .Serve = "serve",
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -817,6 +818,24 @@ apply_flag :: proc(o: ^Options, name, val, val2: string, rest_mode: ^Rest_Mode) 
 		if val == "" { return strings.clone("--table takes a table name", a) }
 		o.schema_table = val
 	case "key":                 append(&o.diff_keys_raw, val)
+	case "git":                 o.merge_git = true; o.merge_flag_seen = true
+	case "install-git":         o.merge_install_git = true; o.merge_flag_seen = true
+	case "ours":                o.merge_strategy = .Ours; o.merge_has_ours = true; o.merge_flag_seen = true
+	case "theirs":              o.merge_strategy = .Theirs; o.merge_has_theirs = true; o.merge_flag_seen = true
+	case "diff3":               o.merge_diff3 = true; o.merge_flag_seen = true
+	case "no-fallback":         o.merge_no_fallback = true; o.merge_flag_seen = true
+	case "marker-size":
+		n, ok := strconv.parse_int(val, 10)
+		if !ok || n < 1 { return strings.clone("--marker-size takes a positive integer", a) }
+		o.merge_marker_size = n
+		o.merge_flag_seen = true
+	case "target-path":
+		if val == "" { return strings.clone("--target-path takes a non-empty path", a) }
+		o.merge_target_path = val
+		o.merge_flag_seen = true
+	case "ours-label":          o.merge_ours_label = val; o.merge_flag_seen = true
+	case "base-label":          o.merge_base_label = val; o.merge_flag_seen = true
+	case "theirs-label":        o.merge_theirs_label = val; o.merge_flag_seen = true
 	case "xml-arrays":
 		idx, ok := choice_idx(val, XML_ARRAYS_CHOICES[:])
 		if !ok { return invalid_choice_err("invalid --xml-arrays", val, XML_ARRAYS_CHOICES[:], a) }

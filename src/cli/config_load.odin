@@ -448,6 +448,7 @@ FILTER_RULE_DISALLOWED := [?]string{
 	"out_delimiter", "out_comment", "out_no_header", "crlf", "grow_header",
 	"sheet", "all_sheets", "header_row", "table", "range", "defined_name",
 	"skip_hidden_sheets", "skip_hidden_rows", "skip_hidden_cols", "fill_merged",
+	"merge_keys",
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -585,6 +586,20 @@ load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), ra
 		if model.was_set(m, Config_Rule, r.set, "skip_hidden_rows")   { set_sf(&cr.sheet_flags_set, &cr.sheet_flags, .Skip_Hidden_Rows,   r.skip_hidden_rows) }
 		if model.was_set(m, Config_Rule, r.set, "skip_hidden_cols")   { set_sf(&cr.sheet_flags_set, &cr.sheet_flags, .Skip_Hidden_Cols,   r.skip_hidden_cols) }
 		if model.was_set(m, Config_Rule, r.set, "fill_merged")        { set_sf(&cr.sheet_flags_set, &cr.sheet_flags, .Fill_Merged,        r.fill_merged) }
+		if model.was_set(m, Config_Rule, r.set, "merge_keys") && len(r.merge_keys) > 0 {
+			for ks, ki in r.merge_keys {
+				kr, kerr := parse_single_key_rule(ks, lc.alloc)
+				if kerr != "" {
+					ptr := fmt.aprintf("%s/merge_keys/%d", base_ptr, ki, allocator = lc.alloc)
+					print_config_error_at(lc, ptr, kerr)
+					delete(ptr, lc.alloc)
+					delete(kerr, lc.alloc)
+					return false
+				}
+				if len(kr.at) > 0 { delete(kr.at, lc.alloc) }
+			}
+			cr.merge_keys = r.merge_keys
+		}
 
 		if cr.has_format {
 			if fe, fe_ok := engine.entry_of_spec(cr.spec); fe_ok {

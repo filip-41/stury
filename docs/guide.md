@@ -274,6 +274,8 @@ defer stury.destroy_commit_result(&res)
 
 For low-level container mutations (`del_path`, `set_fact`, `insert_member`, `insert_element`, etc.), import `stury:lib/ops/edit` directly.
 
+For 3-way syntax- and schema-aware merging across any supported format (with pinpoint conflict markers, keyed arrays, multi-document YAML matching, post-merge schema checks, and freestanding `diff3` fallback), use `stury.merge` (`engine.merge_bytes` / `engine.merge_documents`) and release the result with `stury.destroy_merge(&res)`.
+
 ## Typed `unmarshal` and `marshal`
 
 Every format package includes streaming typed `unmarshal` (reading directly into Odin structs, slices, maps, unions, enums, pointers, `bit_set`, `time.Time`, and `typed.Raw` during the walk without building a `Document`) along with `marshal` and `marshal_to`:

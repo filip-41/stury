@@ -711,10 +711,57 @@ def seed_conformance_and_cli_schemas(cli: pathlib.Path | None) -> None:
             write_seed("schema_ops", f"31_cli_diff_witness_{idx:02d}.seed", b"\x02" + old_b + b"\x00" + new_b + b"\x00" + witness_b)
 
 
+def seed_merge() -> None:
+    write_seed(
+        "merge",
+        "01_jsonc_clean.seed",
+        b'\x01\x20{\n  // keep\n  "a": 1,\n  "b": 2\n}\n'
+        b'\x00{\n  // keep\n  "a": 10,\n  "b": 2\n}\n'
+        b'\x00{\n  // keep\n  "a": 1,\n  "b": 20\n}\n',
+    )
+    write_seed(
+        "merge",
+        "02_json_conflict_diff3.seed",
+        b'\x00\x28{\n  "a": 1,\n  "b": 2\n}\n'
+        b'\x00{\n  "a": 1,\n  "b": 20\n}\n'
+        b'\x00{\n  "a": 10,\n  "b": 200\n}\n',
+    )
+    write_seed(
+        "merge",
+        "03_yaml_multidoc_k8s.seed",
+        b'\x03\x20apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\ndata:\n  a: "1"\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 1\n'
+        b'\x00apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\ndata:\n  a: "1"\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 4\n'
+        b'\x00apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\ndata:\n  a: "2"\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 1\n',
+    )
+    write_seed(
+        "merge",
+        "04_toml_clean.seed",
+        b'\x04\x20# app\n[server]\nhost = "localhost"\nport = 8000\n'
+        b'\x00# app\n[server]\nhost = "0.0.0.0"\nport = 8000\n'
+        b'\x00# app\n[server]\nhost = "localhost"\nport = 9000\n',
+    )
+    write_seed(
+        "merge",
+        "05_xml_dup_fallback.seed",
+        b'\x05\x20<r>\n  <i>1</i>\n  <i>2</i>\n  <s/>\n  <k>a</k>\n</r>\n'
+        b'\x00<r>\n  <i>1</i>\n  <i>2</i>\n  <s/>\n  <k>b</k>\n</r>\n'
+        b'\x00<r>\n  <i>1</i>\n  <i>2</i>\n  <i>3</i>\n  <s/>\n  <k>a</k>\n</r>\n',
+    )
+    write_seed(
+        "merge",
+        "06_cbor_clean.seed",
+        b"\x09\x00" + pack_len_pair(
+            b"\xa2\x61a\x01\x61b\x02",
+            pack_len_pair(b"\xa2\x61a\x0a\x61b\x02", b"\xa2\x61a\x01\x61b\x14"),
+        ),
+    )
+
+
 if __name__ == "__main__":
     seed_codecs_and_formats()
     cli = _find_stury_cli()
     seed_ops_query_schema(cli)
+    seed_merge()
     seed_runtime()
     seed_conformance_and_cli_schemas(cli)
     print("== seeded fuzz corpora and dictionaries across all suites")

@@ -108,6 +108,7 @@ destroy :: proc {
 	sql_destroy,
 	sq_destroy,
 	sq_destroy_check_findings,
+	destroy_merge,
 }
 destroy_diff :: ops_diff.destroy_result
 

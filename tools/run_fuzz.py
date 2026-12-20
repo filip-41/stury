@@ -118,9 +118,10 @@ TARGETS: dict[str, TargetSpec] = {
     "html": TargetSpec("html", "markup", "formats", dict_name="html", max_len=16384, min_cov=120),
     "cbor": TargetSpec("cbor", "binary", "formats", dict_name="cbor", max_len=16384, min_cov=100),
     "msgpack": TargetSpec("msgpack", "binary", "formats", dict_name="msgpack", max_len=16384, min_cov=100),
-    # Ops: lossless overlay edits, diff/patch, range formatting, and streaming HTML rewriter.
+    # Ops: lossless overlay edits, diff/patch, 3-way merge, range formatting, and streaming HTML rewriter.
     "edit": TargetSpec("edit", "edit", "ops", dict_name="json", max_len=32768, min_cov=120),
     "diff_patch": TargetSpec("diff_patch", "diff", "ops", dict_name="json", max_len=16384, min_cov=120),
+    "merge": TargetSpec("merge", "merge", "ops", dict_name="json", max_len=16384, min_cov=80),
     "fmt_range": TargetSpec("fmt_range", "edit", "ops", dict_name="json", max_len=16384, min_cov=120),
     "html_rewrite": TargetSpec("html_rewrite", "html_rw", "ops", dict_name="html", max_len=16384, min_cov=120),
     # Query: regex/PEG engines and all 6 query languages (+ cross-language embeds).

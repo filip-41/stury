@@ -20,6 +20,7 @@ SCOPE_ROUTES := [?]Scope_Route{
 	{.Fmt,         "fmt",     false, "_stury_fmt",           "__fish_seen_subcommand_from fmt; and not __fish_seen_subcommand_from help"},
 	{.Edit,        "edit",    false, "_stury_edit",          "__fish_seen_subcommand_from edit; and not __fish_seen_subcommand_from help"},
 	{.Diff,        "diff",    false, "_stury_diff",          "__fish_seen_subcommand_from diff; and not __fish_seen_subcommand_from schema help"},
+	{.Merge,       "merge",   false, "_stury_merge",         "__fish_seen_subcommand_from merge; and not __fish_seen_subcommand_from help"},
 	{.Inspect,     "inspect", false, "_stury_inspect",       "__fish_seen_subcommand_from inspect; and not __fish_seen_subcommand_from help"},
 	{.Config,      "config",  false, "_stury_config",        "__fish_seen_subcommand_from config; and not __fish_seen_subcommand_from help"},
 	{.Serve,       "serve",   false, "_stury_serve",         "__fish_seen_subcommand_from serve; and not __fish_seen_subcommand_from help"},

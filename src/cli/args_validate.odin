@@ -9,22 +9,31 @@ import "stury:engine"
 import "stury:lib/core/tape"
 
 @(private, optimization_mode = "favor_size")
+parse_single_key_rule :: proc(spec: string, alloc: runtime.Allocator) -> (rule: engine.Diff_Key_Rule, err_msg: string) {
+	at, member := "", spec
+	if eq := strings.index_byte(spec, '='); eq >= 0 {
+		at, member = spec[:eq], spec[eq + 1:]
+	}
+	if member == "" {
+		return {}, fmt.aprintf("--key %s names no member", spec, allocator = alloc)
+	}
+	rule = engine.Diff_Key_Rule{member = member}
+	if at != "" {
+		steps, ok := parse_key_path(at, alloc)
+		if !ok {
+			return {}, fmt.aprintf("--key %s: invalid path %s", spec, at, allocator = alloc)
+		}
+		rule.at = steps
+	}
+	return rule, ""
+}
+
+@(private, optimization_mode = "favor_size")
 compile_key_rules :: proc(o: ^Options) -> string {
 	for spec in o.diff_keys_raw {
-		at, member := "", spec
-		if eq := strings.index_byte(spec, '='); eq >= 0 {
-			at, member = spec[:eq], spec[eq + 1:]
-		}
-		if member == "" {
-			return fmt.aprintf("--key %s names no member", spec, allocator = o.allocator)
-		}
-		rule := engine.Diff_Key_Rule{member = member}
-		if at != "" {
-			steps, ok := parse_key_path(at, o.allocator)
-			if !ok {
-				return fmt.aprintf("--key %s: invalid path %s", spec, at, allocator = o.allocator)
-			}
-			rule.at = steps
+		rule, rerr := parse_single_key_rule(spec, o.allocator)
+		if rerr != "" {
+			return rerr
 		}
 		append(&o.diff_keys, rule)
 	}
@@ -312,6 +321,36 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			}
 		}
 	}
+	if cmd == .Merge {
+		if o.merge_has_ours && o.merge_has_theirs {
+			return strings.clone("--ours and --theirs are mutually exclusive", a)
+		}
+		if o.merge_git && o.output_file != "" {
+			return strings.clone("--git and -o/--output are mutually exclusive", a)
+		}
+		if o.decompress != .Auto {
+			return strings.clone("--decompress does not apply to merge", a)
+		}
+		if .Encoding in o.cli_set || .Encoding_Lossy in o.cli_set {
+			return strings.clone("--encoding and --encoding-lossy do not apply to merge", a)
+		}
+		if .Threads in o.cli_set {
+			return strings.clone("--threads does not apply to merge", a)
+		}
+		if o.dsv_in_set || o.infer {
+			return strings.clone("DSV input options do not apply to merge", a)
+		}
+		if o.merge_install_git {
+			if len(o.files) > 0 || o.filter != nil {
+				return strings.clone("--install-git takes no file arguments", a)
+			}
+		} else if len(o.files) != 3 {
+			return strings.clone("usage: stury merge [options] <base> <ours> <theirs>", a)
+		}
+	}
+	if o.merge_flag_seen && cmd != .Merge {
+		return strings.clone("--git, --install-git, --target-path, --marker-size, --ours, --theirs, --diff3, --no-fallback, --ours-label, --base-label, and --theirs-label only apply to merge", a)
+	}
 	has_cf := o.check_filter != nil
 	Rule :: struct { bad: bool, msg: string }
 	xc_bad := o.null_input || o.raw_input || o.slurp || o.seq || o.stream || o.follow || o.sample > 0 || o.skip_bad || o.quarantine != "" || len(o.vars) > 0 || len(o.lib_dirs) > 0 || len(o.with_sources) > 0 || o.explain
@@ -353,7 +392,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.report_set && is_diff && o.compat == .None && o.report != .Json, "--report only applies to diff --compat (use --report json for machine-readable diff)"},
 		{o.report_set && is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape), "--report on diff --compat requires two schemas (--shape or schema diff)"},
 		{is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape), "--compat requires two schemas (--shape or schema diff)"},
-		{o.facts && cmd != .Diff && cmd != .Fmt && cmd != .Run && !(cmd == .Edit && has_edit_patch), "--facts only applies to queries, diff, fmt, and edit --patch/--merge-patch"},
+		{o.facts && cmd != .Diff && cmd != .Fmt && cmd != .Run && cmd != .Merge && !(cmd == .Edit && has_edit_patch), "--facts only applies to queries, diff, merge, fmt, and edit --patch/--merge-patch"},
 		{o.records && !is_check && !(cmd == .Schema && sv == .Infer), "--records only applies to check and schema infer"},
 		{o.records && o.slurp, "--records and -s/--slurp are mutually exclusive"},
 		{o.with_attrs && cmd != .Run && cmd != .Fmt && !(cmd == .Schema && sv == .Infer), "--with-attrs only applies to queries, fmt, and schema infer"},
@@ -382,7 +421,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.xinclude && cmd == .Edit, "--xinclude cannot be combined with edit (expanding external includes would flatten them into one output)"},
 		{o.xinclude && (has_cf || cmd == .Completions || cmd == .Config || cmd == .Serve || is_sample || cmd == .Inspect || (cmd == .Schema && sv == .Odin)), "--xinclude does not apply to this command"},
 		{o.compress_level > 0 && o.compress == .None, "--compress-level requires --compress"},
-		{o.compress != .None && (is_check || cmd == .Config || cmd == .Serve || cmd == .Completions), "--compress does not apply to this command"},
+		{o.compress != .None && (is_check || cmd == .Config || cmd == .Serve || cmd == .Completions || cmd == .Merge), "--compress does not apply to this command"},
 		{o.compress != .None && (o.check || o.diff_preview), "--compress cannot be combined with --check or --diff"},
 		{o.compress == .Auto && !o.in_place, "--compress auto requires --in-place"},
 		{len(o.with_sources) > 0 && cmd != .Run && !(is_check && has_cf) && !((is_check || cmd == .Edit) && o.sq), "--with can only be used with query execution, check --filter, or --sq"},
@@ -455,8 +494,8 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.explain && (is_check || cmd == .Fmt), "--explain is for query execution; use --explain-config with check and fmt"},
 		{o.explain_config && !is_check && cmd != .Fmt, "--explain-config only applies to check and fmt (use --explain for queries)"},
 		{o.check && cmd != .Fmt && cmd != .Edit && cmd != .Config, "--check only applies to fmt, edit, and config"},
-		{o.reflow && cmd != .Edit, "--reflow only applies to edit"},
-		{o.edit_anchors && cmd != .Edit, "--edit-anchors only applies to edit"},
+		{o.reflow && cmd != .Edit && cmd != .Merge, "--reflow only applies to edit and merge"},
+		{o.edit_anchors && cmd != .Edit && cmd != .Merge, "--edit-anchors only applies to edit and merge"},
 		{o.overwrite_formulas && cmd != .Edit, "--overwrite-formulas only applies to edit"},
 		{has_dw && cmd != .Edit, "--doc-where only applies to edit"},
 		{cmd == .Edit && has_dw && o.slurp, "--doc-where cannot be combined with --slurp"},
@@ -474,7 +513,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.patch_file != "" && o.merge_patch_file != "", "--patch and --merge-patch are mutually exclusive"},
 		{(o.patch_file != "" || o.merge_patch_file != "") && (o.filter != nil || o.from_file), "--patch/--merge-patch cannot be combined with a jq filter"},
 		{o.diff_arrays != .Sequence && cmd != .Diff, "--set only applies to diff" if o.diff_arrays == .Set else "--position only applies to diff"},
-		{len(o.diff_keys_raw) > 0 && cmd != .Diff, "--key only applies to diff"},
+		{len(o.diff_keys_raw) > 0 && cmd != .Diff && cmd != .Merge, "--key only applies to diff and merge"},
 		{len(o.diff_ignore_paths) > 0 && cmd != .Diff, "--ignore-path only applies to diff"},
 		{len(o.diff_ignore_paths) > 0 && (is_diff_two_schema || o.diff_shape || o.emit_merge_patch), "--ignore-path cannot be combined with schema diff, --shape, or --emit-merge-patch"},
 		{o.max_width > 0 && cmd != .Run && cmd != .Fmt && cmd != .Inspect, "--max-width only applies to --to table and --to markdown"},
@@ -542,16 +581,16 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			{"-L/--library-path",                     len(o.lib_dirs) > 0,                                          {.Root, .Check, .Edit}},
 			{"--to",                                  o.has_to,                                                     {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}},
 			{"-C/-M",                                 o.color_mode != .Auto && !(cmd == .Edit && (o.color_mode != .Never || o.diff_preview)) && !(cmd == .Inspect && o.to_render == .Table), {.Root, .Fmt, .Diff, .Schema_Diff}},
-			{"--schema",                              o.schema_file != "",                                          {.Root, .Check, .Fmt, .Diff, .Schema_Diff}},
-			{"--schema-ref",                          o.schema_ref != "" || len(o.schema_ref_maps) > 0,             SC_SCHEMA_OPTS},
-			{"--schema-draft",                        o.schema_draft != nil,                                        SC_SCHEMA_OPTS},
-			{"--format-assert",                       o.format_assert,                                              SC_SCHEMA_OPTS},
-			{"--no-format",                           o.no_formats != {},                                           SC_SCHEMA_OPTS},
+			{"--schema",                              o.schema_file != "",                                          {.Root, .Check, .Fmt, .Diff, .Schema_Diff, .Merge}},
+			{"--schema-ref",                          o.schema_ref != "" || len(o.schema_ref_maps) > 0,             SC_SCHEMA_OPTS + {.Merge}},
+			{"--schema-draft",                        o.schema_draft != nil,                                        SC_SCHEMA_OPTS + {.Merge}},
+			{"--format-assert",                       o.format_assert,                                              SC_SCHEMA_OPTS + {.Merge}},
+			{"--no-format",                           o.no_formats != {},                                           SC_SCHEMA_OPTS + {.Merge}},
 			{"--seq",                                 o.seq,                                                        {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}},
 			{"--xml-arrays",                          .Xml_Arrays in o.cli_set,                                       {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}},
-			{"--unread-entities",                     .Unread_Entities in o.cli_set,                                {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}},
-			{"--non-finite",                          .Non_Finite in o.cli_set,                                     {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}},
-			{"--yaml-schema",                         o.yaml_schema_set,                                            {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}},
+			{"--unread-entities",                     .Unread_Entities in o.cli_set,                                {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Merge, .Infer}},
+			{"--non-finite",                          .Non_Finite in o.cli_set,                                     {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Merge, .Infer}},
+			{"--yaml-schema",                         o.yaml_schema_set,                                            {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Merge, .Infer, .Sample, .Odin}},
 			{"--out-yaml-schema",                     o.out_yaml_schema_set,                                        {.Root, .Fmt, .Edit, .Infer, .Sample}},
 			{"path#fragment selector",                o.sheet_in.selector != .Sheet,                               {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}},
 			{"--out-sheet",                           o.out_sheet != "",                                            {.Root, .Fmt}},
@@ -568,6 +607,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		case .Check:               verb_msg = "cannot be combined with check"
 		case .Edit:                verb_msg = "does not apply to edit"
 		case .Diff, .Schema_Diff:  verb_msg = "does not apply to diff"
+		case .Merge:               verb_msg = "does not apply to merge"
 		case .Infer:               verb_msg = "does not apply to schema infer"
 		case .Sample:              verb_msg = "does not apply to schema sample"
 		case .Odin:                verb_msg = "does not apply to schema odin"

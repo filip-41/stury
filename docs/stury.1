@@ -222,6 +222,23 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 [\-\-facts] [\-\-report json]
 .I old new
 .br
+.B stury merge
+[\-\-git] [\-\-target\-path
+.IR path ]
+[\-\-marker\-size
+.IR n ]
+[\-\-ours|\-\-theirs] [\-\-diff3] [\-\-no\-fallback]
+[\-\-key
+.IR [path=]member ]...
+[\-\-schema
+.IR file ]
+[\-\-facts] [\-\-reflow] [\-\-edit\-anchors]
+[\-o|\-\-output
+.IR file ]
+.I base ours theirs
+.br
+.B stury merge \-\-install\-git
+.br
 .B stury diff
 \-\-shape [\-\-from
 .IR format ]
@@ -1076,6 +1093,12 @@ JSON Schema formats across \fBcheck\fR, \fBschema\fR, \fBdiff\fR,
 Options for \fBschema infer\fR / \fBdiff \-\-shape\fR (\fB\-\-ranges\fR),
 \fBschema sample\fR (\fB\-\-count\fR, \fB\-\-seed\fR, \fB\-\-invalid\fR,
 \fB\-\-comments\fR), and \fBschema odin\fR (\fB\-\-package\fR).
+.TP
+\fBstury merge\fR [\fB\-\-git\fR] [\fB\-\-install\-git\fR] [\fB\-\-target\-path\fR \fIpath\fR] [\fB\-\-marker\-size\fR \fIn\fR] [\fB\-\-ours\fR|\fB\-\-theirs\fR] [\fB\-\-diff3\fR] [\fB\-\-no\-fallback\fR] [\fB\-\-ours\-label\fR|\fB\-\-base\-label\fR|\fB\-\-theirs\-label\fR \fIs\fR]
+Syntax\- and schema\-aware 3\-way structural merge across JSON, JSONC, JSON5, YAML (including multi\-document \fB\-\-\-\fR Kubernetes matching), TOML, XML, HCL, INI, Dotenv, CBOR, and MessagePack.
+With \fB\-\-git\fR, atomically overwrites \fIours\fR (\fB%A\fR) on both clean and conflicted merges; \fB\-\-install\-git\fR prints ready\-to\-paste Git configuration and \fB.gitattributes\fR snippets.
+Reads matching \fBstury.toml\fR \fBmerge_keys\fR, \fBschema\fR, and \fBformat\fR rules via \fB\-\-target\-path\fR (\fB%P\fR) or \fIours\fR.
+Exits \fB0\fR on clean merge, \fB1\fR on merge conflict or post\-merge schema violation, \fB2\fR on usage/config error, and \fB5\fR on I/O or parse error with \fB\-\-no\-fallback\fR.
 .SS Parallelism and Budgets
 .TP
 .BI \-\-threads " n"

@@ -335,7 +335,7 @@ run_with_options :: proc(
 		}
 	}
 	out_comp := compress_mode_to_kind(opts.compress)
-	compress_stdout := out_comp != .None && !is_bstury_to && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check && opts.command != .Serve
+	compress_stdout := out_comp != .None && !is_bstury_to && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check && opts.command != .Serve && opts.command != .Merge
 	if compress_stdout && eff_stdout_is_tty {
 		fmt.wprintf(stderr_w, "stury: refusing to write compressed %s output to a terminal; redirect stdout or pipe to a file/command\n", engine.compression_name(out_comp))
 		return EXIT_USAGE
@@ -457,6 +457,8 @@ run_with_options :: proc(
 		code = run_edit(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
 	case .Diff:
 		code = run_diff(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
+	case .Merge:
+		code = run_merge(&eff, eff_stdout_w, stderr_w, alloc, eff_rctx)
 	case .Inspect:
 		code = run_inspect(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
 	case .Schema:

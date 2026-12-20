@@ -1570,3 +1570,99 @@ recover_unique_type :: proc(
 	}
 	return nil
 }
+
+// Aligns elements of array `arr_a` in `a` with array `arr_b` in `b`.
+// Returns newly allocated `pair_b` (len of `arr_a`: paired index in `arr_b` or `-1`) and
+// `pair_a` (len of `arr_b`: paired index in `arr_a` or `-1`), allocated with `allocator`.
+// When `key_member` is non-empty, pairs elements by matching decoded `key_member` values.
+@(require_results)
+// Aligns array `arr_a` in `p.d.docs[0]` with array `arr_b` in `p.d.docs[1]`, reusing `p`'s memoized
+// node hashes and document indexes. Returns `ok = false` when alignment hits work/edit/depth limits.
+pair_align_arrays :: proc(
+	p: ^Pair,
+	arr_a, arr_b: tape.Node_Index,
+	allocator := context.allocator,
+) -> (pair_b: []int, pair_a: []int, ok: bool, err: Error) #no_bounds_check {
+	if p == nil || !p.ready {
+		return nil, nil, false, nil
+	}
+	a, b := p.d.docs[0], p.d.docs[1]
+	if uint(arr_a) >= uint(len(a.nodes)) || uint(arr_b) >= uint(len(b.nodes)) {
+		return nil, nil, false, nil
+	}
+	p.d.work = MAX_WORK
+	p.d.too_deep = false
+	pair_ensure_hashes(p) or_return
+
+	xs := val_elements(&p.d, 0, val_node(arr_a)) or_return
+	ys := val_elements(&p.d, 1, val_node(arr_b)) or_return
+	na, nb := len(xs), len(ys)
+	pair_b = make([]int, na, allocator) or_return
+	pair_a, err = make([]int, nb, allocator)
+	if err != nil {
+		delete(pair_b, allocator)
+		return nil, nil, false, err
+	}
+	for i in 0 ..< na {
+		pair_b[i] = -1
+	}
+	for j in 0 ..< nb {
+		pair_a[j] = -1
+	}
+	defer if err != nil || !ok {
+		delete(pair_b, allocator)
+		delete(pair_a, allocator)
+		pair_b, pair_a = nil, nil
+	}
+	if na == 0 || nb == 0 {
+		return pair_b, pair_a, true, nil
+	}
+	rem_buf: [HIGH_FANOUT_CUTOFF]bool
+	add_buf: [HIGH_FANOUT_CUTOFF]bool
+	removed, added, seq, has_seq, seq_ok := sequence_edits(&p.d, xs, ys, 0, rem_buf[:], add_buf[:]) or_return
+	if !seq_ok || p.d.too_deep {
+		return nil, nil, false, nil
+	}
+	if has_seq {
+		for i in 0 ..< na {
+			j := seq.pair_y[i]
+			if j >= 0 && j < nb && seq.pair_x[j] == i {
+				pair_b[i] = j
+				pair_a[j] = i
+			}
+		}
+	} else {
+		i, j := 0, 0
+		for i < na && j < nb {
+			for i < na && removed[i] {
+				i += 1
+			}
+			for j < nb && added[j] {
+				j += 1
+			}
+			if i < na && j < nb {
+				pair_b[i] = j
+				pair_a[j] = i
+				i += 1
+				j += 1
+			}
+		}
+	}
+	return pair_b, pair_a, true, nil
+}
+
+@(require_results)
+align_arrays :: proc(
+	a, b: ^tape.Document,
+	arr_a, arr_b: tape.Node_Index,
+	opts := Options{},
+	allocator := context.allocator,
+) -> (pair_b: []int, pair_a: []int, ok: bool, err: Error) {
+	if a == nil || b == nil || uint(arr_a) >= uint(len(a.nodes)) || uint(arr_b) >= uint(len(b.nodes)) {
+		return nil, nil, false, nil
+	}
+	p: Pair
+	pair_init(&p, a, b, opts, allocator) or_return
+	defer pair_destroy(&p)
+	return pair_align_arrays(&p, arr_a, arr_b, allocator)
+}
