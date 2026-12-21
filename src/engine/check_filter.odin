@@ -253,7 +253,7 @@ check_one_path :: proc(fc: ^Filter_Checker, root: Filter_State, steps: []tape.St
 // Sound-first: rejects only when every reachable branch constrains attributes and forbids `attr`.
 @(private = "file")
 check_attr_step :: proc(fc: ^Filter_Checker, st: Filter_State, attr: string, prefix: []tape.Step) {
-	if attr == "xmlns" || strings.has_prefix(attr, "xmlns:") || strings.has_prefix(attr, "xsi:") { return }
+	if _, is_xmlns := tape.xmlns_prefix(attr); is_xmlns || strings.has_prefix(attr, "xsi:") { return }
 	d := fc.desc
 	for br in st.branches {
 		branch_allows := true
@@ -321,7 +321,7 @@ step_name :: proc(fc: ^Filter_Checker, st: Filter_State, key: string, prefix: []
 				n := &d.nodes[nid]
 				if n.object < 0 { continue }
 				for m in d.objects[n.object].members {
-					if !m.only_required && m.name != "" && ascii_eq_fold(m.name, key) {
+					if !m.only_required && m.name != "" && spell.ascii_eq_fold(m.name, key) {
 						ci_key = m.name
 						break
 					}

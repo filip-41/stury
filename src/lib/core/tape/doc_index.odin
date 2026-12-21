@@ -13,7 +13,7 @@ import "base:runtime"
 // Allocation failures degrade cleanly to linear walks. Zero-initialized with `allocator` set; free with `destroy_index`.
 // Bound to one `Document` until `destroy_index`. One reader at a time: every lookup may write it.
 // Threads that share a `Document` each keep their own `Doc_Index`.
-// Grouped into three 64-byte cache lines on 64-bit: `index_entry` (0), bitsets/allocator/group cache (64), `lines` (128).
+// Grouped into four 64-byte cache lines on 64-bit: `index_entry` (0), bitsets/allocator/group cache (64), `lines` (128), `seed` (192).
 Doc_Index :: struct {
 	last_node:  Node_Index, // 1-slot MRU cache of the last looked-up container node
 	last_entry: u32, // 1-based index into `entries`, 0 when empty
@@ -383,7 +383,7 @@ index_add :: proc(x: ^Doc_Index, e: Index_Entry) -> ^Index_Entry #no_bounds_chec
 }
 
 @(private = "file", require_results)
-node_hash :: #force_inline proc "contextless" (at: Node_Index, seed: u64 = 0) -> u32 {
+node_hash :: #force_inline proc "contextless" (at: Node_Index, seed: u64) -> u32 {
 	return u32(((u64(at) ~ seed) * 0x9E3779B97F4A7C15) >> 32)
 }
 
@@ -408,7 +408,7 @@ alloc_exact :: #force_inline proc(size, align: int, allocator: runtime.Allocator
 }
 
 // Allocates a slice of `n` elements of `T` in `allocator` (zeroed when `zero`), treating a nil or short allocation as `.Out_Of_Memory`.
-@(private, require_results)
+@(require_results)
 alloc_slice :: proc($T: typeid, n: int, allocator: runtime.Allocator, zero := true) -> ([]T, runtime.Allocator_Error) {
 	if n < 0 {
 		return nil, .Invalid_Argument
@@ -426,4 +426,49 @@ alloc_slice :: proc($T: typeid, n: int, allocator: runtime.Allocator, zero := tr
 		return nil, err
 	}
 	return ([^]T)(raw_data(raw))[:n], nil
+}
+
+// Allocates (`old == nil`) or resizes (`old != nil`) an uninitialized buffer of `elem_size`-byte entries from
+// `old_len` to `want`, backing off on `.Out_Of_Memory` (first to `mid` when `mid > need && want > mid`, then halving)
+// down to `need`. On a short allocation with `old == nil`, frees the partial block and returns `.Out_Of_Memory`.
+// On a short resize with `old != nil`, keeps the block unfreed and returns `(raw, len(raw) / elem_size, .Out_Of_Memory)`.
+@(cold)
+alloc_backoff :: proc(old: rawptr, old_len, want, need, elem_size, align: int, allocator: runtime.Allocator, mid := 0) -> (raw: []u8, got: int, err: runtime.Allocator_Error) {
+	if elem_size <= 0 || want < 0 || old_len < 0 || need < 0 {
+		return nil, 0, .Invalid_Argument
+	}
+	max_elems := max(int) / elem_size
+	if want > max_elems || need > max_elems || (old != nil && old_len > max_elems) {
+		return nil, 0, .Out_Of_Memory
+	}
+	want := want
+	for {
+		if old != nil {
+			raw, err = runtime.non_zero_mem_resize(old, old_len * elem_size, want * elem_size, align, allocator)
+		} else {
+			raw, err = runtime.mem_alloc_non_zeroed(want * elem_size, align, allocator)
+		}
+		if err != .Out_Of_Memory || want <= need {
+			want_bytes := want * elem_size
+			if err == nil && (len(raw) < want_bytes || (want_bytes > 0 && raw_data(raw) == nil)) {
+				if old == nil {
+					runtime.mem_free_bytes(raw, allocator)
+					return nil, 0, .Out_Of_Memory
+				}
+				return raw, len(raw) / elem_size, .Out_Of_Memory
+			}
+			if err != nil {
+				return raw, len(raw) / elem_size if old != nil && len(raw) > 0 else 0, err
+			}
+			return raw, want, nil
+		}
+		want = mid if mid > need && want > mid else need + (want - need) / 2
+	}
+}
+
+// Appends `elem` to `arr`, returning `.Out_Of_Memory` when a nil/failing allocator leaves `arr` unchanged.
+@(require_results)
+try_append :: #force_inline proc(arr: ^[dynamic]$T, elem: T) -> runtime.Allocator_Error {
+	n, err := append(arr, elem)
+	return err if err != nil else (.Out_Of_Memory if n == 0 else nil)
 }

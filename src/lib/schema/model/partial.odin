@@ -86,29 +86,28 @@ load_partial_document_raw :: proc(
 		return {status = .Partial, at = doc.root_close, open = open}
 	}
 	policy, ok := resolve_dups(opts.dups, doc.format)
-	if !ok {
-		return {status = .Error, err = Model_Error{kind = .Bad_Option, want = {text = "dups"}}}
-	}
-	sc: Scratch_Scope
-	sp := (^Scratch_Scope)(rawptr(&sc))
-	scratch_begin(sp, opts, allocator)
-	defer scratch_end(sp)
-	room: [SCRATCH_ROOM]u8 = ---
-	scratch_room(sp, room[:])
+	if !ok { return {status = .Error, err = Model_Error{kind = .Bad_Option, want = {text = "dups"}}} }
+	sc: Scratch_Scope; scratch_begin(&sc, opts, allocator); defer scratch_end(&sc)
+	room: [SCRATCH_ROOM]u8 = ---; scratch_room(&sc, room[:])
+	return finish_partial_doc(mv, doc, open, -1, doc.root_close, is_cut, false, out, sink, opts, policy, &sc, allocator, doc.root_close, 0)
+}
 
+@(private = "file")
+finish_partial_doc :: proc(
+	mv: Model_View, doc: ^tape.Document, open: []tape.Step, open_depth: int, dangling_at: u64,
+	is_cut, keys_once: bool, out: rawptr, sink: ^Sink, opts: Load_Opts, policy: tape.Duplicates,
+	sc: ^Scratch_Scope, caller_out: runtime.Allocator, at, keep: u64,
+) -> Partial_Result {
 	complete: Fields_Set
-	err := load_partial_doc_raw(
-		mv.plan, mv.judging, doc, open, -1, doc.root_close, is_cut, false,
-		out, mv.ti, sink, opts, policy, sp, allocator, &complete, allocator,
+	err := run_partial_doc_raw(
+		mv.plan, mv.judging, doc, open, open_depth, dangling_at, is_cut && open_depth != 0,
+		keys_once, out, mv.ti, sink, opts, policy, sc, caller_out, &complete, caller_out,
 	)
 	if err != nil {
-		fields_set_destroy(&complete, allocator)
-		return {status = .Error, at = doc.root_close, err = err}
+		fields_set_destroy(&complete, caller_out)
+		return {status = .Error, at = at, keep = keep, err = err}
 	}
-	if is_cut {
-		return {status = .Partial, at = doc.root_close, open = open, complete = complete}
-	}
-	return {status = .Complete, at = doc.root_close, open = nil, complete = complete}
+	return {status = .Partial if is_cut else .Complete, at = at, keep = keep, open = open if (is_cut && open_depth < 0) else nil, complete = complete}
 }
 
 // One-shot partial decode of prefix `src` using any format's `tape.Reads`.
@@ -119,7 +118,7 @@ load_partial_document_raw :: proc(
 @(require_results)
 load_partial :: #force_inline proc(
 	m: ^Model($T), src: []u8, format: ^tape.Format, reads: ^tape.Reads, out: ^T,
-	sink: ^Sink = nil, opts := Load_Opts{}, format_opts: tape.Format_Options = nil, allocator := context.allocator,
+	sink: ^Sink = nil, opts := Load_Opts{}, allocator := context.allocator,
 ) -> Partial_Result {
 	if format == nil || reads == nil || reads.build == nil || out == nil {
 		return {status = .Error, err = Model_Error{kind = .Bad_Option, want = {text = "format"}}}
@@ -127,13 +126,13 @@ load_partial :: #force_inline proc(
 	if m == nil {
 		return {status = .Error, err = Model_Error{kind = .Bad_Option, want = {text = "target"}}}
 	}
-	return load_partial_raw(model_view(m), src, format, reads, rawptr(out), sink, opts, format_opts, allocator)
+	return load_partial_raw(model_view(m), src, format, reads, rawptr(out), sink, opts, allocator)
 }
 
 @(private, require_results)
 load_partial_raw :: proc(
 	mv: Model_View, src: []u8, format: ^tape.Format, reads: ^tape.Reads, out: rawptr,
-	sink: ^Sink, opts: Load_Opts, format_opts: tape.Format_Options, allocator: runtime.Allocator,
+	sink: ^Sink, opts: Load_Opts, allocator: runtime.Allocator,
 ) -> Partial_Result {
 	if mv.plan == nil || mv.ti == nil || len(mv.plan.nodes) == 0 {
 		return {status = .Error, err = Model_Error{kind = .Bad_Option, want = {text = "target"}}}
@@ -144,13 +143,12 @@ load_partial_raw :: proc(
 	}
 
 	sc: Scratch_Scope
-	sp := (^Scratch_Scope)(rawptr(&sc))
-	scratch_begin(sp, opts, allocator)
-	defer scratch_end(sp)
+	scratch_begin(&sc, opts, allocator)
+	defer scratch_end(&sc)
 	room: [SCRATCH_ROOM]u8 = ---
-	scratch_room(sp, room[:])
+	scratch_room(&sc, room[:])
 
-	p := tape.Pieces{so_far = true, last = false, allocator = sp.scratch}
+	p := tape.Pieces{so_far = true, last = false, allocator = sc.scratch}
 	defer tape.destroy(&p)
 
 	partial_build_err :: proc(berr: tape.Error, p: ^tape.Pieces, opts: Load_Opts, sp: ^Scratch_Scope, sink: ^Sink) -> Partial_Result {
@@ -159,16 +157,16 @@ load_partial_raw :: proc(
 		}
 		return {status = .Error, at = p.at, keep = p.keep, err = map_build_fault(berr, sink)}
 	}
-	b_opts := tape.Options{budget = opts.budget, dups = policy, format = format_opts, pieces = &p, scratch = sp.scratch}
-	doc, berr := reads.build(format, src, b_opts, sp.scratch)
-	if berr != nil { return partial_build_err(berr, &p, opts, sp, sink) }
+	b_opts := tape.Options{budget = opts.budget, dups = policy, format = opts.format, pieces = &p, scratch = sc.scratch}
+	doc, berr := reads.build(format, src, b_opts, sc.scratch)
+	if berr != nil { return partial_build_err(berr, &p, opts, &sc, sink) }
 	if p.more {
 		open_depth := len((^hook.Piece_State)(p.state).opened) if p.state != nil else 0
 		if open_depth == 0 && len(doc.nodes) > 0 {
 			tape.destroy(&doc)
 			p.last = true
-			doc, berr = reads.build(format, src, b_opts, sp.scratch)
-			if berr != nil { return partial_build_err(berr, &p, opts, sp, sink) }
+			doc, berr = reads.build(format, src, b_opts, sc.scratch)
+			if berr != nil { return partial_build_err(berr, &p, opts, &sc, sink) }
 		}
 	}
 	defer tape.destroy(&doc)
@@ -186,26 +184,13 @@ load_partial_raw :: proc(
 
 	is_cut := p.more || .Cut in doc.flags
 	open_depth, dangling_at := 0, p.at
-	if is_cut {
-		open_depth, dangling_at = piece_open_dangling(&p, format, src, p.at)
-	}
-
-	complete: Fields_Set
-	err := load_partial_doc_raw(
-		mv.plan, mv.judging, &doc, p.open, open_depth if is_cut else 0, dangling_at, is_cut && open_depth > 0,
-		!is_cut && policy == .Refuse, out, mv.ti, sink, opts, policy, sp, allocator,
-		&complete, allocator,
-	)
-	if err != nil {
-		fields_set_destroy(&complete, allocator)
-		return {status = .Error, at = p.at, keep = p.keep, err = err}
-	}
-	return {status = .Partial if is_cut else .Complete, at = p.at, keep = p.keep, complete = complete}
+	if is_cut { open_depth, dangling_at = piece_open_dangling(&p, format, src) }
+	return finish_partial_doc(mv, &doc, p.open, open_depth if is_cut else 0, dangling_at, is_cut, !is_cut && policy == .Refuse, out, sink, opts, policy, &sc, allocator, p.at, p.keep)
 }
 
 @(private)
-piece_open_dangling :: proc(p: ^tape.Pieces, format: ^tape.Format, text: []u8, fallback_at: u64) -> (open_depth: int, dangling_at: u64) {
-	dangling_at = fallback_at
+piece_open_dangling :: proc(p: ^tape.Pieces, format: ^tape.Format, text: []u8) -> (open_depth: int, dangling_at: u64) {
+	dangling_at = p.at
 	if p.state == nil { return 0, dangling_at }
 	pstate := (^hook.Piece_State)(p.state)
 	open_depth = len(pstate.opened)
@@ -223,77 +208,35 @@ piece_open_dangling :: proc(p: ^tape.Pieces, format: ^tape.Format, text: []u8, f
 }
 
 @(private)
-load_partial_doc_raw :: proc(
+run_partial_doc_raw :: proc(
 	plan: ^Type_Plan, judging: ^Applied, doc: ^tape.Document, open: []tape.Step,
 	open_depth: int, dangling_at: u64, root_open, keys_once: bool,
 	out: rawptr, ti: ^runtime.Type_Info, sink: ^Sink, opts: Load_Opts, policy: tape.Duplicates,
 	sc: ^Scratch_Scope, caller_out: runtime.Allocator,
 	complete_out: ^Fields_Set, complete_alloc: runtime.Allocator,
 ) -> Error {
-	if plan == nil || out == nil || len(plan.nodes) == 0 {
-		return Model_Error{kind = .Bad_Option, want = {text = "target"}}
-	}
-	mem.zero(out, ti.size)
-	from := len(sink.entries) if sink != nil else 0
-	l, lerr := loader_make(plan, judging, policy, opts.budget, sink, sc.out, sc.scratch, validators = opts.validators)
-	if lerr != nil { return scratch_oom_error(sc) }
-	defer loader_cleanup(&l)
-	l.keys_once = keys_once
-
-	pctx := Partial_Doc_Ctx{
-		root_complete       = complete_out,
-		root_complete_alloc = complete_alloc,
-	}
-	open_buf: [32]tape.Node_Index = ---
-	open_dyn: [dynamic]tape.Node_Index
-	open_dyn.allocator = sc.scratch
+	pctx := Partial_Doc_Ctx{root_complete = complete_out, root_complete_alloc = complete_alloc}
 	if root_open && len(doc.nodes) > 0 && doc.nodes[0].kind >= .Array {
-		open_nodes, dangling_key, has_dangling, ok := resolve_open_spine(doc, open, open_depth, open_buf[:], &open_dyn, sc.scratch)
+		open_nodes, dangling_key, has_dangling, ok := resolve_open_spine(doc, open, open_depth, sc.scratch)
 		if !ok { return scratch_oom_error(sc) }
-		pctx.open_nodes = open_nodes
-		pctx.dangling_key = dangling_key
-		pctx.dangling_key_at = dangling_at
-		pctx.has_dangling_key = has_dangling
+		pctx.open_nodes, pctx.dangling_key, pctx.dangling_key_at, pctx.has_dangling_key = open_nodes, dangling_key, dangling_at, has_dangling
 	}
-	l.partial = &pctx
-
-	decode_loop_mode(&l, plan.root, rules.Node_Ref{doc, tape.ROOT}, out, nil, nil, 0, true)
-	if sink != nil { order_sink(sink, from) }
-	if err := loader_result_err(&l, sc); err != nil {
-		free_value(out, ti, sc.out)
-		return err
-	}
-	if opts.budget.memory > 0 { rebind_allocators(out, ti, sc.out, caller_out) }
-	return nil
+	return load_value_scoped_raw(plan, judging, rules.Node_Ref{doc, tape.ROOT}, out, ti, sink, opts, policy, sc, caller_out, keys_once = keys_once, pctx = &pctx)
 }
 
 @(private)
 resolve_open_spine :: proc(
-	doc: ^tape.Document, open: []tape.Step, open_depth: int,
-	buf: []tape.Node_Index, dyn: ^[dynamic]tape.Node_Index, scratch: runtime.Allocator,
+	doc: ^tape.Document, open: []tape.Step, open_depth: int, scratch: runtime.Allocator,
 ) -> (nodes: []tape.Node_Index, dangling_key: string, has_dangling, ok: bool) {
-	n := 0
-	owned := false
-	push_idx :: proc(buf: []tape.Node_Index, n: ^int, dyn: ^[dynamic]tape.Node_Index, owned: ^bool, idx: tape.Node_Index) -> bool {
-		if !owned^ {
-			if n^ < len(buf) { buf[n^] = idx; n^ += 1; return true }
-			if reserve(dyn, len(buf) * 2) != nil { return false }
-			if _, err := append(dyn, ..buf[:n^]); err != nil { return false }
-			owned^ = true
-		}
-		_, err := append(dyn, idx)
-		return err == nil
-	}
-
-	if !push_idx(buf, &n, dyn, &owned, tape.ROOT) { return nil, "", false, false }
 	max_containers := open_depth if open_depth > 0 else len(open) + 1
-	cur := tape.ROOT
-	step_i := 0
+	dyn, derr := make([dynamic]tape.Node_Index, 0, min(max_containers, 32), scratch)
+	if derr != nil || append(&dyn, tape.ROOT) == 0 { return nil, "", false, false }
+	cur, step_i := tape.ROOT, 0
 	r := tape.Reader{doc = doc}
 	kbuf: [128]u8 = ---
 	doc_len := u64(len(doc.nodes))
 
-	for (len(dyn^) if owned else n) < max_containers && step_i < len(open) {
+	for len(dyn) < max_containers && step_i < len(open) {
 		cn := doc.nodes[cur]
 		next_node := tape.NO_NODE
 		if cn.kind == .Object {
@@ -320,31 +263,19 @@ resolve_open_spine :: proc(
 		} else if cn.kind == .Array {
 			want_idx, is_idx := open[step_i].(tape.Index)
 			if !is_idx { break }
-			ch, p, cerr := tape.children(r, cur, scratch)
-			if cerr != nil { return nil, "", false, false }
-			defer tape.destroy_children(&ch)
-			if p != .Found { break }
-			i := 0
-			for {
-				_, vn, np := tape.next_child(r, &ch)
-				if np != .Found { break }
-				if u64(i) == u64(want_idx) {
-					if u64(vn) + u64(doc.nodes[vn].n) == doc_len && doc.nodes[vn].kind >= .Array {
-						closed := false
-						if open_depth <= 0 && doc.format != nil && doc.format.close_end != nil {
-							if ce, cok := doc.format.close_end(doc, vn); cok && ce < doc.root_close { closed = true }
-						}
-						if !closed { next_node = vn }
-					}
-					break
+			vn, ep := tape.element(r, cur, int(want_idx))
+			if ep == .Found && u64(vn) + u64(doc.nodes[vn].n) == doc_len && doc.nodes[vn].kind >= .Array {
+				closed := false
+				if open_depth <= 0 && doc.format != nil && doc.format.close_end != nil {
+					if ce, cok := doc.format.close_end(doc, vn); cok && ce < doc.root_close { closed = true }
 				}
-				i += 1
+				if !closed { next_node = vn }
 			}
 		} else {
 			break
 		}
 		if next_node == tape.NO_NODE { break }
-		if !push_idx(buf, &n, dyn, &owned, next_node) { return nil, "", false, false }
+		if _, aerr := append(&dyn, next_node); aerr != nil { return nil, "", false, false }
 		cur = next_node
 		step_i += 1
 	}
@@ -355,5 +286,5 @@ resolve_open_spine :: proc(
 			has_dangling = true
 		}
 	}
-	return dyn[:] if owned else buf[:n], dangling_key, has_dangling, true
+	return dyn[:], dangling_key, has_dangling, true
 }

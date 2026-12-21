@@ -50,7 +50,7 @@ pass_over :: #force_no_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), st
 judge_item :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d, d0, top0: u64) -> hook.Walk_Result {
 	NW :: Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS | C & WINDOWS)
 	go :: #force_inline proc "contextless" (w: ^NW, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result { return run(w, i, d, top, hs, hook.no_hook) }
-	return binary.judge_item(w, (^NW)(w), lo, d, d0, top0, go)
+	return binary.judge_item(w, lo, d, d0, top0, go)
 }
 
 @(private)

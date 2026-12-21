@@ -221,7 +221,7 @@ write_value_to_handle :: proc(
 	preserve_target_facts := false,
 ) -> edit.Error {
 	if preserve_target_facts {
-		preserve_target_base_facts(h, ov, target) or_return
+		preserve_target_base_facts(ov, target) or_return
 	}
 	if done, err := try_set_leaf_or_ref(h, ov, target, root_v, fact_mode); done || err != nil {
 		return err
@@ -282,116 +282,16 @@ copy_overlay_node_facts :: proc(ov: ^edit.Overlay, dst: edit.Handle, src_n: ^edi
 }
 
 @(private = "file")
-node_has_fact_override :: proc "contextless" (n: ^edit.Edit_Node, kind: tape.Fact_Kind, attr := "") -> bool {
-	for f in n.facts {
-		if f.kind == kind && (kind != .Attribute || f.attr == attr) {
-			return true
-		}
-	}
-	return false
-}
-
-@(private = "file")
-copy_base_doc_facts :: proc(h: ^Heap, ov: ^edit.Overlay, dst: edit.Handle, doc: ^tape.Document, at: tape.Node_Index, skip_existing := false) -> edit.Error {
-	if doc == nil || at == tape.NO_NODE || uint(at) >= uint(len(doc.nodes)) {
-		return nil
-	}
-	if doc.present == {} || len(doc.facts) == 0 {
-		return nil
-	}
-	facts := tape.facts_of(doc, at)
-	if len(facts) == 0 {
-		return nil
-	}
-	dst_n: ^edit.Edit_Node
-	if skip_existing {
-		dst_n, _ = edit.get_node(ov, dst)
-	}
-	alloc := heap_allocator(h)
-	comment_kinds := [3]tape.Fact_Kind{.Comment, .Comment_Inline, .Comment_Foot}
-	for ck in comment_kinds {
-		if ck not_in doc.present {
-			continue
-		}
-		if dst_n != nil && node_has_fact_override(dst_n, ck) {
-			continue
-		}
-		lines := make([dynamic]string, 0, 2, alloc)
-		defer delete(lines)
-		for f in facts {
-			if f.kind != ck {
-				continue
-			}
-			body := string(tape.fact_body(doc, f))
-			if tape.fact_lead(f.spelling) > 0 && len(body) > 0 && body[0] == ' ' {
-				body = body[1:]
-			}
-			if tape.fact_tail(f.spelling) > 0 && len(body) > 0 && body[len(body) - 1] == ' ' {
-				body = body[:len(body) - 1]
-			}
-			if _, aerr := append(&lines, body); aerr != nil {
-				return aerr
-			}
-		}
-		if len(lines) > 0 {
-			edit.set_fact(ov, dst, ck, lines[:], padded = true) or_return
-		}
-	}
-	kstack, vstack: [256]u8 = ---, ---
-	for f in facts {
-		#partial switch f.kind {
-		case .Attribute:
-			kt, vt := tape.attribute(doc, f)
-			ks, kown, kst := tape.decode_text(doc, kt, kstack[:], alloc)
-			if kst == .Out_Of_Memory {
-				return runtime.Allocator_Error.Out_Of_Memory
-			}
-			defer if kown != nil { delete(kown, alloc) }
-			if kst != .Ok {
-				continue
-			}
-			if dst_n != nil && node_has_fact_override(dst_n, .Attribute, ks) {
-				continue
-			}
-			vs, vown, vst := tape.decode_text(doc, vt, vstack[:], alloc)
-			if vst == .Out_Of_Memory {
-				return runtime.Allocator_Error.Out_Of_Memory
-			}
-			defer if vown != nil { delete(vown, alloc) }
-			if vst != .Ok {
-				continue
-			}
-			vals := [1]string{vs}
-			edit.set_fact(ov, dst, .Attribute, vals[:], ks) or_return
-		case .Tag_Number:
-			if dst_n != nil && node_has_fact_override(dst_n, .Tag_Number) {
-				continue
-			}
-			if num, ok := tape.fact_number(doc, f); ok && (num.kind == .Int || (num.kind == .Uint && num.bits <= u64(max(i64)))) {
-				edit.set_tag_number(ov, dst, i64(num.bits)) or_return
-			}
-		case .Tag, .Anchor, .Alias, .Formula, .Link:
-			if dst_n != nil && node_has_fact_override(dst_n, f.kind) {
-				continue
-			}
-			vals := [1]string{string(tape.fact_body(doc, f))}
-			edit.set_fact(ov, dst, f.kind, vals[:]) or_return
-		}
-	}
-	return nil
-}
-
-@(private = "file")
-preserve_target_base_facts :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle) -> edit.Error {
+preserve_target_base_facts :: proc(ov: ^edit.Overlay, target: edit.Handle) -> edit.Error {
 	n, ok := edit.get_node(ov, target)
 	if !ok || n.state != .Ancestor || n.base == tape.NO_NODE || ov.base == nil {
 		return nil
 	}
-	return copy_base_doc_facts(h, ov, target, ov.base, n.base, skip_existing = true)
+	return edit.copy_doc_facts(ov, target, ov.base, n.base, skip_existing = true)
 }
 
 @(private = "file")
-copy_value_facts :: proc(h: ^Heap, ov: ^edit.Overlay, dst: edit.Handle, v: Value, mode: Fact_Copy_Mode) -> edit.Error {
+copy_value_facts :: proc(ov: ^edit.Overlay, dst: edit.Handle, v: Value, mode: Fact_Copy_Mode) -> edit.Error {
 	if mode == .None {
 		return nil
 	}
@@ -399,7 +299,7 @@ copy_value_facts :: proc(h: ^Heap, ov: ^edit.Overlay, dst: edit.Handle, v: Value
 		if ob, eh, sn, sok := resolve_overlay(v); sok {
 			if mode == .All {
 				if bn := edit.node_base_container(sn); bn != tape.NO_NODE && ob.doc_block != nil {
-					copy_base_doc_facts(h, ov, dst, &ob.doc_block.doc, bn) or_return
+					edit.copy_doc_facts(ov, dst, &ob.doc_block.doc, bn, skip_existing = false) or_return
 				}
 			}
 			if len(sn.facts) > 0 && (ob.ov != ov || eh != dst) {
@@ -410,7 +310,7 @@ copy_value_facts :: proc(h: ^Heap, ov: ^edit.Overlay, dst: edit.Handle, v: Value
 	}
 	if mode == .All {
 		if d, at, from_doc := value_doc_origin(v, allow_synthetic = true); from_doc && d != nil {
-			return copy_base_doc_facts(h, ov, dst, &d.doc, at)
+			return edit.copy_doc_facts(ov, dst, &d.doc, at, skip_existing = false)
 		}
 	}
 	return nil
@@ -456,7 +356,7 @@ try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v:
 				case .Number_Text: edit.set(ov, target, edit.val_number_text(sn.val.text)) or_return
 				case:              edit.set(ov, target, edit.val_float(as_f64(v))) or_return
 				}
-				copy_value_facts(h, ov, target, v, fact_mode) or_return
+				copy_value_facts(ov, target, v, fact_mode) or_return
 				return true, nil
 			}
 		}
@@ -485,7 +385,7 @@ try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v:
 	case .Bytes:         edit.set(ov, target, edit.val_bytes(bytes_of(v))) or_return
 	case .Array, .Object: return false, nil
 	}
-	copy_value_facts(h, ov, target, v, fact_mode) or_return
+	copy_value_facts(ov, target, v, fact_mode) or_return
 	return true, nil
 }
 
@@ -550,7 +450,7 @@ write_container_to_handle :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Hand
 			val := edit.val_object(f.entries[:]) if f.is_obj else edit.val_array(f.elems[:])
 			nh := target
 			if is_root { edit.set(ov, target, val) or_return } else { nh = edit.new_node(ov, val) or_return }
-			copy_value_facts(h, ov, nh, f.v, fact_mode) or_return
+			copy_value_facts(ov, nh, f.v, fact_mode) or_return
 			pk, has_pk := f.key, f.has_key
 			f.has_key = false
 			drop_frame(h, alloc, f)

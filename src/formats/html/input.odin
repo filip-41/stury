@@ -27,7 +27,7 @@ sniff :: proc "contextless" (src: []u8) -> (from: u64, enc: Encoding, found: boo
 @(private)
 sniffed :: proc "contextless" (src: []u8) -> (enc: Encoding, at, from: u64, found: bool) {
 	switch {
-	case len(src) >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF:
+	case spell.bom_length(src) > 0:
 		return .Utf_8, 0, 3, true
 	case len(src) >= 2 && src[0] == 0xFE && src[1] == 0xFF:
 		return .Utf_16be, 0, 2, true

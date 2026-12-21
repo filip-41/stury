@@ -45,7 +45,7 @@ Compiled :: struct {
 	draft:            Draft,
 	declared_schema:  bool,
 	owns_doc:         bool,
-	owns_description: bool,
+	owns_description: bool, // callers may set true after `compile_description` to transfer ownership of `description`
 	res:              Resolver, // internal: keeps the documents a `$ref` loaded
 	allocator:        runtime.Allocator,
 }
@@ -72,6 +72,9 @@ compile_document :: proc(doc: ^tape.Document, node := tape.ROOT, opts := Options
 // Compiles schema text `src` as `opts.reader` reads it, keeping a copy of `src`.
 @(require_results)
 compile_text :: proc(src: []u8, opts := Options{}, allocator := context.allocator) -> (^Compiled, Error) {
+	if opts.reader.format == nil || opts.reader.reads == nil || opts.reader.reads.build == nil {
+		return nil, read_error("schema", "failed to read schema text", tape.Bad_Option{"reader"}, allocator)
+	}
 	text, cerr := slice.clone(src, allocator)
 	if cerr != nil || (len(src) > 0 && len(text) < len(src)) { return nil, make_error(.No_Memory, "", "out of memory", allocator = allocator) }
 	doc, terr := read_text(opts.reader, text, allocator, opts)
@@ -79,8 +82,16 @@ compile_text :: proc(src: []u8, opts := Options{}, allocator := context.allocato
 		delete(text, allocator)
 		return nil, read_error("schema", "failed to read schema text", terr, allocator)
 	}
-	doc.flags += {.Owns_Src}
-	return compile_owned_document(doc, tape.ROOT, opts, allocator)
+	c, oerr := compile_owned_document(doc, tape.ROOT, opts, allocator)
+	if c != nil {
+		if !tape.adopt_src(&c.doc, text) {
+			tape.clear_borrowed_archive(&c.doc, text)
+			delete(text, allocator)
+		}
+		return c, oerr
+	}
+	delete(text, allocator)
+	return nil, oerr
 }
 
 // Compiles the schema at `node` of `doc`, taking `doc`: the handle destroys it, also when the compile fails.
@@ -184,7 +195,7 @@ asserting :: proc(d: ^rules.Description, on: bool, allocator: runtime.Allocator,
 	out.nodes, err = slice.clone_to_dynamic(d.nodes[:], allocator)
 	if err != nil || len(out.nodes) < len(d.nodes) { out.nodes = nil; return out, false }
 	for &n in out.nodes {
-		if on { n.rules.assert_format ||= !n.rules.format_foreign }
+		if on && n.rules.format != "" { n.rules.assert_format ||= !n.rules.format_foreign }
 		if skip_formats != {} && n.rules.assert_format && rules.format_of(n.rules.format) in skip_formats {
 			n.rules.assert_format = false
 		}

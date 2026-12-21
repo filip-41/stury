@@ -107,8 +107,8 @@ FORMAT_DRAFTS := [rules.String_Format]Draft {
 	.Json_Pointer          = .D06,
 	.Relative_Json_Pointer = .D07,
 	.Regex                 = .D07,
-	.Local_Time            = .D2020_12,
-	.Local_Date_Time       = .D2020_12,
+	.Local_Time            = .D2020_12, // stury extension (not in standard JSON Schema)
+	.Local_Date_Time       = .D2020_12, // stury extension (not in standard JSON Schema)
 }
 
 // The keywords of every draft, each spelled once. `.None` is a name no draft knows.
@@ -178,6 +178,7 @@ Keyword :: enum u8 {
 	Deprecated,
 	Content_Encoding,
 	Content_Media_Type,
+	Content_Schema,
 }
 
 
@@ -256,6 +257,7 @@ KEYWORDS := [Keyword]Row {
 	.Deprecated = {"deprecated", .Meta, .D2019_09, .D2020_12},
 	.Content_Encoding = {"contentEncoding", .Meta, .D07, .D2020_12},
 	.Content_Media_Type = {"contentMediaType", .Meta, .D07, .D2020_12},
+	.Content_Schema = {"contentSchema", .Meta, .D2019_09, .D2020_12},
 }
 
 // Open-addressed table of keywords hashed by the length, first, last and middle bytes.
@@ -293,6 +295,7 @@ KEYWORD_SLOTS := [128]Keyword {
 	57 = .Min_Properties,
 	58 = .Format,
 	59 = .Enum,
+	60 = .Content_Schema,
 	61 = .Max_Items,
 	62 = .Min_Items,
 	63 = .Read_Only,
@@ -331,7 +334,7 @@ is_known_keyword :: proc "contextless" (name: string, draft := Draft.D2020_12) -
 	if kw := keyword_of(name); kw != .None {
 		return keyword_in(kw, draft, ALL_VOCABS)
 	}
-	return name == "contentSchema" && draft >= .D2019_09
+	return false
 }
 
 // The keyword spelled `name` in some draft, or `.None`.

@@ -63,7 +63,7 @@ group3_reflow_alias_unsharing :: proc(t: ^testing.T) {
 		_, serr := edit.set_path(ov, path_steps("a.k"), edit.val_int(77))
 		testing.expect_value(t, serr, nil)
 	}
-	testkit.expect_edit_refusal(t, yaml_ops(), src, edit_ak, .Alias_Unshare, .Alias_Edit_Requires_Reflow)
+	testkit.expect_edit_refusal(t, yaml_ops(), src, edit_ak, .Alias_Unshare, .Anchor_Edit_Requires_Reflow)
 	if res, ok := expect_yaml_edit_parity(t, src, "a: {k: 77, m: 2}\nb: {k: 1, m: 2}\nc: {k: 1, m: 2}\n", edit_ak, opts = {reflow = true}, label = "unshare anchor edit"); ok {
 		defer edit.destroy_commit_result(&res)
 		testing.expect(t, len(res.rewritten) > 0 && strings.contains(string(res.bytes), "c: *x\n"), string(res.bytes))
@@ -134,7 +134,7 @@ group3_reflow_merge_key_override_and_expansion :: proc(t: ^testing.T) {
 	set_bx100 :: proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
 		_, _ = edit.set_path(ov, path_steps("base.x"), edit.val_int(100))
 	}
-	testkit.expect_edit_refusal(t, yaml_ops(.Yaml_Merge), s5, set_bx100, .Alias_Unshare, .Alias_Edit_Requires_Reflow)
+	testkit.expect_edit_refusal(t, yaml_ops(.Yaml_Merge), s5, set_bx100, .Alias_Unshare, .Anchor_Edit_Requires_Reflow)
 	if res, ok := expect_yaml_edit_parity(t, s5, "base: {x: 100, y: 2}\nchild: {y: 9, x: 1}\n", set_bx100, .Yaml_Merge, {reflow = true}, label = "merge base unshare"); ok {
 		edit.destroy_commit_result(&res)
 	}
@@ -328,7 +328,7 @@ edit_anchors_in_place_propagates_to_aliases_and_merges :: proc(t: ^testing.T) {
 		_, e2 := edit.set_path(ov, path_steps("base.z"), edit.val_int(3))
 		testing.expect(t, e1 == nil && e2 == nil && edit.del_path(ov, path_steps("base.y")) == nil)
 	}
-	testkit.expect_edit_refusal(t, yaml_ops(), s1, mut_base, .Alias_Unshare, .Alias_Edit_Requires_Reflow)
+	testkit.expect_edit_refusal(t, yaml_ops(), s1, mut_base, .Alias_Unshare, .Anchor_Edit_Requires_Reflow)
 	if d_out, res, ok := testkit.run_edit_doc(t, yaml_ops(), s1, mut_base, {edit_anchors = true}); ok {
 		defer tape.destroy(&d_out)
 		defer edit.destroy_commit_result(&res)

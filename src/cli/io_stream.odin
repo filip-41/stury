@@ -6,10 +6,11 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "stury:engine"
+import "stury:lib/base/spell"
 
 @(private)
 has_utf8_bom :: #force_inline proc "contextless" (b: []u8) -> bool {
-	return len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF
+	return spell.bom_length(b) > 0
 }
 
 @(private)
@@ -614,7 +615,7 @@ byte_stream_decompress_if_needed :: proc(
 		max_output_bytes = effective_transcode_limit(max_memory, opts),
 	}
 	call_enc := engine.Encoding.Utf_8 if (is_raw && enc == .Auto && bom_len == 0) else enc
-	out, detected, owned, terr := engine.maybe_transcode_to_utf8(raw, nil if is_raw else eff_spec, call_enc, topts, bs.alloc)
+	out, detected, owned, _, terr := engine.maybe_transcode_to_utf8(raw, nil if is_raw else eff_spec, call_enc, topts, bs.alloc)
 	if terr.kind != .None {
 		report_transcode_error(disp, enc, detected, terr, stderr_w)
 		return false, true

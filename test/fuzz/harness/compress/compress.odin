@@ -7,7 +7,6 @@ import "core:io"
 import "core:slice"
 import fc "fuzz:harness/common"
 import "stury:engine"
-import "stury:lib/base/bzip2"
 
 // Multi-codec decompression/compression (`bzip2`, `gzip`, `zlib`, `lz4`, `xz`, `zstd`),
 // `engine.maybe_decompress`, and `engine.detect_format`.
@@ -43,24 +42,10 @@ run_compress :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 
 	mode := flags & 0x07
 	switch mode {
-	case 0:
-		bopts := bzip2.Options{
-			max_output_size      = max_out,
-			max_ratio            = 64 if (flags & 0x40) != 0 else 0,
-			enforce_output_limit = true,
-		}
-		if out, err := bzip2.decompress(src, bopts, alloc); err == .None {
-			if u64(len(out)) > max_out {
-				delete(out, alloc)
-				fc.fuzz_abort("bzip2.decompress exceeded max_output_size (%d > %d)", len(out), max_out)
-			}
-			delete(out, alloc)
-		}
-
-	case 1, 2, 3, 4, 5:
+	case 0, 1, 2, 3, 4, 5:
 		if (flags2 & 0x01) == 0 {
-			kinds := [5]engine.Compression_Kind{.Gzip, .Zlib, .Lz4, .Xz, .Bzip2}
-			kind := kinds[mode - 1]
+			kinds := [6]engine.Compression_Kind{.Bzip2, .Gzip, .Zlib, .Lz4, .Xz, .Bzip2}
+			kind := kinds[mode]
 			buf := make([dynamic]u8, alloc)
 			defer delete(buf)
 			if derr := engine.decompress_into(&buf, kind, src, dopts, alloc); derr == .None {

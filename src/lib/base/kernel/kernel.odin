@@ -129,6 +129,26 @@ load_block :: #force_inline proc "contextless" (src: []u8, lo: int) -> Block {
 
 // Unaligned loads/stores; callers guarantee the bytes at `p` are readable/writable.
 
+SWAR_ONES :: u64(0x0101_0101_0101_0101)
+SWAR_HIGH :: u64(0x8080_8080_8080_8080)
+
+// Non-zero when any byte in `w` is 0x00 (bitwise-OR-able across checks).
+@(require_results)
+swar_has_zero :: #force_inline proc "contextless" (w: u64) -> u64 {
+	return (w - SWAR_ONES) &~ w & SWAR_HIGH
+}
+
+@(require_results)
+swar_has_byte :: #force_inline proc "contextless" (w: u64, c: u8) -> bool {
+	return swar_has_zero(w ~ (SWAR_ONES * u64(c))) != 0
+}
+
+// True when any byte in `w` is strictly less than `limit` (`limit <= 128`).
+@(require_results)
+swar_has_less :: #force_inline proc "contextless" (w: u64, limit: u8) -> bool {
+	return (w - (SWAR_ONES * u64(limit))) &~ w & SWAR_HIGH != 0
+}
+
 @(require_results)
 load16 :: #force_inline proc "contextless" (p: [^]u8) -> V {
 	return intrinsics.unaligned_load((^V)(p))

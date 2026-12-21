@@ -27,13 +27,15 @@ compile_dtd :: proc(
 		return {}, perr
 	}
 
-	non_pcdata := 0
+	non_pcdata, est_nodes := 0, 16
 	for el in parsed.elements {
 		if el.kind != .Pcdata { non_pcdata += 1 }
+		if el.kind != .Pcdata || el.name in parsed.attlist_span { est_nodes += 1 }
 	}
-	att_elems := len(parsed.attlist_span)
-	est_nodes := max(16, min(non_pcdata + len(parsed.all_attrs) + 16, 4096))
-	est_objs := non_pcdata + att_elems + 4
+	for a in parsed.all_attrs {
+		if a.has_fixed || a.has_default || a.kind == .Notation || a.kind == .Enumeration { est_nodes += 1 }
+	}
+	est_objs := non_pcdata + len(parsed.attlist_span) + 4
 	d, derr := session_init_desc(&sess, est_nodes, est_objs)
 	if derr.kind != .None {
 		return {}, derr
@@ -46,7 +48,6 @@ compile_dtd :: proc(
 	c := Dtd_Compiler{
 		src         = src,
 		schema      = &parsed,
-		opts        = opts,
 		elem_nodes  = make([]rules.Node_Index, len(parsed.elements), sess.scratch),
 		elem_done   = make([]bool, len(parsed.elements), sess.scratch),
 		pcdata_node = rules.NONE,
@@ -59,7 +60,7 @@ compile_dtd :: proc(
 	for &v in c.elem_nodes { v = rules.NONE }
 	for &v in c.attr_kind_nodes { v = rules.NONE }
 
-	root_idx := dc_select_root(&c)
+	root_idx, rc := dc_select_root(&c)
 	if root_idx < 0 || db_failed(&c.b) {
 		return {}, db_final_error(&c.b)
 	}
@@ -69,8 +70,8 @@ compile_dtd :: proc(
 		return {}, db_final_error(&c.b)
 	}
 	db_add_root(&c.b, root_el.name, root_el_node)
-	d.root = root_el_node if opts.unwrap_root else db_wrap_root(&c.b, root_el.name, root_el_node)
-	db_finish_xml_ext(&c.b, "", root_el.name, 1)
+	d.root = db_wrap_root(&c.b, root_el.name, root_el_node)
+	db_finish_xml_ext(&c.b, "", root_el.name, rc)
 	if db_failed(&c.b) {
 		return {}, db_final_error(&c.b)
 	}
@@ -85,7 +86,6 @@ Dtd_Compiler :: struct {
 	b:               Desc_Builder,
 	src:             []u8,
 	schema:          ^Dtd_Schema,
-	opts:            Compile_Options,
 	elem_nodes:      []rules.Node_Index,
 	elem_done:       []bool,
 	attr_kind_nodes: [Dtd_Attr_Kind]rules.Node_Index,
@@ -100,18 +100,51 @@ dc_fail :: proc(c: ^Dtd_Compiler, kind: Error_Kind, msg: string, off: u64, name 
 }
 
 @(private = "file")
-dc_select_root :: proc(c: ^Dtd_Compiler) -> int {
+dc_mark_referenced :: proc(c: ^Dtd_Compiler, p: ^Compiled_Particle, referenced: []bool, self_idx, depth: int) {
+	if p == nil { return }
+	#partial switch p.kind {
+	case .Elem:
+		if cidx, ok := c.schema.elem_map[p.name]; ok && cidx != self_idx { referenced[cidx] = true }
+	case .Seq, .Choice:
+		if !db_check_depth(&c.b, depth) { return }
+		for i in 0 ..< len(p.children) {
+			kid := &p.children[i]
+			if kid.kind == .Elem {
+				if cidx, ok := c.schema.elem_map[kid.name]; ok && cidx != self_idx { referenced[cidx] = true }
+			} else {
+				dc_mark_referenced(c, kid, referenced, self_idx, depth + 1)
+			}
+		}
+	}
+}
+
+@(private = "file")
+dc_select_root :: proc(c: ^Dtd_Compiler) -> (idx, candidates: int) {
 	if len(c.schema.elements) == 0 {
 		dc_fail(c, .No_Schema, "no <!ELEMENT> declaration found in DTD", 0)
-		return -1
+		return -1, 0
 	}
-	want := c.opts.root_element if c.opts.root_element != "" else c.schema.doctype_root
-	if want != "" {
-		if idx, ok := c.schema.elem_map[want]; ok { return idx }
+	if want := c.schema.doctype_root; want != "" {
+		if i, ok := c.schema.elem_map[want]; ok { return i, 1 }
 		dc_fail(c, .No_Schema, "requested root element not declared in DTD", 0, want)
-		return -1
+		return -1, 0
 	}
-	return 0
+	if len(c.schema.elements) == 1 { return 0, 1 }
+	referenced := make([]bool, len(c.schema.elements), c.b.scratch)
+	if referenced == nil { db_note_alloc_fail(&c.b); return -1, 0 }
+	for el, i in c.schema.elements {
+		for cname in el.mixed_names {
+			if cidx, ok := c.schema.elem_map[cname]; ok && cidx != i { referenced[cidx] = true }
+		}
+		if el.model != nil { dc_mark_referenced(c, el.model, referenced, i, 0) }
+	}
+	if db_failed(&c.b) { return -1, 0 }
+	unref_idx, unref_count := -1, 0
+	for ref, i in referenced {
+		if !ref { unref_idx = i; unref_count += 1 }
+	}
+	if unref_count == 1 { return unref_idx, 1 }
+	return 0, unref_count if unref_count > 1 else len(c.schema.elements)
 }
 
 @(private = "file")
@@ -155,10 +188,10 @@ dc_compile_element :: proc(c: ^Dtd_Compiler, idx: int, depth: int) -> rules.Node
 		_ = build_content_object(&c.b, nil, false, false, el.name, "", slot)
 
 	case .Any:
-		c.b.d.nodes[slot] = {kinds = rules.EVERY_KIND, array = -1, object = -1, title = db_keep(&c.b, el.name)}
+		c.b.d.nodes[slot] = {kinds = rules.EVERY_KIND, array = -1, object = -1, title = c.b.d.names[slot]}
 
 	case .Pcdata:
-		c.b.d.nodes[slot] = {kinds = {.String, .Null}, array = -1, object = -1, title = db_keep(&c.b, el.name)}
+		c.b.d.nodes[slot] = {kinds = {.String, .Null}, array = -1, object = -1, title = c.b.d.names[slot]}
 
 	case .Mixed:
 		kids, kerr := make([]Compiled_Particle, len(el.mixed_names), c.b.scratch)
@@ -177,7 +210,7 @@ dc_compile_element :: proc(c: ^Dtd_Compiler, idx: int, depth: int) -> rules.Node
 		_ = build_content_object(&c.b, &root_cp, true, false, el.name, "", slot)
 
 	case .Children:
-		if el.model != nil && !dc_resolve_particle(c, el.model, depth + 1) {
+		if el.model != nil && !dc_resolve_particle(c, el.model, depth, 0) {
 			return rules.NONE
 		}
 		_ = build_content_object(&c.b, el.model, false, false, el.name, "", slot)
@@ -191,8 +224,8 @@ dc_compile_element :: proc(c: ^Dtd_Compiler, idx: int, depth: int) -> rules.Node
 
 // Resolves `.Elem` child `Node_Index`es directly in-place on `Compiled_Particle` trees built by `dtd_parse`.
 @(private = "file")
-dc_resolve_particle :: proc(c: ^Dtd_Compiler, p: ^Compiled_Particle, depth: int) -> bool {
-	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return false }
+dc_resolve_particle :: proc(c: ^Dtd_Compiler, p: ^Compiled_Particle, elem_depth, group_depth: int) -> bool {
+	if !db_check_depth(&c.b, group_depth) || !db_charge_step(&c.b) { return false }
 	#partial switch p.kind {
 	case .Elem:
 		cidx, found := c.schema.elem_map[p.name]
@@ -200,25 +233,15 @@ dc_resolve_particle :: proc(c: ^Dtd_Compiler, p: ^Compiled_Particle, depth: int)
 			dc_fail(c, .Unresolved_Ref, "undeclared child element in DTD content model", p.offset, p.name)
 			return false
 		}
-		p.node = dc_compile_element(c, cidx, depth + 1)
+		p.node = dc_compile_element(c, cidx, elem_depth + 1)
 		return !db_failed(&c.b)
 	case .Seq, .Choice:
 		for i in 0 ..< len(p.children) {
-			if !dc_resolve_particle(c, &p.children[i], depth + 1) { return false }
+			if !dc_resolve_particle(c, &p.children[i], elem_depth, group_depth + 1) { return false }
 		}
 		return true
 	}
 	return true
-}
-
-@(private = "file")
-dtd_id_role :: proc "contextless" (kind: Dtd_Attr_Kind) -> rules.Xml_Id_Role {
-	#partial switch kind {
-	case .Id:     return .Id
-	case .Idref:  return .Idref
-	case .Idrefs: return .Idrefs
-	}
-	return .None
 }
 
 @(private = "file")
@@ -228,19 +251,34 @@ dc_compile_attrs :: proc(c: ^Dtd_Compiler, elem_name: string) -> []rules.Member 
 	out := make([dynamic]rules.Member, 0, 4, c.b.scratch)
 	for cur := span[0]; cur >= 0; cur = c.schema.all_attrs[cur].next {
 		a := c.schema.all_attrs[cur]
-		pat := DTD_ATTR_PATTERNS[a.kind]
-
+		if a.kind == .Id && (a.has_default || a.has_fixed) {
+			dc_fail(c, .Syntax, "ID attribute cannot have a default or #FIXED value", 0, a.name)
+			return nil
+		}
+		if a.kind == .Notation {
+			for ev in a.enum_values {
+				if ev not_in c.schema.notations {
+					dc_fail(c, .Unresolved_Ref, "undeclared notation in NOTATION attribute", 0, ev)
+					return nil
+				}
+			}
+		}
+		if (a.has_default && !dp_valid_attr_value(c.schema, a, a.default_val)) ||
+			(a.has_fixed && !dp_valid_attr_value(c.schema, a, a.fixed_val)) {
+			dc_fail(c, .Syntax, "invalid default or #FIXED value for DTD attribute type", 0, a.name)
+			return nil
+		}
+		info := DTD_ATTR_INFO[a.kind]
 		nid: rules.Node_Index
-		id_role := dtd_id_role(a.kind)
 		if !a.has_fixed && !a.has_default && a.kind != .Notation && a.kind != .Enumeration {
 			nid = c.attr_kind_nodes[a.kind]
 			if nid == rules.NONE {
-				nid = db_scalar(&c.b, rules.Node{kinds = {.String}, xml_id_role = id_role, rules = {pattern = pat}})
+				nid = db_scalar(&c.b, rules.Node{kinds = {.String}, xml_id_role = info.id_role, rules = {pattern = info.pattern}})
 				if db_failed(&c.b) { return nil }
 				c.attr_kind_nodes[a.kind] = nid
 			}
 		} else {
-			n := rules.Node{kinds = {.String}, xml_id_role = id_role, array = -1, object = -1, rules = {pattern = pat}}
+			n := rules.Node{kinds = {.String}, xml_id_role = info.id_role, array = -1, object = -1, rules = {pattern = info.pattern}}
 			if (a.kind == .Notation || a.kind == .Enumeration) && len(a.enum_values) > 0 {
 				vals, verr := make([]rules.Value, len(a.enum_values), c.b.allocator)
 				if verr != nil { db_note_alloc_fail(&c.b); return nil }

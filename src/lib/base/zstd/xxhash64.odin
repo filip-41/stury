@@ -79,6 +79,12 @@ xxh64_finalize :: #force_inline proc "contextless" (h_in: u64, p: [^]u8, n: int)
 	return u32(h)
 }
 
+@(private = "file")
+xxh64_seed :: #force_inline proc "contextless" () -> (u64, u64, u64, u64) {
+	p1 := XXH64_PRIME1
+	return p1 + XXH64_PRIME2, XXH64_PRIME2, 0, u64(0) - p1
+}
+
 @(require_results)
 xxh64_checksum32 :: proc "contextless" (data: []u8) -> u32 #no_bounds_check {
 	n := len(data)
@@ -87,13 +93,8 @@ xxh64_checksum32 :: proc "contextless" (data: []u8) -> u32 #no_bounds_check {
 	h: u64
 
 	if n >= 32 {
-		p1 := XXH64_PRIME1
-		v1 := p1 + XXH64_PRIME2
-		v2 := XXH64_PRIME2
-		v3 := u64(0)
-		v4 := u64(0) - p1
-		limit := n - 32
-		for i <= limit {
+		v1, v2, v3, v4 := xxh64_seed()
+		for rem := n; rem >= 32; rem -= 32 {
 			v1, v2, v3, v4 = xxh64_stripe(v1, v2, v3, v4, p[i:])
 			i += 32
 		}
@@ -113,12 +114,8 @@ XXH64_State :: struct {
 }
 
 xxh64_init :: proc "contextless" (s: ^XXH64_State) {
-	p1 := XXH64_PRIME1
 	s.total_len = 0
-	s.v1 = p1 + XXH64_PRIME2
-	s.v2 = XXH64_PRIME2
-	s.v3 = 0
-	s.v4 = u64(0) - p1
+	s.v1, s.v2, s.v3, s.v4 = xxh64_seed()
 	s.mem_len = 0
 }
 
@@ -145,10 +142,9 @@ xxh64_update :: proc "contextless" (s: ^XXH64_State, data: []u8) #no_bounds_chec
 		s.mem_len = 0
 	}
 
-	if n - i >= 32 {
+	if rem := n - i; rem >= 32 {
 		v1, v2, v3, v4 := s.v1, s.v2, s.v3, s.v4
-		limit := n - 32
-		for i <= limit {
+		for ; rem >= 32; rem -= 32 {
 			v1, v2, v3, v4 = xxh64_stripe(v1, v2, v3, v4, p[i:])
 			i += 32
 		}

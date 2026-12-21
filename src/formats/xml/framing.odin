@@ -331,13 +331,17 @@ declaration :: proc "contextless" (q, end: [^]u8, has_bom := false, more := fals
 				return p, .Bad_Char, .Declaration, false, false, false, false
 			}
 		}
-		if !utf8_label(enc_label) {
-			if !has_bom && us_ascii_label(enc_label) && bytes_all_ascii(after_encoding, end) {
+		if !spell.ascii_eq_fold(enc_label, "utf-8") {
+			if !has_bom && spell.ascii_eq_fold(enc_label, "us-ascii") && bytes_all_ascii(after_encoding, end) {
 				ascii_enc = true
 			} else if !has_bom && transcoded && transcoded_label(enc_label) && utf8_valid_maybe_truncated(after_encoding, end, more) {
 				declared_enc = true
-			} else if !has_bom && !transcoded && single_byte_label(enc_label) && bytes_all_ascii(after_encoding, end) {
-				ascii_enc = true
+			} else if !has_bom && !transcoded && bytes_all_ascii(after_encoding, end) {
+				if _, sb := single_byte_encoding(enc_label); sb {
+					ascii_enc = true
+				} else {
+					return p, .Bad_Char, .Encoding, false, false, false, false
+				}
 			} else {
 				return p, .Bad_Char, .Encoding, false, false, false, false
 			}
@@ -365,33 +369,17 @@ declaration :: proc "contextless" (q, end: [^]u8, has_bom := false, more := fals
 }
 
 @(private = "file")
-utf8_label :: proc "contextless" (label: string) -> bool {
-	if len(label) != 5 {
-		return false
-	}
-	return label[0] | 0x20 == 'u' && label[1] | 0x20 == 't' && label[2] | 0x20 == 'f' && label[3] == '-' && label[4] == '8'
-}
-
-@(private = "file")
-us_ascii_label :: proc "contextless" (label: string) -> bool {
-	if len(label) != 8 {
-		return false
-	}
-	return label[0] | 0x20 == 'u' && label[1] | 0x20 == 's' && label[2] == '-' &&
-		label[3] | 0x20 == 'a' && label[4] | 0x20 == 's' && label[5] | 0x20 == 'c' &&
-		label[6] | 0x20 == 'i' && label[7] | 0x20 == 'i'
-}
-
-@(private = "file")
 transcoded_label :: proc "contextless" (label: string) -> bool {
 	enc, ok := encoding.parse_encoding(label)
 	return ok && enc != .Auto && enc != .Utf_8
 }
 
 @(private = "file")
-single_byte_label :: proc "contextless" (label: string) -> bool {
-	enc, ok := encoding.parse_encoding(label)
-	return ok && (enc == .Latin1 || enc == .Windows_1252)
+single_byte_encoding :: proc "contextless" (label: string) -> (enc: encoding.Encoding, ok: bool) {
+	if parsed, pok := encoding.parse_encoding(label); pok && (parsed == .Latin1 || parsed == .Windows_1252) {
+		return parsed, true
+	}
+	return .Auto, false
 }
 
 @(private = "file")
@@ -500,8 +488,5 @@ declared_encoding :: proc "contextless" (src: []u8) -> (enc: encoding.Encoding, 
 	if !efound {
 		return .Auto, false
 	}
-	if parsed, pok := encoding.parse_encoding(enc_label); pok && (parsed == .Latin1 || parsed == .Windows_1252) {
-		return parsed, true
-	}
-	return .Auto, false
+	return single_byte_encoding(enc_label)
 }

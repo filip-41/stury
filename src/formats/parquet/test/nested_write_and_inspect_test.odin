@@ -1142,7 +1142,8 @@ parquet_key_value_metadata_roundtrip :: proc(t: ^testing.T) {
 	// 4. `stream_writer_begin_inferred` refuses non-empty `key_value_metadata` (`ok=false, err=nil`) for buffered fallback.
 	acc: ops_write.Columnar_Accum
 	parquet.schema_accum_init(&acc, a)
-	testing.expect_value(t, parquet.schema_accum_add(&acc, &jdoc, tape.ROOT), true)
+	aok, aerr := parquet.schema_accum_add(&acc, &jdoc, tape.ROOT)
+	testing.expect(t, aok && aerr == nil)
 	sc := parquet.schema_accum_finish(&acc)
 	defer parquet.destroy_stream_schema(&sc)
 	sbuf: bytes.Buffer

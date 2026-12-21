@@ -123,12 +123,48 @@ is_digit :: proc "contextless" (c: u8) -> bool {
 
 @(private = "file")
 hex_val :: proc "contextless" (c: u8) -> (u32, bool) {
-	switch c {
-	case '0' ..= '9': return u32(c - '0'), true
-	case 'a' ..= 'f': return u32(c - 'a' + 10), true
-	case 'A' ..= 'F': return u32(c - 'A' + 10), true
+	v := spell.HEX_NIBBLE[c]
+	return u32(v), v != 0xFF
+}
+
+// Scans a single- or double-quoted PEG string literal starting at `src[start]` (handling `\` escapes and `''`).
+// Returns `(end_pos, true)` pointing just past the closing quote, or `(i, false)` on EOF / trailing backslash.
+scan_string_literal :: proc "contextless" (src: string, start: int) -> (end_pos: int, ok: bool) {
+	n := len(src)
+	quote := src[start]
+	i := start + 1
+	for i < n {
+		ch := src[i]
+		if ch == '\\' {
+			if i + 1 >= n { break }
+			i += 2
+			continue
+		}
+		if ch == quote {
+			if quote == '\'' && i + 1 < n && src[i + 1] == '\'' { i += 2; continue }
+			return i + 1, true
+		}
+		i += 1
 	}
-	return 0, false
+	return i, false
+}
+
+// Scans a PEG `[...]` character class starting at `src[start]` (handling leading `^` and `\` escapes).
+// Returns `(end_pos, true)` pointing just past `]`, or `(i, false)` on EOF / trailing backslash.
+scan_class_literal :: proc "contextless" (src: string, start: int) -> (end_pos: int, ok: bool) {
+	n := len(src)
+	i := start + 1
+	if i < n && src[i] == '^' { i += 1 }
+	for i < n {
+		if src[i] == '\\' {
+			if i + 1 >= n { break }
+			i += 2
+			continue
+		}
+		if src[i] == ']' { return i + 1, true }
+		i += 1
+	}
+	return i, false
 }
 
 // Skips a POSIX bracket expression (`[:...:]`, `[....]`, `[=...=]`) inside a regex `[...]` class.
@@ -291,7 +327,7 @@ scan_regex_body :: proc "contextless" (src: string, start: int, init_extend, sto
 				case 'R':
 					if i + 3 < n && src[i + 3] == ')' { r.uses_rec0 = true }
 				case '0' ..= '9', '-', '+', 'i', 'm', 's', 'x':
-					if (c2 >= '0' && c2 <= '9') || ((c2 == '-' || c2 == '+') && i + 3 < n && src[i + 3] >= '0' && src[i + 3] <= '9') {
+					if (c2 >= '0' && c2 <= '9') || (c2 == '-' && i + 3 < n && src[i + 3] >= '0' && src[i + 3] <= '9') {
 						if regex_is_call0(src, i + 2, ')', opened_groups) { r.uses_rec0 = true }
 					} else if c2 != '+' {
 						j, neg, new_ext := i + 2, false, extend
@@ -398,38 +434,20 @@ lex_next :: proc(p: ^Parser) -> Token {
 		if src[start:i] == "%skip" { return Token{kind = .Kw_Skip, lo = start, hi = i, spaced = spaced} }
 		return Token{kind = .Error, lo = start, hi = i, spaced = spaced, err = "unknown PEG directive (only '%skip' is supported)"}
 	case '\'', '"':
-		quote := c
-		for i += 1; i < n; {
-			ch := src[i]
-			if ch == '\\' {
-				if i + 1 >= n { break }
-				i += 2
-				continue
-			}
-			if ch == quote {
-				if quote == '\'' && i + 1 < n && src[i + 1] == '\'' { i += 2; continue }
-				p.pos = i + 1
-				return Token{kind = .String_Raw if quote == '\'' else .String_Esc, lo = start, hi = i + 1, spaced = spaced}
-			}
-			i += 1
+		end_pos, ok := scan_string_literal(src, start)
+		p.pos = end_pos
+		if ok {
+			return Token{kind = .String_Raw if c == '\'' else .String_Esc, lo = start, hi = end_pos, spaced = spaced}
 		}
-		p.pos = i
-		msg := "unterminated single-quoted string literal" if quote == '\'' else "unterminated double-quoted string literal"
-		return Token{kind = .Error, lo = start, hi = i, spaced = spaced, err = msg}
+		msg := "unterminated single-quoted string literal" if c == '\'' else "unterminated double-quoted string literal"
+		return Token{kind = .Error, lo = start, hi = end_pos, spaced = spaced, err = msg}
 	case '[':
-		i += 1
-		if i < n && src[i] == '^' { i += 1 }
-		for i < n {
-			if src[i] == '\\' {
-				if i + 1 >= n { break }
-				i += 2
-				continue
-			}
-			if src[i] == ']' { p.pos = i + 1; return Token{kind = .Char_Class, lo = start, hi = i + 1, spaced = spaced} }
-			i += 1
+		end_pos, ok := scan_class_literal(src, start)
+		p.pos = end_pos
+		if ok {
+			return Token{kind = .Char_Class, lo = start, hi = end_pos, spaced = spaced}
 		}
-		p.pos = i
-		return Token{kind = .Error, lo = start, hi = i, spaced = spaced, err = "unterminated character class"}
+		return Token{kind = .Error, lo = start, hi = end_pos, spaced = spaced, err = "unterminated character class"}
 	case '~':
 		if i + 2 >= n || src[i + 1] != 'r' || src[i + 2] != '/' {
 			p.pos = i + 1
@@ -845,28 +863,25 @@ parse_const_val :: proc(p: ^Parser) -> (val: Const_Val, ok: bool) {
 	#partial switch tok.kind {
 	case .String_Raw, .String_Esc:
 		s := decode_string(p, tok, p.out_alloc)
-		if p.has_err { return {}, false }
+		if p.has_err { return nil, false }
 		advance(p)
-		return Const_Val{kind = .String, str_val = s}, true
+		return s, true
 	case .Ident:
 		switch tok_text(p, tok) {
-		case "true":  advance(p); return Const_Val{kind = .Bool, bool_val = true}, true
-		case "false": advance(p); return Const_Val{kind = .Bool, bool_val = false}, true
-		case "null":  advance(p); return Const_Val{kind = .Null}, true
+		case "true":  advance(p); return true, true
+		case "false": advance(p); return false, true
+		case "null":  advance(p); return nil, true
 		}
 		fail_parse(p, tok.lo, "expected literal after '=' (string, number, true, false, or null)")
-		return {}, false
+		return nil, false
 	case .Number:
 		text := tok_text(p, tok)
 		num, nok := spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
-		if !nok || num.kind == .Wide { fail_parse(p, tok.lo, "invalid numeric literal in constant field"); return {}, false }
+		if !nok || num.kind == .Wide { fail_parse(p, tok.lo, "invalid numeric literal in constant field"); return nil, false }
 		advance(p)
-		if num.kind == .Int { return Const_Val{kind = .Int, int_val = i64(num.bits)}, true }
-		if num.kind == .Uint {
-			if num.bits <= u64(max(i64)) { return Const_Val{kind = .Int, int_val = i64(num.bits)}, true }
-			return Const_Val{kind = .Float, float_val = f64(num.bits)}, true
-		}
-		return Const_Val{kind = .Float, float_val = transmute(f64)num.bits}, true
+		if num.kind == .Int { return i64(num.bits), true }
+		if num.kind == .Uint { return num.bits, true }
+		return transmute(f64)num.bits, true
 	}
 	fail_parse(p, tok.lo, "expected literal after '='")
 	return {}, false

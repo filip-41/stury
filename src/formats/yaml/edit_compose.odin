@@ -47,7 +47,7 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 			if cx.dead[bn] { continue }
 			if .Alias in cx.flags[bn] && n.state != .Replaced && alias_has_interior_edit(cx, u32(bn), n) {
 				if !cx.opts.reflow {
-					return edit.refuse(.Alias_Edit_Requires_Reflow, "editing through a YAML alias requires reflow", bn, cx.lo[bn])
+					return edit.refuse(.Alias_Edit_Requires_Reflow, "editing through a YAML alias requires reflow", cx.lo[bn])
 				}
 				aname := alias_target_name(cx, u32(bn))
 				apath := yaml_node_path(cx, u32(bn)) or_return
@@ -62,8 +62,9 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 				} else if cx.opts.reflow {
 					unshare_anchor(cx, u32(bn), strip_source = !renames_anchor) or_return
 				} else {
+					kind: edit.Refusal_Kind = .Alias_Edit_Requires_Reflow if breaks else .Anchor_Edit_Requires_Reflow
 					detail := "removing or renaming an anchored node's anchor with live aliases requires reflow" if breaks else "editing an anchored node with live aliases requires reflow"
-					return edit.refuse(.Alias_Edit_Requires_Reflow, detail, bn, cx.lo[bn])
+					return edit.refuse(kind, detail, cx.lo[bn])
 				}
 			}
 			if merge_of_node(cx, u32(bn)) >= 0 {
@@ -90,7 +91,7 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 						}
 					}
 					if !own_only {
-						return edit.refuse(.Alias_Edit_Requires_Reflow, "editing a YAML mapping with active merge keys (<<) requires reflow", bn, cx.lo[bn])
+						return edit.refuse(.Alias_Edit_Requires_Reflow, "editing a YAML mapping with active merge keys (<<) requires reflow", cx.lo[bn])
 					}
 					apply_merge_mapping(cx, h, n, u32(bn), &stack) or_return
 					continue
@@ -108,9 +109,9 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 			}
 			switch frozen_of(cx, u32(bn)) {
 			case .None:
-			case .Merged:   return edit.refuse(.Alias_Edit_Requires_Reflow, "cannot edit a document with active YAML merge keys (<<) without reflow", bn, cx.lo[bn])
-			case .Aliased:  return edit.refuse(.Alias_Edit_Requires_Reflow, "node is inside an alias expansion; requires reflow to unshare", bn, cx.lo[bn])
-			case .Anchored: return edit.refuse(.Alias_Edit_Requires_Reflow, "node has a live alias referencing its anchor; requires reflow to unshare", bn, cx.lo[bn])
+			case .Merged:   return edit.refuse(.Alias_Edit_Requires_Reflow, "cannot edit a document with active YAML merge keys (<<) without reflow", cx.lo[bn])
+			case .Aliased:  return edit.refuse(.Alias_Edit_Requires_Reflow, "node is inside an alias expansion; requires reflow to unshare", cx.lo[bn])
+			case .Anchored: return edit.refuse(.Alias_Edit_Requires_Reflow, "node has a live alias referencing its anchor; requires reflow to unshare", cx.lo[bn])
 			}
 		}
 
@@ -129,7 +130,7 @@ compose_walk :: proc(cx: ^Cx, root: Handle) -> Edit_Error {
 
 		if has_base && cx.doc.nodes[bn].kind == .Object {
 			if has_edited_duplicate_key(cx, n) or_return {
-				if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "editing duplicated YAML mapping key requires reflow", bn, cx.lo[bn]) }
+				if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "editing duplicated YAML mapping key requires reflow", cx.lo[bn]) }
 				emit_yaml_reflow(cx, h, u32(bn)) or_return
 				continue
 			}
@@ -194,15 +195,15 @@ apply_key_replace :: proc(cx: ^Cx, k: u32, n: ^edit.Edit_Node) -> Edit_Error {
 				for cx.parent[anc] != NIL && frozen_of(cx, cx.parent[anc]) == .Anchored { anc = cx.parent[anc] }
 				unshare_anchor(cx, anc) or_return
 			} else {
-				return edit.refuse(.Alias_Edit_Requires_Reflow, "renaming an anchored YAML key with live aliases requires reflow", tape.Node_Index(k))
+				return edit.refuse(.Anchor_Edit_Requires_Reflow, "renaming an anchored YAML key with live aliases requires reflow")
 			}
 		} else if !cx.opts.reflow {
-			return edit.refuse(.Alias_Edit_Requires_Reflow, "cannot rename aliased, anchored, or merged key without reflow", tape.Node_Index(k))
+			return edit.refuse(.Alias_Edit_Requires_Reflow, "cannot rename aliased, anchored, or merged key without reflow")
 		} else {
-			return edit.refuse(.Alias_Edit_Requires_Reflow, "cannot rename aliased or merged key directly", tape.Node_Index(k))
+			return edit.refuse(.Alias_Edit_Requires_Reflow, "cannot rename aliased or merged key directly")
 		}
 	}
-	if n.val.kind != .String && n.val.kind != .Raw { return edit.refuse(.Bad_Name, "YAML mapping key must be a string", tape.Node_Index(k)) }
+	if n.val.kind != .String && n.val.kind != .Raw { return edit.refuse(.Bad_Name, "YAML mapping key must be a string") }
 	return set_key(cx, k, n.val.text)
 }
 

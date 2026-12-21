@@ -164,7 +164,7 @@ vendored_meta_schemas_read_through_the_meta_reader :: proc(t: ^testing.T) {
 
 	// With no reader the vendored meta-schema stays unread, and its `$ref` is refused.
 	_, uerr := schema.compile_document(&doc)
-	testing.expect(t, uerr.kind != .None)
+	testing.expect_value(t, uerr.kind, schema.Error_Kind.Bad_Option)
 	schema.error_destroy(&uerr)
 
 	c, cerr := schema.compile_document(&doc, opts = {meta = reader()})
@@ -258,16 +258,6 @@ malformed_schema_text_is_reported_with_the_reader_error_and_place :: proc(t: ^te
 	testing.expect_value(t, lerr.kind, schema.Error_Kind.Parse)
 	_, loader_fault := lerr.tape_err.(tape.Fault)
 	testing.expect(t, loader_fault)
-}
-
-@(test)
-vendored_meta_schema_without_a_reader_names_the_missing_reader :: proc(t: ^testing.T) {
-	util.deadline(t)
-	doc := built(t, `{"$ref": "https://json-schema.org/draft/2020-12/schema"}`)
-	defer tape.destroy_document(&doc)
-	_, err := schema.compile_document(&doc)
-	defer schema.error_destroy(&err)
-	testing.expect_value(t, err.kind, schema.Error_Kind.Bad_Option)
 }
 
 @(test)
@@ -389,6 +379,25 @@ load_doc_empty_and_partial_documents_are_refused :: proc(t: ^testing.T) {
 	})
 	defer schema.error_destroy(&perr)
 	testing.expect_value(t, perr.kind, schema.Error_Kind.Unsupported)
+
+	// format = nil loader document honors dups = .First.
+	nil_fmt_loader :: proc(_: rawptr, uri: string, a: runtime.Allocator) -> (tape.Document, bool, bool, schema.Error) {
+		if uri != "vfs://nilfmt.json" { return {}, false, false, {} }
+		b, _ := mock.build_text(`{"type":"integer","type":"string"}`, nil, {}, a)
+		b.format = nil
+		return b, true, true, {}
+	}
+	c_dup := compile_or_fail(t, `{"$ref":"vfs://nilfmt.json"}`, {dups = .First, loader = {load_doc = nil_fmt_loader}})
+	defer schema.destroy(c_dup)
+	expect_valid(t, c_dup, `1`, true)
+	expect_valid(t, c_dup, `"x"`, false)
+
+	// each_document_id on GROUP_FMT returns the last $id.
+	gdoc := built(t, `{"$id":"https://e.com/first","$id":"https://e.com/last"}`, &mock.GROUP_FMT)
+	defer tape.destroy_document(&gdoc)
+	last_id: string
+	schema.each_document_id(&gdoc, .Default, 0, context.temp_allocator, &last_id, proc(u: rawptr, uri: string) { (^string)(u)^ = strings.clone(uri, context.temp_allocator) })
+	testing.expect_value(t, last_id, "https://e.com/last")
 }
 
 @(test)
@@ -460,10 +469,9 @@ skip_formats_exempts_selected_formats_under_format_assert :: proc(t: ^testing.T)
 	if c == nil { return }
 
 	// Bad email is allowed, valid uuid + date-time pass.
-	doc_ok, _ := mock.build_text(`{"email":"not-an-email","id":"550e8400-e29b-41d4-a716-446655440000","ts":"2026-01-02T03:04:05Z"}`)
+	doc_ok := built(t, `{"email":"not-an-email","id":"550e8400-e29b-41d4-a716-446655440000","ts":"2026-01-02T03:04:05Z"}`)
 	defer tape.destroy_document(&doc_ok)
-	r_ok := schema.check_document(c, &doc_ok); defer check.result_destroy(&r_ok)
-	testing.expect(t, r_ok.valid)
+	testing.expect(t, valid_document(c, &doc_ok))
 
 	// Bad uuid is still rejected.
 	doc_bad_uuid, _ := mock.build_text(`{"email":"not-an-email","id":"nope","ts":"2026-01-02T03:04:05Z"}`)

@@ -4,24 +4,21 @@ package schema
 import "base:runtime"
 import "core:slice"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
+import "stury:lib/ops/write"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
 // `file` is the name shown for the checked document. `truncated` marks `entries` as a prefix of the check's errors.
-// `invalid` forces `"valid": false` even when `entries` is empty (e.g. capped by `--max-errors`).
-// `schema` is the schema's document: with it an entry whose keyword path passes a `$ref` gets the location in the target.
 Report_Options :: struct {
 	file:      string,
 	truncated: bool,
-	invalid:   bool,
-	schema:    ^tape.Document,
 }
 
 // The report of `entries`, owned by the caller and freed with `tape.destroy_document`. It is `valid` exactly when
-// `entries` is empty, so a check that stopped early or ran out of memory reads as valid unless the caller passes what it
-// kept. The caller's `opts.file` is spelled with U+FFFD for each byte that is not UTF-8. Strings from a document hold valid UTF-8
-// and are written as they are.
+// `entries` is empty and `!opts.truncated`. `opts.file` and non-UTF-8 location/error strings are spelled with U+FFFD
+// for each byte that is not UTF-8; remaining write refusals return `.Unsupported`.
 @(require_results)
 write_basic_report :: proc(
 	entries: []check.Check_Error,
@@ -36,7 +33,7 @@ write_basic_report :: proc(
 	}
 	tw_open_object(&w)
 	if opts.file != "" { tw_key(&w, "file"); tw_text(&w, opts.file, allocator) }
-	tw_key(&w, "valid"); tw_bool(&w, len(entries) == 0 && !opts.invalid && !opts.truncated)
+	tw_key(&w, "valid"); tw_bool(&w, len(entries) == 0 && !opts.truncated)
 	if len(entries) > 0 {
 		tw_key(&w, "errors")
 		tw_open_array(&w)
@@ -44,21 +41,22 @@ write_basic_report :: proc(
 		for e in entries {
 			tw_open_object(&w)
 			tw_key(&w, "valid"); tw_bool(&w, false)
-			tw_key(&w, "keywordLocation"); tw_string(&w, e.keyword_location)
-			base, prefix, rest, owned_base, owned_steps, located := absolute_base(uri, bases, opts.schema, e.keyword_path, allocator)
-			if located {
-				if abs, err := absolute_location(base, prefix, rest, allocator); err == nil {
-					tw_key(&w, "absoluteKeywordLocation"); tw_string(&w, abs)
+			tw_key(&w, "keywordLocation"); tw_text(&w, e.keyword_location, allocator)
+			base, rest, owned_steps, located, berr := absolute_base(uri, bases, e.keyword_path, allocator)
+			if berr != nil {
+				tw_fail(&w, berr)
+			} else if located {
+				if abs, err := absolute_location(base, rest, allocator); err == nil {
+					tw_key(&w, "absoluteKeywordLocation"); tw_text(&w, abs, allocator)
 					delete(abs, allocator)
 				} else {
 					tw_fail(&w, err)
 				}
 			}
-			delete(owned_base, allocator)
 			delete(owned_steps, allocator)
-			tw_key(&w, "instanceLocation"); tw_string(&w, e.instance_location)
+			tw_key(&w, "instanceLocation"); tw_text(&w, e.instance_location, allocator)
 			if msg, owned_msg, err := check.error_message_buf(e, msg_buf[:], allocator); err == nil {
-				tw_key(&w, "error"); tw_string(&w, msg)
+				tw_key(&w, "error"); tw_text(&w, msg, allocator)
 				if owned_msg { delete(msg, allocator) }
 			} else {
 				tw_fail(&w, err)
@@ -70,18 +68,23 @@ write_basic_report :: proc(
 	if opts.truncated { tw_key(&w, "truncated"); tw_bool(&w, true) }
 	tw_close(&w)
 	out, err := tw_finish(&w)
-	if err != nil { return {}, make_error(.No_Memory, "", "out of memory", allocator = allocator) }
+	if err != nil {
+		if _, refused := err.(write.Refused); refused {
+			return {}, make_error(.Unsupported, "", "report could not be written", allocator = allocator)
+		}
+		return {}, make_error(.No_Memory, "", "out of memory", allocator = allocator)
+	}
 	return out, {}
 }
 
 // Re-export `check.error_message` for callers using the `schema` facade.
 error_message :: check.error_message
 
-// The document, the fragment so far and the steps below it that `steps` is located by, or false when it has no absolute
-// location. Follows embedded `$id`s and resolved `$ref` targets recorded in `bases` (including cross-document `$ref`s,
-// anchors, and chains), and falls back to reading `$ref` from `schema` when `bases` does not carry it.
+// The document and the steps below it that `steps` is located by, or false when it has no absolute location.
+// Follows embedded `$id`s and resolved `$ref` targets recorded in `bases` (including cross-document `$ref`s,
+// anchors, and chains).
 @(private = "file")
-absolute_base :: proc(uri: string, bases: []rules.Base, schema: ^tape.Document, steps: []tape.Step, allocator: runtime.Allocator) -> (doc, fragment: string, rest: []tape.Step, owned_base: string, owned_steps: []tape.Step, ok: bool) {
+absolute_base :: proc(uri: string, bases: []rules.Base, steps: []tape.Step, allocator: runtime.Allocator) -> (doc: string, rest: []tape.Step, owned_steps: []tape.Step, ok: bool, err: runtime.Allocator_Error) {
 	root_doc, _, _ := strings.partition(uri, "#")
 	cur_doc := root_doc
 	in_root := true
@@ -121,8 +124,9 @@ absolute_base :: proc(uri: string, bases: []rules.Base, schema: ^tape.Document, 
 		} else {
 			dst := &buf_b if active_buf == 1 else &buf_a
 			clear(dst)
-			if _, err := append(dst, ..x.target); err != nil { return }
-			if _, err := append(dst, ..tail); err != nil { return }
+			if _, aerr := append(dst, ..x.target); aerr != nil || (len(x.target) > 0 && len(dst^) == 0) { return "", nil, nil, false, .Out_Of_Memory }
+			before_tail := len(dst^)
+			if _, aerr := append(dst, ..tail); aerr != nil || (len(tail) > 0 && len(dst^) == before_tail) { return "", nil, nil, false, .Out_Of_Memory }
 			cur_steps = dst[:]
 			active_buf = 2 if active_buf == 1 else 1
 		}
@@ -131,56 +135,13 @@ absolute_base :: proc(uri: string, bases: []rules.Base, schema: ^tape.Document, 
 	if cur_doc != "" && !through_ref(cur_steps) {
 		if active_buf != 0 && len(cur_steps) > 0 {
 			cloned, cerr := slice.clone(cur_steps, allocator)
-			if cerr != nil { return }
+			if cerr != nil || len(cloned) < len(cur_steps) { return "", nil, nil, false, .Out_Of_Memory }
 			owned_steps = cloned
 			cur_steps = cloned
 		}
-		return cur_doc, "", cur_steps, "", owned_steps, true
+		return cur_doc, cur_steps, owned_steps, true, nil
 	}
-
-	// Fallback when `bases` did not record the `$ref` (e.g. a caller passed `bases = nil` with `opts.schema`).
-	if uri == "" || schema == nil { return }
-	at := tape.ROOT
-	for step, i in steps {
-		#partial switch v in step {
-		case tape.Name:
-			node, found := doc_member(schema, at, string(v))
-			if !found { return }
-			if string(v) != "$ref" { at = node; continue }
-			text, text_ok := doc_node_string(schema, node, allocator)
-			if !text_ok { return }
-			defer delete(text, allocator)
-			here, _ := base_of(uri, bases, steps[:i])
-			target := uri_resolve(here, text, allocator)
-			rest = steps[i + 1:]
-			whole, _, frag := strings.partition(target, "#")
-			if through_ref(rest) || whole == "" || (frag != "" && frag[0] != '/') {
-				delete(target, allocator)
-				return
-			}
-			return whole, frag, rest, target, nil, true
-		case tape.Index:
-			node, found := tape.element({doc = schema}, at, int(v))
-			if found != .Found { return }
-			at = node
-		case:
-			return
-		}
-	}
-	return
-}
-
-// The deepest base that `steps` runs through wins, so the order of `bases` does not matter: a base replaces the current
-// one only when it consumes more of `steps`.
-@(private = "file")
-base_of :: proc(uri: string, bases: []rules.Base, steps: []tape.Step) -> (base: string, rest: []tape.Step) {
-	base, rest = uri, steps
-	outer: for x in bases {
-		if x.owner != "" || len(x.steps) > len(steps) || len(x.steps) <= len(steps) - len(rest) { continue }
-		for s, k in x.steps { if s != steps[k] { continue outer } }
-		base, rest = x.uri, steps[len(x.steps):]
-	}
-	return
+	return "", nil, nil, false, nil
 }
 
 // Whether `steps` passes a reference keyword, after which the location is in another resource. The step after a
@@ -198,23 +159,25 @@ through_ref :: proc(steps: []tape.Step) -> bool {
 	return false
 }
 
-// `base`, `#`, `prefix` (an encoded fragment) and `steps` as a JSON Pointer percent-encoded for a URI fragment (RFC 3986), owned by the caller.
+// `base`, `#`, and `steps` as a JSON Pointer percent-encoded for a URI fragment (RFC 3986), owned by the caller.
 @(private = "file")
-absolute_location :: proc(base, prefix: string, steps: []tape.Step, allocator: runtime.Allocator) -> (out: string, err: runtime.Allocator_Error) {
+absolute_location :: proc(base: string, steps: []tape.Step, allocator: runtime.Allocator) -> (out: string, err: runtime.Allocator_Error) {
 	ptr := tape.pointer_of(steps, allocator) or_return
 	defer delete(ptr, allocator)
-	b := strings.builder_make(0, len(base) + 1 + len(prefix) + len(ptr), allocator) or_return
-	hex_digits := "0123456789ABCDEF"
+	b := strings.builder_make(0, len(base) + 1 + len(ptr), allocator) or_return
 	_, err = strings.write_string(&b, base)
 	if err == nil { _, err = strings.write_byte(&b, '#') }
-	if err == nil { _, err = strings.write_string(&b, prefix) }
 	for c in transmute([]u8)ptr {
 		if err != nil { break }
-		if !fragment_escaped(c) {
+		esc := c <= ' ' || c >= 0x7f
+		switch c {
+		case '"', '#', '%', '<', '>', '[', '\\', ']', '^', '`', '{', '|', '}': esc = true
+		}
+		if !esc {
 			_, err = strings.write_byte(&b, c)
 		} else {
-			esc := [3]u8{'%', hex_digits[c >> 4], hex_digits[c & 0xF]}
-			_, err = strings.write_bytes(&b, esc[:])
+			seq := [3]u8{'%', spell.HEX_UPPER[c >> 4], spell.HEX_UPPER[c & 0xF]}
+			_, err = strings.write_bytes(&b, seq[:])
 		}
 	}
 	if err != nil {
@@ -222,12 +185,4 @@ absolute_location :: proc(base, prefix: string, steps: []tape.Step, allocator: r
 		return "", err
 	}
 	return strings.to_string(b), nil
-}
-
-@(private = "file")
-fragment_escaped :: proc "contextless" (c: u8) -> bool {
-	switch c {
-	case '"', '#', '%', '<', '>', '[', '\\', ']', '^', '`', '{', '|', '}': return true
-	}
-	return c <= ' ' || c >= 0x7f
 }

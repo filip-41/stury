@@ -100,18 +100,15 @@ counts_offset :: #force_inline proc "contextless" (m: ^Matcher, v: ^Visited, pc:
 	if l < 0 {
 		return 0
 	}
-	c := v.counters[l]
-	block := m.slots[c.slot]
-	if c.outer >= 0 {
-		times := m.radix[l]
-		for l = int(c.outer); ; l = int(c.outer) {
-			c = v.counters[l]
-			block += m.slots[c.slot] * times
-			if c.outer < 0 {
-				break
-			}
-			times *= m.radix[l]
+	block, times := 0, 1
+	for {
+		c := v.counters[l]
+		block += m.slots[c.slot] * times
+		if c.outer < 0 {
+			break
 		}
+		times *= m.radix[l]
+		l = int(c.outer)
 	}
 	return v.block[pc] * block
 }
@@ -149,9 +146,14 @@ first_visit :: #force_inline proc(m: ^Matcher, row, pos: int, $LOG: bool) -> boo
 	return true
 }
 
+@(require_results)
+set_room_full :: #force_inline proc "contextless" (m: ^Matcher) -> bool {
+	return u64(len(m.stack)) * size_of(Entry) + u64(len(m.log)) * size_of(u32) >= u64(m.room >> 1)
+}
+
 @(private = "file", cold, require_results)
 log_visit :: #force_no_inline proc(m: ^Matcher, bit: u32) -> bool {
-	if u64(len(m.stack)) * size_of(Entry) + u64(len(m.log)) * size_of(u32) >= u64(m.room >> 1) {
+	if set_room_full(m) {
 		m.err = MEMORY_OUT
 		clear(m.stack)
 		return false

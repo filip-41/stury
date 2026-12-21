@@ -19,7 +19,7 @@ dump_check_cold :: #force_no_inline proc(plan: ^Type_Plan, judging: ^Applied, v:
 	omit_state := Dump_Omit{plan = plan, opts = opts, scratch = scr}
 	defer dump_omit_destroy(&omit_state)
 	omit_hook := Omit_Hook{fn = dump_field_omitted, ctx = &omit_state}
-	return dump_check_with_omit(plan, judging, v, sink, &omit_hook, opts.validators, allocator, scr)
+	return dump_check_with_omit(plan, judging, v, sink, &omit_hook, allocator, scr)
 }
 
 // Lazy scratch arena and map entry helpers.
@@ -81,24 +81,24 @@ dump_release_temps :: #force_no_inline proc(s: ^Dump_Scratch, count: int) {
 dump_open_map_entries :: #force_no_inline proc(
 	scr: ^^Dump_Scratch, plan: ^Type_Plan, tn: ^Type_Node, map_ptr: rawptr,
 	opts: Dump_Opts, allocator: runtime.Allocator,
-) -> (entries: []Sorted_Map_Entry, err: runtime.Allocator_Error) {
+) -> (entries: []Sorted_Map_Entry, bad_enum: bool, err: runtime.Allocator_Error) {
 	s := dump_scratch_ensure(scr, plan, opts, allocator) or_return
 	vals := dump_scratch_vals(s)
 	temp := runtime.arena_temp_begin(vals)
-	collected, merr := collect_sorted_map_entries(plan, tn, map_ptr, runtime.arena_allocator(vals))
-	if merr != nil {
+	collected, mbad, merr := collect_sorted_map_entries(plan, tn, map_ptr, runtime.arena_allocator(vals))
+	if mbad || merr != nil {
 		runtime.arena_temp_end(temp)
-		return nil, merr
+		return nil, mbad, merr
 	}
 	if len(collected) == 0 {
 		runtime.arena_temp_end(temp)
-		return nil, nil
+		return nil, false, nil
 	}
 	if _, rerr := append(&s.releases, temp); rerr != nil {
 		runtime.arena_temp_end(temp)
-		return nil, rerr
+		return nil, false, rerr
 	}
-	return collected, nil
+	return collected, false, nil
 }
 
 // Fast omit, path redaction, and error pointer reconstruction.

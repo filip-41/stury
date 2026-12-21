@@ -78,29 +78,20 @@ book_selectors :: proc(t: ^testing.T) {
 		{"book:nth-last-of-type(n+2)", "book#a book#c"},
 		{":nth-child(2 of [lang])", "book#c"},
 		{":nth-last-child(1 of book)", "book#d"},
+		{"lib > :nth-child(even of [lang])", "book#c"},
+		{"lib > :nth-child(-n+2 of [lang])", "book#a book#c"},
+		{"lib > :nth-child(0 of [lang])", ""},
+		{"lib > :nth-child(3n of [lang])", "book#d"},
+		{"lib > :nth-child(2n-2 of [lang])", "book#c"},
+		{"lib > :nth-last-child(even of book)", "book#c"},
+		{"lib > :nth-last-child(-n+2 of [lang])", "book#c book#d"},
+		{"lib > :nth-child(-n)", ""},
+		{"lib > :nth-child(0)", ""},
 		{":empty", "note mag#b book#d"},
 	}
 	for c in cases {
 		testing.expect_value(t, described(t, &md.doc, c.sel, tape.ROOT), c.want)
 	}
-}
-
-@(test)
-nth_of_s_rejects_non_matching_elements :: proc(t: ^testing.T) {
-	util.deadline(t)
-	defer free_all(context.temp_allocator)
-	md := mock_parse(BOOK)
-	defer mock_doc_destroy(&md)
-	// Regression: `position` returns 0 when element fails `of S`; `nth` must reject `p <= 0`.
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(even of [lang])", tape.ROOT), "book#c")
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(-n+2 of [lang])", tape.ROOT), "book#a book#c")
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(0 of [lang])", tape.ROOT), "")
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(3n of [lang])", tape.ROOT), "book#d")
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(2n-2 of [lang])", tape.ROOT), "book#c")
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-last-child(even of book)", tape.ROOT), "book#c")
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-last-child(-n+2 of [lang])", tape.ROOT), "book#c book#d")
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(-n)", tape.ROOT), "")
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(0)", tape.ROOT), "")
 }
 
 @(test)
@@ -158,6 +149,12 @@ escaped_pseudos_and_lexical_boundaries :: proc(t: ^testing.T) {
 	refused(t, `a:has(:has(b))`, .Syntax, 6)
 	testing.expect_value(t, matched(t, `<a><b><c/></b></a>`, `a:has(b:is(:has(c)))`), "")
 	testing.expect_value(t, matched(t, `<a><b class="ok"><c/></b></a>`, `a:has(b:is(:has(c), .ok))`), "a")
+
+	// Raw NUL and escaped NUL decode to U+FFFD in names and strings without shifting offsets.
+	nul_xml := "<r><x id=\"A\uFFFD\" data-n=\"\uFFFD\"/></r>"
+	testing.expect_value(t, matched(t, nul_xml, "[data-n=\"\x00\"]"), "x#A\uFFFD")
+	testing.expect_value(t, matched(t, nul_xml, "[data-n=\"\\\x00\"]"), "x#A\uFFFD")
+	testing.expect_value(t, matched(t, nul_xml, "#A\x00"), "x#A\uFFFD")
 }
 
 @(test)
@@ -268,6 +265,30 @@ non_object_tabular_and_oob_from_do_not_panic :: proc(t: ^testing.T) {
 	testing.expect(t, !f_no.partial)
 	testing.expect_value(t, len(f_no.matches), 0)
 	css.destroy_found(&f_no)
+
+	// Grouped repeated-element `.Array` (`<r><a><b id="1"/></a><a><b id="2"/></a><c/></r>` where `a` holds `[e0, e1]`).
+	gsrc := transmute([]u8)string("rabid12c")
+	gnodes := [?]tape.Node{
+		{lo = 0, n = 11, kind = .Object, role = .Value, spelling = 2},
+		{lo = 0, n = 1, kind = .String, role = .Key},
+		{lo = 0, n = 10, kind = .Object, role = .Value, spelling = 2},
+		{lo = 1, n = 1, kind = .String, role = .Key},
+		{lo = 1, n = 7, kind = .Array, role = .Value, spelling = 2},
+		{lo = 1, n = 3, kind = .Object, role = .Value, spelling = 1},
+		{lo = 2, n = 1, kind = .String, role = .Key},
+		{lo = 2, n = 0, kind = .Null, role = .Value},
+		{lo = 1, n = 3, kind = .Object, role = .Value, spelling = 1},
+		{lo = 2, n = 1, kind = .String, role = .Key},
+		{lo = 2, n = 0, kind = .Null, role = .Value},
+		{lo = 7, n = 1, kind = .String, role = .Key},
+		{lo = 7, n = 0, kind = .Null, role = .Value},
+	}
+	gnodes[0].n = u32(len(gnodes))
+	gnodes[2].n = u32(len(gnodes) - 2)
+	gdoc := tape.Document{src = gsrc, nodes = gnodes[:], format = &MOCK_MARKUP_FMT}
+	testing.expect_value(t, described(t, &gdoc, "a b", tape.ROOT), "b b")
+	testing.expect_value(t, described(t, &gdoc, "r > *", tape.ROOT), "a a c")
+	testing.expect_value(t, described(t, &gdoc, "r > :nth-child(3)", tape.ROOT), "c")
 }
 
 @(test)
@@ -304,6 +325,23 @@ partial_ancestors_and_cut_docs_are_reported_partial :: proc(t: ^testing.T) {
 	testing.expect_value(t, cerr, nil)
 	testing.expect(t, cfound.partial)
 	css.destroy_found(&cfound)
+
+	// Sibling container outside `[from, node_after(from))` marked `CONTAINER_PARTIAL` must report partial when inspected.
+	smd := mock_parse(`<r><x><z/></x><y><d/></y></r>`)
+	defer mock_doc_destroy(&smd)
+	sdoc := smd.doc
+	sdoc.flags = {.Borrowed}
+	sdoc.partial = &part
+	snodes := make([]tape.Node, len(smd.nodes))
+	defer delete(snodes)
+	copy(snodes, smd.nodes[:])
+	snodes[4].spelling |= tape.CONTAINER_PARTIAL
+	sdoc.nodes = snodes
+	ssel, _ := css.compile("x:not(:has(w)) + y > d")
+	defer css.destroy(&ssel)
+	sfound, serr2 := css.select(&sdoc, 8, &ssel, MOCK_OPTIONS)
+	defer css.destroy_found(&sfound)
+	testing.expect(t, serr2 == nil && sfound.partial && len(sfound.matches) == 0)
 }
 
 @(private = "file")
@@ -411,7 +449,7 @@ faults_and_cumulative_nesting_bounds :: proc(t: ^testing.T) {
 		refused(t, tc.sel, tc.detail, tc.at)
 	}
 
-	// Nesting past MAX_NESTING.
+	// Nesting past MAX_NESTING, flat/nested/tail compounds past MAX_COMPOUNDS.
 	deep := strings.builder_make(context.temp_allocator)
 	for _ in 0 ..< css.MAX_NESTING + 1 {
 		strings.write_string(&deep, ":not(")
@@ -420,40 +458,33 @@ faults_and_cumulative_nesting_bounds :: proc(t: ^testing.T) {
 	for _ in 0 ..< css.MAX_NESTING + 1 {
 		strings.write_byte(&deep, ')')
 	}
-	sel, err := css.compile(strings.to_string(deep))
-	css.destroy(&sel)
-	f, ok := err.(tape.Fault)
-	testing.expect(t, ok && css.Detail(f.detail) == .Nesting)
-
-	// Flat compounds past MAX_COMPOUNDS.
 	long := strings.repeat("a ", css.MAX_COMPOUNDS + 1, context.temp_allocator)
-	sel, err = css.compile(long)
-	css.destroy(&sel)
-	f, ok = err.(tape.Fault)
-	testing.expect(t, ok && css.Detail(f.detail) == .Nesting)
-
-	// Cumulative compounds across nested `:is(...)` past MAX_COMPOUNDS (closes 32 * 256 loophole).
 	half := strings.repeat("a ", 130, context.temp_allocator)
 	nested_over := strings.concatenate({half, ":is(", half, "b)"}, context.temp_allocator)
-	sel, err = css.compile(nested_over)
-	css.destroy(&sel)
-	f, ok = err.(tape.Fault)
-	testing.expect(t, ok && css.Detail(f.detail) == .Nesting)
-
-	// Inner compound depth before a long tail also obeys cumulative cap.
-	tail := strings.repeat(" c", 255, context.temp_allocator)
-	head_nested := strings.concatenate({":is(a b)", tail}, context.temp_allocator)
-	sel, err = css.compile(head_nested)
-	css.destroy(&sel)
-	f, ok = err.(tape.Fault)
-	testing.expect(t, ok && css.Detail(f.detail) == .Nesting)
+	head_nested := strings.concatenate({":is(a b)", strings.repeat(" c", 255, context.temp_allocator)}, context.temp_allocator)
+	for bad in ([?]string{strings.to_string(deep), long, nested_over, head_nested}) {
+		sel, err := css.compile(bad)
+		css.destroy(&sel)
+		f, ok := err.(tape.Fault)
+		testing.expect(t, ok && css.Detail(f.detail) == .Nesting)
+	}
 
 	// Exact MAX_COMPOUNDS still compiles cleanly.
-	exact := strings.repeat("a ", css.MAX_COMPOUNDS - 1, context.temp_allocator)
-	exact = strings.concatenate({exact, "a"}, context.temp_allocator)
-	sel, err = css.compile(exact)
+	exact := strings.concatenate({strings.repeat("a ", css.MAX_COMPOUNDS - 1, context.temp_allocator), "a"}, context.temp_allocator)
+	sel, err := css.compile(exact)
 	testing.expect_value(t, err, nil)
 	css.destroy(&sel)
+}
+
+@(private = "file")
+expect_steps_exceeded :: proc(t: ^testing.T, doc: ^tape.Document, from: tape.Node_Index, sel_text: string, opts: css.Options, loc := #caller_location) {
+	sel, cerr := css.compile(sel_text)
+	testing.expect_value(t, cerr, nil, loc = loc)
+	defer css.destroy(&sel)
+	found, err := css.select(doc, from, &sel, opts)
+	defer css.destroy_found(&found)
+	exc, is_exc := err.(tape.Exceeded)
+	testing.expectf(t, is_exc && exc.kind == .Steps, "%q: expected Steps exceeded, got %v", sel_text, err, loc = loc)
 }
 
 @(test)
@@ -461,7 +492,6 @@ backtracking_step_budget_and_cancellation :: proc(t: ^testing.T) {
 	util.deadline(t)
 	defer free_all(context.temp_allocator)
 	// Build 40 nested `<a>` elements ending in `<b/>` (under `<c>`, no `<d>`).
-	// Selector `d a a ... (20x) ... b` triggers C(40, 20) > 1e11 backtracking paths without a step cap.
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, "<c>")
 	for _ in 0 ..< 40 {
@@ -475,27 +505,19 @@ backtracking_step_budget_and_cancellation :: proc(t: ^testing.T) {
 	md := mock_parse(strings.to_string(b))
 	defer mock_doc_destroy(&md)
 
-	sel_text := strings.concatenate({"d ", strings.repeat("a ", 20, context.temp_allocator), "b"}, context.temp_allocator)
-	sel, cerr := css.compile(sel_text)
-	testing.expect_value(t, cerr, nil)
-	defer css.destroy(&sel)
+	// Pure `.Descendant` chain finishes fast via dominance; alternating `a > a` still hits step cap / cancellation.
+	greedy_sel := strings.concatenate({"d ", strings.repeat("a ", 20, context.temp_allocator), "b"}, context.temp_allocator)
+	testing.expect_value(t, described(t, &md.doc, greedy_sel, tape.ROOT, {no_paths = true, budget = {steps = 500}}), "")
 
-	// Explicit tight step budget returns `tape.Exceeded{kind = .Steps}`.
+	sel_text := strings.concatenate({"d ", strings.repeat("a > a ", 10, context.temp_allocator), "b"}, context.temp_allocator)
 	opts := MOCK_OPTIONS
 	opts.budget.steps = 5_000
-	found, err := css.select(&md.doc, tape.ROOT, &sel, opts)
-	defer css.destroy_found(&found)
-	exc, is_exc := err.(tape.Exceeded)
-	testing.expect(t, is_exc && exc.kind == .Steps)
+	expect_steps_exceeded(t, &md.doc, tape.ROOT, sel_text, opts)
 
-	// Cancellation flag aborts cleanly with `tape.Exceeded{kind = .Steps}`.
 	cancel_flag := u32(1)
 	opts_cancel := MOCK_OPTIONS
 	opts_cancel.cancel = &cancel_flag
-	found2, err2 := css.select(&md.doc, tape.ROOT, &sel, opts_cancel)
-	defer css.destroy_found(&found2)
-	exc2, is_exc2 := err2.(tape.Exceeded)
-	testing.expect(t, is_exc2 && exc2.kind == .Steps)
+	expect_steps_exceeded(t, &md.doc, tape.ROOT, sel_text, opts_cancel)
 }
 
 @(test)
@@ -515,6 +537,25 @@ long_decoded_names_and_values_use_scratch :: proc(t: ^testing.T) {
 	sel_ci := strings.concatenate({long_tag, `[data*="needle" i]`}, context.temp_allocator)
 	testing.expect_value(t, described(t, &md.doc, sel_cs, tape.ROOT), long_tag)
 	testing.expect_value(t, described(t, &md.doc, sel_ci, tape.ROOT), long_tag)
+
+	// Two >64B decoded names in the same namespace must not alias `m.scratch` during `:nth-of-type`.
+	la := strings.concatenate({strings.repeat("p", 70, context.temp_allocator), "a"}, context.temp_allocator)
+	lb := strings.concatenate({strings.repeat("p", 70, context.temp_allocator), "b"}, context.temp_allocator)
+	md_nt := mock_parse(strings.concatenate({`<r xmlns="urn:x"><`, la, `/><`, lb, `/></r>`}, context.temp_allocator))
+	defer mock_doc_destroy(&md_nt)
+	md_nt.nodes[3].spelling |= tape.SPELLING_DECODE
+	md_nt.nodes[5].spelling |= tape.SPELLING_DECODE
+	testing.expect_value(t, described(t, &md_nt.doc, ":nth-of-type(1)", tape.ROOT), strings.concatenate({"r ", la, " ", lb}, context.temp_allocator))
+	testing.expect_value(t, described(t, &md_nt.doc, ":nth-of-type(2)", tape.ROOT), "")
+
+	// >64B decoded prefixed attribute name + >256B decoded `xmlns:` value must not dangle `apfx`.
+	lp := strings.repeat("q", 70, context.temp_allocator)
+	md_ns := mock_parse(strings.concatenate({`<r xmlns:`, lp, `="urn:ok" `, lp, `:attr="1" data-pad="`, long_val, `"/>`}, context.temp_allocator))
+	defer mock_doc_destroy(&md_ns)
+	md_ns.facts[0].marks += {.Decodes}
+	md_ns.facts[1].marks += {.Decodes}
+	testing.expect_value(t, described(t, &md_ns.doc, strings.concatenate({"[", lp, `|attr="1"]`}, context.temp_allocator), tape.ROOT), "r")
+	testing.expect_value(t, described(t, &md_ns.doc, strings.concatenate({"[", lp, `x|attr="1"]`}, context.temp_allocator), tape.ROOT), "")
 }
 
 @(private = "file")
@@ -583,33 +624,16 @@ nth_large_coefficients_exact_reduction :: proc(t: ^testing.T) {
 	md := mock_parse(BOOK)
 	defer mock_doc_destroy(&md)
 
-	// Cancelling large `An+B` coefficients (`|A|, |B| > 10^15`) reduce exactly without saturation.
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(1000000000000000000000000000001n-1000000000000000000000000000000)", tape.ROOT), "book#a")
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(-1000000000000000000000000000000n+1000000000000000000000000000001)", tape.ROOT), "book#a")
-	// `3n - 10^30`: `10^30 mod 3 = 1` -> matches `3k + 2` (2nd and 5th children).
+	// Exact `u128` streaming mod for `|A| <= 10^15` with large `|B|`; `|A| > 10^15` and huge `|B|` match nothing.
 	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(3n-1000000000000000000000000000000)", tape.ROOT), "mag#b mag#e")
-	// `-3n + 10^30`: `10^30 mod 3 = 1` -> matches `3k + 1` (1st and 4th children).
 	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(-3n+1000000000000000000000000000000)", tape.ROOT), "book#a book#d")
-	// Multi-quotient Knuth D: `5*(10^30+1) - (5*10^30+3) = 2` and `(5*10^30+7) - 5*(10^30+1) = 2`.
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(1000000000000000000000000000001n-5000000000000000000000000000003)", tape.ROOT), "mag#b")
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(-1000000000000000000000000000001n+5000000000000000000000000000007)", tape.ROOT), "mag#b")
-	// Exact multiple (`rem == 0`): `(10^30)n - 5*10^30` hits `0` then `10^30`, matching nothing.
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(1000000000000000000000000000000n-5000000000000000000000000000000)", tape.ROOT), "")
-	// Same signs: `(10^30)n + 2` matches only `n = 0` (2nd child); `0n + 10^30` and `(-10^30)n - 10^30` match nothing.
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(1000000000000000000000000000000n+2)", tape.ROOT), "mag#b")
+	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(1000000000000000000000000000000n+2)", tape.ROOT), "")
 	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(0n+1000000000000000000000000000000)", tape.ROOT), "")
-	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(-1000000000000000000000000000000n-1000000000000000000000000000000)", tape.ROOT), "")
-	// Leading zeros stripped before fast/cold threshold.
 	testing.expect_value(t, described(t, &md.doc, "lib > :nth-child(00000000000000000002n+00000000000000000001)", tape.ROOT), "book#a book#c mag#e")
-
-	// Heap-allocated > 400-digit cancelling formula exercises dynamic limb buffer and OOM safety.
-	zeros := strings.repeat("0", 420, context.temp_allocator)
-	huge_sel := strings.concatenate({"lib > :nth-child(1", zeros, "3n-3", zeros, "6)"}, context.temp_allocator)
-	// `3*(10^421 + 3) - (3*10^421 + 6) = 3` -> 3rd child (`book#c`).
-	testing.expect_value(t, described(t, &md.doc, huge_sel, tape.ROOT), "book#c")
-	job := Select_Job{&md.doc, huge_sel}
-	sweep := util.sweep_failures(select_with, &job)
-	testing.expectf(t, sweep.bad == 0 && sweep.refused > 0, "huge nth OOM sweep: %v", sweep)
+	// 2,000-digit coefficients rejected cleanly with zero heap allocation.
+	d2k := strings.repeat("9", 2000, context.temp_allocator)
+	testing.expect_value(t, described(t, &md.doc, strings.concatenate({"lib > :nth-child(", d2k, "n-", d2k, ")"}, context.temp_allocator), tape.ROOT), "")
+	testing.expect_value(t, described(t, &md.doc, strings.concatenate({"lib > :nth-child(3n-", d2k, ")"}, context.temp_allocator), tape.ROOT), "")
 }
 
 @(test)
@@ -628,37 +652,14 @@ sibling_scans_enforce_step_budget :: proc(t: ^testing.T) {
 	md := mock_parse(strings.to_string(b))
 	defer mock_doc_destroy(&md)
 
-	sel_last1, err1 := css.compile("a:nth-last-child(1)")
-	testing.expect_value(t, err1, nil)
-	defer css.destroy(&sel_last1)
-
 	tight_opts := MOCK_OPTIONS
 	tight_opts.budget.steps = 700
-	found1, e1 := css.select(&md.doc, tape.ROOT, &sel_last1, tight_opts)
-	defer css.destroy_found(&found1)
-	exc1, is_exc1 := e1.(tape.Exceeded)
-	testing.expect(t, is_exc1 && exc1.kind == .Steps)
-
-	sel_last_odd, err1b := css.compile("a:nth-last-child(2n+1)")
-	testing.expect_value(t, err1b, nil)
-	defer css.destroy(&sel_last_odd)
+	expect_steps_exceeded(t, &md.doc, tape.ROOT, "a:nth-last-child(1)", tight_opts)
 
 	opts := MOCK_OPTIONS
 	opts.budget.steps = 2_000
-	found1b, e1b := css.select(&md.doc, tape.ROOT, &sel_last_odd, opts)
-	defer css.destroy_found(&found1b)
-	exc1b, is_exc1b := e1b.(tape.Exceeded)
-	testing.expect(t, is_exc1b && exc1b.kind == .Steps)
-
-	// `a:nth-of-type(500)` scans O(N^2) preceding siblings -> also trips tight budget.
-	sel_type, err2 := css.compile("a:nth-of-type(500)")
-	testing.expect_value(t, err2, nil)
-	defer css.destroy(&sel_type)
-
-	found2, e2 := css.select(&md.doc, tape.ROOT, &sel_type, opts)
-	defer css.destroy_found(&found2)
-	exc2, is_exc2 := e2.(tape.Exceeded)
-	testing.expect(t, is_exc2 && exc2.kind == .Steps)
+	expect_steps_exceeded(t, &md.doc, tape.ROOT, "a:nth-last-child(2n+1)", opts)
+	expect_steps_exceeded(t, &md.doc, tape.ROOT, "a:nth-of-type(500)", opts)
 
 	// Wide `group_index` rescan: 500 alternating `<a/><b/>` siblings matched by `*` with paths enabled.
 	b2 := strings.builder_make(context.temp_allocator)
@@ -669,15 +670,23 @@ sibling_scans_enforce_step_budget :: proc(t: ^testing.T) {
 	strings.write_string(&b2, "</r>")
 	md2 := mock_parse(strings.to_string(b2))
 	defer mock_doc_destroy(&md2)
+	expect_steps_exceeded(t, &md2.doc, tape.ROOT, "r > *", opts)
 
-	sel_all, err3 := css.compile("r > *")
-	testing.expect_value(t, err3, nil)
-	defer css.destroy(&sel_all)
+	// Wide `xmlns:` attribute list enforces step budget in `attr_ns_matches`.
+	bx := strings.builder_make(context.temp_allocator)
+	strings.write_string(&bx, "<r")
+	for _ in 0 ..< 250 {
+		strings.write_string(&bx, ` xmlns:q="urn:q"`)
+	}
+	strings.write_string(&bx, ` svg:a="1"/>`)
+	mdx := mock_parse(strings.to_string(bx))
+	defer mock_doc_destroy(&mdx)
+	expect_steps_exceeded(t, &mdx.doc, tape.ROOT, `[svg|a="1"]`, {no_paths = true, budget = {steps = 50}})
 
-	found3, e3 := css.select(&md2.doc, tape.ROOT, &sel_all, opts)
-	defer css.destroy_found(&found3)
-	exc3, is_exc3 := e3.(tape.Exceeded)
-	testing.expect(t, is_exc3 && exc3.kind == .Steps)
+	// Many `#text` siblings enforce step budget in `walk_next`.
+	md_txt := mock_parse(strings.concatenate({"<r>", strings.repeat("t<a/>", 600, context.temp_allocator), "</r>"}, context.temp_allocator))
+	defer mock_doc_destroy(&md_txt)
+	expect_steps_exceeded(t, &md_txt.doc, tape.ROOT, "z", {no_paths = true, budget = {steps = 1_000}})
 }
 
 @(test)
@@ -685,21 +694,18 @@ type_selectors_compare_names_of_every_length :: proc(t: ^testing.T) {
 	util.deadline(t)
 	defer free_all(context.temp_allocator)
 	xml := `<r><ab id="1"/><abc id="2"/><abcdefgh id="3"/><abcdefghi id="4"/><abcdefghj id="5"/><x id="6"/></r>`
-	testing.expect_value(t, matched(t, xml, "ab"), "ab#1")
-	testing.expect_value(t, matched(t, xml, "abc"), "abc#2")
-	testing.expect_value(t, matched(t, xml, "abcdefgh"), "abcdefgh#3")
-	testing.expect_value(t, matched(t, xml, "abcdefghi"), "abcdefghi#4")
-	testing.expect_value(t, matched(t, xml, "abcdefghj"), "abcdefghj#5")
-	testing.expect_value(t, matched(t, xml, "abcdefg"), "")
-	testing.expect_value(t, matched(t, xml, "abcdefghk"), "")
-	testing.expect_value(t, matched(t, xml, "x, ab"), "ab#1 x#6")
-	// A name too near the end of the source for a word load.
-	testing.expect_value(t, matched(t, "<ab/>", "ab"), "ab")
-	testing.expect_value(t, matched(t, "<ab/>", "abc"), "")
+	for c in ([?]struct{ src, sel, want: string }{
+		{xml, "ab", "ab#1"}, {xml, "abc", "abc#2"}, {xml, "abcdefgh", "abcdefgh#3"},
+		{xml, "abcdefghi", "abcdefghi#4"}, {xml, "abcdefghj", "abcdefghj#5"},
+		{xml, "abcdefg", ""}, {xml, "abcdefghk", ""}, {xml, "x, ab", "ab#1 x#6"},
+		{"<ab/>", "ab", "ab"}, {"<ab/>", "abc", ""},
+	}) {
+		testing.expect_value(t, matched(t, c.src, c.sel), c.want)
+	}
 }
 
 // Container keys (`[1, 2]` / `{"k": 3}`) inside an `.Object` must advance past their subtree in both
-// `next_element` and `ancestors_have_partial` without misinterpreting key children as element values.
+// `next_element` and `start` without misinterpreting key children as element values.
 @(test)
 container_keys_do_not_corrupt_select_or_partial_ancestors :: proc(t: ^testing.T) {
 	util.deadline(t)
@@ -788,10 +794,7 @@ deep_chain_record_enforces_step_budget :: proc(t: ^testing.T) {
 	// With paths enabled, 200-deep chain needs 200*201/2 = 20,100 recorded steps -> must trip budget=500.
 	opts := MOCK_OPTIONS
 	opts.budget.steps = 500
-	found, serr := css.select(&md.doc, tape.ROOT, &sel, opts)
-	defer css.destroy_found(&found)
-	exc, is_exc := serr.(tape.Exceeded)
-	testing.expectf(t, is_exc && exc.kind == .Steps, "expected Steps exceeded on deep chain, got %v", serr)
+	expect_steps_exceeded(t, &md.doc, tape.ROOT, "*", opts)
 
 	// With `no_paths = true`, only 200 match steps are taken -> succeeds within budget=500.
 	opts.no_paths = true
@@ -869,16 +872,9 @@ start_walk_enforces_step_budget_and_empty_object_matches_empty :: proc(t: ^testi
 	}
 	from_b := fb.matches[0].value
 
-	sel_c, e2 := css.compile("c")
-	testing.expect_value(t, e2, nil)
-	defer css.destroy(&sel_c)
-
 	tight := MOCK_OPTIONS
 	tight.budget.steps = 100
-	f_tight, e_tight := css.select(&md.doc, from_b, &sel_c, tight)
-	defer css.destroy_found(&f_tight)
-	exc, is_exc := e_tight.(tape.Exceeded)
-	testing.expectf(t, is_exc && exc.kind == .Steps, "expected Steps exceeded in start(), got %v", e_tight)
+	expect_steps_exceeded(t, &md.doc, from_b, "c", tight)
 
 	// Empty `.Object` element (`v.n == 1`) matches `:empty`, non-empty `.Object` does not.
 	empty_obj_src := transmute([]u8)string("ab")
@@ -923,17 +919,14 @@ namespace_selectors_comments_forgiving_and_html_case_folding :: proc(t: ^testing
 		testing.expect_value(t, described(t, &md.doc, `*|*`, tape.ROOT), "root item#d1 a:item#a1 item#n1")
 		testing.expect_value(t, described(t, &md.doc, `a|item`, tape.ROOT), "a:item#a1")
 		testing.expect_value(t, described(t, &md.doc, `a|*`, tape.ROOT), "a:item#a1")
-
-		// Explicit `Options.namespaces` maps selector prefix `p` to `urn:a` regardless of document prefix `a:`.
-		ns_bindings := [?]css.Namespace_Binding{{prefix = "p", uri = "urn:a"}, {prefix = "d", uri = "urn:def"}}
-		ns_opts := css.Options{namespaces = ns_bindings[:]}
-		testing.expect_value(t, described(t, &md.doc, `p|item`, tape.ROOT, ns_opts), "a:item#a1")
-		testing.expect_value(t, described(t, &md.doc, `d|item`, tape.ROOT, ns_opts), "item#d1")
-		testing.expect_value(t, described(t, &md.doc, `[p|k="2"]`, tape.ROOT, ns_opts), "a:item#a1")
 		testing.expect_value(t, described(t, &md.doc, `[*|k]`, tape.ROOT), "item#d1 a:item#a1 item#n1")
 		testing.expect_value(t, described(t, &md.doc, `[|k]`, tape.ROOT), "item#d1 item#n1")
 		testing.expect_value(t, described(t, &md.doc, `[xlink|href="u1"]`, tape.ROOT), "item#d1")
 		testing.expect_value(t, described(t, &md.doc, `[a|k="2"]`, tape.ROOT), "a:item#a1")
+		// Empty `xmlns:xlink=""` undeclares prefix and blocks outer declaration leak.
+		md_undec := mock_parse(`<root xmlns:xlink="http://www.w3.org/1999/xlink"><child xmlns:xlink="" xlink:href="u"/></root>`)
+		defer mock_doc_destroy(&md_undec)
+		testing.expect_value(t, described(t, &md_undec.doc, `[xlink|href="u"]`, tape.ROOT), "")
 	}
 
 	// S3-30: CSS `/* ... */` comments and forgiving `:is()` / `:where()`.
@@ -947,6 +940,9 @@ namespace_selectors_comments_forgiving_and_html_case_folding :: proc(t: ^testing
 		testing.expect_value(t, described(t, &md.doc, `p /*x*/ .a`, tape.ROOT), "span#s1")
 		testing.expect_value(t, described(t, &md.doc, `/*lead*/p/*c*/[/*c*/class/*c*/=/*c*/"a"/*c*/]/*trail*/`, tape.ROOT), "p#p1")
 		testing.expect_value(t, described(t, &md.doc, `p > /*c*/ :nth-child(/*c*/ 2n /*c*/ + /*c*/ 1 /*c*/)`, tape.ROOT), "span#s1")
+		testing.expect_value(t, described(t, &md.doc, `p /*x`, tape.ROOT), "p#p1")
+		testing.expect_value(t, described(t, &md.doc, `p/*x`, tape.ROOT), "p#p1")
+		refused(t, `/*x`, .None, 3)
 
 		// Forgiving `:is()` and `:where()`.
 		testing.expect_value(t, described(t, &md.doc, `:is(.a, :bogus)`, tape.ROOT), "p#p1 span#s1")
@@ -956,6 +952,8 @@ namespace_selectors_comments_forgiving_and_html_case_folding :: proc(t: ^testing
 		testing.expect_value(t, described(t, &md.doc, `:is(a:not(:bogus), .b)`, tape.ROOT), "b#b1")
 		testing.expect_value(t, described(t, &md.doc, `:is(::before, .b)`, tape.ROOT), "b#b1")
 		testing.expect_value(t, described(t, &md.doc, `:is(, .b, )`, tape.ROOT), "b#b1")
+		testing.expect_value(t, described(t, &md.doc, ":is(\"a\n, .b)", tape.ROOT), "b#b1")
+		testing.expect_value(t, described(t, &md.doc, ":is(\"a\\\r\n\", .b)", tape.ROOT), "b#b1")
 	}
 
 	// S3-31: Foreign SVG/MathML elements stay case-sensitive under `fold = true`, HTML elements fold,

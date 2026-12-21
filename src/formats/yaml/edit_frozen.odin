@@ -45,7 +45,7 @@ mark_frozen :: proc(cx: ^Cx) -> Edit_Error {
 	writes_alias := false
 	ov := cx.ov
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for en in edit.dynamic_iter_next(&it) {
+	for en, _ in handle_map.dynamic_iterate(&it) {
 		if !en.has_edits { continue }
 		for fo in en.facts {
 			if !fo.deleted && fo.kind == .Alias { writes_alias = true }

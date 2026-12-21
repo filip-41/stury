@@ -6,9 +6,6 @@ import ops_build "stury:lib/ops/build"
 // Demand-driven column-pruned `scan` and parallel RowGroup scans via `opts.runner` (`tape.fan_each`).
 
 @(private)
-Demand_Plan :: ops_build.Columnar_Demand_Plan
-
-@(private)
 Decoded_RG :: struct #align(tape.CACHE_LINE) {
 	rgi:      int,
 	start:    i64,
@@ -66,16 +63,13 @@ scan :: proc(
 	col_match :: proc "contextless" (cs: []Schema_Element, ci: int, name: string) -> bool {
 		return cs[ci].name == name
 	}
-	plan := ops_build.analyze_columnar_demand(demand, meta.num_rows, keep_cols, cols, col_match)
-	for &se, ci in cols {
-		if se.name_invalid_utf8 {
-			keep_cols[ci] = true
-		}
+	col_lax :: proc "contextless" (cs: []Schema_Element, ci: int) -> bool {
+		return cs[ci].name_invalid_utf8
 	}
+	plan := ops_build.analyze_columnar_demand(demand, meta.num_rows, keep_cols, cols, col_match, col_lax)
 	use_fast_partial := can_use_partial_fast(demand, ncols, dups)
 	if !use_fast_partial {
 		// Case C `build.query` fallback requires unshifted row indices `0..<meta.num_rows`.
-		plan.all_rows = true
 		plan.row_lo = 0
 		plan.row_hi = meta.num_rows
 	}

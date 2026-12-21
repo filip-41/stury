@@ -14,7 +14,7 @@ decode_scan_rg :: proc(
 	rg: ^Row_Group,
 	tree: ^Schema_Tree,
 	keep_cols: []bool,
-	plan: Demand_Plan,
+	plan: build.Columnar_Demand_Plan,
 	drg: ^Decoded_RG,
 	slab: ^[dynamic]u8,
 	decomp_buf: ^[dynamic]u8,
@@ -78,7 +78,7 @@ decode_scan_rgs_parallel :: proc(
 	keep_cols: []bool,
 	sel_rgs: []int,
 	rg_starts: []i64,
-	plan: Demand_Plan,
+	plan: build.Columnar_Demand_Plan,
 	decoded_rgs: []Decoded_RG,
 	key_nodes: []tape.Node,
 	budget: tape.Budget,
@@ -111,7 +111,7 @@ decode_scan_rgs_parallel :: proc(
 		keep_cols:   []bool,
 		sel_rgs:     []int,
 		rg_starts:   []i64,
-		plan:        Demand_Plan,
+		plan:        build.Columnar_Demand_Plan,
 		decoded_rgs: []Decoded_RG,
 		outs:        []Par_RG_Out,
 		budget:      tape.Budget,
@@ -241,7 +241,7 @@ decode_scan_rgs_serial :: proc(
 	keep_cols: []bool,
 	sel_rgs: []int,
 	rg_starts: []i64,
-	plan: Demand_Plan,
+	plan: build.Columnar_Demand_Plan,
 	decoded_rgs: []Decoded_RG,
 	key_nodes: []tape.Node,
 	budget: tape.Budget,
@@ -348,7 +348,7 @@ build_scan_fallback_doc :: proc(
 	decoded_rgs: []Decoded_RG,
 	total_surviving_rows: int,
 	demand: ^tape.Demand,
-	plan: Demand_Plan,
+	plan: build.Columnar_Demand_Plan,
 	dups: tape.Duplicates,
 	opts: Options,
 	tolerated: bool,
@@ -366,7 +366,7 @@ build_scan_fallback_doc :: proc(
 		return {}, tape.Exceeded{at = 0, kind = .Nodes}
 	}
 	tmp_nodes_u64 := 1 + u64(total_surviving_rows) * row_stride
-	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
+	max_nodes := tape.node_limit(opts)
 	if tmp_nodes_u64 > max_nodes || tmp_nodes_u64 > u64(max(int)) / size_of(tape.Node) {
 		return {}, tape.Exceeded{at = 0, kind = .Nodes}
 	}

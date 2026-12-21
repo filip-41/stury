@@ -7,6 +7,7 @@ import "core:slice"
 import "core:strings"
 import "core:testing"
 
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
@@ -540,18 +541,6 @@ test_choice_close_frees_wide_seen :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(track.allocation_map), 0)
 }
 
-// A pointer the allocator cannot hold is refused, never cut short.
-@(test)
-test_pointer_the_allocator_cannot_hold_is_refused :: proc(t: ^testing.T) {
-	util.deadline(t)
-	steps := [?]tape.Step{tape.Index(123456789)}
-	f := util.Failing{backing = context.allocator, fail_at = 0}
-	ptr, err := tape.pointer_of(steps[:], util.failing_allocator(&f))
-	defer delete(ptr)
-	testing.expect(t, f.failed)
-	testing.expect_value(t, err, runtime.Allocator_Error.Out_Of_Memory)
-}
-
 // A `const` array longer than the factored limit still judges every element.
 @(test)
 test_array_const_beyond_factor_limit :: proc(t: ^testing.T) {
@@ -593,6 +582,41 @@ test_compile_factored_add_false_oom :: proc(t: ^testing.T) {
 		testing.expectf(t, run.wrong == 0, "%s: %d failed allocations changed the plan", c.input, run.wrong)
 		testing.expectf(t, s.bad == 0, "%s: %d compiles leaked or double freed, first at %d", c.input, s.bad, s.first_bad)
 	}
+	// B080 C6d: inline_patterns propagates regex.search OOM instead of masking it as collides.
+	{
+		b := mock.db_init()
+		int_n := mock.db_node(&b, mock.make_node({.Integer}))
+		mems := [1]rules.Member{{name = "abc", node = int_n}}
+		pats := [1]rules.Pattern{{expression = "^a.*c$", node = int_n}}
+		b.d.root = mock.db_node(&b, mock.db_object(&b, {members = mems[:], patterns = pats[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+		for fail_at in 0 ..< 40 {
+			f := util.Failing{backing = context.allocator, fail_at = fail_at, sticky = true}
+			p, cerr := check.compile(&b.d, util.failing_allocator(&f))
+			if cerr.kind == .None { check.plan_destroy(&p) } else { testing.expect_value(t, cerr.kind, check.Error_Kind.No_Memory) }
+			if !f.failed { break }
+		}
+		rules.description_destroy(&b.d)
+	}
+}
+
+@(private = "file")
+expect_sticky_oom_sound :: proc(
+	t: ^testing.T,
+	limit: int,
+	want_err: check.Error_Kind,
+	label: string,
+	data: ^$D,
+	run: proc(data: ^D, fa: runtime.Allocator) -> check.Result,
+	loc := #caller_location,
+) {
+	for fail_at in 0 ..< limit {
+		f := util.Failing{backing = context.allocator, fail_at = fail_at, sticky = true}
+		r := run(data, util.failing_allocator(&f))
+		testing.expectf(t, !r.valid, "%s fail_at=%d: OOM falsely succeeded", label, fail_at, loc = loc)
+		testing.expectf(t, r.err.kind == .No_Memory || r.err.kind == want_err, "%s fail_at=%d: unexpected err %v", label, fail_at, r.err.kind, loc = loc)
+		check.result_destroy(&r)
+		if !f.failed { break }
+	}
 }
 
 // Format validation OOM inside `not` (e.g. `{"not": {"type": "string", "format": "regex"}}`) must return `.No_Memory`
@@ -621,20 +645,14 @@ test_not_regex_format_oom_never_valid :: proc(t: ^testing.T) {
 	doc, derr := mock.build_text(`"[a-z]+"`)
 	testing.expect_value(t, derr, tape.Error{})
 	defer tape.destroy(&doc)
-	for fail_at in 0 ..< 40 {
-		f := util.Failing{backing = context.allocator, fail_at = fail_at, sticky = true}
-		fa := util.failing_allocator(&f)
-		rs := mock.check_text(`"[a-z]+"`, &plan, opts = {scratch = fa})
-		testing.expectf(t, !rs.valid, "stream fail_at=%d: format OOM inverted `not` to valid=true", fail_at)
-		testing.expectf(t, rs.err.kind == .No_Memory || rs.err.kind == .Not_Allowed, "stream fail_at=%d: unexpected err %v", fail_at, rs.err.kind)
-		check.result_destroy(&rs)
-
-		rd := check.check_document(&doc, &plan, {scratch = fa})
-		testing.expectf(t, !rd.valid, "doc fail_at=%d: format OOM inverted `not` to valid=true", fail_at)
-		testing.expectf(t, rd.err.kind == .No_Memory || rd.err.kind == .Not_Allowed, "doc fail_at=%d: unexpected err %v", fail_at, rd.err.kind)
-		check.result_destroy(&rd)
-		if !f.failed { break }
-	}
+	expect_sticky_oom_sound(t, 40, .Not_Allowed, "not-regex stream", &plan, proc(p: ^check.Plan, fa: runtime.Allocator) -> check.Result {
+		return mock.check_text(`"[a-z]+"`, p, opts = {scratch = fa})
+	})
+	Ctx :: struct { plan: ^check.Plan, doc: ^tape.Document }
+	ctx := Ctx{&plan, &doc}
+	expect_sticky_oom_sound(t, 40, .Not_Allowed, "not-regex doc", &ctx, proc(c: ^Ctx, fa: runtime.Allocator) -> check.Result {
+		return check.check_document(c.doc, c.plan, {scratch = fa})
+	})
 }
 
 // A factored object member combining a held array choice (`uniqueItems`) and an array count leaf (`minItems`)
@@ -717,15 +735,11 @@ test_unique_and_keys_value_oom_soundness :: proc(t: ^testing.T) {
 	for i in 0 ..< 19 { elems[i] = i64(i) }
 	elems[19] = i64(0)
 
-	for fail_at in 0 ..< 60 {
-		f := util.Failing{backing = context.allocator, fail_at = fail_at, sticky = true}
-		fa := util.failing_allocator(&f)
-		r := check.check_value(elems[:], &plan_u, {scratch = fa})
-		testing.expectf(t, !r.valid, "uniqueItems value OOM fail_at=%d falsely accepted duplicate", fail_at)
-		testing.expectf(t, r.err.kind == .No_Memory || r.err.kind == .Not_Unique, "uniqueItems value OOM fail_at=%d unexpected %v", fail_at, r.err.kind)
-		check.result_destroy(&r)
-		if !f.failed { break }
-	}
+	Val_Ctx :: struct { val: rules.Value, plan: ^check.Plan }
+	u_ctx := Val_Ctx{elems[:], &plan_u}
+	expect_sticky_oom_sound(t, 60, .Not_Unique, "uniqueItems value OOM", &u_ctx, proc(c: ^Val_Ctx, fa: runtime.Allocator) -> check.Result {
+		return check.check_value(c.val, c.plan, {scratch = fa})
+	})
 
 	b2 := mock.db_init()
 	k_cons := slice.clone([]rules.Key_Constraint{{members = slice.clone([]string{"id"}), primary = true}})
@@ -744,15 +758,10 @@ test_unique_and_keys_value_oom_soundness :: proc(t: ^testing.T) {
 	rows_mem[19][0] = {key = "id", value = i64(0)}
 	rows[19] = rows_mem[19][:]
 
-	for fail_at in 0 ..< 80 {
-		f := util.Failing{backing = context.allocator, fail_at = fail_at, sticky = true}
-		fa := util.failing_allocator(&f)
-		r := check.check_value(rows[:], &plan_k, {scratch = fa})
-		testing.expectf(t, !r.valid, "primaryKey value OOM fail_at=%d falsely accepted duplicate", fail_at)
-		testing.expectf(t, r.err.kind == .No_Memory || r.err.kind == .Not_Unique, "primaryKey value OOM fail_at=%d unexpected %v", fail_at, r.err.kind)
-		check.result_destroy(&r)
-		if !f.failed { break }
-	}
+	k_ctx := Val_Ctx{rows[:], &plan_k}
+	expect_sticky_oom_sound(t, 80, .Not_Unique, "primaryKey value OOM", &k_ctx, proc(c: ^Val_Ctx, fa: runtime.Allocator) -> check.Result {
+		return check.check_value(c.val, c.plan, {scratch = fa})
+	})
 }
 
 // `check_stream` `.Last` fallback preserves the budgeted scratch allocator when `opts.scratch` is nil.
@@ -784,17 +793,135 @@ test_factor_compile_patterns_oom :: proc(t: ^testing.T) {
 "objects":[{"additional":-1,"keys":-1,"members":[{"name":"a","node":2}],"patterns":[{"expression":"^x_","node":3}]},
 {"additional":-1,"keys":-1,"members":[{"name":"b","node":3}]}],
 "anchors":[],"names":[],"bases":[]}`
-	l, loaded := mock.load_ir(IR)
-	testing.expect(t, loaded)
-	defer mock.loaded_destroy(&l)
-	for fail_at in 0 ..< 120 {
-		f := util.Failing{backing = context.allocator, fail_at = fail_at, sticky = true}
-		p, err := check.compile(&l.d, util.failing_allocator(&f))
-		if err.kind == .None {
-			check.plan_destroy(&p)
-		} else {
-			testing.expect_value(t, err.kind, check.Error_Kind.No_Memory)
+	run := Compile_Run{text = IR, input = `{}`, valid = true}
+	s := sweep_both(compile_under, &run)
+	testing.expect(t, run.wrong == 0 && s.bad == 0)
+
+	// B081 C2: unevaluatedProperties with sink stops immediately on step-budget fatal.
+	{
+		b := mock.db_init()
+		fn := mock.db_node(&b, mock.make_node({}))
+		rn := mock.make_node({.Object}); rn.unevaluated_properties = fn
+		rn.all_of = mock.db_ids(&b, mock.db_node(&b, mock.make_node({.Object})))
+		b.d.root = mock.db_node(&b, rn)
+		pu := mock.db_compile(t, &b)
+		defer check.plan_destroy(&pu)
+		s: check.Sink; check.sink_init(&s); defer check.sink_destroy(&s)
+		ru := mock.check_text(`{"a":1,"b":2,"c":3,"d":4}`, &pu, opts = {budget = {steps = 3}}, sink = &s)
+		defer check.result_destroy(&ru)
+		testing.expect_value(t, ru.err.kind, check.Error_Kind.Exceeded)
+	}
+	// B081 C7: capture_start under tight mem_budget reports .Exceeded (not .No_Memory).
+	{
+		b := mock.db_init()
+		rn := mock.make_node({.Array}, {unique = true})
+		b.d.root = mock.db_node(&b, rn)
+		pc := mock.db_compile(t, &b)
+		defer check.plan_destroy(&pc)
+		rc := mock.check_text(`[1,2,3,4,5,6,7,8]`, &pc, opts = {budget = {memory = 16}})
+		defer check.result_destroy(&rc)
+		testing.expect_value(t, rc.err.kind, check.Error_Kind.Exceeded)
+	}
+	// B081 C5: format_dup_key_detail OOM propagates .No_Memory (not silent .Not_Unique).
+	{
+		b := mock.db_init()
+		kc := slice.clone([]rules.Key_Constraint{{members = slice.clone([]string{"id"}), primary = true}})
+		kn := mock.make_node({.Array}); kn.array = mock.db_arr(&b, rules.Array{items = rules.NONE, keys = kc})
+		b.d.root = mock.db_node(&b, kn)
+		pk := mock.db_compile(t, &b)
+		defer check.plan_destroy(&pk)
+		m0 := [1]rules.Member_Value{{key = "id", value = string("very_long_key_value_for_oom")}}
+		rows := [2]rules.Value{m0[:], m0[:]}
+		k_ctx := struct { val: rules.Value, plan: ^check.Plan }{rows[:], &pk}
+		expect_sticky_oom_sound(t, 40, .Not_Unique, "dup_key detail OOM", &k_ctx, proc(c: ^struct { val: rules.Value, plan: ^check.Plan }, fa: runtime.Allocator) -> check.Result {
+			return check.check_value(c.val, c.plan, {scratch = fa})
+		})
+	}
+	// B082 C1: >64-byte numeric enum inside factored object must propagate normalize_token_number OOM.
+	{
+		big_num :: "1234567890123456789012345678901234567890123456789012345678901234567890"
+		IR_NUM :: `{"root":0,"uri":"","nodes":[{"k":"o","all_of":[1,3],"resource":0},{"k":"o","object":0,"resource":0},{"k":"f","enum":[1],"has_enum":true,"resource":0},{"k":"o","object":1,"resource":0},{"k":"s","resource":0}],"arrays":[],"objects":[{"additional":-1,"keys":-1,"members":[{"name":"x","node":2,"required":true}]},{"additional":-1,"keys":-1,"members":[{"name":"y","node":4}]}],"anchors":[],"names":[],"bases":[]}`
+		pn := mock.ir_compile(t, IR_NUM)
+		defer check.plan_destroy(&pn)
+		num_ctx := struct { plan: ^check.Plan, input: string }{&pn, `{"x":` + big_num + `0}`}
+		expect_sticky_oom_sound(t, 20, .Not_A_Member, "factored numeric enum OOM", &num_ctx, proc(c: ^struct { plan: ^check.Plan, input: string }, fa: runtime.Allocator) -> check.Result {
+			return mock.check_text(c.input, c.plan, opts = {scratch = fa})
+		})
+		// R1-C5: >128-byte decoded scalar OOM in eval_scalar_leaf propagates .No_Memory.
+		b_c5 := mock.db_init(); b_c5.d.root = mock.db_node(&b_c5, mock.make_node({.Number}, {maximum = "10"}))
+		p_c5 := mock.db_compile(t, &b_c5); defer check.plan_destroy(&p_c5)
+		dec_fmt := mock.FMT
+		dec_fmt.decode = proc "contextless" (src: []u8, _: tape.Node, dst: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+			if len(dst) < len(src) { return "", false }; copy(dst, src); return string(dst[:len(src)]), true
 		}
-		if !f.failed { break }
+		dec_fmt.room = proc "contextless" (src: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int { return len(src) }
+		c5_ctx := struct { plan: ^check.Plan, fmt: ^tape.Format, inp: string }{&p_c5, &dec_fmt, strings.repeat("1", 140)}; defer delete(c5_ctx.inp)
+		expect_sticky_oom_sound(t, 10, .Above_Maximum, "eval_scalar_leaf long text number OOM", &c5_ctx, proc(c: ^struct { plan: ^check.Plan, fmt: ^tape.Format, inp: string }, fa: runtime.Allocator) -> check.Result {
+			doc, err := mock.build_text(c.inp); defer tape.destroy(&doc); doc.format = c.fmt; doc.nodes[0].kind = .Plain; doc.nodes[0].spelling = tape.SPELLING_DECODE
+			return check.check_document(&doc, c.plan, {scratch = fa}) if err == nil else check.Result{}
+		})
+	}
+	// B083 C3: factored_arr_open OOM must not leak ARR_UNIQ_IN_USE across subsequent checks.
+	{
+		ba := mock.db_init()
+		rn := mock.make_node({.Array}, {unique = true}); rn.unevaluated_items = mock.db_node(&ba, mock.make_node({}))
+		ba.d.root = mock.db_node(&ba, rn)
+		pa := mock.db_compile(t, &ba); defer check.plan_destroy(&pa)
+		expect_sticky_oom_sound(t, 20, .Not_Allowed, "factored_arr_open OOM", &pa, proc(p: ^check.Plan, fa: runtime.Allocator) -> check.Result {
+			return mock.check_text(`[1,2]`, p, opts = {scratch = fa})
+		})
+		rb := mock.check_text(`["a","a"]`, &pa); defer check.result_destroy(&rb)
+		testing.expectf(t, !rb.valid, "rb should be invalid")
+		s_b: check.Sink; check.sink_init(&s_b); defer check.sink_destroy(&s_b)
+		rbs := mock.check_text(`["a","a"]`, &pa, sink = &s_b); defer check.result_destroy(&rbs)
+		testing.expectf(t, !rbs.valid && len(s_b.entries) > 0, "sink entries=%v", s_b.entries[:])
+		has_uniq := false
+		for e in s_b.entries { if e.kind == .Not_Unique { has_uniq = true } }
+		testing.expectf(t, has_uniq, "expected Not_Unique in %v (verdict=%v/%q)", s_b.entries[:], rb.err.kind, rb.err.keyword)
+	}
+	// B84-BUG-06: long object key name is charged to output memory budget (incl. RFC 6901 escaping).
+	{
+		bl := mock.db_init()
+		fn := mock.db_node(&bl, mock.make_node({}))
+		bl.d.root = mock.db_node(&bl, mock.db_object(&bl, {additional = fn, keys = rules.NONE}, kinds = {.Object}))
+		pl := mock.db_compile(t, &bl); defer check.plan_destroy(&pl)
+		long_key := strings.repeat("a~", 200); defer delete(long_key)
+		inp := strings.concatenate({`{"`, long_key, `":1}`}); defer delete(inp)
+		s_l: check.Sink; check.sink_init(&s_l); defer check.sink_destroy(&s_l)
+		rl := mock.check_text(inp, &pl, opts = {budget = {memory = 600}}, sink = &s_l); defer check.result_destroy(&rl)
+		testing.expect_value(t, rl.err.kind, check.Error_Kind.Exceeded)
+	}
+	// B085 C4: `probe_repeats` OOM must surface `.No_Memory`, not trigger `.Unsupported`.
+	{
+		bp := mock.db_init()
+		mp := [1]rules.Member{{name = "a", node = mock.db_node(&bp, mock.make_node({.Integer}))}}
+		bp.d.root = mock.db_node(&bp, mock.db_object(&bp, {members = mp[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+		pp := mock.db_compile(t, &bp); defer check.plan_destroy(&pp)
+		expect_sticky_oom_sound(t, 25, .Wrong_Kind, "probe_repeats OOM", &pp, proc(p: ^check.Plan, fa: runtime.Allocator) -> check.Result {
+			return mock.check_text_nil_build(`{"a":"bad","k0":1,"k1":1,"k2":1,"k3":1,"k4":1,"k5":1,"k6":1,"k7":1,"k8":1,"k9":1,"k10":1,"k11":1,"k12":1,"k13":1,"k14":1,"k15":1,"k16":1,"k17":1}`, p, &mock.FMT, {dups = .Last, scratch = fa})
+		})
+	}
+	// B085 C6: `replay_factored` returning `runtime.Allocator_Error` maps to `.No_Memory`, not `.Walk`.
+	{
+		oom_fmt := mock.FMT
+		oom_fmt.caps += {.Walks_Alone}
+		oom_walk :: proc "contextless" (src: []u8, opts: tape.Options, h: ^check.Checker, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
+			if len(src) == 2 { return 0, runtime.Allocator_Error.Out_Of_Memory, false }
+			r := regs^
+			r, _ = check.checker_hook(h, r, {lo = 0, kind = .Object, role = .Value})
+			r, _ = check.checker_hook(h, r, {lo = 0, n = 1, kind = .String, role = .Key})
+			r, _ = check.checker_hook(h, r, {lo = 1, kind = .Object, role = .Value})
+			r, _ = check.checker_hook(h, r, {lo = 2, n = 1, kind = .String, role = .Key})
+			r, _ = check.checker_hook(h, r, {lo = 2, n = 1, kind = .String, role = .Value})
+			r, _ = check.checker_hook(h, r, {lo = 3, n = 0, kind = .End, role = .Value})
+			r, _ = check.checker_hook(h, r, {lo = 3, n = 0, kind = .End, role = .Value})
+			return 3, nil, true
+		}
+		p_c6 := mock.ir_compile(t, `{"root":0,"uri":"","nodes":[{"k":"o","object":0,"resource":0},{"k":"o","any_of":[2,4],"resource":0},{"k":"o","object":1,"resource":0},{"k":"i","resource":0},{"k":"o","object":2,"resource":0},{"k":"s","resource":0}],"arrays":[],"objects":[{"additional":-1,"keys":-1,"members":[{"name":"v","node":1}]},{"additional":-1,"keys":-1,"members":[{"name":"a","node":3,"required":true}]},{"additional":-1,"keys":-1,"members":[{"name":"b","node":5,"required":true}]}],"anchors":[],"names":[],"bases":[]}`)
+		defer check.plan_destroy(&p_c6)
+		s_c6: check.Sink; check.sink_init(&s_c6); defer check.sink_destroy(&s_c6)
+		r_c6 := check.check_stream(transmute([]u8)string("v{xz"), &p_c6, &oom_fmt, {arm_errors = true}, {}, &s_c6, context.allocator, check.Checker, oom_walk)
+		defer check.result_destroy(&r_c6)
+		testing.expect_value(t, r_c6.err.kind, check.Error_Kind.No_Memory)
 	}
 }

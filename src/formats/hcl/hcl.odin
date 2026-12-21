@@ -135,7 +135,7 @@ build_as :: #force_no_inline proc(src: []u8, $LAX: bool, opts: Options, caller: 
 		return walk_text(src, LAX, opts, h, regs, a, ctx, ops_build.builder_hook_facts)
 	}
 	// Duplicate keys are rejected during `Hcl_Tree` construction, so no post-build duplicate scan is needed.
-	return ops_build.read_build(src, &FORMATS[.Hcl], &RULES, opts, caller, node_bound, walk_fn, ops_build.builder_finish_noop, max(int))
+	return ops_build.read_build(src, &FORMATS[.Hcl], &RULES, opts, caller, node_bound, walk_fn, nil, max(int))
 }
 
 @(private = "file")

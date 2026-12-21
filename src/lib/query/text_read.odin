@@ -172,9 +172,13 @@ form_component :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
 		switch {
 		case s[i] == '+':
 			b = ' '
-		case s[i] == '%' && i + 2 < len(s) && spell.HEX_NIBBLE[s[i + 1]] | spell.HEX_NIBBLE[s[i + 2]] <= 15:
-			b = spell.HEX_NIBBLE[s[i + 1]] << 4 | spell.HEX_NIBBLE[s[i + 2]]
-			i += 2
+		case s[i] == '%' && i + 2 < len(s):
+			if hb, ok := spell.hex_byte(s[i + 1], s[i + 2]); ok {
+				b = hb
+				i += 2
+			} else {
+				b = s[i]
+			}
 		case:
 			b = s[i]
 		}

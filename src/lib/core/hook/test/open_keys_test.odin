@@ -51,8 +51,21 @@ test_decode_bytes :: proc "contextless" (src: []u8, t: tape.Token, buf: []u8) ->
 }
 
 @(private = "file")
+test_room :: proc "contextless" (src: []u8, tok: tape.Node, _: ^tape.Format_Ext) -> int {
+	return int(tok.n)
+}
+
+@(private = "file")
+test_decode :: proc "contextless" (src: []u8, tok: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+	if len(buf) < int(tok.n) {
+		return "", false
+	}
+	return string(test_decode_bytes(src, tok, buf)), true
+}
+
+@(private = "file")
 test_same_text :: proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: tape.Token) -> bool {
-	abuf, bbuf: [64]u8 = ---, ---
+	abuf, bbuf: [600]u8 = ---, ---
 	as := test_decode_bytes(src, a, abuf[:])
 	bs := test_decode_bytes(other, b, bbuf[:])
 	return string(as) == string(bs)
@@ -60,14 +73,16 @@ test_same_text :: proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: 
 
 @(private = "file")
 test_key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
-	buf: [64]u8 = ---
+	buf: [600]u8 = ---
 	return tape.text_hash(test_decode_bytes(src, t, buf[:]), seed)
 }
 
-@(private = "file", rodata)
+@(private, rodata)
 TEST_FMT := tape.Format{
 	name      = "test",
 	bounds    = test_bounds,
+	room      = test_room,
+	decode    = test_decode,
 	same_text = test_same_text,
 	key_hash  = test_key_hash,
 }
@@ -212,24 +227,16 @@ open_keys_large_object_spills_and_frees_cleanly :: proc(t: ^testing.T) {
 	// Build a 100-key object (> 64 inline room, > 128 inline hash slots -> heap spill for both room and slots).
 	sb := strings.builder_make()
 	defer strings.builder_destroy(&sb)
-	toks := make([dynamic]tape.Token)
+	toks := make([dynamic]tape.Token, 0, 100)
 	defer delete(toks)
 	strings.write_byte(&sb, '{')
 	for i in 0 ..< 100 {
-		if i > 0 {
-			strings.write_byte(&sb, ',')
-		}
-		strings.write_byte(&sb, '"')
-		lo := u64(strings.builder_len(sb))
-		fmt.sbprintf(&sb, "key_%03d", i)
-		n := u64(strings.builder_len(sb)) - lo
-		strings.write_string(&sb, `":1`)
-		append(&toks, key_tok(lo, n))
+		lo := u64(strings.builder_len(sb) + (2 if i > 0 else 1))
+		fmt.sbprintf(&sb, `%s"key_%03d":1`, "," if i > 0 else "", i)
+		append(&toks, key_tok(lo, 7))
 	}
-	// Add one duplicate of key_010 at the end.
-	strings.write_string(&sb, `,"`)
-	dup_lo := u64(strings.builder_len(sb))
-	strings.write_string(&sb, `key_010":2}`)
+	dup_lo := u64(strings.builder_len(sb) + 2)
+	strings.write_string(&sb, `,"key_010":2}`)
 	dup_tok := key_tok(dup_lo, 7)
 
 	src := transmute([]u8)strings.to_string(sb)
@@ -355,8 +362,8 @@ open_keys_length_boundaries_single_pop_and_check_open :: proc(t: ^testing.T) {
 	// 1. Overlapping-word equality boundaries: equal vs differing at first, mid, and last byte.
 	lengths := [?]int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33}
 	for n in lengths {
-		buf := make([]u8, 2 * max(n, 1))
-		defer delete(buf)
+		storage: [66]u8
+		buf := storage[:2 * max(n, 1)]
 		for i in 0 ..< n {
 			buf[i] = u8('a' + (i % 26))
 			buf[n + i] = buf[i]
@@ -427,48 +434,8 @@ open_keys_length_boundaries_single_pop_and_check_open :: proc(t: ^testing.T) {
 @(test)
 open_keys_seeded_hash_semantics :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-
-	seeded_room :: proc "contextless" (src: []u8, tok: tape.Node, _: ^tape.Format_Ext) -> int {
-		_ = src
-		return int(tok.n)
-	}
-	seeded_decode :: proc "contextless" (src: []u8, tok: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
-		raw := src[tok.lo:][:tok.n]
-		if len(buf) < len(raw) {
-			return "", false
-		}
-		out := 0
-		for i := 0; i < len(raw); i += 1 {
-			if raw[i] == '\\' && i + 1 < len(raw) {
-				i += 1
-			}
-			buf[out] = raw[i]
-			out += 1
-		}
-		return string(buf[:out]), true
-	}
-	seeded_same :: proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: tape.Token) -> bool {
-		abuf, bbuf: [600]u8 = ---, ---
-		as, aok := seeded_decode(src, a, abuf[:], nil)
-		bs, bok := seeded_decode(other, b, bbuf[:], nil)
-		return aok && bok && as == bs
-	}
-	seeded_key_hash :: proc "contextless" (src: []u8, tok: tape.Token, seed: u64 = 0) -> u32 {
-		buf: [600]u8 = ---
-		if s, ok := seeded_decode(src, tok, buf[:], nil); ok {
-			return tape.text_hash(transmute([]u8)s, seed)
-		}
-		return tape.text_hash(src[tok.lo:][:tok.n], seed)
-	}
-	seeded_fmt := tape.Format{
-		name      = "test-seeded",
-		bounds    = test_bounds,
-		decode    = seeded_decode,
-		room      = seeded_room,
-		same_text = seeded_same,
-		key_hash  = seeded_key_hash,
-	}
-
+	long_raw := strings.repeat("z", 540)
+	defer delete(long_raw)
 	for seed in ([]u64{0xCAFEBABE_12345678, tape.random_seed()}) {
 		// Wide object (> 12 keys, hashed): plain + escaped duplicates and >512 B decoded key.
 		sb: strings.Builder
@@ -477,71 +444,39 @@ open_keys_seeded_hash_semantics :: proc(t: ^testing.T) {
 		strings.write_byte(&sb, '{')
 		spans: [18][2]u64
 		flags: [18]u16
-		n := 0
-		for i in 0 ..< 14 {
-			if i > 0 {
-				strings.write_byte(&sb, ',')
-			}
-			klo := u64(strings.builder_len(sb) + 1)
-			fmt.sbprintf(&sb, `"k_%02d"`, i)
-			khi := u64(strings.builder_len(sb) - 1)
-			spans[n] = {klo, khi - klo}
-			flags[n] = 0
-			n += 1
-			strings.write_string(&sb, ":1")
+		add_key :: proc(sb: ^strings.Builder, spans: ^[18][2]u64, flags: ^[18]u16, idx: int, raw: string, flag: u16, val: string) {
+			if idx > 0 { strings.write_byte(sb, ',') }
+			spans[idx] = {u64(strings.builder_len(sb^) + 1), u64(len(raw))}
+			flags[idx] = flag
+			fmt.sbprintf(sb, `"%s":%s`, raw, val)
 		}
-		// Long (> 512 B) plain key followed by identical decoded key (trailing `\z` -> `z`).
-		long_raw := strings.repeat("z", 540)
-		defer delete(long_raw)
-		strings.write_byte(&sb, ',')
-		l1_lo := u64(strings.builder_len(sb) + 1)
-		strings.write_string(&sb, `"`)
-		strings.write_string(&sb, long_raw)
-		strings.write_string(&sb, `"`)
-		l1_hi := u64(strings.builder_len(sb) - 1)
-		spans[n] = {l1_lo, l1_hi - l1_lo}
-		flags[n] = 0
-		n += 1
-		strings.write_string(&sb, ":1,")
-
-		l2_lo := u64(strings.builder_len(sb) + 1)
-		strings.write_string(&sb, `"`)
-		strings.write_string(&sb, long_raw[:539])
-		strings.write_string(&sb, `\z"`)
-		l2_hi := u64(strings.builder_len(sb) - 1)
-		spans[n] = {l2_lo, l2_hi - l2_lo}
-		flags[n] = tape.SPELLING_DECODE
-		n += 1
-		strings.write_string(&sb, ":2,")
-
-		// Also verify plain `"k_05"` duplicates entry 5 even when hashed under non-zero seed.
-		dup_lo := u64(strings.builder_len(sb) + 1)
-		strings.write_string(&sb, `"k_05"`)
-		dup_hi := u64(strings.builder_len(sb) - 1)
-		spans[n] = {dup_lo, dup_hi - dup_lo}
-		flags[n] = 0
-		n += 1
-		strings.write_string(&sb, ":3}")
+		for i in 0 ..< 14 {
+			kbuf: [4]u8
+			add_key(&sb, &spans, &flags, i, fmt.bprintf(kbuf[:], "k_%02d", i), 0, "1")
+		}
+		add_key(&sb, &spans, &flags, 14, long_raw, 0, "1")
+		escaped := strings.concatenate({long_raw[:539], `\z`})
+		defer delete(escaped)
+		add_key(&sb, &spans, &flags, 15, escaped, tape.SPELLING_DECODE, "2")
+		add_key(&sb, &spans, &flags, 16, "k_05", 0, "3")
+		strings.write_byte(&sb, '}')
 
 		src := transmute([]u8)strings.to_string(sb)
 		room: [32]hook.Open_Key
 		ctx := runtime.default_context()
 		ok: hook.Open_Keys
-		hook.open_keys_init(&ok, room[:], src, &seeded_fmt, context.allocator, &ctx, seed)
+		hook.open_keys_init(&ok, room[:], src, &TEST_FMT, context.allocator, &ctx, seed)
 		defer hook.open_keys_destroy(&ok)
-
 		hook.open_keys_open(&ok)
 		for i in 0 ..< 16 {
 			hook.open_keys_key(&ok, key_tok(spans[i][0], spans[i][1], .String, flags[i]))
 		}
 		hook.open_keys_check_open(&ok)
-		// Duplicate >512 B decoded key matches entry 14's plain key (`bounds` adjusts by opening `"` = -1).
 		testing.expect_value(t, ok.repeat, u64(spans[15][0] - 1))
 		testing.expect_value(t, ok.n, 16)
 
-		// Also check plain duplicate `"k_05"` on a fresh Open_Keys without the >512 B duplicate masking it.
 		ok_plain: hook.Open_Keys
-		hook.open_keys_init(&ok_plain, room[:], src, &seeded_fmt, context.allocator, &ctx, seed)
+		hook.open_keys_init(&ok_plain, room[:], src, &TEST_FMT, context.allocator, &ctx, seed)
 		defer hook.open_keys_destroy(&ok_plain)
 		hook.open_keys_open(&ok_plain)
 		for i in 0 ..< 15 {

@@ -31,51 +31,28 @@ Typed_Refusal :: enum u8 {
 	Out_Of_Range, // a date-time `time.Time` does not hold
 }
 
-// Exhaustive rule table indexed by `Typed_Refusal` so adding an enumerator without a rule is a compile error.
-@(private = "file")
-RULE_DETAILS :: [Typed_Refusal]tape.Rule{
-	.None               = {},
-	.Expected_Integer   = {"expected_integer", "Expected an integer"},
-	.Expected_Number    = {"expected_number", "Expected a number"},
-	.Expected_String    = {"expected_string", "Expected a string"},
-	.Expected_Bool      = {"expected_bool", "Expected a boolean"},
-	.Expected_Object    = {"expected_object", "Expected an object"},
-	.Expected_Array     = {"expected_array", "Expected an array"},
-	.Expected_Name      = {"expected_name", "Expected an enum member's name"},
-	.Expected_Date_Time = {"expected_date_time", "Expected a date-time"},
-	.Above_Maximum      = {"above_maximum", "Number above the type's maximum"},
-	.Below_Minimum      = {"below_minimum", "Number below the type's minimum"},
-	.Not_A_Member       = {"not_a_member", "Not a member of the enum"},
-	.Too_Few            = {"too_few", "Fewer elements than the array holds"},
-	.Too_Many           = {"too_many", "More elements than the array holds"},
-	.Missing_Field      = {"missing_field", "Required field missing"},
-	.Unknown_Field      = {"unknown_field", "Field not in the type"},
-	.No_Arm             = {"no_arm", "No union arm takes the value"},
-	.Bad_Date_Time      = {"bad_date_time", "Invalid RFC 3339 date-time"},
-	.Out_Of_Range       = {"out_of_range", "Date-time out of range"},
-}
-
+// Rule table indexed by `Typed_Refusal`.
 @(rodata)
 RULES := tape.Rules{"typed", {
-	int(Typed_Refusal.None)               = RULE_DETAILS[.None],
-	int(Typed_Refusal.Expected_Integer)   = RULE_DETAILS[.Expected_Integer],
-	int(Typed_Refusal.Expected_Number)    = RULE_DETAILS[.Expected_Number],
-	int(Typed_Refusal.Expected_String)    = RULE_DETAILS[.Expected_String],
-	int(Typed_Refusal.Expected_Bool)      = RULE_DETAILS[.Expected_Bool],
-	int(Typed_Refusal.Expected_Object)    = RULE_DETAILS[.Expected_Object],
-	int(Typed_Refusal.Expected_Array)     = RULE_DETAILS[.Expected_Array],
-	int(Typed_Refusal.Expected_Name)      = RULE_DETAILS[.Expected_Name],
-	int(Typed_Refusal.Expected_Date_Time) = RULE_DETAILS[.Expected_Date_Time],
-	int(Typed_Refusal.Above_Maximum)      = RULE_DETAILS[.Above_Maximum],
-	int(Typed_Refusal.Below_Minimum)      = RULE_DETAILS[.Below_Minimum],
-	int(Typed_Refusal.Not_A_Member)       = RULE_DETAILS[.Not_A_Member],
-	int(Typed_Refusal.Too_Few)            = RULE_DETAILS[.Too_Few],
-	int(Typed_Refusal.Too_Many)           = RULE_DETAILS[.Too_Many],
-	int(Typed_Refusal.Missing_Field)      = RULE_DETAILS[.Missing_Field],
-	int(Typed_Refusal.Unknown_Field)      = RULE_DETAILS[.Unknown_Field],
-	int(Typed_Refusal.No_Arm)             = RULE_DETAILS[.No_Arm],
-	int(Typed_Refusal.Bad_Date_Time)      = RULE_DETAILS[.Bad_Date_Time],
-	int(Typed_Refusal.Out_Of_Range)       = RULE_DETAILS[.Out_Of_Range],
+	int(Typed_Refusal.None)               = {},
+	int(Typed_Refusal.Expected_Integer)   = {"expected_integer", "Expected an integer"},
+	int(Typed_Refusal.Expected_Number)    = {"expected_number", "Expected a number"},
+	int(Typed_Refusal.Expected_String)    = {"expected_string", "Expected a string"},
+	int(Typed_Refusal.Expected_Bool)      = {"expected_bool", "Expected a boolean"},
+	int(Typed_Refusal.Expected_Object)    = {"expected_object", "Expected an object"},
+	int(Typed_Refusal.Expected_Array)     = {"expected_array", "Expected an array"},
+	int(Typed_Refusal.Expected_Name)      = {"expected_name", "Expected an enum member's name"},
+	int(Typed_Refusal.Expected_Date_Time) = {"expected_date_time", "Expected a date-time"},
+	int(Typed_Refusal.Above_Maximum)      = {"above_maximum", "Number above the type's maximum"},
+	int(Typed_Refusal.Below_Minimum)      = {"below_minimum", "Number below the type's minimum"},
+	int(Typed_Refusal.Not_A_Member)       = {"not_a_member", "Not a member of the enum"},
+	int(Typed_Refusal.Too_Few)            = {"too_few", "Fewer elements than the array holds"},
+	int(Typed_Refusal.Too_Many)           = {"too_many", "More elements than the array holds"},
+	int(Typed_Refusal.Missing_Field)      = {"missing_field", "Required field missing"},
+	int(Typed_Refusal.Unknown_Field)      = {"unknown_field", "Field not in the type"},
+	int(Typed_Refusal.No_Arm)             = {"no_arm", "No union arm takes the value"},
+	int(Typed_Refusal.Bad_Date_Time)      = {"bad_date_time", "Invalid RFC 3339 date-time"},
+	int(Typed_Refusal.Out_Of_Range)       = {"out_of_range", "Date-time out of range"},
 }}
 
 // The action a refused read answers token `t` with: a key's member and a container are passed, as the walk judges
@@ -93,7 +70,7 @@ dead_action :: #force_inline proc "contextless" (t: tape.Token) -> hook.Action {
 @(private)
 token_start :: #force_inline proc "contextless" (h: ^Reader, t: tape.Token) -> u64 {
 	head: u8
-	if t.kind < .Array {
+	if t.kind < .Array && h.format != nil && h.format.bounds != nil {
 		head, _ = h.format.bounds(h.base[:h.len], t)
 	}
 	return t.lo - min(t.lo, u64(head))

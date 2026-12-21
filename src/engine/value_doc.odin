@@ -31,8 +31,8 @@ VALUE_DOC_FORMAT := tape.Format {
 	caps      = {},
 	dups      = .Last,
 	number    = docbuf.extended_number,
-	same_text = docbuf.plain_same_text,
-	key_hash  = docbuf.plain_key_hash,
+	same_text = tape.plain_same_text,
+	key_hash  = tape.plain_key_hash,
 }
 
 @(private = "file")
@@ -256,7 +256,7 @@ value_to_document :: proc(
 			note_child(open[:], false)
 		case .Number:
 			if nf, is_nf := vd_non_finite_f64(v); is_nf {
-				tok := "NaN" if math.is_nan(nf) else ("-Infinity" if nf < 0 else "Infinity")
+				tok := spell.nonfinite_f64(nf)
 				docbuf.append_text_node(&b, tok, .Number, .Value) or_return
 				note_child(open[:], false)
 			} else {

@@ -73,9 +73,8 @@ xi_percent_decode :: proc(href: string, buf: ^[dynamic]u8) -> (res: string, err:
 	raw := transmute([]u8)href
 	for i := 0; i < len(raw); {
 		if raw[i] == '%' && i + 2 < len(raw) {
-			hi, lo := spell.HEX_NIBBLE[raw[i + 1]], spell.HEX_NIBBLE[raw[i + 2]]
-			if hi < 16 && lo < 16 {
-				append(buf, (hi << 4) | lo) or_return
+			if b, ok := spell.hex_byte(raw[i + 1], raw[i + 2]); ok {
+				append(buf, b) or_return
 				i += 3
 				continue
 			}
@@ -198,7 +197,7 @@ xinclude_fs_transcode :: proc(
 		}
 		topts.max_output_bytes = ctx.max_bytes - ctx.transcoded_bytes
 	}
-	out, _, owned, terr := engine.transcode_to_utf8(bytes, enc, topts, allocator)
+	out, _, owned, _, terr := engine.transcode_to_utf8(bytes, enc, topts, allocator)
 	if terr.kind != .None {
 		if terr.kind == .Output_Limit_Exceeded && ctx != nil { ctx.limit_exceeded = true }
 		if owned { delete(out, allocator) }

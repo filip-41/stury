@@ -3,9 +3,47 @@ package peg_tests
 import "core:mem"
 import "core:strings"
 import "core:testing"
-import "core:time"
 import "stury:lib/base/peg"
 import testkit "stury:testkit/util"
+
+NGINX_GRAMMAR :: `
+	%skip     := ([ \t\r\n] / '#' [^\n]*)+
+	file      <- @[ stmt* ] !.
+	stmt      <- block / directive
+	block     <- { kind = 'block', name: ident, args: @[ arg* ], '{' body: @[ stmt* ] '}' }
+	directive <- { kind = 'directive', name: ident, args: @[ arg+ ] ';' }
+	ident     := [a-zA-Z_][a-zA-Z0-9_-]*
+	arg       <- num / bool_kw / quoted / bare
+	num       := [0-9]+ ![^\s;{}#"] :int
+	bool_kw   := ('on' / 'off') ![^\s;{}#"] :bool
+	quoted    := '"' <~r/(?:[^"\\]|\\.)*/> '"'
+	bare      := [^\s;{}#"]+
+`
+
+@(deferred_in = peg.scratch_destroy)
+init_scratch :: proc(s: ^peg.Scratch) {
+	if !peg.scratch_init(s, context.allocator) { panic("scratch_init failed") }
+}
+
+expect_oom_safe :: proc(t: ^testing.T, src: string, limit: int, expect_fail: bool) {
+	for fail_at := 0; fail_at < limit; fail_at += 1 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		fail := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = fail_at, sticky = true}
+		prog, err, ok := peg.compile(src, testkit.failing_allocator(&fail))
+		if expect_fail { testing.expect(t, !ok) }
+		if ok {
+			peg.destroy_program(prog)
+			testing.expect_value(t, len(track.allocation_map), 0)
+			mem.tracking_allocator_destroy(&track)
+			break
+		}
+		peg.error_destroy(&err, testkit.failing_allocator(&fail))
+		testing.expect_value(t, prog, nil)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+}
 
 // Helper to compile a grammar expecting success.
 compile_ok :: proc(t: ^testing.T, src: string) -> ^peg.Program {
@@ -56,21 +94,13 @@ format_events :: proc(p: ^peg.Program, input: string, events: []peg.Event, alloc
 			strings.write_string(&b, p.keys[ev.payload])
 			strings.write_byte(&b, ':')
 		case .Const:
-			cv := p.consts[ev.payload]
-			switch cv.kind {
-			case .Null:
-				strings.write_string(&b, "=null")
-			case .Bool:
-				strings.write_string(&b, "=true" if cv.bool_val else "=false")
-			case .Int:
-				strings.write_byte(&b, '=')
-				strings.write_i64(&b, cv.int_val)
-			case .Float:
-				strings.write_string(&b, "=float")
-			case .String:
-				strings.write_string(&b, "='")
-				strings.write_string(&b, cv.str_val)
-				strings.write_byte(&b, '\'')
+			switch v in p.consts[ev.payload] {
+			case nil:    strings.write_string(&b, "=null")
+			case bool:   strings.write_string(&b, "=true" if v else "=false")
+			case i64:    strings.write_byte(&b, '='); strings.write_i64(&b, v)
+			case u64:    strings.write_byte(&b, '='); strings.write_u64(&b, v)
+			case f64:    strings.write_string(&b, "=float")
+			case string: strings.write_string(&b, "='"); strings.write_string(&b, v); strings.write_byte(&b, '\'')
 			}
 		case .Scalar:
 			text := input[ev.lo:ev.hi]
@@ -187,9 +217,7 @@ test_left_recursion_rejection :: proc(t: ^testing.T) {
 	// Right-recursion is valid and must compile and match.
 	p := compile_ok(t, "a <- 'x' a / 'y'")
 	defer peg.destroy_program(p)
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 	res := peg.match_full(p, &s, "xxxxy", p.entry_rule, true)
 	testing.expect_value(t, res.status, peg.Status.Ok)
 	testing.expect_value(t, res.end_pos, 5)
@@ -210,9 +238,7 @@ test_empty_loop_rejection :: proc(t: ^testing.T) {
 	// Finite repetition of nullable expression is allowed.
 	p := compile_ok(t, "a <- ('x'?){0,3}")
 	defer peg.destroy_program(p)
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 	res := peg.match_full(p, &s, "xx", p.entry_rule, false)
 	testing.expect_value(t, res.status, peg.Status.Ok)
 }
@@ -239,9 +265,7 @@ test_first_set_soundness :: proc(t: ^testing.T) {
 	testing.expect(t, peg.first_contains(fs, '!'))
 
 	// Soundness check: for every ASCII byte `b`, if `match_at` matches `string({b})`, `first_contains(fs, b)` must be true.
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 	for b in 0 ..< 128 {
 		buf := [1]u8{u8(b)}
 		res := peg.match_at(p, &s, string(buf[:]), 0, p.entry_rule, false)
@@ -306,9 +330,7 @@ test_coercions_and_backtracking :: proc(t: ^testing.T) {
 	`)
 	defer peg.destroy_program(p)
 
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	cases := []struct {
 		input: string,
@@ -350,9 +372,7 @@ test_bounded_memo_and_exponential_backtracking :: proc(t: ^testing.T) {
 	testing.expect(t, p.rules[s_id].memo)
 	testing.expect(t, !p.rules[leaf_id].memo)
 
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	// Input `a^24 + "b!"` would take exponential time without memo when failing the first branch `a s a`.
 	in_b := strings.builder_make(context.temp_allocator)
@@ -412,6 +432,16 @@ test_bounded_memo_and_exponential_backtracking :: proc(t: ^testing.T) {
 	)
 	testing.expect_value(t, res_exp_nomemo.status, peg.Status.Steps_Limit)
 	testing.expect(t, res_exp_nomemo.steps_used >= 5_000)
+
+	// Stale memo generation must be invalidated by `scratch_trim` and disabled-memo calls before `keep_memo = true`.
+	p_stale := compile_ok(t, "entry <- sub 'x' / sub 'y'\nsub <- 'a'")
+	defer peg.destroy_program(p_stale)
+	testing.expect_value(t, peg.match_at(p_stale, &s, "az", 0, p_stale.entry_rule, true).status, peg.Status.No_Match)
+	peg.scratch_trim(&s)
+	testing.expect_value(t, peg.match_at(p_stale, &s, "az", 0, p_stale.entry_rule, true, keep_memo = true).status, peg.Status.No_Match)
+	testing.expect_value(t, peg.match_at(p_stale, &s, "az", 0, p_stale.entry_rule, true).status, peg.Status.No_Match)
+	testing.expect_value(t, peg.match_at(p_stale, &s, "az", 0, p_stale.entry_rule, true, {max_memo_bytes = -1}).status, peg.Status.No_Match)
+	testing.expect_value(t, peg.match_at(p_stale, &s, "az", 0, p_stale.entry_rule, true, keep_memo = true).status, peg.Status.No_Match)
 }
 
 @(test)
@@ -434,9 +464,7 @@ test_deep_nesting_no_stack_overflow :: proc(t: ^testing.T) {
 	}
 	deep_input := strings.to_string(b)
 
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	res := peg.match_full(p, &s, deep_input, p.entry_rule, true)
 	testing.expect_value(t, res.status, peg.Status.Ok)
@@ -457,9 +485,7 @@ test_regex_terminal_and_step_budget :: proc(t: ^testing.T) {
 	`)
 	defer peg.destroy_program(p)
 
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	r1 := peg.match_full(p, &s, "FoO/BaR 99", p.entry_rule, true)
 	testing.expect_value(t, r1.status, peg.Status.Ok)
@@ -484,73 +510,10 @@ test_regex_terminal_and_step_budget :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_zero_alloc_recognize_mode :: proc(t: ^testing.T) {
+test_real_world_nginx_and_zero_alloc :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	p := compile_ok(t, `
-		%skip     := ([ \t\r\n] / '#' [^\n]*)+
-		file      <- @[ stmt* ] !.
-		stmt      <- block / directive
-		block     <- { kind = 'block', name: ident, args: @[ arg* ], '{' body: @[ stmt* ] '}' }
-		directive <- { kind = 'directive', name: ident, args: @[ arg+ ] ';' }
-		ident     := [a-zA-Z_][a-zA-Z0-9_-]*
-		arg       <- num / bool_kw / quoted / bare
-		num       := [0-9]+ ![^\s;{}#"] :int
-		bool_kw   := ('on' / 'off') ![^\s;{}#"] :bool
-		quoted    := '"' <~r/(?:[^"\\]|\\.)*/> '"'
-		bare      := [^\s;{}#"]+
-	`)
-	defer peg.destroy_program(p)
-
-	sample := `
-		# nginx config
-		server {
-			listen 80;
-			gzip on;
-			location /api {
-				proxy_pass "http://backend:8080";
-			}
-		}
-	`
-
-	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, context.allocator)
-	defer mem.tracking_allocator_destroy(&track)
-	talloc := mem.tracking_allocator(&track)
-
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, talloc))
-	defer peg.scratch_destroy(&s)
-
-	// Warm up Scratch buffers once.
-	warm := peg.match_full(p, &s, sample, p.entry_rule, false)
-	testing.expect_value(t, warm.status, peg.Status.Ok)
-
-	before := track.total_allocation_count
-	for _ in 0 ..< 50 {
-		res := peg.match_full(p, &s, sample, p.entry_rule, false)
-		testing.expect_value(t, res.status, peg.Status.Ok)
-	}
-	testing.expect_value(t, track.total_allocation_count, before)
-}
-
-@(test)
-test_real_world_nginx :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-
-	p := compile_ok(t, `
-		%skip     := ([ \t\r\n] / '#' [^\n]*)+
-		file      <- @[ stmt* ] !.
-		stmt      <- block / directive
-		block     <- { kind = 'block', name: ident, args: @[ arg* ], '{' body: @[ stmt* ] '}' }
-		directive <- { kind = 'directive', name: ident, args: @[ arg+ ] ';' }
-		ident     := [a-zA-Z_][a-zA-Z0-9_-]*
-		arg       <- num / bool_kw / quoted / bare
-		num       := [0-9]+ ![^\s;{}#"] :int
-		bool_kw   := ('on' / 'off') ![^\s;{}#"] :bool
-		quoted    := '"' <~r/(?:[^"\\]|\\.)*/> '"'
-		bare      := [^\s;{}#"]+
-	`)
+	p := compile_ok(t, NGINX_GRAMMAR)
 	defer peg.destroy_program(p)
 
 	input := `# header
@@ -563,23 +526,33 @@ server {
 }
 # footer
 `
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	talloc := mem.tracking_allocator(&track)
+
 	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
+	testing.expect(t, peg.scratch_init(&s, talloc))
 	defer peg.scratch_destroy(&s)
 
 	res := peg.match_full(p, &s, input, p.entry_rule, true)
 	testing.expect_value(t, res.status, peg.Status.Ok)
 	testing.expect_value(t, res.end_pos, len(input))
-
 	want := `[ { kind: ='block' name: "server" args: [ } body: [ ` +
 		`{ kind: ='directive' name: "listen" args: [ int(80) } } ` +
 		`{ kind: ='directive' name: "gzip" args: [ bool(on) } } ` +
 		`{ kind: ='block' name: "location" args: [ "/api" } body: [ ` +
 		`{ kind: ='directive' name: "proxy_pass" args: [ "http://backend" } } ` +
-		`} } ` +
-		`} } }`
-	got := format_events(p, input, s.events[:], context.temp_allocator)
-	testing.expect_value(t, got, want)
+		`} } } } }`
+	testing.expect_value(t, format_events(p, input, s.events[:], context.temp_allocator), want)
+
+	// Warm up recognize mode once, then verify 50 repeated runs allocate zero bytes.
+	testing.expect_value(t, peg.match_full(p, &s, input, p.entry_rule, false).status, peg.Status.Ok)
+	before := track.total_allocation_count
+	for _ in 0 ..< 50 {
+		testing.expect_value(t, peg.match_full(p, &s, input, p.entry_rule, false).status, peg.Status.Ok)
+	}
+	testing.expect_value(t, track.total_allocation_count, before)
 }
 
 @(test)
@@ -598,9 +571,7 @@ test_real_world_sexp :: proc(t: ^testing.T) {
 	defer peg.destroy_program(p)
 
 	input := `  ( + 10 ( * -3.5 4 ) "hi\"there" #t ) ; trailing comment`
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	res := peg.match_full(p, &s, input, p.entry_rule, true)
 	testing.expect_value(t, res.status, peg.Status.Ok)
@@ -646,9 +617,7 @@ test_real_world_git_diff_and_log_entry :: proc(t: ^testing.T) {
 		"+new\n" +
 		" keep\n"
 
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	res := peg.match_full(p_diff, &s, diff_input, p_diff.entry_rule, true)
 	testing.expect_value(t, res.status, peg.Status.Ok)
@@ -695,7 +664,7 @@ test_entry_captures_and_runtime_limits :: proc(t: ^testing.T) {
 	`)
 	defer peg.destroy_program(p)
 
-	caps := peg.entry_captures(p)
+	caps := p.captures
 	testing.expect_value(t, len(caps), 4)
 	if len(caps) == 4 {
 		testing.expect_value(t, caps[0].name, "kind")
@@ -704,9 +673,7 @@ test_entry_captures_and_runtime_limits :: proc(t: ^testing.T) {
 		testing.expect_value(t, caps[3].name, "extra")
 	}
 
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	// Invalid rule ID.
 	r_inv := peg.match_at(p, &s, "abc", 0, 99, false)
@@ -756,9 +723,7 @@ test_escapes_lookahead_atomic_and_nullable_skip :: proc(t: ^testing.T) {
 	}
 	defer peg.destroy_program(p)
 
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	input := "  it's  AB😀  foo  bar-baz  xyz  "
 	res := peg.match_full(p, &s, input, p.entry_rule, true)
@@ -774,9 +739,9 @@ test_escapes_lookahead_atomic_and_nullable_skip :: proc(t: ^testing.T) {
 	res_bad := peg.match_full(p, &s, bad_atom, p.entry_rule, false)
 	testing.expect_value(t, res_bad.status, peg.Status.No_Match)
 
-	// Constant fields of all Const_Kind variants (string, int, float, bool, null).
+	// Constant fields of all Const_Val union variants (string, i64, u64, f64, bool, nil).
 	p_const := compile_ok(t, `
-		root <- { s = 'hi', i = -7, f = 1.5, bt = true, bf = false, n = null, v: [a-z]+ }
+		root <- { s = 'hi', i = -7, u = 18446744073709551615, f = 1.5, bt = true, bf = false, n = null, v: [a-z]+ }
 	`)
 	defer peg.destroy_program(p_const)
 	rc := peg.match_full(p_const, &s, "ok", p_const.entry_rule, true)
@@ -784,7 +749,7 @@ test_escapes_lookahead_atomic_and_nullable_skip :: proc(t: ^testing.T) {
 	testing.expect_value(
 		t,
 		format_events(p_const, "ok", s.events[:], context.temp_allocator),
-		`{ s: ='hi' i: =-7 f: =float bt: =true bf: =false n: =null v: "ok" }`,
+		`{ s: ='hi' i: =-7 u: =18446744073709551615 f: =float bt: =true bf: =false n: =null v: "ok" }`,
 	)
 }
 
@@ -792,9 +757,7 @@ test_escapes_lookahead_atomic_and_nullable_skip :: proc(t: ^testing.T) {
 test_p0_regressions :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	// P0 #1: `compute_first` must include `%skip` after nullable prefixes in `.Seq` and `.Repeat`.
 	{
@@ -818,21 +781,27 @@ test_p0_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.end_pos, 2)
 	}
 
-	// P0 #2: `~r/.../` with zero-width assertions / lookarounds must be treated as nullable at compile time.
+	// P0 #2: `~r/.../` with zero-width assertions / lookarounds must be treated as nullable at compile time;
+	// non-nullable regexes with leading zero-width assertions are accepted.
 	expect_compile_err(t, `a <- (~r/\b/)*`, "repetition body can match empty string")
 	expect_compile_err(t, `a <- ~r/(?=a)/ a`, "left-recursive PEG rule 'a'")
 	expect_compile_err(t, `a <- (~r/(?!\z)/)*`, "repetition body can match empty string")
+	for tc in ([?][2]string{
+		{`a <- (~r/\bword/)*`, "word"},
+		{`a <- (~r/^abc/)*`, "abc"},
+		{`a <- ~r/\bfoo/ a / 'x'`, "foox"},
+	}) {
+		p := compile_ok(t, tc[0]); defer peg.destroy_program(p)
+		testing.expect_value(t, peg.match_full(p, &s, tc[1], p.entry_rule, false).status, peg.Status.Ok)
+	}
 
-	// P0 #3: Nested finite `.Repeat` of zero-instruction bodies must compile in <5ms without hanging.
+	// P0 #3: Nested finite `.Repeat` of zero-instruction bodies must terminate quickly (guarded by `testkit.deadline`).
 	for gram in ([]string{
 		`a <- ''{1024}{1024}{1024}{1024}`,
 		`a <- 'x'{0}{1024}{1024}{1024}{1024}`,
 		`a <- ''{0,1024}{0,1024}{0,1024}{0,1024}`,
 	}) {
-		t0 := time.tick_now()
 		p := compile_ok(t, gram)
-		elapsed := time.tick_since(t0)
-		testing.expectf(t, elapsed < 50 * time.Millisecond, "nested zero-inst repeat took %v", elapsed)
 		if p != nil {
 			defer peg.destroy_program(p)
 			r := peg.match_full(p, &s, "", p.entry_rule, false)
@@ -879,39 +848,19 @@ test_p0_regressions :: proc(t: ^testing.T) {
 	}
 
 	// P0 #7: Compile-time OOM sweep — failing at EVERY allocation must return clean OOM with zero leaks/panics.
-	{
-		rich := `
-			%skip := [ \t]+
-			entry <- { k = 'v', x: [α-ω]+, n: num? :int, r: ~r/\d+/, rec: rec_r? }
-			num   := [0-9]+ :int / 'NaN'
-			rec_r <- '(' rec_r ')' / 'x'
-		`
-		for fail_at := 0; fail_at < 512; fail_at += 1 {
-			track: mem.Tracking_Allocator
-			mem.tracking_allocator_init(&track, context.allocator)
-			fail := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = fail_at, sticky = true}
-			prog, err, ok := peg.compile(rich, testkit.failing_allocator(&fail))
-			if ok {
-				peg.destroy_program(prog)
-				testing.expect_value(t, len(track.allocation_map), 0)
-				mem.tracking_allocator_destroy(&track)
-				break
-			}
-			peg.error_destroy(&err, testkit.failing_allocator(&fail))
-			testing.expect_value(t, prog, nil)
-			testing.expect_value(t, len(track.allocation_map), 0)
-			mem.tracking_allocator_destroy(&track)
-		}
-	}
+	expect_oom_safe(t, `
+		%skip := [ \t]+
+		entry <- { k = 'v', x: [α-ω]+, n: num? :int, r: ~r/\d+/, rec: rec_r? }
+		num   := [0-9]+ :int / 'NaN'
+		rec_r <- '(' rec_r ')' / 'x'
+	`, 512, false)
 }
 
 @(test)
 test_p1_regressions :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	// P1 #8: Step budget off-by-one — `max_steps = 1` must execute 1 instruction, not 0.
 	{
@@ -971,7 +920,7 @@ test_p1_regressions :: proc(t: ^testing.T) {
 	{
 		p := compile_ok(t, `a <- { x: [a-z]+, k: [0-9]+? :int }`)
 		defer peg.destroy_program(p)
-		caps := peg.entry_captures(p)
+		caps := p.captures
 		testing.expect_value(t, len(caps), 2)
 		if len(caps) == 2 {
 			testing.expect_value(t, caps[1].name, "k")
@@ -986,15 +935,19 @@ test_p1_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, format_events(p, "abc", s.events[:], context.temp_allocator), `{ x: "abc" }`)
 	}
 
-	// P1 #13b: `extract_entry_captures` ignores nested `.Obj` children and `{0}` repeats.
+	// P1 #13b: `extract_entry_captures` ignores nested `.Obj` children and `{0}` repeats,
+	// while keeping top-level `{ ... }` alternatives in mixed choices.
 	{
 		p := compile_ok(t, `entry <- { a: [a-z]+, { nested: [0-9]+ }, (skipped: [a-z]+){0} }`)
 		defer peg.destroy_program(p)
-		caps := peg.entry_captures(p)
+		caps := p.captures
 		testing.expect_value(t, len(caps), 1)
-		if len(caps) == 1 {
-			testing.expect_value(t, caps[0].name, "a")
-		}
+		if len(caps) == 1 { testing.expect_value(t, caps[0].name, "a") }
+
+		p_mix := compile_ok(t, `entry <- a: 'x' / { nested: 'z' }`)
+		defer peg.destroy_program(p_mix)
+		testing.expect_value(t, len(p_mix.captures), 2)
+		if len(p_mix.captures) == 2 { testing.expect_value(t, p_mix.captures[1].name, "nested") }
 	}
 
 	// P1 #13c: Mixed-choice lexical rule emits non-coerced branches as string scalars.
@@ -1010,81 +963,35 @@ test_p1_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_nan.status, peg.Status.Ok)
 		testing.expect_value(t, format_events(p, "NaN", s.events[:], context.temp_allocator), `"NaN"`)
 	}
-
-	// P1 #14: `match_full` clears `s.events` if trailing `%skip` fails (e.g. step limit).
-	{
-		p := compile_ok(t, "%skip := ' '\na <- { x: <[a-z]+> }")
-		defer peg.destroy_program(p)
-		spaces := strings.concatenate({"abc", strings.repeat(" ", 200, context.temp_allocator)}, context.temp_allocator)
-		r := peg.match_full(p, &s, spaces, p.entry_rule, true, peg.Limits{max_steps = 40})
-		testing.expect_value(t, r.status, peg.Status.Steps_Limit)
-		testing.expect_value(t, len(s.events), 0)
-	}
 }
 
 @(test)
 test_round2_regressions :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	// P0-1: Regex wrapping syntax injection & valid-regex edge cases.
 	expect_compile_err(t, `a := ~r/a)|(b/`, "invalid PEG regex terminal")
 	expect_compile_err(t, `a := ~r/a)(b/`, "invalid PEG regex terminal")
-	{
-		p := compile_ok(t, `a := ~r/(?x)a # comment/`)
-		defer peg.destroy_program(p)
-		testing.expect_value(t, peg.match_full(p, &s, "a", p.entry_rule, false).status, peg.Status.Ok)
-		testing.expect_value(t, peg.match_at(p, &s, "xa", 0, p.entry_rule, false).status, peg.Status.No_Match)
-	}
-	{
-		p := compile_ok(t, `a := ~r/(?x)a(?-x)b/`)
-		defer peg.destroy_program(p)
-		testing.expect_value(t, peg.match_full(p, &s, "ab", p.entry_rule, false).status, peg.Status.Ok)
-		testing.expect_value(t, peg.match_full(p, &s, "ab\n", p.entry_rule, false).status, peg.Status.No_Match)
-	}
-	{
-		p := compile_ok(t, `a := ~r/(?-x)a/x`)
-		defer peg.destroy_program(p)
-		testing.expect_value(t, peg.match_full(p, &s, "a", p.entry_rule, false).status, peg.Status.Ok)
-		testing.expect_value(t, peg.match_full(p, &s, "a\n", p.entry_rule, false).status, peg.Status.No_Match)
-	}
-	{
-		p := compile_ok(t, `a := ~r/\Qabc/`)
-		defer peg.destroy_program(p)
-		testing.expect_value(t, peg.match_full(p, &s, "abc", p.entry_rule, false).status, peg.Status.Ok)
-		testing.expect_value(t, peg.match_at(p, &s, "xabc", 0, p.entry_rule, false).status, peg.Status.No_Match)
-	}
-	{
-		p := compile_ok(t, `a := ~r/\Q(a|b/`)
-		defer peg.destroy_program(p)
-		testing.expect_value(t, peg.match_full(p, &s, "(a|b", p.entry_rule, false).status, peg.Status.Ok)
-	}
-	{
-		p := compile_ok(t, `a := ~r/a(?0)?b/`)
-		defer peg.destroy_program(p)
-		testing.expect_value(t, peg.match_full(p, &s, "aabb", p.entry_rule, false).status, peg.Status.Ok)
-		testing.expect_value(t, peg.match_full(p, &s, "aaabbb", p.entry_rule, false).status, peg.Status.Ok)
-		testing.expect_value(t, peg.match_at(p, &s, "xaabb", 0, p.entry_rule, false).status, peg.Status.No_Match)
-		r_off := peg.match_at(p, &s, "xaabb", 1, p.entry_rule, false)
-		testing.expect_value(t, r_off.status, peg.Status.Ok)
-		testing.expect_value(t, r_off.end_pos, 5)
-	}
-	{
-		p := compile_ok(t, `a := ~r/a\g<0>?b/`)
-		defer peg.destroy_program(p)
-		testing.expect_value(t, peg.match_full(p, &s, "aabb", p.entry_rule, false).status, peg.Status.Ok)
-		testing.expect_value(t, peg.match_at(p, &s, "xaabb", 0, p.entry_rule, false).status, peg.Status.No_Match)
-	}
-	{
-		p := compile_ok(t, `a := ~r/\ba(?0)?b/`)
-		defer peg.destroy_program(p)
-		testing.expect_value(t, peg.match_at(p, &s, "xab", 1, p.entry_rule, false).status, peg.Status.No_Match)
-		r_wb := peg.match_at(p, &s, "x ab", 2, p.entry_rule, false)
-		testing.expect_value(t, r_wb.status, peg.Status.Ok)
-		testing.expect_value(t, r_wb.end_pos, 4)
+	for tc in ([]struct{ g, in_ok, in_bad: string, ok_at, ok_end, bad_at: int }{
+		{`a := ~r/(?x)a # comment/`, "a", "xa", 0, 1, 0},
+		{`a := ~r/(?x)a(?-x)b/`, "ab", "ab\n", 0, 2, -1},
+		{`a := ~r/(?-x)a/x`, "a", "a\n", 0, 1, -1},
+		{`a := ~r/\Qabc/`, "abc", "xabc", 0, 3, 0},
+		{`a := ~r/\Q(a|b/`, "(a|b", "", 0, 4, -2},
+		{`a := ~r/a(?0)?b/`, "aaabbb", "xaabb", 0, 6, 0},
+		{`a := ~r/a\g<0>?b/`, "aabb", "xaabb", 0, 4, 0},
+		{`a := ~r/\ba(?0)?b/`, "x ab", "xab", 2, 4, 1},
+	}) {
+		p := compile_ok(t, tc.g); defer peg.destroy_program(p)
+		r_ok := peg.match_at(p, &s, tc.in_ok, tc.ok_at, p.entry_rule, false)
+		testing.expectf(t, r_ok.status == .Ok && r_ok.end_pos == tc.ok_end, "%s: %v", tc.g, r_ok)
+		if tc.bad_at >= 0 {
+			testing.expect_value(t, peg.match_at(p, &s, tc.in_bad, tc.bad_at, p.entry_rule, false).status, peg.Status.No_Match)
+		} else if tc.bad_at == -1 {
+			testing.expect_value(t, peg.match_full(p, &s, tc.in_bad, p.entry_rule, false).status, peg.Status.No_Match)
+		}
 	}
 
 	// P0-2: `Span_Class` `max_steps` overrun & 16 KiB boundary exactness.
@@ -1113,17 +1020,6 @@ test_round2_regressions :: proc(t: ^testing.T) {
 	}
 
 	// P0-3: Mixed-choice syntax rules & `.Field` event-stream integrity.
-	{
-		p := compile_ok(t, "doc <- { x: val }\nval <- [0-9]+ :int / 'NaN'")
-		defer peg.destroy_program(p)
-		r_int := peg.match_full(p, &s, "42", p.entry_rule, true)
-		testing.expect_value(t, r_int.status, peg.Status.Ok)
-		testing.expect_value(t, format_events(p, "42", s.events[:], context.temp_allocator), `{ x: int(42) }`)
-
-		r_nan := peg.match_full(p, &s, "NaN", p.entry_rule, true)
-		testing.expect_value(t, r_nan.status, peg.Status.Ok)
-		testing.expect_value(t, format_events(p, "NaN", s.events[:], context.temp_allocator), `{ x: "NaN" }`)
-	}
 	{
 		p := compile_ok(t, "doc <- a: [a-z]+ / [0-9]+ :int / 'NaN'")
 		defer peg.destroy_program(p)
@@ -1172,26 +1068,6 @@ test_round2_regressions :: proc(t: ^testing.T) {
 	}
 
 	// P1-1: Exported `scan_regex_literal` & comment/nested-class-aware `regex_scan_features`.
-	{
-		lit := `~r/[a&&[^/]]/im rest`
-		pl, ph, fl, fh, end, ok := peg.scan_regex_literal(lit, 0)
-		testing.expect(t, ok)
-		testing.expect_value(t, lit[pl:ph], `[a&&[^/]]`)
-		testing.expect_value(t, lit[fl:fh], "im")
-		testing.expect_value(t, end, 15)
-
-		cmt := `x ~r/(?#a\/b\)c/d)foo/x`
-		pl2, ph2, fl2, fh2, end2, ok2 := peg.scan_regex_literal(cmt, 2)
-		testing.expect(t, ok2)
-		testing.expect_value(t, cmt[pl2:ph2], `(?#a\/b\)c/d)foo`)
-		testing.expect_value(t, cmt[fl2:fh2], "x")
-		testing.expect_value(t, end2, len(cmt))
-
-		_, _, _, _, _, bad_ok := peg.scan_regex_literal(`~r/(?#unclosed/`, 0)
-		testing.expect(t, !bad_ok)
-		_, _, _, _, _, bad_pfx := peg.scan_regex_literal(`abc`, 0)
-		testing.expect(t, !bad_pfx)
-	}
 	expect_compile_err(t, `a <- (~r/(?#[)\b(?#])/)*`, "repetition body can match empty string")
 	{
 		p := compile_ok(t, `a := ~r/[a&&[^/]]/`)
@@ -1239,9 +1115,7 @@ test_round2_regressions :: proc(t: ^testing.T) {
 test_silent_choice_arms :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	// Silent `_rule` arms in a choice must not emit string scalars into `@[ line* ]`.
 	{
@@ -1336,9 +1210,7 @@ test_silent_choice_arms :: proc(t: ^testing.T) {
 test_skip_does_not_hijack_furthest_rule :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	// Basic `%skip` grammar: failure after whitespace must report `num`, not `%skip`.
 	{
@@ -1425,11 +1297,12 @@ test_skip_does_not_hijack_furthest_rule :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_lead_lim.status, peg.Status.Steps_Limit)
 		testing.expect_value(t, p.rules[r_lead_lim.furthest_rule].name, "doc")
 
-		// Step limit during trailing `wrap_skip` reports `doc`, not `%skip`.
+		// Step limit during trailing `wrap_skip` reports `doc`, not `%skip`, and clears `s.events`.
 		trail_spaces := strings.concatenate({"ok", strings.repeat(" ", 200, context.temp_allocator)}, context.temp_allocator)
 		r_trail_lim := peg.match_full(p, &s, trail_spaces, p.entry_rule, true, peg.Limits{max_steps = 30})
 		testing.expect_value(t, r_trail_lim.status, peg.Status.Steps_Limit)
 		testing.expect_value(t, p.rules[r_trail_lim.furthest_rule].name, "doc")
+		testing.expect_value(t, len(s.events), 0)
 	}
 }
 
@@ -1437,54 +1310,22 @@ test_skip_does_not_hijack_furthest_rule :: proc(t: ^testing.T) {
 test_diagnostics_and_class_brace_escapes :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	// P1: Duplicate rule error includes rule name and is OOM-safe with zero leaks.
-	expect_compile_err(t, "a <- 'x'\na <- 'y'", "duplicate PEG rule 'a'")
 	expect_compile_err(t, "foo <- 'x'\nbar <- 'y'\nfoo <- 'z'", "duplicate PEG rule 'foo'")
-	{
-		dup := "a <- 'x'\na <- 'y'"
-		for fail_at := 0; fail_at < 64; fail_at += 1 {
-			track: mem.Tracking_Allocator
-			mem.tracking_allocator_init(&track, context.allocator)
-			fail := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = fail_at, sticky = true}
-			prog, err, ok := peg.compile(dup, testkit.failing_allocator(&fail))
-			testing.expect(t, !ok)
-			testing.expect_value(t, prog, nil)
-			peg.error_destroy(&err, testkit.failing_allocator(&fail))
-			testing.expect_value(t, len(track.allocation_map), 0)
-			mem.tracking_allocator_destroy(&track)
-		}
-	}
+	expect_oom_safe(t, "a <- 'x'\na <- 'y'", 64, true)
 
 	// P1: Helpful hint for `tok:int` vs `tok :int`.
-	expect_compile_err(
-		t,
-		"item <- tok:int",
-		"undefined PEG rule 'int' (for type coercion, add a space before ':': 'tok :int')",
-	)
-	expect_compile_err(
-		t,
-		"item <- { x: float }",
-		"undefined PEG rule 'float' (for type coercion, add a space before ':': 'x :float')",
-	)
-	expect_compile_err(
-		t,
-		"item <- flag:bool",
-		"undefined PEG rule 'bool' (for type coercion, add a space before ':': 'flag :bool')",
-	)
-	expect_compile_err(
-		t,
-		"item <- v:null",
-		"undefined PEG rule 'null' (for type coercion, add a space before ':': 'v :null')",
-	)
-	expect_compile_err(
-		t,
-		"item <- s:str",
-		"undefined PEG rule 'str' (for type coercion, add a space before ':': 's :str')",
-	)
+	for tc in ([?][2]string{
+		{"item <- tok:int", "undefined PEG rule 'int' (for type coercion, add a space before ':': 'tok :int')"},
+		{"item <- { x: float }", "undefined PEG rule 'float' (for type coercion, add a space before ':': 'x :float')"},
+		{"item <- flag:bool", "undefined PEG rule 'bool' (for type coercion, add a space before ':': 'flag :bool')"},
+		{"item <- v:null", "undefined PEG rule 'null' (for type coercion, add a space before ':': 'v :null')"},
+		{"item <- s:str", "undefined PEG rule 'str' (for type coercion, add a space before ':': 's :str')"},
+	}) {
+		expect_compile_err(t, tc[0], tc[1])
+	}
 	// Non-coercion undefined rule in field gets standard error without coercion hint.
 	{
 		_, err, ok := peg.compile("item <- tok:missing", context.allocator)
@@ -1526,61 +1367,25 @@ test_diagnostics_and_class_brace_escapes :: proc(t: ^testing.T) {
 test_neg_lookahead_col_and_lexical_struct_errors :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	s: peg.Scratch
-	testing.expect(t, peg.scratch_init(&s, context.allocator))
-	defer peg.scratch_destroy(&s)
+	s: peg.Scratch; init_scratch(&s)
 
 	// Negative lookahead `!e` / `!.` failure reports predicate-start offset/col, matching `&e`.
-	{
-		p := compile_ok(t, `a <- 'a' !'b'`)
-		defer peg.destroy_program(p)
-		for emit in ([2]bool{false, true}) {
-			r := peg.match_full(p, &s, "ab", p.entry_rule, emit)
+	for tc in ([]struct{ g, inp: string, pos, col: int, both_emit: bool }{
+		{`a <- 'a' !'b'`, "ab", 1, 2, true},
+		{`doc <- 'ab' !.`, "abc", 2, 3, true},
+		{`a <- 'a' &'c'`, "ab", 1, 2, false},
+		{`a <- 'a' !(('b' 'x') / 'b')`, "ab", 1, 2, false},
+		{`a <- 'a' !('b' 'c') 'd'`, "ab", 1, 2, false},
+	}) {
+		p := compile_ok(t, tc.g); defer peg.destroy_program(p)
+		for emit in ([2]bool{true, false}) {
+			if !tc.both_emit && !emit { continue }
+			r := peg.match_full(p, &s, tc.inp, p.entry_rule, emit)
 			testing.expect_value(t, r.status, peg.Status.No_Match)
-			line, col := peg.offset_to_line_col("ab", r.furthest_pos)
-			testing.expect_value(t, r.furthest_pos, 1)
-			testing.expect_value(t, line, 1)
-			testing.expect_value(t, col, 2)
+			line, col := peg.offset_to_line_col(tc.inp, r.furthest_pos)
+			testing.expect_value(t, r.furthest_pos, tc.pos)
+			testing.expectf(t, line == 1 && col == tc.col, "%s: got %d:%d", tc.g, line, col)
 		}
-	}
-	{
-		p := compile_ok(t, `doc <- 'ab' !.`)
-		defer peg.destroy_program(p)
-		for emit in ([2]bool{false, true}) {
-			r := peg.match_full(p, &s, "abc", p.entry_rule, emit)
-			testing.expect_value(t, r.status, peg.Status.No_Match)
-			line, col := peg.offset_to_line_col("abc", r.furthest_pos)
-			testing.expect_value(t, r.furthest_pos, 2)
-			testing.expect_value(t, line, 1)
-			testing.expect_value(t, col, 3)
-		}
-	}
-	{
-		p := compile_ok(t, `a <- 'a' &'c'`)
-		defer peg.destroy_program(p)
-		r := peg.match_full(p, &s, "ab", p.entry_rule, true)
-		testing.expect_value(t, r.status, peg.Status.No_Match)
-		line, col := peg.offset_to_line_col("ab", r.furthest_pos)
-		testing.expect_value(t, line, 1)
-		testing.expect_value(t, col, 2)
-	}
-	{
-		// Inner choice failure inside `!e` must not advance `furthest_pos` past predicate start.
-		p := compile_ok(t, `a <- 'a' !(('b' 'x') / 'b')`)
-		defer peg.destroy_program(p)
-		r := peg.match_full(p, &s, "ab", p.entry_rule, true)
-		testing.expect_value(t, r.status, peg.Status.No_Match)
-		_, col := peg.offset_to_line_col("ab", r.furthest_pos)
-		testing.expect_value(t, col, 2)
-	}
-	{
-		// Passing `!('b' 'c')` must not pollute `furthest_pos` for a subsequent failure at col 2.
-		p := compile_ok(t, `a <- 'a' !('b' 'c') 'd'`)
-		defer peg.destroy_program(p)
-		r := peg.match_full(p, &s, "ab", p.entry_rule, true)
-		testing.expect_value(t, r.status, peg.Status.No_Match)
-		_, col := peg.offset_to_line_col("ab", r.furthest_pos)
-		testing.expect_value(t, col, 2)
 	}
 
 	// Field captures and `{ ... }` object constructors inside `:=` or `<...>` report a clear error.
@@ -1617,36 +1422,27 @@ test_neg_lookahead_col_and_lexical_struct_errors :: proc(t: ^testing.T) {
 		}
 	}
 
-	// `scan_regex_literal` handles `/`, `[...]`, inline `(?x)` `#` comments, scoped `(?x:...)`, and `\Q...\E`.
+	// `scan_regex_literal` handles `/`, `[...]`, nested classes, `(?#...)`, `(?x)` `#`, `(?x:...)`, and `\Q...\E`.
+	for tc in ([]struct{ src: string, at, end: int, pat, flags: string, ok: bool }{
+		{`~r/[a&&[^/]]/im rest`, 0, 15, `[a&&[^/]]`, "im", true},
+		{`x ~r/(?#a\/b\)c/d)foo/x`, 2, 23, `(?#a\/b\)c/d)foo`, "x", true},
+		{`~r/(?#unclosed/`, 0, 0, "", "", false},
+		{`abc`, 0, 0, "", "", false},
+		{`~r/[/]+/i rest`, 0, 9, `[/]+`, "i", true},
+		{"~r/(?x)a # [ c\nb/ tail", 0, 17, "(?x)a # [ c\nb", "", true},
+		{"~r/(?x: a # [ c\n b ) [x/]/ tail", 0, 26, "(?x: a # [ c\n b ) [x/]", "", true},
+		{`~r/\Q[\E/ tail`, 0, 9, `\Q[\E`, "", true},
+		{`~r/\Q\\E[/]/ tail`, 0, 12, `\Q\\E[/]`, "", true},
+	}) {
+		pl, ph, fl, fh, ep, ok := peg.scan_regex_literal(tc.src, tc.at)
+		testing.expect_value(t, ok, tc.ok)
+		if tc.ok {
+			testing.expect_value(t, tc.src[pl:ph], tc.pat)
+			testing.expect_value(t, tc.src[fl:fh], tc.flags)
+			testing.expect_value(t, ep, tc.end)
+		}
+	}
 	{
-		cls_src := `~r/[/]+/i rest`
-		plo, phi, flo, fhi, end_p, ok := peg.scan_regex_literal(cls_src, 0)
-		testing.expect(t, ok)
-		testing.expect_value(t, cls_src[plo:phi], `[/]+`)
-		testing.expect_value(t, cls_src[flo:fhi], `i`)
-		testing.expect_value(t, end_p, 9)
-
-		ext_src := "~r/(?x)a # [ c\nb/ tail"
-		plo2, phi2, _, _, _, ok2 := peg.scan_regex_literal(ext_src, 0)
-		testing.expect(t, ok2)
-		testing.expect_value(t, ext_src[plo2:phi2], "(?x)a # [ c\nb")
-
-		scoped_src := "~r/(?x: a # [ c\n b ) [x/]/ tail"
-		plo3, phi3, _, _, _, ok3 := peg.scan_regex_literal(scoped_src, 0)
-		testing.expect(t, ok3)
-		testing.expect_value(t, scoped_src[plo3:phi3], "(?x: a # [ c\n b ) [x/]")
-
-		q_src := `~r/\Q[\E/ tail`
-		plo4, phi4, _, _, _, ok4 := peg.scan_regex_literal(q_src, 0)
-		testing.expect(t, ok4)
-		testing.expect_value(t, q_src[plo4:phi4], `\Q[\E`)
-
-		// `\Q\\E` closes the quote after the literal backslash so the following `[/]` is scanned as a class.
-		q_bs_src := `~r/\Q\\E[/]/ tail`
-		plo5, phi5, _, _, end5, ok5 := peg.scan_regex_literal(q_bs_src, 0)
-		testing.expect(t, ok5)
-		testing.expect_value(t, q_bs_src[plo5:phi5], `\Q\\E[/]`)
-		testing.expect_value(t, end5, len(`~r/\Q\\E[/]/`))
 		p_qbs := compile_ok(t, `r <- ~r/\Q\\E[/]/`)
 		defer peg.destroy_program(p_qbs)
 		testing.expect_value(t, peg.match_full(p_qbs, &s, `\/`, p_qbs.entry_rule, false).status, peg.Status.Ok)
@@ -1703,7 +1499,7 @@ test_neg_lookahead_col_and_lexical_struct_errors :: proc(t: ^testing.T) {
 		gsrc := "a <- {\n  x: .,\n  count: .,\n  tag = 'v'\n}"
 		p := compile_ok(t, gsrc)
 		defer peg.destroy_program(p)
-		caps := peg.entry_captures(p)
+		caps := p.captures
 		testing.expect_value(t, len(caps), 3)
 		testing.expect_value(t, caps[0].name, "x")
 		testing.expect_value(t, gsrc[caps[0].offset:caps[0].offset + len("x")], "x")

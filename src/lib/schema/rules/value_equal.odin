@@ -3,6 +3,7 @@ package rules
 
 import "base:runtime"
 import "core:slice"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 @(private = "file", require_results)
@@ -20,7 +21,7 @@ equal_scalar :: proc(a, b: Value, k: Value_Kind, buf_a, buf_b: []u8, scratch: ru
 		}
 		eq := false
 		if sta == .Ok && stb == .Ok {
-			eq = decimal_compare(decimal_of(sa), decimal_of(sb)) == 0
+			eq = spell.decimal_compare(spell.decimal_parse(sa), spell.decimal_parse(sb)) == 0
 		} else if sta == .Not_Number && stb == .Not_Number {
 			nfa, rawa := number_special(a)
 			nfb, rawb := number_special(b)
@@ -33,23 +34,23 @@ equal_scalar :: proc(a, b: Value, k: Value_Kind, buf_a, buf_b: []u8, scratch: ru
 		if oa { delete(sa, scratch) }
 		if ob { delete(sb, scratch) }
 		return eq, nil
-	case .String:
-		sa, oa, sta := string_text_ex(a, buf_a, scratch)
-		if sta != .Ok { return false, .Out_Of_Memory }
-		sb, ob, stb := string_text_ex(b, buf_b, scratch)
-		eq := stb == .Ok && sa == sb
+	case .String, .Bytes:
+		sa, sb: string
+		oa, ob: []u8
+		sta, stb: tape.Text_Decode_Status
+		if k == .String {
+			sa, oa, sta = string_text_ex(a, buf_a, scratch)
+			if sta == .Ok { sb, ob, stb = string_text_ex(b, buf_b, scratch) }
+		} else {
+			ba, bb: []u8
+			ba, oa, sta = bytes_ex(a, buf_a, scratch)
+			if sta == .Ok { bb, ob, stb = bytes_ex(b, buf_b, scratch) }
+			sa, sb = string(ba), string(bb)
+		}
+		eq := sta == .Ok && stb == .Ok && sa == sb
 		if oa != nil { delete(oa, scratch) }
 		if ob != nil { delete(ob, scratch) }
-		if stb != .Ok { return false, .Out_Of_Memory }
-		return eq, nil
-	case .Bytes:
-		ba, oa, sta := bytes_ex(a, buf_a, scratch)
-		if sta != .Ok { return false, .Out_Of_Memory }
-		bb, ob, stb := bytes_ex(b, buf_b, scratch)
-		eq := stb == .Ok && slice.equal(ba, bb)
-		if oa != nil { delete(oa, scratch) }
-		if ob != nil { delete(ob, scratch) }
-		if stb != .Ok { return false, .Out_Of_Memory }
+		if sta == .Out_Of_Memory || stb == .Out_Of_Memory { return false, .Out_Of_Memory }
 		return eq, nil
 	}
 	return false, nil
@@ -201,12 +202,12 @@ value_equal :: proc(a, b: Value, dups := tape.Duplicates.Default, scratch := con
 			if arr_err != nil { return false, arr_err }
 			if !equal { return false, nil }
 		case .Object:
-			ma, ha, oka := collect_object_into(p.a, dups, inline_ma[:], scratch)
-			if !oka { return false, .Out_Of_Memory }
-			mb, hb, okb := collect_object_into(p.b, dups, inline_mb[:], scratch)
-			if !okb {
+			ma, ha, sta := collect_object_into(p.a, dups, inline_ma[:], scratch)
+			if sta != .Ok { return false, .Out_Of_Memory if sta == .Out_Of_Memory else nil }
+			mb, hb, stb := collect_object_into(p.b, dups, inline_mb[:], scratch)
+			if stb != .Ok {
 				free_members_ex(ma, ha, scratch)
-				return false, .Out_Of_Memory
+				return false, .Out_Of_Memory if stb == .Out_Of_Memory else nil
 			}
 			if len(ma) != len(mb) {
 				free_members_ex(ma, ha, scratch)

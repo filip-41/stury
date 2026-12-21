@@ -2,6 +2,7 @@ package ini
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -17,7 +18,7 @@ key_starts_with_bom :: #force_inline proc "contextless" (src: [^]u8, kn: ^tape.N
 	if intrinsics.expect(kn.spelling & tape.SPELLING_ASCII != 0, true) {
 		return false
 	}
-	return kn.n >= 3 && src[kn.lo] == 0xEF && src[kn.lo + 1] == 0xBB && src[kn.lo + 2] == 0xBF
+	return spell.bom_length(src[kn.lo:][:kn.n]) > 0
 }
 
 @(private = "file", cold)

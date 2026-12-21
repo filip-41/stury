@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "stury:formats/json"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
@@ -53,7 +54,7 @@ expect_nested_reads_on_thread :: proc(t: ^testing.T, stack: uint, depth: int) {
 @(test)
 reads_run_in_the_stack_they_state :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	expect_nested_reads_on_thread(t, json.READ_STACK + testkit.THREAD_START, 4 * json.WALK_LEVELS)
+	expect_nested_reads_on_thread(t, hook.READ_STACK + testkit.THREAD_START, 4 * json.WALK_LEVELS)
 }
 
 // A thread of one MiB reads a text of 100,000 levels, which the levels past the frame take from the allocator and not

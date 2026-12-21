@@ -60,7 +60,7 @@ class TargetSpec:
 # (e.g. `engine` or `cli`) solely for a narrow subsystem. Matched against the Odin module's
 # base package name (exact match or `<prefix>_*`). None = all stury `src/` packages.
 GROUP_SANCOV_ALLOW: dict[str, tuple[str, ...]] = {
-    "compress": ("bzip2", "zstd", "engine", "compress"),
+    "compress": ("zstd", "engine", "compress"),
     "cli_config": ("cli", "toml", "json"),
 }
 

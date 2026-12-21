@@ -251,13 +251,21 @@ bump_take :: proc(b: ^$B, size, alignment: int, $grow: proc(b: ^B, size, align: 
 @(private = "file", cold)
 record_block_grow :: proc(b: ^Record_Block, size, align: int) -> ([]u8, runtime.Allocator_Error) {
 	doubled := max(int) if len(b.chunk) > max(int) / 2 else 2 * len(b.chunk)
-	cap_lim := int(b.chunk_cap)
+	cap_lim := int(min(u64(b.chunk_cap), u64(max(int))))
 	min_chunk := min(RECORD_CHUNK, cap_lim) if cap_lim > 0 else RECORD_CHUNK
 	grown := max(doubled, b.want, min_chunk, size)
 	if cap_lim > 0 && grown > cap_lim && size <= cap_lim {
 		grown = cap_lim
 	}
-	data, err := runtime.mem_alloc_non_zeroed(grown, max(align, CACHE_LINE), b.backing)
+	eff_align := max(align, CACHE_LINE)
+	data, err := runtime.mem_alloc_non_zeroed(grown, eff_align, b.backing)
+	if (err != nil || len(data) < size) && grown > size {
+		if data != nil {
+			runtime.mem_free_with_size(raw_data(data), len(data), b.backing)
+		}
+		b.want = 0
+		data, err = runtime.mem_alloc_non_zeroed(size, eff_align, b.backing)
+	}
 	if err != nil || len(data) < size {
 		if data != nil {
 			runtime.mem_free_with_size(raw_data(data), len(data), b.backing)

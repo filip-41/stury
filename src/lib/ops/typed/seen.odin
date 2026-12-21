@@ -98,9 +98,6 @@ member_index :: proc "contextless" (h: ^Reader, owner: ^Record, m: ^Meta, t: tap
 						return i
 					}
 				}
-				if .Unspelled not_in m.flags {
-					return -1
-				}
 			}
 		} else {
 			p := h.base[t.lo:]
@@ -113,9 +110,9 @@ member_index :: proc "contextless" (h: ^Reader, owner: ^Record, m: ^Meta, t: tap
 					return i
 				}
 			}
-			if .Unspelled not_in m.flags {
-				return -1
-			}
+		}
+		if .Unspelled not_in m.flags && (t.n > 8 || t.lo + 8 <= h.len) {
+			return -1
 		}
 	}
 	src := h.base[:h.len]
@@ -191,6 +188,12 @@ seen_end_wide :: #force_no_inline proc "contextless" (h: ^Reader, f: ^Frame, m: 
 	f.seen &~= SEEN_WIDE
 }
 
+@(private = "file", require_results)
+wide_slot :: #force_inline proc "contextless" (f: ^Frame, i: uint) -> (word: ^u64, bit: u64) {
+	w := i - SEEN_BITS
+	return &([^]u64)(f.data)[w >> 6], u64(1) << (w & 63)
+}
+
 // Sets member `i`'s mark in frame `f` and says whether it was already set.
 @(private)
 seen_set :: proc "contextless" (f: ^Frame, i: uint) -> bool {
@@ -200,9 +203,7 @@ seen_set :: proc "contextless" (f: ^Frame, i: uint) -> bool {
 		f.seen |= bit
 		return was
 	}
-	w := i - SEEN_BITS
-	word := &([^]u64)(f.data)[w >> 6]
-	bit := u64(1) << (w & 63)
+	word, bit := wide_slot(f, i)
 	was := word^ & bit != 0
 	word^ |= bit
 	return was
@@ -222,8 +223,8 @@ seen_has :: proc "contextless" (f: ^Frame, i: uint) -> bool {
 	if i < SEEN_BITS {
 		return f.seen & (u64(1) << i) != 0
 	}
-	w := i - SEEN_BITS
-	return ([^]u64)(f.data)[w >> 6] & (u64(1) << (w & 63)) != 0
+	word, bit := wide_slot(f, i)
+	return word^ & bit != 0
 }
 
 // Marks the members cursor `b` passed by their keys since `Frame.run`. A cursor outside the struct's block (at a solo
@@ -248,21 +249,27 @@ mark_run :: proc "contextless" (f: ^Frame, owner: ^Record, count, b: u64) {
 	}
 }
 
+@(private = "file", require_results)
+init_set :: proc($M: typeid, f: ^Frame, scratch: runtime.Allocator) -> (set: ^M, err: runtime.Allocator_Error) {
+	if f.run != 0 {
+		return (^M)(uintptr(f.run)), nil
+	}
+	set = new(M, scratch) or_return
+	if set == nil {
+		return nil, .Out_Of_Memory
+	}
+	set.allocator = scratch
+	f.run = u64(uintptr(set))
+	return set, nil
+}
+
 // Whether a pre-populated map's frame met decoded/canonical key `k` before in this object, adding it when not.
 // String keys store `map[string]rawptr` (value is the scratch-cloned buffer pointer, nil when borrowed from `src`);
 // integer/enum keys store `map[u64]struct {}` keyed by canonical `k[0]`.
 @(private, require_results)
 first_met :: proc(h: ^Reader, f: ^Frame, key_kind: Read_Kind, k: [2]u64) -> (met: bool, err: runtime.Allocator_Error) {
 	if key_kind == .String {
-		if f.run == 0 {
-			set := new(map[string]rawptr, h.scratch) or_return
-			if set == nil {
-				return false, .Out_Of_Memory
-			}
-			set.allocator = h.scratch
-			f.run = u64(uintptr(set))
-		}
-		set := (^map[string]rawptr)(uintptr(f.run))
+		set := init_set(map[string]rawptr, f, h.scratch) or_return
 		k := k
 		s := (^string)(&k)^
 		if s in set {
@@ -270,7 +277,7 @@ first_met :: proc(h: ^Reader, f: ^Frame, key_kind: Read_Kind, k: [2]u64) -> (met
 		}
 		stored := s
 		cloned: rawptr
-		if len(s) > 0 && uintptr(raw_data(s)) - uintptr(h.base) >= uintptr(h.len) {
+		if len(s) > 0 && outside_text(h, raw_data(s)) {
 			buf, aerr := tape.alloc_exact(len(s), 1, h.scratch)
 			if aerr != nil {
 				return false, aerr
@@ -287,15 +294,7 @@ first_met :: proc(h: ^Reader, f: ^Frame, key_kind: Read_Kind, k: [2]u64) -> (met
 		}
 		return false, nil
 	}
-	if f.run == 0 {
-		set := new(map[u64]struct {}, h.scratch) or_return
-		if set == nil {
-			return false, .Out_Of_Memory
-		}
-		set.allocator = h.scratch
-		f.run = u64(uintptr(set))
-	}
-	set := (^map[u64]struct {})(uintptr(f.run))
+	set := init_set(map[u64]struct {}, f, h.scratch) or_return
 	if k[0] in set {
 		return true, nil
 	}
@@ -329,12 +328,12 @@ first_remove :: proc "contextless" (h: ^Reader, f: ^Frame, key_kind: Read_Kind, 
 }
 
 @(private)
-first_end :: proc "contextless" (h: ^Reader, f: ^Frame, is_string: bool) {
+first_end :: proc "contextless" (h: ^Reader, f: ^Frame, key_kind: Read_Kind) {
 	if f.run == 0 {
 		return
 	}
 	context = h.ctx
-	if is_string {
+	if key_kind == .String {
 		set := (^map[string]rawptr)(uintptr(f.run))
 		for s, p in set^ {
 			if p != nil {

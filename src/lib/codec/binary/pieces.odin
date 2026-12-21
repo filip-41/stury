@@ -4,7 +4,6 @@ import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import "stury:lib/ops/build"
 
 // Streaming piece-window state and frame save/load for binary formats.
 
@@ -16,21 +15,27 @@ Piece_Cut :: struct {
 	passing:   bool,
 }
 
+@(private = "file")
+Piece_Outer :: struct {
+	d, top: u64,
+}
+
 // Shared streaming piece state embedded by CBOR and MessagePack `Piece`.
 // `frames` and `outer_frames` hold 8-byte-aligned 64-bit words so callers can view them as `[^]Level`.
 Piece :: struct {
 	using state:  hook.Piece_State,
 	cut:          Piece_Cut,
 	frames:       [dynamic]u64,
-	outer:        Piece_Cut,
+	outer:        Piece_Outer,
 	outer_frames: [dynamic]u64,
 	claims:       [dynamic][2]u64,
 	held:         u64,
 	holding:      bool,
-	ended:        bool,
 	more:         bool,
 	refused:      bool,
 }
+
+#assert(offset_of(Piece, state) == 0)
 
 // Frees buffers held by an embedded `Piece` (at offset 0 of `p.state`) and releases `p`.
 @(private = "file")
@@ -77,14 +82,10 @@ piece_levels_grow :: #force_no_inline proc "contextless" (raw: ^runtime.Raw_Dyna
 		new_cap = max(words, doubled)
 	}
 	old := raw.data if raw.data != nil && raw.cap > 0 else nil
-	block, got, err := build.alloc_backoff(old, raw.cap, new_cap, words, size_of(u64), align_of(u64), alloc)
-	if err != nil || len(block) < got * size_of(u64) {
-		if old == nil {
-			if len(block) > 0 {
-				runtime.mem_free_bytes(block, alloc)
-			}
-		} else if len(block) > 0 {
-			raw.data, raw.cap = raw_data(block), len(block) / size_of(u64)
+	block, got, err := tape.alloc_backoff(old, raw.cap, new_cap, words, size_of(u64), align_of(u64), alloc)
+	if err != nil {
+		if old != nil && len(block) > 0 {
+			raw.data, raw.cap = raw_data(block), got
 		}
 		return false
 	}
@@ -120,7 +121,7 @@ piece_nest :: proc "contextless" (s: ^Piece, stack: [^]$Level, r: hook.Walk_Resu
 	if nest == .Rest {
 		return r
 	}
-	s.outer = {start, d, top, false}
+	s.outer = {d, top}
 	if !piece_levels(&s.outer_frames, stack, d) {
 		return hook.walk_result(start, hook.WALK_NO_MEMORY)
 	}
@@ -179,8 +180,6 @@ piece_read :: proc(
 	switch {
 	case s.holding:
 		r = hook.Walk_Result(s.held)
-	case s.ended:
-		r = hook.walk_result(s.cut.i, 0)
 	case to == 0 && !s.more:
 		p.more, p.open = false, nil
 		return 0, tape.Fault{rules = rules, kind = .Truncated, detail = codes.no_item}, false
@@ -191,7 +190,7 @@ piece_read :: proc(
 		r = hook.walk_result(to, hook.WALK_NO_MEMORY)
 	}
 	piece_claims_prune(&s.claims, to)
-	if len(s.claims) > 0 {
+	if len(s.claims) > 0 && u8(r) != hook.WALK_NO_MEMORY {
 		if !s.more {
 			r = hook.walk_result(s.claims[0][0], u8(tape.Fault_Kind.Truncated), codes.count_too_large)
 		} else if u8(r) != hook.WALK_MORE {
@@ -204,7 +203,7 @@ piece_read :: proc(
 		if end := u64(r) >> 16; end < to {
 			r = hook.walk_result(end, u8(tape.Fault_Kind.Bad_Char), codes.trailing)
 		} else if s.more {
-			s.ended, s.cut.i, r = true, end, hook.walk_result(to, hook.WALK_MORE)
+			s.holding, s.held, r = true, u64(r), hook.walk_result(to, hook.WALK_MORE)
 		}
 	}
 	took = s.tolerated

@@ -26,19 +26,13 @@ ident_starts :: proc "contextless" (p: ^Parser) -> bool {
 	if k == 1 && c == '-' {
 		return true
 	}
-	return c - 'a' < 26 || c - 'A' < 26 || c == '_' || c >= 0x80 || escape_at(p, k)
+	return c - 'a' < 26 || c - 'A' < 26 || c == '_' || c >= 0x80 || (p.at + k < len(p.src) && c == 0) || escape_at(p, k)
 }
 
 // Whether a name character or an escape sits `k` bytes past the reader.
 @(private)
 name_continues_at :: #force_inline proc "contextless" (p: ^Parser, k: int) -> bool {
-	return p.at + k < len(p.src) && is_name_byte(p.src[p.at + k]) || escape_at(p, k)
-}
-
-// Whether a name character or an escape is at the reader.
-@(private)
-name_continues :: #force_inline proc "contextless" (p: ^Parser) -> bool {
-	return name_continues_at(p, 0)
+	return p.at + k < len(p.src) && (is_name_byte(p.src[p.at + k]) || p.src[p.at + k] == 0) || escape_at(p, k)
 }
 
 // The name characters and escapes at the reader, decoded into the selector's text.
@@ -54,6 +48,13 @@ parse_name :: proc(p: ^Parser) -> (r: Run, ok: bool) {
 			if _, err := append(&p.sel.text, ..transmute([]u8)p.src[seg:p.at]); err != nil {
 				return {}, no_memory(p)
 			}
+		}
+		if p.at < len(p.src) && p.src[p.at] == 0 {
+			if _, err := append(&p.sel.text, spell.REPLACEMENT[0], spell.REPLACEMENT[1], spell.REPLACEMENT[2]); err != nil {
+				return {}, no_memory(p)
+			}
+			p.at += 1
+			continue
 		}
 		if !escape_at(p, 0) {
 			break
@@ -76,7 +77,7 @@ parse_string :: proc(p: ^Parser) -> (r: Run, ok: bool) {
 		seg := p.at
 		for p.at < len(p.src) {
 			c := p.src[p.at]
-			if c == quote || c == '\\' || c == '\n' || c == '\r' || c == '\f' {
+			if c == quote || c == '\\' || c == '\n' || c == '\r' || c == '\f' || c == 0 {
 				break
 			}
 			p.at += 1
@@ -96,6 +97,11 @@ parse_string :: proc(p: ^Parser) -> (r: Run, ok: bool) {
 				return {}, no_memory(p)
 			}
 			return {u32(lo), u32(len(p.sel.text) - lo)}, true
+		case 0:
+			if _, err := append(&p.sel.text, spell.REPLACEMENT[0], spell.REPLACEMENT[1], spell.REPLACEMENT[2]); err != nil {
+				return {}, no_memory(p)
+			}
+			p.at += 1
 		case '\n', '\r', '\f':
 			return {}, refuse(p, p.at, .Syntax)
 		case '\\':
@@ -134,6 +140,9 @@ scan_escape :: proc "contextless" (p: ^Parser) -> (bytes: [4]u8, n: int) {
 	if digits == 0 {
 		b := p.src[p.at]
 		p.at += 1
+		if b == 0 {
+			return utf8.encode_rune(utf8.RUNE_ERROR)
+		}
 		return {b, 0, 0, 0}, 1
 	}
 	if p.at + 1 < len(p.src) && p.src[p.at] == '\r' && p.src[p.at + 1] == '\n' {

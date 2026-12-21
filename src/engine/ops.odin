@@ -39,7 +39,7 @@ Format_Error :: union {
 
 Diff_Error :: union {
 	tape.Error,
-	diff.Error,
+	runtime.Allocator_Error,
 }
 
 // Re-exports of core op types/helpers so thin shells (`cli`, `stury`) do not import `lib/ops/*` or `lib/schema/check` directly.
@@ -174,6 +174,9 @@ Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Edit_Refusal :: edit.Refusal
 Edit_Unshare_Event :: edit.Unshare_Event
+budget_exceeded_message :: edit.budget_exceeded_message
+clone_unshare_events :: edit.clone_unshare_events
+destroy_unshare_events :: edit.destroy_unshare_events
 edit_get_node_by_idx :: edit.get_node_by_idx
 destroy_commit_result :: edit.destroy_commit_result
 
@@ -491,18 +494,24 @@ prescan_init :: proc(ps: ^Stream_Prescan, spec: Spec, allocator: runtime.Allocat
 	return false
 }
 
-prescan_add :: proc(ps: ^Stream_Prescan, doc: ^tape.Document, root: tape.Node_Index) -> bool {
+prescan_add :: proc(ps: ^Stream_Prescan, doc: ^tape.Document, root: tape.Node_Index) -> (ok: bool, err: runtime.Allocator_Error) {
 	if ps == nil || ps.spec == nil {
-		return false
+		return false, nil
 	}
 	return ops_write.columnar_accum_add(&ps.acc, doc, root)
 }
 
-prescan_add_docs :: proc(ps: ^Stream_Prescan, docs: []tape.Document) -> bool {
+prescan_add_docs :: proc(ps: ^Stream_Prescan, docs: []tape.Document) -> (ok: bool, err: runtime.Allocator_Error) {
 	if ps == nil || ps.spec == nil {
-		return false
+		return false, nil
 	}
-	return ops_write.columnar_accum_add_docs(&ps.acc, docs)
+	for &d in docs {
+		ok, err = ops_write.columnar_accum_add(&ps.acc, &d)
+		if !ok || err != nil {
+			return ok, err
+		}
+	}
+	return true, nil
 }
 
 prescan_destroy :: proc(ps: ^Stream_Prescan) {
@@ -847,7 +856,7 @@ schema_root_is_array :: proc "contextless" (d: ^Schema_Description) -> bool {
 	if d == nil || d.root == rules.NONE || int(d.root) >= len(d.nodes) {
 		return false
 	}
-	ri, _ := rules.ref_end(d, d.root)
+	ri := rules.ref_end(d, d.root)
 	return ri != rules.NONE && int(ri) < len(d.nodes) && (.Array in d.nodes[ri].kinds)
 }
 
@@ -916,7 +925,7 @@ same_edit_family :: proc "contextless" (base, target: Spec) -> bool {
 @(private)
 overlay_has_raw :: proc "contextless" (ov: ^edit.Overlay) -> bool {
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in edit.dynamic_iter_next(&it) {
+	for n, _ in handle_map.dynamic_iterate(&it) {
 		if n.state == .Replaced && n.val.kind == .Raw {
 			return true
 		}
@@ -930,7 +939,7 @@ overlay_has_formula_override :: proc "contextless" (ov: ^edit.Overlay) -> bool {
 		return false
 	}
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in edit.dynamic_iter_next(&it) {
+	for n, _ in handle_map.dynamic_iterate(&it) {
 		for f in n.facts {
 			if f.kind == .Formula {
 				return true

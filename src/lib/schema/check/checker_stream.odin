@@ -30,8 +30,7 @@ check_stream :: proc(
 	if chk_opts.seed == 0 { chk_opts.seed = t_opts.seed }
 
 	rb: hook.Read_Budget = ---
-	local_mb: hook.Memory_Budget = ---
-	scratch, mem_b := init_check_scratch(&rb, &local_mb, t_opts, allocator)
+	scratch, mem_b := init_check_scratch(&rb, t_opts, allocator)
 
 	from := len(sink.entries) if sink != nil else 0
 	h: H = ---
@@ -40,7 +39,6 @@ check_stream :: proc(
 	chk := checker_ptr(&h)
 	when H == Refusing_Checker {
 		open_buf: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
-		h.open_keys = {}
 		defer hook.open_keys_destroy(&h.open_keys)
 	}
 	defer checker_cleanup(chk)
@@ -49,8 +47,10 @@ check_stream :: proc(
 
 	Pass_Mode :: enum u8 { Factored, Runs, First_Dups }
 	mode := Pass_Mode.Factored
+	saved_steps, saved_nodes: u64
 	for {
 		if mode != .Factored {
+			saved_steps, saved_nodes = chk.steps_used, chk.nodes_seen
 			sink_restore(sink, from)
 			when H == Refusing_Checker {
 				hook.open_keys_destroy(&h.open_keys)
@@ -58,6 +58,9 @@ check_stream :: proc(
 			checker_cleanup(chk)
 		}
 		regs := checker_start(chk, plan, src, format, chk_opts, sink, &memo, allocator, scratch, mem_b, &ctx)
+		if mode != .Factored {
+			chk.steps_used, chk.nodes_seen = saved_steps, saved_nodes
+		}
 		chk.hash_track = build_last != nil || chk.dups == .First
 		start_regs := regs
 		verdict_memo_start(chk, &verdicts, t_opts.budget)
@@ -66,9 +69,13 @@ check_stream :: proc(
 		case .Runs:       chk.no_factor = true
 		case .First_Dups: chk.no_factor, chk.judge_dups = true, true
 		}
-		load_xml_ext(chk, src, format, scratch)
+		if format != nil && format.text_ext != nil {
+			if ext, ok := format.text_ext(src, scratch); ok && ext != nil {
+				chk.xml_ext, chk.xml_ext_owned = ext, true
+			}
+		}
 		when H == Refusing_Checker {
-			h.spent, h.held, h.nest, h.nest_open = false, {}, .None, 0
+			h.spent, h.skip = false, {}
 			hook.open_keys_init(&h.open_keys, open_buf[:], src, format, scratch, &ctx, t_opts.seed)
 		}
 		werr: tape.Error
@@ -79,9 +86,10 @@ check_stream :: proc(
 			when H == Refusing_Checker {
 				settle_refusing_keys(&h, chk)
 			}
-			if werr == nil && chk.failed && chk.fatal == .None && !chk.need_reread && chk.dups == .Last && stops_under_last(chk) && chk.capture_depth == 0 && object_open(chk) {
-				werr = probe_repeats(&h, src, t_opts, start_regs, scratch, &ctx, walk)
-				if chk.need_reread && werr == nil && build_last == nil {
+			if werr == nil && chk.failed && chk.fatal == .None && !chk.need_reread && chk.dups == .Last && stops_under_last(chk) && chk.capture_depth == 0 && open_object_in(chk, false) {
+				repeated: bool
+				werr, repeated = probe_repeats(&h, src, t_opts, start_regs, scratch, &ctx, walk)
+				if chk.need_reread && werr == nil && build_last == nil && !repeated {
 					mode = .Runs
 					continue
 				}
@@ -172,7 +180,7 @@ probe_repeats :: #force_no_inline proc(
 	scratch: runtime.Allocator,
 	ctx: ^runtime.Context,
 	walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
-) -> tape.Error {
+) -> (err: tape.Error, repeated: bool) {
 	h := checker_ptr(hh)
 	saved_nodes, saved_budget := h.nodes_seen, h.budget.nodes
 	h.budget.nodes = 0
@@ -181,14 +189,19 @@ probe_repeats :: #force_no_inline proc(
 	hook.open_keys_init(&probe.keys, keys_room[:], src, h.format, scratch, ctx, t_opts.seed)
 	h.repeat_probe, h.capture_depth, h.direct = &probe, 1, false
 	regs := hook.Regs{start.a, u64(uintptr(&DEAD_RECORD)), start.c}
-	_, err, _ := walk(src, t_opts, hh, &regs, scratch, ctx)
+	_, err, _ = walk(src, t_opts, hh, &regs, scratch, ctx)
 	hook.open_keys_finish(&probe.keys)
-	h.need_reread = probe.keys.repeat != hook.NO_REPEAT || probe.keys.refused != nil || probe.reached < h.sp
+	repeated = probe.keys.repeat != hook.NO_REPEAT
+	if probe.keys.refused != nil {
+		h.fatal = .No_Memory
+	} else {
+		h.need_reread = repeated || probe.reached < h.sp
+	}
 	hook.open_keys_destroy(&probe.keys)
 	h.nodes_seen, h.budget.nodes = saved_nodes, saved_budget
 	h.repeat_probe, h.capture_depth = nil, 0
 	h.direct = can_direct(h)
-	return err
+	return err, repeated
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -206,7 +219,7 @@ refusing_subwalk_trampoline :: proc(sub_src: []u8, w_opts: tape.Options, sub: ^C
 	rc.checker.trackers.allocator, rc.checker.ctx = sub.scratch, ctx
 	open_buf: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
 	rc.open_keys = {}
-	rc.spent, rc.held, rc.nest, rc.nest_open = false, {}, .None, 0
+	rc.spent, rc.skip = false, {}
 	hook.open_keys_init(&rc.open_keys, open_buf[:], sub_src, rc.checker.format, sub.scratch, ctx, w_opts.seed)
 	defer hook.open_keys_destroy(&rc.open_keys)
 	n, werr, tol := fn(sub_src, w_opts, &rc, regs, a, ctx)
@@ -263,16 +276,13 @@ replay_factored :: #force_no_inline proc(h: ^Checker, owner, inst_owner, orig_ow
 	if is_doc {
 		_ = walk_document_node(&sub, doc, node, owner)
 	} else {
-		t_opts := tape.Options{dups = h.dups, scratch = h.scratch}
-		if h.budget.depth > 0 {
-			if used := h.sp + h.nest_depth; used >= int(h.budget.depth) {
-				h.fatal = .Exceeded
-				sink_restore(h.sink, mark)
-				return false
-			} else {
-				t_opts.budget.depth = u32(int(h.budget.depth) - used)
-			}
+		t_opts := tape.Options{dups = h.dups, scratch = h.scratch, seed = h.seed}
+		if depth_exceeded(h) {
+			sink_restore(h.sink, mark)
+			return false
 		}
+		max_d := int(h.budget.depth) if h.budget.depth > 0 else int(tape.DEFAULT_DEPTH)
+		t_opts.budget.depth = u32(max_d - (h.sp + h.nest_depth))
 		if h.budget.steps > 0 {
 			if h.steps_used >= h.budget.steps {
 				h.fatal = .Exceeded
@@ -285,8 +295,7 @@ replay_factored :: #force_no_inline proc(h: ^Checker, owner, inst_owner, orig_ow
 		_, werr, _ := h.subwalk_fn(sub_src, t_opts, &sub, &sub_regs, h.scratch, &ctx, h.subwalk_target)
 		if werr != nil {
 			if h.fatal == .None {
-				_, is_ex := werr.(tape.Exceeded)
-				h.fatal = .Exceeded if is_ex else .Walk
+				h.fatal = walk_error_kind(werr)
 			}
 			sink_restore(h.sink, mark)
 			return false
@@ -304,15 +313,6 @@ replay_factored :: #force_no_inline proc(h: ^Checker, owner, inst_owner, orig_ow
 	}
 	if sub.first_recorded && !h.first_recorded && !h.quiet { copy_first_error(h, &sub) }
 	return h.sink != nil || h.first_recorded
-}
-
-@(private = "file")
-load_xml_ext :: proc(chk: ^Checker, src: []u8, format: ^tape.Format, scratch: runtime.Allocator) {
-	if format != nil && format.text_ext != nil {
-		if ext, ok := format.text_ext(src, scratch); ok && ext != nil {
-			chk.xml_ext, chk.xml_ext_owned = ext, true
-		}
-	}
 }
 
 @(private = "file")
@@ -342,11 +342,6 @@ fail_refuse_dup :: proc(chk: ^Checker, plan: ^Plan, sink: ^Sink, from: int, mem_
 	return finish_result(chk, nil, mem_refused, allocator)
 }
 
-@(private)
-untracked_ptr :: #force_inline proc "contextless" (p: ^$T) -> ^T {
-	return (^T)(uintptr(p))
-}
-
 @(private = "file")
 checker_ptr :: #force_inline proc "contextless" (h: ^$H) -> ^Checker {
 	when H == Checker {
@@ -361,10 +356,7 @@ checker_ptr :: #force_inline proc "contextless" (h: ^$H) -> ^Checker {
 finish_result :: proc(h: ^Checker, err: tape.Error, mem_refused: bool, allocator: runtime.Allocator) -> Result {
 	if err != nil {
 		destroy_first_arena(h)
-		_, is_ex := err.(tape.Exceeded)
-		_, is_oom := err.(runtime.Allocator_Error)
-		k := Error_Kind.Exceeded if is_ex else Error_Kind.No_Memory if is_oom else Error_Kind.Walk
-		return {valid = false, err = {kind = k, walk_err = err}, allocator = allocator}
+		return {valid = false, err = {kind = walk_error_kind(err), walk_err = err}, allocator = allocator}
 	}
 	if h.fatal != .None {
 		destroy_first_arena(h)

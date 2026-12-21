@@ -486,11 +486,11 @@ tlv_piece_walk_build :: proc "contextless" (text: []u8, opts: tape.Options, h: ^
 
 @(private = "file")
 tlv_piece_keep :: proc "contextless" (s: ^Tlv_Piece, to: u64) -> u64 {
-	return to if s.ended || s.holding else s.cut.i
+	return to if s.holding else s.cut.i
 }
 
 // `pieces.odin`: `piece_read` streaming across 1-byte and multi-byte windows, empty intermediate
-// pieces, empty final input (`no_item_detail`), `s.ended` path, trailing byte (`trailing_detail`), `p.open` path
+// pieces, empty final input (`no_item_detail`), clean finish held across windows, trailing byte (`trailing_detail`), `p.open` path
 // tracking, and early `tape.destroy(&p)` (`piece_free`).
 @(test)
 binary_piece_read_streaming_and_framing :: proc(t: ^testing.T) {
@@ -559,7 +559,7 @@ binary_piece_read_streaming_and_framing :: proc(t: ^testing.T) {
 	f_empty, is_fe := e_empty.(tape.Fault)
 	testing.expect(t, is_fe && f_empty.kind == .Truncated && f_empty.detail == TLV_DETAIL_NO_ITEM)
 
-	// 4. `s.ended` path: root finishes while `p.last == false`, then final empty window completes cleanly.
+	// 4. Clean finish while `p.last == false` held via `s.holding`/`s.held`, then final empty window completes cleanly.
 	p_end: tape.Pieces
 	defer tape.destroy(&p_end)
 	testing.expect_value(t, build.read_validate_pieces(payload[:], &TLV_FMT, {pieces = &p_end}, context.allocator, Tlv_Piece, val_wrapper), nil)
@@ -761,6 +761,20 @@ binary_piece_claims_holding_and_truncation :: proc(t: ^testing.T) {
 	e_big := build.read_validate_pieces(too_big, &TLV_FMT, {pieces = &p_big}, context.allocator, Tlv_Piece, val_wrapper)
 	f_big, is_fb := e_big.(tape.Fault)
 	testing.expect(t, is_fb && f_big.kind == .Truncated && f_big.detail == TLV_DETAIL_COUNT_TOO_LARGE && f_big.at == 0)
+
+	// 3. `s.refused` with unfulfilled claim returns `Out_Of_Memory` and `!p.more` (both `more = true` and `more = false`, C2).
+	refuse_claim_walk :: proc "contextless" (text: []u8, opts: tape.Options, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context, s: ^Tlv_Piece) -> hook.Walk_Result {
+		_, _, _, _, _ = opts, h, regs, a, ctx
+		_ = binary.count_short(&s.base, u64(len(text)), 0, 2, 4, 0, TLV_DETAILS)
+		s.refused = true
+		return hook.walk_result(u64(len(text)), 0)
+	}
+	for last in ([2]bool{false, true}) {
+		pr := tape.Pieces{last = last}
+		defer tape.destroy(&pr)
+		_, er, _ := binary.piece_read(data[:2], {pieces = &pr}, &h, &regs, context.allocator, &ctx, &TLV_FMT, &TLV_RULES, TLV_DETAILS, Tlv_Piece, refuse_claim_walk, tlv_piece_keep)
+		testing.expect(t, er == tape.Error(runtime.Allocator_Error.Out_Of_Memory) && !pr.more)
+	}
 }
 
 // `records_init` framing/path/window validation and `count_short` `u64` overflow guard.
@@ -914,54 +928,80 @@ tlv_start_abs :: proc "contextless" (st: ^Tlv_Abs_Pass, i: u64) {
 }
 
 @(private = "file")
-tlv_run_rel :: proc(src: []u8, st: ^Tlv_Rel_Pass, stop: u64) -> binary.Pass_End {
+tlv_run :: proc(src: []u8, st: ^$P, stop: u64, plan: ^binary.Plan, $REL: bool) -> binary.Pass_End {
 	n := u64(len(src))
+	scratch_part: build.Part
+	when !REL {
+		cut := binary.seam_cut(plan, n)
+	}
 	for st.i < stop {
+		when !REL {
+			// Place a seam at a clean item boundary (never between object key & value, never inside a tag) once `st.i >= cut`.
+			if st.i >= cut && st.d > 0 && (st.top & TLV_FLAG_OBJECT == 0 || (st.top & 1) == 0) && st.top & TLV_FLAG_TAG == 0 {
+				plan.parts[len(plan.parts) - 1].to = int(st.i)
+				if !binary.plan_seam(plan, st.i, st.top, st.c, st.stack[:st.d], TLV_FLAG_OBJECT, TLV_FLAG_TAG) {
+					return .Failed
+				}
+				cut = binary.seam_cut(plan, n)
+			}
+		}
 		op, arg, hl, ok := tlv_head(src, st.i)
 		if !ok {
 			return .Ended
 		}
+		part := &scratch_part
+		when !REL {
+			if plan != nil {
+				part = &plan.parts[len(plan.parts) - 1]
+			}
+		}
 		is_key := st.d > 0 && st.top & TLV_FLAG_OBJECT != 0 && (st.top & 1) == 0
+		bump_nodes :: #force_inline proc "contextless" (st: ^P, part: ^build.Part) {
+			when REL {
+				st.counts[0].nodes += 1
+			} else {
+				part.nodes += 1
+			}
+		}
+		push_frame :: #force_inline proc "contextless" (st: ^P, part: ^build.Part, top: u64, count_level: bool) -> bool {
+			if st.d >= TLV_SEAM_LEVELS {
+				return false
+			}
+			st.stack[st.d] = {frame = st.top}
+			st.d += 1
+			st.top = top
+			if count_level {
+				when REL {
+					st.counts[0].levels = max(st.counts[0].levels, int(st.d))
+				} else {
+					st.c += 1
+					part.levels = max(part.levels, st.c)
+				}
+			}
+			return true
+		}
 		switch op {
 		case TLV_OP_STR:
 			if st.i + hl + arg > n {
 				return .Ended
 			}
 			st.i += hl + arg
-			st.counts[0].nodes += 1
+			bump_nodes(st, part)
 		case TLV_OP_NUM:
 			st.i += hl
-			st.counts[0].nodes += 1
-		case TLV_OP_ARR8, TLV_OP_ARR16:
+			bump_nodes(st, part)
+		case TLV_OP_ARR8, TLV_OP_ARR16, TLV_OP_OBJ8, TLV_OP_OBJ16:
 			if is_key {
 				return .Ended
 			}
 			st.i += hl
-			st.counts[0].nodes += 1
+			bump_nodes(st, part)
 			if arg > 0 {
-				if st.d >= TLV_SEAM_LEVELS {
+				is_obj := op == TLV_OP_OBJ8 || op == TLV_OP_OBJ16
+				frame := (arg * 2) | TLV_FLAG_OBJECT if is_obj else arg
+				if !push_frame(st, part, frame, true) {
 					return .Failed
 				}
-				st.stack[st.d] = {frame = st.top}
-				st.d += 1
-				st.top = arg
-				st.counts[0].levels = max(st.counts[0].levels, int(st.d))
-				continue
-			}
-		case TLV_OP_OBJ8, TLV_OP_OBJ16:
-			if is_key {
-				return .Ended
-			}
-			st.i += hl
-			st.counts[0].nodes += 1
-			if arg > 0 {
-				if st.d >= TLV_SEAM_LEVELS {
-					return .Failed
-				}
-				st.stack[st.d] = {frame = st.top}
-				st.d += 1
-				st.top = (arg * 2) | TLV_FLAG_OBJECT
-				st.counts[0].levels = max(st.counts[0].levels, int(st.d))
 				continue
 			}
 		case TLV_OP_TAG:
@@ -969,127 +1009,46 @@ tlv_run_rel :: proc(src: []u8, st: ^Tlv_Rel_Pass, stop: u64) -> binary.Pass_End 
 				return .Ended
 			}
 			st.i += hl
-			if st.d >= TLV_SEAM_LEVELS {
+			if !push_frame(st, part, 1 | TLV_FLAG_TAG, false) {
 				return .Failed
 			}
-			st.stack[st.d] = {frame = st.top}
-			st.d += 1
-			st.top = 1 | TLV_FLAG_TAG
 			continue
 		case:
 			return .Ended
 		}
-		// One item completed: decrement open frames and close exhausted ones; if `d == 0`, count it in `completed`.
+		// One item completed: decrement open frames and close exhausted ones.
 		for st.d > 0 {
 			st.top -= 1
 			if (st.top & TLV_COUNT_MASK) != 0 {
 				break
 			}
+			when !REL {
+				if st.top & TLV_FLAG_TAG == 0 {
+					st.c -= 1
+				}
+			}
 			st.d -= 1
 			st.top = st.stack[st.d].frame
 		}
 		if st.d == 0 {
-			st.completed += 1
+			when REL {
+				st.completed += 1
+			} else {
+				return .Ended
+			}
 		}
 	}
 	return .Stopped
 }
 
 @(private = "file")
+tlv_run_rel :: proc(src: []u8, st: ^Tlv_Rel_Pass, stop: u64) -> binary.Pass_End {
+	return tlv_run(src, st, stop, nil, true)
+}
+
+@(private = "file")
 tlv_run_abs :: proc(src: []u8, st: ^Tlv_Abs_Pass, stop: u64, plan: ^binary.Plan) -> binary.Pass_End {
-	n := u64(len(src))
-	scratch_part: build.Part
-	cut := binary.seam_cut(plan, n)
-	for st.i < stop {
-		// Place a seam at a clean item boundary (never between object key & value, never inside a tag) once `st.i >= cut`.
-		if st.i >= cut && st.d > 0 && (st.top & TLV_FLAG_OBJECT == 0 || (st.top & 1) == 0) && st.top & TLV_FLAG_TAG == 0 {
-			plan.parts[len(plan.parts) - 1].to = int(st.i)
-			if !binary.plan_seam(plan, st.i, st.top, st.c, st.stack[:st.d], TLV_FLAG_OBJECT, TLV_FLAG_TAG) {
-				return .Failed
-			}
-			cut = binary.seam_cut(plan, n)
-		}
-		op, arg, hl, ok := tlv_head(src, st.i)
-		if !ok {
-			return .Ended
-		}
-		part := &plan.parts[len(plan.parts) - 1] if plan != nil else &scratch_part
-		is_key := st.d > 0 && st.top & TLV_FLAG_OBJECT != 0 && (st.top & 1) == 0
-		switch op {
-		case TLV_OP_STR:
-			if st.i + hl + arg > n {
-				return .Ended
-			}
-			st.i += hl + arg
-			part.nodes += 1
-		case TLV_OP_NUM:
-			st.i += hl
-			part.nodes += 1
-		case TLV_OP_ARR8, TLV_OP_ARR16:
-			if is_key {
-				return .Ended
-			}
-			st.i += hl
-			part.nodes += 1
-			if arg > 0 {
-				if st.d >= TLV_SEAM_LEVELS {
-					return .Failed
-				}
-				st.stack[st.d] = {frame = st.top}
-				st.d += 1
-				st.top = arg
-				st.c += 1
-				part.levels = max(part.levels, st.c)
-				continue
-			}
-		case TLV_OP_OBJ8, TLV_OP_OBJ16:
-			if is_key {
-				return .Ended
-			}
-			st.i += hl
-			part.nodes += 1
-			if arg > 0 {
-				if st.d >= TLV_SEAM_LEVELS {
-					return .Failed
-				}
-				st.stack[st.d] = {frame = st.top}
-				st.d += 1
-				st.top = (arg * 2) | TLV_FLAG_OBJECT
-				st.c += 1
-				part.levels = max(part.levels, st.c)
-				continue
-			}
-		case TLV_OP_TAG:
-			if is_key {
-				return .Ended
-			}
-			st.i += hl
-			if st.d >= TLV_SEAM_LEVELS {
-				return .Failed
-			}
-			st.stack[st.d] = {frame = st.top}
-			st.d += 1
-			st.top = 1 | TLV_FLAG_TAG
-			continue
-		case:
-			return .Ended
-		}
-		for st.d > 0 {
-			st.top -= 1
-			if (st.top & TLV_COUNT_MASK) != 0 {
-				break
-			}
-			if st.top & TLV_FLAG_TAG == 0 {
-				st.c -= 1
-			}
-			st.d -= 1
-			st.top = st.stack[st.d].frame
-		}
-		if st.d == 0 {
-			return .Ended
-		}
-	}
-	return .Stopped
+	return tlv_run(src, st, stop, plan, false)
 }
 
 // Reconciles `sm.completed` items from a relative chunk onto `st` via `binary.pass_complete`.
@@ -1168,6 +1127,7 @@ binary_parallel_seam_cut_complete_and_verdict :: proc(t: ^testing.T) {
 	Verdict_Hook :: struct {
 		sp:  int,
 		res: hook.Walk_Result,
+		pop: bool,
 	}
 	Verdict_Walk :: struct {
 		h:     ^Verdict_Hook,
@@ -1179,40 +1139,52 @@ binary_parallel_seam_cut_complete_and_verdict :: proc(t: ^testing.T) {
 		w.h, w.limit = h, limit
 	}
 	v_run :: proc "contextless" (w: ^Verdict_Walk, _, _, _: u64, _: ^hook.Regs) -> hook.Walk_Result {
+		if w.h.pop {
+			w.h.sp -= 1
+		}
 		return w.h.res
 	}
 	v_src: [100]u8
 	v_regs: hook.Regs
-	check_verdict :: proc(res: hook.Walk_Result, to: int, end: bool, sp: int, src: []u8, regs: ^hook.Regs) -> (tape.Error, bool) {
-		hk := Verdict_Hook{sp = sp, res = res}
-		return binary.walk_part_typed(Verdict_Walk, Tlv_Level, 8, 64, src, 0, to, end, 0, 0, {}, &hk, regs, &hk.sp, &TLV_RULES, TLV_DETAILS, v_init, v_run)
+	check_verdict :: proc(res: hook.Walk_Result, to: int, end: bool, sp: int, src: []u8, regs: ^hook.Regs, pop := false) -> (tape.Error, bool, int) {
+		hk := Verdict_Hook{sp = sp, res = res, pop = pop}
+		err, astray := binary.walk_part_typed(Verdict_Walk, Tlv_Level, 8, 64, src, 0, to, end, 0, 0, {}, &hk, regs, &hk.sp, &TLV_RULES, TLV_DETAILS, v_init, v_run)
+		return err, astray, hk.sp
 	}
 	// Non-final `.Truncated` at `to` -> `(nil, false)`.
-	e_nf1, a_nf1 := check_verdict(hook.walk_result(50, u8(tape.Fault_Kind.Truncated)), 50, false, 1, v_src[:], &v_regs)
+	e_nf1, a_nf1, _ := check_verdict(hook.walk_result(50, u8(tape.Fault_Kind.Truncated)), 50, false, 1, v_src[:], &v_regs)
 	testing.expect(t, e_nf1 == nil && !a_nf1)
 	// Non-final clean finish (`err == nil`) -> astray!
-	e_nf2, a_nf2 := check_verdict(hook.walk_result(50, 0), 50, false, 1, v_src[:], &v_regs)
+	e_nf2, a_nf2, _ := check_verdict(hook.walk_result(50, 0), 50, false, 1, v_src[:], &v_regs)
 	testing.expect(t, e_nf2 == nil && a_nf2)
 	// Non-final syntax fault -> propagated fault, not astray.
-	e_nf3, a_nf3 := check_verdict(hook.walk_result(20, u8(tape.Fault_Kind.Bad_Char)), 50, false, 1, v_src[:], &v_regs)
+	e_nf3, a_nf3, _ := check_verdict(hook.walk_result(20, u8(tape.Fault_Kind.Bad_Char)), 50, false, 1, v_src[:], &v_regs)
 	f_nf3, is_nf3 := e_nf3.(tape.Fault)
 	testing.expect(t, is_nf3 && f_nf3.at == 20 && !a_nf3)
-	// Final valid (`pos == to == src_len` and `sp == 1`) -> `(nil, false)`.
-	e_f1, a_f1 := check_verdict(hook.walk_result(100, 0), 100, true, 1, v_src[:], &v_regs)
-	testing.expect(t, e_f1 == nil && !a_f1)
+	// Final valid (`pos == to == src_len` and post-walk `sp == 1` after pop 2->1) -> `(nil, false)`.
+	e_f1, a_f1, sp_f1 := check_verdict(hook.walk_result(100, 0), 100, true, 2, v_src[:], &v_regs, pop = true)
+	testing.expect(t, e_f1 == nil && !a_f1 && sp_f1 == 1)
 	// Final trailing bytes (`pos < src_len`) -> `Bad_Char` with `TLV_DETAIL_TRAILING`.
-	e_f2, a_f2 := check_verdict(hook.walk_result(80, 0), 100, true, 1, v_src[:], &v_regs)
+	e_f2, a_f2, _ := check_verdict(hook.walk_result(80, 0), 100, true, 1, v_src[:], &v_regs)
 	f_f2, is_f2 := e_f2.(tape.Fault)
 	testing.expect(t, is_f2 && f_f2.kind == .Bad_Char && f_f2.detail == TLV_DETAIL_TRAILING && !a_f2)
 	// Final wrong `sp` (`sp != 1`) -> astray!
-	e_f3, a_f3 := check_verdict(hook.walk_result(100, 0), 100, true, 2, v_src[:], &v_regs)
+	e_f3, a_f3, _ := check_verdict(hook.walk_result(100, 0), 100, true, 2, v_src[:], &v_regs)
 	testing.expect(t, e_f3 == nil && a_f3)
 }
 
-// `parallel.odin`: `plan_seam`, `plan_chunks` (multi-chunk reconciliation, `FLAG_TAG`, failure & OOM),
-// and `depth1_parts` (unwinding from `s.d > 1`, `FLAG_SKIP`, and fallback cases).
+@(private = "file")
+make_tlv_plan :: proc(alloc: runtime.Allocator) -> (p: binary.Plan) {
+	p.parts.allocator = alloc
+	p.seams.allocator = alloc
+	p.levels.allocator = alloc
+	p.kinds.allocator = alloc
+	return
+}
+
+// `parallel.odin`: `plan_seam` and `plan_chunks` (multi-chunk reconciliation, `FLAG_TAG`, failure & OOM).
 @(test)
-binary_parallel_plan_chunks_and_depth1 :: proc(t: ^testing.T) {
+binary_parallel_plan_chunks :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Build a root array of 40 nested sub-arrays (including tagged sub-arrays) so seams land at both `d == 1` and `d > 1`.
@@ -1233,11 +1205,7 @@ binary_parallel_plan_chunks_and_depth1 :: proc(t: ^testing.T) {
 	runner := mock_runner_init(&mr, 2)
 
 	// 1. `plan_chunks` produces 4 parts with valid open kinds (tags excluded from `plan.kinds`).
-	plan: binary.Plan
-	plan.parts.allocator = context.allocator
-	plan.seams.allocator = context.allocator
-	plan.levels.allocator = context.allocator
-	plan.kinds.allocator = context.allocator
+	plan := make_tlv_plan(context.allocator)
 	defer {
 		delete(plan.parts)
 		delete(plan.seams)
@@ -1254,11 +1222,7 @@ binary_parallel_plan_chunks_and_depth1 :: proc(t: ^testing.T) {
 	}
 
 	// 2. `plan_chunks` OOM under `nil_allocator` returns false with 0 leaks.
-	oom_plan: binary.Plan
-	oom_plan.parts.allocator = mem.nil_allocator()
-	oom_plan.seams.allocator = mem.nil_allocator()
-	oom_plan.levels.allocator = mem.nil_allocator()
-	oom_plan.kinds.allocator = mem.nil_allocator()
+	oom_plan := make_tlv_plan(mem.nil_allocator())
 	testing.expect(t, !tlv_plan_parts(buf[:], 4, &oom_plan, &runner))
 
 	// 3. `plan_chunks` propagates `.Failed` from `run_rel` and `run_abs`.
@@ -1266,11 +1230,7 @@ binary_parallel_plan_chunks_and_depth1 :: proc(t: ^testing.T) {
 		_, _, _ = src, st, stop
 		return .Failed
 	}
-	fail_plan: binary.Plan
-	fail_plan.parts.allocator = context.allocator
-	fail_plan.seams.allocator = context.allocator
-	fail_plan.levels.allocator = context.allocator
-	fail_plan.kinds.allocator = context.allocator
+	fail_plan := make_tlv_plan(context.allocator)
 	defer {
 		delete(fail_plan.parts)
 		delete(fail_plan.seams)
@@ -1280,25 +1240,6 @@ binary_parallel_plan_chunks_and_depth1 :: proc(t: ^testing.T) {
 	testing.expect(t, !binary.plan_chunks(buf[:], 2, &fail_plan, nil, Tlv_Rel_Pass, Tlv_Abs_Pass, TLV_SEAM_LEVELS, TLV_FLAG_TAG, tlv_is_container, tlv_start_rel, tlv_start_abs, fail_rel, tlv_run_abs, tlv_carry))
 	// `want <= 0` returns false without dividing by zero.
 	testing.expect(t, !tlv_plan_parts(buf[:], 0, &fail_plan, nil))
-
-	// 4. `depth1_parts`: unwinds nested `s.d > 1` seams to depth-1 element boundaries of the root array.
-	D1_Part :: struct {
-		from, to: int,
-	}
-	out: [8]D1_Part
-	n_parts, last_top, dok := binary.depth1_parts(buf[:], 4, {runner = &runner}, context.allocator, 3, out[:], Tlv_Level, Tlv_Abs_Pass, TLV_FLAG_OBJECT | TLV_FLAG_TAG, tlv_plan_parts, tlv_run_abs)
-	testing.expect(t, dok && n_parts >= 2 && last_top > 0)
-	testing.expect_value(t, out[0].from, 3)
-	testing.expect_value(t, out[n_parts - 1].to, len(buf))
-	for k in 1 ..< n_parts {
-		testing.expect(t, out[k].from == out[k - 1].to && out[k].from < out[k].to)
-	}
-
-	// `depth1_parts` returns `ok = false` when `want < 2` or nil backing.
-	_, _, dok_one := binary.depth1_parts(buf[:], 1, {}, context.allocator, 3, out[:], Tlv_Level, Tlv_Abs_Pass, TLV_FLAG_OBJECT | TLV_FLAG_TAG, tlv_plan_parts, tlv_run_abs)
-	testing.expect(t, !dok_one)
-	_, _, dok_nil := binary.depth1_parts(buf[:], 4, {}, {}, 3, out[:], Tlv_Level, Tlv_Abs_Pass, TLV_FLAG_OBJECT | TLV_FLAG_TAG, tlv_plan_parts, tlv_run_abs)
-	testing.expect(t, !dok_nil)
 }
 
 // `parallel.odin`: `validate_parallel` and `build_parallel` on a >64 KiB synthetic TLV payload
@@ -1365,24 +1306,20 @@ binary_parallel_validate_and_build :: proc(t: ^testing.T) {
 		return build.read_build(s, &TLV_FMT, &TLV_RULES, opts, caller, mt.bound, walk_one, build.builder_finish_dups, reserve = false)
 	}
 
-	tlv_part_val :: proc "contextless" (s: []u8, from, to: int, opts: tape.Options, plan: ^binary.Plan, k: int, h: ^hook.No_Hooks, regs: ^hook.Regs) -> (hook.Walk_Result, bool) {
+	tlv_part_run :: #force_inline proc "contextless" (s: []u8, from, to: int, opts: tape.Options, plan: ^binary.Plan, k: int, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (hook.Walk_Result, bool) {
 		stack: [TLV_SEAM_LEVELS]Tlv_Level
 		w := Tlv_Walk_State{stack = raw_data(stack[:]), limit = tape.read_depth(opts), room = len(stack)}
 		seam := plan.seams[k]
 		if seam.d > 0 {
 			intrinsics.mem_copy_non_overlapping(w.stack, raw_data(plan.levels[seam.at:]), int(seam.d) * size_of(Tlv_Level))
 		}
-		return tlv_walk_run(s[:to], u64(len(s)), u64(from), seam.d, seam.top, &w, nil, h, regs, hook.no_hook), false
+		return tlv_walk_run(s[:to], u64(len(s)), u64(from), seam.d, seam.top, &w, nil, h, regs, on), false
 	}
-
+	tlv_part_val :: proc "contextless" (s: []u8, from, to: int, opts: tape.Options, plan: ^binary.Plan, k: int, h: ^hook.No_Hooks, regs: ^hook.Regs) -> (hook.Walk_Result, bool) {
+		return tlv_part_run(s, from, to, opts, plan, k, h, regs, hook.no_hook)
+	}
 	tlv_part_build :: proc "contextless" (s: []u8, from, to: int, opts: tape.Options, plan: ^binary.Plan, k: int, h: ^build.Builder, regs: ^hook.Regs) -> (hook.Walk_Result, bool) {
-		stack: [TLV_SEAM_LEVELS]Tlv_Level
-		w := Tlv_Walk_State{stack = raw_data(stack[:]), limit = tape.read_depth(opts), room = len(stack)}
-		seam := plan.seams[k]
-		if seam.d > 0 {
-			intrinsics.mem_copy_non_overlapping(w.stack, raw_data(plan.levels[seam.at:]), int(seam.d) * size_of(Tlv_Level))
-		}
-		return tlv_walk_run(s[:to], u64(len(s)), u64(from), seam.d, seam.top, &w, nil, h, regs, build.builder_hook), false
+		return tlv_part_run(s, from, to, opts, plan, k, h, regs, build.builder_hook)
 	}
 
 	mr: Mock_Runner
@@ -1465,42 +1402,4 @@ binary_parallel_validate_and_build :: proc(t: ^testing.T) {
 	tape.destroy(&d_oom)
 	exc_oom, is_exc := e_oom.(tape.Exceeded)
 	testing.expect(t, is_exc && exc_oom.kind == .Memory)
-}
-
-@(test)
-walk_part_typed_reads_post_walk_stack_depth :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	Dummy_Hook :: struct {
-		sp: int,
-	}
-	Dummy_Walk :: struct {
-		h:     ^Dummy_Hook,
-		limit: u64,
-		depth: u64,
-		whole: u64,
-	}
-	init_fn :: proc "contextless" (w: ^Dummy_Walk, _: []u8, h: ^Dummy_Hook, _: [^]Tlv_Level, limit, _: u64, _: tape.Options) {
-		w.h = h
-		w.limit = limit
-	}
-	run_end_ok :: proc "contextless" (w: ^Dummy_Walk, _, _, _: u64, _: ^hook.Regs) -> hook.Walk_Result {
-		// Simulates popping the root array frame during the final part walk (2 -> 1).
-		w.h.sp -= 1
-		return hook.walk_result(w.whole, 0)
-	}
-	run_mid_ok :: proc "contextless" (w: ^Dummy_Walk, _, _, _: u64, _: ^hook.Regs) -> hook.Walk_Result {
-		// Non-final part ends at `to` with `.Truncated` while still inside the root array (`sp == 2`).
-		return hook.walk_result(4, u8(tape.Fault_Kind.Truncated))
-	}
-
-	src := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
-	regs: hook.Regs
-
-	hk_end := Dummy_Hook{sp = 2}
-	err_end, astray_end := binary.walk_part_typed(Dummy_Walk, Tlv_Level, 8, 64, src[:], 4, 8, true, 0, 0, {}, &hk_end, &regs, &hk_end.sp, &TLV_RULES, TLV_DETAILS, init_fn, run_end_ok)
-	testing.expectf(t, err_end == nil && !astray_end && hk_end.sp == 1, "end part: err=%v astray=%v sp=%d", err_end, astray_end, hk_end.sp)
-
-	hk_mid := Dummy_Hook{sp = 2}
-	err_mid, astray_mid := binary.walk_part_typed(Dummy_Walk, Tlv_Level, 8, 64, src[:], 0, 4, false, 0, 0, {}, &hk_mid, &regs, &hk_mid.sp, &TLV_RULES, TLV_DETAILS, init_fn, run_mid_ok)
-	testing.expectf(t, err_mid == nil && !astray_mid && hk_mid.sp == 2, "mid part: err=%v astray=%v sp=%d", err_mid, astray_mid, hk_mid.sp)
 }

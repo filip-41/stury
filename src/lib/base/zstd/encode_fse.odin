@@ -35,9 +35,6 @@ bit_writer_add :: #force_inline proc(bw: ^Bit_Writer, val: u64, n: uint) {
 
 @(private = "file")
 bit_writer_flush32 :: proc(bw: ^Bit_Writer) {
-	if bw.failed {
-		return
-	}
 	if !append_u32le(bw.dst, u32(bw.bits)) {
 		bw.failed = true
 		return
@@ -159,19 +156,15 @@ PREDEF_OF_ENC := FSE_Enc_Table {
 	},
 }
 
+// Caller invariant: `sym < 64`.
 @(private)
 fse_build_rle_enc_table :: proc "contextless" (enc: ^FSE_Enc_Table, sym: u8) {
 	enc.log = 0
-	if sym >= 64 {
-		enc.max_sym = 0
-		enc.is_rle = false
-		return
-	}
 	enc.max_sym = sym
 	enc.is_rle = true
 }
 
-// Builds an FSE encoding table matching `fse_build_table` in `fse.odin`.
+// Builds an FSE encoding table using `fse_spread_symbols` in `fse.odin`.
 // Every slot in `table_sym[0..<table_size]` and `cumul[0..<len(probs)]` is written before any read.
 @(private, require_results)
 fse_build_enc_table :: proc "contextless" (enc: ^FSE_Enc_Table, probs: []i16, accuracy_log: u8) -> bool #no_bounds_check {
@@ -179,52 +172,24 @@ fse_build_enc_table :: proc "contextless" (enc: ^FSE_Enc_Table, probs: []i16, ac
 		return false
 	}
 	table_size := u32(1) << accuracy_log
-	table_mask := table_size - 1
-	step := (table_size >> 1) + (table_size >> 3) + 3
 
 	enc.log = accuracy_log
 	enc.max_sym = u8(len(probs) - 1)
 	enc.is_rle = false
 
 	table_sym: [FSE_MAX_TABLE_SIZE]u8 = ---
+	if !fse_spread_symbols(table_sym[:], probs, accuracy_log) {
+		return false
+	}
 	cumul: [64]u32 = ---
-	high_threshold := i32(table_size) - 1
 	sum := u32(0)
-
 	for p, s in probs {
 		cumul[s] = sum
 		if p == -1 {
-			if high_threshold < 0 {
-				return false
-			}
-			table_sym[high_threshold] = u8(s)
-			high_threshold -= 1
 			sum += 1
 		} else if p > 0 {
 			sum += u32(p)
-		} else if p < -1 {
-			return false
 		}
-	}
-	if sum != table_size {
-		return false
-	}
-
-	pos := u32(0)
-	for p, s in probs {
-		if p <= 0 {
-			continue
-		}
-		for _ in 0 ..< int(p) {
-			table_sym[pos] = u8(s)
-			pos = (pos + step) & table_mask
-			for i32(pos) > high_threshold {
-				pos = (pos + step) & table_mask
-			}
-		}
-	}
-	if pos != 0 {
-		return false
 	}
 
 	// Build `sym_tt` before mutating `cumul` to scatter `state_table`.
@@ -405,9 +370,6 @@ fse_write_header :: proc(dst: ^[dynamic]u8, probs: []i16, accuracy_log: u8) -> b
 		}
 
 		prob := i32(probs[sym])
-		if prob < -1 {
-			return false
-		}
 		sym += 1
 
 		val := prob + 1
@@ -498,6 +460,7 @@ of_to_code :: #force_inline proc "contextless" (of_val: u32) -> (code: u8, extra
 	return u8(hb), of_val - (u32(1) << hb), u8(hb)
 }
 
+// Check `len(dst^) == old_len + ...` alongside `err == nil` to guard against allocators returning `nil, .None`.
 @(private, require_results)
 append_byte :: #force_inline proc(dst: ^[dynamic]u8, b: u8) -> bool {
 	old_len := len(dst^)

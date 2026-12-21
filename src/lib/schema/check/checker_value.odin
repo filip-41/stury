@@ -1,12 +1,12 @@
 // Direct validation of programmatic `rules.Value`s against a compiled `Plan` without serializing through `Token_Tape`.
 // Supports every compiled `Plan` feature (scalars, `Bytes`, arrays, objects, `Node_Ref`, `Apply` combinators,
 // `Key_Constraint`, `unevaluated*`, budgets, and `Sink` error reporting) with parity against `check_document`.
+// Root `Node_Ref` values delegate directly to `check_document_node`.
 package check
 
 import "base:runtime"
 import "core:math"
 import "core:strconv"
-import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -25,22 +25,18 @@ check_value :: proc(
 		return {valid = false, err = {kind = .Bad_Option, keyword = "plan"}}
 	}
 
+	if ref, is_ref := v.(rules.Node_Ref); is_ref && ref.doc != nil && uint(ref.node) < uint(len(ref.doc.nodes)) {
+		return check_document_node(ref.doc, ref.node, plan, opts, sink, allocator)
+	}
+
 	t_opts := tape.Options{budget = opts.budget, scratch = opts.scratch}
 	rb: hook.Read_Budget = ---
-	local_mb: hook.Memory_Budget = ---
-	scratch, mem_b := init_check_scratch(&rb, &local_mb, t_opts, allocator)
+	scratch, mem_b := init_check_scratch(&rb, t_opts, allocator)
 
 	h: Checker = ---
 	memo: hook.Expected_Memo = ---
 	ctx := context
-	root_src: []u8
-	root_fmt: ^tape.Format
-	root_ext: ^tape.Doc_Ext
-	if ref, is_ref := v.(rules.Node_Ref); is_ref && ref.doc != nil {
-		root_src, root_fmt, root_ext = ref.doc.src, ref.doc.format, ref.doc.ext
-	}
-	_ = checker_start(&h, plan, root_src, root_fmt, opts, sink, &memo, allocator, scratch, mem_b, &ctx)
-	h.xml_ext = root_ext
+	_ = checker_start(&h, plan, nil, nil, opts, sink, &memo, allocator, scratch, mem_b, &ctx)
 	from := len(sink.entries) if sink != nil else 0
 	defer checker_cleanup(&h)
 
@@ -97,6 +93,7 @@ subcheck_value :: proc(
 	sub: Checker = ---
 	ctx := context
 	sub_checker_begin(h, &sub, nil, nil, nil, h.sink, h.expected, &ctx, false, true, owner, nil, extra_path, h.sp + h.nest_depth + 1, 0)
+	sub.tracker_dups.skip_val_dups = h.tracker_dups.skip_val_dups
 	defer sub_checker_end(h, &sub, true, false)
 	ok := eval_value_record(&sub, rec_idx, v, 0)
 	return ok && sub.fatal == .None
@@ -126,7 +123,7 @@ eval_value_record :: proc(h: ^Checker, start_rec: i32, v: rules.Value, depth: in
 			r_red, dmiss := redirect_held(h.plan, r_init, tk, true)
 			if dmiss {
 				u_red := &h.plan.uses[r_red.meta]
-				kw := u_red.applies[0].keyword if len(u_red.applies) > 0 else "anyOf"
+				kw := "oneOf" if (len(u_red.applies) > 0 && u_red.applies[0].kind == .One) else "anyOf"
 				alt_site := u_red.site if r_red.meta != r_init.meta else nil
 				record_first_failure(h, .No_Arm, 0, kw, "", r_init, alt_site = alt_site)
 				return false
@@ -166,8 +163,35 @@ eval_value_record :: proc(h: ^Checker, start_rec: i32, v: rules.Value, depth: in
 }
 
 @(private = "file")
+eval_value_number_text :: proc(h: ^Checker, l: ^rules.Leaf, raw: string, want_num, want_int: bool) -> (fails: rules.Failures) {
+	if !want_num && !want_int { fails += {.Wrong_Kind} }
+	num_buf: [64]u8 = ---
+	txt, owned := raw, false
+	if !spell.valid_decimal_text(txt) {
+		nt, nown, nst := spell.normalize_decimal_text(txt, num_buf[:], h.scratch)
+		if nst != .Ok {
+			if nst == .Out_Of_Memory { h.fatal = .No_Memory; return {} }
+			if !want_num && !want_int {
+				if .Has_Enum in l.flags { fails += {.Not_A_Member} }
+				return fails
+			}
+			return judge_non_finite(l, false, false, want_num)
+		}
+		txt, owned = nt, nown
+	}
+	defer if owned { delete(txt, h.scratch) }
+	if !want_num && !want_int {
+		return fails + judge_number_enum(h, l, txt)
+	}
+	small, is_int := classify_decimal_text(l, txt)
+	return judge_number_text(h, l, txt, small, is_int, want_num)
+}
+
+@(private = "file")
 eval_value_scalar_leaf :: proc(h: ^Checker, l: ^rules.Leaf, v: rules.Value) -> (fails: rules.Failures) {
 	if l.kinds == {} { return {.Not_Allowed} }
+	want_num, want_int := .Number in l.kinds, .Integer in l.kinds
+	buf: [64]u8 = ---
 	switch x in v {
 	case nil, rules.Null:
 		if .Null not_in l.kinds { fails += {.Wrong_Kind} }
@@ -176,134 +200,45 @@ eval_value_scalar_leaf :: proc(h: ^Checker, l: ^rules.Leaf, v: rules.Value) -> (
 		if .Bool not_in l.kinds { fails += {.Wrong_Kind} }
 		if .Has_Enum in l.flags && !rules.enum_has(l, .True if x else .False, "", h.scratch) { fails += {.Not_A_Member} }
 	case i64:
-		want_num, want_int := .Number in l.kinds, .Integer in l.kinds
-		if !want_num && !want_int {
-			fails += {.Wrong_Kind}
-			if .Has_Enum in l.flags {
-				buf: [32]u8 = ---
-				txt := strconv.write_int(buf[:], x, 10)
-				if !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
-			}
-			return
-		}
-		if .Fast in l.flags {
+		if (want_num || want_int) && .Fast in l.flags {
 			if l.minimum.set && (x < l.minimum.int || (x == l.minimum.int && l.minimum.exclusive)) { fails += {.Below_Minimum} }
 			if l.maximum.set && (x > l.maximum.int || (x == l.maximum.int && l.maximum.exclusive)) { fails += {.Above_Maximum} }
 			return
 		}
-		buf: [32]u8 = ---
 		txt := strconv.write_int(buf[:], x, 10)
-		fails += rules.judge_number(l, txt, x)
-		if .Has_Enum in l.flags && !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
+		if !want_num && !want_int { return {.Wrong_Kind} + judge_number_enum(h, l, txt) }
+		return judge_number_text(h, l, txt, x, true, want_num)
 	case u64:
-		want_num, want_int := .Number in l.kinds, .Integer in l.kinds
-		if !want_num && !want_int {
-			fails += {.Wrong_Kind}
-			if .Has_Enum in l.flags {
-				buf: [32]u8 = ---
-				txt := strconv.write_uint(buf[:], x, 10)
-				if !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
-			}
-			return
-		}
 		small: Maybe(i64)
-		if x <= u64(max(i64)) { small = i64(x) }
-		buf: [32]u8 = ---
+		if x <= u64(max(i64)) {
+			si := i64(x)
+			if (want_num || want_int) && .Fast in l.flags {
+				if l.minimum.set && (si < l.minimum.int || (si == l.minimum.int && l.minimum.exclusive)) { fails += {.Below_Minimum} }
+				if l.maximum.set && (si > l.maximum.int || (si == l.maximum.int && l.maximum.exclusive)) { fails += {.Above_Maximum} }
+				return
+			}
+			small = si
+		}
 		txt := strconv.write_uint(buf[:], x, 10)
-		fails += rules.judge_number(l, txt, small)
-		if .Has_Enum in l.flags && !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
+		if !want_num && !want_int { return {.Wrong_Kind} + judge_number_enum(h, l, txt) }
+		return judge_number_text(h, l, txt, small, true, want_num)
 	case f64:
-		want_num, want_int := .Number in l.kinds, .Integer in l.kinds
-		if !want_num && !want_int {
-			fails += {.Wrong_Kind}
-			if .Has_Enum in l.flags {
-				if math.is_nan(x) || math.is_inf(x, 0) {
-					fails += {.Not_A_Member}
-				} else {
-					buf: [64]u8 = ---
-					txt := strconv.write_float(buf[:], x, 'g', -1, 64, {})
-					if !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
-				}
-			}
-			return
-		}
 		if math.is_nan(x) || math.is_inf(x, 0) {
-			if !want_num { fails += {.Wrong_Kind} }
-			if l.minimum.set && !math.is_inf(x, 1) { fails += {.Below_Minimum} }
-			if l.maximum.set && !math.is_inf(x, -1) { fails += {.Above_Maximum} }
-			if l.multiple_of.set { fails += {.Not_Multiple} }
-			if .Has_Enum in l.flags { fails += {.Not_A_Member} }
-			return
-		}
-		buf: [64]u8 = ---
-		txt := strconv.write_float(buf[:], x, 'g', -1, 64, {})
-		is_int := .Integer_Spelled not_in l.flags && rules.integral(rules.decimal_of(txt))
-		if !want_num && !is_int { fails += {.Wrong_Kind} }
-		fails += rules.judge_number(l, txt, nil)
-		if .Has_Enum in l.flags && !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
-	case rules.Number_Text:
-		want_num, want_int := .Number in l.kinds, .Integer in l.kinds
-		if !want_num && !want_int {
-			fails += {.Wrong_Kind}
-			if .Has_Enum in l.flags {
-				num_buf: [64]u8 = ---
-				txt, owned := x.text, false
-				if !rules.valid_decimal_text(txt) {
-					nt, nown, nst := rules.normalize_decimal_text(txt, num_buf[:], h.scratch)
-					if nst != .Ok {
-						if nst == .Out_Of_Memory { h.fatal = .No_Memory; return }
-						fails += {.Not_A_Member}
-						return
-					}
-					txt, owned = nt, nown
-				}
-				defer if owned { delete(txt, h.scratch) }
-				if !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
-			}
-			return
-		}
-		num_buf: [64]u8 = ---
-		txt, owned := x.text, false
-		if !rules.valid_decimal_text(txt) {
-			nt, nown, nst := rules.normalize_decimal_text(txt, num_buf[:], h.scratch)
-			if nst != .Ok {
-				if nst == .Out_Of_Memory { h.fatal = .No_Memory; return }
-				if !want_num { fails += {.Wrong_Kind} }
-				if l.minimum.set { fails += {.Below_Minimum} }
-				if l.maximum.set { fails += {.Above_Maximum} }
-				if l.multiple_of.set { fails += {.Not_Multiple} }
+			if !want_num && !want_int {
+				fails += {.Wrong_Kind}
 				if .Has_Enum in l.flags { fails += {.Not_A_Member} }
 				return
 			}
-			txt, owned = nt, nown
+			return judge_non_finite(l, math.is_inf(x, 1), math.is_inf(x, -1), want_num)
 		}
-		defer if owned { delete(txt, h.scratch) }
-		small: Maybe(i64)
-		is_int := false
-		if len(txt) > 0 && !strings.contains_any(txt, ".eE") {
-			is_int = true
-			if num, ok := spell.number_strict(transmute([]u8)txt, 0, u64(len(txt))); ok {
-				if num.kind == .Int {
-					small = i64(num.bits)
-				} else if num.kind == .Uint && num.bits <= u64(max(i64)) {
-					small = i64(num.bits)
-				}
-			}
-		} else {
-			is_int = .Integer_Spelled not_in l.flags && rules.integral(rules.decimal_of(txt))
-		}
-		if !want_num && !is_int { fails += {.Wrong_Kind} }
-		fails += rules.judge_number(l, txt, small)
-		if .Has_Enum in l.flags && !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
+		txt := strconv.write_float(buf[:], x, 'g', -1, 64, {})
+		if !want_num && !want_int { return {.Wrong_Kind} + judge_number_enum(h, l, txt) }
+		is_int := .Integer_Spelled not_in l.flags && spell.decimal_integral(spell.decimal_parse(txt))
+		return judge_number_text(h, l, txt, nil, is_int, want_num)
+	case rules.Number_Text:
+		return eval_value_number_text(h, l, x.text, want_num, want_int)
 	case string:
-		if .String not_in l.kinds {
-			fails += {.Wrong_Kind}
-		} else {
-			sf, sok := run_judge_string(h, l, x)
-			if !sok { return }
-			fails += sf
-		}
-		if .Has_Enum in l.flags && !rules.enum_has(l, .String, x, h.scratch) { fails += {.Not_A_Member} }
+		return key_fails_leaf(h, l, x)
 	case rules.Bytes:
 		if .Bytes not_in l.kinds {
 			fails += {.Wrong_Kind}
@@ -317,35 +252,36 @@ eval_value_scalar_leaf :: proc(h: ^Checker, l: ^rules.Leaf, v: rules.Value) -> (
 }
 
 @(private = "file")
+judge_value_container :: proc(h: ^Checker, owner: ^Record, kind: rules.Kind, members: bool, emit: bool) -> (ok: bool, stop: bool) {
+	if owner.rule_set == 0 { return true, false }
+	l := &h.plan.leaves[owner.rule_set - 1]
+	fails := rules.judge_container(l, kind)
+	if fails != {} {
+		emit_leaf_failures(h, l, fails, 0, owner, members)
+		if !emit { return false, true }
+		return false, kind not_in l.kinds
+	}
+	return true, kind not_in l.kinds
+}
+
+@(private = "file")
 eval_value_array :: proc(h: ^Checker, owner: ^Record, elems: []rules.Value, depth: int) -> bool {
 	emit := h.sink != nil && !h.quiet
-	ok := true
+	ok, stop := judge_value_container(h, owner, .Array, false, emit)
+	if stop { return ok }
 
 	if owner.rule_set != 0 {
 		l := &h.plan.leaves[owner.rule_set - 1]
-		fails := rules.judge_container(l, .Array)
-		if fails != {} {
-			emit_leaf_failures(h, l, fails, 0, owner, false)
+		cfails := rules.judge_count(u64(len(elems)), l.min_items, l.max_items)
+		if cfails != {} {
+			emit_leaf_failures(h, l, cfails, 0, owner, false)
 			ok = false
 			if !emit { return false }
-		}
-		if .Array in l.kinds {
-			cfails := rules.judge_count(u64(len(elems)), l.min_items, l.max_items)
-			if cfails != {} {
-				emit_leaf_failures(h, l, cfails, 0, owner, false)
-				ok = false
-				if !emit { return false }
-			}
 		}
 	}
 
 	u := &h.plan.uses[owner.meta]
 	if u.items == 0 || u.items == h.plan.nothing || len(elems) == 0 {
-		return ok
-	}
-
-	// Only evaluate items if this record actually accepts arrays (matches `check_document`).
-	if owner.rule_set != 0 && .Array not_in h.plan.leaves[owner.rule_set - 1].kinds {
 		return ok
 	}
 
@@ -358,7 +294,11 @@ eval_value_array :: proc(h: ^Checker, owner: ^Record, elems: []rules.Value, dept
 	for elem, idx in elems {
 		if h.fatal != .None { return false }
 		h.frames[h.sp - 1].count = u64(idx + 1)
-		if !eval_value_record(h, cur_rec, elem, depth + 1) {
+		saved_skip := h.tracker_dups.skip_val_dups
+		h.tracker_dups.skip_val_dups = false
+		elem_ok := eval_value_record(h, cur_rec, elem, depth + 1)
+		h.tracker_dups.skip_val_dups = saved_skip
+		if !elem_ok {
 			ok = false
 			if !emit || h.fatal != .None { return false }
 		}
@@ -369,14 +309,14 @@ eval_value_array :: proc(h: ^Checker, owner: ^Record, elems: []rules.Value, dept
 	return ok
 }
 
-@(private)
+@(private = "file")
 Val_Member :: struct {
 	key:   string,
 	val:   rules.Value,
 	group: [dynamic]rules.Value,
 }
 
-@(private)
+@(private = "file")
 free_val_members :: proc(list: []Val_Member, scratch: runtime.Allocator) {
 	for &m in list {
 		if cap(m.group) > 0 { delete(m.group) }
@@ -384,57 +324,57 @@ free_val_members :: proc(list: []Val_Member, scratch: runtime.Allocator) {
 	delete(list, scratch)
 }
 
-@(private)
+@(private = "file")
 resolve_val_members :: proc(h: ^Checker, raw: []rules.Member_Value, owner: ^Record, emit: bool, report_dups := true) -> (list: []Val_Member, use_raw: bool, dup_failed: bool, ok: bool) {
 	if len(raw) <= 1 { return nil, true, false, true }
 
-	// Fast check for duplicate keys: length-guarded linear scan for small objects, map for larger objects.
-	has_dup := false
+	policy := h.dups
 	if len(raw) <= 24 {
+		first_dup := -1
 		outer: for i in 0 ..< len(raw) {
 			ki := raw[i].key
 			for j in i + 1 ..< len(raw) {
 				if len(ki) == len(raw[j].key) && ki == raw[j].key {
-					has_dup = true
+					first_dup = j
 					break outer
 				}
 			}
 		}
-	} else {
-		seen_k, merr := make(map[string]struct{}, len(raw), h.scratch)
-		if merr != nil {
-			h.fatal = .No_Memory
-			return nil, false, false, false
-		}
-		defer delete(seen_k)
-		for m in raw {
-			if m.key in seen_k {
-				has_dup = true
-				break
+		if first_dup < 0 { return nil, true, false, true }
+		if policy == .Refuse {
+			if !report_dups { return nil, true, true, true }
+			for i in first_dup ..< len(raw) {
+				ki := raw[i].key
+				dup := i == first_dup
+				if !dup {
+					for j in 0 ..< i {
+						if len(ki) == len(raw[j].key) && ki == raw[j].key { dup = true; break }
+					}
+				}
+				if dup {
+					emit_or_first(h, .Duplicate_Key, 0, "duplicateKey", ki, owner)
+					dup_failed = true
+					if !emit { return nil, true, true, true }
+				}
 			}
-			if _, ierr := map_insert(&seen_k, m.key, struct{}{}); ierr != nil {
-				h.fatal = .No_Memory
-				return nil, false, false, false
-			}
+			return nil, true, dup_failed, true
 		}
 	}
-	if !has_dup { return nil, true, false, true }
 
-	policy := h.dups
 	if policy == .Refuse {
-		if !report_dups { return nil, true, true, true }
-		seen_r, merr := make(map[string]struct{}, len(raw), h.scratch)
+		seen, merr := make(map[string]struct{}, len(raw), h.scratch)
 		if merr != nil {
 			h.fatal = .No_Memory
 			return nil, false, false, false
 		}
-		defer delete(seen_r)
+		defer delete(seen)
 		for m in raw {
-			if m.key in seen_r {
+			if m.key in seen {
+				if !report_dups { return nil, true, true, true }
 				emit_or_first(h, .Duplicate_Key, 0, "duplicateKey", m.key, owner)
 				dup_failed = true
 				if !emit { return nil, true, true, true }
-			} else if _, ierr := map_insert(&seen_r, m.key, struct{}{}); ierr != nil {
+			} else if _, ierr := map_insert(&seen, m.key, struct{}{}); ierr != nil {
 				h.fatal = .No_Memory
 				return nil, false, false, false
 			}
@@ -443,21 +383,33 @@ resolve_val_members :: proc(h: ^Checker, raw: []rules.Member_Value, owner: ^Reco
 	}
 
 	eff := tape.Duplicates.Last if policy == .Default || policy == .All else policy
-	out, oerr := make([dynamic]Val_Member, 0, len(raw), h.scratch)
-	if oerr != nil {
-		h.fatal = .No_Memory
-		return nil, false, false, false
-	}
 	idx_map, imerr := make(map[string]int, len(raw), h.scratch)
 	if imerr != nil {
-		delete(out)
 		h.fatal = .No_Memory
 		return nil, false, false, false
 	}
 	defer delete(idx_map)
 
-	for m in raw {
+	out: [dynamic]Val_Member
+	has_out := false
+	for m, i in raw {
 		if at, exists := idx_map[m.key]; exists {
+			if !has_out {
+				oerr: runtime.Allocator_Error
+				out, oerr = make([dynamic]Val_Member, 0, len(raw), h.scratch)
+				if oerr != nil {
+					h.fatal = .No_Memory
+					return nil, false, false, false
+				}
+				has_out = true
+				for prev in raw[:i] {
+					if _, aerr := append(&out, Val_Member{key = prev.key, val = prev.value}); aerr != nil {
+						free_val_members(out[:], h.scratch)
+						h.fatal = .No_Memory
+						return nil, false, false, false
+					}
+				}
+			}
 			#partial switch eff {
 			case .Last:
 				out[at].val = m.value
@@ -485,40 +437,86 @@ resolve_val_members :: proc(h: ^Checker, raw: []rules.Member_Value, owner: ^Reco
 				out[at].val = out[at].group[:]
 			}
 		} else {
-			if _, ierr := map_insert(&idx_map, m.key, len(out)); ierr != nil {
-				free_val_members(out[:], h.scratch)
+			if _, ierr := map_insert(&idx_map, m.key, len(out) if has_out else i); ierr != nil {
+				if has_out { free_val_members(out[:], h.scratch) }
 				h.fatal = .No_Memory
 				return nil, false, false, false
 			}
-			if _, aerr := append(&out, Val_Member{key = m.key, val = m.value}); aerr != nil {
-				free_val_members(out[:], h.scratch)
-				h.fatal = .No_Memory
-				return nil, false, false, false
+			if has_out {
+				if _, aerr := append(&out, Val_Member{key = m.key, val = m.value}); aerr != nil {
+					free_val_members(out[:], h.scratch)
+					h.fatal = .No_Memory
+					return nil, false, false, false
+				}
 			}
 		}
 	}
+	if !has_out { return nil, true, false, true }
 	return out[:], false, false, true
+}
+
+@(private)
+Value_Target :: struct {
+	v:     rules.Value,
+	depth: int,
+}
+
+@(private)
+eval_value_held :: proc(h: ^Checker, owner: ^Record, v: rules.Value, depth: int) -> bool {
+	u := &h.plan.uses[owner.meta]
+	all_ok := true
+	emit := h.sink != nil && !h.quiet
+	dups_reported := h.tracker_dups.skip_val_dups
+	target := Value_Target{v, depth}
+	for &ap in u.applies {
+		if h.fatal != .None { return false }
+		if !eval_apply(h, target, owner, &ap, 0, emit, &dups_reported) {
+			all_ok = false
+			if !emit { return false }
+		}
+	}
+	return all_ok
+}
+
+@(private)
+val_object_has_key :: proc "contextless" (members: []rules.Member_Value, want: string) -> bool {
+	for m in members {
+		if m.key == want { return true }
+	}
+	return false
+}
+
+@(private)
+for_val_members :: #force_inline proc(
+	h: ^Checker, src: Value_Target, owner: ^Record, ap: ^Apply, emit: bool, dups_reported: ^bool, extra: $E,
+	$visit: proc(h: ^Checker, src: Value_Target, owner: ^Record, ap: ^Apply, emit: bool, extra: E, key_str: string, val: rules.Value) -> (ok, stop: bool),
+) -> bool {
+	raw := src.v.([]rules.Member_Value)
+	resolved, use_raw, dup_failed, rok := resolve_val_members(h, raw, owner, emit, report_dups = !dups_reported^)
+	dups_reported^ = true
+	if !rok { return false }
+	defer if !use_raw { free_val_members(resolved, h.scratch) }
+	if dup_failed && !emit { return false }
+	count := len(raw) if use_raw else len(resolved)
+	ok := !dup_failed
+	for i in 0 ..< count {
+		if !charge_step_one(h) { return false }
+		key_str := raw[i].key if use_raw else resolved[i].key
+		val := raw[i].value if use_raw else resolved[i].val
+		res, stop := visit(h, src, owner, ap, emit, extra, key_str, val)
+		if !res { ok = false }
+		if stop { return false }
+	}
+	return ok
 }
 
 @(private = "file")
 eval_value_object :: proc(h: ^Checker, owner: ^Record, raw_members: []rules.Member_Value, depth: int) -> bool {
 	emit := h.sink != nil && !h.quiet
-	ok := true
+	ok, stop := judge_value_container(h, owner, .Object, true, emit)
+	if stop { return ok }
 
-	if owner.rule_set != 0 {
-		l := &h.plan.leaves[owner.rule_set - 1]
-		fails := rules.judge_container(l, .Object)
-		if fails != {} {
-			emit_leaf_failures(h, l, fails, 0, owner, true)
-			ok = false
-			if !emit { return false }
-		}
-		if .Object not_in l.kinds {
-			return ok
-		}
-	}
-
-	resolved, use_raw, dup_failed, rok := resolve_val_members(h, raw_members, owner, emit)
+	resolved, use_raw, dup_failed, rok := resolve_val_members(h, raw_members, owner, emit, report_dups = !h.tracker_dups.skip_val_dups)
 	if !rok { return false }
 	defer if !use_raw { free_val_members(resolved, h.scratch) }
 	if dup_failed {
@@ -605,7 +603,11 @@ eval_value_object :: proc(h: ^Checker, owner: ^Record, raw_members: []rules.Memb
 		if target_rec >= 0 {
 			h.frames[frame_idx].flags += {.Has_Key}
 			h.frames[frame_idx].key_name = k
-			if !eval_value_record(h, target_rec, val, depth + 1) {
+			saved_skip := h.tracker_dups.skip_val_dups
+			h.tracker_dups.skip_val_dups = false
+			val_ok := eval_value_record(h, target_rec, val, depth + 1)
+			h.tracker_dups.skip_val_dups = saved_skip
+			if !val_ok {
 				ok = false
 				if !emit || h.fatal != .None { return false }
 			}
@@ -617,33 +619,9 @@ eval_value_object :: proc(h: ^Checker, owner: ^Record, raw_members: []rules.Memb
 
 	// Check missing required members and `dependentRequired` / `dependencies`.
 	if .Required in owner.flags {
-		is_seen :: proc "contextless" (f: ^Frame, members_u16: u16, idx: i32) -> bool {
-			if members_u16 <= 64 {
-				return (f.seen_mask & (u64(1) << uint(idx))) != 0
-			}
-			if len(f.seen_wide) == 0 { return false }
-			return (f.seen_wide[idx >> 6] & (u64(1) << uint(idx & 63))) != 0
-		}
-		if m.members > 0 {
-			end_meta := &h.plan.meta[m.block + m.members]
-			for req_idx in end_meta.required {
-				if !is_seen(&h.frames[frame_idx], owner.members_u16, req_idx) {
-					emit_or_first(h, .Missing_Field, 0, "required", h.plan.meta[m.block + req_idx].name, owner)
-					ok = false
-					if !emit { return false }
-				}
-			}
-		}
-		for dep in u.requires {
-			if !is_seen(&h.frames[frame_idx], owner.members_u16, dep.trigger) { continue }
-			for want_idx in dep.wants {
-				if !is_seen(&h.frames[frame_idx], owner.members_u16, want_idx) {
-					emit_or_first(h, .Missing_Field, 0, dep.keyword, h.plan.meta[m.block + want_idx].name, owner)
-					ok = false
-					if !emit { return false }
-				}
-			}
-		}
+		failed, rstop := check_object_required(h, &h.frames[frame_idx], owner, owner, 0, nil, true, !emit)
+		if failed { ok = false }
+		if rstop { return false }
 	}
 	return ok
 }

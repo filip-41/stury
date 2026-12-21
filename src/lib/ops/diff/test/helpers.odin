@@ -158,6 +158,18 @@ build_tabular_doc :: proc(headers: []string, rows: [][]string, unique_keys := tr
 	return ds
 }
 
+// Builds a root `.Array` doc holding decimal integer nodes for `vals`.
+int_array_doc :: proc(vals: []int) -> (ds: Doc_Store) {
+	buf: [24]u8 = ---
+	r := doc_open(&ds, .Array)
+	for v in vals {
+		doc_num(&ds, strconv.write_int(buf[:], i64(v), 10))
+	}
+	doc_close(&ds, r, len(vals), .Array)
+	doc_finalize(&ds)
+	return ds
+}
+
 // Formats a single `Change` path as `.a.b[0]` for readable test assertions.
 format_path :: proc(steps: []tape.Step, alloc := context.temp_allocator) -> string {
 	b: [dynamic]u8

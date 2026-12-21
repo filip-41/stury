@@ -409,7 +409,6 @@ ref_compile_error :: proc(msg: string, alloc: runtime.Allocator) -> schema.Error
 		kind      = .Compile,
 		keyword   = strings.clone("$ref", alloc),
 		message   = msg,
-		owned     = true,
 		allocator = alloc,
 	}
 }
@@ -479,7 +478,6 @@ schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator)
 			keyword   = strings.clone("$ref", alloc),
 			message   = strings.clone("cannot read the text a loader gave", alloc),
 			tape_err  = berr,
-			owned     = true,
 			allocator = alloc,
 		}
 	}
@@ -496,7 +494,7 @@ schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator)
 @(private = "file", optimization_mode = "favor_size")
 sniff_xml_schema_kind :: proc(data: []u8) -> (is_xsd, is_dtd: bool) {
 	s := string(data)
-	i := 3 if (len(s) >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF) else 0
+	i := 3 if has_utf8_bom(transmute([]u8)s) else 0
 	is_ws :: #force_inline proc "contextless" (c: u8) -> bool {
 		return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 	}
@@ -709,13 +707,13 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 				}
 				d, xerr = xsd.compile_xsd(&xdoc, {budget = o.budget}, alloc)
 				tape.destroy_document(&xdoc)
-				if xerr.kind == .None && stderr_w.procedure != nil {
-					if xext, is_xml := d.ext.(engine.Xml_Schema_Ext); is_xml && xext.root_candidates > 1 {
-						fmt.wprintf(stderr_w, "stury: warning: schema %s defines %d root elements; using %q\n", path, xext.root_candidates, xext.root_element)
-					}
-				}
 			} else {
 				d, xerr = xsd.compile_dtd(data, {budget = o.budget}, alloc)
+			}
+			if xerr.kind == .None && stderr_w.procedure != nil {
+				if xext, is_xml := d.ext.(engine.Xml_Schema_Ext); is_xml && xext.root_candidates > 1 {
+					fmt.wprintf(stderr_w, "stury: warning: schema %s defines %d root elements; using %q\n", path, xext.root_candidates, xext.root_element)
+				}
 			}
 			if xerr.kind != .None {
 				loc_buf: [64]u8
@@ -753,27 +751,21 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		fmt.wprintf(stderr_w, "stury: error: schema %s: not a recognized schema file (expected JSON Schema, XSD, DTD, or SQL DDL)\n", path)
 		return nil, false
 	}
-	c: ^schema.Compiled
-	cerr: schema.Error
-	if se.id == .Json {
-		c, cerr = schema.compile_text(data, sopts, alloc)
-	} else {
-		bo := tape.Options{budget = o.budget, dups = o.dups}
-		if se.family == .Yaml && o.yaml_schema_set {
-			bo.format = tape.Yaml_Options{dialect = o.yaml_schema}
-		}
-		doc, berr := engine.build(data, sp, bo, alloc)
-		if berr != nil {
-			_ = print_tape_error(stderr_w, path, berr, data, sp)
-			return nil, false
-		}
-		c, cerr = schema.compile_owned_document(doc, tape.ROOT, sopts, alloc)
-		if c != nil {
-			if tape.adopt_src(&c.doc, data) {
-				given = true
-			} else {
-				tape.clear_borrowed_archive(&c.doc, data)
-			}
+	bo := tape.Options{budget = o.budget, dups = o.dups}
+	if se.family == .Yaml && o.yaml_schema_set {
+		bo.format = tape.Yaml_Options{dialect = o.yaml_schema}
+	}
+	doc, berr := engine.build(data, sp, bo, alloc)
+	if berr != nil {
+		_ = print_tape_error(stderr_w, path, berr, data, sp)
+		return nil, false
+	}
+	c, cerr := schema.compile_owned_document(doc, tape.ROOT, sopts, alloc)
+	if c != nil {
+		if tape.adopt_src(&c.doc, data) {
+			given = true
+		} else {
+			tape.clear_borrowed_archive(&c.doc, data)
 		}
 	}
 	if cerr.kind != .None {

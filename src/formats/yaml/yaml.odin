@@ -10,8 +10,6 @@ import schema_check "stury:lib/schema/check"
 
 // Public YAML 1.2 entry points: `validate`, `build`, `scan`, `check`, `walk`, and `error_message`.
 
-@(private)
-READ_STACK :: 48 * 1024
 
 // Writes the message of `err`, an error of a read of `src`, into `buf` and returns it, led by its line and column.
 error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> string {
@@ -29,7 +27,7 @@ extract_yaml_opts :: #force_inline proc "contextless" (f: tape.Format_Options) -
 
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Yaml_1_2, opts := Options{}, allocator := context.allocator) -> tape.Error {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := tape.read_lax(opts)
 	switch effective_spec(spec, opts) {
 	case .Yaml_1_2:   return validate_as(src, .Yaml_1_2, true, opts, allocator) if lax else validate_as(src, .Yaml_1_2, false, opts, allocator)
@@ -40,7 +38,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Yaml_1_2, opts := Options
 
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Yaml_1_2, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := tape.read_lax(opts)
 	switch effective_spec(spec, opts) {
 	case .Yaml_1_2:
@@ -55,7 +53,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Yaml_1_2, opts := Options{},
 
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Yaml_1_2, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := tape.read_lax(opts)
 	switch effective_spec(spec, opts) {
 	case .Yaml_1_2:
@@ -72,7 +70,7 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Yaml_1_
 // `schema_check.Checker` without building a `tape.Document`.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Yaml_1_2, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	yaml_opts, fmt_ok := extract_yaml_opts(opts.format)
 	if !fmt_ok {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = tape.Bad_Option{"format"}}}
@@ -128,7 +126,7 @@ walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: 
 			return walk(src, .Yaml_Merge, opts, h, regs, on, allocator)
 		}
 	}
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	ctx := context
 	if opts.pieces != nil {
 		return piece_read(src, S, opts, h, regs, allocator, &ctx, on, allow_empty = true, check_tail = true, allow_complex = true)

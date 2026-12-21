@@ -179,42 +179,6 @@ free_of_a_deep_value_with_a_refusing_allocator :: proc(t: ^testing.T) {
 }
 
 @(test)
-patch_capture_map_copy_oom_no_leak :: proc(t: ^testing.T) {
-	util.deadline(t)
-	Pair :: struct { a, b: string }
-	Holder :: struct {
-		extra: map[string]Pair `stury:",unknown"`,
-		set:   model.Fields_Set,
-	}
-	m, cerr := model.compile(nil, Holder)
-	defer model.destroy(&m)
-	testing.expect_value(t, cerr, nil)
-
-	patch_doc := built(t, `{"k3":{"a":"v3a","b":"v3b"}}`)
-	defer tape.destroy(&patch_doc)
-
-	for fail_at in 0 ..< 48 {
-		track: mem.Tracking_Allocator
-		mem.tracking_allocator_init(&track, context.allocator)
-		defer mem.tracking_allocator_destroy(&track)
-		tracked := mem.tracking_allocator(&track)
-
-		existing: Holder
-		existing.extra = make(map[string]Pair, 2, tracked)
-		existing.extra[strings.clone("k1", tracked)] = {strings.clone("v1a", tracked), strings.clone("v1b", tracked)}
-		existing.extra[strings.clone("k2", tracked)] = {strings.clone("v2a", tracked), strings.clone("v2b", tracked)}
-
-		f := util.Failing{backing = tracked, fail_at = fail_at}
-		fa := util.failing_allocator(&f)
-		err := model.patch_document(&m, &existing, &patch_doc, allocator = fa)
-		model.error_destroy(err, fa)
-		model.free_value(&existing, type_info_of(Holder), tracked)
-		testing.expectf(t, len(track.allocation_map) == 0, "fail_at=%d leaked %d allocations", fail_at, len(track.allocation_map))
-		if !f.failed { break }
-	}
-}
-
-@(test)
 utf16_strings_rejected_cleanly_in_plan_validators_and_values :: proc(t: ^testing.T) {
 	util.deadline(t)
 
@@ -222,36 +186,17 @@ utf16_strings_rejected_cleanly_in_plan_validators_and_values :: proc(t: ^testing
 	With_C16 :: struct { s: cstring16 }
 	Distinct_S16 :: distinct string16
 
+	compile_err :: proc($T: typeid) -> model.Error { m, err := model.compile(nil, T); if err == nil { model.destroy(&m) }; return err }
 	// 1. Plan compilation rejects `string16`, `cstring16`, and distinct `string16` as `.Unsupported`.
 	for ti_case in ([?]struct { name: string, err: model.Error }{
-		{"string16",  func_compile_s16()},
-		{"cstring16", func_compile_c16()},
-		{"distinct string16", func_compile_ds16()},
+		{"string16", compile_err(With_S16)},
+		{"cstring16", compile_err(With_C16)},
+		{"distinct string16", compile_err(Distinct_S16)},
 	}) {
+		defer model.error_destroy(ti_case.err)
 		me, is_me := ti_case.err.(model.Model_Error)
 		testing.expectf(t, is_me && me.kind == .Unsupported, "%s: want Model_Error.Unsupported, got %v", ti_case.name, ti_case.err)
 	}
-
-	// 2. Named `string` validator rejects `string16` (type mismatch) instead of reading UTF-16 bytes as UTF-8.
-	vr: model.Validator_Registry
-	model.validator_registry_init(&vr)
-	defer model.validator_registry_destroy(&vr)
-	check_str :: proc(v: string, r: ^model.Report) {
-		if len(v) == 0 { model.fail(r, "empty") }
-	}
-	testing.expect_value(t, model.register_named_validator(&vr, "is_str", string, check_str), nil)
-	entry := vr.entries["is_str"]
-	s16_val := string16("hi")
-	rep := model.Report{allocator = context.allocator}
-	rep.failures.allocator = context.allocator
-	defer delete(rep.failures)
-	entry.fn(s16_val, &rep, entry.data)
-	testing.expectf(t, rep.failed && len(rep.failures) == 1 && rep.failures[0].message == "validator type mismatch", "expected type mismatch, got %v", rep.failures)
-
-	// And `register_named_validator` for `string16` must NOT attach a UTF-8 `vfn` scalar extractor.
-	check_s16 :: proc(v: string16, r: ^model.Report) { _ = v; _ = r }
-	testing.expect_value(t, model.register_named_validator(&vr, "s16_v", string16, check_s16), nil)
-	testing.expect(t, vr.entries["s16_v"].vfn == nil)
 
 	// 3. `values`: `free_value` on structs holding `string16`/`cstring16` (e.g. skipped fields) is a safe no-op without
 	// freeing UTF-16 literals as UTF-8, and `register_default` (`copy_value`) rejects `string16` cleanly.
@@ -289,19 +234,18 @@ utf16_strings_rejected_cleanly_in_plan_validators_and_values :: proc(t: ^testing
 	def_s16 := string16("def")
 	testing.expect_value(t, model.register_default(&reg, With_S16, "s", def_s16), runtime.Allocator_Error.Invalid_Argument)
 
-	func_compile_s16 :: proc() -> model.Error {
-		m, err := model.compile(nil, With_S16)
-		if err == nil { model.destroy(&m) }
-		return err
-	}
-	func_compile_c16 :: proc() -> model.Error {
-		m, err := model.compile(nil, With_C16)
-		if err == nil { model.destroy(&m) }
-		return err
-	}
-	func_compile_ds16 :: proc() -> model.Error {
-		m, err := model.compile(nil, Distinct_S16)
-		if err == nil { model.destroy(&m) }
-		return err
-	}
+	// B090a G159-F01: `#sparse` enumerated array frees owned elements.
+	Sp_E :: enum { A = 1, C = 5 }
+	sp_arr: #sparse [Sp_E]string
+	sp_arr[.A], _ = strings.clone("alpha", tracked)
+	sp_arr[.C], _ = strings.clone("gamma", tracked)
+	model.free_value(&sp_arr, type_info_of(#sparse [Sp_E]string), tracked)
+	testing.expect_value(t, len(track.allocation_map), 0)
+
+	// B090a C2: invalid `by_name` enum map key fails `.Not_A_Member`; unsigned unnamed enum formats as uint.
+	Mk :: enum u8 { One = 1, Two = 2 }
+	Map_Rec :: struct { m: map[Mk]int }
+	mm, mcerr := model.compile(nil, Map_Rec); defer model.destroy(&mm); testing.expect_value(t, mcerr, nil)
+	mv: Map_Rec; mv.m[Mk(99)] = 1; defer delete(mv.m)
+	kerr := model.validate(&mm, &mv); defer model.error_destroy(kerr); expect_kind(t, kerr, .Not_A_Member)
 }

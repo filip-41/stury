@@ -74,7 +74,7 @@ normalize_arrays :: proc(
 	}
 	free(raw_data(doc.facts), doc_alloc)
 	free(raw_data(doc.counts), doc_alloc)
-	doc.nodes, doc.facts, doc.counts = res.nodes, res.facts, res.counts
+	doc.nodes, doc.facts, doc.counts, doc.present = res.nodes, res.facts, res.counts, res.present
 	if res.ext != nil {
 		free(doc.ext, doc_alloc)
 		doc.ext = res.ext

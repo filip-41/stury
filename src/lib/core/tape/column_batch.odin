@@ -85,11 +85,9 @@ Col_Scalar_Kind :: enum u8 {
 // True iff `pred` can be soundly evaluated against a column of `kind`.
 @(require_results)
 col_pred_matches_kind :: proc "contextless" (kind: Col_Scalar_Kind, pred: Col_Pred) -> bool {
-	if kind == .Unsupported { return false }
-	if pred.op == .Is_Null || pred.op == .Is_Not_Null { return true }
+	if pred.op == .Is_Null || pred.op == .Is_Not_Null { return kind != .Unsupported }
 	switch kind {
-	case .Unsupported:
-		return false
+	case .Unsupported: return false
 	case .Int32:
 		#partial switch v in pred.value {
 		case i64, u64: return true
@@ -157,7 +155,7 @@ Col_Filter :: struct {
 	filter_rows: bool,
 }
 
-@(private, require_results)
+@(private = "file", require_results)
 col_cmp_ord :: #force_inline proc "contextless" (a, b: $T, op: Col_Op) -> bool {
 	#partial switch op {
 	case .Eq: return a == b
@@ -170,7 +168,7 @@ col_cmp_ord :: #force_inline proc "contextless" (a, b: $T, op: Col_Op) -> bool {
 	return false
 }
 
-@(private, require_results)
+@(private = "file", require_results)
 col_flip_op :: #force_inline proc "contextless" (op: Col_Op) -> Col_Op {
 	#partial switch op {
 	case .Lt: return .Gt
@@ -181,50 +179,30 @@ col_flip_op :: #force_inline proc "contextless" (op: Col_Op) -> Col_Op {
 	return op
 }
 
-// Exact comparison between an `f64` and an `i64` (avoiding lossy `f64(i64)` rounding past 2^53).
-@(private, require_results)
-col_cmp_f64_i64 :: proc "contextless" (f: f64, x: i64, op: Col_Op) -> bool {
+// Exact comparison between an `f64` and a 64-bit integer `x` (avoiding lossy `f64(x)` rounding past 2^53).
+@(private = "file", require_results)
+col_cmp_f64_int :: proc "contextless" (f: f64, x: $T, op: Col_Op) -> bool {
+	#assert(f64(max(i64)) == 9223372036854775808.0 && f64(max(u64)) == 18446744073709551616.0)
 	if f != f {
 		return op == .Ne
 	}
-	if f < -9223372036854775808.0 {
+	if f < f64(min(T)) {
 		return col_cmp_ord(-1, 0, op)
 	}
-	if f >= 9223372036854775808.0 {
+	if f >= f64(max(T)) {
 		return col_cmp_ord(1, 0, op)
 	}
-	fi := i64(f)
+	fi := T(f)
 	if fi != x {
 		return col_cmp_ord(fi, x, op)
 	}
 	return col_cmp_ord(f, f64(fi), op)
 }
 
-// Exact comparison between an `f64` and a `u64` (avoiding lossy `f64(u64)` rounding past 2^53).
-@(private, require_results)
-col_cmp_f64_u64 :: proc "contextless" (f: f64, x: u64, op: Col_Op) -> bool {
-	if f != f {
-		return op == .Ne
-	}
-	if f < 0.0 {
-		return col_cmp_ord(-1, 0, op)
-	}
-	if f >= 18446744073709551616.0 {
-		return col_cmp_ord(1, 0, op)
-	}
-	fu := u64(f)
-	if fu != x {
-		return col_cmp_ord(fu, x, op)
-	}
-	return col_cmp_ord(f, f64(fu), op)
-}
-
 // Zero-allocation lexicographical comparison of a `SPELLING_LAX` cell (U+FFFD-replaced UTF-8) against `target`.
-@(private, require_results)
+// Caller guarantees `cell.lo <= u64(len(src)) && u64(cell.n) <= u64(len(src)) - cell.lo`.
+@(private = "file", require_results)
 col_lax_cmp_str :: proc "contextless" (src: []u8, cell: Node, target: string) -> int {
-	if cell.lo > u64(len(src)) || u64(cell.n) > u64(len(src)) - cell.lo {
-		return -1 if len(target) > 0 else 0
-	}
 	pos := cell.lo
 	end := cell.lo + u64(cell.n)
 	rem := transmute([]u8)target
@@ -256,14 +234,7 @@ col_cell_matches_pred :: proc "contextless" (slab: []u8, cell: Node, pred: Col_P
 		bv, ok := pred.value.(bool)
 		if !ok { return false }
 		a := cell.kind == .True
-		#partial switch pred.op {
-		case .Eq: return a == bv
-		case .Ne: return a != bv
-		case .Lt: return !a && bv
-		case .Le: return !a || bv
-		case .Gt: return a && !bv
-		case .Ge: return a || !bv
-		}
+		return col_cmp_ord(u8(a), u8(bv), pred.op)
 	case .Number:
 		num := num_fn(slab, cell)
 		switch num.kind {
@@ -274,7 +245,7 @@ col_cell_matches_pred :: proc "contextless" (slab: []u8, cell: Node, pred: Col_P
 			case u64:
 				if ai < 0 { return pred.op == .Ne || pred.op == .Lt || pred.op == .Le }
 				return col_cmp_ord(u64(ai), pv, pred.op)
-			case f64: return col_cmp_f64_i64(pv, ai, col_flip_op(pred.op))
+			case f64: return col_cmp_f64_int(pv, ai, col_flip_op(pred.op))
 			}
 		case .Uint:
 			au := num.bits
@@ -283,22 +254,26 @@ col_cell_matches_pred :: proc "contextless" (slab: []u8, cell: Node, pred: Col_P
 			case i64:
 				if pv < 0 { return pred.op == .Ne || pred.op == .Gt || pred.op == .Ge }
 				return col_cmp_ord(au, u64(pv), pred.op)
-			case f64: return col_cmp_f64_u64(pv, au, col_flip_op(pred.op))
+			case f64: return col_cmp_f64_int(pv, au, col_flip_op(pred.op))
 			}
 		case .Float:
 			af := transmute(f64)num.bits
 			#partial switch pv in pred.value {
 			case f64: return col_cmp_ord(af, pv, pred.op)
-			case i64: return col_cmp_f64_i64(af, pv, pred.op)
-			case u64: return col_cmp_f64_u64(af, pv, pred.op)
+			case i64: return col_cmp_f64_int(af, pv, pred.op)
+			case u64: return col_cmp_f64_int(af, pv, pred.op)
 			case:     return false
 			}
 		case .Wide:
-			return false
+			#partial switch _ in pred.value {
+			case i64, u64, f64: return pred.op == .Ne
+			}
 		}
 	case .String, .Bytes:
 		sv, ok := pred.value.(string)
-		if !ok { return false }
+		if !ok || cell.lo > u64(len(slab)) || u64(cell.n) > u64(len(slab)) - cell.lo {
+			return false
+		}
 		if cell.spelling & SPELLING_LAX != 0 {
 			return col_cmp_ord(col_lax_cmp_str(slab, cell, sv), 0, pred.op)
 		}

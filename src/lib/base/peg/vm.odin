@@ -1,7 +1,6 @@
 package peg
 
 import "base:intrinsics"
-import "core:mem"
 import "core:unicode/utf8"
 import "stury:lib/base/regex"
 
@@ -60,6 +59,8 @@ vm_run :: proc(
 // Matches `rule_id` starting at byte offset `start` of `input` (unanchored at end).
 // When `emit` is true, tree construction events are recorded in `s.events` on `.Ok`.
 // When `emit` is false, all event opcodes are skipped (zero allocations on reused `Scratch`).
+// `keep_memo = true` requires identical `(p, input)` as the preceding call (intervening `scratch_trim`
+// or disabled-memo calls are safe and start cold).
 @(require_results)
 match_at :: proc(p: ^Program, s: ^Scratch, input: string, start: int, rule_id: u16, emit: bool, limits: Limits = {}, keep_memo := false) -> Run_Result {
 	memo_enabled, max_slab_events, err_res, ok := match_preflight(p, s, input, start, rule_id, limits, keep_memo)
@@ -177,9 +178,6 @@ prepare_memo :: proc(p: ^Program, s: ^Scratch, limits: Limits, keep_memo := fals
 		tbl, aerr := make([]Memo_Entry, MEMO_SLOTS, s.alloc)
 		if aerr != nil { return false, 0, false }
 		s.memo, s.memo_gen = tbl, 1
-	} else if !keep_memo {
-		s.memo_gen += 1
-		if s.memo_gen == 0 { mem.zero_slice(s.memo); s.memo_gen = 1 }
 	}
 	return true, min((budget - table_bytes) / size_of(Event), int(max(u16))), true
 }

@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/base/regex"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -21,7 +22,7 @@ Operands :: struct {
 @(private, optimization_mode = "favor_size")
 operands_of :: proc(s: ^Source, n: ^rules.Node) -> (o: Operands, refused: string) {
 	o.texts.allocator, o.numbers.allocator = s.a, s.a
-	values := n.enum_of if n.has_enum else []rules.Value{n.const_of.?}
+	values := n.enum_of if n.has_enum else []rules.Value{n.const_of}
 	kinds := widened(n.kinds)
 	judged := rules.Node{kinds = n.kinds, rules = n.rules, array = -1, object = -1}
 	judged.rules.assert_format ||= s.format_assert && !n.rules.format_foreign
@@ -63,9 +64,9 @@ operands_of :: proc(s: ^Source, n: ^rules.Node) -> (o: Operands, refused: string
 		case .Number:
 			digits, _, nok := rules.value_number_text(v, buf[:], s.a)
 			if !nok { o.kinds += {.Number}; o.unspelled += {.Number}; continue }
-			d := rules.decimal_of(digits)
-			whole := rules.integral(d)
-			x, fits := rules.decimal_i64(d)
+			d := spell.decimal_parse(digits)
+			whole := spell.decimal_integral(d)
+			x, fits := spell.decimal_i64(d)
 			fits &&= x >= -(1 << 53) && x <= 1 << 53
 			if rules.judge_number(&leaf, digits, x if fits else nil) != {} || .Integer not_in kinds || (!whole && .Number not_in kinds) { continue }
 			if !whole || !fits {

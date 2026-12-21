@@ -122,12 +122,12 @@ decode_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_Ext)
 	case t.kind == .Number:
 		return number_room(src, t)
 	case t.kind == .Bytes && t.role == .Key:
-		room, _ := spell.base64_room(int(t.n))
-		return room
+		room, ok := spell.base64_room(int(t.n))
+		return room if ok else 0
 	case t.spelling & tape.SPELLING_LAX != 0:
-		return 3 * int(t.n)
+		return 0 if u64(t.n) > u64(max(int)) / 3 else 3 * int(t.n)
 	}
-	return int(t.n)
+	return 0 if u64(t.n) > u64(max(int)) else int(t.n)
 }
 
 // Whether scalar `t` of `src` and scalar `o` of `other` read as the same text, whatever their kinds.

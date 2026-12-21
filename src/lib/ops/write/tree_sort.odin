@@ -128,9 +128,17 @@ sort_ranks :: #force_inline proc(order: []Rank, $LENGTH_FIRST: bool, $UTF16: boo
 // Collects and sorts object members of `f` into `w.pairs[f.pairs_lo:]`; sets `w.err` and halts walk on failure.
 @(private, cold)
 sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
+	when size_of(int) > size_of(u32) {
+		if len(w.pairs) > int(max(u32)) {
+			return halt_walk(w, .Out_Of_Memory)
+		}
+	}
 	f.sorted, f.pairs_lo = true, u32(len(w.pairs))
 	err: runtime.Allocator_Error
 	if count := tape.child_count(w.doc, f.node, w.nodes[f.node]); count > 0 {
+		if count > max(int) - int(f.pairs_lo) {
+			return halt_walk(w, .Out_Of_Memory)
+		}
 		err = reserve(&w.pairs, int(f.pairs_lo) + count)
 	}
 	listed := false
@@ -158,14 +166,17 @@ sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
 		}
 	}
 	if err != nil {
-		w.err = err
-		w.i, w.depth = w.end, 0
-		return false
+		return halt_walk(w, err)
 	}
 	members := w.pairs[f.pairs_lo:]
 	n := len(members)
 	if n == 0 {
 		return true
+	}
+	when size_of(int) > size_of(u32) {
+		if n >= int(max(u32)) {
+			return halt_walk(w, .Out_Of_Memory)
+		}
 	}
 	order_inline: [64]Rank = ---
 	order := order_inline[:n] if n <= len(order_inline) else nil
@@ -174,9 +185,7 @@ sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
 			if order != nil {
 				delete(order, w.allocator)
 			}
-			w.err = err if err != nil else .Out_Of_Memory
-			w.i, w.depth = w.end, 0
-			return false
+			return halt_walk(w, err if err != nil else .Out_Of_Memory)
 		}
 	}
 	defer if n > len(order_inline) {
@@ -196,25 +205,17 @@ sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
 			s, ok = text_of(w, m.key)
 		}
 		if !ok {
-			if w.err == nil {
-				w.err = Refused{m.key if m.key != tape.NO_NODE else f.node, .No_Spelling}
-			}
-			w.i, w.depth = w.end, 0
-			return false
+			return halt_walk(w, w.err if w.err != nil else Refused{m.key if m.key != tape.NO_NODE else f.node, .No_Spelling})
 		}
 		if in_scratch(w, s) {
 			when size_of(int) > size_of(u32) {
 				if len(s) > int(max(u32)) {
-					w.err = .Out_Of_Memory
-					w.i, w.depth = w.end, 0
-					return false
+					return halt_walk(w, .Out_Of_Memory)
 				}
 			}
 			lo := len(w.key_buf)
 			if _, err = append(&w.key_buf, s); err != nil {
-				w.err = err
-				w.i, w.depth = w.end, 0
-				return false
+				return halt_walk(w, err)
 			}
 			order[idx] = {key = u64(lo), at = u32(idx), buf_n = u32(len(s))}
 			has_buffered = true
@@ -265,9 +266,7 @@ sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
 				continue
 			}
 			if prev >= 0 && r.key == order[prev].key && r.name == order[prev].name {
-				w.err = Refused{m.key if m.key != tape.NO_NODE else f.node, .No_Spelling}
-				w.i, w.depth = w.end, 0
-				return false
+				return halt_walk(w, Refused{m.key if m.key != tape.NO_NODE else f.node, .No_Spelling})
 			}
 			prev = idx
 		}

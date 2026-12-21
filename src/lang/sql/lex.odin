@@ -86,7 +86,7 @@ skip_ws_and_comments :: proc "contextless" (l: ^Lexer) -> int {
 			l.pos += 1
 			continue
 		}
-		if l.pos == 0 && len(l.src) >= 3 && l.src[0] == 0xEF && l.src[1] == 0xBB && l.src[2] == 0xBF {
+		if l.pos == 0 && spell.bom_length(l.src) > 0 {
 			l.pos += 3
 			continue
 		}

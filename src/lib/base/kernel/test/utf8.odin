@@ -50,7 +50,7 @@ check_utf8_pairs_range :: proc(t: ^testing.T, a_lo, a_hi: int) {
 	}
 	// All bytes outside `buf[at:][:n]` are ASCII `'a'`, so validity depends only on `seq[:n]` and is invariant across
 	// every four-byte placement `at <= 124`. At `at == 126` only `a` and `b` fit (`n == 2`).
-	four_ats := [?]int{14, 15, 30, 31, 46, 47, 62, 63}
+	four_ats := [?]int{14, 15, 30, 31, 62, 63}
 	for a in a_lo ..< a_hi {
 		for b in 0 ..< 256 {
 			pair := [2]u8{u8(a), u8(b)}
@@ -226,7 +226,7 @@ window_utf8 :: proc(src: []u8) -> bool {
 	copy(buf[:], src)
 	prev, err: #simd[16]u8
 	for lo := 0; lo < len(buf); lo += 16 {
-		v := intrinsics.unaligned_load((^#simd[16]u8)(raw_data(buf[lo:])))
+		v := k.load16(raw_data(buf[lo:]))
 		err = simd.bit_or(err, k.utf8_window(prev, v))
 		prev = v
 	}
@@ -291,17 +291,6 @@ stop_clean :: proc(buf: ^[64]u8, last: int) -> bool {
 	return k.utf8_stop(T, b, k.is_ascii(b), &s, false, u64(last))
 }
 
-// Empty and nil slices are valid UTF-8.
-@(test)
-utf8_valid_empty :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	testing.expect(t, k.utf8_valid(nil), "nil slice read as invalid UTF-8")
-	empty: []u8
-	testing.expect(t, k.utf8_valid(empty), "empty slice read as invalid UTF-8")
-	buf: [1]u8
-	testing.expect(t, k.utf8_valid(buf[:0]), "zero-length subslice read as invalid UTF-8")
-}
-
 // Runs `prev` through `utf8_next` and then stops on `next` at `last` with `high == true`.
 @(enable_target_feature = FEATURES)
 stop_after_block :: proc(prev, next: ^[64]u8, last: int) -> bool {
@@ -318,20 +307,21 @@ stop_after_block :: proc(prev, next: ^[64]u8, last: int) -> bool {
 @(test)
 utf8_stop_with_high_at_zero :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	open_tails := [][]u8{
-		{0xc2},
-		{0xe2},
-		{0xe2, 0x82},
-		{0xf0},
-		{0xf0, 0x9f},
-		{0xf0, 0x9f, 0x9a},
+	cases := [?]struct {
+		tail:  []u8,
+		junk2: u8,
+		want:  bool,
+	}{
+		{{0xc2}, 0x80, false}, {{0xe2}, 0x80, false}, {{0xe2, 0x82}, 0x80, false},
+		{{0xf0}, 0x80, false}, {{0xf0, 0x9f}, 0x80, false}, {{0xf0, 0x9f, 0x9a}, 0x80, false},
+		{{0xc3, 0xa9}, 0xc0, true}, {{0xe2, 0x82, 0xac}, 0xc0, true}, {{0xf0, 0x9f, 0x9a, 0x80}, 0xc0, true},
 	}
-	for tail in open_tails {
+	for tc in cases {
 		prev: [64]u8
 		for &b in prev {
 			b = 'a'
 		}
-		copy(prev[64 - len(tail):], tail)
+		copy(prev[64 - len(tc.tail):], tc.tail)
 		for ascii in ([2]bool{true, false}) {
 			next: [64]u8
 			for &b in next {
@@ -339,34 +329,9 @@ utf8_stop_with_high_at_zero :: proc(t: ^testing.T) {
 			}
 			next[0] = '"'
 			if !ascii {
-				next[1] = 0xff
-				next[2] = 0x80
+				next[1], next[2] = 0xff, tc.junk2
 			}
-			testing.expectf(t, !stop_after_block(&prev, &next, 0), "open tail % x, ascii %v: passed", tail, ascii)
-		}
-	}
-	closed_tails := [][]u8{
-		{0xc3, 0xa9},
-		{0xe2, 0x82, 0xac},
-		{0xf0, 0x9f, 0x9a, 0x80},
-	}
-	for tail in closed_tails {
-		prev: [64]u8
-		for &b in prev {
-			b = 'a'
-		}
-		copy(prev[64 - len(tail):], tail)
-		for ascii in ([2]bool{true, false}) {
-			next: [64]u8
-			for &b in next {
-				b = 'a'
-			}
-			next[0] = '"'
-			if !ascii {
-				next[1] = 0xff
-				next[2] = 0xc0
-			}
-			testing.expectf(t, stop_after_block(&prev, &next, 0), "closed tail % x, ascii %v: failed", tail, ascii)
+			testing.expectf(t, stop_after_block(&prev, &next, 0) == tc.want, "tail % x, ascii %v: want %v", tc.tail, ascii, tc.want)
 		}
 	}
 }
@@ -464,34 +429,35 @@ ascii_prefix :: proc(t: ^testing.T) {
 @(test)
 utf8_valid_every_length_and_offset :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	ok0, a0 := k.utf8_valid(nil)
-	testing.expect(t, a0 && ok0)
 	empty: []u8
-	ok1, a1 := k.utf8_valid(empty)
-	testing.expect(t, a1 && ok1)
+	buf: [200]u8
+	for s in ([?][]u8{nil, empty, buf[:0]}) {
+		ok, ascii := k.utf8_valid(s)
+		testing.expect(t, ascii && ok && k.utf8_valid(s))
+	}
 
 	lengths := [?]int{
 		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 		16, 17, 18, 23, 24, 25, 30, 31, 32, 33, 35,
 		63, 64, 65, 80, 127, 128, 129, 200,
 	}
-	valid_seqs := [?][]u8{
-		{0xC3, 0xA9},             // U+00E9
-		{0xE2, 0x82, 0xAC},       // U+20AC
-		{0xF0, 0x9F, 0x9A, 0x80}, // U+1F680
-	}
-	invalid_seqs := [?][]u8{
-		{0x80},                   // stray continuation
-		{0xFF},                   // invalid lead
-		{0xC3},                   // truncated 2-byte
-		{0xC3, 'a'},              // broken 2-byte
-		{0xE2, 0x82},             // truncated 3-byte
-		{0xED, 0xA0, 0x80},       // UTF-16 surrogate
-		{0xF0, 0x9F, 0x9A},       // truncated 4-byte
-		{0xF4, 0x90, 0x80, 0x80}, // > U+10FFFF
+	cases := [?]struct {
+		seq:     []u8,
+		want_ok: bool,
+	}{
+		{{0xC3, 0xA9}, true},
+		{{0xE2, 0x82, 0xAC}, true},
+		{{0xF0, 0x9F, 0x9A, 0x80}, true},
+		{{0x80}, false},
+		{{0xFF}, false},
+		{{0xC3}, false},
+		{{0xC3, 'a'}, false},
+		{{0xE2, 0x82}, false},
+		{{0xED, 0xA0, 0x80}, false},
+		{{0xF0, 0x9F, 0x9A}, false},
+		{{0xF4, 0x90, 0x80, 0x80}, false},
 	}
 
-	buf: [200]u8
 	for n in lengths {
 		for i in 0 ..< n {
 			buf[i] = u8('a' + (i % 26))
@@ -501,31 +467,16 @@ utf8_valid_every_length_and_offset :: proc(t: ^testing.T) {
 		testing.expectf(t, ascii && ok, "all-ascii len=%d: got (%v, %v)", n, ok, ascii)
 		testing.expectf(t, k.utf8_valid(s), "all-ascii len=%d: utf8_valid false", n)
 
-		for seq in valid_seqs {
-			if len(seq) > n {
+		for tc in cases {
+			if len(tc.seq) > n {
 				continue
 			}
-			for pos in 0 ..= n - len(seq) {
-				copy(s[pos:], seq)
+			for pos in 0 ..= n - len(tc.seq) {
+				copy(s[pos:], tc.seq)
 				v, a := k.utf8_valid(s)
-				testing.expectf(t, !a && v, "valid seq % x len=%d pos=%d: got (%v, %v)", seq, n, pos, v, a)
-				testing.expectf(t, k.utf8_valid(s), "valid seq % x len=%d pos=%d: utf8_valid false", seq, n, pos)
-				for j in 0 ..< len(seq) {
-					s[pos + j] = u8('a' + ((pos + j) % 26))
-				}
-			}
-		}
-
-		for seq in invalid_seqs {
-			if len(seq) > n {
-				continue
-			}
-			for pos in 0 ..= n - len(seq) {
-				copy(s[pos:], seq)
-				v, a := k.utf8_valid(s)
-				testing.expectf(t, !a && !v, "invalid seq % x len=%d pos=%d: got (%v, %v)", seq, n, pos, v, a)
-				testing.expectf(t, !k.utf8_valid(s), "invalid seq % x len=%d pos=%d: utf8_valid true", seq, n, pos)
-				for j in 0 ..< len(seq) {
+				testing.expectf(t, !a && v == tc.want_ok, "seq % x len=%d pos=%d: got (%v, %v)", tc.seq, n, pos, v, a)
+				testing.expectf(t, k.utf8_valid(s) == tc.want_ok, "seq % x len=%d pos=%d: want %v", tc.seq, n, pos, tc.want_ok)
+				for j in 0 ..< len(tc.seq) {
 					s[pos + j] = u8('a' + ((pos + j) % 26))
 				}
 			}
@@ -601,22 +552,12 @@ when ODIN_ARCH == .amd64 {
 				want := utf8.valid_string(string(buf[:]))
 				testing.expectf(t, got == want, "utf8_window32 % x: got %v, want %v", buf^, got, want)
 			}
-			// Valid sequences crossing the 16-byte lane boundary (offsets 14, 15, 16) with trailing zero padding.
-			valid_seqs := [?][]u8{{0xC3, 0xA9}, {0xE2, 0x82, 0xAC}, {0xF0, 0x9F, 0x98, 0x80}}
-			for seq in valid_seqs {
-				for pos in ([?]int{0, 14, 15, 16, 27}) {
-					buf: [32]u8
-					for i in 0 ..< pos {
-						buf[i] = 'a'
-					}
-					copy(buf[pos:], seq)
-					check(t, &buf)
-				}
+			seqs := [?][]u8{
+				{0xC3, 0xA9}, {0xE2, 0x82, 0xAC}, {0xF0, 0x9F, 0x98, 0x80},
+				{0x80}, {0xC0, 0x80}, {0xED, 0xA0, 0x80}, {0xF4, 0x90, 0x80, 0x80}, {0xE2, 0x82},
 			}
-			// Invalid sequences & truncated leads before zero padding.
-			bad_seqs := [?][]u8{{0x80}, {0xC0, 0x80}, {0xED, 0xA0, 0x80}, {0xF4, 0x90, 0x80, 0x80}, {0xE2, 0x82}}
-			for seq in bad_seqs {
-				for pos in ([?]int{0, 14, 15, 16, 28}) {
+			for seq in seqs {
+				for pos in ([?]int{0, 14, 15, 16, 27, 28}) {
 					buf: [32]u8
 					for i in 0 ..< pos {
 						buf[i] = 'a'

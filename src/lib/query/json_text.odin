@@ -446,7 +446,7 @@ plain_scalar :: proc "contextless" (s: string, from: int) -> int #no_bounds_chec
 
 @(require_results)
 write_text :: proc(h: ^Heap, out: ^[dynamic]u8, s: string, ascii := false) -> Status {
-	hex := HEX_DIGITS
+	hex := spell.HEX_LOWER
 	if plain_run_end(s, 0) == len(s) {
 		return write_plain_quoted(h, out, s)
 	}
@@ -501,7 +501,7 @@ write_text :: proc(h: ^Heap, out: ^[dynamic]u8, s: string, ascii := false) -> St
 @(private = "file")
 write_unicode_escape :: proc(h: ^Heap, out: ^[dynamic]u8, r: rune) -> Status {
 	unit :: proc(h: ^Heap, out: ^[dynamic]u8, u: u32) -> Status {
-		hex := HEX_DIGITS
+		hex := spell.HEX_LOWER
 		esc := [6]u8{'\\', 'u', hex[u >> 12 & 15], hex[u >> 8 & 15], hex[u >> 4 & 15], hex[u & 15]}
 		return put_bytes(h, out, string(esc[:]))
 	}

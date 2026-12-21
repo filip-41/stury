@@ -965,7 +965,8 @@ pq_infer_schema :: proc(t: ^testing.T, docs: []^tape.Document, label := "", allo
 	acc: ops_write.Columnar_Accum
 	parquet.schema_accum_init(&acc, alloc)
 	for d, i in docs {
-		testing.expectf(t, parquet.schema_accum_add(&acc, d, tape.ROOT), "%s prescan chunk %d", label, i, loc = loc)
+		ok, aerr := parquet.schema_accum_add(&acc, d, tape.ROOT)
+		testing.expectf(t, ok && aerr == nil, "%s prescan chunk %d err=%v", label, i, aerr, loc = loc)
 	}
 	return parquet.schema_accum_finish(&acc)
 }

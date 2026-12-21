@@ -53,7 +53,7 @@ validate_nested_parallel :: proc(
 		name_spans     = name_spans,
 		errs           = errs,
 		budget         = opts.budget,
-		max_nodes      = u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1,
+		max_nodes      = tape.node_limit(opts),
 		max_depth      = max_depth,
 		lax_utf8       = lax_utf8,
 		check_map_dups = opts.dups == .Refuse && tree_has_str_map(tree),
@@ -81,7 +81,7 @@ validate_nested_parallel :: proc(
 		defer delete(nodes_tmp)
 		counts_tmp := make([dynamic]tape.Child_Count, rg_alloc)
 		defer delete(counts_tmp)
-		dup_spill := make([dynamic]Row_Dup_Slot, rg_alloc)
+		dup_spill := make([dynamic]build.Dup_Slot, rg_alloc)
 		defer delete(dup_spill)
 
 		for _ in 0 ..< int(rg.num_rows) {
@@ -266,7 +266,7 @@ build_nested_parallel :: proc(
 	allocator: runtime.Allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
 	nrows := int(meta.num_rows)
-	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
+	max_nodes := tape.node_limit(opts)
 	base_slab := make([dynamic]u8, allocator)
 	defer delete(base_slab)
 	name_spans := store_schema_node_names(tree, &base_slab, opts.budget, allocator) or_return

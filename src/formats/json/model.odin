@@ -25,7 +25,7 @@ load_raw :: #force_inline proc(
 	mv: model.Model_View, src: []u8, out: rawptr,
 	spec: Spec, sink: ^model.Sink, opts: model.Load_Opts, allocator: runtime.Allocator,
 ) -> model.Error {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := opts.budget.steps != 0
 	refuse := opts.dups == .Default || opts.dups == .Refuse
 	switch spec {

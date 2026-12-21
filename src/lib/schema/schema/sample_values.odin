@@ -9,24 +9,29 @@ import "core:strconv"
 import "core:strings"
 import "stury:lib/base/kernel"
 import "stury:lib/base/regex"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 
 @(private = "file")
-parse_step_decimal :: proc(text: string, scratch: runtime.Allocator) -> (u128, int, bool) {
-	d := rules.decimal_of(text)
+parse_step_decimal :: proc "contextless" (text: string) -> (u128, int, bool) {
+	d := spell.decimal_parse(text)
 	if d.head == "" || d.neg || d.wide != "" { return 0, 0, false }
-	digits := strings.concatenate({d.head, d.tail}, scratch)
-	if len(digits) == 0 || len(digits) > 36 { return 0, 0, false }
+	n := len(d.head) + len(d.tail)
+	if n == 0 || n > 36 { return 0, 0, false }
 	m := u128(0)
-	for c in transmute([]u8)digits {
-		if c < '0' || c > '9' { return 0, 0, false }
-		m = m * 10 + u128(c - '0')
+	for s in ([2]string{d.head, d.tail}) {
+		for c in transmute([]u8)s {
+			if c < '0' || c > '9' { return 0, 0, false }
+			m = m * 10 + u128(c - '0')
+		}
 	}
 	if m == 0 { return 0, 0, false }
-	e := int(clamp(d.point - i128(len(digits)), -100_000, 100_000))
+	raw_e := d.point - i128(n)
+	if raw_e < -100_000 || raw_e > 100_000 { return 0, 0, false }
+	e := int(raw_e)
 	for m % 10 == 0 { m /= 10; e += 1 }
 	return m, e, true
 }
@@ -54,28 +59,28 @@ draw_number :: proc(g: ^Gen, list: []^rules.Rules, whole: bool) -> (v: rules.Val
 	step_m, step_e := u128(1), 0
 	for r in list {
 		if r.minimum != "" {
-			if !rules.valid_decimal_text(r.minimum) { return }
+			if !spell.valid_decimal_text(r.minimum) { return }
 			if lo_txt == "" {
 				lo_txt, low_open = r.minimum, r.exclusive_minimum
-			} else if cmp := rules.decimal_compare(rules.decimal_of(r.minimum), rules.decimal_of(lo_txt)); cmp > 0 || (cmp == 0 && r.exclusive_minimum) {
+			} else if cmp := spell.decimal_compare(spell.decimal_parse(r.minimum), spell.decimal_parse(lo_txt)); cmp > 0 || (cmp == 0 && r.exclusive_minimum) {
 				lo_txt, low_open = r.minimum, r.exclusive_minimum
 			}
 		}
 		if r.maximum != "" {
-			if !rules.valid_decimal_text(r.maximum) { return }
+			if !spell.valid_decimal_text(r.maximum) { return }
 			if hi_txt == "" {
 				hi_txt, high_open = r.maximum, r.exclusive_maximum
-			} else if cmp := rules.decimal_compare(rules.decimal_of(r.maximum), rules.decimal_of(hi_txt)); cmp < 0 || (cmp == 0 && r.exclusive_maximum) {
+			} else if cmp := spell.decimal_compare(spell.decimal_parse(r.maximum), spell.decimal_parse(hi_txt)); cmp < 0 || (cmp == 0 && r.exclusive_maximum) {
 				hi_txt, high_open = r.maximum, r.exclusive_maximum
 			}
 		}
 		if r.multiple_of != "" && !finer_than_doubles(r.multiple_of) {
-			sm, se := parse_step_decimal(r.multiple_of, g.scratch) or_return
+			sm, se := parse_step_decimal(r.multiple_of) or_return
 			if !has_step { step_m, step_e, has_step = sm, se, true } else { step_m, step_e = combine_steps(step_m, step_e, sm, se) or_return }
 		}
 	}
 	if lo_txt != "" && hi_txt != "" {
-		cmp := rules.decimal_compare(rules.decimal_of(lo_txt), rules.decimal_of(hi_txt))
+		cmp := spell.decimal_compare(spell.decimal_parse(lo_txt), spell.decimal_parse(hi_txt))
 		if cmp > 0 || (cmp == 0 && (low_open || high_open)) { return }
 	}
 	lo, hi := math.inf_f64(-1), math.inf_f64(1)
@@ -89,19 +94,35 @@ draw_number :: proc(g: ^Gen, list: []^rules.Rules, whole: bool) -> (v: rules.Val
 		if !pok || math.is_nan(parsed_hi) || math.is_inf(parsed_hi, 0) { return }
 		hi = parsed_hi
 	}
-	if math.is_inf(lo, 0) && math.is_inf(hi, 0) { lo, hi = -100, 1000 } else if math.is_inf(lo, 0) { lo = hi - 1000 } else if math.is_inf(hi, 0) { hi = lo + 1000 }
+	if math.is_inf(lo, 0) && math.is_inf(hi, 0) {
+		lo, hi = -100, 1000
+	} else if math.is_inf(lo, 0) {
+		span := max(1000.0, abs(hi) * 0.1)
+		cand := hi - span
+		lo = math.nextafter(hi, math.inf_f64(-1)) if math.is_inf(cand, 0) || cand == hi else cand
+	} else if math.is_inf(hi, 0) {
+		span := max(1000.0, abs(lo) * 0.1)
+		cand := lo + span
+		hi = math.nextafter(lo, math.inf_f64(1)) if math.is_inf(cand, 0) || cand == lo else cand
+	}
 	if lo > hi { return }
 	if whole {
 		if !has_step { step_m, step_e, has_step = 1, 0, true } else { step_m, step_e = combine_steps(step_m, step_e, 1, 0) or_return }
 	}
-	if has_step { return draw_stepped(g, step_m, step_e, lo, hi, lo_txt, hi_txt, low_open, high_open) }
-	x := lo + (hi - lo) * (0.1 + 0.8 * f64(below(g, 1000)) / 1000)
-	val := math.round(x * 100) / 100 if hi - lo >= 1 else x
+	if has_step {
+		sv, sok, skip_step := draw_stepped(g, step_m, step_e, lo, hi, lo_txt, hi_txt, low_open, high_open)
+		if !skip_step { return sv, sok }
+	}
+	t := 0.1 + 0.8 * f64(below(g, 1000)) / 1000
+	span := hi - lo
+	x := lo * (1 - t) + hi * t if math.is_inf(span, 0) else lo + span * t
+	val := math.round(x * 100) / 100 if span >= 1 && abs(x) < 1e305 else x
 	if math.is_nan(val) || math.is_inf(val, 0) { return }
 	buf: [64]u8 = ---
 	s := strconv.write_float(buf[:], val, 'g', -1, 64, {})
 	if !decimal_in_bounds(s, lo_txt, hi_txt, low_open, high_open) {
-		s = strconv.write_float(buf[:], lo + (hi - lo) * 0.5, 'g', -1, 64, {})
+		mid := lo * 0.5 + hi * 0.5 if math.is_inf(span, 0) else lo + span * 0.5
+		s = strconv.write_float(buf[:], mid, 'g', -1, 64, {})
 		if !decimal_in_bounds(s, lo_txt, hi_txt, low_open, high_open) { return }
 	}
 	return rules.Number_Text{text = strings.clone(s, g.scratch)}, true
@@ -109,64 +130,126 @@ draw_number :: proc(g: ^Gen, list: []^rules.Rules, whole: bool) -> (v: rules.Val
 
 @(private = "file")
 decimal_in_bounds :: proc "contextless" (text, lo_txt, hi_txt: string, low_open, high_open: bool) -> bool {
-	if !rules.valid_decimal_text(text) { return false }
-	d := rules.decimal_of(text)
+	if !spell.valid_decimal_text(text) { return false }
+	d := spell.decimal_parse(text)
 	if lo_txt != "" {
-		if c := rules.decimal_compare(d, rules.decimal_of(lo_txt)); c < 0 || (c == 0 && low_open) { return false }
+		if c := spell.decimal_compare(d, spell.decimal_parse(lo_txt)); c < 0 || (c == 0 && low_open) { return false }
 	}
 	if hi_txt != "" {
-		if c := rules.decimal_compare(d, rules.decimal_of(hi_txt)); c > 0 || (c == 0 && high_open) { return false }
+		if c := spell.decimal_compare(d, spell.decimal_parse(hi_txt)); c > 0 || (c == 0 && high_open) { return false }
 	}
 	return true
 }
 
 @(private = "file")
 finer_than_doubles :: proc "contextless" (step: string) -> bool {
-	d := rules.decimal_of(step)
-	return d.head == "1" && d.tail == "" && (d.wide_neg if d.wide != "" else d.point <= -339)
+	d := spell.decimal_parse(step)
+	return d.head == "1" && d.tail == "" && (d.wide_neg if d.wide != "" else d.point <= -306)
 }
 
 @(private = "file")
-draw_stepped :: proc(g: ^Gen, mantissa: u128, exp: int, lo, hi: f64, lo_txt, hi_txt: string, low_open, high_open: bool) -> (v: rules.Value, ok: bool) {
+format_k_buf :: proc(k: i128, mantissa: u128, exp: int, buf: []u8) -> string {
+	s := strconv.write_bits_128(buf[:41], u128(k * i128(mantissa)), 10, true, 128, strconv.digits, {})
+	if exp == 0 { return s }
+	n := len(s)
+	// `write_bits_128` may write from the end of `buf[:41]`; copy left if needed before appending `e<exp>`.
+	if n > 0 && &buf[0] != raw_data(s) {
+		copy(buf[:n], s)
+	}
+	buf[n] = 'e'
+	n += 1
+	es := strconv.write_int(buf[n:], i64(exp), 10)
+	if len(es) > 0 && &buf[n] != raw_data(es) {
+		copy(buf[n:], es)
+	}
+	return string(buf[:n + len(es)])
+}
+
+@(private = "file")
+draw_stepped :: proc(g: ^Gen, mantissa: u128, exp: int, lo, hi: f64, lo_txt, hi_txt: string, low_open, high_open: bool) -> (v: rules.Value, ok: bool, skip_step: bool) {
 	if mantissa == 0 || mantissa > u128(max(i128)) / 2 { return }
 	unit := f64(mantissa) * math.pow(10, f64(exp))
-	if unit <= 0 || math.is_nan(unit) || math.is_inf(unit, 0) { return }
+	if unit <= 0 || math.is_nan(unit) || math.is_inf(unit, 0) {
+		return nil, false, mantissa == 1 && exp < -300
+	}
 	first, last := math.ceil(lo / unit), math.floor(hi / unit)
-	if math.is_nan(first) || math.is_inf(first, 0) || math.is_nan(last) || math.is_inf(last, 0) { return }
-	LIMIT :: 1e18
-	first, last = max(first, -LIMIT), min(last, LIMIT)
+	if math.is_nan(first) || math.is_inf(first, 0) || math.is_nan(last) || math.is_inf(last, 0) {
+		return nil, false, mantissa == 1 && exp < -300
+	}
 	if first > last { return }
 	max_k := i128(max(i128)) / i128(mantissa)
-	k_first, k_last := max(i128(first), -max_k), min(i128(last), max_k)
+	max_k_f := f64(max_k) * (1.0 - 1e-12)
+	k_first := -max_k if first <= -max_k_f else (max_k if first >= max_k_f else i128(first))
+	k_last := -max_k if last <= -max_k_f else (max_k if last >= max_k_f else i128(last))
 	if k_first > k_last { return }
-	format_k :: proc(k: i128, mantissa: u128, exp: int, scratch: runtime.Allocator) -> string {
-		b := strings.builder_make(scratch)
-		rules.write_decimal(&b, rules.decimal_of(fmt.aprintf("%de%d", k * i128(mantissa), exp, allocator = scratch)))
-		return strings.to_string(b)
+	buf: [64]u8 = ---
+	cmp_k :: proc(k: i128, m: u128, e: int, target: spell.Decimal, b: []u8) -> int {
+		return spell.decimal_compare(spell.decimal_parse(format_k_buf(k, m, e, b)), target)
 	}
 	if lo_txt != "" {
-		lo_dec := rules.decimal_of(lo_txt)
-		for _ in 0 ..< 4 {
-			if k_first > k_last { return }
-			if c := rules.decimal_compare(rules.decimal_of(format_k(k_first, mantissa, exp, g.scratch)), lo_dec); c > 0 || (c == 0 && !low_open) { break }
-			k_first += 1
+		lo_dec := spell.decimal_parse(lo_txt)
+		ok_lo := cmp_k(k_first, mantissa, exp, lo_dec, buf[:])
+		if !(ok_lo > 0 || (ok_lo == 0 && !low_open)) {
+			step := i128(1)
+			bad_k := k_first
+			found_hi := false
+			for _ in 0 ..< 64 {
+				probe := k_last if step >= k_last - k_first else k_first + step
+				pc := cmp_k(probe, mantissa, exp, lo_dec, buf[:])
+				if pc > 0 || (pc == 0 && !low_open) {
+					k_first = probe
+					found_hi = true
+					break
+				}
+				bad_k = probe
+				if probe == k_last { break }
+				step = step * 2 if step < (k_last - k_first) / 2 + 1 else k_last - k_first
+			}
+			if !found_hi { return }
+			for _ in 0 ..< 64 {
+				if k_first - bad_k <= 1 { break }
+				mid := bad_k + (k_first - bad_k) / 2
+				mc := cmp_k(mid, mantissa, exp, lo_dec, buf[:])
+				if mc > 0 || (mc == 0 && !low_open) { k_first = mid } else { bad_k = mid }
+			}
 		}
 	}
-	if hi_txt != "" {
-		hi_dec := rules.decimal_of(hi_txt)
-		for _ in 0 ..< 4 {
-			if k_first > k_last { return }
-			if c := rules.decimal_compare(rules.decimal_of(format_k(k_last, mantissa, exp, g.scratch)), hi_dec); c < 0 || (c == 0 && !high_open) { break }
-			k_last -= 1
+	if hi_txt != "" && k_first <= k_last {
+		hi_dec := spell.decimal_parse(hi_txt)
+		ok_hi := cmp_k(k_last, mantissa, exp, hi_dec, buf[:])
+		if !(ok_hi < 0 || (ok_hi == 0 && !high_open)) {
+			step := i128(1)
+			bad_k := k_last
+			found_lo := false
+			for _ in 0 ..< 64 {
+				probe := k_first if step >= k_last - k_first else k_last - step
+				pc := cmp_k(probe, mantissa, exp, hi_dec, buf[:])
+				if pc < 0 || (pc == 0 && !high_open) {
+					k_last = probe
+					found_lo = true
+					break
+				}
+				bad_k = probe
+				if probe == k_first { break }
+				step = step * 2 if step < (k_last - k_first) / 2 + 1 else k_last - k_first
+			}
+			if !found_lo { return }
+			for _ in 0 ..< 64 {
+				if bad_k - k_last <= 1 { break }
+				mid := k_last + (bad_k - k_last) / 2
+				mc := cmp_k(mid, mantissa, exp, hi_dec, buf[:])
+				if mc < 0 || (mc == 0 && !high_open) { k_last = mid } else { bad_k = mid }
+			}
 		}
 	}
 	if k_first > k_last { return }
-	cand := format_k(k_first + i128(below(g, int(min(k_last - k_first, 1_000_000)) + 1)), mantissa, exp, g.scratch)
-	if !decimal_in_bounds(cand, lo_txt, hi_txt, low_open, high_open) { return }
-	return rules.Number_Text{text = cand}, true
+	span_k := min(k_last - k_first, i128(1_000_000))
+	cand_s := format_k_buf(k_first + i128(below(g, int(span_k) + 1)), mantissa, exp, buf[:])
+	if !decimal_in_bounds(cand_s, lo_txt, hi_txt, low_open, high_open) { return }
+	return rules.Number_Text{text = strings.clone(cand_s, g.scratch)}, true, false
 }
 
-@(private = "file")
+@(private)
 sample_pattern_regex :: proc(g: ^Gen, pattern: string) -> ^regex.Regex {
 	if !g.re_init {
 		mem.dynamic_arena_init(&g.re_arena, g.backing, g.backing)
@@ -188,124 +271,180 @@ sample_pattern_regex :: proc(g: ^Gen, pattern: string) -> ^regex.Regex {
 @(private)
 draw_string :: proc(g: ^Gen, list: []^rules.Rules) -> (v: rules.Value, ok: bool) {
 	lo, hi, pattern, format := u64(0), max(u64), "", ""
+	format_asserted, multi_pattern := false, false
 	for r in list {
 		lo, hi = max(lo, r.min_length), min(hi, r.max_length.? or_else max(u64))
-		if pattern == "" { pattern = r.pattern }
-		if format == "" { format = r.format }
+		if r.pattern != "" {
+			if pattern == "" { pattern = r.pattern } else if r.pattern != pattern { multi_pattern = true }
+		}
+		if r.format != "" {
+			if format == "" { format = r.format }
+			if r.assert_format && !r.format_foreign { format_asserted = true }
+		}
 	}
 	if lo > hi || lo > u64(max(g.room, 0)) { return }
 	re := sample_pattern_regex(g, pattern) if pattern != "" else nil
 	max_tries := 16 if pattern != "" else 1
 	for tries in 0 ..< max_tries {
 		s := ""
+		n := u64(0)
+		have_n := false
 		if pattern != "" {
 			sampled, rerr := regex.sample(pattern, &g.state, g.extra + tries, int(lo), g.scratch, g.backing)
 			if rerr.kind != .None { return }
 			s = sampled
 			if re != nil {
-				hit, serr := regex.search(re, s, 0, nil, &g.re_scratch, rules.REGEX_STEP_LIMIT)
-				if serr.kind != .None || !hit { continue }
+				if hit, serr := regex.search(re, s, 0, nil, &g.re_scratch, regex.STEP_LIMIT); serr.kind != .None || !hit { continue }
+			}
+			if multi_pattern {
+				all_match := true
+				for r in list {
+					if r.pattern == "" || r.pattern == pattern { continue }
+					if re2 := sample_pattern_regex(g, r.pattern); re2 != nil {
+						if hit, serr := regex.search(re2, s, 0, nil, &g.re_scratch, regex.STEP_LIMIT); serr.kind != .None || !hit {
+							all_match = false
+							break
+						}
+					}
+				}
+				if !all_match { continue }
 			}
 		} else {
-			if format != "" { s = format_text(g, format) }
-			if s == "" { s = rand_letters(g, max(int(lo), 1 if hi > 0 else 0) + below(g, 1 + int(min(hi - lo, u64(4 + g.extra))))) }
+			if format != "" {
+				s = format_text(&g.state, g.scratch, format)
+				if s != "" && !format_asserted {
+					n = u64(kernel.count_chars(transmute([]u8)s))
+					have_n = true
+					if n < lo || n > hi { s = ""; have_n = false }
+				}
+			}
+			if s == "" { s = rand_letters(&g.state, g.scratch, max(int(lo), 1 if hi > 0 else 0) + below(g, 1 + int(min(hi - lo, u64(4 + g.extra))))) }
 		}
-		if n := u64(kernel.count_chars(transmute([]u8)s)); n >= lo && n <= hi && spend(g, int(n)) { return s, true }
+		if !have_n { n = u64(kernel.count_chars(transmute([]u8)s)) }
+		if n >= lo && n <= hi && spend(g, int(n)) { return s, true }
 		if pattern == "" { return }
 	}
 	return
 }
 
 @(private = "file")
-rand_letters :: proc(g: ^Gen, n: int) -> string {
-	b := make([]u8, n, g.scratch)
-	for &c in b { c = u8('a' + below(g, 26)) }
+rand_letters :: proc(state: ^u64, scratch: runtime.Allocator, n: int) -> string {
+	b := make([]u8, n, scratch)
+	for &c in b { c = u8('a' + spell.splitmix_below(state, 26)) }
 	return string(b)
 }
 
 @(private)
-format_text :: proc(g: ^Gen, name: string) -> string {
+format_text :: proc(state: ^u64, scratch: runtime.Allocator, name: string) -> string {
+	b :: spell.splitmix_below
 	switch name {
-	case "date-time":             return fmt.aprintf("20%02d-%02d-%02dT%02d:%02d:%02dZ", below(g, 100), 1 + below(g, 12), 1 + below(g, 28), below(g, 24), below(g, 60), below(g, 60), allocator = g.scratch)
-	case "date":                  return fmt.aprintf("20%02d-%02d-%02d", below(g, 100), 1 + below(g, 12), 1 + below(g, 28), allocator = g.scratch)
-	case "time":                  return fmt.aprintf("%02d:%02d:%02dZ", below(g, 24), below(g, 60), below(g, 60), allocator = g.scratch)
-	case "email", "idn-email":    return fmt.aprintf("%s@%s.com", rand_letters(g, 5), rand_letters(g, 5), allocator = g.scratch)
-	case "hostname", "idn-hostname": return fmt.aprintf("%s.example.com", rand_letters(g, 5), allocator = g.scratch)
-	case "ipv4":                  return fmt.aprintf("%d.%d.%d.%d", below(g, 256), below(g, 256), below(g, 256), below(g, 256), allocator = g.scratch)
-	case "ipv6":                  return fmt.aprintf("2001:db8::%x:%x", below(g, 65536), below(g, 65536), allocator = g.scratch)
-	case "uri", "iri":            return fmt.aprintf("https://%s.example.com/%s", rand_letters(g, 5), rand_letters(g, 4), allocator = g.scratch)
-	case "uuid":                  return fmt.aprintf("%08x-%04x-4%03x-8%03x-%012x", rng_next(&g.state) & 0xffffffff, rng_next(&g.state) & 0xffff, rng_next(&g.state) & 0xfff, rng_next(&g.state) & 0xfff, rng_next(&g.state) & 0xffffffffffff, allocator = g.scratch)
-	case "json-pointer":          return fmt.aprintf("/%s/%d", rand_letters(g, 4), below(g, 10), allocator = g.scratch)
-	case "relative-json-pointer": return fmt.aprintf("%d/%s", below(g, 10), rand_letters(g, 4), allocator = g.scratch)
-	case "duration":              return fmt.aprintf("P%dDT%dH", below(g, 30), below(g, 24), allocator = g.scratch)
-	case "uri-reference", "iri-reference": return fmt.aprintf("/%s/%s", rand_letters(g, 4), rand_letters(g, 4), allocator = g.scratch)
-	case "uri-template":          return strings.concatenate({"https://example.com/", rand_letters(g, 4), "/{", rand_letters(g, 3), "}"}, g.scratch)
-	case "regex":                 return fmt.aprintf("^%s[0-9]+$", rand_letters(g, 3), allocator = g.scratch)
+	case "date-time":             return fmt.aprintf("20%02d-%02d-%02dT%02d:%02d:%02dZ", b(state, 100), 1 + b(state, 12), 1 + b(state, 28), b(state, 24), b(state, 60), b(state, 60), allocator = scratch)
+	case "date":                  return fmt.aprintf("20%02d-%02d-%02d", b(state, 100), 1 + b(state, 12), 1 + b(state, 28), allocator = scratch)
+	case "time":                  return fmt.aprintf("%02d:%02d:%02dZ", b(state, 24), b(state, 60), b(state, 60), allocator = scratch)
+	case "email", "idn-email":    return fmt.aprintf("%s@%s.com", rand_letters(state, scratch, 5), rand_letters(state, scratch, 5), allocator = scratch)
+	case "hostname", "idn-hostname": return fmt.aprintf("%s.example.com", rand_letters(state, scratch, 5), allocator = scratch)
+	case "ipv4":                  return fmt.aprintf("%d.%d.%d.%d", b(state, 256), b(state, 256), b(state, 256), b(state, 256), allocator = scratch)
+	case "ipv6":                  return fmt.aprintf("2001:db8::%x:%x", b(state, 65536), b(state, 65536), allocator = scratch)
+	case "uri", "iri":            return fmt.aprintf("https://%s.example.com/%s", rand_letters(state, scratch, 5), rand_letters(state, scratch, 4), allocator = scratch)
+	case "uuid":                  return fmt.aprintf("%08x-%04x-4%03x-8%03x-%012x", spell.splitmix_next(state) & 0xffffffff, spell.splitmix_next(state) & 0xffff, spell.splitmix_next(state) & 0xfff, spell.splitmix_next(state) & 0xfff, spell.splitmix_next(state) & 0xffffffffffff, allocator = scratch)
+	case "json-pointer":          return fmt.aprintf("/%s/%d", rand_letters(state, scratch, 4), b(state, 10), allocator = scratch)
+	case "relative-json-pointer": return fmt.aprintf("%d/%s", b(state, 10), rand_letters(state, scratch, 4), allocator = scratch)
+	case "duration":              return fmt.aprintf("P%dDT%dH", b(state, 30), b(state, 24), allocator = scratch)
+	case "uri-reference", "iri-reference": return fmt.aprintf("/%s/%s", rand_letters(state, scratch, 4), rand_letters(state, scratch, 4), allocator = scratch)
+	case "uri-template":          return strings.concatenate({"https://example.com/", rand_letters(state, scratch, 4), "/{", rand_letters(state, scratch, 3), "}"}, scratch)
+	case "regex":                 return fmt.aprintf("^%s[0-9]+$", rand_letters(state, scratch, 3), allocator = scratch)
 	}
 	return ""
 }
 
 @(private)
 break_value :: proc(g: ^Gen, plan: ^check.Plan, root: rules.Value) -> bool {
-	v, cerr := rules.clone_value(root, g.scratch, g.scratch, copy_strings = false)
+	v, cerr := rules.clone_value(root, g.scratch, g.scratch)
 	if cerr != nil { return false }
 
-	try_mutate_target :: proc(g: ^Gen, plan: ^check.Plan, root_v: ^rules.Value, at: ^rules.Value, defer_null: bool) -> bool {
-		// Prefer domain-specific structural mutations before generic type replacements, and try `null` last
-		// so `--invalid` produces realistic violations rather than trivially emitting bare `null`.
-		structural := make([dynamic]rules.Value, g.scratch)
-		#partial switch x in at^ {
-		case []rules.Value:
-			if len(x) > 0 {
-				append(&structural, x[:len(x) - 1])
-				if dup, err := make([]rules.Value, len(x) + 1, g.scratch); err == nil {
-					copy(dup, x); dup[len(x)] = x[0]
-					append(&structural, dup)
-				}
-			}
-			if ext, err := make([]rules.Value, len(x) + 1, g.scratch); err == nil {
-				copy(ext, x); ext[len(x)] = rules.Null{}
-				append(&structural, ext)
-			}
-		case []rules.Member_Value:
-			for _, i in x {
-				if wo, err := make([]rules.Member_Value, len(x) - 1, g.scratch); err == nil {
-					copy(wo[:i], x[:i]); copy(wo[i:], x[i + 1:])
-					append(&structural, wo)
-				}
-			}
-			if ext, err := make([]rules.Member_Value, len(x) + 1, g.scratch); err == nil {
-				copy(ext, x); ext[len(x)] = {key = "stray", value = rules.Null{}}
-				append(&structural, ext)
-			}
-		case string:
-			append(&structural, strings.concatenate({x, x, "x"}, g.scratch))
+	shuffle_indices :: proc(g: ^Gen, order: []int) {
+		for _, i in order { order[i] = i }
+		for i := len(order) - 1; i > 0; i -= 1 {
+			j := below(g, i + 1)
+			order[i], order[j] = order[j], order[i]
 		}
-		for len(structural) > 0 {
-			idx := below(g, len(structural))
-			old := at^
-			at^ = structural[idx]
-			unordered_remove(&structural, idx)
-			if eval_sample(g, plan, root_v^, true) { return true }
-			at^ = old
+	}
+
+	try_mutate_target :: proc(g: ^Gen, plan: ^check.Plan, root_v: ^rules.Value, at: ^rules.Value, defer_null: bool) -> bool {
+		// Prefer domain-specific structural mutations before generic type replacements, and try `null` last.
+		// Build each candidate lazily right before `eval_sample` to avoid O(N^2) upfront slice allocations.
+		old := at^
+		s_count := 0
+		#partial switch x in old {
+		case []rules.Value:        s_count = 1 + (1 if len(x) > (1 if g.is_xml else 0) else 0) + (1 if len(x) > 0 else 0)
+		case []rules.Member_Value: s_count = len(x) + 1
+		case string:               s_count = 1
+		}
+		if s_count > 0 {
+			order := make([]int, s_count, g.scratch)
+			shuffle_indices(g, order)
+			for slot in order {
+				cand: rules.Value = nil
+				ok := false
+				#partial switch x in old {
+				case []rules.Value:
+					if slot == 0 {
+						if ext, err := make([]rules.Value, len(x) + 1, g.scratch); err == nil {
+							copy(ext, x); ext[len(x)] = rules.Null{}
+							cand, ok = ext, true
+						}
+					} else if slot == 1 && len(x) > (1 if g.is_xml else 0) {
+						cand, ok = x[:len(x) - 1], true
+					} else if len(x) > 0 {
+						if dup, err := make([]rules.Value, len(x) + 1, g.scratch); err == nil {
+							copy(dup, x); dup[len(x)] = x[0]
+							cand, ok = dup, true
+						}
+					}
+				case []rules.Member_Value:
+					if slot < len(x) {
+						if wo, err := make([]rules.Member_Value, len(x) - 1, g.scratch); err == nil {
+							copy(wo[:slot], x[:slot]); copy(wo[slot:], x[slot + 1:])
+							cand, ok = wo, true
+						}
+					} else if ext, err := make([]rules.Member_Value, len(x) + 1, g.scratch); err == nil {
+						copy(ext, x); ext[len(x)] = {key = "stray", value = rules.Null{}}
+						cand, ok = ext, true
+					}
+				case string:
+					cand, ok = strings.concatenate({x, x, "x"}, g.scratch), true
+				}
+				if !ok { continue }
+				at^ = cand
+				if eval_sample(g, plan, root_v^, true) { return true }
+				at^ = old
+			}
 		}
 
-		generic := make([dynamic]rules.Value, g.scratch)
-		append(&generic, bool(true), rules.Number_Text{"-1e30"}, rules.Number_Text{"0.5"}, rules.Number_Text{"1e30"},
-			string(""), strings.repeat("x", 300, g.scratch), rules.Value(([]rules.Value)(nil)), rules.Value(([]rules.Member_Value)(nil)))
-		if !defer_null {
-			append(&generic, rules.Null{})
-		}
-		for len(generic) > 0 {
-			idx := below(g, len(generic))
-			old := at^
-			at^ = generic[idx]
-			unordered_remove(&generic, idx)
+		// Generic fallback slots: 0..6 fixed, 7 empty array (skipped for XML), 8 null (when !defer_null).
+		g_slots: [9]u8 = ---
+		gn := 0
+		for s in u8(0) ..< 7 { g_slots[gn] = s; gn += 1 }
+		if !g.is_xml { g_slots[gn] = 7; gn += 1 }
+		if !defer_null { g_slots[gn] = 8; gn += 1 }
+		g_order := make([]int, gn, g.scratch)
+		shuffle_indices(g, g_order)
+		for oi in g_order {
+			switch g_slots[oi] {
+			case 0: at^ = bool(true)
+			case 1: at^ = rules.Number_Text{"-1e30"}
+			case 2: at^ = rules.Number_Text{"0.5"}
+			case 3: at^ = rules.Number_Text{"1e30"}
+			case 4: at^ = string("")
+			case 5: at^ = strings.repeat("x", 300, g.scratch)
+			case 6: at^ = rules.Value(([]rules.Member_Value)(nil))
+			case 7: at^ = rules.Value(([]rules.Value)(nil))
+			case 8: at^ = rules.Null{}
+			}
 			if eval_sample(g, plan, root_v^, true) { return true }
 			at^ = old
 		}
 		if defer_null {
-			old := at^
 			at^ = rules.Null{}
 			if eval_sample(g, plan, root_v^, true) { return true }
 			at^ = old
@@ -341,45 +480,69 @@ break_value :: proc(g: ^Gen, plan: ^check.Plan, root: rules.Value) -> bool {
 }
 
 @(private = "file")
-node_description :: proc(d: ^rules.Description, at: rules.Node_Index, hops := 0) -> string {
-	if at == rules.NONE || int(at) >= len(d.nodes) || hops > 16 { return "" }
-	n := &d.nodes[at]
-	if n.description != "" { return n.description }
-	if r, ok := n.ref.?; ok {
-		if s := node_description(d, r, hops + 1); s != "" { return s }
+walk_ref_allof :: proc(d: ^rules.Description, start: rules.Node_Index, scratch: runtime.Allocator, user: rawptr, visit: proc(d: ^rules.Description, at: rules.Node_Index, user: rawptr) -> bool) {
+	if start == rules.NONE || int(start) >= len(d.nodes) { return }
+	inline_seen: [256]bool
+	seen := inline_seen[:len(d.nodes)] if len(d.nodes) <= len(inline_seen) else make([]bool, len(d.nodes), scratch)
+	if len(seen) < len(d.nodes) { return }
+	step :: proc(d: ^rules.Description, at: rules.Node_Index, seen: []bool, hops: int, user: rawptr, visit: proc(d: ^rules.Description, at: rules.Node_Index, user: rawptr) -> bool) -> bool {
+		if at == rules.NONE || int(at) >= len(d.nodes) || hops > 16 || seen[at] { return false }
+		seen[at] = true
+		if visit(d, at, user) { return true }
+		n := &d.nodes[at]
+		if r, ok := n.ref.?; ok && step(d, r, seen, hops + 1, user, visit) { return true }
+		for a in n.all_of {
+			if step(d, a, seen, hops + 1, user, visit) { return true }
+		}
+		return false
 	}
-	for a in n.all_of {
-		if s := node_description(d, a, hops + 1); s != "" { return s }
-	}
-	return ""
+	step(d, start, seen, 0, user, visit)
+}
+
+@(private = "file")
+node_description :: proc(d: ^rules.Description, at: rules.Node_Index, scratch: runtime.Allocator) -> string {
+	desc := ""
+	walk_ref_allof(d, at, scratch, &desc, proc(d: ^rules.Description, id: rules.Node_Index, user: rawptr) -> bool {
+		if s := d.nodes[id].description; s != "" { (^string)(user)^ = s; return true }
+		return false
+	})
+	return desc
 }
 
 // Finds the child schema node for an object member (`idx < 0`, matching `key`) or array element (`idx >= 0`),
-// following `$ref` and `allOf` up to 16 hops.
+// following `$ref` and `allOf` up to 16 hops with visited-node memoization.
 @(private = "file")
-child_schema :: proc(d: ^rules.Description, at: rules.Node_Index, key: string, idx: int, hops := 0) -> rules.Node_Index {
-	if at == rules.NONE || int(at) >= len(d.nodes) || hops > 16 { return rules.NONE }
-	n := &d.nodes[at]
-	if idx < 0 {
-		if n.object >= 0 {
-			o := &d.objects[n.object]
-			for m in o.members {
-				if m.name == key && !m.only_required && m.node != rules.NONE { return m.node }
+child_schema :: proc(g: ^Gen, at: rules.Node_Index, key: string, idx: int) -> rules.Node_Index {
+	Ctx :: struct { g: ^Gen, key: string, idx: int, found: rules.Node_Index }
+	ctx := Ctx{g = g, key = key, idx = idx, found = rules.NONE}
+	walk_ref_allof(g.d, at, g.scratch, &ctx, proc(d: ^rules.Description, id: rules.Node_Index, user: rawptr) -> bool {
+		c := (^Ctx)(user)
+		n := &d.nodes[id]
+		if c.idx < 0 {
+			if n.object >= 0 {
+				o := &d.objects[n.object]
+				for m in o.members {
+					if m.name == c.key && !m.only_required && m.node != rules.NONE { c.found = m.node; return true }
+				}
+				for p in o.patterns {
+					if p.node == rules.NONE { continue }
+					if re := sample_pattern_regex(c.g, p.expression); re != nil {
+						if hit, serr := regex.search(re, c.key, 0, nil, &c.g.re_scratch, regex.STEP_LIMIT); serr.kind == .None && hit {
+							c.found = p.node
+							return true
+						}
+					}
+				}
+				if o.additional != rules.NONE { c.found = o.additional; return true }
 			}
-			if o.additional != rules.NONE { return o.additional }
+		} else if n.array >= 0 {
+			a := &d.arrays[n.array]
+			if c.idx < len(a.prefix) && a.prefix[c.idx] != rules.NONE { c.found = a.prefix[c.idx]; return true }
+			if a.items != rules.NONE { c.found = a.items; return true }
 		}
-	} else if n.array >= 0 {
-		a := &d.arrays[n.array]
-		if idx < len(a.prefix) && a.prefix[idx] != rules.NONE { return a.prefix[idx] }
-		if a.items != rules.NONE { return a.items }
-	}
-	if r, ok := n.ref.?; ok {
-		if m := child_schema(d, r, key, idx, hops + 1); m != rules.NONE { return m }
-	}
-	for a in n.all_of {
-		if m := child_schema(d, a, key, idx, hops + 1); m != rules.NONE { return m }
-	}
-	return rules.NONE
+		return false
+	})
+	return ctx.found
 }
 
 @(private = "file")
@@ -394,6 +557,7 @@ emit_comment_lines :: proc(tt: ^write.Token_Tape, desc: string, scratch: runtime
 
 @(private = "file")
 push_xml_attr :: proc(tt: ^write.Token_Tape, name, value: string) -> bool {
+	if len(name) > int(tape.ATTRIBUTE_NAME_MAX) { return false }
 	lo := u64(len(tt.texts))
 	for part in ([4]string{name, `="`, value, `"`}) {
 		if _, err := append(&tt.texts, part); err != nil { return false }
@@ -406,40 +570,47 @@ push_xml_attr :: proc(tt: ^write.Token_Tape, name, value: string) -> bool {
 }
 
 @(private = "file")
-value_to_attr_text :: proc(v: rules.Value, scratch: runtime.Allocator) -> (string, bool) {
-	buf: [64]u8 = ---
+scalar_text :: proc(v: rules.Value, buf: []u8, num_b: ^strings.Builder) -> (text: string, kind: write.Token_Kind, ok: bool) {
 	#partial switch x in v {
-	case nil, rules.Null: return "", true
-	case bool:            return "true" if x else "false", true
-	case string:          return x, true
-	case i64:
-		cp, err := strings.clone(strconv.write_int(buf[:], x, 10), scratch)
-		return cp, err == nil
-	case u64:
-		cp, err := strings.clone(strconv.write_uint(buf[:], x, 10), scratch)
-		return cp, err == nil
+	case nil, rules.Null: return "", .Null, true
+	case bool:            return "true" if x else "false", .True if x else .False, true
+	case string:          return x, .String, true
+	case i64:             return strconv.write_int(buf, x, 10), .Number, true
+	case u64:             return strconv.write_uint(buf, x, 10), .Number, true
 	case f64:
-		if math.is_nan(x) || math.is_inf(x, 0) { return "", false }
-		cp, err := strings.clone(strconv.write_float(buf[:], x, 'g', -1, 64, {}), scratch)
-		return cp, err == nil
+		if math.is_nan(x) || math.is_inf(x, 0) { return "", .Null, false }
+		return strconv.write_float(buf, x, 'g', -1, 64, {}), .Number, true
 	case rules.Number_Text:
-		return x.text[1:] if len(x.text) > 0 && x.text[0] == '+' else x.text, true
+		s, sok := canonical_number(x.text, num_b)
+		return s, .Number, sok
 	}
-	return "", false
+	return "", .Null, false
 }
 
 @(private = "file")
-find_node_attributes :: proc(d: ^rules.Description, at: rules.Node_Index, hops := 0) -> (i32, bool) {
-	if at == rules.NONE || int(at) >= len(d.nodes) || hops > 16 { return -1, false }
-	n := &d.nodes[at]
-	if aidx, ok := rules.node_attributes(n); ok { return aidx, true }
-	if r, ok := n.ref.?; ok {
-		if aidx, found := find_node_attributes(d, r, hops + 1); found { return aidx, true }
-	}
-	for a in n.all_of {
-		if aidx, found := find_node_attributes(d, a, hops + 1); found { return aidx, true }
-	}
-	return -1, false
+collect_node_attributes :: proc(d: ^rules.Description, at: rules.Node_Index, out: ^[dynamic]i32, scratch: runtime.Allocator) {
+	walk_ref_allof(d, at, scratch, out, proc(d: ^rules.Description, id: rules.Node_Index, user: rawptr) -> bool {
+		dst := (^[dynamic]i32)(user)
+		if aidx, ok := rules.node_attributes(&d.nodes[id]); ok {
+			for prev in dst^ { if prev == aidx { return false } }
+			append(dst, aidx)
+		}
+		return false
+	})
+}
+
+@(private = "file")
+is_root_wrapped :: proc(d: ^rules.Description, scratch: runtime.Allocator) -> bool {
+	Ctx :: struct { has_attr: bool, single_obj: bool }
+	ctx: Ctx
+	walk_ref_allof(d, d.root, scratch, &ctx, proc(d: ^rules.Description, id: rules.Node_Index, user: rawptr) -> bool {
+		c := (^Ctx)(user)
+		n := &d.nodes[id]
+		if n.attributes > 0 { c.has_attr = true }
+		if n.object >= 0 && len(d.objects[n.object].members) == 1 { c.single_obj = true }
+		return false
+	})
+	return !ctx.has_attr && ctx.single_obj
 }
 
 @(private = "file")
@@ -447,16 +618,41 @@ emit_node_xml_attrs :: proc(g: ^Gen, snode: rules.Node_Index, tt: ^write.Token_T
 	if emit_xmlns && target_ns != "" {
 		if !push_xml_attr(tt, "xmlns", target_ns) { return false }
 	}
-	aidx, has := find_node_attributes(g.d, snode)
-	if !has { return true }
-	ao := &g.d.objects[aidx]
-	for m in ao.members {
-		if !m.required { continue }
-		av, aok := draw_value(g, {{node = m.node}}, 1)
-		if !aok { return false }
-		txt, tok := value_to_attr_text(av, g.scratch)
-		if !tok { return false }
-		if !push_xml_attr(tt, m.name, txt) { return false }
+	attrs := make([dynamic]i32, g.scratch)
+	collect_node_attributes(g.d, snode, &attrs, g.scratch)
+	if len(attrs) == 0 { return true }
+	emitted := make(map[string]struct{}, 8, g.scratch)
+	buf: [64]u8 = ---
+	num_b := strings.builder_make(g.scratch)
+	for aidx in attrs {
+		ao := &g.d.objects[aidx]
+		for m in ao.members {
+			if !m.required || m.name in emitted { continue }
+			emitted[m.name] = {}
+			txt: string
+			if g.d.nodes[m.node].xml_id_role == .Id {
+				g.xml_id_seq += 1
+				txt = fmt.aprintf("id%d", g.xml_id_seq, allocator = g.scratch)
+			} else if cached, has := g.xml_attrs[m.node]; has {
+				txt = cached
+			} else {
+				saved_room := g.room
+				g.room = 64
+				av, aok := draw_value(g, {m.node}, 1)
+				g.room = saved_room
+				if !aok { return false }
+				raw, _, tok := scalar_text(av, buf[:], &num_b)
+				if !tok { return false }
+				cp, cerr := strings.clone(raw, g.scratch)
+				if cerr != nil { return false }
+				if g.xml_attrs.allocator.procedure == nil {
+					g.xml_attrs = make(map[rules.Node_Index]string, 8, g.scratch)
+				}
+				g.xml_attrs[m.node] = cp
+				txt = cp
+			}
+			if !push_xml_attr(tt, m.name, txt) { return false }
+		}
 	}
 	return true
 }
@@ -467,39 +663,29 @@ emit_xml_value :: proc(g: ^Gen, v: rules.Value, snode: rules.Node_Index, tt: ^wr
 		if !emit_node_xml_attrs(g, snode, tt, target_ns, target_ns != "") { return false }
 	}
 	buf: [64]u8 = ---
+	num_b := strings.builder_make(g.scratch)
+	if text, kind, ok := scalar_text(v, buf[:], &num_b); ok {
+		return write.token_tape_take(tt, kind, text) == nil
+	}
 	#partial switch x in v {
-	case nil, rules.Null:
-		return write.token_tape_take(tt, .Null, "") == nil
-	case bool:
-		return write.token_tape_take(tt, .True if x else .False, "") == nil
-	case string:
-		return write.token_tape_take(tt, .String, x) == nil
-	case i64:
-		return write.token_tape_take(tt, .Number, strconv.write_int(buf[:], x, 10)) == nil
-	case u64:
-		return write.token_tape_take(tt, .Number, strconv.write_uint(buf[:], x, 10)) == nil
-	case f64:
-		if math.is_nan(x) || math.is_inf(x, 0) { return false }
-		return write.token_tape_take(tt, .Number, strconv.write_float(buf[:], x, 'g', -1, 64, {})) == nil
-	case rules.Number_Text:
-		s := x.text[1:] if len(x.text) > 0 && x.text[0] == '+' else x.text
-		return tape.is_json_number(transmute([]u8)s) && write.token_tape_take(tt, .Number, s) == nil
 	case []rules.Value:
+		if len(x) == 0 { return false }
 		if write.token_tape_take(tt, .Array, "") != nil { return false }
 		for el, idx in x {
-			es := child_schema(g.d, snode, "", idx)
+			es := child_schema(g, snode, "", idx)
 			if !emit_xml_value(g, el, es, tt, "", false, depth + 1) { return false }
 		}
 		return write.token_tape_take(tt, .Close, "") == nil
 	case []rules.Member_Value:
 		if write.token_tape_take(tt, .Object, "") != nil { return false }
 		for mv in x {
-			ms := child_schema(g.d, snode, mv.key, -1)
+			ms := child_schema(g, snode, mv.key, -1)
 			if write.token_tape_take(tt, .Key, mv.key) != nil { return false }
 			if arr, is_arr := mv.value.([]rules.Value); is_arr {
+				if len(arr) == 0 { return false }
 				if write.token_tape_take(tt, .Array, "") != nil { return false }
 				for el, idx in arr {
-					es := child_schema(g.d, ms, "", idx)
+					es := child_schema(g, ms, "", idx)
 					if !emit_node_xml_attrs(g, es, tt, target_ns, root_wrapped && depth == 0) { return false }
 					if !emit_xml_value(g, el, es, tt, "", false, depth + 2) { return false }
 				}
@@ -522,8 +708,7 @@ value_to_xml_tape :: proc(g: ^Gen, v: rules.Value, tt: ^write.Token_Tape, a: run
 	if xext, is_xml := g.d.ext.(rules.Xml_Schema_Ext); is_xml {
 		target_ns = xext.target_namespace
 	}
-	root_n := &g.d.nodes[g.d.root]
-	root_wrapped := root_n.attributes == 0 && root_n.object >= 0 && len(g.d.objects[root_n.object].members) == 1
+	root_wrapped := is_root_wrapped(g.d, g.scratch)
 	if !emit_xml_value(g, v, g.d.root, tt, target_ns, root_wrapped, 0) {
 		write.token_tape_drop(tt)
 		return {}, false
@@ -551,10 +736,10 @@ copy_node_attr_facts :: proc(doc: ^tape.Document, at: tape.Node_Index, tt: ^writ
 }
 
 @(private = "file")
-emit_commented_node :: proc(d: ^rules.Description, doc: ^tape.Document, at: tape.Node_Index, snode: rules.Node_Index, tt: ^write.Token_Tape, is_member_val: bool, scratch: runtime.Allocator) -> bool {
+emit_commented_node :: proc(g: ^Gen, doc: ^tape.Document, at: tape.Node_Index, snode: rules.Node_Index, tt: ^write.Token_Tape, is_member_val: bool) -> bool {
 	if !is_member_val {
-		if desc := node_description(d, snode); desc != "" {
-			if !emit_comment_lines(tt, desc, scratch) { return false }
+		if desc := node_description(g.d, snode, g.scratch); desc != "" {
+			if !emit_comment_lines(tt, desc, g.scratch) { return false }
 		}
 	}
 	if !copy_node_attr_facts(doc, at, tt) { return false }
@@ -567,17 +752,17 @@ emit_commented_node :: proc(d: ^rules.Description, doc: ^tape.Document, at: tape
 			kt := doc.nodes[k]
 			kstr := string(doc.src[kt.lo:][:kt.n])
 			v := k + 1
-			ms := child_schema(d, snode, kstr, -1)
+			ms := child_schema(g, snode, kstr, -1)
 			fact_lo := len(tt.facts)
-			if desc := node_description(d, ms); desc != "" {
-				if !emit_comment_lines(tt, desc, scratch) { return false }
+			if desc := node_description(g.d, ms, g.scratch); desc != "" {
+				if !emit_comment_lines(tt, desc, g.scratch) { return false }
 			}
 			if write.token_tape_take(tt, .Key, kstr) != nil { return false }
 			val_node := tape.Node_Index(len(tt.nodes))
 			for fi in fact_lo ..< len(tt.facts) {
 				tt.facts[fi].node = val_node
 			}
-			if !emit_commented_node(d, doc, v, ms, tt, true, scratch) { return false }
+			if !emit_commented_node(g, doc, v, ms, tt, true) { return false }
 			vt := doc.nodes[v]
 			k = v + (tape.Node_Index(vt.n) if vt.kind >= .Array else 1)
 		}
@@ -587,37 +772,39 @@ emit_commented_node :: proc(d: ^rules.Description, doc: ^tape.Document, at: tape
 		end := at + tape.Node_Index(t.n)
 		idx := 0
 		for e := at + 1; e < end; {
-			if !emit_commented_node(d, doc, e, child_schema(d, snode, "", idx), tt, false, scratch) { return false }
+			if !emit_commented_node(g, doc, e, child_schema(g, snode, "", idx), tt, false) { return false }
 			et := doc.nodes[e]
 			e += tape.Node_Index(et.n) if et.kind >= .Array else 1
 			idx += 1
 		}
 		return write.token_tape_take(tt, .Close, "") == nil
 	case:
-		return write.tokens_of(doc, at, tt, write.token_tape_take, scratch) == nil
+		return write.tokens_of(doc, at, tt, write.token_tape_take, g.scratch) == nil
 	}
 }
 
 // Re-emits `g.doc` onto `g.eval_a` with schema description comments attached. `g.doc` borrows `tt`'s buffers, which
 // live in `g.eval` and are released on the next arena reset.
 @(private)
-attach_comments :: proc(g: ^Gen) {
+attach_comments :: proc(g: ^Gen) -> bool {
 	has_desc := false
 	for n in g.d.nodes {
 		if n.description != "" { has_desc = true; break }
 	}
-	if !has_desc { return }
+	if !has_desc { return true }
 	tt: write.Token_Tape = ---
-	if write.token_tape_start(&tt, false, 0, g.eval_a) != nil { return }
-	if !emit_commented_node(g.d, &g.doc, tape.ROOT, g.d.root, &tt, false, g.scratch) {
+	if write.token_tape_start(&tt, false, 0, g.eval_a) != nil { return false }
+	if !emit_commented_node(g, &g.doc, tape.ROOT, g.d.root, &tt, false) {
 		write.token_tape_drop(&tt)
-		return
+		return false
 	}
 	orig_fmt := g.doc.format
-	if doc, err := write.token_tape_document(&tt); err == nil {
-		if orig_fmt == &XML_SAMPLE_FORMAT { doc.format = orig_fmt }
-		g.doc = doc
-	} else {
+	doc, err := write.token_tape_document(&tt)
+	if err != nil {
 		write.token_tape_drop(&tt)
+		return false
 	}
+	if orig_fmt == &XML_SAMPLE_FORMAT { doc.format = orig_fmt }
+	g.doc = doc
+	return true
 }

@@ -2,7 +2,6 @@ package bstury
 
 import "base:intrinsics"
 import "base:runtime"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // General tree encoder: turns any `tape.Document` into compact preorder bytecode (`STREAM_TREE`) plus
@@ -66,7 +65,7 @@ decode_scalar :: #force_inline proc(doc: ^tape.Document, t: tape.Token, scratch:
 	return decode_scalar_slow(doc, t, scratch)
 }
 
-@(private, cold)
+@(private = "file", cold)
 decode_scalar_slow :: #force_no_inline proc(doc: ^tape.Document, t: tape.Token, scratch: ^[dynamic]u8) -> (raw: []u8, ok: bool, oom: bool) {
 	room := tape.text_room(doc, t)
 	if room < 0 {
@@ -109,21 +108,13 @@ encode_number_token :: #force_inline proc(
 	if intrinsics.expect(exact_numbers, false) && (!is_binary_fmt || t.spelling & tape.BINARY_NUM_TEXT != 0) {
 		raw := tape.span_bytes(doc, t.lo, t.n)
 		if len(raw) > 0 && tape.is_json_number(raw) {
-			if !append_byte(tree, OP_VAL_NUM_TEXT) || !append_uvarint(tree, u64(len(raw))) || !append_slice(strings, raw) {
+			if !emit_var_slice(tree, strings, OP_VAL_NUM_TEXT, raw) {
 				return false, true
 			}
 			return true, false
 		}
 	}
-	num: spell.Number
-	nok: bool
-	if intrinsics.expect(fast_json_num, true) {
-		num, nok = fast_json_number_inline(doc, doc.src, t)
-	} else if strict_num {
-		num, nok = strict_number_inline(doc.src, t)
-	} else {
-		num, nok = doc_node_number(doc, idx)
-	}
+	num, nok := number_inline(doc, doc.src, idx, t, fast_json_num, strict_num)
 	if intrinsics.expect(!nok, false) {
 		return encode_number_fallback(doc, t, is_binary_fmt, strings, tree, scratch)
 	}
@@ -148,12 +139,12 @@ encode_number_token :: #force_inline proc(
 	case .Float:
 		// Preserve >64-bit integers, >17-digit decimals, pre-spelled binary decimals (Arrow/Parquet DECIMAL),
 		// and folded binary bignums / 9-byte CBOR negative ints (`is_binary_fmt && t.n >= 9`) as exact decimal text automatically.
-		if intrinsics.expect((is_binary_fmt && (t.spelling & tape.BINARY_NUM_TEXT != 0 || t.n >= 9)) || (!is_binary_fmt && t.n >= 19), false) {
+		if intrinsics.expect(float_may_need_exact_text(is_binary_fmt, t), false) {
 			if is_binary_fmt && t.spelling & tape.BINARY_NUM_TEXT == 0 {
 				var_raw, dok, doom := decode_scalar_slow(doc, t, scratch)
 				if doom { return false, true }
 				if dok && needs_exact_decimal(var_raw) && tape.is_json_number(var_raw) {
-					if !append_byte(tree, OP_VAL_NUM_TEXT) || !append_uvarint(tree, u64(len(var_raw))) || !append_slice(strings, var_raw) {
+					if !emit_var_slice(tree, strings, OP_VAL_NUM_TEXT, var_raw) {
 						return false, true
 					}
 					return true, false
@@ -161,7 +152,7 @@ encode_number_token :: #force_inline proc(
 			} else {
 				raw := tape.span_bytes(doc, t.lo, t.n)
 				if (is_binary_fmt || needs_exact_decimal(raw)) && tape.is_json_number(raw) {
-					if !append_byte(tree, OP_VAL_NUM_TEXT) || !append_uvarint(tree, u64(len(raw))) || !append_slice(strings, raw) {
+					if !emit_var_slice(tree, strings, OP_VAL_NUM_TEXT, raw) {
 						return false, true
 					}
 					return true, false
@@ -205,7 +196,7 @@ encode_number_fallback :: #force_no_inline proc(
 	if len(raw) == 0 || !tape.is_json_number(raw) {
 		return false, false
 	}
-	if !append_byte(tree, OP_VAL_NUM_TEXT) || !append_uvarint(tree, u64(len(raw))) || !append_slice(strings, raw) {
+	if !emit_var_slice(tree, strings, OP_VAL_NUM_TEXT, raw) {
 		return false, true
 	}
 	return true, false
@@ -230,6 +221,18 @@ Tree_Enc_Ctx :: struct {
 	// Seen-once hash filter for short string values (<= 24 B): only intern on 2nd occurrence so unique
 	// IDs/timestamps never pollute `tb.dict`.
 	seen_val:      [1024]u32,
+}
+
+@(private = "file")
+emit_dict_key_id :: #force_inline proc(tree: ^[dynamic]u8, id: u32) -> Error {
+	if id <= u32(OP_KEY_DICT_MAX) {
+		if !append_byte(tree, u8(id)) { return ierr(.Out_Of_Memory, "tree key inline") }
+	} else if id <= u32(max(u16)) {
+		if !append_byte(tree, OP_KEY_DICT_U16) || !append_u16(tree, u16(id)) { return ierr(.Out_Of_Memory, "tree key u16") }
+	} else {
+		if !append_byte(tree, OP_KEY_DICT_U32) || !append_u32(tree, id) { return ierr(.Out_Of_Memory, "tree key u32") }
+	}
+	return {}
 }
 
 // Encodes one `.Key` token into `ctx.tb`.
@@ -262,9 +265,7 @@ encode_key_token :: #force_inline proc(ctx: ^Tree_Enc_Ctx, idx: tape.Node_Index,
 		if intrinsics.expect(doom, false) { return ierr(.Out_Of_Memory, "dict key") }
 		if intrinsics.expect(interned, true) {
 			if id <= u32(OP_KEY_DICT_MAX) {
-				if prev <= 64 {
-					ctx.key_next[prev] = id + 1
-				}
+				if prev <= 64 { ctx.key_next[prev] = id + 1 }
 				ctx.prev_key = id
 				if !append_byte(&tb.tree, u8(id)) {
 					return ierr(.Out_Of_Memory, "tree key inline")
@@ -283,7 +284,7 @@ encode_key_token :: #force_inline proc(ctx: ^Tree_Enc_Ctx, idx: tape.Node_Index,
 			return {}
 		}
 		ctx.prev_key = 65
-		if !append_byte(&tb.tree, OP_KEY_STR_VAR) || !append_uvarint(&tb.tree, u64(len(raw))) || !append_slice(&tb.strings, raw) {
+		if !emit_var_slice(&tb.tree, &tb.strings, OP_KEY_STR_VAR, raw) {
 			return ierr(.Out_Of_Memory, "tree key raw")
 		}
 		return {}
@@ -318,17 +319,12 @@ encode_key_token_slow :: #force_no_inline proc(ctx: ^Tree_Enc_Ctx, idx: tape.Nod
 				if !append_byte(&tb.tree, OP_KEY_PLAIN_DICT) || !append_uvarint(&tb.tree, u64(id)) {
 					return ierr(.Out_Of_Memory, "tree plain key")
 				}
-			} else if id <= u32(OP_KEY_DICT_MAX) {
-				if !append_byte(&tb.tree, u8(id)) { return ierr(.Out_Of_Memory, "tree key inline") }
-			} else if id <= u32(max(u16)) {
-				if !append_byte(&tb.tree, OP_KEY_DICT_U16) || !append_u16(&tb.tree, u16(id)) { return ierr(.Out_Of_Memory, "tree key u16") }
-			} else {
-				if !append_byte(&tb.tree, OP_KEY_DICT_U32) || !append_u32(&tb.tree, id) { return ierr(.Out_Of_Memory, "tree key u32") }
+				return {}
 			}
-			return {}
+			return emit_dict_key_id(&tb.tree, id)
 		}
 		op := OP_KEY_PLAIN_VAR if t.kind == .Plain else OP_KEY_STR_VAR
-		if !append_byte(&tb.tree, op) || !append_uvarint(&tb.tree, u64(len(raw))) || !append_slice(&tb.strings, raw) {
+		if !emit_var_slice(&tb.tree, &tb.strings, op, raw) {
 			return ierr(.Out_Of_Memory, "tree key raw")
 		}
 		return {}
@@ -353,14 +349,14 @@ encode_scalar_value :: #force_inline proc(ctx: ^Tree_Enc_Ctx, idx: tape.Node_Ind
 			if ctx.has_dates && t.spelling & tape.TEXT_STYLE == tape.STYLE_DATED {
 				dk := u8(t.spelling >> tape.DATE_SHIFT)
 				tb.has_dates = true
-				if !append_byte(&tb.tree, OP_VAL_DATE_LO + dk) || !append_uvarint(&tb.tree, u64(len(raw))) || !append_slice(&tb.strings, raw) {
+				if !emit_var_slice(&tb.tree, &tb.strings, OP_VAL_DATE_LO + dk, raw) {
 					return ierr(.Out_Of_Memory, "tree date")
 				}
 				return {}
 			}
 			if ctx.has_tmpls && t.spelling & tape.SPELLING_TEMPLATE != 0 {
 				tb.has_templates = true
-				if !append_byte(&tb.tree, OP_VAL_STR_TMPL) || !append_uvarint(&tb.tree, u64(len(raw))) || !append_slice(&tb.strings, raw) {
+				if !emit_var_slice(&tb.tree, &tb.strings, OP_VAL_STR_TMPL, raw) {
 					return ierr(.Out_Of_Memory, "tree template")
 				}
 				return {}
@@ -376,7 +372,7 @@ encode_scalar_value :: #force_inline proc(ctx: ^Tree_Enc_Ctx, idx: tape.Node_Ind
 		if n <= 24 && len(tb.dict.spans) < 4096 {
 			kslot := ctx.prev_key
 			if kslot > 64 || ctx.key_str_miss[kslot] < 16 {
-				h := fast_str_hash(raw)
+				h := dict_str_hash(raw)
 				if h == 0 { h = 1 }
 				slot := h & 1023
 				if ctx.seen_val[slot] == h {
@@ -407,12 +403,10 @@ encode_scalar_value :: #force_inline proc(ctx: ^Tree_Enc_Ctx, idx: tape.Node_Ind
 		}
 		if n <= 32 {
 			if !append_byte(&tb.tree, OP_VAL_STR_LEN_LO + u8(n - 1)) || !append_slice(&tb.strings, raw) {
-				return ierr(.Out_Of_Memory, "tree short str")
+				return ierr(.Out_Of_Memory, "tree str")
 			}
-		} else {
-			if !append_byte(&tb.tree, OP_VAL_STR_VAR) || !append_uvarint(&tb.tree, u64(n)) || !append_slice(&tb.strings, raw) {
-				return ierr(.Out_Of_Memory, "tree var str")
-			}
+		} else if !emit_var_slice(&tb.tree, &tb.strings, OP_VAL_STR_VAR, raw) {
+			return ierr(.Out_Of_Memory, "tree str")
 		}
 	case .Number:
 		ok, oom := encode_number_token(ctx.doc, idx, t, ctx.is_binary_fmt, ctx.fast_json_num, ctx.strict_num, ctx.exact_numbers, &tb.nums, &tb.strings, &tb.tree, &tb.scratch)
@@ -429,7 +423,7 @@ encode_scalar_value :: #force_inline proc(ctx: ^Tree_Enc_Ctx, idx: tape.Node_Ind
 		if oom { return ierr(.Out_Of_Memory, "decode plain") }
 		if !ok { return ierr(.Bad_Data, "decode plain") }
 		if len(raw) <= 24 && len(tb.dict.spans) < 4096 {
-			h := fast_str_hash(raw)
+			h := dict_str_hash(raw)
 			if h == 0 { h = 1 }
 			slot := h & 1023
 			if ctx.seen_val[slot] == h {
@@ -445,7 +439,7 @@ encode_scalar_value :: #force_inline proc(ctx: ^Tree_Enc_Ctx, idx: tape.Node_Ind
 				ctx.seen_val[slot] = h
 			}
 		}
-		if !append_byte(&tb.tree, OP_VAL_PLAIN_VAR) || !append_uvarint(&tb.tree, u64(len(raw))) || !append_slice(&tb.strings, raw) {
+		if !emit_var_slice(&tb.tree, &tb.strings, OP_VAL_PLAIN_VAR, raw) {
 			return ierr(.Out_Of_Memory, "tree plain")
 		}
 	case .Bytes:
@@ -455,7 +449,7 @@ encode_scalar_value :: #force_inline proc(ctx: ^Tree_Enc_Ctx, idx: tape.Node_Ind
 		raw, ok, oom := decode_scalar(ctx.doc, vt, &tb.scratch)
 		if oom { return ierr(.Out_Of_Memory, "decode bytes") }
 		if !ok { return ierr(.Bad_Data, "decode bytes") }
-		if !append_byte(&tb.tree, OP_VAL_BYTES) || !append_uvarint(&tb.tree, u64(len(raw))) || !append_slice(&tb.bytes, raw) {
+		if !emit_var_slice(&tb.tree, &tb.bytes, OP_VAL_BYTES, raw) {
 			return ierr(.Out_Of_Memory, "tree bytes")
 		}
 	case:
@@ -492,6 +486,24 @@ encode_container_open :: #force_inline proc(tb: ^Tree_Buffers, is_obj: bool, chi
 	return {}
 }
 
+@(private = "file")
+encode_tree_node :: #force_inline proc(ctx: ^Tree_Enc_Ctx, idx: tape.Node_Index, t: tape.Token) -> Error #no_bounds_check {
+	if t.role == .Key {
+		return encode_key_token(ctx, idx, t)
+	}
+	if t.kind >= .Array {
+		cc := fast_child_count(ctx.doc, idx, t)
+		if cc < 0 {
+			return ierr(.Bad_Data, "partial container", u64(idx))
+		}
+		if t.kind == .Object {
+			ctx.prev_key = 64
+		}
+		return encode_container_open(ctx.tb, t.kind == .Object, u32(cc))
+	}
+	return encode_scalar_value(ctx, idx, t, true)
+}
+
 // Encodes `doc` into preorder bytecode + string/bytes/nums/dict streams.
 @(private)
 encode_tree_document :: proc(doc: ^tape.Document, opts: Save_Options, allocator: runtime.Allocator) -> (tb: Tree_Buffers, err: Error) #no_bounds_check {
@@ -517,7 +529,7 @@ encode_tree_document :: proc(doc: ^tape.Document, opts: Save_Options, allocator:
 	}
 	// Pre-size output buffers to avoid repeated reallocs on large trees (3/4 of `doc.src` avoids late realloc).
 	_ = non_zero_reserve(&tb.tree, max(n * 2, 64))
-	_ = non_zero_reserve(&tb.strings, max(len(doc.src) * 3 / 4, 64))
+	_ = non_zero_reserve(&tb.strings, max(len(doc.src) - len(doc.src) / 4, 64))
 	_ = non_zero_reserve(&tb.nums, max(n, 64))
 
 	tab_ext := doc_tabular_ext(doc)
@@ -597,11 +609,16 @@ encode_tree_document :: proc(doc: ^tape.Document, opts: Save_Options, allocator:
 
 		if in_table_end < 0 && tbl_idx < len(tab_ext.tables) && int(tab_ext.tables[tbl_idx].node) == i {
 			cur_tbl = tab_ext.tables[tbl_idx]
+			if u64(cur_tbl.keys_lo) + u64(cur_tbl.keys_n) > u64(len(tab_ext.keys)) {
+				err = ierr(.Bad_Data, "tabular keys bounds")
+				return
+			}
 			tbl_idx += 1
 			in_table_end = i + int(t.n)
 		}
 
 		if in_table_end >= 0 && in_row_end < 0 && i >= int(cur_tbl.first_row) && t.kind == .Object {
+			if u64(out_n) >= u64(MAX_SAFE_NODES) { err = limit_err(.Nodes, "too many nodes"); return }
 			tb.node_remap[i] = out_n
 			cc := fast_child_count(doc, tape.Node_Index(i), t)
 			if cc < 0 {
@@ -619,6 +636,7 @@ encode_tree_document :: proc(doc: ^tape.Document, opts: Save_Options, allocator:
 		}
 
 		if in_row_end >= 0 && i >= cell_end && t.role == .Value {
+			if u64(out_n) >= u64(MAX_SAFE_NODES) { err = limit_err(.Nodes, "too many nodes"); return }
 			key_tok: tape.Token
 			if u32(row_col) < cur_tbl.keys_n {
 				key_tok = tab_ext.keys[int(cur_tbl.keys_lo) + row_col]
@@ -632,28 +650,9 @@ encode_tree_document :: proc(doc: ^tape.Document, opts: Save_Options, allocator:
 			out_n += 1
 		}
 
+		if u64(out_n) >= u64(MAX_SAFE_NODES) { err = limit_err(.Nodes, "too many nodes"); return }
 		tb.node_remap[i] = out_n
-		if t.role == .Key {
-			err = encode_key_token(&ctx, tape.Node_Index(i), t)
-			if err.kind != .None { return }
-			out_n += 1
-			continue
-		}
-		if t.kind >= .Array {
-			cc := fast_child_count(doc, tape.Node_Index(i), t)
-			if cc < 0 {
-				err = ierr(.Bad_Data, "partial container", u64(i))
-				return
-			}
-			if t.kind == .Object {
-				ctx.prev_key = 64
-			}
-			err = encode_container_open(&tb, t.kind == .Object, u32(cc))
-			if err.kind != .None { return }
-			out_n += 1
-			continue
-		}
-		err = encode_scalar_value(&ctx, tape.Node_Index(i), t, true)
+		err = encode_tree_node(&ctx, tape.Node_Index(i), t)
 		if err.kind != .None { return }
 		out_n += 1
 	}

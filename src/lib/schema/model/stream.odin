@@ -68,7 +68,6 @@ Stream_Loader :: struct {
 	home:        [^]Stream_Frame,
 	format:      ^tape.Format,
 	sink:        ^Sink,
-	validators:  ^Validator_Registry,
 	first:       Model_Error,
 	policy:      tape.Duplicates,
 	oom, fallback, wrote_alloc, has_val, re_ready, rep_ready, keep_root_wide: bool,
@@ -98,6 +97,41 @@ Refusing_Loader :: struct {
 	protocol:     hook.Protocol({.Expects}, hook.Unused, hook.Unused, hook.Unused),
 }
 
+@(private)
+stream_needs_cleanup :: #force_inline proc "contextless" (h: ^Stream_Loader) -> bool {
+	return h.sp > 1 || h.frames != h.home || h.rep_ready || (h.re_ready && h.re_spill.spilled)
+}
+
+@(private)
+stream_free_root_wide :: proc(h: ^Stream_Loader) {
+	if len(h.frames[1].seen.wide) > 0 { delete(h.frames[1].seen.wide, h.scratch); h.frames[1].seen.wide = nil }
+}
+
+@(private)
+stream_loader_start :: proc(
+	h: ^Stream_Loader, plan: ^Type_Plan, format: ^tape.Format, sink: ^Sink, policy: tape.Duplicates,
+	budget: tape.Budget, frames: [^]Stream_Frame, re_spill: ^hook.Spill_Arena, memo: ^hook.Expected_Memo,
+	base: [^]u8, src_len: u64, out_alloc, scr_alloc: runtime.Allocator, keep_root_wide: bool,
+) {
+	h.base, h.src_len, h.frames, h.home, h.sp, h.room = base, src_len, frames, frames, 1, STREAM_INLINE_FRAMES
+	h.plan, h.format, h.sink, h.policy = plan, format, sink, policy
+	h.first.kind, h.first.owned, h.fail_count = .None, false, 0
+	h.oom, h.fallback, h.wrote_alloc, h.re_ready, h.rep_ready, h.keep_root_wide, h.has_val = false, false, false, false, false, keep_root_wide, plan.has_validators
+	budget_init(&h.budget, budget); h.re_spill, h.allocator, h.scratch = re_spill, out_alloc, scr_alloc
+	h.ctx = context; h.ctx.allocator = out_alloc; frames[0].kind = .Root; h.expected = memo
+}
+
+@(private)
+stream_check_dup :: proc(ok: ^hook.Open_Keys, walk_err: tape.Error, rb: ^hook.Read_Budget, mem_limit: u64) -> (dup_at: u64, err: Error, has_dup: bool) {
+	if ok.refused != nil { return 0, stream_oom_error(rb, mem_limit), true }
+	if ok.repeat != hook.NO_REPEAT {
+		if f, is_f := walk_err.(tape.Fault); walk_err == nil || (is_f && f.at > ok.repeat) {
+			return ok.repeat, Model_Error{kind = .Duplicate_Key, at = ok.repeat}, true
+		}
+	}
+	return hook.NO_REPEAT, nil, false
+}
+
 @(private, require_results)
 stream_walk_load :: #force_no_inline proc(
 	mv: Model_View, src: []u8, format: ^tape.Format, out: rawptr, sink: ^Sink, opts: Load_Opts, walk_opts: $WOpts, allocator: runtime.Allocator, policy: tape.Duplicates, $H: typeid,
@@ -107,12 +141,12 @@ stream_walk_load :: #force_no_inline proc(
 	plan, judging, out_ti := mv.plan, mv.judging, mv.ti
 	mem.zero(out, out_ti.size)
 
-	rb: hook.Read_Budget; mb: hook.Memory_Budget
-	rb_p, mb_p := (^hook.Read_Budget)(rawptr(&rb)), (^hook.Memory_Budget)(rawptr(&mb))
+	rb: hook.Read_Budget
+	rb_p := (^hook.Read_Budget)(rawptr(&rb))
 	out_alloc, scr_alloc := allocator, opts.scratch if opts.scratch.procedure != nil else allocator
 	if opts.budget.memory > 0 {
 		t_opts := tape.Options{budget = opts.budget, scratch = opts.scratch}
-		out_alloc = hook.read_budget(rb_p, t_opts, allocator); scr_alloc = hook.scratch(t_opts, out_alloc, mb_p)
+		out_alloc, scr_alloc = hook.read_budget(rb_p, t_opts, allocator)
 	}
 
 	frames: [STREAM_INLINE_FRAMES]Stream_Frame = ---
@@ -124,13 +158,8 @@ stream_walk_load :: #force_no_inline proc(
 	#assert(size_of(hk_buf) == size_of(H) && align_of(H) <= align_of(u64))
 	hk := (^H)(&hk_buf[0])
 	h := &hk.loader when H == Refusing_Loader else hk
-	h.base, h.src_len, h.frames, h.home, h.sp, h.room = raw_data(src), u64(len(src)), raw_data(frames[:]), raw_data(frames[:]), 1, STREAM_INLINE_FRAMES
-	h.plan, h.format, h.sink, h.validators, h.policy = plan, format, sink, opts.validators, policy
-	h.first.kind, h.first.owned, h.fail_count = .None, false, 0
-	h.oom, h.fallback, h.wrote_alloc, h.re_ready, h.rep_ready, h.keep_root_wide, h.has_val = false, false, false, false, false, false, plan.has_validators
-	budget_init(&h.budget, opts.budget); h.re_spill, h.allocator, h.scratch = &re_spill, out_alloc, scr_alloc
-	h.ctx = context; h.ctx.allocator = out_alloc; frames[0].kind = .Root
-	memo: hook.Expected_Memo = ---; h.expected = &memo
+	memo: hook.Expected_Memo = ---
+	stream_loader_start(h, plan, format, sink, policy, opts.budget, raw_data(frames[:]), &re_spill, &memo, raw_data(src), u64(len(src)), out_alloc, scr_alloc, false)
 	when H == Refusing_Loader {
 		ok_room: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
 		hk.expected = &memo
@@ -147,35 +176,32 @@ stream_walk_load :: #force_no_inline proc(
 
 	when H == Refusing_Loader {
 		if walk_err != nil { hook.open_keys_finish(&hk.open_keys) }
-		dup_at, dup_err := hk.open_keys.repeat, hk.open_keys.refused
+		dup_at, dup_err, has_dup := stream_check_dup(&hk.open_keys, walk_err, &rb, opts.budget.memory)
 		hook.open_keys_destroy(&hk.open_keys)
 	}
-	if h.sp > 1 || h.frames != h.home || h.rep_ready || (h.re_ready && h.re_spill.spilled) { stream_cleanup(h) }
+	if stream_needs_cleanup(h) { stream_cleanup(h) }
 
 	rollback :: #force_no_inline proc(h: ^Stream_Loader, out: rawptr, out_ti: ^runtime.Type_Info, sink: ^Sink, from: int, saved_trunc: bool, out_alloc: runtime.Allocator, trunc_sink: bool) {
-		if trunc_sink && sink != nil { if len(sink.entries) > from { resize(&sink.entries, from) }; sink.truncated = saved_trunc }
+		if trunc_sink { restore_sink(sink, from, saved_trunc) }
 		error_destroy(h.first, out_alloc)
 		if h.wrote_alloc { free_value(out, out_ti, out_alloc) } else { mem.zero(out, out_ti.size) }
 	}
 	if h.fallback { rollback(h, out, out_ti, sink, from, saved_truncated, out_alloc, true); return load_via_build_raw(plan, judging, src, out, out_ti, sink, opts, walk_opts, policy, allocator, build_fallback) }
 	when H == Refusing_Loader {
-		if dup_err != nil { rollback(h, out, out_ti, sink, from, saved_truncated, out_alloc, true); return stream_oom_error(&rb, &mb, opts.budget.memory) }
-		if dup_at != hook.NO_REPEAT {
-			if f, is_f := walk_err.(tape.Fault); walk_err == nil || (is_f && f.at > dup_at) {
-				rollback(h, out, out_ti, sink, from, saved_truncated, out_alloc, true)
-				if sink != nil { _ = sink_push(sink, .Duplicate_Key, dup_at, nil) }
-				return Model_Error{kind = .Duplicate_Key, at = dup_at}
-			}
+		if has_dup {
+			rollback(h, out, out_ti, sink, from, saved_truncated, out_alloc, true)
+			if dup_at != hook.NO_REPEAT && sink != nil { _ = sink_push(sink, .Duplicate_Key, dup_at, nil) }
+			return dup_err
 		}
 	}
 	if walk_err != nil {
 		rollback(h, out, out_ti, sink, from, saved_truncated, out_alloc, true)
-		if _, is_oom := walk_err.(runtime.Allocator_Error); is_oom && opts.budget.memory > 0 { return stream_oom_error(&rb, &mb, opts.budget.memory) }
+		if _, is_oom := walk_err.(runtime.Allocator_Error); is_oom && opts.budget.memory > 0 { return stream_oom_error(&rb, opts.budget.memory) }
 		return walk_err
 	}
 	if sink != nil && len(sink.entries) - from > 1 { order_sink(sink, from) }
 	if h.budget.exceeded.kind != .None { rollback(h, out, out_ti, sink, from, saved_truncated, out_alloc, false); return tape.Error(h.budget.exceeded) }
-	if h.oom { rollback(h, out, out_ti, sink, from, saved_truncated, out_alloc, false); return stream_oom_error(&rb, &mb, opts.budget.memory) }
+	if h.oom { rollback(h, out, out_ti, sink, from, saved_truncated, out_alloc, false); return stream_oom_error(&rb, opts.budget.memory) }
 	if h.first.kind != .None {
 		if h.wrote_alloc && out_alloc.procedure != mem.arena_allocator_proc { free_value(out, out_ti, out_alloc) } else { mem.zero(out, out_ti.size) }
 		return h.first
@@ -189,20 +215,20 @@ load_via_build_raw :: #force_no_inline proc(
 	plan: ^Type_Plan, judging: ^Applied, src: []u8, out: rawptr, out_ti: ^runtime.Type_Info, sink: ^Sink, opts: Load_Opts, walk_opts: $WOpts, policy: tape.Duplicates,
 	allocator: runtime.Allocator, $build_fallback: proc(src: []u8, opts: WOpts, a: runtime.Allocator) -> (tape.Document, tape.Error),
 ) -> Error {
-	sc: Scratch_Scope; sp := (^Scratch_Scope)(rawptr(&sc)); scratch_begin(sp, opts, allocator); defer scratch_end(sp)
-	room: [SCRATCH_ROOM]u8 = ---; scratch_room(sp, room[:])
-	b_opts := walk_opts; b_opts.dups = policy; b_opts.scratch = sp.scratch
-	doc, berr := build_fallback(src, b_opts, sp.scratch)
+	sc: Scratch_Scope; scratch_begin(&sc, opts, allocator); defer scratch_end(&sc)
+	room: [SCRATCH_ROOM]u8 = ---; scratch_room(&sc, room[:])
+	b_opts := walk_opts; b_opts.dups = policy; b_opts.scratch = sc.scratch
+	doc, berr := build_fallback(src, b_opts, sc.scratch)
 	if berr != nil { return map_build_fault(berr, sink) }
 	defer tape.destroy(&doc)
 	if len(doc.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "document"}} }
 	if doc.partial != nil { return Model_Error{kind = .Unsupported, want = {text = "partial"}} }
-	return load_value_scoped_raw(plan, judging, rules.Node_Ref{&doc, tape.ROOT}, out, out_ti, sink, opts, policy, sp, allocator, keys_once = policy == .Refuse)
+	return load_value_scoped_raw(plan, judging, rules.Node_Ref{&doc, tape.ROOT}, out, out_ti, sink, opts, policy, &sc, allocator, keys_once = policy == .Refuse)
 }
 
 @(private)
-stream_oom_error :: proc "contextless" (rb: ^hook.Read_Budget, mb: ^hook.Memory_Budget, mem_limit: u64) -> Error {
-	return oob_oom_error(mem_limit > 0 && (rb.main.refused || rb.scratch.refused || mb.refused))
+stream_oom_error :: proc "contextless" (rb: ^hook.Read_Budget, mem_limit: u64) -> Error {
+	return oob_oom_error(mem_limit > 0 && (rb.main.refused || rb.scratch.refused))
 }
 
 @(private)
@@ -441,30 +467,21 @@ stream_loader_hook :: #force_inline proc "contextless" (
 					return s, .Next
 				}
 			} else {
-				str := string(h.base[t.lo:][:t.n]); fails: rules.Failures
-				if leaf.min_length > 0 || leaf.max_length < max(u64) {
-					n := u64(t.n) if t.spelling & tape.SPELLING_ASCII != 0 else u64(kernel.count_chars(transmute([]u8)str))
-					if n < leaf.min_length { fails += {.Too_Short} }
-					if n > leaf.max_length { fails += {.Too_Long} }
-				}
+				str := string(h.base[t.lo:][:t.n])
+				fails := stream_len_fails(leaf, str, t)
 				if (leaf.formats != {} || fails != {}) && !stream_check_string_report(h, sf, leaf, str, fails, t.lo) {
 					if stream_stopped(h) { return s, .Stop }
 					if s.c >= s.a && h.frames[h.sp - 1].kind == .Map { return stream_map_finish_entry(h, s) }
 					return s, .Next
 				}
-				if (h.first.kind == .None || h.has_val) && t.n > 0 && !stream_copy_string(h, dest, t.lo, t.n) { return s, .Stop }
+				if (h.first.kind == .None || h.has_val) && t.n > 0 && !stream_alloc_str(h, dest, h.base[t.lo:], int(t.n)) { return s, .Stop }
 			}
-		} else if (h.first.kind == .None || h.has_val) && t.n > 0 && !stream_copy_string(h, dest, t.lo, t.n) { return s, .Stop }
+		} else if (h.first.kind == .None || h.has_val) && t.n > 0 && !stream_alloc_str(h, dest, h.base[t.lo:], int(t.n)) { return s, .Stop }
 	case .Number:
 		if sf.kind == .I64 {
 			n := number(h.base[:h.src_len], t); if n.kind != .Int { return stream_number_cold(h, s, t, sf, dest) }
 			v := i64(n.bits); (^i64)(dest)^ = v
-			if sf.rule_idx > 0 {
-				leaf := &h.plan.leaves[sf.rule_idx - 1]
-				if .Fast not_in leaf.flags { return stream_number_leaf_cold(h, s, t, sf, v) }
-				if (leaf.minimum.set && (v < leaf.minimum.int || (v == leaf.minimum.int && leaf.minimum.exclusive))) ||
-				   (leaf.maximum.set && (v > leaf.maximum.int || (v == leaf.maximum.int && leaf.maximum.exclusive))) { return stream_number_fail(h, s, t, sf, v) }
-			}
+			if r, act, done := stream_int_leaf_check(h, s, t, sf, dest, v); done { return r, act }
 		} else if sf.kind == .F64 {
 			n := number(h.base[:h.src_len], t); fv: f64
 			if n.kind == .Float { fv = transmute(f64)n.bits; if ((n.bits >> 52) & 0x7FF) == 0x7FF { return stream_number_cold(h, s, t, sf, dest) } } else if n.kind == .Int && (n.bits != 0 || t.n == 1) { fv = f64(i64(n.bits)) } else { return stream_number_cold(h, s, t, sf, dest) }
@@ -473,19 +490,14 @@ stream_loader_hook :: #force_inline proc "contextless" (
 				leaf := &h.plan.leaves[sf.rule_idx - 1]
 				if !(.Fast in leaf.flags && leaf.minimum.int >= -F64_EXACT_INT_MAX && leaf.minimum.int <= F64_EXACT_INT_MAX && leaf.maximum.int >= -F64_EXACT_INT_MAX && leaf.maximum.int <= F64_EXACT_INT_MAX) ||
 				   (leaf.minimum.set && fv <= f64(leaf.minimum.int)) || (leaf.maximum.set && fv >= f64(leaf.maximum.int)) {
-					return stream_f64_leaf_cold(h, s, t, sf, fv)
+					return stream_f64_leaf_cold(h, s, t, sf, dest, fv)
 				}
 			}
 		} else if sf.kind >= .I8 && sf.kind <= .U64 {
 			n := number(h.base[:h.src_len], t); v := i64(n.bits)
 			if n.kind != .Int || v < INT_MIN_TABLE[sf.kind] || v > INT_MAX_TABLE[sf.kind] { return stream_number_cold(h, s, t, sf, dest) }
-			stream_store_int(dest, n.bits, (u8(sf.kind) - u8(Type_Kind.I8)) & 3)
-			if sf.rule_idx > 0 {
-				leaf := &h.plan.leaves[sf.rule_idx - 1]
-				if .Fast not_in leaf.flags { return stream_number_leaf_cold(h, s, t, sf, v) }
-				if (leaf.minimum.set && (v < leaf.minimum.int || (v == leaf.minimum.int && leaf.minimum.exclusive))) ||
-				   (leaf.maximum.set && (v > leaf.maximum.int || (v == leaf.maximum.int && leaf.maximum.exclusive))) { return stream_number_fail(h, s, t, sf, v) }
-			}
+			write_int_size(dest, n.bits, 1 << uint((u8(sf.kind) - u8(Type_Kind.I8)) & 3))
+			if r, act, done := stream_int_leaf_check(h, s, t, sf, dest, v); done { return r, act }
 		} else { return stream_indirect(h, s, t, sf, dest) }
 	case .True, .False:
 		if sf.kind != .Bool { return stream_indirect(h, s, t, sf, dest) }
@@ -500,19 +512,31 @@ stream_loader_hook :: #force_inline proc "contextless" (
 		return {STREAM_NO_LIMIT, u64(uintptr(raw_data(si.stream_fields))), u64(dest)}, .Next
 	case: return stream_indirect(h, s, t, sf, dest)
 	}
-	if .Has_After in sf.flags && !stream_run_field_after(h, sf, dest, t.lo) { return s, .Stop }
+	if .Has_After in sf.flags && !stream_run_field_after(h, h.sp, sf.field_idx, dest, t.lo, sf) { return s, .Stop }
 	if s.c >= s.a && h.frames[h.sp - 1].kind == .Map { return stream_map_finish_entry(h, s) }
 	return s, .Next
 }
 
 @(private = "file")
-stream_store_int :: #force_inline proc "contextless" (dest: uintptr, v: u64, log2_size: u8) {
-	switch log2_size {
-	case 0: (^u8)(dest)^ = u8(v)
-	case 1: (^u16)(dest)^ = u16(v)
-	case 2: (^u32)(dest)^ = u32(v)
-	case:   (^u64)(dest)^ = v
+stream_len_fails :: #force_inline proc "contextless" (leaf: ^rules.Leaf, str: string, t: tape.Token) -> rules.Failures #no_bounds_check {
+	fails: rules.Failures
+	if leaf.min_length > 0 || leaf.max_length < max(u64) {
+		n := u64(t.n) if t.spelling & tape.SPELLING_ASCII != 0 else u64(kernel.count_chars(transmute([]u8)str))
+		if n < leaf.min_length { fails += {.Too_Short} }
+		if n > leaf.max_length { fails += {.Too_Long} }
 	}
+	return fails
+}
+
+@(private = "file")
+stream_int_leaf_check :: #force_inline proc "contextless" (h: ^Stream_Loader, s: hook.Regs, t: tape.Token, sf: ^Stream_Field, dest: uintptr, v: i64) -> (hook.Regs, hook.Action, bool) #no_bounds_check {
+	if sf.rule_idx > 0 {
+		leaf := &h.plan.leaves[sf.rule_idx - 1]
+		if .Fast not_in leaf.flags { r, a := stream_finish_num_leaf_cold(h, s, t, sf, dest, v); return r, a, true }
+		if (leaf.minimum.set && (v < leaf.minimum.int || (v == leaf.minimum.int && leaf.minimum.exclusive))) ||
+		   (leaf.maximum.set && (v > leaf.maximum.int || (v == leaf.maximum.int && leaf.maximum.exclusive))) { r, a := stream_number_fail(h, s, t, sf, v); return r, a, true }
+	}
+	return s, .Next, false
 }
 
 @(private, cold)
@@ -540,22 +564,14 @@ stream_alloc_str :: #force_inline proc "contextless" (h: ^Stream_Loader, dest: u
 @(private)
 stream_string_regex_and_copy :: #force_no_inline proc "contextless" (h: ^Stream_Loader, sf: ^Stream_Field, leaf: ^rules.Leaf, dest: uintptr, t: tape.Token) -> bool #no_bounds_check {
 	context = h.ctx
-	str := string(h.base[t.lo:][:t.n]); fails: rules.Failures
-	if leaf.min_length > 0 || leaf.max_length < max(u64) {
-		n := u64(t.n) if t.spelling & tape.SPELLING_ASCII != 0 else u64(kernel.count_chars(transmute([]u8)str))
-		if n < leaf.min_length { fails += {.Too_Short} }; if n > leaf.max_length { fails += {.Too_Long} }
-	}
+	str := string(h.base[t.lo:][:t.n])
+	fails := stream_len_fails(leaf, str, t)
 	if !stream_ensure_re(h) { return false }
 	found, rerr := regex.search(leaf.pattern, str, 0, nil, &h.re_scratch, 0)
 	if rerr.kind != .None { fails += {.Pattern_Undecided} } else if !found { fails += {.No_Match} }
 	if (leaf.formats != {} || fails != {}) && !stream_check_string_report(h, sf, leaf, str, fails, t.lo) { return false }
 	if (h.first.kind == .None || h.has_val) && t.n > 0 && !stream_alloc_str(h, dest, h.base[t.lo:], int(t.n)) { return false }
 	return true
-}
-
-@(private)
-stream_copy_string :: #force_inline proc "contextless" (h: ^Stream_Loader, dest: uintptr, lo: u64, n: u32) -> bool #no_bounds_check {
-	return stream_alloc_str(h, dest, h.base[lo:], int(n))
 }
 
 // Cold paths: key miss, container open/close, rare scalars, errors, validators.

@@ -74,7 +74,7 @@ collect_toml_inline_items :: proc(cx: ^Section_Cx, base_c: tape.Node_Index, d: ^
 		}
 		vlo, vhi, vok := edit.node_byte_span(cx.doc, vn)
 		if !vok {
-			return nil, edit.refuse(.Bad_Handle, "cannot locate inline item span", vn)
+			return nil, edit.refuse(.Bad_Handle, "cannot locate inline item span")
 		}
 		ilo, klo, khi := vlo, u64(0), u64(0)
 		if is_obj && kn != tape.NO_NODE {
@@ -269,7 +269,7 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 	is_obj := cx.doc.nodes[base_c].kind == .Object
 	c_lo, c_hi, cok := edit.node_byte_span(cx.doc, base_c)
 	if !cok || c_hi < c_lo + 2 {
-		return edit.refuse(.Bad_Handle, "cannot locate inline TOML container span", base_c)
+		return edit.refuse(.Bad_Handle, "cannot locate inline TOML container span")
 	}
 
 	items := collect_toml_inline_items(cx, base_c, d, is_obj) or_return
@@ -456,12 +456,11 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 		edit.push_move_str(&moves, " ", cx.allocator) or_return
 	} else if multiline && .Emitted in gs {
 		close_indent := edit.line_indent(cx.src, c_hi - 1)
-		if .At_Line_Start in gs {
-			if len(close_indent) > 0 {
-				edit.push_move_str(&moves, close_indent, cx.allocator) or_return
-			}
-		} else {
-			edit.push_move_nl_indent(&moves, cx.eol, close_indent, false, cx.allocator) or_return
+		if .At_Line_Start not_in gs {
+			edit.push_move_str(&moves, cx.eol, cx.allocator) or_return
+		}
+		if len(close_indent) > 0 {
+			edit.push_move_str(&moves, close_indent, cx.allocator) or_return
 		}
 	}
 	edit.push_splice(cx.splices, splice_lo, c_hi - 1, base_node = base_c, moves = moves[:]) or_return

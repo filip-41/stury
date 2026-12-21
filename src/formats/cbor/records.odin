@@ -26,7 +26,7 @@ records_open :: proc(src: []u8, framing := tape.Framing.Concatenated, spec := Sp
 
 @(require_results)
 records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := r.opts.budget.steps != 0
 	switch r.spec {
 	case .Cbor:
@@ -43,7 +43,7 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 
 @(require_results)
 records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := r.opts.budget.steps != 0
 	switch r.spec {
 	case .Cbor:
@@ -60,7 +60,7 @@ records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.alloc
 
 @(require_results)
 records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read := tape.Read_Options{}, allocator := context.allocator) -> (n: int) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := r.opts.budget.steps != 0
 	switch r.spec {
 	case .Cbor:
@@ -221,14 +221,13 @@ records_scan_whole_chunks :: #force_no_inline proc(
 	chunks: []tape.Record_Chunk, cursor: ^uint,
 	out: []tape.Record, docs: []tape.Document, $S: Spec,
 ) #no_bounds_check {
-	counts_cover :: build.LINES_COUNTS_STACK * int(tape.MAX_CHILDREN)
 	dups := tape.read_dups(&FORMATS[S], opts.dups)
 	max_depth := tape.read_depth(opts)
 	walk_limit := min(max_depth, MAX_LEVELS)
 
 	stack: [WALK_LEVELS]Level(S) = ---
-	frames: [build.LINES_FRAME_DEPTH]u64 = ---
-	counts_buf: [build.LINES_COUNTS_STACK]tape.Child_Count = ---
+	frames: [build.FRAME_DEPTH]u64 = ---
+	counts_buf: [build.COUNTS_STACK]tape.Child_Count = ---
 	#assert(align_of(build.Builder) <= align_of(u64))
 	b_raw: [size_of(build.Builder) / size_of(u64)]u64 = ---
 	b := (^build.Builder)(&b_raw)
@@ -278,57 +277,19 @@ records_scan_whole_chunks :: #force_no_inline proc(
 				shared_partial.starts[1] = 1
 			}
 			most := tape.node_most(node_bound(src_chunk[pos:src_end], min(max_depth, src_end - pos)), opts)
-			want_min := clamp(most, 1, 64)
-			aligned_off := 0
-			aligned_ptr := uintptr(0)
-			room_nodes := 0
-			inplace := false
-			if rb.chunk != nil {
-				base_ptr := uintptr(raw_data(rb.chunk))
-				mask := uintptr(align_of(tape.Node) - 1)
-				aligned_ptr = (base_ptr + uintptr(rb.used) + mask) &~ mask
-				aligned_off = int(aligned_ptr - base_ptr)
-				avail := (len(rb.chunk) - aligned_off) / size_of(tape.Node) if aligned_off <= len(rb.chunk) else 0
-				if intrinsics.expect(avail >= want_min, true) {
-					room_nodes = min(avail, most, counts_cover)
-					rb.last = aligned_off
-					rb.used = aligned_off + room_nodes * size_of(tape.Node)
-					inplace = true
-				}
+			aligned_off, inplace, perr := build.lines_builder_prepare(b, rb, block, most, frames[:], counts_buf[:], true)
+			if intrinsics.expect(perr != nil, false) {
+				fatal = perr
+				break
 			}
-			if intrinsics.expect(!inplace, false) {
-				raw, aerr := runtime.mem_alloc_non_zeroed(want_min * size_of(tape.Node), align_of(tape.Node), block)
-				if aerr != nil || len(raw) < want_min * size_of(tape.Node) {
-					fatal = aerr if aerr != nil else runtime.Allocator_Error.Out_Of_Memory
-					break
-				}
-				aligned_ptr = uintptr(raw_data(raw))
-				if raw_data(raw) == raw_data(rb.chunk) {
-					room_nodes = min(len(rb.chunk) / size_of(tape.Node), most, counts_cover)
-					aligned_off = 0
-					rb.last = 0
-					rb.used = room_nodes * size_of(tape.Node)
-					inplace = true
-				} else {
-					room_nodes = want_min
-				}
-			}
-			b.doc.nodes = ([^]tape.Node)(aligned_ptr)[:room_nodes]
-			b.end = u64(aligned_ptr) + u64(room_nodes * size_of(tape.Node))
-			b.most = u32(most)
-			b.flags = {.Borrowed, .Lent, .Counts_Borrowed}
-			b.err, b.full, b.closed = nil, 0, tape.NO_NODE
-			b.doc.counts, b.doc.facts, b.doc.partial, b.doc.ext, b.doc.present, b.doc.flags = nil, nil, nil, nil, {}, {}
+			aligned_ptr := uintptr(raw_data(b.doc.nodes))
 			regs := build.builder_regs(b)
 			w.rooms = uintptr(b.end)
 			w.depth = base_depth
 			w.tolerated = false
 
 			res := run(&w, pos, 0, 0, &regs, build.builder_hook)
-			if intrinsics.expect(w.owned, false) {
-				hook.levels_free(&w)
-				w.stack, w.room, w.owned = raw_data(stack[:]), WALK_LEVELS, false
-			}
+			hook.levels_reset(&w, raw_data(stack[:]), WALK_LEVELS, base_depth)
 			end := res
 			tolerated := w.tolerated
 			if intrinsics.expect(u8(res) == hook.WALK_STOPPED, false) {

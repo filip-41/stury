@@ -7,6 +7,9 @@ import "base:intrinsics"
 // Steps follow the shared path rules: stepping into null returns `.Missing`, other scalars return `.Wrong_Kind`,
 // `.Default` resolves via `Format.dups`, and `Name` matches keys of any scalar kind by decoded text.
 
+// Default step budget shared by markup selector/query engines (`css`, `xpath`) when `Budget.steps` is 0.
+DEFAULT_MAX_STEPS :: u64(10_000_000)
+
 // Document paired with an optional lazy `Doc_Index` (nil = unindexed linear scans).
 // Because lookups populate `index` on demand, a `Reader` with a non-nil index is not thread-safe.
 Reader :: struct {
@@ -247,13 +250,7 @@ member_expanded :: #force_no_inline proc "contextless" (r: Reader, at: Node_Inde
 	if unknown {
 		return NO_NODE, .Not_Loaded
 	}
-	if partial {
-		return member_partial_finish(doc, at, found, name, first)
-	}
-	if found != NO_NODE {
-		return found + 1, .Found
-	}
-	return NO_NODE, .Missing
+	return member_finish(doc, at, found, name, first, partial)
 }
 
 @(private = "file", cold, require_results)
@@ -270,6 +267,11 @@ member_scan_slow :: #force_no_inline proc "contextless" (doc: ^Document, at, sta
 			}
 		}
 	}
+	return member_finish(doc, at, found, name, first, partial)
+}
+
+@(private = "file", cold, require_results)
+member_finish :: #force_no_inline proc "contextless" (doc: ^Document, at, found: Node_Index, name: string, first, partial: bool) -> (Node_Index, Presence) #no_bounds_check {
 	if partial {
 		return member_partial_finish(doc, at, found, name, first)
 	}
@@ -363,9 +365,7 @@ element_saturated :: #force_no_inline proc(r: Reader, at: Node_Index, index: int
 		return at + 1 + Node_Index(i), .Found
 	}
 	if r.index != nil && i >= INDEX_ELEMENTS {
-		if e := array_entry(r, at, at + 1, count); e != nil {
-			return e.elements[i], .Found
-		}
+		return element_array_build(r, at, at + 1, count, i)
 	}
 	return nth_child(doc, at + 1, i), .Found
 }
@@ -379,13 +379,11 @@ element_with_ext :: #force_no_inline proc(r: Reader, at: Node_Index, count, i: i
 			return t.first_row + Node_Index(i) * Node_Index(t.width + 1), .Found
 		}
 		first = t.first_row
-	} else if count >= 0 && u64(doc.nodes[at].n) == 1 + u64(count) {
+	} else if u64(doc.nodes[at].n) == 1 + u64(count) {
 		return first + Node_Index(i), .Found
 	}
 	if r.index != nil && i >= INDEX_ELEMENTS {
-		if e := array_entry(r, at, first, count); e != nil {
-			return e.elements[i], .Found
-		}
+		return element_array_build(r, at, first, count, i)
 	}
 	return nth_child(doc, first, i), .Found
 }
@@ -476,7 +474,7 @@ saturated_count :: #force_no_inline proc "contextless" (doc: ^Document, at: Node
 }
 
 // The first entry of `list`, a list sorted by node, whose node is at or past `at`, or past it under `PAST`.
-@(private = "file")
+@(private)
 by_node :: #force_inline proc "contextless" (list: []$T, at: Node_Index, $PAST: bool) -> int #no_bounds_check {
 	lo, hi := 0, len(list)
 	for lo < hi {
@@ -517,6 +515,37 @@ NTH_AHEAD :: 64
 node_after :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) -> Node_Index #no_bounds_check {
 	n := doc.nodes[at]
 	return at + Node_Index(n.n) if n.kind > .Plain else at + 1
+}
+
+// Whether `from` or any container inside its subtree was kept only in part by a path read.
+// Invariant: `doc.nodes` is a valid preorder tape where every container's `node_after` is `<= len(doc.nodes)`.
+@(require_results)
+subtree_has_partial :: proc "contextless" (doc: ^Document, from: Node_Index) -> bool #no_bounds_check {
+	if doc.partial == nil || len(doc.nodes) == 0 || from >= Node_Index(len(doc.nodes)) {
+		return false
+	}
+	end := node_after(doc, from)
+	for i := from; i < end; i += 1 {
+		if t := doc.nodes[i]; t.kind > .Plain && t.spelling & CONTAINER_PARTIAL != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Whether `doc` is cut or holds only a partial subset of its values.
+@(require_results)
+is_partial_doc :: proc "contextless" (doc: ^Document) -> bool #no_bounds_check {
+	if .Cut in doc.flags {
+		return true
+	}
+	if doc.partial == nil {
+		return false
+	}
+	if .Borrowed not_in doc.flags || len(doc.nodes) == 0 {
+		return true
+	}
+	return subtree_has_partial(doc, ROOT)
 }
 
 // Whether the object at `at` is recorded as having no member `name`, by a search that rests on `Partial.missing` being

@@ -772,7 +772,7 @@ serve_prepare_file_bytes :: proc(
 		fbytes = eff
 	}
 	if fe, fok := engine.entry_of_spec(from_spec); fok && !fe.binary {
-		dec_bytes, _, owned_dec, eerr := engine.maybe_transcode_to_utf8(fbytes, from_spec, .Auto, {max_output_bytes = budget.memory}, read_alloc)
+		dec_bytes, _, owned_dec, _, eerr := engine.maybe_transcode_to_utf8(fbytes, from_spec, .Auto, {max_output_bytes = budget.memory}, read_alloc)
 		if eerr.kind == .None && owned_dec {
 			delete(fbytes, read_alloc)
 			fbytes = dec_bytes

@@ -1,6 +1,7 @@
 package mock_tape
 
 import "core:slice"
+import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
 // Lightweight recursive-descent JSON-like parser into `tape.Document` or `Doc_Builder`.
@@ -41,7 +42,7 @@ Json_Parser :: struct {
 jp_skip_ws :: proc(p: ^Json_Parser) {
 	for p.pos < p.end {
 		c := p.src[p.pos]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+		if kernel.is_ws(c) {
 			p.pos += 1
 			continue
 		}

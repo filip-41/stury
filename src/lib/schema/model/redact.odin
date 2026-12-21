@@ -12,7 +12,7 @@ Problem_Opts :: struct { redact_mask: string, redact_paths: []string }
 @(private)
 resolve_redact_mask :: proc "contextless" (mask: string) -> string { return mask if len(mask) > 0 else DEFAULT_REDACT_MASK }
 
-// A pattern is a JSON Pointer whose `*` segment stands for exactly one segment, and "" for the whole document. It
+// A pattern is an RFC 6901 JSON Pointer whose `*` segment stands for exactly one segment, and "" for the whole document. It
 // matches a path of `count` items when it covers them all, or, with `prefix`, when it covers a leading part of them.
 @(private)
 redact_match :: proc(patterns: []string, items: $T, count: int, prefix: bool, $equals: proc(items: T, i: int, seg: string) -> bool) -> bool {
@@ -45,43 +45,46 @@ redact_steps_match :: proc(steps: []tape.Step, patterns: []string) -> bool {
 	})
 }
 
-// A failure is redacted when its pointer lies at or under a pattern's path.
-redact_pointer_matches :: proc(pointer: string, patterns: []string) -> bool {
-	for pat in patterns {
-		if len(pat) == 0 { return true }
-		if pat[0] != '/' { continue }
-		if len(pointer) == 0 || pointer[0] != '/' { continue }
-		prest, irest := pat[1:], pointer[1:]
-		ok := true
-		for {
-			pslash := strings.index_byte(prest, '/')
-			pseg := prest[:pslash] if pslash >= 0 else prest
-			islash := strings.index_byte(irest, '/')
-			iseg := irest[:islash] if islash >= 0 else irest
-			if pseg != "*" && pseg != iseg { ok = false; break }
-			if pslash < 0 { break }
-			if islash < 0 { ok = false; break }
-			prest, irest = prest[pslash + 1:], irest[islash + 1:]
-		}
-		if ok { return true }
-	}
-	return false
+@(private = "file")
+Pointer_Cursor :: struct { src, rest: string, next: int }
+
+@(private = "file")
+pointer_seg_count :: proc "contextless" (ptr: string) -> int {
+	if len(ptr) == 0 || ptr[0] != '/' { return 0 }
+	count := 0
+	for c in transmute([]u8)ptr { if c == '/' { count += 1 } }
+	return count
 }
 
-// The bytes `~0`, `~1` and `~2` stand for in a pattern segment. `~2` is this package's spelling of a name `*`, which the
-// wildcard segment would otherwise take.
-@(private, rodata)
-POINTER_ESCAPES := [3]u8{'~', '/', '*'}
+// A failure is redacted when its pointer lies at or under a pattern's path.
+redact_pointer_matches :: proc(pointer: string, patterns: []string) -> bool {
+	cur := Pointer_Cursor{src = pointer, rest = pointer[1:] if len(pointer) > 0 && pointer[0] == '/' else ""}
+	return redact_match(patterns, &cur, pointer_seg_count(pointer), true, proc(c: ^Pointer_Cursor, i: int, pseg: string) -> bool {
+		if i < c.next { c.rest, c.next = c.src[1:], 0 }
+		for c.next < i {
+			slash := strings.index_byte(c.rest, '/')
+			c.rest = c.rest[slash + 1:] if slash >= 0 else ""
+			c.next += 1
+		}
+		slash := strings.index_byte(c.rest, '/')
+		iseg := c.rest[:slash] if slash >= 0 else c.rest
+		c.rest = c.rest[slash + 1:] if slash >= 0 else ""
+		c.next += 1
+		return pseg == iseg
+	})
+}
 
 @(private)
-pointer_segment_equals ::proc "contextless" (seg, name: string) -> bool {
+pointer_segment_equals :: proc "contextless" (seg, name: string) -> bool {
 	si, ni := 0, 0
 	for si < len(seg) && ni < len(name) {
 		c := seg[si]
-		if c == '~' && si + 1 < len(seg) && seg[si + 1] >= '0' && seg[si + 1] <= '2' {
-			want := POINTER_ESCAPES[seg[si + 1] - '0']
-			if name[ni] != want { return false }
-			si += 2; ni += 1; continue
+		if c == '~' && si + 1 < len(seg) {
+			esc := seg[si + 1]
+			if esc == '0' || esc == '1' {
+				if name[ni] != ('~' if esc == '0' else '/') { return false }
+				si += 2; ni += 1; continue
+			}
 		}
 		if c != name[ni] { return false }
 		si += 1; ni += 1

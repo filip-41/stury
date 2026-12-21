@@ -140,6 +140,17 @@ engine_decompress_all_codecs_and_multi_member_gzip :: proc(t: ^testing.T) {
 		testing.expect(t, owned)
 		defer delete(out)
 		testing.expect_value(t, string(out), "hello, stury bzip2!")
+		_, _, _, le := engine.maybe_decompress(bz[:], nil, {max_output = 5})
+		testing.expect_value(t, le, engine.Decompress_Error.Limit_Exceeded)
+		ok_s, _, own_s, es := engine.maybe_decompress(bz[:], nil, {max_output = 32_768})
+		testing.expect(t, es == .None && own_s && string(ok_s) == "hello, stury bzip2!")
+		if own_s { delete(ok_s) }
+		bad_bz := ENG_BZ2_HELLO; bad_bz[10] ~= 0x01
+		_, _, _, be := engine.maybe_decompress(bad_bz[:])
+		testing.expect_value(t, be, engine.Decompress_Error.Invalid)
+		trail_bz := make([]u8, len(bz) + 1); defer delete(trail_bz); copy(trail_bz, bz[:]); trail_bz[len(bz)] = 'X'
+		_, _, _, te := engine.maybe_decompress(trail_bz)
+		testing.expect_value(t, te, engine.Decompress_Error.Invalid)
 	}
 
 	// 5. XZ / LZMA2 (empty, CRC32/CRC64/SHA-256/None checks, Delta filter, concatenated padded streams, limits, corruption).
@@ -335,7 +346,7 @@ engine_maybe_transcode_skips_binary_and_transcodes_text :: proc(t: ^testing.T) {
 	// 1. UTF-16 LE BOM auto-transcoded to UTF-8.
 	{
 		u16 := [?]u8{0xFF, 0xFE, '{', 0, '"', 0, 'a', 0, '"', 0, ':', 0, '1', 0, '}', 0}
-		out, det, owned, err := engine.maybe_transcode_to_utf8(u16[:], json.Spec.Json, .Auto)
+		out, det, owned, _, err := engine.maybe_transcode_to_utf8(u16[:], json.Spec.Json, .Auto)
 		testing.expect_value(t, err.kind, .None)
 		testing.expect_value(t, det, engine.Encoding.Utf_16_Le)
 		testing.expect(t, owned)
@@ -347,7 +358,7 @@ engine_maybe_transcode_skips_binary_and_transcodes_text :: proc(t: ^testing.T) {
 	{
 		raw := [?]u8{0xFF, 0xFE, 0x00, 0x00, 0x81, 0x82}
 		for sp in ([?]engine.Spec{cbor.Spec.Cbor, parquet.Spec.Parquet, arrow.Spec.File, sheet.Spec.Xlsx}) {
-			out, _, owned, err := engine.maybe_transcode_to_utf8(raw[:], sp, .Auto)
+			out, _, owned, _, err := engine.maybe_transcode_to_utf8(raw[:], sp, .Auto)
 			testing.expect_value(t, err.kind, .None)
 			testing.expect(t, !owned)
 			testing.expect(t, bytes.equal(out, raw[:]))
@@ -362,7 +373,7 @@ engine_maybe_transcode_skips_binary_and_transcodes_text :: proc(t: ^testing.T) {
 		astream := [?]u8{0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x81}
 
 		for sample in ([?][]u8{par1[:], arrow1[:], pk[:], astream[:]}) {
-			out, _, owned, err := engine.maybe_transcode_to_utf8(sample, nil, .Auto)
+			out, _, owned, _, err := engine.maybe_transcode_to_utf8(sample, nil, .Auto)
 			testing.expect_value(t, err.kind, .None)
 			testing.expect(t, !owned)
 			testing.expect(t, bytes.equal(out, sample))
@@ -372,7 +383,7 @@ engine_maybe_transcode_skips_binary_and_transcodes_text :: proc(t: ^testing.T) {
 	// 4. Magic-free binary (e.g. CBOR bytes with invalid UTF-8) passes through untouched in `.Auto` when `spec == nil`.
 	{
 		cbor_bytes := [?]u8{0xA1, 0x61, 'a', 0x01} // {"a": 1} in CBOR (0xA1 is invalid UTF-8)
-		out, _, owned, err := engine.maybe_transcode_to_utf8(cbor_bytes[:], nil, .Auto)
+		out, _, owned, _, err := engine.maybe_transcode_to_utf8(cbor_bytes[:], nil, .Auto)
 		testing.expect_value(t, err.kind, .None)
 		testing.expect(t, !owned)
 		testing.expect(t, bytes.equal(out, cbor_bytes[:]))
@@ -381,7 +392,7 @@ engine_maybe_transcode_skips_binary_and_transcodes_text :: proc(t: ^testing.T) {
 	// 5. Explicit Windows-1252 transcoding works.
 	{
 		cp1252 := [?]u8{'"', 0x80, '5', '"'}
-		out, det, owned, err := engine.maybe_transcode_to_utf8(cp1252[:], json.Spec.Json, .Windows_1252)
+		out, det, owned, _, err := engine.maybe_transcode_to_utf8(cp1252[:], json.Spec.Json, .Windows_1252)
 		testing.expect_value(t, err.kind, .None)
 		testing.expect_value(t, det, engine.Encoding.Windows_1252)
 		testing.expect(t, owned)
@@ -392,7 +403,7 @@ engine_maybe_transcode_skips_binary_and_transcodes_text :: proc(t: ^testing.T) {
 	// 6. BOM-less `.Auto` with known text `spec` skips redundant full-buffer validation when `!replace_invalid`.
 	{
 		bad_u8 := [?]u8{'"', 0xFF, '"'}
-		out, det, owned, err := engine.maybe_transcode_to_utf8(bad_u8[:], json.Spec.Json, .Auto)
+		out, det, owned, _, err := engine.maybe_transcode_to_utf8(bad_u8[:], json.Spec.Json, .Auto)
 		testing.expect_value(t, err.kind, .None)
 		testing.expect_value(t, det, engine.Encoding.Utf_8)
 		testing.expect(t, !owned)

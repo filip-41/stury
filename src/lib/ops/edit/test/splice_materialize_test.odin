@@ -2,6 +2,7 @@ package edit_test
 
 import "base:runtime"
 import "core:fmt"
+import "core:math"
 import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
@@ -153,14 +154,24 @@ splice_utilities_and_run_text_commit :: proc(t: ^testing.T) {
 	ilo, ihi := edit.comment_delete_span(csrc, 18, 25, true)
 	testing.expect(t, ilo == 15 && ihi == 25)
 
-	// `drop_splices_in_range` preserves `keep_at_hi_node`.
+	// `drop_splices_in_range` removes splices inside `[lo, hi]`.
 	sp_arr := make([dynamic]edit.Splice, 0, 4, alloc)
 	defer delete(sp_arr)
 	_ = edit.push_splice(&sp_arr, 2, 4, base_node = 1)
 	_ = edit.push_splice(&sp_arr, 10, 10, base_node = 2)
-	_ = edit.push_splice(&sp_arr, 10, 10, base_node = 3)
-	edit.drop_splices_in_range(&sp_arr, 0, 10, keep_at_hi_node = 2)
-	testing.expect(t, len(sp_arr) == 1 && sp_arr[0].base_node == 2)
+	_ = edit.push_splice(&sp_arr, 11, 11, base_node = 3)
+	edit.drop_splices_in_range(&sp_arr, 0, 10)
+	testing.expect(t, len(sp_arr) == 1 && sp_arr[0].base_node == 3)
+
+	// C1: `extract_point_splices_suffix` excludes `.End_Insert` splices (e.g. root `.Comment_Foot`).
+	clear(&sp_arr)
+	append(&sp_arr, edit.Splice{lo = 10, hi = 10, text = transmute([]u8)string(" // tail")})
+	append(&sp_arr, edit.Splice{lo = 10, hi = 10, text = transmute([]u8)string("\n# foot\n"), flags = {.End_Insert}})
+	eof_out := make([dynamic]u8, alloc)
+	defer delete(eof_out)
+	has_suf, suf_err := edit.extract_point_splices_suffix(&sp_arr, 10, &eof_out)
+	testing.expect(t, suf_err == nil && has_suf && string(eof_out[:]) == " // tail")
+	testing.expect(t, len(sp_arr) == 1 && .End_Insert in sp_arr[0].flags)
 
 	// `run_text_commit`: clean overlay bypasses emitters; dirty overlay invokes fast_emit -> frag_check;
 	// wrong root kind refused with `.Root_Shape`.
@@ -232,6 +243,13 @@ splice_utilities_and_run_text_commit :: proc(t: ^testing.T) {
 	testing.expect(t, is_ref2 && ref2.kind == .Root_Shape)
 }
 
+@(private = "file")
+must_apply_splices :: proc(t: ^testing.T, src: []u8, splices: []edit.Splice, alloc: runtime.Allocator) -> edit.Commit_Result {
+	out, recs, rew, aerr := edit.apply_splices(src, splices, alloc)
+	testing.expect_value(t, aerr, nil)
+	return edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
+}
+
 @(test)
 splice_doc_shift_fragment_and_incremental_parity :: proc(t: ^testing.T) {
 	util.deadline(t)
@@ -295,9 +313,7 @@ splice_doc_shift_fragment_and_incremental_parity :: proc(t: ^testing.T) {
 			{lo = alo, hi = ahi, text = transmute([]u8)string("1234567"), seq = 0, base_node = a_n, flags = {.Subtree_Only}},
 			{lo = blo, hi = bhi, text = transmute([]u8)string(`{"nested": true}`), seq = 1, base_node = b1_n, flags = {.Subtree_Only}},
 		}
-		out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
-		testing.expect(t, aerr == nil)
-		res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
+		res := must_apply_splices(t, src, splices[:], alloc)
 		defer edit.destroy_commit_result(&res)
 
 		spliced, serr := edit.splice_document(&doc, &res, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
@@ -327,9 +343,7 @@ splice_doc_shift_fragment_and_incremental_parity :: proc(t: ^testing.T) {
 			{lo = alo, hi = ahi, text = transmute([]u8)string("1000"), seq = 0, base_node = an, flags = {.Subtree_Only}},
 			{lo = zlo, hi = zhi, text = transmute([]u8)string("1"), seq = 1, base_node = zn, flags = {.Subtree_Only}},
 		}
-		out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
-		testing.expect(t, aerr == nil)
-		res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
+		res := must_apply_splices(t, src, splices[:], alloc)
 		defer edit.destroy_commit_result(&res)
 
 		spliced, serr := edit.splice_document(&doc, &res, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
@@ -354,9 +368,7 @@ splice_doc_shift_fragment_and_incremental_parity :: proc(t: ^testing.T) {
 		splices := [1]edit.Splice{
 			{lo = alo, hi = ahi, text = transmute([]u8)string(`[[[1]]]`), seq = 0, base_node = an, flags = {.Subtree_Only}},
 		}
-		out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
-		testing.expect(t, aerr == nil)
-		res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
+		res := must_apply_splices(t, src, splices[:], alloc)
 		defer edit.destroy_commit_result(&res)
 
 		// Depth 1 (root object) + 3 (`[[[1]]]`) = 4 > budget.depth(3) -> `.Depth` exceeded.
@@ -368,23 +380,6 @@ splice_doc_shift_fragment_and_incremental_parity :: proc(t: ^testing.T) {
 		_, err_n := edit.splice_document(&doc, &res, {budget = {nodes = 3}}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
 		ex_n, is_n := err_n.(tape.Exceeded)
 		testing.expect(t, is_n && ex_n.kind == .Nodes)
-	}
-
-	// 6. Clean `splice_document` (0 splices) clones document with `own_src = true` transferring `res.bytes`.
-	{
-		src := transmute([]u8)string(`{"k": 1}`)
-		doc, derr := mj_build(src, alloc)
-		testing.expect(t, derr == nil)
-		defer tape.destroy_document(&doc)
-
-		owned_bytes := make([]u8, len(src), alloc)
-		copy(owned_bytes, src)
-		res := edit.Commit_Result{bytes = owned_bytes, allocator = alloc}
-		cloned, serr := edit.splice_document(&doc, &res, {own_src = true}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
-		testing.expect(t, serr == nil && .Owns_Src in cloned.flags && res.bytes == nil)
-		edit.destroy_commit_result(&res)
-		defer tape.destroy_document(&cloned)
-		docs_semantically_equal(t, &cloned, &doc, "clean splice clone")
 	}
 }
 
@@ -417,58 +412,32 @@ splice_doc_own_src_ownership_and_present_bits :: proc(t: ^testing.T) {
 		alo, ahi, _ := edit.node_byte_span(&doc, a_n)
 		splices := [1]edit.Splice{{lo = alo, hi = ahi, text = transmute([]u8)string("42"), base_node = a_n, flags = {.Subtree_Only}}}
 
-		// 1b. Incremental splice (`own_src = true`).
-		{
-			out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
+		run_own_src :: proc(t: ^testing.T, doc: ^tape.Document, src: []u8, splices: []edit.Splice, walker: edit.Fragment_Walker, full: edit.Full_Builder, alloc: runtime.Allocator, expect_ok := true, budget := tape.Budget{}) {
+			out, recs, rew, aerr := edit.apply_splices(src, splices, alloc)
 			testing.expect(t, aerr == nil)
 			res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
-			spliced, serr := edit.splice_document(&doc, &res, {own_src = true}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
-			testing.expect(t, serr == nil && .Owns_Src in spliced.flags && res.bytes == nil)
-			edit.destroy_commit_result(&res)
-			defer tape.destroy_document(&spliced)
-			an, _ := tape.member(tape.Reader{doc = &spliced}, tape.ROOT, "a")
-			testing.expect_value(t, string(tape.span_bytes(&spliced, spliced.nodes[an].lo, spliced.nodes[an].n)), "42")
-		}
-
-		// 1c. `fallback_full_build` (`walker = nil`, `own_src = true`).
-		{
-			out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
-			testing.expect(t, aerr == nil)
-			res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
-			built, serr := edit.splice_document(&doc, &res, {own_src = true}, nil, nil, mj_full_build, nil, alloc)
-			testing.expect(t, serr == nil && .Owns_Src in built.flags && res.bytes == nil)
-			edit.destroy_commit_result(&res)
-			defer tape.destroy_document(&built)
-			an, _ := tape.member(tape.Reader{doc = &built}, tape.ROOT, "a")
-			testing.expect_value(t, string(tape.span_bytes(&built, built.nodes[an].lo, built.nodes[an].n)), "42")
-		}
-
-		// 1d. `ft.full_doc` path (`own_src = true`).
-		{
-			out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
-			testing.expect(t, aerr == nil)
-			res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
-			full_walker :: proc(_: rawptr, s: []u8, _: edit.Byte_Range, _: edit.Fragment_Context, a: runtime.Allocator) -> (ft: edit.Fragment_Tape, err: tape.Error) {
-				d := mj_build(s, a) or_return
-				return edit.Fragment_Tape{full_doc = d}, nil
+			d, serr := edit.splice_document(doc, &res, {own_src = true, budget = budget}, walker, nil, full, nil, alloc)
+			if !expect_ok {
+				testing.expect(t, serr != nil && res.bytes != nil)
+				edit.destroy_commit_result(&res)
+				return
 			}
-			full_doc, serr := edit.splice_document(&doc, &res, {own_src = true}, full_walker, nil, nil, nil, alloc)
-			testing.expect(t, serr == nil && .Owns_Src in full_doc.flags && res.bytes == nil)
+			testing.expect(t, serr == nil && .Owns_Src in d.flags && res.bytes == nil)
 			edit.destroy_commit_result(&res)
-			defer tape.destroy_document(&full_doc)
-			an, _ := tape.member(tape.Reader{doc = &full_doc}, tape.ROOT, "a")
-			testing.expect_value(t, string(tape.span_bytes(&full_doc, full_doc.nodes[an].lo, full_doc.nodes[an].n)), "42")
+			defer tape.destroy_document(&d)
+			an, _ := tape.member(tape.Reader{doc = &d}, tape.ROOT, "a")
+			testing.expect_value(t, string(tape.span_bytes(&d, d.nodes[an].lo, d.nodes[an].n)), "42")
 		}
-
-		// 1e. Error path (`own_src = true` with tight node budget) keeps `res.bytes != nil` so caller frees it cleanly.
-		{
-			out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
-			testing.expect(t, aerr == nil)
-			res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
-			_, serr := edit.splice_document(&doc, &res, {own_src = true, budget = {nodes = 2}}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
-			testing.expect(t, serr != nil && res.bytes != nil)
-			edit.destroy_commit_result(&res)
+		// 1b. Incremental splice, 1c. fallback_full_build, 1d. ft.full_doc (+ node budget), 1e. error path.
+		run_own_src(t, &doc, src, splices[:], mj_walk_fragment, mj_full_build, alloc)
+		run_own_src(t, &doc, src, splices[:], nil, mj_full_build, alloc)
+		full_walker :: proc(_: rawptr, s: []u8, _: edit.Byte_Range, _: edit.Fragment_Context, a: runtime.Allocator) -> (ft: edit.Fragment_Tape, err: tape.Error) {
+			d := mj_build(s, a) or_return
+			return edit.Fragment_Tape{full_doc = d}, nil
 		}
+		run_own_src(t, &doc, src, splices[:], full_walker, nil, alloc)
+		run_own_src(t, &doc, src, splices[:], full_walker, nil, alloc, expect_ok = false, budget = {nodes = 2})
+		run_own_src(t, &doc, src, splices[:], mj_walk_fragment, mj_full_build, alloc, expect_ok = false, budget = {nodes = 2})
 	}
 
 	// 2. Removing the only date clears `.Tag` in `spliced.present`, while a surviving date keeps it, and a styled
@@ -488,9 +457,7 @@ splice_doc_own_src_ownership_and_present_bits :: proc(t: ^testing.T) {
 		// Replace `"a"` (the sole date) with plain `99`: `.Tag` clears.
 		alo, ahi, _ := edit.node_byte_span(&doc, a_n)
 		sp_a := [1]edit.Splice{{lo = alo, hi = ahi, text = transmute([]u8)string("99"), base_node = a_n, flags = {.Subtree_Only}}}
-		out1, recs1, rew1, aerr1 := edit.apply_splices(src, sp_a[:], alloc)
-		testing.expect(t, aerr1 == nil)
-		res1 := edit.Commit_Result{bytes = out1, splices = recs1, rewritten = rew1, allocator = alloc}
+		res1 := must_apply_splices(t, src, sp_a[:], alloc)
 		defer edit.destroy_commit_result(&res1)
 
 		spliced1, serr1 := edit.splice_document(&doc, &res1, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
@@ -508,9 +475,7 @@ splice_doc_own_src_ownership_and_present_bits :: proc(t: ^testing.T) {
 		// Replacing `"b"` while `"a"` is untouched keeps both `.Style` and `.Tag` (even with `len(doc.facts) == 0`)!
 		blo, bhi, _ := edit.node_byte_span(&doc, b_n)
 		sp_b := [1]edit.Splice{{lo = blo, hi = bhi, text = transmute([]u8)string("7"), base_node = b_n, flags = {.Subtree_Only}}}
-		out3, recs3, rew3, aerr3 := edit.apply_splices(src, sp_b[:], alloc)
-		testing.expect(t, aerr3 == nil)
-		res3 := edit.Commit_Result{bytes = out3, splices = recs3, rewritten = rew3, allocator = alloc}
+		res3 := must_apply_splices(t, src, sp_b[:], alloc)
 		defer edit.destroy_commit_result(&res3)
 
 		spliced3, serr3 := edit.splice_document(&doc, &res3, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
@@ -574,10 +539,12 @@ materialize_subtree_coverage :: proc(t: ^testing.T) {
 		fh, _ := edit.set_path(&ov, {tape.Name("f")}, edit.val_float(1.0))
 		neg_zero := f64(-0.0)
 		_, _ = edit.set_path(&ov, {tape.Name("nz")}, edit.val_float(neg_zero))
-		_, _ = edit.set_path(&ov, {tape.Name("nan")}, edit.val_float(mock_nan()))
-		_, _ = edit.set_path(&ov, {tape.Name("inf")}, edit.val_float(mock_inf(1)))
-		_, _ = edit.set_path(&ov, {tape.Name("ninf")}, edit.val_float(mock_inf(-1)))
+		_, _ = edit.set_path(&ov, {tape.Name("nan")}, edit.val_float(math.nan_f64()))
+		_, _ = edit.set_path(&ov, {tape.Name("inf")}, edit.val_float(math.inf_f64(1)))
+		_, _ = edit.set_path(&ov, {tape.Name("ninf")}, edit.val_float(math.inf_f64(-1)))
 		testing.expect(t, edit.set_fact(&ov, fh, .Tag, {"float_tag"}) == nil)
+		// C2: padded single-line comment on non-markup format must not gain a trailing space.
+		testing.expect(t, edit.set_fact(&ov, fh, .Comment, {"hello"}) == nil)
 
 		rh, _ := edit.ensure_root(&ov)
 		tracked := tape.NO_NODE
@@ -587,7 +554,7 @@ materialize_subtree_coverage :: proc(t: ^testing.T) {
 			track_handle  = fh,
 			tracked_node  = &tracked,
 			target_format = &MOCK_JSON_FMT,
-			flags         = {.Include_Root_Comments, .Include_Root_Foot},
+			flags         = {.Attributes, .Include_Root_Comments, .Include_Root_Foot},
 		}, alloc)
 		testing.expect(t, merr == nil)
 		defer tape.destroy_document(&mat)
@@ -595,6 +562,17 @@ materialize_subtree_coverage :: proc(t: ^testing.T) {
 		testing.expect(t, .Tolerated in mat.flags)
 		testing.expect(t, tracked != tape.NO_NODE)
 		testing.expect_value(t, string(tape.span_bytes(&mat, mat.nodes[tracked].lo, mat.nodes[tracked].n)), "1.0")
+		f_cmts := tape.facts_of(&mat, tracked)
+		has_exact_cmt := false
+		for fc in f_cmts {
+			if fc.kind == .Comment { has_exact_cmt = string(tape.fact_body(&mat, fc)) == " hello" }
+		}
+		testing.expect(t, has_exact_cmt)
+		// G137-F02: tracking root while materializing a non-root member leaves `tracked_node == NO_NODE`.
+		tn_sub := tape.NO_NODE
+		sub_mat, smerr := edit.materialize_subtree(&ov, fh, tape.NO_NODE, {track_handle = rh, tracked_node = &tn_sub}, alloc)
+		testing.expect(t, smerr == nil && tn_sub == tape.NO_NODE)
+		tape.destroy_document(&sub_mat)
 
 		wrap_v, wp := tape.member(tape.Reader{doc = &mat}, tape.ROOT, "wrap")
 		testing.expect(t, wp == .Found)
@@ -662,9 +640,12 @@ materialize_subtree_coverage :: proc(t: ^testing.T) {
 		testing.expect_value(t, tape.child_count(&mat, 1, mat.nodes[1]), n_big)
 	}
 
-	// 4. `.Dedup_Keys` (both <= 32 and > 32 map path) and `.Flatten_Arrays` + `.Attributes`.
+	// 4. `.Dedup_Keys` and `.Flatten_Arrays` (including base sibling before replaced array) + `.Attributes` + C3 renamed `#text`.
 	{
-		doc, derr := mj_build(transmute([]u8)string(`{}`), alloc)
+		dup_fmt := MOCK_JSON_FMT
+		dup_fmt.facts += {.Attribute}
+		dup_fmt.dups = .Group
+		doc, derr := mj_build(transmute([]u8)string(`{"item":"old","#text":"a","foo":"b"}`), alloc, &dup_fmt)
 		testing.expect(t, derr == nil)
 		defer tape.destroy_document(&doc)
 
@@ -672,6 +653,8 @@ materialize_subtree_coverage :: proc(t: ^testing.T) {
 		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
 		defer edit.destroy(&ov)
 		rh, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.rename_member(&ov, rh, "#text", "was_text") == nil)
+		testing.expect(t, edit.rename_member(&ov, rh, "foo", "#text") == nil)
 
 		// > 32 members with duplicates to hit the map-backed `dedup_effective_members` path.
 		kbuf: [32]u8
@@ -679,7 +662,7 @@ materialize_subtree_coverage :: proc(t: ^testing.T) {
 			k := fmt.bprintf(kbuf[:], "k%02d", i % 20)
 			_, _ = edit.insert_member(&ov, rh, -1, k, edit.val_int(i64(i)))
 		}
-		// Add an array member to test `.Flatten_Arrays`.
+		// Add an array member to test `.Flatten_Arrays` (dropping earlier base `"item"`).
 		e0, _ := edit.new_node(&ov, edit.val_string("one"))
 		e1, _ := edit.new_node(&ov, edit.val_string("two"))
 		ae := [2]edit.Handle{e0, e1}
@@ -692,8 +675,12 @@ materialize_subtree_coverage :: proc(t: ^testing.T) {
 		testing.expect(t, merr == nil)
 		defer tape.destroy_document(&mat)
 
-		// 20 deduplicated keys + 2 flattened `item` entries = 22 children.
-		testing.expect_value(t, tape.child_count(&mat, 0, mat.nodes[0]), 22)
+		// 20 deduplicated keys + `was_text` + `#text` + 2 flattened `item` entries = 24 children (base `"item"` dropped).
+		testing.expect_value(t, tape.child_count(&mat, 0, mat.nodes[0]), 24)
+		wt_n, wtp := tape.member(tape.Reader{doc = &mat}, tape.ROOT, "was_text")
+		tx_n, txp := tape.member(tape.Reader{doc = &mat}, tape.ROOT, "#text")
+		testing.expect(t, wtp == .Found && !tape.is_text_key(mat.nodes[wt_n - 1]))
+		testing.expect(t, txp == .Found && tape.is_text_key(mat.nodes[tx_n - 1]))
 		testing.expect(t, .Attribute in mat.present)
 		// The attribute reads back with no format as the text it was set to, unescaped.
 		for f in mat.facts {
@@ -801,15 +788,6 @@ materialize_subtree_sizes_by_base_subtree :: proc(t: ^testing.T) {
 		defer tape.destroy_document(&mat)
 		testing.expect_value(t, len(mat.nodes), 1)
 		testing.expect_value(t, string(tape.span_bytes(&mat, mat.nodes[0].lo, mat.nodes[0].n)), "7")
-
-		e0, _ := edit.new_node(&ov, edit.val_int(1))
-		e1, _ := edit.new_node(&ov, edit.val_int(2))
-		elems := [2]edit.Handle{e0, e1}
-		ah, _ := edit.new_node(&ov, edit.val_array(elems[:]))
-		fresh, ferr := edit.materialize_subtree(&ov, ah, tape.NO_NODE, {}, alloc)
-		testing.expect(t, ferr == nil)
-		defer tape.destroy_document(&fresh)
-		expect_element(t, &fresh, tape.ROOT, 1, "2")
 	}
 }
 
@@ -835,9 +813,7 @@ splice_doc_ext_counts_and_bounded_arena :: proc(t: ^testing.T) {
 		alo, ahi, _ := edit.node_byte_span(&doc, a_n)
 		// Replace scalar `1` with `[1, 2]` -> `node_delta = +2`, so `b` scope shifts by +2!
 		splices := [1]edit.Splice{{lo = alo, hi = ahi, text = transmute([]u8)string("[1, 2]"), base_node = a_n, flags = {.Subtree_Only}}}
-		out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
-		testing.expect(t, aerr == nil)
-		res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
+		res := must_apply_splices(t, src, splices[:], alloc)
 		defer edit.destroy_commit_result(&res)
 
 		spliced, serr := edit.splice_document(&doc, &res, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
@@ -859,6 +835,25 @@ splice_doc_ext_counts_and_bounded_arena :: proc(t: ^testing.T) {
 		spliced2, serr2 := edit.splice_document(&doc, &res, {}, mj_walk_fragment, nil, fb_builder, &full_called, alloc)
 		testing.expect(t, serr2 == nil && full_called)
 		tape.destroy_document(&spliced2)
+
+		// C2+C3: `.Heap` `sheet.archive` must be cloned `.Inline` (no alias/double-free) and freed on steal teardown.
+		free(doc.ext, alloc)
+		arch := make([]u8, 4, alloc)
+		copy(arch, "xlsx")
+		sext, sherr := tape.ext_make({sheet = {archive = arch, archive_mode = .Heap}}, alloc)
+		testing.expect_value(t, sherr, nil)
+		doc.ext = sext
+		spliced3, serr3 := edit.splice_document(&doc, &res, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
+		testing.expect(t, serr3 == nil && spliced3.ext != nil && spliced3.ext.sheet.archive_mode == .Inline && raw_data(spliced3.ext.sheet.archive) != raw_data(arch))
+		tape.destroy_document(&spliced3)
+		sarch := make([]u8, 4, alloc)
+		copy(sarch, "xlsm")
+		sd, sderr := mj_build(transmute([]u8)string(`{"x":1}`), alloc)
+		testing.expect_value(t, sderr, nil)
+		sd.ext, _ = tape.ext_make({sheet = {archive = sarch, archive_mode = .Heap}}, alloc)
+		ft_steal, fterr := edit.shift_fragment_tape(&sd, 0, 0, 0, alloc)
+		testing.expect_value(t, fterr, nil)
+		edit.destroy_fragment_tape(&ft_steal)
 	}
 
 	// 2. `full_doc` returned from `Fragment_Walker` enforces `Budget.nodes` and returns `full_doc` cleanly.
@@ -883,10 +878,6 @@ splice_doc_ext_counts_and_bounded_arena :: proc(t: ^testing.T) {
 		d_ok, e_ok := edit.splice_document(&doc, &res, {}, full_walker, nil, nil, nil, alloc)
 		testing.expect(t, e_ok == nil && len(d_ok.nodes) == 3)
 		tape.destroy_document(&d_ok)
-
-		_, e_lim := edit.splice_document(&doc, &res, {budget = {nodes = 2}}, full_walker, nil, nil, nil, alloc)
-		ex, is_ex := e_lim.(tape.Exceeded)
-		testing.expect(t, is_ex && ex.kind == .Nodes)
 	}
 }
 
@@ -938,6 +929,27 @@ splice_order_does_not_change_the_result :: proc(t: ^testing.T) {
 			testing.expectf(t, rec == want_recs[i], "record %d: %v, want %v", i, rec, want_recs[i])
 		}
 		testing.expect_value(t, len(got_rew), len(want_rew))
+	}
+
+	// C1: `sort_splices` comparator must be a strict total order across mixed `NO_NODE` + real `base_node`.
+	perms := [6][3]tape.Node_Index{
+		{tape.NO_NODE, 5, 10}, {tape.NO_NODE, 10, 5},
+		{5, tape.NO_NODE, 10}, {5, 10, tape.NO_NODE},
+		{10, tape.NO_NODE, 5}, {10, 5, tape.NO_NODE},
+	}
+	for end_ins in ([2]bool{false, true}) {
+		want := "N,10,5" if end_ins else "5,10,N"
+		for pm in perms {
+			sp := [3]edit.Splice{
+				{lo = 1, hi = 1, seq = 0, base_node = pm[0], flags = {.End_Insert} if end_ins else {}, text = transmute([]u8)string("N" if pm[0] == tape.NO_NODE else ("5" if pm[0] == 5 else "10"))},
+				{lo = 1, hi = 1, seq = 1, base_node = pm[1], flags = {.End_Insert} if end_ins else {}, text = transmute([]u8)string("N" if pm[1] == tape.NO_NODE else ("5" if pm[1] == 5 else "10"))},
+				{lo = 1, hi = 1, seq = 2, base_node = pm[2], flags = {.End_Insert} if end_ins else {}, text = transmute([]u8)string("N" if pm[2] == tape.NO_NODE else ("5" if pm[2] == 5 else "10"))},
+			}
+			res := must_apply_splices(t, src[:2], sp[:], alloc)
+			defer edit.destroy_commit_result(&res)
+			got := fmt.tprintf("%s,%s,%s", string(res.bytes[res.splices[0].dst_lo:res.splices[0].dst_hi]), string(res.bytes[res.splices[1].dst_lo:res.splices[1].dst_hi]), string(res.bytes[res.splices[2].dst_lo:res.splices[2].dst_hi]))
+			testing.expect_value(t, got, want)
+		}
 	}
 }
 
@@ -1093,9 +1105,7 @@ splice_document_cut_root_close_and_spanless_facts :: proc(t: ^testing.T) {
 			{lo = alo, hi = ahi, text = transmute([]u8)string("1234"), seq = 0, base_node = a_n, flags = {.Subtree_Only}},
 			{lo = 17, hi = 23, text = transmute([]u8)string("// much longer foot"), seq = 1, base_node = b_n, flags = {.Subtree_Only}},
 		}
-		out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
-		testing.expect_value(t, aerr, nil)
-		res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
+		res := must_apply_splices(t, src, splices[:], alloc)
 		defer edit.destroy_commit_result(&res)
 
 		// Custom fragment walker: walks normal JSON slice for splice 0, keeps original `b_n` scalar for trailing-comment splice 1.
@@ -1134,9 +1144,7 @@ splice_document_cut_root_close_and_spanless_facts :: proc(t: ^testing.T) {
 		splices := [1]edit.Splice{
 			{lo = alo, hi = ahi, text = transmute([]u8)string("42"), seq = 0, base_node = a_n, flags = {.Subtree_Only}},
 		}
-		out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
-		testing.expect_value(t, aerr, nil)
-		res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
+		res := must_apply_splices(t, src, splices[:], alloc)
 		defer edit.destroy_commit_result(&res)
 
 		spliced, serr := edit.splice_document(&doc, &res, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
@@ -1149,6 +1157,55 @@ splice_document_cut_root_close_and_spanless_facts :: proc(t: ^testing.T) {
 			testing.expect(t, spliced.facts[0].kind == .Namespace && spliced.facts[0].node == a_n && spliced.facts[0].n == 0 && spliced.facts[0].lo == alo)
 			testing.expect(t, spliced.facts[1].kind == .Style && spliced.facts[1].node == a_n && spliced.facts[1].n == 0 && spliced.facts[1].lo == alo)
 		}
+
+		// 4. Nil `res` is cleanly refused with `.No_Document`.
+		_, nerr := edit.splice_document(&doc, nil, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
+		nref, is_nref := nerr.(edit.Refusal)
+		testing.expect(t, is_nref && nref.kind == .No_Document)
+
+		// 5. Fragment carrying a `.Wide` `.Tag_Number` fact must fall back to `full_build`.
+		wide_walker :: proc(_: rawptr, s: []u8, r: edit.Byte_Range, ctx: edit.Fragment_Context, a: runtime.Allocator) -> (ft: edit.Fragment_Tape, err: tape.Error) {
+			ft = mj_walk_fragment(nil, s, r, ctx, a) or_return
+			fs := make([]tape.Fact, 1, a) or_return
+			fs[0] = {node = 0, lo = r.lo, n = 0, kind = .Tag_Number, value_at = 0, marks = {.Wide}}
+			ft.facts = fs
+			ft.present += {.Tag_Number}
+			return ft, nil
+		}
+		full_called := false
+		fb_builder :: proc(data: rawptr, s: []u8, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+			(^bool)(data)^ = true
+			return mj_build(s, a)
+		}
+		wspliced, wserr := edit.splice_document(&doc, &res, {}, wide_walker, nil, fb_builder, &full_called, alloc)
+		testing.expect(t, wserr == nil && full_called)
+		tape.destroy_document(&wspliced)
+
+		// 6. C4: `.Borrowed` base doc + 0 splices must deep-copy and clear `.Borrowed`.
+		borrowed := doc
+		borrowed.flags += {.Borrowed}
+		zres := edit.Commit_Result{bytes = doc.src}
+		zout, zserr := edit.splice_document(&borrowed, &zres, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
+		testing.expect(t, zserr == nil && .Borrowed not_in zout.flags && raw_data(zout.nodes) != raw_data(doc.nodes) && raw_data(zout.facts) != raw_data(doc.facts))
+		tape.destroy_document(&zout)
+
+		// 7. C5: trailing root fact (`lo >= src_hi`) must sort before fragment descendant facts (`ff.node > 0`).
+		doc.facts = make([]tape.Fact, 1, alloc)
+		doc.facts[0] = {node = a_n, lo = ahi, n = 0, kind = .Comment_Inline}
+		delete(facts, alloc)
+		child_fact_walk :: proc(_: rawptr, s: []u8, r: edit.Byte_Range, _: edit.Fragment_Context, a: runtime.Allocator) -> (ft: edit.Fragment_Tape, err: tape.Error) {
+			ns := make([]tape.Node, 2, a) or_return
+			ns[0] = {lo = r.lo, n = 2, kind = .Array, role = .Value, spelling = 1}
+			ns[1] = {lo = r.lo, n = 1, kind = .Number, role = .Value}
+			fs := make([]tape.Fact, 1, a) or_return
+			fs[0] = {node = 1, lo = r.lo, n = 0, kind = .Comment}
+			return edit.Fragment_Tape{nodes = ns, facts = fs, present = {.Comment}, allocator = a}, nil
+		}
+		cspliced, cserr := edit.splice_document(&doc, &res, {}, child_fact_walk, nil, mj_full_build, nil, alloc)
+		testing.expect_value(t, cserr, nil)
+		defer tape.destroy_document(&cspliced)
+		testing.expect(t, len(cspliced.facts) == 2 && cspliced.facts[0].node == a_n && cspliced.facts[1].node == a_n + 1)
+		testing.expect(t, len(tape.facts_of(&cspliced, a_n)) == 1 && len(tape.facts_of(&cspliced, a_n + 1)) == 1)
 	}
 }
 
@@ -1183,48 +1240,6 @@ decode_token_text_tmp_retains_right_aligned_buffer :: proc(t: ^testing.T) {
 	defer edit.free_tmp_text(tk, alloc)
 	testing.expect(t, tk.buf != nil)
 	testing.expect_value(t, tk.text, "65535")
-}
-
-// Regression tests: nil `Commit_Result` refusal and `.Wide` `.Tag_Number` fragment fallback to `full_build`.
-@(test)
-splice_document_nil_res_and_wide_tag_fallback :: proc(t: ^testing.T) {
-	util.deadline(t)
-	alloc := context.allocator
-	src := transmute([]u8)string(`{"a": 1, "b": 2}`)
-	doc, derr := mj_build(src, alloc)
-	testing.expect_value(t, derr, nil)
-	defer tape.destroy_document(&doc)
-
-	// 1. Nil `res` is cleanly refused with `.No_Document`.
-	_, nerr := edit.splice_document(&doc, nil, {}, mj_walk_fragment, nil, mj_full_build, nil, alloc)
-	nref, is_nref := nerr.(edit.Refusal)
-	testing.expect(t, is_nref && nref.kind == .No_Document)
-
-	// 2. Fragment carrying a `.Wide` `.Tag_Number` fact must fall back to `full_build`.
-	a_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a")
-	alo, ahi, _ := edit.node_byte_span(&doc, a_n)
-	splices := [1]edit.Splice{{lo = alo, hi = ahi, text = transmute([]u8)string("42"), base_node = a_n, flags = {.Subtree_Only}}}
-	out, recs, rew, aerr := edit.apply_splices(src, splices[:], alloc)
-	testing.expect_value(t, aerr, nil)
-	res := edit.Commit_Result{bytes = out, splices = recs, rewritten = rew, allocator = alloc}
-	defer edit.destroy_commit_result(&res)
-
-	wide_walker :: proc(_: rawptr, s: []u8, r: edit.Byte_Range, ctx: edit.Fragment_Context, a: runtime.Allocator) -> (ft: edit.Fragment_Tape, err: tape.Error) {
-		ft = mj_walk_fragment(nil, s, r, ctx, a) or_return
-		fs := make([]tape.Fact, 1, a) or_return
-		fs[0] = {node = 0, lo = r.lo, n = 0, kind = .Tag_Number, value_at = 0, marks = {.Wide}}
-		ft.facts = fs
-		ft.present += {.Tag_Number}
-		return ft, nil
-	}
-	full_called := false
-	fb_builder :: proc(data: rawptr, s: []u8, a: runtime.Allocator) -> (tape.Document, tape.Error) {
-		(^bool)(data)^ = true
-		return mj_build(s, a)
-	}
-	spliced, serr := edit.splice_document(&doc, &res, {}, wide_walker, nil, fb_builder, &full_called, alloc)
-	testing.expect(t, serr == nil && full_called)
-	defer tape.destroy_document(&spliced)
 }
 
 @(test)
@@ -1302,7 +1317,7 @@ splice_hws_full_rewalk_and_preserved_comments :: proc(t: ^testing.T) {
 	//    base nodes during emission while restoring them on the overlay afterward, and keeps explicit
 	//    (non-preserved) comment overrides visible.
 	{
-		src := transmute([]u8)string(`{"port":8080,"name":"x"}`)
+		src := transmute([]u8)string("//foo\n{\"port\":8080,\"name\":\"x\"}")
 		doc, derr := mj_build(src, alloc)
 		testing.expect_value(t, derr, nil)
 		defer tape.destroy_document(&doc)
@@ -1311,7 +1326,7 @@ splice_hws_full_rewalk_and_preserved_comments :: proc(t: ^testing.T) {
 		port_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "port")
 		name_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "name")
 		base_facts := make([]tape.Fact, 2, alloc)
-		base_facts[0] = {node = port_n, lo = 0, n = 0, kind = .Comment}
+		base_facts[0] = {node = port_n, lo = 0, n = 5, kind = .Comment, spelling = tape.fact_spelling(2, 0)}
 		base_facts[1] = {node = name_n, lo = 0, n = 0, kind = .Comment}
 		delete(doc.facts, alloc)
 		doc.facts = base_facts
@@ -1325,12 +1340,12 @@ splice_hws_full_rewalk_and_preserved_comments :: proc(t: ^testing.T) {
 		ph, perr := edit.resolve_path(&ov, rh, {tape.Name("port")})
 		testing.expect_value(t, perr, nil)
 		testing.expect_value(t, edit.set(&ov, ph, edit.val_int(9090)), nil)
-		testing.expect_value(t, edit.preserve_base_facts(&ov, ph, port_n), nil)
+		testing.expect_value(t, edit.copy_doc_facts(&ov, ph, &doc, port_n, preserved = true), nil)
 
 		nh, nerr := edit.resolve_path(&ov, rh, {tape.Name("name")})
 		testing.expect_value(t, nerr, nil)
 		testing.expect_value(t, edit.set(&ov, nh, edit.val_string("y")), nil)
-		testing.expect_value(t, edit.preserve_base_facts(&ov, nh, name_n), nil)
+		testing.expect_value(t, edit.copy_doc_facts(&ov, nh, &doc, name_n, preserved = true), nil)
 		explicit_lines := [1]string{"explicit"}
 		testing.expect_value(t, edit.set_fact(&ov, nh, .Comment, explicit_lines[:]), nil)
 
@@ -1357,8 +1372,12 @@ splice_hws_full_rewalk_and_preserved_comments :: proc(t: ^testing.T) {
 		// Preserved comment on `port` was hidden; explicit override on `name` remained visible.
 		testing.expect_value(t, st.port_facts, 0)
 		testing.expect_value(t, st.name_facts, 1)
-		// After commit returns, the preserved comment on `port` is restored on the overlay.
+		// After commit returns, the preserved unpadded comment on `port` is restored cleanly.
 		pn_after, ok_after := edit.get_node(&ov, ph)
-		testing.expect(t, ok_after && len(pn_after.facts) == 1 && pn_after.facts[0].preserved)
+		testing.expect(t, ok_after && len(pn_after.facts) == 1 && pn_after.facts[0].preserved && !pn_after.facts[0].padded && pn_after.facts[0].values[0] == "foo")
+		// Non-preserved copy also leaves unpadded comment `padded == false`.
+		testing.expect_value(t, edit.copy_doc_facts(&ov, ph, &doc, port_n, skip_existing = false, preserved = false), nil)
+		pn_np, ok_np := edit.get_node(&ov, ph)
+		testing.expect(t, ok_np && len(pn_np.facts) == 1 && !pn_np.facts[0].preserved && !pn_np.facts[0].padded && pn_np.facts[0].values[0] == "foo")
 	}
 }

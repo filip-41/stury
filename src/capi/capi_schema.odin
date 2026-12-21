@@ -22,7 +22,7 @@ STURY_SCHEMA_DTD  :: u32(3)
 
 @(private = "file")
 err_from_ddl_compile :: proc(a: ^Arena, derr: ddl_pkg.Error) -> Err {
-	at := derr.offset if (derr.line > 0 || derr.offset > 0) else tape.NO_BYTE
+	at := u64(derr.offset) if (derr.line > 0 || derr.offset > 0) else tape.NO_BYTE
 	if derr.kind == .No_Memory {
 		return err_static(.No_Memory, "out of memory")
 	}

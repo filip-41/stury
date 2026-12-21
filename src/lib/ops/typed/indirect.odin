@@ -44,7 +44,7 @@ indirect :: #force_no_inline proc "contextless" (h: ^Reader, s: hook.Regs, t: ta
 		return positional(h, s, t, number, CELLS)
 	}
 	dest := uintptr(s.c) + uintptr(rec.offset)
-	if t.kind == .Bytes && byte_list(rec) {
+	if t.kind == .Bytes && (rec.kind == .Slice || rec.kind == .Dynamic) && element_of(rec).kind == .U8 {
 		if !store_bytes(h, t, rec, dest) {
 			return refuse_memory(h, s, t)
 		}
@@ -205,12 +205,8 @@ positional :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, $numb
 	}
 	seen_set(f, uint(i))
 	member := &([^]Record)(owner.first)[i]
-	sp, outer := h.sp, h.outer
-	if outer == nil {
-		h.outer = &s
-	}
-	inner, action := reader_hook(h, {NO_LIMIT, u64(uintptr(member)) + size_of(Record), s.c}, t, number, CELLS)
-	h.outer = outer
+	sp := h.sp
+	inner, action := call_inner(h, &s, {NO_LIMIT, u64(uintptr(member)) + size_of(Record), s.c}, t, number, CELLS)
 	if .Dead in h.flags {
 		return inner, action
 	}
@@ -225,7 +221,6 @@ positional :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, $numb
 	return s, action
 }
 
-// Snapshots a pre-existing target map before opening it and returns the frame's initial `seen` flag (`1` if non-empty).
 @(private = "file")
 open_target_map :: proc "contextless" (h: ^Reader, dest: uintptr, info: ^runtime.Map_Info) -> (seen: u64, ok: bool) {
 	raw := (^runtime.Raw_Map)(dest)
@@ -233,6 +228,17 @@ open_target_map :: proc "contextless" (h: ^Reader, dest: uintptr, info: ^runtime
 		return 0, false
 	}
 	return u64(raw.len != 0), true
+}
+
+@(private = "file")
+call_inner :: #force_inline proc "contextless" (h: ^Reader, outer_regs: ^hook.Regs, inner_regs: hook.Regs, t: tape.Token, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number, $CELLS: bool) -> (hook.Regs, hook.Action) {
+	outer := h.outer
+	if outer == nil {
+		h.outer = outer_regs
+	}
+	inner, action := reader_hook(h, inner_regs, t, number, CELLS)
+	h.outer = outer
+	return inner, action
 }
 
 // The detail of a value of the wrong kind for a hot record kind that fell through to `indirect`.
@@ -330,12 +336,8 @@ wrapped :: proc "contextless" (h: ^Reader, s: hook.Regs, t: tape.Token, rec: ^Re
 			tag = want_tag
 		}
 	}
-	sp, outer := h.sp, h.outer
-	if outer == nil {
-		h.outer = &s
-	}
-	inner, action := reader_hook(h, {NO_LIMIT, u64(uintptr(first)), u64(target)}, t, number, CELLS)
-	h.outer = outer
+	sp := h.sp
+	inner, action := call_inner(h, &s, {NO_LIMIT, u64(uintptr(first)), u64(target)}, t, number, CELLS)
 	if .Dead in h.flags {
 		// The element was refused whole, so a pointer made for it is taken back, as a list does not count its place.
 		if made {
@@ -400,7 +402,7 @@ store_union_scalar :: #force_no_inline proc "contextless" (h: ^Reader, t: tape.T
 		if t.spelling & tape.SPELLING_DECODE == 0 {
 			if h.borrow {
 				(^runtime.Raw_String)(dest)^ = {h.base[t.lo:], int(t.n)}
-			} else if !copy_span(h, dest, t.lo, t.n) {
+			} else if !copy_span(h, dest, t.lo, int(t.n)) {
 				return false
 			}
 		} else if _, ok := store_text(h, t, dest, false); !ok {

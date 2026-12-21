@@ -4,57 +4,45 @@ package rules
 import "base:runtime"
 import "core:math"
 import "core:slice"
-import "core:strings"
 
 // Iteratively frees all heap storage owned by a cloned `Value` (`string`, `Bytes`, `Number_Text`, `[]Value`,
 // `[]Member_Value`) and resets `v^ = nil`. Borrowed `Node_Ref`s are never mutated or freed.
-// Uses `(container, idx)` cursor frames with inline scalar cleanup and last-child tail descent,
-// so wide containers of any size allocate nothing (safe even when `allocator` is out of memory).
+// Zero-alloc for wide containers at depth <= 128; at depth > 128 under OOM, `overflow` append failure drops and
+// leaks nested subtrees.
 value_destroy :: proc(v: ^Value, allocator := context.allocator) {
-	value_destroy_mode(v, allocator, true)
-}
-
-@(private = "file")
-value_destroy_mode :: proc(v: ^Value, allocator: runtime.Allocator, free_strings: bool) {
 	if v == nil { return }
 	#partial switch x in v^ {
 	case nil, Null, bool, i64, u64, f64, Node_Ref:
 		v^ = nil
 		return
 	case string:
-		if free_strings { delete(x, allocator) }
+		delete(x, allocator)
 		v^ = nil
 		return
 	case Bytes:
-		if free_strings { delete(([]u8)(x), allocator) }
+		delete(([]u8)(x), allocator)
 		v^ = nil
 		return
 	case Number_Text:
-		if free_strings { delete(x.text, allocator) }
+		delete(x.text, allocator)
 		v^ = nil
 		return
 	}
 
-	Destroy_Kind :: enum u8 { Array, Object }
 	Destroy_Frame :: struct {
-		u:    struct #raw_union {
-			arr: []Value,
-			obj: []Member_Value,
-		},
-		idx:  int,
-		kind: Destroy_Kind,
+		container: union { []Value, []Member_Value },
+		idx:       int,
 	}
 
 	make_frame :: #force_inline proc "contextless" (val: Value) -> (fr: Destroy_Frame, is_container: bool) {
 		#partial switch x in val {
-		case []Value:        return Destroy_Frame{kind = .Array, u = {arr = x}}, true
-		case []Member_Value: return Destroy_Frame{kind = .Object, u = {obj = x}}, true
+		case []Value:        return Destroy_Frame{container = x}, true
+		case []Member_Value: return Destroy_Frame{container = x}, true
 		}
 		return {}, false
 	}
 
-	free_scalar :: #force_inline proc(val: Value, allocator: runtime.Allocator, free_strings: bool) {
-		if !free_strings { return }
+	free_scalar :: #force_inline proc(val: Value, allocator: runtime.Allocator) {
 		#partial switch x in val {
 		case string:      delete(x, allocator)
 		case Bytes:       delete(([]u8)(x), allocator)
@@ -78,34 +66,32 @@ value_destroy_mode :: proc(v: ^Value, allocator: runtime.Allocator, free_strings
 		child_fr: Destroy_Frame
 		have_child := false
 		done := false
-		switch top.kind {
-		case .Array:
-			arr := top.u.arr
-			for top.idx < len(arr) {
-				elem := arr[top.idx]
+		switch c in top.container {
+		case []Value:
+			for top.idx < len(c) {
+				elem := c[top.idx]
 				top.idx += 1
 				if cfr, is_c := make_frame(elem); is_c {
 					child_fr, have_child = cfr, true
 					break
 				}
-				free_scalar(elem, allocator, free_strings)
+				free_scalar(elem, allocator)
 			}
-			done = top.idx >= len(arr)
-			if done { delete(arr, allocator) }
-		case .Object:
-			obj := top.u.obj
-			for top.idx < len(obj) {
-				m := obj[top.idx]
+			done = top.idx >= len(c)
+			if done { delete(c, allocator) }
+		case []Member_Value:
+			for top.idx < len(c) {
+				m := c[top.idx]
 				top.idx += 1
-				if free_strings { delete(m.key, allocator) }
+				delete(m.key, allocator)
 				if cfr, is_c := make_frame(m.value); is_c {
 					child_fr, have_child = cfr, true
 					break
 				}
-				free_scalar(m.value, allocator, free_strings)
+				free_scalar(m.value, allocator)
 			}
-			done = top.idx >= len(obj)
-			if done { delete(obj, allocator) }
+			done = top.idx >= len(c)
+			if done { delete(c, allocator) }
 		}
 		if have_child {
 			if done {
@@ -124,14 +110,6 @@ value_destroy_mode :: proc(v: ^Value, allocator: runtime.Allocator, free_strings
 }
 
 @(private = "file", require_results)
-clone_str_checked :: #force_inline proc(s: string, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
-	if len(s) == 0 { return "", nil }
-	cp, err := strings.clone(s, allocator)
-	if err != nil || len(cp) < len(s) { return "", .Out_Of_Memory }
-	return cp, nil
-}
-
-@(private = "file", require_results)
 clone_bytes_checked :: #force_inline proc(b: []u8, allocator: runtime.Allocator) -> ([]u8, runtime.Allocator_Error) {
 	if len(b) == 0 { return nil, nil }
 	cp, err := slice.clone(b, allocator)
@@ -140,35 +118,33 @@ clone_bytes_checked :: #force_inline proc(b: []u8, allocator: runtime.Allocator)
 }
 
 @(private = "file", require_results)
-make_slice_checked :: #force_inline proc($T: typeid, n: int, allocator: runtime.Allocator) -> ([]T, runtime.Allocator_Error) {
-	if n == 0 { return nil, nil }
-	out, err := make([]T, n, allocator)
-	if err != nil || len(out) < n { return nil, .Out_Of_Memory }
-	return out, nil
+clone_scalar :: #force_inline proc(v: Value, allocator: runtime.Allocator) -> (out: Value, is_scalar: bool, err: runtime.Allocator_Error) {
+	#partial switch x in v {
+	case nil:
+		return nil, true, nil
+	case Null, bool, i64, u64, f64:
+		return x, true, nil
+	case string:
+		cp, cerr := clone_str_checked(x, allocator)
+		return cp, true, cerr
+	case Bytes:
+		cp, cerr := clone_bytes_checked(([]u8)(x), allocator)
+		return Bytes(cp), true, cerr
+	case Number_Text:
+		cp, cerr := clone_str_checked(x.text, allocator)
+		return Number_Text{text = cp}, true, cerr
+	}
+	return nil, false, nil
 }
 
 // Iteratively deep-clones `v` into `allocator`, materializing any `Node_Ref` (honoring `doc.format.dups`, including
-// XML `.Group` virtual arrays) into self-contained programmatic values. On OOM, frees all partial allocations in
-// `allocator` and returns `.Out_Of_Memory`.
+// XML `.Group` virtual arrays) into self-contained programmatic values. Uses `scratch` for traversal stacks and
+// temporary tape decode/collection buffers. On OOM, frees all partial allocations in `allocator` and returns
+// `.Out_Of_Memory`.
 @(require_results)
-clone_value :: proc(v: Value, allocator := context.allocator, scratch := context.allocator, copy_strings := true) -> (out: Value, err: runtime.Allocator_Error) {
-	// Fast path for non-container programmatic scalars.
-	#partial switch x in v {
-	case nil:
-		return nil, nil
-	case Null, bool, i64, u64, f64:
-		return x, nil
-	case string:
-		if !copy_strings || len(x) == 0 { return x, nil }
-		return clone_str_checked(x, allocator)
-	case Bytes:
-		if !copy_strings || len(x) == 0 { return x if !copy_strings else Bytes(nil), nil }
-		cp := clone_bytes_checked(([]u8)(x), allocator) or_return
-		return Bytes(cp), nil
-	case Number_Text:
-		if !copy_strings || len(x.text) == 0 { return x if !copy_strings else Number_Text{}, nil }
-		cp := clone_str_checked(x.text, allocator) or_return
-		return Number_Text{text = cp}, nil
+clone_value :: proc(v: Value, allocator := context.allocator, scratch := context.allocator) -> (out: Value, err: runtime.Allocator_Error) {
+	if sv, is_s, serr := clone_scalar(v, allocator); is_s {
+		return sv, serr
 	}
 
 	Frame :: struct {
@@ -189,7 +165,7 @@ clone_value :: proc(v: Value, allocator := context.allocator, scratch := context
 		for &fr in heap_stack { delete(fr.group) }
 		delete(heap_stack)
 		if err != nil {
-			value_destroy_mode(&root_out, allocator, copy_strings)
+			value_destroy(&root_out, allocator)
 		}
 	}
 
@@ -208,31 +184,13 @@ clone_value :: proc(v: Value, allocator := context.allocator, scratch := context
 		}
 		cur_group = fr.group
 
-		switch x in fr.src {
-		case nil:
-			fr.dst^ = nil
-		case Null, bool, i64, u64, f64:
-			fr.dst^ = x
-		case string:
-			if !copy_strings || len(x) == 0 {
-				fr.dst^ = x if !copy_strings else ""
-			} else {
-				fr.dst^ = clone_str_checked(x, allocator) or_return
-			}
-		case Bytes:
-			if !copy_strings || len(x) == 0 {
-				fr.dst^ = x if !copy_strings else Bytes(nil)
-			} else {
-				cp := clone_bytes_checked(([]u8)(x), allocator) or_return
-				fr.dst^ = Bytes(cp)
-			}
-		case Number_Text:
-			if !copy_strings || len(x.text) == 0 {
-				fr.dst^ = x if !copy_strings else Number_Text{}
-			} else {
-				cp := clone_str_checked(x.text, allocator) or_return
-				fr.dst^ = Number_Text{text = cp}
-			}
+		if sv, is_s, serr := clone_scalar(fr.src, allocator); is_s {
+			if serr != nil { return nil, serr }
+			fr.dst^ = sv
+			continue
+		}
+
+		#partial switch x in fr.src {
 		case []Value:
 			if len(x) == 0 {
 				fr.dst^ = ([]Value)(nil)
@@ -241,7 +199,12 @@ clone_value :: proc(v: Value, allocator := context.allocator, scratch := context
 			arr := make_slice_checked(Value, len(x), allocator) or_return
 			fr.dst^ = arr
 			for i := len(x) - 1; i >= 0; i -= 1 {
-				stack_push(&inline_buf, &sp, &heap_stack, Frame{src = x[i], dst = &arr[i]}) or_return
+				if sv, is_s, serr := clone_scalar(x[i], allocator); is_s {
+					if serr != nil { return nil, serr }
+					arr[i] = sv
+				} else {
+					stack_push(&inline_buf, &sp, &heap_stack, Frame{src = x[i], dst = &arr[i]}) or_return
+				}
 			}
 		case []Member_Value:
 			if len(x) == 0 {
@@ -251,14 +214,17 @@ clone_value :: proc(v: Value, allocator := context.allocator, scratch := context
 			obj := make_slice_checked(Member_Value, len(x), allocator) or_return
 			fr.dst^ = obj
 			for m, i in x {
-				if !copy_strings {
-					obj[i].key = m.key
-				} else if len(m.key) > 0 {
+				if len(m.key) > 0 {
 					obj[i].key = clone_str_checked(m.key, allocator) or_return
 				}
 			}
 			for i := len(x) - 1; i >= 0; i -= 1 {
-				stack_push(&inline_buf, &sp, &heap_stack, Frame{src = x[i].value, dst = &obj[i].value}) or_return
+				if sv, is_s, serr := clone_scalar(x[i].value, allocator); is_s {
+					if serr != nil { return nil, serr }
+					obj[i].value = sv
+				} else {
+					stack_push(&inline_buf, &sp, &heap_stack, Frame{src = x[i].value, dst = &obj[i].value}) or_return
+				}
 			}
 		case Node_Ref:
 			switch value_kind(x) {
@@ -327,16 +293,22 @@ clone_value :: proc(v: Value, allocator := context.allocator, scratch := context
 				}
 				fr.dst^ = arr
 				for i := len(elems) - 1; i >= 0; i -= 1 {
-					if perr := stack_push(&inline_buf, &sp, &heap_stack, Frame{src = elems[i], dst = &arr[i]}); perr != nil {
+					if sv, is_s, serr := clone_scalar(elems[i], allocator); is_s {
+						if serr != nil {
+							if owned { delete(elems, scratch) }
+							return nil, serr
+						}
+						arr[i] = sv
+					} else if perr := stack_push(&inline_buf, &sp, &heap_stack, Frame{src = elems[i], dst = &arr[i]}); perr != nil {
 						if owned { delete(elems, scratch) }
 						return nil, .Out_Of_Memory
 					}
 				}
 				if owned { delete(elems, scratch) }
 			case .Object:
-				members, ok := collect_object(x, .Default, scratch)
-				if !ok { return nil, .Out_Of_Memory }
-				if len(members) == 0 {
+				members, mst := collect_object(x, .Default, scratch)
+				if mst == .Out_Of_Memory { return nil, .Out_Of_Memory }
+				if mst != .Ok || len(members) == 0 {
 					free_members(members, scratch)
 					fr.dst^ = ([]Member_Value)(nil)
 					continue
@@ -358,11 +330,18 @@ clone_value :: proc(v: Value, allocator := context.allocator, scratch := context
 					}
 				}
 				for i := len(members) - 1; i >= 0; i -= 1 {
-					if perr := stack_push(&inline_buf, &sp, &heap_stack, Frame{src = members[i].val, dst = &obj[i].value, group = members[i].group}); perr != nil {
+					if sv, is_s, serr := clone_scalar(members[i].val, allocator); is_s {
+						if serr != nil {
+							free_members(members, scratch)
+							return nil, serr
+						}
+						obj[i].value = sv
+					} else if perr := stack_push(&inline_buf, &sp, &heap_stack, Frame{src = members[i].val, dst = &obj[i].value, group = members[i].group}); perr != nil {
 						free_members(members, scratch)
 						return nil, .Out_Of_Memory
+					} else {
+						members[i].group = nil
 					}
-					members[i].group = nil
 				}
 				free_members(members, scratch)
 			}

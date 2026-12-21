@@ -25,6 +25,13 @@ HEX_NIBBLE: [256]u8 = {
 	'a' = 10, 'b' = 11, 'c' = 12, 'd' = 13, 'e' = 14, 'f' = 15,
 }
 
+// Parses two hex digits `(a, b)` into one byte. `val` is unspecified when `!ok`.
+@(require_results)
+hex_byte :: #force_inline proc "contextless" (a, b: u8) -> (val: u8, ok: bool) {
+	hi, lo := HEX_NIBBLE[a], HEX_NIBBLE[b]
+	return hi << 4 | lo, (hi | lo) & 0xf0 == 0
+}
+
 // Parses four hex digits at `h` (caller ensures 4 readable bytes). `unit` is unspecified when `!ok`.
 @(require_results)
 hex4 :: #force_inline proc "contextless" (h: [^]u8) -> (unit: u32, ok: bool) #no_bounds_check {
@@ -88,8 +95,10 @@ low_surrogate :: #force_inline proc "contextless" (unit: u32) -> bool {
 	return unit - 0xDC00 < 0x400
 }
 
-@(private = "file", rodata)
+@(rodata)
 HEX_LOWER := "0123456789abcdef"
+@(rodata)
+HEX_UPPER := "0123456789ABCDEF"
 
 // Appends an escaped string (JSON/TOML basic string or query normalized-path literal) to `out`,
 // wrapped in `quote` when `emit_quotes` is true.

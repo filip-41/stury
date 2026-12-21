@@ -246,7 +246,7 @@ c_check_shadow :: proc(c: ^Checker, name: string, offset: int) -> bool {
 			c_error(c, .Scope, offset, msg)
 			return false
 		}
-		line, col := line_col_of(c.source, offset)
+		line, col := peg.offset_to_line_col(c.source, offset)
 		append(&c.warnings, Compile_Warning{message = msg, offset = offset, line = line, col = col})
 		return true
 	}
@@ -989,7 +989,7 @@ bind_pattern_depth :: proc(c: ^Checker, pat: ^Pattern, depth: int, is_row: bool)
 		all_ok := true
 		pp := c.pegs[pat.pattern_index].prog
 		if pp != nil {
-			ecaps := peg.entry_captures(pp)
+			ecaps := pp.captures
 			if len(ecaps) > 0 {
 				caps: [dynamic]Pattern_Capture
 				caps.allocator = c.alloc
@@ -1437,7 +1437,7 @@ check_match :: proc(c: ^Checker, e: ^Expr) {
 				if merr != nil || len(msg) == 0 {
 					msg = "match arm pattern binds a new variable rather than matching outer pattern"
 				}
-				line, col := line_col_of(c.source, arm.pattern.offset)
+				line, col := peg.offset_to_line_col(c.source, arm.pattern.offset)
 				append(&c.warnings, Compile_Warning{message = msg, offset = arm.pattern.offset, line = line, col = col})
 			}
 		}

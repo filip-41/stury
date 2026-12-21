@@ -162,7 +162,7 @@ record_frame_concat :: proc "contextless" (r: ^Records, w: ^Walk($S, hook.No_Hoo
 					r.skip_line = false
 				} else {
 					r.pos = n
-					if !window_more(r) {
+					if !tape.window_more(r) {
 						r.skip_line = false
 						r.at = .Done
 					}
@@ -181,7 +181,7 @@ record_frame_concat :: proc "contextless" (r: ^Records, w: ^Walk($S, hook.No_Hoo
 		return
 	}
 	if q == end {
-		if window_more(r) {
+		if tape.window_more(r) {
 			r.pos = u64(intrinsics.ptr_sub(kernel.skip_ws(base[r.pos:], end), base))
 		} else {
 			r.pos, r.at = n, .Done
@@ -265,9 +265,9 @@ frame_child :: #force_inline proc "contextless" (r: ^Records, w: ^Walk($S, hook.
 	if !object {
 		return at, .Done
 	}
-	h: Member_Key
+	h: hook.Member_Key
 	regs: hook.Regs
-	res := key_walk(r, (^Walk(S, Member_Key, LAX, hook.NO_HOOKS_CAPS))(w), at, &h, &regs)
+	res := key_walk(r, (^Walk(S, hook.Member_Key, LAX, hook.NO_HOOKS_CAPS))(w), at, &h, &regs)
 	if u8(res) != hook.WALK_STOPPED {
 		return 0, frame_refused(r, w, place, r.pos, object)
 	}
@@ -295,7 +295,7 @@ frame_pass :: proc(r: ^Records, w: ^Walk($S, hook.No_Hooks, $LAX, hook.NO_HOOKS_
 	}
 	lo := u64(intrinsics.ptr_sub(kernel.skip_ws(base[r.pos:], base[n:]), base))
 	res := record_walk(r, w, lo, base[n:], tape.read_depth(r.opts) - depth, &none, &regs, allocator, &ctx, false, hook.no_hook, r.opts.budget.nodes)
-	if u8(res) != 0 || window_more(r) && u64(res) >> 16 == n {
+	if u8(res) != 0 || tape.window_more(r) && u64(res) >> 16 == n {
 		when LAX {
 			w.steps[0] = left
 		}
@@ -340,7 +340,7 @@ frame_tail :: proc "contextless" (r: ^Records, w: ^Walk($S, hook.No_Hooks, $LAX,
 	if u8(res) != 0 && walk_refused(r, res, S) == .Fault {
 		return .Fault
 	}
-	if window_more(r) {
+	if tape.window_more(r) {
 		r.pos = u64(intrinsics.ptr_sub(kernel.skip_ws(base[r.pos:], end), base))
 		return .Wait
 	}
@@ -367,19 +367,13 @@ frame_refused :: proc "contextless" (r: ^Records, w: ^Walk($S, hook.No_Hooks, $L
 walk_refused :: proc "contextless" (r: ^Records, res: hook.Walk_Result, $S: Spec) -> build.Frame_Step {
 	base := raw_data(r.src)
 	n := u64(len(r.src))
-	if window_more(r) && piece_cut(r.src, res, S) {
+	if tape.window_more(r) && piece_cut(r.src, res, S) {
 		return .Wait
 	}
 	lo := base[r.opts.pieces.from:] if r.opts.pieces != nil else base
 	_, r.err, _ = hook.walk_error(described(res, base, lo, base[n:], S == .Json5), &RULES)
 	r.at = .Done
 	return .Fault
-}
-
-// Whether more bytes follow the window of a text in pieces.
-@(private)
-window_more :: #force_inline proc "contextless" (r: ^Records) -> bool {
-	return r.opts.pieces != nil && !r.opts.pieces.last
 }
 
 // Whether bytes past the window `src` may change the walk's result `res`: a value that ends at the window's end, as a
@@ -438,21 +432,8 @@ element_gap :: #force_inline proc "contextless" (p, end: [^]u8, $S: Spec) -> [^]
 	}
 }
 
-// The hook of the walk that reads a member's key, which keeps the key and stops the walk.
-@(private)
-Member_Key :: struct {
-	protocol: hook.Protocol(hook.NO_HOOKS_CAPS, hook.Unused, hook.Unused, hook.Unused),
-	key:      tape.Token,
-}
-
-#assert(size_of(Walk(.Json5, Member_Key, true, hook.NO_HOOKS_CAPS)) == size_of(Walk(.Json, hook.No_Hooks, true, hook.NO_HOOKS_CAPS)))
-#assert(offset_of(Walk(.Json5, Member_Key, true, hook.NO_HOOKS_CAPS), gaps) == offset_of(Walk(.Json, hook.No_Hooks, true, hook.NO_HOOKS_CAPS), gaps))
-
-@(private)
-member_key_hook :: proc "contextless" (h: ^Member_Key, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
-	h.key = t
-	return s, .Stop
-}
+#assert(size_of(Walk(.Json5, hook.Member_Key, true, hook.NO_HOOKS_CAPS)) == size_of(Walk(.Json, hook.No_Hooks, true, hook.NO_HOOKS_CAPS)))
+#assert(offset_of(Walk(.Json5, hook.Member_Key, true, hook.NO_HOOKS_CAPS), gaps) == offset_of(Walk(.Json, hook.No_Hooks, true, hook.NO_HOOKS_CAPS), gaps))
 
 // The level of the root object, as the walk's states name a container: its depth and its kind bit.
 @(private)
@@ -460,11 +441,11 @@ MEMBER_LEVEL :: u64(1 << 1 | 1)
 
 // Walks the key of the member at `at` for hook `h`, which stops on it, and returns the walk's result.
 @(private)
-key_walk :: proc "contextless" (r: ^Records, w: ^Walk($S, Member_Key, $LAX, $C), at: u64, h: ^Member_Key, regs: ^hook.Regs) -> hook.Walk_Result {
+key_walk :: proc "contextless" (r: ^Records, w: ^Walk($S, hook.Member_Key, $LAX, $C), at: u64, h: ^hook.Member_Key, regs: ^hook.Regs) -> hook.Walk_Result {
 	stack: [2]u32
 	walk_attach_temp(r, w, stack[:], h, regs, tape.read_depth(r.opts), true)
 	w.depth = min(w.limit, WALK_LEVELS)
-	res := enter_member(raw_data(r.src)[at:], raw_data(r.src)[len(r.src):], MEMBER_LEVEL, indent_start(w), w, regs.a, regs.b, regs.c, GAP_OFF, member_key_hook)
+	res := enter_member(raw_data(r.src)[at:], raw_data(r.src)[len(r.src):], MEMBER_LEVEL, indent_start(w), w, regs.a, regs.b, regs.c, GAP_OFF, hook.member_key_hook)
 	walk_detach(w)
 	return res
 }

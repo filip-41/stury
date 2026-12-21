@@ -139,7 +139,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 				}
 				// Repeated keys read as arrays under `.Group`: jq indexes them from 0.
 				if path.same_keys_grouped && seg.same_key_total > 1 {
-					fmt.sbprintf(b, "[%d]", max(seg.same_key_index - 1, 0))
+					fmt.sbprintf(b, "[%d]", seg.same_key_index - 1 if seg.same_key_index > 0 else 0)
 				}
 				started = true
 			case .Index:
@@ -180,7 +180,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 				}
 				// Repeated keys read as arrays under `.Group`: JSONPath indexes them from 0.
 				if path.same_keys_grouped && seg.same_key_total > 1 {
-					fmt.sbprintf(b, "[%d]", max(seg.same_key_index - 1, 0))
+					fmt.sbprintf(b, "[%d]", seg.same_key_index - 1 if seg.same_key_index > 0 else 0)
 				}
 			case .Index:
 				fmt.sbprintf(b, "[%d]", seg.index)
@@ -221,6 +221,9 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 				prev_was_key = false
 			case .Text:
 				strings.write_string(b, "/text()")
+				if seg.same_key_total > 1 {
+					fmt.sbprintf(b, "[%d]", seg.same_key_index)
+				}
 				prev_was_key = false
 			case .Attribute:
 				a := tape.node_path_seg_key(path, seg)

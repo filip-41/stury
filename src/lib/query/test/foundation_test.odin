@@ -48,6 +48,15 @@ plan_need_lattice_and_hint_builders :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(prefixed.paths[0].steps), 2)
 	testing.expect_value(t, prefixed.paths[0].grain, tape.Grain.Whole)
 
+	// G143-F01: per-element `limit` survives non-repeating steps but clears across All/Slice/Descend.
+	lim_need := query.need_prepend(scratch, tape.Name("k"), g_ex)
+	lim_need.paths[0].limit = 1
+	testing.expect_value(t, query.need_prepend(scratch, tape.Name("a"), lim_need).paths[0].limit, 1)
+	for s in ([3]tape.Step{tape.All{}, tape.Slice{hi = 2}, tape.Descend{}}) {
+		testing.expect_value(t, query.need_prepend(scratch, s, lim_need).paths[0].limit, 0)
+	}
+	testing.expect_value(t, query.need_prefix(scratch, pref[:], lim_need).paths[0].limit, 0)
+
 	// need_unwrap_container peels matching object key or array steps.
 	unwrapped_obj := query.need_unwrap_container(scratch, joined, true, "user")
 	testing.expect(t, !unwrapped_obj.whole && unwrapped_obj.facts)
@@ -577,6 +586,10 @@ member_fast_walk_slice_regex_replace_and_to_rfc3339 :: proc(t: ^testing.T) {
 	testing.expect_value(t, s3, query.Status.Ok)
 	defer query.release(h, r3)
 	testing.expect_value(t, query.text_of(r3), "2026-01-01T12:30:00Z")
+
+	r4, s4 := query.to_rfc3339(h, query.text_borrowed("2024-01-01T00:00:00.12345678901234567890"))
+	defer query.release(h, r4)
+	testing.expect(t, s4 == .Ok && query.text_of(r4) == "2024-01-01T00:00:00Z")
 
 	_, bad_str := query.to_rfc3339(h, query.text_borrowed("not-a-date"))
 	testing.expect_value(t, bad_str, query.Status.Error)

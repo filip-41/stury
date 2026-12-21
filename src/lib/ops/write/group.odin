@@ -36,6 +36,8 @@ Group_Result :: struct {
 
 // Rebuilds the subtree at `opts.root` into `Group_Result` with repeated sibling keys grouped into synthetic `.Array`
 // nodes in document order (plus optional single-element wrapping via `opts.wrap_singles` or `opts.pred`).
+// Preconditions: `len(doc.nodes) > 0 && opts.root < len(doc.nodes)` (`Bad_Option{"node"}`) and non-`Tabular_Ext`
+// document (`Bad_Option{"document"}`).
 // Output slices are allocated from `doc_alloc`; temporary state uses `scratch`. On error, no memory is leaked.
 @(require_results)
 group_members :: proc(
@@ -44,18 +46,33 @@ group_members :: proc(
 	doc_alloc: runtime.Allocator,
 	scratch: runtime.Allocator,
 ) -> (res: Group_Result, err: tape.Error) {
+	if doc == nil || len(doc.nodes) == 0 || u64(opts.root) >= u64(len(doc.nodes)) {
+		return {}, tape.Bad_Option{"node"}
+	}
+	if doc.ext != nil {
+		if _, is_tab := doc.ext.format.(tape.Tabular_Ext); is_tab {
+			return {}, tape.Bad_Option{"document"}
+		}
+	}
 	root := opts.root
 	root_end := tape.node_after(doc, root)
 	span_len := int(root_end - root)
 	node_limit := opts.node_limit if opts.node_limit > 0 else u64(tape.NO_NODE) - 1
 	init_cap := min(span_len, int(min(node_limit, u64(max(int)))))
 
-	old_to_new := make([]tape.Node_Index, span_len, scratch) or_return
-	defer delete(old_to_new, scratch)
-	if len(old_to_new) < span_len {
-		return {}, .Out_Of_Memory
+	need_map := len(doc.facts) > 0 ||
+		(root != tape.ROOT && doc.flags & tape.SPELLED_FLAGS != {} && doc.present & tape.SPELLED_FACTS != {}) ||
+		(opts.remap_ext && doc.ext != nil)
+	old_to_new: []tape.Node_Index
+	if need_map {
+		old_to_new = make([]tape.Node_Index, span_len, scratch) or_return
+		if len(old_to_new) < span_len {
+			delete(old_to_new, scratch)
+			return {}, .Out_Of_Memory
+		}
+		slice.fill(old_to_new, tape.NO_NODE)
 	}
-	slice.fill(old_to_new, tape.NO_NODE)
+	defer delete(old_to_new, scratch)
 
 	st := Group_Build{
 		doc              = doc,
@@ -145,7 +162,7 @@ group_members :: proc(
 			if !should_wrap && !is_text && first_val_node.kind != .Array {
 				if opts.wrap_singles {
 					should_wrap = obj_depth >= 1
-				} else if opts.pred != nil {
+				} else if need_path {
 					gb_materialize_path(path_text[:], path_spans[:], &path_strs) or_return
 					should_wrap = opts.pred(opts.pred_ctx, path_strs[:])
 				}
@@ -180,10 +197,10 @@ group_members :: proc(
 	}
 
 	// Remap facts inside `[root, root_end)` to their new node indices, preserving per-node source order.
-	fact_entries: [dynamic]docbuf.Remapped_Fact
+	fact_entries: [dynamic]Remapped_Fact
 	fact_entries.allocator = scratch
 	defer delete(fact_entries)
-	new_facts, present := docbuf.remap_facts(doc, root, root_end, old_to_new, &fact_entries, doc_alloc) or_return
+	new_facts, present := remap_facts(doc, root, root_end, old_to_new, &fact_entries, doc_alloc) or_return
 	defer if !committed {
 		delete(new_facts, doc_alloc)
 	}
@@ -192,20 +209,14 @@ group_members :: proc(
 	defer if !committed {
 		delete(new_counts, doc_alloc)
 	}
-	if len(st.sat_counts) > 0 {
-		docbuf.sort_counts(st.sat_counts[:])
-		raw_counts := tape.alloc_exact(len(st.sat_counts) * size_of(tape.Child_Count), align_of(tape.Child_Count), doc_alloc) or_return
-		nc_slice := ([^]tape.Child_Count)(raw_data(raw_counts))[:len(st.sat_counts)]
-		copy(nc_slice, st.sat_counts[:])
-		new_counts = nc_slice
-	}
+	new_counts = materialize_counts(st.sat_counts[:], doc_alloc) or_return
 
 	new_ext: ^tape.Doc_Ext
 	defer if !committed && new_ext != nil {
 		free(new_ext, doc_alloc)
 	}
 	if opts.remap_ext && doc.ext != nil {
-		new_ext = docbuf.remap_ext(doc, root, root_end, old_to_new, st.new_nodes[:], fact_entries[:], doc_alloc, scratch) or_return
+		new_ext = remap_ext(doc, root, root_end, old_to_new, st.new_nodes[:], fact_entries[:], doc_alloc, scratch) or_return
 	}
 
 	res = Group_Result{
@@ -285,7 +296,7 @@ gb_emit_node :: proc(st: ^Group_Build, old_idx: tape.Node_Index, node: tape.Node
 	if st.track_new_to_old {
 		append(&st.new_to_old, old_idx if old_idx != tape.NO_NODE else ref_old) or_return
 	}
-	if old_idx != tape.NO_NODE {
+	if old_idx != tape.NO_NODE && len(st.old_to_new) > 0 {
 		st.old_to_new[old_idx - st.root] = idx
 	}
 	return idx, nil

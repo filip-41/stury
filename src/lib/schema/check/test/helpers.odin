@@ -1,6 +1,7 @@
 package check_test
 
 import "base:runtime"
+import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -147,6 +148,8 @@ expect_verdict_error_parity :: proc(
 	want_kind: check.Error_Kind = .None,
 	want_kw := "",
 	want_inst := "",
+	want_kw_loc := "",
+	want_len := -1,
 	loc := #caller_location,
 ) {
 	rv := mock.check_text(input, plan)
@@ -164,6 +167,8 @@ expect_verdict_error_parity :: proc(
 	if want_kind != .None { testing.expect_value(t, rv.err.kind, want_kind, loc = loc) }
 	if want_kw != "" { testing.expect_value(t, rv.err.keyword, want_kw, loc = loc) }
 	if want_inst != "" { testing.expect_value(t, rv.err.instance_location, want_inst, loc = loc) }
+	if want_kw_loc != "" { testing.expect_value(t, rs.err.keyword_location, want_kw_loc, loc = loc) }
+	if want_len >= 0 { testing.expect_value(t, len(sink.entries), want_len, loc = loc) }
 	testing.expect_value(t, rv.err.kind, rs.err.kind, loc = loc)
 	testing.expect_value(t, rv.err.keyword, rs.err.keyword, loc = loc)
 	testing.expect_value(t, rv.err.instance_location, rs.err.instance_location, loc = loc)
@@ -217,7 +222,7 @@ destroy_cloned_plan :: proc(p: ^check.Plan, allocator := context.allocator) {
 	delete(p.solo, allocator)
 }
 
-// Compares a factored plan against an unfactored clone entry-for-entry across `inputs`.
+// Compares a factored plan against an unfactored clone (or explicit `oracle`) entry-for-entry across `inputs`.
 expect_factored_parity :: proc(
 	t: ^testing.T,
 	plan: ^check.Plan,
@@ -229,32 +234,112 @@ expect_factored_parity :: proc(
 	want_kw := "",
 	want_kw_loc := "",
 	want_expected := "",
+	oracle: ^check.Plan = nil,
+	compare_at := true,
+	strict_verdict_err := false,
 	loc := #caller_location,
 ) {
-	unfac := clone_unfactored_plan(plan)
-	defer destroy_cloned_plan(&unfac)
+	unfac: check.Plan
+	ref := oracle
+	if ref == nil {
+		unfac = clone_unfactored_plan(plan)
+		ref = &unfac
+	}
+	defer if oracle == nil { destroy_cloned_plan(&unfac) }
 	for input in inputs {
-		s_fac, s_unfac: check.Sink
-		check.sink_init(&s_fac)
-		check.sink_init(&s_unfac)
-		defer check.sink_destroy(&s_fac)
-		defer check.sink_destroy(&s_unfac)
-		rf := mock.check_text(input, plan, &mock.FMT, opts, &s_fac)
-		ru := mock.check_text(input, &unfac, &mock.FMT, opts, &s_unfac)
-		defer check.result_destroy(&rf)
-		defer check.result_destroy(&ru)
-		testing.expectf(t, rf.valid == ru.valid, "%s: valid mismatch %v vs %v", label if label != "" else input, rf.valid, ru.valid, loc = loc)
-		expect_entries_equal(t, s_fac.entries[:], s_unfac.entries[:], label if label != "" else input, compare_at = true, loc = loc)
-		if want_len >= 0 {
-			testing.expect_value(t, len(s_fac.entries), want_len, loc = loc)
+		r_o := mock.check_text(input, ref, &mock.FMT, opts)
+		want_valid := r_o.valid
+		check.result_destroy(&r_o)
+		if oracle != nil {
+			expect_check(t, plan, input, want_valid, opts, loc = loc)
 		}
-		if len(s_fac.entries) > 0 {
-			e := s_fac.entries[0]
-			if want_inst != "" { testing.expect_value(t, e.instance_location, want_inst, loc = loc) }
-			if want_kw != "" { testing.expect_value(t, e.keyword, want_kw, loc = loc) }
-			if want_kw_loc != "" { testing.expect_value(t, e.keyword_location, want_kw_loc, loc = loc) }
-			if want_expected != "" { testing.expect_value(t, e.expected, want_expected, loc = loc) }
+		both_arms := [2]bool{false, true}
+		one_arm := [1]bool{opts.arm_errors}
+		arm_modes := both_arms[:] if oracle != nil else one_arm[:]
+		for arm_errors in arm_modes {
+			o := opts
+			if oracle != nil { o.arm_errors = arm_errors }
+			s_fac, s_unfac: check.Sink
+			check.sink_init(&s_fac)
+			check.sink_init(&s_unfac)
+			rf := mock.check_text(input, plan, &mock.FMT, o, &s_fac)
+			ru := mock.check_text(input, ref, &mock.FMT, o, &s_unfac)
+			testing.expectf(t, rf.valid == ru.valid, "%s: valid mismatch %v vs %v", label if label != "" else input, rf.valid, ru.valid, loc = loc)
+			expect_entries_equal(t, s_fac.entries[:], s_unfac.entries[:], label if label != "" else input, compare_at = compare_at, loc = loc)
+			if want_len >= 0 {
+				testing.expect_value(t, len(s_fac.entries), want_len, loc = loc)
+			}
+			if len(s_fac.entries) > 0 {
+				e := s_fac.entries[0]
+				if want_inst != "" { testing.expect_value(t, e.instance_location, want_inst, loc = loc) }
+				if want_kw != "" { testing.expect_value(t, e.keyword, want_kw, loc = loc) }
+				if want_kw_loc != "" { testing.expect_value(t, e.keyword_location, want_kw_loc, loc = loc) }
+				if want_expected != "" { testing.expect_value(t, e.expected, want_expected, loc = loc) }
+			}
+			check.result_destroy(&rf)
+			check.result_destroy(&ru)
+			check.sink_destroy(&s_fac)
+			check.sink_destroy(&s_unfac)
 		}
+		if !want_valid && strict_verdict_err {
+			rf := mock.check_text(input, plan, &mock.FMT, opts)
+			ro := mock.check_text(input, ref, &mock.FMT, opts)
+			testing.expectf(
+				t,
+				rf.err.kind == ro.err.kind && rf.err.keyword == ro.err.keyword && rf.err.instance_location == ro.err.instance_location && rf.err.keyword_location == ro.err.keyword_location,
+				"%q verdict err mismatch:\n  factored=%v kw=%q inst=%q kwloc=%q\n  oracle  =%v kw=%q inst=%q kwloc=%q",
+				input,
+				rf.err.kind, rf.err.keyword, rf.err.instance_location, rf.err.keyword_location,
+				ro.err.kind, ro.err.keyword, ro.err.instance_location, ro.err.keyword_location,
+				loc = loc,
+			)
+			check.result_destroy(&rf)
+			check.result_destroy(&ro)
+		}
+	}
+}
+
+// Checks stream/nosink/doc parity across `dups_modes`, `arm_errors`, and `formats` (scoping cleanup per iteration).
+expect_dups_parity :: proc(
+	t: ^testing.T,
+	plan: ^check.Plan,
+	input: string,
+	dups_modes: []tape.Duplicates,
+	formats: []^tape.Format,
+	compare_at := false,
+	want_kw_prefix := "",
+	loc := #caller_location,
+) {
+	for dups in dups_modes {
+		doc, derr := mock.build_text(input, &mock.FMT, {dups = dups})
+		testing.expectf(t, derr == nil, "build %s (%v): %v", input, dups, derr, loc = loc)
+		for arm_errors in ([?]bool{false, true}) {
+			opts := check.Options{dups = dups, arm_errors = arm_errors}
+			s_doc: check.Sink
+			check.sink_init(&s_doc)
+			r_doc := check.check_document(&doc, plan, opts, &s_doc)
+			for f in formats {
+				s_str: check.Sink
+				check.sink_init(&s_str)
+				r_str := mock.check_text(input, plan, f, opts, &s_str)
+				r_ns := mock.check_text(input, plan, f, opts)
+				testing.expectf(t, r_str.valid == r_doc.valid && r_ns.valid == r_doc.valid, "%s dups=%v arm=%v: stream=%v nosink=%v doc=%v", input, dups, arm_errors, r_str.valid, r_ns.valid, r_doc.valid, loc = loc)
+				expect_entries_equal(t, s_str.entries[:], s_doc.entries[:], fmt.tprintf("%s dups=%v arm=%v", input, dups, arm_errors), compare_at = compare_at, loc = loc)
+				if want_kw_prefix != "" && !r_doc.valid {
+					for e in s_str.entries {
+						testing.expectf(t, strings.has_prefix(e.keyword_location, want_kw_prefix), "%s dups=%v arm=%v: wrong branch site %q", input, dups, arm_errors, e.keyword_location, loc = loc)
+					}
+					testing.expectf(t, strings.has_prefix(r_ns.err.keyword_location, want_kw_prefix), "%s dups=%v verdict: wrong branch site %q", input, dups, r_ns.err.keyword_location, loc = loc)
+				}
+				check.result_destroy(&r_str)
+				check.result_destroy(&r_ns)
+				check.sink_destroy(&s_str)
+				free_all(context.temp_allocator)
+			}
+			check.result_destroy(&r_doc)
+			check.sink_destroy(&s_doc)
+		}
+		tape.destroy(&doc)
 	}
 }
 

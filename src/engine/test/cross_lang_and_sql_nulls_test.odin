@@ -1117,7 +1117,11 @@ conditional_compare_differential_parity_against_query_compare :: proc(t: ^testin
 		for i in 0 ..< len(buf) {
 			buf[i] = '\n' if (i % line_len == line_len - 1) else 'a'
 		}
-		runner := tape.Runner{threads = 2}
+		runner := tape.Runner{
+			threads = 2,
+			start   = proc(_: rawptr, _: int, _: proc(_: rawptr), _: rawptr) {},
+			finish  = proc(_: rawptr) {},
+		}
 
 		// 200_000 <= 150_000 + 75_000 -> merges entire tail into a single wave.
 		w1, ok1 := engine.delim_wave_open(buf, '\n', 150_000, &runner)

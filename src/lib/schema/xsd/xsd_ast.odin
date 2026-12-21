@@ -4,16 +4,15 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
 @(private)
-Xsd_Wildcard :: struct {
-	ns_rule: rules.Xml_Ns_Rule,
-	process: rules.Xml_Process_Contents,
-	ns_list: []string,
-}
-
-@(private)
 Xsd_QName :: struct {
 	ns:    string,
 	local: string,
+}
+
+@(private)
+Xsd_QName_Ref :: struct {
+	qn:   Xsd_QName,
+	node: tape.Node_Index,
 }
 
 @(private)
@@ -99,8 +98,8 @@ Xsd_Attr :: struct {
 Xsd_Attr_Group :: struct {
 	name:            string,
 	attrs:           []Xsd_Attr,
-	attr_group_refs: []Xsd_QName,
-	any_attr_wc:     Xsd_Wildcard,
+	attr_group_refs: []Xsd_QName_Ref,
+	any_attr_wc:     rules.Xml_Wildcard,
 	node:            tape.Node_Index,
 	any_attr:        bool,
 }
@@ -120,7 +119,7 @@ Xsd_Particle :: struct {
 	group_ref: Xsd_QName,
 	children:  []Xsd_Particle,
 	elem:      ^Xsd_Element,
-	wildcard:  Xsd_Wildcard,
+	wildcard:  rules.Xml_Wildcard,
 	min_occ:   u64,
 	max_occ:   u64,
 	node:      tape.Node_Index,
@@ -143,8 +142,8 @@ Xsd_Complex_Type :: struct {
 	base:               Xsd_QName,
 	facets:             []Xsd_Facet,
 	attrs:              []Xsd_Attr,
-	attr_group_refs:    []Xsd_QName,
-	any_attr_wc:        Xsd_Wildcard,
+	attr_group_refs:    []Xsd_QName_Ref,
+	any_attr_wc:        rules.Xml_Wildcard,
 	particle:           ^Xsd_Particle,
 	inline_simple_base: ^Xsd_Simple_Type,
 	node:               tape.Node_Index,
@@ -183,7 +182,6 @@ Xsd_Element :: struct {
 Xsd_Group :: struct {
 	name:     string,
 	particle: ^Xsd_Particle,
-	node:     tape.Node_Index,
 }
 
 @(private)

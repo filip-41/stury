@@ -31,6 +31,7 @@ object_with_tail :: proc(tail: string) -> string {
 @(test)
 test_hash_collision_keys_nil_build_last :: proc(t: ^testing.T) {
 	util.deadline(t)
+	defer free_all(context.temp_allocator)
 	b := mock.db_init()
 	int_n := mock.db_node(&b, mock.make_node({.Integer}))
 	b.d.root = mock.db_node(&b, mock.db_object(&b, {additional = int_n, keys = rules.NONE}))
@@ -109,6 +110,7 @@ test_hash_tracker_large_then_small_objects :: proc(t: ^testing.T) {
 @(test)
 test_seeded_key_tracker_check_options :: proc(t: ^testing.T) {
 	util.deadline(t)
+	defer free_all(context.temp_allocator)
 	b := mock.db_init()
 	int_n := mock.db_node(&b, mock.make_node({.Integer}))
 	b.d.root = mock.db_node(&b, mock.db_object(&b, {additional = int_n, keys = rules.NONE}))

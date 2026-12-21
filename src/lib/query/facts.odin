@@ -489,15 +489,7 @@ read_fact_array :: proc(
 		if f.kind not_in kinds {
 			continue
 		}
-		body := string(tape.fact_body(doc, f))
-		if trim_comment {
-			if tape.fact_lead(f.spelling) > 0 && len(body) > 0 && body[0] == ' ' {
-				body = body[1:]
-			}
-			if tape.fact_tail(f.spelling) > 0 && len(body) > 0 && body[len(body) - 1] == ' ' {
-				body = body[:len(body) - 1]
-			}
-		}
+		body := tape.comment_text(doc, f) if trim_comment else string(tape.fact_body(doc, f))
 		if out.kind == .Absent {
 			out = make_array(h, 2) or_return
 		}

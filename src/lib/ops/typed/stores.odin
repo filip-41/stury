@@ -64,7 +64,7 @@ store_text :: #force_inline proc "contextless" (h: ^Reader, t: tape.Token, dest:
 			(^runtime.Raw_String)(dest)^ = {h.base[t.lo:], int(t.n)}
 			return nil, true
 		}
-		if !copy_span(h, dest, t.lo, t.n) {
+		if !copy_span(h, dest, t.lo, int(t.n)) {
 			return nil, false
 		}
 	} else if !store_string(h, t, dest) {
@@ -81,7 +81,7 @@ store_text :: #force_inline proc "contextless" (h: ^Reader, t: tape.Token, dest:
 // Stores the `n` bytes of the text at `lo` at `dest` as a copy in the read's allocator, the zero string when `n` is 0,
 // so no string points into the text. False when memory is refused, which leaves `dest` untouched.
 @(private, require_results)
-copy_span :: #force_no_inline proc "contextless" (h: ^Reader, dest: uintptr, lo: u64, n: u32) -> bool {
+copy_span :: #force_no_inline proc "contextless" (h: ^Reader, dest: uintptr, lo: u64, n: int) -> bool {
 	text := (^runtime.Raw_String)(dest)
 	if n == 0 {
 		text^ = {}
@@ -91,15 +91,15 @@ copy_span :: #force_no_inline proc "contextless" (h: ^Reader, dest: uintptr, lo:
 		return false
 	}
 	context = h.ctx
-	buf, err := h.allocator.procedure(h.allocator.data, .Alloc_Non_Zeroed, int(n), 1, nil, 0)
-	if err != nil || len(buf) < int(n) {
+	buf, err := h.allocator.procedure(h.allocator.data, .Alloc_Non_Zeroed, n, 1, nil, 0)
+	if err != nil || len(buf) < n {
 		if raw_data(buf) != nil {
 			runtime.mem_free_with_size(raw_data(buf), len(buf), h.allocator)
 		}
 		return false
 	}
-	kernel.copy_short(raw_data(buf), h.base[lo:], int(n))
-	text^ = {raw_data(buf), int(n)}
+	kernel.copy_short(raw_data(buf), h.base[lo:], n)
+	text^ = {raw_data(buf), n}
 	return true
 }
 
@@ -150,19 +150,32 @@ store_string :: #force_no_inline proc "contextless" (h: ^Reader, t: tape.Token, 
 		return true
 	}
 	if len(text) < room {
-		if shrunk, serr := runtime.mem_resize(raw_data(buf), room, len(text), 1, h.allocator); serr == nil && len(shrunk) >= len(text) {
-			(^runtime.Raw_String)(dest)^ = {raw_data(shrunk), len(text)}
-			return true
+		cur, src_p := buf, raw_data(text)
+		if src_p == raw_data(buf) {
+			if shrunk, serr := runtime.mem_resize(raw_data(buf), room, len(text), 1, h.allocator); serr == nil {
+				if len(shrunk) == len(text) {
+					(^runtime.Raw_String)(dest)^ = {raw_data(shrunk), len(text)}
+					return true
+				}
+				if len(shrunk) < len(text) {
+					runtime.mem_free_with_size(raw_data(shrunk), len(shrunk), h.allocator)
+					return false
+				}
+				cur, src_p = shrunk, raw_data(shrunk)
+			}
 		}
+		out, oerr := tape.alloc_exact(len(text), 1, h.allocator)
+		if oerr != nil {
+			runtime.mem_free_with_size(raw_data(cur), len(cur), h.allocator)
+			return false
+		}
+		intrinsics.mem_copy_non_overlapping(raw_data(out), src_p, len(text))
+		runtime.mem_free_with_size(raw_data(cur), len(cur), h.allocator)
+		(^runtime.Raw_String)(dest)^ = {raw_data(out), len(text)}
+		return true
 	}
 	(^runtime.Raw_String)(dest)^ = transmute(runtime.Raw_String)text
 	return true
-}
-
-// Whether `rec` reads a slice or dynamic array of `u8`, which takes a byte string's bytes.
-@(private)
-byte_list :: proc "contextless" (rec: ^Record) -> bool {
-	return (rec.kind == .Slice || rec.kind == .Dynamic) && element_of(rec).kind == .U8
 }
 
 // Stores the bytes of byte string `t` as the list `rec` at `dest`: a span of `src` when borrowing a `.Slice` with
@@ -180,7 +193,7 @@ store_bytes :: proc "contextless" (h: ^Reader, t: tape.Token, rec: ^Record, dest
 	if len(text) > 0 {
 		// A dynamic array frees its block with its allocator, so it never borrows.
 		p := raw_data(text)
-		inside := uintptr(p) - uintptr(h.base) < uintptr(h.len)
+		inside := !outside_text(h, p)
 		if h.borrow && inside && rec.kind == .Slice {
 			data = p
 		} else {
@@ -211,21 +224,10 @@ store_raw :: proc "contextless" (h: ^Reader, lo, hi: u64, dest: uintptr) -> bool
 		(^runtime.Raw_String)(dest)^ = {h.base[lo:], int(n)}
 		return true
 	}
-	if h.allocator.procedure == nil {
-		return false
-	}
-	context = h.ctx
-	buf, err := tape.alloc_exact(int(n), 1, h.allocator)
-	if err != nil {
-		return false
-	}
-	intrinsics.mem_copy_non_overlapping(raw_data(buf), h.base[lo:], int(n))
-	(^runtime.Raw_String)(dest)^ = {raw_data(buf), int(n)}
-	return true
+	return copy_span(h, dest, lo, int(n))
 }
 
-// Whether an unspellable number token `t` represents a negative value. Only CBOR uses lead byte `0xC3` (tag 3) for a
-// negative bignum; other binary formats must not inherit CBOR wire-byte assumptions.
+// Whether an unspellable number token `t` represents a negative value (`.Wide` carries sign in bit 63 when known).
 @(private)
 unspellable_minus :: #force_inline proc "contextless" (h: ^Reader, t: tape.Token, n: spell.Number) -> bool {
 	#partial switch n.kind {
@@ -233,17 +235,12 @@ unspellable_minus :: #force_inline proc "contextless" (h: ^Reader, t: tape.Token
 		return i64(n.bits) < 0
 	case .Float:
 		return n.bits >> 63 != 0
+	case .Wide:
+		if n.bits >> 63 != 0 {
+			return true
+		}
 	}
-	if t.n == 0 {
-		return false
-	}
-	if .Binary not_in h.format.caps {
-		return h.base[t.lo] == '-'
-	}
-	if h.format.id >= tape.FORMAT_ID_CBOR && h.format.id < tape.FORMAT_ID_CBOR + 4 {
-		return h.base[t.lo] == 0xC3
-	}
-	return false
+	return t.n > 0 && .Binary not_in h.format.caps && h.base[t.lo] == '-'
 }
 
 // A number the hot store did not take: an integer past `i64` or out of the field's range, a decimal for an integer,
@@ -336,24 +333,28 @@ integer_text :: proc "contextless" (text: string) -> bool {
 	if len(t) > 0 && (t[0] == '-' || t[0] == '+') {
 		t = t[1:]
 	}
+	base := 10
 	if len(t) > 2 && t[0] == '0' {
-		r := t[1] | 0x20
-		if r == 'x' || r == 'o' || r == 'b' {
-			return true
+		switch t[1] | 0x20 {
+		case 'x': base = 16; t = t[2:]
+		case 'o': base = 8;  t = t[2:]
+		case 'b': base = 2;  t = t[2:]
 		}
 	}
+	has_digit := false
 	for c in transmute([]u8)t {
-		if (c < '0' || c > '9') && c != '_' {
-			return false
-		}
+		if c == '_' { continue }
+		d := int(c - '0') if c >= '0' && c <= '9' else (int((c | 0x20) - 'a') + 10 if base == 16 && (c | 0x20) >= 'a' && (c | 0x20) <= 'f' else -1)
+		if d < 0 || d >= base { return false }
+		has_digit = true
 	}
-	return len(t) > 0
+	return has_digit
 }
 
 // Whether the binary64 `v` of a decimal may narrow to a different `f32` than the decimal rounds to: its low 29 bits are
 // a normal `f32`'s midpoint, or it is below the normal range, where an `f32` keeps fewer bits. Otherwise a cast rounds
 // once.
-@(private = "file", require_results)
+@(private, require_results)
 f32_double_rounds :: #force_inline proc "contextless" (v: f64) -> bool {
 	u := transmute(u64)v & 0x7FFF_FFFF_FFFF_FFFF
 	return u & (1 << 29 - 1) == 1 << 28 || u - 1 < F32_NORMAL_BITS - 1

@@ -22,12 +22,7 @@ format_date_days :: proc "contextless" (days: i64, buf: []u8) -> (n: int, ok: bo
 			return 0, false
 		}
 		yu, mu, du := civil_from_days0(u32(days + 719528))
-		put_2d(buf, 0, int(yu / 100))
-		put_2d(buf, 2, int(yu % 100))
-		buf[4] = '-'
-		put_2d(buf, 5, int(mu))
-		buf[7] = '-'
-		put_2d(buf, 8, int(du))
+		put_iso_date(buf, int(yu), int(mu), int(du))
 		return 10, true
 	}
 	y, mi, di := civil_from_days_i64(days)
@@ -53,15 +48,7 @@ format_date_days :: proc "contextless" (days: i64, buf: []u8) -> (n: int, ok: bo
 // Caller ensures `secs_in_day < 86400`, `0 <= frac_digits <= 9`, and `frac < 10^frac_digits`.
 @(private = "file", require_results)
 format_time_parts :: proc "contextless" (secs_in_day, frac: u32, frac_digits: int, is_utc: bool, buf: []u8) -> (n: int, ok: bool) #no_bounds_check {
-	trim := 0
-	f := frac
-	if frac_digits > 0 && f != 0 {
-		trim = frac_digits
-		for f % 10 == 0 {
-			f /= 10
-			trim -= 1
-		}
-	}
+	f, trim := frac_trim(frac, frac_digits)
 	need := 8 + (1 + trim if trim > 0 else 0) + int(is_utc)
 	if len(buf) < need {
 		return 0, false
@@ -75,11 +62,7 @@ format_time_parts :: proc "contextless" (secs_in_day, frac: u32, frac_digits: in
 	put_2d(buf, 6, int(rem % 60))
 	p := 8
 	if trim > 0 {
-		buf[8] = '.'
-		for k := trim - 1; k >= 0; k -= 1 {
-			buf[9 + k] = u8('0' + f % 10)
-			f /= 10
-		}
+		put_frac(buf, 8, f, trim)
 		p = 9 + trim
 	}
 	if is_utc {
@@ -142,15 +125,7 @@ format_timestamp :: proc "contextless" (val: i64, frac_digits: int, is_utc: bool
 	return dn + 1 + tn, true
 }
 
-@(private = "file", require_results)
-parse_2d_col :: #force_inline proc "contextless" (a, b: u8) -> (v: int, ok: bool) {
-	if a < '0' || a > '9' || b < '0' || b > '9' {
-		return 0, false
-	}
-	return int(a - '0') * 10 + int(b - '0'), true
-}
-
-// Parses a leading ISO-8601 date `[-]YYYY...-MM-DD` into proleptic Gregorian days since 1970-01-01.
+// Parses a leading ISO-8601 date `[-]YYYY...-MM-DD` (year capped at 9 digits) into proleptic Gregorian days since 1970-01-01.
 @(require_results)
 parse_date_days_prefix :: proc "contextless" (s: string) -> (days: i64, consumed: int, ok: bool) #no_bounds_check {
 	n := len(s)
@@ -172,8 +147,8 @@ parse_date_days_prefix :: proc "contextless" (s: string) -> (days: i64, consumed
 	if p - y_start < 4 || p + 6 > n || s[p] != '-' || s[p + 3] != '-' {
 		return 0, 0, false
 	}
-	mo, mok := parse_2d_col(s[p + 1], s[p + 2])
-	dy, dok := parse_2d_col(s[p + 4], s[p + 5])
+	mo, mok := digits2(s[p + 1], s[p + 2])
+	dy, dok := digits2(s[p + 4], s[p + 5])
 	y := -y_mag if neg else y_mag
 	if !mok || !dok || mo < 1 || mo > 12 || dy < 1 || dy > days_in_month(int(y), mo) {
 		return 0, 0, false
@@ -212,6 +187,7 @@ parse_frac_digits :: proc "contextless" (s: string, p: ^int, want: int) -> (frac
 }
 
 // Parses an ISO-8601 time-of-day `HH:MM:SS[.frac][Z]` into units of `10^-frac_digits` seconds (`0 <= frac_digits <= 9`).
+// Fractional digits past `frac_digits` are silently truncated.
 @(require_results)
 parse_time_of_day :: proc "contextless" (s: string, frac_digits: int) -> (val: i64, is_utc: bool, ok: bool) #no_bounds_check {
 	if frac_digits < 0 || frac_digits > 9 {
@@ -221,9 +197,9 @@ parse_time_of_day :: proc "contextless" (s: string, frac_digits: int) -> (val: i
 	if n < 8 || s[2] != ':' || s[5] != ':' {
 		return 0, false, false
 	}
-	h, hok := parse_2d_col(s[0], s[1])
-	mi, miok := parse_2d_col(s[3], s[4])
-	sec, sok := parse_2d_col(s[6], s[7])
+	h, hok := digits2(s[0], s[1])
+	mi, miok := digits2(s[3], s[4])
+	sec, sok := digits2(s[6], s[7])
 	if !hok || !miok || !sok || h > 23 || mi > 59 || sec > 59 {
 		return 0, false, false
 	}
@@ -249,7 +225,7 @@ parse_time_of_day :: proc "contextless" (s: string, frac_digits: int) -> (val: i
 }
 
 // Parses an ISO-8601 timestamp `YYYY-MM-DD[T|t| ]HH:MM[:SS[.frac]][Z|±HH:MM]` into signed epoch units of
-// `10^-frac_digits` seconds (`0 <= frac_digits <= 9`). Reports `has_offset` when a timezone suffix was present.
+// `10^-frac_digits` seconds (`0 <= frac_digits <= 9`; extra digits truncate). Reports `has_offset` if a zone suffix was present.
 @(require_results)
 parse_timestamp :: proc "contextless" (s: string, frac_digits: int) -> (val: i64, has_offset: bool, ok: bool) #no_bounds_check {
 	if frac_digits < 0 || frac_digits > 9 {
@@ -260,62 +236,24 @@ parse_timestamp :: proc "contextless" (s: string, frac_digits: int) -> (val: i64
 	if !dok || p >= n || (s[p] != 'T' && s[p] != 't' && s[p] != ' ') {
 		return 0, false, false
 	}
-	p += 1
-	if p + 5 > n || s[p + 2] != ':' {
+	end, mins, sec, frac, tok := parse_clock_hm_s(s, p + 1, true, frac_digits)
+	if !tok {
 		return 0, false, false
-	}
-	h, hok := parse_2d_col(s[p], s[p + 1])
-	mi, miok := parse_2d_col(s[p + 3], s[p + 4])
-	if !hok || !miok || h > 23 || mi > 59 {
-		return 0, false, false
-	}
-	p += 5
-	sec := 0
-	frac := i64(0)
-	if p < n && s[p] == ':' {
-		if p + 3 > n {
-			return 0, false, false
-		}
-		sok: bool
-		sec, sok = parse_2d_col(s[p + 1], s[p + 2])
-		if !sok || sec > 60 {
-			return 0, false, false
-		}
-		p += 3
-		if p < n && s[p] == '.' {
-			p += 1
-			fok: bool
-			frac, fok = parse_frac_digits(s, &p, frac_digits)
-			if !fok {
-				return 0, false, false
-			}
-		}
 	}
 	offset_min := 0
-	rem := n - p
-	switch {
-	case rem == 0:
-	case rem == 1 && (s[p] == 'Z' || s[p] == 'z'):
-		has_offset = true
-	case rem == 6 && (s[p] == '+' || s[p] == '-') && s[p + 3] == ':':
-		oh, ohok := parse_2d_col(s[p + 1], s[p + 2])
-		om, omok := parse_2d_col(s[p + 4], s[p + 5])
-		if !ohok || !omok || oh > 23 || om > 59 {
+	if end < n {
+		ook: bool
+		offset_min, _, ook = parse_tz_offset(s, end)
+		if !ook {
 			return 0, false, false
 		}
-		offset_min = -(oh * 60 + om) if s[p] == '-' else (oh * 60 + om)
 		has_offset = true
-	case:
+	}
+	if sec == 60 && (!has_offset || !valid_leap_second(mins, offset_min)) {
 		return 0, false, false
 	}
-	if sec == 60 {
-		utc_min := h * 60 + mi - offset_min
-		if !has_offset || (utc_min != 1439 && utc_min != -1) {
-			return 0, false, false
-		}
-	}
 	scale := i128(POW10_U64[frac_digits])
-	sec128 := i128(days) * 86400 + i128(h * 3600 + mi * 60 + sec) - i128(offset_min) * 60
+	sec128 := i128(days) * 86400 + i128(mins * 60 + sec) - i128(offset_min) * 60
 	val128 := sec128 * scale + i128(frac)
 	if val128 < i128(min(i64)) || val128 > i128(max(i64)) {
 		return 0, false, false

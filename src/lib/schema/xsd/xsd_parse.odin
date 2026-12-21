@@ -4,8 +4,9 @@ import "base:runtime"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/core/tape"
+import "stury:lib/schema/rules"
 
-@(private)
+@(private = "file")
 Ns_Binding :: struct {
 	prefix: string,
 	uri:    string,
@@ -39,7 +40,7 @@ xp_failed :: proc "contextless" (p: ^Xsd_Parser) -> bool { return p.oom || p.err
 
 @(private)
 xp_fail :: proc(p: ^Xsd_Parser, kind: Error_Kind, msg: string, node: tape.Node_Index, name := "") {
-	if p.err.kind == .None { p.err = make_error_node(kind, msg, p.err_alloc, p.doc, node, name) }
+	if !xp_failed(p) { p.err = make_error_node(kind, msg, p.err_alloc, p.doc, node, name) }
 }
 
 @(private = "file")
@@ -48,7 +49,7 @@ xp_final_error :: proc(p: ^Xsd_Parser) -> Error {
 	return make_error(.No_Memory, "out of memory", p.err_alloc)
 }
 
-@(private)
+@(private = "file")
 xp_step :: proc(p: ^Xsd_Parser, depth: int, node: tape.Node_Index) -> bool {
 	if xp_failed(p) { return false }
 	if depth > p.max_depth { xp_fail(p, .Budget_Exceeded, "XSD nesting depth limit exceeded", node); return false }
@@ -122,12 +123,6 @@ xp_attr_kv :: proc(p: ^Xsd_Parser, f: tape.Fact) -> (name: string, vt: tape.Toke
 }
 
 @(private = "file")
-split_qname :: proc "contextless" (s: string) -> (prefix, local: string) {
-	if colon := strings.index_byte(s, ':'); colon >= 0 { return s[:colon], s[colon + 1:] }
-	return "", s
-}
-
-@(private)
 xp_push_ns_facts :: proc(p: ^Xsd_Parser, facts: []tape.Fact, force := false) -> int {
 	mark := len(p.ns_stack)
 	if !force && !p.has_nested_ns { return mark }
@@ -137,10 +132,8 @@ xp_push_ns_facts :: proc(p: ^Xsd_Parser, facts: []tape.Fact, force := false) -> 
 		if .Name_Decodes not_in f.marks && f.lo < u64(len(src)) && src[f.lo] != 'x' { continue }
 		name, vt, ok := xp_attr_kv(p, f)
 		if !ok { return mark }
-		if name == "xmlns" {
-			_ = xp_push(p, &p.ns_stack, Ns_Binding{prefix = "", uri = xp_token_text(p, vt)})
-		} else if strings.has_prefix(name, "xmlns:") {
-			_ = xp_push(p, &p.ns_stack, Ns_Binding{prefix = name[6:], uri = xp_token_text(p, vt)})
+		if pfx, is_ns := tape.xmlns_prefix(name); is_ns {
+			_ = xp_push(p, &p.ns_stack, Ns_Binding{prefix = pfx, uri = xp_token_text(p, vt)})
 		}
 	}
 	return mark
@@ -171,27 +164,29 @@ xp_lookup_prefix :: proc(p: ^Xsd_Parser, prefix: string) -> (uri: string, found:
 xp_resolve_qname :: proc(p: ^Xsd_Parser, raw: string, node: tape.Node_Index) -> (qn: Xsd_QName, ok: bool) {
 	trimmed := strings.trim_space(raw)
 	if trimmed == "" { xp_fail(p, .Syntax, "empty QName attribute value", node); return {}, false }
-	prefix, local := split_qname(trimmed)
+	prefix, local := tape.split_qname(trimmed)
 	if local == "" { xp_fail(p, .Syntax, "malformed QName attribute value", node, trimmed); return {}, false }
 	if uri, found := xp_lookup_prefix(p, prefix); found { return {ns = uri, local = local}, true }
 	if prefix == "" {
-		if p.relaxed_ns && lookup_builtin_type(local) != .None { return {ns = XSD_NAMESPACE, local = local}, true }
+		if p.relaxed_ns && lookup_builtin_type(local) != .None { return {ns = rules.XSD_NAMESPACE, local = local}, true }
 		return {ns = "", local = local}, true
 	}
-	if p.relaxed_ns && (prefix == "xs" || prefix == "xsd") { return {ns = XSD_NAMESPACE, local = local}, true }
+	if p.relaxed_ns && (prefix == "xs" || prefix == "xsd") { return {ns = rules.XSD_NAMESPACE, local = local}, true }
 	xp_fail(p, .Syntax, "unbound namespace prefix in QName", node, trimmed)
 	return {}, false
 }
 
 @(private = "file")
 xp_prefix_is_xsd :: proc(p: ^Xsd_Parser, prefix: string) -> bool {
-	if ns_uri, found := xp_lookup_prefix(p, prefix); found { return ns_uri == XSD_NAMESPACE }
+	if ns_uri, found := xp_lookup_prefix(p, prefix); found { return ns_uri == rules.XSD_NAMESPACE }
 	return p.relaxed_ns && (prefix == "" || prefix == "xs" || prefix == "xsd")
 }
 
 @(private = "file")
 xp_node_is_xsd :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, prefix: string) -> bool {
-	if uri, pres := tape.namespace(p.doc, val_node, &p.doc_index); pres == .Found { return uri == XSD_NAMESPACE }
+	uri, pres := tape.namespace(p.doc, val_node, &p.doc_index)
+	if pres == .Found { return uri == rules.XSD_NAMESPACE }
+	if pres == .Missing && !p.relaxed_ns { return false }
 	return xp_prefix_is_xsd(p, prefix)
 }
 
@@ -216,10 +211,21 @@ xp_parse_bool :: proc(p: ^Xsd_Parser, s: string, node: tape.Node_Index) -> (bool
 }
 
 @(private)
+parse_nonneg_u64 :: proc(s: string) -> (u64, bool) {
+	t := strings.trim_space(s)
+	if len(t) > 0 && t[0] == '+' { t = t[1:] }
+	if len(t) == 0 { return 0, false }
+	for i in 0 ..< len(t) {
+		if t[i] < '0' || t[i] > '9' { return 0, false }
+	}
+	return strconv.parse_u64_of_base(t, 10)
+}
+
+@(private)
 xp_parse_occurs_raw :: proc(p: ^Xsd_Parser, min_s, max_s: string, has_min, has_max: bool, node: tape.Node_Index) -> (min_o, max_o: u64, ok: bool) {
 	min_o, max_o = 1, 1
 	if has_min {
-		v, vok := strconv.parse_u64_of_base(strings.trim_space(min_s), 10)
+		v, vok := parse_nonneg_u64(min_s)
 		if !vok { xp_fail(p, .Syntax, "invalid minOccurs value", node, min_s); return 0, 0, false }
 		min_o = v
 	}
@@ -228,7 +234,7 @@ xp_parse_occurs_raw :: proc(p: ^Xsd_Parser, min_s, max_s: string, has_min, has_m
 		if t == "unbounded" {
 			max_o = UNBOUNDED
 		} else {
-			v, vok := strconv.parse_u64_of_base(t, 10)
+			v, vok := parse_nonneg_u64(t)
 			if !vok { xp_fail(p, .Syntax, "invalid maxOccurs value", node, max_s); return 0, 0, false }
 			max_o = v
 		}
@@ -253,28 +259,19 @@ xp_children :: proc(p: ^Xsd_Parser, parent_val: tape.Node_Index) -> []Xsd_Child 
 		if tape.is_text_key(kt) { k = next_k; continue }
 		raw := xp_token_text(p, kt)
 		if xp_failed(p) { return nil }
-		prefix, loc := split_qname(raw)
+		prefix, loc := tape.split_qname(raw)
 
+		static_ok := !p.has_nested_ns && xp_prefix_is_xsd(p, prefix)
 		if nodes[v].kind == .Array {
+			if !p.has_nested_ns && !static_ok { k = next_k; continue }
 			aend := min(next_k, end)
-			if !p.has_nested_ns {
-				if xp_prefix_is_xsd(p, prefix) {
-					for av := v + 1; av < aend; av = tape.node_after(p.doc, av) {
-						if !xp_push(p, &out, Xsd_Child{local = loc, val = av}) { return nil }
-					}
-				}
-			} else {
-				for av := v + 1; av < aend; av = tape.node_after(p.doc, av) {
-					if xp_node_is_xsd(p, av, prefix) {
-						if !xp_push(p, &out, Xsd_Child{local = loc, val = av}) { return nil }
-					}
+			for av := v + 1; av < aend; av = tape.node_after(p.doc, av) {
+				if static_ok || xp_node_is_xsd(p, av, prefix) {
+					if !xp_push(p, &out, Xsd_Child{local = loc, val = av}) { return nil }
 				}
 			}
-		} else {
-			is_x := xp_prefix_is_xsd(p, prefix) if !p.has_nested_ns else xp_node_is_xsd(p, v, prefix)
-			if is_x {
-				if !xp_push(p, &out, Xsd_Child{local = loc, val = v}) { return nil }
-			}
+		} else if static_ok || (p.has_nested_ns && xp_node_is_xsd(p, v, prefix)) {
+			if !xp_push(p, &out, Xsd_Child{local = loc, val = v}) { return nil }
 		}
 		k = next_k
 	}
@@ -313,17 +310,27 @@ facet_kind_of :: proc "contextless" (local: string) -> (Xsd_Facet_Kind, bool) {
 }
 
 @(private)
+xp_next_token :: proc(rest: ^string) -> (tok: string, ok: bool) {
+	s := rest^
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') { i += 1 }
+	if i >= len(s) { rest^ = ""; return "", false }
+	s = s[i:]
+	sp := strings.index_any(s, " \t\r\n")
+	if sp >= 0 { rest^ = s[sp + 1:]; return s[:sp], true }
+	rest^ = ""
+	return s, true
+}
+
+@(private)
 xp_parse_deriv_set :: proc(p: ^Xsd_Parser, raw: string, allowed: Xsd_Deriv_Flags, node: tape.Node_Index) -> (Xsd_Deriv_Flags, bool) {
 	s := strings.trim_space(raw)
 	if s == "" { return {}, true }
 	if s == "#all" { return allowed, true }
 	out: Xsd_Deriv_Flags
-	for rest := s; rest != ""; {
-		rest = strings.trim_left_space(rest)
-		if rest == "" { break }
-		sp := strings.index_any(rest, " \t\r\n")
-		tok := rest[:sp] if sp >= 0 else rest
-		rest = rest[sp + 1:] if sp >= 0 else ""
+	for rest := s; true; {
+		tok, has := xp_next_token(&rest)
+		if !has { break }
 		flag: Xsd_Deriv_Flag
 		switch tok {
 		case "extension":    flag = .Extension
@@ -408,24 +415,24 @@ parse_xsd_document :: proc(
 	root_uri, root_ns_p := tape.namespace(doc, root_val)
 	root_raw := xp_token_text(&p, doc.nodes[root_key])
 	if xp_failed(&p) { return {}, xp_final_error(&p) }
-	root_prefix, root_local := split_qname(root_raw)
+	root_prefix, root_local := tape.split_qname(root_raw)
 	if root_local != "schema" {
 		return {}, make_error_node(.No_Schema, "root element must be xs:schema", err_alloc, doc, root_val, root_raw)
 	}
 	if root_ns_p == .Found {
-		if root_uri != XSD_NAMESPACE { return {}, make_error_node(.No_Schema, "root schema element is not in the XML Schema namespace", err_alloc, doc, root_val, root_uri) }
+		if root_uri != rules.XSD_NAMESPACE { return {}, make_error_node(.No_Schema, "root schema element is not in the XML Schema namespace", err_alloc, doc, root_val, root_uri) }
 		if _, has_u := xp_lookup_prefix(&p, root_prefix); !has_u {
 			_ = xp_push(&p, &p.ns_stack, Ns_Binding{prefix = root_prefix, uri = root_uri})
 		}
 	} else if ns_u, has_u := xp_lookup_prefix(&p, root_prefix); has_u {
-		if ns_u != XSD_NAMESPACE { return {}, make_error_node(.No_Schema, "root schema element is not in the XML Schema namespace", err_alloc, doc, root_val, ns_u) }
+		if ns_u != rules.XSD_NAMESPACE { return {}, make_error_node(.No_Schema, "root schema element is not in the XML Schema namespace", err_alloc, doc, root_val, ns_u) }
 	} else if root_prefix == "" || root_prefix == "xs" || root_prefix == "xsd" {
 		p.relaxed_ns = true
 	} else {
 		return {}, make_error_node(.No_Schema, "root schema element has unknown namespace prefix", err_alloc, doc, root_val, root_raw)
 	}
 
-	if tns, has_tns := xp_attr_in(&p, root_facts, "targetNamespace"); has_tns { p.schema.target_namespace = tns }
+	if tns, has_tns := xp_attr_in(&p, root_facts, "targetNamespace"); has_tns { p.schema.target_namespace = strings.trim_space(tns) }
 	if bd, has_bd := xp_attr_in(&p, root_facts, "blockDefault"); has_bd {
 		p.schema.block_default, _ = xp_parse_deriv_set(&p, bd, {.Extension, .Restriction, .Substitution}, root_val)
 	}

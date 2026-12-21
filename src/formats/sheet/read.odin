@@ -654,7 +654,7 @@ validate_workbook_constraints :: proc(
 
 	// Check node-count and slab memory budgets.
 	total_nodes, total_slab = estimate_document_footprint(wb, sopts)
-	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
+	max_nodes := tape.node_limit(opts)
 	if total_nodes > max_nodes || total_nodes > u64(max(int)) / size_of(tape.Node) {
 		return 0, 0, tape.Exceeded{at = 0, kind = .Nodes}
 	}

@@ -483,6 +483,25 @@ xml_arrays_namespace_expanded_and_close_end_on_wrapped_elements :: proc(t: ^test
 		testing.expect(t, ok_r)
 		testing.expect_value(t, end_r, u64(len(src)))
 	}
+	{
+		// R1-C4: `normalize_arrays` installs `res.present` when the sole fact sat on a dropped duplicate key.
+		doc, err := xml.build(transmute([]u8)string(`<r><a>1</a><a>2</a></r>`), .Xml)
+		testing.expect_value(t, err, tape.Error(nil))
+		defer tape.destroy(&doc)
+		r := tape.Reader{doc = &doc}
+		rv, _ := tape.member(r, tape.ROOT, "r")
+		c, _, _ := tape.children(r, rv, context.allocator)
+		defer tape.destroy_children(&c)
+		k1, _, _ := tape.next_child(r, &c)
+		k2, _, _ := tape.next_child(r, &c)
+		facts := make([]tape.Fact, 1)
+		facts[0] = tape.Fact{node = k2, lo = 0, n = 1, kind = .Comment}
+		free(raw_data(doc.facts), doc.allocator)
+		doc.facts, doc.present = facts, {.Comment}
+		_ = k1
+		testing.expect_value(t, xml.normalize_arrays(&doc, .Schema), tape.Error(nil))
+		testing.expect(t, .Comment not_in doc.present && len(doc.facts) == 0)
+	}
 }
 
 @(test)

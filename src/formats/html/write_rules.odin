@@ -4,7 +4,6 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:strings"
 import "stury:lib/base/kernel"
-import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -87,8 +86,8 @@ same_facts_range :: proc "contextless" (x: ^tape.Document, a: tape.Node_Index, y
 	fa_has := len(fa) > 0 && fa[0].node < end_a && fa[len(fa) - 1].node >= a
 	fb_has := len(fb) > 0 && fb[0].node < end_b && fb[len(fb) - 1].node >= b
 	if !fa_has && !fb_has { return true }
-	i := docbuf.facts_from(fa, a) if fa_has else len(fa)
-	j := docbuf.facts_from(fb, b) if fb_has else len(fb)
+	i := tape.facts_from(fa, a) if fa_has else len(fa)
+	j := tape.facts_from(fb, b) if fb_has else len(fb)
 	for {
 		if attrs_only {
 			for i < len(fa) && fa[i].node < end_a && fa[i].kind != .Attribute { i += 1 }

@@ -82,6 +82,15 @@ need_join :: proc(scratch: runtime.Allocator, x, y: Need, max_paths := MAX_DEMAN
 	return {facts = facts, paths = out[:]}
 }
 
+@(private = "file")
+step_repeats :: #force_inline proc "contextless" (s: tape.Step) -> bool {
+	#partial switch _ in s {
+	case tape.All, tape.Slice, tape.Descend:
+		return true
+	}
+	return false
+}
+
 need_prepend :: proc(
 	scratch: runtime.Allocator,
 	step: tape.Step,
@@ -113,7 +122,7 @@ need_prepend :: proc(
 		}
 		steps[0] = step
 		copy(steps[1:], p.steps)
-		ps[i] = {steps = steps, grain = p.grain, limit = p.limit, attr = p.attr}
+		ps[i] = {steps = steps, grain = p.grain, limit = 0 if step_repeats(step) else p.limit, attr = p.attr}
 	}
 	return {facts = child.facts, paths = ps}
 }
@@ -142,6 +151,10 @@ need_prefix :: proc(scratch: runtime.Allocator, prefix: []tape.Step, n: Need, ma
 	if ep != nil || len(pd) < len(n.paths) {
 		return whole_need(.Analysis_Cap, n.facts)
 	}
+	clears_limit := false
+	for s in prefix {
+		clears_limit ||= step_repeats(s)
+	}
 	for p, i in n.paths {
 		if max_depth > 0 && len(prefix) + len(p.steps) > max_depth {
 			return whole_need(.Analysis_Cap, n.facts)
@@ -152,7 +165,7 @@ need_prefix :: proc(scratch: runtime.Allocator, prefix: []tape.Step, n: Need, ma
 		}
 		copy(steps[:len(prefix)], prefix)
 		copy(steps[len(prefix):], p.steps)
-		pd[i] = {steps = steps, grain = p.grain, limit = p.limit, attr = p.attr}
+		pd[i] = {steps = steps, grain = p.grain, limit = 0 if clears_limit else p.limit, attr = p.attr}
 	}
 	return {facts = n.facts, paths = pd}
 }

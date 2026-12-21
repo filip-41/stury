@@ -249,16 +249,6 @@ decode_node_str :: proc(b: ^Tree_Builder, idx: tape.Node_Index) -> (res: string,
 }
 
 @(private = "file")
-split_qname :: proc "contextless" (qname: string) -> (prefix, local: string) {
-	for i in 0 ..< len(qname) {
-		if qname[i] == ':' {
-			return qname[:i], qname[i + 1:]
-		}
-	}
-	return "", qname
-}
-
-@(private = "file")
 resolve_ns :: proc "contextless" (b: ^Tree_Builder, prefix: string) -> string {
 	if prefix == "xml" {
 		return XML_NAMESPACE_URI
@@ -826,14 +816,9 @@ open_element :: proc(
 			kt, vt := tape.attribute(b.doc, f)
 			aname := decode_tok_str(b, kt) or_return
 			aval := decode_tok_str(b, vt) or_return
-			if aname == "xmlns" {
-				has_default_xmlns = true
-				if _, err := append(&b.ns_stack, Tree_Ns_Entry{prefix = "", uri = aval}); err != nil {
-					b.err = .Memory
-					return false
-				}
-			} else if len(aname) > 6 && aname[:6] == "xmlns:" {
-				if _, err := append(&b.ns_stack, Tree_Ns_Entry{prefix = aname[6:], uri = aval}); err != nil {
+			if pfx, ok := tape.xmlns_prefix(aname); ok {
+				if len(pfx) == 0 { has_default_xmlns = true }
+				if _, err := append(&b.ns_stack, Tree_Ns_Entry{prefix = pfx, uri = aval}); err != nil {
 					b.err = .Memory
 					return false
 				}
@@ -852,7 +837,7 @@ open_element :: proc(
 		}
 	}
 
-	eprefix, elocal := split_qname(tag_name)
+	eprefix, elocal := tape.split_qname(tag_name)
 	ens_uri := resolve_ns(b, eprefix)
 
 	elem_id := add_node(b, {
@@ -882,7 +867,7 @@ open_element :: proc(
 	// Build attribute nodes.
 	attr_lo := u32(len(b.tree.attrs))
 	for a in b.attr_scratch[attr_mark:] {
-		aprefix, alocal := split_qname(a.name)
+		aprefix, alocal := tape.split_qname(a.name)
 		ans_uri := resolve_ns(b, aprefix) if len(aprefix) > 0 else ""
 		aid := add_node(b, {
 			kind         = .Attribute,
@@ -1122,7 +1107,7 @@ build_tree :: proc(
 	}
 
 	eff_depth := int(budget.depth) if budget.depth > 0 else int(tape.DEFAULT_DEPTH)
-	max_steps := budget.steps if budget.steps > 0 else DEFAULT_MAX_STEPS
+	max_steps := budget.steps if budget.steps > 0 else tape.DEFAULT_MAX_STEPS
 
 	b := Tree_Builder {
 		tree                = &tree,

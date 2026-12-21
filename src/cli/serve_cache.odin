@@ -255,11 +255,10 @@ fnv1a_u64 :: proc "contextless" (kind: Serve_Cache_Kind, opts_key, source: strin
 
 @(private, optimization_mode = "favor_size")
 format_hex_u64 :: proc "contextless" (v: u64) -> [16]u8 {
-	hex := "0123456789abcdef"
 	out: [16]u8
 	x := v
 	for i := 15; i >= 0; i -= 1 {
-		out[i] = hex[x & 0xf]
+		out[i] = spell.HEX_LOWER[x & 0xf]
 		x >>= 4
 	}
 	return out

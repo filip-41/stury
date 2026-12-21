@@ -2,7 +2,6 @@ package render
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:math"
 import "core:simd"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
@@ -11,9 +10,6 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
 // Scalar/key/number cell formatting, iterative compact JSON for nested containers, cell escaping, and display width.
-
-@(private = "file", rodata)
-HEX_DIGITS := "0123456789abcdef"
 
 @(private, cold, require_results)
 no_text_err :: #force_no_inline proc "contextless" (w: ^write.Tree, at: tape.Node_Index) -> write.Error {
@@ -93,7 +89,7 @@ append_value_cell :: proc(b: ^Grid_Builder, w: ^write.Tree, at: tape.Node_Index)
 		return append_raw_span(b, &b.grid.cells, "false")
 	case .Number:
 		doc := w.doc
-		if doc.format != nil && .Json_Numbers in doc.format.caps && node.spelling & tape.NUMBER_KIND == 0 && .Held not_in doc.flags {
+		if tape.has_fast_text_numbers(doc) && node.spelling & tape.NUMBER_KIND == 0 {
 			return append_raw_span(b, &b.grid.cells, string(doc.src[node.lo:][:node.n]), .Numeric)
 		}
 		buf: [write.NUMBER_ROOM]u8 = ---
@@ -197,11 +193,8 @@ number_spelling :: proc(w: ^write.Tree, at: tape.Node_Index, buf: ^[write.NUMBER
 		return "", false, w.err
 	}
 	if n, ok := tape.node_number(w.doc, at); ok && n.kind == .Float {
-		f := transmute(f64)n.bits
-		switch {
-		case math.is_nan(f):    return "NaN", true, nil
-		case math.is_inf(f, 1): return "Infinity", true, nil
-		case math.is_inf(f, -1): return "-Infinity", true, nil
+		if nf := spell.nonfinite_f64(transmute(f64)n.bits); nf != "" {
+			return nf, true, nil
 		}
 	}
 	if .Binary not_in w.doc.format.caps {
@@ -307,11 +300,11 @@ find_escape_byte :: #force_inline proc "contextless" (p: [^]u8, n: int, $MD: boo
 	if n >= 16 {
 		i := 0
 		for ; i + 16 <= n; i += 16 {
-			if bad_vec(intrinsics.unaligned_load((^#simd[16]u8)(p[i:]))) {
+			if bad_vec(kernel.load16(p[i:])) {
 				return i
 			}
 		}
-		if i < n && bad_vec(intrinsics.unaligned_load((^#simd[16]u8)(p[n - 16:]))) {
+		if i < n && bad_vec(kernel.load16(p[n - 16:])) {
 			return i
 		}
 		return -1
@@ -381,7 +374,7 @@ append_escaped_slow :: #force_no_inline proc(dst: ^[dynamic]u8, raw: []u8, first
 				append(dst, tok) or_return
 				width += len(tok)
 			} else {
-				esc := [4]u8{'\\', 'x', HEX_DIGITS[c >> 4], HEX_DIGITS[c & 0xF]}
+				esc := [4]u8{'\\', 'x', spell.HEX_LOWER[c >> 4], spell.HEX_LOWER[c & 0xF]}
 				append(dst, ..esc[:]) or_return
 				width += 4
 			}
@@ -390,12 +383,12 @@ append_escaped_slow :: #force_no_inline proc(dst: ^[dynamic]u8, raw: []u8, first
 			r, sz := utf8.decode_rune_in_string(s[i:])
 			// Escape invalid UTF-8 bytes (including raw 8-bit C1 CSI `0x9B`) and UTF-8 C1 controls (U+0080..U+009F).
 			if r == utf8.RUNE_ERROR && sz == 1 {
-				esc := [4]u8{'\\', 'x', HEX_DIGITS[c >> 4], HEX_DIGITS[c & 0xF]}
+				esc := [4]u8{'\\', 'x', spell.HEX_LOWER[c >> 4], spell.HEX_LOWER[c & 0xF]}
 				append(dst, ..esc[:]) or_return
 				width += 4
 				i += 1
 			} else if r >= 0x80 && r <= 0x9F {
-				esc := [6]u8{'\\', 'u', '0', '0', HEX_DIGITS[(r >> 4) & 0xF], HEX_DIGITS[r & 0xF]}
+				esc := [6]u8{'\\', 'u', '0', '0', spell.HEX_LOWER[(r >> 4) & 0xF], spell.HEX_LOWER[r & 0xF]}
 				append(dst, ..esc[:]) or_return
 				width += 6
 				i += max(sz, 1)

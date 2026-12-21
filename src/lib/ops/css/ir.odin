@@ -1,7 +1,6 @@
 package css
 
 import "base:runtime"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // CSS selectors over a markup document: the static part of Selectors Level 4, compiled once by `compile` and matched by
@@ -65,7 +64,7 @@ Test_Kind :: enum u8 {
 	Root,
 	Empty,
 	Nth,          // every `:nth-*` and the child and type positions, by `flags` and `list`
-	Type_Ns,      // namespaced type selector (`*|local`, `|local`, `p|local`, `|`, `p|*`)
+	Type_Ns,      // namespaced type selector (`*|local`, `|local`, `p|local`, `|*`, `p|*`)
 	Attribute_Ns, // namespaced attribute selector (`[*|attr]`, `[|attr]`, `[p|attr]`)
 }
 
@@ -109,10 +108,11 @@ Test_Payload :: struct #raw_union {
 	},
 }
 
-// One test of a compound. `payload.named` holds the name and 8-byte prefix word for `.Type`, `payload.match` holds
-// `name` and `value` runs of `text` for `.Attribute`, `payload.nth` (`a`, `b`) holds `An+B` for `.Nth` (an element's
-// position `p >= 1` passes when `p = a*n + b` for some `n >= 0`), and `list` is a run of `complexes`: the argument of
-// `:is`, `:not` and `:has`, or the `of S` of `:nth-child`, empty for none.
+// One test of a compound. `payload.named` holds the name (and 8-byte prefix word for `.Type`) for `.Type`/`.Type_Ns`,
+// `payload.match` holds `name` and `value` runs of `text` for `.Attribute`/`.Attribute_Ns`, `payload.nth` (`a`, `b`) holds
+// `An+B` for `.Nth` (an element's position `p >= 1` passes when `p = a*n + b` for some `n >= 0`), and `list` is a run of
+// `complexes` (the argument of `:is`, `:not`, `:has`, or `:nth-child(of S)`, empty for none) — or a namespace prefix run
+// in `text` when `.Ns_Prefix` is set on `.Type_Ns`/`.Attribute_Ns`.
 @(private)
 Test :: struct {
 	payload: Test_Payload,
@@ -130,12 +130,11 @@ Detail :: enum u8 {
 	Syntax,
 	Pseudo_Class,
 	Pseudo_Element,
-	Namespace,
 	Nesting,
 }
 
 // The fault table of a selector, which every fault `compile` returns points to.
-@(rodata)
+@(private, rodata)
 RULES := tape.Rules {
 	"css",
 	{
@@ -143,7 +142,6 @@ RULES := tape.Rules {
 		{"syntax", "Invalid selector"},
 		{"pseudo_class", "Unsupported pseudo-class"},
 		{"pseudo_element", "Unsupported pseudo-element"},
-		{"namespace", "Unsupported namespace prefix"},
 		{"nesting", "Selector nested too deeply"},
 	},
 }
@@ -154,12 +152,6 @@ MAX_NESTING :: 32
 // The most compounds along any chain of nested selectors. Matching recurses at most this many frames across
 // complex selectors and nested `:is`/`:where`/`:not`/`:has`/`:nth-child(of S)`, bounding native stack use.
 MAX_COMPOUNDS :: 256
-
-// Whether `a` and `b` are the same text but for the case of ASCII letters.
-@(private)
-fold_equal :: #force_inline proc "contextless" (a, b: string) -> bool {
-	return spell.ascii_eq_fold(a, b)
-}
 
 // Shrinks dynamic array `arr` to `n` (`0 <= n <= len(arr)`) without calling `runtime._resize_dynamic_array`.
 @(private)

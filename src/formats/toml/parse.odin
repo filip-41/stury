@@ -3,6 +3,7 @@ package toml
 import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/base/spell"
+import "stury:lib/codec/config"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -107,7 +108,7 @@ give_heads :: #force_no_inline proc(p: ^Parser, id: u32) {
 		dir_end := p.pending
 		for i in p.pending ..< u32(len(p.tree.comments)) {
 			c := p.tree.comments[i]
-			if !tape.is_file_header_comment(p.src[c.lo : c.lo + u64(c.n)]) {
+			if !config.is_file_header_comment(p.src[c.lo : c.lo + u64(c.n)]) {
 				break
 			}
 			dir_end = i + 1

@@ -36,29 +36,82 @@ markup_array_group_add :: proc(
 	return nil
 }
 
+@(private = "file")
+emit_text_run_splice :: proc(cx: ^Markup_Cx, vn: tape.Node_Index, h: edit.Handle) -> edit.Error {
+	bn := cx.doc.nodes[vn]
+	buf := make([dynamic]u8, 0, 32, cx.allocator) or_return
+	cx.spec.spell_content(cx.spec.data, cx.ov, h, tape.NO_NODE, &buf) or_return
+	edit.push_splice(cx.splices, bn.lo, bn.lo + u64(bn.n), buf[:], vn, subtree_only = true) or_return
+	return nil
+}
+
+@(private = "file")
+check_markup_elems :: proc(cx: ^Markup_Cx, elems: []edit.Handle) -> edit.Error {
+	if len(elems) == 0 {
+		return edit.refuse(.Empty_Markup_Array, "markup element cannot be replaced by an empty array")
+	}
+	for eh in elems {
+		if edit.node_kind(cx.ov, eh) == .Array {
+			return edit.refuse(.Nested_Markup_Array, "markup does not support nested arrays")
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+emit_array_replace_facts :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Element, tag_name: string, n: ^edit.Edit_Node, first_buf: ^[dynamic]u8) -> edit.Error {
+	if n == nil || len(n.facts) == 0 { return nil }
+	for f in n.facts {
+		#partial switch f.kind {
+		case .Comment, .Comment_Inline:
+			emit_markup_comment_fact(cx, v, el, f) or_return
+		case .Comment_Foot:
+			if f.deleted || len(f.values) == 0 { continue }
+			if first_buf == nil {
+				return edit.refuse(.Fact_No_Place, "element replaced by an array has no closing tag for foot comment", el.lo)
+			}
+			close_n := len(tag_name) + 3
+			if len(first_buf^) < close_n || string(first_buf^[len(first_buf^) - close_n : len(first_buf^) - close_n + 2]) != "</" {
+				return edit.refuse(.Fact_No_Place, "self-closing or void element cannot hold a foot comment", el.lo)
+			}
+			foot := make([dynamic]u8, 0, 32, cx.allocator) or_return
+			spell_node_markup_comments(cx, n, .Comment_Foot, &foot) or_return
+			close_at := len(first_buf^) - close_n
+			inject_at_elems(first_buf, close_at, ..foot[:]) or_return
+		case .Attribute:
+			if !f.deleted && len(f.values) > 0 {
+				return edit.refuse(.Fact_No_Place, "cannot attach attribute to element replaced by an array", el.lo)
+			}
+		case:
+			if !f.deleted { cx.dropped += {f.kind} }
+		}
+	}
+	return nil
+}
+
 @(private)
 emit_markup_replace :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edit_Node) -> edit.Error {
 	if n.base == tape.NO_NODE { return nil }
 	v := n.base
 	if v == tape.ROOT {
 		if edit.node_kind(cx.ov, h) != .Object {
-			return edit.refuse(.Root_Shape, "markup document root must have exactly one root element", v)
+			return edit.refuse(.Root_Shape, "markup document root must have exactly one root element")
 		}
 		ms, _ := edit.effective_members(cx.ov, h, cx.allocator) or_return
 		if !cx.spec.multi_root && (len(ms) != 1 || effective_kind(cx, ms[0].handle, ms[0].base_val) == .Array) {
-			return edit.refuse(.Root_Shape, "markup document root must have exactly one root element", v)
+			return edit.refuse(.Root_Shape, "markup document root must have exactly one root element")
 		}
 		el := cx.spec.element(cx.doc, v)
 		buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
 		for m in ms {
 			if m.key == tape.TEXT_KEY {
-				if !cx.spec.multi_root { return edit.refuse(.Bad_Name, "invalid markup root element name", v) }
+				if !cx.spec.multi_root { return edit.refuse(.Bad_Name, "invalid markup root element name") }
 				if mk := effective_kind(cx, m.handle, m.base_val); mk == .Array || mk == .Object {
-					return edit.refuse(.Text_Markup, "cannot insert element or array as #text", v)
+					return edit.refuse(.Text_Markup, "cannot insert element or array as #text")
 				}
 				cx.spec.spell_content(cx.spec.data, cx.ov, m.handle, m.base_val, &buf) or_return
 			} else {
-				if !cx.spec.is_name(transmute([]u8)m.key) { return edit.refuse(.Bad_Name, "invalid markup root element name", v) }
+				if !cx.spec.is_name(transmute([]u8)m.key) { return edit.refuse(.Bad_Name, "invalid markup root element name") }
 				if m.handle != edit.NO_HANDLE {
 					spell_markup_element(cx, m.key, m.handle, &buf, tape.ROOT) or_return
 				} else {
@@ -72,29 +125,21 @@ emit_markup_replace :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edit_Node) 
 	}
 	if is_text_run(cx.doc, v) {
 		if k := edit.node_kind(cx.ov, h); k == .Array || k == .Object {
-			return edit.refuse(.Text_Markup, "cannot replace #text run with element or array", v)
+			return edit.refuse(.Text_Markup, "cannot replace #text run with element or array")
 		}
-		node := cx.doc.nodes[v]
-		buf := make([dynamic]u8, 0, 32, cx.allocator) or_return
-		cx.spec.spell_content(cx.spec.data, cx.ov, h, tape.NO_NODE, &buf) or_return
-		edit.push_splice(cx.splices, node.lo, node.lo + u64(node.n), buf[:], v, subtree_only = true) or_return
-		return nil
+		return emit_text_run_splice(cx, v, h)
 	}
 
 	el := cx.spec.element(cx.doc, v)
 	tag_name := element_tag_name(cx, v, el) or_return
 	expanded := false
 	if n.state == .Replaced && n.val.kind == .Array {
-		if len(n.elems) == 0 {
-			return edit.refuse(.Empty_Markup_Array, "markup element cannot be replaced by an empty array", v)
-		}
-		for eh in n.elems {
-			if edit.node_kind(cx.ov, eh) == .Array {
-				return edit.refuse(.Nested_Markup_Array, "markup does not support nested arrays", v)
-			}
-		}
+		check_markup_elems(cx, n.elems[:]) or_return
 		buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
 		spell_markup_element(cx, tag_name, n.elems[0], &buf, v, dest_include_self = false) or_return
+		if len(n.facts) > 0 {
+			emit_array_replace_facts(cx, v, el, tag_name, n, &buf) or_return
+		}
 		if len(n.elems) > 1 {
 			lead, lo, _ := markup_extent(cx, v)
 			sep := string(cx.src[lead:lo])
@@ -106,7 +151,6 @@ emit_markup_replace :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edit_Node) 
 		edit.push_splice(cx.splices, el.lo, el.hi, buf[:], v, full_rewalk = true) or_return
 		return nil
 	} else if cx.spec.is_void == nil && n.state == .Replaced && n.val.kind == .Object && cx.doc.nodes[v].kind == .Object && !el.empty && (emit_object_inplace_replace(cx, v, n) or_return) {
-		expanded = false
 	} else {
 		expanded = emit_element_content_splice(cx, v, el, tag_name, h, n) or_return
 	}
@@ -138,7 +182,8 @@ match_inplace_children :: proc(cx: ^Markup_Cx, v: tape.Node_Index, n: ^edit.Edit
 		m := n.members[idx]
 		is_txt := is_text_run(cx.doc, vn)
 		name := tape.TEXT_KEY if is_txt else string(tape.span_bytes(cx.doc, cx.doc.nodes[kn].lo, cx.doc.nodes[kn].n))
-		if !markup_name_eq(name, m.key, cx.spec.case_fold) { return false, nil }
+		// XML-only: caller checks cx.spec.is_void == nil.
+		if name != m.key { return false, nil }
 		mk := edit.node_kind(cx.ov, m.value)
 		if (is_txt && (mk == .Array || mk == .Object)) || (!is_txt && mk == .Array) { return false, nil }
 		mn, _ := edit.get_node(cx.ov, m.value)
@@ -161,10 +206,7 @@ emit_object_inplace_replace :: proc(cx: ^Markup_Cx, v: tape.Node_Index, n: ^edit
 		if f.mn == nil { continue }
 		if f.is_text {
 			if f.mn.state == .Replaced && f.mn.val.kind == .Base_Ref && f.mn.val.base_ref == f.vn { continue }
-			bn := cx.doc.nodes[f.vn]
-			buf := make([dynamic]u8, 0, 32, cx.allocator) or_return
-			cx.spec.spell_content(cx.spec.data, cx.ov, f.h, tape.NO_NODE, &buf) or_return
-			edit.push_splice(cx.splices, bn.lo, bn.lo + u64(bn.n), buf[:], f.vn, subtree_only = true) or_return
+			emit_text_run_splice(cx, f.vn, f.h) or_return
 			continue
 		}
 		cel := cx.spec.element(cx.doc, f.vn)
@@ -191,7 +233,7 @@ emit_element_content_splice :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Elem
 	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
 	spell_markup_content(cx, val_h, tape.NO_NODE, &buf, v) or_return
 	if len(buf) > 0 && cx.spec.is_void != nil && cx.spec.is_void(tag_name) {
-		return false, edit.refuse(.Void_Content, "void element cannot hold content", v, el.lo)
+		return false, edit.refuse(.Void_Content, "void element cannot hold content", el.lo)
 	}
 	if !el.empty {
 		edit.push_splice(cx.splices, el.open, el.close, buf[:], v, subtree_only = true) or_return
@@ -201,7 +243,7 @@ emit_element_content_splice :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Elem
 		exp := make([dynamic]u8, 0, len(buf) + len(tag_name) + 5, cx.allocator) or_return
 		append(&exp, '>') or_return
 		append(&exp, ..buf[:]) or_return
-		if foot_owner != nil { spell_node_markup_comments(cx, foot_owner, .Comment_Foot, &exp) or_return }
+		spell_node_markup_comments(cx, foot_owner, .Comment_Foot, &exp) or_return
 		append_markup_close_tag(&exp, tag_name) or_return
 		// Expanding `<a/>` into `>content</a>` crosses the element tag boundary and requires a full rebuild.
 		edit.push_splice(cx.splices, el.open, el.hi, exp[:], v, subtree_only = false, full_rewalk = true) or_return
@@ -215,15 +257,15 @@ emit_markup_array_group :: proc(
 	cx: ^Markup_Cx, base_c: tape.Node_Index, occ: []tape.Node_Index,
 	first_h: edit.Handle, cn: ^edit.Edit_Node, stack: ^[dynamic]edit.Handle,
 ) -> edit.Error {
-	if len(cn.elems) == 0 {
-		return edit.refuse(.Empty_Markup_Array, "markup element cannot be replaced by an empty array", occ[0])
-	}
-	for eh in cn.elems {
-		if edit.node_kind(cx.ov, eh) == .Array {
-			return edit.refuse(.Nested_Markup_Array, "markup does not support nested arrays", occ[0])
+	check_markup_elems(cx, cn.elems[:]) or_return
+
+	occ_idx: map[tape.Node_Index]int
+	if len(occ) > 32 {
+		occ_idx = make(map[tape.Node_Index]int, len(occ), cx.allocator) or_return
+		for ovn, oi in occ {
+			if _, merr := map_insert(&occ_idx, ovn, oi); merr != nil { return merr }
 		}
 	}
-
 	elem_occ := make([]int, len(cn.elems), cx.allocator) or_return
 	for eh, j in cn.elems {
 		elem_occ[j] = -1
@@ -231,30 +273,32 @@ emit_markup_array_group :: proc(
 		if !ok { continue }
 		bn := en.val.base_ref if (en.state == .Replaced && en.val.kind == .Base_Ref) else (edit.node_base_container(en) if en.state != .Replaced else tape.NO_NODE)
 		if bn == tape.NO_NODE { continue }
-		for ovn, oi in occ {
-			if ovn == bn { elem_occ[j] = oi; break }
+		if len(occ) > 32 {
+			if oi, found := occ_idx[bn]; found { elem_occ[j] = oi }
+		} else {
+			for ovn, oi in occ {
+				if ovn == bn { elem_occ[j] = oi; break }
+			}
 		}
 	}
 
 	// Longest increasing subsequence of `(ej, occ_idx)` keeps surviving base occurrences in place.
 	Match_Pair :: struct { ej, oi: int }
-	tails_val := make([dynamic]int, 0, min(len(cn.elems), len(occ)), cx.allocator) or_return
 	tails_j := make([dynamic]int, 0, min(len(cn.elems), len(occ)), cx.allocator) or_return
 	prev_j := make([]int, len(cn.elems), cx.allocator) or_return
 	for &p in prev_j { p = -1 }
 	for oi, j in elem_occ {
 		if oi < 0 { continue }
-		lo, hi := 0, len(tails_val)
+		lo, hi := 0, len(tails_j)
 		for lo < hi {
 			mid := lo + (hi - lo) >> 1
-			if tails_val[mid] < oi { lo = mid + 1 } else { hi = mid }
+			if elem_occ[tails_j[mid]] < oi { lo = mid + 1 } else { hi = mid }
 		}
 		if lo > 0 { prev_j[j] = tails_j[lo - 1] }
-		if lo == len(tails_val) {
-			append(&tails_val, oi) or_return
+		if lo == len(tails_j) {
 			append(&tails_j, j) or_return
-		} else if oi < tails_val[lo] {
-			tails_val[lo], tails_j[lo] = oi, j
+		} else if oi < elem_occ[tails_j[lo]] {
+			tails_j[lo] = j
 		}
 	}
 
@@ -263,6 +307,7 @@ emit_markup_array_group :: proc(
 		for vn in occ[1:] {
 			lead, _, hi := markup_extent(cx, vn)
 			edit.push_splice(cx.splices, lead, hi, base_node = base_c, full_rewalk = true) or_return
+			delete_markup_item_comments(cx, vn, base_c) or_return
 		}
 		return nil
 	}
@@ -293,7 +338,9 @@ emit_markup_array_group :: proc(
 				}
 			}
 		}
-		if mp.oi == 0 && len(cn.facts) > 0 { emit_markup_facts_for(cx, occ[0], el0, cn, skip_foot = false) or_return }
+	}
+	if matched[0].oi == 0 && len(cn.facts) > 0 {
+		emit_markup_facts_for(cx, occ[0], el0, cn, skip_foot = false) or_return
 	}
 
 	for g in 0 ..= len(matched) {
@@ -310,24 +357,37 @@ emit_markup_array_group :: proc(
 			el := cx.spec.element(cx.doc, vn)
 			buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
 			spell_markup_element(cx, tag_name, cn.elems[ej_lo + k], &buf, base_c) or_return
+			if g == 0 && k == 0 && matched[0].oi != 0 && len(cn.facts) > 0 {
+				emit_array_replace_facts(cx, occ[0], el0, tag_name, cn, &buf) or_return
+			}
 			edit.push_splice(cx.splices, el.lo, el.hi, buf[:], base_c, full_rewalk = true) or_return
 		}
 		for k in paired ..< del_n {
-			lead, _, hi := markup_extent(cx, occ[oi_lo + k])
+			vn := occ[oi_lo + k]
+			lead, _, hi := markup_extent(cx, vn)
+			skip_node: ^edit.Edit_Node = nil
+			if g == 0 && k == 0 && matched[0].oi != 0 && len(cn.facts) > 0 {
+				el_adj := el0
+				el_adj.lo = lead
+				emit_array_replace_facts(cx, occ[0], el_adj, tag_name, cn, nil) or_return
+				skip_node = cn
+			}
 			edit.push_splice(cx.splices, lead, hi, base_node = base_c, full_rewalk = true) or_return
+			delete_markup_item_comments(cx, vn, base_c, skip_node) or_return
 		}
 		if ins_n > paired {
 			more := make([dynamic]u8, 0, 64, cx.allocator) or_return
 			after := paired > 0 || g > 0
 			anchor := (occ[oi_lo + paired - 1] if paired > 0 else occ[matched[g - 1].oi]) if after else occ[matched[0].oi]
 			lead, lo, hi := markup_extent(cx, anchor)
+			head_lo, inline_hi := edit.base_item_comment_bounds(cx.doc, anchor, lo, hi)
 			sep := string(cx.src[lead:lo])
 			for eh in cn.elems[ej_lo + paired : ej_hi] {
 				if after { append(&more, sep) or_return }
 				spell_markup_element(cx, tag_name, eh, &more, base_c) or_return
 				if !after { append(&more, sep) or_return }
 			}
-			pos := hi if after else lo
+			pos := inline_hi if after else head_lo
 			edit.push_splice(cx.splices, pos, pos, more[:], base_c, full_rewalk = true) or_return
 		}
 	}

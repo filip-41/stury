@@ -145,7 +145,7 @@ dsv_find_header_col :: proc "contextless" (keys: []string, name: string, ci, kee
 	}
 	if idx < 0 && ci {
 		for hk, i in keys {
-			if ascii_eq_fold(hk, name) {
+			if spell.ascii_eq_fold(hk, name) {
 				idx = i
 				if keep_first { return idx }
 			}

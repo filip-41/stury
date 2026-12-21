@@ -1,11 +1,41 @@
 package toml
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:unicode/utf8"
 import "stury:lib/ops/typed"
-import "stury:lib/ops/write"
 
 // Struct prep for direct TOML marshaling: inline-before-section field ordering and path-specific header tables.
+
+// Inline-or-dynamic slice growth helper for stack-first TOML prep buffers.
+@(private = "file", require_results)
+inline_buf_grow :: proc(inline_buf: []$T, dyn: ^[dynamic]T, cur_len, need: int) -> ([]T, runtime.Allocator_Error) #no_bounds_check {
+	using_dyn := cap(dyn^) > 0
+	if !using_dyn && need <= len(inline_buf) {
+		return inline_buf, nil
+	}
+	if dyn.allocator.procedure == nil {
+		return nil, .Out_Of_Memory
+	}
+	when size_of(T) > 0 {
+		if need > max(int) / size_of(T) {
+			return nil, .Out_Of_Memory
+		}
+	}
+	if !using_dyn || len(dyn^) < need {
+		base := len(dyn^) if using_dyn else len(inline_buf)
+		hi := max(need, base)
+		max_elems := max(int) / size_of(T) when size_of(T) > 0 else max(int)
+		target := hi * 2 if hi <= max_elems / 2 else max(need, base)
+		if err := non_zero_resize(dyn, target); err != nil || len(dyn^) < target || raw_data(dyn^) == nil {
+			return nil, err if err != nil else .Out_Of_Memory
+		}
+		if !using_dyn && cur_len > 0 {
+			intrinsics.mem_copy_non_overlapping(raw_data(dyn^), raw_data(inline_buf), cur_len * size_of(T))
+		}
+	}
+	return dyn[:], nil
+}
 
 @(private)
 Field_Class :: enum u8 {
@@ -159,7 +189,7 @@ toml_prep_init :: proc(ft: ^Fast_Toml, prep: ^Toml_Prep, plan: ^Plan, allocator:
 	// Append 16-byte pad to `hdr_slice` so `typed.put_fast_bytes` can safely load 16 bytes from any header.
 	pad_end := prep.hdr_len + 16
 	perr: runtime.Allocator_Error
-	if prep.hdr_slice, perr = write.inline_buf_grow(prep.inline_hdr, &prep.hdr_dyn, prep.hdr_len, pad_end); perr != nil {
+	if prep.hdr_slice, perr = inline_buf_grow(prep.inline_hdr, &prep.hdr_dyn, prep.hdr_len, pad_end); perr != nil {
 		return nil, nil, perr
 	}
 	for i in prep.hdr_len ..< pad_end {
@@ -183,7 +213,7 @@ toml_prep_struct :: proc(prep: ^Toml_Prep, plan: ^Plan, st: typed.Plan_Struct, s
 
 	lo := prep.sidx_len
 	err: runtime.Allocator_Error
-	if prep.sidx_slice, err = write.inline_buf_grow(prep.inline_sidx, &prep.sidx_dyn, lo, lo + scount); err != nil {
+	if prep.sidx_slice, err = inline_buf_grow(prep.inline_sidx, &prep.sidx_dyn, lo, lo + scount); err != nil {
 		return err
 	}
 	sub := prep.sidx_slice[lo:lo + scount]
@@ -210,10 +240,10 @@ toml_prep_struct :: proc(prep: ^Toml_Prep, plan: ^Plan, st: typed.Plan_Struct, s
 		sort_group :: proc(plan: ^Plan, st: typed.Plan_Struct, g: []u32) #no_bounds_check {
 			for a in 1 ..< len(g) {
 				cur_idx := g[a]
-				_, na := typed.struct_member_info(plan, st, int(cur_idx))
+				na := typed.struct_member_info(plan, st, int(cur_idx))
 				j := a - 1
 				for j >= 0 {
-					_, nb := typed.struct_member_info(plan, st, int(g[j]))
+					nb := typed.struct_member_info(plan, st, int(g[j]))
 					if !(na < nb) {
 						break
 					}
@@ -259,13 +289,13 @@ append_header_segment :: proc(dst: ^[dynamic]u8, name: string, ascii: bool, bad_
 toml_build_node :: proc(prep: ^Toml_Prep, plan: ^Plan, u_idx: u32, path_tmp: ^[dynamic]u8) -> (node_id: u32, err: runtime.Allocator_Error) #no_bounds_check {
 	u := prep.uniq_structs[u_idx]
 	node_id = u32(prep.nodes_len)
-	prep.nodes_slice = write.inline_buf_grow(prep.inline_nodes, &prep.nodes_dyn, prep.nodes_len, prep.nodes_len + 1) or_return
+	prep.nodes_slice = inline_buf_grow(prep.inline_nodes, &prep.nodes_dyn, prep.nodes_len, prep.nodes_len + 1) or_return
 	prep.nodes_len += 1
 
 	sec_count := int(u.scount - u.inline_cnt)
 	sec_lo := u32(prep.secs_len)
 	if sec_count > 0 {
-		prep.secs_slice = write.inline_buf_grow(prep.inline_secs, &prep.secs_dyn, prep.secs_len, prep.secs_len + sec_count) or_return
+		prep.secs_slice = inline_buf_grow(prep.inline_secs, &prep.secs_dyn, prep.secs_len, prep.secs_len + sec_count) or_return
 		prep.secs_len += sec_count
 	}
 	prep.nodes_slice[node_id] = Toml_Node{
@@ -277,7 +307,7 @@ toml_build_node :: proc(prep: ^Toml_Prep, plan: ^Plan, u_idx: u32, path_tmp: ^[d
 	base_path_len := len(path_tmp^)
 	for k in 0 ..< sec_count {
 		fi := int(prep.sidx_slice[int(u.sidx_lo) + int(u.inline_cnt) + k])
-		_, name := typed.struct_member_info(plan, u.plan_st, fi)
+		name := typed.struct_member_info(plan, u.plan_st, fi)
 		cls, elem_ti := struct_field_class(u.st_info, fi)
 		is_aot := cls == .Aot
 
@@ -290,7 +320,7 @@ toml_build_node :: proc(prep: ^Toml_Prep, plan: ^Plan, u_idx: u32, path_tmp: ^[d
 		brackets := 2 if is_aot else 1
 		hlen := 2 + brackets + len(path_tmp^) + brackets
 		hoff := prep.hdr_len
-		prep.hdr_slice = write.inline_buf_grow(prep.inline_hdr, &prep.hdr_dyn, hoff, hoff + hlen) or_return
+		prep.hdr_slice = inline_buf_grow(prep.inline_hdr, &prep.hdr_dyn, hoff, hoff + hlen) or_return
 		prep.hdr_len += hlen
 		hp := prep.hdr_slice[hoff:]
 		hp[0], hp[1] = '\n', '\n'

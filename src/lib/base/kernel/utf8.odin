@@ -4,19 +4,24 @@ import "base:intrinsics"
 import "core:simd"
 
 // Streaming UTF-8 state across 64-byte blocks. Zero-init, step with `utf8_next`, discard after `utf8_stop`.
-// Kept 64 bytes wide so 32-byte shifts in `before` fold without `vpblendvb` on .V3.
+// Sized to the widest tier register on the target (32 B on amd64 .V3, 16 B elsewhere).
+@(private = "file")
+STATE_BYTES :: 32 when ODIN_ARCH == .amd64 else 16
+@(private = "file")
+S :: #simd[STATE_BYTES]u8
+
 Utf8_State :: struct {
-	prev: W, // last non-ASCII block (or zero after ASCII); only the last tier register is read
-	err:  W, // accumulated error lanes; only the first tier register is written
-	lead: W, // `leads` of `prev`'s last tier register
+	prev: S, // last non-ASCII block (or zero after ASCII); only the last tier register is read
+	err:  S, // accumulated error lanes; only the first tier register is written
+	lead: S, // `leads` of `prev`'s last tier register
 }
-#assert(size_of(Utf8_State) == 192)
+#assert(size_of(Utf8_State) == 3 * STATE_BYTES)
 
 @(private = "file")
-put_register :: #force_inline proc "contextless" (f: ^W, $I: int, r: #simd[$N]u8) {
-	a := transmute([64 / N]#simd[N]u8)f^
+put_register :: #force_inline proc "contextless" (f: ^S, $I: int, r: #simd[$N]u8) {
+	a := transmute([STATE_BYTES / N]#simd[N]u8)f^
 	a[I] = r
-	f^ = transmute(W)a
+	f^ = transmute(S)a
 }
 
 @(private = "file")
@@ -24,9 +29,9 @@ utf8_head :: #force_inline proc "contextless" ($T: Tier, b: Block, s: ^Utf8_Stat
 	N :: VECTOR_BYTES[T]
 	U :: #simd[N]u8
 	w := transmute([64 / N]U)b
-	prev := (transmute([64 / N]U)s.prev)[64 / N - 1]
-	lead := (transmute([64 / N]U)s.lead)[64 / N - 1]
-	err := (transmute([64 / N]U)s.err)[0]
+	prev := (transmute([STATE_BYTES / N]U)s.prev)[STATE_BYTES / N - 1]
+	lead := (transmute([STATE_BYTES / N]U)s.lead)[STATE_BYTES / N - 1]
+	err := (transmute([STATE_BYTES / N]U)s.err)[0]
 	#unroll for i in 0 ..< 64 / N {
 		if u64(i * N) <= last {
 			p1 := before(prev, w[i], 1)
@@ -40,16 +45,16 @@ utf8_head :: #force_inline proc "contextless" ($T: Tier, b: Block, s: ^Utf8_Stat
 		}
 	}
 	put_register(&s.err, 0, err)
-	put_register(&s.lead, 64 / N - 1, lead)
+	put_register(&s.lead, STATE_BYTES / N - 1, lead)
 }
 
 @(private = "file")
 utf8_ascii_block :: #force_inline proc "contextless" ($T: Tier, s: ^Utf8_State) {
 	N :: VECTOR_BYTES[T]
 	U :: #simd[N]u8
-	put_register(&s.err, 0, simd.bit_or((transmute([64 / N]U)s.err)[0], open_sequence((transmute([64 / N]U)s.prev)[64 / N - 1])))
-	put_register(&s.prev, 64 / N - 1, U(0))
-	put_register(&s.lead, 64 / N - 1, U(0))
+	put_register(&s.err, 0, simd.bit_or((transmute([STATE_BYTES / N]U)s.err)[0], open_sequence((transmute([STATE_BYTES / N]U)s.prev)[STATE_BYTES / N - 1])))
+	put_register(&s.prev, STATE_BYTES / N - 1, U(0))
+	put_register(&s.lead, STATE_BYTES / N - 1, U(0))
 }
 
 // Feeds block `b` (`ascii = is_ascii(b)`); returns false on ASCII-after-ASCII skip. Needs `FEATURES[T]` on amd64.
@@ -57,7 +62,7 @@ utf8_next :: #force_inline proc "contextless" ($T: Tier, b: Block, ascii: bool, 
 	if !ascii {
 		utf8_head(T, b, s, 63)
 		N :: VECTOR_BYTES[T]
-		put_register(&s.prev, 64 / N - 1, (transmute([64 / N]#simd[N]u8)b)[64 / N - 1])
+		put_register(&s.prev, STATE_BYTES / N - 1, (transmute([64 / N]#simd[N]u8)b)[64 / N - 1])
 	} else if high^ {
 		utf8_ascii_block(T, s)
 	} else {
@@ -83,7 +88,7 @@ utf8_stop :: #force_inline proc "contextless" ($T: Tier, b: Block, ascii: bool, 
 @(require_results)
 utf8_clean :: #force_inline proc "contextless" ($T: Tier, s: Utf8_State) -> bool {
 	N :: VECTOR_BYTES[T]
-	return all_zero((transmute([64 / N]#simd[N]u8)s.err)[0])
+	return all_zero((transmute([STATE_BYTES / N]#simd[N]u8)s.err)[0])
 }
 
 // Final EOF check: no errors and no open sequence left in `s`.
@@ -94,9 +99,9 @@ utf8_ok :: proc "contextless" (s: Utf8_State) -> bool {
 	} else {
 		#assert(len(Tier) == 1 && VECTOR_BYTES[.Base] <= 16)
 	}
-	err := transmute([4]V)s.err
-	prev := transmute([4]V)s.prev
-	bad := simd.bit_or(err[0], open_sequence(prev[3]))
+	err := transmute([STATE_BYTES / 16]V)s.err
+	prev := transmute([STATE_BYTES / 16]V)s.prev
+	bad := simd.bit_or(err[0], open_sequence(prev[STATE_BYTES / 16 - 1]))
 	when ODIN_ARCH == .amd64 {
 		bad = simd.bit_or(bad, err[1])
 	}
@@ -145,7 +150,7 @@ ascii_prefix :: #force_inline proc "contextless" (b: []u8) -> int {
 		}
 	}
 	for ; n - i >= 8; i += 8 {
-		if m := load8(p[i:]) & 0x8080_8080_8080_8080; m != 0 {
+		if m := load8(p[i:]) & SWAR_HIGH; m != 0 {
 			return i + int(intrinsics.count_trailing_zeros(m) >> 3)
 		}
 	}
@@ -241,7 +246,7 @@ utf8_blocks :: #force_inline proc "contextless" ($T: Tier, text: []u8) -> bool {
 			if whole > 0 {
 				b := load(p)
 				utf8_next(T, b, is_ascii(b), &u, &high)
-				err := (transmute([64 / N]U)u.err)[0]
+				err := (transmute([STATE_BYTES / N]U)u.err)[0]
 				for j = 64; j < whole; j += 64 {
 					b = load(p[j:])
 					if is_ascii(b) {
@@ -261,8 +266,8 @@ utf8_blocks :: #force_inline proc "contextless" ($T: Tier, text: []u8) -> bool {
 				put_register(&u.err, 0, err)
 				u.prev, u.lead = {}, {}
 				if high {
-					put_register(&u.prev, 64 / N - 1, load16(p[j - N:]))
-					put_register(&u.lead, 64 / N - 1, leads(load16(p[j - N:]), load16(p[j - N - 1:])))
+					put_register(&u.prev, STATE_BYTES / N - 1, load16(p[j - N:]))
+					put_register(&u.lead, STATE_BYTES / N - 1, leads(load16(p[j - N:]), load16(p[j - N - 1:])))
 				}
 			}
 		} else {

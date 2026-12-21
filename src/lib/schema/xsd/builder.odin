@@ -2,6 +2,7 @@ package xsd
 
 import "base:runtime"
 import "core:mem"
+import "core:slice"
 import "core:strings"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -102,16 +103,11 @@ Desc_Builder :: struct {
 	singletons:         [Db_Singleton]rules.Node_Index,
 	text_node:          rules.Node_Index,
 	closed_empty_attrs: i32,
-	cm_buf:             []rules.Xml_Content_Model,
-	cm_len:             int,
-	attr_wc_buf:        []rules.Xml_Attr_Wildcard,
-	attr_wc_len:        int,
-	global_elem_buf:    []rules.Xml_Global_Decl,
-	global_elem_len:    int,
-	global_attr_buf:    []rules.Xml_Global_Decl,
-	global_attr_len:    int,
-	type_buf:           []rules.Xml_Type_Decl,
-	type_len:           int,
+	cm_buf:             [dynamic]rules.Xml_Content_Model,
+	attr_wc_buf:        [dynamic]rules.Xml_Attr_Wildcard,
+	global_elem_buf:    [dynamic]rules.Xml_Global_Decl,
+	global_attr_buf:    [dynamic]rules.Xml_Global_Decl,
+	type_buf:           [dynamic]rules.Xml_Type_Decl,
 	oom:                bool,
 }
 
@@ -124,6 +120,10 @@ db_init :: proc(
 	mem_budget: ^hook.Memory_Budget,
 	intern_cap := 32,
 ) {
+	cap_n := clamp(intern_cap, 32, 2048)
+	if mem_budget != nil && mem_budget.limit > 0 {
+		cap_n = min(cap_n, int(mem_budget.limit / 128))
+	}
 	b^ = {
 		d                  = d,
 		allocator          = out_alloc,
@@ -131,33 +131,29 @@ db_init :: proc(
 		scratch            = scratch,
 		budget             = budget,
 		mem_budget         = mem_budget,
-		text_intern        = make(map[string]string, clamp(intern_cap, 32, 2048), scratch),
 		max_depth          = budget_max_depth(budget),
 		text_node          = rules.NONE,
 		closed_empty_attrs = -1,
 	}
+	intern, merr := make(map[string]string, cap_n, scratch)
+	b.text_intern = intern
+	if merr != nil { b.oom = true }
 	for &slot in b.builtin_nodes { slot = rules.NONE }
 	for &slot in b.singletons { slot = rules.NONE }
 }
 
 @(private)
-db_push_slice :: proc(b: ^Desc_Builder, buf: ^[]$T, count: ^int, item: T) -> bool {
-	if db_failed(b) { return false }
-	if count^ == len(buf^) {
-		new_cap := max(len(buf^) * 2, 4)
-		grown, err := make([]T, new_cap, b.scratch)
-		if err != nil { db_note_alloc_fail(b); return false }
-		if count^ > 0 { copy(grown, buf^[:count^]) }
-		buf^ = grown
-	}
-	buf^[count^] = item
-	count^ += 1
-	return true
+db_push_scratch :: proc(b: ^Desc_Builder, arr: ^[dynamic]$T, val: T) -> bool {
+	if arr.allocator.procedure == nil { arr.allocator = b.scratch }
+	return db_push(b, arr, val)
 }
 
 @(private)
-db_push_cm :: proc(b: ^Desc_Builder, cm: rules.Xml_Content_Model) -> bool {
-	return db_push_slice(b, &b.cm_buf, &b.cm_len, cm)
+db_clone_slice :: proc(b: ^Desc_Builder, src: []$T) -> (dst: []T, ok: bool) {
+	if len(src) == 0 { return nil, true }
+	cp, err := slice.clone(src, b.allocator)
+	if err != nil { db_note_alloc_fail(b); return nil, false }
+	return cp, true
 }
 
 @(private = "file")
@@ -180,27 +176,18 @@ db_finish_xml_ext :: proc(b: ^Desc_Builder, target_ns, root_element: string, roo
 	if db_failed(b) { return }
 	kept_root := db_keep(b, root_element)
 	if db_failed(b) { return }
-	if b.cm_len == 0 && b.attr_wc_len == 0 && b.global_elem_len == 0 && b.global_attr_len == 0 && b.type_len == 0 {
-		if target_ns != "" || kept_root != "" || root_candidates > 0 {
-			b.d.ext = rules.Xml_Schema_Ext{
-				target_namespace = target_ns,
-				root_element     = kept_root,
-				root_candidates  = root_candidates,
-			}
-		}
+	if target_ns == "" && kept_root == "" && root_candidates <= 0 &&
+		len(b.cm_buf) == 0 && len(b.attr_wc_buf) == 0 &&
+		len(b.global_elem_buf) == 0 && len(b.global_attr_buf) == 0 && len(b.type_buf) == 0 {
 		return
 	}
-	ext := rules.Xml_Schema_Ext{
-		target_namespace = target_ns,
-		root_element     = kept_root,
-		root_candidates  = root_candidates,
-	}
-	if b.cm_len > 0 {
-		cms, cerr := make([]rules.Xml_Content_Model, b.cm_len, b.allocator)
+	ext := rules.Xml_Schema_Ext{target_namespace = target_ns, root_element = kept_root, root_candidates = root_candidates}
+	defer b.d.ext = ext
+	if len(b.cm_buf) > 0 {
+		cms, cerr := make([]rules.Xml_Content_Model, len(b.cm_buf), b.allocator)
 		if cerr != nil { db_note_alloc_fail(b); return }
 		ext.content_models = cms
-		b.d.ext = ext
-		for cm, i in b.cm_buf[:b.cm_len] {
+		for cm, i in b.cm_buf {
 			dst := cm
 			dst.particles = nil
 			if len(cm.particles) > 0 {
@@ -222,39 +209,20 @@ db_finish_xml_ext :: proc(b: ^Desc_Builder, target_ns, root_element: string, roo
 			}
 		}
 	}
-	if b.attr_wc_len > 0 {
-		awcs, aerr := make([]rules.Xml_Attr_Wildcard, b.attr_wc_len, b.allocator)
+	if len(b.attr_wc_buf) > 0 {
+		awcs, aerr := make([]rules.Xml_Attr_Wildcard, len(b.attr_wc_buf), b.allocator)
 		if aerr != nil { db_note_alloc_fail(b); return }
 		ext.attr_wildcards = awcs
-		b.d.ext = ext
-		for aw, i in b.attr_wc_buf[:b.attr_wc_len] {
+		for aw, i in b.attr_wc_buf {
 			wc, wok := db_clone_wildcard(b, aw.wildcard)
 			if !wok { return }
 			awcs[i] = {object = aw.object, wildcard = wc}
 		}
 	}
-	if b.global_elem_len > 0 {
-		gels, gerr := make([]rules.Xml_Global_Decl, b.global_elem_len, b.allocator)
-		if gerr != nil { db_note_alloc_fail(b); return }
-		copy(gels, b.global_elem_buf[:b.global_elem_len])
-		ext.global_elements = gels
-		b.d.ext = ext
-	}
-	if b.global_attr_len > 0 {
-		gats, gaerr := make([]rules.Xml_Global_Decl, b.global_attr_len, b.allocator)
-		if gaerr != nil { db_note_alloc_fail(b); return }
-		copy(gats, b.global_attr_buf[:b.global_attr_len])
-		ext.global_attrs = gats
-		b.d.ext = ext
-	}
-	if b.type_len > 0 {
-		tds, terr := make([]rules.Xml_Type_Decl, b.type_len, b.allocator)
-		if terr != nil { db_note_alloc_fail(b); return }
-		copy(tds, b.type_buf[:b.type_len])
-		ext.types = tds
-		b.d.ext = ext
-	}
-	b.d.ext = ext
+	ok: bool
+	if ext.global_elements, ok = db_clone_slice(b, b.global_elem_buf[:]); !ok { return }
+	if ext.global_attrs, ok = db_clone_slice(b, b.global_attr_buf[:]); !ok { return }
+	if ext.types, ok = db_clone_slice(b, b.type_buf[:]); !ok { return }
 }
 
 @(private)
@@ -273,7 +241,8 @@ db_note_alloc_fail :: proc(b: ^Desc_Builder) {
 db_charge_step :: proc(b: ^Desc_Builder) -> bool {
 	if db_failed(b) { return false }
 	b.steps += 1
-	if b.budget.steps > 0 && b.steps > b.budget.steps {
+	max_s := b.budget.steps if b.budget.steps > 0 else u64(DEFAULT_MAX_STEPS)
+	if b.steps > max_s {
 		b.err = make_error(.Budget_Exceeded, "step budget exceeded", b.err_alloc)
 		return false
 	}
@@ -462,7 +431,7 @@ db_closed_empty_attrs :: proc(b: ^Desc_Builder) -> i32 {
 // Builds the 1-based `rules.Node.attributes` index for an XML element.
 // Returns `0` only when no attributes are declared and `any_attr` is true with an unconstrained (`##any`, `skip`) wildcard.
 @(private)
-db_attr_object_ref :: proc(b: ^Desc_Builder, members: []rules.Member, any_attr: bool, wc := Xsd_Wildcard{}) -> i32 {
+db_attr_object_ref :: proc(b: ^Desc_Builder, members: []rules.Member, any_attr: bool, wc := rules.Xml_Wildcard{}) -> i32 {
 	if db_failed(b) { return 0 }
 	constrained_wc := any_attr && (wc.ns_rule != .Any || wc.process != .Skip)
 	if len(members) == 0 && !constrained_wc {
@@ -482,9 +451,9 @@ db_attr_object_ref :: proc(b: ^Desc_Builder, members: []rules.Member, any_attr: 
 	oidx := db_add_object(b, rules.Object{members = out, additional = add_node, keys = rules.NONE})
 	if oidx < 0 { return 0 }
 	if constrained_wc {
-		_ = db_push_slice(b, &b.attr_wc_buf, &b.attr_wc_len, rules.Xml_Attr_Wildcard{
+		_ = db_push_scratch(b, &b.attr_wc_buf, rules.Xml_Attr_Wildcard{
 			object   = oidx,
-			wildcard = {ns_rule = wc.ns_rule, process = wc.process, ns_list = wc.ns_list},
+			wildcard = wc,
 		})
 	}
 	return oidx + 1

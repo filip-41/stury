@@ -1,6 +1,7 @@
 package css
 
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Attribute selector evaluation (`[name]`, `=`, `~=`, `|=`, `^=`, `$=`, `*=`, with `i`/`s` flags) over `tape.Fact`
@@ -40,28 +41,28 @@ attr_ns_matches :: proc(m: ^Matcher, f: i32, pfx, want_uri: string) -> (matched,
 		nbuf: [64]u8 = ---
 		vbuf: [256]u8 = ---
 		for g := f; g >= 0; g = m.frames[g].parent {
+			if !take_step(m) {
+				return false, false
+			}
 			for fact in tape.facts_of(m.doc, m.frames[g].value) {
+				if !take_step(m) {
+					return false, false
+				}
 				if fact.kind != .Attribute {
 					continue
 				}
 				name, val := tape.attribute(m.doc, fact)
-				ns_name, plain_n := node_string_plain(m, name)
-				if !plain_n {
-					ns_name = node_string(m, name, nbuf[:])
-					if m.err != nil {
-						return false, false
-					}
+				ns_name, nok := read_node_string(m, name, nbuf[:])
+				if !nok {
+					return false, false
 				}
-				if len(ns_name) == len(pfx) + 6 && ns_name[:6] == "xmlns:" && ns_name[6:] == pfx {
-					val_s, plain_v := node_string_plain(m, val)
-					if !plain_v {
-						val_s = node_string(m, val, vbuf[:])
-						if m.err != nil {
-							return false, false
-						}
+				if ns_pfx, ok := tape.xmlns_prefix(ns_name); ok && ns_pfx == pfx {
+					val_s, vok := read_node_string(m, val, vbuf[:])
+					if !vok {
+						return false, false
 					}
 					if len(val_s) == 0 {
-						return false, false
+						return false, true
 					}
 					return val_s == want_uri, true
 				}
@@ -69,15 +70,15 @@ attr_ns_matches :: proc(m: ^Matcher, f: i32, pfx, want_uri: string) -> (matched,
 		}
 	}
 	if pfx == "xlink" && frame_known_ns(m, m.frames[f]) != 0 {
-		return want_uri == XLINK_NAMESPACE, true
+		return want_uri == tape.XLINK_NAMESPACE, true
 	}
 	return false, false
 }
 
 @(private = "file", cold)
-attr_name_matches_ns :: #force_no_inline proc(m: ^Matcher, t: Test, f: i32, fold_here: bool, name_s, want: string) -> bool {
+attr_name_matches_ns :: #force_no_inline proc(m: ^Matcher, t: Test, f: i32, fold_here: bool, name_s, want: string, name_in_scratch: bool) -> bool {
 	ns_flags := t.flags & {.Ns_Any, .Ns_None, .Ns_Prefix}
-	apfx, alocal := split_qname(name_s)
+	apfx, alocal := tape.split_qname(name_s)
 	if !names_equal(fold_here, alocal, want) {
 		return false
 	}
@@ -91,8 +92,25 @@ attr_name_matches_ns :: #force_no_inline proc(m: ^Matcher, t: Test, f: i32, fold
 		return false
 	}
 	want_pfx := text(m, t.list)
-	want_uri, explicit, has_uri := resolve_selector_ns(m, want_pfx)
-	if has_uri {
+	if want_uri, has_uri := resolve_selector_ns(want_pfx); has_uri {
+		apfx_buf: [64]u8 = ---
+		apfx_heap: []u8
+		defer delete(apfx_heap, m.scratch.allocator)
+		if name_in_scratch {
+			if len(apfx) <= len(apfx_buf) {
+				copy(apfx_buf[:], apfx)
+				apfx = string(apfx_buf[:len(apfx)])
+			} else {
+				var_buf, aerr := make([]u8, len(apfx), m.scratch.allocator)
+				if aerr != nil {
+					m.err = aerr
+					return false
+				}
+				apfx_heap = var_buf
+				copy(apfx_heap, apfx)
+				apfx = string(apfx_heap)
+			}
+		}
 		matched, resolved := attr_ns_matches(m, f, apfx, want_uri)
 		if m.err != nil {
 			return false
@@ -100,10 +118,6 @@ attr_name_matches_ns :: #force_no_inline proc(m: ^Matcher, t: Test, f: i32, fold
 		if resolved {
 			return matched
 		}
-		if explicit {
-			return false
-		}
-		return apfx == want_pfx
 	}
 	return apfx == want_pfx
 }
@@ -133,7 +147,7 @@ attribute :: #force_no_inline proc(m: ^Matcher, t: Test, f: i32) -> bool {
 				}
 				continue
 			}
-		} else if name_s != want && !(m.opts.fold && fold_equal(name_s, want) && frame_known_ns(m, at) == 0) {
+		} else if name_s != want && !(m.opts.fold && spell.ascii_eq_fold(name_s, want) && frame_known_ns(m, at) == 0) {
 			continue
 		}
 		if t.op == .Exists {
@@ -170,13 +184,20 @@ attribute_ns :: #force_no_inline proc(m: ^Matcher, t: Test, f: i32) -> bool {
 		name, value := tape.attribute(m.doc, fact)
 		name_buf: [64]u8 = ---
 		name_s, plain_n := node_string_plain(m, name)
+		name_in_scratch := false
 		if !plain_n {
-			name_s = node_string(m, name, name_buf[:])
-			if m.err != nil {
-				return false
+			if s, ok := tape.node_text(m.doc, name, name_buf[:]); ok {
+				name_s = s
+			} else {
+				name_s = node_string(m, name, name_buf[:])
+				if m.err != nil {
+					return false
+				}
+				name_in_scratch = true
 			}
 		}
-		if !attr_name_matches_ns(m, t, f, fold_here, name_s, want) {
+		name_len := len(name_s)
+		if !attr_name_matches_ns(m, t, f, fold_here, name_s, want, name_in_scratch) {
 			if m.err != nil {
 				return false
 			}
@@ -185,7 +206,7 @@ attribute_ns :: #force_no_inline proc(m: ^Matcher, t: Test, f: i32) -> bool {
 		if t.op == .Exists {
 			return true
 		}
-		fold_val := .Fold in t.flags || (.Html_Ci_Attr in t.flags && fold_here && (.Ns_Any not_in t.flags || len(name_s) == len(want)))
+		fold_val := .Fold in t.flags || (.Html_Ci_Attr in t.flags && fold_here && (.Ns_Any not_in t.flags || name_len == len(want)))
 		val_s, plain_v := node_string_plain(m, value)
 		matched: bool
 		if !plain_v {
@@ -207,7 +228,7 @@ attribute_ns :: #force_no_inline proc(m: ^Matcher, t: Test, f: i32) -> bool {
 attribute_name_slow :: #force_no_inline proc(m: ^Matcher, name: tape.Token, at: Frame, want: string) -> bool {
 	name_buf: [64]u8 = ---
 	name_s := node_string(m, name, name_buf[:])
-	return m.err == nil && (name_s == want || (m.opts.fold && fold_equal(name_s, want) && frame_known_ns(m, at) == 0))
+	return m.err == nil && (name_s == want || (m.opts.fold && spell.ascii_eq_fold(name_s, want) && frame_known_ns(m, at) == 0))
 }
 
 @(private = "file", cold)
@@ -238,7 +259,7 @@ value_matches :: proc "contextless" (t: Test, have, want: string, fold: bool) ->
 			return kernel.index_bytes(transmute([]u8)have, transmute([]u8)want) >= 0
 		}
 		for i in 0 ..= len(have) - len(want) {
-			if fold_equal(have[i:][:len(want)], want) {
+			if spell.ascii_eq_fold(have[i:][:len(want)], want) {
 				return true
 			}
 		}

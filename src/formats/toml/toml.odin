@@ -134,7 +134,7 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 	}
 	// The walk sizes the document's room once the text is read, so it starts with the least.
 	// Table_Tree rejects duplicate keys during parsing, so no post-build duplicate scan is needed.
-	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, build.builder_finish_noop, max(int))
+	return build.read_build(src, &FORMATS[S], &RULES, opts, caller, node_bound, walk, nil, max(int))
 }
 
 @(private = "file")

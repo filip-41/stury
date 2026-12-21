@@ -112,7 +112,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 				}
 			}
 		}
-		_ = config.write_comments_before(&w, out, root, "")
+		_ = config.write_comments(&w, out, root, "")
 		if out.err != nil {
 			return {}, out.err
 		}
@@ -129,7 +129,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	}
 
 	if has_comments {
-		_ = config.write_foot_comments(&w, out, root, "")
+		_ = config.write_comments(&w, out, root, "", kind = .Comment_Foot)
 		if out.err != nil {
 			return {}, out.err
 		}
@@ -472,7 +472,7 @@ write_member :: proc(
 	}
 
 	if has_comments {
-		_ = config.write_comments_before(w, out, val_node, "")
+		_ = config.write_comments(w, out, val_node, "")
 		if out.err != nil {
 			return out.err
 		}

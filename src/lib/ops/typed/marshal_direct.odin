@@ -9,14 +9,15 @@ import "stury:lib/core/tape"
 // to emit wire bytes straight into their output buffer without runtime format branching or token-sequence
 // buffering.
 
-// Why `marshal_direct` refused a value (matches `write.Refusal` without importing `lib/ops/write`).
+// Why `marshal_direct` refused a value (a subset of `write.Refusal` plus `None`, avoiding importing `lib/ops/write`).
 Marshal_Refusal :: enum u8 {
 	None,
 	No_Spelling,
 	Malformed,
 }
 
-// Key ordering mode for maps and structs in `marshal_direct`.
+// Key ordering mode for maps and structs in `marshal_direct`. `.Written` assumes string-keyed maps sort by
+// `(len(s), s)` (matching RFC 8949 Deterministic CBOR text strings) and bypasses `$sort_key_less`.
 Key_Order :: enum u8 {
 	None,
 	Text,
@@ -109,7 +110,9 @@ Step_Result :: enum u8 {
 //
 // Callback contracts:
 // - `SLOP`: guaranteed writable bytes ahead of `p` whenever `uintptr(p) <= uintptr(limit)`. Must cover the largest
-//   uninterrupted inline write (open/close container, fast key, lead/indent, or leaf scalar).
+//   uninterrupted inline write (open/close container, fast key, lead/indent, or leaf scalar). When
+//   `USE_PREENCODED_KEYS` is true, `SLOP` must cover `close_container` tail + `put_sep` + `open_container` with no
+//   intermediate `p > limit` grow check.
 // - `buf_state(w, slop)`: returns `(buf, p, limit)` with `limit = buf + max(size - slop, 0)`.
 // - `sync_cursor(w, buf, p)`: writes `ptr_sub(p, buf)` back to `w`'s cursor.
 // - `grow(w, buf, p, need, slop)`: syncs cursor, reserves `>= need` writable bytes (on sticky error returns scratch
@@ -128,7 +131,8 @@ Step_Result :: enum u8 {
 //   for empty containers.
 // - `HAS_STRUCT_PREP`: when true, `prep_plan`/`unprep_plan` precompute format-owned struct key state (`PV`) and,
 //   when `KEY_ORDER != .None`, per-struct sorted member index offsets returned by `struct_order_base(pv, struct_id)`
-//   indexing into `sidx`. When false and `KEY_ORDER == .Text`, struct blocks are insertion-sorted natively by name.
+//   indexing into `sidx`. When false and `KEY_ORDER != .None`, struct blocks are sorted natively by name (`.Written`
+//   and `.Length_First` sort by `(len(s), s)`).
 // - `RAW_TIME`: compile-time flag. When true, `.Time` skips `format_time_utc` and hands
 //   `Direct_Scalar{kind = .Time, raw = u64(t._nsec)}` directly to `put_rare`.
 @(require_results)
@@ -201,7 +205,7 @@ marshal_direct :: proc(
 		_ = struct_sidx
 	}
 	when USE_PREENCODED_KEYS {
-		keys := raw_data(plan.strings)
+		key_bytes := raw_data(plan.strings)
 	}
 	inline_frames: [INLINE_FRAMES]Direct_Frame = ---
 	frames := raw_data(inline_frames[:])
@@ -230,7 +234,7 @@ marshal_direct :: proc(
 					if uintptr(p) > uintptr(limit) {
 						buf, p, limit = grow(w, buf, p, SLOP, SLOP)
 					}
-					buf, p, limit = put_fast_key(w, buf, p, limit, &cur.aux, top, keys[uint(r.key_off):], ks)
+					buf, p, limit = put_fast_key(w, buf, p, limit, &cur.aux, top, key_bytes[uint(r.key_off):], ks)
 					vf, va = r, cur.at + uintptr(r.offset)
 				} else {
 					for r.kind != .End && r.key_size == 0 && member_omitted(plan, r, cur.at + uintptr(r.offset)) {
@@ -242,7 +246,7 @@ marshal_direct :: proc(
 							buf, p, limit = grow(w, buf, p, SLOP, SLOP)
 						}
 						if r.key_size != 0 {
-							buf, p, limit = put_fast_key(w, buf, p, limit, &cur.aux, top, keys[uint(r.key_off):], int(r.key_size))
+							buf, p, limit = put_fast_key(w, buf, p, limit, &cur.aux, top, key_bytes[uint(r.key_off):], int(r.key_size))
 						} else {
 							ok: bool
 							buf, p, limit, ok = put_member_key(w, prep_view, buf, p, limit, &cur.aux, top, plan.meta[r.meta].name, r.meta)
@@ -295,17 +299,21 @@ marshal_direct :: proc(
 					first := (^Record)(uintptr(cur.step)) when SORT_KEYS else up.r.first
 					when NEEDS_COUNT {
 						cnt := count_struct_members(plan, first, up.at) if .Has_Omit in cur.flags else u64(plan.meta[up.r.meta].count)
-						p, _ = open_container(p, true, cnt, cnt == 0)
+						init_aux: u32
+						p, init_aux = open_container(p, true, cnt, cnt == 0)
+						elem_at := up.at
+						up.at += uintptr(up.step)
 						if cnt > 0 {
-							cur.r, cur.at = first, up.at
+							cur.r, cur.at, cur.aux = first, elem_at, init_aux
+							continue next
 						}
 					} else {
 						init_aux: u32
 						p, init_aux = open_container(p, true, 0, false)
 						cur.r, cur.at, cur.aux = first, up.at, init_aux
+						up.at += uintptr(up.step)
+						continue next
 					}
-					up.at += uintptr(up.step)
-					continue next
 				}
 				pop_cur = true
 			}
@@ -580,6 +588,18 @@ marshal_direct :: proc(
 			}
 		}
 	}
+}
+
+// Counts non-omitted members of a struct block starting at `first`. Invariant: struct blocks terminate with `.End`.
+@(private = "file", require_results)
+count_struct_members :: #force_no_inline proc "contextless" (plan: ^Plan, first: ^Record, at: uintptr) -> u64 #no_bounds_check {
+	n := u64(0)
+	for r := first; r.kind != .End; r = intrinsics.ptr_offset(r, 1) {
+		if !member_omitted(plan, r, at + uintptr(r.offset)) {
+			n += 1
+		}
+	}
+	return n
 }
 
 @(private = "file", cold, require_results)

@@ -816,7 +816,7 @@ xlsx_format_write_date_serial :: #force_inline proc "contextless" (
 		k := spell.put_i64(raw_data(nbuf[:]), i64(serial))
 		return style_idx, string(nbuf[:k]), k > 0
 	}
-	if fs, fok := spell.float64_text(serial, nbuf[:]); fok && len(fs) > 0 {
+	if fs, fok := spell.float64_text(serial, nbuf[:]); fok {
 		return style_idx, fs, true
 	}
 	return 0, "", false

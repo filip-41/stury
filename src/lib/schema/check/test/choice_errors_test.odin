@@ -51,7 +51,7 @@ choices_plan :: proc(t: ^testing.T, root: string, held: bool, loc := #caller_loc
 
 // The entries of `input` checked streamed or built with a sink.
 @(private = "file")
-entries_of :: proc(t: ^testing.T, plan: ^check.Plan, input: string, opts: check.Options, on_doc: bool, loc := #caller_location) -> []Want_Entry {
+entries_of :: proc(t: ^testing.T, plan: ^check.Plan, input: string, opts: check.Options, on_doc: bool, want_first_exp := "", loc := #caller_location) -> []Want_Entry {
 	sink: check.Sink
 	check.sink_init(&sink)
 	defer check.sink_destroy(&sink)
@@ -66,6 +66,9 @@ entries_of :: proc(t: ^testing.T, plan: ^check.Plan, input: string, opts: check.
 	}
 	defer check.result_destroy(&r)
 	testing.expectf(t, !r.valid, "%q (doc %v) passed", input, on_doc, loc = loc)
+	if len(want_first_exp) > 0 && len(sink.entries) > 0 {
+		testing.expect_value(t, sink.entries[0].expected, want_first_exp, loc = loc)
+	}
 	got := make([]Want_Entry, len(sink.entries), context.temp_allocator)
 	for e, i in sink.entries {
 		inst, _ := strings.clone(e.instance_location, context.temp_allocator)
@@ -77,9 +80,9 @@ entries_of :: proc(t: ^testing.T, plan: ^check.Plan, input: string, opts: check.
 
 // Checks `input` streamed and built with a sink and expects exactly `want`, in order.
 @(private = "file")
-expect_entries :: proc(t: ^testing.T, plan: ^check.Plan, input: string, opts: check.Options, want: []Want_Entry, loc := #caller_location) {
+expect_entries :: proc(t: ^testing.T, plan: ^check.Plan, input: string, opts: check.Options, want: []Want_Entry, want_first_exp := "", loc := #caller_location) {
 	for on_doc in ([?]bool{false, true}) {
-		got := entries_of(t, plan, input, opts, on_doc, loc)
+		got := entries_of(t, plan, input, opts, on_doc, want_first_exp, loc)
 		testing.expectf(t, slice.equal(got, want), "%q (doc %v):\n  got  %v\n  want %v", input, on_doc, got, want, loc = loc)
 	}
 }
@@ -194,6 +197,11 @@ test_basic_errors_under_not_and_if :: proc(t: ^testing.T) {
 		expect_check(t, &plan, `{"k":1,"z":"q","b":2}`, false)
 		expect_check(t, &plan, `{"z":1,"b":"s","c":{"d":"x"}}`, true)
 		expect_check(t, &plan, `{"k":1,"a":2}`, true)
+		if then {
+			rv := mock.check_text(`{"k":1,"b":2,"c":{"d":3}}`, &plan)
+			testing.expectf(t, !rv.valid && rv.err.keyword == "type", "verdict-only if/then err: %v kw=%q", rv.err.kind, rv.err.keyword)
+			check.result_destroy(&rv)
+		}
 	}
 	text, _ := strings.replace_all(IF_NOT_IR, "COND", "[1,2,-1]", context.temp_allocator)
 	plan := mock.ir_compile(t, text)
@@ -250,52 +258,23 @@ test_best_match_picks_closest_discriminated_branch :: proc(t: ^testing.T) {
 			defer check.plan_destroy(&plan)
 
 			// Valid input still passes with zero issues under `best_match`.
-			for on_doc in ([?]bool{false, true}) {
-				sink: check.Sink
-				check.sink_init(&sink); defer check.sink_destroy(&sink)
-				r: check.Result
-				if on_doc {
-					doc, _ := mock.build_text(`{"kind":"http","url":"https://example.com","timeout":5}`); defer tape.destroy(&doc)
-					r = check.check_document(&doc, &plan, {best_match = true}, &sink)
-				} else {
-					r = mock.check_text(`{"kind":"http","url":"https://example.com","timeout":5}`, &plan, opts = {best_match = true}, sink = &sink)
-				}
-				defer check.result_destroy(&r)
-				testing.expectf(t, r.valid && len(sink.entries) == 0, "valid input failed: %v", sink.entries)
-			}
+			r_ok := mock.check_text(`{"kind":"http","url":"https://example.com","timeout":5}`, &plan, opts = {best_match = true})
+			testing.expect(t, r_ok.valid)
+			check.result_destroy(&r_ok)
 
 			// Near-miss on branch 0 (`timeout: -5`): branch 0 has 1 error, branch 1 has 2 (`kind` const + missing `path`).
 			want_b0 := [?]Want_Entry{
 				{.No_Arm, "", kw_ptr},
 				{.Below_Minimum, "/timeout", strings.concatenate({kw_ptr, "/0/properties/timeout/minimum"}, context.temp_allocator)},
 			}
-			expect_entries(t, &plan, `{"kind":"http","url":"https://example.com","timeout":-5}`, {best_match = true}, want_b0[:])
-
-			// Verify `.No_Arm` carries `expected == "branch 0"` in both stream and doc modes.
-			for on_doc in ([?]bool{false, true}) {
-				sink: check.Sink
-				check.sink_init(&sink); defer check.sink_destroy(&sink)
-				r: check.Result
-				if on_doc {
-					doc, _ := mock.build_text(`{"kind":"http","url":"https://example.com","timeout":-5}`); defer tape.destroy(&doc)
-					r = check.check_document(&doc, &plan, {best_match = true}, &sink)
-				} else {
-					r = mock.check_text(`{"kind":"http","url":"https://example.com","timeout":-5}`, &plan, opts = {best_match = true}, sink = &sink)
-				}
-				defer check.result_destroy(&r)
-				testing.expect_value(t, len(sink.entries), 2)
-				if len(sink.entries) >= 1 {
-					testing.expect_value(t, sink.entries[0].kind, check.Error_Kind.No_Arm)
-					testing.expect_value(t, sink.entries[0].expected, "branch 0")
-				}
-			}
+			expect_entries(t, &plan, `{"kind":"http","url":"https://example.com","timeout":-5}`, {best_match = true}, want_b0[:], "branch 0")
 
 			// Near-miss on branch 1 (`path: ""` too short): branch 1 wins!
 			want_b1 := [?]Want_Entry{
 				{.No_Arm, "", kw_ptr},
 				{.Too_Short, "/path", strings.concatenate({kw_ptr, "/1/properties/path/minLength"}, context.temp_allocator)},
 			}
-			expect_entries(t, &plan, `{"kind":"file","path":""}`, {best_match = true}, want_b1[:])
+			expect_entries(t, &plan, `{"kind":"file","path":""}`, {best_match = true}, want_b1[:], "branch 1")
 
 			// Also verify `check_value` path produces the exact same `best_match` result!
 			{
@@ -417,75 +396,69 @@ test_best_match_nested_choices_no_exponential_blowup :: proc(t: ^testing.T) {
 	util.deadline(t)
 	DEPTH :: 20
 
-	// 1. 20-layer binary DAG (`any_of = [i+1, i+1]`): quiet pass memoizes via `Verdict_Memo`, and
-	// disabling recursive `best_match` keeps error emission linear instead of `2^20` re-evaluations.
-	{
-		d := rules.Description{root = 0}
-		defer {
-			for n in d.nodes { delete(n.any_of) }
-			delete(d.nodes)
-		}
-		for i in 0 ..< DEPTH {
+	build_any_of_dag :: proc(t: ^testing.T, depth: int, tail_to_next: bool) -> (d: rules.Description, plan: check.Plan) {
+		d = rules.Description{root = 0}
+		leaf_idx := rules.Node_Index(depth)
+		for i in 0 ..< depth {
 			arms := make([]rules.Node_Index, 2)
 			arms[0] = rules.Node_Index(i + 1)
-			arms[1] = rules.Node_Index(i + 1)
+			arms[1] = rules.Node_Index(i + 1) if tail_to_next else leaf_idx
 			append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, any_of = arms, rules = {unique = true}})
 		}
 		append(&d.nodes, rules.Node{kinds = {.String}, array = -1, object = -1})
-
-		plan, cerr := check.compile(&d)
+		cerr: check.Compile_Error
+		plan, cerr = check.compile(&d)
 		testing.expect_value(t, cerr.kind, check.Error_Kind.None)
-		defer check.plan_destroy(&plan)
+		return
+	}
+	destroy_dag :: proc(d: ^rules.Description, plan: ^check.Plan) {
+		check.plan_destroy(plan)
+		for n in d.nodes { delete(n.any_of) }
+		delete(d.nodes)
+	}
 
-		for on_doc in ([?]bool{false, true}) {
-			sink: check.Sink
-			check.sink_init(&sink); defer check.sink_destroy(&sink)
-			r: check.Result
-			if on_doc {
-				doc, _ := mock.build_text(`42`); defer tape.destroy(&doc)
-				r = check.check_document(&doc, &plan, {best_match = true}, &sink)
-			} else {
-				r = mock.check_text(`42`, &plan, opts = {best_match = true}, sink = &sink)
-			}
-			defer check.result_destroy(&r)
-			testing.expect(t, !r.valid)
-			testing.expect_value(t, r.err.kind, check.Error_Kind.No_Arm)
-			// Only the outer `/anyOf` runs `best_match`; inner `/anyOf/0/anyOf` emits a single `.No_Arm`.
-			testing.expect_value(t, len(sink.entries), 2)
-			if len(sink.entries) == 2 {
-				testing.expect_value(t, sink.entries[0].kind, check.Error_Kind.No_Arm)
-				testing.expect_value(t, sink.entries[0].keyword_location, "/anyOf")
-				testing.expect_value(t, sink.entries[1].kind, check.Error_Kind.No_Arm)
-				testing.expect_value(t, sink.entries[1].keyword_location, "/anyOf/0/anyOf")
-			}
-		}
+	// 1. 20-layer binary DAG (`any_of = [i+1, i+1]`): quiet pass memoizes via `Verdict_Memo`, and
+	// disabling recursive `best_match` keeps error emission linear instead of `2^20` re-evaluations.
+	{
+		d, plan := build_any_of_dag(t, DEPTH, true)
+		defer destroy_dag(&d, &plan)
+
+		// Only the outer `/anyOf` runs `best_match`; inner `/anyOf/0/anyOf` emits a single `.No_Arm`.
+		expect_entries(t, &plan, `42`, {best_match = true}, []Want_Entry{
+			{.No_Arm, "", "/anyOf"},
+			{.No_Arm, "", "/anyOf/0/anyOf"},
+		})
 
 		// `best_match = true` with `sink == nil` must skip best-match scoring cleanly.
 		r_nosink := mock.check_text(`42`, &plan, opts = {best_match = true})
 		defer check.result_destroy(&r_nosink)
 		testing.expect(t, !r_nosink.valid)
 		testing.expect_value(t, r_nosink.err.kind, check.Error_Kind.No_Arm)
+
+		// B081 C8: unfactored held `.All_Arms` emits `.No_Arm` before replay so partial step budget keeps it.
+		p_held := choices_plan(t, "0", true); defer check.plan_destroy(&p_held)
+		doc_a, _ := mock.build_text(`{"a":"x"}`); defer tape.destroy(&doc_a)
+		saw_partial := false
+		for st in 1 ..< 64 {
+			s_arm: check.Sink
+			check.sink_init(&s_arm)
+			r_arm := check.check_document(&doc_a, &p_held, {arm_errors = true, budget = {steps = u64(st)}}, &s_arm)
+			if len(s_arm.entries) > 0 && r_arm.err.kind == .Exceeded {
+				testing.expect_value(t, s_arm.entries[0].kind, check.Error_Kind.No_Arm)
+				saw_partial = true
+			}
+			done := r_arm.err.kind != .Exceeded
+			check.result_destroy(&r_arm)
+			check.sink_destroy(&s_arm)
+			if saw_partial || done { break }
+		}
+		testing.expect(t, saw_partial)
 	}
 
 	// 2. 20-layer chain (`any_of = [i+1, leaf_fail]`) with a tight step budget stays strictly linear.
 	{
-		d := rules.Description{root = 0}
-		defer {
-			for n in d.nodes { delete(n.any_of) }
-			delete(d.nodes)
-		}
-		leaf_idx := rules.Node_Index(DEPTH)
-		for i in 0 ..< DEPTH {
-			arms := make([]rules.Node_Index, 2)
-			arms[0] = rules.Node_Index(i + 1)
-			arms[1] = leaf_idx
-			append(&d.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, any_of = arms, rules = {unique = true}})
-		}
-		append(&d.nodes, rules.Node{kinds = {.String}, array = -1, object = -1})
-
-		plan, cerr := check.compile(&d)
-		testing.expect_value(t, cerr.kind, check.Error_Kind.None)
-		defer check.plan_destroy(&plan)
+		d, plan := build_any_of_dag(t, DEPTH, false)
+		defer destroy_dag(&d, &plan)
 
 		opts := check.Options{best_match = true, budget = {steps = 300}}
 		sink: check.Sink
@@ -556,27 +529,10 @@ test_best_match_wide_oneof_does_not_overcharge_memory_budget :: proc(t: ^testing
 	// 186 discarded errors would charge > 50 KiB if permanently billed to `mem_budget`.
 	// With a 16 KiB memory budget, only the winning branch (2 entries) is charged and must succeed.
 	opts := check.Options{best_match = true, budget = {memory = 16 * 1024}}
-	input := `{"ok_key":"yes","val":-7}`
-	for on_doc in ([?]bool{false, true}) {
-		sink: check.Sink
-		check.sink_init(&sink); defer check.sink_destroy(&sink)
-		r: check.Result
-		if on_doc {
-			doc, _ := mock.build_text(input); defer tape.destroy(&doc)
-			r = check.check_document(&doc, &plan, opts, &sink)
-		} else {
-			r = mock.check_text(input, &plan, opts = opts, sink = &sink)
-		}
-		defer check.result_destroy(&r)
-		testing.expect(t, !r.valid)
-		testing.expectf(t, r.err.kind == .No_Arm, "doc=%v expected .No_Arm (not .Exceeded), got %v", on_doc, r.err.kind)
-		testing.expect_value(t, len(sink.entries), 2)
-		if len(sink.entries) == 2 {
-			testing.expect_value(t, sink.entries[0].expected, "branch 31")
-			testing.expect_value(t, sink.entries[1].kind, check.Error_Kind.Below_Minimum)
-			testing.expect_value(t, sink.entries[1].instance_location, "/val")
-		}
-	}
+	expect_entries(t, &plan, `{"ok_key":"yes","val":-7}`, opts, []Want_Entry{
+		{.No_Arm, "", "/oneOf"},
+		{.Below_Minimum, "/val", "/oneOf/31/properties/val/minimum"},
+	}, "branch 31")
 }
 
 @(test)

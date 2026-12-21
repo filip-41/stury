@@ -572,8 +572,8 @@ long_flag_in_scope :: proc "contextless" (name: string, scope: Comp_Scope) -> bo
 
 @(private = "file", optimization_mode = "favor_size")
 validate_rfc6901_flag :: proc(flag, val: string, a: runtime.Allocator) -> string {
-	switch check_rfc6901_ptr(val) {
-	case .Ok:            return ""
+	#partial switch spell.pointer_check(val, allow_empty = false) {
+	case .None:          return ""
 	case .Missing_Slash: return fmt.aprintf("%s takes an RFC 6901 JSON Pointer starting with /", flag, allocator = a)
 	case .Bad_Escape:    return fmt.aprintf("invalid %s pointer %q: malformed RFC 6901 ~ escape", flag, val, allocator = a)
 	}

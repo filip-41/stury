@@ -6,7 +6,7 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // Hash-bucketed parallel duplicate-key resolution for joined `Segment`s: objects wholly inside one segment are checked
-// locally per worker (stack-backed for <= 32 keys), while keys of objects crossing segment seams scatter into
+// locally per worker (stack-backed for <= 64 keys), while keys of objects crossing segment seams scatter into
 // `DUP_BUCKETS` node-ordered buckets probed in parallel without sorting.
 
 @(private = "file")
@@ -16,18 +16,19 @@ DUP_BUCKETS :: 1 << DUP_BUCKET_BITS
 @(private = "file")
 DUP_BUCKET_SHIFT :: 32 - DUP_BUCKET_BITS
 
+// Precondition: `len(segs) > 0` (`builder_dups` handles unsegmented documents).
 @(require_results)
 segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicates, rules: ^tape.Rules, runner: ^tape.Runner, seed: u64 = 0) -> tape.Error {
 	if !dups_apply(doc, dups) {
 		return nil
 	}
-	if len(segs) == 0 {
-		return builder_dups(doc, dups, rules, seed)
-	}
+	assert(len(segs) > 0)
 	allocator := doc.allocator
+	threads, use_threads := tape.runner_ready(runner)
+	work_runner := runner if use_threads else nil
 	locked: hook.Locked_Allocator
 	worker_alloc := allocator
-	if runner != nil && runner.threads > 0 && runner.start != nil && runner.finish != nil {
+	if use_threads {
 		hook.locked_allocator_init(&locked, allocator)
 		worker_alloc = hook.locked_allocator(&locked)
 	}
@@ -35,7 +36,7 @@ segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicate
 	defer delete(r.drops, allocator)
 	err: runtime.Allocator_Error
 	parts: []Dup_Part
-	if parts, err = try_make(Dup_Part, len(segs), allocator); err != nil {
+	if parts, err = tape.alloc_slice(Dup_Part, len(segs), allocator); err != nil {
 		return dups_end(doc, &r, err, rules)
 	}
 	defer {
@@ -47,12 +48,12 @@ segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicate
 	}
 	if dups != .Refuse {
 		words := int((uint(len(doc.nodes)) + 63) / 64)
-		if r.drops, err = try_make(u64, words, allocator); err != nil {
+		if r.drops, err = tape.alloc_slice(u64, words, allocator); err != nil {
 			return dups_end(doc, &r, err, rules)
 		}
 	}
 	for &p in parts {
-		p.r = {at = tape.NO_NODE, drops = r.drops}
+		p.r = {at = tape.NO_NODE, drops = r.drops, shared = use_threads}
 		p.keys.allocator = worker_alloc
 		p.scratch.allocator = worker_alloc
 	}
@@ -65,8 +66,9 @@ segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicate
 		worker_alloc = worker_alloc,
 		seed         = seed,
 		refuse_limit = u32(tape.NO_NODE),
+		shared       = use_threads,
 	}
-	fan_job(runner, len(segs), &j, dup_scan_part)
+	tape.fan_job(work_runner, len(segs), &j, dup_scan_part)
 	crossing := 0
 	for p in parts {
 		r.at = min(r.at, p.r.at)
@@ -88,21 +90,26 @@ segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicate
 			err = repeats_in(doc, small[:crossing], dups, &r, &none)
 			return dups_end(doc, &r, err, rules)
 		}
-		if j.keys, err = try_make(Hashed_Key, crossing, allocator, zero = false); err != nil {
+		if j.keys, err = tape.alloc_slice(Hashed_Key, crossing, allocator, zero = false); err != nil {
 			return dups_end(doc, &r, err, rules)
 		}
 		defer delete(j.keys, allocator)
 		cur := u32(0)
+		active_buckets := 0
 		for b in 0 ..< DUP_BUCKETS {
-			j.b_ends[b] = int(cur)
+			j.b_ends[b] = cur
+			bucket_start := cur
 			for &p in parts {
 				c := p.counts[b]
 				p.counts[b] = cur
 				cur += c
 			}
+			if cur - bucket_start > 1 {
+				active_buckets += 1
+			}
 		}
-		j.b_ends[DUP_BUCKETS] = int(cur)
-		fan_job(runner, len(segs), &j, dup_scatter_part)
+		j.b_ends[DUP_BUCKETS] = cur
+		tape.fan_job(work_runner, len(segs), &j, dup_scatter_part)
 		// Release per-segment key lists before workers allocate probe hash tables.
 		for &p in parts {
 			delete(p.keys)
@@ -111,7 +118,13 @@ segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicate
 			p.scratch = {}
 		}
 		j.refuse_limit = u32(r.at)
-		tape.fan(runner, dup_check_buckets, &j)
+		if !use_threads || active_buckets <= 1 {
+			dup_check_buckets(&j)
+		} else {
+			runner.start(runner.data, min(threads, active_buckets - 1), dup_check_buckets, &j)
+			dup_check_buckets(&j)
+			runner.finish(runner.data)
+		}
 		r.at = min(r.at, tape.Node_Index(j.refuse_limit))
 		r.dropped ||= j.dropped != 0
 		if j.err != 0 {
@@ -144,13 +157,14 @@ Dup_Job :: struct {
 	drops:        []u64,
 	worker_alloc: runtime.Allocator,
 	seed:         u64,
-	b_ends:       [DUP_BUCKETS + 1]int,
+	b_ends:       [DUP_BUCKETS + 1]u32,
 	_pad_bucket:  [tape.CACHE_LINE]u8,
 	next_bucket:  int,
 	_pad_tail:    [tape.CACHE_LINE - size_of(int)]u8,
 	refuse_limit: u32, // relaxed-atomic min `Node_Index` under `.Refuse`
 	dropped:      u32, // relaxed-atomic flag (non-zero if any worker marked a drop)
 	err:          u32, // relaxed-atomic `runtime.Allocator_Error` (0 for nil)
+	shared:       bool,
 }
 
 @(private = "file")
@@ -198,7 +212,7 @@ dup_scan_part :: proc(j: ^Dup_Job, k: int) #no_bounds_check {
 		if node.role == .Key && top > 0 && top_entry & 1 != 0 {
 			object := tape.Node_Index(top_entry >> 1)
 			h := dup_key_hash(doc, node, j.seed)
-			if p.err = try_append(&p.keys, Hashed_Key{h, object, tape.Node_Index(i)}); p.err != nil {
+			if p.err = tape.try_append(&p.keys, Hashed_Key{h, object, tape.Node_Index(i)}); p.err != nil {
 				return
 			}
 			p.counts[h >> DUP_BUCKET_SHIFT] += 1
@@ -208,7 +222,7 @@ dup_scan_part :: proc(j: ^Dup_Job, k: int) #no_bounds_check {
 		}
 		end := i + int(node.n)
 		whole := end <= hi
-		if node.kind == .Object && whole && node.n > 3 {
+		if node.kind == .Object && whole && node.n > 3 && node.spelling & tape.MAX_CHILDREN != 1 {
 			if p.err = dups_scan_object(doc, tape.Node_Index(i), node, j.dups, room[:], &p.scratch, &p.r, j.seed); p.err != nil {
 				return
 			}
@@ -252,11 +266,11 @@ dup_check_buckets :: proc(arg: rawptr) #no_bounds_check {
 		if intrinsics.atomic_load_explicit(&j.err, .Relaxed) != 0 {
 			return
 		}
-		b := intrinsics.atomic_add(&j.next_bucket, 1)
+		b := intrinsics.atomic_add_explicit(&j.next_bucket, 1, .Relaxed)
 		if b >= DUP_BUCKETS {
 			return
 		}
-		lo, hi := j.b_ends[b], j.b_ends[b + 1]
+		lo, hi := int(j.b_ends[b]), int(j.b_ends[b + 1])
 		m := hi - lo
 		if m <= 1 {
 			continue
@@ -266,7 +280,7 @@ dup_check_buckets :: proc(arg: rawptr) #no_bounds_check {
 		if j.dups == .Refuse && sl[0].node >= limit {
 			continue
 		}
-		br := Repeats{at = limit, drops = j.drops}
+		br := Repeats{at = limit, drops = j.drops, shared = j.shared}
 		if berr := repeats_in(doc, sl, j.dups, &br, &slots); berr != nil {
 			intrinsics.atomic_store_explicit(&j.err, u32(berr), .Relaxed)
 			return

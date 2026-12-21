@@ -5,7 +5,9 @@ import "core:testing"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
+import "stury:lib/schema/check"
 import "stury:lib/schema/model"
+import "stury:lib/schema/rules"
 import "stury:testkit/mock"
 
 // Loads `text` of the mock format into `out` through the streaming walk, as a format's own `load` does.
@@ -41,8 +43,19 @@ build_fallback :: proc(src: []u8, opts: tape.Options, a: runtime.Allocator) -> (
 
 // Loads `text` of the mock format into `out` through a built document.
 doc_load :: proc(m: ^model.Model($T), text: string, out: ^T, sink: ^model.Sink = nil, opts := model.Load_Opts{}, allocator := context.allocator) -> model.Error {
-	walk_opts := tape.Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
-	return model.load_via_build(model.model_view(m), transmute([]u8)text, &mock.FMT, rawptr(out), sink, opts, walk_opts, allocator, build_fallback)
+	if opts.dups == .All { return model.Model_Error{kind = .Bad_Option, want = {text = "dups"}} }
+	policy := tape.Duplicates.Refuse if opts.dups == .Default else opts.dups
+	walk_opts := tape.Options{dups = policy, budget = opts.budget, scratch = opts.scratch}
+	doc, berr := build_fallback(transmute([]u8)text, walk_opts, context.allocator)
+	if berr != nil {
+		if f, is_f := berr.(tape.Fault); is_f && f.kind == .Duplicate_Key {
+			if sink != nil { append(&sink.entries, model.Error_Entry{kind = .Duplicate_Key, at = f.at}) }
+			return model.Model_Error{kind = .Duplicate_Key, at = f.at}
+		}
+		return berr
+	}
+	defer tape.destroy(&doc)
+	return model.load_document(m, &doc, out, sink, opts, allocator)
 }
 
 // The two ways a text of the mock format loads: through the streaming walk and through a built document.
@@ -194,6 +207,16 @@ expect_same_kind :: proc(t: ^testing.T, a, b: model.Error, loc := #caller_locati
 	ma, oka := a.(model.Model_Error)
 	mb, okb := b.(model.Model_Error)
 	testing.expectf(t, oka && okb && ma.kind == mb.kind, "model errors of one kind expected, got %v and %v", a, b, loc = loc)
+}
+
+// Builds `m`'s description for `direction` and compiles it into a `check.Plan` (caller calls `check.plan_destroy`).
+compile_schema_check :: proc(t: ^testing.T, m: ^model.Model($T), direction: model.Direction, loc := #caller_location) -> check.Plan {
+	d, err := model.schema(m, direction)
+	defer rules.description_destroy(&d)
+	testing.expect_value(t, err, nil, loc = loc)
+	plan, cerr := check.compile(&d)
+	testing.expect_value(t, cerr.kind, check.Error_Kind.None, loc = loc)
+	return plan
 }
 
 // Expects `text` to fail with `.Duplicate_Key` across both `Load_Path`s, optionally also verifying single-entry sink reporting.

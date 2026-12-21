@@ -1,11 +1,13 @@
 package css
 
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Selector evaluation over the open-element frame stack. Each complex selector is evaluated
-// iteratively from its last compound leftward using `m.choices` for `.Descendant`/`.Subsequent` backtracking, so
-// native recursion is bounded by selector nesting (`MAX_NESTING`), never by compound count or document depth.
+// iteratively from its last compound leftward using `m.choices` for `.Descendant`/`.Subsequent` backtracking.
+// Syntax nesting is bounded by `MAX_NESTING` (32), and cumulative recursion across complex selectors and nested
+// `:is`/`:where`/`:not`/`:has`/`:nth-child(of S)` is bounded by `MAX_COMPOUNDS` (256) via `m.match_depth`.
 
 @(private)
 match_list :: proc(m: ^Matcher, list: Run, f: i32, anchor: i32) -> bool {
@@ -78,6 +80,12 @@ match_at :: proc(m: ^Matcher, c: Complex, start_j: int, start_f: i32, anchor: i3
 							return true
 						}
 					} else {
+						// Post-match dominance for `.Subsequent` (oldest -> newest in `match_backtrack`).
+						if choice_base >= 0 && len(m.choices) > choice_base {
+							if ch := &m.choices[len(m.choices) - 1]; int(ch.j) == j && ch.next_up < 0 {
+								pop(&m.choices)
+							}
+						}
 						j -= 1
 						f = parent
 						continue
@@ -93,12 +101,27 @@ match_at :: proc(m: ^Matcher, c: Complex, start_j: int, start_f: i32, anchor: i3
 					}
 				} else if up >= 0 {
 					if next_up := m.frames[up].parent; next_up >= 0 {
+						if choice_base >= 0 && len(m.choices) > choice_base {
+							if ch := &m.choices[len(m.choices) - 1]; int(ch.j) == j {
+								// Overwrite superseded `.Descendant` / `.Subsequent` choice in place (no pop/append).
+								ch.frame_mark = i32(len(m.frames))
+								ch.next_up = next_up
+								ch.j = u16(j - 1)
+								j -= 1
+								f = up
+								continue
+							}
+						}
 						if choice_base < 0 {
 							choice_base = len(m.choices)
 						}
 						if _, err := append(&m.choices, Match_Choice{frame_mark = i32(len(m.frames)), next_up = next_up, j = u16(j - 1)}); err != nil {
 							m.err = err
 							return false
+						}
+					} else if choice_base >= 0 && len(m.choices) > choice_base {
+						if ch := &m.choices[len(m.choices) - 1]; int(ch.j) == j {
+							pop(&m.choices)
 						}
 					}
 					j -= 1
@@ -147,7 +170,7 @@ match_at :: proc(m: ^Matcher, c: Complex, start_j: int, start_f: i32, anchor: i3
 				at := m.frames[f]
 				if at.index > 1 {
 					if j == 0 {
-						if anchor >= 0 && at.parent == m.frames[anchor].parent && m.frames[anchor].index >= 1 && m.frames[anchor].index < at.index {
+						if anchor >= 0 && at.parent == m.frames[anchor].parent && m.frames[anchor].index < at.index {
 							return true
 						}
 					} else {
@@ -260,33 +283,15 @@ match_backtrack :: #force_no_inline proc(m: ^Matcher, choice_base: int) -> (f: i
 }
 
 @(private)
-XLINK_NAMESPACE :: "http://www.w3.org/1999/xlink"
-
-@(private)
-split_qname :: proc "contextless" (name: string) -> (prefix, local: string) {
-	for i in 0 ..< len(name) {
-		if name[i] == ':' {
-			return name[:i], name[i + 1:]
-		}
-	}
-	return "", name
-}
-
-@(private)
-resolve_selector_ns :: proc "contextless" (m: ^Matcher, prefix: string) -> (uri: string, explicit, ok: bool) {
-	for b in m.opts.namespaces {
-		if b.prefix == prefix {
-			return b.uri, true, true
-		}
-	}
+resolve_selector_ns :: proc "contextless" (prefix: string) -> (uri: string, ok: bool) {
 	switch prefix {
-	case "xml":   return tape.XML_NAMESPACE, false, true
-	case "html":  return tape.KNOWN_NAMESPACES[.Html], false, true
-	case "svg":   return tape.KNOWN_NAMESPACES[.Svg], false, true
-	case "math":  return tape.KNOWN_NAMESPACES[.Mathml], false, true
-	case "xlink": return XLINK_NAMESPACE, false, true
+	case "xml":   return tape.XML_NAMESPACE, true
+	case "html":  return tape.KNOWN_NAMESPACES[.Html], true
+	case "svg":   return tape.KNOWN_NAMESPACES[.Svg], true
+	case "math":  return tape.KNOWN_NAMESPACES[.Mathml], true
+	case "xlink": return tape.XLINK_NAMESPACE, true
 	}
-	return "", false, false
+	return "", false
 }
 
 @(private = "file")
@@ -333,17 +338,14 @@ test :: proc(m: ^Matcher, t: ^Test, f: i32) -> bool {
 match_type_ns :: #force_no_inline proc(m: ^Matcher, t: ^Test, at: Frame) -> bool {
 	tok := m.doc.nodes[at.key]
 	buf: [64]u8 = ---
-	s, plain := node_string_plain(m, tok)
-	if !plain {
-		s = node_string(m, tok, buf[:])
-		if m.err != nil {
-			return false
-		}
+	s, ok := read_node_string(m, tok, buf[:])
+	if !ok {
+		return false
 	}
-	epfx, elocal := split_qname(s)
+	epfx, elocal := tape.split_qname(s)
 	if t.payload.named.name.n > 0 {
 		want := text(m, t.payload.named.name)
-		if elocal != want && !(m.opts.fold && fold_equal(elocal, want) && frame_known_ns(m, at) == 0) {
+		if elocal != want && !(m.opts.fold && spell.ascii_eq_fold(elocal, want) && frame_known_ns(m, at) == 0) {
 			return false
 		}
 	}
@@ -358,22 +360,10 @@ match_type_ns :: #force_no_inline proc(m: ^Matcher, t: ^Test, at: Frame) -> bool
 		return len(epfx) == 0
 	}
 	want_pfx := text(m, t.list)
-	want_uri, explicit, has_uri := resolve_selector_ns(m, want_pfx)
-	if has_uri {
-		if .Namespace in m.doc.present {
-			uri, p := tape.namespace(m.doc, at.value)
-			if p == .Found {
-				return uri == want_uri
-			}
-			if explicit {
-				return len(want_uri) == 0
-			}
-			return len(epfx) > 0 && epfx == want_pfx
+	if want_uri, has_uri := resolve_selector_ns(want_pfx); has_uri && .Namespace in m.doc.present {
+		if uri, p := tape.namespace(m.doc, at.value); p == .Found {
+			return uri == want_uri
 		}
-		if explicit {
-			return false
-		}
-		return len(epfx) > 0 && epfx == want_pfx
 	}
 	return len(epfx) > 0 && epfx == want_pfx
 }
@@ -400,7 +390,7 @@ type_named :: #force_inline proc(m: ^Matcher, t: ^Test, tok: tape.Token, s: stri
 	if exact {
 		return true
 	}
-	return m.opts.fold && fold_equal(s, text(m, name)) && frame_known_ns(m, at) == 0
+	return m.opts.fold && spell.ascii_eq_fold(s, text(m, name)) && frame_known_ns(m, at) == 0
 }
 
 @(private = "file", cold)
@@ -411,7 +401,7 @@ type_named_slow :: #force_no_inline proc(m: ^Matcher, t: ^Test, tok: tape.Token,
 		return false
 	}
 	want := text(m, t.payload.named.name)
-	return s == want || (m.opts.fold && fold_equal(s, want) && frame_known_ns(m, at) == 0)
+	return s == want || (m.opts.fold && spell.ascii_eq_fold(s, want) && frame_known_ns(m, at) == 0)
 }
 
 // Whether the element whose value is `v` holds no child element and no text.
@@ -560,6 +550,7 @@ has :: #force_no_inline proc(m: ^Matcher, list: Run, f: i32) -> bool {
 			}
 			// For `+`, only break after the first following sibling when every subsequent compound stays inside it.
 			stop_after_first := first_comb == .Next && (c.compounds.n == 1 || m.sel.compounds[c.compounds.lo + 1].combinator <= .Child)
+			check_first_next := first_comb == .Next && !stop_after_first
 			it := children_from(m.doc, parent_node(m, at), at.value)
 			index := at.index
 			prev_k, prev_v := at.key, at.value
@@ -571,6 +562,13 @@ has :: #force_no_inline proc(m: ^Matcher, list: Run, f: i32) -> bool {
 				n := len(m.frames)
 				push_frame(m, {key = g.key, value = g.value, prev_key = prev_k, prev_value = prev_v, parent = at.parent, index = index, depth = at.depth}) or_return
 				prev_k, prev_v = g.key, g.value
+				if check_first_next {
+					check_first_next = false
+					if !match_at(m, c, 0, i32(n), f) {
+						shrink_to(&m.frames, n)
+						break
+					}
+				}
 				ok := match_at(m, c, int(c.compounds.n) - 1, i32(n), f) || (need_subtree && m.err == nil && subtree_matches(m, c, i32(n), f))
 				shrink_to(&m.frames, n)
 				if ok {
@@ -599,8 +597,7 @@ subtree_matches :: proc(m: ^Matcher, c: Complex, g: i32, anchor: i32) -> bool {
 		return false
 	}
 	base, frames := len(m.levels), len(m.frames)
-	if _, err := append(&m.levels, Level{children = children_at(m.doc, m.frames[g].value), prev_key = tape.NO_NODE, prev_value = tape.NO_NODE, frame = g, top = u32(frames)}); err != nil {
-		m.err = err
+	if !open_level(m, m.frames[g].value, g) {
 		return false
 	}
 	found := false

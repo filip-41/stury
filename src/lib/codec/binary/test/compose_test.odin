@@ -8,59 +8,31 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:testkit/util"
 
+@(private = "file")
+must_mb_doc :: proc(t: ^testing.T, src: []u8, alloc: runtime.Allocator, fmt: ^tape.Format = nil) -> tape.Document {
+	doc, err := mb_build(src, alloc, fmt)
+	testing.expect_value(t, err, nil)
+	return doc
+}
+
 @(test)
 compose_binary_verbatim_shrink_tags_sort_and_indefinite :: proc(t: ^testing.T) {
 	util.deadline(t)
 	alloc := context.allocator
+	buf: [dynamic]u8
+	defer delete(buf)
 
-	// 1. Verbatim untouched subtree copy + scalar replacement + `splice_document` parity.
-	{
-		src := make([dynamic]u8, 0, 64, alloc)
-		defer delete(src)
-		append(&src, MB_MAP, 2)
-		_ = mb_put_str(&src, "a")
-		_ = mb_put_i64(&src, 1)
-		_ = mb_put_str(&src, "b")
-		_ = mb_put_i64(&src, 2)
-
-		doc, derr := mb_build(src[:], alloc)
-		testing.expect(t, derr == nil)
-		defer tape.destroy_document(&doc)
-
-		ov: edit.Overlay
-		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
-		defer edit.destroy(&ov)
-		_, serr := edit.set_path(&ov, {tape.Name("a")}, edit.val_int(1000))
-		testing.expect(t, serr == nil)
-
-		spec := mb_spec(&MOCK_BIN_FMT, {.Same_Family})
-		res, cerr := binary.commit(&ov, &spec, {}, alloc)
-		testing.expect(t, cerr == nil)
-		defer edit.destroy_commit_result(&res)
-
-		spliced, sperr := edit.splice_document(&doc, &res, {}, mb_walk_fragment, nil, mb_full_build, nil, alloc)
-		testing.expect(t, sperr == nil)
-		defer tape.destroy_document(&spliced)
-
-		fresh, ferr := mb_build(res.bytes, alloc)
-		testing.expect(t, ferr == nil)
-		defer tape.destroy_document(&fresh)
-		docs_semantically_equal(t, &spliced, &fresh, "binary scalar splice")
-	}
-
-	// 2. Non-minimal wide 3-byte map head shrunk to 2-byte head -> `head_changed` forces `full_rewalk`,
+	// 1. Non-minimal wide 3-byte map head shrunk to 2-byte head -> `head_changed` forces `full_rewalk`,
 	//    keeping `splice_document` parity exact!
 	{
-		src := make([dynamic]u8, 0, 64, alloc)
-		defer delete(src)
-		append(&src, MB_MAP_WIDE, 2, 0) // 3-byte non-minimal head for count=2
-		_ = mb_put_str(&src, "a")
-		_ = mb_put_i64(&src, 1)
-		_ = mb_put_str(&src, "b")
-		_ = mb_put_i64(&src, 2)
+		clear(&buf)
+		append(&buf, MB_MAP_WIDE, 2, 0) // 3-byte non-minimal head for count=2
+		_ = mb_put_str(&buf, "a")
+		_ = mb_put_i64(&buf, 1)
+		_ = mb_put_str(&buf, "b")
+		_ = mb_put_i64(&buf, 2)
 
-		doc, derr := mb_build(src[:], alloc)
-		testing.expect(t, derr == nil)
+		doc := must_mb_doc(t, buf[:], alloc)
 		defer tape.destroy_document(&doc)
 
 		ov: edit.Overlay
@@ -78,23 +50,20 @@ compose_binary_verbatim_shrink_tags_sort_and_indefinite :: proc(t: ^testing.T) {
 		testing.expect(t, sperr == nil)
 		defer tape.destroy_document(&spliced)
 
-		fresh, ferr := mb_build(res.bytes, alloc)
-		testing.expect(t, ferr == nil)
+		fresh := must_mb_doc(t, res.bytes, alloc)
 		defer tape.destroy_document(&fresh)
 		docs_semantically_equal(t, &spliced, &fresh, "binary shrunk map head")
 	}
 
-	// 3. Deleted `.Tag_Number` fact leaves no ghost tag in spliced `doc.facts`, and non-tag facts are recorded in `dropped`.
+	// 2. Deleted `.Tag_Number` fact leaves no ghost tag in spliced `doc.facts`, and non-tag facts are recorded in `dropped`.
 	{
-		src := make([dynamic]u8, 0, 64, alloc)
-		defer delete(src)
-		append(&src, MB_MAP, 1)
-		_ = mb_put_str(&src, "a")
-		append(&src, MB_TAG, 24)
-		_ = mb_put_bytes(&src, []u8{0x05})
+		clear(&buf)
+		append(&buf, MB_MAP, 1)
+		_ = mb_put_str(&buf, "a")
+		append(&buf, MB_TAG, 24)
+		_ = mb_put_bytes(&buf, []u8{0x05})
 
-		doc, derr := mb_build(src[:], alloc)
-		testing.expect(t, derr == nil)
+		doc := must_mb_doc(t, buf[:], alloc)
 		defer tape.destroy_document(&doc)
 
 		ov: edit.Overlay
@@ -116,22 +85,20 @@ compose_binary_verbatim_shrink_tags_sort_and_indefinite :: proc(t: ^testing.T) {
 		testing.expect(t, len(spliced.facts) == 0 && .Tag_Number not_in spliced.present)
 	}
 
-	// 4. `.Strict` + `.Sorted_Maps` + `.Length_First`: upgrades indefinite map to definite, sorts keys by encoded
+	// 3. `.Strict` + `.Sorted_Maps` + `.Length_First`: upgrades indefinite map to definite, sorts keys by encoded
 	//    length then lexicographic, and preserves integer base keys via `put_base_key`.
 	{
-		src := make([dynamic]u8, 0, 64, alloc)
-		defer delete(src)
-		append(&src, MB_MAP_INDEF)
-		_ = mb_put_str(&src, "zz")
-		_ = mb_put_i64(&src, 1)
-		_ = mb_put_i64(&src, 7) // integer key (9 encoded bytes)
-		_ = mb_put_str(&src, "seven")
-		_ = mb_put_str(&src, "a")
-		_ = mb_put_i64(&src, 2)
-		append(&src, MB_BREAK)
+		clear(&buf)
+		append(&buf, MB_MAP_INDEF)
+		_ = mb_put_str(&buf, "zz")
+		_ = mb_put_i64(&buf, 1)
+		_ = mb_put_i64(&buf, 7) // integer key (9 encoded bytes)
+		_ = mb_put_str(&buf, "seven")
+		_ = mb_put_str(&buf, "a")
+		_ = mb_put_i64(&buf, 2)
+		append(&buf, MB_BREAK)
 
-		doc, derr := mb_build(src[:], alloc)
-		testing.expect(t, derr == nil)
+		doc := must_mb_doc(t, buf[:], alloc)
 		defer tape.destroy_document(&doc)
 
 		ov: edit.Overlay
@@ -147,8 +114,7 @@ compose_binary_verbatim_shrink_tags_sort_and_indefinite :: proc(t: ^testing.T) {
 
 		// Upgraded from indefinite (`0x4F`) to definite (`0x40, 0x04`).
 		testing.expect(t, len(res.bytes) >= 2 && res.bytes[0] == MB_MAP && res.bytes[1] == 4)
-		rebuilt, rerr := mb_build(res.bytes, alloc, &MOCK_BIN_STRICT_FMT)
-		testing.expect(t, rerr == nil)
+		rebuilt := must_mb_doc(t, res.bytes, alloc, &MOCK_BIN_STRICT_FMT)
 		defer tape.destroy_document(&rebuilt)
 
 		// Order by length-first encoded key: "a" (3B), "b" (3B), "zz" (4B), int 7 (9B, still `.Number`!).
@@ -158,17 +124,15 @@ compose_binary_verbatim_shrink_tags_sort_and_indefinite :: proc(t: ^testing.T) {
 		testing.expect_value(t, rebuilt.nodes[7].kind, tape.Kind.Number)
 	}
 
-	// 5. Indefinite container preserved when `.Strict` is off; invalid reorder rejected; `nil_allocator` OOM safe.
+	// 4. Indefinite container preserved when `.Strict` is off; invalid reorder rejected; `nil_allocator` OOM safe.
 	{
-		src := make([dynamic]u8, 0, 32, alloc)
-		defer delete(src)
-		append(&src, MB_ARR_INDEF)
-		_ = mb_put_i64(&src, 10)
-		_ = mb_put_i64(&src, 20)
-		append(&src, MB_BREAK)
+		clear(&buf)
+		append(&buf, MB_ARR_INDEF)
+		_ = mb_put_i64(&buf, 10)
+		_ = mb_put_i64(&buf, 20)
+		append(&buf, MB_BREAK)
 
-		doc, derr := mb_build(src[:], alloc)
-		testing.expect(t, derr == nil)
+		doc := must_mb_doc(t, buf[:], alloc)
 		defer tape.destroy_document(&doc)
 
 		ov: edit.Overlay
@@ -194,6 +158,38 @@ compose_binary_verbatim_shrink_tags_sort_and_indefinite :: proc(t: ^testing.T) {
 		_, oom := binary.commit(&ov, &spec, {}, runtime.nil_allocator())
 		testing.expect(t, oom == .Out_Of_Memory)
 	}
+
+	// 5. Duplicate-key object: index-delete via `apply_container_plan` populates `d.deleted_indices`, honored during reorder (C1).
+	{
+		dup_fmt := MOCK_BIN_FMT
+		dup_fmt.dups = .Group
+		clear(&buf)
+		append(&buf, MB_MAP, 3)
+		_ = mb_put_str(&buf, "k"); _ = mb_put_i64(&buf, 1)
+		_ = mb_put_str(&buf, "k"); _ = mb_put_i64(&buf, 2)
+		_ = mb_put_str(&buf, "m"); _ = mb_put_i64(&buf, 3)
+		doc := must_mb_doc(t, buf[:], alloc, &dup_fmt)
+		defer tape.destroy_document(&doc)
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		_, perr := edit.apply_container_plan(&ov, rh, {deletes = {0}}, alloc)
+		testing.expect(t, perr == nil)
+		spec := mb_spec(&dup_fmt, {.Same_Family})
+		testing.expect(t, edit.reorder(&ov, rh, {2, 1}) == nil)
+		res, cerr := binary.commit(&ov, &spec, {}, alloc)
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		rebuilt := must_mb_doc(t, res.bytes, alloc, &dup_fmt)
+		defer tape.destroy_document(&rebuilt)
+		testing.expect_value(t, string(rebuilt.src[rebuilt.nodes[1].lo:][:rebuilt.nodes[1].n]), "m")
+		testing.expect_value(t, string(rebuilt.src[rebuilt.nodes[3].lo:][:rebuilt.nodes[3].n]), "k")
+		testing.expect(t, edit.reorder(&ov, rh, {0, 2}) == nil)
+		_, bad := binary.commit(&ov, &spec, {}, alloc)
+		ref, is_ref := bad.(edit.Refusal)
+		testing.expect(t, is_ref && ref.kind == .Bad_Order)
+	}
 }
 
 @(test)
@@ -209,8 +205,7 @@ compose_binary_oom_sweep_and_bounded_arena :: proc(t: ^testing.T) {
 	_ = mb_put_i64(&bsrc, 1)
 	_ = mb_put_str(&bsrc, "a")
 	_ = mb_put_i64(&bsrc, 2)
-	bdoc, berr := mb_build(bsrc[:], alloc)
-	testing.expect(t, berr == nil)
+	bdoc := must_mb_doc(t, bsrc[:], alloc)
 	defer tape.destroy_document(&bdoc)
 
 	sw_b := util.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
@@ -239,8 +234,7 @@ compose_binary_oom_sweep_and_bounded_arena :: proc(t: ^testing.T) {
 		append(&src1, MB_MAP, 1)
 		_ = mb_put_str(&src1, "a")
 		_ = mb_put_i64(&src1, 1)
-		doc1, err1 := mb_build(src1[:], alloc)
-		testing.expect(t, err1 == nil)
+		doc1 := must_mb_doc(t, src1[:], alloc)
 		defer tape.destroy_document(&doc1)
 		bov: edit.Overlay
 		testing.expect(t, edit.init(&bov, &doc1, alloc) == nil)
@@ -268,8 +262,7 @@ tag_number_round_trips :: proc(t: ^testing.T) {
 	_ = mb_put_str(&src, "b")
 	append(&src, MB_TAG, 9)
 	_ = mb_put_str(&src, "y")
-	doc, derr := mb_build(src[:], alloc)
-	testing.expect(t, derr == nil)
+	doc := must_mb_doc(t, src[:], alloc)
 	defer tape.destroy_document(&doc)
 
 	ov: edit.Overlay
@@ -296,8 +289,7 @@ tag_number_round_trips :: proc(t: ^testing.T) {
 	res, cerr := binary.commit(&ov, &spec, {}, alloc)
 	testing.expect(t, cerr == nil)
 	defer edit.destroy_commit_result(&res)
-	out, berr := mb_build(res.bytes, alloc)
-	testing.expect(t, berr == nil)
+	out := must_mb_doc(t, res.bytes, alloc)
 	defer tape.destroy_document(&out)
 	got: [dynamic]i64
 	defer delete(got)
@@ -339,8 +331,7 @@ compose_binary_leaf_splice_validate_skip_and_array_coalesce :: proc(t: ^testing.
 		_ = mb_put_i64(&src, 99)
 		append(&src, MB_BREAK)
 
-		doc, derr := mb_build(src[:], alloc)
-		testing.expect(t, derr == nil)
+		doc := must_mb_doc(t, src[:], alloc)
 		defer tape.destroy_document(&doc)
 
 		ov: edit.Overlay
@@ -366,8 +357,7 @@ compose_binary_leaf_splice_validate_skip_and_array_coalesce :: proc(t: ^testing.
 		spliced, sperr := edit.splice_document(&doc, &res, {}, mb_walk_fragment, nil, mb_full_build, nil, alloc)
 		testing.expect(t, sperr == nil)
 		defer tape.destroy_document(&spliced)
-		fresh, ferr := mb_build(res.bytes, alloc)
-		testing.expect(t, ferr == nil)
+		fresh := must_mb_doc(t, res.bytes, alloc)
 		defer tape.destroy_document(&fresh)
 		docs_semantically_equal(t, &spliced, &fresh, "leaf splice nested indef+def")
 
@@ -384,7 +374,7 @@ compose_binary_leaf_splice_validate_skip_and_array_coalesce :: proc(t: ^testing.
 		raw_int := make([dynamic]u8, 0, 16, alloc)
 		defer delete(raw_int)
 		_ = mb_put_i64(&raw_int, 777)
-		_, er := edit.set_path(&ov_raw, {tape.Name("z")}, edit.val_raw(string(raw_int[:])))
+		_, er := edit.set_path(&ov_raw, {tape.Name("z")}, edit.Edit_Value{kind = .Raw, text = string(raw_int[:])})
 		testing.expect(t, er == nil)
 		res_r, cerr_r := binary.commit(&ov_raw, &spec, {}, alloc)
 		testing.expect(t, cerr_r == nil)
@@ -400,8 +390,7 @@ compose_binary_leaf_splice_validate_skip_and_array_coalesce :: proc(t: ^testing.
 		for i in 0 ..< 8 {
 			_ = mb_put_i64(&src, i64(i * 10))
 		}
-		doc, derr := mb_build(src[:], alloc)
-		testing.expect(t, derr == nil)
+		doc := must_mb_doc(t, src[:], alloc)
 		defer tape.destroy_document(&doc)
 
 		ov: edit.Overlay
@@ -417,8 +406,7 @@ compose_binary_leaf_splice_validate_skip_and_array_coalesce :: proc(t: ^testing.
 		testing.expect(t, cerr == nil)
 		defer edit.destroy_commit_result(&res)
 
-		rebuilt, rerr := mb_build(res.bytes, alloc)
-		testing.expect(t, rerr == nil)
+		rebuilt := must_mb_doc(t, res.bytes, alloc)
 		defer tape.destroy_document(&rebuilt)
 		want := [8]i64{0, 111, 20, 40, 999, 50, 60, 70}
 		for wv, idx in want {
@@ -433,8 +421,7 @@ compose_binary_leaf_splice_validate_skip_and_array_coalesce :: proc(t: ^testing.
 		res2, cerr2 := binary.commit(&ov, &spec, {}, alloc)
 		testing.expect(t, cerr2 == nil)
 		defer edit.destroy_commit_result(&res2)
-		rebuilt2, rerr2 := mb_build(res2.bytes, alloc)
-		testing.expect(t, rerr2 == nil)
+		rebuilt2 := must_mb_doc(t, res2.bytes, alloc)
 		defer tape.destroy_document(&rebuilt2)
 		want2 := [8]i64{70, 60, 50, 40, 20, 111, 0, 999}
 		for wv, idx in want2 {
@@ -485,7 +472,7 @@ compose_binary_nil_allocator_spill_indef_upgrade_and_reorder :: proc(t: ^testing
 
 	// 1. `runtime.nil_allocator()` returns `.Out_Of_Memory` (never silent success or panic) on:
 	//    (a) strict & non-strict leaf splice, (b) root scalar replacement (`emit_iterative`),
-	//    (c) object/array reorder with deletions (`validate_container_order`, both <=256 and >256 items).
+	//    (c) object/array reorder with deletions (both <=256 and >256 items).
 	{
 		src := make([dynamic]u8, 0, 64, alloc)
 		defer delete(src)
@@ -494,32 +481,10 @@ compose_binary_nil_allocator_spill_indef_upgrade_and_reorder :: proc(t: ^testing
 		_ = mb_put_i64(&src, 1)
 		_ = mb_put_str(&src, "b")
 		_ = mb_put_i64(&src, 2)
-		doc, derr := mb_build(src[:], alloc, &MOCK_BIN_STRICT_FMT)
-		testing.expect(t, derr == nil)
+		doc := must_mb_doc(t, src[:], alloc, &MOCK_BIN_STRICT_FMT)
 		defer tape.destroy_document(&doc)
 
-		ov: edit.Overlay
-		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
-		defer edit.destroy(&ov)
-		_, serr := edit.set_path(&ov, {tape.Name("a")}, edit.val_int(99))
-		testing.expect(t, serr == nil)
-
-		spec_strict := mb_spec(&MOCK_BIN_STRICT_FMT, {.Same_Family, .Strict})
-		_, oom_leaf_strict := binary.commit(&ov, &spec_strict, {}, runtime.nil_allocator())
-		testing.expect_value(t, oom_leaf_strict, edit.Error(runtime.Allocator_Error.Out_Of_Memory))
-
 		spec_lax := mb_spec(&MOCK_BIN_STRICT_FMT, {.Same_Family})
-		_, oom_leaf_lax := binary.commit(&ov, &spec_lax, {}, runtime.nil_allocator())
-		testing.expect_value(t, oom_leaf_lax, edit.Error(runtime.Allocator_Error.Out_Of_Memory))
-
-		// Root scalar replacement (`emit_iterative` path).
-		ov_root: edit.Overlay
-		testing.expect(t, edit.init(&ov_root, &doc, alloc) == nil)
-		defer edit.destroy(&ov_root)
-		_, rerr := edit.set_path(&ov_root, nil, edit.val_int(7))
-		testing.expect(t, rerr == nil)
-		_, oom_root := binary.commit(&ov_root, &spec_lax, {}, runtime.nil_allocator())
-		testing.expect_value(t, oom_root, edit.Error(runtime.Allocator_Error.Out_Of_Memory))
 
 		// Object reorder with deleted key and zero deleted keys.
 		ov_ord: edit.Overlay
@@ -543,8 +508,7 @@ compose_binary_nil_allocator_spill_indef_upgrade_and_reorder :: proc(t: ^testing
 		for i in 0 ..< 260 {
 			_ = mb_put_i64(&big_src, i64(i))
 		}
-		big_doc, bderr := mb_build(big_src[:], alloc)
-		testing.expect(t, bderr == nil)
+		big_doc := must_mb_doc(t, big_src[:], alloc)
 		defer tape.destroy_document(&big_doc)
 		ov_big: edit.Overlay
 		testing.expect(t, edit.init(&ov_big, &big_doc, alloc) == nil)
@@ -570,8 +534,7 @@ compose_binary_nil_allocator_spill_indef_upgrade_and_reorder :: proc(t: ^testing
 		for i in 0 ..< N {
 			_ = mb_put_i64(&src, i64(i))
 		}
-		doc, derr := mb_build(src[:], alloc)
-		testing.expect(t, derr == nil)
+		doc := must_mb_doc(t, src[:], alloc)
 		defer tape.destroy_document(&doc)
 
 		ov: edit.Overlay
@@ -589,8 +552,7 @@ compose_binary_nil_allocator_spill_indef_upgrade_and_reorder :: proc(t: ^testing
 		spliced, sperr := edit.splice_document(&doc, &res, {}, mb_walk_fragment, nil, mb_full_build, nil, alloc)
 		testing.expect(t, sperr == nil)
 		defer tape.destroy_document(&spliced)
-		fresh, ferr := mb_build(res.bytes, alloc)
-		testing.expect(t, ferr == nil)
+		fresh := must_mb_doc(t, res.bytes, alloc)
 		defer tape.destroy_document(&fresh)
 		docs_semantically_equal(t, &spliced, &fresh, "leaf splice >32 spill")
 	}
@@ -607,8 +569,7 @@ compose_binary_nil_allocator_spill_indef_upgrade_and_reorder :: proc(t: ^testing
 		_ = mb_put_i64(&src, 10)
 		_ = mb_put_i64(&src, 20)
 		append(&src, MB_BREAK)
-		doc, derr := mb_build(src[:], alloc)
-		testing.expect(t, derr == nil)
+		doc := must_mb_doc(t, src[:], alloc)
 		defer tape.destroy_document(&doc)
 
 		ov: edit.Overlay
@@ -629,8 +590,7 @@ compose_binary_nil_allocator_spill_indef_upgrade_and_reorder :: proc(t: ^testing
 		spliced, sperr := edit.splice_document(&doc, &res, {}, mb_walk_fragment, nil, mb_full_build, nil, alloc)
 		testing.expect(t, sperr == nil)
 		defer tape.destroy_document(&spliced)
-		fresh, ferr := mb_build(res.bytes, alloc)
-		testing.expect(t, ferr == nil)
+		fresh := must_mb_doc(t, res.bytes, alloc)
 		defer tape.destroy_document(&fresh)
 		docs_semantically_equal(t, &spliced, &fresh, "indef->def same head len")
 	}

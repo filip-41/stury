@@ -1,6 +1,8 @@
 package yaml
 
+import "core:encoding/base64"
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
 // YAML scalar decoding, `!!binary` base64 payload decoding/key normalization, and decode buffer sizing (`decode_room`).
@@ -136,7 +138,7 @@ binary_stream_cb :: proc "contextless" (state: rawptr, b: u8) -> bool { return b
 
 @(private = "file")
 binary_put :: proc "contextless" (w: ^Binary_Writer, b: u8) -> bool #no_bounds_check {
-	if b == ' ' || b == '\t' || b == '\n' || b == '\r' { return true }
+	if kernel.is_ws(b) { return true }
 	if w.normalize {
 		if w.n >= len(w.buf) { return false }
 		w.buf[w.n] = b; w.n += 1
@@ -145,32 +147,20 @@ binary_put :: proc "contextless" (w: ^Binary_Writer, b: u8) -> bool #no_bounds_c
 	w.quad[w.qlen] = b
 	w.qlen += 1
 	if w.qlen < 4 { return true }
-	v0, v1 := b64_val(w.quad[0]), b64_val(w.quad[1])
+	v0, v1 := u8(max(base64.DEC_TABLE[w.quad[0]], 0)), u8(max(base64.DEC_TABLE[w.quad[1]], 0))
 	if w.n >= len(w.buf) { return false }
 	w.buf[w.n] = (v0 << 2) | (v1 >> 4); w.n += 1
 	if w.quad[2] != '=' {
-		v2 := b64_val(w.quad[2])
+		v2 := u8(max(base64.DEC_TABLE[w.quad[2]], 0))
 		if w.n >= len(w.buf) { return false }
 		w.buf[w.n] = ((v1 & 0xF) << 4) | (v2 >> 2); w.n += 1
 		if w.quad[3] != '=' {
 			if w.n >= len(w.buf) { return false }
-			w.buf[w.n] = ((v2 & 0x3) << 6) | b64_val(w.quad[3]); w.n += 1
+			w.buf[w.n] = ((v2 & 0x3) << 6) | u8(max(base64.DEC_TABLE[w.quad[3]], 0)); w.n += 1
 		}
 	}
 	w.qlen = 0
 	return true
-}
-
-@(private = "file")
-b64_val :: #force_inline proc "contextless" (c: u8) -> u8 {
-	switch c {
-	case 'A' ..= 'Z': return c - 'A'
-	case 'a' ..= 'z': return c - 'a' + 26
-	case '0' ..= '9': return c - '0' + 52
-	case '+':         return 62
-	case '/':         return 63
-	}
-	return 0
 }
 
 @(private)

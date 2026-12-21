@@ -107,7 +107,7 @@ scan_line_comment :: proc "contextless" (p: ^Parser, lead: u8) -> (c: Comment, o
 	start := p.pos
 	cur := start + int(lead)
 	for cur < len(p.src) {
-		end, bad_at, trunc, cok := config.scan_comment_line(p.src, cur, false)
+		end, bad_at, trunc, _, cok := config.scan_comment_line(p.src, cur, false)
 		if !cok {
 			p.fail = bad(bad_at, .Truncated if trunc else .Bad_Char, .Cut_Utf8 if trunc else .Invalid_Utf8)
 			return {}, false
@@ -591,7 +591,7 @@ scan_heredoc :: proc(p: ^Parser, depth: int) -> (tok: tape.Token, ok: bool) #no_
 		}
 		line_lo := p.pos
 		for p.pos < n {
-			end, bad_at, trunc, cok := config.scan_comment_line(p.src, p.pos, false)
+			end, bad_at, trunc, _, cok := config.scan_comment_line(p.src, p.pos, false)
 			if !cok {
 				p.fail = bad(bad_at, .Truncated if trunc else .Bad_Char, .Cut_Utf8 if trunc else .Invalid_Utf8)
 				return {}, false

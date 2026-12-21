@@ -107,7 +107,7 @@ dotenv_reflow_or_refuse :: proc(
 	scratch: runtime.Allocator,
 ) -> Edit_Error {
 	if !cx.opts.reflow && same_format {
-		return edit.refuse(.Layout_Reflow_Needed, msg, tape.ROOT)
+		return edit.refuse(.Layout_Reflow_Needed, msg)
 	}
 	clear(splices)
 	buf := make([dynamic]u8, scratch)
@@ -177,7 +177,7 @@ dotenv_fast_emit :: proc(
 		return false, nil
 	}
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in edit.dynamic_iter_next(&it) {
+	for n, _ in handle_map.dynamic_iterate(&it) {
 		if len(n.facts) > 0 {
 			clear(splices)
 			return false, nil
@@ -526,7 +526,7 @@ dotenv_spell_value :: proc(cx: ^Edit_Cx, ov: ^Overlay, h: Handle, out: ^[dynamic
 	ref_base := n.base
 	if n.state == .Replaced && n.val.kind == .Raw {
 		if len(n.val.text) > 0 && n.val.text[0] == '#' {
-			return edit.refuse(.Unspellable_Value, "raw dotenv value must not start with #", ref_base)
+			return edit.refuse(.Unspellable_Value, "raw dotenv value must not start with #")
 		}
 		edit.validate_wrapped_raw_scalar(n.val.text, "K=", cx.spec, cx.opts.budget, build, "raw dotenv fragment must be a single value", ref_base, scratch) or_return
 		append(out, n.val.text) or_return
@@ -535,7 +535,7 @@ dotenv_spell_value :: proc(cx: ^Edit_Cx, ov: ^Overlay, h: Handle, out: ^[dynamic
 
 	kind := edit.node_kind(ov, h)
 	if kind == .Array || kind == .Object {
-		return edit.refuse(.Unspellable_Value, "dotenv supports flat scalar key-value pairs only", ref_base)
+		return edit.refuse(.Unspellable_Value, "dotenv supports flat scalar key-value pairs only")
 	}
 
 	eff_style := edit.inherited_style(ov, n)
@@ -549,7 +549,7 @@ dotenv_spell_value :: proc(cx: ^Edit_Cx, ov: ^Overlay, h: Handle, out: ^[dynamic
 		case .String:
 			valid, _ := kernel.utf8_valid(transmute([]u8)n.val.text)
 			if !valid {
-				return edit.refuse(.Unspellable_Value, "dotenv string must be valid UTF-8", ref_base)
+				return edit.refuse(.Unspellable_Value, "dotenv string must be valid UTF-8")
 			}
 			return append_styled_value(out, n.val.text, eff_style)
 		}

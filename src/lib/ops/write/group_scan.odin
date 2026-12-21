@@ -35,12 +35,20 @@ destroy_grouped_doc :: proc(g: ^Grouped_Doc, allocator: runtime.Allocator) {
 	g^ = {}
 }
 
+@(private = "file", rodata)
+UNLOADED_SCOPE_PARTIAL: tape.Partial
+
 // Checks whether the subtree rooted at `root` has any `.Object` with repeated sibling keys; if so, builds a
 // lightweight grouped view in `out` sharing `doc.src` (and remapping node-/fact-indexed `doc.ext` when present,
 // without mutating `doc`).
 @(private, require_results)
 group_doc_subtree :: proc(out: ^Grouped_Doc, doc: ^tape.Document, root: tape.Node_Index, allocator: runtime.Allocator) -> (grouped: bool, err: runtime.Allocator_Error) {
 	out^ = {}
+	if doc.ext != nil {
+		if _, is_tab := doc.ext.format.(tape.Tabular_Ext); is_tab {
+			return false, nil
+		}
+	}
 	root_end := tape.node_after(doc, root)
 	has_dup := has_repeated_object_key(doc, root, root_end, allocator) or_return
 	if !has_dup {
@@ -62,6 +70,11 @@ group_doc_subtree :: proc(out: ^Grouped_Doc, doc: ^tape.Document, root: tape.Nod
 		present    = res.present,
 		flags      = (doc.flags - {.Owns_Src, .Mapped_Nodes}) + {.Borrowed},
 		allocator  = allocator,
+	}
+	if doc.partial == nil && res.ext != nil {
+		if mf, ok := res.ext.format.(tape.Markup_Ext); ok && !mf.whole {
+			out.doc.partial = &UNLOADED_SCOPE_PARTIAL
+		}
 	}
 	out.new_to_old = res.new_to_old
 	out.active = true
@@ -87,9 +100,6 @@ group_key_hash :: proc(doc: ^tape.Document, k: tape.Node, buf: ^[dynamic]u8) -> 
 	if .Held not_in doc.flags && doc.format != nil && doc.format.key_hash != nil {
 		return doc.format.key_hash(doc.src, k), nil
 	}
-	if tape.is_doc_text_key(doc, k) {
-		return tape.text_hash(transmute([]u8)string(tape.TEXT_KEY)), nil
-	}
 	s := group_key_text(doc, k, buf) or_return
 	return tape.text_hash(transmute([]u8)s), nil
 }
@@ -112,18 +122,11 @@ group_key_text :: proc(doc: ^tape.Document, k: tape.Node, buf: ^[dynamic]u8) -> 
 	if k.kind > .Plain {
 		return "", nil
 	}
-	if k.spelling & tape.SPELLING_DECODE == 0 && .Held not_in doc.flags {
-		return string(tape.span_bytes(doc, k.lo, k.n)), nil
+	decoded, st := tape.decode_text_into(doc, k, buf)
+	if st == .Out_Of_Memory {
+		return "", .Out_Of_Memory
 	}
-	need := max(tape.text_room(doc, k), int(k.n))
-	if need > 0 {
-		non_zero_resize(buf, need) or_return
-		if len(buf^) < need || raw_data(buf^) == nil {
-			return "", .Out_Of_Memory
-		}
-	}
-	decoded, ok := tape.node_text(doc, k, buf[:])
-	return decoded if ok else string(tape.span_bytes(doc, k.lo, k.n)), nil
+	return decoded if st == .Ok else string(tape.span_bytes(doc, k.lo, k.n)), nil
 }
 
 // Fast linear scan over `[root, root_end)` checking whether any `.Object` has 2+ direct children with the same key.
@@ -151,26 +154,6 @@ has_repeated_object_key :: proc(doc: ^tape.Document, root, root_end: tape.Node_I
 			continue
 		}
 		obj_end := at + tape.Node_Index(node.n)
-		if cnt <= 8 {
-			inline_keys: [8]Group_Raw = ---
-			n := 0
-			for k := at + 1; k < obj_end; {
-				v := tape.node_after(doc, k)
-				h := group_key_hash(doc, nodes[k], &buf_a) or_return
-				for j in 0 ..< n {
-					if inline_keys[j].hash == h {
-						if group_keys_equal(doc, nodes[inline_keys[j].key], nodes[k], &buf_a, &buf_b) or_return {
-							return true, nil
-						}
-					}
-				}
-				inline_keys[n] = {key = k, val = v, hash = h}
-				n += 1
-				k = tape.node_after(doc, v)
-			}
-			continue
-		}
-
 		clear(&keys_buf)
 		for k := at + 1; k < obj_end; {
 			v := tape.node_after(doc, k)

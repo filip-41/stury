@@ -2,6 +2,7 @@ package xsd
 
 import "core:strings"
 import "stury:lib/core/tape"
+import "stury:lib/schema/rules"
 
 @(private)
 xp_parse_element :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_global: bool, depth: int) -> ^Xsd_Element {
@@ -41,6 +42,9 @@ xp_parse_element :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_global: b
 		if xp_failed(p) { return nil }
 	}
 	if el.ref.local == "" && el.name == "" { xp_fail(p, .Syntax, "xs:element must declare name or ref", val_node); return nil }
+	if el.ref.local != "" && (el.name != "" || el.type_ref.local != "") {
+		xp_fail(p, .Syntax, "xs:element with ref cannot also specify name or type", val_node); return nil
+	}
 	if !is_global && (has_min || has_max) {
 		min_o, max_o, ok := xp_parse_occurs_raw(p, min_s, max_s, has_min, has_max, val_node)
 		if !ok { return nil }
@@ -49,8 +53,12 @@ xp_parse_element :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_global: b
 	for ch in xp_children(p, val_node) {
 		switch ch.local {
 		case "annotation":  if el.doc_text == "" { el.doc_text = xp_read_annotation(p, ch.val) }
-		case "complexType": el.inline_complex = xp_parse_complex_type(p, ch.val, false, depth + 1)
-		case "simpleType":  el.inline_simple = xp_parse_simple_type(p, ch.val, false, depth + 1)
+		case "complexType", "simpleType":
+			if el.ref.local != "" || el.type_ref.local != "" || el.inline_complex != nil || el.inline_simple != nil {
+				xp_fail(p, .Syntax, "conflicting or duplicate inline type in xs:element", ch.val, ch.local)
+				return nil
+			}
+			if ch.local == "complexType" { el.inline_complex = xp_parse_complex_type(p, ch.val, false, depth + 1) } else { el.inline_simple = xp_parse_simple_type(p, ch.val, false, depth + 1) }
 		case "unique":      xp_fail(p, .Unsupported, "xs:unique identity constraint is not supported", ch.val, ch.local)
 		case "key":         xp_fail(p, .Unsupported, "xs:key identity constraint is not supported", ch.val, ch.local)
 		case "keyref":      xp_fail(p, .Unsupported, "xs:keyref identity constraint is not supported", ch.val, ch.local)
@@ -63,59 +71,61 @@ xp_parse_element :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_global: b
 }
 
 @(private = "file")
-xp_parse_wildcard_attrs :: proc(p: ^Xsd_Parser, facts: []tape.Fact, val_node: tape.Node_Index) -> (wc: Xsd_Wildcard, ok: bool) {
+xp_apply_wildcard_attr :: proc(p: ^Xsd_Parser, aname: string, vt: tape.Token, val_node: tape.Node_Index, wc: ^rules.Xml_Wildcard) -> bool {
+	switch aname {
+	case "namespace":
+		ns_raw := strings.trim_space(xp_token_text(p, vt))
+		if xp_failed(p) { return true }
+		if ns_raw == "##any" {
+			wc.ns_rule, wc.ns_list = .Any, nil
+		} else if ns_raw == "##other" {
+			wc.ns_rule, wc.ns_list = .Other, nil
+		} else {
+			wc.ns_rule = .List
+			list := make([dynamic]string, p.a)
+			for rest := ns_raw; true; {
+				tok, has := xp_next_token(&rest)
+				if !has { break }
+				resolved := tok
+				if tok == "##any" || tok == "##other" {
+					xp_fail(p, .Syntax, "invalid wildcard namespace list token", val_node, tok)
+					return true
+				} else if tok == "##targetNamespace" {
+					resolved = p.schema.target_namespace
+				} else if tok == "##local" {
+					resolved = ""
+				}
+				dup := false
+				for prev in list {
+					if prev == resolved { dup = true; break }
+				}
+				if !dup && !xp_push(p, &list, resolved) { return true }
+			}
+			wc.ns_list = list[:]
+		}
+		return true
+	case "processContents":
+		pc := strings.trim_space(xp_token_text(p, vt))
+		if xp_failed(p) { return true }
+		switch pc {
+		case "strict": wc.process = .Strict
+		case "lax":    wc.process = .Lax
+		case "skip":   wc.process = .Skip
+		case:
+			xp_fail(p, .Syntax, "invalid processContents value (expected strict, lax, or skip)", val_node, pc)
+		}
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+xp_parse_wildcard_attrs :: proc(p: ^Xsd_Parser, facts: []tape.Fact, val_node: tape.Node_Index) -> (wc: rules.Xml_Wildcard, ok: bool) {
 	wc = {ns_rule = .Any, process = .Strict}
 	for f in facts {
 		aname, vt, ok_a := xp_attr_kv(p, f)
 		if !ok_a { if xp_failed(p) { return {}, false }; continue }
-		switch aname {
-		case "namespace":
-			ns_raw := strings.trim_space(xp_token_text(p, vt))
-			if xp_failed(p) { return {}, false }
-			if ns_raw == "##any" {
-				wc.ns_rule = .Any
-				wc.ns_list = nil
-			} else if ns_raw == "##other" {
-				wc.ns_rule = .Other
-				wc.ns_list = nil
-			} else {
-				wc.ns_rule = .List
-				list := make([dynamic]string, p.a)
-				for rest := ns_raw; rest != ""; {
-					rest = strings.trim_left_space(rest)
-					if rest == "" { break }
-					sp := strings.index_any(rest, " \t\r\n")
-					tok := rest[:sp] if sp >= 0 else rest
-					rest = rest[sp + 1:] if sp >= 0 else ""
-					resolved := tok
-					if tok == "##any" || tok == "##other" {
-						xp_fail(p, .Syntax, "invalid wildcard namespace list token", val_node, tok)
-						return {}, false
-					} else if tok == "##targetNamespace" {
-						resolved = p.schema.target_namespace
-					} else if tok == "##local" {
-						resolved = ""
-					}
-					dup := false
-					for prev in list {
-						if prev == resolved { dup = true; break }
-					}
-					if !dup && !xp_push(p, &list, resolved) { return {}, false }
-				}
-				wc.ns_list = list[:]
-			}
-		case "processContents":
-			pc := strings.trim_space(xp_token_text(p, vt))
-			if xp_failed(p) { return {}, false }
-			switch pc {
-			case "strict": wc.process = .Strict
-			case "lax":    wc.process = .Lax
-			case "skip":   wc.process = .Skip
-			case:
-				xp_fail(p, .Syntax, "invalid processContents value (expected strict, lax, or skip)", val_node, pc)
-				return {}, false
-			}
-		}
+		_ = xp_apply_wildcard_attr(p, aname, vt, val_node, &wc)
 		if xp_failed(p) { return {}, false }
 	}
 	return wc, true
@@ -126,9 +136,9 @@ xp_parse_attr_child :: proc(
 	p: ^Xsd_Parser,
 	ch: Xsd_Child,
 	attrs: ^[dynamic]Xsd_Attr,
-	ag_refs: ^[dynamic]Xsd_QName,
+	ag_refs: ^[dynamic]Xsd_QName_Ref,
 	any_attr: ^bool,
-	any_attr_wc: ^Xsd_Wildcard,
+	any_attr_wc: ^rules.Xml_Wildcard,
 	depth: int,
 ) -> bool {
 	switch ch.local {
@@ -141,7 +151,7 @@ xp_parse_attr_child :: proc(
 		if !ok_e { return true }
 		defer xp_pop_ns(p, cmark)
 		if rf, has := xp_attr_in(p, cf, "ref"); has {
-			if qn, ok := xp_resolve_qname(p, rf, ch.val); ok { _ = xp_push(p, ag_refs, qn) }
+			if qn, ok := xp_resolve_qname(p, rf, ch.val); ok { _ = xp_push(p, ag_refs, Xsd_QName_Ref{qn = qn, node = ch.val}) }
 		} else {
 			xp_fail(p, .Syntax, "xs:attributeGroup requires ref attribute", ch.val)
 		}
@@ -186,7 +196,8 @@ xp_parse_complex_type :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_glob
 	}
 	if is_global && ct.name == "" { xp_fail(p, .Syntax, "global xs:complexType must have a name attribute", val_node); return nil }
 
-	attrs, ag_refs := make([dynamic]Xsd_Attr, p.a), make([dynamic]Xsd_QName, p.a)
+	attrs, ag_refs := make([dynamic]Xsd_Attr, p.a), make([dynamic]Xsd_QName_Ref, p.a)
+	got_content := false
 	for ch in xp_children(p, val_node) {
 		if xp_parse_attr_child(p, ch, &attrs, &ag_refs, &ct.any_attr, &ct.any_attr_wc, depth + 1) {
 			if xp_failed(p) { return nil }
@@ -194,8 +205,16 @@ xp_parse_complex_type :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_glob
 		}
 		switch ch.local {
 		case "annotation": if ct.doc_text == "" { ct.doc_text = xp_read_annotation(p, ch.val) }
-		case "sequence", "choice", "all", "group": ct.particle = xp_parse_particle(p, ch.local, ch.val, depth + 1)
-		case "complexContent", "simpleContent": xp_parse_derivation(p, ct, ch.val, ch.local == "simpleContent", &attrs, &ag_refs, depth + 1)
+		case "sequence", "choice", "all", "group":
+			if got_content { xp_fail(p, .Syntax, "duplicate content model inside xs:complexType", ch.val, ch.local); return nil }
+			got_content = true
+			if part, ok_p := xp_parse_particle(p, ch.local, ch.val, depth + 1); ok_p {
+				if boxed := xp_new(p, Xsd_Particle); boxed != nil { boxed^ = part; ct.particle = boxed }
+			}
+		case "complexContent", "simpleContent":
+			if got_content { xp_fail(p, .Syntax, "duplicate content model inside xs:complexType", ch.val, ch.local); return nil }
+			got_content = true
+			xp_parse_derivation(p, ct, ch.val, ch.local == "simpleContent", &attrs, &ag_refs, depth + 1)
 		case "openContent": xp_fail(p, .Unsupported, "xs:openContent is not supported", ch.val, ch.local)
 		case "assert":      xp_fail(p, .Unsupported, "xs:assert is not supported", ch.val, ch.local)
 		case: xp_fail(p, .Syntax, "unexpected child element inside xs:complexType", ch.val, ch.local)
@@ -213,7 +232,7 @@ xp_parse_derivation :: proc(
 	val_node: tape.Node_Index,
 	is_simple: bool,
 	attrs: ^[dynamic]Xsd_Attr,
-	ag_refs: ^[dynamic]Xsd_QName,
+	ag_refs: ^[dynamic]Xsd_QName_Ref,
 	depth: int,
 ) {
 	cf, mark, ok_e := xp_enter(p, val_node, depth)
@@ -227,10 +246,13 @@ xp_parse_derivation :: proc(
 		}
 	}
 	facets := make([dynamic]Xsd_Facet, p.a) if is_simple else nil
+	got_deriv := false
 	for ch in xp_children(p, val_node) {
 		switch ch.local {
 		case "annotation":
 		case "extension", "restriction":
+			if got_deriv { xp_fail(p, .Syntax, "duplicate derivation inside XSD content", ch.val, ch.local); return }
+			got_deriv = true
 			df, cmark, ok_d := xp_enter(p, ch.val, depth + 1)
 			if !ok_d { return }
 			defer xp_pop_ns(p, cmark)
@@ -251,11 +273,20 @@ xp_parse_derivation :: proc(
 				case "assertion":        xp_fail(p, .Unsupported, "xs:assertion is not supported", dch.val, dch.local)
 				case "explicitTimezone": xp_fail(p, .Unsupported, "xs:explicitTimezone is not supported", dch.val, dch.local)
 				case "sequence", "choice", "all", "group":
-					if is_simple { xp_fail(p, .Syntax, "unexpected model group inside xs:simpleContent", dch.val, dch.local) } else { ct.particle = xp_parse_particle(p, dch.local, dch.val, depth + 2) }
+					if is_simple {
+						xp_fail(p, .Syntax, "unexpected model group inside xs:simpleContent", dch.val, dch.local)
+					} else if ct.particle != nil {
+						xp_fail(p, .Syntax, "duplicate model group inside XSD derivation", dch.val, dch.local)
+					} else if part, ok_p := xp_parse_particle(p, dch.local, dch.val, depth + 2); ok_p {
+						if boxed := xp_new(p, Xsd_Particle); boxed != nil { boxed^ = part; ct.particle = boxed }
+					}
 				case "openContent":
 					if is_simple { xp_fail(p, .Syntax, "unexpected openContent inside xs:simpleContent", dch.val, dch.local) } else { xp_fail(p, .Unsupported, "xs:openContent is not supported", dch.val, dch.local) }
 				case "simpleType":
-					if is_simple && !is_ext { ct.inline_simple_base = xp_parse_simple_type(p, dch.val, false, depth + 2) } else { xp_fail(p, .Syntax, "unexpected simpleType inside XSD derivation", dch.val, dch.local) }
+					if is_simple && !is_ext {
+						if ct.inline_simple_base != nil { xp_fail(p, .Syntax, "duplicate simpleType inside xs:simpleContent restriction", dch.val, dch.local); return }
+						ct.inline_simple_base = xp_parse_simple_type(p, dch.val, false, depth + 2)
+					} else { xp_fail(p, .Syntax, "unexpected simpleType inside XSD derivation", dch.val, dch.local) }
 				case:
 					if !(is_simple && !is_ext && xp_parse_facet_child(p, dch, &facets)) {
 						xp_fail(p, .Syntax, "unexpected child inside XSD derivation", dch.val, dch.local)
@@ -293,6 +324,7 @@ xp_parse_simple_type :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_globa
 		case "annotation":
 			if st.doc_text == "" { st.doc_text = xp_read_annotation(p, ch.val) }
 		case "restriction", "list":
+			if got_body { xp_fail(p, .Syntax, "duplicate derivation inside xs:simpleType", ch.val, ch.local); return nil }
 			got_body = true
 			is_list := ch.local == "list"
 			st.kind = .List if is_list else .Restriction
@@ -312,6 +344,7 @@ xp_parse_simple_type :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_globa
 				case "explicitTimezone":
 					if is_list { xp_fail(p, .Syntax, "unexpected child inside xs:list", bch.val, bch.local) } else { xp_fail(p, .Unsupported, "xs:explicitTimezone is not supported", bch.val, bch.local) }
 				case "simpleType":
+					if st.inline_base != nil { xp_fail(p, .Syntax, "duplicate inline simpleType inside xs:simpleType", bch.val, bch.local); return nil }
 					st.inline_base = xp_parse_simple_type(p, bch.val, false, depth + 2)
 				case:
 					if !(!is_list && xp_parse_facet_child(p, bch, &facets)) {
@@ -326,6 +359,7 @@ xp_parse_simple_type :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_globa
 				return nil
 			}
 		case "union":
+			if got_body { xp_fail(p, .Syntax, "duplicate derivation inside xs:simpleType", ch.val, ch.local); return nil }
 			got_body = true
 			st.kind = .Union
 			uf, umark, ok_u := xp_enter(p, ch.val, depth + 1)
@@ -333,12 +367,9 @@ xp_parse_simple_type :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_globa
 			defer xp_pop_ns(p, umark)
 			mtypes := make([dynamic]Xsd_QName, p.a)
 			if mt_s, has_mt := xp_attr_in(p, uf, "memberTypes"); has_mt {
-				for rest := mt_s; rest != ""; {
-					rest = strings.trim_left_space(rest)
-					if rest == "" { break }
-					sp := strings.index_any(rest, " \t\r\n")
-					tok := rest[:sp] if sp >= 0 else rest
-					rest = rest[sp + 1:] if sp >= 0 else ""
+				for rest := mt_s; true; {
+					tok, has := xp_next_token(&rest)
+					if !has { break }
 					qn, ok := xp_resolve_qname(p, tok, ch.val)
 					if !ok { return nil }
 					_ = xp_push(p, &mtypes, qn)
@@ -368,29 +399,31 @@ xp_parse_simple_type :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_globa
 }
 
 @(private = "file")
-xp_parse_particle :: proc(p: ^Xsd_Parser, local: string, val_node: tape.Node_Index, depth: int) -> ^Xsd_Particle {
+xp_parse_particle :: proc(p: ^Xsd_Parser, local: string, val_node: tape.Node_Index, depth: int) -> (part: Xsd_Particle, ok: bool) {
 	facts, mark, ok_e := xp_enter(p, val_node, depth)
-	if !ok_e { return nil }
+	if !ok_e { return {}, false }
 	defer xp_pop_ns(p, mark)
 
-	part := xp_new(p, Xsd_Particle)
-	if part == nil { return nil }
 	part.node = val_node
+	is_any := local == "any"
+	wc := rules.Xml_Wildcard{ns_rule = .Any, process = .Strict}
 
 	min_s, max_s, ref_s: string
 	has_min, has_max, has_ref: bool
 	for f in facts {
 		aname, vt, ok_a := xp_attr_kv(p, f)
-		if !ok_a { if xp_failed(p) { return nil }; continue }
+		if !ok_a { if xp_failed(p) { return {}, false }; continue }
 		switch aname {
 		case "minOccurs": min_s, has_min = xp_token_text(p, vt), true
 		case "maxOccurs": max_s, has_max = xp_token_text(p, vt), true
 		case "ref":       ref_s, has_ref = xp_token_text(p, vt), true
+		case "namespace", "processContents":
+			if is_any { _ = xp_apply_wildcard_attr(p, aname, vt, val_node, &wc) }
 		}
-		if xp_failed(p) { return nil }
+		if xp_failed(p) { return {}, false }
 	}
-	min_o, max_o, ok := xp_parse_occurs_raw(p, min_s, max_s, has_min, has_max, val_node)
-	if !ok { return nil }
+	min_o, max_o, ok_occ := xp_parse_occurs_raw(p, min_s, max_s, has_min, has_max, val_node)
+	if !ok_occ { return {}, false }
 	part.min_occ, part.max_occ = min_o, max_o
 
 	switch local {
@@ -398,17 +431,14 @@ xp_parse_particle :: proc(p: ^Xsd_Parser, local: string, val_node: tape.Node_Ind
 	case "choice":   part.kind = .Choice
 	case "all":      part.kind = .All
 	case "any":
-		part.kind = .Any
-		wc, w_ok := xp_parse_wildcard_attrs(p, facts, val_node)
-		if !w_ok { return nil }
-		part.wildcard = wc
-		return part
+		part.kind, part.wildcard = .Any, wc
+		return part, true
 	case "group":
 		part.kind = .Group_Ref
-		if !has_ref { xp_fail(p, .Syntax, "local xs:group requires ref attribute", val_node); return nil }
+		if !has_ref { xp_fail(p, .Syntax, "local xs:group requires ref attribute", val_node); return {}, false }
 		part.group_ref, _ = xp_resolve_qname(p, ref_s, val_node)
-		return part if !xp_failed(p) else nil
-	case: xp_fail(p, .Syntax, "unexpected model group particle", val_node, local); return nil
+		return part, !xp_failed(p)
+	case: xp_fail(p, .Syntax, "unexpected model group particle", val_node, local); return {}, false
 	}
 
 	children := xp_children(p, val_node)
@@ -421,13 +451,13 @@ xp_parse_particle :: proc(p: ^Xsd_Parser, local: string, val_node: tape.Node_Ind
 				_ = xp_push(p, &kids, Xsd_Particle{kind = .Element, min_occ = el.min_occ, max_occ = el.max_occ, elem = el, node = ch.val})
 			}
 		case "sequence", "choice", "all", "group", "any":
-			if sub := xp_parse_particle(p, ch.local, ch.val, depth + 1); sub != nil { _ = xp_push(p, &kids, sub^) }
+			if sub, ok_s := xp_parse_particle(p, ch.local, ch.val, depth + 1); ok_s { _ = xp_push(p, &kids, sub) }
 		case: xp_fail(p, .Syntax, "unexpected child inside XSD model group", ch.val, ch.local)
 		}
-		if xp_failed(p) { return nil }
+		if xp_failed(p) { return {}, false }
 	}
 	part.children = kids[:]
-	return part
+	return part, true
 }
 
 @(private)
@@ -439,11 +469,15 @@ xp_parse_group_def :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, depth: int
 	if !has_nm || strings.trim_space(nm) == "" { xp_fail(p, .Syntax, "global xs:group must have a name attribute", val_node); return nil }
 	g := xp_new(p, Xsd_Group)
 	if g == nil { return nil }
-	g.name, g.node = strings.trim_space(nm), val_node
+	g.name = strings.trim_space(nm)
 	for ch in xp_children(p, val_node) {
 		switch ch.local {
 		case "annotation":
-		case "sequence", "choice", "all": g.particle = xp_parse_particle(p, ch.local, ch.val, depth + 1)
+		case "sequence", "choice", "all":
+			if g.particle != nil { xp_fail(p, .Syntax, "duplicate model group inside xs:group definition", ch.val, ch.local); return nil }
+			if part, ok_p := xp_parse_particle(p, ch.local, ch.val, depth + 1); ok_p {
+				if boxed := xp_new(p, Xsd_Particle); boxed != nil { boxed^ = part; g.particle = boxed }
+			}
 		case: xp_fail(p, .Syntax, "unexpected child inside xs:group definition", ch.val, ch.local)
 		}
 		if xp_failed(p) { return nil }
@@ -461,7 +495,7 @@ xp_parse_attr_group_def :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, depth
 	ag := xp_new(p, Xsd_Attr_Group)
 	if ag == nil { return nil }
 	ag.name, ag.node = strings.trim_space(nm), val_node
-	attrs, refs := make([dynamic]Xsd_Attr, p.a), make([dynamic]Xsd_QName, p.a)
+	attrs, refs := make([dynamic]Xsd_Attr, p.a), make([dynamic]Xsd_QName_Ref, p.a)
 	for ch in xp_children(p, val_node) {
 		if xp_parse_attr_child(p, ch, &attrs, &refs, &ag.any_attr, &ag.any_attr_wc, depth + 1) {
 			if xp_failed(p) { return nil }
@@ -504,10 +538,18 @@ xp_parse_attribute :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_global:
 		if xp_failed(p) { return {} }
 	}
 	if attr.ref.local == "" && attr.name == "" { xp_fail(p, .Syntax, "xs:attribute must declare name or ref", val_node); return {} }
+	if attr.ref.local != "" && (attr.name != "" || attr.type_ref.local != "") {
+		xp_fail(p, .Syntax, "xs:attribute with ref cannot also specify name or type", val_node); return {}
+	}
 	for ch in xp_children(p, val_node) {
 		switch ch.local {
 		case "annotation": if attr.doc_text == "" { attr.doc_text = xp_read_annotation(p, ch.val) }
-		case "simpleType": attr.inline_type = xp_parse_simple_type(p, ch.val, false, depth + 1)
+		case "simpleType":
+			if attr.ref.local != "" || attr.inline_type != nil {
+				xp_fail(p, .Syntax, "conflicting or duplicate inline simpleType in xs:attribute", ch.val, ch.local)
+				return {}
+			}
+			attr.inline_type = xp_parse_simple_type(p, ch.val, false, depth + 1)
 		case: xp_fail(p, .Syntax, "unexpected child inside xs:attribute", ch.val, ch.local)
 		}
 		if xp_failed(p) { return {} }

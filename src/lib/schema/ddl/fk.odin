@@ -1,11 +1,12 @@
 // Self-referencing foreign-key checking over flat row-major tables of canonical text cells.
 //
-// A `nil` cell stands for NULL (or a missing cell). By default the checker follows SQL MATCH SIMPLE
+// A `nil` cell stands for NULL (or a missing cell). Trailing cells past the last complete row
+// (`len(cells) % len(col_names) != 0`) are ignored. By default the checker follows SQL MATCH SIMPLE
 // (a row whose foreign key holds any NULL/missing component passes); with `match_full`, all-NULL
-// passes and partial NULL fails. Foreign keys naming another table are skipped. An empty
-// `ref_columns` resolves to `self_pk`. A local/ref column-count mismatch skips (the DDL compiler
-// rejects such a declaration outright, so this is only the direct-API fallback). Identical duplicate
-// declarations are checked once.
+// passes and partial NULL fails. Foreign keys naming another table, or referencing/declaring a
+// column absent from `col_names`, are skipped. An empty `ref_columns` resolves to `self_pk`. A
+// local/ref column-count mismatch skips (the DDL compiler rejects such a declaration outright, so
+// this is only the direct-API fallback). Identical duplicate declarations are checked once.
 //
 // Value equality is textual on the canonical forms the caller supplies (callers normalize numbers,
 // so `1` and `01` spelled as numbers compare equal, while the strings `"1"` and `"01"` stay distinct).
@@ -16,13 +17,11 @@ import "core:slice"
 import "core:strings"
 
 Fk_Violation :: struct {
-	fk_index:    int, // index into the `fks` slice the checker was given
-	name:        string, // borrowed from the foreign key
 	ref_table:   string, // borrowed from the foreign key
 	row:         int, // 0-based index of the offending row
 	columns:     []string, // borrowed from the foreign key
 	ref_columns: []string, // borrowed: the foreign key's, or `self_pk` when resolved
-	values:      []string, // owned: the offending tuple, freed by `fk_violations_destroy`
+	values:      []Maybe(string), // owned: the offending tuple (`nil` for NULL/missing), freed by `fk_violations_destroy`
 }
 
 fk_violations_destroy :: proc(vs: []Fk_Violation, allocator := context.allocator) {
@@ -64,6 +63,21 @@ fk_cols_eq_fold :: proc "contextless" (a, b: []string) -> bool {
 	return true
 }
 
+@(private, require_results)
+fk_same :: proc "contextless" (
+	a_ref: string, a_cols, a_rcols: []string, a_full: bool,
+	b_ref: string, b_cols, b_rcols: []string, b_full: bool,
+	schema_name, table_name: string,
+) -> bool {
+	if a_full != b_full || !fk_cols_eq_fold(a_cols, b_cols) || !fk_cols_eq_fold(a_rcols, b_rcols) {
+		return false
+	}
+	if ascii_eq_fold(a_ref, b_ref) {
+		return true
+	}
+	return is_self_reference(a_ref, schema_name, table_name) && is_self_reference(b_ref, schema_name, table_name)
+}
+
 @(private = "file")
 Fk_Seen_Key :: struct {
 	ref_table:   string,
@@ -92,20 +106,22 @@ fk_format_key :: proc(sb: ^strings.Builder, vals: []string) -> (string, runtime.
 	return strings.to_string(sb^), nil
 }
 
-// Fills `vals` with the row's tuple over `src`, clearing absent slots so `vals` can be reused across rows.
+// Fills `vals` (and `raw`, when non-nil) with the row's tuple over `src`, clearing absent slots so buffers reuse across rows.
 @(private = "file")
-fk_fill_tuple :: proc(src: Fk_Rows, row_idx: int, vals: []string) -> (complete, any_present: bool) {
+fk_fill_tuple :: proc(src: Fk_Rows, row_idx: int, vals: []string, raw: []Maybe(string) = nil) -> (complete, any_present: bool) {
 	complete = true
 	base := row_idx * src.stride
 	for ci, j in src.col_idx {
 		if ci >= 0 {
 			if v, ok := src.flat[base + ci].?; ok {
 				vals[j] = v
+				if raw != nil { raw[j] = v }
 				any_present = true
 				continue
 			}
 		}
 		vals[j] = ""
+		if raw != nil { raw[j] = nil }
 		complete = false
 	}
 	return
@@ -116,7 +132,6 @@ fk_fill_tuple :: proc(src: Fk_Rows, row_idx: int, vals: []string) -> (complete, 
 fk_check_one :: proc(
 	out: ^[dynamic]Fk_Violation,
 	fk: Foreign_Key,
-	fk_idx: int,
 	ref_src: Fk_Rows,
 	ref_cols: []string,
 	row_src: Fk_Rows,
@@ -129,6 +144,12 @@ fk_check_one :: proc(
 		return .Out_Of_Memory
 	}
 	defer delete(vals, allocator)
+	raw_vals, rverr := make([]Maybe(string), n_cols, allocator)
+	if rverr != nil || len(raw_vals) < n_cols {
+		delete(raw_vals, allocator)
+		return .Out_Of_Memory
+	}
+	defer delete(raw_vals, allocator)
 
 	ref_set, rerr := make(map[string]struct{}, ref_src.nrows, allocator)
 	if rerr != nil { return rerr }
@@ -166,7 +187,7 @@ fk_check_one :: proc(
 	}
 
 	for row_idx in 0 ..< row_src.nrows {
-		complete, any_present := fk_fill_tuple(row_src, row_idx, vals)
+		complete, any_present := fk_fill_tuple(row_src, row_idx, vals, raw_vals)
 		if !complete {
 			if !fk.match_full || !any_present {
 				// MATCH SIMPLE: any NULL/missing component passes.
@@ -178,14 +199,12 @@ fk_check_one :: proc(
 			if kerr != nil { return kerr }
 			if _, present := ref_set[key]; present { continue }
 		}
-		v_copy, cerr := slice.clone(vals, allocator)
-		if cerr != nil || len(v_copy) < len(vals) {
+		v_copy, cerr := slice.clone(raw_vals, allocator)
+		if cerr != nil || len(v_copy) < len(raw_vals) {
 			delete(v_copy, allocator)
 			return .Out_Of_Memory
 		}
 		if _, aerr := append(out, Fk_Violation{
-			fk_index    = fk_idx,
-			name        = fk.name,
 			ref_table   = fk.ref_table,
 			row         = row_idx,
 			columns     = fk.columns,
@@ -200,12 +219,6 @@ fk_check_one :: proc(
 }
 
 @(private = "file")
-fk_destroy_out :: proc(out: ^[dynamic]Fk_Violation, a: runtime.Allocator) {
-	for v in out^ { delete(v.values, a) }
-	delete(out^)
-}
-
-@(private = "file")
 fk_finish_out :: proc(out: ^[dynamic]Fk_Violation) -> []Fk_Violation {
 	if len(out^) == 0 {
 		delete(out^)
@@ -216,9 +229,9 @@ fk_finish_out :: proc(out: ^[dynamic]Fk_Violation) -> []Fk_Violation {
 }
 
 @(private = "file")
-fk_seen_add :: proc(seen: ^[dynamic]Fk_Seen_Key, fk: Foreign_Key, ref_cols: []string) -> (dup: bool, err: runtime.Allocator_Error) {
+fk_seen_add :: proc(seen: ^[dynamic]Fk_Seen_Key, fk: Foreign_Key, ref_cols: []string, schema_name, table_name: string) -> (dup: bool, err: runtime.Allocator_Error) {
 	for s in seen^ {
-		if s.match_full == fk.match_full && ascii_eq_fold(s.ref_table, fk.ref_table) && fk_cols_eq_fold(s.columns, fk.columns) && fk_cols_eq_fold(s.ref_columns, ref_cols) {
+		if fk_same(s.ref_table, s.columns, s.ref_columns, s.match_full, fk.ref_table, fk.columns, ref_cols, fk.match_full, schema_name, table_name) {
 			return true, nil
 		}
 	}
@@ -253,8 +266,9 @@ check_self_foreign_keys_flat :: proc(
 		delete(ref_idx)
 	}
 
-	resolve_cols :: proc(dst: ^[dynamic]int, col_names, want: []string) -> runtime.Allocator_Error {
+	resolve_cols :: proc(dst: ^[dynamic]int, col_names, want: []string) -> (all_found: bool, err: runtime.Allocator_Error) {
 		clear(dst)
+		all_found = true
 		for w in want {
 			idx := -1
 			for name, i in col_names {
@@ -263,33 +277,37 @@ check_self_foreign_keys_flat :: proc(
 					break
 				}
 			}
-			if _, err := append(dst, idx); err != nil { return err }
+			if idx < 0 { all_found = false }
+			if _, aerr := append(dst, idx); aerr != nil { return false, aerr }
 		}
-		return nil
+		return all_found, nil
 	}
 
-	for fk, fk_idx in fks {
+	for fk in fks {
 		if !is_self_reference(fk.ref_table, schema_name, table_name) { continue }
 		ref_cols := fk.ref_columns if len(fk.ref_columns) > 0 else self_pk
 		if len(ref_cols) == 0 || len(fk.columns) != len(ref_cols) { continue }
-		dup, serr := fk_seen_add(&seen_dyn, fk, ref_cols)
+		dup, serr := fk_seen_add(&seen_dyn, fk, ref_cols, schema_name, table_name)
 		if serr != nil {
-			fk_destroy_out(&out_dyn, allocator)
+			fk_violations_destroy(out_dyn[:], allocator)
 			return nil, serr
 		}
 		if dup { continue }
-		if rerr := resolve_cols(&ref_idx, col_names, ref_cols); rerr != nil {
-			fk_destroy_out(&out_dyn, allocator)
+		ref_ok, rerr := resolve_cols(&ref_idx, col_names, ref_cols)
+		if rerr != nil {
+			fk_violations_destroy(out_dyn[:], allocator)
 			return nil, rerr
 		}
-		if lerr := resolve_cols(&local_idx, col_names, fk.columns); lerr != nil {
-			fk_destroy_out(&out_dyn, allocator)
+		loc_ok, lerr := resolve_cols(&local_idx, col_names, fk.columns)
+		if lerr != nil {
+			fk_violations_destroy(out_dyn[:], allocator)
 			return nil, lerr
 		}
+		if !ref_ok || !loc_ok { continue }
 		ref_src := Fk_Rows{flat = cells, stride = stride, nrows = nrows, col_idx = ref_idx[:]}
 		row_src := Fk_Rows{flat = cells, stride = stride, nrows = nrows, col_idx = local_idx[:]}
-		if err := fk_check_one(&out_dyn, fk, fk_idx, ref_src, ref_cols, row_src, allocator); err != nil {
-			fk_destroy_out(&out_dyn, allocator)
+		if err := fk_check_one(&out_dyn, fk, ref_src, ref_cols, row_src, allocator); err != nil {
+			fk_violations_destroy(out_dyn[:], allocator)
 			return nil, err
 		}
 	}

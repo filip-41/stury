@@ -44,8 +44,8 @@ baseline_create_suppress_line_shift_and_prune :: proc(t: ^testing.T) {
 		r := tape.Reader{doc = &doc}
 		vn, vp := tape.member(r, tape.ROOT, "version")
 		testing.expect_value(t, vp, tape.Presence.Found)
-		ver, _, _, vok := tape.number_exact(&doc, vn)
-		testing.expect(t, vok && ver == 1, "expected baseline version 1")
+		ver, vok := tape.node_number(&doc, vn)
+		testing.expect(t, vok && ver.kind == .Int && i64(ver.bits) == 1, "expected baseline version 1")
 		en, ep := tape.member(r, tape.ROOT, "entries")
 		testing.expect_value(t, ep, tape.Presence.Found)
 		// First entry should be from `a.jsonc` (sorted before `b.json` even though `b.json` was passed first),
@@ -417,8 +417,8 @@ baseline_root_relative_counts_and_multiwave_ndjson :: proc(t: ^testing.T) {
 		testing.expect_value(t, ep0, tape.Presence.Found)
 		cn, cp := tape.member(br, e0, "count")
 		testing.expect_value(t, cp, tape.Presence.Found)
-		cnt_val, _, _, cok := tape.number_exact(&bl_doc, cn)
-		testing.expect(t, cok && cnt_val == 2, "expected collapsed count == 2")
+		cnt_val, cok := tape.node_number(&bl_doc, cn)
+		testing.expect(t, cok && cnt_val.kind == .Int && i64(cnt_val.bits) == 2, "expected collapsed count == 2")
 
 		r2 := invoke({"check", "--schema", sch, "--baseline", bl, "--report", "json", nd}); defer run_out_destroy(&r2)
 		testing.expect_value(t, r2.code, 0)

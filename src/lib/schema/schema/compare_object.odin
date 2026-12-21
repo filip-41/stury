@@ -23,10 +23,13 @@ Member_Names :: struct {
 }
 
 @(private, require_results)
-member_names :: proc(members: []rules.Member, allocator: runtime.Allocator) -> (m: Member_Names) {
-	m.first = make(map[string]int, len(members), allocator)
-	next, err := make([dynamic]int, len(members), allocator)
-	if err != nil { delete(m.first); return {} }
+member_names :: proc(members: []rules.Member, allocator: runtime.Allocator) -> (m: Member_Names, err: runtime.Allocator_Error) {
+	m.first = make(map[string]int, len(members), allocator) or_return
+	next, nerr := make([dynamic]int, len(members), allocator)
+	if nerr != nil {
+		delete(m.first)
+		return {}, nerr
+	}
 	m.next = next
 	for i := len(members) - 1; i >= 0; i -= 1 {
 		name := members[i].name
@@ -34,7 +37,7 @@ member_names :: proc(members: []rules.Member, allocator: runtime.Allocator) -> (
 		m.next[i] = prev if has else -1
 		m.first[name] = i
 	}
-	return
+	return m, nil
 }
 
 @(private, require_results)
@@ -97,11 +100,28 @@ required_in :: proc(blocks: []^rules.Object, names: []Member_Names, name: string
 }
 
 @(private)
+collect_member_names :: proc(blocks: []^rules.Object, scratch: runtime.Allocator) -> ([dynamic]string, map[string]int) {
+	listed := make(map[string]int, 16, scratch)
+	order := make([dynamic]string, scratch)
+	for blk in blocks {
+		for m in blk.members {
+			if m.name not_in listed {
+				listed[m.name] = len(order)
+				append(&order, m.name)
+			}
+		}
+	}
+	return order, listed
+}
+
+@(private)
 names_of_blocks :: proc(blocks: []^rules.Object, scratch: runtime.Allocator) -> []Member_Names {
 	names, err := make([]Member_Names, len(blocks), scratch)
 	if err != nil { return nil }
 	for blk, j in blocks {
-		names[j] = member_names(blk.members, scratch)
+		m, merr := member_names(blk.members, scratch)
+		if merr != nil { return nil }
+		names[j] = m
 	}
 	return names
 }
@@ -120,7 +140,7 @@ attr_blocks :: proc(d: ^rules.Description, nodes: []^rules.Node, scratch: runtim
 }
 
 @(private, cold)
-attrs_included :: #force_no_inline proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Node, depth: int) -> bool {
+attrs_included :: #force_no_inline proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Node, single_to_branch: bool, depth: int) -> bool {
 	has_any := false
 	for b in bn {
 		if b.attributes > 0 { has_any = true; break }
@@ -131,7 +151,7 @@ attrs_included :: #force_no_inline proc(p: ^Prover, ab: []rules.Node_Index, an, 
 		bo, has_b := rules.node_attributes(b)
 		if !has_b { continue }
 		if !members_included(p, ablocks[:], &p.to.d.objects[bo], depth) {
-			if len(p.attr_foci) < MAX_FOCI {
+			if single_to_branch && len(p.attr_foci) < MAX_FOCI {
 				append(&p.attr_foci, Attr_Focus{
 					path       = slice.clone(p.path[:], p.scratch),
 					from_nodes = slice.clone(ab, p.scratch),
@@ -143,6 +163,24 @@ attrs_included :: #force_no_inline proc(p: ^Prover, ab: []rules.Node_Index, an, 
 		}
 	}
 	return true
+}
+
+@(private = "file")
+wildcard_covers :: proc "contextless" (have, want: rules.Xml_Wildcard) -> bool {
+	if have.process < want.process { return false }
+	switch want.ns_rule {
+	case .Any:
+		return true
+	case .Other:
+		return have.ns_rule == .Other
+	case .List:
+		if have.ns_rule != .List { return false }
+		for h in have.ns_list {
+			if !slice.contains(want.ns_list, h) { return false }
+		}
+		return true
+	}
+	return false
 }
 
 @(private)
@@ -206,13 +244,14 @@ xml_cm_included :: proc(have, want: ^rules.Xml_Content_Model, scratch: runtime.A
 			if pa.is_any {
 				for mb := next_b; mb != 0; mb &= mb - 1 {
 					ib := intrinsics.count_trailing_zeros(mb)
-					if want.particles[ib].is_any { sb_next |= u64(1) << uint(ib) }
+					pb := &want.particles[ib]
+					if pb.is_any && wildcard_covers(pa.wildcard, pb.wildcard) { sb_next |= u64(1) << uint(ib) }
 				}
 			} else {
 				for mb := next_b; mb != 0; mb &= mb - 1 {
 					ib := intrinsics.count_trailing_zeros(mb)
 					pb := &want.particles[ib]
-					if pb.is_any || pb.name == pa.name { sb_next |= u64(1) << uint(ib) }
+					if (pb.is_any && pb.wildcard.ns_rule == .Any) || pb.name == pa.name { sb_next |= u64(1) << uint(ib) }
 				}
 			}
 			if sb_next == 0 { return false }
@@ -252,10 +291,10 @@ xml_same_order :: #force_no_inline proc(p: ^Prover, x_obj, y_obj: i32) -> bool {
 }
 
 @(private)
-unevaluated_block :: proc(d: ^rules.Description, n: ^rules.Node, scratch: runtime.Allocator) -> (rules.Object, bool, bool) {
+unevaluated_block :: proc(d: ^rules.Description, n: ^rules.Node, scratch: runtime.Allocator, materialize := true) -> (^rules.Object, bool, bool) {
 	others, holds := n.unevaluated_properties.?
 	if !holds {
-		return {}, false, false
+		return nil, false, false
 	}
 	members := make([dynamic]rules.Member, scratch)
 	patterns := make([dynamic]rules.Pattern, scratch)
@@ -264,14 +303,16 @@ unevaluated_block :: proc(d: ^rules.Description, n: ^rules.Node, scratch: runtim
 	exact := true
 	for i := 0; i < len(reached); i += 1 {
 		if len(reached) > MAX_EVALUATING {
-			return {}, false, false
+			return nil, false, false
 		}
 		x := reached[i]
 		exact &&= len(x.any_of) == 0 && len(x.one_of) == 0 && x.cond == {} && x.dynamic_ref == nil && (i == 0 || x.unevaluated_properties == nil)
 		if x.object >= 0 {
 			o := &d.objects[x.object]
 			if o.additional != rules.NONE {
-				return {additional = rules.NONE, keys = rules.NONE}, true, true
+				if !materialize { return nil, true, true }
+				obj, oerr := new_clone(rules.Object{additional = rules.NONE, keys = rules.NONE}, scratch)
+				return obj, oerr == nil, oerr == nil
 			}
 			for m in o.members {
 				if !m.only_required {
@@ -294,25 +335,18 @@ unevaluated_block :: proc(d: ^rules.Description, n: ^rules.Node, scratch: runtim
 			}
 		}
 	}
-	return {members = members[:], patterns = patterns[:], additional = others, keys = rules.NONE}, exact, true
+	if !materialize { return nil, exact, true }
+	obj, oerr := new_clone(rules.Object{members = members[:], patterns = patterns[:], additional = others, keys = rules.NONE}, scratch)
+	return obj, exact && oerr == nil, oerr == nil
 }
 
 @(private)
 members_included :: proc(p: ^Prover, blocks: []^rules.Object, want: ^rules.Object, depth: int) -> bool {
-	named := make(map[string]struct{}, 16, p.scratch)
-	order := make([dynamic]string, p.scratch)
-	for blk in blocks {
-		for m in blk.members {
-			if m.name not_in named {
-				named[m.name] = {}
-				append(&order, m.name)
-			}
-		}
-	}
+	order, named := collect_member_names(blocks, p.scratch)
 	names := names_of_blocks(blocks, p.scratch)
 	for m in want.members {
 		if m.name not_in named {
-			named[m.name] = {}
+			named[m.name] = len(order)
 			append(&order, m.name)
 		}
 		if m.required && !required_in(blocks, names, m.name) { return prover_refuse(p, "required") }
@@ -453,13 +487,20 @@ same_node :: proc(p: ^Prover, root_a, root_b: rules.Node_Index) -> bool {
 }
 
 @(private)
-same_object :: proc(p: ^Prover, x, y: ^rules.Object) -> bool {
-	if p.exhausted {
-		return false
+same_patterns_eq :: proc(p: ^Prover, a, b: []rules.Pattern) -> bool {
+	if len(a) != len(b) { return false }
+	if len(a) == 0 { return true }
+	if p.exhausted { return false }
+	for pat, i in a {
+		if pat.expression != b[i].expression { return false }
 	}
-	work := make([dynamic][2]rules.Node_Index, 0, 16, p.scratch)
+	work := make([dynamic][2]rules.Node_Index, 0, len(a), p.scratch)
+	for pat, i in a {
+		if !queue_pair(&work, pat.node, b[i].node) { return false }
+	}
+	if len(work) == 0 { return true }
 	seen := make(map[[2]rules.Node_Index]struct{}, 16, p.scratch)
-	return queue_same_object(p, x, y, &work) && drain_same_work(p, &work, &seen)
+	return drain_same_work(p, &work, &seen)
 }
 
 @(private = "file")
@@ -488,7 +529,8 @@ queue_same_object :: proc(p: ^Prover, x, y: ^rules.Object, work: ^[dynamic][2]ru
 	if len(x.members) != len(y.members) || len(x.patterns) != len(y.patterns) || len(x.dependents) != len(y.dependents) {
 		return false
 	}
-	names := member_names(y.members, p.scratch)
+	names, nerr := member_names(y.members, p.scratch)
+	if nerr != nil { return false }
 	for m in x.members {
 		first_match, match_count := -1, 0
 		for k := first_named(&names, m.name); k >= 0; k = next_named(&names, k) {
@@ -537,7 +579,7 @@ drain_same_work :: proc(p: ^Prover, work: ^[dynamic][2]rules.Node_Index, seen: ^
 		if (x.dynamic_ref != nil || y.dynamic_ref != nil) && (len(p.from.d.anchors) > 0 || len(p.to.d.anchors) > 0) {
 			return false
 		}
-		if x.kinds != y.kinds || x.integer_spelled != y.integer_spelled || x.xsd_calendar != y.xsd_calendar || x.xsd_decimal != y.xsd_decimal || x.xsd_nillable != y.xsd_nillable || x.xml_id_role != y.xml_id_role || x.rules != y.rules || x.has_enum != y.has_enum || len(x.enum_of) != len(y.enum_of) {
+		if x.kinds != y.kinds || x.integer_spelled != y.integer_spelled || x.xsd_calendar != y.xsd_calendar || x.xsd_decimal != y.xsd_decimal || x.xsd_nillable != y.xsd_nillable || x.xml_id_role != y.xml_id_role || x.xsd_type_flags != y.xsd_type_flags || x.xsd_builtin != y.xsd_builtin || x.rules != y.rules || x.has_enum != y.has_enum || len(x.enum_of) != len(y.enum_of) {
 			return false
 		}
 		for v, i in x.enum_of {
@@ -545,7 +587,7 @@ drain_same_work :: proc(p: ^Prover, work: ^[dynamic][2]rules.Node_Index, seen: ^
 		}
 		if (x.const_of == nil) != (y.const_of == nil) { return false }
 		if x.const_of != nil {
-			if eq, err := rules.value_equal(x.const_of.?, y.const_of.?, .Last, p.scratch); err != nil || !eq { return false }
+			if eq, err := rules.value_equal(x.const_of, y.const_of, .Last, p.scratch); err != nil || !eq { return false }
 		}
 		for l in ([3][2][]rules.Node_Index{{x.any_of, y.any_of}, {x.all_of, y.all_of}, {x.one_of, y.one_of}}) {
 			if !queue_slice(work, l[0], l[1]) { return false }

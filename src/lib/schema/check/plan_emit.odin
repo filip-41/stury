@@ -24,10 +24,7 @@ push_checked :: proc(b: ^Builder, list: ^[dynamic]$T, v: T) -> bool {
 		refuse_plan(b, .No_Memory)
 		return false
 	}
-	if _, err := append(list, v); err != nil {
-		refuse_plan(b, .No_Memory)
-		return false
-	}
+	append(list, v)
 	return true
 }
 
@@ -72,8 +69,8 @@ clone_str :: proc(b: ^Builder, arena: runtime.Allocator, s: string) -> string {
 
 // Deep-clones a `rules.Value` (materializing any `Node_Ref` from a schema `tape.Document`) into `arena`.
 @(private)
-clone_value :: proc(b: ^Builder, v: rules.Value, arena, scratch: runtime.Allocator) -> rules.Value {
-	out, err := rules.clone_value(v, arena, scratch)
+clone_value :: proc(b: ^Builder, v: rules.Value, arena: runtime.Allocator) -> rules.Value {
+	out, err := rules.clone_value(v, arena, b.tables)
 	if err != nil {
 		refuse_plan(b, .No_Memory)
 		return {}
@@ -169,7 +166,8 @@ static_site_of :: #force_inline proc "contextless" (site: []tape.Step) -> ([]tap
 fill_checked :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, at: int, use: rules.Node_Index, name: string, site: []tape.Step, bare := false, step := false) {
 	saved_scope := b.scope
 	clear(&b.resolve_words)
-	_ = resolve_end(b, d, arena, use, &b.resolve_words)
+	node := resolve_end(b, d, use, &b.resolve_words)
+	end_scope := b.scope
 	b.scope = saved_scope
 	cloned_name := clone_str(b, arena, name)
 	steps: []tape.Step
@@ -186,7 +184,7 @@ fill_checked :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocato
 		}
 		copy(steps, site)
 		if len(name) > 0 && len(site) == 2 {
-			if v, is_nm := steps[1].(tape.Name); is_nm && raw_data(string(v)) == raw_data(name) {
+			if v, is_nm := steps[1].(tape.Name); is_nm && len(string(v)) == len(name) && raw_data(string(v)) == raw_data(name) {
 				steps[1] = tape.Name(cloned_name)
 			}
 		}
@@ -194,18 +192,17 @@ fill_checked :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocato
 			steps[len(site) + i] = tape.Name(w)
 		}
 	}
-	if _, ferr := append(&b.fills, Fill{
-		at = i32(at),
-		use = use,
-		name = cloned_name,
-		steps = steps,
-		scope = saved_scope,
-		nest = i32(b.nest),
-		bare = bare,
-		step = step,
-	}); ferr != nil {
-		refuse_plan(b, .No_Memory)
-	}
+	push_checked(b, &b.fills, Fill{
+		at        = i32(at),
+		use       = use,
+		node      = node,
+		end_scope = end_scope,
+		name      = cloned_name,
+		steps     = steps,
+		nest      = i32(b.nest),
+		bare      = bare,
+		step      = step,
+	})
 }
 
 @(private)
@@ -229,15 +226,31 @@ UNEVALUATED_PROPERTIES := [1]tape.Step{tape.Name("unevaluatedProperties")}
 UNEVALUATED_ITEMS := [1]tape.Step{tape.Name("unevaluatedItems")}
 
 @(private = "file")
+note_additional :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, obj_idx: i32, additional: rules.Node_Index, other: []tape.Step, f: ^Record, u: ^Use) {
+	u.additional = checked_block(b, d, arena, block_key(typeid_of(Maybe(rules.Object)), obj_idx, b.scope), nil, additional, other)
+	add_end := resolve_end_ro(b, d, additional)
+	u.add_false = add_end != rules.NONE && d.nodes[add_end].kinds == {}
+	f.flags += {.Has_Additional}
+}
+
+@(private = "file")
+note_attr_block :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, n: ^rules.Node, at: i32) {
+	if ao, has_attrs := rules.node_attributes(n); has_attrs {
+		if ablk := compile_attr_block(b, d, arena, ao); ablk > 0 {
+			_ = put_checked(b, &b.attr_blocks, at, ablk)
+		}
+	}
+}
+
+@(private = "file")
 fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x: Fill) {
-	b.scope, b.nest = x.scope, int(x.nest)
+	b.scope, b.nest = x.end_scope, int(x.nest)
 	if b.nest >= MAX_FILL {
 		refuse_plan(b, .Exceeded, "depth")
 		return
 	}
 	b.nest += 1
-	at, use, name, bare := int(x.at), x.use, x.name, x.bare
-	node := resolve_end(b, d, arena, use)
+	at, use, node, name, bare := int(x.at), x.use, x.node, x.name, x.bare
 
 	f := Record{word = NO_KEY, meta = u32(at), kind = .Checked}
 	m := Meta{name = name, block = -1}
@@ -273,11 +286,7 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 			f.flags += {.Factored}
 		}
 		if u.factor == nil || u.factor.attrs == 0 {
-			if ao, has_attrs := rules.node_attributes(&d.nodes[node]); has_attrs {
-				if ablk := compile_attr_block(b, d, arena, ao); ablk > 0 {
-					_ = put_checked(b, &b.attr_blocks, i32(at), ablk)
-				}
-			}
+			note_attr_block(b, d, arena, &d.nodes[node], i32(at))
 		}
 	} else if node != rules.NONE {
 		n := &d.nodes[node]
@@ -289,7 +298,7 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 			}
 			if rules.leaf_id_role(l) != .None {
 				b.p.has_xml_ids = true
-				if !(len(u.site) >= 2 && u.site[0] == tape.Name("attributes")) {
+				if !b.in_xml_type_registry && !(len(u.site) >= 2 && u.site[0] == tape.Name("attributes")) {
 					b.p.has_xml_elem_ids = true
 				}
 			}
@@ -307,10 +316,7 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 				f.flags += {.Required}
 			}
 			if o.additional != rules.NONE {
-				u.additional = checked_block(b, d, arena, block_key(typeid_of(Maybe(rules.Object)), n.object, b.scope), nil, o.additional, other)
-				add_end := resolve_end_ro(b, d, arena, o.additional)
-				u.add_false = add_end != rules.NONE && d.nodes[add_end].kinds == {}
-				f.flags += {.Has_Additional}
+				note_additional(b, d, arena, n.object, o.additional, other, &f, &u)
 			}
 			if p, inline := b.inline[n.object]; inline {
 				site := [2]tape.Step{tape.Name("patternProperties"), tape.Name(p.expression)}
@@ -319,7 +325,7 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 				f.flags += {.Has_Additional}
 			}
 			saved_kscope := b.scope
-			if keys := resolve_end(b, d, arena, o.keys); keys != rules.NONE && !holds(b, d, keys) {
+			if keys := resolve_end(b, d, o.keys); keys != rules.NONE && !holds(b, d, keys) {
 				u.keys = node_leaf(b, d, keys, arena)
 				if u.keys > 0 {
 					f.flags += {.Has_Keys}
@@ -332,15 +338,11 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 			a := d.arrays[n.array] if n.array >= 0 else rules.Array{items = rules.NONE}
 			rest := UNEVALUATED_ITEMS[:] if b.unevaluated[{1, n.array}] else ADDITIONAL_ITEMS[:] if a.tuple else ITEMS[:]
 			u.items = checked_block(b, d, arena, block_key(typeid_of(rules.Array), n.array, b.scope), a.prefix, a.items, rest, "items" if a.tuple else "prefixItems")
-			if len(a.prefix) > 0 || resolve_end_ro(b, d, arena, a.items) != rules.NONE {
+			if len(a.prefix) > 0 || resolve_end_ro(b, d, a.items) != rules.NONE {
 				f.flags += {.Inside}
 			}
 		}
-		if ao, has_attrs := rules.node_attributes(n); has_attrs {
-			if ablk := compile_attr_block(b, d, arena, ao); ablk > 0 {
-				_ = put_checked(b, &b.attr_blocks, i32(at), ablk)
-			}
-		}
+		note_attr_block(b, d, arena, n, i32(at))
 		if len(b.obj_cms) > 0 && n.object >= 0 {
 			note_obj_cm(b, n.object, i32(at))
 		}
@@ -353,25 +355,30 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 }
 
 @(private = "file")
-find_xml_type_for_node :: proc(b: ^Builder, d: ^rules.Description, idx: rules.Node_Index, depth := 0) -> (decl_type: i32, decl_bt: u8, flags: rules.Xsd_Type_Flags) {
-	if idx == rules.NONE || int(idx) >= len(d.nodes) || depth > 8 { return 0, 0, {} }
-	dn := &d.nodes[idx]
-	flags = dn.xsd_type_flags
-	if len(b.node_xml_type) > 0 {
-		if ti, ok := b.node_xml_type[idx]; ok {
-			return ti, dn.xsd_builtin, flags
+find_xml_type_for_node :: proc(b: ^Builder, d: ^rules.Description, idx: rules.Node_Index) -> (decl_type: i32, decl_bt: u8, flags: rules.Xsd_Type_Flags) {
+	cur := idx
+	walk: Walk_Cycle
+	for cur != rules.NONE && int(cur) < len(d.nodes) {
+		if repeats(&walk, u64(u32(cur))) { return 0, 0, flags }
+		dn := &d.nodes[cur]
+		flags += dn.xsd_type_flags
+		if len(b.node_xml_type) > 0 {
+			if ti, ok := b.node_xml_type[cur]; ok {
+				return ti, dn.xsd_builtin, flags
+			}
 		}
-	}
-	if dn.xsd_builtin > 0 {
-		return 0, dn.xsd_builtin, flags
-	}
-	if ref, has_ref := dn.ref.?; has_ref {
-		rt, rbt, rflags := find_xml_type_for_node(b, d, ref, depth + 1)
-		return rt, rbt, flags + rflags
-	}
-	if len(dn.any_of) == 2 && dn.xsd_nillable {
-		rt, rbt, rflags := find_xml_type_for_node(b, d, dn.any_of[0], depth + 1)
-		return rt, rbt, flags + rflags
+		if dn.xsd_builtin > 0 {
+			return 0, dn.xsd_builtin, flags
+		}
+		if ref, has_ref := dn.ref.?; has_ref {
+			cur = ref
+			continue
+		}
+		if len(dn.any_of) == 2 && dn.xsd_nillable {
+			cur = dn.any_of[0]
+			continue
+		}
+		break
 	}
 	return 0, 0, flags
 }
@@ -502,6 +509,15 @@ init_plan_attr_wildcards :: #force_no_inline proc(b: ^Builder, arena: runtime.Al
 	b.p.attr_wildcards = wcs
 }
 
+@(private = "file", cold)
+xml_decl_record :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index) -> i32 {
+	at, _ := block_of(b, 2, {})
+	if at < 0 { return -1 }
+	never(b, int(at) + 1)
+	fill_checked(b, d, arena, int(at), node, "", nil)
+	return -1 if b.err.kind != .None else at
+}
+
 @(private, cold)
 compile_xml_global_decls :: #force_no_inline proc(
 	b: ^Builder,
@@ -516,11 +532,8 @@ compile_xml_global_decls :: #force_no_inline proc(
 		return
 	}
 	for gd, i in src {
-		at, _ := block_of(b, 2, {})
+		at := xml_decl_record(b, d, arena, gd.node)
 		if at < 0 { return }
-		never(b, int(at) + 1)
-		fill_checked(b, d, arena, int(at), gd.node, "", nil)
-		if b.err.kind != .None { return }
 		nm := clone_str(b, arena, gd.name)
 		if b.err.kind != .None { return }
 		recs[i] = {name = nm, rec_idx = at}
@@ -536,6 +549,8 @@ compile_xml_type_registry :: #force_no_inline proc(
 	src: []rules.Xml_Type_Decl,
 ) {
 	if len(src) == 0 { return }
+	prev_reg := b.in_xml_type_registry
+	defer b.in_xml_type_registry = prev_reg
 	b.node_xml_type = make(map[rules.Node_Index]i32, len(src) * 2, b.tables)
 	node_rec := make(map[rules.Node_Index]i32, len(src), b.tables)
 	out, oerr := make([]Xml_Type_Info, len(src), arena)
@@ -549,11 +564,10 @@ compile_xml_type_registry :: #force_no_inline proc(
 		if existing, has_ex := node_rec[td.node]; has_ex {
 			rec_idx = existing
 		} else {
-			at, _ := block_of(b, 2, {})
+			b.in_xml_type_registry = td.bt_id != 0
+			at := xml_decl_record(b, d, arena, td.node)
 			if at < 0 { return }
-			never(b, int(at) + 1)
-			fill_checked(b, d, arena, int(at), td.node, "", nil)
-			if b.err.kind != .None { return }
+			fill_pending(b, d, arena)
 			rec_idx = at
 			if !put_checked(b, &node_rec, td.node, at) { return }
 		}
@@ -578,10 +592,8 @@ Attr_Block_Tag :: struct {}
 @(private)
 compile_attr_block :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, ao: i32) -> i32 {
 	key := block_key(typeid_of(Attr_Block_Tag), ao, b.scope)
-	if existing, ok := b.blocks[key]; ok { return existing }
-	at, _ := block_of(b, 2, {})
-	if at < 0 { return 0 }
-	if !put_checked(b, &b.blocks, key, at + 1) { return 0 }
+	at, fresh := block_of(b, 2, key)
+	if !fresh { return at + 1 if at >= 0 else 0 }
 	never(b, int(at) + 1)
 	o := d.objects[ao]
 	f := Record{word = NO_KEY, meta = u32(at), kind = .Checked}
@@ -596,10 +608,7 @@ compile_attr_block :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Al
 	}
 	if m.required_end > 0 { f.flags += {.Required} }
 	if o.additional != rules.NONE {
-		u.additional = checked_block(b, d, arena, block_key(typeid_of(Maybe(rules.Object)), ao, b.scope), nil, o.additional, ADDITIONAL[:])
-		add_end := resolve_end_ro(b, d, arena, o.additional)
-		u.add_false = add_end != rules.NONE && d.nodes[add_end].kinds == {}
-		f.flags += {.Has_Additional}
+		note_additional(b, d, arena, ao, o.additional, ADDITIONAL[:], &f, &u)
 	}
 	if len(b.obj_attr_wcs) > 0 {
 		if wc_ref, has_wc := b.obj_attr_wcs[ao]; has_wc {
@@ -617,7 +626,9 @@ dependent_members :: proc(b: ^Builder, arena: runtime.Allocator, o: rules.Object
 	place :: proc(b: ^Builder, arena: runtime.Allocator, members: ^[dynamic]rules.Member, index: ^map[string]i32, name: string) -> (i32, bool) {
 		if at, found := index[name]; found { return at, true }
 		at := i32(len(members))
-		if !push_checked(b, members, rules.Member{name = clone_str(b, arena, name), node = rules.NONE, only_required = true}) { return 0, false }
+		nm := clone_str(b, arena, name)
+		if b.err.kind != .None { return 0, false }
+		if !push_checked(b, members, rules.Member{name = nm, node = rules.NONE, only_required = true}) { return 0, false }
 		return at, put_checked(b, index, name, at)
 	}
 	members := make([dynamic]rules.Member, b.tables)

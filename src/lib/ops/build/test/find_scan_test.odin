@@ -130,21 +130,31 @@ scan_slices_positive_and_from_end :: proc(t: ^testing.T) {
 	testing.expect_value(t, e2, nil)
 	defer tape.destroy(&dm_neg)
 
-	// With `.Rewalk`
-	doc_rw, err_rw := build.read_scan(src, &dm_neg, &MOCK_FMT, {}, {}, context.allocator, mock_scan_rewalk, mock_bound, mock_walk_scan)
-	testing.expect_value(t, err_rw, nil)
-	defer tape.destroy(&doc_rw)
-	nrw, prw, okrw := tape.answer({&doc_rw, nil}, 0, 0)
-	_, _, more_rw := tape.answer({&doc_rw, nil}, 0, 1)
-	testing.expect(t, okrw && prw == .Found && node_text_raw(&doc_rw, nrw) == "40" && !more_rw)
+	for c in ([2]struct{ fm: ^tape.Format, rw: proc "contextless" (h: ^build.Scanner, s: ^hook.Regs, lo: u64) -> hook.Walk_Result }{{&MOCK_FMT, mock_scan_rewalk}, {&MOCK_NO_REWALK_FMT, nil}}) {
+		d, e := build.read_scan(src, &dm_neg, c.fm, {}, {}, context.allocator, c.rw, mock_bound, mock_walk_scan)
+		testing.expect_value(t, e, nil)
+		defer tape.destroy(&d)
+		nd, pd, okd := tape.answer({&d, nil}, 0, 0)
+		_, _, more := tape.answer({&d, nil}, 0, 1)
+		testing.expect(t, okd && pd == .Found && node_text_raw(&d, nd) == "40" && !more)
+	}
 
-	// Without `.Rewalk` (uses `.Drops` ring in `scan_ring.odin`)
-	doc_nr, err_nr := build.read_scan(src, &dm_neg, &MOCK_NO_REWALK_FMT, {}, {}, context.allocator, nil, mock_bound, mock_walk_scan)
-	testing.expect_value(t, err_nr, nil)
-	defer tape.destroy(&doc_nr)
-	nnr, pnr, oknr := tape.answer({&doc_nr, nil}, 0, 0)
-	_, _, more_nr := tape.answer({&doc_nr, nil}, 0, 1)
-	testing.expect(t, oknr && pnr == .Found && node_text_raw(&doc_nr, nnr) == "40" && !more_nr)
+	// C1: scalar leaf `Index(k)` with `k >= 64` must not emit elements 64..k-1 under default `read = {}`.
+	base71 :: "[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70]"
+	for tc in ([3]struct{ cut: int, idx: i64, want: string }{{185, 65, ""}, {188, 65, "65"}, {len(base71) - 1, 70, "70"}}) {
+		b: [len(base71)]u8
+		copy(b[:], base71)
+		b[tc.cut] = ']'
+		dm_k, ke := tape.demand_of([][]tape.Step{{tape.Index(tc.idx)}})
+		testing.expect_value(t, ke, nil)
+		defer tape.destroy(&dm_k)
+		dk, de := build.read_scan(b[:tc.cut + 1], &dm_k, &MOCK_FMT, {}, {}, context.allocator, mock_scan_rewalk, mock_bound, mock_walk_scan)
+		testing.expect_value(t, de, nil)
+		defer tape.destroy(&dk)
+		nk, pk, okk := tape.answer({&dk, nil}, 0, 0)
+		_, _, extrak := tape.answer({&dk, nil}, 0, 1)
+		testing.expect(t, okk && !extrak && (pk == .Missing if tc.want == "" else pk == .Found && node_text_raw(&dk, nk) == tc.want))
+	}
 }
 
 // `read_scan` rejects nil demand (`Bad_Option{"demand"}`), `deep_back` (`Bad_Option{"path"}`), and invalid dups.
@@ -545,7 +555,7 @@ scan_all_one_edge_cases :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 4. `.All_One` with path limit (`limits = {2}`), bounded `All{limit = 1}` under `.First`/`.Last`,
+	// 4. `.All_One` with path limit (`limits = {2}`),
 	//    and `has_dead` on single-path `.Last` duplicate replacement.
 	{
 		src := transmute([]u8)string(`{"a":1,"b":2,"c":3}`)

@@ -137,8 +137,7 @@ scan_datetime :: proc "contextless" (src: []u8, i: int, v11: bool) -> (end: int,
 		end, offset, v = scan_offset(src, end)
 		if v == 0 && leap {
 			// RFC 3339 §5.7: a leap second (`:60`) is only valid at 23:59 UTC.
-			utc := mins - offset
-			if utc != 1439 && utc != -1 {
+			if !spell.valid_leap_second(mins, offset) {
 				return k + 7, .None, bad(k + 7, .Bad_Char, .Bad_Datetime)
 			}
 		}

@@ -247,7 +247,7 @@ close_container :: #force_no_inline proc "contextless" (h: ^Reader, f: ^Frame, s
 			}
 			seen_end(h, f, m)
 		} else if owner.kind == .Required {
-			missing = missing_member(h, nil, owner, index_in((^Record)(uintptr(s.b)), owner.first))
+			missing = missing_member(h, nil, owner, int((s.b - u64(uintptr(owner.first))) / size_of(Record)))
 		}
 		if missing >= 0 {
 			name := member_name(h, &h.plan.meta[([^]Record)(owner.first)[missing].meta])
@@ -260,7 +260,7 @@ close_container :: #force_no_inline proc "contextless" (h: ^Reader, f: ^Frame, s
 			return refuse_at(h, back, t, .Too_Few, t.lo, h.sp + 1, nil)
 		}
 	case .Map:
-		first_end(h, f, h.plan.meta[owner.meta].key_kind == .String)
+		first_end(h, f, h.plan.meta[owner.meta].key_kind)
 	case .Raw:
 		if !store_raw(h, f.run, t.lo + u64(t.n), list_dest(f, owner)) {
 			// Pass unadvanced `{f.a, f.b, f.c}` so an enclosing `[]Raw` does not publish this unwritten element.
@@ -281,12 +281,6 @@ map_absent :: proc "contextless" (h: ^Reader, f: ^Frame) {
 			release_text(h, k)
 		}
 	}
-}
-
-// The index of record `r` in its block, the block's first record being `first`.
-@(private = "file")
-index_in :: #force_inline proc "contextless" (r, first: ^Record) -> int {
-	return int((uintptr(r) - uintptr(first)) / size_of(Record))
 }
 
 // The first `required` member of the struct `owner` from `from` on that was not read, -1 for none. With no frame the
@@ -340,7 +334,7 @@ settle_open :: proc "contextless" (h: ^Reader, s: hook.Regs, n: int) {
 		case .Struct, .Required:
 			seen_end(h, f, &h.plan.meta[owner.meta])
 		case .Map:
-			first_end(h, f, h.plan.meta[owner.meta].key_kind == .String)
+			first_end(h, f, h.plan.meta[owner.meta].key_kind)
 		}
 		top, child = {f.a, f.b, f.c}, true
 	}

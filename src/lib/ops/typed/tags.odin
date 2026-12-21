@@ -5,7 +5,6 @@ import "base:runtime"
 // Struct-member tag lookup, flag parsing, and Odin-name case renaming shared across formats and `lib/schema/model`.
 
 // The tag key every format reads where a member has no tag under the format's own.
-@(private = "file")
 SHARED_TAG :: "stury"
 
 // Parsed struct-member tag metadata without allocation (escaped names keep raw `head` with `escaped = true`).
@@ -24,19 +23,15 @@ Tag_Info :: struct {
 	from_stury: bool,
 }
 
-@(private)
-is_skip_tag :: proc "contextless" (tag_key, tag: string) -> bool {
-	value, found := tag_value(tag, tag_key)
-	return found && value == "-"
-}
-
-// Looks up `tag_key` in struct tag `tag`, falling back to `"stury"` when `tag_key` is absent.
-@(require_results)
-tag_value :: proc "contextless" (tag, tag_key: string) -> (value: string, found: bool) {
-	if value, found = tag_lookup(tag, tag_key); !found && tag_key != SHARED_TAG {
-		value, found = tag_lookup(tag, SHARED_TAG)
+// Unescapes backslash-escaped `head` into `dst` (caller ensures `len(dst) >= len(head)`).
+tag_unescape :: proc "contextless" (dst: []u8, head: string) -> int {
+	n := 0
+	for k := 0; k < len(head); k += 1 {
+		if head[k] == '\\' && k + 1 < len(head) { k += 1 }
+		dst[n] = head[k]
+		n += 1
 	}
-	return
+	return n
 }
 
 // Parses a member tag under `tag_key` (falling back to `"stury"`): `"-"` sets `skip`, otherwise splits

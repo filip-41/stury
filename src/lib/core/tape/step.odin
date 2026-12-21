@@ -1,7 +1,10 @@
+// `spell` is unused when `!runtime.HAS_RAND_BYTES` (freestanding wasm32).
+#+vet !unused-imports
 package tape
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/spell"
 
 // Shared path-step math, key comparison, key hashing, and read-option/budget gates used by readers, `demand`, and `build`.
 
@@ -21,13 +24,23 @@ index_in :: #force_inline proc "contextless" (i: i64, count: u64) -> (u64, bool)
 	return u64(i), u64(i) < count
 }
 
+// Furthest distance from the end reached by `s`'s negative `lo`/`hi` bounds, or 0 if forward-only.
+@(require_results)
+slice_reach :: #force_inline proc "contextless" (s: Slice) -> u64 {
+	reach := u64(0) if s.lo >= 0 else u64(-i64(s.lo))
+	if hi, bounded := s.hi.?; bounded && hi < 0 {
+		reach = max(reach, u64(-i64(hi)))
+	}
+	return reach
+}
+
 // First element index past everything `s` can match without knowing array length, or `max(u64)` if unbounded / from-end.
 @(require_results)
 slice_cut :: proc "contextless" (s: Slice) -> u64 {
-	hi, bounded := s.hi.?
-	if s.lo < 0 || bounded && hi < 0 {
+	if slice_reach(s) > 0 {
 		return max(u64)
 	}
+	hi, bounded := s.hi.?
 	cut := u64(0) if bounded && hi <= s.lo else u64(hi) if bounded else max(u64)
 	if s.limit > 0 {
 		cut = min(cut, u64(s.lo) + u64(s.limit))
@@ -123,7 +136,7 @@ same_keys :: #force_inline proc "contextless" (f: ^Format, src: []u8, a: Token, 
 	}
 	decodes := (a.role == .Key || b.role == .Key) if a.kind == .Number else (a.spelling | b.spelling) & SPELLING_DECODE != 0
 	if !decodes {
-		return a.n == b.n && string(src[a.lo:][:a.n]) == string(other[b.lo:][:b.n])
+		return a.n == b.n && raw_key_eq(raw_data(src)[a.lo:], raw_data(other)[b.lo:], int(a.n))
 	}
 	return f.same_text(src, a, other, b)
 }
@@ -134,11 +147,7 @@ random_seed :: proc "contextless" () -> u64 {
 	when runtime.HAS_RAND_BYTES {
 		x: u64
 		runtime.rand_bytes((^[8]u8)(&x)[:])
-		x ~= x >> 30
-		x *= 0xBF58476D1CE4E5B9
-		x ~= x >> 27
-		x *= 0x94D049BB133111EB
-		x ~= x >> 31
+		x = spell.mix64(x)
 		return x if x != 0 else 1
 	} else {
 		return 0
@@ -288,10 +297,16 @@ read_depth :: #force_inline proc "contextless" (opts: Options) -> u64 {
 	return u64(opts.budget.depth) if opts.budget.depth != 0 else DEFAULT_DEPTH
 }
 
+// One more than `steps` (or `max(u64)` when unlimited/saturating), so 0 marks stepping past the budget.
+@(require_results)
+steps_left :: #force_inline proc "contextless" (steps: u64) -> u64 {
+	return steps + 1 if steps != 0 && steps < max(u64) else max(u64)
+}
+
 // One more than the container opens allowed by `Budget.steps` (or `max(u64)` when unlimited).
 @(require_results)
 read_steps :: #force_inline proc "contextless" (opts: Options) -> u64 {
-	return opts.budget.steps + 1 if opts.budget.steps != 0 && opts.budget.steps < max(u64) else max(u64)
+	return steps_left(opts.budget.steps)
 }
 
 // Charges `n` steps against `limit` (no-op when `limit == 0`), returning `Exceeded{.Steps}` on overflow or overrun.
@@ -307,11 +322,16 @@ step_charge :: #force_inline proc "contextless" (steps: ^u64, limit: u64, n: u64
 	return nil
 }
 
+// Maximum node count allowed by `opts.budget.nodes`, or `NO_NODE - 1` when unset.
+@(require_results)
+node_limit :: #force_inline proc "contextless" (opts: Options) -> u64 {
+	return min(u64(opts.budget.nodes), u64(NO_NODE) - 1) if opts.budget.nodes != 0 else u64(NO_NODE) - 1
+}
+
 // Maximum node count a read may allocate, clamped by `bound`, `Budget.nodes`, 32-bit `Node_Index`, and `int` byte size.
 @(require_results)
 node_most :: #force_inline proc "contextless" (bound: u64, opts: Options) -> int {
-	budget := u64(opts.budget.nodes) if opts.budget.nodes != 0 else max(u64)
-	return int(min(bound, budget, u64(NO_NODE) - 1, u64(max(int) / size_of(Node))))
+	return int(min(bound, node_limit(opts), u64(max(int) / size_of(Node))))
 }
 
 // Reports whether a path read of `format` accepts `opts.dups` (`.All` is build-only; `.Refuse` requires `.Names_Ahead`).

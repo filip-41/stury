@@ -81,7 +81,6 @@ Parsed_Formula :: struct {
 	text_lo:          u32,
 	text_n:           u32,
 	is_shared_master: bool,
-	is_shared_slave:  bool,
 	is_array_master:  bool,
 	is_array_slave:   bool,
 	missing_value:    bool,

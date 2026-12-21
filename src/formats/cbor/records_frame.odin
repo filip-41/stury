@@ -73,7 +73,7 @@ frame_open :: proc "contextless" (r: ^Records, outer, lv: ^Path_Level, object: b
 			return .Other
 		}
 		if arg > (n - at - hl) >> (major - 4) {
-			if !lv.passing || !binary.window_more(&r.records) {
+			if !lv.passing || !tape.window_more(&r.records) {
 				return .Other
 			}
 			lv.head, lv.need = at, max(u64) if arg > (max(u64) - at - hl) >> (major - 4) else at + hl + (arg << (major - 4))
@@ -173,13 +173,13 @@ frame_key :: proc(r: ^Records, lv: ^Path_Level, $S: Spec) -> (u64, build.Frame_S
 	if r.steps == 0 {
 		return 0, item_refused(r, hook.walk_result(r.pos, hook.WALK_STEPS))
 	}
-	h: binary.Member_Key
+	h: hook.Member_Key
 	regs: hook.Regs
 	levels: [2]Level(S)
-	w: Walk(S, binary.Member_Key, false, hook.NO_HOOKS_CAPS)
+	w: Walk(S, hook.Member_Key, false, hook.NO_HOOKS_CAPS)
 	walk_init(&w, r.src, &h, raw_data(levels[:]), 2, 2, r.opts)
 	w.depth = 2
-	res := run(&w, r.pos, 1, FLAG_OBJECT | 2, &regs, binary.member_key_hook)
+	res := run(&w, r.pos, 1, FLAG_OBJECT | 2, &regs, hook.member_key_hook)
 	if u8(res) != hook.WALK_STOPPED {
 		return 0, item_refused(r, res if u8(res) != 0 else fault(u64(res) >> 16, .Truncated))
 	}

@@ -63,10 +63,8 @@ Options :: struct {
 }
 
 sink_init :: proc(s: ^Sink, allocator := context.allocator) {
-	s^ = {allocator = allocator}
-	s.entries.allocator = allocator
-	mem.dynamic_arena_init(&s.arena, allocator, allocator)
-	s.arena_ready = true
+	s^ = {}
+	_ = sink_ensure(s, allocator)
 }
 
 sink_destroy :: proc(s: ^Sink) {
@@ -101,6 +99,14 @@ sink_push_error :: proc(s: ^Sink, e: Check_Error) -> bool {
 	if p_err != nil || kp_err != nil || il_err != nil || kl_err != nil || kw_err != nil || ex_err != nil {
 		s.oom = true
 		return false
+	}
+	if bo, ok := e.walk_err.(tape.Bad_Option); ok && len(bo.option) > 0 {
+		opt_cp, oerr := strings.clone(bo.option, arena)
+		if oerr != nil {
+			s.oom = true
+			return false
+		}
+		entry.walk_err = tape.Bad_Option{option = opt_cp}
 	}
 	if _, err := append(&s.entries, entry); err != nil {
 		s.oom = true
@@ -214,13 +220,6 @@ MESSAGES := [Error_Kind]Message {
 }
 
 @(private = "file", require_results)
-clone_nonempty :: #force_inline proc(s: string, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
-	out, err := strings.clone(s, allocator)
-	if err != nil || (len(s) > 0 && len(out) < len(s)) { return "", .Out_Of_Memory }
-	return out, nil
-}
-
-@(private = "file", require_results)
 error_message_parts :: proc "contextless" (e: Check_Error) -> (prefix, detail: string, quoted: bool) {
 	if e.kind == .No_Arm && e.expected != "" {
 		if e.keyword == "oneOf" {
@@ -310,7 +309,11 @@ error_message :: proc(e: Check_Error, allocator := context.allocator, actual_typ
 		if err != nil || len(out) == 0 { return "", .Out_Of_Memory }
 		return out, nil
 	}
-	if detail == "" { return clone_nonempty(prefix, allocator) }
+	if detail == "" {
+		out, err := strings.clone(prefix, allocator)
+		if err != nil || (len(prefix) > 0 && len(out) < len(prefix)) { return "", .Out_Of_Memory }
+		return out, nil
+	}
 	if quoted {
 		out, err := strings.concatenate({prefix, " \"", detail, "\""}, allocator)
 		if err != nil || len(out) == 0 { return "", .Out_Of_Memory }

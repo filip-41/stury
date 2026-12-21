@@ -122,6 +122,12 @@ Reader :: struct {
 	ctx:              runtime.Context,
 }
 
+// Whether `p` lies outside the input slice `h.base[:h.len]`, using wrapping pointer subtraction.
+@(private)
+outside_text :: #force_inline proc "contextless" (h: ^Reader, p: rawptr) -> bool {
+	return uintptr(p) - uintptr(h.base) >= uintptr(h.len)
+}
+
 // A block the target held that the read went into: a pointee at `at` with its bytes as the read found them, or a map
 // whose header is at `at` with a copy of the entries it held.
 @(private)
@@ -143,10 +149,7 @@ Text_Reader :: struct {
 // ends the read with `.Duplicate_Key` at its first byte. The walk skips nothing, so the hook tracks skipped values.
 Refusing_Reader :: struct {
 	using reader: Reader,
-	passing:      int,  // containers open in a value the read passes
-	ends:         bool, // the `End` that closes the value passed goes to the read, which took its opening
-	value:        bool, // the next value is one the read passes, as it passed its key
-	done:         bool, // the read takes no more tokens
+	skip:         hook.Skip_Gate,
 	keys:         hook.Open_Keys,
 	keys_room:    [hook.OPEN_KEYS_INLINE]hook.Open_Key,
 	protocol:     hook.Protocol({}, hook.Unused, hook.Unused, hook.Unused),
@@ -167,45 +170,15 @@ text_hook :: #force_inline proc "contextless" (h: ^Text_Reader, s: hook.Regs, t:
 // unless the read is passing it. Always returns `.Next` because `Refusing_Reader.protocol` declares `{}`.
 refusing_hook :: #force_inline proc "contextless" (h: ^Refusing_Reader, s: hook.Regs, t: tape.Token, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number) -> (hook.Regs, hook.Action) {
 	hook.open_keys_token(&h.keys, t)
-	if h.done || .Dead in h.flags {
+	if .Dead in h.flags {
 		return s, .Next
 	}
-	if h.passing > 0 {
-		if t.role == .Value && t.kind >= .Array {
-			h.passing += -1 if t.kind == .End else 1
-			if h.passing == 0 && h.ends {
-				h.ends = false
-				r, _ := reader_hook(&h.reader, s, t, number, false)
-				return r, .Next
-			}
-		}
-		return s, .Next
-	}
-	if h.value && t.role == .Value {
-		h.value = false
-		if t.kind == .Array || t.kind == .Object {
-			h.passing, h.ends = 1, false
-		}
+	if h.skip.mode != .None && hook.skip_gate_withheld(&h.skip, t) {
 		return s, .Next
 	}
 	r, action := reader_hook(&h.reader, s, t, number, false)
-	#partial switch action {
-	case .Skip:
-		if t.role == .Key {
-			h.value = true
-		} else if t.kind == .Array || t.kind == .Object {
-			h.passing, h.ends = 1, true
-		}
-	case .Rest:
-		h.done = true
-	}
+	hook.skip_gate_record(&h.skip, action, t)
 	return r, .Next
-}
-
-// Frees any heap buffer grown by `h.keys`. Safe to invoke repeatedly.
-@(private)
-refusing_free :: #force_inline proc "contextless" (h: ^Refusing_Reader) {
-	hook.open_keys_destroy(&h.keys)
 }
 
 // The error of a refusing read whose walk ended with `err`: judges objects still open, frees `h.keys`, and returns
@@ -260,7 +233,7 @@ dead_regs :: #force_inline proc "contextless" () -> hook.Regs {
 // owned by `caller`. Callers using a general-purpose allocator must free partial allocations in `target` on error, or
 // pass an arena that can be reset or destroyed wholesale.
 @(require_results)
-read :: proc(src: []u8, target: rawptr, T: typeid, format: ^tape.Format, tag: string, opts: tape.Options, uopts: Unmarshal_Options, caller: runtime.Allocator, $H: typeid, $walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool)) -> tape.Error {
+read :: proc(src: []u8, target: rawptr, T: typeid, format: ^tape.Format, tag: string, opts: tape.Options, uopts: Unmarshal_Options, caller: runtime.Allocator, $H: typeid, $walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool), optional_seconds := false) -> tape.Error {
 	if uopts.path != nil {
 		clear(uopts.path)
 	}
@@ -277,24 +250,9 @@ read :: proc(src: []u8, target: rawptr, T: typeid, format: ^tape.Format, tag: st
 	if dups == .All || dups == .Group {
 		return tape.Bad_Option{"dups"}
 	}
-	// Unzeroed backing for a one-shot plan so cached-plan calls skip zeroing `size_of(Plan)` bytes.
-	made_buf: [size_of(Plan) / size_of(u64)]u64 = ---
-	#assert(size_of(made_buf) == size_of(Plan))
-	#assert(align_of(Plan) <= align_of(u64))
 	plan := uopts.plan
-	made := false
-	if plan == nil {
-		p := (^Plan)(&made_buf[0])
-		if err := make_temp_plan(T, tag, caller, p); err != nil {
-			return err
-		}
-		plan = p
-		made = true
-	} else if !plan_matches(plan, T, tag) {
+	if plan != nil && !plan_matches(plan, T, tag) {
 		return tape.Bad_Option{"plan"}
-	}
-	defer if made {
-		destroy_temp_plan(plan)
 	}
 	m_buf: [size_of(hook.Read_Budget) / size_of(u64)]u64 = ---
 	#assert(size_of(m_buf) == size_of(hook.Read_Budget))
@@ -305,20 +263,26 @@ read :: proc(src: []u8, target: rawptr, T: typeid, format: ^tape.Format, tag: st
 	if opts.budget.memory == 0 {
 		scratch = hook.scratch_backing(opts, allocator)
 	} else {
-		allocator = hook.read_budget(m, opts, caller)
-		scratch = hook.scratch(opts, allocator, nil)
+		allocator, scratch = hook.read_budget(m, opts, caller)
+	}
+	made_buf: Plan = ---
+	made := false
+	if plan == nil {
+		if err := make_temp_plan(T, tag, scratch, &made_buf); err != nil {
+			return hook.memory_budget_error(&m.main, err) if opts.budget.memory != 0 else err
+		}
+		plan = &made_buf
+		made = true
+	}
+	defer if made {
+		destroy_temp_plan(plan)
 	}
 	frames: [FRAME_ROOM]Frame = ---
 	flags := reader_flags(dups, uopts, made)
 	ctx := context
 	ctx.allocator = allocator
-	// Unzeroed backing for `H` so `Cells_Reader.columns`/`row` and `Refusing_Reader.keys_room` are not zeroed on every
-	// call, while every live field of `Reader` and `H` is initialized once below.
-	hk_buf: [size_of(H) / size_of(u64)]u64 = ---
-	#assert(size_of(hk_buf) == size_of(H))
-	#assert(align_of(H) <= align_of(u64))
-	hk := (^H)(&hk_buf[0])
-	init_reader(hk, src, format, plan, flags, uopts.borrow_strings, uopts.path, target, allocator, caller, scratch, &ctx, frames[:])
+	hk: H = ---
+	init_reader(&hk, src, format, plan, flags, uopts.borrow_strings, uopts.path, target, allocator, caller, scratch, &ctx, frames[:], opts.seed, optional_seconds)
 	when H == Text_Reader {
 		// Left unzeroed, as a walk reads only the entries it wrote. A `when` opens no scope, so it lives as `hk` does.
 		memo: hook.Expected_Memo = ---
@@ -336,7 +300,7 @@ read :: proc(src: []u8, target: rawptr, T: typeid, format: ^tape.Format, tag: st
 		}
 	}
 	regs := hook.Regs{NO_LIMIT, u64(uintptr(plan.root)), u64(uintptr(target))}
-	_, err, _ := walk(src, opts, hk, &regs, scratch, &h.ctx)
+	_, err, _ := walk(src, opts, &hk, &regs, scratch, &h.ctx)
 	if err == nil {
 		err = h.err
 	} else if .Dead not_in h.flags {
@@ -397,40 +361,38 @@ init_reader :: #force_inline proc(
 	allocator, caller, scratch: runtime.Allocator,
 	ctx: ^runtime.Context,
 	frames: []Frame,
+	seed: u64 = 0,
+	optional_seconds := false,
 ) {
 	h := &hk.reader
 	h^ = {
-		base      = raw_data(src),
-		len       = u64(len(src)),
-		frames    = raw_data(frames),
-		sp        = 1,
-		room      = len(frames),
-		borrow    = borrow,
-		flags     = flags,
-		plan      = plan,
-		home      = raw_data(frames),
-		format    = format,
-		path      = path,
-		target    = uintptr(target),
-		allocator = allocator,
-		caller    = caller,
-		scratch   = scratch,
-		ctx       = ctx^,
+		base             = raw_data(src),
+		len              = u64(len(src)),
+		frames           = raw_data(frames),
+		sp               = 1,
+		room             = len(frames),
+		borrow           = borrow,
+		flags            = flags,
+		plan             = plan,
+		home             = raw_data(frames),
+		format           = format,
+		path             = path,
+		target           = uintptr(target),
+		optional_seconds = optional_seconds,
+		allocator        = allocator,
+		caller           = caller,
+		scratch          = scratch,
+		ctx              = ctx^,
 	}
 	h.held.allocator = scratch
 	when H == Cells_Reader {
 		hk.replay = {}
-		hk.dropped = 0
 		hk.taken = 0
-		hk.alike = true
 		hk.learn = .Before
 		hk.cols = 0
 	} else when H == Refusing_Reader {
-		hk.passing = 0
-		hk.ends = false
-		hk.value = false
-		hk.done = false
-		hook.open_keys_init(&hk.keys, hk.keys_room[:], src, format, scratch, &h.ctx)
+		hk.skip = {}
+		hook.open_keys_init(&hk.keys, hk.keys_room[:], src, format, scratch, &h.ctx, seed)
 	} else {
 		hk.expected = nil
 	}

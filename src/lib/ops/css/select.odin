@@ -2,33 +2,23 @@ package css
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Preorder document walk, step-budget/cancellation accounting, partial-document guards, path-step recording, and
 // token-text helpers for CSS selector matching.
 
-// Default step cap when `Options.budget.steps` is 0, preventing exponential backtracking on adversarial selectors.
-DEFAULT_MAX_STEPS :: u64(10_000_000)
-
-// An explicit prefix-to-URI namespace binding for CSS namespace selectors (`p|local`, `[p|attr]`).
-Namespace_Binding :: struct {
-	prefix: string,
-	uri:    string,
-}
-
 // What a select needs beside the selector and the document.
 Options :: struct {
 	// Element and attribute names compare ASCII case-insensitively in HTML elements, as HTML's do. Foreign elements
 	// (SVG/MathML) stay case-sensitive; enumerated HTML attribute values fold unless the selector's `s` flag forbids it.
-	fold:       bool,
+	fold:     bool,
 	// Skip computing and storing relative path steps in `Found.steps` when only matched value nodes are needed.
-	no_paths:   bool,
-	// Resource limits for the select (`budget.steps`, 0 uses `DEFAULT_MAX_STEPS`).
-	budget:     tape.Budget,
+	no_paths: bool,
+	// Resource limits for the select (`budget.steps`, 0 uses `tape.DEFAULT_MAX_STEPS`).
+	budget:   tape.Budget,
 	// Optional cross-thread cancellation flag checked via relaxed atomic load (non-zero aborts cleanly with `.Steps`).
-	cancel:     ^u32,
-	// Optional prefix -> namespace URI map for namespace selectors (`p|local`, `p|*`, `[p|attr]`).
-	namespaces: []Namespace_Binding,
+	cancel:   ^u32,
 }
 
 // One step of the path from the element a select starts at to an element it found: the key of the member, and for a
@@ -139,14 +129,14 @@ Matcher :: struct {
 
 // The elements of `doc` below node `from` that `sel` matches, in document order, in `allocator`. `from` is the root,
 // or the value of an element, which `:root`, the combinators and the positions still read in the document's whole
-// tree. Any other node, and a document that holds only part of its values, have no matches. The walk reads each element
-// once and allocates only for its frames and the answer. `:has` walks the element's subtree (or direct children for
-// 1-compound `>`), or its following siblings for `+` and `~`, `~` and the counts of `:nth-*` read the element's
-// siblings; element and attribute names decode into a 64-byte stack buffer, attribute values and `:empty` text into a
-// 256-byte stack buffer, and anything longer into one growing scratch buffer.
+// tree. Any other node (including keys or non-element values), and a document that holds only part of its values,
+// have no matches. The walk reads each element once and allocates only for its frames and the answer. `:has` walks the
+// element's subtree (or direct children for 1-compound `>`), or its following siblings for `+` and `~`, `~` and the
+// counts of `:nth-*` read the element's siblings; element and attribute names decode into a 64-byte stack buffer,
+// attribute values and `:empty` text into a 256-byte stack buffer, and anything longer into one growing scratch buffer.
 @(require_results)
 select :: proc(doc: ^tape.Document, from: tape.Node_Index, sel: ^Selector, opts: Options, allocator := context.allocator) -> (found: Found, err: tape.Error) {
-	max_steps := opts.budget.steps if opts.budget.steps != 0 else DEFAULT_MAX_STEPS
+	max_steps := opts.budget.steps if opts.budget.steps != 0 else tape.DEFAULT_MAX_STEPS
 	first_chunk := min(max_steps, u64(1024)) if opts.cancel != nil else max_steps
 	m := Matcher {
 		doc        = doc,
@@ -169,7 +159,7 @@ select :: proc(doc: ^tape.Document, from: tape.Node_Index, sel: ^Selector, opts:
 		matches = make([dynamic]Match, allocator),
 		steps   = make([dynamic]Step, allocator),
 	}
-	if .Cut in doc.flags || (doc.partial != nil && (.Borrowed not_in doc.flags || subtree_has_partial(doc, from) || ancestors_have_partial(doc, from))) {
+	if tape.is_partial_doc(doc) {
 		found.partial = true
 		return found, nil
 	}
@@ -190,9 +180,6 @@ select :: proc(doc: ^tape.Document, from: tape.Node_Index, sel: ^Selector, opts:
 					break
 				}
 				continue
-			}
-			if m.err != nil {
-				break
 			}
 			if opts.no_paths {
 				if _, aerr := append(&found.matches, Match{value = m.frames[f].value}); aerr != nil {
@@ -247,10 +234,7 @@ start :: proc(m: ^Matcher, from: tape.Node_Index) -> (base: i32) {
 		}
 	}
 	if m.doc.nodes[from].kind == .Object {
-		if _, err := append(&m.levels, Level{children = children_at(m.doc, from), prev_key = tape.NO_NODE, prev_value = tape.NO_NODE, frame = base, top = u32(len(m.frames))}); err != nil {
-			m.err = err
-			return -1
-		}
+		_ = open_level(m, from, base)
 	}
 	return base
 }
@@ -359,7 +343,7 @@ same_group_key :: #force_inline proc(m: ^Matcher, a: tape.Node_Index, at: Frame,
 			if sa == sb {
 				return true
 			}
-			if fold_state^ == 0 || !fold_equal(sa, sb) {
+			if fold_state^ == 0 || !spell.ascii_eq_fold(sa, sb) {
 				return false
 			}
 			if fold_state^ < 0 {
@@ -383,68 +367,6 @@ same_group_key_slow :: #force_no_inline proc(m: ^Matcher, ta, tb: tape.Token, at
 		fold_state^ = 1 if frame_known_ns(m, at) == 0 else 0
 	}
 	return fold_state^ != 0
-}
-
-// Whether `from` or any container inside its subtree was kept only in part by a path read.
-// Invariant: `doc.nodes` is a valid preorder tape where every container's `node_after` is `<= len(doc.nodes)`.
-@(private = "file")
-subtree_has_partial :: proc "contextless" (doc: ^tape.Document, from: tape.Node_Index) -> bool #no_bounds_check {
-	if doc.partial == nil || len(doc.nodes) == 0 || from >= tape.Node_Index(len(doc.nodes)) {
-		return false
-	}
-	end := tape.node_after(doc, from)
-	for i := from; i < end; i += 1 {
-		if t := doc.nodes[i]; t.kind > .Plain && t.spelling & tape.CONTAINER_PARTIAL != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// Whether any container enclosing `from` was kept only in part by a path read.
-// Invariant: `doc.nodes` is a valid preorder tape where every container's `node_after` is `<= len(doc.nodes)`.
-@(private = "file")
-ancestors_have_partial :: proc "contextless" (doc: ^tape.Document, from: tape.Node_Index) -> bool #no_bounds_check {
-	if len(doc.nodes) == 0 || from == tape.ROOT || from >= tape.Node_Index(len(doc.nodes)) {
-		return false
-	}
-	at := tape.ROOT
-	for at < from {
-		t := doc.nodes[at]
-		if t.kind <= .Plain {
-			return false
-		}
-		if t.spelling & tape.CONTAINER_PARTIAL != 0 {
-			return true
-		}
-		end := at + tape.Node_Index(t.n)
-		child := at + 1
-		found := false
-		for child < end {
-			if t.kind == .Object {
-				val := tape.node_after(doc, child)
-				if val < end {
-					val_end := tape.node_after(doc, val)
-					if from >= val && from < val_end {
-						at, found = val, true
-						break
-					}
-					child = val_end
-					continue
-				}
-			}
-			val_end := tape.node_after(doc, child)
-			if from >= child && from < val_end {
-				at, found = child, true
-				break
-			}
-			child = val_end
-		}
-		if !found {
-			return false
-		}
-	}
-	return false
 }
 
 // Resolves the inherited/overridden HTML/foreign namespace (`0` HTML/none, `1` SVG, `2` MathML) for `at` by walking
@@ -492,22 +414,34 @@ same_element_type :: proc(m: ^Matcher, a, b: Frame) -> bool {
 		if pa == .Found {
 			ta, tb := m.doc.nodes[a.key], m.doc.nodes[b.key]
 			abuf, bbuf: [64]u8 = ---, ---
-			sa, oka := node_string_plain(m, ta)
-			if !oka {
-				sa = node_string(m, ta, abuf[:])
-				if m.err != nil { return false }
+			sa, sb, ok := decode_pair(m, ta, tb, abuf[:], bbuf[:])
+			if !ok {
+				return false
 			}
-			sb, okb := node_string_plain(m, tb)
-			if !okb {
-				sb = node_string(m, tb, bbuf[:])
-				if m.err != nil { return false }
-			}
-			_, la := split_qname(sa)
-			_, lb := split_qname(sb)
+			_, la := tape.split_qname(sa)
+			_, lb := tape.split_qname(sb)
 			return la == lb
 		}
 	}
 	return same_type(m, a.key, b.key, m.opts.fold)
+}
+
+@(private = "file", cold)
+decode_pair :: #force_no_inline proc(m: ^Matcher, ta, tb: tape.Token, abuf, bbuf: []u8) -> (sa, sb: string, ok: bool) {
+	aok, bok: bool
+	sa, aok = tape.node_text(m.doc, ta, abuf)
+	sb, bok = tape.node_text(m.doc, tb, bbuf)
+	if !aok || !bok {
+		ra := tape.text_room(m.doc, ta)
+		rb := tape.text_room(m.doc, tb)
+		if err := non_zero_resize(&m.scratch, ra + rb); err != nil {
+			m.err = err
+			return "", "", false
+		}
+		sa, _ = tape.node_text(m.doc, ta, m.scratch[:ra])
+		sb, _ = tape.node_text(m.doc, tb, m.scratch[ra:ra + rb])
+	}
+	return sa, sb, true
 }
 
 // Whether keys `a` and `b` have the same element type name, folding ASCII case when `fold_case` is set.
@@ -528,19 +462,8 @@ same_type_slow :: #force_no_inline proc(m: ^Matcher, ta, tb: tape.Token, fold_ca
 		return m.doc.format.same_text(m.doc.src, ta, m.doc.src, tb)
 	}
 	abuf, bbuf: [64]u8 = ---, ---
-	sa, aok := tape.node_text(m.doc, ta, abuf[:])
-	sb, bok := tape.node_text(m.doc, tb, bbuf[:])
-	if !aok || !bok {
-		ra := tape.text_room(m.doc, ta)
-		rb := tape.text_room(m.doc, tb)
-		if err := non_zero_resize(&m.scratch, ra + rb); err != nil {
-			m.err = err
-			return false
-		}
-		sa, _ = tape.node_text(m.doc, ta, m.scratch[:ra])
-		sb, _ = tape.node_text(m.doc, tb, m.scratch[ra:ra + rb])
-	}
-	return names_equal(fold_case, sa, sb)
+	sa, sb, ok := decode_pair(m, ta, tb, abuf[:], bbuf[:])
+	return ok && names_equal(fold_case, sa, sb)
 }
 
 // The members of the whole, non-tabular `.Object` container at `at`, as written.
@@ -564,25 +487,71 @@ skip_non_scalar_key :: #force_no_inline proc "contextless" (doc: ^tape.Document,
 	return tape.node_after(doc, val) if val < end else end
 }
 
+// Cold handler for non-`.Key` positions in `next_element`: either a continuation element inside a grouped
+// repeated-element `.Array` (`role == .Value`), or a container key (`[1, 2]` / `{"k": 3}`) to skip.
+@(private = "file", cold)
+next_non_key :: #force_no_inline proc "contextless" (doc: ^tape.Document, r: ^Child_Range) -> (f: Frame, emitted: bool) #no_bounds_check {
+	pos := r.next
+	if key, ok := tape.element_key(doc, pos); ok {
+		r.next = tape.node_after(doc, pos)
+		return {key = key, value = pos}, true
+	}
+	r.next = skip_non_scalar_key(doc, pos, r.end)
+	return {}, false
+}
+
 // The next element of `r`, its parent, prev, index and depth unset.
+// Transparently expands grouped repeated-element `.Array` values (`key: [elem0, elem1, ...]`).
 // Invariant: `r.next <= r.end <= len(doc.nodes)` and each member in `[r.next, r.end)` is a key followed by its value.
 @(private)
 next_element :: #force_inline proc "contextless" (doc: ^tape.Document, r: ^Child_Range) -> (Frame, bool) #no_bounds_check {
+	return next_element_impl(false, doc, nil, r)
+}
+
+@(private = "file")
+next_element_impl :: #force_inline proc "contextless" ($COUNT_TEXT: bool, doc: ^tape.Document, m: ^Matcher, r: ^Child_Range) -> (Frame, bool) #no_bounds_check {
 	for r.next + 1 < r.end {
 		key := r.next
 		kn := doc.nodes[key]
-		// Combine `role == .Key` and `kind <= .Plain` into one range check (`0x0100..=0x0106`), keeping container keys
-		// and non-key tokens off the hot scalar element loop.
+		// Combine `role == .Key` and `kind <= .Plain` into one range check (`0x0100..=0x0106`), keeping container keys,
+		// grouped `.Array` continuation elements (`role == .Value`), and non-key tokens off the hot scalar loop.
 		kr := u16(kn.kind) | (u16(kn.role) << 8)
 		if intrinsics.expect(kr - (u16(tape.Role.Key) << 8) <= u16(tape.Kind.Plain), true) {
 			value := key + 1
-			r.next = tape.node_after(doc, value)
-			if kn.spelling & tape.SPELLING_TEXT_KEY == 0 {
-				return {key = key, value = value}, true
+			vn := doc.nodes[value]
+			if vn.kind > .Plain {
+				r.next = value + tape.Node_Index(vn.n)
+				if kn.spelling & tape.SPELLING_TEXT_KEY == 0 {
+					if intrinsics.expect(vn.kind == .Array, false) {
+						if value + 1 < r.next {
+							r.next = tape.node_after(doc, value + 1)
+							return {key = key, value = value + 1}, true
+						}
+						continue
+					}
+					return {key = key, value = value}, true
+				}
+			} else {
+				r.next = value + 1
+				if kn.spelling & tape.SPELLING_TEXT_KEY == 0 {
+					return {key = key, value = value}, true
+				}
+			}
+			when COUNT_TEXT {
+				if !take_step(m) {
+					return {}, false
+				}
 			}
 			continue
 		}
-		r.next = skip_non_scalar_key(doc, key, r.end)
+		if f, emitted := next_non_key(doc, r); emitted {
+			return f, true
+		}
+	}
+	if intrinsics.expect(r.next < r.end, false) {
+		if f, emitted := next_non_key(doc, r); emitted {
+			return f, true
+		}
 	}
 	return {}, false
 }
@@ -591,6 +560,15 @@ next_element :: #force_inline proc "contextless" (doc: ^tape.Document, r: ^Child
 @(private)
 parent_node :: #force_inline proc "contextless" (m: ^Matcher, f: Frame) -> tape.Node_Index {
 	return m.frames[f.parent].value if f.parent >= 0 else tape.ROOT
+}
+
+@(private)
+open_level :: #force_inline proc(m: ^Matcher, node: tape.Node_Index, frame: i32) -> bool {
+	if _, err := append(&m.levels, Level{children = children_at(m.doc, node), prev_key = tape.NO_NODE, prev_value = tape.NO_NODE, frame = frame, top = u32(len(m.frames))}); err != nil {
+		m.err = err
+		return false
+	}
+	return true
 }
 
 @(private)
@@ -644,8 +622,11 @@ step_refill :: #force_no_inline proc "contextless" (m: ^Matcher, n: u64) -> bool
 walk_next :: proc(m: ^Matcher, base: int) -> (frame: i32, ok: bool) {
 	for len(m.levels) > base && m.err == nil {
 		lv := &m.levels[len(m.levels) - 1]
-		f, more := next_element(m.doc, &lv.children)
+		f, more := next_element_impl(true, m.doc, m, &lv.children)
 		if !more {
+			if m.err != nil {
+				break
+			}
 			pop(&m.levels)
 			continue
 		}
@@ -658,8 +639,7 @@ walk_next :: proc(m: ^Matcher, base: int) -> (frame: i32, ok: bool) {
 		push_frame(m, f) or_break
 		frame = i32(len(m.frames) - 1)
 		if m.doc.nodes[f.value].kind == .Object {
-			if _, err := append(&m.levels, Level{children = children_at(m.doc, f.value), prev_key = tape.NO_NODE, prev_value = tape.NO_NODE, frame = frame, top = u32(len(m.frames))}); err != nil {
-				m.err = err
+			if !open_level(m, f.value, frame) {
 				break
 			}
 		}
@@ -698,7 +678,21 @@ node_string :: proc(m: ^Matcher, t: tape.Token, buf: []u8) -> string {
 	return s
 }
 
+// Cold convenience helper returning `(s, true)` from `node_string_plain`/`node_string`, or `("", false)` on error.
+@(private, cold)
+read_node_string :: #force_no_inline proc(m: ^Matcher, tok: tape.Token, buf: []u8) -> (s: string, ok: bool) {
+	plain: bool
+	s, plain = node_string_plain(m, tok)
+	if !plain {
+		s = node_string(m, tok, buf)
+		if m.err != nil {
+			return "", false
+		}
+	}
+	return s, true
+}
+
 @(private)
 names_equal :: #force_inline proc "contextless" (fold_case: bool, a, b: string) -> bool {
-	return fold_equal(a, b) if fold_case else a == b
+	return spell.ascii_eq_fold(a, b) if fold_case else a == b
 }

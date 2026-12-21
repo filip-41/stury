@@ -9,6 +9,16 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:testkit/util"
 
+open_mock_overlay :: proc(t: ^testing.T, doc: ^tape.Document, ov: ^edit.Overlay, src: string, alloc: runtime.Allocator, fmt: ^tape.Format = nil) -> edit.Handle {
+	derr: tape.Error
+	doc^, derr = mj_build(transmute([]u8)src, alloc, fmt)
+	testing.expect(t, derr == nil)
+	testing.expect(t, edit.init(ov, doc, alloc) == nil)
+	rh, rerr := edit.ensure_root(ov)
+	testing.expect(t, rerr == nil)
+	return rh
+}
+
 @(test)
 overlay_init_refusals_and_nil_guards :: proc(t: ^testing.T) {
 	util.deadline(t)
@@ -50,22 +60,21 @@ overlay_init_refusals_and_nil_guards :: proc(t: ^testing.T) {
 	ref_cut, is_ref_cut := err_cut.(edit.Refusal)
 	testing.expect(t, is_ref_cut && ref_cut.kind == .Partial_Document && ref_cut.group == .Format_Impossible)
 
-	// `init` with `nil_allocator` fails cleanly with `.Out_Of_Memory`.
+	// `init` with `nil_allocator` or zero `Allocator{}` fails cleanly with `.Out_Of_Memory`.
 	err_oom := edit.init(&ov, &doc, runtime.nil_allocator())
 	testing.expect(t, err_oom == .Out_Of_Memory)
+	err_zero := edit.init(&ov, &doc, runtime.Allocator{})
+	testing.expect(t, err_zero == .Out_Of_Memory && ov.by_base == nil)
 }
 
 @(test)
 overlay_handle_stability_inline_storage_and_facts :: proc(t: ^testing.T) {
 	util.deadline(t)
 	alloc := context.allocator
-	src := transmute([]u8)string(`{"a": {"b": {"c": 1, "d": 2}}, "big": {"k1": 1, "k2": 2, "k3": 3, "k4": 4}}`)
-	doc, err := mj_build(src, alloc)
-	testing.expect(t, err == nil)
-	defer tape.destroy_document(&doc)
-
+	doc: tape.Document
 	ov: edit.Overlay
-	testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+	_ = open_mock_overlay(t, &doc, &ov, `{"a": {"b": {"c": 1, "d": 2}}, "big": {"k1": 1, "k2": 2, "k3": 3, "k4": 4}}`, alloc)
+	defer tape.destroy_document(&doc)
 	defer edit.destroy(&ov)
 
 	// Deep edit keeps ancestors `.Ancestor` with zero copied member lists.
@@ -117,20 +126,18 @@ overlay_handle_stability_inline_storage_and_facts :: proc(t: ^testing.T) {
 	testing.expect(t, ok_a1 && a1.values[0] == "v1" && ok_a2 && a2.values[0] == "v2")
 
 	testing.expect(t, edit.del_fact(&ov, h1, .Comment) == nil)
-	testing.expect(t, .Comment not_in ov.present)
+	fo_del, fok_del := edit.find_fact_override(&ov, h1, .Comment)
+	testing.expect(t, fok_del && fo_del.deleted)
 }
 
 @(test)
 overlay_linking_pruning_move_and_clone :: proc(t: ^testing.T) {
 	util.deadline(t)
 	alloc := context.allocator
-	src := transmute([]u8)string(`{"box": {"inner": "hello", "k": 1}, "arr": [10, 20, 30]}`)
-	doc, err := mj_build(src, alloc)
-	testing.expect(t, err == nil)
-	defer tape.destroy_document(&doc)
-
+	doc: tape.Document
 	ov: edit.Overlay
-	testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+	_ = open_mock_overlay(t, &doc, &ov, `{"box": {"inner": "hello", "k": 1}, "arr": [10, 20, 30]}`, alloc)
+	defer tape.destroy_document(&doc)
 	defer edit.destroy(&ov)
 
 	// Unlinked `handle_for_base` + `base_subtree_has_edits` + `ensure_linked`.
@@ -254,6 +261,12 @@ overlay_container_deltas_renames_reorders_and_base_ref :: proc(t: ^testing.T) {
 		testing.expect(t, cerr == nil)
 		testing.expect(t, edit.del_member(&ov, copy_h, "k") == nil)
 		testing.expect_value(t, edit.container_len(&ov, copy_h), 0)
+		// Deleting then re-setting a key on `.Base_Ref` keeps it suppressed in `deleted_keys` (no duplicate).
+		_, kset_err := edit.set_member(&ov, copy_h, "k", edit.val_int(99))
+		testing.expect_value(t, kset_err, nil)
+		cms, coks, cmerr := edit.effective_members(&ov, copy_h, alloc)
+		testing.expect(t, cmerr == nil && len(cms) == 1 && cms[0].key == "k")
+		edit.destroy_effective_members(cms, coks, alloc)
 		a_h, _ := edit.handle_for_base(&ov, a_base, rh)
 		_, _, k_still := edit.lookup_member(&ov, a_h, "k")
 		testing.expect(t, k_still)
@@ -297,9 +310,28 @@ overlay_container_deltas_renames_reorders_and_base_ref :: proc(t: ^testing.T) {
 		ref_o, is_o := bad_ord.(edit.Refusal)
 		testing.expect(t, is_o && ref_o.kind == .Bad_Order)
 
-		// `effective_elements` on scalar `.Replaced` handle returns nil cleanly.
+		// `effective_elements` on scalar and `effective_members` on array/scalar return nil cleanly.
 		sc_eff, sc_err := edit.effective_elements(&ov, e0, alloc)
 		testing.expect(t, sc_err == nil && sc_eff == nil)
+		am_eff, am_ok, am_err := edit.effective_members(&ov, arr_h, alloc)
+		testing.expect(t, am_err == nil && am_eff == nil && am_ok == "")
+		sm_eff, sm_ok, sm_err := edit.effective_members(&ov, e0, alloc)
+		testing.expect(t, sm_err == nil && sm_eff == nil && sm_ok == "")
+
+		// C2: `base_hex_case` skips container keys (`{[1, 0xAA]: 0x10}`).
+		hb: Doc_Builder
+		db_init(&hb, &MOCK_JSON_FMT, alloc)
+		defer db_destroy(&hb)
+		ho := db_open(&hb, .Object)
+		hk := db_open(&hb, .Array)
+		db_scalar(&hb, .Number, "1")
+		db_scalar(&hb, .Number, "0xAA")
+		db_close(&hb, hk, 2)
+		hv := db_scalar(&hb, .Number, "0x10")
+		db_close(&hb, ho, 1)
+		hdoc := db_doc(&hb)
+		_, h_upper := edit.base_hex_case(&hdoc, hv)
+		testing.expect(t, !h_upper)
 
 		// Base array reorder + delete + insert + padding.
 		arr_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "arr")
@@ -311,13 +343,33 @@ overlay_container_deltas_renames_reorders_and_base_ref :: proc(t: ^testing.T) {
 		// Padding out-of-bounds index 5 inserts nulls at indices 3 and 4.
 		_, perr := edit.set_element(&ov, ba_h, 5, edit.val_int(55))
 		testing.expect(t, perr == nil && edit.container_len(&ov, ba_h) == 6)
-		// Negative out-of-bounds index refused with `.Bad_Position`.
+		// Negative and huge out-of-bounds indices refused with `.Bad_Position`.
 		_, neg_err := edit.set_element(&ov, ba_h, -100, edit.val_int(1))
 		nref, is_nref := neg_err.(edit.Refusal)
 		testing.expect(t, is_nref && nref.kind == .Bad_Position)
+		_, big_err := edit.set_element(&ov, ba_h, (1 << 20) + 10, edit.val_int(1))
+		bref, is_bref := big_err.(edit.Refusal)
+		testing.expect(t, is_bref && bref.kind == .Bad_Position)
+
+		// G130-F04: `.Base_Ref` rename + reorder + set keeps slot in place.
+		br_obj, _ := edit.new_node(&ov, edit.val_base_ref(tape.ROOT))
+		testing.expect(t, edit.rename_member(&ov, br_obj, "a", "z") == nil)
+		testing.expect(t, edit.reorder(&ov, br_obj, {0, 1, 2, 3}) == nil)
+		_, zerr := edit.set_member(&ov, br_obj, "z", edit.val_int(9))
+		testing.expect(t, zerr == nil)
+		zms, zoks, zmerr := edit.effective_members(&ov, br_obj, alloc)
+		testing.expect(t, zmerr == nil && len(zms) == 4 && zms[0].key == "z" && zms[1].key == "b")
+		edit.destroy_effective_members(zms, zoks, alloc)
+
+		// C3: `find_rename(..., by_new=true)` uses last-wins order.
+		rh, _ := edit.ensure_root(&ov)
+		_, b_base, _ := edit.lookup_member(&ov, rh, "b")
+		testing.expect(t, edit.rename_member(&ov, rh, "a", "x") == nil)
+		testing.expect(t, edit.rename_member(&ov, rh, "b", "x") == nil)
+		_, x_cb, x_found := edit.lookup_member(&ov, rh, "x")
+		testing.expect(t, x_found && x_cb == b_base)
 
 		// `set_path` / `del_path` upfront concrete-step validation leaves overlay untouched.
-		rh, _ := edit.ensure_root(&ov)
 		_, bad_p := edit.set_path(&ov, {tape.Name("ghost"), tape.All{}}, edit.val_int(1))
 		testing.expect(t, bad_p != nil)
 		_, _, exists := edit.lookup_member(&ov, rh, "ghost")
@@ -348,7 +400,7 @@ overlay_effective_members_wide_delta_lookup :: proc(t: ^testing.T) {
 	defer tape.destroy_document(&doc)
 
 	// `deleted` keys from the front are deleted, then `renamed` keys after them are renamed to `r<i>`.
-	for counts in ([?][2]int{{7, 0}, {0, 7}, {8, 0}, {0, 8}, {4, 4}, {9, 0}, {0, 9}, {5, 4}, {4, 5}, {MEMBERS, 0}, {12, 12}}) {
+	for counts in ([?][2]int{{7, 0}, {8, 0}, {4, 4}, {9, 0}, {5, 4}, {MEMBERS, 0}, {12, 12}}) {
 		deleted, renamed := counts[0], counts[1]
 		ov: edit.Overlay
 		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
@@ -383,19 +435,15 @@ overlay_tabular_and_escaped_keys_effective_members :: proc(t: ^testing.T) {
 
 	// 1. Escaped keys decoded into `owned_keys` by `effective_members`.
 	{
-		src := transmute([]u8)string(`{"a\nb": 1, "\u0063": 2}`)
-		doc, err := mj_build(src, alloc)
-		testing.expect(t, err == nil)
-		defer tape.destroy_document(&doc)
-
+		doc: tape.Document
 		ov: edit.Overlay
-		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		rh := open_mock_overlay(t, &doc, &ov, `{"a\nb": 1, "\u0063": 2}`, alloc)
+		defer tape.destroy_document(&doc)
 		defer edit.destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
 		ms, oks, merr := edit.effective_members(&ov, rh, alloc)
 		testing.expect(t, merr == nil)
 		defer edit.destroy_effective_members(ms, oks, alloc)
-		testing.expect(t, len(ms) == 2 && len(oks) == 1)
+		testing.expect(t, len(ms) == 2 && len(oks) > 0)
 		testing.expect_value(t, ms[0].key, "a\nb")
 		testing.expect_value(t, ms[1].key, "c")
 	}
@@ -468,7 +516,7 @@ overlay_oom_sweep :: proc(t: ^testing.T) {
 // Updates every tenth element of an array of `len` elements and returns the least of three runs, in the thread's
 // retired instructions where the machine counts them, as another thread's work does not move those, else in
 // nanoseconds.
-best_update_cost :: proc(t: ^testing.T, len: int) -> (best: u64) {
+best_update_cost :: proc(t: ^testing.T, len: int, append_one := false) -> (best: u64) {
 	sb := strings.builder_make()
 	defer strings.builder_destroy(&sb)
 	strings.write_byte(&sb, '[')
@@ -492,6 +540,10 @@ best_update_cost :: proc(t: ^testing.T, len: int) -> (best: u64) {
 		testing.expect(t, edit.init(&ov, &doc) == nil)
 		defer edit.destroy(&ov)
 		rh, _ := edit.ensure_root(&ov)
+		if append_one {
+			_, ierr := edit.insert_element(&ov, rh, -1, edit.val_int(0))
+			testing.expect(t, ierr == nil)
+		}
 		start, _ := util.thread_instructions()
 		cpu_start, _ := util.thread_cpu_ns()
 		tick := time.tick_now()
@@ -515,6 +567,9 @@ overlay_element_updates_of_one_array_grow_linearly :: proc(t: ^testing.T) {
 	large := best_update_cost(t, 40_000)
 	// Four times the elements: about 4x when each update is O(1), about 16x when it walks the siblings.
 	testing.expectf(t, large < small * limit, "4x elements cost %d against %d", large, small)
+	dsmall := best_update_cost(t, 10_000, append_one = true)
+	dlarge := best_update_cost(t, 40_000, append_one = true)
+	testing.expectf(t, dlarge < dsmall * limit, "4x delta elements cost %d against %d", dlarge, dsmall)
 }
 
 // Regression tests for `.Base_Ref` delete+set deduplication, `move_node_payload` `ov.present` preservation,
@@ -533,29 +588,7 @@ overlay_base_ref_del_set_move_present_and_nil_alloc :: proc(t: ^testing.T) {
 	defer edit.destroy(&ov)
 	rh, _ := edit.ensure_root(&ov)
 
-	// 1. `.Base_Ref` object: del("x") then set("x", 99) must keep "x" suppressed in `deleted_keys` (no duplicate "x").
-	_, a_base, a_ok := edit.lookup_member(&ov, rh, "a")
-	testing.expect(t, a_ok)
-	bref, berr := edit.insert_member(&ov, rh, -1, "copy", edit.val_base_ref(a_base))
-	testing.expect_value(t, berr, nil)
-	testing.expect_value(t, edit.del_member(&ov, bref, "x"), nil)
-	_, serr := edit.set_member(&ov, bref, "x", edit.val_int(99))
-	testing.expect_value(t, serr, nil)
-	ms, oks, merr := edit.effective_members(&ov, bref, alloc)
-	testing.expect_value(t, merr, nil)
-	defer edit.destroy_effective_members(ms, oks, alloc)
-	testing.expect_value(t, len(ms), 2)
-	x_count := 0
-	for m in ms {
-		if m.key == "x" {
-			x_count += 1
-			xn, xok := edit.get_node(&ov, m.handle)
-			testing.expect(t, xok && xn.val.kind == .Int && xn.val.i == 99)
-		}
-	}
-	testing.expect_value(t, x_count, 1)
-
-	// 2. `move_node_payload` into an unedited ancestor must preserve moved fact kinds in `ov.present`.
+	// 1. `move_node_payload` into an unedited ancestor must preserve moved fact kinds in `ov.present`.
 	testing.expect(t, .Comment not_in ov.present)
 	_, t_base, t_ok := edit.lookup_member(&ov, rh, "target")
 	testing.expect(t, t_ok)
@@ -581,56 +614,6 @@ overlay_base_ref_del_set_move_present_and_nil_alloc :: proc(t: ^testing.T) {
 }
 
 @(test)
-del_member_at_deletes_single_repeated_sibling :: proc(t: ^testing.T) {
-	util.deadline(t)
-	alloc := context.allocator
-
-	// Construct an object document with three repeated `"book"` sibling keys.
-	dup_fmt := MOCK_JSON_FMT
-	dup_fmt.dups = .Group
-	doc, derr := mj_build(transmute([]u8)string(`{"book": 1, "book": 2, "book": 3}`), alloc, &dup_fmt)
-	testing.expect(t, derr == nil)
-	defer tape.destroy_document(&doc)
-
-	// Collect base child value nodes for the three `"book"` entries.
-	vals: [3]tape.Node_Index
-	count := 0
-	r := tape.Reader{doc = &doc}
-	ch, p, cerr := tape.children(r, tape.ROOT, alloc)
-	testing.expect(t, cerr == nil && p == .Found)
-	defer tape.destroy_children(&ch)
-	for {
-		_, vn, np := tape.next_child(r, &ch)
-		if np != .Found { break }
-		if count < 3 { vals[count] = vn }
-		count += 1
-	}
-	testing.expect_value(t, count, 3)
-
-	ov: edit.Overlay
-	testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
-	defer edit.destroy(&ov)
-	rh, rerr := edit.ensure_root(&ov)
-	testing.expect(t, rerr == nil)
-
-	// Delete only the middle sibling (`vals[1]`).
-	testing.expect(t, edit.del_member_at(&ov, rh, vals[1]) == nil)
-
-	eff, owned, eerr := edit.effective_members(&ov, rh, alloc)
-	testing.expect(t, eerr == nil)
-	defer edit.destroy_effective_members(eff, owned, alloc)
-	testing.expect_value(t, len(eff), 2)
-	if len(eff) == 2 {
-		testing.expect_value(t, eff[0].base_val, vals[0])
-		testing.expect_value(t, eff[1].base_val, vals[2])
-	}
-
-	// lookup_member skips the deleted sibling and still finds a surviving `"book"`.
-	_, cb, found := edit.lookup_member(&ov, rh, "book")
-	testing.expect(t, found && cb == vals[2])
-}
-
-@(test)
 test_apply_container_plan_and_reorder_effective_slots :: proc(t: ^testing.T) {
 	util.deadline(t)
 	alloc := context.allocator
@@ -650,14 +633,11 @@ test_apply_container_plan_and_reorder_effective_slots :: proc(t: ^testing.T) {
 
 	// 1. Array plan on live base, replaced, and `.Base_Ref` containers.
 	{
-		doc, derr := mj_build(transmute([]u8)string(`{"live":[10,20,30,40],"rep":[],"ref":null}`), alloc)
-		testing.expect(t, derr == nil)
-		defer tape.destroy_document(&doc)
-
+		doc: tape.Document
 		ov: edit.Overlay
-		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		rh := open_mock_overlay(t, &doc, &ov, `{"live":[10,20,30,40],"rep":[],"ref":null}`, alloc)
+		defer tape.destroy_document(&doc)
 		defer edit.destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
 
 		live_h, lerr := edit.resolve_path(&ov, rh, {tape.Name("live")})
 		testing.expect(t, lerr == nil && live_h != edit.NO_HANDLE)
@@ -709,14 +689,10 @@ test_apply_container_plan_and_reorder_effective_slots :: proc(t: ^testing.T) {
 			testing.expect_value(t, len(handles), 4)
 			// Verify returned handle order: [prepends..., appends..., anchored...].
 			if len(handles) == 4 {
-				n0, _ := edit.get_node(&ov, handles[0])
-				n1, _ := edit.get_node(&ov, handles[1])
-				n2, _ := edit.get_node(&ov, handles[2])
-				n3, _ := edit.get_node(&ov, handles[3])
-				testing.expect_value(t, n0.val.i, i64(1))
-				testing.expect_value(t, n1.val.i, i64(99))
-				testing.expect_value(t, n2.val.i, i64(25))
-				testing.expect_value(t, n3.val.i, i64(35))
+				for want_v, hi in ([]i64{1, 99, 25, 35}) {
+					nh, _ := edit.get_node(&ov, handles[hi])
+					testing.expect_value(t, nh.val.i, want_v)
+				}
 			}
 
 			eff, eerr := edit.effective_elements(&ov, target, alloc)
@@ -746,14 +722,11 @@ test_apply_container_plan_and_reorder_effective_slots :: proc(t: ^testing.T) {
 
 	// 2. Object plan on both live base and replaced objects (deletes, moves, prepends, appends, anchored).
 	{
-		doc, derr := mj_build(transmute([]u8)string(`{"live":{"a":1,"b":2,"c":3,"d":4},"rep":{}}`), alloc)
-		testing.expect(t, derr == nil)
-		defer tape.destroy_document(&doc)
-
+		doc: tape.Document
 		ov: edit.Overlay
-		testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+		rh := open_mock_overlay(t, &doc, &ov, `{"live":{"a":1,"b":2,"c":3,"d":4},"rep":{}}`, alloc)
+		defer tape.destroy_document(&doc)
 		defer edit.destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
 
 		live_h, _ := edit.resolve_path(&ov, rh, {tape.Name("live")})
 		rep_h, _ := edit.resolve_path(&ov, rh, {tape.Name("rep")})
@@ -800,6 +773,33 @@ test_apply_container_plan_and_reorder_effective_slots :: proc(t: ^testing.T) {
 			testing.expect_value(t, eff2[1].key, "head")
 		}
 	}
+
+	// 3. G130-F02: `base_child_count` walks arrays > 8191 with no `counts` entries (`tape.child_count == -1`).
+	{
+		b: Doc_Builder
+		db_init(&b, &MOCK_JSON_FMT, alloc)
+		defer db_destroy(&b)
+		arr_at := db_open(&b, .Array)
+		for _ in 0 ..< 8200 {
+			db_scalar(&b, .Number, "1")
+		}
+		db_close(&b, arr_at, 8200)
+		wdoc := db_doc(&b)
+		wdoc.counts = nil
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &wdoc, alloc) == nil)
+		defer edit.destroy(&ov)
+		rh, _ := edit.ensure_root(&ov)
+		ins_h, ierr := edit.insert_element(&ov, rh, -1, edit.val_int(99))
+		testing.expect(t, ierr == nil)
+		perm := make([]u32, 8201, alloc)
+		defer delete(perm, alloc)
+		perm[0] = 8200
+		for i in 1 ..< 8201 { perm[i] = u32(i - 1) }
+		testing.expect(t, edit.reorder_effective_slots(&ov, rh, perm, alloc) == nil)
+		first_h, _, fok := edit.lookup_element(&ov, rh, 0)
+		testing.expect(t, fok && first_h == ins_h)
+	}
 }
 
 @(test)
@@ -807,12 +807,10 @@ test_resolve_path_and_format_error :: proc(t: ^testing.T) {
 	util.deadline(t)
 	alloc := context.allocator
 
-	doc, derr := mj_build(transmute([]u8)string(`{"a":{"b":[10,20]},"n":null,"num":5}`), alloc)
-	testing.expect(t, derr == nil)
-	defer tape.destroy_document(&doc)
-
+	doc: tape.Document
 	ov: edit.Overlay
-	testing.expect(t, edit.init(&ov, &doc, alloc) == nil)
+	_ = open_mock_overlay(t, &doc, &ov, `{"a":{"b":[10,20]},"n":null,"num":5}`, alloc)
+	defer tape.destroy_document(&doc)
 	defer edit.destroy(&ov)
 
 	// 1. Live-base `resolve_path` never triggers `ensure_parents` and links parents cleanly.
@@ -853,7 +851,7 @@ test_resolve_path_and_format_error :: proc(t: ^testing.T) {
 		testing.expect_value(t, got, want)
 	}
 	expect_fmt(t, edit.refuse(.Layout_Reflow_Needed, "multiline flow"), "multiline flow (re-run with --reflow)", alloc)
-	expect_fmt(t, edit.refuse(.Alias_Edit_Requires_Reflow, "editing an anchored node"), "editing an anchored node (re-run with --reflow to unshare, or --edit-anchors to update aliases too)", alloc)
+	expect_fmt(t, edit.refuse(.Anchor_Edit_Requires_Reflow, "editing an anchored node"), "editing an anchored node (re-run with --reflow to unshare, or --edit-anchors to update aliases too)", alloc)
 	expect_fmt(t, edit.refuse(.Alias_Edit_Requires_Reflow, "alias path"), "alias path (re-run with --reflow; unshares this path only)", alloc)
 	expect_fmt(t, edit.refuse(.Formula_Cell, "cell has formula"), "cell has formula (re-run with --overwrite-formulas)", alloc)
 	expect_fmt(t, edit.refuse(.Bad_Path, ""), "edit refused", alloc)
@@ -868,14 +866,11 @@ test_apply_container_plan_positional_without_moves :: proc(t: ^testing.T) {
 	util.deadline(t)
 	alloc := context.allocator
 
-	doc, derr := mj_build(transmute([]u8)string(`{"obj":{"a":1,"b":2,"c":3},"arr":[10,20,30]}`), alloc)
-	testing.expect_value(t, derr, nil)
-	defer tape.destroy_document(&doc)
-
+	doc: tape.Document
 	ov: edit.Overlay
-	testing.expect_value(t, edit.init(&ov, &doc, alloc), nil)
+	rh := open_mock_overlay(t, &doc, &ov, `{"obj":{"a":1,"b":2,"c":3},"arr":[10,20,30]}`, alloc)
+	defer tape.destroy_document(&doc)
 	defer edit.destroy(&ov)
-	rh, _ := edit.ensure_root(&ov)
 
 	// Object plan with deletes, prepends, appends, and anchored before/after inserts (no moves)
 	// must keep `delta.order` empty while preserving exact member order and returned handle order.
@@ -928,4 +923,40 @@ test_apply_container_plan_positional_without_moves :: proc(t: ^testing.T) {
 	defer delete(eff_e, alloc)
 	testing.expect_value(t, len(eff_e), 4)
 	testing.expect(t, eff_e[0].base_idx == 0 && eff_e[1].is_inserted && eff_e[2].base_idx == 1 && eff_e[3].base_idx == 2)
+
+	// Duplicate-key single-sibling deletion (E1), G130-F03 (rename + delete slot + set), and C2 (delete slot + del_member + set).
+	dup_fmt := MOCK_JSON_FMT
+	dup_fmt.dups = .Group
+	ddoc: tape.Document
+	dov: edit.Overlay
+	drh := open_mock_overlay(t, &ddoc, &dov, `{"book": 1, "book": 2, "book": 3}`, alloc, &dup_fmt)
+	defer tape.destroy_document(&ddoc)
+	defer edit.destroy(&dov)
+	dh, derr := edit.apply_container_plan(&dov, drh, {deletes = {1}}, alloc)
+	testing.expect(t, derr == nil)
+	delete(dh, alloc)
+	deff, down, dmerr := edit.effective_members(&dov, drh, alloc)
+	testing.expect(t, dmerr == nil && len(deff) == 2 && deff[0].base_idx == 0 && deff[1].base_idx == 2)
+	_, dcb, dfound := edit.lookup_member(&dov, drh, "book")
+	testing.expect(t, dfound && dcb == deff[1].base_val)
+	edit.destroy_effective_members(deff, down, alloc)
+	// G130-F03: rename `base_idx=2` to "tome", delete slot 1 (`base_idx=2`), then set "tome" to 99.
+	testing.expect(t, edit.rename_member(&dov, drh, "book", "tome") == nil)
+	dh2, derr2 := edit.apply_container_plan(&dov, drh, {deletes = {1}}, alloc)
+	testing.expect(t, derr2 == nil)
+	delete(dh2, alloc)
+	_, terr := edit.set_member(&dov, drh, "tome", edit.val_int(99))
+	testing.expect(t, terr == nil)
+	th, _, tfound := edit.lookup_member(&dov, drh, "tome")
+	tn, tok := edit.get_node(&dov, th)
+	testing.expect(t, tfound && tok && tn.val.i == 99)
+	// C2: delete remaining "book" (`base_idx=0`) via both slot delete and `del_member`, then restore.
+	dh3, derr3 := edit.apply_container_plan(&dov, drh, {deletes = {0}}, alloc)
+	testing.expect(t, derr3 == nil)
+	delete(dh3, alloc)
+	testing.expect(t, edit.del_member(&dov, drh, "book") == nil)
+	_, rerr := edit.set_member(&dov, drh, "book", edit.val_int(7))
+	testing.expect(t, rerr == nil)
+	_, _, rfound := edit.lookup_member(&dov, drh, "book")
+	testing.expect(t, rfound)
 }

@@ -166,22 +166,21 @@ pre_check_overlay :: proc(ov: ^Overlay) -> Edit_Error {
 	doc := ov.base
 	if ov.has_structural && ov.unlinked_parents { edit.ensure_linked(ov) or_return }
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in edit.dynamic_iter_next(&it) {
+	for n, _ in handle_map.dynamic_iterate(&it) {
 		if !n.has_edits { continue }
 		v, bv := n.base, edit.node_base_container(n)
 		if v != tape.NO_NODE && (n.state == .Replaced || len(n.facts) > 0) {
-			if is_constructed_node(doc, v) { return edit.refuse(.Invalid_Result, "cannot edit node implied, moved or copied by tree construction", v) }
-			if is_split_text(doc, v) { return edit.refuse(.Invalid_Result, "cannot edit text split across tags", v) }
+			if is_constructed_node(doc, v) { return edit.refuse(.Invalid_Result, "cannot edit node implied, moved or copied by tree construction") }
+			if is_split_text(doc, v) { return edit.refuse(.Invalid_Result, "cannot edit text split across tags") }
 		}
 		if bv != tape.NO_NODE && n.delta != nil { check_delta_edits(doc, bv, n.delta, ov.allocator) or_return }
 		for f in n.facts {
 			if f.deleted { continue }
-			err_node := bv if bv != tape.NO_NODE else v
 			#partial switch f.kind {
 			case .Comment, .Comment_Inline, .Comment_Foot:
-				for b in f.values { if !holds_comment(b) { return edit.refuse(.Fact_No_Place, "invalid HTML comment body", err_node) } }
+				for b in f.values { if !holds_comment(b) { return edit.refuse(.Fact_No_Place, "invalid HTML comment body") } }
 			case .Attribute:
-				if !html_attr_name_ok(doc, bv, f.attr) { return edit.refuse(.Bad_Name, "invalid HTML attribute name", err_node) }
+				if !html_attr_name_ok(doc, bv, f.attr) { return edit.refuse(.Bad_Name, "invalid HTML attribute name") }
 			}
 		}
 		if n.state == .Replaced { check_replaced_subtree(ov, n) or_return }
@@ -191,12 +190,12 @@ pre_check_overlay :: proc(ov: ^Overlay) -> Edit_Error {
 
 @(private = "file")
 check_delta_edits :: proc(doc: ^tape.Document, container: tape.Node_Index, d: ^edit.Container_Delta, allocator: runtime.Allocator) -> Edit_Error {
-	children := markup.collect_children_pairs(doc, container, allocator) or_return
+	children := collect_children_pairs(doc, container, allocator) or_return
 	defer delete(children, allocator)
 	if len(d.order) > 0 {
 		for ch in children {
-			if is_constructed_node(doc, ch.v) { return edit.refuse(.Invalid_Result, "cannot reorder container with constructed element", container) }
-			if tape.is_text_key(doc.nodes[ch.k]) { return edit.refuse(.Layout_Reflow_Needed, "cannot reorder container holding #text", container) }
+			if is_constructed_node(doc, ch.v) { return edit.refuse(.Invalid_Result, "cannot reorder container with constructed element") }
+			if tape.is_text_key(doc.nodes[ch.k]) { return edit.refuse(.Layout_Reflow_Needed, "cannot reorder container holding #text") }
 		}
 	}
 	has_ins_text := false
@@ -204,10 +203,10 @@ check_delta_edits :: proc(doc: ^tape.Document, container: tape.Node_Index, d: ^e
 		if ins.key == tape.TEXT_KEY {
 			has_ins_text = true
 		} else if !is_html_name(ins.key) {
-			return edit.refuse(.Bad_Name, "invalid HTML element name", container)
+			return edit.refuse(.Bad_Name, "invalid HTML element name")
 		}
 		target := container if len(children) == 0 else children[ins.at if ins.at >= 0 && ins.at < len(children) else len(children) - 1].v
-		if is_constructed_node(doc, target) { return edit.refuse(.Invalid_Result, "cannot insert beside constructed element", container) }
+		if is_constructed_node(doc, target) { return edit.refuse(.Invalid_Result, "cannot insert beside constructed element") }
 	}
 	has_del_text := false
 	for dk in d.deleted_keys {
@@ -222,24 +221,24 @@ check_delta_edits :: proc(doc: ^tape.Document, container: tape.Node_Index, d: ^e
 			if tape.is_text_key(doc.nodes[ch.k]) {
 				text_runs += 1
 				if text_runs > 1 {
-					return edit.refuse(.Text_Markup, "cannot replace multiple #text runs with a single #text member", container)
+					return edit.refuse(.Text_Markup, "cannot replace multiple #text runs with a single #text member")
 				}
 			}
 		}
 	}
 	buf: [256]u8 = ---
-	check_match :: proc(doc: ^tape.Document, children: []markup.Child_Pair, want: string, buf: []u8, msg: string, allocator: runtime.Allocator) -> Edit_Error {
+	check_match :: proc(doc: ^tape.Document, children: []Child_Pair, want: string, buf: []u8, msg: string, allocator: runtime.Allocator) -> Edit_Error {
 		for ch in children {
 			ck, owned := key_name_temp(doc, ch.k, buf, allocator)
 			matched := ck == want
 			if owned { delete(ck, allocator) }
-			if matched && is_constructed_node(doc, ch.v) { return edit.refuse(.Invalid_Result, msg, ch.v) }
+			if matched && is_constructed_node(doc, ch.v) { return edit.refuse(.Invalid_Result, msg) }
 		}
 		return nil
 	}
 	for dk in d.deleted_keys { check_match(doc, children, dk, buf[:], "cannot delete constructed element", allocator) or_return }
 	for r in d.renamed_members {
-		if r.new_key != tape.TEXT_KEY && !is_html_name(r.new_key) { return edit.refuse(.Bad_Name, "invalid HTML element name", container) }
+		if r.new_key != tape.TEXT_KEY && !is_html_name(r.new_key) { return edit.refuse(.Bad_Name, "invalid HTML element name") }
 		check_match(doc, children, r.old_key, buf[:], "cannot rename constructed element", allocator) or_return
 	}
 	return nil
@@ -255,7 +254,7 @@ check_replaced_subtree :: proc(ov: ^Overlay, root_n: ^edit.Edit_Node) -> Edit_Er
 		if !ok || n.state != .Replaced { continue }
 		if n.val.kind == .Object {
 			for m in n.members {
-				if m.key != tape.TEXT_KEY && !is_html_name(m.key) { return edit.refuse(.Bad_Name, "invalid HTML element name", n.base) }
+				if m.key != tape.TEXT_KEY && !is_html_name(m.key) { return edit.refuse(.Bad_Name, "invalid HTML element name") }
 				append(&stack, m.value) or_return
 			}
 		} else if n.val.kind == .Array {
@@ -398,7 +397,7 @@ html_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tap
 	if has_n && n.state == .Replaced {
 		if n.val.kind == .Raw {
 			if enclosing_raw && strings.contains_any(n.val.text, "<&" if is_raw_name(ename) else "<") {
-				return edit.refuse(.Text_Markup, "rawtext element cannot contain markup", bn_for_ctx)
+				return edit.refuse(.Text_Markup, "rawtext element cannot contain markup")
 			}
 			append(out, n.val.text) or_return
 			return nil
@@ -428,7 +427,7 @@ html_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tap
 		kname := tape.span_bytes(&tmp_doc, nd.lo, nd.n)
 		if string(kname) != tape.TEXT_KEY && !is_html_name(string(kname)) {
 			fi := foreign_of(raw_data(kname), u32(len(kname)))
-			if !(fi > 0 && FOREIGN_NAMES[fi].name == string(kname)) { return edit.refuse(.Bad_Name, "invalid HTML element name", bn_for_ctx) }
+			if !(fi > 0 && FOREIGN_NAMES[fi].name == string(kname)) { return edit.refuse(.Bad_Name, "invalid HTML element name") }
 		}
 	}
 
@@ -442,12 +441,12 @@ html_spell_content :: proc(data: rawptr, ov: ^Overlay, h: Handle, base_node: tap
 	if strings.has_prefix(s, "<_>") && strings.has_suffix(s, "</_>") { s = s[3 : len(s) - 4] }
 	if ename != "" && len(s) > 0 {
 		frag, ferr := build_fragment(transmute([]u8)s, {context_name = ename, context_namespace = enclosing_ns}, build_opts, sc_alloc)
-		if ferr != nil { return edit.refuse(.Unspellable_Value, "value cannot read back in target HTML element", bn_for_ctx) }
+		if ferr != nil { return edit.refuse(.Unspellable_Value, "value cannot read back in target HTML element") }
 		defer tape.destroy(&frag)
 		again, aerr := write_unverified(&frag, {}, sc_alloc)
-		if aerr != nil { return edit.refuse(.Unspellable_Value, "value does not round-trip in target HTML element", bn_for_ctx) }
+		if aerr != nil { return edit.refuse(.Unspellable_Value, "value does not round-trip in target HTML element") }
 		defer delete(again, sc_alloc)
-		if string(again) != s { return edit.refuse(.Unspellable_Value, "value reads back as different HTML elements in target context", bn_for_ctx) }
+		if string(again) != s { return edit.refuse(.Unspellable_Value, "value reads back as different HTML elements in target context") }
 	}
 	append(out, s) or_return
 	return nil

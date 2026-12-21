@@ -60,7 +60,7 @@ pattern_matches :: proc(c: ^Regex_Cache, pat, text: string, fail_open := false) 
 		if serr.kind != .None { return fail_open }
 		c.re_scratch, c.has_re_sc = sc, true
 	}
-	matched, serr := regex.search(&entry.re, text, 0, nil, &c.re_scratch, rules.REGEX_STEP_LIMIT)
+	matched, serr := regex.search(&entry.re, text, 0, nil, &c.re_scratch, regex.STEP_LIMIT)
 	return fail_open if serr.kind != .None else matched
 }
 
@@ -68,7 +68,7 @@ pattern_matches :: proc(c: ^Regex_Cache, pat, text: string, fail_open := false) 
 @(private, require_results)
 is_false_node :: proc "contextless" (d: ^rules.Description, id: rules.Node_Index) -> bool {
 	if id < 0 || int(id) >= len(d.nodes) { return false }
-	end, _ := rules.ref_end(d, id)
+	end := rules.ref_end(d, id)
 	return end >= 0 && int(end) < len(d.nodes) && d.nodes[end].kinds == {}
 }
 

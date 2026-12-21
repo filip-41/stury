@@ -162,7 +162,7 @@ parser_init :: proc(
 	p.masks.at = NO_BLOCK
 	p.max_depth = depth if depth != 0 else tape.DEFAULT_DEPTH
 	p.limit = expansion if expansion != 0 else min(tape.default_expansion(u64(len(src))), YAML_DEFAULT_MAX_EXPANSION)
-	p.mem_limit = mem_limit if mem_limit != 0 else tape.DEFAULT_MAX_DECOMP_BYTES
+	p.mem_limit = tape.effective_decomp_limit({memory = mem_limit})
 	p.merge_keys = merge_keys
 	p.emit_slow = merge_keys
 	p.allow_complex_keys = allow_complex_keys

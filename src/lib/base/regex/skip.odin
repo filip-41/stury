@@ -80,7 +80,7 @@ Search_Opt :: struct {
 	lead:               kernel.Byte_Set, // `set` as the kernel scans for it, filled in when kind == .Map
 	teddy:              ^Teddy, // filled in when kind == .Teddy
 }
-#assert(size_of(int) != 8 || size_of(Search_Opt) == 160)
+#assert(size_of(int) != 8 || size_of(Search_Opt) == (160 when ODIN_ARCH != .arm64 && !kernel.NO_SIMD else 144))
 #assert(size_of(int) != 8 || offset_of(Search_Opt, dist_min) == 64)
 #assert(size_of(int) != 8 || offset_of(Search_Opt, lead) == 96)
 
@@ -169,17 +169,12 @@ skip_exact :: #force_no_inline proc "contextless" (haystack, needle: string) -> 
 	return kernel.index_bytes(transmute([]u8)haystack, transmute([]u8)needle)
 }
 
-// Like `skip_exact`, but when `budget != nil` bounds scanned bytes and exact-prefix verification comparisons against
-// the caller's step limit (1 step per `SKIP_BYTES_PER_STEP` byte operations) and sets `budget.exceeded` on exhaustion.
+// Like `skip_exact`, bounding scanned bytes and exact-prefix verification comparisons against the caller's step
+// limit (1 step per `SKIP_BYTES_PER_STEP` byte operations) and setting `budget.exceeded` on exhaustion.
+// Callers guarantee `budget != nil` and `len(needle) > 0`.
 @(cold, require_results)
 skip_exact_budget :: #force_no_inline proc "contextless" (haystack, needle: string, budget: ^Step_Budget) -> int {
-	if budget == nil {
-		return skip_exact(haystack, needle)
-	}
 	nlen := len(needle)
-	if nlen == 0 {
-		return 0
-	}
 	if nlen > len(haystack) {
 		return -1
 	}
@@ -246,20 +241,21 @@ skip_head :: #force_inline proc "contextless" (h: ^Search_Opt, s: string, at: in
 			return at + k if k >= 0 else -1
 		}
 		return next_head_byte(h, s, at) if h.kind == .Map else at
-	}
-	switch h.kind {
-	case .Exact:
-		k := skip_exact(s[at:], h.exact) if budget == nil else skip_exact_budget(s[at:], h.exact, budget)
-		return at + k if k >= 0 else -1
-	case .Teddy:
-		k := skip_teddy(h.teddy, s[at:]) if budget == nil else skip_teddy_budget(h.teddy, s[at:], budget)
-		return at + k if k >= 0 else -1
-	case .Map:
-		return next_head_byte(h, s, at)
-	case .None:
+	} else {
+		switch h.kind {
+		case .Exact:
+			k := skip_exact(s[at:], h.exact) if budget == nil else skip_exact_budget(s[at:], h.exact, budget)
+			return at + k if k >= 0 else -1
+		case .Teddy:
+			k := skip_teddy(h.teddy, s[at:]) if budget == nil else skip_teddy_budget(h.teddy, s[at:], budget)
+			return at + k if k >= 0 else -1
+		case .Map:
+			return next_head_byte(h, s, at)
+		case .None:
+			return at
+		}
 		return at
 	}
-	return at
 }
 
 // Computes the starts onig_search tries from `start`: `first` to `last`. `limit` is how far a string or map that the
@@ -271,6 +267,7 @@ search_starts :: #force_no_inline proc "contextless" (
 	o: ^Search_Opt,
 	s: string,
 	start: int,
+	budget: ^Step_Budget = nil,
 ) -> (
 	first, last, limit, high: int,
 	ok: bool,
@@ -293,7 +290,7 @@ search_starts :: #force_no_inline proc "contextless" (
 		return first, last, limit, high, true
 	}
 	if o.dist_max == INFINITE_LEN {
-		return first, last, limit, high, next_window(o, s, first, limit, nil) >= 0
+		return first, last, limit, high, next_window(o, s, first, limit, nil, budget) >= 0
 	}
 	if len(s) - last >= o.dist_max {
 		limit = last + o.dist_max
@@ -301,11 +298,31 @@ search_starts :: #force_no_inline proc "contextless" (
 	return first, last, limit, -1, true
 }
 
+// The starts `search` tries from `at`, up to `end` in the window of starts it is in, up to `last` in all.
+Starts :: struct {
+	at, end, last, limit, high: int,
+	windowed:                   bool,
+}
+
+@(require_results)
+advance_window :: #force_inline proc "contextless" (st: ^Starts, o: ^Search_Opt, s: string, budget: ^Step_Budget = nil) -> bool {
+	if st.at > st.end {
+		if !st.windowed {
+			return false
+		}
+		if st.at = next_window(o, s, st.at, st.limit, &st.high, budget); st.at < 0 {
+			return false
+		}
+		st.end = min(st.high, st.last)
+	}
+	return true
+}
+
 // Oniguruma's forward_search: returns the next start at or past `at`, in a window of starts from low to high that a
 // string or map found at a bounded distance gives, and sets `high^` to that window's last start. Returns -1 when there
-// is none.
+// is none (or `budget` is exhausted).
 @(require_results)
-next_window :: #force_no_inline proc "contextless" (o: ^Search_Opt, s: string, at, limit: int, high: ^int) -> int {
+next_window :: #force_no_inline proc "contextless" (o: ^Search_Opt, s: string, at, limit: int, high: ^int, budget: ^Step_Budget = nil) -> int {
 	p := at
 	if o.dist_min != 0 {
 		if len(s) - p <= o.dist_min {
@@ -319,18 +336,33 @@ next_window :: #force_no_inline proc "contextless" (o: ^Search_Opt, s: string, a
 		return -1
 	}
 	if o.kind == .Exact {
-		if len(o.exact) == 0 {
-			return at
-		}
 		end := limit + min(len(s) - limit, len(o.exact) - 1)
-		k := skip_exact(s[p:end], o.exact)
+		k := skip_exact(s[p:end], o.exact) if budget == nil else skip_exact_budget(s[p:end], o.exact, budget)
 		if k < 0 {
 			return -1
 		}
 		p += k
-	} else {
+	} else if budget == nil {
 		p = next_head_byte(o, s[:limit], p)
 		if p < 0 {
+			return -1
+		}
+	} else {
+		max_work, work_ok := budget_max_work(budget)
+		if !work_ok {
+			return -1
+		}
+		rem := u64(limit - p)
+		scan_end := p + int(min(max_work, rem))
+		res := next_head_byte(o, s[:scan_end], p)
+		if res >= 0 {
+			charge_skip_bytes(budget, u64(res - p + 1))
+			if budget.exceeded {
+				return -1
+			}
+			p = res
+		} else {
+			charge_skip_bytes(budget, u64(scan_end - p))
 			return -1
 		}
 	}

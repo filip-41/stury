@@ -117,7 +117,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		raw_win := "<meta charset=\"windows-1252\"><p>caf\xe9 \x80</p>"
 		enc, ok := html.declared_encoding(transmute([]u8)raw_win)
 		testing.expect(t, ok && enc == .Windows_1252)
-		u8_src, _, owned, terr := encoding.transcode_to_utf8(transmute([]u8)raw_win, enc)
+		u8_src, _, owned, _, terr := encoding.transcode_to_utf8(transmute([]u8)raw_win, enc)
 		defer if owned { delete(u8_src) }
 		testing.expect_value(t, terr.kind, encoding.Error_Kind.None)
 		doc, herr := html.build(u8_src)

@@ -45,7 +45,7 @@ write_ods_zip :: proc(
 		append_str(&xml_buf, `xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2" `) or_return
 	}
 	if len(doc.facts) > 0 && .Link in doc.present {
-		append_str(&xml_buf, `xmlns:xlink="http://www.w3.org/1999/xlink" `) or_return
+		append_str(&xml_buf, `xmlns:xlink="` + tape.XLINK_NAMESPACE + `" `) or_return
 	}
 	append_str(&xml_buf, `office:version="1.2"><office:body><office:spreadsheet>`) or_return
 

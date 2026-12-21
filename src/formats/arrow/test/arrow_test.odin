@@ -103,7 +103,8 @@ arrow_stream_roundtrip_json :: proc(t: ^testing.T, docs: []^tape.Document, spec:
 	acc: ops_write.Columnar_Accum
 	arrow.schema_accum_init(&acc, context.allocator)
 	for d, i in docs {
-		testing.expectf(t, arrow.schema_accum_add(&acc, d, tape.ROOT), "%s prescan chunk %d", label, i, loc = loc)
+		ok, aerr := arrow.schema_accum_add(&acc, d, tape.ROOT)
+		testing.expectf(t, ok && aerr == nil, "%s prescan chunk %d err=%v", label, i, aerr, loc = loc)
 	}
 	schema := arrow.schema_accum_finish(&acc)
 	defer arrow.destroy_schema(&schema)
@@ -953,9 +954,10 @@ arrow_prescan_late_gone_nullable_and_destroy :: proc(t: ^testing.T) {
 
 	acc: ops_write.Columnar_Accum
 	arrow.schema_accum_init(&acc, context.allocator)
-	testing.expect(t, arrow.schema_accum_add(&acc, &d1, tape.ROOT))
-	testing.expect(t, arrow.schema_accum_add(&acc, &d2, tape.ROOT))
-	testing.expect(t, arrow.schema_accum_add(&acc, &d3, tape.ROOT))
+	for d in ([3]^tape.Document{&d1, &d2, &d3}) {
+		ok, aerr := arrow.schema_accum_add(&acc, d, tape.ROOT)
+		testing.expect(t, ok && aerr == nil)
+	}
 	schema := arrow.schema_accum_finish(&acc)
 	defer arrow.destroy_schema(&schema)
 	testing.expect_value(t, len(schema.fields), 3)
@@ -977,8 +979,10 @@ arrow_prescan_late_gone_nullable_and_destroy :: proc(t: ^testing.T) {
 	// Conflicting chunk abandons the prescan; destroy must be clean.
 	acc2: ops_write.Columnar_Accum
 	arrow.schema_accum_init(&acc2, context.allocator)
-	testing.expect(t, arrow.schema_accum_add(&acc2, &d1, tape.ROOT))
-	testing.expect(t, !arrow.schema_accum_add(&acc2, &dbad, tape.ROOT), "struct/int conflict must abandon prescan")
+	ok1, e_ok1 := arrow.schema_accum_add(&acc2, &d1, tape.ROOT)
+	testing.expect(t, ok1 && e_ok1 == nil)
+	ok2, e_ok2 := arrow.schema_accum_add(&acc2, &dbad, tape.ROOT)
+	testing.expect(t, !ok2 && e_ok2 == nil, "struct/int conflict must abandon prescan")
 	arrow.schema_accum_destroy(&acc2)
 }
 

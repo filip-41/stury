@@ -3,6 +3,7 @@ package yaml
 import "base:intrinsics"
 import "core:bytes"
 import "core:unicode/utf8"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -61,11 +62,10 @@ put_run_slow :: #force_no_inline proc(out: ^write.Out, n: int, c: u8) {
 
 @(private = "file")
 put_hex_escape :: proc(out: ^write.Out, prefix: string, code: u32, digits: int) {
-	hex := "0123456789abcdef"
 	put_str(out, prefix)
 	if digits <= 0 { return }
 	buf: [8]u8
-	for i := digits - 1; i >= 0; i -= 1 { buf[i] = hex[(code >> uint((digits - 1 - i) * 4)) & 0xF] }
+	for i := digits - 1; i >= 0; i -= 1 { buf[i] = spell.HEX_LOWER[(code >> uint((digits - 1 - i) * 4)) & 0xF] }
 	write.put(out, buf[:digits])
 }
 

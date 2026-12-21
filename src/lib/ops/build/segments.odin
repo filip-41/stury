@@ -49,7 +49,7 @@ segment_start :: proc(src: []u8, format: ^tape.Format, room: []tape.Node, first,
 	b := &s.b
 	b.doc = {src = src, format = format, nodes = room, facts = facts[:0], allocator = {refuse_blocks, nil}}
 	b.stack, b.facts, b.flags, b.closed, b.ctx, b.most = frames, facts, {.Borrowed}, tape.NO_NODE, context, max(u32)
-	if u64(len(room)) > u64(tape.NO_NODE) || first < 0 || nodes < 0 || first > len(room) - nodes || s.depth > 0 && (scratch < 0 || scratch + s.depth >= len(room)) {
+	if u64(len(room)) > u64(tape.NO_NODE) || first < 0 || nodes < 0 || first > len(room) - nodes || s.depth > 0 && (scratch < 0 || scratch >= len(room) - s.depth) {
 		b.err = .Out_Of_Memory
 		return
 	}
@@ -115,12 +115,9 @@ Open_Across :: struct {
 // found. When joined the document holds the rooms, else the rooms and the segments are left to the caller. `scratch`
 // backs transient join state (`open`).
 @(private, require_results)
-segments_join :: proc(segs: []Segment, room: []tape.Node, facts: []tape.Fact, root_close: u64, runner: ^tape.Runner, allocator, scratch: runtime.Allocator) -> (doc: tape.Document, joined: bool, err: runtime.Allocator_Error) {
-	if len(segs) == 0 {
-		return {}, false, nil
-	}
+segments_join :: proc(segs: []Segment, room: []tape.Node, facts: []tape.Fact, root_close: u64, runner: ^tape.Runner, allocator, scratch: runtime.Allocator, has_budget: bool) -> (doc: tape.Document, joined: bool) {
 	if allocator.procedure == nil || scratch.procedure == nil {
-		return {}, false, .Out_Of_Memory
+		return {}, false
 	}
 	// Each segment wrote at most its planned nodes, so `at <= sum(planned) < s.scratch` and compaction never clobbers
 	// any segment's scratch nodes in `room[s.scratch:]`.
@@ -145,18 +142,18 @@ segments_join :: proc(segs: []Segment, room: []tape.Node, facts: []tape.Fact, ro
 	defer delete(open)
 	counts: [dynamic]tape.Child_Count
 	counts.allocator = allocator
-	defer if err != nil || !joined {
+	defer if !joined {
 		delete(counts)
 	}
 	closed := tape.NO_NODE
 	for &s in segs {
 		if len(open) != s.depth {
-			return {}, false, nil
+			return {}, false
 		}
 		if s.depth > 0 {
 			for o, i in open[:s.depth] {
 				if nodes[o.node].kind != nodes[s.scratch + i].kind {
-					return {}, false, nil
+					return {}, false
 				}
 				s.seam[i] = o.node
 			}
@@ -167,8 +164,8 @@ segments_join :: proc(segs: []Segment, room: []tape.Node, facts: []tape.Fact, ro
 		}
 		for n in s.b.counts {
 			if s.depth == 0 || int(n.node) < s.scratch {
-				if err = try_append(&counts, tape.Child_Count{segment_place(&s, n.node), n.count}); err != nil {
-					return {}, false, err
+				if tape.try_append(&counts, tape.Child_Count{segment_place(&s, n.node), n.count}) != nil {
+					return {}, false
 				}
 			}
 		}
@@ -195,8 +192,8 @@ segments_join :: proc(segs: []Segment, room: []tape.Node, facts: []tape.Fact, ro
 			node.n = u32(s.at + int(u32(s.scratch + i) + sn.n - u32(s.first)) - int(o.node))
 			node.spelling = node.spelling & tape.CONTAINER_STYLE | u16(min(children, u64(tape.MAX_CHILDREN)))
 			if children >= u64(tape.MAX_CHILDREN) {
-				if err = try_append(&counts, tape.Child_Count{o.node, u32(children)}); err != nil {
-					return {}, false, err
+				if tape.try_append(&counts, tape.Child_Count{o.node, u32(children)}) != nil {
+					return {}, false
 				}
 			}
 			pop(&open)
@@ -204,7 +201,7 @@ segments_join :: proc(segs: []Segment, room: []tape.Node, facts: []tape.Fact, ro
 		// The levels open at the segment's end: the outer ones it left open, which gained its children, then its own.
 		levels := int(s.regs.c)
 		if levels < len(open) {
-			return {}, false, nil
+			return {}, false
 		}
 		end := int(builder_cursor(&s.b, s.regs))
 		for level in 0 ..< levels {
@@ -212,21 +209,21 @@ segments_join :: proc(segs: []Segment, room: []tape.Node, facts: []tape.Fact, ro
 			node := int(frame >> 32)
 			if level < len(open) {
 				if node != s.scratch + level {
-					return {}, false, nil
+					return {}, false
 				}
 				open[level].count += u64(u32(frame))
 			} else {
 				if node < s.first || node >= end {
-					return {}, false, nil
+					return {}, false
 				}
-				if err = try_append(&open, Open_Across{segment_place(&s, tape.Node_Index(node)), u64(u32(frame))}); err != nil {
-					return {}, false, err
+				if tape.try_append(&open, Open_Across{segment_place(&s, tape.Node_Index(node)), u64(u32(frame))}) != nil {
+					return {}, false
 				}
 			}
 		}
 	}
 	if len(open) != 0 {
-		return {}, false, nil
+		return {}, false
 	}
 	if len(counts) > 0 {
 		docbuf.sort_counts(counts[:])
@@ -235,22 +232,20 @@ segments_join :: proc(segs: []Segment, room: []tape.Node, facts: []tape.Fact, ro
 	} else {
 		delete(counts)
 	}
-	// Heap rooms stay whole unless unused space exceeds a quarter of what is kept, in which case resizing moves them
-	// to an exact block (a failed resize leaves the room whole).
-	doc.nodes = trim_resize(room, total, allocator) if len(room) - total > total / 4 else room[:total]
+	doc.nodes = trim_room(room, total, allocator, has_budget)
 	if fact == 0 {
 		if len(facts) > 0 {
 			delete(facts, allocator)
 		}
 		doc.facts = nil
 	} else {
-		doc.facts = trim_resize(facts, fact, allocator) if len(facts) - fact > fact / 4 else facts[:fact]
+		doc.facts = trim_room(facts, fact, allocator, has_budget)
 		c := Segment_Facts{segs = segs, doc = &doc}
-		fan_job(runner, len(c.segs), &c, segment_facts)
+		tape.fan_job(runner, len(c.segs), &c, segment_facts)
 		for s in segs {
 			doc.present += s.present
 		}
-		docbuf.sort_facts(doc.facts)
+		docbuf.sort_by_node(doc.facts, true)
 	}
 	joined = true
 	return
@@ -283,7 +278,6 @@ Segment_Facts :: struct {
 segment_facts :: proc(c: ^Segment_Facts, k: int) {
 	s := &c.segs[k]
 	if len(s.b.doc.facts) == 0 {
-		s.present = {}
 		return
 	}
 	facts := c.doc.facts[s.fact:][:len(s.b.doc.facts)]

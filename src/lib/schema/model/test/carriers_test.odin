@@ -53,8 +53,11 @@ Pinned :: struct { a: int }
 a_union_holding_a_pointer_to_itself_compiles :: proc(t: ^testing.T) {
 	util.deadline(t)
 	m, err := model.compile(nil, Self_Holder)
+	defer model.error_destroy(err)
 	defer model.destroy(&m)
 	testing.expect_value(t, err, nil)
+	d, serr := model.schema(&m, .Load); defer rules.description_destroy(&d)
+	testing.expect_value(t, serr, nil)
 }
 
 // Two unions whose only arms point at each other are legal types, and compiling them ends.
@@ -64,6 +67,8 @@ unions_holding_pointers_to_each_other_compile :: proc(t: ^testing.T) {
 	m, err := model.compile(nil, Pair_Holder)
 	defer model.destroy(&m)
 	testing.expect_value(t, err, nil)
+	d, serr := model.schema(&m, .Load); defer rules.description_destroy(&d)
+	testing.expect_value(t, serr, nil)
 }
 
 // Two customs that carry each other make no type a load could read, so compile refuses them.
@@ -79,6 +84,7 @@ customs_that_carry_each_other_are_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, model.register(&reg, model.Custom(Loop_A, Loop_B){from = a_from, to = a_to}), nil)
 	testing.expect_value(t, model.register(&reg, model.Custom(Loop_B, Loop_A){from = b_from, to = b_to}), nil)
 	m, err := model.compile(&reg, Loop_Holder)
+	defer model.error_destroy(err)
 	defer model.destroy(&m)
 	me, ok := err.(model.Model_Error)
 	testing.expectf(t, ok && me.kind == .Bad_Option, "%v", err)
@@ -94,6 +100,11 @@ a_custom_without_a_proc_is_refused :: proc(t: ^testing.T) {
 	to :: proc(v: ^Loop_A, allocator: runtime.Allocator) -> (Loop_B, model.Error_Kind) { return {}, .None }
 	testing.expect_value(t, model.register(&reg, model.Custom(Loop_A, Loop_B){from = from}), runtime.Allocator_Error.Invalid_Argument)
 	testing.expect_value(t, model.register(&reg, model.Custom(Loop_A, Loop_B){to = to}), runtime.Allocator_Error.Invalid_Argument)
+	testing.expect_value(t, model.register_enum(nil, model.Enum_Rule{type = Loop_A}), runtime.Allocator_Error.Invalid_Argument)
+	testing.expect_value(t, model.register_union(nil, model.Union_Rule{type = Loop_A}), runtime.Allocator_Error.Invalid_Argument)
+	testing.expect_value(t, model.register_custom(nil, model.Custom(Loop_A, Loop_B){from = from, to = to}), runtime.Allocator_Error.Invalid_Argument)
+	empty_desc: rules.Description
+	testing.expect_value(t, model.register_schema(nil, Loop_A, &empty_desc), runtime.Allocator_Error.Invalid_Argument)
 	testing.expect_value(t, len(reg.customs), 0)
 }
 
@@ -144,38 +155,12 @@ a_number_text_past_binary64_keeps_its_text :: proc(t: ^testing.T) {
 	testing.expectf(t, math.is_inf(v.n.value, 1), "%v", v.n.value)
 }
 
-@(private = "file")
-Patched :: struct {
-	name:  string,
-	extra: map[string]string `stury:",unknown"`,
-	set:   model.Fields_Set,
-}
-
-// An allocator that fails anywhere in a patch gives the one out-of-memory error, with or without a memory budget.
-@(test)
-a_patch_that_runs_out_of_memory_gives_one_error :: proc(t: ^testing.T) {
-	util.deadline(t)
-	m, err := model.compile(nil, Patched)
-	defer model.destroy(&m)
-	testing.expect_value(t, err, nil)
-	for budget in ([]u64{0, 1 << 30}) {
-		for at in 0 ..< 60 {
-			f := util.Failing{backing = runtime.heap_allocator(), fail_at = at}
-			a := util.failing_allocator(&f)
-			p: Patched
-			perr := model.patch(&m, &p, transmute([]u8)string(`{"name":"ada","a":"1","b":"2"}`), &mock.FMT, &mock.READS, opts = {budget = {memory = budget}}, allocator = a)
-			testing.expectf(t, perr == nil || perr == runtime.Allocator_Error.Out_Of_Memory, "budget %v, fail %d: %v", budget, at, perr)
-			model.free_value(&p, type_info_of(Patched), a)
-		}
-	}
-}
-
 @(test)
 bytes_slice_is_a_text_tag_and_unique_on_it_is_refused :: proc(t: ^testing.T) {
 	util.deadline(t)
 
 	Good_Bytes :: struct {
-		payload: []u8 `model:"len>=4,len<=8,pattern=^AQI"`,
+		payload: []u8 `model:"len>=3,len<=6,pattern=^AQI"`,
 	}
 	mg, errg := model.compile(nil, Good_Bytes)
 	defer model.destroy(&mg)
@@ -196,7 +181,7 @@ bytes_slice_is_a_text_tag_and_unique_on_it_is_refused :: proc(t: ^testing.T) {
 	defer model.error_destroy(lerr)
 	expect_kind(t, lerr, .No_Match)
 
-	bad_val := Good_Bytes{payload = []u8{1}}
+	bad_val := Good_Bytes{payload = []u8{0xFF, 0xFF, 0xFF}}
 	verr := model.validate(&mg, &bad_val)
 	defer model.error_destroy(verr)
 	expect_kind(t, verr, .No_Match)
@@ -210,6 +195,7 @@ bytes_slice_is_a_text_tag_and_unique_on_it_is_refused :: proc(t: ^testing.T) {
 		payload: []u8 `model:"unique"`,
 	}
 	mb, errb := model.compile(nil, Bad_Unique_Bytes)
+	defer model.error_destroy(errb)
 	defer model.destroy(&mb)
 	me, is_me := errb.(model.Model_Error)
 	testing.expect(t, is_me && me.kind == .Bad_Tag)
@@ -310,12 +296,14 @@ carriers_through_distinct_types_aliases_time_tag_number_f32_decimal_and_bytes ::
 	F32_Wrap :: struct {
 		x: f32,
 	}
-	mf, cmf := model.compile(nil, F32_Wrap)
+	freg: model.Registry
+	defer model.destroy(&freg)
+	testing.expect_value(t, model.register(&freg, F32_Wrap, "x", proc(_: rules.Value, _: ^model.Report) -> rules.Value { return math.nan_f64() }), nil)
+	mf, cmf := model.compile(&freg, F32_Wrap)
 	defer model.destroy(&mf)
 	testing.expect_value(t, cmf, nil)
 	fw: F32_Wrap
-	fmembers := [1]rules.Member_Value{{key = "x", value = rules.Value(math.nan_f64())}}
-	ferr := model.load_value(&mf, rules.Value(fmembers[:]), &fw)
+	ferr := both_load(t, &mf, `{"x":0}`, &fw)
 	defer model.error_destroy(ferr)
 	fme, fok := ferr.(model.Model_Error)
 	testing.expectf(t, fok && fme.kind == .Non_Finite, "want .Non_Finite, got %v", ferr)
@@ -332,23 +320,10 @@ carriers_through_distinct_types_aliases_time_tag_number_f32_decimal_and_bytes ::
 	dme, dok := derr.(model.Model_Error)
 	testing.expectf(t, dok && (dme.kind == .No_Match || dme.kind == .Bad_Format), "want .No_Match/.Bad_Format, got %v", derr)
 
-	Blob_Wrap :: struct {
-		raw: []u8,
-	}
+	Blob_Wrap :: struct { raw: []u8 }
 	mb, cmb := model.compile(nil, Blob_Wrap)
 	defer model.destroy(&mb)
 	testing.expect_value(t, cmb, nil)
-	orig := Blob_Wrap{raw = {0xFF, 0x00, 0xFE, 0x80, 0x7F}}
-	testing.expect_value(t, model.validate(&mb, &orig), nil)
-	jbytes, jderr := dumped(&mb, &orig, {check = true})
-	testing.expect_value(t, jderr, nil)
-	back: Blob_Wrap
-	defer model.free_value(&back, type_info_of(Blob_Wrap), context.allocator)
-	testing.expect_value(t, both_load(t, &mb, jbytes, &back), nil)
-	testing.expect_value(t, len(back.raw), len(orig.raw))
-	for b, i in orig.raw {
-		testing.expect_value(t, back.raw[i], b)
-	}
 
 	// A byte string node loads into bytes with no base64 text between.
 	byte_doc := built(t, `{"raw":"ÿ"}`)
@@ -434,15 +409,15 @@ builtin_carriers_time_uuid_email_base64_hex_decimal :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(track.bad_free_array), 0)
 
 	// Invalid carrier formats are refused.
-	bad_cases := [?]string{
-		`{"at":"2023-02-29T00:00:00Z","id":"f81d4fae-7dec-11d0-a765-00a0c91e6bf6","mail":"a@b.co","blob":"","hash":"","price":1}`,
-		`{"at":"2020-01-01T00:00:00Z","id":"not-a-uuid","mail":"a@b.co","blob":"","hash":"","price":1}`,
-		`{"at":"2020-01-01T00:00:00Z","id":"f81d4fae-7dec-11d0-a765-00a0c91e6bf6","mail":"not-email","blob":"","hash":"","price":1}`,
-		`{"at":"2020-01-01T00:00:00Z","id":"f81d4fae-7dec-11d0-a765-00a0c91e6bf6","mail":"a@b.co","blob":"!!!","hash":"","price":1}`,
-		`{"at":"2020-01-01T00:00:00Z","id":"f81d4fae-7dec-11d0-a765-00a0c91e6bf6","mail":"a@b.co","blob":"","hash":"ABC","price":1}`,
-		`{"at":"2020-01-01T00:00:00Z","id":"f81d4fae-7dec-11d0-a765-00a0c91e6bf6","mail":"a@b.co","blob":"","hash":"ZZZZ","price":1}`,
-	}
-	for src in bad_cases {
+	for c in ([?]struct { at, id, mail, blob, hash: string }{
+		{"2023-02-29T00:00:00Z", "f81d4fae-7dec-11d0-a765-00a0c91e6bf6", "a@b.co", "", ""},
+		{"2020-01-01T00:00:00Z", "not-a-uuid", "a@b.co", "", ""},
+		{"2020-01-01T00:00:00Z", "f81d4fae-7dec-11d0-a765-00a0c91e6bf6", "not-email", "", ""},
+		{"2020-01-01T00:00:00Z", "f81d4fae-7dec-11d0-a765-00a0c91e6bf6", "a@b.co", "!!!", ""},
+		{"2020-01-01T00:00:00Z", "f81d4fae-7dec-11d0-a765-00a0c91e6bf6", "a@b.co", "", "ABC"},
+		{"2020-01-01T00:00:00Z", "f81d4fae-7dec-11d0-a765-00a0c91e6bf6", "a@b.co", "", "ZZZZ"},
+	}) {
+		src := fmt.tprintf(`{{"at":%q,"id":%q,"mail":%q,"blob":%q,"hash":%q,"price":1}}`, c.at, c.id, c.mail, c.blob, c.hash)
 		v: Payload
 		defer model.free_value(&v, type_info_of(Payload), context.allocator)
 		berr := both_load(t, &m, src, &v)

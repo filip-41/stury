@@ -25,29 +25,67 @@ free_synthetic_doc :: proc(h: ^Checker, sdoc: ^tape.Document) {
 	delete(sdoc.nodes, h.scratch)
 	delete(sdoc.facts, h.scratch)
 	delete(sdoc.counts, h.scratch)
+	if sdoc.ext != nil { free(sdoc.ext, h.scratch) }
 	free(sdoc, h.scratch)
 }
 
 @(private)
 build_synthetic_array_doc :: proc(h: ^Checker, src_doc: ^tape.Document, vals: []tape.Node_Index) -> (res: ^tape.Document, ok: bool) {
-	total := 1
+	total := u64(1)
 	for v in vals {
 		vn := src_doc.nodes[v]
-		total += int(vn.n) if (vn.kind == .Object || vn.kind == .Array) else 1
+		total += u64(vn.n) if (vn.kind == .Object || vn.kind == .Array) else 1
+		if total > u64(max(u32)) || total > u64(max(int)) {
+			h.fatal = .Exceeded
+			return nil, false
+		}
 	}
-	nodes, nerr := make([]tape.Node, total, h.scratch)
+	nodes, nerr := make([]tape.Node, int(total), h.scratch)
+	if nerr != nil {
+		h.fatal = .No_Memory
+		return nil, false
+	}
 	sdoc, derr := new(tape.Document, h.scratch)
+	ext_copy: ^tape.Doc_Ext
+	eerr: runtime.Allocator_Error
+	if derr == nil && src_doc.ext != nil {
+		ext_copy, eerr = new(tape.Doc_Ext, h.scratch)
+	}
 	counts := make([dynamic]tape.Child_Count, h.scratch)
 	facts := make([dynamic]tape.Fact, h.scratch)
 	defer if !ok {
 		delete(facts)
 		delete(counts)
 		delete(nodes, h.scratch)
+		if ext_copy != nil { free(ext_copy, h.scratch) }
 		free(sdoc, h.scratch)
 	}
-	if nerr != nil || derr != nil {
+	if derr != nil || eerr != nil {
 		h.fatal = .No_Memory
 		return nil, false
+	}
+	if ext_copy != nil {
+		ext_copy^ = {
+			held         = src_doc.ext.held,
+			tag_numbers  = src_doc.ext.tag_numbers,
+			origin       = src_doc.ext.origin,
+			origin_spans = src_doc.ext.origin_spans,
+			sheet        = src_doc.ext.sheet,
+		}
+		switch f in src_doc.ext.format {
+		case tape.Tabular_Ext:
+			ext_copy.format = nil
+		case tape.Html_Ext:
+			hf := f
+			hf.ends = nil
+			ext_copy.format = hf
+		case tape.Markup_Ext:
+			mf := f
+			mf.scopes = nil
+			ext_copy.format = mf
+		case nil:
+			ext_copy.format = nil
+		}
 	}
 	sp := u16(len(vals))
 	if len(vals) >= int(tape.MAX_CHILDREN) {
@@ -57,20 +95,17 @@ build_synthetic_array_doc :: proc(h: ^Checker, src_doc: ^tape.Document, vals: []
 			return nil, false
 		}
 	}
-	nodes[0] = {lo = src_doc.nodes[vals[0]].lo if len(vals) > 0 else 0, n = u32(total), kind = .Array, role = .Value, spelling = sp}
+	nodes[0] = {lo = src_doc.nodes[vals[0]].lo, n = u32(total), kind = .Array, role = .Value, spelling = sp}
 	present: tape.Facts
 	pos := 1
+	ci := 0
 	for v in vals {
 		vn := src_doc.nodes[v]
 		sz := int(vn.n) if (vn.kind == .Object || vn.kind == .Array) else 1
 		copy(nodes[pos:][:sz], src_doc.nodes[v:][:sz])
 		v_end := v + tape.Node_Index(sz)
 		if len(src_doc.facts) > 0 {
-			lo, hi := 0, len(src_doc.facts)
-			for lo < hi {
-				mid := (lo + hi) / 2
-				if src_doc.facts[mid].node < v { lo = mid + 1 } else { hi = mid }
-			}
+			lo := tape.facts_from(src_doc.facts, v)
 			for fi := lo; fi < len(src_doc.facts) && src_doc.facts[fi].node < v_end; fi += 1 {
 				f := src_doc.facts[fi]
 				f.node = tape.Node_Index(pos) + (f.node - v)
@@ -81,17 +116,31 @@ build_synthetic_array_doc :: proc(h: ^Checker, src_doc: ^tape.Document, vals: []
 				}
 			}
 		}
-		for cc in src_doc.counts {
-			if cc.node >= v && cc.node < v_end {
+		if len(src_doc.counts) > 0 {
+			if ci > 0 && src_doc.counts[ci - 1].node >= v { ci = 0 }
+			for ci < len(src_doc.counts) && src_doc.counts[ci].node < v { ci += 1 }
+			for ci < len(src_doc.counts) && src_doc.counts[ci].node < v_end {
+				cc := src_doc.counts[ci]
 				if _, cerr := append(&counts, tape.Child_Count{node = tape.Node_Index(pos) + (cc.node - v), count = cc.count}); cerr != nil {
 					h.fatal = .No_Memory
 					return nil, false
 				}
+				ci += 1
 			}
 		}
 		pos += sz
 	}
-	sdoc^ = {src = src_doc.src, nodes = nodes, facts = facts[:], counts = counts[:], format = src_doc.format, ext = src_doc.ext, present = present}
+	sdoc^ = {
+		src       = src_doc.src,
+		nodes     = nodes,
+		facts     = facts[:],
+		counts    = counts[:],
+		format    = src_doc.format,
+		ext       = ext_copy,
+		present   = present,
+		flags     = src_doc.flags & {.Held, .Styles, .Dates, .Templates},
+		allocator = h.scratch,
+	}
 	return sdoc, true
 }
 
@@ -101,9 +150,14 @@ build_group_buckets :: proc($XML: bool, h: ^Checker, r: tape.Reader, cur_doc: ^t
 		kt:   tape.Token,
 		vals: [dynamic]tape.Node_Index,
 	}
+	Group_Key :: struct {
+		kind: tape.Kind,
+		text: string,
+	}
 	slots := make([dynamic]Slot, h.scratch)
 	owned_names := make([dynamic]string, h.scratch)
-	index := make(map[string]int, 8, h.scratch)
+	index: map[Group_Key]int
+	index.allocator = h.scratch
 	defer {
 		if !ok {
 			for &sl in slots {
@@ -135,21 +189,26 @@ build_group_buckets :: proc($XML: bool, h: ^Checker, r: tape.Reader, cur_doc: ^t
 		}
 		group_key := ks
 		when XML {
-			if h.is_xml && len(h.plan.target_ns) > 0 {
+			is_foreign := false
+			if h.is_xml {
 				if colon := strings.index_byte(ks, ':'); colon > 0 {
-					if uri, p := tape.namespace(cur_doc, vn); p == .Found && uri == h.plan.target_ns {
+					uri, p := tape.namespace(cur_doc, vn)
+					if p == .Found && len(h.plan.target_ns) > 0 && uri == h.plan.target_ns {
 						group_key = ks[colon + 1:]
+					} else if p == .Found && len(uri) > 0 {
+						is_foreign = true
 					}
 				}
 			}
-			if xml_cm_has_at(h, h.sp) {
+			if xml_cm_top(h, h.sp) != nil {
 				rep := xml_cm_doc_array_count(cur_doc, vn) if cur_doc.nodes[vn].kind == .Array else 1
-				if rep > 0 && xml_cm_step(h, h.sp, group_key, kt.lo, is_doc_raw = true, repeats = rep, doc = cur_doc, doc_node = vn) {
+				if rep > 0 && xml_cm_step(h, h.sp, group_key, kt.lo, is_doc_raw = true, repeats = rep, is_unknown = is_foreign, doc = cur_doc, doc_node = vn) {
 					return nil, false
 				}
 			}
 		}
-		if si, exists := index[group_key]; exists {
+		gk := Group_Key{kt.kind, group_key}
+		if si, exists := index[gk]; exists {
 			if _, aerr := append(&slots[si].vals, vn); aerr != nil {
 				h.fatal = .No_Memory
 				return nil, false
@@ -164,7 +223,7 @@ build_group_buckets :: proc($XML: bool, h: ^Checker, r: tape.Reader, cur_doc: ^t
 				h.fatal = .No_Memory
 				return nil, false
 			}
-			if _, merr := map_insert(&index, group_key, len(slots) - 1); merr != nil {
+			if _, merr := map_insert(&index, gk, len(slots) - 1); merr != nil {
 				h.fatal = .No_Memory
 				return nil, false
 			}

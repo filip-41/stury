@@ -385,7 +385,11 @@ load_shared_aux :: proc(
 			if b.doc.partial == nil && len(b.doc.nodes) > 0 && b.doc.format != nil && .Attribute in b.doc.format.facts {
 				if aerr := engine.materialize_attrs(&b.doc, alloc); aerr != nil {
 					engine.destroy_aux_set(&aux_set)
-					fmt.wprintln(stderr_w, "stury: error: out of memory")
+					if _, is_oom := aerr.(runtime.Allocator_Error); is_oom {
+						fmt.wprintln(stderr_w, "stury: error: out of memory")
+					} else {
+						fmt.wprintln(stderr_w, "stury: error: invalid attribute text")
+					}
 					return EXIT_RUNTIME
 				}
 			}

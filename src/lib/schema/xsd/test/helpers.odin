@@ -116,17 +116,17 @@ expect_json :: proc(t: ^testing.T, c: ^Compiled, text: string, want: bool, loc :
 	testing.expectf(t, rd.valid == want, "json doc %s: valid=%v (%v), want %v", text, rd.valid, rd.err.kind, want, loc = loc)
 }
 
-expect_xml :: proc(t: ^testing.T, c: ^Compiled, text: string, want: bool, infer := false, arrays_schema := false, loc := #caller_location) {
+expect_xml :: proc(t: ^testing.T, c: ^Compiled, text: string, want: bool, infer := false, arrays_schema := false, allocator := context.allocator, loc := #caller_location) {
 	src := transmute([]u8)text
 	if !arrays_schema {
 		xopts := tape.Xml_Options{infer = infer}
-		rs := xml.check(src, &c.plan, opts = {format = xopts})
+		rs := xml.check(src, &c.plan, opts = {format = xopts}, allocator = allocator)
 		testing.expectf(t, rs.valid == want, "xml stream %s: valid=%v (%v), want %v", text, rs.valid, rs.err.kind, want, loc = loc)
 		check.result_destroy(&rs)
 	}
 	opts := tape.Options{}
 	if infer { opts.format = tape.Xml_Options{infer = true} }
-	doc, berr := xml.build(src, .Xml, opts)
+	doc, berr := xml.build(src, .Xml, opts, allocator)
 	if !testing.expectf(t, berr == nil, "xml build %s: %v", text, berr, loc = loc) { return }
 	defer tape.destroy_document(&doc)
 	check_dups := tape.Duplicates.Default
@@ -135,7 +135,7 @@ expect_xml :: proc(t: ^testing.T, c: ^Compiled, text: string, want: bool, infer 
 		if !testing.expectf(t, nerr == nil, "apply_xml_arrays %s: %v", text, nerr, loc = loc) { return }
 		check_dups = .All
 	}
-	rd := check.check_document(&doc, &c.plan, {dups = check_dups})
+	rd := check.check_document(&doc, &c.plan, {dups = check_dups}, nil, allocator)
 	defer check.result_destroy(&rd)
 	testing.expectf(t, rd.valid == want, "xml doc %s: valid=%v (%v), want %v", text, rd.valid, rd.err.kind, want, loc = loc)
 }
@@ -153,12 +153,16 @@ xml_normalized_json :: proc(t: ^testing.T, c: ^Compiled, text: string, infer := 
 	return string(out)
 }
 
-expect_pattern :: proc(t: ^testing.T, pat: string, ok_vals, bad_vals: []string, loc := #caller_location) {
-	src := strings.concatenate({
-		`<?xml version="1.0"?><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="v"><xs:simpleType><xs:restriction base="xs:string"><xs:pattern value="`,
+wrap_pattern_xsd :: proc(pat: string) -> string {
+	return strings.concatenate({
+		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="v"><xs:simpleType><xs:restriction base="xs:string"><xs:pattern value="`,
 		pat,
 		`"/></xs:restriction></xs:simpleType></xs:element></xs:schema>`,
 	})
+}
+
+expect_pattern :: proc(t: ^testing.T, pat: string, ok_vals, bad_vals: []string, loc := #caller_location) {
+	src := wrap_pattern_xsd(pat)
 	defer delete(src)
 	c := must_compile_xsd(t, src, loc = loc)
 	defer destroy(c)
@@ -167,11 +171,7 @@ expect_pattern :: proc(t: ^testing.T, pat: string, ok_vals, bad_vals: []string, 
 }
 
 expect_pattern_error :: proc(t: ^testing.T, pat: string, want: xsd.Error_Kind, loc := #caller_location) {
-	src := strings.concatenate({
-		`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="v"><xs:simpleType><xs:restriction base="xs:string"><xs:pattern value="`,
-		pat,
-		`"/></xs:restriction></xs:simpleType></xs:element></xs:schema>`,
-	})
+	src := wrap_pattern_xsd(pat)
 	defer delete(src)
 	e := xsd_compile_error(t, src, loc = loc)
 	testing.expectf(t, e.kind == want, "pattern %q: got %v, want %v", pat, e.kind, want, loc = loc)

@@ -15,7 +15,7 @@ checker_step_capture :: #force_no_inline proc "contextless" (h: ^Checker, s: hoo
 	if !done { return s, .Next }
 	cap_slot := h.pool.captures[h.capture_depth - 1]
 	saved_b := cap_slot.saved_b
-	in_factored := cap_slot.for_factor || cap_slot.for_arr_elem
+	in_factored := cap_slot.mode != .Held
 	passed := capture_finish(h)
 	if h.fatal != .None { return s, .Stop }
 	restored := hook.Regs{s.a, saved_b, s.c}
@@ -27,7 +27,32 @@ checker_step_capture :: #force_no_inline proc "contextless" (h: ^Checker, s: hoo
 		h.failed = true
 		if can_stop_early(h) { return restored, .Stop }
 	}
-	return restored if in_factored else after_value(h, restored), .Next
+	return restored if in_factored else after_value(restored), .Next
+}
+
+@(private = "file")
+start_capture_and_feed :: proc(h: ^Checker, s: hook.Regs, t: tape.Token, owner: ^Record, mode := Capture_Mode.Held, fm: ^Factor_Member = nil) -> (hook.Regs, hook.Action) {
+	if !capture_start(h, owner, t.lo, s.b, mode = mode, fm = fm) { return s, .Stop }
+	if _, ok := capture_feed(h, t); !ok { return s, .Stop }
+	return {s.a, u64(uintptr(&DEAD_RECORD)), s.c}, .Next
+}
+
+@(private = "file")
+xml_drop_pending :: #force_inline proc(h: ^Checker) {
+	xml_clear_pending_attrs(h)
+	xml_pop_ns(h)
+}
+
+@(private = "file")
+doom_factored :: proc(h: ^Checker, fo: ^Factored_Open) {
+	fo.failed = fo.factor.all_parts
+	fail_doomed_factored(h, fo)
+}
+
+@(private = "file")
+open_container_maybe_xml :: #force_inline proc(h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record, is_choice: bool, count_keys := false) -> (hook.Regs, hook.Action) {
+	if h.xml_active { return open_container_xml(h, s, t, r, is_choice = is_choice, count_keys = count_keys) }
+	return open_container(h, s, t, r, is_choice = is_choice, count_keys = count_keys)
 }
 
 @(private)
@@ -69,13 +94,13 @@ on_key_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 	context = h.ctx^
 	s := s
 	top_flags := h.frames[h.sp - 1].flags
-	if .Xml_Check in top_flags { xml_clear_pending_before_key(h) }
+	if .Xml_Check in top_flags { xml_reset_pending(h, skip_next = false, pop_ns = true) }
+	key_str, owned, ok := token_key_text(h, t)
+	if !ok {
+		h.fatal = .No_Memory
+		return s, .Stop
+	}
 	if .Is_Group_Array in top_flags {
-		key_str, owned, ok := token_key_text(h, t)
-		if !ok {
-			h.fatal = .No_Memory
-			return s, .Stop
-		}
 		same := key_str == h.frames[h.sp - 1].key_name
 		colon := -1
 		if !same && .Xml_Check in top_flags {
@@ -92,20 +117,17 @@ on_key_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 			if owned { delete(key_str, h.scratch) }
 			return s, .Next
 		}
-		if owned { delete(key_str, h.scratch) }
 		act: hook.Action
-		s, act = close_group_array(h, s, t.lo)
-		if act == .Stop || h.fatal != .None { return s, .Stop }
+		s, act = close_group_array(h, s)
+		if act == .Stop || h.fatal != .None {
+			if owned { delete(key_str, h.scratch) }
+			return s, .Stop
+		}
 	}
 	f := &h.frames[h.sp - 1]
 	if .Key_Owned in f.flags {
 		delete(f.key_name, h.scratch)
 		f.flags -= {.Key_Owned}
-	}
-	key_str, owned, ok := token_key_text(h, t)
-	if !ok {
-		h.fatal = .No_Memory
-		return s, .Stop
 	}
 	if .Is_Factored in f.flags {
 		fo := factored_at(h, h.nf - 1)
@@ -128,13 +150,7 @@ on_key_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 			if h.fatal == .None && !h.need_reread { fail_doomed_factored(h, fo) }
 			return s, .Stop
 		}
-		if skip {
-			if h.dups != .Refuse {
-				if .Xml_Check in f.flags { xml_set_skip_attrs(h) }
-				return s, .Skip
-			}
-			return {s.a, u64(uintptr(&h.plan.records[h.plan.nothing])), s.c}, .Next
-		}
+		if skip { return skip_key_action(h, f, s) }
 		return s, .Next
 	}
 	if .In_Seq in f.flags && !flush_sequential(h, f, s.b) {
@@ -154,7 +170,7 @@ on_key_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 	if idx >= 0 {
 		return on_key_named(h, s, t, f, owner, m, idx, key_str)
 	}
-	return on_key_unnamed_cold(h, s, t, f, owner, m, key_str, owned)
+	return on_key_unnamed_cold(h, s, t, f, owner, key_str, owned)
 }
 
 @(private, cold)
@@ -164,8 +180,7 @@ on_value_xml_wc_resolve :: #force_no_inline proc "contextless" (h: ^Checker, at:
 	if !wc_ok {
 		h.failed = true
 		if h.fatal != .None || can_stop_early(h) {
-			xml_clear_pending_attrs(h)
-			xml_pop_ns(h)
+			xml_drop_pending(h)
 			return nil, true
 		}
 		return nil, false
@@ -179,8 +194,7 @@ on_value_xml_pre :: #force_no_inline proc "contextless" (h: ^Checker, r: ^Record
 	if !xml_check_pending_ns(h, t.lo) {
 		h.failed = true
 		if h.fatal != .None || can_stop_early(h) {
-			xml_clear_pending_attrs(h)
-			xml_pop_ns(h)
+			xml_drop_pending(h)
 			return true
 		}
 	}
@@ -189,8 +203,7 @@ on_value_xml_pre :: #force_no_inline proc "contextless" (h: ^Checker, r: ^Record
 			if !xml_validate_pending_attrs(h, r, h.plan.attr_blocks[r.meta] - 1, t.lo, parent_b) {
 				h.failed = true
 				if h.fatal != .None || can_stop_early(h) {
-					xml_clear_pending_attrs(h)
-					xml_pop_ns(h)
+					xml_drop_pending(h)
 					return true
 				}
 			}
@@ -242,21 +255,18 @@ on_value_xml :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, 
 @(private, cold)
 fail_disjoint_arm :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, orig_owner, cur_owner: ^Record) -> (hook.Regs, hook.Action) #no_bounds_check {
 	context = h.ctx^
-	if h.xml_active {
-		xml_clear_pending_attrs(h)
-		xml_pop_ns(h)
-	}
+	if h.xml_active { xml_drop_pending(h) }
 	u := &h.plan.uses[cur_owner.meta]
-	kw := u.applies[0].keyword if len(u.applies) > 0 else "anyOf"
+	kw := "oneOf" if (len(u.applies) > 0 && u.applies[0].kind == .One) else "anyOf"
 	alt_site := u.site if cur_owner.meta != orig_owner.meta else nil
 	record_first_failure(h, .No_Arm, t.lo, kw, "", orig_owner, alt_site = alt_site)
 	h.failed = true
 	if can_stop_early(h) { return s, .Stop }
 	if h.dups != .Refuse {
 		h.skip_end = true
-		return after_value(h, s), .Skip
+		return after_value(s), .Skip
 	}
-	return open_container(h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = false)
+	return open_container_maybe_xml(h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = false)
 }
 
 @(private)
@@ -277,20 +287,16 @@ on_value_factored_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Chec
 		if xml_has_pending_wc(h) {
 			wc_ok, wc_rec := xml_check_pending_wc(h, t.lo)
 			if !wc_ok {
-				xml_clear_pending_attrs(h)
-				xml_pop_ns(h)
-				fo.failed = fo.factor.all_parts
-				fail_doomed_factored(h, fo)
+				xml_drop_pending(h)
+				doom_factored(h, fo)
 				return s, .Stop
 			}
 			if wc_rec != nil {
 				if t.kind != .Object && t.kind != .Array {
 					if .Has_Attrs in wc_rec.fast_flags {
 						if !xml_validate_pending_attrs(h, wc_rec, h.plan.attr_blocks[wc_rec.meta] - 1, t.lo, s.b) {
-							xml_clear_pending_attrs(h)
-							xml_pop_ns(h)
-							fo.failed = fo.factor.all_parts
-							fail_doomed_factored(h, fo)
+							xml_drop_pending(h)
+							doom_factored(h, fo)
 							return s, .Stop
 						}
 					}
@@ -299,8 +305,7 @@ on_value_factored_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Chec
 					xml_pop_ns(h)
 					if h.fatal != .None { return s, .Stop }
 					if !sok {
-						fo.failed = fo.factor.all_parts
-						fail_doomed_factored(h, fo)
+						doom_factored(h, fo)
 						return s, .Stop
 					}
 					return s, .Next
@@ -309,10 +314,8 @@ on_value_factored_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Chec
 			}
 		}
 		if !xml_check_pending_ns(h, t.lo) {
-			xml_clear_pending_attrs(h)
-			xml_pop_ns(h)
-			fo.failed = fo.factor.all_parts
-			fail_doomed_factored(h, fo)
+			xml_drop_pending(h)
+			doom_factored(h, fo)
 			return s, .Stop
 		}
 	}
@@ -320,10 +323,7 @@ on_value_factored_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Chec
 	if is_arr { h.frames[h.sp - 1].count += 1 }
 	if t.kind != .Object && t.kind != .Array {
 		doomed := factored_arr_scalar(h, fo, t) if is_arr else factored_scalar(h, fo, t)
-		when XML {
-			xml_clear_pending_attrs(h)
-			xml_pop_ns(h)
-		}
+		when XML { xml_drop_pending(h) }
 		if h.fatal != .None { return s, .Stop }
 		if doomed {
 			fail_doomed_factored(h, fo)
@@ -339,16 +339,16 @@ on_value_factored_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Chec
 		choice_rec, use_fork, skip, doomed = factored_container(h, fo, t)
 	}
 	if h.fatal != .None {
-		when XML { xml_clear_pending_attrs(h); xml_pop_ns(h) }
+		when XML { xml_drop_pending(h) }
 		return s, .Stop
 	}
 	if doomed {
-		when XML { xml_clear_pending_attrs(h); xml_pop_ns(h) }
+		when XML { xml_drop_pending(h) }
 		fail_doomed_factored(h, fo)
 		return s, .Stop
 	}
 	if skip {
-		when XML { xml_clear_pending_attrs(h); xml_pop_ns(h) }
+		when XML { xml_drop_pending(h) }
 		if h.dups != .Refuse {
 			h.skip_end = true
 			return s, .Skip
@@ -356,29 +356,26 @@ on_value_factored_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Chec
 		return open_container_impl(XML, h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = false)
 	}
 	if for_elem || use_fork {
-		if !capture_start(h, fo.owner, t.lo, s.b, for_factor = !for_elem, fm = fo.active_member, for_arr_elem = for_elem) {
-			return s, .Stop
-		}
-		if _, ok := capture_feed(h, t); !ok { return s, .Stop }
-		return {s.a, u64(uintptr(&DEAD_RECORD)), s.c}, .Next
+		return start_capture_and_feed(h, s, t, fo.owner, mode = .Arr_Elem if for_elem else .Factor, fm = fo.active_member)
 	}
 	count_keys := fm_has_count_leaves(h.plan, fo.active_member, t.kind == .Object)
-	if fo.collect_errors || need_closing_choice_sink(h, fo) { choice_sink_enter_open(h, fo, h.nf - 1) }
+	if fo.collect_errors || need_closing_choice_sink(h, fo) {
+		choice_sink_enter_open(h, fo, h.nf - 1)
+		if h.fatal != .None { return s, .Stop }
+	}
 	return open_container_impl(XML, h, s, t, choice_rec, is_choice = true, count_keys = count_keys)
 }
 
 @(private = "file")
 try_open_factored :: proc($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record, is_choice: bool) -> (out: hook.Regs, act: hook.Action, opened: bool) {
-	u := &h.plan.uses[r.meta]
-	if .Factored in r.flags && !h.no_factor && !h.judge_dups {
-		if fac := factor_for_token(u, t.kind); fac != nil {
+	if factor_active(h, r, t.kind) {
+		fac := factor_for_token(&h.plan.uses[r.meta], t.kind)
 			when XML {
 				speculative_xml := h.plan.has_xml_ids && (is_choice || !fac.direct_errors || xml_in_speculative_scope(h))
 				if speculative_xml {
 					xml_staged_push_sp(h, h.sp)
 					if h.fatal != .None {
-						xml_clear_pending_attrs(h)
-						xml_pop_ns(h)
+						xml_drop_pending(h)
 						return s, .Stop, true
 					}
 				}
@@ -438,7 +435,6 @@ try_open_factored :: proc($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token, 
 				return s, .Stop, true
 			}
 		}
-	}
 	return s, .Next, false
 }
 
@@ -462,20 +458,15 @@ on_value_held_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker,
 	if out, act, opened := try_open_factored(XML, h, s, t, r, false); opened { return out, act }
 	if t.kind != .Object && t.kind != .Array {
 		passed := eval_held_scalar(h, r, t)
-		when XML {
-			xml_clear_pending_attrs(h)
-			xml_pop_ns(h)
-		}
+		when XML { xml_drop_pending(h) }
 		if !passed {
 			h.failed = true
 			if can_stop_early(h) { return s, .Stop }
 		}
 		if h.fatal != .None { return s, .Stop }
-		return after_value(h, s), .Next
+		return after_value(s), .Next
 	}
-	if !capture_start(h, r, t.lo, s.b) { return s, .Stop }
-	if _, ok := capture_feed(h, t); !ok { return s, .Stop }
-	return {s.a, u64(uintptr(&DEAD_RECORD)), s.c}, .Next
+	return start_capture_and_feed(h, s, t, r)
 }
 
 @(private, cold)
@@ -502,9 +493,7 @@ open_choice_held_cold_impl :: #force_inline proc "contextless" ($XML: bool, h: ^
 		choice_sink_restore_fo(h, outer_fo)
 		outer_fo.choice_sink_entered = false
 	}
-	if !capture_start(h, r, t.lo, s.b, for_factor = true, fm = outer_fo.active_member) { return s, .Stop }
-	if _, ok := capture_feed(h, t); !ok { return s, .Stop }
-	return {s.a, u64(uintptr(&DEAD_RECORD)), s.c}, .Next
+	return start_capture_and_feed(h, s, t, r, mode = .Factor, fm = outer_fo.active_member)
 }
 
 @(private, cold)
@@ -525,20 +514,14 @@ open_container_type_err :: #force_no_inline proc "contextless" (h: ^Checker, s: 
 		if saved_fm != nil {
 			fo = factored_at(h, h.nf - 1)
 			fo.active_member, fo.active_choice, fo.active_closing = saved_fm, -1, -1
-			out: hook.Regs
-			act: hook.Action
-			if h.xml_active {
-				out, act = open_container_xml(h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = true, count_keys = true)
-			} else {
-				out, act = open_container(h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = true, count_keys = true)
-			}
+			out, act := open_container_maybe_xml(h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = true, count_keys = true)
 			return out, act, true
 		}
 		if h.dups != .Refuse {
 			h.skip_end = true
 			return s, .Skip, true
 		}
-		out, act := open_container(h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = false)
+		out, act := open_container_maybe_xml(h, s, t, &h.plan.records[h.plan.nothing - 1], is_choice = false)
 		return out, act, true
 	} else if can_stop_early(h) {
 		return s, .Stop, true

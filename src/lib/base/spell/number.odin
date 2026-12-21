@@ -54,6 +54,18 @@ Number_Lex :: struct {
 	has_exp, ok:          bool,
 }
 
+// Parses named non-finite float spellings (`NaN`, `±NaN`, `Inf`, `±Inf`, `Infinity`, `±Infinity`).
+@(require_results)
+number_nonfinite :: proc "contextless" (s: string) -> (n: Number, ok: bool) {
+	switch s {
+	case "NaN", "+NaN":                          return {bits = 0x7FF8_0000_0000_0000, kind = .Float}, true
+	case "-NaN":                                 return {bits = 0xFFF8_0000_0000_0000, kind = .Float}, true
+	case "Inf", "+Inf", "Infinity", "+Infinity": return {bits = 0x7FF0_0000_0000_0000, kind = .Float}, true
+	case "-Inf", "-Infinity":                    return {bits = 0xFFF0_0000_0000_0000, kind = .Float}, true
+	}
+	return {}, false
+}
+
 // Parses `src[lo:hi]` under RFC 8259's number grammar.
 @(require_results)
 number_strict :: proc "contextless" (src: []u8, lo, hi: u64) -> (Number, bool) {
@@ -294,7 +306,7 @@ skip_sign :: #force_inline proc "contextless" (base: [^]u8, lo: u64) -> (p: u64,
 	return lo + u64(neg), neg
 }
 
-@(private, require_results)
+@(private = "file", require_results)
 integer_number :: #force_inline proc "contextless" (mag: u64, neg: bool) -> (Number, bool) {
 	if neg {
 		if mag <= u64(1) << 63 {
@@ -308,6 +320,19 @@ integer_number :: #force_inline proc "contextless" (mag: u64, neg: bool) -> (Num
 	return {}, false
 }
 
+// Returns the canonical spelling ("NaN", "Infinity", "-Infinity") for non-finite `f`, or "" if finite.
+@(require_results)
+nonfinite_f64 :: proc "contextless" (f: f64) -> string {
+	bits := transmute(u64)f
+	if (bits & 0x7FF0_0000_0000_0000) != 0x7FF0_0000_0000_0000 {
+		return ""
+	}
+	if (bits & 0x000F_FFFF_FFFF_FFFF) != 0 {
+		return "NaN"
+	}
+	return "-Infinity" if (bits >> 63) != 0 else "Infinity"
+}
+
 // `strconv.parse_f64` does not allocate, so a default context is safe here.
 @(private = "file", cold, require_results)
 parse_f64_cold :: proc "contextless" (s: string) -> (f64, bool) {
@@ -317,9 +342,9 @@ parse_f64_cold :: proc "contextless" (s: string) -> (f64, bool) {
 
 @(private = "file", cold, require_results)
 long_number :: #force_no_inline proc "contextless" (src: []u8, lo, hi: u64, n: Number_Lex) -> Number {
-	order, any_nonzero := decimal_order(src, n)
+	order := decimal_order(src, n)
 	switch {
-	case !any_nonzero, order <= UNDERFLOW_ORDER:
+	case order <= UNDERFLOW_ORDER:
 		return {u64(n.neg) << 63, .Float}
 	case order >= OVERFLOW_ORDER, n.int_digits + n.frac_digits > MAX_NUMBER_DIGITS:
 		return {0, .Wide}
@@ -331,20 +356,20 @@ long_number :: #force_no_inline proc "contextless" (src: []u8, lo, hi: u64, n: N
 	return {transmute(u64)v, .Float}
 }
 
-// Returns `k` such that `|value|` is in `[10^(k-1), 10^k)`, and whether any digit is non-zero.
+// Returns `k` such that `|value|` is in `[10^(k-1), 10^k)`, or `UNDERFLOW_ORDER` if all digits are zero.
 @(private = "file", require_results)
-decimal_order :: proc "contextless" (src: []u8, n: Number_Lex) -> (order: i64, any_nonzero: bool) #no_bounds_check {
+decimal_order :: proc "contextless" (src: []u8, n: Number_Lex) -> i64 #no_bounds_check {
 	for i in 0 ..< n.int_digits {
 		if src[n.int_at + i] != '0' {
-			return i64(n.int_digits - i) + n.exp, true
+			return i64(n.int_digits - i) + n.exp
 		}
 	}
 	for i in 0 ..< n.frac_digits {
 		if src[n.frac_at + i] != '0' {
-			return n.exp - i64(i), true
+			return n.exp - i64(i)
 		}
 	}
-	return 0, false
+	return UNDERFLOW_ORDER
 }
 
 // Strips leading zeros from an integer string and normalizes `-0` to `(false, "0")`.
@@ -391,9 +416,9 @@ wide_double :: #force_no_inline proc "contextless" (text: []u8) -> f64 {
 	n := lex_decimal(text, 0, u64(len(text)), true)
 	if n.ok {
 		sign := u64(n.neg) << 63
-		order, any_nonzero := decimal_order(text, n)
+		order := decimal_order(text, n)
 		switch {
-		case !any_nonzero, order <= UNDERFLOW_ORDER:
+		case order <= UNDERFLOW_ORDER:
 			return transmute(f64)sign
 		case order >= OVERFLOW_ORDER:
 			return transmute(f64)(F64_INF_BITS | sign)

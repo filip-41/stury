@@ -230,7 +230,7 @@ def multi_folds(onig, full, folds):
     agree = jq(".[] as [$f, $c, $p, $q] | ($f | test($p)) and ($c | test($q))", checks)
     assert all(agree), [c for (_, c, _, _), ok in zip(checks, agree) if not ok]
     canon = {c: f for c, _, f in folds}
-    return [(c, [canon.get(x, x) for x in f] + [0] * (3 - len(f))) for c, f in multi]
+    return [(c, [canon.get(x, x) for x in f] + [0] * (3 - len(f))) for c, f in multi if canon.get(c, c) == c]
 
 
 # The characters of each \p{...} spelling Node's RegExp takes under "u", as SCAN gives them.

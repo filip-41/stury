@@ -15,24 +15,19 @@ Error_Kind :: enum u8 {
 
 Failures :: bit_set[Error_Kind; u64]
 
-// `multipleOf`: `whole` is `exact` when that is a whole number from 1 to `max(i64)`, else 0.
-@(private)
-Divisor :: struct {
-	exact: Decimal,
-	set:   bool,
-	whole: i64,
-}
+@(private = "file")
+NON_TRIVIAL_FLAGS :: Leaf_Flags{.Has_Enum, .Xsd_Calendar, .Xsd_Decimal, .Xml_Id, .Xml_Idref}
 
 Bound :: struct {
 	set, exclusive, whole: bool,
 	int:                   i64,
-	exact:                 Decimal,
+	exact:                 spell.Decimal,
 }
 
 // Compiled scalar/container leaf rules. `minimum.exact`, `maximum.exact`, and `multiple_of` hold interior slices
 // into cloned strings in `allocator` alongside `pattern` and `enum_keys`; callers supply a plan arena (there is no
 // `leaf_destroy`).
-// `.Fast` invariant: `!multiple_of.set && .Has_Enum not_in flags && .Xsd_Calendar not_in flags && (!minimum.set || minimum.whole) && (!maximum.set || maximum.whole)`,
+// `.Fast` invariant: `!multiple_of.set && flags & NON_TRIVIAL_FLAGS == {} && (!minimum.set || minimum.whole) && (!maximum.set || maximum.whole)`,
 // allowing callers to evaluate `i64` bounds without formatting or parsing decimal text.
 Leaf_Flag :: enum u8 {
 	Integer_Spelled,
@@ -67,7 +62,7 @@ Leaf :: struct {
 	min_items, max_items:     u64,
 	min_members, max_members: u64,
 	minimum, maximum:         Bound,
-	multiple_of:              Divisor,
+	multiple_of:              Bound,
 }
 
 when size_of(int) == 8 {
@@ -79,8 +74,9 @@ when size_of(int) == 8 {
 
 Programs :: map[string]^regex.Regex
 
-// The program of `expression`, compiled once per `programs`. With no `automaton`, a caller that searches many texts
-// builds it with `regex.build_automaton`.
+// The program of `expression`, compiled once per `programs`. `expression` is stored uncloned as the map key and
+// must outlive `programs` (map-insert OOM only drops cache deduplication). With no `automaton`, a caller that
+// searches many texts builds it with `regex.build_automaton`.
 @(require_results)
 program_of :: proc(programs: ^Programs, expression: string, allocator: runtime.Allocator, scratch := context.allocator, automaton := true) -> (re: ^regex.Regex, err: regex.Error) {
 	if programs != nil {
@@ -103,20 +99,24 @@ program_of :: proc(programs: ^Programs, expression: string, allocator: runtime.A
 @(require_results)
 merged :: proc(n: ^Node, edge: Rules) -> (r: Rules, refused: string) {
 	r = n.rules
-	if r.minimum != "" && !valid_decimal_text(r.minimum) {
-		return {}, "exclusiveMinimum" if r.exclusive_minimum else "minimum"
+	r_min, e_min, r_max, e_max: spell.Decimal
+	ok: bool
+	if r.minimum != "" {
+		if r_min, ok = spell.decimal_parse(r.minimum); !ok { return {}, "exclusiveMinimum" if r.exclusive_minimum else "minimum" }
 	}
-	if edge.minimum != "" && !valid_decimal_text(edge.minimum) {
-		return {}, "exclusiveMinimum" if edge.exclusive_minimum else "minimum"
+	if edge.minimum != "" {
+		if e_min, ok = spell.decimal_parse(edge.minimum); !ok { return {}, "exclusiveMinimum" if edge.exclusive_minimum else "minimum" }
 	}
-	if r.maximum != "" && !valid_decimal_text(r.maximum) {
-		return {}, "exclusiveMaximum" if r.exclusive_maximum else "maximum"
+	if r.maximum != "" {
+		if r_max, ok = spell.decimal_parse(r.maximum); !ok { return {}, "exclusiveMaximum" if r.exclusive_maximum else "maximum" }
 	}
-	if edge.maximum != "" && !valid_decimal_text(edge.maximum) {
-		return {}, "exclusiveMaximum" if edge.exclusive_maximum else "maximum"
+	if edge.maximum != "" {
+		if e_max, ok = spell.decimal_parse(edge.maximum); !ok { return {}, "exclusiveMaximum" if edge.exclusive_maximum else "maximum" }
 	}
 	if r.multiple_of != "" && edge.multiple_of != "" {
-		if !valid_decimal_text(r.multiple_of) || !valid_decimal_text(edge.multiple_of) || decimal_compare(decimal_of(r.multiple_of), decimal_of(edge.multiple_of)) != 0 {
+		r_mul, rok := spell.decimal_parse(r.multiple_of)
+		e_mul, eok := spell.decimal_parse(edge.multiple_of)
+		if !rok || !eok || spell.decimal_compare(r_mul, e_mul) != 0 {
 			return {}, "multipleOf"
 		}
 	}
@@ -127,8 +127,8 @@ merged :: proc(n: ^Node, edge: Rules) -> (r: Rules, refused: string) {
 	e_assert := edge.assert_format && !edge.format_foreign && e_fmt != .None
 	if r_assert && e_assert && r_fmt != e_fmt { return {}, "format" }
 	if r.markup != .Any && edge.markup != .Any && r.markup != edge.markup { return {}, "markup" }
-	tighten(&r.minimum, &r.exclusive_minimum, edge.minimum, edge.exclusive_minimum, true)
-	tighten(&r.maximum, &r.exclusive_maximum, edge.maximum, edge.exclusive_maximum, false)
+	tighten_dec(&r.minimum, &r.exclusive_minimum, r_min, edge.minimum, edge.exclusive_minimum, e_min, true)
+	tighten_dec(&r.maximum, &r.exclusive_maximum, r_max, edge.maximum, edge.exclusive_maximum, e_max, false)
 	r.multiple_of = r.multiple_of if r.multiple_of != "" else edge.multiple_of
 	r.pattern = r.pattern if r.pattern != "" else edge.pattern
 	if e_assert && !r_assert {
@@ -185,17 +185,18 @@ leaf_of :: proc(n: ^Node, edge := Rules{}, allocator := context.allocator, progr
 	}
 	if n.const_of != nil || n.has_enum { l.flags += {.Has_Enum} }
 	if n.const_of != nil { l.flags += {.Constant} }
-	if l.flags & {.Has_Enum, .Xsd_Calendar, .Xsd_Decimal, .Xml_Id, .Xml_Idref} != {} { l.flags -= {.Fast} }
+	if l.flags & NON_TRIVIAL_FLAGS != {} { l.flags -= {.Fast} }
 	if .Has_Enum not_in l.flags || refused != "" || err != nil { return }
-	if c, has := n.const_of.?; has {
-		if ck := value_kind(c); ck == .Object || ck == .Array { return l, "const", nil }
+	if n.const_of != nil {
+		if ck := value_kind(n.const_of); ck == .Object || ck == .Array { return l, "const", nil }
 	}
 	if n.has_enum {
 		for v in n.enum_of {
 			if vk := value_kind(v); vk == .Object || vk == .Array { return l, "enum", nil }
 		}
 	}
-	if c, has := n.const_of.?; has {
+	if n.const_of != nil {
+		c := n.const_of
 		ck := value_kind(c)
 		ckey, cst := operand_key(c, ck, allocator, scratch)
 		if cst != .Ok { return l, refusal(cst, "const") }
@@ -241,7 +242,7 @@ leaf_of :: proc(n: ^Node, edge := Rules{}, allocator := context.allocator, progr
 kept_leaf :: proc(r: Rules, kinds: Kinds, allocator: runtime.Allocator, programs: ^Programs, scratch: runtime.Allocator, automaton: bool) -> (l: Leaf, refused: string, err: runtime.Allocator_Error) {
 	parse_bound :: proc(text: string, excl: bool, kw, ex_kw: string, allocator: runtime.Allocator) -> (b: Bound, refused: string, err: runtime.Allocator_Error) {
 		if text == "" { return {}, "", nil }
-		if !valid_decimal_text(text) { return {}, ex_kw if excl else kw, nil }
+		if !spell.valid_decimal_text(text) { return {}, ex_kw if excl else kw, nil }
 		cloned, cerr := strings.clone(text, allocator)
 		if cerr != nil || len(cloned) < len(text) { return {}, "", .Out_Of_Memory }
 		return bound_of(cloned, excl), "", nil
@@ -250,13 +251,12 @@ kept_leaf :: proc(r: Rules, kinds: Kinds, allocator: runtime.Allocator, programs
 	if l.minimum, refused, err = parse_bound(r.minimum, r.exclusive_minimum, "minimum", "exclusiveMinimum", allocator); refused != "" || err != nil { return }
 	if l.maximum, refused, err = parse_bound(r.maximum, r.exclusive_maximum, "maximum", "exclusiveMaximum", allocator); refused != "" || err != nil { return }
 	if r.multiple_of != "" {
-		if !valid_decimal_text(r.multiple_of) { return l, "multipleOf", nil }
-		check_d := decimal_of(r.multiple_of)
-		if check_d.head == "" || check_d.neg || !spell.decimal_divisor_judged(check_d) { return l, "multipleOf", nil }
+		check_d, cok := spell.decimal_parse(r.multiple_of)
+		if !cok || check_d.head == "" || check_d.neg || !spell.decimal_divisor_judged(check_d) { return l, "multipleOf", nil }
 		cloned, cerr := strings.clone(r.multiple_of, allocator)
 		if cerr != nil || len(cloned) < len(r.multiple_of) { return l, "", .Out_Of_Memory }
-		l.multiple_of = {exact = decimal_of(cloned), set = true}
-		if whole, ok := decimal_i64(l.multiple_of.exact); ok && whole > 0 { l.multiple_of.whole = whole }
+		l.multiple_of = {exact = spell.decimal_parse(cloned), set = true}
+		if whole, ok := spell.decimal_i64(l.multiple_of.exact); ok && whole > 0 { l.multiple_of.whole, l.multiple_of.int = true, whole }
 	}
 	if !l.multiple_of.set && (!l.minimum.set || l.minimum.whole) && (!l.maximum.set || l.maximum.whole) {
 		l.flags += {.Fast}
@@ -276,7 +276,7 @@ kept_leaf :: proc(r: Rules, kinds: Kinds, allocator: runtime.Allocator, programs
 @(require_results)
 trivial :: proc "contextless" (l: ^Leaf) -> bool {
 	return l.kinds == EVERY_KIND &&
-		l.flags & {.Has_Enum, .Xsd_Calendar, .Xsd_Decimal, .Xml_Id, .Xml_Idref} == {} &&
+		l.flags & NON_TRIVIAL_FLAGS == {} &&
 		!l.minimum.set &&
 		!l.maximum.set &&
 		!l.multiple_of.set &&
@@ -312,7 +312,7 @@ judge_string_core :: #force_inline proc(l: ^Leaf, text: string, scratch: ^regex.
 @(private = "file", require_results)
 judge_string_formats :: #force_no_inline proc(formats: String_Formats, text: string, format_scratch: runtime.Allocator) -> (fails: Failures) {
 	for f in formats {
-		ok, oom := format_valid_ex(f, text, format_scratch)
+		ok, oom := format_valid(f, text, format_scratch)
 		if oom {
 			fails += {.No_Memory}
 			break
@@ -374,38 +374,39 @@ KIND_NAMES := [Kind]string {
 	.String = "string", .Bytes = "bytes", .Array = "array", .Object = "object",
 }
 
-// Formats the expected operand for a leaf failure, writing integer bounds directly into `buf` without allocating
-// when `buf` has enough room (>= 64 bytes). Sets `owned = true` when the result was allocated in `allocator`.
-@(require_results)
-operand_text_buf :: proc(l: ^Leaf, kind: Error_Kind, members: bool, buf: []u8, allocator: runtime.Allocator) -> (text: string, owned: bool) {
-	put_bound :: proc "contextless" (dst: []u8, pfx: string, v: u64, noun: string, signed: bool) -> (string, bool) {
-		if len(dst) < len(pfx) + 21 + len(noun) + 1 { return "", false }
-		pos := copy(dst, pfx)
-		pos += spell.put_i64(raw_data(dst[pos:]), i64(v)) if signed else spell.put_u64(raw_data(dst[pos:]), v)
-		if len(noun) > 0 {
-			pos += copy(dst[pos:], noun)
-			if v != 1 { dst[pos] = 's'; pos += 1 }
-		}
-		return string(dst[:pos]), true
-	}
+@(private = "file", require_results)
+bound_spec :: proc "contextless" (l: ^Leaf, kind: Error_Kind, members: bool) -> (pfx: string, val: u64, noun: string, signed, ok: bool) {
 	#partial switch kind {
-	case .Too_Short:
-		if s, ok := put_bound(buf, "at least ", l.min_length, " byte" if l.kinds - {.Null} == {.Bytes} else " character", false); ok { return s, false }
-	case .Too_Long:
-		if s, ok := put_bound(buf, "at most ", l.max_length, " byte" if l.kinds - {.Null} == {.Bytes} else " character", false); ok { return s, false }
-	case .Too_Few:
-		if s, ok := put_bound(buf, "at least ", l.min_members if members else l.min_items, " member" if members else " element", false); ok { return s, false }
-	case .Too_Many:
-		if s, ok := put_bound(buf, "at most ", l.max_members if members else l.max_items, " member" if members else " element", false); ok { return s, false }
+	case .Too_Short: return "at least ", l.min_length, " byte" if l.kinds - {.Null} == {.Bytes} else " character", false, true
+	case .Too_Long:  return "at most ", l.max_length, " byte" if l.kinds - {.Null} == {.Bytes} else " character", false, true
+	case .Too_Few:   return "at least ", l.min_members if members else l.min_items, " member" if members else " element", false, true
+	case .Too_Many:  return "at most ", l.max_members if members else l.max_items, " member" if members else " element", false, true
 	case .Below_Minimum, .Above_Maximum:
 		low := kind == .Below_Minimum
 		x := l.minimum if low else l.maximum
 		if x.whole {
-			pfx := ("greater than " if low else "less than ") if x.exclusive else ("at least " if low else "at most ")
-			if s, ok := put_bound(buf, pfx, u64(x.int), "", true); ok { return s, false }
+			pfx = ("greater than " if low else "less than ") if x.exclusive else ("at least " if low else "at most ")
+			return pfx, u64(x.int), "", true, true
 		}
-	case .Wrong_Kind:
-	case:
+	}
+	return "", 0, "", false, false
+}
+
+// Formats the expected operand for a leaf failure, writing integer bounds directly into `buf` without allocating
+// when `buf` has enough room (>= 64 bytes). Sets `owned = true` when the result was allocated in `allocator`.
+@(require_results)
+operand_text_buf :: proc(l: ^Leaf, kind: Error_Kind, members: bool, buf: []u8, allocator: runtime.Allocator) -> (text: string, owned: bool) {
+	if pfx, v, noun, signed, ok := bound_spec(l, kind, members); ok {
+		if len(buf) >= len(pfx) + max(24, 21 + len(noun) + 1) {
+			pos := copy(buf, pfx)
+			pos += spell.put_i64(raw_data(buf[pos:]), i64(v)) if signed else spell.put_u64(raw_data(buf[pos:]), v)
+			if len(noun) > 0 {
+				pos += copy(buf[pos:], noun)
+				if v != 1 { buf[pos] = 's'; pos += 1 }
+			}
+			return string(buf[:pos]), false
+		}
+	} else if kind != .Wrong_Kind && kind != .Below_Minimum && kind != .Above_Maximum {
 		return "", false
 	}
 	s := operand_text(l, kind, members, allocator)
@@ -415,12 +416,14 @@ operand_text_buf :: proc(l: ^Leaf, kind: Error_Kind, members: bool, buf: []u8, a
 @(require_results)
 operand_text :: proc(l: ^Leaf, kind: Error_Kind, members: bool, allocator: runtime.Allocator) -> string {
 	b := strings.builder_make(allocator)
-	bound :: proc(b: ^strings.Builder, least: bool, n: u64, noun: string) {
-		strings.write_string(b, "at least " if least else "at most ")
-		strings.write_u64(b, n)
-		strings.write_byte(b, ' ')
-		strings.write_string(b, noun)
-		if n != 1 { strings.write_byte(b, 's') }
+	if pfx, v, noun, signed, ok := bound_spec(l, kind, members); ok {
+		strings.write_string(&b, pfx)
+		if signed { strings.write_i64(&b, i64(v)) } else { strings.write_u64(&b, v) }
+		if len(noun) > 0 {
+			strings.write_string(&b, noun)
+			if v != 1 { strings.write_byte(&b, 's') }
+		}
+		return strings.to_string(b)
 	}
 	#partial switch kind {
 	case .Wrong_Kind:
@@ -431,53 +434,54 @@ operand_text :: proc(l: ^Leaf, kind: Error_Kind, members: bool, allocator: runti
 			strings.write_string(&b, KIND_NAMES[kd])
 			k += 1
 		}
-	case .Too_Short: bound(&b, true, l.min_length, "byte" if l.kinds - {.Null} == {.Bytes} else "character")
-	case .Too_Long:  bound(&b, false, l.max_length, "byte" if l.kinds - {.Null} == {.Bytes} else "character")
-	case .Too_Few:   bound(&b, true, l.min_members if members else l.min_items, "member" if members else "element")
-	case .Too_Many:  bound(&b, false, l.max_members if members else l.max_items, "member" if members else "element")
 	case .Below_Minimum, .Above_Maximum:
 		low := kind == .Below_Minimum
 		x := l.minimum if low else l.maximum
 		strings.write_string(&b, ("greater than " if low else "less than ") if x.exclusive else ("at least " if low else "at most "))
-		if x.whole { strings.write_i64(&b, x.int) } else { write_decimal(&b, x.exact) }
+		write_decimal(&b, x.exact)
 	}
 	return strings.to_string(b)
 }
 
-@(private = "file")
-tighten :: proc(have: ^string, flag: ^bool, text: string, strict, lower: bool) {
-	if text != "" && (have^ == "" || tighter(text, have^, strict, flag^, lower) > 0) { have^, flag^ = text, strict }
-}
-
-@(require_results)
-tighter :: proc "contextless" (x, y: string, strict_x, strict_y, lower: bool) -> int {
-	order := decimal_compare(decimal_of(x), decimal_of(y))
+@(private = "file", require_results)
+tighter_dec :: proc "contextless" (dx, dy: spell.Decimal, strict_x, strict_y, lower: bool) -> int {
+	order := spell.decimal_compare(dx, dy)
 	order = order if lower else -order
 	if order != 0 { return order }
 	if strict_x != strict_y { return 1 if strict_x else -1 }
 	return 0
 }
 
+@(private = "file")
+tighten_dec :: proc(have: ^string, flag: ^bool, d_have: spell.Decimal, text: string, strict: bool, d_text: spell.Decimal, lower: bool) {
+	if text != "" && (have^ == "" || tighter_dec(d_text, d_have, strict, flag^, lower) > 0) { have^, flag^ = text, strict }
+}
+
+@(require_results)
+tighter :: proc "contextless" (x, y: string, strict_x, strict_y, lower: bool) -> int {
+	return tighter_dec(spell.decimal_parse(x), spell.decimal_parse(y), strict_x, strict_y, lower)
+}
+
 @(private = "file", require_results)
 bound_of :: proc "contextless" (text: string, exclusive: bool) -> (b: Bound) {
-	if text == "" { return }
-	b.set, b.exclusive, b.exact = true, exclusive, decimal_of(text)
-	b.int, b.whole = decimal_i64(b.exact)
+	b.set, b.exclusive, b.exact = true, exclusive, spell.decimal_parse(text)
+	b.int, b.whole = spell.decimal_i64(b.exact)
 	return
 }
 
+// Requires validated/normalized decimal `text` (invalid text parses as `0`).
 @(require_results)
 judge_number :: proc "contextless" (l: ^Leaf, text: string, small: Maybe(i64)) -> (fails: Failures) {
 	if !l.minimum.set && !l.maximum.set && !l.multiple_of.set { return }
 	if v, is_small := small.?; is_small {
-		if (!l.minimum.set || l.minimum.whole) && (!l.maximum.set || l.maximum.whole) && (!l.multiple_of.set || l.multiple_of.whole != 0) {
+		if (!l.minimum.set || l.minimum.whole) && (!l.maximum.set || l.maximum.whole) && (!l.multiple_of.set || l.multiple_of.whole) {
 			if l.minimum.set && (v < l.minimum.int || v == l.minimum.int && l.minimum.exclusive) {
 				fails += {.Below_Minimum}
 			}
 			if l.maximum.set && (v > l.maximum.int || v == l.maximum.int && l.maximum.exclusive) {
 				fails += {.Above_Maximum}
 			}
-			if l.multiple_of.set && v % l.multiple_of.whole != 0 {
+			if l.multiple_of.set && v % l.multiple_of.int != 0 {
 				fails += {.Not_Multiple}
 			}
 			return
@@ -489,7 +493,7 @@ judge_number :: proc "contextless" (l: ^Leaf, text: string, small: Maybe(i64)) -
 @(private = "file", require_results)
 judge_number_decimal :: #force_no_inline proc "contextless" (l: ^Leaf, text: string, small: Maybe(i64)) -> (fails: Failures) {
 	v, is_small := small.?
-	d := decimal_of(text)
+	d := spell.decimal_parse(text)
 	if l.minimum.set {
 		if order := bound_order(&l.minimum, v, is_small, &d); order < 0 || order == 0 && l.minimum.exclusive {
 			fails += {.Below_Minimum}
@@ -501,17 +505,46 @@ judge_number_decimal :: #force_no_inline proc "contextless" (l: ^Leaf, text: str
 		}
 	}
 	if l.multiple_of.set {
-		if is_small && l.multiple_of.whole != 0 {
-			if v % l.multiple_of.whole != 0 { fails += {.Not_Multiple} }
-		} else if whole, _ := decimal_multiple_of(d, l.multiple_of.exact); !whole {
+		if is_small && l.multiple_of.whole {
+			if v % l.multiple_of.int != 0 { fails += {.Not_Multiple} }
+		} else if whole, _ := spell.decimal_multiple_of(d, l.multiple_of.exact); !whole {
 			fails += {.Not_Multiple}
 		}
 	}
 	return
 }
 
+// Formats `"0.00...01"` with `scale` fractional digits into `buf` (requires `1 <= scale <= 38`).
+@(require_results)
+decimal_step :: proc "contextless" (buf: ^[64]u8, scale: int) -> string {
+	buf[0], buf[1] = '0', '.'
+	for i in 0 ..< scale - 1 { buf[2 + i] = '0' }
+	buf[2 + scale - 1] = '1'
+	return string(buf[:2 + scale])
+}
+
+// Formats `"-999..."` (`scale == 0`), `"-0.999..."` (`int_digits == 0`), or `"-999.999"` into `buf`.
+// Requires `int_digits >= 0`, `scale >= 0`, and `int_digits + scale <= 38`.
+@(require_results)
+decimal_nines :: proc "contextless" (buf: ^[65]u8, int_digits: int, scale := 0) -> string {
+	buf[0] = '-'
+	pos := 1
+	if scale == 0 {
+		for _ in 0 ..< int_digits { buf[pos] = '9'; pos += 1 }
+		return string(buf[:pos])
+	}
+	if int_digits == 0 {
+		buf[pos] = '0'; pos += 1
+	} else {
+		for _ in 0 ..< int_digits { buf[pos] = '9'; pos += 1 }
+	}
+	buf[pos] = '.'; pos += 1
+	for _ in 0 ..< scale { buf[pos] = '9'; pos += 1 }
+	return string(buf[:pos])
+}
+
 @(private = "file", require_results)
-bound_order :: #force_inline proc "contextless" (b: ^Bound, small: i64, is_small: bool, d: ^Decimal) -> int {
+bound_order :: #force_inline proc "contextless" (b: ^Bound, small: i64, is_small: bool, d: ^spell.Decimal) -> int {
 	if is_small && b.whole { return -1 if small < b.int else (1 if small > b.int else 0) }
-	return decimal_compare(d^, b.exact)
+	return spell.decimal_compare(d^, b.exact)
 }

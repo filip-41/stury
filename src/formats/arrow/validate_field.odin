@@ -5,6 +5,7 @@ import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
 // Arrow IPC field validation: depth, validity bitmaps, `null_count`, fixed widths,
 // monotonic in-bounds offsets, UTF-8 validity, temporal/decimal formatting, and `.Refuse` Map duplicate keys.
@@ -108,15 +109,11 @@ validate_map_no_dup_keys_prepared :: proc(
 	}
 	kfn := bd.nodes[k_ni]
 	kdat_span := bd.bufs[k_bi + 2]
-	Map_Dup_Slot :: struct {
-		hash: u32,
-		idx:  u32, // 1-based index into `seen`, 0 = empty
-	}
 	seen := make([dynamic]tape.Token, allocator)
 	defer delete(seen)
-	spill := make([dynamic]Map_Dup_Slot, allocator)
+	spill := make([dynamic]build.Dup_Slot, allocator)
 	defer delete(spill)
-	small_tab: [64]Map_Dup_Slot = ---
+	small_tab: [64]build.Dup_Slot = ---
 	for r in 0 ..< map_len {
 		if !bit_is_valid(backing, map_val_span, r) {
 			continue
@@ -137,28 +134,12 @@ validate_map_no_dup_keys_prepared :: proc(
 			}
 		}
 		clear(&seen)
-		if ent_n > max(int) / 4 {
-			return tape.Exceeded{at = bd.body_offset, kind = .Memory}
-		}
 		if budget.memory > 0 && u64(ent_n) * size_of(tape.Token) > budget.memory {
 			return tape.Exceeded{at = bd.body_offset, kind = .Memory}
 		}
-		cap_slots := 8
-		for cap_slots < ent_n * 2 {
-			cap_slots <<= 1
-		}
-		tab: []Map_Dup_Slot
-		if cap_slots <= len(small_tab) {
-			tab = small_tab[:cap_slots]
-		} else {
-			if budget.memory > 0 && u64(cap_slots) * size_of(Map_Dup_Slot) > budget.memory {
-				return tape.Exceeded{at = bd.body_offset, kind = .Memory}
-			}
-			if rerr := resize(&spill, cap_slots); rerr != nil { return rerr }
-			tab = spill[:cap_slots]
-		}
-		runtime.mem_zero(raw_data(tab), cap_slots * size_of(Map_Dup_Slot))
-		mask := u32(cap_slots - 1)
+		tab, terr := build.dup_table_init(small_tab[:], &spill, ent_n, budget.memory, bd.body_offset)
+		if terr != nil { return terr }
+		mask := u32(len(tab) - 1)
 		for ei := int(lo); ei < int(hi); ei += 1 {
 			ktok, _, kerr := scalar_node_for_cell(backing, key_fld, bd, k_ni, k_bi, ei, lax_utf8)
 			if kerr != nil { return kerr }
@@ -174,12 +155,12 @@ validate_map_no_dup_keys_prepared :: proc(
 			slot := h & mask
 			for {
 				sl := tab[slot]
-				if sl.idx == 0 {
+				if sl.ref == 0 {
 					if _, aerr := append(&seen, ktok); aerr != nil { return aerr }
-					tab[slot] = {hash = h, idx = u32(len(seen))}
+					tab[slot] = {hash = h, ref = tape.Node_Index(len(seen))}
 					break
 				}
-				if sl.hash == h && tape.lax_same_text(backing, seen[sl.idx - 1], backing, ktok) {
+				if sl.hash == h && tape.lax_same_text(backing, seen[sl.ref - 1], backing, ktok) {
 					return fault_at(dup_at, .Duplicate_Column)
 				}
 				slot = (slot + 1) & mask

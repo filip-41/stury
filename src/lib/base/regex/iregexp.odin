@@ -103,14 +103,14 @@ translate_iregexp :: proc(pat: string, anchored: bool, out: ^strings.Builder) ->
 @(private = "file", require_results)
 parse_iregexp_quantifier :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> bool {
 	i, n := idx^ + 1, len(pat)
-	min_val, min_digits := number(pat, &i, MAX_REPEAT + 1)
+	min_val, min_digits, _ := number(pat, &i, MAX_REPEAT + 1)
 	if min_digits == 0 || min_val > MAX_REPEAT || i >= n {
 		return false
 	}
 	if pat[i] == ',' {
 		i += 1
 		if i < n && pat[i] != '}' {
-			max_val, max_digits := number(pat, &i, MAX_REPEAT + 1)
+			max_val, max_digits, _ := number(pat, &i, MAX_REPEAT + 1)
 			if max_digits == 0 || max_val > MAX_REPEAT || max_val < min_val {
 				return false
 			}
@@ -256,26 +256,11 @@ parse_iregexp_prop :: proc(pat: string, idx: ^int, out: ^strings.Builder) -> boo
 		return false
 	}
 	close_idx := strings.index_byte(pat[i + 3:min(len(pat), i + 6)], '}')
-	if close_idx <= 0 || !is_iregexp_category(pat[i + 3:i + 3 + close_idx]) {
+	if close_idx <= 0 || !is_unicode_category(pat[i + 3:i + 3 + close_idx]) {
 		return false
 	}
 	end := i + 3 + close_idx + 1
 	strings.write_string(out, pat[i:end])
 	idx^ = end
 	return true
-}
-
-@(private = "file", require_results)
-is_iregexp_category :: proc "contextless" (name: string) -> bool {
-	switch name {
-	case "L", "Lu", "Ll", "Lt", "Lm", "Lo",
-		"M", "Mn", "Mc", "Me",
-		"N", "Nd", "Nl", "No",
-		"P", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
-		"S", "Sm", "Sc", "Sk", "So",
-		"Z", "Zs", "Zl", "Zp",
-		"C", "Cc", "Cf", "Co", "Cn":
-		return true
-	}
-	return false
 }

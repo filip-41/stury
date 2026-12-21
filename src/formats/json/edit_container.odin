@@ -29,7 +29,7 @@ emit_json_container_delta :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit
 	}
 	c_lo, c_hi, cok := edit.node_byte_span(cx.doc, base_c)
 	if !cok || c_hi < c_lo + 2 {
-		return edit.refuse(.Bad_Handle, "cannot locate container span", base_c)
+		return edit.refuse(.Bad_Handle, "cannot locate container span")
 	}
 	is_obj := cx.doc.nodes[base_c].kind == .Object
 
@@ -50,7 +50,7 @@ emit_json_container_delta :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit
 			}
 			vlo, vhi, vok := edit.node_byte_span(cx.doc, vn)
 			if !vok {
-				return edit.refuse(.Bad_Handle, "cannot locate child span", vn)
+				return edit.refuse(.Bad_Handle, "cannot locate child span")
 			}
 			ilo := vlo
 			if is_obj && kn != tape.NO_NODE {
@@ -115,7 +115,7 @@ emit_json_container_delta :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit
 			return nil
 		}
 		if !cx.opts.reflow {
-			return edit.refuse(.Layout_Reflow_Needed, "container reorder requires reflow", base_c, c_lo)
+			return edit.refuse(.Layout_Reflow_Needed, "container reorder requires reflow", c_lo)
 		}
 		return emit_json_reflow(cx, h, n, base_c, c_lo, c_hi, reemit_outer = false)
 	}

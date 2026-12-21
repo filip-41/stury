@@ -137,7 +137,7 @@ piece_walk :: proc "contextless" (src: []u8, $S: Spec, opts: Options, h: ^$H, re
 
 @(private = "file")
 piece_keep :: proc "contextless" (s: ^Piece, $S: Spec, to: u64) -> u64 {
-	if s.holding || s.ended {
+	if s.holding {
 		return to
 	}
 	keep := s.cut.i

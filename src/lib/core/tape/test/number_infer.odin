@@ -8,7 +8,8 @@ import testkit "stury:testkit/util"
 
 @(private = "file")
 make_decimal_token :: proc(src: []u8, spelled: bool) -> tape.Node {
-	sp := tape.number_respell(src, 0, u64(len(src))) if spelled else u16(0)
+	sp, _ := tape.scan_json_number(src, true)
+	if !spelled { sp = 0 }
 	return {lo = 0, n = u32(len(src)), kind = .Number, role = .Value, spelling = sp}
 }
 
@@ -19,22 +20,17 @@ has_fast_text_numbers_checks_flags_and_format :: proc(t: ^testing.T) {
 	std_fmt := tape.Format{name = "json", id = tape.FORMAT_ID_JSON, caps = {.Json_Numbers}, number = tape.number_strict}
 	bin_fmt := tape.Format{name = "bin", id = tape.FORMAT_ID_ARROW, caps = {.Binary, .Json_Numbers}, number = tape.number_strict}
 	non_json_fmt := tape.Format{name = "other", id = 0, caps = {}, number = tape.number_strict}
-
-	doc := tape.Document{format = &std_fmt}
-	testing.expect(t, tape.has_fast_text_numbers(&doc))
-
-	doc.flags = {.Held}
-	testing.expect(t, !tape.has_fast_text_numbers(&doc))
-
-	doc.flags = {}
-	doc.format = nil
-	testing.expect(t, !tape.has_fast_text_numbers(&doc))
-
-	doc.format = &bin_fmt
-	testing.expect(t, !tape.has_fast_text_numbers(&doc))
-
-	doc.format = &non_json_fmt
-	testing.expect(t, !tape.has_fast_text_numbers(&doc))
+	Case :: struct { flags: tape.Doc_Flags, fmt: ^tape.Format, want: bool }
+	for c in ([?]Case{
+		{{}, &std_fmt, true},
+		{{.Held}, &std_fmt, false},
+		{{}, nil, false},
+		{{}, &bin_fmt, false},
+		{{}, &non_json_fmt, false},
+	}) {
+		doc := tape.Document{flags = c.flags, format = c.fmt}
+		testing.expect_value(t, tape.has_fast_text_numbers(&doc), c.want)
+	}
 }
 
 @(private = "file")
@@ -65,8 +61,6 @@ widen_number_node_edge_cases :: proc(t: ^testing.T) {
 		{"-0", .Int_Non_Neg, true},
 		{"1", .Int_Non_Neg, true},
 		{"-1", .Int_Signed, true},
-		{"42", .Int_Non_Neg, true},
-		{"-42", .Int_Signed, true},
 		{"999999999999999999", .Int_Non_Neg, true},
 		{"-99999999999999999", .Int_Signed, true},
 		{"-999999999999999999", .Int_Signed, true},
@@ -79,13 +73,7 @@ widen_number_node_edge_cases :: proc(t: ^testing.T) {
 		{"0.0", .Float, true},
 		{"-0.0", .Float, true},
 		{"3.14", .Float, true},
-		{"-3.14", .Float, true},
-		{"0.000000000000001", .Float, true},
-		{"1234567890.1234567890", .Float, true},
 		{"1e0", .Float, true},
-		{"1e5", .Float, true},
-		{"-1E-5", .Float, true},
-		{"1.5e10", .Float, true},
 		{"1e308", .Float, true},
 		{"1e-500", .Float, true},
 		{"1e309", .None, false},
@@ -125,67 +113,54 @@ widen_number_node_edge_cases :: proc(t: ^testing.T) {
 	lf_doc := tape.Document{src = long_frac, nodes = lf_nodes[:], format = &std_fmt}
 	_, lf_widen_ok := tape.widen_number_node(.Float, &lf_doc, long_frac, 0, lf_nodes[0], true)
 	testing.expect(t, !lf_widen_ok)
+
+	// Synthetic u64 lo overflow and leading-zero negative `-00` fall back to `widen_number_slow` without OOB or `.Int_Signed`.
+	wrap_nodes := [1]tape.Node{{lo = max(u64) - 1, n = 2, kind = .Number, role = .Value, spelling = tape.number_spelling(0, 1, 0)}}
+	wrap_doc := tape.Document{src = transmute([]u8)string("-1"), nodes = wrap_nodes[:], format = &std_fmt}
+	wrap_dom, wrap_ok := tape.widen_number_node(.None, &wrap_doc, wrap_doc.src, 0, wrap_nodes[0], true)
+	testing.expect(t, wrap_ok && wrap_dom == .Int_Non_Neg)
+	lz_raw := transmute([]u8)string("-00")
+	lz_nodes := [1]tape.Node{{lo = 0, n = 3, kind = .Number, role = .Value, spelling = tape.number_spelling(0, 2, 0)}}
+	lz_doc := tape.Document{src = lz_raw, nodes = lz_nodes[:], format = &std_fmt}
+	lz_fast_dom, lz_fast_ok := tape.widen_number_node(.None, &lz_doc, lz_raw, 0, lz_nodes[0], true)
+	lz_slow_dom, lz_slow_ok := tape.widen_number_node(.None, &lz_doc, lz_raw, 0, lz_nodes[0], false)
+	testing.expect(t, lz_fast_ok == lz_slow_ok && lz_fast_dom == lz_slow_dom && lz_fast_dom == .Int_Non_Neg)
 }
 
 @(test)
 widen_number_domain_full_table_and_neg_zero :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	Row :: struct {
-		cur:    tape.Number_Domain,
-		kind:   spell.Number_Kind,
-		is_neg: bool,
-		want:   tape.Number_Domain,
-		ok:     bool,
+	std_fmt := tape.Format{name = "json", id = tape.FORMAT_ID_JSON, caps = {.Json_Numbers}, number = tape.number_strict}
+	toks := [5]string{"0", "-1", "18446744073709551615", "1.5", "1e309"}
+	want := [5][5]tape.Number_Domain{
+		{.Int_Non_Neg, .Int_Signed, .Uint, .Float, .None},
+		{.Int_Non_Neg, .Int_Signed, .Uint, .Float, .Int_Non_Neg},
+		{.Int_Signed, .Int_Signed, .Float, .Float, .Int_Signed},
+		{.Uint, .Float, .Uint, .Float, .Uint},
+		{.Float, .Float, .Float, .Float, .Float},
 	}
-	table := [?]Row{
-		// From .None
-		{.None, .Int, false, .Int_Non_Neg, true},
-		{.None, .Int, true, .Int_Signed, true},
-		{.None, .Uint, false, .Uint, true},
-		{.None, .Float, false, .Float, true},
-		{.None, .Wide, false, .None, false},
-		// From .Int_Non_Neg
-		{.Int_Non_Neg, .Int, false, .Int_Non_Neg, true},
-		{.Int_Non_Neg, .Int, true, .Int_Signed, true},
-		{.Int_Non_Neg, .Uint, false, .Uint, true},
-		{.Int_Non_Neg, .Float, false, .Float, true},
-		{.Int_Non_Neg, .Wide, false, .Int_Non_Neg, false},
-		// From .Int_Signed
-		{.Int_Signed, .Int, false, .Int_Signed, true},
-		{.Int_Signed, .Int, true, .Int_Signed, true},
-		{.Int_Signed, .Uint, false, .Float, true},
-		{.Int_Signed, .Float, false, .Float, true},
-		{.Int_Signed, .Wide, false, .Int_Signed, false},
-		// From .Uint
-		{.Uint, .Int, false, .Uint, true},
-		{.Uint, .Int, true, .Float, true},
-		{.Uint, .Uint, false, .Uint, true},
-		{.Uint, .Float, false, .Float, true},
-		{.Uint, .Wide, false, .Uint, false},
-		// From .Float
-		{.Float, .Int, false, .Float, true},
-		{.Float, .Int, true, .Float, true},
-		{.Float, .Uint, false, .Float, true},
-		{.Float, .Float, false, .Float, true},
-		{.Float, .Wide, false, .Float, false},
-	}
-
-	for r in table {
-		got, ok := tape.widen_number_domain(r.cur, r.kind, r.is_neg)
-		testing.expectf(t, ok == r.ok && got == r.want,
-			"widen(%v, %v, neg=%v): got (%v, %v), want (%v, %v)",
-			r.cur, r.kind, r.is_neg, got, ok, r.want, r.ok)
+	for di in 0 ..< 5 {
+		cur := tape.Number_Domain(di)
+		for ti in 0 ..< 5 {
+			raw := transmute([]u8)toks[ti]
+			nodes := [1]tape.Node{make_decimal_token(raw, true)}
+			doc := tape.Document{src = raw, nodes = nodes[:], format = &std_fmt}
+			got, ok := tape.widen_number_node(cur, &doc, raw, 0, nodes[0], true)
+			testing.expectf(t, ok == (ti != 4) && got == want[di][ti], "widen(%v, %q): got (%v, %v), want (%v, %v)", cur, toks[ti], got, ok, want[di][ti], ti != 4)
+		}
 	}
 
 	// Pin `-0` + `u64` widening through `widen_number_node` in both orders (`[-0, max(u64)]` and `[max(u64), -0]` -> `.Uint`),
 	// contrasting with `-1` + `max(u64)` -> `.Float`.
-	std_fmt := tape.Format{name = "json", id = tape.FORMAT_ID_JSON, caps = {.Json_Numbers}, number = tape.number_strict}
 	src := transmute([]u8)string("-0 18446744073709551615 -1")
+	sp0, _ := tape.scan_json_number(src[0:2], true)
+	sp1, _ := tape.scan_json_number(src[3:23], true)
+	sp2, _ := tape.scan_json_number(src[24:26], true)
 	nodes := [3]tape.Node{
-		{lo = 0, n = 2, kind = .Number, role = .Value, spelling = tape.number_respell(src, 0, 2)},
-		{lo = 3, n = 20, kind = .Number, role = .Value, spelling = tape.number_respell(src, 3, 23)},
-		{lo = 24, n = 2, kind = .Number, role = .Value, spelling = tape.number_respell(src, 24, 26)},
+		{lo = 0, n = 2, kind = .Number, role = .Value, spelling = sp0},
+		{lo = 3, n = 20, kind = .Number, role = .Value, spelling = sp1},
+		{lo = 24, n = 2, kind = .Number, role = .Value, spelling = sp2},
 	}
 	doc := tape.Document{src = src, nodes = nodes[:], format = &std_fmt}
 

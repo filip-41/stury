@@ -368,7 +368,7 @@ read_node_decimal_text :: proc(
 		}
 		return ts, nil
 	}
-	if not_held && t.spelling & tape.NUMBER_KIND == 0 && doc.format != nil && .Binary not_in doc.format.caps && .Json_Numbers in doc.format.caps {
+	if tape.has_fast_text_numbers(doc) && t.spelling & tape.NUMBER_KIND == 0 {
 		return string(src[t.lo:][:t.n]), nil
 	}
 	raw := tape.span_bytes(doc, t.lo, t.n)
@@ -379,23 +379,11 @@ read_node_decimal_text :: proc(
 	if !nok {
 		return "", ops_write.Refused{v, .No_Spelling}
 	}
-	switch num.kind {
-	case .Int:
-		k := spell.put_i64(&num_buf[0], i64(num.bits))
-		return string(num_buf[:k]), nil
-	case .Uint:
-		k := spell.put_u64(&num_buf[0], num.bits)
-		return string(num_buf[:k]), nil
-	case .Float:
-		fs, fok := spell.float64_text(transmute(f64)num.bits, num_buf[:])
-		if !fok {
-			return "", ops_write.Refused{v, .No_Spelling}
-		}
-		return fs, nil
-	case .Wide:
+	fs, fok := spell.format_number_text(num, num_buf[:])
+	if !fok {
 		return "", ops_write.Refused{v, .No_Spelling}
 	}
-	return "", ops_write.Refused{v, .No_Spelling}
+	return fs, nil
 }
 
 @(private, require_results)

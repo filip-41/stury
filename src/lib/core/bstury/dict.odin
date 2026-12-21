@@ -66,9 +66,8 @@ dict_destroy :: proc(d: ^String_Dict) {
 	d^ = {}
 }
 
-// Fast inline WYHASH/FNV-style 32-bit hash for keys & short categorical strings (avoids out-of-line call).
 @(private)
-fast_str_hash :: #force_inline proc "contextless" (s: []u8) -> u32 #no_bounds_check {
+dict_str_hash :: #force_inline proc "contextless" (s: []u8) -> u32 #no_bounds_check {
 	n := len(s)
 	p := raw_data(s)
 	h := u64(n) * 0x9E37_79B9_7F4A_7C15
@@ -78,10 +77,12 @@ fast_str_hash :: #force_inline proc "contextless" (s: []u8) -> u32 #no_bounds_ch
 		h ~= w0 * 0xBF58_476D_1CE4_E5B9
 		h ~= w1 * 0x94D0_49BB_1331_11EB
 		if n > 16 {
-			i := 8
-			for i + 8 <= n - 8 {
-				h = (h ~ intrinsics.unaligned_load((^u64)(p[i:]))) * 0x9E37_79B9_7F4A_7C15
-				i += 8
+			if n <= 24 {
+				h = (h ~ intrinsics.unaligned_load((^u64)(p[8:]))) * 0x9E37_79B9_7F4A_7C15
+			} else {
+				for i := 8; i < n - 8; i += 8 {
+					h = (h ~ intrinsics.unaligned_load((^u64)(p[i:]))) * 0x9E37_79B9_7F4A_7C15
+				}
 			}
 		}
 	} else if n >= 4 {
@@ -193,6 +194,7 @@ dict_insert_slow :: #force_no_inline proc(d: ^String_Dict, s: []u8, h, slot_in: 
 	}
 	new_id := u32(len(d.spans))
 	if _, aerr := append(&d.spans, Dict_Entry{lo = lo, n = u32(len(s))}); aerr != nil {
+		(^runtime.Raw_Dynamic_Array)(&d.bytes).len = int(lo)
 		return 0, false, true
 	}
 	d.slots[slot] = {hash = h, id = new_id + 1}
@@ -201,7 +203,7 @@ dict_insert_slow :: #force_no_inline proc(d: ^String_Dict, s: []u8, h, slot_in: 
 
 @(private)
 dict_intern :: #force_inline proc(d: ^String_Dict, s: []u8) -> (id: u32, ok: bool, oom: bool) {
-	return dict_intern_hash(d, s, fast_str_hash(s))
+	return dict_intern_hash(d, s, dict_str_hash(s))
 }
 
 // Encodes `d` into `STREAM_DICT` payload format: `[entry_count:u32][varint lens...][utf8 bytes...]`.

@@ -11,7 +11,7 @@ import "stury:lib/core/tape"
 Splice_Meta :: struct {
 	old_start, old_end, new_start: tape.Node_Index,
 	src_lo, src_hi:                u64,
-	node_delta, byte_delta:        i64,
+	node_delta:                    i64,
 	prefix_byte_delta:             i64,
 	prefix_node_delta:             i64,
 }
@@ -45,12 +45,12 @@ assemble_spliced_document :: proc(
 		return {}, false, tape.Exceeded{kind = .Nodes, at = tape.NO_BYTE}
 	}
 	new_node_count := int(total_nodes_i64)
-	new_nodes := alloc_exact_uninit(tape.Node, new_node_count, allocator) or_return
+	new_nodes := tape.alloc_slice(tape.Node, new_node_count, allocator, zero = false) or_return
 	defer if err != nil || need_full {
 		delete(new_nodes, allocator)
 	}
 
-	metas := alloc_exact_uninit(Splice_Meta, len(splices), allocator) or_return
+	metas := tape.alloc_slice(Splice_Meta, len(splices), allocator, zero = false) or_return
 	defer delete(metas, allocator)
 
 	has_placed := false
@@ -82,7 +82,6 @@ assemble_spliced_document :: proc(
 			src_lo            = sp.src_lo,
 			src_hi            = sp.src_hi,
 			node_delta        = nd,
-			byte_delta        = bd,
 			prefix_byte_delta = running_byte_delta,
 			prefix_node_delta = running_node_delta,
 		}
@@ -141,9 +140,7 @@ assemble_spliced_document :: proc(
 	}
 	// The kinds surviving nodes spell, so removing the last carrier clears the kind.
 	if flags & tape.SPELLED_FLAGS != {} {
-		for i := 0; i < len(new_nodes) && (base.present & tape.SPELLED_FACTS) - out_doc.present != {}; i += 1 {
-			out_doc.present += tape.spelled_facts(&out_doc, tape.Node_Index(i)) & base.present
-		}
+		out_doc.present += spelled_facts_in(&out_doc, 0, tape.Node_Index(len(new_nodes)), (base.present & tape.SPELLED_FACTS) - out_doc.present)
 	}
 	return out_doc, false, nil
 }
@@ -176,7 +173,7 @@ shift_lo_fast :: #force_inline proc "contextless" (lo, last_hi: u64, prev_metas:
 	return u64(i64(lo) + running_byte_delta) if lo >= last_hi else shift_byte_offset(lo, prev_metas)
 }
 
-// Caller invariant: `prev_metas` is sorted ascending by `src_hi` and `total_delta == sum(m.byte_delta)`.
+// Caller invariant: `prev_metas` is sorted ascending by `src_hi` and `total_delta == prev_metas[len(prev_metas) - 1].prefix_byte_delta`.
 // Only `Tabular_Ext` documents can carry `SPELLING_PLACED` keys, so the common non-tabular loop stays branchless.
 @(private = "file")
 shift_node_offsets :: proc "contextless" (nodes: []tape.Node, prev_metas: []Splice_Meta, total_delta: i64, has_placed: bool) #no_bounds_check {
@@ -276,9 +273,6 @@ assemble_spliced_facts :: proc(
 	buf: [dynamic]tape.Fact
 	buf.allocator = allocator
 	non_zero_reserve(&buf, est) or_return
-	if cap(buf) < est {
-		return nil, {}, false, .Out_Of_Memory
-	}
 	defer delete(buf)
 	after_buf: [dynamic]tape.Fact
 	after_buf.allocator = allocator
@@ -308,15 +302,24 @@ assemble_spliced_facts :: proc(
 		if len(frags[si].facts) > 0 {
 			facts_spliced = true
 		}
-		for ff in frags[si].facts {
-			f := ff
-			f.node += m.new_start
+		ff_list := frags[si].facts
+		fk := 0
+		for fk < len(ff_list) && ff_list[fk].node == 0 {
+			f := ff_list[fk]
+			f.node = m.new_start
 			append(&buf, f) or_return
 			present += {f.kind}
+			fk += 1
 		}
 		for af in after_buf {
 			append(&buf, af) or_return
 			present += {af.kind}
+		}
+		for ; fk < len(ff_list); fk += 1 {
+			f := ff_list[fk]
+			f.node += m.new_start
+			append(&buf, f) or_return
+			present += {f.kind}
 		}
 		present += frags[si].present
 		running_node_delta += m.node_delta
@@ -360,9 +363,6 @@ assemble_spliced_counts :: proc(
 	buf: [dynamic]tape.Child_Count
 	buf.allocator = allocator
 	non_zero_reserve(&buf, est) or_return
-	if cap(buf) < est {
-		return nil, .Out_Of_Memory
-	}
 	defer delete(buf)
 	ci, running_node_delta := 0, i64(0)
 	for m, si in metas {
@@ -394,17 +394,9 @@ clone_shifted_ext :: proc(
 		if (len(f.uris) > 0 && facts_spliced) || .In_Place in f.dtd.flags {
 			return nil, false, nil
 		}
-		for sc in f.scopes {
-			if len(metas) > 0 {
-				lo, hi := 0, len(metas)
-				for lo < hi {
-					mid := lo + (hi - lo) >> 1
-					if metas[mid].old_end <= sc.node {
-						lo = mid + 1
-					} else {
-						hi = mid
-					}
-				}
+		if len(metas) > 0 {
+			for sc in f.scopes {
+				lo := lower_bound_old_end(metas, sc.node)
 				if lo < len(metas) && sc.node >= metas[lo].old_start {
 					return nil, false, nil
 				}
@@ -419,6 +411,9 @@ clone_shifted_ext :: proc(
 		if len(metas) > 0 {
 			min_src_lo := metas[0].src_lo
 			for k in f.keys {
+				if is_placed_key(k) {
+					continue
+				}
 				if min_src_lo < k.lo + u64(k.n) {
 					return nil, false, nil
 				}
@@ -428,7 +423,7 @@ clone_shifted_ext :: proc(
 		return nil, false, nil
 	case nil:
 	}
-	ext = tape.ext_make(old_ext^, allocator) or_return
+	ext = tape.clone_ext(old_ext, allocator) or_return
 	switch &f in ext.format {
 	case tape.Markup_Ext:
 		for &sc in f.scopes {
@@ -446,6 +441,20 @@ clone_shifted_ext :: proc(
 	return ext, true, nil
 }
 
+@(private = "file")
+lower_bound_old_end :: #force_inline proc "contextless" (metas: []Splice_Meta, idx: tape.Node_Index) -> int #no_bounds_check {
+	lo, hi := 0, len(metas)
+	for lo < hi {
+		mid := lo + (hi - lo) >> 1
+		if metas[mid].old_end <= idx {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
 // Caller invariant: `metas` is sorted ascending by `old_end` with cumulative `prefix_node_delta`.
 @(private = "file")
 shift_node_idx :: proc "contextless" (idx: tape.Node_Index, metas: []Splice_Meta) -> tape.Node_Index #no_bounds_check {
@@ -456,14 +465,6 @@ shift_node_idx :: proc "contextless" (idx: tape.Node_Index, metas: []Splice_Meta
 	if idx >= metas[n - 1].old_end {
 		return tape.Node_Index(i64(idx) + metas[n - 1].prefix_node_delta)
 	}
-	lo, hi := 0, n
-	for lo < hi {
-		mid := lo + (hi - lo) >> 1
-		if metas[mid].old_end <= idx {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
+	lo := lower_bound_old_end(metas, idx)
 	return tape.Node_Index(i64(idx) + metas[lo - 1].prefix_node_delta)
 }

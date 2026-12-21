@@ -142,6 +142,7 @@ Layout :: struct {
 	wrote:      bool, // a byte is written, so a value starts its own line
 	ascii:      bool, // `Options.ascii`
 	jcs:        bool, // RFC 8785 canonical output (`Options.jcs`)
+	non_finite: bool, // allow non-finite floats in JSON output (`--non-finite`)
 }
 
 // `write_rows` for the text the document holds: its own quotes when it is JSON5, the ASCII bytes when `ascii`.
@@ -187,6 +188,7 @@ write_walked :: #force_no_inline proc(out: ^write.Out, doc: ^tape.Document, $T: 
 	}
 	whole := .Held not_in doc.flags && !opts.jcs
 	l.jcs = opts.jcs
+	l.non_finite = opts.non_finite && !opts.jcs
 	l.ascii = opts.ascii
 	l.copy_text = whole && (doc.format == &FORMATS[.Json] || doc.format == &FORMATS[.Jsonc])
 	l.json5 = whole && doc.format == &FORMATS[.Json5]
@@ -384,7 +386,7 @@ put_scalar :: #force_inline proc(out: ^write.Out, w: ^write.Tree, l: ^Layout, at
 			write.put(out, tape.span_bytes(w.doc, t.lo, t.n))
 			return true
 		}
-		return put_number(out, w, at, t, T)
+		return put_number(out, w, at, t, l.non_finite, T)
 	case .String, .Plain:
 		return put_text(out, w, l, at, t, T)
 	case .Bytes:
@@ -616,14 +618,14 @@ put_decoded :: #force_inline proc "contextless" (p: [^]u8, d: []u8, ascii: bool)
 // spelling of the same value, any other format's in the RFC 8259 text `write.number_text` gives. Infinity and NaN have
 // none, and a JSON5 text writes them as they were read.
 @(private = "file", cold)
-put_number :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, t: tape.Node, $T: Spec) -> bool {
+put_number :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, t: tape.Node, non_finite: bool, $T: Spec) -> bool {
 	json := w.doc.format == &FORMATS[.Json5] || w.doc.format == &FORMATS[.Json] || w.doc.format == &FORMATS[.Jsonc]
 	if kind := Number_Spelling(t.spelling & tape.NUMBER_KIND); json && (kind == .Infinity || kind == .Nan) {
 		when T == .Json5 {
 			write.put(out, tape.span_bytes(w.doc, t.lo, t.n))
 			return true
 		} else {
-			if w.non_finite {
+			if non_finite {
 				if kind == .Nan {
 					write.put(out, transmute([]u8)string("null"))
 				} else {
@@ -656,7 +658,7 @@ put_number :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.No
 					return true
 				}
 			} else {
-				if w.non_finite {
+				if non_finite {
 					if f != f {
 						write.put(out, transmute([]u8)string("null"))
 						return true

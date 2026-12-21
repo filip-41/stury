@@ -8,15 +8,12 @@ import schema_check "stury:lib/schema/check"
 import "stury:lib/schema/model"
 
 // The stack room a TOML schema read probes up front (matching `json`/`xml`/`cbor`).
-@(private = "file")
-READ_STACK :: 48 * 1024
-
 // Validates `src`, a TOML text of `spec`, against compiled schema `plan` by streaming tokens
 // directly into `schema_check.Checker` without building a `tape.Document`.
 // Duplicate keys are refused by the TOML walk.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Toml_1_1, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	switch spec {
 	case .Toml_1_0:
 		return check_as(src, plan, .Toml_1_0, true, opts, sink, allocator)
@@ -58,7 +55,7 @@ load_raw :: #force_inline proc(
 	mv: model.Model_View, src: []u8, out: rawptr,
 	spec: Spec, sink: ^model.Sink, opts: model.Load_Opts, allocator: runtime.Allocator,
 ) -> model.Error {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := opts.budget.steps != 0
 	switch spec {
 	case .Toml_1_0: return load_run(mv, src, out, .Toml_1_0, true, sink, opts, allocator) if lax else load_run(mv, src, out, .Toml_1_0, false, sink, opts, allocator)

@@ -19,6 +19,21 @@ BIGNUM_BYTES_MAX :: 8192
 @(private)
 EXPONENT_MAX :: 5000
 
+@(private = "file")
+wide_signed :: #force_inline proc "contextless" (neg: bool) -> spell.Number {
+	return {u64(neg) << 63, .Wide}
+}
+
+@(private = "file")
+fraction_negative :: proc "contextless" (span: []u8) -> bool {
+	_, mantissa, _, _ := fraction_parts(span)
+	if mantissa[0] >> 5 == 6 {
+		_, tag, _ := head_of(mantissa)
+		return tag == 3
+	}
+	return mantissa[0] >> 5 == 1
+}
+
 // The value of number node `t` of `src`. A tag fact's is its tag number.
 @(private)
 number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
@@ -34,17 +49,17 @@ number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 		return bignum(span, t.spelling & tape.NUMBER_KIND == NUMBER_BIG_NEGATIVE)
 	case NUMBER_DECIMAL:
 		if !decimal_exact(span) {
-			return {0, .Wide}
+			return wide_signed(fraction_negative(span))
 		}
 		// A decimal fraction whose text is longer than this reads as `Wide`.
 		stack: [192]u8
 		limbs: [24]u32 = ---
 		text, ok := fraction_text(span, stack[:], limbs[:], false)
 		if !ok {
-			return {0, .Wide}
+			return wide_signed(fraction_negative(span))
 		}
 		n, valid := spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
-		return n if valid else {0, .Wide}
+		return n if valid else wide_signed(fraction_negative(span))
 	case NUMBER_BIGFLOAT:
 		return bigfloat(span)
 	}
@@ -82,7 +97,7 @@ negative_wide :: #force_no_inline proc "contextless" (arg: u64) -> spell.Number 
 	if arg == max(u64) {
 		return {transmute(u64)f64(-18446744073709551616.0), .Float}
 	}
-	return {transmute(u64)(-f64(arg + 1)), .Float} if holds_exactly(u128(arg) + 1) else {0, .Wide}
+	return {transmute(u64)(-f64(arg + 1)), .Float} if holds_exactly(u128(arg) + 1) else wide_signed(true)
 }
 
 @(private = "file")
@@ -131,7 +146,7 @@ bignum :: proc "contextless" (span: []u8, negative: bool) -> spell.Number {
 				continue
 			}
 			if n > MOST {
-				return {0, .Wide}
+				return wide_signed(negative)
 			}
 			digits[n] = b
 			n += 1
@@ -169,11 +184,11 @@ bignum :: proc "contextless" (span: []u8, negative: bool) -> spell.Number {
 		sticky ||= b != 0
 	}
 	if sticky || !holds_exactly(u128(top)) {
-		return {0, .Wide}
+		return wide_signed(negative)
 	}
 	f := math.ldexp(f64(top), 8 * max(len(mag) - 8, 0))
 	if math.is_inf(f) {
-		return {0, .Wide}
+		return wide_signed(negative)
 	}
 	return {transmute(u64)(-f if negative else f), .Float}
 }
@@ -195,14 +210,14 @@ bigfloat :: proc "contextless" (span: []u8) -> spell.Number {
 	_, mantissa, emajor, earg := fraction_parts(span)
 	mmajor, marg, _ := head_of(mantissa)
 	if earg > EXPONENT_MAX || mmajor > 1 || marg >= 1 << 53 {
-		return {0, .Wide}
+		return wide_signed(fraction_negative(span))
 	}
 	exp := int(earg) if emajor == 0 else -1 - int(earg)
 	m := f64(marg) if mmajor == 0 else -1 - f64(marg)
 	f := math.ldexp(m, exp)
 	// A value past binary64's range, or that rounds to zero or into the subnormals, binary64 holds inexactly.
 	if m != 0 && (math.is_inf(f) || abs(f) < 0h0010_0000_0000_0000) {
-		return {0, .Wide}
+		return wide_signed(fraction_negative(span))
 	}
 	return {transmute(u64)f, .Float}
 }

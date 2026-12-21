@@ -263,7 +263,7 @@ fault_at :: #force_inline proc "contextless" (at: u64, kind: tape.Fault_Kind, de
 @(private)
 pass_start :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), n: int, h: ^H, p: Pass_Options, steps: u64) {
 	w.n, w.h, w.delim, w.tolerate, w.start, w.line = n, h, p.delim, p.tolerate, 1, 1
-	w.steps[0] = steps_left(steps)
+	w.steps[0] = tape.steps_left(steps)
 	when .Rooms in C {
 		w.rooms = hook.rooms_end(h)
 	}
@@ -271,13 +271,6 @@ pass_start :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), n: i
 		w.columns = ~u64(0)
 		w.columns_hi = {~u64(0), ~u64(0), ~u64(0)}
 	}
-}
-
-// What `Pass.steps` starts with for `Budget.steps` `steps`: one more, so that 0 says the walk opened one past them, and
-// every container for a budget of none.
-@(private = "file")
-steps_left :: #force_inline proc "contextless" (steps: u64) -> u64 {
-	return steps + 1 if steps != 0 && steps < max(u64) else max(u64)
 }
 
 // The result `r` of walk `w`, as `WALK_STEPS` at the byte it stopped when its hook was stopped by the steps run out.

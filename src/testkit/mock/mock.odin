@@ -415,13 +415,21 @@ ir_int :: proc(ir: ^Ir, at: tape.Node_Index) -> i64 {
 @(private = "file")
 ir_text :: proc(ir: ^Ir, at: tape.Node_Index, d: ^rules.Description) -> string {
 	if at == tape.NO_NODE { return "" }
-	s, ok := tape.node_text_read(ir.doc.format, ir.doc.src, ir.doc.nodes[at], d.allocator)
-	if !ok {
+	stack: [256]u8 = ---
+	s, owned, status := tape.decode_text(ir.doc, at, stack[:], d.allocator)
+	defer if owned != nil { delete(owned, d.allocator) }
+	if status != .Ok {
 		ir.ok = false
 		return ""
 	}
-	append(&d.texts, s)
-	return s
+	if len(s) == 0 { return "" }
+	cp, cerr := strings.clone(s, d.allocator)
+	if cerr != nil {
+		ir.ok = false
+		return ""
+	}
+	append(&d.texts, cp)
+	return cp
 }
 
 @(private = "file")

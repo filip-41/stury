@@ -123,14 +123,10 @@ keep_scopes :: proc(doc: ^tape.Document, whole: bool) -> (err: tape.Error) {
 		}
 		last = f.node
 		end := f.node + (tape.Node_Index(nodes[f.node].n) if nodes[f.node].kind == .Object else 1)
-		// The scopes before this one that hold it are its ancestors, the nearest last.
-		parent := u32(k) - 1 if k > 0 else tape.NO_SCOPE
-		for parent != tape.NO_SCOPE && scopes[parent].end <= f.node {
-			parent = scopes[parent].parent
-		}
-		scopes[k] = {node = f.node, end = end, parent = parent}
+		scopes[k] = {node = f.node, end = end, parent = tape.NO_SCOPE}
 		k += 1
 	}
+	tape.scope_parents(scopes)
 	held: []tape.Held_Span
 	origin: tape.Origin
 	dtd: tape.Markup_Dtd

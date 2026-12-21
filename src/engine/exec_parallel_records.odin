@@ -3,6 +3,7 @@ package engine
 import "base:runtime"
 import "core:mem"
 import "stury:formats/json"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import ops_build "stury:lib/ops/build"
@@ -245,7 +246,7 @@ drain_coarse_slot :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: tape.
 				// Slice from `tail_pos` so consumed prefixes released via `release_input` are never re-read.
 				tail_src := j.src[tail_pos:c.hi]
 				sub: Exec_Result
-				if j.tf == .Lines && j.jspec != .Json5 && len(tail_src) >= 3 && tail_src[0] == 0xEF && tail_src[1] == 0xBB && tail_src[2] == 0xBF {
+				if j.tf == .Lines && j.jspec != .Json5 && spell.bom_length(tail_src) > 0 {
 					sub = {err = .Read_Error, read_err = tape.Fault{at = tail_pos, kind = .Bad_Char}}
 				} else {
 					sub = exec_conditional_whole(j.plan, &tail_dec, tail_src, &tail_opts)

@@ -61,27 +61,28 @@ write_schema :: proc(d: ^rules.Description, allocator := context.allocator) -> (
 
 	count_uses(&w, d.root, false)
 	if len(d.anchors) > 0 {
-		for changed := true; changed; {
+		for changed := true; changed && !w.oom; {
 			changed = false
 			for x in d.anchors {
-				if w.uses[x.node] != 2 && dynamic_reached(&w, x.name) {
+				if w.oom { break }
+				if x.node >= 0 && int(x.node) < len(w.uses) && w.uses[x.node] != 2 && dynamic_reached(&w, x.name) {
 					count_uses(&w, x.node, true)
 					changed = true
 				}
 			}
 		}
 	}
-	for changed := w.anchored; changed; {
+	for changed := w.anchored; changed && !w.oom; {
 		changed = false
-		for k := 0; k < len(w.defs); k += 1 {
-			if resource := d.nodes[w.defs[k]].resource; resource != d.root && w.uses[resource] != 2 {
+		for k := 0; k < len(w.defs) && !w.oom; k += 1 {
+			resource := d.nodes[w.defs[k]].resource
+			if resource != d.root && resource >= 0 && int(resource) < len(w.uses) && w.uses[resource] != 2 {
 				count_uses(&w, resource, true)
 				changed = true
 			}
 		}
 	}
-	if w.oom { return {}, make_error(.No_Memory, "", "out of memory", allocator = allocator) }
-	if w.refused != "" { return {}, make_error(.Unsupported, w.refused, "unsupported schema feature for 2020-12 writer", allocator = allocator) }
+	if w.oom || w.refused != "" { return {}, write_failure(&w, allocator) }
 	if len(w.defs) > 0 {
 		base_sort.ordered(w.defs[:])
 		if len(d.nodes) <= INLINE_SPANS {
@@ -170,21 +171,21 @@ sw_ref_text :: #force_inline proc "contextless" (w: ^Schema_Writer, j: rules.Nod
 	return string(w.refs_buf[sp.off:][:sp.n])
 }
 
-@(private = "file", cold)
-sw_grow_frames :: #force_no_inline proc(w: ^Schema_Writer) -> bool {
-	new_cap := w.frames_cap * 2
-	fresh, err := make([]Node_Frame, new_cap, w.allocator)
+@(private, cold)
+sw_grow :: #force_no_inline proc(w: ^Schema_Writer, ptr: ^[^]$T, slen, scap: ^int, inline_cap: int) -> bool {
+	new_cap := scap^ * 2
+	fresh, err := make([]T, new_cap, w.allocator)
 	if err != nil || len(fresh) < new_cap { w.oom = true; return false }
-	copy(fresh, w.frames[:w.depth])
-	if w.frames_cap > INLINE_FRAMES { free(w.frames, w.allocator) }
-	w.frames = raw_data(fresh)
-	w.frames_cap = new_cap
+	copy(fresh, ptr^[:slen^])
+	if scap^ > inline_cap { free(ptr^, w.allocator) }
+	ptr^ = raw_data(fresh)
+	scap^ = new_cap
 	return true
 }
 
 @(private = "file")
 sw_push_frame :: #force_inline proc(w: ^Schema_Writer, f: Node_Frame) -> bool {
-	if w.depth == w.frames_cap && !sw_grow_frames(w) { return false }
+	if w.depth == w.frames_cap && !sw_grow(w, &w.frames, &w.depth, &w.frames_cap, INLINE_FRAMES) { return false }
 	w.frames[w.depth] = f
 	w.depth += 1
 	return true
@@ -452,11 +453,8 @@ sw_enter_node :: proc(w: ^Schema_Writer, i: rules.Node_Index, is_root: bool) -> 
 		}
 		for x in w.d.anchors {
 			if x.node == i {
-				if strings.has_prefix(x.name, "$") {
-					sw_put_joined(w, "$dynamicAnchor", "_", x.name[1:])
-				} else {
-					sw_put(w, "$dynamicAnchor", x.name)
-				}
+				buf: [128]u8 = ---
+				sw_put(w, "$dynamicAnchor", dynamic_anchor_name(w, x, buf[:]))
 			}
 		}
 	}
@@ -472,11 +470,11 @@ sw_enter_node :: proc(w: ^Schema_Writer, i: rules.Node_Index, is_root: bool) -> 
 	if n.description != "" { sw_put(w, "description", n.description) }
 	if n.content_encoding != "" { sw_put(w, "contentEncoding", n.content_encoding) }
 	if n.content_media_type != "" { sw_put(w, "contentMediaType", n.content_media_type) }
-	if v, ok := n.default_of.?; ok { sw_key(w, "default"); tw_value(&w.tw, v, w.allocator) }
+	if n.default_of != nil { sw_key(w, "default"); tw_value(&w.tw, n.default_of) }
 	if len(n.examples) > 0 {
 		sw_key(w, "examples")
 		tw_open_array(&w.tw)
-		for v in n.examples { tw_value(&w.tw, v, w.allocator) }
+		for v in n.examples { tw_value(&w.tw, v) }
 		tw_close(&w.tw)
 	}
 	if n.deprecated { sw_key(w, "deprecated"); tw_bool(&w.tw, true) }
@@ -487,12 +485,9 @@ sw_enter_node :: proc(w: ^Schema_Writer, i: rules.Node_Index, is_root: bool) -> 
 		for x in w.d.anchors {
 			if x.node == target {
 				id_buf: [48]u8 = ---
+				name_buf: [128]u8 = ---
 				id := id_of_buf(x.resource, &id_buf)
-				if strings.has_prefix(x.name, "$") {
-					sw_put_joined(w, "$dynamicRef", id, "#_", x.name[1:])
-				} else {
-					sw_put_joined(w, "$dynamicRef", id, "#", x.name)
-				}
+				sw_put_joined(w, "$dynamicRef", id, "#", dynamic_anchor_name(w, x, name_buf[:]))
 				break
 			}
 		}
@@ -500,10 +495,10 @@ sw_enter_node :: proc(w: ^Schema_Writer, i: rules.Node_Index, is_root: bool) -> 
 	if n.has_enum {
 		sw_key(w, "enum")
 		tw_open_array(&w.tw)
-		for v in n.enum_of { tw_value(&w.tw, v, w.allocator) }
+		for v in n.enum_of { tw_value(&w.tw, v) }
 		tw_close(&w.tw)
 	}
-	if v, ok := n.const_of.?; ok { sw_key(w, "const"); tw_value(&w.tw, v, w.allocator) }
+	if n.const_of != nil { sw_key(w, "const"); tw_value(&w.tw, n.const_of) }
 
 	format_pat := sw_put_rules(w, rl) if rl != {} else ""
 	wrap_contains := n.array >= 0 && w.d.arrays[n.array].contains != nil && !w.d.arrays[n.array].evaluates_contains && w.has_uneval_items

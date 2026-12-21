@@ -5,6 +5,7 @@ import "core:math"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
+import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 import "stury:lib/schema/rules"
 import "stury:testkit/util"
@@ -371,66 +372,30 @@ validate_fast_leaf_bounds_edge_cases :: proc(t: ^testing.T) {
 	ok_v := Nums{si = 0, su = 10_000_000_000_000_000_000, big = 1 << 55, flt = 1.5, f32v = 0, mul = 2.5}
 	testing.expect_value(t, model.validate(&m, &ok_v), nil)
 
-	// Exclusive minimum 0 rejects 0.0 and -0.0.
-	{
-		v := ok_v
-		v.flt = math.copy_sign_f64(0.0, -1.0)
-		err := model.validate(&m, &v)
-		defer model.error_destroy(err)
-		expect_kind(t, err, .Below_Minimum)
+	check :: proc(t: ^testing.T, m: ^model.Model(Nums), v: Nums, want: model.Error_Kind, loc := #caller_location) {
+		vv := v; err := model.validate(m, &vv); defer model.error_destroy(err); expect_kind(t, err, want, loc = loc)
 	}
-	// Non-finite f64 / f32 rejected.
-	for bad in ([3]f64{math.nan_f64(), math.inf_f64(1), math.inf_f64(-1)}) {
-		v := ok_v
-		v.flt = bad
-		err := model.validate(&m, &v)
-		defer model.error_destroy(err)
-		expect_kind(t, err, .Non_Finite)
-	}
-	{
-		v := ok_v
-		v.f32v = math.inf_f32(1)
-		err := model.validate(&m, &v)
-		defer model.error_destroy(err)
-		expect_kind(t, err, .Non_Finite)
-	}
-	// Exclusive max on int and float.
-	{
-		v := ok_v
-		v.si = 100
-		err := model.validate(&m, &v)
-		defer model.error_destroy(err)
-		expect_kind(t, err, .Above_Maximum)
-	}
-	{
-		v := ok_v
-		v.f32v = 10.0
-		err := model.validate(&m, &v)
-		defer model.error_destroy(err)
-		expect_kind(t, err, .Above_Maximum)
-	}
-	// Large i64 outside f64 exact range must not lose precision (2^55 - 1 < 2^55).
-	{
-		v := ok_v
-		v.big = (1 << 55) - 1
-		err := model.validate(&m, &v)
-		defer model.error_destroy(err)
-		expect_kind(t, err, .Below_Minimum)
-	}
-	// Large u64 > max(i64) exceeding bound fails.
-	{
-		v := ok_v
-		v.su = 10_000_000_000_000_000_001
-		err := model.validate(&m, &v)
-		defer model.error_destroy(err)
-		expect_kind(t, err, .Above_Maximum)
-	}
-	// multiple_of still enforced.
-	{
-		v := ok_v
-		v.mul = 2.25
-		err := model.validate(&m, &v)
-		defer model.error_destroy(err)
-		expect_kind(t, err, .Not_Multiple)
-	}
+	v := ok_v; v.flt = math.copy_sign_f64(0.0, -1.0); check(t, &m, v, .Below_Minimum)
+	for bad in ([3]f64{math.nan_f64(), math.inf_f64(1), math.inf_f64(-1)}) { v = ok_v; v.flt = bad; check(t, &m, v, .Non_Finite) }
+	v = ok_v; v.si = 100; check(t, &m, v, .Above_Maximum)
+	v = ok_v; v.f32v = 10.0; check(t, &m, v, .Above_Maximum)
+	v = ok_v; v.big = (1 << 55) - 1; check(t, &m, v, .Below_Minimum)
+	v = ok_v; v.su = 10_000_000_000_000_000_001; check(t, &m, v, .Above_Maximum)
+	v = ok_v; v.mul = 2.25; check(t, &m, v, .Not_Multiple)
+
+	// B090a C1: []u8 len rules count raw bytes, not base64 text chars.
+	Blob_Len :: struct { raw: []u8 `model:"len>=4,len<=6"` }
+	bm, bcerr := model.compile(nil, Blob_Len); defer model.destroy(&bm); testing.expect_value(t, bcerr, nil)
+	short_b, good_b := Blob_Len{raw = {1, 2, 3}}, Blob_Len{raw = {1, 2, 3, 4}}
+	berr := model.validate(&bm, &short_b); defer model.error_destroy(berr); expect_kind(t, berr, .Too_Short)
+	testing.expect_value(t, model.validate(&bm, &good_b), nil)
+
+	// B090a C5+C11: val_run_judged shares remaining budget instead of resetting per child.
+	Judged_Arr :: struct { xs: []int `model:"unique"` }
+	jm, jcerr := model.compile(nil, Judged_Arr); defer model.destroy(&jm); testing.expect_value(t, jcerr, nil)
+	jv := Judged_Arr{xs = {1, 2, 3, 4, 5}}
+	jerr := model.validate(&jm, &jv, opts = {budget = {nodes = 6}}); defer model.error_destroy(jerr)
+	exc, is_exc := jerr.(tape.Error)
+	_, ok_exc := exc.(tape.Exceeded)
+	testing.expectf(t, is_exc && ok_exc, "want Exceeded, got %v", jerr)
 }

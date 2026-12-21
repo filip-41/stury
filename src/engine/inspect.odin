@@ -802,14 +802,12 @@ inspect_bstury_json :: proc(b: ^[dynamic]u8, src: []u8, opts: tape.Options, file
 	present: tape.Facts
 	is_tabular := false
 	has_archive := false
-	has_raw_source := false
 	for &ld, di in stream.docs {
 		if di == 0 {
 			inspect_collect_root_meta(&meta, &ld.document, allocator) or_return
 			is_tabular = ld.meta.is_tabular
 		}
-		if ld.meta.has_archive    { has_archive = true }
-		if ld.meta.has_raw_source { has_raw_source = true }
+		if ld.meta.has_archive { has_archive = true }
 		total_nodes += u64(len(ld.document.nodes))
 		present += ld.document.present
 		dd, derr := inspect_doc_max_depth(&ld.document, allocator)
@@ -839,7 +837,6 @@ inspect_bstury_json :: proc(b: ^[dynamic]u8, src: []u8, opts: tape.Options, file
 	jb_field_str(b, &first, "origin_framing", framing_names[info.origin_framing]) or_return
 	jb_field_bool(b, &first, "is_tabular", is_tabular) or_return
 	jb_field_bool(b, &first, "has_archive", has_archive) or_return
-	jb_field_bool(b, &first, "has_raw_source", has_raw_source) or_return
 	jb_field_str(b, &first, "root_kind", enum_name(&INSPECT_KIND_NAMES, meta.root_kind, "unknown") if info.doc_count > 0 else "empty") or_return
 	jb_field_u64(b, &first, "node_count", total_nodes) or_return
 	jb_field_u64(b, &first, "max_depth", u64(max_depth)) or_return

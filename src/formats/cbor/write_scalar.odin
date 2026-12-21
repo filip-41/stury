@@ -355,13 +355,14 @@ Text_Tag_Kind :: enum u8 {
 // verbatim and URI spellings, or the number of a tag in decimal. False for a tag CBOR has no spelling of.
 @(private)
 text_tag_of :: proc(name: string) -> (t: Text_Tag, ok: bool) {
+	if tape.is_yaml_timestamp_tag(name) {
+		return {kind = .Timestamp}, true
+	}
 	switch name {
 	case "datetime":
 		return {kind = .Date_Time}, true
 	case "date-local":
 		return {kind = .Full_Date}, true
-	case "!!timestamp", "!<tag:yaml.org,2002:timestamp>", "tag:yaml.org,2002:timestamp":
-		return {kind = .Timestamp}, true
 	}
 	n, parsed := strconv.parse_u64_of_base(name, 10)
 	return {kind = .Number, number = n}, parsed && len(name) > 0

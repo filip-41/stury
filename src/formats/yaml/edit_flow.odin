@@ -129,7 +129,7 @@ flow_eol_comment_end :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, fro
 	for q < bound && (src[q] == ' ' || src[q] == '\t') { q += 1 }
 	if q >= bound || src[q] != '#' { return 0, false, nil }
 	if !allow_eol {
-		if !cx.opts.reflow { return 0, false, edit.refuse(.Layout_Reflow_Needed, "flow collection comment conflicts with reorder", n.base, q) }
+		if !cx.opts.reflow { return 0, false, edit.refuse(.Layout_Reflow_Needed, "flow collection comment conflicts with reorder", q) }
 		emit_yaml_reflow(cx, h, c) or_return
 		return 0, true, nil
 	}
@@ -141,7 +141,7 @@ flow_eol_comment_end :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, fro
 @(private)
 regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []Item, removed: []bool, d: ^edit.Container_Delta, has_order: bool) -> Edit_Error {
 	src, c_lo, c_hi := cx.src, cx.lo[c], cx.hi[c]
-	if c_hi < c_lo + 2 { return edit.refuse(.Bad_Handle, "cannot locate flow container bounds", n.base, c_lo) }
+	if c_hi < c_lo + 2 { return edit.refuse(.Bad_Handle, "cannot locate flow container bounds", c_lo) }
 	is_obj, num_base := cx.doc.nodes[c].kind == .Object, len(items)
 	inner_lo, inner_hi := c_lo + 1, c_hi - 1
 
@@ -172,7 +172,7 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 	for r in removed { left -= int(r) }
 	if left == 0 && ins_n == 0 {
 		if scan_hash_comment(src, inner_lo, inner_hi) >= 0 {
-			if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "clearing commented flow collection requires reflow", n.base, c_lo) }
+			if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "clearing commented flow collection requires reflow", c_lo) }
 			return emit_yaml_reflow(cx, h, c)
 		}
 		return add_splice(cx, inner_lo, inner_hi, nil, tape.Node_Index(c), false)
@@ -248,7 +248,7 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 			}
 			prev_end := item_hi[k - 1] if k > 0 else inner_lo
 			if scan_hash_comment(src, prev_end, ilo) >= 0 || scan_hash_comment(src, ihi, next_bound) >= 0 {
-				if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "flow collection comment conflicts with reorder", n.base, ilo) }
+				if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "flow collection comment conflicts with reorder", ilo) }
 				return emit_yaml_reflow(cx, h, c)
 			}
 			item_hi[k] = ihi
@@ -354,7 +354,7 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 		if k < last_surv || has_tail_ins {
 			if cp := scan_flow_comma(src, del_hi, bound); cp >= 0 {
 				if scan_hash_comment(src, del_hi, u64(cp)) >= 0 {
-					if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "flow deletion hits comment before comma", n.base, del_hi) }
+					if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "flow deletion hits comment before comma", del_hi) }
 					return emit_yaml_reflow(cx, h, c)
 				}
 				del_hi = u64(cp) + 1
@@ -375,7 +375,7 @@ regroup_flow :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []It
 				if bytes.index_any(src[it.end:del_hi], {'\n', '\r'}) < 0 {
 					for del_hi < bound && src[del_hi] != '\n' && src[del_hi] != '\r' { del_hi += 1 }
 				} else {
-					if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "flow deletion hits comment", n.base, del_hi) }
+					if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "flow deletion hits comment", del_hi) }
 					return emit_yaml_reflow(cx, h, c)
 				}
 			}

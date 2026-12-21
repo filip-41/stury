@@ -31,14 +31,24 @@ find_change :: proc(cmp: ^schema.Comparison, keyword: string) -> (old_s, new_s: 
 }
 
 @(private = "file")
-compare_sql_pair :: proc(t: ^testing.T, old_sql, new_sql: string) -> (schema.Comparison, rules.Description, rules.Description) {
-	old_d, oerr := ddl.compile_description(transmute([]u8)string(old_sql))
+compare_sql_pair :: proc(t: ^testing.T, old_sql, new_sql: string, opts := ddl.Compile_Options{}) -> (schema.Comparison, rules.Description, rules.Description) {
+	old_d, oerr := ddl.compile_description(transmute([]u8)string(old_sql), opts)
 	testing.expect_value(t, oerr.kind, ddl.Error_Kind.None)
-	new_d, nerr := ddl.compile_description(transmute([]u8)string(new_sql))
+	new_d, nerr := ddl.compile_description(transmute([]u8)string(new_sql), opts)
 	testing.expect_value(t, nerr.kind, ddl.Error_Kind.None)
 	cmp, cerr := schema.compare(&old_d, &new_d)
 	testing.expect(t, cerr == nil)
 	return cmp, old_d, new_d
+}
+
+@(private = "file")
+expect_fk_rows :: proc(t: ^testing.T, sql: string, cols: []string, cells: []Maybe(string), want_len: int, loc := #caller_location) -> (^Compiled, []ddl.Fk_Violation) {
+	c := must_compile(t, sql, loc = loc)
+	ext := sql_ext(c)
+	vs, verr := ddl.check_self_foreign_keys_flat(ext.foreign_keys, ext.schema_name, ext.table_name, ext.primary_key, cols, cells)
+	testing.expect(t, verr == nil, loc = loc)
+	testing.expect_value(t, len(vs), want_len, loc = loc)
+	return c, vs
 }
 
 @(test)
@@ -50,7 +60,8 @@ test_ext_keys_and_clone :: proc(t: ^testing.T) {
 		id INT NOT NULL PRIMARY KEY,
 		email TEXT UNIQUE,
 		org_id INT REFERENCES orgs(id),
-		UNIQUE (tenant_dummy)
+		UNIQUE (tenant_dummy),
+		FOREIGN KEY (tenant_dummy) REFERENCES orgs(id)
 	);
 	`
 	// The bogus group above names no column and is dropped from the ext.
@@ -101,100 +112,65 @@ test_ext_keys_and_clone :: proc(t: ^testing.T) {
 @(test)
 test_self_fk_flat_pass_missing_and_null :: proc(t: ^testing.T) {
 	util.deadline(t)
-	// Self-reference: a NULL/missing manager passes (MATCH SIMPLE), a
-	// present-but-absent manager fails.
-	c := must_compile(t, "CREATE TABLE employees (id INT NOT NULL PRIMARY KEY, manager_id INT REFERENCES employees(id));")
+	// Self-reference: a NULL/missing manager passes (MATCH SIMPLE), a present-but-absent manager fails.
+	c, vs := expect_fk_rows(t,
+		"CREATE TABLE employees (id INT NOT NULL PRIMARY KEY, manager_id INT REFERENCES employees(id));",
+		{"id", "manager_id"}, {"1", nil, "2", "1", "3", "99", "4", "2"}, 1)
 	defer destroy(c)
-	ext := sql_ext(c)
-	cols := []string{"id", "manager_id"}
-	cells := []Maybe(string){
-		"1", nil,
-		"2", "1",
-		"3", "99",
-		"4", "2",
-	}
-	vs, verr := ddl.check_self_foreign_keys_flat(ext.foreign_keys, ext.schema_name, ext.table_name, ext.primary_key, cols, cells)
 	defer ddl.fk_violations_destroy(vs)
-	testing.expect(t, verr == nil)
-	testing.expect_value(t, len(vs), 1)
 	if len(vs) == 1 {
 		testing.expect_value(t, vs[0].row, 2)
 		testing.expect_value(t, len(vs[0].values), 1)
-		testing.expect_value(t, vs[0].values[0], "99")
+		testing.expect_value(t, vs[0].values[0], Maybe(string)("99"))
 		testing.expect_value(t, vs[0].ref_table, "employees")
 	}
+	// Partial `col_names` omitting `manager_id` skips the FK instead of reporting false violations (C5).
+	ext := sql_ext(c)
+	vs_p, verr_p := ddl.check_self_foreign_keys_flat(ext.foreign_keys, ext.schema_name, ext.table_name, ext.primary_key, {"id"}, {"1", "2"})
+	defer ddl.fk_violations_destroy(vs_p)
+	testing.expect(t, verr_p == nil && len(vs_p) == 0)
 
 	// Non-self foreign key is skipped, never a violation.
-	c2 := must_compile(t, "CREATE TABLE orders (id INT NOT NULL PRIMARY KEY, org_id INT REFERENCES orgs(id));")
+	c2, vs2 := expect_fk_rows(t,
+		"CREATE TABLE orders (id INT NOT NULL PRIMARY KEY, org_id INT REFERENCES orgs(id));",
+		{"id", "org_id"}, {"10", "2", "11", "7", "12", nil}, 0)
 	defer destroy(c2)
-	ext2 := sql_ext(c2)
-	ocols := []string{"id", "org_id"}
-	ocells := []Maybe(string){
-		"10", "2",
-		"11", "7",
-		"12", nil,
-	}
-	vs2, verr2 := ddl.check_self_foreign_keys_flat(ext2.foreign_keys, ext2.schema_name, ext2.table_name, ext2.primary_key, ocols, ocells)
 	defer ddl.fk_violations_destroy(vs2)
-	testing.expect(t, verr2 == nil)
-	testing.expect_value(t, len(vs2), 0)
 
 	// Empty ref_columns on a self-reference resolves to the primary key.
-	c3 := must_compile(t, "CREATE TABLE nodes (id INT NOT NULL PRIMARY KEY, parent_id INT REFERENCES nodes);")
+	c3, vs3 := expect_fk_rows(t,
+		"CREATE TABLE nodes (id INT NOT NULL PRIMARY KEY, parent_id INT REFERENCES nodes);",
+		{"ID", "PARENT_ID"}, {"1", nil, "2", "5"}, 1)
 	defer destroy(c3)
-	ext3 := sql_ext(c3)
-	ncols := []string{"ID", "PARENT_ID"}
-	ncells := []Maybe(string){
-		"1", nil,
-		"2", "5",
-	}
-	vs3, verr3 := ddl.check_self_foreign_keys_flat(ext3.foreign_keys, ext3.schema_name, ext3.table_name, ext3.primary_key, ncols, ncells)
 	defer ddl.fk_violations_destroy(vs3)
-	testing.expect(t, verr3 == nil)
-	testing.expect_value(t, len(vs3), 1)
 	if len(vs3) == 1 {
 		testing.expect_value(t, vs3[0].row, 1)
 		testing.expect_value(t, vs3[0].ref_columns[0], "id")
 	}
 
 	// Composite self-referencing foreign key: the whole tuple must be present; partial NULL passes under MATCH SIMPLE.
-	c4 := must_compile(t, "CREATE TABLE nodes (tenant_id INT NOT NULL, node_id INT NOT NULL, parent_tenant INT, parent_node INT, PRIMARY KEY (tenant_id, node_id), FOREIGN KEY (parent_tenant, parent_node) REFERENCES nodes(tenant_id, node_id));")
+	c4, vs4 := expect_fk_rows(t,
+		"CREATE TABLE nodes (tenant_id INT NOT NULL, node_id INT NOT NULL, parent_tenant INT, parent_node INT, PRIMARY KEY (tenant_id, node_id), FOREIGN KEY (parent_tenant, parent_node) REFERENCES nodes(tenant_id, node_id));",
+		{"tenant_id", "node_id", "parent_tenant", "parent_node"},
+		{"1", "9", nil, nil, "1", "10", "1", "9", "1", "11", "1", nil, "1", "12", "1", "8"}, 1)
 	defer destroy(c4)
-	ext4 := sql_ext(c4)
-	ccols := []string{"tenant_id", "node_id", "parent_tenant", "parent_node"}
-	ccells := []Maybe(string){
-		"1", "9", nil, nil,
-		"1", "10", "1", "9",
-		"1", "11", "1", nil,
-		"1", "12", "1", "8",
-	}
-	vs4, verr4 := ddl.check_self_foreign_keys_flat(ext4.foreign_keys, ext4.schema_name, ext4.table_name, ext4.primary_key, ccols, ccells)
 	defer ddl.fk_violations_destroy(vs4)
-	testing.expect(t, verr4 == nil)
-	testing.expect_value(t, len(vs4), 1)
 	if len(vs4) == 1 {
 		testing.expect_value(t, vs4[0].row, 3)
 		testing.expect_value(t, len(vs4[0].values), 2)
-		testing.expect_value(t, vs4[0].values[0], "1")
-		testing.expect_value(t, vs4[0].values[1], "8")
+		testing.expect_value(t, vs4[0].values[0], Maybe(string)("1"))
+		testing.expect_value(t, vs4[0].values[1], Maybe(string)("8"))
 	}
 }
 
 @(test)
 test_compare_reports_key_changes :: proc(t: ^testing.T) {
 	util.deadline(t)
-	defer free_all(context.temp_allocator)
 	old_sql := "CREATE TABLE users (id INT NOT NULL, email TEXT, org_id INT);"
 	new_sql := "CREATE TABLE users (id INT NOT NULL PRIMARY KEY, email TEXT UNIQUE, org_id INT REFERENCES orgs(id));"
-	old_d, oerr := ddl.compile_description(transmute([]u8)string(old_sql))
-	testing.expect_value(t, oerr.kind, ddl.Error_Kind.None)
+	cmp, old_d, new_d := compare_sql_pair(t, old_sql, new_sql)
 	defer rules.description_destroy(&old_d)
-	new_d, nerr := ddl.compile_description(transmute([]u8)string(new_sql))
-	testing.expect_value(t, nerr.kind, ddl.Error_Kind.None)
 	defer rules.description_destroy(&new_d)
-
-	cmp, cerr := schema.compare(&old_d, &new_d)
-	testing.expect(t, cerr == nil)
 	defer schema.comparison_destroy(&cmp)
 
 	opk, npk, epk, fpk := find_change(&cmp, "primaryKey")
@@ -238,7 +214,6 @@ test_compare_reports_key_changes :: proc(t: ^testing.T) {
 @(test)
 test_fk_qualified_ref_unqualified_table :: proc(t: ^testing.T) {
 	util.deadline(t)
-	defer free_all(context.temp_allocator)
 	// Exported predicate: a qualified ref matches a table declared bare,
 	// an unqualified ref matches any schema, a foreign schema does not.
 	testing.expect(t, ddl.is_self_reference("public.employees", "", "employees"))
@@ -247,18 +222,11 @@ test_fk_qualified_ref_unqualified_table :: proc(t: ^testing.T) {
 	testing.expect(t, !ddl.is_self_reference("other.employees", "public", "employees"))
 	testing.expect(t, !ddl.is_self_reference("public.orders", "", "employees"))
 
-	c := must_compile(t, "CREATE TABLE employees (id INT NOT NULL PRIMARY KEY, manager_id INT REFERENCES public.employees(id));")
+	c, vs := expect_fk_rows(t,
+		"CREATE TABLE employees (id INT NOT NULL PRIMARY KEY, manager_id INT REFERENCES public.employees(id));",
+		{"id", "manager_id"}, {"1", nil, "3", "99"}, 1)
 	defer destroy(c)
-	ext := sql_ext(c)
-	cols := []string{"id", "manager_id"}
-	cells := []Maybe(string){
-		"1", nil,
-		"3", "99",
-	}
-	vs, verr := ddl.check_self_foreign_keys_flat(ext.foreign_keys, ext.schema_name, ext.table_name, ext.primary_key, cols, cells)
 	defer ddl.fk_violations_destroy(vs)
-	testing.expect(t, verr == nil)
-	testing.expect_value(t, len(vs), 1)
 }
 
 @(test)
@@ -287,21 +255,13 @@ test_fk_mismatch_and_duplicate_pk_errors :: proc(t: ^testing.T) {
 @(test)
 test_fk_dedup_and_empty_ref_resolution :: proc(t: ^testing.T) {
 	util.deadline(t)
-	// Identical duplicate declarations collapse to one on `Sql_Table_Ext`.
-	c := must_compile(t, "CREATE TABLE employees (id INT NOT NULL PRIMARY KEY, manager_id INT REFERENCES employees(id), FOREIGN KEY (manager_id) REFERENCES employees(id));")
+	// Identical duplicate declarations (including bare vs qualified self-FK, C9) collapse to one on `Sql_Table_Ext`.
+	c, vs := expect_fk_rows(t,
+		"CREATE TABLE employees (id INT NOT NULL PRIMARY KEY, manager_id INT REFERENCES employees(id), FOREIGN KEY (manager_id) REFERENCES public.employees(id));",
+		{"id", "manager_id"}, {"1", nil, "3", "99"}, 1)
 	defer destroy(c)
-	ext, is_sql := c.description.ext.(rules.Sql_Table_Ext)
-	testing.expect(t, is_sql)
-	testing.expect_value(t, len(ext.foreign_keys), 1)
-	cols := []string{"id", "manager_id"}
-	cells := []Maybe(string){
-		"1", nil,
-		"3", "99",
-	}
-	vs, verr := ddl.check_self_foreign_keys_flat(ext.foreign_keys, ext.schema_name, ext.table_name, ext.primary_key, cols, cells)
 	defer ddl.fk_violations_destroy(vs)
-	testing.expect(t, verr == nil)
-	testing.expect_value(t, len(vs), 1)
+	testing.expect_value(t, len(sql_ext(c).foreign_keys), 1)
 
 	// An empty ref list resolves against the same-file referenced PK.
 	c2 := must_compile(t, "CREATE TABLE orgs (id INT NOT NULL PRIMARY KEY);\nCREATE TABLE users (id INT NOT NULL, org_id INT REFERENCES orgs);", {table_name = "users"})
@@ -322,13 +282,16 @@ test_fk_dedup_and_empty_ref_resolution :: proc(t: ^testing.T) {
 	testing.expect_value(t, extf.foreign_keys[0].ref_columns[0], "tenant_id")
 	testing.expect_value(t, extf.foreign_keys[0].ref_columns[1], "org_id")
 
-	// A qualified ref to a table declared bare resolves too.
+	// A qualified ref to a table declared bare resolves too; unqualified prefers caller's schema (C6).
 	cq := must_compile(t, "CREATE TABLE orgs (id INT NOT NULL PRIMARY KEY);\nCREATE TABLE users (id INT NOT NULL, org_id INT REFERENCES public.orgs);", {table_name = "users"})
 	defer destroy(cq)
 	extq := sql_ext(cq)
 	testing.expect_value(t, len(extq.foreign_keys), 1)
 	testing.expect_value(t, len(extq.foreign_keys[0].ref_columns), 1)
 	testing.expect_value(t, extq.foreign_keys[0].ref_columns[0], "id")
+	cs := must_compile(t, "CREATE TABLE a.orgs (id INT PRIMARY KEY);\nCREATE TABLE b.orgs (k INT PRIMARY KEY);\nCREATE TABLE b.users (org_id INT REFERENCES orgs);", {table_name = "b.users"})
+	defer destroy(cs)
+	testing.expect_value(t, sql_ext(cs).foreign_keys[0].ref_columns[0], "k")
 
 	// A genuinely absent referenced table keeps the empty ref list.
 	ca := must_compile(t, "CREATE TABLE users (id INT NOT NULL, org_id INT REFERENCES orgs);", {table_name = "users"})
@@ -351,18 +314,12 @@ test_fk_dedup_and_empty_ref_resolution :: proc(t: ^testing.T) {
 @(test)
 test_compare_key_changes_downgrade_verdicts :: proc(t: ^testing.T) {
 	util.deadline(t)
-	defer free_all(context.temp_allocator)
-	old_d, oerr := ddl.compile_description(transmute([]u8)string("CREATE TABLE users (id INT NOT NULL);"))
-	testing.expect_value(t, oerr.kind, ddl.Error_Kind.None)
+	cmp, old_d, new_d := compare_sql_pair(t, "CREATE TABLE users (id INT NOT NULL);", "CREATE TABLE users (id INT NOT NULL PRIMARY KEY);")
 	defer rules.description_destroy(&old_d)
-	new_d, nerr := ddl.compile_description(transmute([]u8)string("CREATE TABLE users (id INT NOT NULL PRIMARY KEY);"))
-	testing.expect_value(t, nerr.kind, ddl.Error_Kind.None)
 	defer rules.description_destroy(&new_d)
+	defer schema.comparison_destroy(&cmp)
 
 	// Tightening (Narrows): backward downgraded, forward still proven.
-	cmp, cerr := schema.compare(&old_d, &new_d)
-	testing.expect(t, cerr == nil)
-	defer schema.comparison_destroy(&cmp)
 	testing.expect_value(t, cmp.old_in_new.verdict, schema.Verdict.Unknown)
 	testing.expect_value(t, cmp.old_in_new.reason, "primaryKey")
 	testing.expect_value(t, cmp.new_in_old.verdict, schema.Verdict.Yes)
@@ -375,14 +332,12 @@ test_compare_key_changes_downgrade_verdicts :: proc(t: ^testing.T) {
 	testing.expect_value(t, cmp_r.old_in_new.verdict, schema.Verdict.Yes)
 
 	// Case-only ref spelling and an empty-vs-explicit ref list are no change.
-	a_d, aerr := ddl.compile_description(transmute([]u8)string("CREATE TABLE users (id INT NOT NULL, org_id INT REFERENCES ORGS);\nCREATE TABLE orgs (id INT NOT NULL PRIMARY KEY);"), {table_name = "users"})
-	testing.expect_value(t, aerr.kind, ddl.Error_Kind.None)
+	cmp_f, a_d, b_d := compare_sql_pair(t,
+		"CREATE TABLE users (id INT NOT NULL, org_id INT REFERENCES ORGS);\nCREATE TABLE orgs (id INT NOT NULL PRIMARY KEY);",
+		"CREATE TABLE users (id INT NOT NULL, org_id INT REFERENCES orgs(ID));\nCREATE TABLE orgs (id INT NOT NULL PRIMARY KEY);",
+		{table_name = "users"})
 	defer rules.description_destroy(&a_d)
-	b_d, berr := ddl.compile_description(transmute([]u8)string("CREATE TABLE users (id INT NOT NULL, org_id INT REFERENCES orgs(ID));\nCREATE TABLE orgs (id INT NOT NULL PRIMARY KEY);"), {table_name = "users"})
-	testing.expect_value(t, berr.kind, ddl.Error_Kind.None)
 	defer rules.description_destroy(&b_d)
-	cmp_f, cerr_f := schema.compare(&a_d, &b_d)
-	testing.expect(t, cerr_f == nil)
 	defer schema.comparison_destroy(&cmp_f)
 	_, _, _, has_fk := find_change(&cmp_f, "foreignKey")
 	testing.expect(t, !has_fk)
@@ -457,41 +412,26 @@ test_fk_cross_schema_no_collision_and_delimiter_safe_composite :: proc(t: ^testi
 	util.deadline(t)
 
 	// Cross-schema non-collision: billing.invoices referencing auth.invoices is not a self-reference.
-	c := must_compile(t, "CREATE TABLE billing.invoices (id INT NOT NULL PRIMARY KEY, parent_id INT REFERENCES auth.invoices(id));")
+	c, vs_auth := expect_fk_rows(t,
+		"CREATE TABLE billing.invoices (id INT NOT NULL PRIMARY KEY, parent_id INT REFERENCES auth.invoices(id));",
+		{"id", "parent_id"}, {"1", "99"}, 0)
 	defer destroy(c)
-	ext := sql_ext(c)
-	cols := []string{"id", "parent_id"}
-	cells := []Maybe(string){
-		"1", "99",
-	}
-	vs_auth, err_auth := ddl.check_self_foreign_keys_flat(ext.foreign_keys, ext.schema_name, ext.table_name, ext.primary_key, cols, cells)
 	defer ddl.fk_violations_destroy(vs_auth)
-	testing.expect(t, err_auth == nil)
-	testing.expect_value(t, len(vs_auth), 0)
 
 	// Same schema or unqualified self-reference is enforced.
-	c_same := must_compile(t, "CREATE TABLE billing.invoices (id INT NOT NULL PRIMARY KEY, parent_id INT REFERENCES billing.invoices(id));")
+	c_same, vs_same := expect_fk_rows(t,
+		"CREATE TABLE billing.invoices (id INT NOT NULL PRIMARY KEY, parent_id INT REFERENCES billing.invoices(id));",
+		{"id", "parent_id"}, {"1", "99"}, 1)
 	defer destroy(c_same)
-	ext_same := sql_ext(c_same)
-	vs_same, err_same := ddl.check_self_foreign_keys_flat(ext_same.foreign_keys, ext_same.schema_name, ext_same.table_name, ext_same.primary_key, cols, cells)
 	defer ddl.fk_violations_destroy(vs_same)
-	testing.expect(t, err_same == nil)
-	testing.expect_value(t, len(vs_same), 1)
 
 	// Composite self-FK with 0x1f inside component values must not collide.
-	c_comp := must_compile(t, "CREATE TABLE nodes (a TEXT NOT NULL, b TEXT NOT NULL, pa TEXT, pb TEXT, PRIMARY KEY (a, b), FOREIGN KEY (pa, pb) REFERENCES nodes(a, b));")
+	c_comp, vs_comp := expect_fk_rows(t,
+		"CREATE TABLE nodes (a TEXT NOT NULL, b TEXT NOT NULL, pa TEXT, pb TEXT, PRIMARY KEY (a, b), FOREIGN KEY (pa, pb) REFERENCES nodes(a, b));",
+		{"a", "b", "pa", "pb"},
+		{"x\x1fy", "z", nil, nil, "k1", "v1", "x\x1fy", "z", "k2", "v2", "x", "y\x1fz"}, 1)
 	defer destroy(c_comp)
-	ext_comp := sql_ext(c_comp)
-	comp_cols := []string{"a", "b", "pa", "pb"}
-	comp_cells := []Maybe(string){
-		"x\x1fy", "z", nil, nil,
-		"k1", "v1", "x\x1fy", "z",
-		"k2", "v2", "x", "y\x1fz",
-	}
-	vs_comp, err_comp := ddl.check_self_foreign_keys_flat(ext_comp.foreign_keys, ext_comp.schema_name, ext_comp.table_name, ext_comp.primary_key, comp_cols, comp_cells)
 	defer ddl.fk_violations_destroy(vs_comp)
-	testing.expect(t, err_comp == nil)
-	testing.expect_value(t, len(vs_comp), 1)
 	if len(vs_comp) == 1 {
 		testing.expect_value(t, vs_comp[0].row, 2)
 	}
@@ -502,26 +442,18 @@ test_fk_match_full_omitted_ref_arity_and_unique_dedup :: proc(t: ^testing.T) {
 	util.deadline(t)
 
 	// MATCH FULL: all-NULL passes, partial NULL fails, complete matching passes, complete non-matching fails.
-	c_mf := must_compile(t, "CREATE TABLE nodes (tenant_id INT NOT NULL, org_id INT NOT NULL, p_tenant INT, p_org INT, PRIMARY KEY (tenant_id, org_id), FOREIGN KEY (p_tenant, p_org) REFERENCES nodes(tenant_id, org_id) MATCH FULL);")
+	c_mf, vs_mf := expect_fk_rows(t,
+		"CREATE TABLE nodes (tenant_id INT NOT NULL, org_id INT NOT NULL, p_tenant INT, p_org INT, PRIMARY KEY (tenant_id, org_id), FOREIGN KEY (p_tenant, p_org) REFERENCES nodes(tenant_id, org_id) MATCH FULL);",
+		{"tenant_id", "org_id", "p_tenant", "p_org"},
+		{"1", "9", nil, nil, "1", "10", "1", nil, "1", "11", "1", "9", "1", "12", "1", "8"}, 2)
 	defer destroy(c_mf)
-	ext_mf := sql_ext(c_mf)
-	testing.expect_value(t, len(ext_mf.foreign_keys), 1)
-	if len(ext_mf.foreign_keys) == 1 {
-		testing.expect(t, ext_mf.foreign_keys[0].match_full)
-	}
-	mf_cols := []string{"tenant_id", "org_id", "p_tenant", "p_org"}
-	mf_cells := []Maybe(string){
-		"1", "9", nil, nil,
-		"1", "10", "1", nil,
-		"1", "11", "1", "9",
-		"1", "12", "1", "8",
-	}
-	vs_mf, err_mf := ddl.check_self_foreign_keys_flat(ext_mf.foreign_keys, ext_mf.schema_name, ext_mf.table_name, ext_mf.primary_key, mf_cols, mf_cells)
 	defer ddl.fk_violations_destroy(vs_mf)
-	testing.expect(t, err_mf == nil)
-	testing.expect_value(t, len(vs_mf), 2)
+	ext_mf := sql_ext(c_mf)
+	testing.expect(t, len(ext_mf.foreign_keys) == 1 && ext_mf.foreign_keys[0].match_full)
 	if len(vs_mf) == 2 {
 		testing.expect_value(t, vs_mf[0].row, 1)
+		testing.expect_value(t, vs_mf[0].values[0], Maybe(string)("1"))
+		testing.expect_value(t, vs_mf[0].values[1], nil)
 		testing.expect_value(t, vs_mf[1].row, 3)
 	}
 
@@ -531,8 +463,8 @@ test_fk_match_full_omitted_ref_arity_and_unique_dedup :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(mis_pk.message, "column count mismatch"), mis_pk.message)
 	ddl.error_destroy(&mis_pk)
 
-	// Duplicate UNIQUE constraints collapse in ext and array keys.
-	c_uq := must_compile(t, "CREATE TABLE t (id INT PRIMARY KEY, email TEXT UNIQUE, UNIQUE (email), UNIQUE (EMAIL));", {as_array = true})
+	// Duplicate UNIQUE constraints (including UNIQUE matching PK, G156-F01) collapse in ext and array keys.
+	c_uq := must_compile(t, "CREATE TABLE t (id INT PRIMARY KEY, email TEXT UNIQUE, UNIQUE (id), UNIQUE (email), UNIQUE (EMAIL));", {as_array = true})
 	defer destroy(c_uq)
 	ext_uq, is_sql := c_uq.description.ext.(rules.Sql_Table_Ext)
 	testing.expect(t, is_sql)

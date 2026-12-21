@@ -4,7 +4,7 @@ import "base:runtime"
 import "core:bytes"
 import "core:fmt"
 import "core:io"
-import "core:math"
+import "stury:lib/base/spell"
 import "core:strings"
 import "core:sync"
 import "stury:engine"
@@ -93,20 +93,14 @@ value_emit_tokens :: proc(
 				if take(sink, .String, query.text_of(b64)) != nil { return false }
 			}
 		case .Number:
-			nonfinite_text :: #force_inline proc "contextless" (f: f64) -> string {
-				if math.is_nan(f) { return "NaN" }
-				if math.is_inf(f, 1) { return "Infinity" }
-				if math.is_inf(f, -1) { return "-Infinity" }
-				return ""
-			}
 			nf_text := ""
 			if allow_nonfinite {
 				if v.kind == .Double {
-					nf_text = nonfinite_text(v.f)
+					nf_text = spell.nonfinite_f64(v.f)
 				} else if v.kind == .Node || v.kind == .Overlay {
 					nv, nst := query.number_of(h, v)
 					if nst != .Ok { return false }
-					if nv.kind == .Double { nf_text = nonfinite_text(nv.f) }
+					if nv.kind == .Double { nf_text = spell.nonfinite_f64(nv.f) }
 					query.release(h, nv)
 				}
 			}
@@ -778,11 +772,6 @@ write_all_to :: proc(w: io.Writer, b: []u8) -> bool {
 	return true
 }
 
-@(private, optimization_mode = "favor_size")
-append_pointer_seg :: proc(sb: ^strings.Builder, seg: string) -> bool {
-	return tape.append_pointer_seg(&sb.buf, seg) == nil
-}
-
 @(private = "file", optimization_mode = "favor_size")
 node_pointer_path :: proc(doc: ^tape.Document, target: tape.Node_Index, alloc: runtime.Allocator, root := tape.ROOT) -> (path: string, owned: bool, depth: int) {
 	if doc == nil || target == tape.NO_NODE || int(target) >= len(doc.nodes) || int(root) >= len(doc.nodes) {
@@ -794,12 +783,7 @@ node_pointer_path :: proc(doc: ^tape.Document, target: tape.Node_Index, alloc: r
 	ok, err := tape.node_path(doc, target, &np, alloc, root = root)
 	if err != nil || !ok || len(np.segs) == 0 { return "/", false, 0 }
 	sb := strings.builder_make(alloc)
-	for seg in np.segs {
-		#partial switch seg.kind {
-		case .Index: fmt.sbprintf(&sb, "/%d", seg.index)
-		case .Key, .Text: _ = append_pointer_seg(&sb, tape.node_path_seg_key(&np, seg))
-		}
-	}
+	_, _ = tape.append_node_path_pointer(&sb.buf, &np)
 	return strings.to_string(sb), true, len(np.segs)
 }
 
@@ -835,7 +819,7 @@ SHEET_WORKBOOK_EXTRA_FACTS :: tape.Facts{.Formula, .Merge, .Style, .Hidden, .Tab
 @(private = "file")
 yaml_skip_leading :: proc "contextless" (b: []u8) -> int {
 	i := 0
-	if len(b) >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { i = 3 }
+	if has_utf8_bom(b) { i = 3 }
 	for i < len(b) {
 		switch b[i] {
 		case ' ', '\t', '\r', '\n':

@@ -166,7 +166,7 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 		w.allocator, w.ctx, w.depth = vw.alloc, &rctx, base_depth
 
 		for {
-			k, ok := build.validate_worker_next(vw)
+			k, ok := build.worker_cursor_next(&vw.claim, len(vw.chunks))
 			if !ok {
 				break
 			}
@@ -182,10 +182,7 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 				when LAX {
 					res = hook.steps_result(res, w.steps[0])
 				}
-				if intrinsics.expect(w.owned, false) {
-					hook.levels_free(&w)
-					w.stack, w.room, w.depth, w.owned = raw_data(stack[:]), WALK_LEVELS, base_depth, false
-				}
+				hook.levels_reset(&w, raw_data(stack[:]), WALK_LEVELS, base_depth)
 				if intrinsics.expect(u8(res) != 0, false) {
 					_, err, _ := hook.walk_error(res, &RULES)
 					chunk.count = count
@@ -268,7 +265,7 @@ concat_plan_window :: proc(r: ^tape.Records, limit: int, chunks: []tape.Record_C
 		}
 		avg = max((p - pos) / samples, 1)
 	}
-	win_end, wok := binary.concat_window_end(pos, n, r.index, avg, limit, PARALLEL_MIN_WINDOW)
+	win_end, wok := build.window_end(pos, n, r.index, avg, limit, 8, 3, PARALLEL_MIN_WINDOW)
 	if !wok {
 		return 0, 0, 0, false
 	}
@@ -319,5 +316,5 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 	scan_one :: #force_inline proc(lr: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, backing, batch_alloc: runtime.Allocator, lent: ^[]tape.Node) -> int {
 		return records_scan_one(lr, demand, out, docs, S, LAX, read, backing, batch_alloc, true, lent)
 	}
-	return binary.records_scan_concat_parallel(r, &FORMATS[S], demand, out, docs, cap, S, read, caller, concat_plan_window, false, scan_one)
+	return binary.records_scan_concat_parallel(r, &FORMATS[S], demand, out, docs, cap, S, read, caller, concat_plan_window, scan_one)
 }

@@ -5,9 +5,10 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
+import "core:strconv"
 import "core:strings"
 import "stury:lib/base/regex"
-import "stury:lib/core/docbuf"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/check"
@@ -25,12 +26,8 @@ Sample_Options :: struct {
 }
 
 // Takes each sample, a document borrowed for the call: it does not own its source, which the sampler frees afterwards.
-Sample_Sink :: #type proc(doc: ^tape.Document, user: rawptr)
-
-@(private)
-Part :: struct {
-	node: rules.Node_Index,
-}
+// Return `true` to continue generating samples, or `false` to stop early.
+Sample_Sink :: #type proc(doc: ^tape.Document, user: rawptr) -> bool
 
 @(private)
 Gen :: struct {
@@ -39,6 +36,9 @@ Gen :: struct {
 	extra:      int,
 	room:       int,
 	culprit:    rules.Node_Index,
+	is_xml:     bool,
+	xml_attrs:  map[rules.Node_Index]string,
+	xml_id_seq: u64,
 	scratch:    runtime.Allocator,
 	eval:       ^mem.Dynamic_Arena,
 	eval_a:     runtime.Allocator,
@@ -54,23 +54,17 @@ Gen :: struct {
 }
 
 @(private)
-rng_next :: #force_inline proc "contextless" (state: ^u64) -> u64 {
-	state^ += 0x9e3779b97f4a7c15
-	z := state^
-	z = (z ~ (z >> 30)) * 0xbf58476d1ce4e5b9
-	z = (z ~ (z >> 27)) * 0x94d049bb133111eb
-	return z ~ (z >> 31)
-}
-
-@(private)
 below :: #force_inline proc "contextless" (g: ^Gen, n: int) -> int {
-	return int(rng_next(&g.state) % u64(max(n, 1)))
+	return spell.splitmix_below(&g.state, n)
 }
 
 @(require_results)
 sample_each :: proc(d: ^rules.Description, opts: Sample_Options, sink: Sample_Sink, user: rawptr, allocator := context.allocator) -> Error {
 	if d == nil || d.root < 0 || int(d.root) >= len(d.nodes) {
 		return make_error(.Bad_Option, "description", "empty description", allocator = allocator)
+	}
+	if sink == nil {
+		return make_error(.Bad_Option, "sink", "nil sample sink", allocator = allocator)
 	}
 	if allocator.procedure == nil {
 		return {kind = .No_Memory, message = "out of memory"}
@@ -92,6 +86,7 @@ sample_each :: proc(d: ^rules.Description, opts: Sample_Options, sink: Sample_Si
 	g := Gen {
 		d       = &asserted,
 		state   = opts.seed,
+		is_xml  = is_xml_sample_schema(&asserted, &plan),
 		scratch = mem.dynamic_arena_allocator(&arena),
 		eval    = &eval_arena,
 		eval_a  = mem.dynamic_arena_allocator(&eval_arena),
@@ -105,9 +100,10 @@ sample_each :: proc(d: ^rules.Description, opts: Sample_Options, sink: Sample_Si
 	for _ in 0 ..< max(opts.count, 1) {
 		mem.dynamic_arena_reset(&arena)
 		mem.dynamic_arena_reset(&eval_arena)
+		g.xml_attrs = {}
 		if !draw_verified(&g, &plan, opts) { return no_sample_error(&g, .No_Invalid_Sample if opts.invalid else .No_Sample, allocator) }
-		if opts.comments { attach_comments(&g) }
-		sink(&g.doc, user)
+		if opts.comments && !attach_comments(&g) { return make_error(.No_Memory, "sample", "out of memory", allocator = allocator) }
+		if !sink(&g.doc, user) { break }
 	}
 	return {}
 }
@@ -116,15 +112,15 @@ sample_each :: proc(d: ^rules.Description, opts: Sample_Options, sink: Sample_Si
 sample :: proc(d: ^rules.Description, opts := Sample_Options{}, allocator := context.allocator) -> ([]tape.Document, Error) {
 	Collect :: struct { list: [dynamic]tape.Document, oom: bool }
 	ctx := Collect{list = make([dynamic]tape.Document, 0, min(max(opts.count, 1), 64), allocator)}
-	err := sample_each(d, opts, proc(doc: ^tape.Document, user: rawptr) {
+	err := sample_each(d, opts, proc(doc: ^tape.Document, user: rawptr) -> bool {
 		c := (^Collect)(user)
-		if c.oom { return }
+		if c.oom { return false }
 		owning := doc^
 		owning.flags += {.Owns_Src}
 		cp, cerr := tape.clone_document(&owning, c.list.allocator)
-		if cerr != nil { c.oom = true; return }
-		before := len(c.list)
-		if _, aerr := append(&c.list, cp); aerr != nil || len(c.list) == before { tape.destroy_document(&cp); c.oom = true }
+		if cerr != nil { c.oom = true; return false }
+		if _, aerr := append(&c.list, cp); aerr != nil { tape.destroy_document(&cp); c.oom = true; return false }
+		return true
 	}, &ctx, allocator)
 	if err.kind != .None || ctx.oom {
 		for &t in ctx.list { tape.destroy_document(&t) }
@@ -135,17 +131,14 @@ sample :: proc(d: ^rules.Description, opts := Sample_Options{}, allocator := con
 	return ctx.list[:], {}
 }
 
-@(private)
-format_sample :: proc(name: string, allocator: runtime.Allocator) -> string {
-	g := Gen{scratch = allocator, backing = allocator}
-	return format_text(&g, name)
-}
-
 @(private = "file")
 no_sample_error :: proc(g: ^Gen, kind: Error_Kind, allocator: runtime.Allocator) -> Error {
 	at := g.culprit if g.culprit != rules.NONE else g.d.root
 	steps := make([dynamic]tape.Step, g.scratch)
-	seen := make([]bool, len(g.d.nodes), g.scratch)
+	seen, serr := make([]bool, len(g.d.nodes), g.scratch)
+	if serr != nil || len(seen) < len(g.d.nodes) {
+		return make_error(kind, "sample", "no sample found", allocator = allocator)
+	}
 	ps := Path_Search{d = g.d, target = at, steps = &steps, seen = seen}
 	return make_error(kind, "sample", "no sample found", 0, steps[:] if reaches_node(&ps, g.d.root, 0) else nil, allocator)
 }
@@ -189,6 +182,11 @@ reaches_node :: proc(s: ^Path_Search, at: rules.Node_Index, depth: int) -> bool 
 		for dep in o.dependents { if dn, ok := dep.node.?; ok && through_node(s, dn, depth + 1, tape.Name(dep_kw), tape.Name(dep.name)) { return true } }
 		if through_node(s, o.additional, depth + 1, tape.Name("additionalProperties")) || through_node(s, o.keys, depth + 1, tape.Name("propertyNames")) { return true }
 	}
+	if ao, has := rules.node_attributes(n); has {
+		for m in s.d.objects[ao].members {
+			if through_node(s, m.node, depth + 1, tape.Name("attributes"), tape.Name(m.name)) { return true }
+		}
+	}
 	return false
 }
 
@@ -196,7 +194,7 @@ reaches_node :: proc(s: ^Path_Search, at: rules.Node_Index, depth: int) -> bool 
 through_node :: proc(s: ^Path_Search, node: rules.Node_Index, depth: int, steps: ..tape.Step) -> bool {
 	if node == rules.NONE { return false }
 	before := len(s.steps)
-	append(s.steps, ..steps)
+	if _, aerr := append(s.steps, ..steps); aerr != nil { return false }
 	if reaches_node(s, node, depth) { return true }
 	resize(s.steps, before)
 	return false
@@ -212,9 +210,9 @@ XML_SAMPLE_FORMAT := tape.Format {
 	facts     = tape.COMMENTS + {.Attribute},
 	caps      = {.Json_Numbers},
 	dups      = .Last,
-	number    = docbuf.strict_number,
-	same_text = docbuf.plain_same_text,
-	key_hash  = docbuf.plain_key_hash,
+	number    = tape.number_strict,
+	same_text = tape.plain_same_text,
+	key_hash  = tape.plain_key_hash,
 }
 
 @(private = "file")
@@ -223,36 +221,42 @@ is_xml_sample_schema :: proc "contextless" (d: ^rules.Description, plan: ^check.
 	return plan.has_attrs || len(plan.target_ns) > 0
 }
 
+@(private = "file")
+check_passed :: #force_inline proc "contextless" (valid: bool, sink: ^check.Sink, single_fail: bool) -> bool {
+	return (!valid && len(sink.entries) == 1) if single_fail else valid
+}
+
 @(private)
 eval_sample :: proc(g: ^Gen, plan: ^check.Plan, v: rules.Value, single_fail: bool) -> bool {
 	mem.dynamic_arena_reset(g.eval)
+	g.xml_id_seq = 0
 	sink: check.Sink
 	if single_fail { check.sink_init(&sink, g.eval_a) }
 	defer if single_fail { check.sink_destroy(&sink) }
-	if is_xml_sample_schema(g.d, plan) {
+	if g.is_xml {
 		ok: bool
 		g.doc, ok = value_to_xml_tape(g, v, &g.tokens, g.eval_a)
 		if !ok { return false }
 		res := check.check_document(&g.doc, plan, {}, &sink if single_fail else nil, g.eval_a)
 		valid := res.valid
 		check.result_destroy(&res)
-		return (!valid && len(sink.entries) == 1) if single_fail else valid
+		return check_passed(valid, &sink, single_fail)
 	}
 	res := check.check_value(v, plan, {}, &sink if single_fail else nil, g.eval_a)
 	valid := res.valid
 	check.result_destroy(&res)
-	passed := (!valid && len(sink.entries) == 1) if single_fail else valid
-	if !passed { return false }
+	if !check_passed(valid, &sink, single_fail) { return false }
 	ok: bool
 	g.doc, ok = value_to_tape(v, &g.tokens, g.eval_a)
 	return ok
 }
 
 @(private = "file")
-sample_val_cmp :: proc "contextless" (a, b: rules.Value) -> (cmp: int, ok: bool) {
-	if an, aok := a.(rules.Number_Text); aok {
-		if bn, bok := b.(rules.Number_Text); bok {
-			return rules.decimal_compare(rules.decimal_of(an.text), rules.decimal_of(bn.text)), true
+sample_val_cmp :: proc(a, b: rules.Value, scratch: runtime.Allocator) -> (cmp: int, ok: bool) {
+	b1, b2: [64]u8 = ---, ---
+	if at, _, aok := rules.value_number_text(a, b1[:], scratch); aok && spell.valid_decimal_text(at) {
+		if bt, _, bok := rules.value_number_text(b, b2[:], scratch); bok && spell.valid_decimal_text(bt) {
+			return spell.decimal_compare(spell.decimal_parse(at), spell.decimal_parse(bt)), true
 		}
 		return 0, false
 	}
@@ -271,7 +275,26 @@ sample_val_cmp :: proc "contextless" (a, b: rules.Value) -> (cmp: int, ok: bool)
 }
 
 @(private = "file")
-repair_sql_row :: proc(mems: []rules.Member_Value, checks: []rules.Sql_Check) {
+bump_value :: proc(v: rules.Value, scratch: runtime.Allocator) -> (rules.Value, bool) {
+	buf: [64]u8 = ---
+	if nt, _, aok := rules.value_number_text(v, buf[:], scratch); aok && spell.valid_decimal_text(nt) {
+		d := spell.decimal_parse(nt)
+		if d.wide == "" && d.point <= 18 {
+			if f, fok := strconv.parse_f64(nt); fok {
+				s := strconv.write_float(buf[:], f + 1, 'g', -1, 64, {})
+				if cp, cerr := strings.clone(s, scratch); cerr == nil {
+					return rules.Number_Text{text = cp}, true
+				}
+			}
+		}
+	} else if s, sok := v.(string); sok {
+		if cp, cerr := strings.concatenate({s, "x"}, scratch); cerr == nil { return cp, true }
+	}
+	return v, false
+}
+
+@(private = "file")
+repair_sql_row :: proc(mems: []rules.Member_Value, checks: []rules.Sql_Check, scratch: runtime.Allocator) {
 	passes := min(len(checks) * 2, 16)
 	for _ in 0 ..< passes {
 		changed := false
@@ -282,7 +305,7 @@ repair_sql_row :: proc(mems: []rules.Member_Value, checks: []rules.Sql_Check) {
 				if m.key == chk.rhs { ri = idx }
 			}
 			if li < 0 || ri < 0 || li == ri { continue }
-			cmp, ok := sample_val_cmp(mems[li].value, mems[ri].value)
+			cmp, ok := sample_val_cmp(mems[li].value, mems[ri].value, scratch)
 			if !ok { continue }
 			switch chk.op {
 			case .Eq:
@@ -290,17 +313,34 @@ repair_sql_row :: proc(mems: []rules.Member_Value, checks: []rules.Sql_Check) {
 					mems[ri].value = mems[li].value
 					changed = true
 				}
-			case .Lt, .Lte:
+			case .Lt:
+				if cmp > 0 {
+					mems[li].value, mems[ri].value = mems[ri].value, mems[li].value
+					changed = true
+				} else if cmp == 0 {
+					if nv, nok := bump_value(mems[ri].value, scratch); nok { mems[ri].value = nv; changed = true }
+				}
+			case .Lte:
 				if cmp > 0 {
 					mems[li].value, mems[ri].value = mems[ri].value, mems[li].value
 					changed = true
 				}
-			case .Gt, .Gte:
+			case .Gt:
+				if cmp < 0 {
+					mems[li].value, mems[ri].value = mems[ri].value, mems[li].value
+					changed = true
+				} else if cmp == 0 {
+					if nv, nok := bump_value(mems[li].value, scratch); nok { mems[li].value = nv; changed = true }
+				}
+			case .Gte:
 				if cmp < 0 {
 					mems[li].value, mems[ri].value = mems[ri].value, mems[li].value
 					changed = true
 				}
 			case .Neq:
+				if cmp == 0 {
+					if nv, nok := bump_value(mems[ri].value, scratch); nok { mems[ri].value = nv; changed = true }
+				}
 			}
 		}
 		if !changed { break }
@@ -308,13 +348,13 @@ repair_sql_row :: proc(mems: []rules.Member_Value, checks: []rules.Sql_Check) {
 }
 
 @(private = "file")
-repair_sql_checks :: proc(v: rules.Value, checks: []rules.Sql_Check) {
+repair_sql_checks :: proc(v: rules.Value, checks: []rules.Sql_Check, scratch: runtime.Allocator) {
 	if mems, is_obj := v.([]rules.Member_Value); is_obj {
-		repair_sql_row(mems, checks)
+		repair_sql_row(mems, checks, scratch)
 	} else if arr, is_arr := v.([]rules.Value); is_arr {
 		for el in arr {
 			if el_mems, is_obj2 := el.([]rules.Member_Value); is_obj2 {
-				repair_sql_row(el_mems, checks)
+				repair_sql_row(el_mems, checks, scratch)
 			}
 		}
 	}
@@ -329,14 +369,15 @@ draw_verified :: proc(g: ^Gen, plan: ^check.Plan, opts: Sample_Options) -> bool 
 		sql_checks = sext.checks
 	}
 	for attempt in 0 ..< tries {
-		g.extra, g.room, g.culprit = attempt / 4, opts.size if opts.size > 0 else 1 << 16, rules.NONE
-		v, drawn := draw_value(g, {{node = g.d.root}}, depth)
+		g.extra, g.room, g.culprit = min(attempt / 4, 16), opts.size if opts.size > 0 else 1 << 16, rules.NONE
+		clear(&g.xml_attrs)
+		v, drawn := draw_value(g, {g.d.root}, depth)
 		if !drawn { continue }
 		if opts.invalid {
 			if break_value(g, plan, v) { return true }
 		} else {
 			if len(sql_checks) > 0 {
-				repair_sql_checks(v, sql_checks)
+				repair_sql_checks(v, sql_checks, g.scratch)
 			}
 			if eval_sample(g, plan, v, false) {
 				return true
@@ -356,20 +397,22 @@ takes :: proc "contextless" (k: rules.Kinds, of: rules.Kind) -> bool { return of
 FLATTEN_DEDUP_FROM :: 32
 
 @(private = "file")
-flatten_parts :: proc(g: ^Gen, out: ^[dynamic]Part, seen: ^map[rules.Node_Index]struct{}, node: rules.Node_Index, hops: int) -> bool {
+flatten_parts :: proc(g: ^Gen, out: ^[dynamic]rules.Node_Index, seen: ^map[rules.Node_Index]struct{}, node: rules.Node_Index, hops: int) -> bool {
 	if node == rules.NONE { return true }
 	if len(out^) >= FLATTEN_DEDUP_FROM {
 		if seen.allocator.procedure == nil {
-			seen^ = make(map[rules.Node_Index]struct{}, 64, g.scratch)
+			m, merr := make(map[rules.Node_Index]struct{}, 64, g.scratch)
+			if merr != nil { return false }
+			seen^ = m
 			for prev in out^ {
-				if prev.node != rules.NONE { seen^[prev.node] = {} }
+				if prev != rules.NONE { seen^[prev] = {} }
 			}
 		}
 		if node in seen^ { return true }
 		seen^[node] = {}
 	}
 	if hops > 128 { return false }
-	append(out, Part{node = node})
+	if _, aerr := append(out, node); aerr != nil { return false }
 	n := &g.d.nodes[node]
 	if r, ok := n.ref.?; ok && !flatten_parts(g, out, seen, r, hops + 1) { return false }
 	if r, ok := n.dynamic_ref.?; ok && !flatten_parts(g, out, seen, r, hops + 1) { return false }
@@ -390,16 +433,16 @@ flatten_parts :: proc(g: ^Gen, out: ^[dynamic]Part, seen: ^map[rules.Node_Index]
 }
 
 @(private)
-draw_value :: proc(g: ^Gen, given: []Part, depth: int) -> (v: rules.Value, ok: bool) {
+draw_value :: proc(g: ^Gen, given: []rules.Node_Index, depth: int, only_string := false) -> (v: rules.Value, ok: bool) {
 	defer if !ok && g.culprit == rules.NONE {
-		for p in given { if p.node != rules.NONE { g.culprit = p.node } }
+		for p in given { if p != rules.NONE { g.culprit = p } }
 	}
 	if depth < -6 || !spend(g, 1) { return }
-	all: []Part
+	all: []rules.Node_Index
 	single_rule: [1]^rules.Rules
 	list: []^rules.Rules
-	if len(given) == 1 && given[0].node != rules.NONE {
-		n := &g.d.nodes[given[0].node]
+	if len(given) == 1 && given[0] != rules.NONE {
+		n := &g.d.nodes[given[0]]
 		if n.ref == nil && n.dynamic_ref == nil && len(n.all_of) == 0 && len(n.any_of) == 0 && len(n.one_of) == 0 && n.cond.test == nil {
 			all = given
 			single_rule[0] = &n.rules
@@ -407,27 +450,38 @@ draw_value :: proc(g: ^Gen, given: []Part, depth: int) -> (v: rules.Value, ok: b
 		}
 	}
 	if all == nil {
-		all_dyn := make([dynamic]Part, g.scratch)
+		all_dyn := make([dynamic]rules.Node_Index, g.scratch)
 		seen: map[rules.Node_Index]struct{}
 		for p in given {
-			if !flatten_parts(g, &all_dyn, &seen, p.node, 0) { return }
+			if !flatten_parts(g, &all_dyn, &seen, p, 0) { return }
 		}
 		all = all_dyn[:]
 	}
 	for p in all {
-		if p.node == rules.NONE { continue }
-		n := &g.d.nodes[p.node]
-		if c, has := n.const_of.?; has { return c, true }
+		if p == rules.NONE { continue }
+		n := &g.d.nodes[p]
+		if n.const_of != nil {
+			if only_string && rules.value_kind(n.const_of) != .String { return }
+			return n.const_of, true
+		}
 		if n.has_enum {
-			if len(n.enum_of) == 0 { return }
-			return n.enum_of[below(g, len(n.enum_of))], true
+			if !only_string {
+				if len(n.enum_of) == 0 { return }
+				return n.enum_of[below(g, len(n.enum_of))], true
+			}
+			str_cands := make([dynamic]rules.Value, g.scratch)
+			for ev in n.enum_of {
+				if rules.value_kind(ev) == .String { append(&str_cands, ev) }
+			}
+			if len(str_cands) == 0 { return }
+			return str_cands[below(g, len(str_cands))], true
 		}
 	}
-	allowed := rules.EVERY_KIND - {.Bytes}
+	allowed := rules.Kinds{.String} if only_string else (rules.EVERY_KIND - {.Bytes})
 	if depth <= 0 { allowed -= {.Array, .Object} }
 	for p in all {
-		if p.node == rules.NONE { continue }
-		k := g.d.nodes[p.node].kinds
+		if p == rules.NONE { continue }
+		k := g.d.nodes[p].kinds
 		if .Number in k { k += {.Integer} }
 		allowed &= k
 	}
@@ -444,8 +498,8 @@ draw_value :: proc(g: ^Gen, given: []Part, depth: int) -> (v: rules.Value, ok: b
 		if len(all) <= len(inline_rules) {
 			rn := 0
 			for p in all {
-				if p.node != rules.NONE {
-					inline_rules[rn] = &g.d.nodes[p.node].rules
+				if p != rules.NONE {
+					inline_rules[rn] = &g.d.nodes[p].rules
 					rn += 1
 				}
 			}
@@ -453,7 +507,7 @@ draw_value :: proc(g: ^Gen, given: []Part, depth: int) -> (v: rules.Value, ok: b
 		} else {
 			list_dyn := make([dynamic]^rules.Rules, 0, len(all), g.scratch)
 			for p in all {
-				if p.node != rules.NONE { append(&list_dyn, &g.d.nodes[p.node].rules) }
+				if p != rules.NONE { append(&list_dyn, &g.d.nodes[p].rules) }
 			}
 			list = list_dyn[:]
 		}
@@ -468,15 +522,15 @@ draw_value :: proc(g: ^Gen, given: []Part, depth: int) -> (v: rules.Value, ok: b
 }
 
 @(private = "file")
-draw_array :: proc(g: ^Gen, list: []^rules.Rules, parts: []Part, depth: int) -> (v: rules.Value, ok: bool) {
+draw_array :: proc(g: ^Gen, list: []^rules.Rules, parts: []rules.Node_Index, depth: int) -> (v: rules.Value, ok: bool) {
 	lo, hi, unique := u64(0), max(u64), false
 	for r in list { lo, hi, unique = max(lo, r.min_items), min(hi, r.max_items.? or_else max(u64)), unique || r.unique }
 	blocks := make([dynamic]^rules.Array, g.scratch)
 	rem_need := make([dynamic]u64, g.scratch)
 	max_need, max_prefix := u64(0), 0
 	for p in parts {
-		if p.node == rules.NONE || g.d.nodes[p.node].array < 0 { continue }
-		a := &g.d.arrays[g.d.nodes[p.node].array]
+		if p == rules.NONE || g.d.nodes[p].array < 0 { continue }
+		a := &g.d.arrays[g.d.nodes[p].array]
 		append(&blocks, a)
 		max_prefix = max(max_prefix, len(a.prefix))
 		bneed := u64(0)
@@ -491,21 +545,24 @@ draw_array :: proc(g: ^Gen, list: []^rules.Rules, parts: []Part, depth: int) -> 
 	if lo > hi || lo > u64(max(g.room, 0)) { return }
 	target := min(hi, lo + u64(below(g, 3 + g.extra))) if depth > 0 else lo
 	items := make([dynamic]rules.Value, g.scratch)
+	base_at := make([dynamic]rules.Node_Index, g.scratch)
+	with_contains := make([dynamic]rules.Node_Index, g.scratch)
+	used_contains := make([]bool, len(blocks), g.scratch)
 	for i := 0; ; i += 1 {
 		still_need := false
 		for rn in rem_need { if rn > 0 { still_need = true; break } }
 		if (u64(i) >= target && !still_need) || u64(i) >= hi || u64(i) >= u64(max(g.room, 0)) { break }
-		base_at := make([dynamic]Part, g.scratch)
+		clear(&base_at)
 		for a in blocks {
-			if i < len(a.prefix) { append(&base_at, Part{node = a.prefix[i]}) } else if a.items != rules.NONE { append(&base_at, Part{node = a.items}) }
+			if i < len(a.prefix) { append(&base_at, a.prefix[i]) } else if a.items != rules.NONE { append(&base_at, a.items) }
 		}
-		with_contains := make([dynamic]Part, g.scratch)
+		clear(&with_contains)
 		append(&with_contains, ..base_at[:])
-		used_contains := make([]bool, len(blocks), g.scratch)
+		mem.zero_slice(used_contains)
 		tried_contains := false
 		for a, bi in blocks {
 			if c, has := a.contains.?; has && rem_need[bi] > 0 && (i >= max_prefix || u64(i) + rem_need[bi] >= hi) {
-				append(&with_contains, Part{node = c})
+				append(&with_contains, c)
 				used_contains[bi], tried_contains = true, true
 			}
 		}
@@ -537,6 +594,7 @@ draw_array :: proc(g: ^Gen, list: []^rules.Rules, parts: []Part, depth: int) -> 
 
 @(private = "file")
 val_repeated :: proc(g: ^Gen, items: []rules.Value, e: rules.Value) -> bool {
+	// `g.eval` holds no live `draw_value` allocations; resetting it here is safe.
 	mem.dynamic_arena_reset(g.eval)
 	for x in items {
 		if eq, err := rules.value_equal(x, e, .Last, g.eval_a); err == nil && eq { return true }
@@ -547,7 +605,7 @@ val_repeated :: proc(g: ^Gen, items: []rules.Value, e: rules.Value) -> bool {
 @(private = "file")
 Obj_Entry :: struct {
 	name:     string,
-	parts:    [dynamic]Part,
+	parts:    [dynamic]rules.Node_Index,
 	required: bool,
 }
 
@@ -557,40 +615,35 @@ add_block_members :: proc(g: ^Gen, entries: ^[dynamic]Obj_Entry, b: ^rules.Objec
 		e := obj_entry(g, entries, m.name)
 		if e == nil { return }
 		e.required ||= m.required
-		if !m.only_required { append(&e.parts, Part{node = m.node}) }
+		if !m.only_required { append(&e.parts, m.node) }
 	}
 }
 
 @(private = "file")
-draw_object :: proc(g: ^Gen, parts: []Part, list: []^rules.Rules, depth: int) -> (v: rules.Value, ok: bool) {
+draw_object :: proc(g: ^Gen, parts: []rules.Node_Index, list: []^rules.Rules, depth: int) -> (v: rules.Value, ok: bool) {
 	blocks := make([dynamic]^rules.Object, g.scratch)
 	entries := make([dynamic]Obj_Entry, g.scratch)
 	for p in parts {
-		if p.node != rules.NONE && g.d.nodes[p.node].object >= 0 { append(&blocks, &g.d.objects[g.d.nodes[p.node].object]) }
+		if p != rules.NONE && g.d.nodes[p].object >= 0 { append(&blocks, &g.d.objects[g.d.nodes[p].object]) }
 	}
 	for b in blocks { add_block_members(g, &entries, b) }
-	for &e in entries {
-		for b in blocks {
-			if !block_listed(b, e.name) && b.additional != rules.NONE { append(&e.parts, Part{node = b.additional}) }
-		}
-	}
 	seen_deps := make(map[rules.Node_Index]bool, g.scratch)
 	for _ in 0 ..< 4 {
 		for b_i := 0; b_i < len(blocks); b_i += 1 {
 			b := blocks[b_i]
 			for dep in b.dependents {
 				if !entry_present(entries[:], dep.name, depth) { continue }
-				for name in dep.required { if e := obj_entry(g, &entries, name, b); e != nil { e.required = true } }
+				for name in dep.required { if e := obj_entry(g, &entries, name); e != nil { e.required = true } }
 				if dn, has_dn := dep.node.?; has_dn && !seen_deps[dn] {
 					seen_deps[dn] = true
-					dep_parts := make([dynamic]Part, g.scratch)
+					dep_parts := make([dynamic]rules.Node_Index, g.scratch)
 					dep_seen: map[rules.Node_Index]struct{}
 					if flatten_parts(g, &dep_parts, &dep_seen, dn, 0) {
 						for dp in dep_parts {
-							if dp.node == rules.NONE { continue }
-							if !takes(g.d.nodes[dp.node].kinds, .Object) { g.culprit = dp.node; return }
-							if g.d.nodes[dp.node].object >= 0 {
-								db := &g.d.objects[g.d.nodes[dp.node].object]
+							if dp == rules.NONE { continue }
+							if !takes(g.d.nodes[dp].kinds, .Object) { g.culprit = dp; return }
+							if g.d.nodes[dp].object >= 0 {
+								db := &g.d.objects[g.d.nodes[dp].object]
 								append(&blocks, db)
 								add_block_members(g, &entries, db)
 							}
@@ -600,65 +653,85 @@ draw_object :: proc(g: ^Gen, parts: []Part, list: []^rules.Rules, depth: int) ->
 			}
 		}
 	}
-	least, most := 0, max(int)
-	for r in list {
-		least = max(least, int(r.min_members))
-		most = min(most, int(r.max_members.? or_else u64(max(int))))
+	for &e in entries {
+		for b in blocks {
+			if !block_listed(b, e.name) && b.additional != rules.NONE { append(&e.parts, b.additional) }
+		}
 	}
+	least, most := u64(0), max(u64)
+	for r in list {
+		least = max(least, r.min_members)
+		most = min(most, r.max_members.? or_else max(u64))
+	}
+	if least > most || least > u64(max(g.room, 0)) { return }
 	wanted := make([dynamic]Obj_Entry, g.scratch)
 	for &e, idx in entries {
-		if e.required || (depth > 0 && below(g, 2) == 0) || len(wanted) + (len(entries) - idx - 1) < least { append(&wanted, e) }
+		if e.required || (depth > 0 && below(g, 2) == 0) || u64(len(wanted) + (len(entries) - idx - 1)) < least { append(&wanted, e) }
 	}
-	more := 0
+	more := u64(0)
 	for b in blocks {
 		for p in b.patterns {
-			if (len(wanted) < least || below(g, 2) == 0) && depth > 0 {
-				if name, rerr := regex.sample(p.expression, &g.state, g.extra, 0, g.scratch, g.backing); rerr.kind == .None && !entry_named(wanted[:], name) {
-					e := Obj_Entry{name = name, parts = make([dynamic]Part, g.scratch)}
-					append(&e.parts, Part{node = p.node})
-					append(&wanted, e)
+			if depth <= 0 { continue }
+			re: ^regex.Regex
+			for tries := 0; (u64(len(wanted)) < least || (tries == 0 && below(g, 2) == 0)) && u64(len(wanted)) < most && tries < 8; tries += 1 {
+				name, rerr := regex.sample(p.expression, &g.state, g.extra + tries, 0, g.scratch, g.backing)
+				if rerr.kind != .None { continue }
+				if tries > 0 && (entry_named(entries[:], name) || entry_named(wanted[:], name)) {
+					name = fmt.aprintf("%s%c", name, 'a' + u8(tries % 26), allocator = g.scratch)
 				}
+				if entry_named(entries[:], name) || entry_named(wanted[:], name) { continue }
+				if tries > 0 {
+					if re == nil { re = sample_pattern_regex(g, p.expression) }
+					if re != nil {
+						if hit, serr := regex.search(re, name, 0, nil, &g.re_scratch, regex.STEP_LIMIT); serr.kind != .None || !hit { continue }
+					}
+				}
+				e := Obj_Entry{name = name, parts = make([dynamic]rules.Node_Index, g.scratch)}
+				append(&e.parts, p.node)
+				append(&wanted, e)
+				if u64(len(wanted)) >= least { break }
 			}
 		}
-		if len(b.members) == 0 && b.additional != rules.NONE && len(wanted) == 0 && depth > 0 { more = 1 + below(g, 2) }
+		if len(b.members) == 0 && b.additional != rules.NONE && g.d.nodes[b.additional].kinds != {} && len(wanted) == 0 && depth > 0 {
+			more = u64(1 + below(g, 2))
+		}
 	}
-	if least > max(g.room, 0) { return }
-	for len(wanted) < least + more && len(wanted) < most {
+	for u64(len(wanted)) < least + more && u64(len(wanted)) < most {
 		name, found_fresh := "", false
 		for retry in 0 ..< 8 {
-			if cand := draw_key_text(g, blocks[:], len(wanted) + retry); !entry_named(wanted[:], cand) {
+			cand, cok := draw_key_text(g, blocks[:], len(wanted) + retry)
+			if !cok { break }
+			if !entry_named(wanted[:], cand) {
 				name, found_fresh = cand, true
 				break
 			}
 		}
 		if !found_fresh { break }
-		e := Obj_Entry{name = name, parts = make([dynamic]Part, g.scratch)}
-		for b in blocks { if b.additional != rules.NONE { append(&e.parts, Part{node = b.additional}) } }
+		e := Obj_Entry{name = name, parts = make([dynamic]rules.Node_Index, g.scratch)}
+		for b in blocks { if b.additional != rules.NONE { append(&e.parts, b.additional) } }
 		for p in parts {
-			if p.node != rules.NONE { if u, has := g.d.nodes[p.node].unevaluated_properties.?; has { append(&e.parts, Part{node = u}) } }
+			if p != rules.NONE { if u, has := g.d.nodes[p].unevaluated_properties.?; has { append(&e.parts, u) } }
 		}
 		append(&wanted, e)
 	}
-	_, is_xml := g.d.ext.(rules.Xml_Schema_Ext)
 	out := make([dynamic]rules.Member_Value, g.scratch)
 	for e in wanted {
-		if len(out) >= most { break }
+		if u64(len(out)) >= most { break }
 		x, got := draw_value(g, e.parts[:], depth - 1)
 		if !got { if e.required { return }; continue }
-		if is_xml && !e.required {
+		if g.is_xml && !e.required {
 			if arr, is_arr := x.([]rules.Value); is_arr && len(arr) == 0 { continue }
 		}
 		append(&out, rules.Member_Value{key = e.name, value = x})
 	}
-	if len(out) < least { return }
+	if u64(len(out)) < least { return }
 	return out[:], true
 }
 
 @(private = "file")
-obj_entry :: proc(g: ^Gen, entries: ^[dynamic]Obj_Entry, name: string, block: ^rules.Object = nil) -> ^Obj_Entry {
+obj_entry :: proc(g: ^Gen, entries: ^[dynamic]Obj_Entry, name: string) -> ^Obj_Entry {
 	for &e in entries { if e.name == name { return &e } }
-	e := Obj_Entry{name = name, parts = make([dynamic]Part, g.scratch)}
-	if block != nil && block.additional != rules.NONE { append(&e.parts, Part{node = block.additional}) }
+	e := Obj_Entry{name = name, parts = make([dynamic]rules.Node_Index, g.scratch)}
 	if _, err := append(entries, e); err != nil { return nil }
 	return &entries[len(entries) - 1]
 }
@@ -682,13 +755,16 @@ entry_present :: proc "contextless" (entries: []Obj_Entry, name: string, depth: 
 }
 
 @(private = "file")
-draw_key_text :: proc(g: ^Gen, blocks: []^rules.Object, i: int) -> string {
-	at := make([dynamic]Part, g.scratch)
-	for b in blocks { if b.keys != rules.NONE { append(&at, Part{node = b.keys}) } }
+draw_key_text :: proc(g: ^Gen, blocks: []^rules.Object, i: int) -> (string, bool) {
+	at := make([dynamic]rules.Node_Index, g.scratch)
+	for b in blocks { if b.keys != rules.NONE { append(&at, b.keys) } }
 	if len(at) > 0 {
-		if k, ok := draw_value(g, at[:], 0); ok {
-			if name, is_text := k.(string); is_text { return name }
-		}
+		k, ok := draw_value(g, at[:], 0, only_string = true)
+		if !ok { return "", false }
+		buf: [256]u8 = ---
+		t, owned, tok := rules.value_string(k, buf[:], g.scratch)
+		if !tok { return "", false }
+		return t if owned else strings.clone(t, g.scratch), true
 	}
-	return fmt.aprintf("k%d", i + 1, allocator = g.scratch)
+	return fmt.aprintf("k%d", i + 1, allocator = g.scratch), true
 }

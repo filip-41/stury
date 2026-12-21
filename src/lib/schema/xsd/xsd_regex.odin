@@ -4,16 +4,17 @@ import "base:runtime"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/regex"
+import "stury:lib/base/spell"
 
 @(private = "file") XML_NAME_START_CLASS :: `A-Za-z_:`
 @(private = "file") XML_NAME_CHAR_CLASS  :: `A-Za-z0-9._:\-`
 @(private = "file") XML_WS_CLASS         :: ` \t\n\r`
 @(private = "file") MAX_CLASS_SUB_DEPTH  :: 32
 // Keeps translated group nesting safely under `lib/base/regex`'s `MAX_PARSE_DEPTH` (128 on wasm32 at 2/group).
-@(private = "file") MAX_REGEX_PAREN_DEPTH :: 56
-// Below `lib/base/regex`'s `MAX_REPEAT` (100_000) so oversized quantifiers fail early in `compile_xsd`
-// without importing `lib/base/regex`.
-@(private = "file") MAX_REGEX_REPEAT :: 99_999
+@(private) MAX_REGEX_PAREN_DEPTH :: 48
+// Below `lib/base/regex`'s `MAX_REPEAT` (100_000) so oversized quantifiers fail early in `compile_xsd`.
+@(private) MAX_REGEX_REPEAT :: 99_999
 
 @(private)
 Regex_Status :: enum u8 {
@@ -106,8 +107,7 @@ write_class_char :: proc(w: ^Regex_Writer, c: u8) {
 		rw_byte(w, '\\'); rw_byte(w, c); return
 	}
 	if c < 0x20 || c == 0x7f {
-		hex := "0123456789ABCDEF"
-		rw_str(w, `\x`); rw_byte(w, hex[c >> 4]); rw_byte(w, hex[c & 0xF])
+		rw_str(w, `\x`); rw_byte(w, spell.HEX_UPPER[c >> 4]); rw_byte(w, spell.HEX_UPPER[c & 0xF])
 		return
 	}
 	rw_byte(w, c)
@@ -151,29 +151,13 @@ xsd_single_esc_byte :: proc "contextless" (c: u8) -> u8 {
 	return c
 }
 
-// Validates W3C XSD General Category names supported by ECMA-262 `\p{...}` / `\P{...}` (rejects `\p{Is...}` blocks).
-@(private = "file")
-is_valid_unicode_category :: proc "contextless" (cat: string) -> bool {
-	switch cat {
-	case "L", "Lu", "Ll", "Lt", "Lm", "Lo",
-	     "M", "Mn", "Mc", "Me",
-	     "N", "Nd", "Nl", "No",
-	     "P", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
-	     "Z", "Zs", "Zl", "Zp",
-	     "S", "Sm", "Sc", "Sk", "So",
-	     "C", "Cc", "Cf", "Co", "Cn":
-		return true
-	}
-	return false
-}
-
 @(private = "file")
 parse_prop_escape :: proc "contextless" (pat: string, i: int) -> (cat: string, next_i: int, ok: bool) {
 	if i >= len(pat) || pat[i] != '{' { return "", i, false }
 	close := strings.index_byte(pat[i + 1:], '}')
 	if close <= 0 { return "", i, false }
 	cat = pat[i + 1 : i + 1 + close]
-	if !is_valid_unicode_category(cat) { return "", i, false }
+	if !regex.is_unicode_category(cat) { return "", i, false }
 	return cat, i + 1 + close + 1, true
 }
 
@@ -219,7 +203,7 @@ parse_ascii_class_expr :: proc "contextless" (pat: string, start, depth: int) ->
 		if c == '\\' {
 			if i + 1 >= n { return {}, start, .Invalid }
 			nx := pat[i + 1]
-			if nx == 'p' || nx == 'P' || nx >= 0x80 { return {}, start, .Non_Ascii }
+			if nx == 'p' || nx == 'P' || nx >= 0x80 || (depth == 0 && (nx == 'd' || nx == 'D' || nx == 'W')) { return {}, start, .Non_Ascii }
 			if sc, sc_ok := ac_shorthand(nx); sc_ok {
 				is_short, short_cls = true, sc
 				i += 2
@@ -248,7 +232,6 @@ parse_ascii_class_expr :: proc "contextless" (pat: string, start, depth: int) ->
 				i += 2
 			} else {
 				if pat[i] >= 0x80 { return {}, start, .Non_Ascii }
-				if pat[i] == '[' { return {}, start, .Invalid }
 				hi_ch = pat[i]
 				i += 1
 			}
@@ -316,8 +299,10 @@ translate_unicode_class :: proc(pat: string, start: int, w: ^Regex_Writer, depth
 			case 's': if emit { rw_str(w, XML_WS_CLASS) }; is_short = true; i += 2
 			case 'i': if emit { rw_str(w, XML_NAME_START_CLASS) }; is_short = true; i += 2
 			case 'c': if emit { rw_str(w, XML_NAME_CHAR_CLASS) }; is_short = true; i += 2
-			case 'd', 'w': if emit { rw_byte(w, '\\'); rw_byte(w, nx) }; is_short = true; i += 2
-			case 'S', 'D', 'W', 'I', 'C': has_unsupported, is_short = true, true; i += 2
+			case 'd': if emit { rw_str(w, `\p{Nd}`) }; is_short = true; i += 2
+			case 'D': if emit { rw_str(w, `\P{Nd}`) }; is_short = true; i += 2
+			case 'W': if emit { rw_str(w, `\p{P}\p{Z}\p{C}`) }; is_short = true; i += 2
+			case 'S', 'w', 'I', 'C': has_unsupported, is_short = true, true; i += 2
 			case 'p', 'P':
 				cat, after, pok := parse_prop_escape(pat, i + 2)
 				if !pok { return start, .Invalid }
@@ -388,7 +373,10 @@ translate_xsd_body :: proc(pat: string, w: ^Regex_Writer) -> Regex_Status {
 			case 'I': rw_str(w, `[^` + XML_NAME_START_CLASS + `]`)
 			case 'c': rw_str(w, `[` + XML_NAME_CHAR_CLASS + `]`)
 			case 'C': rw_str(w, `[^` + XML_NAME_CHAR_CLASS + `]`)
-			case 'd', 'D', 'w', 'W': rw_byte(w, '\\'); rw_byte(w, nx)
+			case 'd': rw_str(w, `\p{Nd}`)
+			case 'D': rw_str(w, `\P{Nd}`)
+			case 'w': rw_str(w, `[^\p{P}\p{Z}\p{C}]`)
+			case 'W': rw_str(w, `[\p{P}\p{Z}\p{C}]`)
 			case 'p', 'P':
 				cat, after, pok := parse_prop_escape(pat, i + 2)
 				if !pok { return .Invalid }
@@ -453,7 +441,7 @@ translate_xsd_body :: proc(pat: string, w: ^Regex_Writer) -> Regex_Status {
 
 		case '[':
 			cls, after, cst := parse_ascii_class_expr(pat, i, 0)
-			switch cst {
+			#partial switch cst {
 			case .Ok:
 				ac_emit(w, cls)
 				i = after
@@ -463,15 +451,21 @@ translate_xsd_body :: proc(pat: string, w: ^Regex_Writer) -> Regex_Status {
 				if ust == .Unsupported { return .Unsupported }
 				if ust != .Ok { return .Invalid }
 				i = u_after
-			case .Unsupported: return .Unsupported
 			case .Invalid:     return .Invalid
 			}
 			can_quantify = true
 
 		case:
-			rw_byte(w, c)
+			if c >= 0x80 {
+				dr, sz := utf8.decode_rune_in_string(pat[i:])
+				if sz == 0 || (dr == utf8.RUNE_ERROR && sz == 1) { return .Invalid }
+				rw_str(w, pat[i : i + sz])
+				i += sz
+			} else {
+				rw_byte(w, c)
+				i += 1
+			}
 			can_quantify = true
-			i += 1
 		}
 	}
 	if w.oom { return .Oom }
@@ -549,7 +543,7 @@ xsd_pattern_matches_empty :: proc(pat: string, depth := 0) -> bool {
 }
 
 // Translates one or more XSD `<xs:pattern>` facets (OR'd within a single restriction step per W3C XSD)
-// into an anchored ECMA-262 regular expression without depending on `lib/base/regex`.
+// into an anchored ECMA-262 regular expression.
 @(private)
 compile_xsd_patterns :: proc(pats: []string, scratch: runtime.Allocator) -> (ecma: string, st: Regex_Status) {
 	if len(pats) == 0 { return "", .Ok }
@@ -557,10 +551,8 @@ compile_xsd_patterns :: proc(pats: []string, scratch: runtime.Allocator) -> (ecm
 	rw_str(&w, "^(?:")
 	for p, idx in pats {
 		if idx > 0 { rw_byte(&w, '|') }
-		if len(pats) > 1 { rw_str(&w, "(?:") }
 		bst := translate_xsd_body(p, &w)
 		if bst != .Ok { return "", bst }
-		if len(pats) > 1 { rw_byte(&w, ')') }
 	}
 	rw_str(&w, ")$")
 	if w.oom { return "", .Oom }

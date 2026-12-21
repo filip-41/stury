@@ -5,7 +5,7 @@ import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
-// Columnar tabular decoder (`DOC_FLAG_TABULAR`):
+// Columnar tabular decoder (`Stream_Kind.Tabular`):
 // - Phase 1: validates all column descriptors, UTF-8 (reusing `kernel.utf8_valid`'s `ascii` flag),
 //   null-bitmap popcounts, and prepares borrowed or copied backing slices in `[]Col_State`.
 // - Phase 2: cache-blocked `CHUNK_ROWS = 1024` scatter into `nodes[]` so `nodes[]` is written to RAM
@@ -25,36 +25,31 @@ TAB_CHUNK_ROWS :: 1024
 
 @(private = "file")
 Col_State :: struct {
-	enc:            Col_Encoding,
-	has_nulls:      bool,
 	null_bm:        []u8,
-	non_nulls:      u32,
-	knd:            tape.Kind,
-	sp_base:        u16,
-	// Bool
 	val_bm:         []u8,
-	k_pos:          int, // running non-null counter for bool/num/dict
-	// Fixed numeric (`I32..F64`)
+	dict_nodes:     []tape.Node,
+	idx_slice:      []u8,
+	lens_slice:     []u8,
+	mixed_ops:      []u8,
 	num_lo:         u64,
 	num_elem_sz:    u64,
-	num_sp:         u16,
-	// Dict_Str (pre-built `.Value` nodes for single 128-bit load+store scatter)
-	dict_nodes:     []tape.Node,
-	idx_w:          u8,
-	idx_slice:      []u8,
-	// Str / Bytes
-	lens_slice:     []u8,
-	lp:             int,
 	data_cur:       u64,
 	data_end:       u64,
-	fast_1b_lens:   bool, // true when `!has_nulls` and every length byte is < 0x80
-	// Mixed
-	mixed_ops:      []u8,
-	mixed_op_pos:   int,
 	ms_cur, ms_end: u64,
 	mb_cur, mb_end: u64,
 	mn_cur, mn_end: u64,
+	k_pos:          int, // running non-null counter for bool/num/dict
+	lp:             int,
+	mixed_op_pos:   int,
+	non_nulls:      u32,
+	sp_base:        u16,
+	num_sp:         u16,
 	m_ascii:        u16,
+	enc:            Col_Encoding,
+	knd:            tape.Kind,
+	idx_w:          u8,
+	has_nulls:      bool,
+	fast_1b_lens:   bool, // true when `!has_nulls`, `(enc == .Bytes || all_ascii)`, and every length byte is < 0x80
 }
 
 // Counts set bits in a validity bitmap of `nrows` bits (rejects non-zero trailing padding bits).
@@ -92,6 +87,27 @@ decode_tabular_stream :: proc(
 	lim: Load_Limits,
 	hash_seed: u64,
 	allocator: runtime.Allocator,
+	validate_only := false,
+) -> (out: Decoded_Tabular, err: Error) #no_bounds_check {
+	if validate_only {
+		return decode_tabular_stream_impl(raw, node_count, count_overflow, doc_flags, doc_src, borrow, tab_file_off, lim, hash_seed, allocator, true)
+	}
+	return decode_tabular_stream_impl(raw, node_count, count_overflow, doc_flags, doc_src, borrow, tab_file_off, lim, hash_seed, allocator, false)
+}
+
+@(private = "file")
+decode_tabular_stream_impl :: proc(
+	raw: []u8,
+	node_count: u32,
+	count_overflow: u32,
+	doc_flags: u32,
+	doc_src: []u8,
+	borrow: bool,
+	tab_file_off: u64,
+	lim: Load_Limits,
+	hash_seed: u64,
+	allocator: runtime.Allocator,
+	$VALIDATE: bool,
 ) -> (out: Decoded_Tabular, err: Error) #no_bounds_check {
 	if len(raw) < 12 {
 		return {}, ierr(.Bad_Stream, "tabular header truncated")
@@ -103,7 +119,7 @@ decode_tabular_stream :: proc(
 	comment := raw[10]
 	dsv_flags := raw[11]
 	if ncols > lim.max_cols {
-		return {}, ierr(.Limit, "tabular cols")
+		return {}, limit_err(.Nodes, "tabular cols")
 	}
 	if ncols == 0 || dups_b > u8(tape.Duplicates.Group) || dsv_flags & ~u8(7) != 0 {
 		return {}, ierr(.Bad_Stream, "tabular header values")
@@ -114,8 +130,11 @@ decode_tabular_stream :: proc(
 	}
 	stride := u64(ncols) + 1
 	want_nodes := 1 + u64(nrows) * stride
-	if want_nodes != u64(node_count) || want_nodes > u64(lim.max_nodes) {
-		return {}, ierr(.Limit, "tabular node_count")
+	if want_nodes != u64(node_count) {
+		return {}, ierr(.Bad_Stream, "tabular node_count mismatch")
+	}
+	if want_nodes > u64(lim.max_nodes) {
+		return {}, limit_err(.Nodes, "tabular node_count")
 	}
 	want_overflow := (u32(1) if nrows >= u32(tape.MAX_CHILDREN) else 0) + (nrows if ncols >= u32(tape.MAX_CHILDREN) else 0)
 	if want_overflow != count_overflow {
@@ -126,17 +145,13 @@ decode_tabular_stream :: proc(
 	allow_tmpls := doc_flags & DOC_FLAG_TEMPLATES != 0
 
 	// Allocate exact `nodes` (unzeroed, written in L2-blocked tiles below), `counts`, and `Tabular_Ext`.
-	raw_nodes, nerr := tape.alloc_exact(int(node_count) * size_of(tape.Node), align_of(tape.Node), allocator)
-	if nerr != nil {
-		return {}, ierr(.Out_Of_Memory, "tabular nodes")
-	}
-	nodes := ([^]tape.Node)(raw_data(raw_nodes))[:int(node_count)]
+	nodes: []tape.Node
 	counts: []tape.Child_Count
 	keys: []tape.Node
 	tables: []tape.Table
 	slots: []u32
 	cols: []Col_State
-	defer {
+	defer when !VALIDATE {
 		for &cs in cols {
 			if len(cs.dict_nodes) > 0 { delete(cs.dict_nodes, allocator) }
 		}
@@ -150,20 +165,27 @@ decode_tabular_stream :: proc(
 		}
 	}
 
-	if want_overflow > 0 {
-		cs_arr, cerr := make([]tape.Child_Count, int(want_overflow), allocator)
-		if cerr != nil { return {}, ierr(.Out_Of_Memory, "tabular counts") }
-		counts = cs_arr
+	when !VALIDATE {
+		raw_nodes, nerr := tape.alloc_exact(int(node_count) * size_of(tape.Node), align_of(tape.Node), allocator)
+		if nerr != nil {
+			return {}, ierr(.Out_Of_Memory, "tabular nodes")
+		}
+		nodes = ([^]tape.Node)(raw_data(raw_nodes))[:int(node_count)]
+		if want_overflow > 0 {
+			cs_arr, cerr := make([]tape.Child_Count, int(want_overflow), allocator)
+			if cerr != nil { return {}, ierr(.Out_Of_Memory, "tabular counts") }
+			counts = cs_arr
+		}
+		ks, kerr := make([]tape.Node, int(ncols), allocator)
+		if kerr != nil { return {}, ierr(.Out_Of_Memory, "tabular keys") }
+		keys = ks
+		ts, terr := make([]tape.Table, 1, allocator)
+		if terr != nil { return {}, ierr(.Out_Of_Memory, "tabular tables") }
+		tables = ts
+		col_states, cserr := make([]Col_State, int(ncols), allocator)
+		if cserr != nil { return {}, ierr(.Out_Of_Memory, "tabular col states") }
+		cols = col_states
 	}
-	ks, kerr := make([]tape.Node, int(ncols), allocator)
-	if kerr != nil { return {}, ierr(.Out_Of_Memory, "tabular keys") }
-	keys = ks
-	ts, terr := make([]tape.Table, 1, allocator)
-	if terr != nil { return {}, ierr(.Out_Of_Memory, "tabular tables") }
-	tables = ts
-	col_states, cserr := make([]Col_State, int(ncols), allocator)
-	if cserr != nil { return {}, ierr(.Out_Of_Memory, "tabular col states") }
-	cols = col_states
 
 	// Phase 1: Parse and validate every column descriptor + backing data once.
 	pos := 12
@@ -207,23 +229,29 @@ decode_tabular_stream :: proc(
 		if !kok { return {}, ierr(.Bad_Stream, "col key varint") }
 		if col_flags & COL_FLAG_PLACED != 0 {
 			if key_u == 0 || key_u > u64(max(u32)) { return {}, ierr(.Bad_Data, "col placed id") }
-			keys[c] = tape.Node{lo = key_u, n = 0, kind = .String, role = .Key, spelling = tape.SPELLING_PLACED | tape.SPELLING_DECODE}
+			when !VALIDATE {
+				keys[c] = tape.Node{lo = key_u, n = 0, kind = .String, role = .Key, spelling = tape.SPELLING_PLACED | tape.SPELLING_DECODE}
+			}
 		} else {
 			if key_u > u64(max(u32)) || key_u > u64(rlen - pos) { return {}, ierr(.Bad_Stream, "col key bounds") }
 			kb := raw[pos : pos + int(key_u)]
 			valid, key_ascii := kernel.utf8_valid(kb)
 			if !valid { return {}, ierr(.Bad_Utf8, "col key utf8") }
-			lo: u64
-			if borrow {
-				lo = tab_file_off + u64(pos)
+			when !VALIDATE {
+				lo: u64
+				if borrow {
+					lo = tab_file_off + u64(pos)
+				} else {
+					if key_u > src_cap - src_cur { return {}, ierr(.Bad_Stream, "col key arena") }
+					lo = src_cur
+					if len(kb) > 0 { copy(doc_src[int(src_cur):], kb) }
+					src_cur += key_u
+				}
+				keys[c] = tape.Node{lo = lo, n = u32(key_u), kind = .String, role = .Key, spelling = tape.SPELLING_ASCII if key_ascii else 0}
 			} else {
-				if key_u > src_cap - src_cur { return {}, ierr(.Bad_Stream, "col key arena") }
-				lo = src_cur
-				if len(kb) > 0 { copy(doc_src[int(src_cur):], kb) }
-				src_cur += key_u
+				_ = key_ascii
 			}
 			pos += int(key_u)
-			keys[c] = tape.Node{lo = lo, n = u32(key_u), kind = .String, role = .Key, spelling = tape.SPELLING_ASCII if key_ascii else 0}
 		}
 
 		if rlen - pos < 12 { return {}, ierr(.Bad_Stream, "col meta truncated") }
@@ -234,10 +262,12 @@ decode_tabular_stream :: proc(
 			return {}, ierr(.Bad_Stream, "col payload bounds")
 		}
 		cp_off := tab_file_off + u64(pos)
+		when VALIDATE { _ = cp_off }
 		cp := raw[pos : pos + int(col_payload_len)]
 		pos += int(col_payload_len)
 
-		cs := &cols[c]
+		dummy_cs: Col_State
+		cs := &dummy_cs if VALIDATE else &cols[c]
 		cs.enc = enc
 		cs.non_nulls = non_nulls
 		has_nulls := col_flags & COL_FLAG_HAS_NULLS != 0
@@ -259,7 +289,7 @@ decode_tabular_stream :: proc(
 
 		switch enc {
 		case .All_Null:
-			if non_nulls != 0 || len(cp) != 0 { return {}, ierr(.Bad_Stream, "all_null payload") }
+			if has_nulls || non_nulls != 0 || len(cp) != 0 { return {}, ierr(.Bad_Stream, "all_null payload") }
 
 		case .Bool:
 			vbm_len := (u64(non_nulls) + 7) / 8
@@ -270,27 +300,29 @@ decode_tabular_stream :: proc(
 			elem_sz := u64(4) if (enc == .I32 || enc == .F32) else u64(8)
 			need := u64(non_nulls) * elem_sz
 			if u64(len(cp) - cp_pos) != need { return {}, ierr(.Bad_Stream, "num col payload") }
-			num_sp: u16
-			#partial switch enc {
-			case .I32: num_sp = NUM_I32
-			case .I64: num_sp = NUM_I64
-			case .U64: num_sp = NUM_U64
-			case .F32: num_sp = NUM_F32
-			case .F64: num_sp = NUM_F64
-			}
-			cs.num_elem_sz = elem_sz
-			cs.num_sp = num_sp
-			if borrow {
-				cs.num_lo = cp_off + u64(cp_pos)
-			} else {
-				next := pad8(src_cur)
-				if next > src_cap || need > src_cap - next { return {}, ierr(.Bad_Stream, "num col arena") }
-				if next > src_cur {
-					runtime.mem_zero(raw_data(doc_src)[int(src_cur):], int(next - src_cur))
+			when !VALIDATE {
+				num_sp: u16
+				#partial switch enc {
+				case .I32: num_sp = NUM_I32
+				case .I64: num_sp = NUM_I64
+				case .U64: num_sp = NUM_U64
+				case .F32: num_sp = NUM_F32
+				case .F64: num_sp = NUM_F64
 				}
-				cs.num_lo = next
-				if need > 0 { copy(doc_src[int(next):], cp[cp_pos:]) }
-				src_cur = next + need
+				cs.num_elem_sz = elem_sz
+				cs.num_sp = num_sp
+				if borrow {
+					cs.num_lo = cp_off + u64(cp_pos)
+				} else {
+					next := pad8(src_cur)
+					if next > src_cap || need > src_cap - next { return {}, ierr(.Bad_Stream, "num col arena") }
+					if next > src_cur {
+						runtime.mem_zero(raw_data(doc_src)[int(src_cur):], int(next - src_cur))
+					}
+					cs.num_lo = next
+					if need > 0 { copy(doc_src[int(next):], cp[cp_pos:]) }
+					src_cur = next + need
+				}
 			}
 
 		case .Dict_Str:
@@ -307,15 +339,18 @@ decode_tabular_stream :: proc(
 			   idx_bytes_need > u64(len(cp) - cp_pos) - u64(dbytes_len) {
 				return {}, ierr(.Bad_Stream, "dict col bounds")
 			}
-			raw_dn, derr := tape.alloc_exact(int(dcount) * size_of(tape.Node), align_of(tape.Node), allocator)
-			if derr != nil { return {}, ierr(.Out_Of_Memory, "col dict nodes") }
-			dn := ([^]tape.Node)(raw_data(raw_dn))[:int(dcount)]
-			cs.dict_nodes = dn
+			dn: []tape.Node
+			when !VALIDATE {
+				raw_dn, derr := tape.alloc_exact(int(dcount) * size_of(tape.Node), align_of(tape.Node), allocator)
+				if derr != nil { return {}, ierr(.Out_Of_Memory, "col dict nodes") }
+				dn = ([^]tape.Node)(raw_data(raw_dn))[:int(dcount)]
+				cs.dict_nodes = dn
+			}
 			sum_l := u64(0)
 			for i in 0 ..< int(dcount) {
 				l, ok := read_uvarint(cp, &cp_pos)
 				if !ok || l > u64(dbytes_len) - sum_l { return {}, ierr(.Bad_Stream, "col dict len") }
-				dn[i].n = u32(l)
+				when !VALIDATE { dn[i].n = u32(l) } else { _ = i; _ = dn }
 				sum_l += l
 			}
 			if sum_l != u64(dbytes_len) || u64(len(cp) - cp_pos) != u64(dbytes_len) + idx_bytes_need {
@@ -324,38 +359,43 @@ decode_tabular_stream :: proc(
 			db := cp[cp_pos : cp_pos + int(dbytes_len)]
 			valid, d_ascii := kernel.utf8_valid(db)
 			if !valid { return {}, ierr(.Bad_Utf8, "col dict utf8") }
-			db_lo: u64
-			if borrow {
-				db_lo = cp_off + u64(cp_pos)
-			} else {
-				if u64(dbytes_len) > src_cap - src_cur { return {}, ierr(.Bad_Stream, "col dict arena") }
-				db_lo = src_cur
-				if dbytes_len > 0 { copy(doc_src[int(src_cur):], db) }
-				src_cur += u64(dbytes_len)
-			}
 			cp_pos += int(dbytes_len)
-			cs.idx_w = idx_w
-			cs.idx_slice = cp[cp_pos:]
-
-			extra_sp := (tape.date_bits(dk) if dk != .None else u16(0)) | (tape.SPELLING_TEMPLATE if is_tmpl else u16(0))
-			knd := tape.Kind.Plain if is_plain else tape.Kind.String
-			cs.knd = knd
-			dcur := db_lo
-			if d_ascii {
-				sp := tape.SPELLING_ASCII | extra_sp
-				for i in 0 ..< int(dcount) {
-					nl := dn[i].n
-					dn[i] = {lo = dcur, n = nl, kind = knd, role = .Value, spelling = sp}
-					dcur += u64(nl)
+			idx_slice := cp[cp_pos:]
+			when VALIDATE {
+				_ = d_ascii
+				idx_p := raw_data(idx_slice)
+				switch idx_w {
+				case 1:
+					for k in 0 ..< int(non_nulls) {
+						if u32(idx_p[k]) >= dcount { return {}, ierr(.Bad_Data, "dict col id") }
+					}
+				case 2:
+					for k in 0 ..< int(non_nulls) {
+						if u32(intrinsics.unaligned_load((^u16le)(idx_p[k * 2:]))) >= dcount { return {}, ierr(.Bad_Data, "dict col id") }
+					}
+				case 4:
+					for k in 0 ..< int(non_nulls) {
+						if u32(intrinsics.unaligned_load((^u32le)(idx_p[k * 4:]))) >= dcount { return {}, ierr(.Bad_Data, "dict col id") }
+					}
 				}
 			} else {
-				bcur := 0
-				for i in 0 ..< int(dcount) {
-					n := int(dn[i].n)
-					a := tape.SPELLING_ASCII if kernel.ascii_prefix(db[bcur : bcur + n]) == n else u16(0)
-					dn[i] = {lo = dcur, n = u32(n), kind = knd, role = .Value, spelling = a | extra_sp}
-					dcur += u64(n)
-					bcur += n
+				db_lo: u64
+				if borrow {
+					db_lo = cp_off + u64(cp_pos - int(dbytes_len))
+				} else {
+					if u64(dbytes_len) > src_cap - src_cur { return {}, ierr(.Bad_Stream, "col dict arena") }
+					db_lo = src_cur
+					if dbytes_len > 0 { copy(doc_src[int(src_cur):], db) }
+					src_cur += u64(dbytes_len)
+				}
+				cs.idx_w = idx_w
+				cs.idx_slice = idx_slice
+
+				extra_sp := (tape.date_bits(dk) if dk != .None else u16(0)) | (tape.SPELLING_TEMPLATE if is_tmpl else u16(0))
+				knd := tape.Kind.Plain if is_plain else tape.Kind.String
+				cs.knd = knd
+				if ferr := fill_dict_nodes(dn, db, db_lo, d_ascii, knd, .Value, extra_sp); ferr.kind != .None {
+					return {}, ferr
 				}
 			}
 
@@ -373,32 +413,51 @@ decode_tabular_stream :: proc(
 				if !valid { return {}, ierr(.Bad_Utf8, "str col utf8") }
 				all_ascii = is_ascii
 			}
-			data_lo: u64
-			if borrow {
-				data_lo = cp_off + u64(data_start)
+			when VALIDATE {
+				lp := 0
+				cur := u64(0)
+				check_b := enc == .Str && !all_ascii
+				for _ in 0 ..< int(non_nulls) {
+					l, ok := read_uvarint(lens_slice, &lp)
+					if !ok || l > u64(max(u32)) || l > blen - cur {
+						return {}, ierr(.Bad_Stream, "str col len")
+					}
+					cur += l
+					if check_b && !utf8_boundary_ok(data_slice, cur, blen) {
+						return {}, ierr(.Bad_Utf8, "str col utf8 boundary")
+					}
+				}
+				if lp != len(lens_slice) || cur != blen {
+					return {}, ierr(.Bad_Stream, "str col trailing")
+				}
 			} else {
-				if blen > src_cap - src_cur { return {}, ierr(.Bad_Stream, "str col arena") }
-				data_lo = src_cur
-				if blen > 0 { copy(doc_src[int(src_cur):], data_slice) }
-				src_cur += blen
-			}
-			cs.lens_slice = lens_slice
-			cs.data_cur = data_lo
-			cs.data_end = data_lo + blen
-			if enc == .Bytes {
-				cs.knd = .Bytes
-				cs.sp_base = 0
-			} else {
-				cs.knd = .Plain if is_plain else .String
-				cs.sp_base = (tape.SPELLING_ASCII if all_ascii else u16(0)) |
-				             (tape.date_bits(dk) if dk != .None else u16(0)) |
-				             (tape.SPELLING_TEMPLATE if is_tmpl else u16(0))
-			}
-			// Fast branchless 1-byte length check: when `!has_nulls`, `len(lens) == nrows`, and every byte < 0x80
-			// (`kernel.ascii_prefix`). Safe without a separate sum pass because Phase 2 never dereferences `doc_src`
-			// and the post-loop check (`cs.data_cur != cs.data_end`) rejects any length sum mismatch!
-			if !has_nulls && len(lens_slice) == int(nrows) && kernel.ascii_prefix(lens_slice) == int(nrows) {
-				cs.fast_1b_lens = true
+				data_lo: u64
+				if borrow {
+					data_lo = cp_off + u64(data_start)
+				} else {
+					if blen > src_cap - src_cur { return {}, ierr(.Bad_Stream, "str col arena") }
+					data_lo = src_cur
+					if blen > 0 { copy(doc_src[int(src_cur):], data_slice) }
+					src_cur += blen
+				}
+				cs.lens_slice = lens_slice
+				cs.data_cur = data_lo
+				cs.data_end = data_lo + blen
+				if enc == .Bytes {
+					cs.knd = .Bytes
+					cs.sp_base = 0
+				} else {
+					cs.knd = .Plain if is_plain else .String
+					cs.sp_base = (tape.SPELLING_ASCII if all_ascii else u16(0)) |
+					             (tape.date_bits(dk) if dk != .None else u16(0)) |
+					             (tape.SPELLING_TEMPLATE if is_tmpl else u16(0))
+				}
+				// Fast branchless 1-byte length check: when `!has_nulls`, `(enc == .Bytes || all_ascii)`, `len(lens) == nrows`,
+				// and every byte < 0x80 (`kernel.ascii_prefix`). Safe without a separate sum pass because Phase 2 never
+				// dereferences `doc_src` and the post-loop check (`cs.data_cur != cs.data_end`) rejects any mismatch!
+				if !has_nulls && (enc == .Bytes || all_ascii) && len(lens_slice) == int(nrows) && kernel.ascii_prefix(lens_slice) == int(nrows) {
+					cs.fast_1b_lens = true
+				}
 			}
 
 		case .Mixed:
@@ -426,36 +485,56 @@ decode_tabular_stream :: proc(
 				if !valid { return {}, ierr(.Bad_Utf8, "mixed utf8") }
 				if !is_ascii { m_ascii = 0 }
 			}
-			if borrow {
-				cs.ms_cur = cp_off + u64(s_off)
-				cs.mb_cur = cp_off + u64(b_off)
-				cs.mn_cur = cp_off + u64(n_off)
+			when VALIDATE {
+				_ = b_raw; _ = n_raw
+				op_pos := 0
+				ms_cur, mb_cur, mn_cur := u64(0), u64(0), u64(0)
+				for _ in 0 ..< int(non_nulls) {
+					if op_pos >= len(o_raw) { return {}, ierr(.Bad_Stream, "mixed ops truncated") }
+					vop := o_raw[op_pos]
+					op_pos += 1
+					if vop == OP_VAL_NULL { return {}, ierr(.Bad_Data, "null op in mixed non-null") }
+					_, tok_err := decode_scalar_op(vop, .Value, allow_dates, allow_tmpls, s_raw, o_raw, &op_pos, nil, &ms_cur, s_len, m_ascii, &mb_cur, b_len, &mn_cur, n_len, true, 0, 0)
+					if tok_err.kind != .None { return {}, tok_err }
+				}
+				if op_pos != len(o_raw) || ms_cur != s_len || mb_cur != b_len || mn_cur != n_len {
+					return {}, ierr(.Bad_Stream, "mixed trailing")
+				}
 			} else {
-				if s_len > src_cap - src_cur || b_len > src_cap - src_cur - s_len {
-					return {}, ierr(.Bad_Stream, "mixed arena")
+				if borrow {
+					cs.ms_cur = cp_off + u64(s_off)
+					cs.mb_cur = cp_off + u64(b_off)
+					cs.mn_cur = cp_off + u64(n_off)
+				} else {
+					if s_len > src_cap - src_cur || b_len > src_cap - src_cur - s_len {
+						return {}, ierr(.Bad_Stream, "mixed arena")
+					}
+					cs.ms_cur = src_cur
+					if s_len > 0 { copy(doc_src[int(src_cur):], s_raw); src_cur += s_len }
+					cs.mb_cur = src_cur
+					if b_len > 0 { copy(doc_src[int(src_cur):], b_raw); src_cur += b_len }
+					next := pad8(src_cur)
+					if next > src_cap || n_len > src_cap - next { return {}, ierr(.Bad_Stream, "mixed nums arena") }
+					if next > src_cur {
+						runtime.mem_zero(raw_data(doc_src)[int(src_cur):], int(next - src_cur))
+					}
+					cs.mn_cur = next
+					if n_len > 0 { copy(doc_src[int(next):], n_raw) }
+					src_cur = next + n_len
 				}
-				cs.ms_cur = src_cur
-				if s_len > 0 { copy(doc_src[int(src_cur):], s_raw); src_cur += s_len }
-				cs.mb_cur = src_cur
-				if b_len > 0 { copy(doc_src[int(src_cur):], b_raw); src_cur += b_len }
-				next := pad8(src_cur)
-				if next > src_cap || n_len > src_cap - next { return {}, ierr(.Bad_Stream, "mixed nums arena") }
-				if next > src_cur {
-					runtime.mem_zero(raw_data(doc_src)[int(src_cur):], int(next - src_cur))
-				}
-				cs.mn_cur = next
-				if n_len > 0 { copy(doc_src[int(next):], n_raw) }
-				src_cur = next + n_len
+				cs.ms_end = cs.ms_cur + s_len
+				cs.mb_end = cs.mb_cur + b_len
+				cs.mn_end = cs.mn_cur + n_len
+				cs.m_ascii = m_ascii
+				cs.mixed_ops = o_raw
 			}
-			cs.ms_end = cs.ms_cur + s_len
-			cs.mb_end = cs.mb_cur + b_len
-			cs.mn_end = cs.mn_cur + n_len
-			cs.m_ascii = m_ascii
-			cs.mixed_ops = o_raw
 		}
 	}
 	if pos != rlen {
 		return {}, ierr(.Bad_Stream, "tabular trailing bytes")
+	}
+	when VALIDATE {
+		return {}, {}
 	}
 
 	// Phase 2: Write root + L1D-sized adaptive tiles into `nodes[]` (single RAM write pass!).
@@ -639,6 +718,7 @@ decode_tabular_stream :: proc(
 				} else {
 					cur_end := cs.data_end
 					lp := cs.lp
+					check_b := knd != .Bytes && sp_base & tape.SPELLING_ASCII == 0
 					if !cs.has_nulls {
 						for _ in r0 ..< r1 {
 							l, ok := read_uvarint(cs.lens_slice, &lp)
@@ -647,6 +727,9 @@ decode_tabular_stream :: proc(
 							}
 							p[0] = {lo = cur, n = u32(l), kind = knd, role = .Value, spelling = sp_base}
 							cur += l
+							if check_b && !utf8_boundary_ok(doc_src, cur, cur_end) {
+								return {}, ierr(.Bad_Utf8, "str col utf8 boundary")
+							}
 							p = p[stride_i:]
 						}
 					} else {
@@ -661,6 +744,9 @@ decode_tabular_stream :: proc(
 								}
 								p[0] = {lo = cur, n = u32(l), kind = knd, role = .Value, spelling = sp_base}
 								cur += l
+								if check_b && !utf8_boundary_ok(doc_src, cur, cur_end) {
+									return {}, ierr(.Bad_Utf8, "str col utf8 boundary")
+								}
 							}
 							p = p[stride_i:]
 						}
@@ -680,7 +766,7 @@ decode_tabular_stream :: proc(
 						vop := o_raw[op_pos]
 						op_pos += 1
 						if vop == OP_VAL_NULL { return {}, ierr(.Bad_Data, "null op in mixed non-null") }
-						tok, tok_err := decode_scalar_op(vop, .Value, allow_dates, allow_tmpls, doc_src, o_raw, &op_pos, nil, &cs.ms_cur, cs.ms_end, cs.m_ascii, &cs.mb_cur, cs.mb_end, &cs.mn_cur, cs.mn_end)
+						tok, tok_err := decode_scalar_op(vop, .Value, allow_dates, allow_tmpls, doc_src, o_raw, &op_pos, nil, &cs.ms_cur, cs.ms_end, cs.m_ascii, &cs.mb_cur, cs.mb_end, &cs.mn_cur, cs.mn_end, false, 0, 0)
 						if tok_err.kind != .None { return {}, tok_err }
 						p[0] = tok
 					}
@@ -705,18 +791,24 @@ decode_tabular_stream :: proc(
 		}
 	}
 
-	// Build `Tabular_Ext.slots` ONCE with a non-attacker hash seed.
+	// Build `Tabular_Ext.slots` ONCE with an unpredictable hash seed when `hash_seed == 0`.
 	slots_n, sok := tape.tabular_slots_len(int(ncols))
 	if !sok {
-		return {}, ierr(.Limit, "tabular slots")
+		return {}, limit_err(.Nodes, "tabular slots")
 	}
 	if slots_n > 0 {
 		sl, serr := make([]u32, slots_n, allocator)
 		if serr != nil { return {}, ierr(.Out_Of_Memory, "tabular slots") }
 		slots = sl
 	}
-	seed := hash_seed if hash_seed != 0 else (0x517C_C1B7_2722_0A95 ~ (u64(nrows) << 17) ~ u64(ncols))
-	repeat := tape.fill_tabular_slots(doc_src, &FORMAT, keys, slots, seed)
+	seed := hash_seed
+	if seed == 0 {
+		seed = tape.random_seed()
+		if seed == 0 {
+			seed = 0x517C_C1B7_2722_0A95 ~ (u64(nrows) << 17) ~ u64(ncols)
+		}
+	}
+	repeat := tape.fill_tabular_slots(doc_src, &SPEC_FORMATS[.Bstury], keys, slots, seed)
 	if tape.Duplicates(dups_b) == .Refuse && repeat >= 0 {
 		return {}, ierr(.Bad_Data, "duplicate headers under dups=.Refuse")
 	}
@@ -737,13 +829,7 @@ decode_tabular_stream :: proc(
 		slots   = slots,
 		seed    = seed,
 		dups    = tape.Duplicates(dups_b),
-		options = tape.Dsv_Options {
-			delimiter = delim,
-			comment   = comment,
-			no_header = dsv_flags & (1 << 0) != 0,
-			infer     = dsv_flags & (1 << 1) != 0,
-			crlf      = dsv_flags & (1 << 2) != 0,
-		},
+		options = unpack_dsv_flags(delim, comment, dsv_flags),
 	}
 
 	src_end_out := u64(0)

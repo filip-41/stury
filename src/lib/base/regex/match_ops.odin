@@ -14,10 +14,18 @@ MAX_STACK :: 1 << 23 when size_of(int) == 8 else 1 << 21 // entries (24 B on 64-
 @(private = "file")
 MAX_CALL_NEST :: 20 // Oniguruma's subexp_call_nest_counter limit as jq builds it, a group in place counted
 
+write_caps :: #force_inline proc "contextless" (caps, slots: []int, start, pos: int) {
+	src := slots[:len(caps)]
+	for &dst, i in caps {
+		dst = src[i]
+	}
+	caps[0], caps[1] = start, pos
+}
+
 @(require_results)
 grow_stack :: #force_no_inline proc(m: ^Matcher, $SET: bool) -> bool {
 	when SET {
-		if u64(len(m.stack)) * size_of(Entry) + u64(len(m.log)) * size_of(u32) >= u64(m.room >> 1) {
+		if set_room_full(m) {
 			m.err = MEMORY_OUT
 			return false
 		}
@@ -63,11 +71,7 @@ record_longest :: #force_no_inline proc "contextless" (m: ^Matcher, at, pos: int
 	if pos - at > m.best_len {
 		m.best_len = pos - at
 		if caps := m.caps; len(caps) > 0 {
-			src := slots[:len(caps)]
-			for &dst, i in caps {
-				dst = src[i]
-			}
-			caps[0], caps[1] = min(m.keep, pos), pos
+			write_caps(caps, slots, min(m.keep, pos), pos)
 		}
 	}
 }
@@ -163,7 +167,7 @@ latest_open :: proc(stack: []Entry, open, close: Entry_Kind, g: int) -> Entry {
 	unreachable()
 }
 
-@(private = "file", require_results)
+@(require_results)
 is_ascii_word :: #force_inline proc "contextless" (c: byte) -> bool {
 	return ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') || (c >= '0' && c <= '9') || c == '_'
 }
@@ -209,6 +213,8 @@ assert_at :: proc "contextless" (m: ^Matcher, kind: Assert_Kind, pos: int) -> bo
 		before := pos > 0 && is_ascii_word(s[pos - 1])
 		after := pos < len(s) && is_ascii_word(s[pos])
 		return (before != after) == (kind == .Ascii_Boundary)
+	case .Text_Segment, .Not_Text_Segment:
+		return text_segment_boundary(s, pos) == (kind == .Text_Segment)
 	case .Search_Start:
 		return pos == m.start
 	case .Skip:

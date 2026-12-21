@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:slice"
 import base_sort "stury:lib/base/sort"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 @(private)
@@ -27,22 +28,22 @@ operand_in :: proc(want: string, k: Value_Kind, operands: []Value, scratch: runt
 	return false, .Ok
 }
 
+@(private = "file") ENUM_KEY_MARGIN :: 32
+#assert(64 + ENUM_KEY_MARGIN <= 96)
+
 // Enum key wire format (sorted by `key_order`: length-first, then lexicographic):
 // `'s' + text` (string), `'b' + bytes` (bytes), `'n' / "n-" + <digits> + 'e' + <point>` (number), `"t"` / `"f"` (bool), `"z"` (null).
 // External factor dispatch inspects `k[0]` directly.
 @(private = "file", require_results)
 enum_key :: proc(b: ^strings.Builder, kind: tape.Kind, text: string) -> bool {
 	#partial switch kind {
-	case .String:
-		strings.write_byte(b, 's')
-		strings.write_string(b, text)
-		return len(b.buf) == 1 + len(text)
-	case .Bytes:
-		strings.write_byte(b, 'b')
+	case .String, .Bytes:
+		strings.write_byte(b, 's' if kind == .String else 'b')
 		strings.write_string(b, text)
 		return len(b.buf) == 1 + len(text)
 	case .Number:
-		d := decimal_of(text)
+		d, ok := spell.decimal_parse(text)
+		if !ok { return false }
 		strings.write_string(b, "n-" if d.neg else "n")
 		strings.write_string(b, d.head)
 		strings.write_string(b, d.tail)
@@ -56,14 +57,33 @@ enum_key :: proc(b: ^strings.Builder, kind: tape.Kind, text: string) -> bool {
 	return false
 }
 
+@(private = "file", require_results)
+build_number_key :: proc(buf: []u8, text: string, scratch: runtime.Allocator) -> (b: strings.Builder, heap: bool, st: tape.Text_Decode_Status) {
+	b = strings.builder_from_bytes(buf)
+	if len(text) > 64 {
+		need := len(text) + ENUM_KEY_MARGIN
+		nb, berr := strings.builder_make(0, need, scratch)
+		if berr != nil || cap(nb.buf) < need {
+			strings.builder_destroy(&nb)
+			return {}, false, .Out_Of_Memory
+		}
+		b, heap = nb, true
+	}
+	if !enum_key(&b, .Number, text) {
+		if heap { strings.builder_destroy(&b) }
+		return {}, false, .Undecodable
+	}
+	return b, heap, .Ok
+}
+
 @(require_results)
-enum_has :: proc(l: ^Leaf, kind: tape.Kind, text: string, scratch := context.allocator) -> bool {
-	_, found := enum_find(l.enum_keys, kind, text, scratch)
+enum_has :: proc(l: ^Leaf, kind: tape.Kind, text: string, scratch := context.allocator, oom: ^bool = nil) -> bool {
+	_, found := enum_find(l.enum_keys, kind, text, scratch, oom)
 	return found
 }
 
 @(require_results)
-enum_find :: proc(keys: []string, kind: tape.Kind, text: string, scratch := context.allocator) -> (int, bool) {
+enum_find :: proc(keys: []string, kind: tape.Kind, text: string, scratch := context.allocator, oom: ^bool = nil) -> (int, bool) {
 	#partial switch kind {
 	case .True:   return slice.binary_search_by(keys, "t", key_order)
 	case .False:  return slice.binary_search_by(keys, "f", key_order)
@@ -72,15 +92,12 @@ enum_find :: proc(keys: []string, kind: tape.Kind, text: string, scratch := cont
 	case .Bytes:  return enum_find_prefixed(keys, 'b', text)
 	case .Number:
 		buf: [96]u8 = ---
-		b, heap := strings.builder_from_bytes(buf[:]), false
-		if len(text) > 64 {
-			need := len(text) + 32
-			nb, berr := strings.builder_make(0, need, scratch)
-			if berr != nil || cap(nb.buf) < need { strings.builder_destroy(&nb); return 0, false }
-			b, heap = nb, true
+		b, heap, st := build_number_key(buf[:], text, scratch)
+		if st != .Ok {
+			if st == .Out_Of_Memory && oom != nil { oom^ = true }
+			return 0, false
 		}
 		defer if heap { strings.builder_destroy(&b) }
-		if !enum_key(&b, kind, text) { return 0, false }
 		return slice.binary_search_by(keys, strings.to_string(b), key_order)
 	}
 	return 0, false
@@ -140,21 +157,32 @@ operand_key :: proc(v: Value, k: Value_Kind, allocator, scratch: runtime.Allocat
 	defer if owned { delete(text, scratch) }
 	defer delete(held, scratch)
 	if status != .Ok { return "", status }
-	need := 1
 	#partial switch k {
-	case .String, .Bytes: need = 1 + len(text)
+	case .String, .Bytes:
+		out, merr := make([]u8, 1 + len(text), allocator)
+		if merr != nil || len(out) != 1 + len(text) {
+			delete(out, allocator)
+			return "", .Out_Of_Memory
+		}
+		out[0] = 's' if k == .String else 'b'
+		copy(out[1:], text)
+		return string(out), .Ok
 	case .Number:
-		d := decimal_of(text)
-		need = 4 + len(d.head) + len(d.tail) + (len(d.wide) + 2 if d.wide != "" else 41)
+		kbuf: [96]u8 = ---
+		b, heap, st := build_number_key(kbuf[:], text, scratch)
+		if st != .Ok { return "", st }
+		defer if heap { strings.builder_destroy(&b) }
+		cp, cerr := clone_str_checked(strings.to_string(b), allocator)
+		if cerr != nil { return "", .Out_Of_Memory }
+		return cp, .Ok
+	case .True, .False, .Null:
+		out, merr := make([]u8, 1, allocator)
+		if merr != nil || len(out) != 1 {
+			delete(out, allocator)
+			return "", .Out_Of_Memory
+		}
+		out[0] = 't' if k == .True else ('f' if k == .False else 'z')
+		return string(out), .Ok
 	}
-	b, berr := strings.builder_make(0, need, allocator)
-	if berr != nil || cap(b.buf) < need {
-		strings.builder_destroy(&b)
-		return "", .Out_Of_Memory
-	}
-	if !enum_key(&b, value_to_tape_kind(k), text) {
-		strings.builder_destroy(&b)
-		return "", .Undecodable
-	}
-	return strings.to_string(b), .Ok
+	return "", .Undecodable
 }

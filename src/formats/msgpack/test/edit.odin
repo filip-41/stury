@@ -90,7 +90,7 @@ msgpack_edit_tags_timestamps_deltas_and_refusals :: proc(t: ^testing.T) {
 		testing.expect(t, dt_err == nil && edit.set_fact(ov, dt_h, .Tag, {"datetime"}) == nil)
 		_, ref_err := edit.insert_member(ov, root_h, 1, "cp", edit.val_base_ref(b_base))
 		testing.expect(t, ref_err == nil)
-		_, raw_err := edit.insert_member(ov, root_h, 2, "raw", edit.val_raw("\x91\x2a"))
+		_, raw_err := edit.insert_member(ov, root_h, 2, "raw", edit.Edit_Value{kind = .Raw, text = "\x91\x2a"})
 		testing.expect(t, raw_err == nil)
 	}); ok {
 		defer tape.destroy_document(&spliced)

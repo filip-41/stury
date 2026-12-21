@@ -1,7 +1,6 @@
 package edit_test
 
 import "base:runtime"
-import "core:math"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import mt "stury:testkit/mock_tape"
@@ -119,7 +118,3 @@ db_build_table :: proc(b: ^Doc_Builder, headers: []string, rows: [][]string) {
 		csv_separators = true,
 	})
 }
-
-// Keep `math` referenced cleanly for non-finite float helpers.
-mock_nan :: proc "contextless" () -> f64 { return math.nan_f64() }
-mock_inf :: proc "contextless" (sign: int) -> f64 { return math.inf_f64(sign) }

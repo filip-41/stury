@@ -76,7 +76,6 @@ held_solo_item :: #force_inline proc "contextless" (hp: ^Held_Path, doc: ^tape.D
 held_path_open :: proc(
 	hp: ^Held_Path,
 	doc: ^tape.Document,
-	format: ^tape.Format,
 	rules: ^tape.Rules,
 	framing: tape.Framing,
 	dups: tape.Duplicates,
@@ -90,6 +89,7 @@ held_path_open :: proc(
 	if len(nodes) == 0 {
 		return false
 	}
+	format := doc.format
 	want_kind: tape.Kind = .Array if framing == .Elements else .Object
 
 	Visit_Frame :: struct {
@@ -98,43 +98,34 @@ held_path_open :: proc(
 		matched_one:      bool,
 	}
 	inline_stack: [16]Visit_Frame = ---
-	heap_stack: [dynamic]Visit_Frame
-	heap_stack.allocator = allocator
-	defer delete(heap_stack)
-	stack: []Visit_Frame = inline_stack[:]
+	heap_stack: []Visit_Frame
+	defer delete(heap_stack, allocator)
+	stack := inline_stack[:]
+	if len(path) + 1 > len(inline_stack) {
+		s, serr := tape.alloc_slice(Visit_Frame, len(path) + 1, allocator, zero = false)
+		if serr != nil {
+			hp.end_err = serr
+			return false
+		}
+		heap_stack = s
+		stack = heap_stack
+	}
 	sp := 0
 
-	push_frame :: #force_inline proc(stack: ^[]Visit_Frame, heap_s: ^[dynamic]Visit_Frame, sp: ^int, f: Visit_Frame) -> runtime.Allocator_Error {
-		if sp^ == len(stack^) {
-			MAX_FRAMES :: max(int) / size_of(Visit_Frame)
-			if len(stack^) >= MAX_FRAMES {
-				return .Out_Of_Memory
-			}
-			new_cap := min(max(len(stack^) * 2, 32), MAX_FRAMES) if len(stack^) <= MAX_FRAMES / 2 else MAX_FRAMES
-			try_reserve(heap_s, new_cap) or_return
-			if len(heap_s^) == 0 {
-				copy(([^]Visit_Frame)(raw_data(heap_s^))[:sp^], stack^[:sp^])
-			}
-			(^runtime.Raw_Dynamic_Array)(heap_s).len = cap(heap_s^)
-			stack^ = heap_s[:]
-		}
-		stack^[sp^] = f
-		sp^ += 1
-		return nil
-	}
 	push_target :: #force_inline proc(hp: ^Held_Path, t: Held_Target) -> runtime.Allocator_Error {
 		if hp.count < len(hp.inline_targets) {
 			hp.inline_targets[hp.count] = t
 			hp.count += 1
 			return nil
 		}
-		try_append(&hp.extra_targets, t) or_return
+		tape.try_append(&hp.extra_targets, t) or_return
 		hp.count += 1
 		return nil
 	}
 
 	root_end := tape.Node_Index(nodes[tape.ROOT].n) if nodes[tape.ROOT].kind >= .Array else 1
-	_ = push_frame(&stack, &heap_stack, &sp, {tape.ROOT, root_end, 1, 0, false})
+	stack[0] = {tape.ROOT, root_end, 1, 0, false}
+	sp = 1
 
 	end_err: tape.Error
 	given, pending := false, false
@@ -197,10 +188,8 @@ held_path_open :: proc(
 				pending = false
 				mn := nodes[matched]
 				mend := matched + (tape.Node_Index(mn.n) if mn.kind >= .Array else 1)
-				if err := push_frame(&stack, &heap_stack, &sp, {matched, mend, matched + 1, next_step, false}); err != nil {
-					end_err = err
-					break
-				}
+				stack[sp] = {matched, mend, matched + 1, next_step, false}
+				sp += 1
 			}
 		case tape.Name:
 			if nodes[node].kind != .Object || (dups == .First && f.matched_one) {
@@ -215,19 +204,14 @@ held_path_open :: proc(
 				kn := nodes[k]
 				if tape.key_names(format, doc.src, kn, string(s)) {
 					if dups == .Last && given {
-						head := u8(0)
-						if format != nil && format.bounds != nil {
-							head, _ = format.bounds(doc.src, kn)
-						}
-						end_err = tape.Fault{at = kn.lo - u64(head), rules = rules, kind = .Duplicate_Key}
+						end_err = dup_key_fault(format, doc.src, kn, rules)
 						break
 					}
 					pending, f.matched_one = false, true
 					vn := nodes[v]
 					vend := v + (tape.Node_Index(vn.n) if vn.kind >= .Array else 1)
-					if err := push_frame(&stack, &heap_stack, &sp, {v, vend, v + 1, f.step_idx + 1, false}); err != nil {
-						end_err = err
-					}
+					stack[sp] = {v, vend, v + 1, f.step_idx + 1, false}
+					sp += 1
 					descended = true
 					break
 				}
@@ -239,6 +223,12 @@ held_path_open :: proc(
 	}
 	if end_err == nil && pending {
 		end_err = tape.Bad_Option{"framing"}
+	}
+	if end_err == runtime.Allocator_Error.Out_Of_Memory {
+		held_path_destroy(hp)
+		hp.count = 0
+		hp.end_err = end_err
+		return false
 	}
 	hp.end_err = end_err
 	if hp.count == 0 {

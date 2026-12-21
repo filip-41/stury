@@ -7,6 +7,9 @@ import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/spell"
 
+@(private = "file") ESC_KEYS :: "tnrfaeb"
+@(private = "file", rodata) ESC_VALS := "\t\n\r\f\a\x1b\b"
+
 // Parses the escape at `\` outside a class.
 parse_escape :: proc(p: ^Parser) -> ^Node {
 	esc := p.i
@@ -22,9 +25,18 @@ parse_escape :: proc(p: ^Parser) -> ^Node {
 	switch c {
 	case 'w', 'W', 'd', 'D', 's', 'S':
 		return prop_node(p, escape_prop(c))
-	case 'b', 'B', 'A', 'z', 'Z', 'G':
-		kinds := [?]Assert_Kind{.Word_Boundary, .Not_Word_Boundary, .Begin_Buf, .End_Buf, .Semi_End_Buf, .Search_Start}
-		return assert_node(p, kinds[strings.index_byte("bBAzZG", c)])
+	case 'b', 'B', 'A', 'z', 'Z', 'G', 'y', 'Y':
+		kinds := [?]Assert_Kind{
+			.Word_Boundary,
+			.Not_Word_Boundary,
+			.Begin_Buf,
+			.End_Buf,
+			.Semi_End_Buf,
+			.Search_Start,
+			.Text_Segment,
+			.Not_Text_Segment,
+		}
+		return assert_node(p, kinds[strings.index_byte("bBAzZGyY", c)])
 	case 'K':
 		return make_node(p, .Keep)
 	case 'R':
@@ -48,21 +60,33 @@ parse_escape :: proc(p: ^Parser) -> ^Node {
 			return parse_call(p, '>' if p.src[p.i - 1] == '<' else '\'')
 		}
 	case 'Q':
-		cat := make_node(p, .Cat)
-		if cat == nil { return nil }
 		end := strings.index(p.src[p.i:], `\E`)
 		lit := p.src[p.i:] if end < 0 else p.src[p.i:][:end]
+		p.i += len(lit) if end < 0 else end + 2
+		if !p.flags.fold && len(lit) > 0 {
+			r_last, w_last := utf8.decode_last_rune_in_string(lit)
+			last := len(lit) - w_last
+			ch := char_node(p, r_last)
+			if ch == nil { return nil }
+			if last == 0 { return ch }
+			s := make_node(p, .Str)
+			if s == nil { return nil }
+			s.text = lit[:last]
+			s.r, _ = utf8.decode_rune_in_string(s.text)
+			return make_node(p, .Cat, s, ch)
+		}
+		cat := make_node(p, .Cat)
+		if cat == nil { return nil }
 		for r in lit {
 			if !gate_ok() { return fail(p, MEMORY_ERROR) }
 			ch := char_node(p, r)
 			if ch == nil { return nil }
 			append(&cat.kids, ch)
 		}
-		p.i += len(lit) if end < 0 else end + 2
 		return cat
 	case '1' ..= '9':
 		p.i -= 1
-		num, _ := number(p.src, &p.i, MAX_BACKREF + 1)
+		num, _, _ := number(p.src, &p.i, MAX_BACKREF + 1)
 		if num <= 9 || num < len(p.names) {
 			if num > MAX_BACKREF { return fail(p, "too big backref number") }
 			n := make_node(p, .Backref)
@@ -102,7 +126,7 @@ ecma_escape :: proc(p: ^Parser, c: byte) -> ^Node {
 		if n == nil { return nil }
 		if c != 'k' {
 			p.i -= 1
-			num, _ := number(p.src, &p.i, MAX_CAPTURES + 1)
+			num, _, _ := number(p.src, &p.i, MAX_CAPTURES + 1)
 			if !gate_append(&n.refs, num) { return fail(p, MEMORY_ERROR) }
 		} else if peek(p) != '<' {
 			return fail(p, "invalid named reference")
@@ -139,21 +163,21 @@ ecma_char :: proc(p: ^Parser, c: byte) -> (r: rune, ok: bool) {
 			return rune(x - 0x60), true
 		}
 	case 'x':
-		if v, n := number(p.src, &p.i, 0xFF, 16, 2); n == 2 {
+		if v, n, _ := number(p.src, &p.i, 0xFF, 16, 2); n == 2 {
 			return rune(v), true
 		}
 	case 'u':
 		if peek(p) == '{' {
 			p.i += 1
-			v, n := number(p.src, &p.i, utf8.MAX_RUNE + 1, 16)
+			v, n, _ := number(p.src, &p.i, utf8.MAX_RUNE + 1, 16)
 			if n > 0 && v <= utf8.MAX_RUNE && peek(p) == '}' {
 				p.i += 1
 				return rune(v), true
 			}
-		} else if v, n := number(p.src, &p.i, 0xFFFF, 16, 4); n == 4 {
+		} else if v, n, _ := number(p.src, &p.i, 0xFFFF, 16, 4); n == 4 {
 			if spell.high_surrogate(u32(v)) && peek(p) == '\\' && peek(p, 1) == 'u' {
 				j := p.i + 2
-				if low, m := number(p.src, &j, 0xFFFF, 16, 4); m == 4 && spell.low_surrogate(u32(low)) {
+				if low, m, _ := number(p.src, &j, 0xFFFF, 16, 4); m == 4 && spell.low_surrogate(u32(low)) {
 					p.i = j
 					v = int(spell.surrogate_pair(u32(v), u32(low)))
 				}
@@ -219,6 +243,30 @@ parse_char_escape :: proc(p: ^Parser, in_class: bool) -> (r: rune, lone: bool, o
 	return r, false, true
 }
 
+// Parses braced `\x{...}` or `\o{...}` code point after the opening `{` has been consumed.
+@(private = "file", require_results)
+parse_braced_code :: proc(p: ^Parser, base, max_digits: int, big_err: string, len_first: bool) -> (rune, bool, bool) {
+	v, n, overflow := number(p.src, &p.i, int(max(i32)), base)
+	if len_first && n > max_digits {
+		fail(p, "too long wide-char value")
+		return 0, false, false
+	}
+	if overflow {
+		fail(p, big_err)
+		return 0, false, false
+	}
+	if n > max_digits {
+		fail(p, "too long wide-char value")
+		return 0, false, false
+	}
+	if peek(p) != '}' {
+		fail(p, "invalid code point value")
+		return 0, false, false
+	}
+	p.i += 1
+	return rune(v), false, true
+}
+
 // Reads one escape at `\`, or one character. Returns its value, and whether it is a raw byte.
 @(private = "file", require_results)
 escape_unit :: proc(p: ^Parser, in_class: bool) -> (r: rune, is_byte: bool, ok: bool) {
@@ -232,55 +280,28 @@ escape_unit :: proc(p: ^Parser, in_class: bool) -> (r: rune, is_byte: bool, ok: 
 	}
 	c := peek(p)
 	p.i += 1
-	if k := strings.index_byte("tnrfae", c); k >= 0 {
-		values := "\t\n\r\f\a\x1b"
-		return rune(values[k]), false, true
+	if k := strings.index_byte(ESC_KEYS[:6], c); k >= 0 {
+		return rune(ESC_VALS[k]), false, true
 	}
 	switch c {
 	case 'x':
 		if peek(p) == '{' && spell.HEX_NIBBLE[peek(p, 1)] < 16 {
 			p.i += 1
-			start := p.i
-			v, n := number(p.src, &p.i, max(int), 16)
-			if n > 8 {
-				fail(p, "too long wide-char value")
-				return 0, false, false
-			}
-			if v > int(max(i32)) || size_of(int) < 8 && n == 8 && p.src[start] >= '8' {
-				fail(p, "too big wide-char value")
-				return 0, false, false
-			}
-			if peek(p) != '}' {
-				fail(p, "invalid code point value")
-				return 0, false, false
-			}
-			p.i += 1
-			return rune(v), false, true
+			return parse_braced_code(p, 16, 8, "too big wide-char value", true)
 		}
 		if at_end(p) || peek(p) == '{' {
 			break
 		}
-		v, _ := number(p.src, &p.i, 0xFF, 16, 2)
+		v, _, _ := number(p.src, &p.i, 0xFF, 16, 2)
 		return rune(v), true, true
 	case 'o':
 		if peek(p) == '{' && spell.HEX_NIBBLE[peek(p, 1)] < 8 {
 			p.i += 1
-			start := p.i
-			v, n := number(p.src, &p.i, max(int), 8)
-			if n > 11 || v > int(max(i32)) || size_of(int) < 8 && n == 11 && p.src[start] >= '2' {
-				fail(p, "too big number")
-				return 0, false, false
-			}
-			if peek(p) != '}' {
-				fail(p, "invalid code point value")
-				return 0, false, false
-			}
-			p.i += 1
-			return rune(v), false, true
+			return parse_braced_code(p, 8, 11, "too big number", false)
 		}
 	case '0' ..= '7':
 		p.i -= 1
-		v, _ := number(p.src, &p.i, 0x1FF, 8, 3)
+		v, _, _ := number(p.src, &p.i, 0x1FF, 8, 3)
 		if in_class && v > 0xFF {
 			fail(p, "too big number")
 			return 0, false, false
@@ -309,10 +330,9 @@ escape_unit :: proc(p: ^Parser, in_class: bool) -> (r: rune, is_byte: bool, ok: 
 				continue
 			}
 			escaped = true
-			if k := strings.index_byte("tnrfaeb", peek(p)); k >= 0 {
-				values := "\t\n\r\f\a\x1b\b"
+			if k := strings.index_byte(ESC_KEYS, peek(p)); k >= 0 {
 				p.i += 1
-				x = rune(values[k])
+				x = rune(ESC_VALS[k])
 			} else {
 				x = next_rune(p)
 			}

@@ -82,4 +82,26 @@ yaml_check_matches_document_check :: proc(t: ^testing.T) {
 	res_merge := yaml.check(merge_in, &plan2, .Yaml_Merge)
 	defer check.result_destroy(&res_merge)
 	testing.expect(t, res_merge.valid)
+
+	// G299-F01: YAML numeric keys decode to canonical decimals (`0x10` matches `"16"`, not `"0x10"`).
+	p_numk := testkit.rules_compile_object_plan(t, {{name = "16", kinds = {.Integer}, required = true}})
+	defer check.plan_destroy(&p_numk)
+	r_nk_ok := yaml.check(transmute([]u8)string("0x10: 1\n"), &p_numk, .Yaml_1_2)
+	defer check.result_destroy(&r_nk_ok)
+	testing.expect(t, r_nk_ok.valid)
+	p_rawk := testkit.rules_compile_object_plan(t, {{name = "0x10", kinds = {.Integer}, required = true}})
+	defer check.plan_destroy(&p_rawk)
+	r_nk_bad := yaml.check(transmute([]u8)string("0x10: 1\n"), &p_rawk, .Yaml_1_2)
+	defer check.result_destroy(&r_nk_bad)
+	testing.expect(t, !r_nk_bad.valid)
+
+	// R1-C2: YAML `0x10` against `type: "string", enum: [16, "a"]` fails only Wrong_Kind (not Not_A_Member).
+	d3: rules.Description; d3.allocator = context.allocator; defer rules.description_destroy(&d3)
+	en_vals := make([]rules.Value, 2); en_vals[0], en_vals[1] = i64(16), "a"
+	en := rules.Node{kinds = {.String}, has_enum = true, enum_of = en_vals, array = -1, object = -1}
+	append(&d3.nodes, en); d3.root = 0
+	p_c2, _ := check.compile(&d3); defer check.plan_destroy(&p_c2)
+	sc2: check.Sink; check.sink_init(&sc2); defer check.sink_destroy(&sc2)
+	rc2 := yaml.check(transmute([]u8)string("0x10\n"), &p_c2, .Yaml_1_2, {}, &sc2); defer check.result_destroy(&rc2)
+	testing.expect(t, !rc2.valid && len(sc2.entries) == 1 && sc2.entries[0].kind == .Wrong_Kind)
 }

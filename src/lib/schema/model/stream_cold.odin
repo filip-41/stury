@@ -8,10 +8,14 @@ import "core:mem"
 import "core:strconv"
 import "stury:lib/base/kernel"
 import "stury:lib/base/regex"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 import "stury:lib/schema/rules"
+
+@(private)
+write_int_size :: #force_inline proc "contextless" (dest: uintptr, v: u64, size: int) { typed.write_size(dest, v, size) }
 
 @(private, cold)
 stream_alloc_str_slow :: #force_no_inline proc "contextless" (h: ^Stream_Loader, dest: uintptr, src: [^]u8, n: int) -> bool #no_bounds_check {
@@ -39,14 +43,13 @@ stream_finish_action :: proc "contextless" (h: ^Stream_Loader, s: hook.Regs) -> 
 @(private, cold)
 stream_finish_scalar :: proc(h: ^Stream_Loader, s: hook.Regs, sf: ^Stream_Field, dest: uintptr, at: u64, ok: bool) -> (hook.Regs, hook.Action) {
 	if stream_stopped(h) { return s, .Stop }
-	if ok && .Has_After in sf.flags && !stream_run_field_after(h, sf, dest, at) { return s, .Stop }
-	if h.frames[h.sp - 1].kind == .Map { return stream_map_finish_entry(h, s) }
-	return s, .Next
+	if ok && .Has_After in sf.flags && !stream_run_field_after(h, h.sp, sf.field_idx, dest, at, sf) { return s, .Stop }
+	return stream_finish_action(h, s)
 }
 
 @(private, cold)
-stream_decode_token_text :: proc(h: ^Stream_Loader, t: tape.Token, buf: []u8) -> (s: string, owned, ok: bool) {
-	if t.spelling & tape.SPELLING_DECODE == 0 { return string(h.base[t.lo:][:t.n]), false, true }
+stream_decode_token_text :: proc(h: ^Stream_Loader, t: tape.Token, buf: []u8, force := false) -> (s: string, owned, ok: bool) {
+	if !force && t.spelling & tape.SPELLING_DECODE == 0 { return string(h.base[t.lo:][:t.n]), false, true }
 	src := h.base[:h.src_len]
 	if out, dok := h.format.decode(src, t, buf, nil); dok { return out, false, true }
 	room := h.format.room(src, t, nil) if h.format.room != nil else int(t.n); if room <= 0 { return "", false, false }
@@ -62,13 +65,11 @@ stream_key_miss :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s: ho
 	if f.kind == .Map {
 		if f.fflags & SF_KEY_OWNED != 0 { delete(f.cur_key, h.scratch); f.fflags &~= SF_KEY_OWNED }
 		f.cur_key = ""
-		if !owned && len(key) > 0 && uintptr(raw_data(key)) >= uintptr(&buf[0]) && uintptr(raw_data(key)) < uintptr(&buf[0]) + uintptr(len(buf)) {
+		if !owned && in_stack_buf(key, buf[:]) {
 			heap, herr := make([]u8, len(key), h.scratch)
 			if herr != nil { h.oom = true; return s, .Stop }
 			copy(heap, key)
 			key, owned = string(heap), true
-		} else if len(key) == 0 {
-			key = ""
 		}
 		f.cur_key, f.key_at, f.start_fails = key, t.lo, h.fail_count; f.fflags &~= SF_KEY_VALID
 		if owned { f.fflags |= SF_KEY_OWNED }
@@ -128,8 +129,11 @@ stream_container_elem :: #force_no_inline proc "contextless" (h: ^Stream_Loader,
 		out_dest^ = uintptr(f.val_buf); return true, .Next
 	case .Slice, .Dynamic:
 		if f.count == f.cap {
+			if f.cap > max(int) / 2 { h.oom = true; return false, .Stop }
 			next_cap := max(4, f.cap * 2); ctn := &h.plan.nodes[h.plan.nodes[f.node_idx].child]
-			raw, err := runtime.mem_alloc(next_cap * max(int(f.stride), 1), ctn.align, h.allocator)
+			stride := max(int(f.stride), 1)
+			if next_cap > max(int) / stride { h.oom = true; return false, .Stop }
+			raw, err := runtime.mem_alloc(next_cap * stride, ctn.align, h.allocator)
 			if err != nil { h.oom = true; return false, .Stop }
 			if f.data != nil {
 				if f.count > 0 && f.stride > 0 { intrinsics.mem_copy_non_overlapping(raw_data(raw), f.data, f.count * int(f.stride)) }
@@ -159,7 +163,7 @@ stream_map_finish_entry :: #force_no_inline proc "contextless" (h: ^Stream_Loade
 	m_info := runtime.type_info_base(tn.ti).variant.(^runtime.Type_Info_Map)
 	rm := (^runtime.Raw_Map)(f.target); if rm.allocator.procedure == nil { rm.allocator = h.allocator }
 	if rm.len > 0 {
-		if existing := map_entry(rm, m_info^, f.data); existing != nil {
+		if existing := typed.raw_map_get(rm, m_info.map_info, f.data); existing != nil {
 			free_value(f.data, ktn.ti, h.allocator); free_value(existing, vtn.ti, h.allocator)
 			if vtn.size > 0 { mem.copy(existing, f.val_buf, vtn.size) }
 			mem.zero(f.val_buf, max(vtn.size, 1)); h.wrote_alloc = true; return s, .Next
@@ -177,16 +181,14 @@ stream_close :: #force_no_inline proc "contextless" (h: ^Stream_Loader, f: ^Stre
 	if f.kind != .Skipped { h.budget.depth -= 1 + u32(f.fflags >> 3) }
 	#partial switch f.kind {
 	case .Struct:
-		defer if len(f.seen.wide) > 0 && !(h.keep_root_wide && h.sp == 1) { delete(f.seen.wide, h.scratch); f.seen.wide = nil }
+		defer if !(h.keep_root_wide && h.sp == 1) && len(f.seen.wide) > 0 { delete(f.seen.wide, h.scratch); f.seen.wide = nil }
 		si := f.si
 		if si.has_fields_set && (h.first.kind == .None || h.has_val) {
-			fs := (^Fields_Set)(uintptr(f.target) + si.fields_set_offset); fs.bits = f.seen.bits
-			if len(f.seen.wide) > 0 {
-				wcopy, werr := make([]u64, len(f.seen.wide), h.allocator); if werr != nil { h.oom = true; return ret, .Stop }
-				copy(wcopy, f.seen.wide); fs.wide = wcopy; h.wrote_alloc = true
-			}
+			fs := (^Fields_Set)(uintptr(f.target) + si.fields_set_offset)
+			wa, werr := fields_set_copy(fs, f.seen, h.allocator); if werr != nil { h.oom = true; return ret, .Stop }
+			if wa { h.wrote_alloc = true }
 		}
-		close_at := t.lo + 1
+		close_at := t.lo + u64(t.n)
 		for miss_def := si.def_mask0 & ~f.seen.bits[0]; miss_def != 0; miss_def &= miss_def - 1 {
 			if h.first.kind == .None || h.has_val {
 				fld := &si.fields[intrinsics.count_trailing_zeros(miss_def)]
@@ -220,7 +222,7 @@ stream_close :: #force_no_inline proc "contextless" (h: ^Stream_Loader, f: ^Stre
 		tn := &h.plan.nodes[f.node_idx]
 		#partial switch f.kind {
 		case .Slice:
-			if f.count > 0 && f.count < f.cap && f.stride > 0 {
+			if f.count > 0 && f.count < f.cap && f.stride > 0 && f.count <= max(int) / int(f.stride) && h.allocator.procedure != mem.arena_allocator_proc && h.budget.limit.memory == 0 {
 				if exact, err := runtime.mem_alloc_non_zeroed(f.count * int(f.stride), h.plan.nodes[tn.child].align, h.allocator); err == nil {
 					intrinsics.mem_copy_non_overlapping(raw_data(exact), f.data, f.count * int(f.stride)); runtime.mem_free(f.data, h.allocator); f.data = raw_data(exact)
 				}
@@ -240,11 +242,7 @@ stream_close :: #force_no_inline proc "contextless" (h: ^Stream_Loader, f: ^Stre
 		if !stream_check_count_leaf(h, h.sp + 1, f.rule_idx, u64(f.count), true, f.open_at) && stream_stopped(h) { return ret, .Stop }
 	}
 	if f.fflags & SF_HAS_AFTER != 0 && h.fail_count == f.start_fails {
-		if pf := &h.frames[h.sp - 1]; pf.kind == .Struct {
-			stream_ensure_report(h); fld := &pf.si.fields[f.parent_fi]; field_ptr := rawptr(uintptr(pf.target) + fld.offset)
-			run_field_validators(fld.afters, fld.named_validators, field_ptr, h.plan.nodes[fld.node].ti, h.validators, &h.rep)
-			if !stream_emit_report(h, h.sp + 1, f.open_at, nil) { return ret, .Stop }
-		}
+		if pf := &h.frames[h.sp - 1]; pf.kind == .Struct && !stream_run_field_after(h, h.sp, f.parent_fi, uintptr(pf.target) + pf.si.fields[f.parent_fi].offset, f.open_at) { return ret, .Stop }
 	}
 	if h.frames[h.sp - 1].kind == .Map { return stream_map_finish_entry(h, ret) }
 	return ret, .Next
@@ -296,11 +294,11 @@ stream_check_num_leaf :: proc(h: ^Stream_Loader, rule_idx: i32, text: string, sm
 }
 
 @(private, cold)
-stream_run_field_after :: #force_no_inline proc "contextless" (h: ^Stream_Loader, sf: ^Stream_Field, dest: uintptr, at: u64) -> bool {
-	context = h.ctx; pf := &h.frames[h.sp - 1]; if pf.kind != .Struct { return true }
-	stream_ensure_report(h); fld := &pf.si.fields[sf.field_idx]
-	run_field_validators(fld.afters, fld.named_validators, rawptr(dest), h.plan.nodes[fld.node].ti, h.validators, &h.rep)
-	return stream_emit_report(h, h.sp, at, nil, sf)
+stream_run_field_after :: #force_no_inline proc "contextless" (h: ^Stream_Loader, sp: int, field_idx: u16, dest: uintptr, at: u64, sf: ^Stream_Field = nil) -> bool {
+	context = h.ctx; pf := &h.frames[sp - 1]; if pf.kind != .Struct { return true }
+	stream_ensure_report(h); fld := &pf.si.fields[field_idx]
+	for av in fld.afters { av.call(rawptr(dest), av.fn, &h.rep) }
+	return stream_emit_report(h, sp + (1 if sf == nil else 0), at, nil, sf)
 }
 
 @(private, cold)
@@ -390,38 +388,41 @@ stream_number_fail :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s:
 
 @(private, cold)
 stream_number_text :: proc(h: ^Stream_Loader, t: tape.Token, buf: []u8) -> (s: string, owned, ok, non_finite: bool) {
+	is_bin := h.format != nil && .Binary in h.format.caps
 	raw := string(h.base[t.lo:][:t.n])
-	if t.spelling == 0 && rules.valid_decimal_text(raw) { return raw, false, true, false }
-	if h.format.number != nil {
+	if !is_bin && t.spelling == 0 && spell.valid_decimal_text(raw) { return raw, false, true, false }
+	if h.format != nil && h.format.number != nil {
 		num := h.format.number(h.base[:h.src_len], t)
 		#partial switch num.kind {
-		case .Int:   return ("-0" if (num.bits == 0 && len(raw) > 0 && raw[0] == '-') else strconv.write_int(buf, i64(num.bits), 10)), false, true, false
+		case .Int:   return ("-0" if (!is_bin && num.bits == 0 && len(raw) > 0 && raw[0] == '-') else strconv.write_int(buf, i64(num.bits), 10)), false, true, false
 		case .Uint:  return strconv.write_uint(buf, num.bits, 10), false, true, false
 		case .Float: if f := transmute(f64)num.bits; math.is_nan(f) || math.is_inf(f, 0) { return "", false, false, true }
 		}
 	}
-	if rules.valid_decimal_text(raw) { return raw, false, true, false }
-	ns, nown, nst := rules.normalize_decimal_text(raw, buf, h.scratch)
+	if is_bin {
+		if h.format != nil && h.format.decode != nil {
+			s, owned, ok = stream_decode_token_text(h, t, buf, force = true)
+			return s, owned, ok, false
+		}
+		return "", false, false, false
+	}
+	if spell.valid_decimal_text(raw) { return raw, false, true, false }
+	ns, nown, nst := spell.normalize_decimal_text(raw, buf, h.scratch)
 	if nst == .Out_Of_Memory { h.oom = true }
 	return ns, nown, nst == .Ok, false
 }
 
 @(private, cold)
-stream_finish_num_leaf_cold :: proc(h: ^Stream_Loader, s: hook.Regs, t: tape.Token, sf: ^Stream_Field, small: Maybe(i64)) -> (hook.Regs, hook.Action) {
-	nbuf: [64]u8 = ---; ns, nown, nok, nf := stream_number_text(h, t, nbuf[:]); defer if nown { delete(ns, h.scratch) }
+stream_finish_num_leaf_cold :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s: hook.Regs, t: tape.Token, sf: ^Stream_Field, dest: uintptr, small: Maybe(i64)) -> (hook.Regs, hook.Action) {
+	context = h.ctx; nbuf: [64]u8 = ---; ns, nown, nok, nf := stream_number_text(h, t, nbuf[:]); defer if nown { delete(ns, h.scratch) }
 	if h.oom { return s, .Stop }
 	ok := false
 	if nf { _ = stream_fail(h, .Non_Finite, t.lo, sf = sf) } else if nok { ok = stream_check_num_leaf(h, sf.rule_idx, ns, small, t.lo, sf) }
-	return stream_finish_scalar(h, s, sf, uintptr(s.c) + uintptr(sf.offset), t.lo, ok)
+	return stream_finish_scalar(h, s, sf, dest, t.lo, ok)
 }
 
 @(private, cold)
-stream_number_leaf_cold :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s: hook.Regs, t: tape.Token, sf: ^Stream_Field, v: i64) -> (hook.Regs, hook.Action) {
-	context = h.ctx; return stream_finish_num_leaf_cold(h, s, t, sf, v)
-}
-
-@(private, cold)
-stream_f64_leaf_cold :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s: hook.Regs, t: tape.Token, sf: ^Stream_Field, fv: f64) -> (hook.Regs, hook.Action) {
+stream_f64_leaf_cold :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s: hook.Regs, t: tape.Token, sf: ^Stream_Field, dest: uintptr, fv: f64) -> (hook.Regs, hook.Action) {
 	context = h.ctx; leaf := &h.plan.leaves[sf.rule_idx - 1]
 	if .Fast in leaf.flags && leaf.minimum.int >= -F64_EXACT_INT_MAX && leaf.minimum.int <= F64_EXACT_INT_MAX && leaf.maximum.int >= -F64_EXACT_INT_MAX && leaf.maximum.int <= F64_EXACT_INT_MAX {
 		if !(leaf.minimum.set && fv == f64(leaf.minimum.int)) && !(leaf.maximum.set && fv == f64(leaf.maximum.int)) {
@@ -431,7 +432,7 @@ stream_f64_leaf_cold :: #force_no_inline proc "contextless" (h: ^Stream_Loader, 
 			if fails != {} { _ = stream_emit_leaf_fails(h, h.sp, leaf, fails, false, t.lo, sf); return stream_finish_action(h, s) }
 		}
 	}
-	return stream_finish_num_leaf_cold(h, s, t, sf, nil)
+	return stream_finish_num_leaf_cold(h, s, t, sf, dest, nil)
 }
 
 @(private, cold)
@@ -440,6 +441,7 @@ stream_number_cold :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s:
 	if h.oom { return s, .Stop }
 	env := stream_scalar_env(h, sf)
 	ok := decode_scalar_common(&env, &h.plan.nodes[sf.node], rawptr(dest), sf.rule_idx, .Not_Null in sf.flags, t.lo, .Non_Finite if nf else (.Number if nok else .Wrong), ns)
+	h.wrote_alloc ||= env.wrote
 	return stream_finish_scalar(h, s, sf, dest, t.lo, ok)
 }
 

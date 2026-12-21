@@ -72,13 +72,14 @@ write_schema_refuses_output_deeper_than_the_depth_cap :: proc(t: ^testing.T) {
 write_basic_report_spells_an_invalid_utf8_file_name_lossily :: proc(t: ^testing.T) {
 	util.deadline(t)
 	defer free_all(context.temp_allocator)
-	entries := []check.Check_Error{{kind = .Missing_Field, instance_location = "/a", keyword_location = "/required", expected = "k"}}
+	entries := []check.Check_Error{{kind = .Missing_Field, instance_location = "/\xff", keyword_location = "/required", expected = "k"}}
 
 	doc, err := schema.write_basic_report(entries, "", nil, {file = "\xff.json"})
 	defer schema.error_destroy(&err)
 	defer tape.destroy_document(&doc)
 	testing.expect_value(t, err.kind, schema.Error_Kind.None)
 	text := written(t, &doc)
+	testing.expect(t, strings.contains(text, `"instanceLocation":"/` + "\uFFFD" + `"`))
 	testing.expect(t, strings.contains(text, "\"file\":\"�.json\""))
 }
 
@@ -108,30 +109,6 @@ write_basic_report_spells_valid_reports_messages_and_escaped_locations :: proc(t
 		`{"valid":false,"keywordLocation":"/a b","absoluteKeywordLocation":"https://e.com/s#/a%20b","instanceLocation":"","error":"missing required property \"k\""},` +
 		`{"valid":false,"keywordLocation":"/enum","absoluteKeywordLocation":"https://e.com/s#","instanceLocation":"","error":"value does not match enum"},` +
 		`{"valid":false,"keywordLocation":"/minLength","absoluteKeywordLocation":"https://e.com/s#","instanceLocation":"","error":"string must have at least minLength characters"}],"truncated":true}`)
-}
-
-@(test)
-write_basic_report_locates_an_error_below_a_ref_in_the_target :: proc(t: ^testing.T) {
-	util.deadline(t)
-	defer free_all(context.temp_allocator)
-	cr := compile_or_fail(t, `{"$id":"https://e.com/r","$defs":{"x":{"type":"string"}},"properties":{"p":{"$ref":"#/$defs/x"}}}`)
-	defer schema.destroy(cr)
-	bad := built(t, `{"p":1}`)
-	defer tape.destroy_document(&bad)
-	sink: check.Sink
-	check.sink_init(&sink)
-	defer check.sink_destroy(&sink)
-	res := schema.check_document(cr, &bad, &sink)
-	defer check.result_destroy(&res)
-	testing.expect_value(t, len(sink.entries), 1)
-
-	doc, err := schema.write_basic_report(sink.entries[:], cr.description.uri, cr.description.bases[:], {schema = &cr.doc})
-	defer schema.error_destroy(&err)
-	defer tape.destroy_document(&doc)
-	testing.expect_value(t, err.kind, schema.Error_Kind.None)
-	text := written(t, &doc)
-	testing.expect(t, strings.contains(text, `"keywordLocation":"/properties/p/$ref/type"`))
-	testing.expect(t, strings.contains(text, `"absoluteKeywordLocation":"https://e.com/r#/$defs/x/type"`))
 }
 
 @(test)
@@ -195,7 +172,7 @@ write_basic_report_spells_false_subschemas_at_keyword_path :: proc(t: ^testing.T
 			testing.expect_value(t, sink.entries[0].keyword_location, cs.want_kw_loc)
 			testing.expect_value(t, sink.entries[0].instance_location, cs.want_inst_loc)
 		}
-		rep, err := schema.write_basic_report(sink.entries[:], cr.description.uri, cr.description.bases[:], {schema = &cr.doc})
+		rep, err := schema.write_basic_report(sink.entries[:], cr.description.uri, cr.description.bases[:])
 		testing.expect_value(t, err.kind, schema.Error_Kind.None)
 		text := written(t, &rep)
 		testing.expectf(t, strings.contains(text, cs.want_err), "%s: got %s, want %q", cs.schema_text, text, cs.want_err)
@@ -227,113 +204,75 @@ write_basic_report_absolute_location_for_cross_document_refs_and_anchors :: proc
 	vfs.files["https://e.com/mid.json"] = `{"$ref":"defs.json#/$defs/num"}`
 	vfs.files["file:///local/other.json"] = `{"type":"integer"}`
 
-	// 1. Cross-document `$ref` to another document root (no `$id` in target -> resolved retrieval URI).
-	{
-		cr := compile_or_fail(t, `{"$id":"https://e.com/root.json","properties":{"p":{"$ref":"other.json"}}}`, {
-			loader = {load_bytes = load_bytes, data = &vfs},
-		})
-		defer schema.destroy(cr)
-		bad := built(t, `{"p":"bad"}`)
-		defer tape.destroy_document(&bad)
+	cases := [?]struct {
+		schema_text, input, base, report_uri, want_kw, want_abs: string,
+	}{
+		// Same-document `$ref` into `$defs`.
+		{`{"$id":"https://e.com/r","$defs":{"x":{"type":"string"}},"properties":{"p":{"$ref":"#/$defs/x"}}}`, `{"p":1}`, "", "*", `"keywordLocation":"/properties/p/$ref/type"`, `"absoluteKeywordLocation":"https://e.com/r#/$defs/x/type"`},
+		// Cross-document `$ref` to another document root.
+		{`{"$id":"https://e.com/root.json","properties":{"p":{"$ref":"other.json"}}}`, `{"p":"bad"}`, "", "*", `"keywordLocation":"/properties/p/$ref/type"`, `"absoluteKeywordLocation":"https://e.com/other.json#/type"`},
+		// Cross-document `$ref` to an `$anchor` inside a document with its own `$id`.
+		{`{"$id":"https://e.com/root.json","properties":{"p":{"$ref":"defs.json#myNum"}}}`, `{"p":"bad"}`, "", "*", "", `"absoluteKeywordLocation":"https://e.com/canonical-defs.json#/$defs/num/type"`},
+		// Chained cross-document `$ref` (`root.json` -> `mid.json` -> `defs.json#/$defs/num`).
+		{`{"$id":"https://e.com/root.json","properties":{"p":{"$ref":"mid.json"}}}`, `{"p":"bad"}`, "", "*", "", `"absoluteKeywordLocation":"https://e.com/canonical-defs.json#/$defs/num/type"`},
+		// Same-document `$anchor` `$ref`.
+		{`{"$id":"https://e.com/r","$defs":{"x":{"$anchor":"myStr","type":"string"}},"properties":{"p":{"$ref":"#myStr"}}}`, `{"p":1}`, "", "*", "", `"absoluteKeywordLocation":"https://e.com/r#/$defs/x/type"`},
+		// Local `file://` schema without `$id` does not leak `file://` when `report_uri` is `""`.
+		{`{"properties":{"p":{"$ref":"other.json"}}}`, `{"p":"bad"}`, "file:///local/main.json", "", "", ""},
+	}
+	for cs, ci in cases {
+		cr := compile_or_fail(t, cs.schema_text, {base = cs.base, loader = {load_bytes = load_bytes, data = &vfs}})
+		bad := built(t, cs.input)
 		sink: check.Sink
 		check.sink_init(&sink)
-		defer check.sink_destroy(&sink)
 		res := schema.check_document(cr, &bad, &sink)
-		defer check.result_destroy(&res)
 		testing.expect_value(t, len(sink.entries), 1)
-		rep, err := schema.write_basic_report(sink.entries[:], cr.description.uri, cr.description.bases[:], {schema = &cr.doc})
-		defer schema.error_destroy(&err)
-		defer tape.destroy_document(&rep)
+		ruri := cr.description.uri if cs.report_uri == "*" else cs.report_uri
+		rep, err := schema.write_basic_report(sink.entries[:], ruri, cr.description.bases[:])
 		testing.expect_value(t, err.kind, schema.Error_Kind.None)
 		text := written(t, &rep)
-		testing.expect(t, strings.contains(text, `"keywordLocation":"/properties/p/$ref/type"`))
-		testing.expectf(t, strings.contains(text, `"absoluteKeywordLocation":"https://e.com/other.json#/type"`), "got: %s", text)
+		if cs.want_kw != "" { testing.expectf(t, strings.contains(text, cs.want_kw), "case %d got: %s", ci, text) }
+		if cs.want_abs != "" {
+			testing.expectf(t, strings.contains(text, cs.want_abs), "case %d got: %s", ci, text)
+		} else {
+			testing.expectf(t, !strings.contains(text, "absoluteKeywordLocation"), "case %d unexpected location: %s", ci, text)
+		}
+		if ci == 3 {
+			// Sweep OOM inside `absolute_base` on the chained cross-doc case.
+			for fail_at in 0 ..< 24 {
+				f := util.Failing{backing = context.allocator, fail_at = fail_at}
+				od, oerr := schema.write_basic_report(sink.entries[:], ruri, cr.description.bases[:], {}, util.failing_allocator(&f))
+				if oerr.kind == .None {
+					testing.expect(t, strings.contains(written(t, &od), cs.want_abs))
+					tape.destroy_document(&od)
+					break
+				}
+				testing.expect_value(t, oerr.kind, schema.Error_Kind.No_Memory)
+				schema.error_destroy(&oerr)
+			}
+		}
+		tape.destroy_document(&rep)
+		schema.error_destroy(&err)
+		check.result_destroy(&res)
+		check.sink_destroy(&sink)
+		tape.destroy_document(&bad)
+		schema.destroy(cr)
 	}
 
-	// 2. Cross-document `$ref` to an `$anchor` inside a document that declares its own canonical `$id`.
-	{
-		cr := compile_or_fail(t, `{"$id":"https://e.com/root.json","properties":{"p":{"$ref":"defs.json#myNum"}}}`, {
-			loader = {load_bytes = load_bytes, data = &vfs},
-		})
-		defer schema.destroy(cr)
-		bad := built(t, `{"p":"bad"}`)
-		defer tape.destroy_document(&bad)
-		sink: check.Sink
-		check.sink_init(&sink)
-		defer check.sink_destroy(&sink)
-		res := schema.check_document(cr, &bad, &sink)
-		defer check.result_destroy(&res)
-		testing.expect_value(t, len(sink.entries), 1)
-		rep, err := schema.write_basic_report(sink.entries[:], cr.description.uri, cr.description.bases[:], {schema = &cr.doc})
-		defer schema.error_destroy(&err)
-		defer tape.destroy_document(&rep)
-		testing.expect_value(t, err.kind, schema.Error_Kind.None)
-		text := written(t, &rep)
-		testing.expectf(t, strings.contains(text, `"absoluteKeywordLocation":"https://e.com/canonical-defs.json#/$defs/num/type"`), "got: %s", text)
-	}
-
-	// 3. Chained cross-document `$ref` (`root.json` -> `mid.json` -> `defs.json#/$defs/num`).
-	{
-		cr := compile_or_fail(t, `{"$id":"https://e.com/root.json","properties":{"p":{"$ref":"mid.json"}}}`, {
-			loader = {load_bytes = load_bytes, data = &vfs},
-		})
-		defer schema.destroy(cr)
-		bad := built(t, `{"p":"bad"}`)
-		defer tape.destroy_document(&bad)
-		sink: check.Sink
-		check.sink_init(&sink)
-		defer check.sink_destroy(&sink)
-		res := schema.check_document(cr, &bad, &sink)
-		defer check.result_destroy(&res)
-		testing.expect_value(t, len(sink.entries), 1)
-		rep, err := schema.write_basic_report(sink.entries[:], cr.description.uri, cr.description.bases[:], {schema = &cr.doc})
-		defer schema.error_destroy(&err)
-		defer tape.destroy_document(&rep)
-		testing.expect_value(t, err.kind, schema.Error_Kind.None)
-		text := written(t, &rep)
-		testing.expectf(t, strings.contains(text, `"absoluteKeywordLocation":"https://e.com/canonical-defs.json#/$defs/num/type"`), "got: %s", text)
-	}
-
-	// 4. Same-document `$anchor` `$ref`.
-	{
-		cr := compile_or_fail(t, `{"$id":"https://e.com/r","$defs":{"x":{"$anchor":"myStr","type":"string"}},"properties":{"p":{"$ref":"#myStr"}}}`)
-		defer schema.destroy(cr)
-		bad := built(t, `{"p":1}`)
-		defer tape.destroy_document(&bad)
-		sink: check.Sink
-		check.sink_init(&sink)
-		defer check.sink_destroy(&sink)
-		res := schema.check_document(cr, &bad, &sink)
-		defer check.result_destroy(&res)
-		testing.expect_value(t, len(sink.entries), 1)
-		rep, err := schema.write_basic_report(sink.entries[:], cr.description.uri, cr.description.bases[:], {schema = &cr.doc})
-		defer schema.error_destroy(&err)
-		defer tape.destroy_document(&rep)
-		testing.expect_value(t, err.kind, schema.Error_Kind.None)
-		text := written(t, &rep)
-		testing.expectf(t, strings.contains(text, `"absoluteKeywordLocation":"https://e.com/r#/$defs/x/type"`), "got: %s", text)
-	}
-
-	// 5. Local `file://` schema without `$id` (when caller strips `file://` by passing `uri = ""`) does not leak `file://`.
-	{
-		cr := compile_or_fail(t, `{"properties":{"p":{"$ref":"other.json"}}}`, {
-			base   = "file:///local/main.json",
-			loader = {load_bytes = load_bytes, data = &vfs},
-		})
-		defer schema.destroy(cr)
-		bad := built(t, `{"p":"bad"}`)
-		defer tape.destroy_document(&bad)
-		sink: check.Sink
-		check.sink_init(&sink)
-		defer check.sink_destroy(&sink)
-		res := schema.check_document(cr, &bad, &sink)
-		defer check.result_destroy(&res)
-		testing.expect_value(t, len(sink.entries), 1)
-		rep, err := schema.write_basic_report(sink.entries[:], "", cr.description.bases[:], {schema = &cr.doc})
-		defer schema.error_destroy(&err)
-		defer tape.destroy_document(&rep)
-		testing.expect_value(t, err.kind, schema.Error_Kind.None)
-		text := written(t, &rep)
-		testing.expectf(t, !strings.contains(text, "absoluteKeywordLocation"), "unexpected file:// location: %s", text)
-	}
+	// `$dynamicAnchor` `"$foo"` -> `"_foo"` must not collide with an existing `"_foo"` anchor.
+	d: rules.Description
+	defer rules.description_destroy(&d)
+	append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = -1}, rules.Node{kinds = {.String}, array = -1, object = -1}, rules.Node{kinds = {.Integer}, array = -1, object = -1})
+	append(&d.anchors, rules.Anchor{name = "$recursive", resource = 0, node = 1}, rules.Anchor{name = "_recursive", resource = 0, node = 2})
+	all_nodes := [2]rules.Node_Index{1, 2}
+	d.nodes[0].all_of = all_nodes[:]
+	defer { d.nodes[0].all_of = nil }
+	d.nodes[0].dynamic_ref = 1
+	wd, werr := schema.write_schema(&d)
+	defer schema.error_destroy(&werr)
+	defer tape.destroy_document(&wd)
+	testing.expect_value(t, werr.kind, schema.Error_Kind.None)
+	wtxt := written(t, &wd)
+	testing.expect_value(t, strings.count(wtxt, `"$dynamicAnchor":"_recursive"`), 1)
+	testing.expect_value(t, strings.count(wtxt, `"$dynamicAnchor":"_recursive_"`), 1)
 }

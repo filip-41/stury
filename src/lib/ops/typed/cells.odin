@@ -13,9 +13,7 @@ import "stury:lib/core/tape"
 Cells_Reader :: struct {
 	using reader: Reader,
 	replay:       hook.Replay,
-	dropped:      u64,
 	taken:        int,
-	alike:        bool,
 	learn:        Learn,
 	cols:         u8, // saturating count of keys seen in row 0 (caps replay at `hook.COLUMN_BITS`)
 	columns:      [hook.COLUMN_BITS]Column, // each column the first record took, in its order
@@ -115,7 +113,7 @@ learn_columns :: #force_no_inline proc "contextless" (h: ^Cells_Reader, s: hook.
 				column := (^Record)(uintptr(r.b) - size_of(Record))
 				// Disable replay if a taken column lies at/past `COLUMN_BITS` (bit 63 collapses all trailing columns)
 				// or repeats a member under `.Last` (compare `meta`, catching solo record copies on `a,b,a`).
-				repeated := col >= hook.COLUMN_BITS || h.taken == hook.COLUMN_BITS
+				repeated := col >= hook.COLUMN_BITS
 				for taken in h.columns[:h.taken] {
 					repeated ||= taken.rec.meta == column.meta
 				}
@@ -147,6 +145,7 @@ learn_columns :: #force_no_inline proc "contextless" (h: ^Cells_Reader, s: hook.
 // via `POSITION_BLOCK`.
 @(private = "file")
 one_row :: #force_no_inline proc "contextless" (h: ^Cells_Reader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+	h.learn = .Off
 	h.row[0] = (^Record)(uintptr(s.b) - size_of(Record))^
 	h.row[1] = {word = NO_KEY, kind = .End}
 	h.row[0].stride = 1
@@ -180,7 +179,7 @@ replay_cell :: #force_inline proc "contextless" (h: ^Cells_Reader, s: hook.Regs,
 		case .String:
 			if h.borrow {
 				(^string)(dest)^ = string(src[t.lo:][:t.n])
-			} else if !copy_span(h, dest, t.lo, t.n) {
+			} else if !copy_span(h, dest, t.lo, int(t.n)) {
 				return replay_refuse_memory(h, column.rec, s.c, t)
 			}
 			return next, .Next
@@ -190,7 +189,8 @@ replay_cell :: #force_inline proc "contextless" (h: ^Cells_Reader, s: hook.Regs,
 				return next, .Next
 			}
 		case .F64:
-			if v, ok := spell.float_short(src, t.lo, t.lo + u64(t.n)); ok {
+			if n, ok := spell.number_short(src, t.lo, t.lo + u64(t.n)); ok {
+				v := transmute(f64)n.bits if n.kind == .Float else (-0.0 if n.bits == 0 && src[t.lo] == '-' else f64(i64(n.bits)))
 				(^f64)(dest)^ = v
 				return next, .Next
 			}

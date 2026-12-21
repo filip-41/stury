@@ -2,7 +2,6 @@ package sq
 
 import "base:runtime"
 import "core:strings"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -130,19 +129,8 @@ origin_json_pointer :: proc(h: ^query.Heap, target: query.Value, alloc: runtime.
 	}
 	ok := false
 	defer if !ok { delete(buf) }
-	for seg in np.segs {
-		switch seg.kind {
-		case .Index:
-			num_buf: [32]u8
-			num_buf[0] = '/'
-			n := spell.put_i64(&num_buf[1], i64(seg.index))
-			if _, e := append(&buf, ..num_buf[:1 + n]); e != nil { return "" }
-		case .Key, .Text:
-			if tape.append_pointer_seg(&buf, tape.node_path_seg_key(&np, seg)) != nil { return "" }
-		case .Attribute:
-			if _, e1 := append(&buf, "/@"); e1 != nil { return "" }
-			if tape.append_pointer_token(&buf, tape.node_path_seg_key(&np, seg)) != nil { return "" }
-		}
+	if _, e := tape.append_node_path_pointer(&buf, &np); e != nil {
+		return ""
 	}
 	ok = true
 	return string(buf[:])

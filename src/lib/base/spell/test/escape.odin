@@ -12,22 +12,14 @@ escape_tables_cover_all_bytes :: proc(t: ^testing.T) {
 	for b in 0 ..< 256 {
 		want_escaped: u8
 		switch b {
-		case '"':
-			want_escaped = '"'
-		case '\\':
-			want_escaped = '\\'
-		case '/':
-			want_escaped = '/'
-		case 'b':
-			want_escaped = '\b'
-		case 'f':
-			want_escaped = '\f'
-		case 'n':
-			want_escaped = '\n'
-		case 'r':
-			want_escaped = '\r'
-		case 't':
-			want_escaped = '\t'
+		case '"':  want_escaped = '"'
+		case '\\': want_escaped = '\\'
+		case '/':  want_escaped = '/'
+		case 'b':  want_escaped = '\b'
+		case 'f':  want_escaped = '\f'
+		case 'n':  want_escaped = '\n'
+		case 'r':  want_escaped = '\r'
+		case 't':  want_escaped = '\t'
 		}
 		if spell.ESCAPED[b] != want_escaped {
 			testing.expectf(t, false, "ESCAPED[0x%02x] = 0x%02x, want 0x%02x", b, spell.ESCAPED[b], want_escaped)
@@ -153,30 +145,13 @@ string_escape_valid_and_invalid_cases :: proc(t: ^testing.T) {
 		n:    int,
 	}
 	good := []Good{
-		{`\"`, '"', 2},
-		{`\\`, '\\', 2},
-		{`\/`, '/', 2},
-		{`\b`, '\b', 2},
-		{`\f`, '\f', 2},
-		{`\n`, '\n', 2},
-		{`\r`, '\r', 2},
-		{`\t`, '\t', 2},
-		{`\ntrailing`, '\n', 2},
-		{`\u0000`, 0, 6},
-		{`\u001f`, 0x1F, 6},
-		{`\u0041`, 'A', 6},
-		{`\u007F`, 0x7F, 6},
-		{`\u00e9`, 0xE9, 6},
-		{`\u20Ac`, 0x20AC, 6},
-		{`\uD7FF`, 0xD7FF, 6},
-		{`\uE000`, 0xE000, 6},
-		{`\uFFFF`, 0xFFFF, 6},
-		{`\u0041rest`, 'A', 6},
-		{`\uD800\uDC00`, 0x10000, 12},
-		{`\ud800\udc00`, 0x10000, 12},
-		{`\uD83D\uDE00`, 0x1F600, 12},
-		{`\ud83D\uDe00tail`, 0x1F600, 12},
-		{`\uDBFF\uDFFF`, 0x10FFFF, 12},
+		{`\"`, '"', 2}, {`\\`, '\\', 2}, {`\/`, '/', 2}, {`\b`, '\b', 2}, {`\f`, '\f', 2},
+		{`\n`, '\n', 2}, {`\r`, '\r', 2}, {`\t`, '\t', 2}, {`\ntrailing`, '\n', 2},
+		{`\u0000`, 0, 6}, {`\u001f`, 0x1F, 6}, {`\u0041`, 'A', 6}, {`\u007F`, 0x7F, 6},
+		{`\u00e9`, 0xE9, 6}, {`\u20Ac`, 0x20AC, 6}, {`\uD7FF`, 0xD7FF, 6}, {`\uE000`, 0xE000, 6},
+		{`\uFFFF`, 0xFFFF, 6}, {`\u0041rest`, 'A', 6},
+		{`\uD800\uDC00`, 0x10000, 12}, {`\ud800\udc00`, 0x10000, 12}, {`\uD83D\uDE00`, 0x1F600, 12},
+		{`\ud83D\uDe00tail`, 0x1F600, 12}, {`\uDBFF\uDFFF`, 0x10FFFF, 12},
 	}
 	for c in good {
 		r, n := spell.string_escape(raw_data(c.text), len(c.text))
@@ -216,43 +191,17 @@ string_escape_valid_and_invalid_cases :: proc(t: ^testing.T) {
 
 	bad := []string{
 		// Non-JSON escapes (TOML / JSON5 / uppercase \U).
-		`\'`,
-		`\v`,
-		`\0`,
-		`\e`,
-		`\x41`,
-		`\U00000041`,
+		`\'`, `\v`, `\0`, `\e`, `\x41`, `\U00000041`,
 		// Bad hex in each digit of \uXXXX.
-		`\ug000`,
-		`\u0g00`,
-		`\u00g0`,
-		`\u000g`,
-		`\u00/0`,
-		`\u00:0`,
+		`\ug000`, `\u0g00`, `\u00g0`, `\u000g`, `\u00/0`, `\u00:0`,
 		// Lone high surrogates and malformed followers.
-		`\uD800`,
-		`\uDBFF`,
-		`\uD800abc`,
-		`\uD800\n`,
-		`\uD800\\`,
-		`\uD800\Udc00`,
-		`\uD800\uDC0`,
+		`\uD800`, `\uDBFF`, `\uD800abc`, `\uD800\n`, `\uD800\\`, `\uD800\Udc00`, `\uD800\uDC0`,
 		// Bad hex in low surrogate (including `dc0g`, whose raw `hex4` unit `0xDCFF` is in the low-surrogate range).
-		`\uD800\udc0g`,
-		`\uD800\ugC00`,
-		`\uD800\uDg00`,
-		`\uD800\uDCg0`,
+		`\uD800\udc0g`, `\uD800\ugC00`, `\uD800\uDg00`, `\uD800\uDCg0`,
 		// High surrogate followed by non-low code unit.
-		`\uD800\u0041`,
-		`\uD800\uD7FF`,
-		`\uD800\uE000`,
-		`\uD800\uD800`,
-		`\uD800\uDBFF`,
+		`\uD800\u0041`, `\uD800\uD7FF`, `\uD800\uE000`, `\uD800\uD800`, `\uD800\uDBFF`,
 		// Lone low surrogates and reversed surrogate pairs.
-		`\uDC00`,
-		`\uDFFF`,
-		`\uDC00\uD800`,
-		`\uDFFF\uDBFF`,
+		`\uDC00`, `\uDFFF`, `\uDC00\uD800`, `\uDFFF\uDBFF`,
 	}
 	for s in bad {
 		r, n := spell.string_escape(raw_data(s), len(s))

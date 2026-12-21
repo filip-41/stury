@@ -1,10 +1,10 @@
 package rules
 
-import "core:mem"
+import "base:runtime"
 import "stury:lib/base/regex"
 import "stury:lib/base/spell"
 
-// JSON Schema string formats validated by `format_valid`.
+// JSON Schema string formats (plus stury extensions `local-time`, `local-date-time`) validated by `format_valid`.
 String_Format :: enum u8 {
 	None, Date_Time, Date, Time, Duration, Email, Idn_Email, Hostname, Idn_Hostname,
 	Ipv4, Ipv6, Uri, Uri_Reference, Iri, Iri_Reference, Uri_Template, Uuid,
@@ -19,7 +19,9 @@ FORMAT_NAMES := [?]string {
 	"date-time", "date", "time", "duration", "email", "idn-email", "hostname", "idn-hostname",
 	"ipv4", "ipv6", "uri", "uri-reference", "iri", "iri-reference", "uri-template", "uuid",
 	"json-pointer", "relative-json-pointer", "regex",
+	"local-time", "local-date-time",
 }
+#assert(len(FORMAT_NAMES) == len(String_Format) - 1)
 
 // Calendar-date regex body (Gregorian leap years, without `^`/`$` anchors), shared by `.Date` and DDL timestamps.
 DATE_PATTERN_BODY :: `(?:\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|02-(?:0[1-9]|1\d|2[0-8]))|(?:\d\d(?:0[48]|[2468][048]|[13579][26])|(?:[02468][048]|[13579][26])00)-02-29)`
@@ -39,43 +41,15 @@ FORMAT_PATTERNS := #partial [String_Format]string {
 // Maps a JSON Schema `format` keyword string to its `String_Format`, or `.None` if unknown.
 @(require_results)
 format_of :: proc "contextless" (name: string) -> String_Format {
-	if name == "" { return .None }
-	switch name {
-	case "date-time":             return .Date_Time
-	case "date":                  return .Date
-	case "time":                  return .Time
-	case "duration":              return .Duration
-	case "email":                 return .Email
-	case "idn-email":             return .Idn_Email
-	case "hostname":              return .Hostname
-	case "idn-hostname":          return .Idn_Hostname
-	case "ipv4":                  return .Ipv4
-	case "ipv6":                  return .Ipv6
-	case "uri":                   return .Uri
-	case "uri-reference":         return .Uri_Reference
-	case "iri":                   return .Iri
-	case "iri-reference":         return .Iri_Reference
-	case "uri-template":          return .Uri_Template
-	case "uuid":                  return .Uuid
-	case "json-pointer":          return .Json_Pointer
-	case "relative-json-pointer": return .Relative_Json_Pointer
-	case "regex":                 return .Regex
-	case "local-time":            return .Local_Time
-	case "local-date-time":       return .Local_Date_Time
+	for n, i in FORMAT_NAMES {
+		if n == name { return String_Format(i + 1) }
 	}
 	return .None
 }
 
-// Validates `s` against `fmt`. `scratch` is used only for `.Regex`; all other formats allocate nothing.
-@(require_results)
-format_valid :: proc(fmt: String_Format, s: string, scratch := context.allocator) -> bool {
-	ok, _ := format_valid_ex(fmt, s, scratch)
-	return ok
-}
-
 // Validates `s` against `fmt`, distinguishing allocator failure (`oom`) on `.Regex` from invalid syntax.
-@(private, require_results)
-format_valid_ex :: proc(fmt: String_Format, s: string, scratch := context.allocator) -> (ok, oom: bool) {
+@(require_results)
+format_valid :: proc(fmt: String_Format, s: string, scratch := context.allocator) -> (ok, oom: bool) {
 	switch fmt {
 	case .None:                  return true, false
 	case .Date_Time:             return spell.is_date_time(s), false
@@ -94,7 +68,7 @@ format_valid_ex :: proc(fmt: String_Format, s: string, scratch := context.alloca
 	case .Iri_Reference:         return uri_valid(s, true, true), false
 	case .Uri_Template:          return template_valid(s), false
 	case .Uuid:                  return uuid_valid(s), false
-	case .Json_Pointer:          return pointer_valid(s), false
+	case .Json_Pointer:          return spell.pointer_check(s) == .None, false
 	case .Relative_Json_Pointer: return relative_pointer_valid(s), false
 	case .Regex:
 		return regex_format_valid(s, scratch)
@@ -107,14 +81,10 @@ format_valid_ex :: proc(fmt: String_Format, s: string, scratch := context.alloca
 	return false, false
 }
 
-// Validates an ECMA-262 regex pattern without keeping `regex.refusal`'s 4 KiB stack frame inside `format_valid_ex`.
-// Any syntax error message is discarded into a tiny stack arena so `scratch` is never hit for unused messages.
+// Validates an ECMA-262 regex pattern without keeping `regex.refusal`'s 8 KiB stack frame inside `format_valid`.
 @(private = "file", require_results)
-regex_format_valid :: #force_no_inline proc(s: string, scratch: mem.Allocator) -> (ok, oom: bool) {
-	msg_buf: [256]u8 = ---
-	msg_arena: mem.Arena
-	mem.arena_init(&msg_arena, msg_buf[:])
-	err := regex.refusal(s, .Ecma, {}, mem.arena_allocator(&msg_arena), scratch)
+regex_format_valid :: #force_no_inline proc(s: string, scratch: runtime.Allocator) -> (ok, oom: bool) {
+	err := regex.refusal(s, .Ecma, {}, scratch, scratch, want_message = false)
 	return err.kind == .None, err.kind == .Memory
 }
 
@@ -230,16 +200,6 @@ uuid_valid :: proc "contextless" (s: string) -> bool {
 	return all_hex(s[0:8]) && all_hex(s[9:13]) && all_hex(s[14:18]) && all_hex(s[19:23]) && all_hex(s[24:36])
 }
 
-// RFC 6901 JSON Pointer (`""` or leading `'/'`, only `~0` and `~1` escapes).
-@(private = "file", require_results)
-pointer_valid :: proc "contextless" (s: string) -> bool {
-	if s != "" && s[0] != '/' { return false }
-	for i in 0 ..< len(s) {
-		if s[i] == '~' && (i + 1 == len(s) || s[i + 1] != '0' && s[i + 1] != '1') { return false }
-	}
-	return true
-}
-
 // `draft-bhutton-relative-json-pointer-00` with optional `[+-]<non-negative-integer>` index manipulation.
 @(private = "file", require_results)
 relative_pointer_valid :: proc "contextless" (s: string) -> bool {
@@ -253,5 +213,5 @@ relative_pointer_valid :: proc "contextless" (s: string) -> bool {
 		n = number(rest[1:]) or_return
 		rest = rest[n + 1:]
 	}
-	return rest == "#" || pointer_valid(rest)
+	return rest == "#" || spell.pointer_check(rest) == .None
 }

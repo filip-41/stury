@@ -50,11 +50,11 @@ quotes :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
 }
 
 // Returns the error in `src`, or nil when `src` is one text of `spec`. Only a text nesting past `WALK_LEVELS`
-// allocates, for its open levels. Needs `READ_STACK` bytes of stack and faults on a thread with less. An optimized
+// allocates, for its open levels. Needs `hook.READ_STACK` bytes of stack and faults on a thread with less. An optimized
 // build with a constant `spec` links only that spec's walk.
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, allocator := context.allocator) -> tape.Error {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	if opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.format == nil && opts.budget.steps == 0 && opts.budget.nodes == 0 && len(src) >= tape.PARALLEL_FROM {
 		return validate_on_threads(src, spec, opts, allocator)
 	}
@@ -68,14 +68,14 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, 
 }
 
 // Builds a document of every value in `src` read as `spec`, with keys as written and comments as facts, and the
-// members of an object that repeat a key as `opts.dups` says. Its nodes point into `src`. Needs `READ_STACK` bytes of
+// members of an object that repeat a key as `opts.dups` says. Its nodes point into `src`. Needs `hook.READ_STACK` bytes of
 // stack and faults on a thread with less. With `opts.runner` a long text is built on its threads, which each need as
 // much stack, and `allocator` is called on the calling thread only. The document and the error are those of a build on
 // one thread. Under `Budget.memory` a build on a runner counts its parts' blocks, so it may build a text a build on one
 // thread is refused, and a block it is refused has the text built on one thread.
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	// A text with foreign options takes the whole-text build, which refuses them.
 	if opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.format == nil && len(src) >= tape.PARALLEL_FROM {
 		return build_on_threads(src, spec, opts, allocator)
@@ -93,10 +93,10 @@ build :: #force_inline proc(src: []u8, spec := Spec.Json, opts := Options{}, all
 // document order, which `tape.answer` gives, and with `Demand.facts` the comments of its nodes. A value a path ends at
 // is kept as the path's grain says. Containers off the paths are validated and not stored. With `read.stop_early` the
 // walk ends once no answer can be added or removed, and the text past it is not read. Its nodes point into `src`.
-// Needs `READ_STACK` bytes of stack and faults on a thread with less.
+// Needs `hook.READ_STACK` bytes of stack and faults on a thread with less.
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Json, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := json_lax(opts)
 	switch spec {
 	case .Json:  if lax { return scan_as(src, demand, .Json, true, read, opts, allocator) }; return scan_as(src, demand, .Json, false, read, opts, allocator)
@@ -108,14 +108,14 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Json, r
 
 // Walks `src` as `S` for hook `h` from its registers `regs`, the walk the reads above run. Returns where its root value
 // ends or the error, and whether the walk used a rule of `opts.tolerate`. A stop of the hook is no error. The hook
-// keeps the protocol `hook.check` checks, and has no `.Walk`, as a replay is the reads' own. Needs `READ_STACK` bytes
+// keeps the protocol `hook.check` checks, and has no `.Walk`, as a replay is the reads' own. Needs `hook.READ_STACK` bytes
 // of stack and faults on a thread with less.
 walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), allocator := context.allocator) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
 	if e := tape.options_refused(&FORMATS[S], opts); e != nil {
 		return 0, e, false
 	}
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	ctx := context
 	if opts.pieces != nil {
 		return piece_read(src, S, opts, h, regs, allocator, &ctx, on)

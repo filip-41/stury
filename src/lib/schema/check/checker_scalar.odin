@@ -33,9 +33,40 @@ doc_token_text :: proc(doc: ^tape.Document, t: tape.Token, allocator: runtime.Al
 }
 
 @(private)
+token_decoded_scalar_src :: proc(src: []u8, format: ^tape.Format, xml_ext: ^tape.Doc_Ext, bin_mode: Bin_Mode, scratch: runtime.Allocator, t: tape.Token, buf: []u8) -> (text: string, owned: bool, ok: bool) {
+	if (t.kind == .Null || t.kind == .True || t.kind == .False) && t.role != .Key { return "", false, true }
+	if !(tape.text_decodes(t) || (t.kind == .Number && bin_mode != .Text)) {
+		return string(src[t.lo:][:t.n]), false, true
+	}
+	doc := tape.Document{src = src, format = format, ext = xml_ext}
+	if len(buf) > 0 {
+		room := tape.text_room(&doc, t)
+		if room == 0 {
+			if s, tok := tape.node_text(&doc, t, nil); tok { return s, false, true }
+			if t.kind == .Number && bin_mode != .Text { return "", false, false }
+			return string(src[t.lo:][:t.n]), false, true
+		}
+		if room <= len(buf) {
+			if s, tok := tape.node_text(&doc, t, buf); tok { return s, false, true }
+			return "", false, false
+		}
+	}
+	return doc_token_text(&doc, t, scratch)
+}
+
+@(private)
+token_key_text :: proc(h: ^Checker, t: tape.Token) -> (text: string, owned: bool, ok: bool) {
+	if !tape.text_decodes(t) && !(t.kind == .Number && h.bin_mode != .Text) {
+		return string(h.src[t.lo:][:t.n]), false, true
+	}
+	doc := tape.Document{src = h.src, format = h.format, ext = h.xml_ext}
+	return doc_token_text(&doc, t, h.scratch)
+}
+
+@(private)
 token_decoded_scalar :: proc(h: ^Checker, t: tape.Token, buf: []u8) -> (text: string, owned: bool, ok: bool) {
 	if t.kind == .Null || t.kind == .True || t.kind == .False { return "", false, true }
-	if t.spelling & tape.SPELLING_DECODE == 0 && !(t.kind == .Number && h.is_binary) {
+	if !tape.text_decodes(t) && !(t.kind == .Number && h.bin_mode != .Text) {
 		return string(h.src[t.lo:][:t.n]), false, true
 	}
 	doc := tape.Document{src = h.src, format = h.format, ext = h.xml_ext}
@@ -45,36 +76,30 @@ token_decoded_scalar :: proc(h: ^Checker, t: tape.Token, buf: []u8) -> (text: st
 	return doc_token_text(&doc, t, h.scratch)
 }
 
-@(private)
-token_key_text :: proc(h: ^Checker, t: tape.Token) -> (text: string, owned: bool, ok: bool) {
-	if t.spelling & tape.SPELLING_DECODE == 0 && !(t.kind == .Number && h.is_binary) {
-		return string(h.src[t.lo:][:t.n]), false, true
-	}
-	doc := tape.Document{src = h.src, format = h.format, ext = h.xml_ext}
-	return doc_token_text(&doc, t, h.scratch)
-}
-
 @(private = "file")
-resolve_plain_token :: proc(h: ^Checker, l: ^rules.Leaf, text: string) -> (kind: tape.Kind, num_val: spell.Number, has_num: bool) {
-	for pass in 0 ..< 2 {
-		all := pass == 1
-		if (all || .Null in l.plain) && (len(text) == 0 || text == "null") {
-			return .Null, {}, false
-		}
-		if all || .Bool in l.plain {
-			if text == "true" { return .True, {}, false }
-			if text == "false" { return .False, {}, false }
-		}
-		if (all || .Number in l.plain || .Integer in l.plain) && len(text) > 0 {
-			if num, ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text))); ok {
-				return .Number, num, true
-			}
-		}
-		if all || .String in l.plain {
-			return .String, {}, false
+resolve_plain_token :: proc(l: ^rules.Leaf, text: string) -> (kind: tape.Kind, num_val: spell.Number, has_num: bool) {
+	if .Null in l.plain && (len(text) == 0 || text == "null") {
+		return .Null, {}, false
+	}
+	if .Bool in l.plain {
+		if text == "true" { return .True, {}, false }
+		if text == "false" { return .False, {}, false }
+	}
+	if (.Number in l.plain || .Integer in l.plain) && len(text) > 0 {
+		if num, ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text))); ok {
+			return .Number, num, true
 		}
 	}
-	return .String, {}, false
+	if .String in l.plain {
+		return .String, {}, false
+	}
+	pk, _ := infer_plain_scalar_kind(text)
+	if pk == .Number {
+		if num, ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text))); ok {
+			return .Number, num, true
+		}
+	}
+	return pk, {}, false
 }
 
 @(private)
@@ -82,7 +107,7 @@ eval_scalar_leaf :: proc(h: ^Checker, l: ^rules.Leaf, t: tape.Token) -> rules.Fa
 	buf: [128]u8 = ---
 	text, owned, ok := token_decoded_scalar(h, t, buf[:])
 	if !ok {
-		if t.kind != .Number {
+		if h.bin_mode == .Text || t.kind != .Number {
 			h.fatal = .No_Memory
 			return {}
 		}
@@ -94,55 +119,101 @@ eval_scalar_leaf :: proc(h: ^Checker, l: ^rules.Leaf, t: tape.Token) -> rules.Fa
 	kind := t.kind
 	plain_num: spell.Number
 	has_plain_num := false
-	if kind == .Plain { kind, plain_num, has_plain_num = resolve_plain_token(h, l, text) }
+	if kind == .Plain { kind, plain_num, has_plain_num = resolve_plain_token(l, text) }
 	return judge_scalar_core(h, l, kind, text, t, plain_num, has_plain_num)
+}
+
+@(private = "file")
+eval_scalar_leaf_xml :: proc(h: ^Checker, l: ^rules.Leaf, t: tape.Token) -> rules.Failures {
+	fails := eval_scalar_leaf(h, l, t)
+	if h.fatal != .None || fails == {} { return fails }
+	if .Wrong_Kind in fails && h.is_xml && t.kind == .String {
+		fails = eval_xml_scalar_leaf(h, l, t, fails)
+	}
+	return fails
 }
 
 @(private)
 judge_scalar_token :: proc(h: ^Checker, l: ^rules.Leaf, t: tape.Token, owner: ^Record, alt_site: []tape.Step = nil) -> bool {
-	fails := eval_scalar_leaf(h, l, t)
+	fails := eval_scalar_leaf_xml(h, l, t)
 	if h.fatal != .None { return false }
 	if fails == {} { return true }
-	if .Wrong_Kind in fails && h.is_xml && t.kind == .String {
-		fails = eval_xml_scalar_leaf(h, l, t, fails)
-		if h.fatal != .None { return false }
-		if fails == {} { return true }
-	}
 	emit_leaf_failures(h, l, fails, t.lo, owner, false, alt_site)
 	return false
 }
 
 @(private)
 scalar_passes_leaf :: proc(h: ^Checker, l: ^rules.Leaf, t: tape.Token) -> bool {
-	fails := eval_scalar_leaf(h, l, t)
-	if fails == {} { return h.fatal == .None }
-	if .Wrong_Kind in fails && h.is_xml && t.kind == .String {
-		fails = eval_xml_scalar_leaf(h, l, t, fails)
-		return h.fatal == .None && fails == {}
-	}
-	return false
+	fails := eval_scalar_leaf_xml(h, l, t)
+	return h.fatal == .None && fails == {}
 }
 
 @(private)
-normalize_token_number :: proc(h: ^Checker, t: tape.Token, raw_text: string, buf: []u8) -> (text: string, owned: bool, ok: bool) {
-	if (t.spelling != 0 || h.is_binary) && h.format != nil && h.format.number != nil {
-		num := h.format.number(h.src, tape.Node(t))
+normalize_token_number :: proc(h: ^Checker, src: []u8, format: ^tape.Format, bin_mode: Bin_Mode, t: tape.Token, raw_text: string, buf: []u8) -> (text: string, owned: bool, ok: bool) {
+	if (t.spelling != 0 || bin_mode != .Text) && format != nil && format.number != nil {
+		num := format.number(src, tape.Node(t))
 		switch num.kind {
 		case .Int:  return strconv.write_int(buf, i64(num.bits), 10), false, true
 		case .Uint: return strconv.write_uint(buf, num.bits, 10), false, true
 		case .Float:
 			f := transmute(f64)num.bits
 			if math.is_nan(f) || math.is_inf(f, 0) { return "", false, false }
-			if h.is_binary {
+			if bin_mode != .Text {
 				return strconv.write_float(buf, f, 'g', -1, 64, {}), false, true
 			}
 		case .Wide:
 			if len(raw_text) == 0 { return "", false, false }
 		}
 	}
-	ns, nown, nst := rules.normalize_decimal_text(raw_text, buf, h.scratch)
+	ns, nown, nst := spell.normalize_decimal_text(raw_text, buf, h.scratch)
 	if nst == .Out_Of_Memory { h.fatal = .No_Memory }
 	return ns, nown, nst == .Ok
+}
+
+@(private)
+judge_non_finite :: proc "contextless" (l: ^rules.Leaf, is_pos_inf, is_neg_inf, want_num: bool) -> (fails: rules.Failures) {
+	if !want_num { fails += {.Wrong_Kind} }
+	if l.minimum.set && !is_pos_inf { fails += {.Below_Minimum} }
+	if l.maximum.set && !is_neg_inf { fails += {.Above_Maximum} }
+	if l.multiple_of.set { fails += {.Not_Multiple} }
+	if .Has_Enum in l.flags { fails += {.Not_A_Member} }
+	return fails
+}
+
+@(private)
+judge_number_enum :: #force_inline proc(h: ^Checker, l: ^rules.Leaf, text: string) -> rules.Failures {
+	if .Has_Enum not_in l.flags { return {} }
+	oom := false
+	if !rules.enum_has(l, .Number, text, h.scratch, &oom) {
+		if oom { h.fatal = .No_Memory; return {} }
+		return {.Not_A_Member}
+	}
+	return {}
+}
+
+@(private)
+classify_decimal_text :: #force_inline proc(l: ^rules.Leaf, txt: string) -> (small: Maybe(i64), is_int: bool) {
+	if len(txt) > 0 && !strings.contains_any(txt, ".eE") {
+		is_int = true
+		if num, ok := spell.number_strict(transmute([]u8)txt, 0, u64(len(txt))); ok {
+			if num.kind == .Int {
+				small = i64(num.bits)
+			} else if num.kind == .Uint && num.bits <= u64(max(i64)) {
+				small = i64(num.bits)
+			}
+		}
+	} else {
+		is_int = .Integer_Spelled not_in l.flags && spell.decimal_integral(spell.decimal_parse(txt))
+	}
+	return small, is_int
+}
+
+@(private)
+judge_number_text :: #force_inline proc(h: ^Checker, l: ^rules.Leaf, text: string, small: Maybe(i64), is_int, want_num: bool) -> (fails: rules.Failures) {
+	if !want_num && !is_int { fails += {.Wrong_Kind} }
+	fails += rules.judge_number(l, text, small)
+	fails += judge_number_enum(h, l, text)
+	return fails
 }
 
 @(private)
@@ -182,135 +253,124 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 		}
 	case .Number:
 		want_num, want_int := .Number in l.kinds, .Integer in l.kinds
+		num_buf: [64]u8 = ---
 		if !want_num && !want_int {
 			fails += {.Wrong_Kind}
-		} else {
-			num_buf: [64]u8 = ---
-			num_text, num_owned := text, false
-			defer if num_owned {
-				delete(num_text, h.scratch)
+			if .Has_Enum in l.flags {
+				nt, nown, nok := normalize_token_number(h, h.src, h.format, h.bin_mode, t, text, num_buf[:])
+				defer if nown { delete(nt, h.scratch) }
+				if !nok {
+					if h.fatal != .None { return fails }
+					fails += {.Not_A_Member}
+				} else {
+					fails += judge_number_enum(h, l, nt)
+				}
 			}
-			small: Maybe(i64)
-			is_int, non_finite, unspellable := false, false, false
-			if has_plain_num {
-				switch plain_num.kind {
-				case .Int:  small, is_int = i64(plain_num.bits), true
-				case .Uint:
-					if plain_num.bits <= u64(max(i64)) { small = i64(plain_num.bits) }
-					is_int = true
-				case .Float, .Wide:
-					if !rules.valid_decimal_text(num_text) {
-						non_finite = true
-					} else {
-						is_int = .Integer_Spelled not_in l.flags && rules.integral(rules.decimal_of(num_text))
-					}
-				}
-			} else if !h.is_binary && t.spelling != 0 && (t.spelling & ~u16(0x1F0)) == 0 {
+			return fails
+		}
+		num_text, num_owned := text, false
+		defer if num_owned {
+			delete(num_text, h.scratch)
+		}
+		small: Maybe(i64)
+		is_int, non_finite, unspellable := false, false, false
+		nf_num: spell.Number
+		if has_plain_num {
+			switch plain_num.kind {
+			case .Int:  small, is_int = i64(plain_num.bits), true
+			case .Uint:
+				if plain_num.bits <= u64(max(i64)) { small = i64(plain_num.bits) }
 				is_int = true
-				if !(l.minimum.set || l.maximum.set || l.multiple_of.set || .Has_Enum in l.flags) { return fails }
-				if ((t.spelling >> 4) & 31) <= 18 && len(num_text) > 0 {
-					p := raw_data(num_text)
-					neg := p[0] == '-'
-					v := i64(0)
-					for i := 1 if neg else 0; i < len(num_text); i += 1 {
-						v = v * 10 + i64(p[i] - '0')
-					}
-					if neg { v = -v }
-					if .Fast in l.flags {
-						if l.minimum.set && (v < l.minimum.int || (v == l.minimum.int && l.minimum.exclusive)) {
-							fails += {.Below_Minimum}
-						}
-						if l.maximum.set && (v > l.maximum.int || (v == l.maximum.int && l.maximum.exclusive)) {
-							fails += {.Above_Maximum}
-						}
-						return fails
-					}
-					small = v
+			case .Float, .Wide:
+				if !spell.valid_decimal_text(num_text) {
+					non_finite = true
+				} else {
+					is_int = .Integer_Spelled not_in l.flags && spell.decimal_integral(spell.decimal_parse(num_text))
 				}
-			} else if (t.spelling != 0 || h.is_binary) && h.format != nil && h.format.number != nil {
-				num := h.format.number(h.src, tape.Node(t))
-				need_text := l.minimum.set || l.maximum.set || l.multiple_of.set || .Has_Enum in l.flags
-				switch num.kind {
-				case .Int:
-					small, is_int = i64(num.bits), true
-					if need_text && .Fast not_in l.flags { num_text = strconv.write_int(num_buf[:], i64(num.bits), 10) }
-				case .Uint:
-					if num.bits <= u64(max(i64)) { small = i64(num.bits) }
-					is_int = true
-					if need_text && !(.Fast in l.flags && small != nil) {
-						num_text = strconv.write_uint(num_buf[:], num.bits, 10)
+			}
+		} else if h.bin_mode == .Text && t.spelling != 0 && (t.spelling & ~u16(0x1F0)) == 0 {
+			is_int = true
+			if !(l.minimum.set || l.maximum.set || l.multiple_of.set || .Has_Enum in l.flags) { return fails }
+			if ((t.spelling >> 4) & 31) <= 18 && len(num_text) > 0 {
+				p := raw_data(num_text)
+				neg := p[0] == '-'
+				v := i64(0)
+				for i := 1 if neg else 0; i < len(num_text); i += 1 {
+					v = v * 10 + i64(p[i] - '0')
+				}
+				if neg { v = -v }
+				if .Fast in l.flags {
+					if l.minimum.set && (v < l.minimum.int || (v == l.minimum.int && l.minimum.exclusive)) {
+						fails += {.Below_Minimum}
 					}
-				case .Float:
+					if l.maximum.set && (v > l.maximum.int || (v == l.maximum.int && l.maximum.exclusive)) {
+						fails += {.Above_Maximum}
+					}
+					return fails
+				}
+				small = v
+			}
+		} else if (t.spelling != 0 || h.bin_mode != .Text) && h.format != nil && h.format.number != nil {
+			num := h.format.number(h.src, tape.Node(t))
+			nf_num = num
+			need_text := l.minimum.set || l.maximum.set || l.multiple_of.set || .Has_Enum in l.flags
+			switch num.kind {
+			case .Int:
+				small, is_int = i64(num.bits), true
+				if need_text && .Fast not_in l.flags { num_text = strconv.write_int(num_buf[:], i64(num.bits), 10) }
+			case .Uint:
+				if num.bits <= u64(max(i64)) { small = i64(num.bits) }
+				is_int = true
+				if need_text && !(.Fast in l.flags && small != nil) {
+					num_text = strconv.write_uint(num_buf[:], num.bits, 10)
+				}
+			case .Float, .Wide:
+				if num.kind == .Float {
 					f := transmute(f64)num.bits
 					if math.is_nan(f) || math.is_inf(f, 0) {
 						non_finite = true
-					} else if h.is_binary {
+						break
+					}
+					if h.bin_mode != .Text {
 						if !want_num || need_text {
 							num_text = strconv.write_float(num_buf[:], f, 'g', -1, 64, {})
-							is_int = .Integer_Spelled not_in l.flags && rules.integral(rules.decimal_of(num_text))
+							is_int = .Integer_Spelled not_in l.flags && spell.decimal_integral(spell.decimal_parse(num_text))
 						}
-					} else if nt, nown, nst := rules.normalize_decimal_text(num_text, num_buf[:], h.scratch); nst != .Ok {
-						if nst == .Out_Of_Memory { h.fatal = .No_Memory; return {} }
-						non_finite = true
-					} else {
-						num_text, num_owned = nt, nown
-						is_int = .Integer_Spelled not_in l.flags && rules.integral(rules.decimal_of(num_text))
+						break
 					}
-				case .Wide:
-					if len(num_text) == 0 {
-						unspellable = true
-					} else if nt, nown, nst := rules.normalize_decimal_text(num_text, num_buf[:], h.scratch); nst != .Ok {
-						if nst == .Out_Of_Memory { h.fatal = .No_Memory; return {} }
-						unspellable = true
-					} else {
-						num_text, num_owned = nt, nown
-						is_int = .Integer_Spelled not_in l.flags && rules.integral(rules.decimal_of(num_text))
-					}
+				} else if len(num_text) == 0 {
+					unspellable = true
+					break
 				}
-			} else {
-				if len(num_text) > 0 && !strings.contains_any(num_text, ".eE") && rules.valid_decimal_text(num_text) {
-					is_int = true
-					if num, ok := spell.number_strict(transmute([]u8)num_text, 0, u64(len(num_text))); ok {
-						if num.kind == .Int {
-							small = i64(num.bits)
-						} else if num.kind == .Uint && num.bits <= u64(max(i64)) {
-							small = i64(num.bits)
-						}
-					}
-				} else if rules.valid_decimal_text(num_text) {
-					is_int = .Integer_Spelled not_in l.flags && rules.integral(rules.decimal_of(num_text))
+				if nt, nown, nst := spell.normalize_decimal_text(num_text, num_buf[:], h.scratch); nst != .Ok {
+					if nst == .Out_Of_Memory { h.fatal = .No_Memory; return {} }
+					if num.kind == .Wide { unspellable = true } else { non_finite = true }
 				} else {
-					non_finite = true
+					num_text, num_owned = nt, nown
+					is_int = .Integer_Spelled not_in l.flags && spell.decimal_integral(spell.decimal_parse(num_text))
 				}
 			}
-			if non_finite {
-				if !want_num { fails += {.Wrong_Kind} }
-				num := h.format.number(h.src, tape.Node(t)) if h.format != nil && h.format.number != nil else spell.Number{}
-				fv := transmute(f64)num.bits
-				if l.minimum.set && !(num.kind == .Float && math.is_inf(fv, 1)) { fails += {.Below_Minimum} }
-				if l.maximum.set && !(num.kind == .Float && math.is_inf(fv, -1)) { fails += {.Above_Maximum} }
-				if l.multiple_of.set { fails += {.Not_Multiple} }
-				if .Has_Enum in l.flags { fails += {.Not_A_Member} }
-				return fails
-			}
-			if unspellable {
-				if !want_num { fails += {.Wrong_Kind} }
-				if l.minimum.set || l.maximum.set || l.multiple_of.set || .Has_Enum in l.flags {
-					h.fatal = .Unsupported
-				}
-				return fails
-			}
-			if !want_num && !is_int {
-				fails += {.Wrong_Kind}
-			}
-			fails += rules.judge_number(l, num_text, small)
-			if .Has_Enum in l.flags {
-				if !rules.enum_has(l, kind, num_text, h.scratch) {
-					fails += {.Not_A_Member}
-				}
-				return fails
+		} else {
+			if spell.valid_decimal_text(num_text) {
+				small, is_int = classify_decimal_text(l, num_text)
+			} else {
+				non_finite = true
 			}
 		}
+		if non_finite {
+			fv := transmute(f64)nf_num.bits
+			is_pos_inf := nf_num.kind == .Float && math.is_inf(fv, 1)
+			is_neg_inf := nf_num.kind == .Float && math.is_inf(fv, -1)
+			return judge_non_finite(l, is_pos_inf, is_neg_inf, want_num)
+		}
+		if unspellable {
+			if !want_num { fails += {.Wrong_Kind} }
+			if l.minimum.set || l.maximum.set || l.multiple_of.set || .Has_Enum in l.flags {
+				h.fatal = .Unsupported
+			}
+			return fails
+		}
+		return judge_number_text(h, l, num_text, small, is_int, want_num)
 	case .String:
 		if .String not_in l.kinds {
 			fails += {.Wrong_Kind}

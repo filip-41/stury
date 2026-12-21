@@ -1,7 +1,6 @@
 package rules
 
 import "base:runtime"
-import "core:strings"
 import "stury:lib/core/tape"
 
 Kind :: enum u8 { Null, Bool, Integer, Number, String, Bytes, Array, Object }
@@ -51,6 +50,10 @@ Rules :: struct {
 	markup:                               Markup_Node,
 }
 
+// XML Schema namespace URIs shared by `lib/schema/xsd` and `lib/schema/check`.
+XSD_NAMESPACE :: "http://www.w3.org/2001/XMLSchema"
+XSI_NAMESPACE :: "http://www.w3.org/2001/XMLSchema-instance"
+
 // XML ID/IDREF/IDREFS identity constraint role on a DTD attribute or XSD simple type/element/attribute.
 Xml_Id_Role :: enum u8 {
 	None,
@@ -74,7 +77,7 @@ Node :: struct {
 	rules:                  Rules,
 	any_of, all_of, one_of: []Node_Index,
 	enum_of, examples:      []Value,
-	const_of, default_of:   Maybe(Value),
+	const_of, default_of:   Value,
 	description, title:     string,
 	content_encoding:       string,
 	content_media_type:     string,
@@ -110,23 +113,23 @@ Schema_Map_Error :: enum u8 {
 // Resolves a tabular `Description` (either an object row or an array of object rows) to its row `Object`.
 @(require_results)
 tabular_row_object :: proc "contextless" (d: ^Description) -> (row_idx: Node_Index, obj: ^Object, ok: bool) {
-	if d == nil || d.root == NONE || int(d.root) >= len(d.nodes) {
+	if d == nil || d.root < 0 || int(d.root) >= len(d.nodes) {
 		return NONE, nil, false
 	}
-	root_idx, _ := ref_end(d, d.root)
-	if root_idx == NONE {
+	root_idx := ref_end(d, d.root)
+	if root_idx < 0 || int(root_idx) >= len(d.nodes) {
 		return NONE, nil, false
 	}
 	row_idx = root_idx
 	rn := &d.nodes[root_idx]
 	if .Array in rn.kinds && rn.array >= 0 && int(rn.array) < len(d.arrays) {
 		arr := &d.arrays[rn.array]
-		if arr.items == NONE {
+		if arr.items < 0 {
 			return NONE, nil, false
 		}
-		row_idx, _ = ref_end(d, arr.items)
+		row_idx = ref_end(d, arr.items)
 	}
-	if row_idx == NONE || int(row_idx) >= len(d.nodes) {
+	if row_idx < 0 || int(row_idx) >= len(d.nodes) {
 		return NONE, nil, false
 	}
 	row_node := &d.nodes[row_idx]
@@ -386,7 +389,7 @@ Member :: struct {
 when size_of(int) == 8 {
 	#assert(size_of(Scalar_Type) == 4)
 	#assert(size_of(Rules) == 160)
-	#assert(size_of(Node) == 464)
+	#assert(size_of(Node) == 448)
 	#assert(size_of(Array) == 80)
 	#assert(size_of(Member) == 24)
 }
@@ -407,16 +410,6 @@ Description :: struct {
 	ext:          Dialect_Ext,
 	owned_values: [dynamic]Value,
 	allocator:    runtime.Allocator,
-}
-
-// Looks up a named root / component by name.
-@(require_results)
-find_root :: proc "contextless" (d: ^Description, name: string) -> (Node_Index, bool) {
-	if d == nil { return NONE, false }
-	for r in d.roots {
-		if r.name == name { return r.node, true }
-	}
-	return NONE, false
 }
 
 // Rebinds every container allocator in `d` to `allocator`.
@@ -441,31 +434,46 @@ description_init :: proc(allocator := context.allocator) -> (d: Description) {
 	return d
 }
 
-// Clones `s` using `d.allocator` and appends it to `d.texts` so `description_destroy` frees it.
 @(private, require_results)
-keep_text :: proc(d: ^Description, s: string) -> (out: string, err: runtime.Allocator_Error) {
-	if len(s) == 0 {
-		return "", nil
+make_slice_checked :: #force_inline proc($T: typeid, n: int, a: runtime.Allocator) -> ([]T, runtime.Allocator_Error) {
+	if n == 0 { return nil, nil }
+	out, err := make([]T, n, a)
+	if err != nil || len(out) < n {
+		if len(out) > 0 { delete(out, a) }
+		return nil, .Out_Of_Memory
 	}
-	cp, cerr := strings.clone(s, d.allocator)
-	if cerr != nil || len(cp) != len(s) || raw_data(cp) == nil {
-		delete(cp, d.allocator)
-		return "", cerr if cerr != nil else .Out_Of_Memory
-	}
-	if _, aerr := append(&d.texts, cp); aerr != nil {
-		delete(cp, d.allocator)
-		return "", aerr
-	}
-	return cp, nil
+	return out, nil
+}
+
+@(private, require_results)
+push_one :: #force_inline proc(xs: ^[dynamic]$T, v: T) -> runtime.Allocator_Error {
+	prev := len(xs^)
+	if _, err := append(xs, v); err != nil || len(xs^) != prev + 1 { return .Out_Of_Memory }
+	return nil
+}
+
+@(private, require_results)
+push_many_checked :: #force_inline proc(xs: ^[dynamic]$T, items: []T) -> runtime.Allocator_Error {
+	if len(items) == 0 { return nil }
+	prev := len(xs^)
+	if _, err := append(xs, ..items); err != nil || len(xs^) < prev + len(items) { return .Out_Of_Memory }
+	return nil
+}
+
+@(private, require_results)
+reserve_checked :: #force_inline proc(xs: ^[dynamic]$T, need: int) -> runtime.Allocator_Error {
+	if need <= cap(xs^) { return nil }
+	if err := reserve(xs, need); err != nil || cap(xs^) < need { return .Out_Of_Memory }
+	return nil
 }
 
 // Frees owned slice fields on `n` using `allocator` and resets them to `nil`.
 node_destroy_slices :: proc(n: ^Node, allocator: runtime.Allocator) {
-	if raw_data(n.any_of) != nil { delete(n.any_of, allocator) }
-	if raw_data(n.enum_of) != nil { delete(n.enum_of, allocator) }
-	if raw_data(n.examples) != nil { delete(n.examples, allocator) }
-	if raw_data(n.all_of) != nil { delete(n.all_of, allocator) }
-	if raw_data(n.one_of) != nil { delete(n.one_of, allocator) }
+	delete(n.any_of, allocator)
+	delete(n.enum_of, allocator)
+	delete(n.examples, allocator)
+	delete(n.all_of, allocator)
+	delete(n.one_of, allocator)
 	n.any_of, n.enum_of, n.examples, n.all_of, n.one_of = nil, nil, nil, nil, nil
 }
 
@@ -476,56 +484,48 @@ description_destroy :: proc(d: ^Description) {
 		node_destroy_slices(&n, a)
 	}
 	for &arr in d.arrays {
-		if raw_data(arr.prefix) != nil { delete(arr.prefix, a) }
-		if raw_data(arr.keys) != nil {
-			for k in arr.keys { if raw_data(k.members) != nil { delete(k.members, a) } }
-			delete(arr.keys, a)
-		}
+		delete(arr.prefix, a)
+		for k in arr.keys { delete(k.members, a) }
+		delete(arr.keys, a)
 	}
 	for &o in d.objects {
-		if raw_data(o.members) != nil { delete(o.members, a) }
-		if raw_data(o.patterns) != nil { delete(o.patterns, a) }
-		if raw_data(o.dependents) != nil {
-			for x in o.dependents { if raw_data(x.required) != nil { delete(x.required, a) } }
-			delete(o.dependents, a)
-		}
+		delete(o.members, a)
+		delete(o.patterns, a)
+		for x in o.dependents { delete(x.required, a) }
+		delete(o.dependents, a)
 	}
-	for t in d.texts { if raw_data(t) != nil { delete(t, a) } }
+	for t in d.texts { delete(t, a) }
 	for x in d.bases {
-		if raw_data(x.steps) != nil { delete(x.steps, a) }
-		if raw_data(x.target) != nil { delete(x.target, a) }
+		delete(x.steps, a)
+		delete(x.target, a)
 	}
 	for &v in d.owned_values { value_destroy(&v, a) }
 	#partial switch ext in d.ext {
 	case Sql_Table_Ext:
-		if raw_data(ext.checks) != nil { delete(ext.checks, a) }
-		if raw_data(ext.primary_key) != nil { delete(ext.primary_key, a) }
-		if raw_data(ext.unique_columns) != nil {
-			for grp in ext.unique_columns { if raw_data(grp) != nil { delete(grp, a) } }
-			delete(ext.unique_columns, a)
+		delete(ext.checks, a)
+		delete(ext.primary_key, a)
+		for grp in ext.unique_columns { delete(grp, a) }
+		delete(ext.unique_columns, a)
+		for fk in ext.foreign_keys {
+			delete(fk.columns, a)
+			delete(fk.ref_columns, a)
 		}
-		if raw_data(ext.foreign_keys) != nil {
-			for fk in ext.foreign_keys {
-				if raw_data(fk.columns) != nil { delete(fk.columns, a) }
-				if raw_data(fk.ref_columns) != nil { delete(fk.ref_columns, a) }
-			}
-			delete(ext.foreign_keys, a)
-		}
+		delete(ext.foreign_keys, a)
 	case Xml_Schema_Ext:
 		for cm in ext.content_models {
 			for pt in cm.particles {
-				if raw_data(pt.wildcard.ns_list) != nil { delete(pt.wildcard.ns_list, a) }
+				delete(pt.wildcard.ns_list, a)
 			}
-			if raw_data(cm.particles) != nil { delete(cm.particles, a) }
+			delete(cm.particles, a)
 		}
-		if raw_data(ext.content_models) != nil { delete(ext.content_models, a) }
+		delete(ext.content_models, a)
 		for aw in ext.attr_wildcards {
-			if raw_data(aw.wildcard.ns_list) != nil { delete(aw.wildcard.ns_list, a) }
+			delete(aw.wildcard.ns_list, a)
 		}
-		if raw_data(ext.attr_wildcards) != nil { delete(ext.attr_wildcards, a) }
-		if raw_data(ext.global_elements) != nil { delete(ext.global_elements, a) }
-		if raw_data(ext.global_attrs) != nil { delete(ext.global_attrs, a) }
-		if raw_data(ext.types) != nil { delete(ext.types, a) }
+		delete(ext.attr_wildcards, a)
+		delete(ext.global_elements, a)
+		delete(ext.global_attrs, a)
+		delete(ext.types, a)
 	}
 	if cap(d.owned_values) > 0 { delete(d.owned_values) }
 	if cap(d.bases) > 0 { delete(d.bases) }

@@ -28,7 +28,6 @@ MAX_LEVELS :: u64(max(int) / size_of(u32))
 
 // The stack each read needs below its caller's frame, from its entry to its deepest call, with room for an allocator's
 // calls. A thread with less faults on its guard page, as a read first reads this much of it a page at a time.
-READ_STACK :: 48 * 1024
 
 // A walk's state outside its registers, for hook type `H` of capabilities `C`, its protocol's. A walk with `LAX` counts
 // its containers within `Budget.steps` and reads a text in pieces, and one without counts nothing and reads a whole
@@ -247,7 +246,7 @@ walk_start :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src:
 	}
 	w.tolerate, w.tolerated = tolerate, false
 	when LAX {
-		w.steps[0] = steps + 1 if steps != 0 && steps < max(u64) else max(u64)
+		w.steps[0] = tape.steps_left(steps)
 		w.nodes[0] = u64(nodes) + 1 if nodes != 0 else max(u64)
 		w.node_at[0] = 0
 	}

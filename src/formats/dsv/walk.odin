@@ -79,7 +79,7 @@ walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, 
 	}
 	r: hook.Walk_Result
 	when .Columns in C && !LAX {
-		if h.alike && len(w.keys) >= MASKED_WIDTH {
+		if hook_alike(h) && len(w.keys) >= MASKED_WIDTH {
 			// The same walk state read by the instance that takes the learnt columns by mask.
 			m := (^Pass(S, H, LAX, C + MASK_COLUMNS))(&w)
 			r = steps_ended(m, run(m, src, 0, p, regs, on))
@@ -104,6 +104,14 @@ walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, 
 	}
 	root_close, err, _ = hook.walk_error(r, &RULES)
 	return root_close, err, w.tolerated
+}
+
+@(private)
+hook_alike :: #force_inline proc "contextless" (h: ^$H) -> bool {
+	when intrinsics.type_has_field(H, "alike") {
+		return h.alike
+	}
+	return true
 }
 
 // Walks the record at `lo` of `w`'s text a second time for its hook, after the walk passed and checked it. Gives the

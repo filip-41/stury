@@ -1,6 +1,7 @@
 package html
 
 import "base:intrinsics"
+import "stury:lib/base/encoding"
 import "stury:lib/base/spell"
 
 // Character references, read once by the tokenizer (reporting errors) and again by `decode` (writing values).
@@ -119,8 +120,8 @@ read_numeric :: proc "contextless" (p, end: [^]u8) -> (r: Ref) {
 		d = .Noncharacter_Character_Reference
 	case code == 0x0D || (code < 0x20 || code >= 0x7F && code <= 0x9F) && CLASS[code] & C_WS == 0:
 		d = .Control_Character_Reference
-		if code >= 0x80 && C1_REMAP[code - 0x80] != 0 {
-			code = u32(C1_REMAP[code - 0x80])
+		if code >= 0x80 && encoding.WIN1252_C1[code - 0x80] != 0 {
+			code = u32(encoding.WIN1252_C1[code - 0x80])
 		}
 	}
 	if d != .None {
@@ -128,12 +129,6 @@ read_numeric :: proc "contextless" (p, end: [^]u8) -> (r: Ref) {
 	}
 	r.n = utf8_encode_rune(r.value[:], rune(code))
 	return
-}
-
-@(private = "file", rodata)
-C1_REMAP := [32]u16 {
-	0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0,
-	0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178,
 }
 
 // Writes the characters span `s` of `src` reads as to `buf` and returns them.
@@ -166,7 +161,7 @@ decode :: proc "contextless" (src: []u8, s: Span, buf: []u8) -> (text: string, o
 			p = p[1:]
 			continue
 		case c == 0 && !keep_nul:
-			out[w], out[w + 1], out[w + 2] = 0xEF, 0xBF, 0xBD
+			out[w], out[w + 1], out[w + 2] = spell.REPLACEMENT[0], spell.REPLACEMENT[1], spell.REPLACEMENT[2]
 			w += 3
 			p = p[1:]
 			continue

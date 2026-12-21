@@ -26,8 +26,7 @@ Compose_Flags :: bit_set[Compose_Flag; u8]
 Compose_Spec :: struct {
 	target:         ^tape.Format,
 	flags:          Compose_Flags,
-	// Optional: returns original container head byte length at `src[at]` for head-shrink detection.
-	// When nil, `head_changed` is conservatively treated as true.
+	// Returns original container head byte length at `src[at]` for head-length change detection.
 	head_len:       proc "contextless" (src: []u8, at: u64) -> u64,
 	// Optional: whether the container at `src[at]` uses indefinite-length framing (nil if unsupported).
 	is_indefinite:  proc "contextless" (src: []u8, at: u64) -> bool,
@@ -39,9 +38,9 @@ Compose_Spec :: struct {
 	put_head:       proc(data: rawptr, is_obj: bool, count: u64, out: ^[dynamic]u8) -> edit.Error,
 	// Encodes a UTF-8 map key string into `out`.
 	put_key:        proc(data: rawptr, key: string, node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error,
-	// Optional: encodes an untouched non-verbatim base map key (preserving non-string keys).
+	// Encodes an untouched non-verbatim base map key (preserving non-string keys).
 	put_base_key:   proc(data: rawptr, doc: ^tape.Document, base_key: tape.Node_Index, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error,
-	// Optional: validates and emits tags on a node, recording any dropped non-tag facts.
+	// Validates and emits tags on a node, recording any dropped non-tag facts.
 	emit_tags:      proc(data: rawptr, doc: ^tape.Document, n: ^edit.Edit_Node, base_c: tape.Node_Index, tags_lo, item_lo: u64, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error,
 	// Encodes an `edit.Edit_Node` `h` (or untouched `base_node` when `h == edit.NO_HANDLE`) into `out`.
 	spell_value:    proc(data: rawptr, ov: ^edit.Overlay, h: edit.Handle, base_node: tape.Node_Index, verbatim_ok: bool, dropped: ^tape.Facts, out: ^[dynamic]u8) -> edit.Error,
@@ -56,7 +55,6 @@ Compose_Cx :: struct {
 	doc:           ^tape.Document,
 	src:           []u8,
 	spec:          ^Compose_Spec,
-	opts:          edit.Options,
 	can_read_src:  bool,
 	verbatim_ok:   bool,
 	saw_raw:       bool,
@@ -64,6 +62,16 @@ Compose_Cx :: struct {
 	may_add_depth: bool,
 	dropped:       tape.Facts,
 	allocator:     runtime.Allocator,
+}
+
+@(private, require_results)
+try_make_dyn :: #force_inline proc($T: typeid, n: int, allocator: runtime.Allocator) -> (arr: [dynamic]T, err: runtime.Allocator_Error) {
+	arr = make([dynamic]T, 0, n, allocator) or_return
+	if cap(arr) < n {
+		delete(arr)
+		return nil, .Out_Of_Memory
+	}
+	return arr, nil
 }
 
 @(require_results)
@@ -110,14 +118,13 @@ commit :: proc(
 		doc          = doc,
 		src          = doc.src,
 		spec         = spec,
-		opts         = opts,
 		can_read_src = can_read_src,
 		verbatim_ok  = can_read_src && (.Strict not_in spec.flags || doc.format == target),
 		allocator    = allocator,
 	}
 	// Fast leaf-only splice path: replacing scalar leaves inside compatible containers never changes item counts
 	// or map key order (when unsorted), so we splice only the edited leaf spans without walking untouched items.
-	if !ov.has_structural && cx.verbatim_ok && .Sorted_Maps not_in spec.flags && spec.head_len != nil {
+	if !ov.has_structural && cx.verbatim_ok && .Sorted_Maps not_in spec.flags {
 		used, saw_raw, leaf_res, lerr := try_leaf_splice(&cx, allocator)
 		if lerr != nil {
 			return {}, lerr
@@ -137,15 +144,9 @@ commit :: proc(
 	}
 
 	out_cap := max(len(doc.src), 16)
-	out := make([dynamic]u8, 0, out_cap, allocator) or_return
-	if cap(out) < out_cap {
-		return {}, .Out_Of_Memory
-	}
+	out := try_make_dyn(u8, out_cap, allocator) or_return
 	defer delete(out)
-	recs := make([dynamic]edit.Splice_Record, 0, 8, allocator) or_return
-	if cap(recs) < 8 {
-		return {}, .Out_Of_Memory
-	}
+	recs := try_make_dyn(edit.Splice_Record, 8, allocator) or_return
 	defer delete(recs)
 
 	emit_iterative(&cx, &out, &recs) or_return
@@ -186,23 +187,17 @@ try_leaf_splice :: proc(cx: ^Compose_Cx, allocator: runtime.Allocator) -> (used,
 	n_inline := 0
 	spilled := false
 
-	rep_buf := make([dynamic]u8, 0, 256, allocator) or_return
-	if cap(rep_buf) < 256 {
-		return false, false, {}, .Out_Of_Memory
-	}
+	rep_buf := try_make_dyn(u8, 256, allocator) or_return
 	defer delete(rep_buf)
 	tmp_head: [dynamic]u8
 	if !strict {
-		tmp_head = make([dynamic]u8, 0, 16, allocator) or_return
-		if cap(tmp_head) < 16 {
-			return false, false, {}, .Out_Of_Memory
-		}
+		tmp_head = try_make_dyn(u8, 16, allocator) or_return
 	}
 	defer delete(tmp_head)
 
 	dropped: tape.Facts
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in edit.dynamic_iter_next(&it) {
+	for n, _ in handle_map.dynamic_iterate(&it) {
 		if !n.has_edits {
 			continue
 		}
@@ -268,16 +263,11 @@ try_leaf_splice :: proc(cx: ^Compose_Cx, allocator: runtime.Allocator) -> (used,
 				n_inline += 1
 				continue
 			}
-			heap_spans = make([dynamic]Leaf_Span, 0, len(inline_spans) * 2, allocator) or_return
-			if cap(heap_spans) < len(inline_spans) * 2 {
-				return false, false, {}, .Out_Of_Memory
-			}
+			heap_spans = try_make_dyn(Leaf_Span, len(inline_spans) * 2, allocator) or_return
 			append(&heap_spans, ..inline_spans[:]) or_return
 			spilled = true
 		}
-		if n_app, aerr := append(&heap_spans, span); aerr != nil || n_app == 0 {
-			return false, false, {}, aerr if aerr != nil else .Out_Of_Memory
-		}
+		tape.try_append(&heap_spans, span) or_return
 	}
 
 	spans := heap_spans[:] if spilled else inline_spans[:n_inline]
@@ -290,7 +280,7 @@ try_leaf_splice :: proc(cx: ^Compose_Cx, allocator: runtime.Allocator) -> (used,
 	if len(spans) <= len(inline_splices) {
 		splices = inline_splices[:len(spans)]
 	} else {
-		heap_splices = edit.alloc_exact_uninit(edit.Splice, len(spans), allocator) or_return
+		heap_splices = tape.alloc_slice(edit.Splice, len(spans), allocator, zero = false) or_return
 		splices = heap_splices
 	}
 	for sp, i in spans {

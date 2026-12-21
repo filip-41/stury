@@ -46,7 +46,7 @@ Open_Keys :: struct {
 	repeat:    u64,
 	src:       []u8,
 	format:    ^tape.Format,
-	// Cold spill / destroy state in Cache Line 2 (offsets 64..95 on 64-bit).
+	// Cold spill / destroy state in Cache Line 2 (offsets 64..103 on 64-bit; 104 B total).
 	inline:    int,
 	allocator: runtime.Allocator,
 	ctx:       ^runtime.Context,
@@ -87,6 +87,63 @@ open_keys_destroy :: #force_inline proc "contextless" (k: ^Open_Keys) {
 open_keys_free_heap :: #force_no_inline proc "contextless" (k: ^Open_Keys) {
 	context = k.ctx^ if k.ctx != nil else runtime.default_context()
 	free_stack(k.room, k.held, k.inline, k.allocator)
+}
+
+Skip_Mode :: enum u8 { None, Skip, Pass, Rest }
+Skip_Gate :: struct {
+	open: int,
+	mode: Skip_Mode,
+}
+
+// Returns true when `t` lies inside skipped content and must be withheld from the inner hook.
+// A skipped container's matching `.End` still reaches the inner hook (returns false).
+skip_gate_withheld :: #force_inline proc "contextless" (g: ^Skip_Gate, t: tape.Token) -> bool {
+	opens := t.role == .Value && (t.kind == .Array || t.kind == .Object)
+	switch g.mode {
+	case .None:
+		return false
+	case .Rest:
+		return true
+	case .Pass:
+		if t.kind == .End {
+			g.open -= 1
+		} else if opens {
+			g.open += 1
+		}
+		if g.open == 0 {
+			g.mode = .None
+		}
+		return true
+	case .Skip:
+		if t.kind != .End {
+			if opens {
+				g.open += 1
+			}
+			return true
+		}
+		if g.open > 0 {
+			g.open -= 1
+			return true
+		}
+		g.mode = .None
+	}
+	return false
+}
+
+skip_gate_record :: #force_inline proc "contextless" (g: ^Skip_Gate, act: Action, t: tape.Token) {
+	opens := t.role == .Value && (t.kind == .Array || t.kind == .Object)
+	#partial switch act {
+	case .Skip:
+		if opens {
+			g^ = {0, .Skip}
+		} else if t.role == .Key {
+			g^ = {0, .Pass}
+		}
+	case .Rest:
+		if opens {
+			g.mode = .Rest
+		}
+	}
 }
 
 // Records key, container-open, or container-close token `t`, judging an object's keys when it closes.
@@ -151,10 +208,10 @@ open_keys_check_open :: proc "contextless" (k: ^Open_Keys) #no_bounds_check {
 	i := 0
 	for i < k.n {
 		d := k.room[i].depth
-		not_plain := plain_key_fail(&k.room[i].key)
+		not_plain := tape.plain_key_fail(&k.room[i].key)
 		j := i + 1
 		for j < k.n && k.room[j].depth == d {
-			not_plain |= plain_key_fail(&k.room[j].key)
+			not_plain |= tape.plain_key_fail(&k.room[j].key)
 			j += 1
 		}
 		if j - i >= 2 {
@@ -167,14 +224,19 @@ open_keys_check_open :: proc "contextless" (k: ^Open_Keys) #no_bounds_check {
 	}
 }
 
-// Records key `t` as a duplicate at the first byte of its spelling, keeping the earliest offset seen.
-open_keys_repeat :: #force_inline proc "contextless" (k: ^Open_Keys, t: tape.Token) {
+// Returns the first byte offset of key token `t`'s spelling (adjusting for opening delimiters via `k.format.bounds`).
+open_key_start :: #force_inline proc "contextless" (k: ^Open_Keys, t: tape.Token) -> u64 {
 	at := t.lo
 	if k.format != nil && k.format.bounds != nil {
 		head, _ := k.format.bounds(k.src, t)
 		at -= min(at, u64(head))
 	}
-	k.repeat = min(k.repeat, at)
+	return at
+}
+
+// Records key `t` as a duplicate at the first byte of its spelling, keeping the earliest offset seen.
+open_keys_repeat :: #force_inline proc "contextless" (k: ^Open_Keys, t: tape.Token) {
+	k.repeat = min(k.repeat, open_key_start(k, t))
 }
 
 @(private = "file", cold)
@@ -212,18 +274,6 @@ open_keys_grow :: #force_no_inline proc "contextless" (k: ^Open_Keys) -> bool {
 	return true
 }
 
-@(private = "file")
-plain_key_fail :: #force_inline proc "contextless" (t: ^tape.Token) -> u32 {
-	#assert(offset_of(tape.Token, kind) == 12 && offset_of(tape.Token, spelling) == 14)
-	#assert(tape.SPELLING_DECODE == 1)
-	when ODIN_ENDIAN == .Little {
-		w := (^u32)(uintptr(t) + 12)^
-		return (w - u32(tape.Kind.String)) & 0x0001_00FE
-	} else {
-		return 0 if u8(t.kind) - u8(tape.Kind.String) <= 1 && t.spelling & tape.SPELLING_DECODE == 0 else 1
-	}
-}
-
 // Overlapping-word byte equality; caller guarantees `n >= 0` and `a[:n]`, `b[:n]` are readable.
 @(private = "file")
 open_bytes_eq :: #force_inline proc "contextless" (a, b: [^]u8, n: int) -> bool #no_bounds_check {
@@ -257,10 +307,10 @@ open_keys_judge :: #force_no_inline proc "contextless" (k: ^Open_Keys) #no_bound
 	d := k.depth
 	end := k.n
 	from := end - 1
-	not_plain := plain_key_fail(&k.room[from].key)
+	not_plain := tape.plain_key_fail(&k.room[from].key)
 	for from > 0 && k.room[from - 1].depth == d {
 		from -= 1
-		not_plain |= plain_key_fail(&k.room[from].key)
+		not_plain |= tape.plain_key_fail(&k.room[from].key)
 	}
 	k.n = from
 	keys := k.room[from:end]
@@ -281,7 +331,7 @@ open_keys_check_group :: #force_inline proc "contextless" (k: ^Open_Keys, keys: 
 				b := keys[j].key
 				if b.n == an && b.kind == a.kind && open_bytes_eq(base[b.lo:], ap, int(an)) {
 					open_keys_repeat(k, a)
-					break
+					return
 				}
 			}
 		}
@@ -326,18 +376,14 @@ open_keys_hashed :: #force_no_inline proc "contextless" (k: ^Open_Keys, keys: []
 			en := int(ek.n)
 			ep := base[ek.lo:]
 			at := tape.text_hash(ep[:en], k.seed) & mask
-			dup := false
 			for ; slots[at] != 0; at = (at + 1) & mask {
 				prev := keys[slots[at] - 1].key
 				if prev.n == ek.n && prev.kind == ek.kind && open_bytes_eq(base[prev.lo:], ep, en) {
 					open_keys_repeat(k, ek)
-					dup = true
-					break
+					return
 				}
 			}
-			if !dup {
-				slots[at] = u32(i + 1)
-			}
+			slots[at] = u32(i + 1)
 		}
 		return
 	}
@@ -345,14 +391,8 @@ open_keys_hashed :: #force_no_inline proc "contextless" (k: ^Open_Keys, keys: []
 	has_same := fmt != nil && fmt.same_text != nil
 	for &e, i in keys {
 		ek := e.key
-		h: u32
-		if plain_key_fail(&ek) == 0 {
-			h = tape.text_hash(src[ek.lo:][:ek.n], k.seed)
-		} else {
-			h = tape.token_key_hash(src, fmt, ek, k.seed)
-		}
+		h := tape.token_key_hash(src, fmt, ek, k.seed)
 		at := h & mask
-		dup := false
 		for ; slots[at] != 0; at = (at + 1) & mask {
 			prev := keys[slots[at] - 1].key
 			same: bool
@@ -363,12 +403,9 @@ open_keys_hashed :: #force_no_inline proc "contextless" (k: ^Open_Keys, keys: []
 			}
 			if same {
 				open_keys_repeat(k, ek)
-				dup = true
-				break
+				return
 			}
 		}
-		if !dup {
-			slots[at] = u32(i + 1)
-		}
+		slots[at] = u32(i + 1)
 	}
 }

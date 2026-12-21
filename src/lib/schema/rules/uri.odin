@@ -50,24 +50,24 @@ URI_BYTE := [256]u8 {
 
 // Splits `s` into RFC 3986 Appendix B components without validating characters.
 @(require_results)
-uri_split :: proc(s: string) -> (u: Uri) {
+uri_split :: proc "contextless" (s: string) -> (u: Uri) {
 	rest := s
 	if i := strings.index_byte(rest, '#'); i >= 0 { u.fragment, u.has_fragment, rest = rest[i + 1:], true, rest[:i] }
 	if i := strings.index_byte(rest, '?'); i >= 0 { u.query, u.has_query, rest = rest[i + 1:], true, rest[:i] }
-	if i := strings.index_any(rest, ":/"); i > 0 && rest[i] == ':' { u.scheme, u.has_scheme, rest = rest[:i], true, rest[i + 1:] }
-	if strings.has_prefix(rest, "//") {
+	for i in 0 ..< len(rest) {
+		if rest[i] == '/' { break }
+		if rest[i] == ':' {
+			if i > 0 { u.scheme, u.has_scheme, rest = rest[:i], true, rest[i + 1:] }
+			break
+		}
+	}
+	if len(rest) >= 2 && rest[0] == '/' && rest[1] == '/' {
 		end := strings.index_byte(rest[2:], '/')
 		end = len(rest) if end < 0 else end + 2
 		u.authority, u.has_authority, rest = rest[2:end], true, rest[end:]
 	}
 	u.path = rest
 	return
-}
-
-@(private = "file", require_results)
-byte_index :: proc "contextless" (s: string, b: u8) -> int {
-	for i in 0 ..< len(s) { if s[i] == b { return i } }
-	return -1
 }
 
 // RFC 3987 §2.2 `ucschar`.
@@ -84,7 +84,9 @@ iprivate :: proc "contextless" (r: rune) -> bool {
 
 @(private = "file", require_results)
 escape_at :: proc "contextless" (s: string, i: int) -> bool {
-	return i + 2 < len(s) && spell.HEX_NIBBLE[s[i + 1]] < 16 && spell.HEX_NIBBLE[s[i + 2]] < 16
+	if i + 2 >= len(s) { return false }
+	_, ok := spell.hex_byte(s[i + 1], s[i + 2])
+	return ok
 }
 
 @(private = "file", require_results)
@@ -107,13 +109,13 @@ uri_part_valid :: proc "contextless" (s: string, allow: u8, iri, private, allow_
 }
 
 @(private = "file", require_results)
-authority_valid :: proc(a: string, iri: bool) -> bool {
+authority_valid :: proc "contextless" (a: string, iri: bool) -> bool {
 	host, port := a, ""
 	if at := strings.index_byte(a, '@'); at >= 0 {
 		uri_part_valid(a[:at], UB_COLON, iri, false, true) or_return
 		host = a[at + 1:]
 	}
-	if strings.has_prefix(host, "[") {
+	if len(host) > 0 && host[0] == '[' {
 		end := strings.index_byte(host, ']')
 		if end < 0 { return false }
 		inner := host[1:end]
@@ -136,7 +138,7 @@ authority_valid :: proc(a: string, iri: bool) -> bool {
 
 // RFC 3986 / 3987 URI and IRI validator.
 @(private, require_results)
-uri_valid :: proc(s: string, iri, relative: bool) -> bool {
+uri_valid :: proc "contextless" (s: string, iri, relative: bool) -> bool {
 	u := uri_split(s)
 	if !relative && !u.has_scheme { return false }
 	if u.has_scheme {
@@ -155,6 +157,8 @@ uri_valid :: proc(s: string, iri, relative: bool) -> bool {
 }
 
 // RFC 6570 §2.1 URI Template validator; ASCII literals exclude controls, SP, DEL, and `"<>\\^`|}`.
+// Note: `'` (%x27) is intentionally permitted to match the JSON Schema Test Suite (`uri-template.json`),
+// diverging from strict RFC 6570 §2.1 ABNF.
 @(private, require_results)
 template_valid :: proc "contextless" (s: string) -> bool {
 	for i := 0; i < len(s); {
@@ -162,7 +166,7 @@ template_valid :: proc "contextless" (s: string) -> bool {
 		if URI_BYTE[c] & UB_TPL_LIT != 0 { i += 1; continue }
 		switch {
 		case c == '{':
-			end := byte_index(s[i:], '}')
+			end := strings.index_byte(s[i:], '}')
 			if end < 0 || !expression_valid(s[i + 1:i + end]) { return false }
 			i += end + 1
 		case c >= 0x80:
@@ -186,7 +190,7 @@ expression_valid :: proc "contextless" (e: string) -> bool {
 	if list != "" && URI_BYTE[list[0]] & UB_OP != 0 { list = list[1:] }
 	if list == "" { return false }
 	for {
-		comma := byte_index(list, ',')
+		comma := strings.index_byte(list, ',')
 		spec := list if comma < 0 else list[:comma]
 		varspec_valid(spec) or_return
 		if comma < 0 { return true }
@@ -198,7 +202,7 @@ expression_valid :: proc "contextless" (e: string) -> bool {
 @(private = "file", require_results)
 varspec_valid :: proc "contextless" (v: string) -> bool {
 	name := v
-	if colon := byte_index(v, ':'); colon >= 0 {
+	if colon := strings.index_byte(v, ':'); colon >= 0 {
 		name = v[:colon]
 		p := v[colon + 1:]
 		if len(p) == 0 || len(p) > 4 || p[0] < '1' || p[0] > '9' || digits(p) != len(p) { return false }

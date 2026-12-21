@@ -2,6 +2,7 @@ package parquet
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/kernel"
 
 // Parquet RLE/Bit-Packed hybrid, deprecated BIT_PACKED, DELTA_BINARY_PACKED, and BYTE_STREAM_SPLIT codecs.
 
@@ -422,17 +423,10 @@ bit_width_for_u64 :: proc "contextless" (max_val: u64) -> u8 {
 
 @(private = "file", require_results)
 write_uleb128 :: proc(out: ^[dynamic]u8, v: u64) -> runtime.Allocator_Error {
-	u := v
-	for {
-		b := u8(u & 0x7F)
-		u >>= 7
-		if u != 0 {
-			append(out, b | 0x80) or_return
-		} else {
-			append(out, b) or_return
-			return nil
-		}
-	}
+	tmp: [10]u8 = ---
+	n := kernel.write_uvarint_raw(&tmp[0], v)
+	_, err := append(out, ..tmp[:n])
+	return err
 }
 
 @(private = "file", require_results)
@@ -585,13 +579,8 @@ delta_binary_packed_encode :: proc(
 }
 
 @(private = "file", require_results)
-read_uleb128 :: proc "contextless" (src: []u8, pos: ^int) -> (v: u64, ok: bool) {
-	tr := Thrift_Reader{buf = src, pos = pos^}
-	v, ok = tr_uvarint(&tr)
-	if ok {
-		pos^ = tr.pos
-	}
-	return
+read_uleb128 :: #force_inline proc "contextless" (src: []u8, pos: ^int) -> (v: u64, ok: bool) {
+	return kernel.read_uvarint(src, pos)
 }
 
 @(private = "file", require_results)

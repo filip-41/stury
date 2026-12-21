@@ -11,6 +11,14 @@ is_placed_key :: #force_inline proc "contextless" (nd: tape.Node) -> bool {
 	return nd.kind < .Array && nd.kind != .Number && (nd.spelling & tape.SPELLING_PLACED) != 0
 }
 
+@(private)
+spelled_facts_in :: proc "contextless" (doc: ^tape.Document, start, end: tape.Node_Index, want: tape.Facts) -> (got: tape.Facts) {
+	for i := start; i < end && (want - got) != {}; i += 1 {
+		got += tape.spelled_facts(doc, i) & want
+	}
+	return got
+}
+
 // Consumes and zeroes `d`, shifting its offsets by `base_lo - strip_bytes` and dropping `strip_nodes`
 // wrapper prefix nodes. When `strip_nodes == 0 && strip_bytes == 0` and `d` owns heap slices from
 // `allocator` (neither `.Mapped_Nodes` nor `.Borrowed`), transfers `d`'s buffers directly.
@@ -48,17 +56,10 @@ shift_fragment_tape :: proc(
 			facts      = d.facts,
 			counts     = d.counts,
 			present    = d.present,
-			root_close = d.root_close + base_lo,
 			allocator  = allocator,
 		}
-		if .Owns_Src in d.flags {
-			delete(d.src, d.allocator)
-		}
-		if d.ext != nil {
-			free(d.ext, d.allocator)
-		}
-		free(d.partial, d.allocator)
-		d^ = {}
+		d.nodes, d.facts, d.counts = nil, nil, nil
+		tape.destroy_document(d)
 		return ft, nil
 	}
 
@@ -67,7 +68,7 @@ shift_fragment_tape :: proc(
 		return {}, nil
 	}
 	sub := d.nodes[strip_nodes:]
-	out_nodes := alloc_exact_uninit(tape.Node, len(sub), allocator) or_return
+	out_nodes := tape.alloc_slice(tape.Node, len(sub), allocator, zero = false) or_return
 	defer if err != nil {
 		delete(out_nodes, allocator)
 	}
@@ -95,9 +96,7 @@ shift_fragment_tape :: proc(
 	}
 	// Keep the kinds kept nodes spell without leaking stripped wrapper facts.
 	if d.flags & tape.SPELLED_FLAGS != {} {
-		for i := 0; i < len(sub) && (d.present & tape.SPELLED_FACTS) - present != {}; i += 1 {
-			present += tape.spelled_facts(d, tape.Node_Index(strip_nodes + i)) & d.present
-		}
+		present += spelled_facts_in(d, tape.Node_Index(strip_nodes), tape.Node_Index(strip_nodes + len(sub)), (d.present & tape.SPELLED_FACTS) - present)
 	}
 
 	out_counts := make([dynamic]tape.Child_Count, 0, len(d.counts), allocator) or_return
@@ -115,18 +114,17 @@ shift_fragment_tape :: proc(
 		facts      = docbuf.take_slice(&out_facts),
 		counts     = docbuf.take_slice(&out_counts),
 		present    = present,
-		root_close = (d.root_close - strip_bytes + base_lo) if d.root_close >= strip_bytes else base_lo,
 		allocator  = allocator,
 	}, nil
 }
 
 @(private = "file")
-check_depth_budget :: proc(nodes: []tape.Node, max_depth: u32, at: u64, allocator: runtime.Allocator) -> Error {
-	if max_depth == 0 {
-		return nil
-	}
-	if (frag_max_depth(nodes, allocator) or_return) > max_depth {
+check_doc_budget :: proc(nodes: []tape.Node, budget: tape.Budget, at: u64, allocator: runtime.Allocator) -> Error {
+	if budget.depth > 0 && (frag_max_depth(nodes, allocator) or_return) > budget.depth {
 		return tape.Exceeded{kind = .Depth, at = at}
+	}
+	if budget.nodes > 0 && u64(len(nodes)) > u64(budget.nodes) {
+		return tape.Exceeded{kind = .Nodes, at = at}
 	}
 	return nil
 }
@@ -163,7 +161,7 @@ splice_document :: proc(
 		}
 		// Borrow `base.src` during clone so `clone_document` does not duplicate and immediately free `base.src`.
 		src_borrowed := base^
-		src_borrowed.flags -= {.Owns_Src}
+		src_borrowed.flags -= {.Owns_Src, .Borrowed}
 		cloned := tape.clone_document(&src_borrowed, allocator) or_return
 		cloned.flags -= {.Owns_Src, .Mapped_Nodes, .Borrowed}
 		cloned.src = new_src
@@ -200,11 +198,11 @@ splice_document :: proc(
 	}
 
 	eff_max_depth := opts.budget.depth if opts.budget.depth > 0 else u32(tape.DEFAULT_DEPTH)
-	base_depths := alloc_exact_uninit(u32, len(res.splices), allocator) or_return
+	base_depths := tape.alloc_slice(u32, len(res.splices), allocator, zero = false) or_return
 	defer delete(base_depths, allocator)
 	compute_splice_base_depths(base, res.splices, base_depths, eff_max_depth, allocator) or_return
 
-	frags := alloc_exact_uninit(Fragment_Tape, len(res.splices), allocator) or_return
+	frags := tape.alloc_slice(Fragment_Tape, len(res.splices), allocator, zero = false) or_return
 	n_frags := 0
 	defer {
 		for i in 0 ..< n_frags {
@@ -225,13 +223,9 @@ splice_document :: proc(
 		if full, has_full := ft.full_doc.?; has_full {
 			ft.full_doc = nil
 			destroy_fragment_tape(&ft)
-			if derr := check_depth_budget(full.nodes, opts.budget.depth, sp.dst_lo, allocator); derr != nil {
+			if berr := check_doc_budget(full.nodes, opts.budget, sp.dst_lo, allocator); berr != nil {
 				tape.destroy_document(&full)
-				return {}, derr
-			}
-			if opts.budget.nodes > 0 && u64(len(full.nodes)) > u64(opts.budget.nodes) {
-				tape.destroy_document(&full)
-				return {}, tape.Exceeded{kind = .Nodes, at = sp.dst_lo}
+				return {}, berr
 			}
 			if opts.own_src && raw_data(full.src) == raw_data(new_src) {
 				full.flags += {.Owns_Src}
@@ -364,13 +358,9 @@ fallback_full_build :: proc(new_src: []u8, opts: Options, full_build: Full_Build
 	if berr != nil {
 		return {}, convert_tape_error(berr)
 	}
-	if derr := check_depth_budget(built.nodes, opts.budget.depth, tape.NO_BYTE, allocator); derr != nil {
+	if berr := check_doc_budget(built.nodes, opts.budget, tape.NO_BYTE, allocator); berr != nil {
 		tape.destroy_document(&built)
-		return {}, derr
-	}
-	if opts.budget.nodes > 0 && u64(len(built.nodes)) > u64(opts.budget.nodes) {
-		tape.destroy_document(&built)
-		return {}, tape.Exceeded{kind = .Nodes, at = tape.NO_BYTE}
+		return {}, berr
 	}
 	if opts.own_src {
 		built.flags += {.Owns_Src}

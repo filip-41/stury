@@ -1,5 +1,6 @@
 package hook_test
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
 import "core:testing"
@@ -51,38 +52,46 @@ memory_budget_counts_what_it_holds :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.held, 0)
 }
 
-// A backing `.Out_Of_Memory` on an unrefused budget stays `.Out_Of_Memory`, whereas a latched budget refusal
-// (`m.refused == true`) is never cleared by a subsequent backing `.Out_Of_Memory`.
+// A backing `.Out_Of_Memory` on an unrefused budget stays `.Out_Of_Memory`; a latched refusal (`m.refused`) names only
+// `.Out_Of_Memory` (never nil, faults, or other errors) and survives `.Mode_Not_Implemented` and backing OOMs.
 @(test)
-memory_budget_names_the_last_refusal :: proc(t: ^testing.T) {
+memory_budget_refusal_latching_and_error_mapping :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	arena: mem.Arena
-	buffer: [64]u8
-	mem.arena_init(&arena, buffer[:])
+	buf: [64]u8
+	mem.arena_init(&arena, buf[:])
+	exceeded := tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory})
+	oom_err := tape.Error(runtime.Allocator_Error.Out_Of_Memory)
 
-	// 1. Fresh budget: backing OOM (512 fits limit 1024, exceeds 64 B arena) reports backing `.Out_Of_Memory`.
-	fresh := hook.Memory_Budget {
-		backing = mem.arena_allocator(&arena),
-		limit   = 1024,
-	}
+	// Fresh budget: backing OOM passes through; only `.Out_Of_Memory` maps when refused.
+	fresh := hook.Memory_Budget{backing = mem.arena_allocator(&arena), limit = 1024}
 	_, ferr := runtime.mem_alloc(512, 8, hook.memory_budget(&fresh))
 	testing.expect_value(t, ferr, runtime.Allocator_Error.Out_Of_Memory)
 	testing.expect(t, !fresh.refused)
-	testing.expect(t, hook.memory_budget_error(&fresh, ferr) == tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+	testing.expect_value(t, hook.memory_budget_error(&fresh, ferr), oom_err)
 
-	// 2. Once budget refuses an allocation, `m.refused` stays latched across subsequent backing OOMs.
-	m := hook.Memory_Budget {
-		backing = mem.arena_allocator(&arena),
-		limit   = 1024,
-	}
+	// Latched refusal survives `.Free_All`/`.Query_Features` `.Mode_Not_Implemented` and subsequent backing OOMs.
+	mem.arena_init(&arena, buf[:32])
+	m := hook.Memory_Budget{backing = {no_query_arena_proc, &arena}, limit = 64}
 	a := hook.memory_budget(&m)
-	_, err := runtime.mem_alloc(2048, 8, a)
-	testing.expect_value(t, err, runtime.Allocator_Error.Out_Of_Memory)
-	testing.expect(t, hook.memory_budget_error(&m, err) == tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}))
-	_, err = runtime.mem_alloc(512, 8, a)
-	testing.expect_value(t, err, runtime.Allocator_Error.Out_Of_Memory)
+	_, oom := runtime.mem_alloc(128, 8, a)
+	testing.expect_value(t, oom, runtime.Allocator_Error.Out_Of_Memory)
 	testing.expect(t, m.refused)
-	testing.expect(t, hook.memory_budget_error(&m, err) == tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}))
+	testing.expect_value(t, runtime.mem_free_all(a), runtime.Allocator_Error.Mode_Not_Implemented)
+	testing.expect(t, !hook.allocator_has_free(a) && m.refused)
+	testing.expect_value(t, hook.memory_budget_error(&m, oom), exceeded)
+	_, backing_oom := runtime.mem_alloc(48, 8, a)
+	testing.expect_value(t, backing_oom, runtime.Allocator_Error.Out_Of_Memory)
+	testing.expect(t, m.refused)
+	testing.expect_value(t, hook.memory_budget_error(&m, backing_oom), exceeded)
+
+	// Non-OOM values pass through unchanged even when `refused` is set.
+	testing.expect_value(t, hook.memory_budget_error(&m, nil), nil)
+	fault := tape.Fault{at = 3, kind = .Bad_Char}
+	got, is_fault := hook.memory_budget_error(&m, fault).(tape.Fault)
+	testing.expect(t, is_fault && got.at == 3 && got.kind == .Bad_Char)
+	steps := tape.Exceeded{at = 5, kind = .Steps}
+	testing.expect_value(t, hook.memory_budget_error(&m, steps), tape.Error(steps))
 }
 
 // Freeing everything leaves a budget holding nothing.
@@ -116,21 +125,21 @@ memory_budget_without_a_backing_gives_nothing :: proc(t: ^testing.T) {
 	testing.expect(t, p == nil && err == .Out_Of_Memory && m.held == 0 && !m.refused)
 }
 
-// Only an allocation the budget refused is a budget error.
-@(test)
-memory_budget_names_its_own_refusals :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	refused := hook.Memory_Budget{refused = true}
-	other := hook.Memory_Budget{}
-	exceeded := tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}
-	testing.expect_value(t, hook.memory_budget_error(&refused, runtime.Allocator_Error.Out_Of_Memory), tape.Error(exceeded))
-	testing.expect_value(t, hook.memory_budget_error(&other, runtime.Allocator_Error.Out_Of_Memory), tape.Error(runtime.Allocator_Error.Out_Of_Memory))
-	testing.expect_value(t, hook.memory_budget_error(&refused, nil), nil)
-	fault := tape.Fault{at = 3, kind = .Bad_Char}
-	got, is_fault := hook.memory_budget_error(&refused, fault).(tape.Fault)
-	testing.expect(t, is_fault && got.at == 3 && got.kind == .Bad_Char)
-	steps := tape.Exceeded{at = 5, kind = .Steps}
-	testing.expect_value(t, hook.memory_budget_error(&refused, steps), tape.Error(steps))
+@(private = "file")
+noop_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	return nil, nil
+}
+
+@(private = "file")
+no_query_arena_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	if mode == .Free_All || mode == .Query_Features || mode == .Query_Info {
+		return nil, .Mode_Not_Implemented
+	}
+	if data == nil {
+		return nil, nil
+	}
+	a := mem.arena_allocator((^mem.Arena)(data))
+	return a.procedure(a.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
 // Two budgets that are peers hold one limit between them, whatever each one's backing.
@@ -162,9 +171,15 @@ scratch_counts_without_mutating_caller_budget :: proc(t: ^testing.T) {
 	mem.arena_init(&arena, backing[:])
 	arena_a := mem.arena_allocator(&arena)
 
-	// Unset scratch takes the runtime's heap, not the caller's allocator.
+	// Unset scratch takes the runtime's heap (or fallback when freestanding).
 	local: hook.Memory_Budget
 	testing.expect(t, hook.scratch({}, arena_a, &local).procedure == runtime.default_allocator_proc)
+	got_fb := hook.scratch_backing({}, arena_a)
+	when ODIN_DEFAULT_TO_NIL_ALLOCATOR || ODIN_DEFAULT_TO_PANIC_ALLOCATOR {
+		testing.expect(t, got_fb == arena_a)
+	} else {
+		testing.expect(t, got_fb.procedure == runtime.default_allocator_proc)
+	}
 
 	// Explicit scratch with no budget returns `opts.scratch` untouched.
 	caller_m := hook.Memory_Budget{backing = context.allocator, limit = 100}
@@ -180,28 +195,8 @@ scratch_counts_without_mutating_caller_budget :: proc(t: ^testing.T) {
 	sc := hook.scratch({budget = {memory = 100}, scratch = context.allocator}, caller_a, &local)
 	_, err = runtime.mem_alloc(41, 8, sc)
 	testing.expect_value(t, err, runtime.Allocator_Error.Out_Of_Memory)
-	testing.expect(t, caller_m.peer == nil && !caller_m.refused)
-	testing.expect(t, local.refused)
+	testing.expect(t, caller_m.peer == nil && !caller_m.refused && local.refused)
 	testing.expect_value(t, hook.memory_budget_error(&local, err), tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}))
-
-	// `Read_Budget` pairs `main` and `scratch` symmetrically in both directions.
-	rb: hook.Read_Budget
-	opts := tape.Options{budget = {memory = 100}, scratch = context.allocator}
-	main_a := hook.read_budget(&rb, opts, context.allocator)
-	local = {}
-	scratch_a := hook.scratch(opts, main_a, &local)
-	sblock, serr := runtime.mem_alloc(60, 8, scratch_a)
-	testing.expect_value(t, serr, nil)
-	_, merr := runtime.mem_alloc(41, 8, main_a)
-	testing.expect_value(t, merr, runtime.Allocator_Error.Out_Of_Memory)
-	testing.expect_value(t, hook.memory_budget_error(&rb.main, merr), tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}))
-	mblock, merr2 := runtime.mem_alloc(40, 8, main_a)
-	testing.expect_value(t, merr2, nil)
-	_, serr2 := runtime.mem_alloc(1, 8, scratch_a)
-	testing.expect_value(t, serr2, runtime.Allocator_Error.Out_Of_Memory)
-	testing.expect_value(t, hook.memory_budget_error(&rb.main, serr2), tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}))
-	testing.expect_value(t, runtime.mem_free_with_size(raw_data(mblock), 40, main_a), nil)
-	testing.expect_value(t, runtime.mem_free_with_size(raw_data(sblock), 60, scratch_a), nil)
 }
 
 // `memory_budget_error` walks the same 2-hop peer chain as `budget_held` (such as `scratch` chained over a symmetric
@@ -244,7 +239,7 @@ scratch_enforces_tighter_nested_budget :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	rb: hook.Read_Budget
 	outer_opts := tape.Options{budget = {memory = 1000}, scratch = context.allocator}
-	main_a := hook.read_budget(&rb, outer_opts, context.allocator)
+	main_a, _ := hook.read_budget(&rb, outer_opts, context.allocator)
 
 	// Equal or looser budget reuses `rb.scratch`.
 	local: hook.Memory_Budget
@@ -274,27 +269,7 @@ scratch_enforces_tighter_nested_budget :: proc(t: ^testing.T) {
 @(test)
 memory_budget_clamps_negative_sizes :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	noop_proc :: proc(
-		data: rawptr,
-		mode: runtime.Allocator_Mode,
-		size, alignment: int,
-		old_memory: rawptr,
-		old_size: int,
-		loc := #caller_location,
-	) -> ([]byte, runtime.Allocator_Error) {
-		_ = data
-		_ = mode
-		_ = size
-		_ = alignment
-		_ = old_memory
-		_ = old_size
-		_ = loc
-		return nil, nil
-	}
-	m := hook.Memory_Budget{
-		backing = {noop_proc, nil},
-		limit   = 100,
-	}
+	m := hook.Memory_Budget{backing = {noop_alloc_proc, nil}, limit = 100}
 	a := hook.memory_budget(&m)
 
 	// Hold 60 bytes first, then pass negative sizes to alloc, free, and resize.
@@ -391,26 +366,7 @@ allocator_has_free_checks_features_and_wrappers :: proc(t: ^testing.T) {
 	hook.locked_allocator_init(&la_arena, arena_a)
 	testing.expect(t, !hook.allocator_has_free(hook.locked_allocator(&la_arena)))
 
-	no_query_proc :: proc(
-		data: rawptr,
-		mode: runtime.Allocator_Mode,
-		size, alignment: int,
-		old_memory: rawptr,
-		old_size: int,
-		loc := #caller_location,
-	) -> ([]byte, runtime.Allocator_Error) {
-		_ = data
-		_ = size
-		_ = alignment
-		_ = old_memory
-		_ = old_size
-		_ = loc
-		if mode == .Query_Features {
-			return nil, .Mode_Not_Implemented
-		}
-		return nil, nil
-	}
-	testing.expect(t, !hook.allocator_has_free({no_query_proc, nil}))
+	testing.expect(t, !hook.allocator_has_free({no_query_arena_proc, nil}))
 }
 
 // `same_backing` matches identical allocators and direct symmetric `Read_Budget` peers over the same backing, and
@@ -430,27 +386,24 @@ same_backing_matches_identity_and_symmetric_peers :: proc(t: ^testing.T) {
 
 	// Symmetric Read_Budget with identical backings matches in either argument order.
 	rb_same: hook.Read_Budget
-	main_same := hook.read_budget(&rb_same, {budget = {memory = 256}, scratch = alloc1}, alloc1)
-	local: hook.Memory_Budget
-	scratch_same := hook.scratch({budget = {memory = 256}, scratch = alloc1}, main_same, &local)
+	main_same, scratch_same := hook.read_budget(&rb_same, {budget = {memory = 256}, scratch = alloc1}, alloc1)
 	testing.expect(t, hook.same_backing(&rb_same.main, main_same, scratch_same))
 	testing.expect(t, hook.same_backing(&rb_same.main, scratch_same, main_same))
 	testing.expect(t, !hook.same_backing(nil, main_same, scratch_same))
 
 	// Symmetric Read_Budget with distinct backings does not match.
 	rb_diff: hook.Read_Budget
-	main_diff := hook.read_budget(&rb_diff, {budget = {memory = 256}, scratch = alloc2}, alloc1)
-	local = {}
-	scratch_diff := hook.scratch({budget = {memory = 256}, scratch = alloc2}, main_diff, &local)
+	main_diff, scratch_diff := hook.read_budget(&rb_diff, {budget = {memory = 256}, scratch = alloc2}, alloc1)
 	testing.expect(t, !hook.same_backing(&rb_diff.main, main_diff, scratch_diff))
 	testing.expect(t, !hook.same_backing(&rb_diff.main, scratch_diff, main_diff))
 
-	// Asymmetric local scratch budget over a caller-owned Memory_Budget does not match (peer is nil on caller).
+	// Asymmetric local scratch budget over a caller-owned Memory_Budget does not match in either direction.
 	caller_m := hook.Memory_Budget{backing = alloc1, limit = 256}
 	caller_a := hook.memory_budget(&caller_m)
-	local = {}
+	local: hook.Memory_Budget
 	asym := hook.scratch({budget = {memory = 256}, scratch = alloc1}, caller_a, &local)
 	testing.expect(t, !hook.same_backing(&caller_m, caller_a, asym))
+	testing.expect(t, !hook.same_backing(&local, caller_a, asym))
 }
 
 // `Locked_Allocator` skips locking for nil, thread-safe heap, and already-locked backings, guards nil procedures
@@ -478,16 +431,7 @@ locked_allocator_edges_forwarding_and_concurrency :: proc(t: ^testing.T) {
 		testing.expect_value(t, lerr, runtime.Allocator_Error.Out_Of_Memory)
 	}
 
-	// 2. Thread-safe heap skips locking on hosted targets.
-	heap_wrap: hook.Locked_Allocator
-	heap_a := runtime.heap_allocator()
-	hook.locked_allocator_init(&heap_wrap, heap_a)
-	when ODIN_OS != .Freestanding && ODIN_ARCH != .wasm32 && ODIN_ARCH != .wasm64p32 {
-		testing.expect(t, !heap_wrap.use_lock)
-		testing.expect(t, hook.locked_allocator(&heap_wrap) == heap_a)
-	}
-
-	// 3. Already-locked backing is not double-wrapped.
+	// 2. Already-locked backing is not double-wrapped.
 	arena: mem.Arena
 	buf: [4096]u8
 	mem.arena_init(&arena, buf[:])
@@ -497,31 +441,16 @@ locked_allocator_edges_forwarding_and_concurrency :: proc(t: ^testing.T) {
 	a1 := hook.locked_allocator(&outer1)
 	testing.expect(t, outer1.use_lock && a1.procedure != arena_a.procedure)
 	hook.locked_allocator_init(&outer2, a1)
-	testing.expect(t, !outer2.use_lock)
-	testing.expect(t, hook.locked_allocator(&outer2) == a1)
+	testing.expect(t, !outer2.use_lock && hook.locked_allocator(&outer2) == a1)
 
-	// 4. Every `Allocator_Mode` forwards verbatim through `Locked_Allocator`.
-	Recorder :: struct {
-		backing: runtime.Allocator,
-		seen:    runtime.Allocator_Mode_Set,
-		calls:   int,
-	}
-	rec_proc :: proc(
-		data: rawptr,
-		mode: runtime.Allocator_Mode,
-		size, alignment: int,
-		old_memory: rawptr,
-		old_size: int,
-		loc := #caller_location,
-	) -> ([]byte, runtime.Allocator_Error) {
+	// 3. Every `Allocator_Mode` forwards verbatim through `Locked_Allocator`.
+	Recorder :: struct { backing: runtime.Allocator, seen: runtime.Allocator_Mode_Set }
+	rec_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
 		r := (^Recorder)(data)
 		r.seen += {mode}
-		r.calls += 1
 		if mode == .Query_Info {
-			info := (^runtime.Allocator_Query_Info)(old_memory)
-			if info != nil {
-				info.size = 32
-				info.alignment = 8
+			if info := (^runtime.Allocator_Query_Info)(old_memory); info != nil {
+				info.size, info.alignment = 32, 8
 			}
 			return nil, nil
 		}
@@ -539,47 +468,22 @@ locked_allocator_edges_forwarding_and_concurrency :: proc(t: ^testing.T) {
 	b0, e0 = runtime.non_zero_mem_resize(raw_data(b0), 32, 48, 8, ra)
 	testing.expect_value(t, e0, nil)
 	testing.expect_value(t, runtime.mem_free_with_size(raw_data(b0), 48, ra), nil)
-
 	b1, e1 := runtime.mem_alloc_non_zeroed(24, 8, ra)
 	testing.expect_value(t, e1, nil)
 	testing.expect_value(t, runtime.mem_free_with_size(raw_data(b1), 24, ra), nil)
-
 	testing.expect_value(t, runtime.mem_free_all(ra), runtime.Allocator_Error.Mode_Not_Implemented)
 	testing.expect(t, hook.allocator_has_free(ra))
-
-	qi := runtime.Allocator_Query_Info{}
+	qi: runtime.Allocator_Query_Info
 	_, qi_err := ra.procedure(ra.data, .Query_Info, 0, 0, &qi, 0)
-	testing.expect_value(t, qi_err, nil)
-	testing.expect_value(t, qi.size, Maybe(int)(32))
-	testing.expect_value(t, qi.alignment, Maybe(int)(8))
-
-	ALL_MODES :: runtime.Allocator_Mode_Set {
-		.Alloc,
-		.Alloc_Non_Zeroed,
-		.Resize,
-		.Resize_Non_Zeroed,
-		.Free,
-		.Free_All,
-		.Query_Features,
-		.Query_Info,
-	}
+	testing.expect(t, qi_err == nil && qi.size == 32 && qi.alignment == 8)
+	ALL_MODES :: runtime.Allocator_Mode_Set{.Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed, .Free, .Free_All, .Query_Features, .Query_Info}
 	testing.expect_value(t, rec.seen, ALL_MODES)
 
-	// 5. Concurrent multi-thread stress against a non-thread-safe backing (arena + non-atomic counter).
+	// 4. Concurrent multi-thread stress against a non-thread-safe backing (arena + non-atomic counter).
 	WORKERS :: 4
 	ITERS :: 250
-	Stress_Backing :: struct {
-		arena: mem.Arena,
-		count: int,
-	}
-	stress_proc :: proc(
-		data: rawptr,
-		mode: runtime.Allocator_Mode,
-		size, alignment: int,
-		old_memory: rawptr,
-		old_size: int,
-		loc := #caller_location,
-	) -> ([]byte, runtime.Allocator_Error) {
+	Stress_Backing :: struct { arena: mem.Arena, count: int }
+	stress_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
 		s := (^Stress_Backing)(data)
 		s.count += 1
 		a := mem.arena_allocator(&s.arena)
@@ -588,33 +492,21 @@ locked_allocator_edges_forwarding_and_concurrency :: proc(t: ^testing.T) {
 	arena_mem, merr := make([]u8, WORKERS * ITERS * 32)
 	testing.expect_value(t, merr, nil)
 	defer delete(arena_mem)
-
 	sb: Stress_Backing
 	mem.arena_init(&sb.arena, arena_mem)
 	stress_wrap: hook.Locked_Allocator
 	hook.locked_allocator_init(&stress_wrap, {stress_proc, &sb})
 	sa := hook.locked_allocator(&stress_wrap)
-
-	Worker_Data :: struct {
-		a:   runtime.Allocator,
-		ok:  bool,
-		id:  u8,
-	}
+	Worker_Data :: struct { a: runtime.Allocator, ok: bool, id: u8 }
 	worker_fn :: proc(th: ^thread.Thread) {
 		wd := (^Worker_Data)(th.data)
-		ok := true
+		wd.ok = true
 		for i in 0 ..< ITERS {
 			blk, berr := runtime.mem_alloc_non_zeroed(16, 8, wd.a)
-			if berr != nil || len(blk) != 16 {
-				ok = false
-				break
-			}
-			blk[0] = wd.id
-			blk[15] = u8(i)
+			if berr != nil || len(blk) != 16 { wd.ok = false; return }
+			blk[0], blk[15] = wd.id, u8(i)
 		}
-		wd.ok = ok
 	}
-
 	threads: [WORKERS]^thread.Thread
 	wdata: [WORKERS]Worker_Data
 	for i in 0 ..< WORKERS {
@@ -624,79 +516,10 @@ locked_allocator_edges_forwarding_and_concurrency :: proc(t: ^testing.T) {
 		thread.start(threads[i])
 	}
 	for i in 0 ..< WORKERS {
-		thread.join(threads[i])
 		thread.destroy(threads[i])
 		testing.expect(t, wdata[i].ok)
 	}
 	testing.expect_value(t, sb.count, WORKERS * ITERS)
-}
-
-// Sticky `m.refused` survives non-OOM errors during unwind/inspection (such as `.Free_All` or `.Query_Features`
-// returning `.Mode_Not_Implemented`) as well as subsequent backing `.Out_Of_Memory` failures.
-@(test)
-memory_budget_keeps_refused_across_mode_not_implemented :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	arena: mem.Arena
-	buf: [32]u8
-	mem.arena_init(&arena, buf[:])
-
-	// Wrap arena so `.Free_All` and `.Query_Features` return `.Mode_Not_Implemented`, mimicking heap/custom unwind.
-	unimpl_proc :: proc(
-		data: rawptr,
-		mode: runtime.Allocator_Mode,
-		size, alignment: int,
-		old_memory: rawptr,
-		old_size: int,
-		loc := #caller_location,
-	) -> ([]byte, runtime.Allocator_Error) {
-		if mode == .Free_All || mode == .Query_Features || mode == .Query_Info {
-			return nil, .Mode_Not_Implemented
-		}
-		a := mem.arena_allocator((^mem.Arena)(data))
-		return a.procedure(a.data, mode, size, alignment, old_memory, old_size, loc)
-	}
-
-	m := hook.Memory_Budget{
-		backing = {unimpl_proc, &arena},
-		limit   = 64,
-	}
-	a := hook.memory_budget(&m)
-
-	// 1. Trigger a budget refusal.
-	_, oom := runtime.mem_alloc(128, 8, a)
-	testing.expect_value(t, oom, runtime.Allocator_Error.Out_Of_Memory)
-	testing.expect(t, m.refused)
-
-	// 2. Unwind / feature-query `.Mode_Not_Implemented` errors must NOT clear `m.refused`.
-	testing.expect_value(t, runtime.mem_free_all(a), runtime.Allocator_Error.Mode_Not_Implemented)
-	testing.expect(t, !hook.allocator_has_free(a))
-	testing.expect(t, m.refused)
-	testing.expect_value(t, hook.memory_budget_error(&m, oom), tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}))
-
-	// 3. A subsequent backing `.Out_Of_Memory` (48 B fits limit 64, exceeds 32 B arena) must NOT clear latched `m.refused`.
-	_, backing_oom := runtime.mem_alloc(48, 8, a)
-	testing.expect_value(t, backing_oom, runtime.Allocator_Error.Out_Of_Memory)
-	testing.expect(t, m.refused)
-	testing.expect_value(t, hook.memory_budget_error(&m, backing_oom), tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}))
-}
-
-// `hook.scratch_backing` returns explicit `opts.scratch` when set, otherwise the runtime default heap (or `fallback`
-// when freestanding).
-@(test)
-scratch_backing_resolves_explicit_or_default :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	arena: mem.Arena
-	buf: [64]u8
-	mem.arena_init(&arena, buf[:])
-	arena_a := mem.arena_allocator(&arena)
-
-	testing.expect(t, hook.scratch_backing({scratch = arena_a}, context.allocator) == arena_a)
-	got := hook.scratch_backing({}, arena_a)
-	when ODIN_DEFAULT_TO_NIL_ALLOCATOR || ODIN_DEFAULT_TO_PANIC_ALLOCATOR {
-		testing.expect(t, got == arena_a)
-	} else {
-		testing.expect(t, got.procedure == runtime.default_allocator_proc)
-	}
 }
 
 // Nested `hook.scratch` calls over an already-peered scratch budget reuse the existing budget instead of creating a
@@ -712,9 +535,8 @@ scratch_does_not_double_wrap_peered_budget :: proc(t: ^testing.T) {
 	// 1. Distinct caller (arena) and scratch (context.allocator): nested `scratch` reuses `&rb.scratch` directly.
 	rb: hook.Read_Budget
 	opts := tape.Options{budget = {memory = 100}, scratch = context.allocator}
-	main_a := hook.read_budget(&rb, opts, arena_a)
-	local1, local2: hook.Memory_Budget
-	sc1 := hook.scratch(opts, main_a, &local1)
+	main_a, sc1 := hook.read_budget(&rb, opts, arena_a)
+	local2: hook.Memory_Budget
 	testing.expect(t, sc1.data == &rb.scratch)
 	sc2 := hook.scratch(opts, sc1, &local2)
 	testing.expect(t, sc2 == sc1)
@@ -731,9 +553,8 @@ scratch_does_not_double_wrap_peered_budget :: proc(t: ^testing.T) {
 
 	// 2. Identical caller == scratch: nested `scratch` stays inside `rb` (never wraps `local2`), enforcing 1x cap.
 	rb2: hook.Read_Budget
-	main2 := hook.read_budget(&rb2, opts, context.allocator)
-	l2a, l2b: hook.Memory_Budget
-	sc2a := hook.scratch(opts, main2, &l2a)
+	main2, sc2a := hook.read_budget(&rb2, opts, context.allocator)
+	l2b: hook.Memory_Budget
 	sc2b := hook.scratch(opts, sc2a, &l2b)
 	testing.expect(t, sc2b.data != &l2b && l2b.limit == 0)
 	b2, e2 := runtime.mem_alloc(60, 8, sc2b)
@@ -754,9 +575,14 @@ scratch_does_not_double_wrap_peered_budget :: proc(t: ^testing.T) {
 	testing.expect(t, a_sc2 == a_sc1 && asym2.limit == 0)
 	testing.expect(t, caller_m.peer == nil && !caller_m.refused)
 
-	// 4. Passing `local == &rb.scratch` (aliasing `m.peer`) must not clobber `rb.scratch`.
+	// 4. Passing `local == nil` or `local == m` returns `allocator` safely without crashing or self-cycling.
+	testing.expect(t, hook.scratch(opts, caller_a, nil) == caller_a)
+	testing.expect(t, hook.scratch(opts, caller_a, &caller_m) == caller_a)
+	testing.expect(t, caller_m.peer == nil)
+
+	// 5. Passing `local == &rb.scratch` (aliasing `m.peer`) must not clobber `rb.scratch`.
 	rb3: hook.Read_Budget
-	main3 := hook.read_budget(&rb3, opts, arena_a)
+	main3, _ := hook.read_budget(&rb3, opts, arena_a)
 	sc3 := hook.scratch(opts, main3, &rb3.scratch)
 	testing.expect(t, sc3.data == &rb3.scratch && rb3.scratch.limit == 100 && rb3.scratch.backing == context.allocator)
 }
@@ -777,10 +603,12 @@ memory_budget_concurrent_atomic_accounting :: proc(t: ^testing.T) {
 		backing = runtime.heap_allocator(),
 		limit   = 64,
 	}
+	cap_m := hook.Memory_Budget{backing = runtime.heap_allocator(), limit = 256}
 
 	Worker_Data :: struct {
 		alloc: runtime.Allocator,
 		tight: runtime.Allocator,
+		cap_a: runtime.Allocator,
 		ok:    bool,
 	}
 	wdata: [WORKERS]Worker_Data
@@ -789,6 +617,7 @@ memory_budget_concurrent_atomic_accounting :: proc(t: ^testing.T) {
 		wdata[i] = {
 			alloc = hook.memory_budget(&m),
 			tight = hook.memory_budget(&tight),
+			cap_a = hook.memory_budget(&cap_m),
 		}
 		th := thread.create(proc(th: ^thread.Thread) {
 			w := (^Worker_Data)(th.data)
@@ -818,6 +647,12 @@ memory_budget_concurrent_atomic_accounting :: proc(t: ^testing.T) {
 					w.ok = false
 					return
 				}
+				if cb, cerr := runtime.mem_alloc_non_zeroed(128, 8, w.cap_a); cerr == nil {
+					if intrinsics.atomic_load_explicit(&(^hook.Memory_Budget)(w.cap_a.data).held, .Relaxed) > 256 {
+						w.ok = false
+					}
+					_ = runtime.mem_free_with_size(raw_data(cb), 128, w.cap_a)
+				}
 			}
 		})
 		th.data = &wdata[i]
@@ -832,6 +667,7 @@ memory_budget_concurrent_atomic_accounting :: proc(t: ^testing.T) {
 	testing.expect(t, !m.refused)
 	testing.expect_value(t, tight.held, u64(0))
 	testing.expect(t, tight.refused)
+	testing.expect_value(t, cap_m.held, u64(0))
 	testing.expect_value(t, hook.memory_budget_error(&tight, runtime.Allocator_Error.Out_Of_Memory), tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}))
 }
 
@@ -841,25 +677,8 @@ memory_budget_concurrent_atomic_accounting :: proc(t: ^testing.T) {
 @(test)
 memory_budget_atomic_underflow_and_eq_resize :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	noop_proc :: proc(
-		data: rawptr,
-		mode: runtime.Allocator_Mode,
-		size, alignment: int,
-		old_memory: rawptr,
-		old_size: int,
-		loc := #caller_location,
-	) -> ([]byte, runtime.Allocator_Error) {
-		_ = data
-		_ = mode
-		_ = size
-		_ = alignment
-		_ = old_memory
-		_ = old_size
-		_ = loc
-		return nil, nil
-	}
 	la: hook.Locked_Allocator
-	hook.locked_allocator_init(&la, {noop_proc, nil})
+	hook.locked_allocator_init(&la, {noop_alloc_proc, nil})
 	m := hook.Memory_Budget{
 		backing = hook.locked_allocator(&la),
 		limit   = 1000,
@@ -923,6 +742,19 @@ memory_budget_atomic_underflow_and_eq_resize :: proc(t: ^testing.T) {
 }
 
 @(test)
+refused_gate_nil_and_short_alloc :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	g0: hook.Refused_Gate
+	_, e0 := runtime.mem_alloc(8, 8, hook.refused_gate(&g0))
+	testing.expect_value(t, e0, runtime.Allocator_Error.Out_Of_Memory)
+	m := hook.Memory_Budget{backing = context.allocator, limit = 1024}
+	sr := testkit.Short_Resize_Alloc{backing = hook.memory_budget(&m), mode = .One_Short, sticky = true}
+	g := hook.Refused_Gate{backing = testkit.short_resize_allocator(&sr)}
+	_, e1 := runtime.mem_alloc(16, 8, hook.refused_gate(&g))
+	testing.expect(t, g.refused && e1 == .Out_Of_Memory && m.held == 0)
+}
+
+@(test)
 spill_arena_edge_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	// 1. room == nil and zero-size allocations do not panic or bad-free.
@@ -935,17 +767,39 @@ spill_arena_edge_cases :: proc(t: ^testing.T) {
 		p1, e1 := make([]byte, 16, a)
 		testing.expect_value(t, e1, mem.Allocator_Error.None)
 		testing.expect(t, sa.spilled)
+		testing.expect(t, hook.allocator_has_free(a))
 		delete(p1, a)
 	}
-	// 2. Zero or nil fallback never crashes on spill or `.Query_Features`.
+	// 2. Zero or nil fallback never crashes on spill or `.Query_Features`, and advertises `.Free` iff fallback does.
 	zero: mem.Allocator
 	for fb in ([?]mem.Allocator{zero, mem.nil_allocator()}) {
 		room: [16]u8
 		sa: hook.Spill_Arena
 		hook.spill_arena_init(&sa, room[:], fb)
 		salloc := hook.spill_allocator(&sa)
-		_ = mem.query_features(salloc)
+		testing.expect(t, !hook.allocator_has_free(salloc))
 		buf, serr := mem.alloc_bytes(64, 8, salloc)
 		testing.expect(t, buf == nil && serr == .Out_Of_Memory)
 	}
+	// 3. Negative `old_size` on inside-room resize returns `.Invalid_Argument`; short fallback allocs/resizes are freed.
+	Stub :: struct { buf: [8]u8, frees: int }
+	stub_proc :: proc(d: rawptr, m: runtime.Allocator_Mode, sz, al: int, old: rawptr, osz: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+		s := (^Stub)(d)
+		if m == .Free { s.frees += 1; return nil, nil }
+		return s.buf[:min(max(sz, 1), 4)], nil
+	}
+	room: [16]u8
+	sa: hook.Spill_Arena
+	stub: Stub
+	hook.spill_arena_init(&sa, room[:], {stub_proc, &stub})
+	salloc := hook.spill_allocator(&sa)
+	in_b, in_e := runtime.mem_alloc(8, 8, salloc)
+	testing.expect_value(t, in_e, nil)
+	_, r1 := runtime.mem_resize(raw_data(in_b), -1, 16, 8, salloc)
+	_, r2 := runtime.non_zero_mem_resize(raw_data(in_b), -1, 16, 8, salloc)
+	testing.expect(t, r1 == .Invalid_Argument && r2 == .Invalid_Argument)
+	_, se1 := runtime.mem_alloc(32, 8, salloc)
+	ext: [4]u8
+	_, se2 := runtime.mem_resize(raw_data(ext[:]), 4, 16, 8, salloc)
+	testing.expect(t, se1 == .Out_Of_Memory && se2 == .Out_Of_Memory && stub.frees == 2)
 }

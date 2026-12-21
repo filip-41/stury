@@ -47,7 +47,7 @@ MAX_BLOCK_SIZE :: 128 * 1024 // RFC 8878 §3.1.1.2.3
 
 // Persistent per-frame decompression state shared across blocks within one Zstandard frame.
 // Allocated on the caller's allocator so stack usage stays tiny.
-// FSE entry tables sit at fixed 64-byte-aligned offsets `< 4096` from `st`; `huf` sits last
+// FSE entry tables sit at fixed 64-byte-multiple offsets `< 4096` relative to `st`; `huf` sits last
 // because it is only touched in `decode_literals`.
 @(private)
 Frame_State :: struct {
@@ -69,18 +69,22 @@ Frame_State :: struct {
 @(private)
 frame_state_reset :: proc "contextless" (st: ^Frame_State, dict: ^Dictionary = nil) {
 	st.dict_content = dict.content if dict != nil else nil
-	if dict != nil && dict.has_tables {
-		st.huf = dict.huf
-		st.ll_entries = dict.ll_entries
-		st.of_entries = dict.of_entries
-		st.ml_entries = dict.ml_entries
-		st.ll_log = dict.ll_log
-		st.of_log = dict.of_log
-		st.ml_log = dict.ml_log
-		st.rep = dict.rep
+	if dict != nil && dict.tables != nil {
+		t := dict_tables(dict)
+		st.huf.log = t.huf.log
+		if t.huf.log != 0 {
+			intrinsics.mem_copy_non_overlapping(raw_data(st.huf.entries[:]), raw_data(t.huf.entries[:]), (1 << uint(t.huf.log)) * size_of(t.huf.entries[0]))
+		}
+		intrinsics.mem_copy_non_overlapping(raw_data(st.ll_entries[:]), raw_data(t.ll_entries[:]), (1 << uint(t.ll_log)) * size_of(FSE_Entry))
+		intrinsics.mem_copy_non_overlapping(raw_data(st.of_entries[:]), raw_data(t.of_entries[:]), (1 << uint(t.of_log)) * size_of(FSE_Entry))
+		intrinsics.mem_copy_non_overlapping(raw_data(st.ml_entries[:]), raw_data(t.ml_entries[:]), (1 << uint(t.ml_log)) * size_of(FSE_Entry))
+		st.ll_log = t.ll_log
+		st.of_log = t.of_log
+		st.ml_log = t.ml_log
+		st.rep = t.rep
 		return
 	}
-	st.huf.ready = false
+	st.huf.log = 0
 	st.ll_log = -1
 	st.of_log = -1
 	st.ml_log = -1
@@ -137,27 +141,29 @@ grow_out :: #force_no_inline proc(
 	out: ^[dynamic]u8,
 	dst_pos: int,
 	need_extra: int,
-	has_limit: bool,
 	max_total: u64,
+	slack := true,
+	min_floor := true,
 ) -> (base: [^]u8, out_cap: int, ok: bool) {
 	if need_extra > max(int) - dst_pos {
 		return nil, 0, false
 	}
 	min_need := dst_pos + need_extra
-	slack_need := min_need + 16 if min_need <= max(int) - 16 else min_need
+	pad := 16 if slack else 0
+	slack_need := min_need + pad if min_need <= max(int) - pad else min_need
 	(^runtime.Raw_Dynamic_Array)(out).len = dst_pos
 
 	cur_cap := cap(out^)
-	target := max(slack_need, 4096)
+	target := max(slack_need, 4096) if min_floor else slack_need
 	if cur_cap > 0 {
 		doubled := cur_cap * 2 if cur_cap <= max(int) / 2 else max(int)
 		if doubled > target {
 			target = doubled
 		}
 	}
-	if has_limit {
-		lim := int(min(max_total, u64(max(int))))
-		lim_slack := lim + 16 if lim <= max(int) - 16 else lim
+	if max_total < u64(max(int)) {
+		lim := int(max_total)
+		lim_slack := lim + pad if lim <= max(int) - pad else lim
 		if target > lim_slack {
 			target = max(slack_need, lim_slack)
 		}
@@ -171,19 +177,20 @@ grow_out :: #force_no_inline proc(
 // Cold fallback for overlapping matches with `offset < 16` or copies near the end of buffer capacity.
 // Preconditions: `off >= 1`, `n >= 1`, `dst == src + off`, and `[src, dst + n)` is valid.
 @(private = "file")
-copy_match_slow :: #force_no_inline proc "contextless" (dst, src: [^]u8, off, n: int) #no_bounds_check {
-	if off >= n {
+copy_match_slow :: #force_no_inline proc "contextless" (dst, src: [^]u8, off: u64, n: int) #no_bounds_check {
+	if off >= u64(n) {
 		intrinsics.mem_copy_non_overlapping(dst, src, n)
 		return
 	}
-	if off == 1 {
+	off_i := int(off)
+	if off_i == 1 {
 		runtime.memset(dst, i32(src[0]), n)
 		return
 	}
-	// Copy initial period (`dst == src + off`, so `[src, src + off)` and `[dst, dst + off)` are disjoint),
+	// Copy initial period (`dst == src + off_i`, so `[src, src + off_i)` and `[dst, dst + off_i)` are disjoint),
 	// then double with non-overlapping copies so large low-offset runs stay fast.
-	intrinsics.mem_copy_non_overlapping(dst, src, off)
-	copied := off
+	intrinsics.mem_copy_non_overlapping(dst, src, off_i)
+	copied := off_i
 	for copied < n {
 		step := min(copied, n - copied)
 		intrinsics.mem_copy_non_overlapping(dst[copied:], dst, step)
@@ -219,13 +226,7 @@ copy_from_dict :: #force_no_inline proc "contextless" (
 	from_dict := min(ml_i, int(dict_back))
 	intrinsics.mem_copy_non_overlapping(dst_base[dst_pos:], raw_data(dict_content)[dict_idx:], from_dict)
 	if from_dict < ml_i {
-		rem := ml_i - from_dict
-		// Guard against `int(offset)` wrap on 32-bit targets: when `offset >= rem`, the remainder cannot overlap.
-		if offset >= u64(rem) {
-			intrinsics.mem_copy_non_overlapping(dst_base[dst_pos + from_dict:], dst_base[frame_start:], rem)
-		} else {
-			copy_match_slow(dst_base[dst_pos + from_dict:], dst_base[frame_start:], int(offset), rem)
-		}
+		copy_match_slow(dst_base[dst_pos + from_dict:], dst_base[frame_start:], offset, ml_i - from_dict)
 	}
 	return true
 }
@@ -240,7 +241,14 @@ Block_Exec_Ctx :: struct {
 	max_block_out: int,
 	eff_end:       u64,
 	max_total_out: u64,
-	has_limit:     bool,
+}
+
+@(private = "file", require_results)
+block_or_limit_error :: #force_no_inline proc "contextless" (ctx: ^Block_Exec_Ctx, dst_pos: int, add: u64) -> Error {
+	if u64(dst_pos - ctx.block_start) + add > u64(ctx.max_block_out) {
+		return .Malformed_Block
+	}
+	return .Output_Limit_Exceeded
 }
 
 // Appends remaining literals at `dst_pos`, checking block/total output limits, growing `out` if needed,
@@ -255,15 +263,12 @@ append_literals_tail :: #force_no_inline proc(
 	if lit_rem > 0 {
 		rem_u := u64(lit_rem)
 		if rem_u > ctx.eff_end || u64(dst_pos) > ctx.eff_end - rem_u {
-			if (dst_pos - ctx.block_start) + lit_rem > ctx.max_block_out {
-				return .Malformed_Block
-			}
-			return .Output_Limit_Exceeded
+			return block_or_limit_error(ctx, dst_pos, rem_u)
 		}
 		dst_base := raw_data(ctx.out^)
 		if lit_rem > cap(ctx.out^) - dst_pos {
 			ok: bool
-			dst_base, _, ok = grow_out(ctx.out, dst_pos, lit_rem, ctx.has_limit, ctx.max_total_out)
+			dst_base, _, ok = grow_out(ctx.out, dst_pos, lit_rem, ctx.max_total_out)
 			if !ok {
 				return .Out_Of_Memory
 			}
@@ -385,13 +390,10 @@ execute_sequences :: #force_no_inline proc(
 		add_bytes := ll + ml
 		if add_bytes > u64(eff_cap - dst_pos) {
 			if add_bytes > ctx.eff_end || u64(dst_pos) > ctx.eff_end - add_bytes {
-				if u64(dst_pos - ctx.block_start) + add_bytes > u64(ctx.max_block_out) {
-					return .Malformed_Block
-				}
-				return .Output_Limit_Exceeded
+				return block_or_limit_error(ctx, dst_pos, add_bytes)
 			}
 			ok: bool
-			dst_base, dst_cap, ok = grow_out(ctx.out, dst_pos, int(add_bytes), ctx.has_limit, ctx.max_total_out)
+			dst_base, dst_cap, ok = grow_out(ctx.out, dst_pos, int(add_bytes), ctx.max_total_out)
 			if !ok {
 				return .Out_Of_Memory
 			}
@@ -464,7 +466,7 @@ execute_sequences :: #force_no_inline proc(
 						}
 					}
 				} else {
-					copy_match_slow(dst, src, off_i, ml_i)
+					copy_match_slow(dst, src, u64(off_i), ml_i)
 				}
 			} else {
 				if off_i >= 8 && dst_cap - dst_pos >= ml_i + 8 && ml_i <= 32 {
@@ -479,7 +481,7 @@ execute_sequences :: #force_no_inline proc(
 					intrinsics.unaligned_store((^u64)(dst), w)
 					intrinsics.unaligned_store((^u64)(dst[8:]), w)
 				} else {
-					copy_match_slow(dst, src, off_i, ml_i)
+					copy_match_slow(dst, src, u64(off_i), ml_i)
 				}
 			}
 		}
@@ -507,7 +509,6 @@ decode_compressed_block :: #force_no_inline proc(
 	frame_start: int,
 	window_size: u64,
 	max_block_out: int,
-	has_limit: bool,
 	max_total_out: u64,
 ) -> Error #no_bounds_check {
 	literals, pos, lerr := decode_literals(st, block, max_block_out)
@@ -535,10 +536,7 @@ decode_compressed_block :: #force_no_inline proc(
 	}
 
 	block_start := len(out^)
-	eff_end := u64(block_start) + u64(max_block_out)
-	if has_limit && max_total_out < eff_end {
-		eff_end = max_total_out
-	}
+	eff_end := min(u64(block_start) + u64(max_block_out), max_total_out)
 	ctx := Block_Exec_Ctx{
 		out           = out,
 		frame_start   = frame_start,
@@ -547,7 +545,6 @@ decode_compressed_block :: #force_no_inline proc(
 		max_block_out = max_block_out,
 		eff_end       = eff_end,
 		max_total_out = max_total_out,
-		has_limit     = has_limit,
 	}
 
 	if num_seqs == 0 {

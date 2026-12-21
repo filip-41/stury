@@ -5,7 +5,7 @@ import "stury:lib/core/bstury"
 // `.bstury` canonical binary container facade.
 //
 // A `.bstury` file stores one or more `tape.Document` values losslessly in a self-contained binary
-// container. Loaded documents use `bstury.FORMAT` and work directly with `write`, `find`, `diff`,
+// container. Loaded documents use `bstury.as()` (`SPEC_FORMATS[.Bstury]`) and work directly with `write`, `find`, `diff`,
 // `edit`, `check`, and all query frontends without needing the origin parser.
 
 Bstury_Spec        :: bstury.Spec

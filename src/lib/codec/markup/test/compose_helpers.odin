@@ -75,6 +75,25 @@ mm_decode         :: mt.decode_markup
 mm_room           :: mt.room_markup
 
 // Scans a markup element starting at `tag_lo` (`src[tag_lo] == '<'`).
+@(private = "file")
+mm_skip_tag_end :: proc "contextless" (src: []u8, pos: u64) -> u64 {
+	n := u64(len(src))
+	p := pos
+	in_q: u8 = 0
+	for p < n {
+		c := src[p]
+		if in_q != 0 {
+			if c == in_q { in_q = 0 }
+		} else if c == '"' || c == '\'' {
+			in_q = c
+		} else if c == '>' {
+			break
+		}
+		p += 1
+	}
+	return p
+}
+
 mm_scan_element_at :: proc "contextless" (src: []u8, tag_lo: u64, is_html: bool) -> markup.Element {
 	n := u64(len(src))
 	if tag_lo >= n || src[tag_lo] != '<' {
@@ -85,25 +104,7 @@ mm_scan_element_at :: proc "contextless" (src: []u8, tag_lo: u64, is_html: bool)
 		name_hi += 1
 	}
 	tag_name := string(src[tag_lo + 1 : name_hi])
-	pos := name_hi
-	in_q: u8 = 0
-	for pos < n {
-		c := src[pos]
-		if in_q != 0 {
-			if c == in_q { in_q = 0 }
-			pos += 1
-			continue
-		}
-		if c == '"' || c == '\'' {
-			in_q = c
-			pos += 1
-			continue
-		}
-		if c == '>' {
-			break
-		}
-		pos += 1
-	}
+	pos := mm_skip_tag_end(src, name_hi)
 	if pos >= n {
 		return {}
 	}
@@ -165,19 +166,7 @@ mm_scan_element_at :: proc "contextless" (src: []u8, tag_lo: u64, is_html: bool)
 			oname_hi += 1
 		}
 		oname := string(src[oname_lo:oname_hi])
-		gt := oname_hi
-		q: u8 = 0
-		for gt < n {
-			c := src[gt]
-			if q != 0 {
-				if c == q { q = 0 }
-				gt += 1
-				continue
-			}
-			if c == '"' || c == '\'' { q = c; gt += 1; continue }
-			if c == '>' { break }
-			gt += 1
-		}
+		gt := mm_skip_tag_end(src, oname_hi)
 		self_c := gt > oname_hi && gt < n && src[gt - 1] == '/'
 		if !self_c && !(is_html && mm_is_void_html(oname)) {
 			match := mm_name_eq_ci(oname, tag_name) if is_html else oname == tag_name
@@ -534,6 +523,20 @@ mm_spell_attr_val :: proc(_: rawptr, val: string, quote: u8, out: ^[dynamic]u8) 
 	return nil
 }
 
+mm_spell_member :: proc(ov: ^edit.Overlay, key: string, h: edit.Handle, base_val: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
+	if key == tape.TEXT_KEY {
+		return mm_spell_content(nil, ov, h, base_val, out)
+	}
+	append(out, '<') or_return
+	append(out, key) or_return
+	append(out, '>') or_return
+	mm_spell_content(nil, ov, h, base_val, out) or_return
+	append(out, "</") or_return
+	append(out, key) or_return
+	append(out, '>') or_return
+	return nil
+}
+
 mm_spell_content :: proc(_: rawptr, ov: ^edit.Overlay, h: edit.Handle, base_node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
 	if h != edit.NO_HANDLE {
 		n, ok := edit.get_node(ov, h)
@@ -557,17 +560,7 @@ mm_spell_content :: proc(_: rawptr, ov: ^edit.Overlay, h: edit.Handle, base_node
 			case .Bytes:       append(out, ..n.val.raw) or_return
 			case .Object:
 				for m in n.members {
-					if m.key == tape.TEXT_KEY {
-						mm_spell_content(nil, ov, m.value, tape.NO_NODE, out) or_return
-					} else {
-						append(out, '<') or_return
-						append(out, m.key) or_return
-						append(out, '>') or_return
-						mm_spell_content(nil, ov, m.value, tape.NO_NODE, out) or_return
-						append(out, "</") or_return
-						append(out, m.key) or_return
-						append(out, '>') or_return
-					}
+					mm_spell_member(ov, m.key, m.value, tape.NO_NODE, out) or_return
 				}
 			case .Array:
 				return edit.refuse(.Nested_Markup_Array, "unexpected array in mm_spell_content")
@@ -580,17 +573,7 @@ mm_spell_content :: proc(_: rawptr, ov: ^edit.Overlay, h: edit.Handle, base_node
 		ms, oks := edit.effective_members(ov, h, ov.allocator) or_return
 		defer edit.destroy_effective_members(ms, oks, ov.allocator)
 		for m in ms {
-			if m.key == tape.TEXT_KEY {
-				mm_spell_content(nil, ov, m.handle, m.base_val, out) or_return
-			} else {
-				append(out, '<') or_return
-				append(out, m.key) or_return
-				append(out, '>') or_return
-				mm_spell_content(nil, ov, m.handle, m.base_val, out) or_return
-				append(out, "</") or_return
-				append(out, m.key) or_return
-				append(out, '>') or_return
-			}
+			mm_spell_member(ov, m.key, m.handle, m.base_val, out) or_return
 		}
 		return nil
 	}

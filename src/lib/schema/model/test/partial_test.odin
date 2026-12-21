@@ -8,7 +8,6 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 import "stury:lib/schema/model"
-import "stury:lib/schema/rules"
 import "stury:testkit/mock"
 import "stury:testkit/util"
 
@@ -309,7 +308,6 @@ partial_init_and_option_errors :: proc(t: ^testing.T) {
 	// `load_partial` with nil format/reads.
 	r_fmt := model.load_partial(&m, transmute([]u8)string(`{"a":1}`), nil, nil, &out)
 	testing.expect_value(t, r_fmt.status, model.Partial_Status.Error)
-	_ = rules.Value(nil)
 }
 
 // Minimal resumable piece walker over mock format text for testing `partial_feed_one`.
@@ -366,48 +364,35 @@ mock_piece_build :: proc(src: []u8, opts: tape.Options, a: runtime.Allocator) ->
 	return {}, err
 }
 
+@(private = "file")
+feed_partial_mismatch :: proc(t: ^testing.T, m: ^model.Model($T), p1, p2: string, opts := model.Load_Opts{}) -> (model.Partial_Result, model.Partial_Result, T) {
+	track: mem.Tracking_Allocator; mem.tracking_allocator_init(&track, context.allocator); defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+	out: T; st: model.Partial_Stream(T)
+	testing.expect_value(t, model.partial_init(&st, m, &out, opts = opts, allocator = alloc), nil)
+	wopts := tape.Options{budget = opts.budget, pieces = &st.core.pieces}
+	r1 := model.partial_feed_one(&st.core, transmute([]u8)p1, 0, false, &mock.FMT, wopts, model.Partial_Refusing_Hook, mock_piece_walk, mock_piece_build)
+	testing.expect_value(t, r1.status, model.Partial_Status.Partial)
+	other_fmt := mock.FMT
+	r2 := model.partial_feed_one(&st.core, transmute([]u8)p2, r1.at, true, &other_fmt, wopts, model.Partial_Refusing_Hook, mock_piece_walk, mock_piece_build)
+	model.error_destroy(r2.err, alloc)
+	testing.expect_value(t, r2.status, model.Partial_Status.Error)
+	model.destroy(&st)
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
+	return r1, r2, out
+}
+
 @(test)
 partial_stream_preserves_at_and_keep_on_error :: proc(t: ^testing.T) {
 	util.deadline(t)
-	Item :: struct {
-		a: i64,
-		b: i64,
-	}
-	reg: model.Registry
-	defer model.destroy(&reg)
-	m, cerr := model.compile(&reg, Item)
-	defer model.destroy(&m)
-	testing.expect_value(t, cerr, nil)
+	Item :: struct { a: i64, b: i64 }
+	m, cerr := model.compile(nil, Item); defer model.destroy(&m); testing.expect_value(t, cerr, nil)
 
 	// 1. Streaming path: piece 1 pauses with non-zero `at`/`keep`, piece 2 fails.
-	//    Error result must preserve the non-zero `at`/`keep` instead of returning (0, 0).
-	{
-		track: mem.Tracking_Allocator
-		mem.tracking_allocator_init(&track, context.allocator)
-		defer mem.tracking_allocator_destroy(&track)
-		alloc := mem.tracking_allocator(&track)
-
-		out: Item
-		st: model.Partial_Stream(Item)
-		testing.expect_value(t, model.partial_init(&st, &m, &out, allocator = alloc), nil)
-
-		p1 := transmute([]u8)string(`{"a":1,"b":`)
-		wopts := tape.Options{pieces = &st.core.pieces}
-		r1 := model.partial_feed_one(&st.core, p1, 0, false, &mock.FMT, wopts, model.Partial_Refusing_Hook, mock_piece_walk, mock_piece_build)
-		testing.expect_value(t, r1.status, model.Partial_Status.Partial)
-		testing.expect(t, r1.at > 0 && r1.keep > 0)
-
-		other_fmt := mock.FMT
-		r2 := model.partial_feed_one(&st.core, transmute([]u8)string(`"bad"}`), r1.at, true, &other_fmt, wopts, model.Partial_Refusing_Hook, mock_piece_walk, mock_piece_build)
-		model.error_destroy(r2.err, alloc)
-		testing.expect_value(t, r2.status, model.Partial_Status.Error)
-		testing.expect_value(t, r2.at, r1.at)
-		testing.expect_value(t, r2.keep, r1.keep)
-		testing.expect_value(t, out, Item{})
-
-		model.destroy(&st)
-		testing.expect_value(t, len(track.allocation_map), 0)
-	}
+	r1, r2, out := feed_partial_mismatch(t, &m, `{"a":1,"b":`, `"bad"}`)
+	testing.expect(t, r1.at > 0 && r1.keep > 0 && r2.at == r1.at && r2.keep == r1.keep)
+	testing.expect_value(t, out, Item{})
 
 	// 2. Fallback path (`dups = .Last`): piece 1 pauses, piece 2 fails on type mismatch.
 	{
@@ -415,7 +400,7 @@ partial_stream_preserves_at_and_keep_on_error :: proc(t: ^testing.T) {
 			a: i64,
 			b: i64 `model:"optional"`,
 		}
-		om, ocerr := model.compile(&reg, Opt_Item)
+		om, ocerr := model.compile(nil, Opt_Item)
 		defer model.destroy(&om)
 		testing.expect_value(t, ocerr, nil)
 
@@ -424,26 +409,41 @@ partial_stream_preserves_at_and_keep_on_error :: proc(t: ^testing.T) {
 		defer mem.tracking_allocator_destroy(&track)
 		alloc := mem.tracking_allocator(&track)
 
-		out: Opt_Item
+		out2: Opt_Item
 		st: model.Partial_Stream(Opt_Item)
-		testing.expect_value(t, model.partial_init(&st, &om, &out, opts = {dups = .Last}, allocator = alloc), nil)
+		testing.expect_value(t, model.partial_init(&st, &om, &out2, opts = {dups = .Last}, allocator = alloc), nil)
 
 		p1 := transmute([]u8)string(`{"a":1`)
 		wopts := tape.Options{dups = .Last, pieces = &st.core.pieces}
-		r1 := model.partial_feed_one(&st.core, p1, 0, false, &mock.FMT, wopts, model.Partial_Refusing_Hook, mock_piece_walk, mock_piece_build)
-		testing.expect_value(t, r1.status, model.Partial_Status.Partial)
-		testing.expect_value(t, r1.at, u64(len(p1)))
+		f1 := model.partial_feed_one(&st.core, p1, 0, false, &mock.FMT, wopts, model.Partial_Refusing_Hook, mock_piece_walk, mock_piece_build)
+		testing.expect_value(t, f1.status, model.Partial_Status.Partial)
+		testing.expect_value(t, f1.at, u64(len(p1)))
 
 		p2 := transmute([]u8)string(`,"b":"bad"}`)
-		r2 := model.partial_feed_one(&st.core, p2, r1.at, true, &mock.FMT, wopts, model.Partial_Refusing_Hook, mock_piece_walk, mock_piece_build)
-		model.error_destroy(r2.err, alloc)
-		testing.expect_value(t, r2.status, model.Partial_Status.Error)
-		testing.expect(t, r2.at > 0 && r2.keep > 0)
-		testing.expect_value(t, out, Opt_Item{})
-
+		f2 := model.partial_feed_one(&st.core, p2, f1.at, true, &mock.FMT, wopts, model.Partial_Refusing_Hook, mock_piece_walk, mock_piece_build)
+		model.error_destroy(f2.err, alloc)
+		testing.expect_value(t, f2.status, model.Partial_Status.Error)
+		testing.expect(t, f2.at > 0 && f2.keep > 0)
+		testing.expect_value(t, out2, Opt_Item{})
 		model.destroy(&st)
 		testing.expect_value(t, len(track.allocation_map), 0)
 	}
+
+	// C5: `Partial_Refusing_Hook` + `.First` succeeds via fallback; `Partial_Stream_Hook` + `.Refuse` returns `.Bad_Option`.
+	f_out: Item; fst: model.Partial_Stream(Item); testing.expect_value(t, model.partial_init(&fst, &m, &f_out, opts = {dups = .First}), nil); defer model.destroy(&fst)
+	fr := model.partial_feed_one(&fst.core, transmute([]u8)string(`{"a":1,"a":2,"b":3}`), 0, true, &mock.FMT, tape.Options{dups = .First, pieces = &fst.core.pieces}, model.Partial_Refusing_Hook, mock_piece_walk, mock_piece_build)
+	testing.expect(t, fr.status == .Complete && f_out.a == 1 && f_out.b == 3)
+	s_walk :: proc(src: []u8, opts: tape.Options, h: ^model.Partial_Stream_Hook, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) { return 0, nil, false }
+	s_out: Item; sst: model.Partial_Stream(Item); testing.expect_value(t, model.partial_init(&sst, &m, &s_out, opts = {dups = .Refuse}), nil); defer model.destroy(&sst)
+	sr := model.partial_feed_one(&sst.core, transmute([]u8)string(`{}`), 0, true, &mock.FMT, tape.Options{pieces = &sst.core.pieces}, model.Partial_Stream_Hook, s_walk, mock_piece_build)
+	s_me, s_ok := sr.err.(model.Model_Error); testing.expect(t, sr.status == .Error && s_ok && s_me.kind == .Bad_Option)
+
+	// C6: budgeted fallback enforces `opts.budget.memory` across feeds.
+	b_out: map[string]string; bm, bme := model.compile(nil, map[string]string); defer model.destroy(&bm); testing.expect_value(t, bme, nil)
+	bst: model.Partial_Stream(map[string]string); testing.expect_value(t, model.partial_init(&bst, &bm, &b_out, opts = {dups = .Last, budget = {memory = 64}}), nil); defer model.destroy(&bst)
+	br := model.partial_feed_one(&bst.core, transmute([]u8)string(`{"k":"` + "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789" + `"}`), 0, true, &mock.FMT, tape.Options{dups = .Last, budget = {memory = 64}, pieces = &bst.core.pieces}, model.Partial_Refusing_Hook, mock_piece_walk, mock_piece_build)
+	bte, _ := br.err.(tape.Error); bexc, bis_exc := bte.(tape.Exceeded)
+	testing.expect(t, br.status == .Error && bis_exc && bexc.kind == .Memory)
 }
 
 @(test)
@@ -462,34 +462,8 @@ partial_stream_rebind_rollback_under_memory_budget :: proc(t: ^testing.T) {
 
 	// 1. After piece 1 syncs (rebinding dynamic allocations in `out` to `caller_alloc`),
 	//    piece 2 fails via format mismatch; rollback must rebind back to `out_alloc` and free cleanly.
-	{
-		track: mem.Tracking_Allocator
-		mem.tracking_allocator_init(&track, context.allocator)
-		defer mem.tracking_allocator_destroy(&track)
-		alloc := mem.tracking_allocator(&track)
-
-		out: Payload
-		st: model.Partial_Stream(Payload)
-		testing.expect_value(t, model.partial_init(&st, &m, &out, opts = {budget = {memory = 64 << 10}}, allocator = alloc), nil)
-
-		p1 := transmute([]u8)string(`{"tags":["x","y"],"meta":{"k":"v"},"num":`)
-		wopts := tape.Options{budget = {memory = 64 << 10}, pieces = &st.core.pieces}
-		r1 := model.partial_feed_one(&st.core, p1, 0, false, &mock.FMT, wopts, model.Partial_Refusing_Hook, mock_piece_walk, mock_piece_build)
-		testing.expect_value(t, r1.status, model.Partial_Status.Partial)
-		testing.expect_value(t, len(out.tags), 2)
-		testing.expect_value(t, out.meta["k"], "v")
-
-		other_fmt := mock.FMT
-		r2 := model.partial_feed_one(&st.core, transmute([]u8)string(`42}`), r1.at, true, &other_fmt, wopts, model.Partial_Refusing_Hook, mock_piece_walk, mock_piece_build)
-		model.error_destroy(r2.err, alloc)
-		testing.expect_value(t, r2.status, model.Partial_Status.Error)
-		testing.expect_value(t, len(out.tags), 0)
-		testing.expect_value(t, len(out.meta), 0)
-
-		model.destroy(&st)
-		testing.expect_value(t, len(track.allocation_map), 0)
-		testing.expect_value(t, len(track.bad_free_array), 0)
-	}
+	_, _, out := feed_partial_mismatch(t, &m, `{"tags":["x","y"],"meta":{"k":"v"},"num":`, `42}`, {budget = {memory = 64 << 10}})
+	testing.expect(t, len(out.tags) == 0 && len(out.meta) == 0)
 
 	// 2. OOM during `partial_sync_stream_state` under memory budget must roll back with 0 leaks / bad frees.
 	for budget_allocs in 0 ..< 25 {
@@ -499,9 +473,9 @@ partial_stream_rebind_rollback_under_memory_budget :: proc(t: ^testing.T) {
 		fa := util.Failing{backing = mem.tracking_allocator(&track), fail_at = budget_allocs, sticky = true}
 		alloc := util.failing_allocator(&fa)
 
-		out: Payload
+		out2: Payload
 		st: model.Partial_Stream(Payload)
-		if ierr := model.partial_init(&st, &m, &out, opts = {budget = {memory = 64 << 10}}, allocator = alloc); ierr != nil {
+		if ierr := model.partial_init(&st, &m, &out2, opts = {budget = {memory = 64 << 10}}, allocator = alloc); ierr != nil {
 			model.error_destroy(ierr, alloc)
 			testing.expect_value(t, len(track.allocation_map), 0)
 			testing.expect_value(t, len(track.bad_free_array), 0)
@@ -513,7 +487,7 @@ partial_stream_rebind_rollback_under_memory_budget :: proc(t: ^testing.T) {
 		if r1.status == .Error {
 			model.error_destroy(r1.err, alloc)
 		} else if r1.status == .Partial {
-			model.free_value(&out, type_info_of(Payload), alloc)
+			model.free_value(&out2, type_info_of(Payload), alloc)
 		}
 		model.destroy(&st)
 		testing.expect_value(t, len(track.allocation_map), 0)

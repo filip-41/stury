@@ -2,6 +2,7 @@ package arrow
 
 import "base:runtime"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
 // Fast column-major flat-table demand projection for `scan` / `scan_with_stats`.
 
@@ -115,7 +116,7 @@ scan_fast_flat :: proc(
 	batch_starts: []i64,
 	name_spans: []Buf_Span,
 	demand: ^tape.Demand,
-	plan: Demand_Plan,
+	plan: build.Columnar_Demand_Plan,
 	opts: Options,
 	schema_tolerated: bool,
 	allocator: runtime.Allocator,
@@ -146,19 +147,10 @@ scan_fast_flat :: proc(
 	row_sp := ps.row_sp
 
 	sel_rows_i64 := max(plan.row_hi - plan.row_lo, 0)
-	if sel_rows_i64 > i64(max(int)) || info.num_rows > i64(max(int)) {
+	if info.num_rows > i64(max(int)) {
 		return {}, tape.Exceeded{at = 0, kind = .Nodes}
 	}
-	sel_rows := int(sel_rows_i64)
-	per_row_nodes := u64(1) + 2 * u64(kept_cols)
-	if u64(sel_rows) > (u64(max(int)) / size_of(tape.Node) - 1) / per_row_nodes {
-		return {}, tape.Exceeded{at = 0, kind = .Nodes}
-	}
-	total_nodes_u64 := 1 + u64(sel_rows) * per_row_nodes
-	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
-	if total_nodes_u64 > max_nodes {
-		return {}, tape.Exceeded{at = 0, kind = .Nodes}
-	}
+	sel_rows, total_nodes_u64 := build.check_flat_nodes(sel_rows_i64, u64(1) + 2 * u64(kept_cols), opts.budget) or_return
 
 	n_paths := len(demand.paths)
 	_, is_index_step := re.step.(tape.Index)

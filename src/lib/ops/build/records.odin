@@ -190,10 +190,13 @@ scanner_discard :: proc(h: ^Scanner, regs: hook.Regs, lent: []tape.Node) -> []ta
 	return lent_keep(lent, &h.b)
 }
 
-// Reads the next records of `r`, judges each, and keeps in `out` those that do not read. With `one` it reads one
-// record.
-@(require_results)
-records_validate :: proc(r: ^tape.Records, out: []tape.Record, format: ^tape.Format, rules: ^tape.Rules, caller: runtime.Allocator, $frame: Record_Frame, $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk, one := false) -> (n: int) {
+@(private = "file", require_results)
+records_judge :: proc(
+	r: ^tape.Records, out: []tape.Record, format: ^tape.Format, rules: ^tape.Rules,
+	caller: runtime.Allocator, $frame: Record_Frame,
+	$walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk,
+	$VALIDATE: bool, one := false,
+) -> (n: int) {
 	defer tape.records_window_end(r)
 	if !tape.validate_dups(format, r.opts) {
 		records_stop(r, tape.Bad_Option{"dups"})
@@ -205,12 +208,16 @@ records_validate :: proc(r: ^tape.Records, out: []tape.Record, format: ^tape.For
 	h: hook.No_Hooks
 	regs: hook.Regs
 	for n < len(out) {
-		allocator := hook.read_budget(&m, r.opts, caller)
+		allocator, _ := hook.read_budget(&m, r.opts, caller)
 		lo, cut, framed := frame(r, allocator)
 		if !framed {
-			if next_n, skipped := records_gap(r, &m.main, out, []struct{}{}, n, {}, true); skipped {
+			if next_n, skipped := records_gap(r, &m.main, out, []struct{}{}, n, {}, VALIDATE); skipped {
 				n = next_n
-				if !one {
+				when VALIDATE {
+					if !one {
+						continue
+					}
+				} else {
 					continue
 				}
 			}
@@ -223,9 +230,13 @@ records_validate :: proc(r: ^tape.Records, out: []tape.Record, format: ^tape.For
 		}
 		w := walk(r, lo, cut, false, &h, &regs, allocator, &ctx)
 		if !w.ok {
-			if next_n, skipped := records_gap(r, &m.main, out, []struct{}{}, n, {}, true); skipped {
+			if next_n, skipped := records_gap(r, &m.main, out, []struct{}{}, n, {}, VALIDATE); skipped {
 				n = next_n
-				if !one {
+				when VALIDATE {
+					if !one {
+						continue
+					}
+				} else {
 					continue
 				}
 			}
@@ -235,82 +246,51 @@ records_validate :: proc(r: ^tape.Records, out: []tape.Record, format: ^tape.For
 			break
 		}
 		if w.again {
-			allocator = hook.read_budget(&m, r.opts, caller)
+			allocator, _ = hook.read_budget(&m, r.opts, caller)
 			w.res = walk(r, lo, cut, true, &h, &regs, allocator, &ctx).res
 		}
 		_, err, _ := hook.walk_error(w.res, rules)
 		rec := tape.Record{lo = lo, hi = w.hi, err = hook.memory_budget_error(&m.main, err), key = r.key}
-		if rec.err != nil {
-			if !quarantine_record(r, rec) {
+		when VALIDATE {
+			if rec.err != nil {
+				if !quarantine_record(r, rec) {
+					break
+				}
+				out[n] = rec
+				n += 1
+			}
+			r.index += 1
+			if one {
 				break
 			}
+		} else {
+			if rec.err != nil && r.quarantine != nil {
+				if !quarantine_record(r, rec) {
+					break
+				}
+				r.index += 1
+				continue
+			}
+			r.index += 1
 			out[n] = rec
 			n += 1
-		}
-		r.index += 1
-		if one {
-			break
 		}
 	}
 	return
 }
 
+// Reads the next records of `r`, judges each, and keeps in `out` those that do not read. With `one` it reads one
+// record.
+@(require_results)
+records_validate :: #force_inline proc(r: ^tape.Records, out: []tape.Record, format: ^tape.Format, rules: ^tape.Rules, caller: runtime.Allocator, $frame: Record_Frame, $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk, one := false) -> int {
+	return records_judge(r, out, format, rules, caller, frame, walk, true, one)
+}
+
 // Reads the next records of `r` into `out` without building documents, judging each with no hooks.
 // When `r.quarantine != nil`, faulting records are routed there instead of `out`. Returns how many slots it filled.
 @(require_results)
-records_next :: proc(r: ^tape.Records, out: []tape.Record, format: ^tape.Format, rules: ^tape.Rules, caller: runtime.Allocator, $frame: Record_Frame, $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk) -> (n: int) {
-	defer tape.records_window_end(r)
-	if !tape.validate_dups(format, r.opts) {
-		records_stop(r, tape.Bad_Option{"dups"})
-		return
-	}
-	delimited := r.framing == .Lines || r.framing == .Seq
-	m: hook.Read_Budget
-	ctx := context
-	h: hook.No_Hooks
-	regs: hook.Regs
-	for n < len(out) {
-		allocator := hook.read_budget(&m, r.opts, caller)
-		lo, cut, framed := frame(r, allocator)
-		if !framed {
-			if next_n, skipped := records_gap(r, &m.main, out, []struct{}{}, n, {}, false); skipped {
-				n = next_n
-				continue
-			}
-			break
-		}
-		if delimited && cut < u64(len(r.src)) && reject_wide(r, lo, cut) {
-			break
-		}
-		w := walk(r, lo, cut, false, &h, &regs, allocator, &ctx)
-		if !w.ok {
-			if next_n, skipped := records_gap(r, &m.main, out, []struct{}{}, n, {}, false); skipped {
-				n = next_n
-				continue
-			}
-			break
-		}
-		if reject_wide(r, lo, w.hi) {
-			break
-		}
-		if w.again {
-			allocator = hook.read_budget(&m, r.opts, caller)
-			w.res = walk(r, lo, cut, true, &h, &regs, allocator, &ctx).res
-		}
-		_, err, _ := hook.walk_error(w.res, rules)
-		rec := tape.Record{lo = lo, hi = w.hi, err = hook.memory_budget_error(&m.main, err), key = r.key}
-		if rec.err != nil && r.quarantine != nil {
-			if !quarantine_record(r, rec) {
-				break
-			}
-			r.index += 1
-			continue
-		}
-		r.index += 1
-		out[n] = rec
-		n += 1
-	}
-	return
+records_next :: #force_inline proc(r: ^tape.Records, out: []tape.Record, format: ^tape.Format, rules: ^tape.Rules, caller: runtime.Allocator, $frame: Record_Frame, $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> Record_Walk) -> int {
+	return records_judge(r, out, format, rules, caller, frame, walk, false, false)
 }
 
 // Reads the next records of `r` into `out` and for each builds its `demand` partial document into `docs` (allocated in
@@ -348,8 +328,7 @@ records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record,
 	max_depth := tape.read_depth(r.opts)
 	pieces := r.opts.pieces != nil
 	for n < limit {
-		allocator := hook.read_budget(&m, r.opts, block)
-		scratch := hook.scratch(r.opts, allocator, &m.scratch)
+		allocator, scratch := hook.read_budget(&m, r.opts, block)
 		budget := &m.main if has_mem_budget else nil
 		lo, cut, framed := frame(r, allocator)
 		if !framed {
@@ -391,8 +370,7 @@ records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record,
 		}
 		if w.again {
 			lent = scanner_discard(&h, regs, lent)
-			allocator = hook.read_budget(&m, r.opts, block)
-			scratch = hook.scratch(r.opts, allocator, &m.scratch)
+			allocator, scratch = hook.read_budget(&m, r.opts, block)
 			if err := scanner_restart(&h, r.src, format, demand, r.opts.dups, read, rewalk, SCAN_NODES, most, frames[:], &room, allocator, lent, budget, scratch); err != nil {
 				records_stop(r, hook.memory_budget_error(&m.main, err))
 				break
@@ -431,7 +409,7 @@ quarantine_add :: proc(r: ^tape.Records, bad: tape.Bad_Record) -> bool {
 	if r.quarantine == nil {
 		return true
 	}
-	if err := try_append(r.quarantine, bad); err != nil {
+	if err := tape.try_append(r.quarantine, bad); err != nil {
 		records_stop(r, err)
 		return false
 	}
@@ -455,7 +433,7 @@ quarantine_record :: proc(r: ^tape.Records, rec: tape.Record) -> bool {
 // Ends the records with `err`, which no record holds.
 @(private, cold, optimization_mode = "favor_size")
 records_stop :: proc "contextless" (r: ^tape.Records, err: tape.Error) {
-	r.err, r.at = err, .Done
+	r.key, r.err, r.at = {}, err, .Done
 }
 
 // Moves the nodes of `doc`, built in a lent room, to a block of their own.

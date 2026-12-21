@@ -2,40 +2,22 @@
 package rules
 
 import "base:runtime"
-import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 @(private = "file")
-HASH_SEED :: u64(0x9E3779B97F4A7C15)
+HASH_TAG_ARRAY :: u64(8)
 @(private = "file")
-HASH_TAG_ARRAY :: u64(5)
-@(private = "file")
-HASH_TAG_OBJECT :: u64(6)
-@(private = "file")
-HASH_TAG_BYTES :: u64(7)
-
-@(private = "file", require_results)
-hash_mix :: #force_inline proc "contextless" (h, x: u64) -> u64 {
-	v := (h ~ x) * 0xBF58476D1CE4E5B9
-	return v ~ (v >> 31)
-}
+HASH_TAG_OBJECT :: u64(9)
 
 @(private = "file", require_results)
 hash_bytes :: proc "contextless" (seed: u64, b: []u8) -> u64 {
 	h := seed
-	for c in b { h = (h ~ u64(c)) * 0x100000001B3 }
-	return hash_mix(h, u64(len(b)))
+	for c in b { h = spell.hash_byte(h, c) }
+	return spell.hash_mix(h, u64(len(b)))
 }
 
 @(private = "file", require_results)
-vec_push :: #force_inline proc(xs: ^[dynamic]$T, v: T) -> bool {
-	prev := len(xs^)
-	_, err := append(xs, v)
-	return err == nil && len(xs^) == prev + 1
-}
-
-@(private, require_results)
 effective_dups :: #force_inline proc "contextless" (v: Value, dups: tape.Duplicates) -> tape.Duplicates {
 	policy := tape.Duplicates.Last if dups == .Default || dups == .Refuse || dups == .All else dups
 	if dups == .Default {
@@ -46,6 +28,15 @@ effective_dups :: #force_inline proc "contextless" (v: Value, dups: tape.Duplica
 		}
 	}
 	return policy
+}
+
+@(private = "file", require_results)
+tape_array_count :: #force_inline proc "contextless" (ref: Node_Ref) -> int {
+	if ref.doc == nil || uint(ref.node) >= uint(len(ref.doc.nodes)) || ref.doc.ext != nil ||
+		ref.doc.nodes[ref.node].spelling & tape.CONTAINER_PARTIAL != 0 {
+		return -1
+	}
+	return tape.child_count(ref.doc, ref.node, ref.doc.nodes[ref.node])
 }
 
 @(private)
@@ -76,9 +67,9 @@ add_group_member :: proc(existing: ^Flat_Member, next_val: Value, scratch: runti
 		g, merr := make([dynamic]Value, 0, 2, scratch)
 		if merr != nil || cap(g) < 2 { return false }
 		existing.group = g
-		if !vec_push(&existing.group, existing.val) { return false }
+		if push_one(&existing.group, existing.val) != nil { return false }
 	}
-	if !vec_push(&existing.group, next_val) { return false }
+	if push_one(&existing.group, next_val) != nil { return false }
 	existing.val = existing.group[:]
 	return true
 }
@@ -95,7 +86,7 @@ insert_member :: proc(out: ^[dynamic]Flat_Member, seen: ^map[string]int, key: st
 		if owned_buf != nil { delete(owned_buf, scratch) }
 		return false
 	}
-	if !vec_push(out, Flat_Member{key = key, owned_buf = owned_buf, val = val}) {
+	if push_one(out, Flat_Member{key = key, owned_buf = owned_buf, val = val}) != nil {
 		if owned_buf != nil { delete(owned_buf, scratch) }
 		return false
 	}
@@ -103,20 +94,20 @@ insert_member :: proc(out: ^[dynamic]Flat_Member, seen: ^map[string]int, key: st
 }
 
 @(private, require_results)
-collect_object :: proc(v: Value, dups: tape.Duplicates, scratch: runtime.Allocator) -> ([]Flat_Member, bool) {
-	members, _, ok := collect_object_into(v, dups, nil, scratch)
-	return members, ok
+collect_object :: proc(v: Value, dups: tape.Duplicates, scratch: runtime.Allocator) -> ([]Flat_Member, tape.Text_Decode_Status) {
+	members, _, st := collect_object_into(v, dups, nil, scratch)
+	return members, st
 }
 
 // Collects distinct members of `v` into `inline_buf` when they fit without `.Group` grouping,
 // spilling to `scratch` only when exceeding `len(inline_buf)` or when `.Group` is active.
 @(private, require_results)
-collect_object_into :: proc(v: Value, dups: tape.Duplicates, inline_buf: []Flat_Member, scratch: runtime.Allocator) -> (members: []Flat_Member, heap, ok: bool) {
+collect_object_into :: proc(v: Value, dups: tape.Duplicates, inline_buf: []Flat_Member, scratch: runtime.Allocator) -> (members: []Flat_Member, heap: bool, status: tape.Text_Decode_Status) {
 	policy := effective_dups(v, dups)
 	out := make([dynamic]Flat_Member, scratch)
 	#partial switch x in v {
 	case []Member_Value:
-		if len(x) == 0 { return nil, false, true }
+		if len(x) == 0 { return nil, false, .Ok }
 		if len(x) <= len(inline_buf) && policy != .Group {
 			n := 0
 			for m in x {
@@ -133,24 +124,24 @@ collect_object_into :: proc(v: Value, dups: tape.Duplicates, inline_buf: []Flat_
 					n += 1
 				}
 			}
-			return inline_buf[:n], false, true
+			return inline_buf[:n], false, .Ok
 		}
 		seen := make(map[string]int, scratch)
 		defer delete(seen)
 		for m in x {
 			if !insert_member(&out, &seen, m.key, nil, m.value, policy, scratch) {
 				free_members(out[:], scratch)
-				return nil, false, false
+				return nil, false, .Out_Of_Memory
 			}
 		}
-		return out[:], true, true
+		return out[:], true, .Ok
 	case Node_Ref:
-		if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) { return nil, false, true }
+		if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) { return nil, false, .Ok }
 		r := tape.Reader{doc = x.doc}
 		it, p, cerr := tape.children(r, x.node, scratch, policy)
-		if cerr != nil { return nil, false, false }
+		if cerr != nil { return nil, false, .Out_Of_Memory }
 		defer tape.destroy_children(&it)
-		if p != .Found { return nil, false, true }
+		if p != .Found { return nil, false, .Ok }
 		seen: map[string]int
 		if policy == .Group { seen = make(map[string]int, scratch) }
 		defer if policy == .Group { delete(seen) }
@@ -171,20 +162,20 @@ collect_object_into :: proc(v: Value, dups: tape.Duplicates, inline_buf: []Flat_
 			key_s, key_buf, kstat := tape.decode_text(x.doc, kt, buf[:], scratch)
 			if kstat != .Ok {
 				free_members_ex(inline_buf[:in_n] if use_inline else out[:], !use_inline, scratch)
-				return nil, false, false
+				return nil, false, kstat
 			}
 			if key_buf == nil && tape.aliases_buf(key_s, buf[:]) {
-				cloned, aerr := strings.clone(key_s, scratch)
-				if aerr != nil || len(cloned) < len(key_s) {
+				cloned, aerr := clone_str_checked(key_s, scratch)
+				if aerr != nil {
 					free_members_ex(inline_buf[:in_n] if use_inline else out[:], !use_inline, scratch)
-					return nil, false, false
+					return nil, false, .Out_Of_Memory
 				}
 				key_s, key_buf = cloned, transmute([]u8)cloned
 			}
 			if policy == .Group {
 				if !insert_member(&out, &seen, key_s, key_buf, Node_Ref{x.doc, val}, policy, scratch) {
 					free_members(out[:], scratch)
-					return nil, false, false
+					return nil, false, .Out_Of_Memory
 				}
 			} else if use_inline {
 				if in_n < len(inline_buf) {
@@ -196,22 +187,22 @@ collect_object_into :: proc(v: Value, dups: tape.Duplicates, inline_buf: []Flat_
 						if key_buf != nil { delete(key_buf, scratch) }
 						free_members_ex(inline_buf[:in_n], false, scratch)
 						delete(out)
-						return nil, false, false
+						return nil, false, .Out_Of_Memory
 					}
 					_, _ = append(&out, ..inline_buf[:in_n])
 					_, _ = append(&out, Flat_Member{key = key_s, owned_buf = key_buf, val = Node_Ref{x.doc, val}})
 					use_inline = false
 				}
-			} else if !vec_push(&out, Flat_Member{key = key_s, owned_buf = key_buf, val = Node_Ref{x.doc, val}}) {
+			} else if push_one(&out, Flat_Member{key = key_s, owned_buf = key_buf, val = Node_Ref{x.doc, val}}) != nil {
 				if key_buf != nil { delete(key_buf, scratch) }
 				free_members(out[:], scratch)
-				return nil, false, false
+				return nil, false, .Out_Of_Memory
 			}
 		}
-		if use_inline { return inline_buf[:in_n], false, true }
-		return out[:], true, true
+		if use_inline { return inline_buf[:in_n], false, .Ok }
+		return out[:], true, .Ok
 	}
-	return nil, false, true
+	return nil, false, .Ok
 }
 
 @(private, require_results)
@@ -226,15 +217,13 @@ collect_array :: proc(v: Value, scratch: runtime.Allocator) -> (elems: []Value, 
 		if cerr != nil { delete(out); return nil, false, false }
 		defer tape.destroy_children(&it)
 		if p != .Found { return out[:], true, true }
-		if x.doc.ext == nil && x.doc.nodes[x.node].spelling & tape.CONTAINER_PARTIAL == 0 {
-			if cnt := tape.child_count(x.doc, x.node, x.doc.nodes[x.node]); cnt > 0 {
-				if reserve(&out, cnt) != nil || cap(out) < cnt { delete(out); return nil, false, false }
-			}
+		if cnt := tape_array_count(x); cnt > 0 {
+			if reserve(&out, cnt) != nil || cap(out) < cnt { delete(out); return nil, false, false }
 		}
 		for {
 			_, val, cp := tape.next_child(r, &it)
 			if cp != .Found { break }
-			if !vec_push(&out, Node_Ref{x.doc, val}) { delete(out); return nil, false, false }
+			if push_one(&out, Node_Ref{x.doc, val}) != nil { delete(out); return nil, false, false }
 		}
 		return out[:], true, true
 	}
@@ -245,28 +234,34 @@ collect_array :: proc(v: Value, scratch: runtime.Allocator) -> (elems: []Value, 
 hash_scalar :: proc(v: Value, k: Value_Kind, buf: []u8, scratch: runtime.Allocator) -> (u64, runtime.Allocator_Error) {
 	#partial switch k {
 	case .Null, .False, .True:
-		return hash_mix(HASH_SEED, u64(k)), nil
+		return spell.hash_mix(spell.DECIMAL_HASH_SEED, u64(k)), nil
 	case .Number:
 		text, owned, st := number_text_ex(v, buf, scratch)
 		if st == .Out_Of_Memory { return 0, .Out_Of_Memory }
 		if st == .Ok {
-			res := spell.hash_decimal(decimal_of(text))
+			res := spell.hash_decimal(spell.decimal_parse(text))
 			if owned { delete(text, scratch) }
 			return res, nil
 		}
 		nf, raw_b := number_special(v)
-		if len(raw_b) > 0 { return hash_bytes(hash_mix(HASH_SEED, u64(Value_Kind.Number) | 0xFE00), raw_b), nil }
-		return hash_mix(HASH_SEED, u64(Value_Kind.Number) | (u64(nf) << 8) | 0xFF0000), nil
+		if len(raw_b) > 0 { return hash_bytes(spell.hash_mix(spell.DECIMAL_HASH_SEED, u64(Value_Kind.Number) | 0xFE00), raw_b), nil }
+		return spell.hash_mix(spell.DECIMAL_HASH_SEED, u64(Value_Kind.Number) | (u64(nf) << 8) | 0xFF0000), nil
 	case .String:
 		text, owned_buf, st := string_text_ex(v, buf, scratch)
-		if st != .Ok { return 0, .Out_Of_Memory }
-		res := hash_bytes(hash_mix(HASH_SEED, u64(Value_Kind.String)), transmute([]u8)text)
+		if st != .Ok {
+			if st == .Out_Of_Memory { return 0, .Out_Of_Memory }
+			return spell.hash_mix(spell.DECIMAL_HASH_SEED, u64(k) | 0xFF0000), nil
+		}
+		res := hash_bytes(spell.hash_mix(spell.DECIMAL_HASH_SEED, u64(k)), transmute([]u8)text)
 		if owned_buf != nil { delete(owned_buf, scratch) }
 		return res, nil
 	case .Bytes:
 		data, owned_buf, st := bytes_ex(v, buf, scratch)
-		if st != .Ok { return 0, .Out_Of_Memory }
-		res := hash_bytes(hash_mix(HASH_SEED, HASH_TAG_BYTES), data)
+		if st != .Ok {
+			if st == .Out_Of_Memory { return 0, .Out_Of_Memory }
+			return spell.hash_mix(spell.DECIMAL_HASH_SEED, u64(k) | 0xFF0000), nil
+		}
+		res := hash_bytes(spell.hash_mix(spell.DECIMAL_HASH_SEED, u64(k)), data)
 		if owned_buf != nil { delete(owned_buf, scratch) }
 		return res, nil
 	}
@@ -318,9 +313,8 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 	) -> runtime.Allocator_Error {
 		fr: Frame
 		if k == .Array {
-			if ref, is_ref := val.(Node_Ref); is_ref && ref.doc != nil && uint(ref.node) < uint(len(ref.doc.nodes)) &&
-				ref.doc.ext == nil && ref.doc.nodes[ref.node].spelling & tape.CONTAINER_PARTIAL == 0 {
-				if cnt := tape.child_count(ref.doc, ref.node, ref.doc.nodes[ref.node]); cnt >= 0 {
+			if ref, is_ref := val.(Node_Ref); is_ref {
+				if cnt := tape_array_count(ref); cnt >= 0 {
 					it, p, cerr := tape.children(tape.Reader{doc = ref.doc}, ref.node, scratch)
 					if cerr != nil { return .Out_Of_Memory }
 					if p == .Found {
@@ -328,11 +322,11 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 							kind = .Array_Tape,
 							doc  = ref.doc,
 							u    = {it = it},
-							acc  = hash_mix(HASH_SEED, HASH_TAG_ARRAY | (u64(cnt) << 8)),
+							acc  = spell.hash_mix(spell.DECIMAL_HASH_SEED, HASH_TAG_ARRAY | (u64(cnt) << 8)),
 						}
 					} else {
 						tape.destroy_children(&it)
-						fr = Frame{kind = .Array_Slice, acc = hash_mix(HASH_SEED, HASH_TAG_ARRAY)}
+						fr = Frame{kind = .Array_Slice, acc = spell.hash_mix(spell.DECIMAL_HASH_SEED, HASH_TAG_ARRAY)}
 					}
 					if perr := stack_push(ib, sp, hs, fr); perr != nil {
 						destroy_frame(&fr, scratch)
@@ -347,7 +341,7 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 				kind  = .Array_Slice,
 				owned = owned,
 				u     = {elems = elems},
-				acc   = hash_mix(HASH_SEED, HASH_TAG_ARRAY | (u64(len(elems)) << 8)),
+				acc   = spell.hash_mix(spell.DECIMAL_HASH_SEED, HASH_TAG_ARRAY | (u64(len(elems)) << 8)),
 			}
 		} else {
 			policy := effective_dups(val, dups)
@@ -356,7 +350,7 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 				if cerr != nil { return .Out_Of_Memory }
 				if p != .Found {
 					tape.destroy_children(&it)
-					fr = Frame{kind = .Object_Flat, acc = hash_mix(HASH_SEED, HASH_TAG_OBJECT)}
+					fr = Frame{kind = .Object_Flat, acc = spell.hash_mix(spell.DECIMAL_HASH_SEED, HASH_TAG_OBJECT)}
 					return stack_push(ib, sp, hs, fr)
 				}
 				n_keys := -1
@@ -371,7 +365,7 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 						doc    = ref.doc,
 						policy = policy,
 						u      = {it = it},
-						acc    = hash_mix(HASH_SEED, HASH_TAG_OBJECT | (u64(n_keys) << 8)),
+						acc    = spell.hash_mix(spell.DECIMAL_HASH_SEED, HASH_TAG_OBJECT | (u64(n_keys) << 8)),
 					}
 					if perr := stack_push(ib, sp, hs, fr); perr != nil {
 						destroy_frame(&fr, scratch)
@@ -381,12 +375,16 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 				}
 				tape.destroy_children(&it)
 			}
-			members, ok := collect_object(val, dups, scratch)
-			if !ok { return .Out_Of_Memory }
-			fr = Frame{
-				kind = .Object_Flat,
-				u    = {members = members},
-				acc  = hash_mix(HASH_SEED, HASH_TAG_OBJECT | (u64(len(members)) << 8)),
+			members, mst := collect_object(val, dups, scratch)
+			if mst == .Out_Of_Memory { return .Out_Of_Memory }
+			if mst != .Ok {
+				fr = Frame{kind = .Array_Slice, acc = spell.hash_mix(spell.DECIMAL_HASH_SEED, HASH_TAG_OBJECT | 0xFF0000)}
+			} else {
+				fr = Frame{
+					kind = .Object_Flat,
+					u    = {members = members},
+					acc  = spell.hash_mix(spell.DECIMAL_HASH_SEED, HASH_TAG_OBJECT | (u64(len(members)) << 8)),
+				}
 			}
 		}
 		if perr := stack_push(ib, sp, hs, fr); perr != nil {
@@ -414,7 +412,7 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 		top := &overflow[len(overflow) - 1] if len(overflow) > 0 else &inline_buf[sp - 1]
 		switch top.kind {
 		case .Array_Slice:
-			if has_result { top.acc = hash_mix(top.acc, result); has_result = false }
+			if has_result { top.acc = spell.hash_mix(top.acc, result); has_result = false }
 			pushed := false
 			for top.idx < len(top.u.elems) {
 				elem := top.u.elems[top.idx]
@@ -422,7 +420,7 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 				ek := value_kind(elem)
 				if ek != .Array && ek != .Object {
 					h := hash_scalar(elem, ek, buf[:], scratch) or_return
-					top.acc = hash_mix(top.acc, h)
+					top.acc = spell.hash_mix(top.acc, h)
 				} else {
 					push_container(elem, ek, dups, scratch, &inline_buf, &sp, &overflow) or_return
 					pushed = true
@@ -435,7 +433,7 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 				if len(overflow) > 0 { pop(&overflow) } else { sp -= 1 }
 			}
 		case .Array_Tape:
-			if has_result { top.acc = hash_mix(top.acc, result); has_result = false }
+			if has_result { top.acc = spell.hash_mix(top.acc, result); has_result = false }
 			r := tape.Reader{doc = top.doc}
 			pushed := false
 			for {
@@ -445,7 +443,7 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 				ek := value_kind(elem)
 				if ek != .Array && ek != .Object {
 					h := hash_scalar(elem, ek, buf[:], scratch) or_return
-					top.acc = hash_mix(top.acc, h)
+					top.acc = spell.hash_mix(top.acc, h)
 				} else {
 					push_container(elem, ek, dups, scratch, &inline_buf, &sp, &overflow) or_return
 					pushed = true
@@ -458,16 +456,16 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 				if len(overflow) > 0 { pop(&overflow) } else { sp -= 1 }
 			}
 		case .Object_Flat:
-			if has_result { top.acc += hash_mix(top.key_h, result); has_result = false }
+			if has_result { top.acc += spell.hash_mix(top.key_h, result); has_result = false }
 			pushed := false
 			for top.idx < len(top.u.members) {
 				m := top.u.members[top.idx]
 				top.idx += 1
-				kh := hash_bytes(HASH_SEED, transmute([]u8)m.key)
+				kh := hash_bytes(spell.DECIMAL_HASH_SEED, transmute([]u8)m.key)
 				vk := value_kind(m.val)
 				if vk != .Array && vk != .Object {
 					h := hash_scalar(m.val, vk, buf[:], scratch) or_return
-					top.acc += hash_mix(kh, h)
+					top.acc += spell.hash_mix(kh, h)
 				} else {
 					top.key_h = kh
 					push_container(m.val, vk, dups, scratch, &inline_buf, &sp, &overflow) or_return
@@ -481,22 +479,24 @@ value_hash :: proc(v: Value, dups := tape.Duplicates.Default, scratch := context
 				if len(overflow) > 0 { pop(&overflow) } else { sp -= 1 }
 			}
 		case .Object_Tape:
-			if has_result { top.acc += hash_mix(top.key_h, result); has_result = false }
+			if has_result { top.acc += spell.hash_mix(top.key_h, result); has_result = false }
 			r := tape.Reader{doc = top.doc}
 			pushed := false
 			for {
 				k_idx, val_idx, cp := tape.next_child(r, &top.u.it, top.policy)
 				if cp != .Found { break }
-				if k_idx == tape.NO_NODE { continue }
 				key_s, key_buf, kstat := tape.decode_text(top.doc, top.doc.nodes[k_idx], buf[:], scratch)
-				if kstat != .Ok { return 0, .Out_Of_Memory }
-				kh := hash_bytes(HASH_SEED, transmute([]u8)key_s)
+				if kstat != .Ok {
+					if kstat == .Out_Of_Memory { return 0, .Out_Of_Memory }
+					return spell.hash_mix(spell.DECIMAL_HASH_SEED, HASH_TAG_OBJECT | 0xFF0000), nil
+				}
+				kh := hash_bytes(spell.DECIMAL_HASH_SEED, transmute([]u8)key_s)
 				if key_buf != nil { delete(key_buf, scratch) }
 				val := Value(Node_Ref{top.doc, val_idx})
 				vk := value_kind(val)
 				if vk != .Array && vk != .Object {
 					h := hash_scalar(val, vk, buf[:], scratch) or_return
-					top.acc += hash_mix(kh, h)
+					top.acc += spell.hash_mix(kh, h)
 				} else {
 					top.key_h = kh
 					push_container(val, vk, dups, scratch, &inline_buf, &sp, &overflow) or_return

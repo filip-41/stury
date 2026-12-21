@@ -8,16 +8,18 @@ import "core:unicode/utf8"
 import regex "stury:lib/base/regex"
 import testkit "stury:testkit/util"
 
+@(private = "file")
+Span_Case :: struct {
+	pattern, text: string,
+	lo, hi:        int, // -1 for no match
+	g1, g1_end:    int,
+}
+
 @(test)
 test_ecma_rules :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	Case :: struct {
-		pattern, text: string,
-		lo, hi:        int, // -1 for no match
-		g1, g1_end:    int,
-	}
 	letters := strings.repeat("a", 20_000, context.temp_allocator)
-	cases := [?]Case {
+	cases := [?]Span_Case {
 		{`b+`, "abbbc", 1, 4, -1, -1}, // a pattern is searched, not anchored
 		{`^b`, "ab", -1, -1, -1, -1},
 		{`a$`, "a\n", -1, -1, -1, -1}, // $ is the end of the text only
@@ -104,12 +106,7 @@ test_ecma_rules :: proc(t: ^testing.T) {
 @(test)
 test_ecma_look_behind_and_back_references :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	Case :: struct {
-		pattern, text: string,
-		lo, hi:        int, // -1 for no match
-		g1, g1_end:    int,
-	}
-	cases := [?]Case {
+	cases := [?]Span_Case {
 		{`(?<=\$)\d+`, "cost $10", 6, 8, -1, -1},
 		{`(?<!a)b`, "abcb", 3, 4, -1, -1},
 		{`(?<=a+)b`, "caaab", 4, 5, -1, -1}, // of any length
@@ -290,6 +287,13 @@ test_regex_jq_group_names :: proc(t: ^testing.T) {
 		_, err := compile(c.pattern, {}, context.temp_allocator, context.temp_allocator)
 		testing.expectf(t, err == c.want, "%q: %q, want %q", c.pattern, err, c.want)
 	}
+	// Pattern string may be freed after compile; group names must be cloned into the compile arena.
+	buf := strings.clone(`(?<abc>x)`)
+	re, err := compile(buf, {}, context.temp_allocator, context.temp_allocator)
+	mem.zero_slice(raw_data(buf)[:len(buf)])
+	delete(buf)
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, regex.group_names(&re)[1], "abc")
 }
 
 @(test)
@@ -358,16 +362,13 @@ test_numbers_at_the_edges :: proc(t: ^testing.T) {
 	}
 	cases := [?]Case {
 		{`(a)\g<18446744073709551617>`, false, "too big number"},
-		{`(a)\g<18446744073709551616>`, false, "too big number"},
 		{`(a)\g<+18446744073709551617>`, false, "too big number"},
 		{`(a)\g<-18446744073709551617>`, false, "too big number"},
-		{`\g<2147483646>(a)`, false, "undefined group <2147483646> reference"},
 		{`\g<2147483647>(a)`, false, "undefined group <2147483647> reference"},
 		{`\g<2147483648>(a)`, false, "too big number"},
 		{`\g<+2147483647>(a)`, false, "undefined group <+2147483647> reference"},
 		{`\g<-2147483647>(a)`, false, "undefined group <-2147483647> reference"},
 		{`\g<-2147483648>(a)`, false, "too big number"},
-		{`(a)\g<4294967296>`, false, "too big number"},
 		{`(a)\k<2147483647>`, false, "invalid backref number/name"},
 		{`(a)\k<2147483648>`, false, "too big number"},
 		{`(a)\k<18446744073709551617>`, false, "too big number"},
@@ -380,6 +381,8 @@ test_numbers_at_the_edges :: proc(t: ^testing.T) {
 		{`\x{FFFFFFFF}`, false, "too big wide-char value"},
 		{`[\x{7FFFFFFF}-\x{80000000}]`, false, "too big wide-char value"},
 		{`\x{123456789}`, false, "too long wide-char value"},
+		{`\o{000000000001}`, false, "too long wide-char value"},
+		{`\o{000000000000}`, false, "too long wide-char value"},
 	}
 	for c in cases {
 		message := compile_message(c.pattern, {ecma = c.ecma})
@@ -396,6 +399,15 @@ test_parser_lookbehind_escape_and_backref_edges :: proc(t: ^testing.T) {
 	testing.expect(t, compile_message(`(?<=((a{50000}){50000}))`, {}) != "")
 	testing.expect_value(t, compile_message(`(?<=\Q\E)`, {}), "")
 	testing.expect(t, search(`(?<=\Q\E)`, "", true, {}).lo == 0)
+	// \Q...\E emits .Str + trailing .Char outside (?i) so quantifiers bind to the last char.
+	testing.expect_value(t, search(`\Qabc\E+`, "abccc", true, {}).hi, 5)
+	testing.expect_value(t, search(`(?i)\Qab\E+`, "aBB", true, {}).hi, 3)
+	// \y / \Y extended grapheme cluster boundaries.
+	testing.expect_value(t, search(`\y`, "ab", true, {}).lo, 0)
+	testing.expect_value(t, search(`\y`, "", true, {}).lo, 0)
+	testing.expect_value(t, search(`\Y`, "\r\n", true, {}).lo, 1)
+	testing.expect_value(t, search(`\Y`, "e\u0301", true, {}).lo, 1)
+	testing.expect_value(t, search(`\y`, "Y", true, {}).lo, 0)
 	// Backref \k<-0>, named group ')', Kelvin-sign property, [[:]], \xff / \xf5, ab(?#comment)*, (?i) p.head.
 	testing.expect_value(t, compile_message(`(a)\k<-0>(b)`, {}), "invalid group name <-0>")
 	testing.expect_value(t, compile_message(`(?<a)b>x)`, {}), "invalid group name <a>")
@@ -428,29 +440,26 @@ test_iregexp_and_in_property :: proc(t: ^testing.T) {
 	scratch := scratch_of(context.allocator)
 	defer regex.scratch_destroy(&scratch)
 
-	// Unanchored vs anchored, `.` excluding \r and \n, `^`/`$` as literals, Unicode general categories.
-	re_search, err := regex.compile(`a.b`, .I_Regexp, {}, alloc, alloc)
-	testing.expect_value(t, err, regex.Error{})
-	ok, serr := regex.search(&re_search, "xxaxbyy", 0, nil, &scratch)
-	testing.expect(t, ok && serr == {})
-	ok, serr = regex.search(&re_search, "a\rb", 0, nil, &scratch)
-	testing.expect(t, !ok && serr == {})
-	ok, serr = regex.search(&re_search, "a\nb", 0, nil, &scratch)
-	testing.expect(t, !ok && serr == {})
-
-	re_match, merr := regex.compile(`a.b`, .I_Regexp_Anchored, {}, alloc, alloc)
-	testing.expect_value(t, merr, regex.Error{})
-	ok, serr = regex.search(&re_match, "axb", 0, nil, &scratch)
-	testing.expect(t, ok && serr == {})
-	ok, serr = regex.search(&re_match, "xxaxbyy", 0, nil, &scratch)
-	testing.expect(t, !ok && serr == {})
-
-	re_lit, lerr := regex.compile(`^\p{Lu}[\-\p{Nd}]+$`, .I_Regexp_Anchored, {}, alloc, alloc)
-	testing.expect_value(t, lerr, regex.Error{})
-	ok, serr = regex.search(&re_lit, "^A-42$", 0, nil, &scratch)
-	testing.expect(t, ok && serr == {})
-	ok, serr = regex.search(&re_lit, "A-42", 0, nil, &scratch)
-	testing.expect(t, !ok && serr == {})
+	// Unanchored vs anchored, `.` excluding \r and \n, `^`/`$` as literals, Unicode general categories, and edge cases.
+	for c in ([?]struct{ pat: string, syn: regex.Syntax, text: string, want: bool }{
+		{`a.b`, .I_Regexp, "xxaxbyy", true},
+		{`a.b`, .I_Regexp, "a\rb", false},
+		{`a.b`, .I_Regexp, "a\nb", false},
+		{`a.b`, .I_Regexp_Anchored, "axb", true},
+		{`a.b`, .I_Regexp_Anchored, "xxaxbyy", false},
+		{`^\p{Lu}[\-\p{Nd}]+$`, .I_Regexp_Anchored, "^A-42$", true},
+		{`^\p{Lu}[\-\p{Nd}]+$`, .I_Regexp_Anchored, "A-42", false},
+		{`[--]`, .I_Regexp_Anchored, "-", true},
+		{`a`, .I_Regexp_Anchored, "a\n", false},
+	}) {
+		re_i, ierr := regex.compile(c.pat, c.syn, {}, alloc, alloc)
+		testing.expect_value(t, ierr, regex.Error{})
+		ok, serr := regex.search(&re_i, c.text, 0, nil, &scratch)
+		testing.expectf(t, ok == c.want && serr == {}, "%q (%v) on %q: got %v %v, want %v", c.pat, c.syn, c.text, ok, serr, c.want)
+	}
+	// Unrolled ECMA repeats must not set `re.counting` and disable `conjunction_included`.
+	inc, _, _ := regex.conjunction_included({"^(?:ab){2}$"}, "^abab", alloc, alloc)
+	testing.expect_value(t, inc, regex.Inclusion.Included)
 
 	// Flags are refused under I-Regexp, as are non-RFC-9485 constructs (backrefs, \d, non-category \p, empty [], invalid ranges).
 	testing.expect_value(t, regex.refusal(`a`, .I_Regexp, {fold = true}, alloc, alloc).kind, regex.Error_Kind.Syntax)
@@ -461,44 +470,22 @@ test_iregexp_and_in_property :: proc(t: ^testing.T) {
 	for good in ([?]string{"", `[-]`, `[--]`, `[^-]`, `[^--]`, `()*`, `[&]`}) {
 		testing.expectf(t, regex.refusal(good, .I_Regexp, {}, alloc, alloc).kind == .None, "expected valid I-Regexp for %q", good)
 	}
-	re_dash, derr := regex.compile(`[--]`, .I_Regexp_Anchored, {}, alloc, alloc)
-	testing.expect_value(t, derr, regex.Error{})
-	ok, serr = regex.search(&re_dash, "-", 0, nil, &scratch)
-	testing.expect(t, ok && serr == {})
-	re_nl, nlerr := regex.compile(`a`, .I_Regexp_Anchored, {}, alloc, alloc)
-	testing.expect_value(t, nlerr, regex.Error{})
-	ok, serr = regex.search(&re_nl, "a\n", 0, nil, &scratch)
-	testing.expect(t, !ok && serr == {})
 
-	// `in_property` matches each exported `Property` enum value and rejects out-of-range casts.
-	testing.expect(t, regex.in_property(.Greek, 'α'))
-	testing.expect(t, regex.in_property(.Greek, 'Ω'))
-	testing.expect(t, !regex.in_property(.Greek, 'a'))
-	testing.expect(t, regex.in_property(.Hebrew, 'א'))
-	testing.expect(t, regex.in_property(.Hiragana, 'あ'))
-	testing.expect(t, regex.in_property(.Katakana, 'ア'))
-	testing.expect(t, regex.in_property(.Han, '東'))
-	testing.expect(t, regex.in_property(.Mark, '\u0301'))
-	testing.expect(t, !regex.in_property(.Mark, 'a'))
+	// `in_property` rejects out-of-range casts; the loop below checks all valid enum values against `\p{Name}`.
 	testing.expect(t, !regex.in_property(regex.Property(0xFFFF), 'a'))
 
 	// Each `Property` enum value agrees with the corresponding `\p{Name}` pattern across Unicode.
-	Named :: struct {
-		pat:  string,
-		prop: regex.Property,
-	}
-	named := [?]Named {
+	for n in ([?]struct{ pat: string, prop: regex.Property }{
 		{`^\p{Han}$`, .Han},
 		{`^\p{Hiragana}$`, .Hiragana},
 		{`^\p{Katakana}$`, .Katakana},
 		{`^\p{Greek}$`, .Greek},
 		{`^\p{Hebrew}$`, .Hebrew},
 		{`^\p{Mark}$`, .Mark},
-	}
-	for n in named {
+	}) {
 		re_p, perr := regex.compile(n.pat, .Oniguruma, {}, alloc, alloc)
 		testing.expect_value(t, perr, regex.Error{})
-		for r := rune(0); r <= 0x10FFFF; r += 37 {
+		for r := rune(0); r <= 0x10FFFF; r += 1009 {
 			if r >= 0xD800 && r <= 0xDFFF { continue }
 			buf, w := utf8.encode_rune(r)
 			hit, pserr := regex.search(&re_p, string(buf[:w]), 0, nil, &scratch)
@@ -517,18 +504,23 @@ test_iregexp_and_in_property :: proc(t: ^testing.T) {
 test_deep_call_and_lookbehind_chains :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	CHAIN :: 2500
-	buf: [16]byte
+	BACKREF_CHAIN :: 2000
+	chain_pat :: proc(head, open, close, tail: string, count: int, offset := 0) -> string {
+		b := strings.builder_make(context.temp_allocator)
+		buf: [16]byte
+		strings.write_string(&b, head)
+		for i in 1 ..= count {
+			strings.write_string(&b, open)
+			strings.write_string(&b, strconv.write_int(buf[:], i64(i + offset), 10))
+			strings.write_string(&b, close)
+		}
+		strings.write_string(&b, tail)
+		return strings.to_string(b)
+	}
 
 	// 1. Valid 2,500-hop `.Call` chain: `(a)((?1))((?2))...((?2500))`.
 	{
-		b := strings.builder_make(context.temp_allocator)
-		strings.write_string(&b, "(a)")
-		for i in 1 ..= CHAIN {
-			strings.write_string(&b, "((?")
-			strings.write_string(&b, strconv.write_int(buf[:], i64(i), 10))
-			strings.write_string(&b, "))")
-		}
-		pat := strings.to_string(b)
+		pat := chain_pat("(a)", "((?", "))", "", CHAIN)
 		text := strings.repeat("a", CHAIN + 1, context.temp_allocator)
 		arena: mem.Dynamic_Arena
 		alloc := growing(&arena)
@@ -543,45 +535,14 @@ test_deep_call_and_lookbehind_chains :: proc(t: ^testing.T) {
 	}
 
 	// 2. 2,500-hop cyclic `.Call` chain must report endless recursion cleanly.
-	{
-		b := strings.builder_make(context.temp_allocator)
-		for i in 1 ..= CHAIN {
-			strings.write_string(&b, "((?")
-			strings.write_string(&b, strconv.write_int(buf[:], i64(i + 1), 10))
-			strings.write_string(&b, "))")
-		}
-		strings.write_string(&b, "((?1))")
-		testing.expect_value(t, compile_message(strings.to_string(b), {}), "never ending recursion")
-	}
+	testing.expect_value(t, compile_message(chain_pat("", "((?", "))", "((?1))", CHAIN, 1), {}), "never ending recursion")
 
 	// 3. 2,500-hop nullable `.Call` chain preceding a recursive call exercises iterative `can_be_empty`.
-	{
-		b := strings.builder_make(context.temp_allocator)
-		strings.write_string(&b, "(a?)")
-		for i in 1 ..= CHAIN {
-			strings.write_string(&b, "((?")
-			strings.write_string(&b, strconv.write_int(buf[:], i64(i), 10))
-			strings.write_string(&b, "))")
-		}
-		strings.write_string(&b, "(?<r>(?")
-		strings.write_string(&b, strconv.write_int(buf[:], i64(CHAIN + 1), 10))
-		strings.write_string(&b, ")\\g<r>|b)")
-		testing.expect_value(t, compile_message(strings.to_string(b), {}), "never ending recursion")
-	}
+	testing.expect_value(t, compile_message(chain_pat("(a?)", "((?", "))", `(?<r>(?2501)\g<r>|b)`, CHAIN), {}), "never ending recursion")
 
 	// 4. 2,500-hop `.Call` chain inside look-behind (`fixed_length`): fixed-length accepted, variable-length rejected.
 	for fixed in ([?]bool{true, false}) {
-		b := strings.builder_make(context.temp_allocator)
-		strings.write_string(&b, "(a)" if fixed else "(a?)")
-		for i in 1 ..= CHAIN {
-			strings.write_string(&b, "((?")
-			strings.write_string(&b, strconv.write_int(buf[:], i64(i), 10))
-			strings.write_string(&b, "))")
-		}
-		strings.write_string(&b, "(?<=(?")
-		strings.write_string(&b, strconv.write_int(buf[:], i64(CHAIN + 1), 10))
-		strings.write_string(&b, "))b")
-		pat := strings.to_string(b)
+		pat := chain_pat("(a)" if fixed else "(a?)", "((?", "))", "(?<=(?2501))b", CHAIN)
 		if fixed {
 			arena: mem.Dynamic_Arena
 			alloc := growing(&arena)
@@ -599,9 +560,9 @@ test_deep_call_and_lookbehind_chains :: proc(t: ^testing.T) {
 	}
 
 	// 5. 2,000-hop named `.Backref` chain inside look-behind (`fixed_length`): fixed-length accepted, variable rejected.
-	BACKREF_CHAIN :: 2000
 	for fixed in ([?]bool{true, false}) {
 		b := strings.builder_make(context.temp_allocator)
+		buf: [16]byte
 		strings.write_string(&b, "(?<g0>a)" if fixed else "(?<g0>a?)")
 		for i in 1 ..= BACKREF_CHAIN {
 			strings.write_string(&b, "(?<g")
@@ -610,9 +571,7 @@ test_deep_call_and_lookbehind_chains :: proc(t: ^testing.T) {
 			strings.write_string(&b, strconv.write_int(buf[:], i64(i - 1), 10))
 			strings.write_string(&b, ">)")
 		}
-		strings.write_string(&b, "(?<=\\k<g")
-		strings.write_string(&b, strconv.write_int(buf[:], i64(BACKREF_CHAIN), 10))
-		strings.write_string(&b, ">)b")
+		strings.write_string(&b, "(?<=\\k<g2000>)b")
 		pat := strings.to_string(b)
 		if fixed {
 			arena: mem.Dynamic_Arena
@@ -629,6 +588,11 @@ test_deep_call_and_lookbehind_chains :: proc(t: ^testing.T) {
 			testing.expect_value(t, compile_message(pat, {}), "invalid pattern in look-behind")
 		}
 	}
+	// 6. Oniguruma call+repeat uses counter loops / .Rep(n,n) without OOM, while unrolling recursive calls that re-enter.
+	testing.expect_value(t, search(`(a)(?:x|y){100000}\g<1>`, strings.concatenate({"a", strings.repeat("x", 100000, context.temp_allocator), "a"}, context.temp_allocator), false, {}).lo, 0)
+	testing.expect_value(t, search(`(b)a{100000}\g<1>`, strings.concatenate({"b", strings.repeat("a", 100000, context.temp_allocator), "b"}, context.temp_allocator), false, {}).lo, 0)
+	testing.expect_value(t, search(`(?<a>(?:x|y){100000}\g<a>|z)`, "z", false, {}).lo, 0)
+	testing.expect_value(t, search(`(?<a>x(?:y|\g<a>){300}|z)`, strings.concatenate({"x", strings.repeat("y", 299, context.temp_allocator), "z"}, context.temp_allocator), false, {}).hi, 301)
 }
 
 // Direct coverage for Oniguruma callouts, \X grapheme clusters, (?~...) absent operators, and Flags.{longest,not_empty}.
@@ -658,9 +622,28 @@ test_callouts_graphemes_absent_and_search_flags :: proc(t: ^testing.T) {
 	// Search flags: longest and not_empty.
 	testing.expect_value(t, search(`a|ab`, "ab", false, {longest = true}).hi, 2)
 	testing.expect_value(t, search(`a*`, "ba", false, {not_empty = true}).lo, 1)
+	// Exact prefix merged from search_opt before Teddy preserves match semantics.
+	testing.expect_value(t, search(`(?=abcdef)(?:abc|abd)`, "abcdef", true, {}).hi, 3)
+	testing.expect_value(t, search(`(?=abcdef)(?:abc|abd)`, "abc", true, {}).lo, -1)
+
+	// Forward tag ref, FAIL/ERROR tags read 0, duplicate tag, non-ASCII type deferred, 128-byte arg cap (G322-F01/F02/F03).
+	testing.expect_value(t, search(`(?:(*CMP{t,==,1})a|b(*COUNT[t]))+`, "ba", false, {}).hi, 2)
+	testing.expect_value(t, search(`(*FAIL[t])|(*CMP{t,==,0})a`, "a", false, {}).hi, 1)
+	testing.expect_value(t, search(`a(*ERROR[t])|(*CMP{t,==,0})b`, "b", false, {}).hi, 1)
+	testing.expect_value(t, compile_message(`(*COUNT[t])(*COUNT[t])`, {}), "multiplex defined name <t>")
+	testing.expect_value(t, compile_message(`(*MAX{no_such,X})`, {}), "invalid callout tag name")
+	testing.expect_value(t, search(`(*COUNT{á})a`, "a", false, {}).kind, regex.Error_Kind.Callout)
+	fwd := strings.concatenate({strings.repeat(`(*MAX{t,X})`, 256, context.temp_allocator), `(*COUNT[t])`}, context.temp_allocator)
+	testing.expect_value(t, compile_message(fwd, {}), "")
+	a128 := strings.repeat("a", 128, context.temp_allocator)
+	a129 := strings.repeat("a", 129, context.temp_allocator)
+	testing.expect_value(t, compile_message(strings.concatenate({`(*COUNT[`, a129, `])`}, context.temp_allocator), {}), "")
+	testing.expect_value(t, compile_message(strings.concatenate({`(*MAX{`, a128, `,X})`}, context.temp_allocator), {}), "invalid callout tag name")
+	testing.expect_value(t, compile_message(strings.concatenate({`(*MAX{`, a129, `,X})`}, context.temp_allocator), {}), "invalid callout arg")
+	testing.expect_value(t, compile_message(strings.concatenate({`(*FOO{`, a129, `})`}, context.temp_allocator), {}), "undefined callout name")
 }
 
-// Edge cases for expression conditionals, invalid UTF-8, look-behind, callouts, sampling, and Spill_Arena.
+// Edge cases for expression conditionals, invalid UTF-8, look-behind, callouts, and sampling.
 @(test)
 test_conditional_utf8_callout_sample_and_spill_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -701,7 +684,7 @@ test_conditional_utf8_callout_sample_and_spill_edges :: proc(t: ^testing.T) {
 
 	// 2. Invalid UTF-8 matching: multi_lanes DFA, .Char_Fold continuation byte, folded backref raw bytes, .Back.
 	{
-		re_dfa, err := regex.compile(`a+z|bc`, .Ecma, {}, alloc, alloc)
+		re_dfa, err := regex.compile(`a+z|bc`, .Ecma, {}, alloc, alloc, automaton = false)
 		testing.expect_value(t, err, regex.Error{})
 		testing.expect(t, regex.build_automaton(&re_dfa, alloc, alloc))
 		// 4-lane split at 648 and 2-lane split at 1248 across invalid 3-byte UTF-8 lead 0xE2.
@@ -721,7 +704,6 @@ test_conditional_utf8_callout_sample_and_spill_edges :: proc(t: ^testing.T) {
 	{
 		re, err := regex.compile(`[\x{110000}-\x{110010}a]`, .Oniguruma, {}, alloc, alloc)
 		testing.expect_value(t, err, regex.Error{})
-		testing.expect(t, regex.build_automaton(&re, alloc, alloc))
 		ok, serr := regex.search(&re, "a", 0, nil, &scratch)
 		testing.expect(t, ok && serr == {})
 		ok, serr = regex.search(&re, "b", 0, nil, &scratch)

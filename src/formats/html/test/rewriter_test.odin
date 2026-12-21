@@ -162,7 +162,7 @@ html_rewriter_selectors_lookahead_rejection_and_bounds :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 2. Streaming combinators: `+`, `~`, `:nth-child(even)`, `:first-of-type`, `:is`, `:not`, `:root`.
+	// 2. Streaming combinators: `+`, `~`, `:nth-child(even)`, `:first-of-type`, `:is`, `:not`.
 	{
 		out := strings.builder_make()
 		defer strings.builder_destroy(&out)

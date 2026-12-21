@@ -1,6 +1,7 @@
 package jq
 
 import "core:strconv"
+import "stury:lib/base/spell"
 import "stury:lib/query"
 
 // strftime in the C locale as glibc writes it.
@@ -235,8 +236,8 @@ iso_week :: proc(c: Civil) -> (year, week: i64) {
 	days := weeks_days(c.yday, c.wday)
 	if days < 0 {
 		year -= 1
-		days = weeks_days(c.yday + 365 + i64(is_leap_year(year)), c.wday)
-	} else if d := weeks_days(c.yday - (365 + i64(is_leap_year(year))), c.wday); d >= 0 {
+		days = weeks_days(c.yday + 365 + i64(spell.is_leap_year(year)), c.wday)
+	} else if d := weeks_days(c.yday - (365 + i64(spell.is_leap_year(year))), c.wday); d >= 0 {
 		year += 1
 		days = d
 	}

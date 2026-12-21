@@ -1197,13 +1197,34 @@ fmt_stream_columnar :: proc(
 	}
 	defer engine.prescan_destroy(&ps)
 
+	Prescan_Ctx :: struct {
+		ps:  ^engine.Stream_Prescan,
+		err: runtime.Allocator_Error,
+	}
+	pctx := Prescan_Ctx{ps = &ps}
 	prescan_doc :: proc(ctx: rawptr, doc: ^tape.Document) -> bool {
-		return engine.prescan_add((^engine.Stream_Prescan)(ctx), doc, tape.ROOT)
+		pc := (^Prescan_Ctx)(ctx)
+		ok, err := engine.prescan_add(pc.ps, doc, tape.ROOT)
+		if err != nil {
+			pc.err = err
+			return false
+		}
+		return ok
 	}
 	prescan_docs :: proc(ctx: rawptr, docs: []tape.Document) -> bool {
-		return engine.prescan_add_docs((^engine.Stream_Prescan)(ctx), docs)
+		pc := (^Prescan_Ctx)(ctx)
+		ok, err := engine.prescan_add_docs(pc.ps, docs)
+		if err != nil {
+			pc.err = err
+			return false
+		}
+		return ok
 	}
-	if !fmt_walk_columnar_records(src, sp, ro, iter_fr, e.tabular, disp, stderr_w, ci_rep, no_snip, false, alloc, &ps, prescan_doc, prescan_docs) {
+	if !fmt_walk_columnar_records(src, sp, ro, iter_fr, e.tabular, disp, stderr_w, ci_rep, no_snip, false, alloc, &pctx, prescan_doc, prescan_docs) {
+		if pctx.err != nil {
+			fcode := report_format_error(fmt_map_budget_err(engine.Format_Error(tape.Error(pctx.err)), o, bguard), disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro, ci_rep = ci_rep, no_snippet = no_snip)
+			return true, fcode, fcode == EXIT_USAGE
+		}
 		return false, EXIT_OK, false
 	}
 

@@ -161,13 +161,7 @@ comments :: proc(doc: ^Document, allocator := context.allocator) -> (out: []Comm
 		if f.kind != .Comment && f.kind != .Comment_Inline && f.kind != .Comment_Foot {
 			continue
 		}
-		body := string(tape.fact_body(doc, f))
-		if tape.fact_lead(f.spelling) > 0 && len(body) > 0 && body[0] == ' ' {
-			body = body[1:]
-		}
-		if tape.fact_tail(f.spelling) > 0 && len(body) > 0 && body[len(body) - 1] == ' ' {
-			body = body[:len(body) - 1]
-		}
+		body := tape.comment_text(doc, f)
 		out[i] = {node = f.node, kind = f.kind, text = body}
 		i += 1
 	}

@@ -83,7 +83,7 @@ bench_compress_64k :: proc(p: ^Probe_Data) -> u64 {
 	base := raw_data(p.ascii)
 	out := raw_data(p.out[:])
 	for off := 0; off + 64 <= len(p.ascii); off += 64 {
-		n := k.compress(k.load(base[off:]), mask, out)
+		n := k.compress(k.Tier(0), k.load(base[off:]), mask, out)
 		total += u64(n) + u64(out[0])
 		mask = bits.rotate_left64(mask, 1)
 	}
@@ -153,7 +153,9 @@ main :: proc() {
 		m_gen[b / 64] |= u64(1) << uint(b % 64)
 	}
 	d.bs_gen = k.byte_set(m_gen)
-	assert(!d.bs_gen.buckets)
+	when ODIN_ARCH != .arm64 && !k.NO_SIMD {
+		assert(!d.bs_gen.buckets)
+	}
 
 	bench.run_with("index_byte_64k", DATA_LEN, d, bench_index_byte_64k)
 	bench.run_with("count_byte_64k", DATA_LEN, d, bench_count_byte_64k)

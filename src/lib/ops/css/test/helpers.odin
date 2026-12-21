@@ -280,7 +280,8 @@ described :: proc(t: ^testing.T, doc: ^tape.Document, selector: string, from: ta
 		if i > 0 {
 			strings.write_byte(&b, ' ')
 		}
-		strings.write_string(&b, token_str(doc, doc.nodes[match.value - 1]))
+		key_idx, kok := tape.element_key(doc, match.value)
+		strings.write_string(&b, token_str(doc, doc.nodes[key_idx if kok else match.value - 1]))
 		for f in tape.facts_of(doc, match.value) {
 			if f.kind != .Attribute {
 				continue

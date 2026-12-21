@@ -7,16 +7,13 @@ import "core:slice"
 import "core:strings"
 import "stury:lib/ops/typed"
 
-@(private)
-Enum_Spelling :: typed.Enum_Spelling
-@(private)
-Rename :: typed.Rename
 // How a model spells the members of enum `type`.
 Enum_Rule :: struct { type: typeid, by_number: bool, renames: []Enum_Rename }
 Enum_Rename :: struct { member, name: string }
 
 // Registers how `rule.type`'s members are spelled, replacing any earlier rule for `rule.type`.
 register_enum :: proc(reg: ^Registry, rule: Enum_Rule) -> runtime.Allocator_Error {
+	if reg == nil { return .Invalid_Argument }
 	for &x in reg.enums {
 		if x.type != rule.type { continue }
 		if slice.equal(x.renames, rule.renames) { x.by_number = rule.by_number; return nil }
@@ -38,14 +35,13 @@ own_enum_rule :: proc(reg: ^Registry, rule: Enum_Rule) -> (owned: Enum_Rule, err
 // Returns `by_name == false` for integer spelling.
 @(private)
 enum_names :: proc(reg: ^Registry, type: typeid, names: []string, allocator: runtime.Allocator) -> (by_name: bool, err: runtime.Allocator_Error) {
-	by_name = reg.naming.enums == .Name
+	by_name = true
 	rule: Maybe(Enum_Rule)
 	for x in reg.enums { if x.type == type { rule, by_name = x, !x.by_number } }
 	if !by_name { return false, nil }
 	if reg.naming.enum_members != .None {
 		for &name in names {
-			lowered := rename_text(name, .Snake, allocator) or_return
-			name = rename_text(lowered, reg.naming.enum_members, allocator) or_return
+			name = rename_text(name, reg.naming.enum_members, allocator) or_return
 		}
 	}
 	if r, ruled := rule.?; ruled {
@@ -59,7 +55,6 @@ enum_names :: proc(reg: ^Registry, type: typeid, names: []string, allocator: run
 // Checks every registered enum rule for member names the enum lacks.
 @(private)
 enum_rules_refused :: proc(reg: ^Registry) -> Model_Error {
-	if reg == nil { return {} }
 	for x in reg.enums {
 		own := reflect.enum_field_names(x.type)
 		for r in x.renames { if !slice.contains(own, r.member) { return {kind = .Bad_Tag, want = {x.type, r.member}} } }
@@ -74,6 +69,7 @@ Union_Rule :: struct { type: typeid, mode: Union_Mode, tag: string }
 
 // Registers how union `rule.type` is read and described, replacing any earlier rule for `rule.type`.
 register_union :: proc(reg: ^Registry, rule: Union_Rule) -> runtime.Allocator_Error {
+	if reg == nil { return .Invalid_Argument }
 	for &x in reg.unions {
 		if x.type != rule.type { continue }
 		tag := x.tag if x.tag == rule.tag else kept(reg, rule.tag) or_return
@@ -95,11 +91,10 @@ union_rule_of :: proc(reg: ^Registry, type: typeid) -> (mode: Union_Mode, tag: s
 	return
 }
 
-// Spells `name` according to `style`, allocating with `allocator`. A style of `.None` still clones, so the result is
-// always owned by `allocator`.
+// Spells `name` according to `style` (caller checks `style != .None`), allocating with `allocator`.
 @(private)
-rename_text :: proc(name: string, style: Rename, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
-	if style == .None || len(name) == 0 { return strings.clone(name, allocator) }
+rename_text :: proc(name: string, style: typed.Rename, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
+	if len(name) == 0 { return "", nil }
 	buf, err := make([dynamic]u8, 0, len(name) + 8, allocator)
 	if err != nil { return "", err }
 	if rerr := typed.rename_member(&buf, name, style); rerr != nil {

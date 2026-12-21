@@ -128,8 +128,10 @@ check_byte_set :: proc "contextless" () -> i32 {
 		m_gen[b / 64] |= u64(1) << uint(b % 64)
 	}
 	bs_gen := k.byte_set(m_gen)
-	if bs_gen.buckets {
-		return 31
+	when !k.NO_SIMD {
+		if bs_gen.buckets {
+			return 31
+		}
 	}
 
 	hay: [80]u8
@@ -183,7 +185,7 @@ check_blocks_and_compress :: proc "contextless" () -> i32 {
 	// `compress` alternating even lanes.
 	out: [64]u8
 	keep := u64(0x5555_5555_5555_5555)
-	n := k.compress(blk, keep, raw_data(out[:]))
+	n := k.compress(.Base, blk, keep, raw_data(out[:]))
 	if n != 32 {
 		return 44
 	}

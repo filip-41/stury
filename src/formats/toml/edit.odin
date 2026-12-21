@@ -111,7 +111,7 @@ validate_toml_raw_value :: proc(raw: string, spec: Spec, budget: tape.Budget, sc
 	}
 	defer tape.destroy_document(&doc)
 	if len(doc.nodes) == 0 || doc.nodes[0].kind != .Object {
-		return edit.refuse(.Unspellable_Value, "raw TOML fragment must be a single value", base_node)
+		return edit.refuse(.Unspellable_Value, "raw TOML fragment must be a single value")
 	}
 	r := tape.Reader{doc = &doc}
 	ch, _, cerr := tape.children(r, tape.ROOT, scratch, .All)
@@ -128,7 +128,7 @@ validate_toml_raw_value :: proc(raw: string, spec: Spec, budget: tape.Budget, sc
 		count += 1
 	}
 	if count != 1 {
-		return edit.refuse(.Unspellable_Value, "raw TOML fragment must be a single value", base_node)
+		return edit.refuse(.Unspellable_Value, "raw TOML fragment must be a single value")
 	}
 	return nil
 }
@@ -171,24 +171,24 @@ toml_spell_value :: proc(
 	}
 
 	if kind == .Null {
-		return edit.refuse(.Unspellable_Value, "TOML has no null value", ref_base)
+		return edit.refuse(.Unspellable_Value, "TOML has no null value")
 	}
 
 	// Explicit datetime `.Tag`: validate tag name and value directly with `datetime_starts` + `scan_datetime`, then emit unquoted.
 	if len(tag) > 0 {
 		want := tag_date_kind(tag)
 		if want == .None {
-			return edit.refuse(.Fact_No_Place, "unknown TOML datetime tag", ref_base)
+			return edit.refuse(.Fact_No_Place, "unknown TOML datetime tag")
 		}
 		txt, tmp_tk := edit_node_string(ov, n, base_node, scratch) or_return
 		defer edit.free_tmp_text(tmp_tk, scratch)
 		b := transmute([]u8)txt
 		if !datetime_starts(b, 0) {
-			return edit.refuse(.Fact_No_Place, "invalid TOML date-time value", ref_base)
+			return edit.refuse(.Fact_No_Place, "invalid TOML date-time value")
 		}
 		end, got, v := scan_datetime(b, 0, spec == .Toml_1_1)
 		if v != 0 || end != len(b) || got != want {
-			return edit.refuse(.Fact_No_Place, "the text is not a TOML datetime of the type its tag names", ref_base)
+			return edit.refuse(.Fact_No_Place, "the text is not a TOML datetime of the type its tag names")
 		}
 		append(out, txt) or_return
 		return nil
@@ -198,11 +198,11 @@ toml_spell_value :: proc(
 		#partial switch style {
 		case .Single, .Double, .Multiline_Double, .Multiline_Single, .Literal, .Folded:
 			if kind != .String {
-				return edit.refuse(.Fact_No_Place, "a quoting style applies only to a string", ref_base)
+				return edit.refuse(.Fact_No_Place, "a quoting style applies only to a string")
 			}
 		case .Hex, .Octal, .Binary:
 			if kind != .Number {
-				return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", ref_base)
+				return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer")
 			}
 			valid_base_int := false
 			if n != nil && n.state == .Replaced {
@@ -216,11 +216,11 @@ toml_spell_value :: proc(
 				}
 			}
 			if !valid_base_int {
-				return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", ref_base)
+				return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer")
 			}
 		case .Block, .Flow, .Dotted, .Implicit:
 			if kind != .Object && kind != .Array {
-				return edit.refuse(.Fact_No_Place, "a container style applies only to a table or array", ref_base)
+				return edit.refuse(.Fact_No_Place, "a container style applies only to a table or array")
 			}
 		}
 	}
@@ -239,7 +239,7 @@ toml_spell_value :: proc(
 			return nil
 		case .Int, .Uint:
 			if n.val.kind == .Uint && n.val.u > u64(max(i64)) {
-				return edit.refuse(.Unspellable_Value, "TOML integer exceeds max(i64)", ref_base)
+				return edit.refuse(.Unspellable_Value, "TOML integer exceeds max(i64)")
 			}
 			// jq normalizes integral floats (`2.0` -> `2`, `2.5e3` -> `2500`), so an integer-valued
 			// replacement onto an existing float node keeps the node a float when exact in f64 and
@@ -277,7 +277,7 @@ toml_spell_value :: proc(
 			return nil
 		case .String:
 			if !kernel.utf8_valid(transmute([]u8)n.val.text) {
-				return edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8", ref_base)
+				return edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8")
 			}
 			// Preserve native unquoted TOML datetime literal when updating an existing TOML date/time node
 			// with a valid TOML date/time string, unless `.@tag` was explicitly deleted or a quoting style was requested.
@@ -302,7 +302,7 @@ toml_spell_value :: proc(
 		txt, tmp_tk := edit_node_string(ov, n, base_node, scratch) or_return
 		defer edit.free_tmp_text(tmp_tk, scratch)
 		if !utf8.valid_string(txt) {
-			return edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8", ref_base)
+			return edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8")
 		}
 		if wrote := spell_toml_styled_string(out, txt, style, false) or_return; wrote {
 			return nil
@@ -320,7 +320,7 @@ toml_spell_value :: proc(
 	// Validate UTF-8 on strings before calling `toml.write` (which replaces invalid bytes with U+FFFD).
 	for nd in tmp_doc.nodes {
 		if nd.kind == .String && !utf8.valid_string(string(tape.span_bytes(&tmp_doc, nd.lo, nd.n))) {
-			return edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8", ref_base)
+			return edit.refuse(.Unspellable_Value, "TOML string must be valid UTF-8")
 		}
 	}
 

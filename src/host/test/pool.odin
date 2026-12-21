@@ -9,7 +9,7 @@ import "stury:host"
 import "stury:lib/core/tape"
 import "stury:testkit/util"
 
-// Runs `task(arg)` on the caller and on up to `n` of the runner's threads, as `tape.fan` does on all of them.
+// Runs `task(arg)` on the caller and on up to `n` of the runner's threads.
 run :: proc(runner: ^tape.Runner, n: int, task: proc(arg: rawptr), arg: rawptr) {
 	runner.start(runner.data, n, task, arg)
 	task(arg)
@@ -212,18 +212,14 @@ empty_or_nil_first_calls_do_not_spawn_threads :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&b.arrived), 3)
 }
 
-// `tape.fan` and `tape.fan_each` over `&pool.runner` run every item exactly once across pool sizes.
+// `tape.fan_each` over `&pool.runner` runs every item exactly once across pool sizes.
 @(test)
-tape_fan_and_fan_each_over_pool :: proc(t: ^testing.T) {
+tape_fan_each_over_pool :: proc(t: ^testing.T) {
 	util.deadline(t)
 	for workers in ([]int{1, 2, 4, 8}) {
 		pool: host.Pool
 		testing.expect_value(t, host.pool_init(&pool, workers), nil)
 		defer host.pool_destroy(&pool)
-
-		fan_count: int
-		tape.fan(&pool.runner, bump, &fan_count)
-		testing.expect(t, 1 <= fan_count && fan_count <= workers)
 
 		for n in ([]int{0, 1, 2, 7, 64}) {
 			expect_fan_each_hits(t, &pool.runner, n)

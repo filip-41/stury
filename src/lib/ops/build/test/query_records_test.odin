@@ -215,93 +215,6 @@ query_nil_format_respects_dups_first :: proc(t: ^testing.T) {
 	testing.expect(t, !okl2)
 }
 
-// `parts_validate` and `parts_build` reject `len(parts) == 0`, handle `parts_opens` and `part_cut_short`,
-// join a 2-part seam build with `segments_dups`, fall back on `astray`, and enforce `Budget.steps`.
-@(test)
-parts_validate_and_build :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	src := transmute([]u8)string(`[1,2,3,4]`)
-
-	dummy_val_walk :: proc(s: []u8, parts: []build.Part, k: int, opts: tape.Options, data: rawptr) {
-		_, _, _, _, _ = s, parts, k, opts, data
-	}
-	dummy_build_walk :: proc(s: []u8, parts: []build.Part, k: int, seg: ^build.Segment, opts: tape.Options, data: rawptr) {
-		_, _, _, _, _, _ = s, parts, k, seg, opts, data
-	}
-
-	// Empty `parts` returns `done = false` / `built = false` immediately without error.
-	verr0, vdone0 := build.parts_validate(src, nil, {}, nil, dummy_val_walk)
-	testing.expect(t, verr0 == nil && !vdone0)
-	bdoc0, berr0, bdone0 := build.parts_build(src, &MOCK_FMT, &MOCK_RULES, nil, {}, 0, context.allocator, context.allocator, dummy_build_walk, nil, nil)
-	defer tape.destroy(&bdoc0)
-	testing.expect(t, berr0 == nil && !bdone0)
-
-	// `part_cut_short` clears `.Truncated` at `p.to` and marks `astray` when `p.err == nil`.
-	p_trunc := build.Part{to = 4, err = tape.Fault{at = 4, kind = .Truncated}}
-	build.part_cut_short(&p_trunc)
-	testing.expect(t, p_trunc.err == nil && !p_trunc.astray)
-
-	p_clean := build.Part{to = 4, err = nil}
-	build.part_cut_short(&p_clean)
-	testing.expect(t, p_clean.astray)
-
-	// 2-part seam build over `[1,2,3,4]`: part 0 writes `[`, `1`, `2`; part 1 starts inside `.Array` and writes `3`, `4`, `]`.
-	kinds := [?]tape.Kind{.Array}
-	parts := [2]build.Part {
-		{from = 0, to = 4, opens_at = 0, opens_n = 0, levels = 2, nodes = 3},
-		{from = 4, to = 9, opens_at = 0, opens_n = 1, levels = 2, nodes = 2},
-	}
-	build.parts_opens(parts[:], kinds[:])
-	testing.expect_value(t, len(parts[0].opens), 0)
-	testing.expect_value(t, len(parts[1].opens), 1)
-	testing.expect_value(t, parts[1].opens[0], tape.Kind.Array)
-
-	two_part_walk :: proc(s: []u8, ps: []build.Part, k: int, seg: ^build.Segment, opts: tape.Options, data: rawptr) {
-		_, _, _ = s, opts, data
-		if k == 0 {
-			toks := [3]tape.Token {
-				{lo = 0, n = 1, kind = .Array, role = .Value},
-				{lo = 1, n = 1, kind = .Number, role = .Value},
-				{lo = 3, n = 1, kind = .Number, role = .Value},
-			}
-			for tok in toks {
-				seg.regs, _ = build.builder_hook(&seg.b, seg.regs, tok)
-			}
-			ps[0].err = tape.Fault{at = u64(ps[0].to), kind = .Truncated}
-			build.part_cut_short(&ps[0])
-		} else {
-			toks := [3]tape.Token {
-				{lo = 5, n = 1, kind = .Number, role = .Value},
-				{lo = 7, n = 1, kind = .Number, role = .Value},
-				{lo = 8, n = 1, kind = .End, role = .Value},
-			}
-			for tok in toks {
-				seg.regs, _ = build.builder_hook(&seg.b, seg.regs, tok)
-			}
-			ps[1].close = 9
-		}
-	}
-
-	doc, err, built := build.parts_build(src, &MOCK_FMT, &MOCK_RULES, parts[:], {}, 0, context.allocator, context.allocator, two_part_walk, nil, nil)
-	testing.expect(t, built && err == nil)
-	defer tape.destroy(&doc)
-	testing.expect_value(t, len(doc.nodes), 5)
-	testing.expect_value(t, doc.nodes[0].n, u32(5))
-	testing.expect_value(t, tape.child_count(&doc, tape.ROOT, doc.nodes[0]), 4)
-	testing.expect_value(t, node_text_raw(&doc, 1), "1")
-	testing.expect_value(t, node_text_raw(&doc, 4), "4")
-
-	// `parts_validate` propagates non-OOM errors and falls back on `astray`.
-	astray_walk :: proc(s: []u8, ps: []build.Part, k: int, opts: tape.Options, data: rawptr) {
-		_, _, _ = s, opts, data
-		if k == 1 {
-			ps[k].astray = true
-		}
-	}
-	verr_a, vdone_a := build.parts_validate(src, parts[:], {}, nil, astray_walk)
-	testing.expect(t, verr_a == nil && !vdone_a)
-}
-
 // `frame_init` handles short (<8) inline paths, deep (>8) heap paths with `frame_level`/`frame_free`,
 // and `mem.nil_allocator()` OOM without crashing.
 @(test)
@@ -463,6 +376,12 @@ records_validate_next_scan_features :: proc(t: ^testing.T) {
 	strings.write_string(&sb, "{bad_walk\n")
 	strings.write_string(&sb, `{"k":99}`)
 	strings.write_byte(&sb, '\n')
+	strings.write_string(&sb, `{"k":[`)
+	for i in 0 ..< 70 {
+		if i > 0 { strings.write_byte(&sb, ',') }
+		fmt.sbprintf(&sb, "%d", i + 100)
+	}
+	strings.write_string(&sb, "]}\n")
 	stream4 := transmute([]u8)strings.to_string(sb)
 
 	pk := []tape.Step{tape.Name("k")}
@@ -474,18 +393,20 @@ records_validate_next_scan_features :: proc(t: ^testing.T) {
 	defer delete(q4)
 	r4 := tape.Records{src = stream4, framing = .Lines, skip_bad = true, quarantine = &q4, skip = test_skip}
 	defer tape.destroy(&r4)
-	out4: [5]tape.Record
-	docs4: [5]tape.Document
+	out4: [6]tape.Record
+	docs4: [6]tape.Document
 	n4 := build.records_scan(&r4, &dm, out4[:], docs4[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_scan_rewalk, mock_bound, test_frame, scan_walk)
-	testing.expect_value(t, n4, 3)
+	testing.expect_value(t, n4, 4)
 	testing.expect_value(t, r4.err, nil)
 	testing.expect_value(t, len(q4), 2)
 	a40, p40, ok40 := tape.answer({&docs4[0], nil}, 0, 0)
 	a41, p41, ok41 := tape.answer({&docs4[1], nil}, 0, 0)
 	a42, p42, ok42 := tape.answer({&docs4[2], nil}, 0, 0)
+	a43, p43, ok43 := tape.answer({&docs4[3], nil}, 0, 0)
 	testing.expect(t, ok40 && p40 == .Found && node_text_raw(&docs4[0], a40) == "1")
 	testing.expect(t, ok41 && p41 == .Found && tape.child_count(&docs4[1], a41, docs4[1].nodes[a41]) == 85)
 	testing.expect(t, ok42 && p42 == .Found && node_text_raw(&docs4[2], a42) == "99")
+	testing.expect(t, ok43 && p43 == .Found && tape.child_count(&docs4[3], a43, docs4[3].nodes[a43]) == 70)
 }
 
 // `query` stops early once every limited path reaches its `limit`, avoiding visiting/storing remaining matches.
@@ -529,7 +450,7 @@ query_limit_early_stop :: proc(t: ^testing.T) {
 	testing.expect(t, ok0 && pr0 == .Found && node_text_raw(&q_tight, a0) == "0" && !extra0)
 	testing.expect(t, fok0 && fpr0 == .Found && a0 == f0)
 
-	// Multi-path all-limited with an early `.Missing` (triggering `q.unsorted`) still stops early and stays exact.
+	// Multi-path all-limited with an early `.Wrong_Kind` still stops early and stays exact.
 	p_miss := []tape.Step{tape.Name("missing")}
 	dm2, derr2 := tape.demand_of([][]tape.Step{p_miss, p_sub_v}, limits = {1, 1})
 	testing.expect_value(t, derr2, nil)
@@ -574,11 +495,8 @@ query_fast_paths_and_edge_cases :: proc(t: ^testing.T) {
 		defer strings.builder_destroy(&sb)
 		strings.write_string(&sb, `{"logs":[`)
 		for i in 0 ..< 120 {
-			if i > 0 {
-				strings.write_byte(&sb, ',')
-			}
+			if i > 0 { strings.write_byte(&sb, ',') }
 			if i % 5 == 0 {
-				// Nested object member to exercise nested `query_emit_all` alongside flat objects.
 				fmt.sbprintf(&sb, `{{"id":"id%d","nested":{{"v":%d}},"empty":{{}},"arr":[1,2],"n":%d}}`, i, i, i * 10)
 			} else {
 				fmt.sbprintf(&sb, `{{"id":"id%d","a":%d,"b":%d,"c":%d,"d":%d,"e":%d}}`, i, i, i + 1, i + 2, i + 3, i + 4)
@@ -589,7 +507,6 @@ query_fast_paths_and_edge_cases :: proc(t: ^testing.T) {
 		testing.expect_value(t, err, nil)
 		defer tape.destroy(&doc)
 
-		// Single-path `.logs[].id` (direct `Name` leaf + `all_only` + `simple_mode`).
 		p_id := []tape.Step{tape.Name("logs"), tape.All{}, tape.Name("id")}
 		dm_id, e1 := tape.demand_of([][]tape.Step{p_id})
 		testing.expect_value(t, e1, nil)
@@ -606,7 +523,6 @@ query_fast_paths_and_edge_cases :: proc(t: ^testing.T) {
 		_, _, extra_id := tape.answer({&q_id, nil}, 0, 120)
 		testing.expect(t, !extra_id)
 
-		// Single-path `.logs[][]` (direct flat & nested object `All` + `all_only` + `simple_mode` > 512 answers).
 		p_all_all := []tape.Step{tape.Name("logs"), tape.All{}, tape.All{}}
 		dm_aa, e2 := tape.demand_of([][]tape.Step{p_all_all})
 		testing.expect_value(t, e2, nil)
@@ -615,21 +531,19 @@ query_fast_paths_and_edge_cases :: proc(t: ^testing.T) {
 		q_aa, qe2 := build.query({&doc, nil}, &dm_aa)
 		testing.expect_value(t, qe2, nil)
 		defer tape.destroy(&q_aa)
-		// 24 nested entries * 5 members + 96 flat entries * 6 members = 120 + 576 = 696 answers.
+		// 24 nested entries * 5 members + 96 flat entries * 6 members = 696 answers.
 		testing.expect_value(t, int(q_aa.partial.starts[1]), 696)
 		n_first, p_first, ok_first := tape.answer({&q_aa, nil}, 0, 0)
 		n_last, p_last, ok_last := tape.answer({&q_aa, nil}, 0, 695)
 		testing.expect(t, ok_first && p_first == .Found && node_text_raw(&q_aa, n_first) == "id0")
 		testing.expect(t, ok_last && p_last == .Found && node_text_raw(&q_aa, n_last) == "123")
 
-		// Empty containers, flat array, nested array, negative index, and multi-path `All` + `Name` + `Index`.
-		p_eobj := []tape.Step{tape.Name("empty_obj"), tape.All{}}
-		p_earr := []tape.Step{tape.Name("empty_arr"), tape.All{}}
-		p_farr := []tape.Step{tape.Name("flat_arr"), tape.All{}}
-		p_narr := []tape.Step{tape.Name("nest_arr"), tape.All{}}
-		p_neg := []tape.Step{tape.Name("flat_arr"), tape.Index(-1)}
-		p_oob := []tape.Step{tape.Name("flat_arr"), tape.Index(-10)}
-		dm_multi, e3 := tape.demand_of([][]tape.Step{p_all_all, p_id, p_eobj, p_earr, p_farr, p_narr, p_neg, p_oob})
+		dm_multi, e3 := tape.demand_of([][]tape.Step{
+			p_all_all, p_id,
+			{tape.Name("empty_obj"), tape.All{}}, {tape.Name("empty_arr"), tape.All{}},
+			{tape.Name("flat_arr"), tape.All{}}, {tape.Name("nest_arr"), tape.All{}},
+			{tape.Name("flat_arr"), tape.Index(-1)}, {tape.Name("flat_arr"), tape.Index(-10)},
+		})
 		testing.expect_value(t, e3, nil)
 		defer tape.destroy(&dm_multi)
 
@@ -637,12 +551,10 @@ query_fast_paths_and_edge_cases :: proc(t: ^testing.T) {
 		testing.expect_value(t, qe3, nil)
 		defer tape.destroy(&q_multi)
 		rm := tape.Reader{&q_multi, nil}
-		testing.expect_value(t, int(q_multi.partial.starts[1] - q_multi.partial.starts[0]), 696)
-		testing.expect_value(t, int(q_multi.partial.starts[2] - q_multi.partial.starts[1]), 120)
-		testing.expect_value(t, int(q_multi.partial.starts[3] - q_multi.partial.starts[2]), 0)
-		testing.expect_value(t, int(q_multi.partial.starts[4] - q_multi.partial.starts[3]), 0)
-		testing.expect_value(t, int(q_multi.partial.starts[5] - q_multi.partial.starts[4]), 3)
-		testing.expect_value(t, int(q_multi.partial.starts[6] - q_multi.partial.starts[5]), 3)
+		want_counts := [?]int{696, 120, 0, 0, 3, 3}
+		for wc, i in want_counts {
+			testing.expect_value(t, int(q_multi.partial.starts[i + 1] - q_multi.partial.starts[i]), wc)
+		}
 		nn, pn, okn := tape.answer(rm, 6, 0)
 		testing.expect(t, okn && pn == .Found && node_text_raw(&q_multi, nn) == "30")
 		_, po, oko := tape.answer(rm, 7, 0)
@@ -655,41 +567,26 @@ query_fast_paths_and_edge_cases :: proc(t: ^testing.T) {
 		testing.expect_value(t, err, nil)
 		defer tape.destroy(&doc)
 
-		p_a := []tape.Step{tape.Name("a")}
-		dm_a, e1 := tape.demand_of([][]tape.Step{p_a})
+		dm_a, e1 := tape.demand_of([][]tape.Step{{tape.Name("a")}})
 		testing.expect_value(t, e1, nil)
 		defer tape.destroy(&dm_a)
-
-		// `.First` -> "1"
-		qf, ef := build.query({&doc, nil}, &dm_a, {dups = .First})
-		testing.expect_value(t, ef, nil)
-		defer tape.destroy(&qf)
-		nf, pf, okf := tape.answer({&qf, nil}, 0, 0)
-		_, _, more_f := tape.answer({&qf, nil}, 0, 1)
-		testing.expect(t, okf && pf == .Found && node_text_raw(&qf, nf) == "1" && !more_f)
-
-		// `.Last` -> "2"
-		ql, el := build.query({&doc, nil}, &dm_a, {dups = .Last})
-		testing.expect_value(t, el, nil)
-		defer tape.destroy(&ql)
-		nl, pl, okl := tape.answer({&ql, nil}, 0, 0)
-		_, _, more_l := tape.answer({&ql, nil}, 0, 1)
-		testing.expect(t, okl && pl == .Found && node_text_raw(&ql, nl) == "2" && !more_l)
-
-		// `.Group` -> "1", "2"
-		qg, eg := build.query({&doc, nil}, &dm_a, {dups = .Group})
-		testing.expect_value(t, eg, nil)
-		defer tape.destroy(&qg)
-		ng0, pg0, okg0 := tape.answer({&qg, nil}, 0, 0)
-		ng1, pg1, okg1 := tape.answer({&qg, nil}, 0, 1)
-		_, _, more_g := tape.answer({&qg, nil}, 0, 2)
-		testing.expect(t, okg0 && pg0 == .Found && node_text_raw(&qg, ng0) == "1")
-		testing.expect(t, okg1 && pg1 == .Found && node_text_raw(&qg, ng1) == "2")
-		testing.expect(t, !more_g)
+		dup_cases := [?]struct{ d: tape.Duplicates, want: []string }{
+			{.First, {"1"}}, {.Last, {"2"}}, {.Group, {"1", "2"}},
+		}
+		for dc in dup_cases {
+			qd, ed := build.query({&doc, nil}, &dm_a, {dups = dc.d})
+			testing.expect_value(t, ed, nil)
+			defer tape.destroy(&qd)
+			for w, idx in dc.want {
+				nd, pd, okd := tape.answer({&qd, nil}, 0, idx)
+				testing.expect(t, okd && pd == .Found && node_text_raw(&qd, nd) == w)
+			}
+			_, _, more := tape.answer({&qd, nil}, 0, len(dc.want))
+			testing.expect(t, !more)
+		}
 
 		// `All{}` returns all 3 members in source order under `.First`, `.Last`, and `.Group`.
-		p_all := []tape.Step{tape.All{}}
-		dm_all, e2 := tape.demand_of([][]tape.Step{p_all})
+		dm_all, e2 := tape.demand_of([][]tape.Step{{tape.All{}}})
 		testing.expect_value(t, e2, nil)
 		defer tape.destroy(&dm_all)
 		for dups in ([3]tape.Duplicates{.First, .Last, .Group}) {
@@ -828,8 +725,8 @@ query_all_on_object_with_container_keys :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	src := transmute([]u8)string("12firstk3secondsthird")
-	nodes := [?]tape.Node{
-		{lo = 0, n = 12, kind = .Object, role = .Value, spelling = 3},
+	doc_nodes := [?]tape.Node{
+		{lo = 0, n = 11, kind = .Object, role = .Value, spelling = 3},
 		// Member 0: key `[1, 2]` (3 nodes) -> value `"first"` (at index 4)
 		{lo = 0, n = 3, kind = .Array, role = .Key, spelling = 2},
 		{lo = 0, n = 1, kind = .Number, role = .Value},
@@ -844,53 +741,39 @@ query_all_on_object_with_container_keys :: proc(t: ^testing.T) {
 		{lo = 15, n = 1, kind = .String, role = .Key},
 		{lo = 16, n = 5, kind = .String, role = .Value},
 	}
-	// Fix root node count to actual len(nodes) == 11.
-	doc_nodes := nodes
-	doc_nodes[0].n = u32(len(doc_nodes))
 	doc := tape.Document{src = src, nodes = doc_nodes[:], format = &MOCK_FMT}
+	expect_all_values :: proc(t: ^testing.T, qdoc: ^tape.Document, path: int, label: string) {
+		want := [?]string{"first", "second", "third"}
+		for w, idx in want {
+			n, pr, ok := tape.answer({qdoc, nil}, path, idx)
+			testing.expectf(t, ok && pr == .Found && node_text_raw(qdoc, n) == w, "%s All[%d]: got %q want %q", label, idx, node_text_raw(qdoc, n), w)
+		}
+		_, _, extra := tape.answer({qdoc, nil}, path, len(want))
+		testing.expect(t, !extra)
+	}
 
 	// 1. Single-path SIMPLE fast path (`All{}`).
 	{
-		p_all := []tape.Step{tape.All{}}
-		dm, derr := tape.demand_of([][]tape.Step{p_all})
+		dm, derr := tape.demand_of([][]tape.Step{{tape.All{}}})
 		testing.expect_value(t, derr, nil)
 		defer tape.destroy(&dm)
-
 		qdoc, qerr := build.query({&doc, nil}, &dm)
 		testing.expect_value(t, qerr, nil)
 		defer tape.destroy(&qdoc)
-
-		want := [?]string{"first", "second", "third"}
-		for w, idx in want {
-			n, pr, ok := tape.answer({&qdoc, nil}, 0, idx)
-			testing.expectf(t, ok && pr == .Found && node_text_raw(&qdoc, n) == w, "simple All[%d]: got %q want %q", idx, node_text_raw(&qdoc, n), w)
-		}
-		_, _, extra := tape.answer({&qdoc, nil}, 0, len(want))
-		testing.expect(t, !extra)
+		expect_all_values(t, &qdoc, 0, "simple")
 	}
 
 	// 2. Multi-path non-SIMPLE `query_emit_all_loop` (empty root path `{}` alongside `{All{}}`).
 	{
-		p_root := []tape.Step{}
-		p_all := []tape.Step{tape.All{}}
-		dm, derr := tape.demand_of([][]tape.Step{p_root, p_all})
+		dm, derr := tape.demand_of([][]tape.Step{{}, {tape.All{}}})
 		testing.expect_value(t, derr, nil)
 		defer tape.destroy(&dm)
-
 		qdoc, qerr := build.query({&doc, nil}, &dm)
 		testing.expect_value(t, qerr, nil)
 		defer tape.destroy(&qdoc)
-
 		nr, pr, okr := tape.answer({&qdoc, nil}, 0, 0)
 		testing.expect(t, okr && pr == .Found && nr == tape.ROOT)
-
-		want := [?]string{"first", "second", "third"}
-		for w, idx in want {
-			n, p, ok := tape.answer({&qdoc, nil}, 1, idx)
-			testing.expectf(t, ok && p == .Found && node_text_raw(&qdoc, n) == w, "multi All[%d]: got %q want %q", idx, node_text_raw(&qdoc, n), w)
-		}
-		_, _, extra := tape.answer({&qdoc, nil}, 1, len(want))
-		testing.expect(t, !extra)
+		expect_all_values(t, &qdoc, 1, "multi")
 	}
 }
 
@@ -922,8 +805,8 @@ query_nil_guards_held_path_oom_and_parallel_bounds :: proc(t: ^testing.T) {
 	defer tape.destroy(&wide_doc)
 	hp: build.Held_Path
 	defer build.held_path_destroy(&hp)
-	ok_wide := build.held_path_open(&hp, &wide_doc, &MOCK_FMT, &MOCK_RULES, .Elements, .All, []tape.Step{tape.Name("k")}, mem.nil_allocator())
-	testing.expect(t, ok_wide) // 4 inline targets succeeded before 5th spilled and set end_err
+	ok_wide := build.held_path_open(&hp, &wide_doc, &MOCK_RULES, .Elements, .All, []tape.Step{tape.Name("k")}, mem.nil_allocator())
+	testing.expect(t, !ok_wide && hp.count == 0)
 	testing.expect_value(t, hp.end_err, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 
 	// 3. `held_path_open` exceeding 16-frame inline stack under `nil_allocator` fails cleanly with `.Out_Of_Memory`.
@@ -946,16 +829,58 @@ query_nil_guards_held_path_oom_and_parallel_bounds :: proc(t: ^testing.T) {
 	}
 	hp_deep: build.Held_Path
 	defer build.held_path_destroy(&hp_deep)
-	ok_deep := build.held_path_open(&hp_deep, &deep_doc, &MOCK_FMT, &MOCK_RULES, .Elements, .First, deep_path[:], mem.nil_allocator())
+	ok_deep := build.held_path_open(&hp_deep, &deep_doc, &MOCK_RULES, .Elements, .First, deep_path[:], mem.nil_allocator())
 	testing.expect(t, !ok_deep)
 	testing.expect_value(t, hp_deep.end_err, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 
 	// 4. `can_parallel_records` with `r.pos > len(r.src)` returns false instead of underflowing.
-	runner := tape.Runner{threads = 2}
+	runner := tape.Runner{
+		threads = 2,
+		start   = proc(_: rawptr, _: int, _: proc(rawptr), _: rawptr) {},
+		finish  = proc(_: rawptr) {},
+	}
 	rec := tape.Records{
 		src  = transmute([]u8)string("short"),
 		pos  = 100,
 		opts = {runner = &runner},
 	}
 	testing.expect(t, !build.can_parallel_records(&rec, 128))
+
+	// 5. Columnar demand guards: `ncols < 0`, `s.limit` overflow, and negative `total_rows`.
+	_, _, _, nerr := build.alloc_flat_table_nodes(1, -1, {}, 1 << 20, context.allocator)
+	nex, is_nex := nerr.(tape.Exceeded)
+	testing.expect(t, is_nex && nex.kind == .Nodes)
+	dm_lim, _ := tape.demand_of([][]tape.Step{{tape.Slice{lo = 2, hi = 10, limit = max(i32)}}})
+	defer tape.destroy(&dm_lim)
+	cm :: proc "contextless" (_: rawptr, _: int, _: string) -> bool { return false }
+	keep1: [1]bool
+	plim := build.analyze_columnar_demand(&dm_lim, 10, keep1[:], rawptr(nil), cm)
+	pneg := build.analyze_columnar_demand(&dm_lim, -5, keep1[:], rawptr(nil), cm)
+	testing.expect(t, plim.row_lo == 2 && plim.row_hi == 10 && pneg.row_lo == 0 && pneg.row_hi == 0)
+	empty_doc: tape.Document
+	testing.expect_value(t, build.finalize_pruned_row(&empty_doc, 1, nil, context.allocator), nil)
+
+	// 6. B041 C1: `records_scan_chunks` refuses parallel slab allocation when `budget.memory != 0`.
+	big := make([]u8, max(tape.PARALLEL_RECORDS_FROM, 8))
+	defer delete(big)
+	rs := tape.Records{src = big, opts = {runner = &runner, budget = {memory = 4096}}}
+	plan_win :: proc(r: ^tape.Records, limit: int, chunks: []tape.Record_Chunk, _: rawptr) -> (int, int, int, bool) {
+		chunks[0] = {lo = 0, hi = 1, count = 1, offset = 0, limit = 1}
+		chunks[1] = {lo = 1, hi = 2, count = 1, offset = 1, limit = 1}
+		return 2, 2, 64, true
+	}
+	run_sw :: proc(_: rawptr, w: ^build.Scan_Worker, _: int) { w.chunks[0].done, w.chunks[0].end_pos = 1, 1 }
+	sn, sdone := build.records_scan_chunks(&rs, &MOCK_FMT, &dm, nil, '\n', 64, context.allocator, nil, nil, nil, run_sw, plan_win)
+	testing.expect(t, sn == 0 && !sdone)
+
+	// 7. B041 C2: `records_validate_chunks` preserves `c.fatal` when `out` fills at EOF.
+	rv := tape.Records{src = big[:8], opts = {runner = &runner}}
+	vchunks := [2]tape.Record_Chunk{{lo = 0, hi = 8, count = 1}, {lo = 8, hi = 8}}
+	vout: [1]tape.Record
+	run_vw :: proc(_: rawptr, w: ^build.Validate_Worker) {
+		_, _ = append(&w.bads[0].entries, build.Bad_Entry{rec = {lo = 0, hi = 8}, index_after = 1, pos_after = 8})
+		w.chunks[0].fatal = tape.Exceeded{kind = .Steps}
+	}
+	vn, vdone := build.records_validate_chunks(&rv, vout[:], vchunks[:], context.allocator, nil, run_vw)
+	testing.expect(t, vn == 1 && vdone && rv.at == .Done && rv.err != nil)
 }

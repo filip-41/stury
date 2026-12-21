@@ -295,7 +295,7 @@ rw_handle_start_tag :: proc(r: ^Rewriter, tok: ^Html_Token) -> Token_Action {
 
 	clear(&r.scratch_elem_hits)
 	for &h, hid in r.elem_handlers {
-		if css.match_stream(&h.sel, r.scratch_mstack[:], true) {
+		if css.match_stream(&h.sel, r.scratch_mstack[:]) {
 			if _, aerr := append(&r.scratch_elem_hits, hid); aerr != nil {
 				r.err = rw_oom_err(r)
 				return .Stop
@@ -314,7 +314,7 @@ rw_handle_start_tag :: proc(r: ^Rewriter, tok: ^Html_Token) -> Token_Action {
 		}
 	}
 	for &h, hid in r.text_handlers {
-		if css.match_stream(&h.sel, r.scratch_mstack[:], true) {
+		if css.match_stream(&h.sel, r.scratch_mstack[:]) {
 			dup := false
 			for existing in r.scratch_text_hits {
 				if existing == hid { dup = true; break }

@@ -44,6 +44,14 @@ Token_Tape :: struct {
 	flags:           tape.Doc_Flags,
 }
 
+@(private = "file", require_results)
+token_tape_open_framed_root :: proc(t: ^Token_Tape) -> runtime.Allocator_Error {
+	docbuf.push(&t.nodes, tape.Node{kind = .Array, role = .Value}) or_return
+	t.open[0] = Open_Container{at = 0}
+	t.open_depth = 1
+	return nil
+}
+
 // Starts `t`; under `framed`, accepts any number of root values wrapped in a synthetic root array.
 @(require_results)
 token_tape_start :: proc(t: ^Token_Tape, framed: bool, max_depth: int, allocator: runtime.Allocator) -> runtime.Allocator_Error {
@@ -55,13 +63,10 @@ token_tape_start :: proc(t: ^Token_Tape, framed: bool, max_depth: int, allocator
 	t.open, t.open_held = &t.open_inline[0], OPEN_INLINE
 	sequence_start(&t.seq, framed, max_depth, allocator)
 	if framed {
-		if err := docbuf.grow_for(&t.nodes, 1); err != nil {
+		if err := token_tape_open_framed_root(t); err != nil {
 			token_tape_drop(t)
 			return err
 		}
-		append(&t.nodes, tape.Node{kind = .Array, role = .Value})
-		t.open[0] = Open_Container{at = 0}
-		t.open_depth = 1
 	}
 	return nil
 }
@@ -79,7 +84,7 @@ token_tape_drop :: proc(t: ^Token_Tape) {
 	t^ = {}
 }
 
-// Validates `text`, advances `seq`, and appends to `t` (unless `skip_root && place.root`), rolling back `seq` on OOM when `ROLLBACK` is true.
+// Validates `text`, advances `seq`, and appends to `t` (unless `skip_root && place.depth == 0`), rolling back `seq` on OOM when `ROLLBACK` is true.
 @(require_results)
 token_tape_take_under :: #force_inline proc(t: ^Token_Tape, seq: ^Sequence, kind: Token_Kind, text: string, skip_root: bool, $ROLLBACK: bool) -> (place: Place, err: Error) {
 	spelling, ok := token_text_ok(kind, text, t.allow_nonfinite)
@@ -93,7 +98,7 @@ token_tape_take_under :: #force_inline proc(t: ^Token_Tape, seq: ^Sequence, kind
 	if err != nil {
 		return {}, err
 	}
-	if skip_root && place.root {
+	if skip_root && place.depth == 0 {
 		return place, nil
 	}
 	if err = token_tape_push(t, kind, text, spelling, !place.value); err != nil {
@@ -128,32 +133,42 @@ token_tape_bytes :: proc(t: ^Token_Tape, data: []u8) -> Error {
 }
 
 @(private = "file", require_results)
-token_tape_push_bytes :: proc(t: ^Token_Tape, data: []u8, counts_child: bool) -> Error {
+token_tape_append_text :: #force_inline proc(t: ^Token_Tape, data: []u8) -> (lo: u64, n: u32, err: runtime.Allocator_Error) {
 	when size_of(int) > size_of(u32) {
-		if len(t.nodes) >= int(tape.NO_NODE) - 1 || len(data) > int(max(u32)) {
-			return .Out_Of_Memory
+		if len(data) > int(max(u32)) {
+			return 0, 0, .Out_Of_Memory
 		}
 	}
 	texts_len := len(t.texts)
 	if len(data) > max(int) - texts_len {
-		return .Out_Of_Memory
+		return 0, 0, .Out_Of_Memory
 	}
 	if len(data) > 0 {
-		if cap(t.texts) - texts_len < len(data) {
+		if intrinsics.expect(cap(t.texts) - texts_len < len(data), false) {
 			docbuf.grow_for(&t.texts, len(data)) or_return
 		}
-		intrinsics.mem_copy_non_overlapping(raw_data(t.texts)[texts_len:], raw_data(data), len(data))
+		if uint(len(data)) <= 16 {
+			intrinsics.mem_copy_non_overlapping(raw_data(t.texts)[texts_len:], raw_data(data), len(data))
+		} else {
+			kernel.copy_short(raw_data(t.texts)[texts_len:], raw_data(data), len(data))
+		}
 		(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len + len(data)
 	}
-	nodes_len := len(t.nodes)
-	if nodes_len == cap(t.nodes) {
-		if err := docbuf.grow_for(&t.nodes, 1); err != nil {
-			(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len
-			return err
+	return u64(texts_len), u32(len(data)), nil
+}
+
+@(private = "file", require_results)
+token_tape_push_bytes :: proc(t: ^Token_Tape, data: []u8, counts_child: bool) -> Error {
+	when size_of(int) > size_of(u32) {
+		if len(t.nodes) >= int(tape.NO_NODE) - 1 {
+			return .Out_Of_Memory
 		}
 	}
-	raw_data(t.nodes)[nodes_len] = tape.Node{kind = .Bytes, role = .Value, lo = u64(texts_len), n = u32(len(data))}
-	(^runtime.Raw_Dynamic_Array)(&t.nodes).len = nodes_len + 1
+	lo, n := token_tape_append_text(t, data) or_return
+	if err := docbuf.push(&t.nodes, tape.Node{kind = .Bytes, role = .Value, lo = lo, n = n}); err != nil {
+		(^runtime.Raw_Dynamic_Array)(&t.texts).len = int(lo)
+		return err
+	}
 	parent := t.open_depth - 1
 	if parent >= 0 && counts_child {
 		t.open[parent].children += 1
@@ -182,15 +197,11 @@ token_tape_fact :: proc(t: ^Token_Tape, kind: tape.Fact_Kind, text: string) -> E
 		return tape.Bad_Option{"fact"}
 	}
 	when size_of(int) > size_of(u32) {
-		if len(t.nodes) >= int(tape.NO_NODE) - 1 || len(text) > int(max(u32)) {
+		if len(t.nodes) >= int(tape.NO_NODE) - 1 {
 			return .Out_Of_Memory
 		}
 	}
-	texts_len := len(t.texts)
-	if len(text) > max(int) - texts_len {
-		return .Out_Of_Memory
-	}
-	f := tape.Fact{lo = u64(texts_len), node = tape.Node_Index(len(t.nodes)), n = u32(len(text)), kind = kind}
+	f := tape.Fact{node = tape.Node_Index(len(t.nodes)), kind = kind}
 	switch kind {
 	case .Style, .Template_Syntax, .Name, .Namespace, .Content, .Absent, .Attribute, .Hidden, .Table, .Defined_Name, .Auto_Filter:
 		return tape.Bad_Option{"fact"}
@@ -202,19 +213,11 @@ token_tape_fact :: proc(t: ^Token_Tape, kind: tape.Fact_Kind, text: string) -> E
 		f.value_at, f.marks = tape.tag_number_marks(num)
 	case .Comment, .Comment_Inline, .Comment_Foot, .Tag, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Formula, .Merge, .Link:
 	}
-	if len(text) > 0 {
-		if cap(t.texts) - texts_len < len(text) {
-			docbuf.grow_for(&t.texts, len(text)) or_return
-		}
-		append(&t.texts, text)
+	f.lo, f.n = token_tape_append_text(t, transmute([]u8)text) or_return
+	if err := docbuf.push(&t.facts, f); err != nil {
+		(^runtime.Raw_Dynamic_Array)(&t.texts).len = int(f.lo)
+		return err
 	}
-	if len(t.facts) == cap(t.facts) {
-		if err := docbuf.grow_for(&t.facts, 1); err != nil {
-			(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len
-			return err
-		}
-	}
-	append(&t.facts, f)
 	t.present += {kind}
 	return nil
 }
@@ -244,25 +247,23 @@ token_tape_push :: #force_inline proc(t: ^Token_Tape, kind: Token_Kind, text: st
 			return .Out_Of_Memory
 		}
 		node.n = u32(len(text))
-		if intrinsics.expect(cap(t.texts) - texts_len < len(text), false) {
-			docbuf.grow_for(&t.texts, len(text)) or_return
+		if len(text) > 0 {
+			if intrinsics.expect(cap(t.texts) - texts_len < len(text), false) {
+				docbuf.grow_for(&t.texts, len(text)) or_return
+			}
+			if uint(len(text)) <= 16 {
+				intrinsics.mem_copy_non_overlapping(raw_data(t.texts)[texts_len:], raw_data(text), len(text))
+			} else {
+				kernel.copy_short(raw_data(t.texts)[texts_len:], raw_data(text), len(text))
+			}
+			(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len + len(text)
 		}
-		if uint(len(text)) <= 16 {
-			intrinsics.mem_copy_non_overlapping(raw_data(t.texts)[texts_len:], raw_data(text), len(text))
-		} else {
-			kernel.copy_short(raw_data(t.texts)[texts_len:], raw_data(text), len(text))
-		}
-		(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len + len(text)
 	}
 	nodes_len := len(t.nodes)
-	if intrinsics.expect(nodes_len == cap(t.nodes), false) {
-		if err := docbuf.grow_for(&t.nodes, 1); err != nil {
-			(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len
-			return err
-		}
+	if err := docbuf.push(&t.nodes, node); err != nil {
+		(^runtime.Raw_Dynamic_Array)(&t.texts).len = texts_len
+		return err
 	}
-	raw_data(t.nodes)[nodes_len] = node
-	(^runtime.Raw_Dynamic_Array)(&t.nodes).len = nodes_len + 1
 	opens := kind == .Object || kind == .Array
 	if opens {
 		if intrinsics.expect(t.open_depth == t.open_held, false) {
@@ -291,19 +292,12 @@ token_text_ok :: #force_inline proc "contextless" (kind: Token_Kind, text: strin
 	if kind != .Number {
 		return 0, true
 	}
-	if intrinsics.expect(allow_nonfinite, false) && is_nonfinite_text(text) {
-		return 0, true
+	if intrinsics.expect(allow_nonfinite, false) {
+		if _, nf_ok := spell.number_nonfinite(text); nf_ok {
+			return 0, true
+		}
 	}
 	return tape.scan_json_number(transmute([]u8)text, true)
-}
-
-@(private = "file", cold, require_results)
-is_nonfinite_text :: #force_no_inline proc "contextless" (text: string) -> bool {
-	switch text {
-	case "NaN", "Inf", "+Inf", "-Inf", "Infinity", "+Infinity", "-Infinity":
-		return true
-	}
-	return false
 }
 
 // Absorbs the workbook-extra flags of a source document into `t` (spreadsheet formulas, merged
@@ -325,10 +319,9 @@ token_tape_reset :: proc(t: ^Token_Tape) {
 	t.ext = nil
 	t.present = {}
 	t.flags = {}
-	t.open_depth = 1
-	t.open[0] = Open_Container{at = 0}
 	t.seq.depth, t.seq.has_root, t.seq.taken = 0, false, 0
-	append(&t.nodes, tape.Node{kind = .Array, role = .Value})
+	err := token_tape_open_framed_root(t)
+	assert(err == nil)
 }
 
 @(require_results)
@@ -336,18 +329,21 @@ token_tape_done :: #force_inline proc "contextless" (t: ^Token_Tape) -> bool {
 	return sequence_done(&t.seq)
 }
 
+@(private = "file")
+TOKEN_FORMAT_FACTS :: tape.COMMENTS + {.Tag, .Tag_Number, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Attribute, .Formula, .Merge, .Link}
+
 // Neutral format for `Token_Tape` documents (decoded UTF-8 strings and strict RFC 8259 decimal numbers).
 @(private = "file", rodata)
 TOKEN_FORMAT := tape.Format {
 	name      = "tokens",
 	id        = 0,
 	options   = .None,
-	facts     = tape.COMMENTS + {.Tag, .Tag_Number, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Attribute},
+	facts     = TOKEN_FORMAT_FACTS,
 	caps      = {.Json_Numbers},
 	dups      = .Last,
-	number    = docbuf.strict_number,
-	same_text = docbuf.plain_same_text,
-	key_hash  = docbuf.plain_key_hash,
+	number    = tape.number_strict,
+	same_text = tape.plain_same_text,
+	key_hash  = tape.plain_key_hash,
 }
 
 @(private = "file", rodata)
@@ -355,12 +351,26 @@ TOKEN_FORMAT_EXTENDED := tape.Format {
 	name      = "tokens",
 	id        = 0,
 	options   = .None,
-	facts     = tape.COMMENTS + {.Tag, .Tag_Number, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Attribute},
+	facts     = TOKEN_FORMAT_FACTS,
 	caps      = {},
 	dups      = .Last,
 	number    = docbuf.extended_number,
-	same_text = docbuf.plain_same_text,
-	key_hash  = docbuf.plain_key_hash,
+	same_text = tape.plain_same_text,
+	key_hash  = tape.plain_key_hash,
+}
+
+// Drops trailing facts at or past `node_count` and recomputes `present^` if any were dropped.
+// Precondition: `facts` is sorted ascending by `.node`.
+@(private = "file", cold)
+trim_trailing_facts :: #force_no_inline proc(facts: ^[dynamic]tape.Fact, present: ^tape.Facts, node_count: int) {
+	for len(facts^) > 0 && i64(facts[len(facts^) - 1].node) >= i64(node_count) {
+		pop(facts)
+	}
+	p: tape.Facts
+	for f in facts^ {
+		p += {f.kind}
+	}
+	present^ = p
 }
 
 // Borrows a `tape.Document` over `t`'s buffered tokens (valid until `token_tape_drop`; caller does not destroy it).
@@ -378,7 +388,9 @@ token_tape_document :: proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime
 	}
 	docbuf.sort_counts(t.counts[:])
 	// A fact given after the last token describes no node.
-	docbuf.trim_trailing_facts(&t.facts, &t.present, len(t.nodes))
+	if len(t.facts) > 0 && i64(t.facts[len(t.facts) - 1].node) >= i64(len(t.nodes)) {
+		trim_trailing_facts(&t.facts, &t.present, len(t.nodes))
+	}
 	fmt := &TOKEN_FORMAT_EXTENDED if t.allow_nonfinite else &TOKEN_FORMAT
 	if .Tag_Number in t.present {
 		docbuf.resolve_wide_tags(t.texts[:], fmt, t.facts[:], &t.ext, t.seq.allocator) or_return
@@ -424,7 +436,7 @@ tape_writer_start :: proc(w: ^Tape_Writer, spec: u8, opts: Options, sink: io.Wri
 tape_writer_end :: proc(w: ^Tape_Writer) -> (text: []u8, err: Error) {
 	defer tape_writer_drop(w)
 	if !token_tape_done(&w.tokens) {
-		return nil, Refused{tape.Node_Index(w.tokens.seq.taken), .Malformed}
+		return nil, Refused{tape.Node_Index(min(u64(max(w.tokens.seq.taken, 0)), u64(max(u32)))), .Malformed}
 	}
 	doc := token_tape_document(&w.tokens) or_return
 	if w.sink.procedure != nil {

@@ -179,6 +179,14 @@ cbor_load_specs_and_duplicate_policies :: proc(t: ^testing.T) {
 	testing.expect_value(t, cbor.load(&m, non_pref, &vp, .Cbor, nil, {}, context.temp_allocator), nil)
 	testing.expect_value(t, vp, testkit.Model_Load_Item{a = 1, b = "ok"})
 
+	// B093 C1: streaming binary floats (f32, multiple_of f64, -0.0 f64, Decimal, Number_Text).
+	Num_Rec :: struct { f: f32, m: f64 `model:"multiple_of=0.5"`, z: f64, d: model.Decimal, nt: model.Number_Text }
+	nm, ncerr := model.compile(nil, Num_Rec); defer model.destroy(&nm); testing.expect_value(t, ncerr, nil)
+	norig := Num_Rec{f = 1.5, m = 2.5, z = -0.0, d = {text = "3.25"}, nt = {text = "4.5"}}
+	nenc, nderr := cbor.dump(&nm, &norig, .Cbor, {}, {}, nil, context.temp_allocator); testing.expect_value(t, nderr, nil)
+	nout: Num_Rec; testing.expect_value(t, cbor.load(&nm, nenc, &nout, .Cbor, nil, {}, context.temp_allocator), nil)
+	testing.expect(t, nout.f == 1.5 && nout.m == 2.5 && nout.z == 0 && nout.d.text == "3.25" && nout.nt.text == "4.5")
+
 	free_all(context.temp_allocator)
 }
 

@@ -29,8 +29,8 @@ PEG_FORMAT := tape.Format {
 	caps      = {},
 	dups      = .Last,
 	number    = peg_number,
-	same_text = docbuf.plain_same_text,
-	key_hash  = docbuf.plain_key_hash,
+	same_text = tape.plain_same_text,
+	key_hash  = tape.plain_key_hash,
 	close_end = peg_close_end,
 	raw_span  = peg_raw_span,
 }
@@ -96,11 +96,7 @@ peg_limits :: proc "contextless" (h: ^Heap, budget: ^Step_Budget, max_nodes: u32
 @(private = "file", require_results)
 peg_fail_budget :: proc(h: ^Heap, kind: tape.Budget_Kind, prog: ^peg.Program = nil, input := "", res: peg.Run_Result = {}) -> Status {
 	if prog != nil && res.steps_used > 0 {
-		pos := clamp(res.furthest_pos, 0, len(input))
-		line, col := 1, 1
-		for i in 0 ..< pos {
-			if input[i] == '\n' { line += 1; col = 1 } else { col += 1 }
-		}
+		line, col := peg.offset_to_line_col(input, res.furthest_pos)
 		rule_name := prog.rules[res.furthest_rule].name if int(res.furthest_rule) < len(prog.rules) else ""
 		label := "PEG step limit exceeded" if kind == .Steps else "PEG node limit exceeded"
 		buf: [256]u8 = ---
@@ -336,20 +332,23 @@ peg_const_node :: proc(em: ^Peg_Emit, const_id: u32) -> (node: tape.Node, status
 	text: string
 	buf: [48]u8
 
-	switch c.kind {
-	case .Null:   kind, text = .Null, "null"
-	case .Bool:   kind, text = .True if c.bool_val else .False, "true" if c.bool_val else "false"
-	case .String: kind, text = .String, c.str_val
-	case .Int:
+	switch v in c {
+	case nil:    kind, text = .Null, "null"
+	case bool:   kind, text = .True if v else .False, "true" if v else "false"
+	case string: kind, text = .String, v
+	case i64:
 		kind = .Number
-		if span.lo == 0 { text = strconv.write_int(buf[:], c.int_val, 10) }
-	case .Float:
-		if math.is_nan(c.float_val) || math.is_inf(c.float_val) {
+		if span.lo == 0 { text = strconv.write_int(buf[:], v, 10) }
+	case u64:
+		kind = .Number
+		if span.lo == 0 { text = strconv.write_uint(buf[:], v, 10) }
+	case f64:
+		if math.is_nan(v) || math.is_inf(v) {
 			kind, text = .Null, "null"
 		} else {
 			kind = .Number
 			if span.lo == 0 {
-				text, _ = spell.format_f64_layout(c.float_val, buf[:], {
+				text, _ = spell.format_f64_layout(v, buf[:], {
 					min_plain_point = -4, max_plain_point = 17,
 					min_exp_digits = 1, trailing_dot_zero = true, keep_neg_zero = true,
 				})
@@ -361,7 +360,10 @@ peg_const_node :: proc(em: ^Peg_Emit, const_id: u32) -> (node: tape.Node, status
 		span = peg_pool_append(em, text) or_return
 		em.const_cache[const_id] = span
 	}
-	sp := tape.number_respell(em.src_buf[:], span.lo, span.lo + u64(span.n)) if kind == .Number else u16(0)
+	sp: u16
+	if kind == .Number {
+		sp, _ = tape.scan_json_number(em.src_buf[span.lo:][:span.n], true)
+	}
 	return tape.Node{lo = span.lo, n = span.n, kind = kind, role = .Value, spelling = sp}, .Ok
 }
 
@@ -444,7 +446,7 @@ peg_events_to_value :: proc(
 				case .Int, .Float:
 					kind = .Number
 					num_lo := ev_lo + 1 if ev_lo + 1 < ev_hi && input[ev_lo] == '+' && input[ev_lo + 1] != '-' else ev_lo
-					sp = tape.number_respell(transmute([]u8)input, u64(num_lo), u64(ev_hi))
+					sp, _ = tape.scan_json_number(transmute([]u8)input[num_lo:ev_hi], true)
 				case .Null:         kind = .Null
 				case .Bool:
 					bval, _ := peg.coerce_bool(input[ev_lo:ev_hi])
@@ -601,22 +603,6 @@ peg_embed_origin :: proc(
 }
 
 @(private = "file")
-peg_embed_line_col :: proc "contextless" (src: string, offset: int) -> (line, col: int) {
-	off := clamp(offset, 0, len(src))
-	line, col = 1, 1
-	for i in 0 ..< off {
-		b := src[i]
-		if b == '\n' {
-			line += 1
-			col = 1
-		} else if (b & 0xc0) != 0x80 {
-			col += 1
-		}
-	}
-	return line, col
-}
-
-@(private = "file")
 peg_embed_run :: proc(req: Embed_Run_Request, emit: Emit_Proc, emit_data: rawptr) -> Run_End {
 	prog := (^peg.Program)(req.handle)
 	h := req.h
@@ -676,7 +662,7 @@ peg_embed_run :: proc(req: Embed_Run_Request, emit: Emit_Proc, emit_data: rawptr
 		return .Failed
 	}
 	if res.status != .Ok {
-		line, col := peg_embed_line_col(text, res.furthest_pos)
+		line, col := peg.offset_to_line_col(text, res.furthest_pos)
 		rule_name := prog.rules[res.furthest_rule].name if int(res.furthest_rule) < len(prog.rules) else ""
 		buf: [256]u8 = ---
 		msg := fmt.bprintf(buf[:], "~peg: PEG parse failed at line %d, col %d (rule '%s')", line, col, rule_name) if len(rule_name) > 0 else fmt.bprintf(buf[:], "~peg: PEG parse failed at line %d, col %d", line, col)

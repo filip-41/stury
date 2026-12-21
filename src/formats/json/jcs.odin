@@ -49,11 +49,11 @@ validate_jcs :: proc(src: []u8, opts := Options{}, allocator := context.allocato
 	if opts.pieces != nil {
 		return tape.Bad_Option{"pieces"}
 	}
-	if len(src) >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+	if spell.bom_length(src) > 0 {
 		return tape.Fault{at = 0, rules = &RULES, kind = .Bad_Char, detail = u8(Detail.Jcs_Bom)}
 	}
 	m: hook.Read_Budget
-	a := hook.read_budget(&m, opts, allocator)
+	a, _ := hook.read_budget(&m, opts, allocator)
 	h := Jcs_Hook{src = src, ctx = context}
 	h.ctx.allocator = a
 	defer {

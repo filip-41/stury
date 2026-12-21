@@ -160,7 +160,7 @@ open_members :: proc(r: ^Records, $S: Spec) -> bool {
 	doc, err := build_as_inner(r.src, S, build_opts, {}, r.allocator)
 	if err != nil { r.err, r.at = err, .Done; return false }
 	r.held, r.has_held = doc, true
-	if !ops_build.held_path_open(&r.held_path, &r.held, &FORMATS[S], &RULES, .Members, tape.read_dups(&FORMATS[S], r.opts.dups), r.path, r.allocator, solo_text = true) {
+	if !ops_build.held_path_open(&r.held_path, &r.held, &RULES, .Members, tape.read_dups(&FORMATS[S], r.opts.dups), r.path, r.allocator, solo_text = true) {
 		r.err, r.at = r.held_path.end_err, .Done
 		return false
 	}

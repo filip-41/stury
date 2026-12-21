@@ -115,8 +115,6 @@ rows_of :: #force_inline proc "contextless" (b: ^Builder) -> ^Rows_Builder {
 	return (^Rows_Builder)(b)
 }
 
-#assert(size_of(tape.Node) == 16)
-
 // The open stack of a builder, as `hook.Levels` reads it.
 @(private = "file")
 builder_levels_held :: #force_inline proc "contextless" (h: rawptr) -> int {
@@ -144,11 +142,6 @@ builder_rooms_grow :: #force_inline proc "contextless" (h: rawptr, s: ^hook.Regs
 // The index of the node `s` writes next.
 builder_cursor :: #force_inline proc "contextless" (b: ^Builder, s: hook.Regs) -> tape.Node_Index {
 	return builder_cursor_addr(b, s.a)
-}
-
-// The node index of the innermost currently open container held in hook register `s`.
-builder_open_node :: #force_inline proc "contextless" (s: hook.Regs) -> tape.Node_Index {
-	return tape.Node_Index(s.b >> 32)
 }
 
 // The index of the node at write pointer `a`.
@@ -183,11 +176,11 @@ builder_start :: proc(b: ^Builder, src: []u8, format: ^tape.Format, nodes, most:
 }
 
 // Reserves virtual space for `most` nodes and commits `initial` nodes in place when `allocator` is the OS heap and
-// `most >= OS_RESERVE_MIN_NODES`.
-@(private = "file")
-nodes_reserve_split :: proc "contextless" (most, initial: int, allocator: runtime.Allocator) -> (room: []tape.Node, reserved, committed: int, ok: bool) {
+// `most >= min_nodes`.
+@(private)
+nodes_reserve_split :: proc "contextless" (most, initial: int, allocator: runtime.Allocator, min_nodes := OS_RESERVE_MIN_NODES) -> (room: []tape.Node, reserved, committed: int, ok: bool) {
 	when size_of(uintptr) >= 8 && !ODIN_DEFAULT_TO_NIL_ALLOCATOR && !ODIN_DEFAULT_TO_PANIC_ALLOCATOR {
-		if most >= OS_RESERVE_MIN_NODES && hook.is_thread_safe_heap(allocator) {
+		if most >= min_nodes && hook.is_thread_safe_heap(allocator) {
 			if buf, res, rok := tape.nodes_reserve(most); rok {
 				comm := 0
 				if tape.nodes_commit(buf, &comm, initial) {
@@ -197,7 +190,7 @@ nodes_reserve_split :: proc "contextless" (most, initial: int, allocator: runtim
 			}
 		}
 	} else {
-		_, _, _ = most, initial, allocator
+		_, _, _, _ = most, initial, allocator, min_nodes
 	}
 	return nil, 0, 0, false
 }
@@ -242,10 +235,9 @@ builder_again :: proc(b: ^Builder, src: []u8, format: ^tape.Format, nodes, most:
 	when HEAP_KEEPS_PAGES {
 		if reserve && budget == nil && hook.is_thread_safe_heap(b.doc.allocator) {
 			// Darwin's libmalloc backs large blocks with demand-paged vm_allocate and caches freed blocks across
-			// calls at constant size; fall back to OS reservation past 256 MiB of nodes.
-			DARWIN_HEAP_MAX_NODES :: 16 << 20
+			// calls at constant size; fall back to OS reservation past `OS_RESERVE_MIN_NODES`.
 			want_room := min(most_cap, max(room, len(src) / 2 + 1024)) if nodes > 0 else most_cap
-			if want_room <= DARWIN_HEAP_MAX_NODES {
+			if want_room <= OS_RESERVE_MIN_NODES {
 				if nodes > 0 {
 					room = want_room
 				}
@@ -280,16 +272,16 @@ builder_again :: proc(b: ^Builder, src: []u8, format: ^tape.Format, nodes, most:
 			return
 		}
 	}
-	raw, err := runtime.mem_alloc_non_zeroed(room * size_of(tape.Node), align_of(tape.Node), b.doc.allocator)
-	if b.err = hook.took(err, raw_data(raw), room); b.err != nil {
+	nodes, err := tape.alloc_slice(tape.Node, room, b.doc.allocator, zero = false)
+	if b.err = err; b.err != nil {
 		if .Counts_Borrowed not_in b.flags && cap(b.counts) > 0 {
 			delete(b.counts)
 			b.counts = {}
 		}
 		return
 	}
-	b.doc.nodes = ([^]tape.Node)(raw_data(raw))[:room]
-	b.end = u64(uintptr(raw_data(raw))) + u64(room * size_of(tape.Node))
+	b.doc.nodes = nodes
+	b.end = u64(uintptr(raw_data(nodes))) + u64(room * size_of(tape.Node))
 }
 
 // Stores `t` as a node. For an end token it writes the container's subtree size and child count into the container's
@@ -488,9 +480,9 @@ builder_inline_target :: #force_inline proc "contextless" (h: ^Builder, a: tape.
 }
 
 // Stores fact token `t` as a fact of the node it describes. A comment, an instruction or a document type before a value
-// is placed on the node it marks when `builder_end` runs `docbuf.place_facts`, a tag, an attribute or a namespace is
+// is placed on the node it marks when `builder_end` runs `docbuf.place_comments` + `docbuf.sort_by_node`, a tag, an attribute or a namespace is
 // the next node's, and a directive the root's. An attribute's marks are its token's. A tag number is read from its head
-// (`tape.tag_number_fact`), and one its fact cannot hold by `docbuf.resolve_doc_wide_tags`. An inline comment belongs
+// (`tape.tag_number_fact`), and one its fact cannot hold by `docbuf.resolve_wide_tags`. An inline comment belongs
 // to the last value completed, and a foot to the innermost open container, or to the root past the last one, except a
 // foot right after a key, which a markup element with no child element holds, and which is its value's. An
 // instruction's foot is placed as a comment's. `.Stop` when memory for the facts is refused.

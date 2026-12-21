@@ -313,7 +313,7 @@ scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_O
 			sctx.kept.ends.allocator, sctx.kept.texts.allocator, sctx.kept.pieces.allocator, sctx.kept.open.allocator = scratch, scratch, scratch, scratch
 		}
 		at, err, tol := piece_read(src, S, opts, sctx.fopts, h, regs, a, ctx, build.scanner_hook, &sctx.kept if opts.pieces.last else nil)
-		h.scattered = !opts.pieces.more && err == nil
+		h.scattered = true
 		return at, err, tol
 	}
 	doc, err := build.read_scan_pieces(src, demand, &FORMATS[S], read, opts, caller, Piece, walk)

@@ -2,6 +2,7 @@ package parquet
 
 import "base:runtime"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
 // Fast direct partial document builder for depth-2 table projections and shared partial-row attachment
 // for pruned flat/nested scans.
@@ -154,23 +155,7 @@ can_use_partial_fast :: proc "contextless" (
 	case:
 		return false
 	}
-	rn := &demand.nodes[re.to]
-	if rn.n_ends != 0 || rn.descend != 0 || rn.n_edges == 0 || rn.n_edges != rn.names {
-		return false
-	}
-	for cei in rn.edges ..< rn.edges + rn.n_edges {
-		if _, is_name := demand.edges[cei].step.(tape.Name); !is_name {
-			return false
-		}
-		to := &demand.nodes[demand.edges[cei].to]
-		if to.n_edges != 0 || to.descend != 0 || to.n_ends == 0 {
-			return false
-		}
-		if .Keys in to.flags || .Whole not_in to.flags {
-			return false
-		}
-	}
-	return true
+	return tape.demand_is_flat_row_fields(demand, re.to)
 }
 
 @(private, require_results)
@@ -183,7 +168,7 @@ build_partial_fast :: proc(
 	decoded_rgs: []Decoded_RG,
 	sel_rows: int,
 	demand: ^tape.Demand,
-	plan: Demand_Plan,
+	plan: build.Columnar_Demand_Plan,
 	opts: Options,
 	tolerated: bool,
 	allocator: runtime.Allocator,
@@ -270,7 +255,7 @@ build_partial_fast :: proc(
 		return {}, true, tape.Exceeded{at = 0, kind = .Nodes}
 	}
 	total_nodes_u64 := 1 + u64(sel_rows) * row_stride
-	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
+	max_nodes := tape.node_limit(opts)
 	if total_nodes_u64 > max_nodes || total_nodes_u64 > u64(max(int)) / size_of(tape.Node) {
 		return {}, true, tape.Exceeded{at = 0, kind = .Nodes}
 	}

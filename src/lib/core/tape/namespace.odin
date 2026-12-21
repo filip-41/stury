@@ -9,6 +9,9 @@ package tape
 // The namespace the prefix `xml` is bound to by definition.
 XML_NAMESPACE :: "http://www.w3.org/XML/1998/namespace"
 
+// The XLink namespace URI.
+XLINK_NAMESPACE :: "http://www.w3.org/1999/xlink"
+
 // The namespaces a read gives elements by its own rule, as HTML's tree construction does, held in a `.Namespace` fact.
 Known_Namespace :: enum u16 {
 	Html,
@@ -120,6 +123,29 @@ key_bytes :: #force_inline proc "contextless" (doc: ^Document, t: Token, buf: []
 	return transmute([]u8)s, ok
 }
 
+// Splits XML qualified name `name` into `(prefix, local)`; returns `("", name)` when unprefixed.
+@(require_results)
+split_qname :: #force_inline proc "contextless" (name: string) -> (prefix, local: string) {
+	for i in 0 ..< len(name) {
+		if name[i] == ':' {
+			return name[:i], name[i + 1:]
+		}
+	}
+	return "", name
+}
+
+// Parses an `xmlns` or `xmlns:<prefix>` attribute name into its prefix (`""` for default `xmlns`).
+@(require_results)
+xmlns_prefix :: #force_inline proc "contextless" (attr_name: string) -> (prefix: string, ok: bool) {
+	if attr_name == "xmlns" {
+		return "", true
+	}
+	if len(attr_name) > 6 && attr_name[:6] == "xmlns:" {
+		return attr_name[6:], true
+	}
+	return "", false
+}
+
 // The offset past the prefix and colon of name `written`, 0 for a name with no prefix.
 @(private = "file")
 prefix_end :: proc "contextless" (written: []u8) -> int {
@@ -191,7 +217,7 @@ namespace_of :: proc "contextless" (doc: ^Document, key, at: Node_Index) -> (uri
 	}
 	prefix := written[:max(prefix_end(written) - 1, 0)]
 	if string(prefix) == "xml" {
-		if ext == nil && len(doc.facts) > 0 {
+		if len(doc.facts) > 0 {
 			lo_f, hi_f := facts_range(doc, at)
 			for i in lo_f ..< hi_f {
 				if doc.facts[i].kind == .Namespace {
@@ -203,16 +229,7 @@ namespace_of :: proc "contextless" (doc: ^Document, key, at: Node_Index) -> (uri
 	}
 	if ext != nil {
 		// The last scope that starts at or before `at`, and then the scopes around it, nearest first.
-		lo, hi := 0, len(ext.scopes)
-		for lo < hi {
-			mid := lo + (hi - lo) >> 1
-			if ext.scopes[mid].node <= at {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		for scope := u32(lo) - 1 if lo > 0 else NO_SCOPE; scope != NO_SCOPE; scope = ext.scopes[scope].parent {
+		for scope := markup_scope_at(ext, at, true); scope != NO_SCOPE; scope = ext.scopes[scope].parent {
 			if s := ext.scopes[scope]; s.end > at {
 				lo_f, hi_f := facts_range(doc, s.node)
 				if i, ok := declaration(doc, lo_f, hi_f, prefix, s.node == at); ok {
@@ -223,15 +240,7 @@ namespace_of :: proc "contextless" (doc: ^Document, key, at: Node_Index) -> (uri
 		return "", unbound
 	}
 	// The facts before those of `at`, nearest first: the first declaration on an element around `at` binds it.
-	i := len(doc.facts)
-	for lo := 0; lo < i; {
-		mid := lo + (i - lo) >> 1
-		if doc.facts[mid].node <= at {
-			lo = mid + 1
-		} else {
-			i = mid
-		}
-	}
+	_, i := facts_range(doc, at)
 	for i > 0 {
 		node := doc.facts[i - 1].node
 		first := i - 1
@@ -248,23 +257,40 @@ namespace_of :: proc "contextless" (doc: ^Document, key, at: Node_Index) -> (uri
 	return "", unbound
 }
 
-// Range `[lo, hi)` in `doc.facts` of the facts attached to `at` (sorted by `node`).
-@(private = "file", require_results)
-facts_range :: proc "contextless" (doc: ^Document, at: Node_Index) -> (lo, hi: int) #no_bounds_check {
-	hi = len(doc.facts)
+// Recomputes `parent` links for `scopes` sorted ascending by `node` (each scope covers `[node, end)`).
+scope_parents :: proc "contextless" (scopes: []Markup_Scope) #no_bounds_check {
+	for &sc, k in scopes {
+		parent := u32(k) - 1 if k > 0 else NO_SCOPE
+		for parent != NO_SCOPE && scopes[parent].end <= sc.node {
+			parent = scopes[parent].parent
+		}
+		sc.parent = parent
+	}
+}
+
+// Index in `ext.scopes` of the nearest scope starting at or before `node` (inclusive when `include_self`), or `NO_SCOPE`.
+@(require_results)
+markup_scope_at :: proc "contextless" (ext: ^Markup_Ext, node: Node_Index, include_self: bool) -> u32 #no_bounds_check {
+	lo := by_node(ext.scopes, node, true) if include_self else by_node(ext.scopes, node, false)
+	return u32(lo) - 1 if lo > 0 else NO_SCOPE
+}
+
+// Binary-searches `ext.uris` for the decoded URI entry attached to fact index `fact`.
+@(require_results)
+markup_uri :: proc "contextless" (ext: ^Markup_Ext, fact: u32) -> (u: Markup_Uri, ok: bool) #no_bounds_check {
+	lo, hi := 0, len(ext.uris)
 	for lo < hi {
 		mid := lo + (hi - lo) >> 1
-		if doc.facts[mid].node < at {
+		if ext.uris[mid].fact < fact {
 			lo = mid + 1
 		} else {
 			hi = mid
 		}
 	}
-	hi = lo
-	for hi < len(doc.facts) && doc.facts[hi].node == at {
-		hi += 1
+	if lo < len(ext.uris) && ext.uris[lo].fact == fact {
+		return ext.uris[lo], true
 	}
-	return lo, hi
+	return {}, false
 }
 
 // The index in `doc.facts[first:end]` of the fact that binds `prefix`, `xmlns` for none: its `.Namespace` fact for
@@ -282,7 +308,7 @@ declaration :: proc "contextless" (doc: ^Document, first, end: int, prefix: []u8
 			continue
 		}
 		name := span_bytes(doc, f.lo, u32(f.spelling))
-		if len(prefix) == 0 && string(name) == "xmlns" || len(prefix) > 0 && len(name) == len(prefix) + 6 && string(name[:6]) == "xmlns:" && string(name[6:]) == string(prefix) {
+		if pfx, is_ns := xmlns_prefix(string(name)); is_ns && pfx == string(prefix) {
 			return i, true
 		}
 	}
@@ -306,19 +332,10 @@ declared :: proc "contextless" (doc: ^Document, ext: ^Markup_Ext, i: int) -> (ur
 		if ext == nil {
 			return "", .Not_Loaded
 		}
-		lo, hi := 0, len(ext.uris)
-		for lo < hi {
-			mid := lo + (hi - lo) >> 1
-			if u64(ext.uris[mid].fact) < u64(i) {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		if lo == len(ext.uris) || u64(ext.uris[lo].fact) != u64(i) {
+		u, ok := markup_uri(ext, u32(i))
+		if !ok {
 			return "", .Not_Loaded
 		}
-		u := ext.uris[lo]
 		uri = string(ext.uri_text[u.lo:][:u.n])
 	}
 	return uri, .Found if len(uri) > 0 else .Missing

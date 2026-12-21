@@ -432,7 +432,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 
 	dups := tape.read_dups(f, r.opts.dups)
 	lax_utf8 := .Invalid_Utf8 in r.opts.tolerate
-	max_nodes := u64(r.opts.budget.nodes) if r.opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
+	max_nodes := tape.node_limit(r.opts)
 
 	if !r.info.schema.has_nested && demand != nil && !demand.deep && !demand.limited && !demand.facts && dups != .All && r.opts.budget.steps == 0 && tape.demand_is_flat_row_fields(demand, 0) {
 		return records_scan_fast_flat(r, f, demand, out[:limit], docs[:limit], keep_cols, all_cols, dups, lax_utf8, max_nodes, balloc, active_preds, filter_rows)
@@ -486,7 +486,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 				return filled
 			}
 			if r.cur_kept_count < ncols && len(qdoc.nodes) > 0 {
-				if ferr := build.finalize_pruned_row(&qdoc, ncols, r.demand_missing_buf[:], dups, balloc); ferr != nil {
+				if ferr := build.finalize_pruned_row(&qdoc, ncols, r.demand_missing_buf[:], balloc); ferr != nil {
 					r.err, r.at = ferr, .Done
 					return filled
 				}

@@ -11,7 +11,7 @@ import "stury:lib/core/tape"
 // and gives tokens to the hook. A tag is a fact before its content, and tags 2 to 5 are folded into the one number they
 // spell.
 
-// The bytes of a walk's frame, its open levels and its state, which stay under `READ_STACK` with room for the reads'
+// The bytes of a walk's frame, its open levels and its state, which stay under `hook.READ_STACK` with room for the reads'
 // own calls. A replay's frame holds `REWALK_LEVELS` levels and no state.
 #assert(size_of(Walk(.Length_First, hook.No_Hooks, true, hook.NO_HOOKS_CAPS)) + WALK_LEVELS * size_of(Level(.Length_First)) <= 32 * 1024)
 

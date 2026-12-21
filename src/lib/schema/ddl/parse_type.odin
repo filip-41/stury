@@ -3,7 +3,7 @@ package ddl
 
 import "core:strconv"
 import "core:strings"
-import "stury:lib/schema/rules"
+import "stury:lib/base/spell"
 
 @(private = "file")
 Type_Flag :: enum u8 { Params, Signed, Charset, Time_Zone, Zoned, Double_Prec, Char_Varying, Bit, Enum }
@@ -15,7 +15,7 @@ Type_Spec :: struct {
 	flags: bit_set[Type_Flag],
 }
 
-// Sorted by first ASCII letter so `SQL_TYPE_BUCKETS` narrows every lookup to at most 8 entries.
+// Sorted by first ASCII letter so `SQL_TYPE_BUCKETS` narrows every lookup to at most 9 entries.
 @(private = "file", rodata)
 SQL_TYPES := [?]Type_Spec{
 	// B (0..9)
@@ -40,7 +40,7 @@ SQL_TYPES := [?]Type_Spec{
 	{"DECIMAL",     .Numeric,     {.Params, .Signed}},
 	{"DOUBLE",      .Double,      {.Params, .Signed, .Double_Prec}},
 	// E (18..19)
-	{"ENUM",        .Enum,        {.Enum}},
+	{"ENUM",        .Enum,        {.Enum, .Charset}},
 	// F (19..23)
 	{"FIXED",       .Numeric,     {.Params, .Signed}},
 	{"FLOAT",       .Float,       {.Params, .Signed}},
@@ -182,18 +182,10 @@ parse_sql_type :: proc(p: ^Parser, col_name: string) -> (t: Sql_Type, ok: bool) 
 		}
 		t = {kind = .Named, named = second_name, named_schema = first_name}
 		skip_balanced_parens(p)
-		parse_array_suffix(p, &t)
-		return t, true
-	}
-
-	if first_quoted {
+	} else if first_quoted {
 		t = {kind = .Named, named = first_name}
 		skip_balanced_parens(p)
-		parse_array_suffix(p, &t)
-		return t, true
-	}
-
-	if spec, found := lookup_sql_type(first_raw); found {
+	} else if spec, found := lookup_sql_type(first_raw); found {
 		t.kind = spec.kind
 		t.exact_integer = spec.name == "INTEGER"
 		if .Double_Prec in spec.flags {
@@ -225,13 +217,19 @@ parse_sql_type :: proc(p: ^Parser, col_name: string) -> (t: Sql_Type, ok: bool) 
 			for {
 				if p_eat_kw(p, "UNSIGNED") {
 					t.unsigned = true
-				} else if !p_eat_any_kw(p, "SIGNED", "ZEROFILL") {
+				} else if p_eat_any_kw(p, "SIGNED", "ZEROFILL") {
+					had_sign = true
+				} else {
 					break
 				}
 			}
 		}
 		if .Charset in spec.flags {
-			if (p_eat_kw(p, "CHARACTER") && p_eat_kw(p, "SET")) || p_eat_kw(p, "CHARSET") {
+			had_cs := (p_eat_kw(p, "CHARACTER") && p_eat_kw(p, "SET")) || p_eat_kw(p, "CHARSET")
+			if had_cs && (p.cur.kind == .Ident || p.cur.kind == .Quoted_Ident) {
+				p_advance(p)
+			}
+			if p_eat_kw(p, "BINARY") && !had_cs && ((p_eat_kw(p, "CHARACTER") && p_eat_kw(p, "SET")) || p_eat_kw(p, "CHARSET")) {
 				if p.cur.kind == .Ident || p.cur.kind == .Quoted_Ident {
 					p_advance(p)
 				}
@@ -240,6 +238,24 @@ parse_sql_type :: proc(p: ^Parser, col_name: string) -> (t: Sql_Type, ok: bool) 
 		if .Time_Zone in spec.flags {
 			t.zoned = skip_time_zone(p) || .Zoned in spec.flags
 		}
+	} else if ascii_eq_upper(first_raw, "INTERVAL") {
+		t = {kind = .Named, named = first_name}
+		if p_eat_any_kw(p, "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND") {
+			skip_balanced_parens(p)
+			if p_eat_kw(p, "TO") && p_eat_any_kw(p, "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND") {
+				skip_balanced_parens(p)
+			}
+		} else {
+			skip_balanced_parens(p)
+		}
+	} else if leading_unsigned && ascii_eq_upper(first_raw, "BIG") && p_eat_kw(p, "INT") {
+		t = {kind = .BigInt}
+	} else if ascii_eq_upper(first_raw, "VARYING") && p_eat_kw(p, "CHARACTER") {
+		t = {kind = .Varchar}
+		parse_type_params(p, &t)
+	} else if ascii_eq_upper(first_raw, "NATIVE") && p_eat_kw(p, "CHARACTER") {
+		t = {kind = .Char}
+		parse_type_params(p, &t)
 	} else {
 		t = {kind = .Named, named = first_name}
 		skip_balanced_parens(p)
@@ -252,7 +268,7 @@ parse_sql_type :: proc(p: ^Parser, col_name: string) -> (t: Sql_Type, ok: bool) 
 		t.unsigned = true
 	}
 	parse_array_suffix(p, &t)
-	if t.has_len || t.unsigned || t.is_array {
+	if t.has_len || t.unsigned || t.is_array || had_sign {
 		t.exact_integer = false
 	}
 	return t, true
@@ -305,11 +321,12 @@ parse_type_params :: proc(p: ^Parser, t: ^Sql_Type) {
 	_ = p_expect(p, .RParen, "expected ')' closing type parameters")
 }
 
-// Skips `WITH TIME ZONE` or `WITHOUT TIME ZONE`, reporting the first.
+// Skips `WITH [LOCAL] TIME ZONE` or `WITHOUT TIME ZONE`, reporting the first.
 @(private = "file")
 skip_time_zone :: proc(p: ^Parser) -> (with: bool) {
 	with = p_is_kw(p, "WITH")
 	if p_eat_any_kw(p, "WITH", "WITHOUT") {
+		if with { _ = p_eat_kw(p, "LOCAL") }
 		_ = p_eat_kw(p, "TIME")
 		_ = p_eat_kw(p, "ZONE")
 	}
@@ -318,21 +335,28 @@ skip_time_zone :: proc(p: ^Parser) -> (with: bool) {
 
 @(private = "file")
 parse_array_suffix :: proc(p: ^Parser, t: ^Sql_Type) {
+	strict := t != nil
 	for {
 		if p.cur.kind == .LBracket {
 			p_advance(p)
 			if p.cur.kind == .Number {
 				p_advance(p)
 			}
-			if !p_expect(p, .RBracket, "expected ']' closing an array dimension") {
-				return
+			if strict {
+				if !p_expect(p, .RBracket, "expected ']' closing an array dimension") {
+					return
+				}
+			} else if p.cur.kind == .RBracket {
+				p_advance(p)
 			}
-		} else if p.cur.kind == .Empty_Brackets || p_is_kw(p, "ARRAY") {
+		} else if p.cur.kind == .Empty_Brackets || (strict && p_is_kw(p, "ARRAY")) {
 			p_advance(p)
 		} else {
 			return
 		}
-		t.is_array = true
+		if strict {
+			t.is_array = true
+		}
 	}
 }
 
@@ -347,75 +371,44 @@ is_arith_op :: proc "contextless" (k: Token_Kind) -> bool {
 
 @(private)
 parse_default_value :: proc(p: ^Parser) -> (Literal, bool) {
-	unwrapped := p.cur.kind == .LParen
-	if unwrapped {
+	depth := 0
+	for p.cur.kind == .LParen {
 		p_advance(p)
+		depth += 1
 	}
-	if l, ok := try_parse_literal(p); ok {
+	l, ok := try_parse_literal(p)
+	if ok { skip_pg_cast(p) }
+	for ok && depth > 0 {
+		if p.cur.kind != .RParen {
+			ok = false
+			break
+		}
+		p_advance(p)
 		skip_pg_cast(p)
-		if unwrapped {
-			if p.cur.kind == .RParen {
-				p_advance(p)
-				skip_pg_cast(p)
-				if is_arith_op(p.cur.kind) {
-					skip_default_expr_tail(p)
-					return {}, false
-				}
-				return l, true
-			}
-			skip_open_parens(p, 1)
-			skip_pg_cast(p)
-			if is_arith_op(p.cur.kind) {
-				skip_default_expr_tail(p)
-			}
-			return {}, false
-		}
-		if is_arith_op(p.cur.kind) {
-			skip_default_expr_tail(p)
-			return {}, false
-		}
-		return l, true
+		depth -= 1
 	}
-	if unwrapped {
-		skip_open_parens(p, 1)
+	if depth > 0 {
+		skip_open_parens(p, depth)
 		skip_pg_cast(p)
-		if is_arith_op(p.cur.kind) {
-			skip_default_expr_tail(p)
-		}
-	} else {
+		if is_arith_op(p.cur.kind) { skip_default_expr_tail(p) }
+		return {}, false
+	}
+	if !ok || is_arith_op(p.cur.kind) {
 		skip_default_expr_tail(p)
+		return {}, false
 	}
-	return {}, false
+	return l, true
 }
 
 @(private)
 skip_pg_cast :: proc(p: ^Parser) {
 	for p.cur.kind == .Cast {
 		p_advance(p)
-		if p.cur.kind == .Ident || p.cur.kind == .Quoted_Ident {
-			p_advance(p)
-			if p.cur.kind == .Dot {
-				p_advance(p)
-				if p.cur.kind == .Ident || p.cur.kind == .Quoted_Ident {
-					p_advance(p)
-				}
-			}
+		if skip_qualified_name(p) {
 			_ = p_eat_any_kw(p, "VARYING", "PRECISION")
 			skip_balanced_parens(p)
 			_ = skip_time_zone(p)
-			for p.cur.kind == .Empty_Brackets || p.cur.kind == .LBracket {
-				if p.cur.kind == .LBracket {
-					p_advance(p)
-					if p.cur.kind == .Number {
-						p_advance(p)
-					}
-					if p.cur.kind == .RBracket {
-						p_advance(p)
-					}
-				} else {
-					p_advance(p)
-				}
-			}
+			parse_array_suffix(p, nil)
 		}
 	}
 }
@@ -459,8 +452,8 @@ try_parse_literal :: proc(p: ^Parser) -> (Literal, bool) {
 	} else {
 		text = raw
 	}
-	if !rules.valid_decimal_text(text) || strings.has_prefix(text, ".") || strings.has_prefix(text, "-.") || strings.has_suffix(text, ".") {
-		norm, _, nst := rules.normalize_decimal_text(text, nil, p.a)
+	if !spell.valid_decimal_text(text) || strings.has_prefix(text, ".") || strings.has_prefix(text, "-.") || strings.has_suffix(text, ".") {
+		norm, _, nst := spell.normalize_decimal_text(text, nil, p.a)
 		if nst != .Ok {
 			if nst == .Out_Of_Memory { p_oom(p) }
 			return {}, false

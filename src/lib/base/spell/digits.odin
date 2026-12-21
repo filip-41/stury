@@ -38,10 +38,16 @@ SIXES8 :: u64(0x0606_0606_0606_0606)
 @(private)
 HIGH_NIBBLES8 :: u64(0xF0F0_F0F0_F0F0_F0F0)
 
+// High nibble is non-zero in every byte of `w` (`raw ~ ZEROS8`) that is not a decimal digit.
+@(private, require_results)
+swar_nondigits :: #force_inline proc "contextless" (w: u64) -> u64 {
+	return ((w + SIXES8) | w) & HIGH_NIBBLES8
+}
+
 // Sets bit 7 of the lowest non-digit byte in `w` (higher bytes may carry).
 @(private, require_results)
 non_digit_bytes :: #force_inline proc "contextless" (w: u64) -> u64 {
-	return ((w - ZEROS8) | (w + 0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080
+	return ((w - ZEROS8) | (w + 0x4646_4646_4646_4646)) & kernel.SWAR_HIGH
 }
 
 // Minimum `end` for `fold_digits_end_words`, which loads up to 24 bytes back.

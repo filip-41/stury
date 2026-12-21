@@ -38,12 +38,10 @@ scan_nested :: proc(
 		col_match :: proc "contextless" (t: ^Schema_Tree, ci: int, name: string) -> bool {
 			return t.nodes[t.nodes[t.root].children[ci]].name == name
 		}
-		_ = build.analyze_columnar_demand(demand, meta.num_rows, keep_cols, tree, col_match)
-		for cidx, ci in root.children {
-			if tree.nodes[cidx].name_invalid_utf8 {
-				keep_cols[ci] = true
-			}
+		col_lax :: proc "contextless" (t: ^Schema_Tree, ci: int) -> bool {
+			return t.nodes[t.nodes[t.root].children[ci]].name_invalid_utf8
 		}
+		_ = build.analyze_columnar_demand(demand, meta.num_rows, keep_cols, tree, col_match, col_lax)
 		kept_n := 0
 		for k in keep_cols {
 			if k { kept_n += 1 }
@@ -108,7 +106,7 @@ scan_nested :: proc(
 		full_doc = build_nested(src, f, meta, tree, opts, max_depth, schema_tolerated, allocator) or_return
 	} else {
 		rgs_read := len(meta.row_groups)
-		max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
+		max_nodes := tape.node_limit(opts)
 
 		if opts.runner != nil && opts.runner.threads > 0 && rgs_read >= 2 && opts.budget.steps == 0 {
 			full_doc = scan_nested_parallel(

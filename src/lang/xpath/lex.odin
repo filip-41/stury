@@ -1,6 +1,7 @@
 package xpath
 
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 
 // W3C XPath 1.0 §3.7 context-sensitive lexer.
 
@@ -61,7 +62,7 @@ Lexer :: struct {
 
 @(private = "file")
 is_xpath_ws :: #force_inline proc "contextless" (c: u8) -> bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+	return kernel.is_ws(c)
 }
 
 @(private = "file")

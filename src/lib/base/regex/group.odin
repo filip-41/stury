@@ -3,6 +3,7 @@ package regex
 
 // Group syntax at `(`: captures, look-arounds, group names, inline options, absent operators, and conditionals.
 
+import "core:mem"
 import "core:slice"
 import "core:strings"
 import "core:unicode/utf8"
@@ -35,7 +36,18 @@ capture_node :: proc(p: ^Parser, name: string) -> ^Node {
 	n := make_node(p, .Group)
 	if n == nil { return nil }
 	group := len(p.names)
-	if !gate_append(&p.names, name) || !gate_append(&p.groups, n) || !gate_append(&p.open, group) {
+	stored := name
+	if stored != "" {
+		clone_err: mem.Allocator_Error
+		if stored, clone_err = strings.clone(stored); clone_err != nil || !gate_ok() {
+			return fail(p, MEMORY_ERROR)
+		}
+		if p.flags.ecma && p.name_set != nil {
+			p.name_set[stored] = {}
+			if !gate_ok() { return fail(p, MEMORY_ERROR) }
+		}
+	}
+	if !gate_append(&p.names, stored) || !gate_append(&p.groups, n) || !gate_append(&p.open, group) {
 		return fail(p, MEMORY_ERROR)
 	}
 	n.group = group
@@ -117,7 +129,27 @@ group_name :: proc(p: ^Parser, close: byte) -> (name: string, ok: bool) {
 	message := "invalid group name <"
 	name = read_name(p, close) or_return
 	if p.flags.ecma {
-		ok = ecma_identifier(name) && !slice.contains(p.names[:], name)
+		ok = ecma_identifier(name)
+		if ok {
+			if len(p.names) <= 32 {
+				ok = !slice.contains(p.names[:], name)
+			} else {
+				if p.name_set == nil {
+					if err := reserve(&p.name_set, len(p.names)); err != nil {
+						fail(p, MEMORY_ERROR)
+						return "", false
+					}
+					for existing in p.names[1:] {
+						if existing != "" { p.name_set[existing] = {} }
+					}
+					if !gate_ok() {
+						fail(p, MEMORY_ERROR)
+						return "", false
+					}
+				}
+				ok = name not_in p.name_set
+			}
+		}
 	} else {
 		first, _ := utf8.decode_rune_in_string(name)
 		numbered := first >= '0' && first <= '9' || first == '-' || first == '+'
@@ -137,6 +169,7 @@ group_name :: proc(p: ^Parser, close: byte) -> (name: string, ok: bool) {
 read_name :: proc(p: ^Parser, close: byte) -> (name: string, ok: bool) {
 	start := p.i
 	b: strings.Builder
+	defer if !ok { strings.builder_destroy(&b) }
 	for !at_end(p) && peek(p) != close && (p.flags.ecma || peek(p) != ')') {
 		if !p.flags.ecma || p.src[p.i] != '\\' {
 			if len(b.buf) > 0 { strings.write_byte(&b, p.src[p.i]) }
@@ -148,6 +181,10 @@ read_name :: proc(p: ^Parser, close: byte) -> (name: string, ok: bool) {
 			if len(b.buf) == 0 { strings.write_string(&b, p.src[start:p.i]) }
 			p.i += 2
 			r := ecma_char(p, 'u') or_return
+			if !utf8.valid_rune(r) {
+				fail(p, "invalid group name")
+				return
+			}
 			strings.write_rune(&b, r)
 		}
 		if !gate_ok() {
@@ -261,9 +298,8 @@ parse_cond :: proc(p: ^Parser) -> ^Node {
 	} else if c >= '0' && c <= '9' || c == '-' || c == '+' {
 		sign := c == '-' || c == '+'
 		j := p.i + int(sign)
-		num, digits := number(p.src, &j, max(int))
+		num, digits, overflow := number(p.src, &j, int(max(i32)))
 		// Fall back to expression condition when digits don't end at `)`, overflow i32, or sign is ±0.
-		overflow := num > int(max(i32)) || size_of(int) < 8 && num == max(int)
 		if digits == 0 || j >= len(p.src) || p.src[j] != ')' || overflow || sign && num == 0 {
 			return parse_cond_expr(p)
 		}
@@ -284,13 +320,21 @@ parse_cond :: proc(p: ^Parser) -> ^Node {
 		p.i += 1
 		return n
 	}
-	yes, no := parse_split(p)
-	if yes == nil { return nil }
-	if no == nil {
-		if no = make_node(p, .Empty); no == nil { return nil }
+	yes, no, ok := parse_cond_branches(p)
+	if !ok || !gate_append(&n.kids, yes) || !gate_append(&n.kids, no) {
+		return fail(p, MEMORY_ERROR) if ok else nil
 	}
-	if !gate_append(&n.kids, yes) || !gate_append(&n.kids, no) { return fail(p, MEMORY_ERROR) }
 	return expect_close(p, n)
+}
+
+@(private = "file")
+parse_cond_branches :: proc(p: ^Parser) -> (yes, no: ^Node, ok: bool) {
+	yes, no = parse_split(p)
+	if yes == nil { return nil, nil, false }
+	if no == nil {
+		if no = make_node(p, .Empty); no == nil { return nil, nil, false }
+	}
+	return yes, no, true
 }
 
 // Parses `(?(cond)yes|no)` where `cond` is an expression. Stored as `.Cond` with `len(refs) == 0`
@@ -305,11 +349,8 @@ parse_cond_expr :: proc(p: ^Parser) -> ^Node {
 	p.i += 1
 	if at_end(p) { return fail(p, "end pattern in group") }
 	if peek(p) == ')' { return fail(p, "invalid if-else syntax") }
-	yes, no := parse_split(p)
-	if yes == nil { return nil }
-	if no == nil {
-		if no = make_node(p, .Empty); no == nil { return nil }
-	}
+	yes, no, ok := parse_cond_branches(p)
+	if !ok { return nil }
 	n := make_node(p, .Cond, cond, yes, no)
 	return expect_close(p, n) if n != nil else nil
 }

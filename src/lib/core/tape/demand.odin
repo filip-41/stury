@@ -32,7 +32,7 @@ Demand_Node_Flags :: bit_set[Demand_Node_Flag; u8]
 // `flags`: `.Alls` has `All`; `.Others` has `All`, non-negative `Index`, or from-start `Slice`; `.Whole`/`.Keys` grain
 // of ended paths (`.Whole` wins); `.Sliced` has any `Slice`; `.Deep` reached via `Descend`;
 // `.Bounded` has limited `All` or non-universal from-start `Slice`.
-@(private = "file")
+// Layout-coupled to `ops/build` and columnar fast paths.
 Demand_Node :: struct {
 	edges, n_edges: u32, // its edges in `Demand.edges`
 	ends, n_ends:   u32, // the paths it ends in `Demand.ends`
@@ -49,8 +49,7 @@ Demand_Node :: struct {
 
 #assert(size_of(Demand_Node) == 88 && offset_of(Demand_Node, flags) < 64 && offset_of(Demand_Node, neg) == 64)
 
-// A step from a node to the node of the longer prefix.
-@(private = "file")
+// A step from a node to the node of the longer prefix (layout-coupled to `ops/build` and columnar fast paths).
 Demand_Edge :: struct {
 	step: Step,
 	to:   u32,
@@ -74,37 +73,8 @@ Demand_Path :: struct {
 #assert(align_of(Demand_Node) >= align_of(Demand_Edge) && align_of(Demand_Edge) >= align_of(Demand_Path) && align_of(Demand_Path) >= align_of(u32))
 #assert(size_of(Demand_Node) % align_of(Demand_Edge) == 0 && size_of(Demand_Edge) % align_of(Demand_Path) == 0 && size_of(Demand_Path) % align_of(u32) == 0)
 
-// Reports whether every root edge of `d` is an unbounded `All`, meaning every root child follows the same demand.
-@(require_results)
-demand_children_alike :: proc "contextless" (d: ^Demand) -> bool {
-	if d == nil || len(d.nodes) == 0 || d.nodes[0].n_edges == 0 {
-		return false
-	}
-	root := &d.nodes[0]
-	for e in d.edges[root.edges:][:root.n_edges] {
-		if all, ok := e.step.(All); !ok || all.limit > 0 {
-			return false
-		}
-	}
-	return true
-}
-
-// Reports whether every path in `d` is a single top-level `Name` step ending at a leaf with no limits,
-// `Descend`, or facts. When true, returns the number of distinct root `Name` edges.
-@(require_results)
-demand_flat_names_count :: proc "contextless" (d: ^Demand) -> (n: int, ok: bool) {
-	if d == nil || len(d.nodes) < 2 || len(d.paths) == 0 || d.limited || d.deep || d.facts {
-		return 0, false
-	}
-	root := &d.nodes[0]
-	if root.n_ends != 0 || root.n_edges == 0 || root.n_edges != root.names || len(d.nodes) != 1 + int(root.n_edges) {
-		return 0, false
-	}
-	return int(root.n_edges), true
-}
-
-// Returns the `i`th root `Name` step and its terminating path indices for a demand validated by
-// `demand_flat_names_count`. Invariant: `0 <= i < int(d.nodes[0].n_edges)`.
+// Returns the `i`th root `Name` step and its terminating path indices for a flat-name demand validated by
+// `demand_is_flat_row_fields(d, 0, whole_only = false)`. Invariant: `0 <= i < int(d.nodes[0].n_edges)`.
 @(require_results)
 demand_flat_name :: #force_inline proc "contextless" (d: ^Demand, i: int) -> (name: string, paths: []u32) #no_bounds_check {
 	e := d.edges[d.nodes[0].edges + u32(i)]
@@ -145,11 +115,6 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 	}
 	if u64(total_steps) * 2 >= u64(max(u32)) || u64(len(paths)) >= u64(max(u32)) {
 		return {}, .Out_Of_Memory
-	}
-	when size_of(int) < 8 {
-		if total_steps > max(int) / size_of(Trie_Edge) {
-			return {}, .Out_Of_Memory
-		}
 	}
 	max_nodes := total_steps + 1
 	if total_steps > max(int) / size_of(Trie_Edge) || max_nodes > max(int) / size_of(Trie_Node) ||
@@ -192,43 +157,10 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 		at := 0
 		next: for step in path {
 			if head := trie[at].head_edge; head != 0 {
-				switch s in step {
-				case Name:
-					n := len(s)
-					sp := raw_data(s)
-					for ei := head; ei != 0; ei = trie_edges[ei - 1].next {
-						if y, ok := trie_edges[ei - 1].step.(Name); ok && len(y) == n && raw_key_eq(raw_data(y), sp, n) {
-							at = int(trie_edges[ei - 1].to)
-							continue next
-						}
-					}
-				case Index:
-					for ei := head; ei != 0; ei = trie_edges[ei - 1].next {
-						if y, ok := trie_edges[ei - 1].step.(Index); ok && y == s {
-							at = int(trie_edges[ei - 1].to)
-							continue next
-						}
-					}
-				case All:
-					for ei := head; ei != 0; ei = trie_edges[ei - 1].next {
-						if y, ok := trie_edges[ei - 1].step.(All); ok && y == s {
-							at = int(trie_edges[ei - 1].to)
-							continue next
-						}
-					}
-				case Slice:
-					for ei := head; ei != 0; ei = trie_edges[ei - 1].next {
-						if y, ok := trie_edges[ei - 1].step.(Slice); ok && y.lo == s.lo && y.limit == s.limit && y.hi == s.hi {
-							at = int(trie_edges[ei - 1].to)
-							continue next
-						}
-					}
-				case Descend:
-					for ei := head; ei != 0; ei = trie_edges[ei - 1].next {
-						if _, ok := trie_edges[ei - 1].step.(Descend); ok {
-							at = int(trie_edges[ei - 1].to)
-							continue next
-						}
+				for ei := head; ei != 0; ei = trie_edges[ei - 1].next {
+					if step_eq(trie_edges[ei - 1].step, step) {
+						at = int(trie_edges[ei - 1].to)
+						continue next
 					}
 				}
 			}
@@ -355,10 +287,7 @@ demand_of :: proc(paths: [][]Step, grains: []Grain = nil, limits: []int = nil, f
 				node.flags += {.Others, .Alls} + ({.Bounded} if step.limit > 0 else {})
 			case Slice:
 				// A slice from the end takes only elements a ring holds, as a negative `Index` does.
-				reach := u64(0) if step.lo >= 0 else u64(-i64(step.lo))
-				if hi, bounded := step.hi.?; bounded && hi < 0 {
-					reach = max(reach, u64(-i64(hi)))
-				}
+				reach := slice_reach(step)
 				node.neg = max(node.neg, reach)
 				node.flags += {.Sliced} + ({.Others} if step.lo >= 0 else {}) + ({.Bounded} if reach == 0 && (step.lo > 0 || slice_cut(step) < max(u64)) else {})
 			case Descend:
@@ -485,9 +414,21 @@ fill_path_meta :: #force_inline proc "contextless" (d: ^Demand, paths: [][]Step,
 	d.cuts = any_cuts && all_settle
 }
 
-// True iff `demand.nodes[node_idx]` selects only flat named whole fields (no nested steps, `.Keys`, or `Descend`).
+@(private = "file", require_results)
+step_eq :: #force_inline proc "contextless" (a, b: Step) -> bool {
+	switch s in b {
+	case Name:    y, ok := a.(Name);    return ok && len(y) == len(s) && raw_key_eq(raw_data(y), raw_data(s), len(s))
+	case Index:   y, ok := a.(Index);   return ok && y == s
+	case All:     y, ok := a.(All);     return ok && y == s
+	case Slice:   y, ok := a.(Slice);   return ok && y.lo == s.lo && y.limit == s.limit && y.hi == s.hi
+	case Descend: _, ok := a.(Descend); return ok
+	}
+	return false
+}
+
+// True iff `demand.nodes[node_idx]` selects only flat named fields (no nested steps or `Descend`; requires `.Whole` when `whole_only`).
 @(require_results)
-demand_is_flat_row_fields :: proc "contextless" (demand: ^Demand, node_idx: u32) -> bool {
+demand_is_flat_row_fields :: proc "contextless" (demand: ^Demand, node_idx: u32, whole_only := true) -> bool {
 	if demand == nil || int(node_idx) >= len(demand.nodes) {
 		return false
 	}
@@ -503,7 +444,7 @@ demand_is_flat_row_fields :: proc "contextless" (demand: ^Demand, node_idx: u32)
 		if to.n_edges != 0 || to.descend != 0 || to.n_ends == 0 {
 			return false
 		}
-		if .Keys in to.flags || .Whole not_in to.flags {
+		if whole_only && (.Keys in to.flags || .Whole not_in to.flags) {
 			return false
 		}
 	}

@@ -18,6 +18,8 @@ Direct_Sort_Map_Entry :: struct($K: typeid) {
 DIRECT_INLINE_STRUCTS :: 128
 @(private)
 DIRECT_INLINE_RECS :: 64
+@(private)
+DIRECT_INLINE_STR_SLOTS :: 64
 
 // Precomputed per-struct sorted `Record` blocks (`first[struct_id]`). Structs already in sorted order point
 // straight at `rec.first` in `plan.records`; only reordered structs copy their records + `.End` into `recs`.
@@ -58,7 +60,7 @@ direct_build_sorted_structs :: #force_no_inline proc(
 	when !HAS_STRUCT_PREP {
 		_, _ = prep_view, struct_sidx
 	}
-	if !plan_has_structs(plan) {
+	if len(plan.slots) == 0 {
 		return nil, nil
 	}
 	ss.allocator = allocator
@@ -149,16 +151,14 @@ direct_build_sorted_structs :: #force_no_inline proc(
 		} else {
 			block := ([^]Record)(rec.first)
 			sub := recs[pos:pos + scount]
-			sub[0] = block[0]
-			for i := 1; i < scount; i += 1 {
-				cur_rec := block[i]
-				cur_name := plan.meta[cur_rec.meta].name
-				j := i - 1
-				for j >= 0 && direct_struct_key_less(KEY_ORDER, cur_name, plan.meta[sub[j].meta].name) {
-					sub[j + 1] = sub[j]
-					j -= 1
-				}
-				sub[j + 1] = cur_rec
+			intrinsics.mem_copy_non_overlapping(raw_data(sub), block, scount * size_of(Record))
+			rec_less :: #force_inline proc "contextless" (pl: ^Plan, a, b: ^Record) -> bool {
+				return direct_struct_key_less(KEY_ORDER, pl.meta[a.meta].name, pl.meta[b.meta].name)
+			}
+			if scount <= 16 {
+				direct_insertion_sort(sub, 0, scount - 1, plan, rec_less)
+			} else {
+				direct_introsort(sub, plan, rec_less)
 			}
 			recs[pos + scount] = block[scount]
 		}
@@ -525,10 +525,7 @@ direct_open_sorted_map :: #force_no_inline proc(
 					return {}, .No_Spelling, nil
 				}
 			}
-			if len(items) != mlen {
-				non_zero_resize(sorted_entries, old_len + len(items))
-			}
-			return Direct_Frame{r = val_rec, at = uintptr(old_len), left = old_len + len(items), step = old_len, mode = .Sorted}, .None, nil
+			return Direct_Frame{r = val_rec, at = uintptr(old_len), left = old_len + mlen, step = old_len, mode = .Sorted}, .None, nil
 		}
 	}
 	count := 0
@@ -545,9 +542,6 @@ direct_open_sorted_map :: #force_no_inline proc(
 		}
 		count += 1
 	}
-	if count != mlen {
-		non_zero_resize(sorted_entries, old_len + count)
-	}
-	direct_sort_entries(sorted_entries[old_len:old_len + count], sort_key_less)
-	return Direct_Frame{r = val_rec, at = uintptr(old_len), left = old_len + count, step = old_len, mode = .Sorted}, .None, nil
+	direct_sort_entries(sorted_entries[old_len:old_len + mlen], sort_key_less)
+	return Direct_Frame{r = val_rec, at = uintptr(old_len), left = old_len + mlen, step = old_len, mode = .Sorted}, .None, nil
 }

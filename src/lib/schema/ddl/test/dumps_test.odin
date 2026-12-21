@@ -363,47 +363,23 @@ test_zoneless_datetime_timestamp_and_time_reject_impossible_values :: proc(t: ^t
 @(test)
 test_sqlite_integer_primary_key_not_required_unless_not_null_or_composite :: proc(t: ^testing.T) {
 	util.deadline(t)
-
-	// SQLite `INTEGER PRIMARY KEY` is a rowid alias, auto-generated if omitted.
-	rowid := must_compile(t, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL);")
-	defer destroy(rowid)
-	expect_row(t, rowid, `{"name": "Ada"}`, true)
-	expect_row(t, rowid, `{"id": 1, "name": "Ada"}`, true)
-	expect_row(t, rowid, `{"id": null, "name": "Ada"}`, false)
-
-	// Single-column table-level `PRIMARY KEY (id)` on `INTEGER` is also a rowid alias.
-	tbl_pk := must_compile(t, "CREATE TABLE t (id INTEGER, name TEXT NOT NULL, PRIMARY KEY (id));")
-	defer destroy(tbl_pk)
-	expect_row(t, tbl_pk, `{"name": "Ada"}`, true)
-	expect_row(t, tbl_pk, `{"id": 1, "name": "Ada"}`, true)
-
-	// Explicit `NOT NULL` (either order) keeps `id` required.
-	nn_before := must_compile(t, "CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY, name TEXT NOT NULL);")
-	defer destroy(nn_before)
-	expect_row(t, nn_before, `{"name": "Ada"}`, false)
-	expect_row(t, nn_before, `{"id": 1, "name": "Ada"}`, true)
-
-	nn_after := must_compile(t, "CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL);")
-	defer destroy(nn_after)
-	expect_row(t, nn_after, `{"name": "Ada"}`, false)
-	expect_row(t, nn_after, `{"id": 1, "name": "Ada"}`, true)
-
-	// Composite primary key keeps `id` required.
-	comp := must_compile(t, "CREATE TABLE t (id INTEGER, tenant INT, name TEXT NOT NULL, PRIMARY KEY (id, tenant));")
-	defer destroy(comp)
-	expect_row(t, comp, `{"tenant": 1, "name": "Ada"}`, false)
-	expect_row(t, comp, `{"id": 1, "tenant": 1, "name": "Ada"}`, true)
-
-	// `INT PRIMARY KEY` (not `INTEGER`) and `WITHOUT ROWID` keep `id` required.
-	int_pk := must_compile(t, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT NOT NULL);")
-	defer destroy(int_pk)
-	expect_row(t, int_pk, `{"name": "Ada"}`, false)
-	expect_row(t, int_pk, `{"id": 1, "name": "Ada"}`, true)
-
-	no_rowid := must_compile(t, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;")
-	defer destroy(no_rowid)
-	expect_row(t, no_rowid, `{"name": "Ada"}`, false)
-	expect_row(t, no_rowid, `{"id": 1, "name": "Ada"}`, true)
+	cases := [?]struct { sql: string, omit_ok: bool }{
+		{"CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL);", true},
+		{"CREATE TABLE t (id INTEGER, name TEXT NOT NULL, PRIMARY KEY (id));", true},
+		{"CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY, name TEXT NOT NULL);", false},
+		{"CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL);", false},
+		{"CREATE TABLE t (id INTEGER, tenant INT, name TEXT NOT NULL, PRIMARY KEY (id, tenant));", false},
+		{"CREATE TABLE t (id INT PRIMARY KEY, name TEXT NOT NULL);", false},
+		{"CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;", false},
+		{"CREATE TABLE t (PRIMARY KEY (id DESC), id INTEGER, name TEXT NOT NULL);", false},
+		{"CREATE TABLE t (id SIGNED INTEGER PRIMARY KEY, name TEXT NOT NULL);", false},
+	}
+	for cs in cases {
+		c := must_compile(t, cs.sql)
+		expect_row(t, c, `{"name": "Ada"}`, cs.omit_ok)
+		expect_row(t, c, `{"id": 1, "tenant": 1, "name": "Ada"}` if len(sql_ext(c).primary_key) > 1 else `{"id": 1, "name": "Ada"}`, true)
+		destroy(c)
+	}
 }
 
 @(test)
@@ -426,12 +402,21 @@ CREATE TABLE real_t (id INT NOT NULL);
 		expect_row(t, c, `{"id": "x"}`, false)
 	}
 
-	// Unterminated PG `E'...'` with `\'` inside a skipped statement must fail with Syntax, not close early on `\'`.
+	// Unterminated PG `E'...'` with `\'` inside a skipped statement must fail with Syntax, not close early on `\'`,
+	// and point at `E` even after a backticked identifier enables MySQL mode.
 	{
-		err := compile_error(t, "SELECT E'foo\\'bar;\nCREATE TABLE t (a INT);")
+		err := compile_error(t, "SELECT `a`, E'foo\\'bar;\nCREATE TABLE t (a INT);")
 		testing.expect_value(t, err.kind, ddl.Error_Kind.Syntax)
 		testing.expect_value(t, err.line, u32(1))
+		testing.expect_value(t, err.col, u32(13))
 		ddl.error_destroy(&err)
+	}
+	// MySQL `#` line comments (leading, between tables, inline after `,`) are skipped without breaking PG `#>>`.
+	{
+		c := must_compile(t, "# h\nCREATE TABLE a (x INT);\n# mid\nCREATE TABLE b (\n  id INT, # c\n  d JSONB CHECK (d #>> '{a}' = 'x'));\n", {table_name = "b"})
+		defer destroy(c)
+		testing.expect_value(t, sql_ext(c).table_name, "b")
+		testing.expect_value(t, sql_ext(c).uncompiled_checks, 1)
 	}
 
 	// Long skipped INSERT (> 128 bytes) with doubled `''` across 64-byte block boundary followed by `\'` in MySQL mode.

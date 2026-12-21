@@ -98,7 +98,7 @@ hcl_reflow_or_refuse :: proc(
 	scratch: runtime.Allocator,
 ) -> Edit_Error {
 	if !scx.opts.reflow && same_format {
-		return edit.refuse(.Layout_Reflow_Needed, msg, tape.ROOT)
+		return edit.refuse(.Layout_Reflow_Needed, msg)
 	}
 	clear(splices)
 	buf := make([dynamic]u8, scratch)
@@ -787,7 +787,8 @@ collect_splices :: proc(
 			return false, nil
 		}
 		vbuf := make([dynamic]u8, scx.scratch)
-		same_line_tail := edit.has_same_line_tail(doc.src, hi)
+		tail_p := edit.skip_hws(doc.src, hi, u64(len(doc.src)))
+		same_line_tail := tail_p < u64(len(doc.src)) && doc.src[tail_p] != '\n' && doc.src[tail_p] != '\r'
 		sp_ok := hcl_spell_value(scx.spec, ov, h, &vbuf, scx.scratch, n.base, same_line_tail) or_return
 		if !sp_ok {
 			return false, nil
@@ -977,7 +978,7 @@ scan_literal_tail :: proc "contextless" (
 @(private = "file")
 append_hcl_literal_key :: proc(out: ^[dynamic]u8, key: string, ref_node: tape.Node_Index) -> Edit_Error {
 	if !utf8.valid_string(key) {
-		return edit.refuse(.Bad_Name, "HCL object key must be valid UTF-8", ref_node)
+		return edit.refuse(.Bad_Name, "HCL object key must be valid UTF-8")
 	}
 	if is_hcl_ident(key) {
 		append(out, key) or_return
@@ -1164,7 +1165,7 @@ collect_literal_delta_splices :: proc(
 	}
 
 	members: []edit.Effective_Member
-	owned_keys: []string
+	owned_keys: string
 	elems: []edit.Effective_Element
 	if is_obj {
 		members, owned_keys = edit.effective_members(ov, container_h, scratch) or_return
@@ -1672,7 +1673,7 @@ collect_body_delta_splices :: proc(
 				return false, nil
 			}
 			if !is_hcl_ident(m.key) {
-				return false, edit.refuse(.Bad_Name, "HCL attribute key must be a valid identifier", m.base_key)
+				return false, edit.refuse(.Bad_Name, "HCL attribute key must be a valid identifier")
 			}
 			kt := doc.nodes[m.base_key]
 			k_lo, k_hi := hcl_value_span(doc.src, kt)
@@ -1778,7 +1779,7 @@ collect_implicit_delta_splices :: proc(
 	scratch := scx.scratch
 
 	members: []edit.Effective_Member
-	owned_keys: []string
+	owned_keys: string
 	elems: []edit.Effective_Element
 	if is_obj {
 		members, owned_keys = edit.effective_members(ov, container_h, scratch) or_return
@@ -1841,7 +1842,7 @@ collect_implicit_delta_splices :: proc(
 		if is_obj && members[i].renamed {
 			m := members[i]
 			if !utf8.valid_string(m.key) {
-				return false, edit.refuse(.Bad_Name, "HCL block label must be valid UTF-8", m.base_key)
+				return false, edit.refuse(.Bad_Name, "HCL block label must be valid UTF-8")
 			}
 			vt := doc.nodes[m.base_val]
 			if (vt.spelling & tape.CONTAINER_STYLE) == STYLE_IMPLICIT && m.handle != edit.NO_HANDLE {
@@ -1998,7 +1999,7 @@ hcl_spell_value :: proc(
 			return true, nil
 		case .String:
 			if !utf8.valid_string(n.val.text) {
-				return false, edit.refuse(.Unspellable_Value, "HCL string must be valid UTF-8", ref_base)
+				return false, edit.refuse(.Unspellable_Value, "HCL string must be valid UTF-8")
 			}
 			if st, has_st := edit.explicit_style(n); has_st && st == .Plain && is_valid_plain_expr(n.val.text, scratch) {
 				if same_line_tail && plain_ends_with_heredoc(n.val.text) {
@@ -2008,9 +2009,14 @@ hcl_spell_value :: proc(
 				return true, nil
 			}
 			template := false
-			if on, explicit := edit.explicit_template_syntax(n); explicit {
-				template = on
-			} else if ref_base != tape.NO_NODE && uint(ref_base) < uint(len(ov.base.nodes)) {
+			explicit := false
+			for f in n.facts {
+				if f.kind == .Template_Syntax {
+					explicit = true
+					template = !f.deleted && len(f.values) > 0 && f.values[0] == "true"
+				}
+			}
+			if !explicit && ref_base != tape.NO_NODE && uint(ref_base) < uint(len(ov.base.nodes)) {
 				template = tape.template_syntax(ov.base, ref_base)
 			}
 			append_hcl_quoted(out, n.val.text, false, template) or_return
@@ -2021,7 +2027,7 @@ hcl_spell_value :: proc(
 				return false, edit.convert_tape_error(perr)
 			}
 			if !valid {
-				return false, edit.refuse(.Unspellable_Value, "raw HCL fragment must be a single expression", ref_base)
+				return false, edit.refuse(.Unspellable_Value, "raw HCL fragment must be a single expression")
 			}
 			if same_line_tail && ends_hd {
 				return false, nil

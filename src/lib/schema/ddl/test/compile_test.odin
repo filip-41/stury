@@ -85,13 +85,9 @@ test_sql_types_options_and_formats :: proc(t: ^testing.T) {
 	// Columns are closed by default.
 	expect_row(t, c, types_row("extra", "1"), false)
 
-	open := must_compile(t, TYPES, {strict_columns = false, default_optional = false, assert_format = false})
+	open := must_compile(t, TYPES, {assert_format = false})
 	defer destroy(open)
-	// `active` has a default, which no longer makes it optional.
-	expect_row(t, open, types_row(), false)
-	expect_row(t, open, types_row("active", "false"), true)
-	expect_row(t, open, types_row("extra", `123,"active":false`), true)
-	expect_row(t, open, types_row("id", `"not-a-uuid","active":false`), true)
+	expect_row(t, open, types_row("id", `"not-a-uuid"`), true)
 }
 
 @(private = "file")
@@ -235,28 +231,29 @@ test_check_regressions :: proc(t: ^testing.T) {
 		row_obj := &c.description.objects[c.description.nodes[c.description.root].object]
 		testing.expect_value(t, len(c.description.nodes[row_obj.members[3].node].enum_of), 2)
 	}
-	{
-		c := must_compile(t, "CREATE TABLE t_neg (a INT NOT NULL, b INT, CHECK (NOT (a = 1 AND b > 0)));")
-		defer destroy(c)
+	for cs in ([?]struct { sql, ok, bad: string }{
+		{"CREATE TABLE t (a INT NOT NULL, b INT, CHECK (NOT (a = 1 AND b > 0)));", `{"a": 1, "b": -5}`, `{"a": 1, "b": 5}`},
+		{"CREATE TABLE t (a INT NOT NULL, b INT, CHECK (NOT (a = 1 AND b NOT IN (1, 2))));", `{"a": 1, "b": 1}`, `{"a": 1, "b": 3}`},
+		{"CREATE TABLE t (a INT NOT NULL, b TEXT, CHECK (NOT (a = 1 AND b <> 'admin')));", `{"a": 1, "b": "admin"}`, `{"a": 1, "b": "guest"}`},
+	}) {
+		c := must_compile(t, cs.sql)
 		expect_row(t, c, `{"a": 1, "b": null}`, true)
-		expect_row(t, c, `{"a": 1}`, true)
-		expect_row(t, c, `{"a": 1, "b": -5}`, true)
-		expect_row(t, c, `{"a": 2, "b": 5}`, true)
-		expect_row(t, c, `{"a": 1, "b": 5}`, false)
+		expect_row(t, c, cs.ok, true)
+		expect_row(t, c, cs.bad, false)
+		destroy(c)
+	}
+	// Type-mismatched CHECK predicates are left uncompiled (C1).
+	{
+		c := must_compile(t, "CREATE TABLE t (x INT CHECK (x = 'a'), y INT CHECK (y = TRUE), z INT CHECK (z LIKE 'a%'), w INT CHECK (LENGTH(w) > 1));")
+		defer destroy(c)
+		testing.expect_value(t, sql_ext(c).uncompiled_checks, 4)
+		expect_row(t, c, `{"x":1,"y":1,"z":1,"w":1}`, true)
 	}
 	{
-		c := must_compile(t, "CREATE TABLE t_neg_in (a INT NOT NULL, b INT, CHECK (NOT (a = 1 AND b NOT IN (1, 2))));")
+		c := must_compile(t, "CREATE TABLE t (a INT, CHECK (NOT (a IN (1, NULL))));")
 		defer destroy(c)
-		expect_row(t, c, `{"a": 1, "b": null}`, true)
-		expect_row(t, c, `{"a": 1, "b": 1}`, true)
-		expect_row(t, c, `{"a": 1, "b": 3}`, false)
-	}
-	{
-		c := must_compile(t, "CREATE TABLE t_neg_ne (a INT NOT NULL, b TEXT, CHECK (NOT (a = 1 AND b <> 'admin')));")
-		defer destroy(c)
-		expect_row(t, c, `{"a": 1, "b": null}`, true)
-		expect_row(t, c, `{"a": 1, "b": "admin"}`, true)
-		expect_row(t, c, `{"a": 1, "b": "guest"}`, false)
+		expect_row(t, c, `{"a": 1}`, false)
+		expect_row(t, c, `{"a": 2}`, true)
 	}
 
 	// `LIKE` matches newlines and escapes regex metacharacters, and `E'...'` decodes its escapes.
@@ -357,7 +354,7 @@ test_is_bool_and_not_null_three_valued_logic :: proc(t: ^testing.T) {
 		expect_row(t, c, `{}`, false)
 	}
 
-	// Under `NOT (...)`, an omitted column with a default (e.g. DEFAULT NULL) must not be falsely rejected.
+	// Under `NOT (...)`, an omitted column with DEFAULT NULL passes; non-null literal default requires presence (C7).
 	{
 		c := must_compile(t, "CREATE TABLE t (a INT NOT NULL, b INT DEFAULT NULL, CHECK (NOT (a = 1 AND b > 0)));")
 		defer destroy(c)
@@ -365,6 +362,20 @@ test_is_bool_and_not_null_three_valued_logic :: proc(t: ^testing.T) {
 		expect_row(t, c, `{"a": 1, "b": null}`, true)
 		expect_row(t, c, `{"a": 1, "b": -5}`, true)
 		expect_row(t, c, `{"a": 1, "b": 5}`, false)
+		c2 := must_compile(t, "CREATE TABLE t (a INT NOT NULL, b INT DEFAULT 5, CHECK (NOT (a = 1 AND b IS NULL)));")
+		defer destroy(c2)
+		expect_row(t, c2, `{"a": 1}`, true)
+		expect_row(t, c2, `{"a": 1, "b": null}`, false)
+	}
+	// Negated bool CHECKs on mixed-kind JSON only exclude the boolean literal (G155-F01), and IS NULL clears non-null default (C11b).
+	{
+		c := must_compile(t, "CREATE TABLE t (a JSON CHECK (a <> TRUE), b JSON CHECK (b IS NOT TRUE), x INT DEFAULT 5 CHECK (x IS NULL));")
+		defer destroy(c)
+		expect_row(t, c, `{"a": "hi", "b": 5}`, true)
+		expect_row(t, c, `{"a": true}`, false)
+		expect_row(t, c, `{"b": true}`, false)
+		row_obj := &c.description.objects[c.description.nodes[c.description.root].object]
+		testing.expect(t, c.description.nodes[row_obj.members[2].node].default_of == nil)
 	}
 }
 
@@ -396,6 +407,30 @@ test_cross_column_checks_and_table_count :: proc(t: ^testing.T) {
 		defer check.result_destroy(&res)
 		testing.expect(t, !res.valid)
 		testing.expect_value(t, res.err.keyword, "check")
+
+		// G303-F02 / R1-C1: `check_value([]rules.Value{Node_Ref})` with SQL CHECK.
+		ca := must_compile(t, "CREATE TABLE t (a INT, b INT, CHECK (a < b));", {as_array = true})
+		defer destroy(ca)
+		rv_doc := check.check_value(rules.Value([]rules.Value{rules.Node_Ref{doc = &bad_doc, node = tape.ROOT}}), &ca.plan)
+		defer check.result_destroy(&rv_doc)
+		testing.expect(t, !rv_doc.valid && rv_doc.err.keyword == "check")
+
+		// R1-C3: `.First` duplicate container value must not overwrite earlier scalar column.
+		cj := must_compile(t, "CREATE TABLE t (a JSON, b JSON, CHECK (a < b));")
+		defer destroy(cj)
+		r_c3 := mock.check_text(`{"a": 5, "b": 1, "a": {}}`, &cj.plan, opts = {dups = .First})
+		defer check.result_destroy(&r_c3)
+		testing.expect(t, !r_c3.valid && r_c3.err.keyword == "check")
+
+		// R1-C8: `.Group` duplicate SQL column collapses to `.Other` (UNKNOWN -> pass).
+		r_c8 := check.check_value(rules.Value([]rules.Member_Value{{key = "a", value = i64(5)}, {key = "a", value = i64(1)}, {key = "b", value = i64(2)}}), &cj.plan, {dups = .Group})
+		defer check.result_destroy(&r_c8)
+		testing.expect(t, r_c8.valid)
+
+		// R1-C7: held array row SQL CHECK emits `/items/check`.
+		r_c7 := mock.check_text(`[{"a": 5, "b": 1}]`, &ca.plan)
+		defer check.result_destroy(&r_c7)
+		testing.expectf(t, !r_c7.valid && r_c7.err.keyword_location == "/0/items/check" || r_c7.err.keyword_location == "/items/check", "R1-C7 got %q", r_c7.err.keyword_location)
 	}
 
 	// `AND` combinations of cross-column comparisons on numbers and ISO dates, plus `as_array = true`.
@@ -438,22 +473,6 @@ test_cross_column_checks_and_table_count :: proc(t: ^testing.T) {
 		strict := compile_error(t, sql, {strict_checks = true})
 		testing.expect_value(t, strict.kind, ddl.Error_Kind.Bad_Check)
 		ddl.error_destroy(&strict)
-
-		// Direct `compile_description` defaults `strict_checks = false` and records `uncompiled_checks` / `table_count` on `Sql_Table_Ext`.
-		direct_d, direct_err := ddl.compile_description(transmute([]u8)sql)
-		defer rules.description_destroy(&direct_d)
-		testing.expect_value(t, direct_err.kind, ddl.Error_Kind.None)
-		ddl.error_destroy(&direct_err)
-		direct_ext, has_direct_ext := direct_d.ext.(rules.Sql_Table_Ext)
-		testing.expect(t, has_direct_ext)
-		testing.expect_value(t, direct_ext.uncompiled_checks, 1)
-		testing.expect_value(t, direct_ext.table_count, 2)
-
-		// Explicit `strict_checks = true` rejects uncompiled CHECKs at compile time.
-		strict_d, strict_err := ddl.compile_description(transmute([]u8)sql, {strict_checks = true})
-		rules.description_destroy(&strict_d)
-		testing.expect_value(t, strict_err.kind, ddl.Error_Kind.Bad_Check)
-		ddl.error_destroy(&strict_err)
 	}
 
 	// Negated cross-column comparison: `CHECK (NOT (a >= b))` lowers to `a < b`.

@@ -26,13 +26,18 @@ enum_lookup_by_name :: proc {
 	enum_lookup_by_name_slices,
 }
 
-@(require_results)
-enum_lookup_by_number :: proc "contextless" (info: ^runtime.Type_Info_Enum, signed: bool, n: spell.Number) -> (u64, bool) {
+@(private, require_results)
+enum_lookup_by_number_info :: proc "contextless" (info: ^runtime.Type_Info_Enum, signed: bool, n: spell.Number) -> (u64, bool) {
+	return enum_lookup_by_number_slices(info.values, signed, n)
+}
+
+@(private, require_results)
+enum_lookup_by_number_slices :: proc "contextless" (values: []$V, signed: bool, n: spell.Number) -> (u64, bool) {
 	if signed {
 		if n.kind != .Int {
 			return 0, false
 		}
-		for x in info.values {
+		for x in values {
 			if i64(x) == i64(n.bits) {
 				return n.bits, true
 			}
@@ -42,12 +47,17 @@ enum_lookup_by_number :: proc "contextless" (info: ^runtime.Type_Info_Enum, sign
 	if !(n.kind == .Uint || n.kind == .Int && i64(n.bits) >= 0) {
 		return 0, false
 	}
-	for x in info.values {
+	for x in values {
 		if u64(x) == n.bits {
 			return n.bits, true
 		}
 	}
 	return 0, false
+}
+
+enum_lookup_by_number :: proc {
+	enum_lookup_by_number_info,
+	enum_lookup_by_number_slices,
 }
 
 // Stores the member of enum `m.enum_info` that plain string token `t` names, for a read of enums by name. False when the

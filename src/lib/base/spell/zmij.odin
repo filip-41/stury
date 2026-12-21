@@ -106,7 +106,7 @@ put_u64 :: #force_inline proc "contextless" (dst: [^]u8, u: u64) -> int #no_boun
 	mid := low16 / 100_000_000
 	n := put_lead8(dst, bcd8(top))
 	when !kernel.NO_SIMD {
-		intrinsics.unaligned_store((^#simd[16]u8)(dst[n:]), sixteen_digits(mid, low16 - mid * 100_000_000) | 0x30)
+		kernel.store16(dst[n:], sixteen_digits(mid, low16 - mid * 100_000_000) | 0x30)
 	} else {
 		intrinsics.unaligned_store((^u64le)(dst[n:]), u64le(bcd8(mid) | ZEROS8))
 		intrinsics.unaligned_store((^u64le)(dst[n + 8:]), u64le(bcd8(low16 - mid * 100_000_000) | ZEROS8))
@@ -247,7 +247,7 @@ f64_digits :: #force_inline proc "contextless" (p: [^]u8, bits: u64) -> (k, n: i
 	btail: u64
 	when !kernel.NO_SIMD {
 		digits := sixteen_digits(high, low)
-		intrinsics.unaligned_store((^#simd[16]u8)(p[extra:]), digits | 0x30)
+		kernel.store16(p[extra:], digits | 0x30)
 		halves := transmute(#simd[2]u64)digits
 		btail = simd.extract(halves, 1) if low != 0 else simd.extract(halves, 0)
 	} else {
@@ -318,7 +318,7 @@ zmij_layout_json :: #force_inline proc "contextless" (p: [^]u8, k, n: int) -> in
 			p[18 - n] = d17
 			return 2 - n + k
 		}
-		d_lo := u64(intrinsics.unaligned_load((^u64le)(p[1:])))
+		d_lo := kernel.load8(p[1:])
 		if k <= n {
 			intrinsics.unaligned_store((^u64le)(p), u64le(d_lo))
 			p[n], p[n + 1] = '.', '0'
@@ -369,7 +369,6 @@ put_f32 :: #force_inline proc "contextless" (dst: [^]u8, f: f32) -> (int, bool) 
 }
 
 // Layout options for custom decimal formatting of finite `f64` values.
-@(private)
 Float_Layout :: struct {
 	min_plain_point:    int,  // smallest plain decimal point (e.g. -3 for jq, -4 for JSON)
 	max_plain_point:    int,  // fixed upper bound; 0 uses `digits + max_plain_trailing`
@@ -379,11 +378,20 @@ Float_Layout :: struct {
 	keep_neg_zero:      bool, // keep `-` on `-0.0`
 }
 
-// Formats finite `f` into `buf` according to `opts`. Non-finite values return `("", true)`.
+// jq's shortest round-trip layout: plain down to 10^-4 and up to 15 trailing zeros, >= 2 exponent digits, keeps `-0.0`.
+FLOAT_LAYOUT_JQ :: Float_Layout{
+	min_plain_point    = -3,
+	max_plain_trailing = 15,
+	min_exp_digits     = 2,
+	trailing_dot_zero  = true,
+	keep_neg_zero      = true,
+}
+
+// Formats finite `f` into `buf` according to `opts`. Non-finite values return `("", false)`.
 @(cold, require_results)
 format_f64_layout :: proc "contextless" (f: f64, buf: []u8, opts: Float_Layout) -> (string, bool) {
 	if f - f != 0 {
-		return "", true
+		return "", false
 	}
 	bits := transmute(u64)f
 	tmp: [24]u8 = ---
@@ -456,22 +464,32 @@ format_f64_layout :: proc "contextless" (f: f64, buf: []u8, opts: Float_Layout) 
 	return string(buf[:w]), true
 }
 
-// Shortest round-trip decimal text in jq's layout (`len(buf) >= 35`; empty for NaN/Inf).
+// Shortest round-trip decimal text in jq's layout (`len(buf) >= 35`; false for NaN/Inf).
 @(cold, require_results)
 float64_text :: proc "contextless" (f: f64, buf: []u8) -> (string, bool) {
-	if f - f != 0 {
-		return "", true
-	}
 	if len(buf) < 35 {
 		return "", false
 	}
-	return format_f64_layout(f, buf, {
-		min_plain_point    = -3,
-		max_plain_trailing = 15,
-		min_exp_digits     = 2,
-		trailing_dot_zero  = true,
-		keep_neg_zero      = true,
-	})
+	return format_f64_layout(f, buf, FLOAT_LAYOUT_JQ)
+}
+
+// Formats `n` into `buf` using jq layout for floats (`len(buf) >= 24` for ints, `>= 35` for floats);
+// false for `.Wide`, non-finite floats, or insufficient room.
+@(cold, require_results)
+format_number_text :: proc "contextless" (n: Number, buf: []u8) -> (string, bool) {
+	switch n.kind {
+	case .Int:
+		if len(buf) < 24 { return "", false }
+		return string(buf[:put_i64(raw_data(buf), i64(n.bits))]), true
+	case .Uint:
+		if len(buf) < 24 { return "", false }
+		return string(buf[:put_u64(raw_data(buf), n.bits)]), true
+	case .Float:
+		return float64_text(transmute(f64)n.bits, buf)
+	case .Wide:
+		return "", false
+	}
+	return "", false
 }
 
 // Shortest round-trip decimal text in ECMAScript / RFC 8785 JCS layout (`len(buf) >= 26`; false on NaN/Inf).

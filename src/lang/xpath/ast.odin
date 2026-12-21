@@ -8,8 +8,6 @@ import "base:runtime"
 DEFAULT_MAX_DEPTH :: 256
 @(private)
 MAX_COMPILE_DEPTH :: 512
-@(private)
-DEFAULT_MAX_STEPS :: u64(10_000_000)
 
 @(private)
 Expr_Id :: distinct i32

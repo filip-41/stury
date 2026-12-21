@@ -25,7 +25,7 @@ Framing :: enum u8 {
 }
 
 // Span and status of one record in a stream (offsets are always relative to the whole input).
-// Under `.Members`, `key` holds the member's `.Key` token (readable via `key_raw`); otherwise `key` is zero.
+// Under `.Members`, `key` holds the member's `.Key` token; otherwise `key` is zero.
 Record :: struct {
 	lo, hi: u64,
 	err:    Error,
@@ -164,6 +164,11 @@ records_window :: proc "contextless" (r: ^Records, src: []u8) -> Error {
 	return nil
 }
 
+// Whether more bytes follow the current window of a piece-streamed record reader.
+window_more :: #force_inline proc "contextless" (r: ^Records) -> bool {
+	return r.opts.pieces != nil && !r.opts.pieces.last
+}
+
 // Updates `r.opts.pieces` at the end of a streaming records batch to retain any cut record from `r.pos` (or from 0
 // while still at `.Start`).
 records_window_end :: #force_inline proc "contextless" (r: ^Records) {
@@ -293,7 +298,6 @@ CHUNKS_PER_THREAD :: 4
 @(private = "file")
 SMALL_POOL_CHUNKS :: 6
 // Chunks per worker for unbounded record validation to keep threads balanced across uneven chunk work.
-@(private = "file")
 VALIDATE_CHUNKS_PER_THREAD :: 12
 
 // Maximum byte chunks per parallel record batch call (stack-allocated).
@@ -305,14 +309,23 @@ scaled_workers :: #force_inline proc "contextless" (threads, mult: int) -> int {
 	return min(threads, max(int) / mult - 1) + 1
 }
 
+@(private = "file", require_results)
+chunk_want :: proc "contextless" (runner: ^Runner, n: u64, per_thread, min_from: int) -> int {
+	threads, ok := runner_ready(runner)
+	if !ok || n == 0 {
+		return 0
+	}
+	max_chunks := scaled_workers(threads, per_thread) * per_thread
+	return min(max_chunks, int(n / u64(max(min_from / 16, 1))))
+}
+
 // Returns how many chunks to split an `n`-byte input into across `runner`'s threads (< 2 stays single-threaded).
 @(require_results)
 chunk_count :: proc "contextless" (runner: ^Runner, n: int) -> int {
-	if runner == nil || runner.threads <= 0 || n <= 0 {
+	if n <= 0 {
 		return 0
 	}
-	max_chunks := scaled_workers(runner.threads, CHUNKS_PER_THREAD) * CHUNKS_PER_THREAD
-	return min(max_chunks, n / max(PARALLEL_FROM / 16, 1))
+	return chunk_want(runner, u64(n), CHUNKS_PER_THREAD, PARALLEL_FROM)
 }
 
 // One byte range of a parallel records batch and its per-chunk execution results.
@@ -333,10 +346,11 @@ Record_Chunk :: struct #align(CACHE_LINE) {
 // across `runner`'s threads (< 2 stays single-threaded).
 @(require_results)
 record_chunk_count :: proc "contextless" (runner: ^Runner, n, limit: int) -> int {
-	if runner == nil || runner.threads <= 0 || n <= 0 {
+	threads, ok := runner_ready(runner)
+	if !ok || n <= 0 {
 		return 0
 	}
-	workers := scaled_workers(runner.threads, SMALL_POOL_CHUNKS)
+	workers := scaled_workers(threads, SMALL_POOL_CHUNKS)
 	max_chunks := workers * (SMALL_POOL_CHUNKS if workers <= 8 else CHUNKS_PER_THREAD)
 	min_bytes := max(PARALLEL_RECORDS_FROM / 16, 1)
 	want := min(max_chunks, n / min_bytes)
@@ -360,10 +374,8 @@ cut_delim_chunks :: proc "contextless" (src: []u8, pos: u64, delim: u8, runner: 
 	want: int
 	if limit > 0 {
 		want = record_chunk_count(runner, int(rem), limit)
-	} else if runner != nil && runner.threads > 0 {
-		max_chunks := scaled_workers(runner.threads, VALIDATE_CHUNKS_PER_THREAD) * VALIDATE_CHUNKS_PER_THREAD
-		min_bytes := max(PARALLEL_FROM / 16, 1)
-		want = min(max_chunks, int(rem / u64(min_bytes)))
+	} else {
+		want = chunk_want(runner, rem, VALIDATE_CHUNKS_PER_THREAD, PARALLEL_FROM)
 	}
 	want = min(want, len(chunks))
 	if want < 2 {

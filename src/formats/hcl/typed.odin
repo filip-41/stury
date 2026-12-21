@@ -31,9 +31,6 @@ unmarshal :: #force_inline proc(src: []u8, target: ^$T, spec := Spec.Hcl, read :
 
 @(private = "file")
 unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec: Spec, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
-	if opts.pieces != nil {
-		return tape.Bad_Option{"pieces"}
-	}
 	if spec > max(Spec) {
 		return tape.Bad_Option{"spec"}
 	}

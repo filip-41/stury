@@ -3,7 +3,6 @@ package dsv
 import "base:runtime"
 import "core:io"
 import base_sort "stury:lib/base/sort"
-import "core:strings"
 import "core:time"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -112,10 +111,14 @@ marshal_run :: proc(value: rawptr, T: typeid, spec: Spec, opts: Write_Options, p
 
 @(private = "file", cold)
 marshal_fallback :: proc(value: rawptr, T: typeid, spec: Spec, opts: Write_Options, plan: ^Plan, sink: io.Writer, allocator: runtime.Allocator) -> (text: []u8, err: Write_Error) {
-	emit :: proc(w: ^Writer, v: rawptr, T: typeid, plan: ^Plan, a: runtime.Allocator) -> (Write_Error, tape.Error) {
-		return typed.marshal(v, T, TAG, plan, w, token, a)
+	w: Writer
+	writer_start(&w, spec, opts, sink, allocator) or_return
+	werr, terr := typed.marshal(value, T, TAG, plan, &w, token, allocator)
+	if werr != nil || terr != nil {
+		writer_drop(&w)
+		return nil, werr if werr != nil else write.typed_error(terr)
 	}
-	return write.marshal_via_writer(Writer, spec, opts, sink, allocator, writer_start, writer_drop, writer_end, emit, value, T, plan)
+	return writer_end(&w)
 }
 
 @(private)
@@ -239,18 +242,22 @@ build_flat_spec :: proc(T: typeid, value: rawptr, plan: ^Plan, opts: Write_Optio
 		tag := st.tags[i]
 		name := st.names[i]
 		if tag != "" {
-			if tv, found := typed.tag_value(tag, TAG); found {
-				if tv == "-" {
+			info, pok := typed.tag_parse(tag, TAG)
+			if !pok {
+				return false, nil
+			}
+			if info.found {
+				if info.skip {
 					continue
 				}
 				if plan == nil {
-					if strings.contains_any(tv, ",\\") {
+					if info.escaped || info.omit_empty || info.omit_unset || info.required {
 						return false, nil
 					}
-					if tv != "" {
-						name = tv
+					if info.head != "" {
+						name = info.head
 					}
-				} else if strings.contains(tv, "omitempty") || strings.contains(tv, "omitunset") {
+				} else if info.omit_empty || info.omit_unset {
 					return false, nil
 				}
 			}
@@ -287,7 +294,7 @@ build_flat_spec :: proc(T: typeid, value: rawptr, plan: ^Plan, opts: Write_Optio
 				return nil
 			}
 			for i in 0 ..< count {
-				_, mname := typed.struct_member_info(pl, pst, i)
+				mname := typed.struct_member_info(pl, pst, i)
 				ctx.cols[i].name = mname
 			}
 			ctx.match = true

@@ -158,46 +158,38 @@ xsd_simple_content_error_no_leak :: proc(t: ^testing.T) {
 xsd_and_dtd_scaling_and_zero_orphan_guarantees :: proc(t: ^testing.T) {
 	util.deadline(t)
 
-	// 1. N=200 disjoint `<xs:choice>`: must emit ~401 members (not 40,201) and < 1 MiB plan peak!
-	{
+	// 1 & 4. N=200 disjoint required/optional `<xs:choice>`: O(N) members and < 1 MiB peak.
+	check_wide_choice :: proc(t: ^testing.T, prefix, attr: string, max_members: int, empty_ok: bool) {
 		sb := strings.builder_make()
 		defer strings.builder_destroy(&sb)
 		strings.write_string(&sb, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:choice>`)
-		for i in 0 ..< 200 {
-			fmt.sbprintf(&sb, `<xs:element name="e%d" type="xs:string"/>`, i)
-		}
+		for i in 0 ..< 200 { fmt.sbprintf(&sb, `<xs:element name="%s%d" type="xs:string"%s/>`, prefix, i, attr) }
 		strings.write_string(&sb, `</xs:choice></xs:complexType></xs:element></xs:schema>`)
-		src := strings.to_string(sb)
-
-		xdoc, berr := xml.build(transmute([]u8)src, .Xml, {dups = .Group})
+		xdoc, berr := xml.build(transmute([]u8)strings.to_string(sb), .Xml, {dups = .Group})
 		testing.expect_value(t, berr, tape.Error(nil))
 		defer tape.destroy_document(&xdoc)
-
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, context.allocator)
 		defer mem.tracking_allocator_destroy(&track)
 		ta := mem.tracking_allocator(&track)
-
 		d, xerr := xsd.compile_xsd(&xdoc, {}, ta)
 		testing.expect_value(t, xerr.kind, xsd.Error_Kind.None)
 		defer rules.description_destroy(&d)
-
 		total_members := 0
 		for obj in d.objects { total_members += len(obj.members) }
-		testing.expectf(t, total_members <= 450, "N=200 choice emitted %d members (want <= 450, not O(N^2))", total_members)
-
+		testing.expectf(t, total_members <= max_members, "N=200 choice emitted %d members (want <= %d)", total_members, max_members)
 		plan, cerr := check.compile(&d, ta)
 		testing.expect(t, cerr.kind == .None)
 		defer check.plan_destroy(&plan)
-		testing.expectf(t, track.peak_memory_allocated < 1024 * 1024, "N=200 choice peak memory %d bytes (want < 1 MiB)", track.peak_memory_allocated)
-
-		// Verify choice semantics still hold on first arm, last arm, empty, and conflicting pair!
+		testing.expectf(t, track.peak_memory_allocated < 1024 * 1024, "N=200 choice peak %d bytes (want < 1 MiB)", track.peak_memory_allocated)
 		c := Compiled{description = d, plan = plan}
-		expect_json(t, &c, `{"r":{"e0":"ok"}}`, true)
-		expect_json(t, &c, `{"r":{"e199":"ok"}}`, true)
-		expect_json(t, &c, `{"r":{}}`, false)
-		expect_json(t, &c, `{"r":{"e0":"a","e199":"b"}}`, false)
+		expect_json(t, &c, fmt.tprintf(`{{"r":{{"%s0":"ok"}}}}`, prefix), true)
+		expect_json(t, &c, fmt.tprintf(`{{"r":{{"%s199":"ok"}}}}`, prefix), true)
+		expect_json(t, &c, `{"r":{}}`, empty_ok)
+		if empty_ok { expect_json(t, &c, `{"r":null}`, true) }
+		expect_json(t, &c, fmt.tprintf(`{{"r":{{"%s0":"a","%s199":"b"}}}}`, prefix, prefix), false)
 	}
+	check_wide_choice(t, "e", "", 450, false)
 
 	// 2. 100 elements sharing an `attributeGroup` with a complex `simpleType`:
 	//    `AttrEnum` is compiled ONCE (cached in `attr_st_nodes`), not 100 times, AND enforces XML attributes live!
@@ -269,45 +261,22 @@ xsd_and_dtd_scaling_and_zero_orphan_guarantees :: proc(t: ^testing.T) {
 		testing.expectf(t, track.peak_memory_allocated < 256 * 1024, "PE-heavy DTD peak memory %d bytes (want < 256 KiB)", track.peak_memory_allocated)
 	}
 
-	// 4. N=200 optional single-scalar choice `(a0?) | ... | (a199?)`: must stay O(N) (<= 650 members) and < 1 MiB peak.
+	// 4. N=200 optional single-scalar choice `(a0?) | ... | (a199?)`.
+	check_wide_choice(t, "a", ` minOccurs="0"`, 650, true)
+
+	// C1 / G163-F01: 22-level doubling group DAG fails fast with non-OOM error and < 4 MiB peak.
 	{
 		sb := strings.builder_make()
 		defer strings.builder_destroy(&sb)
-		strings.write_string(&sb, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:choice>`)
-		for i in 0 ..< 200 {
-			fmt.sbprintf(&sb, `<xs:element name="a%d" type="xs:string" minOccurs="0"/>`, i)
-		}
-		strings.write_string(&sb, `</xs:choice></xs:complexType></xs:element></xs:schema>`)
-		src := strings.to_string(sb)
-
-		xdoc, berr := xml.build(transmute([]u8)src, .Xml, {dups = .Group})
+		strings.write_string(&sb, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:group name="g0"><xs:sequence><xs:element name="x" type="xs:string"/></xs:sequence></xs:group>`)
+		for i in 1 ..= 22 { fmt.sbprintf(&sb, `<xs:group name="g%d"><xs:sequence><xs:group ref="g%d"/><xs:group ref="g%d"/></xs:sequence></xs:group>`, i, i - 1, i - 1) }
+		strings.write_string(&sb, `<xs:element name="r"><xs:complexType><xs:group ref="g22"/></xs:complexType></xs:element></xs:schema>`)
+		xdoc, berr := xml.build(transmute([]u8)strings.to_string(sb), .Xml, {dups = .Group}); defer tape.destroy_document(&xdoc)
 		testing.expect_value(t, berr, tape.Error(nil))
-		defer tape.destroy_document(&xdoc)
-
-		track: mem.Tracking_Allocator
-		mem.tracking_allocator_init(&track, context.allocator)
-		defer mem.tracking_allocator_destroy(&track)
-		ta := mem.tracking_allocator(&track)
-
-		d, xerr := xsd.compile_xsd(&xdoc, {}, ta)
-		testing.expect_value(t, xerr.kind, xsd.Error_Kind.None)
-		defer rules.description_destroy(&d)
-
-		total_members := 0
-		for obj in d.objects { total_members += len(obj.members) }
-		testing.expectf(t, total_members <= 650, "N=200 optional choice emitted %d members (want <= 650)", total_members)
-
-		plan, cerr := check.compile(&d, ta)
-		testing.expect(t, cerr.kind == .None)
-		defer check.plan_destroy(&plan)
-		testing.expectf(t, track.peak_memory_allocated < 1024 * 1024, "N=200 optional choice peak %d bytes (want < 1 MiB)", track.peak_memory_allocated)
-
-		c := Compiled{description = d, plan = plan}
-		expect_json(t, &c, `{"r":{}}`, true)
-		expect_json(t, &c, `{"r":null}`, true)
-		expect_json(t, &c, `{"r":{"a0":"ok"}}`, true)
-		expect_json(t, &c, `{"r":{"a199":"ok"}}`, true)
-		expect_json(t, &c, `{"r":{"a0":"x","a199":"y"}}`, false)
+		track: mem.Tracking_Allocator; mem.tracking_allocator_init(&track, context.allocator); defer mem.tracking_allocator_destroy(&track)
+		d, xerr := xsd.compile_xsd(&xdoc, {}, mem.tracking_allocator(&track)); defer rules.description_destroy(&d); defer xsd.error_destroy(&xerr)
+		testing.expect(t, xerr.kind != .None && xerr.kind != .No_Memory)
+		testing.expectf(t, track.peak_memory_allocated < 4 * 1024 * 1024, "group DAG peak %d bytes (want < 4 MiB)", track.peak_memory_allocated)
 	}
 
 	// 5. Left-skewed nested DTD choice of depth 120: flattened in summarize_particle so peak stays < 512 KiB.
@@ -349,7 +318,7 @@ xsd_and_dtd_scaling_and_zero_orphan_guarantees :: proc(t: ^testing.T) {
 		for i in 0 ..< 600 {
 			fmt.sbprintf(&sb, "  k%d CDATA #IMPLIED\n", i)
 		}
-		strings.write_string(&sb, ">\n")
+		strings.write_string(&sb, "  k0 CDATA #REQUIRED\n  k12 CDATA #REQUIRED\n>\n")
 		src := strings.to_string(sb)
 
 		d, derr := xsd.compile_dtd(transmute([]u8)src)
@@ -357,5 +326,10 @@ xsd_and_dtd_scaling_and_zero_orphan_guarantees :: proc(t: ^testing.T) {
 		defer rules.description_destroy(&d)
 		// Cached CDATA attribute node keeps `d.nodes` tiny (<= 16 nodes for 600 attributes!).
 		testing.expectf(t, len(d.nodes) <= 16, "600 CDATA attrs emitted %d nodes (want <= 16 via caching)", len(d.nodes))
+		attr_oidx, has_attrs := rules.node_attributes(&d.nodes[d.roots[0].node])
+		testing.expect(t, has_attrs)
+		members := d.objects[attr_oidx].members
+		testing.expect_value(t, len(members), 600)
+		testing.expect(t, !members[0].required && !members[12].required)
 	}
 }

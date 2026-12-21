@@ -67,7 +67,7 @@ marshal :: proc(
 	plan: ^Plan = nil,
 	allocator := context.allocator,
 ) -> (out: []u8, err: Write_Error) {
-	return ops_write.marshal_via_token_tape({}, value, T, spec, opts, {.Sort_Keys}, enc, plan, allocator, marshal_emit, write, write_to)
+	return ops_write.marshal_via_token_tape({}, false, value, T, spec, opts, {.Sort_Keys}, enc, plan, allocator, marshal_emit, write, write_to)
 }
 
 // Marshals an Odin value into Arrow IPC File or Stream and writes to `sink`.
@@ -81,9 +81,6 @@ marshal_to :: proc(
 	plan: ^Plan = nil,
 	allocator := context.allocator,
 ) -> Write_Error {
-	if sink.procedure == nil {
-		return tape.Bad_Option{"sink"}
-	}
-	_, err := ops_write.marshal_via_token_tape(sink, value, T, spec, opts, {.Sort_Keys}, enc, plan, allocator, marshal_emit, write, write_to)
+	_, err := ops_write.marshal_via_token_tape(sink, true, value, T, spec, opts, {.Sort_Keys}, enc, plan, allocator, marshal_emit, write, write_to)
 	return err
 }

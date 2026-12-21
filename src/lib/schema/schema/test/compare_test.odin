@@ -8,7 +8,6 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/ddl"
 import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
-import "stury:testkit"
 import "stury:testkit/mock"
 import "stury:testkit/util"
 
@@ -17,6 +16,13 @@ import "stury:testkit/util"
 witness_text :: proc(t: ^testing.T, w: ^tape.Document, loc := #caller_location) -> string {
 	testing.expect(t, len(w.nodes) > 0, "an inclusion refused with no witness", loc = loc)
 	return mock.text_of(w, context.temp_allocator)
+}
+
+@(private = "file")
+expect_witness :: proc(t: ^testing.T, w: ^tape.Document, pass, fail: ^schema.Compiled, loc := #caller_location) {
+	wt := witness_text(t, w, loc)
+	expect_valid(t, pass, wt, true, loc)
+	expect_valid(t, fail, wt, false, loc)
 }
 
 @(private = "file")
@@ -32,18 +38,8 @@ verify_compare :: proc(
 	cmp, _ = schema.compare(c_old.description, c_new.description, opts)
 	testing.expectf(t, cmp.old_in_new.verdict == want_old_in_new, "old_in_new: got %v (reason=%q), want %v", cmp.old_in_new.verdict, cmp.old_in_new.reason, want_old_in_new, loc = loc)
 	testing.expectf(t, cmp.new_in_old.verdict == want_new_in_old, "new_in_old: got %v (reason=%q), want %v", cmp.new_in_old.verdict, cmp.new_in_old.reason, want_new_in_old, loc = loc)
-	if cmp.old_in_new.verdict == .No {
-		// The witness passes `old` and fails `new`.
-		w := witness_text(t, &cmp.old_in_new.witness, loc)
-		expect_valid(t, c_old, w, true, loc)
-		expect_valid(t, c_new, w, false, loc)
-	}
-	if cmp.new_in_old.verdict == .No {
-		// The witness passes `new` and fails `old`.
-		w := witness_text(t, &cmp.new_in_old.witness, loc)
-		expect_valid(t, c_new, w, true, loc)
-		expect_valid(t, c_old, w, false, loc)
-	}
+	if cmp.old_in_new.verdict == .No { expect_witness(t, &cmp.old_in_new.witness, c_old, c_new, loc) }
+	if cmp.new_in_old.verdict == .No { expect_witness(t, &cmp.new_in_old.witness, c_new, c_old, loc) }
 	return
 }
 
@@ -200,6 +196,64 @@ compare_evaluates_contains_and_numeric_equality :: proc(t: ^testing.T) {
 			old_in_new = .No, new_in_old = .Yes, has_keyword = "dependentSchemas",
 		},
 	})
+	// Inline regressions: XSD/XML node flags (1.2), wildcard rules (1.3), finite XML order (1.13), bad multipleOf (1.10).
+	mk_desc :: proc(n: rules.Node, arr: []rules.Array = nil, obj: []rules.Object = nil, xext: Maybe(rules.Xml_Schema_Ext) = nil) -> rules.Description {
+		d := rules.Description{nodes = make([dynamic]rules.Node, context.temp_allocator), arrays = make([dynamic]rules.Array, context.temp_allocator), objects = make([dynamic]rules.Object, context.temp_allocator)}
+		append(&d.nodes, n)
+		if arr != nil { append(&d.arrays, ..arr) }
+		if obj != nil { append(&d.objects, ..obj) }
+		if x, ok := xext.?; ok { d.ext = x }
+		return d
+	}
+	not_yes :: proc(t: ^testing.T, a, b: ^rules.Description, loc := #caller_location) {
+		cmp, cerr := schema.compare(a, b)
+		testing.expect_value(t, cerr, nil, loc = loc)
+		defer schema.comparison_destroy(&cmp)
+		testing.expect(t, cmp.old_in_new.verdict != .Yes, loc = loc)
+	}
+	base_n := rules.Node{kinds = {.String}, array = -1, object = -1}
+	for flipped in ([]rules.Node{
+		{kinds = {.String}, array = -1, object = -1, xsd_calendar = true},
+		{kinds = {.Number}, array = -1, object = -1, xsd_decimal = true},
+		{kinds = {.String}, array = -1, object = -1, xml_id_role = .Id},
+		{kinds = {.Object}, array = -1, object = -1, xsd_type_flags = {.Abstract}},
+		{kinds = {.String}, array = -1, object = -1, xsd_builtin = 1},
+		{kinds = {.Number}, array = -1, object = -1, rules = {multiple_of = "abc"}},
+	}) {
+		da := mk_desc({kinds = flipped.kinds, array = -1, object = -1})
+		db := mk_desc(flipped)
+		not_yes(t, &da, &db)
+	}
+	d_nil := mk_desc({kinds = {.String}, array = -1, object = -1, xsd_nillable = true})
+	d_str := mk_desc(base_n)
+	not_yes(t, &d_nil, &d_str)
+	cm_any := rules.Xml_Content_Model{object = 0, first_mask = 1, accept_mask = 1, particles = {{is_any = true, wildcard = {ns_rule = .Any, process = .Skip}}}}
+	cm_list := rules.Xml_Content_Model{object = 0, first_mask = 1, accept_mask = 1, particles = {{is_any = true, wildcard = {ns_rule = .List, process = .Strict, ns_list = {"urn:a"}}}}}
+	cm_other := rules.Xml_Content_Model{object = 0, first_mask = 1, accept_mask = 1, particles = {{is_any = true, wildcard = {ns_rule = .Other}}}}
+	cm_lit := rules.Xml_Content_Model{object = 0, first_mask = 1, accept_mask = 1, particles = {{name = "a"}}}
+	d_any := mk_desc({kinds = {.Object}, array = -1, object = 0}, obj = {{additional = rules.NONE, keys = rules.NONE}}, xext = rules.Xml_Schema_Ext{content_models = {cm_any}})
+	d_list := mk_desc({kinds = {.Object}, array = -1, object = 0}, obj = {{additional = rules.NONE, keys = rules.NONE}}, xext = rules.Xml_Schema_Ext{content_models = {cm_list}})
+	d_other := mk_desc({kinds = {.Object}, array = -1, object = 0}, obj = {{additional = rules.NONE, keys = rules.NONE}}, xext = rules.Xml_Schema_Ext{content_models = {cm_other}})
+	d_lit := mk_desc({kinds = {.Object}, array = -1, object = 0}, obj = {{additional = rules.NONE, keys = rules.NONE}}, xext = rules.Xml_Schema_Ext{content_models = {cm_lit}})
+	not_yes(t, &d_any, &d_list)
+	not_yes(t, &d_lit, &d_other)
+	d_lit_const := mk_desc({kinds = {.Object}, array = -1, object = 0, const_of = ([]rules.Member_Value)(nil)}, obj = {{additional = rules.NONE, keys = rules.NONE}}, xext = rules.Xml_Schema_Ext{content_models = {cm_lit}})
+	not_yes(t, &d_lit_const, &d_other)
+	// 1.4: multi-branch to.anyOf with attrs must not return .No; single-branch attr witness retains child members.
+	d_af := mk_desc({kinds = {.Object}, array = -1, object = 0, attributes = 3}, obj = {{members = {{name = "b", node = 1, required = true}}, additional = rules.NONE, keys = rules.NONE}, {additional = rules.NONE, keys = rules.NONE}})
+	append(&d_af.nodes, rules.Node{kinds = {.String}, array = -1, object = -1})
+	append(&d_af.objects, rules.Object{members = {{name = "a", node = 1, required = true}}, additional = rules.NONE, keys = rules.NONE})
+	d_at := mk_desc({kinds = {.Object}, array = -1, object = 0, attributes = 3}, obj = {{members = {{name = "b", node = 1, required = true}}, additional = rules.NONE, keys = rules.NONE}, {additional = rules.NONE, keys = rules.NONE}})
+	append(&d_at.nodes, rules.Node{kinds = {.String}, array = -1, object = -1}, rules.Node{kinds = {.String}, array = -1, object = -1, const_of = rules.Value("x")})
+	append(&d_at.objects, rules.Object{members = {{name = "a", node = 2, required = true}}, additional = rules.NONE, keys = rules.NONE})
+	c_at, _ := schema.compare(&d_af, &d_at); defer schema.comparison_destroy(&c_at)
+	testing.expect_value(t, c_at.old_in_new.verdict, schema.Verdict.No)
+	wt := witness_text(t, &c_at.old_in_new.witness)
+	testing.expect(t, strings.contains(wt, `"@attributes"`) && strings.contains(wt, `"b"`), wt)
+	d_at2 := mk_desc({kinds = {.Object}, array = -1, object = -1, any_of = {1, 2}}, obj = {{additional = rules.NONE, keys = rules.NONE}})
+	append(&d_at2.nodes, rules.Node{kinds = {.Object}, array = -1, object = -1, attributes = 1}, rules.Node{kinds = {.Object}, array = -1, object = -1})
+	c_at2, _ := schema.compare(&d_af, &d_at2); defer schema.comparison_destroy(&c_at2)
+	testing.expect(t, c_at2.old_in_new.verdict != .No)
 }
 
 @(test)
@@ -276,6 +330,9 @@ compare_never_proves_inclusion_under_a_failed_allocation :: proc(t: ^testing.T) 
 		if err == nil {
 			testing.expectf(t, cmp.old_in_new.verdict != .Yes, "inclusion proved with allocation %d refused", n)
 			testing.expectf(t, cmp.new_in_old.verdict != .No, "a narrower schema refuted with allocation %d refused", n)
+			for ch in cmp.changes {
+				testing.expectf(t, ch.keyword != "", "empty change keyword with allocation %d refused", n)
+			}
 			schema.comparison_destroy(&cmp)
 		}
 		runs += 1
@@ -370,33 +427,34 @@ compare_labels_dependent_required_contains_and_exclusive_bounds :: proc(t: ^test
 		{old = `{"type": "number", "exclusiveMinimum": 0}`, new = `{"type": "number", "exclusiveMinimum": 5}`, exact = {{keyword = "exclusiveMinimum", effect = .Narrows}}},
 		// Adding `exclusiveMaximum: 10` reports `exclusiveMaximum`, not `maximum`.
 		{old = `{"type": "number"}`, new = `{"type": "number", "exclusiveMaximum": 10}`, exact = {{keyword = "exclusiveMaximum", effect = .Narrows}}},
+		// 1.6: identical patternProperties/dependentRequired with changed property minimum emits only minimum.
+		{
+			old = `{"type":"object","properties":{"foo":{"minimum":1}},"patternProperties":{"^x":{"type":"string"}},"dependentRequired":{"a":["b"]}}`,
+			new = `{"type":"object","properties":{"foo":{"minimum":5}},"patternProperties":{"^x":{"type":"string"}},"dependentRequired":{"a":["b"]}}`,
+			want_len = 1, has_keyword = "minimum",
+		},
+		// 1.11: Draft 4 ["integer","string"] vs Draft 2020-12 "integer" (and reverse) report .Both.
+		{old = `{"$schema":"http://json-schema.org/draft-04/schema#","type":["integer","string"]}`, new = `{"type":"integer"}`, exact = {{keyword = "type", effect = .Both}}},
+		{old = `{"type":"integer"}`, new = `{"$schema":"http://json-schema.org/draft-04/schema#","type":["integer","string"]}`, exact = {{keyword = "type", effect = .Both}}},
 	})
+	// 1.12: same format toggling assert_format false -> true reports format .Narrows.
+	d1 := rules.Description{nodes = make([dynamic]rules.Node, context.temp_allocator)}
+	d2 := rules.Description{nodes = make([dynamic]rules.Node, context.temp_allocator)}
+	append(&d1.nodes, rules.Node{kinds = {.String}, array = -1, object = -1, rules = {format = "email", assert_format = false}})
+	append(&d2.nodes, rules.Node{kinds = {.String}, array = -1, object = -1, rules = {format = "email", assert_format = true}})
+	cmp, _ := schema.compare(&d1, &d2)
+	defer schema.comparison_destroy(&cmp)
+	testing.expect(t, len(cmp.changes) == 1 && cmp.changes[0].keyword == "format" && cmp.changes[0].effect == .Narrows)
 }
 
 @(test)
 compare_property_names_changes_uses_structural_equality :: proc(t: ^testing.T) {
 	util.deadline(t)
-	// Same node index in both descriptions, different `propertyNames` schema: must report the narrowing change.
-	{
-		c1, c2, cmp := changes_between(t, `{"type": "object", "propertyNames": {"minLength": 1}}`, `{"type": "object", "propertyNames": {"minLength": 5}}`)
-		defer schema.destroy(c1); defer schema.destroy(c2); defer schema.comparison_destroy(&cmp)
-		found := false
-		for ch in cmp.changes {
-			if ch.keyword == "propertyNames" {
-				found = true
-				testing.expect_value(t, ch.effect, schema.Effect.Narrows)
-			}
-		}
-		testing.expect(t, found, "expected propertyNames change when node index matches but schema differs")
-	}
-	// Different node indices in the two descriptions, identical `propertyNames` schema: must NOT report a spurious change.
-	{
-		c1, c2, cmp := changes_between(t, `{"type": "object", "properties": {"a": {"type": "string"}}, "propertyNames": {"minLength": 1}}`, `{"type": "object", "propertyNames": {"minLength": 1}}`)
-		defer schema.destroy(c1); defer schema.destroy(c2); defer schema.comparison_destroy(&cmp)
-		for ch in cmp.changes {
-			testing.expectf(t, ch.keyword != "propertyNames", "unexpected spurious propertyNames change: %v", ch)
-		}
-	}
+	defer free_all(context.temp_allocator)
+	expect_compare_cases(t, []Compare_Case{
+		{old = `{"type":"object","propertyNames":{"minLength":1}}`, new = `{"type":"object","propertyNames":{"minLength":5}}`, has_keyword = "propertyNames", has_effect = .Narrows},
+		{old = `{"type":"object","properties":{"a":{"type":"string"}},"propertyNames":{"minLength":1}}`, new = `{"type":"object","propertyNames":{"minLength":1}}`, want_len = 1, has_keyword = "properties"},
+	})
 }
 
 // The refutational shortcuts (complement absorption in `branch_contradicts`, facet-disjoint `not` in
@@ -423,11 +481,7 @@ compare_not_shortcuts_never_prove_false_inclusions :: proc(t: ^testing.T) {
 		c2 := compile_or_fail(t, c.new)
 		cmp, _ := schema.compare(c1.description, c2.description)
 		testing.expectf(t, cmp.old_in_new.verdict != .Yes, "%s: old_in_new proved Yes (reason=%q)", c.name, cmp.old_in_new.reason)
-		if cmp.old_in_new.verdict == .No {
-			w := witness_text(t, &cmp.old_in_new.witness)
-			expect_valid(t, c1, w, true)
-			expect_valid(t, c2, w, false)
-		}
+		if cmp.old_in_new.verdict == .No { expect_witness(t, &cmp.old_in_new.witness, c1, c2) }
 		schema.destroy(c1)
 		schema.destroy(c2)
 		schema.comparison_destroy(&cmp)
@@ -485,150 +539,62 @@ compare_deduplicates_identical_unique_constraints :: proc(t: ^testing.T) {
 		d_ext.ext = ext1
 	}
 	expect_eq(t, &d_ext, &d_one)
+
+	// 1.1: DDL CHECK addition downgrades old_in_new and emits "checks"; uncompiled_checks mismatch -> .Unknown.
+	chk_sql := "CREATE TABLE users (id INT NOT NULL PRIMARY KEY, a INT, b INT, CHECK (a < b));"
+	no_chk_sql := "CREATE TABLE users (id INT NOT NULL PRIMARY KEY, a INT, b INT);"
+	d_no_chk, _ := ddl.compile_description(transmute([]u8)no_chk_sql); defer rules.description_destroy(&d_no_chk)
+	d_chk, _ := ddl.compile_description(transmute([]u8)chk_sql); defer rules.description_destroy(&d_chk)
+	cc, _ := schema.compare(&d_no_chk, &d_chk); defer schema.comparison_destroy(&cc)
+	testing.expect(t, cc.old_in_new.verdict != .Yes)
+	saw_chk := false
+	for ch in cc.changes { if ch.keyword == "checks" { saw_chk = true } }
+	testing.expect(t, saw_chk)
+	uc_ext, _ := d_no_chk.ext.(rules.Sql_Table_Ext); uc_ext.uncompiled_checks = 1
+	d_uc := d_no_chk; d_uc.ext = uc_ext
+	cu, _ := schema.compare(&d_no_chk, &d_uc); defer schema.comparison_destroy(&cu)
+	testing.expect_value(t, cu.old_in_new.verdict, schema.Verdict.Unknown)
+	// 1.14: non-SQL array-of-rows vs SQL table with Array.keys still reports uniqueKeys.
+	arr_j := compile_or_fail(t, `{"type":"array"}`); defer schema.destroy(arr_j)
+	d_ak := d_no_chk
+	ak := rules.Array{items = rules.NONE, keys = {{members = {"id"}, primary = true}}}
+	append(&arr_j.description.arrays, ak)
+	defer pop(&arr_j.description.arrays)
+	arr_j.description.nodes[0].array = i32(len(arr_j.description.arrays) - 1)
+	ck, _ := schema.compare(arr_j.description, &d_ak); defer schema.comparison_destroy(&ck)
+	testing.expect(t, ck.old_in_new.verdict != .Yes || len(ck.changes) > 0)
 }
 
 @(test)
 test_compare_integer_exclusive_canonical_bounds :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	cases := [?]Compare_Case{
-		// exclusiveMaximum: 5 == maximum: 4 on integer
-		{
-			old        = `{"type":"integer","exclusiveMaximum":5}`,
-			new        = `{"type":"integer","maximum":4}`,
-			old_in_new = schema.Verdict.Yes,
-			new_in_old = schema.Verdict.Yes,
-		},
-		// exclusiveMinimum: 0 == minimum: 1 on integer
-		{
-			old        = `{"type":"integer","exclusiveMinimum":0}`,
-			new        = `{"type":"integer","minimum":1}`,
-			old_in_new = schema.Verdict.Yes,
-			new_in_old = schema.Verdict.Yes,
-		},
-		// Tightened upper bound: exclusiveMaximum: 5 -> maximum: 3
-		{
-			old        = `{"type":"integer","exclusiveMaximum":5}`,
-			new        = `{"type":"integer","maximum":3}`,
-			old_in_new = schema.Verdict.No,
-			new_in_old = schema.Verdict.Yes,
-		},
-		// Non-integer exclusiveMaximum: 5.5 == maximum: 5 on integer
-		{
-			old        = `{"type":"integer","exclusiveMaximum":5.5}`,
-			new        = `{"type":"integer","maximum":5}`,
-			old_in_new = schema.Verdict.Yes,
-			new_in_old = schema.Verdict.Yes,
-		},
-		// Non-integer exclusiveMinimum: 0.5 == minimum: 1 on integer
-		{
-			old        = `{"type":"integer","exclusiveMinimum":0.5}`,
-			new        = `{"type":"integer","minimum":1}`,
-			old_in_new = schema.Verdict.Yes,
-			new_in_old = schema.Verdict.Yes,
-		},
-		// Integer subset of wider number exclusive bound: integer <= 4 ⊆ number < 5
-		{
-			old        = `{"type":"integer","maximum":4}`,
-			new        = `{"type":"number","exclusiveMaximum":5}`,
-			old_in_new = schema.Verdict.Yes,
-			new_in_old = schema.Verdict.No,
-		},
-		// Number < 5 is NOT <= 4 for non-integers (e.g. 4.5)
-		{
-			old        = `{"type":"number","exclusiveMaximum":5}`,
-			new        = `{"type":"integer","maximum":4}`,
-			old_in_new = schema.Verdict.No,
-			new_in_old = schema.Verdict.Yes,
-		},
-		// Disjoint integer canonical bounds via not: integer < 5 vs not (integer >= 5)
-		{
-			old        = `{"type":"integer","exclusiveMaximum":5}`,
-			new        = `{"type":"integer","not":{"type":"integer","minimum":5}}`,
-			old_in_new = schema.Verdict.Yes,
-		},
-		// Disjoint integer canonical bounds via not: integer <= 4 vs not (integer > 4)
-		{
-			old        = `{"type":"integer","maximum":4}`,
-			new        = `{"type":"integer","not":{"type":"integer","exclusiveMinimum":4}}`,
-			old_in_new = schema.Verdict.Yes,
-		},
-	}
-	expect_compare_cases(t, cases[:])
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+	expect_compare_cases(t, []Compare_Case{
+		{old = `{"type":"integer","exclusiveMaximum":5}`, new = `{"type":"integer","maximum":4}`, old_in_new = .Yes, new_in_old = .Yes},
+		{old = `{"type":"integer","exclusiveMinimum":0}`, new = `{"type":"integer","minimum":1}`, old_in_new = .Yes, new_in_old = .Yes},
+		{old = `{"type":"integer","exclusiveMaximum":5}`, new = `{"type":"integer","maximum":3}`, old_in_new = .No, new_in_old = .Yes},
+		{old = `{"type":"integer","exclusiveMaximum":5.5}`, new = `{"type":"integer","maximum":5}`, old_in_new = .Yes, new_in_old = .Yes},
+		{old = `{"type":"integer","exclusiveMinimum":0.5}`, new = `{"type":"integer","minimum":1}`, old_in_new = .Yes, new_in_old = .Yes},
+		{old = `{"type":"integer","maximum":4}`, new = `{"type":"number","exclusiveMaximum":5}`, old_in_new = .Yes, new_in_old = .No},
+		{old = `{"type":"number","exclusiveMaximum":5}`, new = `{"type":"integer","maximum":4}`, old_in_new = .No, new_in_old = .Yes},
+		{old = `{"type":"integer","exclusiveMaximum":5}`, new = `{"type":"integer","not":{"type":"integer","minimum":5}}`, old_in_new = .Yes},
+		{old = `{"type":"integer","maximum":4}`, new = `{"type":"integer","not":{"type":"integer","exclusiveMinimum":4}}`, old_in_new = .Yes},
+	})
 }
 
 @(test)
 test_compare_regex_dfa_inclusion :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	cases := [?]Compare_Case{
-		// Narrowing pattern: ^a -> ^ab (^ab ⊆ ^a, ^a ⊈ ^ab with witness checked by verify_compare)
-		{
-			old        = `{"type":"string","pattern":"^a"}`,
-			new        = `{"type":"string","pattern":"^ab"}`,
-			old_in_new = schema.Verdict.No,
-			new_in_old = schema.Verdict.Yes,
-			min_len    = 1,
-			has_effect = schema.Effect.Narrows,
-		},
-		// Widening pattern: ^ab -> ^a
-		{
-			old        = `{"type":"string","pattern":"^ab"}`,
-			new        = `{"type":"string","pattern":"^a"}`,
-			old_in_new = schema.Verdict.Yes,
-			new_in_old = schema.Verdict.No,
-			min_len    = 1,
-			has_effect = schema.Effect.Widens,
-		},
-		// Disjoint patterns: ^a -> ^b
-		{
-			old        = `{"type":"string","pattern":"^a"}`,
-			new        = `{"type":"string","pattern":"^b"}`,
-			old_in_new = schema.Verdict.No,
-			new_in_old = schema.Verdict.No,
-		},
-		// Equivalent regexes: ^(ab|ac)$ <-> ^a[bc]$
-		{
-			old        = `{"type":"string","pattern":"^(ab|ac)$"}`,
-			new        = `{"type":"string","pattern":"^a[bc]$"}`,
-			old_in_new = schema.Verdict.Yes,
-			new_in_old = schema.Verdict.Yes,
-			want_len   = 1,
-			has_effect = schema.Effect.None,
-		},
-		// Multi-pattern allOf conjunction: (^a && b$) ⊆ ^a[\s\S]*b$
-		{
-			old        = `{"allOf":[{"type":"string","pattern":"^a"},{"type":"string","pattern":"b$"}]}`,
-			new        = `{"type":"string","pattern":"^a[\\s\\S]*b$"}`,
-			old_in_new = schema.Verdict.Yes,
-			new_in_old = schema.Verdict.Yes,
-		},
-		// Dot excludes newlines in ECMA-262: (^a && b$) matches "a\nb", ^a.*b$ rejects it.
-		{
-			old        = `{"allOf":[{"type":"string","pattern":"^a"},{"type":"string","pattern":"b$"}]}`,
-			new        = `{"type":"string","pattern":"^a.*b$"}`,
-			old_in_new = schema.Verdict.No,
-			new_in_old = schema.Verdict.Yes,
-		},
-		// Lookaround falls back cleanly to Unknown on unknown direction.
-		{
-			old        = `{"type":"string","pattern":"^(?=a)a$"}`,
-			new        = `{"type":"string","pattern":"^a"}`,
-			old_in_new = schema.Verdict.Unknown,
-			new_in_old = schema.Verdict.No,
-		},
-		// Backreference falls back cleanly to Unknown on both directions (L(^(a)\1$) == {"aa"}).
-		{
-			old        = `{"type":"string","pattern":"^(a)\\1$"}`,
-			new        = `{"type":"string","pattern":"^aa$"}`,
-			old_in_new = schema.Verdict.Unknown,
-			new_in_old = schema.Verdict.Unknown,
-		},
-		// Large repetition caps cleanly to Unknown without blowing up.
-		{
-			old        = `{"type":"string","pattern":"^a{600}b$"}`,
-			new        = `{"type":"string","pattern":"^a{600,}b$"}`,
-			old_in_new = schema.Verdict.Unknown,
-			new_in_old = schema.Verdict.No,
-		},
-	}
-	expect_compare_cases(t, cases[:])
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+	expect_compare_cases(t, []Compare_Case{
+		{old = `{"type":"string","pattern":"^a"}`, new = `{"type":"string","pattern":"^ab"}`, old_in_new = .No, new_in_old = .Yes, min_len = 1, has_effect = .Narrows},
+		{old = `{"type":"string","pattern":"^ab"}`, new = `{"type":"string","pattern":"^a"}`, old_in_new = .Yes, new_in_old = .No, min_len = 1, has_effect = .Widens},
+		{old = `{"type":"string","pattern":"^a"}`, new = `{"type":"string","pattern":"^b"}`, old_in_new = .No, new_in_old = .No},
+		{old = `{"type":"string","pattern":"^(ab|ac)$"}`, new = `{"type":"string","pattern":"^a[bc]$"}`, old_in_new = .Yes, new_in_old = .Yes, want_len = 1, has_effect = .None},
+		{old = `{"allOf":[{"type":"string","pattern":"^a"},{"type":"string","pattern":"b$"}]}`, new = `{"type":"string","pattern":"^a[\\s\\S]*b$"}`, old_in_new = .Yes, new_in_old = .Yes},
+		{old = `{"allOf":[{"type":"string","pattern":"^a"},{"type":"string","pattern":"b$"}]}`, new = `{"type":"string","pattern":"^a.*b$"}`, old_in_new = .No, new_in_old = .Yes},
+		{old = `{"type":"string","pattern":"^(?=a)a$"}`, new = `{"type":"string","pattern":"^a"}`, old_in_new = .Unknown, new_in_old = .No},
+		{old = `{"type":"string","pattern":"^(a)\\1$"}`, new = `{"type":"string","pattern":"^aa$"}`, old_in_new = .Unknown, new_in_old = .Unknown},
+		{old = `{"type":"string","pattern":"^a{600}b$"}`, new = `{"type":"string","pattern":"^a{600,}b$"}`, old_in_new = .Unknown, new_in_old = .No},
+	})
 }

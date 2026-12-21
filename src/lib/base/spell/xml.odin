@@ -14,7 +14,8 @@ Xml_Char_Ref_Status :: enum u8 {
 }
 
 // Whether `cp` is an XML `Char`: under XML 1.0 tab, LF, CR, U+0020..=U+D7FF, U+E000..=U+FFFD, U+10000..=U+10FFFF;
-// under XML 1.1 any U+0001..=U+D7FF, U+E000..=U+FFFD, U+10000..=U+10FFFF (excluding U+0000 and noncharacters).
+// under XML 1.1 any U+0001..=U+D7FF, U+E000..=U+FFFD, U+10000..=U+10FFFF (excluding U+0000, surrogates, and
+// U+FFFE/U+FFFF; other Unicode noncharacters are allowed).
 @(require_results)
 xml_char_legal :: #force_inline proc "contextless" (cp: u32, xml_11 := false) -> bool {
 	if xml_11 {
@@ -37,8 +38,9 @@ xml_non_char :: #force_inline proc "contextless" (p, end: [^]u8) -> bool #no_bou
 	return intrinsics.ptr_sub(end, p) >= 3 && p[1] == 0xbf && (p[2] == 0xbe || p[2] == 0xbf)
 }
 
-// Scans `b` for illegal XML 1.0 control bytes (< 0x20 except tab/LF/CR) and UTF-8 U+FFFE/U+FFFF.
-// Returns `(bad_pos, has_high)` where `bad_pos >= 0` is the first illegal byte offset, or `-1` if valid.
+// Scans `b` for illegal XML 1.0 control bytes (< 0x20 except tab/LF/CR; admits 0x7F) and UTF-8 U+FFFE/U+FFFF.
+// Returns `(bad_pos, has_high)` where `bad_pos >= 0` is the first illegal byte offset, or `-1` if valid;
+// callers must check `bad_pos >= 0` before using `has_high`.
 @(require_results)
 xml_scan_ctrl_and_high :: #force_inline proc "contextless" (b: []u8) -> (bad_pos: int, has_high: bool) #no_bounds_check {
 	n := len(b)
@@ -175,28 +177,4 @@ xml_basic_ref :: #force_inline proc "contextless" (p, end: [^]u8, xml_11 := fals
 		return xml_char_ref(p, end, xml_11)
 	}
 	return 0, 0, .Syntax
-}
-
-// Validates every `&...;` reference in `raw` as a standalone XML entity (predefined or numeric `CharRef`).
-// Returns the byte offset of the first invalid `&`, or `-1` if all references are valid.
-@(require_results)
-xml_validate_basic_entities :: proc "contextless" (raw: []u8, xml_11 := false) -> int #no_bounds_check {
-	if len(raw) == 0 {
-		return -1
-	}
-	p := raw_data(raw)
-	end := p[len(raw):]
-	i := 0
-	for i < len(raw) {
-		if raw[i] != '&' {
-			i += 1
-			continue
-		}
-		rn, _, st := xml_basic_ref(p[i:], end, xml_11)
-		if st != .Ok {
-			return i
-		}
-		i += rn
-	}
-	return -1
 }

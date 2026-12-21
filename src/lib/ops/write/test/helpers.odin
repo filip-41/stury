@@ -110,20 +110,6 @@ MOCK_FIRST_FMT := tape.Format {
 	key_hash  = mock_key_hash,
 }
 
-@(rodata)
-MOCK_TAG_FMT := tape.Format {
-	name      = "mock_tag",
-	id        = tape.Format_Id(202),
-	facts     = {.Comment, .Tag},
-	caps      = {},
-	dups      = .Last,
-	decode    = mock_text_decode,
-	room      = mock_text_room,
-	number    = mock_text_number,
-	same_text = mock_same_text,
-	key_hash  = mock_key_hash,
-}
-
 // ---------------------------------------------------------------------------
 // Synthetic tail-sliced scratch decoder format (pins `in_scratch` UAF/overwrite fix)
 // ---------------------------------------------------------------------------

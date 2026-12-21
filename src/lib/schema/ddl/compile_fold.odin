@@ -5,7 +5,7 @@ import "base:runtime"
 import "stury:lib/schema/rules"
 
 @(private)
-apply_column_check :: proc(c: ^Compiler, col_idx: int, node_idx: rules.Node_Index, root: Expr_Index, extras: ^[dynamic]rules.Node_Index, sql_checks: ^[dynamic]rules.Sql_Check = nil) {
+apply_column_check :: proc(c: ^Compiler, col_idx: int, node_idx: rules.Node_Index, root: Expr_Index, extras: ^[dynamic]rules.Node_Index, sql_checks: ^[dynamic]rules.Sql_Check) {
 	flatten_and(c, root, &c.work, &c.col_conjuncts)
 	non_null_k := c.col_non_null_k[col_idx]
 
@@ -63,7 +63,7 @@ set_const_or_nullable_enum :: proc(c: ^Compiler, n: ^rules.Node, val: rules.Valu
 	return true
 }
 
-// Folds `edge` into `n`, or reports that it could not, so the check compiles as its own node.
+// Folds `edge` into `n`, cloning only a changed bound into `d.texts`, or reports that it could not.
 @(private = "file")
 merge_num_edge :: proc(c: ^Compiler, n: ^rules.Node, edge: rules.Rules) -> bool {
 	if c.oom {
@@ -73,27 +73,176 @@ merge_num_edge :: proc(c: ^Compiler, n: ^rules.Node, edge: rules.Rules) -> bool 
 	if refused != "" {
 		return false
 	}
+	if merged_r.minimum != n.rules.minimum {
+		merged_r.minimum = c_keep(c, merged_r.minimum)
+	}
+	if merged_r.maximum != n.rules.maximum {
+		merged_r.maximum = c_keep(c, merged_r.maximum)
+	}
+	if c.oom {
+		return true
+	}
 	n.rules = merged_r
 	return true
+}
+
+@(private)
+Atom_Kind :: enum u8 {
+	Unsupported, True_Noop, Is_Null, Is_Bool, Bool_Ident,
+	Num_Range, Length_Range, Str_Non_Empty, Const, In_List, Like,
+}
+
+@(private)
+Col_Atom :: struct {
+	kind:     Atom_Kind,
+	negated:  bool,
+	between:  bool,
+	bool_val: bool, // for `.True_Noop`: true = `IN (..., NULL)` (EVERY_KIND), false = `LENGTH <> -1`
+	kinds:    rules.Kinds,
+	op:       Cmp_Op,
+	lit:      Literal,
+	lo, hi:   Literal,
+	err_msg:  string,
+}
+
+@(private)
+classify_col_atom :: proc(c: ^Compiler, col_idx: int, e: Expr, non_null_k: rules.Kinds, top: bool) -> Col_Atom {
+	col_name := c.tbl.columns[col_idx].name
+	bad :: #force_inline proc "contextless" (msg: string) -> Col_Atom {
+		return {kind = .Unsupported, err_msg = msg}
+	}
+
+	#partial switch e.kind {
+	case .Unsupported:
+		return bad("unsupported expression in CHECK constraint")
+
+	case .Is_Null:
+		lhs := c.parsed.exprs[e.lhs]
+		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) {
+			return bad("unsupported IS NULL target in CHECK")
+		}
+		return {kind = .Is_Null, negated = e.negated}
+
+	case .Is_Bool:
+		lhs := c.parsed.exprs[e.lhs]
+		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) || .Bool not_in non_null_k {
+			return bad("unsupported IS TRUE/FALSE target in CHECK")
+		}
+		return {kind = .Is_Bool, negated = e.negated, bool_val = e.lit.bool_val}
+
+	case .Ident:
+		if expr_matches_col(c, e, col_name) && .Bool in non_null_k {
+			return {kind = .Bool_Ident}
+		}
+		return bad("unsupported identifier predicate in CHECK")
+
+	case .Compare:
+		target, op, lit, cok := normalize_compare(c, col_idx, e)
+		if !cok {
+			return bad("unsupported comparison in CHECK constraint")
+		}
+		if target.kind == .Length_Call {
+			if .String not_in non_null_k {
+				return bad("LENGTH comparison on non-string column in CHECK")
+			}
+			if lit.kind != .Integer {
+				return bad("non-integer LENGTH comparison in CHECK")
+			}
+			if op == .Neq && lit.int_val < 0 {
+				return {kind = .True_Noop}
+			}
+			return {kind = .Length_Range, op = op, negated = op == .Neq && lit.int_val > 0, lit = lit}
+		}
+		switch lit.kind {
+		case .Integer, .Decimal:
+			nk := non_null_k & {.Integer, .Number}
+			if nk == {} {
+				break
+			}
+			if op == .Eq || op == .Neq {
+				return {kind = .Const, op = op, negated = op == .Neq, kinds = nk, lit = lit}
+			}
+			return {kind = .Num_Range, op = op, kinds = nk, lit = lit}
+		case .String:
+			if .String not_in non_null_k {
+				break
+			}
+			if op == .Neq && lit.text == "" {
+				return {kind = .Str_Non_Empty}
+			}
+			if op == .Eq || op == .Neq {
+				return {kind = .Const, op = op, negated = op == .Neq, kinds = {.String}, lit = lit}
+			}
+		case .Bool:
+			if .Bool not_in non_null_k {
+				break
+			}
+			if op == .Eq || op == .Neq {
+				return {kind = .Const, op = op, negated = op == .Neq, kinds = {.Bool}, lit = lit}
+			}
+		case .Null:
+			return bad("comparison with NULL in CHECK (use IS [NOT] NULL)")
+		}
+		return bad("unsupported comparison operator/type in CHECK")
+
+	case .Between:
+		lhs, lo, hi := c.parsed.exprs[e.lhs], c.parsed.exprs[e.rhs], c.parsed.exprs[e.hi]
+		if lo.kind != .Literal || hi.kind != .Literal || !expr_matches_col(c, lhs, col_name) {
+			return bad("unsupported BETWEEN expression in CHECK")
+		}
+		if lhs.kind == .Length_Call && .String in non_null_k && lo.lit.kind == .Integer && hi.lit.kind == .Integer && hi.lit.int_val >= 0 {
+			return {kind = .Length_Range, between = true, negated = e.negated, lo = lo.lit, hi = hi.lit}
+		}
+		if nk := non_null_k & {.Integer, .Number}; lhs.kind == .Ident && nk != {} && (lo.lit.kind == .Integer || lo.lit.kind == .Decimal) && (hi.lit.kind == .Integer || hi.lit.kind == .Decimal) {
+			return {kind = .Num_Range, between = true, negated = e.negated, kinds = nk, lo = lo.lit, hi = hi.lit}
+		}
+		return bad("unsupported BETWEEN expression in CHECK")
+
+	case .In_List:
+		lhs := c.parsed.exprs[e.lhs]
+		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) {
+			return bad("unsupported IN target in CHECK")
+		}
+		if e.null_listed {
+			if !top {
+				return bad("IN list with NULL inside a CHECK expression")
+			}
+			if !e.negated {
+				return {kind = .True_Noop, bool_val = true}
+			}
+		}
+		return {kind = .In_List, negated = e.negated}
+
+	case .Like:
+		lhs := c.parsed.exprs[e.lhs]
+		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) || .String not_in non_null_k {
+			return bad("unsupported LIKE target in CHECK")
+		}
+		return {kind = .Like, negated = e.negated}
+	}
+	return bad("unsupported expression in CHECK constraint")
 }
 
 @(private = "file")
 try_fold_direct_col_pred :: proc(c: ^Compiler, col_idx: int, node_idx: rules.Node_Index, idx: Expr_Index, not_null: bool) -> bool {
 	e := c.parsed.exprs[idx]
 	n := &c.d.nodes[node_idx]
-	col_name := c.tbl.columns[col_idx].name
+	non_null_k := c.col_non_null_k[col_idx]
+	a := classify_col_atom(c, col_idx, e, non_null_k, true)
 
-	#partial switch e.kind {
+	switch a.kind {
 	case .Unsupported:
-		mark_uncompiled(c, e, "unsupported expression in CHECK constraint")
+		if e.kind == .Unsupported {
+			mark_uncompiled(c, e, a.err_msg)
+			return true
+		}
+		return false
+
+	case .True_Noop:
 		return true
 
 	case .Is_Null:
-		lhs := c.parsed.exprs[e.lhs]
-		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) {
-			return false
-		}
-		if e.negated {
+		if a.negated {
 			n.kinds -= {.Null}
 			c.col_not_null[col_idx] = true
 			if n.has_enum {
@@ -101,46 +250,72 @@ try_fold_direct_col_pred :: proc(c: ^Compiler, col_idx: int, node_idx: rules.Nod
 			}
 		} else {
 			n.kinds &= {.Null}
+			if n.default_of != nil {
+				if _, is_n := n.default_of.(rules.Null); !is_n {
+					n.default_of = nil
+				}
+			}
 		}
 		return true
 
 	case .Is_Bool:
-		lhs := c.parsed.exprs[e.lhs]
-		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) || .Bool not_in n.kinds {
-			return false
-		}
-		if !e.negated {
-			// `x IS TRUE` / `x IS FALSE`: rejects NULL and forces exact boolean value.
+		if !a.negated {
 			if n.has_enum || n.const_of != nil {
 				return false
 			}
 			n.kinds -= {.Null}
 			c.col_not_null[col_idx] = true
-			n.const_of = rules.Value(e.lit.bool_val)
+			n.const_of = rules.Value(a.bool_val)
 			return true
 		}
-		// `x IS NOT TRUE` / `x IS NOT FALSE`: admits NULL and `!val`.
-		return set_const_or_nullable_enum(c, n, rules.Value(!e.lit.bool_val), not_null)
+		return non_null_k == {.Bool} && set_const_or_nullable_enum(c, n, rules.Value(!a.bool_val), not_null)
 
-	case .Compare:
-		return try_fold_compare(c, col_idx, n, e, not_null)
+	case .Bool_Ident:
+		return false
 
-	case .Between:
-		return !e.negated && try_fold_between(c, col_idx, n, e)
+	case .Str_Non_Empty:
+		n.rules.min_length = max(n.rules.min_length, 1)
+		return true
+
+	case .Const:
+		if a.op == .Eq {
+			if n.has_enum || n.const_of != nil { return false }
+			v, vok := literal_to_value(c, a.lit)
+			return !vok || set_const_or_nullable_enum(c, n, v, not_null)
+		}
+		if a.op == .Neq && a.lit.kind == .Bool && non_null_k == {.Bool} {
+			return set_const_or_nullable_enum(c, n, rules.Value(!a.lit.bool_val), not_null)
+		}
+		return false
+
+	case .Num_Range:
+		if a.negated {
+			return false
+		}
+		if a.between {
+			return merge_num_edge(c, n, {minimum = a.lo.text, maximum = a.hi.text})
+		}
+		#partial switch a.op {
+		case .Gte, .Gt: return merge_num_edge(c, n, {minimum = a.lit.text, exclusive_minimum = a.op == .Gt})
+		case .Lte, .Lt: return merge_num_edge(c, n, {maximum = a.lit.text, exclusive_maximum = a.op == .Lt})
+		}
+		return false
+
+	case .Length_Range:
+		if a.negated {
+			return false
+		}
+		if a.between {
+			_ = apply_length_cmp(&n.rules, .Gte, a.lo.int_val)
+			return apply_length_cmp(&n.rules, .Lte, a.hi.int_val)
+		}
+		return apply_length_cmp(&n.rules, a.op, a.lit.int_val)
 
 	case .In_List:
-		// `x IN (..., NULL)` is true or unknown, so a check of it alone always passes.
-		if e.null_listed && !e.negated {
-			return true
-		}
-		if e.negated || n.has_enum || n.const_of != nil {
+		if a.negated || n.has_enum || n.const_of != nil {
 			return false
 		}
-		lhs := c.parsed.exprs[e.lhs]
-		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) {
-			return false
-		}
-		vals, vok := make_literal_values(c, e.literals, !not_null)
+		vals, vok := build_value_slice(c, nil, e.literals, !not_null)
 		if !vok {
 			return true
 		}
@@ -149,11 +324,7 @@ try_fold_direct_col_pred :: proc(c: ^Compiler, col_idx: int, node_idx: rules.Nod
 		return true
 
 	case .Like:
-		if e.negated || n.rules.pattern != "" {
-			return false
-		}
-		lhs := c.parsed.exprs[e.lhs]
-		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) {
+		if a.negated || n.rules.pattern != "" {
 			return false
 		}
 		pat := like_to_ecma(c, e.pattern, e.escape)
@@ -163,29 +334,6 @@ try_fold_direct_col_pred :: proc(c: ^Compiler, col_idx: int, node_idx: rules.Nod
 		return true
 	}
 	return false
-}
-
-@(private)
-make_literal_values :: proc(c: ^Compiler, lits: []Literal, add_null: bool) -> ([]rules.Value, bool) {
-	extra := 1 if add_null else 0
-	total := len(lits) + extra
-	vals, verr := make([]rules.Value, total, c.allocator)
-	if verr != nil || len(vals) < total {
-		c.oom = true
-		return nil, false
-	}
-	for lit, i in lits {
-		v, vok := literal_to_value(c, lit)
-		if !vok {
-			delete(vals, c.allocator)
-			return nil, false
-		}
-		vals[i] = v
-	}
-	if add_null {
-		vals[len(lits)] = rules.Null{}
-	}
-	return vals, true
 }
 
 @(private = "file")
@@ -241,47 +389,6 @@ normalize_compare :: proc(c: ^Compiler, col_idx: int, e: Expr) -> (Expr, Cmp_Op,
 	return {}, .Eq, {}, false
 }
 
-@(private = "file")
-try_fold_compare :: proc(c: ^Compiler, col_idx: int, n: ^rules.Node, e: Expr, not_null: bool) -> bool {
-	target, op, lit, ok := normalize_compare(c, col_idx, e)
-	if !ok {
-		return false
-	}
-	if target.kind == .Length_Call {
-		return lit.kind == .Integer && apply_length_cmp(&n.rules, op, lit.int_val)
-	}
-	switch lit.kind {
-	case .Integer, .Decimal:
-		if n.kinds & {.Integer, .Number} == {} {
-			return false
-		}
-		#partial switch op {
-		case .Gte, .Gt: return merge_num_edge(c, n, {minimum = c_keep(c, lit.text), exclusive_minimum = op == .Gt})
-		case .Lte, .Lt: return merge_num_edge(c, n, {maximum = c_keep(c, lit.text), exclusive_maximum = op == .Lt})
-		case .Eq:
-			if n.has_enum || n.const_of != nil { return false }
-			v, vok := literal_to_value(c, lit)
-			return !vok || set_const_or_nullable_enum(c, n, v, not_null)
-		}
-	case .String:
-		if op == .Eq {
-			if n.has_enum || n.const_of != nil { return false }
-			v, vok := literal_to_value(c, lit)
-			return !vok || set_const_or_nullable_enum(c, n, v, not_null)
-		}
-		if op == .Neq && lit.text == "" {
-			n.rules.min_length = max(n.rules.min_length, 1)
-			return true
-		}
-	case .Bool:
-		if op == .Eq || op == .Neq {
-			return set_const_or_nullable_enum(c, n, rules.Value(lit.bool_val if op == .Eq else !lit.bool_val), not_null)
-		}
-	case .Null:
-	}
-	return false
-}
-
 @(private)
 apply_length_cmp :: proc "contextless" (r: ^rules.Rules, op: Cmp_Op, val: i64) -> bool {
 	tighten :: proc "contextless" (slot: ^Maybe(u64), limit: u64) {
@@ -312,27 +419,13 @@ apply_length_cmp :: proc "contextless" (r: ^rules.Rules, op: Cmp_Op, val: i64) -
 		tighten(&r.max_length, u64(val))
 		return true
 	case .Neq:
+		if val < 0 {
+			return true
+		}
 		if val == 0 {
 			r.min_length = max(r.min_length, 1)
 			return true
 		}
-	}
-	return false
-}
-
-@(private = "file")
-try_fold_between :: proc(c: ^Compiler, col_idx: int, n: ^rules.Node, e: Expr) -> bool {
-	lhs, lo, hi := c.parsed.exprs[e.lhs], c.parsed.exprs[e.rhs], c.parsed.exprs[e.hi]
-	col_name := c.tbl.columns[col_idx].name
-	if lo.kind != .Literal || hi.kind != .Literal || !expr_matches_col(c, lhs, col_name) {
-		return false
-	}
-	if lhs.kind == .Length_Call && lo.lit.kind == .Integer && hi.lit.kind == .Integer && hi.lit.int_val >= 0 {
-		_ = apply_length_cmp(&n.rules, .Gte, lo.lit.int_val)
-		return apply_length_cmp(&n.rules, .Lte, hi.lit.int_val)
-	}
-	if lhs.kind == .Ident && n.kinds & {.Integer, .Number} != {} && (lo.lit.kind == .Integer || lo.lit.kind == .Decimal) && (hi.lit.kind == .Integer || hi.lit.kind == .Decimal) {
-		return merge_num_edge(c, n, {minimum = c_keep(c, lo.lit.text), maximum = c_keep(c, hi.lit.text)})
 	}
 	return false
 }

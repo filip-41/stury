@@ -207,7 +207,7 @@ json_edit_dup_keys_multi_insert_comments_and_target_override :: proc(t: ^testing
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), `{"b": "Zm9v", "r": 2}`)
 
-		_, _ = edit.set_path(&ov, {tape.Name("r")}, edit.val_raw("1, 2"))
+		_, _ = edit.set_path(&ov, {tape.Name("r")}, edit.Edit_Value{kind = .Raw, text = "1, 2"})
 		_, bad_err := json.commit(&ov, .Json, {}, context.allocator)
 		testing.expect(t, bad_err != nil)
 	}
@@ -242,7 +242,7 @@ json_edit_foot_comment_replace_dup_reflow_and_splice_doc :: proc(t: ^testing.T) 
 		testing.expect(t, !strings.contains(got, "// old foot"))
 	}
 	if res2, ok := testkit.run_edit(t, json_ops(.Jsonc), foot_src, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
-		ha2, _ := edit.set_path(ov, {tape.Name("a")}, edit.val_raw("{\n    \"z\": 3\n  }"))
+		ha2, _ := edit.set_path(ov, {tape.Name("a")}, edit.Edit_Value{kind = .Raw, text = "{\n    \"z\": 3\n  }"})
 		testing.expect(t, edit.set_fact(ov, ha2, .Comment_Foot, {"raw foot"}, padded = true) == nil)
 	}); ok {
 		defer edit.destroy_commit_result(&res2)

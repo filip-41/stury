@@ -78,16 +78,20 @@ when size_of(int) == 8 {
 
 @(private = "file")
 Raw_Op :: struct {
-	op:       Patch_Op_Kind,
+	a_val:    Val,
+	b_val:    Val,
+	hash:     u64,
 	path_off: u32,
 	path_len: u32,
 	from_off: u32,
 	from_len: u32,
-	a_val:    Val,
-	b_val:    Val,
-	hash:     u64,
 	depth:    u32,
+	op:       Patch_Op_Kind,
 	dead:     bool,
+}
+
+when size_of(int) == 8 {
+	#assert(size_of(Raw_Op) == 80)
 }
 
 @(private = "file")
@@ -174,7 +178,7 @@ diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := cont
 	if a == nil || b == nil {
 		return {}, nil
 	}
-	if is_partial_doc(a) || is_partial_doc(b) {
+	if tape.is_partial_doc(a) || tape.is_partial_doc(b) {
 		return {partial = true}, nil
 	}
 	d: Differ
@@ -185,7 +189,7 @@ diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := cont
 		seed        = opts.seed,
 	}
 	out_arena := open_differ(&d, a, b, popts, allocator) or_return
-	defer close_differ(&d)
+	defer mem.dynamic_arena_destroy(&d.scratch_arena)
 	defer if out_arena != nil {
 		destroy_arena(&out_arena)
 	}
@@ -202,6 +206,7 @@ diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := cont
 	case pb != .Found:
 		emit_raw_op(&d, &sink, .Remove, val_node(ra), {}, 0) or_return
 	case:
+		alloc_hashes(&d, ra, rb) or_return
 		stack := make([dynamic]Patch_Task, 0, 32, d.scratch) or_return
 		append(&stack, Patch_Task{kind = .Diff, a = val_node(ra), b = val_node(rb), depth = 0}) or_return
 
@@ -260,7 +265,7 @@ diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := cont
 					break patch_loop
 				}
 				if ca == .Object {
-					push_patch_object(&d, &stack, na.node, nb.node, depth) or_return
+					push_patch_object(&d, &stack, na.node, nb.node, depth, &sink) or_return
 				} else {
 					push_patch_array(&d, &stack, na, nb, depth, &sink) or_return
 				}
@@ -322,8 +327,13 @@ diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := cont
 }
 
 @(private = "file", require_results)
-push_patch_object :: proc(d: ^Differ, stack: ^[dynamic]Patch_Task, a, b: tape.Node_Index, depth: int) -> Error {
-	members := collect_object_members(d, a, b) or_return
+push_patch_object :: proc(d: ^Differ, stack: ^[dynamic]Patch_Task, a, b: tape.Node_Index, depth: int, sink: ^Patch_Sink) -> Error {
+	members, undecodable := collect_object_members(d, a, b) or_return
+	if undecodable {
+		emit_raw_op(d, sink, .Replace, val_node(a), val_node(b), u32(depth)) or_return
+		d.truncated = true
+		return nil
+	}
 	#reverse for m in members {
 		step := tape.Step(tape.Name(m.name))
 		switch {
@@ -365,6 +375,11 @@ Live_Seq :: struct {
 	root:      i32,
 	total:     int,
 	use_treap: bool,
+}
+
+@(private = "file")
+treap_prio :: #force_inline proc "contextless" (u: i32) -> u32 {
+	return u32(spell.mix64(u64(u) + 0x9E3779B97F4A7C15) >> 32)
 }
 
 @(private = "file")
@@ -461,7 +476,7 @@ live_init :: proc(d: ^Differ, n, m: int) -> (l: Live_Seq, err: Error) #no_bounds
 	for i in 0 ..< n {
 		u := i32(i)
 		l.node_of[i] = u
-		l.nodes[u] = {left = TREAP_NIL, right = TREAP_NIL, parent = TREAP_NIL, size = 1, id = u, prio = u32(spell.mix64(u64(u) + 0x9E3779B97F4A7C15) >> 32)}
+		l.nodes[u] = {left = TREAP_NIL, right = TREAP_NIL, parent = TREAP_NIL, size = 1, id = u, prio = treap_prio(u)}
 		prev := TREAP_NIL
 		for last >= 0 && l.nodes[last].prio < l.nodes[u].prio {
 			treap_pull(l.nodes[:], last)
@@ -492,6 +507,9 @@ live_pos_of :: proc "contextless" (l: ^Live_Seq, id: int) -> int #no_bounds_chec
 		return l.total
 	}
 	u := l.node_of[id]
+	if u < 0 {
+		return l.total
+	}
 	pos := int(treap_sz(l.nodes[:], l.nodes[u].left))
 	for l.nodes[u].parent >= 0 {
 		p := l.nodes[u].parent
@@ -532,7 +550,7 @@ live_insert_finalized :: proc(l: ^Live_Seq, pos: int) -> Error #no_bounds_check 
 		return nil
 	}
 	u := i32(len(l.nodes))
-	append(&l.nodes, Treap_Node{left = TREAP_NIL, right = TREAP_NIL, parent = TREAP_NIL, size = 1, id = LIVE_FINALIZED, prio = u32(spell.mix64(u64(u) + 0x9E3779B97F4A7C15) >> 32)}) or_return
+	append(&l.nodes, Treap_Node{left = TREAP_NIL, right = TREAP_NIL, parent = TREAP_NIL, size = 1, id = LIVE_FINALIZED, prio = treap_prio(u)}) or_return
 	ns := l.nodes[:]
 	left, right := treap_split(ns, l.root, pos)
 	l.root = treap_merge(ns, treap_merge(ns, left, u), right)
@@ -615,7 +633,7 @@ push_patch_array :: proc(
 						break
 					}
 				} else {
-					a_val := val_node(xs[cur_id]) if cur_id >= 0 else Val{node = tape.NO_NODE}
+					a_val := val_node(xs[cur_id])
 					append(stack, Patch_Task{kind = .Emit_Op, op = .Remove, a = a_val, step = tape.Index(j), has_s = true, depth = u32(depth + 1)}) or_return
 					live_remove_at(&live, j)
 					target_pos -= 1
@@ -651,7 +669,7 @@ push_patch_array :: proc(
 
 	for live.total > len(ys) {
 		cur_id := live_at(&live, len(ys))
-		a_val := val_node(xs[cur_id]) if cur_id >= 0 else Val{node = tape.NO_NODE}
+		a_val := val_node(xs[cur_id])
 		append(stack, Patch_Task{kind = .Emit_Op, op = .Remove, a = a_val, step = tape.Index(len(ys)), has_s = true, depth = u32(depth + 1)}) or_return
 		live_remove_at(&live, len(ys))
 	}
@@ -665,11 +683,6 @@ push_patch_array :: proc(
 @(private = "file")
 steps_has_prefix :: proc "contextless" (path, prefix: []tape.Step) -> bool #no_bounds_check {
 	return len(path) >= len(prefix) && tape.steps_equal(path[:len(prefix)], prefix)
-}
-
-@(private = "file")
-steps_is_proper_prefix :: proc "contextless" (from, path: []tape.Step) -> bool #no_bounds_check {
-	return len(path) > len(from) && tape.steps_equal(path[:len(from)], from)
 }
 
 @(private = "file")
@@ -883,6 +896,9 @@ collapse_cross_moves :: proc(d: ^Differ, sink: ^Patch_Sink) -> Error #no_bounds_
 		}
 	}
 
+	if len(rem_idxs) > int(max(i32)) || len(add_idxs) > int(max(i32)) {
+		return nil
+	}
 	cap_b := next_pow2(2 * len(rem_idxs))
 	buckets := make([]Hash_Bucket, cap_b, d.scratch) or_return
 	next_r := make([]int, len(rem_idxs), d.scratch) or_return
@@ -901,8 +917,12 @@ collapse_cross_moves :: proc(d: ^Differ, sink: ^Patch_Sink) -> Error #no_bounds_
 
 	#reverse for r, ri in rem_idxs {
 		ro := raw_ops[r]
-		slot, found := hash_bucket_probe(d, buckets, mask, ro.hash, true, 0, 0, ro.a_val, int(ro.depth), get_rem_val, &pctx) or_return
-		if slot < 0 || d.too_deep || d.work <= 0 {
+		slot, found := hash_bucket_probe(d, buckets, mask, ro.hash, true, 0, ro.a_val, int(ro.depth), get_rem_val, &pctx) or_return
+		if d.too_deep || d.work <= 0 {
+			d.too_deep = false
+			return nil
+		}
+		if slot < 0 {
 			continue
 		}
 		hash_bucket_insert(buckets, next_r, slot, found, ro.hash, ri)
@@ -915,8 +935,9 @@ collapse_cross_moves :: proc(d: ^Differ, sink: ^Patch_Sink) -> Error #no_bounds_
 	for a in add_idxs {
 		ao := raw_ops[a]
 		a_path := op_steps(pool, ao.path_off, ao.path_len)
-		slot, found := hash_bucket_probe(d, buckets, mask, ao.hash, true, 0, 1, ao.b_val, int(ao.depth), get_rem_val, &pctx) or_return
+		slot, found := hash_bucket_probe(d, buckets, mask, ao.hash, true, 1, ao.b_val, int(ao.depth), get_rem_val, &pctx) or_return
 		if d.too_deep || d.work <= 0 {
+			d.too_deep = false
 			break
 		}
 		if !found {
@@ -925,19 +946,19 @@ collapse_cross_moves :: proc(d: ^Differ, sink: ^Patch_Sink) -> Error #no_bounds_
 		b := &buckets[slot]
 		// Advance head past already-consumed `used_r` entries to prevent O(M^2) duplicate scans.
 		for b.first_x >= 0 && used_r[b.first_x] {
-			b.first_x = next_r[b.first_x]
+			b.first_x = i32(next_r[b.first_x])
 		}
 		best_ri := -1
 		best_dist := max(int)
 		steps := 0
-		for ri := b.first_x; ri >= 0 && steps < 8; ri = next_r[ri] {
+		for ri := int(b.first_x); ri >= 0 && steps < 8; ri = next_r[ri] {
 			steps += 1
 			if used_r[ri] {
 				continue
 			}
 			r := rem_idxs[ri]
 			r_path := op_steps(pool, raw_ops[r].path_off, raw_ops[r].path_len)
-			if steps_is_proper_prefix(r_path, a_path) || tape.steps_equal(r_path, a_path) {
+			if steps_has_prefix(a_path, r_path) {
 				continue
 			}
 			dist := abs(a - r)
@@ -948,8 +969,8 @@ collapse_cross_moves :: proc(d: ^Differ, sink: ^Patch_Sink) -> Error #no_bounds_
 		}
 		if best_ri >= 0 {
 			used_r[best_ri] = true
-			if best_ri == b.first_x {
-				b.first_x = next_r[best_ri]
+			if best_ri == int(b.first_x) {
+				b.first_x = i32(next_r[best_ri])
 			}
 			append(&pairs, Move_Pair{r = rem_idxs[best_ri], a = a}) or_return
 		}
@@ -975,7 +996,7 @@ collapse_cross_moves :: proc(d: ^Differ, sink: ^Patch_Sink) -> Error #no_bounds_
 		ro, ao := raw_ops[r], raw_ops[a]
 		r_path := op_steps(pool, ro.path_off, ro.path_len)
 		a_path := op_steps(pool, ao.path_off, ao.path_len)
-		if steps_is_proper_prefix(r_path, a_path) || tape.steps_equal(r_path, a_path) {
+		if steps_has_prefix(a_path, r_path) {
 			continue
 		}
 		r_parent := r_path[:len(r_path) - 1]

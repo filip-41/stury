@@ -74,7 +74,7 @@ stream_open_cursor :: #force_inline proc "contextless" (h: ^$H, s: hook.Regs) ->
 @(private)
 stream_open_val :: #force_inline proc "contextless" (h: ^$H, s: hook.Regs, prev_c: u64, prev_cursor: tape.Node_Index) -> tape.Node_Index {
 	if s.c > prev_c {
-		return ops_build.builder_open_node(s)
+		return tape.Node_Index(s.b >> 32)
 	}
 	when H == ops_build.Scanner {
 		cur := ops_build.scanner_cursor(h, s)
@@ -360,7 +360,7 @@ foster_splice :: proc(
 
 	when LAX {
 		if e.steps <= table_steps {
-			if at, ok := ops_build.builder_nth_object_lo(h, hold.cp.node, mid.node, e.steps); ok {
+			if at, ok := builder_nth_object_lo(h, hold.cp.node, mid.node, e.steps); ok {
 				e.hi = at
 				e.steps = 0
 				e.stopped = true
@@ -415,9 +415,27 @@ foster_resolve_exceeded :: #force_no_inline proc "contextless" (d: ^Stream_Drive
 		return
 	}
 	rem := hold.steps_at - f_steps
-	if obj_lo, ok := ops_build.builder_nth_object_lo(e.h, hold.cp.node, d.hold_nodes_from, rem); ok {
+	if obj_lo, ok := builder_nth_object_lo(e.h, hold.cp.node, d.hold_nodes_from, rem); ok {
 		e.hi = obj_lo
 	} else {
 		e.hi = d.hold_exceeded_at
 	}
+}
+
+// Returns the byte offset `lo` of the `nth` (1-based) `.Object` node in `h.doc.nodes[from:to]`.
+@(private = "file")
+builder_nth_object_lo :: proc "contextless" (h: ^ops_build.Builder, from, to: tape.Node_Index, nth: u64) -> (lo: u64, ok: bool) {
+	if nth == 0 {
+		return 0, false
+	}
+	rem := nth
+	for n in h.doc.nodes[from:to] {
+		if n.kind == .Object {
+			rem -= 1
+			if rem == 0 {
+				return n.lo, true
+			}
+		}
+	}
+	return 0, false
 }

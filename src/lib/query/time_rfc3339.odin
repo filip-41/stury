@@ -2,7 +2,6 @@ package query
 
 import "core:math"
 import "core:strconv"
-import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -31,9 +30,6 @@ fail_time :: proc(h: ^Heap, kind: Error_Kind, fault: Time_Fault, a := ABSENT, b 
 	h.err.sub = u8(fault)
 	return status
 }
-
-@(private = "file")
-RFC3339_DAY :: 86400
 
 // Seconds since the epoch of RFC 3339 date-time `text` with any offset, the fraction kept. The `T` and `Z` may be
 // lower case, a space for the `T` is not read, and second 60 is read only as the last second of a UTC day.
@@ -127,37 +123,20 @@ to_rfc3339 :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 			fraction = string(complement[:len(fraction)])
 		}
 	}
-	days := math.floor_div(secs, RFC3339_DAY)
-	rest := secs - days * RFC3339_DAY
-	y, m, d := spell.civil_from_days_i64(days)
-	// 19 bytes of date and time, the fraction at most as long as `spelled`, and the `Z`.
-	room: [24 + len(spelled)]u8
-	out := strings.builder_from_bytes(room[:])
-	put :: proc(out: ^strings.Builder, n: i64, width: int) {
-		buf: [24]u8
-		text := strconv.write_int(buf[:], n, 10)
-		for _ in len(text) ..< width {
-			strings.write_byte(out, '0')
-		}
-		strings.write_string(out, text)
+	room: [30 + len(spelled)]u8
+	n, ok := spell.put_rfc3339_utc_sec(room[:], secs, 0)
+	if !ok {
+		return NULL, fail_time(h, .Range, .Years, v)
 	}
-	put(&out, y, 4)
-	strings.write_byte(&out, '-')
-	put(&out, m, 2)
-	strings.write_byte(&out, '-')
-	put(&out, d, 2)
-	strings.write_byte(&out, 'T')
-	put(&out, rest / 3600, 2)
-	strings.write_byte(&out, ':')
-	put(&out, rest % 3600 / 60, 2)
-	strings.write_byte(&out, ':')
-	put(&out, rest % 60, 2)
 	if fraction != "" {
-		strings.write_byte(&out, '.')
-		strings.write_string(&out, fraction)
+		n -= 1 // overwrite trailing 'Z'
+		room[n] = '.'
+		n += 1
+		n += copy(room[n:], fraction)
+		room[n] = 'Z'
+		n += 1
 	}
-	strings.write_byte(&out, 'Z')
-	return text_value(h, strings.to_string(out))
+	return text_value(h, string(room[:n]))
 }
 
 // Validates `text` as an RFC 3339 / TOML date-time, local date-time, local date, or local time,

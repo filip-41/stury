@@ -7,8 +7,6 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
-@(private)
-READ_STACK :: 48 * 1024
 
 error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8, spec := Spec.Html) -> string {
 	return tape.error_message(buf, err, src, as(spec))
@@ -16,7 +14,7 @@ error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8, spec
 
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Html, opts := Options{}, allocator := context.allocator) -> tape.Error {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	switch spec {
 	case .Html:     return validate_pieces(src, .Html, opts, {}, allocator) if opts.pieces != nil else validate_as(src, .Html, opts, {}, allocator)
 	case .Fragment: return validate_pieces(src, .Fragment, opts, {}, allocator) if opts.pieces != nil else validate_as(src, .Fragment, opts, {}, allocator)
@@ -26,13 +24,13 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Html, opts := Options{}, 
 
 @(require_results)
 validate_fragment :: proc(src: []u8, fopts := Fragment_Options{}, opts := Options{}, allocator := context.allocator) -> tape.Error {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	return validate_pieces(src, .Fragment, opts, fopts, allocator) if opts.pieces != nil else validate_as(src, .Fragment, opts, fopts, allocator)
 }
 
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Html, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	if spec > max(Spec) { return {}, tape.Bad_Option{"spec"} }
 	if opts.pieces != nil {
 		if spec == .Html { return build_pieces(src, .Html, opts, {}, allocator) }
@@ -43,14 +41,14 @@ build :: #force_inline proc(src: []u8, spec := Spec.Html, opts := Options{}, all
 
 @(require_results)
 build_fragment :: proc(src: []u8, fopts := Fragment_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	if opts.pieces != nil { return build_pieces(src, .Fragment, opts, fopts, allocator) }
 	return build_as_inner(src, .Fragment, opts, fopts, allocator)
 }
 
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Html, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	if spec > max(Spec) { return {}, tape.Bad_Option{"spec"} }
 	if opts.pieces != nil {
 		if spec == .Html { return scan_pieces(src, demand, .Html, read, opts, {}, allocator) }
@@ -69,12 +67,12 @@ walk :: proc(
 	allocator := context.allocator, fopts := Fragment_Options{},
 ) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	if err = tape.options_refused(&FORMATS[S], opts); err != nil { return }
 	ctx := context
 	if opts.pieces != nil { return piece_read(src, S, opts, fopts, h, regs, allocator, &ctx, on) }
 	m: hook.Read_Budget
-	a := hook.read_budget(&m, opts, allocator)
+	a, _ := hook.read_budget(&m, opts, allocator)
 	tree_spec := Tree_Spec.Fragment if S == .Fragment else .Document
 	if tape.read_lax(opts) {
 		root_close, err, tolerated = walk_tree_text(src, tree_spec, opts, fopts, 0, true, false, h, regs, a, &ctx, on)
@@ -101,12 +99,10 @@ validate_as :: proc(src: []u8, $S: Spec, opts: Options, fopts: Fragment_Options,
 	if e := tape.options_refused(&FORMATS[S], opts); e != nil { return e }
 	if !tape.validate_dups(&FORMATS[S], opts) { return tape.Bad_Option{"dups"} }
 	m: hook.Read_Budget
-	a := hook.read_budget(&m, opts, allocator)
-	scratch_local: hook.Memory_Budget
-	tree_alloc := hook.scratch(opts, a, &scratch_local)
+	_, tree_alloc := hook.read_budget(&m, opts, allocator)
 	tree_spec := Tree_Spec.Fragment if S == .Fragment else .Document
 	first_err, has_err, terr := validate_tree_stream(src, tree_spec, opts, fopts, tree_alloc)
-	if terr != nil { return hook.memory_budget_error(&m.main, hook.memory_budget_error(&scratch_local, terr)) }
+	if terr != nil { return hook.memory_budget_error(&m.main, terr) }
 	return parse_error_fault(first_err) if has_err else nil
 }
 

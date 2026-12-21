@@ -15,8 +15,7 @@ Huf_Enc_Sym :: bit_field u16 {
 
 @(private)
 Huf_Enc_Table :: struct {
-	syms:  [256]Huf_Enc_Sym,
-	ready: bool,
+	syms: [256]Huf_Enc_Sym,
 }
 
 @(private = "file")
@@ -146,12 +145,7 @@ huf_build_enc_table :: proc "contextless" (tbl: ^Huf_Enc_Table, weights: ^[256]u
 		rank_count[w] += 1
 	}
 
-	rank_start: [HUF_MAX_LOG + 1]u32 = ---
-	cur := u32(0)
-	for w in 1 ..= uint(max_len) {
-		rank_start[w] = cur
-		cur += rank_count[w] << (w - 1)
-	}
+	rank_start, cur := huf_rank_starts(&rank_count, u32(max_len))
 	if cur != (u32(1) << max_len) {
 		return 0, false
 	}
@@ -166,7 +160,6 @@ huf_build_enc_table :: proc "contextless" (tbl: ^Huf_Enc_Table, weights: ^[256]u
 		tbl.syms[s] = Huf_Enc_Sym{code = u16(start >> (w - 1)), bits = u16(max_len + 1 - w)}
 	}
 
-	tbl.ready = true
 	return max_sym, true
 }
 
@@ -180,9 +173,6 @@ huf_write_weights_fse :: proc(weights: []u8, scratch: ^[dynamic]u8) -> bool #no_
 	counts: [HUF_MAX_LOG + 1]u32
 	max_w := 0
 	for w in weights {
-		if int(w) > HUF_MAX_LOG {
-			return false
-		}
 		counts[w] += 1
 		if int(w) > max_w {
 			max_w = int(w)
@@ -277,9 +267,6 @@ huf_write_table_header :: proc(out: ^[128]u8, weights: []u8, scratch: ^[dynamic]
 // Verifies `tbl` covers every symbol with `freqs[s] > 0` and returns the total encoded bit count.
 @(private = "file")
 huf_table_covers :: proc "contextless" (tbl: ^Huf_Enc_Table, freqs: ^[256]u32) -> (bits: u64, ok: bool) #no_bounds_check {
-	if !tbl.ready {
-		return 0, false
-	}
 	for f, s in freqs {
 		if f > 0 {
 			nb := tbl.syms[s].bits
@@ -293,18 +280,15 @@ huf_table_covers :: proc "contextless" (tbl: ^Huf_Enc_Table, freqs: ^[256]u32) -
 }
 
 @(private = "file", require_results)
-huf_reserve :: proc(dst: ^[dynamic]u8, extra: int) -> bool {
-	start := len(dst^)
-	if extra < 0 || extra > max(int) - start {
+huf_reserve :: #force_inline proc(dst: ^[dynamic]u8, extra: int) -> bool {
+	if extra < 0 {
 		return false
 	}
-	need := start + extra
-	if cap(dst^) < need {
-		if rerr := non_zero_reserve(dst, need); rerr != nil || cap(dst^) < need || raw_data(dst^) == nil {
-			return false
-		}
+	if cap(dst^) - len(dst^) >= extra {
+		return true
 	}
-	return true
+	_, _, ok := grow_out(dst, len(dst^), extra, max(u64), slack = false)
+	return ok
 }
 
 // Encodes `literals` in reverse into a backward Huffman bitstream appended to `dst`.
@@ -388,26 +372,23 @@ huf_encode_4streams :: proc(dst: ^[dynamic]u8, tbl: ^Huf_Enc_Table, literals: []
 		return false
 	}
 
-	p0 := len(dst^)
-	if !huf_encode_stream(dst, tbl, literals[0:seg]) { return false }
-	s1 := len(dst^) - p0
-	p1 := len(dst^)
-	if !huf_encode_stream(dst, tbl, literals[seg:2 * seg]) { return false }
-	s2 := len(dst^) - p1
-	p2 := len(dst^)
-	if !huf_encode_stream(dst, tbl, literals[2 * seg:3 * seg]) { return false }
-	s3 := len(dst^) - p2
-	p3 := len(dst^)
-	if !huf_encode_stream(dst, tbl, literals[3 * seg:regen]) { return false }
-	s4 := len(dst^) - p3
-
-	if s1 == 0 || s2 == 0 || s3 == 0 || s4 == 0 || s1 > 65535 || s2 > 65535 || s3 > 65535 {
+	ranges := [4][2]int{{0, seg}, {seg, 2 * seg}, {2 * seg, 3 * seg}, {3 * seg, regen}}
+	sizes: [4]int
+	for r, idx in ranges {
+		start := len(dst^)
+		if !huf_encode_stream(dst, tbl, literals[r[0]:r[1]]) {
+			return false
+		}
+		sizes[idx] = len(dst^) - start
+	}
+	if sizes[0] == 0 || sizes[1] == 0 || sizes[2] == 0 || sizes[3] == 0 ||
+		sizes[0] > 65535 || sizes[1] > 65535 || sizes[2] > 65535 {
 		return false
 	}
 	jp := raw_data(dst^)[jump_pos:]
-	intrinsics.unaligned_store((^u16le)(jp[0:]), u16le(s1))
-	intrinsics.unaligned_store((^u16le)(jp[2:]), u16le(s2))
-	intrinsics.unaligned_store((^u16le)(jp[4:]), u16le(s3))
+	intrinsics.unaligned_store((^u16le)(jp[0:]), u16le(sizes[0]))
+	intrinsics.unaligned_store((^u16le)(jp[2:]), u16le(sizes[1]))
+	intrinsics.unaligned_store((^u16le)(jp[4:]), u16le(sizes[2]))
 	return true
 }
 
@@ -423,9 +404,6 @@ comp_lit_hdr_len :: proc "contextless" (four_streams: bool, regen, comp: int) ->
 
 @(private = "file", require_results)
 append_raw_or_rle_lit_header :: proc(dst: ^[dynamic]u8, lit_type: u8, regen: int) -> bool {
-	if regen < 0 || regen >= (1 << 20) {
-		return false
-	}
 	if regen < 32 {
 		return append_byte(dst, lit_type | u8(regen << 3))
 	}
@@ -458,33 +436,24 @@ append_comp_lit_header :: proc(dst: ^[dynamic]u8, lit_type: u8, four_streams: bo
 }
 
 // Encodes the Literals section into `dst`, choosing the smallest among RLE, Compressed/Treeless Huffman, and Raw.
-// Updates `prev_huf` only when a fresh Huffman tree is actually emitted.
+// Writes any fresh Huffman table into `new_huf` (returning `wrote_new_huf = true` only when emitted).
 // Caller invariant: `len(literals) <= MAX_BLOCK_SIZE`.
 @(private)
 encode_literals_section :: proc(
 	dst: ^[dynamic]u8,
 	literals: []u8,
 	prev_huf: ^Huf_Enc_Table,
-	huf_buf, scratch: ^[dynamic]u8,
-) -> bool #no_bounds_check {
+	new_huf: ^Huf_Enc_Table,
+	huf_buf: ^[dynamic]u8,
+) -> (wrote_new_huf: bool, ok: bool) #no_bounds_check {
 	n := len(literals)
 	if n == 0 {
-		return append_byte(dst, u8(0))
+		return false, append_byte(dst, u8(0))
 	}
 
 	// RLE literals fast path.
-	if n >= 4 {
-		b0 := literals[0]
-		all_same := true
-		for b in literals[1:] {
-			if b != b0 {
-				all_same = false
-				break
-			}
-		}
-		if all_same {
-			return append_raw_or_rle_lit_header(dst, 1, n) && append_byte(dst, b0)
-		}
+	if n >= 4 && is_all_same(literals) {
+		return false, append_raw_or_rle_lit_header(dst, 1, n) && append_byte(dst, literals[0])
 	}
 
 	// Score treeless reuse vs a fresh table from symbol frequencies, then encode at most once.
@@ -510,54 +479,48 @@ encode_literals_section :: proc(
 			}
 		}
 
-		new_tbl: Huf_Enc_Table
 		weights: [256]u8 = ---
 		hdr_buf: [128]u8 = ---
 		tree_hdr_len := 0
-		if max_sym, bok := huf_build_enc_table(&new_tbl, &weights, &freqs); bok {
-			new_bits := u64(0)
-			for f, s in freqs {
-				new_bits += u64(f) * u64(new_tbl.syms[s].bits)
-			}
-			new_stream_est := stream_overhead + int((new_bits + pad_bits) >> 3)
-			// Minimum tree header is 2 B and minimum compressed-literals header is 3 B.
-			if new_stream_est + 5 < best_est {
-				if thl, thok := huf_write_table_header(&hdr_buf, weights[:max_sym], scratch); thok {
-					new_comp := thl + new_stream_est
-					if hdr_len, cok := comp_lit_hdr_len(four_streams, n, new_comp); cok && hdr_len + new_comp < best_est {
-						best_est = hdr_len + new_comp
-						best_type = 2
-						tree_hdr_len = thl
+		if max_sym, bok := huf_build_enc_table(new_huf, &weights, &freqs); bok {
+			if new_bits, nbok := huf_table_covers(new_huf, &freqs); nbok {
+				new_stream_est := stream_overhead + int((new_bits + pad_bits) >> 3)
+				// Minimum tree header is 2 B and minimum compressed-literals header is 3 B.
+				if new_stream_est + 5 < best_est {
+					if thl, thok := huf_write_table_header(&hdr_buf, weights[:max_sym], huf_buf); thok {
+						new_comp := thl + new_stream_est
+						if hdr_len, cok := comp_lit_hdr_len(four_streams, n, new_comp); cok && hdr_len + new_comp < best_est {
+							best_est = hdr_len + new_comp
+							best_type = 2
+							tree_hdr_len = thl
+						}
 					}
 				}
 			}
 		}
 
 		if best_type != 0 {
-			tbl := &new_tbl if best_type == 2 else prev_huf
+			tbl := new_huf if best_type == 2 else prev_huf
 			clear(huf_buf)
 			enc_ok := huf_encode_4streams(huf_buf, tbl, literals) if four_streams else huf_encode_stream(huf_buf, tbl, literals)
 			if enc_ok && len(huf_buf^) > 0 {
 				comp := (tree_hdr_len if best_type == 2 else 0) + len(huf_buf^)
 				if hdr_len, hok := comp_lit_hdr_len(four_streams, n, comp); hok && hdr_len + comp < raw_total {
 					if !append_comp_lit_header(dst, best_type, four_streams, n, comp) {
-						return false
+						return false, false
 					}
 					if best_type == 2 && !append_bytes(dst, hdr_buf[:tree_hdr_len]) {
-						return false
+						return false, false
 					}
 					if !append_bytes(dst, huf_buf^[:]) {
-						return false
+						return false, false
 					}
-					if best_type == 2 {
-						prev_huf^ = new_tbl
-					}
-					return true
+					return best_type == 2, true
 				}
 			}
 		}
 	}
 
 	// Fallback: Raw literals.
-	return append_raw_or_rle_lit_header(dst, 0, n) && append_bytes(dst, literals)
+	return false, append_raw_or_rle_lit_header(dst, 0, n) && append_bytes(dst, literals)
 }

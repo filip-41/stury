@@ -62,7 +62,7 @@ same_backing :: proc "contextless" (budget: ^Memory_Budget, a, c: runtime.Alloca
 	if a == c {
 		return true
 	}
-	if budget != nil && budget.peer != nil {
+	if budget != nil && budget.peer != nil && budget.peer.peer == budget {
 		main := memory_budget(budget)
 		peer := memory_budget(budget.peer)
 		if a == main && c == peer || a == peer && c == main {
@@ -161,27 +161,31 @@ Read_Budget :: struct {
 	scratch: Memory_Budget,
 }
 
-// Initializes `b` for a read under `opts` backed by `caller`, returning the allocator for the read's own blocks.
-// Returns `caller` unchanged when `opts.budget.memory == 0`.
+// Initializes `b` for a read under `opts` backed by `caller`, returning `(main, scratch)` allocators.
+// When `opts.budget.memory == 0`, does not touch `b` and returns `(caller, resolved_scratch_or_caller)`.
+// When `opts.budget.memory != 0` and no scratch backing exists (freestanding nil/panic default), returns `(main, main)`.
 @(require_results)
-read_budget :: #force_inline proc "contextless" (b: ^Read_Budget, opts: tape.Options, caller: runtime.Allocator) -> runtime.Allocator {
+read_budget :: #force_inline proc "contextless" (b: ^Read_Budget, opts: tape.Options, caller: runtime.Allocator) -> (main, scratch: runtime.Allocator) {
+	backing, has_scratch := resolve_scratch_backing(opts)
 	if opts.budget.memory == 0 {
-		return caller
+		return caller, backing if has_scratch else caller
 	}
-	if backing, ok := resolve_scratch_backing(opts); ok {
+	if has_scratch {
 		b.main = {backing = caller, limit = opts.budget.memory, peer = &b.scratch}
 		b.scratch = {backing = backing, limit = opts.budget.memory, peer = &b.main}
-	} else {
-		b.main = {backing = caller, limit = opts.budget.memory}
+		return memory_budget(&b.main), memory_budget(&b.scratch)
 	}
-	return memory_budget(&b.main)
+	b.main = {backing = caller, limit = opts.budget.memory}
+	main = memory_budget(&b.main)
+	return main, main
 }
 
 // Returns the allocator for working buffers freed before a read returns (see `scratch_backing`), falling back to
 // `allocator` on freestanding targets with no default heap. Under `opts.budget.memory`, scratch shares the read's
 // cap: reuses a symmetric peer or already-peered scratch budget with matching backing and limit <= `opts.budget.memory`
 // (avoiding disconnected 3rd budgets on nested walks), otherwise wraps `local` pointing at `allocator`'s budget without
-// mutating any caller-owned `Memory_Budget`.
+// mutating any caller-owned `Memory_Budget`. `budget_held` and `memory_budget_error` follow at most 2 peer hops.
+// Callers needing a separate scratch budget under `Budget.memory` must pass a non-nil `local != m`.
 @(require_results)
 scratch :: proc "contextless" (opts: tape.Options, allocator: runtime.Allocator, local: ^Memory_Budget) -> runtime.Allocator {
 	backing, ok := resolve_scratch_backing(opts)
@@ -200,6 +204,9 @@ scratch :: proc "contextless" (opts: tape.Options, allocator: runtime.Allocator,
 			}
 			return memory_budget(m.peer) if reuse_peer else allocator
 		}
+	}
+	if local == nil || local == m {
+		return allocator
 	}
 	local^ = {backing = backing, limit = opts.budget.memory, peer = m}
 	return memory_budget(local)
@@ -276,9 +283,11 @@ memory_budget_left :: proc "contextless" (m: ^Memory_Budget) -> u64 {
 budget_held :: #force_inline proc "contextless" (m: ^Memory_Budget) -> u64 {
 	held := budget_load_held(m)
 	if p := m.peer; p != nil {
-		held += budget_load_held(p)
-		if p.peer != nil && p.peer != m {
-			held += budget_load_held(p.peer)
+		h1 := budget_load_held(p)
+		held = max(u64) if h1 > max(u64) - held else held + h1
+		if p2 := p.peer; p2 != nil && p2 != m {
+			h2 := budget_load_held(p2)
+			held = max(u64) if h2 > max(u64) - held else held + h2
 		}
 	}
 	return held
@@ -289,103 +298,143 @@ budget_held :: #force_inline proc "contextless" (m: ^Memory_Budget) -> u64 {
 @(require_results)
 memory_budget_error :: proc "contextless" (m: ^Memory_Budget, err: tape.Error) -> tape.Error {
 	if ae, ok := err.(runtime.Allocator_Error); ok && ae == .Out_Of_Memory {
-		p := m.peer
-		if budget_load_refused(m) || p != nil && (budget_load_refused(p) || p.peer != nil && budget_load_refused(p.peer)) {
+		if budget_load_refused(m) {
 			return tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}
+		}
+		if p := m.peer; p != nil {
+			if budget_load_refused(p) || (p.peer != nil && p.peer != m && budget_load_refused(p.peer)) {
+				return tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}
+			}
 		}
 	}
 	return err
+}
+
+@(private = "file")
+memory_budget_impl :: #force_inline proc($ATOMIC: bool, data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc: runtime.Source_Code_Location) -> ([]byte, runtime.Allocator_Error) {
+	m := (^Memory_Budget)(data)
+	if m.backing.procedure == nil {
+		return nil, .Out_Of_Memory
+	}
+	sub_u, add_u, grows: u64
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		add_u = u64(max(size, 0))
+		grows = add_u
+	case .Resize, .Resize_Non_Zeroed:
+		add_u = u64(max(size, 0))
+		sub_u = u64(max(old_size, 0))
+		if add_u > sub_u {
+			grows = add_u - sub_u
+		}
+	case .Free:
+		sub_u = u64(max(old_size, 0))
+	}
+	when ATOMIC {
+		prev: u64
+		reserved := false
+		if grows > 0 {
+			cur := intrinsics.atomic_load_explicit(&m.held, .Relaxed)
+			for {
+				total := cur
+				if p := m.peer; p != nil {
+					h1 := budget_load_held(p)
+					total = max(u64) if h1 > max(u64) - total else total + h1
+					if p2 := p.peer; p2 != nil && p2 != m {
+						h2 := budget_load_held(p2)
+						total = max(u64) if h2 > max(u64) - total else total + h2
+					}
+				}
+				if total > m.limit || grows > m.limit - total {
+					budget_latch_refused(m)
+					return nil, .Out_Of_Memory
+				}
+				ok: bool
+				if cur, ok = intrinsics.atomic_compare_exchange_weak_explicit(&m.held, cur, cur + grows, .Relaxed, .Relaxed); ok {
+					prev = cur
+					reserved = true
+					break
+				}
+			}
+		}
+	} else {
+		if grows > 0 && grows > memory_budget_left(m) {
+			budget_latch_refused(m)
+			return nil, .Out_Of_Memory
+		}
+	}
+	block, err := m.backing.procedure(m.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	if err != nil {
+		when ATOMIC {
+			if reserved {
+				intrinsics.atomic_sub_explicit(&m.held, grows, .Relaxed)
+			}
+		}
+		return block, err
+	}
+	if mode == .Free_All {
+		budget_store_held(m, 0)
+	} else {
+		when ATOMIC {
+			if reserved {
+				if prev < sub_u {
+					intrinsics.atomic_add_explicit(&m.held, sub_u - prev, .Relaxed)
+				}
+			} else if sub_u > 0 {
+				budget_sub_saturating(&m.held, sub_u, add_u)
+			}
+		} else {
+			if (sub_u | add_u) != 0 {
+				cur := budget_load_held(m)
+				budget_store_held(m, cur - min(cur, sub_u) + add_u)
+			}
+		}
+	}
+	return block, err
+}
+
+// CAS saturating update prevents transient `u64` wraparound if `held < sub_u` (e.g. concurrent `Free_All`).
+@(private = "file")
+budget_sub_saturating :: #force_inline proc "contextless" (held: ^u64, sub_u, add_u: u64) {
+	cur := intrinsics.atomic_load_explicit(held, .Relaxed)
+	for {
+		next := cur - min(cur, sub_u) + add_u
+		ok: bool
+		if cur, ok = intrinsics.atomic_compare_exchange_weak_explicit(held, cur, next, .Relaxed, .Relaxed); ok {
+			break
+		}
+	}
+}
+
+// Transfers `bytes` of accounted live memory atomically (saturating at 0 on `from`) between peered budgets.
+memory_budget_transfer :: proc "contextless" (from, to: ^Memory_Budget, bytes: u64) {
+	if from == nil || to == nil || from == to || bytes == 0 {
+		return
+	}
+	when SINGLE_THREADED_WASM {
+		from.held -= min(from.held, bytes)
+		to.held += bytes
+	} else {
+		budget_sub_saturating(&from.held, bytes, 0)
+		intrinsics.atomic_add_explicit(&to.held, bytes, .Relaxed)
+	}
 }
 
 // Non-RMW budget allocator for single-threaded or externally mutex-guarded backings: relaxed atomic load/store on
 // `m.held` keeps peer reads race-free without emitting LL/SC or lock-prefixed RMWs.
 @(private = "file")
 memory_budget_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-	m := (^Memory_Budget)(data)
-	if m.backing.procedure == nil {
-		return nil, .Out_Of_Memory
-	}
-	sub_u, add_u: u64
-	#partial switch mode {
-	case .Alloc, .Alloc_Non_Zeroed:
-		add_u = u64(max(size, 0))
-		if add_u > 0 && add_u > memory_budget_left(m) {
-			budget_latch_refused(m)
-			return nil, .Out_Of_Memory
-		}
-	case .Resize, .Resize_Non_Zeroed:
-		add_u = u64(max(size, 0))
-		sub_u = u64(max(old_size, 0))
-		if add_u > sub_u && add_u - sub_u > memory_budget_left(m) {
-			budget_latch_refused(m)
-			return nil, .Out_Of_Memory
-		}
-	case .Free:
-		sub_u = u64(max(old_size, 0))
-	}
-	block, err := m.backing.procedure(m.backing.data, mode, size, alignment, old_memory, old_size, loc)
-	if err != nil {
-		return block, err
-	}
-	if mode == .Free_All {
-		budget_store_held(m, 0)
-	} else if (sub_u | add_u) != 0 {
-		cur := budget_load_held(m)
-		budget_store_held(m, cur - min(cur, sub_u) + add_u)
-	}
-	return block, err
+	return memory_budget_impl(false, data, mode, size, alignment, old_memory, old_size, loc)
 }
 
 // Atomic RMW budget allocator for thread-safe backings (`heap_allocator`, `default_allocator`, `Locked_Allocator`)
-// shared concurrently across worker threads.
+// shared concurrently across worker threads. Strictly caps concurrent allocations on a single shared `Memory_Budget`
+// via CAS reservation; concurrent allocations across symmetric peers (`m` vs `m.peer`) still load each other's
+// `held` without a shared lock (soft cap across peers unless externally serialized).
 when !SINGLE_THREADED_WASM {
 	@(private = "file")
 	memory_budget_atomic_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-		m := (^Memory_Budget)(data)
-		if m.backing.procedure == nil {
-			return nil, .Out_Of_Memory
-		}
-		sub_u, add_u, grows: u64
-		#partial switch mode {
-		case .Alloc, .Alloc_Non_Zeroed:
-			add_u = u64(max(size, 0))
-			grows = add_u
-		case .Resize, .Resize_Non_Zeroed:
-			add_u = u64(max(size, 0))
-			sub_u = u64(max(old_size, 0))
-			if add_u > sub_u {
-				grows = add_u - sub_u
-			}
-		case .Free:
-			sub_u = u64(max(old_size, 0))
-		}
-		if grows > 0 && grows > memory_budget_left(m) {
-			budget_latch_refused(m)
-			return nil, .Out_Of_Memory
-		}
-		block, err := m.backing.procedure(m.backing.data, mode, size, alignment, old_memory, old_size, loc)
-		if err != nil {
-			return block, err
-		}
-		if mode == .Free_All {
-			intrinsics.atomic_store_explicit(&m.held, 0, .Relaxed)
-		} else if add_u > sub_u {
-			prev := intrinsics.atomic_add_explicit(&m.held, add_u - sub_u, .Relaxed)
-			if prev < sub_u {
-				intrinsics.atomic_add_explicit(&m.held, sub_u - prev, .Relaxed)
-			}
-		} else if sub_u > 0 {
-			// CAS saturating update prevents transient `u64` wraparound if `held < sub_u` (e.g. concurrent `Free_All`).
-			cur := intrinsics.atomic_load_explicit(&m.held, .Relaxed)
-			for {
-				next := cur - min(cur, sub_u) + add_u
-				ok: bool
-				if cur, ok = intrinsics.atomic_compare_exchange_weak_explicit(&m.held, cur, next, .Relaxed, .Relaxed); ok {
-					break
-				}
-			}
-		}
-		return block, err
+		return memory_budget_impl(true, data, mode, size, alignment, old_memory, old_size, loc)
 	}
 }
 
@@ -411,6 +460,9 @@ refused_gate_proc :: proc(
 	loc := #caller_location,
 ) -> ([]byte, runtime.Allocator_Error) {
 	g := (^Refused_Gate)(data)
+	if g.backing.procedure == nil {
+		return nil, .Out_Of_Memory
+	}
 	#partial switch mode {
 	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
 		if g.refused {
@@ -418,6 +470,9 @@ refused_gate_proc :: proc(
 		}
 		res, err := g.backing.procedure(g.backing.data, mode, size, alignment, old_memory, old_size, loc)
 		if err == .Out_Of_Memory || (err == nil && size > 0 && len(res) < size) {
+			if err == nil && raw_data(res) != nil && raw_data(res) != old_memory {
+				_, _ = g.backing.procedure(g.backing.data, .Free, 0, alignment, raw_data(res), len(res), loc)
+			}
 			g.refused = true
 			return nil, .Out_Of_Memory
 		}

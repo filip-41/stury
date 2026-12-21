@@ -20,13 +20,13 @@ Error_Kind :: enum u8 {
 // the error's own when `owned`, freed by `error_destroy`.
 Error :: struct {
 	kind:      Error_Kind,
-	offset:    u64,
+	owned:     bool,
+	offset:    u32,
 	line:      u32,
 	col:       u32,
 	message:   string,
 	table:     string,
 	column:    string,
-	owned:     bool,
 	allocator: runtime.Allocator,
 }
 
@@ -44,11 +44,12 @@ error_destroy :: proc(e: ^Error) {
 
 // An error at `offset` of `src`, or with no place when `src` is nil.
 @(private, optimization_mode = "favor_size")
-make_error :: proc(kind: Error_Kind, message: string, allocator: runtime.Allocator, src: []u8 = nil, offset: u64 = 0, table := "", column := "") -> Error {
+make_error :: proc(kind: Error_Kind, message: string, allocator: runtime.Allocator, src: []u8 = nil, offset: u32 = 0, table := "", column := "") -> Error {
 	out := Error{kind = kind, message = message}
 	if src != nil {
-		out.offset = offset
-		if place := tape.offset_place(src, nil, min(offset, u64(len(src)))); place.ok {
+		clamped := u32(min(u64(offset), u64(len(src))))
+		out.offset = clamped
+		if place := tape.offset_place(src, nil, u64(clamped)); place.ok {
 			out.line, out.col = u32(place.line), u32(place.col)
 		}
 	}

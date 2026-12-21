@@ -40,27 +40,30 @@ compile_xsd :: proc(
 	c := Xsd_Compiler{
 		doc               = doc,
 		schema            = &schema,
-		opts              = opts,
 		assert_format     = opts.assert_format.? or_else true,
 		ct_nodes          = make([]rules.Node_Index, len(schema.complex_types), sess.scratch),
 		st_nodes          = make([]rules.Node_Index, len(schema.simple_types), sess.scratch),
 		el_nodes          = make([]rules.Node_Index, len(schema.elements), sess.scratch),
 		attr_st_nodes     = make([]rules.Node_Index, len(schema.simple_types), sess.scratch),
 		elem_st_nodes     = make([]rules.Node_Index, len(schema.simple_types), sess.scratch),
+		list_item_pats    = make([]string, len(schema.simple_types), sess.scratch),
 		ct_done           = make([]bool, len(schema.complex_types), sess.scratch),
 		el_done           = make([]bool, len(schema.elements), sess.scratch),
 		active_simple     = make([]bool, len(schema.simple_types), sess.scratch),
 		active_extend     = make([]bool, len(schema.complex_types), sess.scratch),
 		active_group      = make([]bool, len(schema.groups), sess.scratch),
+		group_lowered     = make([]Compiled_Particle, len(schema.groups), sess.scratch),
+		group_size        = make([]u64, len(schema.groups), sess.scratch),
+		group_done        = make([]bool, len(schema.groups), sess.scratch),
 		active_attr_group = make([]bool, len(schema.attr_groups), sess.scratch),
 	}
 	intern_cap := max(len(doc.nodes) / 4, est_nodes)
 	db_init(&c.b, &d, sess.out_alloc, allocator, sess.scratch, opts.budget, sess.budget_at, intern_cap)
 
 	need_alloc_fail := (len(schema.complex_types) > 0 && (c.ct_nodes == nil || c.ct_done == nil || c.active_extend == nil)) ||
-		(len(schema.simple_types) > 0 && (c.st_nodes == nil || c.attr_st_nodes == nil || c.elem_st_nodes == nil || c.active_simple == nil)) ||
+		(len(schema.simple_types) > 0 && (c.st_nodes == nil || c.attr_st_nodes == nil || c.elem_st_nodes == nil || c.list_item_pats == nil || c.active_simple == nil)) ||
 		(len(schema.elements) > 0 && (c.el_nodes == nil || c.el_done == nil)) ||
-		(len(schema.groups) > 0 && c.active_group == nil) ||
+		(len(schema.groups) > 0 && (c.active_group == nil || c.group_lowered == nil || c.group_size == nil || c.group_done == nil)) ||
 		(len(schema.attr_groups) > 0 && c.active_attr_group == nil)
 	if need_alloc_fail {
 		db_note_alloc_fail(&c.b)
@@ -78,14 +81,14 @@ compile_xsd :: proc(
 	if schema.target_namespace != "" {
 		d.uri = db_keep(&c.b, schema.target_namespace)
 	}
-	root_el_name, root_idx := compile_xsd_root(&c)
+	selected_el, rc := analyze_root_elements(&c)
+	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
+	root_el_name, root_idx := compile_xsd_root(&c, selected_el)
 	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
 	d.root = root_idx
-	compile_wildcard_globals(&c)
-	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
 	compile_xsd_type_registry(&c)
 	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
-	rc := count_root_candidates(&c)
+	compile_wildcard_globals(&c)
 	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
 	db_finish_xml_ext(&c.b, d.uri, root_el_name, rc)
 	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
@@ -100,17 +103,20 @@ Xsd_Compiler :: struct {
 	b:                  Desc_Builder,
 	doc:                ^tape.Document,
 	schema:             ^Xsd_Schema,
-	opts:               Compile_Options,
 	ct_nodes:           []rules.Node_Index,
 	st_nodes:           []rules.Node_Index,
 	el_nodes:           []rules.Node_Index,
 	attr_st_nodes:      []rules.Node_Index,
 	elem_st_nodes:      []rules.Node_Index,
+	list_item_pats:     []string,
 	ct_done:            []bool,
 	el_done:            []bool,
 	active_simple:      []bool,
 	active_extend:      []bool,
 	active_group:       []bool,
+	group_lowered:      []Compiled_Particle,
+	group_size:         []u64,
+	group_done:         []bool,
 	active_attr_group:  []bool,
 	attr_builtin_nodes: [Builtin_Type]rules.Node_Index,
 	elem_builtin_nodes: [Builtin_Type]rules.Node_Index,
@@ -141,7 +147,7 @@ xc_fail :: proc(c: ^Xsd_Compiler, kind: Error_Kind, msg: string, node: tape.Node
 }
 
 @(private)
-qname_is_xsd :: proc "contextless" (qn: Xsd_QName) -> bool { return qn.ns == XSD_NAMESPACE }
+qname_is_xsd :: proc "contextless" (qn: Xsd_QName) -> bool { return qn.ns == rules.XSD_NAMESPACE }
 
 @(private)
 qname_is_local :: proc "contextless" (c: ^Xsd_Compiler, qn: Xsd_QName) -> bool {
@@ -221,119 +227,96 @@ xc_resolve_type_qname :: proc(c: ^Xsd_Compiler, qn: Xsd_QName, node: tape.Node_I
 }
 
 @(private = "file")
-compile_xsd_root :: proc(c: ^Xsd_Compiler) -> (root_name: string, root_node: rules.Node_Index) {
-	if c.opts.root_element == "" && c.opts.root_type != "" {
-		if idx, ok := c.schema.complex_map[c.opts.root_type]; ok {
-			n := xc_compile_global_complex(c, idx, 0)
-			if !db_failed(&c.b) { db_add_root(&c.b, c.opts.root_type, n) }
-			return c.opts.root_type, n
-		}
-		if idx, ok := c.schema.simple_map[c.opts.root_type]; ok {
-			n := xc_compile_global_simple(c, idx, 0, .Elem)
-			if !db_failed(&c.b) { db_add_root(&c.b, c.opts.root_type, n) }
-			return c.opts.root_type, n
-		}
-		xc_fail(c, .No_Schema, "requested root_type not found in XSD schema", tape.ROOT, c.opts.root_type)
-		return "", rules.NONE
-	}
-	el_idx := select_root_element(c)
+compile_xsd_root :: proc(c: ^Xsd_Compiler, el_idx: int) -> (root_name: string, root_node: rules.Node_Index) {
 	if el_idx < 0 || db_failed(&c.b) { return "", rules.NONE }
 	el := c.schema.elements[el_idx]
 	el_type_node := xc_compile_global_element(c, el_idx, 0)
 	if db_failed(&c.b) { return "", rules.NONE }
 	db_add_root(&c.b, el.name, el_type_node)
-	if c.opts.unwrap_root { return el.name, el_type_node }
 	return el.name, db_wrap_root(&c.b, el.name, el_type_node)
 }
 
 @(private = "file")
-select_root_element :: proc(c: ^Xsd_Compiler) -> int {
-	if c.opts.root_element != "" {
-		if idx, ok := c.schema.elem_map[c.opts.root_element]; ok { return idx }
-		xc_fail(c, .No_Schema, "requested root_element not found in XSD schema", tape.ROOT, c.opts.root_element)
-		return -1
+analyze_root_elements :: proc(c: ^Xsd_Compiler) -> (selected, candidates: int) {
+	if len(c.schema.elements) == 0 {
+		xc_fail(c, .No_Schema, "no global xs:element found in XSD schema", tape.ROOT)
+		return -1, 0
 	}
-	if len(c.schema.elements) == 0 { xc_fail(c, .No_Schema, "no global xs:element found in XSD schema", tape.ROOT); return -1 }
-	if len(c.schema.elements) == 1 { return 0 }
+	if len(c.schema.elements) == 1 {
+		return 0, 0 if c.schema.elements[0].is_abstract else 1
+	}
 	referenced := make([]bool, len(c.schema.elements), c.b.scratch)
-	if referenced == nil { db_note_alloc_fail(&c.b); return -1 }
+	if referenced == nil { db_note_alloc_fail(&c.b); return -1, 0 }
 	for el in c.schema.elements {
 		if el.inline_complex != nil { mark_referenced_in_particle(c, el.inline_complex.particle, referenced, 0) }
 	}
 	for ct in c.schema.complex_types { mark_referenced_in_particle(c, ct.particle, referenced, 0) }
 	for g in c.schema.groups { mark_referenced_in_particle(c, g.particle, referenced, 0) }
 
-	unref_idx, unref_count, first_non_abs := -1, 0, -1
-	for el, i in c.schema.elements {
-		if el.is_abstract { continue }
-		if first_non_abs < 0 { first_non_abs = i }
-		if !referenced[i] { unref_idx = i; unref_count += 1 }
-	}
-	if unref_count == 1 { return unref_idx }
-	return first_non_abs if first_non_abs >= 0 else 0
-}
-
-@(private = "file")
-count_root_candidates :: proc(c: ^Xsd_Compiler) -> int {
-	if len(c.schema.elements) == 0 { return 0 }
-	referenced := make([]bool, len(c.schema.elements), c.b.scratch)
-	if referenced == nil { db_note_alloc_fail(&c.b); return 0 }
-	for el in c.schema.elements {
-		if el.inline_complex != nil { mark_referenced_in_particle(c, el.inline_complex.particle, referenced, 0) }
-	}
-	for ct in c.schema.complex_types { mark_referenced_in_particle(c, ct.particle, referenced, 0) }
-	for g in c.schema.groups { mark_referenced_in_particle(c, g.particle, referenced, 0) }
-
-	unref_count, non_abs_count := 0, 0
+	unref_idx, unref_count, non_abs_count, first_non_abs := -1, 0, 0, -1
 	for el, i in c.schema.elements {
 		if el.is_abstract { continue }
 		non_abs_count += 1
-		if !referenced[i] { unref_count += 1 }
+		if first_non_abs < 0 { first_non_abs = i }
+		if !referenced[i] { unref_idx = i; unref_count += 1 }
 	}
-	return unref_count if unref_count > 0 else non_abs_count
+	selected = unref_idx if unref_count == 1 else (first_non_abs if first_non_abs >= 0 else 0)
+	candidates = unref_count if unref_count > 0 else non_abs_count
+	return selected, candidates
 }
 
 @(private = "file")
 compile_wildcard_globals :: proc(c: ^Xsd_Compiler) {
-	need_elems := false
-	for cm in c.b.cm_buf[:c.b.cm_len] {
-		for pt in cm.particles {
-			if pt.is_any && (pt.wildcard.process == .Strict || pt.wildcard.process == .Lax) {
-				need_elems = true
-				break
+	done_elems, done_attrs := false, false
+	for {
+		added := false
+		if !done_elems {
+			need_elems := false
+			for cm in c.b.cm_buf {
+				for pt in cm.particles {
+					if pt.is_any && (pt.wildcard.process == .Strict || pt.wildcard.process == .Lax) {
+						need_elems = true
+						break
+					}
+				}
+				if need_elems { break }
+			}
+			if need_elems {
+				done_elems, added = true, true
+				for el, i in c.schema.elements {
+					if el.is_abstract { continue }
+					nid := xc_compile_global_element(c, i, 0)
+					if db_failed(&c.b) { return }
+					nm := db_keep(&c.b, el.name)
+					if !db_push_scratch(&c.b, &c.b.global_elem_buf, rules.Xml_Global_Decl{name = nm, node = nid}) { return }
+				}
 			}
 		}
-		if need_elems { break }
-	}
-	if need_elems {
-		for el, i in c.schema.elements {
-			if el.is_abstract { continue }
-			nid := xc_compile_global_element(c, i, 0)
-			if db_failed(&c.b) { return }
-			nm := db_keep(&c.b, el.name)
-			if !db_push_slice(&c.b, &c.b.global_elem_buf, &c.b.global_elem_len, rules.Xml_Global_Decl{name = nm, node = nid}) { return }
+		if !done_attrs {
+			need_attrs := false
+			for aw in c.b.attr_wc_buf {
+				if aw.wildcard.process == .Strict || aw.wildcard.process == .Lax {
+					need_attrs = true
+					break
+				}
+			}
+			if need_attrs {
+				done_attrs, added = true, true
+				for ga in c.schema.global_attrs {
+					nid := xc_compile_attr_node(c, ga, 0)
+					if db_failed(&c.b) { return }
+					nm := db_keep(&c.b, ga.name)
+					if !db_push_scratch(&c.b, &c.b.global_attr_buf, rules.Xml_Global_Decl{name = nm, node = nid}) { return }
+				}
+			}
 		}
-	}
-	need_attrs := false
-	for aw in c.b.attr_wc_buf[:c.b.attr_wc_len] {
-		if aw.wildcard.process == .Strict || aw.wildcard.process == .Lax {
-			need_attrs = true
-			break
-		}
-	}
-	if need_attrs {
-		for ga in c.schema.global_attrs {
-			nid := xc_compile_global_attr_node(c, ga, 0)
-			if db_failed(&c.b) { return }
-			nm := db_keep(&c.b, ga.name)
-			if !db_push_slice(&c.b, &c.b.global_attr_buf, &c.b.global_attr_len, rules.Xml_Global_Decl{name = nm, node = nid}) { return }
-		}
+		if !added { break }
 	}
 }
 
 @(private = "file")
 mark_referenced_in_particle :: proc(c: ^Xsd_Compiler, p: ^Xsd_Particle, referenced: []bool, depth: int) {
-	if p == nil || depth > c.b.max_depth { return }
+	if p == nil || !db_check_depth(&c.b, depth) { return }
 	if p.kind == .Element && p.elem != nil {
 		if p.elem.ref.local != "" && qname_is_local(c, p.elem.ref) {
 			if idx, ok := c.schema.elem_map[p.elem.ref.local]; ok { referenced[idx] = true }
@@ -428,7 +411,7 @@ xc_compile_element_into :: proc(c: ^Xsd_Compiler, el: ^Xsd_Element, target_slot:
 	if db_failed(&c.b) { return }
 	switch {
 	case el.inline_complex != nil:
-		xc_compile_complex_body(c, el.inline_complex, el.name, el.nillable, el.doc_text, target_slot, depth + 1)
+		xc_compile_complex_body(c, el.inline_complex, el.name, el.nillable, el.doc_text, target_slot, depth + 1, el)
 		if !db_failed(&c.b) { c.b.d.nodes[target_slot].xsd_builtin = 0 }
 	case el.inline_simple != nil:
 		sr := xc_build_simple_type(c, el.inline_simple, depth + 1)
@@ -549,7 +532,7 @@ finalize_scalar_element :: proc(c: ^Xsd_Compiler, sr: ^Simple_Result, el: ^Xsd_E
 fill_ref_element_slot :: proc(c: ^Xsd_Compiler, target_slot, ref_target: rules.Node_Index, el: ^Xsd_Element) {
 	if db_failed(&c.b) { return }
 	end_idx := ref_target
-	if resolved, _ := rules.ref_end(c.b.d, ref_target); resolved != rules.NONE { end_idx = resolved }
+	if resolved := rules.ref_end(c.b.d, ref_target); resolved != rules.NONE { end_idx = resolved }
 	inner := rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, ref = ref_target, xsd_nillable = el.nillable, description = db_keep(&c.b, el.doc_text)}
 	if !xc_apply_default_fixed(c, el.has_default, el.default_val, el.has_fixed, el.fixed_val, &c.b.d.nodes[end_idx], &inner, el.node, "default value does not match element type", "fixed value does not match element type") {
 		return
@@ -563,39 +546,67 @@ fill_ref_element_slot :: proc(c: ^Xsd_Compiler, target_slot, ref_target: rules.N
 
 @(private)
 xc_lower_particle :: proc(c: ^Xsd_Compiler, p: ^Xsd_Particle, depth: int) -> (out: Compiled_Particle, ok: bool) {
-	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return {}, false }
+	out, _, ok = xc_lower_particle_sized(c, p, depth)
+	return
+}
+
+@(private = "file")
+xc_lower_particle_sized :: proc(c: ^Xsd_Compiler, p: ^Xsd_Particle, depth: int) -> (out: Compiled_Particle, size: u64, ok: bool) {
+	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return {}, 0, false }
+	max_s := c.b.budget.steps if c.b.budget.steps > 0 else u64(DEFAULT_MAX_STEPS)
 	switch p.kind {
 	case .Any:
-		return {kind = .Any, wildcard = p.wildcard, min_occ = p.min_occ, max_occ = p.max_occ}, true
+		return {kind = .Any, wildcard = p.wildcard, min_occ = p.min_occ, max_occ = p.max_occ}, 1, true
 	case .Element:
 		nm, nid := xc_compile_local_element(c, p.elem, depth + 1)
-		if db_failed(&c.b) { return {}, false }
-		return {kind = .Elem, name = nm, node = nid, min_occ = p.min_occ, max_occ = p.max_occ}, true
+		if db_failed(&c.b) { return {}, 0, false }
+		return {kind = .Elem, name = nm, node = nid, min_occ = p.min_occ, max_occ = p.max_occ}, 1, true
 	case .Group_Ref:
 		gidx, found := xc_resolve_local(c, p.group_ref, &c.schema.group_map, p.node, "xs:group ref uses an external namespace", "unresolved xs:group ref")
-		if !found { return {}, false }
-		if c.active_group[gidx] { xc_fail(c, .Cycle, "circular xs:group reference", p.node, p.group_ref.local); return {}, false }
-		g := c.schema.groups[gidx]
-		if g.particle == nil { return {kind = .Seq, min_occ = p.min_occ, max_occ = p.max_occ}, true }
-		c.active_group[gidx] = true
-		sub, sok := xc_lower_particle(c, g.particle, depth + 1)
-		c.active_group[gidx] = false
-		if !sok { return {}, false }
+		if !found { return {}, 0, false }
+		if c.active_group[gidx] { xc_fail(c, .Cycle, "circular xs:group reference", p.node, p.group_ref.local); return {}, 0, false }
+		sub: Compiled_Particle
+		sub_sz: u64
+		if c.group_done[gidx] {
+			sub, sub_sz = c.group_lowered[gidx], c.group_size[gidx]
+		} else {
+			g := c.schema.groups[gidx]
+			if g.particle == nil {
+				sub, sub_sz = {kind = .Seq, min_occ = 1, max_occ = 1}, 1
+			} else {
+				c.active_group[gidx] = true
+				sok: bool
+				sub, sub_sz, sok = xc_lower_particle_sized(c, g.particle, depth + 1)
+				c.active_group[gidx] = false
+				if !sok { return {}, 0, false }
+			}
+			c.group_lowered[gidx] = sub
+			c.group_size[gidx] = sub_sz
+			c.group_done[gidx] = true
+		}
 		sub.min_occ = sat_mul(sub.min_occ, p.min_occ)
 		sub.max_occ = sat_mul(sub.max_occ, p.max_occ)
-		return sub, true
+		return sub, 1 if p.max_occ == 0 else sub_sz, true
 	case .Sequence, .Choice, .All:
 		kids, kerr := make([]Compiled_Particle, len(p.children), c.b.scratch)
-		if kerr != nil { db_note_alloc_fail(&c.b); return {}, false }
+		if kerr != nil { db_note_alloc_fail(&c.b); return {}, 0, false }
+		total := u64(1)
 		for i in 0 ..< len(p.children) {
-			sub, sok := xc_lower_particle(c, &p.children[i], depth + 1)
-			if !sok { return {}, false }
+			sub, csz, sok := xc_lower_particle_sized(c, &p.children[i], depth + 1)
+			if !sok { return {}, 0, false }
 			kids[i] = sub
+			if p.max_occ > 0 {
+				total = sat_add(total, csz)
+				if total > max_s {
+					xc_fail(c, .Budget_Exceeded, "step budget exceeded", p.node)
+					return {}, 0, false
+				}
+			}
 		}
 		pk: Particle_Kind = .Seq if p.kind == .Sequence else (.Choice if p.kind == .Choice else .All)
-		return {kind = pk, min_occ = p.min_occ, max_occ = p.max_occ, children = kids}, true
+		return {kind = pk, min_occ = p.min_occ, max_occ = p.max_occ, children = kids}, total, true
 	}
-	return {}, false
+	return {}, 0, false
 }
 
 @(private = "file")
@@ -603,74 +614,56 @@ compile_xsd_type_registry :: proc(c: ^Xsd_Compiler) {
 	if db_failed(&c.b) { return }
 	total_user := len(c.schema.complex_types) + len(c.schema.simple_types)
 	name_to_idx := make(map[string]i32, max(8, total_user), c.b.scratch)
-	bt_to_idx := make(map[u8]i32, 32, c.b.scratch)
+	bt_to_idx: [Builtin_Type]i32
+	for &v in bt_to_idx { v = -1 }
 	user_base_names := make([dynamic]string, 0, total_user, c.b.scratch)
+
+	push_user_type_decl :: proc(
+		c: ^Xsd_Compiler, name: string, nid: rules.Node_Index,
+		deriv: rules.Xml_Deriv_Kind, base_bt: u8, base_name: string,
+		name_to_idx: ^map[string]i32, user_base_names: ^[dynamic]string,
+	) -> bool {
+		ti := i32(len(c.b.type_buf))
+		nm := db_keep(&c.b, name)
+		if !db_push_scratch(&c.b, &c.b.type_buf, rules.Xml_Type_Decl{
+			name = nm, node = nid, base_idx = -1, base_builtin = base_bt,
+			deriv = deriv, flags = c.b.d.nodes[nid].xsd_type_flags,
+		}) { return false }
+		if !db_push(&c.b, user_base_names, base_name) { return false }
+		if _, merr := map_insert(name_to_idx, name, ti); merr != nil { db_note_alloc_fail(&c.b); return false }
+		return true
+	}
 
 	for ct, idx in c.schema.complex_types {
 		nid := xc_compile_global_complex(c, idx, 0)
 		if db_failed(&c.b) { return }
 		deriv := rules.Xml_Deriv_Kind.Restriction
-		base_bt := u8(0)
-		base_name := ""
+		base_bt, base_name := u8(0), ""
 		if ct.derivation == .None {
 			base_bt = u8(Builtin_Type.Any_Type)
 		} else {
-			if ct.derivation == .Complex_Extension || ct.derivation == .Simple_Extension {
-				deriv = .Extension
-			}
-			if qname_is_xsd(ct.base) {
-				base_bt = u8(lookup_builtin_type(ct.base.local))
-			} else if ct.base.local != "" {
-				base_name = ct.base.local
-			}
+			if ct.derivation == .Complex_Extension || ct.derivation == .Simple_Extension { deriv = .Extension }
+			if qname_is_xsd(ct.base) { base_bt = u8(lookup_builtin_type(ct.base.local)) } else if ct.base.local != "" { base_name = ct.base.local }
 		}
-		ti := i32(c.b.type_len)
-		nm := db_keep(&c.b, ct.name)
-		if !db_push_slice(&c.b, &c.b.type_buf, &c.b.type_len, rules.Xml_Type_Decl{
-			name         = nm,
-			node         = nid,
-			base_idx     = -1,
-			base_builtin = base_bt,
-			deriv        = deriv,
-			flags        = c.b.d.nodes[nid].xsd_type_flags,
-		}) { return }
-		if !db_push(&c.b, &user_base_names, base_name) { return }
-		if _, merr := map_insert(&name_to_idx, ct.name, ti); merr != nil { db_note_alloc_fail(&c.b); return }
+		if !push_user_type_decl(c, ct.name, nid, deriv, base_bt, base_name, &name_to_idx, &user_base_names) { return }
 	}
 
 	for st, idx in c.schema.simple_types {
 		nid := xc_compile_global_simple(c, idx, 0, .Elem)
 		if db_failed(&c.b) { return }
 		deriv := rules.Xml_Deriv_Kind.Restriction
-		base_bt := u8(0)
-		base_name := ""
+		base_bt, base_name := u8(0), ""
 		switch st.kind {
 		case .Restriction:
 			if st.base.local != "" {
-				if qname_is_xsd(st.base) {
-					base_bt = u8(lookup_builtin_type(st.base.local))
-				} else {
-					base_name = st.base.local
-				}
+				if qname_is_xsd(st.base) { base_bt = u8(lookup_builtin_type(st.base.local)) } else { base_name = st.base.local }
 			} else {
 				base_bt = u8(Builtin_Type.Any_Simple_Type)
 			}
 		case .List, .Union:
-			base_bt = u8(Builtin_Type.Any_Simple_Type)
-			deriv = .None
+			base_bt, deriv = u8(Builtin_Type.Any_Simple_Type), .None
 		}
-		ti := i32(c.b.type_len)
-		nm := db_keep(&c.b, st.name)
-		if !db_push_slice(&c.b, &c.b.type_buf, &c.b.type_len, rules.Xml_Type_Decl{
-			name         = nm,
-			node         = nid,
-			base_idx     = -1,
-			base_builtin = base_bt,
-			deriv        = deriv,
-			flags        = c.b.d.nodes[nid].xsd_type_flags,
-		}) { return }
-		if !db_push(&c.b, &user_base_names, base_name) { return }
-		if _, merr := map_insert(&name_to_idx, st.name, ti); merr != nil { db_note_alloc_fail(&c.b); return }
+		if !push_user_type_decl(c, st.name, nid, deriv, base_bt, base_name, &name_to_idx, &user_base_names) { return }
 	}
 
 	// Mark every built-in subtype reachable via `xsi:type` from built-in element types used in this schema.
@@ -693,37 +686,25 @@ compile_xsd_type_registry :: proc(c: ^Xsd_Compiler) {
 		flags := c.b.d.nodes[nid].xsd_type_flags
 		deriv := rules.Xml_Deriv_Kind.Restriction if par != .None else .None
 		if bname := builtin_xsd_name(bt); bname != "" {
-			ti := i32(c.b.type_len)
-			if !db_push_slice(&c.b, &c.b.type_buf, &c.b.type_len, rules.Xml_Type_Decl{
-				name         = db_keep(&c.b, bname),
-				node         = nid,
-				base_idx     = -1,
-				bt_id        = u8(bt),
-				base_builtin = u8(par),
-				deriv        = deriv,
-				flags        = flags,
+			bt_to_idx[bt] = i32(len(c.b.type_buf))
+			if !db_push_scratch(&c.b, &c.b.type_buf, rules.Xml_Type_Decl{
+				name = db_keep(&c.b, bname), node = nid, base_idx = -1,
+				bt_id = u8(bt), base_builtin = u8(par), deriv = deriv, flags = flags,
 			}) { return }
-			if _, merr := map_insert(&bt_to_idx, u8(bt), ti); merr != nil { db_note_alloc_fail(&c.b); return }
 		}
 		if bt == .Any_Simple_Type {
-			if !db_push_slice(&c.b, &c.b.type_buf, &c.b.type_len, rules.Xml_Type_Decl{
-				name         = db_keep(&c.b, "anyAtomicType"),
-				node         = nid,
-				base_idx     = -1,
-				bt_id        = u8(bt),
-				base_builtin = u8(par),
-				deriv        = deriv,
-				flags        = flags,
+			if !db_push_scratch(&c.b, &c.b.type_buf, rules.Xml_Type_Decl{
+				name = db_keep(&c.b, "anyAtomicType"), node = nid, base_idx = -1,
+				bt_id = u8(bt), base_builtin = u8(par), deriv = deriv, flags = flags,
 			}) { return }
 		}
 	}
 
-	for i in 0 ..< c.b.type_len {
-		td := &c.b.type_buf[i]
+	for &td, i in c.b.type_buf {
 		if i < len(user_base_names) && user_base_names[i] != "" {
 			if bi, found := name_to_idx[user_base_names[i]]; found { td.base_idx = bi }
 		} else if td.base_builtin > 0 {
-			if bi, found := bt_to_idx[td.base_builtin]; found { td.base_idx = bi }
+			if bi := bt_to_idx[Builtin_Type(td.base_builtin)]; bi >= 0 { td.base_idx = bi }
 		}
 	}
 }

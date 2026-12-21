@@ -5,6 +5,7 @@ import "stury:lib/base/spell"
 import "stury:lib/codec/binary"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
+import "stury:lib/ops/typed"
 
 // Parallel work-partition planning (`plan_parts`) and single-pass speculative validation (`pass_run`)
 // over MessagePack wire bytes for multi-threaded `validate`, `build`, and root-array `unmarshal`.
@@ -117,7 +118,7 @@ pass_run :: proc(
 			wlen := wlen_of(cls)
 			when STRICT {
 				arg, ok := read_arg(src, i, wlen)
-				if !ok || !(compact_uint_ok(b, arg) if b < 0xd0 else compact_int_ok(b, sign_extend(arg, wlen))) {
+				if !ok || !(compact_uint_ok(b, arg) if b < 0xd0 else compact_int_ok(b, typed.sign_extend(arg, int(wlen)))) {
 					return .Ended
 				}
 			} else {

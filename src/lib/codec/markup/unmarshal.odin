@@ -21,46 +21,48 @@ Unmarshal_Config :: struct {
 	table_key:         proc "contextless" (src: []u8, t: tape.Token) -> string,
 }
 
-@(private)
-Doc_Builder :: proc(src: []u8, opts: tape.Options, scratch: runtime.Allocator, ctx: rawptr) -> (tape.Document, tape.Error)
-
 // Validates options, sets up `Budget.memory` and `Options.scratch`, builds the temporary
-// `tape.Document` in scratch via `build_doc`, and unmarshals it into `target` with full rollback on error.
+// `tape.Document` in scratch via `build_fn`, and unmarshals it into `target` with full rollback on error.
 unmarshal_doc :: proc(
 	src: []u8, target: rawptr, T: typeid, format: ^tape.Format,
 	read: typed.Unmarshal_Options, opts: tape.Options, cfg: Unmarshal_Config,
-	build_doc: Doc_Builder, build_ctx: rawptr, caller: runtime.Allocator,
+	spec: $S, $build_fn: proc(src: []u8, spec: S, opts: tape.Options, scratch: runtime.Allocator) -> (tape.Document, tape.Error),
+	caller: runtime.Allocator,
 ) -> tape.Error {
+	rb: hook.Read_Budget
+	alloc, scratch_alloc, build_opts, err := unmarshal_doc_begin(&rb, T, format, target, read, opts, cfg, caller)
+	if err != nil { return err }
+	doc, berr := build_fn(src, spec, build_opts, scratch_alloc)
+	if berr != nil { return unmarshal_doc_err(&rb, opts, berr) }
+	defer tape.destroy(&doc)
+	if len(doc.nodes) == 0 { return nil }
+	err = unmarshal_document(&doc, target, T, read, opts, cfg, caller, alloc, scratch_alloc)
+	return unmarshal_doc_err(&rb, opts, err) if err != nil else nil
+}
+
+@(private = "file")
+unmarshal_doc_begin :: proc(
+	rb: ^hook.Read_Budget, T: typeid, format: ^tape.Format, target: rawptr,
+	read: typed.Unmarshal_Options, opts: tape.Options, cfg: Unmarshal_Config, caller: runtime.Allocator,
+) -> (alloc, scratch: runtime.Allocator, build_opts: tape.Options, err: tape.Error) {
 	if read.path != nil {
 		clear(read.path)
 		if read.path.allocator.procedure == nil { read.path.allocator = caller }
 	}
-	if e := tape.options_refused(format, opts); e != nil { return e }
-	if target == nil { return tape.Bad_Option{"target"} }
-	if opts.pieces != nil { return tape.Bad_Option{"pieces"} }
-	if read.plan != nil && (read.plan.type != T || read.plan.tag != cfg.tag) { return tape.Bad_Option{"plan"} }
-
-	rb: hook.Read_Budget
-	local_sc: hook.Memory_Budget
-	alloc := caller
-	scratch_alloc: runtime.Allocator
-	if opts.budget.memory == 0 {
-		scratch_alloc = hook.scratch(opts, caller, &local_sc)
-	} else {
-		alloc = hook.read_budget(&rb, opts, caller)
-		scratch_alloc = hook.scratch(opts, alloc, &local_sc)
-	}
-
-	build_opts := opts
-	build_opts.scratch = scratch_alloc
+	if e := tape.options_refused(format, opts); e != nil { return {}, {}, {}, e }
+	if target == nil { return {}, {}, {}, tape.Bad_Option{"target"} }
+	if opts.pieces != nil { return {}, {}, {}, tape.Bad_Option{"pieces"} }
+	if read.plan != nil && (read.plan.type != T || read.plan.tag != cfg.tag) { return {}, {}, {}, tape.Bad_Option{"plan"} }
+	alloc, scratch = hook.read_budget(rb, opts, caller)
+	build_opts = opts
+	build_opts.scratch = scratch
 	if build_opts.dups == .Refuse { build_opts.dups = .Group }
-	doc, err := build_doc(src, build_opts, scratch_alloc, build_ctx)
-	if err != nil { return hook.memory_budget_error(&rb.main, err) if opts.budget.memory != 0 else err }
-	defer tape.destroy(&doc)
-	if len(doc.nodes) == 0 { return nil }
+	return alloc, scratch, build_opts, nil
+}
 
-	err = unmarshal_document(&doc, target, T, read, opts, cfg, caller, alloc, scratch_alloc)
-	return hook.memory_budget_error(&rb.main, err) if err != nil && opts.budget.memory != 0 else err
+@(private = "file")
+unmarshal_doc_err :: #force_inline proc(rb: ^hook.Read_Budget, opts: tape.Options, err: tape.Error) -> tape.Error {
+	return hook.memory_budget_error(&rb.main, err) if opts.budget.memory != 0 else err
 }
 
 // Unmarshals an already-built `doc` into `target` of type `T`.
@@ -85,23 +87,28 @@ unmarshal_document :: proc(
 	defer if before_heap { delete(before, tmp) }
 
 	cx := Doc_Cx{doc = doc, read = read, opts = opts, cfg = cfg, caller = caller, alloc = alloc, tmp = tmp, root_alloc = {backing = alloc}}
+	if .Owns_Src in doc.flags { cx.read.borrow_strings = false }
 	cx.buf.allocator, cx.group_pool.allocator, cx.path_nodes.allocator = tmp, tmp, tmp
 	cx.trials.allocator, cx.root_alloc.blocks.allocator, cx.deferred_frees.allocator = tmp, tmp, tmp
 	cx.plans.allocator, cx.occs.allocator, cx.buckets.allocator = tmp, tmp, tmp
+	cx.held_pointees.allocator = tmp
 	defer {
 		if err != nil {
 			#reverse for &tr in cx.trials { rollback_blocks(tr.alloc); free_trial(&cx, &tr) }
 			rollback_blocks(&cx.root_alloc)
+			#reverse for &hp in cx.held_pointees { intrinsics.mem_copy_non_overlapping(hp.ptr, raw_data(hp.bytes), len(hp.bytes)) }
 			if len(before) > 0 { intrinsics.mem_copy_non_overlapping(target, raw_data(before), len(before)) }
 		} else {
 			for df in cx.deferred_frees {
 				if df.map_info != nil {
-					_ = runtime.map_free_dynamic(df.raw_map, df.map_info)
+					_ = typed.raw_map_free(df.raw_map, df.map_info)
 				} else {
 					runtime.mem_free_with_size(df.ptr, df.size, df.alloc)
 				}
 			}
 		}
+		for &hp in cx.held_pointees { delete(hp.bytes, tmp) }
+		delete(cx.held_pointees)
 		for &sp in cx.plans { destroy_struct_plan(&sp, tmp) }
 		delete(cx.plans); delete(cx.occs); delete(cx.buckets); delete(cx.deferred_frees)
 		delete(cx.root_alloc.blocks); delete(cx.trials); delete(cx.path_nodes); delete(cx.group_pool); delete(cx.buf)
@@ -140,7 +147,24 @@ unmarshal_document :: proc(
 			if step_err != nil {
 				if cx.read.path != nil {
 					for cur := fr.path_idx; cur >= 0 && cur < len(cx.path_nodes); cur = cx.path_nodes[cur].parent {
-						_, _ = inject_at(cx.read.path, 0, cx.path_nodes[cur].step)
+						if _, aerr := append(cx.read.path, cx.path_nodes[cur].step); aerr != nil { break }
+					}
+					p := cx.read.path^[:]
+					for i, j := 0, len(p) - 1; i < j; i, j = i + 1, j - 1 { p[i], p[j] = p[j], p[i] }
+					owns_src := .Owns_Src in cx.doc.flags && len(cx.doc.src) > 0
+					for &step in p {
+						nm, is_name := step.(tape.Name)
+						if !is_name || len(nm) == 0 { continue }
+						ptr := raw_data(string(nm))
+						if owns_src && in_range(ptr, raw_data(cx.doc.src), len(cx.doc.src)) {
+							step = tape.Name("")
+							continue
+						}
+						scrub: for &sp in cx.plans {
+							for on in sp.owned_names {
+								if in_range(ptr, raw_data(on), len(on)) { step = tape.Name(""); break scrub }
+							}
+						}
 					}
 				}
 				return step_err
@@ -148,7 +172,6 @@ unmarshal_document :: proc(
 		}
 		for len(cx.trials) > 0 && len(stack) == cx.trials[len(cx.trials) - 1].stack_base {
 			tr := pop(&cx.trials)
-			intrinsics.mem_copy_non_overlapping(tr.dst, raw_data(tr.work), tr.ti_size)
 			if tr.alloc != nil && len(tr.alloc.blocks) > 0 {
 				parent_blocks := &cx.trials[len(cx.trials) - 1].alloc.blocks if len(cx.trials) > 0 else &cx.root_alloc.blocks
 				if _, berr := append(parent_blocks, ..tr.alloc.blocks[:]); berr != nil {
@@ -159,6 +182,7 @@ unmarshal_document :: proc(
 				}
 				clear(&tr.alloc.blocks)
 			}
+			intrinsics.mem_copy_non_overlapping(tr.dst, raw_data(tr.work), tr.ti_size)
 			release_group_range(&cx, tr.in_group, tr.group_lo, tr.group_len)
 			free_trial(&cx, &tr)
 		}
@@ -166,6 +190,12 @@ unmarshal_document :: proc(
 	return nil
 }
 
+@(private = "file")
+in_range :: #force_inline proc "contextless" (p, base: rawptr, n: int) -> bool {
+	return n > 0 && uintptr(p) - uintptr(base) < uintptr(n)
+}
+
+@(private = "file") Held_Pointee :: struct { ptr: rawptr, bytes: []u8 }
 @(private) Path_Node :: struct { parent: int, step: tape.Step }
 @(private) Trial_Block :: struct { ptr: rawptr, size, align: int }
 @(private) Trial_Alloc :: struct { backing: runtime.Allocator, blocks: [dynamic]Trial_Block }
@@ -211,6 +241,7 @@ Doc_Cx :: struct {
 	caller, alloc, tmp: runtime.Allocator,
 	last_plan_idx:      int,
 	fact_cursor:        int,
+	bad_text:           bool,
 	buf:                [dynamic]u8,
 	group_pool:         [dynamic]tape.Node_Index,
 	path_nodes:         [dynamic]Path_Node,
@@ -220,6 +251,7 @@ Doc_Cx :: struct {
 	plans:              [dynamic]Struct_Plan,
 	occs:               [dynamic]Member_Occ,
 	buckets:            [dynamic]Field_Bucket,
+	held_pointees:      [dynamic]Held_Pointee,
 }
 
 @(private)
@@ -235,14 +267,13 @@ Doc_Frame :: struct {
 @(private = "file")
 step_doc :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, stack: ^[dynamic]Doc_Frame) -> tape.Error {
 	if fr.ti.id == typed.Raw || fr.ti.id == time.Time {
-		v, ok := group_pick(cx, fr)
-		release_group(cx, fr)
+		v, ok := group_take(cx, fr)
 		return fill_scalar(cx, fr, v, fr.dst, fr.ti) if ok else nil
 	}
 	#partial switch info in runtime.type_info_base(fr.ti).variant {
 	case ^runtime.Type_Info_Struct:           return fill_doc_struct(cx, fr, info, stack)
-	case ^runtime.Type_Info_Dynamic_Array:    return fill_dynamic_array(cx, fr, info, stack)
-	case ^runtime.Type_Info_Slice:            return fill_slice(cx, fr, info, stack)
+	case ^runtime.Type_Info_Dynamic_Array:    return fill_alloc_list(cx, fr, info.elem, info.elem_size, true, stack)
+	case ^runtime.Type_Info_Slice:            return fill_alloc_list(cx, fr, info.elem, info.elem_size, false, stack)
 	case ^runtime.Type_Info_Array:            return fill_fixed_array(cx, fr, info.elem, info.elem_size, info.count, stack)
 	case ^runtime.Type_Info_Enumerated_Array:
 		if info.is_sparse { return tape.Bad_Option{"type"} }
@@ -252,9 +283,36 @@ step_doc :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, stack: ^[dynamic]Doc_Frame) -> tap
 	case ^runtime.Type_Info_Union:            return fill_doc_union(cx, fr, info, stack)
 	case ^runtime.Type_Info_Bit_Set:          return fill_doc_bit_set(cx, fr, info)
 	}
-	v, ok := group_pick(cx, fr)
-	release_group(cx, fr)
+	v, ok := group_take(cx, fr)
 	return fill_scalar(cx, fr, v, fr.dst, fr.ti) if ok else nil
+}
+
+@(private = "file")
+hold_pointee :: proc(cx: ^Doc_Cx, p: rawptr, size: int) -> runtime.Allocator_Error {
+	if size == 0 { return nil }
+	for hp in cx.held_pointees {
+		if hp.ptr == p { return nil }
+	}
+	bytes := make([]u8, size, cx.tmp) or_return
+	intrinsics.mem_copy_non_overlapping(raw_data(bytes), p, size)
+	if _, aerr := append(&cx.held_pointees, Held_Pointee{ptr = p, bytes = bytes}); aerr != nil {
+		delete(bytes, cx.tmp)
+		return aerr
+	}
+	return nil
+}
+
+@(private)
+ensure_pointer :: proc(cx: ^Doc_Cx, dst: rawptr, elem: ^runtime.Type_Info) -> (p: rawptr, err: runtime.Allocator_Error) {
+	p = (^rawptr)(dst)^
+	if p != nil {
+		hold_pointee(cx, p, elem.size) or_return
+		return p, nil
+	}
+	bytes := alloc_tracked(cx, elem.size, elem.align) or_return
+	p = raw_data(bytes)
+	(^rawptr)(dst)^ = p
+	return p, nil
 }
 
 @(private = "file")
@@ -268,12 +326,7 @@ fill_pointer :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_Point
 		(^rawptr)(fr.dst)^ = nil
 		return nil
 	}
-	p := (^rawptr)(fr.dst)^
-	if p == nil {
-		bytes := alloc_tracked(cx, info.elem.size, info.elem.align) or_return
-		p = raw_data(bytes)
-		(^rawptr)(fr.dst)^ = p
-	}
+	p := ensure_pointer(cx, fr.dst, info.elem) or_return
 	append(stack, Doc_Frame{val_node = v, group_lo = fr.group_lo, group_len = fr.group_len, dst = p, ti = info.elem, path_idx = fr.path_idx, in_group = fr.in_group}) or_return
 	return nil
 }
@@ -336,7 +389,7 @@ ensure_buf :: #force_inline proc(cx: ^Doc_Cx, room: int) -> runtime.Allocator_Er
 
 @(private)
 release_group_range :: #force_inline proc "contextless" (cx: ^Doc_Cx, in_group: bool, group_lo, group_len: u32) {
-	if !in_group || group_len <= 1 || int(group_lo) + int(group_len) != len(cx.group_pool) { return }
+	if !in_group || group_len <= 1 || u64(group_lo) + u64(group_len) != u64(len(cx.group_pool)) { return }
 	if len(cx.trials) > 0 && int(group_lo) < cx.trials[len(cx.trials) - 1].pool_len { return }
 	(^runtime.Raw_Dynamic_Array)(&cx.group_pool).len = int(group_lo)
 }
@@ -344,6 +397,13 @@ release_group_range :: #force_inline proc "contextless" (cx: ^Doc_Cx, in_group: 
 @(private)
 release_group :: #force_inline proc "contextless" (cx: ^Doc_Cx, fr: ^Doc_Frame) {
 	release_group_range(cx, fr.in_group, fr.group_lo, fr.group_len)
+}
+
+@(private)
+group_take :: #force_inline proc "contextless" (cx: ^Doc_Cx, fr: ^Doc_Frame) -> (tape.Node_Index, bool) {
+	v, ok := group_pick(cx, fr)
+	release_group(cx, fr)
+	return v, ok
 }
 
 @(private)
@@ -369,7 +429,7 @@ alloc_tracked :: #force_inline proc(cx: ^Doc_Cx, size, align: int, zeroed := tru
 	if zeroed { res, err = runtime.mem_alloc(size, align, ta.backing) } else { res, err = runtime.mem_alloc_non_zeroed(size, align, ta.backing) }
 	if err != nil { return nil, err }
 	if _, perr := append(&ta.blocks, Trial_Block{raw_data(res), size, align}); perr != nil {
-		runtime.mem_free_with_size(raw_data(res), size, ta.backing)
+		_, _ = ta.backing.procedure(ta.backing.data, .Free, 0, align, raw_data(res), size)
 		return nil, .Out_Of_Memory
 	}
 	return res, nil
@@ -406,30 +466,9 @@ group_pick :: #force_inline proc "contextless" (cx: ^Doc_Cx, fr: ^Doc_Frame) -> 
 @(private, cold)
 facts_of_seek :: #force_no_inline proc "contextless" (cx: ^Doc_Cx, v: tape.Node_Index) -> []tape.Fact #no_bounds_check {
 	facts := cx.doc.facts
-	n := len(facts)
-	c := cx.fact_cursor
-	lo, hi: int
-	if c < n && facts[c].node < v {
-		lim := min(c + 8, n)
-		for c < lim && facts[c].node < v { c += 1 }
-		if c < n && facts[c].node < v {
-			lo, hi = c, n
-			for lo < hi {
-				mid := lo + (hi - lo) >> 1
-				if facts[mid].node < v { lo = mid + 1 } else { hi = mid }
-			}
-			c = lo
-		}
-		lo = c
-	} else {
-		lo, hi = 0, min(c, n)
-		for lo < hi {
-			mid := lo + (hi - lo) >> 1
-			if facts[mid].node < v { lo = mid + 1 } else { hi = mid }
-		}
-	}
-	hi = lo
-	for hi < n && facts[hi].node == v { hi += 1 }
+	lo := tape.facts_from(facts, v)
+	hi := lo
+	for hi < len(facts) && facts[hi].node == v { hi += 1 }
 	cx.fact_cursor = hi
 	return facts[lo:hi]
 }
@@ -482,7 +521,7 @@ trial_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, align
 		if err != nil { return nil, err }
 		if size > 0 {
 			if _, perr := append(&ta.blocks, Trial_Block{raw_data(res), size, alignment}); perr != nil {
-				_, _ = ta.backing.procedure(ta.backing.data, .Free, 0, 0, raw_data(res), size, loc)
+				_, _ = ta.backing.procedure(ta.backing.data, .Free, 0, alignment, raw_data(res), size, loc)
 				return nil, .Out_Of_Memory
 			}
 		}
@@ -500,7 +539,7 @@ trial_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, align
 		}
 		if size > 0 {
 			if _, perr := append(&ta.blocks, Trial_Block{raw_data(res), size, alignment}); perr != nil {
-				if old_memory == nil { _, _ = ta.backing.procedure(ta.backing.data, .Free, 0, 0, raw_data(res), size, loc) }
+				if old_memory == nil { _, _ = ta.backing.procedure(ta.backing.data, .Free, 0, alignment, raw_data(res), size, loc) }
 				return res if old_memory != nil else nil, .Out_Of_Memory
 			}
 		}
@@ -519,7 +558,7 @@ trial_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, align
 @(private = "file")
 rollback_blocks :: proc(ta: ^Trial_Alloc) {
 	if ta == nil { return }
-	#reverse for b in ta.blocks { runtime.mem_free_with_size(b.ptr, b.size, ta.backing) }
+	#reverse for b in ta.blocks { _, _ = ta.backing.procedure(ta.backing.data, .Free, 0, b.align, b.ptr, b.size) }
 	clear(&ta.blocks)
 }
 

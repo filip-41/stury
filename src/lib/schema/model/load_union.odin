@@ -3,8 +3,22 @@ package model
 
 import "base:runtime"
 import "core:mem"
+import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 import "stury:lib/schema/rules"
+
+// What a union's arm probe saved of the loader to restore when it ends, and whether its last arm failed.
+@(private)
+Probe :: struct { first: Model_Error, sink: ^Sink, allocator: runtime.Allocator, fail_count: u64, frame, steps, secret_depth, observers, entries, texts, seen, cursors: int, depth: u32, silent, failed: bool }
+
+// A union read at a document node, under the rule of the field that holds it.
+@(private)
+Arm_Key :: struct { doc: ^tape.Document, node: tape.Node_Index, union_node, rule_idx: i32 }
+
+@(private)
+NO_ARM :: i32(-1)
+@(private)
+MANY_ARMS :: i32(-2)
 
 // The plan node of a value read only for the repeated keys `.Refuse` refuses in it.
 @(private)
@@ -21,7 +35,7 @@ skip_value :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, v: rules.Value, $PAR
 		text_lo := texts_mark(l)
 		lo, ok := extract_object(l, v)
 		when PARTIAL {
-			if ok && l.policy == .Refuse && l.partial != nil && l.partial.has_dangling_key && is_innermost_open(l, v) {
+			if ok && l.policy == .Refuse && has_dangling_key_here(l, v) {
 				if !check_dangling_dup_only(l, l.entries[lo:]) {
 					resize(&l.entries, lo); texts_restore(l, text_lo); return
 				}
@@ -57,9 +71,11 @@ decode_union_push :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, node_idx: i32
 		for e in l.entries[lo:] {
 			if e.key != u.tag_key { continue }
 			saw_tag = true
-			ts, _, tok := extract_string(l, e.val, buf[:], e.cell); if !tok { break }
+			ts, _, tok := extract_string(l, e.val, buf[:], e.cell)
+			if l.oom { resize(&l.entries, lo); texts_restore(l, text_lo); return }
+			if !tok { break }
 			for arm in u.arms {
-				if !arm.is_struct || arm.name != ts { continue }
+				if !arm.is_struct || arm.name == "" || arm.name != ts { continue }
 				// A struct arm reads the members found here, any other its own.
 				listed := l.plan.nodes[arm.node].kind == .Struct; if !listed { resize(&l.entries, lo); texts_restore(l, text_lo) }
 				push_arm(l, stack, node_idx, tn, u, arm, v, dest, rule_idx, at, false, PARTIAL, tn.union_idx + 1, listed, lo, text_lo); return
@@ -68,7 +84,7 @@ decode_union_push :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, node_idx: i32
 		}
 		when PARTIAL {
 			if !saw_tag && val_is_open(l, v) {
-				if l.policy == .Refuse && l.partial != nil && l.partial.has_dangling_key && is_innermost_open(l, v) {
+				if l.policy == .Refuse && has_dangling_key_here(l, v) {
 					_ = check_dangling_dup_only(l, l.entries[lo:])
 				}
 				resize(&l.entries, lo); texts_restore(l, text_lo)
@@ -163,7 +179,7 @@ push_arm :: proc(l: ^Loader, stack: ^[dynamic]Load_Frame, node_idx: i32, tn: ^Ty
 
 @(private = "file")
 arm_matches_kind :: proc(plan: ^Type_Plan, node_idx: i32, vk: rules.Value_Kind) -> bool {
-	for cur := node_idx; cur >= 0; {
+	for cur, steps := node_idx, 0; cur >= 0 && steps < len(plan.nodes); steps += 1 {
 		tn := &plan.nodes[cur]
 		#partial switch tn.kind {
 		case .Maybe, .Ptr, .Custom:                             cur = tn.child; continue
@@ -189,61 +205,34 @@ reads_attributes :: proc(l: ^Loader, node_idx: i32, v: rules.Value) -> bool {
 	plan := l.plan
 	n := len(plan.nodes)
 	if node_idx < 0 || int(node_idx) >= n { return false }
-	seen_inline: [4]u64
-	seen_words := (n + 63) / 64
-	seen: []u64
-	if seen_words <= len(seen_inline) {
-		seen = seen_inline[:seen_words]
-	} else {
-		var_seen, serr := make([]u64, seen_words, l.scratch)
+	if len(l.attr_seen) == 0 {
+		var_seen, serr := make([]u64, (n + 63) / 64, l.scratch)
 		if serr != nil { l.oom = true; return false }
-		seen = var_seen
+		l.attr_seen = var_seen
+	} else {
+		mem.zero_slice(l.attr_seen)
 	}
-	stack_inline: [32]i32 = ---
-	stack_n := 0
-	stack_dyn: [dynamic]i32
-	stack_dyn.allocator = l.scratch
-	push_node :: proc(idx: i32, seen: []u64, inline: []i32, n: ^int, dyn: ^[dynamic]i32, oom: ^bool) -> bool {
+	clear(&l.attr_stack)
+	push_node :: proc(l: ^Loader, idx: i32) -> bool {
 		if idx < 0 { return true }
 		word, bit := uint(idx) >> 6, u64(1) << (uint(idx) & 63)
-		if seen[word] & bit != 0 { return true }
-		seen[word] |= bit
-		if cap(dyn^) == 0 {
-			if n^ < len(inline) { inline[n^] = idx; n^ += 1; return true }
-			if reserve(dyn, len(inline) * 2) != nil { oom^ = true; return false }
-			if _, err := append(dyn, ..inline[:n^]); err != nil { oom^ = true; return false }
-		}
-		if _, err := append(dyn, idx); err != nil { oom^ = true; return false }
-		return true
+		if l.attr_seen[word] & bit != 0 { return true }
+		l.attr_seen[word] |= bit
+		return push_oom(&l.oom, &l.attr_stack, idx)
 	}
-	if !push_node(node_idx, seen, stack_inline[:], &stack_n, &stack_dyn, &l.oom) { return false }
-	for {
-		cur: i32
-		if cap(stack_dyn) > 0 {
-			if len(stack_dyn) == 0 { break }
-			cur = pop(&stack_dyn)
-		} else {
-			if stack_n == 0 { break }
-			stack_n -= 1; cur = stack_inline[stack_n]
-		}
-		tn := &plan.nodes[cur]
+	if !push_node(l, node_idx) { return false }
+	for len(l.attr_stack) > 0 {
+		tn := &plan.nodes[pop(&l.attr_stack)]
 		#partial switch tn.kind {
 		case .Maybe, .Ptr, .Custom:
-			if !push_node(tn.child, seen, stack_inline[:], &stack_n, &stack_dyn, &l.oom) { return false }
+			if !push_node(l, tn.child) { return false }
 		case .Struct, .Map:
 			return true
 		case .Union:
 			for arm in plan.unions[tn.union_idx].arms {
-				if !push_node(arm.node, seen, stack_inline[:], &stack_n, &stack_dyn, &l.oom) { return false }
+				if !push_node(l, arm.node) { return false }
 			}
 		}
 	}
 	return false
-}
-
-@(private)
-run_node_judged :: proc(l: ^Loader, tn: ^Type_Node, unique: bool, v: rules.Value) -> bool {
-	if l.judging == nil { return true }
-	j := judged_of(l.judging, tn.type, unique); if j == nil && unique { j = judged_of(l.judging, tn.type, false) }; if j == nil { return true }
-	return run_judged_on_value(j, v, l.policy, l.budget.limit, l.steps[:], l.sink, &l.first, &l.oom, &l.budget.exceeded, l.out, l.scratch, l.silent, l.secret_depth > 0)
 }

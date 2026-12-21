@@ -74,7 +74,7 @@ xml_commit_reflow :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocato
 	}
 	root_h := edit.ensure_root(ov) or_return
 	if edit.node_kind(ov, root_h) != .Object {
-		return {}, edit.refuse(.Root_Shape, "markup document root must have exactly one root element", tape.ROOT)
+		return {}, edit.refuse(.Root_Shape, "markup document root must have exactly one root element")
 	}
 	tmp_doc := edit.materialize_subtree(ov, root_h, tape.ROOT, {
 		flags         = {.Attributes, .Include_Root_Comments, .Include_Root_Foot},
@@ -276,8 +276,10 @@ xml_spell_attr_val :: proc(_: rawptr, val: string, quote: u8, out: ^[dynamic]u8)
 }
 
 @(private = "file")
-xml_comment_valid_cb :: proc(body: string, _: bool) -> bool {
-	return comment_holds(transmute([]u8)body)
+xml_comment_valid_cb :: proc(body: string, padded: bool) -> bool {
+	b := transmute([]u8)body
+	if padded && len(b) > 0 && b[len(b) - 1] == '-' { b = b[:len(b) - 1] }
+	return comment_holds(b)
 }
 
 @(private = "file")

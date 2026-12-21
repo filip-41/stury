@@ -24,28 +24,67 @@ conjoin_description :: proc(b: ^Builder, src: ^rules.Description, arena, tables,
 		refuse_plan(b, .No_Memory)
 		return {}
 	}
-	order := reached_first(b, &d, tables)
-	settled, serr := make([]bool, len(d.nodes), tables)
-	if serr != nil {
+	has_uneval := false
+	for &cn in d.nodes {
+		if cn.unevaluated_properties != nil || cn.unevaluated_items != nil {
+			has_uneval = true
+			break
+		}
+	}
+	reachable_objs, rerr := make([]bool, len(d.objects), tables)
+	if rerr != nil {
 		refuse_plan(b, .No_Memory)
-		return
+		return d
 	}
-	for node in order {
-		settle_unevaluated(b, &d, node, settled, b.p.allocator)
-		settled[node] = true
+	if has_uneval {
+		order := reached_first(b, &d, tables)
+		if b.err.kind != .None { return d }
+		settled, serr := make([]bool, len(d.nodes), tables)
+		if serr != nil {
+			refuse_plan(b, .No_Memory)
+			return d
+		}
+		seen := make(map[rules.Node_Index]bool, 16, b.p.allocator)
+		stack := make([dynamic]rules.Node_Index, b.p.allocator)
+		defer delete(seen)
+		defer delete(stack)
+		for node in order {
+			settle_unevaluated(b, &d, node, settled, &seen, &stack)
+			if b.err.kind != .None { return d }
+			settled[node] = true
+			if oi := d.nodes[node].object; oi >= 0 && int(oi) < len(reachable_objs) {
+				reachable_objs[oi] = true
+			}
+		}
+	} else {
+		for &cn in d.nodes {
+			if oi := cn.object; oi >= 0 && int(oi) < len(reachable_objs) {
+				reachable_objs[oi] = true
+			}
+		}
 	}
-	inline_patterns(b, &d, arena, tables)
+	inline_patterns(b, &d, arena, tables, reachable_objs)
 	return d
+}
+
+@(private = "file")
+pattern_collides :: proc(b: ^Builder, re: ^regex.Regex, text: string, scratch: ^regex.Scratch) -> (collides: bool, fatal: bool) {
+	found, err := regex.search(re, text, 0, nil, scratch)
+	if err.kind == .Memory {
+		refuse_plan(b, .No_Memory)
+		return false, true
+	}
+	return err.kind != .None || found, false
 }
 
 // Inlines a single `patternProperties` on an object when it does not collide with any named member.
 @(private = "file")
-inline_patterns :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.Allocator) {
+inline_patterns :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.Allocator, reachable_objs: []bool) {
 	scratch: regex.Scratch
 	scratch_ready := false
 	defer if scratch_ready { regex.scratch_destroy(&scratch) }
 	for &o, idx in d.objects {
-		if len(o.patterns) != 1 { continue }
+		if idx >= len(reachable_objs) || !reachable_objs[idx] || len(o.patterns) != 1 { continue }
 		if !scratch_ready {
 			serr: regex.Error
 			scratch, serr = regex.scratch_make(tables)
@@ -61,24 +100,18 @@ inline_patterns :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runti
 			refuse_plan(b, .No_Memory if rerr.kind == .Memory else .Unsupported, "patternProperties")
 			return
 		}
-		collides := false
+		collides, fatal := false, false
 		for m in o.members {
-			if found, err := regex.search(re, m.name, 0, nil, &scratch); err.kind != .None || found {
-				collides = true
-				break
-			}
+			if collides, fatal = pattern_collides(b, re, m.name, &scratch); fatal { return }
+			if collides { break }
 		}
 		if !collides {
 			outer_dep: for dep in o.dependents {
-				if found, err := regex.search(re, dep.name, 0, nil, &scratch); err.kind != .None || found {
-					collides = true
-					break
-				}
+				if collides, fatal = pattern_collides(b, re, dep.name, &scratch); fatal { return }
+				if collides { break }
 				for req in dep.required {
-					if found, err := regex.search(re, req, 0, nil, &scratch); err.kind != .None || found {
-						collides = true
-						break outer_dep
-					}
+					if collides, fatal = pattern_collides(b, re, req, &scratch); fatal { return }
+					if collides { break outer_dep }
 				}
 			}
 		}
@@ -94,8 +127,6 @@ conjoin_verdict :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runti
 	// conjuncts already conjoined and a chain of `allOf` costs one step per level.
 	order := make([dynamic]rules.Node_Index, tables)
 	queued := make(map[rules.Node_Index]bool, 16, tables)
-	defer delete(order)
-	defer delete(queued)
 	queue_conj :: proc(b: ^Builder, d: ^rules.Description, order: ^[dynamic]rules.Node_Index, queued: ^map[rules.Node_Index]bool, a: rules.Node_Index) -> bool {
 		if a == rules.NONE || a in queued^ { return true }
 		if an := &d.nodes[a]; (len(an.all_of) == 0 && len(an.any_of) != 1 && len(an.one_of) != 1) || !conjoinable_node(an) { return true }
@@ -129,18 +160,21 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 		node:  rules.Node_Index,
 		scope: i32,
 	}
-	push_scoped :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, stack: ^[dynamic]Stack_Item, base_scope: i32, target: rules.Node_Index) -> bool {
+	push_scoped :: proc(b: ^Builder, d: ^rules.Description, stack: ^[dynamic]Stack_Item, base_scope: i32, target: rules.Node_Index) -> bool {
 		sv := b.scope
 		b.scope = base_scope
-		enter_scope(b, d, arena, target)
+		enter_scope(b, d, target)
 		ts := b.scope
 		b.scope = sv
 		return push_checked(b, stack, Stack_Item{target, ts})
 	}
-	parts := make([dynamic]rules.Node_Index, tables)
-	vis := make(map[Block_Key]bool, 16, tables)
-	stack := make([dynamic]Stack_Item, tables)
-	if !push_scoped(b, d, arena, &stack, b.scope, node) { return rules.NONE }
+	parts := make([dynamic]rules.Node_Index, b.p.allocator)
+	vis := make(map[Block_Key]bool, 16, b.p.allocator)
+	stack := make([dynamic]Stack_Item, b.p.allocator)
+	defer delete(parts)
+	defer delete(vis)
+	defer delete(stack)
+	if !push_scoped(b, d, &stack, b.scope, node) { return rules.NONE }
 	for len(stack) > 0 {
 		it := pop(&stack)
 		cur := it.node
@@ -161,13 +195,13 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 		}
 		if refused || !conjunct_conjoinable(d, cn) { return refuse_conjoin(b, ck) }
 		if !push_checked(b, &parts, cur) { return rules.NONE }
-		if r, has := cn.ref.?; has && !push_scoped(b, d, arena, &stack, it.scope, r) { return rules.NONE }
+		if r, has := cn.ref.?; has && !push_scoped(b, d, &stack, it.scope, r) { return rules.NONE }
 		if dr, has := cn.dynamic_ref.?; has {
 			sv := b.scope
 			b.scope = it.scope
 			target := dynamic_target(b, d, cn, dr)
 			b.scope = sv
-			if !push_scoped(b, d, arena, &stack, it.scope, target) { return rules.NONE }
+			if !push_scoped(b, d, &stack, it.scope, target) { return rules.NONE }
 		}
 		for a in cn.all_of {
 			if !push_checked(b, &stack, Stack_Item{a, it.scope}) { return rules.NONE }
@@ -176,8 +210,7 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 		if len(cn.one_of) == 1 && !push_checked(b, &stack, Stack_Item{cn.one_of[0], it.scope}) { return rules.NONE }
 	}
 	if len(parts) <= 1 { return rules.NONE }
-	merged := rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, resource = n.resource}
-	merged.kinds = rules.kinds_of(d, parts[:])
+	merged := rules.Node{kinds = rules.kinds_of(d, parts[:]), array = -1, object = -1, resource = n.resource}
 	if merged.kinds == {} {
 		has_false := false
 		for pid in parts {
@@ -185,16 +218,24 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 		}
 		if !has_false { return refuse_conjoin(b, ck) }
 	}
-	obj_parts := make([dynamic]i32, tables)
-	arr_parts := make([dynamic]i32, tables)
-	attr_parts := make([dynamic]i32, tables)
+	obj_parts := make([dynamic]i32, b.p.allocator)
+	arr_parts := make([dynamic]i32, b.p.allocator)
+	attr_parts := make([dynamic]i32, b.p.allocator)
+	defer delete(obj_parts)
+	defer delete(arr_parts)
+	defer delete(attr_parts)
 	for pid in parts {
 		pn := &d.nodes[pid]
-		merged.integer_spelled ||= pn.integer_spelled
+		if pn.xsd_type_flags != {} || pn.xsd_builtin != 0 || pn.xsd_nillable || pid in b.node_xml_type {
+			return refuse_conjoin(b, ck)
+		}
+		merged.integer_spelled ||= pn.integer_spelled && .Number not_in pn.kinds
 		merged.xsd_calendar ||= pn.xsd_calendar
 		merged.xsd_decimal ||= pn.xsd_decimal
-		merged.xsd_nillable ||= pn.xsd_nillable
-		if pn.xml_id_role != .None && merged.xml_id_role == .None {
+		if pn.xml_id_role != .None {
+			if merged.xml_id_role != .None && merged.xml_id_role != pn.xml_id_role {
+				return refuse_conjoin(b, ck)
+			}
 			merged.xml_id_role = pn.xml_id_role
 		}
 		r, clash := rules.merged(&merged, pn.rules)
@@ -209,7 +250,7 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 		if ao, has_a := rules.node_attributes(pn); has_a && !push_checked(b, &attr_parts, ao) { return rules.NONE }
 	}
 	if len(obj_parts) > 0 {
-		if len(b.obj_cms) > 0 && len(obj_parts) > 1 && any_obj_has_cm(b, obj_parts[:]) {
+		if len(b.obj_cms) > 0 && len(obj_parts) > 1 && any_obj_in_map(obj_parts[:], b.obj_cms) {
 			return refuse_conjoin(b, ck)
 		}
 		obj_idx, ok := conjoin_objects(b, d, tables, obj_parts[:])
@@ -222,6 +263,9 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 		merged.array = arr_idx
 	}
 	if len(attr_parts) > 0 {
+		if len(b.obj_attr_wcs) > 0 && len(attr_parts) > 1 && any_obj_in_map(attr_parts[:], b.obj_attr_wcs) {
+			return refuse_conjoin(b, ck)
+		}
 		attr_idx, ok := conjoin_objects(b, d, tables, attr_parts[:])
 		if !ok { return refuse_conjoin(b, ck) }
 		merged.attributes = attr_idx + 1
@@ -244,22 +288,19 @@ conjoinable_node :: proc "contextless" (n: ^rules.Node) -> bool {
 }
 
 @(private = "file")
+obj_conjoinable :: proc "contextless" (o: ^rules.Object) -> bool {
+	if len(o.patterns) > 0 { return false }
+	for dep in o.dependents {
+		if dep.node != nil { return false }
+	}
+	return true
+}
+
+@(private = "file")
 conjunct_conjoinable :: proc "contextless" (d: ^rules.Description, n: ^rules.Node) -> bool {
 	if !conjoinable_node(n) { return false }
-	if n.object >= 0 {
-		o := &d.objects[n.object]
-		if len(o.patterns) > 0 { return false }
-		for dep in o.dependents {
-			if dep.node != nil { return false }
-		}
-	}
-	if ao, has_a := rules.node_attributes(n); has_a {
-		o := &d.objects[ao]
-		if len(o.patterns) > 0 { return false }
-		for dep in o.dependents {
-			if dep.node != nil { return false }
-		}
-	}
+	if n.object >= 0 && !obj_conjoinable(&d.objects[n.object]) { return false }
+	if ao, has_a := rules.node_attributes(n); has_a && !obj_conjoinable(&d.objects[ao]) { return false }
 	return n.array < 0 || (d.arrays[n.array].contains == nil && len(d.arrays[n.array].keys) == 0)
 }
 
@@ -297,15 +338,20 @@ conjoin_objects :: proc(b: ^Builder, d: ^rules.Description, tables: runtime.Allo
 		}
 	}
 	// Apply each object's `additionalProperties` to any member not explicitly declared in THAT object.
-	declared, derr := make([]bool, len(members), tables)
-	if derr != nil {
-		refuse_plan(b, .No_Memory)
-		return -1, false
-	}
+	declared: []bool
 	for id in ids {
 		o := &d.objects[id]
 		if o.additional == rules.NONE { continue }
-		slice.zero(declared)
+		if declared == nil {
+			derr: runtime.Allocator_Error
+			declared, derr = make([]bool, len(members), tables)
+			if derr != nil {
+				refuse_plan(b, .No_Memory)
+				return -1, false
+			}
+		} else {
+			slice.zero(declared)
+		}
 		for om in o.members {
 			if !om.only_required { declared[by_name[om.name]] = true }
 		}
@@ -374,9 +420,9 @@ conjoin_pair :: proc(b: ^Builder, d: ^rules.Description, tables: runtime.Allocat
 }
 
 @(private = "file", cold)
-any_obj_has_cm :: #force_no_inline proc(b: ^Builder, obj_parts: []i32) -> bool {
-	for oid in obj_parts {
-		if oid in b.obj_cms { return true }
+any_obj_in_map :: #force_no_inline proc(ids: []i32, m: map[i32]i32) -> bool {
+	for oid in ids {
+		if oid in m { return true }
 	}
 	return false
 }

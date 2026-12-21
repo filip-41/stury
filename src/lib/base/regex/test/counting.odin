@@ -16,23 +16,22 @@ test_ecma_counted_search_is_bounded :: proc(t: ^testing.T) {
 	// code.
 	letters := strings.repeat("a", 3_000, context.temp_allocator)
 	text := strings.concatenate({letters, "cbx"}, context.temp_allocator)
-	for pattern in ([?]string{`((a{1,100}){1,100}){1,100}b`, `(?=(?:a{1,200}){1,200})x`}) {
-		for whether in ([?]bool{false, true}) {
-			if whether && pattern[1] != '?' {
-				continue
-			}
-			f := search(pattern, text, whether = whether)
-			testing.expectf(
-				t,
-				(f.kind == .Steps && f.err == "search work limit over" ||
-					f.kind == .Memory && f.err == "fail to memory allocation") &&
-				f.spent <= 1 << 26,
-				"%q: %q after %d",
-				pattern,
-				f.err,
-				f.spent,
-			)
-		}
+	for c in ([?]struct { pattern: string, whether: bool }{
+		{`((a{1,100}){1,100}){1,100}b`, false},
+		{`(?=(?:a{1,200}){1,200})x`, false},
+		{`(?=(?:a{1,200}){1,200})x`, true},
+	}) {
+		f := search(c.pattern, text, whether = c.whether)
+		testing.expectf(
+			t,
+			(f.kind == .Steps && f.err == "search work limit over" ||
+				f.kind == .Memory && f.err == "fail to memory allocation") &&
+			f.spent <= 1 << 26,
+			"%q: %q after %d",
+			c.pattern,
+			f.err,
+			f.spent,
+		)
 	}
 	testing.expect_value(
 		t,
@@ -125,12 +124,8 @@ test_ecma_counter_loops_keep_the_answers :: proc(t: ^testing.T) {
 				context.temp_allocator,
 			)
 		}
-		text := make([]byte, rand.int_max(11), context.temp_allocator)
-		letters := "aaabbc"
-		for &c in text {
-			c = letters[rand.int_max(6)]
-		}
-		want, got := search(written, string(text)), search(looped, string(text))
+		text := random_abc()
+		want, got := search(written, text), search(looped, text)
 		want.spent, want.automaton, got.spent = 0, false, 0
 		testing.expectf(
 			t,
@@ -138,12 +133,12 @@ test_ecma_counter_loops_keep_the_answers :: proc(t: ^testing.T) {
 			"%q%s on %q: %v as a counter loop, %v written out",
 			strings.to_string(g),
 			inner,
-			string(text),
+			text,
 			got,
 			want,
 		)
 		if i % 4 == 0 {
-			plain := search(looped, string(text), linear = false)
+			plain := search(looped, text, linear = false)
 			plain.spent = 0
 			testing.expectf(
 				t,
@@ -151,7 +146,7 @@ test_ecma_counter_loops_keep_the_answers :: proc(t: ^testing.T) {
 				"%q%s on %q: %v without the visited set, %v with it",
 				strings.to_string(g),
 				inner,
-				string(text),
+				text,
 				plain,
 				got,
 			)
@@ -195,22 +190,37 @@ test_ecma_nested_counts_are_bounded :: proc(t: ^testing.T) {
 			err,
 			program.peak_memory_allocated,
 		)
-		scratch := scratch_of(context.allocator)
+		st: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&st, context.allocator)
+		defer mem.tracking_allocator_destroy(&st)
+		scratch := scratch_of(mem.tracking_allocator(&st))
 		defer regex.scratch_destroy(&scratch)
 		caps: [2]int
 		found, search_err := regex.search(&re, c.text, 0, caps[:], &scratch)
 		if c.refused {
 			testing.expectf(
 				t,
-				search_err.message == "fail to memory allocation" && cap(scratch.held.seen) == 0,
-				"%q: %v %q",
+				search_err.message == "fail to memory allocation" && st.peak_memory_allocated < 1 << 20,
+				"%q: %v %q peak=%d",
 				c.pattern,
 				found,
 				search_err,
+				st.peak_memory_allocated,
 			)
 		} else {
 			testing.expectf(t, search_err == {} && found == c.found, "%q: %v %q", c.pattern, found, search_err)
 		}
+	}
+	// Long `.Str` inside a counted repeat on a short string clamps `ring` instead of blowing `COUNTED_BYTES`.
+	{
+		long_pat := strings.concatenate({"(?:", strings.repeat("z", 10_000, context.temp_allocator), "|(?:a|b){1000})"}, context.temp_allocator)
+		arena: mem.Dynamic_Arena
+		re, err := compile(long_pat, {ecma = true}, growing(&arena), context.allocator)
+		testing.expectf(t, err == "" && re.dfa == nil, "long str compile: %s", err)
+		scratch := scratch_of(context.allocator)
+		defer regex.scratch_destroy(&scratch)
+		found, serr := regex.search(&re, "ab", 0, nil, &scratch)
+		testing.expectf(t, !found && serr == {}, "long str ring clamp: found=%v err=%v", found, serr)
 	}
 
 	// Zero-instruction ECMA counted repeats must break immediately instead of looping `n.max` / `n.min` times.

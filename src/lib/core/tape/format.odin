@@ -33,6 +33,8 @@ Cap :: enum u8 {
 	Ext_Tags,
 	// `.Plain` scalar tokens carry raw HCL symbolic expressions rather than unquoted plain strings.
 	Plain_Exprs,
+	// `.Binary` format whose `.Number` tokens encode `spelling == 1` as integer and `spelling == 2` as float.
+	Binary_Typed_Numbers,
 }
 
 Caps :: bit_set[Cap; u32]
@@ -67,9 +69,7 @@ Options :: struct {
 	// `.Refuse` unless the format has `.Names_Ahead`.
 	// Use `.First` to let a path read stop at the first matching key; `.Last` must scan to the closing brace.
 	// `validate` refuses `.Refuse` unless the format has `.Names_Ahead`.
-	dups:       Duplicates,
-	// Caller hint for record-stream reads to stop once an answer is settled instead of validating trailing bytes.
-	stop_early: bool,
+	dups:     Duplicates,
 	// Grammar relaxations allowed during the read (see `Tolerance`).
 	tolerate:   Tolerances,
 	// Streaming piece-by-piece state, or nil when reading a complete buffer.
@@ -96,7 +96,6 @@ Format_Options :: union {
 }
 
 // The family of `Format_Options` a format's reads take, `.None` for a format with no options of its own.
-@(private = "file")
 Options_Family :: enum u8 {
 	None,
 	Dsv,
@@ -107,10 +106,10 @@ Options_Family :: enum u8 {
 }
 
 // Returns `Bad_Option` when `f == nil`, `opts.dups` is out of range, `opts.tolerate` requests a rule `f` refuses,
-// or `opts.format` holds another family's options, write-only `Xml_Options.root`, HTML `Xml_Options.arrays != .Auto`,
-// or an out-of-range option enum; else nil.
+// or `opts.format` holds another family's options, write-only `Xml_Options.{root,allow_mixed}`, HTML `Xml_Options.arrays != .Auto`,
+// write-only `Sheet_Flag`s, or an out-of-range option enum; else nil.
 @(require_results)
-options_refused :: #force_inline proc "contextless" (f: ^Format, opts: Options) -> Error {
+options_refused :: proc "contextless" (f: ^Format, opts: Options) -> Error {
 	if f == nil {
 		return Bad_Option{"spec"}
 	}
@@ -128,7 +127,7 @@ options_refused :: #force_inline proc "contextless" (f: ^Format, opts: Options) 
 			return nil
 		}
 	case Xml_Options:
-		if len(o.root) == 0 && (f.options == .Xml && o.arrays <= max(Xml_Arrays) || f.options == .Html && o.arrays == .Auto) {
+		if len(o.root) == 0 && !o.allow_mixed && (f.options == .Xml && o.arrays <= max(Xml_Arrays) || f.options == .Html && o.arrays == .Auto) {
 			return nil
 		}
 	case Yaml_Options:
@@ -136,7 +135,7 @@ options_refused :: #force_inline proc "contextless" (f: ^Format, opts: Options) 
 			return nil
 		}
 	case Sheet_Options:
-		if f.options == .Sheet && o.selector <= max(Sheet_Selector) {
+		if f.options == .Sheet && o.selector <= max(Sheet_Selector) && o.flags & {.Freeze_Header, .Auto_Filter, .Auto_Width, .Shared_Strings} == {} {
 			return nil
 		}
 	}
@@ -240,9 +239,11 @@ Sheet_Options :: struct {
 	header_row: u16,            // 1-based worksheet row that holds the header (0 = first row); with `no_header`, rows before it are dropped. Read-only (ignored on writes); capped at 65535 by the `u16` type — the CLI refuses larger values
 	no_header:  bool,           // read/write rows as arrays rather than header-keyed objects
 	all_sheets: bool,           // read all sheets as an object `{sheet_name: [rows...]}` (read-only; refused on writes)
-	flags:      Sheet_Flags,    // read-only hidden-content filters (see `Sheet_Flag`); ignored on writes
+	flags:      Sheet_Flags,    // read/write behavior flags (see `Sheet_Flag`); write-only flags are refused on reads
 	selector:   Sheet_Selector, // how `sheet` is interpreted on reads (0 = `.Sheet`)
 }
+
+#assert(size_of(Caps) == 4)
 
 when size_of(rawptr) == 8 {
 	#assert(size_of(Sheet_Options) == 24 && offset_of(Sheet_Options, header_row) == 16 && offset_of(Sheet_Options, flags) == 20 && offset_of(Sheet_Options, selector) == 21)
@@ -309,36 +310,27 @@ format_reads :: proc "contextless" (
 	$records_scan: proc(r: ^R, demand: ^Demand, out: []Record, docs: []Document, read: Read_Options, allocator: runtime.Allocator) -> int,
 ) -> ^Reads {
 	#assert(offset_of(R, records) == 0)
-	spec_of :: #force_inline proc "contextless" (f: ^Format) -> (Spec, bool) {
+	spec_of :: #force_inline proc "contextless" (f: ^Format) -> (Spec, Error) {
 		if f == nil || f.id < first {
-			return {}, false
+			return {}, Bad_Option{"spec"}
 		}
 		delta := u16(f.id - first)
 		if delta > u16(max(Spec)) {
-			return {}, false
+			return {}, Bad_Option{"spec"}
 		}
-		return Spec(delta), true
+		return Spec(delta), nil
 	}
 	@(static, rodata) reads := Reads {
 		validate = proc(f: ^Format, src: []u8, opts: Options, allocator: runtime.Allocator) -> Error {
-			spec, ok := spec_of(f)
-			if !ok {
-				return Bad_Option{"spec"}
-			}
+			spec := spec_of(f) or_return
 			return validate(src, spec, opts, allocator)
 		},
-		build = proc(f: ^Format, src: []u8, opts: Options, allocator: runtime.Allocator) -> (Document, Error) {
-			spec, ok := spec_of(f)
-			if !ok {
-				return {}, Bad_Option{"spec"}
-			}
+		build = proc(f: ^Format, src: []u8, opts: Options, allocator: runtime.Allocator) -> (doc: Document, err: Error) {
+			spec := spec_of(f) or_return
 			return build(src, spec, opts, allocator)
 		},
-		scan = proc(f: ^Format, src: []u8, demand: ^Demand, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (Document, Error) {
-			spec, ok := spec_of(f)
-			if !ok {
-				return {}, Bad_Option{"spec"}
-			}
+		scan = proc(f: ^Format, src: []u8, demand: ^Demand, read: Read_Options, opts: Options, allocator: runtime.Allocator) -> (doc: Document, err: Error) {
+			spec := spec_of(f) or_return
 			return scan(src, demand, spec, read, opts, allocator)
 		},
 		records = proc(f: ^Format, src: []u8, framing: Framing, opts: Options, path: []Step, allocator: runtime.Allocator) -> (records: ^Records, err: runtime.Allocator_Error) {
@@ -357,11 +349,11 @@ format_reads :: proc "contextless" (
 			if r == nil {
 				return nil, .Out_Of_Memory
 			}
-			if spec, ok := spec_of(f); ok {
+			if spec, serr := spec_of(f); serr == nil {
 				context.allocator = allocator
 				r^ = records_open(src, framing, spec, opts, path)
 			} else {
-				r.err, r.at = Bad_Option{"spec"}, .Done
+				r.err, r.at = serr, .Done
 			}
 			r.reads, r.allocator = &rreads, allocator
 			return r, nil
@@ -387,6 +379,8 @@ Runner :: struct {
 	finish:  proc(data: rawptr),
 }
 
+#assert(size_of(Caps) == 4)
+
 when size_of(rawptr) == 8 {
 	#assert(size_of(Format_Options) == 32)
 	#assert(size_of(Options) == 112)
@@ -404,11 +398,21 @@ Fan_Each :: struct #align(CACHE_LINE) {
 	arg:       rawptr,
 }
 
+// Returns the relaxed worker count and true when `runner` is non-nil with valid callbacks and positive `threads`.
+@(require_results)
+runner_ready :: #force_inline proc "contextless" (runner: ^Runner) -> (threads: int, ok: bool) {
+	if runner == nil || runner.start == nil || runner.finish == nil {
+		return 0, false
+	}
+	threads = intrinsics.atomic_load_explicit(&runner.threads, .Relaxed)
+	return threads, threads > 0
+}
+
 // Runs `task(arg, k)` once for each `k` below `count`, on the calling thread and on the threads of `runner`, each thread
 // claiming the next index while any is left. The calls share the work through `arg`.
 fan_each :: proc(runner: ^Runner, count: int, $task: proc(arg: rawptr, k: int), arg: rawptr) {
-	threads := intrinsics.atomic_load_explicit(&runner.threads, .Relaxed) if runner != nil else 0
-	if count <= 1 || threads <= 0 || runner.start == nil || runner.finish == nil {
+	threads, ok := runner_ready(runner)
+	if !ok || count <= 1 {
 		for k in 0 ..< count {
 			task(arg, k)
 		}
@@ -430,15 +434,10 @@ fan_each :: proc(runner: ^Runner, count: int, $task: proc(arg: rawptr, k: int), 
 	runner.finish(runner.data)
 }
 
-// Runs `task(arg)` on the calling thread and on the threads of `runner`, and returns once every call has. The calls
-// share the work through `arg`, as only the caller's call is certain to run.
-fan :: proc(runner: ^Runner, task: proc(arg: rawptr), arg: rawptr) {
-	threads := intrinsics.atomic_load_explicit(&runner.threads, .Relaxed) if runner != nil else 0
-	if threads <= 0 || runner.start == nil || runner.finish == nil {
-		task(arg)
-		return
+// Fans `count` indexed iterations of typed `task` over `runner`, passing `job` without per-site rawptr wrappers.
+fan_job :: #force_inline proc(runner: ^Runner, count: int, job: ^$J, $task: proc(j: ^J, k: int)) {
+	run :: proc(arg: rawptr, k: int) {
+		task((^J)(arg), k)
 	}
-	runner.start(runner.data, threads, task, arg)
-	task(arg)
-	runner.finish(runner.data)
+	fan_each(runner, count, run, job)
 }

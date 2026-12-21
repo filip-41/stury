@@ -21,7 +21,7 @@ Eval_Options :: struct {
 	fold:       bool,          // ASCII case-folding + unprefixed XHTML match (HTML5)
 	namespaces: []Ns_Binding,  // runtime prefix -> URI bindings (override `prog.namespaces`)
 	vars:       []Var_Binding, // optional `$var` bindings
-	budget:     tape.Budget,   // `budget.steps` (0 => DEFAULT_MAX_STEPS), `budget.depth`, `budget.nodes`
+	budget:     tape.Budget,   // `budget.steps` (0 => tape.DEFAULT_MAX_STEPS), `budget.depth`, `budget.nodes`
 	cancel:     ^u32,          // optional atomic cancellation flag
 }
 
@@ -975,7 +975,7 @@ eval_root :: proc(
 		return {}, {}, build_steps, .Failed, "empty document", false
 	}
 
-	max_steps := eff_opts.budget.steps if eff_opts.budget.steps > 0 else DEFAULT_MAX_STEPS
+	max_steps := eff_opts.budget.steps if eff_opts.budget.steps > 0 else tape.DEFAULT_MAX_STEPS
 	if build_steps >= max_steps {
 		destroy_tree(&built_tree)
 		return {}, {}, build_steps, .Exceeded, "XPath step budget exceeded", false
@@ -1052,7 +1052,7 @@ eval_with_steps :: proc(
 	defer destroy_tree(&tree)
 	defer destroy_val(&val, alloc)
 
-	max_steps := opts.budget.steps if opts.budget.steps > 0 else DEFAULT_MAX_STEPS
+	max_steps := opts.budget.steps if opts.budget.steps > 0 else tape.DEFAULT_MAX_STEPS
 	if val.kind == .Node_Set {
 		for nid in val.nodes {
 			if used >= max_steps { return .Exceeded, "XPath step budget exceeded", used }

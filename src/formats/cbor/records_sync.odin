@@ -1,7 +1,6 @@
 package cbor
 
 import "stury:lib/base/kernel"
-import "stury:lib/codec/binary"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
@@ -348,7 +347,7 @@ concat_plan_window :: proc(r: ^tape.Records, cap: int, chunks: []tape.Record_Chu
 		avg = max(pos / r.index, 1)
 	}
 	rem := n - pos
-	win_end, _ := binary.concat_window_end(pos, n, r.index, avg, cap)
+	win_end, _ := build.window_end(pos, n, r.index, avg, cap, 8, 3)
 
 	Raw_Part :: struct {
 		lo, hi: u64,

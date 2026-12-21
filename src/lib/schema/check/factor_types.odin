@@ -52,7 +52,6 @@ Factor_Op :: struct {
 	kind:    Factor_Op_Kind,
 	bit:     u8,
 	is_enum: bool,
-	is_dep:  bool,
 	first:   i16,
 	count:   i16,
 	else_op: i16,
@@ -111,7 +110,6 @@ Part_Meta :: struct {
 	fail_leaf:  i32,
 	const_kind: Part_Const_Kind,
 	uneval_kw:  string,
-	no_emit:    bool,
 }
 
 @(private)
@@ -122,31 +120,31 @@ Factored_Err_Kind :: enum u8 {
 
 @(private)
 Factored_Err :: struct {
-	kind:         Factored_Err_Kind,
 	no_emit_mask: u64,
-	err_kind:     Error_Kind,
 	at:           u64,
+	elem_idx:     u64,
 	keyword:      string,
 	expected:     string,
 	member_name:  string,
-	member_owned: bool,
-	elem_idx:     u64,
-	has_member:   bool,
-	sites:        []Member_Site,
-	part:         u8,
 	extra_kw:     string,
-	choice_from:  int,
-	choice_to:    int,
-	base_kw_len:  int,
+	sites:        []Member_Site,
+	choice_from:  i32,
+	choice_to:    i32,
+	base_kw_len:  i32,
+	kind:         Factored_Err_Kind,
+	err_kind:     Error_Kind,
+	member_owned: bool,
+	has_member:   bool,
+	part:         u8,
 }
 
 @(private)
 Seen_Member_Pos :: struct {
 	name:       string,
-	name_owned: bool,
 	val_at:     u64,
 	member_idx: i32,
 	cls:        u8,
+	name_owned: bool,
 }
 
 @(private)
@@ -182,19 +180,28 @@ Factor_Closing :: struct {
 }
 
 @(private)
+Factor_Contains :: struct {
+	min_contains: u64,
+	max_contains: u64,
+	record:       i32,
+	evals:        bool,
+	part:         u8,
+}
+
+@(private)
 Uneval_Fail :: struct {
-	closing_idx:  u16,
-	is_choice:    bool,
-	member_owned: bool,
 	evals:        u64,
 	elem_idx:     u64,
 	at:           u64,
+	fails:        rules.Failures,
 	member_name:  string,
 	leaf:         i32,
-	fails:        rules.Failures,
-	choice_from:  int,
-	choice_to:    int,
-	base_kw_len:  int,
+	choice_from:  i32,
+	choice_to:    i32,
+	base_kw_len:  i32,
+	closing_idx:  u16,
+	is_choice:    bool,
+	member_owned: bool,
 }
 
 @(private)
@@ -222,10 +229,11 @@ Factor_Keys :: struct {
 // check without `arm_errors` names from the circuit each failed part outside a choice and each failed choice once.
 @(private)
 Factor :: struct {
-	n:                   u8,
 	block:               i32,
 	members:             i32,
-	ops:                 []Factor_Op,
+	spine_leaf:          i32,
+	attrs:               i32,   // 1 + record index of compiled XML attribute object block, 0 for none
+	cm:                  i32,   // 1 + content model index into `Plan.content_models`, 0 for none
 	monotone:            bool,
 	direct_errors:       bool,
 	uneval_false:        bool,
@@ -233,7 +241,7 @@ Factor :: struct {
 	has_schema_closings: bool,
 	need_key_name:       bool,
 	has_replay_op:       bool,
-	spine_leaf:          i32,
+	ops:                 []Factor_Op,
 	patterns:            []^regex.Regex,
 	class0:              ^Factor_Member,
 	classes:             []^Factor_Member,
@@ -252,16 +260,15 @@ Factor :: struct {
 	presence_mask:       u64,   // union of presence member bits, set only when `members <= 64`
 	req_parts:           []u64, // per-member required part masks indexed by member, nil unless `members <= 64`
 	pres_parts:          []u64, // per-member presence part masks indexed by member, nil unless `members <= 64`
-	attrs:               i32,   // 1 + record index of compiled XML attribute object block, 0 for none
-	cm:                  i32, // 1 + content model index into `Plan.content_models`, 0 for none
 	arr:                 ^Factor_Array,
 }
 
 @(private)
 Factored_Extra :: struct {
-	unknown_hi:   [3]u64,
-	has_unk_hi:   bool,
-	uneval_fails: [dynamic]Uneval_Fail,
+	unknown_hi:      [3]u64,
+	uneval_err_seen: u64,
+	has_unk_hi:      bool,
+	uneval_fails:    [dynamic]Uneval_Fail,
 }
 
 @(private)
@@ -292,7 +299,7 @@ Factored_Open :: struct {
 	extra:               ^Factored_Extra,
 	err_entries:         [dynamic]Factored_Err,
 	seen_pos:            [dynamic]Seen_Member_Pos,
-	choice_sink:         Sink,
+	choice_sink:         ^Sink,
 	choice_no_member:    [dynamic]bool,
 	doc_node:            tape.Node_Index,
 	active_choice:       i32,
@@ -330,7 +337,7 @@ Factor_Build :: struct {
 	pat_re:       [dynamic]^regex.Regex,
 	closings:     [dynamic]Factor_Closing,
 	presence:     [dynamic]Presence_Build,
-	contains:     [dynamic]Contains_Build,
+	contains:     [dynamic]Factor_Contains,
 	root_attrs:   i32,
 	root_cm:      i32,
 	spine_unique: bool,
@@ -339,45 +346,36 @@ Factor_Build :: struct {
 
 @(private)
 Part_Info :: struct {
+	min_members:   u64,
+	max_members:   u64,
+	site:          []tape.Step,
+	uneval_kw:     string,
+	const_vals:    []rules.Member_Value,
+	const_arr:     []rules.Value,
+	presence_name: string,
 	obj:           i32,
 	arr:           i32,
 	scope:         i32,
-	site:          []tape.Step,
 	fail_leaf:     i32,
-	const_kind:    Part_Const_Kind,
-	uneval_kw:     string,
-	min_members:   u64,
-	max_members:   u64,
-	eval_all:      bool,
-	add_false:     bool,
-	add_uneval:    bool,
 	add_node:      rules.Node_Index,
 	keys_node:     rules.Node_Index,
 	keys_scope:    i32,
+	const_kind:    Part_Const_Kind,
+	eval_all:      bool,
+	add_false:     bool,
+	add_uneval:    bool,
 	keys_holds:    bool,
 	no_eval:       bool,
 	is_const:      bool,
-	const_vals:    []rules.Member_Value,
-	const_arr:     []rules.Value,
 	unique_items:  bool,
 	is_contains:   bool,
 	is_presence:   bool,
-	presence_name: string,
 }
 
 @(private)
 Presence_Build :: struct {
 	name: string,
 	part: u8,
-}
-
-@(private)
-Contains_Build :: struct {
-	record: i32,
-	min_c:  u64,
-	max_c:  u64,
-	evals:  bool,
-	part:   u8,
 }
 
 @(private)

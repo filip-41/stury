@@ -6,6 +6,7 @@ import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "stury:lib/base/spell"
 
 // CI reporting (`--report json|sarif|github|gitlab|junit`).
 
@@ -377,10 +378,9 @@ ci_compute_fingerprint :: proc(f: CI_Finding, buf: ^[64]u8) -> string {
 	sha2.update(&ctx, transmute([]u8)detail)
 	digest: [sha2.DIGEST_SIZE_256]u8
 	sha2.final(&ctx, digest[:])
-	hex := "0123456789abcdef"
 	for b, i in digest {
-		buf[i * 2] = hex[b >> 4]
-		buf[i * 2 + 1] = hex[b & 0x0f]
+		buf[i * 2] = spell.HEX_LOWER[b >> 4]
+		buf[i * 2 + 1] = spell.HEX_LOWER[b & 0x0f]
 	}
 	return string(buf[:])
 }

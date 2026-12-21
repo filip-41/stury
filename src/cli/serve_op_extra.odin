@@ -7,6 +7,7 @@ import "core:strings"
 import "core:sync"
 import "stury:engine"
 import "stury:lang/jq"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:stury"
@@ -155,7 +156,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 				if ep != .Found { break }
 				ps, pok := serve_field_str(doc, elem, "ignore_paths[]", w, id_raw, alloc)
 				if !pok { return }
-				if st := check_rfc6901_ptr(ps); st != .Ok {
+				if st := spell.pointer_check(ps, allow_empty = false); st != .None {
 					serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, "invalid JSON Pointer %q in ignore_paths", ps)
 					delete(ps, alloc)
 					return
@@ -299,7 +300,8 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	for c in res.changes {
 		if len(ignore_paths) > 0 {
 			strings.builder_reset(&ptr_sb)
-			ptr := steps_to_rfc6901_ptr(&ptr_sb, c.path)
+			_ = tape.append_pointer(&ptr_sb.buf, c.path)
+			ptr := strings.to_string(ptr_sb)
 			if model.redact_pointer_matches(ptr, ignore_paths[:]) { continue }
 		}
 		if count > 0 { strings.write_byte(&items_sb, ',') }

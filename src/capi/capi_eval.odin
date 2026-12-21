@@ -4,7 +4,6 @@ import "base:runtime"
 import "core:c"
 import "core:strings"
 import "stury:engine"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import ops_diff "stury:lib/ops/diff"
 import "stury:lib/query"
@@ -227,32 +226,7 @@ where_mem_ok :: #force_inline proc "contextless" (limit, used, add: u64) -> bool
 @(private = "file")
 format_node_path_pointer :: proc(dst: ^[dynamic]u8, p: ^tape.Node_Path, max_bytes := u64(0)) -> (exceeded: bool, err: runtime.Allocator_Error) {
 	clear(dst)
-	for seg in p.segs {
-		switch seg.kind {
-		case .Index:
-			if max_bytes > 0 && !where_mem_ok(max_bytes, u64(len(dst)), 1 + 20) { return true, nil }
-			engine.jb_byte(dst, '/') or_return
-			engine.jb_i64(dst, i64(seg.index)) or_return
-		case .Key, .Text:
-			key := tape.node_path_seg_key(p, seg)
-			grouped := p.same_keys_grouped && seg.same_key_total > 1 && seg.same_key_index > 0
-			if max_bytes > 0 {
-				need := 1 + u64(spell.token_escaped_len(key)) + (21 if grouped else 0)
-				if !where_mem_ok(max_bytes, u64(len(dst)), need) { return true, nil }
-			}
-			tape.append_pointer_seg(dst, key) or_return
-			if grouped {
-				engine.jb_byte(dst, '/') or_return
-				engine.jb_i64(dst, i64(seg.same_key_index - 1)) or_return
-			}
-		case .Attribute:
-			key := tape.node_path_seg_key(p, seg)
-			if max_bytes > 0 && !where_mem_ok(max_bytes, u64(len(dst)), 2 + u64(spell.token_escaped_len(key))) { return true, nil }
-			engine.jb_str(dst, "/@") or_return
-			tape.append_pointer_token(dst, key) or_return
-		}
-	}
-	return false, nil
+	return tape.append_node_path_pointer(dst, p, max_bytes)
 }
 
 @(private = "file")

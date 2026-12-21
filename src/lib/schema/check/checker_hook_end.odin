@@ -10,7 +10,7 @@ import "stury:lib/schema/rules"
 // what a walk with `.Skips` would not have given it.
 refusing_hook :: #force_inline proc "contextless" (h: ^Refusing_Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
 	if t.role > .Key {
-		if h.checker.xml_active && h.nest == .None && t.role == .Attribute { return on_xml_attr(&h.checker, s, t) }
+		if h.checker.xml_active && h.skip.mode == .None && t.role == .Attribute { return on_xml_attr(&h.checker, s, t) }
 		return s, .Next
 	}
 	if h.checker.dups == .Refuse {
@@ -18,63 +18,23 @@ refusing_hook :: #force_inline proc "contextless" (h: ^Refusing_Checker, s: hook
 		hook.open_keys_token(k, t)
 		if k.refused != nil { return s, .Stop }
 		if h.spent || k.repeat != hook.NO_REPEAT {
-			if !h.spent { h.spent, h.held = true, s }
+			if !h.spent { h.spent = true }
 			return {s.a, u64(uintptr(&DEAD_RECORD)), s.c}, .Next
 		}
 	}
-	if h.nest != .None && refusing_withheld(h, t) { return s, .Next }
+	if h.skip.mode != .None && hook.skip_gate_withheld(&h.skip, t) { return s, .Next }
 	out, act := checker_step(&h.checker, s, t)
 	if h.checker.fatal != .None { return out, .Stop }
-	opens := t.role == .Value && (t.kind == .Array || t.kind == .Object)
 	#partial switch act {
 	case .Stop:
 		if h.checker.dups != .Refuse { return out, .Stop }
-		h.spent, h.held = true, out
+		h.spent = true
 		return {out.a, u64(uintptr(&DEAD_RECORD)), out.c}, .Next
-	case .Skip:
-		if opens {
-			h.nest, h.nest_open = .Skip, 0
-		} else if t.role == .Key {
-			h.nest, h.nest_open = .Pass, 0
-		}
-		return out, .Next
-	case .Rest:
-		if opens { h.nest = .Rest }
+	case .Skip, .Rest:
+		hook.skip_gate_record(&h.skip, act, t)
 		return out, .Next
 	}
 	return out, act
-}
-
-// Whether `t` lies in what the checker skipped: a skipped container's inner tokens, the whole value of a skipped key,
-// or everything after a container it skipped to the end. A skipped container's `.End` still reaches the checker.
-@(private = "file")
-refusing_withheld :: proc "contextless" (h: ^Refusing_Checker, t: tape.Token) -> bool {
-	opens := t.role == .Value && (t.kind == .Array || t.kind == .Object)
-	switch h.nest {
-	case .None:
-		return false
-	case .Rest:
-		return true
-	case .Pass:
-		if t.kind == .End {
-			h.nest_open -= 1
-		} else if opens {
-			h.nest_open += 1
-		}
-		if h.nest_open == 0 { h.nest = .None }
-		return true
-	case .Skip:
-		if t.kind != .End {
-			if opens { h.nest_open += 1 }
-			return true
-		}
-		if h.nest_open > 0 {
-			h.nest_open -= 1
-			return true
-		}
-		h.nest = .None
-	}
-	return false
 }
 
 // The walk `check_stream` makes after a check stopped under `.Last` with objects open. Only a repeated key of a container
@@ -117,9 +77,19 @@ repeat_probe_step :: proc "contextless" (h: ^Checker, p: ^Repeat_Probe, s: hook.
 }
 
 @(private)
-finish_choice_close_ctx :: #force_no_inline proc "contextless" (h: ^Checker, f: ^Frame, s: hook.Regs, choice_failed: bool) -> (hook.Regs, hook.Action) #no_bounds_check {
-	context = h.ctx^
-	return finish_choice_close(h, f, s, choice_failed)
+release_frame_scratch :: #force_inline proc(h: ^Checker, f: ^Frame) {
+	if .Key_Owned in f.flags {
+		delete(f.key_name, h.scratch)
+		f.flags -= {.Key_Owned}
+	}
+	if len(f.seen_wide) > 0 {
+		delete(f.seen_wide, h.scratch)
+		f.seen_wide = nil
+	}
+	if .Has_Tracker in f.flags {
+		close_tracker(h)
+		f.flags -= {.Has_Tracker}
+	}
 }
 
 @(private, cold)
@@ -128,7 +98,7 @@ on_end_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 	s := s
 	if .Is_Group_Array in h.frames[h.sp - 1].flags {
 		act: hook.Action
-		s, act = close_group_array(h, s, t.lo)
+		s, act = close_group_array(h, s)
 		if act == .Stop || h.fatal != .None { return s, .Stop }
 		if h.sp == 0 { return s, .Next }
 	}
@@ -140,16 +110,8 @@ on_end_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 			return out_s, out_act
 		}
 	}
-	if .Key_Owned in f.flags {
-		delete(f.key_name, h.scratch)
-		f.flags -= {.Key_Owned}
-	}
-	defer if len(f.seen_wide) > 0 {
-		delete(f.seen_wide, h.scratch)
-		f.seen_wide = nil
-	}
-	if .Has_Tracker in f.flags { close_tracker(h) }
 	if .Is_Factored in f.flags {
+		release_frame_scratch(h, f)
 		if .Is_Choice in f.flags { h.choice_depth -= 1 }
 		closing_fo := factored_at(h, h.nf - 1)
 		closing_factor, inner_cnt := closing_fo.factor, closing_fo.seen_count
@@ -165,25 +127,17 @@ on_end_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 			orig_owner := inst_owner if inst_owner != owner else nil
 			if fo_doc != nil {
 				emitted = replay_factored(h, owner, inst_owner, orig_owner, fo_doc, fo_doc_node, 0, 0)
-			} else if h.subwalk_fn != nil && t.lo < u64(len(h.src)) && t.lo >= open_at {
-				emitted = replay_factored(h, owner, inst_owner, orig_owner, nil, 0, open_at, t.lo + 1)
+			} else if close_end := t.lo + u64(t.n); h.subwalk_fn != nil && close_end <= u64(len(h.src)) && close_end > open_at {
+				emitted = replay_factored(h, owner, inst_owner, orig_owner, nil, 0, open_at, close_end)
 			}
 			if h.fatal != .None { return s, .Stop }
-			if h.need_reread {
+			if h.need_reread || (!emitted && (h.sink != nil || h.parent == nil)) {
 				if h.xml_active && h.plan.has_xml_ids { xml_staged_rollback_to_sp(h, h.sp) }
 				if .Is_Choice in f.flags && h.nf > 0 {
 					outer_fo := factored_at(h, h.nf - 1)
 					choice_sink_restore_fo(h, outer_fo, outer_fo.saved_quiet)
 				}
-				return s, .Stop
-			}
-			if !emitted && (h.sink != nil || h.parent == nil) {
-				if h.xml_active && h.plan.has_xml_ids { xml_staged_rollback_to_sp(h, h.sp) }
-				if .Is_Choice in f.flags && h.nf > 0 {
-					outer_fo := factored_at(h, h.nf - 1)
-					choice_sink_restore_fo(h, outer_fo, outer_fo.saved_quiet)
-				}
-				h.need_reread, h.reread_runs = true, true
+				if !h.need_reread { h.need_reread, h.reread_runs = true, true }
 				return s, .Stop
 			}
 		}
@@ -201,10 +155,6 @@ on_end_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 		}
 		if !passed {
 			h.failed = true
-			if !emitted && h.sink != nil && !h.quiet {
-				h.need_reread, h.reread_runs = true, true
-				return s, .Stop
-			}
 			if !emitted {
 				err_owner, alt_site := resolve_err_owner(h, owner, f.parent_b, .Is_Choice in f.flags)
 				if arr_uniq_fail {
@@ -216,14 +166,36 @@ on_end_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 			}
 			if can_stop_early(h) { return s, .Stop }
 		}
-		return after_value(h, {s.a, f.parent_b, s.c}), .Next
+		return after_value({s.a, f.parent_b, s.c}), .Next
+	}
+	if .Key_Owned in f.flags {
+		delete(f.key_name, h.scratch)
+		f.flags -= {.Key_Owned}
+	}
+	if .Has_Tracker in f.flags {
+		close_tracker(h)
+		f.flags -= {.Has_Tracker}
 	}
 	if .Is_Object in f.flags && .In_Seq in f.flags && !flush_sequential(h, f, s.b) { return s, .Stop }
-	return on_end_settle_cold(h, f, s, t)
+	return on_end_settle_cold(h, f, s)
+}
+
+@(private = "file")
+judge_array_count :: #force_inline proc(h: ^Checker, f: ^Frame, owner: ^Record, err_owner: ^Record, alt_site: []tape.Step, emit_here: bool) -> (failed, stop: bool) {
+	if owner.rule_set == 0 { return false, false }
+	l := &h.plan.leaves[owner.rule_set - 1]
+	fails := rules.judge_count(f.count, l.min_items, l.max_items)
+	if fails == {} { return false, false }
+	if emit_here {
+		emit_leaf_failures(h, l, fails, f.open_at, err_owner, false, alt_site)
+		h.failed = true
+		if .Is_Choice not_in f.flags && can_stop_early(h) { return true, true }
+	}
+	return true, false
 }
 
 @(private)
-on_end_settle_cold :: #force_no_inline proc "contextless" (h: ^Checker, f: ^Frame, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
+on_end_settle_cold :: #force_no_inline proc "contextless" (h: ^Checker, f: ^Frame, s: hook.Regs) -> (hook.Regs, hook.Action) #no_bounds_check {
 	context = h.ctx^
 	defer if len(f.seen_wide) > 0 {
 		delete(f.seen_wide, h.scratch)
@@ -248,65 +220,67 @@ on_end_settle_cold :: #force_no_inline proc "contextless" (h: ^Checker, f: ^Fram
 		}
 		if .Required in owner.flags {
 			m := &h.plan.meta[owner.meta]
-			check_missing :: proc(h: ^Checker, f: ^Frame, m: ^Meta, idx: i32, kw: string, err_owner: ^Record, alt_site: []tape.Step, emit_here: bool, choice_failed: ^bool) -> bool {
-				if frame_is_seen(f, idx) { return false }
-				choice_failed^ = true
-				if emit_here {
-					emit_or_first(h, .Missing_Field, f.open_at, kw, h.plan.meta[m.block + idx].name, err_owner, alt_site = alt_site)
-					h.failed = true
-					return .Is_Choice not_in f.flags && can_stop_early(h)
-				}
-				return false
-			}
-			if m.members > 0 && (m.members > 64 || (f.seen_mask & m.required_mask) != m.required_mask) {
-				for req_idx in h.plan.meta[m.block + m.members].required {
-					if check_missing(h, f, m, req_idx, "required", err_owner, alt_site, emit_here, &choice_failed) {
-						return s, .Stop
-					}
-				}
-			}
-			if .Has_Deps in owner.fast_flags {
-				for req in h.plan.uses[owner.meta].requires {
-					if frame_is_seen(f, req.trigger) {
-						for want_idx in req.wants {
-							if check_missing(h, f, m, want_idx, req.keyword, err_owner, alt_site, emit_here, &choice_failed) {
-								return s, .Stop
-							}
-						}
-					}
-				}
+			need_req := m.members > 0 && (m.members > 64 || (f.seen_mask & m.required_mask) != m.required_mask)
+			if need_req || .Has_Deps in owner.fast_flags {
+				is_choice := .Is_Choice in f.flags
+				failed, stop := check_object_required(h, f, owner, err_owner, f.open_at, alt_site, emit_here, !is_choice && can_stop_early(h))
+				if failed { choice_failed = true }
+				if stop { return s, .Stop }
 			}
 		}
 		if h.failed && .Is_Choice not_in f.flags && can_stop_early(h) { return s, .Stop }
-	} else if .Pure_Array not_in owner.fast_flags && owner.rule_set > 0 {
-		l := &h.plan.leaves[owner.rule_set - 1]
-		if fails := rules.judge_count(f.count, l.min_items, l.max_items); fails != {} {
-			choice_failed = true
-			if emit_here {
-				emit_leaf_failures(h, l, fails, f.open_at, err_owner, false, alt_site)
-				h.failed = true
-				if .Is_Choice not_in f.flags && can_stop_early(h) { return s, .Stop }
+	} else if .Pure_Array not_in owner.fast_flags {
+		failed, stop := judge_array_count(h, f, owner, err_owner, alt_site, emit_here)
+		if failed { choice_failed = true }
+		if stop { return s, .Stop }
+	}
+	if .Is_Choice in f.flags && h.nf > 0 { return finish_choice_close(h, f, s, choice_failed) }
+	return after_value({s.a, f.parent_b, s.c}), .Next
+}
+
+@(private)
+check_object_required :: #force_no_inline proc(h: ^Checker, f: ^Frame, owner, err_owner: ^Record, at: u64, alt_site: []tape.Step, emit_here, stop_on_fail: bool) -> (failed: bool, stop: bool) {
+	m := &h.plan.meta[owner.meta]
+	check_missing :: proc(h: ^Checker, f: ^Frame, m: ^Meta, idx: i32, kw: string, err_owner: ^Record, at: u64, alt_site: []tape.Step, emit_here, stop_on_fail: bool, failed: ^bool) -> bool {
+		if frame_is_seen(f, idx) { return false }
+		failed^ = true
+		if emit_here {
+			emit_or_first(h, .Missing_Field, at, kw, h.plan.meta[m.block + idx].name, err_owner, alt_site = alt_site)
+			h.failed = true
+			return stop_on_fail
+		}
+		return false
+	}
+	if m.members > 0 && (m.members > 64 || (f.seen_mask & m.required_mask) != m.required_mask) {
+		for req_idx in h.plan.meta[m.block + m.members].required {
+			if check_missing(h, f, m, req_idx, "required", err_owner, at, alt_site, emit_here, stop_on_fail, &failed) {
+				return true, true
 			}
 		}
 	}
-	if .Is_Choice in f.flags && h.nf > 0 { return finish_choice_close(h, f, s, choice_failed) }
-	return after_value(h, {s.a, f.parent_b, s.c}), .Next
+	if .Has_Deps in owner.fast_flags {
+		for req in h.plan.uses[owner.meta].requires {
+			if frame_is_seen(f, req.trigger) {
+				for want_idx in req.wants {
+					if check_missing(h, f, m, want_idx, req.keyword, err_owner, at, alt_site, emit_here, stop_on_fail, &failed) {
+						return true, true
+					}
+				}
+			}
+		}
+	}
+	return failed, false
 }
 
 @(private = "file")
 record_choice_span :: proc(h: ^Checker, outer_fo: ^Factored_Open) {
 	if !outer_fo.collect_errors || outer_fo.active_member == nil || outer_fo.active_choice < 0 { return }
-	if end := len(outer_fo.choice_sink.entries); end > int(outer_fo.choice_mark) {
-		factored_buf_err(h, outer_fo, Factored_Err{
-			kind = .Choice_Span, no_emit_mask = outer_fo.factor.no_emit_mask,
-			choice_from = int(outer_fo.choice_mark), choice_to = end, base_kw_len = int(outer_fo.choice_base_kw),
-			sites = outer_fo.active_member.choices[outer_fo.active_choice].sites,
-		})
-	}
+	finish_choice_span(h, outer_fo, int(outer_fo.choice_mark), int(outer_fo.choice_base_kw), outer_fo.active_member.choices[outer_fo.active_choice].sites, true, nil)
 }
 
-@(private = "file")
-finish_choice_close :: proc(h: ^Checker, f: ^Frame, s: hook.Regs, choice_failed: bool) -> (hook.Regs, hook.Action) #no_bounds_check {
+@(private)
+finish_choice_close :: #force_no_inline proc "contextless" (h: ^Checker, f: ^Frame, s: hook.Regs, choice_failed: bool) -> (hook.Regs, hook.Action) #no_bounds_check {
+	context = h.ctx^
 	// Only the count is read past a choice close, so the run is counted without marking a seen set on the popped frame.
 	if .Is_Object in f.flags && .In_Seq in f.flags {
 		start, end, _ := sequential_run(h, f, s.b)
@@ -333,7 +307,7 @@ settle_closing_choice :: #force_no_inline proc(h: ^Checker, fo: ^Factored_Open, 
 	if failed {
 		fm_evals := fo.active_member.evals if fo.active_member != nil else u64(0)
 		cur_key, cur_owned, elem_idx := value_place(h, fo)
-		end := len(fo.choice_sink.entries) if fo.choice_sink.arena_ready else 0
+		end := len(fo.choice_sink.entries) if fo.choice_sink != nil else 0
 		record_uneval_choice_fail(h, fo, ci, fm_evals, elem_idx, cur_key, cur_owned, int(fo.choice_mark), end, int(fo.choice_base_kw))
 	}
 	if fo.collect_errors || fo.choice_sink_entered {
@@ -417,23 +391,14 @@ open_group_array :: proc(h: ^Checker, s: hook.Regs, at: u64, r: ^Record, key_nam
 }
 
 @(private)
-close_group_array :: proc(h: ^Checker, s: hook.Regs, at: u64) -> (hook.Regs, hook.Action) #no_bounds_check {
+close_group_array :: proc(h: ^Checker, s: hook.Regs) -> (hook.Regs, hook.Action) #no_bounds_check {
 	h.sp -= 1
 	f := &h.frames[h.sp]
-	if .Has_Xml_Ns in f.flags { xml_pop_ns(h) }
 	if .Xml_Check in f.flags { xml_clear_pending_attrs(h) }
 	if .Key_Owned in f.flags {
 		delete(f.key_name, h.scratch)
 		f.flags -= {.Key_Owned}
 	}
-	owner := f.owner
-	if owner.rule_set > 0 {
-		l := &h.plan.leaves[owner.rule_set - 1]
-		if fails := rules.judge_count(f.count, l.min_items, l.max_items); fails != {} {
-			emit_leaf_failures(h, l, fails, f.open_at, owner, false)
-			h.failed = true
-			if can_stop_early(h) { return s, .Stop }
-		}
-	}
-	return after_value(h, {s.a, f.parent_b, s.c}), .Next
+	if _, stop := judge_array_count(h, f, f.owner, f.owner, nil, true); stop { return s, .Stop }
+	return after_value({s.a, f.parent_b, s.c}), .Next
 }

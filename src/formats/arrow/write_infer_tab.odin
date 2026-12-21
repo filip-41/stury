@@ -61,7 +61,9 @@ infer_uniform_tabular_col :: proc(
 		has_dates := .Dates in doc.flags
 		dst.kind, dst.seen = .Utf8, true
 		if has_dates {
-			dst.date_kind, _ = ops_write.columnar_node_date_kind(doc, at, key_scratch)
+			dk, _, derr := ops_write.columnar_node_date_kind(doc, at, key_scratch)
+			if derr != nil { return derr }
+			dst.date_kind = dk
 		}
 		at += stride
 		k += 1
@@ -69,7 +71,8 @@ infer_uniform_tabular_col :: proc(
 			tk := nodes[at].kind
 			if tk == .String || tk == .Plain {
 				if has_dates && dst.date_kind != .None {
-					dk, _ := ops_write.columnar_node_date_kind(doc, at, key_scratch)
+					dk, _, derr := ops_write.columnar_node_date_kind(doc, at, key_scratch)
+					if derr != nil { return derr }
 					if dk != dst.date_kind {
 						dst.date_kind = .None
 					}

@@ -68,21 +68,73 @@ seam_part_walk :: proc(src: []u8, parts: []build.Part, k: int, seg: ^build.Segme
 		return .Arr_Sep_Or_End
 	}
 
+	scan_inline_comment :: proc(src: []u8, pos: ^u64, end: u64, seg: ^build.Segment, p: ^build.Part) -> bool {
+		if pos^ + 1 >= end || src[pos^] != '/' || src[pos^ + 1] != '/' {
+			return false
+		}
+		pos^ += 2
+		lo := pos^
+		for pos^ < end && src[pos^] != '\n' {
+			pos^ += 1
+		}
+		if !emit(seg, {lo = lo, n = u32(pos^ - lo), kind = .Plain, role = .Comment_Inline}) {
+			p.err = seg.b.err
+		}
+		return true
+	}
+
+	close_container :: proc(pos: ^u64, sp: ^int, stack: []tape.Kind, seg: ^build.Segment, p: ^build.Part) -> (Seam_Expect, bool) {
+		close_lo := pos^
+		pos^ += 1
+		sp^ -= 1
+		if !emit(seg, {lo = close_lo, n = 1, kind = .End, role = .Value}) {
+			p.err = seg.b.err
+			return .Done, false
+		}
+		return after_value(stack, sp^, pos^, p), true
+	}
+
+	scan_quoted :: proc(src: []u8, pos: ^u64, end: u64, role: tape.Role, last: bool, p: ^build.Part) -> (tape.Token, bool) {
+		pos^ += 1
+		lo := pos^
+		for pos^ < end && src[pos^] != '"' {
+			pos^ += 1
+		}
+		if pos^ >= end {
+			p.err = tape.Fault{at = end, rules = &MOCK_RULES, kind = .Truncated}
+			if !last {
+				build.part_cut_short(p)
+			}
+			return {}, false
+		}
+		tok := tape.Token{lo = lo, n = u32(pos^ - lo), kind = .String, role = role, spelling = tape.SPELLING_QUOTED}
+		pos^ += 1
+		return tok, true
+	}
+
+	match_lit :: proc(src: []u8, pos: ^u64, end: u64, lit: string, kind: tape.Kind, stack: []tape.Kind, sp: int, seg: ^build.Segment, p: ^build.Part) -> (Seam_Expect, bool) {
+		n := u64(len(lit))
+		if pos^ + n > end || string(src[pos^:pos^ + n]) != lit {
+			p.err = tape.Fault{at = pos^, rules = &MOCK_RULES, kind = .Bad_Char}
+			return .Done, false
+		}
+		tok := tape.Token{lo = pos^, n = u32(n), kind = kind, role = .Value}
+		pos^ += n
+		exp := after_value(stack, sp, pos^, p)
+		if !emit(seg, tok) {
+			p.err = seg.b.err
+			return .Done, false
+		}
+		return exp, true
+	}
+
 	// Inline comment right at the start of a seam belongs to the value completed before the seam (`s.before`).
 	if sp > 0 {
 		for pos < end && (src[pos] == ' ' || src[pos] == '\t') {
 			pos += 1
 		}
-		if pos + 1 < end && src[pos] == '/' && src[pos + 1] == '/' {
-			pos += 2
-			lo := pos
-			for pos < end && src[pos] != '\n' {
-				pos += 1
-			}
-			if !emit(seg, {lo = lo, n = u32(pos - lo), kind = .Plain, role = .Comment_Inline}) {
-				p.err = seg.b.err
-				return
-			}
+		if scan_inline_comment(src, &pos, end, seg, p) && p.err != nil {
+			return
 		}
 	}
 
@@ -117,14 +169,8 @@ seam_part_walk :: proc(src: []u8, parts: []build.Part, k: int, seg: ^build.Segme
 				}
 				continue
 			}
-			if c == '/' && pos + 1 < end && src[pos + 1] == '/' {
-				pos += 2
-				lo := pos
-				for pos < end && src[pos] != '\n' {
-					pos += 1
-				}
-				if !emit(seg, {lo = lo, n = u32(pos - lo), kind = .Plain, role = .Comment_Inline}) {
-					p.err = seg.b.err
+			if scan_inline_comment(src, &pos, end, seg, p) {
+				if p.err != nil {
 					return
 				}
 				continue
@@ -187,34 +233,20 @@ seam_part_walk :: proc(src: []u8, parts: []build.Part, k: int, seg: ^build.Segme
 		switch expect {
 		case .Key_Or_End:
 			if c == '}' {
-				close_lo := pos
-				pos += 1
-				sp -= 1
-				if !emit(seg, {lo = close_lo, n = 1, kind = .End, role = .Value}) {
-					p.err = seg.b.err
+				ok: bool
+				if expect, ok = close_container(&pos, &sp, stack[:], seg, p); !ok {
 					return
 				}
-				expect = after_value(stack[:], sp, pos, p)
 				continue
 			}
 			if c != '"' {
 				p.err = tape.Fault{at = pos, rules = &MOCK_RULES, kind = .Bad_Char}
 				return
 			}
-			pos += 1
-			lo := pos
-			for pos < end && src[pos] != '"' {
-				pos += 1
-			}
-			if pos >= end {
-				p.err = tape.Fault{at = end, rules = &MOCK_RULES, kind = .Truncated}
-				if !last {
-					build.part_cut_short(p)
-				}
+			tok, ok := scan_quoted(src, &pos, end, .Key, last, p)
+			if !ok {
 				return
 			}
-			tok := tape.Token{lo = lo, n = u32(pos - lo), kind = .String, role = .Key, spelling = tape.SPELLING_QUOTED}
-			pos += 1
 			expect = .Colon
 			if !emit(seg, tok) {
 				p.err = seg.b.err
@@ -234,14 +266,10 @@ seam_part_walk :: proc(src: []u8, parts: []build.Part, k: int, seg: ^build.Segme
 				pos += 1
 				expect = .Key_Or_End
 			} else if c == '}' {
-				close_lo := pos
-				pos += 1
-				sp -= 1
-				if !emit(seg, {lo = close_lo, n = 1, kind = .End, role = .Value}) {
-					p.err = seg.b.err
+				ok: bool
+				if expect, ok = close_container(&pos, &sp, stack[:], seg, p); !ok {
 					return
 				}
-				expect = after_value(stack[:], sp, pos, p)
 			} else {
 				p.err = tape.Fault{at = pos, rules = &MOCK_RULES, kind = .Bad_Char}
 				return
@@ -249,14 +277,10 @@ seam_part_walk :: proc(src: []u8, parts: []build.Part, k: int, seg: ^build.Segme
 
 		case .Arr_First_Or_End:
 			if c == ']' {
-				close_lo := pos
-				pos += 1
-				sp -= 1
-				if !emit(seg, {lo = close_lo, n = 1, kind = .End, role = .Value}) {
-					p.err = seg.b.err
+				ok: bool
+				if expect, ok = close_container(&pos, &sp, stack[:], seg, p); !ok {
 					return
 				}
-				expect = after_value(stack[:], sp, pos, p)
 			} else {
 				expect = .Value
 			}
@@ -266,14 +290,10 @@ seam_part_walk :: proc(src: []u8, parts: []build.Part, k: int, seg: ^build.Segme
 				pos += 1
 				expect = .Value
 			} else if c == ']' {
-				close_lo := pos
-				pos += 1
-				sp -= 1
-				if !emit(seg, {lo = close_lo, n = 1, kind = .End, role = .Value}) {
-					p.err = seg.b.err
+				ok: bool
+				if expect, ok = close_container(&pos, &sp, stack[:], seg, p); !ok {
 					return
 				}
-				expect = after_value(stack[:], sp, pos, p)
 			} else {
 				p.err = tape.Fault{at = pos, rules = &MOCK_RULES, kind = .Bad_Char}
 				return
@@ -302,59 +322,28 @@ seam_part_walk :: proc(src: []u8, parts: []build.Part, k: int, seg: ^build.Segme
 					return
 				}
 			case '"':
-				pos += 1
-				lo := pos
-				for pos < end && src[pos] != '"' {
-					pos += 1
-				}
-				if pos >= end {
-					p.err = tape.Fault{at = end, rules = &MOCK_RULES, kind = .Truncated}
-					if !last {
-						build.part_cut_short(p)
-					}
+				tok, ok := scan_quoted(src, &pos, end, .Value, last, p)
+				if !ok {
 					return
 				}
-				tok := tape.Token{lo = lo, n = u32(pos - lo), kind = .String, role = .Value, spelling = tape.SPELLING_QUOTED}
-				pos += 1
 				expect = after_value(stack[:], sp, pos, p)
 				if !emit(seg, tok) {
 					p.err = seg.b.err
 					return
 				}
 			case 't':
-				if pos + 4 > end || string(src[pos:pos + 4]) != "true" {
-					p.err = tape.Fault{at = pos, rules = &MOCK_RULES, kind = .Bad_Char}
-					return
-				}
-				tok := tape.Token{lo = pos, n = 4, kind = .True, role = .Value}
-				pos += 4
-				expect = after_value(stack[:], sp, pos, p)
-				if !emit(seg, tok) {
-					p.err = seg.b.err
+				ok: bool
+				if expect, ok = match_lit(src, &pos, end, "true", .True, stack[:], sp, seg, p); !ok {
 					return
 				}
 			case 'f':
-				if pos + 5 > end || string(src[pos:pos + 5]) != "false" {
-					p.err = tape.Fault{at = pos, rules = &MOCK_RULES, kind = .Bad_Char}
-					return
-				}
-				tok := tape.Token{lo = pos, n = 5, kind = .False, role = .Value}
-				pos += 5
-				expect = after_value(stack[:], sp, pos, p)
-				if !emit(seg, tok) {
-					p.err = seg.b.err
+				ok: bool
+				if expect, ok = match_lit(src, &pos, end, "false", .False, stack[:], sp, seg, p); !ok {
 					return
 				}
 			case 'n':
-				if pos + 4 > end || string(src[pos:pos + 4]) != "null" {
-					p.err = tape.Fault{at = pos, rules = &MOCK_RULES, kind = .Bad_Char}
-					return
-				}
-				tok := tape.Token{lo = pos, n = 4, kind = .Null, role = .Value}
-				pos += 4
-				expect = after_value(stack[:], sp, pos, p)
-				if !emit(seg, tok) {
-					p.err = seg.b.err
+				ok: bool
+				if expect, ok = match_lit(src, &pos, end, "null", .Null, stack[:], sp, seg, p); !ok {
 					return
 				}
 			case '-', '0' ..= '9':
@@ -453,6 +442,24 @@ parts_opens_cut_short_and_validate :: proc(t: ^testing.T) {
 		}
 	})
 	testing.expect(t, !done_oom && val_oom == nil)
+
+	val_a, done_a := build.parts_validate(src, oom_parts[:], {runner = &runner}, nil, proc(s: []u8, pts: []build.Part, k: int, opts: tape.Options, data: rawptr) {
+		_, _, _ = s, opts, data
+		if k == 1 {
+			pts[k].astray = true
+		}
+	})
+	testing.expect(t, val_a == nil && !done_a)
+	dummy_build :: proc(s: []u8, pts: []build.Part, k: int, seg: ^build.Segment, opts: tape.Options, data: rawptr) {
+		_, _, _, _, _, _ = s, pts, k, seg, opts, data
+	}
+	bdoc0, berr0, bdone0 := build.parts_build(src, &MOCK_FMT, &MOCK_RULES, nil, {}, 0, context.allocator, context.allocator, dummy_build, nil, nil)
+	defer tape.destroy(&bdoc0)
+	testing.expect(t, berr0 == nil && !bdone0)
+	bad_p := [1]build.Part{{from = 0, to = 5, opens = kinds[:1]}}
+	bdoc1, berr1, bdone1 := build.parts_build(src, &MOCK_FMT, &MOCK_RULES, bad_p[:], {}, 0, context.allocator, context.allocator, dummy_build, nil, nil)
+	defer tape.destroy(&bdoc1)
+	testing.expect(t, berr1 == nil && !bdone1)
 }
 
 // `segments.odin`: multi-segment `parts_build` with nested containers crossing 3 seams, inline comment right at seam
@@ -568,42 +575,46 @@ segments_dups_policies_small_and_bucketed :: proc(t: ^testing.T) {
 	mr: Mock_Runner
 	runner := mock_runner_init(&mr, 3)
 
-	// 1. Small crossing count (`<= 32` keys) across 3 segments, plus a whole-segment nested object with its own dup.
-	s0 :: `{"a":1,"nested":{"x":1,"x":2},"b":2,`
-	s1 :: `"a":10,"c":3,`
-	s2 :: `"b":20,"a":100}`
-	small_text :: s0 + s1 + s2
-	small_src := transmute([]u8)string(small_text)
-
-	for dups in ([5]tape.Duplicates{.Last, .First, .Refuse, .All, .Default}) {
-		ref, rerr := mock_build_doc(small_text, {dups = dups})
-		defer tape.destroy(&ref)
-
-		kinds := [2]tape.Kind{.Object, .Object}
-		parts := [3]build.Part{
-			{from = 0, to = len(s0), opens_at = 0, opens_n = 0, levels = 6, nodes = 32},
-			{from = len(s0), to = len(s0) + len(s1), opens_at = 0, opens_n = 1, levels = 6, nodes = 32},
-			{from = len(s0) + len(s1), to = len(small_text), opens_at = 1, opens_n = 1, levels = 6, nodes = 32},
-		}
-		build.parts_opens(parts[:], kinds[:])
-		doc, err, built := build.parts_build(small_src, &MOCK_FMT, &MOCK_RULES, parts[:], {dups = dups, runner = &runner}, 0, context.allocator, context.allocator, seam_part_walk, nil, nil)
-		defer tape.destroy(&doc)
-
-		testing.expectf(t, built, "small dups=%v must build", dups)
-		if dups == .Refuse {
-			rf, r_ok := rerr.(tape.Fault)
-			df, d_ok := err.(tape.Fault)
-			testing.expectf(t, r_ok && d_ok && df.kind == .Duplicate_Key && df.at == rf.at, "refuse mismatch: got %v want %v", err, rerr)
-		} else {
-			testing.expectf(t, err == nil && rerr == nil, "dups=%v err=%v", dups, err)
-			testing.expect_value(t, len(doc.nodes), len(ref.nodes))
-			for n, i in ref.nodes {
-				testing.expectf(t, doc.nodes[i] == n, "small dups=%v node %d: got %v want %v", dups, i, doc.nodes[i], n)
+	check_dups_case :: proc(t: ^testing.T, text: string, parts_tmpl: []build.Part, kinds: []tape.Kind, dups_list: []tape.Duplicates, runner: ^tape.Runner, label: string) {
+		src := transmute([]u8)text
+		for dups in dups_list {
+			ref, rerr := mock_build_doc(text, {dups = dups})
+			defer tape.destroy(&ref)
+			parts := make([]build.Part, len(parts_tmpl))
+			defer delete(parts)
+			copy(parts, parts_tmpl)
+			build.parts_opens(parts, kinds)
+			doc, err, built := build.parts_build(src, &MOCK_FMT, &MOCK_RULES, parts, {dups = dups, runner = runner}, 0, context.allocator, context.allocator, seam_part_walk, nil, nil)
+			defer tape.destroy(&doc)
+			testing.expectf(t, built, "%s dups=%v must build", label, dups)
+			if dups == .Refuse {
+				rf, r_ok := rerr.(tape.Fault)
+				df, d_ok := err.(tape.Fault)
+				testing.expectf(t, r_ok && d_ok && df.kind == .Duplicate_Key && df.at == rf.at, "%s refuse mismatch: got %v want %v", label, err, rerr)
+			} else {
+				testing.expectf(t, err == nil && rerr == nil, "%s dups=%v err=%v", label, dups, err)
+				testing.expect_value(t, len(doc.nodes), len(ref.nodes))
+				for n, i in ref.nodes {
+					testing.expectf(t, doc.nodes[i] == n, "%s dups=%v node %d mismatch", label, dups, i)
+				}
 			}
 		}
 	}
 
-	// 2. Large crossing count (`> 64` keys across 3 segments -> hits `DUP_BUCKETS` scatter + parallel `dup_check_buckets`).
+	// 1. Small crossing count (`<= len(Small_Crossing{})`) across 3 segments, plus a whole-segment nested object with its own dup.
+	s0 :: `{"a":1,"nested":{"x":1,"x":2},"b":2,`
+	s1 :: `"a":10,"c":3,`
+	s2 :: `"b":20,"a":100}`
+	small_text :: s0 + s1 + s2
+	kinds := [2]tape.Kind{.Object, .Object}
+	small_parts := [3]build.Part{
+		{from = 0, to = len(s0), opens_at = 0, opens_n = 0, levels = 6, nodes = 32},
+		{from = len(s0), to = len(s0) + len(s1), opens_at = 0, opens_n = 1, levels = 6, nodes = 32},
+		{from = len(s0) + len(s1), to = len(small_text), opens_at = 1, opens_n = 1, levels = 6, nodes = 32},
+	}
+	check_dups_case(t, small_text, small_parts[:], kinds[:], []tape.Duplicates{.Last, .First, .Refuse, .All, .Default}, &runner, "small")
+
+	// 2. Large crossing count (bucketed across 3 segments -> hits `DUP_BUCKETS` scatter + parallel `dup_check_buckets`).
 	sb: strings.Builder
 	defer strings.builder_destroy(&sb)
 	strings.write_byte(&sb, '{')
@@ -617,40 +628,16 @@ segments_dups_policies_small_and_bucketed :: proc(t: ^testing.T) {
 				cut2 = strings.builder_len(sb)
 			}
 		}
-		// Repeat keys `k0..k19` across all 3 segments so duplicates cross every seam and hash bucket.
 		fmt.sbprintf(&sb, `"k%d":%d`, i % 20, i)
 	}
 	strings.write_byte(&sb, '}')
 	big_text := strings.to_string(sb)
-	big_src := transmute([]u8)big_text
-
-	for dups in ([4]tape.Duplicates{.Last, .First, .Refuse, .All}) {
-		ref, rerr := mock_build_doc(big_text, {dups = dups})
-		defer tape.destroy(&ref)
-
-		kinds := [2]tape.Kind{.Object, .Object}
-		parts := [3]build.Part{
-			{from = 0, to = cut1, opens_at = 0, opens_n = 0, levels = 4, nodes = 64},
-			{from = cut1, to = cut2, opens_at = 0, opens_n = 1, levels = 4, nodes = 70},
-			{from = cut2, to = len(big_text), opens_at = 1, opens_n = 1, levels = 4, nodes = 64},
-		}
-		build.parts_opens(parts[:], kinds[:])
-		doc, err, built := build.parts_build(big_src, &MOCK_FMT, &MOCK_RULES, parts[:], {dups = dups, runner = &runner}, 0, context.allocator, context.allocator, seam_part_walk, nil, nil)
-		defer tape.destroy(&doc)
-
-		testing.expectf(t, built, "bucketed dups=%v must build", dups)
-		if dups == .Refuse {
-			rf, r_ok := rerr.(tape.Fault)
-			df, d_ok := err.(tape.Fault)
-			testing.expectf(t, r_ok && d_ok && df.kind == .Duplicate_Key && df.at == rf.at, "bucketed refuse mismatch: got %v want %v", err, rerr)
-		} else {
-			testing.expectf(t, err == nil && rerr == nil, "bucketed dups=%v err=%v", dups, err)
-			testing.expect_value(t, len(doc.nodes), len(ref.nodes))
-			for n, i in ref.nodes {
-				testing.expectf(t, doc.nodes[i] == n, "bucketed dups=%v node %d mismatch", dups, i)
-			}
-		}
+	big_parts := [3]build.Part{
+		{from = 0, to = cut1, opens_at = 0, opens_n = 0, levels = 4, nodes = 64},
+		{from = cut1, to = cut2, opens_at = 0, opens_n = 1, levels = 4, nodes = 70},
+		{from = cut2, to = len(big_text), opens_at = 1, opens_n = 1, levels = 4, nodes = 64},
 	}
+	check_dups_case(t, big_text, big_parts[:], kinds[:], []tape.Duplicates{.Last, .First, .Refuse, .All}, &runner, "bucketed")
 }
 
 // `segments.odin` & `parts.odin` error/fallback paths: mismatched seam depth/kind, unclosed container, `astray`,

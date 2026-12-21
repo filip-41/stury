@@ -34,7 +34,8 @@ spill_proc :: proc(
 	inside := old != nil && uintptr(old) - base < uintptr(len(sa.stack.data))
 	switch mode {
 	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
-		if size < 0 || (size > 0 && (alignment <= 0 || alignment & (alignment - 1) != 0)) {
+		if size < 0 || (size > 0 && (alignment <= 0 || alignment & (alignment - 1) != 0)) ||
+			((mode == .Resize || mode == .Resize_Non_Zeroed) && old_size < 0) {
 			return nil, .Invalid_Argument
 		}
 		if old != nil && !inside {
@@ -43,6 +44,9 @@ spill_proc :: proc(
 			}
 			got, err := sa.fallback.procedure(sa.fallback.data, mode, size, alignment, old, old_size, loc)
 			if err != nil || (size > 0 && (raw_data(got) == nil || len(got) < size)) {
+				if err == nil && raw_data(got) != nil && raw_data(got) != old {
+					_, _ = sa.fallback.procedure(sa.fallback.data, .Free, 0, alignment, raw_data(got), len(got), loc)
+				}
 				return nil, .Out_Of_Memory if err == nil else err
 			}
 			return got, nil
@@ -58,8 +62,12 @@ spill_proc :: proc(
 		if sa.fallback.procedure == nil {
 			return nil, .Out_Of_Memory
 		}
-		got, err := mem.alloc_bytes(size, alignment, sa.fallback, loc)
+		alloc_mode := mem.Allocator_Mode.Alloc_Non_Zeroed if mode == .Alloc_Non_Zeroed || mode == .Resize_Non_Zeroed else .Alloc
+		got, err := sa.fallback.procedure(sa.fallback.data, alloc_mode, size, alignment, nil, 0, loc)
 		if err != nil || raw_data(got) == nil || len(got) < size {
+			if err == nil && raw_data(got) != nil {
+				_, _ = sa.fallback.procedure(sa.fallback.data, .Free, 0, alignment, raw_data(got), len(got), loc)
+			}
 			return nil, .Out_Of_Memory if err == nil else err
 		}
 		sa.spilled = true
@@ -79,9 +87,11 @@ spill_proc :: proc(
 		return nil, .Mode_Not_Implemented
 	case .Query_Features:
 		if old != nil {
-			(^mem.Allocator_Mode_Set)(old)^ = {
-				.Alloc, .Alloc_Non_Zeroed, .Free, .Resize, .Resize_Non_Zeroed, .Query_Features,
+			features := mem.Allocator_Mode_Set{.Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed, .Query_Features}
+			if allocator_has_free(sa.fallback) {
+				features += {.Free}
 			}
+			(^mem.Allocator_Mode_Set)(old)^ = features
 		}
 		return nil, nil
 	}

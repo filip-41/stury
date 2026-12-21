@@ -74,19 +74,31 @@ levels_leave :: #force_inline proc "contextless" (w: ^$W, saved: Levels_Saved($S
 	w.stack, w.depth, w.limit, w.room, w.owned = saved.stack, saved.depth, saved.limit, saved.room, saved.owned
 }
 
+// Frees any heap-allocated level stack on `w` and resets it to the caller's inline frame between records.
+levels_reset :: #force_inline proc "contextless" (w: ^$W, stack: $S, room, depth: u64) {
+	if intrinsics.expect(w.owned, false) {
+		levels_free(w)
+		w.stack, w.room, w.depth, w.owned = stack, room, depth, false
+	}
+}
+
 // Allocates or resizes `w.stack` on `w.allocator` to hold `want` levels, returning false on overflow or OOM.
 @(cold)
 levels_room :: #force_no_inline proc "contextless" (w: ^$W, want: u64) -> bool {
 	Level :: type_of(w.stack[0])
-	if w.ctx == nil || want > u64(max(int) / size_of(Level)) {
+	when size_of(Level) == 0 {
 		return false
+	} else {
+		if w.ctx == nil || want > u64(max(int) / size_of(Level)) {
+			return false
+		}
+		stack := rawptr(w.stack)
+		if !levels_block(&stack, int(w.room) * size_of(Level), int(want) * size_of(Level), align_of(Level), int(w.depth) * size_of(Level), w.owned, w.allocator, w.ctx) {
+			return false
+		}
+		w.stack, w.owned, w.room = ([^]Level)(stack), true, want
+		return true
 	}
-	block := levels_block(w.stack, w.owned, int(w.room) * size_of(Level), int(want) * size_of(Level), align_of(Level), int(w.depth) * size_of(Level), w.allocator, w.ctx)
-	if block == nil {
-		return false
-	}
-	w.stack, w.owned, w.room = ([^]Level)(block), true, want
-	return true
 }
 
 // Frees `w`'s heap-allocated level stack back to `w.allocator`.
@@ -95,26 +107,10 @@ levels_free :: #force_no_inline proc "contextless" (w: ^$W) {
 	levels_release(w.stack, int(w.room) * size_of(type_of(w.stack[0])), w.allocator, w.ctx)
 }
 
-// Non-generic allocator helpers kept inlineable into cold `#force_no_inline` `levels_room`/`levels_free` to avoid
-// 8-argument call overhead. Resizes `old` when `owned`, otherwise allocates `size` bytes and copies `min(copy, size)`
-// bytes from the stack frame. Returns nil on error or nil allocator.
 @(private = "file")
-levels_block :: proc "contextless" (old: rawptr, owned: bool, old_size, size, align, copy: int, allocator: runtime.Allocator, ctx: ^runtime.Context) -> rawptr {
+levels_block :: proc "contextless" (stack: ^rawptr, old_bytes, new_bytes, elem_align, copy_bytes: int, owned: bool, allocator: runtime.Allocator, ctx: ^runtime.Context) -> bool {
 	context = ctx^
-	block: []u8
-	err: runtime.Allocator_Error
-	if owned {
-		block, err = runtime.non_zero_mem_resize(old, old_size, size, align, allocator)
-	} else {
-		block, err = runtime.mem_alloc_non_zeroed(size, align, allocator)
-	}
-	if err != nil || block == nil {
-		return nil
-	}
-	if !owned {
-		intrinsics.mem_copy_non_overlapping(raw_data(block), old, min(copy, size))
-	}
-	return raw_data(block)
+	return grow_stack_to_bytes(stack, old_bytes, new_bytes, elem_align, copy_bytes, owned, allocator) == nil
 }
 
 @(private = "file")
@@ -122,6 +118,9 @@ levels_release :: proc "contextless" (stack: rawptr, size: int, allocator: runti
 	context = ctx^
 	runtime.mem_free_with_size(stack, size, allocator)
 }
+
+// Default stack probe budget shared by format entry points.
+READ_STACK :: 48 * 1024
 
 // Stack guard page step: 16 KiB on macOS arm64, 4 KiB elsewhere.
 @(private = "file")
@@ -161,17 +160,28 @@ grow_stack_bytes :: #force_no_inline proc(stack: ^rawptr, held: ^int, inline, el
 	}
 	old_bytes := held^ * elem_size
 	new_held := 2 * held^
-	new_bytes := new_held * elem_size
-	if held^ > inline {
+	err := grow_stack_to_bytes(stack, old_bytes, new_held * elem_size, elem_align, old_bytes, held^ > inline, allocator)
+	if err == nil {
+		held^ = new_held
+	}
+	return err
+}
+
+@(private = "file", cold, require_results)
+grow_stack_to_bytes :: #force_inline proc(stack: ^rawptr, old_bytes, new_bytes, elem_align, copy_bytes: int, owned: bool, allocator: runtime.Allocator) -> runtime.Allocator_Error {
+	if intrinsics.expect(new_bytes <= 0 || old_bytes < 0 || copy_bytes < 0, false) {
+		return .Out_Of_Memory
+	}
+	if owned {
 		raw, err := runtime.non_zero_mem_resize(stack^, old_bytes, new_bytes, elem_align, allocator)
-		if err == nil {
-			if raw_data(raw) == nil || len(raw) < new_bytes {
+		if intrinsics.expect(err == nil, true) {
+			if intrinsics.expect(raw_data(raw) == nil || len(raw) < new_bytes, false) {
 				if raw_data(raw) != nil && raw_data(raw) != stack^ {
 					runtime.mem_free_with_size(raw_data(raw), len(raw), allocator)
 				}
 				return .Out_Of_Memory
 			}
-			stack^, held^ = raw_data(raw), new_held
+			stack^ = raw_data(raw)
 			return nil
 		}
 		if err != .Mode_Not_Implemented {
@@ -179,21 +189,25 @@ grow_stack_bytes :: #force_no_inline proc(stack: ^rawptr, held: ^int, inline, el
 		}
 	}
 	raw, err := runtime.mem_alloc_non_zeroed(new_bytes, elem_align, allocator)
-	if err != nil {
+	if intrinsics.expect(err != nil, false) {
 		return err
 	}
-	if raw_data(raw) == nil || len(raw) < new_bytes {
+	if intrinsics.expect(raw_data(raw) == nil || len(raw) < new_bytes, false) {
 		if raw_data(raw) != nil {
 			runtime.mem_free_with_size(raw_data(raw), len(raw), allocator)
 		}
 		return .Out_Of_Memory
 	}
 	grown := raw_data(raw)
-	intrinsics.mem_copy_non_overlapping(grown, stack^, old_bytes)
-	if held^ > inline {
+	to_copy := min(copy_bytes, new_bytes)
+	if owned {
+		to_copy = min(to_copy, old_bytes)
+	}
+	intrinsics.mem_copy_non_overlapping(grown, stack^, to_copy)
+	if owned {
 		runtime.mem_free_with_size(stack^, old_bytes, allocator)
 	}
-	stack^, held^ = grown, new_held
+	stack^ = grown
 	return nil
 }
 

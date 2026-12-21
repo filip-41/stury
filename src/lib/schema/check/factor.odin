@@ -87,9 +87,7 @@ factored_key_impl :: #force_inline proc($XML: bool, h: ^Checker, fo: ^Factored_O
 	when XML {
 		colon := strings.index_byte(key, ':')
 		if idx < 0 && colon > 0 {
-			if lidx := member_find(h.plan, m, key[colon + 1:]); lidx >= 0 {
-				idx = lidx
-			}
+			idx = xml_resolve_local_member_idx(h, m, key, colon)
 		}
 		if h.sp > 0 && .Is_Object in h.frames[h.sp - 1].flags {
 			if xml_cm_step(h, h.sp, key, at, key_owned = key_owned, key_owner = fo.owner, is_unknown = idx < 0) {
@@ -177,10 +175,10 @@ factored_key_impl :: #force_inline proc($XML: bool, h: ^Checker, fo: ^Factored_O
 	fo.active_member = fm
 	if fo.collect_errors && f.arr == nil { fo.cur_seen_idx, fo.cur_seen_cls = idx, fo.last_cls }
 	need_err_val := fo.collect_errors && ((fm != nil && fm.refuse != 0) || f.has_false_closings || names_unevaluated(fo, fm))
+	when XML {
+		if xml_has_pending_wc(h) { return false, false }
+	}
 	if fm == nil {
-		when XML {
-			if xml_has_pending_wc(h) { return false, false }
-		}
 		return !(need_err_val || (f.has_schema_closings && need_schema_closing_cold(f, nil))), false
 	}
 	fo.failed |= fm.refuse
@@ -213,7 +211,9 @@ eval_key_record :: #force_no_inline proc(h: ^Checker, fo_idx: int, fk: Factor_Ke
 	mark, outer_kw: int
 	if loud {
 		guard: Choice_Sink_Guard
-		guard, mark, outer_kw = choice_sink_enter(h, fo, fo_idx)
+		cs_ok: bool
+		guard, mark, outer_kw, cs_ok = choice_sink_enter(h, fo, fo_idx)
+		if !cs_ok { return false }
 		passed = subcheck_key_string(h, key, h.format, fk.record, fo.owner, quiet = false)
 		choice_sink_leave(h, guard)
 	} else {
@@ -224,19 +224,7 @@ eval_key_record :: #force_no_inline proc(h: ^Checker, fo_idx: int, fk: Factor_Ke
 	fo = factored_at(h, fo_idx)
 	if !passed {
 		fo.failed |= fk.parts
-		if loud {
-			if end := len(fo.choice_sink.entries); end > mark {
-				if fo.collect_errors {
-					factored_buf_err(h, fo, Factored_Err{
-						kind = .Choice_Span, no_emit_mask = f.no_emit_mask,
-						choice_from = mark, choice_to = end, base_kw_len = outer_kw, sites = fk.sites,
-					})
-				} else {
-					emit_first_choice_span_entry(h, fo, mark, outer_kw, fk.sites)
-					rec_first^ = false
-				}
-			}
-		}
+		if loud { finish_choice_span(h, fo, mark, outer_kw, fk.sites, fo.collect_errors, rec_first) }
 	}
 	return h.fatal == .None
 }
@@ -287,18 +275,9 @@ factored_begin_value :: proc(h: ^Checker, fo: ^Factored_Open, fm: ^Factor_Member
 	has_key := h.sp > 0 && .Has_Key in h.frames[h.sp - 1].flags
 	cur_key := h.frames[h.sp - 1].key_name if has_key else ""
 	cur_owned := .Key_Owned in h.frames[h.sp - 1].flags if has_key else false
-	clone_if :: proc(h: ^Checker, s: string, need: bool) -> (string, bool, bool) {
-		if !need || len(s) == 0 { return s, false, true }
-		cp, err := strings.clone(s, h.scratch)
-		if err != nil {
-			h.fatal = .No_Memory
-			return "", false, false
-		}
-		return cp, true, true
-	}
 	need_uneval := names_unevaluated(fo, fm)
 	if (need_uneval || f.has_false_closings) && has_key {
-		nm, nm_owned, ok := clone_if(h, cur_key, cur_owned)
+		nm, nm_owned, ok := clone_member_key(h, cur_key, cur_owned)
 		if !ok { return }
 		if _, aerr := append(&fo.seen_pos, Seen_Member_Pos{name = nm, name_owned = nm_owned, val_at = val_at, member_idx = fo.cur_seen_idx, cls = fo.cur_seen_cls}); aerr != nil {
 			if nm_owned { delete(nm, h.scratch) }
@@ -307,7 +286,7 @@ factored_begin_value :: proc(h: ^Checker, fo: ^Factored_Open, fm: ^Factor_Member
 		}
 	}
 	if fm != nil && fm.refuse != 0 && (fm.refuse & ~f.no_emit_mask) != 0 {
-		nm, nm_owned, ok := clone_if(h, cur_key, cur_owned)
+		nm, nm_owned, ok := clone_member_key(h, cur_key, cur_owned)
 		if !ok { return }
 		factored_buf_err(h, fo, Factored_Err{
 			kind = .Direct, no_emit_mask = f.no_emit_mask, err_kind = .Not_Allowed, at = val_at,
@@ -326,7 +305,9 @@ factored_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (doom
 	}
 	if fm == nil {
 		if fo.factor.has_schema_closings {
-			return factored_scalar_closings_only(h, fo, t)
+			cur_key, cur_owned, elem_idx := value_place(h, fo)
+			eval_scalar_closings(h, fo, nil, t, cur_key, cur_owned, elem_idx)
+			return h.fatal != .None
 		}
 		return false
 	}
@@ -335,10 +316,7 @@ factored_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (doom
 	collect := fo.collect_errors
 	cur_key, cur_owned, elem_idx := value_place(h, fo)
 	rec_first, probed := false, collect
-	if !collect && fm.refuse != 0 && (fm.refuse & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, &rec_first, &probed) {
-		record_first_factored_err(h, fo, .Not_Allowed, t.lo, "false", "", cur_key, elem_idx, true, fm.refuse_sites)
-		rec_first = !h.first_recorded
-	}
+	if !collect && fm.refuse != 0 { maybe_record_first_refuse(h, fo, fm, t.lo, cur_key, elem_idx, &rec_first, &probed) }
 
 	fo_idx := h.nf - 1
 	if h.xml_active {
@@ -371,22 +349,13 @@ factored_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (doom
 			if !charge_step_one(h) { return true }
 			if judged(fo, ch.parts) { continue }
 			if (ch.parts & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, &rec_first, &probed) {
-				guard, mark, outer_kw := choice_sink_enter(h, fo, fo_idx)
+				guard, mark, outer_kw, cs_ok := choice_sink_enter(h, fo, fo_idx)
+				if !cs_ok { return true }
 				passed := scalar_passes_record_emit(h, ch.record, t, fo.owner)
 				choice_sink_leave(h, guard)
 				if !passed {
 					fo.failed |= ch.parts
-					if end := len(fo.choice_sink.entries); end > mark {
-						if collect {
-							factored_buf_err(h, fo, Factored_Err{
-								kind = .Choice_Span, no_emit_mask = f.no_emit_mask,
-								choice_from = mark, choice_to = end, base_kw_len = outer_kw, sites = ch.sites,
-							})
-						} else {
-							emit_first_choice_span_entry(h, fo, mark, outer_kw, ch.sites)
-							rec_first = false
-						}
-					}
+					finish_choice_span(h, fo, mark, outer_kw, ch.sites, collect, &rec_first)
 				}
 			} else {
 				if !scalar_passes_record(h, ch.record, t) {
@@ -422,7 +391,7 @@ factored_eval_table :: #force_inline proc(
 	buf: [128]u8 = ---
 	text, owned, text_ok := token_decoded_scalar(h, t, buf[:])
 	if !text_ok {
-		if t.kind != .Number {
+		if h.bin_mode == .Text || t.kind != .Number {
 			h.fatal = .No_Memory
 			return false
 		}
@@ -435,8 +404,9 @@ factored_eval_table :: #force_inline proc(
 		num_buf: [64]u8 = ---
 		lookup_text, lookup_owned, valid_scalar := text, false, true
 		if tk == .Number {
-			nt, nown, nok := normalize_token_number(h, t, text, num_buf[:])
+			nt, nown, nok := normalize_token_number(h, h.src, h.format, h.bin_mode, t, text, num_buf[:])
 			if !nok {
+				if h.fatal != .None { return false }
 				valid_scalar = false
 			} else {
 				lookup_text, lookup_owned = nt, nown
@@ -466,8 +436,13 @@ factored_eval_table :: #force_inline proc(
 			}
 		}
 		if valid_scalar {
-			if idx, found := rules.enum_find(tbl.keys, tk, lookup_text, h.scratch); found {
+			oom := false
+			if idx, found := rules.enum_find(tbl.keys, tk, lookup_text, h.scratch, &oom); found {
 				matched_parts |= tbl.parts[idx]
+			} else if oom {
+				h.fatal = .No_Memory
+				if lookup_owned { delete(lookup_text, h.scratch) }
+				return false
 			}
 		}
 		fo.failed |= tbl.all & ~matched_parts
@@ -520,22 +495,13 @@ factored_scalar_xml :: #force_no_inline proc(
 		f := fo.factor
 		commit_ids := (parts & ~f.no_emit_mask) != 0 && f.direct_errors && !xml_in_speculative_scope(h)
 		if (parts & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, rec_first, probed) {
-			guard, mark, outer_kw := choice_sink_enter(h, fo, fo_idx)
+			guard, mark, outer_kw, cs_ok := choice_sink_enter(h, fo, fo_idx)
+			if !cs_ok { return false }
 			passed := xml_factored_resolved_passes(h, rec_idx, fo.owner, t, emit = true, skip_root_xsi = skip_root_xsi, commit_ids = commit_ids)
 			choice_sink_leave(h, guard)
 			if !passed {
 				fo.failed |= parts
-				if end := len(fo.choice_sink.entries); end > mark {
-					if collect {
-						factored_buf_err(h, fo, Factored_Err{
-							kind = .Choice_Span, no_emit_mask = f.no_emit_mask,
-							choice_from = mark, choice_to = end, base_kw_len = outer_kw, sites = sites,
-						})
-					} else {
-						emit_first_choice_span_entry(h, fo, mark, outer_kw, sites)
-						rec_first^ = false
-					}
-				}
+				finish_choice_span(h, fo, mark, outer_kw, sites, collect, rec_first)
 			}
 		} else {
 			if !xml_factored_resolved_passes(h, rec_idx, fo.owner, t, emit = false, skip_root_xsi = skip_root_xsi, commit_ids = commit_ids) {
@@ -584,7 +550,7 @@ factored_scalar_xml :: #force_no_inline proc(
 				if fails == {} && h.plan.has_xml_ids && t.kind != .Null {
 					if role := rules.leaf_id_role(l); role != .None {
 						commit := (fl.parts & ~f.no_emit_mask) != 0 && f.direct_errors && !xml_in_speculative_scope(h)
-						if !xml_record_factored_leaf_id(h, role, t, fl.leaf, commit) {
+						if !xml_record_factored_leaf_id(h, role, t, fo.owner, commit) {
 							if h.fatal != .None { return false }
 							fails += {.Not_Unique}
 						}
@@ -663,14 +629,14 @@ scalar_passes_record_emit :: proc(h: ^Checker, rec_idx: i32, t: tape.Token, owne
 	if .Has_Attrs not_in r.fast_flags || !h.xml_active {
 		return true if r.rule_set == 0 else judge_scalar_token(h, &h.plan.leaves[r.rule_set - 1], t, r)
 	}
-	ok := scalar_passes_record_emit_attrs(h, r, t)
+	ok := scalar_passes_record_attrs(h, r, t, quiet_only = false)
 	if h.fatal != .None { return false }
 	if !ok && h.sink == nil { return false }
 	if r.rule_set > 0 && !judge_scalar_token(h, &h.plan.leaves[r.rule_set - 1], t, r) { ok = false }
 	return ok
 }
 
-@(private = "file")
+@(private)
 infer_plain_scalar_kind :: proc "contextless" (text: string) -> (tape.Kind, string) {
 	if len(text) == 0 || text == "null" { return .Null, "" }
 	if text == "true" { return .True, "" }

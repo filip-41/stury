@@ -2,6 +2,7 @@ package bstury
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -367,15 +368,7 @@ encode_num_tile :: proc(
 		if exact_numbers && (!is_bin || t.spelling & tape.BINARY_NUM_TEXT != 0) {
 			return true
 		}
-		num: spell.Number
-		nok: bool
-		if intrinsics.expect(fast_json_num, true) {
-			num, nok = fast_json_number_inline(doc, src, t)
-		} else if strict_num {
-			num, nok = strict_number_inline(src, t)
-		} else {
-			num, nok = doc_node_number(doc, idx)
-		}
+		num, nok := number_inline(doc, src, idx, t, fast_json_num, strict_num)
 		if intrinsics.expect(!nok || num.kind == .Wide, false) {
 			return true
 		}
@@ -418,22 +411,18 @@ encode_num_tile :: proc(
 			case .I32:
 				for j := k - 1; j >= 0; j -= 1 {
 					old := i64(intrinsics.unaligned_load((^i32le)(p_base[j * 4:])))
-					if old < 0 { return true }
 					intrinsics.unaligned_store((^u64le)(p_base[j * 8:]), u64le(u64(old)))
 				}
 				mode = .U64
 				intrinsics.unaligned_store((^u64le)(p_base[k * 8:]), u64le(num.bits))
 			case .I64:
-				for j in 0 ..< k {
-					if intrinsics.unaligned_load((^i64le)(p_base[j * 8:])) < 0 { return true }
-				}
 				mode = .U64
 				intrinsics.unaligned_store((^u64le)(p_base[k * 8:]), u64le(num.bits))
 			case .F32, .F64, .All_Null, .Bool, .Dict_Str, .Str, .Bytes, .Mixed:
 				return true
 			}
 		case .Float:
-			if intrinsics.expect((is_bin && (t.spelling & tape.BINARY_NUM_TEXT != 0 || t.n >= 9)) || (!is_bin && t.n >= 19), false) {
+			if intrinsics.expect(float_may_need_exact_text(is_bin, t), false) {
 				if is_bin && t.spelling & tape.BINARY_NUM_TEXT == 0 {
 					return true
 				}
@@ -529,7 +518,7 @@ encode_mixed_column_all :: #force_no_inline proc(
 			raw, rok, room := decode_scalar(doc, t, scratch)
 			if room { return ierr(.Out_Of_Memory, "mixed bytes") }
 			if !rok { return ierr(.Bad_Data, "mixed bytes") }
-			if !append_byte(&w.ops_bytes, OP_VAL_BYTES) || !append_uvarint(&w.ops_bytes, u64(len(raw))) || !append_slice(&w.bin_bytes, raw) {
+			if !emit_var_slice(&w.ops_bytes, &w.bin_bytes, OP_VAL_BYTES, raw) {
 				return ierr(.Out_Of_Memory, "mixed bytes")
 			}
 		case .String, .Plain:
@@ -539,28 +528,20 @@ encode_mixed_column_all :: #force_no_inline proc(
 			if t.kind == .String && has_dates_doc && t.spelling & tape.TEXT_STYLE == tape.STYLE_DATED {
 				dk := u8(t.spelling >> tape.DATE_SHIFT)
 				out_has_dates^ = true
-				if !append_byte(&w.ops_bytes, OP_VAL_DATE_LO + dk) || !append_uvarint(&w.ops_bytes, u64(len(raw))) || !append_slice(&w.str_bytes, raw) {
+				if !emit_var_slice(&w.ops_bytes, &w.str_bytes, OP_VAL_DATE_LO + dk, raw) {
 					return ierr(.Out_Of_Memory, "mixed date")
 				}
 			} else if t.kind == .String && has_tmpls_doc && t.spelling & tape.SPELLING_TEMPLATE != 0 {
 				out_has_templates^ = true
-				if !append_byte(&w.ops_bytes, OP_VAL_STR_TMPL) || !append_uvarint(&w.ops_bytes, u64(len(raw))) || !append_slice(&w.str_bytes, raw) {
+				if !emit_var_slice(&w.ops_bytes, &w.str_bytes, OP_VAL_STR_TMPL, raw) {
 					return ierr(.Out_Of_Memory, "mixed tmpl")
 				}
 			} else if t.kind == .Plain {
-				if !append_byte(&w.ops_bytes, OP_VAL_PLAIN_VAR) || !append_uvarint(&w.ops_bytes, u64(len(raw))) || !append_slice(&w.str_bytes, raw) {
+				if !emit_var_slice(&w.ops_bytes, &w.str_bytes, OP_VAL_PLAIN_VAR, raw) {
 					return ierr(.Out_Of_Memory, "mixed plain")
 				}
-			} else if len(raw) == 0 {
-				if !append_byte(&w.ops_bytes, OP_VAL_STR_EMPTY) { return ierr(.Out_Of_Memory, "mixed empty") }
-			} else if len(raw) <= 32 {
-				if !append_byte(&w.ops_bytes, OP_VAL_STR_LEN_LO + u8(len(raw) - 1)) || !append_slice(&w.str_bytes, raw) {
-					return ierr(.Out_Of_Memory, "mixed str")
-				}
-			} else {
-				if !append_byte(&w.ops_bytes, OP_VAL_STR_VAR) || !append_uvarint(&w.ops_bytes, u64(len(raw))) || !append_slice(&w.str_bytes, raw) {
-					return ierr(.Out_Of_Memory, "mixed str")
-				}
+			} else if !emit_str_len_or_var(&w.ops_bytes, &w.str_bytes, raw) {
+				return ierr(.Out_Of_Memory, "mixed str")
 			}
 		case:
 			return ierr(.Bad_Data, "mixed kind")
@@ -592,14 +573,19 @@ dict_col_fallback_to_str :: #force_no_inline proc(w: ^Col_Work, est_bytes: u64, 
 }
 
 @(private = "file")
-uvarint_len :: #force_inline proc "contextless" (v: u64) -> int {
-	x := v
-	n := 1
-	for x >= 0x80 {
-		x >>= 7
-		n += 1
+encode_str_tile :: #force_inline proc(doc: ^tape.Document, nodes: []tape.Node, stride, c, r0, r1: int, nbm: [^]u8, w: ^Col_Work, scratch: ^[dynamic]u8) -> Error #no_bounds_check {
+	for r in r0 ..< r1 {
+		t := nodes[1 + r * stride + 1 + c]
+		if t.kind == .Null { continue }
+		if nbm != nil { nbm[r >> 3] |= u8(1) << u32(r & 7) }
+		raw, rok, room := decode_scalar(doc, t, scratch)
+		if room { return ierr(.Out_Of_Memory, "col str") }
+		if !rok { return ierr(.Bad_Data, "col str") }
+		if !append_uvarint(&w.lens_buf, u64(len(raw))) || !append_slice(&w.str_bytes, raw) {
+			return ierr(.Out_Of_Memory, "col str")
+		}
 	}
-	return n
+	return {}
 }
 
 // Encodes a uniform flat table into `STREAM_TABULAR`. If `prefix_bytes > 0`, allocates `out.payload`
@@ -675,7 +661,7 @@ encode_tabular_document :: proc(
 		w := &works[c]
 		w.non_nulls = sc.non_nulls
 		w.has_null = sc.has_null
-		w.col_flags = COL_FLAG_HAS_NULLS if sc.has_null else u8(0)
+		w.col_flags = COL_FLAG_HAS_NULLS if (sc.has_null && sc.non_nulls > 0) else u8(0)
 		w.enc = .All_Null
 
 		if sc.non_nulls > 0 {
@@ -722,6 +708,9 @@ encode_tabular_document :: proc(
 		}
 
 		if kt.spelling & tape.SPELLING_PLACED != 0 {
+			if kt.lo == 0 || kt.lo > u64(max(u32)) {
+				return {}, false, ierr(.Bad_Data, "col placed id")
+			}
 			w.col_flags |= COL_FLAG_PLACED
 			w.key_u = kt.lo
 		} else {
@@ -838,11 +827,7 @@ encode_tabular_document :: proc(
 						lp[0] = u8(n)
 						lp = lp[1:]
 						if n > 0 {
-							if intrinsics.expect(n <= 96, true) {
-								copy_short(dp, src_p[t.lo:], n)
-							} else {
-								intrinsics.mem_copy_non_overlapping(dp, src_p[t.lo:], n)
-							}
+							kernel.copy_short(dp, src_p[t.lo:], n)
 							dp = dp[n:]
 						}
 					}
@@ -850,16 +835,8 @@ encode_tabular_document :: proc(
 					w.direct_dp = dp
 				} else {
 					nbm := raw_data(w.null_bm) if w.has_null else nil
-					for r in r0 ..< r1 {
-						t := nodes[1 + r * stride + 1 + c]
-						if t.kind == .Null { continue }
-						if nbm != nil { nbm[r >> 3] |= u8(1) << u32(r & 7) }
-						raw, rok, room := decode_scalar(doc, t, &scratch)
-						if room { return {}, false, ierr(.Out_Of_Memory, "col str") }
-						if !rok { return {}, false, ierr(.Bad_Data, "col str") }
-						if !append_uvarint(&w.lens_buf, u64(len(raw))) || !append_slice(&w.str_bytes, raw) {
-							return {}, false, ierr(.Out_Of_Memory, "col str")
-						}
+					if serr := encode_str_tile(doc, nodes, stride, c, r0, r1, nbm, w, &scratch); serr.kind != .None {
+						return {}, false, serr
 					}
 				}
 
@@ -877,20 +854,8 @@ encode_tabular_document :: proc(
 					if !ok_d || (w.k == 4095 && len(w.dict.spans) * 4 > 4096 * 3) {
 						ferr := dict_col_fallback_to_str(w, scans[c].total_str, allocator)
 						if ferr.kind != .None { return {}, false, ferr }
-						// Finish current row + rest of this tile in `.Str` mode.
-						if !append_uvarint(&w.lens_buf, u64(len(raw))) || !append_slice(&w.str_bytes, raw) {
-							return {}, false, ierr(.Out_Of_Memory, "col str")
-						}
-						for r2 in r + 1 ..< r1 {
-							t2 := nodes[1 + r2 * stride + 1 + c]
-							if t2.kind == .Null { continue }
-							if nbm != nil { nbm[r2 >> 3] |= u8(1) << u32(r2 & 7) }
-							raw2, rok2, room2 := decode_scalar(doc, t2, &scratch)
-							if room2 { return {}, false, ierr(.Out_Of_Memory, "col str") }
-							if !rok2 { return {}, false, ierr(.Bad_Data, "col str") }
-							if !append_uvarint(&w.lens_buf, u64(len(raw2))) || !append_slice(&w.str_bytes, raw2) {
-								return {}, false, ierr(.Out_Of_Memory, "col str")
-							}
+						if serr := encode_str_tile(doc, nodes, stride, c, r, r1, nbm, w, &scratch); serr.kind != .None {
+							return {}, false, serr
 						}
 						break
 					}
@@ -913,7 +878,7 @@ encode_tabular_document :: proc(
 			w.key_bytes = hdr_arena[key_spans[c][0] : key_spans[c][0] + key_spans[c][1]]
 			arena += u64(len(w.key_bytes))
 		}
-		hdr_sz := u64(4 + uvarint_len(w.key_u) + len(w.key_bytes) + 4 + 8)
+		hdr_sz := u64(4 + kernel.uvarint_len(w.key_u) + len(w.key_bytes) + 4 + 8)
 		body_sz := u64(len(w.null_bm))
 		switch w.enc {
 		case .All_Null:
@@ -929,9 +894,10 @@ encode_tabular_document :: proc(
 			arena = pad8(arena) + nb
 		case .Dict_Str:
 			dcount := len(w.dict.spans)
-			idx_w := u64(1) if dcount <= 256 else (u64(2) if dcount <= 65536 else u64(4))
+			// `max_card` is clamped to 65535 when initializing `w.dict`, so `idx_w` is always 1 or 2.
+			idx_w := u64(1) if dcount <= 256 else u64(2)
 			dlens := u64(0)
-			for sp in w.dict.spans { dlens += u64(uvarint_len(u64(sp.n))) }
+			for sp in w.dict.spans { dlens += u64(kernel.uvarint_len(u64(sp.n))) }
 			body_sz += 9 + dlens + u64(len(w.dict.bytes)) + u64(len(w.ids)) * idx_w
 			arena += u64(len(w.dict.bytes))
 		case .Str, .Bytes:
@@ -961,29 +927,13 @@ encode_tabular_document :: proc(
 
 	// Write stream header + all columns sequentially into `buf[prefix_bytes:]`.
 	pos := prefix_bytes
-	dsv_flags := u8(0)
-	if ext.options.no_header { dsv_flags |= 1 << 0 }
-	if ext.options.infer     { dsv_flags |= 1 << 1 }
-	if ext.options.crlf      { dsv_flags |= 1 << 2 }
 	put_u32(buf, pos + 0, plan.nrows)
 	put_u32(buf, pos + 4, plan.ncols)
 	buf[pos + 8] = u8(ext.dups)
 	buf[pos + 9] = ext.options.delimiter
 	buf[pos + 10] = ext.options.comment
-	buf[pos + 11] = dsv_flags
+	buf[pos + 11] = pack_dsv_flags(ext.options)
 	pos += 12
-
-	write_uvarint_at :: #force_inline proc "contextless" (dst: []u8, p: ^int, val: u64) #no_bounds_check {
-		v := val
-		i := p^
-		for v >= 0x80 {
-			dst[i] = u8(v) | 0x80
-			v >>= 7
-			i += 1
-		}
-		dst[i] = u8(v)
-		p^ = i + 1
-	}
 
 	for c in 0 ..< ncols {
 		w := &works[c]
@@ -992,7 +942,7 @@ encode_tabular_document :: proc(
 		buf[pos + 2] = u8(w.date_kind)
 		buf[pos + 3] = 0
 		pos += 4
-		write_uvarint_at(buf, &pos, w.key_u)
+		kernel.put_uvarint_at(buf, &pos, w.key_u)
 		if len(w.key_bytes) > 0 {
 			copy(buf[pos:], w.key_bytes)
 			pos += len(w.key_bytes)
@@ -1028,13 +978,13 @@ encode_tabular_document :: proc(
 			}
 		case .Dict_Str:
 			dcount := u32(len(w.dict.spans))
-			idx_w := u8(1) if dcount <= 256 else (u8(2) if dcount <= 65536 else u8(4))
+			idx_w := u8(1) if dcount <= 256 else u8(2) // `max_card <= 65535` (loader keeps 4-byte support)
 			buf[pos] = idx_w
 			put_u32(buf, pos + 1, dcount)
 			put_u32(buf, pos + 5, u32(len(w.dict.bytes)))
 			pos += 9
 			for sp in w.dict.spans {
-				write_uvarint_at(buf, &pos, u64(sp.n))
+				kernel.put_uvarint_at(buf, &pos, u64(sp.n))
 			}
 			if len(w.dict.bytes) > 0 {
 				copy(buf[pos:], w.dict.bytes[:])
@@ -1048,9 +998,6 @@ encode_tabular_document :: proc(
 			case 2:
 				for id, j in w.ids { intrinsics.unaligned_store((^u16le)(p[j * 2:]), u16le(u16(id))) }
 				pos += len(w.ids) * 2
-			case 4:
-				for id, j in w.ids { intrinsics.unaligned_store((^u32le)(p[j * 4:]), u32le(id)) }
-				pos += len(w.ids) * 4
 			}
 		case .Str, .Bytes:
 			if w.direct_str {

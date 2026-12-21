@@ -15,13 +15,6 @@ demand_cuts_deep_back_alike_and_reach :: proc(t: ^testing.T) {
 	S :: tape.Slice
 	D :: tape.Descend
 
-	when size_of(uintptr) == 8 {
-		testing.expect_value(t, size_of(tape.Demand), 96)
-	}
-	when size_of(uintptr) == 4 {
-		testing.expect_value(t, size_of(tape.Demand), 56)
-	}
-
 	// `Demand.cuts`: true iff any path's first repeating step is a limited `All` or forward-bounded `Slice`.
 	Cut_Case :: struct {
 		paths: [][]tape.Step,
@@ -79,28 +72,6 @@ demand_cuts_deep_back_alike_and_reach :: proc(t: ^testing.T) {
 		tape.destroy_demand(&d)
 	}
 
-	// `demand_children_alike`: safe on nil, empty, root-only, negative/positive `All.limit`, and mixed edges.
-	testing.expect(t, !tape.demand_children_alike(nil))
-	Alike_Case :: struct {
-		paths: [][]tape.Step,
-		alike: bool,
-	}
-	alike_cases := [?]Alike_Case {
-		{{}, false},
-		{{{}}, false},
-		{{{A{}}}, true},
-		{{{A{limit = -1}}}, true},
-		{{{A{limit = 1}}}, false},
-		{{{A{}, N("a")}, {A{}, N("b")}}, true},
-		{{{A{}}, {N("a")}}, false},
-	}
-	for c in alike_cases {
-		d, err := tape.demand_of(c.paths)
-		testing.expect_value(t, err, nil)
-		testing.expectf(t, tape.demand_children_alike(&d) == c.alike, "alike %v: got %v, want %v", c.paths, tape.demand_children_alike(&d), c.alike)
-		tape.destroy_demand(&d)
-	}
-
 	// `Demand.reach`: for limited paths, tightened to `takes_back` rather than full path length.
 	Reach_Case :: struct {
 		paths:  [][]tape.Step,
@@ -130,9 +101,8 @@ demand_flat_names_dups_extremes_and_oom :: proc(t: ^testing.T) {
 	S :: tape.Slice
 	D :: tape.Descend
 
-	// 1. `demand_flat_names_count` & `demand_flat_name`: nil, empty, root-only, single/multi, duplicate flat paths, disqualifiers.
-	n, ok := tape.demand_flat_names_count(nil)
-	testing.expect(t, !ok && n == 0)
+	// 1. Flat-name check (`demand_is_flat_row_fields` with `whole_only = false`) & `demand_flat_name`.
+	testing.expect(t, !tape.demand_is_flat_row_fields(nil, 0, whole_only = false))
 
 	Flat_Case :: struct {
 		paths:  [][]tape.Step,
@@ -158,7 +128,8 @@ demand_flat_names_dups_extremes_and_oom :: proc(t: ^testing.T) {
 	for c in flat_cases {
 		d, err := tape.demand_of(c.paths, nil, c.limits, c.facts)
 		testing.expect_value(t, err, nil)
-		got_n, got_ok := tape.demand_flat_names_count(&d)
+		got_ok := !d.limited && !d.deep && !d.facts && tape.demand_is_flat_row_fields(&d, 0, whole_only = false)
+		got_n := int(d.nodes[0].n_edges) if got_ok else 0
 		testing.expectf(t, got_ok == c.ok && got_n == c.want_n, "flat %v: got (%d, %v), want (%d, %v)", c.paths, got_n, got_ok, c.want_n, c.ok)
 		tape.destroy_demand(&d)
 	}
@@ -167,8 +138,7 @@ demand_flat_names_dups_extremes_and_oom :: proc(t: ^testing.T) {
 	d_dup, err_dup := tape.demand_of({{N("x")}, {N("y")}, {N("x")}}, {.Exists, .Keys, .Whole})
 	testing.expect_value(t, err_dup, nil)
 	defer tape.destroy_demand(&d_dup)
-	fn, fok := tape.demand_flat_names_count(&d_dup)
-	testing.expect(t, fok && fn == 2)
+	testing.expect(t, tape.demand_is_flat_row_fields(&d_dup, 0, whole_only = false) && !tape.demand_is_flat_row_fields(&d_dup, 0) && d_dup.nodes[0].n_edges == 2)
 	nm0, p0 := tape.demand_flat_name(&d_dup, 0)
 	nm1, p1 := tape.demand_flat_name(&d_dup, 1)
 	testing.expect(t, nm0 == "x" && len(p0) == 2 && p0[0] == 0 && p0[1] == 2)

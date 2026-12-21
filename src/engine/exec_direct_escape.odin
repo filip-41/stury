@@ -226,9 +226,8 @@ append_json_string :: proc(buf: ^[dynamic]u8, s: string) -> runtime.Allocator_Er
 		case '\r': append(buf, "\\r") or_return
 		case '\t': append(buf, "\\t") or_return
 		case:
-			hex := "0123456789abcdef"
 			append(buf, "\\u00") or_return
-			append(buf, hex[c >> 4], hex[c & 15]) or_return
+			append(buf, spell.HEX_LOWER[c >> 4], spell.HEX_LOWER[c & 15]) or_return
 		}
 		pos += 1
 		if pos >= len(b) {

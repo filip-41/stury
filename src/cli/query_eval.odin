@@ -121,7 +121,13 @@ build_doc_val :: proc(
 	}
 	dv, ds := query.document_value(h, doc, owned = true)
 	if ds != .Ok {
-		if transferred { tape.unadopt_src(&doc, bytes) }
+		if transferred {
+			if .Owns_Src in doc.flags && raw_data(doc.src) == raw_data(bytes) {
+				doc.flags -= {.Owns_Src}
+			} else if doc.ext != nil && doc.ext.sheet.archive_mode == .Heap && raw_data(doc.ext.sheet.archive) == raw_data(bytes) {
+				doc.ext.sheet.archive_mode = .Borrowed
+			}
+		}
 		tape.destroy_document(&doc)
 		return query.NULL, nil, false
 	}

@@ -3,6 +3,7 @@ package css
 import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Recursive-descent parser for the static subset of Selectors Level 4 (`compile`), lowering selector text into the
@@ -76,7 +77,7 @@ Parser :: struct {
 
 // Compiles the selector list `text` into a `Selector` in `allocator`. A text that is no selector list is a `Fault` under
 // `RULES` at the byte that breaks it: `.Truncated` at the end of a text that stops inside a selector, else `.Bad_Char`
-// with the detail, which for a pseudo-class, a pseudo-element or a namespace prefix out of scope is at its first byte,
+// with the detail, which for a pseudo-class or a pseudo-element out of scope is at its first byte,
 // and for a nesting past `MAX_NESTING` or cumulative compounds past `MAX_COMPOUNDS` at the byte that opens it.
 @(require_results)
 compile :: proc(text: string, allocator := context.allocator) -> (sel: Selector, err: tape.Error) {
@@ -163,8 +164,11 @@ skip_spaces :: proc "contextless" (p: ^Parser) -> (had_ws: bool) {
 			continue
 		}
 		if intrinsics.expect(c == '/', false) {
-			if ok, _ := skip_comment_one(p); ok {
+			if ok, unterminated := skip_comment_one(p); ok {
 				continue
+			} else if unterminated {
+				p.at = len(p.src)
+				break
 			}
 		}
 		break
@@ -178,13 +182,15 @@ skip_forgiving_branch :: proc "contextless" (p: ^Parser) {
 	parens := 0
 	brackets := 0
 	for p.at < len(p.src) {
-		if ok, unterminated := skip_comment_one(p); ok {
-			continue
-		} else if unterminated {
-			p.at = len(p.src)
-			return
-		}
 		c := p.src[p.at]
+		if c == '/' {
+			if ok, unterminated := skip_comment_one(p); ok {
+				continue
+			} else if unterminated {
+				p.at = len(p.src)
+				return
+			}
+		}
 		if c == '\\' {
 			p.at += 2 if p.at + 1 < len(p.src) else 1
 			continue
@@ -194,8 +200,15 @@ skip_forgiving_branch :: proc "contextless" (p: ^Parser) {
 			p.at += 1
 			for p.at < len(p.src) {
 				sc := p.src[p.at]
+				if sc == '\n' || sc == '\r' || sc == '\f' {
+					break
+				}
 				if sc == '\\' {
-					p.at += 2 if p.at + 1 < len(p.src) else 1
+					if peek(p, 1) == '\r' && peek(p, 2) == '\n' {
+						p.at += 3
+					} else {
+						p.at += 2 if p.at + 1 < len(p.src) else 1
+					}
 					continue
 				}
 				p.at += 1
@@ -237,8 +250,8 @@ peek :: #force_inline proc "contextless" (p: ^Parser, k := 0) -> u8 {
 
 // A list of complex selectors separated by commas, up to the end of the text or a `)`, appended to `complexes` as one
 // run once every one is read, so the runs a nested list appends stand apart from it. Returns the maximum cumulative
-// compound depth of any complex selector in the list. When `forgiving` is true (`:is()`/`:where()`), empty lists and
-// invalid branches are silently dropped (while OOM and `.Nesting` limits still fail).
+// compound depth of any complex selector in the list. (`parse_list_forgiving` drops empty/invalid branches for
+// `:is()`/`:where()` while still failing on OOM and `.Nesting` limits.)
 @(private = "file")
 parse_list :: proc(p: ^Parser, relative: bool) -> (list: Run, max_depth: int, ok: bool) {
 	if p.depth >= MAX_NESTING {
@@ -383,11 +396,12 @@ parse_complex :: proc(p: ^Parser, relative: bool) -> (c: Complex, depth: int, ok
 		}
 		scratch_push(p, &p.scratch_cp, comp) or_return
 		spaced := skip_spaces(p)
-		switch peek(p) {
-		case 0, ',', ')':
+		if p.at >= len(p.src) || p.src[p.at] == ',' || p.src[p.at] == ')' {
 			c.compounds = put_run(p, &p.sel.compounds, scratch_slice(&p.scratch_cp, base)) or_return
 			c.relative = relative
 			return c, count + sub_max, true
+		}
+		switch p.src[p.at] {
 		case '>', '+', '~':
 			comb = parse_combinator(p)
 		case:
@@ -436,6 +450,19 @@ parse_qname :: #force_inline proc(p: ^Parser, allow_star: bool) -> (name, ns_run
 }
 
 @(private = "file", cold)
+parse_qname_local :: proc(p: ^Parser, allow_star: bool, ns_run: Run, ns_flags: Test_Flags) -> (name, out_ns_run: Run, out_ns_flags: Test_Flags, universal, ok: bool) {
+	if allow_star && peek(p) == '*' {
+		p.at += 1
+		return {}, ns_run, ns_flags, true, true
+	}
+	if !ident_starts(p) {
+		return {}, {}, {}, false, refuse(p, p.at, .Syntax)
+	}
+	name = parse_name(p) or_return
+	return name, ns_run, ns_flags, false, true
+}
+
+@(private = "file", cold)
 parse_qname_special :: #force_no_inline proc(p: ^Parser, allow_star: bool) -> (name, ns_run: Run, ns_flags: Test_Flags, universal, ok: bool) {
 	if peek(p) == '*' && peek(p, 1) == '|' {
 		p.at += 2
@@ -449,31 +476,13 @@ parse_qname_special :: #force_no_inline proc(p: ^Parser, allow_star: bool) -> (n
 	} else {
 		return {}, {}, {}, false, refuse(p, p.at, .Syntax)
 	}
-	if allow_star && peek(p) == '*' {
-		p.at += 1
-		return {}, ns_run, ns_flags, true, true
-	}
-	if !ident_starts(p) {
-		return {}, {}, {}, false, refuse(p, p.at, .Syntax)
-	}
-	name = parse_name(p) or_return
-	return name, ns_run, ns_flags, false, true
+	return parse_qname_local(p, allow_star, ns_run, ns_flags)
 }
 
 @(private = "file", cold)
 parse_qname_after_prefix :: #force_no_inline proc(p: ^Parser, allow_star: bool, first: Run) -> (name, ns_run: Run, ns_flags: Test_Flags, universal, ok: bool) {
 	p.at += 1
-	ns_flags = {.Ns_Prefix}
-	ns_run = first
-	if allow_star && peek(p) == '*' {
-		p.at += 1
-		return {}, ns_run, ns_flags, true, true
-	}
-	if !ident_starts(p) {
-		return {}, {}, {}, false, refuse(p, p.at, .Syntax)
-	}
-	name = parse_name(p) or_return
-	return name, ns_run, ns_flags, false, true
+	return parse_qname_local(p, allow_star, first, {.Ns_Prefix})
 }
 
 @(private = "file")
@@ -487,7 +496,7 @@ parse_compound :: proc(p: ^Parser, comb: Combinator) -> (c: Compound, sub_depth:
 		if !universal || (ns_flags != {} && .Ns_Any not_in ns_flags) {
 			t := Test{kind = .Type_Ns, list = ns_run, flags = ns_flags}
 			if !universal {
-				t.payload.named = {name, name_word(p.sel.text[name.lo:][:name.n])}
+				t.payload.named.name = name
 			}
 			scratch_push(p, &p.scratch_tests, t) or_return
 		}
@@ -497,7 +506,7 @@ parse_compound :: proc(p: ^Parser, comb: Combinator) -> (c: Compound, sub_depth:
 			name, ns_run, ns_flags, universal := parse_qname_after_prefix(p, true, first) or_return
 			t := Test{kind = .Type_Ns, list = ns_run, flags = ns_flags}
 			if !universal {
-				t.payload.named = {name, name_word(p.sel.text[name.lo:][:name.n])}
+				t.payload.named.name = name
 			}
 			scratch_push(p, &p.scratch_tests, t) or_return
 		} else {
@@ -534,7 +543,10 @@ parse_compound :: proc(p: ^Parser, comb: Combinator) -> (c: Compound, sub_depth:
 				sub_depth = td
 			}
 		case '/':
-			if ok_c, _ := skip_comment_one(p); ok_c {
+			if ok_c, unterminated := skip_comment_one(p); ok_c {
+				continue
+			} else if unterminated {
+				p.at = len(p.src)
 				continue
 			}
 			return {}, 0, refuse(p, p.at, .Syntax)
@@ -634,55 +646,40 @@ parse_pseudo :: proc(p: ^Parser) -> (t: Test, sub_depth: int, ok: bool) {
 	}
 	name: string
 	name_buf: [32]u8
-	if escape_at(p, 0) {
-		n := copy(name_buf[:], p.src[name_at:p.at])
-		overflow := p.at - name_at > len(name_buf)
-		for name_continues(p) {
-			if p.src[p.at] == '\\' {
-				b, k := scan_escape(p)
-				if n + k <= len(name_buf) {
-					copy(name_buf[n:], b[:k])
-					n += k
-				} else {
-					overflow = true
-				}
-			} else {
-				if n < len(name_buf) {
-					name_buf[n] = p.src[p.at]
-					n += 1
-				} else {
-					overflow = true
-				}
-				p.at += 1
-			}
+	if intrinsics.expect(escape_at(p, 0) || (p.at < len(p.src) && p.src[p.at] == 0), false) {
+		p.at = name_at
+		r := parse_name(p) or_return
+		if r.n <= len(name_buf) {
+			copy(name_buf[:], p.sel.text[r.lo:][:r.n])
+			name = string(name_buf[:r.n])
 		}
-		name = "" if overflow else string(name_buf[:n])
+		shrink_to(&p.sel.text, int(r.lo))
 	} else {
 		name = p.src[name_at:p.at]
 	}
 	if peek(p) != '(' {
 		switch {
-		case fold_equal(name, "root"):
+		case spell.ascii_eq_fold(name, "root"):
 			return {kind = .Root}, 0, true
-		case fold_equal(name, "empty"):
+		case spell.ascii_eq_fold(name, "empty"):
 			return {kind = .Empty}, 0, true
-		case fold_equal(name, "first-child"):
+		case spell.ascii_eq_fold(name, "first-child"):
 			t = {kind = .Nth}
 			t.payload.nth = {0, 1}
 			return t, 0, true
-		case fold_equal(name, "last-child"):
+		case spell.ascii_eq_fold(name, "last-child"):
 			t = {kind = .Nth, flags = {.Last}}
 			t.payload.nth = {0, 1}
 			return t, 0, true
-		case fold_equal(name, "first-of-type"):
+		case spell.ascii_eq_fold(name, "first-of-type"):
 			t = {kind = .Nth, flags = {.Of_Type}}
 			t.payload.nth = {0, 1}
 			return t, 0, true
-		case fold_equal(name, "last-of-type"):
+		case spell.ascii_eq_fold(name, "last-of-type"):
 			t = {kind = .Nth, flags = {.Last, .Of_Type}}
 			t.payload.nth = {0, 1}
 			return t, 0, true
-		case fold_equal(name, "only-child"), fold_equal(name, "only-of-type"):
+		case spell.ascii_eq_fold(name, "only-child"), spell.ascii_eq_fold(name, "only-of-type"):
 			flags := Test_Flags{.Of_Type} if len(name) > len("only-child") else {}
 			first := Test{kind = .Nth, flags = flags}
 			first.payload.nth = {0, 1}
@@ -690,7 +687,7 @@ parse_pseudo :: proc(p: ^Parser) -> (t: Test, sub_depth: int, ok: bool) {
 			t = {kind = .Nth, flags = flags + {.Last}}
 			t.payload.nth = {0, 1}
 			return t, 0, true
-		case fold_equal(name, "before"), fold_equal(name, "after"), fold_equal(name, "first-line"), fold_equal(name, "first-letter"):
+		case spell.ascii_eq_fold(name, "before"), spell.ascii_eq_fold(name, "after"), spell.ascii_eq_fold(name, "first-line"), spell.ascii_eq_fold(name, "first-letter"):
 			return {}, 0, refuse(p, start, .Pseudo_Element)
 		}
 		return {}, 0, refuse(p, start, .Pseudo_Class)
@@ -698,13 +695,13 @@ parse_pseudo :: proc(p: ^Parser) -> (t: Test, sub_depth: int, ok: bool) {
 	p.at += 1
 	skip_spaces(p)
 	switch {
-	case fold_equal(name, "is"), fold_equal(name, "where"):
+	case spell.ascii_eq_fold(name, "is"), spell.ascii_eq_fold(name, "where"):
 		list, ld := parse_list_forgiving(p, false) or_return
 		t, sub_depth = {kind = .Is, list = list}, ld
-	case fold_equal(name, "not"):
+	case spell.ascii_eq_fold(name, "not"):
 		list, ld := parse_list(p, false) or_return
 		t, sub_depth = {kind = .Not, list = list}, ld
-	case fold_equal(name, "has"):
+	case spell.ascii_eq_fold(name, "has"):
 		if p.in_has {
 			return {}, 0, refuse(p, start, .Syntax)
 		}
@@ -712,19 +709,19 @@ parse_pseudo :: proc(p: ^Parser) -> (t: Test, sub_depth: int, ok: bool) {
 		defer p.in_has = false
 		list, ld := parse_list(p, true) or_return
 		t, sub_depth = {kind = .Has, list = list}, ld
-	case fold_equal(name, "nth-child"), fold_equal(name, "nth-last-child"), fold_equal(name, "nth-of-type"), fold_equal(name, "nth-last-of-type"):
+	case spell.ascii_eq_fold(name, "nth-child"), spell.ascii_eq_fold(name, "nth-last-child"), spell.ascii_eq_fold(name, "nth-of-type"), spell.ascii_eq_fold(name, "nth-last-of-type"):
 		flags: Test_Flags
-		if fold_equal(name[:min(8, len(name))], "nth-last") {
+		if spell.ascii_eq_fold(name[:min(8, len(name))], "nth-last") {
 			flags += {.Last}
 		}
-		if fold_equal(name[len(name) - 7:], "of-type") {
+		if spell.ascii_eq_fold(name[len(name) - 7:], "of-type") {
 			flags += {.Of_Type}
 		}
 		t = {kind = .Nth, flags = flags}
 		t.payload.nth.a, t.payload.nth.b = parse_nth(p) or_return
 		before_of := p.at
 		skip_spaces(p)
-		if .Of_Type not_in flags && p.at > before_of && fold_equal(p.src[p.at:min(p.at + 2, len(p.src))], "of") && !name_continues_at(p, 2) {
+		if .Of_Type not_in flags && p.at > before_of && spell.ascii_eq_fold(p.src[p.at:min(p.at + 2, len(p.src))], "of") && !name_continues_at(p, 2) {
 			p.at += 2
 			list, ld := parse_list(p, false) or_return
 			t.list, sub_depth = list, ld

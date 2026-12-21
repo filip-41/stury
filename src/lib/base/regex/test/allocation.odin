@@ -66,45 +66,25 @@ test_compile_survives_a_failing_allocator :: proc(t: ^testing.T) {
 			)
 			testing.expectf(t, ok_err == {}, "%q: %v", subject.pattern, ok_err)
 			baseline := run_search(&ok_re, subject.text)
-			for side in 0 ..< 2 {
-				for sticky in ([?]bool{false, true}) {
-					for at in 0 ..< counted[side].count {
-						fails := [2]testkit.Failing{{fail_at = -1}, {fail_at = -1}}
-						fails[side].fail_at, fails[side].sticky = at, sticky
-						a, b: mem.Dynamic_Arena
-						re, err := regex.compile(
-							subject.pattern,
-							syntax,
-							flags,
-							failing_over(&fails[0], &a),
-							failing_over(&fails[1], &b),
-							spans = spans,
-						)
-						if err.kind == .None {
-							testing.expectf(
-								t,
-								run_search(&re, subject.text) == baseline,
-								"%q, allocation %d of %d failed, answers differ",
-								subject.pattern,
-								at + 1,
-								side,
-							)
-						} else {
-							testing.expectf(
-								t,
-								err.kind == .Memory,
-								"%q, allocation %d of %d failed: %v",
-								subject.pattern,
-								at + 1,
-								side,
-								err,
-							)
-						}
-						mem.dynamic_arena_destroy(&a)
-						mem.dynamic_arena_destroy(&b)
-					}
-				}
+			Compile_Ctx :: struct {
+				pattern, text: string,
+				syntax:        regex.Syntax,
+				flags:         regex.Flags,
+				spans:         bool,
+				baseline:      Answer,
 			}
+			sweep_fails(t, Compile_Ctx{subject.pattern, subject.text, syntax, flags, spans, baseline}, counted[0].count, counted[1].count, false, proc(t: ^testing.T, c: Compile_Ctx, fails: [2]testkit.Failing, side, at: int) {
+				f := fails
+				a, b: mem.Dynamic_Arena
+				defer mem.dynamic_arena_destroy(&a)
+				defer mem.dynamic_arena_destroy(&b)
+				re, err := regex.compile(c.pattern, c.syntax, c.flags, failing_over(&f[0], &a), failing_over(&f[1], &b), spans = c.spans)
+				if err.kind == .None {
+					testing.expectf(t, run_search(&re, c.text) == c.baseline, "%q, allocation %d of %d failed, answers differ", c.pattern, at + 1, side)
+				} else {
+					testing.expectf(t, err.kind == .Memory, "%q, allocation %d of %d failed: %v", c.pattern, at + 1, side, err)
+				}
+			})
 			mem.dynamic_arena_destroy(&arena)
 			mem.dynamic_arena_destroy(&scratch_arena)
 		}
@@ -116,6 +96,26 @@ failing_over :: proc(f: ^testkit.Failing, arena: ^mem.Dynamic_Arena) -> mem.Allo
 	mem.dynamic_arena_init(arena)
 	f.backing = mem.dynamic_arena_allocator(arena)
 	return testkit.failing_allocator(f)
+}
+
+sweep_fails :: proc(
+	t: ^testing.T,
+	ctx: $C,
+	n0, n1: int,
+	sticky_only: bool,
+	check: proc(t: ^testing.T, ctx: C, fails: [2]testkit.Failing, side, at: int),
+) {
+	counts := [2]int{n0, n1}
+	for side in 0 ..< 2 {
+		for sticky in ([?]bool{false, true}) {
+			if sticky_only && !sticky { continue }
+			for at in 0 ..< counts[side] {
+				fails := [2]testkit.Failing{{fail_at = -1}, {fail_at = -1}}
+				fails[side].fail_at, fails[side].sticky = at, sticky
+				check(t, ctx, fails, side, at)
+			}
+		}
+	}
 }
 
 Answer :: struct {
@@ -211,6 +211,7 @@ test_search_survives_a_failing_allocator :: proc(t: ^testing.T) {
 test_many_classes_compile_in_linear_time :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	arena: mem.Dynamic_Arena
+	defer mem.dynamic_arena_destroy(&arena)
 	allocator := growing(&arena)
 	pattern := strings.repeat("[ab]", 100_000, context.temp_allocator)
 	re, message := compile(pattern, {ecma = true}, allocator, allocator)
@@ -223,8 +224,10 @@ test_many_classes_compile_in_linear_time :: proc(t: ^testing.T) {
 test_regex_allocates_only_from_the_callers_allocators :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	arena: mem.Dynamic_Arena
+	defer mem.dynamic_arena_destroy(&arena)
 	allocator := growing(&arena)
 	scratch_arena: mem.Dynamic_Arena
+	defer mem.dynamic_arena_destroy(&scratch_arena)
 	scratch_allocator := growing(&scratch_arena)
 	context.allocator, context.temp_allocator = mem.panic_allocator(), mem.panic_allocator()
 	scratch := scratch_of(allocator)
@@ -258,13 +261,8 @@ test_regex_allocates_only_from_the_callers_allocators :: proc(t: ^testing.T) {
 @(test)
 test_large_oom_and_sample_survive_failing_allocator :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	// Nil allocator must cleanly report `.Memory` without crashing.
+	// Growing the translated I-Regexp buffer past an OOM must free the replaced block on non-arena scratch allocators.
 	{
-		_, err := regex.compile(`(?:ab)*`, .Oniguruma, {}, mem.nil_allocator(), mem.nil_allocator())
-		testing.expect_value(t, err.kind, regex.Error_Kind.Memory)
-		_, ierr := regex.compile(`[a-z]+(\p{Nd}{1,4})`, .I_Regexp_Anchored, {}, mem.nil_allocator(), mem.nil_allocator())
-		testing.expect_value(t, ierr.kind, regex.Error_Kind.Memory)
-		// Growing the translated I-Regexp buffer past an OOM must free the replaced block on non-arena scratch allocators.
 		dots := strings.repeat(".", 100, context.temp_allocator)
 		for at in 0 ..< 6 {
 			track: mem.Tracking_Allocator
@@ -272,15 +270,12 @@ test_large_oom_and_sample_survive_failing_allocator :: proc(t: ^testing.T) {
 			defer mem.tracking_allocator_destroy(&track)
 			fail := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = at, sticky = true}
 			a: mem.Dynamic_Arena
-			_, rerr := regex.compile(dots, .I_Regexp_Anchored, {}, growing(&a), testkit.failing_allocator(&fail))
-			mem.dynamic_arena_destroy(&a)
+			defer mem.dynamic_arena_destroy(&a)
+			_, rerr := regex.compile(dots, .I_Regexp_Anchored, {}, growing(&a), failing_over(&fail, &a))
 			testing.expectf(t, rerr.kind == .None || rerr.kind == .Memory, "iregexp resize OOM at=%d: %v", at, rerr)
 			testing.expect_value(t, len(track.allocation_map), 0)
 			testing.expect_value(t, len(track.bad_free_array), 0)
 		}
-		state := u64(7)
-		_, serr := regex.sample(`[a-z]+`, &state, 3, 4, mem.nil_allocator(), mem.nil_allocator())
-		testing.expect_value(t, serr.kind, regex.Error_Kind.Memory)
 	}
 	// Failing compile on > 8 KiB DFA, `.Split_Head`, `\Q...\E`, wide class, pipe run, quantifier run.
 	patterns := [?]struct {
@@ -299,21 +294,24 @@ test_large_oom_and_sample_survive_failing_allocator :: proc(t: ^testing.T) {
 	}
 	for p in patterns {
 		syntax, flags := split(p.mode)
-		for side in 0 ..< 2 {
-			for at in 0 ..< 16 {
-				fails := [2]testkit.Failing{{fail_at = -1}, {fail_at = -1}}
-				fails[side].fail_at, fails[side].sticky = at, true
-				a, b: mem.Dynamic_Arena
-				_, err := regex.compile(p.pattern, syntax, flags, failing_over(&fails[0], &a), failing_over(&fails[1], &b))
-				testing.expectf(t, err.kind == .None || err.kind == .Memory, "%q side=%d at=%d: %v", p.pattern[:min(len(p.pattern), 24)], side, at + 1, err)
-				mem.dynamic_arena_destroy(&a)
-				mem.dynamic_arena_destroy(&b)
-			}
+		Pat_Ctx :: struct {
+			pattern: string,
+			syntax:  regex.Syntax,
+			flags:   regex.Flags,
 		}
+		sweep_fails(t, Pat_Ctx{p.pattern, syntax, flags}, 16, 16, true, proc(t: ^testing.T, c: Pat_Ctx, fails: [2]testkit.Failing, side, at: int) {
+			f := fails
+			a, b: mem.Dynamic_Arena
+			defer mem.dynamic_arena_destroy(&a)
+			defer mem.dynamic_arena_destroy(&b)
+			_, err := regex.compile(c.pattern, c.syntax, c.flags, failing_over(&f[0], &a), failing_over(&f[1], &b))
+			testing.expectf(t, err.kind == .None || err.kind == .Memory, "%q side=%d at=%d: %v", c.pattern[:min(len(c.pattern), 24)], side, at + 1, err)
+		})
 	}
 	// Subroutine call search must survive OOM without trapping on missing `.Call_Frame`.
 	{
 		arena: mem.Dynamic_Arena
+		defer mem.dynamic_arena_destroy(&arena)
 		allocator := growing(&arena)
 		re, err := regex.compile(`(?<a>x\g<a>|y)`, .Oniguruma, {}, allocator, allocator)
 		testing.expect_value(t, err, regex.Error{})
@@ -333,27 +331,22 @@ test_large_oom_and_sample_survive_failing_allocator :: proc(t: ^testing.T) {
 	}
 	// `sample` under tracking + failing allocators (padded & unpadded) must never leak or crash.
 	for least in ([?]int{0, 12}) {
-		for side in 0 ..< 2 {
-			for at in -1 ..< 10 {
-				track: mem.Tracking_Allocator
-				mem.tracking_allocator_init(&track, context.allocator)
-				defer mem.tracking_allocator_destroy(&track)
-				ta := mem.tracking_allocator(&track)
-				fails := [2]testkit.Failing{{backing = ta, fail_at = -1}, {backing = ta, fail_at = -1}}
-				if at >= 0 {
-					fails[side].fail_at, fails[side].sticky = at, true
-				}
-				state := u64(19)
-				drawn, serr := regex.sample(`^[a-z]{2,4}[0-9]+`, &state, 3, least, testkit.failing_allocator(&fails[0]), testkit.failing_allocator(&fails[1]))
-				if serr.kind == .None {
-					delete(drawn, testkit.failing_allocator(&fails[0]))
-				} else {
-					testing.expect_value(t, serr.kind, regex.Error_Kind.Memory)
-				}
-				testing.expect_value(t, len(track.allocation_map), 0)
-				testing.expect_value(t, len(track.bad_free_array), 0)
+		sweep_fails(t, least, 10, 10, true, proc(t: ^testing.T, least: int, fails: [2]testkit.Failing, _, _: int) {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			defer mem.tracking_allocator_destroy(&track)
+			ta := mem.tracking_allocator(&track)
+			f := [2]testkit.Failing{{backing = ta, fail_at = fails[0].fail_at, sticky = fails[0].sticky}, {backing = ta, fail_at = fails[1].fail_at, sticky = fails[1].sticky}}
+			state := u64(19)
+			drawn, serr := regex.sample(`^[a-z]{2,4}[0-9]+`, &state, 3, least, testkit.failing_allocator(&f[0]), testkit.failing_allocator(&f[1]))
+			if serr.kind == .None {
+				delete(drawn, testkit.failing_allocator(&f[0]))
+			} else {
+				testing.expect_value(t, serr.kind, regex.Error_Kind.Memory)
 			}
-		}
+			testing.expect_value(t, len(track.allocation_map), 0)
+			testing.expect_value(t, len(track.bad_free_array), 0)
+		})
 	}
 }
 
@@ -366,7 +359,6 @@ test_zero_allocator_returns_oom_without_crashing :: proc(t: ^testing.T) {
 	valid := growing(&arena)
 	defer mem.dynamic_arena_destroy(&arena)
 	zero: mem.Allocator
-
 	for syntax in ([?]regex.Syntax{.Oniguruma, .Ecma, .I_Regexp, .I_Regexp_Anchored}) {
 		_, err := regex.compile(`[a-z]+`, syntax, {}, zero, zero)
 		testing.expectf(t, err.kind == .Memory, "compile(%v, zero, zero): %v", syntax, err)
@@ -375,24 +367,26 @@ test_zero_allocator_returns_oom_without_crashing :: proc(t: ^testing.T) {
 		_, err = regex.compile(`[a-z]+`, syntax, {}, valid, zero)
 		testing.expectf(t, err.kind == .Memory, "compile(%v, valid, zero): %v", syntax, err)
 	}
-
+	for syntax in ([?]regex.Syntax{.Oniguruma, .I_Regexp_Anchored}) {
+		_, err := regex.compile(`[a-z]+(\p{Nd}{1,4})`, syntax, {}, mem.nil_allocator(), mem.nil_allocator())
+		testing.expectf(t, err.kind == .Memory, "compile(%v, nil, nil): %v", syntax, err)
+	}
 	testing.expect_value(t, regex.refusal(`[a-z]+`, .Oniguruma, {}, zero, zero).kind, regex.Error_Kind.Memory)
 	testing.expect_value(t, regex.refusal(`[a-z]+`, .Oniguruma, {}, valid, zero).kind, regex.Error_Kind.Memory)
 	testing.expect_value(t, regex.refusal(`(`, .Oniguruma, {}, zero, valid).kind, regex.Error_Kind.Memory)
 	testing.expect_value(t, regex.refusal(`(`, .Oniguruma, {}, mem.nil_allocator(), valid).kind, regex.Error_Kind.Memory)
 
 	state := u64(11)
-	_, serr := regex.sample(`[a-z]+`, &state, 2, 4, zero, zero)
-	testing.expect_value(t, serr.kind, regex.Error_Kind.Memory)
-	_, serr = regex.sample(`[a-z]+`, &state, 2, 4, valid, zero)
+	for bad in ([?]mem.Allocator{zero, mem.nil_allocator()}) {
+		_, serr := regex.sample(`[a-z]+`, &state, 2, 4, bad, bad)
+		testing.expect_value(t, serr.kind, regex.Error_Kind.Memory)
+		_, merr := regex.scratch_make(bad)
+		testing.expect_value(t, merr.kind, regex.Error_Kind.Memory)
+	}
+	_, serr := regex.sample(`[a-z]+`, &state, 2, 4, valid, zero)
 	testing.expect_value(t, serr.kind, regex.Error_Kind.Memory)
 	_, serr = regex.sample(`[a-z]+`, &state, 2, 4, zero, valid)
 	testing.expect_value(t, serr.kind, regex.Error_Kind.Memory)
-
-	_, merr := regex.scratch_make(zero)
-	testing.expect_value(t, merr.kind, regex.Error_Kind.Memory)
-	_, merr = regex.scratch_make(mem.nil_allocator())
-	testing.expect_value(t, merr.kind, regex.Error_Kind.Memory)
 
 	// Deeply nested look-arounds unwinding under OOM must never exhaust SPARE_BYTES into a nil-deref.
 	nested_look := strings.concatenate(
@@ -437,29 +431,44 @@ test_inclusion_survives_a_failing_allocator :: proc(t: ^testing.T) {
 		mem.dynamic_arena_destroy(&wa)
 		mem.dynamic_arena_destroy(&sa)
 
-		for side in 0 ..< 2 {
-			for sticky in ([?]bool{false, true}) {
-				for at in 0 ..< counted[side].count {
-					fails := [2]testkit.Failing{{fail_at = -1}, {fail_at = -1}}
-					fails[side].fail_at, fails[side].sticky = at, sticky
-					a, b: mem.Dynamic_Arena
-					res, wit, has_w := regex.conjunction_included(
-						{tc.a}, tc.b,
-						failing_over(&fails[0], &a),
-						failing_over(&fails[1], &b),
-					)
-					if res == .Included {
-						testing.expect_value(t, res, tc.want_res)
-					} else if res == .Not_Included {
-						testing.expect_value(t, res, tc.want_res)
-						if has_w {
-							testing.expect_value(t, wit, tc.want_wit)
-						}
-					}
-					mem.dynamic_arena_destroy(&a)
-					mem.dynamic_arena_destroy(&b)
+		Inc_Case :: struct {
+			a, b:      string,
+			want_res:  regex.Inclusion,
+			want_wit:  string,
+			want_hasw: bool,
+		}
+		sweep_fails(t, Inc_Case{tc.a, tc.b, tc.want_res, tc.want_wit, tc.want_hasw}, counted[0].count, counted[1].count, false, proc(t: ^testing.T, c: Inc_Case, fails: [2]testkit.Failing, _, _: int) {
+			f := fails
+			a, b: mem.Dynamic_Arena
+			defer mem.dynamic_arena_destroy(&a)
+			defer mem.dynamic_arena_destroy(&b)
+			res, wit, has_w := regex.conjunction_included({c.a}, c.b, failing_over(&f[0], &a), failing_over(&f[1], &b))
+			if res == .Included || res == .Not_Included {
+				testing.expect_value(t, res, c.want_res)
+				if res == .Not_Included && has_w {
+					testing.expect_value(t, wit, c.want_wit)
 				}
 			}
-		}
+		})
 	}
+	// Shortest-witness BFS order (no trailing-\n shortcut) and product-edge DoS cap.
+	arena: mem.Dynamic_Arena
+	alloc := growing(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	r1, w1, ok1 := regex.conjunction_included({"^(a\\n|b)$"}, "^$", alloc, alloc)
+	testing.expect(t, r1 == .Not_Included && ok1 && w1 == "b")
+	r2, w2, ok2 := regex.conjunction_included({"^a\\n$"}, "^a$", alloc, alloc)
+	testing.expect(t, r2 == .Not_Included && ok2 && w2 == "a\n")
+	bits: [11]string
+	for b in 0 ..< 11 {
+		sb := strings.builder_make(context.temp_allocator)
+		strings.write_string(&sb, "^[")
+		for x in 0 ..< 2048 {
+			if x & (1 << uint(b)) != 0 { strings.write_rune(&sb, rune(0x0100 + x)) }
+		}
+		strings.write_string(&sb, "]$")
+		bits[b] = strings.to_string(sb)
+	}
+	r3, _, _ := regex.conjunction_included(bits[:], "^$", alloc, alloc)
+	testing.expect_value(t, r3, regex.Inclusion.Unknown)
 }

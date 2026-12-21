@@ -2,7 +2,6 @@ package html
 
 import "base:intrinsics"
 import "base:runtime"
-import "stury:lib/core/docbuf"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -83,8 +82,8 @@ stream_verify_html_tree :: proc(
 		if orig_root == 0 && int(count) == len(orig_doc.nodes) {
 			facts_cur, facts_end = 0, len(fa)
 		} else if fa[0].node < end_a && fa[len(fa) - 1].node >= orig_root {
-			facts_cur = docbuf.facts_from(fa, orig_root)
-			facts_end = docbuf.facts_from(fa, end_a)
+			facts_cur = tape.facts_from(fa, orig_root)
+			facts_end = tape.facts_from(fa, end_a)
 		}
 	}
 

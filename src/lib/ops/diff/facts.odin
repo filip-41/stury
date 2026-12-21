@@ -15,10 +15,14 @@ FACT_KINDS := [?]tape.Fact_Kind{.Comment, .Comment_Inline, .Comment_Foot, .Tag, 
 @(private = "file")
 DIFF_FACT_MASK :: tape.Facts{.Comment, .Comment_Inline, .Comment_Foot, .Tag, .Tag_Number, .Anchor, .Attribute}
 
-// Fact kinds at least one document holds in `present`.
+// Fact kinds at least one document holds in `present` (plus `.Tag` when either doc carries `.Dates`).
 @(private, require_results)
 init_facts :: proc "contextless" (a, b: ^tape.Document) -> tape.Facts {
-	return DIFF_FACT_MASK & (a.present | b.present)
+	active := DIFF_FACT_MASK & (a.present | b.present)
+	if .Dates in (a.flags | b.flags) {
+		active += {.Tag}
+	}
+	return active
 }
 
 // Whether neither subtree holds any active fact (nor a document flagged `.Dates` a date tag), so equal subtrees have
@@ -31,11 +35,11 @@ quiet :: proc "contextless" (d: ^Differ, a, b: Val) -> bool {
 	check_spelled := .Tag in d.active_facts
 	for v, side in ([2]Val{a, b}) {
 		doc := d.docs[side]
+		if check_spelled && .Dates in doc.flags {
+			return false
+		}
 		if doc.present & d.active_facts == {} {
 			continue
-		}
-		if check_spelled && .Tag in doc.present && .Dates in doc.flags {
-			return false
 		}
 		if len(v.group) > 0 {
 			for n in v.group {
@@ -57,30 +61,12 @@ subtree_has_facts :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Inde
 		return false
 	}
 	end := tape.node_after(doc, at)
-	lo, hi := 0, len(doc.facts)
-	for lo < hi {
-		mid := lo + (hi - lo) >> 1
-		if doc.facts[mid].node < at {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
+	lo := tape.facts_from(doc.facts, at)
 	return lo < len(doc.facts) && doc.facts[lo].node < end
 }
 
-@(private = "file", cold, require_results)
-attrs_pair_equal_slow :: #force_no_inline proc(d: ^Differ, da, db: ^tape.Document, kta, vta, ktb, vtb: tape.Token) -> bool {
-	kba, vba, kbb, vbb: [256]u8 = ---, ---, ---, ---
-	ksa, _, okka := read_token_text(da, kta, kba[:], d.scratch)
-	vsa, _, okva := read_token_text(da, vta, vba[:], d.scratch)
-	ksb, _, okkb := read_token_text(db, ktb, kbb[:], d.scratch)
-	vsb, _, okvb := read_token_text(db, vtb, vbb[:], d.scratch)
-	return okka && okva && okkb && okvb && ksa == ksb && vsa == vsb
-}
-
-// Fast check for when two nodes hold identical `.Attribute` facts in the same order, avoiding `"k=v"` scratch
-// allocations and sorting on unchanged elements. Any mismatch or reordering falls back to `fact_texts`.
+// Fast check for when two nodes hold identical `.Attribute` facts in the same order, avoiding allocations
+// and sorting on unchanged elements. Any mismatch or reordering falls back to `diff_attrs`.
 @(private = "file", require_results)
 attrs_equal_ordered :: proc(d: ^Differ, da, db: ^tape.Document, fa, fb: []tape.Fact) -> bool #no_bounds_check {
 	plain_docs := (.Held not_in da.flags) && (.Held not_in db.flags)
@@ -108,7 +94,7 @@ attrs_equal_ordered :: proc(d: ^Differ, da, db: ^tape.Document, fa, fb: []tape.F
 			}
 			continue
 		}
-		if !attrs_pair_equal_slow(d, da, db, kta, vta, ktb, vtb) {
+		if !strings_equal_slow(d, kta, ktb, 0, 1) || !strings_equal_slow(d, vta, vtb, 0, 1) {
 			return false
 		}
 	}
@@ -118,7 +104,7 @@ attrs_equal_ordered :: proc(d: ^Differ, da, db: ^tape.Document, fa, fb: []tape.F
 @(private, cold, require_results)
 diff_facts :: #force_no_inline proc(d: ^Differ, a, b: tape.Node_Index) -> Error {
 	da, db := d.docs[0], d.docs[1]
-	check_spelled := .Tag in d.active_facts && ((.Tag in da.present && .Dates in da.flags) || (.Tag in db.present && .Dates in db.flags))
+	check_spelled := .Tag in d.active_facts && (.Dates in (da.flags | db.flags))
 	fa := tape.facts_of(da, a) if len(da.facts) > 0 else nil
 	fb := tape.facts_of(db, b) if len(db.facts) > 0 else nil
 	if len(fa) == 0 && len(fb) == 0 && !check_spelled {
@@ -149,9 +135,13 @@ diff_facts :: #force_no_inline proc(d: ^Differ, a, b: tape.Node_Index) -> Error 
 		if d.scratch_gate.refused {
 			return .Out_Of_Memory
 		}
-		old_texts := fact_texts(d, da, a, fa, kind, old_buf[:]) or_return
-		new_texts := fact_texts(d, db, b, fb, kind, new_buf[:]) or_return
-		if !slice.equal(old_texts, new_texts) {
+		old_texts, old_eq := fact_texts(d, da, a, fa, kind, old_buf[:]) or_return
+		new_texts, new_eq := fact_texts(d, db, b, fb, kind, new_buf[:]) or_return
+		same := slice.equal(old_texts, new_texts)
+		if same && kind == .Attribute && (old_eq || new_eq) {
+			same = attr_pairs_equal(d, da, db, fa, fb) or_return
+		}
+		if !same {
 			if d.opts.max_changes > 0 && len(d.changes) >= d.opts.max_changes {
 				d.truncated = true
 				return nil
@@ -169,6 +159,41 @@ diff_facts :: #force_no_inline proc(d: ^Differ, a, b: tape.Node_Index) -> Error 
 		}
 	}
 	return nil
+}
+
+// Cold delimiter-safe comparison for `.Attribute` sets when a key contains `'='` (e.g. `("a=b","c")` vs `("a","b=c")`).
+@(private = "file", cold, require_results)
+attr_pairs_equal :: #force_no_inline proc(d: ^Differ, da, db: ^tape.Document, fa, fb: []tape.Fact) -> (eq: bool, err: Error) {
+	read_pairs :: proc(d: ^Differ, doc: ^tape.Document, facts: []tape.Fact) -> (out: [][2]string, err: Error) {
+		ps: [dynamic][2]string
+		ps.allocator = d.scratch
+		kb, vb: [256]u8 = ---, ---
+		for f in facts {
+			if f.kind != .Attribute {
+				continue
+			}
+			kt, vt := tape.attribute(doc, f)
+			ks, ko, okk := read_token_text(doc, kt, kb[:], d.scratch)
+			vs, vo, okv := read_token_text(doc, vt, vb[:], d.scratch)
+			if d.scratch_gate.refused {
+				return nil, .Out_Of_Memory
+			}
+			if okk && okv {
+				if ko == nil && tape.aliases_buf(ks, kb[:]) { ks = strings.clone(ks, d.scratch) or_return }
+				if vo == nil && tape.aliases_buf(vs, vb[:]) { vs = strings.clone(vs, d.scratch) or_return }
+				append(&ps, [2]string{ks, vs}) or_return
+			}
+		}
+		if len(ps) > 1 {
+			base_sort.by(ps[:], proc(x, y: [2]string) -> bool {
+				return x[0] < y[0] || (x[0] == y[0] && x[1] < y[1])
+			})
+		}
+		return ps[:], nil
+	}
+	pa := read_pairs(d, da, fa) or_return
+	pb := read_pairs(d, db, fb) or_return
+	return slice.equal(pa, pb), nil
 }
 
 @(private = "file", require_results)
@@ -196,7 +221,7 @@ fact_texts :: proc(
 	facts: []tape.Fact,
 	kind: tape.Fact_Kind,
 	buf: []string,
-) -> (res: []string, err: Error) {
+) -> (res: []string, saw_eq: bool, err: Error) {
 	n := 0
 	spill: [dynamic]string
 	#partial switch kind {
@@ -205,17 +230,8 @@ fact_texts :: proc(
 			if f.kind != kind {
 				continue
 			}
-			body := string(tape.fact_body(doc, f))
-			// Strip one delimiter-adjacent space so `/* x */` and `# x` normalize to `"x"`.
-			if tape.fact_lead(f.spelling) > 0 && len(body) > 0 && body[0] == ' ' {
-				body = body[1:]
-			}
-			if tape.fact_tail(f.spelling) > 0 && len(body) > 0 && body[len(body) - 1] == ' ' {
-				body = body[:len(body) - 1]
-			}
-			push_fact_text(d, buf, &n, &spill, body) or_return
+			push_fact_text(d, buf, &n, &spill, tape.comment_text(doc, f)) or_return
 		}
-		return spill[:] if len(spill) > 0 else buf[:n], nil
 	case .Tag_Number:
 		nbuf: [24]u8 = ---
 		for f in facts {
@@ -235,26 +251,17 @@ fact_texts :: proc(
 				push_fact_text(d, buf, &n, &spill, cloned) or_return
 			}
 		}
-		return spill[:] if len(spill) > 0 else buf[:n], nil
-	case .Tag:
+	case .Tag, .Anchor:
 		for f in facts {
-			if f.kind == .Tag {
+			if f.kind == kind {
 				push_fact_text(d, buf, &n, &spill, string(tape.fact_body(doc, f))) or_return
 			}
 		}
-		if n == 0 && len(spill) == 0 {
+		if kind == .Tag && n == 0 && len(spill) == 0 {
 			if date := tape.date_kind(doc, at); date != .None {
 				push_fact_text(d, buf, &n, &spill, tape.DATE_NAMES[date]) or_return
 			}
 		}
-		return spill[:] if len(spill) > 0 else buf[:n], nil
-	case .Anchor:
-		for f in facts {
-			if f.kind == .Anchor {
-				push_fact_text(d, buf, &n, &spill, string(tape.fact_body(doc, f))) or_return
-			}
-		}
-		return spill[:] if len(spill) > 0 else buf[:n], nil
 	case .Attribute:
 		kb, vb: [256]u8 = ---, ---
 		for f in facts {
@@ -265,9 +272,12 @@ fact_texts :: proc(
 			ks, _, okk := read_token_text(doc, kt, kb[:], d.scratch)
 			vs, _, okv := read_token_text(doc, vt, vb[:], d.scratch)
 			if d.scratch_gate.refused {
-				return nil, .Out_Of_Memory
+				return nil, false, .Out_Of_Memory
 			}
 			if okk && okv {
+				if strings.index_byte(ks, '=') >= 0 {
+					saw_eq = true
+				}
 				pair := strings.concatenate({ks, "=", vs}, d.scratch) or_return
 				push_fact_text(d, buf, &n, &spill, pair) or_return
 			}
@@ -276,7 +286,7 @@ fact_texts :: proc(
 		if len(out) > 1 {
 			base_sort.ordered(out)
 		}
-		return out, nil
+		return out, saw_eq, nil
 	}
-	return nil, nil
+	return spill[:] if len(spill) > 0 else buf[:n], false, nil
 }

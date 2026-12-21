@@ -40,14 +40,12 @@ run_zstd :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 	mode := flags & 0x03
 	max_out := u64(256 * 1024)
 	if (flags & 0x80) != 0 {
-		// Allows testing max_output_size == 0 with enforce_output_limit == true.
-		max_out = u64(int(flags & 0x1F) * 128)
+		// Keep max_out >= 1 because max_output_size == 0 means unlimited in zstd.decompress.
+		max_out = max(u64(1), u64(int(flags & 0x1F) * 128))
 	}
 	dopts := zstd.Options{
-		max_output_size      = max_out,
-		max_window_size      = 1024 * 1024,
-		max_ratio            = 64 if (flags & 0x40) != 0 else 0,
-		enforce_output_limit = true,
+		max_output_size = max_out,
+		max_window_size = 1024 * 1024,
 	}
 
 	switch mode {
@@ -68,14 +66,11 @@ run_zstd :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 			return
 		}
 
-		dec, ierr := zstd.decoder_init(alloc)
-		if ierr != .None {
-			return
-		}
+		dec: zstd.Decoder
 		defer zstd.decoder_destroy(&dec)
 		buf := make([dynamic]u8, alloc)
 		defer delete(buf)
-		err2 := zstd.decoder_decompress_into(&dec, &buf, src, dopts)
+		err2 := zstd.decompress_exact_with(&dec, src, len(out1) if err1 == .None else int(max_out), &buf, alloc, dopts)
 		if err1 == .None && err2 == .None {
 			if !bytes.equal(out1, buf[:]) {
 				fc.fuzz_abort("zstd: one-shot vs reusable decoder output mismatch")
@@ -215,10 +210,9 @@ run_encoding :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 	opts := encoding.Options{
 		max_output_bytes = max_out,
 		replace_invalid  = (flags & 0x10) != 0,
-		keep_bom         = (flags & 0x20) != 0,
 	}
 
-	out, _, owned, err := encoding.transcode_to_utf8(src, enc, opts, alloc)
+	out, _, owned, _, err := encoding.transcode_to_utf8(src, enc, opts, alloc)
 	defer if owned {
 		delete(out, alloc)
 	}
@@ -244,7 +238,7 @@ run_encoding :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 			fc.fuzz_abort("encoding(%v): transcode_from_utf8 failed on valid UTF-8: %v", rt, eerr)
 		}
 		defer delete(encoded, alloc)
-		back, _, b_owned, berr := encoding.transcode_to_utf8(encoded, rt, encoding.Options{keep_bom = false}, alloc)
+		back, _, b_owned, _, berr := encoding.transcode_to_utf8(encoded, rt, encoding.Options{}, alloc)
 		if berr.kind != .None {
 			if berr.kind == .Out_Of_Memory {
 				return
@@ -255,7 +249,7 @@ run_encoding :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 			delete(back, alloc)
 		}
 		want := out
-		if !with_bom && len(want) >= 3 && want[0] == 0xEF && want[1] == 0xBB && want[2] == 0xBF {
+		if len(want) >= 3 && want[0] == 0xEF && want[1] == 0xBB && want[2] == 0xBF {
 			want = want[3:]
 		}
 		if !bytes.equal(want, back) {

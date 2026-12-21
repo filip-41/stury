@@ -4,7 +4,8 @@ import "base:intrinsics"
 import "stury:lib/base/kernel"
 
 // UTF-8 bytes of U+FFFD.
-REPLACEMENT :: [3]u8{0xEF, 0xBF, 0xBD}
+@(rodata)
+REPLACEMENT := [3]u8{0xEF, 0xBF, 0xBD}
 
 // Copies one non-ASCII UTF-8 character from `p` to `out`, or writes U+FFFD for the maximal ill-formed subpart.
 // Caller ensures `p < end`, `p[0] >= 0x80`, and `out` has room for 4 bytes.
@@ -42,10 +43,13 @@ ascii_eq_fold :: #force_inline proc "contextless" (a, b: string) -> bool #no_bou
 	return true
 }
 
+// UTF-8 bytes of the leading BOM (U+FEFF).
+UTF8_BOM :: [3]u8{0xEF, 0xBB, 0xBF}
+
 // Length of a leading UTF-8 BOM (3 or 0).
 @(require_results)
 bom_length :: #force_inline proc "contextless" (src: []u8) -> int {
-	return 3 if len(src) >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF else 0
+	return 3 if len(src) >= 3 && src[0] == UTF8_BOM[0] && src[1] == UTF8_BOM[1] && src[2] == UTF8_BOM[2] else 0
 }
 
 // End of the run of ASCII decimal digits at `p` (`p <= end`).

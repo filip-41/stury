@@ -1710,8 +1710,8 @@ ods_review_regressions :: proc(t: ^testing.T) {
 			r1_n, _ := tape.element(tape.Reader{doc = &doc2}, tape.ROOT, 1)
 			c19_n, p19 := tape.member(tape.Reader{doc = &doc2}, r1_n, "c19", .Last)
 			testing.expect_value(t, p19, tape.Presence.Found)
-			num19, _, _, exact19 := tape.number_exact(&doc2, c19_n)
-			testing.expect(t, exact19 && num19 == 999)
+			num19, exact19 := tape.node_number(&doc2, c19_n)
+			testing.expect(t, exact19 && num19.kind == .Int && i64(num19.bits) == 999)
 		}
 	}
 }

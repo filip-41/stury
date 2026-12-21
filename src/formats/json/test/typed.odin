@@ -1394,7 +1394,7 @@ when ODIN_OS != .Windows {
 		Past_4_Gib :: [1 << 32 + 8]u8
 		for T in ([]typeid{Huge, []Past_4_Gib, ^Huge, map[string]Past_4_Gib}) {
 			_, e := typed.plan_make(T, "json", allocator = context.temp_allocator)
-			expect_nil(t, e)
+			testing.expect_value(t, expect_bad_option(t, e), "type")
 		}
 		_, e := json.plan_make([1 << 32 - 1]u8, allocator = context.temp_allocator)
 		expect_nil(t, e)

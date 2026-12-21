@@ -2,6 +2,7 @@ package engine
 
 import "base:runtime"
 import "core:compress"
+import "core:compress/bzip2"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:formats/arrow"
@@ -58,9 +59,9 @@ is_bzip2_stream :: proc "contextless" (data: []u8) -> bool #no_bounds_check {
 	if len(data) < 10 || data[0] != 'B' || data[1] != 'Z' || data[2] != 'h' || data[3] < '1' || data[3] > '9' {
 		return false
 	}
-	block := data[4] == 0x31 && data[5] == 0x41 && data[6] == 0x59 && data[7] == 0x26 && data[8] == 0x53 && data[9] == 0x59
-	eos := data[4] == 0x17 && data[5] == 0x72 && data[6] == 0x45 && data[7] == 0x38 && data[8] == 0x50 && data[9] == 0x90
-	return block || eos
+	magic := (u64(data[4]) << 40) | (u64(data[5]) << 32) | (u64(data[6]) << 24) |
+		(u64(data[7]) << 16) | (u64(data[8]) << 8) | u64(data[9])
+	return magic == bzip2.BLOCK_MAGIC || magic == bzip2.END_MAGIC
 }
 
 // Detects the compression container of `data` from magic bytes using `core:compress.which` plus RFC 8878 Zstd framing
@@ -124,10 +125,10 @@ strip_compression_suffix :: proc "contextless" (path: string) -> (stripped: stri
 	}
 	ext := path[last_dot + 1:]
 	for s in COMP_SUFFIXES {
-		if ascii_eq_fold(ext, s.ext) {
+		if spell.ascii_eq_fold(ext, s.ext) {
 			stem := path[:last_dot]
 			_, inner_dot := path_ext_bounds(stem)
-			is_dotenv := ascii_eq_fold(path[base_start:last_dot], ".env")
+			is_dotenv := spell.ascii_eq_fold(path[base_start:last_dot], ".env")
 			return stem if (inner_dot > base_start || is_dotenv) else path, s.kind
 		}
 	}
@@ -139,12 +140,12 @@ format_of_path :: proc "contextless" (path: string) -> (entry: Format_Entry, fra
 	clean, _ := strip_compression_suffix(path)
 	base_start, dot := path_ext_bounds(clean)
 	base := clean[base_start:]
-	if ascii_eq_fold(base, "uv.lock") || ascii_eq_fold(base, "Cargo.lock") {
+	if spell.ascii_eq_fold(base, "uv.lock") || spell.ascii_eq_fold(base, "Cargo.lock") {
 		if e, found := entry_of_id(.Toml_1_1); found {
 			return e, e.default_framing, true
 		}
 	}
-	if ascii_eq_fold(base, ".env") {
+	if spell.ascii_eq_fold(base, ".env") {
 		if e, found := entry_of_id(.Dotenv); found {
 			return e, e.default_framing, true
 		}
@@ -155,7 +156,7 @@ format_of_path :: proc "contextless" (path: string) -> (entry: Format_Entry, fra
 	if e, f, found := format_and_framing_by_ext(clean[dot + 1:]); found {
 		return e, f, true
 	}
-	if len(base) > 5 && ascii_eq_fold(base[:5], ".env.") {
+	if len(base) > 5 && spell.ascii_eq_fold(base[:5], ".env.") {
 		if e, found := entry_of_id(.Dotenv); found {
 			return e, e.default_framing, true
 		}
@@ -601,10 +602,10 @@ detect_msgpack :: proc(src: []u8, allocator: runtime.Allocator) -> (Framing, boo
 
 @(private = "file")
 looks_like_html :: proc "contextless" (s: []u8) -> bool {
-	if len(s) >= 14 && ascii_eq_fold(string(s[:14]), "<!doctype html") {
+	if len(s) >= 14 && spell.ascii_eq_fold(string(s[:14]), "<!doctype html") {
 		return len(s) == 14 || is_ascii_ws(s[14]) || s[14] == '>'
 	}
-	if len(s) >= 5 && ascii_eq_fold(string(s[:5]), "<html") {
+	if len(s) >= 5 && spell.ascii_eq_fold(string(s[:5]), "<html") {
 		return len(s) == 5 || is_ascii_ws(s[5]) || s[5] == '>' || s[5] == '/'
 	}
 	return false
@@ -617,8 +618,8 @@ starts_like_html :: proc "contextless" (s: []u8) -> bool {
 	}
 	t := string(s)
 	return t[:4] == "<!--" ||
-		(len(t) >= 5 && (ascii_eq_fold(t[:5], "<html") || ascii_eq_fold(t[:5], "<head") || ascii_eq_fold(t[:5], "<meta"))) ||
-		(len(t) >= 9 && ascii_eq_fold(t[:9], "<!doctype"))
+		(len(t) >= 5 && (spell.ascii_eq_fold(t[:5], "<html") || spell.ascii_eq_fold(t[:5], "<head") || spell.ascii_eq_fold(t[:5], "<meta"))) ||
+		(len(t) >= 9 && spell.ascii_eq_fold(t[:9], "<!doctype"))
 }
 
 @(private = "file")
@@ -1029,7 +1030,7 @@ probe_looks_like_html_tag :: proc "contextless" (s: []u8) -> bool {
 		"link", "title", "script", "style", "pre", "code",
 	}
 	for ht in HTML_TAGS {
-		if ascii_eq_fold(tag, ht) {
+		if spell.ascii_eq_fold(tag, ht) {
 			return true
 		}
 	}
@@ -1064,7 +1065,7 @@ probe_validate_html :: proc(win, rest: []u8, truncated: bool, allocator: runtime
 	}
 	// Doctype-less HTML documents (e.g. `<html><body>...</body></html>`) fail strict
 	// `html.validate(.Html)` only on `missing-doctype`; retry with a synthetic doctype.
-	if !(len(rest) >= 9 && ascii_eq_fold(string(rest[:9]), "<!doctype")) {
+	if !(len(rest) >= 9 && spell.ascii_eq_fold(string(rest[:9]), "<!doctype")) {
 		prefix := "<!DOCTYPE html>"
 		buf, berr := make([]u8, len(prefix) + len(rest), allocator)
 		if berr == nil {

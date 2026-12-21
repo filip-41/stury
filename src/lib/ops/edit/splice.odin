@@ -139,10 +139,7 @@ apply_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allocator
 		}
 		prev_lo = s.lo
 	}
-	if !strictly_sorted || has_moves {
-		// Tie-breaking invariant at equal `lo`: move blocks sort before non-move splices and wider move blocks
-		// sort before narrower ones (`a.hi > b.hi`) so nested move blocks enclose their children, whereas
-		// non-move splices sort shorter first (`[lo, lo)` insertion before `[lo, hi)` replacement).
+	if !strictly_sorted {
 		sort_splices(splices, allocator) or_return
 	}
 	if has_hws_del {
@@ -160,7 +157,7 @@ apply_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allocator
 // non-move splices sort shorter first (`[lo, lo)` insertion before `[lo, hi)` replacement).
 @(private = "file")
 sort_splices :: proc(splices: []Splice, allocator: runtime.Allocator) -> Error {
-	order := alloc_exact_uninit(int, len(splices), allocator) or_return
+	order := tape.alloc_slice(int, len(splices), allocator, zero = false) or_return
 	defer delete(order, allocator)
 	for i in 0 ..< len(order) {
 		order[i] = i
@@ -182,7 +179,7 @@ sort_splices :: proc(splices: []Splice, allocator: runtime.Allocator) -> Error {
 			if ae != be {
 				return ae
 			}
-			if a.base_node != b.base_node && a.base_node != tape.NO_NODE && b.base_node != tape.NO_NODE {
+			if a.base_node != b.base_node {
 				return a.base_node > b.base_node if ae else a.base_node < b.base_node
 			}
 		}
@@ -210,12 +207,17 @@ sort_splices :: proc(splices: []Splice, allocator: runtime.Allocator) -> Error {
 }
 
 @(private = "file")
+splice_record :: #force_inline proc "contextless" (s: Splice, dst_lo, dst_hi: u64, subtree_only: bool) -> Splice_Record {
+	return {src_lo = s.lo, src_hi = s.hi, dst_lo = dst_lo, dst_hi = dst_hi, base_node = s.base_node, subtree_only = subtree_only, full_rewalk = .Full_Rewalk in s.flags}
+}
+
+@(private = "file")
 @(require_results)
 apply_flat_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allocator) -> (out: []u8, records: []Splice_Record, rewritten: []Byte_Range, err: Error) {
 	reach, total, n_rewritten := u64(0), i64(len(src)), 0
 	for s in splices {
 		if s.lo < reach || s.lo > s.hi || s.hi > u64(len(src)) {
-			return nil, nil, nil, refuse(.Layout_Reflow_Needed, "overlapping or out-of-range splices", s.base_node, s.lo)
+			return nil, nil, nil, refuse(.Layout_Reflow_Needed, "overlapping or out-of-range splices", s.lo)
 		}
 		reach = s.hi
 		total += i64(len(s.text)) - i64(s.hi - s.lo)
@@ -228,21 +230,21 @@ apply_flat_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 	}
 	raw: []u8
 	if total > 0 {
-		raw = alloc_exact_uninit(u8, int(total), allocator) or_return
+		raw = tape.alloc_slice(u8, int(total), allocator, zero = false) or_return
 	}
 	defer if err != nil && raw != nil {
 		delete(raw, allocator)
 	}
 	recs: []Splice_Record
 	if len(splices) > 0 {
-		recs = alloc_exact_uninit(Splice_Record, len(splices), allocator) or_return
+		recs = tape.alloc_slice(Splice_Record, len(splices), allocator, zero = false) or_return
 	}
 	defer if err != nil && recs != nil {
 		delete(recs, allocator)
 	}
 	rew: []Byte_Range
 	if n_rewritten > 0 {
-		rew = alloc_exact_uninit(Byte_Range, n_rewritten, allocator) or_return
+		rew = tape.alloc_slice(Byte_Range, n_rewritten, allocator, zero = false) or_return
 	}
 	w, at, ri := 0, u64(0), 0
 	for s, i in splices {
@@ -254,15 +256,7 @@ apply_flat_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 			w += copy(raw[w:], s.text)
 		}
 		dst_hi := u64(w)
-		recs[i] = {
-			src_lo       = s.lo,
-			src_hi       = s.hi,
-			dst_lo       = dst_lo,
-			dst_hi       = dst_hi,
-			base_node    = s.base_node,
-			subtree_only = .Subtree_Only in s.flags,
-			full_rewalk  = .Full_Rewalk in s.flags,
-		}
+		recs[i] = splice_record(s, dst_lo, dst_hi, .Subtree_Only in s.flags)
 		if .Rewritten in s.flags {
 			rew[ri] = {dst_lo, dst_hi}
 			ri += 1
@@ -299,7 +293,7 @@ lower_bound_splice_lo :: proc "contextless" (inner: []Splice, lo: u64) -> int {
 apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allocator) -> (out: []u8, records: []Splice_Record, rewritten: []Byte_Range, err: Error) {
 	Frame :: struct {
 		splices:        []Splice,
-		lo, hi, at:     u64,
+		hi, at:         u64,
 		i, m_idx:       int,
 		in_move:        bool,
 		moves:          []Move,
@@ -321,35 +315,23 @@ apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 	buf.allocator = allocator
 	if init_cap > 0 {
 		non_zero_reserve(&buf, init_cap) or_return
-		if cap(buf) < init_cap {
-			return nil, nil, nil, .Out_Of_Memory
-		}
 	}
 	defer delete(buf)
 	recs: [dynamic]Splice_Record
 	recs.allocator = allocator
 	if len(splices) > 0 {
 		non_zero_reserve(&recs, len(splices)) or_return
-		if cap(recs) < len(splices) {
-			return nil, nil, nil, .Out_Of_Memory
-		}
 	}
 	defer delete(recs)
 	rew: [dynamic]Byte_Range
 	rew.allocator = allocator
 	if n_rewritten > 0 {
 		non_zero_reserve(&rew, n_rewritten) or_return
-		if cap(rew) < n_rewritten {
-			return nil, nil, nil, .Out_Of_Memory
-		}
 	}
 	defer delete(rew)
 	stack: [dynamic]Frame
 	stack.allocator = allocator
 	non_zero_reserve(&stack, 16) or_return
-	if cap(stack) < 16 {
-		return nil, nil, nil, .Out_Of_Memory
-	}
 	defer delete(stack)
 
 	append(&stack, Frame{splices = splices, hi = u64(len(src)), parent_rec_idx = -1, parent_rew_idx = -1}) or_return
@@ -378,7 +360,7 @@ apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 				continue
 			}
 			if m.lo > m.hi || m.hi > u64(len(src)) {
-				return nil, nil, nil, refuse(.Layout_Reflow_Needed, "out-of-range move in reordered block", tape.NO_NODE, m.lo)
+				return nil, nil, nil, refuse(.Layout_Reflow_Needed, "out-of-range move in reordered block", m.lo)
 			}
 			if len(f.inner) == 0 {
 				if m.lo < m.hi {
@@ -389,7 +371,7 @@ apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 			sub_lo := lower_bound_splice_lo(f.inner, m.lo)
 			if sub_lo > 0 && f.inner[sub_lo - 1].hi > m.lo {
 				bad := f.inner[sub_lo - 1]
-				return nil, nil, nil, refuse(.Layout_Reflow_Needed, "inner splice straddles move boundary", bad.base_node, bad.lo)
+				return nil, nil, nil, refuse(.Layout_Reflow_Needed, "inner splice straddles move boundary", bad.lo)
 			}
 			other_owns_hi := false
 			checked_hi := false
@@ -400,7 +382,7 @@ apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 					break
 				}
 				if in_s.lo < m.hi && in_s.hi > m.hi {
-					return nil, nil, nil, refuse(.Layout_Reflow_Needed, "inner splice straddles move boundary", in_s.base_node, in_s.lo)
+					return nil, nil, nil, refuse(.Layout_Reflow_Needed, "inner splice straddles move boundary", in_s.lo)
 				}
 				if in_s.lo == m.hi {
 					if in_s.hi != m.hi {
@@ -429,7 +411,6 @@ apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 			}
 			append(&stack, Frame{
 				splices        = f.inner[sub_lo:sub_hi],
-				lo             = m.lo,
 				hi             = m.hi,
 				at             = m.lo,
 				parent_rec_idx = -1,
@@ -448,7 +429,7 @@ apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 
 		s := f.splices[f.i]
 		if s.lo < f.at || s.lo > s.hi || s.hi > f.hi {
-			return nil, nil, nil, refuse(.Layout_Reflow_Needed, "overlapping splices in reordered block", s.base_node, s.lo)
+			return nil, nil, nil, refuse(.Layout_Reflow_Needed, "overlapping splices in reordered block", s.lo)
 		}
 		if s.lo > f.at {
 			append(&buf, ..src[f.at:s.lo]) or_return
@@ -463,15 +444,7 @@ apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 			}
 			dst_hi := u64(len(buf))
 			if len(stack) == 1 {
-				append(&recs, Splice_Record{
-					src_lo       = s.lo,
-					src_hi       = s.hi,
-					dst_lo       = dst_lo,
-					dst_hi       = dst_hi,
-					base_node    = s.base_node,
-					subtree_only = .Subtree_Only in s.flags,
-					full_rewalk  = .Full_Rewalk in s.flags,
-				}) or_return
+				append(&recs, splice_record(s, dst_lo, dst_hi, .Subtree_Only in s.flags)) or_return
 			}
 			if .Rewritten in s.flags {
 				append(&rew, Byte_Range{dst_lo, dst_hi}) or_return
@@ -483,7 +456,7 @@ apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 		j := f.i
 		for j < len(f.splices) && f.splices[j].lo < s.hi {
 			if f.splices[j].hi > s.hi {
-				return nil, nil, nil, refuse(.Layout_Reflow_Needed, "inner splice straddles move block", f.splices[j].base_node, f.splices[j].lo)
+				return nil, nil, nil, refuse(.Layout_Reflow_Needed, "inner splice straddles move block", f.splices[j].lo)
 			}
 			j += 1
 		}
@@ -492,15 +465,7 @@ apply_move_splices :: proc(src: []u8, splices: []Splice, allocator: runtime.Allo
 		dst_lo := u64(len(buf))
 		rec_idx, rew_idx := -1, -1
 		if len(stack) == 1 {
-			append(&recs, Splice_Record{
-				src_lo       = s.lo,
-				src_hi       = s.hi,
-				dst_lo       = dst_lo,
-				dst_hi       = dst_lo,
-				base_node    = s.base_node,
-				subtree_only = false,
-				full_rewalk  = .Full_Rewalk in s.flags,
-			}) or_return
+			append(&recs, splice_record(s, dst_lo, dst_lo, false)) or_return
 			rec_idx = len(recs) - 1
 		}
 		if .Rewritten in s.flags {
@@ -558,34 +523,12 @@ push_move_str :: proc(moves: ^[dynamic]Move, s: string, allocator: runtime.Alloc
 	return nil
 }
 
-push_move_nl_indent :: proc(moves: ^[dynamic]Move, eol, indent: string, comma: bool, allocator: runtime.Allocator) -> runtime.Allocator_Error {
-	extra := 1 if comma else 0
-	if len(eol) > max(int) - len(indent) - extra {
-		return .Out_Of_Memory
-	}
-	b := alloc_exact_uninit(u8, extra + len(eol) + len(indent), allocator) or_return
-	w := 0
-	if comma {
-		b[0] = ','
-		w = 1
-	}
-	w += copy(b[w:], eol)
-	copy(b[w:], indent)
-	if _, err := append(moves, Move{text = b, written = true}); err != nil {
-		delete(b, allocator)
-		return err
-	}
-	return nil
-}
-
-// Removes splices contained in `[lo, hi]` from `splices` (optionally preserving a splice at `hi` owned by
-// `keep_at_hi_node`). Does not free `s.text` or `s.moves`, because composer splices may borrow `Edit_Node`
-// storage or live in `run_text_commit`'s scratch arena.
-drop_splices_in_range :: proc(splices: ^[dynamic]Splice, lo, hi: u64, keep_at_hi_node := tape.NO_NODE) {
+// Removes splices contained in `[lo, hi]` from `splices`. Does not free `s.text` or `s.moves`, because
+// composer splices may borrow `Edit_Node` storage or live in `run_text_commit`'s scratch arena.
+drop_splices_in_range :: proc(splices: ^[dynamic]Splice, lo, hi: u64) {
 	w := 0
 	for s in splices^ {
-		inside := s.lo >= lo && s.hi <= hi && !(keep_at_hi_node != tape.NO_NODE && s.base_node == keep_at_hi_node && s.lo == hi)
-		if inside {
+		if s.lo >= lo && s.hi <= hi {
 			continue
 		}
 		splices[w] = s

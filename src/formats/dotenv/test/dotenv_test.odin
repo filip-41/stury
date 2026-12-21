@@ -769,14 +769,14 @@ test_edit_positional_insert_facts_and_raw_hardening :: proc(t: ^testing.T) {
 	for raw in ([?]string{"#injected", " #injected", "val # injected comment", "val\nEVIL=1", "val\n", "val   ", "\"ok\" # injected"}) {
 		br := raw
 		testkit.expect_edit_refusal(t, ops, src, &br, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document, p: rawptr) {
-			_, serr := edit.set_path(ov, {tape.Name("A")}, edit.val_raw((^string)(p)^))
+			_, serr := edit.set_path(ov, {tape.Name("A")}, edit.Edit_Value{kind = .Raw, text = (^string)(p)^})
 			testing.expect_value(tt, serr, nil)
 		}, .Format_Impossible)
 	}
 
 	// Valid raw fragments succeed.
 	if ok_doc, ok_res, ok := testkit.run_edit_doc(t, ops, src, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
-		_, sok := edit.set_path(ov, {tape.Name("A")}, edit.val_raw(`"quoted\nval"`))
+		_, sok := edit.set_path(ov, {tape.Name("A")}, edit.Edit_Value{kind = .Raw, text = `"quoted\nval"`})
 		testing.expect_value(tt, sok, nil)
 	}); ok {
 		defer tape.destroy(&ok_doc)

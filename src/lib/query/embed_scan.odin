@@ -627,39 +627,15 @@ scan_peg_balanced_body :: proc "contextless" (src: string, body_lo: int) -> (bod
 			i += 1
 			for i < n && src[i] != '\n' { i += 1 }
 		case '\'', '"':
-			str_start := i
-			i += 1
-			closed := false
-			for i < n {
-				ch := src[i]
-				if ch == '\\' {
-					if i + 1 >= n { break }
-					i += 2; continue
-				}
-				if ch == c {
-					if c == '\'' && i + 1 < n && src[i + 1] == '\'' { i += 2; continue }
-					i += 1; closed = true; break
-				}
-				i += 1
-			}
-			if !closed { return n, n, str_start, "unterminated string literal in ~peg", false }
+			lit_end, lit_ok := peg.scan_string_literal(src, i)
+			if !lit_ok { return n, n, i, "unterminated string literal in ~peg", false }
+			i = lit_end
 		case '@':
 			i += 2 if (i + 1 < n && src[i + 1] == '[') else 1
 		case '[':
-			cls_start := i
-			i += 1
-			if i < n && src[i] == '^' { i += 1 }
-			closed := false
-			for i < n {
-				ch := src[i]
-				if ch == '\\' {
-					if i + 1 >= n { break }
-					i += 2; continue
-				}
-				if ch == ']' { i += 1; closed = true; break }
-				i += 1
-			}
-			if !closed { return n, n, cls_start, "unterminated character class in ~peg", false }
+			cls_end, cls_ok := peg.scan_class_literal(src, i)
+			if !cls_ok { return n, n, i, "unterminated character class in ~peg", false }
+			i = cls_end
 		case '~':
 			if i + 2 >= n || src[i + 1] != 'r' || src[i + 2] != '/' { i += 1; continue }
 			_, _, _, _, rx_end, rx_ok := peg.scan_regex_literal(src, i)

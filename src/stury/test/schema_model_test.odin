@@ -1,13 +1,8 @@
 package stury_tests
 
-import "base:runtime"
-import "core:strings"
 import "core:testing"
 import "stury:formats/json"
-import "stury:lib/core/tape"
-import "stury:lib/ops/edit"
 import schema_check "stury:lib/schema/check"
-import "stury:lib/schema/model"
 import "stury:lib/schema/rules"
 import "stury:stury"
 import "stury:testkit"
@@ -88,115 +83,6 @@ ddl_compile_with_table_meta :: proc(t: ^testing.T) {
 	testing.expect(t, uc_is_sql)
 	testing.expect_value(t, uc_ext.uncompiled_checks, 1)
 	stury.destroy(uc_m_sc)
-}
-
-@(test)
-model_migrations_compat_and_named_schema_validators :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-
-	Cfg_V1 :: struct {
-		schema_version: int    `stury:"schema_version"`,
-		host:           string `stury:"host"`,
-	}
-	Cfg_V2 :: struct {
-		schema_version: int    `stury:"schema_version"`,
-		endpoint:       string `stury:"endpoint"`,
-		port:           int    `stury:"port"`,
-	}
-
-	m1, e1 := model.compile(nil, Cfg_V1)
-	testing.expect_value(t, e1, nil)
-	defer model.destroy(&m1)
-	m2, e2 := model.compile(nil, Cfg_V2)
-	testing.expect_value(t, e2, nil)
-	defer model.destroy(&m2)
-
-	plan: model.Migration_Plan
-	testing.expect_value(t, model.migration_plan_init(&plan, 2), nil)
-	defer model.migration_plan_destroy(&plan)
-
-	testing.expect_value(t, model.register_version_model(&plan, 1, &m1), nil)
-	testing.expect_value(t, model.register_version_model(&plan, 2, &m2), nil)
-
-	migrate_v1_to_v2 :: proc(ov: ^stury.Overlay, _: rawptr, _: runtime.Allocator) -> model.Error {
-		root, rerr := edit.ensure_root(ov)
-		if rerr != nil {
-			return nil
-		}
-		_ = edit.rename_member(ov, root, "host", "endpoint")
-		_, _ = edit.set_path(ov, {tape.Name("port")}, edit.val_int(8080))
-		_, _ = edit.set_path(ov, {tape.Name("schema_version")}, edit.val_int(2))
-		return nil
-	}
-	testing.expect_value(t, model.register_migration(&plan, 1, 2, migrate_v1_to_v2), nil)
-
-	v1_doc, d1_err := stury.build(transmute([]u8)string(`{"schema_version":1,"host":"api.local"}`), json.Spec.Json)
-	testing.expect_value(t, d1_err, stury.Error(nil))
-	defer stury.destroy(&v1_doc)
-
-	// `migrate_document` rewrites v1 -> v2 document.
-	mig_doc, mres, merr := model.migrate_document(&plan, &v1_doc)
-	testing.expect_value(t, merr, nil)
-	defer stury.destroy(&mig_doc)
-	testing.expect(t, mres.migrated && mres.from_version == 1 && mres.to_version == 2 && mres.steps_run == 1)
-
-	// `versioned_load_document` migrates and loads into `Cfg_V2`.
-	vm := model.Versioned_Model(Cfg_V2){target = &m2, plan = &plan}
-	loaded: Cfg_V2
-	vl_res, vl_err := model.versioned_load_document(&vm, &v1_doc, &loaded)
-	testing.expect_value(t, vl_err, nil)
-	defer delete(loaded.endpoint)
-	testing.expect(t, vl_res.migrated && loaded.schema_version == 2 && loaded.endpoint == "api.local" && loaded.port == 8080)
-
-	// Custom version extractor via `set_version_extractor`.
-	custom_extract :: proc(_: ^stury.Document, _: rawptr) -> (int, bool) { return 1, true }
-	model.set_version_extractor(&plan, custom_extract)
-	no_ver_doc, nv_err := stury.build(transmute([]u8)string(`{"host":"custom.local"}`), json.Spec.Json)
-	testing.expect_value(t, nv_err, stury.Error(nil))
-	defer stury.destroy(&no_ver_doc)
-	loaded2: Cfg_V2
-	_, vl2_err := model.versioned_load_document(&vm, &no_ver_doc, &loaded2, migrate_opts = {skip_source_validation = true})
-	testing.expect_value(t, vl2_err, nil)
-	defer delete(loaded2.endpoint)
-	testing.expect_value(t, loaded2.endpoint, "custom.local")
-
-	// Named field validators via `Validator_Registry` + struct tag.
-	Account :: struct {
-		email: string `stury:"email" model:"validate=is_email"`,
-	}
-
-	vr: model.Validator_Registry
-	model.validator_registry_init(&vr)
-	defer model.validator_registry_destroy(&vr)
-
-	check_email :: proc(val: rules.Value, r: ^model.Report, _: rawptr) {
-		buf: [128]u8
-		s, owned, ok := rules.value_string(val, buf[:], r.allocator)
-		defer if owned {
-			delete(s, r.allocator)
-		}
-		if !ok || !strings.contains(s, "@") {
-			model.fail(r, "must contain @")
-		}
-	}
-	testing.expect_value(t, model.register_named_validator(&vr, "is_email", check_email), nil)
-
-	ma, ma_err := model.compile(nil, Account, {validators = &vr})
-	testing.expect_value(t, ma_err, nil)
-	defer model.destroy(&ma)
-
-	good_acc, ga_err := stury.build(transmute([]u8)string(`{"email":"ada@example.test"}`), json.Spec.Json)
-	bad_acc, ba_err := stury.build(transmute([]u8)string(`{"email":"not-an-email"}`), json.Spec.Json)
-	testing.expect(t, ga_err == nil && ba_err == nil)
-	defer stury.destroy(&good_acc)
-	defer stury.destroy(&bad_acc)
-
-	acc_out: Account
-	testing.expect_value(t, model.load_document(&ma, &good_acc, &acc_out), nil)
-	delete(acc_out.email)
-	bad_load_err := model.load_document(&ma, &bad_acc, &acc_out)
-	testing.expect(t, bad_load_err != nil)
-	model.error_destroy(bad_load_err)
 }
 
 @(test)

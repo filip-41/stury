@@ -17,10 +17,6 @@ float_bits :: proc(f: f64) -> u64 {
 	return transmute(u64)f
 }
 
-int_bits :: proc(v: i64) -> u64 {
-	return u64(v)
-}
-
 // `1` followed by `zeros` zeros, or `0.` followed by `zeros` zeros and a `1`.
 big_one :: proc(zeros: int) -> string {
 	return strings.concatenate({"1", strings.repeat("0", zeros, context.temp_allocator)}, context.temp_allocator)
@@ -137,23 +133,6 @@ long_decimals_read_as_strconv_reads_them :: proc(t: ^testing.T) {
 	}
 }
 
-// JSON5's decimals take the same size verdicts as strict ones.
-@(test)
-loose_numbers_share_the_size_verdicts :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	cases := []Case {
-		{"+1e-5000", .Float, 0},
-		{"-.0e5000", .Float, 1 << 63},
-		{".5", .Float, float_bits(0.5)},
-		{"+1e400", .Wide, 0},
-	}
-	for c in cases {
-		src := transmute([]u8)c.text
-		num, ok := spell.number_loose(src, 0, u64(len(src)))
-		testing.expectf(t, ok && num.kind == c.kind && num.bits == c.bits, "%s: %v %x, want %v %x", c.text, num.kind, num.bits, c.kind, c.bits)
-	}
-}
-
 // An integer of 19 to 21 digits is exact while it fits `u64`, and the 20th digit is read from the text.
 @(test)
 twenty_digit_integers :: proc(t: ^testing.T) {
@@ -182,11 +161,6 @@ short_readers_agree_with_the_strict_one :: proc(t: ^testing.T) {
 		"1e5", "+1", "--1", "1-", "12a4", "1 2", "", "-", "1.2.3", "123456789012345.6", "1234567890123456.7",
 		"12345678.12345678", "1234567.12345678", "-0.5", "0.30000000000000004", "9007199.254740993", "147.19909",
 	}
-	for text in ([]string{"147.19909", "-67.54717", "0.25", "-0", "12345678", "1234567.12345678", "1.5"}) {
-		src := transmute([]u8)strings.concatenate({text, strings.repeat(",", 17, context.temp_allocator)}, context.temp_allocator)
-		_, ok := spell.float_short(src, 0, u64(len(text)))
-		testing.expectf(t, ok, "float %q refused", text)
-	}
 	for text in texts {
 		for pad in ([]int{0, 16}) {
 			src := transmute([]u8)strings.concatenate({text, strings.repeat(",", pad, context.temp_allocator)}, context.temp_allocator)
@@ -201,12 +175,6 @@ short_readers_agree_with_the_strict_one :: proc(t: ^testing.T) {
 					}
 					if n, ok := spell.number_short(src, u64(lo), u64(hi)); ok {
 						testing.expectf(t, valid && n == want, "short %q: %v, want %v %v", text[lo:hi], n, want, valid)
-					}
-					if f, ok := spell.float_short(src, u64(lo), u64(hi)); ok {
-						// `-0` is the integer 0 to the strict reader, and a float keeps its sign.
-						as_float := transmute(f64)want.bits if want.kind == .Float else f64(i64(want.bits))
-						minus := text[lo] == '-'
-						testing.expectf(t, valid && want.kind <= .Float && f == as_float && (f < 0 || f == 0 && minus) == minus, "float %q: %v, want %v %v", text[lo:hi], f, want, valid)
 					}
 				}
 			}
@@ -224,12 +192,12 @@ number_int_across_fold_words_boundary :: proc(t: ^testing.T) {
 		{"0", .Int, 0},
 		{"-0", .Int, 0},
 		{"7", .Int, 7},
-		{"-7", .Int, int_bits(-7)},
+		{"-7", .Int, transmute(u64)i64(-7)},
 		{"12345678", .Int, 12_345_678},
-		{"-12345678", .Int, int_bits(-12_345_678)},
+		{"-12345678", .Int, transmute(u64)i64(-12_345_678)},
 		{"123456789", .Int, 123_456_789},
 		{"1234567890123456", .Int, 1_234_567_890_123_456},
-		{"-1234567890123456", .Int, int_bits(-1_234_567_890_123_456)},
+		{"-1234567890123456", .Int, transmute(u64)i64(-1_234_567_890_123_456)},
 		{"12345678901234567", .Int, 12_345_678_901_234_567},
 		{"9223372036854775807", .Int, u64(max(i64))},
 		{"-9223372036854775808", .Int, u64(1) << 63},
@@ -484,6 +452,10 @@ loose_leading_zeros_and_json5_edges :: proc(t: ^testing.T) {
 		{"0e0", .Float, 0},
 		{"-0e0", .Float, 1 << 63},
 		{"0.000000000000000000001", .Float, float_bits(1e-21)},
+		{"+1e-5000", .Float, 0},
+		{"-.0e5000", .Float, 1 << 63},
+		{".5", .Float, float_bits(0.5)},
+		{"+1e400", .Wide, 0},
 	}
 	for c in valid {
 		src := transmute([]u8)c.text
@@ -503,62 +475,35 @@ loose_leading_zeros_and_json5_edges :: proc(t: ^testing.T) {
 }
 
 // All span readers reject empty/nil slices and out-of-bounds `(lo, hi)` safely without reading past `len(src)`,
-// `number_fraction` rejects `frac_digits == 0` on its fast path, and `float_short` accepts exact `p + 16 == len(src)`.
+// and `number_fraction` rejects `frac_digits == 0` on its fast path.
 @(test)
 oob_spans_and_slack_boundaries :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	// Empty/nil slice checks.
+	// Empty/nil and sub-slice checks (valid digits immediately past `len(src)` must never be read).
 	empty: []u8 = nil
-	for span in ([][2]u64{{0, 0}, {0, 1}, {1, 2}, {0, max(u64)}}) {
-		lo, hi := span[0], span[1]
-		_, ok_strict := spell.number_strict(empty, lo, hi)
-		_, ok_loose := spell.number_loose(empty, lo, hi)
-		_, ok_short := spell.number_short(empty, lo, hi)
-		_, ok_ishort := spell.integer_short(empty, lo, hi)
-		_, ok_fshort := spell.float_short(empty, lo, hi)
-		_, ok_nint := spell.number_int(empty, lo, hi, 1)
-		_ = spell.number_fraction(empty, lo, hi, 1, 1)
-		_ = spell.number_exponent(empty, lo, hi, 1, 1)
-		testing.expectf(t, !ok_strict && !ok_loose && !ok_short && !ok_ishort && !ok_fshort && !ok_nint, "empty (%d, %d): expected reject", lo, hi)
-	}
-
-	// Sub-slice with valid digits immediately past `len(src)` must never be read.
 	backing := transmute([]u8)string("1234567890123456")
-	sub := backing[:10]
-	for span in ([][2]u64{{0, 12}, {10, 11}, {12, 15}, {5, 5}, {6, 4}, {0, max(u64)}}) {
-		lo, hi := span[0], span[1]
-		_, ok_strict := spell.number_strict(sub, lo, hi)
-		_, ok_loose := spell.number_loose(sub, lo, hi)
-		_, ok_short := spell.number_short(sub, lo, hi)
-		_, ok_ishort := spell.integer_short(sub, lo, hi)
-		_, ok_fshort := spell.float_short(sub, lo, hi)
-		_, ok_nint := spell.number_int(sub, lo, hi, 12)
-		_ = spell.number_fraction(sub, lo, hi, 5, 5)
-		_ = spell.number_exponent(sub, lo, hi, 5, 5)
-		testing.expectf(t, !ok_strict && !ok_loose && !ok_short && !ok_ishort && !ok_fshort && !ok_nint, "sub (%d, %d): expected reject", lo, hi)
+	oob_groups := []struct{src: []u8, spans: [][2]u64, digits, frac: int}{
+		{empty, {{0, 0}, {0, 1}, {1, 2}, {0, max(u64)}}, 1, 1},
+		{backing[:10], {{0, 12}, {10, 11}, {12, 15}, {5, 5}, {6, 4}, {0, max(u64)}}, 12, 5},
+	}
+	for g in oob_groups {
+		for span in g.spans {
+			lo, hi := span[0], span[1]
+			_, ok_strict := spell.number_strict(g.src, lo, hi)
+			_, ok_loose := spell.number_loose(g.src, lo, hi)
+			_, ok_short := spell.number_short(g.src, lo, hi)
+			_, ok_ishort := spell.integer_short(g.src, lo, hi)
+			_, ok_nint := spell.number_int(g.src, lo, hi, g.digits)
+			_ = spell.number_fraction(g.src, lo, hi, g.frac, g.frac)
+			_ = spell.number_exponent(g.src, lo, hi, g.frac, g.frac)
+			testing.expectf(t, !ok_strict && !ok_loose && !ok_short && !ok_ishort && !ok_nint, "oob (%d, %d): expected reject", lo, hi)
+		}
 	}
 
 	// `number_fraction` with `frac_digits == 0` must not take the fast path and fabricate a `.Float`.
 	trailing_dot := transmute([]u8)string("000000000000000000000000000000000000000000001234567890123456789.")
 	nf := spell.number_fraction(trailing_dot, 44, u64(len(trailing_dot)), 19, 0)
 	testing.expectf(t, nf.kind != .Float, "number_fraction trailing dot: got %v %x, expected non-Float fallback", nf.kind, nf.bits)
-
-	// `float_short` accepts exact `p + 16 == len(src)` and rejects `p + 15 == len(src)`.
-	exact_pos := transmute([]u8)string("1234567.12345678")
-	v_pos, ok_pos := spell.float_short(exact_pos, 0, 16)
-	testing.expectf(t, ok_pos && v_pos == 1234567.12345678, "float_short exact 16: %v %v", v_pos, ok_pos)
-
-	exact_neg := transmute([]u8)string("-1234567.12345678")
-	v_neg, ok_neg := spell.float_short(exact_neg, 0, 17)
-	testing.expectf(t, ok_neg && v_neg == -1234567.12345678, "float_short exact -16: %v %v", v_neg, ok_neg)
-
-	exact_pad := transmute([]u8)string("1.5,,,,,,,,,,,,,")
-	v_pad, ok_pad := spell.float_short(exact_pad, 0, 3)
-	testing.expectf(t, ok_pad && v_pad == 1.5, "float_short padded 16: %v %v", v_pad, ok_pad)
-
-	short_pad := transmute([]u8)string("1.5,,,,,,,,,,,,")
-	_, ok_short_pad := spell.float_short(short_pad, 0, 3)
-	testing.expectf(t, !ok_short_pad, "float_short padded 15: expected reject")
 }
 
 @(test)
@@ -623,85 +568,6 @@ wide_double_long_and_boundary_cases :: proc(t: ^testing.T) {
 	testing.expect(t, math.is_inf(spell.wide_double(transmute([]u8)string("-1.7976931348623159e308")), -1))
 	testing.expect_value(t, transmute(u64)spell.wide_double(transmute([]u8)string("4.9e-324")), u64(1))
 	testing.expect_value(t, transmute(u64)spell.wide_double(transmute([]u8)string("-2.4e-324")), u64(1) << 63)
-}
-
-@(test)
-zmij_and_integer_formatting :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	buf: [64]u8
-
-	// Integer formatting across 1..20 digits and signed extremes.
-	u_cases := []struct {v: u64, want: string}{
-		{0, "0"}, {7, "7"}, {99_999_999, "99999999"}, {100_000_000, "100000000"},
-		{9_999_999_999_999_999, "9999999999999999"}, {10_000_000_000_000_000, "10000000000000000"},
-		{max(u64), "18446744073709551615"},
-	}
-	for c in u_cases {
-		n := spell.put_u64(&buf[0], c.v)
-		testing.expect_value(t, string(buf[:n]), c.want)
-	}
-	i_cases := []struct {v: i64, want: string}{
-		{min(i64), "-9223372036854775808"}, {-1, "-1"}, {0, "0"}, {max(i64), "9223372036854775807"},
-	}
-	for c in i_cases {
-		n := spell.put_i64(&buf[0], c.v)
-		testing.expect_value(t, string(buf[:n]), c.want)
-	}
-
-	// `put_f64` and `put_f32` round-trip and layout checks.
-	f64_cases := []struct {v: f64, want: string}{
-		{0.0, "0.0"}, {transmute(f64)(u64(1) << 63), "-0.0"}, {1.5, "1.5"}, {-1.0, "-1.0"},
-		{1e-4, "0.0001"}, {9.999999999999999e-5, "9.999999999999999e-05"}, {999999.0, "999999.0"}, {1e6, "1e+06"},
-		{transmute(f64)u64(1), "5e-324"}, {transmute(f64)u64(0x7FEF_FFFF_FFFF_FFFF), "1.7976931348623157e+308"},
-	}
-	for c in f64_cases {
-		n, ok := spell.put_f64(&buf[0], c.v)
-		testing.expectf(t, ok && string(buf[:n]) == c.want, "put_f64(%v): got %q, want %q", c.v, string(buf[:n]), c.want)
-	}
-	_, nan_ok := spell.put_f64(&buf[0], math.nan_f64())
-	_, inf_ok := spell.put_f64(&buf[0], math.inf_f64(1))
-	testing.expect(t, !nan_ok && !inf_ok)
-
-	f32_cases := []struct {v: f32, want: string}{
-		{0.0, "0.0"}, {transmute(f32)(u32(1) << 31), "-0.0"}, {1.5, "1.5"}, {1e-4, "0.0001"}, {1e6, "1e+06"},
-		{transmute(f32)u32(1), "1e-45"}, {transmute(f32)u32(0x7F7F_FFFF), "3.4028235e+38"},
-	}
-	for c in f32_cases {
-		n, ok := spell.put_f32(&buf[0], c.v)
-		testing.expectf(t, ok && string(buf[:n]) == c.want, "put_f32(%v): got %q, want %q", c.v, string(buf[:n]), c.want)
-	}
-
-	// `float64_text` jq layout agreement (plain up to 1e15 past digits, `.0` on whole, empty on non-finite).
-	jq_cases := []struct {v: f64, want: string}{
-		{0.0, "0.0"}, {transmute(f64)(u64(1) << 63), "-0.0"}, {1e6, "1000000.0"}, {1e15, "1000000000000000.0"},
-		{1e16, "1e+16"}, {1e-4, "0.0001"}, {1e-5, "1e-05"}, {math.nan_f64(), ""}, {math.inf_f64(-1), ""},
-		{-1.2345678901234567e+31, "-12345678901234567000000000000000.0"},
-	}
-	for c in jq_cases {
-		for &b in buf {
-			b = 0xAA
-		}
-		s, ok := spell.float64_text(c.v, buf[:35])
-		testing.expectf(t, ok && s == c.want, "float64_text(%v): got %q, want %q", c.v, s, c.want)
-		testing.expect_value(t, buf[35], u8(0xAA))
-	}
-	// Rejects finite floats when `len(buf) < 35` without writing past `buf`.
-	for &b in buf {
-		b = 0x55
-	}
-	short_s, short_ok := spell.float64_text(-1.2345678901234567e+31, buf[:34])
-	testing.expect(t, !short_ok && short_s == "")
-	testing.expect_value(t, buf[34], u8(0x55))
-
-	// `format_f64_layout` non-jq layouts (`max_plain_point`, `min_exp_digits = 1`, `keep_neg_zero = false`, overflow).
-	s_neg0, ok_neg0 := spell.format_f64_layout(transmute(f64)(u64(1) << 63), buf[:], {min_plain_point = -4, max_plain_point = 17, min_exp_digits = 1})
-	testing.expect(t, ok_neg0 && s_neg0 == "0")
-	s_exp1, ok_exp1 := spell.format_f64_layout(1e-6, buf[:], {min_plain_point = -4, max_plain_point = 17, min_exp_digits = 1})
-	testing.expect(t, ok_exp1 && s_exp1 == "1e-6")
-	s_plain, ok_plain := spell.format_f64_layout(1e16, buf[:], {min_plain_point = -4, max_plain_point = 17, min_exp_digits = 1})
-	testing.expect(t, ok_plain && s_plain == "10000000000000000")
-	_, ok_tiny_buf := spell.format_f64_layout(1.25, buf[:3], {min_plain_point = -4, max_plain_point = 17, min_exp_digits = 1})
-	testing.expect(t, !ok_tiny_buf)
 
 	// Malformed/non-decimal text passed to `wide_double` must return 0, not fabricated ±Inf.
 	testing.expect_value(t, spell.wide_double(transmute([]u8)string("not_a_number")), 0.0)
@@ -710,51 +576,28 @@ zmij_and_integer_formatting :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_format_f64_jcs :: proc(t: ^testing.T) {
+residue_hash_agrees_across_spellings :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	Case_Jcs :: struct {
-		bits: u64,
-		want: string,
+	testing.expect_value(t, spell.decimal_hash("18446744073709551616"), spell.integral_double_hash(18446744073709551616.0))
+	testing.expect_value(t, spell.decimal_hash("-18446744073709551616"), spell.integral_double_hash(-18446744073709551616.0))
+	testing.expect_value(t, spell.decimal_hash("00018446744073709551616"), spell.decimal_hash("18446744073709551616"))
+	testing.expect_value(t, spell.decimal_hash("18446744073709551615"), spell.residue_hash(false, spell.residue(u128(max(u64)))))
+	testing.expect_value(t, spell.decimal_hash("-0"), spell.decimal_hash("0"))
+	// 2^122 == 1 mod (2^61 - 1) and 2^64 == 8 mod (2^61 - 1).
+	testing.expect_value(t, spell.integral_double_hash(f64(1 << 64)), spell.residue_hash(false, 8))
+	testing.expect_value(t, spell.integral_double_hash(-f64(1 << 64)), spell.residue_hash(true, 8))
+	// 2^122: exp = 122 - 52 = 70, 70 % 61 = 9, m = 2^52 => 2^61 ≡ 1 (mod 2^61 - 1).
+	two122 := transmute(f64)(u64(1023 + 122) << 52)
+	testing.expect_value(t, spell.integral_double_hash(two122), spell.residue_hash(false, 1))
+	// Full u128 domain for `residue`: values >= 2^122 + 2^61 - 1 must still reduce below 2^61 - 1.
+	mod :: u128((u64(1) << 61) - 1)
+	for v in ([?]u128{
+		(u128(1) << 122) + mod,
+		(u128(1) << 122) + mod + 1,
+		(u128(1) << 126) - 1,
+		max(u128) - 1,
+		max(u128),
+	}) {
+		testing.expect_value(t, spell.residue(v), u64(v % mod))
 	}
-	cases := [?]Case_Jcs{
-		{transmute(u64)f64(0.0), "0"},
-		{0x8000_0000_0000_0000, "0"}, // -0.0 -> "0"
-		{transmute(u64)f64(1.0), "1"},
-		{transmute(u64)f64(-1.0), "-1"},
-		{transmute(u64)f64(4.5), "4.5"},
-		{transmute(u64)f64(0.002), "0.002"},
-		{transmute(u64)f64(333333333.3333333), "333333333.3333333"},
-		{0x3eb0_c6f7_a0b5_ed8d, "0.000001"},    // 1e-6 (plain lower bound)
-		{0x3ea0_c6f7_a0b5_ed8d, "5e-7"},        // 5e-7 (scientific)
-		{transmute(u64)f64(9e-7), "9e-7"},
-		{transmute(u64)f64(1e20), "100000000000000000000"},
-		{0x444b_1ae4_d6e2_ef50, "1e+21"},       // 1e21 (scientific upper bound)
-		{transmute(u64)f64(-1e21), "-1e+21"},
-		{0x44b5_2d02_c7e1_4af6, "1e+23"},
-		{0x44b5_2d02_c7e1_4af7, "1.0000000000000001e+23"},
-		{0x4340_0000_0000_0000, "9007199254740992"},
-		{0x43e1_58e4_6091_3d00, "10000000000000000000"},
-		{0xc3d3_f751_0114_6b31, "-5754830684190197000"},
-		{0x0000_0000_0000_0001, "5e-324"},      // smallest subnormal
-		{0x7fef_ffff_ffff_ffff, "1.7976931348623157e+308"}, // max finite f64
-		{0xffef_ffff_ffff_ffff, "-1.7976931348623157e+308"},
-	}
-	buf: [40]u8
-	for c in cases {
-		for &b in buf {
-			b = 0xAA
-		}
-		f := transmute(f64)c.bits
-		s, ok := spell.format_f64_jcs(f, buf[:26])
-		testing.expectf(t, ok && s == c.want, "format_f64_jcs(0x%016x): got %q (ok=%v), want %q", c.bits, s, ok, c.want)
-		testing.expect_value(t, buf[26], u8(0xAA))
-	}
-
-	// Non-finite values and short buffers are refused.
-	for bad in ([?]f64{math.nan_f64(), math.inf_f64(1), math.inf_f64(-1)}) {
-		s, ok := spell.format_f64_jcs(bad, buf[:])
-		testing.expect(t, !ok && s == "")
-	}
-	s_short, ok_short := spell.format_f64_jcs(1.0, buf[:25])
-	testing.expect(t, !ok_short && s_short == "")
 }

@@ -63,14 +63,8 @@ unmarshal :: proc(src: []u8, target: ^$T, spec := Spec.Xml, read := Unmarshal_Op
 @(private = "file")
 unmarshal_into :: proc(src: []u8, target: rawptr, T: typeid, spec: Spec, read: Unmarshal_Options, opts: Options, caller: runtime.Allocator) -> tape.Error {
 	if spec > max(Spec) { return tape.Bad_Option{"spec"} }
-	s := spec
 	cfg := markup.Unmarshal_Config{tag = TAG, rules = &RULES, ignore_attr_marks = ATTR_MARK_NS}
-	return markup.unmarshal_doc(src, target, T, &FORMATS[spec], read, opts, cfg, xml_build_doc, &s, caller)
-}
-
-@(private = "file")
-xml_build_doc :: proc(src: []u8, opts: tape.Options, scratch: runtime.Allocator, ctx: rawptr) -> (tape.Document, tape.Error) {
-	return build(src, (^Spec)(ctx)^, opts, scratch)
+	return markup.unmarshal_doc(src, target, T, &FORMATS[spec], read, opts, cfg, spec, build, caller)
 }
 
 // Writes `value`, of a type the plan takes, as an XML text of `spec` under `opts` in a buffer from `allocator` that

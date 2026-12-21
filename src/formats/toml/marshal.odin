@@ -186,13 +186,6 @@ toml_marshal_mode :: #force_no_inline proc(
 	noop_lead :: #force_inline proc(ft: ^Fast_Toml, buf, p, limit: [^]u8, aux: ^u32, depth: int) -> ([^]u8, [^]u8, [^]u8, bool) {
 		return buf, p, limit, false
 	}
-	noop_make_sort :: #force_inline proc "contextless" (dk: typed.Direct_Key) -> (struct{}, bool) {
-		_ = dk
-		return {}, false
-	}
-	noop_sort_less :: #force_inline proc "contextless" (a, b: ^struct{}) -> bool {
-		return false
-	}
 	noop_put_sort :: #force_inline proc(ft: ^Fast_Toml, buf, p, limit: [^]u8, aux: ^u32, depth: int, k: ^struct{}) -> ([^]u8, [^]u8, [^]u8, bool) {
 		return buf, p, limit, false
 	}
@@ -206,7 +199,7 @@ toml_marshal_mode :: #force_no_inline proc(
 		toml_open_container, close_container, put_sep, noop_lead, typed.marshal_noop_after,
 		put_fast_key, put_member_key,
 		prep_plan, unprep_plan, struct_order_base,
-		noop_make_sort, noop_sort_less, noop_put_sort,
+		typed.marshal_noop_sort_key, typed.marshal_noop_sort_less, noop_put_sort,
 		allocator,
 		keys = toml_key,
 	)

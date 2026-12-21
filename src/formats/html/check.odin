@@ -21,7 +21,7 @@ extract_html_xml_opts :: #force_inline proc "contextless" (f: tape.Format_Option
 // are not retroactively spliced into earlier streamed tokens.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Html, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	xml_opts, fmt_ok := extract_html_xml_opts(opts.format)
 	if !fmt_ok {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = tape.Bad_Option{"format"}}}
@@ -38,7 +38,7 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Ht
 // Streaming schema validation of an HTML5 fragment with explicit `fopts`.
 @(require_results)
 check_fragment :: proc(src: []u8, plan: ^schema_check.Plan, fopts := Fragment_Options{}, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	xml_opts, fmt_ok := extract_html_xml_opts(opts.format)
 	if !fmt_ok {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = tape.Bad_Option{"format"}}}

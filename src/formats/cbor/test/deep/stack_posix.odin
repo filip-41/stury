@@ -2,6 +2,7 @@ package cbor_deep
 
 import "core:testing"
 import "stury:formats/cbor"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
@@ -17,7 +18,7 @@ read_nested :: proc(read: int, text: []u8) -> bool {
 reads_run_in_the_stack_they_state :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	testkit.expect_nested_bytes_on_thread(t, cbor.READ_STACK + testkit.THREAD_START, 4 * cbor.WALK_LEVELS, 0x81, read_nested)
+	testkit.expect_nested_bytes_on_thread(t, hook.READ_STACK + testkit.THREAD_START, 4 * cbor.WALK_LEVELS, 0x81, read_nested)
 }
 
 // A thread of one MiB reads an item of 100,000 levels, which the levels past the frame take from the allocator and not

@@ -15,8 +15,6 @@ Error_Kind :: enum u8 {
 	Too_Few, Too_Many, Not_Unique, Not_A_Member, Missing_Field,
 	No_Arm, Many_Arms, Duplicate_Key, Foreign_Key, Non_Finite, Bad_Tag, Custom,
 	Check_Failed, Exceeded, Walk, No_Memory, Bad_Option, Unsupported,
-	Missing_Validator, Missing_Version, Unknown_Version, Downgrade_Not_Allowed,
-	Cyclic_Migration, Duplicate_Migration, Migration_Failed,
 }
 
 Want :: struct { type: typeid, text: string }
@@ -46,7 +44,6 @@ Sink :: struct {
 
 sink_init :: proc(s: ^Sink, allocator := context.allocator, max_errors := 0) {
 	s^ = {max_errors = max_errors, allocator = allocator}; s.entries.allocator = allocator
-	_ = sink_ensure(s)
 }
 
 @(private)
@@ -120,6 +117,13 @@ record_failure :: proc(sink: ^Sink, first: ^Model_Error, oom: ^bool, allocator: 
 }
 
 @(private)
+restore_sink :: proc(s: ^Sink, from: int, saved_trunc: bool) {
+	if s == nil { return }
+	if len(s.entries) > from { resize(&s.entries, from) }
+	s.truncated = saved_trunc
+}
+
+@(private)
 order_sink :: proc(s: ^Sink, from: int) {
 	if s == nil || len(s.entries) - from <= 1 { return }
 	base_sort.stable_by(s.entries[from:], proc(a, b: Error_Entry) -> bool { return a.at < b.at })
@@ -153,13 +157,6 @@ ERROR_META := [Error_Kind]struct { code, msg: string }{
 	.Check_Failed = {"check_failed", "Validation check failed"}, .Exceeded = {"exceeded", "Budget exceeded"},
 	.Walk = {"walk", "Parse error"}, .No_Memory = {"no_memory", "Out of memory"},
 	.Bad_Option = {"bad_option", "Invalid option"}, .Unsupported = {"unsupported", "Unsupported operation"},
-	.Missing_Validator = {"missing_validator", "Required named validator is not registered"},
-	.Missing_Version = {"missing_version", "Document version is missing or invalid"},
-	.Unknown_Version = {"unknown_version", "Unknown schema version or no migration path"},
-	.Downgrade_Not_Allowed = {"downgrade_not_allowed", "Downgrade migration is not allowed"},
-	.Cyclic_Migration = {"cyclic_migration", "Migration plan contains a cycle"},
-	.Duplicate_Migration = {"duplicate_migration", "Duplicate migration step registered"},
-	.Migration_Failed = {"migration_failed", "Migration step failed"},
 	.Foreign_Key = {"foreign_key", "Foreign key value is not present in the referenced table"},
 }
 

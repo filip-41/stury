@@ -16,7 +16,7 @@ import "stury:lib/schema/rules"
 value_document :: proc(v: rules.Value, allocator := context.allocator) -> (tape.Document, bool) {
 	w: Token_Writer
 	if !tw_start(&w, allocator) { return {}, false }
-	if !tw_value(&w, v, allocator) { tw_drop(&w); return {}, false }
+	if !tw_value(&w, v) { tw_drop(&w); return {}, false }
 	doc, err := tw_finish(&w)
 	return doc, err == nil
 }
@@ -71,9 +71,15 @@ tw_take :: #force_inline proc(w: ^Token_Writer, kind: write.Token_Kind, text: st
 
 // A string of text the checked document or the caller chose, which may not be UTF-8: each bad byte is spelled U+FFFD.
 @(private)
-tw_text :: proc(w: ^Token_Writer, s: string, allocator: runtime.Allocator) {
+tw_text :: #force_inline proc(w: ^Token_Writer, s: string, allocator: runtime.Allocator) {
 	if w.err != nil { return }
-	err := write.token_tape_take(&w.tt, .String, s)
+	if err := write.token_tape_take(&w.tt, .String, s); err != nil {
+		tw_text_slow(w, s, err, allocator)
+	}
+}
+
+@(private = "file", cold)
+tw_text_slow :: #force_no_inline proc(w: ^Token_Writer, s: string, err: write.Error, allocator: runtime.Allocator) {
 	if refusal, refused := err.(write.Refused); !refused || refusal.why != .No_Spelling { w.err = err; return }
 	fixed, aerr := strings.to_valid_utf8(s, "\uFFFD", allocator)
 	if aerr != nil { w.err = aerr; return }
@@ -99,7 +105,7 @@ tw_int :: proc(w: ^Token_Writer, n: i64) {
 }
 
 @(private)
-tw_value :: proc(w: ^Token_Writer, v: rules.Value, scratch: runtime.Allocator) -> bool {
+tw_value :: proc(w: ^Token_Writer, v: rules.Value) -> bool {
 	if w.err != nil { return false }
 	#partial switch x in v {
 	case nil, rules.Null: tw_take(w, .Null, ""); return w.err == nil
@@ -118,7 +124,7 @@ tw_value :: proc(w: ^Token_Writer, v: rules.Value, scratch: runtime.Allocator) -
 			w.err = write.Refused{}
 			return false
 		}
-		if err := write.tokens_of(x.doc, x.node, w, tw_take, scratch); err != nil && w.err == nil { w.err = err }
+		if err := write.tokens_of(x.doc, x.node, w, tw_take, w.frames.allocator); err != nil && w.err == nil { w.err = err }
 		return w.err == nil
 	}
 	if err := value_tokens(v, w, tw_take, &w.frames); err != nil && w.err == nil { w.err = err }
@@ -142,13 +148,13 @@ value_to_tape :: proc(v: rules.Value, tt: ^write.Token_Tape, allocator: runtime.
 // decimal text, which still allows `.5`, `5.` and `01`: those are spelled again in that grammar. A `+` sign is dropped
 // without rescaling, so `+1.50` stays `1.50`. Other text is refused. The numbers of a `Node_Ref` skip this and are spelled
 // from the document by `write.tokens_of`.
-@(private = "file")
+@(private)
 canonical_number :: proc(raw: string, b: ^strings.Builder) -> (string, bool) {
 	s := raw[1:] if len(raw) > 0 && raw[0] == '+' else raw
 	if tape.is_json_number(transmute([]u8)s) { return s, true }
-	if !rules.valid_decimal_text(s) { return "", false }
+	if !spell.valid_decimal_text(s) { return "", false }
 	strings.builder_reset(b)
-	rules.write_decimal(b, rules.decimal_of(s))
+	rules.write_decimal(b, spell.decimal_parse(s))
 	return strings.to_string(b^), true
 }
 
@@ -186,9 +192,13 @@ value_tokens :: proc(v: rules.Value, sink: ^$S, $take: proc(sink: ^S, kind: writ
 			raw_txt, owned, nok := rules.value_number_text(fr.val, buf[:], scratch)
 			if !nok { return write.Refused{} }
 			txt, cok := canonical_number(raw_txt, &num_b)
+			if !cok {
+				if owned { delete(raw_txt, scratch) }
+				return write.Refused{}
+			}
+			terr := take(sink, .Number, txt)
 			if owned { delete(raw_txt, scratch) }
-			if !cok { return write.Refused{} }
-			take(sink, .Number, txt) or_return
+			if terr != nil { return terr }
 		case .String:
 			txt, owned, sok := rules.value_string(fr.val, buf[:], scratch)
 			if !sok { return write.Refused{} }

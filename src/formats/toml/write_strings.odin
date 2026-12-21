@@ -7,6 +7,7 @@ import "core:simd"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -135,7 +136,6 @@ spell_basic_out :: proc(out: ^write.Out, dst: ^[dynamic]u8, s: string, multi: bo
 	}
 	quote := transmute([]u8)string("\"\"\"\n" if multi else "\"")
 	emit(out, dst, quote, DIRECT) or_return
-	hex := "0123456789abcdef"
 	run := 0
 	for i := 0; i < len(s); {
 		i += toml_clean_prefix(transmute([]u8)s[i:])
@@ -156,13 +156,13 @@ spell_basic_out :: proc(out: ^write.Out, dst: ^[dynamic]u8, s: string, multi: bo
 				u := u32(r)
 				esc: [10]u8
 				if u <= 0xFFFF {
-					esc = {'\\', 'u', hex[(u >> 12) & 15], hex[(u >> 8) & 15], hex[(u >> 4) & 15], hex[u & 15], 0, 0, 0, 0}
+					esc = {'\\', 'u', spell.HEX_LOWER[(u >> 12) & 15], spell.HEX_LOWER[(u >> 8) & 15], spell.HEX_LOWER[(u >> 4) & 15], spell.HEX_LOWER[u & 15], 0, 0, 0, 0}
 					emit(out, dst, esc[:6], DIRECT) or_return
 				} else {
 					esc = {
 						'\\', 'U',
-						hex[(u >> 28) & 15], hex[(u >> 24) & 15], hex[(u >> 20) & 15], hex[(u >> 16) & 15],
-						hex[(u >> 12) & 15], hex[(u >> 8) & 15], hex[(u >> 4) & 15], hex[u & 15],
+						spell.HEX_LOWER[(u >> 28) & 15], spell.HEX_LOWER[(u >> 24) & 15], spell.HEX_LOWER[(u >> 20) & 15], spell.HEX_LOWER[(u >> 16) & 15],
+						spell.HEX_LOWER[(u >> 12) & 15], spell.HEX_LOWER[(u >> 8) & 15], spell.HEX_LOWER[(u >> 4) & 15], spell.HEX_LOWER[u & 15],
 					}
 					emit(out, dst, esc[:10], DIRECT) or_return
 				}
@@ -184,9 +184,9 @@ spell_basic_out :: proc(out: ^write.Out, dst: ^[dynamic]u8, s: string, multi: bo
 		case c == '\r':             escape[1] = 'r'
 		case c == '\b':             escape[1] = 'b'
 		case c == '\f':             escape[1] = 'f'
-		case c < 0x20 || c == 0x7F: escape, n = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]}, 6
+		case c < 0x20 || c == 0x7F: escape, n = {'\\', 'u', '0', '0', spell.HEX_LOWER[c >> 4], spell.HEX_LOWER[c & 15]}, 6
 		case ascii:                 escape, n = {'\\', 'u', 'f', 'f', 'f', 'd'}, 6
-		case:                       escape, n = {0xEF, 0xBF, 0xBD, 0, 0, 0}, 3
+		case:                       escape, n = {spell.REPLACEMENT[0], spell.REPLACEMENT[1], spell.REPLACEMENT[2], 0, 0, 0}, 3
 		}
 		emit(out, dst, escape[:n], DIRECT) or_return
 	}
@@ -200,13 +200,8 @@ TOML_ESCAPED := [256]bool{0 ..< 32 = true, '"' = true, '\\' = true, 0x7F ..= 0xF
 
 @(private)
 toml_word_hits :: #force_inline proc "contextless" (x: u64) -> bool {
-	ONES :: u64(0x0101010101010101)
-	HIGH :: u64(0x8080808080808080)
-	has_zero :: #force_inline proc "contextless" (x: u64) -> u64 {
-		return (x - ONES) & ~x & HIGH
-	}
-	small := (x - 0x20 * ONES) & ~x & HIGH
-	return small | has_zero(x ~ '"' * ONES) | has_zero(x ~ '\\' * ONES) | has_zero(x ~ 0x7F * ONES) | x & HIGH != 0
+	small := (x - 0x20 * kernel.SWAR_ONES) & ~x & kernel.SWAR_HIGH
+	return small | kernel.swar_has_zero(x ~ '"' * kernel.SWAR_ONES) | kernel.swar_has_zero(x ~ '\\' * kernel.SWAR_ONES) | kernel.swar_has_zero(x ~ 0x7F * kernel.SWAR_ONES) | x & kernel.SWAR_HIGH != 0
 }
 
 when !kernel.NO_SIMD {

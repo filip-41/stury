@@ -31,7 +31,12 @@ bstury_framing_of :: proc "contextless" (fr: Framing) -> bstury.Framing {
 	return .Single
 }
 
-bstury_limits_from_budget :: bstury.limits_from_budget
+#assert(int(bstury.Framing.Single) == int(Framing.Single))
+#assert(int(bstury.Framing.Lines) == int(Framing.Lines))
+#assert(int(bstury.Framing.Seq) == int(Framing.Seq))
+#assert(int(bstury.Framing.Elements) == int(Framing.Elements))
+#assert(int(bstury.Framing.Members) == int(Framing.Members))
+#assert(int(bstury.Framing.Concatenated) == int(Framing.Concatenated))
 
 @(require_results)
 bstury_build_at :: proc(
@@ -40,12 +45,9 @@ bstury_build_at :: proc(
 	ro := tape.Options{},
 	allocator := context.allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
-	ld, lerr := bstury.load_document_at(src, doc_idx, {limits = bstury.limits_from_budget(ro.budget)}, allocator)
+	ld, lerr := bstury.load_document_at(src, doc_idx, {limits = bstury.limits_from_budget(ro.budget), hash_seed = ro.seed}, allocator)
 	if lerr.kind != .None {
 		return {}, bstury.tape_error_of(lerr)
-	}
-	if len(ld.raw_source) > 0 {
-		delete(ld.raw_source, allocator)
 	}
 	return ld.document, nil
 }
@@ -189,7 +191,7 @@ bstury_marshal :: proc(
 	allocator := context.allocator,
 ) -> (out: []u8, err: ops_write.Error) {
 	sopts := bstury.Save_Options{preserve_styles = true, preserve_archive = true}
-	return ops_write.marshal_via_token_tape({}, value, T, spec, opts, {}, sopts, plan, allocator, bstury_marshal_emit, bstury_write, bstury_write_to)
+	return ops_write.marshal_via_token_tape({}, false, value, T, spec, opts, {}, sopts, plan, allocator, bstury_marshal_emit, bstury_write, bstury_write_to)
 }
 
 @(private)
@@ -201,11 +203,8 @@ bstury_marshal_to :: proc(
 	plan: ^ops_typed.Plan = nil,
 	allocator := context.allocator,
 ) -> ops_write.Error {
-	if sink.procedure == nil {
-		return tape.Bad_Option{"sink"}
-	}
 	sopts := bstury.Save_Options{preserve_styles = true, preserve_archive = true}
-	_, err := ops_write.marshal_via_token_tape(sink, value, T, spec, opts, {}, sopts, plan, allocator, bstury_marshal_emit, bstury_write, bstury_write_to)
+	_, err := ops_write.marshal_via_token_tape(sink, true, value, T, spec, opts, {}, sopts, plan, allocator, bstury_marshal_emit, bstury_write, bstury_write_to)
 	return err
 }
 

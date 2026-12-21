@@ -99,7 +99,12 @@ find_union :: proc(b: ^Builder, type: typeid) -> (u32, bool) {
 
 @(private)
 find_end :: proc(b: ^Builder, block: int) -> int {
-	for e in b.ends { if e.block == block { return e.end } }
+	lo, hi := 0, len(b.ends)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if b.ends[mid].block < block { lo = mid + 1 } else { hi = mid }
+	}
+	if lo < len(b.ends) && b.ends[lo].block == block { return b.ends[lo].end }
 	return 0
 }
 
@@ -124,6 +129,10 @@ plan_block :: proc(b: ^Builder, n: int, type: typeid) -> int {
 @(private)
 fill :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, name: string) {
 	if b.err != nil {
+		return
+	}
+	if u64(ti.size) > u64(max(u32)) || u64(ti.align) > u64(max(u32)) {
+		refuse_type(b, name)
 		return
 	}
 	m := &b.meta[b.records[at].meta]
@@ -156,40 +165,38 @@ fill :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, name: string) {
 			return
 		}
 	case ^runtime.Type_Info_Slice:
-		fill_list(b, at, ti, .Slice, v.elem, 0)
+		fill_list(b, at, ti, .Slice, v.elem, 0, name)
 		return
 	case ^runtime.Type_Info_Dynamic_Array:
-		fill_list(b, at, ti, .Dynamic, v.elem, 0)
+		fill_list(b, at, ti, .Dynamic, v.elem, 0, name)
 		return
 	case ^runtime.Type_Info_Array:
-		fill_list(b, at, ti, .Array, v.elem, v.count)
+		fill_list(b, at, ti, .Array, v.elem, v.count, name)
 		return
 	case ^runtime.Type_Info_Enumerated_Array:
 		if !v.is_sparse {
-			fill_list(b, at, ti, .Array, v.elem, v.count)
+			fill_list(b, at, ti, .Array, v.elem, v.count, name)
 			return
 		}
 	case ^runtime.Type_Info_Map:
-		fill_map(b, at, ti, v)
+		fill_map(b, at, ti, v, name)
 		return
 	case ^runtime.Type_Info_Enum:
-		if k := int_kind(v.base); k != .End {
-			m.enum_info = v
-			if k <= .I64 {
-				m.flags += {.Signed}
-			}
+		if set_enum_meta(b, m, v, name) {
 			kind = .Enum
+		} else {
+			return
 		}
 	case ^runtime.Type_Info_Bit_Set:
-		fill_bit_set(b, at, ti, v)
+		fill_bit_set(b, at, ti, v, name)
 		return
 	case ^runtime.Type_Info_Pointer:
 		if v.elem != nil {
-			fill_wrapper(b, at, ti, .Ptr, v.elem)
+			fill_wrapper(b, at, ti, .Ptr, v.elem, name)
 			return
 		}
 	case ^runtime.Type_Info_Union:
-		fill_union(b, at, ti, v)
+		fill_union(b, at, ti, v, name)
 		return
 	}
 	if kind == .End {
@@ -248,26 +255,30 @@ refuse_type :: proc(b: ^Builder, name: string) {
 	}
 }
 
-// Fills record `at` as a list `kind` of `count` elements of `elem`: its block holds the element's record.
+// Validates enum base integer kind and sets `m.enum_info` and `.Signed`.
 @(private = "file")
-fill_list :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, kind: Read_Kind, elem: ^runtime.Type_Info, count: int) {
-	if elem.size == 0 {
-		refuse_type(b, "")
-		return
+set_enum_meta :: #force_inline proc(b: ^Builder, m: ^Meta, e: ^runtime.Type_Info_Enum, name: string) -> bool {
+	k := int_kind(e.base)
+	if k == .End {
+		refuse_type(b, name)
+		return false
 	}
-	b.records[at].kind = kind
-	m := &b.meta[b.records[at].meta]
-	m.size, m.align, m.count = u32(elem.size), u32(elem.align), u32(count)
-	if !written_whole(elem) {
-		m.flags += {.Zeroed}
+	m.enum_info = e
+	if k <= .I64 {
+		m.flags += {.Signed}
 	}
-	block, made := find_block(b, ti.id)
+	return true
+}
+
+@(private = "file")
+fill_child_block :: #force_inline proc(b: ^Builder, at: int, type: typeid, elem: ^runtime.Type_Info, stride: u32 = 0) {
+	block, made := find_block(b, type)
 	if !made {
-		block = plan_block(b, 1, ti.id)
+		block = plan_block(b, 1, type)
 		if b.err != nil {
 			return
 		}
-		b.records[block].stride = u32(elem.size)
+		b.records[block].stride = stride
 		fill(b, block, elem, "")
 		if b.err != nil {
 			return
@@ -276,12 +287,31 @@ fill_list :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, kind: Read_Kind,
 	b.records[at].first = (^Record)(uintptr(block + 1))
 }
 
+// Fills record `at` as a list `kind` of `count` elements of `elem`: its block holds the element's record.
+@(private = "file")
+fill_list :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, kind: Read_Kind, elem: ^runtime.Type_Info, count: int, name: string) {
+	if elem.size == 0 || u64(elem.size) > u64(max(u32)) || u64(elem.align) > u64(max(u32)) || u64(count) > u64(max(u32)) {
+		refuse_type(b, name)
+		return
+	}
+	b.records[at].kind = kind
+	m := &b.meta[b.records[at].meta]
+	m.size, m.align, m.count = u32(elem.size), u32(elem.align), u32(count)
+	if !written_whole(elem) {
+		m.flags += {.Zeroed}
+	}
+	fill_child_block(b, at, ti.id, elem, u32(elem.size))
+}
+
 // Whether a read of a value of `ti` writes each of its bytes, so a list of them needs no zeroing.
 // `Raw` is excluded because container-valued `Raw` writes on close and may abort mid-container.
 @(private = "file")
 written_whole :: proc(ti: ^runtime.Type_Info) -> bool {
 	if ti.id == Raw {
 		return false
+	}
+	if ti.id == time.Time {
+		return true
 	}
 	#partial switch _ in runtime.type_info_base(ti).variant {
 	case ^runtime.Type_Info_Integer, ^runtime.Type_Info_Float, ^runtime.Type_Info_Boolean, ^runtime.Type_Info_String, ^runtime.Type_Info_Enum, ^runtime.Type_Info_Slice:
@@ -292,37 +322,30 @@ written_whole :: proc(ti: ^runtime.Type_Info) -> bool {
 
 // Fills record `at` as a wrapper `kind` of `elem`: a pointer, or a `Maybe` whose tag follows its element.
 @(private = "file")
-fill_wrapper :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, kind: Read_Kind, elem: ^runtime.Type_Info) {
+fill_wrapper :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, kind: Read_Kind, elem: ^runtime.Type_Info, name: string) {
+	if u64(elem.size) > u64(max(u32)) || u64(elem.align) > u64(max(u32)) {
+		refuse_type(b, name)
+		return
+	}
 	b.records[at].kind = kind
 	m := &b.meta[b.records[at].meta]
 	m.size, m.align = u32(elem.size), u32(elem.align)
-	block, made := find_block(b, ti.id)
-	if !made {
-		block = plan_block(b, 1, ti.id)
-		if b.err != nil {
-			return
-		}
-		fill(b, block, elem, "")
-		if b.err != nil {
-			return
-		}
-	}
-	b.records[at].first = (^Record)(uintptr(block + 1))
+	fill_child_block(b, at, ti.id, elem)
 }
 
 @(private = "file")
-fill_union :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Type_Info_Union) {
+fill_union :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Type_Info_Union, name: string) {
 	m := &b.meta[b.records[at].meta]
 	if len(v.variants) == 1 && !v.no_nil {
 		// A `Maybe` of a pointer holds no tag past its bytes: nil is the zero pointer (`tag_offset == ti.size`).
 		if v.tag_offset < uintptr(ti.size) {
 			m.tag, m.tag_size = u32(v.tag_offset), u8(v.tag_type.size)
 		}
-		fill_wrapper(b, at, ti, .Maybe, v.variants[0])
+		fill_wrapper(b, at, ti, .Maybe, v.variants[0], name)
 		return
 	}
 	if len(v.variants) == 0 || v.tag_type == nil {
-		refuse_type(b, "")
+		refuse_type(b, name)
 		return
 	}
 	b.records[at].kind = .Union
@@ -351,13 +374,12 @@ fill_union :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Typ
 		if b.err != nil {
 			return
 		}
-		clear(&b.visiting)
 		classes := classes_of(b, variant)
 		if b.err != nil {
 			return
 		}
 		if classes & taken != {} || classes == {} {
-			refuse_type(b, "")
+			refuse_type(b, name)
 			return
 		}
 		taken += classes
@@ -371,7 +393,7 @@ fill_union :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Typ
 @(private = "file")
 classes_of :: proc(b: ^Builder, ti: ^runtime.Type_Info) -> Classes {
 	if ti.id == time.Time {
-		return {.String}
+		return {.String, .Number}
 	}
 	if ti.id == Raw {
 		return {.Bool, .Number, .String, .Object, .Array, .Bytes}
@@ -416,7 +438,7 @@ classes_of :: proc(b: ^Builder, ti: ^runtime.Type_Info) -> Classes {
 }
 
 @(private = "file")
-fill_map :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Type_Info_Map) {
+fill_map :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Type_Info_Map, name: string) {
 	m := &b.meta[b.records[at].meta]
 	m.map_info = v.map_info
 	key := runtime.type_info_base(v.key)
@@ -428,38 +450,30 @@ fill_map :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Type_
 	case ^runtime.Type_Info_Integer:
 		m.key_kind = int_kind(key)
 	case ^runtime.Type_Info_Enum:
-		if ik := int_kind(k.base); ik != .End {
-			m.key_kind, m.enum_info = .Enum, k
-			if ik <= .I64 {
-				m.flags += {.Signed}
-			}
+		if set_enum_meta(b, m, k, name) {
+			m.key_kind = .Enum
+		} else {
+			return
 		}
 	}
 	if m.key_kind == .End {
-		refuse_type(b, "")
+		refuse_type(b, name)
+		return
+	}
+	if u64(v.value.size) > u64(max(u32)) || u64(v.value.align) > u64(max(u32)) {
+		refuse_type(b, name)
 		return
 	}
 	b.records[at].kind = .Map
 	m.size, m.align = u32(v.value.size), u32(v.value.align)
-	block, made := find_block(b, ti.id)
-	if !made {
-		block = plan_block(b, 1, ti.id)
-		if b.err != nil {
-			return
-		}
-		fill(b, block, v.value, "")
-		if b.err != nil {
-			return
-		}
-	}
-	b.records[at].first = (^Record)(uintptr(block + 1))
+	fill_child_block(b, at, ti.id, v.value)
 }
 
 @(private = "file")
-fill_bit_set :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Type_Info_Bit_Set) {
+fill_bit_set :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Type_Info_Bit_Set, name: string) {
 	if v.underlying != nil {
 		if u, ok := runtime.type_info_base(v.underlying).variant.(^runtime.Type_Info_Integer); ok && !is_platform_int(u) {
-			refuse_type(b, "")
+			refuse_type(b, name)
 			return
 		}
 	}
@@ -467,9 +481,8 @@ fill_bit_set :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.T
 	elem := runtime.type_info_base(v.elem)
 	#partial switch e in elem.variant {
 	case ^runtime.Type_Info_Enum:
-		m.enum_info = e
-		if b_int, ok := runtime.type_info_base(e.base).variant.(^runtime.Type_Info_Integer); ok && b_int.signed {
-			m.flags += {.Signed}
+		if !set_enum_meta(b, m, e, name) {
+			return
 		}
 	case ^runtime.Type_Info_Integer:
 		if e.signed {
@@ -478,11 +491,16 @@ fill_bit_set :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.T
 	case ^runtime.Type_Info_Rune:
 		m.flags += {.Signed}
 	case:
-		refuse_type(b, "")
+		refuse_type(b, name)
+		return
+	}
+	span := u64(v.upper) - u64(v.lower)
+	if v.upper < v.lower || span >= u64(max(u32)) {
+		refuse_type(b, name)
 		return
 	}
 	b.records[at].kind = .Bit_Set
-	m.lower, m.count = v.lower, u32(v.upper - v.lower + 1)
+	m.lower, m.count = v.lower, u32(span + 1)
 	// Copy only bit-set metadata into the shared `Bit_Elem` record so struct-member flags (`Must`, `name`, `omit_*`) never leak.
 	elem_meta := Meta{
 		type      = m.type,

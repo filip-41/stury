@@ -64,16 +64,10 @@ report_sample_oom :: proc(sh: ^Shared_Query_State, stderr_w: io.Writer) -> int {
 	return EXIT_RUNTIME
 }
 
-@(private = "file")
-splitmix64 :: #force_inline proc "contextless" (state: ^u64) -> u64 {
-	state^ += 0x9e3779b97f4a7c15
-	return spell.mix64(state^)
-}
-
 // Uniform float strictly inside [2^-53, 1 - 2^-53] (52-bit exact, never 0.0 or 1.0).
 @(private = "file")
 rng_unit :: #force_inline proc "contextless" (state: ^u64) -> f64 {
-	return (f64(splitmix64(state) >> 12) + 0.5) * (1.0 / f64(u64(1) << 52))
+	return (f64(spell.splitmix_next(state) >> 12) + 0.5) * (1.0 / f64(u64(1) << 52))
 }
 
 // Unbiased uniform integer in `[0, bound)` via Lemire rejection sampling.
@@ -84,7 +78,7 @@ rng_below :: #force_inline proc "contextless" (state: ^u64, bound: u64) -> u64 {
 	}
 	t := (-bound) % bound
 	for {
-		x := splitmix64(state)
+		x := spell.splitmix_next(state)
 		m := u128(x) * u128(bound)
 		lo := u64(m)
 		if lo < bound {

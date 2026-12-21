@@ -527,9 +527,7 @@ transcode_input_view :: proc(
 		max_output_bytes = max_output,
 	}
 	call_enc := engine.Encoding.Utf_8 if (is_raw && enc == .Auto && bom_len0 == 0) else enc
-	_, bom_len := engine.resolve_bom(v.data, call_enc)
-	had_bom := bom_len > 0
-	out, detected, owned, terr := engine.maybe_transcode_to_utf8(v.data, nil if is_raw else eff_spec, call_enc, topts, alloc)
+	out, detected, owned, had_bom, terr := engine.maybe_transcode_to_utf8(v.data, nil if is_raw else eff_spec, call_enc, topts, alloc)
 	if terr.kind != .None {
 		report_transcode_error(disp, enc, detected, terr, stderr_w)
 		input_view_release(v)

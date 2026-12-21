@@ -38,8 +38,7 @@ scanner_hold :: proc(h: ^Scanner, regs: hook.Regs, text: []u8) -> runtime.Alloca
 		}
 		if is_head {
 			// The head's bytes are where the keys are read from, which may lie before the window.
-			append(&h.held, tape.Held_Span{h.head[0], u64(len(h.bytes))}) or_return
-			append(&h.bytes, ..h.key_text[h.head[0]:h.head[1]]) or_return
+			hold_push_span(h, h.head[0], h.key_text[h.head[0]:h.head[1]]) or_return
 			h.hold_from = h.head[0] + 1
 			continue
 		}
@@ -50,16 +49,36 @@ scanner_hold :: proc(h: ^Scanner, regs: hook.Regs, text: []u8) -> runtime.Alloca
 		if empty && len(h.held) > 0 && h.held[len(h.held) - 1].lo == t.lo - head {
 			continue
 		}
-		append(&h.held, tape.Held_Span{t.lo - head, u64(len(h.bytes))}) or_return
-		append(&h.bytes, ..text[t.lo - head:t.lo + u64(t.n) + tail]) or_return
+		hold_push_span(h, t.lo - head, text[t.lo - head:t.lo + u64(t.n) + tail]) or_return
 		h.hold_from = t.lo if empty else t.lo + 1
 	}
 	// Advance `hold_from` past trailing container nodes so container-only streams do not rescan all nodes per window.
+	// Precondition: non-scattered formats do not emit a fact with `lo` earlier than an already-emitted trailing container.
 	if len(nodes) > 0 && nodes[len(nodes) - 1].kind > .Plain {
 		h.hold_from = max(h.hold_from, nodes[len(nodes) - 1].lo)
 	}
 	if h.held_live <= (max(int) - HOLD_SLACK) / 2 && len(h.bytes) > 2 * h.held_live + HOLD_SLACK {
 		hold_drop(h, nodes, facts)
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+hold_append_bytes :: proc(h: ^Scanner, src: []u8) -> runtime.Allocator_Error {
+	if len(src) == 0 {
+		return nil
+	}
+	n, err := append(&h.bytes, ..src)
+	return err if err != nil else (.Out_Of_Memory if n < len(src) else nil)
+}
+
+@(private = "file", require_results)
+hold_push_span :: proc(h: ^Scanner, lo: u64, src: []u8) -> runtime.Allocator_Error {
+	old_n := u64(len(h.bytes))
+	hold_append_bytes(h, src) or_return
+	if err := tape.try_append(&h.held, tape.Held_Span{lo, old_n}); err != nil {
+		(^runtime.Raw_Dynamic_Array)(&h.bytes).len = int(old_n)
+		return err
 	}
 	return nil
 }
@@ -70,10 +89,11 @@ scanner_hold :: proc(h: ^Scanner, regs: hook.Regs, text: []u8) -> runtime.Alloca
 @(private = "file", require_results)
 hold_whole :: proc(h: ^Scanner, text: []u8) -> runtime.Allocator_Error {
 	if len(h.held) == 0 {
-		append(&h.held, tape.Held_Span{h.hold_from, 0}) or_return
+		tape.try_append(&h.held, tape.Held_Span{h.hold_from, 0}) or_return
 	}
-	if held := h.held[0].lo + u64(len(h.bytes)); u64(len(text)) > held {
-		append(&h.bytes, ..text[held:]) or_return
+	last := h.held[len(h.held) - 1]
+	if held := last.lo + (u64(len(h.bytes)) - last.at); u64(len(text)) > held {
+		return hold_append_bytes(h, text[held:])
 	}
 	return nil
 }
@@ -127,7 +147,7 @@ hold_named :: #force_inline proc "contextless" (h: ^Scanner, t: tape.Token) -> b
 // fact or header (kind `.End`) has none, its span is all of it.
 @(private = "file", require_results)
 hold_bounds :: #force_inline proc "contextless" (h: ^Scanner, src: []u8, t: tape.Token) -> (head, tail: u64) {
-	if t.kind == .End {
+	if t.kind == .End || h.b.doc.format == nil || h.b.doc.format.bounds == nil {
 		return 0, 0
 	}
 	a, b := h.b.doc.format.bounds(src, t)
@@ -148,12 +168,7 @@ hold_drop :: proc(h: ^Scanner, nodes: []tape.Node, facts: []tape.Fact) {
 		if !ok {
 			break
 		}
-		// Non-scattered formats compute `bounds` from `t` alone without reading `src`.
-		span_lo := h.head[0]
-		if !is_head {
-			head, _ := hold_bounds(h, nil, t)
-			span_lo = t.lo - head
-		}
+		span_lo := h.head[0] if is_head else t.lo
 		for span + 1 < len(h.held) && h.held[span + 1].lo <= span_lo {
 			span += 1
 		}
@@ -183,7 +198,7 @@ hold_drop :: proc(h: ^Scanner, nodes: []tape.Node, facts: []tape.Fact) {
 
 @(private = "file", require_results)
 clone_checked :: proc(src: []$T, allocator: runtime.Allocator) -> (out: []T, err: runtime.Allocator_Error) {
-	out = try_make(T, len(src), allocator, zero = false) or_return
+	out = tape.alloc_slice(T, len(src), allocator, zero = false) or_return
 	copy(out, src)
 	return out, nil
 }
@@ -198,7 +213,7 @@ scanner_so_far :: proc(h: ^Scanner, regs: hook.Regs, cut: u64, allocator: runtim
 	// Once settled without `stop_early`, open non-replaying frames stopped counting, so `max(u64)` marks them partial
 	// with an unknown count (matching `scanner_end`).
 	n_read := int(min(regs.c, u64(h.frames.len)))
-	read := try_make(u64, n_read, allocator, zero = false) or_return
+	read := tape.alloc_slice(u64, n_read, allocator, zero = false) or_return
 	defer delete(read, allocator)
 	for c in 0 ..< n_read {
 		f := h.frames.data[c]

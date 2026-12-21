@@ -49,15 +49,12 @@ unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec:
 @(private = "file")
 unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, $LAX: bool, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^typed.Text_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		when S == .Toml_1_1 {
-			h.optional_seconds = true
-		}
 		on :: #force_inline proc "contextless" (h: ^typed.Text_Reader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
 			return typed.text_hook(h, s, t, number_value)
 		}
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, on)
 	}
-	return typed.read(src, target, T, &FORMATS[S], TAG, opts, read, allocator, typed.Text_Reader, walk)
+	return typed.read(src, target, T, &FORMATS[S], TAG, opts, read, allocator, typed.Text_Reader, walk, optional_seconds = S == .Toml_1_1)
 }
 
 // Writes `value`, of a type the plan takes, as a TOML text of `spec` under `opts` in a buffer from `allocator` that the

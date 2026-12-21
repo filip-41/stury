@@ -176,10 +176,4 @@ xml_entities_and_char_refs :: proc(t: ^testing.T) {
 		n, r, st := spell.xml_basic_ref(p, p[len(b):], c.xml_11)
 		testing.expectf(t, st == c.status && n == c.want_n && r == c.want_r, "%q (xml11=%v) -> (%d, %v, %v), want (%d, %v, %v)", c.src, c.xml_11, n, r, st, c.want_n, c.want_r, c.status)
 	}
-
-	// Whole-span validation helper.
-	testing.expect_value(t, spell.xml_validate_basic_entities(nil), -1)
-	testing.expect_value(t, spell.xml_validate_basic_entities(transmute([]u8)string("a &amp; &#65; &#x2603; &lt;&gt;&quot;&apos;")), -1)
-	testing.expect_value(t, spell.xml_validate_basic_entities(transmute([]u8)string("ok &amp; &bad; tail")), 9)
-	testing.expect_value(t, spell.xml_validate_basic_entities(transmute([]u8)string("ok &#0;")), 3)
 }

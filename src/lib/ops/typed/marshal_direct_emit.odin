@@ -14,12 +14,6 @@ plan_meta_count :: proc "contextless" (plan: ^Plan) -> int {
 	return len(plan.meta)
 }
 
-// Whether `plan` contains any struct type (including empty structs, which still allocate a slot table).
-@(private, require_results)
-plan_has_structs :: proc "contextless" (plan: ^Plan) -> bool {
-	return len(plan.slots) > 0
-}
-
 // Visits every struct record in `plan`, calling `on_struct` with its opaque `Plan_Struct`, `struct_id`
 // (its `End` record's meta index, `< plan_meta_count(plan)`), member count, and `^runtime.Type_Info`.
 // Callers may deduplicate repeated struct references by `struct_id`.
@@ -110,21 +104,28 @@ text_sort_key_less :: #force_inline proc "contextless" (a, b: ^Text_Sort_Key) ->
 	return na < nb
 }
 
-// Returns the metadata id and serialized key name of member `field_idx` (`0 <= field_idx < count`) in `st`.
+// Returns the serialized key name of member `field_idx` (`0 <= field_idx < count`) in `st`.
 // Invariant: `field_idx < count` guarantees the record and its `meta` index are in bounds of `plan`.
 @(require_results)
-struct_member_info :: #force_inline proc "contextless" (plan: ^Plan, st: Plan_Struct, field_idx: int) -> (member_id: u32, name: string) #no_bounds_check {
-	member := intrinsics.ptr_offset((^Record)(st), field_idx)
-	return member.meta, plan.meta[member.meta].name
+struct_member_info :: #force_inline proc "contextless" (plan: ^Plan, st: Plan_Struct, field_idx: int) -> string #no_bounds_check {
+	return plan.meta[intrinsics.ptr_offset((^Record)(st), field_idx).meta].name
 }
 
-// Shared no-op callbacks for `marshal_direct` emitters without key-after delimiters or custom key-order prep.
+// Shared no-op callbacks for `marshal_direct` emitters without key-after delimiters, plan prep, or map sorting.
 marshal_noop_after :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 #no_bounds_check {
 	return p
 }
 
 marshal_noop_order :: #force_inline proc "contextless" (_: struct{}, _: u32) -> u32 {
 	return 0
+}
+
+marshal_noop_sort_key :: #force_inline proc "contextless" (_: Direct_Key) -> (struct{}, bool) {
+	return {}, false
+}
+
+marshal_noop_sort_less :: #force_inline proc "contextless" (_, _: ^struct{}) -> bool {
+	return false
 }
 
 // Copies pre-encoded key bytes `src[:size]` to `p` using a single-branch `<= 16` B fast path.
@@ -273,7 +274,7 @@ direct_put_flat_string_map :: #force_no_inline proc(
 	buf, p, limit := buf0, p0, limit0
 	aux: u32
 	when SORTED {
-		inline_items: [64]Direct_Str_Sort_Item = ---
+		inline_items: [DIRECT_INLINE_STR_SLOTS]Direct_Str_Sort_Item = ---
 		items, heap_items, cerr := direct_collect_sorted_str_slots(LEN_FIRST, inline_items[:], keys_arr, hs, mlen, raw_map_cap(raw), allocator)
 		if cerr != nil {
 			return buf, p, limit, true, cerr
@@ -493,7 +494,7 @@ direct_put_rare_scalar :: #force_no_inline proc(
 		return nbuf, np, nlimit, .None if ok else .No_Spelling, nil
 	case .Time:
 		when RAW_TIME {
-			np, pok := put_rare(p, {.Time, u64(time_nsec_ptr(va)), ""})
+			np, pok := put_rare(p, {.Time, read_size(va, size_of(i64)), ""})
 			if !pok {
 				return buf, np, limit, .No_Spelling, nil
 			}

@@ -94,21 +94,14 @@ Event :: struct {
 }
 #assert(size_of(Event) == 16)
 
-Const_Kind :: enum u8 {
-	Null,
-	Bool,
-	Int,
-	Float,
-	String,
+Const_Val :: union {
+	bool,
+	i64,
+	u64,
+	f64,
+	string,
 }
-
-Const_Val :: struct {
-	kind:      Const_Kind,
-	bool_val:  bool,
-	int_val:   i64,
-	float_val: f64,
-	str_val:   string,
-}
+#assert(size_of(int) != 8 || size_of(Const_Val) == 24)
 
 @(private)
 Rune_Range :: struct {
@@ -242,42 +235,6 @@ Scratch :: struct {
 	initialized:   bool,
 }
 
-// Sticky OOM gate wrapping compile-time arena allocators so allocation failures are latched cleanly.
-@(private)
-Oom_Gate :: struct {
-	inner:  runtime.Allocator,
-	failed: ^bool,
-}
-
-@(private)
-oom_gate_allocator :: proc "contextless" (g: ^Oom_Gate) -> runtime.Allocator {
-	return {procedure = oom_gate_proc, data = g}
-}
-
-@(private = "file")
-oom_gate_proc :: proc(
-	data: rawptr,
-	mode: runtime.Allocator_Mode,
-	size, alignment: int,
-	old_ptr: rawptr,
-	old_size: int,
-	loc := #caller_location,
-) -> ([]byte, runtime.Allocator_Error) {
-	g := (^Oom_Gate)(data)
-	#partial switch mode {
-	case .Free, .Free_All, .Query_Features, .Query_Info:
-		return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
-	}
-	if g.failed^ { return nil, .Out_Of_Memory }
-	res, err := g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
-	if err == .Mode_Not_Implemented && (mode == .Alloc_Non_Zeroed || mode == .Resize_Non_Zeroed) {
-		fb: runtime.Allocator_Mode = .Alloc if mode == .Alloc_Non_Zeroed else .Resize
-		res, err = g.inner.procedure(g.inner.data, fb, size, alignment, old_ptr, old_size, loc)
-	}
-	if err != nil { g.failed^ = true }
-	return res, err
-}
-
 // Initializes `s` using `alloc`. Returns `false` if `alloc` is nil or regex scratch init fails.
 @(require_results)
 scratch_init :: proc(s: ^Scratch, alloc: runtime.Allocator) -> bool {
@@ -319,6 +276,10 @@ scratch_reset :: proc(s: ^Scratch) {
 	clear(&s.events)
 	clear(&s.cap_stack)
 	clear(&s.memo_events)
+	if len(s.memo) > 0 {
+		s.memo_gen += 1
+		if s.memo_gen == 0 { mem.zero_slice(s.memo); s.memo_gen = 1 }
+	}
 }
 
 @(private = "file")
@@ -366,12 +327,6 @@ find_rule :: proc "contextless" (p: ^Program, name: string) -> (u16, bool) {
 	return 0, false
 }
 
-// Returns the top-level named field schema extracted from the entry rule.
-@(require_results)
-entry_captures :: proc "contextless" (p: ^Program) -> []Entry_Capture {
-	return nil if p == nil else p.captures
-}
-
 // Returns whether byte `b` can begin a match of `fs`.
 @(require_results)
 first_contains :: #force_inline proc "contextless" (fs: First_Set, b: u8) -> bool {
@@ -394,23 +349,14 @@ offset_to_line_col :: proc "contextless" (src: string, offset: int) -> (line, co
 	return line, col
 }
 
-@(private = "file")
-ascii_lower_buf :: proc "contextless" (text: string, buf: []u8) -> string {
-	for i in 0 ..< len(text) {
-		c := text[i]
-		buf[i] = c + ('a' - 'A') if c >= 'A' && c <= 'Z' else c
-	}
-	return string(buf[:len(text)])
-}
-
 // Parses a PEG `:bool` coerced text (ASCII case-insensitive true/false/on/off/yes/no).
 @(require_results)
 coerce_bool :: proc "contextless" (text: string) -> (val: bool, ok: bool) {
-	if len(text) < 2 || len(text) > 5 { return false, false }
-	buf: [5]u8
-	switch ascii_lower_buf(text, buf[:]) {
-	case "true", "on", "yes":   return true, true
-	case "false", "off", "no":  return false, true
+	switch {
+	case spell.ascii_eq_fold(text, "true"), spell.ascii_eq_fold(text, "on"), spell.ascii_eq_fold(text, "yes"):
+		return true, true
+	case spell.ascii_eq_fold(text, "false"), spell.ascii_eq_fold(text, "off"), spell.ascii_eq_fold(text, "no"):
+		return false, true
 	}
 	return false, false
 }
@@ -422,12 +368,7 @@ coerce_valid :: proc "contextless" (text: string, kind: Coerce_Kind) -> bool {
 	case .None, .Str: return true
 	case .Bool:       _, ok := coerce_bool(text); return ok
 	case .Null:
-		if len(text) < 1 || len(text) > 4 { return false }
-		buf: [4]u8
-		switch ascii_lower_buf(text, buf[:]) {
-		case "null", "nil", "none", "~": return true
-		}
-		return false
+		return spell.ascii_eq_fold(text, "null") || spell.ascii_eq_fold(text, "nil") || spell.ascii_eq_fold(text, "none") || text == "~"
 	case .Int, .Float:
 		s := text
 		if len(s) == 0 { return false }

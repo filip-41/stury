@@ -243,7 +243,8 @@ trim_trailing_fenced_comments :: proc "contextless" (src: []u8, floor_lo, end_hi
 				break
 			}
 		}
-		if c_lo == q || c_lo <= floor_lo || !edit.ends_with_blank_line(src, floor_lo, c_lo) {
+		_, has_bl := edit.preceded_by_blank_line(src, c_lo, floor_lo)
+		if c_lo == q || c_lo <= floor_lo || !has_bl {
 			break
 		}
 		p = c_lo
@@ -576,7 +577,7 @@ emit_toml_aot_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_Fra
 	defer delete(ins_texts, cx.allocator)
 	for ins, i in d.inserted_elems {
 		if edit.node_kind(cx.ov, ins.value) != .Object {
-			return edit.refuse(.Unspellable_Value, "TOML array of tables requires table elements", n.base)
+			return edit.refuse(.Unspellable_Value, "TOML array of tables requires table elements")
 		}
 		b := make([dynamic]u8, 0, 64, cx.allocator) or_return
 		vn, vok := edit.get_node(cx.ov, ins.value)
@@ -644,7 +645,8 @@ emit_toml_aot_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_Fra
 			pos = edit.trim_trailing_blank_lines(cx.src, last.lo, last.hi)
 		}
 		txt := ins_texts[i]
-		if is_tail && pos > fr.span_lo && !edit.ends_with_blank_line(cx.src, fr.span_lo, pos) {
+		_, has_bl := edit.preceded_by_blank_line(cx.src, pos, fr.span_lo)
+		if is_tail && pos > fr.span_lo && !has_bl {
 			pref := make([dynamic]u8, 0, len(cx.eol) + len(txt), cx.allocator) or_return
 			append(&pref, cx.eol) or_return
 			append(&pref, ..txt) or_return

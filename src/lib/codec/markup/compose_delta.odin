@@ -15,10 +15,10 @@ Child_Item :: struct {
 }
 
 @(private = "file")
-spell_markup_comment_runs :: proc(cx: ^Markup_Cx, f: edit.Fact_Override, out: ^[dynamic]u8, v := tape.NO_NODE, at := tape.NO_BYTE) -> edit.Error {
+spell_markup_comment_runs :: proc(cx: ^Markup_Cx, f: edit.Fact_Override, out: ^[dynamic]u8, at := tape.NO_BYTE) -> edit.Error {
 	for body, i in f.values {
 		if cx.spec.comment_valid != nil && !cx.spec.comment_valid(body, f.padded) {
-			return edit.refuse(.Bad_Xml_Comment, "invalid markup comment body", v, at)
+			return edit.refuse(.Bad_Xml_Comment, "invalid markup comment body", at)
 		}
 		if i > 0 { append(out, cx.eol) or_return }
 		append(out, "<!--") or_return
@@ -47,7 +47,7 @@ emit_markup_facts :: proc(cx: ^Markup_Cx, n: ^edit.Edit_Node) -> edit.Error {
 	v := n.base
 	if is_text_run(cx.doc, v) {
 		for f in n.facts {
-			if !f.deleted { return edit.refuse(.Fact_No_Place, "cannot attach fact to #text run", v) }
+			if !f.deleted { return edit.refuse(.Fact_No_Place, "cannot attach fact to #text run") }
 		}
 		return nil
 	}
@@ -83,7 +83,7 @@ emit_markup_facts_for :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Element, n
 		#partial switch f.kind {
 		case .Attribute:
 			if v == tape.ROOT {
-				return edit.refuse(.Fact_No_Place, "document root has no attributes (target the root element instead)", v)
+				return edit.refuse(.Fact_No_Place, "document root has no attributes (target the root element instead)")
 			}
 			if (f.deleted || len(f.values) == 0) && len(hoisted) > 0 {
 				if _, hoisted_skip := find_xmlns_binding(hoisted[:], f.attr); hoisted_skip {
@@ -115,16 +115,40 @@ unquoted_attr_needs_quotes :: proc "contextless" (val: string) -> bool {
 }
 
 @(private = "file")
+markup_item_bounds :: proc "contextless" (doc: ^tape.Document, vn: tape.Node_Index, lo, hi: u64) -> (head_lo, inline_hi: u64) {
+	head_lo, inline_hi = edit.base_item_comment_bounds(doc, vn, lo, hi)
+	for f in tape.facts_of(doc, vn) {
+		if f.kind == .Instruction && f.lo < head_lo {
+			head_lo = f.lo
+		}
+	}
+	return head_lo, inline_hi
+}
+
+@(private)
+delete_markup_item_comments :: proc(cx: ^Markup_Cx, v, owner: tape.Node_Index, skip_node: ^edit.Edit_Node = nil) -> edit.Error {
+	for bf in tape.facts_of(cx.doc, v) {
+		if bf.kind != .Comment && bf.kind != .Comment_Inline { continue }
+		if skip_node != nil {
+			if present, _ := fact_override_state(skip_node, bf.kind); present { continue }
+		}
+		edit.push_splice(cx.splices, bf.lo, bf.lo + u64(bf.n), base_node = owner, full_rewalk = true) or_return
+	}
+	return nil
+}
+
+@(private = "file")
 emit_markup_attribute_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Element, f: edit.Fact_Override) -> edit.Error {
 	if len(f.attr) == 0 || !cx.spec.is_name(transmute([]u8)f.attr) {
-		return edit.refuse(.Bad_Name, "invalid markup attribute name", v, el.lo)
+		return edit.refuse(.Bad_Name, "invalid markup attribute name", el.lo)
 	}
 	found_fact: tape.Fact
 	has_existing := false
 	for bf in tape.facts_of(cx.doc, v) {
 		if bf.kind != .Attribute || bf.lo < el.lo || bf.lo >= el.open { continue }
 		kt, _ := tape.attribute(cx.doc, bf)
-		if markup_name_eq(string(tape.span_bytes(cx.doc, kt.lo, kt.n)), f.attr, cx.spec.case_fold) {
+		an_tmp := edit.decode_token_text_tmp(cx.doc, kt, cx.allocator) or_return
+		if markup_name_eq(an_tmp.text, f.attr, cx.spec.case_fold) {
 			found_fact, has_existing = bf, true
 			break
 		}
@@ -134,8 +158,8 @@ emit_markup_attribute_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Eleme
 		fact_end := found_fact.lo + u64(found_fact.n)
 		lo := found_fact.lo
 		for lo > el.name && kernel.is_markup_ws(cx.src[lo - 1]) { lo -= 1 }
-		// Keep one space after the tag name when deleting an attribute immediately followed by another (`<div id="1"class="2">`).
-		if lo == el.name && lo < found_fact.lo && fact_end < u64(len(cx.src)) {
+		// Keep one space after the tag name (or an unquoted value) when deleting an attribute immediately followed by another.
+		if (lo == el.name || (cx.src[lo - 1] != '"' && cx.src[lo - 1] != '\'')) && lo < found_fact.lo && fact_end < u64(len(cx.src)) {
 			next := cx.src[fact_end]
 			if !kernel.is_markup_ws(next) && next != '>' && next != '/' { lo += 1 }
 		}
@@ -143,7 +167,7 @@ emit_markup_attribute_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Eleme
 		return nil
 	}
 	if has_existing {
-		_, vt := tape.attribute(cx.doc, found_fact)
+		_, vt, has_eq := tape.attribute_parts(cx.doc, found_fact)
 		fact_end := found_fact.lo + u64(found_fact.n)
 		has_quotes := vt.lo > found_fact.lo && vt.lo + u64(vt.n) < fact_end &&
 			(cx.src[vt.lo - 1] == '"' || cx.src[vt.lo - 1] == '\'') &&
@@ -155,7 +179,6 @@ emit_markup_attribute_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Eleme
 			edit.push_splice(cx.splices, vt.lo, vt.lo + u64(vt.n), buf[:], v, full_rewalk = true) or_return
 			return nil
 		}
-		has_eq := kernel.index_byte(cx.src[found_fact.lo + u64(found_fact.spelling) : vt.lo], '=') >= 0
 		if !has_eq {
 			if len(val) == 0 { return nil }
 			append(&buf, `="`) or_return
@@ -172,17 +195,17 @@ emit_markup_attribute_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Eleme
 		return nil
 	}
 	if el.name <= el.lo + 1 || el.name > u64(len(cx.src)) || (!el.empty && el.open <= el.name) {
-		return edit.refuse(.Bad_Handle, "cannot insert attribute on degenerate markup element", v, el.lo)
+		return edit.refuse(.Bad_Handle, "cannot insert attribute on degenerate markup element", el.lo)
 	}
 	ins_at := el.open if el.empty else el.open - 1
 	if !el.empty && ins_at > el.name && cx.src[ins_at - 1] == '/' { ins_at -= 1 }
 	buf := make([dynamic]u8, 0, len(f.attr) + len(f.values[0]) + 6, cx.allocator) or_return
-	append_markup_attr(cx, f.attr, f.values[0], &buf, v, el.lo) or_return
+	append_markup_attr(cx, f.attr, f.values[0], &buf, el.lo) or_return
 	edit.push_splice(cx.splices, ins_at, ins_at, buf[:], v, full_rewalk = true) or_return
 	return nil
 }
 
-@(private = "file")
+@(private)
 emit_markup_comment_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Element, f: edit.Fact_Override) -> edit.Error {
 	existing := edit.collect_base_facts(cx.doc, v, f.kind, cx.allocator) or_return
 	if f.deleted || len(f.values) == 0 {
@@ -192,7 +215,7 @@ emit_markup_comment_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Element
 		return nil
 	}
 	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
-	spell_markup_comment_runs(cx, f, &buf, v, el.lo) or_return
+	spell_markup_comment_runs(cx, f, &buf, el.lo) or_return
 	if len(existing) > 0 {
 		// Replace the first comment and delete the remaining ones individually so intervening PIs/DOCTYPE stay intact.
 		edit.push_splice(cx.splices, existing[0].lo, existing[0].lo + u64(existing[0].n), buf[:], v, full_rewalk = true) or_return
@@ -212,10 +235,13 @@ emit_markup_comment_fact :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Element
 			ins_at = el.hi
 		} else {
 			if el.empty {
-				return edit.refuse(.Fact_No_Place, "self-closing markup element cannot hold a foot comment", v, el.lo)
+				return edit.refuse(.Fact_No_Place, "self-closing markup element cannot hold a foot comment", el.lo)
 			}
-			if cx.spec.is_void != nil && el.name > el.lo + 1 && el.name <= u64(len(cx.src)) && cx.spec.is_void(string(cx.src[el.lo + 1 : el.name])) {
-				return edit.refuse(.Fact_No_Place, "void element cannot hold a foot comment", v, el.lo)
+			if cx.spec.is_void != nil {
+				tag := element_tag_name(cx, v, el) or_return
+				if cx.spec.is_void(tag) {
+					return edit.refuse(.Fact_No_Place, "void element cannot hold a foot comment", el.lo)
+				}
 			}
 			ins_at = el.close
 		}
@@ -241,7 +267,6 @@ spell_markup_slot_inserts :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^e
 emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edit_Node, stack: ^[dynamic]edit.Handle) -> edit.Error {
 	d := n.delta
 	if d == nil || n.base == tape.NO_NODE { return nil }
-	if n.base_ref != tape.NO_NODE { return emit_markup_replace(cx, h, n) }
 	base_c := n.base
 	items := make([dynamic]Child_Item, 0, 8, cx.allocator) or_return
 	c, p, cerr := tape.children(tape.Reader{doc = cx.doc}, base_c, cx.allocator)
@@ -255,7 +280,8 @@ emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edi
 			if is_txt { has_text = true }
 			name := tape.TEXT_KEY if is_txt else string(tape.span_bytes(cx.doc, cx.doc.nodes[kn].lo, cx.doc.nodes[kn].n))
 			lead, lo, hi := markup_extent(cx, vn)
-			head_lo, inline_hi := edit.base_item_comment_bounds(cx.doc, vn, lo, hi)
+			if len(items) > 0 && items[len(items) - 1].is_text { lead = lo }
+			head_lo, inline_hi := markup_item_bounds(cx.doc, vn, lo, hi)
 			is_del, ren_to, is_ren := markup_delta_status(d, name, u32(len(items)), cx.spec.case_fold)
 			append(&items, Child_Item{kn, vn, name, ren_to, lead, lo, hi, head_lo, inline_hi, is_del, is_ren, is_txt}) or_return
 		}
@@ -267,23 +293,11 @@ emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edi
 	pending_children := make([dynamic]edit.Handle, 0, 4, cx.allocator) or_return
 	for &it in items {
 		if it.deleted { continue }
-		if !it.is_text && len(d.order) == 0 && !it.renamed {
-			if markup_array_group_append(array_groups[:], it.name, it.vn, cx.spec.case_fold) or_return { continue }
-		}
-		if !it.is_text && markup_contains_name(array_replaced[:], it.name, cx.spec.case_fold) {
-			it.deleted = true
-			continue
-		}
-		if ch, cn, ed := edit.find_edited_child(cx.ov, it.vn); ed {
-			if cn.state == .Replaced && cn.val.kind == .Array && !it.is_text {
-				if len(d.order) == 0 && !it.renamed {
-					markup_array_group_add(&array_groups, it.name, it.vn, ch, cn, cx.allocator) or_return
-					continue
-				}
-				append(&array_replaced, it.name) or_return
-			}
-			append(&pending_children, ch) or_return
-		}
+		allow_group := len(d.order) == 0 && !it.renamed
+		it.deleted = classify_markup_child(cx, it.name, it.vn, it.is_text, &array_groups, allow_group, &array_replaced, &pending_children) or_return
+	}
+	if len(d.order) > 0 && len(array_replaced) > 0 {
+		return edit.refuse(.Layout_Reflow_Needed, "cannot reorder container with array-replaced element", cx.spec.element(cx.doc, base_c).lo)
 	}
 
 	if len(d.order) > 0 {
@@ -291,7 +305,7 @@ emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edi
 		edit.validate_order(d.order[:], deleted_flags, len(d.inserted_members), cx.allocator) or_return
 		if has_text {
 			if !cx.opts.reflow {
-				return edit.refuse(.Layout_Reflow_Needed, "cannot reorder markup element containing #text runs", base_c, cx.spec.element(cx.doc, base_c).lo)
+				return edit.refuse(.Layout_Reflow_Needed, "cannot reorder markup element containing #text runs", cx.spec.element(cx.doc, base_c).lo)
 			}
 			return emit_markup_reflow(cx, h, n, base_c)
 		}
@@ -300,7 +314,12 @@ emit_markup_container_delta :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edi
 	for &it in items {
 		if !it.deleted && it.renamed {
 			if it.is_text || !cx.spec.is_name(transmute([]u8)it.ren_to) {
-				return edit.refuse(.Bad_Name, "cannot rename #text or use invalid markup name", it.kn)
+				return edit.refuse(.Bad_Name, "cannot rename #text or use invalid markup name")
+			}
+			for ar in array_replaced {
+				if markup_name_eq(ar, it.name, cx.spec.case_fold) {
+					return edit.refuse(.Layout_Reflow_Needed, "cannot rename element replaced by an array", cx.spec.element(cx.doc, it.vn).lo)
+				}
 			}
 			el := cx.spec.element(cx.doc, it.vn)
 			_ = element_tag_name(cx, it.vn, el) or_return
@@ -329,9 +348,12 @@ emit_markup_reorder :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^edit.Co
 	for it, i in items {
 		if !it.deleted { append(&places, i) or_return }
 	}
-	if len(places) == 0 { return false, nil }
-	last := items[places[len(places) - 1]]
-	sep := string(cx.src[last.lead:last.lo])
+	if len(places) == 0 && len(d.inserted_members) == 0 { return false, nil }
+	sep := ""
+	if len(places) > 0 {
+		last := items[places[len(places) - 1]]
+		sep = string(cx.src[last.lead:last.lo])
+	}
 	moves := make([dynamic]edit.Move, 0, len(d.order) * 2, cx.allocator) or_return
 	for raw, pos in d.order {
 		k := int(raw)
@@ -347,11 +369,21 @@ emit_markup_reorder :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^edit.Co
 		} else {
 			ins := d.inserted_members[k - len(items)]
 			b := make([dynamic]u8, 0, 64, cx.allocator) or_return
-			spell_markup_element(cx, ins.key, ins.value, &b, base_c) or_return
+			spell_markup_insert(cx, base_c, ins, &b) or_return
 			append(&moves, edit.Move{text = b[:], written = true}) or_return
 		}
 	}
-	edit.push_splice(cx.splices, items[0].head_lo, items[len(items) - 1].inline_hi, base_node = base_c, full_rewalk = true, moves = moves[:]) or_return
+	splice_lo, splice_hi: u64
+	if len(items) > 0 {
+		splice_lo, splice_hi = items[0].head_lo, items[len(items) - 1].inline_hi
+	} else {
+		parent_el := cx.spec.element(cx.doc, base_c)
+		if parent_el.empty {
+			return false, edit.refuse(.Layout_Reflow_Needed, "cannot reorder inserts into empty element", parent_el.lo)
+		}
+		splice_lo, splice_hi = parent_el.close, parent_el.close
+	}
+	edit.push_splice(cx.splices, splice_lo, splice_hi, base_node = base_c, full_rewalk = true, moves = moves[:]) or_return
 	return true, nil
 }
 
@@ -370,16 +402,9 @@ emit_markup_slot_edits :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^edit
 	for it, k in items {
 		slot_ins := slots[k]
 		if it.deleted {
-			del_lo := min(it.lead, it.head_lo)
-			prev_hi := items[k - 1].inline_hi if k > 0 else parent_el.open
-			if del_lo > prev_hi && del_lo == it.head_lo {
-				for del_lo > prev_hi && kernel.is_markup_ws(cx.src[del_lo - 1]) {
-					del_lo -= 1
-				}
-			}
-			del_hi := max(it.hi, it.inline_hi)
 			txt := spell_markup_slot_inserts(cx, base_c, d, slot_ins[:], string(cx.src[it.lead:it.lo]), true) or_return if len(slot_ins) > 0 else nil
-			edit.push_splice(cx.splices, del_lo, del_hi, txt, base_c, full_rewalk = true) or_return
+			edit.push_splice(cx.splices, it.lead, it.hi, txt, base_c, full_rewalk = true) or_return
+			delete_markup_item_comments(cx, it.vn, base_c) or_return
 		} else {
 			surviving += 1
 			if len(slot_ins) > 0 {
@@ -412,7 +437,7 @@ emit_markup_slot_edits :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^edit
 spell_markup_insert :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, ins: edit.Member_Insert, out: ^[dynamic]u8) -> edit.Error {
 	if ins.key == tape.TEXT_KEY {
 		if edit.node_kind(cx.ov, ins.value) == .Array || edit.node_kind(cx.ov, ins.value) == .Object {
-			return edit.refuse(.Text_Markup, "cannot insert element or array as #text", base_c)
+			return edit.refuse(.Text_Markup, "cannot insert element or array as #text")
 		}
 		return cx.spec.spell_content(cx.spec.data, cx.ov, ins.value, tape.NO_NODE, out)
 	}

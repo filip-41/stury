@@ -41,7 +41,6 @@ MOCK_FMT := tape.Format{
 mock_bounds :: proc "contextless" (_: []u8, _: tape.Token) -> (u8, u8) { return 0, 0 }
 mock_room :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int { return int(t.n) }
 mock_bound :: proc "contextless" (src: []u8, _: u64) -> u64 { return u64(len(src)) * 2 + 4 }
-no_finish :: proc(_: ^tape.Document, _: tape.Options, _: ^tape.Rules) -> tape.Error { return nil }
 
 mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
 	raw := src[t.lo:][:t.n]
@@ -433,7 +432,7 @@ Probe_Data :: struct {
 	rec_holder:         Mixed_Records,
 }
 
-build_stream :: proc(st: ^Token_Stream, name: string, opts: tape.Options, $finish: proc(_: ^tape.Document, _: tape.Options, _: ^tape.Rules) -> tape.Error) -> u64 {
+build_stream :: proc(st: ^Token_Stream, name: string, opts: tape.Options, finish: proc(_: ^tape.Document, _: tape.Options, _: ^tape.Rules) -> tape.Error = nil) -> u64 {
 	g_stream = st
 	doc, err := build.read_build(st.src[:], &MOCK_FMT, &MOCK_RULES, opts, context.allocator, mock_bound, walk_builder, finish)
 	if err != nil {
@@ -445,7 +444,7 @@ build_stream :: proc(st: ^Token_Stream, name: string, opts: tape.Options, $finis
 }
 
 bench_build_dom_objects :: proc(d: ^Probe_Data) -> u64 {
-	return build_stream(&d.dom_stream, "build_dom_objects", {}, no_finish)
+	return build_stream(&d.dom_stream, "build_dom_objects", {}, nil)
 }
 
 bench_build_dom_dups :: proc(d: ^Probe_Data) -> u64 {
@@ -453,16 +452,16 @@ bench_build_dom_dups :: proc(d: ^Probe_Data) -> u64 {
 }
 
 bench_build_deep :: proc(d: ^Probe_Data) -> u64 {
-	return build_stream(&d.deep_stream, "build_deep", {}, no_finish)
+	return build_stream(&d.deep_stream, "build_deep", {}, nil)
 }
 
 bench_build_branchy :: proc(d: ^Probe_Data) -> u64 {
-	return build_stream(&d.branchy_stream, "build_branchy", {}, no_finish)
+	return build_stream(&d.branchy_stream, "build_branchy", {}, nil)
 }
 
 bench_build_facts :: proc(d: ^Probe_Data) -> u64 {
 	g_stream = &d.facts_stream
-	doc, err := build.read_build(d.facts_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder_facts, no_finish)
+	doc, err := build.read_build(d.facts_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder_facts, nil)
 	if err != nil || len(doc.facts) == 0 {
 		probe_fail("build probe: build_facts failed: %v", err)
 	}
@@ -537,7 +536,7 @@ parity_build_dups_refuse_hit :: proc(d: ^Probe_Data) -> string {
 
 parity_build_facts :: proc(d: ^Probe_Data) -> string {
 	g_stream = &d.facts_stream
-	doc, err := build.read_build(d.facts_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder_facts, no_finish)
+	doc, err := build.read_build(d.facts_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder_facts, nil)
 	if err != nil {
 		return error_text(err)
 	}
@@ -996,13 +995,13 @@ dups_setup :: proc(d: ^Probe_Data) {
 	build_dups_small_stream(&d.dups_small_stream)
 	g_stream = &d.dups_small_stream
 	small_err: tape.Error
-	d.dups_small_doc, small_err = build.read_build(d.dups_small_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, no_finish)
+	d.dups_small_doc, small_err = build.read_build(d.dups_small_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, nil)
 	if small_err != nil {
 		probe_fail("build probe: dups small setup failed: %v", small_err)
 	}
 	g_stream = &d.dups_stream
 	dups_err: tape.Error
-	d.dups_doc, dups_err = build.read_build(d.dups_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, no_finish)
+	d.dups_doc, dups_err = build.read_build(d.dups_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, nil)
 	if dups_err != nil {
 		probe_fail("build probe: dups setup failed: %v", dups_err)
 	}
@@ -1058,7 +1057,7 @@ query_setup :: proc(d: ^Probe_Data) {
 	build_query_stream(&d.query_stream)
 	g_stream = &d.query_stream
 	q_err: tape.Error
-	d.query_doc, q_err = build.read_build(d.query_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, no_finish)
+	d.query_doc, q_err = build.read_build(d.query_stream.src[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_bound, walk_builder, nil)
 	if q_err != nil {
 		probe_fail("build probe: query_doc setup failed: %v", q_err)
 	}

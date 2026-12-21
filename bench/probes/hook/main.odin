@@ -176,9 +176,7 @@ bench_memory_budget_peered :: proc(d: ^Probe_Data) -> u64 {
 	bb := mock_backing_allocator(&d.backing_b)
 	opts := tape.Options{budget = {memory = 4096}, scratch = bb}
 	rb: hook.Read_Budget
-	main_a := hook.read_budget(&rb, opts, ba)
-	local: hook.Memory_Budget
-	scratch_a := hook.scratch(opts, main_a, &local)
+	main_a, scratch_a := hook.read_budget(&rb, opts, ba)
 
 	sum: u64
 	for i in 0 ..< 128 {
@@ -204,7 +202,7 @@ bench_memory_budget_peered :: proc(d: ^Probe_Data) -> u64 {
 	}
 	// Also exercise a 2-hop chained local scratch budget.
 	tight_opts := tape.Options{budget = {memory = 1024}, scratch = bb}
-	local = {}
+	local: hook.Memory_Budget
 	tight_a := hook.scratch(tight_opts, main_a, &local)
 	if p, err := runtime.mem_alloc_non_zeroed(256, 8, tight_a); err == nil {
 		sum += u64(len(p))

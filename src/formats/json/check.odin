@@ -11,7 +11,7 @@ import schema_check "stury:lib/schema/check"
 // Constant `spec` links only that spec's walk.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Json, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	switch spec {
 	case .Json:
 		return check_spec(src, plan, .Json, opts, sink, allocator)

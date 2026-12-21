@@ -57,8 +57,8 @@ make_error :: proc(
 		place := tape.offset_place(src, nil, clamped)
 		out.offset = clamped
 		if place.ok {
-			out.line = u32(place.line)
-			out.col = u32(place.col)
+			out.line = u32(min(place.line, u64(max(u32))))
+			out.col = u32(min(place.col, u64(max(u32))))
 		}
 	}
 	if name == "" {

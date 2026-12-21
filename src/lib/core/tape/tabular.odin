@@ -5,13 +5,57 @@ import "base:runtime"
 
 // Readers and builder (`make_tabular_ext`) for `Tabular_Ext` tables (DSV, Arrow, Parquet, Sheet) and their header-named rows.
 
+// Tables and key-lookup slots for header-named tabular formats (CSV, TSV).
+// Rows store scalar cells without per-row key nodes; header keys live here and `navigate`/`tabular` expose each row
+// as an object without calling back into the format.
+Tabular_Ext :: struct {
+	tables:  []Table, // sorted by node
+	keys:    []Node, // concatenated header keys across all tables, indexed by `Table.keys_lo`
+	slots:   []u32,
+	// Build-time duplicate-header policy governing which columns of a repeated header name remain visible.
+	dups:    Duplicates,
+	// Effective DSV options used to parse the document (with `delimiter` resolved to the concrete byte).
+	options: Dsv_Options,
+	seed:    u64,
+}
+
+// A tabular array whose child objects are rows of scalar cells named positionally by `Tabular_Ext.keys`.
+// Cell `j` corresponds to header key `j`; shorter rows omit trailing keys. Headerless tables (`keys_n == 0`) read
+// as arrays of arrays. Tables are sorted by `node` and never nest.
+Table :: struct {
+	node:        Node_Index,
+	keys_lo:     u32, // header slice is `Tabular_Ext.keys[keys_lo:][:keys_n]`
+	keys_n:      u32,
+	first_row:   Node_Index, // row `k` sits at `first_row + k * (width + 1)` when `width != 0`
+	width:       u32, // fixed column count, or 0 for ragged rows
+	// Open-addressing hash table in `Tabular_Ext.slots[slots_lo:][:slots_len]` (power-of-two length or 0):
+	// stores 1-based column indices (0 = empty) hashed by `Format.key_hash`.
+	slots_lo:    u32,
+	slots_len:   u32,
+	unique_keys: b32, // true when all header keys decode distinctly, allowing O(1) first-match lookups
+}
+
+#assert(size_of(Table) == 32)
+
 // Allocates saturated `Child_Count` side-table entries for a flat `nrows × ncols` tabular document
 // (root array at `ROOT`, row objects at `1 + r * (1 + ncols)`). Returns `(nil, nil)` when neither saturates.
 @(require_results)
 alloc_flat_counts :: proc(nrows, ncols: int, allocator: runtime.Allocator) -> (counts: []Child_Count, err: runtime.Allocator_Error) {
-	need := (1 if nrows >= int(MAX_CHILDREN) else 0) + (nrows if ncols >= int(MAX_CHILDREN) else 0)
+	if nrows < 0 || ncols < 0 || u64(nrows) > u64(max(u32)) || u64(ncols) > u64(max(u32)) {
+		return nil, .Out_Of_Memory
+	}
+	need := 1 if nrows >= int(MAX_CHILDREN) else 0
+	if ncols >= int(MAX_CHILDREN) && nrows > 0 {
+		if nrows > max(int) - need || u64(nrows) > (u64(max(u32)) - 1) / (1 + u64(ncols)) {
+			return nil, .Out_Of_Memory
+		}
+		need += nrows
+	}
 	if need == 0 {
 		return nil, nil
+	}
+	if need > max(int) / size_of(Child_Count) {
+		return nil, .Out_Of_Memory
 	}
 	craw := alloc_exact(need * size_of(Child_Count), align_of(Child_Count), allocator) or_return
 	counts = ([^]Child_Count)(raw_data(craw))[:need]
@@ -20,10 +64,12 @@ alloc_flat_counts :: proc(nrows, ncols: int, allocator: runtime.Allocator) -> (c
 		counts[ci] = {node = ROOT, count = u32(nrows)}
 		ci += 1
 	}
-	if ncols >= int(MAX_CHILDREN) {
-		stride := 1 + ncols
-		for r in 0 ..< nrows {
-			counts[ci] = {node = Node_Index(1 + r * stride), count = u32(ncols)}
+	if ncols >= int(MAX_CHILDREN) && nrows > 0 {
+		stride := u32(1 + ncols)
+		idx := u32(1)
+		for _ in 0 ..< nrows {
+			counts[ci] = {node = Node_Index(idx), count = u32(ncols)}
+			idx += stride
 			ci += 1
 		}
 	}
@@ -41,14 +87,6 @@ row_of :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) -> (
 		return {}, false
 	}
 	return table_around(ext, doc, at)
-}
-
-// Returns the duplicate-header policy baked into the table at build time (`.First`, `.Last`, or `.All`).
-// Invariant: `doc.ext != nil` and `doc.ext.format` holds `Tabular_Ext`.
-@(private = "file")
-table_kept :: #force_inline proc "contextless" (doc: ^Document) -> Duplicates #no_type_assert {
-	d := doc.ext.format.(Tabular_Ext).dups
-	return d if d == .First || d == .Last else .All
 }
 
 // Effective duplicate-key policy for a row lookup, using an already-extracted `Tabular_Ext`.
@@ -359,7 +397,7 @@ next_cell :: #force_inline proc "contextless" (doc: ^Document, c: ^Children, dup
 
 // Invariant: `c.container` is a valid tabular row node and `0 <= j < cells <= len(keys)` for every loop iteration.
 @(private = "file")
-next_cell_slow :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Children, dups: Duplicates) -> (value: Node_Index, p: Presence) #no_bounds_check {
+next_cell_slow :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Children, dups: Duplicates) -> (value: Node_Index, p: Presence) #no_type_assert #no_bounds_check {
 	if c.named && c.once {
 		if c.place != 0 {
 			return NO_NODE, .Missing
@@ -371,8 +409,12 @@ next_cell_slow :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Child
 	}
 	keys := table_keys_at(doc, c.keys_lo, c.keys_n)
 	cells := Node_Index(row_cells(doc, c.keys_n, c.container))
-	kept := table_kept(doc)
-	policy := row_policy(doc, dups)
+	kept := doc.ext.format.(Tabular_Ext).dups
+	policy := kept
+	if kept != .First && kept != .Last {
+		kept = .All
+		policy = read_dups(doc.format, dups)
+	}
 	for c.next < c.container + 1 + cells {
 		j := c.next - c.container - 1
 		value = c.next
@@ -414,7 +456,7 @@ cell_key :: proc "contextless" (r: Reader, c: Children) -> Token #no_bounds_chec
 // Builds a single-table `Tabular_Ext` (with a linear-probing hash table for >= `SMALL_OBJECT` columns)
 // from pre-built header `keys` whose byte spans lie in `backing`.
 // Preconditions: `keys` are raw byte spans or `SPELLING_DECODE | SPELLING_LAX` (tolerated UTF-8; format-escaped
-// keys are not decoded here). Records `dups` and `unique_keys`, but does not enforce `.Refuse` (callers check beforehand).
+// keys are not decoded here); `sheet.archive_mode` must not be `.Heap` when `sheet != nil`. Records `dups` and `unique_keys`, but does not enforce `.Refuse` (callers check beforehand).
 @(require_results)
 make_tabular_ext :: proc(
 	backing: []u8,
@@ -448,6 +490,7 @@ make_tabular_ext :: proc(
 	size := slots_at + slots_len * size_of(u32)
 	sheet_start := size
 	if sheet != nil {
+		assert(sheet.archive_mode != .Heap)
 		ext_sheet_lists(&size, nil, sheet)
 		if size < 0 {
 			return nil, .Out_Of_Memory
@@ -473,30 +516,8 @@ make_tabular_ext :: proc(
 		runtime.mem_zero(raw_data(placed_slots), slots_len * size_of(u32))
 	}
 
-	unique := true
-	if slots_len > 0 {
-		mask := u32(slots_len - 1)
-		next_k: for k, ci in placed_keys {
-			h := lax_key_hash(backing, k, seed) & mask
-			for ; placed_slots[h] != 0; h = (h + 1) & mask {
-				other := placed_keys[placed_slots[h] - 1]
-				if lax_same_text(backing, k, backing, other) {
-					unique = false
-					continue next_k
-				}
-			}
-			placed_slots[h] = u32(ci + 1)
-		}
-	} else {
-		outer: for i in 0 ..< ncols {
-			for j in 0 ..< i {
-				if lax_same_text(backing, placed_keys[i], backing, placed_keys[j]) {
-					unique = false
-					break outer
-				}
-			}
-		}
-	}
+	@(static, rodata) lax_fmt := Format{same_text = lax_same_text, key_hash = lax_key_hash}
+	unique := fill_tabular_slots(backing, &lax_fmt, placed_keys, placed_slots, seed) < 0
 
 	placed_tables := ([^]Table)(base[table_at:])[:1]
 	placed_tables[0] = Table{

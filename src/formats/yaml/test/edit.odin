@@ -126,12 +126,12 @@ run_rule :: proc(r: Edit_Rule, spec := yaml.Spec.Yaml_1_2, edit_opts := yaml.Edi
 	h := edit.handle_for_base(&ov, target) or_return
 	switch r.op {
 	case .Set_Raw:
-		edit.set(&ov, h, edit.val_raw(r.text)) or_return
+		edit.set(&ov, h, edit.Edit_Value{kind = .Raw, text = r.text}) or_return
 	case .Insert_Raw:
 		if doc.nodes[target].kind == .Object {
-			edit.insert_member(&ov, h, r.at, r.key, edit.val_raw(r.text)) or_return
+			edit.insert_member(&ov, h, r.at, r.key, edit.Edit_Value{kind = .Raw, text = r.text}) or_return
 		} else {
-			edit.insert_element(&ov, h, r.at, edit.val_raw(r.text)) or_return
+			edit.insert_element(&ov, h, r.at, edit.Edit_Value{kind = .Raw, text = r.text}) or_return
 		}
 	case .Remove:
 		parent_path, step := "", r.path
@@ -274,10 +274,11 @@ group1_and_group2_refusals_and_reflow :: proc(t: ^testing.T) {
 		{src = "a: &x\n  k: 1\nb: *x\n", path = "b.k", text = "2"},
 		{src = "a: &x\n  k: 1\nb: *x\n", op = .Insert_Raw, path = "b", at = 1, key = "l", text = "2"},
 	}
-	for r in g3 {
+	for r, ri in g3 {
 		_, err_no := run_rule(r, .Yaml_1_2, {reflow = false})
 		ref, ok := err_no.(edit.Refusal)
-		testing.expectf(t, ok && ref.group == .Alias_Unshare && ref.kind == .Alias_Edit_Requires_Reflow, "g3 no reflow %q: got %v", r.src, err_no)
+		want_kind: edit.Refusal_Kind = .Anchor_Edit_Requires_Reflow if ri < 2 else .Alias_Edit_Requires_Reflow
+		testing.expectf(t, ok && ref.group == .Alias_Unshare && ref.kind == want_kind, "g3 no reflow %q: got %v", r.src, err_no)
 		_, err_yes := run_rule(r, .Yaml_1_2, {reflow = true})
 		testing.expectf(t, err_yes == nil, "g3 reflow %q: got %v", r.src, err_yes)
 	}
@@ -335,7 +336,7 @@ edit_preserves_quotes_style_and_incremental_commit_document :: proc(t: ^testing.
 		_, _ = edit.set_path(ov, path_steps("d"), edit.val_string("nginx:1.27"))
 		_, _ = edit.set_path(ov, path_steps("s"), edit.val_string("it's"))
 		_, _ = edit.set_path(ov, path_steps("f"), edit.val_string("new line\n"))
-		_, _ = edit.set_path(ov, path_steps("j"), edit.val_raw((^string)(user)^))
+		_, _ = edit.set_path(ov, path_steps("j"), edit.Edit_Value{kind = .Raw, text = (^string)(user)^})
 		_, _ = edit.set_path(ov, path_steps("copied"), edit.val_base_ref(base_at(doc, "d")))
 	})
 	if ok {
@@ -372,7 +373,7 @@ removing_aliases_unfreezes_anchor_for_edits :: proc(t: ^testing.T) {
 	testkit.expect_edit_refusal(t, yaml_ops(), src, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
 		_, _ = edit.set_path(ov, path_steps("a.k"), edit.val_int(2))
 		_, _ = edit.set_path(ov, path_steps("b"), edit.val_int(0))
-	}, .Alias_Unshare, .Alias_Edit_Requires_Reflow)
+	}, .Alias_Unshare, .Anchor_Edit_Requires_Reflow)
 
 	testkit.expect_edit(t, yaml_ops(), src, "a: &x\n  k: 2\nb: 0\nd: 3\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
 		_, _ = edit.set_path(ov, path_steps("a.k"), edit.val_int(2))
@@ -411,7 +412,7 @@ empty_reorder_dead_ancestor_key_raw_and_oom_regression :: proc(t: ^testing.T) {
 	raw_src := "s: 1\nc: [1]\nf: [1, 2]\nt: !!str 1\ne:\n"
 	if d1, r1, ok1 := testkit.run_edit_doc(t, yaml_ops(), raw_src, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
 		ch, _ := edit.handle_for_base(ov, base_at(doc, "c"))
-		_ = edit.set(ov, ch, edit.val_raw("2"))
+		_ = edit.set(ov, ch, edit.Edit_Value{kind = .Raw, text = "2"})
 	}); ok1 {
 		defer tape.destroy(&d1)
 		defer edit.destroy_commit_result(&r1)
@@ -420,7 +421,7 @@ empty_reorder_dead_ancestor_key_raw_and_oom_regression :: proc(t: ^testing.T) {
 	d2, r2, ok2 := testkit.run_edit_doc(t, yaml_ops(), raw_src, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
 		for tc in ([?]struct { p, v: string }{{"f.0", "9"}, {"t", "x"}, {"e", "z"}}) {
 			h, _ := edit.handle_for_base(ov, base_at(doc, tc.p))
-			_ = edit.set(ov, h, edit.val_raw(tc.v))
+			_ = edit.set(ov, h, edit.Edit_Value{kind = .Raw, text = tc.v})
 		}
 	})
 	if ok2 {

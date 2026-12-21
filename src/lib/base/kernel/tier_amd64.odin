@@ -69,7 +69,7 @@ detect_tier :: #force_no_inline proc "contextless" () -> u8 {
 	return raw
 }
 
-// Shuffles `t` by `i & 15`; lanes with `i >= 0x80` zero out (`ws_other` relies on this).
+// Shuffles `t` by `i & 15`; lanes with `i >= 0x80` zero out (`16..127` wraps on x86 `pshufb`).
 // Callers must carry `FEATURES[T]` (or the x86-64-v2 floor for .V2).
 @(private, require_results)
 lookup :: #force_inline proc "contextless" ($T: Tier, t: V, i: #simd[VECTOR_BYTES[T]]u8) -> #simd[VECTOR_BYTES[T]]u8 {
@@ -88,6 +88,22 @@ lookup_v2 :: proc "contextless" (t, i: V) -> V {
 @(private = "file", require_results, enable_target_feature = FEATURES[.V3])
 lookup_v3 :: proc "contextless" (t: V, i: #simd[32]u8) -> #simd[32]u8 {
 	return transmute(#simd[32]u8)x86._mm256_shuffle_epi8(transmute(x86.__m256i)[2]V{t, t}, transmute(x86.__m256i)i)
+}
+
+// 16-byte shuffle of `t` by `i & 15`; lanes with `i >= 0x80` zero out (`16..127` is platform-dependent:
+// x86 `pshufb` wraps `i & 15`; arm64/Wasm/`NO_SIMD` zero). Callers must carry `FEATURES[T]` (or x86-64-v2 floor).
+@(require_results)
+lookup16 :: #force_inline proc "contextless" ($T: Tier, t, i: V) -> V {
+	when T == .V3 {
+		return lookup16_v3(t, i)
+	} else {
+		return lookup_v2(t, i)
+	}
+}
+
+@(private = "file", require_results, enable_target_feature = "ssse3," + FEATURES[.V3])
+lookup16_v3 :: proc "contextless" (t, i: V) -> V {
+	return transmute(V)x86._mm_shuffle_epi8(transmute(x86.__m128i)t, transmute(x86.__m128i)i)
 }
 
 // `"avx,pclmul"` keeps out-of-line builds VEX-encoded so .V3 callers take no SSE transition penalty.
@@ -122,7 +138,7 @@ scan_v3 :: #force_no_inline proc "contextless" (src: []u8, c: u8, $OP: Scan_Op) 
 @(require_results)
 index_set :: proc "contextless" (src: []u8, t: Byte_Set) -> int {
 	if len(src) < 64 {
-		return set_loop(.V2, src, t)
+		return set_v2(src, t)
 	}
 	if tier() == .V3 {
 		return set_v3(src, t)
@@ -140,6 +156,7 @@ set_v3 :: #force_no_inline proc "contextless" (src: []u8, t: Byte_Set) -> int {
 	return set_loop(.V3, src, t)
 }
 
+// Precondition: 2 <= len(needle) <= len(haystack).
 @(private, require_results)
 scan_bytes :: #force_inline proc "contextless" (haystack, needle: []u8) -> int {
 	if len(haystack) - (len(needle) - 1) < 64 {

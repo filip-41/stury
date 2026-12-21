@@ -202,7 +202,7 @@ records_load_rg :: proc(r: ^Records, rgi: int, retire_prev: bool, keep_cols: []b
 		defer delete(skip_nodes)
 		skip_counts := make([dynamic]tape.Child_Count, r.alloc)
 		defer delete(skip_counts)
-		max_nodes := u64(r.opts.budget.nodes) if r.opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
+		max_nodes := tape.node_limit(r.opts)
 		max_depth := tape.read_depth(r.opts)
 		for _ in 0 ..< r.row_in_rg {
 			clear(&skip_nodes)

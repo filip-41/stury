@@ -324,7 +324,7 @@ ascii_compatible_encoding_declarations :: proc(t: ^testing.T) {
 		raw := "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r>caf\xe9</r>"
 		enc, ok := xml.declared_encoding(transmute([]u8)raw)
 		testing.expect(t, ok && enc == .Latin1)
-		u8_src, _, owned, terr := encoding.transcode_to_utf8(transmute([]u8)raw, enc)
+		u8_src, _, owned, _, terr := encoding.transcode_to_utf8(transmute([]u8)raw, enc)
 		defer if owned { delete(u8_src) }
 		testing.expect_value(t, terr.kind, encoding.Error_Kind.None)
 		doc, berr := xml.build(u8_src, .Xml, transcoded_opts)

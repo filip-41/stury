@@ -286,20 +286,15 @@ spec_of :: proc "contextless" (fmt_handle: ^tape.Format) -> (spec: Spec, ok: boo
 	return e.spec if found else nil, found
 }
 
-@(private)
-ascii_eq_fold :: #force_inline proc "contextless" (a, b: string) -> bool {
-	return spell.ascii_eq_fold(a, b)
-}
-
 @(private = "file")
 framing_for_tag :: proc "contextless" (e: Format_Entry, tag: string) -> Framing {
 	if .Json_Tag_Framing not_in e.caps {
 		return e.default_framing
 	}
 	switch {
-	case ascii_eq_fold(tag, "ndjson"), ascii_eq_fold(tag, "jsonl"), ascii_eq_fold(tag, "ldjson"), ascii_eq_fold(tag, "jsonlines"):
+	case spell.ascii_eq_fold(tag, "ndjson"), spell.ascii_eq_fold(tag, "jsonl"), spell.ascii_eq_fold(tag, "ldjson"), spell.ascii_eq_fold(tag, "jsonlines"):
 		return .Lines
-	case ascii_eq_fold(tag, "jsonseq"), ascii_eq_fold(tag, "json-seq"), ascii_eq_fold(tag, "rfc7464"):
+	case spell.ascii_eq_fold(tag, "jsonseq"), spell.ascii_eq_fold(tag, "json-seq"), spell.ascii_eq_fold(tag, "rfc7464"):
 		return .Seq
 	}
 	return e.default_framing
@@ -310,11 +305,11 @@ format_by_name :: proc "contextless" (name: string) -> (entry: Format_Entry, ok:
 		return {}, false
 	}
 	for m in FORMATS {
-		if ascii_eq_fold(name, m.name) {
+		if spell.ascii_eq_fold(name, m.name) {
 			return entry_of_id(m.id)
 		}
 		for alias in m.aliases {
-			if ascii_eq_fold(name, alias) {
+			if spell.ascii_eq_fold(name, alias) {
 				return entry_of_id(m.id)
 			}
 		}
@@ -334,7 +329,7 @@ format_and_framing_by_name :: proc "contextless" (name: string) -> (entry: Forma
 format_and_framing_by_ext :: proc "contextless" (ext: string) -> (entry: Format_Entry, framing: Framing, ok: bool) {
 	for m in FORMATS {
 		for candidate in m.extensions {
-			if ascii_eq_fold(ext, candidate) {
+			if spell.ascii_eq_fold(ext, candidate) {
 				e, found := entry_of_id(m.id)
 				if !found {
 					return {}, .Single, false

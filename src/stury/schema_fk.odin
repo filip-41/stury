@@ -6,6 +6,7 @@ package stury
 import "base:runtime"
 import "core:mem"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import schema_check "stury:lib/schema/check"
 import "stury:lib/schema/ddl"
@@ -170,8 +171,8 @@ check_ddl_foreign_keys :: proc(doc: ^tape.Document, desc: ^rules.Description, si
 				} else {
 					val := txt
 					need_clone := tape.aliases_buf(txt, vscratch[:])
-					if vn_node.kind == .Number && rules.valid_decimal_text(txt) {
-						norm, nown, nst := rules.normalize_decimal_text(txt, nbuf[:], ta)
+					if vn_node.kind == .Number && spell.valid_decimal_text(txt) {
+						norm, nown, nst := spell.normalize_decimal_text(txt, nbuf[:], ta)
 						if nst == .Out_Of_Memory {
 							tape.destroy_children(&rit)
 							return 0, true
@@ -221,6 +222,16 @@ check_ddl_foreign_keys :: proc(doc: ^tape.Document, desc: ^rules.Description, si
 		return true
 	}
 
+	write_joined_opt :: proc(sb: ^strings.Builder, items: []Maybe(string)) -> bool {
+		for item, i in items {
+			if i > 0 {
+				if _, werr := strings.write_byte(sb, ','); werr != nil { return false }
+			}
+			if _, werr := strings.write_string(sb, item.? or_else "NULL"); werr != nil { return false }
+		}
+		return true
+	}
+
 	sb := strings.builder_make(alloc)
 	defer strings.builder_destroy(&sb)
 	for v in vs {
@@ -235,7 +246,7 @@ check_ddl_foreign_keys :: proc(doc: ^tape.Document, desc: ^rules.Description, si
 				write_str(&sb, "(") &&
 				write_joined(&sb, v.ref_columns) &&
 				write_str(&sb, "): ") &&
-				write_joined(&sb, v.values)
+				write_joined_opt(&sb, v.values)
 			pushed := ok && schema_check.sink_push_error(sink, schema_check.Check_Error{
 				kind              = rules.Error_Kind.Foreign_Key,
 				at                = offs_dyn[v.row],

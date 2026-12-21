@@ -10,7 +10,7 @@ package tape
 // so callers use `runtime.Allocator`.
 
 @(private, require_results)
-nodes_page_size :: proc "contextless" () -> int {
+os_page_size :: proc "contextless" () -> int {
 	return 0
 }
 
@@ -28,13 +28,8 @@ nodes_commit :: proc "contextless" (buf: []Node, committed_bytes: ^int, need_nod
 }
 
 @(require_results)
-nodes_trim_tail :: proc "contextless" (buf: []Node, used_nodes, reserved_bytes: int, committed_bytes := 0) -> []Node {
-	_ = committed_bytes
-	used := min(used_nodes, len(buf))
-	if raw_data(buf) == nil || reserved_bytes <= 0 || used <= 0 {
-		return nil
-	}
-	return buf[:used]
+nodes_trim_tail :: proc "contextless" (_: []Node, _, _: int, _ := 0) -> []Node {
+	return nil
 }
 
 nodes_unmap :: proc "contextless" (nodes: []Node) {

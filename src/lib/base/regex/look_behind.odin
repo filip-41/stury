@@ -46,9 +46,9 @@ tune_behind :: proc(c: ^Compiler, body: ^Node, negative: bool, ancestor_neg := f
 		if out, ok = reduce_branch(body); !ok {
 			return body, "undefined error code"
 		}
-		if !gate_ok() {
-			return body, MEMORY_ERROR
-		}
+	}
+	if !gate_ok() {
+		return body, MEMORY_ERROR
 	}
 	if keeps != nil {
 		keeps^ ||= local_keeps
@@ -276,7 +276,7 @@ folded_string :: proc(n: ^Node) -> bool {
 			if r > x[1] {
 				break
 			}
-			if folds_outside(r) {
+			if r >= 0x80 || r | 0x20 == 'k' || r | 0x20 == 's' {
 				return true
 			}
 		}

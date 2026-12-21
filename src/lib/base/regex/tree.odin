@@ -37,7 +37,9 @@ Assert_Kind :: enum u8 {
 	Search_Start, // \G
 	Ascii_Boundary, // ECMA's \b: a boundary of ASCII word characters
 	Not_Ascii_Boundary,
-	// Callouts are last: Assert_Kind(a) >= .Fail marks a callout (visited.odin, counting.odin).
+	Text_Segment, // \y: extended grapheme cluster boundary
+	Not_Text_Segment, // \Y
+	// Callouts are last: Assert_Kind(a) >= .Fail marks a callout.
 	Fail, // (*FAIL)
 	Mismatch, // (*MISMATCH): no match at this start
 	Skip, // (*SKIP): the search's next start is past where it was reached
@@ -72,10 +74,9 @@ Node :: struct {
 	class:      ^Class,
 	kids:       [dynamic]^Node, // Cat and Alt; Group, Repeat and Look have 1; Cond has [yes, no], [yes] (empty body), or [cond, yes, no]
 	min, max:   int, // Repeat, max -1 for no bound
-	group:      int, // Group's capture number (0 for the synthetic whole-pattern group); Call's resolved group (-1 by name)
+	group:      int, // Group's capture number (0 for the synthetic whole-pattern group); Call's resolved group (-1 by name); Assert's callout slot (0 for non-callout)
 	refs:       [dynamic]int, // Backref and group-Cond capture numbers (a name may give several; empty for expr Cond)
 	name:       string, // Backref, Cond, or Call name (and raw numbered Call text) for resolution and diagnostics
-	callout:    ^Callout, // a callout of data
 	target:     ^Node, // Call's group, once resolved (`resolve_calls`)
 }
 
@@ -85,7 +86,7 @@ Pattern :: struct {
 	names:      []string, // group n's name at n, "" for none. Index 0 is the whole match
 	groups:     []^Node, // group n's node at n, [0] only under a call of the whole pattern
 	referenced: []bool, // by group number: a backreference or condition reads it
-	callouts:   []^Callout, // those that keep data, each at its index
+	callouts:   []Callout, // those that keep data, each at its index
 	has_calls:  bool,
 }
 

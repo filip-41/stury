@@ -76,9 +76,7 @@ validate_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Al
 @(private = "file")
 validate_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (err: tape.Error, done: bool) {
 	m: hook.Read_Budget
-	allocator := hook.read_budget(&m, opts, caller)
-	scratch_local: hook.Memory_Budget
-	scratch := hook.scratch(opts, allocator, &scratch_local)
+	_, scratch := hook.read_budget(&m, opts, caller)
 	parts, opens, planned := plan_parts(src, S, opts, scratch, false)
 	defer delete(parts, scratch)
 	defer delete(opens, scratch)
@@ -170,9 +168,7 @@ build_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Alloc
 @(private = "file")
 build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (doc: tape.Document, err: tape.Error, built: bool) {
 	m: hook.Read_Budget
-	allocator := hook.read_budget(&m, opts, caller)
-	scratch_local: hook.Memory_Budget
-	scratch := hook.scratch(opts, allocator, &scratch_local)
+	allocator, scratch := hook.read_budget(&m, opts, caller)
 	parts, opens, planned := plan_parts(src, S, opts, scratch, true)
 	defer delete(parts, scratch)
 	defer delete(opens, scratch)

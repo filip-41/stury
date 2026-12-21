@@ -1,30 +1,28 @@
 package tape_test
 
 import "base:runtime"
-import "core:mem"
 import "core:testing"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import testkit "stury:testkit/util"
 
 @(private = "file")
-tab_build_slots :: proc(src: []u8, keys: []tape.Node, slots_len: int) -> []u32 {
-	slots := make([]u32, slots_len)
-	mask := u32(slots_len - 1)
-	for k, col in keys {
-		// Record first occurrence per key (matching builder semantics).
-		h := twice_hash(src, k)
-		for i := h & mask; ; i = (i + 1) & mask {
-			if slots[i] == 0 {
-				slots[i] = u32(col + 1)
-				break
-			}
-			existing := keys[slots[i] - 1]
-			if twice_same(src, existing, src, k) {
-				break
-			}
-		}
-	}
-	return slots
+Tab10 :: struct { src: []u8, keys, nodes: []tape.Node, slots: []u32 }
+
+@(private = "file")
+make_tab10 :: proc() -> (r: Tab10) {
+	r.src = transmute([]u8)string("c0,c1,c2,c3,c4,c5,c6,c7,c8,c9\n0,1,2,3,4,5,6,7,8,9\n0,1,2,3\n")
+	r.keys = make([]tape.Node, 10)
+	for i in 0 ..< 10 { r.keys[i] = scalar(i * 3, 2, .Plain, .Key) }
+	r.nodes = make([]tape.Node, 1 + 11 + 5)
+	r.nodes[0] = container(0, len(r.nodes), 2, .Array)
+	r.nodes[1] = container(30, 11, 10, .Object)
+	for i in 0 ..< 10 { r.nodes[2 + i] = scalar(30 + i * 2, 1, .Plain) }
+	r.nodes[12] = container(50, 5, 4, .Object)
+	for i in 0 ..< 4 { r.nodes[13 + i] = scalar(50 + i * 2, 1, .Plain) }
+	r.slots = make([]u32, 32)
+	_ = tape.fill_tabular_slots(r.src, &TWICE, r.keys, r.slots)
+	return
 }
 
 @(test)
@@ -414,25 +412,9 @@ tabular_member_unslotted_4col_and_slotted_10col :: proc(t: ^testing.T) {
 
 	// 2. Slotted 10-column table (`slots_len == 32` -> exercises `row_member_ext` open-addressing hash loop).
 	// Headers: c0..c9 (each 2 bytes), row 0 has 10 cells (nodes 2..11), row 1 ragged with 4 cells (nodes 13..16).
-	src10 := transmute([]u8)string("c0,c1,c2,c3,c4,c5,c6,c7,c8,c9\n0,1,2,3,4,5,6,7,8,9\n0,1,2,3\n")
-	keys10 := make([]tape.Node, 10)
-	defer delete(keys10)
-	for i in 0 ..< 10 {
-		keys10[i] = scalar(i * 3, 2, .Plain, .Key)
-	}
-	nodes10 := make([]tape.Node, 1 + 11 + 5)
-	defer delete(nodes10)
-	nodes10[0] = container(0, len(nodes10), 2, .Array)
-	nodes10[1] = container(30, 11, 10, .Object)
-	for i in 0 ..< 10 {
-		nodes10[2 + i] = scalar(30 + i * 2, 1, .Plain)
-	}
-	nodes10[12] = container(50, 5, 4, .Object)
-	for i in 0 ..< 4 {
-		nodes10[13 + i] = scalar(50 + i * 2, 1, .Plain)
-	}
-	slots10 := tab_build_slots(src10, keys10, 32)
-	defer delete(slots10)
+	t10 := make_tab10()
+	defer { delete(t10.keys); delete(t10.nodes); delete(t10.slots) }
+	src10, keys10, nodes10, slots10 := t10.src, t10.keys, t10.nodes, t10.slots
 
 	ext10 := tape.Doc_Ext{
 		format = tape.Tabular_Ext{
@@ -469,7 +451,8 @@ tabular_member_unslotted_4col_and_slotted_10col :: proc(t: ^testing.T) {
 	copy(keys10_dup, keys10)
 	keys10_dup[9] = keys10[1] // duplicate "c1" at col 9
 	keys10_dup[5].spelling = tape.SPELLING_DECODE
-	slots10_dup := tab_build_slots(src10, keys10_dup, 32)
+	slots10_dup := make([]u32, 32)
+	_ = tape.fill_tabular_slots(src10, &TWICE, keys10_dup, slots10_dup)
 	defer delete(slots10_dup)
 
 	ext10_dup := tape.Doc_Ext{
@@ -495,25 +478,9 @@ tabular_member_unslotted_4col_and_slotted_10col :: proc(t: ^testing.T) {
 @(test)
 tabular_named_unique_and_duplicate_rows :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	src := transmute([]u8)string("c0,c1,c2,c3,c4,c5,c6,c7,c8,c9\n0,1,2,3,4,5,6,7,8,9\n0,1,2,3\n")
-	keys := make([]tape.Node, 10)
-	defer delete(keys)
-	for i in 0 ..< 10 {
-		keys[i] = scalar(i * 3, 2, .Plain, .Key)
-	}
-	nodes := make([]tape.Node, 1 + 11 + 5)
-	defer delete(nodes)
-	nodes[0] = container(0, len(nodes), 2, .Array)
-	nodes[1] = container(30, 11, 10, .Object)
-	for i in 0 ..< 10 {
-		nodes[2 + i] = scalar(30 + i * 2, 1, .Plain)
-	}
-	nodes[12] = container(50, 5, 4, .Object)
-	for i in 0 ..< 4 {
-		nodes[13 + i] = scalar(50 + i * 2, 1, .Plain)
-	}
-	slots := tab_build_slots(src, keys, 32)
-	defer delete(slots)
+	t10 := make_tab10()
+	defer { delete(t10.keys); delete(t10.nodes); delete(t10.slots) }
+	src, keys, nodes, slots := t10.src, t10.keys, t10.nodes, t10.slots
 
 	// 1. Unique-header tabular row (`unique_keys = true`): O(1) hit yields once with accurate `cell_key`.
 	ext_u := tape.Doc_Ext{
@@ -556,7 +523,8 @@ tabular_named_unique_and_duplicate_rows :: proc(t: ^testing.T) {
 	defer delete(keys_dup)
 	copy(keys_dup, keys)
 	keys_dup[9] = keys[1] // duplicate "c1" at col 9
-	slots_dup := tab_build_slots(src, keys_dup, 32)
+	slots_dup := make([]u32, 32)
+	_ = tape.fill_tabular_slots(src, &TWICE, keys_dup, slots_dup)
 	defer delete(slots_dup)
 
 	for tc in ([]struct{ dups: tape.Duplicates, want: []tape.Node_Index }{
@@ -750,12 +718,36 @@ tabular_make_ext_row_length_multitable_and_empty_key :: proc(t: ^testing.T) {
 	_, mp = tape.member(mr, 9, "x")
 	testing.expect_value(t, mp, tape.Presence.Missing)
 
-	// make_tabular_ext (>= 8 columns) under mem.nil_allocator() returns Out_Of_Memory cleanly.
+	// make_tabular_ext (>= 8 columns) under runtime.nil_allocator() returns Out_Of_Memory cleanly.
 	oom_src := transmute([]u8)string("a,b,c,d,e,f,g,h")
 	oom_keys: [8]tape.Node
 	for i in 0 ..< 8 {
 		oom_keys[i] = {lo = u64(i * 2), n = 1, kind = .Plain, role = .Key}
 	}
-	_, nil_err := tape.make_tabular_ext(oom_src, oom_keys[:], .Last, 1, mem.nil_allocator())
+	_, nil_err := tape.make_tabular_ext(oom_src, oom_keys[:], .Last, 1, runtime.nil_allocator())
 	testing.expect_value(t, nil_err, runtime.Allocator_Error.Out_Of_Memory)
+
+	// alloc_flat_counts negative, wasm32 i32-wrap, u32 Node_Index overflow, and saturated stride checks.
+	for bad in ([4][2]int{{-1, 1}, {1, -1}, {268_435_455, 16_383}, {1000, 5_000_000}}) {
+		_, berr := tape.alloc_flat_counts(bad[0], bad[1], context.allocator)
+		testing.expect_value(t, berr, runtime.Allocator_Error.Out_Of_Memory)
+	}
+	zcs, zerr := tape.alloc_flat_counts(0, 16_383, context.allocator)
+	testing.expect(t, zerr == nil && zcs == nil)
+	cs, cerr := tape.alloc_flat_counts(2, int(tape.MAX_CHILDREN), context.allocator)
+	testing.expect(t, cerr == nil && len(cs) == 2 && cs[0] == {node = 1, count = u32(tape.MAX_CHILDREN)} && cs[1] == {node = 2 + tape.Node_Index(tape.MAX_CHILDREN), count = u32(tape.MAX_CHILDREN)})
+	delete(cs)
+
+	// col_cell_matches_pred unified OOB guard and .Wide .Ne.
+	slab := []u8{'a', 'b'}
+	oob_lax := tape.Node{lo = 9, n = 1, kind = .String, spelling = tape.SPELLING_LAX}
+	oob_raw := tape.Node{lo = 9, n = 1, kind = .String}
+	testing.expect(t, !tape.col_cell_matches_pred(slab, oob_lax, {op = .Eq, value = ""}, tape.number_strict))
+	testing.expect(t, !tape.col_cell_matches_pred(slab, oob_lax, {op = .Ne, value = "a"}, tape.number_strict))
+	testing.expect(t, !tape.col_cell_matches_pred(slab, oob_raw, {op = .Eq, value = ""}, tape.number_strict))
+	wide_num :: proc "contextless" (_: []u8, _: tape.Token) -> spell.Number { return {kind = .Wide} }
+	wcell := tape.Node{kind = .Number}
+	testing.expect(t, tape.col_cell_matches_pred(slab, wcell, {op = .Ne, value = i64(1)}, wide_num))
+	testing.expect(t, !tape.col_cell_matches_pred(slab, wcell, {op = .Eq, value = i64(1)}, wide_num))
+	testing.expect(t, !tape.col_cell_matches_pred(slab, wcell, {op = .Ne, value = "x"}, wide_num))
 }

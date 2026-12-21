@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "base:runtime"
 import base_sort "stury:lib/base/sort"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -293,14 +294,14 @@ name_cursor_next :: #force_inline proc "contextless" (c: ^Name_Cursor) -> (u8, b
 	}
 	if ch == 0 {
 		c.p = c.p[1:]
-		c.pend, c.pi, c.pn = {0xEF, 0xBF, 0xBD}, 1, 3
+		c.pend, c.pi, c.pn = spell.REPLACEMENT, 1, 3
 		return 0xEF, true
 	}
 	if ch >= 0x80 {
 		q, step := kernel.utf8_step(c.p, c.end)
 		if step != .Ok {
 			c.p = q
-			c.pend, c.pi, c.pn = {0xEF, 0xBF, 0xBD}, 1, 3
+			c.pend, c.pi, c.pn = spell.REPLACEMENT, 1, 3
 			return 0xEF, true
 		}
 		n := int(intrinsics.ptr_sub(q, c.p))

@@ -331,7 +331,7 @@ build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocat
 	walk :: proc(src: []u8, opts: Options, h: ^build.Builder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return piece_read(src, S, opts, h, regs, a, ctx, build.builder_hook_facts)
 	}
-	return build.read_build_pieces(src, &FORMATS[S], &RULES, opts, caller, Piece, walk, build.builder_finish_noop)
+	return build.read_build_pieces(src, &FORMATS[S], &RULES, opts, caller, Piece, walk, nil)
 }
 
 @(private)

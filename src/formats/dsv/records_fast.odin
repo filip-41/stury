@@ -108,12 +108,13 @@ records_scan_fast :: #force_no_inline proc(
 	n_edges := 0
 	if !whole {
 		ok_flat: bool
-		n_edges, ok_flat = tape.demand_flat_names_count(demand)
+		ok_flat = !demand.limited && !demand.deep && tape.demand_is_flat_row_fields(demand, 0, whole_only = false)
+		n_edges = int(demand.nodes[0].n_edges) if ok_flat else 0
 		if !ok_flat || n_edges > FAST_STACK_COLS {
 			return 0, true
 		}
 	}
-	if refused := build.lines_scan_refused(&FORMATS[S], r.opts, demand); refused != nil {
+	if refused := build.scan_refused(&FORMATS[S], r.opts, demand); refused != nil {
 		r.err, r.at = refused, .Done
 		return 0, false
 	}

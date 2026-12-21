@@ -432,9 +432,6 @@ format_number_for_xml :: proc(doc: ^tape.Document, node: tape.Node_Index, buf: [
 		return string(buf[:k]), nil
 	case .Float:
 		fv := transmute(f64)num.bits
-		if math.is_nan(fv) || math.is_inf(fv, 0) {
-			return "", ops_write.Refused{node, .No_Spelling}
-		}
 		s, ok := spell.float64_text(fv, buf)
 		if !ok {
 			return "", ops_write.Refused{node, .No_Spelling}

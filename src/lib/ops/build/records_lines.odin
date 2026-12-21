@@ -7,23 +7,10 @@ import "stury:lib/core/tape"
 
 // Streamlined `.Lines` whole-root `Builder` and `records_find`/`records_scan` batch loops.
 
-// Stack buffer sizes for format-level `.Lines` whole-root `Builder` loops.
-LINES_FRAME_DEPTH  :: FRAME_DEPTH
-LINES_COUNTS_STACK :: COUNTS_STACK
-
-@(private = "file")
-LINES_COUNTS_COVER :: LINES_COUNTS_STACK * int(tape.MAX_CHILDREN)
-
 // Reports whether `demand` is a single unlimited whole-root path `{{}}` that a plain `Builder` can satisfy directly.
 @(require_results)
 demand_is_whole :: #force_inline proc "contextless" (demand: ^tape.Demand) -> bool {
 	return demand != nil && len(demand.nodes) == 1 && len(demand.paths) == 1 && .Whole in demand.nodes[0].flags && !demand.limited
-}
-
-// Exposes `scan_refused` for format-level `.Lines` fast loops.
-@(require_results)
-lines_scan_refused :: #force_inline proc "contextless" (format: ^tape.Format, opts: tape.Options, demand: ^tape.Demand) -> tape.Error {
-	return scan_refused(format, opts, demand)
 }
 
 @(private = "file")
@@ -36,16 +23,27 @@ lines_builder_attach_counts :: #force_inline proc "contextless" (b: ^Builder, co
 }
 
 @(private = "file")
-lines_builder_set_inplace :: #force_inline proc "contextless" (b: ^Builder, ptr: uintptr, most_cap: int) {
-	b.doc.nodes = ([^]tape.Node)(ptr)[:most_cap]
-	b.end = u64(ptr) + u64(most_cap * size_of(tape.Node))
-	b.most = u32(most_cap)
+lines_builder_set_inplace :: #force_inline proc "contextless" (b: ^Builder, ptr: uintptr, room_nodes, most: int) {
+	b.doc.nodes = ([^]tape.Node)(ptr)[:room_nodes]
+	b.end = u64(ptr) + u64(room_nodes * size_of(tape.Node))
+	b.most = u32(most)
 	b.flags = {.Borrowed, .Lent, .Counts_Borrowed}
 	b.err, b.full, b.closed = nil, 0, tape.NO_NODE
 	b.doc.counts, b.doc.facts, b.doc.partial, b.doc.ext, b.doc.present, b.doc.flags = nil, nil, nil, nil, {}, {}
 }
 
+@(private = "file", require_results)
+record_block_tail :: proc "contextless" (rb: ^tape.Record_Block) -> (aligned_ptr: uintptr, aligned_off, avail: int) #no_bounds_check {
+	base_ptr := uintptr(raw_data(rb.chunk))
+	mask := uintptr(align_of(tape.Node) - 1)
+	aligned_ptr = (base_ptr + uintptr(rb.used) + mask) &~ mask
+	aligned_off = int(aligned_ptr - base_ptr)
+	avail = (len(rb.chunk) - aligned_off) / size_of(tape.Node) if aligned_off <= len(rb.chunk) else 0
+	return
+}
+
 // Initializes `b` once for a `.Lines` whole-root batch building nodes into `r.block` with transient allocations in `scratch`.
+// Caller must pass a non-nil `scratch` (unlike `builder_start`, which defaults nil `scratch` to `allocator`).
 lines_builder_init :: #force_inline proc(b: ^Builder, src: []u8, format: ^tape.Format, frames: []u64, counts_buf: []tape.Child_Count, block, scratch: runtime.Allocator) {
 	b.ctx = context
 	b.doc = {src = src, format = format, allocator = block}
@@ -58,55 +56,79 @@ lines_builder_init :: #force_inline proc(b: ^Builder, src: []u8, format: ^tape.F
 	lines_builder_attach_counts(b, counts_buf)
 }
 
-// Points `b` at the unused aligned tail of `rb.chunk` when it fits `most` nodes, avoiding per-record allocation and copy.
-// Falls back to refilling `rb` or growing via `block` when the chunk tail is too small or exceeds stack `counts_buf`.
+// Points `b` at the unused aligned tail of `rb.chunk` when it fits `most` nodes (or `clamp(most, 1, 64)` when
+// `ALLOW_PARTIAL`), avoiding per-record allocation and copy. Falls back to refilling `rb` or growing via `block`.
 @(require_results)
-lines_builder_prepare :: #force_inline proc(b: ^Builder, rb: ^tape.Record_Block, block: runtime.Allocator, most: int, frames: []u64, counts_buf: []tape.Child_Count) -> (aligned_off: int, inplace: bool, err: runtime.Allocator_Error) #no_bounds_check {
-	most_cap := clamp(most, 1, MAX_NODES)
-	if rb.chunk != nil && intrinsics.expect(most_cap <= LINES_COUNTS_COVER, true) {
-		base_ptr := uintptr(raw_data(rb.chunk))
-		mask := uintptr(align_of(tape.Node) - 1)
-		aligned_ptr := (base_ptr + uintptr(rb.used) + mask) &~ mask
-		aligned_off = int(aligned_ptr - base_ptr)
-		avail := (len(rb.chunk) - aligned_off) / size_of(tape.Node) if aligned_off <= len(rb.chunk) else 0
-		if intrinsics.expect(avail >= most_cap, true) {
-			lines_builder_set_inplace(b, aligned_ptr, most_cap)
-			return aligned_off, true, nil
+lines_builder_prepare :: #force_inline proc(b: ^Builder, rb: ^tape.Record_Block, block: runtime.Allocator, most: int, frames: []u64, counts_buf: []tape.Child_Count, $ALLOW_PARTIAL: bool) -> (aligned_off: int, inplace: bool, err: runtime.Allocator_Error) #no_bounds_check {
+	when ALLOW_PARTIAL {
+		want_min := clamp(most, 1, 64)
+		if rb.chunk != nil {
+			aligned_ptr, off, avail := record_block_tail(rb)
+			if intrinsics.expect(avail >= want_min, true) {
+				room := min(avail, most, COUNTS_COVER)
+				rb.last = off
+				rb.used = off + room * size_of(tape.Node)
+				lines_builder_set_inplace(b, aligned_ptr, room, most)
+				return off, true, nil
+			}
 		}
+		return lines_builder_prepare_slow(b, rb, block, most, frames, counts_buf, true)
+	} else {
+		most_cap := clamp(most, 1, MAX_NODES)
+		if rb.chunk != nil && intrinsics.expect(most_cap <= COUNTS_COVER, true) {
+			aligned_ptr, off, avail := record_block_tail(rb)
+			if intrinsics.expect(avail >= most_cap, true) {
+				lines_builder_set_inplace(b, aligned_ptr, most_cap, most_cap)
+				return off, true, nil
+			}
+		}
+		return lines_builder_prepare_slow(b, rb, block, most_cap, frames, counts_buf, false)
 	}
-	return lines_builder_prepare_slow(b, rb, block, most_cap, frames, counts_buf)
 }
 
 @(private = "file", cold, require_results)
-lines_builder_prepare_slow :: #force_no_inline proc(b: ^Builder, rb: ^tape.Record_Block, block: runtime.Allocator, most_cap: int, frames: []u64, counts_buf: []tape.Child_Count) -> (aligned_off: int, inplace: bool, err: runtime.Allocator_Error) #no_bounds_check {
-	if most_cap <= LINES_COUNTS_COVER && most_cap <= max(len(rb.chunk) / size_of(tape.Node), 4096) {
-		raw, aerr := runtime.mem_alloc_non_zeroed(most_cap * size_of(tape.Node), align_of(tape.Node), block)
-		if aerr != nil || len(raw) < most_cap * size_of(tape.Node) {
+lines_builder_prepare_slow :: #force_no_inline proc(b: ^Builder, rb: ^tape.Record_Block, block: runtime.Allocator, most_cap: int, frames: []u64, counts_buf: []tape.Child_Count, $ALLOW_PARTIAL: bool) -> (aligned_off: int, inplace: bool, err: runtime.Allocator_Error) #no_bounds_check {
+	when ALLOW_PARTIAL {
+		want_min := clamp(most_cap, 1, 64)
+		raw, aerr := runtime.mem_alloc_non_zeroed(want_min * size_of(tape.Node), align_of(tape.Node), block)
+		if aerr != nil || len(raw) < want_min * size_of(tape.Node) {
 			return 0, false, aerr if aerr != nil else .Out_Of_Memory
 		}
+		room := want_min
 		if raw_data(raw) == raw_data(rb.chunk) {
-			rb.used, rb.last = 0, -1
-			lines_builder_set_inplace(b, uintptr(raw_data(raw)), most_cap)
-			return 0, true, nil
+			room = min(len(rb.chunk) / size_of(tape.Node), most_cap, COUNTS_COVER)
+			rb.last = 0
+			rb.used = room * size_of(tape.Node)
+			inplace = true
 		}
+		lines_builder_set_inplace(b, uintptr(raw_data(raw)), room, most_cap)
+		return 0, inplace, nil
+	} else {
+		if most_cap <= COUNTS_COVER && most_cap <= max(len(rb.chunk) / size_of(tape.Node), 4096) {
+			raw, aerr := runtime.mem_alloc_non_zeroed(most_cap * size_of(tape.Node), align_of(tape.Node), block)
+			if aerr != nil || len(raw) < most_cap * size_of(tape.Node) {
+				return 0, false, aerr if aerr != nil else .Out_Of_Memory
+			}
+			if raw_data(raw) == raw_data(rb.chunk) {
+				rb.used, rb.last = 0, -1
+				lines_builder_set_inplace(b, uintptr(raw_data(raw)), most_cap, most_cap)
+				return 0, true, nil
+			}
+		}
+		builder_again(b, b.doc.src, b.doc.format, clamp(most_cap / 8, 64, most_cap), most_cap, frames, nil, nil, 0, counts_buf)
+		return 0, false, b.err
 	}
-	builder_again(b, b.doc.src, b.doc.format, clamp(most_cap / 8, 64, most_cap), most_cap, frames, nil, nil, 0, counts_buf)
-	return 0, false, b.err
 }
 
 // Resets `b` before re-walking a line alone after the whole-text pass did not read it cleanly.
 @(cold)
 lines_builder_reset_alone :: #force_no_inline proc(b: ^Builder, inplace: bool, frames: []u64, counts_buf: []tape.Child_Count) -> runtime.Allocator_Error {
-	if .Borrowed not_in b.flags {
-		delete(b.stack, builder_scratch(b))
+	was_borrowed := .Borrowed in b.flags
+	lines_builder_cleanup(b)
+	if !was_borrowed {
 		b.stack = frames
-		b.flags += {.Borrowed}
-	}
-	if .Counts_Borrowed not_in b.flags && cap(b.counts) > 0 {
-		delete(b.counts)
 	}
 	lines_builder_attach_counts(b, counts_buf)
-	b.flags += {.Counts_Borrowed}
 	if inplace {
 		b.err, b.full, b.closed = nil, 0, tape.NO_NODE
 		b.doc.counts, b.doc.facts, b.doc.partial, b.doc.ext, b.doc.present, b.doc.flags = nil, nil, nil, nil, {}, {}
@@ -210,7 +232,8 @@ records_next_lines :: proc(r: ^tape.Records, out: []tape.Record, format: ^tape.F
 }
 
 // Streamlined `.Lines` batch loop for selective `records_scan` without memory budget, `max_bytes`, `pieces`, or
-// `quarantine`, letting the format keep its walk and stack attached across the entire batch via `user`.
+// `quarantine` (caller must enforce all four and pass non-nil `doc_alloc` when `KEEP_BLOCK` needs ownership),
+// letting the format keep its walk and stack attached across the entire batch via `user`.
 @(require_results)
 records_scan_lines :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, format: ^tape.Format, rules: ^tape.Rules, read: tape.Read_Options, caller: runtime.Allocator, user: rawptr, rewalk: Rewalk, $bound: proc "contextless" (src: []u8, depth: u64) -> u64, $frame: proc "contextless" (r: ^tape.Records) -> (u64, u64, bool), $walk: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^Scanner, regs: ^hook.Regs, user: rawptr) -> Record_Walk, doc_alloc: runtime.Allocator, $KEEP_BLOCK: bool, lent_inout: ^[]tape.Node = nil) -> (n: int) #no_bounds_check {
 	if refused := scan_refused(format, r.opts, demand); refused != nil {

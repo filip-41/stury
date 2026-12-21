@@ -75,32 +75,13 @@ validate_glob_pattern :: proc(pat: string) -> string {
 	return ""
 }
 
-@(private)
-Rfc6901_Ptr_Status :: enum u8 { Ok, Missing_Slash, Bad_Escape }
-
-@(private, optimization_mode = "favor_size")
-check_rfc6901_ptr :: proc "contextless" (ptr: string) -> Rfc6901_Ptr_Status {
-	if ptr == "" || ptr[0] != '/' {
-		return .Missing_Slash
-	}
-	for i := 1; i < len(ptr); i += 1 {
-		if ptr[i] == '~' {
-			if i + 1 >= len(ptr) || (ptr[i + 1] != '0' && ptr[i + 1] != '1') {
-				return .Bad_Escape
-			}
-			i += 1
-		}
-	}
-	return .Ok
-}
-
 @(private = "file", optimization_mode = "favor_size")
 doc_node_at_ptr :: proc(doc: ^tape.Document, ptr: string, alloc: runtime.Allocator) -> (idx: tape.Node_Index, exact: bool) {
 	if doc == nil || len(doc.nodes) == 0 { return 0, false }
 	if ptr == "" || ptr == "/" { return tape.ROOT, true }
-	parsed, perr := tape.pointer_split(ptr, alloc)
+	parsed, perr := spell.pointer_split(ptr, alloc)
 	if perr != .None { return tape.ROOT, false }
-	defer tape.pointer_destroy(parsed, alloc)
+	defer spell.pointer_destroy(parsed, alloc)
 	r := tape.Reader{doc = doc}
 	cur := tape.Node_Index(tape.ROOT)
 	for seg in parsed.tokens {
@@ -110,7 +91,7 @@ doc_node_at_ptr :: proc(doc: ^tape.Document, ptr: string, alloc: runtime.Allocat
 			if p != .Found { return cur, false }
 			cur = next
 		case .Array:
-			idx_n, _, ok := tape.array_index(seg)
+			idx_n, _, ok := spell.array_index(seg)
 			if !ok { return cur, false }
 			next, p := tape.element(r, cur, idx_n)
 			if p != .Found { return cur, false }
@@ -227,8 +208,8 @@ validate_format_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, raw_fmt: st
 validate_redact_list :: proc(lc: ^Config_Load_Ctx, base_ptr: string, ptrs: []string) -> bool {
 	for rp, ri in ptrs {
 		verr: string
-		switch check_rfc6901_ptr(rp) {
-		case .Ok:            continue
+		#partial switch spell.pointer_check(rp, allow_empty = false) {
+		case .None:          continue
 		case .Missing_Slash: verr = "redact pointer must be an RFC 6901 JSON Pointer starting with '/'"
 		case .Bad_Escape:    verr = "malformed RFC 6901 '~' escape in redact pointer"
 		}

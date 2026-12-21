@@ -40,7 +40,7 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 	proven := c.old_in_new.verdict == .Yes && c.new_in_old.verdict == .Yes
 	exit_code := EXIT_FALSY
 	switch o.compat {
-	case .None:     exit_code = EXIT_OK if (proven && len(c.changes) == 0) else EXIT_FALSY
+	case .None:     exit_code = EXIT_OK if (proven && len(c.changes) == 0 && !c.truncated) else EXIT_FALSY
 	case .Backward: exit_code = EXIT_OK if back_ok else EXIT_FALSY
 	case .Forward:  exit_code = EXIT_OK if fwd_ok else EXIT_FALSY
 	case .Full:     exit_code = EXIT_OK if (back_ok && fwd_ok) else EXIT_FALSY
@@ -55,6 +55,7 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 		ci_report_init(&ci_rep, balloc, "stury diff --compat")
 		defer ci_report_destroy(&ci_rep)
 		_ = ci_report_add_target(&ci_rep, new_path, "<schema>")
+		if c.truncated { ci_rep.truncated = true }
 		if exit_code != EXIT_OK && !ci_record_compat_findings(&ci_rep, o, new_path, &c, !back_ok, !fwd_ok, alloc) {
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return EXIT_RUNTIME
@@ -383,17 +384,18 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 			}
 			SOut :: struct { osink: ^Out_Stream, o: ^Options, alloc: runtime.Allocator, is_yaml: bool, emitted: int, fmt_failed: bool }
 			sout := SOut{osink = &osink, o = o, alloc = alloc, is_yaml = to_is_yaml}
-			serr := schema.sample_each(sc.description, sopts, proc(doc: ^tape.Document, user: rawptr) {
+			serr := schema.sample_each(sc.description, sopts, proc(doc: ^tape.Document, user: rawptr) -> bool {
 				so := (^SOut)(user)
-				if so.osink.failed || so.fmt_failed { return }
+				if so.osink.failed || so.fmt_failed { return false }
 				if so.is_yaml && so.emitted > 0 {
-					if !out_stream_write(so.osink, transmute([]u8)string("---\n")) { return }
+					if !out_stream_write(so.osink, transmute([]u8)string("---\n")) { return false }
 				}
 				if fok, _ := emit_schema_doc(so.osink, doc, so.o, so.o.indent if so.o.indent_set else 0, so.alloc); !fok {
 					so.fmt_failed = true
-					return
+					return false
 				}
 				so.emitted += 1
+				return true
 			}, &sout, alloc)
 			if osink.failed || !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
 			if sout.fmt_failed {

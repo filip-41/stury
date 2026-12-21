@@ -298,9 +298,7 @@ check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, 
 		return {valid = false, err = {kind = .Bad_Option, walk_err = refused}}
 	}
 	rb: hook.Read_Budget
-	out_alloc := hook.read_budget(&rb, walk_opts, allocator)
-	local_mb: hook.Memory_Budget
-	scratch := hook.scratch(walk_opts, out_alloc, &local_mb)
+	_, scratch := hook.read_budget(&rb, walk_opts, allocator)
 	if e := refuse_repeat(src, S, walk_opts, scratch); e != nil {
 		if walk_opts.budget.memory > 0 {
 			e = hook.memory_budget_error(&rb.main, e)

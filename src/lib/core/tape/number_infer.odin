@@ -29,7 +29,7 @@ has_fast_text_numbers :: #force_inline proc "contextless" (doc: ^Document) -> bo
 @(private = "file", cold, require_results)
 classify_unspelled_text_number :: #force_no_inline proc "contextless" (src: []u8, t: Node) -> (kind: spell.Number_Kind, is_neg: bool, ok: bool) #no_bounds_check {
 	n := int(t.n)
-	if n == 0 || n > 18 || t.lo + u64(n) > u64(len(src)) {
+	if n == 0 || n > 18 || t.lo > u64(len(src)) || u64(n) > u64(len(src)) - t.lo {
 		return {}, false, false
 	}
 	b := src[t.lo:][:n]
@@ -75,7 +75,7 @@ classify_unspelled_text_number :: #force_no_inline proc "contextless" (src: []u8
 }
 
 // Widens `cur` with a classified number (`kind`, `is_neg`). Returns `ok = false` for `.Wide`.
-@(require_results)
+@(private = "file", require_results)
 widen_number_domain :: #force_inline proc "contextless" (
 	cur: Number_Domain,
 	kind: spell.Number_Kind,
@@ -137,8 +137,13 @@ widen_number_node :: #force_inline proc "contextless" (
 						if intrinsics.expect(int(t.n) == idig, true) {
 							return .Int_Non_Neg if cur == .None else cur, true
 						}
-						if int(t.n) == idig + 1 && t.lo + u64(t.n) <= u64(len(src)) && src[t.lo] == '-' {
-							return widen_number_domain(cur, .Int, t.n != 2 || src[t.lo + 1] != '0')
+						if int(t.n) == idig + 1 {
+							end := t.lo + u64(t.n)
+							if end > t.lo && end <= u64(len(src)) && src[t.lo] == '-' {
+								if c := src[t.lo + 1]; c != '0' || t.n == 2 {
+									return widen_number_domain(cur, .Int, c != '0')
+								}
+							}
 						}
 					}
 				} else if intrinsics.expect(uint(idig - 1) < 30 && fdig < 31, true) {
@@ -152,4 +157,29 @@ widen_number_node :: #force_inline proc "contextless" (
 		}
 	}
 	return widen_number_slow(cur, doc, at)
+}
+
+@(private = "file", cold)
+fast_json_number_cold :: #force_no_inline proc "contextless" (doc: ^Document, t: Node) -> spell.Number {
+	return doc.format.number(doc.src, t)
+}
+
+// Fast inline number reader for JSON/DSV documents (`has_fast_text_numbers`) whose walk already
+// recorded `(int_digits, frac_digits, NUMBER_EXP)` in `t.spelling` (zero digit-re-scan, zero indirect call).
+fast_json_number :: #force_inline proc "contextless" (doc: ^Document, src: []u8, t: Node) -> spell.Number #no_bounds_check {
+	lo, hi := t.lo, t.lo + u64(t.n)
+	int_digits, frac_digits := number_digits(t.spelling)
+	if t.spelling & (NUMBER_KIND | ~u16(0x1FF)) == 0 {
+		if num, ok := spell.number_int(src, lo, hi, int_digits); ok {
+			return num
+		}
+		return fast_json_number_cold(doc, t)
+	}
+	if intrinsics.expect(t.spelling & NUMBER_KIND != 0, false) {
+		return fast_json_number_cold(doc, t)
+	}
+	if t.spelling & NUMBER_EXP != 0 {
+		return spell.number_exponent(src, lo, hi, int_digits, frac_digits)
+	}
+	return spell.number_fraction(src, lo, hi, int_digits, frac_digits)
 }

@@ -82,6 +82,13 @@ Key_Tracker :: struct {
 }
 
 @(private)
+Bin_Mode :: enum u8 {
+	Text,
+	Binary,
+	Binary_Typed,
+}
+
+@(private)
 Choice_Mode :: enum u8 {
 	Default,
 	All_Arms,
@@ -102,7 +109,7 @@ Checker :: struct {
 	direct:            bool,
 	skip_end:          bool,
 	failed:            bool,
-	is_binary:         bool,
+	bin_mode:          Bin_Mode,
 	judge_dups:        bool,
 	hash_track:        bool,
 	dups:              tape.Duplicates,
@@ -119,7 +126,11 @@ Checker :: struct {
 	first_recorded:    bool,
 	frames_heap:       bool,
 	owns_pool:         bool,
-	tracker0_used:     bool,
+	tracker_dups:      bit_field u8 {
+		tracker0_used: bool | 1,
+		dups_explicit: bool | 1,
+		skip_val_dups: bool | 1,
+	},
 	arr_uniq_n:        u8,
 	choice_sink_fo:    i8,
 	choice_mode:       Choice_Mode,
@@ -139,6 +150,7 @@ Checker :: struct {
 	seed:              u64,
 	first_err:         Check_Error,
 	first_arena:       ^mem.Dynamic_Arena,
+	free_choice_sink:  ^Sink,
 	pool:              ^Pool,
 	choice_depth:      int,
 	trackers:          [dynamic]Key_Tracker,
@@ -175,28 +187,27 @@ Checker :: struct {
 Refusing_Checker :: struct {
 	checker:   Checker,
 	open_keys: hook.Open_Keys,
-	held:      hook.Regs,
 	spent:     b64,
-	nest_open: int,
-	nest:      Refusing_Nest,
+	skip:      hook.Skip_Gate,
 	protocol:  hook.Protocol({}, hook.Unused, hook.Unused, hook.Unused),
 }
-
-// What the checker skipped, which `refusing_hook` keeps from it.
-@(private = "file")
-Refusing_Nest :: enum u8 { None, Skip, Pass, Rest }
 
 @(private)
 can_direct :: #force_inline proc "contextless" (h: ^Checker) -> bool {
 	return h.capture_depth == 0 && h.budget.nodes == 0 && h.budget.depth == 0 && !h.xml_active && !h.sql_active
 }
 
+@(private = "file")
+untracked_ptr :: #force_inline proc "contextless" (p: ^$T) -> ^T {
+	return (^T)(uintptr(p))
+}
+
 @(private)
-init_check_scratch :: #force_inline proc(rb: ^hook.Read_Budget, local_mb: ^hook.Memory_Budget, t_opts: tape.Options, allocator: runtime.Allocator) -> (scratch: runtime.Allocator, mem_b: ^hook.Memory_Budget) {
+init_check_scratch :: #force_inline proc(rb: ^hook.Read_Budget, t_opts: tape.Options, allocator: runtime.Allocator) -> (scratch: runtime.Allocator, mem_b: ^hook.Memory_Budget) {
 	if t_opts.budget.memory > 0 {
-		rb^, local_mb^ = {}, {}
-		out_alloc := hook.read_budget(untracked_ptr(rb), t_opts, allocator)
-		return hook.scratch(t_opts, out_alloc, untracked_ptr(local_mb)), untracked_ptr(&rb.main)
+		rb^ = {}
+		_, scratch = hook.read_budget(untracked_ptr(rb), t_opts, allocator)
+		return scratch, untracked_ptr(&rb.main)
 	}
 	return t_opts.scratch if t_opts.scratch.procedure != nil else allocator, nil
 }
@@ -208,8 +219,11 @@ DEAD_RECORD := Record{word = NO_KEY, kind = .End}
 @(private)
 checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format: ^tape.Format, opts: Options, sink: ^Sink, expected: ^hook.Expected_Memo, allocator, scratch: runtime.Allocator, mem_budget: ^hook.Memory_Budget, ctx: ^runtime.Context) -> hook.Regs {
 	h.expected, h.plan, h.src, h.format = expected, plan, src, format
-	h.xml_ext, h.xml_ext_owned, h.xml_state, h.sql_state = nil, false, nil, nil
-	h.is_binary = format != nil && .Binary in format.caps
+	h.xml_ext, h.xml_ext_owned, h.xml_state, h.sql_state, h.free_choice_sink = nil, false, nil, nil, nil
+	h.bin_mode = .Text
+	if format != nil && .Binary in format.caps {
+		h.bin_mode = .Binary_Typed if .Binary_Typed_Numbers in format.caps else .Binary
+	}
 	h.is_xml = format != nil && format.id == tape.FORMAT_ID_XML
 	h.has_attr_facts = format != nil && .Attribute in format.facts
 	h.xml_active = h.has_attr_facts && (plan.has_attrs || (h.is_xml && plan.has_xml_rules))
@@ -236,7 +250,7 @@ checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format:
 	h.pool, h.owns_pool, h.nf, h.choice_depth, h.skip_end, h.capture_depth = nil, false, 0, 0, false, 0
 	h.trackers = {}
 	h.trackers.allocator = scratch
-	h.tracked, h.tracker0_used, h.arr_uniq_n = 0, false, 0
+	h.tracked, h.tracker_dups, h.arr_uniq_n = 0, {dups_explicit = opts.dups != .Default}, 0
 	h.parent, h.parent_owner, h.parent_inst_owner, h.parent_extra = nil, nil, nil, nil
 	h.nest_depth, h.sub_level, h.at_bias, h.subwalk_fn, h.subwalk_target, h.ctx, h.verdicts, h.repeat_probe = 0, 0, 0, nil, nil, ctx, nil, nil
 	return {b = u64(uintptr(plan.root))}
@@ -244,17 +258,22 @@ checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format:
 
 @(private)
 checker_cleanup :: #force_inline proc(h: ^Checker) {
-	if h.capture_depth == 0 && h.sp == 0 && h.nf == 0 && !arr_uniq_active(h) && !h.frames_heap && !h.tracker0_used && len(h.trackers) == 0 && !h.owns_pool && !h.xml_ext_owned && h.first_arena == nil && h.xml_state == nil && h.sql_state == nil {
+	if h.capture_depth == 0 && h.sp == 0 && h.nf == 0 && !arr_uniq_active(h) && !h.frames_heap && !h.tracker_dups.tracker0_used && len(h.trackers) == 0 && !h.owns_pool && !h.xml_ext_owned && h.first_arena == nil && h.free_choice_sink == nil && h.xml_state == nil && h.sql_state == nil {
 		return
 	}
 	checker_cleanup_slow(h)
 }
 
 @(private = "file")
-destroy_tracker :: proc(tr: ^Key_Tracker, scratch: runtime.Allocator) {
+tracker_drop_owned :: proc(tr: ^Key_Tracker, scratch: runtime.Allocator) {
 	for nm in tr.owned {
 		delete(nm, scratch)
 	}
+}
+
+@(private = "file")
+destroy_tracker :: proc(tr: ^Key_Tracker, scratch: runtime.Allocator) {
+	tracker_drop_owned(tr, scratch)
 	delete(tr.owned)
 	delete(tr.names)
 	delete(tr.table)
@@ -272,6 +291,11 @@ checker_cleanup_slow :: #force_no_inline proc(h: ^Checker) {
 		h.nf -= 1
 		factored_cleanup(h, factored_at(h, h.nf))
 	}
+	if h.free_choice_sink != nil {
+		if h.free_choice_sink.arena_ready { sink_destroy(h.free_choice_sink) }
+		free(h.free_choice_sink, h.scratch)
+		h.free_choice_sink = nil
+	}
 	h.arr_uniq_n = 0
 	for i in 0 ..< h.sp {
 		if .Key_Owned in h.frames[i].flags {
@@ -287,9 +311,9 @@ checker_cleanup_slow :: #force_no_inline proc(h: ^Checker) {
 		delete(h.frames, h.scratch)
 		h.frames_heap = false
 	}
-	if h.tracker0_used {
+	if h.tracker_dups.tracker0_used {
 		destroy_tracker(&h.tracker0, h.scratch)
-		h.tracker0_used = false
+		h.tracker_dups.tracker0_used = false
 	}
 	for &tr in h.trackers {
 		destroy_tracker(&tr, h.scratch)
@@ -310,17 +334,25 @@ checker_cleanup_slow :: #force_no_inline proc(h: ^Checker) {
 @(private = "file")
 REGEX_STACK_ROOM :: 2048
 
-@(private)
-run_regex_search :: proc(h: ^Checker, re: ^regex.Regex, text: string) -> (found: bool, ok: bool) {
+@(private = "file")
+init_regex_scratch :: proc(h: ^Checker, re: ^regex.Regex, room: []u8, sa: ^hook.Spill_Arena) -> (sc: regex.Scratch, ok: bool) {
 	ready_automaton(h.plan, re)
-	room: [REGEX_STACK_ROOM]u8 = ---
-	sa: hook.Spill_Arena = ---
-	hook.spill_arena_init(&sa, room[:], h.scratch)
-	sc, merr := regex.scratch_make(hook.spill_allocator(&sa))
+	hook.spill_arena_init(sa, room, h.scratch)
+	merr: regex.Error
+	sc, merr = regex.scratch_make(hook.spill_allocator(sa))
 	if merr.kind != .None {
 		h.fatal = .No_Memory
-		return false, false
+		return {}, false
 	}
+	return sc, true
+}
+
+@(private)
+run_regex_search :: proc(h: ^Checker, re: ^regex.Regex, text: string) -> (found: bool, ok: bool) {
+	room: [REGEX_STACK_ROOM]u8 = ---
+	sa: hook.Spill_Arena = ---
+	sc, init_ok := init_regex_scratch(h, re, room[:], &sa)
+	if !init_ok { return false, false }
 	defer regex.scratch_destroy(&sc)
 	f, serr := regex.search(re, text, 0, nil, &sc, remaining_steps(h))
 	charge_steps(h, sc.spent)
@@ -328,6 +360,7 @@ run_regex_search :: proc(h: ^Checker, re: ^regex.Regex, text: string) -> (found:
 		h.fatal = .Exceeded if serr.kind == .Steps else .No_Memory
 		return false, false
 	}
+	if h.fatal != .None { return false, false }
 	return f, true
 }
 
@@ -338,14 +371,9 @@ run_judge_string :: proc(h: ^Checker, l: ^rules.Leaf, text: string) -> (fails: r
 	sa: hook.Spill_Arena = ---
 	sc: regex.Scratch
 	if l.pattern != nil {
-		ready_automaton(h.plan, l.pattern)
-		hook.spill_arena_init(&sa, room[:], h.scratch)
-		merr: regex.Error
-		sc, merr = regex.scratch_make(hook.spill_allocator(&sa))
-		if merr.kind != .None {
-			h.fatal = .No_Memory
-			return {}, false
-		}
+		init_ok: bool
+		sc, init_ok = init_regex_scratch(h, l.pattern, room[:], &sa)
+		if !init_ok { return {}, false }
 		sc_ptr = &sc
 	}
 	defer if sc_ptr != nil {
@@ -363,6 +391,7 @@ run_judge_string :: proc(h: ^Checker, l: ^rules.Leaf, text: string) -> (fails: r
 		h.fatal = .Exceeded if rerr.kind == .Steps else .No_Memory
 		return {}, false
 	}
+	if h.fatal != .None { return {}, false }
 	if .No_Memory in sf {
 		h.fatal = .No_Memory
 		return {}, false
@@ -464,9 +493,7 @@ tracker_at :: #force_inline proc "contextless" (h: ^Checker, idx: int) -> ^Key_T
 reset_tracker :: proc(tr: ^Key_Tracker, scratch: runtime.Allocator) {
 	tr.small_n = 0
 	tr.hash_shift = 0
-	for nm in tr.owned {
-		delete(nm, scratch)
-	}
+	tracker_drop_owned(tr, scratch)
 	clear(&tr.owned)
 	clear(&tr.names)
 	clear(&tr.table)
@@ -480,10 +507,10 @@ reset_tracker :: proc(tr: ^Key_Tracker, scratch: runtime.Allocator) {
 open_tracker :: proc(h: ^Checker) -> int {
 	idx := h.tracked
 	if idx == 0 {
-		if !h.tracker0_used {
+		if !h.tracker_dups.tracker0_used {
 			h.tracker0 = {}
 			h.tracker0.names.allocator, h.tracker0.owned.allocator, h.tracker0.table.allocator = h.scratch, h.scratch, h.scratch
-			h.tracker0_used = true
+			h.tracker_dups.tracker0_used = true
 		} else {
 			reset_tracker(&h.tracker0, h.scratch)
 		}
@@ -520,6 +547,14 @@ arr_uniq_active :: #force_inline proc "contextless" (h: ^Checker) -> bool {
 @(private = "file")
 tracker_hash_at :: #force_inline proc "contextless" (stored: u64, shift: int) -> u64 {
 	return (stored * 0x9E3779B97F4A7C15) >> uint(shift)
+}
+
+@(private = "file")
+tracker_slot_put :: #force_inline proc "contextless" (table: []u64, shift: int, stored: u64) #no_bounds_check {
+	mask := u64(len(table) - 1)
+	at := tracker_hash_at(stored, shift)
+	for table[at] != 0 { at = (at + 1) & mask }
+	table[at] = stored
 }
 
 @(private)
@@ -565,15 +600,11 @@ tracker_hash_spill :: proc(h: ^Checker, tr: ^Key_Tracker) -> bool #no_bounds_che
 		tr.hashes = table
 		tr.hash_shift = 58
 	}
-	mask := u64(len(table) - 1)
 	for name in tr.small[:tr.small_n] {
 		hv := member_hash64(name, tr.seed)
-		stored := hv if hv != 0 else 1
-		at := tracker_hash_at(stored, tr.hash_shift)
-		for table[at] != 0 { at = (at + 1) & mask }
-		table[at] = stored
+		tracker_slot_put(table, tr.hash_shift, hv if hv != 0 else 1)
 	}
-	for nm in tr.owned { delete(nm, h.scratch) }
+	tracker_drop_owned(tr, h.scratch)
 	clear(&tr.owned)
 	return true
 }
@@ -584,23 +615,16 @@ tracker_hash_add :: proc(h: ^Checker, tr: ^Key_Tracker, hv: u64) -> bool #no_bou
 	if (tr.small_n + 1) * 4 > len(tr.hashes) * 3 {
 		grown, err := make([]u64, len(tr.hashes) * 2, h.scratch)
 		if err != nil { return false }
-		mask := u64(len(grown) - 1)
 		shift := tr.hash_shift - 1
 		for slot in tr.hashes {
 			if slot == 0 { continue }
-			at := tracker_hash_at(slot, shift)
-			for grown[at] != 0 { at = (at + 1) & mask }
-			grown[at] = slot
+			tracker_slot_put(grown, shift, slot)
 		}
 		delete(tr.hashes, h.scratch)
 		tr.hashes = grown
 		tr.hash_shift = shift
 	}
-	stored := hv if hv != 0 else 1
-	mask := u64(len(tr.hashes) - 1)
-	at := tracker_hash_at(stored, tr.hash_shift)
-	for tr.hashes[at] != 0 { at = (at + 1) & mask }
-	tr.hashes[at] = stored
+	tracker_slot_put(tr.hashes, tr.hash_shift, hv if hv != 0 else 1)
 	tr.small_n += 1
 	return true
 }

@@ -3,6 +3,7 @@ package ini
 import "base:runtime"
 import "core:io"
 import base_sort "stury:lib/base/sort"
+import "stury:lib/base/spell"
 import "core:unicode/utf8"
 import "stury:lib/codec/config"
 import "stury:lib/core/tape"
@@ -71,7 +72,7 @@ is_valid_ini_key :: proc "contextless" (key: string) -> bool #no_bounds_check {
 	if b[0] == '[' || b[0] == '#' || b[0] == ';' {
 		return false
 	}
-	if n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+	if spell.bom_length(b[:n]) > 0 {
 		return false
 	}
 	for ch in b {
@@ -367,7 +368,7 @@ write_scalar_entry :: proc(
 	indent: string,
 	ascii: bool,
 ) -> Write_Error {
-	_ = config.write_comments_before(w, out, m.val_node, indent, preserve_semi = true)
+	_ = config.write_comments(w, out, m.val_node, indent, preserve_semi = true)
 	if len(indent) > 0 {
 		put_str(out, indent)
 	}
@@ -499,7 +500,7 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 	}
 
 	// Emit root leading comments.
-	if config.write_comments_before(&w, out, root, "", preserve_semi = true) && (len(scalars) > 0 || len(sections) > 0) {
+	if config.write_comments(&w, out, root, "", preserve_semi = true) && (len(scalars) > 0 || len(sections) > 0) {
 		ops_write.put_byte(out, '\n')
 	}
 
@@ -526,7 +527,7 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 		if wrote {
 			ops_write.put_byte(out, '\n')
 		}
-		_ = config.write_comments_before(&w, out, s.val_node, "", preserve_semi = true)
+		_ = config.write_comments(&w, out, s.val_node, "", preserve_semi = true)
 		ops_write.put_byte(out, '[')
 		put_str(out, member_name(s, root_names[:]))
 		ops_write.put_byte(out, ']')
@@ -538,11 +539,11 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 				return {}, err
 			}
 		}
-		_ = config.write_foot_comments(&w, out, s.val_node, sec_indent, preserve_semi = true)
+		_ = config.write_comments(&w, out, s.val_node, sec_indent, kind = .Comment_Foot, preserve_semi = true)
 		wrote = true
 	}
 
-	_ = config.write_foot_comments(&w, out, root, "", preserve_semi = true)
+	_ = config.write_comments(&w, out, root, "", kind = .Comment_Foot, preserve_semi = true)
 
 	// Report key-attached comments and any unemitted comment placements as dropped.
 	if ops_write.tree_facts(&w) {

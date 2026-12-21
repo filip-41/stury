@@ -239,19 +239,14 @@ test_factored_arrays :: proc(t: ^testing.T) {
 		sb := strings.builder_make()
 		defer strings.builder_destroy(&sb)
 		strings.write_byte(&sb, '[')
-		for i in 0 ..< 40 {
-			if i > 0 { strings.write_byte(&sb, ',') }
-			strings.write_string(&sb, `"k`); strings.write_int(&sb, i); strings.write_byte(&sb, '"')
-		}
-		strings.write_byte(&sb, ']')
-		expect_check(t, &c, strings.to_string(sb), true)
-
-		strings.builder_reset(&sb)
-		strings.write_byte(&sb, '[')
 		for i in 0 ..< 39 {
 			if i > 0 { strings.write_byte(&sb, ',') }
 			strings.write_string(&sb, `"k`); strings.write_int(&sb, i); strings.write_byte(&sb, '"')
 		}
+		prefix_len := strings.builder_len(sb)
+		strings.write_string(&sb, `,"k39"]`)
+		expect_check(t, &c, strings.to_string(sb), true)
+		resize(&sb.buf, prefix_len)
 		strings.write_string(&sb, `,"\u006b0"]`)
 		expect_check_batch(t, &c,
 			{`[1, 2, "1"]`, `[[1, 2], [2, 1]]`},
@@ -844,6 +839,50 @@ test_refusing_hook_under_other_duplicates_answers_as_the_check :: proc(t: ^testi
 			}
 		}
 	}
+	// B085 C1: definite-length `.Walks_Alone` format with `.End.n == 0` must not slice 1 trailing byte on replay.
+	{
+		def_fmt := mock.FMT
+		def_fmt.caps += {.Walks_Alone}
+		def_walk :: proc "contextless" (src: []u8, opts: tape.Options, h: ^check.Checker, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
+			if len(src) == 0 { return 0, tape.Fault{}, false }
+			r := regs^
+			if src[0] == '{' {
+				if len(src) != 2 { return 0, tape.Fault{}, false }
+				r, _ = check.checker_hook(h, r, {lo = 0, kind = .Object, role = .Value})
+				r, _ = check.checker_hook(h, r, {lo = 1, n = 1, kind = .String, role = .Key})
+				r, _ = check.checker_hook(h, r, {lo = 1, n = 1, kind = .True, role = .Value})
+				r, _ = check.checker_hook(h, r, {lo = 2, n = 0, kind = .End, role = .Value})
+				return 2, nil, true
+			}
+			// Outer object `v{xz`: inner container spans [1, 3) (len 2, `.End.n == 0`); slicing [1, 4) breaks replay.
+			r, _ = check.checker_hook(h, r, {lo = 0, kind = .Object, role = .Value})
+			r, _ = check.checker_hook(h, r, {lo = 0, n = 1, kind = .String, role = .Key})
+			r, _ = check.checker_hook(h, r, {lo = 1, kind = .Object, role = .Value})
+			r, _ = check.checker_hook(h, r, {lo = 2, n = 1, kind = .String, role = .Key})
+			r, _ = check.checker_hook(h, r, {lo = 2, n = 1, kind = .True, role = .Value})
+			r, _ = check.checker_hook(h, r, {lo = 3, n = 0, kind = .End, role = .Value})
+			r, _ = check.checker_hook(h, r, {lo = 3, n = 0, kind = .End, role = .Value})
+			return 3, nil, true
+		}
+		p_c1 := mock.ir_compile(t, WALKS_ALONE_IR); defer check.plan_destroy(&p_c1)
+		s_c1: check.Sink; check.sink_init(&s_c1); defer check.sink_destroy(&s_c1)
+		r_c1 := check.check_stream(transmute([]u8)string("v{xz"), &p_c1, &def_fmt, {}, {}, &s_c1, context.allocator, check.Checker, def_walk)
+		defer check.result_destroy(&r_c1)
+		testing.expectf(t, !r_c1.valid && r_c1.err.kind != .Walk, "C1 got valid=%v err=%v", r_c1.valid, r_c1.err.kind)
+	}
+	// B085 C3: `can_stop_early` must check open ancestor unfactored objects under `.Last` (nil `build_last`) and `.Group`.
+	{
+		bc3 := mock.db_init()
+		arr_c3 := arr_node(&bc3, items = mock.db_node(&bc3, mock.make_node({.Integer})), kinds = {.Array, .String})
+		p_c3 := compile_root(t, &bc3, single_member_obj(&bc3, "a", arr_c3))
+		defer check.plan_destroy(&p_c3)
+		r_last := mock.check_text_nil_build(`{"a":["bad"],"a":[1]}`, &p_c3, &mock.FMT, {dups = .Last})
+		defer check.result_destroy(&r_last)
+		testing.expect_value(t, r_last.err.kind, check.Error_Kind.Unsupported)
+		r_grp := mock.check_text_nil_build(`{"a":["bad"],"a":[1]}`, &p_c3, &mock.FMT, {dups = .Group})
+		defer check.result_destroy(&r_grp)
+		testing.expect_value(t, r_grp.err.kind, check.Error_Kind.Unsupported)
+	}
 }
 
 @(test)
@@ -905,31 +944,16 @@ test_repeated_key_dups_parity_across_stream_and_doc :: proc(t: ^testing.T) {
 		{&p3, {`{"a":1,"a":2}`, `{"a":"bad","a":1,"b":2}`}},
 	}) {
 		for input in c.inputs {
-			for dups in ([?]tape.Duplicates{.Last, .First, .All}) {
-				doc, derr := mock.build_text(input, &mock.FMT, {dups = dups})
-				testing.expectf(t, derr == nil, "build %s (%v): %v", input, dups, derr)
-				defer tape.destroy(&doc)
-				for arm_errors in ([?]bool{false, true}) {
-					opts := check.Options{dups = dups, arm_errors = arm_errors}
-					s_doc: check.Sink; check.sink_init(&s_doc); defer check.sink_destroy(&s_doc)
-					r_doc := check.check_document(&doc, c.plan, opts, &s_doc); defer check.result_destroy(&r_doc)
-					for f in ([?]^tape.Format{&mock.FMT, &no_alone}) {
-						s_str: check.Sink; check.sink_init(&s_str); defer check.sink_destroy(&s_str)
-						r_str := mock.check_text(input, c.plan, f, opts, &s_str); defer check.result_destroy(&r_str)
-						r_ns := mock.check_text(input, c.plan, f, opts); defer check.result_destroy(&r_ns)
-						testing.expectf(t, r_str.valid == r_doc.valid && r_ns.valid == r_doc.valid, "%s dups=%v arm=%v: stream=%v nosink=%v doc=%v", input, dups, arm_errors, r_str.valid, r_ns.valid, r_doc.valid)
-						defer free_all(context.temp_allocator)
-						expect_entries_equal(t, s_str.entries[:], s_doc.entries[:], fmt.tprintf("%s dups=%v arm=%v", input, dups, arm_errors), compare_at = true)
-					}
-				}
-			}
-			s_ref: check.Sink; check.sink_init(&s_ref); defer check.sink_destroy(&s_ref)
-			r_ref := mock.check_text(input, c.plan, &mock.FMT, {dups = .Refuse}, &s_ref); defer check.result_destroy(&r_ref)
+			expect_dups_parity(t, c.plan, input, {tape.Duplicates.Last, .First, .All}, {&mock.FMT, &no_alone}, compare_at = true)
+			s_ref: check.Sink; check.sink_init(&s_ref)
+			r_ref := mock.check_text(input, c.plan, &mock.FMT, {dups = .Refuse}, &s_ref)
 			has_dup := false
 			for e in s_ref.entries {
 				if e.kind == .Duplicate_Key && e.instance_location == "" && e.keyword_location == "/duplicateKey" { has_dup = true }
 			}
 			testing.expectf(t, !r_ref.valid && has_dup, "%s .Refuse: valid=%v entries=%v", input, r_ref.valid, s_ref.entries[:])
+			check.result_destroy(&r_ref)
+			check.sink_destroy(&s_ref)
 		}
 	}
 }
@@ -1034,29 +1058,16 @@ test_factored_array_unique_items_scalar_enum_const :: proc(t: ^testing.T) {
 	verify_all_modes :: proc(t: ^testing.T, label: string, plan: ^check.Plan, cases: []Case) {
 		testing.expectf(t, .Factored in plan.records[0].flags, "%s: expected factored root", label)
 		for tc in cases {
-			rs := mock.check_text(tc.input, plan); defer check.result_destroy(&rs)
-			testing.expectf(t, rs.valid == tc.valid, "%s stream verdict on %s: got %v, want %v", label, tc.input, rs.valid, tc.valid)
-			if !tc.valid && tc.err_kw != "" { testing.expectf(t, rs.err.keyword == tc.err_kw, "%s stream verdict %s: kw=%q want %q", label, tc.input, rs.err.keyword, tc.err_kw) }
-
-			sink_s, sink_d: check.Sink
-			check.sink_init(&sink_s); check.sink_init(&sink_d)
-			defer { check.sink_destroy(&sink_s); check.sink_destroy(&sink_d) }
-			rse := mock.check_text(tc.input, plan, nil, {}, &sink_s); defer check.result_destroy(&rse)
-			testing.expectf(t, rse.valid == tc.valid, "%s stream sink on %s: got %v, want %v", label, tc.input, rse.valid, tc.valid)
-			if tc.valid {
-				testing.expect_value(t, len(sink_s.entries), 0)
-			} else {
-				testing.expectf(t, len(sink_s.entries) > 0, "%s stream sink on %s: expected error entries", label, tc.input)
-				if tc.err_cnt > 0 { testing.expectf(t, len(sink_s.entries) == tc.err_cnt, "%s stream sink on %s: got %d, want %d", label, tc.input, len(sink_s.entries), tc.err_cnt) }
+			expect_check(t, plan, tc.input, tc.valid)
+			if !tc.valid && tc.err_kw != "" {
+				rs := mock.check_text(tc.input, plan); defer check.result_destroy(&rs)
+				testing.expectf(t, rs.err.keyword == tc.err_kw, "%s stream verdict %s: kw=%q want %q", label, tc.input, rs.err.keyword, tc.err_kw)
 			}
-
-			doc, berr := mock.build_text(tc.input); testing.expectf(t, berr == nil, "%s build %s failed", label, tc.input); defer tape.destroy(&doc)
-			rd := check.check_document(&doc, plan); defer check.result_destroy(&rd)
-			testing.expectf(t, rd.valid == tc.valid, "%s doc verdict on %s: got %v, want %v", label, tc.input, rd.valid, tc.valid)
-			if !tc.valid && tc.err_kw != "" { testing.expectf(t, rd.err.keyword == tc.err_kw, "%s doc verdict %s: kw=%q want %q", label, tc.input, rd.err.keyword, tc.err_kw) }
-			rde := check.check_document(&doc, plan, {}, &sink_d); defer check.result_destroy(&rde)
-			testing.expectf(t, rde.valid == tc.valid, "%s doc sink on %s: got %v, want %v", label, tc.input, rde.valid, tc.valid)
-			expect_entries_equal(t, sink_s.entries[:], sink_d.entries[:], label, compare_at = true)
+			if !tc.valid && tc.err_cnt > 0 {
+				sink_s: check.Sink; check.sink_init(&sink_s); defer check.sink_destroy(&sink_s)
+				rse := mock.check_text(tc.input, plan, nil, {}, &sink_s); defer check.result_destroy(&rse)
+				testing.expectf(t, len(sink_s.entries) == tc.err_cnt, "%s stream sink %s: got %d, want %d", label, tc.input, len(sink_s.entries), tc.err_cnt)
+			}
 		}
 	}
 

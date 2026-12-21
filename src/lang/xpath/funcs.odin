@@ -6,6 +6,7 @@ import base_sort "stury:lib/base/sort"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 
 // W3C XPath 1.0 §4 core type conversions and complete 27-function standard library.
 
@@ -205,7 +206,7 @@ normalize_space_str :: proc(s: string, alloc: runtime.Allocator) -> (res: string
 	wrote := false
 	for i in 0 ..< len(s) {
 		c := s[i]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+		if kernel.is_ws(c) {
 			if wrote {
 				in_ws = true
 			}

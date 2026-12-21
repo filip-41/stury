@@ -95,7 +95,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 		return piece_walk(text, S, opts, h, regs, a, ctx, on, s)
 	}
 	keep_fn :: proc "contextless" (s: ^Piece, to: u64) -> u64 {
-		return to if s.holding || s.ended else s.cut.i
+		return to if s.holding else s.cut.i
 	}
 	return binary.piece_read(src, opts, h, regs, allocator, ctx, &FORMATS[S], &RULES, DETAILS, Piece, walk_fn, keep_fn)
 }

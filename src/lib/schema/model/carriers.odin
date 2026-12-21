@@ -19,7 +19,7 @@ Email :: distinct string
 Decimal :: distinct Number_Text
 
 @(private)
-Carrier :: struct { type: typeid, tag: string, subject: Value_Kinds, kinds: rules.Kinds, encoding: string }
+Carrier :: struct { type: typeid, tag: string, subject: Value_Kinds }
 
 // Padded base64 text.
 @(private)
@@ -27,27 +27,25 @@ BASE64_PATTERN :: `^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{
 
 // In `Type_Kind` order from `.Time` to `.Decimal`. The time pattern is the years `time.Time` reaches, 1677 to 2262: an
 // offset moves the instant but never across a year the range touches at its ends, and `decode_time` judges the instant.
-@(private)
-CARRIERS :: [?]Carrier{
-	{time.Time, `format=date-time,pattern=^(?![0-9]{4}-)|^(?:167[7-9]|16[89][0-9]|1[7-9][0-9]{2}|2[01][0-9]{2}|22[0-5][0-9]|226[0-2])-`, {.Text}, {.String}, ""},
-	{uuid.Identifier, "format=uuid", {.Text}, {.String}, ""},
-	{Email, "format=email", {.Text}, {.String}, ""},
-	{Base64, "pattern=" + BASE64_PATTERN, {.Text}, {.String}, "base64"},
-	{Hex, `pattern=^(?:[0-9a-fA-F]{2})*$`, {.Text}, {.String}, "base16"},
-	{Decimal, `pattern=^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`, {.Text, .Float}, {.Number, .String}, ""},
+@(private, rodata)
+CARRIERS := [?]Carrier{
+	{time.Time, `format=date-time,pattern=^(?![0-9]{4}-)|^(?:167[7-9]|16[89][0-9]|1[7-9][0-9]{2}|2[01][0-9]{2}|22[0-5][0-9]|226[0-2])-`, {.Text}},
+	{uuid.Identifier, "format=uuid", {.Text}},
+	{Email, "format=email", {.Text}},
+	{Base64, "pattern=" + BASE64_PATTERN, {.Text}},
+	{Hex, `pattern=^(?:[0-9a-fA-F]{2})*$`, {.Text}},
+	{Decimal, `pattern=^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`, {.Text, .Float}},
 }
 
 #assert(len(CARRIERS) == int(Type_Kind.Decimal) - int(Type_Kind.Time) + 1)
-#assert(CARRIERS[0].type == time.Time && CARRIERS[int(Type_Kind.Uuid) - int(Type_Kind.Time)].type == uuid.Identifier)
-#assert(CARRIERS[int(Type_Kind.Email) - int(Type_Kind.Time)].type == Email && CARRIERS[int(Type_Kind.Base64) - int(Type_Kind.Time)].type == Base64)
-#assert(CARRIERS[int(Type_Kind.Hex) - int(Type_Kind.Time)].type == Hex && CARRIERS[int(Type_Kind.Decimal) - int(Type_Kind.Time)].type == Decimal)
+#assert(int(Type_Kind.Uuid) - int(Type_Kind.Time) == 1 && int(Type_Kind.Email) - int(Type_Kind.Time) == 2)
+#assert(int(Type_Kind.Base64) - int(Type_Kind.Time) == 3 && int(Type_Kind.Hex) - int(Type_Kind.Time) == 4 && int(Type_Kind.Decimal) - int(Type_Kind.Time) == 5)
 
 // Walks `ti` and any `distinct` wrappers to identify a built-in carrier or special type.
 @(private)
 builtin_carrier_kind :: proc(ti: ^runtime.Type_Info) -> Type_Kind {
-	carriers := CARRIERS
 	for cur := ti; cur != nil; {
-		for c, idx in carriers { if cur.id == c.type { return Type_Kind(int(Type_Kind.Time) + idx) } }
+		for c, idx in CARRIERS { if cur.id == c.type { return Type_Kind(int(Type_Kind.Time) + idx) } }
 		switch cur.id {
 		case Number_Text: return .Number_Text
 		case typed.Raw:   return .Raw
@@ -69,9 +67,6 @@ builtin_carrier_kind :: proc(ti: ^runtime.Type_Info) -> Type_Kind {
 }
 
 @(private)
-is_number_text_type :: proc(ti: ^runtime.Type_Info) -> bool { return builtin_carrier_kind(ti) == .Number_Text }
-
-@(private)
 carried :: proc(reg: ^Registry, T: typeid) -> typeid {
 	if reg != nil { for x in reg.customs { if x.type == T { return x.carrier } } }
 	return T
@@ -83,8 +78,7 @@ carrier_of :: proc(T: typeid) -> (c: Carrier, ok: bool) {
 	if T == nil { return }
 	kind := builtin_carrier_kind(type_info_of(T))
 	if kind < .Time || kind > .Decimal { return }
-	carriers := CARRIERS
-	return carriers[int(kind) - int(Type_Kind.Time)], true
+	return CARRIERS[int(kind) - int(Type_Kind.Time)], true
 }
 
 // The refusal of a custom whose carrier leads back to its own type, through other customs.
@@ -117,7 +111,7 @@ Custom_Of :: struct {
 
 // Registers how `T` is read from and written as `C`, replacing any earlier custom for `T`. Both procs are required.
 register_custom :: proc(reg: ^Registry, custom: Custom($T, $C)) -> runtime.Allocator_Error {
-	if custom.from == nil || custom.to == nil { return .Invalid_Argument }
+	if reg == nil || custom.from == nil || custom.to == nil { return .Invalid_Argument }
 	cfrom :: proc(fn, cp, op: rawptr, a: runtime.Allocator) -> Error_Kind { return (proc(c: ^C, out: ^T, a: runtime.Allocator) -> Error_Kind)(fn)((^C)(cp), (^T)(op), a) }
 	cto :: proc(fn, vp, co: rawptr, a: runtime.Allocator) -> Error_Kind { c, k := (proc(t: ^T, a: runtime.Allocator) -> (C, Error_Kind))(fn)((^T)(vp), a); (^C)(co)^ = c; return k }
 	entry := Custom_Of{T, C, rawptr(custom.from), rawptr(custom.to), cfrom, cto}
@@ -150,7 +144,6 @@ format_rfc3339_utc :: proc(t: time.Time, buf: ^[40]u8) -> (s: string, ok: bool) 
 
 @(private)
 decode_uuid :: proc(s: string) -> (uuid.Identifier, Error_Kind) {
-	if len(s) != 36 { return {}, .Bad_Format }
 	parsed, err := uuid.read(s)
 	if err != nil { return {}, .Bad_Format }
 	return parsed, .None
@@ -161,7 +154,7 @@ format_uuid :: proc(id: uuid.Identifier, buf: ^[36]u8) -> string { return uuid.t
 @(private)
 decode_base64 :: proc(s: string, allocator: runtime.Allocator) -> (Base64, Error_Kind) {
 	if len(s) == 0 { return nil, .None }
-	bytes, err := base64.decode(s, allocator = allocator)
+	bytes, err := base64.decode(s, allocator = allocator, options = {.Strict})
 	if err == nil { return Base64(bytes), .None }
 	_, oom := err.(runtime.Allocator_Error); return nil, .No_Memory if oom else .Bad_Format
 }

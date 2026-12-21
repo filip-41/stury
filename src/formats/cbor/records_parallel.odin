@@ -181,10 +181,7 @@ validate_concat_span :: #force_inline proc(
 	for cur^ < stop {
 		w.tolerated = false
 		res := run(w, cur^, 0, 0, regs, hook.no_hook)
-		if intrinsics.expect(w.owned, false) {
-			hook.levels_free(w)
-			w.stack, w.room, w.depth, w.owned = raw_data(stack), WALK_LEVELS, base_depth, false
-		}
+		hook.levels_reset(w, raw_data(stack), WALK_LEVELS, base_depth)
 		if intrinsics.expect(u8(res) != 0, false) {
 			_, fatal, _ = hook.walk_error(res, &RULES)
 			return fatal
@@ -223,8 +220,8 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 		whole_fn :: proc(src: []u8, opts: Options, max_bytes: u64, block: ^tape.Record_Block, blk_alloc, batch_alloc, scratch: runtime.Allocator, chunks: []tape.Record_Chunk, cursor: ^uint, out: []tape.Record, docs: []tape.Document) {
 			records_scan_whole_chunks(src, opts, max_bytes, block, blk_alloc, batch_alloc, scratch, chunks, cursor, out, docs, S)
 		}
-		return binary.records_scan_concat_parallel(r, &FORMATS[S], demand, out, docs, cap, S, read, caller, concat_plan_window_for(S), whole_fast, scan_one, whole_fn)
+		return binary.records_scan_concat_parallel(r, &FORMATS[S], demand, out, docs, cap, S, read, caller, concat_plan_window_for(S), scan_one, whole_fn if whole_fast else nil)
 	} else {
-		return binary.records_scan_concat_parallel(r, &FORMATS[S], demand, out, docs, cap, S, read, caller, concat_plan_window_for(S), false, scan_one)
+		return binary.records_scan_concat_parallel(r, &FORMATS[S], demand, out, docs, cap, S, read, caller, concat_plan_window_for(S), scan_one)
 	}
 }

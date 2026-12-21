@@ -6,6 +6,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
@@ -63,6 +64,14 @@ infer_map_collapse_and_merge :: proc(t: ^testing.T) {
 	testing.expect(t, len(desc1.objects) == 1)
 	testing.expect(t, len(desc1.objects[0].members) == 0)
 	testing.expect(t, desc1.objects[0].additional != rules.NONE)
+	// `inferred()` must not mutate `inf_int` into collapsed state.
+	d_name := built(t, `{"name": "c"}`)
+	defer tape.destroy_document(&d_name)
+	testing.expect_value(t, schema.infer_document(&inf_int, &d_name), nil)
+	desc2, _ := schema.inferred(&inf_int)
+	defer rules.description_destroy(&desc2)
+	testing.expect_value(t, len(desc2.objects[0].members), 3)
+	testing.expect_value(t, desc2.objects[0].additional, rules.NONE)
 
 	// 2. >64 distinct member names collapse to open map
 	b := strings.builder_make()
@@ -125,20 +134,12 @@ infer_repeated_names_read_as_arrays :: proc(t: ^testing.T) {
 	root := desc.nodes[desc.root]
 	testing.expect(t, root.object >= 0)
 	book_node: rules.Node_Index = rules.NONE
-	for m in desc.objects[root.object].members {
-		if m.name == "book" {
-			book_node = m.node
-		}
-	}
+	for m in desc.objects[root.object].members { if m.name == "book" { book_node = m.node } }
 	testing.expect(t, book_node != rules.NONE)
 	book := desc.nodes[book_node]
 	testing.expect(t, book.object >= 0)
 	saw_tag_arr := false
-	for m in desc.objects[book.object].members {
-		if m.name == "tag" {
-			saw_tag_arr = .Array in desc.nodes[m.node].kinds
-		}
-	}
+	for m in desc.objects[book.object].members { if m.name == "tag" { saw_tag_arr = .Array in desc.nodes[m.node].kinds } }
 	testing.expect(t, saw_tag_arr)
 
 	// A document of single names round-trips directly through `compile_description` -> `valid_document`.
@@ -251,28 +252,6 @@ infer_refuses_a_markup_scan_that_kept_no_facts :: proc(t: ^testing.T) {
 	testing.expect_value(t, schema.infer_document(&kept, &doc), nil)
 }
 
-// Builds each text on this frame and infers from it through a caller's `Inferred`, which keeps nothing of the document.
-@(private = "file")
-infer_texts :: proc(t: ^testing.T, inf: ^schema.Inferred, texts: ..string) {
-	for text in texts {
-		doc := built(t, text)
-		testing.expect_value(t, schema.infer_document(inf, &doc), nil)
-		tape.destroy_document(&doc)
-	}
-}
-
-@(test)
-infer_reads_documents_held_on_the_callers_frame :: proc(t: ^testing.T) {
-	util.deadline(t)
-	inf: schema.Inferred
-	defer schema.inferred_destroy(&inf)
-	infer_texts(t, &inf, `{"a": [1, 2]}`, `{"a": [3], "b": "x"}`)
-	d, err := schema.inferred(&inf)
-	testing.expect_value(t, err, nil)
-	defer rules.description_destroy(&d)
-	testing.expect(t, .Object in d.nodes[d.root].kinds, "the root of two objects is not an object")
-}
-
 @(test)
 infer_number_oom_propagates_to_inferred :: proc(t: ^testing.T) {
 	util.deadline(t)
@@ -327,4 +306,15 @@ infer_document_with_nil_format_object :: proc(t: ^testing.T) {
 	root := desc.nodes[desc.root]
 	testing.expect(t, root.object >= 0 && len(desc.objects[root.object].members) == 1)
 	testing.expect_value(t, desc.objects[root.object].members[0].name, "a")
+
+	// Binary format numeric payloads must not be read as ASCII decimal src bytes.
+	bfmt := mock.BINARY_FMT
+	bfmt.number = proc "contextless" (_: []u8, _: tape.Token) -> spell.Number { return {bits = 875770417, kind = .Int} }
+	bnodes := [1]tape.Token{{kind = .Number, role = .Value, lo = 0, n = 4, spelling = 2}}
+	bdoc := tape.Document{src = transmute([]u8)string("1234"), nodes = bnodes[:], format = &bfmt}
+	binf := schema.Inferred{ranges = true}; defer schema.inferred_destroy(&binf)
+	testing.expect_value(t, schema.infer_document(&binf, &bdoc), runtime.Allocator_Error.None)
+	bdesc, bderr := schema.inferred(&binf); defer rules.description_destroy(&bdesc)
+	testing.expect_value(t, bderr, runtime.Allocator_Error.None)
+	testing.expect_value(t, bdesc.nodes[bdesc.root].rules.minimum, "875770417")
 }

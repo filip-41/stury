@@ -1,7 +1,6 @@
 package write
 
 import "base:runtime"
-import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -28,7 +27,6 @@ Place :: struct {
 	first:  bool,
 	object: bool, // inside an object, or closing an object
 	value:  bool, // value paired with the preceding key
-	root:   bool,
 	empty:  bool, // closing an empty container
 }
 
@@ -74,26 +72,7 @@ sequence_done :: proc "contextless" (s: ^Sequence) -> bool {
 	return s.depth == 0 && (s.has_root || s.framed)
 }
 
-// Finishes a direct `Sequence` + `Out` writer, returning the output buffer or `.Malformed` if incomplete.
-@(require_results)
-sequence_end :: proc(s: ^Sequence, out: ^Out) -> (text: []u8, err: Error) {
-	whole := sequence_done(s)
-	taken := s.taken
-	sequence_drop(s)
-	if !whole {
-		out_drop(out)
-		return nil, Refused{tape.Node_Index(taken), .Malformed}
-	}
-	return out_finish(out)
-}
-
-// Aborts a direct `Sequence` + `Out` writer and frees its buffers without flushing.
-sequence_out_drop :: proc(s: ^Sequence, out: ^Out) {
-	sequence_drop(s)
-	out_drop(out)
-}
-
-@(require_results)
+@(private, require_results)
 sequence_mark :: #force_inline proc "contextless" (s: ^Sequence) -> Sequence_Mark {
 	top: Level_Flags
 	if s.depth > 0 {
@@ -102,7 +81,7 @@ sequence_mark :: #force_inline proc "contextless" (s: ^Sequence) -> Sequence_Mar
 	return {depth = s.depth, top = top, has_root = s.has_root}
 }
 
-@(cold)
+@(private, cold)
 sequence_undo :: #force_no_inline proc "contextless" (s: ^Sequence, m: Sequence_Mark) {
 	s.depth = m.depth
 	s.has_root = m.has_root
@@ -120,7 +99,7 @@ sequence_take :: #force_inline proc(s: ^Sequence, kind: Token_Kind) -> (p: Place
 		return {}, malformed
 	}
 	d := s.depth
-	p = {depth = d, root = d == 0}
+	p = {depth = d}
 	top: Level_Flags
 	if d > 0 {
 		top = s.levels[d - 1]
@@ -132,7 +111,7 @@ sequence_take :: #force_inline proc(s: ^Sequence, kind: Token_Kind) -> (p: Place
 			return {}, malformed
 		}
 		s.depth = d - 1
-		p = {depth = d - 1, root = d == 1, empty = p.first, object = p.object}
+		p = {depth = d - 1, empty = p.first, object = p.object}
 		s.taken += 1
 		return p, nil
 	case .Key:
@@ -177,7 +156,8 @@ sequence_take :: #force_inline proc(s: ^Sequence, kind: Token_Kind) -> (p: Place
 	return p, nil
 }
 
-// Walks `doc` from `node` and emits tokens to `token` (plus tags to `tag` when non-nil), encoding byte strings as base64.
+// Walks `doc` from `node` and emits tokens to `token`, encoding byte strings as base64.
+// Does not group `.Group` documents (unlike `to_buffer`/`to_sink`).
 @(require_results)
 tokens_of :: proc(
 	doc: ^tape.Document,
@@ -185,7 +165,32 @@ tokens_of :: proc(
 	w: ^$W,
 	$token: proc(w: ^W, kind: Token_Kind, text: string) -> Error,
 	allocator: runtime.Allocator,
-	tag: proc(w: ^W, name: string) -> Error = nil,
+) -> (err: Error) {
+	wrap :: #force_inline proc(w: ^W, kind: Token_Kind, text: string, _: u64) -> Error { return token(w, kind, text) }
+	return tokens_of_doc(doc, node, w, wrap, allocator, false)
+}
+
+// Walks `doc` from `node` and emits tokens to `token`, passing the element/member count on `.Object`/`.Array` tokens
+// and encoding byte strings as base64. Does not group `.Group` documents.
+@(require_results)
+tokens_of_counted :: proc(
+	doc: ^tape.Document,
+	node: tape.Node_Index,
+	w: ^$W,
+	$token: proc(w: ^W, kind: Token_Kind, text: string, count: u64) -> Error,
+	allocator: runtime.Allocator,
+) -> (err: Error) {
+	return tokens_of_doc(doc, node, w, token, allocator, true)
+}
+
+@(private = "file", require_results)
+tokens_of_doc :: proc(
+	doc: ^tape.Document,
+	node: tape.Node_Index,
+	w: ^$W,
+	$token: proc(w: ^W, kind: Token_Kind, text: string, count: u64) -> Error,
+	allocator: runtime.Allocator,
+	$NEEDS_COUNT: bool,
 ) -> (err: Error) {
 	t: Tree
 	frames: Tree_Frames = ---
@@ -194,39 +199,36 @@ tokens_of :: proc(
 	}
 	defer tree_end(&t)
 	if tree_tables(&t) {
-		return tokens_of_tables(&t, w, token, tag)
+		return tokens_of_tables(&t, w, token, NEEDS_COUNT)
 	}
-	return tokens_of_walk(&t, w, token, tag, false)
+	return tokens_of_walk(&t, w, token, false, NEEDS_COUNT)
 }
 
 @(private = "file", cold, require_results)
 tokens_of_tables :: #force_no_inline proc(
 	t: ^Tree,
 	w: ^$W,
-	$token: proc(w: ^W, kind: Token_Kind, text: string) -> Error,
-	tag: proc(w: ^W, name: string) -> Error,
+	$token: proc(w: ^W, kind: Token_Kind, text: string, count: u64) -> Error,
+	$NEEDS_COUNT: bool,
 ) -> Error {
-	return tokens_of_walk(t, w, token, tag, true)
+	return tokens_of_walk(t, w, token, true, NEEDS_COUNT)
 }
 
 @(private = "file", require_results)
 tokens_of_walk :: #force_inline proc(
 	t: ^Tree,
 	w: ^$W,
-	$token: proc(w: ^W, kind: Token_Kind, text: string) -> Error,
-	tag: proc(w: ^W, name: string) -> Error,
+	$token: proc(w: ^W, kind: Token_Kind, text: string, count: u64) -> Error,
 	$TABLES: bool,
+	$NEEDS_COUNT: bool,
 ) -> (err: Error) {
-	doc := t.doc
-	tagged := tag != nil && doc.present & {.Tag, .Tag_Number} != {}
-	dated := tagged && .Dates in doc.flags
 	for err == nil {
 		s := tree_next(t, false, TABLES)
 		if s.kind == .Done {
 			break
 		}
 		if s.kind == .Close {
-			err = token(w, .Close, "")
+			err = token(w, .Close, "", 0)
 			continue
 		}
 		if s.key != tape.NO_NODE {
@@ -234,7 +236,7 @@ tokens_of_walk :: #force_inline proc(
 			if !ok {
 				return no_spelling(t, s.key)
 			}
-			if err = token(w, .Key, text); err != nil {
+			if err = token(w, .Key, text, 0); err != nil {
 				return
 			}
 		} else {
@@ -244,54 +246,47 @@ tokens_of_walk :: #force_inline proc(
 					if !ok {
 						return no_spelling(t, s.node)
 					}
-					if err = token(w, .Key, text); err != nil {
+					if err = token(w, .Key, text, 0); err != nil {
 						return
 					}
 				}
 			}
 		}
 		n := t.nodes[s.node]
-		// Byte strings emit as base64 `.String`, so raw-bytes tags (CBOR tag 24, MessagePack ext) do not apply.
-		if tagged && n.kind != .Bytes {
-			for t.fact < len(t.facts) && t.facts[t.fact].node < s.node {
-				t.fact += 1
-			}
-			if dated || (t.fact < len(t.facts) && t.facts[t.fact].node == s.node) {
-				if err = node_tags(t, s.node, w, tag); err != nil {
-					return
-				}
-			}
-		}
 		switch n.kind {
-		case .Object:
-			err = token(w, .Object, "")
-		case .Array:
-			err = token(w, .Array, "")
+		case .Object, .Array:
+			cnt := u64(0)
+			when NEEDS_COUNT {
+				raw := tree_open_count(t, s.node, n)
+				if raw < 0 { return Refused{s.node, .Partial} }
+				cnt = u64(raw)
+			}
+			err = token(w, .Object if n.kind == .Object else .Array, "", cnt)
 		case .Null:
-			err = token(w, .Null, "")
+			err = token(w, .Null, "", 0)
 		case .True:
-			err = token(w, .True, "")
+			err = token(w, .True, "", 0)
 		case .False:
-			err = token(w, .False, "")
+			err = token(w, .False, "", 0)
 		case .Number:
 			buf: [NUMBER_ROOM]u8 = ---
 			text, ok := number_text(t, s.node, &buf)
 			if !ok {
 				return no_spelling(t, s.node)
 			}
-			err = token(w, .Number, text)
+			err = token(w, .Number, text, 0)
 		case .Bytes:
 			text, ok := bytes_base64(t, s.node)
 			if !ok {
 				return no_spelling(t, s.node)
 			}
-			err = token(w, .String, text)
+			err = token(w, .String, text, 0)
 		case .String, .Plain:
 			text, ok := text_of(t, s.node)
 			if !ok {
 				return no_spelling(t, s.node)
 			}
-			err = token(w, .String, text)
+			err = token(w, .String, text, 0)
 		case .End:
 		}
 	}
@@ -307,36 +302,4 @@ no_spelling :: #force_no_inline proc "contextless" (t: ^Tree, at: tape.Node_Inde
 		return t.err
 	}
 	return Refused{at, .No_Spelling}
-}
-
-@(private = "file", cold, require_results)
-node_tags :: #force_no_inline proc(t: ^Tree, at: tape.Node_Index, w: ^$W, tag: proc(w: ^W, name: string) -> Error) -> Error {
-	doc := t.doc
-	// Monotonic cursor advance keeps `t.fact` synced without per-node binary search.
-	lo := node_facts(t, at)
-	// A date the node spells names it in place of its tag facts.
-	if d := tape.date_kind(doc, at); d != .None {
-		return tag(w, tape.DATE_NAMES[d])
-	}
-	for f in t.facts[lo:t.fact] {
-		#partial switch f.kind {
-		case .Tag:
-			if f.n > 0 {
-				tag(w, string(tape.span_bytes(doc, f.lo, f.n))) or_return
-			}
-		case .Tag_Number:
-			if n, ok := tape.fact_number(doc, f); ok && (n.kind == .Int || n.kind == .Uint) {
-				buf: [24]u8 = ---
-				tag(w, tag_number_text(&buf, n)) or_return
-			}
-		}
-	}
-	return nil
-}
-
-// Invariant: `put_i64` and `put_u64` write at most 20 bytes into `buf` (`len(buf) == 24`).
-@(private = "file")
-tag_number_text :: proc "contextless" (buf: ^[24]u8, n: spell.Number) -> string #no_bounds_check {
-	k := spell.put_i64(&buf[0], i64(n.bits)) if n.kind == .Int else spell.put_u64(&buf[0], n.bits)
-	return string(buf[:k])
 }

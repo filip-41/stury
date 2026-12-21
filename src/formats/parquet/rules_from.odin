@@ -66,7 +66,7 @@ append_rule_schema_elements :: proc(
 	if depth > 64 {
 		return .Unsupported_Rule
 	}
-	id, _ := rules.ref_end(d, node_ref)
+	id := rules.ref_end(d, node_ref)
 	if id == rules.NONE || int(id) >= len(d.nodes) {
 		return .Unsupported_Rule
 	}

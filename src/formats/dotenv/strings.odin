@@ -116,9 +116,6 @@ text_decoded :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape
 	return tape.lax_text_decode(src, t, buf)
 }
 
-@(private = "file", rodata)
-REPLACEMENT_BYTES := spell.REPLACEMENT
-
 @(private = "file")
 is_double_quoted :: #force_inline proc "contextless" (t: tape.Token) -> bool {
 	return t.spelling & tape.SPELLING_QUOTED != 0 && (t.spelling & tape.TEXT_STYLE) == tape.text_style_bits(.Double)
@@ -210,7 +207,7 @@ dotenv_stream_next :: proc "contextless" (r: ^Dotenv_Stream) -> ([]u8, bool) #no
 				return raw[i + 1 : i + 1 + clen], true
 			}
 			r.pos = intrinsics.ptr_sub(q, base)
-			return REPLACEMENT_BYTES[:], true
+			return spell.REPLACEMENT[:], true
 		}
 		if c >= 0x80 {
 			q, st := kernel.utf8_step(base[i:], end_p)
@@ -220,7 +217,7 @@ dotenv_stream_next :: proc "contextless" (r: ^Dotenv_Stream) -> ([]u8, bool) #no
 				return raw[i : i + clen], true
 			}
 			r.pos = intrinsics.ptr_sub(q, base)
-			return REPLACEMENT_BYTES[:], true
+			return spell.REPLACEMENT[:], true
 		}
 		start := i
 		i += 1

@@ -76,6 +76,18 @@ key_word :: #force_inline proc "contextless" (n: u64) -> u64 {
 	return n ~ (u64(Kind.String) << 32 | u64(Role.Key) << 40)
 }
 
+// Returns 0 when `t` is an unescaped `.String` or `.Plain` token (`SPELLING_DECODE == 0`), or non-zero otherwise.
+@(require_results)
+plain_key_fail :: #force_inline proc "contextless" (t: ^Token) -> u32 {
+	#assert(offset_of(Token, kind) == 12 && offset_of(Token, spelling) == 14 && SPELLING_DECODE == 1)
+	when ODIN_ENDIAN == .Little {
+		w := (^u32)(uintptr(t) + 12)^
+		return (w - u32(Kind.String)) & 0x0001_00FE
+	} else {
+		return 0 if u8(t.kind) - u8(Kind.String) <= 1 && t.spelling & SPELLING_DECODE == 0 else 1
+	}
+}
+
 // Reads key token `kp` in one 64-bit header load on little-endian targets, returning its byte length, raw kind, and
 // `ok = true` when it is an unescaped `.String` or `.Plain` key (otherwise `ok = false`).
 // Precondition: `kp` points to a `.Key` token.
@@ -186,7 +198,8 @@ is_doc_text_key :: #force_inline proc "contextless" (doc: ^Document, t: Token) -
 }
 
 // Reports whether scalar `t` must be decoded via `Format.decode` / `Format.same_text` rather than read as raw bytes.
-// Numbers reuse bit 0 for `NUMBER_KIND`, so number values read as raw bytes while number keys always go through the format.
+// Numbers reuse bit 0 for `NUMBER_KIND`, so number values read as raw bytes here (always false for `.Binary` `.Number`
+// values too — callers reading binary numbers must use `needs_decode` or `node_text`), while number keys always go through the format.
 @(require_results)
 text_decodes :: #force_inline proc "contextless" (t: Token) -> bool {
 	return t.spelling & SPELLING_DECODE != 0 if t.kind != .Number else t.role == .Key
@@ -211,10 +224,11 @@ Tolerance :: enum u8 {
 Tolerances :: bit_set[Tolerance; u16]
 
 NUMBER_KIND :: u16(0xF) // format-specific number kind (0 = plain decimal)
+NUMBER_FRAC :: u16(31 << 9) // saturated fraction digit count mask (bits 9..13)
 NUMBER_EXP :: u16(1 << 14) // number contains an exponent
 NUMBER_POINT :: u16(1 << 15) // trailing decimal point with no fraction digits (e.g. `5.`), marking it as a float
-#assert((NUMBER_KIND | (31 << 4) | (31 << 9) | NUMBER_EXP | NUMBER_POINT) == max(u16))
-#assert(NUMBER_KIND & (31 << 4) == 0 && (31 << 4) & (31 << 9) == 0 && (31 << 9) & (NUMBER_EXP | NUMBER_POINT) == 0 && NUMBER_EXP & NUMBER_POINT == 0)
+#assert((NUMBER_KIND | (31 << 4) | NUMBER_FRAC | NUMBER_EXP | NUMBER_POINT) == max(u16))
+#assert(NUMBER_KIND & (31 << 4) == 0 && (31 << 4) & NUMBER_FRAC == 0 && NUMBER_FRAC & (NUMBER_EXP | NUMBER_POINT) == 0 && NUMBER_EXP & NUMBER_POINT == 0)
 
 // Packs a number's format kind (bits 0..3) and integer/fraction digit counts (bits 4..8 and 9..13, saturated at 31).
 @(require_results)
@@ -292,17 +306,6 @@ number_scan :: #force_inline proc "contextless" (p, end: [^]u8, $SPELLED, $HEX_R
 		return r, u64(digit_spelling(int_digits, frac_digits, SPELLED) | (NUMBER_EXP when SPELLED else 0)), .None
 	}
 	return q, u64(digit_spelling(int_digits, frac_digits, SPELLED)), .None
-}
-
-// Recomputes the spelling of an RFC 8259 number slice `src[lo:hi]` (0 if invalid or out of range).
-@(require_results)
-number_respell :: proc "contextless" (src: []u8, lo, hi: u64) -> u16 {
-	if lo >= hi || hi > u64(len(src)) {
-		return 0
-	}
-	end := raw_data(src)[hi:]
-	q, spelling, kind := number_scan(raw_data(src)[lo:], end, true, false)
-	return u16(spelling) if kind == .None && q == end else 0
 }
 
 // Infers a scalar token kind for an unescaped text span (`base[lo:][:n]`, `n > 0`): `true`/`false` become booleans,

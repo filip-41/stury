@@ -13,6 +13,17 @@ mix64 :: #force_inline proc "contextless" (x: u64) -> u64 {
 	return x ~ (x >> 31)
 }
 
+@(require_results)
+splitmix_next :: #force_inline proc "contextless" (state: ^u64) -> u64 {
+	state^ += 0x9e3779b97f4a7c15
+	return mix64(state^)
+}
+
+@(require_results)
+splitmix_below :: #force_inline proc "contextless" (state: ^u64, n: int) -> int {
+	return int(splitmix_next(state) % u64(max(n, 1)))
+}
+
 // `v mod (2^61 - 1)`, exact for all `u128` inputs.
 @(require_results)
 residue :: #force_inline proc "contextless" (v: u128) -> u64 {

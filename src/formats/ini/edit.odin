@@ -140,7 +140,7 @@ ini_spell_scalar :: proc(
 		return false, nil
 	}
 	if kind == .Null {
-		return false, edit.refuse(.Unspellable_Value, "INI has no null value", ref_base)
+		return false, edit.refuse(.Unspellable_Value, "INI has no null value")
 	}
 
 	if n.state == .Replaced {
@@ -150,7 +150,7 @@ ini_spell_scalar :: proc(
 		#partial switch n.val.kind {
 		case .String:
 			if !utf8.valid_string(n.val.text) {
-				return false, edit.refuse(.Unspellable_Value, "INI string must be valid UTF-8", ref_base)
+				return false, edit.refuse(.Unspellable_Value, "INI string must be valid UTF-8")
 			}
 			eff_style := edit.inherited_style(ov, n)
 			append_ini_string(out, n.val.text, eff_style, ascii) or_return
@@ -162,7 +162,7 @@ ini_spell_scalar :: proc(
 			append(out, n.val.text) or_return
 			return true, nil
 		case:
-			return false, edit.refuse(.Unspellable_Value, "value cannot be spelled in INI", ref_base)
+			return false, edit.refuse(.Unspellable_Value, "value cannot be spelled in INI")
 		}
 	}
 
@@ -885,7 +885,7 @@ ini_reflow_or_refuse :: proc(
 	scratch: runtime.Allocator,
 ) -> Edit_Error {
 	if !cx.opts.reflow && same_format {
-		return edit.refuse(.Layout_Reflow_Needed, msg, tape.ROOT)
+		return edit.refuse(.Layout_Reflow_Needed, msg)
 	}
 	clear(splices)
 	buf := make([dynamic]u8, scratch)

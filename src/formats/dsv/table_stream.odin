@@ -146,7 +146,7 @@ token :: proc(wr: ^Writer, kind: Token_Kind, text := "") -> Write_Error {
 		w.base = 1
 		return nil
 	}
-	if skip_root && place.root {
+	if skip_root && place.depth == 0 {
 		return nil
 	}
 	if w.tokens.open_depth == 1 && (len(w.tokens.nodes) >= BATCH_NODES || len(w.tokens.texts) >= BATCH_BYTES) {

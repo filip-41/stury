@@ -1,10 +1,13 @@
 #+build !wasi
+// `spell` is used only inside `when ODIN_OS == .Windows`.
+#+vet !unused-imports
 package cli
 
 import "core:c/libc"
 import "core:strings"
 import "core:sync"
 import "stury:lang/jq"
+import "stury:lib/base/spell"
 
 @(private = "file")
 intern_zone_name_locked :: proc(zc: ^Zone_Cache, raw: string) -> string {
@@ -35,27 +38,14 @@ when ODIN_OS == .Windows {
 	}
 	@(private = "file")
 	civil_to_unix :: proc "contextless" (y, m, d, hr, mn, sc: i64) -> i64 {
-		y2 := y - 1 if m <= 2 else y
-		era := floor_div_i64(y2, 400)
-		yoe := y2 - era * 400
-		doy := (153 * (m - 3 if m > 2 else m + 9) + 2) / 5 + d - 1
-		return (era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468) * 86400 + hr * 3600 + mn * 60 + sc
+		return spell.days_from_civil_i64(y, m, d) * 86400 + hr * 3600 + mn * 60 + sc
 	}
 	@(private = "file")
 	unix_to_civil :: proc "contextless" (secs: i64) -> (y, m, d, hr, mn, sc: i64) {
 		z := floor_div_i64(secs, 86400)
 		rem := secs - z * 86400
 		hr, mn, sc = rem / 3600, (rem % 3600) / 60, rem % 60
-		z += 719468
-		era := floor_div_i64(z, 146097)
-		doe := z - era * 146097
-		yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-		y = yoe + era * 400
-		doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
-		mp := (5 * doy + 2) / 153
-		d = doy - (153 * mp + 2) / 5 + 1
-		m = mp + (3 if mp < 10 else -9)
-		if m <= 2 { y += 1 }
+		y, m, d = spell.civil_from_days_i64(z)
 		return
 	}
 } else {
@@ -87,7 +77,7 @@ local_zone_at :: proc(data: rawptr, secs: i64) -> (jq.Zone, bool) {
 		query_secs := secs
 		if query_secs < 0 || query_secs > WIN_MAX_TIME {
 			y, m, d, hr, mn, sc := unix_to_civil(secs)
-			is_leap := y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+			is_leap := spell.is_leap_year(y)
 			jan1_wd := floor_mod_i64(floor_div_i64(civil_to_unix(y, 1, 1, 0, 0, 0), 86400) + 4, 7)
 			eq_y := i64(1996)
 			for cand := i64(1996); cand <= 2023; cand += 1 {

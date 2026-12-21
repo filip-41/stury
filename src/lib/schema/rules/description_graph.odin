@@ -4,28 +4,10 @@ package rules
 import "base:runtime"
 import "core:slice"
 
-REGEX_STEP_LIMIT :: u64(10_000)
-
-@(private = "file", require_results)
-push_one :: #force_inline proc(xs: ^[dynamic]$T, v: T) -> runtime.Allocator_Error {
-	prev := len(xs^)
-	_, err := append(xs, v)
-	if err != nil || len(xs^) != prev + 1 { return .Out_Of_Memory }
-	return nil
-}
-
-@(private = "file", require_results)
-push_many :: #force_inline proc(xs: ^[dynamic]$T, items: []T) -> runtime.Allocator_Error {
-	if len(items) == 0 { return nil }
-	prev := len(xs^)
-	_, err := append(xs, ..items)
-	if err != nil || len(xs^) < prev + len(items) { return .Out_Of_Memory }
-	return nil
-}
-
 @(require_results)
-ref_only :: proc "contextless" (n: ^Node) -> bool {
-	return n.ref != nil &&
+ref_only :: proc "contextless" (n: ^Node, is_dynamic := false) -> bool {
+	has_ref := (n.dynamic_ref != nil && n.ref == nil) if is_dynamic else (n.ref != nil && n.dynamic_ref == nil)
+	return has_ref &&
 		n.kinds == EVERY_KIND &&
 		n.rules == {} &&
 		n.array < 0 &&
@@ -38,22 +20,27 @@ ref_only :: proc "contextless" (n: ^Node) -> bool {
 		len(n.one_of) == 0 &&
 		n.not == nil &&
 		n.cond == {} &&
-		n.dynamic_ref == nil &&
 		n.unevaluated_items == nil &&
-		n.unevaluated_properties == nil
+		n.unevaluated_properties == nil &&
+		!n.xsd_decimal &&
+		!n.xsd_nillable &&
+		n.xml_id_role == .None &&
+		!n.xsd_calendar &&
+		n.xsd_type_flags == {} &&
+		n.xsd_builtin == 0
 }
 
 @(require_results)
-ref_end :: proc "contextless" (d: ^Description, node: Node_Index) -> (Node_Index, int) {
+ref_end :: proc "contextless" (d: ^Description, node: Node_Index) -> Node_Index {
 	node := node
 	hops := 0
 	for ; node >= 0 && int(node) < len(d.nodes) && ref_only(&d.nodes[node]); hops += 1 {
-		if hops == len(d.nodes) { return NONE, 0 }
+		if hops == len(d.nodes) { return NONE }
 		r, ok := d.nodes[node].ref.?
 		if !ok { break }
 		node = r
 	}
-	return node, hops
+	return node
 }
 
 @(private = "file")
@@ -70,9 +57,9 @@ append_object_children :: proc(o: ^Object, out: ^[dynamic]Node_Index) -> runtime
 }
 
 node_children :: proc(d: ^Description, n: ^Node, out: ^[dynamic]Node_Index, in_place: bool) -> runtime.Allocator_Error {
-	push_many(out, n.all_of) or_return
-	push_many(out, n.any_of) or_return
-	push_many(out, n.one_of) or_return
+	push_many_checked(out, n.all_of) or_return
+	push_many_checked(out, n.any_of) or_return
+	push_many_checked(out, n.one_of) or_return
 	for x in ([?]Maybe(Node_Index){n.not, n.cond.test, n.cond.then, n.cond.other, n.ref, n.dynamic_ref}) {
 		if r, has := x.?; has && r != NONE { push_one(out, r) or_return }
 	}
@@ -92,7 +79,7 @@ node_children :: proc(d: ^Description, n: ^Node, out: ^[dynamic]Node_Index, in_p
 	}
 	if n.array >= 0 {
 		a := &d.arrays[n.array]
-		push_many(out, a.prefix) or_return
+		push_many_checked(out, a.prefix) or_return
 		if a.items != NONE { push_one(out, a.items) or_return }
 		if r, has := a.contains.?; has && r != NONE { push_one(out, r) or_return }
 	}
@@ -274,6 +261,52 @@ kinds_of :: proc "contextless" (d: ^Description, ids: []Node_Index) -> Kinds {
 	return k
 }
 
+@(private = "file", require_results)
+value_has_bytes :: proc "contextless" (v: Value) -> bool {
+	stack: [64]Value
+	sp := 1
+	stack[0] = v
+	for sp > 0 {
+		sp -= 1
+		cur := stack[sp]
+		#partial switch x in cur {
+		case Bytes:
+			return true
+		case []Value:
+			for elem in x {
+				if value_kind(elem) == .Bytes { return true }
+				#partial switch _ in elem {
+				case []Value, []Member_Value, Node_Ref:
+					if sp == len(stack) { return true }
+					stack[sp] = elem
+					sp += 1
+				}
+			}
+		case []Member_Value:
+			for m in x {
+				if value_kind(m.value) == .Bytes { return true }
+				#partial switch _ in m.value {
+				case []Value, []Member_Value, Node_Ref:
+					if sp == len(stack) { return true }
+					stack[sp] = m.value
+					sp += 1
+				}
+			}
+		case Node_Ref:
+			if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) { continue }
+			t := x.doc.nodes[x.node]
+			if t.kind == .Bytes { return true }
+			if t.kind == .Array || t.kind == .Object {
+				end := min(len(x.doc.nodes), int(x.node) + max(int(t.n), 1))
+				for i in int(x.node) + 1 ..< end {
+					if x.doc.nodes[i].kind == .Bytes { return true }
+				}
+			}
+		}
+	}
+	return false
+}
+
 // Whether any node in `d` constrains or enumerates binary `.Bytes` values.
 @(require_results)
 description_uses_bytes :: proc "contextless" (d: ^Description) -> bool {
@@ -281,10 +314,10 @@ description_uses_bytes :: proc "contextless" (d: ^Description) -> bool {
 		if .Bytes in n.kinds && n.kinds != EVERY_KIND { return true }
 		if n.has_enum {
 			for v in n.enum_of {
-				if value_kind(v) == .Bytes { return true }
+				if value_has_bytes(v) { return true }
 			}
 		}
-		if c, has := n.const_of.?; has && value_kind(c) == .Bytes { return true }
+		if n.const_of != nil && value_has_bytes(n.const_of) { return true }
 	}
 	return false
 }

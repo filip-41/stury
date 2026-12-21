@@ -1,6 +1,7 @@
 package bstury
 
 import "base:runtime"
+import "core:hash"
 import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 
@@ -20,8 +21,10 @@ Pending_Stream :: struct {
 
 @(private = "file")
 Encoded_Streams :: struct {
-	streams:        [13]Pending_Stream,
+	streams:        [10]Pending_Stream,
 	ns:             int,
+	origin_buf:     [24]u8,
+	tab_meta_buf:   [8]u8,
 	doc_flags:      u32,
 	doc_dups:       tape.Duplicates,
 	node_count:     u32,
@@ -68,37 +71,71 @@ doc_flags_from_tape :: proc "contextless" (f: tape.Doc_Flags) -> (out: u32) {
 	return
 }
 
-// Encodes all streams of one document and optionally compresses them, computing the exact block size
-// so the caller can write straight into its final buffer with zero intermediate doc-block copy.
+@(private = "file")
+compute_doc_meta :: #force_inline proc "contextless" (doc: ^tape.Document, opts: Save_Options) -> (doc_flags: u32, doc_dups: tape.Duplicates, origin_fid: tape.Format_Id) {
+	doc_flags = doc_flags_from_tape(doc.flags)
+	if .Namespace in doc.present {
+		doc_flags |= DOC_FLAG_NAMESPACED
+	}
+	origin_fid = opts.origin_format_id
+	if doc.format != nil {
+		doc_dups = doc.format.dups
+		if .Fold_Css    in doc.format.caps { doc_flags |= DOC_FLAG_FOLD_CSS }
+		if .Ext_Tags    in doc.format.caps { doc_flags |= DOC_FLAG_EXT_TAGS }
+		if .Plain_Exprs in doc.format.caps { doc_flags |= DOC_FLAG_PLAIN_EXPRS }
+		if origin_fid == 0 { origin_fid = doc.format.id }
+	} else {
+		doc_dups = .Last
+	}
+	return
+}
+
+@(private = "file")
+fill_doc_header :: #force_inline proc "contextless" (
+	dst: []u8,
+	doc_flags, node_count, fact_count, count_overflow: u32,
+	origin_fid: tape.Format_Id,
+	doc_dups: tape.Duplicates,
+	ns: u8,
+	arena_bytes: u64,
+	framing: Framing,
+) #no_bounds_check {
+	put_u32(dst, 4, doc_flags)
+	put_u32(dst, 8, node_count)
+	put_u32(dst, 12, fact_count)
+	put_u32(dst, 16, count_overflow)
+	put_u16(dst, 20, u16(origin_fid))
+	dst[22] = u8(doc_dups)
+	dst[23] = ns
+	put_u64(dst, 24, arena_bytes)
+	dst[32] = 0
+	dst[33] = u8(framing)
+	put_u32(dst, 0, hash.crc32(dst[4:]))
+}
+
+// Encodes all streams of one document into caller-owned `es` (keeps internal slice pointers into
+// `es.origin_buf` / `es.tab_meta_buf` valid with zero struct copies).
 @(private = "file")
 prepare_doc_streams :: proc(
+	es: ^Encoded_Streams,
 	doc: ^tape.Document,
 	opts: Save_Options,
 	allocator: runtime.Allocator,
-) -> (es: Encoded_Streams, err: Error) {
+	skip_tabular := false,
+) -> (err: Error) {
+	es^ = {}
 	if doc == nil || len(doc.nodes) == 0 {
-		return {}, ierr(.Bad_Data, "empty document")
+		return ierr(.Bad_Data, "empty document")
 	}
 	if doc.partial != nil {
-		return {}, ierr(.Bad_Data, "partial document cannot be saved")
+		return ierr(.Bad_Data, "partial document cannot be saved")
 	}
 	es.allocator = allocator
 	defer if err.kind != .None {
-		encoded_streams_destroy(&es)
+		encoded_streams_destroy(es)
 	}
 
-	es.doc_flags = doc_flags_from_tape(doc.flags)
-	if .Namespace in doc.present {
-		es.doc_flags |= DOC_FLAG_NAMESPACED
-	}
-	if doc.format != nil {
-		es.doc_dups = doc.format.dups
-		if .Fold_Css    in doc.format.caps { es.doc_flags |= DOC_FLAG_FOLD_CSS }
-		if .Ext_Tags    in doc.format.caps { es.doc_flags |= DOC_FLAG_EXT_TAGS }
-		if .Plain_Exprs in doc.format.caps { es.doc_flags |= DOC_FLAG_PLAIN_EXPRS }
-	} else {
-		es.doc_dups = .Last
-	}
+	es.doc_flags, es.doc_dups, es.origin_fid = compute_doc_meta(doc, opts)
 	node_remap: []u32
 
 	push_stream :: proc(es: ^Encoded_Streams, ps: Pending_Stream) {
@@ -108,32 +145,33 @@ prepare_doc_streams :: proc(
 
 	// Choose columnar tabular encoding for uniform flat tables, else general tree bytecode.
 	used_tabular := false
-	if plan, ok := can_encode_tabular(doc); ok {
-		var_tab, not_tab, terr := encode_tabular_document(doc, plan, opts, allocator)
-		if terr.kind != .None {
-			return {}, terr
-		}
-		if !not_tab {
-			used_tabular = true
-			es.tab_out = var_tab
-			es.have_tab = true
-			es.doc_flags |= DOC_FLAG_TABULAR
-			if es.tab_out.has_dates     { es.doc_flags |= DOC_FLAG_DATES }
-			if es.tab_out.has_templates { es.doc_flags |= DOC_FLAG_TEMPLATES }
-			es.node_count = u32(len(doc.nodes))
-			es.count_overflow = es.tab_out.count_overflow
-			es.arena_bytes = es.tab_out.arena_bytes
-			push_stream(&es, Pending_Stream {
-				kind = .Tabular,
-				raw  = es.tab_out.payload[:es.tab_out.payload_len],
-			})
+	if !skip_tabular {
+		if plan, ok := can_encode_tabular(doc); ok {
+			var_tab, not_tab, terr := encode_tabular_document(doc, plan, opts, allocator)
+			if terr.kind != .None {
+				return terr
+			}
+			if !not_tab {
+				used_tabular = true
+				es.tab_out = var_tab
+				es.have_tab = true
+				if es.tab_out.has_dates     { es.doc_flags |= DOC_FLAG_DATES }
+				if es.tab_out.has_templates { es.doc_flags |= DOC_FLAG_TEMPLATES }
+				es.node_count = u32(len(doc.nodes))
+				es.count_overflow = es.tab_out.count_overflow
+				es.arena_bytes = es.tab_out.arena_bytes
+				push_stream(es, Pending_Stream {
+					kind = .Tabular,
+					raw  = es.tab_out.payload[:es.tab_out.payload_len],
+				})
+			}
 		}
 	}
 
 	if !used_tabular {
 		var_tb, terr := encode_tree_document(doc, opts, allocator)
 		if terr.kind != .None {
-			return {}, terr
+			return terr
 		}
 		es.tb = var_tb
 		es.have_tb = true
@@ -144,12 +182,19 @@ prepare_doc_streams :: proc(
 		node_remap = es.tb.node_remap
 
 		if len(es.tb.dict.spans) > 0 {
-			dict_buf := make([dynamic]u8, 0, len(es.tb.dict.bytes) + len(es.tb.dict.spans) * 2 + 4, allocator)
+			dcap := u64(len(es.tb.dict.bytes)) + u64(len(es.tb.dict.spans)) * 2 + 4
+			if dcap > u64(max(int)) {
+				return limit_err(.Memory, "dict encode exceeds int")
+			}
+			dict_buf, derr := make([dynamic]u8, 0, int(dcap), allocator)
+			if derr != nil {
+				return ierr(.Out_Of_Memory, "dict encode")
+			}
 			if !dict_encode(&es.tb.dict, &dict_buf) {
 				delete(dict_buf)
-				return {}, ierr(.Out_Of_Memory, "dict encode")
+				return ierr(.Out_Of_Memory, "dict encode")
 			}
-			push_stream(&es, Pending_Stream {
+			push_stream(es, Pending_Stream {
 				kind      = .Dict,
 				raw       = dict_buf[:],
 				owned_raw = true,
@@ -157,54 +202,48 @@ prepare_doc_streams :: proc(
 			es.arena_bytes += u64(len(es.tb.dict.bytes))
 		}
 		if len(es.tb.strings) > 0 {
-			push_stream(&es, Pending_Stream {
+			push_stream(es, Pending_Stream {
 				kind = .Strings,
 				raw  = es.tb.strings[:],
 			})
 			es.arena_bytes += u64(len(es.tb.strings))
 		}
 		if len(es.tb.bytes) > 0 {
-			push_stream(&es, Pending_Stream {
+			push_stream(es, Pending_Stream {
 				kind = .Bytes,
 				raw  = es.tb.bytes[:],
 			})
 			es.arena_bytes += u64(len(es.tb.bytes))
 		}
 		if len(es.tb.nums) > 0 {
-			push_stream(&es, Pending_Stream {
+			push_stream(es, Pending_Stream {
 				kind = .Nums,
 				raw  = es.tb.nums[:],
 			})
 			es.arena_bytes = pad8(es.arena_bytes) + u64(len(es.tb.nums))
 		}
-		push_stream(&es, Pending_Stream {
+		push_stream(es, Pending_Stream {
 			kind = .Tree,
 			raw  = es.tb.tree[:],
 		})
-		if te := doc_tabular_ext(doc); te != nil {
-			if tm_buf, tmerr := encode_tabular_meta_stream(te, allocator); tmerr.kind != .None {
-				return {}, tmerr
-			} else if len(tm_buf) > 0 {
-				push_stream(&es, Pending_Stream {
-					kind        = .Tabular_Meta,
-					raw         = tm_buf[:],
-					owned_raw   = true,
-					no_compress = true,
-				})
-			}
+		if te := doc_tabular_ext(doc); te != nil && encode_tabular_meta_stream(te, &es.tab_meta_buf) {
+			push_stream(es, Pending_Stream {
+				kind        = .Tabular_Meta,
+				raw         = es.tab_meta_buf[:],
+				no_compress = true,
+			})
 		}
 	}
 
 	// Facts stream.
 	facts_out, ferr := encode_facts_stream(doc, opts, node_remap, allocator)
 	if ferr.kind != .None {
-		return {}, ferr
+		return ferr
 	}
 	if facts_out.fact_count > 0 {
-		es.doc_flags |= DOC_FLAG_HAS_FACTS
 		es.fact_count = facts_out.fact_count
 		es.arena_bytes += facts_out.arena_bytes
-		push_stream(&es, Pending_Stream {
+		push_stream(es, Pending_Stream {
 			kind      = .Facts,
 			raw       = facts_out.payload[:],
 			owned_raw = true,
@@ -218,10 +257,10 @@ prepare_doc_streams :: proc(
 	if m := doc_markup_ext(doc); m != nil {
 		ns_buf, nserr := encode_markup_ns_stream(m, allocator)
 		if nserr.kind != .None {
-			return {}, nserr
+			return nserr
 		}
 		if len(ns_buf) > 0 {
-			push_stream(&es, Pending_Stream {
+			push_stream(es, Pending_Stream {
 				kind      = .Markup_Ns,
 				raw       = ns_buf[:],
 				owned_raw = true,
@@ -233,10 +272,10 @@ prepare_doc_streams :: proc(
 	if doc.ext != nil && (len(doc.ext.sheet.meta) > 0 || (opts.preserve_archive && len(doc.ext.sheet.archive) > 0)) {
 		sh_buf, has_arch, sherr := encode_sheet_stream(doc.ext.sheet, opts.preserve_archive, allocator)
 		if sherr.kind != .None {
-			return {}, sherr
+			return sherr
 		}
 		if len(sh_buf) > 0 {
-			push_stream(&es, Pending_Stream {
+			push_stream(es, Pending_Stream {
 				kind        = .Sheet,
 				raw         = sh_buf[:],
 				owned_raw   = true,
@@ -245,26 +284,13 @@ prepare_doc_streams :: proc(
 		}
 	}
 
-	// Optional verbatim raw source bytes.
-	if opts.preserve_source && len(doc.src) > 0 {
-		push_stream(&es, Pending_Stream {
-			kind = .Raw_Source,
-			raw  = doc.src,
-		})
-	}
-
 	// Optional non-zero Origin.
-	if doc.ext != nil && doc.ext.origin != {} {
-		if orig_buf, oerr := encode_origin_stream(doc.ext.origin, allocator); oerr.kind != .None {
-			return {}, oerr
-		} else if len(orig_buf) > 0 {
-			push_stream(&es, Pending_Stream {
-				kind        = .Origin,
-				raw         = orig_buf[:],
-				owned_raw   = true,
-				no_compress = true,
-			})
-		}
+	if doc.ext != nil && encode_origin_stream(doc.ext.origin, &es.origin_buf) {
+		push_stream(es, Pending_Stream {
+			kind        = .Origin,
+			raw         = es.origin_buf[:],
+			no_compress = true,
+		})
 	}
 
 	// Adaptive per-stream zstd compression: skips tiny streams (< 48 B), ZIP archives, and incompressible payloads.
@@ -276,9 +302,9 @@ prepare_doc_streams :: proc(
 			if cerr != .None {
 				if len(comp) > 0 { delete(comp, allocator) }
 				if cerr == .Out_Of_Memory {
-					return {}, ierr(.Out_Of_Memory, "zstd compress")
+					return ierr(.Out_Of_Memory, "zstd compress")
 				}
-				return {}, ierr(.Compress_Failed, "zstd compress")
+				return ierr(.Compress_Failed, "zstd compress")
 			}
 			if len(comp) < len(s.raw) {
 				s.stored = comp
@@ -302,16 +328,11 @@ prepare_doc_streams :: proc(
 		blk_size = pad8(blk_size + u64(len(es.streams[i].stored)))
 	}
 	es.block_size = blk_size
-	if opts.origin_format_id != 0 {
-		es.origin_fid = opts.origin_format_id
-	} else if doc.format != nil {
-		es.origin_fid = doc.format.id
-	}
-	return es, {}
+	return {}
 }
 
 // Writes `es` directly into `dst` (exact slice `file[blk_off : blk_off + es.block_size]`), zeroing
-// ONLY headers and 0..7 B alignment pad gaps, then computing the block CRC-32C in place.
+// ONLY headers and 0..7 B alignment pad gaps, then computing the block CRC-32 in place.
 @(private = "file")
 write_doc_block_into :: proc(dst: []u8, es: ^Encoded_Streams, framing: Framing) #no_bounds_check {
 	table_end := u64(DOC_HEADER_SIZE) + u64(es.ns) * STREAM_ENTRY_SIZE
@@ -337,18 +358,7 @@ write_doc_block_into :: proc(dst: []u8, es: ^Encoded_Streams, framing: Framing) 
 		cur = next
 	}
 
-	// Fill 64 B Document Header (`dst[0..4)` is CRC-32C over `dst[4:]`).
-	put_u32(dst, 4, es.doc_flags)
-	put_u32(dst, 8, es.node_count)
-	put_u32(dst, 12, es.fact_count)
-	put_u32(dst, 16, es.count_overflow)
-	put_u16(dst, 20, u16(es.origin_fid))
-	dst[22] = u8(es.doc_dups)
-	dst[23] = u8(es.ns)
-	put_u64(dst, 24, es.arena_bytes)
-	dst[32] = 0
-	dst[33] = u8(framing)
-	put_u32(dst, 0, crc32c(dst[4:]))
+	fill_doc_header(dst, es.doc_flags, es.node_count, es.fact_count, es.count_overflow, es.origin_fid, es.doc_dups, u8(es.ns), es.arena_bytes, framing)
 }
 
 @(private = "file")
@@ -356,15 +366,14 @@ write_file_header :: proc(file: []u8, doc_count: u32, total: u64, origin_fid: ta
 	runtime.mem_zero(raw_data(file), FILE_HEADER_SIZE)
 	copy(file[0:MAGIC_SIZE], transmute([]u8)string(MAGIC))
 	put_u16(file, 8, WIRE_VERSION)
-	flags := FILE_FLAG_ZSTD if any_zstd else u16(0)
-	put_u16(file, 10, flags)
+	put_u16(file, 10, 0) // reserved
 	put_u32(file, 12, doc_count)
 	put_u64(file, 16, total)
 	put_u16(file, 24, u16(origin_fid))
 	file[26] = u8(framing)
 	file[27] = u8(Compression.Zstd) if any_zstd else u8(Compression.None)
 	put_u32(file, 28, 0)
-	put_u32(file, 28, crc32c(file[:FILE_HEADER_SIZE]))
+	put_u32(file, 28, hash.crc32(file[:FILE_HEADER_SIZE]))
 }
 
 // Saves a single `tape.Document` as a self-contained `.bstury` binary container.
@@ -378,14 +387,18 @@ save_document :: proc(
 	if doc == nil {
 		return nil, ierr(.Bad_Option, "nil document")
 	}
+	if opts.origin_framing > .Concatenated || opts.compression > .Zstd {
+		return nil, ierr(.Bad_Option, "invalid save option enum")
+	}
 
 	// Zero-copy fast path for single-document uncompressed uniform tables with no trailing metadata streams:
 	// writes `STREAM_TABULAR` directly at byte offset 168 of the final file buffer (0 intermediate copy).
+	tried_tabular := false
 	if opts.compression == .None && doc.partial == nil && len(doc.nodes) > 0 &&
 	   len(doc.facts) == 0 && !(opts.preserve_styles && .Styles in doc.flags) &&
-	   !(opts.preserve_source && len(doc.src) > 0) &&
 	   (doc.ext == nil || (len(doc.ext.sheet.meta) == 0 && !(opts.preserve_archive && len(doc.ext.sheet.archive) > 0) && doc.ext.origin == {})) {
 		if plan, ok := can_encode_tabular(doc); ok {
+			tried_tabular = true
 			BLK_OFF :: 80 // FILE_HEADER_SIZE (64) + DOC_DIR_ENTRY_SIZE (16)
 			HDR_LEN :: DOC_HEADER_SIZE + STREAM_ENTRY_SIZE // 88 (already 8-byte aligned)
 			PREFIX  :: BLK_OFF + HDR_LEN // 168
@@ -397,19 +410,9 @@ save_document :: proc(
 				file := tab_out.payload
 				total := u64(len(file))
 				blk_size := total - BLK_OFF
-				doc_flags := doc_flags_from_tape(doc.flags) | DOC_FLAG_TABULAR
-				if .Namespace in doc.present { doc_flags |= DOC_FLAG_NAMESPACED }
-				if tab_out.has_dates         { doc_flags |= DOC_FLAG_DATES }
-				if tab_out.has_templates     { doc_flags |= DOC_FLAG_TEMPLATES }
-				doc_dups := tape.Duplicates.Last
-				origin_fid := opts.origin_format_id
-				if doc.format != nil {
-					doc_dups = doc.format.dups
-					if .Fold_Css    in doc.format.caps { doc_flags |= DOC_FLAG_FOLD_CSS }
-					if .Ext_Tags    in doc.format.caps { doc_flags |= DOC_FLAG_EXT_TAGS }
-					if .Plain_Exprs in doc.format.caps { doc_flags |= DOC_FLAG_PLAIN_EXPRS }
-					if origin_fid == 0 { origin_fid = doc.format.id }
-				}
+				doc_flags, doc_dups, origin_fid := compute_doc_meta(doc, opts)
+				if tab_out.has_dates     { doc_flags |= DOC_FLAG_DATES }
+				if tab_out.has_templates { doc_flags |= DOC_FLAG_TEMPLATES }
 
 				put_u64(file, FILE_HEADER_SIZE + 0, BLK_OFF)
 				put_u64(file, FILE_HEADER_SIZE + 8, blk_size)
@@ -420,18 +423,7 @@ save_document :: proc(
 				dst[DOC_HEADER_SIZE + 1] = u8(Compression.None)
 				put_u64(dst, DOC_HEADER_SIZE + 8, u64(tab_out.payload_len))
 				put_u64(dst, DOC_HEADER_SIZE + 16, u64(tab_out.payload_len))
-
-				put_u32(dst, 4, doc_flags)
-				put_u32(dst, 8, u32(len(doc.nodes)))
-				put_u32(dst, 12, 0)
-				put_u32(dst, 16, tab_out.count_overflow)
-				put_u16(dst, 20, u16(origin_fid))
-				dst[22] = u8(doc_dups)
-				dst[23] = 1
-				put_u64(dst, 24, pad8(tab_out.arena_bytes))
-				dst[32] = 0
-				dst[33] = u8(opts.origin_framing)
-				put_u32(dst, 0, crc32c(dst[4:]))
+				fill_doc_header(dst, doc_flags, u32(len(doc.nodes)), 0, tab_out.count_overflow, origin_fid, doc_dups, 1, pad8(tab_out.arena_bytes), opts.origin_framing)
 
 				write_file_header(file, 1, total, origin_fid, opts.origin_framing, false)
 				return file, {}
@@ -439,8 +431,8 @@ save_document :: proc(
 		}
 	}
 
-	es, perr := prepare_doc_streams(doc, opts, allocator)
-	if perr.kind != .None {
+	es: Encoded_Streams
+	if perr := prepare_doc_streams(&es, doc, opts, allocator, skip_tabular = tried_tabular); perr.kind != .None {
 		return nil, perr
 	}
 	defer encoded_streams_destroy(&es)
@@ -475,12 +467,14 @@ save_documents :: proc(
 	if len(docs) == 0 {
 		return nil, ierr(.Bad_Option, "empty document slice")
 	}
+	if opts.origin_framing > .Concatenated || opts.compression > .Zstd {
+		return nil, ierr(.Bad_Option, "invalid save option enum")
+	}
 	if len(docs) == 1 {
-		d := docs[0]
-		return save_document(&d, opts, allocator)
+		return save_document(&docs[0], opts, allocator)
 	}
 	if u64(len(docs)) > u64(max(u32)) {
-		return nil, ierr(.Limit, "too many documents")
+		return nil, limit_err(.Nodes, "too many documents")
 	}
 
 	blocks, berr := make([][]u8, len(docs), allocator)
@@ -499,10 +493,9 @@ save_documents :: proc(
 	dir_end := u64(FILE_HEADER_SIZE) + u64(len(docs)) * DOC_DIR_ENTRY_SIZE
 	total := pad8(dir_end)
 
+	es: Encoded_Streams
 	for i in 0 ..< len(docs) {
-		d := docs[i]
-		es, perr := prepare_doc_streams(&d, opts, allocator)
-		if perr.kind != .None {
+		if perr := prepare_doc_streams(&es, &docs[i], opts, allocator); perr.kind != .None {
 			return nil, perr
 		}
 		if i == 0 {
@@ -510,6 +503,10 @@ save_documents :: proc(
 		}
 		if es.any_zstd {
 			any_zstd = true
+		}
+		if es.block_size > u64(max(int)) || total > u64(max(int)) - pad8(es.block_size) {
+			encoded_streams_destroy(&es)
+			return nil, limit_err(.Memory, "file exceeds int")
 		}
 		blk, aerr := tape.alloc_exact(int(es.block_size), 8, allocator)
 		if aerr != nil {
@@ -519,9 +516,6 @@ save_documents :: proc(
 		write_doc_block_into(blk, &es, opts.origin_framing)
 		encoded_streams_destroy(&es)
 		blocks[i] = blk
-		if total > u64(max(int)) - pad8(u64(len(blk))) {
-			return nil, ierr(.Limit, "file exceeds int")
-		}
 		total = pad8(total + u64(len(blk)))
 	}
 
@@ -529,20 +523,21 @@ save_documents :: proc(
 	if ferr != nil {
 		return nil, ierr(.Out_Of_Memory, "file buffer")
 	}
-
+	if pad8(dir_end) > dir_end {
+		runtime.mem_zero(raw_data(file)[int(dir_end):], int(pad8(dir_end) - dir_end))
+	}
 	cur := pad8(dir_end)
 	for b, i in blocks {
-		copy(file[int(cur):], b)
 		entry_at := FILE_HEADER_SIZE + i * DOC_DIR_ENTRY_SIZE
 		put_u64(file, entry_at + 0, cur)
 		put_u64(file, entry_at + 8, u64(len(b)))
+		copy(file[int(cur):], b)
 		next := pad8(cur + u64(len(b)))
 		if next > cur + u64(len(b)) {
-			runtime.mem_zero(raw_data(file)[int(cur) + len(b):], int(next - (cur + u64(len(b)))))
+			runtime.mem_zero(raw_data(file)[int(cur) + len(b):], int(next - cur - u64(len(b))))
 		}
 		cur = next
 	}
-
 	write_file_header(file, u32(len(docs)), total, first_fid, opts.origin_framing, any_zstd)
 	return file, {}
 }

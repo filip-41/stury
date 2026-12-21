@@ -7,6 +7,7 @@ import base_sort "stury:lib/base/sort"
 import "stury:lib/base/spell"
 import "core:strings"
 import "stury:engine"
+import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/model"
@@ -420,7 +421,8 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		defer strings.builder_destroy(&ptr_sb)
 		for ch in res.changes {
 			strings.builder_reset(&ptr_sb)
-			ptr := steps_to_rfc6901_ptr(&ptr_sb, ch.path)
+			_ = tape.append_pointer(&ptr_sb.buf, ch.path)
+			ptr := strings.to_string(ptr_sb)
 			if !model.redact_pointer_matches(ptr, o.diff_ignore_paths[:]) {
 				append(&filtered_changes, ch)
 			}
@@ -433,12 +435,6 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		return report_stdout_error(stderr_w, osink.io_err)
 	}
 	return EXIT_FALSY if len(changes) > 0 else EXIT_OK
-}
-
-@(private, optimization_mode = "favor_size")
-steps_to_rfc6901_ptr :: proc(sb: ^strings.Builder, steps: []tape.Step) -> string {
-	_ = tape.append_pointer(&sb.buf, steps)
-	return strings.to_string(sb^)
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -501,13 +497,11 @@ FACT_STEP_NAMES := #partial [tape.Fact_Kind]string{
 }
 
 @(private = "file", optimization_mode = "favor_size")
-collect_sorted_node_attrs :: proc(doc: ^tape.Document, node: tape.Node_Index, dec_buf: ^[dynamic]u8, alloc: runtime.Allocator) -> [dynamic]tape.Attr_KV {
-	if doc == nil || node == tape.NO_NODE || len(doc.facts) == 0 { return nil }
-	out, _ := tape.collect_doc_attrs(doc, node, dec_buf, alloc)
-	base_sort.by(out[:], proc(a, b: tape.Attr_KV) -> bool {
-		return a.name < b.name if a.name != b.name else a.val < b.val
-	})
-	return out
+collect_sorted_node_attrs :: proc(doc: ^tape.Document, node: tape.Node_Index, dec_buf: ^[dynamic]u8, alloc: runtime.Allocator) -> (out: [dynamic]markup.Attr_KV, err: runtime.Allocator_Error) {
+	if doc == nil || node == tape.NO_NODE || len(doc.facts) == 0 { return nil, nil }
+	out = markup.collect_doc_attrs(doc, node, dec_buf, alloc) or_return
+	base_sort.by(out[:], markup.less_attr)
+	return out, nil
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -655,10 +649,12 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 			write_diff_change_json(&sb, doc_a, doc_b, c, ot, nt, inferred_a, inferred_b)
 			strings.write_byte(&sb, '\n')
 		} else if c.op == .Fact && c.fact_kind == .Attribute {
-			old_attrs := collect_sorted_node_attrs(doc_a, c.old_node, &dec_buf, alloc)
-			defer tape.destroy_attr_kvs(&old_attrs, alloc)
-			new_attrs := collect_sorted_node_attrs(doc_b, c.new_node, &dec_buf, alloc)
-			defer tape.destroy_attr_kvs(&new_attrs, alloc)
+			old_attrs, oaerr := collect_sorted_node_attrs(doc_a, c.old_node, &dec_buf, alloc)
+			if oaerr != nil { return false }
+			defer markup.destroy_attr_kvs(&old_attrs, alloc)
+			new_attrs, naerr := collect_sorted_node_attrs(doc_b, c.new_node, &dec_buf, alloc)
+			if naerr != nil { return false }
+			defer markup.destroy_attr_kvs(&new_attrs, alloc)
 			ia, ib := 0, 0
 			for ia < len(old_attrs) || ib < len(new_attrs) {
 				if ia < len(old_attrs) && ib < len(new_attrs) && old_attrs[ia].name == new_attrs[ib].name {

@@ -120,26 +120,26 @@ records_reads_of :: #force_inline proc "contextless" ($S: Spec, $LAX: bool) -> R
 
 // Reads the next records of `r` and judges each, as `validate` judges its bytes alone, keeping in `out` those that do
 // not read. Returns how many it filled, and fewer than `len(out)` once the records have ended, when `err` says why, nil
-// at the text's end. Only a record nesting past `WALK_LEVELS` allocates, for its open levels. Needs `READ_STACK` bytes
+// at the text's end. Only a record nesting past `WALK_LEVELS` allocates, for its open levels. Needs `hook.READ_STACK` bytes
 // of stack and faults on a thread with less.
 @(require_results)
 records_validate :: #force_inline proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
 	if r.validate_as == nil {
 		return 0
 	}
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	return r.validate_as(r, out, allocator)
 }
 
 // Reads the next records of `r` into `out`, with every offset from the text's first byte. Returns how many it filled,
-// at most `len(out)`, and fewer once the records have ended. Needs `READ_STACK` bytes of stack and faults on a thread
+// at most `len(out)`, and fewer once the records have ended. Needs `hook.READ_STACK` bytes of stack and faults on a thread
 // with less.
 @(require_results)
 records_next :: #force_inline proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
 	if r.next_as == nil {
 		return 0
 	}
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	return r.next_as(r, out, allocator)
 }
 
@@ -148,14 +148,14 @@ records_next :: #force_inline proc(r: ^Records, out: []tape.Record, allocator :=
 // slices, and fewer once the records have ended. Each document's nodes point into the text, and the documents are in the
 // records' block, valid until the next call or `tape.destroy_records`, as `tape.Record_Block` says, so the memory the
 // records hold is bounded by the slices a call is given. Under `.Elements` and `.Members` the walk reads each value to
-// its end whatever `read.stop_early` says, as the next starts there. Needs `READ_STACK` bytes of stack and faults on a
+// its end whatever `read.stop_early` says, as the next starts there. Needs `hook.READ_STACK` bytes of stack and faults on a
 // thread with less.
 @(require_results)
 records_scan :: #force_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read := tape.Read_Options{}, allocator := context.allocator) -> (n: int) {
 	if r.scan_as == nil {
 		return 0
 	}
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	return r.scan_as(r, demand, out, docs, read, allocator)
 }
 
@@ -287,12 +287,12 @@ record_first :: #force_inline proc(r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo, 
 		none_regs: hook.Regs
 		end = record_walk(r, plain, lo, base[n:], depth, &none, &none_regs, allocator, ctx, false, hook.no_hook, 0)
 	}
-	if r.framing == .Concatenated && u8(end) == 0 && !(window_more(r) && u64(end) >> 16 == n) {
+	if r.framing == .Concatenated && u8(end) == 0 && !(tape.window_more(r) && u64(end) >> 16 == n) {
 		if concat_runs_on(r.src, lo, u64(end) >> 16, S) {
 			end = hook.walk_result(u64(end) >> 16, u8(tape.Fault_Kind.Bad_Char), u8(Detail.Trailing))
 		}
 	}
-	if u8(end) != 0 || window_more(r) && u64(end) >> 16 == n {
+	if u8(end) != 0 || tape.window_more(r) && u64(end) >> 16 == n {
 		when LAX {
 			w.steps[0] = left
 		}
@@ -421,7 +421,7 @@ records_skip_proc :: proc(base_r: ^tape.Records) -> (bad: tape.Bad_Record, ok: b
 	}
 	if next == 0 {
 		next = n
-		if window_more(r) {
+		if tape.window_more(r) {
 			r.skip_line = true
 		}
 	}
@@ -433,7 +433,7 @@ records_skip_proc :: proc(base_r: ^tape.Records) -> (bad: tape.Bad_Record, ok: b
 		hi -= 1
 	}
 	bad = {lo = lo, hi = hi, err = r.err, text = src[lo:hi]}
-	r.err, r.pos, r.at = nil, next, .Open if next < n || window_more(r) else .Done
+	r.err, r.pos, r.at = nil, next, .Open if next < n || tape.window_more(r) else .Done
 	return bad, true
 }
 

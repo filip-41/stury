@@ -18,8 +18,6 @@ STATE_TIER :: kernel.Tier(0)
 STATE_FEATURES :: kernel.FEATURES[STATE_TIER]
 
 // Stack headroom probed on each XML read entry (frames: 512 * 24 B = 12 KiB, plus builder/scanner stack frames).
-@(private)
-READ_STACK :: 48 * 1024
 
 // Open elements a read keeps in its frame. A deeper text moves them to memory from the read's allocator, so a
 // `validate` within this depth allocates nothing past what a DTD or a namespace declaration needs.

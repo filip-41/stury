@@ -177,35 +177,25 @@ test_array_key_constraints :: proc(t: ^testing.T) {
 		// Omitted key columns do not collide.
 		{`[{"name":"Ada"},{"name":"Bob"}]`, true, ""},
 	}
+	expect_key_result :: proc(t: ^testing.T, label, text: string, r: ^check.Result, valid: bool, kw: string) {
+		testing.expectf(t, r.valid == valid, "%s %s: valid=%v want %v", label, text, r.valid, valid)
+		if !valid {
+			testing.expect_value(t, r.err.kind, check.Error_Kind.Not_Unique)
+			testing.expect_value(t, r.err.keyword, kw)
+		}
+		check.result_destroy(r)
+	}
 	for c in cases {
 		rs := mock.check_text(c.text, &plan)
-		testing.expectf(t, rs.valid == c.valid, "stream %s: valid=%v want %v", c.text, rs.valid, c.valid)
-		if !c.valid {
-			testing.expect_value(t, rs.err.kind, check.Error_Kind.Not_Unique)
-			testing.expect_value(t, rs.err.keyword, c.kw)
-		}
-		check.result_destroy(&rs)
-
+		expect_key_result(t, "stream", c.text, &rs, c.valid, c.kw)
 		doc, derr := mock.build_text(c.text)
 		testing.expect_value(t, derr, tape.Error{})
 		rd := check.check_document(&doc, &plan)
-		testing.expectf(t, rd.valid == c.valid, "doc %s: valid=%v want %v", c.text, rd.valid, c.valid)
-		if !c.valid {
-			testing.expect_value(t, rd.err.kind, check.Error_Kind.Not_Unique)
-			testing.expect_value(t, rd.err.keyword, c.kw)
-		}
-		check.result_destroy(&rd)
-
-		// Programmatic value parity via cloned value from doc (no Node_Ref!).
+		expect_key_result(t, "doc", c.text, &rd, c.valid, c.kw)
 		val, verr := rules.clone_value(rules.Node_Ref{doc = &doc, node = tape.ROOT})
 		testing.expect_value(t, verr, nil)
 		rv := check.check_value(val, &plan)
-		testing.expectf(t, rv.valid == c.valid, "value %s: valid=%v want %v", c.text, rv.valid, c.valid)
-		if !c.valid {
-			testing.expect_value(t, rv.err.kind, check.Error_Kind.Not_Unique)
-			testing.expect_value(t, rv.err.keyword, c.kw)
-		}
-		check.result_destroy(&rv)
+		expect_key_result(t, "value", c.text, &rv, c.valid, c.kw)
 		rules.value_destroy(&val)
 		tape.destroy(&doc)
 	}
@@ -340,6 +330,39 @@ test_check_value_names_honors_dups_policy :: proc(t: ^testing.T) {
 			testing.expectf(t, !r_bad.valid && len(sv.entries) == 1, "with_own=%v pol=%v valid=%v entries=%d", with_own, pol, r_bad.valid, len(sv.entries))
 		}
 	}
+	// G165-F01: `.Group` duplicate primaryKey scans forward in `check_value`, matching `check_document`.
+	{
+		bp := mock.db_init()
+		pk_cols := [1]string{"id"}
+		row_n := mock.db_node(&bp, mock.db_object(&bp, {additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+		arr := mock.make_node({.Array})
+		arr.array = mock.db_arr(&bp, rules.Array{items = row_n, keys = slice.clone([]rules.Key_Constraint{{members = slice.clone(pk_cols[:]), primary = true}})})
+		bp.d.root = mock.db_node(&bp, arr)
+		pp := mock.db_compile(t, &bp); defer check.plan_destroy(&pp)
+		r0 := [2]rules.Member_Value{{key = "id", value = i64(1)}, {key = "id", value = i64(2)}}
+		r1 := [1]rules.Member_Value{{key = "id", value = i64(1)}}
+		rows := [2]rules.Value{r0[:], r1[:]}
+		rv := check.check_value(rows[:], &pp, {dups = .Group}); defer check.result_destroy(&rv)
+		testing.expect(t, !rv.valid && rv.err.kind == .Not_Unique)
+	}
+	// R1-C9: `.All` containing `.Own` emits 1 `.Duplicate_Key` under `.Refuse` (no double emit).
+	{
+		ba := mock.db_init()
+		own_n := mock.db_node(&ba, mock.db_object(&ba, {additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+		all_n := mock.make_node(rules.EVERY_KIND)
+		all_n.all_of = mock.db_ids(&ba, own_n)
+		arm1 := mock.db_node(&ba, mock.make_node({.String}, {min_length = 2}))
+		arm2 := mock.db_node(&ba, mock.make_node({.String}, {pattern = "^z"}))
+		hk := mock.make_node(rules.EVERY_KIND); hk.any_of = mock.db_ids(&ba, arm1, arm2)
+		root := mock.db_object(&ba, {additional = rules.NONE, keys = mock.db_node(&ba, hk)}, kinds = rules.EVERY_KIND)
+		root.all_of = mock.db_ids(&ba, mock.db_node(&ba, all_n))
+		ba.d.root = mock.db_node(&ba, root)
+		pa := mock.db_compile(t, &ba); defer check.plan_destroy(&pa)
+		sa: check.Sink; check.sink_init(&sa); defer check.sink_destroy(&sa)
+		ra := check.check_value(rules.Value(ok_members[:]), &pa, {dups = .Refuse}, &sa); defer check.result_destroy(&ra)
+		dups := 0; for e in sa.entries { if e.kind == .Duplicate_Key { dups += 1 } }
+		testing.expectf(t, !ra.valid && dups == 1, "R1-C9: expected 1 Duplicate_Key, got %d", dups)
+	}
 }
 
 // `check_value` disjoint-kind redirect reports `"oneOf"` (not hardcoded `"anyOf"`).
@@ -379,29 +402,23 @@ test_check_value_numeric_wrong_kind_with_enum :: proc(t: ^testing.T) {
 	plan := mock.db_compile(t, &b)
 	defer check.plan_destroy(&plan)
 
-	in_enum := [?]rules.Value{i64(1), u64(1), f64(1.0), rules.Number_Text{text = "1"}}
-	for val in in_enum {
+	Case :: struct { val: rules.Value, want_len: int }
+	cases := [?]Case{
+		{i64(1), 1}, {u64(1), 1}, {f64(1.0), 1}, {rules.Number_Text{text = "1"}, 1},
+		{rules.Number_Text{text = "01"}, 1}, // R1-C2: non-canonical text normalizes before enum_has
+		{i64(2), 2}, {u64(2), 2}, {f64(2.5), 2}, {rules.Number_Text{text = "2"}, 2},
+	}
+	for c in cases {
 		s: check.Sink
 		check.sink_init(&s)
 		defer check.sink_destroy(&s)
-		r := check.check_value(val, &plan, {}, &s)
+		r := check.check_value(c.val, &plan, {}, &s)
 		defer check.result_destroy(&r)
-		testing.expect(t, !r.valid, "expected Wrong_Kind")
-		testing.expect_value(t, len(s.entries), 1)
-		if len(s.entries) == 1 {
+		testing.expect(t, !r.valid)
+		testing.expect_value(t, len(s.entries), c.want_len)
+		if c.want_len == 1 && len(s.entries) == 1 {
 			testing.expect_value(t, s.entries[0].kind, check.Error_Kind.Wrong_Kind)
 		}
-	}
-
-	out_enum := [?]rules.Value{i64(2), u64(2), f64(2.5), rules.Number_Text{text = "2"}}
-	for val in out_enum {
-		s: check.Sink
-		check.sink_init(&s)
-		defer check.sink_destroy(&s)
-		r := check.check_value(val, &plan, {}, &s)
-		defer check.result_destroy(&r)
-		testing.expect(t, !r.valid, "expected Wrong_Kind + Not_A_Member")
-		testing.expect_value(t, len(s.entries), 2)
 	}
 }
 

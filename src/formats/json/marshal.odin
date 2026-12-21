@@ -191,8 +191,26 @@ marshal_mode :: #force_no_inline proc(
 		noop_prep, noop_unprep, typed.marshal_noop_order,
 		typed.make_text_sort_key, typed.text_sort_key_less, put_sort_key,
 		allocator,
-		keys = typed.quoted_key,
+		keys = quoted_key,
 	)
+}
+
+// A JSON-style key, `"name":`, for a name of printable ASCII that needs no escape (identical in UTF-8 and
+// `\u`-escaped ASCII modes). Only validates bytes on the measure pass (`dst == nil`).
+@(private)
+quoted_key :: proc "contextless" (name: string, dst: []u8) -> int {
+	if dst == nil {
+		for c in transmute([]u8)name {
+			if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' {
+				return 0
+			}
+		}
+	} else {
+		dst[0] = '"'
+		copy(dst[1:], name)
+		dst[len(name) + 1], dst[len(name) + 2] = '"', ':'
+	}
+	return len(name) + 3
 }
 
 @(private)

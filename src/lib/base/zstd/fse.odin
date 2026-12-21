@@ -46,12 +46,8 @@ bit_reader_init :: #force_inline proc "contextless" (src: []u8) -> (br: Bit_Read
 			start         = start,
 		}, true
 	}
-	val := u64(0)
-	for i := n - 1; i >= 0; i -= 1 {
-		val = (val << 8) | u64(start[i])
-	}
 	return Bit_Reader{
-		bits          = val,
+		bits          = fwd_load(src, 0),
 		bits_consumed = uint(8 - n) * 8 + lead + 1,
 		ptr           = start,
 		start         = start,
@@ -102,7 +98,6 @@ high_bit32 :: #force_inline proc "contextless" (v: u32) -> u32 {
 }
 
 // Loads up to 8 little-endian bytes from `src[byte_pos:]`, zero-padded past `len(src)`. Precondition: `byte_pos >= 0`.
-@(private = "file")
 fwd_load :: #force_no_inline proc "contextless" (src: []u8, byte_pos: int) -> u64 #no_bounds_check {
 	rem := len(src) - byte_pos
 	if rem >= 8 {
@@ -118,24 +113,21 @@ fwd_load :: #force_no_inline proc "contextless" (src: []u8, byte_pos: int) -> u6
 	return val
 }
 
-// Builds an FSE decoding table into `entries[0 ..< 1<<accuracy_log]` from normalized symbol
-// probabilities `probs` (RFC 8878 §4.1.1). Internal guards enforce `FSE_MIN_LOG <= accuracy_log <= FSE_MAX_LOG`,
-// `len(probs) <= 256`, and `len(entries) >= 1 << accuracy_log`.
-@(private = "file", require_results)
-fse_build_table :: proc "contextless" (entries: []FSE_Entry, probs: []i16, accuracy_log: u8) -> bool #no_bounds_check {
+// Spreads normalized FSE symbol probabilities `probs` into `table_sym[0 ..< 1<<accuracy_log]` (RFC 8878 §4.1.1).
+// Enforces `FSE_MIN_LOG <= accuracy_log <= FSE_MAX_LOG`, `len(probs) <= 256`, `len(table_sym) >= 1 << accuracy_log`,
+// total probability == `1 << accuracy_log`, and exact cursor wrap (`pos == 0`).
+@(require_results)
+fse_spread_symbols :: proc "contextless" (table_sym: []u8, probs: []i16, accuracy_log: u8) -> bool #no_bounds_check {
 	if accuracy_log < FSE_MIN_LOG || accuracy_log > FSE_MAX_LOG || len(probs) > 256 {
 		return false
 	}
 	table_size := u32(1) << accuracy_log
-	if len(entries) < int(table_size) {
+	if len(table_sym) < int(table_size) {
 		return false
 	}
 	table_mask := table_size - 1
 	step := (table_size >> 1) + (table_size >> 3) + 3
-
-	sym_next: [256]u16 = ---
 	high_threshold := i32(table_size) - 1
-	pos := u32(0)
 
 	// Pass 1: place "less than 1" (`prob == -1`) symbols at top of table, and verify total probability == table_size.
 	sum := i32(0)
@@ -144,12 +136,10 @@ fse_build_table :: proc "contextless" (entries: []FSE_Entry, probs: []i16, accur
 			if sum >= i32(table_size) {
 				return false
 			}
-			entries[high_threshold].symbol = u8(s)
+			table_sym[high_threshold] = u8(s)
 			high_threshold -= 1
-			sym_next[s] = 1
 			sum += 1
 		} else if p > 0 {
-			sym_next[s] = u16(p)
 			sum += i32(p)
 		} else if p < -1 {
 			return false
@@ -160,25 +150,43 @@ fse_build_table :: proc "contextless" (entries: []FSE_Entry, probs: []i16, accur
 	}
 
 	// Pass 2: spread remaining symbols across `0..=high_threshold`.
+	pos := u32(0)
 	for p, s in probs {
 		if p <= 0 {
 			continue
 		}
 		for _ in 0 ..< int(p) {
-			entries[pos].symbol = u8(s)
+			table_sym[pos] = u8(s)
 			pos = (pos + step) & table_mask
 			for i32(pos) > high_threshold {
 				pos = (pos + step) & table_mask
 			}
 		}
 	}
-	if pos != 0 {
+	return pos == 0
+}
+
+// Builds an FSE decoding table into `entries[0 ..< 1<<accuracy_log]` from normalized symbol probabilities.
+@(private = "file", require_results)
+fse_build_table :: proc "contextless" (entries: []FSE_Entry, probs: []i16, accuracy_log: u8) -> bool #no_bounds_check {
+	if accuracy_log < FSE_MIN_LOG || accuracy_log > FSE_MAX_LOG || len(probs) > 256 {
 		return false
 	}
-
+	table_size := u32(1) << accuracy_log
+	if len(entries) < int(table_size) {
+		return false
+	}
+	table_sym: [FSE_MAX_TABLE_SIZE]u8 = ---
+	if !fse_spread_symbols(table_sym[:], probs, accuracy_log) {
+		return false
+	}
+	sym_next: [256]u16 = ---
+	for p, s in probs {
+		sym_next[s] = 1 if p == -1 else u16(p)
+	}
 	// Pass 3: compute `num_bits` and `new_state` baseline for every table entry in one 32-bit store.
 	for i in 0 ..< table_size {
-		s := entries[i].symbol
+		s := table_sym[i]
 		next_state := u32(sym_next[s])
 		sym_next[s] += 1
 		nb := u32(accuracy_log) - high_bit32(next_state)
@@ -272,9 +280,6 @@ fse_read_table :: proc "contextless" (entries: []FSE_Entry, src: []u8, max_sym: 
 		} else {
 			remaining -= prob
 		}
-		if remaining < 1 {
-			return 0, 0, false
-		}
 		probs[sym] = i16(prob)
 		sym += 1
 		prev_zero = (prob == 0)
@@ -289,9 +294,6 @@ fse_read_table :: proc "contextless" (entries: []FSE_Entry, src: []u8, max_sym: 
 		return 0, 0, false
 	}
 	used := byte_pos + ((bit_pos + 7) >> 3)
-	if used > len(src) {
-		return 0, 0, false
-	}
 	if !fse_build_table(entries, probs[:sym], accuracy_log) {
 		return 0, 0, false
 	}

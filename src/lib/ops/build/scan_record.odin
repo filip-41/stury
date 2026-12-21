@@ -66,12 +66,7 @@ scan_record_token :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.R
 		h.has_key = true
 		return s, .Next
 	}
-	kept, action := builder_step(&h.b, s, h.key, false, true)
-	h.has_key = false
-	if action == .Stop {
-		return kept, .Stop
-	}
-	return builder_step(&h.b, kept, t, false, true)
+	return scan_stub(h, s, t)
 }
 
 // Closes a replayed record as the first record's close made it: the record's node closed, after the key's and the
@@ -99,6 +94,7 @@ scan_record_close :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.R
 		s.b += 1
 		return s, .Next
 	}
+	// `r.spelling` already carries record 0's full column count; clear any fallback-path tally from `columns_close`.
 	h.dropped = 0
 	open := tape.Node_Index(s.b >> 32)
 	node := &h.b.doc.nodes[open]

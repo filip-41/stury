@@ -335,7 +335,7 @@ ops_diff_cross_format_and_documents :: proc(t: ^testing.T) {
 	defer tape.destroy(&doc2)
 
 	fdres, fderr := engine.diff_documents(&doc1, &doc2, {facts = true})
-	testing.expect_value(t, fderr, diff.Error(nil))
+	testing.expect_value(t, fderr, nil)
 	defer diff.destroy_result(&fdres)
 	testing.expect(t, len(fdres.changes) >= 1)
 	testing.expect_value(t, fdres.changes[0].op, diff.Op.Fact)

@@ -11,6 +11,7 @@ import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/regex"
 import base_sort "stury:lib/base/sort"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -113,8 +114,20 @@ prover_refuse :: proc(p: ^Prover, why: string) -> bool {
 }
 
 @(private)
+expand_branches :: proc(d: ^rules.Description, ids: []rules.Node_Index, scratch: runtime.Allocator) -> ([][dynamic]rules.Node_Index, bool) {
+	bs, fits := rules.branches(d, ids, true, MAX_BRANCHES, scratch, scratch)
+	if !fits {
+		bs, fits = rules.branches(d, ids, false, MAX_BRANCHES, scratch, scratch)
+	}
+	return bs, fits
+}
+
+@(private)
 included_at :: proc(p: ^Prover, step: tape.Step, a, b: []rules.Node_Index, depth: int) -> bool {
-	append(&p.path, step)
+	if _, err := append(&p.path, step); err != nil {
+		p.exhausted = true
+		return prover_refuse(p, "budget")
+	}
 	defer pop(&p.path)
 	return included(p, a, b, depth + 1)
 }
@@ -138,21 +151,22 @@ included :: proc(p: ^Prover, a, b: []rules.Node_Index, depth: int) -> bool {
 	}
 	p.running[key] = depth
 	defer delete_key(&p.running, key)
-	append(&p.frames, [2][]rules.Node_Index{a, b})
+	if _, err := append(&p.frames, [2][]rules.Node_Index{a, b}); err != nil {
+		p.exhausted = true
+		return prover_refuse(p, "budget")
+	}
 	defer pop(&p.frames)
 
-	as, a_fits := rules.branches(p.from.d, a, true, MAX_BRANCHES, p.scratch, p.scratch)
-	if !a_fits {
-		as, a_fits = rules.branches(p.from.d, a, false, MAX_BRANCHES, p.scratch, p.scratch)
-	}
+	as, a_fits := expand_branches(p.from.d, a, p.scratch)
 	bs, b_fits := rules.branches(p.to.d, b, false, MAX_BRANCHES, p.scratch, p.scratch)
 	if !a_fits || !b_fits {
 		return prover_refuse(p, "anyOf")
 	}
+	single_to := len(bs) == 1
 	for ab in as {
 		covered := false
 		for bb in bs {
-			if covered = branch_included(p, a, b, ab, bb, depth); covered {
+			if covered = branch_included(p, a, b, ab, bb, single_to, depth); covered {
 				break
 			}
 		}
@@ -163,27 +177,33 @@ included :: proc(p: ^Prover, a, b: []rules.Node_Index, depth: int) -> bool {
 	return true
 }
 
-// The sorted distinct nodes `ids` reach through bare references, as bytes. Joined by `|`, two keys stay apart: a stray
-// separator byte would be the top byte of an index, never 0x7C.
+// The length-prefixed sorted distinct nodes `ids` reach through bare references, encoded as explicit `u32le`.
 @(private = "file")
 conjunction_key :: proc(d: ^rules.Description, ids: []rules.Node_Index, scratch: runtime.Allocator) -> string {
-	reached := make([dynamic]rules.Node_Index, 0, len(ids), scratch)
+	reached := make([dynamic]u32le, 0, len(ids) + 1, scratch)
+	append(&reached, 0)
 	for id in ids {
 		at := id
-		for hops := 0; hops < MAX_DEPTH * 4 && rules.ref_only(&d.nodes[at]) && !d.nodes[at].integer_spelled; hops += 1 {
-			at = d.nodes[at].ref.?
+		for hops := 0; hops < MAX_DEPTH * 4; hops += 1 {
+			n := &d.nodes[at]
+			if !rules.ref_only(n) || n.integer_spelled {
+				break
+			}
+			at = n.ref.?
 		}
-		append(&reached, at)
+		append(&reached, u32le(at))
 	}
-	base_sort.ordered(reached[:])
+	body := reached[1:]
+	base_sort.ordered(body)
 	kept := 0
-	for id, i in reached {
-		if i == 0 || id != reached[i - 1] {
-			reached[kept] = id
+	for id, i in body {
+		if i == 0 || id != body[i - 1] {
+			body[kept] = id
 			kept += 1
 		}
 	}
-	return string(slice.to_bytes(reached[:kept]))
+	reached[0] = u32le(kept)
+	return string(slice.to_bytes(reached[:kept + 1]))
 }
 
 @(private)
@@ -197,12 +217,7 @@ nodes_of :: proc(d: ^rules.Description, ids: []rules.Node_Index, scratch: runtim
 }
 
 @(private = "file")
-exotic :: proc "contextless" (n: ^rules.Node) -> bool {
-	return len(n.one_of) > 0 || n.not != nil || n.cond != {} || n.unevaluated_items != nil || n.unevaluated_properties != nil || n.dynamic_ref != nil
-}
-
-@(private = "file")
-branch_included :: proc(p: ^Prover, a, b: []rules.Node_Index, ab, bb: [dynamic]rules.Node_Index, depth: int) -> bool {
+branch_included :: proc(p: ^Prover, a, b: []rules.Node_Index, ab, bb: [dynamic]rules.Node_Index, single_to: bool, depth: int) -> bool {
 	an := nodes_of(p.from.d, ab[:], p.scratch)
 	bn := nodes_of(p.to.d, bb[:], p.scratch)
 	mask := rules.EVERY_KIND if p.has_bytes else rules.EVERY_JSON_KIND
@@ -218,8 +233,13 @@ branch_included :: proc(p: ^Prover, a, b: []rules.Node_Index, ab, bb: [dynamic]r
 		for n in list {
 			if n.has_enum || n.const_of != nil {
 				if !finite_included(p, ab[:], a, b, ka) { return false }
+				if p.has_xml_order {
+					for bn_i in bn {
+						if bn_i.object >= 0 && !xml_order_included(p, an, bn_i.object) { return false }
+					}
+				}
 				for bn_i in bn {
-					if bn_i.attributes > 0 { return attrs_included(p, ab[:], an, bn, depth) }
+					if bn_i.attributes > 0 { return attrs_included(p, ab[:], an, bn, single_to, depth) }
 				}
 				return true
 			}
@@ -229,7 +249,7 @@ branch_included :: proc(p: ^Prover, a, b: []rules.Node_Index, ab, bb: [dynamic]r
 		return prover_refuse(p, "type")
 	}
 	for n, i in bn {
-		if !exotic(n) {
+		if len(n.one_of) == 0 && n.not == nil && n.cond == {} && n.unevaluated_items == nil && n.unevaluated_properties == nil && n.dynamic_ref == nil {
 			continue
 		}
 		matched := false
@@ -239,7 +259,7 @@ branch_included :: proc(p: ^Prover, a, b: []rules.Node_Index, ab, bb: [dynamic]r
 		if matched {
 			continue
 		}
-		_, _, lowered := unevaluated_block(p.to.d, n, p.scratch)
+		_, _, lowered := unevaluated_block(p.to.d, n, p.scratch, materialize = false)
 		if n.dynamic_ref != nil || n.unevaluated_items != nil || (n.unevaluated_properties != nil && !lowered) {
 			return prover_refuse(p, "$dynamicRef" if n.dynamic_ref != nil else "applicator")
 		}
@@ -247,7 +267,7 @@ branch_included :: proc(p: ^Prover, a, b: []rules.Node_Index, ab, bb: [dynamic]r
 			return false
 		}
 	}
-	return facets_included(p, ab[:], an, bn, ka, depth)
+	return facets_included(p, ab[:], an, bn, ka, single_to, depth)
 }
 
 @(private = "file")
@@ -333,10 +353,10 @@ branches_disjoint :: proc(p: ^Prover, d: ^rules.Description, x, y: []rules.Node_
 @(private = "file")
 finite_of :: proc(d: ^rules.Description, ids: []rules.Node_Index, scratch: runtime.Allocator) -> ([]rules.Value, bool) {
 	for id in ids {
-		if at, _ := rules.ref_end(d, id); at != rules.NONE {
+		if at := rules.ref_end(d, id); at != rules.NONE {
 			n := &d.nodes[at]
-			if c, has := n.const_of.?; has {
-				one, err := slice.clone([]rules.Value{c}, scratch)
+			if n.const_of != nil {
+				one, err := slice.clone([]rules.Value{n.const_of}, scratch)
 				return one, err == nil
 			}
 			if n.has_enum {
@@ -362,6 +382,13 @@ finite_apart :: proc(d: ^rules.Description, x_ids, y_ids: []rules.Node_Index, sc
 		}
 	}
 	return true
+}
+
+@(private = "file")
+attach_focus_witness :: proc(p: ^Prover, a, b: []rules.Node_Index, v: rules.Value) {
+	if n := len(p.foci); n > 0 && p.foci[n - 1].taken == nil && slice.equal(p.foci[n - 1].a, a) && slice.equal(p.foci[n - 1].b, b) {
+		p.foci[n - 1].taken = v
+	}
 }
 
 @(private = "file")
@@ -391,9 +418,7 @@ finite_included :: proc(p: ^Prover, ab, a, b: []rules.Node_Index, ka: rules.Kind
 			held &&= fits && decided
 			if !fits && decided {
 				prover_refuse(p, "enum")
-				if n := len(p.foci); n > 0 && slice.equal(p.foci[n - 1].a, a) && slice.equal(p.foci[n - 1].b, b) {
-					p.foci[n - 1].taken = v
-				}
+				attach_focus_witness(p, a, b, v)
 				return false
 			}
 		}
@@ -412,7 +437,7 @@ as_tight :: proc "contextless" (x, y: string, strict_x, strict_y, lower: bool) -
 @(private = "file")
 canonical_int_bound_buf :: proc(text: string, strict, lower: bool, buf: []u8) -> (string, bool) {
 	if text == "" { return "", false }
-	d, ok := rules.decimal_of(text)
+	d, ok := spell.decimal_parse(text)
 	if !ok || d.wide != "" { return text, strict }
 	if d.head == "" {
 		if !strict {
@@ -433,7 +458,7 @@ canonical_int_bound_buf :: proc(text: string, strict, lower: bool, buf: []u8) ->
 	if d.point > 37 {
 		return text, strict
 	}
-	is_int := rules.integral(d)
+	is_int := spell.decimal_integral(d)
 	if is_int && !strict {
 		return text, false
 	}
@@ -485,14 +510,24 @@ at_most :: proc "contextless" (have, want: Maybe(u64)) -> bool {
 }
 
 @(private = "file")
-facets_included :: proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Node, ka: rules.Kinds, depth: int) -> bool {
+merge_rule_step :: proc(have: ^rules.Rules, r: rules.Rules) -> string {
+	edge := r
+	edge.multiple_of, edge.pattern = "", ""
+	tmp := rules.Node{rules = have^}
+	merged, refused := rules.merged(&tmp, edge)
+	if refused == "" { have^ = merged }
+	return refused
+}
+
+@(private = "file")
+facets_included :: proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Node, ka: rules.Kinds, single_to: bool, depth: int) -> bool {
 	have: rules.Rules
+	has_nillable, has_xsd_flags, has_xsd_builtin := false, false, false
 	for a in an {
-		edge := a.rules
-		edge.multiple_of, edge.pattern = "", ""
-		tmp := rules.Node{rules = have}
-		refused: string
-		if have, refused = rules.merged(&tmp, edge); refused != "" {
+		if a.xsd_nillable { has_nillable = true }
+		if a.xsd_type_flags != {} { has_xsd_flags = true }
+		if a.xsd_builtin != 0 { has_xsd_builtin = true }
+		if refused := merge_rule_step(&have, a.rules); refused != "" {
 			return prover_refuse(p, refused)
 		}
 	}
@@ -505,9 +540,32 @@ facets_included :: proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Nod
 	}
 	need_attrs := false
 	for b in bn {
+		if has_nillable && !b.xsd_nillable { return prover_refuse(p, "nillable") }
+		if b.xml_id_role != .None {
+			matched := false
+			for a in an { if a.xml_id_role == b.xml_id_role { matched = true; break } }
+			if !matched { return prover_refuse(p, "idRole") }
+		}
+		if has_xsd_flags || b.xsd_type_flags != {} {
+			if b.xsd_type_flags == {} { return prover_refuse(p, "type") }
+			matched := false
+			for a in an { if a.xsd_type_flags == b.xsd_type_flags { matched = true; break } }
+			if !matched { return prover_refuse(p, "type") }
+		}
+		if has_xsd_builtin || b.xsd_builtin != 0 {
+			if b.xsd_builtin == 0 { return prover_refuse(p, "type") }
+			matched := false
+			for a in an { if a.xsd_builtin == b.xsd_builtin { matched = true; break } }
+			if !matched { return prover_refuse(p, "type") }
+		}
 		if b.attributes > 0 { need_attrs = true }
 		r := &b.rules
 		if ka & {.Integer, .Number} != {} {
+			if b.xsd_decimal {
+				matched := false
+				for a in an { if a.xsd_decimal { matched = true; break } }
+				if !matched { return prover_refuse(p, "type") }
+			}
 			if b.integer_spelled && .Integer in ka {
 				spelled := false
 				for a in an { if a.integer_spelled { spelled = true; break } }
@@ -526,14 +584,20 @@ facets_included :: proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Nod
 				return prover_refuse(p, "maximum")
 			}
 			if r.multiple_of != "" {
-				covered := .Number not_in ka && rules.decimal_compare(rules.decimal_of(r.multiple_of), rules.decimal_of("1")) == 0
-				if !covered {
-					want_mult := rules.decimal_of(r.multiple_of)
-					for a in an {
-						if a.rules.multiple_of == "" { continue }
-						if multiple, exact := rules.decimal_multiple_of(rules.decimal_of(a.rules.multiple_of), want_mult); multiple && exact {
-							covered = true
-							break
+				want_mult, want_ok := spell.decimal_parse(r.multiple_of)
+				covered := false
+				if want_ok {
+					covered = .Number not_in ka && spell.decimal_compare(want_mult, spell.decimal_parse("1")) == 0
+					if !covered {
+						for a in an {
+							if a.rules.multiple_of == "" { continue }
+							have_mult, have_ok := spell.decimal_parse(a.rules.multiple_of)
+							if have_ok {
+								if multiple, exact := spell.decimal_multiple_of(have_mult, want_mult); multiple && exact {
+									covered = true
+									break
+								}
+							}
 						}
 					}
 				}
@@ -541,6 +605,11 @@ facets_included :: proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Nod
 			}
 		}
 		if .String in ka {
+			if b.xsd_calendar {
+				matched := false
+				for a in an { if a.xsd_calendar { matched = true; break } }
+				if !matched { return prover_refuse(p, "format") }
+			}
 			if have.min_length < r.min_length { return prover_refuse(p, "minLength") }
 			if !at_most(have.max_length, r.max_length) { return prover_refuse(p, "maxLength") }
 			if r.pattern != "" {
@@ -561,12 +630,9 @@ facets_included :: proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Nod
 						pat_ok = true
 					} else if inc == .Not_Included && has_w {
 						prover_refuse(p, "pattern")
-						if len(p.frames) > 0 && len(p.foci) > 0 {
+						if len(p.frames) > 0 {
 							top := p.frames[len(p.frames) - 1]
-							last := &p.foci[len(p.foci) - 1]
-							if last.taken == nil && slice.equal(last.a, top[0]) && slice.equal(last.b, top[1]) {
-								last.taken = rules.Value(witness)
-							}
+							attach_focus_witness(p, top[0], top[1], rules.Value(witness))
 						}
 						return false
 					}
@@ -582,7 +648,7 @@ facets_included :: proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Nod
 		if .Array in ka && !array_included(p, an, &have, b, depth) { return false }
 		if .Object in ka && !object_included(p, an, &have, b, depth) { return false }
 	}
-	if need_attrs { return attrs_included(p, ab, an, bn, depth) }
+	if need_attrs { return attrs_included(p, ab, an, bn, single_to, depth) }
 	return true
 }
 
@@ -657,9 +723,7 @@ object_included :: proc(p: ^Prover, an: []^rules.Node, have: ^rules.Rules, b: ^r
 	blocks := object_blocks(p.from.d, an, p.scratch)
 	for a in an {
 		if block, exact, has := unevaluated_block(p.from.d, a, p.scratch); has && exact {
-			if cp, _ := new_clone(block, p.scratch); cp != nil {
-				append(&blocks, cp)
-			}
+			append(&blocks, block)
 		}
 	}
 	if b.object >= 0 && !members_included(p, blocks[:], &p.to.d.objects[b.object], depth) {
@@ -668,7 +732,7 @@ object_included :: proc(p: ^Prover, an: []^rules.Node, have: ^rules.Rules, b: ^r
 	if b.object >= 0 && p.has_xml_order && !xml_order_included(p, an, b.object) {
 		return false
 	}
-	if block, _, has := unevaluated_block(p.to.d, b, p.scratch); has && !members_included(p, blocks[:], &block, depth) {
+	if block, _, has := unevaluated_block(p.to.d, b, p.scratch); has && !members_included(p, blocks[:], block, depth) {
 		return false
 	}
 	return true
@@ -694,13 +758,13 @@ branch_contradicts :: proc(p: ^Prover, ab: []rules.Node_Index) -> bool {
 		if !has {
 			continue
 		}
-		neg_end, _ := rules.ref_end(p.from.d, neg)
+		neg_end := rules.ref_end(p.from.d, neg)
 		if neg_end != rules.NONE {
 			for m in ab {
 				if m == id {
 					continue
 				}
-				if m_end, _ := rules.ref_end(p.from.d, m); m_end == neg_end {
+				if m_end := rules.ref_end(p.from.d, m); m_end == neg_end {
 					return true
 				}
 			}
@@ -731,11 +795,7 @@ facets_disjoint :: proc(d_have: ^rules.Description, ab: []rules.Node_Index, d_ne
 		have: rules.Rules
 		merged_ok := true
 		for id in ab {
-			edge := d_have.nodes[id].rules
-			edge.multiple_of, edge.pattern = "", ""
-			tmp := rules.Node{rules = have}
-			refused: string
-			if have, refused = rules.merged(&tmp, edge); refused != "" {
+			if merge_rule_step(&have, d_have.nodes[id].rules) != "" {
 				merged_ok = false
 				break
 			}
@@ -761,14 +821,14 @@ facets_disjoint :: proc(d_have: ^rules.Description, ab: []rules.Node_Index, d_ne
 					n_min, n_ex_min = canonical_int_bound_buf(n_min, n_ex_min, true, b3[:])
 					n_max, n_ex_max = canonical_int_bound_buf(n_max, n_ex_max, false, b4[:])
 				}
-				if h_min != "" && n_max != "" && rules.valid_decimal_text(h_min) && rules.valid_decimal_text(n_max) {
-					c := rules.decimal_compare(rules.decimal_of(h_min), rules.decimal_of(n_max))
+				if h_min != "" && n_max != "" && spell.valid_decimal_text(h_min) && spell.valid_decimal_text(n_max) {
+					c := spell.decimal_compare(spell.decimal_parse(h_min), spell.decimal_parse(n_max))
 					if c > 0 || (c == 0 && (h_ex_min || n_ex_max)) {
 						return true
 					}
 				}
-				if h_max != "" && n_min != "" && rules.valid_decimal_text(h_max) && rules.valid_decimal_text(n_min) {
-					c := rules.decimal_compare(rules.decimal_of(h_max), rules.decimal_of(n_min))
+				if h_max != "" && n_min != "" && spell.valid_decimal_text(h_max) && spell.valid_decimal_text(n_min) {
+					c := spell.decimal_compare(spell.decimal_parse(h_max), spell.decimal_parse(n_min))
 					if c < 0 || (c == 0 && (h_ex_max || n_ex_min)) {
 						return true
 					}
@@ -788,60 +848,48 @@ facets_disjoint :: proc(d_have: ^rules.Description, ab: []rules.Node_Index, d_ne
 	return false
 }
 
-// Whether `pattern` has a top-level unescaped alternation outside a character class. Any such `|`
-// makes the anchored pattern's leading literal non-guaranteed, even if a stopper comes first.
+// The literal string every match of an anchored `pattern` starts with, or "" when it has none that is
+// guaranteed: a missing `^`, or any top-level `|`, gives no prefix. Scanning stops before the first
+// non-literal atom, and before an atom a quantifier (`*`, `?`, `+`, `{`) makes optional or repeated.
+// Continues scanning past the prefix end only to catch a top-level unescaped `|` outside `[...]`.
 @(private = "file")
-pattern_has_top_alternation :: proc "contextless" (pattern: string) -> bool {
+literal_prefix :: proc "contextless" (pattern: string) -> string {
+	if len(pattern) == 0 || pattern[0] != '^' {
+		return ""
+	}
+	end := -1
+	prev := 1
 	in_class := false
 	depth := 0
-	for i := 0; i < len(pattern); {
+	for i := 1; i < len(pattern); {
+		if end < 0 {
+			r, size := utf8.decode_rune_in_string(pattern[i:])
+			switch r {
+			case '|':
+				return ""
+			case '*', '?', '+', '{':
+				end = prev
+			case '\\', '.', '[', ']', '}', '(', ')', '$', '^':
+				end = i
+			case:
+				prev = i
+				i += size
+				continue
+			}
+		}
 		c := pattern[i]
 		if c == '\\' {
 			i += 2
 			continue
 		}
 		switch c {
-		case '[':
-			in_class = true
-		case ']':
-			in_class = false
-		case '(':
-			if !in_class { depth += 1 }
-		case ')':
-			if !in_class && depth > 0 { depth -= 1 }
-		case '|':
-			if !in_class && depth == 0 { return true }
+		case '[': in_class = true
+		case ']': in_class = false
+		case '(': if !in_class { depth += 1 }
+		case ')': if !in_class && depth > 0 { depth -= 1 }
+		case '|': if !in_class && depth == 0 { return "" }
 		}
 		i += 1
 	}
-	return false
-}
-
-// The literal string every match of an anchored `pattern` starts with, or "" when it has none that is
-// guaranteed: a missing `^`, or any top-level `|`, gives no prefix. Scanning
-// stops before the first non-literal atom, and before an atom a quantifier (`*`, `?`, `+`, `{`) makes
-// optional or repeated — stopping before any quantifier is the conservative choice (`+` keeps at least
-// one occurrence, but excluding the atom outright is still sound and simpler). Runes, not bytes, so a
-// multi-byte literal prefix stays intact.
-@(private = "file")
-literal_prefix :: proc "contextless" (pattern: string) -> string {
-	if len(pattern) == 0 || pattern[0] != '^' || pattern_has_top_alternation(pattern) {
-		return ""
-	}
-	prev := 1 // byte index of the last literal atom seen
-	i := 1
-	for i < len(pattern) {
-		r, size := utf8.decode_rune_in_string(pattern[i:])
-		switch r {
-		case '|':
-			return ""
-		case '*', '?', '+', '{':
-			return pattern[1:prev]
-		case '\\', '.', '[', ']', '}', '(', ')', '$', '^':
-			return pattern[1:i]
-		}
-		prev = i
-		i += size
-	}
-	return pattern[1:i]
+	return pattern[1:] if end < 0 else pattern[1:end]
 }

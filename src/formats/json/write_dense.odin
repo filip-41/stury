@@ -142,7 +142,7 @@ dense_run :: #force_inline proc "contextless" ($T: kernel.Tier, out: [^]u8, src:
 				intrinsics.unaligned_store((^kernel.Block)(out[w:]), b)
 				w += 64
 			} else {
-				w += kernel.compress(b, ~drop, out[w:])
+				w += kernel.compress(T, b, ~drop, out[w:])
 			}
 		}
 	}

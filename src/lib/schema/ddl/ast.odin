@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:mem"
 import "stury:lib/schema/rules"
 
+@(private)
 MAX_EXPR_DEPTH :: 128
 
 @(private)
@@ -27,13 +28,13 @@ Sql_Type_Kind :: enum u8 {
 Sql_Type :: struct {
 	kind:          Sql_Type_Kind,
 	has_len:       bool,
-	len:           u64,
 	has_scale:     bool,
-	scale:         u64,
 	unsigned:      bool,
 	is_array:      bool,
 	zoned:         bool, // a time or timestamp with its time zone
 	exact_integer: bool, // spelled `INTEGER` with no length, sign modifier, or array suffix (SQLite rowid alias)
+	len:           u64,
+	scale:         u64,
 	enum_values:   []string,
 	named:         string,
 	named_schema:  string,
@@ -73,7 +74,7 @@ Expr :: struct {
 	literals:    []Literal,
 	pattern:     string,
 	escape:      u8,
-	offset:      u64,
+	offset:      u32,
 }
 
 @(private)
@@ -81,7 +82,6 @@ Foreign_Key :: rules.Sql_Foreign_Key
 
 @(private)
 Unique_Constraint :: struct {
-	name:    string,
 	columns: []string,
 	primary: bool,
 }
@@ -100,8 +100,12 @@ Column_Def :: struct {
 	default_lit:       Literal,
 	checks:            []Expr_Index,
 	references:        Maybe(Foreign_Key),
-	offset:            u64,
+	offset:            u32,
 }
+
+// A table of fewer columns finds a name faster by a scan than through a map.
+@(private)
+INDEXED_COLUMNS :: 16
 
 @(private)
 Table_Def :: struct {
@@ -110,10 +114,11 @@ Table_Def :: struct {
 	columns:      []Column_Def,
 	by_name:      map[string]i32, // each column's index by its name in lower case, once there are `INDEXED_COLUMNS`
 	primary_key:  []string,
+	pk_desc:      bool,
 	uniques:      [dynamic]Unique_Constraint,
 	foreign_keys: [dynamic]Foreign_Key,
 	checks:       [dynamic]Expr_Index,
-	offset:       u64,
+	offset:       u32,
 }
 
 @(private)
@@ -149,7 +154,8 @@ parsed_destroy :: proc(p: ^Parsed) {
 @(private)
 find_enum :: proc(parsed: ^Parsed, schema_name, name: string) -> (values: []string, found: bool) {
 	buf: [256]u8 = ---
-	if len(schema_name) + 1 + len(name) <= len(buf) {
+	need := len(name) + (len(schema_name) + 1 if schema_name != "" else 0)
+	if need <= len(buf) {
 		n := 0
 		if schema_name != "" {
 			n = copy(buf[:], schema_name)
@@ -167,6 +173,19 @@ find_enum :: proc(parsed: ^Parsed, schema_name, name: string) -> (values: []stri
 		}
 	}
 	return nil, false
+}
+
+// The table `schema_name.name` names in any case. When `allow_bare` is set and no exact schema match exists,
+// falls back to the first table declared without a schema.
+@(private)
+find_table :: proc(tables: []Table_Def, schema_name, name: string, allow_bare := false) -> ^Table_Def {
+	loose: ^Table_Def
+	for &t in tables {
+		if !ascii_eq_fold(t.name, name) { continue }
+		if schema_name == "" || ascii_eq_fold(t.schema_name, schema_name) { return &t }
+		if allow_bare && t.schema_name == "" && loose == nil { loose = &t }
+	}
+	return loose
 }
 
 // The index of the column `name` names in any case, or -1.
@@ -192,6 +211,7 @@ folded :: proc(s: string, buf: []u8, a: runtime.Allocator) -> (out_s: string, er
 	if out == nil && len(s) > 0 {
 		out = make([]u8, len(s), a) or_return
 		if len(out) < len(s) {
+			delete(out, a)
 			return "", .Out_Of_Memory
 		}
 	}

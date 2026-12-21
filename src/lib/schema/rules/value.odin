@@ -17,8 +17,10 @@ Member_Value :: struct { key: string, value: Value }
 // `value_equal` and `value_hash` implement mathematical decimal equality across `i64`/`u64`/`f64`/`Number_Text`/`Node_Ref`
 // (`-0.0 == 0`, `NaN != NaN`, `+Inf == +Inf`), unordered object equality, `.Group` virtual arrays, and first-class
 // binary `.Bytes` distinct from UTF-8 `.String`.
+// `value_equal`, `value_hash`, and `clone_value` require whole (non-partial) `Node_Ref`s (partial objects act as `{}`,
+// partial arrays truncate at the first omitted slot), and non-decimal `Number_Text` compares raw bytes (matching `Node_Ref`).
 Value :: union { Null, bool, i64, u64, f64, Number_Text, string, Bytes, []Value, []Member_Value, Node_Ref }
-Value_Kind :: enum u8 { Null, False, True, Number, String, Bytes, Array, Object }
+Value_Kind :: enum u8 { Null, False, True, Number, Bytes, String, Array, Object }
 
 @(require_results)
 value_kind :: proc "contextless" (v: Value) -> Value_Kind {
@@ -46,15 +48,6 @@ value_kind :: proc "contextless" (v: Value) -> Value_Kind {
 	return .Null
 }
 
-@(private = "file", rodata)
-VALUE_TO_TAPE_KIND := [Value_Kind]tape.Kind {
-	.Null = .Null, .False = .False, .True = .True, .Number = .Number,
-	.String = .String, .Bytes = .Bytes, .Array = .Array, .Object = .Object,
-}
-
-@(private, require_results)
-value_to_tape_kind :: proc "contextless" (k: Value_Kind) -> tape.Kind { return VALUE_TO_TAPE_KIND[k] }
-
 @(private)
 Number_Status :: enum u8 { Ok, Not_Number, Out_Of_Memory }
 
@@ -65,33 +58,22 @@ Non_Finite :: enum u8 { None, Pos_Inf, Neg_Inf, Nan }
 // and when `owned == false` `s` may borrow `doc.src`, `v`, or `buf`.
 @(require_results)
 value_string :: proc(v: Value, buf: []u8, allocator := context.allocator) -> (s: string, owned, ok: bool) {
-	#partial switch x in v {
-	case string: return x, false, true
-	case Node_Ref:
-		if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) { return "", false, false }
-		t := x.doc.nodes[x.node]
-		if t.kind != .String && t.kind != .Plain { return "", false, false }
-		return node_text_alloc(x.doc, t, buf, allocator)
-	}
-	return "", false, false
+	str, mem_buf, status := string_text_ex(v, buf, allocator)
+	if status != .Ok { return "", false, false }
+	if mem_buf == nil { return str, false, true }
+	return own_decoded_bytes(str, mem_buf, allocator)
 }
 
 // Returns the raw bytes of `v`. `buf` is caller scratch; when `owned == true` the caller must `delete(b, allocator)`,
 // and when `owned == false` `b` may borrow `doc.src`, `v`, or `buf`.
 @(require_results)
 value_bytes :: proc(v: Value, buf: []u8, allocator := context.allocator) -> (b: []u8, owned, ok: bool) {
-	#partial switch x in v {
-	case Bytes: return ([]u8)(x), false, true
-	case Node_Ref:
-		if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) { return nil, false, false }
-		t := x.doc.nodes[x.node]
-		if t.kind != .Bytes { return nil, false, false }
-		t.role = .Value
-		s, own, dec_ok := node_text_alloc(x.doc, t, buf, allocator)
-		if !dec_ok { return nil, false, false }
-		return transmute([]u8)s, own, true
-	}
-	return nil, false, false
+	raw, mem_buf, status := bytes_ex(v, buf, allocator)
+	if status != .Ok { return nil, false, false }
+	if mem_buf == nil { return raw, false, true }
+	s, own, shrink_ok := own_decoded_bytes(string(raw), mem_buf, allocator)
+	if !shrink_ok { return nil, false, false }
+	return transmute([]u8)s, own, true
 }
 
 @(private, require_results)
@@ -115,6 +97,7 @@ bytes_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (b: []u8,
 		if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) { return nil, nil, .Undecodable }
 		t := x.doc.nodes[x.node]
 		if t.kind != .Bytes { return nil, nil, .Undecodable }
+		// Prevents YAML `decode_binary_to` from treating binary bytes as a map key.
 		t.role = .Value
 		s, own, st := tape.decode_text(x.doc, t, buf, allocator)
 		if st != .Ok { return nil, nil, st }
@@ -129,8 +112,8 @@ copy_num_buf :: proc(src: string, buf: []u8, allocator: runtime.Allocator) -> (s
 		copy(buf, src)
 		return string(buf[:len(src)]), false, .Ok
 	}
-	cloned, err := strings.clone(src, allocator)
-	if err != nil || len(cloned) < len(src) { return "", false, .Out_Of_Memory }
+	cloned, err := clone_str_checked(src, allocator)
+	if err != nil { return "", false, .Out_Of_Memory }
 	return cloned, true, .Ok
 }
 
@@ -156,7 +139,7 @@ format_f64_num :: #force_inline proc(x: f64, buf: []u8, allocator: runtime.Alloc
 	return copy_num_buf(strconv.write_float(tmp[:], x, 'g', -1, 64, {}), buf, allocator)
 }
 
-@(private = "file", require_results)
+@(require_results)
 own_decoded_bytes :: proc(decoded: string, mem_buf: []u8, allocator: runtime.Allocator) -> (s: string, owned, ok: bool) {
 	if len(decoded) == 0 {
 		delete(mem_buf, allocator)
@@ -165,54 +148,61 @@ own_decoded_bytes :: proc(decoded: string, mem_buf: []u8, allocator: runtime.All
 	if raw_data(decoded) != raw_data(mem_buf) {
 		copy(mem_buf, decoded)
 	}
-	if len(decoded) < len(mem_buf) {
-		if shrunk, serr := runtime.mem_resize(raw_data(mem_buf), len(mem_buf), len(decoded), 1, allocator); serr == nil && len(shrunk) >= len(decoded) {
-			return string(shrunk[:len(decoded)]), true, true
-		}
-		cloned, cerr := strings.clone(string(mem_buf[:len(decoded)]), allocator)
-		delete(mem_buf, allocator)
-		if cerr != nil || len(cloned) < len(decoded) { return "", false, false }
-		return cloned, true, true
+	shrunk, shrink_ok := tape.shrink_string(mem_buf, len(decoded), allocator)
+	if !shrink_ok { return "", false, false }
+	return shrunk, true, true
+}
+
+@(private = "file", require_results)
+from_norm_status :: #force_inline proc "contextless" (st: spell.Decimal_Normalize_Status) -> Number_Status {
+	switch st {
+	case .Ok:            return .Ok
+	case .Out_Of_Memory: return .Out_Of_Memory
+	case .Invalid:       return .Not_Number
 	}
-	return string(mem_buf[:len(decoded)]), true, true
+	return .Not_Number
 }
 
 @(private = "file", require_results)
 decimal_span_text :: #force_inline proc(raw: string, buf: []u8, allocator: runtime.Allocator) -> (s: string, owned: bool, status: Number_Status) {
-	if valid_decimal_text(raw) { return raw, false, .Ok }
+	if spell.valid_decimal_text(raw) { return raw, false, .Ok }
 	ns, nown, nstat := spell.normalize_decimal_text(raw, buf, allocator)
-	switch nstat {
-	case .Ok:            return ns, nown, .Ok
-	case .Out_Of_Memory: return "", false, .Out_Of_Memory
-	case .Invalid:       return "", false, .Not_Number
-	}
-	return "", false, .Not_Number
+	return ns, nown, from_norm_status(nstat)
 }
 
 @(private = "file", require_results)
 decode_decimal_node :: proc(doc: ^tape.Document, t: tape.Token, buf: []u8, allocator: runtime.Allocator) -> (s: string, owned: bool, status: Number_Status) {
 	tk := t
+	// Bypasses `tape/read.odin`'s binary-number guard to decode the lexical number text.
 	tk.role = .Key
 	raw_s, raw_buf, rstat := tape.decode_text(doc, tk, buf, allocator)
 	if rstat != .Ok { return "", false, .Out_Of_Memory if rstat == .Out_Of_Memory else .Not_Number }
-	if valid_decimal_text(raw_s) {
+	if spell.valid_decimal_text(raw_s) {
 		if raw_buf == nil { return raw_s, false, .Ok }
 		out, own, ok := own_decoded_bytes(raw_s, raw_buf, allocator)
 		if !ok { return "", false, .Out_Of_Memory }
 		return out, own, .Ok
 	}
+	// Avoid heap allocation for short non-JSON numbers that alias `buf` (normalization adds at most 1 byte).
+	if tape.aliases_buf(raw_s, buf) && len(raw_s) <= 64 {
+		tmp: [65]u8 = ---
+		ns, _, nstat := spell.normalize_decimal_text(raw_s, tmp[:], allocator)
+		if nstat != .Ok { return "", false, from_norm_status(nstat) }
+		if len(ns) <= len(buf) {
+			copy(buf, ns)
+			return string(buf[:len(ns)]), false, .Ok
+		}
+		cp, cerr := clone_str_checked(ns, allocator)
+		if cerr != nil { return "", false, .Out_Of_Memory }
+		return cp, true, .Ok
+	}
 	// Pass `nil` if `raw_s` aliases `buf` so `normalize_decimal_text` never overwrites its own input.
 	ns, nown, nstat := spell.normalize_decimal_text(raw_s, nil if tape.aliases_buf(raw_s, buf) else buf, allocator)
 	if raw_buf != nil { delete(raw_buf, allocator) }
-	switch nstat {
-	case .Ok:            return ns, nown, .Ok
-	case .Out_Of_Memory: return "", false, .Out_Of_Memory
-	case .Invalid:       return "", false, .Not_Number
-	}
-	return "", false, .Not_Number
+	return ns, nown, from_norm_status(nstat)
 }
 
-@(private, require_results)
+@(require_results)
 number_text_ex :: proc(v: Value, buf: []u8, allocator: runtime.Allocator) -> (s: string, owned: bool, status: Number_Status) {
 	#partial switch x in v {
 	case i64:         return format_i64_num(x, buf, allocator)
@@ -271,6 +261,7 @@ classify_nonfinite :: proc "contextless" (f: f64) -> Non_Finite {
 number_special :: proc(v: Value) -> (nonfinite: Non_Finite, raw_bytes: []u8) {
 	#partial switch x in v {
 	case f64: return classify_nonfinite(x), nil
+	case Number_Text: return .None, transmute([]u8)x.text
 	case Node_Ref:
 		if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) { return .None, nil }
 		t := x.doc.nodes[x.node]
@@ -285,12 +276,15 @@ number_special :: proc(v: Value) -> (nonfinite: Non_Finite, raw_bytes: []u8) {
 	return .None, nil
 }
 
-@(private = "file", require_results)
-node_text_alloc :: #force_inline proc(doc: ^tape.Document, t: tape.Token, buf: []u8, allocator: runtime.Allocator) -> (s: string, owned, ok: bool) {
-	decoded, mem_buf, status := tape.decode_text(doc, t, buf, allocator)
-	if status != .Ok { return "", false, false }
-	if mem_buf == nil { return decoded, false, true }
-	return own_decoded_bytes(decoded, mem_buf, allocator)
+@(private, require_results)
+clone_str_checked :: #force_inline proc(s: string, allocator: runtime.Allocator) -> (string, runtime.Allocator_Error) {
+	if len(s) == 0 { return "", nil }
+	cp, err := strings.clone(s, allocator)
+	if err != nil || len(cp) != len(s) || raw_data(cp) == nil {
+		delete(cp, allocator)
+		return "", err if err != nil else .Out_Of_Memory
+	}
+	return cp, nil
 }
 
 // Appends `item` to an inline stack buffer `[N]T`, spilling once into heap `overflow` when full.
@@ -308,7 +302,5 @@ stack_push :: proc(ib: ^[$N]$T, sp: ^int, hs: ^[dynamic]T, item: T) -> runtime.A
 		_, _ = append(hs, ..ib[:sp^])
 		sp^ = 0
 	}
-	prev := len(hs^)
-	if _, aerr := append(hs, item); aerr != nil || len(hs^) != prev + 1 { return .Out_Of_Memory }
-	return nil
+	return push_one(hs, item)
 }

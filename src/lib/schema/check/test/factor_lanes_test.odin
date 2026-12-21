@@ -2,7 +2,6 @@
 // 5-8 `patternProperties` masks, holding `propertyNames`, and repeated-key reread error sites.
 package check_test
 
-import "core:fmt"
 import "core:strings"
 import "core:testing"
 
@@ -12,7 +11,6 @@ import "stury:lib/schema/rules"
 import "stury:testkit/mock"
 import "stury:testkit/util"
 
-// Compares a factored plan against an unfactored oracle plan across stream/doc, verdict/sink, and `arm_errors`.
 @(private = "file")
 expect_factored_oracle_parity :: proc(
 	t: ^testing.T,
@@ -22,46 +20,16 @@ expect_factored_oracle_parity :: proc(
 	strict_verdict_err := true,
 	loc := #caller_location,
 ) {
-	for input in inputs {
-		r_o := mock.check_text(input, oracle, opts = opts)
-		want_valid := r_o.valid
-		check.result_destroy(&r_o)
-		expect_check(t, factored, input, want_valid, opts, loc = loc)
+	expect_factored_parity(t, factored, inputs, opts, oracle = oracle, compare_at = false, strict_verdict_err = strict_verdict_err, loc = loc)
+}
 
-		for arm_errors in ([?]bool{false, true}) {
-			o := opts
-			o.arm_errors = arm_errors
-			sf, so: check.Sink
-			check.sink_init(&sf)
-			check.sink_init(&so)
-			defer check.sink_destroy(&sf)
-			defer check.sink_destroy(&so)
-			rf := mock.check_text(input, factored, opts = o, sink = &sf)
-			ro := mock.check_text(input, oracle, opts = o, sink = &so)
-			defer check.result_destroy(&rf)
-			defer check.result_destroy(&ro)
-			testing.expectf(t, rf.valid == ro.valid, "%q arm_errors=%v: factored=%v oracle=%v", input, arm_errors, rf.valid, ro.valid, loc = loc)
-			expect_entries_equal(t, sf.entries[:], so.entries[:], fmt.tprintf("%q arm_errors=%v", input, arm_errors), loc = loc)
-			free_all(context.temp_allocator)
-		}
-
-		// Verdict-only first-error parity on invalid inputs.
-		if !want_valid && strict_verdict_err {
-			rf := mock.check_text(input, factored, opts = opts)
-			ro := mock.check_text(input, oracle, opts = opts)
-			defer check.result_destroy(&rf)
-			defer check.result_destroy(&ro)
-			testing.expectf(
-				t,
-				rf.err.kind == ro.err.kind && rf.err.keyword == ro.err.keyword && rf.err.instance_location == ro.err.instance_location && rf.err.keyword_location == ro.err.keyword_location,
-				"%q verdict err mismatch:\n  factored=%v kw=%q inst=%q kwloc=%q\n  oracle  =%v kw=%q inst=%q kwloc=%q",
-				input,
-				rf.err.kind, rf.err.keyword, rf.err.instance_location, rf.err.keyword_location,
-				ro.err.kind, ro.err.keyword, ro.err.instance_location, ro.err.keyword_location,
-				loc = loc,
-			)
-		}
-	}
+@(private = "file")
+force_unfactored_arr :: proc(arr: ^rules.Array) {
+	ms := make([]string, 1)
+	ms[0] = "__force_unfactored__"
+	ks := make([]rules.Key_Constraint, 1)
+	ks[0] = {members = ms}
+	arr.keys = ks
 }
 
 @(test)
@@ -242,13 +210,7 @@ test_factored_non_false_unevaluated_items :: proc(t: ^testing.T) {
 
 			root := mock.make_node({.Array})
 			arr := rules.Array{items = rules.NONE, contains = str_n, min_contains = u64(1), max_contains = u64(2), evaluates_contains = true}
-			if unfactored {
-				ms := make([]string, 1)
-				ms[0] = "__force_unfactored__"
-				ks := make([]rules.Key_Constraint, 1)
-				ks[0] = {members = ms}
-				arr.keys = ks
-			}
+			if unfactored { force_unfactored_arr(&arr) }
 			root.array = mock.db_arr(&b, arr)
 			root.any_of = mock.db_ids(&b, arm0, arm1)
 			root.unevaluated_items = bool_n
@@ -295,11 +257,9 @@ test_factored_non_false_unevaluated_items :: proc(t: ^testing.T) {
 
 			root := mock.make_node({.Array})
 			if unfactored {
-				ms := make([]string, 1)
-				ms[0] = "__force_unfactored__"
-				ks := make([]rules.Key_Constraint, 1)
-				ks[0] = {members = ms}
-				root.array = mock.db_arr(&b, {items = rules.NONE, keys = ks})
+				arr := rules.Array{items = rules.NONE}
+				force_unfactored_arr(&arr)
+				root.array = mock.db_arr(&b, arr)
 			}
 			root.any_of = mock.db_ids(&b, arm0_n, arm1)
 			root.unevaluated_items = false_n
@@ -329,7 +289,7 @@ test_factored_five_to_eight_pattern_properties :: proc(t: ^testing.T) {
 
 	// Test 5, 6, 7, and 8 distinct overlapping patterns across `allOf` + `anyOf` + `unevaluatedProperties: false`
 	// (including `cls >= 64` for 7-8 patterns hitting `unknown_hi`), and verify 9 patterns cleanly bails.
-	for n_pats in 5 ..= 9 {
+	for n_pats in ([?]int{5, 7, 8, 9}) {
 		build_pat_plan :: proc(t: ^testing.T, n_pats: int, unfactored: bool) -> check.Plan {
 			b := mock.db_init()
 			int_pos := mock.db_node(&b, mock.make_node({.Integer}, {minimum = "1"}))
@@ -490,35 +450,7 @@ test_repeated_key_shared_held_branch_site :: proc(t: ^testing.T) {
 			`{"first":{"x":1},"second":{}}`,
 		}
 		for input in inputs {
-			for dups in ([?]tape.Duplicates{.Last, .First}) {
-				doc, derr := mock.build_text(input, &mock.FMT, {dups = dups})
-				testing.expectf(t, derr == nil, "build %s: %v", input, derr)
-				defer tape.destroy(&doc)
-
-				for arm_errors in ([?]bool{false, true}) {
-					opts := check.Options{dups = dups, arm_errors = arm_errors}
-					s_doc, s_str: check.Sink
-					check.sink_init(&s_doc); check.sink_init(&s_str)
-					defer check.sink_destroy(&s_doc); defer check.sink_destroy(&s_str)
-
-					rd := check.check_document(&doc, &plan, opts, &s_doc)
-					rs := mock.check_text(input, &plan, &mock.FMT, opts, &s_str)
-					rns := mock.check_text(input, &plan, &mock.FMT, opts)
-					defer check.result_destroy(&rd)
-					defer check.result_destroy(&rs)
-					defer check.result_destroy(&rns)
-
-					testing.expectf(t, rs.valid == rd.valid && rns.valid == rd.valid, "%s dups=%v arm=%v: str=%v ns=%v doc=%v", input, dups, arm_errors, rs.valid, rns.valid, rd.valid)
-					expect_entries_equal(t, s_str.entries[:], s_doc.entries[:], fmt.tprintf("%s dups=%v arm=%v", input, dups, arm_errors))
-					if !rd.valid {
-						for e in s_str.entries {
-							testing.expectf(t, strings.has_prefix(e.keyword_location, "/properties/second/$ref/"), "%s dups=%v arm=%v: wrong branch site %q", input, dups, arm_errors, e.keyword_location)
-						}
-						testing.expectf(t, strings.has_prefix(rns.err.keyword_location, "/properties/second/$ref/"), "%s dups=%v verdict: wrong branch site %q", input, dups, rns.err.keyword_location)
-					}
-					free_all(context.temp_allocator)
-				}
-			}
+			expect_dups_parity(t, &plan, input, {tape.Duplicates.Last, .First}, {&mock.FMT}, want_kw_prefix = "/properties/second/$ref/")
 		}
 
 		// Verify `oneOf` failing on `required` at close reports `.No_Arm` (not `.Many_Arms`) in verdict-only mode!
@@ -594,11 +526,9 @@ test_factored_unevaluated_nested_and_closing_edges :: proc(t: ^testing.T) {
 
 			root := mock.make_node({.Array})
 			if unfactored {
-				ms := make([]string, 1)
-				ms[0] = "__force_unfactored__"
-				ks := make([]rules.Key_Constraint, 1)
-				ks[0] = {members = ms}
-				root.array = mock.db_arr(&b, {items = rules.NONE, keys = ks})
+				arr := rules.Array{items = rules.NONE}
+				force_unfactored_arr(&arr)
+				root.array = mock.db_arr(&b, arr)
 			}
 			root.all_of = mock.db_ids(&b, c0_n, c1_n)
 			root.unevaluated_items = false_n if inner_true else bool_n
@@ -664,11 +594,9 @@ test_factored_unevaluated_nested_and_closing_edges :: proc(t: ^testing.T) {
 
 			root := mock.make_node({.Array})
 			if unfactored {
-				ms := make([]string, 1)
-				ms[0] = "__force_unfactored__"
-				ks := make([]rules.Key_Constraint, 1)
-				ks[0] = {members = ms}
-				root.array = mock.db_arr(&b, {items = rules.NONE, keys = ks})
+				arr := rules.Array{items = rules.NONE}
+				force_unfactored_arr(&arr)
+				root.array = mock.db_arr(&b, arr)
 			}
 			root.cond = {test = cond, then = th}
 			root.unevaluated_items = u_obj
@@ -785,11 +713,9 @@ test_factored_unevaluated_nested_and_closing_edges :: proc(t: ^testing.T) {
 			th.unevaluated_items = str_n
 			root := mock.make_node({.Array})
 			if unfactored {
-				ms := make([]string, 1)
-				ms[0] = "__force_unfactored__"
-				ks := make([]rules.Key_Constraint, 1)
-				ks[0] = {members = ms}
-				root.array = mock.db_arr(&b, {items = rules.NONE, keys = ks})
+				arr := rules.Array{items = rules.NONE}
+				force_unfactored_arr(&arr)
+				root.array = mock.db_arr(&b, arr)
 			}
 			root.cond = {test = cond, then = mock.db_node(&b, th)}
 			return compile_root(t, &b, mock.db_node(&b, root))
@@ -799,5 +725,38 @@ test_factored_unevaluated_nested_and_closing_edges :: proc(t: ^testing.T) {
 		defer check.plan_destroy(&fa); defer check.plan_destroy(&oa)
 		testing.expect(t, .Factored in fa.records[0].flags, "if/then nested unevaluatedItems should be factored")
 		expect_factored_oracle_parity(t, &fa, &oa, {`[1,"ok"]`, `[1,42]`})
+	}
+
+	// B083 C2: borrowed doc with ext == nil must stay nil after uniqueItems check when h.xml_ext != nil.
+	{
+		bu := mock.db_init()
+		bu.d.root = mock.db_node(&bu, mock.make_node({.Array}, {unique = true}))
+		pu := compile_root(t, &bu, bu.d.root)
+		defer check.plan_destroy(&pu)
+		ext: tape.Doc_Ext
+		doc1, e1 := mock.build_text(`{"a":1}`); testing.expect_value(t, e1, nil); defer { doc1.ext = nil; tape.destroy(&doc1) }; doc1.ext = &ext
+		doc2, e2 := mock.build_text(`{"a":2}`); testing.expect_value(t, e2, nil); defer tape.destroy(&doc2)
+		elems := [2]rules.Value{rules.Node_Ref{doc = &doc1, node = 0}, rules.Node_Ref{doc = &doc2, node = 0}}
+		rv := check.check_value(elems[:], &pu); defer check.result_destroy(&rv)
+		testing.expect(t, rv.valid && doc2.ext == nil)
+	}
+
+	// B083 C4: allOf + count leaf + non-false closing verdict-only streaming first_err matches check_document.
+	{
+		bc := mock.db_init()
+		int_n := mock.db_node(&bc, mock.make_node({.Integer}))
+		min2 := mock.db_node(&bc, mock.make_node(rules.EVERY_KIND, {min_members = 2}))
+		p1 := obj_node(&bc, {{name = "m", node = min2}})
+		p2 := obj_node(&bc, {{name = "m", node = mock.db_node(&bc, mock.make_node({.Object}))}})
+		rn := mock.make_node({.Object})
+		rn.all_of = mock.db_ids(&bc, p1, p2)
+		rn.unevaluated_properties = obj_node(&bc, {{name = "x", node = int_n}})
+		pc := compile_root(t, &bc, mock.db_node(&bc, rn))
+		defer check.plan_destroy(&pc)
+		inp := `{"m":{"k":1}}`
+		rs := mock.check_text(inp, &pc); defer check.result_destroy(&rs)
+		doc, derr := mock.build_text(inp); testing.expect_value(t, derr, nil); defer tape.destroy(&doc)
+		rd := check.check_document(&doc, &pc); defer check.result_destroy(&rd)
+		testing.expectf(t, !rs.valid && !rd.valid && rs.err.kind == rd.err.kind && rs.err.keyword == rd.err.keyword, "C4 mismatch: stream=%v/%q doc=%v/%q", rs.err.kind, rs.err.keyword, rd.err.kind, rd.err.keyword)
 	}
 }

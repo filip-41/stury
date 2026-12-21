@@ -128,29 +128,31 @@ columns_close :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), o
 		}
 		when MASK_COLUMNS <= C || LAX {
 			if w.learnt {
-				passed: int
-				if cells <= 64 {
-					mask := (~u64(0) >> u64(64 - cells)) if cells > 0 else 0
-					passed = int(intrinsics.count_ones(~w.columns & mask))
-				} else {
-					passed = int(intrinsics.count_ones(~w.columns))
-					limit := min(cells, PASS_COLUMN_BITS) - 64
-					full := limit >> 6
-					for i in 0 ..< full {
-						passed += int(intrinsics.count_ones(~w.columns_hi[i]))
+				when intrinsics.type_has_field(H, "dropped") {
+					passed: int
+					if cells <= 64 {
+						mask := (~u64(0) >> u64(64 - cells)) if cells > 0 else 0
+						passed = int(intrinsics.count_ones(~w.columns & mask))
+					} else {
+						passed = int(intrinsics.count_ones(~w.columns))
+						limit := min(cells, PASS_COLUMN_BITS) - 64
+						full := limit >> 6
+						for i in 0 ..< full {
+							passed += int(intrinsics.count_ones(~w.columns_hi[i]))
+						}
+						if rem := limit & 63; rem != 0 {
+							passed += int(intrinsics.count_ones(~w.columns_hi[full] & ((u64(1) << u64(rem)) - 1)))
+						}
+						if (w.columns_hi[2] >> 63) == 0 && cells > PASS_COLUMN_BITS {
+							passed += cells - PASS_COLUMN_BITS
+						}
 					}
-					if rem := limit & 63; rem != 0 {
-						passed += int(intrinsics.count_ones(~w.columns_hi[full] & ((u64(1) << u64(rem)) - 1)))
-					}
-					if (w.columns_hi[2] >> 63) == 0 && cells > PASS_COLUMN_BITS {
-						passed += cells - PASS_COLUMN_BITS
-					}
+					w.h.dropped += u64(passed)
 				}
-				w.h.dropped += u64(passed)
 				return
 			}
 			// A hook whose steps differ from record to record takes every column of every record.
-			if w.h.alike {
+			if hook_alike(w.h) {
 				w.columns = w.taken
 				w.columns_hi = w.taken_hi
 				if cells < 64 {
@@ -168,15 +170,17 @@ columns_close :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), o
 			w.learnt = true
 		} else {
 			if w.learnt {
-				passed := int(intrinsics.count_ones(~w.columns & (column_bit(cells) - 1)))
-				if w.columns >> 63 == 0 && cells > hook.COLUMN_BITS {
-					passed += cells - hook.COLUMN_BITS
+				when intrinsics.type_has_field(H, "dropped") {
+					passed := int(intrinsics.count_ones(~w.columns & (column_bit(cells) - 1)))
+					if w.columns >> 63 == 0 && cells > hook.COLUMN_BITS {
+						passed += cells - hook.COLUMN_BITS
+					}
+					w.h.dropped += u64(passed)
 				}
-				w.h.dropped += u64(passed)
 				return
 			}
 			// A hook whose steps differ from record to record takes every column of every record.
-			if w.h.alike {
+			if hook_alike(w.h) {
 				w.columns = w.taken | ~(column_bit(cells) - 1) if cells < hook.COLUMN_BITS else w.taken
 			}
 			w.learnt = true

@@ -1,6 +1,5 @@
 package xsd
 
-import "core:slice"
 import "stury:lib/schema/rules"
 
 @(private)
@@ -16,7 +15,7 @@ Particle_Kind :: enum u8 {
 Compiled_Particle :: struct {
 	name:     string,
 	children: []Compiled_Particle,
-	wildcard: Xsd_Wildcard,
+	wildcard: rules.Xml_Wildcard,
 	min_occ:  u64,
 	max_occ:  u64,
 	offset:   u64, // DTD source offset for unresolved child diagnostics
@@ -63,6 +62,14 @@ sat_add :: proc "contextless" (a, b: u64) -> u64 {
 }
 
 @(private)
+shared_cap_rem :: proc "contextless" (om_max, br_max: u64) -> (rem: u64, ok: bool) {
+	if om_max > 1 && om_max != UNBOUNDED && br_max != UNBOUNDED && om_max > br_max {
+		return om_max - br_max, true
+	}
+	return 0, false
+}
+
+@(private = "file")
 mr_add_node :: proc(b: ^Desc_Builder, m: ^Member_Range, nid: rules.Node_Index) {
 	if m.first_node == rules.NONE { m.first_node = nid; return }
 	if m.first_node == nid { return }
@@ -75,7 +82,7 @@ mr_add_node :: proc(b: ^Desc_Builder, m: ^Member_Range, nid: rules.Node_Index) {
 	_ = db_push(b, &m.extra_nodes, nid)
 }
 
-@(private)
+@(private = "file")
 mr_merge_nodes :: proc(b: ^Desc_Builder, dst, src: ^Member_Range) {
 	if src.first_node != rules.NONE { mr_add_node(b, dst, src.first_node) }
 	for nid in src.extra_nodes { mr_add_node(b, dst, nid) }
@@ -93,7 +100,7 @@ mr_combine_node :: proc(b: ^Desc_Builder, m: ^Member_Range) -> rules.Node_Index 
 }
 
 @(private = "file")
-ps_init :: proc(b: ^Desc_Builder, cap_hint := 4) -> Particle_Summary {
+ps_init :: proc(b: ^Desc_Builder, cap_hint: int) -> Particle_Summary {
 	return {
 		members = make([dynamic]Member_Range, 0, cap_hint, b.scratch),
 		index   = make(map[string]int, max(cap_hint, 4), b.scratch),
@@ -120,7 +127,7 @@ ps_get_or_add :: proc(b: ^Desc_Builder, ps: ^Particle_Summary, name: string) -> 
 }
 
 @(private = "file")
-ps_merge_seq_member :: proc(
+ps_merge_member :: proc(
 	b: ^Desc_Builder,
 	res: ^Particle_Summary,
 	name: string,
@@ -128,40 +135,20 @@ ps_merge_seq_member :: proc(
 	supply: int,
 	single_node: rules.Node_Index,
 	merge_from: ^Member_Range,
-) -> bool {
-	m, _, existed := ps_get_or_add(b, res, name)
-	if m == nil { return false }
-	if max_o > 0 {
-		if merge_from != nil { mr_merge_nodes(b, m, merge_from) } else { mr_add_node(b, m, single_node) }
-	}
-	if existed {
-		m.min_occ = sat_add(m.min_occ, min_o)
-		m.max_occ = sat_add(m.max_occ, max_o)
-		m.supply_count += supply
-	} else {
-		m.min_occ, m.max_occ, m.supply_count = min_o, max_o, supply
-	}
-	return true
-}
-
-@(private = "file")
-record_choice_branch_member :: proc(
-	b: ^Desc_Builder,
-	res: ^Particle_Summary,
-	aggs: ^[dynamic]Choice_Stats,
-	name: string,
-	min_o, max_o: u64,
-	single_node: rules.Node_Index,
-	merge_from: ^Member_Range,
+	aggs: ^[dynamic]Choice_Stats = nil,
 ) -> bool {
 	m, idx, existed := ps_get_or_add(b, res, name)
 	if m == nil { return false }
 	if max_o > 0 {
 		if merge_from != nil { mr_merge_nodes(b, m, merge_from) } else { mr_add_node(b, m, single_node) }
 	}
-	if !existed {
-		return db_push(b, aggs, Choice_Stats{min_occ = min_o, max_occ = max_o, seen = 1})
+	if aggs == nil {
+		m.min_occ = sat_add(m.min_occ, min_o)
+		m.max_occ = sat_add(m.max_occ, max_o)
+		m.supply_count += supply
+		return true
 	}
+	if !existed { return db_push(b, aggs, Choice_Stats{min_occ = min_o, max_occ = max_o, seen = 1}) }
 	a := &aggs^[idx]
 	a.seen += 1
 	a.min_occ = min(a.min_occ, min_o)
@@ -186,17 +173,14 @@ summarize_particle :: proc(
 
 	switch p.kind {
 	case .Any:
-		res = ps_init(b, 0)
-		res.has_wildcard = p_max > 0
-		res.can_empty = p_min == 0 || p_max == 0
-		return res
+		return {has_wildcard = p_max > 0, can_empty = p_min == 0 || p_max == 0}
 
 	case .Elem:
 		res = ps_init(b, 1)
 		m, _, _ := ps_get_or_add(b, &res, p.name)
 		if m == nil { return {} }
 		m.first_node = p.node if p_max > 0 else rules.NONE
-		m.min_occ, m.max_occ, m.supply_count = p_min, p_max, 1
+		m.min_occ, m.max_occ, m.supply_count = p_min, p_max, 1 if p_max > 0 else 0
 		res.can_empty = p_min == 0 || p_max == 0
 		return res
 
@@ -207,7 +191,7 @@ summarize_particle :: proc(
 			ch := &p.children[i]
 			if ch.kind == .Elem {
 				if ch.min_occ > 0 && ch.max_occ > 0 { all_empty = false }
-				if !ps_merge_seq_member(b, &res, ch.name, ch.min_occ, ch.max_occ, 1, ch.node, nil) { return {} }
+				if !ps_merge_member(b, &res, ch.name, ch.min_occ, ch.max_occ, 1 if ch.max_occ > 0 else 0, ch.node, nil) { return {} }
 				continue
 			}
 			if ch.kind == .Any {
@@ -220,7 +204,7 @@ summarize_particle :: proc(
 			if !sub.can_empty { all_empty = false }
 			if sub.has_wildcard && p_max > 0 { res.has_wildcard = true }
 			for &sm in sub.members {
-				if !ps_merge_seq_member(b, &res, sm.name, sm.min_occ, sm.max_occ, sm.supply_count, rules.NONE, &sm) { return {} }
+				if !ps_merge_member(b, &res, sm.name, sm.min_occ, sm.max_occ, sm.supply_count, rules.NONE, &sm) { return {} }
 			}
 		}
 		for &m in res.members {
@@ -232,9 +216,7 @@ summarize_particle :: proc(
 
 	case .Choice:
 		if len(p.children) == 0 {
-			res = ps_init(b, 0)
-			res.can_empty = true
-			return res
+			return {can_empty = true}
 		}
 		flat := make([dynamic]^Compiled_Particle, 0, len(p.children), b.scratch)
 		any_empty := false
@@ -246,7 +228,7 @@ summarize_particle :: proc(
 		for br in flat {
 			if br.kind == .Elem {
 				if br.min_occ == 0 || br.max_occ == 0 { any_empty = true }
-				if !record_choice_branch_member(b, &res, &aggs, br.name, br.min_occ, br.max_occ, br.node, nil) { return {} }
+				if !ps_merge_member(b, &res, br.name, br.min_occ, br.max_occ, 0, br.node, nil, &aggs) { return {} }
 				continue
 			}
 			if br.kind == .Any {
@@ -259,7 +241,7 @@ summarize_particle :: proc(
 			if sub.can_empty { any_empty = true }
 			if sub.has_wildcard && p_max > 0 { res.has_wildcard = true }
 			for &sm in sub.members {
-				if !record_choice_branch_member(b, &res, &aggs, sm.name, sm.min_occ, sm.max_occ, rules.NONE, &sm) { return {} }
+				if !ps_merge_member(b, &res, sm.name, sm.min_occ, sm.max_occ, 0, rules.NONE, &sm, &aggs) { return {} }
 			}
 		}
 		num_branches := len(flat)
@@ -268,7 +250,7 @@ summarize_particle :: proc(
 			br_min := a.min_occ if (a.seen == num_branches && !any_empty) else 0
 			m.min_occ = sat_mul(p_min, br_min)
 			m.max_occ = sat_mul(p_max, a.max_occ)
-			m.supply_count = 1
+			m.supply_count = 1 if m.max_occ > 0 else 0
 		}
 		res.can_empty = p_min == 0 || p_max == 0 || any_empty
 		return res
@@ -284,7 +266,7 @@ build_content_object :: proc(
 	root_particle: ^Compiled_Particle,
 	mixed, nillable: bool,
 	title, doc_text: string,
-	target_idx: rules.Node_Index = rules.NONE,
+	target_idx: rules.Node_Index,
 ) -> rules.Node_Index {
 	if db_failed(b) { return rules.NONE }
 	sum: Particle_Summary
@@ -292,8 +274,7 @@ build_content_object :: proc(
 		sum = summarize_particle(b, root_particle, false, 0)
 		if db_failed(b) { return rules.NONE }
 	} else {
-		sum = ps_init(b, 0)
-		sum.can_empty = true
+		sum = {can_empty = true}
 	}
 	has_wildcard := sum.has_wildcard
 
@@ -311,7 +292,25 @@ build_content_object :: proc(
 			elem_node := mr_combine_node(b, &cm)
 			if db_failed(b) { return rules.NONE }
 			outer_elem_nodes[i] = elem_node
-			final_node = db_wrap_array(b, elem_node, cm.min_occ, cm.max_occ) if cm.max_occ > 1 else elem_node
+			if cm.max_occ > 1 {
+				final_node = db_wrap_array(b, elem_node, cm.min_occ, cm.max_occ)
+			} else {
+				final_node = elem_node
+				tidx := rules.ref_end(b.d, elem_node)
+				if tidx == rules.NONE { tidx = elem_node }
+				if tidx != rules.NONE && .Array in b.d.nodes[tidx].kinds && len(b.d.nodes[tidx].any_of) == 0 {
+					tn := b.d.nodes[tidx]
+					cap_n := db_scalar(b, rules.Node{kinds = rules.EVERY_KIND, rules = {max_items = 1}})
+					ao, aerr := make([]rules.Node_Index, 2, b.allocator)
+					if aerr != nil { db_note_alloc_fail(b); return rules.NONE }
+					ao[0], ao[1] = elem_node, cap_n
+					final_node = db_scalar(b, rules.Node{
+						kinds = rules.EVERY_KIND, all_of = ao,
+						attributes = tn.attributes, xsd_nillable = tn.xsd_nillable,
+						xsd_type_flags = tn.xsd_type_flags, xsd_builtin = tn.xsd_builtin,
+					})
+				}
+			}
 		}
 		if db_failed(b) { return rules.NONE }
 		kept := db_keep(b, cm.name)
@@ -334,7 +333,7 @@ build_content_object :: proc(
 	// Determine allowed JSON/XML kinds BEFORE compiling `all_of` constraints so constraints allow
 	// `.Null` / `.String` pass-through whenever the outer object permits them.
 	kinds := rules.Kinds{.Object}
-	if mixed { kinds += {.String} }
+	if mixed && sum.can_empty { kinds += {.String} }
 	if sum.can_empty || nillable { kinds += {.Null} }
 	non_obj_kinds := kinds - {.Object}
 
@@ -345,12 +344,8 @@ build_content_object :: proc(
 		if db_failed(b) { return rules.NONE }
 	}
 
-	members_out: []rules.Member
-	if len(members_dyn) > 0 {
-		m_sl, merr := slice.clone(members_dyn[:], b.allocator)
-		if merr != nil { db_note_alloc_fail(b); return rules.NONE }
-		members_out = m_sl
-	}
+	members_out, ok_m := db_clone_slice(b, members_dyn[:])
+	if !ok_m { return rules.NONE }
 
 	add_node := rules.NONE if has_wildcard else db_singleton(b, .False)
 	if db_failed(b) { delete(members_out, b.allocator); return rules.NONE }
@@ -362,12 +357,8 @@ build_content_object :: proc(
 		if db_failed(b) { return rules.NONE }
 	}
 
-	all_of_out: []rules.Node_Index
-	if len(all_of_dyn) > 0 {
-		ao_sl, aerr := slice.clone(all_of_dyn[:], b.allocator)
-		if aerr != nil { db_note_alloc_fail(b); return rules.NONE }
-		all_of_out = ao_sl
-	}
+	all_of_out, ok_ao := db_clone_slice(b, all_of_dyn[:])
+	if !ok_ao { return rules.NONE }
 
 	node := rules.Node{
 		kinds = kinds, array = -1, object = obj_idx, all_of = all_of_out,
@@ -422,7 +413,7 @@ collect_constraints :: proc(
 					om := &outer.members[oidx]
 					if om.supply_count == 1 {
 						_ = db_push(b, &group_only, sm.name)
-					} else if om.max_occ > 1 && om.max_occ != UNBOUNDED && sm.max_occ != UNBOUNDED && om.max_occ > sm.max_occ {
+					} else if _, ok_r := shared_cap_rem(om.max_occ, sm.max_occ); ok_r {
 						has_shared_cap = true
 					}
 				}
@@ -445,8 +436,8 @@ collect_constraints :: proc(
 					oidx, ok := outer.index[sm.name]
 					if !ok { continue }
 					om := &outer.members[oidx]
-					if om.supply_count > 1 && om.max_occ > 1 && om.max_occ != UNBOUNDED && sm.max_occ != UNBOUNDED && om.max_occ > sm.max_occ {
-						if !db_push(b, &absent_m, rules.Member{name = db_keep(b, sm.name), node = make_item_count_node(b, 0, om.max_occ - sm.max_occ)}) {
+					if rem, ok_r := shared_cap_rem(om.max_occ, sm.max_occ); om.supply_count > 1 && ok_r {
+						if !db_push(b, &absent_m, rules.Member{name = db_keep(b, sm.name), node = make_item_count_node(b, 0, rem)}) {
 							return
 						}
 					}

@@ -57,15 +57,8 @@ unmarshal :: proc(src: []u8, target: ^$T, spec := Spec.Html, read := Unmarshal_O
 }
 
 @(private = "file")
-html_build_doc :: proc(src: []u8, opts: tape.Options, scratch: runtime.Allocator, ctx: rawptr) -> (tape.Document, tape.Error) {
-	spec := (^Spec)(ctx)^
-	return build(src, spec, opts, scratch)
-}
-
-@(private = "file")
 unmarshal_into :: proc(src: []u8, target: rawptr, T: typeid, spec: Spec, read: Unmarshal_Options, opts: Options, caller: runtime.Allocator) -> tape.Error {
 	if spec > max(Spec) { return tape.Bad_Option{"spec"} }
-	s := spec
 	cfg := markup.Unmarshal_Config{tag = TAG, rules = &RULES, table_key = table_key_text}
-	return markup.unmarshal_doc(src, target, T, &FORMATS[spec], read, opts, cfg, html_build_doc, &s, caller)
+	return markup.unmarshal_doc(src, target, T, &FORMATS[spec], read, opts, cfg, spec, build, caller)
 }

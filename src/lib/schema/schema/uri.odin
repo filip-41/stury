@@ -6,7 +6,7 @@ import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/schema/rules"
 
-// Returns the URI scheme and whether `uri` has an explicit RFC 3986 scheme.
+// Returns the URI scheme and whether `uri` has an explicit scheme (RFC 3986 Appendix B split, without validating scheme characters).
 @(require_results)
 uri_scheme :: proc(uri: string) -> (scheme: string, has_scheme: bool) {
 	u := rules.uri_split(uri)
@@ -97,10 +97,11 @@ lowered :: proc(s: string, allocator: runtime.Allocator) -> (string, bool) {
 @(private = "file")
 normal_escapes :: proc(part: string, allocator: runtime.Allocator) -> (string, bool) {
 	if strings.index_byte(part, '%') < 0 { return part, false }
-	out := make([dynamic]u8, 0, len(part), allocator)
+	out, oerr := make([dynamic]u8, 0, len(part), allocator)
+	if oerr != nil { return part, false }
 	for i := 0; i < len(part); i += 1 {
 		b, ok := u8(0), false
-		if part[i] == '%' && i + 2 < len(part) { b, ok = hex_byte(part[i + 1:i + 3]) }
+		if part[i] == '%' && i + 2 < len(part) { b, ok = spell.hex_byte(part[i + 1], part[i + 2]) }
 		if !ok { append(&out, part[i]); continue }
 		if ('A' <= b && b <= 'Z') || ('a' <= b && b <= 'z') || ('0' <= b && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' {
 			append(&out, b)
@@ -113,19 +114,13 @@ normal_escapes :: proc(part: string, allocator: runtime.Allocator) -> (string, b
 	return string(out[:]), true
 }
 
-// The byte two hex digits spell. `digits` has two bytes.
-@(private = "file")
-hex_byte :: proc "contextless" (digits: string) -> (u8, bool) {
-	hi, lo := spell.HEX_NIBBLE[digits[0]], spell.HEX_NIBBLE[digits[1]]
-	return hi << 4 | lo, (hi | lo) & 0xf0 == 0
-}
-
 // RFC 3986 section 5.2.4.
 @(private = "file")
 remove_dots :: proc(path: string, allocator: runtime.Allocator) -> (string, bool) {
 	if strings.index_byte(path, '.') < 0 { return path, false }
 	abs := len(path) > 0 && path[0] == '/'
-	out := make([dynamic]u8, 0, len(path), allocator)
+	out, oerr := make([dynamic]u8, 0, len(path), allocator)
+	if oerr != nil { return path, false }
 	for rest := path; rest != ""; {
 		switch {
 		case strings.has_prefix(rest, "../"): rest = rest[3:]
@@ -147,20 +142,24 @@ remove_dots :: proc(path: string, allocator: runtime.Allocator) -> (string, bool
 	return string(out[:]), true
 }
 
-// The text of a URI fragment with its percent escapes decoded, whether it had any, and whether they were all valid.
+// The text of a URI fragment with its percent escapes decoded, and whether all escapes were valid.
 @(private)
-percent_decode :: proc(s: string, allocator: runtime.Allocator) -> (string, bool, bool) {
-	if strings.index_byte(s, '%') < 0 { return s, false, true }
-	out := make([dynamic]u8, 0, len(s), allocator)
+percent_decode :: proc(s: string, allocator: runtime.Allocator) -> (string, bool) {
+	if strings.index_byte(s, '%') < 0 { return s, true }
+	out, oerr := make([dynamic]u8, 0, len(s), allocator)
+	if oerr != nil { return "", false }
 	for i := 0; i < len(s); i += 1 {
-		if s[i] != '%' { append(&out, s[i]); continue }
-		if i + 2 >= len(s) { delete(out); return "", false, false }
-		b, ok := hex_byte(s[i + 1:i + 3])
-		if !ok { delete(out); return "", false, false }
-		append(&out, b)
+		if s[i] != '%' {
+			if _, aerr := append(&out, s[i]); aerr != nil { delete(out); return "", false }
+			continue
+		}
+		if i + 2 >= len(s) { delete(out); return "", false }
+		b, ok := spell.hex_byte(s[i + 1], s[i + 2])
+		if !ok { delete(out); return "", false }
+		if _, aerr := append(&out, b); aerr != nil { delete(out); return "", false }
 		i += 2
 	}
-	return string(out[:]), true, true
+	return string(out[:]), true
 }
 
 // Whether `s` is a plain name for `$anchor` or a `#name` `$id` under `draft`. The drafts up to 2019-09 take a letter

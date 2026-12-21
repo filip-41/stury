@@ -4,7 +4,7 @@ package check
 import "base:intrinsics"
 
 @(private)
-factor_eval :: #force_inline proc "contextless" (f: ^Factor, failed: u64, op_idx: i16 = 0) -> bool #no_bounds_check {
+factor_eval :: #force_inline proc "contextless" (f: ^Factor, failed: u64, op_idx: i16) -> bool #no_bounds_check {
 	ok, _ := eval_parts(f, failed, op_idx, false)
 	return ok
 }
@@ -73,11 +73,6 @@ judged :: #force_inline proc "contextless" (fo: ^Factored_Open, parts: u64) -> b
 }
 
 @(private = "file")
-factor_doomed :: proc "contextless" (f: ^Factor, failed: u64) -> bool {
-	return f.monotone && !op_can_pass(f, failed, 0)
-}
-
-@(private = "file")
 op_can_pass :: proc "contextless" (f: ^Factor, failed: u64, op_idx: i16) -> bool #no_bounds_check {
 	op := f.ops[op_idx]
 	switch op.kind {
@@ -112,9 +107,9 @@ fail_doomed_factored :: proc(h: ^Checker, fo: ^Factored_Open) {
 }
 
 @(private = "file")
-factored_failing_op :: proc "contextless" (f: ^Factor, failed: u64) -> i16 #no_bounds_check {
-	if len(f.ops) == 0 { return -1 }
-	idx := i16(0)
+descend_failing_op :: proc "contextless" (f: ^Factor, failed: u64) -> (idx: i16, via_branch: bool) #no_bounds_check {
+	if len(f.ops) == 0 { return -1, false }
+	idx = 0
 	for {
 		op := f.ops[idx]
 		#partial switch op.kind {
@@ -123,50 +118,30 @@ factored_failing_op :: proc "contextless" (f: ^Factor, failed: u64) -> i16 #no_b
 			for i in 0 ..< op.count {
 				if !factor_eval(f, failed, op.first + i) { next = op.first + i; break }
 			}
-			if next < 0 { return idx }
+			if next < 0 { return idx, via_branch }
 			idx = next
 		case .If:
-			if !op.is_dep { return idx }
+			via_branch = true
 			branch := op.count if factor_eval(f, failed, op.first) else op.else_op
-			if branch < 0 || factor_eval(f, failed, branch) { return idx }
+			if branch < 0 || factor_eval(f, failed, branch) { return idx, via_branch }
 			idx = branch
 		case:
-			return idx
+			return idx, via_branch
 		}
 	}
 }
 
 @(private, cold)
 circuit_fail_needs_replay :: #force_no_inline proc "contextless" (f: ^Factor, failed: u64) -> bool #no_bounds_check {
-	if len(f.ops) == 0 { return false }
-	idx := i16(0)
-	via_dep := false
-	for {
-		op := f.ops[idx]
-		#partial switch op.kind {
-		case .All:
-			next := i16(-1)
-			for i in 0 ..< op.count {
-				if !factor_eval(f, failed, op.first + i) { next = op.first + i; break }
-			}
-			if next < 0 { return false }
-			idx = next
-		case .If:
-			if op.is_dep { via_dep = true }
-			branch := op.count if factor_eval(f, failed, op.first) else op.else_op
-			if branch < 0 || factor_eval(f, failed, branch) { return false }
-			idx = branch
-		case .Part:
-			return via_dep || (f.replay_parts & (u64(1) << op.bit)) != 0
-		case:
-			return false
-		}
-	}
+	idx, via_branch := descend_failing_op(f, failed)
+	if idx < 0 { return false }
+	op := f.ops[idx]
+	return op.kind == .Part && (via_branch || (f.replay_parts & (u64(1) << op.bit)) != 0)
 }
 
 @(private)
 factored_circuit_first_err :: proc "contextless" (f: ^Factor, failed: u64) -> (kind: Error_Kind, kw: string) #no_bounds_check {
-	if idx := factored_failing_op(f, failed); idx >= 0 {
+	if idx, _ := descend_failing_op(f, failed); idx >= 0 {
 		op := f.ops[idx]
 		#partial switch op.kind {
 		case .Any_Mask:
@@ -186,7 +161,7 @@ factored_circuit_first_err :: proc "contextless" (f: ^Factor, failed: u64) -> (k
 	return .No_Arm, "anyOf"
 }
 
-@(private)
+@(private = "file")
 factored_can_record_first_outer :: proc "contextless" (h: ^Checker, fo: ^Factored_Open, stop_at_fo := true) -> bool #no_bounds_check {
 	if h.sink != nil || h.first_recorded || fo.saved_quiet || h.choice_depth > 0 {
 		return false
@@ -205,8 +180,13 @@ factored_can_record_first :: proc "contextless" (h: ^Checker, fo: ^Factored_Open
 }
 
 @(private)
+can_stop_factored :: #force_inline proc "contextless" (h: ^Checker) -> bool {
+	return h.sink == nil && h.dups != .Last && h.dups != .Group && h.nest_depth == 0 && h.nf == 1 && h.choice_depth == 0
+}
+
+@(private)
 can_doom_factored :: #force_inline proc "contextless" (h: ^Checker, f: ^Factor, failed: u64) -> bool {
-	if h.sink != nil || h.dups == .Last || h.dups == .Group || h.nest_depth != 0 || h.nf != 1 || h.choice_depth != 0 || !factor_doomed(f, failed) {
+	if !can_stop_factored(h) || !f.monotone || op_can_pass(f, failed, 0) {
 		return false
 	}
 	if !h.first_recorded && f.direct_errors && !factored_at(h, 0).saved_quiet && (h.subwalk_fn != nil || factored_at(h, 0).doc != nil) {
@@ -241,7 +221,7 @@ factored_open :: proc(h: ^Checker, owner: ^Record, f: ^Factor, at: u64) -> bool 
 	fo.failed, fo.seen_mask, fo.seen_wide, fo.seen_count, fo.unknown_classes = 0, 0, nil, 0, 0
 	fo.active_member, fo.saved_sink, fo.open_at, fo.arr_state, fo.doc, fo.extra = nil, h.sink, at, nil, nil, nil
 	fo.err_entries, fo.seen_pos, fo.choice_no_member = nil, nil, nil
-	fo.choice_sink.entries, fo.choice_sink.arena_ready = nil, false
+	fo.choice_sink = nil
 	fo.doc_node, fo.active_choice, fo.parent_sp, fo.unk_tracker = 0, -1, i32(h.sp), -1
 	fo.choice_mark, fo.choice_base_kw, fo.outer_kw_len, fo.outer_kw_sp, fo.cur_seen_idx = 0, 0, 0, 0, 0
 	fo.active_closing, fo.cur_seen_cls, fo.last_cls, fo.saved_choice_fo = -1, 0, 0, h.choice_sink_fo
@@ -259,7 +239,10 @@ factored_open :: proc(h: ^Checker, owner: ^Record, f: ^Factor, at: u64) -> bool 
 		if buf == nil { return false }
 		fo.seen_wide = buf
 	}
-	if f.arr != nil && !factored_arr_open(h, fo) { return false }
+	if f.arr != nil && !factored_arr_open(h, fo) {
+		factored_cleanup(h, fo)
+		return false
+	}
 	h.nf += 1
 	h.quiet, h.failed = true, false
 	return true
@@ -267,7 +250,7 @@ factored_open :: proc(h: ^Checker, owner: ^Record, f: ^Factor, at: u64) -> bool 
 
 @(private)
 factored_cleanup :: #force_inline proc(h: ^Checker, fo: ^Factored_Open) {
-	if fo.unk_tracker < 0 && !fo.using_inline_uniq && fo.arr_state == nil && fo.extra == nil && !fo.choice_sink.arena_ready && cap(fo.err_entries) == 0 && cap(fo.seen_pos) == 0 && cap(fo.choice_no_member) == 0 {
+	if fo.unk_tracker < 0 && !fo.using_inline_uniq && fo.arr_state == nil && fo.extra == nil && fo.choice_sink == nil && cap(fo.err_entries) == 0 && cap(fo.seen_pos) == 0 && cap(fo.choice_no_member) == 0 {
 		return
 	}
 	factored_cleanup_slow(h, fo)
@@ -313,21 +296,36 @@ factored_cleanup_slow :: #force_no_inline proc(h: ^Checker, fo: ^Factored_Open) 
 		free(ex, h.scratch)
 		fo.extra = nil
 	}
-	if fo.choice_sink.arena_ready { sink_destroy(&fo.choice_sink) }
+	if fo.choice_sink != nil {
+		if h.free_choice_sink == nil {
+			h.free_choice_sink = fo.choice_sink
+		} else {
+			if fo.choice_sink.arena_ready { sink_destroy(fo.choice_sink) }
+			free(fo.choice_sink, h.scratch)
+		}
+		fo.choice_sink = nil
+	}
+}
+
+@(private)
+factored_pop :: #force_inline proc(h: ^Checker) -> (fo: ^Factored_Open, owner: ^Record, open_at: u64) {
+	h.nf -= 1
+	fo = factored_at(h, h.nf)
+	owner, open_at = fo.owner, fo.open_at
+	choice_sink_restore_fo(h, fo, fo.saved_quiet)
+	h.no_factor, h.failed = fo.saved_no_factor, fo.saved_failed
+	return
 }
 
 // Closes the innermost open factored container (object OR array), settling all deferred constraints.
 @(private)
 factored_close :: proc(h: ^Checker) -> (owner: ^Record, open_at: u64, final_failed: u64, flags: Factored_Close_Flags) {
-	h.nf -= 1
-	fo := factored_at(h, h.nf)
+	fo: ^Factored_Open
+	fo, owner, open_at = factored_pop(h)
 	f := fo.factor
 	defer factored_cleanup(h, fo)
 
-	owner, open_at = fo.owner, fo.open_at
 	if fo.arr_unique_failed { flags += {.Arr_Unique_Failed} }
-	choice_sink_restore_fo(h, fo, fo.saved_quiet)
-	h.no_factor, h.failed = fo.saved_no_factor, fo.saved_failed
 
 	if h.budget.steps > 0 {
 		work := u64(len(f.ops) + len(f.required) + len(f.dep_required) + len(f.presence) + len(f.counts) + len(f.closings))
@@ -404,15 +402,20 @@ factored_close :: proc(h: ^Checker) -> (owner: ^Record, open_at: u64, final_fail
 		hi := l.max_items if is_arr else l.max_members
 		if fo.seen_count < lo || fo.seen_count > hi { spine_fail = true }
 	}
-	circuit_ok := factor_eval(f, failed, 0)
+	circuit_ok, active := eval_parts(f, failed, 0, false)
 	uneval_ok := true
 	if f.uneval_false {
-		ok, active := eval_parts(f, failed, 0, false)
-		all_ev := all_items_evaluated(f.arr, fo.arr_state, fo.seen_count, active) if is_arr else all_members_evaluated(h.plan, fo, active)
-		if !ok || !all_ev { uneval_ok = false }
+		all_ev := all_items_evaluated(f.arr, fo.arr_state, fo.seen_count, active, failed) if is_arr else all_members_evaluated(h.plan, fo, active)
+		if !circuit_ok || !all_ev { uneval_ok = false }
 	}
 	if uneval_ok && f.has_schema_closings {
-		uneval_ok = settle_root_closings(h.plan, fo, failed)
+		for cl, ci in f.closings {
+			if cl.part != CLOSING_ROOT { continue }
+			if !circuit_ok || !closing_passes(h.plan, fo, ci, active, failed) {
+				uneval_ok = false
+				break
+			}
+		}
 	}
 	if !spine_fail && circuit_ok && uneval_ok {
 		return owner, open_at, failed, flags + {.Passed}
@@ -436,32 +439,20 @@ settle_nested_closings :: #force_no_inline proc "contextless" (p: ^Plan, fo: ^Fa
 	for cl, ci in f.closings {
 		if cl.part == CLOSING_ROOT { continue }
 		cl_ok, cl_active := eval_parts(f, res, cl.root_op, false)
-		if !cl_ok || !closing_passes(p, fo, ci, cl, cl_active, res) {
+		if !cl_ok || !closing_passes(p, fo, ci, cl_active, res) {
 			res |= u64(1) << cl.part
 		}
 	}
 	return res
 }
 
-@(private = "file", cold)
-settle_root_closings :: #force_no_inline proc "contextless" (p: ^Plan, fo: ^Factored_Open, failed: u64) -> bool #no_bounds_check {
-	f := fo.factor
-	for cl, ci in f.closings {
-		if cl.part != CLOSING_ROOT { continue }
-		ok, active := eval_parts(f, failed, 0, false)
-		if !ok || !closing_passes(p, fo, ci, cl, active, failed) {
-			return false
-		}
-	}
-	return true
-}
-
 @(private = "file")
-closing_passes :: proc "contextless" (p: ^Plan, fo: ^Factored_Open, ci: int, cl: Factor_Closing, active, failed: u64) -> bool #no_bounds_check {
+closing_passes :: proc "contextless" (p: ^Plan, fo: ^Factored_Open, ci: int, active, failed: u64) -> bool #no_bounds_check {
 	f := fo.factor
+	cl := f.closings[ci]
 	is_arr := f.arr != nil
 	if cl.is_false {
-		return all_items_evaluated(f.arr, fo.arr_state, fo.seen_count, active) if is_arr else all_members_evaluated(p, fo, active)
+		return all_items_evaluated(f.arr, fo.arr_state, fo.seen_count, active, failed) if is_arr else all_members_evaluated(p, fo, active)
 	}
 	if fo.extra == nil || len(fo.extra.uneval_fails) == 0 { return true }
 	if !is_arr {
@@ -473,13 +464,7 @@ closing_passes :: proc "contextless" (p: ^Plan, fo: ^Factored_Open, ci: int, cl:
 	}
 	fa, st := f.arr, fo.arr_state
 	if (active & fa.eval_all_items) != 0 { return true }
-	active_contains := u64(0)
-	for c, c_i in fa.contains {
-		c_bit := u64(1) << c.part
-		if c.evals && ((c_bit & active) != 0) && ((c_bit & failed) == 0) {
-			active_contains |= u64(1) << uint(c_i)
-		}
-	}
+	active_contains := active_contains_mask(fa, active, failed)
 	for &u in fo.extra.uneval_fails {
 		if int(u.closing_idx) != ci { continue }
 		if (u.evals & active) != 0 { continue }

@@ -649,16 +649,8 @@ read_opts_of :: proc(o: ^Options, sp: engine.Spec, runner: ^tape.Runner, xml_tra
 }
 
 @(private)
-exceeded_message :: proc "contextless" (kind: tape.Budget_Kind) -> string {
-	switch kind {
-	case .Depth:     return "Exceeds the depth limit (--max-depth)"
-	case .Nodes:     return "Exceeds the node limit (--max-nodes)"
-	case .Memory:    return "Exceeds the memory limit (--max-memory)"
-	case .Steps:     return "Exceeds the step limit (--max-steps)"
-	case .Expansion: return "Exceeds the expansion limit (--expansion-limit)"
-	case .None:      return "Exceeds limit"
-	}
-	return "Exceeds limit"
+exceeded_message :: proc "contextless" (buf: []u8, kind: tape.Budget_Kind) -> string {
+	return engine.budget_exceeded_message(buf, kind)
 }
 
 @(private)
@@ -702,7 +694,7 @@ locate_error_snippet :: proc(
 	line = int(pl.line) + int(line_offset)
 	col = int(pl.col) + (int(col_offset) if pl.line == 1 else 0)
 	if want_snip && len(psrc) > 0 {
-		if s, ok := tape.error_snippet(snip_buf, psrc, clamped); ok {
+		if s, ok := error_snippet(snip_buf, psrc, clamped); ok {
 			snippet = s
 		}
 	}
@@ -740,19 +732,17 @@ tape_error_parts :: proc(src: []u8, err: tape.Error, sp: engine.Spec, err_buf: ^
 		msg = fault_sentence(err_buf[:], f, src, e.format)
 	} else if ex, is_ex := err.(tape.Exceeded); is_ex {
 		at, has_place = ex.at, ex.at != tape.NO_BYTE
-		msg = exceeded_message(ex.kind)
+		msg = exceeded_message(err_buf[:], ex.kind)
 	} else if bo, is_bo := err.(tape.Bad_Option); is_bo {
 		msg = fmt.bprintf(err_buf[:], "invalid option: %s", bo.option)
 		return
-	} else if _, is_oom := err.(runtime.Allocator_Error); is_oom {
-		msg = "Out of memory"
-		return
 	} else {
-		msg = "parse error"
+		msg = tape.error_message(err_buf[:], err, src, e.format, include_place = false)
+		if msg == "" { msg = "parse error" }
 		return
 	}
 	if has_place && !e.binary && len(src) > 0 {
-		if snip, ok := tape.error_snippet(note_buf[:], src, at); ok {
+		if snip, ok := error_snippet(note_buf[:], src, at); ok {
 			note = snip
 		}
 	}
@@ -761,19 +751,8 @@ tape_error_parts :: proc(src: []u8, err: tape.Error, sp: engine.Spec, err_buf: ^
 
 @(private)
 fault_sentence :: proc(buf: []u8, f: tape.Fault, src: []u8, fmt_ptr: ^tape.Format) -> string {
-	full := tape.error_message(buf, f, src, fmt_ptr)
-	if f.at == tape.NO_BYTE || full == "" {
-		return full if full != "" else "parse error"
-	}
-	if colon1 := strings.index_byte(full, ':'); colon1 >= 0 {
-		rest := full[colon1 + 1:]
-		if colon2 := strings.index_byte(rest, ':'); colon2 >= 0 {
-			if trimmed := strings.trim_left_space(rest[colon2 + 1:]); trimmed != "" {
-				return trimmed
-			}
-		}
-	}
-	return full
+	full := tape.error_message(buf, f, src, fmt_ptr, include_place = false)
+	return full if full != "" else "parse error"
 }
 
 @(private = "file")
@@ -857,7 +836,7 @@ print_tape_error :: proc(
 	if f, is_f := err.(tape.Fault); is_f && f.at != tape.NO_BYTE {
 		at, sent = f.at, fault_sentence(err_buf[:], f, msg_src, e.format)
 	} else if is_ex {
-		at, sent = ex.at, exceeded_message(ex.kind)
+		at, sent = ex.at, exceeded_message(err_buf[:], ex.kind)
 	}
 	if at != tape.NO_BYTE && !e.binary && len(psrc) > 0 {
 		print_located_error(stderr_w, prefix, file, psrc, place_off + at, sent, line_offset = line_offset, col_offset = col_offset, no_snippet = no_snippet, lidx = lidx)

@@ -1,7 +1,6 @@
 #+build windows
 package tape
 
-import "base:intrinsics"
 import "core:sys/windows"
 
 // OS virtual memory reservation for large `Document.nodes` buffers on Windows.
@@ -13,22 +12,11 @@ import "core:sys/windows"
 @(private = "file")
 COMMIT_STEP :: 2 << 20
 
-@(private = "file")
-cached_page_size: int
-
 @(private, require_results)
-nodes_page_size :: proc "contextless" () -> int {
-	if p := intrinsics.atomic_load_explicit(&cached_page_size, .Relaxed); p > 0 {
-		return p
-	}
+os_page_size :: proc "contextless" () -> int {
 	info: windows.SYSTEM_INFO
 	windows.GetSystemInfo(&info)
-	p := int(info.dwPageSize)
-	if p < 4096 || (p & (p - 1)) != 0 {
-		p = 4096
-	}
-	intrinsics.atomic_store_explicit(&cached_page_size, p, .Relaxed)
-	return p
+	return max(int(info.dwPageSize), 1)
 }
 
 // Reserves virtual address space for up to `max_nodes` nodes via `VirtualAlloc(..., MEM_RESERVE, PAGE_NOACCESS)`.
@@ -61,13 +49,9 @@ nodes_commit :: proc "contextless" (buf: []Node, committed_bytes: ^int, need_nod
 	if raw_data(buf) == nil || committed_bytes == nil || need_nodes > len(buf) {
 		return false
 	}
-	page := nodes_page_size()
-	if page <= 0 || len(buf) > max(int) / size_of(Node) {
-		return false
-	}
-	need_bytes, need_ok := align_up(need_nodes * size_of(Node), page)
-	max_bytes, max_ok := align_up(len(buf) * size_of(Node), page)
-	if !need_ok || !max_ok || need_bytes == 0 || need_bytes > max_bytes {
+	max_bytes := nodes_mapped_bytes(len(buf))
+	need_bytes := nodes_mapped_bytes(need_nodes)
+	if need_bytes == 0 || need_bytes > max_bytes {
 		return false
 	}
 	cur := committed_bytes^
@@ -79,7 +63,7 @@ nodes_commit :: proc "contextless" (buf: []Node, committed_bytes: ^int, need_nod
 	}
 	target := need_bytes
 	if max_bytes - cur >= COMMIT_STEP {
-		step, ok := align_up(cur + COMMIT_STEP, page)
+		step, ok := align_up(cur + COMMIT_STEP, nodes_page_size())
 		if ok && step > target {
 			target = min(step, max_bytes)
 		}

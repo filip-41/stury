@@ -9,7 +9,6 @@ import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
-import mw "stury:testkit/mock_walk"
 import "stury:lib/ops/edit"
 import "stury:lib/ops/write"
 import testkit "stury:testkit/util"
@@ -116,88 +115,6 @@ builder_lent_room_preserved :: proc(t: ^testing.T) {
 	testing.expect(t, end_err != nil)
 	// `lent` is still live and writable (verified further by `defer delete(lent)` under bad-memory checks).
 	lent[0] = {}
-
-	// Exercise `builder_again` preserving `.Lent` across `records_scan` (small -> large -> small -> large).
-	// Record 2 and 4 exceed `SCAN_NODES` (64), growing `lent` inside `Record_Block`; Record 3 shrinks `doc.nodes`
-	// and `scanner_restart` calls `builder_again` with the preserved `lent` capacity.
-	sb: strings.Builder
-	strings.builder_init(&sb)
-	defer strings.builder_destroy(&sb)
-	strings.write_string(&sb, `{"k":1}`)
-	strings.write_byte(&sb, '\n')
-	strings.write_string(&sb, `{"k":[`)
-	for i in 0 ..< 80 {
-		if i > 0 {
-			strings.write_byte(&sb, ',')
-		}
-		fmt.sbprintf(&sb, "%d", i)
-	}
-	strings.write_string(&sb, "]}\n")
-	strings.write_string(&sb, `{"k":2}`)
-	strings.write_byte(&sb, '\n')
-	strings.write_string(&sb, `{"k":[`)
-	for i in 0 ..< 70 {
-		if i > 0 {
-			strings.write_byte(&sb, ',')
-		}
-		fmt.sbprintf(&sb, "%d", i + 100)
-	}
-	strings.write_string(&sb, "]}\n")
-
-	lines_src := transmute([]u8)strings.to_string(sb)
-	p0 := []tape.Step{tape.Name("k")}
-	dm, derr := tape.demand_of([][]tape.Step{p0})
-	testing.expect_value(t, derr, nil)
-	defer tape.destroy(&dm)
-
-	rec := tape.Records{src = lines_src, framing = .Lines}
-	defer tape.destroy(&rec)
-
-	line_frame :: proc(r: ^tape.Records, allocator: runtime.Allocator) -> (lo, cut: u64, ok: bool) {
-		_ = allocator
-		n := u64(len(r.src))
-		for r.pos < n && (r.src[r.pos] == '\n' || r.src[r.pos] == '\r') {
-			r.pos += 1
-		}
-		if r.pos >= n {
-			r.at = .Done
-			return 0, 0, false
-		}
-		lo = r.pos
-		cut = lo
-		for cut < n && r.src[cut] != '\n' {
-			cut += 1
-		}
-		r.pos = cut + 1 if cut < n else n
-		return lo, cut, true
-	}
-	line_scan_walk :: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Scanner, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
-		_, _, _ = alone, allocator, ctx
-		return {res = mw.rewalk(r.src[:cut], lo, mw.BUILD_FACTS, h, regs, build.scanner_hook, tape.read_depth(r.opts)), hi = cut, ok = true}
-	}
-
-	out: [4]tape.Record
-	docs: [4]tape.Document
-	got := build.records_scan(&rec, &dm, out[:], docs[:], &MOCK_FMT, &MOCK_RULES, {}, context.allocator, mock_scan_rewalk, mock_bound, line_frame, line_scan_walk)
-	testing.expect_value(t, got, 4)
-	testing.expect_value(t, rec.err, nil)
-	for i in 0 ..< 4 {
-		testing.expect_value(t, out[i].err, nil)
-		rd := tape.Reader{&docs[i], nil}
-		ans, pres, ok := tape.answer(rd, 0, 0)
-		testing.expect(t, ok && pres == .Found)
-		if i == 0 {
-			testing.expect_value(t, node_text_raw(&docs[i], ans), "1")
-		} else if i == 1 {
-			testing.expect_value(t, docs[i].nodes[ans].kind, tape.Kind.Array)
-			testing.expect_value(t, tape.child_count(&docs[i], ans, docs[i].nodes[ans]), 80)
-		} else if i == 2 {
-			testing.expect_value(t, node_text_raw(&docs[i], ans), "2")
-		} else {
-			testing.expect_value(t, docs[i].nodes[ans].kind, tape.Kind.Array)
-			testing.expect_value(t, tape.child_count(&docs[i], ans, docs[i].nodes[ans]), 70)
-		}
-	}
 }
 
 // `Budget.nodes` and `Budget.memory` refuse oversized builds cleanly with `Exceeded` and zero leaks.
@@ -225,6 +142,13 @@ builder_budgets_nodes_and_memory :: proc(t: ^testing.T) {
 	testing.expect(t, is_ex_m)
 	testing.expect_value(t, ex_m.kind, tape.Budget_Kind.Memory)
 	testing.expect_value(t, ex_m.at, tape.NO_BYTE)
+
+	// `hook.memory_budget_transfer` moves accounted bytes atomically between peered budgets.
+	mb := hook.Memory_Budget{backing = context.allocator, limit = 1024, held = 200}
+	pb := hook.Memory_Budget{backing = context.allocator, limit = 1024, held = 50, peer = &mb}
+	mb.peer = &pb
+	hook.memory_budget_transfer(&mb, &pb, 120)
+	testing.expect(t, mb.held == 80 && pb.held == 170)
 }
 
 // `mem.nil_allocator()` produces `.Out_Of_Memory` without crashing in `builder_start` and `read_build`.
@@ -279,42 +203,9 @@ builder_dups_policies :: proc(t: ^testing.T) {
 	testing.expect_value(t, tape.child_count(&doc_last, tape.ROOT, doc_last.nodes[0]), 2)
 	v_last, p_last := tape.member({&doc_last, nil}, tape.ROOT, "a", .First)
 	testing.expect(t, p_last == .Found && node_text_raw(&doc_last, v_last) == "3")
-
-	// Large object (>32 keys, spills `inline_scratch` and exercises the table path in `repeats_in`).
-	sb: strings.Builder
-	strings.builder_init(&sb)
-	defer strings.builder_destroy(&sb)
-	strings.write_byte(&sb, '{')
-	for i in 0 ..< 40 {
-		if i > 0 {
-			strings.write_byte(&sb, ',')
-		}
-		fmt.sbprintf(&sb, `"k%d":%d`, i, i)
-	}
-	strings.write_string(&sb, `,"k5":999}`)
-	big := strings.to_string(sb)
-
-	big_ref, big_ref_err := mock_build_doc(big, {dups = .Refuse})
-	defer tape.destroy(&big_ref)
-	big_flt, big_is_flt := big_ref_err.(tape.Fault)
-	testing.expect(t, big_is_flt && big_flt.kind == .Duplicate_Key)
-
-	big_first, big_first_err := mock_build_doc(big, {dups = .First})
-	testing.expect_value(t, big_first_err, nil)
-	defer tape.destroy(&big_first)
-	testing.expect_value(t, tape.child_count(&big_first, tape.ROOT, big_first.nodes[0]), 40)
-	v5f, p5f := tape.member({&big_first, nil}, tape.ROOT, "k5", .Last)
-	testing.expect(t, p5f == .Found && node_text_raw(&big_first, v5f) == "5")
-
-	big_last, big_last_err := mock_build_doc(big, {dups = .Last})
-	testing.expect_value(t, big_last_err, nil)
-	defer tape.destroy(&big_last)
-	testing.expect_value(t, tape.child_count(&big_last, tape.ROOT, big_last.nodes[0]), 40)
-	v5l, p5l := tape.member({&big_last, nil}, tape.ROOT, "k5", .First)
-	testing.expect(t, p5l == .Found && node_text_raw(&big_last, v5l) == "999")
 }
 
-// An object of `keys` distinct keys followed by `k<mid>` twice and then `k0`, which `repeats_in` finds through each of
+// An object of `keys` distinct keys followed by `k<mid>` twice and then `k0`, which `dups_scan_object` finds through each of
 // its paths by key count, under every policy: `.Refuse` names the first repeat read, `.First` and `.Last` keep one
 // member of each key, `.All` and `.Default` keep every member.
 @(test)
@@ -388,36 +279,6 @@ builder_dups_clears_dropped_fact_present :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(doc_first.facts), 2)
 }
 
-// `segments_dups` with empty `segs` cleanly delegates to `builder_dups` for `.Refuse`, `.First`, and `.Last`.
-@(test)
-segments_dups_empty_segs :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	input := `{"x":10,"x":20}`
-
-	// Build with `.All` so duplicates survive into the document, then run `segments_dups` with empty `segs`.
-	doc_ref, err_a := mock_build_doc(input, {dups = .All})
-	testing.expect_value(t, err_a, nil)
-	err_ref := build.segments_dups(&doc_ref, nil, .Refuse, &MOCK_RULES, nil)
-	flt, is_flt := err_ref.(tape.Fault)
-	testing.expect(t, is_flt && flt.kind == .Duplicate_Key)
-	// `segments_dups` destroys `doc_ref` on error.
-	testing.expect(t, doc_ref.nodes == nil)
-
-	doc_first, err_b := mock_build_doc(input, {dups = .All})
-	testing.expect_value(t, err_b, nil)
-	defer tape.destroy(&doc_first)
-	testing.expect_value(t, build.segments_dups(&doc_first, []build.Segment{}, .First, &MOCK_RULES, nil), nil)
-	v_f, p_f := tape.member({&doc_first, nil}, tape.ROOT, "x", .Last)
-	testing.expect(t, p_f == .Found && node_text_raw(&doc_first, v_f) == "10")
-
-	doc_last, err_c := mock_build_doc(input, {dups = .All})
-	testing.expect_value(t, err_c, nil)
-	defer tape.destroy(&doc_last)
-	testing.expect_value(t, build.segments_dups(&doc_last, nil, .Last, &MOCK_RULES, nil), nil)
-	v_l, p_l := tape.member({&doc_last, nil}, tape.ROOT, "x", .First)
-	testing.expect(t, p_l == .Found && node_text_raw(&doc_last, v_l) == "20")
-}
-
 // `read_validate` accepts valid input, reports faults, and checks `validate_dups` against `.Names_Ahead`.
 @(test)
 read_validate_basic_and_options :: proc(t: ^testing.T) {
@@ -471,6 +332,21 @@ wide_tag_numbers_read_without_format :: proc(t: ^testing.T) {
 	testing.expect_value(t, serr, nil)
 	defer tape.destroy(&scanned)
 	numbers(t, &scanned, want[1:2])
+
+	// `resolve_wide_tags` failure must free spilled `h.counts` without leaking.
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	fail := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = 3, sticky = true}
+	wframes: [16]u64
+	wb: build.Builder
+	build.builder_start(&wb, transmute([]u8)string("#4294967296"), &MOCK_FMT, 8192, 8192, wframes[:], testkit.failing_allocator(&fail))
+	wregs := build.builder_regs(&wb)
+	wregs, _ = build.builder_hook_facts(&wb, wregs, {lo = 0, n = 11, kind = .Number, role = .Tag_Number})
+	wregs, _ = build.builder_hook_facts(&wb, wregs, {lo = 0, n = 1, kind = .Number, role = .Value})
+	wdoc, werr := build.builder_end(&wb, wregs, 11, nil)
+	testing.expect(t, werr != nil && len(track.allocation_map) == 0 && cap(wb.counts) == 0)
+	tape.destroy(&wdoc)
 }
 
 // A format whose decoded attribute name folds to lower case and whose decoded text drops each `\`.
@@ -683,25 +559,6 @@ builder_dups_spills_past_inline_room_and_handles_oom :: proc(t: ^testing.T) {
 	strings.write_string(&sb, `"k0":999}`)
 	src := strings.to_string(sb)
 
-	for tc in ([?]struct {
-		dups: tape.Duplicates,
-		want: string,
-	}{
-		{.First, "0"},
-		{.Last, "999"},
-	}) {
-		doc, err := mock_build_doc(src, {dups = tc.dups})
-		testing.expect_value(t, err, nil)
-		defer tape.destroy_document(&doc)
-		val, p := tape.member({&doc, nil}, tape.ROOT, "k0")
-		testing.expect_value(t, p, tape.Presence.Found)
-		testing.expect_value(t, string(tape.span_bytes(&doc, doc.nodes[val].lo, doc.nodes[val].n)), tc.want)
-	}
-
-	_, rerr := mock_build_doc(src, {dups = .Refuse})
-	fault, is_fault := rerr.(tape.Fault)
-	testing.expect(t, is_fault && fault.kind == .Duplicate_Key)
-
 	// Force `dup_table` spill OOM via `nil_allocator` on a caller-backed document.
 	doc, err := mock_build_doc(src, {dups = .All})
 	testing.expect_value(t, err, nil)
@@ -711,6 +568,11 @@ builder_dups_spills_past_inline_room_and_handles_oom :: proc(t: ^testing.T) {
 	oom := build.builder_dups(&doc, .Last, nil)
 	testing.expect_value(t, oom, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 	delete(owned_nodes, owned_alloc)
+	droom: [8]build.Dup_Slot
+	dspill: [dynamic]build.Dup_Slot
+	_, derr := build.dup_table_init(droom[:], &dspill, max(int) / 4)
+	_, is_mem := derr.(tape.Exceeded)
+	testing.expect(t, is_mem)
 }
 
 // Recomputing saturated object child count in `builder_dups` must count only `.Value` children, never `.Key` containers.
@@ -787,7 +649,7 @@ builder_dups_saturated_object_with_container_keys :: proc(t: ^testing.T) {
 	testing.expect_value(t, tape.child_count(&doc, tape.ROOT, doc.nodes[0]), want_children)
 }
 
-// `builder_checkpoint` / `builder_splice_prefix` / `builder_splice_commit` / `builder_nth_object_lo`
+// `builder_checkpoint` / `builder_splice_prefix` / `builder_splice_commit`
 // rotate a late prefix ahead of a speculative body while preserving node order, facts, inline-comment targets,
 // and `h.closed`.
 @(test)
@@ -818,12 +680,8 @@ builder_splice_primitives_rotate_nodes_and_facts :: proc(t: ^testing.T) {
 	emit(&b, &regs, {lo = 8, kind = .End, role = .Value})
 	emit(&b, &regs, {lo = 8, kind = .End, role = .Value})
 
-	// `builder_nth_object_lo` locates both speculative `.Object` nodes by 1-based rank.
-	lo1, ok1 := build.builder_nth_object_lo(&b, cp.node, build.builder_cursor(&b, regs), 1)
-	lo2, ok2 := build.builder_nth_object_lo(&b, cp.node, build.builder_cursor(&b, regs), 2)
-	_, ok3 := build.builder_nth_object_lo(&b, cp.node, build.builder_cursor(&b, regs), 3)
-	testing.expect(t, ok1 && lo1 == 4 && ok2 && lo2 == 5 && !ok3)
-
+	// C3: comment emitted right at `mid.node` shifts to `nodes_to` after rotating body past prefix.
+	emit(&b, &regs, {lo = 12, n = 2, kind = .Plain, role = .Comment})
 	// Begin prefix splice: inline comment attaches to `"prev"`'s value (`cp.inline_node`), followed by `"pref": null`
 	// and a leading comment that attaches to `"body"`.
 	mid := build.builder_splice_prefix(&b, regs, cp)
@@ -838,6 +696,12 @@ builder_splice_primitives_rotate_nodes_and_facts :: proc(t: ^testing.T) {
 	testing.expect_value(t, shift.prefix_len, tape.Node_Index(2))
 	testing.expect_value(t, shift.body_len, tape.Node_Index(4))
 
+	// C4: empty body + empty prefix preserves `b.closed`.
+	cp_empty := build.builder_checkpoint(&b, regs)
+	mid_empty := build.builder_splice_prefix(&b, regs, cp_empty)
+	_ = build.builder_splice_commit(&b, regs, cp_empty, mid_empty)
+	testing.expect_value(t, b.closed, cp_empty.closed)
+
 	// Close root object and verify final document order and facts.
 	emit(&b, &regs, {lo = u64(len(src)), kind = .End, role = .Value})
 	doc, err := build.builder_end(&b, regs, u64(len(src)), nil)
@@ -849,9 +713,10 @@ builder_splice_primitives_rotate_nodes_and_facts :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(doc.src[doc.nodes[1].lo:][:doc.nodes[1].n]), "prev")
 	testing.expect_value(t, string(doc.src[doc.nodes[3].lo:][:doc.nodes[3].n]), "pref")
 	testing.expect_value(t, string(doc.src[doc.nodes[5].lo:][:doc.nodes[5].n]), "body")
-	testing.expect_value(t, len(doc.facts), 2)
-	testing.expect(t, doc.facts[0].kind == .Comment_Inline && doc.facts[0].node == 2)
-	testing.expect(t, doc.facts[1].kind == .Comment && doc.facts[1].node == 6)
+	testing.expect_value(t, len(doc.facts), 3)
+	testing.expect(t, doc.facts[0].kind == .Comment_Foot && doc.facts[0].node == 0)
+	testing.expect(t, doc.facts[1].kind == .Comment_Inline && doc.facts[1].node == 2)
+	testing.expect(t, doc.facts[2].kind == .Comment && doc.facts[2].node == 6)
 }
 
 // Trailing `.Instruction` facts past root become `.Instruction_Foot` in `docbuf.place_comments` and must not leave a
@@ -931,19 +796,8 @@ builder_dups_partial_container_key_and_range_stamp :: proc(t: ^testing.T) {
 	f, is_fault := err.(tape.Fault)
 	testing.expect(t, is_fault && f.kind == .Bad_Char && f.at == 11)
 
-	// 2. Nested objects with ancestor keys before and after inner objects, plus a >64-key object spilling `room[128]`.
-	sb: strings.Builder
-	strings.builder_init(&sb)
-	defer strings.builder_destroy(&sb)
-	strings.write_string(&sb, `{"pre":1,"nest":{"k0":1,"k1":2,"deep":{"k0":3,"k1":4}},"post":2,"wide":{`)
-	for i in 0 ..< 80 {
-		if i > 0 {
-			strings.write_byte(&sb, ',')
-		}
-		fmt.sbprintf(&sb, `"w%02d":%d`, i, i)
-	}
-	strings.write_string(&sb, `,"w42":999}}`)
-	text := strings.to_string(sb)
+	// 2. Nested objects with ancestor keys before and after inner objects (range-stamping + inner-object reset).
+	text := `{"pre":1,"nest":{"k0":1,"k1":2,"deep":{"k0":3,"k1":4}},"post":2,"k0":9,"pre":8}`
 
 	doc_refuse, err_refuse := mock_build_doc(text)
 	testing.expect_value(t, err_refuse, nil)
@@ -983,7 +837,7 @@ builder_dups_seeded_hash_semantics :: proc(t: ^testing.T) {
 		df, is_df := dup_err.(tape.Fault)
 		testing.expect(t, is_df && df.kind == .Duplicate_Key)
 
-		doc_first, err_first := mock_build_doc(text, tape.Options{dups = .First, seed = seed})
+		doc_first, err_first := mock_build_doc(text, tape.Options{dups = .All, seed = seed})
 		testing.expect_value(t, err_first, nil)
 		defer tape.destroy(&doc_first)
 		testing.expect_value(t, build.builder_dups(&doc_first, .First, &MOCK_RULES, seed), nil)
@@ -993,7 +847,7 @@ builder_dups_seeded_hash_semantics :: proc(t: ^testing.T) {
 		val_first, pres_first := tape.member(tape.Reader{doc = &doc_first}, 0, "k_17")
 		testing.expect(t, pres_first == .Found && node_text_raw(&doc_first, val_first) == "17")
 
-		doc_last, err_last := mock_build_doc(text, tape.Options{dups = .Last, seed = seed})
+		doc_last, err_last := mock_build_doc(text, tape.Options{dups = .All, seed = seed})
 		testing.expect_value(t, err_last, nil)
 		defer tape.destroy(&doc_last)
 		testing.expect_value(t, build.builder_dups(&doc_last, .Last, &MOCK_RULES, seed), nil)

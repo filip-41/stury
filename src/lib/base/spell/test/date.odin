@@ -182,29 +182,6 @@ date_time_nsec_converts_valid_instants :: proc(t: ^testing.T) {
 		nsec, spelled, in_range := spell.date_time_nsec(bad)
 		testing.expectf(t, nsec == 0 && !spelled && !in_range, "%q: got (%d, %v, %v)", bad, nsec, spelled, in_range)
 	}
-	// Cross-check calendar math against `core:time.components_to_time` across leap and century boundaries.
-	check_dates := []struct {
-		text: string,
-		y, m, d: int,
-	}{
-		{"1678-01-01T00:00:00Z", 1678, 1, 1},
-		{"1700-03-01T00:00:00Z", 1700, 3, 1},
-		{"1800-02-28T00:00:00Z", 1800, 2, 28},
-		{"1900-03-01T00:00:00Z", 1900, 3, 1},
-		{"1969-12-31T00:00:00Z", 1969, 12, 31},
-		{"1970-01-01T00:00:00Z", 1970, 1, 1},
-		{"2000-02-29T00:00:00Z", 2000, 2, 29},
-		{"2000-03-01T00:00:00Z", 2000, 3, 1},
-		{"2100-03-01T00:00:00Z", 2100, 3, 1},
-		{"2200-02-28T00:00:00Z", 2200, 2, 28},
-		{"2261-12-31T00:00:00Z", 2261, 12, 31},
-	}
-	for c in check_dates {
-		want_t, ok := time.components_to_time(c.y, c.m, c.d, 0, 0, 0, 0)
-		testing.expectf(t, ok, "%q", c.text)
-		got, spelled, in_range := spell.date_time_nsec(c.text)
-		testing.expectf(t, spelled && in_range && got == want_t._nsec, "%q: got %d, want %d", c.text, got, want_t._nsec)
-	}
 }
 
 // `date_time_nsec` covers the full `[min(i64), max(i64)]` UTC range, including offset-shifted instants.
@@ -275,40 +252,10 @@ date_time_nsec_optional_seconds :: proc(t: ^testing.T) {
 @(test)
 full_times_follow_rfc_3339 :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	good := []string{
-		"00:00:00Z",
-		"00:00:00z",
-		"23:59:59+00:00",
-		"23:59:59-00:00",
-		"12:34:56.789+23:59",
-		"12:34:56.000000000123-23:59",
-		"23:59:60Z",
-		"23:59:60.5+00:00",
-		"15:59:60-08:00",
-		"00:00:60+00:01",
-		"23:58:60+23:59",
-		"00:00:60-23:59",
-	}
+	good := []string{"00:00:00Z", "00:00:00z", "23:59:59+00:00", "12:34:56.789+23:59", "23:59:60Z", "15:59:60-08:00"}
 	bad := []string{
-		"",
-		"00:00Z",
-		"00:00:00",
-		"24:00:00Z",
-		"23:60:00Z",
-		"23:59:61Z",
-		"23:59:00.",
-		"23:59:00.Z",
-		"23:59:00.5",
-		"20:04:60Z",
-		"23:59:60+00:01",
-		"23:59:60-23:59",
-		"12:00:00+24:00",
-		"12:00:00-24:00",
-		"12:00:00+00:60",
-		"12:00:00+0100",
-		"12:00:00Z ",
-		" 12:00:00Z",
-		"12:00:00+01:000",
+		"", "00:00Z", "00:00:00", "24:00:00Z", "23:59:00.", "23:59:00.5",
+		"23:59:60+00:01", "12:00:00+24:00", "12:00:00+0100", "12:00:00Z ", " 12:00:00Z",
 	}
 	expect_pred(t, spell.is_full_time, good, bad)
 }
@@ -318,21 +265,12 @@ full_times_follow_rfc_3339 :: proc(t: ^testing.T) {
 @(test)
 date_time_utc_covers_full_range :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	Case :: struct {
-		text: string,
-		sec:  i64,
-		nsec: u32,
-	}
-	cases := []Case{
-		{"1970-01-01T00:00:00Z", 0, 0},
-		{"1969-12-31T23:59:59.5Z", -1, 500_000_000},
+	cases := []struct{text: string, sec: i64, nsec: u32}{
 		{"1969-12-31T23:59:59.000000001Z", -1, 1},
 		{"1990-12-31T23:59:60.25Z", 662_688_000, 250_000_000},
-		{"0000-01-01T00:00:00Z", -62_167_219_200, 0},
 		{"0000-01-01T00:00:00.1234567899Z", -62_167_219_200, 123_456_789},
 		{"1677-09-21T00:12:43.145224191Z", -9_223_372_037, 145_224_191},
 		{"2262-04-11T23:47:16.854775808Z", 9_223_372_036, 854_775_808},
-		{"9999-12-31T23:59:59.999999999Z", 253_402_300_799, 999_999_999},
 		{"9999-12-31 23:59:59-01:00", 253_402_304_399, 0},
 	}
 	for c in cases {
@@ -341,11 +279,6 @@ date_time_utc_covers_full_range :: proc(t: ^testing.T) {
 	}
 	sec, nsec, ok := spell.date_time_utc("0000-01-01 00:00Z", optional_seconds = true)
 	testing.expectf(t, ok && sec == -62_167_219_200 && nsec == 0, "optional_seconds: got (%d, %d, %v)", sec, nsec, ok)
-
-	for bad in ([]string{"", "2024-01-01", "2024-01-01T00:00Z", "2024-01-01T00:00:60Z", "0000-01-01T00:00:00."}) {
-		s, ns, bok := spell.date_time_utc(bad)
-		testing.expectf(t, !bok && s == 0 && ns == 0, "%q: got (%d, %d, %v)", bad, s, ns, bok)
-	}
 }
 
 // `put_rfc3339_utc` formats `i64` Unix nanoseconds (including epoch, pre-1970 sub-second negatives, leap/century

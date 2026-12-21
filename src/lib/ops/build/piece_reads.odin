@@ -13,10 +13,7 @@ import "stury:lib/core/tape"
 
 @(require_results)
 read_validate_pieces :: proc(src: []u8, format: ^tape.Format, opts: tape.Options, caller: runtime.Allocator, $P: typeid, walk: proc(src: []u8, opts: tape.Options, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool)) -> tape.Error {
-	tape.options_refused(format, opts) or_return
-	if !tape.validate_dups(format, opts) {
-		return tape.Bad_Option{"dups"}
-	}
+	validate_refused(format, opts) or_return
 	p := opts.pieces
 	_ = tape.piece_window(p, src) or_return
 	s := hook.piece_state(p, P) or_return
@@ -82,7 +79,7 @@ so_far_budget_init :: #force_inline proc "contextless" (local, blocks: ^hook.Mem
 // starts at the text's start. `finish` settles the document once the last window ends it, as `read_build`'s does, and
 // `so_far`, when given, settles each document so far, and on an error destroys it.
 @(require_results)
-read_build_pieces :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, opts: tape.Options, caller: runtime.Allocator, $P: typeid, walk: proc(src: []u8, opts: tape.Options, h: ^Builder, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool), finish: proc(doc: ^tape.Document, opts: tape.Options, rules: ^tape.Rules) -> tape.Error, so_far: proc(doc: ^tape.Document, opts: tape.Options, rules: ^tape.Rules) -> tape.Error = nil) -> (doc: tape.Document, err: tape.Error) {
+read_build_pieces :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, opts: tape.Options, caller: runtime.Allocator, $P: typeid, walk: proc(src: []u8, opts: tape.Options, h: ^Builder, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool), finish: proc(doc: ^tape.Document, opts: tape.Options, rules: ^tape.Rules) -> tape.Error = nil, so_far: proc(doc: ^tape.Document, opts: tape.Options, rules: ^tape.Rules) -> tape.Error = nil) -> (doc: tape.Document, err: tape.Error) {
 	tape.options_refused(format, opts) or_return
 	p := opts.pieces
 	_ = tape.piece_window(p, src) or_return
@@ -127,8 +124,8 @@ read_build_pieces :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, o
 		s.hook = nil
 		p.more, p.open = false, nil
 	}
-	doc, err = builder_end(&blk.b, regs, root_close, werr, opts.dups == .Refuse && .Names_Ahead not_in format.caps, rules)
-	if err == nil {
+	doc, err = builder_end(&blk.b, regs, root_close, werr, opts.dups == .Refuse && .Names_Ahead not_in format.caps, rules, opts.seed)
+	if err == nil && finish != nil {
 		err = finish(&doc, opts, rules)
 	}
 	err = read_end(&doc, err, piece_budget(&blk.scratch_budget, &s.blocks), tolerated, caller)
@@ -206,9 +203,9 @@ read_scan_pieces :: proc(src: []u8, demand: ^tape.Demand, format: ^tape.Format, 
 	return doc, err
 }
 
-@(private = "file", require_results)
-so_far_keep_fact :: #force_inline proc "contextless" (f: tape.Fact, count: int) -> bool {
-	return uint(f.node) < uint(count) || uint(f.node) == uint(count) && (f.kind == .Comment || f.kind == .Instruction || f.kind == .Doctype)
+@(private, require_results)
+keep_fact_at :: #force_inline proc "contextless" (f: tape.Fact, count: uint, trailing := true) -> bool {
+	return uint(f.node) < count || trailing && uint(f.node) == count && f.kind in PLACED_LATER_FACTS
 }
 
 // Returns a copy of the document the walk has built so far, for a text that ended inside its root value. Open
@@ -257,7 +254,7 @@ builder_so_far :: proc(h: ^Builder, regs: hook.Regs, cut: u64, allocator: runtim
 			}
 		}
 	}
-	nodes := try_make(tape.Node, count, allocator, zero = false) or_return
+	nodes := tape.alloc_slice(tape.Node, count, allocator, zero = false) or_return
 	defer if err != nil {
 		delete(nodes, allocator)
 	}
@@ -275,7 +272,7 @@ builder_so_far :: proc(h: ^Builder, regs: hook.Regs, cut: u64, allocator: runtim
 		}
 		b = h.stack[c - 1]
 	}
-	counts := try_make(tape.Child_Count, total_counts, allocator, zero = false) or_return
+	counts := tape.alloc_slice(tape.Child_Count, total_counts, allocator, zero = false) or_return
 	defer if err != nil {
 		delete(counts, allocator)
 	}
@@ -310,13 +307,13 @@ builder_so_far :: proc(h: ^Builder, regs: hook.Regs, cut: u64, allocator: runtim
 	if len(h.doc.facts) > 0 {
 		kept_facts := 0
 		for f in h.doc.facts {
-			kept_facts += int(so_far_keep_fact(f, count))
+			kept_facts += int(keep_fact_at(f, uint(count)))
 		}
 		if kept_facts > 0 {
-			facts = try_make(tape.Fact, kept_facts, allocator, zero = false) or_return
+			facts = tape.alloc_slice(tape.Fact, kept_facts, allocator, zero = false) or_return
 			fi := 0
 			for f in h.doc.facts {
-				if so_far_keep_fact(f, count) {
+				if keep_fact_at(f, uint(count)) {
 					facts[fi] = f
 					fi += 1
 					present += {f.kind} - PLACED_LATER_FACTS
@@ -336,11 +333,13 @@ builder_so_far :: proc(h: ^Builder, regs: hook.Regs, cut: u64, allocator: runtim
 		allocator  = allocator,
 	}
 	if len(doc.facts) > 0 {
-		docbuf.place_facts(&doc, count)
+		doc.present += docbuf.place_comments(doc.nodes, doc.facts, count)
+		docbuf.sort_by_node(doc.facts, true)
 	}
 	if .Tag_Number in doc.present {
-		if werr := docbuf.resolve_doc_wide_tags(&doc); werr != nil {
+		if werr := docbuf.resolve_wide_tags(doc.src, doc.format, doc.facts, &doc.ext, doc.allocator); werr != nil {
 			tape.destroy(&doc)
+			nodes, counts = nil, nil
 			return {}, werr
 		}
 	}

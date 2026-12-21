@@ -1,5 +1,6 @@
 package edit
 
+import "base:runtime"
 import "core:slice"
 import "stury:lib/core/tape"
 
@@ -27,14 +28,14 @@ node_kind_of :: proc "contextless" (ov: ^Overlay, n: ^Edit_Node) -> tape.Kind {
 		case .Object:
 			return .Object
 		case .Base_Ref:
-			if n.val.base_ref != tape.NO_NODE && uint(n.val.base_ref) < uint(len(ov.base.nodes)) {
+			if base_node_valid(ov, n.val.base_ref) {
 				return ov.base.nodes[n.val.base_ref].kind
 			}
 			return .Null
 		}
 	}
 	bn := node_base_container(n)
-	if bn != tape.NO_NODE && uint(bn) < uint(len(ov.base.nodes)) {
+	if base_node_valid(ov, bn) {
 		return ov.base.nodes[bn].kind
 	}
 	return .Null
@@ -62,102 +63,134 @@ resolve_base_lookup :: proc(ov: ^Overlay, cb: tape.Node_Index, p: tape.Presence,
 	return NO_HANDLE, cb, true
 }
 
-@(private = "file")
-lookup_base_member :: proc(ov: ^Overlay, base_obj: tape.Node_Index, key: string, use_by_base := true) -> (Handle, tape.Node_Index, bool) {
-	if base_obj == tape.NO_NODE {
-		return NO_HANDLE, tape.NO_NODE, false
-	}
-	cb, p := tape.member(base_reader(ov), base_obj, key)
-	return resolve_base_lookup(ov, cb, p, use_by_base)
-}
-
-@(private = "file")
-lookup_base_element :: proc(ov: ^Overlay, base_arr: tape.Node_Index, index: int, use_by_base := true) -> (Handle, tape.Node_Index, bool) {
-	if base_arr == tape.NO_NODE {
-		return NO_HANDLE, tape.NO_NODE, false
-	}
-	cb, p := tape.element(base_reader(ov), base_arr, index)
-	return resolve_base_lookup(ov, cb, p, use_by_base)
-}
-
-@(require_results)
-lookup_member :: proc(ov: ^Overlay, obj: Handle, key: string) -> (Handle, tape.Node_Index, bool) {
+@(private = "file", require_results)
+lookup_member_err :: proc(ov: ^Overlay, obj: Handle, key: string) -> (Handle, tape.Node_Index, bool, runtime.Allocator_Error) {
 	n, ok := get_node(ov, obj)
 	if !ok {
-		return NO_HANDLE, tape.NO_NODE, false
+		return NO_HANDLE, tape.NO_NODE, false, nil
 	}
 	if n.state == .Replaced {
 		if n.val.kind == .Object {
 			for m in n.members {
 				if m.key == key {
-					return m.value, tape.NO_NODE, true
+					return m.value, tape.NO_NODE, true, nil
 				}
 			}
-		} else if n.val.kind == .Base_Ref {
-			return lookup_base_member(ov, n.val.base_ref, key, false)
+		} else if n.val.kind == .Base_Ref && n.val.base_ref != tape.NO_NODE {
+			cb, p := tape.member(base_reader(ov), n.val.base_ref, key)
+			h, bn, found := resolve_base_lookup(ov, cb, p, false)
+			return h, bn, found, nil
 		}
-		return NO_HANDLE, tape.NO_NODE, false
+		return NO_HANDLE, tape.NO_NODE, false, nil
 	}
 	base_obj, live_base := node_base_container(n), is_live_base_node(n)
 	if d := n.delta; n.state == .Container_Delta && d != nil {
 		if ii := find_ins_member(d, key); ii >= 0 {
-			return d.inserted_members[ii].value, tape.NO_NODE, true
+			return d.inserted_members[ii].value, tape.NO_NODE, true, nil
 		}
 		if ri := find_rename(d, key, true); ri >= 0 {
-			return lookup_base_member(ov, base_obj, d.renamed_members[ri].old_key, live_base)
+			if base_obj == tape.NO_NODE {
+				return NO_HANDLE, tape.NO_NODE, false, nil
+			}
+			cb, p := tape.member(base_reader(ov), base_obj, d.renamed_members[ri].old_key)
+			h, bn, found := resolve_base_lookup(ov, cb, p, live_base)
+			return h, bn, found, nil
 		}
 		if find_rename(d, key, false) >= 0 || slice.contains(d.deleted_keys[:], key) {
-			return NO_HANDLE, tape.NO_NODE, false
+			return NO_HANDLE, tape.NO_NODE, false, nil
 		}
 		if len(d.deleted_indices) > 0 {
 			eff, owned, err := effective_members(ov, obj, ov.allocator)
 			if err != nil {
-				return NO_HANDLE, tape.NO_NODE, false
+				return NO_HANDLE, tape.NO_NODE, false, err
 			}
 			defer destroy_effective_members(eff, owned, ov.allocator)
 			for i := len(eff) - 1; i >= 0; i -= 1 {
 				if eff[i].key == key {
-					return eff[i].handle, eff[i].base_val, true
+					return eff[i].handle, eff[i].base_val, true, nil
 				}
 			}
-			return NO_HANDLE, tape.NO_NODE, false
+			return NO_HANDLE, tape.NO_NODE, false, nil
 		}
 	}
-	return lookup_base_member(ov, base_obj, key, live_base)
+	if base_obj == tape.NO_NODE {
+		return NO_HANDLE, tape.NO_NODE, false, nil
+	}
+	cb, p := tape.member(base_reader(ov), base_obj, key)
+	h, bn, found := resolve_base_lookup(ov, cb, p, live_base)
+	return h, bn, found, nil
 }
 
+// Looks up `key` in object `obj`. Returns `found = false` on fallback-view OOM; use `resolve_path` or
+// `effective_members` when strict OOM propagation is required.
 @(require_results)
-lookup_element :: proc(ov: ^Overlay, arr: Handle, index: int) -> (Handle, tape.Node_Index, bool) {
+lookup_member :: proc(ov: ^Overlay, obj: Handle, key: string) -> (Handle, tape.Node_Index, bool) {
+	h, bn, found, err := lookup_member_err(ov, obj, key)
+	if err != nil {
+		return NO_HANDLE, tape.NO_NODE, false
+	}
+	return h, bn, found
+}
+
+@(private = "file", require_results)
+lookup_element_err :: proc(ov: ^Overlay, arr: Handle, index: int) -> (Handle, tape.Node_Index, bool, runtime.Allocator_Error) {
 	n, ok := get_node(ov, arr)
 	if !ok {
-		return NO_HANDLE, tape.NO_NODE, false
+		return NO_HANDLE, tape.NO_NODE, false, nil
 	}
 	if n.state == .Replaced {
 		if n.val.kind == .Array {
 			idx := index if index >= 0 else len(n.elems) + index
 			if idx >= 0 && idx < len(n.elems) {
-				return n.elems[idx], tape.NO_NODE, true
+				return n.elems[idx], tape.NO_NODE, true, nil
 			}
-		} else if n.val.kind == .Base_Ref {
-			return lookup_base_element(ov, n.val.base_ref, index, false)
+		} else if n.val.kind == .Base_Ref && n.val.base_ref != tape.NO_NODE {
+			cb, p := tape.element(base_reader(ov), n.val.base_ref, index)
+			h, bn, found := resolve_base_lookup(ov, cb, p, false)
+			return h, bn, found, nil
 		}
-		return NO_HANDLE, tape.NO_NODE, false
+		return NO_HANDLE, tape.NO_NODE, false, nil
 	}
 	if n.state == .Ancestor {
-		return lookup_base_element(ov, node_base_container(n), index, is_live_base_node(n))
+		base_arr := node_base_container(n)
+		if base_arr == tape.NO_NODE {
+			return NO_HANDLE, tape.NO_NODE, false, nil
+		}
+		cb, p := tape.element(base_reader(ov), base_arr, index)
+		h, bn, found := resolve_base_lookup(ov, cb, p, is_live_base_node(n))
+		return h, bn, found, nil
+	}
+	if _, _, e, found, fast_ok := delta_append_only_elem(ov, n, index); fast_ok {
+		if !found {
+			return NO_HANDLE, tape.NO_NODE, false, nil
+		}
+		return e.handle, e.base, true, nil
 	}
 	eff, err := effective_elements(ov, arr, ov.allocator)
 	if err != nil {
-		return NO_HANDLE, tape.NO_NODE, false
+		return NO_HANDLE, tape.NO_NODE, false, err
 	}
 	defer delete(eff, ov.allocator)
 	idx := index if index >= 0 else len(eff) + index
 	if idx < 0 || idx >= len(eff) {
-		return NO_HANDLE, tape.NO_NODE, false
+		return NO_HANDLE, tape.NO_NODE, false, nil
 	}
-	return eff[idx].handle, eff[idx].base, true
+	return eff[idx].handle, eff[idx].base, true, nil
 }
 
+// Looks up `index` in array `arr`. Returns `found = false` on fallback-view OOM; use `resolve_path` or
+// `effective_elements` when strict OOM propagation is required.
+@(require_results)
+lookup_element :: proc(ov: ^Overlay, arr: Handle, index: int) -> (Handle, tape.Node_Index, bool) {
+	h, bn, found, err := lookup_element_err(ov, arr, index)
+	if err != nil {
+		return NO_HANDLE, tape.NO_NODE, false
+	}
+	return h, bn, found
+}
+
+// Returns the effective length of container `h`. Returns `0` on fallback-view OOM; use `effective_*`
+// when strict OOM propagation is required.
 @(require_results)
 container_len :: proc(ov: ^Overlay, h: Handle) -> int {
 	n, ok := get_node(ov, h)
@@ -187,26 +220,17 @@ container_len :: proc(ov: ^Overlay, h: Handle) -> int {
 		}
 		if k == .Array {
 			base_arr := node_base_container(n)
-			if base_arr != tape.NO_NODE && uint(base_arr) < uint(len(ov.base.nodes)) {
+			if base_node_valid(ov, base_arr) {
 				bc := tape.child_count(ov.base, base_arr, ov.base.nodes[base_arr])
-				if bc >= 0 && len(d.deleted_indices) <= 32 {
-					unique_del := 0
-					for di, i in d.deleted_indices {
-						if u64(di) >= u64(bc) {
-							continue
-						}
-						dup := false
-						for prev in d.deleted_indices[:i] {
-							if prev == di {
-								dup = true
-								break
-							}
-						}
-						if !dup {
-							unique_del += 1
+				if bc >= 0 {
+					// `d.deleted_indices` is duplicate-free by invariant.
+					del_count := 0
+					for di in d.deleted_indices {
+						if u64(di) < u64(bc) {
+							del_count += 1
 						}
 					}
-					return bc - unique_del + len(d.inserted_elems)
+					return bc - del_count + len(d.inserted_elems)
 				}
 			}
 		}
@@ -230,7 +254,7 @@ base_subtree_has_edits :: proc "contextless" (ov: ^Overlay, base_node: tape.Node
 		cn, ok := get_node(ov, h)
 		return ok && (cn.has_edits || cn.state != .Ancestor || len(cn.facts) > 0)
 	}
-	if ov == nil || ov.base == nil || base_node == tape.NO_NODE || uint(base_node) >= uint(len(ov.base.nodes)) {
+	if ov == nil || ov.base == nil || !base_node_valid(ov, base_node) {
 		return false
 	}
 	bt := ov.base.nodes[base_node]
@@ -252,9 +276,18 @@ base_subtree_has_edits :: proc "contextless" (ov: ^Overlay, base_node: tape.Node
 	if !need_desc_scan || bt.kind < .Array || bt.n <= 1 {
 		return false
 	}
-	end := base_node + tape.Node_Index(bt.n)
+	if uint(bt.n) - 1 < uint(len(ov.by_base)) {
+		max_n := min(uint(bt.n), uint(len(ov.base.nodes)) - uint(base_node))
+		for offset := uint(1); offset < max_n; offset += 1 {
+			bn := base_node + tape.Node_Index(offset)
+			if h, has := ov.by_base[bn]; has && node_dirty(ov, h) {
+				return true
+			}
+		}
+		return false
+	}
 	for bn, h in ov.by_base {
-		if bn > base_node && bn < end && node_dirty(ov, h) {
+		if bn > base_node && uint(bn) - uint(base_node) < uint(bt.n) && node_dirty(ov, h) {
 			return true
 		}
 	}
@@ -274,7 +307,7 @@ child_handle_for_edit :: proc(ov: ^Overlay, parent: Handle, step: tape.Step, ch:
 	case tape.Index:
 		return set_element(ov, parent, int(s), val_base_ref(cb))
 	}
-	return NO_HANDLE, refuse(.Bad_Handle, "cannot materialize non-live child handle", cb)
+	return NO_HANDLE, refuse(.Bad_Handle, "cannot materialize non-live child handle")
 }
 
 @(private = "file")
@@ -290,7 +323,7 @@ validate_concrete_steps :: proc "contextless" (steps: []tape.Step, msg: string) 
 }
 
 // Walks concrete `Name`/`Index` `steps` from `start` (or root when `start == NO_HANDLE`), returning the resolved
-// handle. On live-base nodes, descends via `lookup_member`/`lookup_element` + `handle_for_base(ov, cb, cur)` so
+// handle. On live-base nodes, descends via `lookup_member_err`/`lookup_element_err` + `handle_for_base(ov, cb, cur)` so
 // parent links stay intact without triggering `ensure_parents`.
 // - When `create` is true, missing object members and out-of-bounds non-negative array indices are created as
 //   intermediate `.Object`/`.Array` containers (or `.Null` for the final step).
@@ -315,58 +348,53 @@ resolve_path :: proc(
 	for step, i in steps {
 		is_last := i + 1 == len(steps)
 		k := node_kind(ov, cur)
+		want_kind: tape.Kind
+		msg: string
+		ch: Handle
+		cb: tape.Node_Index
+		found: bool
+		name: string
+		idx: int
+		is_name: bool
 		#partial switch s in step {
 		case tape.Name:
-			if k != .Object {
-				if create && promote_null && k == .Null {
-					set(ov, cur, val_object()) or_return
-				} else {
-					n, _ := get_node(ov, cur)
-					return NO_HANDLE, refuse(.Wrong_Container, "cannot access member on non-object", n.base if n != nil else tape.NO_NODE)
-				}
-			}
-			ch, cb, found := lookup_member(ov, cur, string(s))
-			if found {
-				cur = child_handle_for_edit(ov, cur, step, ch, cb) or_return
-			} else if create {
-				next_val := val_null()
-				if !is_last {
-					_, next_idx := steps[i + 1].(tape.Index)
-					next_val = val_array() if next_idx else val_object()
-				}
-				cur = set_member(ov, cur, string(s), next_val) or_return
-			} else {
-				return NO_HANDLE, nil
-			}
+			want_kind, msg, name, is_name = .Object, "cannot access member on non-object", string(s), true
 		case tape.Index:
-			if k != .Array {
-				if create && promote_null && k == .Null {
-					set(ov, cur, val_array()) or_return
-				} else {
-					n, _ := get_node(ov, cur)
-					return NO_HANDLE, refuse(.Wrong_Container, "cannot index non-array", n.base if n != nil else tape.NO_NODE)
-				}
-			}
-			ch, cb, found := lookup_element(ov, cur, int(s))
-			if found {
-				cur = child_handle_for_edit(ov, cur, step, ch, cb) or_return
-			} else if create {
-				next_val := val_null()
-				if !is_last {
-					_, next_idx := steps[i + 1].(tape.Index)
-					next_val = val_array() if next_idx else val_object()
-				}
-				cur = set_element(ov, cur, int(s), next_val) or_return
+			want_kind, msg, idx, is_name = .Array, "cannot index non-array", int(s), false
+		}
+		if k != want_kind {
+			if create && promote_null && k == .Null {
+				set(ov, cur, val_object() if is_name else val_array()) or_return
 			} else {
-				return NO_HANDLE, nil
+				return NO_HANDLE, refuse(.Wrong_Container, msg)
 			}
+		}
+		if is_name {
+			ch, cb, found = lookup_member_err(ov, cur, name) or_return
+		} else {
+			ch, cb, found = lookup_element_err(ov, cur, idx) or_return
+		}
+		if found {
+			cur = child_handle_for_edit(ov, cur, step, ch, cb) or_return
+		} else if create {
+			next_val := val_null()
+			if !is_last {
+				_, next_idx := steps[i + 1].(tape.Index)
+				next_val = val_array() if next_idx else val_object()
+			}
+			if is_name {
+				cur = set_member(ov, cur, name, next_val) or_return
+			} else {
+				cur = set_element(ov, cur, idx, next_val) or_return
+			}
+		} else {
+			return NO_HANDLE, nil
 		}
 	}
 	return cur, nil
 }
 
 set_path :: proc(ov: ^Overlay, steps: []tape.Step, val: Edit_Value) -> (res: Handle, err: Error) {
-	validate_concrete_steps(steps, "path edit requires concrete Name/Index steps") or_return
 	cur := resolve_path(ov, NO_HANDLE, steps, create = true) or_return
 	set(ov, cur, val) or_return
 	return cur, nil

@@ -86,7 +86,7 @@ decode_time_stored :: proc(e: ^Scalar_Env, tm: time.Time, dest: rawptr, rule_idx
 	if rule_idx <= 0 { return true }
 	fbuf: [40]u8 = ---
 	if canon, cok := format_rfc3339_utc(tm, &fbuf); cok { return scalar_check_string(e, rule_idx, canon, at) }
-	return true
+	return scalar_fail(e, .Bad_Format, at)
 }
 
 @(private)
@@ -106,7 +106,7 @@ decode_scalar_common :: proc(e: ^Scalar_Env, tn: ^Type_Node, dest: rawptr, rule_
 	case .Bool, .Bool_Wide:
 		typed.write_size(uintptr(dest), u64(vk == .True), tn.size)
 		return true
-	case .String, .Email, .Cstring, .Bytes, .Uuid, .Base64, .Hex:
+	case .String, .Email, .Cstring, .Uuid, .Base64, .Hex:
 		if !scalar_check_string(e, rule_idx, text, at) { return false }
 		ck := Error_Kind.None
 		#partial switch tn.kind {
@@ -117,12 +117,39 @@ decode_scalar_common :: proc(e: ^Scalar_Env, tn: ^Type_Node, dest: rawptr, rule_
 		case .Uuid:
 			id: uuid.Identifier; id, ck = decode_uuid(text); if ck == .None && (e.first.kind == .None || e.has_val) { (^uuid.Identifier)(dest)^ = id }
 		case .Hex:
-			hx: Hex; hx, ck = decode_hex(text, e.allocator); if ck == .None { (^Hex)(dest)^ = hx; if len(hx) > 0 { e.wrote = true } }
-		case .Bytes, .Base64:
-			b64: Base64; b64, ck = decode_base64(text, e.allocator); if ck == .None { if tn.kind == .Bytes { (^[]u8)(dest)^ = ([]u8)(b64) } else { (^Base64)(dest)^ = b64 }; if len(b64) > 0 { e.wrote = true } }
+			if e.first.kind == .None || e.has_val { hx: Hex; hx, ck = decode_hex(text, e.allocator); if ck == .None { (^Hex)(dest)^ = hx; if len(hx) > 0 { e.wrote = true } } }
+		case .Base64:
+			if e.first.kind == .None || e.has_val { b64: Base64; b64, ck = decode_base64(text, e.allocator); if ck == .None { (^Base64)(dest)^ = b64; if len(b64) > 0 { e.wrote = true } } }
 		}
 		if ck == .No_Memory { e.oom^ = true; return false }
 		if ck != .None { _ = scalar_fail(e, ck, at); return false }
+		return true
+	case .Bytes:
+		if rule_idx > 0 {
+			leaf := &e.plan.leaves[rule_idx - 1]
+			if leaf.pattern != nil || leaf.formats != {} {
+				rs: ^regex.Scratch
+				if leaf.pattern != nil { if e.stream != nil && !stream_ensure_re(e.stream) { return false }; rs = e.re_scratch }
+				fails, _ := rules.judge_string(leaf, text, rs, 0, e.scratch)
+				if fails -= {.Too_Short, .Too_Long}; fails != {} && !scalar_emit_fails(e, leaf, fails, at) { return false }
+			}
+		}
+		b64, bck := decode_base64(text, e.allocator)
+		if bck == .No_Memory { e.oom^ = true; return false }
+		if bck != .None { _ = scalar_fail(e, bck, at); return false }
+		if rule_idx > 0 {
+			leaf := &e.plan.leaves[rule_idx - 1]
+			if bf := rules.judge_bytes(leaf, ([]u8)(b64)); bf != {} {
+				delete(b64, e.allocator)
+				return scalar_emit_fails(e, leaf, bf, at)
+			}
+		}
+		if e.first.kind == .None || e.has_val {
+			(^[]u8)(dest)^ = ([]u8)(b64)
+			if len(b64) > 0 { e.wrote = true }
+		} else {
+			delete(b64, e.allocator)
+		}
 		return true
 	case .I8 ..= .U64:
 		small, k := parse_int_decimal(tn, text, dest)
@@ -134,9 +161,9 @@ decode_scalar_common :: proc(e: ^Scalar_Env, tn: ^Type_Node, dest: rawptr, rule_
 		if bad { _ = scalar_fail(e, .Below_Minimum if strings.has_prefix(text, "-") else .Above_Maximum, at); return false }
 		return scalar_check_number(e, rule_idx, text, nil, at)
 	case .Number_Text, .Decimal:
-		if tn.kind == .Decimal && vk == .String && (!rules.valid_decimal_text(text) || !scalar_check_string(e, rule_idx, text, at)) {
-			if !rules.valid_decimal_text(text) { _ = scalar_fail(e, .No_Match, at) }
-			return false
+		if tn.kind == .Decimal && vk == .String {
+			if !spell.valid_decimal_text(text) { _ = scalar_fail(e, .No_Match, at); return false }
+			if !scalar_check_string(e, rule_idx, text, at) { return false }
 		}
 		if !scalar_check_number(e, rule_idx, text, nil, at) { return false }
 		if e.first.kind == .None || e.has_val {
@@ -175,10 +202,7 @@ decode_scalar :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr, 
 			if !ok { l.oom = true; return }
 			if rule_idx > 0 {
 				leaf := &l.plan.leaves[rule_idx - 1]
-				fails: bit_set[rules.Error_Kind; u64]
-				if u64(len(raw)) < leaf.min_length { fails += {.Too_Short} }
-				if u64(len(raw)) > leaf.max_length { fails += {.Too_Long} }
-				if fails != {} {
+				if fails := rules.judge_bytes(leaf, raw); fails != {} {
 					_ = scalar_emit_fails(&env, leaf, fails, at)
 					return
 				}
@@ -207,9 +231,11 @@ decode_scalar :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr, 
 		sk = .Null
 	} else if tn.kind == .Bool || tn.kind == .Bool_Wide {
 		if vk == .True || vk == .False { sk = .True if vk == .True else .False } else if (cell || is_cell(v)) && vk == .String {
-			if bs, bown, bok := rules.value_string(v, buf[:8], l.scratch); bok {
+			if bs, bown, bok := rules.value_string(v, buf[:], l.scratch); bok {
 				if bs == "true" || bs == "false" { sk = .True if bs == "true" else .False }
 				if bown { delete(bs, l.scratch) }
+			} else {
+				l.oom = true; return
 			}
 		}
 	} else if (tn.kind >= .I8 && tn.kind <= .F64) || tn.kind == .Number_Text || (tn.kind == .Enum && !l.plan.enums[tn.enum_idx].by_name) || ((tn.kind == .Decimal || tn.kind == .Time) && vk == .Number) {
@@ -226,45 +252,69 @@ decode_scalar :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr, 
 }
 
 @(private = "file")
+is_canonical_int_key :: proc "contextless" (text: string) -> bool {
+	if len(text) == 0 { return false }
+	body := text[1:] if text[0] == '-' else text
+	if len(body) == 0 || body[0] < '0' || body[0] > '9' { return false }
+	if body[0] == '0' { return len(body) == 1 && len(body) == len(text) }
+	for c in transmute([]u8)body[1:] { if c < '0' || c > '9' { return false } }
+	return true
+}
+
+@(private = "file")
 parse_int_decimal :: proc(tn: ^Type_Node, text: string, dest: rawptr) -> (small: Maybe(i64), kind: Error_Kind) {
-	if !rules.valid_decimal_text(text) { return nil, .Wrong_Kind }
-	d := rules.decimal_of(text); if !rules.integral(d) { return nil, .Wrong_Kind }
-	lim := LIMITS[int(tn.kind) - int(Type_Kind.I8)]
-	if rules.decimal_compare(d, rules.decimal_of(lim[0])) < 0 { return nil, .Below_Minimum }
-	if rules.decimal_compare(d, rules.decimal_of(lim[1])) > 0 { return nil, .Above_Maximum }
-	if tn.kind <= .I64 { iv, _ := rules.decimal_i64(d); small = iv; typed.write_size(uintptr(dest), u64(iv), tn.size) } else {
-		uv, _ := rules.decimal_u64(d)
-		if uv <= u64(max(i64)) { small = i64(uv) }
-		typed.write_size(uintptr(dest), uv, tn.size)
+	d, dok := spell.decimal_parse(text)
+	if !dok || !spell.decimal_integral(d) { return nil, .Wrong_Kind }
+	if tn.kind <= .I64 {
+		iv, iok := spell.decimal_i64(d)
+		if !iok { return nil, .Below_Minimum if d.neg else .Above_Maximum }
+		if iv < INT_MIN_TABLE[tn.kind] { return nil, .Below_Minimum }
+		if iv > INT_MAX_TABLE[tn.kind] { return nil, .Above_Maximum }
+		typed.write_size(uintptr(dest), u64(iv), tn.size)
+		return iv, .None
 	}
-	return small, .None
+	uv, uok := spell.decimal_u64(d)
+	if !uok { return nil, .Below_Minimum if d.neg else .Above_Maximum }
+	if tn.kind != .U64 && uv > u64(INT_MAX_TABLE[tn.kind]) { return nil, .Above_Maximum }
+	typed.write_size(uintptr(dest), uv, tn.size)
+	return i64(uv) if uv <= u64(max(i64)) else nil, .None
+}
+
+@(private = "file")
+enum_lookup_text :: proc(ei: ^Enum_Info, text: string, allow_decimal: bool) -> (val: u64, kind: Error_Kind) {
+	if ei.by_name {
+		if v, ok := typed.enum_lookup_by_name(ei.names, ei.values, text); ok { return v, .None }
+		return 0, .Not_A_Member
+	}
+	num: spell.Number
+	if allow_decimal {
+		d, dok := spell.decimal_parse(text); if !dok || !spell.decimal_integral(d) { return 0, .Wrong_Kind }
+		if ei.is_unsigned {
+			uv, fits := spell.decimal_u64(d); if !fits { return 0, .Not_A_Member }
+			num = {uv, .Uint}
+		} else {
+			iv, fits := spell.decimal_i64(d); if !fits { return 0, .Not_A_Member }
+			num = {u64(iv), .Int}
+		}
+	} else {
+		if !is_canonical_int_key(text) { return 0, .Wrong_Kind }
+		if ei.is_unsigned {
+			uv, pok := strconv.parse_u64_of_base(text, 10); if !pok { return 0, .Wrong_Kind }
+			num = {uv, .Uint}
+		} else {
+			iv, pok := strconv.parse_i64_of_base(text, 10); if !pok { return 0, .Wrong_Kind }
+			num = {u64(iv), .Int}
+		}
+	}
+	if ev, found := typed.enum_lookup_by_number(ei.values, !ei.is_unsigned, num); found { return ev, .None }
+	return 0, .Not_A_Member
 }
 
 @(private = "file")
 parse_enum_text :: proc(ei: ^Enum_Info, size: int, text: string, dest: rawptr, allow_decimal: bool) -> Error_Kind {
-	if ei.by_name {
-		if v, ok := typed.enum_lookup_by_name(ei.names, ei.values, text); ok { typed.write_size(uintptr(dest), v, size); return .None }
-		return .Not_A_Member
-	}
-	if allow_decimal {
-		d := rules.decimal_of(text); if !rules.integral(d) { return .Wrong_Kind }
-		if ei.is_unsigned {
-			if uv, fits := rules.decimal_u64(d); fits {
-				for ev in ei.values { if u64(ev) == uv { typed.write_size(uintptr(dest), uv, size); return .None } }
-			}
-		} else if iv, fits := rules.decimal_i64(d); fits {
-			for ev in ei.values { if ev == iv { typed.write_size(uintptr(dest), u64(iv), size); return .None } }
-		}
-		return .Not_A_Member
-	}
-	if ei.is_unsigned {
-		uv, ok := strconv.parse_u64_of_base(text, 10); if !ok { return .Wrong_Kind }
-		for ev in ei.values { if u64(ev) == uv { typed.write_size(uintptr(dest), uv, size); return .None } }
-	} else {
-		iv, ok := strconv.parse_i64_of_base(text, 10); if !ok { return .Wrong_Kind }
-		for ev in ei.values { if ev == iv { typed.write_size(uintptr(dest), u64(iv), size); return .None } }
-	}
-	return .Not_A_Member
+	ev, k := enum_lookup_text(ei, text, allow_decimal)
+	if k == .None { typed.write_size(uintptr(dest), ev, size) }
+	return k
 }
 
 @(private)
@@ -274,9 +324,7 @@ parse_map_key_text :: proc(plan: ^Type_Plan, key_tn: ^Type_Node, text: string, d
 	case .Cstring:     cs, err := strings.clone_to_cstring(text, allocator); if err != nil { return .No_Memory }; (^cstring)(dest)^ = cs; return .None
 	case .Enum:        return parse_enum_text(&plan.enums[key_tn.enum_idx], key_tn.size, text, dest, false)
 	case .I8 ..= .U64:
-		// A key names an integer in one spelling only, so `01`, `+1` and `-0` name none.
-		body := text[1:] if len(text) > 0 && text[0] == '-' else text
-		if len(body) == 0 || body[0] < '0' || body[0] > '9' || (body[0] == '0' && (len(body) > 1 || len(body) < len(text))) { return .Wrong_Kind }
+		if !is_canonical_int_key(text) { return .Wrong_Kind }
 		_, k := parse_int_decimal(key_tn, text, dest); return k
 	}
 	return .Unsupported
@@ -303,19 +351,19 @@ decode_bit_set :: proc(l: ^Loader, tn: ^Type_Node, v: rules.Value, dest: rawptr,
 		bit_val: i64; fail_kind := Error_Kind.None
 		if tn.enum_idx >= 0 && l.plan.enums[tn.enum_idx].by_name {
 			s, owned, sok := extract_string(l, elem, buf[:], false)
-			if !sok { fail_kind = .Wrong_Kind } else if ev, found := typed.enum_lookup_by_name(l.plan.enums[tn.enum_idx].names, l.plan.enums[tn.enum_idx].values, s); found {
-				bit_val = i64(ev)
-			} else {
-				fail_kind = .Not_A_Member
+			if !sok { fail_kind = .Wrong_Kind } else {
+				ev: u64; ev, fail_kind = enum_lookup_text(&l.plan.enums[tn.enum_idx], s, false)
+				if fail_kind == .None { bit_val = i64(ev) }
 			}
 			if owned { delete(s, l.scratch) }
 		} else {
 			ns, owned, nok, nf := extract_number_text(l, elem, buf[:], false)
-			if nf { fail_kind = .Non_Finite } else if !nok { fail_kind = .Wrong_Kind } else {
-				d := rules.decimal_of(ns); iv, fits := rules.decimal_i64(d)
-				if !rules.integral(d) || !fits { fail_kind = .Not_A_Member } else if tn.enum_idx >= 0 {
-					found := false; for ev in l.plan.enums[tn.enum_idx].values { if ev == iv { bit_val, found = iv, true; break } }; if !found { fail_kind = .Not_A_Member }
-				} else if iv < tn.bit_lower || iv >= tn.bit_lower + i64(tn.count) { fail_kind = .Not_A_Member } else { bit_val = iv }
+			if nf { fail_kind = .Non_Finite } else if !nok { fail_kind = .Wrong_Kind } else if tn.enum_idx >= 0 {
+				ev: u64; ev, fail_kind = enum_lookup_text(&l.plan.enums[tn.enum_idx], ns, true)
+				if fail_kind == .None { bit_val = i64(ev) }
+			} else {
+				d, dok := spell.decimal_parse(ns); iv, fits := spell.decimal_i64(d)
+				if !dok || !spell.decimal_integral(d) || !fits || iv < tn.bit_lower || iv >= tn.bit_lower + i64(tn.count) { fail_kind = .Not_A_Member } else { bit_val = iv }
 			}
 			if owned { delete(ns, l.scratch) }
 		}

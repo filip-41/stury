@@ -50,15 +50,11 @@ Alphabet :: struct {
 
 // The symbol and class that column `col` of a row reads: columns `0..<syms` are the symbols, and `syms` is a
 // newline that ends the text (column `syms + 1` is the text's end).
-column :: #force_inline proc(a: ^Alphabet, col: int) -> (sym, class: int) {
-	return table_column(a.syms, a.newline_sym, a.classes, a.final, col)
-}
-
-table_column :: #force_inline proc "contextless" (syms, newline_sym: int, classes: []u8, final: u8, col: int) -> (sym, class: int) {
-	if col < syms {
-		#no_bounds_check return col, int(classes[col])
+column :: #force_inline proc "contextless" (a: ^Alphabet, col: int) -> (sym, class: int) {
+	if col < a.syms {
+		#no_bounds_check return col, int(a.classes[col])
 	}
-	return newline_sym, int(final)
+	return a.newline_sym, int(a.final)
 }
 
 // Adds `steps` to the build's work, false once it passes DFA_MAX_WORK or a scratch allocation has failed.
@@ -95,12 +91,17 @@ inst_atom :: proc(b: ^Atoms, ins: Inst) -> (i32, bool) {
 	return 0, false
 }
 
-rune_atom :: proc(b: ^Atoms, r: rune) -> (i32, bool) {
+@(private = "file")
+rune_key_lookup :: proc(b: ^Atoms, tag: u8, r: rune) -> (id: i32, seen: bool) {
 	clear(&b.key)
 	x := transmute([4]u8)r
-	append(&b.key, 'r')
+	append(&b.key, tag)
 	append(&b.key, ..x[:])
-	if at, seen := b.atom_ids[string(b.key[:])]; seen {
+	return b.atom_ids[string(b.key[:])]
+}
+
+rune_atom :: proc(b: ^Atoms, r: rune) -> (i32, bool) {
+	if at, seen := rune_key_lookup(b, 'r', r); seen {
 		return at, true
 	}
 	a: Atom
@@ -115,11 +116,7 @@ rune_atom :: proc(b: ^Atoms, r: rune) -> (i32, bool) {
 // Returns the atom of the characters whose case fold is `f`.
 @(private = "file")
 fold_atom :: proc(b: ^Atoms, f: rune) -> (id: i32, ok: bool) {
-	clear(&b.key)
-	x := transmute([4]u8)f
-	append(&b.key, 'f')
-	append(&b.key, ..x[:])
-	if at, seen := b.atom_ids[string(b.key[:])]; seen {
+	if at, seen := rune_key_lookup(b, 'f', f); seen {
 		return at, true
 	}
 	a: Atom
@@ -165,7 +162,7 @@ table_runs :: proc(b: ^Atoms, runs: ^[dynamic][2]rune, t: int, floor: rune) -> b
 	start := len(runs^)
 	for e in entries {
 		lo := rune(e >> RANGE_SPAN_BITS)
-		hi := lo + rune(e & (1 << RANGE_SPAN_BITS - 1))
+		hi := lo + rune(e & RANGE_SPAN_MASK)
 		if hi < floor {
 			continue
 		}
@@ -337,6 +334,8 @@ alphabet :: proc(b: ^Atoms) -> (ascii: [128]u8, bounds: []rune, symbols: []u8, a
 	n := len(b.atoms)
 	charge(b, 128 * n) or_return
 	// An edge holds the character where it falls above ATOM_BITS, and the atom it turns on or off in the low ATOM_BITS.
+	// Note: enumerate_items caps len(b.items) at DFA_MAX_ITEMS (2048), and build_alphabet appends up to 2 assertion
+	// atoms (newline, word); patterns at DFA_MAX_ITEMS with both line and word assertions safely fall back here.
 	ATOM_BITS :: 11
 	#assert(DFA_MAX_ITEMS <= 1 << ATOM_BITS && utf8.MAX_RUNE < 1 << (32 - ATOM_BITS))
 	if n > 1 << ATOM_BITS {
@@ -357,7 +356,7 @@ alphabet :: proc(b: ^Atoms) -> (ascii: [128]u8, bounds: []rune, symbols: []u8, a
 			}
 		}
 	}
-	sort_runs(edges[:])
+	sort_keys(edges[:])
 	runs := make([dynamic]rune)
 	run_syms := make([dynamic]u8)
 	if n <= 64 {

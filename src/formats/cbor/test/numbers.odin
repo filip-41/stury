@@ -25,15 +25,15 @@ numbers_read_their_values :: proc(t: ^testing.T) {
 		{"1b ffffffffffffffff", {max(u64), .Uint}},
 		{"3b 7fffffffffffffff", {transmute(u64)min(i64), .Int}},
 		{"3b ffffffffffffffff", f(-18446744073709551616.0)},
-		{"3b 8000000000000000", {0, .Wide}},
+		{"3b 8000000000000000", {u64(1) << 63, .Wide}},
 		{"3b 7ffffffffffffffe", {transmute(u64)min(i64) + 1, .Int}},
 		{"f9 3c00", f(1)},
 		{"f9 fc00", {0xfff0000000000000, .Float}},
 		{"fa 47c35000", f(100000)},
 		{"fb 3ff199999999999a", f(1.1)},
 		{"c2 49 010000000000000000", f(18446744073709551616.0)},
-		{"c3 49 010000000000000000", {0, .Wide}},
-		{"3b fffffffffffffffe", {0, .Wide}},
+		{"c3 49 010000000000000000", {u64(1) << 63, .Wide}},
+		{"3b fffffffffffffffe", {u64(1) << 63, .Wide}},
 		{"c2 49 010000000000000001", {0, .Wide}},
 		{"c3 48 ffffffffffffffff", f(-18446744073709551616.0)},
 		{"c3 48 7fffffffffffffff", {transmute(u64)min(i64), .Int}},
@@ -45,7 +45,9 @@ numbers_read_their_values :: proc(t: ^testing.T) {
 		{"c4 82 21 18 19", f(0.25)},
 		{"c4 82 21 18 ff", {0, .Wide}},
 		{"c4 82 20 19 0100", {0, .Wide}},
+		{"c4 82 20 39 0100", {u64(1) << 63, .Wide}},
 		{"c5 82 19 ffff 01", {0, .Wide}},
+		{"c5 82 19 ffff 20", {u64(1) << 63, .Wide}},
 		{"c5 82 39 0800 01", {0, .Wide}},
 		{"c5 82 20 03", f(1.5)},
 		{"c4 82 01 c2 41 05", {0, .Wide}},
@@ -111,10 +113,11 @@ numbers_read_as_their_exact_text :: proc(t: ^testing.T) {
 		}
 		buf := make([]u8, tape.text_room(&doc, tape.ROOT), context.temp_allocator)
 		text, ok := tape.node_text(&doc, tape.ROOT, buf)
-		testing.expectf(t, ok && text == r.want, "%s: want %s, got %s %v", r.hex, r.want, text, ok)
 		if r.want == "" {
+			testing.expectf(t, !ok && text == "", "%s: want refusal, got %q %v", r.hex, text, ok)
 			continue
 		}
+		testing.expectf(t, ok && text == r.want, "%s: want %s, got %s %v", r.hex, r.want, text, ok)
 		short := make([]u8, len(r.want) - 1, context.temp_allocator)
 		_, fits := tape.node_text(&doc, tape.ROOT, short)
 		testing.expectf(t, !fits, "%s: a buffer too short", r.hex)
@@ -126,11 +129,11 @@ numbers_read_as_their_exact_text :: proc(t: ^testing.T) {
 	text, fits := tape.node_text(&last, tape.ROOT, digits)
 	testing.expect_value(t, len(text), 1506)
 	testing.expect(t, fits)
-	// `number_exact` gives a bignum's value where an integer type holds it.
+	// `node_number` gives a bignum's value where an integer type holds it.
 	exact, eerr := cbor.build(testkit.hex("c3 48 7fffffffffffffff"), allocator = context.temp_allocator)
 	testing.expect_value(t, eerr, nil)
-	i, _, unsigned, held := tape.number_exact(&exact, tape.ROOT)
-	testing.expect(t, held && !unsigned && i == min(i64))
+	num, held := tape.node_number(&exact, tape.ROOT)
+	testing.expect(t, held && num.kind == .Int && i64(num.bits) == min(i64))
 }
 
 // A bignum's text is its magnitude's digits whatever its size, up to `BIGNUM_BYTES_MAX` payload bytes, and one past

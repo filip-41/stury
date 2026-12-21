@@ -23,9 +23,6 @@ base64_room :: #force_inline proc "contextless" (n: int) -> (int, bool) {
 @(require_results)
 base64_encode :: proc "contextless" (dst: []u8, src: []u8) -> []u8 #no_bounds_check {
 	n := len(src)
-	if n == 0 {
-		return dst[:0]
-	}
 	s := raw_data(src)
 	d := raw_data(dst)
 	i, o := 0, 0

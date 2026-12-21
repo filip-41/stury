@@ -224,8 +224,12 @@ check :: #force_inline proc "contextless" ($H: typeid) {
 		#assert(intrinsics.type_field_type(H, "expected") == ^Expected_Memo, "a hook with `.Expects` has a field `expected: ^hook.Expected_Memo`")
 	}
 	when .Columns in C {
-		#assert(intrinsics.type_field_type(H, "dropped") == u64, "a hook with `.Columns` has a field `dropped: u64`")
-		#assert(intrinsics.type_field_type(H, "alike") == bool, "a hook with `.Columns` has a field `alike: bool`")
+		when intrinsics.type_has_field(H, "dropped") {
+			#assert(intrinsics.type_field_type(H, "dropped") == u64, "a hook with `.Columns` has a field `dropped: u64`")
+		}
+		when intrinsics.type_has_field(H, "alike") {
+			#assert(intrinsics.type_field_type(H, "alike") == bool, "a hook with `.Columns` has a field `alike: bool`")
+		}
 		#assert(intrinsics.type_field_type(H, "replay") == Replay, "a hook with `.Columns` has a field `replay: Replay`")
 	}
 	when .Walk in C {
@@ -313,6 +317,17 @@ no_hook :: #force_inline proc "contextless" (h: ^No_Hooks, s: Regs, t: tape.Toke
 	return s, .Next
 }
 
+// Hook used by record framing to capture a single map member key token and stop immediately.
+Member_Key :: struct {
+	protocol: Protocol(NO_HOOKS_CAPS, Unused, Unused, Unused),
+	key:      tape.Token,
+}
+
+member_key_hook :: #force_inline proc "contextless" (h: ^Member_Key, s: Regs, t: tape.Token) -> (Regs, Action) {
+	h.key = t
+	return s, .Stop
+}
+
 // Packed walk outcome: bits 16..63 hold the byte offset, bits 8..15 hold fault detail, and bits 0..7 hold either
 // 0 (complete), a `tape.Fault_Kind`, or a `WALK_*` code.
 Walk_Result :: distinct u64
@@ -326,7 +341,7 @@ WALK_NO_MEMORY :: u8(0xFD) // allocator refused growth
 WALK_STOPPED :: u8(0xFE) // hook returned `.Stop`
 WALK_TOO_DEEP :: u8(0xFF) // nesting exceeded `Budget.depth`
 
-#assert(len(tape.Fault_Kind) < int(WALK_NODES))
+#assert(int(max(tape.Fault_Kind)) < int(WALK_NODES))
 
 walk_result :: #force_inline proc "contextless" (at: u64, outcome: u8, detail: u8 = 0) -> Walk_Result {
 	return Walk_Result(at << 16 | u64(detail) << 8 | u64(outcome))

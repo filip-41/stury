@@ -3,7 +3,6 @@ package regex
 
 // Program-to-item lowering and epsilon-closure for the automaton builder.
 
-import "base:intrinsics"
 import "core:slice"
 import "core:unicode/utf8"
 
@@ -58,16 +57,11 @@ Builder :: struct {
 
 // Returns class `c` of the character before a place, reduced to the assertions read.
 @(require_results)
-seen_class_for :: proc "contextless" (lines, word, ascii_word: bool, c: int) -> int {
-	if c == EDGE || c == NEWLINE && lines || c == WORD && (word || ascii_word) {
+seen_class :: proc "contextless" (b: ^Builder, c: int) -> int {
+	if c == EDGE || c == NEWLINE && b.lines || c == WORD && (b.word || b.ascii_word) {
 		return c
 	}
 	return OTHER
-}
-
-@(require_results)
-seen_class :: proc "contextless" (b: ^Builder, c: int) -> int {
-	return seen_class_for(b.lines, b.word, b.ascii_word, c)
 }
 
 // Collects the look-aheads an ECMA program begins with after `^` into `b.looks`. False for a program with a look-around
@@ -198,7 +192,7 @@ add_item :: #force_inline proc(b: ^Builder, set: ^[dynamic]u32, it: u32) {
 }
 
 // Whether assertion `kind` holds between a character of class `before` and one of class `after`.
-@(require_results)
+@(private = "file", require_results)
 holds :: proc "contextless" (kind: Assert_Kind, before, after: int) -> bool {
 	#partial switch kind {
 	case .Begin_Buf:
@@ -220,57 +214,53 @@ holds :: proc "contextless" (kind: Assert_Kind, before, after: int) -> bool {
 	return false
 }
 
-// Walks epsilon-reachable items from `pc` between classes `before` and `after`, appending unique item indices to `out`.
+// Returns the items, Match among them, that a thread at instruction `pc` reaches through instructions that read
+// nothing, between a character of class `before` and one of class `after`. Each visited instruction is charged. The
+// result is cached in `b.closures`.
 @(require_results)
-closure_walk :: proc(
-	insts: []Inst,
-	base: []i32,
-	pc, before, after: int,
-	walk: u32,
-	pc_seen, item_seen: []u32,
-	todo: ^[dynamic]int,
-	out: ^[dynamic]u32,
-	$LAZY: bool,
-	b: ^Builder = nil,
-	gate: ^Gate = nil,
-) -> bool {
-	take :: #force_inline proc(out: ^[dynamic]u32, item_seen: []u32, walk: u32, it: i32, $LAZY: bool) -> bool {
-		if item_seen[it] != walk {
-			item_seen[it] = walk
-			when LAZY {
-				return gate_append(out, u32(it))
-			} else {
-				append(out, u32(it))
-			}
-		}
-		return true
+closure_of :: proc(b: ^Builder, pc, before, after: int) -> (reach: []u32, ok: bool) {
+	before, after := before, after
+	if !b.asserts {
+		before, after = 0, 0
 	}
+	key := u32((pc * CLASSES + before) * CLASSES + after)
+	if cached, seen := b.closures[key]; seen {
+		return cached, true
+	}
+	b.walk += 1
+	walk := b.walk
+	insts := b.re.insts
+	base := b.base
+	pc_seen, item_seen := b.pc_seen, b.item_seen
+	todo := &b.todo
+	set := make([dynamic]u32)
 	// The instructions are visited in the order of their alternatives, so the items come out in that order. An entry
 	// past the program is a lazy Rep's first item, taken after its exit.
 	clear(todo)
 	append(todo, pc)
-	when LAZY {
-		if gate.failed {
-			return false
-		}
-	}
 	for len(todo) > 0 {
 		at := pop(todo)
 		if at >= len(insts) {
-			take(out, item_seen, walk, base[at - len(insts)], LAZY) or_return
+			it := base[at - len(insts)]
+			if item_seen[it] != walk {
+				item_seen[it] = walk
+				append(&set, u32(it))
+			}
 			continue
 		}
 		if pc_seen[at] == walk {
 			continue
 		}
 		pc_seen[at] = walk
-		when !LAZY {
-			charge(b, 1) or_return
-		}
+		charge(b, 1) or_return
 		ins := insts[at]
 		#partial switch ins.op {
 		case .Match, .Str, .Class, .Any, .Any_All, .Char_Fold, .Look_End:
-			take(out, item_seen, walk, base[at], LAZY) or_return
+			it := base[at]
+			if item_seen[it] != walk {
+				item_seen[it] = walk
+				append(&set, u32(it))
+			}
 		case .Assert:
 			if holds(Assert_Kind(ins.a), before, after) {
 				append(todo, at + 1)
@@ -288,7 +278,11 @@ closure_walk :: proc(
 			// An empty iteration that Check ends or fails is a path the loop's exit already takes.
 			append(todo, at + 1)
 		case .Rep:
-			take(out, item_seen, walk, base[at], LAZY) or_return
+			it := base[at]
+			if item_seen[it] != walk {
+				item_seen[it] = walk
+				append(&set, u32(it))
+			}
 			if ins.a == 0 {
 				append(todo, at + 2)
 			}
@@ -298,75 +292,10 @@ closure_walk :: proc(
 				append(todo, at + 2)
 			}
 		}
-		when LAZY {
-			if gate.failed {
-				return false
-			}
-		}
 	}
-	return true
-}
-
-// Returns the items, Match among them, that a thread at instruction `pc` reaches through instructions that read
-// nothing, between a character of class `before` and one of class `after`. Each visited instruction is charged. The
-// result is cached in `b.closures`.
-@(require_results)
-closure_of :: proc(b: ^Builder, pc, before, after: int) -> (reach: []u32, ok: bool) {
-	before, after := before, after
-	if !b.asserts {
-		before, after = 0, 0
-	}
-	key := u32((pc * CLASSES + before) * CLASSES + after)
-	if cached, seen := b.closures[key]; seen {
-		return cached, true
-	}
-	b.walk += 1
-	set := make([dynamic]u32)
-	closure_walk(b.re.insts, b.base, pc, before, after, b.walk, b.pc_seen, b.item_seen, &b.todo, &set, false, b = b) or_return
 	charge(b, 0) or_return
 	b.closures[key] = set[:]
 	return set[:], charge(b, 0)
-}
-
-@(require_results)
-expand_threads :: proc(
-	items: []Item,
-	in_set: []u32,
-	stamp: u32,
-	set: ^[dynamic]u32,
-	threads: []u32,
-	before, after: int,
-	$STOP: bool,
-	ctx: $C,
-	$get_closure: proc(ctx: C, pc, before, after: int) -> ([]u32, bool),
-) -> (
-	matched: bool,
-	ok: bool,
-) {
-	n := len(items)
-	clear(set)
-	walk: for x in threads {
-		if int(x) < n {
-			if in_set[x] != stamp {
-				in_set[x] = stamp
-				append(set, x)
-			}
-			continue
-		}
-		reach := get_closure(ctx, int(x) - n, before, after) or_return
-		for it in reach {
-			if items[it].atom == MATCH_ITEM {
-				matched = true
-				when STOP {
-					break walk
-				}
-			} else if in_set[it] != stamp {
-				in_set[it] = stamp
-				append(set, it)
-			}
-		}
-	}
-	return matched, true
 }
 
 // Fills `set` with the reading items `threads` reach, in order, between a character of class `before` and one of class
@@ -383,11 +312,34 @@ expand :: proc(
 	ok: bool,
 ) {
 	b.stamp += 1
-	return expand_threads(b.items[:], b.in_set, b.stamp, set, threads, before, after, stop, b, proc(b: ^Builder, pc, before, after: int) -> (reach: []u32, ok: bool) {
-		reach = closure_of(b, pc, before, after) or_return
+	stamp := b.stamp
+	items := b.items[:]
+	in_set := b.in_set
+	n := len(items)
+	clear(set)
+	walk: for x in threads {
+		if int(x) < n {
+			if in_set[x] != stamp {
+				in_set[x] = stamp
+				append(set, x)
+			}
+			continue
+		}
+		reach := closure_of(b, int(x) - n, before, after) or_return
 		charge(b, len(reach)) or_return
-		return reach, true
-	})
+		for it in reach {
+			if items[it].atom == MATCH_ITEM {
+				matched = true
+				when stop {
+					break walk
+				}
+			} else if in_set[it] != stamp {
+				in_set[it] = stamp
+				append(set, it)
+			}
+		}
+	}
+	return matched, true
 }
 
 // Returns the threads after reading item `it`'s character, in the order of their alternatives: the next item of the
@@ -426,31 +378,4 @@ after_read :: proc "contextless" (b: ^Builder, it: int) -> (out: After) {
 		out.len = 1
 	}
 	return out
-}
-
-// Whether a backtracker's search of `d`'s program over `left` bytes stays within `limit` retries at each start.
-@(require_results)
-retries_bounded :: proc "contextless" (d: ^Dfa, left, limit: int) -> bool {
-	if d.splits < 0 || left < 0 || limit < 0 {
-		return false
-	}
-	most, bound := uint(limit), uint(max(int(d.splits) + len(d.reps), 1))
-	if bound > most {
-		return false
-	}
-	for _ in 0 ..< d.splits {
-		if bound > most >> 1 {
-			return false
-		}
-		bound *= 2
-	}
-	span := uint(left) + 1
-	for r in d.reps {
-		next, overflow := intrinsics.overflow_mul(bound, span if r < 0 else min(uint(r), span))
-		if overflow || next > most {
-			return false
-		}
-		bound = next
-	}
-	return true
 }

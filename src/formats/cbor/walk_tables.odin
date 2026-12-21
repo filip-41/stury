@@ -28,7 +28,6 @@ MAX_LEVELS :: u64(max(int) / size_of(Level(.Length_First)))
 
 // The stack each read needs below its caller's frame, from its entry to its deepest call, with room for an allocator's
 // calls. A thread with less faults on its guard page, as a read first reads this much of it a page at a time.
-READ_STACK :: 48 * 1024
 
 // The frame of an open item: the items it still waits for in the low 56 bits, and flags. A map waits for two items per
 // pair, so its key is due while the count is even. An indefinite item holds `INDEF_COUNT` and its break ends it. A tag

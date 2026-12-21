@@ -232,7 +232,7 @@ probe_walk_fragment :: proc(_: rawptr, src: []u8, r: edit.Byte_Range, _: edit.Fr
 	} else {
 		nodes[0] = tape.Node{lo = r.lo, n = u32(r.hi - r.lo), kind = .Number, role = .Value}
 	}
-	return edit.Fragment_Tape{nodes = nodes, root_close = r.hi, allocator = alloc}, nil
+	return edit.Fragment_Tape{nodes = nodes, allocator = alloc}, nil
 }
 
 // ---------------------------------------------------------------------------

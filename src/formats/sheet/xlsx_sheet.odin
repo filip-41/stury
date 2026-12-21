@@ -588,7 +588,6 @@ xlsx_parse_worksheet :: proc(
 								text_lo          = flo,
 								text_n           = fn,
 								is_shared_master = is_master,
-								is_shared_slave  = is_slave,
 								is_array_master  = f_is_array && f_has_ref,
 							}) or_return
 						}

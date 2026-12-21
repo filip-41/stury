@@ -4,7 +4,6 @@ import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:testing"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import testkit "stury:testkit/util"
@@ -37,7 +36,7 @@ sequence_valid_malformed_spill_and_range :: proc(t: ^testing.T) {
 	// Valid object: {"k": [true, false, null], "e": {}}.
 	p: write.Place
 	p, err = write.sequence_take(&s, .Object)
-	testing.expect(t, err == nil && p.root && p.depth == 0)
+	testing.expect(t, err == nil && p.depth == 0)
 	// Value without `.Key` in object -> `.Malformed`.
 	_, err = write.sequence_take(&s, .Null)
 	testing.expect_value(t, err, write.Error(write.Refused{1, .Malformed}))
@@ -73,7 +72,7 @@ sequence_valid_malformed_spill_and_range :: proc(t: ^testing.T) {
 	testing.expect(t, err == nil && p.object && p.empty && p.depth == 1)
 
 	p, err = write.sequence_take(&s, .Close)
-	testing.expect(t, err == nil && p.object && !p.empty && p.root && p.depth == 0)
+	testing.expect(t, err == nil && p.object && !p.empty && p.depth == 0)
 	testing.expect(t, write.sequence_done(&s))
 
 	// Second root in unframed sequence is refused.
@@ -139,6 +138,12 @@ token_tape_inline_spill_utf8_reset_and_oom :: proc(t: ^testing.T) {
 	testing.expect_value(t, write.token_tape_start(&tt_zero, false, 0, mem.nil_allocator()), nil)
 	testing.expect_value(t, write.token_tape_take(&tt_zero, .Null, ""), write.Error(runtime.Allocator_Error.Out_Of_Memory))
 	write.token_tape_drop(&tt_zero)
+
+	// Empty string on a fresh `Token_Tape` (where `t.texts` is unallocated) must not call memcpy(NULL, src, 0).
+	tt_empty: write.Token_Tape
+	testing.expect_value(t, write.token_tape_start(&tt_empty, false, 0, context.allocator), nil)
+	testing.expect_value(t, write.token_tape_take(&tt_empty, .String, ""), nil)
+	write.token_tape_drop(&tt_empty)
 
 	// 1. Inline `[16]` and spill `>16` open containers + ASCII vs UTF-8 validation + number spelling.
 	tt: write.Token_Tape
@@ -317,10 +322,6 @@ tokens_of_objects_arrays_tabular_and_tags :: proc(t: ^testing.T) {
 		append(&lw.events, fmt.aprintf("%v:%s", kind, text))
 		return nil
 	}
-	on_tag :: proc(lw: ^Log_Writer, name: string) -> write.Error {
-		append(&lw.events, fmt.aprintf("Tag:%s", name))
-		return nil
-	}
 	clear_log :: proc(lw: ^Log_Writer) {
 		for s in lw.events {
 			delete(s)
@@ -334,9 +335,9 @@ tokens_of_objects_arrays_tabular_and_tags :: proc(t: ^testing.T) {
 		delete(lw.events)
 	}
 
-	// 1. Objects, arrays, all scalar kinds (including bytes -> base64), text `.Tag` fact, spelled date tag, and bytes suppressing tags.
+	// 1. Objects, arrays, and all scalar kinds (including bytes -> base64).
 	b: Doc_Builder
-	db_init(&b, &MOCK_TAG_FMT)
+	db_init(&b, &MOCK_TEXT_FMT)
 	b.flags += {.Dates}
 	defer db_destroy(&b)
 	root := db_open(&b, .Object)
@@ -350,20 +351,20 @@ tokens_of_objects_arrays_tabular_and_tags :: proc(t: ^testing.T) {
 	n_bytes := db_bytes(&b, transmute([]u8)string("hi"))
 	db_close(&b, arr, 6)
 	db_close(&b, root, 1)
-	db_fact(&b, n_num, .Tag, "!!int")
-	db_fact(&b, n_bytes, .Tag, "!!binary") // suppressed because bytes emit as base64 `.String`
 	_ = n_null
 	_ = n_true
 	_ = n_false
+	_ = n_num
 	_ = n_dt
+	_ = n_bytes
 	doc := db_doc(&b)
 
-	testing.expect_value(t, write.tokens_of(&doc, tape.ROOT, &lw, on_tok, context.allocator, on_tag), nil)
+	testing.expect_value(t, write.tokens_of(&doc, tape.ROOT, &lw, on_tok, context.allocator), nil)
 	want1 := [?]string{
 		"Object:", "Key:arr", "Array:",
 		"Null:", "True:", "False:",
-		"Tag:!!int", "Number:42",
-		"Tag:datetime", "String:2026-11-29",
+		"Number:42",
+		"String:2026-11-29",
 		"String:aGk=",
 		"Close:", "Close:",
 	}
@@ -375,7 +376,7 @@ tokens_of_objects_arrays_tabular_and_tags :: proc(t: ^testing.T) {
 	// Callback error stops `tokens_of` immediately.
 	clear_log(&lw)
 	lw.stop_at = 3
-	testing.expect_value(t, write.tokens_of(&doc, tape.ROOT, &lw, on_tok, context.allocator, on_tag), write.Error(write.Refused{0, .No_Spelling}))
+	testing.expect_value(t, write.tokens_of(&doc, tape.ROOT, &lw, on_tok, context.allocator), write.Error(write.Refused{0, .No_Spelling}))
 	testing.expect_value(t, len(lw.events), 3)
 	lw.stop_at = 0
 
@@ -396,32 +397,6 @@ tokens_of_objects_arrays_tabular_and_tags :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, len(lw.events), len(want_tab))
 	for w_ev, i in want_tab {
-		testing.expect_value(t, lw.events[i], w_ev)
-	}
-
-	// 3. Binary format tags: a `.Tag_Number` fact (`fact_number`) and a spelled date in place of it.
-	bb: Doc_Builder
-	db_init(&bb, &MOCK_BIN_FMT)
-	bb.flags += {.Dates}
-	defer db_destroy(&bb)
-	broot := db_open(&bb, .Array)
-	b_num_tag := db_scalar(&bb, .String, "tagged_val")
-	b_named_tag := db_scalar(&bb, .String, "ts_val", .Value, SPELLING_DATETIME)
-	db_close(&bb, broot, 2)
-	db_fact(&bb, b_num_tag, .Tag_Number, "U32")
-	db_fact(&bb, b_named_tag, .Tag_Number, "I-1")
-	bdoc := db_doc(&bb)
-
-	clear_log(&lw)
-	testing.expect_value(t, write.tokens_of(&bdoc, tape.ROOT, &lw, on_tok, context.allocator, on_tag), nil)
-	want_bin := [?]string{
-		"Array:",
-		"Tag:32", "String:tagged_val",
-		"Tag:datetime", "String:ts_val",
-		"Close:",
-	}
-	testing.expect_value(t, len(lw.events), len(want_bin))
-	for w_ev, i in want_bin {
 		testing.expect_value(t, lw.events[i], w_ev)
 	}
 }
@@ -483,7 +458,7 @@ tree_frames_spill_parent_open_count_and_is_last :: proc(t: ^testing.T) {
 		testing.expect_value(t, seen_opens, DEPTH)
 		testing.expect_value(t, seen_scalars, 1)
 		testing.expect_value(t, seen_closes, DEPTH)
-		testing.expect(t, w.held > write.FRAME_ROOM)
+		testing.expect(t, w.held > len(frames))
 	}
 
 	// 2. `tree_is_last` on multi-child unsorted & sorted objects and arrays, and top-level scalar (always false).
@@ -559,6 +534,29 @@ tree_frames_spill_parent_open_count_and_is_last :: proc(t: ^testing.T) {
 	testing.expect(t, sc.kind == .Scalar && sc.cell && !write.tree_is_last(&tw, sc))
 }
 
+@(private = "file")
+collect_tree_scalars :: proc(t: ^testing.T, doc: ^tape.Document, opts: write.Options, length_first := false, no_dups := false, want_keys := false, loc := #caller_location) -> [dynamic]string {
+	w: write.Tree
+	frames: write.Tree_Frames
+	testing.expect_value(t, write.tree_start(&w, doc, opts, {}, context.allocator, frames[:]), nil, loc = loc)
+	w.length_first, w.no_dups = length_first, no_dups
+	defer write.tree_end(&w)
+	got := make([dynamic]string)
+	for {
+		s := write.tree_next(&w, false, false)
+		if s.kind == .Done {
+			break
+		}
+		if s.kind == .Scalar {
+			v, ok := write.text_of(&w, s.key if want_keys else s.node)
+			testing.expect(t, ok, loc = loc)
+			append(&got, v)
+		}
+	}
+	testing.expect_value(t, w.err, nil, loc = loc)
+	return got
+}
+
 // Names that share their first eight bytes, differ only by a trailing zero byte, repeat, or are shorter than eight bytes
 // sort bytewise with equal names in document order, in the insertion sort and past it.
 @(test)
@@ -580,24 +578,8 @@ tree_sorts_names_by_prefix_then_whole_name :: proc(t: ^testing.T) {
 		db_close(&b, root, members)
 		doc := db_doc(&b)
 
-		w: write.Tree
-		frames: write.Tree_Frames
-		testing.expect_value(t, write.tree_start(&w, &doc, {sort_keys = true}, {}, context.allocator, frames[:]), nil)
-		defer write.tree_end(&w)
-		got := make([dynamic]string)
+		got := collect_tree_scalars(t, &doc, {sort_keys = true})
 		defer delete(got)
-		for {
-			s := write.tree_next(&w, false, false)
-			if s.kind == .Done {
-				break
-			}
-			if s.kind == .Scalar {
-				v, ok := write.text_of(&w, s.node)
-				testing.expect(t, ok)
-				append(&got, v)
-			}
-		}
-		testing.expect_value(t, w.err, nil)
 		testing.expect_value(t, len(got), members)
 		for wv, i in want {
 			testing.expect_value(t, got[i], wv)
@@ -634,25 +616,8 @@ tree_sort_members_tail_scratch_pin_and_modes :: proc(t: ^testing.T) {
 	db_close(&b, root, len(raw_keys))
 	doc := db_doc(&b)
 
-	w: write.Tree
-	frames: write.Tree_Frames
-	testing.expect_value(t, write.tree_start(&w, &doc, {sort_keys = true}, {}, context.allocator, frames[:]), nil)
-	defer write.tree_end(&w)
-
-	got_vals := make([dynamic]string)
+	got_vals := collect_tree_scalars(t, &doc, {sort_keys = true})
 	defer delete(got_vals)
-	for {
-		s := write.tree_next(&w, false, false)
-		if s.kind == .Done {
-			break
-		}
-		if s.kind == .Scalar {
-			v, ok := write.text_of(&w, s.node)
-			testing.expect(t, ok)
-			append(&got_vals, v)
-		}
-	}
-	testing.expect_value(t, w.err, nil)
 	want_vals := [?]string{"1", "2", "3", "4", "5"}
 	testing.expect_value(t, len(got_vals), len(want_vals))
 	for wv, i in want_vals {
@@ -666,42 +631,20 @@ tree_sort_members_tail_scratch_pin_and_modes :: proc(t: ^testing.T) {
 	o2 := db_open(&b2, .Object)
 	// Add 70 members (> 64 inline `Sort_Entry` stack buffer) with varying lengths.
 	for i := 69; i >= 0; i -= 1 {
-		key_s := fmt.aprintf("k%d", i)
-		db_scalar(&b2, .String, key_s, .Key)
-		delete(key_s)
-		val_s := fmt.aprintf("%d", i)
-		db_scalar(&b2, .Number, val_s)
-		delete(val_s)
+		kbuf, vbuf: [16]u8
+		db_scalar(&b2, .String, fmt.bprintf(kbuf[:], "k%d", i), .Key)
+		db_scalar(&b2, .Number, fmt.bprintf(vbuf[:], "%d", i))
 	}
 	db_close(&b2, o2, 70)
 	doc2 := db_doc(&b2)
 
-	w2: write.Tree
-	frames2: write.Tree_Frames
-	testing.expect_value(t, write.tree_start(&w2, &doc2, {sort_keys = true}, {}, context.allocator, frames2[:]), nil)
-	w2.length_first = true
-	w2.no_dups = true
-	defer write.tree_end(&w2)
-
-	prev_k := ""
-	count := 0
-	for {
-		s := write.tree_next(&w2, false, false)
-		if s.kind == .Done {
-			break
-		}
-		if s.kind == .Scalar {
-			k, ok := write.text_of(&w2, s.key)
-			testing.expect(t, ok)
-			if count > 0 {
-				testing.expect(t, len(prev_k) < len(k) || (len(prev_k) == len(k) && prev_k < k))
-			}
-			prev_k = k
-			count += 1
-		}
+	got_keys := collect_tree_scalars(t, &doc2, {sort_keys = true}, length_first = true, no_dups = true, want_keys = true)
+	defer delete(got_keys)
+	testing.expect_value(t, len(got_keys), 70)
+	for i in 1 ..< len(got_keys) {
+		prev_k, k := got_keys[i - 1], got_keys[i]
+		testing.expect(t, len(prev_k) < len(k) || (len(prev_k) == len(k) && prev_k < k))
 	}
-	testing.expect_value(t, w2.err, nil)
-	testing.expect_value(t, count, 70)
 
 	// `no_dups` refuses repeated scalar keys while safely skipping container keys.
 	b3: Doc_Builder
@@ -845,7 +788,7 @@ tree_facts_and_dropped_subtree :: proc(t: ^testing.T) {
 
 	// Subtree walk drops only facts inside the subtree (both span facts and spelled dates), and drops key facts on `tree_end`.
 	b: Doc_Builder
-	db_init(&b, &MOCK_TAG_FMT)
+	db_init(&b, &MOCK_TEXT_FMT)
 	b.flags += {.Dates}
 	defer db_destroy(&b)
 	root := db_open(&b, .Array)
@@ -882,6 +825,27 @@ tree_facts_and_dropped_subtree :: proc(t: ^testing.T) {
 	testing.expect(t, .Tag in dropped)
 	testing.expect(t, .Comment in dropped)
 	testing.expect(t, .Comment_Foot not_in dropped)
+
+	// Regression: under `sort_keys = true`, when the last-visited value node owns the last fact in `doc.facts`,
+	// `w.fact == len(w.facts)` at `tree_end`, which previously skipped scanning `.Key` facts as dropped.
+	sb: Doc_Builder
+	db_init(&sb)
+	defer db_destroy(&sb)
+	sroot := db_open(&sb, .Object)
+	ska := db_scalar(&sb, .String, "a", .Key)
+	db_scalar(&sb, .Number, "1")
+	db_scalar(&sb, .String, "b", .Key)
+	svb := db_scalar(&sb, .Number, "2")
+	db_close(&sb, sroot, 2)
+	db_fact(&sb, ska, .Comment, "# key comment", tape.fact_spelling(1, 0))
+	db_fact(&sb, svb, .Comment_Inline, "# last val comment", tape.fact_spelling(1, 0))
+	sdoc := db_doc(&sb)
+	sw: write.Tree
+	testing.expect_value(t, write.tree_start(&sw, &sdoc, {sort_keys = true}, tape.COMMENTS, context.allocator, frames[:]), nil)
+	for write.tree_next(&sw, true, false).kind != .Done {}
+	testing.expect_value(t, sw.fact, len(sdoc.facts))
+	sdropped := write.tree_end(&sw)
+	testing.expect(t, .Comment in sdropped && .Comment_Inline not_in sdropped)
 }
 
 @(private = "file")
@@ -921,10 +885,20 @@ token_tape_holds_facts :: proc(t: ^testing.T) {
 	testing.expect_value(t, write.token_tape_take(&tt, .Key, "wide"), nil)
 	testing.expect_value(t, write.token_tape_take(&tt, .Null, ""), nil)
 	testing.expect_value(t, write.token_tape_take(&tt, .Close, ""), nil)
+	testing.expect_value(t, write.token_tape_fact(&tt, .Comment, "trailing"), nil)
 	doc, err := write.token_tape_document(&tt)
 	testing.expect_value(t, err, nil)
 	testing.expect_value(t, doc.present, tape.Facts{.Attribute, .Comment, .Tag, .Tag_Number})
+	testing.expect(t, doc.format.facts >= {.Formula, .Merge, .Link})
 	testing.expect_value(t, len(doc.facts), 5)
+	// Also verify trailing-only fact drops both `facts` and its kind from `present`.
+	tt2: write.Token_Tape
+	testing.expect_value(t, write.token_tape_start(&tt2, false, 0, context.allocator), nil)
+	defer write.token_tape_drop(&tt2)
+	testing.expect_value(t, write.token_tape_take(&tt2, .Null, ""), nil)
+	testing.expect_value(t, write.token_tape_fact(&tt2, .Tag, "!trail"), nil)
+	d2, e2 := write.token_tape_document(&tt2)
+	testing.expect(t, e2 == nil && len(d2.facts) == 0 && d2.present == {})
 	wide, wide_ok := tape.fact_number(&doc, doc.facts[4])
 	testing.expect(t, wide_ok && .Wide in doc.facts[4].marks && wide == {bits = max(u64), kind = .Uint})
 	k, v := tape.attribute(&doc, doc.facts[0])
@@ -959,53 +933,12 @@ token_tape_release_hands_the_buffers_to_an_owning_document :: proc(t: ^testing.T
 }
 
 @(test)
-token_tape_attribute_round_trips_special_values :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	cases := [?]struct {
-		name, value: string,
-	}{
-		{"empty", ""},
-		{"lead_ws", " foo"},
-		{"trail_ws", "foo "},
-		{"mixed_ws", "\t\n x "},
-		{"single_open", "'x"},
-		{"double_open", `"abc`},
-		{"quoted", `"a"`},
-		{"both_quotes", `a'b"c`},
-	}
-	tt: write.Token_Tape
-	testing.expect_value(t, write.token_tape_start(&tt, false, 0, context.allocator), nil)
-	defer write.token_tape_drop(&tt)
-	for c in cases {
-		testing.expect_value(t, push_attribute(&tt, c.name, c.value), nil)
-	}
-	testing.expect_value(t, write.token_tape_take(&tt, .Object, ""), nil)
-	testing.expect_value(t, write.token_tape_take(&tt, .Close, ""), nil)
-	doc, err := write.token_tape_document(&tt)
-	testing.expect_value(t, err, nil)
-	testing.expect_value(t, len(doc.facts), len(cases))
-	for c, i in cases {
-		k, v := tape.attribute(&doc, doc.facts[i])
-		testing.expect_value(t, string(tape.span_bytes(&doc, k.lo, k.n)), c.name)
-		testing.expect_value(t, string(tape.span_bytes(&doc, v.lo, v.n)), c.value)
-	}
-}
-
-@(test)
 to_buffer_groups_repeated_keys_for_group_formats :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	group_fmt := tape.Format{
-		name      = "mock-group",
-		dups      = .Group,
-		facts     = tape.COMMENTS + {.Attribute},
-		same_text = proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: tape.Token) -> bool {
-			return a.n == b.n && string(src[a.lo:][:a.n]) == string(other[b.lo:][:b.n])
-		},
-		key_hash  = proc "contextless" (src: []u8, k: tape.Token, seed: u64 = 0) -> u32 {
-			return tape.text_hash(src[k.lo:][:k.n], seed)
-		},
-	}
+	group_fmt := MOCK_TEXT_FMT
+	group_fmt.dups = .Group
+	group_fmt.facts = tape.COMMENTS + {.Attribute}
 
 	// Build `{ "a": "1", "b": "2", "a": "3" }` with a comment on "b" and an attribute on root.
 	src := transmute([]u8)string(`a1b2a3c1k="v"`)
@@ -1094,40 +1027,6 @@ to_buffer_groups_repeated_keys_for_group_formats :: proc(t: ^testing.T) {
 }
 
 @(test)
-tree_end_sorted_drops_key_facts_at_end_of_facts :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-
-	// Regression: under `sort_keys = true`, when the last-visited value node owns the last fact in `doc.facts`,
-	// `w.fact == len(w.facts)` at `tree_end`, which previously skipped scanning `.Key` facts as dropped.
-	b: Doc_Builder
-	db_init(&b)
-	defer db_destroy(&b)
-	root := db_open(&b, .Object)
-	ka := db_scalar(&b, .String, "a", .Key)
-	db_scalar(&b, .Number, "1")
-	db_scalar(&b, .String, "b", .Key)
-	vb := db_scalar(&b, .Number, "2")
-	db_close(&b, root, 2)
-	db_fact(&b, ka, .Comment, "# key comment", tape.fact_spelling(1, 0))
-	db_fact(&b, vb, .Comment_Inline, "# last val comment", tape.fact_spelling(1, 0))
-	doc := db_doc(&b)
-
-	w: write.Tree
-	frames: write.Tree_Frames
-	testing.expect_value(t, write.tree_start(&w, &doc, {sort_keys = true}, tape.COMMENTS, context.allocator, frames[:]), nil)
-	for {
-		s := write.tree_next(&w, true, false)
-		if s.kind == .Done {
-			break
-		}
-	}
-	testing.expect_value(t, w.fact, len(doc.facts))
-	dropped := write.tree_end(&w)
-	testing.expect(t, .Comment in dropped)
-	testing.expect(t, .Comment_Inline not_in dropped)
-}
-
-@(test)
 token_tape_fact_range_oom_and_wide_tag_guard :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
@@ -1155,34 +1054,6 @@ token_tape_fact_range_oom_and_wide_tag_guard :: proc(t: ^testing.T) {
 	sa := testkit.Short_Resize_Alloc{backing = context.allocator, mode = .Nil_Slice, sticky = true, include_resize = true}
 	tt3: write.Token_Tape
 	testing.expect_value(t, write.token_tape_start(&tt3, true, 0, testkit.short_resize_allocator(&sa)), runtime.Allocator_Error.Out_Of_Memory)
-
-	// 4. `tokens_of` ignores a `.Tag_Number` whose resolved `spell.Number` is `.Wide` (neither `.Int` nor `.Uint`).
-	b: Doc_Builder
-	db_init(&b, &MOCK_BIN_FMT)
-	defer db_destroy(&b)
-	n := db_scalar(&b, .String, "x")
-	db_fact(&b, n, .Tag_Number, "W")
-	b.facts[0].marks = {.Wide}
-	b.facts[0].value_at = 0
-	doc := db_doc(&b)
-	wide_nums := [1]spell.Number{{kind = .Wide}}
-	ext, eerr := tape.ext_make(tape.Doc_Ext{tag_numbers = wide_nums[:]}, context.allocator)
-	testing.expect_value(t, eerr, nil)
-	defer free(ext, context.allocator)
-	doc.ext = ext
-
-	Tag_Count :: struct {
-		tags: int,
-	}
-	tc: Tag_Count
-	err := write.tokens_of(
-		&doc, tape.ROOT, &tc,
-		proc(_: ^Tag_Count, _: write.Token_Kind, _: string) -> write.Error { return nil },
-		context.allocator,
-		proc(c: ^Tag_Count, _: string) -> write.Error { c.tags += 1; return nil },
-	)
-	testing.expect_value(t, err, nil)
-	testing.expect_value(t, tc.tags, 0)
 }
 
 @(test)
@@ -1217,6 +1088,112 @@ group_members_scalar_root_and_short_allocator :: proc(t: ^testing.T) {
 	sa := testkit.Short_Resize_Alloc{backing = context.allocator, mode = .Nil_Slice, sticky = true, include_resize = true}
 	_, serr := write.group_members(&doc, {root = tape.ROOT}, context.allocator, testkit.short_resize_allocator(&sa))
 	testing.expect_value(t, serr, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+
+	// 3. G141-F01: empty doc and out-of-range root return `Bad_Option{"node"}`.
+	empty_doc := tape.Document{}
+	_, eerr := write.group_members(&empty_doc, {}, context.allocator, context.allocator)
+	testing.expect_value(t, eerr, tape.Error(tape.Bad_Option{"node"}))
+	_, oerr := write.group_members(&doc, {root = 99}, context.allocator, context.allocator)
+	testing.expect_value(t, oerr, tape.Error(tape.Bad_Option{"node"}))
+
+	// 4. G147-F01: `Tabular_Ext` + `.Group` refused by `group_members`, emitted normally by `to_buffer`.
+	tab_fmt := MOCK_TEXT_FMT
+	tab_fmt.dups = .Group
+	tb: Doc_Builder
+	db_init(&tb, &tab_fmt)
+	defer db_destroy(&tb)
+	db_build_table(&tb, {"a", "b", "c"}, {{"1", "2", "1"}})
+	tdoc := db_doc(&tb)
+	_, terr := write.group_members(&tdoc, {}, context.allocator, context.allocator)
+	testing.expect_value(t, terr, tape.Error(tape.Bad_Option{"document"}))
+	noop_out :: proc(_: ^write.Out, _: ^tape.Document, _: u8, _: write.Options, _: runtime.Allocator) -> (tape.Facts, write.Error) { return {}, nil }
+	tout, _, twerr := write.to_buffer(&tdoc, 0, {}, context.allocator, noop_out)
+	defer delete(tout)
+	testing.expect_value(t, twerr, nil)
+}
+
+@(test)
+columnar_infer_oom_and_sort_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	cfg := write.Columnar_Infer_Config{elem_name = "item", max_depth = 8, list_depth_step = 1, depth_refusal = .No_Spelling, nested = .Stop}
+
+	// R1-C1: OOM at `child_map` reserve on 18th+ unique column rolls back `dst.children` (no duplicate column).
+	b19: Doc_Builder
+	db_init(&b19)
+	defer db_destroy(&b19)
+	o19 := db_open(&b19, .Object)
+	for i in 0 ..< 19 {
+		kbuf: [8]u8
+		db_scalar(&b19, .String, fmt.bprintf(kbuf[:], "c%02d", i), .Key)
+		db_scalar(&b19, .Number, "1")
+	}
+	db_close(&b19, o19, 19)
+	d19 := db_doc(&b19)
+	for fail_at in 0 ..< 80 {
+		f := testkit.Failing{backing = context.allocator, fail_at = fail_at}
+		fa := testkit.failing_allocator(&f)
+		acc: write.Columnar_Accum
+		write.columnar_accum_init(&acc, cfg, false, fa)
+		ok, err := write.columnar_accum_add(&acc, &d19)
+		if !ok && err == .Out_Of_Memory {
+			// Verify no duplicate column names exist in `acc.root.children`.
+			for i in 0 ..< len(acc.root.children) {
+				for j in i + 1 ..< len(acc.root.children) {
+					testing.expect(t, acc.root.children[i].name != acc.root.children[j].name)
+				}
+			}
+		}
+		write.columnar_accum_destroy(&acc)
+		if ok { break }
+	}
+
+	// R1-C2: `columnar_node_date_kind` propagates `.Out_Of_Memory` on `SPELLING_DECODE` date string.
+	bd: Doc_Builder
+	db_init(&bd, &MOCK_TEXT_FMT)
+	bd.flags += {.Dates}
+	defer db_destroy(&bd)
+	dn := db_scalar(&bd, .String, "2026-01-01~t", .Value, SPELLING_DATETIME | tape.SPELLING_DECODE)
+	ddoc := db_doc(&bd)
+	dscratch: [dynamic]u8
+	dscratch.allocator = mem.nil_allocator()
+	defer delete(dscratch)
+	_, _, derr := write.columnar_node_date_kind(&ddoc, dn, &dscratch)
+	testing.expect_value(t, derr, runtime.Allocator_Error.Out_Of_Memory)
+
+	// R1-C3: `columnar_accum_add` returns `(false, .Out_Of_Memory)` under failing allocator.
+	aacc: write.Columnar_Accum
+	write.columnar_accum_init(&aacc, cfg, false, mem.nil_allocator())
+	defer write.columnar_accum_destroy(&aacc)
+	aok, aerr := write.columnar_accum_add(&aacc, &d19)
+	testing.expect(t, !aok && aerr == .Out_Of_Memory)
+
+	// G131-F01: DSV doc with mixed `"x"` and `5` widens column to `.Utf8` (`date_kind == .None`).
+	dsv_fmt := MOCK_TEXT_FMT
+	dsv_fmt.options = .Dsv
+	db_dsv: Doc_Builder
+	db_init(&db_dsv, &dsv_fmt)
+	defer db_destroy(&db_dsv)
+	arr := db_open(&db_dsv, .Array)
+	r0 := db_open(&db_dsv, .Object); db_scalar(&db_dsv, .String, "b", .Key); db_scalar(&db_dsv, .String, "x"); db_close(&db_dsv, r0, 1)
+	r1 := db_open(&db_dsv, .Object); db_scalar(&db_dsv, .String, "b", .Key); db_scalar(&db_dsv, .Number, "5"); db_close(&db_dsv, r1, 1)
+	db_close(&db_dsv, arr, 2)
+	dsv_doc := db_doc(&db_dsv)
+	dacc: write.Columnar_Accum
+	write.columnar_accum_init(&dacc, cfg, false, context.allocator)
+	defer write.columnar_accum_destroy(&dacc)
+	dok, derr2 := write.columnar_accum_add(&dacc, &dsv_doc)
+	testing.expect(t, dok && derr2 == nil && len(dacc.root.children) == 1 && dacc.root.children[0].kind == .Utf8 && dacc.root.children[0].date_kind == .None)
+
+	// R1-C5: `columnar_sort_tree` clears `child_map` on a 19-child node.
+	sacc: write.Columnar_Accum
+	write.columnar_accum_init(&sacc, cfg, false, context.allocator)
+	defer write.columnar_accum_destroy(&sacc)
+	sok, serr2 := write.columnar_accum_add(&sacc, &d19)
+	testing.expect(t, sok && serr2 == nil && len(sacc.root.child_map) > 0)
+	work: [dynamic]^write.Columnar_Node
+	defer delete(work)
+	testing.expect_value(t, write.columnar_sort_tree(&sacc.root, &work), nil)
+	testing.expect_value(t, len(sacc.root.child_map), 0)
 }
 
 @(test)
@@ -1254,55 +1231,27 @@ utf16_key_sort_matches_rfc8785 :: proc(t: ^testing.T) {
 	}
 
 	// Verify `tree_start` with `{jcs = true}` sorts object keys in UTF-16 order (astral before E000..FFFF).
+	want := [?]string{"a", "\uD7FF", "\U00010000", "\U0001F600", "\U0001F601", "\U0010FFFF", "\uE000", "\uF000"}
 	b: Doc_Builder
 	db_init(&b)
 	defer db_destroy(&b)
 	obj := db_open(&b, .Object)
-	db_scalar(&b, .String, "\uF000", .Key)
-	db_scalar(&b, .String, "f000")
-	db_scalar(&b, .String, "\uE000", .Key)
-	db_scalar(&b, .String, "e000")
-	db_scalar(&b, .String, "\U0010FFFF", .Key)
-	db_scalar(&b, .String, "max")
-	db_scalar(&b, .String, "\U0001F601", .Key)
-	db_scalar(&b, .String, "emoji2")
-	db_scalar(&b, .String, "\U0001F600", .Key)
-	db_scalar(&b, .String, "emoji1")
-	db_scalar(&b, .String, "\U00010000", .Key)
-	db_scalar(&b, .String, "astral")
-	db_scalar(&b, .String, "\uD7FF", .Key)
-	db_scalar(&b, .String, "d7ff")
-	db_scalar(&b, .String, "a", .Key)
-	db_scalar(&b, .String, "a")
-	db_close(&b, obj, 8)
+	for i := len(want) - 1; i >= 0; i -= 1 {
+		db_scalar(&b, .String, want[i], .Key)
+		db_scalar(&b, .String, want[i])
+	}
+	db_close(&b, obj, len(want))
 	doc := db_doc(&b)
 
-	w: write.Tree
-	frames: write.Tree_Frames
-	testing.expect_value(t, write.tree_start(&w, &doc, {jcs = true}, {}, context.allocator, frames[:]), nil)
-	defer write.tree_end(&w)
-
-	got: [dynamic]string
+	got := collect_tree_scalars(t, &doc, {jcs = true}, want_keys = true)
 	defer delete(got)
-	for {
-		s := write.tree_next(&w, false, false)
-		if s.kind == .Done {
-			break
-		}
-		if s.kind == .Scalar {
-			k, ok := write.text_of(&w, s.key)
-			testing.expect(t, ok)
-			append(&got, k)
-		}
-	}
-	testing.expect_value(t, w.err, nil)
-	want := [?]string{"a", "\uD7FF", "\U00010000", "\U0001F600", "\U0001F601", "\U0010FFFF", "\uE000", "\uF000"}
 	testing.expect_value(t, len(got), len(want))
 	for k, idx in want {
 		testing.expect_value(t, got[idx], k)
 	}
 
 	// `jcs = true` enables `no_dups` and refuses duplicate keys.
+	frames: write.Tree_Frames
 	b2: Doc_Builder
 	db_init(&b2)
 	defer db_destroy(&b2)

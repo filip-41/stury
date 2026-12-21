@@ -317,12 +317,8 @@ marshal_direct_mode :: #force_no_inline proc(
 	}
 
 	put_key_lead :: #force_inline proc(_: ^Fast_Xml, buf, p, limit: [^]u8, _: ^u32, _: int) -> ([^]u8, [^]u8, [^]u8, bool) { return buf, p, limit, false }
-	put_key_after :: #force_inline proc "contextless" (p: [^]u8) -> [^]u8 { return p }
 	prep_plan :: #force_inline proc(_: ^Fast_Xml, _: ^Plan, _: runtime.Allocator) -> (struct{}, [^]u32, runtime.Allocator_Error) { return {}, nil, nil }
 	unprep_plan :: #force_inline proc(_: ^Fast_Xml) {}
-	struct_order_base :: #force_inline proc "contextless" (_: struct{}, _: u32) -> u32 { return 0 }
-	no_sort_key :: #force_inline proc "contextless" (_: typed.Direct_Key) -> (struct{}, bool) { return {}, false }
-	no_sort_less :: #force_inline proc "contextless" (_, _: ^struct{}) -> bool { return false }
 	no_put_sort_key :: #force_inline proc(_: ^Fast_Xml, buf, p, limit: [^]u8, _: ^u32, _: int, _: ^struct{}) -> ([^]u8, [^]u8, [^]u8, bool) { return buf, p, limit, false }
 
 	return typed.marshal_direct(
@@ -331,10 +327,10 @@ marshal_direct_mode :: #force_no_inline proc(
 		xml_buf_state, xml_sync_cursor, xml_grow, xml_has_err,
 		xml_put_null, write.fast_put_bool, write.fast_put_i64, write.fast_put_f64, xml_put_rare,
 		xml_put_string_inline, xml_put_string_sync,
-		open_container, close_container, put_sep, put_key_lead, put_key_after,
+		open_container, close_container, put_sep, put_key_lead, typed.marshal_noop_after,
 		put_fast_key, put_member_key,
-		prep_plan, unprep_plan, struct_order_base,
-		no_sort_key, no_sort_less, no_put_sort_key,
+		prep_plan, unprep_plan, typed.marshal_noop_order,
+		typed.marshal_noop_sort_key, typed.marshal_noop_sort_less, no_put_sort_key,
 		allocator, xml_key,
 	)
 }
@@ -409,13 +405,8 @@ when !kernel.NO_SIMD {
 
 @(private = "file")
 xml_swar_dirty :: #force_inline proc "contextless" (x: u64) -> bool {
-	ONES :: u64(0x0101_0101_0101_0101)
-	HIGH :: u64(0x8080_8080_8080_8080)
-	has_zero :: #force_inline proc "contextless" (x: u64) -> u64 {
-		return (x - ONES) & ~x & HIGH
-	}
-	small := (x - 0x20 * ONES) & ~x & HIGH
-	return small | has_zero(x ~ '&' * ONES) | has_zero(x ~ '<' * ONES) | has_zero(x ~ '>' * ONES) | (x & HIGH) != 0
+	small := (x - 0x20 * kernel.SWAR_ONES) & ~x & kernel.SWAR_HIGH
+	return small | kernel.swar_has_zero(x ~ '&' * kernel.SWAR_ONES) | kernel.swar_has_zero(x ~ '<' * kernel.SWAR_ONES) | kernel.swar_has_zero(x ~ '>' * kernel.SWAR_ONES) | (x & kernel.SWAR_HIGH) != 0
 }
 
 // Writes a clean printable-ASCII XML text (`1 <= len(s) <= XML_INLINE_STR_MAX`) directly into `p` in one pass.

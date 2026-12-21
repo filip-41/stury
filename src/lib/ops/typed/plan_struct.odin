@@ -73,6 +73,10 @@ fill_struct :: proc(b: ^Builder, at: int, ti: ^runtime.Type_Info, v: ^runtime.Ty
 		if member.omit_unset {
 			m.flags += {.Omit_Unset}
 		}
+		if member.offset > uintptr(max(u32)) {
+			b.err = tape.Bad_Option{member.field}
+			return
+		}
 		b.records[r].offset = u32(member.offset)
 		if member.spelled {
 			if !b_push(b, &b.spelled, Spelled{int(b.records[r].meta), member.lo, len(member.name)}) {
@@ -94,7 +98,9 @@ gather_members :: proc(b: ^Builder, v: ^runtime.Type_Info_Struct, base: uintptr,
 	for i in 0 ..< int(v.field_count) {
 		name, tag, type, offset := v.names[i], v.tags[i], v.types[i], base + v.offsets[i]
 		if inner, ok := using_embedded_struct(v, i); ok {
-			if is_skip_tag(b.tag, tag) {
+			tv, found := tag_lookup(tag, b.tag)
+			if !found && b.tag != SHARED_TAG { tv, found = tag_lookup(tag, SHARED_TAG) }
+			if found && tv == "-" {
 				continue
 			}
 			gather_members(b, inner, offset, out)
@@ -106,32 +112,20 @@ gather_members :: proc(b: ^Builder, v: ^runtime.Type_Info_Struct, base: uintptr,
 		if name == "_" {
 			continue
 		}
-		t, ok := member_tag(b, name, tag)
+		member, skip, ok := member_tag(b, name, type, offset, tag)
 		if !ok {
 			if b.err == nil {
 				b.err = tape.Bad_Option{name}
 			}
 			return
 		}
-		if t.skip {
+		if skip {
 			continue
 		}
-		member := Member{name = t.name, field = name, type = type, offset = offset, lo = t.lo, required = t.required, omit_empty = t.omit_empty, omit_unset = t.omit_unset, spelled = t.spelled}
 		if !b_push(b, out, member) {
 			return
 		}
 	}
-}
-
-@(private = "file")
-Member_Tag :: struct {
-	name:       string,
-	lo:         int,
-	spelled:    bool, // `name` is `Builder.strings[lo:][:len(name)]`
-	skip:       bool,
-	required:   bool,
-	omit_empty: bool,
-	omit_unset: bool,
 }
 
 // Reads the tag of member `name`: the value under the plan's tag key, or else under `stury`, is `name,flag,flag`, or `-`
@@ -139,41 +133,40 @@ Member_Tag :: struct {
 // backslash makes the byte after it literal. The flags are `required`, and `omitempty` and `omitunset`, which only a
 // write reads. False for any other flag (or OOM, with `b.err` set).
 @(private = "file")
-member_tag :: proc(b: ^Builder, name, tag: string) -> (t: Member_Tag, ok: bool) {
+member_tag :: proc(b: ^Builder, name: string, type: ^runtime.Type_Info, offset: uintptr, tag: string) -> (m: Member, skip: bool, ok: bool) {
 	info, pok := tag_parse(tag, b.tag)
 	if !pok {
-		return {}, false
+		return {}, false, false
 	}
 	if info.skip {
-		return {skip = true}, true
+		return {}, true, true
 	}
+	m.field, m.type, m.offset = name, type, offset
 	if len(info.head) > 0 {
 		if !info.escaped {
-			t.name = info.head
+			m.name = info.head
 		} else {
-			t.lo, t.spelled = len(b.strings), true
-			for k := 0; k < len(info.head); k += 1 {
-				if info.head[k] == '\\' && k + 1 < len(info.head) {
-					k += 1
-				}
-				if !b_push(b, &b.strings, info.head[k]) {
-					return {}, false
-				}
+			m.lo, m.spelled = len(b.strings), true
+			if rerr := resize(&b.strings, m.lo + len(info.head)); rerr != nil {
+				b.err = rerr
+				return {}, false, false
 			}
-			t.name = string(b.strings[t.lo:])
+			n := tag_unescape(b.strings[m.lo:], info.head)
+			_ = resize(&b.strings, m.lo + n)
+			m.name = string(b.strings[m.lo:])
 		}
 	} else if b.options.rename != .None {
-		t.lo, t.spelled = len(b.strings), true
+		m.lo, m.spelled = len(b.strings), true
 		if err := rename_member(&b.strings, name, b.options.rename); err != nil {
 			b.err = err
-			return {}, false
+			return {}, false, false
 		}
-		t.name = string(b.strings[t.lo:])
+		m.name = string(b.strings[m.lo:])
 	} else {
-		t.name = name
+		m.name = name
 	}
-	t.required, t.omit_empty, t.omit_unset = info.required, info.omit_empty, info.omit_unset
-	return t, true
+	m.required, m.omit_empty, m.omit_unset = info.required, info.omit_empty, info.omit_unset
+	return m, false, true
 }
 
 // Validates member uniqueness, builds struct hash tables and expected keys, pre-encodes keys through

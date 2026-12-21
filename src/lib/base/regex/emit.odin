@@ -7,11 +7,39 @@ import "core:slice"
 import "core:unicode/utf8"
 
 // Emits `root`, its trailing `.Match`, and any unemitted called subroutines into `c`.
-emit_program :: proc(c: ^Compiler, root: ^Node, has_calls: bool) {
+emit_program :: proc(c: ^Compiler, root: ^Node) {
 	emit(c, root)
 	add(c, .Match)
-	if has_calls && c.err == "" && gate_ok() {
+	if c.addr != nil && c.err == "" && gate_ok() {
 		emit_subroutines(c)
+	}
+}
+
+@(private = "file")
+emit_called_group :: proc(c: ^Compiler, n: ^Node) {
+	rec := c.recursive != nil && c.recursive[n.group]
+	if rec { c.in_recursive += 1 }
+	emit_group(c, n)
+	if rec { c.in_recursive -= 1 }
+}
+
+@(private = "file")
+body_has_call :: proc(n: ^Node, called: []bool) -> bool {
+	if n.kind == .Call || (n.kind == .Group && called != nil && called[n.group]) {
+		return true
+	}
+	for k in n.kids {
+		if body_has_call(k, called) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+emit_unset :: proc(c: ^Compiler, n: ^Node) {
+	if lo, hi := group_range(n); hi > 0 {
+		add(c, .Unset, 2 * lo, 2 * hi + 2)
 	}
 }
 
@@ -30,7 +58,7 @@ emit_subroutines :: proc(c: ^Compiler) {
 		g := c.insts[i].b
 		if c.addr[g] < 0 {
 			c.addr[g] = len(c.insts)
-			emit_group(c, c.groups[g])
+			emit_called_group(c, c.groups[g])
 			add(c, .Return)
 		}
 		c.insts[i].a = i32(c.addr[g])
@@ -83,10 +111,7 @@ emit_str :: proc(c: ^Compiler, run: []^Node) {
 			return
 		}
 	}
-	pc := add(c, .Str, at, len(c.bytes) - at)
-	if c.inner_target != nil && len(run) > 0 && run[0] == c.inner_target && c.inner_pc < 0 {
-		c.inner_pc = i32(pc)
-	}
+	_ = add(c, .Str, at, len(c.bytes) - at)
 }
 
 @(private = "file")
@@ -175,7 +200,7 @@ emit :: proc(c: ^Compiler, n: ^Node) {
 		call := add(c, .Call, 0, g)
 		jump := add(c, .Jmp)
 		c.addr[g] = len(c.insts)
-		emit_group(c, n)
+		emit_called_group(c, n)
 		add(c, .Return)
 		patch(c, call, c.addr[g], g)
 		patch(c, jump, len(c.insts))
@@ -186,7 +211,7 @@ emit :: proc(c: ^Compiler, n: ^Node) {
 	case .Repeat:
 		emit_repeat(c, n)
 	case .Assert:
-		add(c, .Assert, int(n.assert), n.callout.index if n.callout != nil else 0)
+		add(c, .Assert, int(n.assert), n.group)
 	case .Look:
 		emit_look(c, n)
 	case .Backref:
@@ -313,12 +338,12 @@ emit_repeat :: proc(c: ^Compiler, n: ^Node) {
 	defer if look >= 0 {
 		patch(c, look, int(Look_Kind.Atomic), add(c, .Look_End))
 	}
-	c.counted ||= n.min > 1 || n.max > 1
 	// Under ECMA no Rep is used inside a look-around: for look-aheads the visited set's log does not follow its
 	// alternatives (match.odin), and for look-behinds (`c.leftwards`) `emit(c, x)` emits three instructions rather than
 	// the single instruction Rep expects at pc+1.
 	single := x.kind == .Char || x.kind == .Any || x.kind == .Class
-	if single && (n.max != n.min || c.ecma) && !(c.ecma && c.looking > 0) {
+	if single && !(c.ecma && c.looking > 0) {
+		c.counted ||= n.min > 1 || n.max > 1
 		add(c, .Rep if n.greedy else .Rep_Lazy, n.min, n.max)
 		emit(c, x)
 		return
@@ -371,6 +396,9 @@ emit_repeat :: proc(c: ^Compiler, n: ^Node) {
 // the a. In ECMA's, an iteration short of `least` may match empty, and one past it fails when it does, `(a?)?` included.
 @(private = "file")
 emit_counted :: proc(c: ^Compiler, n: ^Node, least, most: int, greedy: bool, mark: int) {
+	if c.ecma && (least > 1 || most > 1) {
+		c.counted = true
+	}
 	x := n.kids[0]
 	if c.ecma && most > 1 && slice.contains(c.looped[:], n) {
 		emit_counter_loop(c, x, least, most, greedy, mark)
@@ -385,8 +413,9 @@ emit_counted :: proc(c: ^Compiler, n: ^Node, least, most: int, greedy: bool, mar
 			spill_to_counter_loop(c, at, n, least, most, greedy, mark)
 			return
 		}
-		// Calls enter groups again and reuse the slots, so this counter loop is used only in a pattern without calls.
-		if i == 1 && c.addr == nil && !c.ecma && i64(len(c.insts) - at.insts) * i64(most) > COUNTED_WRITTEN_OUT {
+		// Inside a recursive group, `.Return` does not pop `.Restore` entries, so a re-entrant call in `x`
+		// would overwrite this loop's counter slot. Only unroll when inside recursion and `x` can call.
+		if i == 1 && (c.in_recursive == 0 || !body_has_call(x, c.called)) && !c.ecma && i64(len(c.insts) - at.insts) * i64(most) > COUNTED_WRITTEN_OUT {
 			emit_counter_loop(c, x, max(least - 1, 0), most - 1, greedy, mark)
 			break
 		}
@@ -426,9 +455,7 @@ emit_counted :: proc(c: ^Compiler, n: ^Node, least, most: int, greedy: bool, mar
 @(private = "file")
 emit_body :: proc(c: ^Compiler, x: ^Node, mark: int) -> int {
 	if c.ecma {
-		if lo, hi := group_range(x); hi > 0 {
-			add(c, .Unset, 2 * lo, 2 * hi + 2)
-		}
+		emit_unset(c, x)
 	}
 	if mark < 0 {
 		emit(c, x)
@@ -500,6 +527,7 @@ spill_to_counter_loop :: proc(c: ^Compiler, at: Emitted, n: ^Node, least, most: 
 // under Oniguruma an empty iteration leaves the loop.
 @(private = "file")
 emit_counter_loop :: proc(c: ^Compiler, x: ^Node, least, most: int, greedy: bool, mark: int) {
+	c.counted = true
 	slot := new_slot(c)
 	add(c, .Count_Reset, slot)
 	outer := c.counter
@@ -557,9 +585,7 @@ emit_look :: proc(c: ^Compiler, n: ^Node) {
 	// The visited set may carry an ECMA look-around on at its end with its groups unset (match.odin), so the groups are
 	// unset from its start too.
 	if c.ecma && (n.look == .Ahead || n.look == .Behind) {
-		if lo, hi := group_range(body); hi > 0 {
-			add(c, .Unset, 2 * lo, 2 * hi + 2)
-		}
+		emit_unset(c, body)
 	}
 	leftwards, in_behind := c.leftwards, c.in_behind
 	c.leftwards = c.ecma && behind

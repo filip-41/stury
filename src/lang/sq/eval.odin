@@ -161,7 +161,7 @@ resolve_doc_file :: proc(ctx: ^Eval_Ctx, doc: ^tape.Document) -> string {
 @(private)
 ctx_raise_at :: proc(ctx: ^Eval_Ctx, offset: int, parts: ..string) -> query.Status {
 	if ctx.prog != nil && len(ctx.prog.source) > 0 && offset >= 0 {
-		line, col := line_col_of(ctx.prog.source, offset)
+		line, col := peg.offset_to_line_col(ctx.prog.source, offset)
 		buf: [32]u8
 		prefix := fmt.bprintf(buf[:], "%d:%d: ", line, col)
 		if len(parts) < 16 {

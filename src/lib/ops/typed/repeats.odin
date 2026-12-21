@@ -71,7 +71,7 @@ hold_pointee :: proc "contextless" (h: ^Reader, p: uintptr, size: int) -> bool {
 		intrinsics.mem_copy_non_overlapping(raw_data(bytes), rawptr(p), size)
 	}
 	if _, err = append(&h.held, Held{at = p, bytes = bytes}); err != nil {
-		runtime.mem_free_with_size(raw_data(bytes), size, h.scratch)
+		runtime.mem_free_with_size(raw_data(bytes), len(bytes), h.scratch)
 		return false
 	}
 	return true
@@ -135,7 +135,7 @@ held_map_reset :: proc(h: ^Reader, st: ^Release_Stack, rec: ^Record, at: uintptr
 			continue
 		}
 		k, v := raw_map_cell_index(ks, info.ks, i), raw_map_cell_index(vs, info.vs, i)
-		if was := raw_map_get_hashed(entries, info, info.key_hasher(rawptr(k), seed), rawptr(k)); was != nil {
+		if was := raw_map_get_hashed(entries, info, info.key_hasher(rawptr(k), seed), rawptr(k)) if entries.len > 0 else nil; was != nil {
 			if frees {
 				if rerr := release_into(h, st, value, v, uintptr(was)); rerr != nil && first_err == nil {
 					first_err = rerr
@@ -203,12 +203,6 @@ release_push :: #force_inline proc(st: ^Release_Stack, r: Release, alloc: runtim
 // stored, is the read's. Fails when scratch memory for a deep worklist is refused.
 @(private, cold)
 release :: proc "contextless" (h: ^Reader, rec: ^Record, at, was: uintptr) -> runtime.Allocator_Error {
-	if rec.kind == .String || rec.kind == .Raw {
-		if text := (^runtime.Raw_String)(at)^; text.len != 0 && (was == 0 || runtime.memory_compare(rawptr(at), rawptr(was), size_of(string)) != 0) {
-			free_owned_block(h, text.data, text.len)
-		}
-		return nil
-	}
 	context = h.ctx
 	st: Release_Stack
 	st.data = raw_data(st.inline[:])
@@ -276,7 +270,7 @@ release_value :: proc(h: ^Reader, st: ^Release_Stack, r: Release) -> runtime.All
 		elem := element_of(rec)
 		if .Frees in h.plan.meta[elem.meta].flags {
 			for i in 0 ..< list.len {
-				release_push(st, Release{rec = elem, at = uintptr(list.data) + uintptr(i * int(m.size))}, h.scratch) or_return
+				release_push(st, Release{rec = elem, at = uintptr(list.data) + uintptr(i) * uintptr(m.size)}, h.scratch) or_return
 			}
 		}
 	case .Map:
@@ -376,7 +370,7 @@ release_value :: proc(h: ^Reader, st: ^Release_Stack, r: Release) -> runtime.All
 @(private = "file")
 free_owned_block :: proc "contextless" (h: ^Reader, p: rawptr, n: int) {
 	context = h.ctx
-	if p != nil && uintptr(p) - uintptr(h.base) >= uintptr(h.len) {
+	if p != nil && outside_text(h, p) {
 		runtime.mem_free_with_size(p, n, h.allocator)
 	}
 }

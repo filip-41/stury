@@ -36,63 +36,23 @@ Decimal_Normalize_Status :: enum u8 {
 // so Y | X * 10^S iff Y | X * 10^700 for all S >= 700.
 @(private = "file") MULTIPLE_SHIFT      :: 700
 
-@(private = "file") DECIMAL_HASH_SEED   :: u64(0x9E3779B97F4A7C15)
+DECIMAL_HASH_SEED   :: u64(0x9E3779B97F4A7C15)
 @(private = "file") DECIMAL_HASH_TAG    :: u64(3)
 
 @(private = "file", require_results)
-scan_decimal_text :: #force_inline proc "contextless" (s: string) -> (int_lo, int_hi, frac_lo, frac_hi, exp_lo, exp_hi: int, neg, exp_neg, ok: bool) #no_bounds_check {
-	n := len(s)
-	if n == 0 { return }
-	p := 0
-	if s[0] == '-' || s[0] == '+' {
-		neg = s[0] == '-'
-		p = 1
-		if p >= n { return }
-	}
-	int_lo = p
-	for p < n && s[p] - '0' < 10 { p += 1 }
-	int_hi = p
-	frac_lo, frac_hi = p, p
-	if p < n && s[p] == '.' {
-		p += 1
-		frac_lo = p
-		for p < n && s[p] - '0' < 10 { p += 1 }
-		frac_hi = p
-	}
-	if int_hi == int_lo && frac_hi == frac_lo { return }
-	if p < n && (s[p] == 'e' || s[p] == 'E') {
-		p += 1
-		if p < n && (s[p] == '+' || s[p] == '-') {
-			exp_neg = s[p] == '-'
-			p += 1
-		}
-		exp_lo = p
-		for p < n && s[p] - '0' < 10 { p += 1 }
-		exp_hi = p
-		if exp_hi == exp_lo { return }
-	}
-	ok = p == n
-	return
-}
-
-@(require_results)
-valid_decimal_text :: proc "contextless" (s: string) -> bool {
-	_, _, _, _, _, _, _, _, ok := scan_decimal_text(s)
-	return ok
-}
-
-// Normalizes non-JSON decimal spellings (leading `+`, leading/trailing `.`, `_` between digits).
-// Validates before allocating, so invalid inputs never return `.Out_Of_Memory`.
-@(require_results)
-normalize_decimal_text :: proc(s: string, buf: []u8, allocator: runtime.Allocator) -> (out: string, owned: bool, status: Decimal_Normalize_Status) {
-	scan_run :: #force_inline proc "contextless" (s: string, p: ^int, underscores: ^int) -> (digits: int, ok: bool) {
+scan_digits :: #force_inline proc "contextless" (s: string, p: ^int, underscores: ^int, $ALLOW_US: bool) -> (digits: int, ok: bool) #no_bounds_check {
+	when !ALLOW_US {
+		start := p^
+		for p^ < len(s) && s[p^] - '0' < 10 { p^ += 1 }
+		return p^ - start, true
+	} else {
 		for p^ < len(s) {
 			c := s[p^]
-			if c >= '0' && c <= '9' {
+			if c - '0' < 10 {
 				digits += 1
 				p^ += 1
 			} else if c == '_' {
-				if digits == 0 || p^ + 1 >= len(s) || s[p^ + 1] < '0' || s[p^ + 1] > '9' {
+				if digits == 0 || p^ + 1 >= len(s) || s[p^ + 1] - '0' >= 10 {
 					return 0, false
 				}
 				underscores^ += 1
@@ -103,48 +63,66 @@ normalize_decimal_text :: proc(s: string, buf: []u8, allocator: runtime.Allocato
 		}
 		return digits, true
 	}
+}
 
-	if len(s) == 0 { return "", false, .Invalid }
-	start := 0
-	keep_sign := false
-	if s[0] == '+' {
-		start = 1
-	} else if s[0] == '-' {
-		keep_sign = true
-		start = 1
+@(private = "file", require_results)
+scan_decimal_text :: #force_inline proc "contextless" (s: string, $ALLOW_US: bool) -> (int_lo, int_hi, frac_lo, frac_hi, exp_lo, exp_hi: int, neg, exp_neg, has_dot, has_exp: bool, underscores: int, ok: bool) #no_bounds_check {
+	n := len(s)
+	if n == 0 { return }
+	p := 0
+	if s[0] == '-' || s[0] == '+' {
+		neg = s[0] == '-'
+		p = 1
+		if p >= n { return }
 	}
-	if start >= len(s) { return "", false, .Invalid }
-
-	p := start
-	underscores := 0
-	int_d, iok := scan_run(s, &p, &underscores)
-	if !iok { return "", false, .Invalid }
-
-	prepend_zero := false
+	int_lo = p
+	int_d, iok := scan_digits(s, &p, &underscores, ALLOW_US)
+	if !iok { return }
+	int_hi = p
+	frac_lo, frac_hi = p, p
 	frac_d := 0
-	has_dot := false
-	if p < len(s) && s[p] == '.' {
+	if p < n && s[p] == '.' {
 		has_dot = true
-		prepend_zero = int_d == 0
 		p += 1
+		frac_lo = p
 		fok: bool
-		frac_d, fok = scan_run(s, &p, &underscores)
-		if !fok { return "", false, .Invalid }
+		frac_d, fok = scan_digits(s, &p, &underscores, ALLOW_US)
+		if !fok { return }
+		frac_hi = p
 	}
-	if int_d == 0 && frac_d == 0 { return "", false, .Invalid }
-
-	has_exp := false
-	if p < len(s) && (s[p] == 'e' || s[p] == 'E') {
+	if int_d == 0 && frac_d == 0 { return }
+	if p < n && (s[p] == 'e' || s[p] == 'E') {
 		has_exp = true
 		p += 1
-		if p < len(s) && (s[p] == '+' || s[p] == '-') { p += 1 }
-		exp_d, eok := scan_run(s, &p, &underscores)
-		if !eok || exp_d == 0 { return "", false, .Invalid }
+		if p < n && (s[p] == '+' || s[p] == '-') {
+			exp_neg = s[p] == '-'
+			p += 1
+		}
+		exp_lo = p
+		exp_d, eok := scan_digits(s, &p, &underscores, ALLOW_US)
+		if !eok || exp_d == 0 { return }
+		exp_hi = p
 	}
-	if p != len(s) { return "", false, .Invalid }
+	ok = p == n
+	return
+}
 
+@(require_results)
+valid_decimal_text :: proc "contextless" (s: string) -> bool {
+	_, _, _, _, _, _, _, _, _, _, _, ok := scan_decimal_text(s, false)
+	return ok
+}
+
+// Normalizes non-JSON decimal spellings (leading `+`, leading/trailing `.`, `_` between digits).
+// Validates before allocating, so invalid inputs never return `.Out_Of_Memory`.
+@(require_results)
+normalize_decimal_text :: proc(s: string, buf: []u8, allocator: runtime.Allocator) -> (out: string, owned: bool, status: Decimal_Normalize_Status) {
+	int_lo, int_hi, frac_lo, frac_hi, _, _, keep_sign, _, has_dot, has_exp, underscores, valid := scan_decimal_text(s, true)
+	if !valid { return "", false, .Invalid }
+	start := int_lo
+	prepend_zero := has_dot && int_hi == int_lo
 	end := len(s)
-	if has_dot && frac_d == 0 && !has_exp {
+	if has_dot && frac_hi == frac_lo && !has_exp {
 		end -= 1
 	}
 	need := int(keep_sign) + int(prepend_zero) + (end - start) - underscores
@@ -166,7 +144,7 @@ normalize_decimal_text :: proc(s: string, buf: []u8, allocator: runtime.Allocato
 // Validates and parses decimal text into `Decimal` (slices borrow `text`).
 @(require_results)
 decimal_parse :: proc "contextless" (text: string) -> (d: Decimal, ok: bool) #optional_ok #no_bounds_check {
-	int_lo, int_hi, frac_lo, frac_hi, exp_lo, exp_hi, neg, exp_neg, valid := scan_decimal_text(text)
+	int_lo, int_hi, frac_lo, frac_hi, exp_lo, exp_hi, neg, exp_neg, _, _, _, valid := scan_decimal_text(text, false)
 	if !valid { return {}, false }
 
 	whole := text[int_lo:int_hi]
@@ -207,16 +185,21 @@ decimal_compare :: proc "contextless" (x, y: Decimal) -> int {
 	return -order if x.neg else order
 }
 
+@(private = "file", require_results)
+decimal_mag :: #force_inline proc "contextless" ($T: typeid, d: Decimal, $MAX_POINT: i128) -> (m: T, ok: bool) {
+	digits := len(d.head) + len(d.tail)
+	if d.wide != "" || d.point < i128(digits) || d.point > MAX_POINT { return 0, false }
+	for s in ([2]string{d.head, d.tail}) {
+		for c in transmute([]u8)s { m = m * 10 + T(c - '0') }
+	}
+	for _ in digits ..< int(d.point) { m *= 10 }
+	return m, true
+}
+
 @(require_results)
 decimal_i64 :: proc "contextless" (d: Decimal) -> (v: i64, ok: bool) {
 	if d.head == "" { return 0, true }
-	digits := len(d.head) + len(d.tail)
-	if d.wide != "" || d.point < i128(digits) || d.point > 19 { return 0, false }
-	m := u64(0)
-	for s in ([2]string{d.head, d.tail}) {
-		for c in transmute([]u8)s { m = m * 10 + u64(c - '0') }
-	}
-	for _ in digits ..< int(d.point) { m *= 10 }
+	m := decimal_mag(u64, d, 19) or_return
 	if m > u64(max(i64)) + (1 if d.neg else 0) { return 0, false }
 	if d.neg { return min(i64) if m == u64(max(i64)) + 1 else -i64(m), true }
 	return i64(m), true
@@ -226,13 +209,7 @@ decimal_i64 :: proc "contextless" (d: Decimal) -> (v: i64, ok: bool) {
 decimal_u64 :: proc "contextless" (d: Decimal) -> (v: u64, ok: bool) {
 	if d.head == "" { return 0, true }
 	if d.neg { return 0, false }
-	digits := len(d.head) + len(d.tail)
-	if d.wide != "" || d.point < i128(digits) || d.point > 20 { return 0, false }
-	m := u128(0)
-	for s in ([2]string{d.head, d.tail}) {
-		for c in transmute([]u8)s { m = m * 10 + u128(c - '0') }
-	}
-	for _ in digits ..< int(d.point) { m *= 10 }
+	m := decimal_mag(u128, d, 20) or_return
 	if m > u128(max(u64)) { return 0, false }
 	return u64(m), true
 }
@@ -299,19 +276,19 @@ decimal_multiple_of :: proc "contextless" (x, y: Decimal) -> (multiple, exact: b
 // and `(sign, base-10 digits)` above that.
 @(require_results)
 hash_decimal :: proc "contextless" (d: Decimal) -> u64 {
-	if d.head == "" { return dec_hash_mix(DECIMAL_HASH_SEED, DECIMAL_HASH_TAG) }
-	h := dec_hash_mix(DECIMAL_HASH_SEED, DECIMAL_HASH_TAG | (u64(d.neg) << 8))
-	for c in transmute([]u8)d.head { h = dec_hash_byte(h, c) }
-	for c in transmute([]u8)d.tail { h = dec_hash_byte(h, c) }
-	h = dec_hash_mix(h, u64(len(d.head) + len(d.tail)))
+	if d.head == "" { return hash_mix(DECIMAL_HASH_SEED, DECIMAL_HASH_TAG) }
+	h := hash_mix(DECIMAL_HASH_SEED, DECIMAL_HASH_TAG | (u64(d.neg) << 8))
+	for c in transmute([]u8)d.head { h = hash_byte(h, c) }
+	for c in transmute([]u8)d.tail { h = hash_byte(h, c) }
+	h = hash_mix(h, u64(len(d.head) + len(d.tail)))
 	if d.wide == "" {
-		return dec_hash_mix(dec_hash_mix(h, u64(d.point)), u64(d.point >> 64))
+		return hash_mix(hash_mix(h, u64(d.point)), u64(d.point >> 64))
 	}
 	if len(d.wide) <= 37 {
 		e := digits_value(d.wide)
 		eff := d.point - e if d.wide_neg else d.point + e
 		if -LOW_SCALE < eff && eff < LOW_SCALE {
-			return dec_hash_mix(dec_hash_mix(h, u64(eff)), u64(eff >> 64))
+			return hash_mix(hash_mix(h, u64(eff)), u64(eff >> 64))
 		}
 		buf: [40]u8 = ---
 		rem := u128(abs(eff))
@@ -321,9 +298,9 @@ hash_decimal :: proc "contextless" (d: Decimal) -> u64 {
 			buf[at] = u8('0' + rem % 10)
 			rem /= 10
 		}
-		eh := dec_hash_mix(h, u64(eff < 0) | 2)
-		for c in buf[at:] { eh = dec_hash_byte(eh, c) }
-		return dec_hash_mix(eh, u64(len(buf) - at))
+		eh := hash_mix(h, u64(eff < 0) | 2)
+		for c in buf[at:] { eh = hash_byte(eh, c) }
+		return hash_mix(eh, u64(len(buf) - at))
 	}
 	return hash_decimal_wide(h, d)
 }
@@ -347,50 +324,50 @@ hash_decimal_wide :: #force_no_inline proc "contextless" (h: u64, d: Decimal) ->
 		low_buf[i] = u8('0' + rem % 10)
 		rem /= 10
 	}
-	eh := dec_hash_mix(h, u64(d.wide_neg) | 2)
+	eh := hash_mix(h, u64(d.wide_neg) | 2)
 	total := LOW_DIGITS
 	switch carry {
 	case 0:
-		for c in transmute([]u8)high { eh = dec_hash_byte(eh, c) }
+		for c in transmute([]u8)high { eh = hash_byte(eh, c) }
 		total += len(high)
 	case 1:
 		r := len(high) - 1
 		for r >= 0 && high[r] == '9' { r -= 1 }
 		if r < 0 {
-			eh = dec_hash_byte(eh, '1')
-			for _ in 0 ..< len(high) { eh = dec_hash_byte(eh, '0') }
+			eh = hash_byte(eh, '1')
+			for _ in 0 ..< len(high) { eh = hash_byte(eh, '0') }
 			total += len(high) + 1
 		} else {
-			for c in transmute([]u8)high[:r] { eh = dec_hash_byte(eh, c) }
-			eh = dec_hash_byte(eh, high[r] + 1)
-			for _ in r + 1 ..< len(high) { eh = dec_hash_byte(eh, '0') }
+			for c in transmute([]u8)high[:r] { eh = hash_byte(eh, c) }
+			eh = hash_byte(eh, high[r] + 1)
+			for _ in r + 1 ..< len(high) { eh = hash_byte(eh, '0') }
 			total += len(high)
 		}
 	case -1:
 		r := len(high) - 1
 		for r >= 0 && high[r] == '0' { r -= 1 }
 		if r == 0 && high[0] == '1' {
-			for _ in 1 ..< len(high) { eh = dec_hash_byte(eh, '9') }
+			for _ in 1 ..< len(high) { eh = hash_byte(eh, '9') }
 			total += len(high) - 1
 		} else {
-			for c in transmute([]u8)high[:r] { eh = dec_hash_byte(eh, c) }
-			eh = dec_hash_byte(eh, high[r] - 1)
-			for _ in r + 1 ..< len(high) { eh = dec_hash_byte(eh, '9') }
+			for c in transmute([]u8)high[:r] { eh = hash_byte(eh, c) }
+			eh = hash_byte(eh, high[r] - 1)
+			for _ in r + 1 ..< len(high) { eh = hash_byte(eh, '9') }
 			total += len(high)
 		}
 	}
-	for c in low_buf { eh = dec_hash_byte(eh, c) }
-	return dec_hash_mix(eh, u64(total))
+	for c in low_buf { eh = hash_byte(eh, c) }
+	return hash_mix(eh, u64(total))
 }
 
-@(private = "file", require_results)
-dec_hash_mix :: #force_inline proc "contextless" (h, x: u64) -> u64 {
+@(require_results)
+hash_mix :: #force_inline proc "contextless" (h, x: u64) -> u64 {
 	v := (h ~ x) * 0xBF58476D1CE4E5B9
 	return v ~ (v >> 31)
 }
 
-@(private = "file", require_results)
-dec_hash_byte :: #force_inline proc "contextless" (h: u64, c: u8) -> u64 {
+@(require_results)
+hash_byte :: #force_inline proc "contextless" (h: u64, c: u8) -> u64 {
 	return (h ~ u64(c)) * 0x100000001B3
 }
 
@@ -578,19 +555,21 @@ dec_limbs_text :: proc "contextless" (d: ^Dec_Limbs, buf: []u8, negative: bool) 
 
 // Streams base-10 ASCII digits of `limbs` (least-significant limb first) through `emit`.
 dec_limbs_emit :: proc "contextless" (limbs: []u32, state: rawptr, $emit: proc "contextless" (state: rawptr, b: u8) -> bool) -> bool #no_bounds_check {
-	if len(limbs) == 0 {
+	n := len(limbs)
+	for n > 0 && limbs[n - 1] == 0 { n -= 1 }
+	if n == 0 {
 		return emit(state, '0')
 	}
 	dec: [9]u8 = ---
 	w := 0
-	for v := limbs[len(limbs) - 1]; v > 0; v /= 10 {
+	for v := limbs[n - 1]; v > 0; v /= 10 {
 		dec[w] = '0' + u8(v % 10)
 		w += 1
 	}
 	for k := w - 1; k >= 0; k -= 1 {
 		if !emit(state, dec[k]) { return false }
 	}
-	for l := len(limbs) - 2; l >= 0; l -= 1 {
+	for l := n - 2; l >= 0; l -= 1 {
 		v := limbs[l]
 		for k := 8; k >= 0; k -= 1 {
 			dec[k] = '0' + u8(v % 10)

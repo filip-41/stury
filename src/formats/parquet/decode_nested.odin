@@ -2,6 +2,7 @@ package parquet
 
 import "base:runtime"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
 // Dremel nested RowGroup leaf decoding, iterative row assembly, and nested duplicate-key validation.
 
@@ -498,12 +499,6 @@ emit_nested_row :: proc(
 	return nil
 }
 
-@(private)
-Row_Dup_Slot :: struct {
-	hash: u32,
-	node: u32, // 1-based index into `nodes`, 0 = empty
-}
-
 // Verifies every `.Object` in an emitted nested row (including string-keyed `MAP` objects) has unique keys.
 @(private, require_results)
 validate_row_no_dup_keys :: proc(
@@ -511,9 +506,9 @@ validate_row_no_dup_keys :: proc(
 	nodes: []tape.Node,
 	steps: ^u64,
 	budget: tape.Budget,
-	spill: ^[dynamic]Row_Dup_Slot,
+	spill: ^[dynamic]build.Dup_Slot,
 ) -> tape.Error {
-	small_tab: [64]Row_Dup_Slot
+	small_tab: [64]build.Dup_Slot
 	for i := 0; i < len(nodes); i += 1 {
 		obj := nodes[i]
 		if obj.kind != .Object || obj.n <= 3 {
@@ -538,25 +533,9 @@ validate_row_no_dup_keys :: proc(
 				return tape.Exceeded{at = 0, kind = .Steps}
 			}
 		}
-		if mcount > max(int) / 4 {
-			return tape.Exceeded{at = 0, kind = .Memory}
-		}
-		cap_slots := 8
-		for cap_slots < mcount * 2 {
-			cap_slots <<= 1
-		}
-		tab: []Row_Dup_Slot
-		if cap_slots <= len(small_tab) {
-			tab = small_tab[:cap_slots]
-		} else {
-			if budget.memory > 0 && u64(cap_slots) * size_of(Row_Dup_Slot) > budget.memory {
-				return tape.Exceeded{at = 0, kind = .Memory}
-			}
-			if rerr := resize(spill, cap_slots); rerr != nil { return rerr }
-			tab = spill[:cap_slots]
-		}
-		for &sl in tab { sl = {} }
-		mask := u32(cap_slots - 1)
+		tab, terr := build.dup_table_init(small_tab[:], spill, mcount, budget.memory, 0)
+		if terr != nil { return terr }
+		mask := u32(len(tab) - 1)
 		for pos := i + 1; pos < end; {
 			vn := pos + 1
 			if vn >= end { break }
@@ -565,11 +544,11 @@ validate_row_no_dup_keys :: proc(
 			slot := h & mask
 			for {
 				sl := tab[slot]
-				if sl.node == 0 {
-					tab[slot] = {hash = h, node = u32(pos + 1)}
+				if sl.ref == 0 {
+					tab[slot] = {hash = h, ref = tape.Node_Index(pos + 1)}
 					break
 				}
-				if sl.hash == h && tape.lax_same_text(slab, nodes[sl.node - 1], slab, kn) {
+				if sl.hash == h && tape.lax_same_text(slab, nodes[sl.ref - 1], slab, kn) {
 					return fault_at(0, .Duplicate_Column)
 				}
 				slot = (slot + 1) & mask

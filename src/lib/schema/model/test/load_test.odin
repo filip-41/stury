@@ -1,4 +1,4 @@
-// Loads of built documents: error ownership, defaults, budgets, rollback, tabular and markup shapes, patches, union arms.
+// Loads of built documents: error ownership, defaults, budgets, rollback, tabular and markup shapes, union arms.
 package model_test
 
 import "base:runtime"
@@ -94,117 +94,6 @@ load_document_and_load_value_from_documents_of_several_shapes :: proc(t: ^testin
 		testing.expect_value(t, model.load_document(&m, &doc, &c), nil)
 		testing.expect(t, c.name == "edge" && c.port == 8443 && !c.enabled)
 	}
-
-	// (E) A value in memory loads with no text between.
-	{
-		tags_val := []rules.Value{rules.Value("mem"), rules.Value("zero-copy")}
-		val := rules.Value([]rules.Member_Value{
-			{key = "name", value = "inmem"},
-			{key = "port", value = i64(3000)},
-			{key = "tags", value = tags_val},
-		})
-		c: Config
-		defer model.free_value(&c, type_info_of(Config), context.allocator)
-		testing.expect_value(t, model.load_value(&m, val, &c), nil)
-		testing.expect(t, c.name == "inmem" && c.port == 3000 && c.enabled && len(c.tags) == 2 && c.tags[0] == "mem")
-	}
-}
-
-@(test)
-patch_inside_maybe_struct_recursive_null_and_nil_init :: proc(t: ^testing.T) {
-	util.deadline(t)
-	Geo :: struct {
-		lat: f64 `model:"-90..=90"`,
-		lon: f64 `model:"-180..=180"`,
-	}
-	Address :: struct {
-		city:    string `model:"len>=2"`,
-		zip:     int `model:">=0"`,
-		country: string,
-		geo:     Maybe(Geo) `model:"optional"`,
-		set:     model.Fields_Set,
-	}
-	Profile :: struct {
-		name:  string `model:"len>=2"`,
-		addr:  Maybe(Address) `model:"optional"`,
-		extra: map[string]string `stury:",unknown"`,
-		set:   model.Fields_Set,
-	}
-
-	reg: model.Registry
-	defer model.destroy(&reg)
-	testing.expect_value(t, model.register(&reg, Address, "country", "US"), nil)
-	testing.expect_value(t, model.register(&reg, Address, "zip", 10001), nil)
-
-	m, cerr := model.compile(&reg, Profile)
-	defer model.destroy(&m)
-	testing.expect_value(t, cerr, nil)
-
-	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, context.allocator)
-	defer mem.tracking_allocator_destroy(&track)
-	a := mem.tracking_allocator(&track)
-
-	patch_text :: proc(m: ^model.Model(Profile), p: ^Profile, text: string, sink: ^model.Sink = nil, allocator := context.allocator) -> model.Error {
-		return model.patch(m, p, transmute([]u8)text, &mock.FMT, &mock.READS, sink, allocator = allocator)
-	}
-
-	{
-		p: Profile
-		defer model.free_value(&p, type_info_of(Profile), a)
-
-		// Initial load with populated `Maybe(Address)` and nested `Maybe(Geo)`.
-		init_body := `{"name":"ada","addr":{"city":"Paris","zip":75001,"country":"FR","geo":{"lat":48.85,"lon":2.35}},"role":"admin"}`
-		testing.expect_value(t, both_load(t, &m, init_body, &p, allocator = a), nil)
-		testing.expect(t, p.addr != nil && p.addr.?.city == "Paris" && p.addr.?.zip == 75001 && p.addr.?.country == "FR")
-		testing.expect(t, p.addr.?.geo != nil && p.addr.?.geo.?.lat == 48.85 && p.addr.?.geo.?.lon == 2.35)
-
-		// (1) Partial patch inside `Maybe(Address)` updates ONLY `zip` and nested `geo.lon`.
-		testing.expect_value(t, patch_text(&m, &p, `{"addr":{"zip":75002,"geo":{"lon":2.40}},"team":"core"}`, allocator = a), nil)
-		testing.expect(t, p.name == "ada")
-		testing.expect(t, p.addr != nil)
-		testing.expect_value(t, p.addr.?.city, "Paris")
-		testing.expect_value(t, p.addr.?.zip, 75002)
-		testing.expect_value(t, p.addr.?.country, "FR")
-		testing.expect(t, p.addr.?.geo != nil)
-		testing.expect_value(t, p.addr.?.geo.?.lat, f64(48.85))
-		testing.expect_value(t, p.addr.?.geo.?.lon, f64(2.40))
-		testing.expect(t, p.extra["role"] == "admin" && p.extra["team"] == "core")
-		testing.expect(t, model.was_set(&m, Address, p.addr.?.set, "city") && model.was_set(&m, Address, p.addr.?.set, "zip"))
-
-		// (2) Failing patch inside `Maybe(Address)` rolls back cleanly without touching `p` or leaking memory.
-		live_before := len(track.allocation_map)
-		sink: model.Sink
-		model.sink_init(&sink, context.allocator)
-		defer model.destroy(&sink)
-		testing.expect(t, patch_text(&m, &p, `{"addr":{"city":"X","geo":{"lat":999}}}`, &sink, a) != nil)
-		testing.expect_value(t, len(track.allocation_map), live_before)
-		testing.expect_value(t, p.addr.?.city, "Paris")
-		testing.expect_value(t, p.addr.?.geo.?.lat, f64(48.85))
-
-		// (3) Patch nested `geo` to `null` clears inner `Maybe(Geo)` while preserving `Address`.
-		testing.expect_value(t, patch_text(&m, &p, `{"addr":{"geo":null}}`, allocator = a), nil)
-		testing.expect(t, p.addr != nil && p.addr.?.city == "Paris" && p.addr.?.geo == nil)
-
-		// (4) Patch `addr` to `null` clears `Maybe(Address)` to `nil` and frees its old strings.
-		testing.expect_value(t, patch_text(&m, &p, `{"addr":null}`, allocator = a), nil)
-		testing.expect(t, p.addr == nil)
-
-		// (5) Destination `addr` is `nil`: patching without required `city` is refused and leaves `addr == nil`.
-		live_nil := len(track.allocation_map)
-		nerr := patch_text(&m, &p, `{"addr":{"zip":90210}}`, allocator = a)
-		expect_kind(t, nerr, .Missing_Field)
-		model.error_destroy(nerr, a)
-		testing.expect(t, p.addr == nil)
-		testing.expect_value(t, len(track.allocation_map), live_nil)
-
-		// (6) Destination `addr` is `nil`: patching with `city` populates `Address` with defaults + patched `city`.
-		testing.expect_value(t, patch_text(&m, &p, `{"addr":{"city":"NYC"}}`, allocator = a), nil)
-		testing.expect(t, p.addr != nil && p.addr.?.city == "NYC" && p.addr.?.zip == 10001 && p.addr.?.country == "US")
-	}
-
-	testing.expect_value(t, len(track.allocation_map), 0)
-	testing.expect_value(t, len(track.bad_free_array), 0)
 }
 
 @(private = "file")
@@ -390,27 +279,6 @@ tabular_map_empty_enum_and_oom_load_alike_on_both_paths :: proc(t: ^testing.T) {
 			testing.expect_value(t, s1.entries[i].pointer, s2.entries[i].pointer)
 		}
 	}
-
-	// (6c) `omitempty` omits an empty `Bit_Set`, a zero `Decimal` (`Decimal{}`, `"0"`, `"-0.00"`), and a zero `[3]i32`.
-	Flag :: enum u8 { A, B }
-	Omit_Val :: struct {
-		bs:  bit_set[Flag] `stury:",omitempty"`,
-		dec: model.Decimal `stury:",omitempty"`,
-		arr: [3]i32        `stury:",omitempty"`,
-		k:   i32,
-	}
-	mo, emo := model.compile(nil, Omit_Val)
-	defer model.destroy(&mo)
-	testing.expect_value(t, emo, nil)
-	for zdec in ([]model.Decimal{{}, {text = "0"}, {text = "-0.00"}}) {
-		val := Omit_Val{dec = zdec, k = 7}
-		mout, merr := dumped(&mo, &val)
-		testing.expect_value(t, merr, nil)
-		testing.expect_value(t, mout, `{"k":7}`)
-	}
-	non_empty := Omit_Val{bs = {.A}, dec = {text = "1.5"}, arr = {0, 2, 0}, k = 7}
-	jne, _ := dumped(&mo, &non_empty)
-	testing.expect_value(t, jne, `{"bs":["A"],"dec":1.5,"arr":[0,2,0],"k":7}`)
 
 	// (6d) A large non-contiguous `Enum` map key uses exact enumeration instead of the range `[lo, hi]`.
 	Big_Enum :: enum u64 { HighA = u64(1) << 60, HighB = (u64(1) << 60) + 100 }
@@ -603,9 +471,6 @@ deep_recursive_struct_and_budget_enforcement :: proc(t: ^testing.T) {
 	out_s: Node
 	expect_exceeded(t, model.load_document(&m, &doc, &out_s, opts = {budget = {steps = 3}}), .Steps, "load steps")
 
-	dst_p := Node{val = 0}
-	expect_exceeded(t, model.patch_document(&m, &dst_p, &doc, opts = {budget = {steps = 2}}), .Steps, "patch steps")
-
 	deep_doc := built(t, deep_json)
 	defer tape.destroy(&deep_doc)
 	out_m: Node
@@ -712,6 +577,14 @@ attributes_text_and_grouped_repeated_elements :: proc(t: ^testing.T) {
 	testing.expect_value(t, model.load_document(&m1, &doc1, &d1), nil)
 	testing.expect_value(t, d1.item.id, "7")
 	testing.expect_value(t, d1.item.text, "hello")
+
+	// C8: explicit `#text` attribute plus element text must trigger `.Duplicate_Key` under `.Refuse`.
+	doc_dup := token_doc(t, {{kind = .Object}, {kind = .Key, text = "item"}, {kind = .String, text = "b", attributes = {{"#text", "a"}}}, {kind = .Close}})
+	defer tape.destroy(&doc_dup)
+	d1_dup: Item_Doc
+	dup_err := model.load_document(&m1, &doc_dup, &d1_dup)
+	defer model.error_destroy(dup_err)
+	expect_kind(t, dup_err, .Duplicate_Key)
 
 	Root :: struct {
 		id:   string,
@@ -862,46 +735,6 @@ using_embedded_struct_padding_skip_and_required_tag :: proc(t: ^testing.T) {
 	defer model.error_destroy(lerr)
 	me, ok := lerr.(model.Model_Error)
 	testing.expectf(t, ok && me.kind == .Missing_Field && me.pointer == "/opt", "want missing /opt, got %v", lerr)
-}
-
-@(test)
-partial_patch_runs_after_hook_post_merge :: proc(t: ^testing.T) {
-	util.deadline(t)
-	Address :: struct {
-		city: string `model:"len>=2"`,
-		zip:  int `model:">=1"`,
-		set:  model.Fields_Set,
-	}
-	Profile :: struct {
-		addr: Maybe(Address) `model:"optional"`,
-		set:  model.Fields_Set,
-	}
-
-	reg: model.Registry
-	defer model.destroy(&reg)
-	testing.expect_value(t, model.register(&reg, Profile, "addr", proc(v: Maybe(Address), r: ^model.Report) {
-		if a, ok := v.?; ok {
-			if a.city == "" || a.zip < 10000 {
-				model.fail(r, "need city and 5-digit zip")
-			}
-		}
-	}), nil)
-
-	m, cerr := model.compile(&reg, Profile)
-	defer model.destroy(&m)
-	testing.expect_value(t, cerr, nil)
-
-	p: Profile
-	defer model.free_value(&p, type_info_of(Profile), context.allocator)
-	testing.expect_value(t, both_load(t, &m, `{"addr":{"city":"Paris","zip":75001}}`, &p), nil)
-
-	testing.expect_value(t, model.patch(&m, &p, transmute([]u8)string(`{"addr":{"zip":75002}}`), &mock.FMT, &mock.READS), nil)
-	testing.expect(t, p.addr != nil && p.addr.?.city == "Paris" && p.addr.?.zip == 75002)
-
-	perr := model.patch(&m, &p, transmute([]u8)string(`{"addr":{"zip":99}}`), &mock.FMT, &mock.READS)
-	defer model.error_destroy(perr)
-	expect_kind(t, perr, .Custom)
-	testing.expect_value(t, p.addr.?.zip, 75002)
 }
 
 @(test)
@@ -1129,6 +962,25 @@ element_with_only_attributes_reads_as_a_struct_through_maybe_pointer_and_union :
 	defer model.free_value(&tagged, type_info_of(Shape), context.allocator)
 	tb, is_tb := tagged.(Box)
 	testing.expect(t, is_tb && tb.side == "2")
+
+	// C5: OOM on tag string extract reports OOM without a spurious `.No_Arm` sink entry.
+	long_kind := strings.repeat(`\"`, 5000, context.temp_allocator)
+	kdoc := built(t, strings.concatenate({`{"kind":"`, long_kind, `"}`}, context.temp_allocator)); defer tape.destroy(&kdoc)
+	tkm, tke := model.compile(&reg, Shape); defer model.destroy(&tkm); testing.expect_value(t, tke, nil)
+	ksink: model.Sink; defer model.destroy(&ksink); tk_out: Shape
+	kerr := model.load_document(&tkm, &kdoc, &tk_out, &ksink, {budget = {memory = 128}})
+	defer model.error_destroy(kerr)
+	kte, _ := kerr.(tape.Error); kexc, kis_exc := kte.(tape.Exceeded)
+	testing.expectf(t, kis_exc && kexc.kind == .Memory, "tag oom: %v", kerr)
+	for e in ksink.entries { testing.expect(t, e.kind != .No_Arm) }
+
+	// C6: empty tag must not match an anonymous struct arm.
+	Anon_U :: union { struct { x: int }, Disc }
+	areg: model.Registry; defer model.destroy(&areg)
+	testing.expect_value(t, model.register(&areg, model.Union_Rule{type = Anon_U, mode = .Tag, tag = "kind"}), nil)
+	am, ae := model.compile(&areg, Anon_U); defer model.destroy(&am); testing.expect_value(t, ae, nil)
+	au_out: Anon_U; au_err := doc_load(&am, `{"kind":""}`, &au_out); defer model.error_destroy(au_err)
+	expect_kind(t, au_err, .No_Arm)
 }
 
 @(test)
@@ -1162,6 +1014,16 @@ attribute_values_read_as_what_they_spell_and_fail_at_their_place :: proc(t: ^tes
 	se, _ := short.(model.Model_Error)
 	testing.expect_value(t, se.kind, model.Error_Kind.Too_Short)
 	testing.expect_value(t, se.at, SIDE_AT)
+
+	// C4: non-bool cell >256 B under tight memory budget reports `.Memory`, not `.Wrong_Kind`.
+	fmb, fme := model.compile(nil, Flag_Box); defer model.destroy(&fmb); testing.expect_value(t, fme, nil)
+	long_side := strings.repeat(`\"`, 5000, context.temp_allocator)
+	fdoc := built(t, strings.concatenate({`{"side":"`, long_side, `"}`}, context.temp_allocator)); defer tape.destroy(&fdoc)
+	tab_ext := tape.Doc_Ext{format = tape.Tabular_Ext{}}; fdoc.ext = &tab_ext; defer { fdoc.ext = nil }
+	ferr := model.load_document(&fmb, &fdoc, &fb, opts = {budget = {memory = 128}})
+	defer model.error_destroy(ferr)
+	fte, _ := ferr.(tape.Error); fexc, fis_exc := fte.(tape.Exceeded)
+	testing.expectf(t, fis_exc && fexc.kind == .Memory, "bool cell oom: %v", ferr)
 }
 
 @(test)
@@ -1208,35 +1070,6 @@ refuse_finds_a_repeated_key_inside_an_unknown_member :: proc(t: ^testing.T) {
 }
 
 @(test)
-a_patch_merges_only_the_present_fields :: proc(t: ^testing.T) {
-	util.deadline(t)
-	Account :: struct {
-		name:  string,
-		quota: int,
-		set:   model.Fields_Set,
-	}
-	m, merr := model.compile(nil, Account)
-	defer model.destroy(&m)
-	testing.expect_value(t, merr, nil)
-	existing := Account{name = strings.clone("ada"), quota = 1}
-	defer model.free_value(&existing, type_info_of(Account), context.allocator)
-
-	doc := built(t, `{"quota":7}`)
-	defer tape.destroy(&doc)
-	testing.expect_value(t, model.patch_document(&m, &existing, &doc), nil)
-	testing.expect_value(t, existing.name, "ada")
-	testing.expect_value(t, existing.quota, 7)
-	testing.expect(t, model.was_set(&m, Account, existing.set, "quota") && !model.was_set(&m, Account, existing.set, "name"))
-
-	bad := built(t, `{"quota":"x"}`)
-	defer tape.destroy(&bad)
-	perr := model.patch_document(&m, &existing, &bad)
-	expect_kind(t, perr, .Wrong_Kind)
-	model.error_destroy(perr)
-	testing.expect_value(t, existing.quota, 7)
-}
-
-@(test)
 consistent_duplicate_policy_across_all_entrypoints :: proc(t: ^testing.T) {
 	util.deadline(t)
 	Item :: struct {
@@ -1255,26 +1088,6 @@ consistent_duplicate_policy_across_all_entrypoints :: proc(t: ^testing.T) {
 
 	// The default policy refuses a repeated key at every entry point.
 	expect_dup_refused(t, &m, dup_text)
-
-	expect_sink_dup :: proc(t: ^testing.T, sink: ^model.Sink, err: model.Error, loc := #caller_location) {
-		testing.expect(t, err != nil && len(sink.entries) == 1 && sink.entries[0].kind == .Duplicate_Key, loc = loc)
-		model.error_destroy(err)
-	}
-
-	doc, berr := mock.build_text(dup_text, nil, {dups = .All})
-	defer tape.destroy(&doc)
-	testing.expect_value(t, berr, nil)
-	model.sink_clear(&sink)
-	expect_sink_dup(t, &sink, model.load_document(&m, &doc, &v, &sink))
-
-	mv := []rules.Member_Value{{"n", i64(1)}, {"n", i64(2)}}
-	model.sink_clear(&sink)
-	expect_sink_dup(t, &sink, model.load_value(&m, mv, &v, &sink))
-
-	existing := Item{n = 10}
-	model.sink_clear(&sink)
-	expect_sink_dup(t, &sink, model.patch(&m, &existing, dup_src, &mock.FMT, &mock.READS, &sink))
-	testing.expect_value(t, existing.n, 10)
 
 	v = {}
 	testing.expect_value(t, both_load(t, &m, `{"n":-5,"n":7}`, &v, opts = {dups = .Last}), nil)
@@ -1380,37 +1193,44 @@ failed_map_and_capture_map_loads_no_leak :: proc(t: ^testing.T) {
 	}
 
 	// OOM sweep over map and capture-map loads must leave zero leaks at every `fail_at`.
+	expect_oom_sweep :: proc(t: ^testing.T, m: ^model.Model($T), doc: ^tape.Document, label: string) {
+		for fail_at in 0 ..< 48 {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			defer mem.tracking_allocator_destroy(&track)
+			f := util.Failing{backing = mem.tracking_allocator(&track), fail_at = fail_at}
+			fa := util.failing_allocator(&f)
+			out: T
+			err := model.load_document(m, doc, &out, allocator = fa)
+			if err == nil { model.free_value(&out, type_info_of(T), fa) }
+			model.error_destroy(err, fa)
+			testing.expectf(t, len(track.allocation_map) == 0, "%s OOM fail_at=%d leaked %d allocations", label, fail_at, len(track.allocation_map))
+			if !f.failed { break }
+		}
+	}
 	doc_map := built(t, `{"k1":{"name":"alpha","count":1},"k2":{"name":"beta","count":2}}`)
 	defer tape.destroy(&doc_map)
-	for fail_at in 0 ..< 48 {
-		track: mem.Tracking_Allocator
-		mem.tracking_allocator_init(&track, context.allocator)
-		defer mem.tracking_allocator_destroy(&track)
-		f := util.Failing{backing = mem.tracking_allocator(&track), fail_at = fail_at}
-		fa := util.failing_allocator(&f)
-		out_m: map[string]Entry
-		err := model.load_document(&m_map, &doc_map, &out_m, allocator = fa)
-		if err == nil { model.free_value(&out_m, type_info_of(map[string]Entry), fa) }
-		model.error_destroy(err, fa)
-		testing.expectf(t, len(track.allocation_map) == 0, "map OOM fail_at=%d leaked %d allocations", fail_at, len(track.allocation_map))
-		if !f.failed { break }
-	}
+	expect_oom_sweep(t, &m_map, &doc_map, "map")
 
 	doc_cap := built(t, `{"id":"root","k1":{"name":"alpha","count":1},"k2":{"name":"beta","count":2}}`)
 	defer tape.destroy(&doc_cap)
-	for fail_at in 0 ..< 48 {
-		track: mem.Tracking_Allocator
-		mem.tracking_allocator_init(&track, context.allocator)
-		defer mem.tracking_allocator_destroy(&track)
-		f := util.Failing{backing = mem.tracking_allocator(&track), fail_at = fail_at}
-		fa := util.failing_allocator(&f)
-		out_c: With_Cap
-		err := model.load_document(&m_cap, &doc_cap, &out_c, allocator = fa)
-		if err == nil { model.free_value(&out_c, type_info_of(With_Cap), fa) }
-		model.error_destroy(err, fa)
-		testing.expectf(t, len(track.allocation_map) == 0, "capture OOM fail_at=%d leaked %d allocations", fail_at, len(track.allocation_map))
-		if !f.failed { break }
+	expect_oom_sweep(t, &m_cap, &doc_cap, "capture")
+
+	// C1+C2: non-canonical integer / enum map keys are rejected with zero leaks.
+	Key_Enum :: enum u8 { Zero = 0, One = 1, Ten = 10 }
+	ktrack: mem.Tracking_Allocator; mem.tracking_allocator_init(&ktrack, context.allocator); defer mem.tracking_allocator_destroy(&ktrack); ka := mem.tracking_allocator(&ktrack)
+	mim, eim := model.compile(nil, map[i64]string); defer model.destroy(&mim); testing.expect_value(t, eim, nil)
+	for bad in ([]string{`{"1":"a","1.0":"b"}`, `{"1":"a","1e0":"b"}`}) {
+		im_out: map[i64]string; ierr := doc_load(&mim, bad, &im_out, opts = {dups = .Refuse}, allocator = ka)
+		expect_kind(t, ierr, .Wrong_Kind); model.error_destroy(ierr, ka)
 	}
+	kreg: model.Registry; defer model.destroy(&kreg); testing.expect_value(t, model.register(&kreg, model.Enum_Rule{type = Key_Enum, by_number = true}), nil)
+	mem_m, eem := model.compile(&kreg, map[Key_Enum]string); defer model.destroy(&mem_m); testing.expect_value(t, eem, nil)
+	for bad in ([]string{`{"1":"a","01":"b"}`, `{"1":"a","+1":"b"}`, `{"1":"a","1_0":"b"}`, `{"0":"a","-0":"b"}`}) {
+		em_out: map[Key_Enum]string; eerr := doc_load(&mem_m, bad, &em_out, opts = {dups = .Refuse}, allocator = ka)
+		expect_kind(t, eerr, .Wrong_Kind); model.error_destroy(eerr, ka)
+	}
+	testing.expect_value(t, len(ktrack.allocation_map), 0)
 }
 
 @(private = "file")
@@ -1435,6 +1255,23 @@ recursive_union_reads_attributes_no_overflow :: proc(t: ^testing.T) {
 	defer model.error_destroy(err2)
 	testing.expect_value(t, err2, nil)
 	testing.expect(t, u2 == nil)
+
+	// G168-F01: `reads_attributes` reuses `attr_seen`/`attr_stack`, so scratch bytes stay flat across elements.
+	Opt_Box :: struct { side: string `model:"optional"` }
+	am_arr, aerr_arr := model.compile(nil, []Maybe(Opt_Box)); defer model.destroy(&am_arr); testing.expect_value(t, aerr_arr, nil)
+	measure_scratch :: proc(t: ^testing.T, m: ^model.Model([]Maybe(Opt_Box)), n: int) -> int {
+		src := strings.concatenate({`[`, strings.repeat(`null,`, n - 1, context.temp_allocator), `null]`}, context.temp_allocator)
+		d := built(t, src); defer tape.destroy(&d)
+		facts := make([]tape.Fact, n, d.allocator)
+		for i in 0 ..< n { f, ok := tape.attribute_fact(tape.Node_Index(i + 1), 0, 0, 0); testing.expect(t, ok); facts[i] = f }
+		d.facts = facts; d.present += {.Attribute}
+		buf := make([]u8, 256 << 10); defer delete(buf)
+		arena: mem.Arena; mem.arena_init(&arena, buf)
+		out: []Maybe(Opt_Box); defer model.free_value(&out, type_info_of([]Maybe(Opt_Box)), context.allocator)
+		testing.expect_value(t, model.load_document(m, &d, &out, opts = {scratch = mem.arena_allocator(&arena)}), nil)
+		return arena.peak_used
+	}
+	testing.expect_value(t, measure_scratch(t, &am_arr, 100), measure_scratch(t, &am_arr, 10))
 }
 
 @(test)
@@ -1451,48 +1288,6 @@ tag_union_epoch_number_time :: proc(t: ^testing.T) {
 	testing.expect_value(t, doc_load(&m, `{"ts":1700000000}`, &h), nil)
 	tm, is_tm := h.ts.(time.Time)
 	testing.expect(t, is_tm && tm._nsec == time.unix(1700000000, 0)._nsec)
-}
-
-@(test)
-merge_deep_nested_maybe_struct_iterative :: proc(t: ^testing.T) {
-	util.deadline(t)
-	L5 :: struct { val: string, keep: i64, set: model.Fields_Set }
-	L4 :: struct { child: Maybe(L5), keep: i64, set: model.Fields_Set }
-	L3 :: struct { child: Maybe(L4), keep: i64, set: model.Fields_Set }
-	L2 :: struct { child: Maybe(L3), keep: i64, set: model.Fields_Set }
-	L1 :: struct { child: Maybe(L2), keep: i64, set: model.Fields_Set }
-	Root :: struct { child: Maybe(L1), keep: i64, set: model.Fields_Set }
-
-	m, cerr := model.compile(nil, Root)
-	defer model.destroy(&m)
-	testing.expect_value(t, cerr, nil)
-
-	existing := Root{
-		keep = 1,
-		child = L1{
-			keep = 2,
-			child = L2{
-				keep = 3,
-				child = L3{
-					keep = 4,
-					child = L4{
-						keep = 5,
-						child = L5{val = strings.clone("old"), keep = 6},
-					},
-				},
-			},
-		},
-	}
-	defer model.free_value(&existing, type_info_of(Root), context.allocator)
-
-	patch_doc := built(t, `{"child":{"child":{"child":{"child":{"child":{"val":"new"}}}}}}`)
-	defer tape.destroy(&patch_doc)
-	testing.expect_value(t, model.patch_document(&m, &existing, &patch_doc), nil)
-	l5 := existing.child.?.child.?.child.?.child.?.child.?
-	testing.expect_value(t, l5.val, "new")
-	testing.expect_value(t, l5.keep, 6)
-	testing.expect_value(t, existing.keep, 1)
-	testing.expect_value(t, existing.child.?.keep, 2)
 }
 
 @(test)
@@ -1589,6 +1384,7 @@ enumerated_array_and_endian_floats_parity :: proc(t: ^testing.T) {
 	// Sparse enumerated array and foreign-endian floats are refused at compile time as `.Unsupported`.
 	Sparse_Rec :: struct { s: #sparse [Sparse_Axis]i32 }
 	ms, mserr := model.compile(nil, Sparse_Rec)
+	defer model.error_destroy(mserr)
 	defer model.destroy(&ms)
 	msme, is_msme := mserr.(model.Model_Error)
 	testing.expectf(t, is_msme && msme.kind == .Unsupported, "sparse enum array: %v", mserr)
@@ -1596,6 +1392,7 @@ enumerated_array_and_endian_floats_parity :: proc(t: ^testing.T) {
 	Foreign_Float :: struct { f: f64be }
 	when ODIN_ENDIAN == .Little {
 		mf, mferr := model.compile(nil, Foreign_Float)
+		defer model.error_destroy(mferr)
 		defer model.destroy(&mf)
 		mfme, is_mfme := mferr.(model.Model_Error)
 		testing.expectf(t, is_mfme && mfme.kind == .Unsupported, "foreign endian float: %v", mferr)
@@ -1629,12 +1426,12 @@ bytes_length_error_uses_byte_noun :: proc(t: ^testing.T) {
 	testing.expectf(t, ok_sl && me_sl.kind == .Too_Long && me_sl.operand == "at most 6 characters", "str long: %v", err_str_long)
 
 	// 2. `[]u8` via JSON base64 (`both_load`) -> `"bytes"`.
-	err_b64_short := both_load(t, &m, `{"raw":"AQ"}`, &out)
+	err_b64_short := both_load(t, &m, `{"raw":"AQ=="}`, &out)
 	defer model.error_destroy(err_b64_short)
 	me_bs, ok_bs := err_b64_short.(model.Model_Error)
 	testing.expectf(t, ok_bs && me_bs.kind == .Too_Short && me_bs.operand == "at least 4 bytes", "b64 short: %v", err_b64_short)
 
-	err_b64_long := both_load(t, &m, `{"raw":"AQIDBAUG"}`, &out)
+	err_b64_long := both_load(t, &m, `{"raw":"AQIDBAUGBw=="}`, &out)
 	defer model.error_destroy(err_b64_long)
 	me_bl, ok_bl := err_b64_long.(model.Model_Error)
 	testing.expectf(t, ok_bl && me_bl.kind == .Too_Long && me_bl.operand == "at most 6 bytes", "b64 long: %v", err_b64_long)
@@ -1673,12 +1470,7 @@ load_deep_nesting_stack_reallocation :: proc(t: ^testing.T) {
 	testing.expect_value(t, cerr, nil)
 
 	// Build a 22-level nested document combining structs, lists, maps, and capture fields,
-	// forcing `load_loop` stack growth past its initial cap of 16.
-	track: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track, context.allocator)
-	defer mem.tracking_allocator_destroy(&track)
-	alloc := mem.tracking_allocator(&track)
-
+	// forcing `load_loop` stack growth past its initial cap of 8.
 	buf: [dynamic]u8
 	defer delete(buf)
 	DEPTH :: 22
@@ -1699,8 +1491,8 @@ load_deep_nesting_stack_reallocation :: proc(t: ^testing.T) {
 	}
 
 	out: Node
-	err := doc_load(&m, string(buf[:]), &out, allocator = alloc)
-	defer model.free_value(&out, type_info_of(Node), alloc)
+	err := doc_load(&m, string(buf[:]), &out)
+	defer model.free_value(&out, type_info_of(Node), context.allocator)
 	testing.expect_value(t, err, nil)
 
 	cur := &out

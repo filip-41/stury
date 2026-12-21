@@ -47,6 +47,52 @@ Value_Wrap :: enum u8 {
 	Rule,
 }
 
+// Sticky OOM gate wrapping compile-time arena allocators so allocation failures are latched cleanly.
+@(private = "file")
+Oom_Gate :: struct {
+	inner:  runtime.Allocator,
+	failed: ^bool,
+}
+
+@(private = "file")
+oom_gate_allocator :: proc "contextless" (g: ^Oom_Gate) -> runtime.Allocator {
+	return {procedure = oom_gate_proc, data = g}
+}
+
+@(private = "file")
+oom_gate_proc :: proc(
+	data: rawptr,
+	mode: runtime.Allocator_Mode,
+	size, alignment: int,
+	old_ptr: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> ([]byte, runtime.Allocator_Error) {
+	g := (^Oom_Gate)(data)
+	#partial switch mode {
+	case .Free, .Free_All, .Query_Features, .Query_Info:
+		return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
+	}
+	if g.failed^ { return nil, .Out_Of_Memory }
+	res, err := g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
+	if err == .Mode_Not_Implemented && (mode == .Alloc_Non_Zeroed || mode == .Resize_Non_Zeroed) {
+		fb: runtime.Allocator_Mode = .Alloc if mode == .Alloc_Non_Zeroed else .Resize
+		res, err = g.inner.procedure(g.inner.data, fb, size, alignment, old_ptr, old_size, loc)
+	}
+	if err != nil { g.failed^ = true }
+	return res, err
+}
+
+@(private = "file")
+seq_needs_skip :: #force_inline proc "contextless" (in_lexical, has_skip, seen_term: bool, ch: ^Ast_Node) -> bool {
+	return seen_term && !in_lexical && has_skip && ch.kind != .Const_Field
+}
+
+@(private = "file")
+repeat_needs_skip :: #force_inline proc "contextless" (in_lexical, has_skip: bool, n: ^Ast_Node) -> bool {
+	return !in_lexical && has_skip && n.max_rep != 0 && n.max_rep != 1 && n.child.kind != .Class && n.child.kind != .Any
+}
+
 // Compiles PEG grammar `src` into an immutable `Program` allocated from `alloc`.
 // On failure, returns `(nil, err, false)`; call `error_destroy(&err, alloc)` to release any dynamic error text.
 @(require_results)
@@ -190,7 +236,7 @@ resolve_node :: proc(c: ^Compiler, n: ^Ast_Node, tmp_rs: ^regex.Scratch, tmp_rs_
 			re, rerr = regex.compile(n.s, .Oniguruma, n.regex_flags, c.out_alloc, c.tmp_alloc, automaton = true, spans = true)
 		} else {
 			// Validate raw pattern standalone first to block paren-escape/syntax injection into the anchor wrapper.
-			_, rerr = regex.compile(n.s, .Oniguruma, n.regex_flags, c.tmp_alloc, c.tmp_alloc, automaton = false)
+			rerr = regex.refusal(n.s, .Oniguruma, n.regex_flags, c.tmp_alloc, c.tmp_alloc)
 			if !c.oom^ && rerr.kind == .None {
 				wb := strings.builder_make(c.tmp_alloc)
 				strings.write_string(&wb, `(?:\G(?:` if sc.uses_behind else `\A(?:`)
@@ -216,10 +262,18 @@ resolve_node :: proc(c: ^Compiler, n: ^Ast_Node, tmp_rs: ^regex.Scratch, tmp_rs_
 			if serr.kind != .None { compile_fail(c, n.offset, "out of memory"); return }
 			tmp_rs^, tmp_rs_init^ = s, true
 		}
-		is_null := sc.has_zero_width
-		if !is_null {
-			empty_match, perr := regex.search(&re, "", 0, nil, tmp_rs, 1000)
-			is_null = empty_match || (perr.kind != .None && perr.kind != .Callout)
+		caps: [2]int
+		empty_match, perr := regex.search(&re, "", 0, caps[:], tmp_rs, 1000)
+		is_null := (empty_match && caps[0] == 0 && caps[1] == 0) || (perr.kind != .None && perr.kind != .Callout)
+		if !is_null && sc.has_zero_width {
+			probes := 2 if sc.uses_behind else 1
+			for off in 0 ..< probes {
+				m, merr := regex.search(&re, "a", off, caps[:], tmp_rs, 1000)
+				if (m && caps[0] == off && caps[1] == off) || (merr.kind != .None && merr.kind != .Callout) {
+					is_null = true
+					break
+				}
+			}
 		}
 		n.id = i32(len(c.regexes))
 		append(&c.regexes, re)
@@ -242,7 +296,9 @@ resolve_node :: proc(c: ^Compiler, n: ^Ast_Node, tmp_rs: ^regex.Scratch, tmp_rs_
 		resolve_node(c, n.child, tmp_rs, tmp_rs_init)
 	case .Seq, .Choice:
 		for ch in n.children { resolve_node(c, ch, tmp_rs, tmp_rs_init) }
-	case .Repeat, .And, .Not, .Obj, .Arr, .Capture, .Coerce:
+	case .Repeat:
+		if n.max_rep != 0 { resolve_node(c, n.child, tmp_rs, tmp_rs_init) }
+	case .And, .Not, .Obj, .Arr, .Capture, .Coerce:
 		resolve_node(c, n.child, tmp_rs, tmp_rs_init)
 	}
 }
@@ -262,7 +318,7 @@ collect_leading_calls :: proc(n: ^Ast_Node, in_lexical, has_skip: bool, skip_rul
 	case .Seq:
 		seen_non_const := false
 		for ch in n.children {
-			if seen_non_const && !in_lexical && has_skip && ch.kind != .Const_Field { add_u16_unique(out, skip_rule) }
+			if seq_needs_skip(in_lexical, has_skip, seen_non_const, ch) { add_u16_unique(out, skip_rule) }
 			collect_leading_calls(ch, in_lexical, has_skip, skip_rule, out)
 			if ch.kind != .Const_Field { seen_non_const = true }
 			if !ch.first.nullable { break }
@@ -275,7 +331,7 @@ collect_leading_calls :: proc(n: ^Ast_Node, in_lexical, has_skip: bool, skip_rul
 		collect_leading_calls(n.child, true, has_skip, skip_rule, out)
 	case .Repeat:
 		if n.max_rep != 0 {
-			if !in_lexical && has_skip && n.child.first.nullable && n.max_rep != 1 { add_u16_unique(out, skip_rule) }
+			if repeat_needs_skip(in_lexical, has_skip, n) && n.child.first.nullable { add_u16_unique(out, skip_rule) }
 			collect_leading_calls(n.child, in_lexical, has_skip, skip_rule, out)
 		}
 	}
@@ -340,6 +396,7 @@ check_empty_loops :: proc(c: ^Compiler, n: ^Ast_Node) {
 	if n == nil || c.has_err { return }
 	#partial switch n.kind {
 	case .Repeat:
+		if n.max_rep == 0 { return }
 		if n.max_rep < 0 && n.child.first.nullable {
 			compile_fail(c, n.offset, "PEG repetition body can match empty string")
 			return
@@ -387,12 +444,12 @@ compute_first :: proc(n: ^Ast_Node, rule_first: []First_Set, classes: []Char_Cla
 		_ = compute_first(n.child, rule_first, classes, regex_null, in_lexical, has_skip, skip_first)
 		fs.nullable = true
 	case .Repeat:
-		cfs := compute_first(n.child, rule_first, classes, regex_null, in_lexical, has_skip, skip_first)
 		if n.max_rep == 0 {
 			fs = First_Set{nullable = true}
 		} else {
+			cfs := compute_first(n.child, rule_first, classes, regex_null, in_lexical, has_skip, skip_first)
 			fs = cfs
-			if !in_lexical && has_skip && cfs.nullable && n.max_rep != 1 { fs.bits = first_or_bits(fs.bits, skip_first.bits) }
+			if repeat_needs_skip(in_lexical, has_skip, n) && cfs.nullable { fs.bits = first_or_bits(fs.bits, skip_first.bits) }
 			if n.min_rep == 0 { fs.nullable = true }
 		}
 	case .Seq:
@@ -401,7 +458,7 @@ compute_first :: proc(n: ^Ast_Node, rule_first: []First_Set, classes: []Char_Cla
 		for ch in n.children {
 			cfs := compute_first(ch, rule_first, classes, regex_null, in_lexical, has_skip, skip_first)
 			if !stopped {
-				if seen_non_const && !in_lexical && has_skip && ch.kind != .Const_Field {
+				if seq_needs_skip(in_lexical, has_skip, seen_non_const, ch) {
 					fs.bits = first_or_bits(fs.bits, skip_first.bits)
 				}
 				fs.bits = first_or_bits(fs.bits, cfs.bits)
@@ -431,7 +488,9 @@ collect_all_calls :: proc(n: ^Ast_Node, out: ^[dynamic]u16) {
 	case .Call: add_u16_unique(out, n.rule_id)
 	case .Seq, .Choice:
 		for ch in n.children { collect_all_calls(ch, out) }
-	case .Repeat, .And, .Not, .Obj, .Arr, .Capture, .Field, .Coerce:
+	case .Repeat:
+		if n.max_rep != 0 { collect_all_calls(n.child, out) }
+	case .And, .Not, .Obj, .Arr, .Capture, .Field, .Coerce:
 		collect_all_calls(n.child, out)
 	}
 }
@@ -493,7 +552,9 @@ analyze_selective_memo :: proc(c: ^Compiler) -> (rule_memo: []bool, has_memo: bo
 			for ch in n.children { mark_choice_callees(ch, rules, calls, rule_memo, has_memo, tmp_alloc, oom) }
 		case .Seq:
 			for ch in n.children { mark_choice_callees(ch, rules, calls, rule_memo, has_memo, tmp_alloc, oom) }
-		case .Repeat, .And, .Not, .Obj, .Arr, .Capture, .Field, .Coerce:
+		case .Repeat:
+			if n.max_rep != 0 { mark_choice_callees(n.child, rules, calls, rule_memo, has_memo, tmp_alloc, oom) }
+		case .And, .Not, .Obj, .Arr, .Capture, .Field, .Coerce:
 			mark_choice_callees(n.child, rules, calls, rule_memo, has_memo, tmp_alloc, oom)
 		}
 	}
@@ -527,18 +588,21 @@ is_optional_field_child :: proc "contextless" (n: ^Ast_Node) -> (inner: ^Ast_Nod
 }
 
 @(private = "file")
-collect_caps_node :: proc(n: ^Ast_Node, in_obj: bool, out: ^[dynamic]Entry_Capture, oom: ^bool) {
+collect_caps_node :: proc(n: ^Ast_Node, in_obj: bool, rules: []Ast_Rule, out: ^[dynamic]Entry_Capture, oom: ^bool) {
 	if n == nil || oom^ { return }
 	#partial switch n.kind {
 	case .Field, .Const_Field:
 		add_cap(out, n.s, n.offset)
-	case .Seq, .Choice:
-		for ch in n.children { collect_caps_node(ch, in_obj, out, oom) }
+	case .Seq:
+		seq_in_obj := in_obj || (.Top_Fields in node_emit_flags(n, rules))
+		for ch in n.children { collect_caps_node(ch, seq_in_obj, rules, out, oom) }
+	case .Choice:
+		for ch in n.children { collect_caps_node(ch, in_obj, rules, out, oom) }
 	case .Repeat:
-		if n.max_rep != 0 { collect_caps_node(n.child, in_obj, out, oom) }
+		if n.max_rep != 0 { collect_caps_node(n.child, in_obj, rules, out, oom) }
 	case .Obj:
 		// Descend only into the entry rule's own top-level `{ ... }`, never into nested objects.
-		if !in_obj { collect_caps_node(n.child, true, out, oom) }
+		if !in_obj { collect_caps_node(n.child, true, rules, out, oom) }
 	}
 }
 
@@ -546,9 +610,8 @@ collect_caps_node :: proc(n: ^Ast_Node, in_obj: bool, out: ^[dynamic]Entry_Captu
 extract_entry_captures :: proc(g: ^Ast_Grammar, out_alloc, tmp_alloc: runtime.Allocator, oom: ^bool) -> []Entry_Capture {
 	entry := g.rules[g.entry_rule]
 	if entry.is_lexical || entry.is_silent { return nil }
-	in_obj := .Top_Fields in node_emit_flags(entry.body, g.rules[:])
 	acc := make([dynamic]Entry_Capture, 0, 8, tmp_alloc)
-	collect_caps_node(entry.body, in_obj, &acc, oom)
+	collect_caps_node(entry.body, false, g.rules[:], &acc, oom)
 	if oom^ || len(acc) == 0 { return nil }
 	res := make([]Entry_Capture, len(acc), out_alloc)
 	if oom^ { return nil }
@@ -822,10 +885,9 @@ emit_node :: proc(c: ^Compiler, n: ^Ast_Node) {
 	case .Capture: emit_capture(c, n, .None)
 	case .Coerce:  emit_capture(c, n.child, n.coerce)
 	case .Seq:
-		need_skip := !c.in_lexical && c.has_skip
 		emitted_consuming := false
 		for ch in n.children {
-			if emitted_consuming && need_skip && ch.kind != .Const_Field { emit_skip(c) }
+			if seq_needs_skip(c.in_lexical, c.has_skip, emitted_consuming, ch) { emit_skip(c) }
 			emit_node(c, ch)
 			if ch.kind != .Const_Field { emitted_consuming = true }
 		}
@@ -833,9 +895,9 @@ emit_node :: proc(c: ^Compiler, n: ^Ast_Node) {
 		emit_choice(c, n.children, .None)
 	case .Repeat:
 		min_c, max_c := int(n.min_rep), int(n.max_rep)
-		// Bare character-class and `.` loops (`[0-9]+`, `[^\s]+`, `.+`) stay contiguous even in `<-` rules.
-		need_skip := !c.in_lexical && c.has_skip && n.child.kind != .Class && n.child.kind != .Any
 		if min_c == 0 && max_c == 0 { return }
+		// Bare character-class and `.` loops (`[0-9]+`, `[^\s]+`, `.+`) stay contiguous even in `<-` rules.
+		need_skip := repeat_needs_skip(c.in_lexical, c.has_skip, n)
 		if min_c == 0 && max_c == 1 {
 			ch_pc := emit_inst(c, Inst{op = .Choice})
 			emit_node(c, n.child)

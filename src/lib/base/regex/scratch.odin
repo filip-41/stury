@@ -1,6 +1,6 @@
 package regex
 
-// Reusable per-search scratch buffers (`Scratch`) and stack-first spill allocator (`Spill_Arena`).
+// Reusable per-search scratch buffers (`Scratch`).
 
 import "core:mem"
 
@@ -20,7 +20,6 @@ Held :: struct {
 	log:    [dynamic]u32, // the pairs first visited on the way through the look-arounds being matched
 	// under counter loops, the visited set's rows and then each loop's counts, or the counting search's layout
 	rows:   [dynamic]int,
-	lazy:   ^Lazy_Cache, // allocated lazily on first lazy-DFA search and freed in `scratch_destroy`
 }
 
 // The matcher's stack and slots. A caller keeps one for its next search, and two searches running at once must not
@@ -58,10 +57,6 @@ scratch_destroy :: proc(scratch: ^Scratch) {
 	delete(h.good)
 	delete(h.log)
 	delete(h.rows)
-	if h.lazy != nil {
-		lazy_cache_destroy(h.lazy)
-		free(h.lazy, gate.inner)
-	}
 	free(gate, gate.inner)
 	scratch^ = {}
 }

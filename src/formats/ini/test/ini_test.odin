@@ -1241,7 +1241,7 @@ regression_edit_comments_globals_cr_and_negzero :: proc(t: ^testing.T) {
 		a_base, _ := tape.member({doc = doc}, tape.ROOT, "a")
 		_, e1 := edit.set_path(ov, {tape.Name("b")}, edit.val_base_ref(a_base))
 		testing.expect_value(tt, e1, nil)
-		_, e2 := edit.set_path(ov, {tape.Name("c")}, edit.val_raw("42"))
+		_, e2 := edit.set_path(ov, {tape.Name("c")}, edit.Edit_Value{kind = .Raw, text = "42"})
 		testing.expect_value(tt, e2, nil)
 	}); ok {
 		defer tape.destroy(&ndoc)
@@ -1503,7 +1503,7 @@ regression_round3_fixes :: proc(t: ^testing.T) {
 	for raw in ([?]string{"1\nc = 3", "1 # evil", "; comment", "# comment"}) {
 		br := raw
 		testkit.expect_edit_refusal(t, ops, "a = 1\nb = 2\n", &br, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document, p: rawptr) {
-			_, serr := edit.set_path(ov, {tape.Name("a")}, edit.val_raw((^string)(p)^))
+			_, serr := edit.set_path(ov, {tape.Name("a")}, edit.Edit_Value{kind = .Raw, text = (^string)(p)^})
 			testing.expect_value(tt, serr, nil)
 		}, .Format_Impossible, .Unspellable_Value)
 	}

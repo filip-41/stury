@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
@@ -134,7 +135,7 @@ integer_spelled :: proc(s: ^Source, r: rules.Rules) -> (string, rules.Rules) {
 	if has_low && low > least && low <= most { out.minimum = whole_text(low, s.a) }
 	if has_high && high < most && high >= least { out.maximum = whole_text(high, s.a) }
 	if r.multiple_of != "" {
-		if p, held := numerator(rules.decimal_of(r.multiple_of)); !held {
+		if p, held := numerator(spell.decimal_parse(r.multiple_of)); !held {
 			odin_refuse(s, "multipleOf")
 		} else if p != 1 {
 			out.multiple_of = whole_text(p, s.a)
@@ -150,7 +151,7 @@ WIDE :: i128(1) << 80
 @(private = "file", optimization_mode = "favor_size")
 whole_bound :: proc "contextless" (text: string, exclusive, up: bool) -> (v: i128, set: bool) {
 	if text == "" { return }
-	d := rules.decimal_of(text)
+	d := spell.decimal_parse(text)
 	nd := len(d.head) + len(d.tail)
 	fraction := false
 	switch {
@@ -174,7 +175,7 @@ whole_bound :: proc "contextless" (text: string, exclusive, up: bool) -> (v: i12
 }
 
 @(private = "file", optimization_mode = "favor_size")
-numerator :: proc "contextless" (d: rules.Decimal) -> (p: i128, held: bool) {
+numerator :: proc "contextless" (d: spell.Decimal) -> (p: i128, held: bool) {
 	nd := len(d.head) + len(d.tail)
 	if d.head == "" || d.neg || d.wide != "" || nd > 20 || d.point > 20 { return 0, false }
 	for c in transmute([]u8)d.head { p = p * 10 + i128(c - '0') }
@@ -201,11 +202,11 @@ whole_text :: proc(v: i128, a: runtime.Allocator) -> string {
 @(private, optimization_mode = "favor_size")
 default_spelled :: proc(s: ^Source, owner, field, field_type: string, at: rules.Node_Index, v: Spelled) {
 	if at == rules.NONE { return }
-	x, has := s.d.nodes[at].default_of.?
-	if !has {
-		if found := odin_target(s, at); found != rules.NONE { x, has = s.d.nodes[found].default_of.? }
+	x := s.d.nodes[at].default_of
+	if x == nil {
+		if found := odin_target(s, at); found != rules.NONE { x = s.d.nodes[found].default_of }
 	}
-	if !has || rules.value_kind(x) == .Null { return }
+	if x == nil || rules.value_kind(x) == .Null { return }
 	value, held := "", false
 	switch {
 	case v.decl >= 0 && s.decls[v.decl].literals != nil:
@@ -294,8 +295,8 @@ f64_holds :: proc(r: rules.Rules) -> bool {
 
 @(private = "file", optimization_mode = "favor_size")
 f64_exact_decimal :: proc "contextless" (text: string) -> bool {
-	if !rules.valid_decimal_text(text) { return false }
-	d := rules.decimal_of(text)
+	if !spell.valid_decimal_text(text) { return false }
+	d := spell.decimal_parse(text)
 	nd := len(d.head) + len(d.tail)
 	k := d.point - i128(nd)
 	if d.wide != "" || d.neg || d.head == "" || nd > 38 || k < -55 || k > 22 { return false }

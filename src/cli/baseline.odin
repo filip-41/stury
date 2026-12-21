@@ -60,6 +60,12 @@ baseline_filter_take :: proc(bf: ^Baseline_Filter, fp: string) -> (suppressed: b
 	return false
 }
 
+@(private = "file")
+exact_i64 :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (v: i64, ok: bool) {
+	n := tape.node_number(doc, at) or_return
+	return i64(n.bits), n.kind == .Int
+}
+
 // Loads a versioned JSON baseline file via stury's JSON engine.
 // When `allow_missing` is true (used by `--update-baseline`), a non-existent file returns `(ok = true, existed = false)`.
 @(private, optimization_mode = "favor_size")
@@ -106,8 +112,8 @@ baseline_load :: proc(
 	if vp != .Found || doc.nodes[vn].kind != .Number {
 		return fail_invalid(stderr_w, path, "missing integer \"version\"")
 	}
-	ver, _, unsigned, vok := tape.number_exact(&doc, vn)
-	if !vok || unsigned || ver != BASELINE_VERSION {
+	ver, vok := exact_i64(&doc, vn)
+	if !vok || ver != BASELINE_VERSION {
 		if stderr_w.procedure != nil {
 			fmt.wprintf(stderr_w, "stury: error: unsupported baseline version in %s (expected %d)\n", path, BASELINE_VERSION)
 		}
@@ -158,8 +164,8 @@ baseline_load :: proc(
 			if doc.nodes[cn].kind != .Number {
 				return fail_invalid(stderr_w, path, "entry \"count\" must be a positive integer")
 			}
-			cv, _, cuns, cok := tape.number_exact(&doc, cn)
-			if !cok || cuns || cv < 1 || cv > i64(max(i32)) {
+			cv, cok := exact_i64(&doc, cn)
+			if !cok || cv < 1 || cv > i64(max(i32)) {
 				return fail_invalid(stderr_w, path, "entry \"count\" must be a positive integer")
 			}
 			entry_count = int(cv)

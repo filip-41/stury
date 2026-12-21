@@ -1,5 +1,7 @@
 package query
 
+import "stury:lib/base/spell"
+
 // RFC 9562 UUID generation (v4 and v7), freestanding_wasm32-safe via `Embed_Host` callbacks.
 
 UUID_V7_MAX_MS :: i64(0xFFFF_FFFF_FFFF)
@@ -19,7 +21,7 @@ uuid_text :: proc(h: ^Heap, random: [16]u8, unix_ms := i64(-1)) -> (res: Value, 
 	id[6] = id[6] & 0x0F | version
 	id[8] = id[8] & 0x3F | 0x80
 	v, out := make_text(h, 36) or_return
-	digits := HEX_DIGITS
+	digits := spell.HEX_LOWER
 	at := 0
 	for b, i in id {
 		if i == 4 || i == 6 || i == 8 || i == 10 {

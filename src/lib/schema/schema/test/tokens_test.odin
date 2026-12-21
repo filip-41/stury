@@ -1,6 +1,7 @@
 // `value_document`: a schema value as a document any format's writer can spell.
 package schema_test
 
+import "core:strings"
 import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
@@ -48,6 +49,15 @@ value_document_respells_decimal_text_in_json_grammar :: proc(t: ^testing.T) {
 	// A number nested in an array that no token can spell refuses the whole value.
 	_, bad := schema.value_document([]rules.Value{[]rules.Value{rules.Number_Text{text = "1e"}}})
 	testing.expect(t, !bad)
+
+	// A >128-byte Number_Text needing normalization must not UAF when aliasing scratch (ASan).
+	long_mid := strings.repeat("234567890_", 14, context.temp_allocator)
+	long_num := strings.concatenate({"1_", long_mid, "1"}, context.temp_allocator)
+	long_doc, long_ok := schema.value_document([]rules.Value{rules.Number_Text{text = long_num}})
+	testing.expect(t, long_ok)
+	defer tape.destroy_document(&long_doc)
+	want_digits, _ := strings.remove_all(long_num, "_", context.temp_allocator)
+	testing.expect_value(t, written(t, &long_doc), strings.concatenate({"[", want_digits, "]"}, context.temp_allocator))
 }
 
 @(test)

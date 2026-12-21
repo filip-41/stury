@@ -454,6 +454,12 @@ markup_unmarshal_f32_double_round_enum_int_escaped_tag_and_using :: proc(t: ^tes
 	f32_got: F32_Doc
 	testing.expect_value(t, xml.unmarshal(transmute([]u8)string("<r><v>1.0000001788139343</v></r>"), &f32_got, allocator = context.temp_allocator), nil)
 	testing.expect_value(t, transmute(u32)f32_got.r.v, transmute(u32)want_f32)
+	when ODIN_ENDIAN == .Little {
+		Le_Doc :: struct { r: struct { a: f64le, b: f32le } }
+		le_got: Le_Doc
+		testing.expect_value(t, xml.unmarshal(transmute([]u8)string("<r><a>1.5</a><b>2.25</b></r>"), &le_got, allocator = context.temp_allocator), nil)
+		testing.expect(t, le_got.r.a == 1.5 && le_got.r.b == 2.25)
+	}
 
 	// 2. `enums = .Int` rejects non-member integers for both scalar enums and `bit_set[Enum]`.
 	Sparse_Enum :: enum u8 {

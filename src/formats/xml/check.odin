@@ -11,7 +11,7 @@ import schema_check "stury:lib/schema/check"
 // Loads lazy DTD entity definitions via `FORMATS[.Xml].text_ext` when needed.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Xml, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	xml_opts: tape.Xml_Options
 	if opts.format != nil {
 		xo, ok := opts.format.(tape.Xml_Options)

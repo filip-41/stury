@@ -59,46 +59,88 @@ for_object_members :: #force_inline proc(
 	return ok
 }
 
-@(private = "file")
-subcheck_apply_target :: #force_inline proc(h: ^Checker, src: $T, rec: i32, owner: ^Record, quiet: bool) -> bool {
+@(private)
+subcheck_apply_target :: #force_inline proc(h: ^Checker, src: $T, rec: i32, owner: ^Record, quiet: bool, step: []tape.Step = nil) -> bool {
 	when T == rules.Node_Ref {
-		return subcheck_node(h, src.doc, src.node, rec, nil, owner, quiet = quiet)
+		return subcheck_node(h, src.doc, src.node, rec, step, owner, quiet = quiet)
 	} else {
-		return subcheck_value(h, src.v, rec, nil, owner, quiet = quiet, depth = src.depth + 1)
+		return subcheck_value(h, src.v, rec, step, owner, quiet = quiet, depth = src.depth + 1)
 	}
 }
 
 @(private = "file")
 eval_pattern_member :: #force_inline proc(h: ^Checker, src: $T, owner: ^Record, ap: ^Apply, emit: bool, key_str: string, child: $V) -> (bool, bool) {
-	ok, matched := true, key_str in ap.named
+	ok, matched := true, key_str in ap.extra.pat.named
 	step := [1]tape.Step{tape.Name(key_str)}
-	for pat in ap.patterns {
+	when T == rules.Node_Ref {
+		target := rules.Node_Ref{doc = src.doc, node = child}
+	} else {
+		target := Value_Target{v = child, depth = src.depth}
+	}
+	for pat in ap.extra.pat.patterns {
 		found, rok := run_regex_search(h, pat.regex, key_str)
 		if !rok { return false, true }
 		if found {
 			matched = true
-			when T == rules.Node_Ref {
-				res := subcheck_node(h, src.doc, child, pat.record, step[:], owner, quiet = h.quiet)
-			} else {
-				res := subcheck_value(h, child, pat.record, step[:], owner, quiet = h.quiet, depth = src.depth + 1)
-			}
-			if !res {
+			if !subcheck_apply_target(h, target, pat.record, owner, h.quiet, step[:]) {
 				ok = false
 				if !emit || h.fatal != .None { return false, true }
 			}
 		}
 	}
-	if !matched && ap.additional >= 0 {
-		when T == rules.Node_Ref {
-			res := subcheck_node(h, src.doc, child, ap.additional, step[:], owner, quiet = h.quiet)
-		} else {
-			res := subcheck_value(h, child, ap.additional, step[:], owner, quiet = h.quiet, depth = src.depth + 1)
-		}
-		if !res {
+	if !matched && ap.extra.pat.additional >= 0 {
+		if !subcheck_apply_target(h, target, ap.extra.pat.additional, owner, h.quiet, step[:]) {
 			return false, !emit || h.fatal != .None
 		}
 	}
 	return ok, false
+}
+
+@(private = "file")
+record_reports_value_dups :: proc "contextless" (plan: ^Plan, rec_idx: i32, depth := 0) -> bool {
+	if depth > 8 || rec_idx < 0 || int(rec_idx) >= len(plan.records) { return false }
+	r := &plan.records[rec_idx]
+	if .Held not_in r.flags {
+		return r.rule_set == 0 || .Object in plan.leaves[r.rule_set - 1].kinds
+	}
+	for &ap in plan.uses[r.meta].applies {
+		#partial switch ap.kind {
+		case .Own, .Ref:
+			if record_reports_value_dups(plan, ap.record, depth + 1) { return true }
+		case .All:
+			for sub in ap.extra.arms {
+				if record_reports_value_dups(plan, sub, depth + 1) { return true }
+			}
+		case .Patterns, .Names, .Unevaluated_Properties:
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+lookup_val_member :: proc(row: rules.Value, name: string, dups: tape.Duplicates) -> (val: rules.Value, found: bool) {
+	#partial switch x in row {
+	case []rules.Member_Value:
+		if dups == .First || dups == .Group {
+			for m in x {
+				if m.key == name { return m.value, true }
+			}
+			return nil, false
+		}
+		for i := len(x) - 1; i >= 0; i -= 1 {
+			if x[i].key == name { return x[i].value, true }
+		}
+	case rules.Node_Ref:
+		if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) || x.doc.nodes[x.node].kind != .Object {
+			return nil, false
+		}
+		vn, p := tape.member(tape.Reader{doc = x.doc}, x.node, name, dups)
+		if p == .Found {
+			return rules.Node_Ref{doc = x.doc, node = vn}, true
+		}
+	}
+	return nil, false
 }
 
 @(private)
@@ -108,27 +150,48 @@ eval_apply :: proc(h: ^Checker, src: $T, owner: ^Record, ap: ^Apply, at: u64, em
 		k := src.doc.nodes[src.node].kind
 		is_obj, is_arr := k == .Object, k == .Array
 	} else {
+		assert(dups_reported != nil)
 		vk := rules.value_kind(src.v)
 		is_obj, is_arr := vk == .Object, vk == .Array
 	}
 	switch ap.kind {
 	case .Own:
 		when !IS_DOC {
-			if is_obj {
+			saved_skip := h.tracker_dups.skip_val_dups
+			if is_obj && !h.quiet {
+				if dups_reported^ { h.tracker_dups.skip_val_dups = true }
 				own_rec := &h.plan.records[ap.record]
 				if own_rec.rule_set == 0 || .Object in h.plan.leaves[own_rec.rule_set - 1].kinds {
 					dups_reported^ = true
 				}
 			}
+			res := subcheck_apply_target(h, src, ap.record, owner, h.quiet)
+			h.tracker_dups.skip_val_dups = saved_skip
+			return res
+		} else {
+			return subcheck_apply_target(h, src, ap.record, owner, h.quiet)
 		}
-		return subcheck_apply_target(h, src, ap.record, owner, h.quiet)
 	case .Ref:
 		return subcheck_apply_target(h, src, ap.record, owner, h.quiet)
 	case .All:
 		ok := true
-		for rec in ap.arms {
+		for rec in ap.extra.arms {
 			if !charge_step_one(h) { return false }
-			if !subcheck_apply_target(h, src, rec, owner, h.quiet) {
+			when !IS_DOC {
+				saved_skip := h.tracker_dups.skip_val_dups
+				if is_obj && !h.quiet {
+					if dups_reported^ {
+						h.tracker_dups.skip_val_dups = true
+					} else if record_reports_value_dups(h.plan, rec) {
+						dups_reported^ = true
+					}
+				}
+				rec_ok := subcheck_apply_target(h, src, rec, owner, h.quiet)
+				h.tracker_dups.skip_val_dups = saved_skip
+			} else {
+				rec_ok := subcheck_apply_target(h, src, rec, owner, h.quiet)
+			}
+			if !rec_ok {
 				ok = false
 				if !emit || h.fatal != .None { return false }
 			}
@@ -137,13 +200,13 @@ eval_apply :: proc(h: ^Checker, src: $T, owner: ^Record, ap: ^Apply, at: u64, em
 	case .Any, .One:
 		is_one := ap.kind == .One
 		hits := 0
-		for rec in ap.arms {
+		for rec in ap.extra.arms {
 			if !charge_step_one(h) { return false }
 			if subcheck_apply_target(h, src, rec, owner, true) {
 				hits += 1
 				if !is_one { return true }
-				if hits > 1 && !emit {
-					record_first_failure(h, .Many_Arms, at, "oneOf", "", owner)
+				if hits > 1 {
+					emit_or_first(h, .Many_Arms, at, "oneOf", "", owner)
 					return false
 				}
 			}
@@ -156,15 +219,17 @@ eval_apply :: proc(h: ^Checker, src: $T, owner: ^Record, ap: ^Apply, at: u64, em
 			switch h.choice_mode {
 			case .Default:
 			case .All_Arms:
-				for rec in ap.arms {
+				emit_or_first(h, kind, at, kw, "", owner)
+				if h.fatal != .None { return false }
+				for rec in ap.extra.arms {
+					if !charge_step_one(h) { return false }
 					subcheck_apply_target(h, src, rec, owner, false)
 					if h.fatal != .None { return false }
 				}
-				emit_or_first(h, kind, at, kw, "", owner)
 				return false
 			case .Best_Match:
-				if h.sink != nil && len(ap.arms) > 0 && len(ap.arms) <= BEST_MATCH_MAX_ARMS {
-					emit_best_match(h, ap.arms, at, kw, owner, src, proc(ch: ^Checker, c: T, rec: i32, ow: ^Record) {
+				if h.sink != nil && len(ap.extra.arms) > 0 && len(ap.extra.arms) <= BEST_MATCH_MAX_ARMS {
+					emit_best_match(h, ap.extra.arms, at, kw, owner, src, proc(ch: ^Checker, c: T, rec: i32, ow: ^Record) {
 						_ = subcheck_apply_target(ch, c, rec, ow, false)
 					})
 					return false
@@ -182,15 +247,15 @@ eval_apply :: proc(h: ^Checker, src: $T, owner: ^Record, ap: ^Apply, at: u64, em
 		}
 		return true
 	case .If:
-		cond_ok := subcheck_apply_target(h, src, ap.test, owner, true)
+		cond_ok := subcheck_apply_target(h, src, ap.extra.cond.test, owner, true)
 		if h.fatal != .None { return false }
-		branch := ap.then_rec if cond_ok else ap.else_rec
+		branch := ap.extra.cond.then_rec if cond_ok else ap.extra.cond.else_rec
 		return true if branch < 0 else subcheck_apply_target(h, src, branch, owner, h.quiet)
 	case .Dependent:
 		if !is_obj { return true }
 		when !IS_DOC { members := src.v.([]rules.Member_Value) }
 		ok := true
-		for dep in ap.dependents {
+		for dep in ap.extra.dependents {
 			when IS_DOC {
 				has_key := object_has_key(h, src.doc, src.node, dep.name)
 			} else {
@@ -228,6 +293,8 @@ eval_apply :: proc(h: ^Checker, src: $T, owner: ^Record, ap: ^Apply, at: u64, em
 		}
 	case .Contains:
 		if !is_arr { return true }
+		min_c, max_c := ap.extra.contains.min, ap.extra.contains.max
+		if min_c == 0 && max_c == max(u64) { return true }
 		hits := u64(0)
 		when IS_DOC {
 			r := tape.Reader{doc = src.doc}
@@ -245,7 +312,7 @@ eval_apply :: proc(h: ^Checker, src: $T, owner: ^Record, ap: ^Apply, at: u64, em
 					if subcheck_node(h, src.doc, ch, ap.record, nil, owner, quiet = true) { hits += 1 }
 					if h.fatal != .None { return false }
 					// No further element changes which of the errors below are emitted.
-					if hits >= ap.min_contains && (ap.max_contains == max(u64) || hits > ap.max_contains) { break }
+					if hits >= min_c && (max_c == max(u64) || hits > max_c) { break }
 				}
 			}
 		} else {
@@ -253,16 +320,16 @@ eval_apply :: proc(h: ^Checker, src: $T, owner: ^Record, ap: ^Apply, at: u64, em
 				if !charge_step_one(h) { return false }
 				if subcheck_value(h, elem, ap.record, nil, owner, quiet = true, depth = src.depth + 1) { hits += 1 }
 				if h.fatal != .None { return false }
-				if hits >= ap.min_contains && (ap.max_contains == max(u64) || hits > ap.max_contains) { break }
+				if hits >= min_c && (max_c == max(u64) || hits > max_c) { break }
 			}
 		}
 		ok := true
-		if hits < ap.min_contains {
-			emit_or_first(h, .Too_Few, at, "minContains" if ap.min_contains > 1 else "contains", "", owner)
+		if hits < min_c {
+			emit_or_first(h, .Too_Few, at, "minContains" if min_c > 1 else "contains", "", owner)
 			ok = false
 			if !emit { return false }
 		}
-		if hits > ap.max_contains {
+		if hits > max_c {
 			emit_or_first(h, .Too_Many, at, "maxContains", "", owner)
 			ok = false
 		}
@@ -295,22 +362,17 @@ eval_apply :: proc(h: ^Checker, src: $T, owner: ^Record, ap: ^Apply, at: u64, em
 		emit_or_first(h, .Not_A_Member, at, "const" if ap.kind == .Const else "enum", "", owner)
 		return false
 	case .Unevaluated_Properties:
-		if !is_obj { return true }
-		when IS_DOC {
-			return eval_unevaluated_properties(h, src.doc, src.node, owner, ap, emit)
-		} else {
-			return eval_value_unevaluated_properties(h, src, owner, ap, emit, dups_reported)
-		}
+		return true if !is_obj else eval_unevaluated_properties(h, src, owner, ap, emit, dups_reported)
 	case .Unevaluated_Items:
 		return true if !is_arr else eval_unevaluated_items(h, src, owner, ap, emit)
 	}
 	return true
 }
 
-@(private)
+@(private = "file")
 BEST_MATCH_MAX_ARMS :: 64
 
-@(private)
+@(private = "file")
 Branch_Score :: struct {
 	root_kind_fail: bool,
 	err_count:      int,
@@ -319,7 +381,7 @@ Branch_Score :: struct {
 	sum_rel_depth:  int,
 }
 
-@(private)
+@(private = "file")
 score_branch_entries :: proc "contextless" (entries: []Check_Error, base_depth: int) -> Branch_Score {
 	if len(entries) == 0 {
 		return {root_kind_fail = true, err_count = max(int)}
@@ -340,7 +402,7 @@ score_branch_entries :: proc "contextless" (entries: []Check_Error, base_depth: 
 	return sc
 }
 
-@(private)
+@(private = "file")
 branch_score_better :: proc "contextless" (cand, best: Branch_Score) -> bool {
 	if cand.root_kind_fail != best.root_kind_fail { return !cand.root_kind_fail }
 	if cand.err_count != best.err_count { return cand.err_count < best.err_count }
@@ -349,7 +411,7 @@ branch_score_better :: proc "contextless" (cand, best: Branch_Score) -> bool {
 	return cand.sum_rel_depth > best.sum_rel_depth
 }
 
-@(private)
+@(private = "file")
 format_branch_label :: proc(buf: []u8, idx: int) -> string {
 	if idx < 0 { return "" }
 	n := copy(buf, "branch ")
@@ -357,7 +419,7 @@ format_branch_label :: proc(buf: []u8, idx: int) -> string {
 	return string(buf[:n + len(num)])
 }
 
-@(private, cold)
+@(private = "file", cold)
 emit_best_match :: proc(
 	h: ^Checker,
 	arms: []i32,
@@ -420,7 +482,7 @@ object_has_key :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, 
 	return p == .Found
 }
 
-@(private)
+@(private = "file")
 check_unique_items :: #force_no_inline proc(h: ^Checker, src: $S, owner: ^Record, at: u64) -> bool #no_bounds_check {
 	IS_DOC :: S == rules.Node_Ref
 	when IS_DOC {
@@ -437,7 +499,7 @@ check_unique_items :: #force_no_inline proc(h: ^Checker, src: $S, owner: ^Record
 				tape.destroy_children(&it0)
 				return true
 			}
-			slots: [64]u32
+			slots: [64]u8
 			items: [32]string = ---
 			n := 0
 			fast_ok := true
@@ -454,7 +516,7 @@ check_unique_items :: #force_no_inline proc(h: ^Checker, src: $S, owner: ^Record
 				for {
 					slot := slots[hv]
 					if slot == 0 {
-						slots[hv] = u32(n + 1)
+						slots[hv] = u8(n + 1)
 						items[n] = s
 						n += 1
 						break
@@ -480,10 +542,7 @@ check_unique_items :: #force_no_inline proc(h: ^Checker, src: $S, owner: ^Record
 	}
 	if cnt <= 1 { return true }
 	// `heads` maps a value hash to the newest item with it, and each item links to the previous one with the same hash.
-	Item :: struct {
-		node: tape.Node_Index,
-		prev: int,
-	}
+	Item :: struct { node: tape.Node_Index, prev: int } when IS_DOC else int
 	items, ierr := make([]Item, cnt, h.scratch)
 	if ierr != nil {
 		h.fatal = .No_Memory
@@ -506,7 +565,7 @@ check_unique_items :: #force_no_inline proc(h: ^Checker, src: $S, owner: ^Record
 		if p != .Found { return true }
 	}
 	for n := 0; n < cnt; n += 1 {
-		ch: tape.Node_Index
+		when IS_DOC { ch: tape.Node_Index }
 		val: rules.Value
 		when IS_DOC {
 			cp: tape.Presence
@@ -523,24 +582,35 @@ check_unique_items :: #force_no_inline proc(h: ^Checker, src: $S, owner: ^Record
 			return false
 		}
 		head := heads[hv]
-		for i := head; i > 0; i = items[i - 1].prev {
-			if !charge_step_one(h) { return false }
-			when IS_DOC {
-				prev_val := rules.Value(rules.Node_Ref{doc = doc, node = items[i - 1].node})
-			} else {
-				prev_val := src[i - 1]
+		when IS_DOC {
+			for i := head; i > 0; i = items[i - 1].prev {
+				if !charge_step_one(h) { return false }
+				eq, eerr := rules.value_equal(val, rules.Value(rules.Node_Ref{doc = doc, node = items[i - 1].node}), h.dups, h.scratch)
+				if eerr != nil {
+					h.fatal = .No_Memory
+					return false
+				}
+				if eq {
+					emit_or_first(h, .Not_Unique, at, "uniqueItems", "", owner)
+					return false
+				}
 			}
-			eq, eerr := rules.value_equal(val, prev_val, h.dups, h.scratch)
-			if eerr != nil {
-				h.fatal = .No_Memory
-				return false
+			items[n] = {ch, head}
+		} else {
+			for i := head; i > 0; i = items[i - 1] {
+				if !charge_step_one(h) { return false }
+				eq, eerr := rules.value_equal(val, src[i - 1], h.dups, h.scratch)
+				if eerr != nil {
+					h.fatal = .No_Memory
+					return false
+				}
+				if eq {
+					emit_or_first(h, .Not_Unique, at, "uniqueItems", "", owner)
+					return false
+				}
 			}
-			if eq {
-				emit_or_first(h, .Not_Unique, at, "uniqueItems", "", owner)
-				return false
-			}
+			items[n] = head
 		}
-		items[n] = {ch, head}
 		if _, merr := map_insert(&heads, hv, n + 1); merr != nil {
 			h.fatal = .No_Memory
 			return false
@@ -549,7 +619,7 @@ check_unique_items :: #force_no_inline proc(h: ^Checker, src: $S, owner: ^Record
 	return true
 }
 
-@(private, cold)
+@(private = "file", cold)
 check_key_constraints :: #force_no_inline proc(h: ^Checker, src: $S, keys: []rules.Key_Constraint, owner: ^Record, at: u64, emit: bool) -> bool #no_bounds_check {
 	IS_DOC :: S == rules.Node_Ref
 	when IS_DOC {
@@ -603,6 +673,10 @@ check_key_constraints :: #force_no_inline proc(h: ^Checker, src: $S, keys: []rul
 	for kc in keys {
 		klen := len(kc.members)
 		if klen == 0 { continue }
+		if n_elems > max(int) / klen {
+			h.fatal = .Exceeded
+			return false
+		}
 		row_vals, rverr := make([]Val_Slot, n_elems * klen, h.scratch)
 		if rverr != nil {
 			h.fatal = .No_Memory
@@ -701,7 +775,11 @@ check_key_constraints :: #force_no_inline proc(h: ^Checker, src: $S, keys: []rul
 					}
 				}
 				detail, detail_owned := format_dup_key_detail(h, src, kc, row_vals[base:base + klen])
-				emit_dup_key_error(h, dup_at, kw, detail, owner, row_idx, kc.members[0] if klen == 1 else "")
+				if h.fatal == .None {
+					extra := [2]tape.Step{tape.Index(row_idx), tape.Name(kc.members[0] if klen == 1 else "")}
+					extra_n := 2 if klen == 1 else 1
+					emit_or_first(h, .Not_Unique, dup_at, kw, detail, owner, extra_inst = extra[:extra_n])
+				}
 				if detail_owned { delete(detail, h.scratch) }
 				all_ok = false
 				break
@@ -729,15 +807,18 @@ format_dup_key_detail :: #force_no_inline proc(h: ^Checker, src: $S, kc: rules.K
 		if j > 0 {
 			if _, err := strings.write_string(&sb, ", "); err != nil {
 				strings.builder_destroy(&sb)
+				h.fatal = .No_Memory
 				return "", false
 			}
 		}
 		if _, err := strings.write_string(&sb, mname); err != nil {
 			strings.builder_destroy(&sb)
+			h.fatal = .No_Memory
 			return "", false
 		}
 		if _, err := strings.write_byte(&sb, '='); err != nil {
 			strings.builder_destroy(&sb)
+			h.fatal = .No_Memory
 			return "", false
 		}
 		val_text := ""
@@ -767,6 +848,7 @@ format_dup_key_detail :: #force_no_inline proc(h: ^Checker, src: $S, kc: rules.K
 				t, owned, ok := doc_token_text(x.doc, tok, h.scratch)
 				if !ok {
 					strings.builder_destroy(&sb)
+					h.fatal = .No_Memory
 					return "", false
 				}
 				val_text, val_owned = t, owned
@@ -776,32 +858,9 @@ format_dup_key_detail :: #force_no_inline proc(h: ^Checker, src: $S, kc: rules.K
 		if val_owned { delete(val_text, h.scratch) }
 		if werr != nil {
 			strings.builder_destroy(&sb)
+			h.fatal = .No_Memory
 			return "", false
 		}
 	}
 	return strings.to_string(sb), true
-}
-
-@(private = "file", cold)
-emit_dup_key_error :: #force_no_inline proc(h: ^Checker, at: u64, kw, expected: string, owner: ^Record, row_idx: int, col_name: string) {
-	if h.quiet { return }
-	target: ^Sink = h.sink if h.sink != nil else nil
-	if target == nil && h.first_recorded { return }
-	inst_steps := make([dynamic]tape.Step, h.scratch)
-	kw_steps := make([dynamic]tape.Step, h.scratch)
-	defer {
-		delete(inst_steps)
-		delete(kw_steps)
-	}
-	ok := append_current_instance_path(h, &inst_steps, owner) &&
-		append_steps(h, &inst_steps, tape.Index(row_idx)) &&
-		(col_name == "" || append_steps(h, &inst_steps, tape.Name(col_name))) &&
-		append_current_keyword_path(h, &kw_steps, owner) &&
-		append_steps(h, &kw_steps, tape.Name(kw))
-	if !ok {
-		h.fatal = .No_Memory
-		if target != nil { target.oom = true }
-		return
-	}
-	emit_check_error_steps(h, target, .Not_Unique, at, kw, expected, inst_steps[:], kw_steps[:], h.buffering_choice)
 }

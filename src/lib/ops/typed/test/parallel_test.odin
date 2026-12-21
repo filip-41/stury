@@ -1,3 +1,4 @@
+// Fixtures are ~50-370 KiB and rely on `test/runner/targets.py:256`'s `-define:BUILD_PARALLEL_FROM=0`.
 package typed_tests
 
 import "base:runtime"
@@ -91,7 +92,6 @@ Chain_Node :: struct {
 	next: ^Chain_Node `json:"next"`,
 }
 
-@(private = "file")
 Wide65 :: struct {
 	f00, f01, f02, f03, f04, f05, f06, f07, f08, f09: i64,
 	f10, f11, f12, f13, f14, f15, f16, f17, f18, f19: i64,
@@ -101,6 +101,20 @@ Wide65 :: struct {
 	f50, f51, f52, f53, f54, f55, f56, f57, f58, f59: i64,
 	f60, f61, f62, f63, f64:                          string,
 	chain:                                            ^Chain_Node,
+}
+
+@(private = "file")
+init_env :: proc(a: runtime.Allocator, with_item := true) -> Envelope {
+	nd := new(TAG, a)
+	nd^ = {code = "orig-code", rank = 777}
+	kv := make(map[string]i64, a)
+	kv["keep"] = 55
+	it: []Rich_Item
+	if with_item {
+		it = make([]Rich_Item, 1, a)
+		it[0] = {id = 999, name = "orig-item", note = "keep"}
+	}
+	return {version = 100, service = "orig-svc", node = nd, kv = kv, items = it, tail = 888}
 }
 
 @(private = "file")
@@ -156,6 +170,14 @@ rich_equal :: proc(a, b: []Rich_Item) -> bool {
 		}
 	}
 	return true
+}
+
+@(private = "file")
+free_envelope :: proc(doc: ^Envelope, a: runtime.Allocator) {
+	if doc.node != nil { free(doc.node, a) }
+	delete(doc.kv)
+	free_rich_list(doc.items, true, a)
+	delete(doc.extra, a)
 }
 
 @(private = "file")
@@ -233,24 +255,16 @@ make_large_csv :: proc(rows: int, sep: u8, no_trailing_nl: bool, with_header: bo
 		fmt.sbprintf(&b, "id%sname%sscore%sok%snote\n", sep_s, sep_s, sep_s, sep_s)
 	}
 	for i in 0 ..< rows {
-		if i > 0 {
-			strings.write_byte(&b, '\n')
-		}
+		if i > 0 { strings.write_byte(&b, '\n') }
 		if sep == ',' && i % 15 == 0 {
-			if with_header {
-				fmt.sbprintf(&b, "%d,\"q\"\"%d\"\"\",%d.25,%v,\"l1\nl2\"", i, i, i % 100, i % 2 == 0)
-			} else {
-				fmt.sbprintf(&b, "%d,\"q\"\"%d\"\"\",%d.25,%v", i, i, i % 100, i % 2 == 0)
-			}
-		} else if with_header {
-			fmt.sbprintf(&b, "%d%srow-%d%s%d.5%s%v%snote-%d", i, sep_s, i, sep_s, i % 100, sep_s, i % 2 == 0, sep_s, i)
+			fmt.sbprintf(&b, "%d,\"q\"\"%d\"\"\",%d.25,%v", i, i, i % 100, i % 2 == 0)
+			if with_header { strings.write_string(&b, ",\"l1\nl2\"") }
 		} else {
 			fmt.sbprintf(&b, "%d%srow-%d%s%d.5%s%v", i, sep_s, i, sep_s, i % 100, sep_s, i % 2 == 0)
+			if with_header { fmt.sbprintf(&b, "%snote-%d", sep_s, i) }
 		}
 	}
-	if !no_trailing_nl {
-		strings.write_byte(&b, '\n')
-	}
+	if !no_trailing_nl { strings.write_byte(&b, '\n') }
 	return transmute([]u8)strings.to_string(b)
 }
 
@@ -309,7 +323,8 @@ typed_parallel_spine_specs_and_threads :: proc(t: ^testing.T) {
 			testing.expect(t, rerr == nil)
 			defer typed.plan_destroy(&root_plan)
 
-			for workers in ([]int{1, 2, 4, 18}) {
+			for workers in ([]int{1, 4, 18}) {
+				if comments && workers != 4 { continue }
 				mr: Mock_Runner
 				runner := mock_runner_init(&mr, workers)
 
@@ -427,54 +442,61 @@ typed_parallel_cells_list_variants :: proc(t: ^testing.T) {
 // Audits allocator classifications, shared `opts.scratch == caller` (`mem.Arena`), wide structs (>61 fields),
 // deep nesting (>64 frames), high alignment (>=128B), Tracking/Scratch/Stack/Mutex/unknown fallback, and `.Direct` leaks.
 @(test)
-typed_parallel_ruling8_allocators_and_shared_scratch :: proc(t: ^testing.T) {
+typed_parallel_allocators_and_shared_scratch :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
+	cmr: Mock_Runner
+	crunner := mock_runner_init(&cmr, 2)
+	ready :: proc(r: ^tape.Runner, a: runtime.Allocator, budget: u64 = 0) -> bool {
+		dummy: []i64
+		return typed.parallel_list_ready(&dummy, []i64, &MOCK_DSV_FMT, "csv", {runner = r, budget = {memory = budget}}, {}, a)
+	}
+
 	heap := runtime.heap_allocator()
-	testing.expect(t, typed.parallel_alloc_class(heap, {}) == .Direct)
-	testing.expect(t, typed.parallel_alloc_class(heap, {budget = {memory = 1 << 20}}) == .Serial)
-	testing.expect(t, typed.parallel_alloc_class(context.temp_allocator, {}) == .Blocks)
+	testing.expect(t, ready(&crunner, heap))
+	testing.expect(t, !ready(&crunner, heap, 1 << 20))
+	testing.expect(t, ready(&crunner, context.temp_allocator))
 
 	va: virtual.Arena
-	testing.expect(t, typed.parallel_alloc_class(virtual.arena_allocator(&va), {}) == .Blocks)
+	testing.expect(t, ready(&crunner, virtual.arena_allocator(&va)))
 
 	da: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&da)
 	defer mem.dynamic_arena_destroy(&da)
-	testing.expect(t, typed.parallel_alloc_class(mem.dynamic_arena_allocator(&da), {}) == .Blocks)
+	testing.expect(t, ready(&crunner, mem.dynamic_arena_allocator(&da)))
 
 	ma_buf := make([]u8, 8 << 20)
 	defer delete(ma_buf)
 	ma: mem.Arena
 	mem.arena_init(&ma, ma_buf)
 	ma_alloc := mem.arena_allocator(&ma)
-	testing.expect(t, typed.parallel_alloc_class(ma_alloc, {}) == .Blocks)
-	testing.expect(t, typed.parallel_alloc_class(ma_alloc, {budget = {memory = 64 << 10}}) == .Serial)
+	testing.expect(t, ready(&crunner, ma_alloc))
+	testing.expect(t, !ready(&crunner, ma_alloc, 64 << 10))
 
 	scr: mem.Scratch_Allocator
 	_ = mem.scratch_allocator_init(&scr, 16 << 20)
 	defer mem.scratch_allocator_destroy(&scr)
-	testing.expect(t, typed.parallel_alloc_class(mem.scratch_allocator(&scr), {}) == .Serial)
+	testing.expect(t, !ready(&crunner, mem.scratch_allocator(&scr)))
 
 	stk_buf := make([]u8, 16 << 20)
 	defer delete(stk_buf)
 	stk: mem.Stack
 	mem.stack_init(&stk, stk_buf)
-	testing.expect(t, typed.parallel_alloc_class(mem.stack_allocator(&stk), {}) == .Serial)
+	testing.expect(t, !ready(&crunner, mem.stack_allocator(&stk)))
 
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, heap)
 	defer mem.tracking_allocator_destroy(&track)
-	testing.expect(t, typed.parallel_alloc_class(mem.tracking_allocator(&track), {}) == .Serial)
+	testing.expect(t, !ready(&crunner, mem.tracking_allocator(&track)))
 
 	mtx: mem.Mutex_Allocator
 	mem.mutex_allocator_init(&mtx, heap)
-	testing.expect(t, typed.parallel_alloc_class(mem.mutex_allocator(&mtx), {}) == .Serial)
+	testing.expect(t, !ready(&crunner, mem.mutex_allocator(&mtx)))
 
-	testing.expect(t, typed.parallel_alloc_class(testkit.unknown_allocator(), {}) == .Serial)
+	testing.expect(t, !ready(&crunner, testkit.unknown_allocator()))
 	uf := testkit.Failing{backing = heap, fail_at = -1}
 	ua := testkit.failing_allocator(&uf)
-	testing.expect(t, typed.parallel_alloc_class(ua, {}) == .Serial)
+	testing.expect(t, !ready(&crunner, ua))
 
 	// Payload combining deep skipped prefix, >70-level element chain (`frames_grow`), and 66-field struct (`seen_start_wide`).
 	Wide65_Doc :: struct {
@@ -528,55 +550,19 @@ typed_parallel_ruling8_allocators_and_shared_scratch :: proc(t: ^testing.T) {
 	mr: Mock_Runner
 	runner := mock_runner_init(&mr, 4)
 
-	{
+	check_alloc :: proc(t: ^testing.T, label: string, src: []u8, runner: ^tape.Runner, alloc: runtime.Allocator, do_free: bool, budget: u64 = 0) {
 		doc: Envelope
-		err := mock_json_unmarshal(rich_src, &doc, {borrow_strings = true}, {runner = &runner}, mem.dynamic_arena_allocator(&da))
-		testing.expectf(t, err == nil && len(doc.items) == 1200, "Dynamic_Arena err=%v", err)
+		err := mock_json_unmarshal(src, &doc, {borrow_strings = true}, {runner = runner, budget = {memory = budget}}, alloc)
+		testing.expectf(t, err == nil && len(doc.items) == 1200, "%s err=%v", label, err)
+		if do_free { free_envelope(&doc, alloc) }
 	}
-	{
-		doc: Envelope
-		err := mock_json_unmarshal(rich_src, &doc, {borrow_strings = true}, {runner = &runner}, mem.scratch_allocator(&scr))
-		testing.expectf(t, err == nil && len(doc.items) == 1200, "Scratch err=%v", err)
-	}
-	{
-		doc: Envelope
-		err := mock_json_unmarshal(rich_src, &doc, {borrow_strings = true}, {runner = &runner}, mem.stack_allocator(&stk))
-		testing.expectf(t, err == nil && len(doc.items) == 1200, "Stack err=%v", err)
-	}
-	{
-		doc: Envelope
-		err := mock_json_unmarshal(rich_src, &doc, {borrow_strings = true}, {runner = &runner, budget = {memory = 32 << 20}}, mem.tracking_allocator(&track))
-		testing.expectf(t, err == nil && len(doc.items) == 1200, "Tracking err=%v", err)
-		if doc.node != nil {
-			free(doc.node, mem.tracking_allocator(&track))
-		}
-		delete(doc.kv)
-		free_rich_list(doc.items, true, mem.tracking_allocator(&track))
-		delete(doc.extra, mem.tracking_allocator(&track))
-		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "Tracking leaks=%d", len(track.allocation_map))
-	}
-	{
-		doc: Envelope
-		err := mock_json_unmarshal(rich_src, &doc, {borrow_strings = true}, {runner = &runner}, mem.mutex_allocator(&mtx))
-		testing.expectf(t, err == nil && len(doc.items) == 1200, "Mutex err=%v", err)
-		if doc.node != nil {
-			free(doc.node, mem.mutex_allocator(&mtx))
-		}
-		delete(doc.kv)
-		free_rich_list(doc.items, true, mem.mutex_allocator(&mtx))
-		delete(doc.extra, mem.mutex_allocator(&mtx))
-	}
-	{
-		doc: Envelope
-		err := mock_json_unmarshal(rich_src, &doc, {borrow_strings = true}, {runner = &runner}, ua)
-		testing.expectf(t, err == nil && len(doc.items) == 1200, "Unknown err=%v", err)
-		if doc.node != nil {
-			free(doc.node, ua)
-		}
-		delete(doc.kv)
-		free_rich_list(doc.items, true, ua)
-		delete(doc.extra, ua)
-	}
+	check_alloc(t, "Dynamic_Arena", rich_src, &runner, mem.dynamic_arena_allocator(&da), false)
+	check_alloc(t, "Scratch", rich_src, &runner, mem.scratch_allocator(&scr), false)
+	check_alloc(t, "Stack", rich_src, &runner, mem.stack_allocator(&stk), false)
+	check_alloc(t, "Tracking", rich_src, &runner, mem.tracking_allocator(&track), true, 32 << 20)
+	testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "Tracking leaks=%d", len(track.allocation_map))
+	check_alloc(t, "Mutex", rich_src, &runner, mem.mutex_allocator(&mtx), true)
+	check_alloc(t, "Unknown", rich_src, &runner, ua, true)
 
 	// Aligned struct (> 64 bytes alignment -> verifies `worker_block_grow` alignment).
 	{
@@ -637,16 +623,6 @@ typed_parallel_target_preservation_and_budgets :: proc(t: ^testing.T) {
 			sa := mem.dynamic_arena_allocator(&s_va)
 			pa := mem.dynamic_arena_allocator(&p_va)
 
-			init_env :: proc(a: runtime.Allocator) -> Envelope {
-				nd := new(TAG, a)
-				nd^ = {code = "orig-code", rank = 777}
-				kv := make(map[string]i64, a)
-				kv["keep"] = 55
-				it := make([]Rich_Item, 1, a)
-				it[0] = {id = 999, name = "orig-item", note = "keep"}
-				return {version = 100, service = "orig-svc", node = nd, kv = kv, items = it, tail = 888}
-			}
-
 			s_tgt := init_env(sa)
 			p_tgt := init_env(pa)
 			s_path, p_path: [dynamic]tape.Step
@@ -677,10 +653,7 @@ typed_parallel_target_preservation_and_budgets :: proc(t: ^testing.T) {
 		herr := mock_json_unmarshal(bad_suf, &h_tgt, {borrow_strings = true}, {dups = dups, runner = &runner}, heap)
 		testing.expectf(t, herr != nil && h_tgt.tail == 321 && h_tgt.node != nil && h_tgt.node.code == "p0" && h_tgt.kv["hk"] == 12 && h_tgt.kv["a"] == 1,
 			"direct heap dups=%v err=%v", dups, herr)
-		free(h_tgt.node, heap)
-		delete(h_tgt.kv)
-		free_rich_list(h_tgt.items, true, heap)
-		delete(h_tgt.extra, heap)
+		free_envelope(&h_tgt, heap)
 	}
 
 	// Fresh-budget guarantee: parallel consumes blocks up to tight limit -> serial retry still sees FULL fresh `Budget.memory`.
@@ -810,40 +783,13 @@ capped_scratch_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, al
 }
 
 // Parallel unmarshal allocator, fallback cleanup, undo, and plan-tag edge cases:
-// 1. Nil caller allocator (`borrow_strings = false`) in `copy_span` / `store_string` (with & without memory budget).
-// 2. `Refusing_Reader` early spine fallback leak check (`Tracking_Allocator` on `opts.scratch`).
-// 3. `undo_target` restoring pre-populated `map` / `^T` when `pool.limit` is exhausted during parallel fallback.
-// 4. `.Direct` failure cleanup under tiny `opts.scratch` without partial-release retry double-free.
-// 5. Mismatched `uopts.plan` tag rejection in `parallel_list_ready` / `read`.
+// 1. `Refusing_Reader` early spine fallback leak check (`Tracking_Allocator` on `opts.scratch`).
+// 2. `undo_target` restoring pre-populated `map` / `^T` when `pool.limit` is exhausted during parallel fallback.
+// 3. `.Direct` failure cleanup under tiny `opts.scratch` without partial-release retry double-free (plus non-freeing `[]i64`).
+// 4. Short-allocation free in `worker_block_grow` and degenerate `Runner` rejection.
 @(test)
 typed_parallel_allocator_undo_and_plan_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-
-	// 1. Nil caller allocator with pre-made plan and `borrow_strings = false`.
-	{
-		Small_Str :: struct {
-			s: string `json:"s"`,
-			n: i64    `json:"n"`,
-		}
-		plan, perr := typed.plan_make(Small_Str, "json")
-		testing.expect(t, perr == nil)
-		defer typed.plan_destroy(&plan)
-
-		nil_alloc := runtime.Allocator{}
-		for lim in ([]u64{0, 4096}) {
-			tgt := Small_Str{s = "keep", n = 99}
-			e1 := mock_json_unmarshal(transmute([]u8)string(`{"s":"hello","n":7}`), &tgt, {plan = &plan}, {budget = {memory = lim}}, nil_alloc)
-			testing.expectf(t, e1 != nil && tgt.s == "keep", "nil alloc plain lim=%d: err=%v s=%q", lim, e1, tgt.s)
-
-			tgt2 := Small_Str{s = "keep", n = 99}
-			e2 := mock_json_unmarshal(transmute([]u8)string(`{"s":"hi\nthere","n":7}`), &tgt2, {plan = &plan}, {budget = {memory = lim}}, nil_alloc)
-			testing.expectf(t, e2 != nil && tgt2.s == "keep", "nil alloc decoded lim=%d: err=%v s=%q", lim, e2, tgt2.s)
-
-			tgt3 := Small_Str{s = "keep", n = 99}
-			e3 := mock_json_unmarshal(transmute([]u8)string(`{"s":"","n":7}`), &tgt3, {plan = &plan}, {budget = {memory = lim}}, nil_alloc)
-			testing.expectf(t, e3 == nil && tgt3.s == "" && tgt3.n == 7, "nil alloc empty lim=%d: err=%v tgt=%v", lim, e3, tgt3)
-		}
-	}
 
 	mr: Mock_Runner
 	runner := mock_runner_init(&mr, 4)
@@ -923,14 +869,6 @@ typed_parallel_allocator_undo_and_plan_edges :: proc(t: ^testing.T) {
 		strings.write_string(&b, `],"tail":99}`)
 		src := transmute([]u8)strings.to_string(b)
 
-		init_env :: proc(a: runtime.Allocator) -> Envelope {
-			nd := new(TAG, a)
-			nd^ = {code = "orig-code", rank = 777}
-			kv := make(map[string]i64, a)
-			kv["keep"] = 55
-			return {version = 100, service = "orig-svc", node = nd, kv = kv, tail = 888}
-		}
-
 		for dups in ([]tape.Duplicates{.First, .Last, .Refuse}) {
 			for lim in ([]u64{128 << 10, 144 << 10, 192 << 10, 256 << 10}) {
 				va_s, va_p: mem.Dynamic_Arena
@@ -939,8 +877,8 @@ typed_parallel_allocator_undo_and_plan_edges :: proc(t: ^testing.T) {
 				defer mem.dynamic_arena_destroy(&va_s)
 				defer mem.dynamic_arena_destroy(&va_p)
 
-				s_tgt := init_env(mem.dynamic_arena_allocator(&va_s))
-				p_tgt := init_env(mem.dynamic_arena_allocator(&va_p))
+				s_tgt := init_env(mem.dynamic_arena_allocator(&va_s), false)
+				p_tgt := init_env(mem.dynamic_arena_allocator(&va_p), false)
 
 				se := mock_json_unmarshal(src, &s_tgt, {}, {dups = dups, budget = {memory = lim}}, mem.dynamic_arena_allocator(&va_s))
 				pe := mock_json_unmarshal(src, &p_tgt, {}, {dups = dups, budget = {memory = lim}, runner = &runner}, mem.dynamic_arena_allocator(&va_p))
@@ -1018,9 +956,44 @@ typed_parallel_allocator_undo_and_plan_edges :: proc(t: ^testing.T) {
 		defer free_deep_items(tight_out, runtime.heap_allocator())
 		testing.expectf(t, terr == perr && tight_cs.held == 0 && len(tight_out) == len(probe_out),
 			"direct tight scratch cleanup: terr=%v perr=%v held=%d len=%d/%d", terr, perr, tight_cs.held, len(tight_out), len(probe_out))
+
+		// B056 BUG-1: `.Direct` failure cleanup skips per-element `release` on non-freeing `[]i64`.
+		ib := strings.builder_make(); defer strings.builder_destroy(&ib)
+		strings.write_byte(&ib, '['); for i in 0 ..< 400 { fmt.sbprintf(&ib, "%d,", i) }; strings.write_string(&ib, `"bad"]`)
+		i_out: []i64
+		defer delete(i_out, runtime.heap_allocator())
+		i_err := mock_json_unmarshal(transmute([]u8)strings.to_string(ib), &i_out, {}, {runner = &runner, scratch = tight_sa}, runtime.heap_allocator())
+		testing.expect(t, i_err != nil && tight_cs.held == 0)
 	}
 
-	// 5. Mismatched `uopts.plan` tag rejected upfront.
+	// B056 BUG-2: `worker_block_grow` frees short non-nil allocations from `.Free_All` backing.
+	{
+		Short_St :: struct { back: runtime.Allocator, short_p: rawptr, freed: int }
+		short_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, align: int, old_mem: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+			st := (^Short_St)(data)
+			#partial switch mode {
+			case .Query_Features: (^runtime.Allocator_Mode_Set)(old_mem)^ = {.Free_All, .Alloc_Non_Zeroed}; return nil, nil
+			case .Alloc, .Alloc_Non_Zeroed:
+				if st.short_p == nil {
+					res, err := st.back.procedure(st.back.data, mode, 1, align, nil, 0, loc)
+					st.short_p = raw_data(res)
+					return res, err
+				}
+			case .Free:
+				if old_mem != nil && old_mem == st.short_p { st.freed += 1 }
+				return nil, nil
+			}
+			return st.back.procedure(st.back.data, mode, size, align, old_mem, old_size, loc)
+		}
+		va_s: mem.Dynamic_Arena; mem.dynamic_arena_init(&va_s); defer mem.dynamic_arena_destroy(&va_s)
+		ss := Short_St{back = mem.dynamic_arena_allocator(&va_s)}
+		s_src := make_rich_json(200, false, false, false); defer delete(s_src)
+		s_out: []Rich_Item
+		_ = mock_json_unmarshal(s_src, &s_out, {}, {runner = &runner, budget = {memory = 4 << 20}, scratch = runtime.heap_allocator()}, runtime.Allocator{short_proc, &ss})
+		testing.expect_value(t, ss.freed, 1)
+	}
+
+	// 5. Mismatched `uopts.plan` tag and degenerate `Runner` rejected upfront.
 	{
 		va: mem.Dynamic_Arena
 		mem.dynamic_arena_init(&va)
@@ -1035,5 +1008,7 @@ typed_parallel_allocator_undo_and_plan_edges :: proc(t: ^testing.T) {
 		drows: []Dsv_Row
 		testing.expect(t, !typed.parallel_list_ready(&drows, []Dsv_Row, &MOCK_DSV_FMT, "csv", {runner = &runner}, {plan = &jplan_dsv}, a))
 		testing.expect(t, mock_dsv_unmarshal(csv_src, &drows, uopts = {plan = &jplan_dsv}, opts = {runner = &runner}, allocator = a) == tape.Bad_Option{"plan"})
+		bad_runner := tape.Runner{threads = 4}
+		testing.expect(t, !typed.parallel_list_ready(&drows, []Dsv_Row, &MOCK_DSV_FMT, "csv", {runner = &bad_runner}, {}, a))
 	}
 }

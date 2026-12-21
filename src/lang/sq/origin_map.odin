@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/encoding"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -233,9 +234,9 @@ osb_emit_hex_escape :: proc(b: ^Origin_Span_Builder, esc_start, hex_pos, raw_hi:
 	if hex_pos + u64(digits) > raw_hi { return 0, false }
 	cp := parse_hex_run(src, int(hex_pos), digits) or_return
 	next = hex_pos + u64(digits)
-	if allow_surrogate && cp >= 0xD800 && cp <= 0xDBFF && next + 6 <= raw_hi && src[next] == '\\' && src[next + 1] == 'u' {
-		if lo_cp, lok := parse_hex_run(src, int(next + 2), 4); lok && lo_cp >= 0xDC00 && lo_cp <= 0xDFFF {
-			cp = 0x10000 + ((cp - 0xD800) << 10) + (lo_cp - 0xDC00)
+	if allow_surrogate && spell.high_surrogate(cp) && next + 6 <= raw_hi && src[next] == '\\' && src[next + 1] == 'u' {
+		if lo_cp, lok := parse_hex_run(src, int(next + 2), 4); lok && spell.low_surrogate(lo_cp) {
+			cp = u32(spell.surrogate_pair(cp, lo_cp))
 			next += 6
 		}
 	}
@@ -600,12 +601,6 @@ scan_xml_spans :: proc(b: ^Origin_Span_Builder, raw_lo, raw_hi: u64, is_attr: bo
 	return !b.oom
 }
 
-@(private = "file", rodata)
-HTML_C1_REMAP := [32]u16 {
-	0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0,
-	0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178,
-}
-
 // Scans one HTML5 span `(sp_lo, sp_n, mode)` into `b`, matching `formats/html/refs.odin`.
 @(private = "file")
 scan_html_piece :: proc(b: ^Origin_Span_Builder, sp_lo: u64, sp_n: u32, mode: u8) {
@@ -650,7 +645,7 @@ scan_html_piece :: proc(b: ^Origin_Span_Builder, sp_lo: u64, sp_n: u32, mode: u8
 					case code == 0, code > 0x10FFFF, code >= 0xD800 && code <= 0xDFFF:
 						code = 0xFFFD
 					case code >= 0x80 && code <= 0x9F:
-						if rem := HTML_C1_REMAP[code - 0x80]; rem != 0 { code = u32(rem) }
+						if rem := encoding.WIN1252_C1[code - 0x80]; rem != 0 { code = u32(rem) }
 					}
 					osb_emit_fixed(b, sp_lo + u64(i), sp_lo + u64(q), u64(codepoint_utf8_len(code)))
 					i = q

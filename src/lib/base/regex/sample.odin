@@ -3,6 +3,7 @@ package regex
 import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/spell"
 
 // The most bytes a sampled text may grow to.
 @(private = "file")
@@ -14,12 +15,8 @@ CHOICES :: 128
 
 // A number of the splitmix64 generator below `n` (above 0), advancing `state`.
 @(private = "file", require_results)
-random_below :: proc "contextless" (state: ^u64, n: int) -> int {
-	state^ += 0x9e3779b97f4a7c15
-	z := state^
-	z = (z ~ (z >> 30)) * 0xbf58476d1ce4e5b9
-	z = (z ~ (z >> 27)) * 0x94d049bb133111eb
-	return int((z ~ (z >> 31)) % u64(max(n, 1)))
+random_below :: #force_inline proc "contextless" (state: ^u64, n: int) -> int {
+	return spell.splitmix_below(state, n)
 }
 
 @(private = "file")
@@ -179,13 +176,12 @@ class_rune :: #force_no_inline proc(s: ^Sampler, cls: ^Class) -> (rune, bool) {
 	for g in cls.ranges {
 		add_ends(cls, &choices, &n, g[0], g[1], cls.negated)
 	}
-	SPAN :: 1 << RANGE_SPAN_BITS - 1
 	for it in cls.props {
 		t := TABLE_WORD if int(it.table) == TABLE_CLASS_WORD else int(it.table)
-		if t < 0 || t + 1 >= len(PROPERTY_TABLES) { continue }
+		if t + 1 >= len(PROPERTY_TABLES) { continue }
 		for e in PROPERTY_RANGES[PROPERTY_TABLES[t]:PROPERTY_TABLES[t + 1]] {
 			lo := rune(e >> RANGE_SPAN_BITS)
-			add_ends(cls, &choices, &n, lo, lo + rune(e & SPAN), cls.negated != it.neg)
+			add_ends(cls, &choices, &n, lo, lo + rune(e & RANGE_SPAN_MASK), cls.negated != it.neg)
 			if n >= CHOICES { break }
 		}
 	}

@@ -54,6 +54,15 @@ dtd_elements_occurrences_choices_mixed_and_recursion :: proc(t: ^testing.T) {
 		bad_json = {`{"node":{"label":"root","node":[{"node":[]}]}}`},
 		arrays_schema = true,
 	}})
+
+	// P2-7: 50-element chain compiles cleanly under default depth limit (128).
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	for i in 0 ..< 50 { fmt.sbprintf(&sb, "<!ELEMENT e%d (e%d)>\n", i, i + 1) }
+	strings.write_string(&sb, "<!ELEMENT e50 (#PCDATA)>\n")
+	cc := must_compile_dtd(t, strings.to_string(sb))
+	defer destroy(cc)
+	testing.expect(t, cc.description.root >= 0)
 }
 
 @(test)
@@ -121,6 +130,7 @@ dtd_parameter_entity_security_cycles_and_errors :: proc(t: ^testing.T) {
 		{src = `<!ELEMENT r (a, b | c)><!ELEMENT a EMPTY><!ELEMENT b EMPTY><!ELEMENT c EMPTY>`, want = .Syntax},
 		{src = `<!ELEMENT r (missing)>`, want = .Unresolved_Ref, want_name = "missing"},
 		{src = `<!-- bad -- comment --><!ELEMENT r EMPTY>`, want = .Syntax},
+		{src = `<!ENTITY % e ""><!ELEMENT r (%e;%e;%e;%e;) EMPTY>`, opts = {budget = {steps = 2}}, want = .Budget_Exceeded},
 	})
 }
 
@@ -156,31 +166,30 @@ dtd_empty_any_choices_and_syntax_edges :: proc(t: ^testing.T) {
 		{
 			dtd = `<!ELEMENT doc (br, img, box)><!ELEMENT br EMPTY><!ELEMENT img EMPTY><!ATTLIST img src CDATA #REQUIRED><!ELEMENT box ANY><!ATTLIST box id ID #REQUIRED>`,
 			ok_xml = {`<doc><br/><img src="a.png"/><box id="b1"><extra>123</extra></box></doc>`, `<doc><br/><img src="a.png"/><box id="b1"/></doc>`},
-			bad_xml = {`<doc><br/><img/><box id="b1"/></doc>`, `<doc><br/><img src="a.png"/><box><extra>1</extra></box></doc>`},
+			bad_xml = {`<doc><br/><img/><box id="b1"/></doc>`, `<doc><br/><img src="a.png"/><box><extra>1</extra></box></doc>`, `<doc><br/><img src="a.png"/><box id="b1"/><box id="b2"/></doc>`},
 		},
 		{
 			dtd = `<!ELEMENT r EMPTY><!ATTLIST r v CDATA #FIXED "&#65;&#x42;">`,
 			ok_xml = {`<r v="AB"/>`},
 			bad_xml = {`<r v="CD"/>`},
 		},
+		{
+			dtd = "<!ENTITY g \"hi\"><!ENTITY % d \"pe\"><!ELEMENT r EMPTY><!ATTLIST r a CDATA #FIXED \"x&#9;y&g;%d;\" b NMTOKENS #FIXED \"  p\tq  \">",
+			ok_xml = {`<r a="x&#9;yhi%d;" b="p q"/>`},
+			bad_xml = {`<r a="x yhi%d;" b="p q"/>`},
+		},
+		{
+			dtd = `<!NOTATION png SYSTEM "image/png"><!ENTITY logo SYSTEM "logo.png" NDATA png><!ELEMENT r EMPTY><!ATTLIST r fmt NOTATION (png) "png" img ENTITY #FIXED "logo">`,
+			ok_xml = {`<r fmt="png" img="logo"/>`},
+			bad_xml = {`<r fmt="gif" img="logo"/>`},
+		},
+		{
+			dtd = `<!ELEMENT title (#PCDATA)><!ELEMENT catalog (title)>`,
+			ok_xml = {`<catalog><title>x</title></catalog>`},
+		},
 	})
 
-	// Wide ATTLIST (>8 attrs) promotes to hash-set dedup while preserving XML 1.0 §3.3 first-declaration-wins.
-	sb := strings.builder_make()
-	defer strings.builder_destroy(&sb)
-	strings.write_string(&sb, "<!ELEMENT wide EMPTY>\n<!ATTLIST wide\n")
-	for i in 0 ..< 16 { fmt.sbprintf(&sb, "  a%d CDATA #IMPLIED\n", i) }
-	strings.write_string(&sb, "  a0 CDATA #REQUIRED\n  a12 CDATA #REQUIRED\n>\n")
-	cw := must_compile_dtd(t, strings.to_string(sb))
-	defer destroy(cw)
-	wide_idx, has_wide := rules.find_root(&cw.description, "wide")
-	testing.expect(t, has_wide)
-	attr_oidx, has_attrs := rules.node_attributes(&cw.description.nodes[wide_idx])
-	testing.expect(t, has_attrs)
-	testing.expect_value(t, len(cw.description.objects[attr_oidx].members), 16)
-	expect_xml(t, cw, `<wide/>`, true)
-
-	// Syntax / No_Schema / character ref / step-budget errors.
+	// Syntax / No_Schema / character ref / step-budget / XML 1.0 VC errors.
 	expect_dtd_errors(t, []Compile_Err_Case{
 		{src = `<!DOCTYPE root [ <!ELEMENT root EMPTY>`, want = .Syntax},
 		{src = `<!ELEMENT r EMPTY><!ATTLIST r a CDATA "&foo" b CDATA "ok">`, want = .Syntax},
@@ -189,8 +198,31 @@ dtd_empty_any_choices_and_syntax_edges :: proc(t: ^testing.T) {
 		{src = `<!ELEMENT r EMPTY><!ATTLIST r v CDATA "&#+65;">`, want = .Syntax},
 		{src = `<!ELEMENT r EMPTY><!ATTLIST r v CDATA "&#0;">`, want = .Syntax},
 		{src = `<!ELEMENT r EMPTY><!ATTLIST r v CDATA "&#x110000;">`, want = .Syntax},
+		{src = `<!ELEMENT r EMPTY><!ATTLIST r v CDATA "&#1;">`, want = .Syntax},
+		{src = `<!ELEMENT r EMPTY><!ATTLIST r v CDATA "&#xFFFE;">`, want = .Syntax},
 		{src = `<!ELEMENT r EMPTY><!ATTLIST r a1 CDATA #IMPLIED a2 CDATA #IMPLIED a3 CDATA #IMPLIED a4 CDATA #IMPLIED a5 CDATA #IMPLIED>`, opts = {budget = {steps = 3}}, want = .Budget_Exceeded},
 		{src = `<!ELEMENT r EMPTY><!ATTLIST r k (a|b|c|d|e|f) #IMPLIED>`, opts = {budget = {steps = 4}}, want = .Budget_Exceeded},
+		{src = `<!ENTITY % q '"unterm'><!ELEMENT r EMPTY><!ATTLIST r a CDATA %q;>`, want = .Syntax},
+		{src = `<!ENTITY ext SYSTEM "http://e"><!ELEMENT r EMPTY><!ATTLIST r a CDATA "&ext;">`, want = .Syntax},
+		{src = `<!ENTITY e "a&b"><!ELEMENT r EMPTY>`, want = .Syntax},
+		{src = `<!ENTITY x SYSTEM "x.png" NDATA missing><!ELEMENT r EMPTY>`, want = .Unresolved_Ref},
+		{src = `<!ELEMENT r EMPTY><!ATTLIST r f NOTATION (gif) #IMPLIED>`, want = .Unresolved_Ref},
+		{src = `<!ELEMENT r EMPTY><!ATTLIST r id ID "bad">`, want = .Syntax},
+		{src = `<!ELEMENT r EMPTY><!ATTLIST r k (a|b) "c">`, want = .Syntax},
+		{src = `<!ELEMENT r EMPTY><!ATTLIST r n NMTOKEN "a b">`, want = .Syntax},
+		{src = `<!ELEMENT r EMPTY><!ATTLIST r e ENTITY "missing">`, want = .Syntax},
+		{src = `<!DOCTYPEr [<!ELEMENT r EMPTY>]>`, want = .Syntax},
+		{src = `<!DOCTYPE r SYSTEM"a.dtd" [<!ELEMENT r EMPTY>]>`, want = .Syntax},
+		{src = `<!DOCTYPE r PUBLIC"p""s" [<!ELEMENT r EMPTY>]>`, want = .Syntax},
+		{src = `<!ELEMENT r EMPTY><!ATTLIST r aCDATA #IMPLIED>`, want = .Syntax},
+		{src = `<!NOTATION nSYSTEM "s"><!ELEMENT r EMPTY>`, want = .Syntax},
+		{src = `<!NOTATION n SYSTEM "s"><!ENTITY e SYSTEM "x"NDATA n><!ELEMENT r EMPTY>`, want = .Syntax},
+		{src = "<!ELEMENT r EMPTY> \x01", want = .Syntax},
+		{src = "<!ELEMENT r EMPTY> \xef\xbf\xbe", want = .Syntax},
+		{src = "<!ELEMENT r EMPTY> \xff", want = .Syntax},
+		{src = `<!ELEMENT r (#PCDATA|a|a)*><!ELEMENT a EMPTY>`, want = .Syntax},
+		{src = `<!ELEMENT r EMPTY><!ATTLIST r k (a|a) #IMPLIED>`, want = .Syntax},
+		{src = `<![INCLUDE[<!DOCTYPE r [<!ELEMENT r EMPTY>]>]]>`, want = .Syntax},
 	})
 }
 

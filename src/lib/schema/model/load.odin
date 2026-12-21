@@ -1,4 +1,4 @@
-// Document and value loading (`load_document`, `load_value`), scratch scope, budgets, extractors, and leaf decoding.
+// Document loading (`load_document`), scratch scope, budgets, extractors, and leaf decoding.
 // Handles markup attributes/`#text`/`.Group`, DSV headers/inference, CBOR tags/bytes, >128-field structs, and rollback on error.
 package model
 
@@ -11,7 +11,7 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
-Load_Opts :: struct { dups: tape.Duplicates, budget: tape.Budget, format: tape.Format_Options, scratch: runtime.Allocator, validators: ^Validator_Registry }
+Load_Opts :: struct { dups: tape.Duplicates, budget: tape.Budget, format: tape.Format_Options, scratch: runtime.Allocator }
 
 @(private)
 resolve_dups :: proc "contextless" (dups: tape.Duplicates, format: ^tape.Format) -> (tape.Duplicates, bool) {
@@ -24,14 +24,14 @@ resolve_dups :: proc "contextless" (dups: tape.Duplicates, format: ^tape.Format)
 }
 
 @(private)
-Scratch_Scope :: struct { rb: hook.Read_Budget, local_mb: hook.Memory_Budget, arena: mem.Dynamic_Arena, spill: hook.Spill_Arena, has_arena: bool, out, scratch: runtime.Allocator }
+Scratch_Scope :: struct { rb: hook.Read_Budget, arena: mem.Dynamic_Arena, spill: hook.Spill_Arena, has_arena: bool, out, scratch: runtime.Allocator }
 
 @(private)
 scratch_begin :: proc(sc: ^Scratch_Scope, opts: Load_Opts, allocator: runtime.Allocator) {
 	if opts.scratch.procedure == mem.arena_allocator_proc && opts.budget.memory == 0 { sc.out, sc.scratch = allocator, opts.scratch; return }
 	t_opts := tape.Options{budget = opts.budget, scratch = opts.scratch}
-	sc.out = hook.read_budget(&sc.rb, t_opts, allocator)
-	scr_backing := hook.scratch(t_opts, sc.out, &sc.local_mb)
+	scr_backing: runtime.Allocator
+	sc.out, scr_backing = hook.read_budget(&sc.rb, t_opts, allocator)
 	block_sz := 4 * 1024
 	if opts.budget.memory > 0 && opts.budget.memory < u64(block_sz) { block_sz = max(int(opts.budget.memory / 2), 256) }
 	mem.dynamic_arena_init(&sc.arena, scr_backing, scr_backing, block_size = block_sz)
@@ -51,7 +51,7 @@ scratch_end :: proc(sc: ^Scratch_Scope) { if sc.has_arena { mem.dynamic_arena_de
 @(private)
 oob_oom_error :: proc "contextless" (refused: bool) -> Error { return tape.Error(tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}) if refused else runtime.Allocator_Error.Out_Of_Memory }
 @(private)
-scratch_oom_error :: proc "contextless" (sc: ^Scratch_Scope) -> Error { return oob_oom_error(sc.rb.main.refused || sc.rb.scratch.refused || sc.local_mb.refused) }
+scratch_oom_error :: proc "contextless" (sc: ^Scratch_Scope) -> Error { return oob_oom_error(sc.rb.main.refused || sc.rb.scratch.refused) }
 
 @(private)
 map_build_fault :: proc(berr: tape.Error, sink: ^Sink) -> Error {
@@ -73,35 +73,22 @@ push_oom :: #force_inline proc(oom: ^bool, s: ^[dynamic]$T, x: T) -> bool {
 load_document :: proc(m: ^Model($T), doc: ^tape.Document, out: ^T, sink: ^Sink = nil, opts := Load_Opts{}, allocator := context.allocator) -> Error {
 	if m == nil || doc == nil || out == nil || len(doc.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "document"}} }
 	if doc.partial != nil { return Model_Error{kind = .Unsupported, want = {text = "partial"}} }
-	return load_value_raw(&m.plan, m.judging, rules.Node_Ref{doc, tape.ROOT}, rawptr(out), type_info_of(T), sink, opts, allocator)
-}
-
-@(require_results)
-load_value :: proc(m: ^Model($T), v: rules.Value, out: ^T, sink: ^Sink = nil, opts := Load_Opts{}, allocator := context.allocator) -> Error {
-	if m == nil || out == nil { return Model_Error{kind = .Bad_Option, want = {text = "target"}} }
-	return load_value_raw(&m.plan, m.judging, v, rawptr(out), type_info_of(T), sink, opts, allocator)
-}
-
-@(private, require_results)
-load_value_raw :: proc(plan: ^Type_Plan, judging: ^Applied, v: rules.Value, out: rawptr, ti: ^runtime.Type_Info, sink: ^Sink, opts: Load_Opts, allocator: runtime.Allocator) -> Error {
-	if plan == nil || out == nil || len(plan.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "target"}} }
-	fmt: ^tape.Format; if ref, is_ref := v.(rules.Node_Ref); is_ref && ref.doc != nil { fmt = ref.doc.format }
-	policy, ok := resolve_dups(opts.dups, fmt); if !ok { return Model_Error{kind = .Bad_Option, want = {text = "dups"}} }
-	sc: Scratch_Scope; sp := (^Scratch_Scope)(rawptr(&sc)); scratch_begin(sp, opts, allocator); defer scratch_end(sp)
-	room: [SCRATCH_ROOM]u8 = ---; scratch_room(sp, room[:])
-	return load_value_scoped_raw(plan, judging, v, out, ti, sink, opts, policy, sp, allocator)
+	policy, ok := resolve_dups(opts.dups, doc.format); if !ok { return Model_Error{kind = .Bad_Option, want = {text = "dups"}} }
+	sc: Scratch_Scope; scratch_begin(&sc, opts, allocator); defer scratch_end(&sc)
+	room: [SCRATCH_ROOM]u8 = ---; scratch_room(&sc, room[:])
+	return load_value_scoped_raw(&m.plan, m.judging, rules.Node_Ref{doc, tape.ROOT}, rawptr(out), type_info_of(T), sink, opts, policy, &sc, allocator)
 }
 
 @(private)
-load_value_scoped_raw :: proc(plan: ^Type_Plan, judging: ^Applied, v: rules.Value, out: rawptr, ti: ^runtime.Type_Info, sink: ^Sink, opts: Load_Opts, policy: tape.Duplicates, sc: ^Scratch_Scope, caller_out: runtime.Allocator, keys_once := false) -> Error {
+load_value_scoped_raw :: proc(plan: ^Type_Plan, judging: ^Applied, v: rules.Value, out: rawptr, ti: ^runtime.Type_Info, sink: ^Sink, opts: Load_Opts, policy: tape.Duplicates, sc: ^Scratch_Scope, caller_out: runtime.Allocator, keys_once := false, pctx: ^Partial_Doc_Ctx = nil) -> Error {
 	if plan == nil || out == nil || len(plan.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "target"}} }
 	mem.zero(out, ti.size)
 	from := len(sink.entries) if sink != nil else 0
-	l, lerr := loader_make(plan, judging, policy, opts.budget, sink, sc.out, sc.scratch, validators = opts.validators)
+	l, lerr := loader_make(plan, judging, policy, opts.budget, sink, sc.out, sc.scratch)
 	if lerr != nil { return scratch_oom_error(sc) }
 	defer loader_cleanup(&l)
-	l.keys_once = keys_once
-	decode_loop(&l, plan.root, v, out, nil, nil)
+	l.keys_once, l.partial = keys_once, pctx
+	if pctx != nil { decode_loop_mode(&l, plan.root, v, out, true) } else { decode_loop(&l, plan.root, v, out) }
 	if sink != nil { order_sink(sink, from) }
 	if err := loader_result_err(&l, sc); err != nil { free_value(out, ti, sc.out); return err }
 	if opts.budget.memory > 0 { rebind_allocators(out, ti, sc.out, caller_out) }
@@ -165,7 +152,7 @@ check_count_leaf :: proc(plan: ^Type_Plan, rule_idx: i32, n: u64, members: bool,
 // Loader state and cross-format value extractors
 @(private)
 Loader :: struct {
-	plan: ^Type_Plan, judging: ^Applied, validators: ^Validator_Registry, policy: tape.Duplicates, sink: ^Sink, first: Model_Error,
+	plan: ^Type_Plan, judging: ^Applied, policy: tape.Duplicates, sink: ^Sink, first: Model_Error,
 	oom, silent: bool, secret_depth: int, fail_count: u64, budget: Budget_Tracker, steps: [dynamic]tape.Step,
 	rep: Report, re_scratch: regex.Scratch, allocator, scratch: runtime.Allocator,
 	// The allocator of the value the load writes, which `allocator` is when no custom or probe swaps in `scratch`.
@@ -183,6 +170,8 @@ Loader :: struct {
 	keys_once: bool,
 	// Partial-load context (`nil` for full loads): open container spine, trailing dangling key, and root `Fields_Set` capture.
 	partial: ^Partial_Doc_Ctx,
+	// Reusable visited bitset and frontier stack for `reads_attributes` (bounded to O(len(plan.nodes))).
+	attr_seen: []u64, attr_stack: [dynamic]i32,
 }
 
 @(private)
@@ -195,29 +184,18 @@ Partial_Doc_Ctx :: struct {
 	root_complete_alloc: runtime.Allocator,
 }
 
-// What a union's arm probe saved of the loader to restore when it ends, and whether its last arm failed.
-@(private)
-Probe :: struct { first: Model_Error, sink: ^Sink, allocator: runtime.Allocator, fail_count: u64, frame, steps, secret_depth, observers, entries, texts, seen, cursors: int, depth: u32, silent, failed: bool }
-
-// A union read at a document node, under the rule of the field that holds it.
-@(private)
-Arm_Key :: struct { doc: ^tape.Document, node: tape.Node_Index, union_node, rule_idx: i32 }
-
-@(private)
-NO_ARM :: i32(-1)
-@(private)
-MANY_ARMS :: i32(-2)
-
-@(private)
-loader_make :: proc(plan: ^Type_Plan, judging: ^Applied, policy: tape.Duplicates, budget: tape.Budget, sink: ^Sink, allocator, scratch: runtime.Allocator, validators: ^Validator_Registry = nil) -> (l: Loader, err: runtime.Allocator_Error) {
-	rs, rerr := regex.scratch_make(scratch); if rerr.kind != .None { return {}, .Out_Of_Memory }
-	l = {plan = plan, judging = judging, validators = validators, policy = policy, sink = sink, re_scratch = rs, allocator = allocator, scratch = scratch, out = allocator}
-	budget_init(&l.budget, budget); l.steps.allocator = scratch; l.probes.allocator = scratch; l.arms.allocator = scratch
+loader_make :: proc(plan: ^Type_Plan, judging: ^Applied, policy: tape.Duplicates, budget: tape.Budget, sink: ^Sink, allocator, scratch: runtime.Allocator) -> (l: Loader, err: runtime.Allocator_Error) {
+	rs: regex.Scratch
+	if plan.has_patterns {
+		rerr: regex.Error; rs, rerr = regex.scratch_make(scratch); if rerr.kind != .None { return {}, .Out_Of_Memory }
+	}
+	l = {plan = plan, judging = judging, policy = policy, sink = sink, re_scratch = rs, allocator = allocator, scratch = scratch, out = allocator}
+	budget_init(&l.budget, budget); l.steps.allocator = scratch; l.probes.allocator = scratch; l.arms.allocator = scratch; l.attr_stack.allocator = scratch
 	l.entries.allocator, l.texts.allocator, l.seen.allocator, l.cursors.allocator = scratch, scratch, scratch, scratch; report_init(&l.rep, scratch)
 	return l, nil
 }
 @(private)
-loader_cleanup :: proc(l: ^Loader) { report_destroy(&l.rep); regex.scratch_destroy(&l.re_scratch) }
+loader_cleanup :: proc(l: ^Loader) { report_destroy(&l.rep); if l.plan.has_patterns { regex.scratch_destroy(&l.re_scratch) } }
 @(private)
 loader_stopped :: #force_inline proc "contextless" (l: ^Loader) -> bool { return l.oom || l.budget.exceeded.kind != .None || ((l.sink == nil || l.silent) && l.first.kind != .None) }
 @(private)
@@ -259,14 +237,20 @@ Obj_Entry :: struct { key: string, key_at, val_at: u64, val: rules.Value, cap_on
 @(private)
 entry_at :: proc "contextless" (e: Obj_Entry) -> u64 { return e.val_at if e.cell else value_offset(e.val) }
 
+@(private)
+in_stack_buf :: #force_inline proc "contextless" (s: string, buf: []u8) -> bool {
+	return len(s) > 0 && uintptr(raw_data(s)) >= uintptr(raw_data(buf)) && uintptr(raw_data(s)) < uintptr(raw_data(buf)) + uintptr(len(buf))
+}
+
 // The text of key or value token `tok`: a view of the document's text, or its decoding on `l.texts`.
 @(private)
 token_text :: proc(l: ^Loader, doc: ^tape.Document, tok: tape.Token) -> (string, bool) {
 	buf: [128]u8 = ---
 	s, ok := tape.node_text(doc, tok, buf[:])
-	if ok && (len(s) == 0 || uintptr(raw_data(s)) < uintptr(&buf[0]) || uintptr(raw_data(s)) >= uintptr(&buf[0]) + uintptr(len(buf))) { return s, true }
+	if ok && !in_stack_buf(s, buf[:]) { return s, true }
 	at := len(l.texts)
 	room := len(s) if ok else tape.text_room(doc, tok); if room <= 0 { return "", false }
+	if room > max(int) - at { l.oom = true; return "", false }
 	if resize(&l.texts, at + room) != nil { l.oom = true; return "", false }
 	if ok { copy(l.texts[at:], s) } else if s, ok = tape.node_text(doc, tok, l.texts[at:]); !ok { return "", false }
 	resize(&l.texts, at + len(s))
@@ -309,7 +293,7 @@ extract_object :: proc(l: ^Loader, v: rules.Value) -> (lo: int, ok: bool) {
 			}
 			repeats ||= attributes > 0 && len(l.entries) - lo > attributes
 		} else if attributes > 0 {
-			if n.kind != .Null && !push_oom(&l.oom, &l.entries, Obj_Entry{key = "#text", key_at = n.lo, val = v}) { return lo, false }
+			if n.kind != .Null { repeats = true; if !push_oom(&l.oom, &l.entries, Obj_Entry{key = "#text", key_at = n.lo, val = v}) { return lo, false } }
 		} else { return lo, false }
 	} else if members, is_mem := v.([]rules.Member_Value); is_mem {
 		for m in members { if !push_oom(&l.oom, &l.entries, Obj_Entry{key = m.key, val = m.value}) { return lo, false } }
@@ -365,8 +349,9 @@ open_array :: proc(l: ^Loader, v: rules.Value) -> (ch: tape.Children, n: int, ok
 	ref := v.(rules.Node_Ref) or_else {}; if ref.doc == nil { l.oom = true; return }
 	r := tape.Reader{doc = ref.doc}
 	count, p, lerr := tape.length(r, ref.node, l.scratch)
+	if lerr != nil || p != .Found { l.oom = true; return }
 	c, cp, cerr := tape.children(r, ref.node, l.scratch)
-	if lerr != nil || cerr != nil || p != .Found || cp != .Found { l.oom = true; return }
+	if cerr != nil || cp != .Found { l.oom = true; return }
 	return c, count, true
 }
 

@@ -2,7 +2,6 @@ package html
 
 import "base:intrinsics"
 import "stury:lib/base/kernel"
-import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 
 // Zero-tree, zero-allocation fast-path HTML5 write verifier (`fast_verify_html_tree`).
@@ -226,8 +225,8 @@ fast_verify_html_tree :: #force_no_inline proc(
 		if orig_root == 0 && int(count) == len(orig_doc.nodes) {
 			f_cur, f_end = 0, len(fa)
 		} else if fa[0].node < end_a && fa[len(fa) - 1].node >= orig_root {
-			f_cur = docbuf.facts_from(fa, orig_root)
-			f_end = docbuf.facts_from(fa, end_a)
+			f_cur = tape.facts_from(fa, orig_root)
+			f_end = tape.facts_from(fa, end_a)
 		}
 	}
 

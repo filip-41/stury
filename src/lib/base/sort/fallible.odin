@@ -5,6 +5,7 @@ package base_sort
 
 // Stable bottom-up merge sort over `items` using caller-provided `scratch` (`len(scratch) >= len(items)`),
 // performing zero allocations and aborting immediately on the first non-zero error returned by `less_err`.
+// `scratch` must not overlap `items`; on non-zero error, `items` may be left partially modified.
 @(require_results)
 merge_sort_by :: proc(
 	items: []$T,
@@ -105,10 +106,10 @@ heap_sift_down_by :: proc(
 	}
 	i := idx
 	for {
-		left := i * 2 + 1
-		if left >= n {
+		if i >= n / 2 {
 			break
 		}
+		left := i * 2 + 1
 		best := left
 		right := left + 1
 		if right < n {

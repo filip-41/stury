@@ -114,17 +114,22 @@ piece_track_container_and_nest_of :: proc(t: ^testing.T) {
 piece_begin_window_overflow_and_gap :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
+	// Nil `Pieces` and bad windows must fail before allocating `p.state`.
+	_, _, _, err_nil := hook.piece_begin(nil, hook.Piece_State, nil, nil)
+	testing.expect_value(t, err_nil, tape.Error(tape.Bad_Option{"pieces"}))
+
 	// Overflow guard: `p.from = max(int)` with non-empty `src` must return `Exceeded{.Memory}`, not panic.
 	p_ov := tape.Pieces{from = u64(max(int)), keep = u64(max(int)), allocator = context.allocator}
 	defer tape.destroy(&p_ov)
 	s_ov, text_ov, to_ov, err_ov := hook.piece_begin(&p_ov, hook.Piece_State, nil, []u8{1, 2, 3, 4})
-	testing.expect(t, s_ov == nil && text_ov == nil && to_ov == 0)
+	testing.expect(t, s_ov == nil && p_ov.state == nil && text_ov == nil && to_ov == 0)
 	testing.expect_value(t, err_ov, tape.Error(tape.Exceeded{at = u64(max(int)), kind = .Memory}))
 
 	// Window gap: `p.from > p.keep` returns `Piece_Gap`.
 	p_gap := tape.Pieces{from = 10, keep = 4, at = 8, allocator = context.allocator}
 	defer tape.destroy(&p_gap)
 	_, _, _, err_gap := hook.piece_begin(&p_gap, hook.Piece_State, nil, []u8{1, 2})
+	testing.expect(t, p_gap.state == nil)
 	testing.expect_value(t, err_gap, tape.Error(tape.Piece_Gap{keep = 4, at = 8, from = 10, to = 12}))
 
 	// Valid window with non-zero `from` returns offset-aligned `text` and custom `release` runs on destroy.
@@ -188,10 +193,10 @@ piece_state_and_path_nil_allocator :: proc(t: ^testing.T) {
 	testing.expect_value(t, hook.piece_path(&p, src, &fmt), runtime.Allocator_Error.Out_Of_Memory)
 	testing.expect(t, p.open == nil)
 
-	// Restoring a real allocator succeeds across the `n_opened > 64` heap-`places` path.
+	// Restoring a real allocator migrates `s.steps_buf.allocator` and succeeds across the `n_opened > 64` path.
 	p.allocator = saved_alloc
-	s.steps_buf.allocator = saved_alloc
 	testing.expect_value(t, hook.piece_path(&p, src, &fmt), nil)
+	testing.expect_value(t, s.steps_buf.allocator, saved_alloc)
 	testing.expect_value(t, len(p.open), 70)
 	if len(p.open) == 70 {
 		testing.expect_value(t, p.open[69], tape.Step(tape.Name("k")))
@@ -244,23 +249,6 @@ piece_lists_and_blocks_shared_budget :: proc(t: ^testing.T) {
 @(test)
 piece_path_plain_empty_and_decoded_keys :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	dec_room :: proc "contextless" (src: []u8, tok: tape.Node, _: ^tape.Format_Ext) -> int {
-		_ = src
-		return int(tok.n)
-	}
-	dec_fn :: proc "contextless" (src: []u8, tok: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
-		raw := src[tok.lo:][:tok.n]
-		out := 0
-		for i := 0; i < len(raw) && out < len(buf); i += 1 {
-			if raw[i] == '\\' && i + 1 < len(raw) {
-				i += 1
-			}
-			buf[out] = raw[i]
-			out += 1
-		}
-		return string(buf[:out]), true
-	}
-	fmt := tape.Format{name = "esc", room = dec_room, decode = dec_fn}
 	src := transmute([]u8)string(`plaina\b`)
 
 	p := tape.Pieces{allocator = context.allocator}
@@ -273,17 +261,124 @@ piece_path_plain_empty_and_decoded_keys :: proc(t: ^testing.T) {
 	_, _ = append(&s.opened, hook.Open_Level{key = {lo = 0, n = 5, kind = .String, role = .Key}, name = -1, object = true})
 	_, _ = append(&s.opened, hook.Open_Level{key = {lo = 5, n = 3, kind = .String, role = .Key, spelling = tape.SPELLING_DECODE}, name = -1, object = true})
 
+	for in_src in ([?][]u8{src, nil}) {
+		testing.expect_value(t, hook.piece_path(&p, in_src, &TEST_FMT), nil)
+		if testing.expect_value(t, len(p.open), 3) {
+			testing.expect_value(t, p.open[0], tape.Step(tape.Name("")))
+			testing.expect_value(t, p.open[1], tape.Step(tape.Name("plain")))
+			testing.expect_value(t, p.open[2], tape.Step(tape.Name("ab")))
+		}
+	}
+}
+
+// When `piece_path` fails with OOM after an earlier window populated `p.open`, `p.open` is cleared to nil instead of
+// dangling into freed `names` or resized `steps_buf`.
+@(test)
+piece_path_clears_open_on_oom :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("alpha beta gamma")
+	fmt := tape.Format{}
+
+	p: tape.Pieces
+	p.allocator = context.allocator
+	defer tape.destroy(&p)
+
+	s, serr := hook.piece_state(&p, hook.Piece_State)
+	testing.expect_value(t, serr, nil)
+	s.opened.allocator = p.allocator
+	s.names.allocator = p.allocator
+	s.steps_buf.allocator = p.allocator
+
+	// Window 1: build a 1-step open path ("alpha"), populating `p.open` and `s.steps_buf`.
+	_, aerr := append(&s.opened, hook.Open_Level{
+		key    = {lo = 0, n = 5, kind = .String, role = .Key},
+		count  = 1,
+		name   = -1,
+		object = true,
+	})
+	testing.expect_value(t, aerr, nil)
 	testing.expect_value(t, hook.piece_path(&p, src, &fmt), nil)
-	if testing.expect_value(t, len(p.open), 3) {
-		testing.expect_value(t, p.open[0], tape.Step(tape.Name("")))
-		testing.expect_value(t, p.open[1], tape.Step(tape.Name("plain")))
-		testing.expect_value(t, p.open[2], tape.Step(tape.Name("ab")))
+	testing.expect_value(t, len(p.open), 1)
+	testing.expect_value(t, p.open[0], tape.Step(tape.Name("alpha")))
+
+	// Window 2: grow `s.opened` past `cap(s.steps_buf)` and fail specifically when `s.steps_buf` tries to grow inside
+	// loop 2 (after `names` and `places` succeed and after `s.steps_buf` was cleared and partially written).
+	need := cap(s.steps_buf) + 2
+	for len(s.opened) < need {
+		_, e := append(&s.opened, hook.Open_Level{
+			key    = {lo = 6, n = 4, kind = .String, role = .Key},
+			count  = 1,
+			name   = -1,
+			object = true,
+		})
+		testing.expect_value(t, e, nil)
 	}
-	// Second call hits warm cached path without reading `src`.
+
+	// Route `p.allocator` through an allocator that allows the fresh `names` buffer (alloc #0) and fails when
+	// `s.steps_buf` tries to grow (alloc #1), verifying `p.open` is cleared and `names` does not leak.
+	saved_alloc := p.allocator
+	fa := testkit.Failing{backing = saved_alloc, fail_at = 1, sticky = true}
+	p.allocator = testkit.failing_allocator(&fa)
+	defer {
+		p.allocator = saved_alloc
+		s.names.allocator = saved_alloc
+		s.steps_buf.allocator = saved_alloc
+	}
+
+	err := hook.piece_path(&p, src, &fmt)
+	testing.expect_value(t, err, runtime.Allocator_Error.Out_Of_Memory)
+	testing.expect(t, p.open == nil)
+}
+
+// `piece_path` handles empty stacks, warm in-place cache reuse, zero-count array elements without underflow,
+// and uninitialized `s.steps_buf.allocator`.
+@(test)
+piece_path_reuse_and_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("alpha beta")
+	fmt := tape.Format{}
+
+	p: tape.Pieces
+	p.allocator = context.allocator
+	defer tape.destroy(&p)
+
+	s, serr := hook.piece_state(&p, hook.Piece_State)
+	testing.expect_value(t, serr, nil)
+	s.opened.allocator = p.allocator
+	s.names.allocator = p.allocator
+	// Intentionally leave `s.steps_buf.allocator` nil so `piece_path` initializes it to `piece_lists(p)`.
+
+	// Empty path succeeds with nil `p.open`.
+	testing.expect_value(t, hook.piece_path(&p, src, &fmt), nil)
+	testing.expect(t, p.open == nil)
+
+	// Open object + zero-count outer array + inner object (tests `lv.count == 0` guard + warm reuse + in-place append).
+	_, aerr := append(&s.opened, hook.Open_Level{key = {lo = 0, n = 5, kind = .String, role = .Key}, name = -1, object = true})
+	testing.expect_value(t, aerr, nil)
+	_, aerr = append(&s.opened, hook.Open_Level{key = {kind = .End}, count = 0, name = -1, object = false})
+	testing.expect_value(t, aerr, nil)
+	_, aerr = append(&s.opened, hook.Open_Level{key = {lo = 6, n = 4, kind = .String, role = .Key}, name = -1, object = true})
+	testing.expect_value(t, aerr, nil)
+
+	// Window 1: cold decode.
+	testing.expect_value(t, hook.piece_path(&p, src, &fmt), nil)
+	testing.expect_value(t, len(p.open), 3)
+	testing.expect_value(t, p.open[0], tape.Step(tape.Name("alpha")))
+	testing.expect_value(t, p.open[1], tape.Step(tape.Index(0)))
+	testing.expect_value(t, p.open[2], tape.Step(tape.Name("beta")))
+
+	// Window 2: warm all-cached fast path (src no longer needed).
 	testing.expect_value(t, hook.piece_path(&p, nil, &fmt), nil)
-	if testing.expect_value(t, len(p.open), 3) {
-		testing.expect_value(t, p.open[0], tape.Step(tape.Name("")))
-		testing.expect_value(t, p.open[1], tape.Step(tape.Name("plain")))
-		testing.expect_value(t, p.open[2], tape.Step(tape.Name("ab")))
-	}
+	testing.expect_value(t, len(p.open), 3)
+	testing.expect_value(t, p.open[0], tape.Step(tape.Name("alpha")))
+	testing.expect_value(t, p.open[2], tape.Step(tape.Name("beta")))
+
+	// Window 3: pop inner key, append a new uncached key (in-place prefix reuse).
+	pop(&s.opened)
+	_, aerr = append(&s.opened, hook.Open_Level{key = {lo = 6, n = 4, kind = .String, role = .Key}, name = -1, object = true})
+	testing.expect_value(t, aerr, nil)
+	testing.expect_value(t, hook.piece_path(&p, src, &fmt), nil)
+	testing.expect_value(t, len(p.open), 3)
+	testing.expect_value(t, p.open[0], tape.Step(tape.Name("alpha")))
+	testing.expect_value(t, p.open[2], tape.Step(tape.Name("beta")))
 }

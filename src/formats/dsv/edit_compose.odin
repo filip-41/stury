@@ -82,7 +82,7 @@ dsv_fast_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, splices: 
 	cx := (^Dsv_Compose_Cx)(user)
 	cx.allocator, cx.splices = scratch, splices
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in edit.dynamic_iter_next(&it) {
+	for n, _ in handle_map.dynamic_iterate(&it) {
 		if n.state == .Replaced && n.has_edits && n.base != tape.NO_NODE && doc.nodes[n.base].role == .Value {
 			emit_cell_replace(cx, n.base, n.handle, n) or_return
 		}
@@ -119,7 +119,7 @@ dsv_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, _: r
 emit_cell_replace :: proc(cx: ^Dsv_Compose_Cx, cell_node: tape.Node_Index, h: Handle, n: ^edit.Edit_Node) -> Edit_Error {
 	clo, chi, clok := edit.node_byte_span(cx.doc, cell_node)
 	if !clok {
-		return edit.refuse(.Bad_Handle, "cannot locate cell span", cell_node)
+		return edit.refuse(.Bad_Handle, "cannot locate cell span")
 	}
 	text: []u8
 	if n.val.kind == .Raw {
@@ -138,7 +138,7 @@ emit_cell_replace :: proc(cx: ^Dsv_Compose_Cx, cell_node: tape.Node_Index, h: Ha
 row_item_at :: proc(cx: ^Dsv_Compose_Cx, vn: tape.Node_Index, bom: u64, has_comments, deleted: bool) -> (Row_Item, Edit_Error) {
 	rlo, rhi, rok := edit.node_byte_span(cx.doc, vn)
 	if !rok {
-		return {}, edit.refuse(.Bad_Handle, "cannot locate row span", vn)
+		return {}, edit.refuse(.Bad_Handle, "cannot locate row span")
 	}
 	head_lo := rlo
 	if has_comments {
@@ -465,7 +465,7 @@ compose_tabular_root_uniform :: proc(cx: ^Dsv_Compose_Cx, rn: ^edit.Edit_Node, t
 	last_vn := t.first_row + tape.Node_Index(n_rows - 1) * stride
 	_, last_hi, lok := edit.node_byte_span(cx.doc, last_vn)
 	if !lok {
-		return edit.refuse(.Bad_Handle, "cannot locate row span", last_vn)
+		return edit.refuse(.Bad_Handle, "cannot locate row span")
 	}
 	eof_pos := trailing_foot_pos_from(cx, last_hi, bom)
 

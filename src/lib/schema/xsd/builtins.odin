@@ -57,47 +57,41 @@ Builtin_Type :: enum u8 {
 }
 
 // Patterns shared with DTD attribute parsing (`DTD_ATTR_PATTERNS`).
-@(private) PAT_NCNAME             :: `^[A-Za-z_][A-Za-z0-9._-]*$`
-@(private) PAT_NCNAME_LIST        :: `^[A-Za-z_][A-Za-z0-9._-]*(?:[ \t\r\n]+[A-Za-z_][A-Za-z0-9._-]*)*$`
-@(private) PAT_NMTOKEN            :: `^[A-Za-z0-9._:-]+$`
-@(private) PAT_NMTOKEN_LIST       :: `^[A-Za-z0-9._:-]+(?:[ \t\r\n]+[A-Za-z0-9._:-]+)*$`
+@(private = "file") PAT_NCNAME_BODY  :: `[A-Za-z_][A-Za-z0-9._-]*`
+@(private = "file") PAT_NMTOKEN_BODY :: `[A-Za-z0-9._:-]+`
+@(private) PAT_NCNAME             :: `^` + PAT_NCNAME_BODY + `$`
+@(private) PAT_NCNAME_LIST        :: `^` + PAT_NCNAME_BODY + `(?:[ \t\r\n]+` + PAT_NCNAME_BODY + `)*$`
+@(private) PAT_NMTOKEN            :: `^` + PAT_NMTOKEN_BODY + `$`
+@(private) PAT_NMTOKEN_LIST       :: `^` + PAT_NMTOKEN_BODY + `(?:[ \t\r\n]+` + PAT_NMTOKEN_BODY + `)*$`
 
 // W3C XML Schema Part 2 lexical ECMA-262 regular expressions.
 @(private = "file") PAT_NORMALIZED_STRING  :: `^[^\r\n\t]*$`
 @(private = "file") PAT_TOKEN              :: `^(?:[^ \t\r\n]+(?: [^ \t\r\n]+)*)?$`
-@(private = "file") PAT_LANGUAGE           :: `^[a-zA-Z]{1,8}(?:-[a-zA-Z0-9]{1,8})*$`
-@(private = "file") PAT_BASE64_BINARY      :: `^[ \t\r\n]*(?:(?:[A-Za-z0-9+/][ \t\r\n]*){4})*(?:(?:[A-Za-z0-9+/][ \t\r\n]*){2}=[ \t\r\n]*=[ \t\r\n]*|(?:[A-Za-z0-9+/][ \t\r\n]*){3}=[ \t\r\n]*)?$`
-@(private = "file") PAT_HEX_BINARY         :: `^(?:[0-9A-Fa-f]{2})*$`
-@(private = "file") PAT_NAME               :: `^[A-Za-z_:][A-Za-z0-9._:-]*$`
-@(private = "file") PAT_QNAME              :: `^(?:[A-Za-z_][A-Za-z0-9._-]*:)?[A-Za-z_][A-Za-z0-9._-]*$`
+@(private = "file") PAT_BASE64_BINARY      :: `^[ \t\r\n]*(?:(?:[A-Za-z0-9+/][ \t\r\n]*){4})*(?:[A-Za-z0-9+/][ \t\r\n]*[AQgw][ \t\r\n]*=[ \t\r\n]*=[ \t\r\n]*|(?:[A-Za-z0-9+/][ \t\r\n]*){2}[AEIMQUYcgkosw048][ \t\r\n]*=[ \t\r\n]*)?$`
+@(private = "file") LANGUAGE_BODY          :: `[a-zA-Z]{1,8}(?:-[a-zA-Z0-9]{1,8})*`
+@(private = "file") HEX_BINARY_BODY        :: `(?:[0-9A-Fa-f]{2})*`
+@(private = "file") NAME_BODY              :: `[A-Za-z_:][A-Za-z0-9._:-]*`
+@(private = "file") QNAME_BODY             :: `(?:` + PAT_NCNAME_BODY + `:)?` + PAT_NCNAME_BODY
+@(private = "file") FLOAT_BODY             :: `(?:[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[+-]?INF|NaN)`
 
+@(private = "file") XSD_YEAR_BODY      :: `-?(?:[1-9][0-9]{3,}|0[0-9]{3})`
 @(private = "file") XSD_MONTH_DAY_BODY :: `(?:(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|3[01])|(?:0[469]|11)-(?:0[1-9]|[12][0-9]|30)|02-(?:0[1-9]|[12][0-9]))`
-@(private = "file") XSD_DATE_BODY :: `-?(?:[1-9][0-9]{3,}|0[0-9]{3})-` + XSD_MONTH_DAY_BODY
-@(private = "file") XSD_TIME_BODY :: `(?:(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?|24:00:00(?:\.0+)?)`
-@(private = "file") XSD_TZ_BODY   :: `(?:Z|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00))`
-@(private = "file") XSD_DUR_TIME  :: `T(?:[0-9]+H(?:[0-9]+M)?(?:[0-9]+(?:\.[0-9]+)?S)?|[0-9]+M(?:[0-9]+(?:\.[0-9]+)?S)?|[0-9]+(?:\.[0-9]+)?S)`
+@(private = "file") XSD_TIME_BODY      :: `(?:(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?|24:00:00(?:\.0+)?)`
+@(private = "file") XSD_TZ_BODY        :: `(?:Z|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00))`
+@(private = "file") XSD_DUR_TIME       :: `T(?:[0-9]+H(?:[0-9]+M)?(?:[0-9]+(?:\.[0-9]+)?S)?|[0-9]+M(?:[0-9]+(?:\.[0-9]+)?S)?|[0-9]+(?:\.[0-9]+)?S)`
 
-@(private = "file") PAT_XSD_DATE            :: `^` + XSD_DATE_BODY + XSD_TZ_BODY + `?$`
-@(private = "file") PAT_XSD_DATE_TIME       :: `^` + XSD_DATE_BODY + `T` + XSD_TIME_BODY + XSD_TZ_BODY + `?$`
-@(private = "file") PAT_XSD_DATE_TIME_STAMP :: `^` + XSD_DATE_BODY + `T` + XSD_TIME_BODY + XSD_TZ_BODY + `$`
-@(private = "file") PAT_XSD_TIME            :: `^` + XSD_TIME_BODY + XSD_TZ_BODY + `?$`
-@(private = "file") PAT_XSD_DURATION        :: `^-?P(?:(?:[0-9]+Y(?:[0-9]+M)?(?:[0-9]+D)?|[0-9]+M(?:[0-9]+D)?|[0-9]+D)(?:` + XSD_DUR_TIME + `)?|` + XSD_DUR_TIME + `)$`
-@(private = "file") PAT_XSD_YM_DURATION     :: `^-?P(?:[0-9]+Y(?:[0-9]+M)?|[0-9]+M)$`
-@(private = "file") PAT_XSD_DT_DURATION     :: `^-?P(?:[0-9]+D(?:` + XSD_DUR_TIME + `)?|` + XSD_DUR_TIME + `)$`
-@(private = "file") PAT_GYEAR               :: `^-?[0-9]{4,}` + XSD_TZ_BODY + `?$`
-@(private = "file") PAT_GYEAR_MONTH         :: `^-?[0-9]{4,}-(?:0[1-9]|1[0-2])` + XSD_TZ_BODY + `?$`
-@(private = "file") PAT_GMONTH              :: `^--(?:0[1-9]|1[0-2])` + XSD_TZ_BODY + `?$`
-@(private = "file") PAT_GMONTH_DAY          :: `^--` + XSD_MONTH_DAY_BODY + XSD_TZ_BODY + `?$`
-@(private = "file") PAT_GDAY                :: `^---(?:0[1-9]|[12][0-9]|3[01])` + XSD_TZ_BODY + `?$`
-
-@(private = "file")
-Builtin_Flag :: enum u8 {
-	Empty_Capable, // allows `""` -> also permits `.Null` for empty XML `<e/>`
-	Temporal,      // ordered date/time/duration/Gregorian datatype (range facets unsupported)
-}
-
-@(private = "file")
-Builtin_Flags :: bit_set[Builtin_Flag; u8]
+@(private = "file") DATE_BODY            :: XSD_YEAR_BODY + `-` + XSD_MONTH_DAY_BODY + XSD_TZ_BODY + `?`
+@(private = "file") DATE_TIME_BODY       :: XSD_YEAR_BODY + `-` + XSD_MONTH_DAY_BODY + `T` + XSD_TIME_BODY + XSD_TZ_BODY + `?`
+@(private = "file") DATE_TIME_STAMP_BODY :: XSD_YEAR_BODY + `-` + XSD_MONTH_DAY_BODY + `T` + XSD_TIME_BODY + XSD_TZ_BODY
+@(private = "file") TIME_BODY            :: XSD_TIME_BODY + XSD_TZ_BODY + `?`
+@(private = "file") DURATION_BODY        :: `-?P(?:(?:[0-9]+Y(?:[0-9]+M)?(?:[0-9]+D)?|[0-9]+M(?:[0-9]+D)?|[0-9]+D)(?:` + XSD_DUR_TIME + `)?|` + XSD_DUR_TIME + `)`
+@(private = "file") YM_DURATION_BODY     :: `-?P(?:[0-9]+Y(?:[0-9]+M)?|[0-9]+M)`
+@(private = "file") DT_DURATION_BODY     :: `-?P(?:[0-9]+D(?:` + XSD_DUR_TIME + `)?|` + XSD_DUR_TIME + `)`
+@(private = "file") GYEAR_BODY           :: XSD_YEAR_BODY + XSD_TZ_BODY + `?`
+@(private = "file") GYEAR_MONTH_BODY     :: XSD_YEAR_BODY + `-(?:0[1-9]|1[0-2])` + XSD_TZ_BODY + `?`
+@(private = "file") GMONTH_BODY          :: `--(?:0[1-9]|1[0-2])` + XSD_TZ_BODY + `?`
+@(private = "file") GMONTH_DAY_BODY      :: `--` + XSD_MONTH_DAY_BODY + XSD_TZ_BODY + `?`
+@(private = "file") GDAY_BODY            :: `---(?:0[1-9]|[12][0-9]|3[01])` + XSD_TZ_BODY + `?`
 
 @(private = "file")
 Builtin_Spec :: struct {
@@ -109,18 +103,18 @@ Builtin_Spec :: struct {
 	list_item:        string,
 	scalar:           rules.Scalar_Type,
 	kinds:            rules.Kinds,
-	flags:            Builtin_Flags,
+	empty_capable:    bool, // allows `""` -> also permits `.Null` for empty XML `<e/>`
+	temporal:         bool, // ordered date/time/duration/Gregorian datatype (range facets unsupported)
 }
 
 @(private = "file", rodata)
-BUILTIN_SPECS := [Builtin_Type]Builtin_Spec{
-	.None                 = {kinds = rules.EVERY_KIND},
+BUILTIN_SPECS := #partial [Builtin_Type]Builtin_Spec{
 	.Any_Type             = {kinds = rules.EVERY_KIND},
-	.Any_Simple_Type      = {kinds = {.String, .Integer, .Number, .Bool, .Null}, flags = {.Empty_Capable}},
-	.String               = {kinds = {.String, .Null}, flags = {.Empty_Capable}},
-	.Normalized_String    = {kinds = {.String, .Null}, pattern = PAT_NORMALIZED_STRING, flags = {.Empty_Capable}},
-	.Token                = {kinds = {.String, .Null}, pattern = PAT_TOKEN, flags = {.Empty_Capable}},
-	.Language             = {kinds = {.String}, pattern = PAT_LANGUAGE, list_item = `[a-zA-Z]{1,8}(?:-[a-zA-Z0-9]{1,8})*`},
+	.Any_Simple_Type      = {kinds = {.String, .Integer, .Number, .Bool, .Null}, empty_capable = true},
+	.String               = {kinds = {.String, .Null}, empty_capable = true},
+	.Normalized_String    = {kinds = {.String, .Null}, pattern = PAT_NORMALIZED_STRING, empty_capable = true},
+	.Token                = {kinds = {.String, .Null}, pattern = PAT_TOKEN, empty_capable = true},
+	.Language             = {kinds = {.String}, pattern = `^` + LANGUAGE_BODY + `$`, list_item = LANGUAGE_BODY},
 	.Boolean              = {kinds = {.Bool}, list_item = `(?:true|false|1|0)`},
 	.Integer              = {kinds = {.Integer}, scalar = {kind = .Int64}, list_item = `[+-]?[0-9]+`},
 	.Int                  = {kinds = {.Integer}, minimum = "-2147483648", maximum = "2147483647", scalar = {kind = .Int32}, list_item = `[+-]?[0-9]+`},
@@ -134,36 +128,36 @@ BUILTIN_SPECS := [Builtin_Type]Builtin_Spec{
 	.Positive_Integer     = {kinds = {.Integer}, minimum = "1", scalar = {kind = .UInt64}, list_item = `\+?0*[1-9][0-9]*`},
 	.Non_Negative_Integer = {kinds = {.Integer}, minimum = "0", scalar = {kind = .UInt64}, list_item = `\+?[0-9]+`},
 	.Negative_Integer     = {kinds = {.Integer}, maximum = "-1", scalar = {kind = .Int64}, list_item = `-0*[1-9][0-9]*`},
-	.Non_Positive_Integer = {kinds = {.Integer}, maximum = "0", scalar = {kind = .Int64}, list_item = `(?:0|-0*[0-9]+)`},
+	.Non_Positive_Integer = {kinds = {.Integer}, maximum = "0", scalar = {kind = .Int64}, list_item = `(?:\+?0+|-0*[0-9]+)`},
 	.Decimal              = {kinds = {.Number}, scalar = {kind = .Decimal}, list_item = `[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)`},
-	.Float                = {kinds = {.Number}, scalar = {kind = .F32}, list_item = `(?:[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|-?INF|NaN)`},
-	.Double               = {kinds = {.Number}, scalar = {kind = .F64}, list_item = `(?:[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|-?INF|NaN)`},
-	.Date                 = {kinds = {.String}, pattern = PAT_XSD_DATE, scalar = {kind = .Date}, flags = {.Temporal}},
-	.Date_Time            = {kinds = {.String}, pattern = PAT_XSD_DATE_TIME, scalar = {kind = .Timestamp}, flags = {.Temporal}},
-	.Date_Time_Stamp      = {kinds = {.String}, pattern = PAT_XSD_DATE_TIME_STAMP, scalar = {kind = .Timestamp, with_tz = true}, flags = {.Temporal}},
-	.Time                 = {kinds = {.String}, pattern = PAT_XSD_TIME, scalar = {kind = .Time}, flags = {.Temporal}},
-	.Duration             = {kinds = {.String}, pattern = PAT_XSD_DURATION, flags = {.Temporal}},
-	.Year_Month_Duration  = {kinds = {.String}, pattern = PAT_XSD_YM_DURATION, flags = {.Temporal}},
-	.Day_Time_Duration    = {kinds = {.String}, pattern = PAT_XSD_DT_DURATION, flags = {.Temporal}},
-	.G_Year               = {kinds = {.String}, pattern = PAT_GYEAR, flags = {.Temporal}},
-	.G_Year_Month         = {kinds = {.String}, pattern = PAT_GYEAR_MONTH, flags = {.Temporal}},
-	.G_Month              = {kinds = {.String}, pattern = PAT_GMONTH, flags = {.Temporal}},
-	.G_Month_Day          = {kinds = {.String}, pattern = PAT_GMONTH_DAY, flags = {.Temporal}},
-	.G_Day                = {kinds = {.String}, pattern = PAT_GDAY, flags = {.Temporal}},
-	.Any_Uri              = {kinds = {.String, .Null}, format = "uri-reference", flags = {.Empty_Capable}},
-	.Base64_Binary        = {kinds = {.String, .Bytes, .Null}, pattern = PAT_BASE64_BINARY, content_encoding = "base64", flags = {.Empty_Capable}},
-	.Hex_Binary           = {kinds = {.String, .Bytes, .Null}, pattern = PAT_HEX_BINARY, list_item = `(?:[0-9A-Fa-f]{2})+`, flags = {.Empty_Capable}},
-	.Id                   = {kinds = {.String}, pattern = PAT_NCNAME, list_item = `[A-Za-z_][A-Za-z0-9._-]*`},
-	.Idref                = {kinds = {.String}, pattern = PAT_NCNAME, list_item = `[A-Za-z_][A-Za-z0-9._-]*`},
+	.Float                = {kinds = {.Number}, scalar = {kind = .F32}, list_item = FLOAT_BODY},
+	.Double               = {kinds = {.Number}, scalar = {kind = .F64}, list_item = FLOAT_BODY},
+	.Date                 = {kinds = {.String}, pattern = `^` + DATE_BODY + `$`, list_item = DATE_BODY, scalar = {kind = .Date}, temporal = true},
+	.Date_Time            = {kinds = {.String}, pattern = `^` + DATE_TIME_BODY + `$`, list_item = DATE_TIME_BODY, scalar = {kind = .Timestamp}, temporal = true},
+	.Date_Time_Stamp      = {kinds = {.String}, pattern = `^` + DATE_TIME_STAMP_BODY + `$`, list_item = DATE_TIME_STAMP_BODY, scalar = {kind = .Timestamp, with_tz = true}, temporal = true},
+	.Time                 = {kinds = {.String}, pattern = `^` + TIME_BODY + `$`, list_item = TIME_BODY, scalar = {kind = .Time}, temporal = true},
+	.Duration             = {kinds = {.String}, pattern = `^` + DURATION_BODY + `$`, list_item = DURATION_BODY, temporal = true},
+	.Year_Month_Duration  = {kinds = {.String}, pattern = `^` + YM_DURATION_BODY + `$`, list_item = YM_DURATION_BODY, temporal = true},
+	.Day_Time_Duration    = {kinds = {.String}, pattern = `^` + DT_DURATION_BODY + `$`, list_item = DT_DURATION_BODY, temporal = true},
+	.G_Year               = {kinds = {.String}, pattern = `^` + GYEAR_BODY + `$`, list_item = GYEAR_BODY, temporal = true},
+	.G_Year_Month         = {kinds = {.String}, pattern = `^` + GYEAR_MONTH_BODY + `$`, list_item = GYEAR_MONTH_BODY, temporal = true},
+	.G_Month              = {kinds = {.String}, pattern = `^` + GMONTH_BODY + `$`, list_item = GMONTH_BODY, temporal = true},
+	.G_Month_Day          = {kinds = {.String}, pattern = `^` + GMONTH_DAY_BODY + `$`, list_item = GMONTH_DAY_BODY, temporal = true},
+	.G_Day                = {kinds = {.String}, pattern = `^` + GDAY_BODY + `$`, list_item = GDAY_BODY, temporal = true},
+	.Any_Uri              = {kinds = {.String, .Null}, format = "uri-reference", empty_capable = true},
+	.Base64_Binary        = {kinds = {.String, .Bytes, .Null}, pattern = PAT_BASE64_BINARY, content_encoding = "base64", empty_capable = true},
+	.Hex_Binary           = {kinds = {.String, .Bytes, .Null}, pattern = `^` + HEX_BINARY_BODY + `$`, list_item = `(?:[0-9A-Fa-f]{2})+`, empty_capable = true},
+	.Id                   = {kinds = {.String}, pattern = PAT_NCNAME, list_item = PAT_NCNAME_BODY},
+	.Idref                = {kinds = {.String}, pattern = PAT_NCNAME, list_item = PAT_NCNAME_BODY},
 	.Idrefs               = {kinds = {.String}, pattern = PAT_NCNAME_LIST},
-	.Ncname               = {kinds = {.String}, pattern = PAT_NCNAME, list_item = `[A-Za-z_][A-Za-z0-9._-]*`},
-	.Nmtoken              = {kinds = {.String}, pattern = PAT_NMTOKEN, list_item = `[A-Za-z0-9._:-]+`},
+	.Ncname               = {kinds = {.String}, pattern = PAT_NCNAME, list_item = PAT_NCNAME_BODY},
+	.Nmtoken              = {kinds = {.String}, pattern = PAT_NMTOKEN, list_item = PAT_NMTOKEN_BODY},
 	.Nmtokens             = {kinds = {.String}, pattern = PAT_NMTOKEN_LIST},
-	.Name                 = {kinds = {.String}, pattern = PAT_NAME, list_item = `[A-Za-z_:][A-Za-z0-9._:-]*`},
-	.Qname                = {kinds = {.String}, pattern = PAT_QNAME, list_item = `(?:[A-Za-z_][A-Za-z0-9._-]*:)?[A-Za-z_][A-Za-z0-9._-]*`},
-	.Entity               = {kinds = {.String}, pattern = PAT_NCNAME, list_item = `[A-Za-z_][A-Za-z0-9._-]*`},
+	.Name                 = {kinds = {.String}, pattern = `^` + NAME_BODY + `$`, list_item = NAME_BODY},
+	.Qname                = {kinds = {.String}, pattern = `^` + QNAME_BODY + `$`, list_item = QNAME_BODY},
+	.Entity               = {kinds = {.String}, pattern = PAT_NCNAME, list_item = PAT_NCNAME_BODY},
 	.Entities             = {kinds = {.String}, pattern = PAT_NCNAME_LIST},
-	.Notation             = {kinds = {.String}, pattern = PAT_NCNAME, list_item = `[A-Za-z_][A-Za-z0-9._-]*`},
+	.Notation             = {kinds = {.String}, pattern = PAT_NCNAME, list_item = PAT_NCNAME_BODY},
 }
 
 @(private = "file")
@@ -241,12 +235,12 @@ lookup_builtin_type :: proc "contextless" (local: string) -> Builtin_Type {
 
 @(private)
 builtin_is_empty_capable :: proc "contextless" (bt: Builtin_Type) -> bool {
-	return .Empty_Capable in BUILTIN_SPECS[bt].flags
+	return BUILTIN_SPECS[bt].empty_capable
 }
 
 @(private)
 builtin_is_temporal :: proc "contextless" (bt: Builtin_Type) -> bool {
-	return .Temporal in BUILTIN_SPECS[bt].flags
+	return BUILTIN_SPECS[bt].temporal
 }
 
 @(private)

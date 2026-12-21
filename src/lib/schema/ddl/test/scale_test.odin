@@ -70,4 +70,10 @@ test_compile_grows_linearly :: proc(t: ^testing.T) {
 		strings.write_string(&sb, ");")
 		return strings.to_string(sb)
 	}, 4000)
+	expect_linear(t, proc(n: int) -> string {
+		sb := strings.builder_make()
+		for i in 0 ..< n { fmt.sbprintf(&sb, "CREATE TABLE s.t%d (id INT);\n", i) }
+		for i in 0 ..< n { fmt.sbprintf(&sb, "ALTER TABLE s.t%d ALTER COLUMN id SET NOT NULL;\n", i) }
+		return strings.to_string(sb)
+	}, 2000)
 }

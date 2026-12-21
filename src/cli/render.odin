@@ -342,7 +342,7 @@ render_stack_pointer :: #force_no_inline proc(h: ^query.Heap, stack: []Render_Fr
 			fmt.sbprintf(&sb, "/%d", idx)
 		} else if f.sorted != nil {
 			if idx < len(f.sorted) {
-				_ = append_pointer_seg(&sb, query.text_of(f.sorted[idx].k))
+				_ = tape.append_pointer_seg(&sb.buf, query.text_of(f.sorted[idx].k))
 			}
 		} else if c, cs := query.cursor_open(h, f.v); cs == .Ok {
 			defer query.cursor_close(&c)
@@ -351,7 +351,7 @@ render_stack_pointer :: #force_no_inline proc(h: ^query.Heap, stack: []Render_Fr
 				ck, cx, more, ns := query.cursor_next(h, &c)
 				if ns != .Ok || !more { break }
 				if step == idx {
-					_ = append_pointer_seg(&sb, query.text_of(ck))
+					_ = tape.append_pointer_seg(&sb.buf, query.text_of(ck))
 					query.release(h, ck)
 					query.release(h, cx)
 					break

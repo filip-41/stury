@@ -38,12 +38,13 @@ factor_init_common :: proc(fb: ^Factor_Build, root_op: i16, uneval_false: bool) 
 		refuse_plan(b, .No_Memory)
 		return nil
 	}
-	f.n = u8(len(fb.parts))
+	n := u8(len(fb.parts))
 	f.ops = ops_slice
 	f.uneval_false = uneval_false
-	f.all_parts = ~u64(0) if f.n == 64 else (u64(1) << f.n) - 1
+	f.all_parts = ~u64(0) if n == 64 else (u64(1) << n) - 1
 	f.monotone = ops_monotone(f.ops)
 	f.part_meta, f.no_emit_mask = finalize_part_meta(b, arena, fb.parts[:])
+	if b.err.kind != .None { return nil }
 	below_choices := parts_below_choices(f.ops, 0, false)
 	f.no_emit_mask |= below_choices
 	if len(fb.closings) > 0 {
@@ -73,7 +74,7 @@ factor_init_common :: proc(fb: ^Factor_Build, root_op: i16, uneval_false: bool) 
 	f.has_replay_op = f.replay_parts != 0
 	if !f.has_replay_op {
 		for op in f.ops {
-			if op.is_dep {
+			if op.kind == .If {
 				f.has_replay_op = true
 				break
 			}
@@ -95,7 +96,7 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 	defer b.factor_lists = fb
 
 	root_op := gather_container(&fb, node, 0, nil, false)
-	if !fb.ok || root_op < 0 || len(fb.parts) == 0 || len(fb.patterns) > MAX_FACTOR_PATTERNS {
+	if !fb.ok || root_op < 0 || len(fb.parts) == 0 {
 		if !fb.ok && len(fb.parts) == MAX_FACTOR_PARTS { put_checked(b, &b.overflowing, at, true) }
 		return nil
 	}
@@ -186,6 +187,7 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 	}
 	if has_spine {
 		f.spine_leaf = spine_count_leaf(b, arena, r_outer, false)
+		if b.err.kind != .None { return nil }
 	}
 	if fb.root_attrs > 0 {
 		f.attrs = compile_attr_block(b, d, arena, fb.root_attrs - 1)
@@ -201,6 +203,15 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 	counts_list := make([dynamic]Factor_Count, b.tables)
 	dep_req_list := make([dynamic]Factor_Dep_Required, b.tables)
 	keys_list := make([dynamic]Factor_Keys, b.tables)
+	merge_factor_keys :: proc(fb: ^Factor_Build, list: ^[dynamic]Factor_Keys, leaf, record: i32, bit: u64) {
+		for &fk in list^ {
+			if fk.record == record && (record >= 0 || fk.leaf == leaf) {
+				fk.parts |= bit
+				return
+			}
+		}
+		fb_append(fb, list, Factor_Keys{leaf = leaf, record = record, parts = bit})
+	}
 	for pt, pi in fb.parts {
 		bit := u64(1) << uint(pi)
 		if pt.is_presence { continue }
@@ -219,34 +230,12 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 				krec := arm_record(b, d, arena, pt.keys_node, ksite[:])
 				b.scope = sv
 				if b.err.kind != .None { return nil }
-				merged_k := false
-				for &fk in keys_list {
-					if fk.record == krec {
-						fk.parts |= bit
-						merged_k = true
-						break
-					}
-				}
-				if !merged_k {
-					fb_append(&fb, &keys_list, Factor_Keys{record = krec, parts = bit})
-				}
+				merge_factor_keys(&fb, &keys_list, 0, krec, bit)
 			} else {
 				kl := node_leaf(b, d, pt.keys_node, arena)
 				b.scope = sv
 				if b.err.kind != .None { return nil }
-				if kl > 0 {
-					merged_k := false
-					for &fk in keys_list {
-						if fk.leaf == kl && fk.record < 0 {
-							fk.parts |= bit
-							merged_k = true
-							break
-						}
-					}
-					if !merged_k {
-						fb_append(&fb, &keys_list, Factor_Keys{leaf = kl, record = -1, parts = bit})
-					}
-				}
+				if kl > 0 { merge_factor_keys(&fb, &keys_list, kl, -1, bit) }
 			}
 		}
 		if pt.obj >= 0 {
@@ -276,21 +265,17 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 	for mask, idx in req_masks {
 		if mask != 0 {
 			fb_append(&fb, &req_list, Factor_Required{member = i32(idx), parts = mask})
+			if len(names) <= 64 { f.required_mask |= u64(1) << uint(idx) }
 		}
 	}
-	if len(names) <= 64 {
-		for mask, idx in req_masks {
-			if mask != 0 { f.required_mask |= u64(1) << uint(idx) }
+	if len(names) <= 64 && f.required_mask != 0 {
+		rp, rperr := make([]u64, len(names), arena)
+		if rperr != nil {
+			refuse_plan(b, .No_Memory)
+			return nil
 		}
-		if f.required_mask != 0 {
-			rp, rperr := make([]u64, len(names), arena)
-			if rperr != nil {
-				refuse_plan(b, .No_Memory)
-				return nil
-			}
-			copy(rp, req_masks)
-			f.req_parts = rp
-		}
+		copy(rp, req_masks)
+		f.req_parts = rp
 	}
 	for &fk in keys_list {
 		if fk.record >= 0 {
@@ -314,23 +299,25 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 			refuse_plan(b, .No_Memory)
 			return nil
 		}
-		for pr, i in fb.presence {
-			pres[i] = {member = name_to_idx[pr.name], part = pr.part}
-		}
-		f.presence = pres
+		pp: []u64
 		if len(names) <= 64 {
-			pp, pperr := make([]u64, len(names), arena)
+			pperr: runtime.Allocator_Error
+			pp, pperr = make([]u64, len(names), arena)
 			if pperr != nil {
 				refuse_plan(b, .No_Memory)
 				return nil
 			}
-			for pr in fb.presence {
-				idx := name_to_idx[pr.name]
+		}
+		for pr, i in fb.presence {
+			idx := name_to_idx[pr.name]
+			pres[i] = {member = idx, part = pr.part}
+			if pp != nil {
 				pp[idx] |= u64(1) << pr.part
 				f.presence_mask |= u64(1) << uint(idx)
 			}
-			f.pres_parts = pp
 		}
+		f.presence = pres
+		f.pres_parts = pp
 	}
 
 	mi, mi_ok := build_member_index(&fb, name_to_idx, len(names))
@@ -383,21 +370,27 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 			if !ok { return nil }
 			cls_slice[c] = fm
 		}
-		f.class0 = cls_slice[0]
 		f.classes = cls_slice
 	}
 	return f
 }
 
-@(private)
-site_concat :: proc(b: ^Builder, scratch: runtime.Allocator, base: []tape.Step, extra: ..tape.Step) -> []tape.Step {
-	if len(base) == 0 && len(extra) == 0 { return nil }
-	out, err := make([]tape.Step, len(base) + len(extra), scratch)
+@(private = "file")
+site_alloc_copy :: proc(b: ^Builder, arena: runtime.Allocator, base: []tape.Step, extra_len: int) -> ([]tape.Step, bool) {
+	out, err := make([]tape.Step, len(base) + extra_len, arena)
 	if err != nil {
 		refuse_plan(b, .No_Memory)
-		return nil
+		return nil, false
 	}
 	copy(out, base)
+	return out, true
+}
+
+@(private)
+site_concat :: proc(b: ^Builder, arena: runtime.Allocator, base: []tape.Step, extra: ..tape.Step) -> []tape.Step {
+	if len(base) == 0 && len(extra) == 0 { return nil }
+	out, ok := site_alloc_copy(b, arena, base, len(extra))
+	if !ok { return nil }
 	copy(out[len(base):], extra)
 	return out
 }
@@ -405,12 +398,8 @@ site_concat :: proc(b: ^Builder, scratch: runtime.Allocator, base: []tape.Step, 
 @(private)
 site_with_words :: proc(b: ^Builder, arena: runtime.Allocator, base: []tape.Step, words: []string) -> []tape.Step {
 	if len(words) == 0 { return base if len(base) > 0 else nil }
-	out, err := make([]tape.Step, len(base) + len(words), arena)
-	if err != nil {
-		refuse_plan(b, .No_Memory)
-		return nil
-	}
-	copy(out, base)
+	out, ok := site_alloc_copy(b, arena, base, len(words))
+	if !ok { return nil }
 	for w, i in words {
 		out[len(base) + i] = tape.Name(w)
 	}
@@ -425,9 +414,8 @@ finalize_part_meta :: proc(b: ^Builder, arena: runtime.Allocator, parts: []Part_
 		return nil, 0
 	}
 	for pt, i in parts {
-		ne := pt.is_const || pt.is_presence || pt.fail_leaf > 0 || pt.uneval_kw != ""
-		m[i] = {site = pt.site, fail_leaf = pt.fail_leaf, const_kind = pt.const_kind, uneval_kw = pt.uneval_kw, no_emit = ne}
-		if ne { no_emit |= u64(1) << uint(i) }
+		m[i] = {site = pt.site, fail_leaf = pt.fail_leaf, const_kind = pt.const_kind, uneval_kw = pt.uneval_kw}
+		if pt.is_const || pt.is_presence || pt.fail_leaf > 0 || pt.uneval_kw != "" { no_emit |= u64(1) << uint(i) }
 	}
 	return m, no_emit
 }

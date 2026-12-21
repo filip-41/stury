@@ -69,12 +69,8 @@ float_validate_load_and_schema_agree :: proc(t: ^testing.T) {
 // Expects the check plan of `m`'s description to judge `text` as the load of `text` does.
 @(private = "file")
 judged_as_loaded :: proc(t: ^testing.T, m: ^model.Model($T), text: string, loc := #caller_location) {
-	d, err := model.schema(m, .Load)
-	defer rules.description_destroy(&d)
-	testing.expect_value(t, err, nil, loc = loc)
-	plan, cerr := check.compile(&d)
+	plan := compile_schema_check(t, m, .Load, loc = loc)
 	defer check.plan_destroy(&plan)
-	testing.expect_value(t, cerr.kind, check.Error_Kind.None, loc = loc)
 	r := mock.check_text(text, &plan)
 	defer check.result_destroy(&r)
 	v: T
@@ -100,8 +96,9 @@ description_takes_what_the_load_takes :: proc(t: ^testing.T) {
 	blob, berr := model.compile(nil, Blob)
 	defer model.destroy(&blob)
 	testing.expect_value(t, berr, nil)
-	judged_as_loaded(t, &blob, `{"a":"AAE="}`)
-	judged_as_loaded(t, &blob, `{"a":"!!"}`)
+	for text in ([]string{`{"a":"AAE="}`, `{"a":"!!"}`, `{"a":"QQ"}`, `{"a":"QQ="}`, `{"a":"QUJD="}`, `{"a":"===="}`, `{"a":"AB=="}`}) {
+		judged_as_loaded(t, &blob, text)
+	}
 
 	keyed, kerr := model.compile(nil, Keyed)
 	defer model.destroy(&keyed)
@@ -126,21 +123,13 @@ schema_applicators_on_non_struct_kinds :: proc(t: ^testing.T) {
 		port: Even_Port,
 	}
 
-	frag: rules.Description
-	frag.allocator = context.allocator
-	frag.nodes.allocator = context.allocator
-	frag.names = make(map[rules.Node_Index]string)
-	defer rules.description_destroy(&frag)
-	append(&frag.nodes, rules.Node{
-		kinds  = {.Integer},
-		rules  = {multiple_of = "2"},
-		array  = -1,
-		object = -1,
-	})
+	frag := mock.db_init()
+	defer rules.description_destroy(&frag.d)
+	_ = mock.db_node(&frag, rules.Node{kinds = {.Integer}, rules = {multiple_of = "2"}, array = -1, object = -1})
 
 	reg: model.Registry
 	defer model.destroy(&reg)
-	testing.expect_value(t, model.register(&reg, Even_Port, &frag), runtime.Allocator_Error.None)
+	testing.expect_value(t, model.register(&reg, Even_Port, &frag.d), runtime.Allocator_Error.None)
 
 	m, cerr := model.compile(&reg, Svc)
 	defer model.destroy(&m)
@@ -253,30 +242,17 @@ schema_applicators_and_unique_items :: proc(t: ^testing.T) {
 	}
 
 	// Build a `rules.Description` fragment: if `kind == "card"` then `card` is required.
-	frag: rules.Description
-	frag.allocator = context.allocator
-	frag.nodes.allocator = context.allocator
-	frag.objects.allocator = context.allocator
-	frag.names = make(map[rules.Node_Index]string)
-	defer rules.description_destroy(&frag)
-
-	append(&frag.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, cond = {test = 1, then = 2}})
-	append(&frag.nodes, rules.Node{kinds = {.Object}, array = -1, object = 0})
-	append(&frag.nodes, rules.Node{kinds = {.Object}, array = -1, object = 1})
-	append(&frag.nodes, rules.Node{kinds = rules.EVERY_KIND, const_of = rules.Value("card"), array = -1, object = -1})
-	append(&frag.nodes, rules.Node{kinds = {.String}, array = -1, object = -1})
-
-	m0 := make([]rules.Member, 1)
-	m0[0] = {name = "kind", node = 3, required = true}
-	append(&frag.objects, rules.Object{members = m0, additional = rules.NONE, keys = rules.NONE})
-
-	m1 := make([]rules.Member, 1)
-	m1[0] = {name = "card", node = 4, required = true}
-	append(&frag.objects, rules.Object{members = m1, additional = rules.NONE, keys = rules.NONE})
+	frag := mock.db_init()
+	defer rules.description_destroy(&frag.d)
+	_ = mock.db_node(&frag, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, cond = {test = 1, then = 2}})
+	_ = mock.db_node(&frag, mock.db_object(&frag, {members = {{name = "kind", node = 3, required = true}}, additional = rules.NONE, keys = rules.NONE}))
+	_ = mock.db_node(&frag, mock.db_object(&frag, {members = {{name = "card", node = 4, required = true}}, additional = rules.NONE, keys = rules.NONE}))
+	_ = mock.db_node(&frag, rules.Node{kinds = rules.EVERY_KIND, const_of = rules.Value("card"), array = -1, object = -1})
+	_ = mock.db_node(&frag, rules.Node{kinds = {.String}, array = -1, object = -1})
 
 	reg: model.Registry
 	defer model.destroy(&reg)
-	testing.expect_value(t, model.register(&reg, Payment, &frag), runtime.Allocator_Error.None)
+	testing.expect_value(t, model.register(&reg, Payment, &frag.d), runtime.Allocator_Error.None)
 
 	m, cerr := model.compile(&reg, Payment)
 	defer model.destroy(&m)
@@ -291,11 +267,11 @@ schema_applicators_and_unique_items :: proc(t: ^testing.T) {
 	defer model.free_value(&p2, type_info_of(Payment), context.allocator)
 	p2_lerr := both_load(t, &m, `{"kind":"card"}`, &p2)
 	defer model.error_destroy(p2_lerr)
-	expect_kind(t, p2_lerr, .No_Arm)
+	expect_kind(t, p2_lerr, .Missing_Field)
 	p2_in := Payment{kind = "card"}
 	p2_verr := model.validate(&m, &p2_in)
 	defer model.error_destroy(p2_verr)
-	expect_kind(t, p2_verr, .No_Arm)
+	expect_kind(t, p2_verr, .Wrong_Kind)
 
 	sink: model.Sink
 	defer model.destroy(&sink)
@@ -308,6 +284,36 @@ schema_applicators_and_unique_items :: proc(t: ^testing.T) {
 		expect_kind(t, err3, .Not_Unique)
 		testing.expect(t, len(sink.entries) == 1 && sink.entries[0].kind == .Not_Unique && sink.entries[0].pointer == "/tags")
 	}
+
+	// B089 C3: `.One_Match` union keeps a nested arm's fragment semantics.
+	Even_Arm :: distinct int
+	One_U :: union { Even_Arm, string }
+	ef := mock.db_init(); defer rules.description_destroy(&ef.d)
+	_ = mock.db_node(&ef, rules.Node{kinds = {.Integer}, rules = {multiple_of = "2"}, array = -1, object = -1})
+	ureg: model.Registry; defer model.destroy(&ureg)
+	testing.expect_value(t, model.register(&ureg, model.Union_Rule{type = One_U, mode = .One_Match}), nil)
+	testing.expect_value(t, model.register(&ureg, Even_Arm, &ef.d), nil)
+	um, ucerr := model.compile(&ureg, One_U); defer model.destroy(&um); testing.expect_value(t, ucerr, nil)
+	judged_as_loaded(t, &um, `4`); judged_as_loaded(t, &um, `3`)
+	bad_u := One_U(Even_Arm(3))
+	uverr := model.validate(&um, &bad_u); defer model.error_destroy(uverr)
+	expect_kind(t, uverr, .Not_Multiple)
+
+	// B089 C4: >64 branches (`2^7 = 128`) beside an `unknown` capture map refuses with `.Unsupported("patternProperties")`.
+	Cap_Rec :: struct { extra: map[string]int `stury:",unknown"` }
+	bf := mock.db_init(); defer rules.description_destroy(&bf.d)
+	leaf_n := mock.db_node(&bf, rules.Node{kinds = {.Object}, array = -1, object = -1})
+	parts := make([]rules.Node_Index, 7, bf.d.allocator)
+	for i in 0 ..< 7 {
+		alts := make([]rules.Node_Index, 2, bf.d.allocator); alts[0], alts[1] = leaf_n, leaf_n
+		parts[i] = mock.db_node(&bf, rules.Node{kinds = {.Object}, any_of = alts, array = -1, object = -1})
+	}
+	bf.d.root = mock.db_node(&bf, rules.Node{kinds = {.Object}, all_of = parts, array = -1, object = -1})
+	breg: model.Registry; defer model.destroy(&breg)
+	testing.expect_value(t, model.register(&breg, Cap_Rec, &bf.d), nil)
+	bm, berr := model.compile(&breg, Cap_Rec); defer model.destroy(&bm); defer model.error_destroy(berr)
+	bme, bok := berr.(model.Model_Error)
+	testing.expect(t, bok && bme.kind == .Unsupported && bme.want.text == "patternProperties")
 
 	model.sink_clear(&sink)
 	p3_in := Payment{kind = "cash", tags = {"x", "x"}}

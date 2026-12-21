@@ -112,6 +112,8 @@ problem_messages_follow_the_redaction_pattern_grammar :: proc(t: ^testing.T) {
 		{"/items/*/n", "/items/3/m", false},
 		{"/a~1b", "/a~1b/c", true},
 		{"/a", "/ab", false},
+		{"/~2", "/*", false},
+		{"", "", true},
 	}
 	for c in cases {
 		e := model.Error_Entry{kind = .Wrong_Kind, pointer = c.pointer, operand = "visible"}
@@ -219,6 +221,15 @@ redaction_arbitrary_paths_and_wildcards :: proc(t: ^testing.T) {
 	testing.expect(t, !strings.contains(s, "Bearer 123"))
 	testing.expect(t, !strings.contains(s, "application/json"))
 	testing.expect(t, !strings.contains(s, "do-not-leak"))
+
+	root_s, rserr := dumped(&m, &v, {redact_paths = {""}})
+	testing.expect(t, rserr == nil && root_s == `"[REDACTED]"`)
+	meta["*"] = "star-val"
+	t2, t2err := dumped(&m, &v, {redact_paths = {"/~2"}})
+	testing.expect(t, t2err == nil && strings.contains(t2, `"*":"star-val"`))
+	sm, smerr := model.compile(nil, string); defer model.destroy(&sm); testing.expect_value(t, smerr, nil)
+	sv := "secret"; ss, sserr := dumped(&sm, &sv, {redact_paths = {""}})
+	testing.expect(t, sserr == nil && ss == `"[REDACTED]"`)
 }
 
 @(test)
@@ -232,7 +243,7 @@ redaction_errors_and_problem_never_leak_secrets :: proc(t: ^testing.T) {
 
 	reg: model.Registry
 	defer model.destroy(&reg)
-	testing.expect_value(t, model.register_after(&reg, Login, "password", proc(pw: string, r: ^model.Report) {
+	testing.expect_value(t, model.register(&reg, Login, "password", proc(pw: string, r: ^model.Report) {
 		if pw == "secret12345" {
 			model.fail(r, "rejected password value: secret12345")
 		}
@@ -303,7 +314,7 @@ secret_with_judged_unique_one_match_schema_and_stury_flags :: proc(t: ^testing.T
 	reg: model.Registry
 	defer model.destroy(&reg)
 	testing.expect_value(t, model.register_union(&reg, model.Union_Rule{type = Ambig, mode = .One_Match}), nil)
-	testing.expect_value(t, model.register_validator(&reg, Vault, proc(v: Vault, r: ^model.Report) {
+	testing.expect_value(t, model.register(&reg, Vault, proc(v: Vault, r: ^model.Report) {
 		if v.token == "leaked-val" {
 			model.fail_at(r, "token", "bad token leaked-val")
 		}

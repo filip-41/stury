@@ -17,20 +17,29 @@ MAX_CAPTURES :: 32767 // ONIG_MAX_CAPTURE_NUM
 // call stacks are smaller.
 MAX_PARSE_DEPTH :: 128 when ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32 else 1024
 
+Name_Span :: struct {
+	first, last: i32,
+}
+
 Parser :: struct {
-	src:      string,
-	i:        int,
-	flags:    Options, // flags in force in the current group, which (?i) changes until the group's end
-	names:    [dynamic]string, // group n's name at index n, "" for none. Index 0 is the whole match
-	groups:   [dynamic]^Node,
-	open:     [dynamic]int, // numbers of the groups being parsed, innermost last
-	refs:     [dynamic]^Node, // backreferences and conditions, resolved once every group is known
-	calls:    [dynamic]^Node, // calls, resolved the same way
-	tags:     [dynamic]string, // the tags of callouts, written [tag]
-	callouts: [dynamic]^Callout,
-	err:      string,
-	depth:    int, // nesting of the groups being parsed, 2 per group, checked against MAX_PARSE_DEPTH
-	head:     bool, // at the first atom of an absent or condition branch, where `(?:...)` stays a group (group_head)
+	src:          string,
+	i:            int,
+	flags:        Options, // flags in force in the current group, which (?i) changes until the group's end
+	names:        [dynamic]string, // group n's name at index n, "" for none. Index 0 is the whole match
+	name_set:     map[string]struct{}, // lazily populated under ECMA once len(names) > 32
+	name_index:   map[string]Name_Span, // lazy: populated on first named ref or call
+	name_next:    [dynamic]i32, // next group index with same name (0 = end), parallel to p.names
+	name_indexed: int, // next group index to index (starts at 1 when active)
+	groups:       [dynamic]^Node,
+	open:         [dynamic]int, // numbers of the groups being parsed, innermost last
+	refs:         [dynamic]^Node, // backreferences and conditions, resolved once every group is known
+	calls:        [dynamic]^Node, // calls, resolved the same way
+	tags:         map[string]i32, // tag -> callout slot index (-1 for non-counting callouts)
+	tag_refs:     [dynamic]Tag_Ref, // operands referencing tags, resolved in resolve_tags
+	callouts:     [dynamic]Callout,
+	err:          string,
+	depth:        int, // nesting of the groups being parsed, 2 per group, checked against MAX_PARSE_DEPTH
+	head:         bool, // at the first atom of an absent or condition branch, where `(?:...)` stays a group (group_head)
 }
 
 // Returns the pattern's tree, or Oniguruma's message when it does not compile.
@@ -88,12 +97,16 @@ next_rune :: proc "contextless" (p: ^Parser) -> rune {
 }
 
 // Reads at most `most` digits of `base` at s[j^:] and advances `j^` past them. Returns their value capped at `limit`,
-// and how many.
-number :: proc "contextless" (s: string, j: ^int, limit: int, base := 10, most := max(int)) -> (n: int, digits: int) {
+// how many digits were read, and whether the value overflowed `limit`.
+number :: proc "contextless" (s: string, j: ^int, limit: int, base := 10, most := max(int)) -> (n, digits: int, overflow: bool) {
 	for ; digits < most && j^ < len(s); digits += 1 {
 		digit := int(spell.HEX_NIBBLE[s[j^]])
 		if digit >= base { break }
-		n = limit if limit < digit || n > (limit - digit) / base else n * base + digit
+		if overflow || limit < digit || n > (limit - digit) / base {
+			n, overflow = limit, true
+		} else {
+			n = n * base + digit
+		}
 		j^ += 1
 	}
 	return
@@ -180,7 +193,7 @@ parse_cat :: proc(p: ^Parser) -> ^Node {
 		// Under ECMA any `(?:...)` group may be repeated, whatever it holds; at `p.head` it also stays unsplit.
 		was_head := p.head
 		head := (was_head || p.flags.ecma) && strings.has_prefix(p.src[p.i:], "(?:")
-		quoted := strings.has_prefix(p.src[p.i:], `\Q`)
+		quoted := !p.flags.ecma && strings.has_prefix(p.src[p.i:], `\Q`)
 		p.head = false
 		atom := parse_atom(p)
 		if p.err != "" { return nil }
@@ -239,11 +252,7 @@ plain_run :: proc(p: ^Parser) -> (n: ^Node) {
 	}
 	after := end
 	if !p.flags.ecma && after < len(p.src) && p.src[after] == '(' {
-		for strings.has_prefix(p.src[after:], "(?#") {
-			next := comment_end(p.src, after)
-			if next < 0 { break }
-			after = next
-		}
+		after = skip_comments(p.src, after)
 	}
 	repeated := false
 	if after < len(p.src) {
@@ -258,7 +267,10 @@ plain_run :: proc(p: ^Parser) -> (n: ^Node) {
 	stop := last if repeated else end
 	if len(copied) > 0 {
 		if stop > seg {
-			if _, err := append(&copied, p.src[seg:stop]); err != nil || !gate_ok() { return fail(p, MEMORY_ERROR) }
+			if _, err := append(&copied, p.src[seg:stop]); err != nil || !gate_ok() {
+				n = nil
+				return fail(p, MEMORY_ERROR)
+			}
 		} else if repeated {
 			resize(&copied, last_len)
 		}
@@ -285,14 +297,26 @@ comment_end :: proc "contextless" (src: string, at: int) -> int {
 	return -1
 }
 
+// Advances past consecutive closed `(?#...)` comments starting at `at`.
+@(private = "file")
+skip_comments :: proc(src: string, at: int) -> int {
+	p := at
+	for strings.has_prefix(src[p:], "(?#") {
+		next := comment_end(src, p)
+		if next < 0 { break }
+		p = next
+	}
+	return p
+}
+
 // Skips what lies between tokens: `(?#...)` comments, which leave a quantifier after them to the atom before, and
 // under (?x) white space and `#` comments. An unclosed `(?#` is left to parse_group to refuse.
 @(private = "file")
 skip_ignored :: proc(p: ^Parser) {
 	for !at_end(p) {
 		if !p.flags.ecma && strings.has_prefix(p.src[p.i:], "(?#") {
-			next := comment_end(p.src, p.i)
-			if next < 0 { return }
+			next := skip_comments(p.src, p.i)
+			if next == p.i { return }
 			p.i = next
 			continue
 		}
@@ -382,13 +406,11 @@ parse_quantifiers :: proc(p: ^Parser, atom: ^Node) -> ^Node {
 
 @(private = "file")
 Nested :: enum u8 {
-	// The outer repeat becomes a repeat of the inner repeat's body, of the kind simple_repeat numbers 0 to 5.
-	Q, // ?
-	A, // *
-	P, // +
-	QQ, // ??
-	AQ, // *?
-	PQ, // +?
+	// The outer repeat becomes a repeat of the inner repeat's body, keeping simple_repeat's 0..5 ordinals.
+	A    = 1, // *
+	P    = 2, // +
+	QQ   = 3, // ??
+	AQ   = 4, // *?
 	Asis, // both repeats stay as written
 	Del, // the inner repeat replaces the outer one
 	P_QQ, // kept as `(?:a+)??`
@@ -424,7 +446,7 @@ reduce_nested :: proc(outer: ^Node) {
 	case .Del:
 		outer.kids[0] = inner.kids[0]
 		outer.min, outer.max, outer.greedy = inner.min, inner.max, inner.greedy
-	case .Q, .A, .P, .QQ, .AQ, .PQ:
+	case .A, .P, .QQ, .AQ:
 		s := int(r)
 		outer.kids[0] = inner.kids[0]
 		outer.min, outer.max, outer.greedy = int(s % 3 == 2), 1 if s % 3 == 0 else -1, s < 3
@@ -480,7 +502,7 @@ parse_interval :: proc(p: ^Parser) -> (lo, hi: int, ok: bool) {
 	digits: int
 	most := int(max(i32)) if p.flags.ecma else MAX_REPEAT + 1
 	lo_start := j
-	if lo, digits = number(p.src, &j, most); digits == 0 {
+	if lo, digits, _ = number(p.src, &j, most); digits == 0 {
 		return
 	}
 	lo_s := p.src[lo_start:j]
@@ -489,7 +511,7 @@ parse_interval :: proc(p: ^Parser) -> (lo, hi: int, ok: bool) {
 	if j < len(p.src) && p.src[j] == ',' {
 		j += 1
 		hi_start := j
-		if hi, digits = number(p.src, &j, most); digits == 0 {
+		if hi, digits, _ = number(p.src, &j, most); digits == 0 {
 			hi = -1
 		} else {
 			hi_s = p.src[hi_start:j]

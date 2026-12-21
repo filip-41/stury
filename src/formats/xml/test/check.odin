@@ -91,4 +91,24 @@ test_check_value_xml_node_ref_preserves_format :: proc(t: ^testing.T) {
 	rb_nested := check.check_value(rules.Value(nested[:]), &plan)
 	defer check.result_destroy(&rb_nested)
 	testing.expect(t, !rb_nested.valid)
+
+	// G165-F03 / R1-C4: root `Node_Ref` rejects `doc.partial != nil` via `check_document_node`.
+	part_doc := good_doc
+	part_err: tape.Partial
+	part_doc.partial = &part_err
+	rp := check.check_value(rules.Node_Ref{doc = &part_doc, node = tape.ROOT}, &plan)
+	defer check.result_destroy(&rp)
+	testing.expect(t, !rp.valid && rp.err.kind == .Unsupported)
+
+	// G165-F02: nested XML `Node_Ref` keeps XML's `.Group` default for repeated `<tag>`.
+	p_grp := testkit.rules_compile_object_plan(t, {{name = "tag", item_kinds = {.String}, required = true}}, wrappers = {"book"})
+	defer check.plan_destroy(&p_grp)
+	g_doc, gd_err := xml.build(transmute([]u8)string(`<book><tag>a</tag><tag>b</tag></book>`))
+	testing.expect_value(t, gd_err, nil)
+	defer tape.destroy(&g_doc)
+	book_node, bp := tape.member({&g_doc, nil}, tape.ROOT, "book")
+	testing.expect_value(t, bp, tape.Presence.Found)
+	rg_nested := check.check_value(rules.Value([]rules.Member_Value{{key = "book", value = rules.Node_Ref{doc = &g_doc, node = book_node}}}), &p_grp)
+	defer check.result_destroy(&rg_nested)
+	testing.expect(t, rg_nested.valid)
 }

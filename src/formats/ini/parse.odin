@@ -98,12 +98,15 @@ UNQUOTED_BUILD_STOP: [256]bool = {
 }
 
 @(private = "file")
-single_hits16 :: #force_inline proc "contextless" (v: config.V16) -> bool {
+V16 :: #simd[16]u8
+
+@(private = "file")
+single_hits16 :: #force_inline proc "contextless" (v: V16) -> bool {
 	when !kernel.NO_SIMD {
-		hi := simd.lanes_ge(v, config.V16(0x80))
-		ctrl := simd.lanes_lt(v, config.V16(0x20))
-		del := simd.lanes_eq(v, config.V16(0x7F))
-		sq := simd.lanes_eq(v, config.V16('\''))
+		hi := simd.lanes_ge(v, V16(0x80))
+		ctrl := simd.lanes_lt(v, V16(0x20))
+		del := simd.lanes_eq(v, V16(0x7F))
+		sq := simd.lanes_eq(v, V16('\''))
 		return kernel.any_lane16(simd.bit_or(simd.bit_or(hi, ctrl), simd.bit_or(sq, del)))
 	} else {
 		_ = v
@@ -113,17 +116,17 @@ single_hits16 :: #force_inline proc "contextless" (v: config.V16) -> bool {
 
 @(private = "file")
 single_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
-	return (w & config.SWAR_HIGH) != 0 || config.swar_has_less(w, 0x20) || config.swar_has_byte(w, 0x7F) || config.swar_has_byte(w, '\'')
+	return (w & kernel.SWAR_HIGH) != 0 || kernel.swar_has_less(w, 0x20) || kernel.swar_has_byte(w, 0x7F) || kernel.swar_has_byte(w, '\'')
 }
 
 @(private = "file")
-unquoted_hits16 :: #force_inline proc "contextless" (v: config.V16) -> bool {
+unquoted_hits16 :: #force_inline proc "contextless" (v: V16) -> bool {
 	when !kernel.NO_SIMD {
-		hi := simd.lanes_ge(v, config.V16(0x80))
-		ctrl := simd.lanes_lt(v, config.V16(0x20))
-		del := simd.lanes_eq(v, config.V16(0x7F))
-		hash := simd.lanes_eq(v, config.V16('#'))
-		semi := simd.lanes_eq(v, config.V16(';'))
+		hi := simd.lanes_ge(v, V16(0x80))
+		ctrl := simd.lanes_lt(v, V16(0x20))
+		del := simd.lanes_eq(v, V16(0x7F))
+		hash := simd.lanes_eq(v, V16('#'))
+		semi := simd.lanes_eq(v, V16(';'))
 		m := simd.bit_or(simd.bit_or(hi, ctrl), simd.bit_or(hash, semi))
 		return kernel.any_lane16(simd.bit_or(m, del))
 	} else {
@@ -134,20 +137,20 @@ unquoted_hits16 :: #force_inline proc "contextless" (v: config.V16) -> bool {
 
 @(private = "file")
 unquoted_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
-	return (w & config.SWAR_HIGH) != 0 || config.swar_has_less(w, 0x20) || config.swar_has_byte(w, 0x7F) || config.swar_has_byte(w, '#') || config.swar_has_byte(w, ';')
+	return (w & kernel.SWAR_HIGH) != 0 || kernel.swar_has_less(w, 0x20) || kernel.swar_has_byte(w, 0x7F) || kernel.swar_has_byte(w, '#') || kernel.swar_has_byte(w, ';')
 }
 
 @(private = "file")
-unquoted_build_hits16 :: #force_inline proc "contextless" (v: config.V16) -> bool {
+unquoted_build_hits16 :: #force_inline proc "contextless" (v: V16) -> bool {
 	when !kernel.NO_SIMD {
-		hi := simd.lanes_ge(v, config.V16(0x80))
-		ctrl := simd.lanes_lt(v, config.V16(0x20))
-		del := simd.lanes_eq(v, config.V16(0x7F))
-		hash := simd.lanes_eq(v, config.V16('#'))
-		semi := simd.lanes_eq(v, config.V16(';'))
-		dq := simd.lanes_eq(v, config.V16('"'))
-		sq := simd.lanes_eq(v, config.V16('\''))
-		bs := simd.lanes_eq(v, config.V16('\\'))
+		hi := simd.lanes_ge(v, V16(0x80))
+		ctrl := simd.lanes_lt(v, V16(0x20))
+		del := simd.lanes_eq(v, V16(0x7F))
+		hash := simd.lanes_eq(v, V16('#'))
+		semi := simd.lanes_eq(v, V16(';'))
+		dq := simd.lanes_eq(v, V16('"'))
+		sq := simd.lanes_eq(v, V16('\''))
+		bs := simd.lanes_eq(v, V16('\\'))
 		m1 := simd.bit_or(simd.bit_or(hi, ctrl), simd.bit_or(hash, semi))
 		m2 := simd.bit_or(simd.bit_or(dq, sq), simd.bit_or(bs, del))
 		return kernel.any_lane16(simd.bit_or(m1, m2))
@@ -159,14 +162,14 @@ unquoted_build_hits16 :: #force_inline proc "contextless" (v: config.V16) -> boo
 
 @(private = "file")
 unquoted_build_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
-	return (w & config.SWAR_HIGH) != 0 ||
-		config.swar_has_less(w, 0x20) ||
-		config.swar_has_byte(w, 0x7F) ||
-		config.swar_has_byte(w, '#') ||
-		config.swar_has_byte(w, ';') ||
-		config.swar_has_byte(w, '"') ||
-		config.swar_has_byte(w, '\'') ||
-		config.swar_has_byte(w, '\\')
+	return (w & kernel.SWAR_HIGH) != 0 ||
+		kernel.swar_has_less(w, 0x20) ||
+		kernel.swar_has_byte(w, 0x7F) ||
+		kernel.swar_has_byte(w, '#') ||
+		kernel.swar_has_byte(w, ';') ||
+		kernel.swar_has_byte(w, '"') ||
+		kernel.swar_has_byte(w, '\'') ||
+		kernel.swar_has_byte(w, '\\')
 }
 
 @(private)
@@ -287,15 +290,9 @@ tree_destroy :: proc(t: ^Ini_Tree) {
 }
 
 @(private = "file")
-try_append :: #force_inline proc(arr: ^[dynamic]$T, elem: T) -> bool {
-	n, err := append(arr, elem)
-	return err == nil && n > 0
-}
-
-@(private = "file")
 ensure_notes :: proc(t: ^Ini_Tree, slot: ^u32) -> (n: ^Notes, ok: bool) {
 	if slot^ == 0 {
-		if !try_append(&t.notes, Notes{}) {
+		if tape.try_append(&t.notes, Notes{}) != nil {
 			return nil, false
 		}
 		slot^ = u32(len(t.notes))
@@ -572,7 +569,7 @@ scan_line_tail :: #force_inline proc "contextless" (src: []u8, from: int, after_
 	after := config.skip_hws(src, from, n)
 	if after < n && src[after] != '\n' && src[after] != '\r' {
 		if src[after] == '#' || src[after] == ';' {
-			cend, bad_at, trunc, cok := config.scan_comment_line(src, after, false)
+			cend, bad_at, trunc, _, cok := config.scan_comment_line(src, after, false)
 			if !cok {
 				return bad_at, {}, bad(bad_at, .Truncated if trunc else .Bad_Char, .Cut_Utf8 if trunc else .Invalid_Utf8)
 			}
@@ -653,7 +650,7 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 		}
 		// Full-line comment (`#` or `;`)
 		if c == '#' || c == ';' {
-			line_end, bad_at, trunc, ok := config.scan_comment_line(src, p, false)
+			line_end, bad_at, trunc, _, ok := config.scan_comment_line(src, p, false)
 			if !ok {
 				return bad(bad_at, .Truncated if trunc else .Bad_Char, .Cut_Utf8 if trunc else .Invalid_Utf8)
 			}
@@ -661,7 +658,7 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 				if pending_n == 0 {
 					pending_lo = u32(len(t.comments))
 				}
-				if !try_append(&t.comments, Comment{lo = u64(p), n = u32(line_end - p)}) {
+				if tape.try_append(&t.comments, Comment{lo = u64(p), n = u32(line_end - p)}) != nil {
 					return hook.walk_result(u64(p), hook.WALK_NO_MEMORY)
 				}
 				pending_n += 1
@@ -781,7 +778,7 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 					first    = NIL,
 					last     = NIL,
 				}
-				if !try_append(&t.sections, sec) {
+				if tape.try_append(&t.sections, sec) != nil {
 					return hook.walk_result(u64(sec_open), hook.WALK_NO_MEMORY)
 				}
 				if !root_insert(t, sec_hash, sec_idx, .Section) {
@@ -954,7 +951,7 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 					}
 					entry_idx := u32(len(t.entries))
 					key_tok := tape.Token{lo = u64(key_lo), n = u32(key_hi - key_lo), kind = .String, role = .Key}
-					if !try_append(&t.entries, Entry{key = key_tok, next = NIL}) {
+					if tape.try_append(&t.entries, Entry{key = key_tok, next = NIL}) != nil {
 						return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
 					}
 					if !root_insert(t, kh, entry_idx, .Global) {
@@ -979,7 +976,7 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 					}
 				}
 				key_tok := tape.Token{lo = u64(key_lo), n = u32(key_hi - key_lo), kind = .String, role = .Key}
-				if !try_append(&t.entries, Entry{key = key_tok, next = NIL}) {
+				if tape.try_append(&t.entries, Entry{key = key_tok, next = NIL}) != nil {
 					return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
 				}
 				sec := &t.sections[cur_sec]
@@ -1035,7 +1032,7 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 						return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
 					}
 				}
-				if !try_append(&t.entries, Entry{key = key_tok, val = val_tok, next = NIL}) {
+				if tape.try_append(&t.entries, Entry{key = key_tok, val = val_tok, next = NIL}) != nil {
 					return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
 				}
 				if t.root_first == NIL {
@@ -1081,7 +1078,7 @@ parse_ini :: proc(t: ^Ini_Tree, src: []u8, opts: Options, $VALIDATE: bool) -> Ve
 						return hook.walk_result(u64(key_lo), hook.WALK_NODES)
 					}
 				}
-				if !try_append(&t.entries, Entry{key = key_tok, val = val_tok, next = NIL}) {
+				if tape.try_append(&t.entries, Entry{key = key_tok, val = val_tok, next = NIL}) != nil {
 					return hook.walk_result(u64(key_lo), hook.WALK_NO_MEMORY)
 				}
 				sec := &t.sections[cur_sec]
@@ -1323,7 +1320,7 @@ scan_unquoted_value_slow :: #force_no_inline proc "contextless" (src: []u8, val_
 					is_comment = after_ws && (has_content || next_is_ws_or_eol)
 				}
 				if is_comment {
-					cend, bad_at, trunc, cok := config.scan_comment_line(src, p, false)
+					cend, bad_at, trunc, _, cok := config.scan_comment_line(src, p, false)
 					if !cok {
 						return {}, {}, bad_at, bad(bad_at, .Truncated if trunc else .Bad_Char, .Cut_Utf8 if trunc else .Invalid_Utf8)
 					}

@@ -293,10 +293,10 @@ bench_decimal_multiple :: proc(_: ^Probe_Data) -> u64 {
 	sum: u64
 	for _ in 0 ..< 32 {
 		for p in DECIMAL_PAIRS {
-			dx := rules.decimal_of(p.x)
-			dy := rules.decimal_of(p.y)
-			m, ex := rules.decimal_multiple_of(dx, dy)
-			cmp := rules.decimal_compare(dx, dy)
+			dx := spell.decimal_parse(p.x)
+			dy := spell.decimal_parse(p.y)
+			m, ex := spell.decimal_multiple_of(dx, dy)
+			cmp := spell.decimal_compare(dx, dy)
 			sum = sum * 31 + (u64(1) if m else 0) + (u64(2) if ex else 0) + u64(cmp + 2)
 		}
 	}
@@ -387,7 +387,7 @@ bench_format_ascii :: proc(_: ^Probe_Data) -> u64 {
 	sum: u64
 	for _ in 0 ..< 64 {
 		for tc in ASCII_FORMATS {
-			ok := rules.format_valid(tc.f, tc.s, context.allocator)
+			ok, _ := rules.format_valid(tc.f, tc.s, context.allocator)
 			sum = sum * 31 + (u64(3) if ok else 1)
 		}
 	}
@@ -398,7 +398,7 @@ bench_format_idna :: proc(_: ^Probe_Data) -> u64 {
 	sum: u64
 	for _ in 0 ..< 32 {
 		for tc in IDNA_FORMATS {
-			ok := rules.format_valid(tc.f, tc.s, context.allocator)
+			ok, _ := rules.format_valid(tc.f, tc.s, context.allocator)
 			sum = sum * 31 + (u64(5) if ok else 1)
 		}
 	}
@@ -409,7 +409,7 @@ bench_uri_template :: proc(_: ^Probe_Data) -> u64 {
 	sum: u64
 	for _ in 0 ..< 64 {
 		for tc in URI_FORMATS {
-			ok := rules.format_valid(tc.f, tc.s, context.allocator)
+			ok, _ := rules.format_valid(tc.f, tc.s, context.allocator)
 			u := rules.uri_split(tc.s)
 			sum = sum * 31 + (u64(7) if ok else 1) + u64(len(u.path)) + (u64(1) if u.has_fragment else 0)
 		}

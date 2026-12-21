@@ -5,6 +5,7 @@ import "core:container/handle_map"
 import "core:slice"
 import base_sort "stury:lib/base/sort"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -130,7 +131,7 @@ end_tag_matches_key :: proc "contextless" (doc: ^tape.Document, k: tape.Token, a
 		sp, lax, pos := src[k.lo:][:k.n], k.spelling & tape.SPELLING_LAX != 0, at + 2
 		for c in sp {
 			if lax && c == 0 {
-				if pos + 3 > u64(len(src)) || src[pos] != 0xEF || src[pos + 1] != 0xBF || src[pos + 2] != 0xBD { return false }
+				if pos + 3 > u64(len(src)) || string(src[pos:][:3]) != string(spell.REPLACEMENT[:]) { return false }
 				pos += 3
 				continue
 			}
@@ -162,7 +163,7 @@ collect_read_ons :: proc(ov: ^Overlay, allocator: runtime.Allocator) -> (out: [d
 	doc := ov.base
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
 	ebuf: [128]u8 = ---
-	for n in edit.dynamic_iter_next(&it) {
+	for n, _ in handle_map.dynamic_iterate(&it) {
 		if !n.has_edits || n.state != .Replaced || n.base == tape.NO_NODE || n.base == tape.ROOT || tape.is_text_key(doc.nodes[n.base - 1]) { continue }
 		el := html_element_of(doc, n.base)
 		ename, ename_owned := key_name_temp(doc, n.base - 1, ebuf[:], allocator)

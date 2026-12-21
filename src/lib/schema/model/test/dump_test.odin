@@ -289,23 +289,25 @@ model_streaming_dump_keys_of_every_origin :: proc(t: ^testing.T) {
 	}
 }
 
-@(private = "file")
-Named :: struct {
-	name: string `model:"validate=not_registered"`,
-}
-
 @(test)
-dump_check_keeps_the_kind_of_a_failure_that_is_not_a_refused_value :: proc(t: ^testing.T) {
+dump_check_turns_refused_value_into_check_failed_and_propagates_oom :: proc(t: ^testing.T) {
 	util.deadline(t)
-	m, cerr := model.compile(nil, Named, {defer_validators = true})
+	Short :: struct { name: string `model:"len>=3"` }
+	m, cerr := model.compile(nil, Short)
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
-	v := Named{name = "n"}
+	v := Short{name = "n"}
 	_, err := dumped(&m, &v, {check = true})
 	defer model.error_destroy(err)
 	me, ok := err.(model.Model_Error)
-	testing.expect(t, ok && me.kind == .Missing_Validator)
+	testing.expect(t, ok && me.kind == .Check_Failed && me.want.text == "too_short")
+
+	f := util.Failing{backing = runtime.heap_allocator(), fail_at = 0}
+	_, oerr := dumped(&m, &v, {check = true}, allocator = util.failing_allocator(&f))
+	defer model.error_destroy(oerr)
+	_, is_oom := oerr.(runtime.Allocator_Error)
+	testing.expect(t, is_oom)
 }
 
 @(test)
@@ -407,18 +409,12 @@ cm_put_u64 :: #force_inline proc "contextless" (p: [^]u8, v: u64) -> [^]u8 #no_b
 
 @(private = "file")
 cm_put_f64 :: #force_inline proc "contextless" (p: [^]u8, f: f64) -> ([^]u8, bool) #no_bounds_check {
-	n, ok := spell.put_f64(p, f)
-	if !ok { return p, false }
-	if n >= 2 && p[n - 2] == '.' && p[n - 1] == '0' { n -= 2 }
-	return p[n:], true
+	return model.dump_put_f64(p, f)
 }
 
 @(private = "file")
 cm_put_f32 :: #force_inline proc "contextless" (p: [^]u8, f: f32) -> ([^]u8, bool) #no_bounds_check {
-	n, ok := spell.put_f32(p, f)
-	if !ok { return p, false }
-	if n >= 2 && p[n - 2] == '.' && p[n - 1] == '0' { n -= 2 }
-	return p[n:], true
+	return model.dump_put_f32(p, f)
 }
 
 @(private = "file")
@@ -799,4 +795,28 @@ dump_exclude_defaults_oom_no_leak :: proc(t: ^testing.T) {
 			break
 		}
 	}
+}
+
+@(test)
+omitempty_bit_set_decimal_and_array :: proc(t: ^testing.T) {
+	util.deadline(t)
+	Flag :: enum u8 { A, B }
+	Omit_Val :: struct {
+		bs:  bit_set[Flag] `stury:",omitempty"`,
+		dec: model.Decimal `stury:",omitempty"`,
+		arr: [3]i32        `stury:",omitempty"`,
+		k:   i32,
+	}
+	mo, emo := model.compile(nil, Omit_Val)
+	defer model.destroy(&mo)
+	testing.expect_value(t, emo, nil)
+	for zdec in ([]model.Decimal{{}, {text = "0"}, {text = "-0.00"}}) {
+		val := Omit_Val{dec = zdec, k = 7}
+		mout, merr := dumped(&mo, &val)
+		testing.expect_value(t, merr, nil)
+		testing.expect_value(t, mout, `{"k":7}`)
+	}
+	non_empty := Omit_Val{bs = {.A}, dec = {text = "1.5"}, arr = {0, 2, 0}, k = 7}
+	jne, _ := dumped(&mo, &non_empty)
+	testing.expect_value(t, jne, `{"bs":["A"],"dec":1.5,"arr":[0,2,0],"k":7}`)
 }

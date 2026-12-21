@@ -108,7 +108,7 @@ resolve_all :: proc(r: ^Reader) {
 		target, late, target_base, target_steps, why := target_of(r, p)
 		r.current_source = 0
 		if why != "" { fail(r, p.site, p.keyword, why); return }
-		if r.err.kind != .None { return }
+		if r.err.kind != .None || len(r.pending) == 0 { return }
 		if !place_reference(&r.d.nodes[p.node], target, p.keyword, late) {
 			fail(r, p.site, p.keyword, "is a second reference of its kind beside another")
 			return
@@ -117,7 +117,7 @@ resolve_all :: proc(r: ^Reader) {
 			add_base(r, p.owner, p.rel_path, target_base, target_steps)
 		}
 	}
-	if r.err.kind != .None { return }
+	if r.err.kind != .None || len(r.pending) == 0 { return }
 	looping := loop_nodes(r.d, r.scratch)
 	if looping == nil { return }
 	reached: []bool
@@ -310,19 +310,28 @@ with_resolution_chain :: proc(r: ^Reader, p: Pending, msg, target_doc, target_fr
 @(private = "file")
 target_of :: proc(r: ^Reader, p: Pending) -> (rules.Node_Index, bool, string, []tape.Step, string) {
 	uri, _, raw := strings.partition(p.uri, "#")
-	fragment, _, decoded := percent_decode(raw, r.scratch)
+	fragment, decoded := percent_decode(raw, r.scratch)
 	if !decoded {
 		return 0, false, "", nil, with_resolution_chain(r, p, "has a fragment with a broken escape", ref_label(uri) if uri != "" else "", raw)
 	}
 	sc, found := fetch(r, uri)
 	if !found {
 		missing_lbl := ref_label(uri) if uri != "" else (p.raw_ref if p.raw_ref != "" else p.uri)
-		msg := strings.concatenate({"names ", uri, ", which is not in the schema or VFS loader"}, r.scratch)
+		msg := strings.concatenate({"names ", uri, ", which is not in the schema or Ref_Loader"}, r.scratch)
 		return 0, false, "", nil, with_resolution_chain(r, p, msg, missing_lbl, fragment)
 	}
 	if fragment == "" { return r.memo[{sc.source, sc.root}], false, sc.base, nil, "" }
 	target_doc := ref_label(sc.base) if sc.source != p.site.source else ""
 	if fragment[0] == '/' {
+		step_scope :: proc(r: ^Reader, cur_sc: ^Scope, at: tape.Node_Index, steps_len: int, frag_start: ^int) -> bool {
+			next_sc := enter(r, cur_sc^, at)
+			if r.err.kind != .None { return false }
+			if next_sc.root != cur_sc.root || next_sc.source != cur_sc.source || next_sc.base != cur_sc.base {
+				cur_sc^ = next_sc
+				frag_start^ = steps_len
+			}
+			return true
+		}
 		parts, perr := spell.pointer_split(fragment, r.scratch)
 		if perr != .None {
 			msg := strings.concatenate({"has a fragment that is no JSON Pointer: it ", pointer_fault(perr)}, r.scratch)
@@ -334,12 +343,8 @@ target_of :: proc(r: ^Reader, p: Pending) -> (rules.Node_Index, bool, string, []
 		frag_steps := make([dynamic]tape.Step, 0, len(parts.tokens), r.scratch)
 		frag_start := 0
 		for name in parts.tokens {
-			if here == .Schema {
-				next_sc := enter(r, cur_sc, at)
-				if next_sc.root != cur_sc.root || next_sc.source != cur_sc.source || next_sc.base != cur_sc.base {
-					cur_sc = next_sc
-					frag_start = len(frag_steps)
-				}
+			if here == .Schema && !step_scope(r, &cur_sc, at, len(frag_steps), &frag_start) {
+				return 0, false, "", nil, ""
 			}
 			ok := false
 			if doc.nodes[at].kind == .Array {
@@ -358,12 +363,8 @@ target_of :: proc(r: ^Reader, p: Pending) -> (rules.Node_Index, bool, string, []
 			if !ok { return 0, false, "", nil, with_resolution_chain(r, p, "points at nothing", target_doc, fragment) }
 			here = position_below(here, name, doc, at)
 		}
-		if here == .Schema {
-			next_sc := enter(r, cur_sc, at)
-			if next_sc.root != cur_sc.root || next_sc.source != cur_sc.source || next_sc.base != cur_sc.base {
-				cur_sc = next_sc
-				frag_start = len(frag_steps)
-			}
+		if here == .Schema && !step_scope(r, &cur_sc, at, len(frag_steps), &frag_start) {
+			return 0, false, "", nil, ""
 		}
 		target_steps := frag_steps[frag_start:]
 		saved_path := len(r.path)
@@ -398,9 +399,11 @@ pointer_fault :: proc "contextless" (err: spell.Pointer_Error) -> string {
 
 @(private = "file")
 member_named :: proc(r: ^Reader, source: u32, doc: ^tape.Document, at: tape.Node_Index, name: string) -> (tape.Node_Index, bool) {
-	if doc.nodes[at].kind != .Object || doc_length(r, {source, at}, "$ref") < INDEX_FROM { return doc_member(doc, at, name, dups_in(r, doc)) }
-	index, built := r.indexes[{int(source), int(at)}]
+	if doc.nodes[at].kind != .Object { return doc_member(doc, at, name, dups_in(r, doc)) }
+	key := [2]int{int(source), int(at)}
+	index, built := r.indexes[key]
 	if !built {
+		if doc_length(r, {source, at}, "$ref") < INDEX_FROM { return doc_member(doc, at, name, dups_in(r, doc)) }
 		index = make(map[string]tape.Node_Index, 32, r.scratch)
 		rd := tape.Reader{doc = doc}
 		it, p, err := tape.children(rd, at, r.scratch)
@@ -408,11 +411,11 @@ member_named :: proc(r: ^Reader, source: u32, doc: ^tape.Document, at: tape.Node
 			for {
 				k, v, cp := tape.next_child(rd, &it, dups_in(r, doc))
 				if cp != .Found { break }
-				if key, kok := doc_child_key_string(rd, it, k, r.scratch); kok { index[key] = v }
+				if key_s, kok := doc_child_key_string(rd, it, k, r.scratch); kok { index[key_s] = v }
 			}
 		}
 		tape.destroy_children(&it)
-		r.indexes[{int(source), int(at)}] = index
+		r.indexes[key] = index
 	}
 	return index[name]
 }
@@ -435,8 +438,8 @@ position_below :: proc(here: Position, name: string, doc: ^tape.Document, at: ta
 	return .None
 }
 
-// Walks `doc` iteratively (bounded by `max_depth`) in schema-keyword positions (`position_below`) and
-// calls `on_id` with each resolved non-fragment `$id` / Draft-4 `id` URI found at or below `tape.ROOT`.
+// Walks `doc` iteratively (bounded by `max_depth`, defaulting to 64 when `<= 0`) in schema-keyword positions (`position_below`) and
+// calls `on_id` with each resolved non-fragment `$id` / heuristic `id` URI (without checking `$schema` for Draft 4) found at or below `tape.ROOT`.
 each_document_id :: proc(
 	doc: ^tape.Document,
 	dups: tape.Duplicates,
@@ -486,7 +489,7 @@ each_document_id :: proc(
 			id_node := head.dollar_id if head.dollar_id != tape.NO_NODE else head.id
 			if id_node != tape.NO_NODE && uint(id_node) < uint(len(doc.nodes)) {
 				id_tok := doc.nodes[id_node]
-				if id_tok.kind == .String || id_tok.kind == .Plain {
+				if is_text(id_tok.kind) {
 					id_buf: [256]u8 = ---
 					if id_raw, id_owned, id_st := tape.decode_text(doc, id_tok, id_buf[:], alloc); id_st == .Ok {
 						defer delete(id_owned, alloc)
@@ -590,22 +593,8 @@ register_loaded_doc :: proc(r: ^Reader, uri: string, loaded_doc: tape.Document, 
 		fail_memory(r, {}, "$ref")
 		return 0, false
 	}
-	if _, serr := append(&r.sources, doc); serr != nil {
-		fail_memory(r, {}, "$ref")
-		return 0, false
-	}
-	if _, uerr := append(&r.source_uris, uri); uerr != nil {
-		pop(&r.sources)
-		fail_memory(r, {}, "$ref")
-		return 0, false
-	}
-	if _, perr := append(&r.source_parent, r.current_source); perr != nil {
-		pop(&r.sources)
-		pop(&r.source_uris)
-		fail_memory(r, {}, "$ref")
-		return 0, false
-	}
-	idx := len(r.sources) - 1
+	idx, ok := push_source(r, doc, uri, r.current_source, "$ref")
+	if !ok { return 0, false }
 	r.loaded[uri] = idx
 	return idx, true
 }
@@ -624,13 +613,21 @@ fail_read :: proc(r: ^Reader, uri, message: string, terr: tape.Error) {
 }
 
 @(private = "file")
+meta_entry :: proc(uri: string) -> (text: string, draft: Maybe(Draft), found: bool) {
+	for m in META {
+		if m.uri == uri { return m.text, m.draft, true }
+	}
+	return "", nil, false
+}
+
+@(private = "file")
 load :: proc(r: ^Reader, uri: string) -> (int, bool) {
 	if source, found := r.loaded[uri]; found { return source, true }
 	opts := &r.res.opts
-	for m in META {
-		if m.uri != uri { continue }
+	if mtext, _, ok := meta_entry(uri); ok {
 		// The text is rodata: the build borrows it and must not write to it.
-		built, terr := read_text(meta_reader(r.res), transmute([]u8)m.text, r.res.allocator)
+		// Omits `opts^` intentionally so trusted vendored JSON bypasses caller `dups`/`budget`.
+		built, terr := read_text(meta_reader(r.res), transmute([]u8)mtext, r.res.allocator)
 		if terr != nil { fail_read(r, uri, "cannot read a vendored meta-schema: set Options.meta to a reader of JSON", terr); return 0, false }
 		return register_loaded_doc(r, uri, built, true)
 	}
@@ -640,7 +637,7 @@ load :: proc(r: ^Reader, uri: string) -> (int, bool) {
 			if owned { ld := loaded_doc; tape.destroy_document(&ld) }
 			if r.err.kind == .None {
 				if lerr.file == "" && uri != "" {
-					if lerr.owned && lerr.allocator.procedure != nil {
+					if lerr.allocator.procedure != nil {
 						if fl, ferr := strings.clone(uri, lerr.allocator); ferr == nil {
 							lerr.file = fl
 						}
@@ -700,10 +697,15 @@ read_text :: proc(with: Schema_Reader, src: []u8, allocator: runtime.Allocator, 
 @(private)
 meta_draft_of :: proc(uri: string) -> (Draft, bool) {
 	named, _, _ := strings.partition(uri, "#")
-	for m in META {
-		if d, is_draft := m.draft.?; is_draft && m.uri == named { return d, true }
-	}
+	if _, d, ok := meta_entry(named); ok { return d.? }
 	return {}, false
+}
+
+@(private)
+pick_meta_draft :: proc(r: ^Reader, named: string, inferred: Maybe(Draft)) -> Draft {
+	if md, ok := meta_draft_of(named); ok { return md }
+	if id, has := inferred.?; has { return id }
+	return r.res.opts.draft.? or_else .D2020_12
 }
 
 @(private)
@@ -719,7 +721,7 @@ dialect :: proc(r: ^Reader, uri: string, depth := 0) -> (draft: Draft, vocab: Vo
 	} else {
 		source, found = load(r, named)
 	}
-	if !found { return {}, {}, "names a meta-schema that is neither a draft's nor provided by the VFS loader" }
+	if !found { return {}, {}, "names a meta-schema that is neither a draft's nor provided by Ref_Loader" }
 	doc := r.sources[source]
 	draft, vocab = r.res.opts.draft.? or_else .D2020_12, ALL_VOCABS
 	required, has_vocab := doc_member(doc, at, "$vocabulary", dups_in(r, doc))
@@ -739,13 +741,7 @@ dialect :: proc(r: ^Reader, uri: string, depth := 0) -> (draft: Draft, vocab: Vo
 		inferred: Maybe(Draft)
 		vocab, inferred, why = vocabularies_of(r, doc, required)
 		if self_meta && why == "" {
-			if md, ok := meta_draft_of(named); ok {
-				draft = md
-			} else if id, has_id := inferred.?; has_id {
-				draft = id
-			} else {
-				draft = r.res.opts.draft.? or_else .D2020_12
-			}
+			draft = pick_meta_draft(r, named, inferred)
 		}
 	}
 	return

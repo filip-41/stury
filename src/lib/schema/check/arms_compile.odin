@@ -6,7 +6,7 @@ import "stury:lib/base/regex"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
-@(private)
+@(private = "file")
 Apply_Kind :: enum u8 {
 	Own,
 	Ref,
@@ -27,46 +27,39 @@ Apply_Kind :: enum u8 {
 	Unevaluated_Items,
 }
 
-@(private)
+@(private = "file")
 Apply_Pattern :: struct {
-	expression: string,
-	regex:      ^regex.Regex,
-	record:     i32,
+	regex:  ^regex.Regex,
+	record: i32,
 }
 
-@(private)
+@(private = "file")
 Apply_Dependent :: struct {
-	name:    string,
-	record:  i32,
-	keyword: string,
+	name:   string,
+	record: i32,
 }
 
 @(private)
 Apply :: struct {
-	kind:          Apply_Kind,
-	keyword:       string,
-	record:        i32,
-	arms:          []i32,
-	test:          i32,
-	then_rec:      i32,
-	else_rec:      i32,
-	patterns:      []Apply_Pattern,
-	named:         map[string]struct{},
-	additional:    i32,
-	dependents:    []Apply_Dependent,
-	min_contains:  u64,
-	max_contains:  u64,
-	extra:         struct #raw_union {
-		operands: []rules.Value,
-		keys:     []rules.Key_Constraint,
+	kind:   Apply_Kind,
+	record: i32,
+	extra:  struct #raw_union {
+		arms:       []i32,
+		cond:       struct { test, then_rec, else_rec: i32 },
+		pat:        struct { patterns: []Apply_Pattern, named: map[string]struct{}, additional: i32 },
+		dependents: []Apply_Dependent,
+		contains:   struct { min, max: u64 },
+		operands:   []rules.Value,
+		keys:       []rules.Key_Constraint,
+		evals:      ^Static_Eval,
 	},
-	evals:         ^Static_Eval,
 }
+#assert(size_of(rawptr) != 8 || size_of(Apply) == 64)
 
 @(private)
 arm_operands :: proc "contextless" (n: ^rules.Node) -> bool {
-	if c, has := n.const_of.?; has {
-		if k := rules.value_kind(c); k == .Object || k == .Array { return true }
+	if n.const_of != nil {
+		if k := rules.value_kind(n.const_of); k == .Object || k == .Array { return true }
 	}
 	if n.has_enum {
 		for v in n.enum_of {
@@ -96,7 +89,7 @@ holds :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index) -> boo
 		for dep in o.dependents {
 			if dep.node != nil { return true }
 		}
-		cur = resolve_end(b, d, b.arena, o.keys)
+		cur = resolve_end(b, d, o.keys)
 	}
 	return false
 }
@@ -133,10 +126,10 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 	push_ref :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, list: ^[dynamic]Apply, target: rules.Node_Index, kw: string) {
 		site := [1]tape.Step{tape.Name(kw)}
 		saved := b.scope
-		enter_scope(b, d, arena, target)
+		enter_scope(b, d, target)
 		rec := arm_record(b, d, arena, target, site[:])
 		b.scope = saved
-		push_checked(b, list, Apply{kind = .Ref, keyword = kw, record = rec})
+		push_checked(b, list, Apply{kind = .Ref, record = rec})
 	}
 	push_arms :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, list: ^[dynamic]Apply, kind: Apply_Kind, kw: string, nodes: []rules.Node_Index) -> bool {
 		if len(nodes) == 0 { return true }
@@ -149,7 +142,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 			site := [2]tape.Step{tape.Name(kw), tape.Index(i)}
 			arms[i] = arm_record(b, d, arena, a, site[:])
 		}
-		push_checked(b, list, Apply{kind = kind, keyword = kw, arms = arms})
+		push_checked(b, list, Apply{kind = kind, extra = {arms = arms}})
 		return true
 	}
 
@@ -168,13 +161,13 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 	}
 	if nt, has := n.not.?; has {
 		site := [1]tape.Step{tape.Name("not")}
-		push_checked(b, &list, Apply{kind = .Not, keyword = "not", record = arm_record(b, d, arena, nt, site[:])})
+		push_checked(b, &list, Apply{kind = .Not, record = arm_record(b, d, arena, nt, site[:])})
 	}
 	if test, has := n.cond.test.?; has && (n.cond.then != nil || n.cond.other != nil) {
 		if_s, th_s, el_s := [1]tape.Step{tape.Name("if")}, [1]tape.Step{tape.Name("then")}, [1]tape.Step{tape.Name("else")}
 		then_rec := arm_record(b, d, arena, n.cond.then.?, th_s[:]) if n.cond.then != nil else -1
 		else_rec := arm_record(b, d, arena, n.cond.other.?, el_s[:]) if n.cond.other != nil else -1
-		push_checked(b, &list, Apply{kind = .If, keyword = "if", test = arm_record(b, d, arena, test, if_s[:]), then_rec = then_rec, else_rec = else_rec})
+		push_checked(b, &list, Apply{kind = .If, extra = {cond = {test = arm_record(b, d, arena, test, if_s[:]), then_rec = then_rec, else_rec = else_rec}}})
 	}
 	if n.object >= 0 {
 		o := &d.objects[n.object]
@@ -192,7 +185,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 				}
 				expr := clone_str(b, arena, p.expression)
 				site := [2]tape.Step{tape.Name("patternProperties"), tape.Name(expr)}
-				pats[i] = {expression = expr, regex = re, record = arm_record(b, d, arena, p.node, site[:])}
+				pats[i] = {regex = re, record = arm_record(b, d, arena, p.node, site[:])}
 			}
 			named := make(map[string]struct{}, len(o.members), arena)
 			for m in o.members {
@@ -204,7 +197,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 				site := UNEVALUATED_PROPERTIES[:] if b.unevaluated[{0, n.object}] else ADDITIONAL[:]
 				add_rec = arm_record(b, d, arena, o.additional, site)
 			}
-			push_checked(b, &list, Apply{kind = .Patterns, keyword = "patternProperties", patterns = pats, named = named, additional = add_rec})
+			push_checked(b, &list, Apply{kind = .Patterns, extra = {pat = {patterns = pats, named = named, additional = add_rec}}})
 		}
 		deps := make([dynamic]Apply_Dependent, b.tables)
 		kw := "dependencies" if o.dependencies else "dependentSchemas"
@@ -212,18 +205,19 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 			if dn, has := dep.node.?; has {
 				nm := clone_str(b, arena, dep.name)
 				site := [2]tape.Step{tape.Name(kw), tape.Name(nm)}
-				push_checked(b, &deps, Apply_Dependent{name = nm, record = arm_record(b, d, arena, dn, site[:]), keyword = kw})
+				push_checked(b, &deps, Apply_Dependent{name = nm, record = arm_record(b, d, arena, dn, site[:])})
 			}
 		}
 		if len(deps) > 0 {
-			push_checked(b, &list, Apply{kind = .Dependent, keyword = kw, dependents = clone_slice(b, deps[:], arena)})
+			push_checked(b, &list, Apply{kind = .Dependent, extra = {dependents = clone_slice(b, deps[:], arena)}})
 		}
 		saved_ks := b.scope
-		keys := resolve_end(b, d, arena, o.keys)
+		keys := resolve_end(b, d, o.keys)
+		keys_held := keys != rules.NONE && holds(b, d, keys)
 		b.scope = saved_ks
-		if keys != rules.NONE && holds(b, d, keys) {
+		if keys_held {
 			site := [1]tape.Step{tape.Name("propertyNames")}
-			push_checked(b, &list, Apply{kind = .Names, keyword = "propertyNames", record = arm_record(b, d, arena, o.keys, site[:])})
+			push_checked(b, &list, Apply{kind = .Names, record = arm_record(b, d, arena, o.keys, site[:])})
 		}
 	}
 	if n.array >= 0 {
@@ -232,10 +226,8 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 			site := [1]tape.Step{tape.Name("contains")}
 			push_checked(b, &list, Apply{
 				kind = .Contains,
-				keyword = "contains",
 				record = arm_record(b, d, arena, c, site[:]),
-				min_contains = a.min_contains.? or_else 1,
-				max_contains = a.max_contains.? or_else max(u64),
+				extra = {contains = {min = a.min_contains.? or_else 1, max = a.max_contains.? or_else max(u64)}},
 			})
 		}
 		if len(a.keys) > 0 {
@@ -258,21 +250,21 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 					ckeys[ki].members = ms
 				}
 			}
-			push_checked(b, &list, Apply{kind = .Keys, keyword = "uniqueKeys", extra = {keys = ckeys}})
+			push_checked(b, &list, Apply{kind = .Keys, extra = {keys = ckeys}})
 		}
 	}
 	if n.rules.unique {
-		push_checked(b, &list, Apply{kind = .Unique, keyword = "uniqueItems"})
+		push_checked(b, &list, Apply{kind = .Unique})
 	}
 	if arm_operands(n) {
-		if c, has := n.const_of.?; has {
+		if n.const_of != nil {
 			ops, err := make([]rules.Value, 1, arena)
 			if err != nil {
 				refuse_plan(b, .No_Memory)
 				return nil, -1
 			}
-			ops[0] = clone_value(b, c, arena, b.tables)
-			push_checked(b, &list, Apply{kind = .Const, keyword = "const", extra = {operands = ops}})
+			ops[0] = clone_value(b, n.const_of, arena)
+			push_checked(b, &list, Apply{kind = .Const, extra = {operands = ops}})
 		}
 		if n.has_enum {
 			ops, err := make([]rules.Value, len(n.enum_of), arena)
@@ -281,16 +273,19 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 				return nil, -1
 			}
 			for v, i in n.enum_of {
-				ops[i] = clone_value(b, v, arena, b.tables)
+				ops[i] = clone_value(b, v, arena)
 			}
-			push_checked(b, &list, Apply{kind = .Enum, keyword = "enum", extra = {operands = ops}})
+			push_checked(b, &list, Apply{kind = .Enum, extra = {operands = ops}})
 		}
 	}
-	if up, has := n.unevaluated_properties.?; has {
-		push_checked(b, &list, Apply{kind = .Unevaluated_Properties, keyword = "unevaluatedProperties", record = arm_record(b, d, arena, up, UNEVALUATED_PROPERTIES[:]), evals = static_evaluates(b, arena, evaluates(b, d, arena, node, skip_own_uneval = true))})
-	}
-	if ui, has := n.unevaluated_items.?; has {
-		push_checked(b, &list, Apply{kind = .Unevaluated_Items, keyword = "unevaluatedItems", record = arm_record(b, d, arena, ui, UNEVALUATED_ITEMS[:]), evals = static_evaluates(b, arena, evaluates(b, d, arena, node, skip_own_uneval = true))})
+	if n.unevaluated_properties != nil || n.unevaluated_items != nil {
+		evals := static_evaluates(b, arena, evaluates(b, d, arena, node, skip_own_uneval = true))
+		if up, has := n.unevaluated_properties.?; has {
+			push_checked(b, &list, Apply{kind = .Unevaluated_Properties, record = arm_record(b, d, arena, up, UNEVALUATED_PROPERTIES[:]), extra = {evals = evals}})
+		}
+		if ui, has := n.unevaluated_items.?; has {
+			push_checked(b, &list, Apply{kind = .Unevaluated_Items, record = arm_record(b, d, arena, ui, UNEVALUATED_ITEMS[:]), extra = {evals = evals}})
+		}
 	}
 
 	applies = clone_slice(b, list[:], arena)
@@ -303,7 +298,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 
 @(private = "file")
 has_own_keywords :: proc(b: ^Builder, d: ^rules.Description, n: ^rules.Node) -> bool {
-	if n.kinds != rules.EVERY_KIND || n.integer_spelled || n.xsd_calendar || (!arm_operands(n) && (n.has_enum || n.const_of != nil)) {
+	if n.kinds != rules.EVERY_KIND || n.integer_spelled || n.xsd_calendar || n.xsd_decimal || n.xml_id_role != .None || (!arm_operands(n) && (n.has_enum || n.const_of != nil)) {
 		return true
 	}
 	r := n.rules

@@ -699,9 +699,7 @@ tree_matches_comments :: proc(wc: ^Tree_Walk_Ctx, v: query.Value, after_children
 			if st := ctx_step(ctx); st != .Ok { return false, st }
 			post := f.kind == .Comment_Foot || (f.lo >= subtree_end && f.lo >= node_start)
 			if post != after_children { continue }
-			body := string(tape.fact_body(doc, f))
-			if tape.fact_lead(f.spelling) > 0 && len(body) > 0 && body[0] == ' ' { body = body[1:] }
-			if tape.fact_tail(f.spelling) > 0 && len(body) > 0 && body[len(body) - 1] == ' ' { body = body[:len(body) - 1] }
+			body := tape.comment_text(doc, f)
 			leaf, vst := query.text_value(h, body)
 			if vst != .Ok { return false, vst }
 			defer query.release(h, leaf)

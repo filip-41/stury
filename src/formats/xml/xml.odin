@@ -57,7 +57,7 @@ error_message :: proc "contextless" (buf: []u8, err: tape.Error, src: []u8) -> s
 // document type declaration (or an external-only one) is validated on the threads of `opts.runner`, as a build reads it.
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, allocator := context.allocator) -> tape.Error {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	if xo, ok := opts.format.(tape.Xml_Options); ok && xo.arrays == .Schema {
 		return tape.Bad_Option{"format"}
 	}
@@ -83,7 +83,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, a
 // declaration is built on the threads of `opts.runner`, into the document one thread builds.
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	switch spec {
 	case .Xml:
 		if xo, ok := opts.format.(tape.Xml_Options); ok && xo.arrays == .Schema {
@@ -117,7 +117,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, allo
 // the facts of its nodes. A name in `{uri}local` form is `Bad_Option{"path"}`.
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Xml, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	if expanded_demand(demand) {
 		return {}, tape.Bad_Option{"path"}
 	}
@@ -143,7 +143,7 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Xml, re
 // the protocol `hook.check` checks, and has no `.Walk`.
 walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), allocator := context.allocator) -> (root_close: u64, err: tape.Error, tolerated: bool) {
 	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	if err = tape.options_refused(&FORMATS[S], opts); err != nil {
 		return
 	}

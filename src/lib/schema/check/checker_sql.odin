@@ -63,8 +63,12 @@ SQL_CMP_SYM := [rules.Sql_Cmp_Op]string {
 @(private, cold)
 init_plan_sql_checks :: #force_no_inline proc(b: ^Builder, arena: runtime.Allocator, checks: []rules.Sql_Check, as_array: bool) {
 	if len(checks) == 0 { return }
-	cols_dyn := make([dynamic]string, 0, len(checks) * 2, b.tables)
-	col_idx := make(map[string]u32, max(len(checks) * 2, 4), b.tables)
+	cols_dyn, cderr := make([dynamic]string, 0, len(checks) * 2, b.tables)
+	col_idx, cmerr := make(map[string]u32, max(len(checks) * 2, 4), b.tables)
+	if cderr != nil || cmerr != nil {
+		refuse_plan(b, .No_Memory)
+		return
+	}
 
 	intern_col :: proc(b: ^Builder, cols: ^[dynamic]string, idx: ^map[string]u32, arena: runtime.Allocator, name: string) -> (u32, bool) {
 		if existing, ok := idx^[name]; ok { return existing, true }
@@ -156,6 +160,15 @@ sql_state_destroy :: #force_no_inline proc(h: ^Checker) {
 }
 
 @(private = "file")
+sql_store_string_token :: #force_inline proc(h: ^Checker, src: []u8, buf: ^[dynamic]u8, dst: ^Sql_Val, t: tape.Token, txt: string, owned: bool) {
+	if !owned && t.spelling & tape.SPELLING_DECODE == 0 {
+		dst^ = {kind = .String, text = string(src[t.lo:][:t.n])}
+	} else {
+		sql_store_copy(h, buf, dst, .String, txt)
+	}
+}
+
+@(private = "file")
 sql_val_text :: #force_inline proc "contextless" (v: Sql_Val, buf: []u8) -> string {
 	return string(buf[v.buf_lo:][:v.buf_n]) if v.in_buf else v.text
 }
@@ -171,7 +184,15 @@ sql_store_copy :: proc(h: ^Checker, buf: ^[dynamic]u8, dst: ^Sql_Val, kind: Sql_
 }
 
 @(private = "file")
-sql_capture_token :: proc(h: ^Checker, buf: ^[dynamic]u8, dst: ^Sql_Val, t: tape.Token) {
+format_bin_mode :: #force_inline proc "contextless" (format: ^tape.Format) -> Bin_Mode {
+	if format != nil && .Binary in format.caps {
+		return .Binary_Typed if .Binary_Typed_Numbers in format.caps else .Binary
+	}
+	return .Text
+}
+
+@(private = "file")
+sql_capture_token :: proc(h: ^Checker, src: []u8, format: ^tape.Format, xml_ext: ^tape.Doc_Ext, bin_mode: Bin_Mode, buf: ^[dynamic]u8, dst: ^Sql_Val, t: tape.Token) {
 	if h.dups == .First && dst.kind != .Unset { return }
 	dst^ = {}
 	#partial switch t.kind {
@@ -183,73 +204,63 @@ sql_capture_token :: proc(h: ^Checker, buf: ^[dynamic]u8, dst: ^Sql_Val, t: tape
 		dst^ = {kind = .Bool, bool_val = false}
 	case .Number:
 		sbuf: [128]u8 = ---
-		raw, raw_owned, rok := token_decoded_scalar(h, t, sbuf[:])
+		raw, raw_owned, rok := token_decoded_scalar_src(src, format, xml_ext, bin_mode, h.scratch, t, sbuf[:])
 		if !rok {
-			dst.kind = .Other
+			if bin_mode == .Text { h.fatal = .No_Memory } else { dst.kind = .Other }
 			return
 		}
 		defer if raw_owned { delete(raw, h.scratch) }
 		nbuf: [128]u8 = ---
-		norm, norm_owned, nok := normalize_token_number(h, t, raw, nbuf[:])
-		if h.fatal != .None {
-			if norm_owned { delete(norm, h.scratch) }
-			return
-		}
-		if !nok || !rules.valid_decimal_text(norm) {
-			if norm_owned { delete(norm, h.scratch) }
+		norm, norm_owned, nok := normalize_token_number(h, src, format, bin_mode, t, raw, nbuf[:])
+		defer if norm_owned { delete(norm, h.scratch) }
+		if h.fatal != .None { return }
+		if !nok || !spell.valid_decimal_text(norm) {
 			dst.kind = .Other
 			return
 		}
 		sql_store_copy(h, buf, dst, .Number, norm)
-		if norm_owned { delete(norm, h.scratch) }
 	case .String:
 		if t.spelling & tape.SPELLING_DECODE == 0 {
-			dst^ = {kind = .String, text = string(h.src[t.lo:][:t.n])}
+			dst^ = {kind = .String, text = string(src[t.lo:][:t.n])}
 			return
 		}
 		sbuf: [128]u8 = ---
-		txt, owned, ok := token_decoded_scalar(h, t, sbuf[:])
+		txt, owned, ok := token_decoded_scalar_src(src, format, xml_ext, bin_mode, h.scratch, t, sbuf[:])
 		if !ok {
 			h.fatal = .No_Memory
 			return
 		}
-		sql_store_copy(h, buf, dst, .String, txt)
+		sql_store_string_token(h, src, buf, dst, t, txt, owned)
 		if owned { delete(txt, h.scratch) }
 	case .Plain:
 		sbuf: [128]u8 = ---
-		txt, owned, ok := token_decoded_scalar(h, t, sbuf[:])
+		txt, owned, ok := token_decoded_scalar_src(src, format, xml_ext, bin_mode, h.scratch, t, sbuf[:])
 		if !ok {
 			h.fatal = .No_Memory
 			return
 		}
 		defer if owned { delete(txt, h.scratch) }
-		if len(txt) == 0 || txt == "null" {
+		pk, _ := infer_plain_scalar_kind(txt)
+		#partial switch pk {
+		case .Null:
 			dst.kind = .Null
-			return
-		}
-		if txt == "true" || txt == "false" {
-			dst^ = {kind = .Bool, bool_val = txt == "true"}
-			return
-		}
-		if _, is_num := spell.number_strict(transmute([]u8)txt, 0, u64(len(txt))); is_num {
+		case .True, .False:
+			dst^ = {kind = .Bool, bool_val = pk == .True}
+		case .Number:
 			nbuf: [128]u8 = ---
-			norm, norm_owned, nst := rules.normalize_decimal_text(txt, nbuf[:], h.scratch)
+			norm, norm_owned, nst := spell.normalize_decimal_text(txt, nbuf[:], h.scratch)
 			defer if norm_owned { delete(norm, h.scratch) }
 			if nst == .Out_Of_Memory {
 				h.fatal = .No_Memory
 				return
 			}
-			if nst == .Ok && rules.valid_decimal_text(norm) {
+			if nst == .Ok && spell.valid_decimal_text(norm) {
 				sql_store_copy(h, buf, dst, .Number, norm)
 				return
 			}
 			dst.kind = .Other
-			return
-		}
-		if !owned && t.spelling & tape.SPELLING_DECODE == 0 {
-			dst^ = {kind = .String, text = string(h.src[t.lo:][:t.n])}
-		} else {
-			sql_store_copy(h, buf, dst, .String, txt)
+		case:
+			sql_store_string_token(h, src, buf, dst, t, txt, owned)
 		}
 	case:
 		dst.kind = .Other
@@ -264,7 +275,7 @@ sql_cmp_passes :: proc "contextless" (op: rules.Sql_Cmp_Op, a, b: Sql_Val, buf: 
 	}
 	cmp: int
 	if a.kind == .Number && b.kind == .Number {
-		cmp = rules.decimal_compare(rules.decimal_of(sql_val_text(a, buf)), rules.decimal_of(sql_val_text(b, buf)))
+		cmp = spell.decimal_compare(spell.decimal_parse(sql_val_text(a, buf)), spell.decimal_parse(sql_val_text(b, buf)))
 	} else if a.kind == .String && b.kind == .String {
 		cmp = strings.compare(sql_val_text(a, buf), sql_val_text(b, buf))
 	} else if a.kind == .Bool && b.kind == .Bool {
@@ -287,25 +298,27 @@ sql_cmp_passes :: proc "contextless" (op: rules.Sql_Cmp_Op, a, b: Sql_Val, buf: 
 sql_resolve_seq_col :: #force_inline proc "contextless" (h: ^Checker, st: ^Sql_State, reg_b: u64) -> i32 #no_bounds_check {
 	col := st.cur_col
 	st.cur_col = -1
-	if col < 0 && h.sp > 0 && .In_Seq in h.frames[h.sp - 1].flags && reg_b != 0 && reg_b != u64(uintptr(&DEAD_RECORD)) {
-		r := (^Record)(uintptr(reg_b) - size_of(Record))
-		col = sql_find_col(h.plan.sql_cols, h.plan.meta[r.meta].name)
+	if col < 0 && h.sp > 0 && .In_Seq in h.frames[h.sp - 1].flags {
+		if r := parent_record(reg_b); r != nil {
+			col = sql_find_col(h.plan.sql_cols, h.plan.meta[r.meta].name)
+		}
 	}
 	return col
 }
 
 @(private = "file")
-sql_eval_row_checks :: proc(h: ^Checker, vals: []Sql_Val, buf: []u8, row_at: u64, row_idx: int, row_owner: ^Record = nil) -> bool {
+sql_eval_row_checks :: proc(h: ^Checker, vals: []Sql_Val, buf: []u8, row_at: u64, row_idx: int, row_owner: ^Record = nil, kw_items := false) -> bool {
 	kw_step := [1]tape.Step{tape.Name("check")}
 	kw_items_step := [2]tape.Step{tape.Name("items"), tape.Name("check")}
 	inst_idx := [1]tape.Step{tape.Index(row_idx)}
 	inst_steps := inst_idx[:] if row_idx >= 0 else nil
-	kw_steps := kw_items_step[:] if row_idx >= 0 else kw_step[:]
+	kw_steps := kw_items_step[:] if (row_idx >= 0 || kw_items) else kw_step[:]
+	extra_kw := "items" if kw_items else ""
 
 	for chk in h.plan.sql_checks {
 		if !sql_cmp_passes(chk.op, vals[chk.lhs_col], vals[chk.rhs_col], buf) {
 			if row_owner != nil {
-				emit_or_first(h, .Not_Allowed, row_at, "check", chk.expected, row_owner)
+				emit_or_first(h, .Not_Allowed, row_at, "check", chk.expected, row_owner, extra_kw = extra_kw)
 				h.failed = true
 				if h.fatal != .None || can_stop_early(h) { return false }
 			} else {
@@ -334,15 +347,15 @@ checker_step_sql :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Re
 	}
 	if st.skip_plain {
 		if t.kind == .Object || t.kind == .Array {
-			if st.cur_col >= 0 {
+			if st.cur_col >= 0 && !(h.dups == .First && st.vals[st.cur_col].kind != .Unset) {
 				st.vals[st.cur_col] = {kind = .Other}
-				st.cur_col = -1
 			}
+			st.cur_col = -1
 			st.skip_end_plain = true
 			return s, .Skip
 		}
 		if st.cur_col >= 0 {
-			sql_capture_token(h, &st.vals_buf, &st.vals[st.cur_col], t)
+			sql_capture_token(h, h.src, h.format, h.xml_ext, h.bin_mode, &st.vals_buf, &st.vals[st.cur_col], t)
 			st.cur_col = -1
 		}
 		st.skip_plain = false
@@ -353,7 +366,8 @@ checker_step_sql :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Re
 	row_inner := int(h.plan.sql_row_depth) + 1
 	if t.role == .Key {
 		if st.in_row && st.depth == row_inner {
-			kstr, owned, ok := token_key_text(h, t)
+			kbuf: [128]u8 = ---
+			kstr, owned, ok := token_decoded_scalar(h, t, kbuf[:])
 			if !ok {
 				h.fatal = .No_Memory
 				return s, .Stop
@@ -372,6 +386,7 @@ checker_step_sql :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Re
 
 	if t.kind == .End {
 		closing_row := st.in_row && st.depth == row_inner
+		kw_items := h.plan.sql_row_depth == 1 && h.capture_depth > 0
 		row_owner := h.frames[h.sp - 1].owner if (closing_row && h.sp > 0) else &h.plan.records[0]
 		out, act := checker_step_plain(h, s, t)
 		if st.depth > 0 { st.depth -= 1 }
@@ -380,7 +395,7 @@ checker_step_sql :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Re
 			st.cur_col = -1
 			stop := false
 			if h.fatal == .None && !h.need_reread && (h.sink != nil || !h.failed) {
-				stop = !sql_eval_row_checks(h, st.vals, st.vals_buf[:], st.row_open_at, -1, row_owner)
+				stop = !sql_eval_row_checks(h, st.vals, st.vals_buf[:], st.row_open_at, -1, row_owner, kw_items)
 			}
 			sql_vals_clear(st.vals, &st.vals_buf)
 			if stop { return out, .Stop }
@@ -390,7 +405,7 @@ checker_step_sql :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Re
 
 	if t.kind == .Object || t.kind == .Array {
 		if st.in_row && st.depth == row_inner {
-			if col := sql_resolve_seq_col(h, st, s.b); col >= 0 {
+			if col := sql_resolve_seq_col(h, st, s.b); col >= 0 && !(h.dups == .First && st.vals[col].kind != .Unset) {
 				st.vals[col] = {kind = .Other}
 			}
 		}
@@ -406,7 +421,7 @@ checker_step_sql :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Re
 
 	if st.in_row && st.depth == row_inner {
 		if col := sql_resolve_seq_col(h, st, s.b); col >= 0 {
-			sql_capture_token(h, &st.vals_buf, &st.vals[col], t)
+			sql_capture_token(h, h.src, h.format, h.xml_ext, h.bin_mode, &st.vals_buf, &st.vals[col], t)
 			if h.fatal != .None { return s, .Stop }
 		}
 	}
@@ -428,6 +443,7 @@ sql_check_doc_row :: proc(h: ^Checker, doc: ^tape.Document, row_node: tape.Node_
 	defer tape.destroy_children(&it)
 	if p != .Found { return true }
 
+	doc_bin_mode := format_bin_mode(doc.format)
 	for {
 		kn, vn, cp := tape.next_child(r, &it, h.dups)
 		if cp != .Found { break }
@@ -440,9 +456,10 @@ sql_check_doc_row :: proc(h: ^Checker, doc: ^tape.Document, row_node: tape.Node_
 		ci := sql_find_col(h.plan.sql_cols, kstr)
 		if owned { delete(kstr, h.scratch) }
 		if ci < 0 { continue }
+		if h.dups == .Group && vals[ci].kind != .Unset { vals[ci] = {kind = .Other}; continue }
 		vn_node := doc.nodes[vn]
 		tok := tape.Token{lo = vn_node.lo, n = vn_node.n, kind = vn_node.kind, role = .Value, spelling = vn_node.spelling}
-		sql_capture_token(h, buf, &vals[ci], tok)
+		sql_capture_token(h, doc.src, doc.format, doc.ext, doc_bin_mode, buf, &vals[ci], tok)
 		if h.fatal != .None { return false }
 	}
 	return sql_eval_row_checks(h, vals, buf[:], doc.nodes[row_node].lo, row_idx)
@@ -512,31 +529,32 @@ sql_capture_value :: proc(h: ^Checker, buf: ^[dynamic]u8, dst: ^Sql_Val, v: rule
 		sql_store_copy(h, buf, dst, .Number, s)
 	case f64:
 		s := strconv.write_float(sbuf[:], x, 'g', -1, 64, {})
-		if rules.valid_decimal_text(s) {
+		if spell.valid_decimal_text(s) {
 			sql_store_copy(h, buf, dst, .Number, s)
 		} else {
 			dst.kind = .Other
 		}
 	case rules.Number_Text:
-		nbuf: [128]u8 = ---
-		norm, norm_owned, nst := rules.normalize_decimal_text(x.text, nbuf[:], h.scratch)
-		defer if norm_owned { delete(norm, h.scratch) }
-		if nst == .Out_Of_Memory {
-			h.fatal = .No_Memory
-			return
-		}
-		if nst == .Ok && rules.valid_decimal_text(norm) {
-			sql_store_copy(h, buf, dst, .Number, norm)
+		if spell.valid_decimal_text(x.text) {
+			sql_store_copy(h, buf, dst, .Number, x.text)
 		} else {
-			dst.kind = .Other
+			nbuf: [128]u8 = ---
+			norm, norm_owned, nst := spell.normalize_decimal_text(x.text, nbuf[:], h.scratch)
+			defer if norm_owned { delete(norm, h.scratch) }
+			if nst == .Out_Of_Memory {
+				h.fatal = .No_Memory
+				return
+			}
+			if nst == .Ok && spell.valid_decimal_text(norm) {
+				sql_store_copy(h, buf, dst, .Number, norm)
+			} else {
+				dst.kind = .Other
+			}
 		}
 	case rules.Node_Ref:
 		if x.doc != nil && uint(x.node) < uint(len(x.doc.nodes)) {
-			saved_src, saved_fmt, saved_ext := h.src, h.format, h.xml_ext
-			h.src, h.format, h.xml_ext = x.doc.src, x.doc.format, x.doc.ext
-			defer h.src, h.format, h.xml_ext = saved_src, saved_fmt, saved_ext
 			n := x.doc.nodes[x.node]
-			sql_capture_token(h, buf, dst, {lo = n.lo, n = n.n, kind = n.kind, role = .Value, spelling = n.spelling})
+			sql_capture_token(h, x.doc.src, x.doc.format, x.doc.ext, format_bin_mode(x.doc.format), buf, dst, {lo = n.lo, n = n.n, kind = n.kind, role = .Value, spelling = n.spelling})
 		} else {
 			dst.kind = .Other
 		}
@@ -558,6 +576,7 @@ sql_check_val_row :: proc(h: ^Checker, v: rules.Value, vals: []Sql_Val, buf: ^[d
 	for m in mems {
 		ci := sql_find_col(h.plan.sql_cols, m.key)
 		if ci < 0 { continue }
+		if h.dups == .Group && vals[ci].kind != .Unset { vals[ci] = {kind = .Other}; continue }
 		sql_capture_value(h, buf, &vals[ci], m.value)
 		if h.fatal != .None { return false }
 	}
@@ -566,9 +585,5 @@ sql_check_val_row :: proc(h: ^Checker, v: rules.Value, vals: []Sql_Val, buf: ^[d
 
 @(private, cold)
 sql_check_value :: #force_no_inline proc(h: ^Checker, v: rules.Value) {
-	if ref, is_ref := v.(rules.Node_Ref); is_ref && ref.doc != nil && uint(ref.node) < uint(len(ref.doc.nodes)) {
-		sql_check_document(h, ref.doc, ref.node)
-		return
-	}
 	sql_check_rows(h, v)
 }

@@ -126,7 +126,8 @@ enum {
     STURY_CAP_WALKS_ALONE  = 1u << 4,
     STURY_CAP_FOLD_CSS     = 1u << 5,
     STURY_CAP_EXT_TAGS     = 1u << 6,
-    STURY_CAP_PLAIN_EXPRS  = 1u << 7
+    STURY_CAP_PLAIN_EXPRS          = 1u << 7,
+    STURY_CAP_BINARY_TYPED_NUMBERS = 1u << 8
 };
 
 /* Document/format fact bitmask. */

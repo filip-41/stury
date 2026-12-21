@@ -1,5 +1,6 @@
 package yaml
 
+import "stury:lib/codec/config"
 import "stury:lib/core/tape"
 
 // YAML block collection parser (`-` sequences, `k: v` mappings, `?` explicit keys, `:` empty keys) with iterative
@@ -324,7 +325,7 @@ root_head :: proc(p: ^Parser, next_in: u64) -> int #no_bounds_check {
 	dir_head := blank_head
 	for i in blank_head ..< len(p.pending) {
 		c := p.pending[i]
-		if !tape.is_file_header_comment(p.src[c.lo : c.lo + u64(c.n)]) {
+		if !config.is_file_header_comment(p.src[c.lo : c.lo + u64(c.n)]) {
 			break
 		}
 		dir_head = i + 1

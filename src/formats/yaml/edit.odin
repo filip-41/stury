@@ -257,7 +257,7 @@ merge_of_node :: #force_inline proc "contextless" (cx: ^Cx, i: u32) -> i32 #no_b
 @(private)
 claim_seen :: proc(cx: ^Cx, node: u32, tag: u64, msg: string) -> Edit_Error {
 	k := u64(node) << 8 | tag
-	if _, existed := cx.seen[k]; existed { return edit.refuse(.Bad_Handle, msg, tape.Node_Index(node)) }
+	if _, existed := cx.seen[k]; existed { return edit.refuse(.Bad_Handle, msg) }
 	if _, merr := map_insert(&cx.seen, k, struct{}{}); merr != nil { return merr }
 	return nil
 }
@@ -322,7 +322,7 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 		for fo in n.facts {
 			if fo.kind == .Style && !fo.deleted && (fo.style == .Flow || fo.style == .Block) {
 				if !cx.opts.reflow {
-					return edit.refuse(.Layout_Reflow_Needed, "changing container style requires reflow", n.base, cx.lo[v])
+					return edit.refuse(.Layout_Reflow_Needed, "changing container style requires reflow", cx.lo[v])
 				}
 				has_reflow_style = true
 				reflow_to_flow = fo.style == .Flow
@@ -347,12 +347,12 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 				if !fo.deleted {
 					for l in fo.values {
 						for c in transmute([]u8)l {
-							if (c < 0x20 && c != '\t') || c == 0x7f { return edit.refuse(.Fact_No_Place, "comment contains control characters", tape.Node_Index(v)) }
+							if (c < 0x20 && c != '\t') || c == 0x7f { return edit.refuse(.Fact_No_Place, "comment contains control characters") }
 						}
-						if !utf8.valid_string(l) { return edit.refuse(.Fact_No_Place, "comment must be valid UTF-8", tape.Node_Index(v)) }
+						if !utf8.valid_string(l) { return edit.refuse(.Fact_No_Place, "comment must be valid UTF-8") }
 					}
 					if fo.kind == .Comment_Inline && len(fo.values) > 1 {
-						return edit.refuse(.Fact_No_Place, "inline comment cannot span multiple lines", tape.Node_Index(v))
+						return edit.refuse(.Fact_No_Place, "inline comment cannot span multiple lines")
 					}
 				}
 				continue
@@ -365,10 +365,10 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 			if defer_prop {
 				if !fo.deleted {
 					if len(fo.values) != 1 || len(fo.values[0]) == 0 {
-						return edit.refuse(.Fact_No_Place, "YAML tag/anchor/alias must be a single non-empty token", tape.Node_Index(v))
+						return edit.refuse(.Fact_No_Place, "YAML tag/anchor/alias must be a single non-empty token")
 					}
 					if !utf8.valid_string(fo.values[0]) {
-						return edit.refuse(.Fact_No_Place, "property must be valid UTF-8", tape.Node_Index(v))
+						return edit.refuse(.Fact_No_Place, "property must be valid UTF-8")
 					}
 				}
 				continue
@@ -376,7 +376,7 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 			apply_single_prop_fact(cx, v, fo) or_return
 		case .Tag_Number:
 			if fo.deleted { continue }
-			return edit.refuse(.Fact_No_Place, "YAML does not support numeric tag facts", n.base, cx.lo[v])
+			return edit.refuse(.Fact_No_Place, "YAML does not support numeric tag facts", cx.lo[v])
 		case .Style:
 			if n.state == .Replaced { continue }
 			if fo.deleted || fo.style == .None {
@@ -386,7 +386,7 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 					tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(v), cx.a) or_return
 					in_flow := .Flow in cx.flags[v]
 					shape, valid := shape_of(tk_tmp.text, Place{block = !in_flow, flow = in_flow})
-					if !valid { return edit.refuse(.Unspellable_Value, "YAML string must be valid UTF-8", n.base, cx.lo[v]) }
+					if !valid { return edit.refuse(.Unspellable_Value, "YAML string must be valid UTF-8", cx.lo[v]) }
 					step_ind := int(cx.opts.indent) if cx.opts.indent > 0 else 2
 					if shape == .Literal || shape == .Folded {
 						if b := spell_styled_scalar(tk_tmp.text, .Folded if shape == .Folded else .Literal, step_ind, cx.a) or_return; b != nil {
@@ -413,11 +413,11 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 			#partial switch fo.style {
 			case .Flow, .Block:
 				if !is_container(kind) {
-					return edit.refuse(.Fact_No_Place, "a container style applies only to a mapping or sequence", n.base, cx.lo[v])
+					return edit.refuse(.Fact_No_Place, "a container style applies only to a mapping or sequence", cx.lo[v])
 				}
 			case .Single, .Double, .Plain, .Literal, .Folded:
 				if kind != .String && kind != .Plain {
-					return edit.refuse(.Fact_No_Place, "a quoting style applies only to a string", n.base, cx.lo[v])
+					return edit.refuse(.Fact_No_Place, "a quoting style applies only to a string", cx.lo[v])
 				}
 				tk_tmp := edit.decode_node_text_tmp(cx.doc, tape.Node_Index(v), cx.a) or_return
 				step_ind := int(cx.opts.indent) if cx.opts.indent > 0 else 2
@@ -427,15 +427,15 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 				}
 			case .Hex, .Octal, .Binary:
 				if kind != .Number {
-					return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", n.base, cx.lo[v])
+					return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", cx.lo[v])
 				}
 				prefix, _, rok := yaml_radix_spec(cx.yaml_opts.dialect, fo.style)
 				if !rok {
-					return edit.refuse(.Fact_No_Place, "radix style is not supported in this YAML dialect", n.base, cx.lo[v])
+					return edit.refuse(.Fact_No_Place, "radix style is not supported in this YAML dialect", cx.lo[v])
 				}
 				num, nok := tape.node_number(cx.doc, tape.Node_Index(v))
 				if !nok || (num.kind != .Int && num.kind != .Uint) {
-					return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", n.base, cx.lo[v])
+					return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", cx.lo[v])
 				}
 				ev := edit.val_int(i64(num.bits)) if num.kind == .Int else edit.Edit_Value{kind = .Uint, u = num.bits}
 				buf := make([dynamic]u8, 0, 24, cx.a) or_return
@@ -445,14 +445,14 @@ apply_facts :: proc(cx: ^Cx, v: u32, n: ^edit.Edit_Node, h: Handle) -> Edit_Erro
 				}
 				wrote := edit.append_radix_int(&buf, ev, fo.style, prefix if fo.style == .Octal else "0o", hex_upper = hex_upper) or_return
 				if !wrote {
-					return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", n.base, cx.lo[v])
+					return edit.refuse(.Fact_No_Place, "a base style applies only to a non-negative integer", cx.lo[v])
 				}
 				place(cx, v, buf[:], {form = .Inline}, false) or_return
 			case:
-				return edit.refuse(.Fact_No_Place, "YAML does not support this style", n.base, cx.lo[v])
+				return edit.refuse(.Fact_No_Place, "YAML does not support this style", cx.lo[v])
 			}
 		case:
-			return edit.refuse(.Fact_No_Place, "YAML does not support this fact kind", n.base, cx.lo[v])
+			return edit.refuse(.Fact_No_Place, "YAML does not support this fact kind", cx.lo[v])
 		}
 	}
 	if has_reflow_style {
@@ -466,7 +466,7 @@ apply_single_comment_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Ed
 	claim_seen(cx, v, u64(fo.kind), "conflicting comment edits") or_return
 
 	if (.Flow in cx.flags[v]) && (fo.kind != .Comment_Inline || (cx.parent[v] != NIL && .Flow in cx.flags[cx.parent[v]])) {
-		if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "comment inside a flow collection requires reflow", tape.Node_Index(v), cx.lo[v]) }
+		if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "comment inside a flow collection requires reflow", cx.lo[v]) }
 		top := v
 		for cx.parent[top] != NIL && (.Flow in cx.flags[cx.parent[top]]) { top = cx.parent[top] }
 		if cx.parent[top] != NIL && (.Bracket in cx.flags[top]) {
@@ -474,16 +474,16 @@ apply_single_comment_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Ed
 			if !found { th = edit.handle_for_base(cx.ov, tape.Node_Index(top)) or_return }
 			return emit_yaml_reflow(cx, th, top)
 		}
-		return edit.refuse(.Layout_Reflow_Needed, "flow collection comment requires container reflow", tape.Node_Index(v), cx.lo[v])
+		return edit.refuse(.Layout_Reflow_Needed, "flow collection comment requires container reflow", cx.lo[v])
 	}
 
 	existing := edit.collect_base_facts(cx.doc, tape.Node_Index(v), fo.kind, cx.a) or_return
 	lines: []string = nil if fo.deleted else fo.values
 	for l in lines {
 		for c in transmute([]u8)l {
-			if (c < 0x20 && c != '\t') || c == 0x7f { return edit.refuse(.Fact_No_Place, "comment contains control characters", tape.Node_Index(v)) }
+			if (c < 0x20 && c != '\t') || c == 0x7f { return edit.refuse(.Fact_No_Place, "comment contains control characters") }
 		}
-		if !utf8.valid_string(l) { return edit.refuse(.Fact_No_Place, "comment must be valid UTF-8", tape.Node_Index(v)) }
+		if !utf8.valid_string(l) { return edit.refuse(.Fact_No_Place, "comment must be valid UTF-8") }
 	}
 
 	if len(lines) == 0 {
@@ -496,17 +496,17 @@ apply_single_comment_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Ed
 	b := make([dynamic]u8, 0, 64, cx.a) or_return
 	#partial switch fo.kind {
 	case .Comment_Inline:
-		if len(lines) > 1 { return edit.refuse(.Fact_No_Place, "inline comment cannot span multiple lines", tape.Node_Index(v)) }
+		if len(lines) > 1 { return edit.refuse(.Fact_No_Place, "inline comment cannot span multiple lines") }
 		if len(existing) > 0 {
 			spell_comment(&b, lines[0], fo.padded) or_return
 			return add_splice(cx, existing[0].lo, existing[0].lo + u64(existing[0].n), b[:], tape.Node_Index(v), false)
 		}
 		if is_block(cx, v) || (cx.doc.nodes[v].kind == .String && is_block_scalar_style(text_style_of(cx.doc.nodes[v].spelling))) {
-			if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "block collection or scalar has no line end for inline comment", tape.Node_Index(v), cx.lo[v]) }
-			return edit.refuse(.Fact_No_Place, "block node cannot hold inline comment directly", tape.Node_Index(v), cx.lo[v])
+			if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "block collection or scalar has no line end for inline comment", cx.lo[v]) }
+			return edit.refuse(.Fact_No_Place, "block node cannot hold inline comment directly", cx.lo[v])
 		}
 		if !rest_is_blank(src, cx.hi[v]) || bytes.index_byte(src[cx.hi[v]:content_end(src, cx.hi[v])], '#') >= 0 {
-			return edit.refuse(.Fact_No_Place, "no line end available for inline comment", tape.Node_Index(v), cx.hi[v])
+			return edit.refuse(.Fact_No_Place, "no line end available for inline comment", cx.hi[v])
 		}
 		append(&b, ' ') or_return
 		spell_comment(&b, lines[0], fo.padded) or_return
@@ -517,14 +517,14 @@ apply_single_comment_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Ed
 			return add_splice(cx, existing[0].lo, existing[0].lo + u64(existing[0].n), b[:], tape.Node_Index(v), false)
 		}
 		start := member_start(cx, v) or_return
-		if !yaml_first_on_line(src, start) { return edit.refuse(.Fact_No_Place, "node has no line of its own for head comment", tape.Node_Index(v), start) }
+		if !yaml_first_on_line(src, start) { return edit.refuse(.Fact_No_Place, "node has no line of its own for head comment", start) }
 		col := column_of(src, start)
 		put_spaces_to(&b, col) or_return
 		put_comment_lines(cx, &b, lines, fo.padded, col, true) or_return
 		ls := yaml_line_start(src, start)
 		return add_splice(cx, ls, ls, b[:], tape.Node_Index(v), false)
 	case .Comment_Foot:
-		if !is_block(cx, v) { return edit.refuse(.Fact_No_Place, "only block collections hold foot comments", tape.Node_Index(v), cx.lo[v]) }
+		if !is_block(cx, v) { return edit.refuse(.Fact_No_Place, "only block collections hold foot comments", cx.lo[v]) }
 		if len(existing) > 0 {
 			put_comment_lines(cx, &b, lines, fo.padded, column_of(src, existing[0].lo), false) or_return
 			return add_splice(cx, existing[0].lo, existing[0].lo + u64(existing[0].n), b[:], tape.Node_Index(v), false)
@@ -546,16 +546,16 @@ apply_single_prop_fact :: proc(cx: ^Cx, v: u32, fo: edit.Fact_Override) -> Edit_
 	claim_seen(cx, v, u64(fo.kind), "conflicting property edits") or_return
 	prefix := make([dynamic]u8, 0, 32, cx.a) or_return
 	if !fo.deleted {
-		if len(fo.values) != 1 || len(fo.values[0]) == 0 { return edit.refuse(.Fact_No_Place, "YAML tag/anchor/alias must be a single non-empty token", tape.Node_Index(v)) }
+		if len(fo.values) != 1 || len(fo.values[0]) == 0 { return edit.refuse(.Fact_No_Place, "YAML tag/anchor/alias must be a single non-empty token") }
 		body := fo.values[0]
-		if !utf8.valid_string(body) { return edit.refuse(.Fact_No_Place, "property must be valid UTF-8", tape.Node_Index(v)) }
+		if !utf8.valid_string(body) { return edit.refuse(.Fact_No_Place, "property must be valid UTF-8") }
 		sigil: u8 = '!' if fo.kind == .Tag else ('&' if fo.kind == .Anchor else '*')
 		if body[0] != sigil { append(&prefix, sigil) or_return }
 		append(&prefix, body) or_return
 	}
 
 	if .Alias in cx.flags[v] {
-		if fo.kind != .Alias || fo.deleted { return edit.refuse(.Unspellable_Value, "cannot edit tag or anchor on an alias node", tape.Node_Index(v), cx.lo[v]) }
+		if fo.kind != .Alias || fo.deleted { return edit.refuse(.Unspellable_Value, "cannot edit tag or anchor on an alias node", cx.lo[v]) }
 		return add_splice(cx, cx.lo[v], cx.hi[v], prefix[:], tape.Node_Index(v), false)
 	}
 	if fo.kind == .Alias {

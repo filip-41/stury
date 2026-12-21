@@ -22,8 +22,7 @@ query :: proc(r: tape.Reader, demand: ^tape.Demand, opts := tape.Options{}, allo
 	format := r.doc.format
 	path_read_refused(format, opts) or_return
 	m: hook.Read_Budget
-	a := hook.read_budget(&m, opts, allocator)
-	scratch := hook.scratch(opts, a, &m.scratch)
+	a, scratch := hook.read_budget(&m, opts, allocator)
 	room: Query_Room = ---
 	dups := tape.read_dups(format, opts.dups) if format != nil else (opts.dups if opts.dups != .Default else .Last)
 	simple_mode := len(demand.paths) == 1 && !demand.deep
@@ -108,11 +107,6 @@ room_list :: proc "contextless" (list: ^[dynamic]$T, room: []u8, allocator: runt
 	(^runtime.Raw_Dynamic_Array)(list)^ = {data = raw_data(room), len = 0, cap = len(room) / size_of(T), allocator = allocator}
 }
 
-@(private = "file")
-query_in_room :: #force_inline proc "contextless" (q: ^Query, p: rawptr) -> bool {
-	return uintptr(p) - uintptr(q.room) < size_of(Query_Room)
-}
-
 @(private, require_results)
 query_reserve :: #force_inline proc "contextless" (q: ^Query, list: ^[dynamic]$T, more: int) -> runtime.Allocator_Error {
 	raw := (^runtime.Raw_Dynamic_Array)(list)
@@ -145,38 +139,16 @@ query_pick :: #force_inline proc "contextless" (q: ^Query, n: u32) -> runtime.Al
 
 @(private = "file", cold, require_results)
 query_grow :: #force_no_inline proc "contextless" (q: ^Query, list: ^runtime.Raw_Dynamic_Array, size, align, least: int) -> runtime.Allocator_Error {
-	max_items := max(int) / size
-	when size_of(int) > 4 {
-		max_items = min(max_items, int(max(u32)))
-	}
-	if least > max_items || list.allocator.procedure == nil {
-		return .Out_Of_Memory
-	}
-	context = q.ctx
-	cur_cap := list.cap
-	in_room := query_in_room(q, list.data)
-	doubled := 2 * cur_cap if cur_cap <= max_items / 2 else max_items
-	want := min(max(doubled, 8, least), max_items)
-	if q.budget == nil && (size == size_of(Query_Answer) || size == size_of(Query_Simple)) && cur_cap < 65_536 && cur_cap <= max_items / 4 {
-		want = min(max(4 * cur_cap, want), max_items)
-	}
-	want = budget_grow_cap(q.budget, want, least, 0 if in_room else cur_cap, max_items, size)
-	data, got, err := alloc_backoff(nil if in_room else list.data, cur_cap, want, least, size, align, list.allocator)
+	in_room := ptr_in_room(q.room, list.data, size_of(Query_Room))
+	quad_burst := q.budget == nil && (size == size_of(Query_Answer) || size == size_of(Query_Simple))
+	data, got, err := room_grow_raw(q.ctx, list.allocator, q.budget, list.data, list.len, list.cap, size, align, least, in_room, 0, quad_burst)
 	if err != nil {
+		if !in_room && got > 0 {
+			list.data, list.cap = data, got
+		}
 		return err
 	}
-	if len(data) < got * size {
-		if in_room {
-			runtime.mem_free_bytes(data, list.allocator)
-		} else {
-			list.data, list.cap = raw_data(data), len(data) / size
-		}
-		return .Out_Of_Memory
-	}
-	if in_room && list.len > 0 {
-		runtime.mem_copy_non_overlapping(raw_data(data), list.data, list.len * size)
-	}
-	list.data, list.cap = raw_data(data), got
+	list.data, list.cap = data, got
 	return nil
 }
 
@@ -312,6 +284,7 @@ query_spent :: #force_no_inline proc "contextless" (q: ^Query, at: tape.Node_Ind
 // `pos` encodes document order: `2 * node` at a node, `2 * end - 1` just before `end` (`before = true`).
 // Each individual path emits answers in monotonically non-decreasing `pos` order, so once a limited path reaches
 // its `limit`, surplus answers are dropped immediately and `q.pending` triggers early stop when all paths settle.
+// Trailing `_: u32` matches `paths_fail`'s callback signature.
 @(private, require_results)
 query_answer :: #force_inline proc "contextless" (q: ^Query, node: tape.Node_Index, path: u32, outcome: tape.Presence, pos: u64, _: u32) -> runtime.Allocator_Error #no_bounds_check {
 	if len(q.made) > 0 {
@@ -383,26 +356,21 @@ query_document :: proc(q: ^Query) -> (result: tape.Document, err: runtime.Alloca
 		paths := len(dm.paths)
 		query_zero_u32(q, &q.live, paths) or_return
 		kept := q.live[:]
-		live := 0
 		for a in answers {
-			if limit := dm.paths[a.path].limit; limit == 0 || kept[a.path] < limit {
-				kept[a.path] += 1
-				live += 1
-			}
+			kept[a.path] += 1
 		}
-		x = tape.partial_block(paths, live, 0, 0, 0, q.dups, q.allocator) or_return
+		x = tape.partial_block(paths, len(answers), 0, 0, 0, q.dups, q.allocator) or_return
 		for p in 0 ..< paths {
 			x.starts[p + 1] = x.starts[p] + kept[p]
 		}
 		copy(kept, x.starts[:paths])
 		for a in answers {
-			if kept[a.path] < x.starts[a.path + 1] {
-				x.answers[kept[a.path]] = {a.node, a.outcome}
-				kept[a.path] += 1
-			}
+			x.answers[kept[a.path]] = {a.node, a.outcome}
+			kept[a.path] += 1
 		}
 	}
 	if src := doc.partial; src != nil {
+		// Preserve `src.dups` because it describes the stored `src.kept`/`src.missing` tree (per `tape/document.odin`).
 		x.kept, x.missing, x.names, x.dups, x.facts = src.kept, src.missing, src.names, src.dups, src.facts
 	} else {
 		x.facts = true
@@ -427,9 +395,7 @@ query_free :: proc(q: ^Query) {
 	}
 	free_list :: #force_inline proc(q: ^Query, list: ^[dynamic]$T) {
 		raw := (^runtime.Raw_Dynamic_Array)(list)
-		if raw.data != nil && !query_in_room(q, raw.data) {
-			runtime.mem_free_with_size(raw.data, raw.cap * size_of(T), raw.allocator)
-		}
+		free_room_list(raw.data, raw.cap * size_of(T), q.room, size_of(Query_Room), raw.allocator)
 	}
 	free_list(q, &q.answers)
 	free_list(q, &q.simple)
@@ -438,174 +404,4 @@ query_free :: proc(q: ^Query) {
 	free_list(q, &q.picks)
 	free_list(q, &q.pairs)
 	free_list(q, &q.made)
-}
-
-// Marks a pruned columnar row document (`qdoc`) as partial with full root column count `ncols_total`
-// and appends any pruned-away `missing_names` to `qdoc.partial` (allocating from arena `balloc`).
-@(require_results)
-finalize_pruned_row :: proc(
-	qdoc: ^tape.Document,
-	ncols_total: int,
-	missing_names: []string,
-	dups: tape.Duplicates,
-	balloc: runtime.Allocator,
-) -> tape.Error {
-	qdoc.nodes[0].spelling = (qdoc.nodes[0].spelling & tape.CONTAINER_STYLE) | tape.CONTAINER_PARTIAL | u16(min(ncols_total, int(tape.MAX_CHILDREN)))
-	if ncols_total >= int(tape.MAX_CHILDREN) {
-		if len(qdoc.counts) > 0 && qdoc.counts[0].node == tape.ROOT {
-			qdoc.counts[0].count = u32(ncols_total)
-		} else {
-			need_n := len(qdoc.counts) + 1
-			craw, cerr := tape.alloc_exact(need_n * size_of(tape.Child_Count), align_of(tape.Child_Count), balloc)
-			if cerr != nil { return cerr }
-			new_counts := ([^]tape.Child_Count)(raw_data(craw))[:need_n]
-			new_counts[0] = {node = tape.ROOT, count = u32(ncols_total)}
-			copy(new_counts[1:], qdoc.counts)
-			qdoc.counts = new_counts
-		}
-	}
-	if len(missing_names) > 0 {
-		old := qdoc.partial
-		paths := max(len(old.starts) - 1, 0) if old != nil else 0
-		old_answers := old.answers if old != nil else nil
-		old_kept := old.kept if old != nil else nil
-		old_missing := old.missing if old != nil else nil
-		old_names := old.names if old != nil else nil
-		use_dups := old.dups if old != nil else dups
-		facts := old.facts if old != nil else true
-		max_names := int(max(u32)) when size_of(int) > 4 else max(int)
-		add_bytes := 0
-		for m in missing_names {
-			if len(m) > max_names - add_bytes {
-				return .Out_Of_Memory
-			}
-			add_bytes += len(m)
-		}
-		if len(old_names) > max_names - add_bytes {
-			return .Out_Of_Memory
-		}
-		p, perr := tape.partial_block(
-			paths,
-			len(old_answers),
-			len(old_kept),
-			len(missing_names) + len(old_missing),
-			add_bytes + len(old_names),
-			use_dups,
-			balloc,
-		)
-		if perr != nil { return perr }
-		p.facts = facts
-		if old != nil {
-			copy(p.starts, old.starts)
-			copy(p.answers, old_answers)
-			copy(p.kept, old_kept)
-		}
-		nw := 0
-		for m, i in missing_names {
-			copy(p.names[nw:], m)
-			p.missing[i] = {node = tape.ROOT, lo = u32(nw), n = u32(len(m))}
-			nw += len(m)
-		}
-		if len(old_missing) > 0 {
-			copy(p.names[nw:], old_names)
-			for om, i in old_missing {
-				p.missing[len(missing_names) + i] = {node = om.node, lo = om.lo + u32(nw), n = om.n}
-			}
-		}
-		qdoc.partial = p
-	}
-	return nil
-}
-
-// Reports whether already-decoded columnar batch columns (`loaded`, nil meaning all columns) cover `want`.
-keep_cols_covered :: proc "contextless" (loaded: []bool, want: []bool, want_all: bool) -> bool {
-	if loaded == nil {
-		return true
-	}
-	if want_all || len(loaded) != len(want) {
-		return false
-	}
-	for w, i in want {
-		if w && !loaded[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// Projects top-level row `demand` onto a columnar schema of `len(keep_cols)` columns.
-// Marks columns with invalid UTF-8 names (via `col_invalid_utf8`) and matching `tape.Name` steps (via `col_equals`)
-// in `keep_cols`, collects unmatched demanded names in `missing_names`, and returns `all_cols = true` when every
-// column must be kept (or when demand uses a non-Name step / deep descent).
-@(require_results)
-analyze_row_demand :: proc(
-	demand: ^tape.Demand,
-	ctx: $C,
-	keep_cols: []bool,
-	missing_names: ^[dynamic]string,
-	$col_invalid_utf8: proc "contextless" (ctx: C, ci: int) -> bool,
-	$col_equals: proc "contextless" (ctx: C, ci: int, name: string) -> bool,
-) -> (all_cols: bool, err: tape.Error) {
-	clear(missing_names)
-	ncols := len(keep_cols)
-	if demand == nil || len(demand.nodes) == 0 || demand.deep {
-		for i in 0 ..< ncols { keep_cols[i] = true }
-		return true, nil
-	}
-	root := &demand.nodes[0]
-	if root.n_ends > 0 || root.descend != 0 {
-		for i in 0 ..< ncols { keep_cols[i] = true }
-		return true, nil
-	}
-	for ci in 0 ..< ncols {
-		if col_invalid_utf8(ctx, ci) {
-			keep_cols[ci] = true
-		}
-	}
-	if root.n_edges == 0 {
-		for k in keep_cols {
-			if !k {
-				return false, nil
-			}
-		}
-		return true, nil
-	}
-	for ei in root.edges ..< root.edges + root.n_edges {
-		e := demand.edges[ei]
-		if name, is_name := e.step.(tape.Name); is_name {
-			sname := string(name)
-			matched := false
-			for ci in 0 ..< ncols {
-				if col_equals(ctx, ci, sname) {
-					keep_cols[ci] = true
-					matched = true
-				}
-			}
-			if !matched {
-				seen := false
-				for prev in missing_names^ {
-					if prev == sname {
-						seen = true
-						break
-					}
-				}
-				if !seen {
-					if _, aerr := append(missing_names, sname); aerr != nil {
-						return false, aerr
-					}
-				}
-			}
-		} else {
-			for i in 0 ..< ncols { keep_cols[i] = true }
-			clear(missing_names)
-			return true, nil
-		}
-	}
-	for k in keep_cols {
-		if !k {
-			return false, nil
-		}
-	}
-	clear(missing_names)
-	return true, nil
 }

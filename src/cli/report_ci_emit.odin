@@ -9,6 +9,7 @@ import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:engine"
+import "stury:lib/base/spell"
 
 // CI report output serializers and shared token-tape JSON helpers.
 
@@ -131,7 +132,6 @@ ci_sarif_uri :: proc(path: string, alloc: runtime.Allocator) -> (s: string, owne
 	}
 	if !needs_esc { return path, false, true }
 
-	hex := "0123456789ABCDEF"
 	sb, serr := strings.builder_make(0, len(path) + 16, alloc)
 	if serr != nil { return "", false, false }
 	start := 0
@@ -144,7 +144,7 @@ ci_sarif_uri :: proc(path: string, alloc: runtime.Allocator) -> (s: string, owne
 		c := path[i]
 		colon_in_first_rel := !is_win_drive && c == ':' && (first_slash < 0 || i < first_slash)
 		if !is_rfc3986_path_safe(c) || colon_in_first_rel {
-			buf := [3]u8{'%', hex[c >> 4], hex[c & 0x0f]}
+			buf := [3]u8{'%', spell.HEX_UPPER[c >> 4], spell.HEX_UPPER[c & 0x0f]}
 			if _, werr := strings.write_bytes(&sb, buf[:]); werr != nil {
 				strings.builder_destroy(&sb)
 				return "", false, false

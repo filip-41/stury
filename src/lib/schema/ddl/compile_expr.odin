@@ -1,8 +1,6 @@
 // Explicit-stack SQL `CHECK` boolean expression compiler under SQL 3-valued logic and `LIKE` pattern lowering.
 package ddl
 
-import "base:runtime"
-import "core:slice"
 import "stury:lib/schema/rules"
 
 @(private)
@@ -20,10 +18,10 @@ check_single_column :: proc(c: ^Compiler, root: Expr_Index) -> (int, bool) {
 		e := c.parsed.exprs[idx]
 		#partial switch e.kind {
 		case .Ident, .Length_Call:
-			if e.table_qual != "" && !ascii_eq_fold(e.table_qual, c.tbl.name) {
+			if !expr_table_ok(c, e) {
 				return -1, false
 			}
-			ci := c_find_col(c, e.ident)
+			ci := column_index(c.tbl, e.ident)
 			if ci < 0 || (found >= 0 && found != ci) {
 				return -1, false
 			}
@@ -57,14 +55,11 @@ try_compile_cross_col_check :: proc(c: ^Compiler, idx: Expr_Index) -> (rules.Sql
 	if lhs.kind != .Ident || rhs.kind != .Ident {
 		return {}, false
 	}
-	if lhs.table_qual != "" && !ascii_eq_fold(lhs.table_qual, c.tbl.name) {
+	if !expr_table_ok(c, lhs) || !expr_table_ok(c, rhs) {
 		return {}, false
 	}
-	if rhs.table_qual != "" && !ascii_eq_fold(rhs.table_qual, c.tbl.name) {
-		return {}, false
-	}
-	li := c_find_col(c, lhs.ident)
-	ri := c_find_col(c, rhs.ident)
+	li := column_index(c.tbl, lhs.ident)
+	ri := column_index(c.tbl, rhs.ident)
 	if li < 0 || ri < 0 || li == ri {
 		return {}, false
 	}
@@ -109,7 +104,8 @@ wrap_allow_null :: proc(c: ^Compiler, raw_node: rules.Node_Index) -> (rules.Node
 	}
 	if rn.not != nil && rn.kinds == rules.EVERY_KIND && is_bare_node(rn) && len(rn.all_of) == 0 && len(rn.any_of) == 0 {
 		not_target := &c.d.nodes[rn.not.?]
-		if .Null not_in not_target.kinds || not_target.const_of != nil || not_target.has_enum {
+		_, is_null_const := not_target.const_of.(rules.Null)
+		if .Null not_in not_target.kinds || (not_target.const_of != nil && !is_null_const) || not_target.has_enum {
 			return raw_node, true
 		}
 	}
@@ -252,7 +248,9 @@ compile_table_leaf :: proc(c: ^Compiler, expr_idx: Expr_Index, e: Expr, strict_t
 	}
 	// An absent column the database fills in is no absent value in positive context;
 	// under `NOT` (`strict_true`), require presence so an omitted defaulted column is not falsely rejected.
-	req := atom_ne != .True && (strict_true || !(c.default_optional && c.tbl.columns[ci].has_default))
+	col := c.tbl.columns[ci]
+	default_non_null := col.has_default_lit && col.default_lit.kind != .Null
+	req := (atom_ne != .True || (strict_true && default_non_null)) && (strict_true || !col.has_default)
 	if atom_ne == .Unknown && !c.col_not_null[ci] {
 		if !strict_true {
 			req = false
@@ -288,147 +286,82 @@ compile_table_leaf :: proc(c: ^Compiler, expr_idx: Expr_Index, e: Expr, strict_t
 
 @(private = "file")
 compile_col_atom :: proc(c: ^Compiler, col_idx: int, e: Expr, non_null_k: rules.Kinds, top: bool) -> (rules.Node_Index, bool, Null_Eval) {
-	col_name := c.tbl.columns[col_idx].name
+	a := classify_col_atom(c, col_idx, e, non_null_k, top)
 
-	#partial switch e.kind {
+	switch a.kind {
+	case .Unsupported:
+		mark_uncompiled(c, e, a.err_msg)
+		return rules.NONE, false, .Unknown
+
+	case .True_Noop:
+		return c_scalar(c, rules.Node{kinds = rules.EVERY_KIND if a.bool_val else rules.Kinds{.String}}), !c.oom, .Unknown
+
 	case .Is_Null:
-		lhs := c.parsed.exprs[e.lhs]
-		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) {
-			mark_uncompiled(c, e, "unsupported IS NULL target in CHECK")
-			return rules.NONE, false, .Unknown
-		}
-		k := rules.EVERY_KIND - {.Null} if e.negated else rules.Kinds{.Null}
-		return c_scalar(c, rules.Node{kinds = k}), !c.oom, .False if e.negated else .True
+		k := rules.EVERY_KIND - {.Null} if a.negated else rules.Kinds{.Null}
+		return c_scalar(c, rules.Node{kinds = k}), !c.oom, .False if a.negated else .True
 
 	case .Is_Bool:
-		lhs := c.parsed.exprs[e.lhs]
-		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) || .Bool not_in non_null_k {
-			mark_uncompiled(c, e, "unsupported IS TRUE/FALSE target in CHECK")
-			return rules.NONE, false, .Unknown
-		}
-		inner := c_scalar(c, rules.Node{kinds = {.Bool}, const_of = rules.Value(e.lit.bool_val)})
-		if !e.negated {
+		inner := c_scalar(c, rules.Node{kinds = {.Bool}, const_of = rules.Value(a.bool_val)})
+		if !a.negated {
 			return inner, !c.oom, .False
 		}
 		return c_not(c, inner), !c.oom, .True
 
-	case .Ident:
-		if expr_matches_col(c, e, col_name) && .Bool in non_null_k {
-			return c_scalar(c, rules.Node{kinds = {.Bool}, const_of = rules.Value(true)}), !c.oom, .Unknown
+	case .Bool_Ident:
+		return c_scalar(c, rules.Node{kinds = {.Bool}, const_of = rules.Value(true)}), !c.oom, .Unknown
+
+	case .Str_Non_Empty:
+		if non_null_k == {.String} {
+			return c_scalar(c, rules.Node{kinds = {.String}, rules = {min_length = 1}}), !c.oom, .Unknown
 		}
-		mark_uncompiled(c, e, "unsupported identifier predicate in CHECK")
+		return c_not(c, c_scalar(c, rules.Node{kinds = {.String}, const_of = rules.Value("")})), !c.oom, .Unknown
+
+	case .Const:
+		v, vok := literal_to_value(c, a.lit)
+		if !vok { return rules.NONE, false, .Unknown }
+		return c_maybe_not(c, c_scalar(c, rules.Node{kinds = a.kinds, const_of = v}), a.negated)
+
+	case .Num_Range:
+		if a.between {
+			inner := c_scalar(c, rules.Node{kinds = a.kinds, rules = {minimum = c_keep(c, a.lo.text), maximum = c_keep(c, a.hi.text)}})
+			return c_maybe_not(c, inner, a.negated)
+		}
+		#partial switch a.op {
+		case .Gte, .Gt: return c_scalar(c, rules.Node{kinds = a.kinds, rules = {minimum = c_keep(c, a.lit.text), exclusive_minimum = a.op == .Gt}}), !c.oom, .Unknown
+		case .Lte, .Lt: return c_scalar(c, rules.Node{kinds = a.kinds, rules = {maximum = c_keep(c, a.lit.text), exclusive_maximum = a.op == .Lt}}), !c.oom, .Unknown
+		}
 		return rules.NONE, false, .Unknown
 
-	case .Compare:
-		target, op, lit, cok := normalize_compare(c, col_idx, e)
-		if !cok {
-			mark_uncompiled(c, e, "unsupported comparison in CHECK constraint")
+	case .Length_Range:
+		if a.between {
+			inner := c_scalar(c, rules.Node{kinds = {.String}, rules = {min_length = u64(max(a.lo.int_val, 0)), max_length = u64(a.hi.int_val)}})
+			return c_maybe_not(c, inner, a.negated)
+		}
+		if a.op == .Neq && a.lit.int_val > 0 {
+			eq_n := c_scalar(c, rules.Node{kinds = {.String}, rules = {min_length = u64(a.lit.int_val), max_length = u64(a.lit.int_val)}})
+			return c_maybe_not(c, eq_n, true)
+		}
+		n := rules.Node{kinds = {.String}}
+		if !apply_length_cmp(&n.rules, a.op, a.lit.int_val) {
+			mark_uncompiled(c, e, "unsatisfiable LENGTH comparison in CHECK")
 			return rules.NONE, false, .Unknown
 		}
-		if target.kind == .Length_Call {
-			if lit.kind != .Integer {
-				mark_uncompiled(c, e, "non-integer LENGTH comparison in CHECK")
-				return rules.NONE, false, .Unknown
-			}
-			if op == .Neq && lit.int_val > 0 {
-				eq_n := c_scalar(c, rules.Node{kinds = {.String}, rules = {min_length = u64(lit.int_val), max_length = u64(lit.int_val)}})
-				return c_maybe_not(c, eq_n, true)
-			}
-			n := rules.Node{kinds = {.String}}
-			if !apply_length_cmp(&n.rules, op, lit.int_val) {
-				mark_uncompiled(c, e, "unsatisfiable LENGTH comparison in CHECK")
-				return rules.NONE, false, .Unknown
-			}
-			return c_scalar(c, n), !c.oom, .Unknown
-		}
-		switch lit.kind {
-		case .Integer, .Decimal:
-			nk := non_null_k & {.Integer, .Number}
-			if nk == {} {
-				break
-			}
-			#partial switch op {
-			case .Gte, .Gt: return c_scalar(c, rules.Node{kinds = nk, rules = {minimum = c_keep(c, lit.text), exclusive_minimum = op == .Gt}}), !c.oom, .Unknown
-			case .Lte, .Lt: return c_scalar(c, rules.Node{kinds = nk, rules = {maximum = c_keep(c, lit.text), exclusive_maximum = op == .Lt}}), !c.oom, .Unknown
-			case .Eq, .Neq:
-				v, vok := literal_to_value(c, lit)
-				if !vok { return rules.NONE, false, .Unknown }
-				return c_maybe_not(c, c_scalar(c, rules.Node{kinds = nk, const_of = v}), op == .Neq)
-			}
-		case .String:
-			if op == .Neq && lit.text == "" {
-				return c_scalar(c, rules.Node{kinds = {.String}, rules = {min_length = 1}}), !c.oom, .Unknown
-			}
-			if op == .Eq || op == .Neq {
-				v, vok := literal_to_value(c, lit)
-				if !vok { return rules.NONE, false, .Unknown }
-				return c_maybe_not(c, c_scalar(c, rules.Node{kinds = {.String}, const_of = v}), op == .Neq)
-			}
-		case .Bool:
-			if op == .Eq || op == .Neq {
-				return c_scalar(c, rules.Node{kinds = {.Bool}, const_of = rules.Value(lit.bool_val if op == .Eq else !lit.bool_val)}), !c.oom, .Unknown
-			}
-		case .Null:
-			mark_uncompiled(c, e, "comparison with NULL in CHECK (use IS [NOT] NULL)")
-			return rules.NONE, false, .Unknown
-		}
-		mark_uncompiled(c, e, "unsupported comparison operator/type in CHECK")
-		return rules.NONE, false, .Unknown
-
-	case .Between:
-		lhs, lo, hi := c.parsed.exprs[e.lhs], c.parsed.exprs[e.rhs], c.parsed.exprs[e.hi]
-		if lo.kind != .Literal || hi.kind != .Literal || !expr_matches_col(c, lhs, col_name) {
-			mark_uncompiled(c, e, "unsupported BETWEEN expression in CHECK")
-			return rules.NONE, false, .Unknown
-		}
-		if lhs.kind == .Length_Call && lo.lit.kind == .Integer && hi.lit.kind == .Integer && hi.lit.int_val >= 0 {
-			inner := c_scalar(c, rules.Node{kinds = {.String}, rules = {min_length = u64(max(lo.lit.int_val, 0)), max_length = u64(hi.lit.int_val)}})
-			return c_maybe_not(c, inner, e.negated)
-		}
-		if nk := non_null_k & {.Integer, .Number}; lhs.kind == .Ident && nk != {} && (lo.lit.kind == .Integer || lo.lit.kind == .Decimal) && (hi.lit.kind == .Integer || hi.lit.kind == .Decimal) {
-			inner := c_scalar(c, rules.Node{kinds = nk, rules = {minimum = c_keep(c, lo.lit.text), maximum = c_keep(c, hi.lit.text)}})
-			return c_maybe_not(c, inner, e.negated)
-		}
-		mark_uncompiled(c, e, "unsupported BETWEEN expression in CHECK")
-		return rules.NONE, false, .Unknown
+		return c_scalar(c, n), !c.oom, .Unknown
 
 	case .In_List:
-		lhs := c.parsed.exprs[e.lhs]
-		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) {
-			mark_uncompiled(c, e, "unsupported IN target in CHECK")
-			return rules.NONE, false, .Unknown
-		}
-		// A listed NULL makes the answer unknown where it would be false, or true where it would be unknown. Alone in a
-		// check, `NOT IN` then fails only on a listed value and `IN` never fails. Inside an expression it is not modelled.
-		if e.null_listed {
-			if !top {
-				mark_uncompiled(c, e, "IN list with NULL inside a CHECK expression")
-				return rules.NONE, false, .Unknown
-			}
-			if !e.negated {
-				return c_scalar(c, rules.Node{kinds = rules.EVERY_KIND}), !c.oom, .Unknown
-			}
-		}
-		vals, vok := make_literal_values(c, e.literals, false)
+		vals, vok := build_value_slice(c, nil, e.literals, false)
 		if !vok {
 			return rules.NONE, false, .Unknown
 		}
-		return c_maybe_not(c, c_scalar(c, rules.Node{kinds = non_null_k, has_enum = true, enum_of = vals}), e.negated)
+		return c_maybe_not(c, c_scalar(c, rules.Node{kinds = non_null_k, has_enum = true, enum_of = vals}), a.negated)
 
 	case .Like:
-		lhs := c.parsed.exprs[e.lhs]
-		if lhs.kind != .Ident || !expr_matches_col(c, lhs, col_name) {
-			mark_uncompiled(c, e, "unsupported LIKE target in CHECK")
-			return rules.NONE, false, .Unknown
-		}
 		pat := like_to_ecma(c, e.pattern, e.escape)
 		if c.oom {
 			return rules.NONE, false, .Unknown
 		}
-		return c_maybe_not(c, c_scalar(c, rules.Node{kinds = {.String}, rules = {pattern = pat}}), e.negated)
+		return c_maybe_not(c, c_scalar(c, rules.Node{kinds = {.String}, rules = {pattern = pat}}), a.negated)
 	}
-
-	mark_uncompiled(c, e, "unsupported expression in CHECK constraint")
 	return rules.NONE, false, .Unknown
 }
 
@@ -488,14 +421,10 @@ can_inline_single_all_of :: proc "contextless" (dst, src: ^rules.Node) -> bool {
 }
 
 @(private)
-inline_into :: proc(dst, src: ^rules.Node, allocator: runtime.Allocator, oom: ^bool) {
+inline_into :: proc "contextless" (dst, src: ^rules.Node) {
 	if len(src.any_of) > 0 {
-		if cl, err := slice.clone(src.any_of, allocator); err != nil || len(cl) < len(src.any_of) {
-			delete(cl, allocator)
-			oom^ = true
-		} else {
-			dst.any_of = cl
-		}
+		dst.any_of = src.any_of
+		src.any_of = nil
 	} else if src.not != nil {
 		dst.not = src.not
 	}

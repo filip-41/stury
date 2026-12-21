@@ -12,9 +12,6 @@ import "stury:lib/ops/typed"
 import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
 
-@(private = "file", rodata)
-DUMP_HEX_DIGITS := [16]u8{'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'}
-
 // Cold tail of `dump_direct_loop`: unwraps `.Maybe`/`.Ptr`/`.Union`/`.Custom`, opens containers, or emits rare scalars.
 // Takes `cur` by value and returns the updated `Dump_Frame` so `dump_direct_loop` never takes `&cur`.
 @(private, require_results)
@@ -187,9 +184,9 @@ dump_direct_cold_value :: #force_inline proc(
 			p, _ = open_container(p, true, 0, true)
 			release(scr^, pending_rels)
 		} else {
-			entries, merr := dump_open_map_entries(scr, plan, tn, rawptr(va), opts, allocator)
-			if merr != nil {
-				return fail(cur, w, buf, p, limit, err_out, merr, scr^, int(pending_rels))
+			entries, mbad, merr := dump_open_map_entries(scr, plan, tn, rawptr(va), opts, allocator)
+			if mbad || merr != nil {
+				return fail(cur, w, buf, p, limit, err_out, Model_Error{kind = .Not_A_Member} if mbad else merr, scr^, int(pending_rels))
 			}
 			if len(entries) == 0 {
 				p, _ = open_container(p, true, 0, true)
@@ -252,8 +249,8 @@ dump_format_carrier :: #force_no_inline proc(
 		if kind == .Hex {
 			if len(b) <= 256 {
 				for x, i in b {
-					stack_buf[2 * i] = DUMP_HEX_DIGITS[x >> 4]
-					stack_buf[2 * i + 1] = DUMP_HEX_DIGITS[x & 0xF]
+					stack_buf[2 * i] = spell.HEX_LOWER[x >> 4]
+					stack_buf[2 * i + 1] = spell.HEX_LOWER[x & 0xF]
 				}
 				return string(stack_buf[:2 * len(b)]), {}, false, nil
 			}

@@ -6,6 +6,7 @@ package model
 import "base:runtime"
 import "core:mem"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -19,7 +20,6 @@ Dump_Opts :: struct {
 	exclude_unset, exclude_none, exclude_defaults, check, redact: bool,
 	redact_mask:  string,
 	redact_paths: []string,
-	validators:   ^Validator_Registry,
 }
 
 @(require_results)
@@ -54,7 +54,7 @@ dump_tokens_raw :: proc(plan: ^Type_Plan, judging: ^Applied, v: rawptr, tt: ^wri
 	omit_state := Dump_Omit{plan = plan, opts = opts, scratch = scr}
 	defer dump_omit_destroy(&omit_state)
 	omit_hook := Omit_Hook{fn = dump_field_omitted, ctx = &omit_state}
-	if opts.check { dump_check_with_omit(plan, judging, v, sink, &omit_hook, opts.validators, allocator, scr) or_return }
+	if opts.check { dump_check_with_omit(plan, judging, v, sink, &omit_hook, allocator, scr) or_return }
 	return emit_node(plan, tt, plan.root, v, &omit_hook if need_omit else nil, sink, allocator, scr, false, opts.redact, opts.redact_mask, opts.redact_paths)
 }
 
@@ -151,20 +151,20 @@ is_empty_value :: proc(plan: ^Type_Plan, tn: ^Type_Node, ptr: rawptr) -> bool {
 	case .F64:                          return (^f64)(ptr)^ == 0
 	case .Slice, .Dynamic, .Fixed_List: _, n := list_span(tn, ptr); return n == 0
 	case .Map:                          return (^runtime.Raw_Map)(ptr).len == 0
-	case .Bit_Set, .Array:              return bytes_all_zero(ptr, tn.size)
-	case .Decimal:                      d := (^Decimal)(ptr)^; return d.text == "" || (rules.valid_decimal_text(d.text) && rules.decimal_of(d.text).head == "")
+	case .Bit_Set, .Array:              return mem.check_zero_ptr(ptr, tn.size)
+	case .Decimal:                      d := (^Decimal)(ptr)^; return d.text == "" || (spell.valid_decimal_text(d.text) && spell.decimal_parse(d.text).head == "")
 	}
 	return false
 }
 
 @(private)
-dump_check_with_omit :: proc(plan: ^Type_Plan, judging: ^Applied, val_ptr: rawptr, sink: ^Sink, omit_hook: ^Omit_Hook, validators: ^Validator_Registry, allocator, scratch: runtime.Allocator) -> Error {
-	verr := validate_inner(plan, judging, val_ptr, sink, {scratch = scratch, validators = validators}, omit_hook, allocator)
+dump_check_with_omit :: proc(plan: ^Type_Plan, judging: ^Applied, val_ptr: rawptr, sink: ^Sink, omit_hook: ^Omit_Hook, allocator, scratch: runtime.Allocator) -> Error {
+	verr := validate_inner(plan, judging, val_ptr, sink, {scratch = scratch}, omit_hook, allocator)
 	if verr == nil { return nil }
 	me, is_me := verr.(Model_Error); if !is_me { return verr }
 	// Failures of the check itself keep their kind, a refused value becomes `.Check_Failed` with its code as the text.
 	#partial switch me.kind {
-	case .Bad_Option, .Unsupported, .Missing_Validator, .Exceeded, .Walk, .No_Memory: return verr
+	case .Bad_Option, .Unsupported, .Exceeded, .Walk, .No_Memory: return verr
 	}
 	code := error_code(me.kind)
 	if me.owned {

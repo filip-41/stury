@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:strconv"
 import "core:strings"
 import "stury:formats/html"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/css"
@@ -15,9 +16,121 @@ import "stury:lib/query"
 // Lives in `engine/` so query frontends stay decoupled from markup hooks.
 
 @(private = "file")
+Display_Kind :: enum u8 {
+	Default,
+	Json,
+	Text,
+	Attr,
+	Html,
+}
+
+@(private = "file")
+Display_Spec :: struct {
+	kind: Display_Kind,
+	attr: string, // borrowed slice of the input expression when `kind == .Attr`
+}
+
+// Splits an optional trailing `pup`-style display function (`json{}`, `text{}`, `attr{name}`, `html{}`)
+// from `expr`. Returns `(expr, {kind = .Default}, -1)` when no trailing `{...}` suffix is present,
+// or `err_at >= 0` on a syntax fault. Zero allocations; returned slices borrow `expr`.
+@(private = "file", require_results)
+split_display :: proc "contextless" (expr: string) -> (selector: string, spec: Display_Spec, err_at: int) {
+	hi := len(expr)
+	for hi > 0 && kernel.is_markup_ws(expr[hi - 1]) {
+		hi -= 1
+	}
+	if hi == 0 || expr[hi - 1] != '}' {
+		return expr, {kind = .Default}, -1
+	}
+	// An odd run of preceding backslashes escapes the trailing `}` (e.g. `.foo\}`, `.w-\{10\}`).
+	bs := 0
+	for i := hi - 2; i >= 0 && expr[i] == '\\'; i -= 1 {
+		bs += 1
+	}
+	if bs & 1 != 0 {
+		return expr, {kind = .Default}, -1
+	}
+
+	open := hi - 2
+	for open >= 0 && expr[open] != '{' {
+		if expr[open] == '}' {
+			return "", {}, open
+		}
+		open -= 1
+	}
+	if open < 0 {
+		return "", {}, hi - 1
+	}
+
+	fn_end := open
+	fn_start := fn_end
+	for fn_start > 0 {
+		c := expr[fn_start - 1]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' {
+			fn_start -= 1
+		} else {
+			break
+		}
+	}
+	if fn_start == fn_end {
+		return "", {}, open
+	}
+	if fn_start == 0 || !kernel.is_markup_ws(expr[fn_start - 1]) {
+		return "", {}, fn_start
+	}
+
+	sel_hi := fn_start
+	for sel_hi > 0 && kernel.is_markup_ws(expr[sel_hi - 1]) {
+		sel_hi -= 1
+	}
+	if sel_hi == 0 {
+		return "", {}, fn_start
+	}
+
+	fn_name := expr[fn_start:fn_end]
+	arg_raw := expr[open + 1 : hi - 1]
+	arg_off := 0
+	for arg_off < len(arg_raw) && kernel.is_markup_ws(arg_raw[arg_off]) {
+		arg_off += 1
+	}
+	arg_hi := len(arg_raw)
+	for arg_hi > arg_off && kernel.is_markup_ws(arg_raw[arg_hi - 1]) {
+		arg_hi -= 1
+	}
+	arg := arg_raw[arg_off:arg_hi]
+
+	kind := Display_Kind.Default
+	switch {
+	case spell.ascii_eq_fold(fn_name, "json"):
+		kind = .Json
+	case spell.ascii_eq_fold(fn_name, "text"):
+		kind = .Text
+	case spell.ascii_eq_fold(fn_name, "html"):
+		kind = .Html
+	case spell.ascii_eq_fold(fn_name, "attr"):
+		if len(arg) == 0 {
+			return "", {}, open + 1
+		}
+		for i in 0 ..< len(arg) {
+			c := arg[i]
+			if kernel.is_markup_ws(c) || c == '{' || c == '}' {
+				return "", {}, open + 1 + arg_off + i
+			}
+		}
+		return expr[:sel_hi], {kind = .Attr, attr = arg}, -1
+	case:
+		return "", {}, fn_start
+	}
+	if len(arg) != 0 {
+		return "", {}, open + 1 + arg_off
+	}
+	return expr[:sel_hi], {kind = kind}, -1
+}
+
+@(private = "file")
 Css_Embed_Program :: struct {
 	sel:     css.Selector,
-	display: css.Display_Spec, // `display.attr` is owned by the compile allocator when `display.kind == .Attr`
+	display: Display_Spec, // `display.attr` is owned by the compile allocator when `display.kind == .Attr`
 }
 
 css_embed_provider :: proc "contextless" () -> query.Embed_Provider {
@@ -30,16 +143,16 @@ css_embed_provider :: proc "contextless" () -> query.Embed_Provider {
 }
 
 @(private = "file")
-css_compile_fault_err :: proc(f: tape.Fault, allocator: runtime.Allocator) -> query.Compile_Error {
+css_compile_fault_err :: proc(at: u64, reason: string, allocator: runtime.Allocator) -> query.Compile_Error {
 	off_buf: [24]u8
-	off_str := strconv.write_uint(off_buf[:], f.at, 10)
-	msg, merr := strings.concatenate({"invalid CSS selector at offset ", off_str, ": ", tape.fault_rule(f).message}, allocator)
+	off_str := strconv.write_uint(off_buf[:], at, 10)
+	msg, merr := strings.concatenate({"invalid CSS selector at offset ", off_str, ": ", reason}, allocator)
 	if merr != nil {
-		return {kind = .Memory, offset = int(f.at), message = "out of memory compiling CSS selector"}
+		return {kind = .Memory, offset = int(at), message = "out of memory compiling CSS selector"}
 	}
 	return {
 		kind          = .Syntax,
-		offset        = int(f.at),
+		offset        = int(at),
 		message       = msg,
 		message_owned = true,
 		allocator     = allocator,
@@ -48,17 +161,14 @@ css_compile_fault_err :: proc(f: tape.Fault, allocator: runtime.Allocator) -> qu
 
 @(private = "file")
 css_embed_compile :: proc(req: query.Embed_Compile_Request) -> (res: query.Embed_Compile_Result, err: query.Compile_Error) {
-	sel_src, disp, derr := css.split_display(req.src)
-	if derr != nil {
-		if f, is_fault := derr.(tape.Fault); is_fault {
-			return {}, css_compile_fault_err(f, req.allocator)
-		}
-		return {}, {kind = .Syntax, message = "invalid CSS display function"}
+	sel_src, disp, err_at := split_display(req.src)
+	if err_at >= 0 {
+		return {}, css_compile_fault_err(u64(err_at), "Invalid selector", req.allocator)
 	}
 	sel, cerr := css.compile(sel_src, req.allocator)
 	if cerr != nil {
 		if f, is_fault := cerr.(tape.Fault); is_fault {
-			return {}, css_compile_fault_err(f, req.allocator)
+			return {}, css_compile_fault_err(f.at, tape.fault_rule(f).message, req.allocator)
 		}
 		return {}, {kind = .Memory, message = "out of memory compiling CSS selector"}
 	}
@@ -708,21 +818,23 @@ css_embed_run :: proc(req: query.Embed_Run_Request, emit: query.Emit_Proc, emit_
 				}
 			}
 		case .Json:
-			if match.value == 0 || d.doc.nodes[match.value - 1].role != .Key {
+			key_idx, kok := tape.element_key(&d.doc, match.value)
+			if !kok {
 				return .Failed
 			}
 			jend: query.Run_End
-			v, jend = css_pup_json_elem(h, &d.doc, match.value - 1, match.value, &scratch_k, &scratch_v, req)
+			v, jend = css_pup_json_elem(h, &d.doc, key_idx, match.value, &scratch_k, &scratch_v, req)
 			if jend != .Done {
 				return jend
 			}
 			st = .Ok
 		case .Html:
-			if match.value == 0 || d.doc.nodes[match.value - 1].role != .Key {
+			key_idx, kok := tape.element_key(&d.doc, match.value)
+			if !kok {
 				return .Failed
 			}
 			clear(&html_buf)
-			if hend := serialize_elem_markup(&html_buf, h, &d.doc, match.value - 1, match.value, is_html, &scratch_k, &scratch_v, req); hend != .Done {
+			if hend := serialize_elem_markup(&html_buf, h, &d.doc, key_idx, match.value, is_html, &scratch_k, &scratch_v, req); hend != .Done {
 				return hend
 			}
 			v, st = query.copy_text_origin(h, d, match.value, string(html_buf[:]))

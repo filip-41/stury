@@ -10,12 +10,11 @@ import "base:runtime"
 ENC_HASH_LOG :: 15
 @(private = "file")
 ENC_HASH_SIZE :: 1 << ENC_HASH_LOG
+// Deliberate 128 KiB chain cap for `window_log >= 18`; reset in `slide_window` on non-aligned shifts (e.g. dict preload).
 @(private = "file")
 ENC_CHAIN_LOG :: 17
 @(private = "file")
 ENC_CHAIN_SIZE :: 1 << ENC_CHAIN_LOG
-@(private = "file")
-ENC_CHAIN_MASK :: ENC_CHAIN_SIZE - 1
 
 Seq :: struct {
 	ll:     u32,
@@ -27,14 +26,14 @@ Encoder_State :: struct {
 	// Kept at offset 0 for zero-offset indexed loads in the LZ77 hot loop.
 	// Stores `pos + 1` (`0` = empty) so zero-initialized state needs no `-1` fill and `slide_window` rebases via saturating sub.
 	hash:           [ENC_HASH_SIZE]u32,
-	chain:          []u16, // allocated lazily for levels >= 4
+	chain:          []u16, // allocated lazily for levels >= 4, sized `min(ENC_CHAIN_SIZE, window_size)`
+	chain_mask:     int,
 	rep:            [3]u32,
 	prev_huf:       Huf_Enc_Table,
 	literals:       [dynamic]u8,
 	seqs:           [dynamic]Seq,
 	block_buf:      [dynamic]u8,
 	huf_buf:        [dynamic]u8,
-	scratch:        [dynamic]u8,
 	win_buf:        [dynamic]u8,
 	hist_len:       int,
 	window_size:    int,
@@ -59,7 +58,6 @@ encoder_state_init :: proc(opts: Compress_Options, single_segment: bool, allocat
 	s.seqs.allocator = allocator
 	s.block_buf.allocator = allocator
 	s.huf_buf.allocator = allocator
-	s.scratch.allocator = allocator
 	s.win_buf.allocator = allocator
 
 	lvl := opts.level if opts.level != 0 else 3
@@ -69,16 +67,18 @@ encoder_state_init :: proc(opts: Compress_Options, single_segment: bool, allocat
 	s.single_segment = single_segment
 
 	if s.level >= 4 {
-		chain, cerr := make([]u16, ENC_CHAIN_SIZE, allocator)
-		if cerr != nil || len(chain) != ENC_CHAIN_SIZE {
+		chain_size := min(ENC_CHAIN_SIZE, s.window_size)
+		chain, cerr := make([]u16, chain_size, allocator)
+		if cerr != nil || len(chain) != chain_size {
 			encoder_state_destroy(s)
 			return nil, .Out_Of_Memory
 		}
 		s.chain = chain
+		s.chain_mask = chain_size - 1
 	}
 
-	if opts.dict != nil && opts.dict.has_tables {
-		s.rep = opts.dict.rep
+	if opts.dict != nil && opts.dict.tables != nil {
+		s.rep = dict_tables(opts.dict).rep
 	} else {
 		s.rep = {1, 4, 8}
 	}
@@ -119,9 +119,14 @@ encoder_state_destroy :: proc(es: ^Encoder_State) {
 	delete(es.seqs)
 	delete(es.block_buf)
 	delete(es.huf_buf)
-	delete(es.scratch)
 	delete(es.win_buf)
 	free(es, alloc)
+}
+
+@(private = "file")
+chain_link :: #force_inline proc "contextless" (chain: []u16, mask, pos, prev: int) #no_bounds_check {
+	delta := pos - prev
+	chain[pos & mask] = u16(delta) if (prev >= 0 && delta > 0 && delta <= 65535) else 0
 }
 
 // Precondition: `pos + 4 <= len(es.win_buf)` and `len(es.win_buf) < max(i32)`.
@@ -132,8 +137,7 @@ index_pos :: #force_inline proc "contextless" (es: ^Encoder_State, base: [^]u8, 
 	prev := int(es.hash[h]) - 1
 	es.hash[h] = u32(pos + 1)
 	if len(es.chain) > 0 {
-		delta := pos - prev
-		es.chain[pos & ENC_CHAIN_MASK] = u16(delta) if (prev >= 0 && delta > 0 && delta <= 65535) else 0
+		chain_link(es.chain, es.chain_mask, pos, prev)
 	}
 }
 
@@ -170,7 +174,7 @@ match_len_at :: #force_inline proc "contextless" (base: [^]u8, a, b, end: int) -
 }
 
 // Walks the hash chain from `start_cand` up to `max_probes` steps for levels 4..9.
-// Precondition: `0 <= min_pos <= start_cand < pos`, `pos + 4 <= block_end <= len(es.win_buf)`, `len(es.chain) == ENC_CHAIN_SIZE`.
+// Precondition: `0 <= min_pos <= start_cand < pos`, `pos + 4 <= block_end <= len(es.win_buf)`, `len(es.chain) > 0` (power of 2).
 @(private = "file")
 find_best_match_chain :: proc "contextless" (
 	es: ^Encoder_State,
@@ -197,7 +201,7 @@ find_best_match_chain :: proc "contextless" (
 				}
 			}
 		}
-		delta := int(es.chain[cand & ENC_CHAIN_MASK])
+		delta := int(es.chain[cand & es.chain_mask])
 		if delta == 0 {
 			break
 		}
@@ -211,53 +215,23 @@ find_best_match_chain :: proc "contextless" (
 @(private = "file", require_results)
 encode_offset_and_update_rep :: proc "contextless" (rep: ^[3]u32, ll: u32, off: u32) -> u32 #no_bounds_check {
 	if ll > 0 {
-		if off == rep[0] {
-			return 1
-		}
-		if off == rep[1] {
-			rep[1] = rep[0]
-			rep[0] = off
-			return 2
-		}
-		if off == rep[2] {
-			rep[2] = rep[1]
-			rep[1] = rep[0]
-			rep[0] = off
-			return 3
-		}
-	} else {
-		if off == rep[1] {
-			rep[1] = rep[0]
-			rep[0] = off
-			return 1
-		}
-		if off == rep[2] {
-			rep[2] = rep[1]
-			rep[1] = rep[0]
-			rep[0] = off
-			return 2
-		}
-		if rep[0] > 1 && off == rep[0] - 1 {
-			rep[2] = rep[1]
-			rep[1] = rep[0]
-			rep[0] = off
-			return 3
-		}
+		if off == rep[0] { return 1 }
+		if off == rep[1] { rep[1], rep[0] = rep[0], off; return 2 }
+		ret := u32(3) if off == rep[2] else off + 3
+		rep[2], rep[1], rep[0] = rep[1], rep[0], off
+		return ret
 	}
-	rep[2] = rep[1]
-	rep[1] = rep[0]
-	rep[0] = off
-	return off + 3
+	if off == rep[1] { rep[1], rep[0] = rep[0], off; return 1 }
+	ret := u32(2) if off == rep[2] else (u32(3) if rep[0] > 1 && off == rep[0] - 1 else off + 3)
+	rep[2], rep[1], rep[0] = rep[1], rep[0], off
+	return ret
 }
 
 // Parses `es.win_buf[block_start : block_start + block_len]` into `es.literals` and `es.seqs`.
-// Precondition: `0 <= block_start` and `block_start + block_len <= len(es.win_buf)`.
+// Precondition: `0 <= block_start`, `block_len > 0`, and `block_start + block_len <= len(es.win_buf)`.
 lz77_parse_block :: proc(es: ^Encoder_State, block_start, block_len: int) -> bool #no_bounds_check {
 	clear(&es.literals)
 	clear(&es.seqs)
-	if block_len == 0 {
-		return true
-	}
 
 	base := raw_data(es.win_buf)
 	block_end := block_start + block_len
@@ -315,8 +289,7 @@ lz77_parse_block :: proc(es: ^Encoder_State, block_start, block_len: int) -> boo
 		// Update hash and chain directly, reusing `h` and `cand`.
 		es.hash[h] = u32(pos + 1)
 		if len(es.chain) > 0 {
-			delta := pos - cand
-			es.chain[pos & ENC_CHAIN_MASK] = u16(delta) if (cand >= 0 && delta > 0 && delta <= 65535) else 0
+			chain_link(es.chain, es.chain_mask, pos, cand)
 		}
 
 		if ml < 4 {
@@ -342,8 +315,7 @@ lz77_parse_block :: proc(es: ^Encoder_State, block_start, block_len: int) -> boo
 				if nml >= ml + 2 {
 					pos = next_pos
 					es.hash[nh] = u32(pos + 1)
-					ndelta := pos - ncand
-					es.chain[pos & ENC_CHAIN_MASK] = u16(ndelta) if ndelta <= 65535 else 0
+					chain_link(es.chain, es.chain_mask, pos, ncand)
 					ml = nml
 					off = noff
 				}
@@ -370,7 +342,7 @@ lz77_parse_block :: proc(es: ^Encoder_State, block_start, block_len: int) -> boo
 			if pos + 1 < idx_limit {
 				index_pos(es, base, pos + 1)
 			}
-			if match_end - 2 > pos + 1 && match_end - 2 < idx_limit {
+			if match_end - 2 < idx_limit {
 				index_pos(es, base, match_end - 2)
 			}
 		} else {
@@ -411,7 +383,7 @@ slide_window :: proc(es: ^Encoder_State, block_len: int) #no_bounds_check {
 			v := es.hash[i]
 			es.hash[i] = v - s32 if v > s32 else 0
 		}
-		if len(es.chain) > 0 && (shift & ENC_CHAIN_MASK) != 0 {
+		if len(es.chain) > 0 && (shift & es.chain_mask) != 0 {
 			intrinsics.mem_zero(raw_data(es.chain), len(es.chain) * size_of(u16))
 		}
 	}

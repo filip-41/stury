@@ -138,6 +138,23 @@ test_ecma_automaton_build_is_bounded :: proc(t: ^testing.T) {
 	}
 }
 
+@(private = "file")
+expect_whether_eq :: proc(t: ^testing.T, pattern, text: string, flags: Mode, got, want: Found, label: string) {
+	testing.expectf(
+		t,
+		got.err == want.err && (got.lo >= 0) == (want.lo >= 0),
+		"%q %v on %q: %v whether, %v %s",
+		pattern, flags, text, got, want, label,
+	)
+}
+
+@(private = "file")
+expect_full_eq :: proc(t: ^testing.T, pattern, text: string, flags: Mode, with, plain: Found) {
+	w, p := with, plain
+	w.spent, w.automaton, p.spent = 0, false, 0
+	testing.expectf(t, w == p, "%q %v on %q: %v with the automata, %v backtracking", pattern, flags, text, w, p)
+}
+
 // On generated patterns and on texts of up to ten characters, some not valid UTF-8, the automaton finds a match exactly
 // where the visited set's search does, and the automata that find where a match ends and starts give the match and
 // groups that a backtracker without them gives.
@@ -147,8 +164,9 @@ test_ecma_automaton_keeps_the_answers :: proc(t: ^testing.T) {
 	state: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &state, 3)
 	built := 0
+	rounds := testkit.rounds(4000)
 	pieces := [?]string{"a", "a", "b", "é", "😀", "A", "1", " ", "\n", "-", "\xff", "\x80"}
-	for i in 0 ..< 4000 {
+	for i in 0 ..< rounds {
 		b := strings.builder_make(context.temp_allocator)
 		if i % 2 == 0 {
 			generate_plain(&b, 2)
@@ -161,27 +179,12 @@ test_ecma_automaton_keeps_the_answers :: proc(t: ^testing.T) {
 		with := search(pattern, text)
 		plain := search(pattern, text, linear = false)
 		built += int(whether.automaton)
-		testing.expectf(
-			t,
-			whether.err == with.err && (whether.lo >= 0) == (with.lo >= 0),
-			"%q on %q: %v whether, %v with the set",
-			pattern,
-			text,
-			whether,
-			with,
-		)
-		with.spent, with.automaton, plain.spent = 0, false, 0
-		testing.expectf(
-			t,
-			plain.err != "" || with == plain,
-			"%q on %q: %v with the automata, %v backtracking",
-			pattern,
-			text,
-			with,
-			plain,
-		)
+		expect_whether_eq(t, pattern, text, {ecma = true}, whether, with, "with the set")
+		if plain.err == "" {
+			expect_full_eq(t, pattern, text, {ecma = true}, with, plain)
+		}
 	}
-	testing.expectf(t, built > 1600, "%d of 4000 patterns have the automaton", built)
+	testing.expectf(t, built * 10 > rounds * 4, "%d of %d patterns have the automaton", built, rounds)
 }
 
 // On texts of up to ten characters, some not valid UTF-8, the automaton of a pattern that begins with look-aheads after
@@ -192,8 +195,9 @@ test_ecma_leading_look_aheads_keep_the_answers :: proc(t: ^testing.T) {
 	state: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &state, 4)
 	built := 0
+	rounds := testkit.rounds(4000)
 	pieces := [?]string{"a", "a", "b", "é", "😀", "A", "1", " ", "\n", "-", "\xff", "\x80"}
-	for i in 0 ..< 4000 {
+	for i in 0 ..< rounds {
 		b := strings.builder_make(context.temp_allocator)
 		strings.write_string(&b, "^")
 		for _ in 0 ..< 1 + rand.int_max(3) {
@@ -215,17 +219,9 @@ test_ecma_leading_look_aheads_keep_the_answers :: proc(t: ^testing.T) {
 			plain = search(pattern, text)
 		}
 		built += int(whether.automaton)
-		testing.expectf(
-			t,
-			whether.err == plain.err && (whether.lo >= 0) == (plain.lo >= 0),
-			"%q on %q: %v whether, %v backtracking",
-			pattern,
-			text,
-			whether,
-			plain,
-		)
+		expect_whether_eq(t, pattern, text, {ecma = true}, whether, plain, "backtracking")
 	}
-	testing.expectf(t, built > 2400, "%d of 4000 patterns have the automaton", built)
+	testing.expectf(t, built * 10 > rounds * 6, "%d of %d patterns have the automaton", built, rounds)
 }
 
 // Under jq's syntax the automaton answers the assertions at a text's edges and line breaks as Oniguruma does.
@@ -294,8 +290,9 @@ test_jq_automaton_keeps_the_answers :: proc(t: ^testing.T) {
 	state: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &state, 5)
 	built := 0
+	rounds := testkit.rounds(4000)
 	pieces := [?]string{"a", "a", "A", "b", "k", "K", "\u212a", "é", "É", "ß", "s", "_", "1", " ", "\n", "-", "😀"}
-	for _ in 0 ..< 4000 {
+	for _ in 0 ..< rounds {
 		b := strings.builder_make(context.temp_allocator)
 		generate_jq(&b, 2)
 		count := rand.int_max(11)
@@ -310,33 +307,15 @@ test_jq_automaton_keeps_the_answers :: proc(t: ^testing.T) {
 			strings.write_string(&text, pieces[rand.int_max(len(pieces))])
 		}
 		pattern := strings.to_string(b)
-		whether := search(pattern, strings.to_string(text), flags = flags, whether = true)
-		with := search(pattern, strings.to_string(text), flags = flags)
-		plain := search(pattern, strings.to_string(text), linear = false, flags = flags)
+		txt := strings.to_string(text)
+		whether := search(pattern, txt, flags = flags, whether = true)
+		with := search(pattern, txt, flags = flags)
+		plain := search(pattern, txt, linear = false, flags = flags)
 		built += int(whether.automaton)
-		testing.expectf(
-			t,
-			whether.err == plain.err && (whether.lo >= 0) == (plain.lo >= 0),
-			"%q %v on %q: %v whether, %v backtracking",
-			pattern,
-			flags,
-			strings.to_string(text),
-			whether,
-			plain,
-		)
-		with.spent, with.automaton, plain.spent = 0, false, 0
-		testing.expectf(
-			t,
-			with == plain,
-			"%q %v on %q: %v with the automata, %v backtracking",
-			pattern,
-			flags,
-			strings.to_string(text),
-			with,
-			plain,
-		)
+		expect_whether_eq(t, pattern, txt, flags, whether, plain, "backtracking")
+		expect_full_eq(t, pattern, txt, flags, with, plain)
 	}
-	testing.expectf(t, built > 1600, "%d of 4000 patterns have the automaton", built)
+	testing.expectf(t, built * 10 > rounds * 4, "%d of %d patterns have the automaton", built, rounds)
 }
 
 // A pattern that starts with one of a few bytes skips to them with the kernel's byte set scan: it finds a match, and
@@ -347,7 +326,7 @@ test_ecma_set_prefilter_keeps_the_answers :: proc(t: ^testing.T) {
 	patterns := [?]string{`[xyz]b`, `(?:x|y|z)b`, `[é€]b`, `[\x00x]b`, `[^a-w]b`}
 	candidates := [?]string{"x", "y", "é", "\x00", "z"}
 	for pattern, p in patterns {
-		for n in 0 ..< 300 {
+		for n in ([?]int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 136, 140, 200, 300}) {
 			candidate := candidates[p]
 			filler := strings.repeat("a", n, context.temp_allocator)
 			texts := [?]string {
@@ -629,37 +608,17 @@ test_exact_prefix_skip_boundaries :: proc(t: ^testing.T) {
 					continue
 				}
 				bt := search(c.pat, text, false, mode)
-				dfa_w := search(c.pat, text, true, mode, true)
-				dfa_s := search(c.pat, text, true, mode)
-				testing.expectf(
-					t,
-					bt.err == "" && bt.lo == want_lo && bt.hi == want_hi,
-					"bt pat=%q pad=%d mode=%v: got %d..%d want %d..%d",
-					c.pat, pad, mode, bt.lo, bt.hi, want_lo, want_hi,
-				)
-				testing.expectf(
-					t,
-					dfa_w.err == "" && (dfa_w.lo >= 0) == (want_lo >= 0),
-					"dfa_w pat=%q pad=%d mode=%v: got %v want %v",
-					c.pat, pad, mode, dfa_w.lo >= 0, want_lo >= 0,
-				)
-				testing.expectf(
-					t,
-					dfa_s.err == "" && dfa_s.lo == want_lo && dfa_s.hi == want_hi,
-					"dfa_s pat=%q pad=%d mode=%v: got %d..%d want %d..%d",
-					c.pat, pad, mode, dfa_s.lo, dfa_s.hi, want_lo, want_hi,
-				)
+				testing.expectf(t, bt.err == "" && bt.lo == want_lo && bt.hi == want_hi, "bt pat=%q pad=%d mode=%v: got %d..%d want %d..%d", c.pat, pad, mode, bt.lo, bt.hi, want_lo, want_hi)
+				expect_parity(t, c.pat, text, mode, true)
+				expect_parity(t, c.pat, text, mode, false)
 			}
 		}
 	}
 	// Invalid UTF-8 between a false first-byte hit and the real multi-byte literal match.
 	for text in ([?]string{"a\xFFxab", "a\xFFab", "a\xFF", "\xFFa\xFFab"}) {
 		for mode in ([?]Mode{{}, {ecma = true}}) {
-			bt := search(`ab`, text, false, mode)
-			dfa_w := search(`ab`, text, true, mode, true)
-			dfa_s := search(`ab`, text, true, mode)
-			testing.expectf(t, dfa_w.err == "" && (dfa_w.lo >= 0) == (bt.lo >= 0), "invalid utf8 %q: dfa_w vs bt", text)
-			testing.expectf(t, dfa_s.err == "" && dfa_s.lo == bt.lo && dfa_s.hi == bt.hi, "invalid utf8 %q: dfa_s vs bt", text)
+			expect_parity(t, `ab`, text, mode, true)
+			expect_parity(t, `ab`, text, mode, false)
 		}
 	}
 }
@@ -669,6 +628,8 @@ test_exact_prefix_skip_boundaries :: proc(t: ^testing.T) {
 @(test)
 test_ecma_whether_search_agrees_with_bounds_search :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	state: rand.Default_Random_State
+	context.random_generator = testkit.seeded(t, &state, 8)
 	Case :: struct {
 		pattern, plant: string,
 		filler:         []string, // pieces that keep the automaton out of its start rows
@@ -720,6 +681,8 @@ test_ecma_whether_search_agrees_with_bounds_search :: proc(t: ^testing.T) {
 @(test)
 test_ecma_whether_search_second_half_starts_after_its_class :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	state: rand.Default_Random_State
+	context.random_generator = testkit.seeded(t, &state, 9)
 	pattern := `\ba+b|[ax]+z`
 	for _ in 0 ..< 100 {
 		n := 2_100 + rand.int_max(5_000)

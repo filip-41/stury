@@ -1,7 +1,6 @@
 package edit
 
 import "base:runtime"
-import "core:slice"
 import base_sort "stury:lib/base/sort"
 import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
@@ -25,27 +24,42 @@ Effective_Member :: struct {
 	is_inserted, renamed: bool,
 }
 
-@(private)
-decode_child_key_tmp :: proc(doc: ^tape.Document, kn: tape.Node_Index, c: tape.Children, allocator: runtime.Allocator) -> (Tmp_Text, runtime.Allocator_Error) {
-	if kn != tape.NO_NODE {
-		return decode_node_text_tmp(doc, kn, allocator)
+@(private = "file", require_results)
+child_key_token :: #force_inline proc "contextless" (r: tape.Reader, kn: tape.Node_Index, c: tape.Children) -> (t: tape.Token, ok: bool) {
+	if kn != tape.NO_NODE && uint(kn) < uint(len(r.doc.nodes)) {
+		return r.doc.nodes[kn], true
 	}
 	if c.keys_n != 0 {
-		return decode_token_text_tmp(doc, tape.cell_key(tape.Reader{doc = doc}, c), allocator)
+		return tape.cell_key(r, c), true
+	}
+	return {}, false
+}
+
+@(private = "file", require_results)
+deleted_buf :: proc(stack: []bool, n: int, alloc: runtime.Allocator) -> (buf, heap: []bool, err: runtime.Allocator_Error) {
+	if n <= len(stack) {
+		return stack[:n], nil, nil
+	}
+	heap = make([]bool, n, alloc) or_return
+	return heap, heap, nil
+}
+
+@(private)
+decode_child_key_tmp :: proc(doc: ^tape.Document, kn: tape.Node_Index, c: tape.Children, allocator: runtime.Allocator) -> (Tmp_Text, runtime.Allocator_Error) {
+	if t, ok := child_key_token(tape.Reader{doc = doc}, kn, c); ok {
+		return decode_token_text_tmp(doc, t, allocator)
 	}
 	return {}, nil
 }
 
 // Builds the effective slot sequence over `n_base` base items and `ins` inserts (`>= n_base` means insert `k - n_base`).
 // Runs in O(N + M) for empty or append-only inserts and O(N + M log M) for positional inserts.
+// Precondition: `len(deleted) == 0 || len(deleted) == n_base`.
 @(require_results)
 build_effective_slots :: proc(n_base: int, deleted: []bool, ins: []$I, ord: []u32, allocator: runtime.Allocator) -> (slots: [dynamic]int, err: runtime.Allocator_Error) {
 	slots.allocator = allocator
 	if need := n_base + len(ins); need > 0 {
 		non_zero_reserve(&slots, need) or_return
-		if cap(slots) < need {
-			return nil, .Out_Of_Memory
-		}
 	}
 	defer if err != nil {
 		delete(slots)
@@ -60,14 +74,6 @@ build_effective_slots :: proc(n_base: int, deleted: []bool, ins: []$I, ord: []u3
 				}
 			} else if u64(idx) - u64(n_base) < u64(len(ins)) {
 				append(&slots, int(idx)) or_return
-			}
-		}
-		return slots, nil
-	}
-	if len(ins) == 0 {
-		for j in 0 ..< n_base {
-			if !has_del || !deleted[j] {
-				append(&slots, j) or_return
 			}
 		}
 		return slots, nil
@@ -99,7 +105,7 @@ build_effective_slots :: proc(n_base: int, deleted: []bool, ins: []$I, ord: []u3
 	if len(ins) <= len(pos_stack) {
 		ordered = pos_stack[:len(ins)]
 	} else {
-		ordered_heap = alloc_exact_uninit(Pos_Ins, len(ins), allocator) or_return
+		ordered_heap = tape.alloc_slice(Pos_Ins, len(ins), allocator, zero = false) or_return
 		ordered = ordered_heap
 	}
 	defer delete(ordered_heap, allocator)
@@ -126,21 +132,44 @@ build_effective_slots :: proc(n_base: int, deleted: []bool, ins: []$I, ord: []u3
 	return slots, nil
 }
 
+// Validates `d.order` against `deleted` (zero-filling a buffer if empty) and writes any `Refusal` to `order_err^`.
+@(private = "file", require_results)
+check_delta_order :: proc(order_err: ^Error, d: ^Container_Delta, n_base: int, deleted: []bool, insert_count: int, allocator: runtime.Allocator) -> (bad: bool, err: runtime.Allocator_Error) {
+	if order_err == nil || d == nil || len(d.order) == 0 {
+		return false, nil
+	}
+	del_stack: [256]bool
+	del_flags := deleted
+	del_heap: []bool
+	if len(del_flags) == 0 && n_base > 0 {
+		del_flags, del_heap = deleted_buf(del_stack[:], n_base, allocator) or_return
+	}
+	defer delete(del_heap, allocator)
+	if oerr := validate_order(d.order[:], del_flags, insert_count, allocator); oerr != nil {
+		if ae, is_ae := oerr.(runtime.Allocator_Error); is_ae {
+			return true, ae
+		}
+		order_err^ = oerr
+		return true, nil
+	}
+	return false, nil
+}
+
 @(require_results)
-effective_elements :: proc(ov: ^Overlay, arr: Handle, allocator: runtime.Allocator) -> (res: []Effective_Element, err: runtime.Allocator_Error) {
+effective_elements :: proc(ov: ^Overlay, arr: Handle, allocator: runtime.Allocator, order_err: ^Error = nil) -> (res: []Effective_Element, err: runtime.Allocator_Error) {
 	n, ok := get_node(ov, arr)
 	if !ok {
 		return nil, nil
 	}
 	if n.state == .Replaced && n.val.kind == .Array {
-		out := alloc_exact_uninit(Effective_Element, len(n.elems), allocator) or_return
+		out := tape.alloc_slice(Effective_Element, len(n.elems), allocator, zero = false) or_return
 		for eh, i in n.elems {
 			out[i] = {handle = eh, base = tape.NO_NODE, is_inserted = true, base_idx = -1, insert_idx = i}
 		}
 		return out, nil
 	}
 	base_arr := node_base_container(n)
-	if base_arr == tape.NO_NODE || uint(base_arr) >= uint(len(ov.base.nodes)) || ov.base.nodes[base_arr].kind != .Array {
+	if !base_node_valid(ov, base_arr) || ov.base.nodes[base_arr].kind != .Array {
 		return nil, nil
 	}
 	bc := tape.child_count(ov.base, base_arr, ov.base.nodes[base_arr])
@@ -148,9 +177,6 @@ effective_elements :: proc(ov: ^Overlay, arr: Handle, allocator: runtime.Allocat
 	base_nodes.allocator = allocator
 	init_cap := bc if bc > 0 else 8
 	non_zero_reserve(&base_nodes, init_cap) or_return
-	if cap(base_nodes) < init_cap {
-		return nil, .Out_Of_Memory
-	}
 	defer delete(base_nodes)
 	r := base_reader(ov)
 	c, p, cerr := tape.children(r, base_arr, allocator)
@@ -172,15 +198,7 @@ effective_elements :: proc(ov: ^Overlay, arr: Handle, allocator: runtime.Allocat
 	deleted: []bool
 	deleted_heap: []bool
 	if d != nil && len(d.deleted_indices) > 0 && len(base_nodes) > 0 {
-		if len(base_nodes) <= len(del_stack) {
-			deleted = del_stack[:len(base_nodes)]
-		} else {
-			deleted_heap = make([]bool, len(base_nodes), allocator) or_return
-			if len(deleted_heap) < len(base_nodes) {
-				return nil, .Out_Of_Memory
-			}
-			deleted = deleted_heap
-		}
+		deleted, deleted_heap = deleted_buf(del_stack[:], len(base_nodes), allocator) or_return
 		for di in d.deleted_indices {
 			if u64(di) < u64(len(deleted)) {
 				deleted[di] = true
@@ -189,9 +207,12 @@ effective_elements :: proc(ov: ^Overlay, arr: Handle, allocator: runtime.Allocat
 	}
 	defer delete(deleted_heap, allocator)
 	ins_elems := d.inserted_elems[:] if d != nil else nil
+	if bad, oerr := check_delta_order(order_err, d, len(base_nodes), deleted, len(ins_elems), allocator); bad {
+		return nil, oerr
+	}
 	slots := build_effective_slots(len(base_nodes), deleted, ins_elems, d.order[:] if d != nil else nil, allocator) or_return
 	defer delete(slots)
-	out := alloc_exact_uninit(Effective_Element, len(slots), allocator) or_return
+	out := tape.alloc_slice(Effective_Element, len(slots), allocator, zero = false) or_return
 	use_by_base := is_live_base_node(n) && len(ov.by_base) > 1
 	for k, i in slots {
 		if k < len(base_nodes) {
@@ -235,10 +256,6 @@ delta_key_index :: proc(d: ^Container_Delta, allocator: runtime.Allocator) -> (i
 	}
 	need := len(d.deleted_keys) + len(d.renamed_members)
 	index = make(map[string]int, need, allocator) or_return
-	if cap(index) < need {
-		delete(index)
-		return nil, .Out_Of_Memory
-	}
 	#reverse for r, i in d.renamed_members {
 		index[r.old_key] = i
 	}
@@ -295,17 +312,17 @@ decode_key_into_slab :: proc(doc: ^tape.Document, t: tape.Token, slab: ^[dynamic
 }
 
 @(require_results)
-effective_members :: proc(ov: ^Overlay, obj: Handle, allocator: runtime.Allocator) -> (members: []Effective_Member, owned_keys: []string, err: runtime.Allocator_Error) {
+effective_members :: proc(ov: ^Overlay, obj: Handle, allocator: runtime.Allocator, order_err: ^Error = nil) -> (members: []Effective_Member, owned_keys: string, err: runtime.Allocator_Error) {
 	n, ok := get_node(ov, obj)
 	if !ok {
-		return nil, nil, nil
+		return nil, "", nil
 	}
 	if n.state == .Replaced && n.val.kind == .Object {
-		out := alloc_exact_uninit(Effective_Member, len(n.members), allocator) or_return
+		out := tape.alloc_slice(Effective_Member, len(n.members), allocator, zero = false) or_return
 		for m, i in n.members {
 			out[i] = {m.key, m.value, tape.NO_NODE, tape.NO_NODE, -1, i, true, false}
 		}
-		return out, nil, nil
+		return out, "", nil
 	}
 	Base_Entry :: struct {
 		key:                string,
@@ -314,18 +331,13 @@ effective_members :: proc(ov: ^Overlay, obj: Handle, allocator: runtime.Allocato
 		deleted, renamed:   bool,
 	}
 	base_obj := node_base_container(n)
-	init_cap := 8
-	if base_obj != tape.NO_NODE && uint(base_obj) < uint(len(ov.base.nodes)) {
-		if bc := tape.child_count(ov.base, base_obj, ov.base.nodes[base_obj]); bc > init_cap {
-			init_cap = bc
-		}
+	if !base_node_valid(ov, base_obj) || ov.base.nodes[base_obj].kind != .Object {
+		return nil, "", nil
 	}
+	init_cap := max(8, tape.child_count(ov.base, base_obj, ov.base.nodes[base_obj]))
 	base_list: [dynamic]Base_Entry
 	base_list.allocator = allocator
 	non_zero_reserve(&base_list, init_cap) or_return
-	if cap(base_list) < init_cap {
-		return nil, nil, .Out_Of_Memory
-	}
 	defer delete(base_list)
 
 	decoded_slab: [dynamic]u8
@@ -334,10 +346,28 @@ effective_members :: proc(ov: ^Overlay, obj: Handle, allocator: runtime.Allocato
 	d := n.delta
 	delta_keys := delta_key_index(d, allocator) or_return
 	defer delete(delta_keys)
+	del_idx_stack: [256]bool
+	del_idx_set, del_idx_heap: []bool
+	if delta_keys != nil && d != nil && len(d.deleted_indices) > 0 {
+		max_di := u32(0)
+		for di in d.deleted_indices {
+			if di > max_di {
+				max_di = di
+			}
+		}
+		limit := int(min(u64(max_di) + 1, u64(len(ov.base.nodes))))
+		del_idx_set, del_idx_heap = deleted_buf(del_idx_stack[:], limit, allocator) or_return
+		for di in d.deleted_indices {
+			if int(di) < len(del_idx_set) {
+				del_idx_set[di] = true
+			}
+		}
+	}
+	defer delete(del_idx_heap, allocator)
 	r := base_reader(ov)
 	c, p, cerr := tape.children(r, base_obj, allocator)
 	if cerr != nil {
-		return nil, nil, cerr
+		return nil, "", cerr
 	}
 	defer tape.destroy_children(&c)
 	any_deleted := false
@@ -349,16 +379,14 @@ effective_members :: proc(ov: ^Overlay, obj: Handle, allocator: runtime.Allocato
 			}
 			key_text: string
 			dec_off, dec_len := -1, 0
-			if kn != tape.NO_NODE {
-				key_text, dec_off, dec_len = decode_key_into_slab(ov.base, ov.base.nodes[kn], &decoded_slab, allocator) or_return
-			} else if c.keys_n != 0 {
-				key_text, dec_off, dec_len = decode_key_into_slab(ov.base, tape.cell_key(r, c), &decoded_slab, allocator) or_return
+			if kt, ktok := child_key_token(r, kn, c); ktok {
+				key_text, dec_off, dec_len = decode_key_into_slab(ov.base, kt, &decoded_slab, allocator) or_return
 			}
 			is_del, is_ren: bool
 			ren_key: string
 			if delta_keys != nil {
 				code := delta_keys[key_text] or_else DELTA_NONE
-				is_del = code == DELTA_DELETED || (d != nil && slice.contains(d.deleted_indices[:], bi))
+				is_del = code == DELTA_DELETED || (int(bi) < len(del_idx_set) && del_idx_set[bi])
 				is_ren = !is_del && code >= 0
 				ren_key = d.renamed_members[code].new_key if is_ren else ""
 			} else {
@@ -370,37 +398,33 @@ effective_members :: proc(ov: ^Overlay, obj: Handle, allocator: runtime.Allocato
 			if is_ren {
 				dec_off = -1
 			}
-			append(&base_list, Base_Entry{ren_key if is_ren else key_text, kn, vn, dec_off, dec_len, is_del, is_ren}) or_return
+			entry_key := "" if dec_off >= 0 else (ren_key if is_ren else key_text)
+			append(&base_list, Base_Entry{entry_key, kn, vn, dec_off, dec_len, is_del, is_ren}) or_return
 		}
 	}
-	del_stack: [256]bool = ---
+	del_stack: [256]bool
 	deleted: []bool
 	deleted_heap: []bool
 	if any_deleted {
-		if len(base_list) <= len(del_stack) {
-			deleted = del_stack[:len(base_list)]
-		} else {
-			deleted_heap = alloc_exact_uninit(bool, len(base_list), allocator) or_return
-			deleted = deleted_heap
-		}
+		deleted, deleted_heap = deleted_buf(del_stack[:], len(base_list), allocator) or_return
 		for be, i in base_list {
 			deleted[i] = be.deleted
 		}
 	}
 	defer delete(deleted_heap, allocator)
 	ins_members := d.inserted_members[:] if d != nil else nil
+	if bad, oerr := check_delta_order(order_err, d, len(base_list), deleted, len(ins_members), allocator); bad {
+		return nil, "", oerr
+	}
 	slots := build_effective_slots(len(base_list), deleted, ins_members, d.order[:] if d != nil else nil, allocator) or_return
 	defer delete(slots)
-	out := alloc_exact_uninit(Effective_Member, len(slots), allocator) or_return
+	out := tape.alloc_slice(Effective_Member, len(slots), allocator, zero = false) or_return
 	defer if err != nil {
 		delete(out, allocator)
 	}
-	out_keys: []string
 	slab_str: string
 	if len(decoded_slab) > 0 {
-		out_keys = alloc_exact_uninit(string, 1, allocator) or_return
 		slab_str = string(docbuf.take_slice(&decoded_slab))
-		out_keys[0] = slab_str
 	}
 	use_by_base := is_live_base_node(n) && len(ov.by_base) > 1
 	for k, i in slots {
@@ -413,13 +437,10 @@ effective_members :: proc(ov: ^Overlay, obj: Handle, allocator: runtime.Allocato
 			out[i] = {ins_members[ik].key, ins_members[ik].value, tape.NO_NODE, tape.NO_NODE, -1, ik, true, false}
 		}
 	}
-	return out, out_keys, nil
+	return out, slab_str, nil
 }
 
-destroy_effective_members :: proc(members: []Effective_Member, owned_keys: []string, allocator: runtime.Allocator) {
+destroy_effective_members :: proc(members: []Effective_Member, owned_keys: string, allocator: runtime.Allocator) {
 	delete(members, allocator)
-	for k in owned_keys {
-		delete(k, allocator)
-	}
 	delete(owned_keys, allocator)
 }

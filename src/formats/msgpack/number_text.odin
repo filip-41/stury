@@ -73,75 +73,26 @@ timestamp_text :: proc "contextless" (payload: []u8, buf: []u8) -> (string, bool
 	if !ok {
 		return "", false
 	}
+	if n, ok2 := spell.put_rfc3339_utc_sec(buf, sec, nsec); ok2 {
+		return string(buf[:n]), true
+	}
 	days := sec / 86400
 	rem := sec % 86400
 	if rem < 0 {
 		days -= 1
 		rem += 86400
 	}
-	sod := int(rem)
-	hour := sod / 3600
-	minute := (sod % 3600) / 60
-	second := sod % 60
-	year, m64, d64 := spell.civil_from_days_i64(days)
-	month, day := int(m64), int(d64)
-
 	w := 0
-	put2 :: #force_inline proc "contextless" (buf: []u8, w: ^int, v: int) #no_bounds_check {
-		buf[w^] = '0' + u8(v / 10)
-		buf[w^ + 1] = '0' + u8(v % 10)
-		w^ += 2
+	if sec > 0 {
+		buf[0] = '+'
+		w = 1
 	}
-
-	if year >= 0 && year <= 9999 {
-		y4 := int(year)
-		put2(buf, &w, y4 / 100)
-		put2(buf, &w, y4 % 100)
-	} else {
-		buf[w] = '+' if year >= 0 else '-'
-		w += 1
-		ay := u64(year if year >= 0 else -year)
-		ydigits: [20]u8
-		k := len(ydigits)
-		for ay > 0 || len(ydigits) - k < 4 {
-			k -= 1
-			ydigits[k] = '0' + u8(ay % 10)
-			ay /= 10
-		}
-		w += copy(buf[w:], ydigits[k:])
-	}
-	buf[w] = '-'
-	w += 1
-	put2(buf, &w, month)
-	buf[w] = '-'
-	w += 1
-	put2(buf, &w, day)
+	dn, dok := spell.format_date_days(days, buf[w:])
+	if !dok { return "", false }
+	w += dn
 	buf[w] = 'T'
 	w += 1
-	put2(buf, &w, hour)
-	buf[w] = ':'
-	w += 1
-	put2(buf, &w, minute)
-	buf[w] = ':'
-	w += 1
-	put2(buf, &w, second)
-
-	if nsec != 0 {
-		buf[w] = '.'
-		w += 1
-		frac := nsec
-		digits := 9
-		for frac % 10 == 0 {
-			frac /= 10
-			digits -= 1
-		}
-		for k := digits - 1; k >= 0; k -= 1 {
-			buf[w + k] = '0' + u8(frac % 10)
-			frac /= 10
-		}
-		w += digits
-	}
-	buf[w] = 'Z'
-	w += 1
-	return string(buf[:w]), true
+	tn, tok := spell.format_time_of_day(rem * 1_000_000_000 + i64(nsec), 9, true, buf[w:])
+	if !tok { return "", false }
+	return string(buf[:w + tn]), true
 }

@@ -118,7 +118,7 @@ plan_dsv_records_chunks :: proc(src: []u8, pos: u64, $S: Spec, p: Pass_Options, 
 		if cap > 0 {
 			want = tape.record_chunk_count(runner, rem, cap)
 		} else {
-			want = dsv_chunk_count(runner, rem, 12)
+			want = dsv_chunk_count(runner, rem, tape.VALIDATE_CHUNKS_PER_THREAD)
 		}
 		want = min(want, len(chunks))
 		if want < 2 {

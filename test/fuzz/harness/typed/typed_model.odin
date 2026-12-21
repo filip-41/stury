@@ -26,7 +26,7 @@ import "stury:lib/schema/model"
 //   XML, HTML, CSV, HCL, INI, Dotenv) with fixed arrays, `typed.Raw`, and `refuse_unknown` toggle.
 // - `lib/schema/model` (compiled once via `sync.Once`): streaming `load` vs `load_document` parity,
 //   direct `dump` (with `redact`/`exclude_none`/`check`) + full value equality,
-//   tagged unions, and `model.patch_document`.
+//   and tagged unions.
 
 @(private = "file")
 Fuzz_Mode :: enum {
@@ -328,13 +328,6 @@ check_model_deep :: proc(src: []u8, flags: u8, opts, reopts: tape.Options, alloc
 			}
 		} else {
 			model.error_destroy(derr, alloc)
-		}
-
-		// Exercise `model.patch_document` (partial update merge onto existing struct).
-		if (flags & 0x40) != 0 {
-			if perr := model.patch_document(&g_model, &mrec_stream, &doc, nil, lopts, alloc); perr != nil {
-				model.error_destroy(perr, alloc)
-			}
 		}
 	}
 

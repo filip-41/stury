@@ -196,22 +196,7 @@ text_decoded :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape
 		if nk >= NUM_TEXT || u64(t.n) < u64(NUM_WIDTHS[nk]) {
 			return "", false
 		}
-		n := number_value(src, t)
-		switch n.kind {
-		case .Int:
-			if len(buf) < 24 { return "", false }
-			k := spell.put_i64(raw_data(buf), i64(n.bits))
-			return string(buf[:k]), true
-		case .Uint:
-			if len(buf) < 24 { return "", false }
-			k := spell.put_u64(raw_data(buf), n.bits)
-			return string(buf[:k]), true
-		case .Float:
-			if len(buf) < 40 { return "", false }
-			return spell.float64_text(transmute(f64)n.bits, buf)
-		case .Wide:
-			return "", false
-		}
+		return spell.format_number_text(number_value(src, t), buf)
 	}
 	return tape.lax_text_decode(src, t, buf)
 }

@@ -359,6 +359,9 @@ direct_marshal_zero_temp_allocs_and_oom :: proc(t: ^testing.T) {
 		},
 		check_eof_sink = true,
 	})
+	sa := testkit.Short_Resize_Alloc{backing = heap}
+	_, sa_err := toml.marshal(&big_doc, .Toml_1_0, {}, &plan, testkit.short_resize_allocator(&sa))
+	testing.expect_value(t, sa_err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
 }
 
 @(test)

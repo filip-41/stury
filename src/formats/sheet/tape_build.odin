@@ -414,7 +414,6 @@ build_sheet_map_tmp :: proc(
 		for pf in ps.formulas {
 			ff: tape.Sheet_Formula_Flags
 			if pf.is_shared_master { ff += {.Shared_Master} }
-			if pf.is_shared_slave  { ff += {.Shared_Slave} }
 			if pf.is_array_master  { ff += {.Array_Master} }
 			if pf.is_array_slave   { ff += {.Array_Slave} }
 			append(&formulas, tape.Sheet_Formula{row_num = pf.row_num, col = pf.col, flags = ff}) or_return

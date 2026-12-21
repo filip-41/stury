@@ -87,30 +87,18 @@ sample_deterministic_and_complex_roundtrip :: proc(t: ^testing.T) {
 		testing.expect_value(t, written(t, &out1[i]), written(t, &out2[i]))
 	}
 	expect_samples_valid(t, c, out1)
-}
 
-@(test)
-sample_each_borrows_each_document :: proc(t: ^testing.T) {
-	util.deadline(t)
-	defer free_all(context.temp_allocator)
-	c := compile_or_fail(t, `{"type": "integer", "minimum": 1, "maximum": 3}`)
-	defer schema.destroy(c)
-
-	Seen :: struct {
-		t:     ^testing.T,
-		texts: [dynamic]string,
-	}
-	seen := Seen{t = t, texts = make([dynamic]string, context.temp_allocator)}
-	err := schema.sample_each(c.description, {seed = 5, count = 3}, proc(doc: ^tape.Document, user: rawptr) {
-		s := (^Seen)(user)
-		append(&s.texts, written(s.t, doc))
-	}, &seen)
-	defer schema.error_destroy(&err)
-	testing.expect_value(t, err.kind, schema.Error_Kind.None)
-	testing.expect_value(t, len(seen.texts), 3)
-	for text in seen.texts {
-		expect_valid(t, c, text, true)
-	}
+	// `sample_each`: nil sink refused (C9), early stop on `false` (A3), borrowing works.
+	nil_err := schema.sample_each(c.description, {}, nil, nil)
+	testing.expect_value(t, nil_err.kind, schema.Error_Kind.Bad_Option)
+	schema.error_destroy(&nil_err)
+	seen_n := 0
+	serr := schema.sample_each(c.description, {seed = 5, count = 4}, proc(doc: ^tape.Document, user: rawptr) -> bool {
+		(^int)(user)^ += 1
+		return (^int)(user)^ < 2
+	}, &seen_n)
+	defer schema.error_destroy(&serr)
+	testing.expect(t, serr.kind == .None && seen_n == 2)
 }
 
 @(test)
@@ -236,6 +224,36 @@ sample_uri_template_prefix_contains_multipleof_minprops :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, saw_dep, "expected Error.path to traverse dependentSchemas, got %v", nerr.path)
 	}
+
+	// 6. Inline bug regressions: C2, C7/G160-F03..F05, G160-F02, G309-F02, G309-F03, C11.
+	cases := [?]string{
+		`{"type":"object","minProperties":0,"maxProperties":4294967296}`,
+		`{"type":"number","minimum":-1e308,"maximum":1e308}`,
+		`{"type":"number","minimum":1e308,"maximum":1.1e308}`,
+		`{"type":"number","exclusiveMinimum":1e308}`,
+		`{"type":"integer","minimum":2000000000000000000,"maximum":2000000000000000000}`,
+		`{"type":"integer","minimum":1e20,"maximum":1e21}`,
+		`{"type":"number","multipleOf":1e-320}`,
+		`{"type":"string","format":"email","maxLength":3}`,
+		`{"type":"object","propertyNames":{"pattern":"^a"},"additionalProperties":true,"minProperties":1}`,
+		`{"type":"object","propertyNames":{"enum":["aa","bb","cc"]},"additionalProperties":true,"minProperties":2}`,
+		`{"type":"object","patternProperties":{"^a":{"type":"integer"}},"additionalProperties":false,"minProperties":2}`,
+		`{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"dependentSchemas":{"a":{"properties":{"a":{},"b":{"type":"integer"}},"required":["b"],"additionalProperties":false}}}`,
+	}
+	for s in cases {
+		c := compile_or_fail(t, s)
+		defer schema.destroy(c)
+		out, err := schema.sample(c.description, {seed = 7, count = 2})
+		defer schema.error_destroy(&err)
+		testing.expectf(t, err.kind == .None, "sample failed for %s: %v (%s)", s, err.kind, err.message)
+		defer samples_destroy(out)
+		expect_samples_valid(t, c, out)
+	}
+	c_huge := compile_or_fail(t, `{"type":"object","minProperties":9223372036854775808}`)
+	defer schema.destroy(c_huge)
+	_, herr := schema.sample(c_huge.description, {seed = 1, tries = 2})
+	defer schema.error_destroy(&herr)
+	testing.expect_value(t, herr.kind, schema.Error_Kind.No_Sample)
 }
 
 @(test)
@@ -249,12 +267,12 @@ sample_allof_ref_diamond_dag_runs_in_linear_time :: proc(t: ^testing.T) {
 	for i in 0 ..< 32 {
 		fmt.sbprintf(&b, `"d%d":{{"allOf":[{{"$ref":"#/$defs/d%d"}},{{"$ref":"#/$defs/d%d"}}]}},`, i, i + 1, i + 1)
 	}
-	strings.write_string(&b, `"d32":{"type":"integer","minimum":7,"maximum":7}},"$ref":"#/$defs/d0"}`)
+	strings.write_string(&b, `"d32":{"type":"integer","minimum":7,"maximum":7,"description":"seven"}},"$ref":"#/$defs/d0"}`)
 
 	c := compile_or_fail(t, strings.to_string(b))
 	defer schema.destroy(c)
 
-	out, err := schema.sample(c.description, {seed = 1, count = 3})
+	out, err := schema.sample(c.description, {seed = 1, count = 3, comments = true})
 	defer schema.error_destroy(&err)
 	testing.expectf(t, err.kind == .None, "diamond sample failed: %v (%s)", err.kind, err.message)
 	defer samples_destroy(out)
@@ -263,6 +281,16 @@ sample_allof_ref_diamond_dag_runs_in_linear_time :: proc(t: ^testing.T) {
 		testing.expect_value(t, written(t, &d), "7")
 	}
 	expect_samples_valid(t, c, out)
+
+	// C6: non-canonical Number_Text in XML `const` is canonicalized without failing xml.write.
+	d_xml := rules.Description{allocator = context.allocator, ext = rules.Xml_Schema_Ext{target_namespace = "urn:t"}}
+	defer rules.description_destroy(&d_xml)
+	append(&d_xml.nodes, rules.Node{kinds = {.Number}, array = -1, object = -1, const_of = rules.Number_Text{text = ".5"}})
+	xout, xerr := schema.sample(&d_xml, {seed = 1, count = 1})
+	defer schema.error_destroy(&xerr)
+	testing.expect_value(t, xerr.kind, schema.Error_Kind.None)
+	defer samples_destroy(xout)
+	testing.expect_value(t, written(t, &xout[0]), "0.5")
 }
 
 @(test)

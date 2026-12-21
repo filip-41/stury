@@ -193,18 +193,13 @@ plain_run :: #force_inline proc "contextless" (src: []u8, k0: int, $quote: u8) -
 			}
 		}
 	} else when ODIN_ENDIAN == .Little {
-		ONES :: u64(0x0101_0101_0101_0101)
-		HIGH :: u64(0x8080_8080_8080_8080)
-		has_zero :: #force_inline proc "contextless" (x: u64) -> u64 {
-			return (x - ONES) & ~x & HIGH
-		}
 		word_stops :: #force_inline proc "contextless" (x: u64) -> u64 {
-			m := ((x - 0x20 * ONES) & ~x & HIGH) | has_zero(x ~ 0x7f * ONES) | (x & HIGH)
+			m := ((x - 0x20 * kernel.SWAR_ONES) & ~x & kernel.SWAR_HIGH) | kernel.swar_has_zero(x ~ 0x7f * kernel.SWAR_ONES) | (x & kernel.SWAR_HIGH)
 			when quote != 0 {
-				m |= has_zero(x ~ u64(quote) * ONES)
+				m |= kernel.swar_has_zero(x ~ u64(quote) * kernel.SWAR_ONES)
 			}
 			when quote == '"' {
-				m |= has_zero(x ~ u64('\\') * ONES)
+				m |= kernel.swar_has_zero(x ~ u64('\\') * kernel.SWAR_ONES)
 			}
 			return m
 		}

@@ -20,15 +20,11 @@ Value_Kinds :: bit_set[Value_Kind; u8]
 @(private)
 Subject :: struct { kinds: Value_Kinds, length: Maybe(u64), limits: Maybe([2]string), nilable: bool }
 @(private)
-Member_Rule :: struct { rules: rules.Rules, optional, not_null, secret: bool, access: Access, validators: [dynamic]string, refused: string }
+Member_Rule :: struct { rules: rules.Rules, optional, not_null, secret: bool, access: Access, refused: string }
 // A member's tag under a format's key: `name,flag,flag` as `lib/ops/typed` reads it, a backslash in the name making the
 // byte after it literal, or `-` to leave the member out. `refused` is the first flag no load or dump reads.
 @(private)
-Format_Tag :: struct { name, refused: string, has_name, skip, omit_empty, omit_unset, required, unknown, secret: bool }
-
-// The tag key every format reads where a member has no tag under the format's own, as `lib/ops/typed` reads it.
-@(private)
-SHARED_TAG :: "stury"
+Format_Tag :: struct { name, refused: string, escaped, skip, omit_empty, omit_unset, required, unknown, secret: bool }
 
 // `secret` spelled exactly may stand first under the shared key, where it names no member, and `\secret` names one.
 // A name with an escape is unescaped into `scratch`. When a format's own key supplied the tag, the shared key is still
@@ -43,33 +39,18 @@ parse_format_tag :: proc(raw_tag, tag_key: string, scratch: runtime.Allocator) -
 	if info.from_stury && info.head == "secret" {
 		ft.secret = true
 	} else if info.escaped {
-		b := strings.builder_make(0, len(info.head), scratch) or_return
-		for k := 0; k < len(info.head); k += 1 {
-			if info.head[k] == '\\' && k + 1 < len(info.head) { k += 1 }
-			strings.write_byte(&b, info.head[k]) or_return
-		}
-		ft.name, ft.has_name = strings.to_string(b), true
+		buf := make([]u8, len(info.head), scratch) or_return
+		n := typed.tag_unescape(buf, info.head)
+		ft.name, ft.escaped = string(buf[:n]), true
 	} else if len(info.head) > 0 {
-		ft.name, ft.has_name = info.head, true
+		ft.name = info.head
 	}
 	if !info.from_stury && !ft.secret {
-		if _, has_shared := typed.tag_lookup(raw_tag, SHARED_TAG); has_shared {
-			if sinfo, _ := typed.tag_parse(raw_tag, SHARED_TAG, allow_model_flags = true); sinfo.secret || sinfo.head == "secret" {
-				ft.secret = true
-			}
+		if sinfo, _ := typed.tag_parse(raw_tag, typed.SHARED_TAG, allow_model_flags = true); sinfo.found && (sinfo.secret || sinfo.head == "secret") {
+			ft.secret = true
 		}
 	}
 	return
-}
-
-// The types `kinds_along` is inside of, so a type that holds itself through pointers and unions ends the walk.
-@(private)
-Kind_Path :: struct { ids: [16]typeid, len: int }
-
-@(private)
-value_kinds :: proc(ti: ^runtime.Type_Info, reg: ^Registry) -> Value_Kinds {
-	path: Kind_Path
-	return kinds_along(ti, reg, &path)
 }
 
 // A type met again on the path adds nothing to its own kinds, and a path past the array is cut, no real type nests so deep.
@@ -82,7 +63,7 @@ kinds_along :: proc(ti: ^runtime.Type_Info, reg: ^Registry, path: ^Kind_Path) ->
 	id := carried(reg, ti.id)
 	if c, is_carrier := carrier_of(id); is_carrier { return c.subject }
 	if id != ti.id { return kinds_along(type_info_of(id), reg, path) }
-	if is_number_text_type(ti) { return {.Float} }
+	if builtin_carrier_kind(ti) == .Number_Text { return {.Float} }
 	#partial switch v in runtime.type_info_base(ti).variant {
 	case ^runtime.Type_Info_String:  k = {.Text}
 	case ^runtime.Type_Info_Integer: k = {.Integer}
@@ -99,8 +80,9 @@ kinds_along :: proc(ti: ^runtime.Type_Info, reg: ^Registry, path: ^Kind_Path) ->
 @(private)
 subject_of :: proc(ti: ^runtime.Type_Info, reg: ^Registry) -> (s: Subject) {
 	if ti == nil { return }
-	s.kinds = value_kinds(ti, reg)
-	s.nilable = held_type(ti) != nil || is_number_text_type(ti)
+	path: Kind_Path
+	s.kinds = kinds_along(ti, reg, &path)
+	s.nilable = held_type(ti) != nil || builtin_carrier_kind(ti) == .Number_Text
 	if str, is_str := runtime.type_info_base(ti).variant.(^runtime.Type_Info_String); is_str && str.is_cstring { s.nilable = true }
 	base := held_base(ti)
 	#partial switch v in runtime.type_info_base(base).variant {
@@ -157,15 +139,6 @@ keyed :: proc(item, key: string) -> (value: string, ok: bool) {
 }
 
 @(private)
-valid_validator_name :: proc "contextless" (name: string) -> bool {
-	if len(name) == 0 { return false }
-	for c in transmute([]u8)name {
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ':' || c == '/') { return false }
-	}
-	return true
-}
-
-@(private)
 read_item :: proc(item: string, subject: Subject, member: bool, r: ^Member_Rule, scratch: runtime.Allocator) -> bool {
 	kinds := subject.kinds
 	switch {
@@ -177,14 +150,6 @@ read_item :: proc(item: string, subject: Subject, member: bool, r: ^Member_Rule,
 		if r.access != .Read_Write && r.access != role { return false }
 		r.access = role; return true
 	}
-	vname, is_v := keyed(item, "validate")
-	if !is_v { vname, is_v = keyed(item, "validator") }
-	if is_v {
-		if !valid_validator_name(vname) { return false }
-		if r.validators.allocator.procedure == nil { r.validators.allocator = scratch }
-		for existing in r.validators { if existing == vname { return true } }
-		_, err := append(&r.validators, vname); return err == nil
-	}
 	one: rules.Rules
 	format, is_format := keyed(item, "format")
 	pattern, is_pattern := keyed(item, "pattern")
@@ -193,7 +158,7 @@ read_item :: proc(item: string, subject: Subject, member: bool, r: ^Member_Rule,
 	case item == "unique": one.unique = true; if .List not_in kinds { return false }
 	case is_format:        one.format, one.assert_format = format, true; if .Text not_in kinds || rules.format_of(format) == .None { return false }
 	case is_pattern:       one.pattern = pattern; if .Text not_in kinds || len(pattern) == 0 || regex.refusal(pattern, .Ecma, {}, scratch, scratch).kind != .None { return false }
-	case is_divisor:       one.multiple_of = divisor; d := rules.decimal_of(divisor); if !number_fits(divisor, kinds) || d.neg || d.head == "" { return false }
+	case is_divisor:       one.multiple_of = divisor; d := spell.decimal_parse(divisor); if !number_fits(divisor, kinds) || d.neg || d.head == "" { return false }
 	case strings.has_prefix(item, "len"): if kinds & {.Text, .List, .Map} == {} || !read_counts(strings.trim_space(item[3:]), kinds, &one) { return false }
 	case:                  if !read_bounds(item, kinds, &one) { return false }
 	}
@@ -206,7 +171,7 @@ read_item :: proc(item: string, subject: Subject, member: bool, r: ^Member_Rule,
 
 @(private)
 unsatisfiable :: proc(r: rules.Rules, subject: Subject) -> bool {
-	past :: proc(low, high: string, exclusive: bool) -> bool { order := rules.decimal_compare(rules.decimal_of(low), rules.decimal_of(high)); return order > 0 || (order == 0 && exclusive) }
+	past :: proc(low, high: string, exclusive: bool) -> bool { order := spell.decimal_compare(spell.decimal_parse(low), spell.decimal_parse(high)); return order > 0 || (order == 0 && exclusive) }
 	if r.minimum != "" && r.maximum != "" && past(r.minimum, r.maximum, r.exclusive_minimum || r.exclusive_maximum) { return true }
 	if limits, bounded := subject.limits.?; bounded {
 		if (r.minimum != "" && past(r.minimum, limits[1], r.exclusive_minimum)) || (r.maximum != "" && past(limits[0], r.maximum, r.exclusive_maximum)) { return true }
@@ -276,5 +241,5 @@ count_of :: proc(text: string) -> (n: u64, ok: bool) {
 @(private)
 number_fits :: proc(text: string, kinds: Value_Kinds) -> bool {
 	if _, ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text))); !ok || kinds & {.Integer, .Float} == {} { return false }
-	return .Float in kinds || rules.integral(rules.decimal_of(text))
+	return .Float in kinds || spell.decimal_integral(spell.decimal_parse(text))
 }

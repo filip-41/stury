@@ -6,7 +6,7 @@ import "base:intrinsics"
 //
 // Avoids monomorphizing `core:slice`'s large polymorphic `hodgepodge_sort` per distinct element type
 // (~45-55 KiB of code per type in `-o:speed`). Each generic wrapper emits only a tiny comparator thunk
-// calling the shared `sort_bytes` (introsort) or `stable_sort_bytes` (stack-buffered / in-place merge sort).
+// calling the shared `sort_bytes` (introsort) or `merge_sort` (stack-buffered / in-place merge sort).
 
 @(private)
 Compare_Proc :: #type proc(a, b, user: rawptr) -> bool
@@ -19,6 +19,32 @@ MERGE_BUF_BYTES :: 4096
 
 @(private = "file")
 INSERTION_LIMIT :: 16
+
+@(private = "file")
+BUF_ALIGN :: 16
+
+@(private = "file")
+Swap_Buf :: struct #align(BUF_ALIGN) {
+	data: [SWAP_BUF_BYTES]u8,
+}
+
+@(private = "file")
+Merge_Buf :: struct #align(BUF_ALIGN) {
+	data: [MERGE_BUF_BYTES]u8,
+}
+
+// Loads a `T` from `p`, using a byte copy only when `align_of(T) > BUF_ALIGN`
+// (scratch buffers are guaranteed 16-byte aligned; standard ABI stack alignment).
+@(private = "file")
+load_elem :: #force_inline proc "contextless" (p: rawptr, $T: typeid) -> T {
+	when align_of(T) <= BUF_ALIGN {
+		return (^T)(p)^
+	} else {
+		v: T = ---
+		intrinsics.mem_copy_non_overlapping(&v, p, size_of(T))
+		return v
+	}
+}
 
 // Sorts `s` in ascending order using `<`.
 ordered :: proc(s: []$T) where intrinsics.type_is_ordered(T) {
@@ -38,13 +64,14 @@ by :: proc(s: []$T, less: proc(a, b: T) -> bool) {
 	}
 	cmp :: proc(a, b, user: rawptr) -> bool {
 		fn := (proc(a, b: T) -> bool)(user)
-		return fn((^T)(a)^, (^T)(b)^)
+		return fn(load_elem(a, T), load_elem(b, T))
 	}
 	sort_bytes(raw_data(s), len(s), size_of(T), cmp, rawptr(less))
 }
 
-// Sorts `s` in place (not guaranteed stable) according to `less`, passing `user` to each comparison.
-by_with_data :: proc(s: []$T, less: proc(a, b: T, user: rawptr) -> bool, user: rawptr) {
+// Sorts `s` in place according to `less`, passing `user` to each comparison.
+// Set `stable = true` to preserve the relative order of equal elements.
+by_with_data :: proc(s: []$T, less: proc(a, b: T, user: rawptr) -> bool, user: rawptr, stable := false) {
 	if len(s) <= 1 || size_of(T) == 0 {
 		return
 	}
@@ -55,9 +82,13 @@ by_with_data :: proc(s: []$T, less: proc(a, b: T, user: rawptr) -> bool, user: r
 	ctx := Ctx{fn = less, user = user}
 	cmp :: proc(a, b, p: rawptr) -> bool {
 		c := (^Ctx)(p)
-		return c.fn((^T)(a)^, (^T)(b)^, c.user)
+		return c.fn(load_elem(a, T), load_elem(b, T), c.user)
 	}
-	sort_bytes(raw_data(s), len(s), size_of(T), cmp, &ctx)
+	if stable {
+		merge_sort(([^]u8)(raw_data(s)), 0, len(s), size_of(T), cmp, &ctx)
+	} else {
+		sort_bytes(raw_data(s), len(s), size_of(T), cmp, &ctx)
+	}
 }
 
 // Stably sorts `s` in place according to `less`, preserving the relative order of equal elements.
@@ -67,49 +98,20 @@ stable_by :: proc(s: []$T, less: proc(a, b: T) -> bool) {
 	}
 	cmp :: proc(a, b, user: rawptr) -> bool {
 		fn := (proc(a, b: T) -> bool)(user)
-		return fn((^T)(a)^, (^T)(b)^)
+		return fn(load_elem(a, T), load_elem(b, T))
 	}
-	stable_sort_bytes(raw_data(s), len(s), size_of(T), cmp, rawptr(less))
-}
-
-// Stably sorts `s` in place according to `less`, passing `user` to each comparison.
-stable_by_with_data :: proc(s: []$T, less: proc(a, b: T, user: rawptr) -> bool, user: rawptr) {
-	if len(s) <= 1 || size_of(T) == 0 {
-		return
-	}
-	Ctx :: struct {
-		fn:   proc(a, b: T, user: rawptr) -> bool,
-		user: rawptr,
-	}
-	ctx := Ctx{fn = less, user = user}
-	cmp :: proc(a, b, p: rawptr) -> bool {
-		c := (^Ctx)(p)
-		return c.fn((^T)(a)^, (^T)(b)^, c.user)
-	}
-	stable_sort_bytes(raw_data(s), len(s), size_of(T), cmp, &ctx)
+	merge_sort(([^]u8)(raw_data(s)), 0, len(s), size_of(T), cmp, rawptr(less))
 }
 
 // In-place O(n log n) worst-case introsort over `count` elements of `size` bytes at `base`.
-@(private)
-sort_bytes :: proc(base: rawptr, count, size: int, less: Compare_Proc, user: rawptr = nil) {
-	if count <= 1 || size <= 0 {
-		return
-	}
+@(private = "file")
+sort_bytes :: proc(base: rawptr, count, size: int, less: Compare_Proc, user: rawptr) {
 	p := ([^]u8)(base)
 	depth := 0
 	for n := count; n > 1; n >>= 1 {
 		depth += 2
 	}
 	introsort(p, 0, count, size, depth, less, user)
-}
-
-// In-place, allocation-free stable merge sort over `count` elements of `size` bytes at `base`.
-@(private)
-stable_sort_bytes :: proc(base: rawptr, count, size: int, less: Compare_Proc, user: rawptr = nil) {
-	if count <= 1 || size <= 0 {
-		return
-	}
-	merge_sort(([^]u8)(base), 0, count, size, less, user)
 }
 
 @(private = "file")
@@ -145,20 +147,20 @@ swap_bytes :: proc "contextless" (a, b: [^]u8, size: int) #no_bounds_check {
 @(private = "file")
 insertion_sort :: proc(base: [^]u8, lo, hi, size: int, less: Compare_Proc, user: rawptr) #no_bounds_check {
 	if size <= SWAP_BUF_BYTES {
-		tmp: [SWAP_BUF_BYTES]u8 = ---
+		tmp: Swap_Buf = ---
 		for i := lo + 1; i < hi; i += 1 {
 			cur := elem_ptr(base, i, size)
 			if !less(cur, elem_ptr(base, i - 1, size), user) {
 				continue
 			}
-			intrinsics.mem_copy_non_overlapping(&tmp[0], cur, size)
-			j := i
-			for j > lo && less(&tmp[0], elem_ptr(base, j - 1, size), user) {
+			intrinsics.mem_copy_non_overlapping(&tmp.data[0], cur, size)
+			j := i - 1
+			for j > lo && less(&tmp.data[0], elem_ptr(base, j - 1, size), user) {
 				j -= 1
 			}
 			dst := elem_ptr(base, j, size)
 			intrinsics.mem_copy(elem_ptr(base, j + 1, size), dst, (i - j) * size)
-			intrinsics.mem_copy_non_overlapping(dst, &tmp[0], size)
+			intrinsics.mem_copy_non_overlapping(dst, &tmp.data[0], size)
 		}
 		return
 	}
@@ -170,34 +172,42 @@ insertion_sort :: proc(base: [^]u8, lo, hi, size: int, less: Compare_Proc, user:
 }
 
 @(private = "file")
-sift_down :: proc(base: [^]u8, lo, root, count, size: int, less: Compare_Proc, user: rawptr) #no_bounds_check {
+sift_down :: proc(base: [^]u8, root, count, size: int, less: Compare_Proc, user: rawptr) #no_bounds_check {
 	r := root
 	for {
-		child := 2 * r + 1
-		if child >= count {
+		if r >= count / 2 {
 			return
 		}
-		if child + 1 < count && less(elem_ptr(base, lo + child, size), elem_ptr(base, lo + child + 1, size), user) {
+		child := 2 * r + 1
+		if child + 1 < count && less(elem_ptr(base, child, size), elem_ptr(base, child + 1, size), user) {
 			child += 1
 		}
-		if !less(elem_ptr(base, lo + r, size), elem_ptr(base, lo + child, size), user) {
+		if !less(elem_ptr(base, r, size), elem_ptr(base, child, size), user) {
 			return
 		}
-		swap_bytes(elem_ptr(base, lo + r, size), elem_ptr(base, lo + child, size), size)
+		swap_bytes(elem_ptr(base, r, size), elem_ptr(base, child, size), size)
 		r = child
 	}
 }
 
-@(private = "file")
-heapsort :: proc(base: [^]u8, lo, hi, size: int, less: Compare_Proc, user: rawptr) #no_bounds_check {
-	count := hi - lo
+// In-place O(n log n) heapsort over `count` elements of `size` bytes at `base`.
+// If `tick` is non-nil, calls it once per heapify/extract iteration and returns `false` on abort.
+@(private)
+heapsort_bytes :: proc(
+	base: rawptr, count, size: int, less: Compare_Proc, user: rawptr,
+	tick: proc(user: rawptr) -> bool = nil,
+) -> bool #no_bounds_check {
+	p := ([^]u8)(base)
 	for i := count / 2 - 1; i >= 0; i -= 1 {
-		sift_down(base, lo, i, count, size, less, user)
+		if tick != nil && !tick(user) { return false }
+		sift_down(p, i, count, size, less, user)
 	}
 	for end := count - 1; end > 0; end -= 1 {
-		swap_bytes(elem_ptr(base, lo, size), elem_ptr(base, lo + end, size), size)
-		sift_down(base, lo, 0, end, size, less, user)
+		if tick != nil && !tick(user) { return false }
+		swap_bytes(p, elem_ptr(p, end, size), size)
+		sift_down(p, 0, end, size, less, user)
 	}
+	return true
 }
 
 @(private = "file")
@@ -205,7 +215,7 @@ introsort :: proc(base: [^]u8, lo0, hi0, size, depth0: int, less: Compare_Proc, 
 	lo, hi, depth := lo0, hi0, depth0
 	for hi - lo > INSERTION_LIMIT {
 		if depth <= 0 {
-			heapsort(base, lo, hi, size, less, user)
+			_ = heapsort_bytes(elem_ptr(base, lo, size), hi - lo, size, less, user)
 			return
 		}
 		depth -= 1
@@ -302,16 +312,17 @@ upper_bound :: proc(base: [^]u8, lo, hi, size: int, val: [^]u8, less: Compare_Pr
 	return l
 }
 
+// Caller guarantees `(mid - lo) * size <= MERGE_BUF_BYTES`.
 @(private = "file")
-merge_buffered :: proc(base: [^]u8, lo, mid, hi, size: int, less: Compare_Proc, user: rawptr) #no_bounds_check {
+merge_buffered :: #force_no_inline proc(base: [^]u8, lo, mid, hi, size: int, less: Compare_Proc, user: rawptr) #no_bounds_check {
 	n1 := mid - lo
-	buf: [MERGE_BUF_BYTES]u8 = ---
-	intrinsics.mem_copy_non_overlapping(&buf[0], elem_ptr(base, lo, size), n1 * size)
+	buf: Merge_Buf = ---
+	intrinsics.mem_copy_non_overlapping(&buf.data[0], elem_ptr(base, lo, size), n1 * size)
 	l := 0
 	r := mid
 	out := lo
 	for l < n1 && r < hi {
-		lp := elem_ptr(&buf[0], l, size)
+		lp := elem_ptr(&buf.data[0], l, size)
 		rp := elem_ptr(base, r, size)
 		if less(rp, lp, user) {
 			intrinsics.mem_copy_non_overlapping(elem_ptr(base, out, size), rp, size)
@@ -323,7 +334,7 @@ merge_buffered :: proc(base: [^]u8, lo, mid, hi, size: int, less: Compare_Proc, 
 		out += 1
 	}
 	if l < n1 {
-		intrinsics.mem_copy_non_overlapping(elem_ptr(base, out, size), elem_ptr(&buf[0], l, size), (n1 - l) * size)
+		intrinsics.mem_copy_non_overlapping(elem_ptr(base, out, size), elem_ptr(&buf.data[0], l, size), (n1 - l) * size)
 	}
 }
 

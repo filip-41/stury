@@ -11,16 +11,16 @@ import "stury:testkit"
 config_utf8_and_comment_scan :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	ok_src := transmute([]u8)string("hello world café 日本語\nnext")
-	end, bad_at, trunc, ok := config.scan_comment_line(ok_src, 0, false)
+	end, bad_at, trunc, _, ok := config.scan_comment_line(ok_src, 0, false)
 	testing.expect(t, ok && !trunc && bad_at == 0)
 	testing.expect_value(t, string(ok_src[:end]), "hello world café 日本語")
 
 	bad_src := []u8{'a', 'b', 0xFF, 'c', '\n'}
-	_, bad2, trunc2, ok2 := config.scan_comment_line(bad_src, 0, false)
+	_, bad2, trunc2, _, ok2 := config.scan_comment_line(bad_src, 0, false)
 	testing.expect(t, !ok2 && !trunc2 && bad2 == 2)
 
-	end3, _, _, ok3 := config.scan_comment_line(bad_src, 0, true)
-	testing.expect(t, ok3 && end3 == 4)
+	end3, _, _, tol3, ok3 := config.scan_comment_line(bad_src, 0, true)
+	testing.expect(t, ok3 && tol3 && end3 == 4)
 }
 
 @(test)
@@ -51,6 +51,10 @@ config_escape_decode_dotenv :: proc(t: ^testing.T) {
 	end_tpl, ok_tpl := config.skip_hcl_template_span(hd_tpl, 0)
 	testing.expect(t, ok_tpl)
 	testing.expect_value(t, string(hd_tpl[end_tpl:]), "$${y}")
+
+	// Unbalanced HCL template returns `ok == false` (R1 C3 / G173-F02).
+	_, ok_unbal := config.decode_quoted_into(transmute([]u8)string(`${var.x`), buf[:], .Hcl)
+	testing.expect(t, !ok_unbal)
 }
 
 @(test)
@@ -100,4 +104,24 @@ config_write_double_quoted_and_long_stream_keys :: proc(t: ^testing.T) {
 	defer delete(bytes_hcl)
 	testing.expect_value(t, err_hcl, nil)
 	testing.expect_value(t, string(bytes_hcl), `"a\"b\nc\u0008\u000c\u007f$${x}%%{y}"`)
+
+	// G173-F01: HCL2 emits `\UXXXXXXXX` for supplementary-plane runes; INI/Dotenv keep surrogate pairs.
+	out_u: write.Out
+	testing.expect_value(t, write.out_start(&out_u, context.allocator, {}, 64), nil)
+	config.write_double_quoted(&out_u, "😀é", true, true)
+	config.write_hcl_template_span(&out_u, `${"😀"}`, true)
+	config.write_double_quoted(&out_u, "😀", true, false)
+	bytes_u, err_u := write.out_finish(&out_u)
+	defer delete(bytes_u)
+	testing.expect(t, err_u == nil && string(bytes_u) == `"\U0001f600\u00e9"${"\U0001f600"}"\ud83d\ude00"`)
+
+	// R1 C1: `preserve_semi` checks `fact_lead > 0` at `f.lo` only (never `f.lo - 1` or `lead == 0`).
+	sc_facts := [2]tape.Fact{{kind = .Comment, lo = 1, n = 3, spelling = tape.fact_spelling(1, 0)}, {kind = .Comment, lo = 5, n = 5, spelling = tape.fact_spelling(0, 0)}}
+	sc_doc := tape.Document{src = transmute([]u8)string(";#hi\n;body"), present = {.Comment}, facts = sc_facts[:]}
+	sc_w, sc_out := write.Tree{doc = &sc_doc}, write.Out{}
+	testing.expect_value(t, write.out_start(&sc_out, context.allocator, {}, 64), nil)
+	testing.expect(t, config.write_comments(&sc_w, &sc_out, 0, "", preserve_semi = true))
+	sc_bytes, sc_err := write.out_finish(&sc_out)
+	defer delete(sc_bytes)
+	testing.expect(t, sc_err == nil && string(sc_bytes) == "# hi\n# ;body\n")
 }

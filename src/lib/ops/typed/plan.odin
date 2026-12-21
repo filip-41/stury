@@ -162,7 +162,6 @@ Rename :: enum u8 {
 // How a format spells a struct member's key before the write: the bytes `name` takes, or 0 for a name the format's own
 // key writer spells. `dst` is nil to measure, else exactly that many bytes to fill. The plan stores each spelled key
 // once, so a write copies it.
-@(private)
 Key_Encoder :: proc "contextless" (name: string, dst: []u8) -> int
 
 Plan_Options :: struct {
@@ -203,7 +202,6 @@ plan_destroy :: proc(plan: ^Plan) {
 }
 
 // One struct member described by a compiled `Plan`.
-@(private)
 Plan_Field :: struct {
 	name:     string,
 	offset:   uintptr,
@@ -212,7 +210,6 @@ Plan_Field :: struct {
 }
 
 // Cursor over a struct's compiled fields inside a `Plan`.
-@(private)
 Plan_Struct_Cursor :: struct {
 	plan:  ^Plan,
 	first: int,
@@ -246,24 +243,7 @@ plan_struct_field :: #force_inline proc "contextless" (c: Plan_Struct_Cursor, id
 	}
 }
 
-// A JSON-style key, `"name":`, for a name of printable ASCII that needs no escape (identical in UTF-8 and
-// `\u`-escaped ASCII modes), which is what a text format with quoted keys gives `Plan_Options.keys`.
-quoted_key :: proc "contextless" (name: string, dst: []u8) -> int {
-	for c in transmute([]u8)name {
-		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' {
-			return 0
-		}
-	}
-	if dst != nil {
-		dst[0] = '"'
-		copy(dst[1:], name)
-		dst[len(name) + 1], dst[len(name) + 2] = '"', ':'
-	}
-	return len(name) + 3
-}
-
 // Reads the `size` bytes at `at` as an unsigned integer.
-@(private)
 read_size :: #force_inline proc "contextless" (at: uintptr, size: int) -> u64 {
 	switch size {
 	case 1: return u64((^u8)(at)^)

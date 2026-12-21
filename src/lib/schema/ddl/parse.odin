@@ -4,11 +4,13 @@ package ddl
 import "base:runtime"
 import "core:mem"
 import "core:strings"
+import "stury:lib/base/kernel"
 
 @(private)
 Parser :: struct {
 	src:        []u8,
 	lex:        Lexer,
+	statement:  kernel.Byte_Set, // `STATEMENT_BYTES`
 	cur:        Token,
 	peek_tok:   Token,
 	has_peek:   bool,
@@ -16,9 +18,11 @@ Parser :: struct {
 	err_alloc:  runtime.Allocator,
 	exprs:      [dynamic]Expr,
 	tables:     [dynamic]Table_Def,
-	enums:      [dynamic]Enum_Type_Def,
-	enum_index: map[string]i32,
-	expr_ops:   [dynamic]Op_Entry,
+	enums:         [dynamic]Enum_Type_Def,
+	enum_index:    map[string]i32,
+	table_index:   map[string]i32, // `name`, `schema.name`, and `.name` (for bare tables) in lower case
+	table_indexed: int,
+	expr_ops:      [dynamic]Op_Entry,
 	expr_vals:  [dynamic]Expr_Index,
 	table:      string, // the table being read, which errors name
 	err:        Error,
@@ -35,7 +39,7 @@ p_advance :: proc(p: ^Parser) -> Token {
 	}
 	if p.cur.kind == .Error && p.err.kind == .None {
 		msg := p.lex.err_msg if p.lex.err_msg != "" else "lexical error in SQL DDL"
-		p.err = make_error(.Syntax, msg, p.err_alloc, p.src, u64(p.cur.lo))
+		p_fail(p, .Syntax, msg, p.cur)
 	}
 	return prev
 }
@@ -52,7 +56,7 @@ p_peek :: proc(p: ^Parser) -> Token {
 @(private)
 p_fail :: proc(p: ^Parser, kind: Error_Kind, msg: string, tok: Token, table := "", column := "") {
 	if p.err.kind == .None {
-		p.err = make_error(kind, msg, p.err_alloc, p.src, u64(tok.lo), table if table != "" else p.table, column)
+		p.err = make_error(kind, msg, p.err_alloc, p.src, tok.lo, table if table != "" else p.table, column)
 	}
 }
 
@@ -129,10 +133,53 @@ skip_default_expr_tail :: proc(p: ^Parser) {
 	skip_to(p, proc(p: ^Parser) -> bool { return p.cur.kind == .Comma || is_col_constraint_kw(p) })
 }
 
-// An expression the parser does not model, up to the `AND` or `OR` after it.
+// Skips an optional `[schema.]name` identifier (also accepting a string literal when `allow_string`).
 @(private)
-skip_unsupported_atom :: proc(p: ^Parser) {
-	skip_to(p, proc(p: ^Parser) -> bool { return p_is_any_kw(p, "AND", "OR") })
+skip_qualified_name :: proc(p: ^Parser, allow_string := false) -> bool {
+	if p.cur.kind != .Ident && p.cur.kind != .Quoted_Ident && !(allow_string && p.cur.kind == .String) {
+		return false
+	}
+	p_advance(p)
+	if p.cur.kind == .Dot {
+		p_advance(p)
+		if p.cur.kind == .Ident || p.cur.kind == .Quoted_Ident {
+			p_advance(p)
+		}
+	}
+	return true
+}
+
+@(private)
+join_qualified :: proc(p: ^Parser, schema_name, name: string) -> (string, bool) {
+	if schema_name == "" {
+		return name, true
+	}
+	joined, jerr := strings.concatenate({schema_name, ".", name}, p.a)
+	if jerr != nil {
+		p_oom(p)
+		return "", false
+	}
+	return joined, true
+}
+
+@(private = "file")
+p_map_put :: proc(p: ^Parser, m: ^map[string]i32, text: string, val: i32, keep_first := false) -> bool {
+	if text == "" {
+		return true
+	}
+	key, kerr := folded(text, nil, p.a)
+	if kerr != nil {
+		p_oom(p)
+		return false
+	}
+	if keep_first && key in m^ {
+		return true
+	}
+	if _, merr := map_insert(m, key, val); merr != nil {
+		p_oom(p)
+		return false
+	}
+	return true
 }
 
 @(private)
@@ -213,7 +260,7 @@ p_read_qualified_name :: proc(p: ^Parser) -> (schema_name, name: string, ok: boo
 @(private)
 p_expr :: proc(p: ^Parser, tok: Token, e: Expr) -> Expr_Index {
 	e := e
-	e.offset = u64(tok.lo)
+	e.offset = tok.lo
 	if !p_push(p, &p.exprs, e) {
 		return NO_EXPR
 	}
@@ -238,7 +285,7 @@ looks_like_ddl :: proc "contextless" (data: []u8) -> bool {
 		return false
 	}
 	if skip_ws_and_comments(&lex) >= 0 || lex.pos >= len(data) { return false }
-	if first := data[lex.pos]; first == '{' || first == '[' || first == '<' || first == '#' || first == '"' {
+	if first := data[lex.pos]; first == '{' || first == '[' || first == '<' || first == '"' {
 		return false
 	}
 	depth := 0
@@ -274,14 +321,16 @@ parse_ddl :: proc(out: ^Parsed, src: []u8, allocator: runtime.Allocator) -> Erro
 	a := mem.dynamic_arena_allocator(&out.arena)
 
 	p := Parser {
+		statement  = kernel.byte_set(STATEMENT_BYTES),
 		src        = src,
 		a          = a,
 		err_alloc  = allocator,
 		exprs      = make([dynamic]Expr, a),
 		tables     = make([dynamic]Table_Def, a),
-		enums      = make([dynamic]Enum_Type_Def, a),
-		enum_index = make(map[string]i32, a),
-		expr_ops   = make([dynamic]Op_Entry, a),
+		enums       = make([dynamic]Enum_Type_Def, a),
+		enum_index  = make(map[string]i32, a),
+		table_index = make(map[string]i32, a),
+		expr_ops    = make([dynamic]Op_Entry, a),
 		expr_vals  = make([dynamic]Expr_Index, a),
 	}
 	lexer_init(&p.lex, src)
@@ -322,12 +371,12 @@ parse_ddl :: proc(out: ^Parsed, src: []u8, allocator: runtime.Allocator) -> Erro
 			if !col.primary_key { continue }
 			pk_defs += 1
 			if pk_defs > 1 {
-				p_fail(&p, .Syntax, "multiple primary keys defined for table", Token{lo = u32(col.offset)}, tbl.name, col.name)
+				p_fail(&p, .Syntax, "multiple primary keys defined for table", Token{lo = col.offset}, tbl.name, col.name)
 				break
 			}
 		}
 		if p.err.kind == .None && pk_defs > 1 {
-			p_fail(&p, .Syntax, "multiple primary keys defined for table", Token{lo = u32(tbl.offset)}, tbl.name)
+			p_fail(&p, .Syntax, "multiple primary keys defined for table", Token{lo = tbl.offset}, tbl.name)
 		}
 	}
 
@@ -346,7 +395,7 @@ parse_ddl :: proc(out: ^Parsed, src: []u8, allocator: runtime.Allocator) -> Erro
 @(private)
 skip_statement :: proc(p: ^Parser) {
 	if !p.has_peek && p.cur.kind != .Semi && p.cur.kind != .Eof && p.cur.kind != .Error {
-		lexer_skip_statement(&p.lex, 1 if p.cur.kind == .LParen else 0)
+		lexer_skip_statement(&p.lex, 1 if p.cur.kind == .LParen else 0, &p.statement)
 		p_advance(p)
 		return
 	}
@@ -413,12 +462,7 @@ parse_alter_table :: proc(p: ^Parser) {
 	p.table = name
 	tbl: ^Table_Def
 	if ok {
-		for &t in p.tables {
-			if ascii_eq_fold(t.name, name) && (schema_name == "" || ascii_eq_fold(t.schema_name, schema_name)) {
-				tbl = &t
-				break
-			}
-		}
+		tbl = lookup_alter_table(p, schema_name, name)
 	}
 	for tbl != nil && p.err.kind == .None {
 		if p_eat_kw(p, "ADD") && is_table_constraint_start(p) {
@@ -448,20 +492,75 @@ parse_alter_table :: proc(p: ^Parser) {
 }
 
 @(private = "file")
+lookup_alter_table :: proc(p: ^Parser, schema_name, name: string) -> ^Table_Def {
+	if len(p.tables) < INDEXED_COLUMNS {
+		return find_table(p.tables[:], schema_name, name, allow_bare = true)
+	}
+	for p.table_indexed < len(p.tables) {
+		i := p.table_indexed
+		t := &p.tables[i]
+		p.table_indexed += 1
+		if !p_map_put(p, &p.table_index, t.name, i32(i), keep_first = true) {
+			return nil
+		}
+		qual, qok := join_qualified(p, t.schema_name, t.name)
+		if !qok {
+			return nil
+		}
+		if t.schema_name != "" {
+			if !p_map_put(p, &p.table_index, qual, i32(i), keep_first = true) {
+				return nil
+			}
+		} else {
+			bare, berr := strings.concatenate({".", t.name}, p.a)
+			if berr != nil {
+				p_oom(p)
+				return nil
+			}
+			if !p_map_put(p, &p.table_index, bare, i32(i), keep_first = true) {
+				return nil
+			}
+		}
+	}
+	buf: [256]u8 = ---
+	if len(schema_name) + 1 + len(name) > len(buf) {
+		return find_table(p.tables[:], schema_name, name, allow_bare = true)
+	}
+	if schema_name == "" {
+		key, _ := folded(name, buf[:], {})
+		if idx, found := p.table_index[key]; found {
+			return &p.tables[idx]
+		}
+		return nil
+	}
+	n := copy(buf[:], schema_name)
+	buf[n] = '.'
+	n += 1
+	n += copy(buf[n:], name)
+	key, _ := folded(string(buf[:n]), buf[:], {})
+	if idx, found := p.table_index[key]; found {
+		return &p.tables[idx]
+	}
+	buf[0] = '.'
+	copy(buf[1:], name)
+	bkey, _ := folded(string(buf[:1 + len(name)]), buf[:], {})
+	if idx, found := p.table_index[bkey]; found {
+		return &p.tables[idx]
+	}
+	return nil
+}
+
+@(private = "file")
 table_column :: proc(tbl: ^Table_Def, name: string) -> ^Column_Def {
 	i := column_index(tbl, name)
 	return &tbl.columns[i] if i >= 0 else nil
 }
 
-// A table of fewer columns finds a name faster by a scan than through a map.
-@(private = "file")
-INDEXED_COLUMNS :: 16
-
 @(private)
 add_column :: proc(p: ^Parser, tbl: ^Table_Def, cols: ^[dynamic]Column_Def, col: Column_Def) -> bool {
 	tbl.columns = cols[:]
 	if column_index(tbl, col.name) >= 0 {
-		p_fail(p, .Duplicate_Column, "duplicate column name in CREATE TABLE", Token{lo = u32(col.offset)}, column = col.name)
+		p_fail(p, .Duplicate_Column, "duplicate column name in CREATE TABLE", Token{lo = col.offset}, column = col.name)
 		return false
 	}
 	if !p_push(p, cols, col) {
@@ -479,13 +578,7 @@ add_column :: proc(p: ^Parser, tbl: ^Table_Def, cols: ^[dynamic]Column_Def, col:
 		tbl.by_name = bm
 	}
 	for i in len(tbl.by_name) ..< len(cols) {
-		key, kerr := folded(cols[i].name, nil, p.a)
-		if kerr != nil {
-			p_oom(p)
-			return false
-		}
-		if _, merr := map_insert(&tbl.by_name, key, i32(i)); merr != nil {
-			p_oom(p)
+		if !p_map_put(p, &tbl.by_name, cols[i].name, i32(i)) {
 			return false
 		}
 	}
@@ -553,29 +646,12 @@ parse_create_type :: proc(p: ^Parser) {
 	if !p_push(p, &p.enums, Enum_Type_Def{schema_name = schema_name, name = name, values = vals}) {
 		return
 	}
-	qualified := ""
-	if schema_name != "" {
-		qerr: runtime.Allocator_Error
-		qualified, qerr = strings.concatenate({schema_name, ".", name}, p.a)
-		if qerr != nil {
-			p_oom(p)
-			return
-		}
+	if !p_map_put(p, &p.enum_index, name, at, keep_first = true) {
+		return
 	}
-	for text in ([2]string{name, qualified}) {
-		if text == "" {
-			continue
-		}
-		key, kerr := folded(text, nil, p.a)
-		if kerr != nil {
-			p_oom(p)
-			return
-		}
-		if key in p.enum_index {
-			continue
-		}
-		if _, merr := map_insert(&p.enum_index, key, at); merr != nil {
-			p_oom(p)
+	if schema_name != "" {
+		qualified, qok := join_qualified(p, schema_name, name)
+		if !qok || !p_map_put(p, &p.enum_index, qualified, at, keep_first = true) {
 			return
 		}
 	}

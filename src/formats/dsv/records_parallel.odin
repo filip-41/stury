@@ -306,7 +306,7 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 					lr: Records = ---
 					inited := false
 					for {
-						k, ok := build.validate_worker_next(w)
+						k, ok := build.worker_cursor_next(&w.claim, len(w.chunks))
 						if !ok {
 							break
 						}
@@ -534,7 +534,7 @@ records_next_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Sp
 				lr: Records = ---
 				inited := false
 				for {
-					k, ok := build.next_worker_next(w)
+					k, ok := build.worker_cursor_next(&w.claim, len(w.chunks))
 					if !ok {
 						break
 					}
@@ -602,7 +602,7 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 					block^ = lr.block
 				}
 				for {
-					k, ok := build.scan_worker_next(w)
+					k, ok := build.worker_cursor_next(&w.claim, len(w.chunks))
 					if !ok {
 						break
 					}

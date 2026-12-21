@@ -40,7 +40,6 @@ dup_key_hash :: #force_inline proc "contextless" (doc: ^tape.Document, t: tape.T
 
 // One slot of the table that finds repeated keys. `ref` locates the latest key of the slot's class and is zero when the
 // slot is empty.
-@(private)
 Dup_Slot :: struct {
 	hash: u32,
 	ref:  tape.Node_Index,
@@ -52,42 +51,43 @@ dup_table_size :: #force_inline proc "contextless" (members: int) -> int {
 	return int(u64(1) << (64 - intrinsics.count_leading_zeros(u64(max(2 * members - 1, 7)))))
 }
 
-// A table for `members` keys in `dups_scan_object`, using pre-zeroed `room` when it fits (stale entries from earlier
-// objects fail the `(at, end)` range check without re-zeroing) or `spill` (zeroing newly grown capacity once).
+// A table for `members` keys (power-of-two size >= max(8, 2 * members)), in `room` when it fits else `spill`.
+// Precondition: `len(room)` is a power of two (callers pass 64 or 128).
+// When `ZERO` is false, `room` must be pre-zeroed and only newly grown `spill` capacity is zeroed.
 @(private = "file")
-dup_table_range :: #force_inline proc(room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, members: int) -> (table: []Dup_Slot, err: runtime.Allocator_Error) #no_bounds_check {
+dup_table :: #force_inline proc(room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, members: int, $ZERO: bool) -> (table: []Dup_Slot, err: runtime.Allocator_Error) #no_bounds_check {
 	if members < 0 || members > len(room) / 2 || len(room) < 8 {
-		return dup_table_spill(room, spill, members, false)
-	}
-	return room[:dup_table_size(members)], nil
-}
-
-// A zeroed table for `members` keys, a power of two of at least twice that many slots, in `room` when it fits and else
-// in `spill`.
-@(private = "file")
-dup_table :: proc(room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, members: int) -> (table: []Dup_Slot, err: runtime.Allocator_Error) #no_bounds_check {
-	if members < 0 || members > len(room) / 2 || len(room) < 8 {
-		return dup_table_spill(room, spill, members, true)
+		return dup_table_spill(room, spill, members, ZERO)
 	}
 	size := dup_table_size(members)
 	table = room[:size]
-	runtime.mem_zero(raw_data(table), size * size_of(Dup_Slot))
+	when ZERO {
+		runtime.mem_zero(raw_data(table), size * size_of(Dup_Slot))
+	}
 	return table, nil
+}
+
+// Returns a zeroed open-addressing `Dup_Slot` table for `members` keys, backed by `room` (power-of-two length) when
+// it fits else `spill`. When `max_bytes > 0`, exceeding it returns `tape.Exceeded{at = exceeded_at, kind = .Memory}`.
+@(require_results)
+dup_table_init :: proc(room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, members: int, max_bytes: u64 = 0, exceeded_at: u64 = 0) -> (table: []Dup_Slot, err: tape.Error) {
+	if members < 0 || members > max(int) / (4 * size_of(Dup_Slot)) {
+		return nil, tape.Exceeded{at = exceeded_at, kind = .Memory}
+	}
+	if max_bytes > 0 && (members > len(room) / 2 || len(room) < 8) && u64(dup_table_size(members)) * size_of(Dup_Slot) > max_bytes {
+		return nil, tape.Exceeded{at = exceeded_at, kind = .Memory}
+	}
+	aerr: runtime.Allocator_Error
+	table, aerr = dup_table(room, spill, members, true)
+	return table, aerr if aerr != nil else nil
 }
 
 @(private = "file")
 dup_table_spill :: #force_no_inline proc(room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, members: int, zero_all: bool) -> (table: []Dup_Slot, err: runtime.Allocator_Error) {
-	if members < 0 || members > max(int) / 4 {
+	if members < 0 || members > max(int) / (4 * size_of(Dup_Slot)) {
 		return nil, .Out_Of_Memory
 	}
 	size := dup_table_size(members)
-	if size <= len(room) {
-		table = room[:size]
-		if zero_all {
-			runtime.mem_zero(raw_data(table), size * size_of(Dup_Slot))
-		}
-		return table, nil
-	}
 	old_cap := cap(spill^)
 	try_reserve(spill, size) or_return
 	table = ([^]Dup_Slot)(raw_data(spill^))[:size]
@@ -116,8 +116,11 @@ dups_scan_object :: proc(doc: ^tape.Document, at: tape.Node_Index, obj: tape.Nod
 		for m := at + 1; m < end; m = tape.node_after(doc, tape.node_after(doc, m)) {
 			members += 1
 		}
+		if members <= 1 {
+			return nil
+		}
 	}
-	table := dup_table_range(room, spill, members) or_return
+	table := dup_table(room, spill, members, false) or_return
 	mask := u32(len(table) - 1)
 	first := at + 1
 	span := obj.n - 1
@@ -157,7 +160,7 @@ dups_scan :: proc(doc: ^tape.Document, dups: tape.Duplicates, r: ^Repeats, seed:
 	nodes := raw_data(doc.nodes)
 	limit := min(r.at, tape.Node_Index(len(doc.nodes)))
 	for i := tape.Node_Index(0); i < limit; i += 1 {
-		if nodes[i].kind == .Object && nodes[i].n > 3 {
+		if nodes[i].kind == .Object && nodes[i].n > 3 && nodes[i].spelling & tape.MAX_CHILDREN != 1 {
 			refused = dups_scan_object(doc, i, nodes[i], dups, room[:], &spill, r, seed)
 			if refused != nil {
 				return
@@ -184,7 +187,7 @@ partial_repeat :: proc(h: ^Builder, regs: hook.Regs, fault: tape.Fault, rules: ^
 	copied := count == len(h.doc.nodes)
 	if copied {
 		merr: runtime.Allocator_Error
-		if nodes, merr = try_make(tape.Node, count + 1, scratch); merr != nil {
+		if nodes, merr = tape.alloc_slice(tape.Node, count + 1, scratch); merr != nil {
 			return fault
 		}
 		copy(nodes, h.doc.nodes[:count])
@@ -234,6 +237,7 @@ Repeats :: struct {
 	drops:   []u64,
 	at:      tape.Node_Index,
 	dropped: bool,
+	shared:  bool,
 }
 
 // Removes the members `r` drops, or returns the error `refused` or the duplicate key `r` holds. `doc` is destroyed on
@@ -265,7 +269,7 @@ dups_end :: proc(doc: ^tape.Document, r: ^Repeats, refused: runtime.Allocator_Er
 @(private)
 repeats_in :: proc(doc: ^tape.Document, keys: []Hashed_Key, dups: tape.Duplicates, r: ^Repeats, spill: ^[dynamic]Dup_Slot) -> runtime.Allocator_Error #no_bounds_check {
 	room: [64]Dup_Slot = ---
-	table := dup_table(room[:], spill, len(keys)) or_return
+	table := dup_table(room[:], spill, len(keys), true) or_return
 	mask := u32(len(table) - 1)
 	next_key: for k, i in keys {
 		if dups == .Refuse && k.node >= r.at {
@@ -321,9 +325,13 @@ Hashed_Key :: struct {
 drop_mark :: proc(doc: ^tape.Document, r: ^Repeats, k: tape.Node_Index) -> runtime.Allocator_Error {
 	if r.drops == nil {
 		words := int((uint(len(doc.nodes)) + 63) / 64)
-		r.drops = try_make(u64, words, doc.allocator) or_return
+		r.drops = tape.alloc_slice(u64, words, doc.allocator) or_return
 	}
-	intrinsics.atomic_or(&r.drops[k / 64], 1 << uint(k % 64))
+	if r.shared {
+		intrinsics.atomic_or(&r.drops[k / 64], 1 << uint(k % 64))
+	} else {
+		r.drops[k / 64] |= 1 << uint(k % 64)
+	}
 	r.dropped = true
 	return nil
 }
@@ -338,7 +346,7 @@ drop_members :: proc(doc: ^tape.Document, drops: []u64) -> (err: runtime.Allocat
 	has_facts := len(doc.facts) > 0
 	moved: []tape.Node_Index
 	if has_facts {
-		moved = try_make(tape.Node_Index, len(nodes), doc.allocator, zero = false) or_return
+		moved = tape.alloc_slice(tape.Node_Index, len(nodes), doc.allocator, zero = false) or_return
 	}
 	defer delete(moved, doc.allocator)
 	open: [dynamic]Open_Moved
@@ -370,7 +378,7 @@ drop_members :: proc(doc: ^tape.Document, drops: []u64) -> (err: runtime.Allocat
 		}
 		nodes[w] = nodes[i]
 		if nodes[i].kind > .Plain {
-			try_append(&open, Open_Moved{tape.Node_Index(w), tape.Node_Index(i) + tape.Node_Index(nodes[i].n), 0}) or_return
+			tape.try_append(&open, Open_Moved{tape.Node_Index(w), tape.Node_Index(i) + tape.Node_Index(nodes[i].n), 0}) or_return
 		}
 		w += 1
 		i += 1
@@ -441,7 +449,7 @@ close_moved :: proc(nodes: []tape.Node, o: Open_Moved, w: int, counts: ^[dynamic
 	c := child_count(nodes[int(o.at) + 1:w])
 	node.spelling = node.spelling &~ tape.MAX_CHILDREN | u16(min(c, u32(tape.MAX_CHILDREN)))
 	if c >= u32(tape.MAX_CHILDREN) {
-		return try_append(counts, tape.Child_Count{o.at, c})
+		return tape.try_append(counts, tape.Child_Count{o.at, c})
 	}
 	return nil
 }

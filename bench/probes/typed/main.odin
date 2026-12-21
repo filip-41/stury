@@ -346,7 +346,7 @@ walk_cells :: proc "contextless" (src: []u8, _: tape.Options, h: ^typed.Cells_Re
 					return tab.row_lo[r], nil, true
 				}
 			}
-			learnt = h.alike
+			learnt = true
 		} else {
 			for k in 0 ..< n_kept {
 				col := kept_cols[k]
@@ -605,10 +605,6 @@ fo_noop_prep :: #force_inline proc(w: ^Fast_Out, plan: ^typed.Plan, a: runtime.A
 	return {}, nil, nil
 }
 fo_noop_unprep :: #force_inline proc(w: ^Fast_Out) { _ = w }
-fo_noop_order :: #force_inline proc "contextless" (pv: struct{}, struct_id: u32) -> u32 {
-	_, _ = pv, struct_id
-	return 0
-}
 
 fo_make_sort_key :: proc "contextless" (dk: typed.Direct_Key) -> (k: Sort_Key, ok: bool) #no_bounds_check {
 	switch dk.kind {
@@ -661,11 +657,24 @@ Probe_Data :: struct {
 	out_buf:        []u8,
 }
 
+probe_quoted_key :: proc "contextless" (name: string, dst: []u8) -> int {
+	if dst == nil {
+		for c in transmute([]u8)name {
+			if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' { return 0 }
+		}
+	} else {
+		dst[0] = '"'
+		copy(dst[1:], name)
+		dst[len(name) + 1], dst[len(name) + 2] = '"', ':'
+	}
+	return len(name) + 3
+}
+
 bench_plan_make_struct :: proc(d: ^Probe_Data) -> u64 {
 	_ = d
 	sum: u64
 	for _ in 0 ..< PLAN_REPS {
-		plan, err := typed.plan_make(Plan_Envelope, "json", {keys = typed.quoted_key}, context.allocator)
+		plan, err := typed.plan_make(Plan_Envelope, "json", {keys = probe_quoted_key}, context.allocator)
 		if err != nil {
 			probe_fail("typed probe: plan_make_struct failed: %v", err)
 		}
@@ -809,7 +818,7 @@ bench_marshal_direct_compact :: proc(d: ^Probe_Data) -> u64 {
 		fo_put_str_inline, fo_put_str_sync,
 		fo_open, fo_close, fo_sep, fo_key_lead, fo_key_after,
 		fo_fast_key, fo_member_key,
-		fo_noop_prep, fo_noop_unprep, fo_noop_order,
+		fo_noop_prep, fo_noop_unprep, typed.marshal_noop_order,
 		fo_make_sort_key, fo_sort_key_less, fo_put_sort_key,
 		context.allocator,
 	)
@@ -831,7 +840,7 @@ bench_marshal_direct_sorted :: proc(d: ^Probe_Data) -> u64 {
 		fo_put_str_inline, fo_put_str_sync,
 		fo_open, fo_close, fo_sep, fo_key_lead, fo_key_after,
 		fo_fast_key, fo_member_key,
-		fo_noop_prep, fo_noop_unprep, fo_noop_order,
+		fo_noop_prep, fo_noop_unprep, typed.marshal_noop_order,
 		fo_make_sort_key, fo_sort_key_less, fo_put_sort_key,
 		mem.arena_allocator(&d.arena),
 	)
@@ -983,7 +992,7 @@ marshal_setup :: proc(d: ^Probe_Data) {
 		fo_put_str_inline, fo_put_str_sync,
 		fo_open, fo_close, fo_sep, fo_key_lead, fo_key_after,
 		fo_fast_key, fo_member_key,
-		fo_noop_prep, fo_noop_unprep, fo_noop_order,
+		fo_noop_prep, fo_noop_unprep, typed.marshal_noop_order,
 		fo_make_sort_key, fo_sort_key_less, fo_put_sort_key,
 		context.allocator,
 	)
@@ -1017,13 +1026,13 @@ main :: proc() {
 	d.out_buf = make([]u8, 128 << 10)
 
 	var_err: tape.Error
-	d.log_plan, var_err = typed.plan_make([]Log_Entry, "json", {keys = typed.quoted_key}, context.allocator)
+	d.log_plan, var_err = typed.plan_make([]Log_Entry, "json", {keys = probe_quoted_key}, context.allocator)
 	assert(var_err == nil)
 	d.tab_plan, var_err = typed.plan_make([]Tabular_Row, "csv", {}, context.allocator)
 	assert(var_err == nil)
-	d.stamp_plan, var_err = typed.plan_make([]Stamp, "json", {keys = typed.quoted_key}, context.allocator)
+	d.stamp_plan, var_err = typed.plan_make([]Stamp, "json", {keys = probe_quoted_key}, context.allocator)
 	assert(var_err == nil)
-	d.tagged_plan, var_err = typed.plan_make([]Tagged, "json", {keys = typed.quoted_key}, context.allocator)
+	d.tagged_plan, var_err = typed.plan_make([]Tagged, "json", {keys = probe_quoted_key}, context.allocator)
 	assert(var_err == nil)
 
 	if bench.selected("read_text_struct_slice") {

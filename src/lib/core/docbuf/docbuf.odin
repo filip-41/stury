@@ -64,14 +64,11 @@ grow_for :: #force_no_inline proc(buf: ^[dynamic]$T, extra: int) -> runtime.Allo
 		want = max(want, 2 * cap(buf))
 	}
 	non_zero_reserve(buf, want) or_return
-	if cap(buf^) < want || raw_data(buf^) == nil {
-		return .Out_Of_Memory
-	}
 	return nil
 }
 
 // Appends `elem` to `arr`, using `grow_for` on the cold growth path (safe under `nil_allocator`).
-@(private, require_results)
+@(require_results)
 push :: #force_inline proc(arr: ^[dynamic]$T, elem: T) -> runtime.Allocator_Error {
 	l := len(arr^)
 	if intrinsics.expect(l == cap(arr^), false) {
@@ -83,7 +80,7 @@ push :: #force_inline proc(arr: ^[dynamic]$T, elem: T) -> runtime.Allocator_Erro
 }
 
 // Non-aliasing copy of `raw` (at most `max(u32)` bytes) onto `dst`; `grow_for` guarantees `cap(dst) - l >= len(raw)`.
-@(private = "file", require_results)
+@(require_results)
 append_bytes :: #force_inline proc(dst: ^[dynamic]u8, raw: []u8) -> runtime.Allocator_Error {
 	n := len(raw)
 	if n == 0 {
@@ -143,7 +140,7 @@ append_style :: #force_inline proc(b: ^Buffer, node: tape.Node_Index, s: tape.St
 	return nil
 }
 
-// Records a spanless `.Tag_Number` fact on `node`, spilling `.Wide` numbers into `b.wide_tags`.
+// Records a spanless (`f.n == 0`) `.Tag_Number` fact on `node`, spilling `.Wide` numbers into `b.wide_tags`.
 @(require_results)
 append_tag_number :: proc(b: ^Buffer, node: tape.Node_Index, num: spell.Number) -> runtime.Allocator_Error {
 	at, marks := tape.tag_number_marks(num)
@@ -164,8 +161,9 @@ append_tag_number :: proc(b: ^Buffer, node: tape.Node_Index, num: spell.Number) 
 	return nil
 }
 
-// Appends `name="val"` to `b.src` (`name`/`val` must not alias `b.src`) and records an `.Attribute` fact on `node`;
-// returns `ok = false` if `len(name) > tape.ATTRIBUTE_NAME_MAX`.
+// Appends `name="val"` to `b.src` (`name`/`val` must not alias `b.src`; `len(name) == 0` is accepted and `val` is
+// written raw without escaping `"`) and records an `.Attribute` fact on `node`; returns `ok = false` if
+// `len(name) > tape.ATTRIBUTE_NAME_MAX`.
 @(require_results)
 append_attribute :: proc(b: ^Buffer, node: tape.Node_Index, name: string, val: []u8) -> (ok: bool, err: runtime.Allocator_Error) {
 	if u64(len(name)) > u64(tape.ATTRIBUTE_NAME_MAX) {
@@ -215,15 +213,20 @@ close_container :: #force_inline proc(nodes: []tape.Node, counts: ^[dynamic]tape
 // Sorts `counts` ascending by node index only when out of order.
 sort_counts :: #force_inline proc(counts: []tape.Child_Count) {
 	if intrinsics.expect(len(counts) > 1, false) {
-		sort_by_node(counts)
+		sort_by_node(counts, false)
 	}
 }
 
-@(private, cold)
-sort_by_node :: #force_no_inline proc(xs: []$T) {
+// Sorts `xs` ascending by `.node` only when out of order (`STABLE` preserves relative order for equal `.node`).
+@(cold)
+sort_by_node :: #force_no_inline proc(xs: []$T, $STABLE: bool) {
 	for i in 1 ..< len(xs) {
 		if xs[i].node < xs[i - 1].node {
-			base_sort.by(xs, proc(a, b: T) -> bool { return a.node < b.node })
+			when STABLE {
+				base_sort.stable_by(xs, proc(a, b: T) -> bool { return a.node < b.node })
+			} else {
+				base_sort.by(xs, proc(a, b: T) -> bool { return a.node < b.node })
+			}
 			break
 		}
 	}
@@ -234,7 +237,7 @@ sort_by_node :: #force_no_inline proc(xs: []$T) {
 finish :: proc(b: ^Buffer, format: ^tape.Format, flags: tape.Doc_Flags = {.Owns_Src}) -> (doc: tape.Document, err: runtime.Allocator_Error) {
 	sort_counts(b.counts[:])
 	if len(b.facts) > 1 {
-		sort_facts(b.facts[:])
+		sort_by_node(b.facts[:], true)
 	}
 	ext: ^tape.Doc_Ext
 	if len(b.wide_tags) > 0 {
@@ -259,20 +262,6 @@ finish :: proc(b: ^Buffer, format: ^tape.Format, flags: tape.Doc_Flags = {.Owns_
 	return doc, nil
 }
 
-// Neutral `Format` callbacks for decoded UTF-8 byte spans and decimal numbers.
-plain_same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-	return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
-}
-
-plain_key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
-	return tape.text_hash(src[t.lo:][:t.n], seed)
-}
-
-strict_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
-	n, _ := spell.number_strict(src, t.lo, t.lo + u64(t.n))
-	return n
-}
-
 extended_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
 		return {kind = .Wide}
@@ -281,10 +270,8 @@ extended_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number 
 	if n, ok := spell.number_strict(src, t.lo, hi); ok {
 		return n
 	}
-	switch string(src[t.lo:hi]) {
-	case "NaN":                                  return {bits = 0x7FF8_0000_0000_0000, kind = .Float}
-	case "Inf", "+Inf", "Infinity", "+Infinity": return {bits = 0x7FF0_0000_0000_0000, kind = .Float}
-	case "-Inf", "-Infinity":                    return {bits = 0xFFF0_0000_0000_0000, kind = .Float}
+	if nf, ok := spell.number_nonfinite(string(src[t.lo:hi])); ok {
+		return nf
 	}
 	return {kind = .Wide}
 }

@@ -138,13 +138,11 @@ number_buf :: #force_inline proc(w: ^Tree, buf: ^[NUMBER_ROOM]u8, room: int) -> 
 number_text :: proc(w: ^Tree, at: tape.Node_Index, buf: ^[NUMBER_ROOM]u8) -> (res: string, ok: bool) #no_bounds_check {
 	doc := w.doc
 	t := doc.nodes[at]
-	if doc.format != nil {
-		if .Json_Numbers in doc.format.caps && t.spelling & tape.NUMBER_KIND == 0 && .Held not_in doc.flags {
-			return string(doc.src[t.lo:][:t.n]), true
-		}
-		if .Binary in doc.format.caps {
-			return number_text_binary(w, doc, t, buf)
-		}
+	if tape.has_fast_text_numbers(doc) && t.spelling & tape.NUMBER_KIND == 0 {
+		return string(doc.src[t.lo:][:t.n]), true
+	}
+	if doc.format != nil && .Binary in doc.format.caps {
+		return number_text_binary(w, doc, t, buf)
 	}
 	b := tape.span_bytes(doc, t.lo, t.n)
 	if tape.is_json_number(b) {

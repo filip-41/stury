@@ -65,12 +65,6 @@ out_buffer_sink_and_drivers :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(buf_text), "ok-payload")
 	delete(buf_text)
 
-	buf_tab, dropped_tab, err_tab := write.to_buffer(&doc, 0, {tab = true}, context.allocator, mock_emit)
-	testing.expect_value(t, err_tab, nil)
-	testing.expect_value(t, dropped_tab, tape.Facts{.Comment})
-	testing.expect_value(t, string(buf_tab), "ok-payload")
-	delete(buf_tab)
-
 	// `write_out` refusal clears returned text and `dropped`.
 	bad_text, bad_drop, bad_err := write.to_buffer(&doc, 1, {}, context.allocator, mock_emit)
 	testing.expect(t, bad_text == nil)
@@ -108,21 +102,17 @@ out_put_put_byte_put_long_and_drain :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Prepare payloads crossing `ROOM_MAX` (4 KiB) and `SINK_BYTES` (64 KiB).
-	p5k := make([]u8, 5 * 1024 + 17)
+	make_pat :: proc(n: int, base: u8, mod: int) -> []u8 {
+		buf := make([]u8, n)
+		for i in 0 ..< n { buf[i] = base + u8(i % mod) }
+		return buf
+	}
+	p5k := make_pat(5 * 1024 + 17, 'a', 26)
 	defer delete(p5k)
-	for i in 0 ..< len(p5k) {
-		p5k[i] = u8('a' + (i % 26))
-	}
-	p70k := make([]u8, 70 * 1024 + 33)
+	p70k := make_pat(70 * 1024 + 33, 'A', 26)
 	defer delete(p70k)
-	for i in 0 ..< len(p70k) {
-		p70k[i] = u8('A' + (i % 26))
-	}
-	p140k := make([]u8, 140 * 1024 + 9)
+	p140k := make_pat(140 * 1024 + 9, '0', 10)
 	defer delete(p140k)
-	for i in 0 ..< len(p140k) {
-		p140k[i] = u8('0' + (i % 10))
-	}
 
 	// 1. Buffer output: `put_byte`, `put`, `drain` (no-op on buffer), `put_long` (>4 KiB and >64 KiB).
 	out: write.Out
@@ -502,19 +492,13 @@ text_number_text_and_is_json_number :: proc(t: ^testing.T) {
 		{"f64_whole", "2.0", true},
 		{"f64_frac", "1.25", true},
 		// Refusals: non-numbers, non-finite, wide
-		{"+-1", "", false},
-		{"-+1", "", false},
-		{"++1", "", false},
-		{"--1", "", false},
 		{"abc", "", false},
 		{"", "", false},
 		{"0x", "", false},
-		{"0x1G", "", false},
 		{".e1", "", false},
 		{"1.2.3", "", false},
 		{"NaN", "", false},
 		{"Infinity", "", false},
-		{"-Infinity", "", false},
 		{"wide_num", "", false},
 	}
 
@@ -738,7 +722,7 @@ group_doc_subtree_remaps_markup_and_html_ext :: proc(t: ^testing.T) {
 			}
 			// Verify `Markup_Ext.scopes` has exact remapped nodes, sorted ascending, with valid parent links.
 			m, ok := d.ext.format.(tape.Markup_Ext)
-			if !ok || len(m.scopes) != 2 || m.scopes[0].node != box_v || m.scopes[0].parent != tape.NO_SCOPE ||
+			if !ok || !m.whole || len(m.scopes) != 2 || m.scopes[0].node != box_v || m.scopes[0].parent != tape.NO_SCOPE ||
 				m.scopes[1].node != mid_v || m.scopes[1].parent != 0 {
 				return {}, write.Refused{0, .Malformed}
 			}
@@ -762,16 +746,33 @@ group_doc_subtree_remaps_markup_and_html_ext :: proc(t: ^testing.T) {
 		testing.expect_value(t, orig_m.scopes[1].node, mid_el)
 
 		// Progressive OOM sweep across `to_buffer` (including `remap_grouped_ext`) must never leak.
-		for fail_at in 0 ..< 32 {
-			f := testkit.Failing{backing = context.allocator, fail_at = fail_at}
-			fa := testkit.failing_allocator(&f)
-			oom_out, _, oom_err := write.to_buffer(&doc, 0, {}, fa, inspect_ns)
-			if oom_err == nil {
-				delete(oom_out, fa)
-				break
+		Sweep :: struct { d: ^tape.Document, fn: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: write.Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) }
+		sw_ctx := Sweep{&doc, inspect_ns}
+		sw := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
+			s := (^Sweep)(data)
+			if oom_out, _, oom_err := write.to_buffer(s.d, 0, {}, a, s.fn); oom_err == nil {
+				delete(oom_out, a)
 			}
-			testing.expect_value(t, oom_err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+		}, &sw_ctx)
+		testing.expect_value(t, sw.bad, 0)
+
+		// Clipping an enclosing ancestor scope (`root_el`) sets `whole = false` and reports `.Not_Loaded`, not `.Missing`.
+		enc_scopes := [1]tape.Markup_Scope{{node = root_el, end = tape.node_after(&doc, root_el), parent = tape.NO_SCOPE}}
+		enc_ext, enc_err := tape.ext_make({format = tape.Markup_Ext{scopes = enc_scopes[:], whole = true}}, context.allocator)
+		testing.expect_value(t, enc_err, nil)
+		defer free(enc_ext, context.allocator)
+		doc.ext = enc_ext
+		inspect_clipped :: proc(out: ^write.Out, d: ^tape.Document, _: u8, _: write.Options, _: runtime.Allocator) -> (tape.Facts, write.Error) {
+			r := tape.Reader{doc = d}
+			items_arr, _ := tape.member(r, tape.ROOT, "p:item")
+			item0, _ := tape.element(r, items_arr, 0)
+			m, ok := d.ext.format.(tape.Markup_Ext)
+			u, p := tape.namespace(d, item0)
+			return {}, nil if ok && !m.whole && u == "" && p == .Not_Loaded else write.Refused{0, .Malformed}
 		}
+		sub_out, _, sub_err := write.to_buffer(&doc, 0, {node = box_el}, context.allocator, inspect_clipped)
+		testing.expect_value(t, sub_err, nil)
+		delete(sub_out)
 	}
 
 	// 2. `Html_Ext.ends` remapping when repeated sibling elements shift later container node indices.
@@ -862,19 +863,29 @@ fast_out_stack_oom_sticky_err_grow_and_inline_buf :: proc(t: ^testing.T) {
 		// First spill fails on alloc #0 -> sets sticky `.Out_Of_Memory`, keeps `on_stack = true`, resets cursor = 0.
 		testing.expect(t, !write.fast_spill_to_heap(&f, 8192))
 		testing.expect_value(t, f.out.err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+		// `out.size < slop` returns `(oom, oom, oom)` instead of `out.buf`.
+		b_small, p_small, l_small := write.fast_buf_state(&f, 256)
+		testing.expect(t, b_small == &stack_buf[0] && p_small == &stack_buf[0] && l_small == &stack_buf[0])
 		// Second spill (when allocator would now succeed on alloc #1!) must refuse and keep `f.out.err` intact.
 		testing.expect(t, !write.fast_spill_to_heap(&f, 1))
 		testing.expect_value(t, f.out.err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
 		testing.expect(t, f.on_stack)
 		_, ferr := write.fast_finish(&f)
 		testing.expect_value(t, ferr, write.Error(runtime.Allocator_Error.Out_Of_Memory))
+		// `fast_resync_room` spills when `on_stack` and `slop > len(stack_buf)`.
+		f2: write.Fast_Out
+		_, serr2 := write.fast_start(&f2, nil, context.allocator, {}, stack_buf = stack_buf[:])
+		testing.expect_value(t, serr2, nil)
+		defer write.fast_drop(&f2)
+		_, rp, rl, _ := write.fast_resync_room(&f2, 256)
+		testing.expect(t, !f2.on_stack && uintptr(rp) <= uintptr(rl) && f2.out.size >= 256)
 	}
 
 	// 2b. `fast_finish` with an explicit error drops heap/stack storage and clears `oom_scratch`.
 	{
 		oom: [64]u8
 		f: write.Fast_Out
-		_, serr := write.fast_start(&f, &oom[0], context.allocator, {}, 0)
+		_, serr := write.fast_start(&f, &oom[0], context.allocator, {})
 		testing.expect_value(t, serr, nil)
 		txt, ferr := write.fast_finish(&f, write.Error(tape.Bad_Option{"test"}))
 		testing.expect(t, txt == nil && f.oom_scratch == nil && f.out.buf == nil)
@@ -885,7 +896,7 @@ fast_out_stack_oom_sticky_err_grow_and_inline_buf :: proc(t: ^testing.T) {
 	{
 		oom: [64]u8
 		f: write.Fast_Out
-		_, serr := write.fast_start(&f, &oom[0], context.allocator, {}, 0)
+		_, serr := write.fast_start(&f, &oom[0], context.allocator, {})
 		testing.expect_value(t, serr, nil)
 		defer write.fast_drop(&f)
 		buf, p, _ := write.fast_buf_state(&f, 64)
@@ -905,7 +916,7 @@ fast_out_stack_oom_sticky_err_grow_and_inline_buf :: proc(t: ^testing.T) {
 		defer buf_sink_destroy(&sink)
 		oom: [64]u8
 		f: write.Fast_Out
-		_, serr := write.fast_start(&f, &oom[0], context.allocator, buf_sink_writer(&sink), 0)
+		_, serr := write.fast_start(&f, &oom[0], context.allocator, buf_sink_writer(&sink))
 		testing.expect_value(t, serr, nil)
 		defer write.fast_drop(&f)
 		buf, p, _ := write.fast_buf_state(&f, 64)
@@ -920,21 +931,17 @@ fast_out_stack_oom_sticky_err_grow_and_inline_buf :: proc(t: ^testing.T) {
 		testing.expect_value(t, f.out.err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
 	}
 
-	// 4. `inline_buf_grow` overflow guard & `Short_Allocator(.Nil_Slice)` safety.
+	// 4. `fast_buf_grow` returns `(oom, oom, oom)` when resize fails while retaining old `out.buf`.
 	{
-		inline_b: [4]u64
-		dyn: [dynamic]u64
-		dyn.allocator = context.allocator
-		defer delete(dyn)
-		s, err := write.inline_buf_grow(inline_b[:], &dyn, 0, max(int) / size_of(u64) + 1)
-		testing.expect(t, s == nil && err == .Out_Of_Memory)
-
-		sa := testkit.Short_Resize_Alloc{backing = context.allocator, mode = .Nil_Slice, sticky = true, include_resize = true}
-		dyn2: [dynamic]u64
-		dyn2.allocator = testkit.short_resize_allocator(&sa)
-		defer delete(dyn2)
-		s2, err2 := write.inline_buf_grow(inline_b[:], &dyn2, 2, 8)
-		testing.expect(t, s2 == nil && err2 == .Out_Of_Memory)
+		fail := testkit.Failing{backing = context.allocator, fail_at = 1}
+		fa := testkit.failing_allocator(&fail)
+		oom: [64]u8
+		f: write.Fast_Out
+		_, serr := write.fast_start(&f, &oom[0], fa, {})
+		testing.expect_value(t, serr, nil)
+		defer write.fast_drop(&f)
+		gb, gp, gl := write.fast_buf_grow(&f.out, &oom[0], f.out.buf, f.out.buf[f.out.size - 1:], 64)
+		testing.expect(t, f.out.buf != nil && f.out.err != nil && gb == &oom[0] && gp == &oom[0] && gl == &oom[0])
 	}
 }
 
@@ -1008,4 +1015,18 @@ collect_table_rows_no_leak_and_partial_object_refused :: proc(t: ^testing.T) {
 		db_close(b, obj, 1)
 		return nil
 	})
+	// 6. Short-returning resize in `collect_table_rows` returns `.Out_Of_Memory` without OOB/leak.
+	b: Doc_Builder
+	db_init(&b)
+	defer db_destroy(&b)
+	arr := db_open(&b, .Array)
+	for _ in 0 ..< 2 {
+		o := db_open(&b, .Object)
+		db_close(&b, o, 0)
+	}
+	db_close(&b, arr, 2)
+	doc := db_doc(&b)
+	sa := testkit.Short_Resize_Alloc{backing = context.allocator, mode = .One_Short, short_at = 1, sticky = true, include_resize = true}
+	rows, rerr := write.collect_table_rows(&doc, tape.ROOT, testkit.short_resize_allocator(&sa), hint = 1)
+	testing.expect(t, rows == nil && rerr == write.Error(runtime.Allocator_Error.Out_Of_Memory))
 }

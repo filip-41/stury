@@ -1,4 +1,4 @@
-// Single Odin compiler/runtime-ABI adapter for `lib/ops/typed`, `lib/schema/model`, and format marshalers.
+// Single Odin compiler/runtime-ABI adapter for `lib/ops/typed`, `lib/codec/markup`, `lib/schema/model`, and format marshalers.
 // Centralizes `Type_Info_Struct.field_flags`, string/int/float RTTI predicates, `time.Time._nsec`, and
 // `runtime.__dynamic_map_*` / `Raw_Map` primitives so future Odin toolchain upgrades only touch this file.
 package typed
@@ -34,23 +34,23 @@ is_utf8_cstring :: #force_inline proc "contextless" (v: ^runtime.Type_Info_Strin
 	return v.is_cstring && v.encoding == .UTF_8
 }
 
+@(private = "file")
+is_platform_endian :: #force_inline proc "contextless" (e: runtime.Platform_Endianness) -> bool {
+	return e == .Platform || e == (.Little if ODIN_ENDIAN == .Little else .Big)
+}
+
 // Whether `v` is an integer with platform-matching byte order (accepting `i32le`/`u64le` on little-endian, etc.).
 is_platform_int :: #force_inline proc "contextless" (v: ^runtime.Type_Info_Integer) -> bool {
-	return v.endianness == .Platform || v.endianness == (.Little if ODIN_ENDIAN == .Little else .Big)
+	return is_platform_endian(v.endianness)
 }
 
 // Whether `v` is a float with platform-matching byte order (accepting `f32le`/`f64le` on little-endian, etc.).
 is_platform_float :: #force_inline proc "contextless" (v: ^runtime.Type_Info_Float) -> bool {
-	return v.endianness == .Platform || v.endianness == (.Little if ODIN_ENDIAN == .Little else .Big)
+	return is_platform_endian(v.endianness)
 }
 
 time_nsec :: #force_inline proc "contextless" (t: time.Time) -> i64 {
 	return t._nsec
-}
-
-@(private)
-time_nsec_ptr :: #force_inline proc "contextless" (at: uintptr) -> i64 {
-	return (^time.Time)(at)^._nsec
 }
 
 make_time_from_nsec :: #force_inline proc "contextless" (nsec: i64) -> time.Time {
@@ -78,7 +78,6 @@ raw_map_seed :: #force_inline proc "contextless" (m: runtime.Raw_Map) -> uintptr
 	return runtime.map_seed(m)
 }
 
-@(private)
 raw_map_log2_cap :: #force_inline proc "contextless" (m: runtime.Raw_Map) -> uintptr {
 	return runtime.map_log2_cap(m)
 }
@@ -111,7 +110,6 @@ raw_map_set :: #force_inline proc(m: ^runtime.Raw_Map, info: ^runtime.Map_Info, 
 	return runtime.__dynamic_map_set_without_hash(m, info, key, value)
 }
 
-@(private)
 raw_map_entry :: #force_inline proc(m: ^runtime.Raw_Map, info: ^runtime.Map_Info, key, zero_val: rawptr) -> (rawptr, rawptr, bool, runtime.Allocator_Error) {
 	return runtime.__dynamic_map_entry(m, info, key, zero_val)
 }
@@ -121,12 +119,10 @@ raw_map_erase :: #force_inline proc "contextless" (m: ^runtime.Raw_Map, info: ^r
 	return runtime.map_erase_dynamic(m, info, key)
 }
 
-@(private)
 raw_map_alloc :: #force_inline proc(info: ^runtime.Map_Info, log2_cap: uintptr, allocator: runtime.Allocator) -> (runtime.Raw_Map, runtime.Allocator_Error) {
 	return runtime.map_alloc_dynamic(info, log2_cap, allocator)
 }
 
-@(private)
 raw_map_rehash :: #force_inline proc(old: runtime.Raw_Map, new: ^runtime.Raw_Map, info: ^runtime.Map_Info) {
 	runtime.map_rehash_dynamic(old, new, info)
 }

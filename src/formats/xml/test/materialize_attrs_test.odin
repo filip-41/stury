@@ -97,6 +97,40 @@ materialize_attrs_xml_shapes_comments_and_oom :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(doc.facts), orig_facts)
 		testing.expect(t, .Attribute in doc.present)
 	}
+
+	// C1: `.Held` XML document preserves `@attr` and `#text` via appended tail `Held_Span`.
+	{
+		doc, berr := xml.build(transmute([]u8)string(`<r a="1">hi</r>`))
+		testing.expect_value(t, berr, tape.Error(nil))
+		defer tape.destroy(&doc)
+		shift :: u64(1000)
+		for &n in doc.nodes { n.lo += shift }
+		for &f in doc.facts { f.lo += shift }
+		held_ext, herr := tape.ext_make(tape.Doc_Ext{held = []tape.Held_Span{{lo = shift, at = 0}}}, context.allocator)
+		testing.expect_value(t, herr, nil)
+		free(doc.ext, doc.allocator)
+		doc.ext = held_ext
+		doc.flags += {.Held}
+		testing.expect_value(t, write.materialize_attrs(&doc), tape.Error(nil))
+		out, _, werr := json.write(&doc, .Json)
+		defer delete(out)
+		testing.expect_value(t, werr, json.Write_Error(nil))
+		testing.expect_value(t, string(out), `{"r":{"@a":"1","#text":"hi"}}`)
+	}
+
+	// C2: `.Undecodable` attribute returns `tape.Fault` and leaves `doc` untouched.
+	{
+		doc, berr := xml.build(transmute([]u8)string(`<r a="x">hi</r>`))
+		testing.expect_value(t, berr, tape.Error(nil))
+		defer tape.destroy(&doc)
+		orig_nodes := len(doc.nodes)
+		bad_fmt := doc.format^
+		bad_fmt.decode = proc "contextless" (_: []u8, _: tape.Node, _: []u8, _: ^tape.Format_Ext) -> (string, bool) { return "", false }
+		doc.format = &bad_fmt
+		for &f in doc.facts { if f.kind == .Attribute { f.marks = {.Decodes} } }
+		_, is_fault := write.materialize_attrs(&doc).(tape.Fault)
+		testing.expect(t, is_fault && len(doc.nodes) == orig_nodes)
+	}
 }
 
 @(test)

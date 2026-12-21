@@ -63,19 +63,18 @@ resolve_marshal_plan :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^P
 		made^ = p
 		return made, nil
 	}
-	if !plan_matches(plan, T, tag_key) || plan.root == nil {
+	if !plan_matches(plan, T, tag_key) || plan.root == nil || (plan.options.keys != nil && keys != nil && plan.options.keys != keys) {
 		return nil, tape.Bad_Option{"plan"}
 	}
 	return plan, nil
 }
 
 // Writes the value `value` points at, of type `T`, by `plan` (or a plan made for `T` under `tag_key` and freed on
-// return when `plan` is nil), to `w` by `token`, one call each. Returns `werr` for the first error `token` or `tag`
+// return when `plan` is nil), to `w` by `token`, one call each. Returns `werr` for the first error `token`
 // returns (leaving the writer at a prefix), or `err` for a bad plan/value, a `Raw` member, a depth overflow
-// (`tape.Exceeded{.Depth}`), or an allocator failure. A target that tags a date-time gives `tag`, called with
-// `"datetime"` before a `time.Time`.
+// (`tape.Exceeded{.Depth}`), or an allocator failure.
 @(require_results)
-marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, $token: proc(w: ^W, kind: tape.Token_Kind, text: string) -> $E, allocator := context.allocator, tag: proc(w: ^W, name: string) -> E = nil) -> (werr: E, err: tape.Error) {
+marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, $token: proc(w: ^W, kind: tape.Token_Kind, text: string) -> $E, allocator := context.allocator) -> (werr: E, err: tape.Error) {
 	made: Plan
 	plan := plan
 	if plan, err = resolve_marshal_plan(value, T, tag_key, plan, &made, allocator); err != nil {
@@ -150,11 +149,6 @@ marshal :: proc(value: rawptr, T: typeid, tag_key: string, plan: ^Plan, w: ^$W, 
 			s, serr := scalar_of(plan, rec, at, &buf)
 			if serr != nil {
 				return {}, serr
-			}
-			if tag != nil && rec.kind == .Time {
-				if werr = tag(w, "datetime"); werr != nil {
-					return
-				}
 			}
 			if werr = token(w, s.kind, s.text); werr != nil {
 				return
@@ -304,18 +298,6 @@ unwrap_wrapper :: #force_inline proc "contextless" (plan: ^Plan, rec: ^Record, a
 member_omitted :: #force_inline proc "contextless" (plan: ^Plan, rec: ^Record, at: uintptr) -> bool #no_bounds_check {
 	mm := &plan.meta[rec.meta]
 	return .Omit_Empty in mm.flags && is_empty(plan, rec, at) || .Omit_Unset in mm.flags && is_unset(plan, rec, at)
-}
-
-// Counts non-omitted members of a struct block starting at `first`. Invariant: struct blocks terminate with `.End`.
-@(private, require_results)
-count_struct_members :: #force_no_inline proc "contextless" (plan: ^Plan, first: ^Record, at: uintptr) -> u64 #no_bounds_check {
-	n := u64(0)
-	for r := first; r.kind != .End; r = intrinsics.ptr_offset(r, 1) {
-		if !member_omitted(plan, r, at + uintptr(r.offset)) {
-			n += 1
-		}
-	}
-	return n
 }
 
 // Whether `kind` has zero internal padding and its empty state is all-zero bytes (used for fast `[N]scalar` scans).
@@ -509,8 +491,8 @@ key_text :: proc "contextless" (plan: ^Plan, rec: ^Record, key: uintptr, buf: ^[
 	return ""
 }
 
-@(private, require_results)
-sign_extend :: proc "contextless" (v: u64, size: int) -> i64 {
+@(require_results)
+sign_extend :: #force_inline proc "contextless" (v: u64, size: int) -> i64 {
 	switch size {
 	case 1: return i64(i8(v))
 	case 2: return i64(i16(v))
@@ -537,9 +519,9 @@ scalar_of :: proc "contextless" (plan: ^Plan, rec: ^Record, at: uintptr, buf: ^[
 	case .U8, .U16, .U32, .U64:
 		return {.Number, string(buf[:spell.put_u64(&buf[0], read_size(at, int(m.size)))])}, nil
 	case .F32:
-		return {.Number, float_text(buf, f64((^f32)(at)^), 32)}, nil
+		return {.Number, float_text(buf, (^f32)(at)^)}, nil
 	case .F64:
-		return {.Number, float_text(buf, (^f64)(at)^, 64)}, nil
+		return {.Number, float_text(buf, (^f64)(at)^)}, nil
 	case .Enum:
 		signed := .Signed in m.flags
 		raw := read_size(at, int(m.size))
@@ -567,11 +549,11 @@ format_time_utc :: proc "contextless" (at: uintptr, buf: ^[SCALAR_ROOM]u8) -> (s
 // Formats `f` via `spell.put_f32`/`put_f64` (which preserve `.0` on whole finite floats and `-0.0` sign bit) and
 // spells non-finite values as `"NaN"`, `"Inf"`, or `"-Inf"`. Invariant: `SCALAR_ROOM == 64 >= 32`.
 @(private = "file", require_results)
-float_text :: proc "contextless" (buf: ^[SCALAR_ROOM]u8, f: f64, bits: int) -> string #no_bounds_check {
+float_text :: proc "contextless" (buf: ^[SCALAR_ROOM]u8, f: $T) -> string #no_bounds_check {
 	n: int
 	ok: bool
-	if bits == 32 {
-		n, ok = spell.put_f32(&buf[0], f32(f))
+	when T == f32 {
+		n, ok = spell.put_f32(&buf[0], f)
 	} else {
 		n, ok = spell.put_f64(&buf[0], f)
 	}

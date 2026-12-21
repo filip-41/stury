@@ -120,6 +120,15 @@ dump_direct_loop :: #force_inline proc(
 	structs := raw_data(plan.structs)
 	buf, p, limit := buf_state(w, SLOP)
 	stop, ok: bool
+	when HAS_FEATURES {
+		if has_redact_paths && redact_pointer_matches("", opts.redact_paths) {
+			if buf, p, limit, ok = emit_str(w, buf, p, limit, redact_mask, err_out); !ok {
+				return false
+			}
+			sync_cursor(w, buf, p)
+			return true
+		}
+	}
 
 	root_tn := &nodes[plan.root]
 	cur: Dump_Frame
@@ -207,9 +216,9 @@ dump_direct_loop :: #force_inline proc(
 					if cur.si.capture_idx >= 0 {
 						cap_rm := (^runtime.Raw_Map)(cur.at + cur.si.capture_offset)
 						if cap_rm.len > 0 {
-							cap_entries, cerr := dump_open_map_entries(&scr, plan, &nodes[cur.si.capture_node], rawptr(cur.at + cur.si.capture_offset), opts, allocator)
-							if cerr != nil {
-								return fail(w, buf, p, err_out, cerr)
+							cap_entries, cbad, cerr := dump_open_map_entries(&scr, plan, &nodes[cur.si.capture_node], rawptr(cur.at + cur.si.capture_offset), opts, allocator)
+							if cbad || cerr != nil {
+								return fail(w, buf, p, err_out, Model_Error{kind = .Not_A_Member} if cbad else cerr)
 							}
 							if len(cap_entries) > 0 {
 								cap_child := nodes[cur.si.capture_node].child

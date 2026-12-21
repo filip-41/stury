@@ -85,10 +85,44 @@ grapheme_behind :: proc(b: ^Grapheme_Behind, s: string, pos: int) -> (emoji, reg
 	return
 }
 
+// \y / \Y: reports whether `pos` lies on an extended grapheme cluster boundary (UAX #29, no GB9c).
+@(require_results)
+text_segment_boundary :: proc "contextless" (s: string, pos: int) -> bool {
+	if pos == 0 || pos == len(s) {
+		return true
+	}
+	if spell.is_continuation(s[pos]) {
+		return false
+	}
+	start := spell.char_start(s, pos - 1)
+	prev, _ := decode(s, start)
+	r, _ := decode(s, pos)
+	if prev == '\r' && r == '\n' { // GB3
+		return false
+	}
+	if in_table(TABLE_GCB_ALONE, prev) || in_table(TABLE_GCB_ALONE, r) { // GB4, GB5
+		return true
+	}
+	if hangul_joins(prev, r) || in_table(TABLE_GCB_JOIN, r) || in_table(TABLE_GCB_PREPEND, prev) { // GB6-GB9b
+		return false
+	}
+	if prev == 0x200D && in_table(TABLE_PICTOGRAPHIC, r) { // GB11
+		before, _, found := run_back(s, start, 0, true)
+		if found && in_table(TABLE_PICTOGRAPHIC, before) {
+			return false
+		}
+	}
+	if in_table(TABLE_REGIONAL, prev) && in_table(TABLE_REGIONAL, r) { // GB12, GB13
+		_, n, _ := run_back(s, start, 0, false)
+		return n & 1 == 1
+	}
+	return true
+}
+
 // Counts Extend (when `$EXTEND`) or Regional_Indicator runes ending `s[stop:pos]`, and returns the
 // rune immediately preceding them when the walk `found` one at or after `stop`.
 @(private = "file", require_results)
-run_back :: proc(s: string, pos, stop: int, $EXTEND: bool) -> (r: rune, n: int, found: bool) {
+run_back :: proc "contextless" (s: string, pos, stop: int, $EXTEND: bool) -> (r: rune, n: int, found: bool) {
 	for q := pos; q > stop; n += 1 {
 		if q = spell.char_start(s, q - 1); q < stop {
 			return

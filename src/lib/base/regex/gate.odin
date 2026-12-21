@@ -56,6 +56,11 @@ in_spare :: #force_inline proc "contextless" (g: ^Gate, p: rawptr) -> bool {
 }
 
 @(private = "file")
+gate_served :: #force_inline proc "contextless" (b: []byte, err: mem.Allocator_Error, size: int) -> bool {
+	return err == nil && (size == 0 || (raw_data(b) != nil && len(b) >= size))
+}
+
+@(private = "file")
 gate_proc :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -81,6 +86,7 @@ gate_proc :: proc(
 		}
 		return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
 	}
+	is_resize := mode == .Resize || mode == .Resize_Non_Zeroed
 	if !g.failed {
 		if g.inner.procedure == nil || size < 0 {
 			g.failed = true
@@ -93,13 +99,9 @@ gate_proc :: proc(
 					result, err = g.inner.procedure(g.inner.data, .Resize, size, alignment, old_ptr, old_size, loc)
 				}
 			}
-			if err == .Mode_Not_Implemented && (mode == .Resize || mode == .Resize_Non_Zeroed) {
-				alloc_mode: mem.Allocator_Mode = .Alloc_Non_Zeroed if mode == .Resize_Non_Zeroed else .Alloc
-				result, err = g.inner.procedure(g.inner.data, alloc_mode, size, alignment, nil, 0, loc)
-				if err == .Mode_Not_Implemented && alloc_mode == .Alloc_Non_Zeroed {
-					result, err = g.inner.procedure(g.inner.data, .Alloc, size, alignment, nil, 0, loc)
-				}
-				if err == nil && (size == 0 || (raw_data(result) != nil && len(result) >= size)) {
+			if err == .Mode_Not_Implemented && is_resize {
+				result, err = g.inner.procedure(g.inner.data, .Alloc, size, alignment, nil, 0, loc)
+				if gate_served(result, err, size) {
 					if old_ptr != nil && old_size > 0 && size > 0 {
 						mem.copy(raw_data(result), old_ptr, min(old_size, size))
 					}
@@ -109,14 +111,14 @@ gate_proc :: proc(
 					return result, nil
 				}
 			}
-			if err == nil && (size == 0 || (raw_data(result) != nil && len(result) >= size)) {
+			if gate_served(result, err, size) {
 				return result, nil
 			}
 			g.failed = true
 		}
 	}
-	block, spare_err := take_spare(g, size, alignment, old_ptr, old_size)
-	if spare_err == nil && (mode == .Resize || mode == .Resize_Non_Zeroed) && old_ptr != nil && !in_spare(g, old_ptr) {
+	block, spare_err := take_spare(g, is_resize, size, alignment, old_ptr, old_size)
+	if spare_err == nil && is_resize && old_ptr != nil && !in_spare(g, old_ptr) {
 		if g.inner.procedure != nil {
 			_, _ = g.inner.procedure(g.inner.data, .Free, 0, 0, old_ptr, old_size, loc)
 		}
@@ -125,7 +127,7 @@ gate_proc :: proc(
 }
 
 @(private = "file")
-take_spare :: proc(g: ^Gate, size, alignment: int, old_ptr: rawptr, old_size: int) -> ([]byte, mem.Allocator_Error) {
+take_spare :: proc(g: ^Gate, is_resize: bool, size, alignment: int, old_ptr: rawptr, old_size: int) -> ([]byte, mem.Allocator_Error) {
 	if size < 0 {
 		return nil, .Out_Of_Memory
 	}
@@ -145,7 +147,7 @@ take_spare :: proc(g: ^Gate, size, alignment: int, old_ptr: rawptr, old_size: in
 	g.used = at + size
 	block := g.spare[at:][:size]
 	copied := 0
-	if old_ptr != nil && old_size > 0 {
+	if is_resize && old_ptr != nil && old_size > 0 {
 		copied = min(old_size, size)
 		mem.copy(raw_data(block), old_ptr, copied)
 	}
@@ -169,7 +171,7 @@ Scratch_Arena :: struct {
 	block_size: int,
 }
 
-scratch_arena_init :: proc "contextless" (a: ^Scratch_Arena, backing: mem.Allocator, block_size := 4096, initial: []byte = nil) {
+scratch_arena_init :: proc "contextless" (a: ^Scratch_Arena, backing: mem.Allocator, block_size: int, initial: []byte) {
 	a^ = {backing = backing, block_size = max(block_size, 256)}
 	if len(initial) > 0 {
 		a.pos = uintptr(raw_data(initial))
@@ -313,18 +315,9 @@ stack_top :: #force_inline proc(s: ^Small_Stack($T, $N)) -> ^T {
 	return &s.inline[s.len - 1] if s.len <= N else &s.spill[s.len - N - 1]
 }
 
-stack_at :: #force_inline proc(s: ^Small_Stack($T, $N), i: int) -> ^T {
-	return &s.inline[i] if i < N else &s.spill[i - N]
-}
-
 stack_pop :: #force_inline proc(s: ^Small_Stack($T, $N)) {
 	if s.len > N {
 		pop(s.spill)
 	}
 	s.len -= 1
-}
-
-// Combines two positive cycle-dependency depths (0 means no dependency), keeping the shallowest.
-merge_dep :: #force_inline proc "contextless" (a, b: int) -> int {
-	return a | b if a == 0 || b == 0 else min(a, b)
 }

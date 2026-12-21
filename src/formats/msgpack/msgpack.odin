@@ -19,7 +19,7 @@ Spec :: enum u8 {
 Options :: tape.Options
 
 @(private)
-CAPS :: tape.Caps{.Rewalk, .Walks_Alone, .Binary, .Ext_Tags}
+CAPS :: tape.Caps{.Rewalk, .Walks_Alone, .Binary, .Binary_Typed_Numbers, .Ext_Tags}
 
 // MessagePack's detail of a fault's kind, in `tape.Fault.detail`.
 @(private)
@@ -146,7 +146,7 @@ close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u
 // Validates that `src` is a single well-formed MessagePack item under `spec`.
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{}, allocator := context.allocator) -> tape.Error {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	if spec <= max(Spec) && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil && tape.validate_dups(&FORMATS[spec], opts) {
 		switch spec {
 		case .Msgpack:
@@ -168,7 +168,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{
 // Builds a `tape.Document` from the MessagePack item in `src`.
 @(require_results)
 build :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	if spec <= max(Spec) && opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && len(src) >= tape.PARALLEL_FROM && tape.options_refused(&FORMATS[spec], opts) == nil {
 		switch spec {
 		case .Msgpack:
@@ -192,7 +192,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Msgpack, opts := Options{}, 
 // Scans `src` according to `demand` into a partial document containing only demanded paths and their facts.
 @(require_results)
 scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Msgpack, read := tape.Read_Options{}, opts := Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := tape.read_lax(opts)
 	switch spec {
 	case .Msgpack:
@@ -207,7 +207,7 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Msgpack
 
 // Walks `src` as `S` for hook `h` from initial registers `regs`.
 walk :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), allocator := context.allocator) -> (root_close: u64, err: tape.Error, tolerated: bool) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	#assert(.Walk not_in intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0))
 	if e := tape.options_refused(&FORMATS[S], opts); e != nil {
 		return 0, e, false

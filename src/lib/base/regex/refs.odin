@@ -6,19 +6,54 @@ package regex
 import "core:slice"
 import "core:strings"
 
+// Lazily builds the group-name index through `len(p.names)` and looks up `name`.
+@(private = "file")
+lookup_name :: proc(p: ^Parser, name: string) -> (sp: Name_Span, found: bool) {
+	if p.name_indexed < len(p.names) {
+		if p.name_indexed == 0 {
+			p.name_indexed = 1
+		}
+		if err := resize(&p.name_next, len(p.names)); err != nil || !gate_ok() {
+			fail(p, MEMORY_ERROR)
+			return {}, false
+		}
+		for g in p.name_indexed ..< len(p.names) {
+			gn := p.names[g]
+			if gn == "" {
+				continue
+			}
+			if prev, exists := p.name_index[gn]; exists {
+				p.name_next[prev.last] = i32(g)
+				p.name_index[gn] = {prev.first, i32(g)}
+			} else {
+				p.name_index[gn] = {i32(g), i32(g)}
+			}
+			if !gate_ok() {
+				fail(p, MEMORY_ERROR)
+				return {}, false
+			}
+		}
+		p.name_indexed = len(p.names)
+	}
+	return p.name_index[name]
+}
+
 // Resolves a named backref or condition against groups defined so far. Oniguruma requires a prior
 // definition at parse time; `.Cond` snapshots these groups, while `.Backref` adds later ones in `resolve_refs`.
 @(private = "file")
 resolve_name :: proc(p: ^Parser, n: ^Node) -> bool {
-	for g in 1 ..< len(p.names) {
-		if p.names[g] == n.name && !gate_append(&n.refs, g) {
+	sp, found := lookup_name(p, n.name)
+	if !found {
+		if p.err == "" {
+			fail(p, strings.concatenate({"undefined name <", n.name, "> reference"}))
+		}
+		return false
+	}
+	for g := sp.first; g != 0; g = p.name_next[g] {
+		if !gate_append(&n.refs, int(g)) {
 			fail(p, MEMORY_ERROR)
 			return false
 		}
-	}
-	if len(n.refs) == 0 {
-		fail(p, strings.concatenate({"undefined name <", n.name, "> reference"}))
-		return false
 	}
 	return true
 }
@@ -29,7 +64,7 @@ add_ref :: proc(p: ^Parser, n: ^Node) {
 	for g in n.refs {
 		n.recursion ||= slice.contains(p.open[:], g)
 	}
-	append(&p.refs, n)
+	if !gate_append(&p.refs, n) { fail(p, MEMORY_ERROR) }
 }
 
 // Validates numbered backreferences and conditions once every group is known, resolves ECMA named
@@ -43,15 +78,19 @@ resolve_refs :: proc(p: ^Parser, referenced: []bool) {
 				return
 			}
 		} else if p.flags.ecma {
-			g, found := slice.linear_search(p.names[1:], n.name)
+			sp, found := lookup_name(p, n.name)
 			if !found {
-				fail(p, "invalid named reference")
+				if p.err == "" { fail(p, "invalid named reference") }
 				return
 			}
-			if !gate_append(&n.refs, g + 1) { fail(p, MEMORY_ERROR); return }
+			if !gate_append(&n.refs, int(sp.first)) { fail(p, MEMORY_ERROR); return }
 		} else if n.kind == .Backref {
-			for g in n.refs[len(n.refs) - 1] + 1 ..< len(p.names) {
-				if p.names[g] == n.name && !gate_append(&n.refs, g) { fail(p, MEMORY_ERROR); return }
+			if _, found := lookup_name(p, n.name); !found {
+				if p.err == "" { fail(p, MEMORY_ERROR) }
+				return
+			}
+			for g := p.name_next[n.refs[len(n.refs) - 1]]; g != 0; g = p.name_next[g] {
+				if !gate_append(&n.refs, int(g)) { fail(p, MEMORY_ERROR); return }
 			}
 		}
 		for g in n.refs { referenced[g] = true }
@@ -63,19 +102,18 @@ resolve_calls :: proc(p: ^Parser) {
 	for n in p.calls {
 		g := n.group
 		if g < 0 {
-			for k in 1 ..< len(p.names) {
-				if p.names[k] == n.name {
-					if g >= 0 {
-						fail(p, strings.concatenate({"multiplex definition name <", n.name, "> call"}))
-						return
-					}
-					g = k
+			sp, found := lookup_name(p, n.name)
+			if !found {
+				if p.err == "" {
+					fail(p, strings.concatenate({"undefined name <", n.name, "> reference"}))
 				}
-			}
-			if g < 0 {
-				fail(p, strings.concatenate({"undefined name <", n.name, "> reference"}))
 				return
 			}
+			if sp.first != sp.last {
+				fail(p, strings.concatenate({"multiplex definition name <", n.name, "> call"}))
+				return
+			}
+			g = int(sp.first)
 		} else if g >= len(p.names) {
 			fail(p, strings.concatenate({"undefined group <", n.name, "> reference"}))
 			return
@@ -104,13 +142,12 @@ relative_group :: proc "contextless" (opened: int, first: byte, num: int) -> int
 resolve_group_num :: proc(p: ^Parser, name: string, allow_zero: bool) -> (group: int, ok: bool) {
 	sign := name[0] == '-' || name[0] == '+'
 	j := int(sign)
-	num, digits := number(name, &j, max(int))
+	num, digits, overflow := number(name, &j, int(max(i32)))
 	if digits == 0 || j < len(name) || sign && num == 0 {
 		fail(p, strings.concatenate({"invalid group name <", name, ">"}))
 		return
 	}
-	// A number past an i32 is too big. Where an int is 32 bits, a number held at the largest int is taken as one.
-	if num > int(max(i32)) || size_of(int) < 8 && num == max(int) {
+	if overflow {
 		fail(p, "too big number")
 		return
 	}
@@ -175,6 +212,8 @@ parse_call :: proc(p: ^Parser, close: rune) -> ^Node {
 		if c = next_rune(p); c == close || c == ')' { break }
 		numeric &&= c >= '0' && c <= '9'
 	}
+	// Intentionally truncates the last byte on EOF (matches jq-1.8.2: `\g<ab` -> `<a>`, `(?12` -> `<1>`),
+	// unlike `refuse_name` which keeps the tail.
 	name := p.src[start:name_end]
 	if c != close { return fail(p, strings.concatenate({"invalid group name <", name, ">"})) }
 	if close == ')' && !numeric && name[0] <= '9' {

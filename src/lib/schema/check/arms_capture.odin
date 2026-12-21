@@ -82,6 +82,13 @@ pool_ensure :: proc(h: ^Checker) -> ^Pool {
 	return p
 }
 
+@(private)
+Capture_Mode :: enum u8 {
+	Held,
+	Factor,
+	Arr_Elem,
+}
+
 @(private = "file")
 Held_Capture :: struct {
 	builder:       build.Builder,
@@ -92,32 +99,44 @@ Held_Capture :: struct {
 	open_at:       u64,
 	saved_b:       u64,
 	depth:         int,
-	for_factor:    bool,
-	for_arr_elem:  bool,
+	mode:          Capture_Mode,
 	factor_member: ^Factor_Member,
-	active:        bool,
+}
+
+@(private = "file")
+capture_builder_fatal :: #force_inline proc "contextless" (h: ^Checker, b: ^build.Builder) -> Error_Kind {
+	return .Exceeded if (b.full != 0 || (h.mem_budget != nil && h.mem_budget.refused)) else .No_Memory
+}
+
+@(private = "file")
+capture_pop :: proc(h: ^Checker) -> (c: ^Held_Capture, doc: tape.Document, berr: tape.Error) {
+	h.capture_depth -= 1
+	h.direct = can_direct(h)
+	c = h.pool.captures[h.capture_depth]
+	doc, berr = build.builder_end(&c.builder, c.regs, 0, nil)
+	return
 }
 
 @(private)
-capture_start :: proc(h: ^Checker, owner: ^Record, at: u64, saved_b: u64, for_factor := false, fm: ^Factor_Member = nil, for_arr_elem := false) -> bool {
+capture_start :: proc(h: ^Checker, owner: ^Record, at: u64, saved_b: u64, mode := Capture_Mode.Held, fm: ^Factor_Member = nil) -> bool {
 	if h.capture_depth >= MAX_HELD_CAPTURES {
 		h.fatal = .Exceeded
 		return false
 	}
 	cap_slot := pool_capture_slot(h, h.capture_depth)
 	if cap_slot == nil { return false }
-	cap_slot^ = {owner = owner, open_at = at, saved_b = saved_b, for_factor = for_factor, for_arr_elem = for_arr_elem, factor_member = fm, active = true}
+	cap_slot^ = {owner = owner, open_at = at, saved_b = saved_b, mode = mode, factor_member = fm}
 	most := int(max(u32) / 4)
 	if h.budget.nodes > 0 {
 		if h.nodes_seen >= u64(h.budget.nodes) {
 			h.fatal = .Exceeded
 			return false
 		}
-		most = max(1, int(u64(h.budget.nodes) - h.nodes_seen))
+		most = max(1, int(min(u64(h.budget.nodes) - h.nodes_seen, u64(max(u32) / 4))))
 	}
 	build.builder_start(&cap_slot.builder, h.src, h.format, nodes = 16, most = most, frames = cap_slot.stack_buf[:], allocator = h.scratch, budget = h.mem_budget, counts_buf = cap_slot.counts_buf[:], scratch = h.scratch)
 	if cap_slot.builder.err != nil {
-		h.fatal = .No_Memory
+		h.fatal = capture_builder_fatal(h, &cap_slot.builder)
 		return false
 	}
 	if h.xml_active { cap_slot.builder.flags += {.Keep_Facts} }
@@ -145,12 +164,12 @@ capture_feed :: proc(h: ^Checker, t: tape.Token) -> (done: bool, ok: bool) {
 	}
 	if t.role <= .Key && t.kind != .End {
 		if uintptr(c.regs.a) == hook.rooms_end(&c.builder) && !hook.rooms_grow(&c.builder, &c.regs, t.lo) {
-			h.fatal = .Exceeded if c.builder.full != 0 else .No_Memory
+			h.fatal = capture_builder_fatal(h, &c.builder)
 			capture_abort(h)
 			return true, false
 		}
 		if t.kind > .Plain && int(c.regs.c) >= hook.levels_held(&c.builder) && !hook.levels_grow(&c.builder, int(c.regs.c) + 1, &c.regs, t.lo) {
-			h.fatal = .No_Memory
+			h.fatal = capture_builder_fatal(h, &c.builder)
 			capture_abort(h)
 			return true, false
 		}
@@ -158,7 +177,7 @@ capture_feed :: proc(h: ^Checker, t: tape.Token) -> (done: bool, ok: bool) {
 	act: hook.Action
 	c.regs, act = build.builder_hook_kept(&c.builder, c.regs, t)
 	if act == .Stop || c.builder.err != nil {
-		h.fatal = .Exceeded if c.builder.full != 0 else .No_Memory
+		h.fatal = capture_builder_fatal(h, &c.builder)
 		capture_abort(h)
 		return true, false
 	}
@@ -168,12 +187,8 @@ capture_feed :: proc(h: ^Checker, t: tape.Token) -> (done: bool, ok: bool) {
 @(private)
 capture_abort :: proc(h: ^Checker) {
 	if h.capture_depth <= 0 { return }
-	h.capture_depth -= 1
-	h.direct = can_direct(h)
-	c := h.pool.captures[h.capture_depth]
-	doc, _ := build.builder_end(&c.builder, c.regs, 0, nil)
+	_, doc, _ := capture_pop(h)
 	tape.destroy(&doc)
-	c.active = false
 }
 
 // Evaluates a multi-choice factored container member (`fm.table` + `fm.leaves` + `fm.choices`) on `doc` at `node`.
@@ -195,16 +210,10 @@ eval_factored_fork_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Nod
 				fo.failed |= tbl.all
 				if (tbl.all & ~fo.factor.no_emit_mask) != 0 && (collect || rec_first) {
 					want_kind := rules.Kind.Object if root_k == .Object else rules.Kind.Array
-					for tfl in fm.table_leaves {
-						if (tfl.parts & ~fo.factor.no_emit_mask) == 0 { continue }
-						l := &h.plan.leaves[tfl.leaf - 1]
-						if fails := rules.judge_container(l, want_kind); fails != {} {
-							factored_note_leaf_fails(h, fo, l, fails, at, root_k == .Object, tfl.sites, 0, cur_key, cur_owned, elem_idx, true, &rec_first)
-							if h.fatal != .None { return true }
-							fo = factored_at(h, fo_idx)
-							if !collect { break }
-						}
+					if !note_container_table_leaves(h, fo_idx, fm, want_kind, at, cur_key, cur_owned, elem_idx, &rec_first, collect, root_k == .Object) {
+						return true
 					}
+					fo = factored_at(h, fo_idx)
 				}
 			}
 		}
@@ -248,24 +257,18 @@ eval_factored_fork_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Nod
 			loud := collect && (ch.parts & ~fo.factor.no_emit_mask) != 0
 			guard: Choice_Sink_Guard
 			mark, outer_kw_len: int
-			if loud { guard, mark, outer_kw_len = choice_sink_enter(h, fo, fo_idx) }
+			if loud {
+				cs_ok: bool
+				guard, mark, outer_kw_len, cs_ok = choice_sink_enter(h, fo, fo_idx)
+				if !cs_ok { return true }
+			}
 			passed := subcheck_node(h, doc, node, ch.record, nil, fo.owner if loud else nil, quiet = !loud)
 			if loud { choice_sink_leave(h, guard) }
+			if h.fatal != .None { return true }
 			fo = factored_at(h, fo_idx)
 			if !passed {
 				fo.failed |= ch.parts
-				if loud {
-					if end := len(fo.choice_sink.entries); end > mark {
-						factored_buf_err(h, fo, Factored_Err{
-							kind = .Choice_Span,
-							no_emit_mask = fo.factor.no_emit_mask,
-							choice_from = mark,
-							choice_to = end,
-							base_kw_len = outer_kw_len,
-							sites = ch.sites,
-						})
-					}
-				}
+				if loud { finish_choice_span(h, fo, mark, outer_kw_len, ch.sites, true, nil) }
 			}
 			if h.fatal != .None { return true }
 		}
@@ -287,57 +290,28 @@ eval_fork_closings :: #force_no_inline proc(
 	fm: ^Factor_Member,
 	check_closing_leaves: bool,
 	root_k: tape.Kind,
-	collect: bool,
+	_: bool,
 	at: u64,
 	cur_key: string,
 	cur_owned: bool,
 	elem_idx: u64,
 ) -> bool {
-	fo := factored_at(h, fo_idx)
-	f := fo.factor
-	fm_evals := fm.evals if fm != nil else u64(0)
-	want_rec_err := collect || (h.sink == nil && !fo.saved_quiet && !h.first_recorded && h.choice_depth == 0 && h.subwalk_fn == nil && fo.doc == nil)
-	for cl, ci in f.closings {
-		if cl.is_false || (fm_evals & cl.always_eval) != 0 { continue }
-		if !charge_step_one(h) { return false }
-		fo = factored_at(h, fo_idx)
-		if cl.leaf > 0 {
-			if !check_closing_leaves { continue }
-			l := &h.plan.leaves[cl.leaf - 1]
-			if root_k == .Object || root_k == .Array {
-				if fails := rules.judge_container(l, .Object if root_k == .Object else .Array); fails != {} {
-					append_uneval_fail(h, fo, Uneval_Fail{
-						closing_idx = u16(ci), evals = fm_evals, elem_idx = elem_idx, at = at,
-						member_name = cur_key, leaf = cl.leaf, fails = fails,
-					}, cur_owned)
-					if h.fatal != .None { return false }
-				}
-			}
-		} else if cl.record >= 0 {
-			loud := cl.can_emit && want_rec_err
-			guard: Choice_Sink_Guard
-			mark, outer_kw_len: int
-			if loud { guard, mark, outer_kw_len = choice_sink_enter(h, fo, fo_idx) }
-			passed := subcheck_node(h, doc, node, cl.record, nil, fo.owner if loud else nil, quiet = !loud)
-			if loud { choice_sink_leave(h, guard) }
-			fo = factored_at(h, fo_idx)
-			if !passed {
-				end := len(fo.choice_sink.entries) if loud else 0
-				record_uneval_choice_fail(h, fo, ci, fm_evals, elem_idx, cur_key, cur_owned, mark, end, outer_kw_len)
-			}
-			if h.fatal != .None { return false }
-		}
-	}
-	return true
+	Ctx :: struct { doc: ^tape.Document, node: tape.Node_Index, root_k: tape.Kind, check_leaves: bool }
+	return eval_closings_loop(h, fo_idx, fm, cur_key, cur_owned, elem_idx, at, Ctx{doc, node, root_k, check_closing_leaves},
+		proc(h: ^Checker, l: ^rules.Leaf, c: Ctx) -> (rules.Failures, bool) {
+			if !c.check_leaves || (c.root_k != .Object && c.root_k != .Array) { return {}, true }
+			return rules.judge_container(l, .Object if c.root_k == .Object else .Array), false
+		},
+		proc(h: ^Checker, rec: i32, fo: ^Factored_Open, loud: bool, c: Ctx) -> bool {
+			return subcheck_node(h, c.doc, c.node, rec, nil, fo.owner if loud else nil, quiet = !loud)
+		},
+	)
 }
 
 @(private)
 capture_finish :: proc(h: ^Checker) -> bool {
-	h.capture_depth -= 1
-	h.direct = can_direct(h)
 	defer if h.xml_active { xml_pop_ns(h) }
-	c := h.pool.captures[h.capture_depth]
-	doc, berr := build.builder_end(&c.builder, c.regs, 0, nil)
+	c, doc, berr := capture_pop(h)
 	saved_ext := doc.ext
 	if h.xml_ext != nil && saved_ext == nil { doc.ext = h.xml_ext }
 	adopted := false
@@ -345,17 +319,20 @@ capture_finish :: proc(h: ^Checker) -> bool {
 		if saved_ext == nil && doc.ext == h.xml_ext { doc.ext = nil }
 		tape.destroy(&doc)
 	}
-	c.active = false
 	if berr != nil {
 		_, is_ex := berr.(tape.Exceeded)
 		h.fatal = .Exceeded if is_ex else .No_Memory
 		return false
 	}
-	if c.for_arr_elem {
+	switch c.mode {
+	case .Arr_Elem:
 		ok: bool
-		ok, adopted = factored_arr_finish_elem_capture(h, doc, h.nf - 1, c.factor_member)
+		ok, adopted = factored_arr_eval_elem_node(h, doc, nil, 0, h.nf - 1, c.factor_member, factored_at(h, h.nf - 1).seen_count - 1)
 		return ok
+	case .Factor:
+		return !eval_factored_fork_node(h, &doc, 0, h.nf - 1, c.factor_member)
+	case .Held:
+		return eval_held_node(h, &doc, 0, c.owner, c.open_at)
 	}
-	if c.for_factor { return !eval_factored_fork_node(h, &doc, 0, h.nf - 1, c.factor_member) }
-	return eval_held_node(h, &doc, 0, c.owner, c.open_at)
+	return false
 }

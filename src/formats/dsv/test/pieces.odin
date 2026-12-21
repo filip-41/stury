@@ -506,8 +506,8 @@ columns_past_the_header_are_named_by_their_place :: proc(t: ^testing.T) {
 		key := tape.Node_Index(len(doc.nodes) - 2)
 		buf: [16]u8
 		name, ok := tape.node_text(doc, key, buf[:])
-		raw, escaped := tape.key_raw(doc, key)
-		testing.expectf(t, ok && name == "3" && len(raw) == 0 && escaped, "%v: %q %q", doc.flags, name, raw)
+		key_tok := doc.nodes[key]
+		testing.expectf(t, ok && name == "3" && key_tok.n == 0 && tape.text_decodes(key_tok), "%v: %q %v", doc.flags, name, key_tok)
 	}
 }
 

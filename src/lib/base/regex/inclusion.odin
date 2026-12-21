@@ -9,11 +9,20 @@ package regex
 import "core:mem"
 import "core:slice"
 import "core:unicode/utf8"
+import base_sort "stury:lib/base/sort"
 
+@(private = "file")
 DFA_INCLUSION_MAX_STATES :: 4096
+@(private = "file")
 DFA_INCLUSION_MAX_CONJUNCTS :: 16
 @(private = "file")
-DFA_INCLUSION_HASH_BUCKETS :: 8192
+DFA_INCLUSION_MAX_EDGES :: 1024
+@(private = "file")
+DFA_INCLUSION_MAX_WORK :: 1 << 20
+@(private = "file")
+EDGE_HASH_BUCKETS :: 256
+@(private = "file")
+STATE_HASH_BUCKETS :: 1024
 
 Inclusion :: enum u8 {
 	Unknown,
@@ -23,177 +32,106 @@ Inclusion :: enum u8 {
 
 @(private = "file", require_results)
 dfa_inclusion_supported :: proc "contextless" (re: ^Regex) -> bool {
-	if re.dfa == nil || re.dfa.lazy != nil || re.counting != nil || re.calls_or_limits {
+	if re.dfa == nil || re.calls_or_limits {
 		return false
 	}
 	for ins in re.insts {
 		#partial switch ins.op {
-		case .Look, .Backref, .Cond, .Linebreak, .Grapheme, .Call, .Return,
-		     .Mem_Start, .Mem_End, .Limit_Save, .Limit_Cut, .Limit_Restore, .Limit_Clear, .Char_Fold:
-			return false
-		case .Assert:
-			#partial switch Assert_Kind(ins.a) {
-			case .Begin_Buf, .End_Buf, .Semi_End_Buf, .Begin_Line, .End_Line:
-			case:
+		case .Match, .Str, .Class, .Any, .Split, .Split_Head, .Jmp, .Save, .Set, .Unset, .Check:
+		case .Rep, .Rep_Lazy:
+			if ins.a > 512 || ins.b > 512 {
 				return false
 			}
+		case .Assert:
+			a := Assert_Kind(ins.a)
+			if a != .Begin_Buf && a != .End_Buf {
+				return false
+			}
+		case:
+			return false
 		}
 	}
 	return true
 }
 
-@(private = "file", require_results)
-dfa_dead_row :: #force_inline proc "contextless" (d: ^Dfa) -> uintptr {
-	return uintptr(d.table)
-}
-
-@(private = "file", require_results)
-dfa_matched_row :: #force_inline proc "contextless" (d: ^Dfa) -> uintptr {
-	return uintptr(d.table) + uintptr(MATCHED * d.stride) * size_of(uintptr)
-}
-
-@(private = "file", require_results)
-dfa_step_sym :: #force_inline proc "contextless" (d: ^Dfa, st: uintptr, sym: u8) -> uintptr {
-	if st <= dfa_matched_row(d) {
-		return st
-	}
-	return (^uintptr)(st + uintptr(sym) * size_of(uintptr))^
-}
-
-@(private = "file", require_results)
-dfa_step_final_nl :: #force_inline proc "contextless" (d: ^Dfa, st: uintptr) -> uintptr {
-	if st <= dfa_matched_row(d) {
-		return st
-	}
-	return (^uintptr)(st + uintptr(d.stride - 2) * size_of(uintptr))^
-}
-
-@(private = "file", require_results)
-dfa_accepts_eoi :: #force_inline proc "contextless" (d: ^Dfa, st: uintptr) -> bool {
-	matched := dfa_matched_row(d)
-	if st == matched {
-		return true
-	}
-	if st < matched {
-		return false
-	}
-	return (^uintptr)(st + uintptr(d.stride - 1) * size_of(uintptr))^ == matched
-}
-
-@(private = "file")
-Inc_Edge :: struct {
-	rep:  rune,
-	syms: [DFA_INCLUSION_MAX_CONJUNCTS + 1]u8,
-}
-
-@(private = "file", require_results)
-tuple_hash :: proc "contextless" (tup: []u8) -> u64 {
-	h := u64(14695981039346656037)
-	for b in tup {
-		h = (h ~ u64(b)) * 1099511628211
-	}
-	return h
-}
-
-@(private = "file", require_results)
-state_hash :: proc "contextless" (st: []uintptr) -> u64 {
-	h := u64(14695981039346656037)
-	for v in st {
-		h = (h ~ u64(v)) * 1099511628211
-	}
-	return h
-}
-
 @(private = "file")
 append_unique_edge :: proc(
-	edges: ^[dynamic]Inc_Edge,
+	edge_rep: ^[dynamic]rune,
+	edge_syms: ^[dynamic]u8,
 	heads: []i32,
 	next_idx: ^[dynamic]i32,
 	tup: []u8,
 	rep: rune,
 	k: int,
 ) -> bool {
-	if len(heads) == 0 { return false }
-	bucket := int(tuple_hash(tup[:k]) & u64(len(heads) - 1))
+	bucket := int(fnv1a_slice(tup[:k]) & u64(len(heads) - 1))
 	for cur := heads[bucket]; cur >= 0; cur = next_idx[cur] {
-		if slice.equal(edges[cur].syms[:k], tup[:k]) {
+		c := int(cur)
+		if slice.equal(edge_syms[c * k : (c + 1) * k], tup[:k]) {
 			return true
 		}
 	}
-	idx := i32(len(edges))
-	edge := Inc_Edge{rep = rep}
-	copy(edge.syms[:k], tup[:k])
-	if _, eerr := append(edges, edge); eerr != nil {
+	if len(edge_rep^) >= DFA_INCLUSION_MAX_EDGES {
+		return false
+	}
+	idx := i32(len(edge_rep^))
+	if _, rerr := append(edge_rep, rep); rerr != nil {
+		return false
+	}
+	if _, serr := append(edge_syms, ..tup[:k]); serr != nil {
+		pop(edge_rep)
 		return false
 	}
 	if _, nerr := append(next_idx, heads[bucket]); nerr != nil {
-		pop(edges)
+		pop(edge_rep)
+		_ = resize(edge_syms, len(edge_syms^) - k)
 		return false
 	}
 	heads[bucket] = idx
-	return len(edges) == int(idx) + 1
+	return true
+}
+
+// Try printable ASCII characters before control bytes so counterexample witnesses read cleanly.
+@(private = "file", rodata)
+ASCII_EDGE_ORDER := [?][2]u8{
+	{'a', 'z'}, {'0', '9'}, {'A', 'Z'}, {' ', '/'}, {':', '@'}, {'[', '`'}, {'{', '~'}, {0, 31}, {127, 127},
 }
 
 @(private = "file", require_results)
-build_product_edges :: proc(dfas: []^Dfa, k: int) -> ([]Inc_Edge, bool) {
-	edges, edges_err := make([dynamic]Inc_Edge, 0, 64)
-	if edges_err != nil { return nil, false }
-	heads, heads_err := make([]i32, DFA_INCLUSION_HASH_BUCKETS)
-	if heads_err != nil || len(heads) != DFA_INCLUSION_HASH_BUCKETS { return nil, false }
+build_product_edges :: proc(dfas: []^Dfa, k: int) -> (edge_rep: []rune, edge_syms: []u8, ok: bool) {
+	reps, reps_err := make([dynamic]rune, 0, 64)
+	if reps_err != nil { return nil, nil, false }
+	syms, syms_err := make([dynamic]u8, 0, 64 * k)
+	if syms_err != nil { return nil, nil, false }
+	heads, heads_err := make([]i32, EDGE_HASH_BUCKETS)
+	if heads_err != nil { return nil, nil, false }
 	slice.fill(heads, i32(-1))
 	next_idx, next_err := make([dynamic]i32, 0, 64)
-	if next_err != nil { return nil, false }
+	if next_err != nil { return nil, nil, false }
 
 	tup: [DFA_INCLUSION_MAX_CONJUNCTS + 1]u8 = ---
-
-	// Try printable ASCII characters before control bytes so counterexample witnesses read cleanly.
-	try_ascii_range :: proc(
-		edges: ^[dynamic]Inc_Edge,
-		heads: []i32,
-		next_idx: ^[dynamic]i32,
-		dfas: []^Dfa,
-		tup: []u8,
-		k: int,
-		lo, hi: u8,
-	) -> bool {
-		for b := lo; b <= hi; b += 1 {
+	for r in ASCII_EDGE_ORDER {
+		for b := int(r[0]); b <= int(r[1]); b += 1 {
 			for i in 0 ..< k {
 				tup[i] = dfas[i].ascii[b]
 			}
-			if !append_unique_edge(edges, heads, next_idx, tup, rune(b), k) {
-				return false
+			if !append_unique_edge(&reps, &syms, heads, &next_idx, tup[:], rune(b), k) {
+				return nil, nil, false
 			}
-			if b == hi { break }
 		}
-		return true
-	}
-
-	if !try_ascii_range(&edges, heads, &next_idx, dfas, tup[:], k, 'a', 'z') ||
-	   !try_ascii_range(&edges, heads, &next_idx, dfas, tup[:], k, '0', '9') ||
-	   !try_ascii_range(&edges, heads, &next_idx, dfas, tup[:], k, 'A', 'Z') ||
-	   !try_ascii_range(&edges, heads, &next_idx, dfas, tup[:], k, ' ', '/') ||
-	   !try_ascii_range(&edges, heads, &next_idx, dfas, tup[:], k, ':', '@') ||
-	   !try_ascii_range(&edges, heads, &next_idx, dfas, tup[:], k, '[', '`') ||
-	   !try_ascii_range(&edges, heads, &next_idx, dfas, tup[:], k, '{', '~') ||
-	   !try_ascii_range(&edges, heads, &next_idx, dfas, tup[:], k, 0, 31) ||
-	   !try_ascii_range(&edges, heads, &next_idx, dfas, tup[:], k, 127, 127) {
-		return nil, false
 	}
 
 	// Refine non-ASCII rune partitions from `Dfa.bounds`.
 	cuts, cuts_err := make([dynamic]rune, 0, 32)
-	if cuts_err != nil { return nil, false }
+	if cuts_err != nil { return nil, nil, false }
 	for d in dfas {
-		if len(d.bounds) == 0 {
-			return nil, false
-		}
 		for b in d.bounds {
 			if _, berr := append(&cuts, b); berr != nil {
-				return nil, false
+				return nil, nil, false
 			}
 		}
 	}
-	slice.sort(cuts[:])
+	base_sort.ordered(cuts[:])
 	uniq_n := 0
 	for c in cuts {
 		if c < 0x80 || c > utf8.MAX_RUNE { continue }
@@ -202,12 +140,7 @@ build_product_edges :: proc(dfas: []^Dfa, k: int) -> ([]Inc_Edge, bool) {
 			uniq_n += 1
 		}
 	}
-	if resize(&cuts, uniq_n) != nil { return nil, false }
-	if len(cuts) == 0 || cuts[0] > 0x80 {
-		if _, ierr := inject_at(&cuts, 0, rune(0x80)); ierr != nil {
-			return nil, false
-		}
-	}
+	if resize(&cuts, uniq_n) != nil { return nil, nil, false }
 
 	for i in 0 ..< len(cuts) {
 		lo := cuts[i]
@@ -215,7 +148,7 @@ build_product_edges :: proc(dfas: []^Dfa, k: int) -> ([]Inc_Edge, bool) {
 		if hi < lo { continue }
 		rep: rune
 		if lo <= 0x00E9 && 0x00E9 <= hi {
-			rep = 0x00E9
+			rep = 0x00E9 // readable Latin-1 witness
 		} else if lo < 0xD800 || lo > 0xDFFF {
 			rep = lo
 		} else if 0xE000 <= hi {
@@ -226,12 +159,12 @@ build_product_edges :: proc(dfas: []^Dfa, k: int) -> ([]Inc_Edge, bool) {
 		for idx in 0 ..< k {
 			tup[idx] = rune_symbol(dfas[idx], rep)
 		}
-		if !append_unique_edge(&edges, heads, &next_idx, tup[:], rep, k) {
-			return nil, false
+		if !append_unique_edge(&reps, &syms, heads, &next_idx, tup[:], rep, k) {
+			return nil, nil, false
 		}
 	}
 
-	return edges[:], true
+	return reps[:], syms[:], true
 }
 
 // Answers whether every string matching all `a_patterns` also matches `b_pattern` (`Syntax.Ecma`).
@@ -242,13 +175,12 @@ conjunction_included :: proc(
 	a_patterns: []string,
 	b_pattern: string,
 	witness_alloc, scratch: mem.Allocator,
-	max_product_states := DFA_INCLUSION_MAX_STATES,
 ) -> (
 	res: Inclusion,
 	witness: string,
 	has_witness: bool,
 ) {
-	if len(a_patterns) == 0 || len(a_patterns) > DFA_INCLUSION_MAX_CONJUNCTS || max_product_states <= 0 || scratch.procedure == nil {
+	if len(a_patterns) == 0 || len(a_patterns) > DFA_INCLUSION_MAX_CONJUNCTS || scratch.procedure == nil {
 		return .Unknown, "", false
 	}
 	if len(a_patterns) == 1 && a_patterns[0] == b_pattern {
@@ -268,71 +200,58 @@ conjunction_included :: proc(
 		return .Unknown, "", false
 	}
 
-	compile_supported :: proc(pat: string, a: mem.Allocator) -> (^Dfa, bool) {
-		re, cerr := compile(pat, .Ecma, {}, a, a, automaton = true)
+	for i in 0 ..< k {
+		pat := a_patterns[i] if i < n_a else b_pattern
+		re, cerr := compile(pat, .Ecma, {}, tmp, tmp, automaton = true)
 		if cerr.kind != .None || !dfa_inclusion_supported(&re) {
-			return nil, false
+			return .Unknown, "", false
 		}
-		return re.dfa, true
+		dfas[i] = re.dfa
 	}
-
-	for pat, i in a_patterns {
-		d, ok := compile_supported(pat, tmp)
-		if !ok { return .Unknown, "", false }
-		dfas[i] = d
-	}
-	db, bok := compile_supported(b_pattern, tmp)
-	if !bok {
-		return .Unknown, "", false
-	}
-	dfas[n_a] = db
 
 	context.allocator = tmp
-	edges, edges_ok := build_product_edges(dfas, k)
+	edge_rep, edge_syms, edges_ok := build_product_edges(dfas, k)
 	if !edges_ok {
 		return .Unknown, "", false
 	}
 
-	cap_states := min(max_product_states, DFA_INCLUSION_MAX_STATES)
-	states, st_err := make([]uintptr, cap_states * k)
-	parent, pr_err := make([]i32, cap_states)
-	edge_r, er_err := make([]rune, cap_states)
-	next_in_bucket, nb_err := make([]i32, cap_states)
-	heads, hd_err := make([]i32, DFA_INCLUSION_HASH_BUCKETS)
-	if st_err != nil || pr_err != nil || er_err != nil || nb_err != nil || hd_err != nil ||
-	   len(states) == 0 || len(parent) == 0 || len(edge_r) == 0 || len(next_in_bucket) == 0 || len(heads) == 0 {
+	states, st_err := make([dynamic]uintptr, 0, 64 * k)
+	parent, pr_err := make([dynamic]i32, 0, 64)
+	edge_r, er_err := make([dynamic]rune, 0, 64)
+	next_in_bucket, nb_err := make([dynamic]i32, 0, 64)
+	heads, hd_err := make([]i32, STATE_HASH_BUCKETS)
+	if st_err != nil || pr_err != nil || er_err != nil || nb_err != nil || hd_err != nil {
 		return .Unknown, "", false
 	}
 	slice.fill(heads, i32(-1))
 
 	// Seed root product state `q0` at `EDGE` before index 0.
-	root := states[0:k]
+	root: [DFA_INCLUSION_MAX_CONJUNCTS + 1]uintptr = ---
 	for i in 0 ..< k {
 		st := dfas[i].starts[EDGE]
-		if i < n_a && st == dfa_dead_row(dfas[i]) {
-			return .Included, "", false
-		}
-		if i == n_a && st == dfa_matched_row(dfas[i]) {
+		if i < n_a && st == dead_row(dfas[i].table) {
 			return .Included, "", false
 		}
 		root[i] = st
 	}
-	parent[0] = -1
-	edge_r[0] = 0
-	rb := int(state_hash(root) & u64(DFA_INCLUSION_HASH_BUCKETS - 1))
-	next_in_bucket[0] = heads[rb]
+	if _, err := append(&states, ..root[:k]); err != nil { return .Unknown, "", false }
+	if _, err := append(&parent, i32(-1)); err != nil { return .Unknown, "", false }
+	if _, err := append(&edge_r, rune(0)); err != nil { return .Unknown, "", false }
+	rb := int(fnv1a_slice(root[:k]) & u64(STATE_HASH_BUCKETS - 1))
+	if _, err := append(&next_in_bucket, heads[rb]); err != nil { return .Unknown, "", false }
 	heads[rb] = 0
-	n_states := 1
 
 	build_witness :: proc(
 		parent: []i32,
 		edge_r: []rune,
 		qid: i32,
-		trailing_nl: bool,
 		witness_alloc, scratch: mem.Allocator,
 	) -> (string, bool) {
-		if witness_alloc.procedure == nil || scratch.procedure == nil {
+		if witness_alloc.procedure == nil {
 			return "", false
+		}
+		if qid <= 0 {
+			return "", true
 		}
 		runes, rerr := make([dynamic]rune, 0, 16, scratch)
 		if rerr != nil {
@@ -343,67 +262,54 @@ conjunction_included :: proc(
 				return "", false
 			}
 		}
-		total := 1 if trailing_nl else 0
-		for i := len(runes) - 1; i >= 0; i -= 1 {
-			_, w := utf8.encode_rune(runes[i])
-			total += w
-		}
-		if total == 0 {
-			return "", true
-		}
-		buf, berr := mem.alloc_bytes(total, 1, witness_alloc)
-		if berr != nil || len(buf) != total {
-			if len(buf) > 0 { mem.free_bytes(buf, witness_alloc) }
+		tmp_buf, terr := make([]u8, len(runes) * utf8.UTF_MAX, scratch)
+		if terr != nil {
 			return "", false
 		}
 		pos := 0
 		for i := len(runes) - 1; i >= 0; i -= 1 {
 			enc, w := utf8.encode_rune(runes[i])
-			copy(buf[pos:], enc[:w])
+			copy(tmp_buf[pos:], enc[:w])
 			pos += w
 		}
-		if trailing_nl {
-			buf[pos] = '\n'
+		buf, berr := mem.alloc_bytes(pos, 1, witness_alloc)
+		if berr != nil {
+			return "", false
 		}
+		copy(buf, tmp_buf[:pos])
 		return string(buf), true
 	}
 
+	cur_q: [DFA_INCLUSION_MAX_CONJUNCTS + 1]uintptr = ---
 	cand: [DFA_INCLUSION_MAX_CONJUNCTS + 1]uintptr = ---
-	for head_q := 0; head_q < n_states; head_q += 1 {
-		q := states[head_q * k : (head_q + 1) * k]
+	work := 0
+	for head_q := 0; head_q < len(parent); head_q += 1 {
+		copy(cur_q[:k], states[head_q * k : (head_q + 1) * k])
 
-		// 1. Check witness at EOI without trailing newline.
+		// Check witness at EOI. Under `.Ecma, {}`, trailing `\n` shares the regular `\n` edge.
 		all_a := true
 		for i in 0 ..< n_a {
-			if !dfa_accepts_eoi(dfas[i], q[i]) {
+			if dfa_step(cur_q[i], dfas[i].stride - 1) != matched_row(dfas[i].table, dfas[i].stride) {
 				all_a = false
 				break
 			}
 		}
-		if all_a && !dfa_accepts_eoi(dfas[n_a], q[n_a]) {
-			w, ok := build_witness(parent, edge_r, i32(head_q), false, witness_alloc, tmp)
+		if all_a && dfa_step(cur_q[n_a], dfas[n_a].stride - 1) != matched_row(dfas[n_a].table, dfas[n_a].stride) {
+			w, ok := build_witness(parent[:], edge_r[:], i32(head_q), witness_alloc, tmp)
 			return .Not_Included, w, ok
 		}
 
-		// 2. Check witness with trailing `\n` (`FINAL` column at `stride - 2`).
-		nl_a := true
-		for i in 0 ..< n_a {
-			if !dfa_accepts_eoi(dfas[i], dfa_step_final_nl(dfas[i], q[i])) {
-				nl_a = false
-				break
+		// Expand character transitions.
+		for rep, e in edge_rep {
+			work += k
+			if work > DFA_INCLUSION_MAX_WORK {
+				return .Unknown, "", false
 			}
-		}
-		if nl_a && !dfa_accepts_eoi(dfas[n_a], dfa_step_final_nl(dfas[n_a], q[n_a])) {
-			w, ok := build_witness(parent, edge_r, i32(head_q), true, witness_alloc, tmp)
-			return .Not_Included, w, ok
-		}
-
-		// 3. Expand interior character transitions.
-		for edge in edges {
+			es := edge_syms[e * k : (e + 1) * k]
 			pruned := false
 			for i in 0 ..< k {
-				nxt := dfa_step_sym(dfas[i], q[i], edge.syms[i])
-				if (i < n_a && nxt == dfa_dead_row(dfas[i])) || (i == n_a && nxt == dfa_matched_row(dfas[i])) {
+				nxt := dfa_step(cur_q[i], u32(es[i]))
+				if (i < n_a && nxt == dead_row(dfas[i].table)) || (i == n_a && nxt == matched_row(dfas[i].table, dfas[i].stride)) {
 					pruned = true
 					break
 				}
@@ -412,7 +318,7 @@ conjunction_included :: proc(
 			if pruned { continue }
 
 			cslice := cand[:k]
-			b := int(state_hash(cslice) & u64(DFA_INCLUSION_HASH_BUCKETS - 1))
+			b := int(fnv1a_slice(cslice) & u64(STATE_HASH_BUCKETS - 1))
 			seen := false
 			for cur := heads[b]; cur >= 0; cur = next_in_bucket[cur] {
 				if slice.equal(states[int(cur) * k : (int(cur) + 1) * k], cslice) {
@@ -422,15 +328,15 @@ conjunction_included :: proc(
 			}
 			if seen { continue }
 
-			if n_states >= cap_states {
+			nid := len(parent)
+			if nid >= DFA_INCLUSION_MAX_STATES {
 				return .Unknown, "", false
 			}
-			copy(states[n_states * k : (n_states + 1) * k], cslice)
-			parent[n_states] = i32(head_q)
-			edge_r[n_states] = edge.rep
-			next_in_bucket[n_states] = heads[b]
-			heads[b] = i32(n_states)
-			n_states += 1
+			if _, err := append(&states, ..cslice); err != nil { return .Unknown, "", false }
+			if _, err := append(&parent, i32(head_q)); err != nil { return .Unknown, "", false }
+			if _, err := append(&edge_r, rep); err != nil { return .Unknown, "", false }
+			if _, err := append(&next_in_bucket, heads[b]); err != nil { return .Unknown, "", false }
+			heads[b] = i32(nid)
 		}
 	}
 

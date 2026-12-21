@@ -2,12 +2,14 @@
 // duplicate keys, deep nesting, budgets, and one plan shared by concurrent checks.
 package check_test
 
+import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
@@ -82,6 +84,15 @@ test_scalar_and_bounds :: proc(t: ^testing.T) {
 	defer check.plan_destroy(&p3)
 	expect_check(t, &p3, `42`, true)
 	expect_check(t, &p3, `42.0`, false)
+
+	// B080 C3: EVERY_KIND + integer_spelled + ref keeps verdict/sink parity (conjoin checks `.Number not_in pn.kinds`).
+	nb := mock.db_init()
+	t_int := mock.db_node(&nb, mock.make_node({.Integer}))
+	r_sp := mock.make_node(rules.EVERY_KIND)
+	r_sp.integer_spelled, r_sp.ref = true, t_int
+	p3r := compile_root(t, &nb, mock.db_node(&nb, r_sp))
+	defer check.plan_destroy(&p3r)
+	expect_check(t, &p3r, `42.0`, true)
 
 	// String length (UTF-8 codepoints), pattern, format assertion
 	p4 := compile_single(t, mock.make_node({.String}, {min_length = 2, max_length = u64(5), pattern = "^[a-z]+$"}))
@@ -1214,7 +1225,7 @@ test_const_enum_group_held_parity_and_wide_factored_edges :: proc(t: ^testing.T)
 			expect_verdict_error_parity(t, &plan, `{"a": 1, "b": "xy"}`, .Too_Short, "minLength", "/b")
 		}
 
-		// 3c. `patternProperties` (>4 patterns -> non-factored `.Patterns`) deterministic subcheck
+		// 3c. `patternProperties` (>8 patterns -> non-factored `.Patterns`) deterministic subcheck
 		{
 			b := mock.db_init()
 			num_max := mock.db_node(&b, mock.make_node({.Integer}, {maximum = "5"}))
@@ -1225,8 +1236,13 @@ test_const_enum_group_held_parity_and_wide_factored_edges :: proc(t: ^testing.T)
 				{expression = "^b_", node = str_n},
 				{expression = "^c_", node = str_n},
 				{expression = "^d_", node = str_n},
+				{expression = "^e_", node = str_n},
+				{expression = "^f_", node = str_n},
+				{expression = "^g_", node = str_n},
+				{expression = "^h_", node = str_n},
 			}))
 			defer check.plan_destroy(&plan)
+			testing.expect(t, .Factored not_in plan.records[0].flags)
 
 			expect_check(t, &plan, `{"n_1": 3, "a_1": "ok"}`, true)
 			expect_verdict_error_parity(t, &plan, `{"n_1": 9}`, .Above_Maximum, "maximum", "/n_1")
@@ -1504,19 +1520,7 @@ test_false_subschemas_report_not_allowed_at_keyword_path :: proc(t: ^testing.T) 
 		defer check.plan_destroy(&plan)
 
 		for input in ([?]string{`{"a": 1, "extra": 2}`, `{"a": 1, "extra": {"nested": 1}}`}) {
-			expect_verdict_error_parity(t, &plan, input, .Not_Allowed, "false", "/extra")
-			s: check.Sink
-			check.sink_init(&s)
-			defer check.sink_destroy(&s)
-			r := mock.check_text(input, &plan, &mock.FMT, {}, &s)
-			defer check.result_destroy(&r)
-			testing.expect_value(t, len(s.entries), 1)
-			if len(s.entries) == 1 {
-				testing.expect_value(t, s.entries[0].kind, check.Error_Kind.Not_Allowed)
-				testing.expect_value(t, s.entries[0].keyword, "false")
-				testing.expect_value(t, s.entries[0].keyword_location, "/additionalProperties")
-				testing.expect_value(t, s.entries[0].instance_location, "/extra")
-			}
+			expect_verdict_error_parity(t, &plan, input, .Not_Allowed, "false", "/extra", "/additionalProperties", 1)
 		}
 	}
 
@@ -1529,19 +1533,7 @@ test_false_subschemas_report_not_allowed_at_keyword_path :: proc(t: ^testing.T) 
 		defer check.plan_destroy(&plan)
 
 		for input in ([?]string{`[1, 2]`, `[1, [2]]`}) {
-			expect_verdict_error_parity(t, &plan, input, .Not_Allowed, "false", "/1")
-			s: check.Sink
-			check.sink_init(&s)
-			defer check.sink_destroy(&s)
-			r := mock.check_text(input, &plan, &mock.FMT, {}, &s)
-			defer check.result_destroy(&r)
-			testing.expect_value(t, len(s.entries), 1)
-			if len(s.entries) == 1 {
-				testing.expect_value(t, s.entries[0].kind, check.Error_Kind.Not_Allowed)
-				testing.expect_value(t, s.entries[0].keyword, "false")
-				testing.expect_value(t, s.entries[0].keyword_location, "/items")
-				testing.expect_value(t, s.entries[0].instance_location, "/1")
-			}
+			expect_verdict_error_parity(t, &plan, input, .Not_Allowed, "false", "/1", "/items", 1)
 		}
 	}
 
@@ -1557,19 +1549,7 @@ test_false_subschemas_report_not_allowed_at_keyword_path :: proc(t: ^testing.T) 
 		plan := compile_root(t, &b, mock.db_node(&b, root))
 		defer check.plan_destroy(&plan)
 
-		expect_verdict_error_parity(t, &plan, `{"a": 1, "extra": 2}`, .Not_Allowed, "false", "/extra")
-		s: check.Sink
-		check.sink_init(&s)
-		defer check.sink_destroy(&s)
-		r := mock.check_text(`{"a": 1, "extra": 2}`, &plan, &mock.FMT, {}, &s)
-		defer check.result_destroy(&r)
-		testing.expect_value(t, len(s.entries), 1)
-		if len(s.entries) == 1 {
-			testing.expect_value(t, s.entries[0].kind, check.Error_Kind.Not_Allowed)
-			testing.expect_value(t, s.entries[0].keyword, "false")
-			testing.expect_value(t, s.entries[0].keyword_location, "/unevaluatedProperties")
-			testing.expect_value(t, s.entries[0].instance_location, "/extra")
-		}
+		expect_verdict_error_parity(t, &plan, `{"a": 1, "extra": 2}`, .Not_Allowed, "false", "/extra", "/unevaluatedProperties", 1)
 	}
 
 	// 4. unevaluatedItems: false
@@ -1584,19 +1564,7 @@ test_false_subschemas_report_not_allowed_at_keyword_path :: proc(t: ^testing.T) 
 		plan := compile_root(t, &b, mock.db_node(&b, root))
 		defer check.plan_destroy(&plan)
 
-		expect_verdict_error_parity(t, &plan, `[1, 2]`, .Not_Allowed, "false", "/1")
-		s: check.Sink
-		check.sink_init(&s)
-		defer check.sink_destroy(&s)
-		r := mock.check_text(`[1, 2]`, &plan, &mock.FMT, {}, &s)
-		defer check.result_destroy(&r)
-		testing.expect_value(t, len(s.entries), 1)
-		if len(s.entries) == 1 {
-			testing.expect_value(t, s.entries[0].kind, check.Error_Kind.Not_Allowed)
-			testing.expect_value(t, s.entries[0].keyword, "false")
-			testing.expect_value(t, s.entries[0].keyword_location, "/unevaluatedItems")
-			testing.expect_value(t, s.entries[0].instance_location, "/1")
-		}
+		expect_verdict_error_parity(t, &plan, `[1, 2]`, .Not_Allowed, "false", "/1", "/unevaluatedItems", 1)
 	}
 
 	// 5. Disjoint `allOf` types still report `.Wrong_Kind` at `/allOf/.../type` (not false schema).
@@ -1616,54 +1584,28 @@ test_false_subschemas_report_not_allowed_at_keyword_path :: proc(t: ^testing.T) 
 @(test)
 test_pattern_properties_with_required_and_dependent_required :: proc(t: ^testing.T) {
 	util.deadline(t)
-	// 1. `required: ["foo"]` + `patternProperties: {"^foo": {"type": "integer"}}` must reject non-integer `"foo"`.
-	{
+	run_case :: proc(t: ^testing.T, obj: rules.Object, with_false: bool, cases: []struct { input: string, valid: bool }, loc := #caller_location) {
 		b := mock.db_init()
 		int_n := mock.db_node(&b, {kinds = {.Integer}, object = -1, array = -1})
-		req_m := [1]rules.Member{{name = "foo", node = rules.NONE, required = true, only_required = true}}
 		pats := [1]rules.Pattern{{expression = "^foo", node = int_n}}
-		b.d.root = mock.db_node(&b, mock.db_object(&b, {members = req_m[:], patterns = pats[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+		o := obj
+		o.patterns = pats[:]
+		o.additional = mock.db_node(&b, {kinds = {}, object = -1, array = -1}) if with_false else rules.NONE
+		b.d.root = mock.db_node(&b, mock.db_object(&b, o, kinds = {.Object}))
 		plan := mock.db_compile(t, &b)
 		defer check.plan_destroy(&plan)
-
-		bad := mock.check_text(`{"foo":"not-an-int"}`, &plan)
-		defer check.result_destroy(&bad)
-		testing.expect(t, !bad.valid, "patternProperties must still apply to required-only member")
-
-		good := mock.check_text(`{"foo":42}`, &plan)
-		defer check.result_destroy(&good)
-		testing.expect(t, good.valid, "matching integer required member must pass")
+		for c in cases {
+			r := mock.check_text(c.input, &plan)
+			defer check.result_destroy(&r)
+			testing.expect_value(t, r.valid, c.valid, loc = loc)
+		}
 	}
-	// 2. With `additionalProperties: false`, valid `{"foo": 42}` matching `patternProperties` must not be falsely rejected.
-	{
-		b := mock.db_init()
-		int_n := mock.db_node(&b, {kinds = {.Integer}, object = -1, array = -1})
-		false_n := mock.db_node(&b, {kinds = {}, object = -1, array = -1})
-		req_m := [1]rules.Member{{name = "foo", node = rules.NONE, required = true, only_required = true}}
-		pats := [1]rules.Pattern{{expression = "^foo", node = int_n}}
-		b.d.root = mock.db_node(&b, mock.db_object(&b, {members = req_m[:], patterns = pats[:], additional = false_n, keys = rules.NONE}, kinds = {.Object}))
-		plan := mock.db_compile(t, &b)
-		defer check.plan_destroy(&plan)
-
-		good := mock.check_text(`{"foo":42}`, &plan)
-		defer check.result_destroy(&good)
-		testing.expect(t, good.valid, "required member matched by patternProperties must pass under additionalProperties:false")
-	}
-	// 3. `dependentRequired: {"a": ["foo"]}` + `patternProperties: {"^foo": {"type": "integer"}}` must reject non-integer `"foo"`.
-	{
-		b := mock.db_init()
-		int_n := mock.db_node(&b, {kinds = {.Integer}, object = -1, array = -1})
-		req_names := [1]string{"foo"}
-		deps := [1]rules.Dependent{{name = "a", required = req_names[:]}}
-		pats := [1]rules.Pattern{{expression = "^foo", node = int_n}}
-		b.d.root = mock.db_node(&b, mock.db_object(&b, {patterns = pats[:], dependents = deps[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
-		plan := mock.db_compile(t, &b)
-		defer check.plan_destroy(&plan)
-
-		bad := mock.check_text(`{"a":1,"foo":"not-an-int"}`, &plan)
-		defer check.result_destroy(&bad)
-		testing.expect(t, !bad.valid, "patternProperties must still apply to dependentRequired member")
-	}
+	req_m := [1]rules.Member{{name = "foo", node = rules.NONE, required = true, only_required = true}}
+	req_names := [1]string{"foo"}
+	deps := [1]rules.Dependent{{name = "a", required = req_names[:]}}
+	run_case(t, {members = req_m[:], keys = rules.NONE}, false, {{`{"foo":"not-an-int"}`, false}, {`{"foo":42}`, true}})
+	run_case(t, {members = req_m[:], keys = rules.NONE}, true, {{`{"foo":42}`, true}})
+	run_case(t, {dependents = deps[:], keys = rules.NONE}, false, {{`{"a":1,"foo":"not-an-int"}`, false}})
 }
 
 @(test)
@@ -1724,4 +1666,184 @@ test_xsd_ir_flags_and_type_registry_compile :: proc(t: ^testing.T) {
 	testing.expect(t, .Xsd_Decimal in leaf.flags)
 	testing.expect(t, .Fast not_in leaf.flags)
 	testing.expect(t, !rules.trivial(&leaf))
+
+	// B080 C1: EVERY_KIND + xml_id_role = .Id clears .Pure_Array, .Trivial_Object, .Trivial_Array.
+	// B080 C2a/b/c: conflicting xml_id_role, XSD type/abstract/nillable, and attr_wildcards refuse conjoin (verdict_rec == 0).
+	// B080 C4: 10-hop ref chain reaches registered Xml_Type_Decl (declared_type == 1).
+	{
+		bc := mock.db_init()
+		id_any := mock.make_node(rules.EVERY_KIND); id_any.xml_id_role = .Id
+		idref_any := mock.make_node(rules.EVERY_KIND); idref_any.xml_id_role = .Idref
+		abs_n := mock.make_node({.String}); abs_n.xsd_type_flags = {.Abstract}
+		a1 := mock.db_node(&bc, id_any)
+		a2 := mock.db_node(&bc, idref_any)
+		a3 := mock.db_node(&bc, abs_n)
+		str_n := mock.db_node(&bc, mock.make_node({.String}))
+		ao1 := mock.db_arr(&bc, {}); _ = ao1
+		attr_o1 := mock.db_obj(&bc, {additional = rules.NONE, keys = rules.NONE})
+		attr_o2 := mock.db_obj(&bc, {additional = rules.NONE, keys = rules.NONE})
+		wc_n1 := mock.make_node({.Object}); wc_n1.attributes = attr_o1 + 1
+		wc_n2 := mock.make_node({.Object}); wc_n2.attributes = attr_o2 + 1
+		n_wc1 := mock.db_node(&bc, wc_n1); n_wc2 := mock.db_node(&bc, wc_n2)
+		chain := a1
+		for _ in 0 ..< 10 { cn := mock.make_node(rules.EVERY_KIND); cn.ref = chain; chain = mock.db_node(&bc, cn) }
+		c_id := mock.make_node(rules.EVERY_KIND); c_id.all_of = mock.db_ids(&bc, a1, a2)
+		c_abs := mock.make_node(rules.EVERY_KIND); c_abs.all_of = mock.db_ids(&bc, a3, str_n)
+		c_wc := mock.make_node(rules.EVERY_KIND); c_wc.all_of = mock.db_ids(&bc, n_wc1, n_wc2)
+		m := [?]rules.Member{
+			{name = "id_any", node = a1},
+			{name = "chain", node = chain},
+			{name = "c_id", node = mock.db_node(&bc, c_id)},
+			{name = "c_abs", node = mock.db_node(&bc, c_abs)},
+			{name = "c_wc", node = mock.db_node(&bc, c_wc)},
+		}
+		bc.d.root = mock.db_node(&bc, mock.db_object(&bc, {members = m[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+		ta := bc.d.allocator if bc.d.allocator.procedure != nil else context.allocator
+		tds := make([]rules.Xml_Type_Decl, 1, ta); tds[0] = {name = "T", node = a1, base_idx = -1}
+		aws := make([]rules.Xml_Attr_Wildcard, 1, ta); aws[0] = {object = attr_o1}
+		bc.d.ext = rules.Xml_Schema_Ext{types = tds, attr_wildcards = aws}
+		pc := mock.db_compile(t, &bc)
+		defer check.plan_destroy(&pc)
+		mb := pc.meta[0].block
+		// Bits 3, 4, 5 are Pure_Array, Trivial_Object, Trivial_Array on Record_Fast_Flags.
+		testing.expect_value(t, transmute(u8)pc.records[mb].fast_flags & 0b0011_1000, u8(0))
+		testing.expect_value(t, pc.xml_rec_info[mb + 1].declared_type, i32(1))
+		testing.expect_value(t, pc.uses[mb + 2].verdict_rec, i32(0))
+		testing.expect_value(t, pc.uses[mb + 3].verdict_rec, i32(0))
+		testing.expect_value(t, pc.uses[mb + 4].verdict_rec, i32(0))
+	}
+
+	// B080 C5: check_via_build rejects nil plan before build_fn, forwards seed, and decrements memory budget.
+	{
+		stub_build :: proc(src: []u8, spec: u8, read_opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+			if len(src) > 0 && src[0] == 9 { return {}, tape.Bad_Option{"called"} }
+			if read_opts.seed != 7 { return {}, tape.Bad_Option{"seed"} }
+			return mock.build_text(`1`, &mock.FMT, allocator = a)
+		}
+		r_nil := check.check_via_build([]u8{9}, nil, u8(0), {seed = 7}, nil, context.allocator, stub_build)
+		testing.expect_value(t, r_nil.err.kind, check.Error_Kind.Bad_Option)
+		testing.expect_value(t, r_nil.err.keyword, "plan")
+		r_ok := check.check_via_build(nil, &plan, u8(0), {seed = 7}, nil, context.allocator, stub_build)
+		defer check.result_destroy(&r_ok)
+		testing.expect(t, r_ok.err.kind != .Walk)
+		r_mem := check.check_via_build(nil, &plan, u8(0), {seed = 7, budget = {memory = 1}}, nil, context.allocator, stub_build)
+		defer check.result_destroy(&r_mem)
+		testing.expect_value(t, r_mem.err.kind, check.Error_Kind.Exceeded)
+	}
+
+	// B081 C9: held node with unique:true + xsd_decimal keeps .Own leaf with .Xsd_Decimal.
+	{
+		bd := mock.db_init()
+		dn := mock.make_node(rules.EVERY_KIND)
+		dn.xsd_decimal, dn.rules.unique = true, true
+		bd.d.root = mock.db_node(&bd, dn)
+		pd := mock.db_compile(t, &bd)
+		defer check.plan_destroy(&pd)
+		testing.expect_value(t, len(pd.leaves), 1)
+		testing.expect(t, len(pd.uses[0].applies) >= 2 && .Xsd_Decimal in pd.leaves[0].flags)
+	}
+	// B081 C3: propertyNames crossing into a resource with $dynamicRef keeps outer dynamic scope.
+	{
+		bd := mock.db_init()
+		base_a := mock.db_node(&bd, mock.make_node({.String}, {min_length = 2}))
+		outer_a := mock.db_node(&bd, mock.make_node({.String}, {min_length = 5}))
+		dyn := mock.make_node(rules.EVERY_KIND); dyn.dynamic_ref = base_a
+		key_n := mock.db_node(&bd, dyn)
+		obj_n := mock.db_node(&bd, mock.db_object(&bd, {additional = rules.NONE, keys = key_n}, kinds = {.Object}))
+		bd.d.nodes[base_a].resource = 1; bd.d.nodes[key_n].resource = 1
+		append(&bd.d.anchors, rules.Anchor{name = "a", resource = 0, node = outer_a}, rules.Anchor{name = "a", resource = 1, node = base_a})
+		bd.d.root = obj_n
+		pd := mock.db_compile(t, &bd)
+		defer check.plan_destroy(&pd)
+		expect_check(t, &pd, `{"ab":1}`, false)
+		expect_check(t, &pd, `{"abcde":1}`, true)
+	}
+	// B083 C1: XSD decimal enum inside factored object stays out of fm.table (retains .Xsd_Decimal leaf).
+	{
+		bc := mock.db_init()
+		ev := make([]rules.Value, 1); ev[0] = i64(1)
+		en := mock.make_node({.Number})
+		en.has_enum, en.enum_of, en.xsd_decimal = true, ev, true
+		a1 := obj_node(&bc, {{name = "d", node = mock.db_node(&bc, en)}})
+		a2 := obj_node(&bc, {{name = "z", node = mock.db_node(&bc, mock.make_node({.String}))}})
+		rn := mock.make_node({.Object}); rn.all_of = mock.db_ids(&bc, a1, a2)
+		pc := compile_root(t, &bc, mock.db_node(&bc, rn))
+		defer check.plan_destroy(&pc)
+		testing.expect(t, .Factored in pc.records[0].flags)
+		testing.expect(t, len(pc.leaves) >= 1 && .Xsd_Decimal in pc.leaves[0].flags)
+	}
+	// B84-BUG-01 & B84-BUG-02: `.Group` synthetic array keeps `.Held` flags/ext and keys by `(kind, text)`.
+	{
+		bg := mock.db_init()
+		arr_n := mock.db_node(&bg, mock.make_node({.Array}))
+		bg.d.nodes[arr_n].array = mock.db_arr(&bg, {items = mock.db_node(&bg, mock.make_node({.Object}))})
+		bg.d.root = mock.db_node(&bg, mock.db_object(&bg, {additional = arr_n, keys = rules.NONE}, kinds = {.Object}))
+		pg := mock.db_compile(t, &bg); defer check.plan_destroy(&pg)
+		src_h := []u8{'a', 'k', '1'}
+		held_spans := [2]tape.Held_Span{{lo = 100, at = 0}, {lo = 101, at = 1}}
+		ext_h := tape.Doc_Ext{held = held_spans[:]}
+		ns_h := [9]tape.Node{
+			{lo = 0, n = 9, kind = .Object, role = .Value, spelling = 2},
+			{lo = 100, n = 1, kind = .String, role = .Key},
+			{lo = 0, n = 3, kind = .Object, role = .Value, spelling = 1},
+			{lo = 101, n = 1, kind = .String, role = .Key},
+			{lo = 2, n = 1, kind = .Number, role = .Value},
+			{lo = 100, n = 1, kind = .String, role = .Key},
+			{lo = 0, n = 3, kind = .Object, role = .Value, spelling = 1},
+			{lo = 101, n = 1, kind = .String, role = .Key},
+			{lo = 2, n = 1, kind = .Number, role = .Value},
+		}
+		doc_h := tape.Document{src = src_h, nodes = ns_h[:], format = &mock.FMT, ext = &ext_h, flags = {.Held}}
+		rh := check.check_document(&doc_h, &pg, {dups = .Group}); defer check.result_destroy(&rh)
+		testing.expect(t, rh.valid)
+		// Key `1` (.Number) and `"1"` (.String) must NOT merge into a 2-element array under `.Group`.
+		b2 := mock.db_init()
+		b2.d.root = mock.db_node(&b2, mock.db_object(&b2, {additional = mock.db_node(&b2, mock.make_node({.Number})), keys = rules.NONE}, kinds = {.Object}))
+		p2 := mock.db_compile(t, &b2); defer check.plan_destroy(&p2)
+		src_k := []u8{'1'}
+		ns_k := [5]tape.Node{
+			{lo = 0, n = 5, kind = .Object, role = .Value, spelling = 2},
+			{lo = 0, n = 1, kind = .Number, role = .Key},
+			{lo = 0, n = 1, kind = .Number, role = .Value},
+			{lo = 0, n = 1, kind = .String, role = .Key},
+			{lo = 0, n = 1, kind = .Number, role = .Value},
+		}
+		doc_k := tape.Document{src = src_k, nodes = ns_k[:], format = &mock.FMT}
+		rk := check.check_document(&doc_k, &p2, {dups = .Group}); defer check.result_destroy(&rk)
+		testing.expect(t, rk.valid)
+	}
+	// B84-BUG-03: `sink_push_error` clones `tape.Bad_Option.option`.
+	{
+		s_bo: check.Sink; check.sink_init(&s_bo); defer check.sink_destroy(&s_bo)
+		opt_s := strings.clone("ephemeral-opt")
+		testing.expect(t, check.sink_push_error(&s_bo, {walk_err = tape.Bad_Option{option = opt_s}}))
+		delete(opt_s)
+		bo, is_bo := s_bo.entries[0].walk_err.(tape.Bad_Option)
+		testing.expect(t, is_bo && bo.option == "ephemeral-opt")
+	}
+	// B84-BUG-05: exhausting `budget.steps` on the final regex step fails with `.Exceeded`.
+	{
+		br := mock.db_init()
+		rn := mock.make_node({.String}, {pattern = "^(a+)\\1+b$"})
+		m := [2]rules.Member{{name = "x", node = mock.db_node(&br, rn)}, {name = "y", node = mock.db_node(&br, rn)}}
+		br.d.root = mock.db_node(&br, mock.db_object(&br, {members = m[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+		pr := mock.db_compile(t, &br); defer check.plan_destroy(&pr)
+		rr := mock.check_text(`{"x":"aab","y":"aab"}`, &pr, opts = {budget = {steps = 1}}); defer check.result_destroy(&rr)
+		testing.expect_value(t, rr.err.kind, check.Error_Kind.Exceeded)
+	}
+	// B085 C2: `.Binary` format with `spelling == 1` representing Float must NOT pass `integer` via `fast_scalar_ok`.
+	{
+		bin_fmt := mock.FMT
+		bin_fmt.caps += {.Binary}
+		bin_fmt.number = proc "contextless" (_: []u8, _: tape.Node) -> spell.Number {
+			return {bits = transmute(u64)f64(1.5), kind = .Float}
+		}
+		bi := mock.db_init()
+		bi.d.root = mock.db_node(&bi, mock.make_node({.Integer}))
+		pi := mock.db_compile(t, &bi); defer check.plan_destroy(&pi)
+		ns_b := [1]tape.Node{{lo = 0, n = 1, kind = .Number, role = .Value, spelling = 1}}
+		doc_b := tape.Document{src = []u8{'1'}, nodes = ns_b[:], format = &bin_fmt}
+		rb := check.check_document(&doc_b, &pi); defer check.result_destroy(&rb)
+		testing.expect(t, !rb.valid && rb.err.kind == .Wrong_Kind)
+	}
 }

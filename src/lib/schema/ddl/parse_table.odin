@@ -1,8 +1,6 @@
 // SQL `CREATE TABLE`, table constraint, and column definition parsing.
 package ddl
 
-import "core:strings"
-
 @(private)
 parse_create_table :: proc(p: ^Parser) {
 	if p_eat_kw(p, "IF") && (!p_eat_kw(p, "NOT") || !p_eat_kw(p, "EXISTS")) {
@@ -27,7 +25,7 @@ parse_create_table :: proc(p: ^Parser) {
 	tbl := Table_Def {
 		schema_name  = schema_name,
 		name         = name,
-		offset       = u64(name_tok.lo),
+		offset       = name_tok.lo,
 		uniques      = make([dynamic]Unique_Constraint, p.a),
 		foreign_keys = make([dynamic]Foreign_Key, p.a),
 		checks       = make([dynamic]Expr_Index, p.a),
@@ -37,6 +35,8 @@ parse_create_table :: proc(p: ^Parser) {
 	for p.cur.kind != .RParen && p.cur.kind != .Eof && p.err.kind == .None {
 		if is_table_constraint_start(p) {
 			parse_table_constraint(p, &tbl)
+		} else if p.cur.kind == .Ident && p.cur.hi - p.cur.lo == 4 && p.src[p.cur.lo] | 0x20 == 'l' && is_table_like_start(p) {
+			skip_constraint_tail(p)
 		} else {
 			col, cok := parse_column_def(p)
 			if !cok {
@@ -93,24 +93,24 @@ parse_create_table :: proc(p: ^Parser) {
 
 	tbl.columns = cols[:]
 	// In SQLite, a non-composite `INTEGER PRIMARY KEY` (without `DESC`, `WITHOUT ROWID`, or explicit `NOT NULL`)
-	// is a rowid alias auto-generated when omitted.
+	// is a rowid alias auto-generated when omitted (inline or single-column table-level).
 	if !without_rowid {
-		if len(tbl.primary_key) == 0 {
-			pk_idx, pk_count := -1, 0
+		pk_idx, pk_count := -1, 0
+		if len(tbl.primary_key) == 1 {
+			pk_idx = column_index(&tbl, tbl.primary_key[0])
+			pk_count = 1 if pk_idx >= 0 else 0
+		} else if len(tbl.primary_key) == 0 {
 			for col, i in tbl.columns {
 				if col.primary_key {
 					pk_idx = i
 					pk_count += 1
 				}
 			}
-			if pk_count == 1 && tbl.columns[pk_idx].type.exact_integer && !tbl.columns[pk_idx].explicit_not_null && !tbl.columns[pk_idx].pk_desc {
-				tbl.columns[pk_idx].has_default = true
-			}
-		} else if len(tbl.primary_key) == 1 {
-			if idx := column_index(&tbl, tbl.primary_key[0]); idx >= 0 {
-				if tbl.columns[idx].type.exact_integer && !tbl.columns[idx].explicit_not_null {
-					tbl.columns[idx].has_default = true
-				}
+		}
+		if pk_count == 1 {
+			col := &tbl.columns[pk_idx]
+			if col.type.exact_integer && !col.explicit_not_null && !col.pk_desc && !tbl.pk_desc {
+				col.has_default = true
 			}
 		}
 	}
@@ -120,6 +120,27 @@ parse_create_table :: proc(p: ^Parser) {
 
 @(private = "file", rodata)
 TABLE_CONSTRAINT_KWS := [?]string{"CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "FULLTEXT", "SPATIAL"}
+
+@(private = "file")
+is_table_like_start :: proc(p: ^Parser) -> bool {
+	if !p_is_kw(p, "LIKE") {
+		return false
+	}
+	ahead := p.lex
+	t := p.peek_tok if p.has_peek else lexer_next(&ahead)
+	if t.kind != .Ident && t.kind != .Quoted_Ident {
+		return false
+	}
+	t = lexer_next(&ahead)
+	if t.kind == .Dot {
+		t = lexer_next(&ahead)
+		if t.kind != .Ident && t.kind != .Quoted_Ident {
+			return false
+		}
+		t = lexer_next(&ahead)
+	}
+	return token_is_any_kw(p.src, t, "INCLUDING", "EXCLUDING")
+}
 
 @(private)
 is_table_constraint_start :: proc(p: ^Parser) -> bool {
@@ -131,7 +152,7 @@ is_table_constraint_start :: proc(p: ^Parser) -> bool {
 	}
 	if p_is_any_kw(p, "INDEX", "KEY") {
 		pk := p_peek(p)
-		if pk.kind == .LParen {
+		if pk.kind == .LParen || token_is_kw(p.src, pk, "USING") {
 			return true
 		}
 		if pk.kind == .Quoted_Ident || (pk.kind == .Ident && !is_param_sql_type(token_raw(p.src, pk))) {
@@ -160,26 +181,6 @@ parse_check_parens :: proc(p: ^Parser) -> (Expr_Index, bool) {
 	return ex, true
 }
 
-@(private = "file")
-skip_index_using :: proc(p: ^Parser) {
-	if p_eat_kw(p, "USING") && p.cur.kind == .Ident {
-		p_advance(p)
-	}
-}
-
-@(private = "file")
-skip_collation_name :: proc(p: ^Parser) {
-	if p.cur.kind == .Ident || p.cur.kind == .Quoted_Ident || p.cur.kind == .String {
-		p_advance(p)
-		if p.cur.kind == .Dot {
-			p_advance(p)
-			if p.cur.kind == .Ident || p.cur.kind == .Quoted_Ident {
-				p_advance(p)
-			}
-		}
-	}
-}
-
 @(private)
 parse_table_constraint :: proc(p: ^Parser, tbl: ^Table_Def) {
 	cname := ""
@@ -197,14 +198,15 @@ parse_table_constraint :: proc(p: ^Parser, tbl: ^Table_Def) {
 			p_fail(p, .Syntax, "expected KEY after PRIMARY", p.cur)
 			return
 		}
-		skip_index_using(p)
-		cols := parse_column_name_list(p)
+		if p_eat_kw(p, "USING") && p.cur.kind == .Ident { p_advance(p) }
+		cols, single_desc := parse_column_name_list(p)
 		if p.err.kind != .None {
 			return
 		}
 		skip_constraint_tail(p)
 		tbl.primary_key = cols
-		_ = p_push(p, &tbl.uniques, Unique_Constraint{name = cname, columns = cols, primary = true})
+		tbl.pk_desc = single_desc
+		_ = p_push(p, &tbl.uniques, Unique_Constraint{columns = cols, primary = true})
 		return
 	}
 
@@ -215,18 +217,15 @@ parse_table_constraint :: proc(p: ^Parser, tbl: ^Table_Def) {
 		}
 		_ = p_eat_any_kw(p, "INDEX", "KEY")
 		if (p.cur.kind == .Ident || p.cur.kind == .Quoted_Ident) && !p_is_kw(p, "USING") {
-			idx_name, _ := p_read_ident(p)
-			if cname == "" {
-				cname = idx_name
-			}
+			_, _ = p_read_ident(p)
 		}
-		skip_index_using(p)
-		cols := parse_column_name_list(p)
+		if p_eat_kw(p, "USING") && p.cur.kind == .Ident { p_advance(p) }
+		cols, _ := parse_column_name_list(p)
 		if p.err.kind != .None {
 			return
 		}
 		skip_constraint_tail(p)
-		_ = p_push(p, &tbl.uniques, Unique_Constraint{name = cname, columns = cols})
+		_ = p_push(p, &tbl.uniques, Unique_Constraint{columns = cols})
 		return
 	}
 
@@ -238,7 +237,7 @@ parse_table_constraint :: proc(p: ^Parser, tbl: ^Table_Def) {
 		if p.cur.kind == .Ident || p.cur.kind == .Quoted_Ident {
 			_, _ = p_read_ident(p)
 		}
-		cols := parse_column_name_list(p)
+		cols, _ := parse_column_name_list(p)
 		if p.err.kind != .None {
 			return
 		}
@@ -247,6 +246,7 @@ parse_table_constraint :: proc(p: ^Parser, tbl: ^Table_Def) {
 			return
 		}
 		if fk, fok := parse_references_clause(p, cname, cols); fok {
+			skip_constraint_tail(p)
 			_ = p_push(p, &tbl.foreign_keys, fk)
 		}
 		return
@@ -264,27 +264,32 @@ parse_table_constraint :: proc(p: ^Parser, tbl: ^Table_Def) {
 }
 
 @(private = "file")
-parse_column_name_list :: proc(p: ^Parser) -> []string {
+parse_column_name_list :: proc(p: ^Parser) -> (cols: []string, single_desc: bool) {
 	if !p_expect(p, .LParen, "expected '(' for column list") {
-		return nil
+		return nil, false
 	}
 	list := make([dynamic]string, p.a)
+	desc_seen := false
 	for p.cur.kind != .RParen && p.cur.kind != .Eof && p.err.kind == .None {
 		nm, ok := p_read_ident(p)
 		if !ok {
 			p_fail(p, .Syntax, "expected column name in constraint column list", p.cur)
-			return nil
+			return nil, false
 		}
 		if !p_push(p, &list, nm) {
-			return nil
+			return nil, false
 		}
 		skip_balanced_parens(p)
 		for {
-			if p_eat_any_kw(p, "ASC", "DESC") {
+			if p_eat_kw(p, "DESC") {
+				desc_seen = true
+				continue
+			}
+			if p_eat_kw(p, "ASC") {
 				continue
 			}
 			if p_eat_kw(p, "COLLATE") {
-				skip_collation_name(p)
+				_ = skip_qualified_name(p, allow_string = true)
 				continue
 			}
 			if p_eat_kw(p, "NULLS") {
@@ -300,9 +305,9 @@ parse_column_name_list :: proc(p: ^Parser) -> []string {
 		break
 	}
 	if !p_expect(p, .RParen, "expected ')' after column list") {
-		return nil
+		return nil, false
 	}
-	return list[:]
+	return list[:], len(list) == 1 && desc_seen
 }
 
 @(private = "file")
@@ -312,18 +317,13 @@ parse_references_clause :: proc(p: ^Parser, cname: string, cols: []string) -> (f
 		p_fail(p, .Syntax, "expected referenced table name after REFERENCES", p.cur)
 		return {}, false
 	}
-	full_ref := ref_tbl
-	if ref_schema != "" {
-		joined, jerr := strings.concatenate({ref_schema, ".", ref_tbl}, p.a)
-		if jerr != nil {
-			p_oom(p)
-			return {}, false
-		}
-		full_ref = joined
+	full_ref, jok := join_qualified(p, ref_schema, ref_tbl)
+	if !jok {
+		return {}, false
 	}
 	ref_cols: []string
 	if p.cur.kind == .LParen {
-		ref_cols = parse_column_name_list(p)
+		ref_cols, _ = parse_column_name_list(p)
 		if p.err.kind != .None {
 			return {}, false
 		}
@@ -380,7 +380,7 @@ consume_deferrable :: proc(p: ^Parser) {
 COL_CONSTRAINT_KWS := [?]string{
 	"NOT", "NULL", "PRIMARY", "UNIQUE", "DEFAULT", "CHECK", "REFERENCES",
 	"CONSTRAINT", "COLLATE", "COMMENT", "AUTO_INCREMENT", "AUTOINCREMENT",
-	"GENERATED", "ON", "DEFERRABLE",
+	"GENERATED", "ON", "DEFERRABLE", "INITIALLY", "ENFORCED", "AS",
 }
 
 @(private)
@@ -399,7 +399,7 @@ parse_column_def :: proc(p: ^Parser) -> (col: Column_Def, ok: bool) {
 		p_fail(p, .Syntax, "expected column name in CREATE TABLE", tok)
 		return {}, false
 	}
-	col = {name = cname, offset = u64(tok.lo)}
+	col = {name = cname, offset = tok.lo}
 	col.type, ok = parse_sql_type(p, cname)
 	if !ok {
 		return {}, false
@@ -440,7 +440,6 @@ parse_column_def :: proc(p: ^Parser) -> (col: Column_Def, ok: bool) {
 			}
 			col.primary_key = true
 			col.not_null = true
-			col.unique = true
 			if p_eat_kw(p, "DESC") {
 				col.pk_desc = true
 			} else {
@@ -477,18 +476,18 @@ parse_column_def :: proc(p: ^Parser) -> (col: Column_Def, ok: bool) {
 				return {}, false
 			}
 		} else if p_eat_kw(p, "REFERENCES") {
-			ref_cols, rerr := make([]string, 1, p.a)
-			if rerr != nil || len(ref_cols) < 1 {
+			local_cols, rerr := make([]string, 1, p.a)
+			if rerr != nil || len(local_cols) < 1 {
 				p_oom(p)
 				return {}, false
 			}
-			ref_cols[0] = col.name
-			fk, fok := parse_references_clause(p, cname_c, ref_cols)
+			local_cols[0] = col.name
+			fk, fok := parse_references_clause(p, cname_c, local_cols)
 			if !fok {
 				return {}, false
 			}
 			col.references = fk
-		} else if p_eat_kw(p, "GENERATED") {
+		} else if p_eat_kw(p, "GENERATED") || (p_is_kw(p, "AS") && p_peek(p).kind == .LParen) {
 			col.has_default = true
 			_ = p_eat_kw(p, "ALWAYS") || (p_eat_kw(p, "BY") && p_eat_kw(p, "DEFAULT"))
 			if p_eat_kw(p, "AS") {
@@ -500,7 +499,7 @@ parse_column_def :: proc(p: ^Parser) -> (col: Column_Def, ok: bool) {
 				}
 			}
 		} else if p_eat_kw(p, "COLLATE") {
-			skip_collation_name(p)
+			_ = skip_qualified_name(p, allow_string = true)
 		} else if p_eat_kw(p, "COMMENT") {
 			if p.cur.kind == .String {
 				p_advance(p)
@@ -508,7 +507,7 @@ parse_column_def :: proc(p: ^Parser) -> (col: Column_Def, ok: bool) {
 		} else if p_eat_kw(p, "ON") {
 			_ = p_eat_any_kw(p, "UPDATE", "DELETE")
 			skip_default_expr_tail(p)
-		} else if p_eat_any_kw(p, "DEFERRABLE", "INITIALLY", "ENFORCED") {
+		} else if p_is_any_kw(p, "DEFERRABLE", "INITIALLY", "ENFORCED") {
 			consume_deferrable(p)
 		} else {
 			p_fail(p, .Syntax, "unexpected token in column definition", p.cur, column = col.name)

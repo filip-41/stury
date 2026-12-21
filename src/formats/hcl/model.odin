@@ -8,13 +8,10 @@ import "stury:lib/schema/model"
 
 // Streaming HCL2 JSON Schema validation (`check`) and model loading (`load`).
 
-@(private = "file")
-READ_STACK :: 48 * 1024
-
 // Validates HCL2 text `src` against compiled schema `plan` by streaming tokens into `schema_check.Checker`.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Hcl, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	if spec > max(Spec) {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
 	}
@@ -54,7 +51,7 @@ load_raw :: #force_inline proc(
 	mv: model.Model_View, src: []u8, out: rawptr,
 	spec: Spec, sink: ^model.Sink, opts: model.Load_Opts, allocator: runtime.Allocator,
 ) -> model.Error {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	if spec > max(Spec) {
 		return model.Model_Error{kind = .Bad_Option, want = {text = "spec"}}
 	}

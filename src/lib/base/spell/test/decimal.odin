@@ -160,6 +160,8 @@ decimal_multiple_of_and_hash_canonical :: proc(t: ^testing.T) {
 	eq_pairs := [][2]string{
 		{"100", "1e2"},
 		{"100.00", "0.01e4"},
+		// Effective exponent = 10^30 (EXPONENT_DIGITS boundary).
+		{"1e1000000000000000000000000000000", "10e999999999999999999999999999999"},
 		// Effective exponent = 10^36 - 1 (i128 path vs wide <= 37 path).
 		{"0.1e1000000000000000000000000000000000000", "1e999999999999999999999999999999999999"},
 		// Effective exponent = 10^36 (exact boundary).
@@ -178,5 +180,31 @@ decimal_multiple_of_and_hash_canonical :: proc(t: ^testing.T) {
 		db := spell.decimal_parse(p[1])
 		testing.expectf(t, spell.decimal_compare(da, db) == 0, "compare(%s, %s) != 0", p[0], p[1])
 		testing.expectf(t, spell.hash_decimal(da) == spell.hash_decimal(db), "hash(%s) != hash(%s)", p[0], p[1])
+	}
+	Buf :: struct { data: [32]u8, n: int }
+	emit :: proc "contextless" (s: rawptr, b: u8) -> bool { x := (^Buf)(s); x.data[x.n] = b; x.n += 1; return true }
+	for tc in ([]struct{limbs: []u32, want: string}{
+		{{}, "0"}, {{0}, "0"}, {{5, 0}, "5"}, {{5, 1}, "1000000005"},
+	}) {
+		out: Buf
+		testing.expect(t, spell.dec_limbs_emit(tc.limbs, &out, emit))
+		testing.expect_value(t, string(out.data[:out.n]), tc.want)
+	}
+	// 30/31-digit negative-exponent multiple_of and >200-digit divisor.
+	big_buf: [205]u8
+	for &ch in big_buf { ch = '1' }
+	E30_8 :: "999999999999999999999999999998"
+	E30_9 :: "999999999999999999999999999999"
+	E31_8 :: "9999999999999999999999999999998"
+	E31_9 :: "9999999999999999999999999999999"
+	for mc in ([]struct{ a, b: string, want_m, want_ex: bool }{
+		{"21e-" + E30_9, "2e-" + E30_8, false, true},
+		{"20e-" + E30_9, "2e-" + E30_8, true, true},
+		{"21e-" + E31_9, "2e-" + E30_8, false, true},
+		{"21e-" + E31_9, "2e-" + E31_8, false, false},
+		{"1", string(big_buf[:]), false, false},
+	}) {
+		got_m, got_ex := spell.decimal_multiple_of(spell.decimal_parse(mc.a), spell.decimal_parse(mc.b))
+		testing.expect(t, got_ex == mc.want_ex && (!mc.want_ex || got_m == mc.want_m))
 	}
 }

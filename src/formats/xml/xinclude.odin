@@ -4,8 +4,8 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
-import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -155,17 +155,7 @@ expand_xinclude :: proc(
 
 @(private = "file")
 xi_is_ws :: #force_inline proc "contextless" (c: u8) -> bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
-}
-
-@(private = "file")
-xi_split_qname :: proc "contextless" (q: string) -> (prefix, local: string) {
-	for i in 0 ..< len(q) {
-		if q[i] == ':' {
-			return q[:i], q[i + 1:]
-		}
-	}
-	return "", q
+	return kernel.is_ws(c)
 }
 
 @(private = "file")
@@ -185,16 +175,14 @@ xi_decode_attr_val :: proc(raw: string, alloc: runtime.Allocator) -> (s: string,
 			}
 			continue
 		}
-		if i + 1 < len(raw) && raw[i + 1] == '#' {
-			if n, r, st := spell.xml_char_ref(intrinsics.ptr_offset(raw_data(raw), i), end); st == .Ok {
-				enc, w := utf8.encode_rune(r)
-				if _, aerr := append(&b.buf, ..enc[:w]); aerr != nil {
-					strings.builder_destroy(&b)
-					return "", aerr
-				}
-				i += n
-				continue
+		if n, r, st := spell.xml_basic_ref(intrinsics.ptr_offset(raw_data(raw), i), end); st == .Ok {
+			enc, w := utf8.encode_rune(r)
+			if _, aerr := append(&b.buf, ..enc[:w]); aerr != nil {
+				strings.builder_destroy(&b)
+				return "", aerr
 			}
+			i += n
+			continue
 		}
 		semi := strings.index_byte(raw[i:], ';')
 		if semi < 0 {
@@ -205,12 +193,7 @@ xi_decode_attr_val :: proc(raw: string, alloc: runtime.Allocator) -> (s: string,
 			i += 1
 			continue
 		}
-		if r, ok := spell.xml_predefined_entity(transmute([]u8)raw[i + 1 : i + semi]); ok {
-			if _, aerr := append(&b.buf, u8(r)); aerr != nil {
-				strings.builder_destroy(&b)
-				return "", aerr
-			}
-		} else if _, aerr := append(&b.buf, ..transmute([]u8)raw[i : i + semi + 1]); aerr != nil {
+		if _, aerr := append(&b.buf, ..transmute([]u8)raw[i : i + semi + 1]); aerr != nil {
 			strings.builder_destroy(&b)
 			return "", aerr
 		}
@@ -383,7 +366,7 @@ xi_next_tag :: proc(
 	src: string,
 	p: ^int,
 	attrs: ^[dynamic]Xi_Attr,
-	ns_stack: ^markup.Ns_Stack,
+	ns_stack: ^Xml_Ns_Stack,
 	open_depth: int,
 	alloc: runtime.Allocator,
 ) -> (
@@ -423,11 +406,11 @@ xi_next_tag :: proc(
 		if terr.kind != .None {
 			return .Eof, 0, "", false, 0, terr
 		}
-		ns_mark = markup.ns_stack_mark(ns_stack)
+		ns_mark = ns_stack_mark(ns_stack)
 		for a in attrs^ {
-			if pfx, pok := markup.xmlns_prefix(a.name); pok {
-				if aerr := markup.ns_stack_push(ns_stack, pfx, a.value, open_depth); aerr != nil {
-					markup.ns_stack_pop_to(ns_stack, ns_mark)
+			if pfx, pok := tape.xmlns_prefix(a.name); pok {
+				if aerr := ns_stack_push(ns_stack, pfx, a.value, open_depth); aerr != nil {
+					ns_stack_pop_to(ns_stack, ns_mark)
 					return .Eof, 0, "", false, 0, {kind = .Out_Of_Memory, message = "out of memory"}
 				}
 			}
@@ -446,9 +429,9 @@ scan_include_body :: proc(
 	src: string,
 	body_start: int,
 	inc_tag_name: string,
-	ns_stack: ^markup.Ns_Stack,
+	ns_stack: ^Xml_Ns_Stack,
 	base_depth: int,
-	fb_ns: ^markup.Ns_Stack,
+	fb_ns: ^Xml_Ns_Stack,
 	alloc: runtime.Allocator,
 ) -> (
 	after_close: int,
@@ -469,8 +452,8 @@ scan_include_body :: proc(
 		delete(attrs)
 	}
 
-	ns_mark := markup.ns_stack_mark(ns_stack)
-	defer markup.ns_stack_pop_to(ns_stack, ns_mark)
+	ns_mark := ns_stack_mark(ns_stack)
+	defer ns_stack_pop_to(ns_stack, ns_mark)
 
 	for {
 		ev, tag_start, tname, self_close, tag_ns_mark, terr := xi_next_tag(src, &p, &attrs, ns_stack, base_depth + depth + 1, alloc)
@@ -490,11 +473,11 @@ scan_include_body :: proc(
 				fb_found = true
 				fb_depth = -1
 			}
-			markup.ns_stack_pop_depth(ns_stack, base_depth + depth, ns_mark)
+			ns_stack_pop_depth(ns_stack, base_depth + depth, ns_mark)
 			depth -= 1
 		case .Open:
-			tp, tl := xi_split_qname(tname)
-			uri, _ := markup.ns_stack_resolve(ns_stack.entries[:], tp)
+			tp, tl := tape.split_qname(tname)
+			uri, _ := ns_stack_resolve(ns_stack.entries[:], tp)
 			is_fb := depth == 1 && tl == "fallback" && uri == XINCLUDE_NAMESPACE
 			if self_close {
 				if is_fb {
@@ -504,7 +487,7 @@ scan_include_body :: proc(
 					fb_found = true
 					fallback_inner = ""
 				}
-				markup.ns_stack_pop_to(ns_stack, tag_ns_mark)
+				ns_stack_pop_to(ns_stack, tag_ns_mark)
 			} else {
 				depth += 1
 				if is_fb {
@@ -514,7 +497,7 @@ scan_include_body :: proc(
 					fb_depth = depth
 					fb_inner_start = p
 					for ent in ns_stack.entries[tag_ns_mark:] {
-						if aerr := markup.ns_stack_push(fb_ns, ent.prefix, ent.uri); aerr != nil {
+						if aerr := ns_stack_push(fb_ns, ent.prefix, ent.uri); aerr != nil {
 							return 0, false, "", {kind = .Out_Of_Memory, message = "out of memory"}
 						}
 					}
@@ -578,11 +561,11 @@ prepare_xml_fragment :: proc(
 	resolved_uri: string,
 	parent_uri: string,
 	out: ^[dynamic]u8,
-	extra_ns: []markup.Ns_Entry = nil,
+	extra_ns: []Xml_Ns_Entry = nil,
 ) -> Xinclude_Error {
 	s := string(xml_bytes)
 	p := 0
-	if len(s) >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF {
+	if spell.bom_length(transmute([]u8)s) > 0 {
 		p = 3
 	}
 
@@ -657,8 +640,7 @@ prepare_xml_fragment :: proc(
 	for ns in extra_ns {
 		already := false
 		for a in attrs {
-			if (len(ns.prefix) == 0 && a.name == "xmlns") ||
-			   (len(ns.prefix) > 0 && len(a.name) == 6 + len(ns.prefix) && a.name[:6] == "xmlns:" && a.name[6:] == ns.prefix) {
+			if pfx, ok := tape.xmlns_prefix(a.name); ok && pfx == ns.prefix {
 				already = true
 				break
 			}
@@ -814,6 +796,35 @@ find_elem_by_id :: proc(doc: ^tape.Document, want_id: string, alloc: runtime.All
 	return tape.NO_NODE, false
 }
 
+// Upserts `prefix -> uri` in a flat active-namespace list (`prepare_xml_fragment` emits `extra_ns`
+// verbatim as start-tag attributes, so an empty URI must remove rather than shadow).
+@(private = "file")
+inh_ns_set :: proc(s: ^Xml_Ns_Stack, prefix, uri: string) -> runtime.Allocator_Error {
+	alloc := s.entries.allocator
+	idx := -1
+	for e, i in s.entries {
+		if e.prefix == prefix {
+			idx = i
+			break
+		}
+	}
+	if len(uri) == 0 {
+		if idx >= 0 {
+			delete(s.entries[idx].prefix, alloc)
+			delete(s.entries[idx].uri, alloc)
+			ordered_remove(&s.entries, idx)
+		}
+		return nil
+	}
+	if idx >= 0 {
+		cl := strings.clone(uri, alloc) or_return
+		delete(s.entries[idx].uri, alloc)
+		s.entries[idx].uri = cl
+		return nil
+	}
+	return ns_stack_push(s, prefix, uri)
+}
+
 // Walks ancestors from `tape.ROOT` to `target` in O(path) time, finding `target`'s element tag name
 // (even when `target` is inside a grouped repeated-element `.Array`) and effective inherited `xmlns` bindings.
 @(private = "file")
@@ -821,7 +832,7 @@ find_node_tag_and_ns :: proc(
 	doc: ^tape.Document,
 	target: tape.Node_Index,
 	tag_scratch: ^[dynamic]u8,
-	inh_ns: ^markup.Ns_Stack,
+	inh_ns: ^Xml_Ns_Stack,
 	alloc: runtime.Allocator,
 ) -> (tag_name: string, found: bool, err: Xinclude_Error) {
 	if target == tape.ROOT || int(target) >= len(doc.nodes) {
@@ -848,12 +859,14 @@ find_node_tag_and_ns :: proc(
 				if f.kind != .Attribute { continue }
 				kt, vt := tape.attribute(doc, f)
 				aname, nst := tape.decode_text_into(doc, kt, &k_scratch)
-				if nst != .Ok { return "", false, {kind = .Out_Of_Memory, message = "out of memory"} }
-				pfx, pok := markup.xmlns_prefix(aname)
+				if nst == .Out_Of_Memory { return "", false, {kind = .Out_Of_Memory, message = "out of memory"} }
+				if nst != .Ok { return "", false, {kind = .Invalid_Syntax, message = "invalid attribute name"} }
+				pfx, pok := tape.xmlns_prefix(aname)
 				if !pok { continue }
 				aval, vst := tape.decode_text_into(doc, vt, &v_scratch)
-				if vst != .Ok { return "", false, {kind = .Out_Of_Memory, message = "out of memory"} }
-				if aerr := markup.ns_stack_set(inh_ns, pfx, aval); aerr != nil {
+				if vst == .Out_Of_Memory { return "", false, {kind = .Out_Of_Memory, message = "out of memory"} }
+				if vst != .Ok { return "", false, {kind = .Invalid_Syntax, message = "invalid attribute value"} }
+				if aerr := inh_ns_set(inh_ns, pfx, aval); aerr != nil {
 					return "", false, {kind = .Out_Of_Memory, message = "out of memory"}
 				}
 			}
@@ -1072,9 +1085,9 @@ extract_xpointer :: proc(
 	scratch.allocator = st.alloc
 	defer delete(scratch)
 
-	inh_ns: markup.Ns_Stack
-	markup.ns_stack_init(&inh_ns, st.alloc)
-	defer markup.ns_stack_destroy(&inh_ns)
+	inh_ns: Xml_Ns_Stack
+	ns_stack_init(&inh_ns, st.alloc)
+	defer ns_stack_destroy(&inh_ns)
 
 	for node in selected {
 		if node == tape.ROOT {
@@ -1087,7 +1100,7 @@ extract_xpointer :: proc(
 			if ferr.kind != .None { return ferr }
 			continue
 		}
-		markup.ns_stack_pop_to(&inh_ns, 0)
+		ns_stack_pop_to(&inh_ns, 0)
 		tag_name, found, ferr := find_node_tag_and_ns(&doc, node, &scratch, &inh_ns, st.alloc)
 		if ferr.kind != .None { return ferr }
 		if !found { continue }
@@ -1110,14 +1123,14 @@ expand_fallback :: proc(
 	doc_src: []u8,
 	base_uri: string,
 	depth: int,
-	ns_stack: ^markup.Ns_Stack,
-	fb_ns: []markup.Ns_Entry,
+	ns_stack: ^Xml_Ns_Stack,
+	fb_ns: []Xml_Ns_Entry,
 	out_buf: ^[dynamic]u8,
 ) -> Xinclude_Error {
-	ns_mark := markup.ns_stack_mark(ns_stack)
-	defer markup.ns_stack_pop_to(ns_stack, ns_mark)
+	ns_mark := ns_stack_mark(ns_stack)
+	defer ns_stack_pop_to(ns_stack, ns_mark)
 	for ent in fb_ns {
-		if aerr := markup.ns_stack_push(ns_stack, ent.prefix, ent.uri); aerr != nil {
+		if aerr := ns_stack_push(ns_stack, ent.prefix, ent.uri); aerr != nil {
 			return {kind = .Out_Of_Memory, message = "out of memory"}
 		}
 	}
@@ -1140,11 +1153,11 @@ handle_xi_include :: proc(
 	attrs: []Xi_Attr,
 	has_fallback: bool,
 	fallback_inner: string,
-	fb_ns: []markup.Ns_Entry,
+	fb_ns: []Xml_Ns_Entry,
 	doc_src: []u8,
 	base_uri: string,
 	depth: int,
-	ns_stack: ^markup.Ns_Stack,
+	ns_stack: ^Xml_Ns_Stack,
 	out_buf: ^[dynamic]u8,
 ) -> Xinclude_Error {
 	href := ""
@@ -1326,7 +1339,7 @@ expand_doc :: proc(
 	doc_src: []u8,
 	base_uri: string,
 	depth: int,
-	inherited_ns: []markup.Ns_Entry = nil,
+	inherited_ns: []Xml_Ns_Entry = nil,
 ) -> (
 	out: []u8,
 	changed: bool,
@@ -1340,11 +1353,11 @@ expand_doc :: proc(
 		delete(out_buf)
 	}
 
-	ns_stack: markup.Ns_Stack
-	markup.ns_stack_init(&ns_stack, st.alloc)
-	defer markup.ns_stack_destroy(&ns_stack)
+	ns_stack: Xml_Ns_Stack
+	ns_stack_init(&ns_stack, st.alloc)
+	defer ns_stack_destroy(&ns_stack)
 	for ns in inherited_ns {
-		if aerr := markup.ns_stack_push(&ns_stack, ns.prefix, ns.uri); aerr != nil {
+		if aerr := ns_stack_push(&ns_stack, ns.prefix, ns.uri); aerr != nil {
 			return nil, false, {kind = .Out_Of_Memory, message = "out of memory"}
 		}
 	}
@@ -1356,9 +1369,9 @@ expand_doc :: proc(
 		delete(attrs)
 	}
 
-	fb_ns: markup.Ns_Stack
-	markup.ns_stack_init(&fb_ns, st.alloc)
-	defer markup.ns_stack_destroy(&fb_ns)
+	fb_ns: Xml_Ns_Stack
+	ns_stack_init(&fb_ns, st.alloc)
+	defer ns_stack_destroy(&fb_ns)
 
 	elem_depth := 0
 	last_copied := 0
@@ -1372,7 +1385,7 @@ expand_doc :: proc(
 			break
 		case .Close:
 			if elem_depth > 0 {
-				markup.ns_stack_pop_depth(&ns_stack, elem_depth)
+				ns_stack_pop_depth(&ns_stack, elem_depth)
 				elem_depth -= 1
 			}
 			continue
@@ -1380,11 +1393,11 @@ expand_doc :: proc(
 		}
 		if ev == .Eof { break }
 
-		tp, tl := xi_split_qname(tname)
-		uri, _ := markup.ns_stack_resolve(ns_stack.entries[:], tp)
+		tp, tl := tape.split_qname(tname)
+		uri, _ := ns_stack_resolve(ns_stack.entries[:], tp)
 		if !(tl == "include" && uri == XINCLUDE_NAMESPACE) {
 			if self_close {
-				markup.ns_stack_pop_to(&ns_stack, ns_mark)
+				ns_stack_pop_to(&ns_stack, ns_mark)
 			} else {
 				elem_depth += 1
 			}
@@ -1400,7 +1413,7 @@ expand_doc :: proc(
 		after_inc := p
 		has_fallback := false
 		fallback_inner := ""
-		markup.ns_stack_pop_to(&fb_ns, 0)
+		ns_stack_pop_to(&fb_ns, 0)
 		if !self_close {
 			ac, hfb, fbi, serr := scan_include_body(s, p, tname, &ns_stack, elem_depth, &fb_ns, st.alloc)
 			if serr.kind != .None {
@@ -1415,7 +1428,7 @@ expand_doc :: proc(
 			return nil, false, herr
 		}
 
-		markup.ns_stack_pop_to(&ns_stack, ns_mark)
+		ns_stack_pop_to(&ns_stack, ns_mark)
 		last_copied = after_inc
 		p = after_inc
 	}

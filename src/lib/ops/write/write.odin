@@ -90,8 +90,9 @@ Option_Flag :: enum u8 {
 Option_Flags :: bit_set[Option_Flag; u16]
 
 // Validates `spec <= max_spec` and checks `opts` against `allowed`, returning `tape.Bad_Option` on refusal.
+// Leaves `Dsv_Options` validation to `formats/dsv` (`header`/`grow_header`).
 @(require_results)
-check_options :: #force_inline proc "contextless" (spec, max_spec: u8, opts: Options, allowed: Option_Flags) -> Error {
+check_options :: proc "contextless" (spec, max_spec: u8, opts: Options, allowed: Option_Flags) -> Error {
 	if spec > max_spec {
 		return tape.Bad_Option{"spec"}
 	}
@@ -141,30 +142,55 @@ check_options :: #force_inline proc "contextless" (spec, max_spec: u8, opts: Opt
 	return nil
 }
 
-// Shared fallback marshal shell over a format's streaming `Writer`.
+// Shared marshal shell for formats that materialize a `Token_Tape` document before encoding
+// (`bstury`, Arrow, Parquet, and spreadsheets).
 @(require_results)
-marshal_via_writer :: proc(
-	$W: typeid,
-	spec: $S,
-	opts: Options,
+marshal_via_token_tape :: proc(
 	sink: io.Writer,
-	allocator: runtime.Allocator,
-	$start: proc(w: ^W, spec: S, opts: Options, sink: io.Writer, allocator: runtime.Allocator) -> Error,
-	$drop: proc(w: ^W),
-	$end: proc(w: ^W) -> ([]u8, Error),
-	$emit: proc(w: ^W, value: rawptr, T: typeid, plan: ^$P, allocator: runtime.Allocator) -> (Error, tape.Error),
+	use_sink: bool,
 	value: rawptr,
 	T: typeid,
-	plan: ^P,
-) -> (text: []u8, err: Error) {
-	w: W
-	start(&w, spec, opts, sink, allocator) or_return
-	werr, terr := emit(&w, value, T, plan, allocator)
-	if werr != nil || terr != nil {
-		drop(&w)
-		return nil, werr if werr != nil else typed_error(terr)
+	spec: $S,
+	opts: Options,
+	allowed: Option_Flags,
+	enc: $E,
+	plan: ^$P,
+	allocator: runtime.Allocator,
+	$emit: proc(w: ^Token_Tape, value: rawptr, T: typeid, plan: ^P, allocator: runtime.Allocator) -> (Error, tape.Error),
+	$write_buf: proc(doc: ^tape.Document, spec: S, opts: Options, enc: E, allocator: runtime.Allocator) -> ([]u8, tape.Facts, Error),
+	$write_sink: proc(sink: io.Writer, doc: ^tape.Document, spec: S, opts: Options, enc: E, allocator: runtime.Allocator) -> (tape.Facts, Error),
+) -> (out: []u8, err: Error) {
+	if use_sink && sink.procedure == nil {
+		return nil, tape.Bad_Option{"sink"}
 	}
-	return end(&w)
+	if cerr := check_options(u8(spec), u8(max(S)), opts, allowed); cerr != nil {
+		return nil, cerr
+	}
+	tt: Token_Tape
+	if serr := token_tape_start(&tt, false, 0, allocator); serr != nil {
+		return nil, serr
+	}
+	defer token_tape_drop(&tt)
+	werr, merr := emit(&tt, value, T, plan, allocator)
+	if werr != nil {
+		return nil, werr
+	}
+	if merr != nil {
+		return nil, typed_error(merr)
+	}
+	if !token_tape_done(&tt) {
+		return nil, Refused{tape.Node_Index(min(u64(max(tt.seq.taken, 0)), u64(max(u32)))), .Malformed}
+	}
+	doc, derr := token_tape_document(&tt)
+	if derr != nil {
+		return nil, derr
+	}
+	if use_sink {
+		_, aerr := write_sink(sink, &doc, spec, opts, enc, allocator)
+		return nil, aerr
+	}
+	bytes, _, aerr := write_buf(&doc, spec, opts, enc, allocator)
+	return bytes, aerr
 }
 
 // Initial buffer estimate for `doc` under `opts`, avoiding repeated reallocations while capping indent growth.
@@ -183,7 +209,7 @@ size_hint :: proc "contextless" (doc: ^tape.Document, opts: Options) -> int {
 		} else {
 			last := doc.nodes[opts.node + tape.Node_Index(nodes) - 1]
 			tail := u64(last.n) if last.kind < .Array else 0
-			if .Held not_in doc.flags && last.lo >= t.lo && last.lo + tail <= u64(len(doc.src)) {
+			if .Held not_in doc.flags && last.lo >= t.lo && last.lo <= u64(len(doc.src)) && tail <= u64(len(doc.src)) - last.lo {
 				src = last.lo + tail - t.lo
 			} else {
 				src = min(src, nodes * 16)
@@ -538,27 +564,32 @@ flush_slice :: proc(out: ^Out, data: []u8) {
 // or one object as a single row), refusing partial and non-object values.
 // Shared by the streaming Parquet and Arrow writers for schema inference and
 // object-row writes.
-@(require_results)
-collect_table_rows :: proc(doc: ^tape.Document, root: tape.Node_Index, allocator: runtime.Allocator, hint := 64) -> (rows: [dynamic]tape.Node_Index, err: Error) {
+@(private, require_results)
+collect_table_rows_into :: proc(out: ^[dynamic]tape.Node_Index, doc: ^tape.Document, root: tape.Node_Index, allocator: runtime.Allocator, hint := 64) -> (err: Error) {
 	rn := doc.nodes[root]
+	if out.allocator.procedure == nil {
+		out.allocator = allocator
+	}
+	clear(out)
 	if rn.kind == .Object {
 		if rn.spelling & tape.CONTAINER_PARTIAL != 0 {
-			return nil, Refused{root, .Partial}
+			return Refused{root, .Partial}
 		}
-		out := make([dynamic]tape.Node_Index, 0, 1, allocator) or_return
-		append(&out, root) or_return
-		return out, nil
+		append(out, root) or_return
+		return nil
 	}
 	if rn.kind != .Array {
-		return nil, Refused{root, .Not_A_Table}
+		return Refused{root, .Not_A_Table}
 	}
-	out := make([dynamic]tape.Node_Index, 0, max(hint, 1), allocator) or_return
-	defer if err != nil { delete(out) }
+	need := max(hint, 1)
+	if cap(out^) < need {
+		reserve(out, need) or_return
+	}
 	if .Held not_in doc.flags && rn.spelling & tape.CONTAINER_PARTIAL == 0 {
 		#no_bounds_check {
-			non_zero_resize(&out, cap(out)) or_return
-			rp := raw_data(out)
-			rcap := len(out)
+			(^runtime.Raw_Dynamic_Array)(out).len = cap(out^)
+			rp := raw_data(out^)
+			rcap := len(out^)
 			rw := 0
 			nodes_p := raw_data(doc.nodes)
 			cur := root + 1
@@ -570,41 +601,75 @@ collect_table_rows :: proc(doc: ^tape.Document, root: tape.Node_Index, allocator
 					continue
 				}
 				if cn.kind != .Object {
-					return nil, Refused{cur, .Not_A_Table}
+					(^runtime.Raw_Dynamic_Array)(out).len = rw
+					return Refused{cur, .Not_A_Table}
 				}
 				if rw == rcap {
+					if rcap > max(int) / 2 {
+						(^runtime.Raw_Dynamic_Array)(out).len = rw
+						return .Out_Of_Memory
+					}
 					new_cap := max(rcap * 2, 64)
-					non_zero_resize(&out, new_cap) or_return
-					rp = raw_data(out)
+					if new_cap > max(int) / size_of(tape.Node_Index) {
+						(^runtime.Raw_Dynamic_Array)(out).len = rw
+						return .Out_Of_Memory
+					}
+					need_bytes := new_cap * size_of(tape.Node_Index)
+					raw, rerr := runtime.non_zero_mem_resize(raw_data(out^), rcap * size_of(tape.Node_Index), need_bytes, align_of(tape.Node_Index), out.allocator)
+					if rerr != nil {
+						(^runtime.Raw_Dynamic_Array)(out).len = rw
+						return rerr
+					}
+					if raw_data(raw) == nil || len(raw) < need_bytes {
+						if raw_data(raw) != nil {
+							runtime.mem_free_with_size(raw_data(raw), len(raw), out.allocator)
+						}
+						out^ = {}
+						out.allocator = allocator
+						return .Out_Of_Memory
+					}
+					ra := (^runtime.Raw_Dynamic_Array)(out)
+					ra.data, ra.len, ra.cap = raw_data(raw), new_cap, new_cap
+					rp = raw_data(out^)
 					rcap = new_cap
 				}
 				rp[rw] = cur
 				rw += 1
 				cur += tape.Node_Index(cn.n)
 			}
-			non_zero_resize(&out, rw) or_return
+			(^runtime.Raw_Dynamic_Array)(out).len = rw
 		}
 	} else {
 		r := tape.Reader{doc = doc}
 		c, p, cerr := tape.children(r, root, allocator)
 		if cerr != nil {
-			return nil, cerr
+			return cerr
 		}
 		if p != .Found {
-			return nil, Refused{root, .Partial}
+			return Refused{root, .Partial}
 		}
 		defer tape.destroy_children(&c)
 		for {
 			_, val, cp := tape.next_child(r, &c)
 			if cp == .Missing { break }
 			if cp != .Found {
-				return nil, Refused{root, .Partial}
+				return Refused{root, .Partial}
 			}
 			if doc.nodes[val].kind != .Object {
-				return nil, Refused{val, .Not_A_Table}
+				return Refused{val, .Not_A_Table}
 			}
-			append(&out, val) or_return
+			append(out, val) or_return
 		}
 	}
-	return out, nil
+	return nil
+}
+
+@(require_results)
+collect_table_rows :: proc(doc: ^tape.Document, root: tape.Node_Index, allocator: runtime.Allocator, hint := 64) -> (rows: [dynamic]tape.Node_Index, err: Error) {
+	rows.allocator = allocator
+	if err = collect_table_rows_into(&rows, doc, root, allocator, hint); err != nil {
+		delete(rows)
+		return nil, err
+	}
+	return rows, nil
 }

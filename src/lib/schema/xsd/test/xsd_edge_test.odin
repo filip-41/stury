@@ -1,5 +1,6 @@
 package xsd_test
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "stury:formats/xml"
@@ -7,6 +8,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
+import "stury:lib/schema/xsd"
 import "stury:testkit/mock"
 import "stury:testkit/util"
 
@@ -38,9 +40,9 @@ xsd_empty_elements_nillable_and_mixed :: proc(t: ^testing.T) {
 		{
 			root = "note", ct_attrs = `mixed="true"`,
 			body = `<xs:choice><xs:element name="a" type="xs:string"/><xs:element name="b" type="xs:string"/></xs:choice>`,
-			ok_xml = {`<note>plain text only</note>`},
-			ok_json = {`{"note":"plain text only"}`, `{"note":{"a":"x"}}`},
-			bad_json = {`{"note":{"a":"x","b":"y"}}`},
+			ok_json = {`{"note":{"a":"x"}}`},
+			bad_xml = {`<note>plain text only</note>`},
+			bad_json = {`{"note":"plain text only"}`, `{"note":{"a":"x","b":"y"}}`},
 		},
 		// `mixed="true"` with a required attribute rejects missing attribute in XML.
 		{
@@ -48,6 +50,15 @@ xsd_empty_elements_nillable_and_mixed :: proc(t: ^testing.T) {
 			body = `<xs:sequence><xs:element name="b" type="xs:string" minOccurs="0"/></xs:sequence><xs:attribute name="id" type="xs:string" use="required"/>`,
 			ok_xml = {`<note id="n1">hello</note>`},
 			bad_xml = {`<note>hello</note>`},
+		},
+		{
+			root = "r",
+			body = `<xs:sequence>
+				<xs:element name="v" fixed="5"><xs:complexType><xs:simpleContent><xs:extension base="xs:int"/></xs:simpleContent></xs:complexType></xs:element>
+				<xs:element name="vn" fixed="5" nillable="true"><xs:complexType><xs:simpleContent><xs:extension base="xs:int"/></xs:simpleContent></xs:complexType></xs:element>
+			</xs:sequence>`,
+			ok_xml = {`<r xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><v>5</v><vn xsi:nil="true"/></r>`},
+			bad_xml = {`<r><v>7</v><vn>5</vn></r>`},
 		},
 		// `simpleContent` extending `xs:string` accepts empty text with required attribute.
 		{
@@ -210,12 +221,25 @@ xsd_choices_and_optional_sequences :: proc(t: ^testing.T) {
 			body = `<xs:choice minOccurs="1" maxOccurs="unbounded"><xs:element name="a" type="xs:integer"/><xs:element name="b" type="xs:integer"/></xs:choice>`,
 			ok_json = {`{"r":{"a":[1]}}`},
 			bad_json = {`{"r":{"a":[]}}`, `{"r":{}}`},
-			ok_xml = {`<r><a>1</a></r>`}, infer = true,
+			ok_xml = {`<r><a>1</a></r>`}, infer = true, arrays_schema = true,
 		},
+		// B1: dead maxOccurs="0" element must not inflate supply_count and break choice exclusivity.
 		{
 			root = "r",
-			body = `<xs:choice minOccurs="1" maxOccurs="unbounded"><xs:element name="a" type="xs:integer"/><xs:element name="b" type="xs:integer"/></xs:choice>`,
-			ok_xml = {`<r><a>1</a></r>`}, infer = true, arrays_schema = true,
+			body = `<xs:sequence><xs:element name="a" type="xs:integer" minOccurs="0" maxOccurs="0"/><xs:choice><xs:element name="a" type="xs:integer"/><xs:element name="b" type="xs:integer"/></xs:choice></xs:sequence>`,
+			ok_json = {`{"r":{"a":42}}`, `{"r":{"b":99}}`}, bad_json = {`{"r":{"a":42,"b":99}}`},
+		},
+		// B6: xs:anyType maxOccurs="1" rejects repeated elements.
+		{
+			root = "r",
+			body = `<xs:sequence><xs:element name="a" type="xs:anyType" maxOccurs="1"/></xs:sequence>`,
+			ok_xml = {`<r><a>1</a></r>`}, bad_xml = {`<r><a>1</a><a>2</a></r>`},
+		},
+		// B7: repeatable choice with <xs:any/> accepts unknown element in JSON bag mode.
+		{
+			root = "r",
+			body = `<xs:choice minOccurs="1" maxOccurs="unbounded"><xs:element name="a" type="xs:string"/><xs:any/></xs:choice>`,
+			ok_json = {`{"r":{"a":["x"]}}`, `{"r":{"other":"ok"}}`},
 		},
 		{
 			root = "r",
@@ -260,7 +284,44 @@ xsd_digit_facets_and_monotonicity :: proc(t: ^testing.T) {
 		{body = `<xs:simpleType name="I3"><xs:restriction base="xs:integer"><xs:totalDigits value="3"/></xs:restriction></xs:simpleType><xs:simpleType name="I5"><xs:restriction base="I3"><xs:totalDigits value="5"/></xs:restriction></xs:simpleType><xs:element name="v" type="I5"/>`, want = .Bad_Facet},
 		{body = `<xs:simpleType name="T3"><xs:restriction base="xs:decimal"><xs:totalDigits value="3"/></xs:restriction></xs:simpleType><xs:simpleType name="F4"><xs:restriction base="T3"><xs:fractionDigits value="4"/></xs:restriction></xs:simpleType><xs:element name="v" type="F4"/>`, want = .Bad_Facet},
 		{body = `<xs:simpleType name="F2"><xs:restriction base="xs:decimal"><xs:fractionDigits value="2"/></xs:restriction></xs:simpleType><xs:simpleType name="T1"><xs:restriction base="F2"><xs:totalDigits value="1"/></xs:restriction></xs:simpleType><xs:element name="v" type="T1"/>`, want = .Bad_Facet},
+		// B4, B8, B9, B11, B12 facet validation & DoS bounds.
+		{body = `<xs:element name="v"><xs:simpleType><xs:restriction base="xs:decimal"><xs:totalDigits value="5"/><xs:totalDigits value="3"/></xs:restriction></xs:simpleType></xs:element>`, want = .Bad_Facet},
+		{body = `<xs:element name="v"><xs:simpleType><xs:restriction base="xs:double"><xs:totalDigits value="5"/></xs:restriction></xs:simpleType></xs:element>`, want = .Bad_Facet},
+		{body = `<xs:element name="v"><xs:simpleType><xs:restriction base="xs:decimal"><xs:totalDigits value="39"/></xs:restriction></xs:simpleType></xs:element>`, want = .Unsupported},
+		{body = `<xs:element name="v"><xs:simpleType><xs:restriction base="xs:decimal"><xs:fractionDigits value="39"/></xs:restriction></xs:simpleType></xs:element>`, want = .Unsupported},
+		{body = `<xs:element name="v"><xs:simpleType><xs:restriction base="xs:string"><xs:minLength value="1_0"/></xs:restriction></xs:simpleType></xs:element>`, want = .Bad_Facet},
+		{body = `<xs:element name="v"><xs:simpleType><xs:restriction base="xs:string"><xs:minLength value="+3"/></xs:restriction></xs:simpleType></xs:element>`, want = .Bad_Facet},
+		{body = `<xs:element name="v"><xs:simpleType><xs:restriction base="xs:decimal"><xs:minInclusive value="1_000"/></xs:restriction></xs:simpleType></xs:element>`, want = .Bad_Facet},
+		{body = `<xs:element name="v"><xs:simpleType><xs:list><xs:simpleType><xs:list itemType="xs:string"/></xs:simpleType></xs:list></xs:simpleType></xs:element>`, want = .Syntax},
+		{body = `<xs:element name="v"><xs:simpleType><xs:list><xs:simpleType><xs:restriction base="xs:string"><xs:enumeration value="a"/><xs:pattern value="[unclosed"/></xs:restriction></xs:simpleType></xs:list></xs:simpleType></xs:element>`, want = .Bad_Facet},
+		{body = `<xs:element name="v"><xs:simpleType><xs:restriction><xs:simpleType><xs:list itemType="xs:string"/></xs:simpleType><xs:maxLength value="1000000"/></xs:restriction></xs:simpleType></xs:element>`, want = .Unsupported},
+		{body = `<xs:element name="v"><xs:simpleType><xs:restriction base="xs:base64Binary"><xs:maxLength value="4"/></xs:restriction></xs:simpleType></xs:element>`, want = .Unsupported},
+		{body = `<xs:element name="v"><xs:simpleType><xs:restriction base="xs:string"><xs:minInclusive value="1"/></xs:restriction></xs:simpleType></xs:element>`, want = .Bad_Facet},
+		{body = `<xs:element name="v"><xs:simpleType><xs:restriction base="xs:integer"><xs:minInclusive value="1.5"/></xs:restriction></xs:simpleType></xs:element>`, want = .Bad_Facet},
+		{body = `<xs:element name="v"><xs:simpleType><xs:restriction base="xs:integer"><xs:minLength value="1"/></xs:restriction></xs:simpleType></xs:element>`, want = .Bad_Facet},
+		{body = `<xs:element name="r"><xs:complexType><xs:all><xs:element name="a" type="xs:string"/><xs:any namespace="##other" processContents="strict"/></xs:all></xs:complexType></xs:element>`, want = .Unsupported},
 	})
+	// B10: empty-capable union enum allows <v/>.
+	{
+		c_u := must_compile_xsd(t, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:simpleType name="U"><xs:union memberTypes="xs:int xs:string"/></xs:simpleType><xs:element name="v"><xs:simpleType><xs:restriction base="U"><xs:enumeration value=""/><xs:enumeration value="1"/></xs:restriction></xs:simpleType></xs:element></xs:schema>`)
+		defer destroy(c_u)
+		expect_xml(t, c_u, `<v/>`, true)
+	}
+	// B2 + B3: exponential union DAGs in xs:list itemType and enumeration literal parsing terminate fast.
+	{
+		sb_l := strings.builder_make(); defer strings.builder_destroy(&sb_l)
+		strings.write_string(&sb_l, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:simpleType name="U0"><xs:restriction base="xs:string"><xs:pattern value="a"/></xs:restriction></xs:simpleType>`)
+		for i in 1 ..= 25 { fmt.sbprintf(&sb_l, `<xs:simpleType name="U%d"><xs:union memberTypes="U%d U%d"/></xs:simpleType>`, i, i - 1, i - 1) }
+		strings.write_string(&sb_l, `<xs:element name="v"><xs:simpleType><xs:list itemType="U25"/></xs:simpleType></xs:element></xs:schema>`)
+		c_l := must_compile_xsd(t, strings.to_string(sb_l)); defer destroy(c_l)
+		expect_json(t, c_l, `{"v":"a a"}`, true)
+		sb_e := strings.builder_make(); defer strings.builder_destroy(&sb_e)
+		strings.write_string(&sb_e, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:simpleType name="T0"><xs:union memberTypes="xs:int xs:boolean"/></xs:simpleType>`)
+		for i in 1 ..= 26 { fmt.sbprintf(&sb_e, `<xs:simpleType name="T%d"><xs:union memberTypes="T%d T%d"/></xs:simpleType>`, i, i - 1, i - 1) }
+		strings.write_string(&sb_e, `<xs:element name="v"><xs:simpleType><xs:restriction base="T26"><xs:enumeration value="abc"/></xs:restriction></xs:simpleType></xs:element></xs:schema>`)
+		e_u := xsd_compile_error(t, strings.to_string(sb_e)); defer xsd.error_destroy(&e_u)
+		testing.expect_value(t, e_u.kind, xsd.Error_Kind.Bad_Facet)
+	}
 }
 
 @(test)
@@ -279,6 +340,10 @@ xsd_regex_classes_subtractions_and_limits :: proc(t: ^testing.T) {
 		{`[\w-[_]]+`, {`{"v":"abc123"}`}, {`{"v":"a_b"}`}},
 		{`[a-z0-9-[\d]]+`, {`{"v":"abc"}`}, {`{"v":"a5"}`}},
 		{`[^a-z-[0-9]]+`, {`{"v":"ABCé日!"}`}, {`{"v":"a"}`, `{"v":"5"}`}},
+		{`\d+`, {`{"v":"42"}`, `{"v":"٣"}`}, {`{"v":"a"}`}},
+		{`\w+`, {`{"v":"éa1"}`}, {`{"v":"_"}`}},
+		{`\W+`, {`{"v":"_ "}`}, {`{"v":"€"}`, `{"v":"a"}`}},
+		{`[\d]+`, {`{"v":"٣9"}`}, {`{"v":"a"}`}},
 	}) {
 		expect_pattern(t, pc.pat, pc.ok, pc.bad)
 	}
@@ -287,11 +352,22 @@ xsd_regex_classes_subtractions_and_limits :: proc(t: ^testing.T) {
 		expect_pattern_error(t, bad_pat, .Bad_Facet)
 	}
 	{
+		raw := transmute([]u8)wrap_pattern_xsd("aXb")
+		defer delete(raw)
+		doc, berr := xml.build(raw, .Xml, {dups = .Group})
+		testing.expect(t, berr == nil)
+		defer tape.destroy_document(&doc)
+		raw[strings.index(string(raw), "aXb") + 1] = 0xff
+		_, xerr := xsd.compile_xsd(&doc)
+		testing.expect_value(t, xerr.kind, xsd.Error_Kind.Bad_Facet)
+		xsd.error_destroy(&xerr)
+	}
+	{
 		sb := strings.builder_make()
 		defer strings.builder_destroy(&sb)
-		for _ in 0 ..< 60 { strings.write_byte(&sb, '(') }
+		for _ in 0 ..< 50 { strings.write_byte(&sb, '(') }
 		strings.write_byte(&sb, 'a')
-		for _ in 0 ..< 60 { strings.write_byte(&sb, ')') }
+		for _ in 0 ..< 50 { strings.write_byte(&sb, ')') }
 		expect_pattern_error(t, strings.to_string(sb), .Bad_Facet)
 	}
 	for unsup_pat in ([?]string{`[\p{L}-[a-z]]`, `[α-ω-[β]]`, `[a-z-[α-ω]]`}) {
@@ -398,10 +474,10 @@ xsd_simple_types_lists_temporals_and_facets :: proc(t: ^testing.T) {
 		// W3C lexical patterns for date, dateTime, dateTimeStamp, time, duration, multiline base64Binary + leap days.
 		{
 			root = "r",
-			body = `<xs:sequence><xs:element name="d" type="xs:date" minOccurs="0"/><xs:element name="dt" type="xs:dateTime" minOccurs="0"/><xs:element name="dts" type="xs:dateTimeStamp" minOccurs="0"/><xs:element name="t" type="xs:time" minOccurs="0"/><xs:element name="dur" type="xs:duration" minOccurs="0"/><xs:element name="b64" type="xs:base64Binary" minOccurs="0"/></xs:sequence>`,
+			body = `<xs:sequence><xs:element name="d" type="xs:date" minOccurs="0"/><xs:element name="dt" type="xs:dateTime" minOccurs="0"/><xs:element name="dts" type="xs:dateTimeStamp" minOccurs="0"/><xs:element name="t" type="xs:time" minOccurs="0"/><xs:element name="dur" type="xs:duration" minOccurs="0"/><xs:element name="b64" type="xs:base64Binary" minOccurs="0"/><xs:element name="gy" type="xs:gYear" minOccurs="0"/><xs:element name="gym" type="xs:gYearMonth" minOccurs="0"/></xs:sequence>`,
 			ok_json = {
 				`{"r":{"d":"2026-04-01Z","dt":"2026-04-01T12:00:00","dts":"2026-04-01T12:00:00+02:00","t":"08:30:00","dur":"-P1Y2D","b64":"SGVs\nbG8="}}`,
-				`{"r":{"d":"2026-04-01+02:00","dur":"PT1.5S"}}`,
+				`{"r":{"d":"2026-04-01+02:00","dur":"PT1.5S","b64":"AQ==","gy":"2026","gym":"2026-04"}}`,
 				`{"r":{"d":"2024-02-29"}}`, `{"r":{"d":"2000-02-29Z"}}`, `{"r":{"d":"-0004-02-29"}}`,
 				`{"r":{"dt":"2024-02-29T12:00:00Z"}}`, `{"r":{"dts":"2024-02-29T12:00:00+02:00"}}`,
 			},
@@ -409,7 +485,14 @@ xsd_simple_types_lists_temporals_and_facets :: proc(t: ^testing.T) {
 				`{"r":{"d":"2026-13-01"}}`, `{"r":{"d":"2025-02-29"}}`, `{"r":{"d":"1900-02-29"}}`, `{"r":{"d":"2026-04-31"}}`,
 				`{"r":{"dt":"2025-02-29T12:00:00Z"}}`, `{"r":{"dts":"2025-02-29T12:00:00+02:00"}}`,
 				`{"r":{"dts":"2026-04-01T12:00:00"}}`, `{"r":{"dur":"P1W"}}`, `{"r":{"dur":"P"}}`, `{"r":{"dur":"PT"}}`,
+				`{"r":{"b64":"AB=="}}`, `{"r":{"b64":"SGVsbG9="}}`, `{"r":{"gy":"00001"}}`, `{"r":{"gym":"-00001-01"}}`,
 			},
+		},
+		// Built-in `xs:list` item patterns: temporal, nonPositiveInteger, float/double +INF.
+		{
+			body = `<xs:simpleType name="DL"><xs:list itemType="xs:date"/></xs:simpleType><xs:simpleType name="NPL"><xs:list itemType="xs:nonPositiveInteger"/></xs:simpleType><xs:simpleType name="FL"><xs:list itemType="xs:float"/></xs:simpleType><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="dl" type="DL" minOccurs="0"/><xs:element name="np" type="NPL" minOccurs="0"/><xs:element name="fl" type="FL" minOccurs="0"/></xs:sequence></xs:complexType></xs:element>`,
+			ok_json = {`{"r":{"dl":"2026-01-01 2026-02-02Z","np":"+0 00 +000 -5","fl":"+INF -INF NaN"}}`},
+			bad_json = {`{"r":{"dl":"2026-13-01"}}`, `{"r":{"np":"1"}}`, `{"r":{"fl":"bad"}}`},
 		},
 		// `enumeration`/`fixed` on `xs:union` and `nillable` + `fixed`.
 		{
@@ -443,10 +526,7 @@ xsd_simple_types_lists_temporals_and_facets :: proc(t: ^testing.T) {
 	defer strings.builder_destroy(&sb)
 	strings.write_string(&sb, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="all"><xs:complexType><xs:sequence>`)
 	for bt, idx in all_builtins {
-		strings.write_string(&sb, `<xs:element name="t`)
-		if idx >= 10 { strings.write_byte(&sb, u8('0' + idx / 10)) }
-		strings.write_byte(&sb, u8('0' + idx % 10))
-		strings.write_string(&sb, `" type="xs:`); strings.write_string(&sb, bt); strings.write_string(&sb, `" minOccurs="0"/>`)
+		fmt.sbprintf(&sb, `<xs:element name="t%d" type="xs:%s" minOccurs="0"/>`, idx, bt)
 	}
 	strings.write_string(&sb, `</xs:sequence></xs:complexType></xs:element></xs:schema>`)
 	c_all := must_compile_xsd(t, strings.to_string(sb))
@@ -500,6 +580,7 @@ xsd_pattern_particle_attr_ns_and_budget_edges :: proc(t: ^testing.T) {
 			ok_json = {`{"x":"hi"}`},
 		},
 	})
+	expect_xsd_errors(t, {{body = `<xs:element name="x" type="xs:string"/>`, opts = {budget = {memory = 256}}, want = .Budget_Exceeded}})
 
 	// 6. Raised `budget.depth > 128` preserves XML element ordering inside deep nested sequences.
 	deep_sb := strings.builder_make()
@@ -591,6 +672,32 @@ xsd_wildcards_and_root_candidates :: proc(t: ^testing.T) {
 			ok_xml = {`<r ver="3" extra="anything"/>`},
 			bad_xml = {`<r ver="bad"/>`, `<r xmlns:ext="urn:ext" ext:a="1"/>`},
 		},
+		// G163-F05: strict wildcard inside xsi:type-reachable named type compiles global elements.
+		{
+			body = `<xs:element name="r" type="xs:anyType"/><xs:element name="g" type="xs:string"/><xs:complexType name="T"><xs:sequence><xs:any processContents="strict"/></xs:sequence></xs:complexType>`,
+			ok_xml = {`<r xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="T"><g>x</g></r>`},
+			bad_xml = {`<r xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="T"><nope>x</nope></r>`},
+		},
+		// C5 + C13 + G154-F04: direct attr beats group, extension wildcard union, group wildcard intersection.
+		{
+			body = `<xs:attributeGroup name="G"><xs:attribute name="a" type="xs:string" use="optional"/></xs:attributeGroup>
+				<xs:element name="r"><xs:complexType><xs:attributeGroup ref="G"/><xs:attribute name="a" type="xs:string" use="required"/></xs:complexType></xs:element>`,
+			ok_xml = {`<r a="ok"/>`}, bad_xml = {`<r/>`},
+		},
+		{
+			body = `<xs:complexType name="B"><xs:anyAttribute namespace="urn:a" processContents="skip"/></xs:complexType>
+				<xs:complexType name="D"><xs:complexContent><xs:extension base="B"><xs:anyAttribute namespace="urn:b" processContents="skip"/></xs:extension></xs:complexContent></xs:complexType>
+				<xs:element name="r" type="D"/>`,
+			ok_xml = {`<r xmlns:a="urn:a" xmlns:b="urn:b" a:x="1" b:y="2"/>`},
+			bad_xml = {`<r xmlns:c="urn:c" c:z="3"/>`},
+		},
+		{
+			body = `<xs:attributeGroup name="GA"><xs:anyAttribute namespace="urn:a" processContents="skip"/></xs:attributeGroup>
+				<xs:attributeGroup name="GB"><xs:anyAttribute namespace="urn:b" processContents="skip"/></xs:attributeGroup>
+				<xs:element name="r"><xs:complexType><xs:attributeGroup ref="GA"/><xs:attributeGroup ref="GB"/></xs:complexType></xs:element>`,
+			ok_xml = {`<r/>`},
+			bad_xml = {`<r xmlns:a="urn:a" a:x="1"/>`, `<r xmlns:b="urn:b" b:y="2"/>`},
+		},
 	})
 }
 
@@ -628,6 +735,15 @@ xsd_sample_emits_valid_xml_with_ns_and_attrs :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(xml_str, `sku="`), "missing required item attr sku in %s", xml_str)
 		testing.expectf(t, strings.contains(xml_str, `qty="`), "missing required item attr qty in %s", xml_str)
 		expect_xml(t, c, xml_str, true)
+	}
+	// C4: XML `--invalid` samples must never emit empty arrays refused by `xml.write`.
+	bad_docs, berr := schema.sample(&c.description, {seed = 7, count = 3, invalid = true})
+	testing.expect_value(t, berr.kind, schema.Error_Kind.None)
+	defer { for &d in bad_docs { tape.destroy_document(&d) }; delete(bad_docs) }
+	for &bd in bad_docs {
+		xml_bytes, _, werr := xml.write(&bd)
+		testing.expectf(t, werr == nil, "invalid xml.write failed: %v", werr)
+		delete(xml_bytes)
 	}
 }
 

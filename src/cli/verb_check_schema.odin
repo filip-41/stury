@@ -128,6 +128,9 @@ check_bytes_schema :: proc(
 	if res.valid {
 		return EXIT_OK
 	}
+	if len(sink.entries) == 0 && (res.err.kind == .Unsupported || res.err.kind == .Not_Allowed) {
+		append(&sink.entries, res.err)
+	}
 
 	if qw != nil && qw.active {
 		if osink != nil { _ = out_stream_flush(osink) }

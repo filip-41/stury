@@ -5,28 +5,20 @@ import ops_build "stury:lib/ops/build"
 
 // Demand-driven column-pruned and batch-skipping `scan` for Apache Arrow IPC.
 
-@(private)
-Demand_Plan :: ops_build.Columnar_Demand_Plan
-
 @(private = "file")
 analyze_demand :: proc(
 	demand: ^tape.Demand,
 	schema: ^Schema,
 	total_rows: i64,
 	keep_cols: []bool,
-) -> (plan: Demand_Plan) {
+) -> ops_build.Columnar_Demand_Plan {
 	match :: proc "contextless" (fields: []Field, ci: int, name: string) -> bool {
 		return field_name_equals(&fields[ci], name)
 	}
-	plan = ops_build.analyze_columnar_demand(demand, total_rows, keep_cols, schema.fields, match)
-	if !plan.all_cols {
-		for &fld, ci in schema.fields {
-			if fld.name_invalid_utf8 {
-				keep_cols[ci] = true
-			}
-		}
+	lax :: proc "contextless" (fields: []Field, ci: int) -> bool {
+		return fields[ci].name_invalid_utf8
 	}
-	return plan
+	return ops_build.analyze_columnar_demand(demand, total_rows, keep_cols, schema.fields, match, lax)
 }
 
 // Demand-driven column-pruned scan returning a `tape.Document` with `Partial` metadata.

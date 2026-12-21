@@ -83,12 +83,12 @@ finalize_stream_plan :: proc(p: ^Type_Plan, arena, scratch: runtime.Allocator) -
 	elem_buf := make([dynamic]Stream_Field, 0, 16, scratch) or_return
 	wkeys := make([dynamic]u8, 0, 256, scratch) or_return
 
+	for &l in p.leaves { if l.pattern != nil { p.has_patterns = true; break } }
 	for &tn in p.nodes {
 		if tn.kind == .Union || tn.kind == .Value || tn.kind == .Custom || tn.kind == .Bit_Set || tn.kind == .Raw || tn.has_unique { p.can_stream = false }
-		if len(tn.named_validators) > 0 { p.has_validators, p.can_stream = true, false }
 		if tn.child >= 0 {
 			ctn := &p.nodes[tn.child]; tn.elem_field_idx = i32(len(elem_buf))
-			append(&elem_buf, Stream_Field{expected = {word = NO_KEY}, node = tn.child, rule_idx = ctn.rule_idx, struct_idx = ctn.struct_idx, flags = {.Is_Elem}, kind = ctn.kind}) or_return
+			append(&elem_buf, Stream_Field{expected = {word = NO_KEY}, node = tn.child, rule_idx = ctn.rule_idx, struct_idx = ctn.struct_idx, kind = ctn.kind}) or_return
 		}
 	}
 
@@ -109,8 +109,8 @@ finalize_stream_plan :: proc(p: ^Type_Plan, arena, scratch: runtime.Allocator) -
 			if .Secret in f.flags { p.has_secrets = true }
 
 			sf := Stream_Field{expected = {word = NO_KEY}, node = f.node, rule_idx = f.rule_idx if f.rule_idx > 0 else ftn.rule_idx, offset = u32(f.offset), struct_idx = ftn.struct_idx, field_idx = u16(fi), flags = f.flags, kind = ftn.kind}
-			if .Nonzero_Default in f.flags { if fi < 64 { si.def_mask0 |= u64(1) << uint(fi) } else { si.has_def_hi = true } }
-			if .Required in f.flags { if fi < 64 { si.req_mask0 |= u64(1) << uint(fi) } else { si.has_req_hi = true } }
+			if .Nonzero_Default in f.flags && .Read_Only not_in f.flags { if fi < 64 { si.def_mask0 |= u64(1) << uint(fi) } else { si.has_def_hi = true } }
+			if .Required in f.flags && .Has_Default not_in f.flags { if fi < 64 { si.req_mask0 |= u64(1) << uint(fi) } else { si.has_req_hi = true } }
 			if .Read_Only not_in f.flags { sf.expected = hook.expected_key(f.name) }
 			if .Has_After not_in f.flags && leaf_node(p, f.node) != nil { sf.flags += {.Plain_Leaf} }
 			sfs[fi] = sf
@@ -153,8 +153,10 @@ finalize_stream_plan :: proc(p: ^Type_Plan, arena, scratch: runtime.Allocator) -
 		append(&wkeys, ..pad[:]) or_return
 		p.wire_keys = slice.clone(wkeys[:], arena) or_return
 	}
-	if len(elem_buf) > 0 { append(&elem_buf, Stream_Field{expected = {word = NO_KEY}, node = -1, struct_idx = -1, kind = .Invalid}) or_return }
-	p.elem_fields = slice.clone(elem_buf[:], arena) or_return
+	if len(elem_buf) > 0 {
+		append(&elem_buf, Stream_Field{expected = {word = NO_KEY}, node = -1, struct_idx = -1, kind = .Invalid}) or_return
+		p.elem_fields = slice.clone(elem_buf[:], arena) or_return
+	}
 	rtn := &p.nodes[p.root]
 	p.root_field = {expected = {word = NO_KEY}, node = p.root, rule_idx = rtn.rule_idx, struct_idx = rtn.struct_idx, flags = {.Is_Root}, kind = rtn.kind}
 	return nil

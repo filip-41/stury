@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:compress"
 import "core:compress/deflate"
 import "core:hash"
+import "stury:lib/base/kernel"
 import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
@@ -71,7 +72,7 @@ rd_u32le :: #force_inline proc "contextless" (b: []u8, off: int) -> u32 #no_boun
 
 @(private = "file")
 rd_u64le :: #force_inline proc "contextless" (b: []u8, off: int) -> u64 #no_bounds_check {
-	return u64(intrinsics.unaligned_load((^u64le)(raw_data(b)[off:])))
+	return kernel.load8(raw_data(b)[off:])
 }
 
 @(private = "file")

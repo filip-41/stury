@@ -225,7 +225,7 @@ js_format_snippet :: proc(js: ^Json_Streamer, snip_buf: []u8, at_eof: bool, care
 	}
 	start := 0
 	if js.line_dropped > 0 {
-		// Trim any split leading UTF-8 continuation bytes after ring wrap so `tape.error_snippet` sees valid UTF-8.
+		// Trim any split leading UTF-8 continuation bytes after ring wrap so `error_snippet` sees valid UTF-8.
 		for start < prefix_len && start < 3 && (work[start] & 0xC0) == 0x80 {
 			start += 1
 		}
@@ -256,25 +256,11 @@ js_format_snippet :: proc(js: ^Json_Streamer, snip_buf: []u8, at_eof: bool, care
 		}
 		tail_end := total_len + take
 		if !hit_eol && take > 0 {
-			// Avoid cutting a multi-byte UTF-8 sequence in the peeked tail.
-			k := tail_end
-			back := 0
-			for k > prefix_len && back < 4 {
-				k -= 1
-				back += 1
-				tb := work[k]
-				if (tb & 0xC0) != 0x80 {
-					need := 2 if (tb >= 0xC2 && tb <= 0xDF) else (3 if (tb >= 0xE0 && tb <= 0xEF) else (4 if (tb >= 0xF0 && tb <= 0xF4) else 0))
-					if need > 0 && k + need > tail_end {
-						tail_end = k
-					}
-					break
-				}
-			}
+			tail_end = trim_trailing_partial_utf8(work[:], prefix_len, tail_end)
 		}
 		total_len = tail_end
 	}
-	return tape.error_snippet(snip_buf, work[start:total_len], u64(caret_at))
+	return error_snippet(snip_buf, work[start:total_len], u64(caret_at))
 }
 
 @(private)
@@ -519,7 +505,7 @@ js_read_string :: proc(js: ^Json_Streamer) -> (err_msg: string, at_eof: bool) {
 				cp, hst := js_read_hex4(js)
 				if hst != .Ok { return js_hex_err(hst) }
 				r := rune(cp)
-				if cp >= 0xD800 && cp <= 0xDBFF {
+				if spell.high_surrogate(cp) {
 					// High surrogate MUST be paired with low surrogate `\uDC00..\uDFFF`.
 					c1, ok1 := js_next_byte(js)
 					if !ok1 { return "Unfinished string", true }
@@ -537,11 +523,11 @@ js_read_string :: proc(js: ^Json_Streamer) -> (err_msg: string, at_eof: bool) {
 					}
 					cp2, hst2 := js_read_hex4(js)
 					if hst2 != .Ok { return js_hex_err(hst2) }
-					if cp2 < 0xDC00 || cp2 > 0xDFFF {
+					if !spell.low_surrogate(cp2) {
 						return "Invalid escape", false
 					}
-					r = rune(0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00))
-				} else if cp >= 0xDC00 && cp <= 0xDFFF {
+					r = spell.surrogate_pair(cp, cp2)
+				} else if spell.low_surrogate(cp) {
 					return "Invalid escape", false
 				}
 				eb, en := utf8.encode_rune(r)

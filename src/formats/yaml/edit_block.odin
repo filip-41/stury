@@ -11,7 +11,7 @@ apply_container_delta :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, stack: ^[d
 	c, d := u32(n.base), n.delta
 	if d == nil { return queue_child_edits(cx, c, stack) }
 	if cx.flags[c] & {.Flow, .Bracket} == {.Flow} {
-		if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "implicit pair in a flow sequence holds one member", n.base, cx.lo[c]) }
+		if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "implicit pair in a flow sequence holds one member", cx.lo[c]) }
 		return emit_yaml_reflow(cx, h, c)
 	}
 
@@ -57,7 +57,7 @@ apply_container_delta :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, stack: ^[d
 					} else if cx.opts.reflow {
 						unshare_anchor(cx, it.key) or_return
 					} else {
-						return edit.refuse(.Alias_Edit_Requires_Reflow, "renaming an anchored YAML key with live aliases requires reflow", tape.Node_Index(it.key), cx.lo[it.key])
+						return edit.refuse(.Anchor_Edit_Requires_Reflow, "renaming an anchored YAML key with live aliases requires reflow", cx.lo[it.key])
 					}
 				}
 				set_key(cx, it.key, new_k) or_return
@@ -280,7 +280,7 @@ reorder_block :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []I
 	if len(d.order) == 0 { return regroup_block(cx, c, items, removed, d) }
 	src, count_base, is_obj := cx.src, len(items), cx.doc.nodes[c].kind == .Object
 	if count_base == 0 {
-		if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "reordering empty YAML block container requires reflow", n.base, cx.lo[c]) }
+		if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "reordering empty YAML block container requires reflow", cx.lo[c]) }
 		return emit_yaml_reflow(cx, h, c)
 	}
 	col := column_of(src, items[0].start)
@@ -340,7 +340,7 @@ reorder_block :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []I
 		from, to := lo[k], hi[k]
 		if compact && p == 0 && k != 0 {
 			if yaml_line_start(src, from) != yaml_line_start(src, items[k].start) {
-				if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "member with head comments cannot move onto compact dash line", tape.Node_Index(items[k].value), items[k].start) }
+				if !cx.opts.reflow { return edit.refuse(.Layout_Reflow_Needed, "member with head comments cannot move onto compact dash line", items[k].start) }
 				return emit_yaml_reflow(cx, h, c)
 			}
 			from = items[k].start

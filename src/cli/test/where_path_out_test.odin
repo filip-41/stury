@@ -149,8 +149,8 @@ path_out_unit_formatting_all_dialects :: proc(t: ^testing.T) {
 				key_lo         = lo,
 				key_len        = u32(len(sp.key)),
 				index          = sp.index,
-				same_key_index = sp.same_idx if sp.same_idx > 0 else 1,
-				same_key_total = sp.same_tot if sp.same_tot > 0 else 1,
+				same_key_index = u32(sp.same_idx if sp.same_idx > 0 else 1),
+				same_key_total = u32(sp.same_tot if sp.same_tot > 0 else 1),
 			})
 		}
 		return np

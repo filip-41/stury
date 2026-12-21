@@ -91,22 +91,16 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 	if res.allocator.procedure == nil { res.allocator = allocator }
 	res.documents.allocator, res.texts.allocator = res.allocator, res.allocator
 
-	// Held on the heap: the description returned must not hold the address of a local.
+	budget_local: hook.Memory_Budget
 	budget_at: ^hook.Memory_Budget
 	backing := allocator
 	if limit := res.opts.budget.memory; limit > 0 {
-		b, berr := new(hook.Memory_Budget, allocator)
-		if berr != nil || b == nil { return {}, {}, false, {kind = .No_Memory} }
-		b^ = {backing = allocator, limit = limit}
-		budget_at = b
-		backing = hook.memory_budget(b)
+		budget_local = {backing = allocator, limit = limit}
+		budget_at = &budget_local
+		backing = hook.memory_budget(budget_at)
 	}
-	defer if budget_at != nil { free(budget_at, allocator) }
-
-	noted_at, nerr := new(hook.Refused_Gate, allocator)
-	if nerr != nil || noted_at == nil { return {}, {}, false, {kind = .No_Memory} }
-	defer free(noted_at, allocator)
-	noted_at.backing = backing
+	noted_local := hook.Refused_Gate{backing = backing}
+	noted_at := &noted_local
 	noted := hook.refused_gate(noted_at)
 	d := rules.Description {
 		nodes     = make([dynamic]rules.Node, noted),
@@ -137,18 +131,7 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 
 	base := res.opts.base
 	norm_base := uri_resolve(base, "", r.scratch) if base != "" else ""
-	if _, aerr := append(&r.sources, doc); aerr != nil || r.noted.refused {
-		fail_memory(&r, {}, "")
-		rules.description_destroy(&d)
-		return {}, {}, false, r.err
-	}
-	if _, uerr := append(&r.source_uris, ""); uerr != nil || r.noted.refused {
-		fail_memory(&r, {}, "")
-		rules.description_destroy(&d)
-		return {}, {}, false, r.err
-	}
-	if _, perr := append(&r.source_parent, -1); perr != nil || r.noted.refused {
-		fail_memory(&r, {}, "")
+	if _, ok := push_source(&r, doc, "", -1, ""); !ok {
 		rules.description_destroy(&d)
 		return {}, {}, false, r.err
 	}
@@ -163,10 +146,24 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 		rules.description_destroy(&d)
 		return {}, {}, false, r.err
 	}
-	d.nodes.allocator, d.arrays.allocator, d.objects.allocator, d.texts.allocator = allocator, allocator, allocator, allocator
-	d.anchors.allocator, d.names.allocator, d.bases.allocator, d.allocator = allocator, allocator, allocator, allocator
-	d.roots.allocator, d.owned_values.allocator = allocator, allocator
+	rules.description_set_allocator(&d, allocator)
 	return d, r.root_draft, r.declared_schema, {}
+}
+
+@(private)
+push_source :: proc(r: ^Reader, doc: ^tape.Document, uri: string, parent: int, keyword: string) -> (int, bool) {
+	n := len(r.sources)
+	_, aerr := append(&r.sources, doc)
+	_, uerr := append(&r.source_uris, uri)
+	_, perr := append(&r.source_parent, parent)
+	if aerr != nil || uerr != nil || perr != nil || r.noted.refused {
+		resize(&r.sources, min(len(r.sources), n))
+		resize(&r.source_uris, min(len(r.source_uris), n))
+		resize(&r.source_parent, min(len(r.source_parent), n))
+		fail_memory(r, {}, keyword)
+		return 0, false
+	}
+	return n, true
 }
 
 @(private)
@@ -210,14 +207,21 @@ read_schema :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, steps: ..tape.St
 schema_enter :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, steps: []tape.Step) -> (i: rules.Node_Index, opened: bool) {
 	if r.err.kind != .None { return 0, false }
 	site := Site{sc.source, at}
-	if known, ok := r.memo[site]; ok { return known, false }
+	if known, ok := r.memo[site]; ok {
+		if sc.draft == .D04 && !sc.boolean {
+			if k := r.sources[sc.source].nodes[at].kind; k == .True || k == .False {
+				fail(r, site, "schema", "is a boolean, which draft 4 takes only as additionalProperties and additionalItems")
+			}
+		}
+		return known, false
+	}
 	path := len(r.path)
 	if _, perr := append(&r.path, ..steps); perr != nil {
 		fail_memory(r, site, "")
 		return 0, false
 	}
 	i = rules.Node_Index(len(r.d.nodes))
-	if b := r.res.opts.budget; b.nodes > 0 && len(r.d.nodes) >= int(b.nodes) {
+	if b := r.res.opts.budget; b.nodes > 0 && u64(len(r.d.nodes)) >= u64(b.nodes) {
 		fail_budget(r, site, .Nodes)
 		resize(&r.path, path)
 		return 0, false
@@ -297,7 +301,7 @@ frame_open :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, i: rules.Node_Ind
 	sc := sc
 	sc.boolean = false
 	head := scan_frame_head(doc, at, dups)
-	if head.schema != tape.NO_NODE && is_resource_root(r, sc, at) {
+	if head.schema != tape.NO_NODE && is_resource_root(r, doc, sc, at, head) {
 		uri, text_ok := string_of(r, doc, head.schema)
 		if !text_ok { fail(r, {sc.source, head.schema}, "$schema", "must be a string"); return false }
 		resolved_schema := uri_resolve(sc.base, uri, r.scratch)
@@ -319,13 +323,7 @@ frame_open :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, i: rules.Node_Ind
 		if self_meta {
 			vocab, inferred_draft, why := vocabularies_of(r, doc, vocab_node)
 			if why != "" { fail(r, {sc.source, head.schema}, "$schema", why); return false }
-			if md, ok := meta_draft_of(s_named); ok {
-				sc.draft = md
-			} else if id, has_id := inferred_draft.?; has_id {
-				sc.draft = id
-			} else {
-				sc.draft = r.res.opts.draft.? or_else .D2020_12
-			}
+			sc.draft = pick_meta_draft(r, s_named, inferred_draft)
 			sc.vocab = vocab
 		} else {
 			draft, vocab, why := dialect(r, resolved_schema)
@@ -355,8 +353,8 @@ frame_open :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index, i: rules.Node_Ind
 		if r.err.kind != .None { return false }
 	}
 	r.steps += 1
-	if b := r.res.opts.budget; (b.depth > 0 && len(r.frames) >= int(b.depth)) || (b.steps > 0 && r.steps > b.steps) {
-		fail_budget(r, {sc.source, at}, .Depth if b.depth > 0 && len(r.frames) >= int(b.depth) else .Steps)
+	if b := r.res.opts.budget; (b.depth > 0 && u64(len(r.frames)) >= u64(b.depth)) || (b.steps > 0 && r.steps > b.steps) {
+		fail_budget(r, {sc.source, at}, .Depth if b.depth > 0 && u64(len(r.frames)) >= u64(b.depth) else .Steps)
 		return false
 	}
 	it, p, err := tape.children({doc = doc}, at, r.scratch)
@@ -403,7 +401,7 @@ frame_step :: #force_no_inline proc(r: ^Reader) {
 		sc.boolean = sub.boolean
 		steps := [1]tape.Step{sub.step}
 		i, _ := schema_enter(r, sc, sub.v, steps[:1 if sub.stepped else 0])
-		sub_read(r, &r.frames[at], sub, i)
+		if r.err.kind == .None { sub_read(r, &r.frames[at], sub, i) }
 		return
 	}
 	rd := tape.Reader{doc = r.sources[f.sc.source]}
@@ -561,7 +559,9 @@ finish_blocks :: proc(r: ^Reader, n: ^rules.Node, sh: ^Shape) {
 		}
 	}
 	if len(sh.required) > 0 {
-		names := member_names(sh.members[:], r.scratch)
+		if r.noted.refused { return }
+		names, nerr := member_names(sh.members[:], r.scratch)
+		if nerr != nil || r.noted.refused { return }
 		for req in sh.required {
 			if k := first_named(&names, req); k >= 0 {
 				for ; k >= 0; k = next_named(&names, k) { sh.members[k].required = true }

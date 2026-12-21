@@ -182,24 +182,10 @@ test_utf8_lax_unicode_examples :: proc(t: ^testing.T) {
 @(test)
 test_bom_length :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	Case :: struct {
-		src:  string,
-		want: int,
-	}
-	cases := [?]Case{
-		{"", 0},
-		{"\xEF", 0},
-		{"\xEF\xBB", 0},
-		{"\xEF\xBB\xBE", 0},
-		{"\xEF\xBA\xBF", 0},
-		{"\xEE\xBB\xBF", 0},
-		{"abc", 0},
-		{" \xEF\xBB\xBF", 0},
-		{"\xEF\xBB\xBF", 3},
-		{"\xEF\xBB\xBFhello", 3},
-		{"\xEF\xBB\xBF\xEF\xBB\xBF", 3},
-	}
-	for c in cases {
+	for c in ([?]struct { src: string, want: int }{
+		{"", 0}, {"\xEF", 0}, {"\xEF\xBB", 0}, {"\xEF\xBB\xBE", 0}, {"\xEF\xBA\xBF", 0}, {"\xEE\xBB\xBF", 0},
+		{"abc", 0}, {" \xEF\xBB\xBF", 0}, {"\xEF\xBB\xBF", 3}, {"\xEF\xBB\xBFhello", 3}, {"\xEF\xBB\xBF\xEF\xBB\xBF", 3},
+	}) {
 		testing.expect_value(t, spell.bom_length(transmute([]u8)c.src), c.want)
 	}
 }
@@ -394,4 +380,18 @@ ascii_16_and_text_scan :: proc(t: ^testing.T) {
 		tb, tl := spell.text_scan(raw, 0, u64(len(raw)), true)
 		testing.expectf(t, tb == -1 && tl, "tolerant text_scan(%x): got (%d, %v), want (-1, true)", raw, tb, tl)
 	}
+}
+
+@(test)
+did_you_mean_guards :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	long: [97]u8
+	for &b in long { b = 'a' }
+	ci, cs := 1, 2
+	testing.expect(t, !spell.did_you_mean_better("", "a", "", 200, &ci, &cs))
+	testing.expect(t, !spell.did_you_mean_better(string(long[:]), "a", "", 200, &ci, &cs))
+	testing.expect_value(t, spell.did_you_mean(string(long[:]), []string{"a"}, 200), "")
+	testing.expect_value(t, spell.did_you_mean("ab", []string{"ba"}, 1), "ba")
+	testing.expect_value(t, spell.did_you_mean("Fo", []string{"fo", "Fo"}, 2), "Fo")
+	testing.expect(t, !spell.did_you_mean_better("ab", "xy", "ba", 2, &ci, &cs) && ci == 1 && cs == 2)
 }

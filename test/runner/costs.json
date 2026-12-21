@@ -60,7 +60,6 @@
   "test:src/lang/jsonpath/test/deep(minimal)": 0.5,
   "test:src/lang/sql/test(minimal)": 12.7,
   "test:src/lang/xpath/test(minimal)": 5.6,
-  "test:src/lib/base/bzip2/test(minimal)": 1.1,
   "test:src/lib/base/encoding/test(minimal)": 1.2,
   "test:src/lib/base/kernel/test(minimal)": 1.2,
   "test:src/lib/base/regex/test(minimal)": 10.6,

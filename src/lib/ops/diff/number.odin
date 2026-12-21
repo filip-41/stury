@@ -77,6 +77,17 @@ decode_number_text :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Inde
 	return read_token_text(doc, tk, buf, alloc)
 }
 
+@(private = "file", cold, require_results)
+plain_decimal_node :: proc(doc: ^tape.Document, at: tape.Node_Index, alloc: runtime.Allocator) -> (v: Num_Val, is_plain, ok: bool) #no_bounds_check {
+	form, _ := tape.number_form(doc, at)
+	if form.kind != 0 || (doc.format != nil && .Binary in doc.format.caps) {
+		return {}, false, false
+	}
+	t := doc.nodes[at]
+	v, ok = parse_decimal_val(string(tape.span_bytes(doc, t.lo, t.n)), nil, nil, alloc)
+	return v, true, ok
+}
+
 // Normalizes a `.Float` node by exact decimal text when available, falling back to IEEE `±Inf` / `NaN` or shortest
 // round-trip decimal for binary floats.
 // Invariant: `at` is a valid index in `doc.nodes`.
@@ -85,18 +96,15 @@ node_num_float :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index
 	if math.is_nan(f) {
 		return {kind = .NaN}
 	}
-	form, _ := tape.number_form(doc, at)
-	if form.kind == 0 && (doc.format == nil || .Binary not_in doc.format.caps) {
-		t := doc.nodes[at]
-		s := string(tape.span_bytes(doc, t.lo, t.n))
-		if v, ok := parse_decimal_val(s, nil, nil, alloc); ok {
+	if v, is_plain, ok := plain_decimal_node(doc, at, alloc); is_plain {
+		if ok {
 			return v
 		}
 	} else {
 		buf: [256]u8 = ---
-		if s, owned, ok := decode_number_text(doc, at, buf[:], alloc); ok {
-			if v, dok := parse_decimal_val(s, owned, buf[:], alloc); dok {
-				return v
+		if s, owned, sok := decode_number_text(doc, at, buf[:], alloc); sok {
+			if dv, dok := parse_decimal_val(s, owned, buf[:], alloc); dok {
+				return dv
 			}
 		}
 	}
@@ -119,14 +127,10 @@ node_num_float :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index
 // Invariant: `at` is a valid index in `doc.nodes`.
 @(private = "file", cold, require_results)
 node_num_wide :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index, alloc: runtime.Allocator) -> Num_Val #no_bounds_check {
-	t := doc.nodes[at]
-	form, _ := tape.number_form(doc, at)
-	if form.kind == 0 && (doc.format == nil || .Binary not_in doc.format.caps) {
-		s := string(tape.span_bytes(doc, t.lo, t.n))
-		if v, ok := parse_decimal_val(s, nil, nil, alloc); ok {
-			return v
-		}
+	if v, _, ok := plain_decimal_node(doc, at, alloc); ok {
+		return v
 	}
+	t := doc.nodes[at]
 	buf: [256]u8 = ---
 	s, owned, decoded := decode_number_text(doc, at, buf[:], alloc)
 	if !decoded {
@@ -146,7 +150,7 @@ node_num_wide :: #force_no_inline proc(doc: ^tape.Document, at: tape.Node_Index,
 }
 
 @(private = "file", cold, require_results)
-node_num_from :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Index, n: spell.Number, alloc: runtime.Allocator) -> Num_Val #no_bounds_check {
+node_num_from :: proc(doc: ^tape.Document, at: tape.Node_Index, n: spell.Number, alloc: runtime.Allocator) -> Num_Val #no_bounds_check {
 	switch n.kind {
 	case .Int:
 		return {kind = .Int, i = i64(n.bits)}
@@ -208,10 +212,7 @@ numbers_equal :: proc(d: ^Differ, a, b: tape.Node_Index, $SA, $SB: int) -> bool 
 	}
 	na, _ := tape.node_number(d.docs[SA], a)
 	nb, _ := tape.node_number(d.docs[SB], b)
-	if na.kind == .Int && nb.kind == .Int {
-		return na.bits == nb.bits
-	}
-	if na.kind == .Uint && nb.kind == .Uint {
+	if na.kind == nb.kind && na.kind <= .Uint {
 		return na.bits == nb.bits
 	}
 	if na.kind == .Float && nb.kind == .Float {
@@ -239,7 +240,7 @@ hash_num_val :: #force_inline proc "contextless" (d: ^Differ, v: Num_Val) -> u64
 		d.has_nan = true
 		return spell.mix64(0x7FF8000000000000)
 	case .Raw_Bytes:
-		return hash_bytes(v.raw)
+		return tape.text_hash64(transmute([]u8)v.raw)
 	}
 	return 1
 }
@@ -265,7 +266,7 @@ hash_number :: proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> u64
 	h := u64(1)
 	// Plain decimal floats/exponents bypass `tape.node_number` (which would parse f64 only to discard it and re-parse decimal).
 	sp := doc.nodes[at].spelling
-	if intrinsics.expect(sp != 0, false) && sp & tape.NUMBER_KIND == 0 && sp & (tape.NUMBER_EXP | tape.NUMBER_POINT | (31 << 9)) != 0 && doc.format != nil && .Binary not_in doc.format.caps {
+	if intrinsics.expect(sp != 0, false) && sp & tape.NUMBER_KIND == 0 && sp & (tape.NUMBER_EXP | tape.NUMBER_POINT | tape.NUMBER_FRAC) != 0 && doc.format != nil && .Binary not_in doc.format.caps {
 		if dh, ok := hash_plain_decimal(d, doc, at); ok {
 			h = dh
 			return h if d.opts.seed == 0 else spell.mix64(h ~ d.opts.seed)

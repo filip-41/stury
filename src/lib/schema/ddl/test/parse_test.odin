@@ -106,6 +106,7 @@ test_errors_and_their_places :: proc(t: ^testing.T) {
 	testing.expect_value(t, str.kind, ddl.Error_Kind.Syntax)
 	testing.expect_value(t, str.line, u32(2))
 	testing.expect_value(t, str.col, u32(18))
+	testing.expect_value(t, str.table, "t")
 	ddl.error_destroy(&str)
 
 	// An error names the table it is in, and only that one.
@@ -132,17 +133,33 @@ test_errors_and_their_places :: proc(t: ^testing.T) {
 	testing.expect_value(t, comma.kind, ddl.Error_Kind.Syntax)
 	ddl.error_destroy(&comma)
 
-	// Nesting past `MAX_EXPR_DEPTH` is refused without recursion.
+	// Nesting past depth limit (128) is refused without recursion.
 	b := strings.builder_make()
 	defer strings.builder_destroy(&b)
 	strings.write_string(&b, "CREATE TABLE deep (x INT CHECK (")
-	for _ in 0 ..< ddl.MAX_EXPR_DEPTH + 10 { strings.write_byte(&b, '(') }
+	for _ in 0 ..< 128 + 10 { strings.write_byte(&b, '(') }
 	strings.write_string(&b, "x >= 0")
-	for _ in 0 ..< ddl.MAX_EXPR_DEPTH + 10 { strings.write_byte(&b, ')') }
+	for _ in 0 ..< 128 + 10 { strings.write_byte(&b, ')') }
 	strings.write_string(&b, "));")
 	depth := compile_error(t, strings.to_string(b))
 	testing.expect_value(t, depth.kind, ddl.Error_Kind.Depth_Limit)
 	ddl.error_destroy(&depth)
+
+	// Chained `NOT` across `AND` must not reset the depth counter (C1 DoS bypass).
+	strings.builder_reset(&b)
+	strings.write_string(&b, "CREATE TABLE deep (a INT CHECK (")
+	for _ in 0 ..< 127 { strings.write_string(&b, "NOT ") }
+	strings.write_string(&b, "(a = 1 AND ")
+	for _ in 0 ..< 126 { strings.write_string(&b, "NOT ") }
+	strings.write_string(&b, "(a = 1))));")
+	not_depth := compile_error(t, strings.to_string(b))
+	testing.expect_value(t, not_depth.kind, ddl.Error_Kind.Depth_Limit)
+	ddl.error_destroy(&not_depth)
+
+	// `ESCAPE` reports the bad literal token and specifies single ASCII byte.
+	esc := compile_error(t, "CREATE TABLE t (s TEXT CHECK (s LIKE 'a' ESCAPE 'ab'));")
+	testing.expectf(t, esc.kind == .Syntax && esc.col == 50 && strings.contains(esc.message, "ASCII"), "%v col=%d %q", esc.kind, esc.col, esc.message)
+	ddl.error_destroy(&esc)
 }
 
 @(test)
@@ -150,12 +167,7 @@ test_type_modifiers_and_parameters :: proc(t: ^testing.T) {
 	util.deadline(t)
 
 	// A repeated leading `UNSIGNED` is refused, one is kept.
-	b := strings.builder_make()
-	defer strings.builder_destroy(&b)
-	strings.write_string(&b, "CREATE TABLE t (x ")
-	for _ in 0 ..< 256 { strings.write_string(&b, "UNSIGNED ") }
-	strings.write_string(&b, "INT);")
-	many := compile_error(t, strings.to_string(b))
+	many := compile_error(t, "CREATE TABLE t (x UNSIGNED UNSIGNED INT);")
 	testing.expect_value(t, many.kind, ddl.Error_Kind.Syntax)
 	ddl.error_destroy(&many)
 
@@ -176,11 +188,39 @@ test_type_modifiers_and_parameters :: proc(t: ^testing.T) {
 		"CREATE TABLE t (v VARCHAR(10.5));",
 		"CREATE TABLE t (v VARCHAR(99999999999999999999));",
 		"CREATE TABLE t (v BIT(99999999999999999999));",
+		"CREATE TABLE t (v \"foo\"[3);",
 	}) {
 		err := compile_error(t, sql)
 		testing.expectf(t, err.kind == .Syntax, "%q: %v, want Syntax", sql, err.kind)
 		ddl.error_destroy(&err)
 	}
+
+	// Dialect extensions (C4-C9), nested default literals (G156-F03), loose ALTER TABLE (G304-F02),
+	// and uncompiled-not-syntax CHECKs (C3, C12, C13).
+	ext_c := must_compile(t, `
+	CREATE TABLE ref_t (id INT PRIMARY KEY);
+	CREATE TABLE users (
+		id INT PRIMARY KEY INITIALLY DEFERRED,
+		b INT AS (id * 2) STORED,
+		d1 INT DEFAULT ((1)),
+		d2 INT DEFAULT ((-1)),
+		iv1 INTERVAL DAY TO SECOND,
+		iv2 INTERVAL YEAR(4) TO MONTH,
+		vb VARCHAR(10) BINARY,
+		en ENUM('x', 'y') CHARACTER SET utf8mb4,
+		bi UNSIGNED BIG INT,
+		vc VARYING CHARACTER(255),
+		tz TIMESTAMP(6) WITH LOCAL TIME ZONE,
+		u INT CHECK (u IN (arr[1], 2)) CHECK (CASE WHEN x.end = 1 THEN 1 END > 0) CHECK (u = ANY (ARRAY[1, 2] || ARRAY[3])),
+		LIKE ref_t INCLUDING ALL,
+		KEY USING BTREE (id),
+		FOREIGN KEY (id) REFERENCES ref_t(id) COMMENT 'fk'
+	);
+	ALTER TABLE public.users ALTER COLUMN b SET NOT NULL;`, {table_name = "users"})
+	defer destroy(ext_c)
+	testing.expect_value(t, sql_ext(ext_c).uncompiled_checks, 3)
+	expect_row(t, ext_c, `{"id": 1, "b": 2}`, true)
+	expect_row(t, ext_c, `{"id": 1, "b": null}`, false)
 }
 
 // Token offsets are 32 bits, so a longer text is refused before a byte of it is read.

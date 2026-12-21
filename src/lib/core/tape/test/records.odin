@@ -6,6 +6,15 @@ import "core:testing"
 import "stury:lib/core/tape"
 import testkit "stury:testkit/util"
 
+@(private = "file")
+stub_runner :: proc(threads: int) -> tape.Runner {
+	return {
+		threads = threads,
+		start   = proc(_: rawptr, _: int, _: proc(rawptr), _: rawptr) {},
+		finish  = proc(_: rawptr) {},
+	}
+}
+
 @(test)
 chunk_count_and_parallel_thresholds :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -23,15 +32,19 @@ chunk_count_and_parallel_thresholds :: proc(t: ^testing.T) {
 	testing.expect_value(t, tape.chunk_count(&rneg, 1 << 24), 0)
 	rmin := tape.Runner{threads = min(int)}
 	testing.expect_value(t, tape.chunk_count(&rmin, 1 << 24), 0)
-	r4 := tape.Runner{threads = 4}
+	r4 := stub_runner(4)
 	testing.expect_value(t, tape.chunk_count(&r4, 0), 0)
 	testing.expect_value(t, tape.chunk_count(&r4, -100), 0)
 
+	// Degenerate runner (nil callbacks) must return 0.
+	rdeg := tape.Runner{threads = 4}
+	testing.expect_value(t, tape.chunk_count(&rdeg, 1 << 24), 0)
+
 	// Huge thread count must not overflow signed `int` (on 64-bit or wasm32).
 	unit := max(tape.PARALLEL_FROM / 16, 1)
-	rhuge := tape.Runner{threads = max(int)}
+	rhuge := stub_runner(max(int))
 	testing.expect_value(t, tape.chunk_count(&rhuge, unit * 10), 10)
-	rhalf := tape.Runner{threads = max(int) / 2}
+	rhalf := stub_runner(max(int) / 2)
 	testing.expect_value(t, tape.chunk_count(&rhalf, unit * 7), 7)
 
 	// Normal cap: min((threads + 1) * 4, n / max(PARALLEL_FROM / 16, 1)).
@@ -44,7 +57,7 @@ cut_delim_chunks_boundaries :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	unit := max(tape.PARALLEL_FROM / 16, 1)
-	r := tape.Runner{threads = 3}
+	r := stub_runner(3)
 	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk
 
 	// Empty input, pos >= len(src), len(chunks) < 2, nil/0-thread runner all return 0.
@@ -86,22 +99,21 @@ cut_delim_chunks_boundaries :: proc(t: ^testing.T) {
 		testing.expect_value(t, cs[len(cs) - 1].hi, u64(len(src)))
 	}
 
-	lines_buf := make([dynamic]u8, context.allocator)
-	defer delete(lines_buf)
-	append(&lines_buf, "\xef\xbb\xbf\n") // UTF-8 BOM + leading LF
-	target_len := max(unit * 6, 512)
-	for len(lines_buf) < target_len {
-		append(&lines_buf, "{\"id\":1}\n")
+	repeat_to :: proc(prefix, pat: string, target: int) -> [dynamic]u8 {
+		buf := make([dynamic]u8, context.allocator)
+		append(&buf, prefix)
+		for len(buf) < target { append(&buf, pat) }
+		return buf
 	}
+	target_len := max(unit * 6, 512)
+	lines_buf := repeat_to("\xef\xbb\xbf\n", "{\"id\":1}\n", target_len)
+	defer delete(lines_buf)
 	nc_lines := tape.cut_delim_chunks(lines_buf[:], 3, '\n', &r, chunks[:])
 	verify_chunks(t, lines_buf[:], 3, '\n', chunks[:nc_lines])
 
 	// CRLF lines: cutting at '\n' must never split a '\r\n' pair.
-	crlf_buf := make([dynamic]u8, context.allocator)
+	crlf_buf := repeat_to("", "a,b,c\r\n", target_len)
 	defer delete(crlf_buf)
-	for len(crlf_buf) < target_len {
-		append(&crlf_buf, "a,b,c\r\n")
-	}
 	nc_crlf := tape.cut_delim_chunks(crlf_buf[:], 0, '\n', &r, chunks[:])
 	verify_chunks(t, crlf_buf[:], 0, '\n', chunks[:nc_crlf])
 	for c in chunks[:nc_crlf] {
@@ -110,11 +122,8 @@ cut_delim_chunks_boundaries :: proc(t: ^testing.T) {
 	}
 
 	// RFC 7464 RS (0x1E) framing: every chunk past the first starts immediately after 0x1E.
-	seq_buf := make([dynamic]u8, context.allocator)
+	seq_buf := repeat_to("", "\x1e{\"v\":42}\n", target_len)
 	defer delete(seq_buf)
-	for len(seq_buf) < target_len {
-		append(&seq_buf, "\x1e{\"v\":42}\n")
-	}
 	nc_seq := tape.cut_delim_chunks(seq_buf[:], 0, 0x1e, &r, chunks[:])
 	verify_chunks(t, seq_buf[:], 0, 0x1e, chunks[:nc_seq])
 
@@ -127,14 +136,14 @@ cut_delim_chunks_boundaries :: proc(t: ^testing.T) {
 	for i in 0 ..< len(wide_src) {
 		wide_src[i] = '\n' if (i & 3) == 3 else 'x'
 	}
-	rmany := tape.Runner{threads = 64}
+	rmany := stub_runner(64)
 	nc_wide := tape.cut_delim_chunks(wide_src, 0, '\n', &rmany, wide_chunks)
 	testing.expect(t, nc_wide > tape.MAX_RECORD_CHUNKS && nc_wide <= wide_cap)
 	verify_chunks(t, wide_src, 0, '\n', wide_chunks[:nc_wide])
 
 	// Bounded `limit > 0` sizing path (`record_chunk_count` branch).
 	nc_lim := tape.cut_delim_chunks(lines_buf[:], 3, '\n', &r, chunks[:], limit = 64)
-	testing.expect(t, nc_lim >= 2 && nc_lim <= 2)
+	testing.expect_value(t, nc_lim, 2)
 	verify_chunks(t, lines_buf[:], 3, '\n', chunks[:nc_lim])
 }
 
@@ -149,15 +158,15 @@ record_chunk_count_and_streaming_edges :: proc(t: ^testing.T) {
 	testing.expect_value(t, tape.record_chunk_count(&r0, unit * 100, 0), 0)
 	rneg := tape.Runner{threads = -1}
 	testing.expect_value(t, tape.record_chunk_count(&rneg, unit * 100, 0), 0)
-	r7 := tape.Runner{threads = 7} // workers = 8 -> SMALL_POOL_CHUNKS (6) => 48
+	r7 := stub_runner(7) // workers = 8 -> SMALL_POOL_CHUNKS (6) => 48
 	testing.expect_value(t, tape.record_chunk_count(&r7, 0, 0), 0)
 	testing.expect_value(t, tape.record_chunk_count(&r7, -5, 0), 0)
 	testing.expect_value(t, tape.record_chunk_count(&r7, unit * 100, 0), 48)
-	r8 := tape.Runner{threads = 8} // workers = 9 -> CHUNKS_PER_THREAD (4) => 36
+	r8 := stub_runner(8) // workers = 9 -> CHUNKS_PER_THREAD (4) => 36
 	testing.expect_value(t, tape.record_chunk_count(&r8, unit * 100, 0), 36)
 	testing.expect_value(t, tape.record_chunk_count(&r7, unit * 100, 1), 2)
 	testing.expect_value(t, tape.record_chunk_count(&r7, unit * 100, 160), 5)
-	rhuge := tape.Runner{threads = max(int)}
+	rhuge := stub_runner(max(int))
 	testing.expect_value(t, tape.record_chunk_count(&rhuge, unit * 10, 0), 10)
 
 	// piece_window: nil, overflow, Piece_Gap, and empty final window.
@@ -165,8 +174,7 @@ record_chunk_count_and_streaming_edges :: proc(t: ^testing.T) {
 	testing.expect_value(t, wnil, tape.Error(tape.Bad_Option{"pieces"}))
 	pov := tape.Pieces{from = u64(max(int)), keep = u64(max(int))}
 	_, wov := tape.piece_window(&pov, []u8{1})
-	_, is_exc := wov.(tape.Exceeded)
-	testing.expect(t, is_exc)
+	testing.expect_value(t, wov, tape.Error(tape.Exceeded{at = u64(max(int)), kind = .Memory}))
 	pgap_lo := tape.Pieces{from = 10, keep = 4, at = 8}
 	_, wgap1 := tape.piece_window(&pgap_lo, []u8{1, 2})
 	_, is_gap1 := wgap1.(tape.Piece_Gap)
@@ -228,9 +236,9 @@ record_chunk_count_and_streaming_edges :: proc(t: ^testing.T) {
 	// Stack destroy_records: nil and double-destroy invoke `release` once.
 	rec_rel_calls := 0
 	stack_rec := tape.Records {
-		quarantine = cast(^[dynamic]tape.Bad_Record)(&rec_rel_calls),
+		allocator = {data = &rec_rel_calls},
 		release = proc(r: ^tape.Records) {
-			(^int)(r.quarantine)^ += 1
+			(^int)(r.allocator.data)^ += 1
 		},
 	}
 	tape.destroy_records(nil)
@@ -285,17 +293,12 @@ records_window_end_and_path_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, tape.records_path_refused(nil, .Elements, ok_path[:], {dups = .Refuse}), tape.Error(tape.Bad_Option{"dups"}))
 	testing.expect_value(t, tape.records_path_refused(&ahead_fmt, .Elements, ok_path[:], {dups = .Refuse}), nil)
 
-	// piece_window overflow guard & records nil guards.
-	ovf_p := tape.Pieces{from = u64(max(int)), keep = u64(max(int))}
-	_, werr := tape.piece_window(&ovf_p, []u8{1, 2, 3, 4})
-	testing.expect_value(t, werr, tape.Error(tape.Exceeded{at = u64(max(int)), kind = .Memory}))
 	out: [2]tape.Record
 	testing.expect_value(t, tape.records_validate(nil, out[:]), 0)
-	testing.expect_value(t, tape.records_window(nil, nil), tape.Error(tape.Bad_Option{"pieces"}))
 }
 
 @(test)
-runner_fan_and_fan_each_edges :: proc(t: ^testing.T) {
+runner_fan_each_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	Counter :: struct {
@@ -305,20 +308,11 @@ runner_fan_and_fan_each_edges :: proc(t: ^testing.T) {
 		max_n:  int,
 	}
 	c := Counter{}
-	one :: proc(arg: rawptr) {
-		(^Counter)(arg).calls += 1
-	}
 	each :: proc(arg: rawptr, k: int) {
 		p := (^Counter)(arg)
 		p.calls += 1
 		p.sum += k + 1
 	}
-
-	// nil runner and zero Runner{} run safely on the caller thread.
-	tape.fan(nil, one, &c)
-	zero := tape.Runner{}
-	tape.fan(&zero, one, &c)
-	testing.expect_value(t, c.calls, 2)
 
 	// Mock runner verifies start is skipped for count <= 1 and capped to min(threads, count - 1).
 	mock := tape.Runner {
@@ -494,4 +488,11 @@ record_block_and_bump_allocator_edges :: proc(t: ^testing.T) {
 	testing.expect(t, lazy.outgrown.allocator.procedure == lazy.backing.procedure)
 	tape.record_block_free(&lazy)
 	testing.expect_value(t, len(track.allocation_map), 0)
+
+	// Poisoned `want = max(int)` falls back to exact `size` and clears `want`.
+	sticky := tape.Record_Block{backing = context.allocator, want = max(int)}
+	defer tape.record_block_free(&sticky)
+	salloc := tape.record_block_allocator(&sticky)
+	_, serr := runtime.mem_alloc_non_zeroed(32, 8, salloc)
+	testing.expect(t, serr == nil && sticky.want == 0 && len(sticky.chunk) >= 32)
 }

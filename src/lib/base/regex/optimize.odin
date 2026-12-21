@@ -109,7 +109,7 @@ optimize :: proc(n: ^Node, opt: ^Opt_Node, env: Mml) {
 			opt.len = {1, MBC_MAXLEN}
 			break
 		}
-		bits := n.class.ascii
+		bits := n.class.ascii if n.class.slot != 0 else ascii_bits(n.class)
 		for r in 0 ..< 0x80 {
 			if has_bit(bits[:], r) {
 				add_map_byte(&opt.set, byte(r))
@@ -388,7 +388,7 @@ alt_merge_map :: proc(to, add: ^Opt_Map) {
 	if to.value == 0 {
 		return
 	}
-	if add.value == 0 || to.mm.max < add.mm.min {
+	if add.value == 0 || to.mm.max < add.mm.min || add.mm.max < to.mm.min {
 		to^ = {}
 		return
 	}
@@ -516,119 +516,14 @@ distance_multiply :: proc(d, m: int) -> int {
 	return d * m if d < INFINITE_LEN / m else INFINITE_LEN
 }
 
-// Fast zero-alloc precheck for `plan_reverse`: returns false for start-anchored patterns (`^`/`\A`/`\G`), and
-// returns true only if `root`'s top-level spine has >= 1 non-literal item together with a `>= 2`-byte trailing
-// suffix literal or a `>= 3`-byte interior literal run.
-@(private = "file", require_results)
-has_reverse_candidate :: proc(root: ^Node, called: []bool) -> bool {
-	anchored := false
-	cur := root
-	for cur != nil {
-		#partial switch cur.kind {
-		case .Assert:
-			anchored = cur.assert == .Begin_Buf || cur.assert == .Begin_Line || cur.assert == .Search_Start
-			cur = nil
-		case .Group:
-			if called != nil && called[cur.group] {
-				cur = nil
-			} else {
-				cur = cur.kids[0]
-			}
-		case .Look:
-			cur = cur.kids[0] if cur.look == .Atomic else nil
-		case .Cat:
-			next: ^Node
-			for k in cur.kids {
-				if k.kind != .Empty {
-					next = k
-					break
-				}
-			}
-			cur = next
-		case:
-			cur = nil
-		}
-	}
-	if anchored {
-		return false
-	}
-	has_non_lit := false
-	has_long_lit := false
-	trail_lit := 0
-	walk :: proc(n: ^Node, called: []bool, has_non_lit, has_long_lit: ^bool, trail_lit: ^int) {
-		#partial switch n.kind {
-		case .Empty:
-		case .Assert:
-			if n.assert >= .Fail {
-				has_non_lit^ = true
-				trail_lit^ = 0
-			}
-		case .Char, .Str:
-			if literal(n) {
-				lit_len := len(n.text) if n.kind == .Str else utf8.rune_size(n.r)
-				trail_lit^ += lit_len
-				if trail_lit^ >= 3 {
-					has_long_lit^ = true
-				}
-			} else {
-				has_non_lit^ = true
-				trail_lit^ = 0
-			}
-		case .Group:
-			if called == nil || !called[n.group] {
-				walk(n.kids[0], called, has_non_lit, has_long_lit, trail_lit)
-			} else {
-				has_non_lit^ = true
-				trail_lit^ = 0
-			}
-		case .Look:
-			if n.look == .Atomic {
-				walk(n.kids[0], called, has_non_lit, has_long_lit, trail_lit)
-			} else {
-				has_non_lit^ = true
-				trail_lit^ = 0
-			}
-		case .Cat:
-			for k in n.kids {
-				walk(k, called, has_non_lit, has_long_lit, trail_lit)
-			}
-		case:
-			has_non_lit^ = true
-			trail_lit^ = 0
-		}
-	}
-	walk(root, called, &has_non_lit, &has_long_lit, &trail_lit)
-	return has_non_lit && (trail_lit >= 2 || has_long_lit)
-}
-
-// Plans `ReverseSuffix` or `ReverseInner` when `root` has a mandatory suffix literal or mandatory inner literal run
-// along its top-level spine. Temporary structures use `tmp_alloc`; the returned literal is cloned into `out_alloc`.
+// Plans `ReverseSuffix` when `root` has a mandatory suffix literal along its top-level spine.
+// Temporary structures use `tmp_alloc`; the returned literal is cloned into `out_alloc`.
 @(require_results)
-plan_reverse :: #force_inline proc(
+plan_reverse :: proc(
 	root: ^Node,
 	called: []bool,
 	out_alloc, tmp_alloc: mem.Allocator,
-) -> (
-	kind: Reverse_Kind,
-	lit: string,
-	inner_target: ^Node,
-) {
-	if !has_reverse_candidate(root, called) {
-		return .None, "", nil
-	}
-	return plan_reverse_alloc(root, called, out_alloc, tmp_alloc)
-}
-
-@(private = "file", require_results)
-plan_reverse_alloc :: #force_no_inline proc(
-	root: ^Node,
-	called: []bool,
-	out_alloc, tmp_alloc: mem.Allocator,
-) -> (
-	kind: Reverse_Kind,
-	lit: string,
-	inner_target: ^Node,
-) {
+) -> string {
 	initial: [2048]byte = ---
 	arena: Scratch_Arena
 	scratch_arena_init(&arena, tmp_alloc, block_size = 4096, initial = initial[:])
@@ -641,7 +536,7 @@ plan_reverse_alloc :: #force_no_inline proc(
 		lit_len: int,
 		is_lit:  bool,
 	}
-	node_lit_len :: #force_inline proc "contextless" (n: ^Node) -> int {
+	node_lit_len :: proc "contextless" (n: ^Node) -> int {
 		return len(n.text) if n.kind == .Str else utf8.rune_size(n.r)
 	}
 	write_item :: proc(dst: []byte, off: int, item: Spine_Item) -> int {
@@ -659,52 +554,66 @@ plan_reverse_alloc :: #force_no_inline proc(
 		}
 		return off
 	}
-	collect_spine :: proc(n: ^Node, called: []bool, out: ^[dynamic]Spine_Item) {
+	push_item :: proc(out: ^[dynamic]Spine_Item, item: Spine_Item, tmp_alloc: mem.Allocator, failed: ^bool) {
+		if _, err := append(out, item); err != nil || gate_failed(tmp_alloc) {
+			failed^ = true
+		}
+	}
+	collect_spine :: proc(n: ^Node, called: []bool, out: ^[dynamic]Spine_Item, tmp_alloc: mem.Allocator, anchored, failed: ^bool) {
+		if anchored^ || failed^ {
+			return
+		}
 		#partial switch n.kind {
 		case .Empty:
 		case .Assert:
-			if n.assert >= .Fail {
-				append(out, Spine_Item{})
+			if len(out^) == 0 && (n.assert == .Begin_Buf || n.assert == .Begin_Line || n.assert == .Search_Start) {
+				anchored^ = true
+			} else if n.assert >= .Fail {
+				push_item(out, {}, tmp_alloc, failed)
 			}
 		case .Char, .Str:
 			if literal(n) {
-				append(out, Spine_Item{node = n, lo = -1, lit_len = node_lit_len(n), is_lit = true})
+				push_item(out, {node = n, lo = -1, lit_len = node_lit_len(n), is_lit = true}, tmp_alloc, failed)
 			} else {
-				append(out, Spine_Item{})
+				push_item(out, {}, tmp_alloc, failed)
 			}
 		case .Group:
 			if called == nil || !called[n.group] {
-				collect_spine(n.kids[0], called, out)
+				collect_spine(n.kids[0], called, out, tmp_alloc, anchored, failed)
 			} else {
-				append(out, Spine_Item{})
+				push_item(out, {}, tmp_alloc, failed)
 			}
 		case .Look:
 			if n.look == .Atomic {
-				collect_spine(n.kids[0], called, out)
+				collect_spine(n.kids[0], called, out, tmp_alloc, anchored, failed)
 			} else {
-				append(out, Spine_Item{})
+				push_item(out, {}, tmp_alloc, failed)
 			}
 		case .Cat:
-			for i := 0; i < len(n.kids); {
+			for i := 0; i < len(n.kids) && !anchored^ && !failed^; {
 				if j := literal_run_end(n.kids[:], i); j > i {
 					total := 0
 					for k in n.kids[i:j] {
 						total += node_lit_len(k)
 					}
-					append(out, Spine_Item{node = n, lo = i, hi = j, lit_len = total, is_lit = true})
+					push_item(out, {node = n, lo = i, hi = j, lit_len = total, is_lit = true}, tmp_alloc, failed)
 					i = j
 				} else {
-					collect_spine(n.kids[i], called, out)
+					collect_spine(n.kids[i], called, out, tmp_alloc, anchored, failed)
 					i += 1
 				}
 			}
 		case:
-			append(out, Spine_Item{})
+			push_item(out, {}, tmp_alloc, failed)
 		}
 	}
 
 	spine := make([dynamic]Spine_Item, 0, 16, tmp)
-	collect_spine(root, called, &spine)
+	anchored, failed := false, false
+	collect_spine(root, called, &spine, tmp_alloc, &anchored, &failed)
+	if anchored || failed {
+		return ""
+	}
 
 	// Trailing contiguous literals after a non-literal prefix give a ReverseSuffix candidate.
 	suf_start, suf_len := len(spine), 0
@@ -723,31 +632,8 @@ plan_reverse_alloc :: #force_no_inline proc(
 			for item in spine[suf_start:] {
 				off = write_item(suf, off, item)
 			}
-			return .Suffix, string(suf), nil
-		}
-		return .None, "", nil
-	}
-
-	if len(spine) < 3 {
-		return .None, "", nil
-	}
-	best := -1
-	for i in 1 ..< len(spine) - 1 {
-		item := spine[i]
-		if item.is_lit && item.lit_len >= 3 {
-			if best < 0 || item.lit_len > spine[best].lit_len {
-				best = i
-			}
+			return string(suf)
 		}
 	}
-	if best >= 0 {
-		item := spine[best]
-		inner := make([]byte, item.lit_len, out_alloc)
-		if len(inner) == item.lit_len && !gate_failed(out_alloc) {
-			_ = write_item(inner, 0, item)
-			target := item.node if item.lo < 0 else item.node.kids[item.lo]
-			return .Inner, string(inner), target
-		}
-	}
-	return .None, "", nil
+	return ""
 }

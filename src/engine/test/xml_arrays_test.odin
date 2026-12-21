@@ -389,3 +389,25 @@ schema_expects_array_disjunctions_and_unevaluated_properties :: proc(t: ^testing
 		testing.expect(t, !path_wraps_array(t, d, {"unknown"}))
 	}
 }
+
+@(test)
+css_split_display_valid_and_invalid :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	prov := engine.css_embed_provider()
+	for expr in ([?]string{
+		"a.nav", `div[data-x="a}b"]`, "a.nav json{}", "a.nav  JSON{ }", "div > p text{}", "article html{}",
+		"a.nav attr{href}", "a.nav attr{ data-url } ", `.foo\}`, `div.w-\{10\}`, `[data-x="a{b}"] json{}`, `div.foo\} json{}`,
+	}) {
+		res, err := prov.compile({src = expr, allocator = context.allocator})
+		testing.expectf(t, err.kind == .None, "%q: unexpected err %v", expr, err)
+		if err.kind == .None { prov.destroy(res.handle, context.allocator) } else if err.message_owned { delete(err.message, err.allocator) }
+	}
+	for expr in ([?]string{
+		"json{}", "a.navjson{}", "a json{x}", "a text{x}", "a html{x}", "a attr{}",
+		"a attr{   }", "a attr{a b}", "a unknown{}", "a }", `.foo\\}`, "a {",
+	}) {
+		res, err := prov.compile({src = expr, allocator = context.allocator})
+		testing.expectf(t, err.kind == .Syntax, "%q: expected syntax error, got %v", expr, err)
+		if err.kind == .None { prov.destroy(res.handle, context.allocator) } else if err.message_owned { delete(err.message, err.allocator) }
+	}
+}

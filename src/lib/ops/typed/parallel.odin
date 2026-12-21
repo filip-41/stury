@@ -49,7 +49,7 @@ Probe_Reader :: struct($H: typeid) {
 probe_hook :: #force_inline proc "contextless" (h: ^Probe_Reader($H), s: hook.Regs, t: tape.Token, $number: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number) -> (hook.Regs, hook.Action) {
 	when H == Refusing_Reader {
 		r, a := refusing_hook(&h.inner, s, t, number)
-		if t.kind == .Array && t.role == .Value && a == .Next && !h.done && h.passing == 0 && !h.value && probe_hit(h, t) {
+		if t.kind == .Array && t.role == .Value && a == .Next && h.skip.mode == .None && probe_hit(h, t) {
 			return r, .Stop
 		}
 		return r, a
@@ -100,7 +100,7 @@ Part_Result :: struct {
 
 @(private = "file")
 parallel_common_ready :: proc(target: rawptr, format: ^tape.Format, opts: tape.Options, caller: runtime.Allocator) -> (dups: tape.Duplicates, class: Alloc_Class, ok: bool) {
-	if target == nil || opts.runner == nil || opts.runner.threads <= 0 || opts.pieces != nil || opts.budget.steps != 0 || tape.options_refused(format, opts) != nil {
+	if _, rok := tape.runner_ready(opts.runner); !rok || target == nil || opts.pieces != nil || opts.budget.steps != 0 || tape.options_refused(format, opts) != nil {
 		return
 	}
 	dups = format.dups if opts.dups == .Default else opts.dups
@@ -122,6 +122,7 @@ parallel_prepare :: proc(
 	opts: tape.Options,
 	uopts: Unmarshal_Options,
 	caller: runtime.Allocator,
+	scratch: runtime.Allocator,
 	made_buf: ^Plan,
 ) -> (plan: ^Plan, dups: tape.Duplicates, class: Alloc_Class, made, ok: bool) {
 	if dups, class, ok = parallel_common_ready(target, format, opts, caller); !ok {
@@ -130,7 +131,7 @@ parallel_prepare :: proc(
 	ok = false
 	plan = uopts.plan
 	if plan == nil {
-		if perr := make_temp_plan(T, tag, caller, made_buf); perr != nil {
+		if perr := make_temp_plan(T, tag, scratch, made_buf); perr != nil {
 			return
 		}
 		plan = made_buf
@@ -198,8 +199,13 @@ read_parallel_list :: proc(
 	if len(parts) < 2 || len(parts) > MAX_PARALLEL_PARTS {
 		return false
 	}
+	if uopts.plan != nil && !plan_matches(uopts.plan, T, tag) {
+		return false
+	}
+	pool: Block_Pool
+	block_pool_init(&pool, caller, opts, initial_held)
 	made_buf: Plan
-	plan, dups, class, made, prep_ok := parallel_prepare(target, T, format, tag, opts, uopts, caller, &made_buf)
+	plan, dups, class, made, prep_ok := parallel_prepare(target, T, format, tag, opts, uopts, caller, pool.scratch, &made_buf)
 	if !prep_ok {
 		return false
 	}
@@ -210,8 +216,6 @@ read_parallel_list :: proc(
 	if root_rec.kind != .Slice && root_rec.kind != .Dynamic {
 		return false
 	}
-	pool: Block_Pool
-	block_pool_init(&pool, caller, opts, initial_held)
 	list := Parallel_List{owner = root_rec, dest = uintptr(target), depth = 1}
 	return parallel_list_workers(src, format, rules, plan, list, parts, dups, uopts, opts, caller, class, &pool, made, H, walk_part, data)
 }
@@ -221,6 +225,7 @@ read_parallel_list :: proc(
 // via `$split_list`, parses whole elements in parallel, gathers into the exact target slice, and walks the suffix
 // serially via `$walk_suffix`. Any failure restores `target` cleanly and returns false so the caller reruns serially
 // with exact error, path, and budget semantics.
+// Invariant: parent containers above `found` must not be positional structs (`POSITION_BLOCK`).
 @(require_results)
 read_parallel_spine :: proc(
 	src: []u8,
@@ -243,16 +248,19 @@ read_parallel_spine :: proc(
 	if len(src) < tape.PARALLEL_FROM {
 		return false
 	}
+	if uopts.plan != nil && !plan_matches(uopts.plan, T, tag) {
+		return false
+	}
+	pool: Block_Pool
+	block_pool_init(&pool, caller, opts)
 	made_buf: Plan
-	plan, dups, class, made, prep_ok := parallel_prepare(target, T, format, tag, opts, uopts, caller, &made_buf)
+	plan, dups, class, made, prep_ok := parallel_prepare(target, T, format, tag, opts, uopts, caller, pool.scratch, &made_buf)
 	if !prep_ok {
 		return false
 	}
 	defer if made {
 		destroy_temp_plan(plan)
 	}
-	pool: Block_Pool
-	block_pool_init(&pool, caller, opts)
 	scratch_backing := hook.scratch_backing(opts, caller)
 	// In `.Direct` mode `caller` is the unbudgeted runtime heap, so rollback cannot OOM partway under tight `opts.scratch`.
 	undo_scratch := caller if class == .Direct else scratch_backing
@@ -264,7 +272,7 @@ read_parallel_spine :: proc(
 	ctx := context
 	ctx.allocator = prefix_alloc
 	probe: Probe_Reader(H)
-	init_reader(&probe.inner, src, format, plan, flags, uopts.borrow_strings, uopts.path, target, prefix_alloc, caller, scratch, &ctx, frames[:])
+	init_reader(&probe.inner, src, format, plan, flags, uopts.borrow_strings, uopts.path, target, prefix_alloc, caller, scratch, &ctx, frames[:], opts.seed)
 	when H == Text_Reader {
 		memo: hook.Expected_Memo = ---
 		probe.expected = &memo
@@ -279,13 +287,17 @@ read_parallel_spine :: proc(
 	}
 	defer cleanup_reader(&probe.inner, len(before_buf))
 	when H == Refusing_Reader {
-		defer refusing_free(&probe.inner)
+		defer hook.open_keys_destroy(&probe.inner.keys)
 	}
 	abort :: proc(h: ^Reader, regs: hook.Regs, target: rawptr, undo_scratch: runtime.Allocator, settle: bool) -> bool {
 		if settle && .Dead not_in h.flags {
 			settle_open(h, regs, h.sp)
 		}
-		undo_target(h, target, undo_scratch)
+		// Use unbudgeted `undo_scratch` so rollback succeeds even after `pool.limit` has been exhausted.
+		saved := h.scratch
+		h.scratch = undo_scratch
+		defer h.scratch = saved
+		_ = reset(h, (^Record)(uintptr(h.plan.root) - size_of(Record)), uintptr(target), true)
 		return false
 	}
 	regs := hook.Regs{NO_LIMIT, u64(uintptr(plan.root)), u64(uintptr(target))}
@@ -337,12 +349,9 @@ read_parallel_spine :: proc(
 	when H == Refusing_Reader {
 		hook.open_keys_close(&probe.keys)
 	}
-	// Collect the container kinds of the still-open parent frames for the suffix walk.
+	// Collect container kinds of still-open parent frames (`n_opens <= SPINE_OPENS` by `probe.max_depth`).
 	opens_buf: [SPINE_OPENS]tape.Kind
 	n_opens := probe.sp - 1
-	if n_opens > len(opens_buf) {
-		return abort(&probe.inner, regs, target, undo_scratch, true)
-	}
 	for i in 0 ..< n_opens {
 		owner := frame_owner(&probe.frames[i + 1])
 		opens_buf[i] = .Object if (owner.kind == .Struct || owner.kind == .Required || owner.kind == .Map) else .Array
@@ -382,9 +391,9 @@ parallel_list_workers :: proc(
 	data: rawptr,
 ) -> bool {
 	n_parts := len(parts)
-	elem_meta := &plan.meta[list.owner.meta]
-	elem_size := int(elem_meta.size)
-	elem_align := max(int(elem_meta.align), 1)
+	list_meta := &plan.meta[list.owner.meta]
+	elem_size := int(list_meta.size)
+	elem_align := max(int(list_meta.align), 1)
 	scratch := pool.scratch
 	outs: [MAX_PARALLEL_PARTS]Worker_Out = ---
 	intrinsics.mem_zero(&outs[0], n_parts * size_of(Worker_Out))
@@ -403,6 +412,7 @@ parallel_list_workers :: proc(
 		scratch:   runtime.Allocator,
 		class:     Alloc_Class,
 		pool:      ^Block_Pool,
+		seed:      u64,
 		data:      rawptr,
 	}
 	worker :: proc(arg: rawptr, k: int) {
@@ -419,11 +429,8 @@ parallel_list_workers :: proc(
 		frames: [FRAME_ROOM]Frame = ---
 		ctx := context
 		ctx.allocator = alloc
-		hk_buf: [size_of(H) / size_of(u64)]u64 = ---
-		#assert(size_of(hk_buf) == size_of(H))
-		#assert(align_of(H) <= align_of(u64))
-		hk := (^H)(&hk_buf[0])
-		init_reader(hk, j.src, j.format, j.plan, j.flags, j.borrow, nil, nil, alloc, j.caller, j.scratch, &ctx, frames[:])
+		hk: H = ---
+		init_reader(&hk, j.src, j.format, j.plan, j.flags, j.borrow, nil, nil, alloc, j.caller, j.scratch, &ctx, frames[:], j.seed)
 		when H == Text_Reader {
 			memo: hook.Expected_Memo = ---
 			hk.expected = &memo
@@ -445,10 +452,10 @@ parallel_list_workers :: proc(
 		}
 		hk.sp = 2
 		regs := hook.Regs{0, u64(uintptr(worker_owner.first)), 0}
-		res := walk_part(k, p, hk, &regs, j.data)
+		res := walk_part(k, p, &hk, &regs, j.data)
 		err := res.err
 		when H == Refusing_Reader {
-			err = refusing_end(hk, err, j.rules)
+			err = refusing_end(&hk, err, j.rules)
 		}
 		if err == nil {
 			err = hk.err
@@ -475,6 +482,7 @@ parallel_list_workers :: proc(
 		scratch = scratch,
 		class   = class,
 		pool    = pool,
+		seed    = opts.seed,
 		data    = data,
 	}
 	tape.fan_each(opts.runner, n_parts, worker, &job)
@@ -506,14 +514,10 @@ parallel_list_workers :: proc(
 		} else {
 			need = total * elem_size
 			aerr: runtime.Allocator_Error
-			if class == .Blocks {
-				final_bytes, aerr = runtime.mem_alloc_non_zeroed(need, elem_align, pool.backing)
-			} else {
-				final_bytes, aerr = runtime.mem_alloc_non_zeroed(need, elem_align, caller)
-			}
+			final_bytes, aerr = runtime.mem_alloc_non_zeroed(need, elem_align, pool.backing)
 			if aerr != nil || len(final_bytes) < need {
-				if class != .Blocks && raw_data(final_bytes) != nil {
-					runtime.mem_free_with_size(raw_data(final_bytes), len(final_bytes), caller)
+				if raw_data(final_bytes) != nil {
+					runtime.mem_free_with_size(raw_data(final_bytes), len(final_bytes), pool.backing)
 				}
 				ok = false
 			} else {
@@ -525,8 +529,8 @@ parallel_list_workers :: proc(
 		// Release every element allocated on the heap in `.Direct` mode so nothing leaks before serial retry.
 		// `.Direct` only runs with `caller == runtime.heap_allocator()` and `opts.budget.memory == 0`, so using
 		// `caller` for `rel.scratch` avoids partial `release` failure (and retry double-free) under tight `opts.scratch`.
-		if class == .Direct && .Frees in elem_meta.flags {
-			elem_rec := element_of(list.owner)
+		elem_rec := element_of(list.owner)
+		if class == .Direct && .Frees in plan.meta[elem_rec.meta].flags {
 			ctx := context
 			ctx.allocator = caller
 			rel := Reader {
@@ -575,17 +579,4 @@ parallel_list_workers :: proc(
 	}
 	write_list(list.dest, list.owner.kind, final_data, total, total, caller)
 	return true
-}
-
-// Restores `target` to its exact pre-read bytes from `h.before` and `h.held`, releasing anything allocated into it.
-// Uses unbudgeted `undo_scratch` when supplied so rollback succeeds even after `pool.limit` has been exhausted.
-@(private = "file")
-undo_target :: proc(h: ^Reader, target: rawptr, undo_scratch := runtime.Allocator{}) {
-	saved := h.scratch
-	if undo_scratch.procedure != nil {
-		h.scratch = undo_scratch
-	}
-	defer h.scratch = saved
-	root_rec := (^Record)(uintptr(h.plan.root) - size_of(Record))
-	_ = reset(h, root_rec, uintptr(target), true)
 }

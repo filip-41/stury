@@ -99,30 +99,20 @@ columnar_format_decimals :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	buf: [256]u8
 
-	// Zero with negative, zero, and positive scale (never "-0" or "000").
-	n, ok := spell.format_decimal_i64(0, -3, buf[:])
-	testing.expect(t, ok && string(buf[:n]) == "0")
-	n, ok = spell.format_decimal_i64(0, 0, buf[:])
-	testing.expect(t, ok && string(buf[:n]) == "0")
-	n, ok = spell.format_decimal_i64(0, 2, buf[:])
-	testing.expect(t, ok && string(buf[:n]) == "0.00")
-
-	// Signed i64 values including min(i64) and max(i64).
-	n, ok = spell.format_decimal_i64(12345, 2, buf[:])
-	testing.expect(t, ok && string(buf[:n]) == "123.45")
-	n, ok = spell.format_decimal_i64(-42, 4, buf[:])
-	testing.expect(t, ok && string(buf[:n]) == "-0.0042")
-	n, ok = spell.format_decimal_i64(-7, -3, buf[:])
-	testing.expect(t, ok && string(buf[:n]) == "-7000")
-	n, ok = spell.format_decimal_i64(min(i64), 0, buf[:])
-	testing.expect(t, ok && string(buf[:n]) == "-9223372036854775808")
-	n, ok = spell.format_decimal_i64(max(i64), 0, buf[:])
-	testing.expect(t, ok && string(buf[:n]) == "9223372036854775807")
+	// Zero and signed i64 values including min(i64) and max(i64).
+	for c in ([]struct{val: i64, scale: i32, want: string}{
+		{0, -3, "0"}, {0, 0, "0"}, {0, 2, "0.00"},
+		{12345, 2, "123.45"}, {-42, 4, "-0.0042"}, {-7, -3, "-7000"},
+		{min(i64), 0, "-9223372036854775808"}, {max(i64), 0, "9223372036854775807"},
+	}) {
+		n, ok := spell.format_decimal_i64(c.val, c.scale, buf[:])
+		testing.expect(t, ok && string(buf[:n]) == c.want)
+	}
 
 	// 128-bit LE extremes and chunk boundaries (10^18 + 7, 10^36 + 5).
 	min_i128_le: [16]u8
 	min_i128_le[15] = 0x80
-	n, ok = spell.format_decimal_bytes(min_i128_le[:], 0, false, buf[:])
+	n, ok := spell.format_decimal_bytes(min_i128_le[:], 0, false, buf[:])
 	testing.expect_value(t, string(buf[:n]), "-170141183460469231731687303715884105728")
 	testing.expect(t, ok)
 

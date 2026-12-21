@@ -32,6 +32,8 @@ FORMAT_CODECS = {
     "formats/dotenv": "lib/codec/config",
     "formats/ini": "lib/codec/config",
     "formats/hcl": "lib/codec/config",
+    "formats/toml": "lib/codec/config",
+    "formats/yaml": "lib/codec/config",
 }
 QUERY_FRONTENDS = {"lang/jq", "lang/jsonpath", "lang/sql", "lang/xpath", "lang/sq"}
 RENDER = "render"
@@ -46,6 +48,7 @@ CLI_ALLOWED_LIB = {
     "lib/base/sort",
     "lib/base/spell",
     "lib/core/tape",
+    "lib/codec/markup",
     "lib/query",
     "lib/schema/schema",
     "lib/schema/ddl",
@@ -63,8 +66,7 @@ ROUTE_FMT_ID_RE = re.compile(r"\bentry\.(?:id|family)\b")
 ROUTE_LANG_RE = re.compile(r"\b(?:jq|jsonpath|sql|xpath|sq)\b", re.IGNORECASE)
 ALLOWED_LIBRARY_GLOBALS = frozenset({
     ("lib/base/kernel/tier_amd64.odin", "cached_tier"),
-    ("lib/core/tape/reserve_unix.odin", "cached_page_size"),
-    ("lib/core/tape/reserve_windows.odin", "cached_page_size"),
+    ("lib/core/tape/document.odin", "cached_page_size"),
 })
 
 
@@ -114,11 +116,13 @@ def _allowed(src: str, dst: str) -> bool:
     if s < len(LAYERS):
         if s == 0:
             return d == 0
-        # Keep Layer 1 (`lib/core/*`) acyclic: `tape` depends only on `lib/base/*`; `hook` and `docbuf` may add `tape`.
+        # Keep Layer 1 (`lib/core/*`) acyclic: `tape` depends only on `lib/base/*`; `hook`/`docbuf` add `tape`; `bstury` adds `docbuf`.
         if src == "lib/core/tape":
             return d == 0
-        if src in ("lib/core/hook", "lib/core/docbuf", "lib/core/bstury"):
+        if src in ("lib/core/hook", "lib/core/docbuf"):
             return d == 0 or dst == "lib/core/tape"
+        if src == "lib/core/bstury":
+            return d == 0 or dst in ("lib/core/tape", "lib/core/docbuf")
         # `lib/ops/*` packages are independent consumers of core; never depend on sibling ops.
         return d < s or (d == s and LAYERS[s] != "lib/ops")
     if is_codec(src):

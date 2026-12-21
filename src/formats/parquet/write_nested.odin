@@ -17,7 +17,28 @@ PARQUET_NESTED_INFER_CFG :: ops_write.Columnar_Infer_Config{
 	depth_refusal          = .Malformed,
 	nested_struct_nullable = false,
 	check_time_utc         = true,
-	allow_nested           = true,
+	nested                 = .Allow,
+}
+
+// Marks any struct child that appeared in fewer than `parent.non_null_count` instances as nullable (iterative).
+@(private = "file", require_results)
+columnar_finalize_nullability :: proc(root: ^ops_write.Columnar_Node, work: ^[dynamic]^ops_write.Columnar_Node) -> runtime.Allocator_Error {
+	clear(work)
+	append(work, root) or_return
+	for len(work^) > 0 {
+		n := pop(work)
+		if n.kind == .Struct {
+			for c in n.children {
+				if c.occ_count < n.non_null_count {
+					c.nullable = true
+				}
+				append(work, c) or_return
+			}
+		} else if n.kind == .List && n.elem != nil {
+			append(work, n.elem) or_return
+		}
+	}
+	return nil
 }
 
 @(private = "file", require_results)
@@ -182,10 +203,7 @@ infer_nested_parquet_schema :: proc(
 	row_vals := make([dynamic]tape.Node_Index, a)
 	defer delete(row_vals)
 	infer_stack := make([dynamic]ops_write.Columnar_Infer_Frame, 0, 16, a) or_return
-	defer {
-		for &fr in infer_stack { tape.destroy_children(&fr.iter) }
-		delete(infer_stack)
-	}
+	defer delete(infer_stack)
 
 	rows_seen, visit_seq: u64
 	_ = ops_write.columnar_infer_object_rows(
@@ -196,7 +214,7 @@ infer_nested_parquet_schema :: proc(
 	work := make([dynamic]^ops_write.Columnar_Node, 0, 16, a) or_return
 	defer delete(work)
 
-	ops_write.columnar_finalize_nullability(&root, &work) or_return
+	columnar_finalize_nullability(&root, &work) or_return
 	if sort_keys && len(root.children) > 0 {
 		ops_write.columnar_sort_tree(&root, &work) or_return
 	}

@@ -6,6 +6,7 @@ import "core:simd"
 import "core:simd/arm"
 
 // Caller guarantees 64 readable bytes at `p`.
+@(require_results)
 load :: #force_inline proc "contextless" (p: [^]u8) -> Block {
 	return {
 		load16(p),
@@ -16,12 +17,14 @@ load :: #force_inline proc "contextless" (p: [^]u8) -> Block {
 }
 
 // `m` lanes must be 0x00 or 0xFF.
+@(require_results)
 pack :: #force_inline proc "contextless" (m: Block) -> u64 {
 	s := fold(m)
 	return (transmute([2]u64)addp(s, s))[0]
 }
 
 // Packs 2..4 mask blocks, sharing the final addp across pairs.
+@(require_results)
 pack_n :: #force_inline proc "contextless" (m: [$N]Block) -> (r: [N]u64) where 2 <= N, N <= 4 {
 	ab := transmute([2]u64)addp(fold(m[0]), fold(m[1]))
 	r[0], r[1] = ab[0], ab[1]
@@ -46,10 +49,12 @@ fold :: #force_inline proc "contextless" (m: Block) -> V {
 	)
 }
 
+@(require_results)
 all_zero :: #force_inline proc "contextless" (v: #simd[$N]u8) -> bool {
 	return simd.reduce_max(v) == 0
 }
 
+@(require_results)
 is_ascii16 :: #force_inline proc "contextless" (v: V) -> bool {
 	return simd.reduce_max(v) < 0x80
 }
@@ -61,17 +66,18 @@ narrow16 :: #force_inline proc "contextless" (m: V) -> u64 {
 }
 
 // First set lane in 0x00/0xFF mask `m`, or 16 if none.
+@(require_results)
 first_lane16 :: #force_inline proc "contextless" (m: V) -> u64 {
 	return u64(intrinsics.count_trailing_zeros(narrow16(m))) >> 2
 }
 
 // Last set lane in 0x00/0xFF mask `m`; caller guarantees at least one lane is set.
-@(private)
+@(private, require_results)
 last_lane16 :: #force_inline proc "contextless" (m: V) -> u64 {
 	return (63 - u64(intrinsics.count_leading_zeros(narrow16(m)))) >> 2
 }
 
-@(private)
+@(private, require_results)
 pack16 :: #force_inline proc "contextless" (m: V) -> u16 {
 	v := simd.min(m, BIT_WEIGHTS)
 	a := addp(v, v)
@@ -88,7 +94,7 @@ foreign _ {
 
 // Only called when `PMULL` is true. Non-#force_inline so Odin accepts the feature boundary;
 // callers carrying `FEATURES[.Base]` inline `pmull` at `-o:speed`.
-@(private, enable_target_feature = PMULL_FEATURES)
+@(private, require_results, enable_target_feature = PMULL_FEATURES)
 pmull_prefix_xor :: proc "contextless" (x: u64) -> u64 {
 	return u64(arm.vmull_p64(x, ~u64(0)))
 }

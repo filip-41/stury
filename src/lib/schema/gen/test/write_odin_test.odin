@@ -271,7 +271,7 @@ odin_pointer_defaults_names_node_number_text_f64 :: proc(t: ^testing.T) {
 	}
 	{
 		reg: model.Registry
-		defer model.registry_destroy(&reg)
+		defer model.destroy(&reg)
 		ferr := model.register_factory(&reg, Node_Obj, "next", proc(a: runtime.Allocator) -> ^Node_Item {
 			p, _ := new_clone(Node_Item(string("leaf")), a)
 			return p
@@ -313,7 +313,7 @@ odin_fragment_tokens_rebuild_the_schema :: proc(t: ^testing.T) {
 	defer delete(src)
 	expect_contains(t, src, "Root :: distinct i64")
 	reg: model.Registry
-	defer model.registry_destroy(&reg)
+	defer model.destroy(&reg)
 	if !fragment_registered(t, &reg, Nonzero, src, "Root") { return }
 	m, cerr := model.compile(&reg, Nonzero)
 	testing.expect_value(t, cerr, nil)
@@ -331,7 +331,7 @@ odin_fragment_tokens_rebuild_the_schema :: proc(t: ^testing.T) {
 odin_register_fragment_keeps_the_error :: proc(t: ^testing.T) {
 	util.deadline(t)
 	reg: model.Registry
-	defer model.registry_destroy(&reg)
+	defer model.destroy(&reg)
 	unfinished := []model.Fragment_Token{{.Object, ""}, {.Key, "not"}}
 	err := model.register_fragment(&reg, Nonzero, unfinished)
 	me, is_model := err.(model.Model_Error)
@@ -369,9 +369,10 @@ odin_tags_read_under_the_default_key :: proc(t: ^testing.T) {
 	testing.expect_value(t, cerr, nil)
 	defer model.destroy(&m)
 	v: Tagged
-	lerr := model.load_via_build(model.model_view(&m), transmute([]u8)string(`{"userName": "ab", "other": 7}`), &mock.FMT, rawptr(&v), nil, {}, tape.Options{}, context.allocator, proc(src: []u8, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
-		return mock.build_text(string(src), nil, opts, a)
-	})
+	doc, derr := mock.build_text(`{"userName": "ab", "other": 7}`)
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy(&doc)
+	lerr := model.load_document(&m, &doc, &v)
 	defer model.free_value(&v, type_info_of(Tagged), context.allocator)
 	testing.expectf(t, lerr == nil && v.user_name == "ab" && v.extra["other"] == 7, "%v %v", lerr, v)
 }
@@ -431,7 +432,7 @@ odin_fragment_asserts_formats_as_the_schema_does :: proc(t: ^testing.T) {
 		defer delete(src)
 		expect_contains(t, src, "e: Root_E `model:\"format=ipv4\"`,")
 		reg: model.Registry
-		defer model.registry_destroy(&reg)
+		defer model.destroy(&reg)
 		if !fragment_registered(t, &reg, Asserted, src, "Root_E") { continue }
 		m, cerr := model.compile(&reg, Asserted)
 		testing.expect_value(t, cerr, nil)
@@ -643,24 +644,27 @@ odin_names_node_ecma_hyphen_escape :: proc(t: ^testing.T) {
 	testing.expect(t, !strings.contains(src, `\-`))
 
 	reg: model.Registry
-	defer model.registry_destroy(&reg)
+	defer model.destroy(&reg)
 	if !fragment_registered(t, &reg, Hyphen_Obj, src, "Root") { return }
 	m, cerr := model.compile(&reg, Hyphen_Obj)
 	testing.expect_value(t, cerr, nil)
 	defer model.destroy(&m)
 
-	build_mock :: proc(src: []u8, opts: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
-		return mock.build_text(string(src), nil, opts, a)
-	}
+	ok_doc, ok_derr := mock.build_text(`{"user-id": "u1", "x-tag": "v"}`)
+	testing.expect_value(t, ok_derr, nil)
+	defer tape.destroy(&ok_doc)
 	ok_val: Hyphen_Obj
 	defer model.free_value(&ok_val, type_info_of(Hyphen_Obj), context.allocator)
-	lerr := model.load_via_build(model.model_view(&m), transmute([]u8)string(`{"user-id": "u1", "x-tag": "v"}`), &mock.FMT, rawptr(&ok_val), nil, {}, tape.Options{}, context.allocator, build_mock)
+	lerr := model.load_document(&m, &ok_doc, &ok_val)
 	testing.expectf(t, lerr == nil, "valid hyphenated object failed: %v", lerr)
 	model.error_destroy(lerr)
 
+	bad_doc, bad_derr := mock.build_text(`{"other": "v"}`)
+	testing.expect_value(t, bad_derr, nil)
+	defer tape.destroy(&bad_doc)
 	bad_val: Hyphen_Obj
 	defer model.free_value(&bad_val, type_info_of(Hyphen_Obj), context.allocator)
-	berr := model.load_via_build(model.model_view(&m), transmute([]u8)string(`{"other": "v"}`), &mock.FMT, rawptr(&bad_val), nil, {}, tape.Options{}, context.allocator, build_mock)
+	berr := model.load_document(&m, &bad_doc, &bad_val)
 	testing.expectf(t, berr != nil, "disallowed extra key passed")
 	model.error_destroy(berr)
 }
@@ -739,7 +743,7 @@ odin_whitespace_pattern_uses_fragment :: proc(t: ^testing.T) {
 	testing.expect(t, !strings.contains(src, `pattern= a `))
 
 	reg: model.Registry
-	defer model.registry_destroy(&reg)
+	defer model.destroy(&reg)
 	if !fragment_registered(t, &reg, Ws_Pattern, src, "Root") { return }
 	m, cerr := model.compile(&reg, Ws_Pattern)
 	testing.expect_value(t, cerr, nil)

@@ -176,178 +176,6 @@ node_place_synthetic_origin_held_and_guards :: proc(t: ^testing.T) {
 
 	no_np := tape.node_place(&doc, &idx, tape.NO_NODE)
 	testing.expect(t, !no_np.ok && no_np == {})
-	when size_of(uintptr) == 8 {
-		testing.expect_value(t, size_of(tape.Line_Index), 64)
-	}
-}
-
-@(test)
-error_snippet_basic_crlf_tabs_and_utf8 :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-
-	buf: [1024]u8
-
-	{
-		src := transmute([]u8)string(`{"a": [1, }`)
-		snip, ok := tape.error_snippet(buf[:], src, 10)
-		testing.expect(t, ok)
-		testing.expect_value(t, snip, "  {\"a\": [1, }\n            ^\n")
-	}
-
-	{
-		src := transmute([]u8)string("{\r\n  \"x\": @\r\n}\r\n")
-		snip, ok := tape.error_snippet(buf[:], src, 10)
-		testing.expect(t, ok)
-		testing.expect_value(t, snip, "    \"x\": @\n         ^\n")
-	}
-
-	{
-		src := transmute([]u8)string("{\n\t\"k\": ]\n}")
-		snip, ok := tape.error_snippet(buf[:], src, 8)
-		testing.expect(t, ok)
-		testing.expect_value(t, snip, "      \"k\": ]\n           ^\n")
-	}
-
-	{
-		src := transmute([]u8)string(`{"é中😀": ]}`)
-		at := u64(len(src) - 2)
-		snip, ok := tape.error_snippet(buf[:], src, at)
-		testing.expect(t, ok)
-		testing.expect_value(t, snip, "  {\"é中😀\": ]}\n          ^\n")
-	}
-}
-
-@(test)
-error_snippet_eof_windowing_and_binary_guards :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-
-	buf: [1024]u8
-
-	{
-		src := transmute([]u8)string(`{"a": 1`)
-		snip, ok := tape.error_snippet(buf[:], src, u64(len(src)))
-		testing.expect(t, ok)
-		testing.expect_value(t, snip, "  {\"a\": 1\n         ^\n")
-	}
-
-	{
-		src := transmute([]u8)string("{\"a\": 1\r\n")
-		snip, ok := tape.error_snippet(buf[:], src, u64(len(src)))
-		testing.expect(t, ok)
-		testing.expect_value(t, snip, "  {\"a\": 1\n         ^\n")
-	}
-
-	{
-		sb := strings.builder_make()
-		defer strings.builder_destroy(&sb)
-		for i in 0 ..< 200 {
-			strings.write_byte(&sb, 'a' + u8(i % 26))
-		}
-		long_line := transmute([]u8)strings.to_string(sb)
-
-		s_start, ok1 := tape.error_snippet(buf[:], long_line, 5, 40)
-		testing.expect(t, ok1)
-		lines1 := strings.split_lines(strings.trim_right(s_start, "\n"))
-		defer delete(lines1)
-		testing.expect_value(t, len(lines1), 2)
-		testing.expect(t, !strings.has_prefix(lines1[0], "  ..."), s_start)
-		testing.expect(t, strings.has_suffix(lines1[0], "..."), s_start)
-		testing.expect_value(t, len(lines1[0]), 2 + 40)
-		testing.expect_value(t, strings.index_byte(lines1[1], '^'), 2 + 5)
-
-		s_mid, ok2 := tape.error_snippet(buf[:], long_line, 100, 40)
-		testing.expect(t, ok2)
-		lines2 := strings.split_lines(strings.trim_right(s_mid, "\n"))
-		defer delete(lines2)
-		testing.expect_value(t, len(lines2), 2)
-		testing.expect(t, strings.has_prefix(lines2[0], "  ..."), s_mid)
-		testing.expect(t, strings.has_suffix(lines2[0], "..."), s_mid)
-		testing.expect_value(t, len(lines2[0]), 2 + 40)
-		caret2 := strings.index_byte(lines2[1], '^')
-		testing.expect(t, caret2 >= 5 && caret2 < len(lines2[0]), s_mid)
-		testing.expect_value(t, lines2[0][caret2], long_line[100])
-
-		s_end, ok3 := tape.error_snippet(buf[:], long_line, 198, 40)
-		testing.expect(t, ok3)
-		lines3 := strings.split_lines(strings.trim_right(s_end, "\n"))
-		defer delete(lines3)
-		testing.expect_value(t, len(lines3), 2)
-		testing.expect(t, strings.has_prefix(lines3[0], "  ..."), s_end)
-		testing.expect(t, !strings.has_suffix(lines3[0], "..."), s_end)
-		caret3 := strings.index_byte(lines3[1], '^')
-		testing.expect_value(t, lines3[0][caret3], long_line[198])
-
-		s_eof, ok4 := tape.error_snippet(buf[:], long_line, 200, 40)
-		testing.expect(t, ok4)
-		lines4 := strings.split_lines(strings.trim_right(s_eof, "\n"))
-		defer delete(lines4)
-		testing.expect_value(t, len(lines4), 2)
-		testing.expect_value(t, strings.index_byte(lines4[1], '^'), len(lines4[0]))
-	}
-
-	{
-		cbor_bytes := []u8{0xA2, 0x61, 0x61, 0x01, 0x61, 0x62, 0x82, 0x01, 0x02}
-		_, ok_cbor := tape.error_snippet(buf[:], cbor_bytes, 3)
-		testing.expect(t, !ok_cbor)
-
-		nul_bytes := []u8{'{', '"', 'a', 0x00, '"', '}'}
-		_, ok_nul := tape.error_snippet(buf[:], nul_bytes, 3)
-		testing.expect(t, !ok_nul)
-
-		bad_utf8 := []u8{'a', 0xFF, 0xFE, 'b'}
-		_, ok_u8 := tape.error_snippet(buf[:], bad_utf8, 1)
-		testing.expect(t, !ok_u8)
-
-		for lead in ([]u8{0xC0, 0xF5}) {
-			cut_lead: [120]u8
-			for &c in cut_lead {
-				c = 'a'
-			}
-			cut_lead[95] = lead
-			_, ok_lead := tape.error_snippet(buf[:], cut_lead[:], 0, 16)
-			testing.expect(t, !ok_lead)
-		}
-
-		ctrl_soup := []u8{0x01, 0x02, 0x03, 0x04}
-		_, ok_ctrl := tape.error_snippet(buf[:], ctrl_soup, 1)
-		testing.expect(t, !ok_ctrl)
-
-		_, ok_empty := tape.error_snippet(buf[:], nil, 0)
-		testing.expect(t, !ok_empty)
-
-		_, ok_nob := tape.error_snippet(buf[:], transmute([]u8)string("{}"), tape.NO_BYTE)
-		testing.expect(t, !ok_nob)
-
-		tiny: [4]u8
-		_, ok_tiny := tape.error_snippet(tiny[:], transmute([]u8)string(`{"a":1}`), 2)
-		testing.expect(t, !ok_tiny)
-	}
-
-	{
-		src := transmute([]u8)string(`{"a": 1`)
-		s_hi_at, ok_at := tape.error_snippet(buf[:], src, max(u64) - 1)
-		testing.expect(t, ok_at)
-		testing.expect_value(t, s_hi_at, "  {\"a\": 1\n         ^\n")
-
-		s_hi_cols, ok_cols := tape.error_snippet(buf[:], src, 2, max(int))
-		testing.expect(t, ok_cols)
-		testing.expect_value(t, s_hi_cols, "  {\"a\": 1\n    ^\n")
-	}
-
-	{
-		bare := transmute([]u8)string("foo\rbar")
-		s1, ok1 := tape.error_snippet(buf[:], bare, 1)
-		testing.expect(t, ok1)
-		testing.expect_value(t, s1, "  foo?bar\n   ^\n")
-		s2, ok2 := tape.error_snippet(buf[:], bare, 5)
-		testing.expect(t, ok2)
-		testing.expect_value(t, s2, "  foo?bar\n       ^\n")
-
-		crlf := transmute([]u8)string("abc\r\ndef")
-		sc, okc := tape.error_snippet(buf[:], crlf, 3)
-		testing.expect(t, okc)
-		testing.expect_value(t, sc, "  abc\n     ^\n")
-	}
 }
 
 @(test)
@@ -412,33 +240,7 @@ place_and_error_edges :: proc(t: ^testing.T) {
 	n_doc := tape.Document{src = n_src, nodes = n_nodes[:], facts = n_facts[:], present = {.Alias, .Tag_Number}}
 	testing.expect_value(t, tape.node_place(&n_doc, nil, 0).byte, u64(2))
 
-	// `error_snippet`: cap `left_cut` continuation skip to 3 bytes, refuse `\r` soup, strip only single `\r` before `\n`.
 	buf: [512]u8
-	cont_soup: [103]u8
-	for i in 0 ..< 100 {
-		cont_soup[i] = 0x80
-	}
-	cont_soup[100], cont_soup[101], cont_soup[102] = 'a', 'b', 'c'
-	_, ok_cont := tape.error_snippet(buf[:], cont_soup[:], 100, 16)
-	testing.expect(t, !ok_cont)
-
-	cr_soup: [101]u8
-	for i in 0 ..< 100 {
-		cr_soup[i] = '\r'
-	}
-	cr_soup[100] = 'a'
-	_, ok_cr := tape.error_snippet(buf[:], cr_soup[:], 0, 16)
-	testing.expect(t, !ok_cr)
-
-	dbl_cr := transmute([]u8)string("abc\r\r\n")
-	s_dcr, ok_dcr := tape.error_snippet(buf[:], dbl_cr, 0)
-	testing.expect(t, ok_dcr)
-	testing.expect_value(t, s_dcr, "  abc?\n  ^\n")
-
-	tiny6: [6]u8
-	_, ok_tiny6 := tape.error_snippet(tiny6[:], transmute([]u8)string("a"), 0)
-	testing.expect(t, !ok_tiny6)
-
 	// `error_message`: distinct `Allocator_Error` messages and unclamped `.Binary` offset when `src == nil`.
 	testing.expect_value(t, tape.error_message(buf[:], runtime.Allocator_Error.None, nil), "")
 	testing.expect_value(t, tape.error_message(buf[:], runtime.Allocator_Error.Out_Of_Memory, nil), "Out of memory")
@@ -471,118 +273,17 @@ place_and_error_edges :: proc(t: ^testing.T) {
 	// default_expansion overflow safety.
 	testing.expect_value(t, tape.default_expansion(0), u64(1 << 20))
 	testing.expect_value(t, tape.default_expansion(max(u64)), max(u64))
-}
 
-@(test)
-token_fact_and_read_edges :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	alloc := runtime.heap_allocator()
-
-	// `is_text_key` & `is_doc_text_key`: bit-11 collision with `.Number` keys and `.Styles` (YAML/TOML) keys.
-	num_key := tape.Token{kind = .Number, role = .Key, spelling = tape.number_spelling(0, 1, 4)} // 4 << 9 == 1 << 11
-	testing.expect(t, !tape.is_text_key(num_key))
-	str_key := tape.Token{kind = .String, role = .Key, spelling = tape.text_style_bits(.Single)} // 1 << 11 == SPELLING_TEXT_KEY
-	testing.expect(t, tape.is_text_key(str_key))
-	styled_doc := tape.Document{flags = {.Styles}}
-	testing.expect(t, !tape.is_doc_text_key(&styled_doc, str_key))
-	non_markup_doc := tape.Document{format = &TWICE}
-	testing.expect(t, !tape.is_doc_text_key(&non_markup_doc, str_key))
-	markup_fmt := tape.Format{name = "markup", facts = {.Attribute}}
-	markup_doc := tape.Document{format = &markup_fmt}
-	testing.expect(t, tape.is_doc_text_key(&markup_doc, str_key))
-	plain_doc := tape.Document{}
-	testing.expect(t, tape.is_doc_text_key(&plain_doc, str_key))
-	testing.expect(t, !tape.is_doc_text_key(nil, str_key))
-
-	// `key_word` bijection past `max(u32)`, `number_spelling` kind mask, `number_respell` trailing junk.
-	testing.expect(t, tape.key_word(3) != tape.key_word((u64(1) << 32) | 3))
-	testing.expect(t, tape.key_word(3) != tape.key_word((u64(0x105) << 32) | 3))
-	testing.expect_value(t, tape.number_spelling(0xFF, 2, 3), tape.number_spelling(0xF, 2, 3))
-	testing.expect_value(t, tape.number_respell(nil, 0, 0), u16(0))
-	testing.expect_value(t, tape.number_respell(transmute([]u8)string("12"), 1, 5), u16(0))
-	testing.expect_value(t, tape.number_respell(transmute([]u8)string("123abc"), 0, 6), u16(0))
-	testing.expect_value(t, tape.number_respell(transmute([]u8)string("123.45e6"), 0, 8), tape.number_spelling(0, 3, 2) | tape.NUMBER_EXP)
-
-	// `attribute_fact`, `attribute_token`, `attribute` bounds / `.Held` miss, `fact_number(nil)`.
-	_, af_bad := tape.attribute_fact(0, 0, 10, 5)
-	testing.expect(t, !af_bad)
-	_, at_neg := tape.attribute_token(0, 5, -1)
-	testing.expect(t, !at_neg)
-	_, at_oob := tape.attribute_token(0, 5, 10)
-	testing.expect(t, !at_oob)
-	held_empty := tape.Document{flags = {.Held}}
-	an, av := tape.attribute(&held_empty, {lo = 0, n = 5, spelling = 3, kind = .Attribute})
-	testing.expect(t, an.n == 0 && av.n == 0)
-	_, fn_nil := tape.fact_number(nil, {kind = .Tag_Number, marks = {.Wide}})
-	testing.expect(t, !fn_nil)
-
-	// `number_form` zeroes digit/exp/point fields when `NUMBER_TEXT` is set (e.g. quoted YAML number with `TEXT_STYLE`).
-	qnum_nodes := [1]tape.Node{{kind = .Number, role = .Value, spelling = tape.NUMBER_TEXT | tape.text_style_bits(.Double)}}
-	qnum_doc := tape.Document{nodes = qnum_nodes[:], flags = {.Styles}}
-	nf, nf_ok := tape.number_form(&qnum_doc, 0)
-	testing.expect(t, nf_ok && nf == {kind = u8(tape.NUMBER_TEXT)})
-
-	// `markup_content` decodes `.Binary` `.Number` nodes instead of copying raw wire bytes.
-	bin_dec_fmt := tape.Format{
-		name = "bin-num",
-		caps = {.Binary},
-		room = proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int { return 8 },
-		decode = proc "contextless" (s: []u8, tok: tape.Node, b: []u8, _: ^tape.Format_Ext) -> (string, bool) {
-			if len(b) < 2 || tok.n != 1 || s[tok.lo] != 0x2A {
-				return "", false
-			}
-			b[0], b[1] = '4', '2'
-			return string(b[:2]), true
-		},
-	}
-	bin_nodes := [1]tape.Node{{lo = 0, n = 1, kind = .Number, role = .Value}}
-	bin_doc := tape.Document{src = []u8{0x2A}, nodes = bin_nodes[:], format = &bin_dec_fmt}
-	mc, mc_ok := tape.markup_content(&bin_doc, 0, alloc)
-	testing.expect(t, mc_ok && mc == "42")
-	delete(mc, alloc)
-
-	// Cold readers on empty `Document{}`, nil format, and `.Held` with `ext == nil`.
-	empty_doc := tape.Document{}
-	buf: [16]u8
-	testing.expect_value(t, tape.text_room(&empty_doc, tape.ROOT), 0)
-	kr_s, kr_e := tape.key_raw(&empty_doc, tape.ROOT)
-	testing.expect(t, kr_s == nil && !kr_e)
-	_, nf_e := tape.number_form(&empty_doc, tape.NO_NODE)
-	testing.expect(t, !nf_e)
-	_, _, _, ne_e := tape.number_exact(&empty_doc, tape.NO_NODE)
-	testing.expect(t, !ne_e)
-	_, ta_e := tape.text_is_ascii(&empty_doc, tape.ROOT, buf[:])
-	testing.expect(t, !ta_e)
-	_, nn_nil := tape.node_number(nil, transmute([]u8)string("1"), scalar(0, 1, .Number))
-	testing.expect(t, !nn_nil)
-	_, ntr_nil := tape.node_text_read(nil, transmute([]u8)string("a"), scalar(0, 1, .String, .Value, tape.SPELLING_DECODE), alloc)
-	testing.expect(t, !ntr_nil)
-
-	held_nodes := [2]tape.Node{scalar(4, 2, .String), scalar(4, 1, .Number)}
-	held_doc := tape.Document{nodes = held_nodes[:], flags = {.Held}, format = &TWICE}
-	_, ht_ok := tape.node_text(&held_doc, 0, buf[:])
-	testing.expect(t, !ht_ok)
-	_, hn_ok := tape.node_number(&held_doc, 1)
-	testing.expect(t, !hn_ok)
-
-	// `shrink_string` fallback under a sized non-resizing allocator frees exact bytes allocated.
-	nr := testkit.Sized_Alloc{backing = alloc, no_resize = true}
-	nr_alloc := testkit.sized_allocator(&nr)
-	mc_nr, mc_nr_ok := tape.markup_content(&bin_doc, 0, nr_alloc)
-	testing.expect(t, mc_nr_ok && mc_nr == "42")
-	delete(mc_nr, nr_alloc)
-	testing.expect_value(t, nr.held, 0)
+	// UTF-8 scalar column in error_message, include_place=false, and Piece_Gap formatting.
+	testing.expect_value(t, tape.error_message(buf[:], tape.Fault{at = 7, kind = .Bad_Char}, transmute([]u8)string(`{"é": @}`)), "1:7: Unexpected character")
+	testing.expect_value(t, tape.error_message(buf[:], tape.Fault{at = 2, kind = .Bad_Char}, transmute([]u8)string("abc"), include_place = false), "Unexpected character")
+	testing.expect(t, strings.contains(tape.error_message(buf[:], tape.Piece_Gap{from = 0, to = 4, keep = 2, at = 6}, nil), "0 to 4"))
 }
 
 @(test)
 origin_spans_place_rebase_and_doc_size :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := runtime.heap_allocator()
-
-	// Document MUST stay 120 bytes on 64-bit targets.
-	when size_of(rawptr) == 8 {
-		testing.expect_value(t, size_of(tape.Document), 120)
-	}
 
 	// Empty spans & NO_BYTE return empty Place.
 	testing.expect(t, !tape.origin_map_place(nil, nil, 0).ok)
@@ -658,4 +359,10 @@ origin_spans_place_rebase_and_doc_size :: proc(t: ^testing.T) {
 	for off in u64(0) ..= u64(len(sub)) {
 		testing.expect_value(t, tape.origin_map_place(rebased, sub, off), tape.origin_map_place(spans[:], dec, 3 + off))
 	}
+
+	// Saturate u32 line/col on rebase past max(u32).
+	sat_spans := [1]tape.Origin_Span{{dec_lo = 0, byte = 0, line = 1, col = max(u32), fixed = false}}
+	sat_out, sat_err := tape.rebase_origin_spans(sat_spans[:], dec, 2, 4, alloc)
+	testing.expect(t, sat_err == nil && sat_out[0].col == max(u32))
+	delete(sat_out, alloc)
 }

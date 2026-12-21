@@ -39,7 +39,7 @@ choose_seq_table :: proc(
 	out_probs: []i16,
 ) -> (mode: u8, rle_sym: u8, fse_max_sym: int, fse_log: u8) #no_bounds_check {
 	// Ensures `of_to_code` stays within `PREDEF_OF_ENC.max_sym` (28) whenever predefined fallback is used.
-	#assert(ENC_MAX_WINDOW_LOG <= 28)
+	#assert(ENC_MAX_WINDOW_LOG <= 27)
 
 	n_present := 0
 	only_sym := u8(0)
@@ -56,11 +56,8 @@ choose_seq_table :: proc(
 		return 1, only_sym, 0, 0
 	}
 
-	// Predefined tables cover every symbol in `0..=predef.max_sym`.
-	can_predef := max_sym <= int(predef.max_sym)
-
-	// Build a normalized FSE table when sequence count justifies header overhead or predefined lacks a symbol.
-	if total >= 128 || !can_predef {
+	// Build a normalized FSE table when sequence count justifies header overhead.
+	if total >= 128 {
 		tlog, ok := fse_normalize_counts(out_probs, counts, total, max_sym, max_log)
 		if ok && fse_build_enc_table(out_tbl, out_probs[:max_sym + 1], tlog) {
 			return 2, 0, max_sym, tlog
@@ -69,6 +66,29 @@ choose_seq_table :: proc(
 
 	out_tbl^ = predef^
 	return 0, 0, 0, 0
+}
+
+@(private = "file")
+write_seq_table_header :: proc(dst: ^[dynamic]u8, mode, rle: u8, probs: []i16, log: u8) -> bool {
+	switch mode {
+	case 1: return append_byte(dst, rle)
+	case 2: return fse_write_header(dst, probs, log)
+	}
+	return true
+}
+
+@(private)
+is_all_same :: #force_inline proc "contextless" (data: []u8) -> bool #no_bounds_check {
+	if len(data) <= 1 {
+		return true
+	}
+	b0 := data[0]
+	for b in data[1:] {
+		if b != b0 {
+			return false
+		}
+	}
+	return true
 }
 
 // Encodes `es.seqs` into `dst` (RFC 8878 §3.1.1.3.2).
@@ -119,17 +139,10 @@ encode_sequences_section :: proc(es: ^Encoder_State, dst: ^[dynamic]u8) -> bool 
 	}
 
 	// Write table headers in decoder read order: LL, OF, ML.
-	switch ll_mode {
-	case 1: if !append_byte(dst, ll_rle) { return false }
-	case 2: if !fse_write_header(dst, ll_probs[:ll_max + 1], ll_log) { return false }
-	}
-	switch of_mode {
-	case 1: if !append_byte(dst, of_rle) { return false }
-	case 2: if !fse_write_header(dst, of_probs[:of_max + 1], of_log) { return false }
-	}
-	switch ml_mode {
-	case 1: if !append_byte(dst, ml_rle) { return false }
-	case 2: if !fse_write_header(dst, ml_probs[:ml_max + 1], ml_log) { return false }
+	if !write_seq_table_header(dst, ll_mode, ll_rle, ll_probs[:ll_max + 1], ll_log) ||
+		!write_seq_table_header(dst, of_mode, of_rle, of_probs[:of_max + 1], of_log) ||
+		!write_seq_table_header(dst, ml_mode, ml_rle, ml_probs[:ml_max + 1], ml_log) {
+		return false
 	}
 
 	// Encode sequences bitstream in exact reverse of decoder read order.
@@ -197,19 +210,8 @@ encode_current_block :: proc(es: ^Encoder_State, dst: ^[dynamic]u8, block_len: i
 	}
 
 	// RLE block fast path (all bytes equal).
-	b0 := block[0]
-	all_same := true
-	for b in block[1:] {
-		if b != b0 {
-			all_same = false
-			break
-		}
-	}
-	if all_same && block_len >= 4 {
-		if !append_block_header(dst, last_block, 1, block_len) {
-			return .Out_Of_Memory
-		}
-		if !append_byte(dst, b0) {
+	if block_len >= 4 && is_all_same(block) {
+		if !append_block_header(dst, last_block, 1, block_len) || !append_byte(dst, block[0]) {
 			return .Out_Of_Memory
 		}
 		if !last_block {
@@ -221,35 +223,31 @@ encode_current_block :: proc(es: ^Encoder_State, dst: ^[dynamic]u8, block_len: i
 		return .None
 	}
 
-	// Save state so Raw fallback leaves decoder-synchronized state untouched.
+	// Save repeat offsets so Raw fallback leaves decoder-synchronized state untouched.
 	saved_rep := es.rep
-	saved_huf := es.prev_huf
 
 	if !lz77_parse_block(es, block_start, block_len) {
 		return .Out_Of_Memory
 	}
 
 	clear(&es.block_buf)
-	ok := encode_literals_section(&es.block_buf, es.literals[:], &es.prev_huf, &es.huf_buf, &es.scratch)
-	if ok {
-		ok = encode_sequences_section(es, &es.block_buf)
+	new_huf: Huf_Enc_Table
+	wrote_huf, lit_ok := encode_literals_section(&es.block_buf, es.literals[:], &es.prev_huf, &new_huf, &es.huf_buf)
+	if !lit_ok || !encode_sequences_section(es, &es.block_buf) {
+		return .Out_Of_Memory
 	}
 
-	if ok && len(es.block_buf) > 0 && len(es.block_buf) < block_len {
-		if !append_block_header(dst, last_block, 2, len(es.block_buf)) {
-			return .Out_Of_Memory
+	if len(es.block_buf) > 0 && len(es.block_buf) < block_len {
+		if wrote_huf {
+			es.prev_huf = new_huf
 		}
-		if !append_bytes(dst, es.block_buf[:]) {
+		if !append_block_header(dst, last_block, 2, len(es.block_buf)) || !append_bytes(dst, es.block_buf[:]) {
 			return .Out_Of_Memory
 		}
 	} else {
-		// Incompressible block -> Raw block fallback, restoring persistent state.
+		// Incompressible block -> Raw block fallback, restoring persistent repeat offsets.
 		es.rep = saved_rep
-		es.prev_huf = saved_huf
-		if !append_block_header(dst, last_block, 0, block_len) {
-			return .Out_Of_Memory
-		}
-		if !append_bytes(dst, block) {
+		if !append_block_header(dst, last_block, 0, block_len) || !append_bytes(dst, block) {
 			return .Out_Of_Memory
 		}
 	}
@@ -366,47 +364,42 @@ compress_into :: proc(dst: ^[dynamic]u8, src: []u8, opts := Compress_Options{}, 
 		return .Out_Of_Memory
 	}
 
-	// Inputs < 4 bytes cannot form RLE or LZ77 matches; emit a single Raw block without allocating `Encoder_State`.
-	if len(src) < 4 {
-		if !append_block_header(dst, true, 0, len(src)) {
-			return .Out_Of_Memory
-		}
-		if len(src) > 0 && !append_bytes(dst, src) {
-			return .Out_Of_Memory
-		}
-		if opts.checksum {
-			if !append_u32le(dst, xxh64_checksum32(src)) {
+	// Inputs < 32 bytes without a dictionary (or empty inputs) never need `Encoder_State` / LZ77.
+	if len(src) == 0 || (len(src) < 32 && opts.dict == nil) {
+		if len(src) >= 4 && is_all_same(src) {
+			if !append_block_header(dst, true, 1, len(src)) || !append_byte(dst, src[0]) {
+				return .Out_Of_Memory
+			}
+		} else {
+			if !append_block_header(dst, true, 0, len(src)) || (len(src) > 0 && !append_bytes(dst, src)) {
 				return .Out_Of_Memory
 			}
 		}
-		return .None
+	} else {
+		es, eerr := encoder_state_init(opts, single_seg, scratch_allocator)
+		if eerr != .None {
+			return eerr
+		}
+		defer encoder_state_destroy(es)
+
+		// RFC 8878 §3.1.1.2.3: Block_Maximum_Size = min(Window_Size, 128 KB).
+		max_block := min(MAX_BLOCK_SIZE, es.window_size)
+		pos := 0
+		for pos < len(src) {
+			chunk_len := min(len(src) - pos, max_block)
+			last := (pos + chunk_len) == len(src)
+			if !append_bytes(&es.win_buf, src[pos : pos + chunk_len]) {
+				return .Out_Of_Memory
+			}
+			if berr := encode_current_block(es, dst, chunk_len, last); berr != .None {
+				return berr
+			}
+			pos += chunk_len
+		}
 	}
 
-	es, eerr := encoder_state_init(opts, single_seg, scratch_allocator)
-	if eerr != .None {
-		return eerr
-	}
-	defer encoder_state_destroy(es)
-
-	// RFC 8878 §3.1.1.2.3: Block_Maximum_Size = min(Window_Size, 128 KB).
-	max_block := min(MAX_BLOCK_SIZE, es.window_size)
-	pos := 0
-	for pos < len(src) {
-		chunk_len := min(len(src) - pos, max_block)
-		last := (pos + chunk_len) == len(src)
-		if !append_bytes(&es.win_buf, src[pos : pos + chunk_len]) {
-			return .Out_Of_Memory
-		}
-		if berr := encode_current_block(es, dst, chunk_len, last); berr != .None {
-			return berr
-		}
-		pos += chunk_len
-	}
-
-	if opts.checksum {
-		if !append_u32le(dst, xxh64_checksum32(src)) {
-			return .Out_Of_Memory
-		}
+	if opts.checksum && !append_u32le(dst, xxh64_checksum32(src)) {
+		return .Out_Of_Memory
 	}
 	return .None
 }
@@ -464,11 +457,6 @@ stream_writer_destroy :: proc(sw: ^Stream_Writer) {
 }
 
 @(private = "file")
-sw_io_error :: proc "contextless" (sw: ^Stream_Writer) -> io.Error {
-	return sw.io_err if sw.io_err != nil else .Short_Write
-}
-
-@(private = "file")
 sw_write_all :: proc(sw: ^Stream_Writer, data: []u8) -> Error {
 	rem := data
 	for len(rem) > 0 {
@@ -518,7 +506,7 @@ stream_writer_write :: proc(sw: ^Stream_Writer, data: []u8) -> (written: int, er
 		return 0, .Closed
 	}
 	if sw.err != .None {
-		return 0, sw_io_error(sw)
+		return 0, sw.io_err if sw.io_err != nil else .Short_Write
 	}
 	if len(data) == 0 {
 		return 0, nil
@@ -536,7 +524,7 @@ stream_writer_write :: proc(sw: ^Stream_Writer, data: []u8) -> (written: int, er
 		// also guarantees dictionary bytes in `win_buf` shift out right at `frame_written == window_size` (RFC 8878 §3.1.1.5).
 		if sw.pending == max_block {
 			if ferr := sw_flush_block(sw, false); ferr != .None {
-				return written, sw_io_error(sw)
+				return written, sw.io_err if sw.io_err != nil else .Short_Write
 			}
 		}
 		take := min(len(rem), max_block - sw.pending)

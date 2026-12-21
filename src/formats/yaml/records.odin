@@ -39,7 +39,7 @@ yaml_records_release :: proc(base_r: ^tape.Records) {
 
 @(require_results)
 records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := tape.read_lax(r.opts)
 	switch r.spec {
 	case .Yaml_1_2:   return records_validate_as(r, out, .Yaml_1_2, true, allocator) if lax else records_validate_as(r, out, .Yaml_1_2, false, allocator)
@@ -50,7 +50,7 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 
 @(require_results)
 records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> int {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := tape.read_lax(r.opts)
 	switch r.spec {
 	case .Yaml_1_2:   return records_next_as(r, out, .Yaml_1_2, true, allocator) if lax else records_next_as(r, out, .Yaml_1_2, false, allocator)
@@ -61,7 +61,7 @@ records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.alloc
 
 @(require_results)
 records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read := tape.Read_Options{}, allocator := context.allocator) -> int {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := tape.read_lax(r.opts)
 	switch r.spec {
 	case .Yaml_1_2:   return records_scan_as(r, demand, out, docs, .Yaml_1_2, true, read, allocator) if lax else records_scan_as(r, demand, out, docs, .Yaml_1_2, false, read, allocator)
@@ -220,7 +220,7 @@ members_open :: proc(r: ^Records, $S: Spec) -> bool {
 			}
 		}
 	}
-	if !build.held_path_open(&r.held_path, &r.held, &FORMATS[S], &RULES, r.framing, tape.read_dups(&FORMATS[S], r.opts.dups), r.path, r.tree_allocator) {
+	if !build.held_path_open(&r.held_path, &r.held, &RULES, r.framing, tape.read_dups(&FORMATS[S], r.opts.dups), r.path, r.tree_allocator) {
 		r.err = r.held_path.end_err
 		r.at = .Done
 		return false

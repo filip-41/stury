@@ -1,19 +1,10 @@
 package docbuf
 
-import "base:intrinsics"
 import "base:runtime"
-import base_sort "stury:lib/base/sort"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
-// Fact placement, sorting, trailing-fact trimming, and `.Wide` tag-number `Doc_Ext` attachment.
-
-// Places pre-value comments, instructions, and doctypes on their value nodes (or root foots past `count`) and sorts `doc.facts`.
-@(cold)
-place_facts :: proc(doc: ^tape.Document, count: int) {
-	doc.present += place_comments(doc.nodes, doc.facts, count)
-	sort_facts(doc.facts)
-}
+// Fact placement and `.Wide` tag-number `Doc_Ext` attachment.
 
 // Places pre-value comments, instructions, and doctypes among `facts` against `nodes[:count]`.
 // `#no_bounds_check` invariant: caller guarantees `0 <= count <= len(nodes)`.
@@ -42,43 +33,14 @@ place_comments :: proc "contextless" (nodes: []tape.Node, facts: []tape.Fact, co
 	return
 }
 
-// Stably sorts `facts` ascending by node index only when out of order.
-@(cold)
-sort_facts :: #force_no_inline proc(facts: []tape.Fact) {
-	for i in 1 ..< len(facts) {
-		if facts[i].node < facts[i - 1].node {
-			base_sort.stable_by(facts, proc(a, b: tape.Fact) -> bool { return a.node < b.node })
-			break
-		}
-	}
-}
-
-// Drops trailing facts at or past `node_count` and recomputes `present^` if any were dropped.
-trim_trailing_facts :: #force_inline proc(facts: ^[dynamic]tape.Fact, present: ^tape.Facts, node_count: int) {
-	if intrinsics.expect(len(facts^) > 0 && i64(facts[len(facts^) - 1].node) >= i64(node_count), false) {
-		trim_trailing_facts_slow(facts, present, node_count)
-	}
-}
-
-@(private = "file", cold)
-trim_trailing_facts_slow :: #force_no_inline proc(facts: ^[dynamic]tape.Fact, present: ^tape.Facts, node_count: int) {
-	for len(facts^) > 0 && i64(facts[len(facts^) - 1].node) >= i64(node_count) {
-		pop(facts)
-	}
-	p: tape.Facts
-	for f in facts^ {
-		p += {f.kind}
-	}
-	present^ = p
-}
-
-// Resolves `.Wide` `.Tag_Number` facts via `format.number` and attaches `Doc_Ext.tag_numbers`.
+// Resolves spanned (`f.n > 0`) `.Wide` `.Tag_Number` facts via `format.number` and attaches `Doc_Ext.tag_numbers`.
+// Leaves spanless `.Wide` facts (`f.n == 0`) untouched; callers must not mix spanless and spanned `.Wide` tag numbers.
 // Leaves `facts` and `ext^` unchanged on allocation error.
 @(cold, require_results)
 resolve_wide_tags :: proc(src: []u8, format: ^tape.Format, facts: []tape.Fact, ext: ^^tape.Doc_Ext, allocator: runtime.Allocator) -> runtime.Allocator_Error {
 	wide := 0
 	for f in facts {
-		wide += int(f.kind == .Tag_Number && .Wide in f.marks)
+		wide += int(f.kind == .Tag_Number && .Wide in f.marks && f.n > 0)
 	}
 	if wide == 0 {
 		return nil
@@ -99,7 +61,7 @@ resolve_wide_tags :: proc(src: []u8, format: ^tape.Format, facts: []tape.Fact, e
 	can_parse := format != nil && format.number != nil
 	k := 0
 	for f in facts {
-		if f.kind == .Tag_Number && .Wide in f.marks && can_parse && f.lo <= u64(len(src)) && u64(f.n) <= u64(len(src)) - f.lo {
+		if f.kind == .Tag_Number && .Wide in f.marks && f.n > 0 && can_parse && f.lo <= u64(len(src)) && u64(f.n) <= u64(len(src)) - f.lo {
 			numbers[k] = format.number(src, {lo = f.lo, n = f.n, kind = .Number, role = .Tag_Number})
 			k += 1
 		}
@@ -115,7 +77,7 @@ resolve_wide_tags :: proc(src: []u8, format: ^tape.Format, facts: []tape.Fact, e
 	}
 	k = 0
 	for &f in facts {
-		if f.kind != .Tag_Number || .Wide not_in f.marks {
+		if f.kind != .Tag_Number || .Wide not_in f.marks || f.n == 0 {
 			continue
 		}
 		valid := can_parse && f.lo <= u64(len(src)) && u64(f.n) <= u64(len(src)) - f.lo
@@ -123,9 +85,4 @@ resolve_wide_tags :: proc(src: []u8, format: ^tape.Format, facts: []tape.Fact, e
 		k += int(valid)
 	}
 	return nil
-}
-
-@(cold, require_results)
-resolve_doc_wide_tags :: proc(doc: ^tape.Document) -> runtime.Allocator_Error {
-	return resolve_wide_tags(doc.src, doc.format, doc.facts, &doc.ext, doc.allocator)
 }

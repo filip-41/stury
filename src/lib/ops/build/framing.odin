@@ -88,7 +88,7 @@ frame_level :: #force_inline proc "contextless" (f: ^Frame($L), k: int) -> ^L {
 @(private = "file", cold, require_results)
 frame_room :: #force_no_inline proc(f: ^Frame($L), k: int) -> runtime.Allocator_Error {
 	MAX_LEVELS :: max(int) / max(size_of(L), 1)
-	if k < 0 || k >= MAX_LEVELS {
+	if k >= MAX_LEVELS {
 		return .Out_Of_Memory
 	}
 	held := len(f.more) if f.more != nil else FRAME_ROOM
@@ -97,7 +97,7 @@ frame_room :: #force_no_inline proc(f: ^Frame($L), k: int) -> runtime.Allocator_
 	}
 	doubled := held * 2 if held <= MAX_LEVELS / 2 else MAX_LEVELS
 	want := max(doubled, k + 1)
-	more := try_make(L, want, f.allocator) or_return
+	more := tape.alloc_slice(L, want, f.allocator) or_return
 	copy(more, f.more if f.more != nil else f.room[:])
 	if f.more != nil {
 		delete(f.more, f.allocator)
@@ -142,7 +142,7 @@ frame_path :: #force_inline proc(r: ^$R, f: ^Frame($L), format: ^tape.Format, ru
 		}
 		if s != .End {
 			if s != .Wait {
-				r.at = .Done
+				r.key, r.at = {}, .Done
 			}
 			return
 		}
@@ -165,12 +165,12 @@ frame_steps :: #force_no_inline proc(r: ^$R, f: ^Frame($L), format: ^tape.Format
 	root: L
 	for {
 		k := f.depth
-		switch f.stage {
+		#partial switch f.stage {
 		case .Open:
 			outer := frame_level(f, k - 1) if k > 0 else &root
 			lv := frame_level(f, k)
 			lv^ = {object = frame_object(r, k)}
-			switch open(r, outer, lv, lv.object, u64(k)) {
+			switch s := open(r, outer, lv, lv.object, u64(k)); s {
 			case .Done:
 				f.depth += 1
 				if k == last {
@@ -179,14 +179,14 @@ frame_steps :: #force_no_inline proc(r: ^$R, f: ^Frame($L), format: ^tape.Format
 				}
 				f.stage = .Child
 			case .Other:
-				s := pass(r, outer, u64(k), allocator)
-				if s == .Wait && (k < last || k == 0 || dups == .Last) {
+				ps := pass(r, outer, u64(k), allocator)
+				if ps == .Wait && (k < last || k == 0 || dups == .Last) {
 					// The path does not reach this value, or under `.Last` a later member of its key may take its place.
 					frame_pass_cut(r, f, k, open, !lv.object) or_return
 					f.pending = f.pending || k == last
 					continue
 				}
-				frame_stepped(r, s) or_return
+				frame_stepped(r, ps) or_return
 				if k == last {
 					if dups != .Last {
 						records_stop(r, tape.Bad_Option{"framing"})
@@ -195,11 +195,8 @@ frame_steps :: #force_no_inline proc(r: ^$R, f: ^Frame($L), format: ^tape.Format
 					f.pending = true
 				}
 				frame_up(r, f) or_return
-			case .Wait:
-				return false
-			case .End, .Fault:
-				r.at = .Done
-				return false
+			case .Wait, .End, .Fault:
+				return frame_stepped(r, s)
 			}
 		case .Child:
 			lv := frame_level(f, k - 1)
@@ -220,7 +217,7 @@ frame_steps :: #force_no_inline proc(r: ^$R, f: ^Frame($L), format: ^tape.Format
 			case .Wait:
 				return false
 			case .Other, .Fault:
-				r.at = .Done
+				r.key, r.at = {}, .Done
 				return false
 			}
 		case .Pass:
@@ -235,8 +232,6 @@ frame_steps :: #force_no_inline proc(r: ^$R, f: ^Frame($L), format: ^tape.Format
 			frame_stepped(r, tail(r)) or_return
 			r.key, r.at = {}, .Done
 			return false
-		case .Records:
-			return true
 		}
 	}
 }
@@ -253,7 +248,7 @@ frame_pass_cut :: #force_no_inline proc(r: ^$R, f: ^Frame($L), k: int, $open: pr
 			continue
 		}
 		cand: L = {object = object, passing = true}
-		switch open(r, outer, &cand, object, u64(k)) {
+		switch s := open(r, outer, &cand, object, u64(k)); s {
 		case .Done:
 			if err := frame_room(f, k); err != nil {
 				records_stop(r, err)
@@ -264,11 +259,8 @@ frame_pass_cut :: #force_no_inline proc(r: ^$R, f: ^Frame($L), k: int, $open: pr
 			f.stage = .Child
 			return true
 		case .Other:
-		case .Wait:
-			return false
-		case .End, .Fault:
-			r.at = .Done
-			return false
+		case .Wait, .End, .Fault:
+			return frame_stepped(r, s)
 		}
 	}
 	return false
@@ -292,7 +284,7 @@ frame_stepped :: #force_inline proc "contextless" (r: ^tape.Records, s: Frame_St
 		return true
 	}
 	if s != .Wait {
-		r.at = .Done
+		r.key, r.at = {}, .Done
 	}
 	return false
 }
@@ -313,6 +305,16 @@ frame_up :: #force_inline proc "contextless" (r: ^tape.Records, f: ^Frame($L)) -
 	return true
 }
 
+// Returns a `.Duplicate_Key` fault positioned at the start of `key` (nil-guarding optional `Format.bounds`).
+@(private, require_results)
+dup_key_fault :: #force_inline proc "contextless" (format: ^tape.Format, src: []u8, key: tape.Token, rules: ^tape.Rules) -> tape.Fault {
+	head := u8(0)
+	if format != nil && format.bounds != nil {
+		head, _ = format.bounds(src, key)
+	}
+	return {at = key.lo - u64(head), rules = rules, kind = .Duplicate_Key}
+}
+
 // Whether the path takes the child of container `lv`, `k` levels deep, whose value is at `pos`: the element of its
 // `Index` step, or a member of the key of its `Name` step under policy `dups`. Under `.Last` a member of the key met
 // once a record was given ends the records with `.Duplicate_Key` at its key, as the records before it cannot be taken
@@ -326,10 +328,7 @@ frame_take :: proc "contextless" (r: ^tape.Records, f: ^Frame($L), lv: ^L, k: in
 			how := name_take(dups, lv.taken)
 			if how == .Replace && f.given {
 				// Member keys lie inside an already-opened container past their own `head` bytes, so `r.key.lo >= u64(head)`.
-				head, _ := format.bounds(r.src, r.key)
-				at := r.key.lo - u64(head)
-				r.key = {}
-				records_stop(r, tape.Fault{at = at, rules = rules, kind = .Duplicate_Key})
+				records_stop(r, dup_key_fault(format, r.src, r.key, rules))
 				return false
 			}
 			take = how != .Pass

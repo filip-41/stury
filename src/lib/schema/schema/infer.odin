@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:mem"
 import "core:strings"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
@@ -17,7 +18,7 @@ import "stury:lib/schema/rules"
 @(private)
 Summary :: struct {
 	kinds:                rules.Kinds,
-	numbers, strings:     u64,
+	strings:              u64,
 	arrays, objects:      u64,
 	low, high:            string,
 	ranged, unranged:     bool,
@@ -53,6 +54,8 @@ Infer_Work :: struct {
 	node: tape.Node_Index,
 }
 
+// Accumulates structural summaries across documents for `inferred`.
+// Only `ranges` is caller-configured; all other fields are internal state.
 Inferred :: struct {
 	root:        ^Summary,
 	ranges:      bool,
@@ -132,7 +135,7 @@ infer_value :: proc(inf: ^Inferred, v: rules.Node_Ref, allocator: runtime.Alloca
 	return .Out_Of_Memory if inf.failed else .None
 }
 
-@(private = "file")
+@(private)
 inf_ensure :: proc(inf: ^Inferred, allocator: runtime.Allocator) -> bool {
 	if inf == nil { return false }
 	if inf.root != nil { return !inf.failed }
@@ -216,14 +219,7 @@ infer_object_node :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, ref
 			if nm_owned { delete(nm, inf.allocator) }
 			at.kinds += {.String}
 			at.strings += 1
-			if inf.ranges {
-				vs, vs_owned, vs_ok := decode_token_text(doc, val_tok, text_buf, inf.allocator)
-				if !vs_ok { inf.failed = true; return }
-				chars := u64(kernel.count_chars(transmute([]u8)vs))
-				if vs_owned { delete(vs, inf.allocator) }
-				at.min_chars = chars if at.strings == 1 else min(at.min_chars, chars)
-				at.max_chars = max(at.max_chars, chars)
-			}
+			if inf.ranges { infer_string_ranges(inf, at, doc, val_tok, text_buf) }
 		}
 		if node := doc.nodes[ref.node]; node.kind != .Object {
 			if node.kind != .Null && node.n != 0 {
@@ -243,12 +239,8 @@ infer_object_node :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, ref
 			k_idx, v_idx, cp := tape.next_child(rd, &it)
 			if cp == .Not_Loaded { inf.failed, inf.refused = true, true; return }
 			if cp != .Found { break }
-			kt: tape.Token
-			if k_idx == tape.NO_NODE && it.keys_n != 0 {
-				kt = tape.cell_key(rd, it)
-			} else if k_idx != tape.NO_NODE && uint(k_idx) < uint(len(doc.nodes)) {
-				kt = doc.nodes[k_idx]
-			} else { inf.failed = true; return }
+			kt, kok := doc_child_key_token(rd, it, k_idx)
+			if !kok { inf.failed = true; return }
 			key_s, key_owned, key_ok := decode_token_text(doc, kt, text_buf, inf.allocator)
 			if !key_ok { inf.failed = true; return }
 			m_sum := inf_member(inf, a, p, key_s, grouped, .Any)
@@ -333,7 +325,7 @@ infer_number_slow :: #force_no_inline proc(inf: ^Inferred, a: runtime.Allocator,
 	defer if owned { delete(txt, inf.allocator) }
 	whole := false
 	if ok {
-		whole = rules.integral(rules.decimal_of(txt))
+		whole = spell.decimal_integral(spell.decimal_parse(txt))
 	} else {
 		noted := hook.Refused_Gate{backing = inf.allocator}
 		txt2, owned2, ok2 := rules.value_number_text(v, text_buf, hook.refused_gate(&noted))
@@ -342,32 +334,52 @@ infer_number_slow :: #force_no_inline proc(inf: ^Inferred, a: runtime.Allocator,
 		p.unranged = true
 	}
 	p.kinds += {.Integer if whole else .Number}
-	p.numbers += 1
-	if inf.ranges && ok && !p.unranged { widen_range(inf, a, p, txt, txt) }
+	if inf.ranges && ok && !p.unranged { widen_range_one(inf, a, p, txt) }
 }
 
 @(private = "file")
 infer_number :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, doc: ^tape.Document, at: tape.Node_Index, tok: tape.Token, text_buf: []u8) {
-	if tok.spelling & tape.SPELLING_DECODE == 0 && tok.lo + u64(tok.n) <= u64(len(doc.src)) {
+	if .Held not_in doc.flags && (doc.format == nil || .Binary not_in doc.format.caps) &&
+		tok.spelling & tape.SPELLING_DECODE == 0 &&
+		tok.lo <= u64(len(doc.src)) && u64(tok.n) <= u64(len(doc.src)) - tok.lo {
 		raw := string(doc.src[tok.lo:][:tok.n])
 		if kind := classify_plain_number(raw); kind != .Slow {
 			p.kinds += {.Integer if kind == .Int else .Number}
-			p.numbers += 1
-			if inf.ranges && !p.unranged { widen_range(inf, a, p, raw, raw) }
+			if inf.ranges && !p.unranged { widen_range_one(inf, a, p, raw) }
 			return
 		}
 	}
 	infer_number_slow(inf, a, p, doc, at, text_buf)
 }
 
+@(private = "file")
+widen_range_one :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, val: string) {
+	if !p.ranged {
+		cp, err := strings.clone(val, a)
+		if err != nil { inf.failed = true; return }
+		p.low, p.high, p.ranged = cp, cp, true
+		return
+	}
+	d := spell.decimal_parse(val)
+	if spell.decimal_compare(d, spell.decimal_parse(p.low)) < 0 {
+		cp, err := strings.clone(val, a)
+		if err != nil { inf.failed = true; return }
+		p.low = cp
+	} else if spell.decimal_compare(d, spell.decimal_parse(p.high)) > 0 {
+		cp, err := strings.clone(val, a)
+		if err != nil { inf.failed = true; return }
+		p.high = cp
+	}
+}
+
 @(private)
 widen_range :: proc(inf: ^Inferred, a: runtime.Allocator, p: ^Summary, low, high: string) {
-	if !p.ranged || rules.decimal_compare(rules.decimal_of(low), rules.decimal_of(p.low)) < 0 {
+	if !p.ranged || spell.decimal_compare(spell.decimal_parse(low), spell.decimal_parse(p.low)) < 0 {
 		cp, err := strings.clone(low, a)
 		if err != nil { inf.failed = true; return }
 		p.low = cp
 	}
-	if !p.ranged || rules.decimal_compare(rules.decimal_of(high), rules.decimal_of(p.high)) > 0 {
+	if !p.ranged || spell.decimal_compare(spell.decimal_parse(high), spell.decimal_parse(p.high)) > 0 {
 		cp, err := strings.clone(high, a)
 		if err != nil { inf.failed = true; return }
 		p.high = cp

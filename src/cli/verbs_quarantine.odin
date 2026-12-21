@@ -189,7 +189,7 @@ quarantine_format_bad_line :: proc(
 	msg_src := text if place_off > 0 else psrc
 	err_buf: [512]u8
 	ex, is_ex := err.(tape.Exceeded)
-	msg := exceeded_message(ex.kind) if is_ex else tape.error_message(err_buf[:], err, msg_src, e.format)
+	msg := exceeded_message(err_buf[:], ex.kind) if is_ex else tape.error_message(err_buf[:], err, msg_src, e.format)
 	err_at := tape.NO_BYTE
 	if f, is_f := err.(tape.Fault); is_f {
 		err_at = f.at
@@ -248,7 +248,7 @@ quarantine_write_bad :: proc(
 @(private = "file", optimization_mode = "favor_size")
 append_json_pointer_token :: proc(base, token: string, alloc: runtime.Allocator) -> (string, bool) {
 	sb := strings.builder_make(0, len(base) + len(token) + 4, alloc)
-	if _, err := strings.write_string(&sb, base); err != nil || !append_pointer_seg(&sb, token) {
+	if _, err := strings.write_string(&sb, base); err != nil || tape.append_pointer_seg(&sb.buf, token) != nil {
 		strings.builder_destroy(&sb)
 		return "", false
 	}
@@ -401,7 +401,7 @@ walk_redact_doc :: proc(
 			stack_k: [128]u8
 			ks, kowned, kst := tape.decode_text(doc, tok, stack_k[:], alloc)
 			defer if kowned != nil { delete(kowned, alloc) }
-			if kst != .Ok || (tt != nil && engine.token_tape_take(tt, .Key, ks) != nil) || !append_pointer_seg(&ptr_sb, ks) {
+			if kst != .Ok || (tt != nil && engine.token_tape_take(tt, .Key, ks) != nil) || tape.append_pointer_seg(&ptr_sb.buf, ks) != nil {
 				return false
 			}
 		} else {

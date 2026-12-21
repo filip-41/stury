@@ -48,7 +48,7 @@ field_from_rule :: proc(d: ^rules.Description, name: string, node_idx: rules.Nod
 	if depth > 64 {
 		return {}, .Unsupported_Rule
 	}
-	id, _ := rules.ref_end(d, node_idx)
+	id := rules.ref_end(d, node_idx)
 	if id == rules.NONE || int(id) >= len(d.nodes) {
 		return {}, .Unsupported_Rule
 	}

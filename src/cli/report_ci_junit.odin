@@ -6,8 +6,8 @@ import "core:strings"
 import "core:unicode/utf8"
 
 // Writes XML 1.0-safe UTF-8 text or attribute value, sanitizing invalid UTF-8 bytes,
-// illegal XML 1.0 codepoints (`< 0x20` except `\t\n\r`, plus `U+FFFE`/`U+FFFF`), and
-// escaping `\n`/`\r`/`\t` as character references inside attributes.
+// illegal XML 1.0 codepoints (`< 0x20` except `\t\n\r`, plus `U+FFFE`/`U+FFFF`), always escaping `\r`
+// as `&#13;` and escaping `\n`/`\t` as character references inside attributes.
 @(private = "file", optimization_mode = "favor_size")
 write_xml_escaped :: proc(sb: ^strings.Builder, s: string, is_attr: bool) {
 	b := transmute([]u8)s
@@ -25,7 +25,7 @@ write_xml_escaped :: proc(sb: ^strings.Builder, s: string, is_attr: bool) {
 		case '"':  strings.write_string(sb, "&quot;")
 		case '\'': strings.write_string(sb, "&apos;")
 		case '\n': strings.write_string(sb, "&#10;" if is_attr else "\n")
-		case '\r': strings.write_string(sb, "&#13;" if is_attr else "\r")
+		case '\r': strings.write_string(sb, "&#13;")
 		case '\t': strings.write_string(sb, "&#9;" if is_attr else "\t")
 		case:
 			if r < 0x20 || r == 0xFFFE || r == 0xFFFF {

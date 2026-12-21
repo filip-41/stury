@@ -3,36 +3,37 @@ package schema
 
 import "base:runtime"
 import "core:mem"
-import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/schema/rules"
 
+// Emits a `rules.Description` from `inf` without mutating `inf`. Allocates the description and any
+// temporary map-collapse state from `allocator`.
 @(require_results)
 inferred :: proc(inf: ^Inferred, allocator := context.allocator) -> (rules.Description, runtime.Allocator_Error) {
-	if inf != nil && inf.refused { return {}, .Invalid_Argument }
-	if inf != nil && inf.failed { return {}, .Out_Of_Memory }
+	if inf == nil { return {}, .Invalid_Argument }
+	if inf.refused { return {}, .Invalid_Argument }
+	if inf.failed { return {}, .Out_Of_Memory }
 	d := rules.description_init(allocator)
 	ok := false
 	defer if !ok { rules.description_destroy(&d) }
 
 	empty_root := Summary{kinds = rules.EVERY_KIND}
-	root := inf.root if (inf != nil && inf.root != nil) else &empty_root
+	root := inf.root if inf.root != nil else &empty_root
 
 	Task :: struct { idx: rules.Node_Index, p: ^Summary, markup: rules.Markup_Node }
 	stack, serr := make([dynamic]Task, 0, 64, allocator)
 	if serr != nil || cap(stack) == 0 { return {}, .Out_Of_Memory }
 	defer delete(stack)
-	child_tasks: [dynamic]Task
-	child_tasks.allocator = allocator
-	defer delete(child_tasks)
 
 	root_idx, aerr := alloc_desc_node(&d)
 	if aerr != nil { return {}, .Out_Of_Memory }
 	d.root = root_idx
 	if _, perr := append(&stack, Task{idx = root_idx, p = root}); perr != nil { return {}, .Out_Of_Memory }
 
-	inf_arena_alloc := mem.dynamic_arena_allocator(&inf.arena) if (inf != nil && inf.arena_ready) else runtime.Allocator{}
-	want_ranges := inf != nil && inf.ranges
+	tmp: Inferred = ---
+	tmp_init := false
+	defer if tmp_init { inferred_destroy(&tmp) }
+	want_ranges := inf.ranges
 
 	for len(stack) > 0 {
 		t := pop(&stack)
@@ -59,23 +60,42 @@ inferred :: proc(inf: ^Inferred, allocator := context.allocator) -> (rules.Descr
 		}
 		if p.objects > 0 {
 			o := rules.Object{additional = rules.NONE, keys = rules.NONE}
-			if !p.collapsed && len(p.members) > 0 && p.forms != {} && inf != nil {
-				collapse_iterative(inf, inf_arena_alloc, p)
-				if inf.failed { return {}, .Out_Of_Memory }
+			collapsed_p: ^Summary
+			if !p.collapsed && len(p.members) > 0 && p.forms != {} {
+				if !tmp_init { tmp = {ranges = inf.ranges}; tmp_init = true }
+				if !inf_ensure(&tmp, allocator) { return {}, .Out_Of_Memory }
+				tmp_a := mem.dynamic_arena_allocator(&tmp.arena)
+				merged := inf_fresh(&tmp, tmp_a)
+				jstack, jerr := make([dynamic]Join_Pair, 0, len(p.members), allocator)
+				if jerr != nil || cap(jstack) == 0 { return {}, .Out_Of_Memory }
+				for om in p.members { _ = inf_push(&tmp, &jstack, Join_Pair{merged, om.at}) }
+				join_drain(&tmp, tmp_a, &jstack)
+				delete(jstack)
+				if tmp.failed { return {}, .Out_Of_Memory }
+				collapsed_p = merged
+			} else if p.collapsed {
+				collapsed_p = p.values
 			}
-			if p.collapsed {
-				if p.values != nil {
+			if p.collapsed || collapsed_p != nil {
+				if collapsed_p != nil {
 					val_idx, verr := alloc_desc_node(&d)
 					if verr != nil { return {}, .Out_Of_Memory }
 					o.additional = val_idx
-					if _, perr := append(&stack, Task{idx = val_idx, p = p.values}); perr != nil { return {}, .Out_Of_Memory }
+					if _, perr := append(&stack, Task{idx = val_idx, p = collapsed_p}); perr != nil { return {}, .Out_Of_Memory }
 				}
 			} else if len(p.members) > 0 {
-				base_sort.by(p.members[:], proc(x, y: Member_Seen) -> bool { return x.ordinal < y.ordinal })
-				list, lerr := make([]rules.Member, len(p.members), allocator)
-				if lerr != nil || len(list) < len(p.members) { delete(list, allocator); return {}, .Out_Of_Memory }
-				clear(&child_tasks)
-				for m, k in p.members {
+				order: [MAX_NAMES]int = ---
+				n_mem := len(p.members)
+				for k in 0 ..< n_mem {
+					ord := p.members[k].ordinal
+					j := k
+					for j > 0 && p.members[order[j - 1]].ordinal > ord { order[j] = order[j - 1]; j -= 1 }
+					order[j] = k
+				}
+				list, lerr := make([]rules.Member, n_mem, allocator)
+				if lerr != nil || len(list) < n_mem { delete(list, allocator); return {}, .Out_Of_Memory }
+				for k := n_mem - 1; k >= 0; k -= 1 {
+					m := p.members[order[k]]
 					at_idx, nerr := alloc_desc_node(&d)
 					if nerr != nil { delete(list, allocator); return {}, .Out_Of_Memory }
 					member_node, child_markup := at_idx, m.markup
@@ -85,18 +105,14 @@ inferred :: proc(inf: ^Inferred, allocator := context.allocator) -> (rules.Descr
 						d.nodes[wrapped].rules.markup = m.markup
 						member_node, child_markup = wrapped, .Any
 					}
-					name_copy, ncerr := desc_keep_text(&d, m.name)
+					name_copy, ncerr := rules.keep_text(&d, m.name)
 					if ncerr != nil { delete(list, allocator); return {}, .Out_Of_Memory }
 					list[k] = {name = name_copy, node = member_node, required = m.count == p.objects}
-					before_ct := len(child_tasks)
-					if _, cterr := append(&child_tasks, Task{idx = at_idx, p = m.at, markup = child_markup}); cterr != nil || len(child_tasks) == before_ct {
+					before_st := len(stack)
+					if _, perr := append(&stack, Task{idx = at_idx, p = m.at, markup = child_markup}); perr != nil || len(stack) == before_st {
 						delete(list, allocator)
 						return {}, .Out_Of_Memory
 					}
-				}
-				for k := len(child_tasks) - 1; k >= 0; k -= 1 {
-					before_st := len(stack)
-					if _, perr := append(&stack, child_tasks[k]); perr != nil || len(stack) == before_st { delete(list, allocator); return {}, .Out_Of_Memory }
 				}
 				o.members = list
 			}
@@ -136,7 +152,6 @@ join_drain :: proc(inf: ^Inferred, a: runtime.Allocator, stack: ^[dynamic]Join_P
 		dst, src := pair.dst, pair.src
 		if dst == nil || src == nil { continue }
 		dst.kinds += src.kinds
-		dst.numbers += src.numbers
 		dst.unranged ||= src.unranged
 		if src.ranged && !dst.unranged { widen_range(inf, a, dst, src.low, src.high) }
 		if src.strings > 0 {
@@ -192,15 +207,6 @@ alloc_desc_node :: proc(d: ^rules.Description) -> (rules.Node_Index, runtime.All
 }
 
 @(private = "file")
-desc_keep_text :: proc(d: ^rules.Description, s: string) -> (res: string, err: runtime.Allocator_Error) {
-	t := strings.clone(s, d.allocator) or_return
-	if len(s) > 0 && len(t) < len(s) { return "", .Out_Of_Memory }
-	before := len(d.texts)
-	if _, aerr := append(&d.texts, t); aerr != nil || len(d.texts) == before { delete(t, d.allocator); return "", .Out_Of_Memory }
-	return t, nil
-}
-
-@(private = "file")
 make_collected_node :: proc(d: ^rules.Description, item: rules.Node_Index, alone: bool) -> (res: rules.Node_Index, err: runtime.Allocator_Error) {
 	at := rules.Node_Index(len(d.nodes))
 	if _, nerr := append(&d.nodes, rules.Node{kinds = {.Array}, array = i32(len(d.arrays)), object = -1}); nerr != nil || len(d.nodes) == int(at) {
@@ -225,8 +231,8 @@ make_collected_node :: proc(d: ^rules.Description, item: rules.Node_Index, alone
 @(private = "file")
 ranges_of :: proc(d: ^rules.Description, p: ^Summary) -> (r: rules.Rules, ok: bool) {
 	if p.ranged && !p.unranged {
-		lo, e1 := desc_keep_text(d, p.low)
-		hi, e2 := desc_keep_text(d, p.high)
+		lo, e1 := rules.keep_text(d, p.low)
+		hi, e2 := rules.keep_text(d, p.high)
 		if e1 != nil || e2 != nil { return {}, false }
 		r.minimum, r.maximum = lo, hi
 	}

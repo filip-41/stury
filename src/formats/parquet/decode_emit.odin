@@ -28,15 +28,14 @@ format_uuid :: proc "contextless" (raw16: []u8, buf: []u8) -> (n: int, ok: bool)
 	if len(raw16) != 16 || len(buf) < 36 {
 		return 0, false
 	}
-	hex := "0123456789abcdef"
 	p := 0
 	for b, i in raw16 {
 		if i == 4 || i == 6 || i == 8 || i == 10 {
 			buf[p] = '-'
 			p += 1
 		}
-		buf[p] = hex[b >> 4]
-		buf[p + 1] = hex[b & 0x0F]
+		buf[p] = spell.HEX_LOWER[b >> 4]
+		buf[p + 1] = spell.HEX_LOWER[b & 0x0F]
 		p += 2
 	}
 	return p, true

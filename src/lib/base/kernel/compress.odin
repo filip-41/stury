@@ -81,9 +81,9 @@ when !NO_SIMD {
 
 // Packs bytes of `b` where `keep` is set into `out`, returning the count written.
 // Does 8 unconditional 8-byte stores (even if `keep == 0`), so `out` needs 64 writable bytes.
-// Requires `FEATURES[.V2]` (or `.V3`) on amd64.
+// Requires `FEATURES[T]` on amd64.
 @(require_results)
-compress :: #force_inline proc "contextless" (b: Block, keep: u64, out: [^]u8) -> int #no_bounds_check {
+compress :: #force_inline proc "contextless" ($T: Tier, b: Block, keep: u64, out: [^]u8) -> int #no_bounds_check {
 	when ODIN_DEBUG {
 		if out == nil {
 			intrinsics.trap()
@@ -100,15 +100,14 @@ compress :: #force_inline proc "contextless" (b: Block, keep: u64, out: [^]u8) -
 	} else {
 		counts := transmute(u64)simd.count_ones(transmute(#simd[8]u8)keep)
 		// Byte k of `sums` is the running kept count for groups 0..=k (byte 7 is the total).
-		ONES :: 0x0101_0101_0101_0101
-		sums := counts * ONES
+		sums := counts * SWAR_ONES
 		#unroll for k in 0 ..< 4 {
 			shift := 16 * uint(k)
 			lo := keep >> shift & 0xff
 			hi := keep >> (shift + 8) & 0xff
 			// Add 8 in vector regs to avoid GPR-to-NEON lane transfers on arm64.
 			lanes := transmute(V)[2]u64{KEEP_LANES[lo], KEEP_LANES[hi]} + HI_OFFSET
-			packed := transmute([2]u64)lookup(Tier(0), b[k], lanes)
+			packed := transmute([2]u64)lookup16(T, b[k], lanes)
 			lo_off := 0 if k == 0 else int(sums >> (shift - 8) & 0xff)
 			intrinsics.unaligned_store((^u64)(out[lo_off:]), packed[0])
 			intrinsics.unaligned_store((^u64)(out[int(sums >> shift & 0xff):]), packed[1])

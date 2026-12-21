@@ -9,11 +9,18 @@ import "core:simd"
 // On arm64 and `NO_SIMD`, `low:high` holds the raw 256-bit bitmap (`buckets == false`).
 // Elsewhere: `buckets == true` (<= 8 distinct non-empty high-nibble rows) uses `low[l] & high[h]`;
 // `buckets == false` stores low nibbles 0..7 in `low[h]` and 8..15 in `high[h]`.
-Byte_Set :: struct {
-	low, high: V,
-	buckets:   bool,
+when ODIN_ARCH != .arm64 && !NO_SIMD {
+	Byte_Set :: struct {
+		low, high: V,
+		buckets:   bool,
+	}
+	#assert(size_of(Byte_Set) == 48)
+} else {
+	Byte_Set :: struct {
+		low, high: V,
+	}
+	#assert(size_of(Byte_Set) == 32)
 }
-#assert(size_of(Byte_Set) == 48)
 
 // `members[b / 64]` bit `b % 64` selects byte `b`.
 @(require_results)
@@ -95,22 +102,29 @@ when !NO_SIMD {
 	@(private = "file")
 	in_set_reg :: #force_inline proc "contextless" (
 		$T: Tier,
-		w: #simd[VECTOR_BYTES[T]]u8,
+		w: #simd[$N]u8,
 		t: Byte_Set,
 		$BUCKETS: bool,
-	) -> #simd[VECTOR_BYTES[T]]u8 {
-		U :: #simd[VECTOR_BYTES[T]]u8
+	) -> #simd[N]u8 {
+		U :: #simd[N]u8
+		shuf :: #force_inline proc "contextless" ($T: Tier, tbl: V, idx: #simd[N]u8) -> #simd[N]u8 {
+			when N == 16 {
+				return lookup16(T, tbl, idx)
+			} else {
+				return lookup(T, tbl, idx)
+			}
+		}
 		when BUCKETS {
-			return simd.bit_and(lookup(T, t.low, simd.bit_and(w, U(0x0f))), lookup(T, t.high, simd.shr(w, U(4))))
+			return simd.bit_and(shuf(T, t.low, simd.bit_and(w, U(0x0f))), shuf(T, t.high, simd.shr(w, U(4))))
 		} else when ODIN_ARCH == .arm64 {
 			return simd.bit_and(lookup32(t.low, t.high, simd.shr(w, U(3))), simd.shl_masked(U(1), simd.bit_and(w, U(7))))
 		} else {
 			low := simd.bit_and(w, U(0x0f))
 			high := simd.shr(w, U(4))
 			first_half := simd.lanes_lt(low, U(8))
-			from_low := simd.bit_and(lookup(T, t.low, high), first_half)
-			row := simd.bit_or(from_low, simd.bit_and_not(lookup(T, t.high, high), first_half))
-			return simd.bit_and(row, lookup(T, NIBBLE_BITS, low))
+			from_low := simd.bit_and(shuf(T, t.low, high), first_half)
+			row := simd.bit_or(from_low, simd.bit_and_not(shuf(T, t.high, high), first_half))
+			return simd.bit_and(row, shuf(T, NIBBLE_BITS, low))
 		}
 	}
 
@@ -141,37 +155,23 @@ when !NO_SIMD {
 				acc = simd.bit_or(acc, m[i])
 			}
 			if !all_zero(acc) {
-				return lo + int(intrinsics.count_trailing_zeros(member_bits(T, m)))
+				return lo + int(intrinsics.count_trailing_zeros(pack(has(transmute(Block)m, 0xff))))
 			}
 		}
 		left := len(src) & 63
 		if 0 < left && left < 16 {
 			if v, live, ok := head16(raw_data(src)[full:], left); ok {
-				hit := simd.bit_and(simd.lanes_ne(in_set_reg(Tier(0), v, t, BUCKETS), V(0)), live)
+				hit := simd.bit_and(simd.lanes_ne(in_set_reg(T, v, t, BUCKETS), V(0)), live)
 				return full + int(first_lane16(hit)) if any_lane16(hit) else -1
 			}
 		}
 		if left > 0 {
 			m := in_set(T, load_padded(src, full), t, BUCKETS)
-			bits := member_bits(T, m) & (u64(1) << uint(left) - 1) // mask zero-padding in case 0x00 is in `t`
+			bits := pack(has(transmute(Block)m, 0xff)) & ((u64(1) << uint(left)) - 1) // mask zero-padding in case 0x00 is in `t`
 			if bits != 0 {
 				return full + int(intrinsics.count_trailing_zeros(bits))
 			}
 		}
 		return -1
-	}
-
-	@(private = "file")
-	member_bits :: #force_inline proc "contextless" (
-		$T: Tier,
-		m: [64 / VECTOR_BYTES[T]]#simd[VECTOR_BYTES[T]]u8,
-	) -> u64 {
-		N :: VECTOR_BYTES[T]
-		U :: #simd[N]u8
-		r: [64 / N]U
-		#unroll for i in 0 ..< 64 / N {
-			r[i] = simd.lanes_ne(m[i], U(0))
-		}
-		return pack(transmute(Block)r)
 	}
 }

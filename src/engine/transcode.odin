@@ -13,7 +13,6 @@ Transcode_Options :: encoding.Options
 parse_encoding      :: encoding.parse_encoding
 encoding_name       :: encoding.encoding_name
 detect_bom          :: encoding.detect_bom
-resolve_bom         :: encoding.resolve_bom
 transcode_to_utf8   :: encoding.transcode_to_utf8
 transcode_from_utf8 :: encoding.transcode_from_utf8
 
@@ -68,19 +67,20 @@ maybe_transcode_to_utf8 :: proc(
 	out: []u8,
 	detected: Encoding,
 	owned: bool,
+	had_bom: bool,
 	err: Transcode_Error,
 ) {
 	if len(src) == 0 {
-		return src, .Utf_8, false, {}
+		return src, .Utf_8, false, false, {}
 	}
 	if spec != nil {
 		if e, ok := entry_of_spec(spec); ok && e.binary {
-			return src, .Utf_8, false, {}
+			return src, .Utf_8, false, false, {}
 		}
 	}
 	if enc == .Auto {
 		if detect_binary_magic(src) != .None {
-			return src, .Utf_8, false, {}
+			return src, .Utf_8, false, false, {}
 		}
 		bom_enc, bom_len := encoding.detect_bom(src)
 		if bom_len == 0 {
@@ -88,7 +88,7 @@ maybe_transcode_to_utf8 :: proc(
 				return encoding.transcode_to_utf8(src, decl, opts, allocator)
 			}
 			if !opts.replace_invalid {
-				return src, .Utf_8, false, {}
+				return src, .Utf_8, false, false, {}
 			}
 		} else if bom_enc == .Utf_8 && !opts.replace_invalid {
 			// Preserve a UTF-8 BOM on XML declaring a non-UTF-8 encoding so XML rejects the BOM conflict.
@@ -98,7 +98,7 @@ maybe_transcode_to_utf8 :: proc(
 			}
 			if is_xml {
 				if _, dok := xml.declared_encoding(src[bom_len:]); dok {
-					return src, .Utf_8, false, {}
+					return src, .Utf_8, false, false, {}
 				}
 			}
 		}

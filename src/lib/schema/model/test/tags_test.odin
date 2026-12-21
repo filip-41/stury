@@ -4,7 +4,6 @@ package model_test
 import "core:testing"
 import "stury:lib/schema/check"
 import "stury:lib/schema/model"
-import "stury:lib/schema/rules"
 import "stury:testkit/mock"
 import "stury:testkit/util"
 
@@ -17,6 +16,7 @@ a_bound_on_an_enum_is_refused :: proc(t: ^testing.T) {
 	defer model.destroy(&reg)
 	testing.expect_value(t, model.register(&reg, model.Enum_Rule{type = Color, by_number = true}), nil)
 	m, err := model.compile(&reg, Painted)
+	defer model.error_destroy(err)
 	defer model.destroy(&m)
 	me, ok := err.(model.Model_Error)
 	testing.expectf(t, ok && me.kind == .Bad_Tag, "%v", err)
@@ -25,39 +25,20 @@ a_bound_on_an_enum_is_refused :: proc(t: ^testing.T) {
 @(test)
 bad_tags_and_unsatisfiable_rules_refuse_compile :: proc(t: ^testing.T) {
 	util.deadline(t)
-	Text_Bound :: struct {
-		s: string `model:">=1"`,
-	}
-	Fraction_Divisor :: struct {
-		n: i32 `model:"multiple_of=1.5"`,
-	}
-	Fraction_Bound :: struct {
-		n: i32 `model:">=1.5"`,
-	}
-	Both_Roles :: struct {
-		n: i32 `model:"read_only,write_only"`,
-	}
-	Unknown_Format :: struct {
-		s: string `model:"format=nope"`,
-	}
-	Count_On_Number :: struct {
-		n: i32 `model:"len>=1"`,
-	}
-	Swallowed_Pattern :: struct {
-		s: string `model:"pattern=^a,len>=1"`,
-	}
-	Unsat_Range :: struct {
-		n: u8 `model:">=300"`,
-	}
-	Unsat_Fixed :: struct {
-		xs: [3]int `model:"len>=4"`,
-	}
-	Not_Null_Int :: struct {
-		n: int `model:"not_null"`,
-	}
+	Text_Bound :: struct { s: string `model:">=1"` }
+	Fraction_Divisor :: struct { n: i32 `model:"multiple_of=1.5"` }
+	Fraction_Bound :: struct { n: i32 `model:">=1.5"` }
+	Both_Roles :: struct { n: i32 `model:"read_only,write_only"` }
+	Unknown_Format :: struct { s: string `model:"format=nope"` }
+	Count_On_Number :: struct { n: i32 `model:"len>=1"` }
+	Swallowed_Pattern :: struct { s: string `model:"pattern=^a,len>=1"` }
+	Unsat_Range :: struct { n: u8 `model:">=300"` }
+	Unsat_Fixed :: struct { xs: [3]int `model:"len>=4"` }
+	Not_Null_Int :: struct { n: int `model:"not_null"` }
 
 	check_bad :: proc(t: ^testing.T, $T: typeid, want_item: string, loc := #caller_location) {
 		m, err := model.compile(nil, T)
+		defer model.error_destroy(err)
 		defer model.destroy(&m)
 		me, ok := err.(model.Model_Error)
 		testing.expectf(t, ok && me.kind == .Bad_Tag && me.want.text == want_item, "got %v, want Bad_Tag(%s)", err, want_item, loc = loc)
@@ -79,9 +60,36 @@ bad_tags_and_unsatisfiable_rules_refuse_compile :: proc(t: ^testing.T) {
 	defer model.destroy(&reg)
 	testing.expect_value(t, model.register(&reg, model.Field_Rule_Of{Room, "nope", ">=1"}), nil)
 	m, uerr := model.compile(&reg, Room)
+	defer model.error_destroy(uerr)
 	defer model.destroy(&m)
 	me, ok := uerr.(model.Model_Error)
 	testing.expect(t, ok && me.kind == .Bad_Tag && me.want.type == Room && me.pointer == "nope")
+
+	// Compile errors own strings past registry/plan teardown (C1+C2).
+	Dup_Enum :: enum { Alpha, Beta }
+	ereg: model.Registry
+	testing.expect_value(t, model.register(&ereg, model.Enum_Rule{type = Dup_Enum, renames = {{member = "Alpha", name = "dup"}, {member = "Beta", name = "dup"}}}), nil)
+	em, eerr := model.compile(&ereg, Dup_Enum); defer model.destroy(&em); defer model.error_destroy(eerr)
+	model.destroy(&ereg)
+	eme, eok := eerr.(model.Model_Error)
+	testing.expect(t, eok && eme.kind == .Bad_Tag && eme.want.text == "dup")
+
+	Dup_Field :: struct { a: int `stury:"same"`, b: int `stury:"same"` }
+	dm, derr := model.compile(nil, Dup_Field); defer model.destroy(&dm); defer model.error_destroy(derr)
+	dme, dok := derr.(model.Model_Error)
+	testing.expect(t, dok && dme.kind == .Bad_Tag && dme.want.text == "same")
+
+	// `using`-flattened member lookup in register/default (C4).
+	Emb :: struct { inner: int }
+	Outer_Use :: struct { using emb: Emb }
+	ureg: model.Registry; defer model.destroy(&ureg)
+	testing.expect_value(t, model.register(&ureg, model.Field_Rule_Of{Outer_Use, "inner", ">=5"}), nil)
+	testing.expect_value(t, model.register(&ureg, Outer_Use, "inner", 7), nil)
+	um, ucerr := model.compile(&ureg, Outer_Use); defer model.destroy(&um); defer model.error_destroy(ucerr)
+	testing.expect_value(t, ucerr, nil)
+	uv: Outer_Use
+	testing.expect_value(t, both_load(t, &um, `{}`, &uv), nil)
+	testing.expect_value(t, uv.inner, 7)
 }
 
 @(test)
@@ -125,12 +133,8 @@ naming_renames_and_forbid_extra_and_roles :: proc(t: ^testing.T) {
 	testing.expect_value(t, text, `{"userId":99,"firstName":"ada"}`)
 
 	// The load and dump schemas judge the texts the load and the dump take.
-	load_desc, lerr := model.schema(&m, .Load)
-	defer rules.description_destroy(&load_desc)
-	testing.expect_value(t, lerr, nil)
-	lplan, lperr := check.compile(&load_desc)
+	lplan := compile_schema_check(t, &m, .Load)
 	defer check.plan_destroy(&lplan)
-	testing.expect_value(t, lperr.kind, rules.Error_Kind.None)
 
 	ok_res := mock.check_text(`{"firstName":"ada","secretKey":"pw"}`, &lplan)
 	defer check.result_destroy(&ok_res)
@@ -140,12 +144,8 @@ naming_renames_and_forbid_extra_and_roles :: proc(t: ^testing.T) {
 	defer check.result_destroy(&bad_res)
 	testing.expect(t, !bad_res.valid)
 
-	dump_desc, derr2 := model.schema(&m, .Dump)
-	defer rules.description_destroy(&dump_desc)
-	testing.expect_value(t, derr2, nil)
-	dplan, dperr := check.compile(&dump_desc)
+	dplan := compile_schema_check(t, &m, .Dump)
 	defer check.plan_destroy(&dplan)
-	testing.expect_value(t, dperr.kind, rules.Error_Kind.None)
 	dump_res := mock.check_text(text, &dplan)
 	defer check.result_destroy(&dump_res)
 	testing.expect(t, dump_res.valid)
@@ -165,6 +165,7 @@ member_offset_past_u32_is_refused :: proc(t: ^testing.T) {
 	util.deadline(t)
 	when size_of(uintptr) == 8 {
 		m, err := model.compile(nil, Far_Member)
+		defer model.error_destroy(err)
 		defer model.destroy(&m)
 		me, is_me := err.(model.Model_Error)
 		testing.expect(t, is_me)
@@ -192,6 +193,7 @@ union_arm_of_tagged_union_is_refused :: proc(t: ^testing.T) {
 	defer model.destroy(&reg)
 	testing.expect_value(t, model.register(&reg, model.Union_Rule{type = Outer_Tagged, mode = .Tag, tag = "kind"}), nil)
 	m, err := model.compile(&reg, Outer_Tagged)
+	defer model.error_destroy(err)
 	defer model.destroy(&m)
 	me, is_me := err.(model.Model_Error)
 	testing.expect(t, is_me)

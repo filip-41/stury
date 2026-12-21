@@ -3,7 +3,44 @@ package regex_tests
 import "core:math/rand"
 import "core:mem"
 import "core:strings"
+import "core:testing"
 import regex "stury:lib/base/regex"
+
+expect_parity :: proc(
+	t: ^testing.T,
+	pattern, text: string,
+	mode: Mode,
+	whether: bool,
+	require_dfa := false,
+	loc := #caller_location,
+) {
+	got := search(pattern, text, linear = true, flags = mode, whether = whether)
+	plain := search(pattern, text, linear = false, flags = mode, whether = whether)
+	if require_dfa {
+		testing.expectf(t, got.automaton, "%q expected DFA, got nil", pattern, loc = loc)
+	}
+	got.spent, got.automaton, plain.spent = 0, false, 0
+	testing.expectf(
+		t,
+		got == plain,
+		"%q on len=%d whether=%v: got %v want %v",
+		pattern,
+		len(text),
+		whether,
+		got,
+		plain,
+		loc = loc,
+	)
+}
+
+random_abc :: proc() -> string {
+	text := make([]byte, rand.int_max(11), context.temp_allocator)
+	letters := "aaabbc"
+	for &c in text {
+		c = letters[rand.int_max(6)]
+	}
+	return string(text)
+}
 
 // Returns an allocator over a growing arena kept in `arena`. The arena is destroyed when the caller's scope ends.
 @(deferred_in = mem.dynamic_arena_destroy)
@@ -65,9 +102,20 @@ compile_message :: proc(pattern: string, flags: Mode) -> string {
 	return strings.clone(err, context.temp_allocator)
 }
 
-// Searches `text` for `pattern`. With `flags.ecma` the pattern is ECMA's, otherwise jq's. With `linear` false the
-// automata and the visited set are off. With `whether` the search reads no bounds, and the span is 0..0 for a match.
-search :: proc(pattern, text: string, linear := true, flags := Mode{ecma = true}, whether := false) -> (f: Found) {
+// Searches `text` for `pattern` starting at `start`. With `flags.ecma` the pattern is ECMA's, otherwise jq's.
+// With `linear` false the automata and visited set are off. With `whether` no bounds are read.
+search :: proc(
+	pattern, text: string,
+	linear := true,
+	flags := Mode{ecma = true},
+	whether := false,
+	start := 0,
+	steps: u64 = 0,
+	caps_out: []int = nil,
+	spans := true,
+) -> (
+	f: Found,
+) {
 	f = {-1, -1, -1, -1, "", .None, 0, false}
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena)
@@ -78,7 +126,7 @@ search :: proc(pattern, text: string, linear := true, flags := Mode{ecma = true}
 		mem.dynamic_arena_allocator(&arena),
 		context.allocator,
 		automaton = linear,
-		spans = linear,
+		spans = linear && spans,
 	)
 	if err != "" {
 		f.err = strings.clone(err, context.temp_allocator)
@@ -88,15 +136,20 @@ search :: proc(pattern, text: string, linear := true, flags := Mode{ecma = true}
 	f.automaton = re.dfa != nil
 	scratch := scratch_of(context.allocator)
 	defer regex.scratch_destroy(&scratch)
-	caps: [4]int
-	found, search_err := regex.search(&re, text, 0, caps[:0 if whether else min(4, 2 * len(re.names))], &scratch)
+	local_caps: [4]int
+	caps := caps_out if caps_out != nil else local_caps[:0 if whether else min(4, 2 * len(re.names))]
+	found, search_err := regex.search(&re, text, start, caps, &scratch, steps)
 	f.err, f.kind, f.spent = strings.clone(
 		search_err.message,
 		context.temp_allocator,
 	), search_err.kind, int(scratch.spent)
 	if found {
-		f.lo, f.hi = caps[0], caps[1]
-		if len(re.names) > 1 && !whether {
+		if len(caps) >= 2 {
+			f.lo, f.hi = caps[0], caps[1]
+		} else {
+			f.lo, f.hi = 0, 0
+		}
+		if len(caps) >= 4 && !whether {
 			f.g1, f.g1_end = caps[2], caps[3]
 		}
 	}
@@ -159,11 +212,15 @@ generate :: proc(b: ^strings.Builder, depth: int) {
 			repeatable = false
 		}
 		if repeatable {
-			quantifiers := [?]string{"", "", "", "*", "+", "?", "*?", "+?", "??", "{2}", "{1,3}", "{2,}", "{0,2}?"}
-			strings.write_string(b, quantifiers[rand.int_max(len(quantifiers))])
+			strings.write_string(b, QUANTIFIERS[rand.int_max(13)])
 		}
 	}
 }
+
+@(private = "file", rodata)
+QUANTIFIERS := [?]string{"", "", "", "*", "+", "?", "*?", "+?", "??", "{2}", "{1,3}", "{2,}", "{0,2}?", "{3}"}
+@(private = "file", rodata)
+JQ_QUANTIFIERS := [?]string{"", "", "", "*", "+", "?", "*?", "+?", "{2}", "{1,3}", "{2,}"}
 
 // Writes a pattern drawn from the test's generator of the characters `a`, `b`, `é` and `😀`, classes, `^`, `$` and
 // groups, which the automaton runs.
@@ -202,23 +259,7 @@ generate_plain :: proc(b: ^strings.Builder, depth: int) {
 			nested(generate_plain, b, depth, "(?:", true)
 		}
 		if repeatable {
-			quantifiers := [?]string{
-				"",
-				"",
-				"",
-				"*",
-				"+",
-				"?",
-				"*?",
-				"+?",
-				"??",
-				"{2}",
-				"{1,3}",
-				"{2,}",
-				"{0,2}?",
-				"{3}",
-			}
-			strings.write_string(b, quantifiers[rand.int_max(len(quantifiers))])
+			strings.write_string(b, QUANTIFIERS[rand.int_max(len(QUANTIFIERS))])
 		}
 	}
 }
@@ -273,7 +314,6 @@ generate_jq :: proc(b: ^strings.Builder, depth: int) {
 		case:
 			nested(generate_jq, b, depth, "(?:", true)
 		}
-		quantifiers := [?]string{"", "", "", "*", "+", "?", "*?", "+?", "{2}", "{1,3}", "{2,}"}
-		strings.write_string(b, quantifiers[rand.int_max(len(quantifiers))])
+		strings.write_string(b, JQ_QUANTIFIERS[rand.int_max(len(JQ_QUANTIFIERS))])
 	}
 }

@@ -3,46 +3,9 @@ package base_sort
 // Polymorphic 3-way Dutch-flag introselect with in-place heapsort fallback.
 // Guarantees O(n) average time, O(n) on heavy duplicates, O(n log n) worst-case time, and zero allocations.
 
-@(private = "file")
-heapsort_slice_by :: proc(
-	xs: []$T,
-	user: rawptr,
-	$cmp: proc(a, b: T, user: rawptr) -> int,
-) {
-	n := len(xs)
-	if n <= 1 {
-		return
-	}
-	sift :: proc(a: []T, start, end: int, u: rawptr) {
-		root := start
-		for {
-			child := root * 2 + 1
-			if child > end {
-				break
-			}
-			if child + 1 <= end && cmp(a[child], a[child + 1], u) < 0 {
-				child += 1
-			}
-			if cmp(a[root], a[child], u) < 0 {
-				a[root], a[child] = a[child], a[root]
-				root = child
-			} else {
-				break
-			}
-		}
-	}
-	for start := (n - 2) / 2; start >= 0; start -= 1 {
-		sift(xs, start, n - 1, user)
-	}
-	for end := n - 1; end > 0; end -= 1 {
-		xs[end], xs[0] = xs[0], xs[end]
-		sift(xs, 0, end - 1, user)
-	}
-}
-
 // Places the element that sorting `xs` by `cmp` would put at index `k` into `xs[k]`,
-// partitioning `xs[:k]` <= `xs[k]` <= `xs[k + 1:]`.
-// Optional `tick` runs once per partition; returning `false` aborts early and returns `false`.
+// partitioning `xs[:k]` <= `xs[k]` <= `xs[k + 1:]`. Out-of-range `k` is a no-op returning `true`.
+// Optional `tick` runs per partition and per heapsort fallback step; returning `false` aborts early.
 introselect_by :: proc(
 	xs: []$T,
 	k: int,
@@ -50,18 +13,29 @@ introselect_by :: proc(
 	$cmp: proc(a, b: T, user: rawptr) -> int,
 	tick: proc(user: rawptr) -> bool = nil,
 ) -> bool {
-	if len(xs) <= 1 || k < 0 || k >= len(xs) {
+	if len(xs) <= 1 || k < 0 || k >= len(xs) || size_of(T) == 0 {
 		return true
 	}
 	lo, hi := 0, len(xs) - 1
-	budget := 64
+	budget := 0
+	for m := len(xs); m > 1; m >>= 1 {
+		budget += 2
+	}
 	for lo < hi {
 		if tick != nil && !tick(user) {
 			return false
 		}
-		if budget == 0 {
-			heapsort_slice_by(xs[lo:hi + 1], user, cmp)
+		if hi - lo == 1 {
+			if cmp(xs[hi], xs[lo], user) < 0 {
+				xs[lo], xs[hi] = xs[hi], xs[lo]
+			}
 			return true
+		}
+		if budget == 0 {
+			less :: proc(a, b, u: rawptr) -> bool {
+				return cmp((^T)(a)^, (^T)(b)^, u) < 0
+			}
+			return heapsort_bytes(raw_data(xs[lo:hi + 1]), hi - lo + 1, size_of(T), less, user, tick)
 		}
 		budget -= 1
 		mid := lo + (hi - lo) / 2

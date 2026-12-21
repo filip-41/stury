@@ -1,35 +1,11 @@
 package ops_diff
 
 import "base:intrinsics"
-import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Bottom-up hashing over `tape.Document` nodes and virtual XML/HTML `.Group` arrays.
 // Uses an explicit stack (`Differ.hash_stack`) and memoizes node hashes in `Differ.hashes`.
-
-// Hashes eight bytes a step, the last step reading the final eight bytes again when `s` is longer than eight, and a
-// shorter `s` as up to three overlapping loads.
-@(private)
-hash_bytes :: proc "contextless" (s: string, seed: u64 = 0) -> u64 #no_bounds_check {
-	n := len(s)
-	p := raw_data(s)
-	h := (u64(0xcbf29ce484222325) ~ seed) ~ u64(n)
-	if n >= 8 {
-		for i := 0; i + 8 < n; i += 8 {
-			h = (h ~ kernel.load8(p[i:])) * 0x9E3779B97F4A7C15
-			h ~= h >> 32
-		}
-		h = (h ~ kernel.load8(p[n - 8:])) * 0x9E3779B97F4A7C15
-	} else if n >= 4 {
-		w := u64(intrinsics.unaligned_load((^u32le)(p))) | u64(intrinsics.unaligned_load((^u32le)(p[n - 4:]))) << 32
-		h = (h ~ w) * 0x9E3779B97F4A7C15
-	} else if n > 0 {
-		w := u64(p[0]) | u64(p[n >> 1]) << 8 | u64(p[n - 1]) << 16
-		h = (h ~ w) * 0x9E3779B97F4A7C15
-	}
-	return spell.mix64(h)
-}
 
 @(private)
 HASH_SEED_OBJ :: u64(0x5A5A5A5A)
@@ -99,15 +75,11 @@ hash_val :: proc(d: ^Differ, side: int, v: Val, base_depth := 0) -> u64 {
 		d.too_deep = true
 		return 1
 	}
-	acc := HASH_SEED_ARR ~ d.opts.seed
-	for elem in v.group {
-		vh := hash_node(d, side, elem, base_depth + 1)
-		if d.too_deep || d.scratch_gate.refused {
-			return 1
-		}
-		acc = spell.mix64(acc ~ vh)
+	stack := &d.hash_stack
+	if _, aerr := append(stack, Hash_Frame{node = tape.NO_NODE, group = v.group, acc = HASH_SEED_ARR ~ d.opts.seed}); aerr != nil {
+		return 1
 	}
-	return nonzero_hash(spell.mix64(acc ~ u64(len(v.group))))
+	return hash_stack_loop(d, side, d.docs[side], d.hashes[side], base_depth, stack)
 }
 
 // Invariant: `at` is a valid container index in `d.docs[side].nodes` and `d.hashes[side]`.
@@ -184,6 +156,16 @@ hash_member_slow :: #force_no_inline proc(
 	return kh, false, false
 }
 
+@(private = "file", require_results)
+fast_plain_key_hash :: #force_inline proc "contextless" (d: ^Differ, doc: ^tape.Document, c: tape.Children, k_node: tape.Node_Index, grouped, plain_doc: bool) -> (kh: u64, ok: bool) #no_bounds_check {
+	if intrinsics.expect(plain_doc && (!grouped || c.once) && k_node != tape.NO_NODE, true) &&
+		intrinsics.expect(tape.plain_key_fail(&doc.nodes[k_node]) == 0, true) {
+		kt := doc.nodes[k_node]
+		return tape.text_hash64(doc.src[kt.lo:][:kt.n], d.opts.seed), true
+	}
+	return 0, false
+}
+
 // Invariant: `root` is a valid index in `d.docs[side].nodes` and `d.hashes[side]`; non-reentrant (reuses `d.hash_stack`).
 @(private, require_results)
 hash_node :: proc(d: ^Differ, side: int, root: tape.Node_Index, base_depth := 0) -> u64 #no_bounds_check {
@@ -192,9 +174,15 @@ hash_node :: proc(d: ^Differ, side: int, root: tape.Node_Index, base_depth := 0)
 	if h, done := resolve_hash_node(d, side, doc, hashes, root, base_depth); done {
 		return h
 	}
-	r := d.readers[side]
-
 	stack := &d.hash_stack
+	if !push_hash(d, side, stack, root) {
+		return 1
+	}
+	return hash_stack_loop(d, side, doc, hashes, base_depth, stack)
+}
+
+@(private = "file", require_results)
+hash_stack_loop :: proc(d: ^Differ, side: int, doc: ^tape.Document, hashes: []u64, base_depth: int, stack: ^[dynamic]Hash_Frame) -> u64 #no_bounds_check {
 	defer {
 		for &f in stack {
 			if f.node != tape.NO_NODE {
@@ -203,11 +191,7 @@ hash_node :: proc(d: ^Differ, side: int, root: tape.Node_Index, base_depth := 0)
 		}
 		clear(stack)
 	}
-
-	if !push_hash(d, side, stack, root) {
-		return 1
-	}
-
+	r := d.readers[side]
 	grouped := is_grouped(doc)
 	plain_doc := .Held not_in doc.flags
 	for len(stack) > 0 {
@@ -247,11 +231,8 @@ hash_node :: proc(d: ^Differ, side: int, root: tape.Node_Index, base_depth := 0)
 
 		kh := u64(1)
 		if f.is_obj {
-			if intrinsics.expect(plain_doc && (!grouped || f.c.once) && k_node != tape.NO_NODE, true) &&
-				intrinsics.expect(u8(doc.nodes[k_node].kind) - u8(tape.Kind.String) <= 1 && doc.nodes[k_node].spelling & tape.SPELLING_DECODE == 0, true) {
-				kt := doc.nodes[k_node]
-				kh = hash_bytes(string(doc.src[kt.lo:][:kt.n]), d.opts.seed)
-			} else {
+			fast_ok: bool
+			if kh, fast_ok = fast_plain_key_hash(d, doc, f.c, k_node, grouped, plain_doc); !fast_ok {
 				pushed, abort: bool
 				kh, pushed, abort = hash_member_slow(d, side, f, k_node, grouped, base_depth, stack, &v_node)
 				if abort {
@@ -275,7 +256,7 @@ hash_node :: proc(d: ^Differ, side: int, root: tape.Node_Index, base_depth := 0)
 			return 1
 		}
 	}
-	return hashes[root]
+	return 1
 }
 
 @(private = "file", cold, require_results)
@@ -285,7 +266,7 @@ hash_text_slow :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, t: tape
 	if !ok {
 		return 1
 	}
-	h := hash_bytes(s, d.opts.seed)
+	h := tape.text_hash64(transmute([]u8)s, d.opts.seed)
 	return spell.mix64(h ~ 0x9E3779B97F4A7C15) if t.kind == .Bytes else h
 }
 
@@ -304,7 +285,7 @@ hash_scalar :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, at: tape.N
 		return hash_number(d, doc, at)
 	case .String, .Plain:
 		if intrinsics.expect(t.spelling & tape.SPELLING_DECODE == 0 && .Held not_in doc.flags, true) {
-			return hash_bytes(string(doc.src[t.lo:][:t.n]), d.opts.seed)
+			return tape.text_hash64(doc.src[t.lo:][:t.n], d.opts.seed)
 		}
 		return hash_text_slow(d, doc, t)
 	case .Bytes:
@@ -322,10 +303,8 @@ member_key_hash :: #force_inline proc(
 	grouped, plain_doc: bool,
 ) -> (kh: u64, ok: bool) #no_bounds_check {
 	doc := d.docs[side]
-	if intrinsics.expect(plain_doc && (!grouped || c.once) && k_node != tape.NO_NODE, true) &&
-		intrinsics.expect(u8(doc.nodes[k_node].kind) - u8(tape.Kind.String) <= 1 && doc.nodes[k_node].spelling & tape.SPELLING_DECODE == 0, true) {
-		kt := doc.nodes[k_node]
-		return hash_bytes(string(doc.src[kt.lo:][:kt.n]), d.opts.seed), true
+	if fast_kh, fast_ok := fast_plain_key_hash(d, doc, c, k_node, grouped, plain_doc); fast_ok {
+		return fast_kh, true
 	}
 	buf: [256]u8 = ---
 	ks, _, kk, read_ok := read_member_key(d, side, c, k_node, buf[:])
@@ -337,7 +316,7 @@ member_key_hash :: #force_inline proc(
 
 @(private = "file")
 hash_member_key :: #force_inline proc "contextless" (kind: Class, ks: string, seed: u64 = 0) -> u64 {
-	h := hash_bytes(ks, seed)
+	h := tape.text_hash64(transmute([]u8)ks, seed)
 	if intrinsics.expect(kind == .String, true) {
 		return h
 	}

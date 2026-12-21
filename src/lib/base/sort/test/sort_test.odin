@@ -4,6 +4,19 @@ import "core:testing"
 import sort "stury:lib/base/sort"
 import util "stury:testkit/util"
 
+@(private = "file")
+Test_Err :: enum u8 { Ok, Budget }
+
+@(private = "file")
+Test_Ctx :: struct { calls, limit: int }
+
+@(private = "file")
+test_less_int :: proc(c: ^Test_Ctx, a, b: int) -> (bool, Test_Err) {
+	c.calls += 1
+	if c.limit > 0 && c.calls >= c.limit { return false, .Budget }
+	return a < b, .Ok
+}
+
 @(test)
 test_ordered_and_by :: proc(t: ^testing.T) {
 	util.deadline(t)
@@ -14,7 +27,7 @@ test_ordered_and_by :: proc(t: ^testing.T) {
 	sort.ordered(one)
 	testing.expect_value(t, one[0], 42)
 
-	// Reversed, duplicates, organ-pipe, and pseudo-random.
+	// Reversed, duplicates, and pseudo-random.
 	n := 2048
 	xs := make([]int, n)
 	defer delete(xs)
@@ -111,35 +124,37 @@ test_large_struct_elements :: proc(t: ^testing.T) {
 		testing.expect_value(t, a.pad[0], u8(a.seq))
 		testing.expect_value(t, a.pad[319], u8(a.seq ~ 0xAA))
 	}
+	Simd16 :: struct #align(16) { key: int, v: #simd[4]f32 }
+	s16: [24]Simd16
+	for &e, i in s16 { e = {key = 24 - i, v = {f32(i), 0, 0, 0}} }
+	sort.stable_by(s16[:], proc(a, b: Simd16) -> bool { return a.key < b.key })
+	for i in 1 ..< len(s16) { testing.expect(t, s16[i - 1].key < s16[i].key) }
+	sort.by(s16[:12], proc(a, b: Simd16) -> bool { return a.key > b.key })
+	for i in 1 ..< 12 { testing.expect(t, s16[i - 1].key > s16[i].key) }
+	Over32 :: struct #align(32) { key: int, pad: [24]u8 }
+	o32: [12]Over32
+	for &e, i in o32 { e.key = 12 - i }
+	sort.by(o32[:], proc(a, b: Over32) -> bool { return a.key < b.key })
+	for i in 1 ..< len(o32) { testing.expect(t, o32[i - 1].key < o32[i].key) }
 }
 
 @(test)
 test_merge_sort_by_stable_and_abort :: proc(t: ^testing.T) {
 	util.deadline(t)
-	Err :: enum u8 { Ok, Budget }
-	Item :: struct {
-		key: int,
-		seq: int,
-	}
-	Ctx :: struct {
-		calls: int,
-		limit: int,
-	}
-	cmp :: proc(c: ^Ctx, a, b: Item) -> (bool, Err) {
+	Item :: struct { key, seq: int }
+	cmp :: proc(c: ^Test_Ctx, a, b: Item) -> (bool, Test_Err) {
 		c.calls += 1
-		if c.limit > 0 && c.calls >= c.limit {
-			return false, .Budget
-		}
+		if c.limit > 0 && c.calls >= c.limit { return false, .Budget }
 		return a.key < b.key, .Ok
 	}
 
 	// Empty and single element need no scratch and perform zero comparisons.
 	{
-		c: Ctx
+		c: Test_Ctx
 		empty: []Item
-		testing.expect_value(t, sort.merge_sort_by(empty, nil, &c, cmp), Err.Ok)
+		testing.expect_value(t, sort.merge_sort_by(empty, nil, &c, cmp), Test_Err.Ok)
 		one := []Item{{key = 5, seq = 0}}
-		testing.expect_value(t, sort.merge_sort_by(one, nil, &c, cmp), Err.Ok)
+		testing.expect_value(t, sort.merge_sort_by(one, nil, &c, cmp), Test_Err.Ok)
 		testing.expect_value(t, c.calls, 0)
 	}
 
@@ -156,8 +171,8 @@ test_merge_sort_by_stable_and_abort :: proc(t: ^testing.T) {
 			state = state * 6364136223846793005 + 1442695040888963407
 			items[i] = {key = int((state >> 32) % 11), seq = i}
 		}
-		c: Ctx
-		testing.expect_value(t, sort.merge_sort_by(items, scratch, &c, cmp), Err.Ok)
+		c: Test_Ctx
+		testing.expect_value(t, sort.merge_sort_by(items, scratch, &c, cmp), Test_Err.Ok)
 		for i in 1 ..< n {
 			a, b := items[i - 1], items[i]
 			testing.expect(t, a.key < b.key || (a.key == b.key && a.seq < b.seq))
@@ -168,8 +183,8 @@ test_merge_sort_by_stable_and_abort :: proc(t: ^testing.T) {
 	{
 		items := []Item{{5, 0}, {1, 1}, {4, 2}, {2, 3}, {3, 4}, {0, 5}, {6, 6}, {2, 7}}
 		scratch: [8]Item
-		c := Ctx{limit = 3}
-		testing.expect_value(t, sort.merge_sort_by(items, scratch[:], &c, cmp), Err.Budget)
+		c := Test_Ctx{limit = 3}
+		testing.expect_value(t, sort.merge_sort_by(items, scratch[:], &c, cmp), Test_Err.Budget)
 		testing.expect_value(t, c.calls, 3)
 	}
 }
@@ -177,65 +192,69 @@ test_merge_sort_by_stable_and_abort :: proc(t: ^testing.T) {
 @(test)
 test_heap_sift_top_k_and_abort :: proc(t: ^testing.T) {
 	util.deadline(t)
-	Err :: enum u8 { Ok, Failed }
-	Ctx :: struct {
-		calls: int,
-		limit: int,
-	}
-	less_int :: proc(c: ^Ctx, a, b: int) -> (bool, Err) {
-		c.calls += 1
-		if c.limit > 0 && c.calls >= c.limit {
-			return false, .Failed
-		}
-		return a < b, .Ok
-	}
 
 	// Maintain smallest-K elements using a max-heap ordered by `<` (`heap[0]` is worst/largest).
 	input := []int{42, 7, 19, 3, 88, 12, 5, 1, 99, 7, 25, 0, 14}
 	K :: 5
 	heap: [K]int
 	size := 0
-	c: Ctx
+	c: Test_Ctx
 	for v in input {
 		if size < K {
 			heap[size] = v
 			size += 1
-			testing.expect_value(t, sort.heap_sift_up_by(heap[:size], size - 1, &c, less_int), Err.Ok)
+			testing.expect_value(t, sort.heap_sift_up_by(heap[:size], size - 1, &c, test_less_int), Test_Err.Ok)
 		} else {
-			better, err := less_int(&c, v, heap[0])
-			testing.expect_value(t, err, Err.Ok)
+			better, err := test_less_int(&c, v, heap[0])
+			testing.expect_value(t, err, Test_Err.Ok)
 			if better {
 				heap[0] = v
-				testing.expect_value(t, sort.heap_sift_down_by(heap[:size], 0, &c, less_int), Err.Ok)
+				testing.expect_value(t, sort.heap_sift_down_by(heap[:size], 0, &c, test_less_int), Test_Err.Ok)
 			}
 		}
 	}
 
 	// Sort the top-K slice using the exact same comparator.
 	scratch: [K]int
-	testing.expect_value(t, sort.merge_sort_by(heap[:size], scratch[:size], &c, less_int), Err.Ok)
+	testing.expect_value(t, sort.merge_sort_by(heap[:size], scratch[:size], &c, test_less_int), Test_Err.Ok)
 	want := []int{0, 1, 3, 5, 7}
 	for v, i in want {
 		testing.expect_value(t, heap[i], v)
 	}
 
 	// Out-of-bounds indices are safe no-ops.
-	testing.expect_value(t, sort.heap_sift_up_by(heap[:], 0, &c, less_int), Err.Ok)
-	testing.expect_value(t, sort.heap_sift_up_by(heap[:], -1, &c, less_int), Err.Ok)
-	testing.expect_value(t, sort.heap_sift_up_by(heap[:], K, &c, less_int), Err.Ok)
-	testing.expect_value(t, sort.heap_sift_down_by(heap[:], -1, &c, less_int), Err.Ok)
-	testing.expect_value(t, sort.heap_sift_down_by(heap[:], K, &c, less_int), Err.Ok)
+	testing.expect_value(t, sort.heap_sift_up_by(heap[:], 0, &c, test_less_int), Test_Err.Ok)
+	testing.expect_value(t, sort.heap_sift_up_by(heap[:], -1, &c, test_less_int), Test_Err.Ok)
+	testing.expect_value(t, sort.heap_sift_up_by(heap[:], K, &c, test_less_int), Test_Err.Ok)
+	testing.expect_value(t, sort.heap_sift_down_by(heap[:], -1, &c, test_less_int), Test_Err.Ok)
+	testing.expect_value(t, sort.heap_sift_down_by(heap[:], K - 1, &c, test_less_int), Test_Err.Ok)
+	testing.expect_value(t, sort.heap_sift_down_by(heap[:], K, &c, test_less_int), Test_Err.Ok)
 
 	// Immediate abort on error in both sift_up and sift_down.
 	{
 		h := []int{10, 5, 3, 2, 100}
-		fc := Ctx{limit = 1}
-		testing.expect_value(t, sort.heap_sift_up_by(h, 4, &fc, less_int), Err.Failed)
+		fc := Test_Ctx{limit = 1}
+		testing.expect_value(t, sort.heap_sift_up_by(h, 4, &fc, test_less_int), Test_Err.Budget)
 		testing.expect_value(t, fc.calls, 1)
 
 		h2 := []int{1, 10, 9, 5, 4}
-		fc2 := Ctx{limit = 2}
-		testing.expect_value(t, sort.heap_sift_down_by(h2, 0, &fc2, less_int), Err.Failed)
+		fc2 := Test_Ctx{limit = 2}
+		testing.expect_value(t, sort.heap_sift_down_by(h2, 0, &fc2, test_less_int), Test_Err.Budget)
 		testing.expect_value(t, fc2.calls, 2)
 	}
+}
+
+@(test)
+test_introselect_tick_fallback :: proc(t: ^testing.T) {
+	util.deadline(t)
+	base := [40]int{1, 34, 36, 3, 22, 15, 5, 29, 23, 7, 24, 33, 9, 40, 19, 11, 26, 38, 13, 0, 35, 2, 28, 4, 17, 6, 31, 8, 30, 10, 21, 12, 27, 14, 32, 16, 25, 18, 37, 20}
+	cmp :: proc(a, b: int, _: rawptr) -> int { return -1 if a < b else (1 if a > b else 0) }
+	tick :: proc(u: rawptr) -> bool { c := (^Test_Ctx)(u); c.calls += 1; return c.limit == 0 || c.calls < c.limit }
+	a := base; c := Test_Ctx{limit = 22}
+	testing.expect(t, !sort.introselect_by(a[:], 39, &c, cmp, tick))
+	testing.expect_value(t, c.calls, 22)
+	b := base; c = {}
+	testing.expect(t, sort.introselect_by(b[:], 39, &c, cmp, tick))
+	testing.expect_value(t, b[39], 40)
+	for v in b[:39] { testing.expect(t, v <= 40) }
 }

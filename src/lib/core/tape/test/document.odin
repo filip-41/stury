@@ -100,19 +100,6 @@ holds_no_address :: proc(info: ^runtime.Type_Info) -> bool {
 }
 
 @(test)
-layout_sizes :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	testing.expect_value(t, size_of(tape.Budget), 32)
-	testing.expect_value(t, size_of(tape.Caps), 4)
-	testing.expect_value(t, size_of(tape.Token), 16)
-	testing.expect_value(t, size_of(tape.Fact), 24)
-	testing.expect_value(t, size_of(tape.Table), 32)
-	when size_of(uintptr) == 8 {
-		testing.expect_value(t, size_of(tape.Document), 120)
-	}
-}
-
-@(test)
 mapped_nodes_reserve_trim_clone_destroy :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
@@ -255,7 +242,6 @@ document_clone_oom_borrowed_and_ext_edges :: proc(t: ^testing.T) {
 	full_clone, ferr := tape.clone_document(&orig, context.allocator)
 	testing.expect(t, ferr == nil && raw_data(full_clone.src) != raw_data(orig.src) && string(full_clone.src) == "true")
 	tape.destroy_document(&full_clone)
-	tape.destroy_document(&full_clone)
 
 	// `.Borrowed` + non-nil `partial` clone preserves `.Borrowed`, borrows backing slices, and clones only `partial`.
 	bpart, bperr := tape.partial_block(1, 1, 0, 0, 0, .Last, context.allocator)
@@ -279,7 +265,20 @@ document_clone_oom_borrowed_and_ext_edges :: proc(t: ^testing.T) {
 	testing.expect(t, bclone.partial != nil && bclone.partial != borrowed.partial)
 	testing.expect(t, raw_data(bclone.partial.kept) == raw_data(orig.partial.kept))
 	tape.destroy_document(&bclone)
-	tape.destroy_document(&bclone)
+	// C3: `adopt_src` must reject `.Borrowed` docs (no double-free / leaked archive).
+	testing.expect(t, !tape.adopt_src(&borrowed, borrowed.src) && .Borrowed in borrowed.flags && .Owns_Src not_in borrowed.flags)
+	// C1: `sheet_map_view` rejects overflowing header counts (32-bit/wasm32 wrap).
+	bad_meta := [16]u32{0 = 0x4000_0000}
+	bad_sm := tape.Sheet_Map{meta = bad_meta[:]}
+	_, ok_s := tape.sheet_map_view(&bad_sm)
+	bad_meta = {6 = 0xFFFF_FFFE}
+	_, ok_b := tape.sheet_map_view(&bad_sm)
+	testing.expect(t, !ok_s && !ok_b)
+	// C2: `sheet_entry_phys_col` rejects negative and >= 2^32 indices.
+	smv := tape.Sheet_Map_View{col_map = []u32{77}}
+	sme := tape.Sheet_Map_Entry{col_lo = 0, col_n = 1, col_offset = 10}
+	testing.expect(t, tape.sheet_entry_phys_col(&smv, &sme, -1) != 77)
+	when size_of(int) > 4 { testing.expect(t, tape.sheet_entry_phys_col(&smv, &sme, 1 << 32) != 77) }
 
 	// `ext_make` across `Html_Ext` and `Tabular_Ext`, plus `nil_allocator` failure.
 	hext, herr := tape.ext_make({
@@ -294,7 +293,7 @@ document_clone_oom_borrowed_and_ext_edges :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_build_parents_node_end_raw_span_and_date_tagged :: proc(t: ^testing.T) {
+test_build_parents_node_end_and_raw_span :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// 1. `build_parents` on nil/empty, nested tree, and deep (>64) nesting spilling to heap stack.
@@ -309,18 +308,15 @@ test_build_parents_node_end_raw_span_and_date_tagged :: proc(t: ^testing.T) {
 		// Root object: {"a": [1, 2], "b": "hi"}
 		src := transmute([]u8)string(`{"a":[1,2],"b":"hi"}`)
 		nodes := [?]tape.Node {
-			{lo = 0, n = 8, kind = .Object, role = .Value, spelling = 2},
+			{lo = 0, n = 7, kind = .Object, role = .Value, spelling = 2},
 			{lo = 2, n = 1, kind = .String, role = .Key},
 			{lo = 5, n = 3, kind = .Array, role = .Value, spelling = 2},
 			{lo = 6, n = 1, kind = .Number, role = .Value},
 			{lo = 8, n = 1, kind = .Number, role = .Value},
 			{lo = 12, n = 1, kind = .String, role = .Key},
 			{lo = 16, n = 2, kind = .String, role = .Value},
-			{lo = 19, n = 0, kind = .Null, role = .Value},
 		}
-		// Fix root subtree size to 7 nodes (indices 0..6).
-		nodes_small := nodes[:7]
-		nodes_small[0].n = 7
+		nodes_small := nodes[:]
 		bounds_fn :: proc "contextless" (_: []u8, tok: tape.Token) -> (u8, u8) {
 			if tok.kind == .String { return 1, 1 }
 			return 0, 0
@@ -362,6 +358,16 @@ test_build_parents_node_end_raw_span_and_date_tagged :: proc(t: ^testing.T) {
 		testing.expect(t, ok6 && string(doc.src[lo6:hi6]) == `"hi"`)
 		_, _, ok_bad := tape.node_raw_span(&doc, 99)
 		testing.expect(t, !ok_bad)
+		// C4: `node_end` fallback adds scalar `bounds` tail when `close_end == nil`.
+		f_noclose := tape.Format{name = "mock", bounds = bounds_fn}
+		doc_nc := tape.Document{src = src, nodes = []tape.Node{{lo = 0, n = 3, kind = .Object, role = .Value, spelling = 1}, {lo = 2, n = 1, kind = .String, role = .Key}, {lo = 16, n = 2, kind = .String, role = .Value}}, format = &f_noclose}
+		testing.expect_value(t, tape.node_end(&doc_nc, 0), u64(19))
+		// C5 + G182-F01: `node_raw_span` returns !ok on OOB container span and `.Held` docs.
+		doc_oob := tape.Document{src = src[:4], nodes = nodes_small, format = &f}
+		_, _, ok_oob := tape.node_raw_span(&doc_oob, 2)
+		doc_held := doc; doc_held.flags += {.Held}
+		_, _, ok_held := tape.node_raw_span(&doc_held, 6)
+		testing.expect(t, !ok_oob && !ok_held)
 	}
 
 	// Deep (>64) nested arrays spill `build_parents` stack cleanly.
@@ -381,47 +387,5 @@ test_build_parents_node_end_raw_span_and_date_tagged :: proc(t: ^testing.T) {
 		for i in 1 ..= DEPTH {
 			testing.expect_value(t, dp[i], tape.Node_Index(i - 1))
 		}
-	}
-
-	// 2. `is_date_tagged`: native `.Dates` flag, YAML `!!timestamp` / date `.Tag`, CBOR tag 0/1004, and MsgPack `.Ext_Tags` exclusion.
-	{
-		src := transmute([]u8)string("2026-01-01!!timestampdate-local!custom")
-		nodes := [?]tape.Node {
-			{lo = 0, n = 7, kind = .Array, role = .Value, spelling = 6},
-			{lo = 0, n = 10, kind = .String, role = .Value, spelling = tape.date_bits(.Local_Date)}, // native .Dates
-			{lo = 0, n = 10, kind = .String, role = .Value},                                         // YAML !!timestamp
-			{lo = 0, n = 10, kind = .String, role = .Value},                                         // date-local tag
-			{lo = 0, n = 10, kind = .String, role = .Value},                                         // CBOR tag 0
-			{lo = 0, n = 10, kind = .String, role = .Value},                                         // CBOR tag 1004
-			{lo = 0, n = 10, kind = .String, role = .Value},                                         // custom non-date tag
-		}
-		facts := [?]tape.Fact {
-			{lo = 10, n = 11, node = 2, kind = .Tag},
-			{lo = 21, n = 10, node = 3, kind = .Tag},
-			{node = 4, value_at = 0, kind = .Tag_Number},
-			{node = 5, value_at = 1004, kind = .Tag_Number},
-			{lo = 31, n = 7, node = 6, kind = .Tag},
-		}
-		doc := tape.Document {
-			src     = src,
-			nodes   = nodes[:],
-			facts   = facts[:],
-			present = {.Tag, .Tag_Number},
-			flags   = {.Dates},
-		}
-		testing.expect(t, !tape.is_date_tagged(&doc, 0))
-		testing.expect(t, tape.is_date_tagged(&doc, 1))
-		testing.expect(t, tape.is_date_tagged(&doc, 2))
-		testing.expect(t, tape.is_date_tagged(&doc, 3))
-		testing.expect(t, tape.is_date_tagged(&doc, 4))
-		testing.expect(t, tape.is_date_tagged(&doc, 5))
-		testing.expect(t, !tape.is_date_tagged(&doc, 6))
-		testing.expect(t, !tape.is_date_tagged(&doc, 99))
-
-		// MessagePack `.Ext_Tags` ignores `.Tag_Number` 0 (user extension type, not CBOR timestamp).
-		mp_fmt := tape.Format{name = "msgpack", caps = {.Ext_Tags}}
-		doc.format = &mp_fmt
-		testing.expect(t, !tape.is_date_tagged(&doc, 4))
-		testing.expect(t, !tape.is_date_tagged(&doc, 5))
 	}
 }

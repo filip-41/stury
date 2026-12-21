@@ -1,6 +1,5 @@
 package parquet
 
-import "base:intrinsics"
 import "base:runtime"
 import "core:strings"
 import "stury:lib/core/tape"
@@ -28,8 +27,7 @@ PARQUET_FLAT_INFER_CFG :: ops_write.Columnar_Infer_Config{
 	start_depth     = 1,
 	depth_refusal   = .Malformed,
 	check_time_utc  = true,
-	allow_nested    = false,
-	refuse_nested   = false,
+	nested          = .Stop,
 }
 
 @(private)
@@ -55,108 +53,30 @@ apply_date_kind_to_schema_element :: proc "contextless" (se: ^Schema_Element, dk
 	}
 }
 
-@(private = "file", require_results)
-infer_merge_number :: #force_inline proc(
-	doc: ^tape.Document,
-	src: []u8,
-	val: tape.Node_Index,
-	t: tape.Node,
-	fast_text_num: bool,
-	col: ^Col_Infer,
-) -> Write_Error {
-	cur := col.num
-	is_dsv := doc.format != nil && doc.format.options == .Dsv
-	if intrinsics.expect(cur == .None && col.seen, false) {
-		if is_dsv {
-			col.phys, col.is_utf8, col.num, col.date_kind, col.time_utc, col.seen = .Byte_Array, true, .None, .None, false, true
-			return nil
-		}
-		return ops_write.Refused{val, .No_Spelling}
+@(private = "file")
+node_to_col_infer :: proc "contextless" (n: ^ops_write.Columnar_Node) -> Col_Infer {
+	col := Col_Infer{
+		name      = n.name,
+		num       = n.num,
+		nullable  = n.nullable,
+		seen      = n.seen,
+		date_kind = n.date_kind,
+		time_utc  = n.time_utc,
 	}
-	next, ok := tape.widen_number_node(cur, doc, src, val, t, fast_text_num)
-	if intrinsics.expect(!ok, false) {
-		if is_dsv {
-			col.phys, col.is_utf8, col.num, col.date_kind, col.time_utc, col.seen = .Byte_Array, true, .None, .None, false, true
-			return nil
-		}
-		return ops_write.Refused{val, .No_Spelling}
-	}
-	if intrinsics.expect(next != cur, false) {
-		col.num = next
-		col.phys = .Double if next == .Float else .Int64
-		col.seen = true
-	}
-	return nil
-}
-
-@(private = "file", require_results)
-infer_cell :: #force_inline proc(
-	doc: ^tape.Document,
-	src: []u8,
-	fast_text_num: bool,
-	val: tape.Node_Index,
-	t: tape.Node,
-	col: ^Col_Infer,
-	text_scratch: ^[dynamic]u8,
-	has_nested: ^bool,
-) -> Write_Error {
-	is_dsv := doc.format != nil && doc.format.options == .Dsv
-	#partial switch t.kind {
-	case .Null:
+	n.name = "" // ownership transferred to `col`
+	if !n.seen || n.kind == .Null {
+		col.phys = .Int32
 		col.nullable = true
-	case .True, .False:
-		if !col.seen {
-			col.phys, col.seen = .Boolean, true
-		} else if col.phys != .Boolean {
-			if is_dsv {
-				col.phys, col.is_utf8, col.num, col.date_kind, col.time_utc = .Byte_Array, true, .None, .None, false
-			} else {
-				return ops_write.Refused{val, .No_Spelling}
-			}
+	} else {
+		#partial switch n.kind {
+		case .Boolean: col.phys = .Boolean
+		case .Int64:   col.phys = .Int64
+		case .Double:  col.phys = .Double
+		case .Utf8:    col.phys, col.is_utf8 = .Byte_Array, true
+		case .Binary:  col.phys, col.is_utf8 = .Byte_Array, false
 		}
-	case .Number:
-		return infer_merge_number(doc, src, val, t, fast_text_num, col)
-	case .String, .Plain:
-		if !col.seen {
-			col.phys, col.is_utf8, col.seen = .Byte_Array, true, true
-			if .Dates in doc.flags {
-				dk, tu := ops_write.columnar_node_date_kind(doc, val, text_scratch)
-				if dk != .None {
-					col.date_kind = dk
-					col.time_utc = tu
-				}
-			}
-		} else if col.phys != .Byte_Array || !col.is_utf8 {
-			if is_dsv {
-				col.phys, col.is_utf8, col.num, col.date_kind, col.time_utc = .Byte_Array, true, .None, .None, false
-			} else {
-				return ops_write.Refused{val, .No_Spelling}
-			}
-		} else if col.date_kind != .None {
-			if .Dates not_in doc.flags {
-				col.date_kind = .None
-				col.time_utc = false
-			} else {
-				dk, tu := ops_write.columnar_node_date_kind(doc, val, text_scratch)
-				if dk != col.date_kind || (dk == .Local_Time && tu != col.time_utc) {
-					col.date_kind = .None
-					col.time_utc = false
-				}
-			}
-		}
-	case .Bytes:
-		if !col.seen {
-			col.phys, col.is_utf8, col.seen = .Byte_Array, false, true
-		} else if col.phys != .Byte_Array || col.is_utf8 {
-			return ops_write.Refused{val, .No_Spelling}
-		}
-	case .Array, .Object:
-		has_nested^ = true
-		return nil
-	case:
-		return ops_write.Refused{val, .Not_A_Table}
 	}
-	return nil
+	return col
 }
 
 // Materializes flat `ops_write.Columnar_Node` columns into `[]Col_Infer`, transferring `name` ownership.
@@ -168,28 +88,7 @@ materialize_flat_cols :: proc(nodes: []^ops_write.Columnar_Node, a: runtime.Allo
 	}
 	cols = make([]Col_Infer, len(nodes), a) or_return
 	for n, i in nodes {
-		col := Col_Infer{
-			name      = n.name,
-			num       = n.num,
-			nullable  = n.nullable,
-			seen      = n.seen,
-			date_kind = n.date_kind,
-			time_utc  = n.time_utc,
-		}
-		n.name = "" // ownership transferred to `cols[i]`
-		if !n.seen || n.kind == .Null {
-			col.phys = .Int32
-			col.nullable = true
-		} else {
-			#partial switch n.kind {
-			case .Boolean: col.phys = .Boolean
-			case .Int64:   col.phys = .Int64
-			case .Double:  col.phys = .Double
-			case .Utf8:    col.phys, col.is_utf8 = .Byte_Array, true
-			case .Binary:  col.phys, col.is_utf8 = .Byte_Array, false
-			}
-		}
-		cols[i] = col
+		cols[i] = node_to_col_infer(n)
 	}
 	return cols, nil
 }
@@ -205,10 +104,11 @@ infer_parquet_columns :: proc(
 ) -> (cols: []Col_Infer, has_nested: bool, err: Write_Error) {
 	if tab_tbl != nil && len(rows) > 0 {
 		fast_text_num := tape.has_fast_text_numbers(doc)
-		list := make([dynamic]Col_Infer, 0, len(tab_keys), a) or_return
-		defer if err != nil || has_nested {
-			for c in list { delete(c.name, a) }
-			delete(list)
+		is_dsv := doc.format != nil && doc.format.options == .Dsv
+		nodes_list := make([dynamic]ops_write.Columnar_Node, 0, len(tab_keys), a) or_return
+		defer {
+			for &n in nodes_list { delete(n.name, a) }
+			delete(nodes_list)
 		}
 
 		ncols := len(tab_keys)
@@ -217,7 +117,7 @@ infer_parquet_columns :: proc(
 			if st == .Out_Of_Memory { return nil, false, runtime.Allocator_Error.Out_Of_Memory }
 			if st != .Ok { return nil, false, ops_write.Refused{0, .No_Spelling} }
 			name_cp := strings.clone(hname, a) or_return
-			if _, aerr := append(&list, Col_Infer{name = name_cp}); aerr != nil {
+			if _, aerr := append(&nodes_list, ops_write.Columnar_Node{name = name_cp}); aerr != nil {
 				delete(name_cp, a)
 				return nil, false, aerr
 			}
@@ -225,7 +125,7 @@ infer_parquet_columns :: proc(
 
 		nodes := raw_data(doc.nodes)
 		src := doc.src
-		list_p := raw_data(list)
+		list_p := raw_data(nodes_list)
 		max_cells := 0
 		#no_bounds_check for row_at in rows {
 			rn := nodes[row_at]
@@ -241,27 +141,26 @@ infer_parquet_columns :: proc(
 			}
 			for j in 0 ..< cells {
 				val := row_at + 1 + tape.Node_Index(j)
-				infer_cell(doc, src, fast_text_num, val, nodes[val], &list_p[j], text_scratch, &has_nested) or_return
-				if has_nested { return nil, true, nil }
+				vt := nodes[val]
+				handled, serr := ops_write.columnar_merge_scalar(doc, src, val, vt, &list_p[j], fast_text_num, true, is_dsv, text_scratch)
+				if handled {
+					if serr != nil { return nil, false, serr }
+					continue
+				}
+				if vt.kind == .Array || vt.kind == .Object {
+					return nil, true, nil
+				}
+				return nil, false, ops_write.Refused{val, .Not_A_Table}
 			}
 			for j in cells ..< ncols {
 				list_p[j].nullable = true
 			}
 		}
-		if max_cells < ncols {
-			for j in max_cells ..< ncols {
-				delete(list[j].name, a)
-			}
-			resize(&list, max_cells)
+		cols = make([]Col_Infer, max_cells, a) or_return
+		for j in 0 ..< max_cells {
+			cols[j] = node_to_col_infer(&nodes_list[j])
 		}
-		for &col in list {
-			if !col.seen {
-				col.phys = .Int32
-				col.nullable = true
-			}
-		}
-		shrink(&list)
-		return list[:], false, nil
+		return cols, false, nil
 	}
 
 	root := ops_write.Columnar_Node{kind = .Struct, seen = true}

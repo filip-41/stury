@@ -64,9 +64,7 @@ walk_text :: #force_inline proc "contextless" (
 		return 0, tape.Fault{rules = rules, kind = .Truncated, detail = codes.no_item}, false
 	}
 	r, took, _ := walk_item(W, L, WALK_LEVELS, MAX_LEVELS, LAX, src, 0, opts, tape.read_depth(opts), tape.read_steps(opts), h, regs, allocator, ctx, init_fn, run_fn)
-	if u8(r) == 0 && u64(r) >> 16 < u64(len(src)) {
-		r = hook.walk_result(u64(r) >> 16, u8(tape.Fault_Kind.Bad_Char), codes.trailing)
-	}
+	r = finish_trailing(r, u64(len(src)), codes)
 	at, e, _ := hook.walk_error(r, rules)
 	return at, e, took
 }
@@ -120,23 +118,12 @@ walk_item :: #force_inline proc "contextless" (
 	return r, w.tolerated, left
 }
 
-// Hook used by binary record framing to capture a single map member key token and stop immediately.
-Member_Key :: struct {
-	protocol: hook.Protocol(hook.NO_HOOKS_CAPS, hook.Unused, hook.Unused, hook.Unused),
-	key:      tape.Token,
-}
-
-member_key_hook :: #force_inline proc "contextless" (h: ^Member_Key, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
-	h.key = t
-	return s, .Stop
-}
-
 // Handles an oversized container count in a window (deferring to `s.claims` for whole-text parity) or parallel part (`whole`).
 count_short :: proc "contextless" (s: ^Piece, whole, i, hl, arg, pair: u64, codes: Detail_Codes) -> hook.Walk_Result {
 	if s != nil && s.more {
 		need := max(u64) if arg > (max(u64) - i - hl) >> pair else i + hl + (arg << pair)
 		context = runtime.Context{allocator = s.claims.allocator}
-		if build.try_append(&s.claims, [2]u64{i, need}) != nil {
+		if tape.try_append(&s.claims, [2]u64{i, need}) != nil {
 			return hook.walk_result(i, hook.WALK_NO_MEMORY)
 		}
 		return 0
@@ -150,14 +137,13 @@ count_short :: proc "contextless" (s: ^Piece, whole, i, hl, arg, pair: u64, code
 // Shared `judge_item` body for binary hook protocols: scopes `w`'s levels at `d` and runs a hookless walk.
 judge_item :: #force_inline proc "contextless" (
 	w: ^$W,
-	no_hooks_w: ^$NW,
 	lo, d, d0, top0: u64,
-	$run_fn: proc "contextless" (w: ^NW, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result,
+	$run_fn: proc "contextless" (w: ^$NW, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result,
 ) -> hook.Walk_Result {
 	#assert(size_of(W) == size_of(NW))
 	saved := hook.levels_scope(w, d)
 	regs: hook.Regs
-	r := run_fn(no_hooks_w, lo, d0, top0, &regs)
+	r := run_fn((^NW)(w), lo, d0, top0, &regs)
 	hook.levels_leave(w, saved)
 	return r
 }
@@ -238,11 +224,6 @@ deepen :: #force_inline proc "contextless" (w: ^$W, hs: ^hook.Regs, at: u64) -> 
 	return k
 }
 
-// Whether more bytes follow the current window of a piece-streamed record reader.
-window_more :: #force_inline proc "contextless" (r: ^tape.Records) -> bool {
-	return r.opts.pieces != nil && !r.opts.pieces.last
-}
-
 // Common validation and initialization for binary `records_open` (CBOR / MessagePack).
 records_init :: proc(
 	r: ^tape.Records,
@@ -272,7 +253,7 @@ item_refused :: proc "contextless" (
 	rules: ^tape.Rules,
 	codes: Detail_Codes,
 ) -> build.Frame_Step {
-	more := window_more(r)
+	more := tape.window_more(r)
 	if more && u8(res) == u8(tape.Fault_Kind.Truncated) {
 		return .Wait
 	}
@@ -305,7 +286,7 @@ record_frame :: #force_inline proc(
 	if r.framing == .Concatenated && r.at != .Done {
 		n := u64(len(r.src))
 		if r.pos >= n {
-			if !window_more(&r.records) {
+			if !tape.window_more(&r.records) {
 				r.at = .Done
 			}
 			return
@@ -339,7 +320,7 @@ record_frame :: #force_inline proc(
 			codes := get_codes()
 			return item_refused(&r.records, &r.frame, hook.walk_result(r.pos, u8(tape.Fault_Kind.Bad_Char), codes.trailing), get_rules(), codes)
 		}
-		return .Wait if window_more(&r.records) else .Done
+		return .Wait if tape.window_more(&r.records) else .Done
 	}
 	lo, ok = build.frame_path(r, &r.frame, format, get_rules(), allocator, open, child, pass, tail)
 	return lo, u64(len(r.src)), ok
@@ -434,18 +415,6 @@ verbatim_root :: #force_inline proc "contextless" (
 	return doc.src[start:doc.root_close], true
 }
 
-// Estimates a bounded window end offset `win_end` (`pos < win_end <= n`) for `cap` records of average byte size `avg`,
-// returning `ok = false` only when `min_window > 0` and the estimated span is below `min_window`.
-concat_window_end :: #force_inline proc "contextless" (pos, n, index, avg: u64, cap: int, min_window: u64 = 0) -> (win_end: u64, ok: bool) {
-	rem := n - pos
-	if avg == 0 || u64(cap) > rem / avg { return n, min_window == 0 || rem >= min_window }
-	est := u64(cap) * avg
-	if min_window > 0 && est < min_window { return 0, false }
-	pad := est / 8 if index >= 64 else est / 3
-	target := rem if est >= rem - pad else est + pad
-	return n if target >= rem - rem / 4 else pos + target, true
-}
-
 @(private = "file")
 concat_prepare_local :: #force_inline proc "contextless" (lr: ^$R, src: []u8, opts: tape.Options, max_bytes: u64, chunk: ^tape.Record_Chunk, spec: $Spec, scratch: runtime.Allocator) {
 	lr^ = {}
@@ -465,7 +434,7 @@ records_next_concat_parallel :: proc(
 		d := (^Next_Data)(data)
 		lr: R = ---
 		for {
-			k, ok := build.next_worker_next(nw)
+			k, ok := build.worker_cursor_next(&nw.claim, len(nw.chunks))
 			if !ok { return }
 			chunk := &nw.chunks[k]
 			if chunk.astray || chunk.limit == 0 { chunk.end_pos = chunk.lo; continue }
@@ -481,16 +450,16 @@ records_next_concat_parallel :: proc(
 // Shared parallel `.Concatenated` record scan driver for binary formats (`cbor`, `msgpack`).
 records_scan_concat_parallel :: proc(
 	r: ^$R, format: ^tape.Format, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, cap: int,
-	$S: $Spec, read: tape.Read_Options, caller: runtime.Allocator, plan_window: build.Plan_Window, whole_fast: bool,
+	$S: $Spec, read: tape.Read_Options, caller: runtime.Allocator, plan_window: build.Plan_Window,
 	$scan_one: proc(lr: ^R, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, backing, batch_alloc: runtime.Allocator, lent: ^[]tape.Node) -> int,
 	whole_fn: proc(src: []u8, opts: tape.Options, max_bytes: u64, block: ^tape.Record_Block, blk_alloc, batch_alloc, scratch: runtime.Allocator, chunks: []tape.Record_Chunk, cursor: ^uint, out: []tape.Record, docs: []tape.Document) = nil,
 ) -> (int, bool) {
 	Whole_Fn :: proc(src: []u8, opts: tape.Options, max_bytes: u64, block: ^tape.Record_Block, blk_alloc, batch_alloc, scratch: runtime.Allocator, chunks: []tape.Record_Chunk, cursor: ^uint, out: []tape.Record, docs: []tape.Document)
-	Scan_Data :: struct { src: []u8, opts: tape.Options, max_bytes: u64, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, whole_fast: bool, whole_fn: Whole_Fn }
+	Scan_Data :: struct { src: []u8, opts: tape.Options, max_bytes: u64, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, whole_fn: Whole_Fn }
 	run_worker :: proc(data: rawptr, sw: ^build.Scan_Worker, wid: int) {
 		d := (^Scan_Data)(data)
 		block := &sw.blocks[wid].block
-		if d.whole_fast && d.whole_fn != nil {
+		if d.whole_fn != nil {
 			opts := d.opts
 			opts.runner, opts.scratch = nil, sw.scratch
 			scratch := sw.scratch if sw.scratch.procedure != nil else block.backing
@@ -501,7 +470,7 @@ records_scan_concat_parallel :: proc(
 		inited := false
 		lent: []tape.Node
 		for {
-			k, ok := build.scan_worker_next(sw)
+			k, ok := build.worker_cursor_next(&sw.claim, len(sw.chunks))
 			if !ok { break }
 			chunk := &sw.chunks[k]
 			if chunk.astray || chunk.limit == 0 { chunk.end_pos = chunk.lo; continue }
@@ -514,6 +483,6 @@ records_scan_concat_parallel :: proc(
 		}
 		if inited { block^ = lr.block }
 	}
-	sd := Scan_Data{r.src, r.opts, r.max_bytes, demand, out, docs, read, whole_fast, whole_fn}
-	return build.records_scan_chunks(r, format, demand, docs, 0, cap, caller, &sd, nil, nil, run_worker, plan_window, whole_fast)
+	sd := Scan_Data{r.src, r.opts, r.max_bytes, demand, out, docs, read, whole_fn}
+	return build.records_scan_chunks(r, format, demand, docs, 0, cap, caller, &sd, nil, nil, run_worker, plan_window, whole_fn != nil)
 }

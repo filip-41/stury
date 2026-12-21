@@ -1428,7 +1428,7 @@ parse_builtin :: proc(ctx: ^Eval_Ctx, args: []query.Value, is_try: bool) -> (que
 		pl := tape.origin_map_place(spans, transmute([]u8)text, u64(res.furthest_pos))
 		line, col = int(pl.line), int(pl.col)
 	} else {
-		line, col = line_col_of(text, res.furthest_pos)
+		line, col = peg.offset_to_line_col(text, res.furthest_pos)
 		if orig, has_orig := origin.?; has_orig {
 			if line == 1 {
 				col += int(orig.col)

@@ -68,7 +68,7 @@ plan_anchor_reorder :: proc(cx: ^Cx, h: Handle, c: u32, items: []Item, removed: 
 			if b.place > a.place { continue }
 			for x in a.names {
 				if slice.contains(b.names[:], x) {
-					return false, edit.refuse(.Bad_Order, "reorder changes shadowing order of duplicate YAML anchor", tape.Node_Index(c), cx.lo[c])
+					return false, edit.refuse(.Bad_Order, "reorder changes shadowing order of duplicate YAML anchor", cx.lo[c])
 				}
 			}
 		}
@@ -100,7 +100,7 @@ plan_anchor_reorder :: proc(cx: ^Cx, h: Handle, c: u32, items: []Item, removed: 
 		a_end := sw.anchor + subtree_len(doc, tape.Node_Index(sw.anchor))
 		if doc.nodes[sw.alias].role == .Key {
 			if is_container(doc.nodes[sw.anchor].kind) || bytes.index_byte(cx.src[cx.lo[sw.anchor]:cx.hi[sw.anchor]], '\n') >= 0 {
-				return false, edit.refuse(.Bad_Order, "cannot move multiline or container anchor into mapping key alias", tape.Node_Index(c), cx.lo[c])
+				return false, edit.refuse(.Bad_Order, "cannot move multiline or container anchor into mapping key alias", cx.lo[c])
 			}
 		}
 		// Check nested anchors/swaps inside `sw.anchor`.
@@ -108,7 +108,7 @@ plan_anchor_reorder :: proc(cx: ^Cx, h: Handle, c: u32, items: []Item, removed: 
 			if oidx == idx { continue }
 			if other.anchor > sw.anchor && other.anchor < a_end {
 				if place_of[other.k_alias] < place_of[sw.k_alias] {
-					return false, edit.refuse(.Bad_Order, "nested anchor reorder conflicts with outer anchor move", tape.Node_Index(c), cx.lo[c])
+					return false, edit.refuse(.Bad_Order, "nested anchor reorder conflicts with outer anchor move", cx.lo[c])
 				}
 				other.skip = true
 			}
@@ -123,7 +123,7 @@ plan_anchor_reorder :: proc(cx: ^Cx, h: Handle, c: u32, items: []Item, removed: 
 				if !o.skip && o.anchor == targ { targ_pos = place_of[o.k_alias]; break }
 			}
 			if targ_pos > place_of[sw.k_alias] {
-				return false, edit.refuse(.Bad_Order, "moving anchor would place nested alias before its target anchor", tape.Node_Index(c), cx.lo[c])
+				return false, edit.refuse(.Bad_Order, "moving anchor would place nested alias before its target anchor", cx.lo[c])
 			}
 		}
 		// Moving raw source bytes of an edited anchor subtree would drop edits or overlap child splices.
@@ -131,7 +131,7 @@ plan_anchor_reorder :: proc(cx: ^Cx, h: Handle, c: u32, items: []Item, removed: 
 			if ch, has := cx.ov.by_base[tape.Node_Index(j)]; has {
 				if cn, ok := edit.get_node(cx.ov, ch); ok && cn.has_edits {
 					if !cx.opts.reflow {
-						return false, edit.refuse(.Layout_Reflow_Needed, "reordering an edited YAML anchor requires reflow", tape.Node_Index(c), cx.lo[c])
+						return false, edit.refuse(.Layout_Reflow_Needed, "reordering an edited YAML anchor requires reflow", cx.lo[c])
 					}
 					emit_yaml_reflow(cx, h, c) or_return
 					return true, nil
@@ -331,7 +331,7 @@ unshare_or_refuse_subtree_anchors :: proc(cx: ^Cx, root: u32, detail: string) ->
 	for j := root; j < end; j += 1 {
 		if cx.frozen[j] != .Anchored || (.Live_Anchor not_in cx.flags[j]) { continue }
 		if !cx.opts.reflow {
-			return edit.refuse(.Alias_Edit_Requires_Reflow, detail, tape.Node_Index(j), cx.lo[j])
+			return edit.refuse(.Alias_Edit_Requires_Reflow, detail, cx.lo[j])
 		}
 		unshare_anchor(cx, j, strip_source = false) or_return
 	}

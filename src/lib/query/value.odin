@@ -198,10 +198,11 @@ Entry :: struct {
 
 // A document the run's values read. Its nodes, text and index are freed with the block when `owned`.
 Doc_Block :: struct {
-	using block: Block,
-	doc:         tape.Document,
-	index:       tape.Doc_Index,
-	owned:       bool,
+	using block:     Block,
+	doc:             tape.Document,
+	index:           tape.Doc_Index,
+	owned:           bool,
+	may_repeat_keys: bool,
 }
 
 // The most entries an object finds a key in by comparing each.
@@ -469,6 +470,7 @@ write_document_node_json :: proc(h: ^Heap, out: ^[dynamic]u8, doc_val: Value, at
 @(private)
 init_doc_block :: proc "contextless" (h: ^Heap, d: ^Doc_Block, doc: tape.Document, owned: bool) {
 	d.doc, d.owned, d.index = doc, owned, {allocator = heap_allocator(h), seed = h.seed}
+	d.may_repeat_keys = (doc.partial.dups == .Group || doc.partial.dups == .All) if doc.partial != nil else (doc.format == nil || doc.format.dups == .Group || doc.format.dups == .All)
 	if doc.format != nil && doc.format.dups == .Group {
 		d.flags |= BLOCK_GROUPS_NAMES
 	}

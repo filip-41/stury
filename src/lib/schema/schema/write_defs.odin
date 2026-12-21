@@ -4,6 +4,8 @@ package schema
 import "base:runtime"
 import "core:strconv"
 import "core:strings"
+import "stury:lib/base/spell"
+import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/rules"
 
@@ -29,22 +31,10 @@ dynamic_reached :: proc(w: ^Schema_Writer, name: string) -> bool {
 	return false
 }
 
-@(private = "file", cold)
-count_grow :: #force_no_inline proc(w: ^Schema_Writer, ptr: ^[^]Count_Item, slen, scap: ^int) -> bool {
-	new_cap := scap^ * 2
-	fresh, err := make([]Count_Item, new_cap, w.allocator)
-	if err != nil || len(fresh) < new_cap { w.oom = true; return false }
-	copy(fresh, ptr^[:slen^])
-	if scap^ > INLINE_COUNT { free(ptr^, w.allocator) }
-	ptr^ = raw_data(fresh)
-	scap^ = new_cap
-	return true
-}
-
 @(private = "file")
 count_push :: proc(w: ^Schema_Writer, ptr: ^[^]Count_Item, slen, scap: ^int, node: rules.Node_Index, by_ref: bool) {
 	if node == rules.NONE { return }
-	if slen^ == scap^ && !count_grow(w, ptr, slen, scap) { return }
+	if slen^ == scap^ && !sw_grow(w, ptr, slen, scap, INLINE_COUNT) { return }
 	ptr^[slen^] = Count_Item{node, by_ref}
 	slen^ += 1
 }
@@ -119,8 +109,9 @@ keep_owned_name :: proc(w: ^Schema_Writer, owned: ^[dynamic]string, parts: ..str
 @(private = "file")
 record_def_ref :: #force_inline proc(w: ^Schema_Writer, j: rules.Node_Index, name: string) -> bool {
 	off := len(w.refs_buf)
-	if _, err := append(&w.refs_buf, DEFS); err != nil { w.oom = true; return false }
-	if _, err := append(&w.refs_buf, name); err != nil { w.oom = true; return false }
+	if _, err := append(&w.refs_buf, DEFS); err != nil || len(w.refs_buf) == off { w.oom = true; return false }
+	mid := len(w.refs_buf)
+	if _, err := append(&w.refs_buf, name); err != nil || (len(name) > 0 && len(w.refs_buf) == mid) { w.oom = true; return false }
 	w.ref_spans[j] = {u32(off), u32(len(w.refs_buf) - off)}
 	return true
 }
@@ -135,47 +126,42 @@ name_defs :: proc(w: ^Schema_Writer) {
 		delete(owned_names)
 	}
 	ibuf: [24]u8 = ---
-	if len(w.defs) <= INLINE_TAKEN {
-		taken_inline: [INLINE_TAKEN]string = ---
-		taken_n := 0
-		has_name :: #force_inline proc "contextless" (buf: []string, s: string) -> bool {
+	use_inline := len(w.defs) <= INLINE_TAKEN
+	taken_inline: [INLINE_TAKEN]string = ---
+	taken_n := 0
+	taken: map[string]bool
+	if !use_inline {
+		terr: runtime.Allocator_Error
+		taken, terr = make(map[string]bool, len(w.defs), w.allocator)
+		if terr != nil { w.oom = true; return }
+	}
+	defer if !use_inline { delete(taken) }
+	has_taken :: #force_inline proc "contextless" (use_inline: bool, buf: []string, m: map[string]bool, s: string) -> bool {
+		if use_inline {
 			for prev in buf { if prev == s { return true } }
 			return false
 		}
-		for j in w.defs {
-			name := w.d.names[j] or_else ""
-			if name == "" || !plain_name(name) || has_name(taken_inline[:taken_n], name) {
-				cand, ok := keep_owned_name(w, &owned_names, "n", strconv.write_int(ibuf[:], i64(j), 10))
-				if !ok { return }
-				for has_name(taken_inline[:taken_n], cand) {
-					cand, ok = keep_owned_name(w, &owned_names, cand, "_")
-					if !ok { return }
-				}
-				name = cand
-			}
-			taken_inline[taken_n] = name
-			taken_n += 1
-			if !record_def_ref(w, j, name) { return }
-		}
-		return
+		return s in m
 	}
-	taken, terr := make(map[string]bool, len(w.defs), w.allocator)
-	if terr != nil { w.oom = true; return }
-	defer delete(taken)
 	for j in w.defs {
 		name := w.d.names[j] or_else ""
-		if name == "" || taken[name] || !plain_name(name) {
+		if name == "" || !plain_name(name) || has_taken(use_inline, taken_inline[:taken_n], taken, name) {
 			cand, ok := keep_owned_name(w, &owned_names, "n", strconv.write_int(ibuf[:], i64(j), 10))
 			if !ok { return }
-			for taken[cand] {
+			for has_taken(use_inline, taken_inline[:taken_n], taken, cand) {
 				cand, ok = keep_owned_name(w, &owned_names, cand, "_")
 				if !ok { return }
 			}
 			name = cand
 		}
-		before_taken := len(taken)
-		taken[name] = true
-		if len(taken) == before_taken { w.oom = true; return }
+		if use_inline {
+			taken_inline[taken_n] = name
+			taken_n += 1
+		} else {
+			before_taken := len(taken)
+			taken[name] = true
+			if len(taken) == before_taken { w.oom = true; return }
+		}
 		if !record_def_ref(w, j, name) { return }
 	}
 }
@@ -246,54 +232,35 @@ home_of :: proc "contextless" (w: ^Schema_Writer, j: rules.Node_Index) -> rules.
 	return w.d.root if (!w.anchored || w.d.nodes[j].resource == j) else w.d.nodes[j].resource
 }
 
-// True when `rules.write_decimal(rules.decimal_of(s))` is guaranteed to spell `s` byte-for-byte.
-@(private = "file")
-is_canonical_decimal :: proc "contextless" (s: string) -> bool {
-	if s == "0" { return true }
-	i := 0
-	if i < len(s) && s[i] == '-' { i += 1 }
-	if i >= len(s) { return false }
-	if s[i] == '0' {
-		i += 1
-		if i >= len(s) || s[i] != '.' { return false }
-		i += 1
-		zeros := 0
-		for i < len(s) && s[i] == '0' { zeros += 1; i += 1 }
-		if zeros > 20 || i >= len(s) { return false }
-		for ; i < len(s); i += 1 {
-			if s[i] < '0' || s[i] > '9' { return false }
+@(private)
+dynamic_anchor_name :: proc(w: ^Schema_Writer, x: rules.Anchor, buf: []u8) -> string {
+	if !strings.has_prefix(x.name, "$") { return x.name }
+	n := copy(buf, "_")
+	n += copy(buf[n:], x.name[1:])
+	for {
+		clash := false
+		for o in w.d.anchors {
+			if o.resource == x.resource && o.node != x.node && o.name == string(buf[:n]) { clash = true; break }
 		}
-		return s[len(s) - 1] != '0'
+		if !clash || n >= len(buf) { break }
+		buf[n] = '_'
+		n += 1
 	}
-	if s[i] < '1' || s[i] > '9' { return false }
-	start := i
-	i += 1
-	for i < len(s) && s[i] >= '0' && s[i] <= '9' { i += 1 }
-	if i == len(s) { return i - start <= 20 }
-	if s[i] != '.' { return false }
-	i += 1
-	if i >= len(s) { return false }
-	for ; i < len(s); i += 1 {
-		if s[i] < '0' || s[i] > '9' { return false }
-	}
-	return s[len(s) - 1] != '0'
+	return string(buf[:n])
 }
 
 @(private)
 sw_put_number :: proc(w: ^Schema_Writer, name, text: string) {
 	sw_key(w, name)
-	if is_canonical_decimal(text) {
+	if tape.is_json_number(transmute([]u8)text) {
 		tw_number(&w.tw, text)
 		return
 	}
-	if rules.valid_decimal_text(text) {
+	if spell.valid_decimal_text(text) {
 		strings.builder_reset(&w.num_buf)
-		rules.write_decimal(&w.num_buf, rules.decimal_of(text))
+		rules.write_decimal(&w.num_buf, spell.decimal_parse(text))
 		tw_number(&w.tw, strings.to_string(w.num_buf))
 		return
-	}
-	if strings.contains_any(text, "xX") {
-		if n, ok := strconv.parse_i64_maybe_prefixed(text); ok { tw_int(&w.tw, n); return }
 	}
 	sw_refuse(w, name)
 }

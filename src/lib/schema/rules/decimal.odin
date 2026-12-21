@@ -4,19 +4,9 @@ import "core:strconv"
 import "core:strings"
 import "stury:lib/base/spell"
 
-Decimal :: spell.Decimal
-valid_decimal_text :: spell.valid_decimal_text
-normalize_decimal_text :: spell.normalize_decimal_text
-decimal_of :: spell.decimal_parse
-decimal_compare :: spell.decimal_compare
-decimal_i64 :: spell.decimal_i64
-decimal_u64 :: spell.decimal_u64
-integral :: spell.decimal_integral
-decimal_multiple_of :: spell.decimal_multiple_of
-
 @(private = "file") PLAIN_ZEROS :: 20
 
-write_decimal :: proc(b: ^strings.Builder, d: Decimal) {
+write_decimal :: proc(b: ^strings.Builder, d: spell.Decimal) {
 	if d.head == "" { strings.write_byte(b, '0'); return }
 	if d.neg { strings.write_byte(b, '-') }
 	n := i128(len(d.head) + len(d.tail))
@@ -49,7 +39,7 @@ write_decimal :: proc(b: ^strings.Builder, d: Decimal) {
 }
 
 @(private)
-write_point :: proc(b: ^strings.Builder, d: Decimal, offset: i128 = 0) {
+write_point :: proc(b: ^strings.Builder, d: spell.Decimal, offset: i128 = 0) {
 	if d.wide == "" {
 		buf: [41]u8 = ---
 		strings.write_string(b, strconv.write_bits_128(buf[:], u128(d.point + offset), 10, true, 128, strconv.digits, {}))
@@ -75,5 +65,7 @@ write_point :: proc(b: ^strings.Builder, d: Decimal, offset: i128 = 0) {
 		digits[i] = u8('0' + digit)
 	}
 	if add && carry != 0 { inject_at(&b.buf, start, u8('1')) }
-	for start + 1 < len(b.buf) && b.buf[start] == '0' { ordered_remove(&b.buf, start) }
+	z := start
+	for z + 1 < len(b.buf) && b.buf[z] == '0' { z += 1 }
+	if z > start { remove_range(&b.buf, start, z) }
 }

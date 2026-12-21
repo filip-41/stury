@@ -47,7 +47,10 @@ scan_element :: #force_inline proc "contextless" (h: ^Scanner, s: hook.Regs, f: 
 					return s, false
 				}
 			case tape.Slice:
-				if !scan_slice_pick(h, step, index, edge.to, d) {
+				if slice_takes(step, index, 0) {
+					scan_put(&h.picks, edge.to)
+					h.flags += {.By_Place}
+				} else if .Settles in h.flags && index == tape.slice_cut(step) && !scan_cut(h, edge.to, d) {
 					return s, false
 				}
 			}
@@ -107,7 +110,7 @@ scan_node_moved :: #force_inline proc "contextless" (at: ^tape.Node_Index, lo, h
 // `#no_bounds_check` invariants: `from.node <= hi <= builder_cursor(&h.b, s)` and every list length recorded in `from`
 // is `<=` the current list length.
 @(private = "file", cold, require_results)
-scan_drop :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.Regs, f: ^Scan_Frame, from: Scan_Ring, hi: tape.Node_Index) -> hook.Regs #no_bounds_check {
+scan_drop :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.Regs, f: ^Scan_Frame, from: Scan_Ring, hi: tape.Node_Index, dropped: u64 = 1) -> hook.Regs #no_bounds_check {
 	s := s
 	lo := from.node
 	gone := hi - lo
@@ -118,7 +121,7 @@ scan_drop :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.Regs, f: 
 	end := builder_cursor(&h.b, s)
 	copy(h.b.doc.nodes[lo:], h.b.doc.nodes[hi:end])
 	s.a -= u64(gone) * size_of(tape.Node)
-	s.b -= 1
+	s.b -= dropped
 	for &a in h.answers.data[from.answers:h.answers.len] {
 		if a.pos >= 2 * u64(hi) {
 			a.pos -= 2 * u64(gone)
@@ -179,6 +182,7 @@ scan_drop :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.Regs, f: 
 			r.kept -= gone_kept
 			r.missing -= gone_missing
 			r.counts -= gone_counts
+			// Clamp defensively: `facts_from` rewound past `from.facts` over leading element facts.
 			r.facts -= min(r.facts, gone_facts)
 		}
 	}
@@ -217,7 +221,8 @@ scan_shed :: proc "contextless" (h: ^Scanner, from: int) #no_bounds_check {
 		span := last_dead - first_dead + 1
 		if span <= len(prefix_buf) {
 			prefix = prefix_buf[:span]
-		} else if h.scratch.procedure != nil && (h.b.budget == nil || u64(span) * size_of(u32) <= hook.memory_budget_left(h.b.budget)) {
+		} else if h.scratch.procedure != nil && span <= max(int) / size_of(u32) &&
+			(h.b.budget == nil || u64(span) * size_of(u32) <= hook.memory_budget_left(h.b.budget)) {
 			context = h.b.ctx
 			if raw, err := runtime.mem_alloc_non_zeroed(span * size_of(u32), align_of(u32), h.scratch); hook.took(err, raw_data(raw), span) == nil {
 				prefix = ([^]u32)(raw_data(raw))[:span]
@@ -272,33 +277,31 @@ scan_shed :: proc "contextless" (h: ^Scanner, from: int) #no_bounds_check {
 	h.answers.len = u32(n)
 }
 
-// Whether a step from the end of the array `f`, which has `f.count` elements, takes element `e`.
-// `#no_bounds_check` invariant: `f.live + f.n_live <= h.live.len`.
+// Checks (or collects into `h.picks` when `collect`) demand nodes taking element `e` of array `f`.
+// `#no_bounds_check` invariant: `f.live + f.n_live <= h.live.len` (and `h.picks.cap` fits edges when `collect`).
 @(private = "file", require_results)
-scan_ring_takes :: proc "contextless" (h: ^Scanner, f: ^Scan_Frame, e: u64) -> bool #no_bounds_check {
+scan_ring_pick :: proc "contextless" (h: ^Scanner, f: ^Scan_Frame, e: u64, $COLLECT: bool) -> bool #no_bounds_check {
+	when COLLECT {
+		h.picks.len = 0
+	}
 	dm := h.demand
 	for n in h.live.data[f.live:][:f.n_live] {
 		node := dm.nodes[n]
 		for edge in dm.edges[node.edges:][:node.n_edges] {
 			if child_takes(edge.step, e, f.count, false, h.dups) {
-				return true
+				when !COLLECT {
+					return true
+				} else {
+					scan_put(&h.picks, edge.to)
+				}
 			}
 		}
 	}
-	return false
-}
-
-// Takes the demand node `to` for element `index` when `step` may take it, before its array's count is known. Past
-// the last element it can take, under `.Settles`, the paths through it that settle there are done. Returns whether the
-// walk goes on.
-@(private = "file", require_results)
-scan_slice_pick :: #force_inline proc "contextless" (h: ^Scanner, step: tape.Slice, index: u64, to: u32, d: u64) -> bool {
-	if slice_takes(step, index, 0) {
-		scan_put(&h.picks, to)
-		h.flags += {.By_Place}
-		return true
+	when COLLECT {
+		return h.picks.len > 0
+	} else {
+		return false
 	}
-	return .Settles not_in h.flags || index != tape.slice_cut(step) || scan_cut(h, to, d)
 }
 
 // Settles, under `.Settles`, the paths through demand node `to` that a positional step at depth `d` takes no more
@@ -350,8 +353,9 @@ scan_close_ring :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.Reg
 	s := s
 	f := &h.frames.data[d - 1]
 	k := u64(f.u.arr.ring_k)
+	start := max(f.count, k) - k
 	if .Replays in f.flags {
-		for e in max(f.count, k) - k ..< f.count {
+		for e in start ..< f.count {
 			s = scan_replay(h, s, f, e)
 			f = &h.frames.data[d - 1]
 			if .Stopped in h.flags || h.end_of == .Settled || h.b.err != nil {
@@ -360,17 +364,30 @@ scan_close_ring :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.Reg
 		}
 		return s, false
 	}
-	for e in max(f.count, k) - k ..< f.count {
+	for e in start ..< f.count {
 		hi := int(h.answers.len) if e + 1 == f.count else int(h.ring.data[f.u.arr.ring + u32((e + 1) % k)].answers)
 		scan_kill_negatives(h, f, int(h.ring.data[f.u.arr.ring + u32(e % k)].answers), hi, e, f.count)
 	}
 	if .Drops in f.flags {
-		// Backwards, so the nodes of an element are where its ring entry says.
-		for e := f.count; e > max(f.count, k) - k; {
+		// Backwards, coalescing contiguous dropped runs so `scan_drop` shifts and sheds once per run.
+		run_hi, run_stored := u64(0), u64(0)
+		for e := f.count; e > start; {
 			e -= 1
-			if !scan_ring_takes(h, f, e) {
-				hi := builder_cursor(&h.b, s) if e + 1 == f.count else h.ring.data[f.u.arr.ring + u32((e + 1) % k)].node
-				s = scan_drop(h, s, f, h.ring.data[f.u.arr.ring + u32(e % k)], hi)
+			dropped := !scan_ring_pick(h, f, e, false)
+			if dropped {
+				if run_hi == 0 {
+					run_hi = e + 1
+				}
+				next := builder_cursor(&h.b, s) if e + 1 == f.count else h.ring.data[f.u.arr.ring + u32((e + 1) % k)].node
+				run_stored += u64(next > h.ring.data[f.u.arr.ring + u32(e % k)].node)
+			}
+			if run_hi != 0 && (!dropped || e == start) {
+				if run_stored > 0 {
+					e_lo := e if dropped else e + 1
+					hi := builder_cursor(&h.b, s) if run_hi == f.count else h.ring.data[f.u.arr.ring + u32(run_hi % k)].node
+					s = scan_drop(h, s, f, h.ring.data[f.u.arr.ring + u32(e_lo % k)], hi, run_stored)
+				}
+				run_hi, run_stored = 0, 0
 			}
 		}
 	}
@@ -384,23 +401,14 @@ scan_close_ring :: #force_no_inline proc "contextless" (h: ^Scanner, s: hook.Reg
 @(private = "file", require_results)
 scan_replay :: proc "contextless" (h: ^Scanner, s: hook.Regs, f: ^Scan_Frame, e: u64) -> hook.Regs #no_bounds_check {
 	s := s
-	dm := h.demand
-	h.picks.len = 0
 	// Its positional steps are all from the end, as it replays.
-	for n in h.live.data[f.live:][:f.n_live] {
-		node := dm.nodes[n]
-		for edge in dm.edges[node.edges:][:node.n_edges] {
-			if child_takes(edge.step, e, f.count, false, h.dups) {
-				scan_put(&h.picks, edge.to)
-			}
-		}
-	}
-	if h.picks.len == 0 {
+	if !scan_ring_pick(h, f, e, true) {
 		return s
 	}
 	h.flags += {.By_Place, .Forced}
 	h.forced_at = e
 	t := h.tokens.data[f.u.arr.ring + u32(e % u64(f.u.arr.ring_k))]
+	// `scan_ring_pick` left `h.picks.len > 0`, so `scanner_value` clears `.Forced` and `.By_Place`.
 	if t.kind <= .Plain {
 		s, _ = scanner_value(h, s, t, true)
 		return s

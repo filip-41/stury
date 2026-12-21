@@ -17,7 +17,7 @@ import "stury:lib/schema/model"
 // Validates `src` against compiled schema `plan` by streaming tokens without building a `tape.Document`.
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Msgpack, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	switch spec {
 	case .Msgpack:
 		return check_spec(src, plan, .Msgpack, opts, sink, allocator)
@@ -74,7 +74,7 @@ load_raw :: #force_inline proc(
 	mv: model.Model_View, src: []u8, out: rawptr,
 	spec: Spec, sink: ^model.Sink, opts: model.Load_Opts, allocator: runtime.Allocator,
 ) -> model.Error {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := opts.budget.steps != 0
 	refuse := opts.dups == .Default || opts.dups == .Refuse
 	switch spec {

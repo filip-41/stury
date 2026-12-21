@@ -30,7 +30,7 @@ Alloc_Class :: enum u8 {
 }
 
 // Classifies `caller` under `opts` via `.Query_Features` and `hook.is_thread_safe_heap`.
-@(require_results)
+@(private, require_results)
 parallel_alloc_class :: proc(caller: runtime.Allocator, opts: tape.Options) -> Alloc_Class {
 	if caller.procedure == nil {
 		return .Serial
@@ -105,12 +105,12 @@ worker_block_allocator :: proc "contextless" (b: ^Worker_Block) -> runtime.Alloc
 
 @(private = "file", cold)
 worker_block_grow :: proc(b: ^Worker_Block, size, align: int) -> ([]u8, runtime.Allocator_Error) {
-	if size <= 0 || b.pool.backing.procedure == nil {
-		return nil, .Out_Of_Memory if size > 0 else nil
-	}
 	grow := max(b.next, size)
-	data, err := runtime.mem_alloc_non_zeroed(grow, max(align, 64), b.pool.backing)
+	data, err := runtime.mem_alloc_non_zeroed(grow, max(align, tape.CACHE_LINE), b.pool.backing)
 	if err != nil || len(data) < size {
+		if raw_data(data) != nil {
+			runtime.mem_free_with_size(raw_data(data), len(data), b.pool.backing)
+		}
 		return nil, err if err != nil else .Out_Of_Memory
 	}
 	b.next = min(max(b.next * 2, BLOCK_INIT), BLOCK_MAX)

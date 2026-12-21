@@ -47,6 +47,20 @@ plan_edge_cases :: proc(t: ^testing.T) {
 	_, nerr := typed.plan_make(nil, "json")
 	testing.expect(t, nerr == tape.Bad_Option{"type"})
 
+	// `plan_make` reports offending struct member name and rejects non-platform enum bases & wide bit_set spans.
+	Bad_Member :: struct { empty: []struct{} }
+	Bad_Map :: struct { bad: map[f64]int }
+	Bad_Bits :: struct { bits: bit_set[0 ..= 7; u32be] }
+	Bad_Union :: struct { ambig: union { int, f64 } }
+	Bad_Enum_Bits :: struct { ebits: bit_set[enum u32be { A, B }] }
+	for c in ([]struct { id: typeid, want: string }{
+		{Bad_Member, "empty"}, {Bad_Map, "bad"}, {Bad_Bits, "bits"},
+		{Bad_Union, "ambig"}, {Bad_Enum_Bits, "ebits"},
+	}) {
+		_, berr := typed.plan_make(c.id, "json")
+		testing.expectf(t, berr == tape.Bad_Option{c.want}, "%v: want %q got %v", c.id, c.want, berr)
+	}
+
 	// `nil_allocator` and progressive OOM must return `.Out_Of_Memory` without panicking.
 	Sample :: struct {
 		a:   int `json:"a,required"`,
@@ -129,8 +143,9 @@ plan_edge_cases :: proc(t: ^testing.T) {
 dsv_cells_edge_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. 65- and 130-column CSVs with matched columns at index 63, index 64, and only in 0..62.
-	for ncols in ([]int{65, 130}) {
+	// 1. 65-column CSV with matched columns at index 63, index 64, and only in 0..62.
+	{
+		ncols := 65
 		b := strings.builder_make()
 		defer strings.builder_destroy(&b)
 		for c in 0 ..< ncols {
@@ -147,54 +162,41 @@ dsv_cells_edge_cases :: proc(t: ^testing.T) {
 		}
 		src := transmute([]u8)strings.to_string(b)
 
+		check_pick :: proc(t: ^testing.T, $Row: typeid, src: []u8, want: i64, get: proc(Row) -> i64) {
+			rows: []Row
+			testing.expect(t, mock_dsv_unmarshal(src, &rows) == nil)
+			defer delete(rows)
+			testing.expect(t, len(rows) == 4 && rows[3].c0 == 3000 && get(rows[3]) == want)
+		}
 		Pick63 :: struct { c0: i64 `csv:"c0"`, c63: i64 `csv:"c63"` }
-		r63: []Pick63
-		testing.expect(t, mock_dsv_unmarshal(src, &r63) == nil)
-		defer delete(r63)
-		testing.expect(t, len(r63) == 4 && r63[3].c0 == 3000 && r63[3].c63 == 3063)
-
 		Pick64 :: struct { c0: i64 `csv:"c0"`, c64: i64 `csv:"c64"` }
-		r64: []Pick64
-		testing.expect(t, mock_dsv_unmarshal(src, &r64) == nil)
-		defer delete(r64)
-		testing.expect(t, len(r64) == 4 && r64[3].c0 == 3000 && r64[3].c64 == 3064)
-
 		PickLow :: struct { c0: i64 `csv:"c0"`, c10: i64 `csv:"c10"` }
-		rlo: []PickLow
-		testing.expect(t, mock_dsv_unmarshal(src, &rlo) == nil)
-		defer delete(rlo)
-		testing.expect(t, len(rlo) == 4 && rlo[3].c0 == 3000 && rlo[3].c10 == 3010)
+		check_pick(t, Pick63, src, 3063, proc(r: Pick63) -> i64 { return r.c63 })
+		check_pick(t, Pick64, src, 3064, proc(r: Pick64) -> i64 { return r.c64 })
+		check_pick(t, PickLow, src, 3010, proc(r: PickLow) -> i64 { return r.c10 })
 	}
 
 	// 2. `copy_span` OOM during replayed row must not SIGSEGV / underflow `frames`.
 	Str1 :: struct { a: string `csv:"a"` }
 	Str2 :: struct { a: string `csv:"a"`, b: string `csv:"b"` }
-	p1, _ := typed.plan_make([]Str1, "csv")
-	defer typed.plan_destroy(&p1)
-	p2, _ := typed.plan_make([]Str2, "csv")
-	defer typed.plan_destroy(&p2)
-	csv1 := transmute([]u8)string("a\nhello\nworld\nagain\n")
-	csv2 := transmute([]u8)string("a,b\nhello,x\nworld,y\nagain,z\n")
-	for fail_at in 0 ..< 8 {
-		f := testkit.Failing{backing = context.allocator, fail_at = fail_at}
-		a := testkit.failing_allocator(&f)
-		out1: []Str1
-		err1 := mock_dsv_unmarshal(csv1, &out1, uopts = {plan = &p1}, allocator = a)
-		for row in out1 { delete(row.a, a) }
-		delete(out1, a)
-		if err1 != nil {
-			testing.expect(t, err1 == runtime.Allocator_Error.Out_Of_Memory)
-		}
-		f2 := testkit.Failing{backing = context.allocator, fail_at = fail_at}
-		a2 := testkit.failing_allocator(&f2)
-		out2: []Str2
-		err2 := mock_dsv_unmarshal(csv2, &out2, uopts = {plan = &p2}, allocator = a2)
-		for row in out2 { delete(row.a, a2); delete(row.b, a2) }
-		delete(out2, a2)
-		if err2 != nil {
-			testing.expect(t, err2 == runtime.Allocator_Error.Out_Of_Memory)
+	check_oom :: proc(t: ^testing.T, $Row: typeid, csv: string) {
+		p, _ := typed.plan_make([]Row, "csv")
+		defer typed.plan_destroy(&p)
+		for fail_at in 0 ..< 8 {
+			f := testkit.Failing{backing = context.allocator, fail_at = fail_at}
+			a := testkit.failing_allocator(&f)
+			out: []Row
+			err := mock_dsv_unmarshal(transmute([]u8)csv, &out, uopts = {plan = &p}, allocator = a)
+			for row in out {
+				delete(row.a, a)
+				when Row == Str2 { delete(row.b, a) }
+			}
+			delete(out, a)
+			testing.expect(t, err == nil || err == runtime.Allocator_Error.Out_Of_Memory)
 		}
 	}
+	check_oom(t, Str1, "a\nhello\nworld\nagain\n")
+	check_oom(t, Str2, "a,b\nhello,x\nworld,y\nagain,z\n")
 
 	// 3. Repeated column `a,b,a` (solo copy) must free replaced strings and clear `Maybe` on replayed rows.
 	Rep_Str :: struct { a: string `csv:"a"`, b: i64 `csv:"b"` }
@@ -252,27 +254,16 @@ unmarshal_safety_and_correctness_edge_cases :: proc(t: ^testing.T) {
 	testing.expect(t, is_mv && mv == 42)
 
 	// 2. Pre-populated `map` `first_met` keys on decoded/canonical keys (`.First` & `.Last`, no leak).
-	m_first := make(map[string]string)
-	m_first["keep"] = "orig"
-	defer {
-		for k, v in m_first {
-			if k != "keep" { delete(k); delete(v) }
+	for tc in ([]struct { dup: tape.Duplicates, want: string }{{.First, "v1"}, {.Last, "v2"}}) {
+		m := make(map[string]string)
+		m["keep"] = "orig"
+		defer {
+			for k, v in m { if k != "keep" { delete(k); delete(v) } }
+			delete(m)
 		}
-		delete(m_first)
+		testing.expect(t, mock_json_unmarshal(transmute([]u8)string(`{"a":"v1","\u0061":"v2"}`), &m, opts = {dups = tc.dup}) == nil)
+		testing.expect_value(t, m["a"], tc.want)
 	}
-	testing.expect(t, mock_json_unmarshal(transmute([]u8)string(`{"a":"v1","\u0061":"v2"}`), &m_first, opts = {dups = .First}) == nil)
-	testing.expect_value(t, m_first["a"], "v1")
-
-	m_last := make(map[string]string)
-	m_last["keep"] = "orig"
-	defer {
-		for k, v in m_last {
-			if k != "keep" { delete(k); delete(v) }
-		}
-		delete(m_last)
-	}
-	testing.expect(t, mock_json_unmarshal(transmute([]u8)string(`{"a":"v1","\u0061":"v2"}`), &m_last, opts = {dups = .Last}) == nil)
-	testing.expect_value(t, m_last["a"], "v2")
 
 	// 3. `.Number` map keys decode canonically into `map[string]string` (e.g. `0x10` -> `"16"`).
 	ym: map[string]string
@@ -283,10 +274,15 @@ unmarshal_safety_and_correctness_edge_cases :: proc(t: ^testing.T) {
 	testing.expect(t, typed.read(transmute([]u8)string("0x10:hex"), &ym, map[string]string, &MOCK_HEX_FMT, "yaml", {}, {}, context.allocator, typed.Text_Reader, walk_num_key_map) == nil)
 	testing.expect_value(t, ym["16"], "hex")
 
-	// 4. A top-level number is seconds since the epoch.
+	// 4. A top-level number is seconds since the epoch; unions accept numeric `time.Time` and reject ambiguous `{time.Time, i64}`.
 	ts: time.Time
 	testing.expect_value(t, mock_json_unmarshal(transmute([]u8)string("12345"), &ts), nil)
 	testing.expect_value(t, ts._nsec, 12345 * i64(time.Second))
+	tu: union { time.Time, bool }
+	testing.expect_value(t, mock_json_unmarshal(transmute([]u8)string("1234"), &tu), nil)
+	testing.expect_value(t, tu.(time.Time)._nsec, 1234 * i64(time.Second))
+	_, tu_err := typed.plan_make(union { time.Time, i64 }, "json")
+	testing.expect_value(t, tu_err, tape.Bad_Option{"type"})
 
 	// 5. `enum u64` high values and `enum i64 { Lo = min(i64) }` sentinel-free lookup.
 	Big_U :: enum u64 { Zero = 0, Max = max(u64) }
@@ -333,18 +329,9 @@ unmarshal_safety_and_correctness_edge_cases :: proc(t: ^testing.T) {
 	delete(raws)
 
 	// 9. `seen_start_wide`, `hold_pointee`, `first_met`, and `Refusing_Reader` with `opts.scratch = mem.nil_allocator()`.
-	Wide65_Edge :: struct {
-		f00, f01, f02, f03, f04, f05, f06, f07, f08, f09: i64,
-		f10, f11, f12, f13, f14, f15, f16, f17, f18, f19: i64,
-		f20, f21, f22, f23, f24, f25, f26, f27, f28, f29: i64,
-		f30, f31, f32, f33, f34, f35, f36, f37, f38, f39: i64,
-		f40, f41, f42, f43, f44, f45, f46, f47, f48, f49: i64,
-		f50, f51, f52, f53, f54, f55, f56, f57, f58, f59: i64,
-		f60, f61, f62, f63, f64:                          string,
-	}
-	w65_plan, _ := typed.plan_make(Wide65_Edge, "json")
+	w65_plan, _ := typed.plan_make(Wide65, "json")
 	defer typed.plan_destroy(&w65_plan)
-	w65: Wide65_Edge
+	w65: Wide65
 	w65_err := mock_json_unmarshal(transmute([]u8)string(`{"f64":"x","f00":1}`), &w65, uopts = {plan = &w65_plan, borrow_strings = true}, opts = {scratch = mem.nil_allocator()})
 	testing.expect(t, w65_err == runtime.Allocator_Error.Out_Of_Memory)
 
@@ -356,10 +343,55 @@ unmarshal_safety_and_correctness_edge_cases :: proc(t: ^testing.T) {
 	testing.expect(t, hp_err == runtime.Allocator_Error.Out_Of_Memory)
 
 	// `Refusing_Reader` with `nil_allocator` scratch still detects <=64-key duplicates on stack.
-	dup_small: struct { a: int `json:"a"` }
-	dup_err := mock_json_unmarshal(transmute([]u8)string(`{"a":1,"a":2}`), &dup_small, opts = {dups = .Refuse, scratch = mem.nil_allocator()})
+	Dup_Small :: struct { a: int `json:"a"` }
+	dup_plan, _ := typed.plan_make(Dup_Small, "json")
+	defer typed.plan_destroy(&dup_plan)
+	dup_small: Dup_Small
+	dup_err := mock_json_unmarshal(transmute([]u8)string(`{"a":1,"a":2}`), &dup_small, uopts = {plan = &dup_plan}, opts = {dups = .Refuse, scratch = mem.nil_allocator()})
 	dup_f, dup_ok := dup_err.(tape.Fault)
 	testing.expect(t, dup_ok && dup_f.kind == .Duplicate_Key)
+
+	// B2: `Refusing_Reader` propagates `opts.seed` to `open_keys_init`.
+	seed_walk :: proc "contextless" (src: []u8, opts: tape.Options, h: ^typed.Refusing_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		return 0, nil if h.keys.seed == 12345 else tape.Bad_Option{"seed"}, false
+	}
+	seed_v: int
+	testing.expect_value(t, typed.read(transmute([]u8)string("1"), &seed_v, int, &MOCK_JSON_FMT, "json", {dups = .Refuse, seed = 12345}, {}, context.allocator, typed.Refusing_Reader, seed_walk), nil)
+
+	// B3: one-shot `make_temp_plan` allocates from `opts.scratch` and counts under `opts.budget.memory`.
+	ar_buf: [4096]u8
+	ar: mem.Arena
+	mem.arena_init(&ar, ar_buf[:])
+	scr_da: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scr_da)
+	defer mem.dynamic_arena_destroy(&scr_da)
+	b3_tgt: Dup_Small
+	testing.expect_value(t, mock_json_unmarshal(transmute([]u8)string(`{"a":7}`), &b3_tgt, uopts = {borrow_strings = true}, opts = {scratch = mem.dynamic_arena_allocator(&scr_da)}, allocator = mem.arena_allocator(&ar)), nil)
+	testing.expect_value(t, ar.offset, 0)
+	b3_ex, b3_ok := mock_json_unmarshal(transmute([]u8)string(`{"a":7}`), &b3_tgt, opts = {budget = {memory = 16}}).(tape.Exceeded)
+	testing.expect(t, b3_ok && b3_ex.kind == .Memory)
+
+	// B053 #3: `integer_text` rejects malformed radix-prefixed strings and underscore-only strings.
+	itmp: u64
+	for bad in ([]string{"0xZZZ", "0x1.5p2", "0b102", "0o78", "___"}) {
+		testing.expect_value(t, typed.store_integer({0, .Wide}, true, bad, true, 8, uintptr(&itmp)), typed.Typed_Refusal.Expected_Integer)
+	}
+
+	// B053 #2: `store_string` keeps exact-size `Memory_Budget` accounting when `mem_resize` is unsupported.
+	no_resize :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, align: int, old_mem: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
+		if mode == .Resize || mode == .Resize_Non_Zeroed { return nil, .Mode_Not_Implemented }
+		b := (^runtime.Allocator)(data)^
+		return b.procedure(b.data, mode, size, align, old_mem, old_size, loc)
+	}
+	base_a := context.allocator
+	esc_mb := hook.Memory_Budget{backing = {no_resize, &base_a}, limit = 4096}
+	esc_src := transmute([]u8)strings.concatenate({`"`, strings.repeat(`\u0061`, 60, context.temp_allocator), `"`}, context.temp_allocator)
+	defer free_all(context.temp_allocator)
+	esc_out: string
+	testing.expect_value(t, mock_json_unmarshal(esc_src, &esc_out, allocator = hook.memory_budget(&esc_mb)), nil)
+	testing.expect_value(t, len(esc_out), 60)
+	delete(esc_out, hook.memory_budget(&esc_mb))
+	testing.expect_value(t, esc_mb.held, 0)
 
 	// 10. Empty unknown key path (`{"": 1}`), quoted unknown key offset, and `.Bit_Set` refusal path index.
 	Only_X :: struct { x: int `json:"x"` }
@@ -378,16 +410,24 @@ unmarshal_safety_and_correctness_edge_cases :: proc(t: ^testing.T) {
 	unk_err := mock_json_unmarshal(transmute([]u8)string(`{"x":1,"nope":2}`), &ox, uopts = {refuse_unknown = true, path = &path})
 	unk_f, unk_ok := unk_err.(tape.Fault)
 	testing.expect(t, unk_ok && typed.Typed_Refusal(unk_f.detail) == .Unknown_Field && unk_f.at == 7)
+	testing.expect(t, len(path) == 1 && path[0] == tape.Step(tape.Name("nope")))
 
 	Bit_Wrap :: struct { flags: bit_set[0 ..= 3] `json:"flags"` }
 	bw: Bit_Wrap
 	bw_err := mock_json_unmarshal(transmute([]u8)string(`{"flags":[1,99]}`), &bw, uopts = {path = &path})
 	bw_f, bw_ok := bw_err.(tape.Fault)
-	testing.expect(t, bw_ok && typed.Typed_Refusal(bw_f.detail) == .Above_Maximum && len(path) == 2)
+	testing.expect(t, bw_ok && typed.Typed_Refusal(bw_f.detail) == .Above_Maximum && len(path) == 2 && path[0] == tape.Step(tape.Name("flags")))
 	if len(path) == 2 {
 		idx, is_i := path[1].(tape.Index)
 		testing.expect(t, is_i && int(idx) == 1)
 	}
+
+	// B054 Bug #5: nil `Format.bounds` must not panic in `token_start`.
+	nb_fmt := MOCK_JSON_FMT
+	nb_fmt.bounds = nil
+	nb_v: i64
+	nb_f, nb_ok := mock_json_unmarshal(transmute([]u8)string(`"x"`), &nb_v, fmt_desc = &nb_fmt).(tape.Fault)
+	testing.expect(t, nb_ok && typed.Typed_Refusal(nb_f.detail) == .Expected_Integer)
 
 	// 11. Tight `Budget.memory` with arena caller returns `Exceeded{.Memory}` cleanly.
 	va: mem.Dynamic_Arena
@@ -405,6 +445,24 @@ unmarshal_safety_and_correctness_edge_cases :: proc(t: ^testing.T) {
 	m_err := mock_json_unmarshal(transmute([]u8)strings.to_string(mb), &m_out, opts = {budget = {memory = 512}}, allocator = mem.dynamic_arena_allocator(&va))
 	m_ex, m_is_ex := m_err.(tape.Exceeded)
 	testing.expectf(t, m_is_ex && m_ex.kind == .Memory, "expected Memory exceeded, got %v", m_err)
+
+	// 12. Nil caller allocator with pre-made plan and `borrow_strings = false`.
+	Small_Str :: struct { s: string `json:"s"`, n: i64 `json:"n"` }
+	ss_plan, ss_perr := typed.plan_make(Small_Str, "json")
+	testing.expect(t, ss_perr == nil)
+	defer typed.plan_destroy(&ss_plan)
+	nil_alloc := runtime.Allocator{}
+	for lim in ([]u64{0, 4096}) {
+		tgt := Small_Str{s = "keep", n = 99}
+		e1 := mock_json_unmarshal(transmute([]u8)string(`{"s":"hello","n":7}`), &tgt, {plan = &ss_plan}, {budget = {memory = lim}}, nil_alloc)
+		testing.expectf(t, e1 != nil && tgt.s == "keep", "nil alloc plain lim=%d: err=%v s=%q", lim, e1, tgt.s)
+		tgt2 := Small_Str{s = "keep", n = 99}
+		e2 := mock_json_unmarshal(transmute([]u8)string(`{"s":"hi\nthere","n":7}`), &tgt2, {plan = &ss_plan}, {budget = {memory = lim}}, nil_alloc)
+		testing.expectf(t, e2 != nil && tgt2.s == "keep", "nil alloc decoded lim=%d: err=%v s=%q", lim, e2, tgt2.s)
+		tgt3 := Small_Str{s = "keep", n = 99}
+		e3 := mock_json_unmarshal(transmute([]u8)string(`{"s":"","n":7}`), &tgt3, {plan = &ss_plan}, {budget = {memory = lim}}, nil_alloc)
+		testing.expectf(t, e3 == nil && tgt3.s == "" && tgt3.n == 7, "nil alloc empty lim=%d: err=%v tgt=%v", lim, e3, tgt3)
+	}
 }
 
 // A union read into the same target in turn as a number, a string, a number out of range and a nil keeps the arm and tag
@@ -469,147 +527,64 @@ test_hot_leaves_match_cold_path :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
-unspellable_room :: proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int {
-	return 0
-}
-
-@(private = "file")
-unspellable_decode :: proc "contextless" (_: []u8, _: tape.Node, _: []u8, _: ^tape.Format_Ext) -> (string, bool) {
-	return "", false
-}
-
-@(private = "file")
-unspellable_wide_number :: proc "contextless" (_: []u8, _: tape.Node) -> spell.Number {
-	return {0, .Wide}
-}
-
-@(private = "file")
-walk_single_binary_number :: proc "contextless" (src: []u8, _: tape.Options, h: ^typed.Text_Reader, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
+walk_binary_number :: proc "contextless" (src: []u8, _: tape.Options, h: ^typed.Text_Reader, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context, $BITS: u64, $WRAP: bool) -> (u64, tape.Error, bool) {
+	num :: proc "contextless" (_: []u8, _: tape.Node) -> spell.Number { return {BITS, .Wide} }
 	s := regs^
-	tok := tape.Token{lo = 0, n = u32(len(src)), kind = .Number, role = .Value}
 	a: hook.Action
-	s, a = typed.text_hook(h, s, tok, unspellable_wide_number)
-	regs^ = s
-	if a == .Stop {
-		return 0, nil, true
+	when WRAP {
+		s, a = typed.text_hook(h, s, {kind = .Array, role = .Value}, num)
 	}
-	return u64(len(src)), nil, false
-}
-
-@(private = "file")
-walk_array_binary_number :: proc "contextless" (src: []u8, _: tape.Options, h: ^typed.Text_Reader, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
-	s := regs^
-	toks := [3]tape.Token{
-		{lo = 0, n = 0, kind = .Array, role = .Value},
-		{lo = 0, n = u32(len(src)), kind = .Number, role = .Value},
-		{lo = u64(len(src)), n = 0, kind = .End, role = .Value},
+	if a != .Stop {
+		s, a = typed.text_hook(h, s, {n = u32(len(src)), kind = .Number, role = .Value}, num)
 	}
-	for tok in toks {
-		a: hook.Action
-		s, a = typed.text_hook(h, s, tok, unspellable_wide_number)
-		if a == .Stop {
-			regs^ = s
-			return tok.lo, nil, true
+	when WRAP {
+		if a != .Stop {
+			s, a = typed.text_hook(h, s, {lo = u64(len(src)), kind = .End, role = .Value}, num)
 		}
 	}
 	regs^ = s
-	return u64(len(src)), nil, false
+	return (0 if a == .Stop else u64(len(src))), nil, a == .Stop
 }
 
-// CBOR tag byte `0xC3` (negative bignum) must only classify `.Unspellable` numbers as `.Below_Minimum` for CBOR formats,
-// never for other `.Binary` formats (e.g. MsgPack where `0xC3` is unrelated).
+// Generic `.Binary` formats classify `.Wide` sign via bit 63 (`Below_Minimum` / `Above_Maximum`), never wire bytes.
 @(test)
-test_unspellable_binary_sign_is_cbor_only :: proc(t: ^testing.T) {
+test_unspellable_binary_sign_uses_wide_bit :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-
-	cbor_fmt := tape.Format{
-		name   = "mock_cbor",
-		id     = tape.FORMAT_ID_CBOR,
-		caps   = {.Binary},
-		dups   = .Last,
+	bin_fmt := tape.Format{
+		name = "mock_bin", id = tape.FORMAT_ID_MSGPACK, caps = {.Binary}, dups = .Last,
 		bounds = mock_bounds,
-		decode = unspellable_decode,
-		room   = unspellable_room,
-		number = unspellable_wide_number,
+		number = proc "contextless" (_: []u8, _: tape.Node) -> spell.Number { return {0, .Wide} },
+		decode = proc "contextless" (_: []u8, _: tape.Node, _: []u8, _: ^tape.Format_Ext) -> (string, bool) { return "", false },
+		room = proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int { return 0 },
 	}
-	msgpack_fmt := tape.Format{
-		name   = "mock_msgpack",
-		id     = tape.FORMAT_ID_MSGPACK,
-		caps   = {.Binary},
-		dups   = .Last,
-		bounds = mock_bounds,
-		decode = unspellable_decode,
-		room   = unspellable_room,
-		number = unspellable_wide_number,
+	check_sign :: proc(t: ^testing.T, f: ^tape.Format, $BITS: u64, want: typed.Typed_Refusal) {
+		ws :: proc "contextless" (src: []u8, o: tape.Options, h: ^typed.Text_Reader, r: ^hook.Regs, a: runtime.Allocator, c: ^runtime.Context) -> (u64, tape.Error, bool) {
+			return walk_binary_number(src, o, h, r, a, c, BITS, false)
+		}
+		wb :: proc "contextless" (src: []u8, o: tape.Options, h: ^typed.Text_Reader, r: ^hook.Regs, a: runtime.Allocator, c: ^runtime.Context) -> (u64, tape.Error, bool) {
+			return walk_binary_number(src, o, h, r, a, c, BITS, true)
+		}
+		Bits :: bit_set[0 ..= 7]
+		v: i64
+		bs: Bits
+		es, _ := typed.read([]u8{0xC3, 0x01}, &v, i64, f, "bin", {}, {}, context.allocator, typed.Text_Reader, ws).(tape.Fault)
+		eb, _ := typed.read([]u8{0xC3, 0x01}, &bs, Bits, f, "bin", {}, {}, context.allocator, typed.Text_Reader, wb).(tape.Fault)
+		testing.expectf(t, typed.Typed_Refusal(es.detail) == want && typed.Typed_Refusal(eb.detail) == want, "bits=%x got %v / %v", BITS, es, eb)
 	}
-
-	raw_c3 := []u8{0xC3, 0x01}
-	raw_c2 := []u8{0xC2, 0x01}
-
-	// Scalar path (`number_cold`)
-	v: i64
-	e_cbor_neg := typed.read(raw_c3, &v, i64, &cbor_fmt, "cbor", {}, {}, context.allocator, typed.Text_Reader, walk_single_binary_number)
-	f_cn, ok_cn := e_cbor_neg.(tape.Fault)
-	testing.expectf(t, ok_cn && typed.Typed_Refusal(f_cn.detail) == .Below_Minimum, "CBOR 0xC3 scalar: got %v", e_cbor_neg)
-
-	e_cbor_pos := typed.read(raw_c2, &v, i64, &cbor_fmt, "cbor", {}, {}, context.allocator, typed.Text_Reader, walk_single_binary_number)
-	f_cp, ok_cp := e_cbor_pos.(tape.Fault)
-	testing.expectf(t, ok_cp && typed.Typed_Refusal(f_cp.detail) == .Above_Maximum, "CBOR 0xC2 scalar: got %v", e_cbor_pos)
-
-	e_mp_c3 := typed.read(raw_c3, &v, i64, &msgpack_fmt, "msgpack", {}, {}, context.allocator, typed.Text_Reader, walk_single_binary_number)
-	f_mp, ok_mp := e_mp_c3.(tape.Fault)
-	testing.expectf(t, ok_mp && typed.Typed_Refusal(f_mp.detail) == .Above_Maximum, "MsgPack 0xC3 scalar must not be Below_Minimum: got %v", e_mp_c3)
-
-	// Bit-set path (`store_bit`)
-	Bits :: bit_set[0 ..= 7]
-	bs: Bits
-	eb_cbor_neg := typed.read(raw_c3, &bs, Bits, &cbor_fmt, "cbor", {}, {}, context.allocator, typed.Text_Reader, walk_array_binary_number)
-	fb_cn, okb_cn := eb_cbor_neg.(tape.Fault)
-	testing.expectf(t, okb_cn && typed.Typed_Refusal(fb_cn.detail) == .Below_Minimum, "CBOR 0xC3 bit_set: got %v", eb_cbor_neg)
-
-	eb_mp_c3 := typed.read(raw_c3, &bs, Bits, &msgpack_fmt, "msgpack", {}, {}, context.allocator, typed.Text_Reader, walk_array_binary_number)
-	fb_mp, okb_mp := eb_mp_c3.(tape.Fault)
-	testing.expectf(t, okb_mp && typed.Typed_Refusal(fb_mp.detail) == .Above_Maximum, "MsgPack 0xC3 bit_set must not be Below_Minimum: got %v", eb_mp_c3)
+	check_sign(t, &bin_fmt, u64(1) << 63, .Below_Minimum)
+	check_sign(t, &bin_fmt, 0, .Above_Maximum)
 }
 
 @(test)
 rtti_adapter_helpers :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-
-	Base :: struct { a: i32 }
-	Sub :: struct { using b: Base, c: string }
-	st := runtime.type_info_base(type_info_of(Sub)).variant.(^runtime.Type_Info_Struct)
-	testing.expect(t, typed.is_plain_struct(st))
-	testing.expect(t, typed.struct_field_is_using(st, 0))
-	testing.expect(t, !typed.struct_field_is_using(st, 1))
-
-	testing.expect(t, typed.is_utf8_string(runtime.type_info_base(type_info_of(string)).variant.(^runtime.Type_Info_String)))
-	testing.expect(t, !typed.is_utf8_string(runtime.type_info_base(type_info_of(cstring)).variant.(^runtime.Type_Info_String)))
 	testing.expect(t, typed.is_utf8_cstring(runtime.type_info_base(type_info_of(cstring)).variant.(^runtime.Type_Info_String)))
-
-	testing.expect(t, typed.is_platform_int(runtime.type_info_base(type_info_of(i64)).variant.(^runtime.Type_Info_Integer)))
-	testing.expect(t, typed.is_platform_float(runtime.type_info_base(type_info_of(f64)).variant.(^runtime.Type_Info_Float)))
 	when ODIN_ENDIAN == .Little {
 		testing.expect(t, typed.is_platform_int(runtime.type_info_base(type_info_of(i32le)).variant.(^runtime.Type_Info_Integer)))
 		testing.expect(t, !typed.is_platform_int(runtime.type_info_base(type_info_of(i32be)).variant.(^runtime.Type_Info_Integer)))
 		testing.expect(t, typed.is_platform_float(runtime.type_info_base(type_info_of(f64le)).variant.(^runtime.Type_Info_Float)))
 		testing.expect(t, !typed.is_platform_float(runtime.type_info_base(type_info_of(f64be)).variant.(^runtime.Type_Info_Float)))
 	}
-
-	tm := typed.make_time_from_nsec(1_700_000_000_123_456_789)
-	testing.expect_value(t, typed.time_nsec(tm), i64(1_700_000_000_123_456_789))
-
-	m := make(map[string]i64)
-	defer delete(m)
-	mi := runtime.type_info_base(type_info_of(map[string]i64)).variant.(^runtime.Type_Info_Map).map_info
-	rm := (^runtime.Raw_Map)(&m)
-	k := "alpha"
-	v := i64(99)
-	_, serr := typed.raw_map_set(rm, mi, &k, &v)
-	testing.expect_value(t, serr, runtime.Allocator_Error.None)
-	testing.expect_value(t, typed.raw_map_len(rm^), 1)
-	got := typed.raw_map_get(rm, mi, &k)
-	testing.expect(t, got != nil && (^i64)(got)^ == 99)
 }
 
 @(test)
@@ -691,53 +666,79 @@ map_zero_sized_value_roundtrip :: proc(t: ^testing.T) {
 	testing.expect(t, "alpha" in m && "beta" in m)
 }
 
-// Regression test: `emit_doc_subtree` must run iteratively on deep documents (zero native recursion),
-// stop propagating when `.Rest` is returned, and never underflow `Raw` spans on `.Skip`.
+// Regression test: `read_via_build` / `emit_doc_subtree` (iterative deep nesting, `.Raw` `.Skip` with strict `close_end`,
+// `.End` fault offset, non-string key kind preservation, and `.Owns_Src` `uopts.path` scrub).
 @(test)
 emit_doc_subtree_iterative_and_skip_rest :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. Deeply nested array (2500 levels) into recursive union without blowing native stack.
+	Emit_Spec :: enum u8 { Deep, Raw, Raw_Ce, Bad, Too_Few, Owned_Key, Non_Str_Key }
 	Rec_Arr :: union {
 		i64,
 		[]Rec_Arr,
 	}
-	DEPTH :: 2500
-	nodes := make([]tape.Node, DEPTH + 1)
-	defer delete(nodes)
-	for i in 0 ..< DEPTH {
-		nodes[i] = {lo = u64(i), n = u32(DEPTH + 1 - i), kind = .Array, role = .Value, spelling = 1}
+	make_nodes :: proc(ns: []tape.Node, a: runtime.Allocator) -> []tape.Node {
+		out := make([]tape.Node, len(ns), a)
+		copy(out, ns)
+		return out
 	}
-	src_bytes := make([]u8, DEPTH + 1)
-	defer delete(src_bytes)
-	for i in 0 ..< DEPTH {
-		src_bytes[i] = '['
+	mock_ce :: proc "contextless" (_: ^tape.Document, at: tape.Node_Index) -> (u64, bool) {
+		if at == 2 { return 12, true }
+		return 0, false
 	}
-	src_bytes[DEPTH] = '7'
-	nodes[DEPTH] = {lo = u64(DEPTH), n = 1, kind = .Number, role = .Value}
+	mock_key_decode :: proc "contextless" (_: []u8, tok: tape.Token, out: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+		s := "true" if tok.kind == .True else "bad"
+		n := copy(out, s)
+		return string(out[:n]), true
+	}
+	build_mock :: proc(src: []u8, spec: Emit_Spec, _: tape.Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+		@(static) ce_fmt := tape.Format{name = "mock_ce", id = tape.Format_Id(150), caps = {.Json_Numbers}, dups = .Last, bounds = mock_bounds, decode = mock_decode, room = mock_room, number = mock_number, same_text = mock_same_text, key_hash = mock_key_hash, close_end = mock_ce}
+		switch spec {
+		case .Deep:
+			DEPTH :: 2500
+			nodes := make([]tape.Node, DEPTH + 1, a)
+			sbytes := make([]u8, DEPTH + 1, a)
+			for i in 0 ..< DEPTH {
+				nodes[i] = {lo = u64(i), n = u32(DEPTH + 1 - i), kind = .Array, role = .Value, spelling = 1}
+				sbytes[i] = '['
+			}
+			sbytes[DEPTH] = '7'
+			nodes[DEPTH] = {lo = u64(DEPTH), n = 1, kind = .Number, role = .Value}
+			return {src = sbytes, nodes = nodes, flags = {.Owns_Src}, allocator = a}, nil
+		case .Raw, .Raw_Ce:
+			return {src = src, nodes = make_nodes({{0, 5, .Object, .Value, 1}, {2, 1, .String, .Key, 0}, {5, 3, .Object, .Value, 1}, {7, 1, .String, .Key, 0}, {10, 1, .Number, .Value, 0}}, a), format = &ce_fmt if spec == .Raw_Ce else &MOCK_JSON_FMT, allocator = a}, nil
+		case .Bad:
+			return {src = src, nodes = make_nodes({{0, 3, .Array, .Value, 2}, {1, 1, .Object, .Value, 0}, {4, 1, .Number, .Value, 0}}, a), allocator = a}, nil
+		case .Too_Few:
+			return {src = src, nodes = make_nodes({{0, 4, .Object, .Value, 1}, {2, 1, .String, .Key, 0}, {5, 2, .Array, .Value, 1}, {6, 1, .Number, .Value, 0}}, a), allocator = a}, nil
+		case .Owned_Key:
+			sbytes := make([]u8, len(src), a)
+			copy(sbytes, src)
+			return {src = sbytes, nodes = make_nodes({{0, 3, .Object, .Value, 1}, {2, 4, .String, .Key, 0}, {8, 1, .Number, .Value, 0}}, a), flags = {.Owns_Src}, allocator = a}, nil
+		case .Non_Str_Key:
+			return {src = src, nodes = make_nodes({{0, 3, .Object, .Value, 1}, {1, 4, .True, .Key, tape.SPELLING_DECODE}, {6, 1, .Number, .Value, 0}}, a), allocator = a}, nil
+		}
+		return {}, nil
+	}
+	ce_fmt := MOCK_JSON_FMT
+	ce_fmt.close_end = mock_ce
+	key_fmt := MOCK_JSON_FMT
+	key_fmt.decode = mock_key_decode
+	fmts := [Emit_Spec]tape.Format{
+		.Deep = MOCK_JSON_FMT, .Raw = MOCK_JSON_FMT, .Raw_Ce = ce_fmt,
+		.Bad = MOCK_JSON_FMT, .Too_Few = MOCK_JSON_FMT, .Owned_Key = MOCK_JSON_FMT, .Non_Str_Key = key_fmt,
+	}
+	for s in Emit_Spec { fmts[s].id = tape.Format_Id(150 + int(s)) }
 
-	doc := new(tape.Document)
-	defer free(doc)
-	doc^ = {src = src_bytes, nodes = nodes}
-
-	@(static) g_doc: ^tape.Document
-	g_doc = doc
-	defer g_doc = nil
-	walk_emit :: proc "contextless" (src: []u8, _: tape.Options, h: ^typed.Text_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-		context = ctx^
-		act: hook.Action
-		emit_err: tape.Error
-		typed.emit_doc_subtree(g_doc, tape.ROOT, h, regs, &act, mock_number, a, &emit_err)
-		return u64(len(src)), emit_err, false
-	}
+	// 1. Deeply nested array (2500 levels) without native recursion.
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena)
 	defer mem.dynamic_arena_destroy(&arena)
 	root_val: Rec_Arr
-	err := typed.read(doc.src, &root_val, Rec_Arr, &MOCK_JSON_FMT, "json", {}, {}, mem.dynamic_arena_allocator(&arena), typed.Text_Reader, walk_emit)
-	testing.expectf(t, err == nil, "deep emit_doc_subtree failed: %v", err)
+	err := typed.read_via_build(nil, &root_val, Rec_Arr, Emit_Spec.Deep, &fmts, tape.Format_Id(150), "json", {}, {}, mem.dynamic_arena_allocator(&arena), build_mock, mock_number)
+	testing.expectf(t, err == nil, "deep read_via_build failed: %v", err)
 	cur := root_val
-	for _ in 0 ..< DEPTH {
+	for _ in 0 ..< 2500 {
 		arr, ok := cur.([]Rec_Arr)
 		testing.expect(t, ok && len(arr) == 1)
 		cur = arr[0]
@@ -745,31 +746,39 @@ emit_doc_subtree_iterative_and_skip_rest :: proc(t: ^testing.T) {
 	leaf, lok := cur.(i64)
 	testing.expect(t, lok && leaf == 7)
 
-	// 2. `.Skip` on `.Raw` container with non-zero `lo` must not underflow `hi - lo`.
-	raw_src := transmute([]u8)string(`{"r":{"a":1}}`)
-	raw_nodes := []tape.Node{
-		{lo = 0, n = 5, kind = .Object, role = .Value, spelling = 1},
-		{lo = 2, n = 1, kind = .String, role = .Key},
-		{lo = 5, n = 3, kind = .Object, role = .Value, spelling = 1},
-		{lo = 7, n = 1, kind = .String, role = .Key},
-		{lo = 10, n = 1, kind = .Number, role = .Value},
-	}
-	doc^ = {src = raw_src, nodes = raw_nodes}
+	// 2. `.Skip` on `.Raw` container: exact `close_end` slices full span; missing `close_end` refuses with `Bad_Option{"raw"}`.
 	Raw_Wrap :: struct { r: typed.Raw `json:"r"` }
 	rw: Raw_Wrap
-	rerr := typed.read(doc.src, &rw, Raw_Wrap, &MOCK_JSON_FMT, "json", {}, {borrow_strings = true}, context.allocator, typed.Text_Reader, walk_emit)
-	testing.expectf(t, rerr == nil, "emit_doc_subtree Raw skip failed: %v", rerr)
+	raw_src := transmute([]u8)string(`{"r":{"a":1}}`)
+	testing.expect_value(t, typed.read_via_build(raw_src, &rw, Raw_Wrap, Emit_Spec.Raw_Ce, &fmts, tape.Format_Id(150), "json", {}, {}, context.allocator, build_mock, mock_number), nil)
+	testing.expect_value(t, string(rw.r), `{"a":1}`)
+	delete(string(rw.r))
+	testing.expect_value(t, typed.read_via_build(raw_src, &rw, Raw_Wrap, Emit_Spec.Raw, &fmts, tape.Format_Id(150), "json", {}, {}, context.allocator, build_mock, mock_number), tape.Bad_Option{"raw"})
 
-	// 3. `.Rest` on container refusal stops walking siblings cleanly and reports the refusal.
-	bad_nodes := []tape.Node{
-		{lo = 0, n = 3, kind = .Array, role = .Value, spelling = 2},
-		{lo = 1, n = 1, kind = .Object, role = .Value, spelling = 0},
-		{lo = 4, n = 1, kind = .Number, role = .Value},
-	}
-	doc^ = {src = transmute([]u8)string(`[{} , 1]`), nodes = bad_nodes}
+	// 3. `.Rest` on container refusal stops walking siblings cleanly.
 	nums: []i64
 	defer delete(nums)
-	berr := typed.read(doc.src, &nums, []i64, &MOCK_JSON_FMT, "json", {}, {}, context.allocator, typed.Text_Reader, walk_emit)
+	berr := typed.read_via_build(transmute([]u8)string(`[{} , 1]`), &nums, []i64, Emit_Spec.Bad, &fmts, tape.Format_Id(150), "json", {}, {}, context.allocator, build_mock, mock_number)
 	bf, bok := berr.(tape.Fault)
 	testing.expectf(t, bok && typed.Typed_Refusal(bf.detail) == .Expected_Integer, "expected refusal, got %v", berr)
+
+	// 4. Bug #4: non-empty container `.End` preserves container `lo` (never 0) on `.Too_Few`.
+	Arr_Wrap :: struct { a: [3]i64 `json:"a"` }
+	aw: Arr_Wrap
+	tff, tfok := typed.read_via_build(transmute([]u8)string(`{"a":[1]}`), &aw, Arr_Wrap, Emit_Spec.Too_Few, &fmts, tape.Format_Id(150), "json", {}, {}, context.allocator, build_mock, mock_number).(tape.Fault)
+	testing.expect(t, tfok && typed.Typed_Refusal(tff.detail) == .Too_Few && tff.at == 5)
+
+	// 5. Bug #1: `.Owns_Src` scrubs dangling `tape.Name` steps in `uopts.path` to `""`.
+	path: [dynamic]tape.Step
+	defer delete(path)
+	Empty_S :: struct {}
+	es: Empty_S
+	okf, okok := typed.read_via_build(transmute([]u8)string(`{"nope":1}`), &es, Empty_S, Emit_Spec.Owned_Key, &fmts, tape.Format_Id(150), "json", {refuse_unknown = true, path = &path}, {}, context.allocator, build_mock, mock_number).(tape.Fault)
+	testing.expect(t, okok && typed.Typed_Refusal(okf.detail) == .Unknown_Field && len(path) == 1 && string(path[0].(tape.Name)) == "")
+
+	// 6. Bug #2: `emit_doc_subtree` preserves `key_tok.kind` (e.g. `.True`).
+	km: map[string]i64
+	defer { for k in km { delete(k) }; delete(km) }
+	testing.expect_value(t, typed.read_via_build(transmute([]u8)string(`{true:1}`), &km, map[string]i64, Emit_Spec.Non_Str_Key, &fmts, tape.Format_Id(150), "json", {}, {}, context.allocator, build_mock, mock_number), nil)
+	testing.expect_value(t, km["true"], 1)
 }

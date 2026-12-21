@@ -225,7 +225,7 @@ build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocat
 scan_pieces :: proc(src: []u8, demand: ^tape.Demand, $S: Spec, read: tape.Read_Options, opts: Options, caller: runtime.Allocator) -> (tape.Document, tape.Error) {
 	walk :: proc(src: []u8, opts: Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		h.scattered = true
-		return piece_read(src, S, opts, h, regs, a, ctx, build.scanner_key_skip_hook)
+		return piece_read(src, S, opts, h, regs, a, ctx, build.scanner_hook)
 	}
 	doc, err := build.read_scan_pieces(src, demand, &FORMATS[S], read, opts, caller, Piece, walk)
 	return spelled_present(doc, err, dialect_of(opts) == .Yaml_1_1)

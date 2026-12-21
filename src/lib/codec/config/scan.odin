@@ -19,19 +19,8 @@ Escape_Mode :: enum u8 {
 	Dotenv, // \\ \" \n \r \t \f \b \v \0 \$ \' \/ \uHHHH (with surrogate pairs) + literal \X
 }
 
-V16       :: #simd[16]u8
-SWAR_HIGH :: u64(0x8080_8080_8080_8080)
-@(private)
-SWAR_ONES :: u64(0x0101_0101_0101_0101)
-
-swar_has_byte :: #force_inline proc "contextless" (w: u64, c: u8) -> bool {
-	x := w ~ (u64(c) * SWAR_ONES)
-	return ((x - SWAR_ONES) &~ x & SWAR_HIGH) != 0
-}
-
-swar_has_less :: #force_inline proc "contextless" (w: u64, limit: u8) -> bool {
-	return ((w - u64(limit) * SWAR_ONES) &~ w & SWAR_HIGH) != 0
-}
+@(private = "file")
+V16 :: #simd[16]u8
 
 @(private = "file", rodata)
 LINE_ASCII_STOP: [256]bool = {
@@ -60,65 +49,38 @@ HCL_QUOTED_ASCII_STOP: [256]bool = {
 
 @(private = "file")
 line_hits16 :: #force_inline proc "contextless" (v: V16) -> bool {
-	when !kernel.NO_SIMD {
-		hi := simd.lanes_ge(v, V16(0x80))
-		nl := simd.lanes_eq(v, V16('\n'))
-		cr := simd.lanes_eq(v, V16('\r'))
-		return kernel.any_lane16(simd.bit_or(simd.bit_or(hi, nl), cr))
-	} else {
-		_ = v
-		return false
-	}
+	hi := simd.lanes_ge(v, V16(0x80))
+	nl := simd.lanes_eq(v, V16('\n'))
+	cr := simd.lanes_eq(v, V16('\r'))
+	return kernel.any_lane16(simd.bit_or(simd.bit_or(hi, nl), cr))
 }
 
 @(private = "file")
 line_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
-	return (w & SWAR_HIGH) != 0 || swar_has_byte(w, '\n') || swar_has_byte(w, '\r')
+	return (w & kernel.SWAR_HIGH) != 0 || kernel.swar_has_byte(w, '\n') || kernel.swar_has_byte(w, '\r')
 }
 
 @(private = "file")
 quoted_hits16 :: #force_inline proc "contextless" (v: V16) -> bool {
-	when !kernel.NO_SIMD {
-		hi := simd.lanes_ge(v, V16(0x80))
-		ctrl := simd.lanes_lt(v, V16(0x20))
-		del := simd.lanes_eq(v, V16(0x7F))
-		q := simd.lanes_eq(v, V16('"'))
-		bs := simd.lanes_eq(v, V16('\\'))
-		m := simd.bit_or(simd.bit_or(hi, ctrl), simd.bit_or(q, bs))
-		return kernel.any_lane16(simd.bit_or(m, del))
-	} else {
-		_ = v
-		return false
-	}
+	m := kernel.control_or_high(v, true)
+	return kernel.any_lane16(simd.bit_or(m, simd.bit_or(simd.lanes_eq(v, V16('"')), simd.lanes_eq(v, V16('\\')))))
 }
 
 @(private = "file")
 quoted_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
-	return (w & SWAR_HIGH) != 0 || swar_has_less(w, 0x20) || swar_has_byte(w, '"') || swar_has_byte(w, '\\') || swar_has_byte(w, 0x7F)
+	return (w & kernel.SWAR_HIGH) != 0 || kernel.swar_has_less(w, 0x20) || kernel.swar_has_byte(w, '"') || kernel.swar_has_byte(w, '\\') || kernel.swar_has_byte(w, 0x7F)
 }
 
 @(private = "file")
 hcl_quoted_hits16 :: #force_inline proc "contextless" (v: V16) -> bool {
-	when !kernel.NO_SIMD {
-		hi := simd.lanes_ge(v, V16(0x80))
-		ctrl := simd.lanes_lt(v, V16(0x20))
-		del := simd.lanes_eq(v, V16(0x7F))
-		q := simd.lanes_eq(v, V16('"'))
-		bs := simd.lanes_eq(v, V16('\\'))
-		dl := simd.lanes_eq(v, V16('$'))
-		pc := simd.lanes_eq(v, V16('%'))
-		m1 := simd.bit_or(simd.bit_or(hi, ctrl), simd.bit_or(q, bs))
-		m2 := simd.bit_or(simd.bit_or(dl, pc), del)
-		return kernel.any_lane16(simd.bit_or(m1, m2))
-	} else {
-		_ = v
-		return false
-	}
+	m1 := simd.bit_or(kernel.control_or_high(v, true), simd.bit_or(simd.lanes_eq(v, V16('"')), simd.lanes_eq(v, V16('\\'))))
+	m2 := simd.bit_or(simd.lanes_eq(v, V16('$')), simd.lanes_eq(v, V16('%')))
+	return kernel.any_lane16(simd.bit_or(m1, m2))
 }
 
 @(private = "file")
 hcl_quoted_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
-	return (w & SWAR_HIGH) != 0 || swar_has_less(w, 0x20) || swar_has_byte(w, '"') || swar_has_byte(w, '\\') || swar_has_byte(w, '$') || swar_has_byte(w, '%') || swar_has_byte(w, 0x7F)
+	return (w & kernel.SWAR_HIGH) != 0 || kernel.swar_has_less(w, 0x20) || kernel.swar_has_byte(w, '"') || kernel.swar_has_byte(w, '\\') || kernel.swar_has_byte(w, '$') || kernel.swar_has_byte(w, '%') || kernel.swar_has_byte(w, 0x7F)
 }
 
 // Whether `b` is horizontal ASCII whitespace (`' '` or `'\t'`).
@@ -165,19 +127,31 @@ step_eol :: #force_inline proc "contextless" (src: []u8, pos: int) -> int #no_bo
 // Returns the length of the leading clean ASCII run before `\n`, `\r`, or any byte >= 0x80.
 @(require_results)
 clean_line_ascii :: #force_inline proc "contextless" (b: []u8) -> int {
-	return kernel.clean_prefix(b, &LINE_ASCII_STOP, line_hits16, line_hits8)
+	when !kernel.NO_SIMD {
+		return kernel.clean_prefix(b, &LINE_ASCII_STOP, line_hits16, line_hits8)
+	} else {
+		return kernel.clean_prefix(b, &LINE_ASCII_STOP, kernel.no_hits16, line_hits8)
+	}
 }
 
 // Returns the length of the leading clean ASCII run before `"`, `\`, `< 0x20`, `0x7F`, or `>= 0x80`.
 @(require_results)
 clean_quoted_ascii :: #force_inline proc "contextless" (b: []u8) -> int {
-	return kernel.clean_prefix(b, &QUOTED_ASCII_STOP, quoted_hits16, quoted_hits8)
+	when !kernel.NO_SIMD {
+		return kernel.clean_prefix(b, &QUOTED_ASCII_STOP, quoted_hits16, quoted_hits8)
+	} else {
+		return kernel.clean_prefix(b, &QUOTED_ASCII_STOP, kernel.no_hits16, quoted_hits8)
+	}
 }
 
 // Returns the length of the leading clean ASCII run before `"`, `\`, `$`, `%`, `< 0x20`, `0x7F`, or `>= 0x80`.
 @(require_results)
 clean_hcl_quoted_ascii :: #force_inline proc "contextless" (b: []u8) -> int {
-	return kernel.clean_prefix(b, &HCL_QUOTED_ASCII_STOP, hcl_quoted_hits16, hcl_quoted_hits8)
+	when !kernel.NO_SIMD {
+		return kernel.clean_prefix(b, &HCL_QUOTED_ASCII_STOP, hcl_quoted_hits16, hcl_quoted_hits8)
+	} else {
+		return kernel.clean_prefix(b, &HCL_QUOTED_ASCII_STOP, kernel.no_hits16, hcl_quoted_hits8)
+	}
 }
 
 // Validates UTF-8 across `src[lo:hi]` using 64-byte SIMD `kernel.ascii_prefix` skipping.
@@ -206,30 +180,28 @@ validate_utf8_range :: proc "contextless" (src: []u8, lo, hi: int) -> (bad_at: i
 
 // Scans from `pos` to the first `\n`, `\r`, or `len(src)` while validating UTF-8 unless `allow_invalid_utf8` is true.
 @(require_results)
-scan_comment_line :: #force_inline proc "contextless" (src: []u8, pos: int, allow_invalid_utf8: bool) -> (end: int, bad_at: int, truncated: bool, ok: bool) #no_bounds_check {
+scan_comment_line :: #force_inline proc "contextless" (src: []u8, pos: int, allow_invalid_utf8: bool) -> (end: int, bad_at: int, truncated: bool, tolerated: bool, ok: bool) #no_bounds_check {
 	p := pos
 	base := raw_data(src)
 	end_ptr := base[len(src):]
 	for p < len(src) {
 		p += clean_line_ascii(src[p:])
 		if p >= len(src) || src[p] == '\n' || src[p] == '\r' {
-			return p, 0, false, true
-		}
-		if allow_invalid_utf8 {
-			p += 1
-			continue
+			return p, 0, false, tolerated, true
 		}
 		q, step := kernel.utf8_step(base[p:], end_ptr)
-		switch step {
-		case .Ok:
+		if step == .Ok {
 			p = intrinsics.ptr_sub(q, base)
-		case .Truncated:
-			return p, p, true, false
-		case .Ill:
-			return p, p, false, false
+			continue
 		}
+		if allow_invalid_utf8 {
+			tolerated = true
+			p = intrinsics.ptr_sub(q, base)
+			continue
+		}
+		return p, p, step == .Truncated, false, false
 	}
-	return p, 0, false, true
+	return p, 0, false, tolerated, true
 }
 
 // Parses 8 hex digits at `h` (caller ensures 8 readable bytes) into a valid Unicode scalar.
@@ -313,11 +285,14 @@ decode_escape :: #force_inline proc "contextless" (e: [^]u8, room: int, mode: Es
 	return 0, 0
 }
 
+@(private = "file")
+TEMPLATE_STACK_CAP :: 4096
+
 // Packed bitset state for iterative HCL `${...}` / `%{...}` template scanning (4,096 nesting levels):
 // bit = 0 inside `${...}`/`%{...}`/`{...}` braces, 1 inside `"..."` string.
 @(private)
 Hcl_Template_State :: struct {
-	stack: [4096 / 64]u64,
+	stack: [TEMPLATE_STACK_CAP / 64]u64,
 	sp:    int,
 	i:     int,
 }
@@ -332,7 +307,6 @@ step_hcl_template_span :: #force_inline proc "contextless" (
 	$STOP_STR_NON_ASCII: bool,
 ) -> (pos: int, paused: bool, ok: bool) #no_bounds_check {
 	n := len(raw)
-	STACK_CAP :: 4096
 	for st.i < n && st.sp > 0 {
 		top := st.sp - 1
 		in_str := (st.stack[top >> 6] & (u64(1) << uint(top & 63))) != 0
@@ -344,6 +318,12 @@ step_hcl_template_span :: #force_inline proc "contextless" (
 				}
 			}
 			if c == '\\' {
+				when STOP_STR_NON_ASCII {
+					if st.i + 1 < n && raw[st.i + 1] >= 0x80 {
+						st.i += 1
+						continue
+					}
+				}
 				st.i += 2 if st.i + 1 < n else 1
 				continue
 			}
@@ -357,7 +337,7 @@ step_hcl_template_span :: #force_inline proc "contextless" (
 				continue
 			}
 			if (c == '$' || c == '%') && st.i + 1 < n && raw[st.i + 1] == '{' {
-				if st.sp >= STACK_CAP {
+				if st.sp >= TEMPLATE_STACK_CAP {
 					return n, false, false
 				}
 				st.stack[st.sp >> 6] &~= u64(1) << uint(st.sp & 63)
@@ -372,14 +352,14 @@ step_hcl_template_span :: #force_inline proc "contextless" (
 		c := raw[st.i]
 		switch c {
 		case '"':
-			if st.sp >= STACK_CAP {
+			if st.sp >= TEMPLATE_STACK_CAP {
 				return n, false, false
 			}
 			st.stack[st.sp >> 6] |= u64(1) << uint(st.sp & 63)
 			st.sp += 1
 			st.i += 1
 		case '{':
-			if st.sp >= STACK_CAP {
+			if st.sp >= TEMPLATE_STACK_CAP {
 				return n, false, false
 			}
 			st.stack[st.sp >> 6] &~= u64(1) << uint(st.sp & 63)
@@ -491,6 +471,7 @@ skip_hcl_heredoc :: proc "contextless" (raw: []u8, start: int, skip_eol: bool) -
 
 // Decodes a double-quoted payload `raw` (quotes already stripped) into `buf` under `mode`, without allocating.
 // For `.Hcl`, also unescapes `$${` -> `${` and `%%{` -> `%{` in literal template text (leaving balanced `${...}` / `%{...}` intact).
+// Returns `("", false)` on invalid escape, buffer overflow, or unbalanced HCL template.
 @(require_results)
 decode_quoted_into :: proc "contextless" (raw: []u8, buf: []u8, mode: Escape_Mode) -> (s: string, ok: bool) #no_bounds_check {
 	i, w := 0, 0
@@ -505,7 +486,7 @@ decode_quoted_into :: proc "contextless" (raw: []u8, buf: []u8, mode: Escape_Mod
 					q, st := kernel.utf8_step(base[i + 1:], base[n:])
 					if st == .Ok {
 						clen := intrinsics.ptr_sub(q, base[i + 1:])
-						if w + clen > len(buf) { return "", false }
+						if clen > len(buf) - w { return "", false }
 						intrinsics.mem_copy_non_overlapping(&buf[w], base[i + 1:], clen)
 						w += clen
 						i += 1 + clen
@@ -515,7 +496,7 @@ decode_quoted_into :: proc "contextless" (raw: []u8, buf: []u8, mode: Escape_Mod
 				return "", false
 			}
 			enc, enc_n := utf8.encode_rune(r)
-			if w + enc_n > len(buf) {
+			if enc_n > len(buf) - w {
 				return "", false
 			}
 			for j in 0 ..< enc_n {
@@ -526,7 +507,7 @@ decode_quoted_into :: proc "contextless" (raw: []u8, buf: []u8, mode: Escape_Mod
 			continue
 		}
 		if mode == .Hcl && (c == '$' || c == '%') && i + 2 < n && raw[i + 1] == c && raw[i + 2] == '{' {
-			if w + 2 > len(buf) {
+			if 2 > len(buf) - w {
 				return "", false
 			}
 			buf[w] = c
@@ -536,9 +517,12 @@ decode_quoted_into :: proc "contextless" (raw: []u8, buf: []u8, mode: Escape_Mod
 			continue
 		}
 		if mode == .Hcl && (c == '$' || c == '%') && i + 1 < n && raw[i + 1] == '{' {
-			end, _ := skip_hcl_template_span(raw, i)
+			end, tok := skip_hcl_template_span(raw, i)
+			if !tok {
+				return "", false
+			}
 			seg_len := end - i
-			if w + seg_len > len(buf) {
+			if seg_len > len(buf) - w {
 				return "", false
 			}
 			intrinsics.mem_copy_non_overlapping(&buf[w], base[i:], seg_len)
@@ -552,7 +536,7 @@ decode_quoted_into :: proc "contextless" (raw: []u8, buf: []u8, mode: Escape_Mod
 			i += 1
 		}
 		seg_len := i - start
-		if w + seg_len > len(buf) {
+		if seg_len > len(buf) - w {
 			return "", false
 		}
 		intrinsics.mem_copy_non_overlapping(&buf[w], base[start:], seg_len)
@@ -568,6 +552,7 @@ Quoted_Stream :: struct {
 	pos:      int,
 	mode:     Escape_Mode,
 	raw_only: bool,
+	bad:      bool,
 	utf:      [4]u8,
 }
 
@@ -607,6 +592,7 @@ quoted_stream_next :: proc "contextless" (r: ^Quoted_Stream) -> (piece: []u8, ok
 					return raw[i + 1 : i + 1 + clen], true
 				}
 			}
+			r.bad = true
 			r.pos = n
 			return nil, false
 		}
@@ -622,7 +608,12 @@ quoted_stream_next :: proc "contextless" (r: ^Quoted_Stream) -> (piece: []u8, ok
 		return r.utf[:2], true
 	}
 	if r.mode == .Hcl && (c == '$' || c == '%') && i + 1 < n && raw[i + 1] == '{' {
-		end, _ := skip_hcl_template_span(raw, i)
+		end, tok := skip_hcl_template_span(raw, i)
+		if !tok {
+			r.bad = true
+			r.pos = n
+			return nil, false
+		}
 		r.pos = end
 		return raw[i:end], true
 	}
@@ -657,4 +648,51 @@ stream_quoted_key_hash :: proc "contextless" (src: []u8, t: tape.Token, $M: Esca
 		return quoted_stream_init(s, tok, M)
 	}
 	return tape.stream_key_hash(src, t, init, quoted_stream_next, seed)
+}
+
+@(private = "file", rodata)
+FILE_HEADER_PREFIXES := [?]string{
+	"yaml-language-server:",
+	"$schema",
+	"@schema",
+	"json-schema",
+	"taplo:",
+	"yamllint",
+	"-*-",
+	"vim:",
+	"vi:",
+	"ex:",
+	"coding:",
+	"encoding:",
+	"spdx-license-identifier:",
+	"copyright",
+	"do not edit",
+	"code generated",
+	"@generated",
+}
+
+// Reports whether a raw top-of-file `#...` comment is a file-level header/directive
+// (shebang, schema pragma, editor modeline, license/generated notice) rather than a
+// leading comment on the first key or section.
+is_file_header_comment :: proc "contextless" (raw: []u8) -> bool #no_bounds_check {
+	if len(raw) < 2 || raw[0] != '#' {
+		return false
+	}
+	if raw[1] == '!' || raw[1] == ':' {
+		return true
+	}
+	i := 1
+	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
+		i += 1
+	}
+	rest := raw[i:]
+	if len(rest) == 0 {
+		return false
+	}
+	for p in FILE_HEADER_PREFIXES {
+		if len(rest) >= len(p) && spell.ascii_eq_fold(string(rest[:len(p)]), p) {
+			return true
+		}
+	}
+	return false
 }

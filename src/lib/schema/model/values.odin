@@ -13,9 +13,8 @@ package model
 import "base:runtime"
 import "core:mem"
 import "core:reflect"
-import "core:strconv"
 import "core:strings"
-import base_sort "stury:lib/base/sort"
+import "stury:lib/core/hook"
 import "stury:lib/ops/typed"
 
 @(private)
@@ -32,27 +31,27 @@ Frame :: struct { kind: Frame_Kind, ti: ^runtime.Type_Info, a, b: rawptr, extra:
 @(private)
 INLINE_FRAMES :: 8
 
-// The first frames live in `inline` (a stack buffer in `values`), the rest in `dyn` once `cap(dyn)` is non-zero.
-// Kept as a multi-pointer so escape analysis does not track per-element paths through an embedded struct array.
+// Frame stack backed by a stack-resident inline buffer, spilling via `hook.grow_stack`.
 @(private)
-Frame_Stack :: struct { inline: [^]Frame, n: int, dyn: [dynamic]Frame }
-
-@(private)
-frames_of :: #force_inline proc(s: ^Frame_Stack) -> []Frame { return s.dyn[:] if cap(s.dyn) > 0 else s.inline[:s.n] }
+Frame_Stack :: struct { frames: [^]Frame, sp, cap: int, alloc: runtime.Allocator }
 
 @(private)
 cs_push :: #force_inline proc(s: ^Frame_Stack, f: Frame) -> runtime.Allocator_Error {
-	if cap(s.dyn) == 0 {
-		if s.n < INLINE_FRAMES { s.inline[s.n] = f; s.n += 1; return nil }
-		reserve(&s.dyn, INLINE_FRAMES * 4) or_return; append(&s.dyn, ..s.inline[:INLINE_FRAMES]) or_return
-	}
-	_, err := append(&s.dyn, f); return err
+	if s.sp == s.cap { hook.grow_stack(&s.frames, &s.cap, INLINE_FRAMES, s.alloc) or_return }
+	s.frames[s.sp] = f; s.sp += 1
+	return nil
 }
 
 @(private)
-cs_pop :: #force_inline proc(s: ^Frame_Stack) -> Frame {
-	if cap(s.dyn) > 0 { return pop(&s.dyn) }
-	s.n -= 1; return s.inline[s.n]
+cs_pop :: #force_inline proc "contextless" (s: ^Frame_Stack) -> Frame {
+	s.sp -= 1; return s.frames[s.sp]
+}
+
+@(private = "file")
+free_map_insert :: proc(f: Frame, scr: runtime.Allocator, free_contents: bool) {
+	v := f.ti.variant.(^runtime.Type_Info_Map)
+	if free_contents { free_value(f.b, v.key, f.alloc); free_value(rawptr(f.extra), v.value, f.alloc) }
+	runtime.mem_free(f.b, scr); runtime.mem_free(rawptr(f.extra), scr)
 }
 
 // `allocator` owns the copies, `scratch` holds the frame stack once it outgrows its inline part and the entries of a
@@ -61,22 +60,20 @@ cs_pop :: #force_inline proc(s: ^Frame_Stack) -> Frame {
 values :: proc(op: Values_Op, a, b: rawptr, ti: ^runtime.Type_Info, allocator: runtime.Allocator, scratch := context.allocator, rebind_to := runtime.Allocator{}) -> (same: bool, err: runtime.Allocator_Error) {
 	scr := scratch if scratch.procedure != nil else (allocator if allocator.procedure != nil else context.allocator)
 	inline_buf: [INLINE_FRAMES]Frame = ---
-	st: Frame_Stack = {inline = raw_data(inline_buf[:])}; st.dyn.allocator = scr
+	st := Frame_Stack{frames = raw_data(inline_buf[:]), cap = INLINE_FRAMES, alloc = scr}
 	defer {
-		for f in frames_of(&st) {
+		for f in st.frames[:st.sp] {
 			if f.kind == .Map_Insert {
-				v := f.ti.variant.(^runtime.Type_Info_Map)
-				free_value(f.b, v.key, f.alloc)
-				free_value(rawptr(f.extra), v.value, f.alloc)
-				runtime.mem_free(f.b, scr)
-				runtime.mem_free(rawptr(f.extra), scr)
+				free_map_insert(f, scr, true)
+			} else if op == .Free && err != nil {
+				if f.kind == .Free_Block && f.a != nil { runtime.mem_free(f.a, f.alloc) } else if f.kind == .Free_Map { _ = typed.raw_map_free((^runtime.Raw_Map)(f.a)^, f.ti.variant.(^runtime.Type_Info_Map).map_info) }
 			}
 		}
-		if cap(st.dyn) > 0 { delete(st.dyn) }
+		hook.free_stack(st.frames, st.cap, INLINE_FRAMES, scr)
 	}
 	cs_push(&st, {kind = .Value, a = a, b = b, ti = ti, alloc = allocator}) or_return
 
-	for len(frames_of(&st)) > 0 {
+	for st.sp > 0 {
 		f := cs_pop(&st)
 		switch f.kind {
 		case .Free_Block: if f.a != nil { runtime.mem_free(f.a, f.alloc) }; continue
@@ -84,8 +81,7 @@ values :: proc(op: Values_Op, a, b: rawptr, ti: ^runtime.Type_Info, allocator: r
 		case .Map_Insert:
 			v := f.ti.variant.(^runtime.Type_Info_Map)
 			_, failed := typed.raw_map_set((^runtime.Raw_Map)(f.a), v.map_info, f.b, rawptr(f.extra))
-			if failed != nil { free_value(f.b, v.key, f.alloc); free_value(rawptr(f.extra), v.value, f.alloc) }
-			runtime.mem_free(f.b, scr); runtime.mem_free(rawptr(f.extra), scr)
+			free_map_insert(f, scr, failed != nil)
 			if failed != nil { return false, .Out_Of_Memory }
 			continue
 		case .Map_Entries:
@@ -130,7 +126,7 @@ values :: proc(op: Values_Op, a, b: rawptr, ti: ^runtime.Type_Info, allocator: r
 				x, y := (^cstring)(f.a), (^cstring)(f.b)
 				switch op {
 				case .Copy:  if y^ != nil { x^ = strings.clone_to_cstring(string(y^), f.alloc) or_return }
-				case .Equal: if string(x^) != string(y^) || (x^ == nil) != (y^ == nil) { return false, nil }
+				case .Equal: if x^ != y^ && ((x^ == nil) != (y^ == nil) || string(x^) != string(y^)) { return false, nil }
 				case .Free:  if x^ != nil { delete(x^, f.alloc) }
 				case .Rebind:
 				}
@@ -187,10 +183,8 @@ values :: proc(op: Values_Op, a, b: rawptr, ti: ^runtime.Type_Info, allocator: r
 			if !(push_elements(&st, op, f.a, f.b, v.count, v.elem, f.alloc) or_return) { return false, nil }
 			continue
 		case ^runtime.Type_Info_Enumerated_Array:
-			if !v.is_sparse {
-				if !(push_elements(&st, op, f.a, f.b, v.count, v.elem, f.alloc) or_return) { return false, nil }
-				continue
-			}
+			if !(push_elements(&st, op, f.a, f.b, v.count, v.elem, f.alloc) or_return) { return false, nil }
+			continue
 		case ^runtime.Type_Info_Struct:
 			// A raw union is plain bytes: leave the switch for the bitwise path below.
 			if .raw_union in v.flags { break }
@@ -287,21 +281,22 @@ map_step :: proc(st: ^Frame_Stack, op: Values_Op, f: Frame) -> (same: bool, err:
 	switch op {
 	case .Copy:
 		x := (^runtime.Raw_Map)(f.a)
-		if held := map_entry(x, v^, k.data); held != nil {
-			free_value(held, v.value, x.allocator)
-			cs_push(st, {kind = .Value, a = held, b = e.data, ti = v.value, alloc = f.alloc}) or_return
+		if held := typed.raw_map_get(x, v.map_info, k.data); held != nil {
+			val_alloc := x.allocator if x.allocator.procedure != nil else f.alloc
+			free_value(held, v.value, val_alloc)
+			cs_push(st, {kind = .Value, a = held, b = e.data, ti = v.value, alloc = val_alloc}) or_return
 			return true, nil
 		}
-		kbuf := runtime.mem_alloc(max(v.key.size, 1), v.key.align, st.dyn.allocator) or_return
-		vbuf, verr := runtime.mem_alloc(max(v.value.size, 1), v.value.align, st.dyn.allocator)
-		if verr != nil { runtime.mem_free(raw_data(kbuf), st.dyn.allocator); return false, verr }
+		kbuf := runtime.mem_alloc(max(v.key.size, 1), v.key.align, st.alloc) or_return
+		vbuf, verr := runtime.mem_alloc(max(v.value.size, 1), v.value.align, st.alloc)
+		if verr != nil { runtime.mem_free(raw_data(kbuf), st.alloc); return false, verr }
 		if perr := cs_push(st, {kind = .Map_Insert, ti = f.ti, a = f.a, b = raw_data(kbuf), extra = uintptr(raw_data(vbuf)), alloc = f.alloc}); perr != nil {
-			runtime.mem_free(raw_data(kbuf), st.dyn.allocator); runtime.mem_free(raw_data(vbuf), st.dyn.allocator); return false, perr
+			runtime.mem_free(raw_data(kbuf), st.alloc); runtime.mem_free(raw_data(vbuf), st.alloc); return false, perr
 		}
 		cs_push(st, {kind = .Value, a = raw_data(vbuf), b = e.data, ti = v.value, alloc = f.alloc}) or_return
 		cs_push(st, {kind = .Value, a = raw_data(kbuf), b = k.data, ti = v.key, alloc = f.alloc}) or_return
 	case .Equal:
-		found := map_entry((^runtime.Raw_Map)(f.b), v^, k.data); if found == nil { return false, nil }
+		found := typed.raw_map_get((^runtime.Raw_Map)(f.b), v.map_info, k.data); if found == nil { return false, nil }
 		cs_push(st, {kind = .Value, a = e.data, b = found, ti = v.value, alloc = f.alloc}) or_return
 	case .Free, .Rebind:
 		cs_push(st, {kind = .Value, a = e.data, b = e.data, ti = v.value, alloc = f.alloc}) or_return
@@ -311,17 +306,16 @@ map_step :: proc(st: ^Frame_Stack, op: Values_Op, f: Frame) -> (same: bool, err:
 }
 
 @(private)
-map_entry :: proc(m: ^runtime.Raw_Map, v: runtime.Type_Info_Map, key: rawptr) -> rawptr {
-	return typed.raw_map_get(m, v.map_info, key)
-}
-@(private)
 copy_value :: proc(dst, src: rawptr, ti: ^runtime.Type_Info, a: runtime.Allocator, scratch := context.allocator) -> runtime.Allocator_Error { _, err := values(.Copy, dst, src, ti, a, scratch); return err }
 @(private)
 equal_values :: proc(a, b: rawptr, ti: ^runtime.Type_Info, scratch := context.allocator) -> bool { same, _ := values(.Equal, a, b, ti, {}, scratch); return same }
 
 // Frees what `v` owns through `a` and zeroes it. The frame stack outgrows its inline part in `context.allocator`, so
 // a refusing or budgeted `a` cannot make the free lose memory.
-free_value :: proc(v: rawptr, ti: ^runtime.Type_Info, a: runtime.Allocator) { if v != nil && ti != nil { values(.Free, v, v, ti, a); mem.zero(v, ti.size) } }
+free_value :: proc(v: rawptr, ti: ^runtime.Type_Info, a: runtime.Allocator) {
+	if v == nil || ti == nil { return }
+	if _, err := values(.Free, v, v, ti, a); err == nil { mem.zero(v, ti.size) }
+}
 
 // Replaces any map or dynamic-array allocator equal to `from` (e.g. a stack-local memory budget) with `to` before `v`
 // escapes the call that created it.
@@ -329,105 +323,4 @@ free_value :: proc(v: rawptr, ti: ^runtime.Type_Info, a: runtime.Allocator) { if
 rebind_allocators :: proc(v: rawptr, ti: ^runtime.Type_Info, from, to: runtime.Allocator) {
 	if v == nil || ti == nil || (from.procedure == to.procedure && from.data == to.data) { return }
 	_, _ = values(.Rebind, v, v, ti, from, context.allocator, to)
-}
-
-// Shared RTTI scalar/container readers and sorted map entry collector.
-
-@(private)
-list_span :: proc "contextless" (tn: ^Type_Node, ptr: rawptr) -> (uintptr, int) {
-	#partial switch tn.kind {
-	case .Slice:      rs := (^runtime.Raw_Slice)(ptr); return uintptr(rs.data), rs.len
-	case .Dynamic:    rd := (^runtime.Raw_Dynamic_Array)(ptr); return uintptr(rd.data), rd.len
-	case .Array:      return uintptr(ptr), tn.count
-	case .Fixed_List: return uintptr(ptr), (^int)(uintptr(ptr) + tn.len_offset)^
-	}
-	return 0, 0
-}
-
-@(private)
-read_u64_size :: proc "contextless" (ptr: rawptr, size: int) -> u64 {
-	switch size {
-	case 1: return u64((^u8)(ptr)^)
-	case 2: return u64((^u16)(ptr)^)
-	case 4: return u64((^u32)(ptr)^)
-	case 8: return (^u64)(ptr)^
-	}
-	return 0
-}
-
-@(private)
-read_i64_size :: proc "contextless" (ptr: rawptr, size: int) -> i64 {
-	switch size {
-	case 1: return i64((^i8)(ptr)^)
-	case 2: return i64((^i16)(ptr)^)
-	case 4: return i64((^i32)(ptr)^)
-	case 8: return (^i64)(ptr)^
-	}
-	return 0
-}
-
-// The integer readers take the width from the distance to the first kind of their run.
-#assert(int(Type_Kind.I16) == int(Type_Kind.I8) + 1 && int(Type_Kind.I32) == int(Type_Kind.I8) + 2 && int(Type_Kind.I64) == int(Type_Kind.I8) + 3)
-#assert(int(Type_Kind.U16) == int(Type_Kind.U8) + 1 && int(Type_Kind.U32) == int(Type_Kind.U8) + 2 && int(Type_Kind.U64) == int(Type_Kind.U8) + 3)
-
-@(private)
-read_wide_bool :: proc "contextless" (ptr: rawptr, size: int) -> bool { return read_u64_size(ptr, size) != 0 }
-@(private)
-read_signed_int :: proc "contextless" (ptr: rawptr, kind: Type_Kind) -> i64 { return read_i64_size(ptr, 1 << uint(int(kind) - int(Type_Kind.I8))) }
-@(private)
-read_unsigned_int :: proc "contextless" (ptr: rawptr, kind: Type_Kind) -> u64 { return read_u64_size(ptr, 1 << uint(int(kind) - int(Type_Kind.U8))) }
-@(private)
-read_enum_value :: proc(ptr: rawptr, size: int, ei: ^runtime.Type_Info_Enum) -> i64 {
-	iv, _ := runtime.type_info_base(ei.base).variant.(^runtime.Type_Info_Integer)
-	return read_i64_size(ptr, size) if iv.signed else i64(read_u64_size(ptr, size))
-}
-@(private)
-read_union_tag :: proc "contextless" (ptr: rawptr, offset: uintptr, size: int) -> i64 { return i64(read_u64_size(rawptr(uintptr(ptr) + offset), size)) }
-
-@(private)
-Sorted_Map_Entry :: struct { key_text: string, val_ptr: rawptr }
-
-// Entries sort by their key text, so integer keys come in text order (10 before 9).
-// Enum keys respect registered `Enum_Info` renames and `by_number` spelling from `plan`.
-@(private)
-collect_sorted_map_entries :: proc(plan: ^Type_Plan, map_tn: ^Type_Node, map_ptr: rawptr, scratch: runtime.Allocator) -> (res: []Sorted_Map_Entry, err: runtime.Allocator_Error) {
-	rm := (^runtime.Raw_Map)(map_ptr)
-	if rm.len == 0 { return nil, nil }
-	out := make([dynamic]Sorted_Map_Entry, 0, rm.len, scratch) or_return
-	key_tn := &plan.nodes[map_tn.key_node] if (plan != nil && map_tn.key_node >= 0) else nil
-	enum_info := &plan.enums[key_tn.enum_idx] if (key_tn != nil && key_tn.kind == .Enum && key_tn.enum_idx >= 0) else nil
-	it := 0
-	for k, val in reflect.iterate_map(any{map_ptr, map_tn.ti.id}, &it) {
-		append(&out, Sorted_Map_Entry{format_map_key(k, enum_info, scratch) or_return, val.data}) or_return
-	}
-	base_sort.by(out[:], proc(a, b: Sorted_Map_Entry) -> bool { return a.key_text < b.key_text })
-	return out[:], nil
-}
-
-@(private = "file")
-format_map_key :: proc(k: any, ei: ^Enum_Info, scratch: runtime.Allocator) -> (string, runtime.Allocator_Error) {
-	base := runtime.type_info_base(type_info_of(k.id))
-	#partial switch v in base.variant {
-	case ^runtime.Type_Info_String:
-		if v.is_cstring { cs := (^cstring)(k.data)^; return string(cs) if cs != nil else "", nil }
-		return (^string)(k.data)^, nil
-	case ^runtime.Type_Info_Integer:
-		buf: [32]u8 = ---
-		if v.signed { iv, _ := reflect.as_i64(k); return strings.clone(strconv.write_int(buf[:], iv, 10), scratch) }
-		uv, _ := reflect.as_u64(k); return strings.clone(strconv.write_uint(buf[:], uv, 10), scratch)
-	case ^runtime.Type_Info_Enum:
-		ev := read_enum_value(k.data, base.size, v)
-		if ei != nil {
-			if ei.by_name {
-				for val, i in ei.values { if val == ev { return ei.names[i], nil } }
-			}
-			buf: [32]u8 = ---
-			if ei.is_unsigned { return strings.clone(strconv.write_uint(buf[:], u64(ev), 10), scratch) }
-			return strings.clone(strconv.write_int(buf[:], ev, 10), scratch)
-		}
-		for val, i in v.values { if i64(val) == ev { return v.names[i], nil } }
-		buf: [32]u8 = ---
-		return strings.clone(strconv.write_int(buf[:], ev, 10), scratch)
-	}
-	return "", nil
 }

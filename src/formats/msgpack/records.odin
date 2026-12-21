@@ -41,7 +41,7 @@ records_release :: proc(r: ^tape.Records) {
 
 @(require_results)
 records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := r.opts.budget.steps != 0
 	switch r.spec {
 	case .Msgpack:
@@ -54,7 +54,7 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 
 @(require_results)
 records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.allocator) -> (n: int) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := r.opts.budget.steps != 0
 	switch r.spec {
 	case .Msgpack:
@@ -67,7 +67,7 @@ records_next :: proc(r: ^Records, out: []tape.Record, allocator := context.alloc
 
 @(require_results)
 records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read := tape.Read_Options{}, allocator := context.allocator) -> (n: int) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	lax := r.opts.budget.steps != 0
 	switch r.spec {
 	case .Msgpack:
@@ -131,10 +131,7 @@ records_validate_concat :: #force_no_inline proc(r: ^Records, out: []tape.Record
 	for r.pos < src_n {
 		w.tolerated, w.has_ext = false, false
 		res := run(&w, r.pos, 0, 0, &regs, hook.no_hook)
-		if intrinsics.expect(w.owned, false) {
-			hook.levels_free(&w)
-			w.stack, w.room, w.depth, w.owned = raw_data(stack[:]), WALK_LEVELS, base_depth, false
-		}
+		hook.levels_reset(&w, raw_data(stack[:]), WALK_LEVELS, base_depth)
 		if intrinsics.expect(u8(res) != 0, false) {
 			_, r.err, _ = hook.walk_error(res, &RULES)
 			r.at = .Done
@@ -260,7 +257,7 @@ frame_open :: proc "contextless" (r: ^Records, lv: ^Path_Level, object: bool, de
 	}
 	pair := u64(object)
 	if arg > (n - at - hl) >> pair {
-		if !lv.passing || !binary.window_more(&r.records) {
+		if !lv.passing || !tape.window_more(&r.records) {
 			return .Other
 		}
 		lv.head, lv.need = at, max(u64) if arg > (max(u64) - at - hl) >> pair else at + hl + (arg << pair)
@@ -298,13 +295,13 @@ frame_key :: proc(r: ^Records, $S: Spec) -> (u64, build.Frame_Step) {
 	if r.steps == 0 {
 		return 0, binary.item_refused(&r.records, &r.frame, hook.walk_result(r.pos, hook.WALK_STEPS), &RULES, DETAILS)
 	}
-	h: binary.Member_Key
+	h: hook.Member_Key
 	regs: hook.Regs
 	levels: [2]Level
-	w: Walk(S, binary.Member_Key, false, hook.NO_HOOKS_CAPS)
+	w: Walk(S, hook.Member_Key, false, hook.NO_HOOKS_CAPS)
 	walk_init(&w, r.src, &h, raw_data(levels[:]), 2, 2, r.opts)
 	w.depth = 2
-	res := run(&w, r.pos, 1, FLAG_OBJECT | 2, &regs, binary.member_key_hook)
+	res := run(&w, r.pos, 1, FLAG_OBJECT | 2, &regs, hook.member_key_hook)
 	if u8(res) != hook.WALK_STOPPED {
 		return 0, binary.item_refused(&r.records, &r.frame, res if u8(res) != 0 else fault(u64(res) >> 16, .Truncated), &RULES, DETAILS)
 	}

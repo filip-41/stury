@@ -1,6 +1,6 @@
-// SQL DDL lexer: case-insensitive keywords, `--` and nested `/* ... */` comments, `'...'` and `$tag$...$tag$`
-// strings, `"ident"` / `` `ident` `` / `[ident]` quoted identifiers, numbers, and operators. An operator the parser
-// does not model is one `Op` token, so a statement the parser skips never fails on it.
+// SQL DDL lexer: case-insensitive keywords, `--`, nested `/* ... */`, and MySQL `#` comments, `'...'`, `E'...'`,
+// `N'...'`, and `$tag$...$tag$` strings, `"ident"` / `` `ident` `` / `[ident]` quoted identifiers, numbers, and
+// operators. An operator the parser does not model is one `Op` token, so a statement the parser skips never fails on it.
 #+vet !unused-imports
 package ddl
 
@@ -42,14 +42,12 @@ Lexer :: struct {
 	src:         []u8,
 	pos:         int,
 	err_msg:     string, // why the last `.Error` token, which starts where the error is, was refused
-	statement:   kernel.Byte_Set, // `STATEMENT_BYTES`
 	backslashes: bool, // a backticked name was read, so the text is MySQL's, whose strings escape with a backslash
 }
 
 @(private)
 lexer_init :: proc "contextless" (l: ^Lexer, src: []u8) {
-	pos := 3 if len(src) >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF else 0
-	l^ = {src = src, pos = pos, statement = kernel.byte_set(STATEMENT_BYTES)}
+	l^ = {src = src, pos = spell.bom_length(src)}
 }
 
 @(private = "file")
@@ -62,7 +60,7 @@ lexer_match :: proc "contextless" (l: ^Lexer, c: u8) -> bool {
 }
 
 @(private = "file")
-lexer_fail :: proc "contextless" (l: ^Lexer, offset: u64, msg: string) -> Token {
+lexer_fail :: proc "contextless" (l: ^Lexer, offset: int, msg: string) -> Token {
 	l.err_msg = msg
 	return Token{kind = .Error, lo = u32(offset), hi = u32(l.pos)}
 }
@@ -98,9 +96,37 @@ is_ws :: #force_inline proc "contextless" (c: u8) -> bool {
 	return c == ' ' || (c >= '\t' && c <= '\r')
 }
 
-@(private = "file")
-is_hex_digit :: proc "contextless" (c: u8) -> bool {
-	return is_digit(c) || (c | 0x20 >= 'a' && c | 0x20 <= 'f')
+// `#` starts a MySQL line comment after a backtick (MySQL mode), or when not following an expression
+// operand (start of input/BOM/line, or after `,`/`;`) unless followed by `>` (PostgreSQL `#>` / `#>>`).
+@(private)
+is_hash_comment :: proc "contextless" (l: ^Lexer, pos: int) -> bool {
+	if l.backslashes {
+		return true
+	}
+	src := l.src
+	if pos + 1 < len(src) && src[pos + 1] == '>' {
+		return false
+	}
+	i := pos - 1
+	for i >= 0 && (src[i] == ' ' || src[i] == '\t') {
+		i -= 1
+	}
+	return i < 0 || src[i] == '\n' || src[i] == '\r' || src[i] == ',' || src[i] == ';' || (i == 2 && spell.bom_length(src) == 3)
+}
+
+@(private)
+string_escape :: #force_inline proc "contextless" (src: []u8, quote_pos: int, backslashes: bool) -> Quote_Escape {
+	if quote_pos > 0 && src[quote_pos - 1] | 0x20 == 'e' && (quote_pos == 1 || !is_ident_cont(src[quote_pos - 2])) {
+		return .Pg
+	}
+	return .MySQL if backslashes else .None
+}
+
+// Right after a name or a `]`, as in `ARRAY[1]` and `int[3][3]`, a `[` opens elements or a dimension, elsewhere a
+// quoted identifier.
+@(private)
+is_bracket_ident_start :: #force_inline proc "contextless" (src: []u8, pos: int) -> bool {
+	return pos == 0 || !(is_ident_cont(src[pos - 1]) || src[pos - 1] == ']')
 }
 
 // Skips whitespace and comments, and gives the offset of a block comment that does not end, or -1.
@@ -121,6 +147,12 @@ skip_ws_and_comments :: proc "contextless" (l: ^Lexer) -> (fail_at: int) {
 			for pos < n && p[pos] != '\n' {
 				pos += 1
 			}
+			continue
+		}
+		if c == '#' && is_hash_comment(l, pos) {
+			l.pos = pos + 1
+			lexer_skip_line(l)
+			pos = l.pos
 			continue
 		}
 		if c == '/' && pos + 1 < n && p[pos + 1] == '*' {
@@ -183,8 +215,7 @@ lexer_next :: proc "contextless" (l: ^Lexer) -> Token {
 			}
 		} else if (c | 0x20 == 'e' || c | 0x20 == 'n') && pos + 1 < n && p[pos + 1] == '\'' {
 			l.pos = pos + 1
-			esc: Quote_Escape = .Pg if (c | 0x20 == 'e') else (.MySQL if l.backslashes else .None)
-			return scan_quoted(l, '\'', pos, .String, esc)
+			return scan_quoted(l, '\'', pos, .String, string_escape(src, pos + 1, l.backslashes))
 		}
 		end := pos + 1
 		#no_bounds_check for end < n && is_ident_cont(p[end]) {
@@ -208,14 +239,9 @@ lexer_next :: proc "contextless" (l: ^Lexer) -> Token {
 			l.pos = pos + 2
 			return Token{kind = .Empty_Brackets, lo = u32(pos), hi = u32(pos + 2)}
 		}
-		// Right after a name or a `]`, as in `ARRAY[1]` and `int[3][3]`, a `[` opens elements or a dimension, elsewhere a
-		// quoted identifier.
-		if pos > 0 {
-			prev := p[pos - 1]
-			if is_ident_cont(prev) || prev == ']' {
-				l.pos = pos + 1
-				return Token{kind = .LBracket, lo = u32(pos), hi = u32(pos + 1)}
-			}
+		if !is_bracket_ident_start(src, pos) {
+			l.pos = pos + 1
+			return Token{kind = .LBracket, lo = u32(pos), hi = u32(pos + 1)}
 		}
 		return scan_quoted(l, ']', pos, .Quoted_Ident, .None)
 	}
@@ -245,6 +271,15 @@ lexer_next :: proc "contextless" (l: ^Lexer) -> Token {
 		kind = .Concat if lexer_match(l, '|') else .Op
 	case ':':
 		kind = .Cast if lexer_match(l, ':') else .Op
+	case '#':
+		if is_hash_comment(l, pos) {
+			l.pos = pos
+			if at := skip_ws_and_comments(l); at >= 0 {
+				return Token{kind = .Error, lo = u32(at), hi = u32(l.pos)}
+			}
+			return lexer_next(l)
+		}
+		kind = .Op
 	case:
 		kind = .Op
 	}
@@ -340,7 +375,7 @@ scan_quoted :: proc "contextless" (l: ^Lexer, close: u8, pos: int, kind: Token_K
 		}
 	}
 	l.pos = n
-	return lexer_fail(l, u64(pos), "unterminated string literal" if kind == .String else "unterminated quoted identifier")
+	return lexer_fail(l, pos, "unterminated string literal" if kind == .String else "unterminated quoted identifier")
 }
 
 // A PostgreSQL dollar-quoted string, `$tag$...$tag$` with an empty or identifier tag, or false when `$` at `pos` opens
@@ -363,14 +398,14 @@ scan_dollar_quoted :: proc "contextless" (l: ^Lexer, pos: int) -> (Token, bool) 
 		return Token{kind = .String, lo = u32(content_lo), hi = u32(hi), quote = '$'}, true
 	}
 	l.pos = len(l.src)
-	return lexer_fail(l, u64(pos), "unterminated dollar-quoted string"), true
+	return lexer_fail(l, pos, "unterminated dollar-quoted string"), true
 }
 
 @(private = "file")
 scan_number :: proc "contextless" (l: ^Lexer, pos: int) -> Token {
-	if l.src[pos] == '0' && pos + 2 < len(l.src) && (l.src[pos + 1] == 'x' || l.src[pos + 1] == 'X') && is_hex_digit(l.src[pos + 2]) {
+	if l.src[pos] == '0' && pos + 2 < len(l.src) && (l.src[pos + 1] == 'x' || l.src[pos + 1] == 'X') && spell.HEX_NIBBLE[l.src[pos + 2]] != 0xff {
 		l.pos = pos + 2
-		for l.pos < len(l.src) && is_hex_digit(l.src[l.pos]) {
+		for l.pos < len(l.src) && spell.HEX_NIBBLE[l.src[l.pos]] != 0xff {
 			l.pos += 1
 		}
 		return Token{kind = .Number, lo = u32(pos), hi = u32(l.pos)}
@@ -393,7 +428,7 @@ scan_number :: proc "contextless" (l: ^Lexer, pos: int) -> Token {
 			l.pos += 1
 		}
 		if l.pos == exp_start {
-			return lexer_fail(l, u64(pos), "malformed numeric exponent")
+			return lexer_fail(l, pos, "malformed numeric exponent")
 		}
 	}
 	return Token{kind = .Number, lo = u32(pos), hi = u32(l.pos)}
@@ -427,7 +462,10 @@ ascii_eq_upper :: proc "contextless" (a, upper: string) -> bool {
 
 @(private)
 token_is_kw :: proc "contextless" (src: []u8, tok: Token, kw: string) -> bool {
-	return tok.kind == .Ident && int(tok.hi - tok.lo) == len(kw) && ascii_eq_upper(token_raw(src, tok), kw)
+	if tok.kind != .Ident || int(tok.hi - tok.lo) != len(kw) {
+		return false
+	}
+	#no_bounds_check return ascii_eq_upper(string(src[tok.lo:tok.hi]), kw)
 }
 
 // The text of a string or quoted name, a view into `src` when it holds no escape.
@@ -440,6 +478,7 @@ decode_quoted :: proc(src: []u8, tok: Token, allocator: runtime.Allocator) -> (s
 	close := u8(']') if tok.quote == '[' else tok.quote
 	buf, err := make([]u8, len(raw), allocator)
 	if err != nil || len(buf) < len(raw) {
+		delete(buf, allocator)
 		return "", err if err != nil else .Out_Of_Memory
 	}
 	mysql := tok.escape == .MySQL
@@ -500,8 +539,7 @@ decode_quoted :: proc(src: []u8, tok: Token, allocator: runtime.Allocator) -> (s
 @(private = "file")
 escape_digits :: proc "contextless" (s: []u8, base: u32, width: int) -> (v: u32, used: int) {
 	for used < min(width, len(s)) {
-		c := u32(s[used] | 0x20)
-		d := c - '0' if c >= '0' && c <= '9' else c - 'a' + 10 if c >= 'a' && c <= 'f' else 16
+		d := u32(spell.HEX_NIBBLE[s[used]])
 		if d >= base {
 			return
 		}

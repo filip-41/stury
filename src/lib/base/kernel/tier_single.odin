@@ -26,21 +26,27 @@ tier :: #force_inline proc "contextless" () -> Tier {
 	return .Base
 }
 
-// Shuffles `t` by `i` (indices < 16; arm64 `tbl` and Wasm `swizzle` zero past 15).
+// 16-byte shuffle of `t` by `i`: `0..15` yields `t[i]`, `16..127` is platform-dependent (arm64/Wasm/`NO_SIMD`
+// zero; x86 `pshufb` wraps `i & 15`), and `128..255` zeroes on every target.
 // Under `NO_SIMD`, direct array indexing avoids LLVM's scalarized swizzle expansion.
-@(private, require_results)
-lookup :: #force_inline proc "contextless" ($T: Tier, t, i: V) -> V {
+@(require_results)
+lookup16 :: #force_inline proc "contextless" ($T: Tier, t, i: V) -> V {
 	when NO_SIMD {
 		table := transmute([16]u8)t
 		index := transmute([16]u8)i
 		r: [16]u8
 		#unroll for j in 0 ..< 16 {
-			r[j] = table[index[j] & 15]
+			r[j] = table[index[j]] if index[j] < 16 else 0
 		}
 		return transmute(V)r
 	} else {
 		return simd.runtime_swizzle(t, i)
 	}
+}
+
+@(private, require_results)
+lookup :: #force_inline proc "contextless" ($T: Tier, t, i: V) -> V {
+	return lookup16(T, t, i)
 }
 
 @(private, require_results)

@@ -198,23 +198,7 @@ small_repeats_nested :: #force_no_inline proc "contextless" (doc: ^Document, at:
 		mask |= bit
 		los[n], lens[n] = key_lo, key_n
 		n += 1
-		when ODIN_ENDIAN == .Little {
-			#assert(size_of(Token) == 16 && offset_of(Token, n) == 8 && offset_of(Token, kind) == 12)
-			// Upper 64-bit word (`n`, `kind`, `role`, `spelling`) of value node `nodes[k + 1]`.
-			vhdr := (^u64)(uintptr(kp) + 24)^
-			if u8(vhdr >> 32) > u8(Kind.Plain) {
-				k += 1 + Node_Index(u32(vhdr))
-			} else {
-				k += 2
-			}
-		} else {
-			v := nodes[k + 1]
-			if v.kind > .Plain {
-				k += 1 + Node_Index(v.n)
-			} else {
-				k += 2
-			}
-		}
+		k = node_after(doc, k + 1)
 	}
 	return false
 }
@@ -335,6 +319,20 @@ distinct_key_hash_cold :: #force_no_inline proc "contextless" (doc: ^Document, t
 }
 
 @(private = "file", cold)
+doc_key_match :: proc "contextless" (doc: ^Document, a, b: Token) -> (same, clashing: bool) {
+	if doc.format == nil || doc.format.same_text == nil {
+		if doc_same_text(doc, a, b) {
+			return a.kind == b.kind, a.kind != b.kind
+		}
+		return false, false
+	}
+	if doc_same_keys(doc, a, b) {
+		return true, false
+	}
+	return false, a.kind != b.kind && doc_same_text(doc, a, b)
+}
+
+@(private = "file", cold)
 distinct_key_match :: #force_no_inline proc "contextless" (doc: ^Document, ep, kp: ^Token) -> (same, clashing: bool) #no_bounds_check {
 	key_n, key_kind, plain := plain_key_hdr(kp)
 	if intrinsics.expect(plain && key_n <= 16, true) {
@@ -346,17 +344,7 @@ distinct_key_match :: #force_no_inline proc "contextless" (doc: ^Document, ep, k
 			return false, false
 		}
 	}
-	a, b := ep^, kp^
-	if doc.format == nil || doc.format.same_text == nil {
-		if doc_same_text(doc, a, b) {
-			return a.kind == b.kind, a.kind != b.kind
-		}
-		return false, false
-	}
-	if same_keys(doc.format, doc.src, a, doc.src, b) {
-		return true, false
-	}
-	return false, a.kind != b.kind && doc.format.same_text(doc.src, a, doc.src, b)
+	return doc_key_match(doc, ep^, kp^)
 }
 
 @(private = "file", cold)
@@ -383,15 +371,13 @@ distinct_keys_slow :: #force_no_inline proc "contextless" (doc: ^Document, at: N
 			}
 			if s.hash == h {
 				key := Node_Index(s.entry - 1) if len(members) == 0 else members[s.entry - 1].key
-				same := doc_same_keys(doc, doc.nodes[key], t) if doc.format != nil && doc.format.same_text != nil else (doc.nodes[key].kind == t.kind && doc_same_text(doc, doc.nodes[key], t))
+				same, clashing := doc_key_match(doc, doc.nodes[key], t)
+				clash ||= clashing
 				if same {
 					if len(members) > 0 {
 						members[s.entry - 1].last = value
 					}
 					break
-				}
-				if doc.nodes[key].kind != t.kind && doc_same_text(doc, doc.nodes[key], t) {
-					clash = true
 				}
 			}
 			i = (i + 1) & mask

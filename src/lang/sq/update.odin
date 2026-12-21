@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:mem"
 import "core:slice"
 import "core:strings"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -1125,7 +1126,7 @@ write_semantic :: proc(h: ^query.Heap, ov: ^edit.Overlay, target_h: edit.Handle,
 		return query.overlay_fail_edit(h, err)
 	}
 	if base_node != tape.NO_NODE {
-		if err := edit.preserve_base_facts(ov, target_h, base_node); err != nil {
+		if err := edit.copy_doc_facts(ov, target_h, ov.base, base_node, preserved = true); err != nil {
 			return query.overlay_fail_edit(h, err)
 		}
 	}
@@ -1213,7 +1214,7 @@ apply_container_group :: proc(ctx: ^Eval_Ctx, ov: ^edit.Overlay, alloc: runtime.
 	if grp.is_object && edit.node_kind(ov, container_h) != .Object { return ctx_raise(ctx, "object insert/move requires an object container") }
 
 	eff_members: []edit.Effective_Member
-	owned_keys: []string
+	owned_keys: string
 	by_base_val: map[tape.Node_Index]int
 	by_key: map[string]int
 	defer {
@@ -1363,7 +1364,7 @@ apply_intents :: proc(b: ^Update_Builder, ov: ^edit.Overlay) -> (res_status: que
 			if _, err := append(&groups[gi].intent_indices, i); err != nil { return query.fail_memory(h) }
 		}
 		if len(groups) > 1 {
-			slice.sort_by(groups[:], proc(a, b: Container_Group) -> bool { return len(a.container_steps) > len(b.container_steps) })
+			base_sort.by(groups[:], proc(a, b: Container_Group) -> bool { return len(a.container_steps) > len(b.container_steps) })
 		}
 		for &g in groups {
 			ctx.cur_offset = g.offset

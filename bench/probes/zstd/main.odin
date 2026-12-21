@@ -82,18 +82,16 @@ Reuse_Case :: struct {
 
 @(private = "file")
 bench_decompress_reuse :: proc(c: ^Reuse_Case) -> u64 {
-	clear(&c.dst)
-	err := zstd.decoder_decompress_into(&c.dec, &c.dst, c.src)
-	if err != .None || len(c.dst) != c.want_len {
-		probe_fail("zstd probe: decoder_decompress_into failed: err=%v len=%d want=%d", err, len(c.dst), c.want_len)
+	err := zstd.decompress_exact_with(&c.dec, c.src, c.want_len, &c.dst)
+	if err != .None {
+		probe_fail("zstd probe: decompress_exact_with failed: err=%v len=%d want=%d", err, len(c.dst), c.want_len)
 	}
 	return bytes_checksum(c.dst[:])
 }
 
 @(private = "file")
 parity_decompress_reuse :: proc(c: ^Reuse_Case) -> string {
-	clear(&c.dst)
-	err := zstd.decoder_decompress_into(&c.dec, &c.dst, c.src)
+	err := zstd.decompress_exact_with(&c.dec, c.src, c.want_len, &c.dst)
 	if err != .None {
 		return fmt.tprintf("err=%v", err)
 	}
@@ -121,7 +119,7 @@ bench_small_frames :: proc(c: ^Small_Frames_Case) -> u64 {
 	acc := u64(1)
 	for i in 0 ..< c.count {
 		f := c.frames[i & 3]
-		err := zstd.decoder_decompress_exact(&c.dec, f.src, f.want_len, &c.dst)
+		err := zstd.decompress_exact_with(&c.dec, f.src, f.want_len, &c.dst)
 		if err != .None {
 			probe_fail("zstd probe: small frame %d failed: %v", i, err)
 		}
@@ -136,7 +134,7 @@ parity_small_frames :: proc(c: ^Small_Frames_Case) -> string {
 	h := u64(14695981039346656037)
 	for i in 0 ..< c.count {
 		f := c.frames[i & 3]
-		err := zstd.decoder_decompress_exact(&c.dec, f.src, f.want_len, &c.dst)
+		err := zstd.decompress_exact_with(&c.dec, f.src, f.want_len, &c.dst)
 		if err != .None {
 			return fmt.tprintf("err=%v at=%d", err, i)
 		}
@@ -162,12 +160,8 @@ main :: proc() {
 			bench.run_with("decompress_logs", want_len, &c, bench_decompress, parity_decompress)
 		}
 		if bench.selected("decompress_logs_reuse") {
-			dec, derr := zstd.decoder_init(context.allocator)
-			if derr != .None {
-				probe_fail("zstd probe: decoder_init failed: %v", derr)
-			}
 			dst := make([dynamic]u8, 0, want_len)
-			c := Reuse_Case{src = src, want_len = want_len, dec = dec, dst = dst}
+			c := Reuse_Case{src = src, want_len = want_len, dst = dst}
 			defer zstd.decoder_destroy(&c.dec)
 			defer delete(c.dst)
 			bench.run_with("decompress_logs_reuse", want_len, &c, bench_decompress_reuse, parity_decompress_reuse)
@@ -194,10 +188,6 @@ main :: proc() {
 
 	if bench.selected("decompress_small_frames") {
 		s0, s1, s2, s3 := ZSTD_SMALL_0, ZSTD_SMALL_1, ZSTD_SMALL_2, ZSTD_SMALL_3
-		dec, derr := zstd.decoder_init(context.allocator)
-		if derr != .None {
-			probe_fail("zstd probe: decoder_init failed: %v", derr)
-		}
 		dst := make([dynamic]u8, 0, 8192)
 		c := Small_Frames_Case{
 			frames = {
@@ -207,8 +197,7 @@ main :: proc() {
 				{src = s3[:], want_len = ZSTD_SMALL_3_RAW_LEN},
 			},
 			count = SMALL_FRAME_COUNT,
-			dec = dec,
-			dst = dst,
+			dst   = dst,
 		}
 		defer zstd.decoder_destroy(&c.dec)
 		defer delete(c.dst)

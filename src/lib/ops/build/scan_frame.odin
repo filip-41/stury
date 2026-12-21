@@ -311,7 +311,7 @@ scan_open :: proc "contextless" (h: ^Scanner, t: tape.Token, live: u32, whole: b
 					f.u.obj.named = node.edges + 1
 				}
 				to := dm.edges[node.edges].to
-				if dm.nodes[to].n_edges == 0 && dm.nodes[to].descend == 0 && .Settles not_in h.flags && h.made == nil {
+				if dm.nodes[to].n_edges == 0 && dm.nodes[to].descend == 0 && (.Indexed not_in f.flags || f.u.arr.fills <= 64) && .Settles not_in h.flags && h.made == nil {
 					f.leaf = to
 				}
 			} else if .Passes in f.flags && node.n_edges == 1 && .Alls in node.flags && .Bounded not_in node.flags {

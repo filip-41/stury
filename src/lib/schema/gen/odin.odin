@@ -8,6 +8,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
@@ -408,7 +409,6 @@ ODIN_KEYWORDS := [?]string {
 
 @(private, optimization_mode = "favor_size")
 odin_comment :: proc(b: ^strings.Builder, indent, text: string, prefix := "") {
-	hex_digits := "0123456789abcdef"
 	rest, first := text, true
 	for line in strings.split_lines_iterator(&rest) {
 		p := prefix if first else ""
@@ -417,7 +417,7 @@ odin_comment :: proc(b: ^strings.Builder, indent, text: string, prefix := "") {
 		for i := 0; i < len(line); {
 			r, width := utf8.decode_rune_in_string(line[i:])
 			if (r < ' ' && r != '\t') || r == 0x7f || (r == utf8.RUNE_ERROR && width == 1) {
-				esc := [4]u8{'\\', 'x', hex_digits[line[i] >> 4], hex_digits[line[i] & 0xF]}
+				esc := [4]u8{'\\', 'x', spell.HEX_LOWER[line[i] >> 4], spell.HEX_LOWER[line[i] & 0xF]}
 				strings.write_bytes(b, esc[:])
 			} else {
 				strings.write_string(b, line[i:][:width])

@@ -15,7 +15,7 @@ SPINE_LEVELS, SIDE_MEMBERS, SIDE_BYTES :: 4, 16, 4096
 // A key on the way must be quoted with `"` (or `'...'` / identifier in `.Json5`). `at` is the array's `[` and `levels`
 // the objects around it. False when there is none. Allocates nothing.
 spine :: proc(src: []u8, spec := Spec.Json, opts := Options{}) -> (at: u64, levels: int, ok: bool) {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	switch spec {
 	case .Json:  return spine_of(src, opts, .Json)
 	case .Jsonc: return spine_of(src, opts, .Jsonc)

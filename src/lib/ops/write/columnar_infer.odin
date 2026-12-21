@@ -30,8 +30,8 @@ Columnar_Node :: struct {
 	time_utc:       bool,
 	nullable:       bool,
 	seen:           bool,
-	non_null_count: int,
-	occ_count:      int,
+	non_null_count: u32, // `< 2^32` row/instance bound
+	occ_count:      u32, // `< 2^32` row/instance bound
 	last_visit:     u64,
 	first_at:       tape.Node_Index,
 	elem:           ^Columnar_Node,
@@ -40,16 +40,21 @@ Columnar_Node :: struct {
 	child_map:      map[string]int, // lazily built when `len(children) > 16`
 }
 
+Nested_Policy :: enum u8 {
+	Stop,
+	Refuse,
+	Allow,
+}
+
 Columnar_Infer_Config :: struct {
-	elem_name:              string,
+	elem_name:              string,        // synthetic list element field name (`"item"` / `"element"`)
 	max_depth:              u64,
-	list_depth_step:        u64,
-	start_depth:            u64,
+	list_depth_step:        u64,           // depth increment per list level (1 for Arrow, 2 for Parquet 3-level list)
+	start_depth:            u64,           // initial depth at top-level row cell (0 for Arrow, 1 for Parquet)
 	depth_refusal:          Refusal,
-	nested_struct_nullable: bool,
+	nested_struct_nullable: bool,          // mark newly discovered nested struct children nullable immediately
 	check_time_utc:         bool,
-	allow_nested:           bool,
-	refuse_nested:          bool,
+	nested:                 Nested_Policy,
 }
 
 Columnar_Infer_Frame :: struct {
@@ -143,13 +148,13 @@ columnar_node_date_kind :: proc(
 	doc: ^tape.Document,
 	at: tape.Node_Index,
 	text_scratch: ^[dynamic]u8,
-) -> (dk: tape.Date_Kind, time_utc: bool) {
+) -> (dk: tape.Date_Kind, time_utc: bool, err: runtime.Allocator_Error) {
 	if .Dates not_in doc.flags {
-		return .None, false
+		return .None, false, nil
 	}
 	dk = tape.date_kind(doc, at)
 	if dk == .None {
-		return .None, false
+		return .None, false, nil
 	}
 	t := doc.nodes[at]
 	s: string
@@ -157,42 +162,52 @@ columnar_node_date_kind :: proc(
 		s = string(doc.src[t.lo:][:t.n])
 	} else {
 		decoded, st := tape.decode_text_into(doc, at, text_scratch)
+		if st == .Out_Of_Memory {
+			return .None, false, .Out_Of_Memory
+		}
 		if st != .Ok {
-			return .None, false
+			return .None, false, nil
 		}
 		s = decoded
 	}
-	switch dk {
-	case .None:
-		return .None, false
+	#partial switch dk {
 	case .Local_Date:
 		d, dok := spell.parse_date_days(s)
-		return .Local_Date if (dok && d >= i64(min(i32)) && d <= i64(max(i32))) else .None, false
+		return .Local_Date if (dok && d >= i64(min(i32)) && d <= i64(max(i32))) else .None, false, nil
 	case .Local_Time:
 		_, is_utc, tok := spell.parse_time_of_day(s, 6)
-		return .Local_Time if tok else .None, is_utc if tok else false
+		return .Local_Time if tok else .None, is_utc if tok else false, nil
 	case .Datetime, .Local_Datetime:
 		_, _, tsok := spell.parse_timestamp(s, 6)
-		return dk if tsok else .None, false
+		return dk if tsok else .None, false, nil
 	}
-	return .None, false
+	return .None, false, nil
 }
 
-@(private, require_results)
+@(private = "file", require_results)
 columnar_merge_number :: #force_inline proc(
 	doc: ^tape.Document,
 	src: []u8,
 	at: tape.Node_Index,
 	t: tape.Node,
 	fast_text_num: bool,
+	is_dsv: bool,
 	dst: ^Columnar_Node,
 ) -> Error {
 	cur := dst.num
 	if intrinsics.expect(cur == .None && dst.seen, false) {
+		if is_dsv {
+			dst.kind, dst.num, dst.date_kind, dst.time_utc, dst.seen = .Utf8, .None, .None, false, true
+			return nil
+		}
 		return Refused{at, .No_Spelling}
 	}
 	next, ok := tape.widen_number_node(cur, doc, src, at, t, fast_text_num)
 	if intrinsics.expect(!ok, false) {
+		if is_dsv {
+			dst.kind, dst.num, dst.date_kind, dst.time_utc, dst.seen = .Utf8, .None, .None, false, true
+			return nil
+		}
 		return Refused{at, .No_Spelling}
 	}
 	if intrinsics.expect(next != cur, false) {
@@ -247,10 +262,18 @@ columnar_lookup_or_add_slow :: #force_no_inline proc(
 	}
 	new_idx := len(dst.children) - 1
 	if len(dst.child_map) > 0 {
-		reserve(&dst.child_map, len(dst.child_map) + 1) or_return
+		if rerr := reserve(&dst.child_map, len(dst.child_map) + 1); rerr != nil {
+			pop(&dst.children)
+			columnar_node_destroy(nf, a)
+			return -1, rerr
+		}
 		dst.child_map[nf.name] = new_idx
 	} else if len(dst.children) > 16 {
-		reserve(&dst.child_map, len(dst.children)) or_return
+		if rerr := reserve(&dst.child_map, len(dst.children)); rerr != nil {
+			pop(&dst.children)
+			columnar_node_destroy(nf, a)
+			return -1, rerr
+		}
 		for c, j in dst.children {
 			dst.child_map[c.name] = j
 		}
@@ -259,9 +282,9 @@ columnar_lookup_or_add_slow :: #force_no_inline proc(
 	return new_idx, nil
 }
 
-// Inline scalar fast path shared by `columnar_infer_object_rows` and `columnar_merge_value`.
+// Inline scalar fast path shared by `columnar_infer_object_rows`, `columnar_merge_value`, and `parquet/write_infer`.
 // Returns `handled = true` for all scalars (including error on type mismatch), `handled = false` for `.Array`/`.Object`.
-@(private = "file", require_results)
+@(require_results)
 columnar_merge_scalar :: #force_inline proc(
 	doc: ^tape.Document,
 	src: []u8,
@@ -270,6 +293,7 @@ columnar_merge_scalar :: #force_inline proc(
 	dst: ^Columnar_Node,
 	fast_text_num: bool,
 	check_time_utc: bool,
+	is_dsv: bool,
 	text_scratch: ^[dynamic]u8,
 ) -> (handled: bool, err: Error) {
 	#partial switch t.kind {
@@ -277,32 +301,46 @@ columnar_merge_scalar :: #force_inline proc(
 		dst.nullable = true
 		return true, nil
 	case .True, .False:
-		if !dst.seen || dst.kind == .Null {
+		if !dst.seen {
 			dst.kind, dst.seen = .Boolean, true
 		} else if dst.kind != .Boolean {
-			return true, Refused{at, .No_Spelling}
+			if is_dsv && dst.kind != .Binary {
+				dst.kind, dst.num, dst.date_kind, dst.time_utc = .Utf8, .None, .None, false
+			} else {
+				return true, Refused{at, .No_Spelling}
+			}
 		}
 		return true, nil
 	case .Number:
-		return true, columnar_merge_number(doc, src, at, t, fast_text_num, dst)
+		return true, columnar_merge_number(doc, src, at, t, fast_text_num, is_dsv, dst)
 	case .String, .Plain:
-		if !dst.seen || dst.kind == .Null {
+		if !dst.seen {
 			dst.kind, dst.seen = .Utf8, true
 			if .Dates in doc.flags {
-				dk, tu := columnar_node_date_kind(doc, at, text_scratch)
+				dk, tu, derr := columnar_node_date_kind(doc, at, text_scratch)
+				if derr != nil {
+					return true, derr
+				}
 				if dk != .None {
 					dst.date_kind = dk
 					dst.time_utc = tu
 				}
 			}
 		} else if dst.kind != .Utf8 {
-			return true, Refused{at, .No_Spelling}
+			if is_dsv && dst.kind != .Binary {
+				dst.kind, dst.num, dst.date_kind, dst.time_utc = .Utf8, .None, .None, false
+			} else {
+				return true, Refused{at, .No_Spelling}
+			}
 		} else if dst.date_kind != .None {
 			if .Dates not_in doc.flags {
 				dst.date_kind = .None
 				dst.time_utc = false
 			} else {
-				dk, tu := columnar_node_date_kind(doc, at, text_scratch)
+				dk, tu, derr := columnar_node_date_kind(doc, at, text_scratch)
+				if derr != nil {
+					return true, derr
+				}
 				if dk != dst.date_kind || (check_time_utc && dk == .Local_Time && tu != dst.time_utc) {
 					dst.date_kind = .None
 					dst.time_utc = false
@@ -311,7 +349,7 @@ columnar_merge_scalar :: #force_inline proc(
 		}
 		return true, nil
 	case .Bytes:
-		if !dst.seen || dst.kind == .Null {
+		if !dst.seen {
 			dst.kind, dst.seen = .Binary, true
 		} else if dst.kind != .Binary {
 			return true, Refused{at, .No_Spelling}
@@ -323,7 +361,6 @@ columnar_merge_scalar :: #force_inline proc(
 
 @(private = "file", require_results)
 columnar_push_container :: #force_inline proc(
-	doc: ^tape.Document,
 	r: tape.Reader,
 	at: tape.Node_Index,
 	t: tape.Node,
@@ -333,7 +370,6 @@ columnar_push_container :: #force_inline proc(
 	stack: ^[dynamic]Columnar_Infer_Frame,
 	a: runtime.Allocator,
 	depth: u64,
-	$TRACK_OCC: bool,
 ) -> Error {
 	if intrinsics.expect(depth > cfg.max_depth, false) {
 		return Refused{at, cfg.depth_refusal}
@@ -344,7 +380,7 @@ columnar_push_container :: #force_inline proc(
 		if step > 1 && depth + step > cfg.max_depth {
 			return Refused{at, cfg.depth_refusal}
 		}
-		if !dst.seen || dst.kind == .Null {
+		if !dst.seen {
 			dst.kind, dst.seen = .List, true
 			if dst.elem == nil {
 				ef, aerr := columnar_node_alloc(cfg.elem_name, false, a)
@@ -371,7 +407,7 @@ columnar_push_container :: #force_inline proc(
 		}
 		return nil
 	case .Object:
-		if !dst.seen || dst.kind == .Null {
+		if !dst.seen {
 			dst.kind, dst.seen, dst.first_at = .Struct, true, at
 		} else if dst.kind != .Struct {
 			return Refused{at, .No_Spelling}
@@ -382,12 +418,9 @@ columnar_push_container :: #force_inline proc(
 		c, p, cerr := tape.children(r, at, a)
 		if cerr != nil { return cerr }
 		if p != .Found { return Refused{at, .Partial} }
-		cur_visit := u64(0)
-		when TRACK_OCC {
-			visit_seq^ += 1
-			dst.non_null_count += 1
-			cur_visit = visit_seq^
-		}
+		visit_seq^ += 1
+		dst.non_null_count += 1
+		cur_visit := visit_seq^
 		if _, aerr := append(stack, Columnar_Infer_Frame{
 			dst       = dst,
 			iter      = c,
@@ -412,12 +445,12 @@ columnar_merge_container :: #force_no_inline proc(
 	t0: tape.Node,
 	dst: ^Columnar_Node,
 	fast_text_num: bool,
+	is_dsv: bool,
 	cfg: ^Columnar_Infer_Config,
 	visit_seq: ^u64,
 	stack: ^[dynamic]Columnar_Infer_Frame,
 	text_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
-	$TRACK_OCC: bool,
 ) -> (err: Error) #no_bounds_check {
 	defer if err != nil {
 		for &fr in stack^ {
@@ -425,7 +458,7 @@ columnar_merge_container :: #force_no_inline proc(
 		}
 		clear(stack)
 	}
-	columnar_push_container(doc, r, at, t0, dst, cfg, visit_seq, stack, a, cfg.start_depth, TRACK_OCC) or_return
+	columnar_push_container(r, at, t0, dst, cfg, visit_seq, stack, a, cfg.start_depth) or_return
 	src := doc.src
 	nodes := raw_data(doc.nodes)
 	check_utc := cfg.check_time_utc
@@ -448,11 +481,9 @@ columnar_merge_container :: #force_no_inline proc(
 			kname := columnar_read_key_into(doc, r, top.iter, key, text_scratch) or_return
 			ci := columnar_lookup_or_add_idx(top.dst, kname, &top.hint, nested_null, a) or_return
 			child := top.dst.children[ci]
-			when TRACK_OCC {
-				if child.last_visit != top.cur_visit {
-					child.last_visit = top.cur_visit
-					child.occ_count += 1
-				}
+			if child.last_visit != top.cur_visit {
+				child.last_visit = top.cur_visit
+				child.occ_count += 1
 			}
 			target = child
 		} else {
@@ -460,12 +491,12 @@ columnar_merge_container :: #force_no_inline proc(
 		}
 		vt := nodes[val]
 		if intrinsics.expect(depth <= max_depth, true) {
-			if handled, serr := columnar_merge_scalar(doc, src, val, vt, target, fast_text_num, check_utc, text_scratch); handled {
+			if handled, serr := columnar_merge_scalar(doc, src, val, vt, target, fast_text_num, check_utc, is_dsv, text_scratch); handled {
 				if serr != nil { return serr }
 				continue
 			}
 		}
-		columnar_push_container(doc, r, val, vt, target, cfg, visit_seq, stack, a, depth, TRACK_OCC) or_return
+		columnar_push_container(r, val, vt, target, cfg, visit_seq, stack, a, depth) or_return
 	}
 	return nil
 }
@@ -486,19 +517,18 @@ columnar_merge_value :: proc(
 ) -> (err: Error) {
 	cfg := cfg
 	t0 := doc.nodes[at]
+	is_dsv := doc.format != nil && doc.format.options == .Dsv
 	if cfg.start_depth <= cfg.max_depth {
-		if handled, serr := columnar_merge_scalar(doc, doc.src, at, t0, dst, fast_text_num, cfg.check_time_utc, text_scratch); handled {
+		if handled, serr := columnar_merge_scalar(doc, doc.src, at, t0, dst, fast_text_num, cfg.check_time_utc, is_dsv, text_scratch); handled {
 			return serr
 		}
 	}
-	if cfg.nested_struct_nullable {
-		return columnar_merge_container(doc, r, at, t0, dst, fast_text_num, &cfg, visit_seq, stack, text_scratch, a, false)
-	}
-	return columnar_merge_container(doc, r, at, t0, dst, fast_text_num, &cfg, visit_seq, stack, text_scratch, a, true)
+	return columnar_merge_container(doc, r, at, t0, dst, fast_text_num, is_dsv, &cfg, visit_seq, stack, text_scratch, a)
 }
 
 // Infers/merges column types across general object rows into `root.children` (shared by whole-table and streaming prescan).
 // Gathers the duplicate-policy winning value per column per row so dropped duplicate keys never widen the schema.
+// Precondition: callers must group `.Group` documents beforehand (ungrouped `.Group` resolves as `.First`).
 @(require_results)
 columnar_infer_object_rows :: proc(
 	doc: ^tape.Document,
@@ -512,7 +542,9 @@ columnar_infer_object_rows :: proc(
 	text_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 ) -> (has_nested: bool, err: Error) {
+	cfg := cfg
 	fast_text_num := tape.has_fast_text_numbers(doc)
+	is_dsv := doc.format != nil && doc.format.options == .Dsv
 	dups_policy := tape.read_dups(doc.format, .Default) if doc.format != nil else .Last
 	keep_first_dup := dups_policy == .First || dups_policy == .Group
 	r := tape.Reader{doc = doc}
@@ -571,20 +603,27 @@ columnar_infer_object_rows :: proc(
 			col.occ_count += 1
 			vt := doc.nodes[val]
 			if intrinsics.expect(cfg.start_depth <= cfg.max_depth, true) {
-				if handled, serr := columnar_merge_scalar(doc, doc.src, val, vt, col, fast_text_num, cfg.check_time_utc, text_scratch); handled {
+				if handled, serr := columnar_merge_scalar(doc, doc.src, val, vt, col, fast_text_num, cfg.check_time_utc, is_dsv, text_scratch); handled {
 					if serr != nil { return false, serr }
 					continue
 				}
 			}
-			if !cfg.allow_nested {
+			switch cfg.nested {
+			case .Stop:
 				if vt.kind == .Array || vt.kind == .Object {
-					if cfg.refuse_nested {
-						return false, Refused{val, .No_Spelling}
-					}
 					return true, nil
 				}
+			case .Refuse:
+				if vt.kind == .Array || vt.kind == .Object {
+					return false, Refused{val, .No_Spelling}
+				}
+			case .Allow:
 			}
-			columnar_merge_value(doc, r, val, col, fast_text_num, cfg, visit_seq, stack, text_scratch, a) or_return
+			if cfg.start_depth <= cfg.max_depth {
+				columnar_merge_container(doc, r, val, vt, col, fast_text_num, is_dsv, &cfg, visit_seq, stack, text_scratch, a) or_return
+			} else {
+				columnar_merge_value(doc, r, val, col, fast_text_num, cfg, visit_seq, stack, text_scratch, a) or_return
+			}
 		}
 		root.non_null_count += 1
 		rows_seen^ += 1
@@ -592,28 +631,8 @@ columnar_infer_object_rows :: proc(
 	return false, nil
 }
 
-// Marks any struct child that appeared in fewer than `parent.non_null_count` instances as nullable (iterative).
-@(require_results)
-columnar_finalize_nullability :: proc(root: ^Columnar_Node, work: ^[dynamic]^Columnar_Node) -> runtime.Allocator_Error {
-	clear(work)
-	append(work, root) or_return
-	for len(work^) > 0 {
-		n := pop(work)
-		if n.kind == .Struct {
-			for c in n.children {
-				if c.occ_count < n.non_null_count {
-					c.nullable = true
-				}
-				append(work, c) or_return
-			}
-		} else if n.kind == .List && n.elem != nil {
-			append(work, n.elem) or_return
-		}
-	}
-	return nil
-}
-
 // Recursively (iteratively) sorts children of `root` and all descendant structs/lists by field name.
+// Clears `child_map` on sorted nodes (subsequent lookups must not read stale indices).
 @(require_results)
 columnar_sort_tree :: proc(root: ^Columnar_Node, work: ^[dynamic]^Columnar_Node) -> runtime.Allocator_Error {
 	clear(work)
@@ -622,6 +641,7 @@ columnar_sort_tree :: proc(root: ^Columnar_Node, work: ^[dynamic]^Columnar_Node)
 		n := pop(work)
 		if len(n.children) > 1 {
 			base_sort.by(n.children[:], proc(a, b: ^Columnar_Node) -> bool { return a.name < b.name })
+			clear(&n.child_map)
 		}
 		for c in n.children {
 			append(work, c) or_return
@@ -637,6 +657,7 @@ columnar_sort_tree :: proc(root: ^Columnar_Node, work: ^[dynamic]^Columnar_Node)
 Columnar_Accum :: struct {
 	root:           Columnar_Node,
 	row_vals:       [dynamic]tape.Node_Index,
+	rows_buf:       [dynamic]tape.Node_Index,
 	stack:          [dynamic]Columnar_Infer_Frame,
 	text_scratch:   [dynamic]u8,
 	rows_seen:      u64,
@@ -656,53 +677,49 @@ columnar_accum_init :: proc(acc: ^Columnar_Accum, cfg: Columnar_Infer_Config, re
 	acc.root.children = make([dynamic]^Columnar_Node, 0, 16, allocator)
 	acc.root.child_map.allocator = allocator
 	acc.row_vals = make([dynamic]tape.Node_Index, 0, 16, allocator)
+	acc.rows_buf.allocator = allocator
 	acc.stack.allocator = allocator
 	acc.text_scratch = make([dynamic]u8, 0, 256, allocator)
 }
 
-// Accumulates one document's rows into `acc`. Returns `false` on inference refusals or nested values.
+// Accumulates one document's rows into `acc`. Returns `ok = false, err = nil` on inference refusals or nested values,
+// and `ok = false, err = .Out_Of_Memory` on allocation failure.
 @(require_results)
-columnar_accum_add :: proc(acc: ^Columnar_Accum, doc: ^tape.Document, root := tape.ROOT) -> bool {
+columnar_accum_add :: proc(acc: ^Columnar_Accum, doc: ^tape.Document, root := tape.ROOT) -> (ok: bool, err: runtime.Allocator_Error) {
 	a := acc.allocator
 	if doc == nil || (acc.require_format && doc.format == nil) || len(doc.nodes) == 0 || u64(root) >= u64(len(doc.nodes)) {
-		return false
+		return false, nil
 	}
 	rn := doc.nodes[root]
 	if rn.role != .Value || (rn.kind >= .Array && rn.spelling & tape.CONTAINER_PARTIAL != 0) {
-		return false
+		return false, nil
 	}
 	one_row := [1]tape.Node_Index{root}
-	rows_dyn: [dynamic]tape.Node_Index
-	defer delete(rows_dyn)
 	rows: []tape.Node_Index
 	if rn.kind == .Object {
 		rows = one_row[:]
 	} else if rn.kind == .Array {
-		rd, rerr := collect_table_rows(doc, root, a)
-		if rerr != nil {
-			return false
+		if rerr := collect_table_rows_into(&acc.rows_buf, doc, root, a); rerr != nil {
+			if ae, is_ae := rerr.(runtime.Allocator_Error); is_ae {
+				return false, ae
+			}
+			return false, nil
 		}
-		rows_dyn = rd
-		rows = rows_dyn[:]
+		rows = acc.rows_buf[:]
 	} else {
-		return false
+		return false, nil
 	}
 	has_nested, ierr := columnar_infer_object_rows(
 		doc, rows, &acc.root, &acc.row_vals, &acc.rows_seen,
 		acc.cfg, &acc.visit_seq, &acc.stack, &acc.text_scratch, a,
 	)
-	return ierr == nil && !has_nested
-}
-
-// Adds a batch of single-row documents into `acc`, reusing accumulator scratch across all of them.
-@(require_results)
-columnar_accum_add_docs :: proc(acc: ^Columnar_Accum, docs: []tape.Document) -> bool {
-	for &d in docs {
-		if !columnar_accum_add(acc, &d) {
-			return false
+	if ierr != nil {
+		if ae, is_ae := ierr.(runtime.Allocator_Error); is_ae {
+			return false, ae
 		}
+		return false, nil
 	}
-	return true
+	return !has_nested, nil
 }
 
 columnar_accum_destroy :: proc(acc: ^Columnar_Accum) {
@@ -713,9 +730,7 @@ columnar_accum_destroy :: proc(acc: ^Columnar_Accum) {
 	if a.procedure != nil {
 		columnar_root_destroy(&acc.root, a)
 		delete(acc.row_vals)
-		for &fr in acc.stack {
-			tape.destroy_children(&fr.iter)
-		}
+		delete(acc.rows_buf)
 		delete(acc.stack)
 		delete(acc.text_scratch)
 	}

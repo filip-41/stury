@@ -19,12 +19,22 @@ double_fits_single :: #force_inline proc "contextless" (bits: u64) -> bool {
 
 // Parallel chunk planning and multi-threaded validate, build, and unmarshal for binary formats.
 
-@(private)
+@(private = "file")
 WARM_BYTES  :: 256
-@(private)
+@(private = "file")
 WARM_TRIES  :: 8
-@(private)
+@(private = "file")
 GUESS_BYTES :: 4096
+@(private = "file")
+INLINE_META :: 16
+
+@(private)
+finish_trailing :: #force_inline proc "contextless" (r: hook.Walk_Result, src_len: u64, codes: Detail_Codes) -> hook.Walk_Result {
+	if u8(r) == 0 && u64(r) >> 16 < src_len {
+		return hook.walk_result(u64(r) >> 16, u8(tape.Fault_Kind.Bad_Char), codes.trailing)
+	}
+	return r
+}
 
 // Where a binary parallel part starts: `d` walk levels stored as 64-bit words at `Plan.levels[at:]` and innermost frame `top`.
 @(private)
@@ -88,7 +98,7 @@ plan_parallel :: proc(
 	if want < 2 || backing.procedure == nil {
 		return {}, false
 	}
-	allocator = hook.read_budget(m, opts, backing)
+	allocator, _ = hook.read_budget(m, opts, backing)
 	plan^ = {
 		parts  = make([dynamic]build.Part, allocator),
 		seams  = make([dynamic]Seam, allocator),
@@ -103,47 +113,14 @@ plan_parallel :: proc(
 }
 
 // Guesses a synchronized start byte in `src[cut:stop]` for a relative binary header pass.
+// When `SETTLE` is true, settles out of a nested container (`stop_below_d = 1`) when `sm.d > 0`.
 @(private = "file")
 guess_start :: proc(
 	src: []u8,
 	sm: ^$Rel_Pass,
 	cut, stop: u64,
-	$is_container: proc "contextless" (b: u8) -> bool,
-	$start_rel: proc "contextless" (st: ^Rel_Pass, i: u64),
-	$run_rel: proc(src: []u8, st: ^Rel_Pass, stop: u64) -> Pass_End,
-) -> u64 {
-	end := min(cut + GUESS_BYTES, stop)
-	tries := 0
-	for at in cut ..< end {
-		if is_container(src[at]) {
-			start_rel(sm, at)
-			if run_rel(src, sm, min(at + WARM_BYTES, stop)) == .Stopped {
-				return sm.i
-			}
-			tries += 1
-			if tries == WARM_TRIES {
-				break
-			}
-		}
-	}
-	tries_left := min(u64(WARM_TRIES), stop - cut) if stop > cut else u64(0)
-	for t in 0 ..< tries_left {
-		start_rel(sm, cut + t)
-		if run_rel(src, sm, min(cut + t + WARM_BYTES, stop)) == .Stopped {
-			return sm.i
-		}
-	}
-	return 0
-}
-
-// Guesses a synchronized start byte in `src[cut:stop]` for a speculative single-pass validating worker,
-// settling out of a nested container (`stop_below_d = 1`) when `sm.d > 0`.
-@(private = "file")
-val_guess_start :: proc(
-	src: []u8,
-	sm: ^$Rel_Pass,
-	cut, stop: u64,
 	lax_utf8: bool,
+	$SETTLE: bool,
 	$is_container: proc "contextless" (b: u8) -> bool,
 	$start_rel: proc "contextless" (st: ^Rel_Pass, i: u64),
 	$run_rel: proc(src: []u8, st: ^Rel_Pass, stop: u64, lax_utf8: bool, stop_below_d: u64) -> Pass_End,
@@ -154,8 +131,10 @@ val_guess_start :: proc(
 		if is_container(src[at]) {
 			start_rel(sm, at)
 			if run_rel(src, sm, min(at + WARM_BYTES, stop), lax_utf8, 0) == .Stopped {
-				if sm.d > 0 {
-					_ = run_rel(src, sm, min(sm.i + GUESS_BYTES, stop), lax_utf8, 1)
+				when SETTLE {
+					if sm.d > 0 {
+						_ = run_rel(src, sm, min(sm.i + GUESS_BYTES, stop), lax_utf8, 1)
+					}
 				}
 				return sm.i
 			}
@@ -169,10 +148,79 @@ val_guess_start :: proc(
 	for t in 0 ..< tries_left {
 		start_rel(sm, cut + t)
 		if run_rel(src, sm, min(cut + t + WARM_BYTES, stop), lax_utf8, 0) == .Stopped {
+			when SETTLE {
+				if sm.d > 0 {
+					_ = run_rel(src, sm, min(sm.i + GUESS_BYTES, stop), lax_utf8, 1)
+				}
+			}
 			return sm.i
 		}
 	}
 	return 0
+}
+
+// Allocates relative-pass metadata buffers, using caller-owned stack storage when `want <= INLINE_META`.
+@(private = "file", require_results)
+alloc_pass_meta :: proc(
+	$Rel_Pass: typeid,
+	want: int,
+	alloc: runtime.Allocator,
+	starts_buf: ^[INLINE_META]u64,
+	ends_buf: ^[INLINE_META]Pass_End,
+) -> (sums: []Rel_Pass, starts: []u64, ends: []Pass_End, heap_starts: []u64, heap_ends: []Pass_End, ok: bool) {
+	serr: runtime.Allocator_Error
+	sums, serr = tape.alloc_slice(Rel_Pass, want, alloc, zero = false)
+	if serr != nil {
+		return
+	}
+	if want <= INLINE_META {
+		starts = starts_buf[:want]
+		ends = ends_buf[:want]
+		return sums, starts, ends, nil, nil, true
+	}
+	terr, eerr: runtime.Allocator_Error
+	heap_starts, terr = tape.alloc_slice(u64, want, alloc, zero = false)
+	if terr != nil {
+		delete(sums, alloc)
+		return nil, nil, nil, nil, nil, false
+	}
+	heap_ends, eerr = tape.alloc_slice(Pass_End, want, alloc, zero = false)
+	if eerr != nil {
+		delete(heap_starts, alloc)
+		delete(sums, alloc)
+		return nil, nil, nil, nil, nil, false
+	}
+	return sums, heap_starts, heap_ends, heap_starts, heap_ends, true
+}
+
+// Splices open relative frames from `sm` onto absolute state `st`.
+@(private = "file", require_results)
+splice_rel_frames :: #force_inline proc "contextless" (
+	st: ^$Abs_Pass,
+	sm: ^$Rel_Pass,
+	max_d: u64,
+	$UPDATE_C: bool,
+	$FLAG_TAG: u64,
+) -> bool #no_bounds_check {
+	for j in 0 ..< sm.d {
+		if st.d >= max_d {
+			return false
+		}
+		frame := sm.stack[j + 1].frame if j + 1 < sm.d else sm.top
+		lv := sm.stack[j]
+		lv.frame = st.top
+		st.stack[st.d] = lv
+		st.d += 1
+		st.top = frame
+		when UPDATE_C {
+			when FLAG_TAG != 0 {
+				st.c += int(frame & FLAG_TAG == 0)
+			} else {
+				st.c += 1
+			}
+		}
+	}
+	return true
 }
 
 // Single-pass speculative parallel validator shared by binary formats: validates all chunks in one pass
@@ -196,8 +244,11 @@ validate_single_pass :: #force_no_inline proc(
 	if opts.budget.memory != 0 || caller.procedure == nil {
 		return false
 	}
-	INLINE_META :: 16
-	workers := min(opts.runner.threads, max(int) - 1) + 1
+	threads, rok := tape.runner_ready(opts.runner)
+	if !rok {
+		return false
+	}
+	workers := min(threads, max(int) - 1) + 1
 	want := min(workers, len(src) / max(tape.PARALLEL_FROM, 1))
 	if want < 2 {
 		return false
@@ -207,45 +258,16 @@ validate_single_pass :: #force_no_inline proc(
 	alloc := opts.scratch if opts.scratch.procedure != nil else caller
 
 	st0: Abs_Pass = ---
-	sums_raw, serr := runtime.mem_alloc_non_zeroed(want * size_of(Rel_Pass), align_of(Rel_Pass), alloc)
-	if serr != nil || len(sums_raw) < want * size_of(Rel_Pass) {
-		if sums_raw != nil {
-			runtime.mem_free_with_size(raw_data(sums_raw), len(sums_raw), alloc)
-		}
-		return false
-	}
-	defer runtime.mem_free_with_size(raw_data(sums_raw), len(sums_raw), alloc)
-	sums := ([^]Rel_Pass)(raw_data(sums_raw))[:want]
-
 	starts_buf: [INLINE_META]u64 = ---
 	ends_buf: [INLINE_META]Pass_End = ---
-	starts: []u64
-	ends: []Pass_End
-	heap_starts: []u64
-	heap_ends: []u8
-	defer {
-		if heap_starts != nil {
-			delete(heap_starts, alloc)
-		}
-		if heap_ends != nil {
-			runtime.mem_free_with_size(raw_data(heap_ends), len(heap_ends), alloc)
-		}
+	sums, starts, ends, heap_starts, heap_ends, mok := alloc_pass_meta(Rel_Pass, want, alloc, &starts_buf, &ends_buf)
+	if !mok {
+		return false
 	}
-	if want <= INLINE_META {
-		starts = starts_buf[:want]
-		ends = ends_buf[:want]
-	} else {
-		terr, eerr: runtime.Allocator_Error
-		heap_starts, terr = make([]u64, want, alloc)
-		if terr != nil || len(heap_starts) < want {
-			return false
-		}
-		heap_ends, eerr = runtime.mem_alloc_non_zeroed(want * size_of(Pass_End), align_of(Pass_End), alloc)
-		if eerr != nil || len(heap_ends) < want * size_of(Pass_End) {
-			return false
-		}
-		starts = heap_starts
-		ends = ([^]Pass_End)(raw_data(heap_ends))[:want]
+	defer {
+		delete(sums, alloc)
+		delete(heap_starts, alloc)
+		delete(heap_ends, alloc)
 	}
 
 	Job :: struct {
@@ -276,7 +298,7 @@ validate_single_pass :: #force_no_inline proc(
 			return
 		}
 		sm := &j.sums[k]
-		start := val_guess_start(j.src, sm, cut, stop, j.lax_utf8, is_container, start_rel, run_rel)
+		start := guess_start(j.src, sm, cut, stop, j.lax_utf8, true, is_container, start_rel, run_rel)
 		j.starts[k] = start
 		if start == 0 {
 			j.ends[k] = .Failed
@@ -313,16 +335,8 @@ validate_single_pass :: #force_no_inline proc(
 		if !ok {
 			return false
 		}
-		for j in 0 ..< sm.d {
-			if st0.d >= min(limit, VAL_LEVELS) {
-				return false
-			}
-			frame := sm.stack[j + 1].frame if j + 1 < sm.d else sm.top
-			lv := sm.stack[j]
-			lv.frame = st0.top
-			st0.stack[st0.d] = lv
-			st0.d += 1
-			st0.top = frame
+		if !splice_rel_frames(&st0, sm, min(limit, VAL_LEVELS), false, 0) {
+			return false
 		}
 		st0.i = sm.i
 		if closed {
@@ -440,10 +454,9 @@ plan_chunks :: proc(
 		return false
 	}
 	plan.want = want
-	if build.try_append(&plan.parts, build.Part{}) != nil || build.try_append(&plan.seams, Seam{}) != nil {
+	if tape.try_append(&plan.parts, build.Part{}) != nil || tape.try_append(&plan.seams, Seam{}) != nil {
 		return false
 	}
-	INLINE_META :: 16
 	Job :: struct {
 		src:    []u8,
 		want:   int,
@@ -453,41 +466,28 @@ plan_chunks :: proc(
 	}
 	n := len(src)
 	allocator := plan.parts.allocator
-	sums, serr := build.try_make(Rel_Pass, want, allocator, zero = false)
-	defer delete(sums, allocator)
-	if serr != nil {
+	starts_buf: [INLINE_META]u64 = ---
+	ends_buf: [INLINE_META]Pass_End = ---
+	sums, starts, ends, heap_starts, heap_ends, mok := alloc_pass_meta(Rel_Pass, want, allocator, &starts_buf, &ends_buf)
+	if !mok {
 		return false
 	}
-	starts_buf: [INLINE_META]u64
-	ends_buf: [INLINE_META]Pass_End = ---
-	starts: []u64
-	ends: []Pass_End
-	heap_starts: []u64
-	heap_ends: []Pass_End
 	defer {
+		delete(sums, allocator)
 		delete(heap_starts, allocator)
 		delete(heap_ends, allocator)
 	}
-	if want <= INLINE_META {
-		starts = starts_buf[:want]
-		ends = ends_buf[:want]
-	} else {
-		terr, eerr: runtime.Allocator_Error
-		heap_starts, terr = build.try_make(u64, want, allocator)
-		heap_ends, eerr = build.try_make(Pass_End, want, allocator, zero = false)
-		if terr != nil || eerr != nil {
-			return false
-		}
-		starts = heap_starts
-		ends = heap_ends
-	}
+	starts[0] = 0
 	job := Job{src = src, want = want, sums = sums, starts = starts, ends = ends}
-	build.fan_job(runner, want, &job, proc(j: ^Job, k: int) {
+	tape.fan_job(runner, want, &job, proc(j: ^Job, k: int) {
 		cut := u64(len(j.src) / j.want * k)
 		stop := u64(len(j.src) / j.want * (k + 1)) if k + 1 < j.want else u64(len(j.src))
 		sm := &j.sums[k]
 		if k > 0 {
-			j.starts[k] = guess_start(j.src, sm, cut, stop, is_container, start_rel, run_rel)
+			run_rel_wrap :: #force_inline proc(src: []u8, st: ^Rel_Pass, stop: u64, _: bool, _: u64) -> Pass_End {
+				return run_rel(src, st, stop)
+			}
+			j.starts[k] = guess_start(j.src, sm, cut, stop, false, false, is_container, start_rel, run_rel_wrap)
 			if j.starts[k] == 0 {
 				return
 			}
@@ -520,21 +520,8 @@ plan_chunks :: proc(
 				if carry(&st, sm) {
 					break chunks
 				}
-				for j in 0 ..< sm.d {
-					if st.d == SEAM_LEVELS {
-						return false
-					}
-					frame := sm.stack[j + 1].frame if j + 1 < sm.d else sm.top
-					lv := sm.stack[j]
-					lv.frame = st.top
-					st.stack[st.d] = lv
-					st.d += 1
-					st.top = frame
-					when FLAG_TAG != 0 {
-						st.c += int(frame & FLAG_TAG == 0)
-					} else {
-						st.c += 1
-					}
+				if !splice_rel_frames(&st, sm, SEAM_LEVELS, true, FLAG_TAG) {
+					return false
 				}
 				st.i = sm.i
 				if ends[k] == .Ended {
@@ -589,17 +576,18 @@ plan_seam :: proc(
 				continue
 			}
 		}
-		if build.try_append(&plan.kinds, tape.Kind.Object if frame & FLAG_OBJECT != 0 else .Array) != nil {
+		if tape.try_append(&plan.kinds, tape.Kind.Object if frame & FLAG_OBJECT != 0 else .Array) != nil {
 			return false
 		}
 	}
-	if build.try_append(&plan.seams, Seam{d = u64(len(stack)), top = top, at = at}) != nil {
+	if tape.try_append(&plan.seams, Seam{d = u64(len(stack)), top = top, at = at}) != nil {
 		return false
 	}
-	return build.try_append(&plan.parts, build.Part{from = int(i), opens_at = kinds, opens_n = len(plan.kinds) - kinds, levels = c}) == nil
+	return tape.try_append(&plan.parts, build.Part{from = int(i), opens_at = kinds, opens_n = len(plan.kinds) - kinds, levels = c}) == nil
 }
 
 // Plans seams and collects depth-1 element parts into `out` for parallel root-array unmarshal.
+@(private)
 depth1_parts :: proc(
 	src: []u8,
 	want: int,
@@ -681,6 +669,9 @@ walk_part :: #force_inline proc "contextless" (
 	}
 	w.depth = min(w.limit, u64(WALK_LEVELS))
 	s := plan.seams[k]
+	if s.d > u64(WALK_LEVELS) {
+		return hook.walk_result(u64(from), hook.WALK_NO_MEMORY), false
+	}
 	if s.d > 0 {
 		held := ([^]L)(raw_data(plan.levels[s.at:]))
 		intrinsics.mem_copy_non_overlapping(w.stack, held, int(s.d) * size_of(L))
@@ -751,10 +742,7 @@ typed_part_verdict :: proc "contextless" (
 	rules: ^tape.Rules,
 	codes: Detail_Codes,
 ) -> (err: tape.Error, astray: bool) {
-	r := r
-	if end && u8(r) == 0 && u64(r) >> 16 < src_len {
-		r = hook.walk_result(u64(r) >> 16, u8(tape.Fault_Kind.Bad_Char), codes.trailing)
-	}
+	r := finish_trailing(r, src_len, codes) if end else r
 	_, err, _ = hook.walk_error(r, rules)
 	if !end {
 		if f, is_fault := err.(tape.Fault); is_fault && f.kind == .Truncated && f.at == u64(to) {
@@ -778,15 +766,37 @@ Part_Ctx :: struct {
 
 @(private = "file")
 part_settle :: #force_inline proc "contextless" (p: ^build.Part, k, total_parts, src_len: int, r: hook.Walk_Result, tolerated: bool, rules: ^tape.Rules, codes: Detail_Codes) {
-	res := r
-	if k == total_parts - 1 && u8(res) == 0 && u64(res) >> 16 < u64(src_len) {
-		res = hook.walk_result(u64(res) >> 16, u8(tape.Fault_Kind.Bad_Char), codes.trailing)
-	}
+	res := finish_trailing(r, u64(src_len), codes) if k == total_parts - 1 else r
 	p.close, p.err, _ = hook.walk_error(res, rules)
 	p.tolerated = tolerated
 	if k < total_parts - 1 {
 		build.part_cut_short(p)
 	}
+}
+
+@(private = "file")
+with_parallel_parts :: #force_inline proc(
+	src: []u8,
+	opts: tape.Options,
+	rules: ^tape.Rules,
+	caller: runtime.Allocator,
+	codes: Detail_Codes,
+	$plan_parts_fn: proc(src: []u8, want: int, plan: ^Plan, runner: ^tape.Runner) -> bool,
+	$run: proc(src: []u8, ctx: ^Part_Ctx, opts: tape.Options, allocator, caller: runtime.Allocator, out: ^$Out) -> bool,
+	out: ^Out,
+) -> bool {
+	if opts.budget.steps != 0 {
+		return false
+	}
+	m: hook.Read_Budget
+	plan: Plan
+	allocator, ok := plan_parallel(src, tape.chunk_count(opts.runner, len(src)), opts, caller, &plan, &m, plan_parts_fn)
+	if !ok {
+		return false
+	}
+	defer plan_destroy(&plan)
+	ctx := Part_Ctx{plan = &plan, rules = rules, codes = codes}
+	return run(src, &ctx, opts, allocator, caller, out)
 }
 
 // Validates `src` in parallel over `plan_parts_fn`'s parts, falling back to `fallback_fn` on one thread.
@@ -800,24 +810,22 @@ validate_parallel :: proc(
 	$fallback_fn: proc(src: []u8, opts: tape.Options, caller: runtime.Allocator) -> tape.Error,
 	codes: Detail_Codes,
 ) -> tape.Error {
-	if opts.budget.steps == 0 {
-		m: hook.Read_Budget
-		plan: Plan
-		if _, ok := plan_parallel(src, tape.chunk_count(opts.runner, len(src)), opts, caller, &plan, (^hook.Read_Budget)(rawptr(&m)), plan_parts_fn); ok {
-			defer plan_destroy(&plan)
-			part_walk :: proc(src: []u8, parts: []build.Part, k: int, opts: tape.Options, data: rawptr) {
-				c := (^Part_Ctx)(data)
-				p := &parts[k]
-				h: hook.No_Hooks
-				regs: hook.Regs
-				r, tolerated := walk_fn(src, p.from, p.to, opts, c.plan, k, &h, &regs)
-				part_settle(p, k, len(parts), len(src), r, tolerated, c.rules, c.codes)
-			}
-			ctx := Part_Ctx{plan = &plan, rules = rules, codes = codes}
-			if err, done := build.parts_validate(src, plan.parts[:], opts, &ctx, part_walk); done {
-				return err
-			}
+	run_val :: proc(src: []u8, ctx: ^Part_Ctx, opts: tape.Options, _, _: runtime.Allocator, out: ^tape.Error) -> bool {
+		part_walk :: proc(src: []u8, parts: []build.Part, k: int, opts: tape.Options, data: rawptr) {
+			c := (^Part_Ctx)(data)
+			p := &parts[k]
+			h: hook.No_Hooks
+			regs: hook.Regs
+			r, tolerated := walk_fn(src, p.from, p.to, opts, c.plan, k, &h, &regs)
+			part_settle(p, k, len(parts), len(src), r, tolerated, c.rules, c.codes)
 		}
+		err, done := build.parts_validate(src, ctx.plan.parts[:], opts, ctx, part_walk)
+		out^ = err
+		return done
+	}
+	out: tape.Error
+	if with_parallel_parts(src, opts, rules, caller, codes, plan_parts_fn, run_val, &out) {
+		return out
 	}
 	one := opts
 	one.runner = nil
@@ -836,22 +844,25 @@ build_parallel :: proc(
 	$fallback_fn: proc(src: []u8, opts: tape.Options, caller: runtime.Allocator) -> (tape.Document, tape.Error),
 	codes: Detail_Codes,
 ) -> (tape.Document, tape.Error) {
-	if opts.budget.steps == 0 {
-		m: hook.Read_Budget
-		plan: Plan
-		if allocator, ok := plan_parallel(src, tape.chunk_count(opts.runner, len(src)), opts, caller, &plan, (^hook.Read_Budget)(rawptr(&m)), plan_parts_fn); ok {
-			defer plan_destroy(&plan)
-			part_walk :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opts: tape.Options, data: rawptr) {
-				c := (^Part_Ctx)(data)
-				p := &parts[k]
-				r, tolerated := walk_fn(src, p.from, p.to, opts, c.plan, k, &s.b, &s.regs)
-				part_settle(p, k, len(parts), len(src), r, tolerated, c.rules, c.codes)
-			}
-			ctx := Part_Ctx{plan = &plan, rules = rules, codes = codes}
-			if doc, err, built := build.parts_build(src, f, rules, plan.parts[:], opts, 0, allocator, caller, part_walk, nil, &ctx); built {
-				return doc, err
-			}
+	Build_Out :: struct {
+		f:   ^tape.Format,
+		doc: tape.Document,
+		err: tape.Error,
+	}
+	run_build :: proc(src: []u8, ctx: ^Part_Ctx, opts: tape.Options, allocator, caller: runtime.Allocator, out: ^Build_Out) -> bool {
+		part_walk :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opts: tape.Options, data: rawptr) {
+			c := (^Part_Ctx)(data)
+			p := &parts[k]
+			r, tolerated := walk_fn(src, p.from, p.to, opts, c.plan, k, &s.b, &s.regs)
+			part_settle(p, k, len(parts), len(src), r, tolerated, c.rules, c.codes)
 		}
+		doc, err, built := build.parts_build(src, out.f, ctx.rules, ctx.plan.parts[:], opts, 0, allocator, caller, part_walk, nil, ctx)
+		out.doc, out.err = doc, err
+		return built
+	}
+	out := Build_Out{f = f}
+	if with_parallel_parts(src, opts, rules, caller, codes, plan_parts_fn, run_build, &out) {
+		return out.doc, out.err
 	}
 	one := opts
 	one.runner = nil

@@ -174,7 +174,7 @@ plan_parts_par :: proc(src: []u8, opts: Options, allocator: runtime.Allocator) -
 @(private)
 build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (doc: tape.Document, err: tape.Error, built: bool) {
 	m: hook.Read_Budget
-	allocator := hook.read_budget(&m, opts, caller)
+	allocator, _ := hook.read_budget(&m, opts, caller)
 	plan, parts, planned := plan_parts_par(src, opts, allocator)
 	if !planned {
 		return {}, nil, false
@@ -208,7 +208,7 @@ validate_parallel :: proc(src: []u8, opts: Options, caller: runtime.Allocator) -
 @(private = "file")
 validate_parts :: proc(src: []u8, opts: Options, caller: runtime.Allocator) -> (err: tape.Error, done: bool) {
 	m: hook.Read_Budget
-	allocator := hook.read_budget(&m, opts, caller)
+	allocator, _ := hook.read_budget(&m, opts, caller)
 	plan, parts, planned := plan_parts_par(src, opts, allocator)
 	if !planned {
 		return nil, false

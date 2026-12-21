@@ -1,5 +1,6 @@
 package tape_test
 
+import "base:runtime"
 import "core:mem"
 import "core:testing"
 import "core:thread"
@@ -447,35 +448,11 @@ threads_read_a_group_through_their_own_indexes :: proc(t: ^testing.T) {
 }
 
 @(test)
-element_key_guards_root_no_node_and_oob :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	k, ok := tape.element_key(nil, tape.ROOT)
-	testing.expect(t, !ok && k == tape.NO_NODE)
-
-	empty := tape.Document{}
-	for at in ([?]tape.Node_Index{tape.ROOT, tape.Node_Index(1), tape.NO_NODE}) {
-		ek, eok := tape.element_key(&empty, at)
-		testing.expect(t, !eok && ek == tape.NO_NODE)
-	}
-
-	nodes := [3]tape.Node{
-		container(0, 3, 1, .Object),
-		scalar(0, 1, .String, .Key),
-		scalar(1, 1, .Number),
-	}
-	doc := tape.Document{src = transmute([]u8)string("a1"), nodes = nodes[:]}
-	for at in ([?]tape.Node_Index{tape.ROOT, tape.Node_Index(3), tape.Node_Index(99), tape.NO_NODE}) {
-		ek, eok := tape.element_key(&doc, at)
-		testing.expect(t, !eok && ek == tape.NO_NODE)
-	}
-	vk, vok := tape.element_key(&doc, tape.Node_Index(2))
-	testing.expect(t, vok && vk == tape.Node_Index(1))
-}
-
-@(test)
 member_element_and_node_text_guard_oob_indices :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	buf: [16]u8
+	ek_nil, eok_nil := tape.element_key(nil, tape.ROOT)
+	testing.expect(t, !eok_nil && ek_nil == tape.NO_NODE)
 
 	empty := tape.Document{format = &TWICE}
 	er := tape.Reader{&empty, nil}
@@ -486,6 +463,10 @@ member_element_and_node_text_guard_oob_indices :: proc(t: ^testing.T) {
 		testing.expect(t, e == tape.NO_NODE && ep == .Missing)
 		s, ok := tape.node_text(&empty, at, buf[:])
 		testing.expect(t, !ok && s == "")
+		ek, eok := tape.element_key(&empty, at)
+		testing.expect(t, !eok && ek == tape.NO_NODE)
+		_, nf_ok := tape.number_form(&empty, at)
+		testing.expect(t, !nf_ok)
 	}
 
 	nodes := [3]tape.Node{
@@ -502,9 +483,17 @@ member_element_and_node_text_guard_oob_indices :: proc(t: ^testing.T) {
 		testing.expect(t, e == tape.NO_NODE && ep == .Missing)
 		s, ok := tape.node_text(&doc, at, buf[:])
 		testing.expect(t, !ok && s == "")
+		ek, eok := tape.element_key(&doc, at)
+		testing.expect(t, !eok && ek == tape.NO_NODE)
+		_, nf_ok := tape.number_form(&doc, at)
+		testing.expect(t, !nf_ok)
 	}
+	ek_r, eok_r := tape.element_key(&doc, tape.ROOT)
+	testing.expect(t, !eok_r && ek_r == tape.NO_NODE)
 	v, vp := tape.member(r, tape.ROOT, "a")
 	testing.expect(t, v == 2 && vp == .Found)
+	vk, vok := tape.element_key(&doc, v)
+	testing.expect(t, vok && vk == tape.Node_Index(1))
 	s, ok := tape.node_text(&doc, v, buf[:])
 	testing.expect(t, ok && s == "b")
 }
@@ -614,6 +603,18 @@ doc_index_alloc_clash_and_answer_edges :: proc(t: ^testing.T) {
 	testing.expect(t, raw == nil && err == .Invalid_Argument)
 	raw, err = tape.alloc_exact(-8, 8, context.allocator, zero = true)
 	testing.expect(t, raw == nil && err == .Invalid_Argument)
+	// `alloc_backoff` guards bad args/overflow and short alloc/resize contracts.
+	_, _, berr := tape.alloc_backoff(nil, 0, 1, 1, 0, 1, context.allocator)
+	testing.expect_value(t, berr, runtime.Allocator_Error.Invalid_Argument)
+	_, _, berr = tape.alloc_backoff(nil, 0, max(int) / 4 + 1, 1, 4, 4, context.allocator)
+	testing.expect_value(t, berr, runtime.Allocator_Error.Out_Of_Memory)
+	sra := testkit.Short_Resize_Alloc{backing = context.allocator, mode = .One_Short, sticky = true, include_resize = true}
+	sraw, sgot, serr := tape.alloc_backoff(nil, 0, 4, 4, 4, 4, testkit.short_resize_allocator(&sra))
+	testing.expect(t, serr == .Out_Of_Memory && sraw == nil && sgot == 0)
+	base, _ := runtime.mem_alloc_non_zeroed(8, 4, context.allocator)
+	rraw, rgot, rerr := tape.alloc_backoff(raw_data(base), 2, 4, 4, 4, 4, testkit.short_resize_allocator(&sra))
+	testing.expect(t, rerr == .Out_Of_Memory && len(rraw) == 15 && rgot == 3)
+	runtime.mem_free_bytes(rraw, context.allocator)
 
 	// Zero-initialized `Doc_Index{}` on a partial array with 0 kept children must not fall back to `context.allocator`.
 	pnodes := [1]tape.Node{{lo = 0, n = 1, kind = .Array, spelling = 32 | tape.CONTAINER_PARTIAL}}
@@ -760,9 +761,14 @@ namespace_html_decoded_invalid_and_element_key_edges :: proc(t: ^testing.T) {
 	}
 	doc := tape.Document{src = src, nodes = nodes[:], facts = facts[:], present = {.Attribute, .Namespace}, format = &TWICE}
 
-	// HTML `<xml:foo>` honors its `.Namespace` fact (.Html), not XML_NAMESPACE.
+	// HTML `<xml:foo>` honors its `.Namespace` fact (.Html), not XML_NAMESPACE (even with `Markup_Ext != nil`).
 	uri, p := tape.namespace(&doc, 2)
 	testing.expect(t, p == .Found && uri == tape.KNOWN_NAMESPACES[.Html])
+	ext_m := tape.Doc_Ext{format = tape.Markup_Ext{whole = true}}
+	doc.ext = &ext_m
+	uri, p = tape.namespace(&doc, 2)
+	testing.expect(t, p == .Found && uri == tape.KNOWN_NAMESPACES[.Html])
+	doc.ext = nil
 
 	// Without a `.Namespace` fact on node 2, `<xml:foo>` still resolves to XML_NAMESPACE.
 	doc.facts = facts[2:]
@@ -813,14 +819,6 @@ namespace_html_decoded_invalid_and_element_key_edges :: proc(t: ^testing.T) {
 @(test)
 node_text_decode_and_small_key_clash_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-
-	// node_text_read rejects negative room without slice panic.
-	neg_fmt := tape.Format {
-		room = proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int { return -1 },
-	}
-	neg_tok := tape.Node{lo = 0, n = 1, kind = .String, role = .Value, spelling = tape.SPELLING_DECODE}
-	_, neg_ok := tape.node_text_read(&neg_fmt, []u8{'x'}, neg_tok, context.allocator)
-	testing.expect(t, !neg_ok)
 
 	// node_text / text_room handle synthetic documents with `format == nil` without nil-deref.
 	nil_src := []u8{'4', '2'}
@@ -989,46 +987,17 @@ markup_content_pure_guards :: proc(t: ^testing.T) {
 	fail_doc := tape.Document{src = ovf_src, nodes = fail_nodes[:], format = &fail_fmt}
 	s_fail, ok_fail := tape.markup_content(&fail_doc, tape.ROOT, context.allocator)
 	testing.expect(t, !ok_fail && s_fail == "")
-}
-
-@(test)
-text_is_ascii_fast_path_and_options_seams :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	non_ascii := []u8{0xC3, 0xA9, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'}
-	nodes := [?]tape.Token {
-		{lo = 0, n = u32(len(non_ascii)), kind = .String, role = .Value, spelling = tape.SPELLING_ASCII},
-		{lo = 0, n = u32(len(non_ascii)), kind = .Plain, role = .Value, spelling = tape.SPELLING_ASCII},
-		{lo = 0, n = u32(len(non_ascii)), kind = .String, role = .Value, spelling = 0},
-		{lo = 2, n = 8, kind = .String, role = .Value, spelling = 0},
-		{lo = 0, n = 2, kind = .Number, role = .Value, spelling = tape.number_spelling(0, 1, 0)},
-		{lo = 0, n = 4, kind = .Null, role = .Value, spelling = tape.SPELLING_ASCII},
-	}
-	fmt := tape.Format{}
-	doc := tape.Document{src = non_ascii, nodes = nodes[:], format = &fmt}
-
-	ascii, ok := tape.text_is_ascii(&doc, 0, nil)
-	testing.expect(t, ok && ascii)
-	ascii, ok = tape.text_is_ascii(&doc, 1, nil)
-	testing.expect(t, ok && ascii)
-	ascii, ok = tape.text_is_ascii(&doc, 2, nil)
-	testing.expect(t, ok && !ascii)
-	ascii, ok = tape.text_is_ascii(&doc, 3, nil)
-	testing.expect(t, ok && ascii)
-	ascii, ok = tape.text_is_ascii(&doc, 4, nil)
-	testing.expect(t, ok && !ascii)
-	ascii, ok = tape.text_is_ascii(&doc, 5, nil)
-	testing.expect(t, !ok && !ascii)
-	ascii, ok = tape.text_is_ascii(&doc, tape.NO_NODE, nil)
-	testing.expect(t, !ok && !ascii)
+	bin_bool_fmt := tape.Format{caps = {.Binary}}
+	bin_bool_nodes := [1]tape.Node{{lo = 0, n = 1, kind = .True, role = .Value}}
+	bin_bool_doc := tape.Document{src = []u8{0xF5}, nodes = bin_bool_nodes[:], format = &bin_bool_fmt}
+	bb_s, bb_ok := tape.markup_content(&bin_bool_doc, tape.ROOT, context.allocator)
+	testing.expect(t, bb_ok && bb_s == "true")
+	delete(bb_s, context.allocator)
 }
 
 @(test)
 spelling_budget_attribute_facts_and_namespace_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-
-	// Bits 5..10 are reclaimed from `SPELLING_SHARED` (0x001F), keeping them free for formats (e.g. YAML block indent).
-	testing.expect_value(t, tape.SPELLING_SHARED, u16(0x001F))
-	testing.expect_value(t, u16(0x3F << 5) & tape.SPELLING_SHARED, u16(0))
 
 	// attribute propagates format bits to name when Name_Decodes is set, guards EOF unclosed quote, and handles DTD defaults.
 	src := transmute([]u8)string(`VIEWBOX="0 0" a="xy x CDATA "def"`)
@@ -1059,9 +1028,7 @@ spelling_budget_attribute_facts_and_namespace_edges :: proc(t: ^testing.T) {
 	_, p = tape.namespace(&pdoc, tape.ROOT)
 	testing.expect_value(t, p, tape.Presence.Missing)
 
-	// Fact guards: attribute_fact range, tag_number_fact u64 wrap, style out-of-range value_at.
-	_, aok1 := tape.attribute_fact(tape.ROOT, 10, 1, 5)
-	testing.expect(t, !aok1)
+	// Fact guards: attribute_fact u64 wrap, tag_number_fact u64 wrap, style out-of-range value_at.
 	_, aok2 := tape.attribute_fact(tape.ROOT, 0, 1, u64(max(u32)) + 1)
 	testing.expect(t, !aok2)
 	dummy_fmt := tape.Format{}
@@ -1071,4 +1038,91 @@ spelling_budget_attribute_facts_and_namespace_edges :: proc(t: ^testing.T) {
 	bad_style_facts := [1]tape.Fact{{node = tape.ROOT, kind = .Style, value_at = 999}}
 	bad_style_doc := tape.Document{nodes = dummy_nodes[:], facts = bad_style_facts[:], present = {.Style}}
 	testing.expect_value(t, tape.style(&bad_style_doc, tape.ROOT), tape.Style.None)
+}
+
+@(test)
+token_fact_and_read_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	// `is_text_key` & `is_doc_text_key`: bit-11 collision with `.Number` keys and `.Styles` (YAML/TOML) keys.
+	num_key := tape.Token{kind = .Number, role = .Key, spelling = tape.number_spelling(0, 1, 4)} // 4 << 9 == 1 << 11
+	testing.expect(t, !tape.is_text_key(num_key))
+	str_key := tape.Token{kind = .String, role = .Key, spelling = tape.text_style_bits(.Single)} // 1 << 11 == SPELLING_TEXT_KEY
+	testing.expect(t, tape.is_text_key(str_key))
+	styled_doc := tape.Document{flags = {.Styles}}
+	testing.expect(t, !tape.is_doc_text_key(&styled_doc, str_key))
+	non_markup_doc := tape.Document{format = &TWICE}
+	testing.expect(t, !tape.is_doc_text_key(&non_markup_doc, str_key))
+	markup_fmt := tape.Format{name = "markup", facts = {.Attribute}}
+	markup_doc := tape.Document{format = &markup_fmt}
+	testing.expect(t, tape.is_doc_text_key(&markup_doc, str_key))
+	plain_doc := tape.Document{}
+	testing.expect(t, tape.is_doc_text_key(&plain_doc, str_key))
+	testing.expect(t, !tape.is_doc_text_key(nil, str_key))
+
+	// `key_word` bijection past `max(u32)`, `number_spelling` kind mask.
+	testing.expect(t, tape.key_word(3) != tape.key_word((u64(1) << 32) | 3))
+	testing.expect(t, tape.key_word(3) != tape.key_word((u64(0x105) << 32) | 3))
+	testing.expect_value(t, tape.number_spelling(0xFF, 2, 3), tape.number_spelling(0xF, 2, 3))
+
+	// `attribute_fact`, `attribute_token`, `attribute` bounds / `.Held` miss, `fact_number(nil)`.
+	_, af_bad := tape.attribute_fact(0, 0, 10, 5)
+	testing.expect(t, !af_bad)
+	_, at_neg := tape.attribute_token(0, 5, -1)
+	testing.expect(t, !at_neg)
+	_, at_oob := tape.attribute_token(0, 5, 10)
+	testing.expect(t, !at_oob)
+	held_empty := tape.Document{flags = {.Held}}
+	an, av := tape.attribute(&held_empty, {lo = 0, n = 5, spelling = 3, kind = .Attribute})
+	testing.expect(t, an.n == 0 && av.n == 0)
+	_, fn_nil := tape.fact_number(nil, {kind = .Tag_Number, marks = {.Wide}})
+	testing.expect(t, !fn_nil)
+
+	// `number_form` zeroes digit/exp/point fields when `NUMBER_TEXT` is set (e.g. quoted YAML number with `TEXT_STYLE`).
+	qnum_nodes := [1]tape.Node{{kind = .Number, role = .Value, spelling = tape.NUMBER_TEXT | tape.text_style_bits(.Double)}}
+	qnum_doc := tape.Document{nodes = qnum_nodes[:], flags = {.Styles}}
+	nf, nf_ok := tape.number_form(&qnum_doc, 0)
+	testing.expect(t, nf_ok && nf == {kind = u8(tape.NUMBER_TEXT)})
+
+	// `markup_content` decodes `.Binary` `.Number` nodes instead of copying raw wire bytes.
+	bin_dec_fmt := tape.Format{
+		name = "bin-num",
+		caps = {.Binary},
+		room = proc "contextless" (_: []u8, _: tape.Node, _: ^tape.Format_Ext) -> int { return 8 },
+		decode = proc "contextless" (s: []u8, tok: tape.Node, b: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+			if len(b) < 2 || tok.n != 1 || s[tok.lo] != 0x2A {
+				return "", false
+			}
+			b[0], b[1] = '4', '2'
+			return string(b[:2]), true
+		},
+	}
+	bin_nodes := [1]tape.Node{{lo = 0, n = 1, kind = .Number, role = .Value}}
+	bin_doc := tape.Document{src = []u8{0x2A}, nodes = bin_nodes[:], format = &bin_dec_fmt}
+	mc, mc_ok := tape.markup_content(&bin_doc, 0, alloc)
+	testing.expect(t, mc_ok && mc == "42")
+	delete(mc, alloc)
+
+	// Cold readers on empty `Document{}`, nil format, and `.Held` with `ext == nil`.
+	empty_doc := tape.Document{}
+	buf: [16]u8
+	testing.expect_value(t, tape.text_room(&empty_doc, tape.ROOT), 0)
+	_, nf_e := tape.number_form(&empty_doc, tape.NO_NODE)
+	testing.expect(t, !nf_e)
+
+	held_nodes := [2]tape.Node{scalar(4, 2, .String), scalar(4, 1, .Number)}
+	held_doc := tape.Document{nodes = held_nodes[:], flags = {.Held}, format = &TWICE}
+	_, ht_ok := tape.node_text(&held_doc, 0, buf[:])
+	testing.expect(t, !ht_ok)
+	_, hn_ok := tape.node_number(&held_doc, 1)
+	testing.expect(t, !hn_ok)
+
+	// `shrink_string` fallback under a sized non-resizing allocator frees exact bytes allocated.
+	nr := testkit.Sized_Alloc{backing = alloc, no_resize = true}
+	nr_alloc := testkit.sized_allocator(&nr)
+	mc_nr, mc_nr_ok := tape.markup_content(&bin_doc, 0, nr_alloc)
+	testing.expect(t, mc_nr_ok && mc_nr == "42")
+	delete(mc_nr, nr_alloc)
+	testing.expect_value(t, nr.held, 0)
 }

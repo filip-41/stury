@@ -1,6 +1,6 @@
 package xsd
 
-import "core:slice"
+import "base:runtime"
 import "stury:lib/schema/rules"
 
 @(private)
@@ -86,9 +86,8 @@ push_shared_caps :: proc(
 		oidx, ok := outer.index[sh_name]
 		if !ok { continue }
 		om := &outer.members[oidx]
-		cmax := stats^[sh_name].max_occ
-		if om.max_occ > 1 && om.max_occ != UNBOUNDED && cmax != UNBOUNDED && om.max_occ > cmax {
-			if !db_push(b, dst, rules.Member{name = db_keep(b, sh_name), node = make_item_count_node(b, 0, om.max_occ - cmax)}) {
+		if rem, ok_r := shared_cap_rem(om.max_occ, stats^[sh_name].max_occ); ok_r {
+			if !db_push(b, dst, rules.Member{name = db_keep(b, sh_name), node = make_item_count_node(b, 0, rem)}) {
 				return false
 			}
 		}
@@ -98,20 +97,12 @@ push_shared_caps :: proc(
 
 @(private)
 build_arm_node :: proc(b: ^Desc_Builder, members: []rules.Member, inner_all_of: []rules.Node_Index) -> rules.Node_Index {
-	arm_m: []rules.Member
-	if len(members) > 0 {
-		sl, merr := slice.clone(members, b.allocator)
-		if merr != nil { db_note_alloc_fail(b); return rules.NONE }
-		arm_m = sl
-	}
+	arm_m, ok_m := db_clone_slice(b, members)
+	if !ok_m { return rules.NONE }
 	oidx := db_add_object(b, rules.Object{members = arm_m, additional = rules.NONE, keys = rules.NONE})
 	if db_failed(b) { return rules.NONE }
-	arm_ao: []rules.Node_Index
-	if len(inner_all_of) > 0 {
-		ao, aerr := slice.clone(inner_all_of, b.allocator)
-		if aerr != nil { db_note_alloc_fail(b); return rules.NONE }
-		arm_ao = ao
-	}
+	arm_ao, ok_ao := db_clone_slice(b, inner_all_of)
+	if !ok_ao { return rules.NONE }
 	return db_add_node(b, rules.Node{kinds = {.Object}, array = -1, object = oidx, all_of = arm_ao})
 }
 
@@ -126,8 +117,8 @@ finish_branch_constraint :: proc(
 	if non_obj_kinds != {} {
 		if !db_push(b, arms, db_scalar(b, rules.Node{kinds = non_obj_kinds})) { return rules.NONE }
 	}
-	arms_sl, aerr := slice.clone(arms^[:], b.allocator)
-	if aerr != nil { db_note_alloc_fail(b); return rules.NONE }
+	arms_sl, ok_a := db_clone_slice(b, arms^[:])
+	if !ok_a { return rules.NONE }
 	k := rules.EVERY_KIND if non_obj_kinds != {} else rules.Kinds{.Object}
 	if use_one_of { return db_scalar(b, rules.Node{kinds = k, one_of = arms_sl}) }
 	return db_scalar(b, rules.Node{kinds = k, any_of = arms_sl})
@@ -205,13 +196,7 @@ compile_choice_node :: proc(
 	br_inner, ierr := make([][dynamic]rules.Node_Index, len(branches), b.scratch)
 	if berr != nil || ierr != nil { db_note_alloc_fail(b); return rules.NONE }
 
-	// Single stats map tracks seen count, min_occ, and max_occ across all branches in O(total_branch_members).
-	stats := make(map[string]Choice_Stats, len(branches) * 2, b.scratch)
-	choice_only := make([dynamic]string, 0, len(branches), b.scratch)
-	shared_ext_names := make([dynamic]string, b.scratch)
-	has_branch_overlap, has_shared_external := false, false
 	empty_branches := 0
-
 	for br, bi in branches {
 		br_sums[bi] = summarize_particle(b, br, false, depth + 1)
 		if db_failed(b) { return rules.NONE }
@@ -219,6 +204,33 @@ compile_choice_node :: proc(
 		collect_constraints(b, br, 1, 1, outer, outer_elem_nodes, {}, false, &br_inner[bi], depth + 1)
 		if db_failed(b) { return rules.NONE }
 		if br_sums[bi].can_empty { empty_branches += 1 }
+	}
+
+	// Repeatable choice (`eff_max > 1`): require at least one branch's required elements to be non-empty.
+	if eff_max > 1 {
+		if eff_min == 0 || any_flat_empty || empty_branches > 0 { return rules.NONE }
+		arms := make([dynamic]rules.Node_Index, 0, len(branches) + 1, b.scratch)
+		for bi in 0 ..< len(branches) {
+			if br_sums[bi].has_wildcard { return rules.NONE }
+			arm_m := make([dynamic]rules.Member, 0, len(br_sums[bi].members), b.scratch)
+			for &sm in br_sums[bi].members {
+				if sm.min_occ < 1 { continue }
+				oidx, ok := outer.index[sm.name]
+				if !ok { continue }
+				if !push_arm_required(b, &arm_m, sm.name, &outer.members[oidx], sm.min_occ, nil, any_n) { return rules.NONE }
+			}
+			if len(arm_m) == 0 && len(br_inner[bi]) == 0 { continue }
+			if !db_push(b, &arms, build_arm_node(b, arm_m[:], br_inner[bi][:])) { return rules.NONE }
+		}
+		return finish_branch_constraint(b, &arms, false, non_obj_kinds)
+	}
+
+	// Single stats map tracks seen count, min_occ, and max_occ across all branches in O(total_branch_members).
+	stats := make(map[string]Choice_Stats, len(branches) * 2, b.scratch)
+	choice_only := make([dynamic]string, 0, len(branches), b.scratch)
+	shared_ext_names := make([dynamic]string, b.scratch)
+	has_branch_overlap, has_shared_external := false, false
+	for bi in 0 ..< len(branches) {
 		for &sm in br_sums[bi].members {
 			_, val_ptr, just_inserted, merr := map_entry(&stats, sm.name)
 			if merr != nil { db_note_alloc_fail(b); return rules.NONE }
@@ -244,31 +256,16 @@ compile_choice_node :: proc(
 		if st.seen < len(branches) { st.min_occ = 0 }
 	}
 
-	// Repeatable choice (`eff_max > 1`): require at least one branch's required elements to be non-empty.
-	if eff_max > 1 {
-		if eff_min == 0 || any_flat_empty || empty_branches > 0 { return rules.NONE }
-		arms := make([dynamic]rules.Node_Index, 0, len(branches) + 1, b.scratch)
-		for bi in 0 ..< len(branches) {
-			arm_m := make([dynamic]rules.Member, 0, len(br_sums[bi].members), b.scratch)
-			for &sm in br_sums[bi].members {
-				if sm.min_occ < 1 { continue }
-				oidx, ok := outer.index[sm.name]
-				if !ok { continue }
-				if !push_arm_required(b, &arm_m, sm.name, &outer.members[oidx], sm.min_occ, nil, any_n) { return rules.NONE }
-			}
-			if len(arm_m) == 0 && len(br_inner[bi]) == 0 { continue }
-			if !db_push(b, &arms, build_arm_node(b, arm_m[:], br_inner[bi][:])) { return rules.NONE }
-		}
-		return finish_branch_constraint(b, &arms, false, non_obj_kinds)
-	}
-
 	// General exclusive choice (`eff_max == 1`).
 	use_one_of := !has_branch_overlap && !has_shared_external && empty_branches <= 1
-	need_exclude := make([dynamic]string, b.scratch)
-	br_self_excl, serr := make([]bool, len(branches), b.scratch)
-	if serr != nil { db_note_alloc_fail(b); return rules.NONE }
+	need_exclude: [dynamic]string
+	br_self_excl: []bool
 
 	if use_one_of {
+		need_exclude = make([dynamic]string, b.scratch)
+		serr: runtime.Allocator_Error
+		br_self_excl, serr = make([]bool, len(branches), b.scratch)
+		if serr != nil { db_note_alloc_fail(b); return rules.NONE }
 		need_exclude_set := make(map[string]bool, 8, b.scratch)
 		for bi in 0 ..< len(branches) {
 			bs := &br_sums[bi]
@@ -309,13 +306,11 @@ compile_choice_node :: proc(
 			om := &outer.members[oidx]
 			// Forbidden (`maxOccurs="0"`) inside this branch: reject member if choice-only, or cap if shared.
 			if sm.max_occ == 0 {
+				if om.supply_count == 0 { continue }
 				if om.supply_count == 1 {
 					if !db_push(b, &m_dyn, rules.Member{name = db_keep(b, sm.name), node = false_n}) { return rules.NONE }
-				} else if om.max_occ > 1 && om.max_occ != UNBOUNDED {
-					cmax := stats[sm.name].max_occ
-					if cmax != UNBOUNDED && om.max_occ > cmax {
-						if !db_push(b, &m_dyn, rules.Member{name = db_keep(b, sm.name), node = make_item_count_node(b, 0, om.max_occ - cmax)}) { return rules.NONE }
-					}
+				} else if rem, ok_r := shared_cap_rem(om.max_occ, stats[sm.name].max_occ); ok_r {
+					if !db_push(b, &m_dyn, rules.Member{name = db_keep(b, sm.name), node = make_item_count_node(b, 0, rem)}) { return rules.NONE }
 				}
 				continue
 			}
@@ -340,7 +335,7 @@ compile_choice_node :: proc(
 				if !db_push(b, &m_dyn, rules.Member{name = db_keep(b, sm.name), node = make_item_count_node(b, 0, branch_max)}) { return rules.NONE }
 			}
 		}
-		excl_list := choice_only[:] if !br_self_excl[bi] else need_exclude[:]
+		excl_list := choice_only[:] if (!use_one_of || !br_self_excl[bi]) else need_exclude[:]
 		if !push_false_members(b, &m_dyn, excl_list, &bs.index, false_n) { return rules.NONE }
 		if !push_shared_caps(b, &m_dyn, shared_ext_names[:], &bs.index, outer, &stats) { return rules.NONE }
 		if db_failed(b) || !db_push(b, &arms, build_arm_node(b, m_dyn[:], br_inner[bi][:])) { return rules.NONE }

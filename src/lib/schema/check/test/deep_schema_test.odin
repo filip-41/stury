@@ -148,50 +148,35 @@ test_deep_unconjoined_all_of_chain_checks :: proc(t: ^testing.T) {
 @(test)
 test_deep_any_of_with_unevaluated_properties :: proc(t: ^testing.T) {
 	util.deadline(t)
+	make_any_of_chain :: proc(b: ^mock.Desc_Builder, depth: int, mems: []rules.Member) -> rules.Node_Index {
+		false_n := mock.db_node(b, mock.make_node({}))
+		cur := mock.db_node(b, mock.db_object(b, {additional = rules.NONE, keys = rules.NONE, members = mems}))
+		for _ in 0 ..< depth {
+			n := mock.make_node(rules.EVERY_KIND)
+			n.any_of = mock.db_ids(b, cur)
+			cur = mock.db_node(b, n)
+		}
+		root := mock.make_node({.Object})
+		root.any_of = mock.db_ids(b, cur)
+		root.unevaluated_properties = false_n
+		return mock.db_node(b, root)
+	}
 	// 1) Very deep chain compiles cleanly (iterative `evaluates` and `judges_nothing`).
 	{
 		b := mock.db_init()
-		false_n := mock.db_node(&b, mock.make_node({}))
-		empty_n := mock.db_node(&b, mock.make_node(rules.EVERY_KIND))
-		leaf := mock.db_node(&b, mock.db_object(&b, {
-			additional = rules.NONE, keys = rules.NONE,
-			members = []rules.Member{{name = "a", node = empty_n}},
-		}))
-		cur := leaf
-		for _ in 0 ..< DEEP_SCHEMA {
-			n := mock.make_node(rules.EVERY_KIND)
-			n.any_of = mock.db_ids(&b, cur)
-			cur = mock.db_node(&b, n)
-		}
-		root := mock.make_node({.Object})
-		root.any_of = mock.db_ids(&b, cur)
-		root.unevaluated_properties = false_n
-		b.d.root = mock.db_node(&b, root)
+		mems := [1]rules.Member{{name = "a", node = mock.db_node(&b, mock.make_node(rules.EVERY_KIND))}}
+		b.d.root = make_any_of_chain(&b, DEEP_SCHEMA, mems[:])
 		plan := mock.db_compile(t, &b)
 		defer check.plan_destroy(&plan)
 		r := mock.check_text(`{"a":1}`, &plan)
 		testing.expect(t, r.valid || r.err.kind == .Exceeded)
 		check.result_destroy(&r)
 	}
-
 	// 2) Moderate nested `anyOf` chain within `MAX_SUB_LEVEL` evaluates `a` and rejects unevaluated `b` iteratively.
 	{
 		b := mock.db_init()
-		false_n := mock.db_node(&b, mock.make_node({}))
-		empty_n := mock.db_node(&b, mock.make_node(rules.EVERY_KIND))
-		cur := mock.db_node(&b, mock.db_object(&b, {
-			additional = rules.NONE, keys = rules.NONE,
-			members = []rules.Member{{name = "a", node = empty_n}},
-		}))
-		for _ in 0 ..< 16 {
-			n := mock.make_node(rules.EVERY_KIND)
-			n.any_of = mock.db_ids(&b, cur)
-			cur = mock.db_node(&b, n)
-		}
-		root := mock.make_node({.Object})
-		root.any_of = mock.db_ids(&b, cur)
-		root.unevaluated_properties = false_n
-		b.d.root = mock.db_node(&b, root)
+		mems := [1]rules.Member{{name = "a", node = mock.db_node(&b, mock.make_node(rules.EVERY_KIND))}}
+		b.d.root = make_any_of_chain(&b, 16, mems[:])
 		plan := mock.db_compile(t, &b)
 		defer check.plan_destroy(&plan)
 		expect_check(t, &plan, `{"a":1}`, true)

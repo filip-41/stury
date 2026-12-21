@@ -1,7 +1,6 @@
 package tape
 
 import "base:intrinsics"
-import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
 // Zero-allocation `"contextless"` scalar readers over parsed nodes and source spans (borrows `src` when unescaped,
@@ -10,7 +9,7 @@ import "stury:lib/base/spell"
 // Returns the text of scalar token `t` in `src` (borrows `src` when unescaped, decodes into `buf` otherwise).
 // Supported on string, plain, number, byte-string, and key tokens; null and boolean values return `ok = false`.
 // Also returns `ok = false` if `buf` is smaller than `text_room`, a binary number overflows spelling, or decoding
-// needs document state such as an XML DTD (use `node_text_read` in that case). Never allocates.
+// needs document state such as an XML DTD. Never allocates.
 @(private = "file", require_results)
 node_text_of :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: Node, buf: []u8) -> (s: string, ok: bool) {
 	return text_of(f, src, t, buf, nil)
@@ -50,8 +49,7 @@ node_text_in :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index
 	}
 	when ODIN_ENDIAN == .Little {
 		p := &raw_data(doc.nodes)[at]
-		w := (^u32)(uintptr(p) + 12)^
-		if (w & 0x0001_00FF) - u32(Kind.String) <= 1 && .Held not_in doc.flags {
+		if plain_key_fail(p) == 0 && .Held not_in doc.flags {
 			return string(doc.src[p.lo:][:p.n]), true
 		}
 		return token_text_read(doc, p^, buf)
@@ -59,9 +57,6 @@ node_text_in :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index
 		return node_text_token(doc, doc.nodes[at], buf)
 	}
 }
-
-#assert(offset_of(Token, kind) == 12 && offset_of(Token, spelling) == 14 && SPELLING_DECODE == 1)
-#assert(u8(Kind.Plain) - u8(Kind.String) == 1)
 
 // `node_text_of` for token `t` of the text of `doc`, a node of it or a token read from it, as an attribute's value a
 // markup format reads from a fact. A string or plain text with no escape in a document that holds its text reads as
@@ -156,20 +151,11 @@ span_bytes :: #force_inline proc "contextless" (doc: ^Document, lo: u64, n: u32)
 	return src[at.lo:][:n] if src != nil else nil
 }
 
-// The value of the number token `t` of `src`, a text of format `f`, false for a token that is no number or if `f` has no number decoder.
-@(private = "file", require_results)
-node_number_of :: #force_inline proc "contextless" (f: ^Format, src: []u8, t: Node) -> (spell.Number, bool) {
-	if t.kind != .Number || f == nil || f.number == nil {
-		return {}, false
-	}
-	return f.number(src, t), true
-}
-
-// `node_number_of` for node `at` of `doc`, false for `NO_NODE`.
+// The value of number node `at` of `doc`, false for `NO_NODE` or a non-number node.
 // Precondition: `at` is `NO_NODE` or a valid index in `doc.nodes`, and `doc.format != nil && doc.format.number != nil`
-// when `doc.nodes[at].kind == .Number`.
-@(private = "file", require_results)
-node_number_in :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) -> (n: spell.Number, ok: bool) #no_bounds_check {
+// when `doc.nodes[at].kind == .Number` and `.Held not_in doc.flags`.
+@(require_results)
+node_number :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) -> (n: spell.Number, ok: bool) #no_bounds_check {
 	if at == NO_NODE {
 		return {}, false
 	}
@@ -204,12 +190,6 @@ node_number_held :: #force_no_inline proc "contextless" (doc: ^Document, t: Toke
 	return doc.format.number(src, at), true
 }
 
-// The value of a number node, of a document or of a format and the text the node was read in.
-node_number :: proc {
-	node_number_of,
-	node_number_in,
-}
-
 // Format `number` callback for formats whose number tokens follow RFC 8259 decimal grammar.
 @(require_results)
 number_strict :: proc "contextless" (src: []u8, t: Node) -> spell.Number {
@@ -230,27 +210,13 @@ Number_Form :: struct {
 // How number node `at` of `doc` is written, false for a non-number node, `NO_NODE`, or an out-of-range index.
 @(require_results)
 number_form :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) -> (Number_Form, bool) #no_bounds_check {
-	if at == NO_NODE || doc.nodes[at].kind != .Number {
+	if uint(at) >= uint(len(doc.nodes)) || doc.nodes[at].kind != .Number {
 		return {}, false
 	}
 	spelling := doc.nodes[at].spelling
 	s := (spelling & NUMBER_KIND) if spelling & NUMBER_TEXT != 0 else spelling
 	i, f := number_digits(s)
 	return {u8(i), u8(f), s & NUMBER_EXP != 0, s & NUMBER_POINT != 0, u8(s & NUMBER_KIND)}, true
-}
-
-// The integer number node `at` of `doc` holds as `i64` or else `u64`, false for a value that fits neither, a fraction,
-// a non-number node, an out-of-range index, `NO_NODE`, or a document with no number decoder.
-@(require_results)
-number_exact :: proc "contextless" (doc: ^Document, at: Node_Index) -> (i: i64, u: u64, unsigned, ok: bool) {
-	n := node_number_in(doc, at) or_return
-	#partial switch n.kind {
-	case .Int:
-		return i64(n.bits), 0, false, true
-	case .Uint:
-		return 0, n.bits, true, true
-	}
-	return
 }
 
 // The bytes of a buffer that always hold the text `node_text` gives for scalar token `t` of `src`, a text of format
@@ -324,51 +290,4 @@ text_room :: proc {
 	text_room_of,
 	text_room_in,
 	text_room_token,
-}
-
-// The bytes of scalar token `t` as written in `src`, and whether its text must be decoded rather than read raw.
-@(private = "file", require_results)
-key_raw_of :: #force_inline proc "contextless" (src: []u8, t: Node) -> (span: []u8, escaped: bool) {
-	if t.kind > .Plain {
-		return nil, false
-	}
-	escaped = text_decodes(t)
-	if t.n == 0 || (t.kind == .String && t.spelling & SPELLING_PLACED != 0) || src == nil || t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
-		return nil, escaped
-	}
-	return src[t.lo:][:t.n], escaped
-}
-
-// `key_raw_of` for node `at` of `doc`, nil for `NO_NODE` or an out-of-range index.
-@(private = "file", require_results)
-key_raw_in :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) -> (span: []u8, escaped: bool) #no_bounds_check {
-	if uint(at) >= uint(len(doc.nodes)) {
-		return nil, false
-	}
-	src, t := node_src(doc, doc.nodes[at])
-	if src == nil {
-		return nil, false
-	}
-	return key_raw_of(src, t)
-}
-
-// A scalar's bytes as written, of a document or of the text a record's key was read in.
-key_raw :: proc {
-	key_raw_of,
-	key_raw_in,
-}
-
-// Whether the text of scalar node `at` of `doc` is all ASCII, decoding it into `buf` when it holds an escape,
-// as `node_text` does. False for `ok` as `node_text` gives it (including `NO_NODE` or out-of-range `at`).
-@(require_results)
-text_is_ascii :: proc "contextless" (doc: ^Document, at: Node_Index, buf: []u8) -> (ascii, ok: bool) #no_bounds_check {
-	if uint(at) >= uint(len(doc.nodes)) {
-		return false, false
-	}
-	t := doc.nodes[at]
-	if u8(t.kind) - u8(Kind.String) <= 1 && t.spelling & SPELLING_ASCII != 0 {
-		return true, true
-	}
-	s := node_text_token(doc, t, buf) or_return
-	return kernel.ascii_prefix(transmute([]u8)s) == len(s), true
 }

@@ -74,7 +74,7 @@ parts_validate :: proc(src: []u8, parts: []Part, opts: tape.Options, data: rawpt
 		return nil, false
 	}
 	vj := Part_Job(Part_Validate_Walk){src = src, parts = parts, opts = opts, data = data, walk = walk}
-	fan_job(opts.runner, len(parts), &vj, proc(j: ^Part_Job(Part_Validate_Walk), k: int) {
+	tape.fan_job(opts.runner, len(parts), &vj, proc(j: ^Part_Job(Part_Validate_Walk), k: int) {
 		j.walk(j.src, j.parts, k, j.opts, j.data)
 	})
 	for p in parts {
@@ -104,12 +104,10 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 	}
 	// Each part's walk stores its nodes where a single walk would, after the nodes the parts before it plan. The nodes
 	// for the containers open at its seam go after the nodes of all parts.
-	max_nodes := min(u64(tape.NO_NODE) - 1, u64(max(int) / size_of(tape.Node)))
-	max_seams := u64(max(int) / size_of(tape.Node_Index))
 	node_limit := u64(tape.node_most(max(u64), opts))
 	levels_u, total_u, scratch_u, comments_u: u64
 	for p, k in parts {
-		if p.levels < 0 || p.comments < 0 {
+		if p.levels < 0 || p.comments < 0 || (k == 0 && len(p.opens) > 0) {
 			return {}, nil, false
 		}
 		levels_u += u64(p.levels) + 1
@@ -120,17 +118,17 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 			scratch_u += u64(len(p.opens)) + 1
 		}
 		comments_u += u64(p.comments)
-		if total_u > node_limit || scratch_u > max_seams || scratch_u > max_nodes || levels_u > u64(MAX_STACK) || comments_u > u64(MAX_FACTS) {
+		if total_u > node_limit || scratch_u > u64(MAX_NODES) || levels_u > u64(MAX_STACK) || comments_u > u64(MAX_FACTS) {
 			return {}, nil, false
 		}
 	}
-	if total_u + 1 + scratch_u > max_nodes {
+	if total_u + 1 + scratch_u > u64(MAX_NODES) {
 		return {}, nil, false
 	}
 	levels, total, scratch_n, comments := int(levels_u), int(total_u), int(scratch_u), int(comments_u)
 	scratch_local: hook.Memory_Budget
 	scratch := hook.scratch(opts, allocator, &scratch_local)
-	segs, serr := try_make(Segment, len(parts), scratch)
+	segs, serr := tape.alloc_slice(Segment, len(parts), scratch)
 	if serr != nil {
 		return {}, nil, false
 	}
@@ -140,13 +138,13 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 		}
 		delete(segs, scratch)
 	}
-	frames, ferr := try_make(u64, levels, scratch)
+	frames, ferr := tape.alloc_slice(u64, levels, scratch)
 	if ferr != nil {
 		return {}, nil, false
 	}
 	defer delete(frames, scratch)
 	room_len := total + 1 + scratch_n
-	room, rerr := try_make(tape.Node, room_len, allocator, zero = false)
+	room, rerr := tape.alloc_slice(tape.Node, room_len, allocator, zero = false)
 	if rerr != nil {
 		return {}, nil, false
 	}
@@ -154,14 +152,14 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 	defer if !joined {
 		delete(room, allocator)
 	}
-	facts, ferr2 := try_make(tape.Fact, comments, allocator, zero = false)
+	facts, ferr2 := tape.alloc_slice(tape.Fact, comments, allocator, zero = false)
 	if ferr2 != nil {
 		return {}, nil, false
 	}
 	defer if !joined {
 		delete(facts, allocator)
 	}
-	seams, serr2 := try_make(tape.Node_Index, scratch_n, scratch, zero = false)
+	seams, serr2 := tape.alloc_slice(tape.Node_Index, scratch_n, scratch, zero = false)
 	if serr2 != nil {
 		return {}, nil, false
 	}
@@ -183,7 +181,7 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 	}
 	j := Part_Job(Part_Walk){src = src, parts = parts, segs = segs, opts = opts, walk = walk, data = data, counting = opts.budget.steps != 0}
 	j.opts.budget.steps = 0
-	fan_job(opts.runner, len(parts), &j, proc(j: ^Part_Job(Part_Walk), k: int) {
+	tape.fan_job(opts.runner, len(parts), &j, proc(j: ^Part_Job(Part_Walk), k: int) {
 		s := &j.segs[k]
 		j.walk(j.src, j.parts, k, s, j.opts, j.data)
 		if j.counting {
@@ -221,9 +219,8 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 		}
 		return {}, p.err, true
 	}
-	jerr: runtime.Allocator_Error
-	doc, joined, jerr = segments_join(segs, room, facts, parts[len(parts) - 1].close, opts.runner, allocator, scratch)
-	if jerr != nil || !joined {
+	doc, joined = segments_join(segs, room, facts, parts[len(parts) - 1].close, opts.runner, allocator, scratch, opts.budget.memory != 0)
+	if !joined {
 		return {}, nil, false
 	}
 	for p in parts {
@@ -231,7 +228,7 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 			doc.flags += {.Tolerated}
 		}
 	}
-	if .Tag_Number in doc.present && docbuf.resolve_doc_wide_tags(&doc) != nil {
+	if .Tag_Number in doc.present && docbuf.resolve_wide_tags(doc.src, doc.format, doc.facts, &doc.ext, doc.allocator) != nil {
 		tape.destroy(&doc)
 		return {}, nil, false
 	}

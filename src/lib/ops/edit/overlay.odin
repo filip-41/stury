@@ -3,6 +3,7 @@ package edit
 import "base:runtime"
 import "core:container/handle_map"
 import "core:container/xar"
+import "core:mem"
 import "core:strings"
 import "stury:lib/core/tape"
 
@@ -61,12 +62,13 @@ Array_Insert :: struct {
 // Index space for `order`: slots `< n_base` address base items `0..<n_base`, and slots `>= n_base`
 // address `inserted_members[slot - n_base]` / `inserted_elems[slot - n_base]`.
 Container_Delta :: struct {
-	deleted_keys:     [dynamic]string,
-	inserted_members: [dynamic]Member_Insert,
-	renamed_members:  [dynamic]Member_Rename,
-	deleted_indices:  [dynamic]u32,
-	inserted_elems:   [dynamic]Array_Insert,
-	order:            [dynamic]u32,
+	deleted_keys:          [dynamic]string,
+	inserted_members:      [dynamic]Member_Insert,
+	renamed_members:       [dynamic]Member_Rename,
+	deleted_indices:       [dynamic]u32,
+	inserted_elems:        [dynamic]Array_Insert,
+	order:                 [dynamic]u32,
+	has_positional_insert: bool,
 }
 
 // A fact an edit sets or deletes, with one value for its kind's shape: the lines of a text, an attribute's name in
@@ -85,6 +87,7 @@ Fact_Override :: struct {
 // Self-referential pointer invariant: when `val_inline` is true, `val.text` / `val.raw` slices directly
 // into `inline_buf`. This is sound only because `Overlay.nodes` stores `Edit_Node`s in a `core:container/xar`
 // (address-stable across growth) and nodes are never relocated by value after `store_inline_bytes`.
+// `elems` and `members` share storage in a `#raw_union`; `val.kind` selects the active arm (`.Array` vs `.Object`).
 Edit_Node :: struct {
 	handle:                Handle,
 	base, base_ref:        tape.Node_Index,
@@ -93,8 +96,10 @@ Edit_Node :: struct {
 	val_inline, has_edits: bool,
 	val:                   Edit_Value,
 	inline_buf:            [16]u8,
-	elems:                 [dynamic]Handle,
-	members:               [dynamic]Object_Entry,
+	using _: struct #raw_union {
+		elems:   [dynamic]Handle,
+		members: [dynamic]Object_Entry,
+	},
 	delta:                 ^Container_Delta,
 	facts:                 [dynamic]Fact_Override,
 }
@@ -122,6 +127,9 @@ init :: proc(ov: ^Overlay, base: ^tape.Document, allocator := context.allocator,
 	if base.partial != nil || .Cut in base.flags {
 		return refuse(.Partial_Document, "cannot edit a partial document")
 	}
+	if allocator.procedure == nil || allocator.procedure == mem.nil_allocator_proc {
+		return .Out_Of_Memory
+	}
 	ov^ = {base = base, index = index, allocator = allocator, present = base.present}
 	ov.own_index.allocator = allocator
 	handle_map.dynamic_init(&ov.nodes, allocator)
@@ -144,7 +152,7 @@ destroy :: proc(ov: ^Overlay) {
 		return
 	}
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in dynamic_iter_next(&it) {
+	for n, _ in handle_map.dynamic_iterate(&it) {
 		free_edit_node(ov, n)
 	}
 	handle_map.dynamic_destroy(&ov.nodes)
@@ -159,16 +167,9 @@ base_reader :: #force_inline proc "contextless" (ov: ^Overlay) -> tape.Reader {
 	return {doc = ov.base, index = ov.index if ov.index != nil else &ov.own_index}
 }
 
-// Iterates live `Edit_Node`s stored in `Overlay.nodes`.
-dynamic_iter_next :: proc "contextless" (it: ^handle_map.Dynamic_Handle_Map_Iterator(handle_map.Dynamic_Handle_Map(Edit_Node, Handle))) -> (^Edit_Node, bool) {
-	for it.index < xar.len(it.m.items) {
-		p := xar.get_ptr_unsafe(&it.m.items, it.index)
-		it.index += 1
-		if p.handle.idx != 0 {
-			return p, true
-		}
-	}
-	return nil, false
+@(private, require_results)
+base_node_valid :: #force_inline proc "contextless" (ov: ^Overlay, bn: tape.Node_Index) -> bool {
+	return bn != tape.NO_NODE && uint(bn) < uint(len(ov.base.nodes))
 }
 
 // Returns the backing slot capacity count of `ov.nodes` for pre-sizing scratch buffers.
@@ -289,13 +290,19 @@ free_container_delta :: proc(ov: ^Overlay, d: ^Container_Delta) {
 
 @(private)
 reset_node_deltas :: proc(ov: ^Overlay, n: ^Edit_Node) {
+	kind := n.val.kind
 	free_edit_value(ov, &n.val, n.val_inline)
 	n.val_inline = false
-	clear(&n.elems)
-	for m in n.members {
-		delete(m.key, ov.allocator)
+	if kind == .Array {
+		delete(n.elems)
+		n.elems = {}
+	} else if kind == .Object {
+		for m in n.members {
+			delete(m.key, ov.allocator)
+		}
+		delete(n.members)
+		n.members = {}
 	}
-	clear(&n.members)
 	free_container_delta(ov, n.delta)
 	n.delta, n.base_ref = nil, tape.NO_NODE
 }
@@ -303,8 +310,6 @@ reset_node_deltas :: proc(ov: ^Overlay, n: ^Edit_Node) {
 @(private)
 free_edit_node :: proc(ov: ^Overlay, n: ^Edit_Node) {
 	reset_node_deltas(ov, n)
-	delete(n.elems)
-	delete(n.members)
 	for &f in n.facts {
 		free_fact_override(ov, &f)
 	}
@@ -373,11 +378,14 @@ link_children_parent :: proc "contextless" (ov: ^Overlay, parent: Handle, n: ^Ed
 			cn.parent = parent
 		}
 	}
-	for eh in n.elems {
-		set_p(ov, eh, parent)
-	}
-	for entry in n.members {
-		set_p(ov, entry.value, parent)
+	if n.val.kind == .Array {
+		for eh in n.elems {
+			set_p(ov, eh, parent)
+		}
+	} else if n.val.kind == .Object {
+		for entry in n.members {
+			set_p(ov, entry.value, parent)
+		}
 	}
 	if d := n.delta; d != nil {
 		for ins in d.inserted_members {
@@ -393,9 +401,6 @@ link_children_parent :: proc "contextless" (ov: ^Overlay, parent: Handle, n: ^Ed
 clone_children :: proc(ov: ^Overlay, val: Edit_Value) -> (elems: [dynamic]Handle, members: [dynamic]Object_Entry, err: runtime.Allocator_Error) {
 	if val.kind == .Array && len(val.elems) > 0 {
 		elems = make([dynamic]Handle, len(val.elems), ov.allocator) or_return
-		if len(elems) < len(val.elems) {
-			return nil, nil, .Out_Of_Memory
-		}
 		copy(elems[:], val.elems)
 	} else if val.kind == .Object && len(val.entries) > 0 {
 		defer if err != nil {
@@ -447,16 +452,22 @@ get_node_by_idx :: proc "contextless" (ov: ^Overlay, idx: u32) -> (^Edit_Node, b
 	return p, true
 }
 
+@(private = "file", require_results)
+add_base_node :: proc(ov: ^Overlay, base_node: tape.Node_Index, parent: Handle) -> (h: Handle, err: runtime.Allocator_Error) {
+	h = handle_map.dynamic_add(&ov.nodes, Edit_Node{base = base_node, base_ref = tape.NO_NODE, parent = parent, state = .Ancestor}) or_return
+	if _, merr := map_insert(&ov.by_base, base_node, h); merr != nil {
+		handle_map.dynamic_remove(&ov.nodes, h)
+		return NO_HANDLE, merr
+	}
+	return h, nil
+}
+
 @(require_results)
 ensure_root :: proc(ov: ^Overlay) -> (res: Handle, err: Error) {
 	if ov.root != NO_HANDLE {
 		return ov.root, nil
 	}
-	h := handle_map.dynamic_add(&ov.nodes, Edit_Node{base = tape.ROOT, base_ref = tape.NO_NODE, state = .Ancestor}) or_return
-	if _, merr := map_insert(&ov.by_base, tape.ROOT, h); merr != nil {
-		handle_map.dynamic_remove(&ov.nodes, h)
-		return NO_HANDLE, merr
-	}
+	h := add_base_node(ov, tape.ROOT, NO_HANDLE) or_return
 	ov.root = h
 	return h, nil
 }
@@ -472,8 +483,8 @@ ensure_parents :: proc(ov: ^Overlay) -> (err: runtime.Allocator_Error) {
 
 @(require_results)
 handle_for_base :: proc(ov: ^Overlay, base_node: tape.Node_Index, parent := NO_HANDLE) -> (res: Handle, err: Error) {
-	if base_node == tape.NO_NODE || uint(base_node) >= uint(len(ov.base.nodes)) {
-		return NO_HANDLE, refuse(.Bad_Handle, "base node out of range", base_node)
+	if !base_node_valid(ov, base_node) {
+		return NO_HANDLE, refuse(.Bad_Handle, "base node out of range")
 	}
 	if h, ok := ov.by_base[base_node]; ok {
 		if parent != NO_HANDLE && base_node != tape.ROOT {
@@ -489,11 +500,7 @@ handle_for_base :: proc(ov: ^Overlay, base_node: tape.Node_Index, parent := NO_H
 	if base_node == tape.ROOT {
 		return ensure_root(ov)
 	}
-	h := handle_map.dynamic_add(&ov.nodes, Edit_Node{base = base_node, base_ref = tape.NO_NODE, parent = parent, state = .Ancestor}) or_return
-	if _, merr := map_insert(&ov.by_base, base_node, h); merr != nil {
-		handle_map.dynamic_remove(&ov.nodes, h)
-		return NO_HANDLE, merr
-	}
+	h := add_base_node(ov, base_node, parent) or_return
 	if parent == NO_HANDLE {
 		ov.unlinked_parents = true
 	}
@@ -509,7 +516,7 @@ ensure_linked :: proc(ov: ^Overlay) -> runtime.Allocator_Error {
 	unlinked := make([dynamic]Handle, 0, 16, ov.allocator) or_return
 	defer delete(unlinked)
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in dynamic_iter_next(&it) {
+	for n, _ in handle_map.dynamic_iterate(&it) {
 		if n.base != tape.NO_NODE && n.base != tape.ROOT && n.parent == NO_HANDLE {
 			append(&unlinked, n.handle) or_return
 		}
@@ -535,11 +542,7 @@ ensure_linked :: proc(ov: ^Overlay) -> runtime.Allocator_Error {
 			}
 		}
 		#reverse for anc in chain {
-			ah := handle_map.dynamic_add(&ov.nodes, Edit_Node{base = anc, base_ref = tape.NO_NODE, parent = parent_h, state = .Ancestor}) or_return
-			if _, merr := map_insert(&ov.by_base, anc, ah); merr != nil {
-				handle_map.dynamic_remove(&ov.nodes, ah)
-				return merr
-			}
+			ah := add_base_node(ov, anc, parent_h) or_return
 			if anc == tape.ROOT {
 				ov.root = ah
 			}

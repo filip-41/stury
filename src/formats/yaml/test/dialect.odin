@@ -560,7 +560,7 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 	ov: yaml.Overlay
 	testing.expect_value(t, yaml.edit_init(&ov, &ed_doc), nil)
 	defer yaml.edit_destroy(&ov)
-	_, serr_ed := edit.set_path(&ov, {tape.Name("val")}, edit.val_raw("456"))
+	_, serr_ed := edit.set_path(&ov, {tape.Name("val")}, edit.Edit_Value{kind = .Raw, text = "456"})
 	testing.expect_value(t, serr_ed, nil)
 
 	new_doc, cres, cerr_ed := yaml.commit_document(&ov, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Failsafe}}, context.allocator)
@@ -580,7 +580,7 @@ dialect_check_unmarshal_write_marshal_and_edit :: proc(t: ^testing.T) {
 	jov: yaml.Overlay
 	testing.expect_value(t, yaml.edit_init(&jov, &jbase), nil)
 	defer yaml.edit_destroy(&jov)
-	_, jserr := edit.set_path(&jov, {tape.Name("n")}, edit.val_raw("!!int 0x10"))
+	_, jserr := edit.set_path(&jov, {tape.Name("n")}, edit.Edit_Value{kind = .Raw, text = "!!int 0x10"})
 	testing.expect_value(t, jserr, nil)
 	_, jcerr := yaml.commit(&jov, .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Json}}, context.allocator)
 	testing.expect(t, jcerr != nil)

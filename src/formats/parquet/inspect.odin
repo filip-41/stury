@@ -712,14 +712,13 @@ format_hex_bytes :: proc(ctx: ^Inspect_Ctx, raw: []u8) -> (out: string, err: tap
 	}
 	nbytes := 2 + len(raw) * 2
 	charge_inspect_mem(ctx, u64(nbytes)) or_return
-	hex := "0123456789abcdef"
 	buf, aerr := make([]u8, nbytes, ctx.allocator)
 	if aerr != nil { return "", aerr }
 	buf[0] = '0'
 	buf[1] = 'x'
 	for b, i in raw {
-		buf[2 + i * 2] = hex[b >> 4]
-		buf[2 + i * 2 + 1] = hex[b & 0x0F]
+		buf[2 + i * 2] = spell.HEX_LOWER[b >> 4]
+		buf[2 + i * 2 + 1] = spell.HEX_LOWER[b & 0x0F]
 	}
 	return string(buf), nil
 }

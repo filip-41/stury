@@ -2,6 +2,8 @@ package bstury
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/kernel"
+import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 
 // `.bstury` canonical wire layout: container header, multi-document directory, stream descriptors,
@@ -9,61 +11,51 @@ import "stury:lib/core/tape"
 
 @(private) MAGIC :: "BSTURY\r\n"
 @(private) MAGIC_SIZE :: 8
-@(private) WIRE_VERSION :: u16(1)
+@(private) WIRE_VERSION :: u16(2)
 
 @(private) FILE_HEADER_SIZE :: 64
 @(private) DOC_DIR_ENTRY_SIZE :: 16
 @(private) DOC_HEADER_SIZE :: 64
 @(private) STREAM_ENTRY_SIZE :: 24
 
-// File header flags.
-@(private) FILE_FLAG_ZSTD  :: u16(1 << 0)
-@(private) FILE_FLAGS_KNOWN :: FILE_FLAG_ZSTD
-
 // Per-document semantic flags (`Doc_Header.doc_flags`).
-@(private) DOC_FLAG_TABULAR                 :: u32(1 << 0)
-@(private) DOC_FLAG_HAS_FACTS               :: u32(1 << 1)
-@(private) DOC_FLAG_DATES                   :: u32(1 << 2)
-@(private) DOC_FLAG_TEMPLATES               :: u32(1 << 3)
-@(private) DOC_FLAG_STOPPED                 :: u32(1 << 4)
-@(private) DOC_FLAG_TOLERATED               :: u32(1 << 5)
-@(private) DOC_FLAG_CUT                     :: u32(1 << 6)
-@(private) DOC_FLAG_DROPPED                 :: u32(1 << 7)
-@(private) DOC_FLAG_FORMULAS                :: u32(1 << 8)
-@(private) DOC_FLAG_MISSING_CACHED_FORMULAS :: u32(1 << 9)
-@(private) DOC_FLAG_MERGED_CELLS            :: u32(1 << 10)
-@(private) DOC_FLAG_STYLED_CELLS            :: u32(1 << 11)
-@(private) DOC_FLAG_HIDDEN_CONTENT          :: u32(1 << 12)
-@(private) DOC_FLAG_TABLES                  :: u32(1 << 13)
-@(private) DOC_FLAG_DEFINED_NAMES           :: u32(1 << 14)
-@(private) DOC_FLAG_AUTO_FILTER             :: u32(1 << 15)
-@(private) DOC_FLAG_NAMESPACED              :: u32(1 << 16)
-@(private) DOC_FLAG_FOLD_CSS                :: u32(1 << 17)
-@(private) DOC_FLAG_EXT_TAGS                :: u32(1 << 18)
-@(private) DOC_FLAG_PLAIN_EXPRS             :: u32(1 << 19)
-@(private) DOC_FLAGS_KNOWN                  :: u32((1 << 20) - 1)
+@(private) DOC_FLAG_DATES                   :: u32(1 << 0)
+@(private) DOC_FLAG_TEMPLATES               :: u32(1 << 1)
+@(private) DOC_FLAG_STOPPED                 :: u32(1 << 2)
+@(private) DOC_FLAG_TOLERATED               :: u32(1 << 3)
+@(private) DOC_FLAG_CUT                     :: u32(1 << 4)
+@(private) DOC_FLAG_DROPPED                 :: u32(1 << 5)
+@(private) DOC_FLAG_FORMULAS                :: u32(1 << 6)
+@(private) DOC_FLAG_MISSING_CACHED_FORMULAS :: u32(1 << 7)
+@(private) DOC_FLAG_MERGED_CELLS            :: u32(1 << 8)
+@(private) DOC_FLAG_STYLED_CELLS            :: u32(1 << 9)
+@(private) DOC_FLAG_HIDDEN_CONTENT          :: u32(1 << 10)
+@(private) DOC_FLAG_TABLES                  :: u32(1 << 11)
+@(private) DOC_FLAG_DEFINED_NAMES           :: u32(1 << 12)
+@(private) DOC_FLAG_AUTO_FILTER             :: u32(1 << 13)
+@(private) DOC_FLAG_NAMESPACED              :: u32(1 << 14)
+@(private) DOC_FLAG_FOLD_CSS                :: u32(1 << 15)
+@(private) DOC_FLAG_EXT_TAGS                :: u32(1 << 16)
+@(private) DOC_FLAG_PLAIN_EXPRS             :: u32(1 << 17)
+@(private) DOC_FLAGS_KNOWN                  :: u32((1 << 18) - 1)
 
 // Stream kinds inside one Document Block.
 @(private)
 Stream_Kind :: enum u8 {
-	Dict       = 1,  // string/key dictionary: [entry_count:u32][varint lens][utf8 bytes]
-	Strings    = 2,  // contiguous UTF-8 non-dict strings & NUM_TEXT decimals
-	Bytes      = 3,  // contiguous raw binary payloads for `.Bytes` nodes
-	Nums       = 4,  // contiguous little-endian binary numbers (4 B / 8 B)
-	Tree       = 5,  // compact preorder structural/value bytecode
-	Tabular    = 6,  // columnar table block (columns + typed arrays/dicts/bitmaps)
-	Facts      = 7,  // delta-node-encoded facts + contiguous UTF-8 fact text slab
-	Markup_Ns  = 8,  // XML namespace scopes
-	Sheet      = 9,  // optional spreadsheet `Sheet_Map` + raw ZIP archive
-	Raw_Source   = 10, // optional verbatim original source bytes
-	Origin       = 11, // 24-byte `tape.Origin` `{byte, line, col}`
-	Tabular_Meta = 12, // 8-byte `Dsv_Options` + `dups` for tree-encoded tabular docs (ragged/no_header)
+	Dict         = 1,  // string/key dictionary: [entry_count:u32][varint lens][utf8 bytes]
+	Strings      = 2,  // contiguous UTF-8 non-dict strings & NUM_TEXT decimals
+	Bytes        = 3,  // contiguous raw binary payloads for `.Bytes` nodes
+	Nums         = 4,  // contiguous little-endian binary numbers (4 B / 8 B)
+	Tree         = 5,  // compact preorder structural/value bytecode
+	Tabular      = 6,  // columnar table block (columns + typed arrays/dicts/bitmaps)
+	Facts        = 7,  // delta-node-encoded facts + contiguous UTF-8 fact text slab
+	Markup_Ns    = 8,  // XML namespace scopes
+	Sheet        = 9,  // optional spreadsheet `Sheet_Map` + raw ZIP archive
+	Origin       = 10, // 24-byte `tape.Origin` `{byte, line, col}`
+	Tabular_Meta = 11, // 8-byte `Dsv_Options` + `dups` for tree-encoded tabular docs (ragged/no_header)
 }
 
 @(private) STREAM_KIND_MAX :: u8(Stream_Kind.Tabular_Meta)
-
-// Minimum payload size for zstd compression to be attempted. Tiny metadata streams stay raw.
-@(private) ZSTD_MIN_BYTES :: 256
 
 // --- Tree Bytecode Opcodes ------------------------------------------------------------------------------
 //
@@ -184,10 +176,21 @@ ierr :: #force_inline proc "contextless" (kind: Error_Kind, detail := "", at: u6
 	return Error{kind = kind, at = at, detail = detail}
 }
 
+@(private)
+limit_err :: #force_inline proc "contextless" (budget: tape.Budget_Kind, detail := "", at: u64 = 0) -> Error {
+	return Error{kind = .Limit, budget = budget, at = at, detail = detail}
+}
+
 // Rounds `n` up to a multiple of 8 (safe for all sizes <= max(u64) - 7).
 @(private)
 pad8 :: #force_inline proc "contextless" (n: u64) -> u64 {
 	return (n + 7) & ~u64(7)
+}
+
+// Verifies that cutting a sequentially sliced, already-validated UTF-8 stream `s` at `at` does not split a codepoint.
+@(private)
+utf8_boundary_ok :: #force_inline proc "contextless" (s: []u8, at: u64, end: u64) -> bool #no_bounds_check {
+	return at == end || (s[int(at)] & 0xC0) != 0x80
 }
 
 // Platform-safe maximum slice lengths preventing `int` multiplication overflow on 32-bit Wasm.
@@ -222,14 +225,14 @@ get_u32 :: #force_inline proc "contextless" (b: []u8, at: int) -> u32 #no_bounds
 
 @(private)
 get_u64 :: #force_inline proc "contextless" (b: []u8, at: int) -> u64 #no_bounds_check {
-	return u64(intrinsics.unaligned_load((^u64le)(raw_data(b)[at:])))
+	return kernel.load8(raw_data(b)[at:])
 }
 
 @(private)
 append_u16 :: #force_inline proc(dst: ^[dynamic]u8, v: u16) -> bool #no_bounds_check {
 	l := len(dst)
 	if cap(dst^) - l < 2 {
-		if !buf_grow(dst, 2) { return false }
+		if docbuf.grow_for(dst, 2) != nil { return false }
 	}
 	intrinsics.unaligned_store((^u16le)(raw_data(dst^)[l:]), u16le(v))
 	(^runtime.Raw_Dynamic_Array)(dst).len = l + 2
@@ -240,7 +243,7 @@ append_u16 :: #force_inline proc(dst: ^[dynamic]u8, v: u16) -> bool #no_bounds_c
 append_u32 :: #force_inline proc(dst: ^[dynamic]u8, v: u32) -> bool #no_bounds_check {
 	l := len(dst)
 	if cap(dst^) - l < 4 {
-		if !buf_grow(dst, 4) { return false }
+		if docbuf.grow_for(dst, 4) != nil { return false }
 	}
 	intrinsics.unaligned_store((^u32le)(raw_data(dst^)[l:]), u32le(v))
 	(^runtime.Raw_Dynamic_Array)(dst).len = l + 4
@@ -251,7 +254,7 @@ append_u32 :: #force_inline proc(dst: ^[dynamic]u8, v: u32) -> bool #no_bounds_c
 append_u64 :: #force_inline proc(dst: ^[dynamic]u8, v: u64) -> bool #no_bounds_check {
 	l := len(dst)
 	if cap(dst^) - l < 8 {
-		if !buf_grow(dst, 8) { return false }
+		if docbuf.grow_for(dst, 8) != nil { return false }
 	}
 	intrinsics.unaligned_store((^u64le)(raw_data(dst^)[l:]), u64le(v))
 	(^runtime.Raw_Dynamic_Array)(dst).len = l + 8
@@ -262,7 +265,7 @@ append_u64 :: #force_inline proc(dst: ^[dynamic]u8, v: u64) -> bool #no_bounds_c
 append_byte :: #force_inline proc(dst: ^[dynamic]u8, b: u8) -> bool #no_bounds_check {
 	l := len(dst)
 	if intrinsics.expect(l == cap(dst^), false) {
-		if !buf_grow(dst, 1) { return false }
+		if docbuf.grow_for(dst, 1) != nil { return false }
 	}
 	raw_data(dst^)[l] = b
 	(^runtime.Raw_Dynamic_Array)(dst).len = l + 1
@@ -273,44 +276,13 @@ append_byte :: #force_inline proc(dst: ^[dynamic]u8, b: u8) -> bool #no_bounds_c
 append_two_bytes :: #force_inline proc(dst: ^[dynamic]u8, b0, b1: u8) -> bool #no_bounds_check {
 	l := len(dst)
 	if intrinsics.expect(cap(dst^) - l < 2, false) {
-		if !buf_grow(dst, 2) { return false }
+		if docbuf.grow_for(dst, 2) != nil { return false }
 	}
 	p := raw_data(dst^)[l:]
 	p[0] = b0
 	p[1] = b1
 	(^runtime.Raw_Dynamic_Array)(dst).len = l + 2
 	return true
-}
-
-@(private)
-copy_short :: #force_inline proc "contextless" (d, s: [^]u8, n: int) #no_bounds_check {
-	if n <= 32 {
-		if n >= 16 {
-			intrinsics.unaligned_store((^u64)(d), intrinsics.unaligned_load((^u64)(s)))
-			intrinsics.unaligned_store((^u64)(d[8:]), intrinsics.unaligned_load((^u64)(s[8:])))
-			intrinsics.unaligned_store((^u64)(d[n - 16:]), intrinsics.unaligned_load((^u64)(s[n - 16:])))
-			intrinsics.unaligned_store((^u64)(d[n - 8:]), intrinsics.unaligned_load((^u64)(s[n - 8:])))
-		} else if n >= 8 {
-			intrinsics.unaligned_store((^u64)(d), intrinsics.unaligned_load((^u64)(s)))
-			intrinsics.unaligned_store((^u64)(d[n - 8:]), intrinsics.unaligned_load((^u64)(s[n - 8:])))
-		} else if n >= 4 {
-			intrinsics.unaligned_store((^u32)(d), intrinsics.unaligned_load((^u32)(s)))
-			intrinsics.unaligned_store((^u32)(d[n - 4:]), intrinsics.unaligned_load((^u32)(s[n - 4:])))
-		} else {
-			d[0] = s[0]
-			d[n >> 1] = s[n >> 1]
-			d[n - 1] = s[n - 1]
-		}
-	} else {
-		off := 0
-		for off + 16 <= n {
-			intrinsics.unaligned_store((^u64)(d[off:]), intrinsics.unaligned_load((^u64)(s[off:])))
-			intrinsics.unaligned_store((^u64)(d[off + 8:]), intrinsics.unaligned_load((^u64)(s[off + 8:])))
-			off += 16
-		}
-		intrinsics.unaligned_store((^u64)(d[n - 16:]), intrinsics.unaligned_load((^u64)(s[n - 16:])))
-		intrinsics.unaligned_store((^u64)(d[n - 8:]), intrinsics.unaligned_load((^u64)(s[n - 8:])))
-	}
 }
 
 @(private)
@@ -321,12 +293,12 @@ append_slice :: #force_inline proc(dst: ^[dynamic]u8, raw: []u8) -> bool #no_bou
 	}
 	l := len(dst)
 	if intrinsics.expect(cap(dst^) - l < n, false) {
-		if !buf_grow(dst, n) { return false }
+		if docbuf.grow_for(dst, n) != nil { return false }
 	}
 	d := raw_data(dst^)[l:]
 	s := raw_data(raw)
 	if intrinsics.expect(n <= 96, true) {
-		copy_short(d, s, n)
+		kernel.copy_short(d, s, n)
 	} else {
 		intrinsics.mem_copy_non_overlapping(d, s, n)
 	}
@@ -338,80 +310,51 @@ append_slice :: #force_inline proc(dst: ^[dynamic]u8, raw: []u8) -> bool #no_bou
 append_uvarint :: #force_inline proc(dst: ^[dynamic]u8, val: u64) -> bool #no_bounds_check {
 	l := len(dst)
 	if intrinsics.expect(cap(dst^) - l < 10, false) {
-		if !buf_grow(dst, 10) { return false }
+		if docbuf.grow_for(dst, 10) != nil { return false }
 	}
-	p := raw_data(dst^)[l:]
-	v := val
-	if intrinsics.expect(v < 0x80, true) {
-		p[0] = u8(v)
-		(^runtime.Raw_Dynamic_Array)(dst).len = l + 1
-		return true
-	}
-	i := 0
-	for v >= 0x80 {
-		p[i] = u8(v) | 0x80
-		v >>= 7
-		i += 1
-	}
-	p[i] = u8(v)
-	(^runtime.Raw_Dynamic_Array)(dst).len = l + i + 1
+	(^runtime.Raw_Dynamic_Array)(dst).len = l + kernel.write_uvarint_raw(raw_data(dst^)[l:], val)
 	return true
 }
 
 @(private)
-read_uvarint :: #force_inline proc "contextless" (b: []u8, pos: ^int) -> (val: u64, ok: bool) #no_bounds_check {
-	p := pos^
-	if intrinsics.expect(p >= len(b), false) {
-		return 0, false
-	}
-	first := b[p]
-	if intrinsics.expect(first < 0x80, true) {
-		pos^ = p + 1
-		return u64(first), true
-	}
-	return read_uvarint_slow(b, pos)
+read_uvarint :: #force_inline proc "contextless" (b: []u8, pos: ^int) -> (u64, bool) {
+	return kernel.read_uvarint(b, pos)
 }
 
-@(private = "file", cold)
-read_uvarint_slow :: #force_no_inline proc "contextless" (b: []u8, pos: ^int) -> (val: u64, ok: bool) #no_bounds_check {
-	p := pos^
-	n := len(b)
-	shift := u32(0)
-	for i in 0 ..< 10 {
-		if p >= n {
-			return 0, false
-		}
-		c := b[p]
-		p += 1
-		if i == 9 && c > 1 {
-			return 0, false // u64 overflow
-		}
-		val |= u64(c & 0x7F) << shift
-		if c < 0x80 {
-			pos^ = p
-			return val, true
-		}
-		shift += 7
-	}
-	return 0, false
+@(private)
+emit_var_slice :: #force_inline proc(ops, data: ^[dynamic]u8, op: u8, raw: []u8) -> bool #no_bounds_check {
+	return append_byte(ops, op) && append_uvarint(ops, u64(len(raw))) && append_slice(data, raw)
 }
 
-@(private, cold)
-buf_grow :: #force_no_inline proc(dst: ^[dynamic]u8, extra: int) -> bool {
-	if extra <= 0 || cap(dst^) - len(dst^) >= extra {
-		return true
+@(private)
+emit_str_len_or_var :: #force_inline proc(ops, strings: ^[dynamic]u8, raw: []u8) -> bool #no_bounds_check {
+	n := len(raw)
+	if n == 0 {
+		return append_byte(ops, OP_VAL_STR_EMPTY)
 	}
-	if extra > max(int) - len(dst^) {
-		return false
+	if n <= 32 {
+		return append_byte(ops, OP_VAL_STR_LEN_LO + u8(n - 1)) && append_slice(strings, raw)
 	}
-	want := max(len(dst^) + extra, 64)
-	if cap(dst^) <= max(int) / 2 {
-		want = max(want, 2 * cap(dst^))
+	return emit_var_slice(ops, strings, OP_VAL_STR_VAR, raw)
+}
+
+@(private)
+pack_dsv_flags :: #force_inline proc "contextless" (opts: tape.Dsv_Options) -> (f: u8) {
+	if opts.no_header { f |= 1 << 0 }
+	if opts.infer     { f |= 1 << 1 }
+	if opts.crlf      { f |= 1 << 2 }
+	return
+}
+
+@(private)
+unpack_dsv_flags :: #force_inline proc "contextless" (delim, comment, flags: u8) -> tape.Dsv_Options {
+	return tape.Dsv_Options {
+		delimiter = delim,
+		comment   = comment,
+		no_header = flags & (1 << 0) != 0,
+		infer     = flags & (1 << 1) != 0,
+		crlf      = flags & (1 << 2) != 0,
 	}
-	if err := non_zero_reserve(dst, want); err != nil {
-		return false
-	}
-	return cap(dst^) >= want && raw_data(dst^) != nil
 }
 
 @(private)

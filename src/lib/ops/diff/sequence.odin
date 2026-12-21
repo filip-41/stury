@@ -61,11 +61,13 @@ Sequence :: struct {
 @(private)
 Hash_Bucket :: struct {
 	hash:    u64,
-	first_x: int,
-	first_y: int,
-	count_x: int,
-	count_y: int,
+	first_x: i32,
+	first_y: i32,
+	count_x: i32,
+	count_y: i32,
 }
+
+#assert(size_of(Hash_Bucket) == 24)
 
 @(private = "file")
 Hist_Scratch :: struct {
@@ -129,6 +131,33 @@ Gumtree_Scratch :: struct {
 	hist:        Hist_Scratch,
 }
 
+@(private = "file")
+seq_can_align :: #force_inline proc "contextless" (d: ^Differ, nx, ny: int, is_large: bool) -> (go, empty_ok: bool) {
+	if d.work <= 0 || ((!is_large || d.explicit_max_edits) && abs(nx - ny) > d.opts.max_edits) {
+		return false, false
+	}
+	if nx == 0 || ny == 0 {
+		return false, true
+	}
+	return true, false
+}
+
+@(private = "file")
+sparse_cap_of :: #force_inline proc "contextless" (d: ^Differ) -> int {
+	return min(d.opts.max_edits, SPARSE_MYERS_CAP) if d.explicit_max_edits else SPARSE_MYERS_CAP
+}
+
+@(private = "file")
+sparse_bail :: #force_inline proc "contextless" (d: ^Differ) -> (stop: bool, err: Error) {
+	if d.scratch_gate.refused {
+		return true, .Out_Of_Memory
+	}
+	if d.too_deep || d.work <= 0 || (d.explicit_max_edits && d.opts.max_edits <= SPARSE_MYERS_CAP) {
+		return true, nil
+	}
+	return false, nil
+}
+
 // Fast structural array edit mask for `diff_documents` (`for_patch == false`).
 // Runs direct Myers over `rem`/`add` (zero allocations for `F <= 64`, 2 bool slices for sparse `F > 64`),
 // falling back to `sequence_align` with Patience/Histogram + GumTree 3 recovery only on dense `F > 64`.
@@ -140,14 +169,8 @@ sequence_edits :: proc(
 	rem_buf, add_buf: []bool,
 ) -> (removed, added: []bool, seq: Sequence_Align, has_seq, ok: bool, err: Error) #no_bounds_check {
 	is_large := len(xs) > HIGH_FANOUT_CUTOFF || len(ys) > HIGH_FANOUT_CUTOFF
-	if d.work <= 0 {
-		return nil, nil, {}, false, false, nil
-	}
-	if (!is_large || d.explicit_max_edits) && abs(len(xs) - len(ys)) > d.opts.max_edits {
-		return nil, nil, {}, false, false, nil
-	}
-	if len(xs) == 0 || len(ys) == 0 {
-		return nil, nil, {}, false, true, nil
+	if go, empty_ok := seq_can_align(d, len(xs), len(ys), is_large); !go {
+		return nil, nil, {}, false, empty_ok, nil
 	}
 
 	if !is_large {
@@ -162,22 +185,21 @@ sequence_edits :: proc(
 		return nil, nil, {}, false, false, nil
 	}
 
-	sparse_cap := min(d.opts.max_edits, SPARSE_MYERS_CAP) if d.explicit_max_edits else SPARSE_MYERS_CAP
+	skip_sparse := false
+	sparse_cap := sparse_cap_of(d)
 	if abs(len(xs) - len(ys)) <= sparse_cap {
 		rem := make([]bool, len(xs), d.scratch) or_return
 		add := make([]bool, len(ys), d.scratch) or_return
 		if myers_edits(d, xs, ys, nil, nil, rem, add, sparse_cap, depth + 1) {
 			return rem, add, {}, false, true, nil
 		}
-		if d.scratch_gate.refused {
-			return nil, nil, {}, false, false, .Out_Of_Memory
+		if stop, berr := sparse_bail(d); stop {
+			return nil, nil, {}, false, false, berr
 		}
-		if d.too_deep || d.work <= 0 || (d.explicit_max_edits && d.opts.max_edits <= SPARSE_MYERS_CAP) {
-			return nil, nil, {}, false, false, nil
-		}
+		skip_sparse = true
 	}
 
-	seq, ok = sequence_align(d, xs, ys, depth, for_patch = false) or_return
+	seq, ok = sequence_align(d, xs, ys, depth, for_patch = false, skip_sparse = skip_sparse) or_return
 	return nil, nil, seq, true, ok, nil
 }
 
@@ -188,16 +210,11 @@ sequence_align :: proc(
 	xs, ys: []tape.Node_Index,
 	depth: int,
 	for_patch: bool,
+	skip_sparse := false,
 ) -> (res: Sequence_Align, ok: bool, err: Error) {
 	is_large := len(xs) > HIGH_FANOUT_CUTOFF || len(ys) > HIGH_FANOUT_CUTOFF
-	if d.work <= 0 {
-		return {}, false, nil
-	}
-	if (!is_large || d.explicit_max_edits) && abs(len(xs) - len(ys)) > d.opts.max_edits {
-		return {}, false, nil
-	}
-	if len(xs) == 0 || len(ys) == 0 {
-		return {}, true, nil
+	if go, empty_ok := seq_can_align(d, len(xs), len(ys), is_large); !go {
+		return {}, empty_ok, nil
 	}
 
 	res.pair_y = make([]int, len(xs), d.scratch) or_return
@@ -217,10 +234,16 @@ sequence_align :: proc(
 	h0, h1 := d.hashes[0], d.hashes[1]
 	#no_bounds_check {
 		for x, i in xs {
+			if d.too_deep || d.scratch_gate.refused {
+				break
+			}
 			h := h0[x]
 			hx[i] = h if h != 0 else hash_node(d, 0, x, depth + 1)
 		}
 		for y, j in ys {
+			if d.too_deep || d.scratch_gate.refused {
+				break
+			}
 			h := h1[y]
 			hy[j] = h if h != 0 else hash_node(d, 1, y, depth + 1)
 		}
@@ -270,23 +293,18 @@ sequence_align :: proc(
 	}
 
 	ran_sparse := false
-	if x0 < x1 && y0 < y1 {
+	if x0 == x1 || y0 == y1 {
+		ran_sparse = true
+	} else if !skip_sparse {
 		nx, ny := x1 - x0, y1 - y0
-		sparse_cap := min(d.opts.max_edits, SPARSE_MYERS_CAP) if d.explicit_max_edits else SPARSE_MYERS_CAP
+		sparse_cap := sparse_cap_of(d)
 		if abs(nx - ny) <= sparse_cap {
 			if myers_subspan(d, xs, ys, hx, hy, &res, x0, x1, y0, y1, sparse_cap, depth + 1) {
 				ran_sparse = true
-			} else {
-				if d.scratch_gate.refused {
-					return {}, false, .Out_Of_Memory
-				}
-				if d.too_deep || d.work <= 0 || (d.explicit_max_edits && d.opts.max_edits <= SPARSE_MYERS_CAP) {
-					return {}, false, nil
-				}
+			} else if stop, berr := sparse_bail(d); stop {
+				return {}, false, berr
 			}
 		}
-	} else {
-		ran_sparse = true
 	}
 
 	gt: Gumtree_Scratch
@@ -406,8 +424,7 @@ myers_edits :: proc(
 	eff_cap := min(edit_cap, SPARSE_MYERS_CAP)
 	room := (min(nx + ny, eff_cap) + 1) / 2 + 1
 	stride := 2 * room + 1
-	f_buf: [2 * SPARSE_MYERS_CAP + 4]int = ---
-	b_buf: [2 * SPARSE_MYERS_CAP + 4]int = ---
+	f_buf, b_buf: [SPARSE_MYERS_CAP + 4]int = ---, ---
 	s := Sequence {
 		d        = d,
 		xs       = xs,
@@ -417,11 +434,11 @@ myers_edits :: proc(
 		forward  = f_buf[:stride],
 		backward = b_buf[:stride],
 		from     = room,
-		edit_cap = edit_cap,
+		edit_cap = eff_cap,
 		depth    = depth,
 	}
 
-	stack: [64]Span_Task = ---
+	stack: [16]Span_Task = ---
 	sp := 1
 	stack[0] = {x0 = 0, x1 = nx, y0 = 0, y1 = ny}
 	for sp > 0 {
@@ -631,6 +648,9 @@ histogram_align :: proc(
 ) -> (ok: bool, err: Error) #no_bounds_check {
 	nx_tot := len(xs) if ix == nil else len(ix)
 	ny_tot := len(ys) if iy == nil else len(iy)
+	if nx_tot > int(max(i32)) || ny_tot > int(max(i32)) {
+		return false, nil
+	}
 	if nx_tot > len(hs.next_x) {
 		resize(&hs.next_x, nx_tot) or_return
 	}
@@ -720,18 +740,12 @@ histogram_align :: proc(
 		mask := u64(cap_b - 1)
 		clear(&hs.used_slots)
 
-		Hist_Ctx :: struct {
-			xs: []tape.Node_Index,
-		}
-		get_hist_x :: proc(ctx: rawptr, head_idx: int) -> Val #no_bounds_check {
-			return val_node((^Hist_Ctx)(ctx).xs[head_idx])
-		}
-		hctx := Hist_Ctx{xs = xs}
+		xs_ptr := rawptr(raw_data(xs))
 
 		for p := sx1 - 1; p >= sx0; p -= 1 {
 			h := hx[p]
-			node_a := val_node(xs[p]) if exact_eq else Val{}
-			slot, found := hash_bucket_probe(d, hs.buckets[:cap_b], mask, h, exact_eq, 0, 0, node_a, depth, get_hist_x, &hctx) or_return
+			node_a := val_node(xs[map_idx(ix, p)]) if exact_eq else Val{}
+			slot, found := hash_bucket_probe(d, hs.buckets[:cap_b], mask, h, exact_eq, 0, node_a, depth, get_node_val, xs_ptr) or_return
 			if slot < 0 {
 				if d.too_deep || d.work <= 0 {
 					return false, nil
@@ -748,14 +762,14 @@ histogram_align :: proc(
 			hs.y_slot[q] = -1
 			h := hy[q]
 			node_b := val_node(ys[map_idx(iy, q)]) if exact_eq else Val{}
-			slot, found := hash_bucket_probe(d, hs.buckets[:cap_b], mask, h, exact_eq, 0, 1, node_b, depth, get_hist_x, &hctx) or_return
+			slot, found := hash_bucket_probe(d, hs.buckets[:cap_b], mask, h, exact_eq, 1, node_b, depth, get_node_val, xs_ptr) or_return
 			if d.too_deep || d.work <= 0 {
 				return false, nil
 			}
 			if found {
 				b := &hs.buckets[slot]
-				hs.next_y[q] = b.first_y
-				b.first_y = q
+				hs.next_y[q] = int(b.first_y)
+				b.first_y = i32(q)
 				b.count_y += 1
 				hs.y_slot[q] = slot
 			}
@@ -770,7 +784,7 @@ histogram_align :: proc(
 			}
 			b := &hs.buckets[sl]
 			if b.count_x == 1 && b.count_y == 1 {
-				append(&hs.cand_p, b.first_x) or_return
+				append(&hs.cand_p, int(b.first_x)) or_return
 				append(&hs.cand_q, q) or_return
 			}
 		}
@@ -804,7 +818,7 @@ histogram_align :: proc(
 				continue
 			}
 			under := max(b.count_x, b.count_y) <= HISTOGRAM_CAP
-			score := b.count_x + b.count_y
+			score := int(b.count_x) + int(b.count_y)
 			if (under && !best_under_cap) || (under == best_under_cap && score < best_score) {
 				best_slot = sl
 				best_score = score
@@ -840,15 +854,15 @@ histogram_align :: proc(
 			}
 		}
 		if i64(bb.count_x) * i64(bb.count_y) <= 256 {
-			for ip := bb.first_x; ip >= 0; ip = hs.next_x[ip] {
-				for jq := bb.first_y; jq >= 0; jq = hs.next_y[jq] {
+			for ip := int(bb.first_x); ip >= 0; ip = hs.next_x[ip] {
+				for jq := int(bb.first_y); jq >= 0; jq = hs.next_y[jq] {
 					extend_hist_run(d, xs, ys, hx, hy, ix, iy, ip, jq, sx0, sx1, sy0, sy1, depth, exact_eq, &best_len, &best_p0, &best_p1, &best_q0, &best_q1)
 				}
 			}
 		} else {
 			px_arr, py_arr: [16]int
-			nx_samp := sample_chain(hs.next_x[:], bb.first_x, bb.count_x, px_arr[:])
-			ny_samp := sample_chain(hs.next_y[:], bb.first_y, bb.count_y, py_arr[:])
+			nx_samp := sample_chain(hs.next_x[:], int(bb.first_x), int(bb.count_x), px_arr[:])
+			ny_samp := sample_chain(hs.next_y[:], int(bb.first_y), int(bb.count_y), py_arr[:])
 			for a in 0 ..< nx_samp {
 				for b in 0 ..< ny_samp {
 					extend_hist_run(d, xs, ys, hx, hy, ix, iy, px_arr[a], py_arr[b], sx0, sx1, sy0, sy1, depth, exact_eq, &best_len, &best_p0, &best_p1, &best_q0, &best_q1)
@@ -905,6 +919,11 @@ sample_chain :: proc "contextless" (next: []int, first, count: int, out: []int) 
 	return n
 }
 
+@(private = "file")
+get_node_val :: proc(ctx: rawptr, i: int) -> Val #no_bounds_check {
+	return val_node(([^]tape.Node_Index)(ctx)[i])
+}
+
 // Shared open-addressed hash table lookup helper.
 // When `exact_eq` is true, verifies `vals_equal_exact`; when false, matches by hash alone.
 @(private)
@@ -914,7 +933,7 @@ hash_bucket_probe :: proc(
 	mask: u64,
 	h: u64,
 	exact_eq: bool,
-	$SA, $SB: int,
+	$SB: int,
 	node_b: Val,
 	depth: int,
 	get_a: proc(ctx: rawptr, head_idx: int) -> Val,
@@ -931,8 +950,8 @@ hash_bucket_probe :: proc(
 		if b.count_x == 0 {
 			return slot, false, nil
 		}
-		if b.hash == h {
-			if !exact_eq || vals_equal_exact(d, get_a(ctx, b.first_x), node_b, depth, SA, SB) {
+		if b.hash == h && b.first_x >= 0 {
+			if !exact_eq || vals_equal_exact(d, get_a(ctx, int(b.first_x)), node_b, depth, 0, SB) {
 				return slot, true, nil
 			}
 			if d.scratch_gate.refused {
@@ -961,11 +980,11 @@ hash_bucket_insert :: #force_inline proc "contextless" (
 ) #no_bounds_check {
 	b := &buckets[slot]
 	if !found {
-		b^ = {hash = h, first_x = idx, first_y = -1, count_x = 1}
+		b^ = {hash = h, first_x = i32(idx), first_y = -1, count_x = 1}
 		next_x[idx] = -1
 	} else {
-		next_x[idx] = b.first_x
-		b.first_x = idx
+		next_x[idx] = int(b.first_x)
+		b.first_x = i32(idx)
 		b.count_x += 1
 	}
 }
@@ -990,7 +1009,7 @@ match_exact_moves :: proc(
 			unmatched_y += 1
 		}
 	}
-	if unmatched_x == 0 || unmatched_y == 0 {
+	if unmatched_x == 0 || unmatched_y == 0 || len(xs) > int(max(i32)) || len(ys) > int(max(i32)) {
 		return nil
 	}
 
@@ -998,16 +1017,13 @@ match_exact_moves :: proc(
 	buckets := make([]Hash_Bucket, cap_b, d.scratch) or_return
 	next_x := make([]int, len(xs), d.scratch) or_return
 	mask := u64(cap_b - 1)
-	get_x_val :: proc(ctx: rawptr, i: int) -> Val #no_bounds_check {
-		return val_node(([^]tape.Node_Index)(ctx)[i])
-	}
 	xs_ptr := rawptr(raw_data(xs))
 
 	for i := len(xs) - 1; i >= 0; i -= 1 {
 		if res.pair_y[i] >= 0 {
 			continue
 		}
-		slot, found := hash_bucket_probe(d, buckets, mask, hx[i], true, 0, 0, val_node(xs[i]), depth, get_x_val, xs_ptr) or_return
+		slot, found := hash_bucket_probe(d, buckets, mask, hx[i], true, 0, val_node(xs[i]), depth, get_node_val, xs_ptr) or_return
 		if slot < 0 || d.too_deep || d.work <= 0 {
 			continue
 		}
@@ -1018,15 +1034,15 @@ match_exact_moves :: proc(
 		if res.pair_x[j] >= 0 {
 			continue
 		}
-		slot, found := hash_bucket_probe(d, buckets, mask, hy[j], true, 0, 1, val_node(ys[j]), depth, get_x_val, xs_ptr) or_return
+		slot, found := hash_bucket_probe(d, buckets, mask, hy[j], true, 1, val_node(ys[j]), depth, get_node_val, xs_ptr) or_return
 		if d.too_deep || d.work <= 0 {
 			return nil
 		}
 		if found {
 			b := &buckets[slot]
 			if b.first_x >= 0 {
-				i := b.first_x
-				b.first_x = next_x[i]
+				i := int(b.first_x)
+				b.first_x = i32(next_x[i])
 				res.move_src[i] = j
 				res.move_dst[j] = i
 			}
@@ -1148,7 +1164,7 @@ recover_gap :: proc(
 				if pass == 0 {
 					recover_lcss(d, xs, ys, rem_x[lo_p:p], rem_y[lo_q:q], depth, res, gt) or_return
 				} else {
-					recover_unique_type(d, xs, ys, rem_x[lo_p:p], rem_y[lo_q:q], res)
+					recover_unique_type(d, xs, ys, rem_x[lo_p:p], rem_y[lo_q:q], res, &gt.hist) or_return
 				}
 				if d.scratch_gate.refused || d.too_deep || d.work <= 0 {
 					return nil
@@ -1448,6 +1464,10 @@ struct_hash :: proc(d: ^Differ, side: int, node: tape.Node_Index) -> u64 #no_bou
 	dups := tape.Duplicates.First if (is_obj && grouped) else tape.Duplicates.Default
 	count := 0
 	for count < LCSE_CHILD_CAP {
+		if d.work <= 0 {
+			break
+		}
+		d.work -= 1
 		kn, vn, np := tape.next_child(d.readers[side], &c, dups)
 		if np != .Found {
 			break
@@ -1487,12 +1507,18 @@ recover_lcss :: proc(
 		resize(&gt.sh_y, ny) or_return
 	}
 	for xi, p in rem_x {
+		if d.work <= 0 {
+			return nil
+		}
 		gt.sh_x[p] = struct_hash(d, 0, xs[xi])
 		if d.scratch_gate.refused {
 			return .Out_Of_Memory
 		}
 	}
 	for yj, q in rem_y {
+		if d.work <= 0 {
+			return nil
+		}
 		gt.sh_y[q] = struct_hash(d, 1, ys[yj])
 		if d.scratch_gate.refused {
 			return .Out_Of_Memory
@@ -1502,14 +1528,15 @@ recover_lcss :: proc(
 	return nil
 }
 
-// `uniqueType`: matches elements whose `Class` occurs once in `rem_x` and once in `rem_y`, preserving order via stack LIS.
-@(private = "file")
+// `uniqueType`: matches elements whose `Class` occurs once in `rem_x` and once in `rem_y`, preserving order via `lis_indices`.
+@(private = "file", require_results)
 recover_unique_type :: proc(
 	d: ^Differ,
 	xs, ys: []tape.Node_Index,
 	rem_x, rem_y: []int,
 	res: ^Sequence_Align,
-) #no_bounds_check {
+	hs: ^Hist_Scratch,
+) -> Error #no_bounds_check {
 	cnt_x, cnt_y: [Class]int
 	idx_x: [Class]int
 	for xi, p in rem_x {
@@ -1522,43 +1549,24 @@ recover_unique_type :: proc(
 		cnt_y[cls] += 1
 	}
 
-	cand_p, cand_q: [len(Class)]int = ---, ---
-	n := 0
+	clear(&hs.cand_p)
+	clear(&hs.cand_q)
 	for yj, q in rem_y {
 		cls := class_of(d.docs[1], ys[yj])
 		if cnt_x[cls] == 1 && cnt_y[cls] == 1 {
-			cand_p[n] = idx_x[cls]
-			cand_q[n] = q
-			n += 1
+			append(&hs.cand_p, idx_x[cls]) or_return
+			append(&hs.cand_q, q) or_return
 		}
 	}
-	if n == 0 {
-		return
+	if len(hs.cand_p) == 0 {
+		return nil
 	}
-	// Stack Patience LIS over at most `len(Class) == 7` candidates.
-	tails, prev_k: [len(Class)]int = ---, ---
-	t_len := 0
-	for k in 0 ..< n {
-		v := cand_p[k]
-		lo, hi := 0, t_len
-		for lo < hi {
-			mid := lo + (hi - lo) / 2
-			if cand_p[tails[mid]] < v {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		prev_k[k] = tails[lo - 1] if lo > 0 else -1
-		tails[lo] = k
-		if lo == t_len {
-			t_len += 1
-		}
-	}
-	for cur := tails[t_len - 1]; cur >= 0; cur = prev_k[cur] {
-		xi, yj := rem_x[cand_p[cur]], rem_y[cand_q[cur]]
+	lis_indices(hs.cand_p[:], &hs.tails, &hs.prev_k, &hs.out_k) or_return
+	for k in hs.out_k {
+		xi, yj := rem_x[hs.cand_p[k]], rem_y[hs.cand_q[k]]
 		res.pair_y[xi] = yj
 		res.pair_x[yj] = xi
 		res.exact[yj] = false
 	}
+	return nil
 }

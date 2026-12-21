@@ -297,7 +297,7 @@ chunks_join_and_faults_have_messages :: proc(t: ^testing.T) {
 	testing.expect_value(t, tape.error_message(buf[:], err, src, cbor.as(.Cbor)), "byte 3: Text string is not UTF-8 byte 0x80")
 	testing.expect_value(t, tape.error_message(buf[:], cbor.validate(testkit.hex("ff"), .Cbor), testkit.hex("ff"), cbor.as(.Cbor)), "byte 0: Break outside an indefinite item")
 	testing.expect_value(t, tape.error_message(buf[:], tape.Exceeded{at = 3, kind = .Depth}, testkit.hex("0a 0a 61 80"), cbor.as(.Deterministic)), "byte 3: Exceeds the depth limit")
-	testing.expect_value(t, tape.error_message(buf[:], err, src), "1:4: Text string is not UTF-8 byte 0x80")
+	testing.expect_value(t, tape.error_message(buf[:], err, src), "1:3: Text string is not UTF-8 byte 0x80")
 }
 
 // The depth limit is judged before a head's shortest form and its count, and a key that repeats its predecessor is a

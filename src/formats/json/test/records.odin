@@ -333,9 +333,10 @@ records_read_the_root_objects_members :: proc(t: ^testing.T) {
 			at = v + len(m.value)
 		}
 		check :: proc(t: ^testing.T, what: string, c: Case, rec: tape.Record, i: int, spans: [][2]u64, m: Member) {
-			raw, escaped := tape.key_raw(transmute([]u8)c.src, rec.key)
+			in_src := rec.key.lo <= u64(len(c.src)) && u64(rec.key.n) <= u64(len(c.src)) - rec.key.lo
+			raw := c.src[rec.key.lo:][:rec.key.n] if in_src else ""
 			testing.expectf(t, rec.lo == spans[i][0] && rec.hi == spans[i][1] && rec.err == nil, "%q %s %d: %v, want %v", c.src, what, i, rec, spans[i])
-			testing.expectf(t, rec.key.role == .Key && string(raw) == m.key && escaped == m.escaped, "%q %s %d key: %q %v, want %q %v", c.src, what, i, raw, escaped, m.key, m.escaped)
+			testing.expectf(t, rec.key.role == .Key && raw == m.key && tape.text_decodes(rec.key) == m.escaped, "%q %s %d key: %q %v, want %q %v", c.src, what, i, raw, tape.text_decodes(rec.key), m.key, m.escaped)
 		}
 		r := json.records_open(src, .Members, c.spec)
 		defer tape.destroy_records(&r)

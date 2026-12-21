@@ -65,7 +65,7 @@ json_fast_emit :: proc(user: rawptr, ov: ^Overlay, doc: ^tape.Document, splices:
 	sorted_bases, has_prev := true, false
 	prev_base := tape.Node_Index(0)
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in edit.dynamic_iter_next(&it) {
+	for n, _ in handle_map.dynamic_iterate(&it) {
 		if n.state == .Replaced && n.has_edits && n.base != tape.NO_NODE && doc.nodes[n.base].role == .Value {
 			if has_prev && n.base < prev_base {
 				sorted_bases = false
@@ -163,7 +163,7 @@ is_eol_at :: proc "contextless" (src: []u8, p: u64, spec: Spec) -> bool {
 @(private)
 append_block_comment :: proc(b: ^[dynamic]u8, body: string, padded: bool, node: tape.Node_Index = tape.NO_NODE) -> Edit_Error {
 	if bytes.index(transmute([]u8)body, transmute([]u8)string("*/")) >= 0 {
-		return edit.refuse(.Fact_No_Place, "block comment body cannot contain */", node)
+		return edit.refuse(.Fact_No_Place, "block comment body cannot contain */")
 	}
 	append(b, "/*") or_return
 	if padded && len(body) > 0 {
@@ -274,7 +274,7 @@ compose_json_walk :: proc(cx: ^Json_Compose_Cx, root: Handle) -> Edit_Error {
 		if n.base != tape.NO_NODE && cx.doc.nodes[n.base].kind == .Object && json_has_edited_duplicate_key(cx, n) {
 			c_lo, c_hi, cok := edit.node_byte_span(cx.doc, n.base)
 			if !cx.opts.reflow || !cok {
-				return edit.refuse(.Layout_Reflow_Needed, "editing a duplicated object key requires reflow", n.base, c_lo)
+				return edit.refuse(.Layout_Reflow_Needed, "editing a duplicated object key requires reflow", c_lo)
 			}
 			emit_json_reflow(cx, h, n, n.base, c_lo, c_hi) or_return
 			continue
@@ -351,7 +351,7 @@ emit_json_replace :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node) -
 	}
 	lo, hi, ok := edit.node_byte_span(cx.doc, n.base)
 	if !ok {
-		return edit.refuse(.Bad_Handle, "cannot locate base node span", n.base)
+		return edit.refuse(.Bad_Handle, "cannot locate base node span")
 	}
 	has_foot := false
 	foot_override: edit.Fact_Override

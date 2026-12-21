@@ -607,7 +607,7 @@ facade_unified_destroy_overlay_helpers_and_emit_types :: proc(t: ^testing.T) {
 	_, e2 := edit.set_path(&ov, {tape.Name("b")}, edit.val_bool(true))
 	_, e3 := edit.set_path(&ov, {tape.Name("c")}, edit.val_int(42))
 	_, e4 := edit.set_path(&ov, {tape.Name("d")}, edit.val_float(1.5))
-	_, e5 := edit.set_path(&ov, {tape.Name("e")}, edit.val_raw("[1,2]"))
+	_, e5 := edit.set_path(&ov, {tape.Name("e")}, edit.Edit_Value{kind = .Raw, text = "[1,2]"})
 	_, e6 := edit.set_path(&ov, {tape.Name("f")}, edit.val_array())
 	_, e7 := edit.set_path(&ov, {tape.Name("g")}, edit.val_object())
 	e8 := edit.del_path(&ov, {tape.Name("drop")})

@@ -85,7 +85,7 @@ set_writes_content_and_keeps_tags :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	expect_edited(t, SRC, "<div id=a>\n  <p class=x>new &amp; <b>more</b></p>\n  <br>\n  <script>if (a < b && c) go()</script>\n</div>", proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		hp := edit.handle_for_base(ov, at_node(d, "div", "p")) or_return
-		edit.set(ov, hp, edit.val_raw("new &amp; <b>more</b>")) or_return
+		edit.set(ov, hp, edit.Edit_Value{kind = .Raw, text = "new &amp; <b>more</b>"}) or_return
 		hs := edit.handle_for_base(ov, at_node(d, "div", "script")) or_return
 		return edit.set(ov, hs, edit.val_string("if (a < b && c) go()"))
 	})

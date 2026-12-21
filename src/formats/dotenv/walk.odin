@@ -44,12 +44,15 @@ BACKTICK_QUOTE_STOP: [256]bool = {
 }
 
 @(private = "file")
-bare_hits16 :: #force_inline proc "contextless" (v: config.V16) -> bool {
+V16 :: #simd[16]u8
+
+@(private = "file")
+bare_hits16 :: #force_inline proc "contextless" (v: V16) -> bool {
 	when !kernel.NO_SIMD {
-		hi := simd.lanes_ge(v, config.V16(0x80))
-		ctrl := simd.lanes_lt(v, config.V16(0x20))
-		hash := simd.lanes_eq(v, config.V16('#'))
-		del := simd.lanes_eq(v, config.V16(0x7F))
+		hi := simd.lanes_ge(v, V16(0x80))
+		ctrl := simd.lanes_lt(v, V16(0x20))
+		hash := simd.lanes_eq(v, V16('#'))
+		del := simd.lanes_eq(v, V16(0x7F))
 		return kernel.any_lane16(simd.bit_or(simd.bit_or(hi, ctrl), simd.bit_or(hash, del)))
 	} else {
 		_ = v
@@ -59,7 +62,7 @@ bare_hits16 :: #force_inline proc "contextless" (v: config.V16) -> bool {
 
 @(private = "file")
 bare_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
-	return (w & config.SWAR_HIGH) != 0 || config.swar_has_less(w, 0x20) || config.swar_has_byte(w, '#') || config.swar_has_byte(w, 0x7F)
+	return (w & kernel.SWAR_HIGH) != 0 || kernel.swar_has_less(w, 0x20) || kernel.swar_has_byte(w, '#') || kernel.swar_has_byte(w, 0x7F)
 }
 
 @(private = "file", require_results)
@@ -68,11 +71,11 @@ clean_bare_ascii :: #force_inline proc "contextless" (b: []u8) -> int {
 }
 
 @(private = "file")
-lit_hits16 :: #force_inline proc "contextless" (v: config.V16, $Q: u8) -> bool {
+lit_hits16 :: #force_inline proc "contextless" (v: V16, $Q: u8) -> bool {
 	when !kernel.NO_SIMD {
-		hi := simd.lanes_ge(v, config.V16(0x80))
-		q := simd.lanes_eq(v, config.V16(Q))
-		del := simd.lanes_eq(v, config.V16(0x7F))
+		hi := simd.lanes_ge(v, V16(0x80))
+		q := simd.lanes_eq(v, V16(Q))
+		del := simd.lanes_eq(v, V16(0x7F))
 		return kernel.any_lane16(simd.bit_or(simd.bit_or(hi, q), del))
 	} else {
 		_ = v
@@ -81,17 +84,17 @@ lit_hits16 :: #force_inline proc "contextless" (v: config.V16, $Q: u8) -> bool {
 }
 
 @(private = "file")
-single_hits16 :: #force_inline proc "contextless" (v: config.V16) -> bool { return lit_hits16(v, '\'') }
+single_hits16 :: #force_inline proc "contextless" (v: V16) -> bool { return lit_hits16(v, '\'') }
 @(private = "file")
 single_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
-	return (w & config.SWAR_HIGH) != 0 || config.swar_has_byte(w, '\'') || config.swar_has_byte(w, 0x7F)
+	return (w & kernel.SWAR_HIGH) != 0 || kernel.swar_has_byte(w, '\'') || kernel.swar_has_byte(w, 0x7F)
 }
 
 @(private = "file")
-backtick_hits16 :: #force_inline proc "contextless" (v: config.V16) -> bool { return lit_hits16(v, '`') }
+backtick_hits16 :: #force_inline proc "contextless" (v: V16) -> bool { return lit_hits16(v, '`') }
 @(private = "file")
 backtick_hits8 :: #force_inline proc "contextless" (w: u64) -> bool {
-	return (w & config.SWAR_HIGH) != 0 || config.swar_has_byte(w, '`') || config.swar_has_byte(w, 0x7F)
+	return (w & kernel.SWAR_HIGH) != 0 || kernel.swar_has_byte(w, '`') || kernel.swar_has_byte(w, 0x7F)
 }
 
 @(private = "file", require_results)
@@ -146,27 +149,14 @@ Scanned_Value :: struct {
 @(private, require_results)
 scan_comment :: #force_inline proc "contextless" (src: []u8, hash_pos: int, allow_invalid_utf8: bool) -> (end: int, tolerated: bool, v: Verdict) #no_bounds_check {
 	if !allow_invalid_utf8 {
-		e, bad_at, truncated, ok := config.scan_comment_line(src, hash_pos + 1, false)
+		e, bad_at, truncated, _, ok := config.scan_comment_line(src, hash_pos + 1, false)
 		if !ok {
 			return e, false, bad(len(src) if truncated else bad_at, .Truncated if truncated else .Bad_Char, .Cut_Utf8 if truncated else .Invalid_Utf8)
 		}
 		return e, false, 0
 	}
-	p := hash_pos + 1
-	base := raw_data(src)
-	end_p := base[len(src):]
-	for p < len(src) {
-		p += config.clean_line_ascii(src[p:])
-		if p >= len(src) || src[p] == '\n' || src[p] == '\r' {
-			return p, tolerated, 0
-		}
-		q, st := kernel.utf8_step(base[p:], end_p)
-		if st != .Ok {
-			tolerated = true
-		}
-		p = intrinsics.ptr_sub(q, base)
-	}
-	return p, tolerated, 0
+	e, _, _, tol, _ := config.scan_comment_line(src, hash_pos + 1, true)
+	return e, tol, 0
 }
 
 // Checks trailing characters after a closing quote at `after_quote`: allows optional hws and an optional `# inline comment`,

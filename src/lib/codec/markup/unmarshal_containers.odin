@@ -11,13 +11,37 @@ import "stury:lib/ops/typed"
 
 @(private)
 fill_doc_struct :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_Struct, stack: ^[dynamic]Doc_Frame) -> tape.Error {
-	if info.soa_kind != .None || .raw_union in info.flags { return tape.Bad_Option{"type"} }
-	v, ok := group_pick(cx, fr)
-	release_group(cx, fr)
+	if !typed.is_plain_struct(info) { return tape.Bad_Option{"type"} }
+	v, ok := group_take(cx, fr)
 	if !ok { return nil }
 	sp := get_struct_plan(cx, fr.ti, info) or_return
 	_, err := fill_struct_node(cx, fr, sp, v, stack)
 	return err
+}
+
+@(private = "file", cold)
+check_refuse_dups :: #force_no_inline proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, v: tape.Node_Index) -> tape.Error {
+	for b in cx.buckets {
+		fp := &sp.fields[b.field_idx]
+		if .List in fp.flags { continue }
+		if b.count > 1 {
+			fr.path_idx = push_path_node(cx, fr.path_idx, tape.Step(tape.Name(b.name)))
+			return tape.Fault{at = b.dup_lo, rules = cx.cfg.rules, kind = .Duplicate_Key}
+		}
+		if .Attribute in cx.doc.present {
+			for af in tape.facts_of(cx.doc, v) {
+				if af.kind != .Attribute { continue }
+				kt, _ := tape.attribute(cx.doc, af)
+				aname := string(cx.doc.src[kt.lo:][:kt.n]) if (!tape.text_decodes(kt) && .Held not_in cx.doc.flags) else (read_key_slow(cx, &kt) or_return)
+				if len(aname) == 0 && cx.bad_text { return bad_text_err() }
+				if aname == b.name {
+					fr.path_idx = push_path_node(cx, fr.path_idx, tape.Step(tape.Name(b.name)))
+					return tape.Fault{at = b.dup_lo, rules = cx.cfg.rules, kind = .Duplicate_Key}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 @(private = "file")
@@ -88,6 +112,7 @@ fill_struct_node :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, v: tape.
 		}
 		vtok := nodes[val]
 		if fi < 0 {
+			if cx.bad_text { return false, bad_text_err() }
 			if cx.read.refuse_unknown { return false, doc_refuse(cx, fr, ktok.lo, .Unknown_Field, tape.Step(tape.Name(path_token_name(cx, ktok)))) }
 			k = val + (tape.Node_Index(vtok.n) if vtok.kind >= .Array else 1)
 			continue
@@ -119,7 +144,7 @@ fill_struct_node :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, v: tape.
 		if bi < 0 {
 			bi = i32(len(cx.buckets))
 			bmap[fi] = bi
-			append(&cx.buckets, Field_Bucket{field_idx = fi, first = val, name = fp.name}) or_return
+			append(&cx.buckets, Field_Bucket{field_idx = fi, first = val, dup_lo = ktok.lo, name = fp.name}) or_return
 		}
 		b := &cx.buckets[bi]
 		if b.count == 1 { b.dup_lo = ktok.lo }
@@ -137,11 +162,7 @@ fill_struct_node :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, v: tape.
 	}
 	if !bmap_init { return false, nil }
 	if cx.opts.dups == .Refuse {
-		for b in cx.buckets {
-			if b.count > 1 && .List not_in sp.fields[b.field_idx].flags {
-				return false, tape.Fault{at = b.dup_lo, rules = cx.cfg.rules, kind = .Duplicate_Key}
-			}
-		}
+		check_refuse_dups(cx, fr, sp, v) or_return
 	}
 	if len(cx.occs) == 0 { return false, nil }
 	if len(cx.buckets) == 1 {
@@ -243,6 +264,7 @@ fill_attr_field :: #force_inline proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_P
 fill_attr_slow :: #force_no_inline proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, af: ^tape.Fact, seen: ^Seen_Fields) -> tape.Error {
 	kt, vt := tape.attribute(cx.doc, af^)
 	aname := string(cx.doc.src[kt.lo:][:kt.n]) if (!tape.text_decodes(kt) && .Held not_in cx.doc.flags) else (read_key_slow(cx, &kt) or_return)
+	if len(aname) == 0 && cx.bad_text { return bad_text_err() }
 	if fi := plan_find_field(sp, aname); fi >= 0 {
 		return fill_attr_field(cx, fr, sp, fi, vt, seen)
 	}
@@ -281,6 +303,7 @@ fill_struct_attributes :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, v:
 					vt := tape.Token{lo = af.lo + u64(p + 2), n = u32(n - p - 3), kind = .String}
 					fill_attr_field(cx, fr, sp, fi, vt, seen) or_return
 				} else if cx.read.refuse_unknown && af.marks & cx.cfg.ignore_attr_marks == {} {
+					hint^ = h
 					return has_attr, doc_refuse(cx, fr, af.lo, .Unknown_Field, tape.Step(tape.Name(aname)))
 				}
 				continue
@@ -307,12 +330,7 @@ fill_attr_value :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: rawpt
 		}
 		if ptr, is_p := base.variant.(^runtime.Type_Info_Pointer); is_p && ptr.elem != nil {
 			if !seen_type_add(seen[:], &nseen, base) { return tape.Bad_Option{"type"} }
-			p := (^rawptr)(cur_dst)^
-			if p == nil {
-				bytes := alloc_tracked(cx, ptr.elem.size, ptr.elem.align) or_return
-				p = raw_data(bytes)
-				(^rawptr)(cur_dst)^ = p
-			}
+			p := ensure_pointer(cx, cur_dst, ptr.elem) or_return
 			cur_dst, cur_ti = p, ptr.elem
 			continue
 		}
@@ -327,6 +345,7 @@ collect_list_elems :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame) -> (elems: []tape.Node_I
 	if fr.in_group {
 		if fr.group_len == 0 { return nil, -1, nil }
 		if fr.group_len == 1 {
+			// Returned `(&fr.val_node)[:1]` alias is consumed synchronously before `fr` exits.
 			if cx.doc.nodes[fr.val_node].kind == .Array { arr_node = fr.val_node } else { return ([^]tape.Node_Index)(&fr.val_node)[:1], -1, nil }
 		} else {
 			return cx.group_pool[fr.group_lo:][:fr.group_len], -1, nil
@@ -378,7 +397,7 @@ push_list_frames :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, elems: []tape.Node_Index, 
 		return nil
 	}
 	if sinfo, is_struct := runtime.type_info_base(elem_ti).variant.(^runtime.Type_Info_Struct); is_struct && elem_ti.id != typed.Raw && elem_ti.id != time.Time {
-		if sinfo.soa_kind != .None || .raw_union in sinfo.flags { return tape.Bad_Option{"type"} }
+		if !typed.is_plain_struct(sinfo) { return tape.Bad_Option{"type"} }
 		if cx.opts.dups != .Last && cx.opts.dups != .Refuse {
 			sp := get_struct_plan(cx, elem_ti, sinfo) or_return
 			if .Flat in sp.flags {
@@ -405,32 +424,30 @@ push_list_frames :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, elems: []tape.Node_Index, 
 }
 
 @(private)
-fill_dynamic_array :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_Dynamic_Array, stack: ^[dynamic]Doc_Frame) -> tape.Error {
-	if info.elem_size == 0 { return tape.Bad_Option{"type"} }
+fill_alloc_list :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, elem: ^runtime.Type_Info, elem_size: int, is_dyn: bool, stack: ^[dynamic]Doc_Frame) -> tape.Error {
+	if elem_size == 0 { return tape.Bad_Option{"type"} }
 	elems, pool_restore := collect_list_elems(cx, fr) or_return
 	defer if pool_restore >= 0 { (^runtime.Raw_Dynamic_Array)(&cx.group_pool).len = pool_restore } else { release_group(cx, fr) }
-	raw := (^runtime.Raw_Dynamic_Array)(fr.dst)
-	old_alloc := raw.allocator
-	if raw.allocator.procedure == nil { raw.allocator = cx.caller }
-	if len(elems) == 0 { raw.len = 0; return nil }
-	bytes := alloc_elem_bytes(cx, len(elems), info.elem_size, info.elem.align) or_return
-	if raw.data != nil {
-		append(&cx.deferred_frees, Deferred_Free{ptr = raw.data, size = raw.cap * info.elem_size, alloc = old_alloc if old_alloc.procedure != nil else cx.caller}) or_return
+	data: rawptr
+	if is_dyn {
+		raw := (^runtime.Raw_Dynamic_Array)(fr.dst)
+		old_alloc := raw.allocator
+		if raw.allocator.procedure == nil { raw.allocator = cx.caller }
+		if len(elems) == 0 { raw.len = 0; return nil }
+		bytes := alloc_elem_bytes(cx, len(elems), elem_size, elem.align) or_return
+		if raw.data != nil {
+			append(&cx.deferred_frees, Deferred_Free{ptr = raw.data, size = raw.cap * elem_size, alloc = old_alloc if old_alloc.procedure != nil else cx.caller}) or_return
+		}
+		raw.data, raw.len, raw.cap, raw.allocator = raw_data(bytes), len(elems), len(elems), cx.caller
+		data = raw.data
+	} else {
+		raw := (^runtime.Raw_Slice)(fr.dst)
+		if len(elems) == 0 { raw^ = {}; return nil }
+		bytes := alloc_elem_bytes(cx, len(elems), elem_size, elem.align) or_return
+		raw.data, raw.len = raw_data(bytes), len(elems)
+		data = raw.data
 	}
-	raw.data, raw.len, raw.cap = raw_data(bytes), len(elems), len(elems)
-	return push_list_frames(cx, fr, elems, raw.data, info.elem_size, info.elem, stack)
-}
-
-@(private)
-fill_slice :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_Slice, stack: ^[dynamic]Doc_Frame) -> tape.Error {
-	if info.elem_size == 0 { return tape.Bad_Option{"type"} }
-	elems, pool_restore := collect_list_elems(cx, fr) or_return
-	defer if pool_restore >= 0 { (^runtime.Raw_Dynamic_Array)(&cx.group_pool).len = pool_restore } else { release_group(cx, fr) }
-	raw := (^runtime.Raw_Slice)(fr.dst)
-	if len(elems) == 0 { raw^ = {}; return nil }
-	bytes := alloc_elem_bytes(cx, len(elems), info.elem_size, info.elem.align) or_return
-	raw.data, raw.len = raw_data(bytes), len(elems)
-	return push_list_frames(cx, fr, elems, raw.data, info.elem_size, info.elem, stack)
+	return push_list_frames(cx, fr, elems, data, elem_size, elem, stack)
 }
 @(private)
 fill_fixed_array :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, elem_ti: ^runtime.Type_Info, elem_size, count: int, stack: ^[dynamic]Doc_Frame) -> tape.Error {
@@ -447,8 +464,7 @@ fill_fixed_array :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, elem_ti: ^runtime.Type_Inf
 
 @(private)
 fill_doc_map :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_Map, stack: ^[dynamic]Doc_Frame) -> tape.Error {
-	v, ok := group_pick(cx, fr)
-	release_group(cx, fr)
+	v, ok := group_take(cx, fr)
 	if !ok { return nil }
 	node := cx.doc.nodes[v]
 	if node.kind == .Null { return nil }
@@ -456,18 +472,29 @@ fill_doc_map :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_Map, 
 	if runtime.type_info_base(info.key).id != string { return tape.Bad_Option{"map"} }
 
 	Map_Entry :: struct { key_tok: tape.Token, key_str: string, first: tape.Node_Index, count, lo: u32, dup_lo: u64, cpath: int, owned_tmp: bool }
-	occs := make([dynamic]Member_Occ, 0, 8, cx.tmp) or_return
-	defer delete(occs)
+	clear(&cx.occs)
 	entries := make([dynamic]Map_Entry, 0, 8, cx.tmp) or_return
 	defer { for e in entries { if e.owned_tmp { delete(e.key_str, cx.tmp) } }; delete(entries) }
+	idx_map: map[string]int
+	defer delete(idx_map)
 
-	nodes, src, held := cx.doc.nodes, cx.doc.src, .Held in cx.doc.flags
+	nodes := cx.doc.nodes
 	for k, end := v + 1, tape.node_after(cx.doc, v); k < end; {
 		val := k + 1
 		ktok := nodes[k]
-		kname, in_buf := read_stable_or_buf_key(cx, &ktok, src, held) or_return
+		kname, in_buf := read_stable_or_buf_key(cx, &ktok) or_return
 		ei := -1
-		for &e, idx in entries { if e.key_str == kname { ei = idx; break } }
+		if len(entries) >= 8 {
+			if len(idx_map) == 0 {
+				idx_map = make(map[string]int, 16, cx.tmp) or_return
+				for &e, idx in entries {
+					if _, merr := map_insert(&idx_map, e.key_str, idx); merr != nil { return merr }
+				}
+			}
+			if found_i, has := idx_map[kname]; has { ei = found_i }
+		} else {
+			for &e, idx in entries { if e.key_str == kname { ei = idx; break } }
+		}
 		if ei < 0 {
 			stored, owned := kname, false
 			if in_buf && len(kname) > 0 {
@@ -480,46 +507,51 @@ fill_doc_map :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_Map, 
 				return aerr
 			}
 			ei = len(entries) - 1
+			if len(idx_map) > 0 {
+				if _, merr := map_insert(&idx_map, stored, ei); merr != nil { return merr }
+			}
 		}
 		e := &entries[ei]
 		if e.count == 1 { e.dup_lo = ktok.lo }
 		e.count += 1
-		append(&occs, Member_Occ{u32(ei), val}) or_return
+		append(&cx.occs, Member_Occ{u32(ei), val}) or_return
 		k = tape.node_after(cx.doc, val)
 	}
 
 	val_is_list := can_be_list(info.value)
 	for e in entries {
-		if e.count > 1 && cx.opts.dups == .Refuse && !val_is_list { return tape.Fault{at = e.dup_lo, rules = cx.cfg.rules, kind = .Duplicate_Key} }
+		if e.count > 1 && cx.opts.dups == .Refuse && !val_is_list {
+			fr.path_idx = push_path_node(cx, fr.path_idx, tape.Step(tape.Name(path_token_name(cx, e.key_tok))))
+			return tape.Fault{at = e.dup_lo, rules = cx.cfg.rules, kind = .Duplicate_Key}
+		}
 	}
 	if len(entries) == 0 { return nil }
 
-	scatter_group_pool(cx, entries[:], occs[:]) or_return
+	scatter_group_pool(cx, entries[:], cx.occs[:]) or_return
 
-	zero := make([]u8, info.value.size, cx.tmp) or_return
-	defer delete(zero, cx.tmp)
+	ensure_buf(cx, max(info.value.size, 64)) or_return
+	if info.value.size > 0 { intrinsics.mem_zero(raw_data(cx.buf), info.value.size) }
 
 	raw := (^runtime.Raw_Map)(fr.dst)
-	orig_alloc := raw.allocator if raw.allocator.procedure != nil else cx.caller
 	wa := work_alloc(cx)
 	// Preserve pre-populated caller maps untouched until commit so error rollback never frees or mutates caller buffers.
 	if raw.data != 0 {
 		old_map := raw^
 		if old_map.allocator.procedure == nil { old_map.allocator = cx.caller }
-		new_map := runtime.map_alloc_dynamic(info.map_info, runtime.map_log2_cap(old_map), wa) or_return
+		new_map := typed.raw_map_alloc(info.map_info, typed.raw_map_log2_cap(old_map), wa) or_return
 		if old_map.len > 0 {
-			runtime.map_rehash_dynamic(old_map, &new_map, info.map_info)
+			typed.raw_map_rehash(old_map, &new_map, info.map_info)
 			new_map.len = old_map.len
 		}
 		append(&cx.deferred_frees, Deferred_Free{raw_map = old_map, map_info = info.map_info}) or_return
 		raw^ = new_map
 	}
 	raw.allocator = wa
-	defer raw.allocator = orig_alloc
+	defer raw.allocator = cx.caller
 
 	for &e in entries {
 		kstr, cloned := clone_map_key(cx, e.key_str, e.owned_tmp, wa) or_return
-		_, _, just_inserted, merr := runtime.__dynamic_map_entry(raw, info.map_info, &kstr, raw_data(zero))
+		_, _, just_inserted, merr := typed.raw_map_entry(raw, info.map_info, &kstr, raw_data(cx.buf))
 		if merr != nil {
 			if cloned { delete(kstr, wa) }
 			return runtime.Allocator_Error.Out_Of_Memory
@@ -531,7 +563,7 @@ fill_doc_map :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_Map, 
 	reserve_grow(stack, len(entries)) or_return
 	#reverse for e in entries {
 		k := e.key_str
-		slot := runtime.__dynamic_map_get(raw, info.map_info, info.map_info.key_hasher(&k, runtime.map_seed(raw^)), &k)
+		slot := typed.raw_map_get(raw, info.map_info, &k)
 		if slot == nil { return runtime.Allocator_Error.Out_Of_Memory }
 		vnode := e.first if e.count == 1 else cx.group_pool[e.lo]
 		glo := u32(0) if e.count == 1 else e.lo
@@ -542,35 +574,26 @@ fill_doc_map :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_Map, 
 
 @(private)
 fill_doc_bit_set :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, info: ^runtime.Type_Info_Bit_Set) -> tape.Error {
+	when ODIN_ENDIAN != .Little { #panic("fill_doc_bit_set assumes little-endian bit_set layout") }
 	elems, pool_restore := collect_list_elems(cx, fr) or_return
 	defer if pool_restore >= 0 { (^runtime.Raw_Dynamic_Array)(&cx.group_pool).len = pool_restore } else { release_group(cx, fr) }
 	intrinsics.mem_zero(fr.dst, fr.ti.size)
 	einfo, is_enum := runtime.type_info_base(info.elem).variant.(^runtime.Type_Info_Enum)
-	enum_int := cx.read.plan != nil && cx.read.plan.options.enums == .Int
 	for elem_node, idx in elems {
 		tok := cx.doc.nodes[elem_node]
 		step := tape.Step(tape.Index(idx))
 		val: i64
-		if is_enum && !enum_int {
-			if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Name, step) }
-			s := read_token_tmp(cx, tok) or_return
-			ev, found := typed.enum_lookup_by_name(einfo, s)
-			if !found { return doc_refuse(cx, fr, tok.lo, .Not_A_Member, step) }
+		if is_enum {
+			ev := decode_enum_token(cx, fr, tok, einfo, step) or_return
+			if ev > u64(max(i64)) { return doc_refuse(cx, fr, tok.lo, .Above_Maximum, step) }
 			val = i64(ev)
 		} else {
 			if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Integer, step) }
 			s := read_token_tmp(cx, tok) or_return
 			n, ok := spell.number_strict(transmute([]u8)s, 0, u64(len(s)))
 			if !ok || n.kind == .Float { return doc_refuse(cx, fr, tok.lo, .Expected_Integer, step) }
-			if is_enum {
-				bi, has_bi := runtime.type_info_base(einfo.base).variant.(^runtime.Type_Info_Integer)
-				ev, found := typed.enum_lookup_by_number(einfo, has_bi && bi.signed, n)
-				if !found { return doc_refuse(cx, fr, tok.lo, .Not_A_Member, step) }
-				val = i64(ev)
-			} else {
-				if n.kind != .Int { return doc_refuse(cx, fr, tok.lo, .Below_Minimum if len(s) > 0 && s[0] == '-' else .Above_Maximum, step) }
-				val = i64(n.bits)
-			}
+			if n.kind != .Int { return doc_refuse(cx, fr, tok.lo, .Below_Minimum if len(s) > 0 && s[0] == '-' else .Above_Maximum, step) }
+			val = i64(n.bits)
 		}
 		if val < info.lower { return doc_refuse(cx, fr, tok.lo, .Below_Minimum, step) }
 		if val > info.upper { return doc_refuse(cx, fr, tok.lo, .Above_Maximum, step) }
@@ -585,7 +608,7 @@ mark_seen :: #force_inline proc "contextless" (s: ^Seen_Fields, idx: int) {
 	if idx < 64 { s.lo |= u64(1) << uint(idx) } else if idx - 64 < len(s.hi) { s.hi[idx - 64] = true }
 }
 @(private = "file")
-is_seen :: #force_inline proc "contextless" (s: ^Seen_Fields, idx: int) -> bool {
+is_seen :: #force_inline proc "contextless" (s: Seen_Fields, idx: int) -> bool {
 	return (s.lo & (u64(1) << uint(idx))) != 0 if idx < 64 else (idx - 64 < len(s.hi) && s.hi[idx - 64])
 }
 
@@ -593,7 +616,7 @@ is_seen :: #force_inline proc "contextless" (s: ^Seen_Fields, idx: int) -> bool 
 check_required_plan :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, sp: ^Struct_Plan, seen: ^Seen_Fields, at: u64) -> tape.Error {
 	if .Has_Required not_in sp.flags || (len(sp.fields) <= 64 && (seen.lo & sp.req_mask_lo) == sp.req_mask_lo) { return nil }
 	for &fp, fi in sp.fields {
-		if .Required in fp.flags && !is_seen(seen, fi) { return doc_refuse(cx, fr, at, .Missing_Field, tape.Step(tape.Name(fp.name))) }
+		if .Required in fp.flags && !is_seen(seen^, fi) { return doc_refuse(cx, fr, at, .Missing_Field, tape.Step(tape.Name(fp.name))) }
 	}
 	return nil
 }

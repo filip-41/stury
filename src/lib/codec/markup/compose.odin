@@ -3,6 +3,7 @@ package markup
 import "base:runtime"
 import "core:container/handle_map"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -34,7 +35,7 @@ Compose_Spec :: struct {
 	is_name:        proc "contextless" (name: []u8) -> bool,
 	// Optional: reports void elements that cannot hold content or foot comments (nil in XML).
 	is_void:        proc "contextless" (name: string) -> bool,
-	// Optional: validates a comment body (nil defaults to XML 1.0 `--` / trailing-`-` / control-char rules).
+	// Optional: validates a comment body (nil performs no validation).
 	comment_valid:  proc(body: string, padded: bool) -> bool,
 	// Spells element content for overlay handle `h`, or untouched `base_node` when `h == edit.NO_HANDLE`.
 	spell_content:  proc(data: rawptr, ov: ^edit.Overlay, h: edit.Handle, base_node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error,
@@ -72,7 +73,6 @@ commit :: proc(ov: ^edit.Overlay, spec: ^Compose_Spec, opts := edit.Options{}, a
 		root_msg      = "markup document root must be an object",
 		fast_emit     = markup_fast_emit,
 		struct_emit   = edit.make_struct_emit(Markup_Cx, compose_markup_walk),
-		frag_check    = markup_frag_check,
 		user          = &cx,
 	}
 	return edit.run_text_commit(ov, &tc, opts, allocator)
@@ -85,7 +85,7 @@ markup_fast_emit :: proc(user: rawptr, ov: ^edit.Overlay, doc: ^tape.Document, s
 	cx := (^Markup_Cx)(user)
 	cx.allocator, cx.splices = scratch, splices
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in edit.dynamic_iter_next(&it) {
+	for n, _ in handle_map.dynamic_iterate(&it) {
 		if n.state == .Replaced && n.has_edits && n.base != tape.NO_NODE && doc.nodes[n.base].role == .Value {
 			bn := doc.nodes[n.base]
 			if cx.spec.is_void == nil && n.val.kind == .Raw && !(bn.n == 0 && bn.lo < u64(len(doc.src)) && doc.src[bn.lo] == '/') {
@@ -96,24 +96,6 @@ markup_fast_emit :: proc(user: rawptr, ov: ^edit.Overlay, doc: ^tape.Document, s
 		}
 	}
 	return true, nil
-}
-
-@(private = "file", require_results)
-is_simple_markup_text :: proc "contextless" (frag: []u8) -> bool {
-	for b in frag {
-		if b >= 0x80 || b == '<' || b == '&' || b == ']' || b == '>' || (b < 0x20 && b != '\t' && b != '\n' && b != '\r') {
-			return false
-		}
-	}
-	return true
-}
-
-@(private = "file")
-markup_frag_check :: proc(_: rawptr, out: []u8, recs: []edit.Splice_Record, _: runtime.Allocator) -> (bool, edit.Error) {
-	for rec in recs {
-		if !is_simple_markup_text(out[rec.dst_lo:rec.dst_hi]) { return true, nil }
-	}
-	return false, nil
 }
 
 @(private = "file")
@@ -143,16 +125,7 @@ compose_markup_walk :: proc(cx: ^Markup_Cx, root: edit.Handle) -> edit.Error {
 					if np != .Found { break }
 					is_txt := is_text_run(cx.doc, vn)
 					ename := tape.TEXT_KEY if is_txt else string(tape.span_bytes(cx.doc, cx.doc.nodes[kn].lo, cx.doc.nodes[kn].n))
-					if !is_txt && (markup_array_group_append(groups[:], ename, vn, cx.spec.case_fold) or_return) {
-						continue
-					}
-					if ch, cn, ed := edit.find_edited_child(cx.ov, vn); ed {
-						if cn.state == .Replaced && cn.val.kind == .Array && !is_txt {
-							markup_array_group_add(&groups, ename, vn, ch, cn, cx.allocator) or_return
-							continue
-						}
-						append(&stack, ch) or_return
-					}
+					_ = classify_markup_child(cx, ename, vn, is_txt, &groups, allow_group = true, pending = &stack) or_return
 				}
 				for g in groups {
 					emit_markup_array_group(cx, n.base, g.occ[:], g.first_h, g.first_n, &stack) or_return
@@ -165,24 +138,39 @@ compose_markup_walk :: proc(cx: ^Markup_Cx, root: edit.Handle) -> edit.Error {
 
 @(private, require_results)
 markup_name_eq :: proc "contextless" (a, b: string, case_fold: bool) -> bool {
-	if !case_fold { return a == b }
-	if len(a) != len(b) { return false }
-	ab, bb := transmute([]u8)a, transmute([]u8)b
-	for i in 0 ..< len(ab) {
-		ca, cb := ab[i], bb[i]
-		if ca >= 'A' && ca <= 'Z' { ca |= 0x20 }
-		if cb >= 'A' && cb <= 'Z' { cb |= 0x20 }
-		if ca != cb { return false }
-	}
-	return true
+	return spell.ascii_eq_fold(a, b) if case_fold else a == b
 }
 
-@(private, require_results)
-markup_contains_name :: proc "contextless" (names: []string, want: string, case_fold: bool) -> bool {
-	for s in names {
-		if markup_name_eq(s, want, case_fold) { return true }
+@(private)
+classify_markup_child :: proc(
+	cx: ^Markup_Cx,
+	ename: string,
+	vn: tape.Node_Index,
+	is_txt: bool,
+	groups: ^[dynamic]Markup_Array_Group,
+	allow_group: bool,
+	array_replaced: ^[dynamic]string = nil,
+	pending: ^[dynamic]edit.Handle = nil,
+) -> (deleted: bool, err: runtime.Allocator_Error) {
+	if !is_txt && allow_group && (markup_array_group_append(groups^[:], ename, vn, cx.spec.case_fold) or_return) {
+		return false, nil
 	}
-	return false
+	if !is_txt && array_replaced != nil {
+		for s in array_replaced^ {
+			if markup_name_eq(s, ename, cx.spec.case_fold) { return true, nil }
+		}
+	}
+	if ch, cn, ed := edit.find_edited_child(cx.ov, vn); ed {
+		if cn.state == .Replaced && cn.val.kind == .Array && !is_txt {
+			if allow_group {
+				markup_array_group_add(groups, ename, vn, ch, cn, cx.allocator) or_return
+				return false, nil
+			}
+			if array_replaced != nil { append(array_replaced, ename) or_return }
+		}
+		if pending != nil { append(pending, ch) or_return }
+	}
+	return false, nil
 }
 
 @(private, require_results)
@@ -209,7 +197,7 @@ is_text_run :: proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> b
 @(private, require_results)
 element_tag_name :: proc "contextless" (cx: ^Markup_Cx, v: tape.Node_Index, el: Element) -> (string, edit.Error) {
 	if el.name <= el.lo + 1 || el.name > u64(len(cx.src)) {
-		return "", edit.refuse(.Bad_Handle, "cannot locate markup element tag name", v, el.lo)
+		return "", edit.refuse(.Bad_Handle, "cannot locate markup element tag name", el.lo)
 	}
 	return string(cx.src[el.lo + 1 : el.name]), nil
 }
@@ -272,9 +260,9 @@ append_markup_close_tag :: proc(out: ^[dynamic]u8, name: string) -> runtime.Allo
 }
 
 @(private)
-append_markup_attr :: proc(cx: ^Markup_Cx, name, val: string, out: ^[dynamic]u8, v := tape.NO_NODE, at := tape.NO_BYTE) -> edit.Error {
+append_markup_attr :: proc(cx: ^Markup_Cx, name, val: string, out: ^[dynamic]u8, at := tape.NO_BYTE) -> edit.Error {
 	if len(name) == 0 || !cx.spec.is_name(transmute([]u8)name) {
-		return edit.refuse(.Bad_Name, "invalid markup attribute name", v, at)
+		return edit.refuse(.Bad_Name, "invalid markup attribute name", at)
 	}
 	append(out, ' ') or_return
 	append(out, name) or_return

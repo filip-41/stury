@@ -1,6 +1,7 @@
 package bstury
 
 import "base:intrinsics"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -39,20 +40,6 @@ CANONICAL_FACTS :: tape.COMMENTS + tape.Facts {
 }
 
 @(rodata)
-FORMAT := tape.Format {
-	name      = "bstury",
-	id        = tape.FORMAT_ID_BSTURY,
-	caps      = {.Binary},
-	dups      = .Last,
-	facts     = CANONICAL_FACTS,
-	room      = canonical_room,
-	decode    = canonical_decode,
-	number    = number_value,
-	same_text = canonical_same_text,
-	key_hash  = canonical_key_hash,
-}
-
-@(rodata)
 SPEC_FORMATS := [Spec]tape.Format {
 	.Bstury = {
 		name      = "bstury",
@@ -68,62 +55,70 @@ SPEC_FORMATS := [Spec]tape.Format {
 	},
 }
 
-// Static format table preserving source `dups` policy and semantic caps (`Fold_Css`, `Ext_Tags`, `Plain_Exprs`)
-// without mutable globals or heap allocations.
+// Static format table preserving source `dups` policy (.Last..=.Group) and 3-bit semantic caps
+// (`bit0=Fold_Css`, `bit1=Ext_Tags`, `bit2=Plain_Exprs`) without mutable globals or heap allocations.
 @(private = "file", rodata)
-FORMATS := [tape.Duplicates][4]tape.Format {
-	.Default = {
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary}, dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css}, dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags}, dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Plain_Exprs}, dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+FORMATS := [5][8]tape.Format {
+	{
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary},                                  dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css},                       dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags},                       dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Ext_Tags},            dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Plain_Exprs},                    dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Plain_Exprs},         dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags, .Plain_Exprs},         dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Ext_Tags, .Plain_Exprs}, dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
 	},
-	.Last = {
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary}, dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css}, dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags}, dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Plain_Exprs}, dups = .Last, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+	{
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary},                                  dups = .First, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css},                       dups = .First, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags},                       dups = .First, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Ext_Tags},            dups = .First, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Plain_Exprs},                    dups = .First, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Plain_Exprs},         dups = .First, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags, .Plain_Exprs},         dups = .First, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Ext_Tags, .Plain_Exprs}, dups = .First, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
 	},
-	.First = {
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary}, dups = .First, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css}, dups = .First, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags}, dups = .First, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Plain_Exprs}, dups = .First, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+	{
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary},                                  dups = .All, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css},                       dups = .All, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags},                       dups = .All, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Ext_Tags},            dups = .All, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Plain_Exprs},                    dups = .All, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Plain_Exprs},         dups = .All, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags, .Plain_Exprs},         dups = .All, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Ext_Tags, .Plain_Exprs}, dups = .All, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
 	},
-	.All = {
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary}, dups = .All, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css}, dups = .All, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags}, dups = .All, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Plain_Exprs}, dups = .All, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+	{
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary},                                  dups = .Refuse, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css},                       dups = .Refuse, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags},                       dups = .Refuse, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Ext_Tags},            dups = .Refuse, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Plain_Exprs},                    dups = .Refuse, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Plain_Exprs},         dups = .Refuse, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags, .Plain_Exprs},         dups = .Refuse, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Ext_Tags, .Plain_Exprs}, dups = .Refuse, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
 	},
-	.Refuse = {
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary}, dups = .Refuse, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css}, dups = .Refuse, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags}, dups = .Refuse, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Plain_Exprs}, dups = .Refuse, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-	},
-	.Group = {
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary}, dups = .Group, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css}, dups = .Group, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags}, dups = .Group, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
-		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Plain_Exprs}, dups = .Group, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+	{
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary},                                  dups = .Group, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css},                       dups = .Group, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags},                       dups = .Group, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Ext_Tags},            dups = .Group, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Plain_Exprs},                    dups = .Group, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Plain_Exprs},         dups = .Group, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Ext_Tags, .Plain_Exprs},         dups = .Group, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
+		{name = "bstury", id = tape.FORMAT_ID_BSTURY, caps = {.Binary, .Fold_Css, .Ext_Tags, .Plain_Exprs}, dups = .Group, facts = CANONICAL_FACTS, room = canonical_room, decode = canonical_decode, number = number_value, same_text = canonical_same_text, key_hash = canonical_key_hash},
 	},
 }
 
 @(private)
 format_for :: #force_inline proc "contextless" (dups: tape.Duplicates, fold_css, ext_tags, plain_exprs: bool) -> ^tape.Format {
-	idx := 0
-	if fold_css {
-		idx = 1
-	} else if ext_tags {
-		idx = 2
-	} else if plain_exprs {
-		idx = 3
+	row := 0 if dups == .Default else int(dups) - 1
+	idx := (1 if fold_css else 0) | (2 if ext_tags else 0) | (4 if plain_exprs else 0)
+	if row == 0 && idx == 0 {
+		return &SPEC_FORMATS[.Bstury]
 	}
-	if dups == .Last && idx == 0 {
-		return &FORMAT
-	}
-	return &FORMATS[dups][idx]
+	return &FORMATS[row][idx]
 }
 
 // Exported number parser for `ops/typed.read_via_build` and `engine`.
@@ -146,7 +141,7 @@ number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number #no
 		return {bits = u64(v), kind = .Int}
 	case NUM_U64:
 		if t.n != 8 { return {} }
-		v := u64(intrinsics.unaligned_load((^u64le)(p)))
+		v := kernel.load8(p)
 		return {bits = v, kind = .Uint}
 	case NUM_F32:
 		if t.n != 4 { return {} }
@@ -154,7 +149,7 @@ number_value :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number #no
 		return {bits = transmute(u64)f, kind = .Float}
 	case NUM_F64:
 		if t.n != 8 { return {} }
-		bits := u64(intrinsics.unaligned_load((^u64le)(p)))
+		bits := kernel.load8(p)
 		return {bits = bits, kind = .Float}
 	case NUM_TEXT:
 		if num, ok := spell.number_strict(src, t.lo, t.lo + u64(t.n)); ok {
@@ -192,22 +187,12 @@ canonical_room :: proc "contextless" (src: []u8, t: tape.Node, _: ^tape.Format_E
 
 @(private = "file")
 placed_column_name :: proc "contextless" (col: u64, buf: []u8) -> (string, bool) #no_bounds_check {
-	tmp: [24]u8
-	k := len(tmp)
-	v := col
-	for {
-		k -= 1
-		tmp[k] = u8('0' + v % 10)
-		v /= 10
-		if v == 0 {
-			break
-		}
-	}
-	n := len(tmp) - k
+	tmp: [24]u8 = ---
+	n := spell.put_u64(&tmp[0], col)
 	if len(buf) < n {
 		return "", false
 	}
-	copy(buf[:n], tmp[k:])
+	copy(buf[:n], tmp[:n])
 	return string(buf[:n]), true
 }
 
@@ -231,39 +216,6 @@ doc_markup_ext :: #force_inline proc "contextless" (doc: ^tape.Document) -> ^tap
 	return nil
 }
 
-// Fast inline number reader for JSON/DSV documents (`tape.has_fast_text_numbers`) whose walk already
-// recorded `(int_digits, frac_digits, NUMBER_EXP)` in `t.spelling` (zero digit-re-scan, zero indirect call).
-@(private)
-fast_json_number_inline :: #force_inline proc "contextless" (doc: ^tape.Document, src: []u8, t: tape.Token) -> (spell.Number, bool) #no_bounds_check {
-	lo, hi := t.lo, t.lo + u64(t.n)
-	int_digits, frac_digits := tape.number_digits(t.spelling)
-	if t.spelling & (tape.NUMBER_KIND | ~u16(0x1FF)) == 0 {
-		if num, ok := spell.number_int(src, lo, hi, int_digits); ok {
-			return num, true
-		}
-		return doc.format.number(src, t), true
-	}
-	if intrinsics.expect(t.spelling & tape.NUMBER_KIND != 0, false) {
-		return doc.format.number(src, t), true
-	}
-	if t.spelling & tape.NUMBER_EXP != 0 {
-		return spell.number_exponent(src, lo, hi, int_digits, frac_digits), true
-	}
-	return spell.number_fraction(src, lo, hi, int_digits, frac_digits), true
-}
-
-// Fast inline number reader for standard strict decimal formats when un-held.
-// Uses SWAR `spell.number_short` (~6 cycles) with fallback to `spell.number_strict`.
-@(private)
-strict_number_inline :: #force_inline proc "contextless" (src: []u8, t: tape.Token) -> (spell.Number, bool) #no_bounds_check {
-	lo := t.lo
-	hi := lo + u64(t.n)
-	if n, ok := spell.number_short(src, lo, hi); ok {
-		return n, true
-	}
-	return spell.number_strict(src, lo, hi)
-}
-
 @(private)
 doc_node_number :: #force_inline proc "contextless" (doc: ^tape.Document, idx: tape.Node_Index) -> (spell.Number, bool) #no_bounds_check {
 	if idx == tape.NO_NODE || int(idx) >= len(doc.nodes) {
@@ -281,6 +233,22 @@ doc_node_number :: #force_inline proc "contextless" (doc: ^tape.Document, idx: t
 		return {}, false
 	}
 	return spell.number_loose(raw, 0, u64(len(raw)))
+}
+
+@(private)
+number_inline :: #force_inline proc "contextless" (doc: ^tape.Document, src: []u8, idx: tape.Node_Index, t: tape.Token, fast_json_num, strict_num: bool) -> (spell.Number, bool) #no_bounds_check {
+	if intrinsics.expect(fast_json_num, true) {
+		return tape.fast_json_number(doc, src, t), true
+	}
+	if strict_num {
+		return spell.number_strict(src, t.lo, t.lo + u64(t.n))
+	}
+	return doc_node_number(doc, idx)
+}
+
+@(private)
+float_may_need_exact_text :: #force_inline proc "contextless" (is_bin: bool, t: tape.Token) -> bool {
+	return (is_bin && (t.spelling & tape.BINARY_NUM_TEXT != 0 || t.n >= 9)) || (!is_bin && t.n >= 19)
 }
 
 @(private = "file")
@@ -429,6 +397,10 @@ canonical_same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8
 		return string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
 	}
 	if (t.kind == .Bytes && t.role == .Key) || (o.kind == .Bytes && o.role == .Key) {
+		if (t.spelling & (tape.SPELLING_TEXT_KEY | tape.SPELLING_PLACED) == 0 && (t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo)) ||
+		   (o.spelling & (tape.SPELLING_TEXT_KEY | tape.SPELLING_PLACED) == 0 && (o.lo > u64(len(other)) || u64(o.n) > u64(len(other)) - o.lo)) {
+			return false
+		}
 		return tape.stream_same_text(src, t, other, o, key_run_init, key_run_next)
 	}
 	b1, b2: [48]u8 = ---, ---

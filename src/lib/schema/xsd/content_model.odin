@@ -27,10 +27,15 @@ Glushkov_Status :: enum u8 {
 particle_has_order_constraint :: proc(p: ^Compiled_Particle, depth, max_depth: int) -> bool {
 	if p == nil || p.max_occ == 0 || depth > max_depth { return false }
 	switch p.kind {
-	case .Elem, .All:
+	case .Elem:
+		return false
+	case .All:
+		for i in 0 ..< len(p.children) {
+			if particle_has_order_constraint(&p.children[i], depth + 1, max_depth) { return true }
+		}
 		return false
 	case .Any:
-		return p.wildcard.ns_rule != .Any || p.wildcard.process != .Skip
+		return p.wildcard.ns_rule != .Any || p.wildcard.process != .Skip || p.max_occ != UNBOUNDED || p.min_occ > 0
 	case .Choice:
 		if (p.max_occ > 1 && p.max_occ != UNBOUNDED) || p.min_occ > 1 { return true }
 		for i in 0 ..< len(p.children) {
@@ -45,21 +50,6 @@ particle_has_order_constraint :: proc(p: ^Compiled_Particle, depth, max_depth: i
 			active += 1
 			if active >= 2 { return true }
 			if particle_has_order_constraint(ch, depth + 1, max_depth) { return true }
-		}
-		return false
-	}
-	return false
-}
-
-@(private = "file")
-particle_has_active :: proc(p: ^Compiled_Particle, depth, max_depth: int) -> bool {
-	if p == nil || p.max_occ == 0 || depth > max_depth { return false }
-	switch p.kind {
-	case .Elem, .Any:
-		return true
-	case .Seq, .Choice, .All:
-		for i in 0 ..< len(p.children) {
-			if particle_has_active(&p.children[i], depth + 1, max_depth) { return true }
 		}
 		return false
 	}
@@ -92,7 +82,7 @@ glushkov_build_inner :: proc(
 	particles: ^[dynamic]rules.Xml_Particle,
 	depth: int,
 ) -> (Glushkov_Frag, Glushkov_Status) {
-	if !db_check_depth(b, depth) || !db_charge_step(b) { return {}, .Failed }
+	if !db_charge_step(b) { return {}, .Failed }
 	switch p.kind {
 	case .Elem:
 		if len(particles^) >= MAX_GLUSHKOV_STATES { return {}, .Overflow }
@@ -105,8 +95,7 @@ glushkov_build_inner :: proc(
 	case .Any:
 		if len(particles^) >= MAX_GLUSHKOV_STATES { return {}, .Overflow }
 		idx := len(particles^)
-		wc := rules.Xml_Wildcard{ns_rule = p.wildcard.ns_rule, process = p.wildcard.process, ns_list = p.wildcard.ns_list}
-		if !db_push(b, particles, rules.Xml_Particle{is_any = true, wildcard = wc}) { return {}, .Failed }
+		if !db_push(b, particles, rules.Xml_Particle{is_any = true, wildcard = p.wildcard}) { return {}, .Failed }
 		bit := u64(1) << uint(idx)
 		return {first = bit, last = bit, nullable = false}, .Ok
 
@@ -146,50 +135,57 @@ glushkov_build_particle :: proc(
 	depth: int,
 ) -> (Glushkov_Frag, Glushkov_Status) {
 	if !db_check_depth(b, depth) || !db_charge_step(b) { return {}, .Failed }
-	if p.max_occ == 0 || !particle_has_active(p, 0, b.max_depth) {
-		return {nullable = true}, .Ok
-	}
+	if p.max_occ == 0 { return {nullable = true}, .Ok }
+	first, st := glushkov_build_inner(b, p, particles, depth)
+	if st != .Ok { return {}, st }
+	if first.first == 0 && first.last == 0 { return {nullable = true}, .Ok }
 	// Fast paths for common occurrences (`{1,1}`, `{0,1}`, `{1,inf}`, `{0,inf}`).
 	if p.max_occ == 1 {
-		f, st := glushkov_build_inner(b, p, particles, depth)
-		if st != .Ok { return {}, st }
-		if p.min_occ == 0 { f.nullable = true }
-		return f, .Ok
+		if p.min_occ == 0 { first.nullable = true }
+		return first, .Ok
 	}
 	if p.max_occ == UNBOUNDED {
 		if p.min_occ <= 1 {
-			f, st := glushkov_build_inner(b, p, particles, depth)
-			if st != .Ok { return {}, st }
-			glushkov_add_follow(particles^[:], f.last, f.first)
-			if p.min_occ == 0 { f.nullable = true }
-			return f, .Ok
+			glushkov_add_follow(particles^[:], first.last, first.first)
+			if p.min_occ == 0 { first.nullable = true }
+			return first, .Ok
 		}
 		if p.min_occ > MAX_GLUSHKOV_STATES { return {}, .Overflow }
-		acc := Glushkov_Frag{nullable = true}
-		for _ in 0 ..< p.min_occ - 1 {
-			sub, st := glushkov_build_inner(b, p, particles, depth)
-			if st != .Ok { return {}, st }
+		acc := first
+		for _ in 1 ..< p.min_occ - 1 {
+			sub, sst := glushkov_build_inner(b, p, particles, depth)
+			if sst != .Ok { return {}, sst }
 			acc = glushkov_concat(particles^[:], acc, sub)
 		}
-		tail, st := glushkov_build_inner(b, p, particles, depth)
-		if st != .Ok { return {}, st }
+		tail, tst := glushkov_build_inner(b, p, particles, depth)
+		if tst != .Ok { return {}, tst }
 		glushkov_add_follow(particles^[:], tail.last, tail.first)
 		return glushkov_concat(particles^[:], acc, tail), .Ok
 	}
 	// Finite bounded repetition `E{min_occ, max_occ}`: `min_occ` required copies + nested optional suffix `(E (E ...)?)?`.
 	if p.max_occ > MAX_GLUSHKOV_STATES { return {}, .Overflow }
 	acc := Glushkov_Frag{nullable = true}
-	for _ in 0 ..< p.min_occ {
-		sub, st := glushkov_build_inner(b, p, particles, depth)
-		if st != .Ok { return {}, st }
+	req_done := u64(0)
+	if p.min_occ > 0 {
+		acc = first
+		req_done = 1
+	}
+	for _ in req_done ..< p.min_occ {
+		sub, sst := glushkov_build_inner(b, p, particles, depth)
+		if sst != .Ok { return {}, sst }
 		acc = glushkov_concat(particles^[:], acc, sub)
 	}
 	opt_n := p.max_occ - p.min_occ
 	if opt_n > 0 {
 		opt_frags := make([dynamic]Glushkov_Frag, 0, int(opt_n), b.scratch)
-		for _ in 0 ..< opt_n {
-			sub, st := glushkov_build_inner(b, p, particles, depth)
-			if st != .Ok { return {}, st }
+		opt_start := u64(0)
+		if p.min_occ == 0 {
+			if !db_push(b, &opt_frags, first) { return {}, .Failed }
+			opt_start = 1
+		}
+		for _ in opt_start ..< opt_n {
+			sub, sst := glushkov_build_inner(b, p, particles, depth)
+			if sst != .Ok { return {}, sst }
 			if !db_push(b, &opt_frags, sub) { return {}, .Failed }
 		}
 		suffix := opt_frags[len(opt_frags) - 1]
@@ -305,9 +301,11 @@ db_record_content_model :: proc(
 ) {
 	if db_failed(b) { return }
 	// Wide flat distinct sequences (> 64 active elements) always overflow 64-state Glushkov; build directly in O(N).
+	tried_linear := false
 	if root.kind == .Seq && root.min_occ <= 1 && root.max_occ == 1 && len(root.children) > MAX_GLUSHKOV_STATES {
+		tried_linear = true
 		if lin_cm, lok := try_build_linear_sequence(b, root, obj_idx, mixed, sum, interned_members, MAX_GLUSHKOV_STATES + 1); lok {
-			_ = db_push_cm(b, lin_cm)
+			_ = db_push_scratch(b, &b.cm_buf, lin_cm)
 			return
 		}
 		if db_failed(b) { return }
@@ -327,11 +325,13 @@ db_record_content_model :: proc(
 			nullable    = frag.nullable,
 			mixed       = mixed,
 		}
-		_ = db_push_cm(b, cm)
+		_ = db_push_scratch(b, &b.cm_buf, cm)
 	case .Overflow:
-		if lin_cm, lok := try_build_linear_sequence(b, root, obj_idx, mixed, sum, interned_members, 2); lok {
-			_ = db_push_cm(b, lin_cm)
-			return
+		if !tried_linear {
+			if lin_cm, lok := try_build_linear_sequence(b, root, obj_idx, mixed, sum, interned_members, 2); lok {
+				_ = db_push_scratch(b, &b.cm_buf, lin_cm)
+				return
+			}
 		}
 		if !db_failed(b) {
 			b.err = make_error(.Unsupported, "ordered XML content model exceeds 64 NFA states", b.err_alloc)

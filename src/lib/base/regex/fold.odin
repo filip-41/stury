@@ -21,8 +21,9 @@ fold_next :: proc(r: rune) -> rune {
 }
 
 // The two or three runes, folded, that (?i) matches `r` to besides those it folds alike with.
+@(private = "file")
 multi_fold :: proc(r: rune) -> (runes: []u32, ok: bool) {
-	k := slice.binary_search_by(MULTI_FOLDS, u32(r), proc(f: [4]u32, c: u32) -> slice.Ordering {
+	k := slice.binary_search_by(MULTI_FOLDS, u32(fold(r)), proc(f: [4]u32, c: u32) -> slice.Ordering {
 		return slice.cmp(f[0], c)
 	}) or_return
 	return MULTI_FOLDS[k][1:3 if MULTI_FOLDS[k][3] == 0 else 4], true
@@ -82,23 +83,28 @@ expand_folds :: proc(n: ^Node, behind := false) -> ^Node {
 			return n
 		}
 	case .Char:
-		if runes, ok := multi_fold(n.r); ok && n.fold && !behind {
-			fs := fold_string(runes)
-			if fs == nil { return n }
-			alt := new_node(.Alt, n, fs)
-			if alt == nil { return n }
-			alt.fold = true
-			return alt
+		if n.fold && !behind && n.r >= rune(MULTI_FOLDS[0][0]) {
+			if runes, ok := multi_fold(n.r); ok {
+				fs := fold_string(runes)
+				if fs == nil { return n }
+				alt := new_node(.Alt, n, fs)
+				if alt == nil { return n }
+				alt.fold = true
+				return alt
+			}
 		}
 		return n
 	case .Class:
 		if !n.class.fold || n.class.negated { return n }
+		if len(n.class.props) == 0 && (len(n.class.ranges) == 0 || n.class.ranges[len(n.class.ranges) - 1][1] < rune(MULTI_FOLDS[0][0])) {
+			return n
+		}
 		alt: ^Node
 		for &f in MULTI_FOLDS {
 			if !gate_ok() { return alt if alt != nil else n }
 			c := rune(f[0])
-			// Canonical entries cover every distinct RHS in MULTI_FOLDS, avoiding duplicates without a set.
-			if fold(c) != c || !class_match_slow(n.class, c) { continue }
+			// MULTI_FOLDS stores only canonical entries, covering every distinct RHS without duplicates.
+			if !class_match_slow(n.class, c) { continue }
 			if alt == nil {
 				if alt = new_node(.Alt, n); alt == nil { return n }
 			}

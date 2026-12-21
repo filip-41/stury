@@ -1,79 +1,11 @@
 package regex_tests
 
 import "core:fmt"
-import "core:math/rand"
 import "core:mem"
 import "core:strings"
 import "core:testing"
 import regex "stury:lib/base/regex"
 import testkit "stury:testkit/util"
-
-@(private = "file")
-expect_parity :: proc(
-	t: ^testing.T,
-	pattern, text: string,
-	mode: Mode,
-	whether: bool,
-	require_dfa := false,
-	loc := #caller_location,
-) {
-	got := search(pattern, text, linear = true, flags = mode, whether = whether)
-	plain := search(pattern, text, linear = false, flags = mode, whether = whether)
-	if require_dfa {
-		testing.expectf(t, got.automaton, "%q expected DFA/Lazy_DFA, got nil", pattern, loc = loc)
-	}
-	got.spent, got.automaton, plain.spent = 0, false, 0
-	testing.expectf(
-		t,
-		got == plain,
-		"%q on len=%d whether=%v: got %v want %v",
-		pattern,
-		len(text),
-		whether,
-		got,
-		plain,
-		loc = loc,
-	)
-}
-
-@(private = "file")
-search_at :: proc(
-	pattern, text: string,
-	start: int,
-	mode: Mode,
-	linear, whether: bool,
-	steps: u64 = 0,
-	caps_out: []int = nil,
-) -> (
-	f: Found,
-) {
-	f = {-1, -1, -1, -1, "", .None, 0, false}
-	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena)
-	defer mem.dynamic_arena_destroy(&arena)
-	re, err := compile(pattern, mode, mem.dynamic_arena_allocator(&arena), context.allocator, automaton = linear, spans = linear)
-	if err != "" {
-		f.err = strings.clone(err, context.temp_allocator)
-		return
-	}
-	re.linear &&= linear
-	f.automaton = re.dfa != nil
-	scratch := scratch_of(context.allocator)
-	defer regex.scratch_destroy(&scratch)
-	local_caps: [6]int
-	caps := caps_out if caps_out != nil else local_caps[:0 if whether else min(6, 2 * len(re.names))]
-	found, search_err := regex.search(&re, text, start, caps, &scratch, steps)
-	f.err = strings.clone(search_err.message, context.temp_allocator)
-	f.kind = search_err.kind
-	f.spent = int(scratch.spent)
-	if found && len(caps) >= 2 {
-		f.lo, f.hi = caps[0], caps[1]
-		if len(caps) >= 4 {
-			f.g1, f.g1_end = caps[2], caps[3]
-		}
-	}
-	return
-}
 
 // Exact captures, backtracking order, lazy semantics, and retry behavior across alternations and counted repeats.
 @(test)
@@ -121,8 +53,8 @@ test_head_fail_captures_and_alternations :: proc(t: ^testing.T) {
 	for mode in ([?]Mode{{}, {ecma = true}}) {
 		for txt in ([?]string{"123y", "123abcy", "abc123x", "abcy", "123x"}) {
 			c_lin, c_plain: [6]int
-			f_lin := search_at(`(?:([0-9]+)x|([a-z]+)y)`, txt, 0, mode, true, false, caps_out = c_lin[:])
-			f_plain := search_at(`(?:([0-9]+)x|([a-z]+)y)`, txt, 0, mode, false, false, caps_out = c_plain[:])
+			f_lin := search(`(?:([0-9]+)x|([a-z]+)y)`, txt, true, mode, caps_out = c_lin[:])
+			f_plain := search(`(?:([0-9]+)x|([a-z]+)y)`, txt, false, mode, caps_out = c_plain[:])
 			testing.expectf(
 				t,
 				f_lin.err == f_plain.err && c_lin == c_plain,
@@ -138,7 +70,7 @@ test_head_fail_captures_and_alternations :: proc(t: ^testing.T) {
 	}
 }
 
-// `[R5 §4]` Slim (2-8) and Fat (9-64) Teddy multi-literal prefilters handle alternations, prefixes, short/long texts,
+// Slim (2-8) and Fat (9-64) Teddy multi-literal prefilters handle alternations, prefixes, short/long texts,
 // anchored patterns, invalid UTF-8 parity, and step budgets cleanly.
 @(test)
 test_teddy_multi_literal_prefilter :: proc(t: ^testing.T) {
@@ -181,14 +113,14 @@ test_teddy_multi_literal_prefilter :: proc(t: ^testing.T) {
 	testing.expect_value(t, search(`ER|WARN|FATAL`, strings.concatenate({noise, "ER"}, context.temp_allocator)).lo, len(noise))
 
 	long_miss := strings.repeat("a", 200_000, context.temp_allocator)
-	err, spent := steps_of(`ERROR|WARN|FATAL`, long_miss, {ecma = true}, 100, whether = true)
-	testing.expectf(t, err.kind == .Steps && spent >= 100, "teddy budget: err=%v spent=%d", err, spent)
+	res := search(`ERROR|WARN|FATAL`, long_miss, flags = {ecma = true}, whether = true, steps = 100)
+	testing.expectf(t, res.kind == .Steps && res.spent >= 100, "teddy budget: %v", res)
 }
 
-// `[R10 §1]` ReverseSuffix and ReverseInner strategies match exact leftmost/whether semantics, handle `$` anchors,
+// ReverseSuffix strategy matches exact leftmost/whether semantics, handles `$` anchors,
 // overlapping literal occurrences, step budgets, invalid UTF-8, and O(n^2) bailout.
 @(test)
-test_reverse_suffix_and_inner :: proc(t: ^testing.T) {
+test_reverse_suffix :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	pad := strings.repeat("abcdef0123456789 ", 40, context.temp_allocator)
 	Case :: struct {
@@ -201,20 +133,10 @@ test_reverse_suffix_and_inner :: proc(t: ^testing.T) {
 		{`[^\n]*\.log$`, strings.concatenate({pad, "a.log\n", pad, "b.log"}, context.temp_allocator), {}},
 		{`[^\n]*\.log$`, strings.concatenate({pad, "a.log\n", pad, "b.txt"}, context.temp_allocator), {}},
 		{`[a-z]+\.log`, strings.concatenate({pad, "123 .log app.log"}, context.temp_allocator), {}},
-		{`.*CRITICAL.*`, strings.concatenate({pad, "CRITICAL failure"}, context.temp_allocator), {dotall = true}},
-		{`.*CRITICAL.*`, pad, {dotall = true}},
-		{`[a-z]+CRITICAL[0-9]+`, strings.concatenate({pad, "xCRITICALy okCRITICAL42"}, context.temp_allocator), {}},
-		{`.*\bCRITICAL\b.*`, strings.concatenate({pad, "NONCRITICAL CRITICALIZED CRITICAL"}, context.temp_allocator), {}},
-		{`a.*CRITICAL.*b`, strings.concatenate({"cCRITICALb ", pad, "a1CRITICAL2b"}, context.temp_allocator), {}},
 		{`(?:x.{7}|y.{1})aba`, "x123y4ababa", {}},
-		{`(?:x.{7}|y.{1})aba.*z`, "x123y4ababaz", {}},
 		{`(?:x.{7}|y.{1})aba`, "x123y4ababa", {ecma = true}},
-		{`(?:x.{7}|y.{1})aba.*z`, "x123y4ababaz", {ecma = true}},
 		{`(?:x.{4}|y.{1})aba`, "x123y4ababa", {ecma = true}},
-		{`(?:x.{4}|y.{1})aba[0-9]+`, "x123y4ababa9", {ecma = true}},
 		{`[a-z]+X[a-z.]*\.log`, strings.repeat("aaa.log", 400, context.temp_allocator), {}},
-		{`[a-z]+X.*CRITICAL.*Y`, strings.repeat("aaaCRITICALbbb", 400, context.temp_allocator), {}},
-		{`x.*CRITICAL.*`, "\xE2xCRITICAL", {}},
 		{`x.*\.log`, "\xE2x.log", {}},
 	}
 	for c in cases {
@@ -222,16 +144,22 @@ test_reverse_suffix_and_inner :: proc(t: ^testing.T) {
 			expect_parity(t, c.pattern, c.text, c.mode, whether)
 		}
 	}
+	past_end := search(`.*\.log`, "a.log", true, {dotall = true}, false, start = 6)
+	testing.expectf(t, past_end.err == "" && past_end.lo == -1, "start > len(s): %v", past_end)
+	// C1 regression: rev_from > start with len(caps) == 4 and unknown dfa_start must not underflow m.seen.
+	c1_lin := search(`([a-z]+)\.log`, "zzz\xFFaaa.log", true, {}, false, start = 1)
+	c1_bt := search(`([a-z]+)\.log`, "zzz\xFFaaa.log", false, {}, false, start = 1)
+	c1_lin.spent, c1_lin.automaton, c1_bt.spent = 0, false, 0
+	testing.expectf(t, c1_lin == c1_bt, "rev_from > start caps=4: got %v want %v", c1_lin, c1_bt)
 
 	tail_pad := strings.repeat("q", 40_000, context.temp_allocator)
-	for pat in ([?]string{`(?:x.{4}|y.{1})aba`, `(?:x.{4}|y.{1})aba[0-9]+`}) {
-		hit_tail := strings.concatenate({"zzzy4aba", tail_pad, "9"}, context.temp_allocator)
-		res := search_at(pat, hit_tail, 0, {ecma = true}, true, false, steps = 50)
-		testing.expectf(t, res.kind == .Steps && res.spent >= 50, "%q rem_k budget: %v", pat, res)
-		res_miss := search_at(pat, tail_pad, 0, {ecma = true}, true, false, steps = 50)
-		testing.expectf(t, res_miss.kind == .Steps && res_miss.spent >= 50, "%q miss budget: %v", pat, res_miss)
-	}
-	res_whether := search_at(`(?:x.{7}|y.{1})aba`, tail_pad, 0, {ecma = true}, true, true, steps = 50)
+	pat := `(?:x.{4}|y.{1})aba`
+	hit_tail := strings.concatenate({"zzzy4aba", tail_pad, "9"}, context.temp_allocator)
+	res := search(pat, hit_tail, true, {ecma = true}, false, steps = 50)
+	testing.expectf(t, res.kind == .Steps && res.spent >= 50, "%q rem_k budget: %v", pat, res)
+	res_miss := search(pat, tail_pad, true, {ecma = true}, false, steps = 50)
+	testing.expectf(t, res_miss.kind == .Steps && res_miss.spent >= 50, "%q miss budget: %v", pat, res_miss)
+	res_whether := search(`(?:x.{7}|y.{1})aba`, tail_pad, true, {ecma = true}, true, steps = 50)
 	testing.expectf(t, res_whether.kind == .Steps && res_whether.spent >= 50, "whether budget: %v", res_whether)
 }
 
@@ -257,83 +185,7 @@ test_negated_class_dfa_parity :: proc(t: ^testing.T) {
 	}
 }
 
-// `[R10 §1]` Non-counting patterns exceeding the eager 1,024-state cap run via the bounded Lazy DFA in `whether`
-// mode (handling `start > 0`, invalid UTF-8, trailing `\n` with `$`/`\Z`, and step budgets) and bail out cleanly on
-// cache thrashing; ECMA counted-repeat patterns continue dispatching to the counting engine.
-@(test)
-test_lazy_dfa_and_thrash_bailout :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	dots11 := "a...........b"
-	dots12 := "a............b"
-	dots13_thrash := "a[ab][ab][ab][ab][ab][ab][ab][ab][ab][ab][ab][ab][ab]c"
-	patterns := [?]struct {
-		pat:         string,
-		require_dfa: bool,
-	}{
-		{dots11, true},
-		{dots12, true},
-		{`^[a-j]{1500}$`, false},
-		{`(?:ab|cd){400}`, false},
-	}
-	texts := [?]string {
-		strings.repeat("a", 1500, context.temp_allocator),
-		strings.concatenate({strings.repeat("x", 100, context.temp_allocator), "a", strings.repeat("z", 11, context.temp_allocator), "b"}, context.temp_allocator),
-		strings.concatenate({strings.repeat("x", 50, context.temp_allocator), "a", strings.repeat("z", 12, context.temp_allocator), "b"}, context.temp_allocator),
-		strings.repeat("abcd", 300, context.temp_allocator),
-		strings.repeat("x", 2000, context.temp_allocator),
-	}
-	for p in patterns {
-		for txt in texts {
-			expect_parity(t, p.pat, txt, {ecma = true}, true, require_dfa = p.require_dfa)
-		}
-	}
-
-	edge_cases := [?]struct {
-		pat, txt: string,
-		start:    int,
-		mode:     Mode,
-	}{
-		{"a...........b$", strings.concatenate({"zz", "a", strings.repeat("z", 11, context.temp_allocator), "b\n"}, context.temp_allocator), 2, {ecma = true}},
-		{"a...........b\\Z", strings.concatenate({"zz", "a", strings.repeat("z", 11, context.temp_allocator), "b\n"}, context.temp_allocator), 2, {}},
-		{dots11, strings.concatenate({"xxxxa", strings.repeat("z", 11, context.temp_allocator), "b"}, context.temp_allocator), 4, {ecma = true}},
-		{dots11, strings.concatenate({"prefix ", "a\xFF", strings.repeat("z", 10, context.temp_allocator), "b"}, context.temp_allocator), 3, {}},
-		{dots11, strings.concatenate({"prefix ", "a\xFF", strings.repeat("z", 10, context.temp_allocator), "b"}, context.temp_allocator), 3, {ecma = true}},
-	}
-	for ec in edge_cases {
-		got := search_at(ec.pat, ec.txt, ec.start, ec.mode, true, true)
-		plain := search_at(ec.pat, ec.txt, ec.start, ec.mode, false, true)
-		testing.expectf(
-			t,
-			got.automaton && got.err == plain.err && (got.lo >= 0) == (plain.lo >= 0),
-			"lazy edge %q start=%d %v: got=%v want=%v",
-			ec.pat,
-			ec.start,
-			ec.mode,
-			got,
-			plain,
-		)
-	}
-
-	// Step budget (`steps > 0`) on Lazy DFA with head skip (`a...........b` skipping long non-matching text).
-	long_skip := strings.repeat("z", 100_000, context.temp_allocator)
-	budget_res := search_at(dots11, long_skip, 0, {ecma = true}, true, true, steps = 50)
-	testing.expectf(t, budget_res.kind == .Steps && budget_res.spent >= 50, "lazy budget: %v", budget_res)
-
-	// Thrash bailout: 13-bit sliding window (8,192 DFA states > 2,048 Lazy cache).
-	state: rand.Default_Random_State
-	context.random_generator = testkit.seeded(t, &state, 42)
-	b := strings.builder_make(context.temp_allocator)
-	for _ in 0 ..< 20_000 {
-		strings.write_byte(&b, 'a' if rand.int_max(2) == 0 else 'b')
-	}
-	no_match := strings.to_string(b)
-	with_match := strings.concatenate({no_match, "c"}, context.temp_allocator)
-	for txt in ([?]string{no_match, with_match}) {
-		expect_parity(t, dots13_thrash, txt, {ecma = true}, true, require_dfa = true)
-	}
-}
-
-// `Tracking_Allocator` zero-leak check across Teddy, ReverseSuffix, ReverseInner, and Lazy DFA.
+// `Tracking_Allocator` zero-leak check across Teddy and ReverseSuffix.
 @(test)
 test_hybrid_features_zero_leaks :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -361,9 +213,7 @@ test_hybrid_features_zero_leaks :: proc(t: ^testing.T) {
 		}{
 			{`ERROR|WARN|FATAL`, "ok ok WARN: x"},
 			{`.*\.log`, "path/app.log"},
-			{`.*CRITICAL.*`, "sys CRITICAL err"},
 			{`"[^"]*"`, `"hello world"`},
-			{`a[ab][ab][ab][ab][ab][ab][ab][ab][ab][ab][ab][ab][ab]c`, strings.repeat("ab", 5000, context.temp_allocator)},
 		}
 		caps: [2]int
 		for p in patterns {

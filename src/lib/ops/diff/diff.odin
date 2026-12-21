@@ -83,6 +83,7 @@ Result :: struct {
 	arena:       ^mem.Dynamic_Arena,
 }
 
+@(private)
 Error :: runtime.Allocator_Error
 
 destroy_result :: proc(r: ^Result) {
@@ -138,26 +139,6 @@ when size_of(int) == 8 {
 	#assert(size_of(Walk_Task) == 104)
 }
 
-// Whether `doc` is cut or holds only a partial subset of its values (matching `lib/ops/css`).
-@(private, require_results)
-is_partial_doc :: proc "contextless" (doc: ^tape.Document) -> bool #no_bounds_check {
-	if .Cut in doc.flags {
-		return true
-	}
-	if doc.partial == nil {
-		return false
-	}
-	if .Borrowed not_in doc.flags || len(doc.nodes) == 0 {
-		return true
-	}
-	for t in doc.nodes {
-		if t.kind > .Plain && t.spelling & tape.CONTAINER_PARTIAL != 0 {
-			return true
-		}
-	}
-	return false
-}
-
 @(private)
 destroy_arena :: proc(arena: ^^mem.Dynamic_Arena) {
 	if arena^ != nil {
@@ -168,9 +149,17 @@ destroy_arena :: proc(arena: ^^mem.Dynamic_Arena) {
 	}
 }
 
-@(private)
-close_differ :: proc(d: ^Differ) {
-	mem.dynamic_arena_destroy(&d.scratch_arena)
+@(private, require_results)
+alloc_hashes :: proc(d: ^Differ, ra, rb: tape.Node_Index) -> Error {
+	if ka := d.docs[0].nodes[ra].kind; ka > .Plain && ka == d.docs[1].nodes[rb].kind {
+		d.hashes[0] = make([]u64, len(d.docs[0].nodes), d.scratch) or_return
+		if d.docs[0] == d.docs[1] {
+			d.hashes[1] = d.hashes[0]
+		} else {
+			d.hashes[1] = make([]u64, len(d.docs[1].nodes), d.scratch) or_return
+		}
+	}
+	return nil
 }
 
 @(private, require_results)
@@ -221,13 +210,10 @@ open_differ :: proc(d: ^Differ, a, b: ^tape.Document, opts: Options, allocator: 
 		d.indexes[0] = {allocator = d.scratch, seed = opts.seed}
 		d.readers[0] = {doc = a, index = &d.indexes[0]}
 		d.readers[1] = {doc = a, index = &d.indexes[0]}
-		d.hashes[0] = make([]u64, len(a.nodes), d.scratch) or_return
-		d.hashes[1] = d.hashes[0]
 	} else {
 		for side in 0 ..< 2 {
 			d.indexes[side] = {allocator = d.scratch, seed = opts.seed}
 			d.readers[side] = {doc = d.docs[side], index = &d.indexes[side]}
-			d.hashes[side] = make([]u64, len(d.docs[side].nodes), d.scratch) or_return
 		}
 	}
 	d.old.allocator = d.scratch
@@ -247,12 +233,12 @@ diff_documents :: proc(a, b: ^tape.Document, opts := Options{}, allocator := con
 	if a == nil || b == nil {
 		return {}, nil
 	}
-	if is_partial_doc(a) || is_partial_doc(b) {
+	if tape.is_partial_doc(a) || tape.is_partial_doc(b) {
 		return {partial = true}, nil
 	}
 	d: Differ
 	out_arena := open_differ(&d, a, b, opts, allocator) or_return
-	defer close_differ(&d)
+	defer mem.dynamic_arena_destroy(&d.scratch_arena)
 	defer if out_arena != nil {
 		destroy_arena(&out_arena)
 	}
@@ -267,6 +253,7 @@ diff_documents :: proc(a, b: ^tape.Document, opts := Options{}, allocator := con
 	case pb != .Found:
 		emit(&d, {op = .Removed, old_node = ra, new_node = tape.NO_NODE}) or_return
 	case:
+		alloc_hashes(&d, ra, rb) or_return
 		walk_diff(&d, ra, rb) or_return
 		if !d.too_deep && !d.truncated && !d.scratch_gate.refused {
 			for rule, i in d.opts.keys {
@@ -361,7 +348,7 @@ walk_diff :: proc(d: ^Differ, root_a, root_b: tape.Node_Index) -> Error {
 		switch {
 		case ca != cb:
 			emit(d, {op = .Changed, old_node = val_first_node(a), new_node = val_first_node(b), kind_changed = true}) or_return
-		case ca == .Object && depth < d.opts.max_depth:
+		case (ca == .Object || ca == .Array) && depth < d.opts.max_depth:
 			if vals_equal(d, a, b, depth) && (d.active_facts == {} || quiet(d, a, b)) {
 				continue
 			}
@@ -371,19 +358,12 @@ walk_diff :: proc(d: ^Differ, root_a, root_b: tape.Node_Index) -> Error {
 			if d.too_deep {
 				return nil
 			}
-			push_object_tasks(d, &stack, a.node, b.node, depth) or_return
-		case ca == .Array && depth < d.opts.max_depth:
-			rule, rule_idx, keyed := match_key_rule(d)
-			if vals_equal(d, a, b, depth) && (d.active_facts == {} || quiet(d, a, b)) {
-				continue
+			if ca == .Object {
+				push_object_tasks(d, &stack, a.node, b.node, depth) or_return
+			} else {
+				rule, rule_idx, keyed := match_key_rule(d)
+				push_array_tasks(d, &stack, a, b, depth, rule, rule_idx, keyed) or_return
 			}
-			if d.scratch_gate.refused {
-				return .Out_Of_Memory
-			}
-			if d.too_deep {
-				return nil
-			}
-			push_array_tasks(d, &stack, a, b, depth, rule, rule_idx, keyed) or_return
 		case !vals_equal_exact(d, a, b, depth, 0, 1):
 			if d.scratch_gate.refused {
 				return .Out_Of_Memory
@@ -421,7 +401,12 @@ emit :: proc(d: ^Differ, c: Change) -> Error {
 
 @(private = "file", require_results)
 push_object_tasks :: proc(d: ^Differ, stack: ^[dynamic]Walk_Task, a, b: tape.Node_Index, depth: int) -> Error {
-	members := collect_object_members(d, a, b) or_return
+	members, undecodable := collect_object_members(d, a, b) or_return
+	if undecodable {
+		emit(d, {op = .Changed, old_node = a, new_node = b}) or_return
+		d.truncated = true
+		return nil
+	}
 	#reverse for m in members {
 		step := tape.Step(tape.Name(m.name))
 		append(stack, Walk_Task {
@@ -504,15 +489,10 @@ push_array_tasks :: proc(d: ^Differ, stack: ^[dynamic]Walk_Task, a, b: Val, dept
 			d.truncated = true
 			return nil
 		}
-		if len(xs) == 0 {
-			for j := len(ys) - 1; j >= 0; j -= 1 {
-				push_elem_pair(stack, xs, ys, -1, j, depth) or_return
-			}
-			return nil
-		}
-		if len(ys) == 0 {
-			for i := len(xs) - 1; i >= 0; i -= 1 {
-				push_elem_pair(stack, xs, ys, i, -1, depth) or_return
+		if len(xs) == 0 || len(ys) == 0 {
+			xs_empty := len(xs) == 0
+			for k := len(ys if xs_empty else xs) - 1; k >= 0; k -= 1 {
+				push_elem_pair(stack, xs, ys, -1 if xs_empty else k, k if xs_empty else -1, depth) or_return
 			}
 			return nil
 		}
@@ -535,6 +515,7 @@ push_array_tasks :: proc(d: ^Differ, stack: ^[dynamic]Walk_Task, a, b: Val, dept
 				j += 1
 			}
 			if i == lo_i && j == lo_j {
+				d.truncated = true
 				break
 			}
 			for k in 0 ..< max(i - lo_i, j - lo_j) {

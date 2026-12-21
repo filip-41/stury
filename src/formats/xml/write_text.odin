@@ -269,13 +269,8 @@ XML_ESCAPED := [256]bool{0 ..< 9 = true, 11 ..< 32 = true, '&' = true, '<' = tru
 // Conservative 8-byte SWAR check for XML-escaped bytes (also flags `\t`/`\n`, refined by scalar tail).
 @(private = "file")
 xml_word_hits :: #force_inline proc "contextless" (x: u64) -> bool {
-	ONES :: u64(0x0101_0101_0101_0101)
-	HIGH :: u64(0x8080_8080_8080_8080)
-	has_zero :: #force_inline proc "contextless" (x: u64) -> u64 {
-		return (x - ONES) & ~x & HIGH
-	}
-	small := (x - 0x20 * ONES) & ~x & HIGH
-	return small | has_zero(x ~ '&' * ONES) | has_zero(x ~ '<' * ONES) | has_zero(x ~ '>' * ONES) | has_zero(x ~ 0xEF * ONES) != 0
+	small := (x - 0x20 * kernel.SWAR_ONES) & ~x & kernel.SWAR_HIGH
+	return small | kernel.swar_has_zero(x ~ '&' * kernel.SWAR_ONES) | kernel.swar_has_zero(x ~ '<' * kernel.SWAR_ONES) | kernel.swar_has_zero(x ~ '>' * kernel.SWAR_ONES) | kernel.swar_has_zero(x ~ 0xEF * kernel.SWAR_ONES) != 0
 }
 
 when !kernel.NO_SIMD {

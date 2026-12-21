@@ -7,9 +7,6 @@ import "stury:lib/base/spell"
 // Shared streaming piece-by-piece text helpers for binary, columnar, spreadsheet, and tabular formats:
 // tolerated UTF-8 replacement, buffer decode, comparison, and hashing.
 
-@(private = "file", rodata)
-REPLACEMENT_BYTES := spell.REPLACEMENT
-
 // Returns the next well-formed UTF-8 slice from `src[pos^:end]`, or a read-only U+FFFD slice for a maximal
 // ill-formed subpart, advancing `pos^` past the bytes consumed. Caller guarantees `pos^ < end <= u64(len(src))`.
 @(require_results)
@@ -26,7 +23,7 @@ lax_utf8_piece :: proc "contextless" (src: []u8, pos: ^u64, end: u64) -> []u8 #n
 		if step != .Ok {
 			if q == pos^ {
 				pos^ = u64(intrinsics.ptr_sub(next, base))
-				return REPLACEMENT_BYTES[:]
+				return spell.REPLACEMENT[:]
 			}
 			break
 		}
@@ -67,20 +64,10 @@ stream_same_text :: #force_inline proc "contextless" (
 	a, b := init(src, t), init(other, o)
 	x, y: []u8
 	for {
-		for len(x) == 0 {
-			piece, ok := next(&a)
-			if !ok {
-				break
-			}
-			x = piece
-		}
-		for len(y) == 0 {
-			piece, ok := next(&b)
-			if !ok {
-				break
-			}
-			y = piece
-		}
+		ok := true
+		for len(x) == 0 && ok { x, ok = next(&a) }
+		ok = true
+		for len(y) == 0 && ok { y, ok = next(&b) }
 		if len(x) == 0 || len(y) == 0 {
 			return len(x) == 0 && len(y) == 0
 		}
@@ -158,19 +145,19 @@ lax_text_decode :: proc "contextless" (src: []u8, t: Token, buf: []u8) -> (s: st
 		return "", false
 	}
 	if t.spelling & SPELLING_LAX != 0 {
-		pos := t.lo
-		end := t.lo + u64(t.n)
-		w := 0
-		for pos < end {
-			piece := lax_utf8_piece(src, &pos, end)
-			if len(piece) > len(buf) - w {
-				return "", false
-			}
-			w += copy(buf[w:], piece)
-		}
-		return string(buf[:w]), true
+		r := lax_text_run(src, t)
+		return stream_text_decoded(&r, buf, lax_text_next)
 	}
 	return string(src[t.lo:][:t.n]), true
+}
+
+// Neutral `Format` callbacks for decoded UTF-8 byte spans.
+plain_same_text :: proc "contextless" (src: []u8, t: Token, other: []u8, o: Token) -> bool {
+	return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
+}
+
+plain_key_hash :: proc "contextless" (src: []u8, t: Token, seed: u64 = 0) -> u32 {
+	return text_hash(src[t.lo:][:t.n], seed)
 }
 
 // Compares decoded text of scalar `t` of `src` and scalar `o` of `other` for formats whose only decoding is

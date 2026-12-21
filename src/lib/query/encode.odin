@@ -302,16 +302,11 @@ text_lossy :: proc(h: ^Heap, bytes: []u8) -> (res: Value, status: Status) {
 	return text_value(h, string(fixed[:]))
 }
 
-@(private)
-HEX_DIGITS :: "0123456789abcdef"
-@(private = "file")
-HEX_DIGITS_UPPER :: "0123456789ABCDEF"
-
 // `s` as lowercase hex.
 @(require_results)
 encode_hex :: proc(h: ^Heap, s: string) -> (res: Value, status: Status) {
 	v, out := make_text(h, 2 * len(s)) or_return
-	digits := HEX_DIGITS
+	digits := spell.HEX_LOWER
 	for c, i in transmute([]u8)s {
 		out[2 * i], out[2 * i + 1] = digits[c >> 4], digits[c & 15]
 	}
@@ -354,7 +349,7 @@ percent_encode :: proc(h: ^Heap, s: string, keep: string) -> (res: Value, status
 		n += 1 if kept(c, keep) else 3
 	}
 	v, out := make_text(h, n) or_return
-	upper := HEX_DIGITS_UPPER
+	upper := spell.HEX_UPPER
 	k := 0
 	for c in transmute([]u8)s {
 		if kept(c, keep) {
@@ -389,12 +384,11 @@ uri_decode :: proc(h: ^Heap, s: string) -> (res: Value, ok: bool, status: Status
 			if i + 2 >= len(raw) {
 				return NULL, false, .Ok
 			}
-			hi := spell.HEX_NIBBLE[raw[i + 1]]
-			lo := spell.HEX_NIBBLE[raw[i + 2]]
-			if (hi | lo) & 0xF0 != 0 {
+			hb, hb_ok := spell.hex_byte(raw[i + 1], raw[i + 2])
+			if !hb_ok {
 				return NULL, false, .Ok
 			}
-			b = (hi << 4) | lo
+			b = hb
 			i += 3
 		} else {
 			i += 1

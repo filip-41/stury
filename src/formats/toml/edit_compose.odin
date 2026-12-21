@@ -117,13 +117,13 @@ section_fast_emit :: proc(user: rawptr, ov: ^edit.Overlay, doc: ^tape.Document, 
 	cx := (^Section_Cx)(user)
 	cx.allocator, cx.splices = scratch, splices
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in edit.dynamic_iter_next(&it) {
+	for n, _ in handle_map.dynamic_iterate(&it) {
 		if n.state == .Replaced && n.has_edits && n.base != tape.NO_NODE && doc.nodes[n.base].role == .Value {
 			if n.base == tape.ROOT {
 				return false, nil
 			}
 			if n.val.kind == .Null || n.val.kind == .None {
-				return false, edit.refuse(.Unspellable_Value, "TOML has no null value", n.base)
+				return false, edit.refuse(.Unspellable_Value, "TOML has no null value")
 			}
 			if n.val.kind == .Raw {
 				validate_toml_raw_value(n.val.text, cx.spec, cx.opts.budget, scratch, n.base) or_return
@@ -137,7 +137,7 @@ section_fast_emit :: proc(user: rawptr, ov: ^edit.Overlay, doc: ^tape.Document, 
 				}
 				lo, hi, lok := edit.node_byte_span(doc, n.base)
 				if !lok {
-					return false, edit.refuse(.Bad_Handle, "cannot locate base value span", n.base)
+					return false, edit.refuse(.Bad_Handle, "cannot locate base value span")
 				}
 				edit.push_splice(cx.splices, lo, hi, transmute([]u8)n.val.text, n.base, subtree_only = true) or_return
 			} else {
@@ -213,12 +213,12 @@ section_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, 
 @(private = "file")
 append_toml_comments :: proc(cx: ^Section_Cx, values: []string, padded, inline: bool, out: ^[dynamic]u8, node: tape.Node_Index, lo: u64 = 0, lead_space := true) -> edit.Error {
 	if inline && len(values) > 1 {
-		return edit.refuse(.Fact_No_Place, "a TOML line holds at most one inline comment", node, lo)
+		return edit.refuse(.Fact_No_Place, "a TOML line holds at most one inline comment", lo)
 	}
 	for line in values {
 		for c in transmute([]u8)line {
 			if (c < 0x20 && c != '\t') || c == 0x7F {
-				return edit.refuse(.Fact_No_Place, "TOML comment contains disallowed control byte", node, lo)
+				return edit.refuse(.Fact_No_Place, "TOML comment contains disallowed control byte", lo)
 			}
 		}
 		append(out, " #" if (inline && lead_space) else "#") or_return
@@ -304,7 +304,7 @@ emit_section_full_reflow :: proc(cx: ^Section_Cx) -> edit.Error {
 
 @(private)
 reflow_or_refuse :: proc(cx: ^Section_Cx, msg: string, node: tape.Node_Index) -> edit.Error {
-	return emit_section_full_reflow(cx) if cx.opts.reflow else edit.refuse(.Layout_Reflow_Needed, msg, node)
+	return emit_section_full_reflow(cx) if cx.opts.reflow else edit.refuse(.Layout_Reflow_Needed, msg)
 }
 
 @(private)
@@ -456,7 +456,7 @@ emit_section_replace :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node
 		return nil
 	}
 	if n.val.kind == .Null || n.val.kind == .None {
-		return edit.refuse(.Unspellable_Value, "TOML has no null value", n.base)
+		return edit.refuse(.Unspellable_Value, "TOML has no null value")
 	}
 	base_kind := cx.doc.nodes[n.base].kind
 	if (base_kind == .Object || base_kind == .Array) && tape.style(cx.doc, n.base) != .Flow {
@@ -468,7 +468,7 @@ emit_section_replace :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node
 	}
 	lo, hi, ok := edit.node_byte_span(cx.doc, n.base)
 	if !ok {
-		return edit.refuse(.Bad_Handle, "cannot locate base value span", n.base)
+		return edit.refuse(.Bad_Handle, "cannot locate base value span")
 	}
 	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
 	spell_toml_val(cx, h, &buf) or_return
@@ -505,7 +505,7 @@ emit_section_facts :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node, 
 			emit_toml_comment(cx, n.base, f, stmt_ls, lo, cmt_hi, fr) or_return
 		case .Comment_Foot:
 			if n.base != tape.ROOT {
-				return edit.refuse(.Fact_No_Place, "TOML table has no foot comment", n.base, lo)
+				return edit.refuse(.Fact_No_Place, "TOML table has no foot comment", lo)
 			}
 			emit_toml_foot_comment(cx, f) or_return
 		case .Tag:
@@ -516,10 +516,10 @@ emit_section_facts :: proc(cx: ^Section_Cx, h: edit.Handle, n: ^edit.Edit_Node, 
 				continue
 			}
 			if len(f.values) == 0 {
-				return edit.refuse(.Fact_No_Place, "TOML tag requires a datetime type name", n.base, lo)
+				return edit.refuse(.Fact_No_Place, "TOML tag requires a datetime type name", lo)
 			}
 			if edit.node_kind(cx.ov, h) != .String {
-				return edit.refuse(.Fact_No_Place, "TOML tag applies only to a datetime string", n.base, lo)
+				return edit.refuse(.Fact_No_Place, "TOML tag applies only to a datetime string", lo)
 			}
 			tag_override = f.values[0]
 			if n.state != .Replaced {
@@ -570,11 +570,11 @@ emit_toml_comment :: proc(cx: ^Section_Cx, node: tape.Node_Index, f: edit.Fact_O
 	anchor := val_hi if inline else stmt_ls
 	if fr.in_inline {
 		if !fr.inline_multiline || (fr.inline_is_obj && cx.spec != .Toml_1_1) {
-			return edit.refuse(.Fact_No_Place, "cannot place comment inside single-line TOML inline container", node, val_lo)
+			return edit.refuse(.Fact_No_Place, "cannot place comment inside single-line TOML inline container", val_lo)
 		}
 		if !inline {
 			if !fr.inline_is_obj && !edit.first_on_line(cx.src, val_lo) {
-				return edit.refuse(.Fact_No_Place, "cannot place head comment mid-line inside TOML inline container", node, val_lo)
+				return edit.refuse(.Fact_No_Place, "cannot place head comment mid-line inside TOML inline container", val_lo)
 			}
 		} else {
 			q := edit.skip_hws(cx.src, val_hi, u64(len(cx.src)))
@@ -583,7 +583,7 @@ emit_toml_comment :: proc(cx: ^Section_Cx, node: tape.Node_Index, f: edit.Fact_O
 				q = edit.skip_hws(cx.src, anchor, u64(len(cx.src)))
 			}
 			if q < u64(len(cx.src)) && cx.src[q] != '\n' && cx.src[q] != '\r' && cx.src[q] != '#' {
-				return edit.refuse(.Fact_No_Place, "cannot place inline comment before another item on the same line", node, val_hi)
+				return edit.refuse(.Fact_No_Place, "cannot place inline comment before another item on the same line", val_hi)
 			}
 		}
 	}

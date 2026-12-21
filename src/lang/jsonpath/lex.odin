@@ -3,6 +3,7 @@ package jsonpath
 import "base:runtime"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/query"
 
@@ -11,7 +12,7 @@ import "stury:lib/query"
 // RFC 9535 §2.1 blank space: ONLY SP (0x20), HTAB (0x09), LF (0x0A), CR (0x0D).
 @(private = "file")
 is_blank :: #force_inline proc "contextless" (c: u8) -> bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+	return kernel.is_ws(c)
 }
 
 @(private)

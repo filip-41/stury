@@ -63,8 +63,8 @@ record_walk_concat :: #force_inline proc(
 }
 
 // Walks tree `nodes` in pre-order (root at index 0) counting non-scalar containers against `left`.
-// Returns `(at, true)` at the first container that exhausts `left`, or `(0, false)` when every container fits.
-@(private, require_results)
+// Preconditions: `len(nodes) > 0` and `left > 0`. Returns `(at, true)` at the first container that exhausts `left`.
+@(private = "file", require_results)
 tree_steps_past :: #force_inline proc "contextless" (
 	nodes: []$N,
 	left: u64,
@@ -98,7 +98,7 @@ tree_steps_past :: #force_inline proc "contextless" (
 
 // Resolves `path` from the root (index 0) of tree `t`, each `tape.Name` an object child and each `tape.Index`
 // an array element, returning `NIL` when any step fails.
-@(private, require_results)
+@(private = "file", require_results)
 tree_path_node :: #force_inline proc "contextless" (
 	t: ^$T,
 	path: []tape.Step,
@@ -131,8 +131,8 @@ tree_path_node :: #force_inline proc "contextless" (
 	return at
 }
 
-// Consumes the root step against `steps`, checks `Budget.steps` across `t.nodes` when `r.path` is non-empty,
-// resolves `r.path`, validates the target container kind against `r.framing`, and sets `member`.
+// Consumes the root step against `steps` (must be initialized with `tape.read_steps(r.opts)`), checks `Budget.steps`
+// across `t.nodes` when `r.path` is non-empty, resolves `r.path`, validates framing, and sets `member`.
 @(require_results)
 tree_members_select :: #force_inline proc "contextless" (
 	r: ^tape.Records,
@@ -145,10 +145,6 @@ tree_members_select :: #force_inline proc "contextless" (
 	$find_child: proc "contextless" (t: ^T, id: u32, name: string) -> u32,
 ) -> bool #no_bounds_check {
 	steps^ -= 1
-	if steps^ == 0 {
-		r.err, r.at = tape.Exceeded{kind = .Steps}, .Done
-		return false
-	}
 	if len(r.path) > 0 && r.opts.budget.steps != 0 {
 		is_cont :: #force_inline proc "contextless" (nd: ^type_of(t.nodes[0])) -> bool {
 			return nd.meta.kind != .Scalar

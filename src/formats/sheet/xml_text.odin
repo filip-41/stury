@@ -152,9 +152,14 @@ xml_unescape_append :: proc(dst: ^[dynamic]u8, raw: string, is_cdata: bool, has_
 }
 
 @(private, require_results)
-xml_validate_entities :: proc "contextless" (raw: string, base_pos: int) -> tape.Error {
-	if bad := spell.xml_validate_basic_entities(transmute([]u8)raw); bad >= 0 {
-		return fault_at(u64(base_pos + bad), .Bad_Xml)
+xml_validate_entities :: proc "contextless" (raw: string, base_pos: int) -> tape.Error #no_bounds_check {
+	p := raw_data(raw)
+	end := p[len(raw):]
+	for i := 0; i < len(raw); {
+		if raw[i] != '&' { i += 1; continue }
+		rn, _, st := spell.xml_basic_ref(p[i:], end)
+		if st != .Ok { return fault_at(u64(base_pos + i), .Bad_Xml) }
+		i += rn
 	}
 	return nil
 }
@@ -198,9 +203,10 @@ xml_has_illegal_ctrl :: proc "contextless" (s: string) -> bool {
 }
 
 @(private, require_results)
-xml_append_escaped :: proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
+xml_append_escaped :: proc(dst: ^[dynamic]u8, s: string, attr := false, has_ctl_ws: ^bool = nil) -> runtime.Allocator_Error {
 	b := transmute([]u8)s
 	start := 0
+	ws := false
 	for i := 0; i < len(b); i += 1 {
 		esc: string
 		switch b[i] {
@@ -209,85 +215,29 @@ xml_append_escaped :: proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocator_Er
 		case '>':  esc = "&gt;"
 		case '"':  esc = "&quot;"
 		case '\'': esc = "&apos;"
-		case '\r': esc = "&#13;"
+		case '\r': ws = true; esc = "&#13;"
+		case '\n': ws = true; if !attr { continue }; esc = "&#10;"
+		case '\t': ws = true; if !attr { continue }; esc = "&#9;"
 		case:      continue
 		}
-		if i > start {
-			append(dst, ..b[start:i]) or_return
-		}
+		if i > start { append(dst, ..b[start:i]) or_return }
 		append(dst, ..transmute([]u8)esc) or_return
 		start = i + 1
 	}
-	if start < len(b) {
-		append(dst, ..b[start:]) or_return
-	}
+	if start < len(b) { append(dst, ..b[start:]) or_return }
+	if has_ctl_ws != nil { has_ctl_ws^ = ws }
 	return nil
 }
 
-// Single-pass XML text escaper that also reports whether `s` contained `\n`, `\r`, or `\t`
-// so `<t>` callers avoid a second pass over string bytes for `xml:space="preserve"`.
 @(private, require_results)
-xml_append_escaped_ws :: proc(dst: ^[dynamic]u8, s: string) -> (has_ctl_ws: bool, err: runtime.Allocator_Error) {
-	b := transmute([]u8)s
-	start := 0
-	for i := 0; i < len(b); i += 1 {
-		esc: string
-		switch b[i] {
-		case '&':  esc = "&amp;"
-		case '<':  esc = "&lt;"
-		case '>':  esc = "&gt;"
-		case '"':  esc = "&quot;"
-		case '\'': esc = "&apos;"
-		case '\r':
-			has_ctl_ws = true
-			esc = "&#13;"
-		case '\n', '\t':
-			has_ctl_ws = true
-			continue
-		case:
-			continue
-		}
-		if i > start {
-			append(dst, ..b[start:i]) or_return
-		}
-		append(dst, ..transmute([]u8)esc) or_return
-		start = i + 1
-	}
-	if start < len(b) {
-		append(dst, ..b[start:]) or_return
-	}
-	return has_ctl_ws, nil
+xml_append_escaped_ws :: #force_inline proc(dst: ^[dynamic]u8, s: string) -> (has_ctl_ws: bool, err: runtime.Allocator_Error) {
+	err = xml_append_escaped(dst, s, false, &has_ctl_ws)
+	return has_ctl_ws, err
 }
 
-// Escapes XML attribute values including `\n` and `\t` so XML 1.0 §3.3.3 attribute-value
-// normalization does not collapse them to ASCII space.
 @(private, require_results)
-xml_append_attr_escaped :: proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
-	b := transmute([]u8)s
-	start := 0
-	for i := 0; i < len(b); i += 1 {
-		esc: string
-		switch b[i] {
-		case '&':  esc = "&amp;"
-		case '<':  esc = "&lt;"
-		case '>':  esc = "&gt;"
-		case '"':  esc = "&quot;"
-		case '\'': esc = "&apos;"
-		case '\r': esc = "&#13;"
-		case '\n': esc = "&#10;"
-		case '\t': esc = "&#9;"
-		case:      continue
-		}
-		if i > start {
-			append(dst, ..b[start:i]) or_return
-		}
-		append(dst, ..transmute([]u8)esc) or_return
-		start = i + 1
-	}
-	if start < len(b) {
-		append(dst, ..b[start:]) or_return
-	}
-	return nil
+xml_append_attr_escaped :: #force_inline proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
+	return xml_append_escaped(dst, s, true)
 }
 
 // Cold path for elements with >32 attributes: validates remaining attributes using an O(1) hash set

@@ -307,7 +307,7 @@ find_object_member_ci :: proc(doc: ^tape.Document, obj: tape.Node_Index, name: s
 		if k_idx == tape.NO_NODE {
 			continue
 		}
-		if ks, ok := tape.node_text(doc, k_idx, stack[:]); ok && ascii_eq_fold(ks, name) {
+		if ks, ok := tape.node_text(doc, k_idx, stack[:]); ok && spell.ascii_eq_fold(ks, name) {
 			val, found = v_idx, true
 			if pol == .First {
 				return

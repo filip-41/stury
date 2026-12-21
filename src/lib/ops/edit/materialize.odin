@@ -1,7 +1,6 @@
 package edit
 
 import "base:runtime"
-import "core:slice"
 import "stury:lib/base/spell"
 import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
@@ -40,7 +39,7 @@ Mat_Frame :: struct {
 	is_obj, has_children, pending_val, check_by_base: bool,
 	elems:                                            []Effective_Element,
 	members:                                          []Effective_Member,
-	owned_keys:                                       []string,
+	owned_keys:                                       string,
 	base_c, base_end, base_cur:                       tape.Node_Index,
 	children:                                         tape.Children,
 }
@@ -57,7 +56,8 @@ Mat_Cx :: struct {
 @(private = "file")
 mat_key_spelling :: #force_inline proc "contextless" (ov: ^Overlay, opts: Materialize_Options, kn: tape.Node_Index, renamed := false, key_text := "") -> u16 #no_bounds_check {
 	has_kn := kn != tape.NO_NODE && uint(kn) < uint(len(ov.base.nodes))
-	ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && ((has_kn && tape.is_doc_text_key(ov.base, ov.base.nodes[kn])) || (!has_kn && key_text == tape.TEXT_KEY))) else u16(0)
+	use_base_tk := has_kn && !renamed
+	ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && ((use_base_tk && tape.is_doc_text_key(ov.base, ov.base.nodes[kn])) || (!use_base_tk && key_text == tape.TEXT_KEY))) else u16(0)
 	if has_kn && opts.key_spelling_mask != 0 && (!renamed || opts.keep_renamed_key_spelling) && opts.target_format != nil && ov.base.format != nil && opts.target_format.id == ov.base.format.id {
 		ksp |= ov.base.nodes[kn].spelling & opts.key_spelling_mask
 	}
@@ -109,9 +109,9 @@ materialize_subtree :: proc(
 	cx.decode_scratch.allocator = allocator
 	nodes_hint := 32
 	if base_node != tape.NO_NODE && uint(base_node) < uint(len(ov.base.nodes)) && ov.base.nodes[base_node].kind >= .Array {
-		nodes_hint = max(nodes_hint, int(ov.base.nodes[base_node].n))
+		nodes_hint = max(nodes_hint, int(min(u64(ov.base.nodes[base_node].n), u64(1 << 20))))
 	}
-	docbuf.init(&cx.buf, max(256, nodes_hint * MAT_BYTES_PER_NODE), nodes_hint, 8, 4, allocator) or_return
+	docbuf.init(&cx.buf, max(256, nodes_hint * MAT_BYTES_PER_NODE), nodes_hint, 0, 0, allocator) or_return
 	defer {
 		for &fr in cx.stack {
 			if fr.has_children {
@@ -222,7 +222,7 @@ materialize_subtree :: proc(
 	if wrapped {
 		cx.nodes[0].n, cx.nodes[0].spelling = u32(len(cx.nodes)), 1
 	}
-	if opts.tracked_node != nil && opts.tracked_node^ == tape.NO_NODE && opts.track_handle != NO_HANDLE {
+	if opts.tracked_node != nil && opts.tracked_node^ == tape.NO_NODE && opts.track_handle != NO_HANDLE && (root_h == ov.root || (root_h == NO_HANDLE && base_node == tape.ROOT)) {
 		if rn, rok := get_node(ov, opts.track_handle); rok && rn.handle == ov.root {
 			opts.tracked_node^ = 2 if wrapped else 0
 		}
@@ -452,7 +452,7 @@ dedup_effective_members :: proc(members: []Effective_Member, allocator: runtime.
 }
 
 @(private = "file")
-materialize_obj_members :: proc(ov: ^Overlay, obj_h: Handle, opts: Materialize_Options, allocator: runtime.Allocator) -> (members: []Effective_Member, owned_keys: []string, err: runtime.Allocator_Error) {
+materialize_obj_members :: proc(ov: ^Overlay, obj_h: Handle, opts: Materialize_Options, allocator: runtime.Allocator) -> (members: []Effective_Member, owned_keys: string, err: runtime.Allocator_Error) {
 	ms, oks := effective_members(ov, obj_h, allocator) or_return
 	defer if err != nil {
 		destroy_effective_members(ms, oks, allocator)
@@ -463,31 +463,33 @@ materialize_obj_members :: proc(ov: ^Overlay, obj_h: Handle, opts: Materialize_O
 	if .Flatten_Arrays not_in opts.flags || len(ms) == 0 {
 		return ms, oks, nil
 	}
-	has_arr := false
+	replaced_keys: map[string]struct{}
+	defer delete(replaced_keys)
 	for m in ms {
 		if cn, ok := get_node(ov, m.handle); ok && cn.state == .Replaced && cn.val.kind == .Array {
-			has_arr = true
-			break
+			if replaced_keys == nil {
+				replaced_keys = make(map[string]struct{}, 4, allocator) or_return
+			}
+			if _, merr := map_insert(&replaced_keys, m.key, struct{}{}); merr != nil {
+				return nil, "", merr
+			}
 		}
 	}
-	if !has_arr {
+	if replaced_keys == nil {
 		return ms, oks, nil
 	}
 	flat := make([dynamic]Effective_Member, 0, len(ms) + 4, allocator) or_return
 	defer if err != nil {
 		delete(flat)
 	}
-	replaced_keys := make([dynamic]string, 0, 2, allocator) or_return
-	defer delete(replaced_keys)
 	for m in ms {
-		if m.base_val != tape.NO_NODE && !m.is_inserted && slice.contains(replaced_keys[:], m.key) {
-			continue
-		}
 		if cn, ok := get_node(ov, m.handle); ok && cn.state == .Replaced && cn.val.kind == .Array {
-			append(&replaced_keys, m.key) or_return
 			for eh in cn.elems {
 				append(&flat, Effective_Member{m.key, eh, tape.NO_NODE, tape.NO_NODE, -1, -1, true, false}) or_return
 			}
+			continue
+		}
+		if m.base_val != tape.NO_NODE && !m.is_inserted && m.key in replaced_keys {
 			continue
 		}
 		append(&flat, m) or_return

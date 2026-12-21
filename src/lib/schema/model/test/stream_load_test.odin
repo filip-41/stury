@@ -374,6 +374,7 @@ model_streaming_wide_structs_and_fields_set :: proc(t: ^testing.T) {
 	util.deadline(t)
 	reg: model.Registry
 	defer model.destroy(&reg)
+	testing.expect_value(t, model.register(&reg, Wide_140, "f065", 0), nil)
 	testing.expect_value(t, model.register(&reg, Wide_140, "f135", 777), nil)
 	testing.expect_value(t, model.register(&reg, Wide_140, "f139", "tail"), nil)
 
@@ -395,22 +396,6 @@ model_streaming_wide_structs_and_fields_set :: proc(t: ^testing.T) {
 	a := mem.tracking_allocator(&track)
 
 	{
-		// Across the 64-bit (`f063`, `f064`) and 128-bit (`f127`, `f128`) set boundaries, with the default of `f139`.
-		w_stream: Wide_140
-		defer model.free_value(&w_stream, type_info_of(Wide_140), a)
-		stream_body := `{"f000":1,"f062":62,"f063":63,"f064":64,"f127":127,"f128":128,"f138":138}`
-		testing.expect_value(t, stream_load(&m140, stream_body, &w_stream, allocator = a), nil)
-		testing.expect(t, w_stream.f000 == 1 && w_stream.f062 == 62 && w_stream.f063 == 63 && w_stream.f064 == 64 && w_stream.f127 == 127 && w_stream.f128 == 128 && w_stream.f135 == 777 && w_stream.f138 == 138 && w_stream.f139 == "tail")
-		for name in ([?]string{"f000", "f062", "f063", "f064", "f127", "f128", "f138"}) {
-			testing.expect(t, model.was_set(&m140, Wide_140, w_stream.set, name))
-		}
-		testing.expect(t, !model.was_set(&m140, Wide_140, w_stream.set, "f135"))
-		testing.expect(t, !model.was_set(&m140, Wide_140, w_stream.set, "f139"))
-
-		d_stream, ds_err := dumped(&m140, &w_stream, {exclude_unset = true})
-		testing.expect_value(t, ds_err, nil)
-		testing.expect_value(t, d_stream, stream_body)
-
 		// A duplicate at index 63 under `.Refuse`.
 		dup63: Wide_140
 		err_dup := stream_load(&m140, `{"f063":1,"f064":2,"f063":3,"f138":1}`, &dup63)
@@ -425,32 +410,24 @@ model_streaming_wide_structs_and_fields_set :: proc(t: ^testing.T) {
 		me_miss, ok_miss := miss_err.(model.Model_Error)
 		testing.expect(t, ok_miss && me_miss.kind == .Missing_Field && me_miss.pointer == "/f138")
 
-		// Load, dump, patch with rollback, validate and check on more than 128 fields.
+		// Load, dump, validate and check on more than 128 fields (including 64/128 boundaries and zero/nonzero defaults).
 		w: Wide_140
 		defer model.free_value(&w, type_info_of(Wide_140), a)
-		body := `{"f000":1,"f063":63,"f064":64,"f127":127,"f128":128,"f130":130,"f138":138,"f139":"hello"}`
+		body := `{"f000":1,"f062":62,"f063":63,"f064":64,"f127":127,"f128":128,"f130":130,"f138":138,"f139":"hello"}`
 		res := mock.check_text(body, &cp)
 		defer check.result_destroy(&res)
 		testing.expect(t, res.valid)
 
 		testing.expect_value(t, stream_load(&m140, body, &w, allocator = a), nil)
-		testing.expect(t, w.f000 == 1 && w.f063 == 63 && w.f064 == 64 && w.f127 == 127 && w.f128 == 128 && w.f130 == 130 && w.f135 == 777 && w.f138 == 138 && w.f139 == "hello")
-		testing.expect(t, model.was_set(&m140, Wide_140, w.set, "f139") && !model.was_set(&m140, Wide_140, w.set, "f135"))
+		testing.expect(t, w.f000 == 1 && w.f062 == 62 && w.f063 == 63 && w.f064 == 64 && w.f127 == 127 && w.f128 == 128 && w.f130 == 130 && w.f135 == 777 && w.f138 == 138 && w.f139 == "hello" && w.f065 == 0)
+		for name in ([?]string{"f000", "f062", "f063", "f064", "f127", "f128", "f138", "f139"}) {
+			testing.expect(t, model.was_set(&m140, Wide_140, w.set, name))
+		}
+		testing.expect(t, !model.was_set(&m140, Wide_140, w.set, "f065") && !model.was_set(&m140, Wide_140, w.set, "f135"))
 
 		text, derr := dumped(&m140, &w, {exclude_unset = true, check = true})
 		testing.expect_value(t, derr, nil)
 		testing.expect_value(t, text, body)
-
-		patch_a := `{"f137":999,"f139":"world"}`
-		testing.expect_value(t, model.patch(&m140, &w, transmute([]u8)patch_a, &mock.FMT, &mock.READS, allocator = a), nil)
-		testing.expect(t, w.f000 == 1 && w.f128 == 128 && w.f130 == 130 && w.f135 == 777 && w.f137 == 999 && w.f139 == "world")
-		testing.expect(t, model.was_set(&m140, Wide_140, w.set, "f137") && model.was_set(&m140, Wide_140, w.set, "f128"))
-
-		patch_b := `{"f137":111,"f139":"x"}`
-		perr := model.patch(&m140, &w, transmute([]u8)patch_b, &mock.FMT, &mock.READS, allocator = a)
-		expect_kind(t, perr, .Too_Short)
-		model.error_destroy(perr, a)
-		testing.expect(t, w.f137 == 999 && w.f139 == "world")
 
 		w.f137 = -5
 		sink: model.Sink
@@ -477,10 +454,10 @@ model_streaming_errors_sink_vs_first_and_rollback :: proc(t: ^testing.T) {
 	reg: model.Registry
 	defer model.destroy(&reg)
 	testing.expect_value(t, model.register(&reg, Strict_Rec, model.Extra.Forbid), nil)
-	testing.expect_value(t, model.register_after(&reg, Strict_Rec, "b", proc(v: i64, rep: ^model.Report) {
+	testing.expect_value(t, model.register(&reg, Strict_Rec, "b", proc(v: i64, rep: ^model.Report) {
 		if v == 50 { model.fail(rep, "no fifty") }
 	}), nil)
-	testing.expect_value(t, model.register_validator(&reg, Strict_Rec, proc(v: Strict_Rec, rep: ^model.Report) {
+	testing.expect_value(t, model.register(&reg, Strict_Rec, proc(v: Strict_Rec, rep: ^model.Report) {
 		if v.a == "bad" { model.fail_at(rep, "a", "struct rejected") }
 	}), nil)
 
@@ -753,21 +730,7 @@ model_streaming_leak_regressions :: proc(t: ^testing.T) {
 	defer model.destroy(&mm)
 	testing.expect_value(t, em, nil)
 
-	{
-		v: Map_Leaks_Rec
-		e := stream_load(&mm, `{"ms":{"a":"v1","a":"v2"}}`, &v)
-		defer model.error_destroy(e)
-		me, ok := e.(model.Model_Error)
-		testing.expect(t, ok && me.kind == .Duplicate_Key)
-	}
-	{
-		sink: model.Sink
-		defer model.destroy(&sink)
-		v: Map_Leaks_Rec
-		e := stream_load(&mm, `{"ms":{"a":"v1","a":"v2"}}`, &v, &sink)
-		me, ok := e.(model.Model_Error)
-		testing.expect(t, ok && me.kind == .Duplicate_Key)
-	}
+	expect_dup_refused(t, &mm, `{"ms":{"a":"v1","a":"v2"}}`)
 
 	{
 		// A repeated integer key under `.Last` replaces the value it held, which is freed. `01` spells no key.
@@ -836,21 +799,12 @@ Min_I64_Bound_Rec :: struct {
 	x: f64 `model:">=-9223372036854775808"`,
 }
 
-@(private = "file")
-parity_registry :: proc(t: ^testing.T, reg: ^model.Registry) {
-	testing.expect_value(t, model.register(reg, model.Enum_Rule{type = Stream_Code, by_number = true}), nil)
-	testing.expect_value(t, model.register(reg, Forbid_Extra_Rec, model.Extra.Forbid), nil)
-}
-
 // A memory budget refuses with `Exceeded{kind = .Memory}` and reads nothing uninitialised.
 @(test)
 memory_budget_refuses_with_a_memory_exceeded_error :: proc(t: ^testing.T) {
 	util.deadline(t)
-	reg: model.Registry
-	defer model.destroy(&reg)
-	parity_registry(t, &reg)
 	Str_Box :: struct { s: string }
-	ms, es := model.compile(&reg, Str_Box)
+	ms, es := model.compile(nil, Str_Box)
 	defer model.destroy(&ms)
 	testing.expect_value(t, es, nil)
 	big := strings.repeat("x", 512)
@@ -868,10 +822,7 @@ memory_budget_refuses_with_a_memory_exceeded_error :: proc(t: ^testing.T) {
 @(test)
 sink_truncation_is_restored_when_the_load_falls_back_to_a_document :: proc(t: ^testing.T) {
 	util.deadline(t)
-	reg: model.Registry
-	defer model.destroy(&reg)
-	parity_registry(t, &reg)
-	md, ed := model.compile(&reg, Dup_Rec)
+	md, ed := model.compile(nil, Dup_Rec)
 	defer model.destroy(&md)
 	testing.expect_value(t, ed, nil)
 	sink := model.Sink{max_errors = 1}
@@ -888,10 +839,7 @@ sink_truncation_is_restored_when_the_load_falls_back_to_a_document :: proc(t: ^t
 @(test)
 first_duplicate_map_entry_that_is_invalid_fails_as_a_document_load_does :: proc(t: ^testing.T) {
 	util.deadline(t)
-	reg: model.Registry
-	defer model.destroy(&reg)
-	parity_registry(t, &reg)
-	mm, em := model.compile(&reg, Map_Leaks_Rec)
+	mm, em := model.compile(nil, Map_Leaks_Rec)
 	defer model.destroy(&mm)
 	testing.expect_value(t, em, nil)
 	src := `{"mn":{"k":"bad","k":42}}`
@@ -913,10 +861,7 @@ first_duplicate_map_entry_that_is_invalid_fails_as_a_document_load_does :: proc(
 @(test)
 fixed_array_length_rules_emit_one_too_few_or_too_many :: proc(t: ^testing.T) {
 	util.deadline(t)
-	reg: model.Registry
-	defer model.destroy(&reg)
-	parity_registry(t, &reg)
-	mf, ef := model.compile(&reg, Fixed_Len_Rec)
+	mf, ef := model.compile(nil, Fixed_Len_Rec)
 	defer model.destroy(&mf)
 	testing.expect_value(t, ef, nil)
 	for raw in ([]string{`{"arr":[1]}`, `{"arr":[1,2,3]}`}) {
@@ -936,10 +881,7 @@ fixed_array_length_rules_emit_one_too_few_or_too_many :: proc(t: ^testing.T) {
 @(test)
 depth_budget_counts_alike_through_the_walk_and_the_document :: proc(t: ^testing.T) {
 	util.deadline(t)
-	reg: model.Registry
-	defer model.destroy(&reg)
-	parity_registry(t, &reg)
-	mp1, _ := model.compile(&reg, ^i64)
+	mp1, _ := model.compile(nil, ^i64)
 	defer model.destroy(&mp1)
 	p1a, p1b: ^i64
 	defer model.free_value(&p1a, type_info_of(^i64), context.allocator)
@@ -950,7 +892,7 @@ depth_budget_counts_alike_through_the_walk_and_the_document :: proc(t: ^testing.
 	testing.expect_value(t, e1b, nil)
 	testing.expect(t, p1a != nil && p1a^ == 42)
 
-	mp2, _ := model.compile(&reg, ^Stream_Inner)
+	mp2, _ := model.compile(nil, ^Stream_Inner)
 	defer model.destroy(&mp2)
 	p2a, p2b: ^Stream_Inner
 	e2a := stream_load(&mp2, `{"x":1}`, &p2a, nil, {budget = {depth = 1}})
@@ -959,7 +901,7 @@ depth_budget_counts_alike_through_the_walk_and_the_document :: proc(t: ^testing.
 	_, t2b := e2b.(tape.Error)
 	testing.expect(t, t2a && t2b)
 
-	mp3, _ := model.compile(&reg, ^^Stream_Inner)
+	mp3, _ := model.compile(nil, ^^Stream_Inner)
 	defer model.destroy(&mp3)
 	p3a, p3b: ^^Stream_Inner
 	e3a := stream_load(&mp3, `{"x":1}`, &p3a, nil, {budget = {depth = 2}})
@@ -976,7 +918,7 @@ loosely_spelled_numbers_load_alike_through_the_walk_and_the_document :: proc(t: 
 	util.deadline(t)
 	reg: model.Registry
 	defer model.destroy(&reg)
-	parity_registry(t, &reg)
+	testing.expect_value(t, model.register(&reg, model.Enum_Rule{type = Stream_Code, by_number = true}), nil)
 	mj, ej := model.compile(&reg, Lax_Num_Rec)
 	defer model.destroy(&mj)
 	testing.expect_value(t, ej, nil)
@@ -1001,7 +943,7 @@ forbidden_extra_keys_repeated_give_the_entries_a_document_load_gives :: proc(t: 
 	util.deadline(t)
 	reg: model.Registry
 	defer model.destroy(&reg)
-	parity_registry(t, &reg)
+	testing.expect_value(t, model.register(&reg, Forbid_Extra_Rec, model.Extra.Forbid), nil)
 	mfe, efe := model.compile(&reg, Forbid_Extra_Rec)
 	defer model.destroy(&mfe)
 	testing.expect_value(t, efe, nil)
@@ -1026,15 +968,12 @@ forbidden_extra_keys_repeated_give_the_entries_a_document_load_gives :: proc(t: 
 @(test)
 min_i64_bound_on_a_float_does_not_overflow :: proc(t: ^testing.T) {
 	util.deadline(t)
-	reg: model.Registry
-	defer model.destroy(&reg)
-	parity_registry(t, &reg)
-	mmn, emn := model.compile(&reg, Min_I64_Bound_Rec)
+	mmn, emn := model.compile(nil, Min_I64_Bound_Rec)
 	defer model.destroy(&mmn)
 	testing.expect_value(t, emn, nil)
 	v: Min_I64_Bound_Rec
-	testing.expect_value(t, stream_load(&mmn, `{"x":0.0}`, &v), nil)
-	testing.expect_value(t, v.x, 0.0)
+	testing.expect_value(t, stream_load(&mmn, `{"x":-9223372036854775808.0}`, &v), nil)
+	testing.expect_value(t, v.x, -9223372036854775808.0)
 }
 
 @(private = "file")
@@ -1140,4 +1079,30 @@ high_field_zero_default_stream_load :: proc(t: ^testing.T) {
 	testing.expect_value(t, both_load(t, &m, `{}`, &out), nil)
 	testing.expect_value(t, out.hi_zero, i64(0))
 	testing.expect_value(t, out.hi_nonzero, i64(42))
+
+	// `Read_Only` member (<64) must not receive its registered default on either load path (C1-DIV),
+	// and `required` + default (nonzero or zero) must apply the default instead of emitting `Missing_Field` (G149/G150).
+	Ro_Def :: struct { ro: string `model:"read_only"`, rz: i64 `stury:",required"`, rn: i64 `stury:",required"` }
+	rreg: model.Registry; defer model.destroy(&rreg)
+	testing.expect_value(t, model.register(&rreg, Ro_Def, "ro", "x"), nil)
+	testing.expect_value(t, model.register(&rreg, Ro_Def, "rz", i64(0)), nil)
+	testing.expect_value(t, model.register(&rreg, Ro_Def, "rn", i64(7)), nil)
+	rm, rcerr := model.compile(&rreg, Ro_Def); defer model.destroy(&rm); testing.expect_value(t, rcerr, nil)
+	ro_out: Ro_Def; defer model.free_value(&ro_out, type_info_of(Ro_Def), context.allocator)
+	testing.expect_value(t, both_load(t, &rm, `{}`, &ro_out), nil)
+	testing.expect(t, ro_out.ro == "" && ro_out.rz == 0 && ro_out.rn == 7)
+
+	// C3 (+ D1): arena-backed `.Slice` close must skip shrink-to-fit (no extra `count * stride` copy).
+	sm_s, se_s := model.compile(nil, []i64); defer model.destroy(&sm_s); testing.expect_value(t, se_s, nil)
+	abuf: [256]u8; arena: mem.Arena; mem.arena_init(&arena, abuf[:])
+	sv: []i64; testing.expect_value(t, stream_load(&sm_s, `[1,2,3]`, &sv, allocator = mem.arena_allocator(&arena)), nil)
+	testing.expect_value(t, arena.offset, 4 * size_of(i64))
+
+	// C3 (B092/B093): `stream_number_cold` must propagate `env.wrote` so rollback frees cloned Decimal/Number_Text.
+	Num_Rollback :: struct { d: model.Decimal, x: i64 }
+	nm, ncerr := model.compile(nil, Num_Rollback); defer model.destroy(&nm); testing.expect_value(t, ncerr, nil)
+	ntr: mem.Tracking_Allocator; mem.tracking_allocator_init(&ntr, context.allocator); defer mem.tracking_allocator_destroy(&ntr); na := mem.tracking_allocator(&ntr)
+	nr: Num_Rollback; nerr := stream_load(&nm, `{"d":123.45,"x":"bad"}`, &nr, allocator = na)
+	expect_kind(t, nerr, .Wrong_Kind); model.error_destroy(nerr, na)
+	testing.expect_value(t, len(ntr.allocation_map), 0)
 }

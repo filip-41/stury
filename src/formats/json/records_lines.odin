@@ -47,10 +47,7 @@ records_validate_lines :: #force_no_inline proc(r: ^Records, out: []tape.Record,
 			w.refused = 0
 		}
 		res := enter(base[lo:], base[min(src_n, cut + RECORD_AHEAD):], indent_start(w), w, 0, 0, 0, GAP_START, hook.no_hook)
-		if w.owned {
-			hook.levels_free(w)
-			w.stack, w.room, w.depth, w.owned = raw_data(stack[:]), WALK_LEVELS, base_depth, false
-		}
+		hook.levels_reset(w, raw_data(stack[:]), WALK_LEVELS, base_depth)
 		if !line_read(r.src, res, cut, false) {
 			res = validate_line_alone(w, base, lo, cut, raw_data(stack[:]), base_depth)
 		}
@@ -75,10 +72,7 @@ validate_line_alone :: #force_no_inline proc "contextless" (w: ^Walk($S, hook.No
 	}
 	res := enter(base[lo:], base[cut:], indent_start(w), w, 0, 0, 0, GAP_START, hook.no_hook)
 	res = walk_tail(w, res, base[cut:], hook.no_hook)
-	if w.owned {
-		hook.levels_free(w)
-		w.stack, w.room, w.depth, w.owned = stack, WALK_LEVELS, base_depth, false
-	}
+	hook.levels_reset(w, stack, WALK_LEVELS, base_depth)
 	return res
 }
 
@@ -109,10 +103,7 @@ lines_walk_step :: #force_inline proc(jr: ^Records, wc: ^Lines_Walk_Ctx, lo, cut
 	when .Walk in C {
 		h.walk = nil
 	}
-	if intrinsics.expect(jw.owned, false) {
-		hook.levels_free(jw)
-		jw.stack, jw.room, jw.depth, jw.owned = wc.stack, WALK_LEVELS, wc.base_depth, false
-	}
+	hook.levels_reset(jw, wc.stack, WALK_LEVELS, wc.base_depth)
 	return {res = res, hi = cut, again = !alone && !line_read(jr.src, res, cut, false), tolerated = jw.tolerated, ok = true}
 }
 
@@ -143,7 +134,7 @@ records_next_lines :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S:
 // and shares one immutable `Partial` block across the batch.
 @(private)
 records_scan_whole_lines :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, caller: runtime.Allocator, doc_alloc: runtime.Allocator, $KEEP_BLOCK: bool) -> (n: int) #no_bounds_check {
-	if refused := build.lines_scan_refused(&FORMATS[S], r.opts, demand); refused != nil {
+	if refused := build.scan_refused(&FORMATS[S], r.opts, demand); refused != nil {
 		r.err, r.at = refused, .Done
 		return 0
 	}
@@ -157,8 +148,8 @@ records_scan_whole_lines :: #force_no_inline proc(r: ^Records, demand: ^tape.Dem
 	resolved_dups := tape.read_dups(&FORMATS[S], r.opts.dups)
 	on :: build.builder_hook when S == .Json else build.builder_hook_kept
 
-	frames: [build.LINES_FRAME_DEPTH]u64 = ---
-	counts_buf: [build.LINES_COUNTS_STACK]tape.Child_Count = ---
+	frames: [build.FRAME_DEPTH]u64 = ---
+	counts_buf: [build.COUNTS_STACK]tape.Child_Count = ---
 	stack: [WALK_LEVELS]u32 = ---
 	#assert(align_of(build.Builder) <= align_of(u64))
 	b_raw: [size_of(build.Builder) / size_of(u64)]u64 = ---
@@ -199,7 +190,7 @@ records_scan_whole_lines :: #force_no_inline proc(r: ^Records, demand: ^tape.Dem
 			shared_partial.starts[1] = 1
 		}
 		most := tape.node_most(node_bound(r.src[lo:cut], min(max_depth, cut - lo)), r.opts)
-		aligned_off, inplace, perr := build.lines_builder_prepare(b, &r.block, block, most, frames[:], counts_buf[:])
+		aligned_off, inplace, perr := build.lines_builder_prepare(b, &r.block, block, most, frames[:], counts_buf[:], false)
 		if intrinsics.expect(perr != nil, false) {
 			r.err, r.at = perr, .Done
 			break
@@ -212,10 +203,7 @@ records_scan_whole_lines :: #force_no_inline proc(r: ^Records, demand: ^tape.Dem
 		}
 		regs = build.builder_regs(b)
 		res := enter(base[lo:], base[min(src_n, cut + RECORD_AHEAD):], indent_start(w), w, regs.a, regs.b, regs.c, GAP_START, on)
-		if intrinsics.expect(w.owned, false) {
-			hook.levels_free(w)
-			w.stack, w.room, w.depth, w.owned = raw_data(stack[:]), WALK_LEVELS, base_depth, false
-		}
+		hook.levels_reset(w, raw_data(stack[:]), WALK_LEVELS, base_depth)
 		if intrinsics.expect(!line_read(r.src, res, cut, false), false) {
 			if rerr := build.lines_builder_reset_alone(b, inplace, frames[:], counts_buf[:]); rerr != nil {
 				r.err, r.at = rerr, .Done
@@ -244,10 +232,7 @@ scan_whole_line_alone :: #force_no_inline proc "contextless" (w: ^Walk($S, build
 	regs^ = build.builder_regs(b)
 	res := enter(base[lo:], base[cut:], indent_start(w), w, regs.a, regs.b, regs.c, GAP_START, on)
 	res = walk_tail(w, res, base[cut:], on)
-	if w.owned {
-		hook.levels_free(w)
-		w.stack, w.room, w.depth, w.owned = stack, WALK_LEVELS, base_depth, false
-	}
+	hook.levels_reset(w, stack, WALK_LEVELS, base_depth)
 	return res
 }
 

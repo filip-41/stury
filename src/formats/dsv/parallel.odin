@@ -259,7 +259,7 @@ validate_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Alloc
 		return tape.Bad_Option{"dups"}, true
 	}
 	m: hook.Read_Budget
-	allocator := hook.read_budget(&m, opts, caller)
+	allocator, _ := hook.read_budget(&m, opts, caller)
 	p := options_resolved(S, opts)
 	start, head, ok := first_record_head(src, S, p)
 	if !ok {
@@ -316,7 +316,7 @@ build_parallel :: #force_no_inline proc(src: []u8, $S: Spec, opts: Options, call
 @(private = "file")
 build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (doc: tape.Document, err: tape.Error, built: bool) {
 	m: hook.Read_Budget
-	allocator := hook.read_budget(&m, opts, caller)
+	allocator, _ := hook.read_budget(&m, opts, caller)
 	p := options_resolved(S, opts)
 	start, head, ok := first_record_head(src, S, p)
 	if !ok {
@@ -451,7 +451,7 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 		cells: [hook.COLUMN_BITS]tape.Token = ---
 		hk.replay.fixed, hk.replay.cells = .Ragged not_in d.p.tolerate, cells[:]
 		r: hook.Walk_Result
-		if hk.alike && len(w.keys) >= MASKED_WIDTH {
+		if hook_alike(hk) && len(w.keys) >= MASKED_WIDTH {
 			r = run((^Pass(S, typed.Cells_Reader, false, C + MASK_COLUMNS))(&w), d.src[:part.to], u64(part.from), d.p, regs, cells_reader_hook)
 		} else {
 			r = run(&w, d.src[:part.to], u64(part.from), d.p, regs, cells_reader_hook)

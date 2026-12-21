@@ -193,7 +193,6 @@ decode_hook :: proc(_: rawptr, h: ^query.Heap, fmt_name: string, input: query.Va
 	copy(src_copy, raw_in)
 	doc, derr := build(src_copy, tgt.entry.spec, opts, alloc)
 	if derr != nil {
-		tape.unadopt_src(&doc, src_copy)
 		tape.destroy(&doc)
 		delete(src_copy, alloc)
 		return query.NULL, fail_tape_err(h, fmt_name, derr, raw_in)

@@ -43,7 +43,7 @@ Inner_Kind :: enum u8 {
 	Contains,
 }
 
-@(private)
+@(private = "file")
 Inner :: struct {
 	kind:         Inner_Kind,
 	arms:         []i32, // record indices (for `.Any`, `.One`)
@@ -73,20 +73,18 @@ Static_Set :: struct {
 // whose own walk settled stands in for its closure. Reaching a node not yet settled indicates a `$ref`/`allOf` cycle
 // and marks the closure non-static so mutual `unevaluated*` nodes never strip one another.
 @(private = "file")
-probe_static :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, settled: []bool, scratch: runtime.Allocator) -> (out: Static_Set) {
+probe_static :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, settled: []bool, seen: ^map[rules.Node_Index]bool, stack: ^[dynamic]rules.Node_Index) -> (out: Static_Set) {
 	out.static = true
-	seen := make(map[rules.Node_Index]bool, 16, scratch)
-	stack := make([dynamic]rules.Node_Index, scratch)
-	defer delete(seen)
-	defer delete(stack)
-	if _, err := append(&stack, node); err != nil {
+	clear(seen)
+	clear(stack)
+	if _, err := append(stack, node); err != nil {
 		refuse_plan(b, .No_Memory)
 		return
 	}
 	for len(stack) > 0 {
-		at := pop(&stack)
-		if at == rules.NONE || at in seen { continue }
-		if _, err := map_insert(&seen, at, true); err != nil {
+		at := pop(stack)
+		if at == rules.NONE || at in seen^ { continue }
+		if _, err := map_insert(seen, at, true); err != nil {
 			refuse_plan(b, .No_Memory)
 			return
 		}
@@ -128,8 +126,8 @@ probe_static :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index,
 		}
 		if n.unevaluated_items != nil { out.all_items = true }
 		if n.unevaluated_properties != nil { out.all_members = true }
-		if r, has := n.ref.?; has && !push_checked(b, &stack, r) { return }
-		if _, err := append(&stack, ..n.all_of); err != nil {
+		if r, has := n.ref.?; has && !push_checked(b, stack, r) { return }
+		if _, err := append(stack, ..n.all_of); err != nil {
 			refuse_plan(b, .No_Memory)
 			return
 		}
@@ -194,48 +192,41 @@ remember_closure :: proc(b: ^Builder, node: rules.Node_Index, found: Static_Set,
 // Rewrites `unevaluatedProperties` / `unevaluatedItems` directly into `additionalProperties` / `items` when all
 // evaluated members/items of `node` are statically known.
 @(private)
-settle_unevaluated :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, settled: []bool, scratch: runtime.Allocator) {
+settle_unevaluated :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, settled: []bool, seen: ^map[rules.Node_Index]bool, stack: ^[dynamic]rules.Node_Index) {
 	n := &d.nodes[node]
-	if up, has := n.unevaluated_properties.?; has {
-		n.unevaluated_properties = nil
-		st := probe_static(b, d, node, settled, scratch)
-		n.unevaluated_properties = up
-		remember_closure(b, node, st, n)
-		if st.static {
-			if st.all_members {
-				n.unevaluated_properties = nil
-			} else if !st.has_patterns && len(n.all_of) == 0 && n.ref == nil {
-				if n.object < 0 || (d.objects[n.object].additional == rules.NONE && len(d.objects[n.object].patterns) == 0) {
-					// Clone a fresh Object entry so sibling nodes sharing `n.object` are never mutated.
-					cp := d.objects[n.object] if n.object >= 0 else rules.Object{keys = rules.NONE}
-					cp.additional = up
-					idx := i32(len(d.objects))
-					if !push_checked(b, &d.objects, cp) || !put_checked(b, &b.unevaluated, [2]i32{0, idx}, true) { return }
-					n.object = idx
-					n.unevaluated_properties = nil
-				}
-			}
+	up, has_up := n.unevaluated_properties.?
+	ui, has_ui := n.unevaluated_items.?
+	if !has_up && !has_ui { return }
+	n.unevaluated_properties, n.unevaluated_items = nil, nil
+	st := probe_static(b, d, node, settled, seen, stack)
+	if has_up { n.unevaluated_properties = up }
+	if has_ui { n.unevaluated_items = ui }
+	remember_closure(b, node, st, n)
+	if !st.static { return }
+	if has_up {
+		if st.all_members {
+			n.unevaluated_properties = nil
+		} else if !st.has_patterns && len(n.all_of) == 0 && n.ref == nil {
+			// Clone a fresh Object entry so sibling nodes sharing `n.object` are never mutated.
+			cp := d.objects[n.object] if n.object >= 0 else rules.Object{keys = rules.NONE}
+			cp.additional = up
+			idx := i32(len(d.objects))
+			if !push_checked(b, &d.objects, cp) || !put_checked(b, &b.unevaluated, [2]i32{0, idx}, true) { return }
+			n.object = idx
+			n.unevaluated_properties = nil
 		}
 	}
-	if ui, has := n.unevaluated_items.?; has {
-		n.unevaluated_items = nil
-		st := probe_static(b, d, node, settled, scratch)
-		n.unevaluated_items = ui
-		remember_closure(b, node, st, n)
-		if st.static {
-			if st.all_items {
-				n.unevaluated_items = nil
-			} else if len(n.all_of) == 0 && n.ref == nil {
-				if n.array < 0 || d.arrays[n.array].items == rules.NONE {
-					// Clone a fresh Array entry so sibling nodes sharing `n.array` are never mutated.
-					cp := d.arrays[n.array] if n.array >= 0 else rules.Array{}
-					cp.items = ui
-					idx := i32(len(d.arrays))
-					if !push_checked(b, &d.arrays, cp) || !put_checked(b, &b.unevaluated, [2]i32{1, idx}, true) { return }
-					n.array = idx
-					n.unevaluated_items = nil
-				}
-			}
+	if has_ui {
+		if st.all_items {
+			n.unevaluated_items = nil
+		} else if len(n.all_of) == 0 && n.ref == nil {
+			// Clone a fresh Array entry so sibling nodes sharing `n.array` are never mutated.
+			cp := d.arrays[n.array] if n.array >= 0 else rules.Array{}
+			cp.items = ui
+			idx := i32(len(d.arrays))
+			if !push_checked(b, &d.arrays, cp) || !put_checked(b, &b.unevaluated, [2]i32{1, idx}, true) { return }
+			n.array = idx
+			n.unevaluated_items = nil
 		}
 	}
 }
@@ -277,13 +268,14 @@ evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 
 	saved_scope := b.scope
 	defer b.scope = saved_scope
+	names := make([dynamic]string, b.tables)
+	patterns := make([dynamic]^regex.Regex, b.tables)
+	refs := make([dynamic]^Evaluates, b.tables)
+	inners := make([dynamic]Inner, b.tables)
 	for head := base; head < len(b.eval_queue) && b.err.kind == .None; head += 1 {
 		w := b.eval_queue[head]
 		b.scope = w.scope
-		names := make([dynamic]string, b.tables)
-		patterns := make([dynamic]^regex.Regex, b.tables)
-		refs := make([dynamic]^Evaluates, b.tables)
-		inners := make([dynamic]Inner, b.tables)
+		clear(&names); clear(&patterns); clear(&refs); clear(&inners)
 		collect_evaluates(b, d, arena, w.node, w.skip_own_uneval, w.ev, &names, &patterns, &refs, &inners, &b.eval_queue)
 		w.ev.names, w.ev.patterns, w.ev.refs, w.ev.inner = clone_slice(b, names[:], arena), clone_slice(b, patterns[:], arena), clone_slice(b, refs[:], arena), clone_slice(b, inners[:], arena)
 	}
@@ -309,12 +301,12 @@ static_evaluates :: proc(b: ^Builder, arena: runtime.Allocator, root: ^Evaluates
 finish_static_evals :: proc(b: ^Builder) {
 	seen := make(map[^Evaluates]struct{}, b.tables)
 	pending := make([dynamic]^Evaluates, b.tables)
+	patterns := make([dynamic]^regex.Regex, b.tables)
+	inners := make([dynamic]Inner, b.tables)
 	for i := 0; i < len(b.statics); i += 1 {
 		s := b.statics[i]
-		clear(&seen)
+		clear(&seen); clear(&patterns); clear(&inners)
 		s.names = make(map[string]struct{}, b.arena)
-		patterns := make([dynamic]^regex.Regex, b.tables)
-		inners := make([dynamic]Inner, b.tables)
 		push_checked(b, &pending, s.root)
 		for len(pending) > 0 {
 			ev := pop(&pending)
@@ -323,7 +315,9 @@ finish_static_evals :: proc(b: ^Builder) {
 			s.all_members ||= ev.all_members
 			s.items = max(s.items, ev.items)
 			for nm in ev.names { put_checked(b, &s.names, nm, struct{}{}) }
-			for pat in ev.patterns { push_checked(b, &patterns, pat) }
+			for pat in ev.patterns {
+				if !slice.contains(patterns[:], pat) { push_checked(b, &patterns, pat) }
+			}
 			for inn in ev.inner { push_checked(b, &inners, inn) }
 			for sub in ev.refs { push_checked(b, &pending, sub) }
 		}
@@ -344,7 +338,7 @@ register_inner_static :: proc(b: ^Builder, ev: ^Evaluates) {
 collect_evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, node: rules.Node_Index, skip_own_uneval: bool, ev: ^Evaluates, names: ^[dynamic]string, patterns: ^[dynamic]^regex.Regex, refs: ^[dynamic]^Evaluates, inners: ^[dynamic]Inner, queue: ^[dynamic]Eval_Work) {
 	push_scoped_ref :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, target: rules.Node_Index, refs: ^[dynamic]^Evaluates, queue: ^[dynamic]Eval_Work) {
 		saved := b.scope
-		enter_scope(b, d, arena, target)
+		enter_scope(b, d, target)
 		sub := queue_eval(b, arena, queue, target, b.scope)
 		b.scope = saved
 		if sub != nil { push_checked(b, refs, sub) }
@@ -357,8 +351,10 @@ collect_evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.All
 			refuse_plan(b, .No_Memory)
 			return
 		}
+		kw := "anyOf" if kind == .Any else "oneOf"
 		for a, i in nodes {
-			arms[i] = arm_record(b, d, arena, a, nil)
+			site := [2]tape.Step{tape.Name(kw), tape.Index(i)}
+			arms[i] = arm_record(b, d, arena, a, site[:])
 			evals[i] = queue_eval(b, arena, queue, a, b.scope)
 		}
 		push_checked(b, inners, Inner{kind = kind, arms = arms, evals = evals})
@@ -371,9 +367,10 @@ collect_evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.All
 		ev.items = max(ev.items, len(a.prefix))
 		if a.items != rules.NONE { ev.all_items = true }
 		if c, has := a.contains.?; has && a.evaluates_contains {
+			site := [1]tape.Step{tape.Name("contains")}
 			push_checked(b, inners, Inner{
 				kind = .Contains,
-				body = arm_record(b, d, arena, c, nil),
+				body = arm_record(b, d, arena, c, site[:]),
 				min_contains = a.min_contains.? or_else 1,
 				max_contains = a.max_contains.? or_else max(u64),
 			})
@@ -393,12 +390,15 @@ collect_evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.All
 			if !slice.contains(patterns[:], re) { push_checked(b, patterns, re) }
 		}
 		if o.additional != rules.NONE { ev.all_members = true }
+		dkw := "dependencies" if o.dependencies else "dependentSchemas"
 		for dep in o.dependents {
 			if dn, has := dep.node.?; has {
+				nm := clone_str(b, arena, dep.name)
+				site := [2]tape.Step{tape.Name(dkw), tape.Name(nm)}
 				push_checked(b, inners, Inner{
 					kind = .Dependent,
-					name = clone_str(b, arena, dep.name),
-					body = arm_record(b, d, arena, dn, nil),
+					name = nm,
+					body = arm_record(b, d, arena, dn, site[:]),
 					body_eval = queue_eval(b, arena, queue, dn, b.scope),
 				})
 			}
@@ -416,13 +416,14 @@ collect_evaluates :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.All
 	push_arms(b, d, arena, .Any, n.any_of, inners, queue)
 	push_arms(b, d, arena, .One, n.one_of, inners, queue)
 	if test, has := n.cond.test.?; has {
-		inn := Inner{kind = .If, test = arm_record(b, d, arena, test, nil), then = -1, other = -1, test_eval = queue_eval(b, arena, queue, test, b.scope)}
+		if_s, th_s, el_s := [1]tape.Step{tape.Name("if")}, [1]tape.Step{tape.Name("then")}, [1]tape.Step{tape.Name("else")}
+		inn := Inner{kind = .If, test = arm_record(b, d, arena, test, if_s[:]), then = -1, other = -1, test_eval = queue_eval(b, arena, queue, test, b.scope)}
 		if th, has_th := n.cond.then.?; has_th {
-			inn.then = arm_record(b, d, arena, th, nil)
+			inn.then = arm_record(b, d, arena, th, th_s[:])
 			inn.then_eval = queue_eval(b, arena, queue, th, b.scope)
 		}
 		if ot, has_ot := n.cond.other.?; has_ot {
-			inn.other = arm_record(b, d, arena, ot, nil)
+			inn.other = arm_record(b, d, arena, ot, el_s[:])
 			inn.other_eval = queue_eval(b, arena, queue, ot, b.scope)
 		}
 		push_checked(b, inners, inn)
@@ -438,7 +439,7 @@ Eval_Collector :: struct {
 	eval_bits:  []bool,
 }
 
-@(private)
+@(private = "file")
 eval_collector_queue :: proc(h: ^Checker, pending: ^[dynamic][]Inner, ev: ^Evaluates, c: ^Eval_Collector) {
 	if ev == nil || c.all_eval || h.fatal != .None { return }
 	st := ev.static
@@ -480,11 +481,7 @@ eval_member_covered :: proc(h: ^Checker, root: ^Static_Eval, statics: []^Static_
 gather_inner_parts :: proc(h: ^Checker, src: $S, root_inner: []Inner, c: ^Eval_Collector) {
 	IS_DOC :: S == rules.Node_Ref
 	check_arm :: #force_inline proc(h: ^Checker, src: S, rec: i32) -> bool {
-		when IS_DOC {
-			return subcheck_node(h, src.doc, src.node, rec, nil, nil, quiet = true)
-		} else {
-			return subcheck_value(h, src.v, rec, nil, nil, quiet = true, depth = src.depth + 1)
-		}
+		return subcheck_apply_target(h, src, rec, nil, true)
 	}
 
 	pending := make([dynamic][]Inner, h.scratch)
@@ -508,6 +505,7 @@ gather_inner_parts :: proc(h: ^Checker, src: $S, root_inner: []Inner, c: ^Eval_C
 				for arm_rec, i in inn.arms {
 					if check_arm(h, src, arm_rec) {
 						hits, hit_idx = hits + 1, i
+						if hits > 1 { break }
 					}
 					if h.fatal != .None { return }
 				}
@@ -553,6 +551,7 @@ gather_inner_parts :: proc(h: ^Checker, src: $S, root_inner: []Inner, c: ^Eval_C
 								if cp != .Found { break }
 								if subcheck_node(h, src.doc, ch, inn.body, nil, nil, quiet = true) {
 									if _, err := append(&matched, idx); err != nil { h.fatal = .No_Memory }
+									if inn.max_contains < max(u64) && u64(len(matched)) > inn.max_contains { break }
 								}
 								if h.fatal != .None { return }
 							}
@@ -562,6 +561,7 @@ gather_inner_parts :: proc(h: ^Checker, src: $S, root_inner: []Inner, c: ^Eval_C
 							for elem, idx in elems {
 								if subcheck_value(h, elem, inn.body, nil, nil, quiet = true, depth = src.depth + 1) {
 									if _, err := append(&matched, idx); err != nil { h.fatal = .No_Memory }
+									if inn.max_contains < max(u64) && u64(len(matched)) > inn.max_contains { break }
 								}
 								if h.fatal != .None { return }
 							}
@@ -582,24 +582,36 @@ gather_inner_parts :: proc(h: ^Checker, src: $S, root_inner: []Inner, c: ^Eval_C
 }
 
 @(private)
-eval_unevaluated_properties :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owner: ^Record, ap: ^Apply, emit: bool) -> bool {
-	s := ap.evals
+eval_unevaluated_properties :: #force_no_inline proc(h: ^Checker, src: $S, owner: ^Record, ap: ^Apply, emit: bool, dups_reported: ^bool = nil) -> bool {
+	IS_DOC :: S == rules.Node_Ref
+	s := ap.extra.evals
 	if s.all_members { return true }
 	c := Eval_Collector{statics = make([dynamic]^Static_Eval, h.scratch)}
 	defer delete(c.statics)
 	if len(s.inner) > 0 {
-		gather_inner_parts(h, rules.Node_Ref{doc, node}, s.inner, &c)
+		gather_inner_parts(h, src, s.inner, &c)
 		if h.fatal != .None { return false }
 		if c.all_eval { return true }
 	}
-	return for_object_members(h, doc, node, owner, ap, emit, &c, proc(ch: ^Checker, d: ^tape.Document, ow: ^Record, a: ^Apply, em: bool, col: ^Eval_Collector, key_str: string, vn: tape.Node_Index) -> (bool, bool) {
-		evaluated, rok := eval_member_covered(ch, a.evals, col.statics[:], key_str)
-		if !rok { return false, true }
-		if evaluated { return true, false }
-		step := [1]tape.Step{tape.Name(key_str)}
-		res := subcheck_node(ch, d, vn, a.record, step[:], ow, quiet = ch.quiet)
-		return res, !res && !em
-	})
+	when IS_DOC {
+		return for_object_members(h, src.doc, src.node, owner, ap, emit, &c, proc(ch: ^Checker, d: ^tape.Document, ow: ^Record, a: ^Apply, em: bool, col: ^Eval_Collector, key_str: string, vn: tape.Node_Index) -> (bool, bool) {
+			evaluated, rok := eval_member_covered(ch, a.extra.evals, col.statics[:], key_str)
+			if !rok { return false, true }
+			if evaluated { return true, false }
+			step := [1]tape.Step{tape.Name(key_str)}
+			res := subcheck_node(ch, d, vn, a.record, step[:], ow, quiet = ch.quiet)
+			return res, !res && (!em || ch.fatal != .None)
+		})
+	} else {
+		return for_val_members(h, src, owner, ap, emit, dups_reported, &c, proc(ch: ^Checker, st: Value_Target, ow: ^Record, a: ^Apply, em: bool, col: ^Eval_Collector, key_str: string, val: rules.Value) -> (bool, bool) {
+			evaluated, cok := eval_member_covered(ch, a.extra.evals, col.statics[:], key_str)
+			if !cok { return false, true }
+			if evaluated { return true, false }
+			step := [1]tape.Step{tape.Name(key_str)}
+			res := subcheck_value(ch, val, a.record, step[:], ow, quiet = ch.quiet, depth = st.depth + 1)
+			return res, !res && (!em || ch.fatal != .None)
+		})
+	}
 }
 
 @(private)
@@ -617,7 +629,7 @@ eval_unevaluated_items :: #force_no_inline proc(h: ^Checker, src: $S, owner: ^Re
 		cnt := len(elems)
 	}
 	if cnt <= 0 { return true }
-	s := ap.evals
+	s := ap.extra.evals
 	if s.all_items { return true }
 	c := Eval_Collector{is_items = true, prefix_max = s.items, statics = make([dynamic]^Static_Eval, h.scratch)}
 	defer delete(c.statics)
@@ -653,11 +665,11 @@ eval_unevaluated_items :: #force_no_inline proc(h: ^Checker, src: $S, owner: ^Re
 		if idx >= c.prefix_max && (idx >= len(c.eval_bits) || !c.eval_bits[idx]) {
 			step := [1]tape.Step{tape.Index(idx)}
 			when IS_DOC {
-				res := subcheck_node(h, src.doc, ch, ap.record, step[:], owner, quiet = h.quiet)
+				elem := rules.Node_Ref{src.doc, ch}
 			} else {
-				res := subcheck_value(h, elems[idx], ap.record, step[:], owner, quiet = h.quiet, depth = src.depth + 1)
+				elem := Value_Target{elems[idx], src.depth}
 			}
-			if !res {
+			if !subcheck_apply_target(h, elem, ap.record, owner, h.quiet, step[:]) {
 				ok = false
 				if !emit || h.fatal != .None { return false }
 			}

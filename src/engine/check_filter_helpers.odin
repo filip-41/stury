@@ -217,7 +217,7 @@ filter_branch_kinds :: proc "contextless" (d: ^rules.Description, ids: Filter_Br
 		if id == rules.NONE || int(id) >= len(d.nodes) { continue }
 		n := &d.nodes[id]
 		nk := n.kinds + ({.Integer} if .Number in n.kinds else {})
-		if cv, has_c := n.const_of.?; has_c { nk &= value_kind_mask(cv) }
+		if n.const_of != nil { nk &= value_kind_mask(n.const_of) }
 		if n.has_enum {
 			ek: rules.Kinds
 			for ev in n.enum_of { ek |= value_kind_mask(ev) }

@@ -792,7 +792,7 @@ exec_fold_select :: proc(
 			break
 		}
 	}
-	if !want_last && has_selected && !opts.stop_early && !opts.read.stop_early {
+	if !want_last && has_selected && !opts.stop_early {
 		if !validate_fold_tail(recs, dec, src, ro, is_columnar, opts, &res) {
 			return res
 		}
@@ -935,7 +935,7 @@ exec_fold_first_if :: proc(
 			defer if has_saved {
 				tape.destroy_document(&saved_doc)
 			}
-			if !opts.stop_early && !opts.read.stop_early {
+			if !opts.stop_early {
 				if !use_partial {
 					cloned, cerr := clone_scanned_record_doc(&docs[found_i], src, opts.allocator)
 					if cerr != nil {
@@ -1251,7 +1251,7 @@ exec_fold_aggregate :: proc(
 					}
 				}
 			} else if tok.kind == .String || tok.kind == .Plain {
-				if (.Dates in docs[i].flags || docs[i].present & {.Tag, .Tag_Number} != {}) && tape.is_date_tagged(&docs[i], node) {
+				if (.Dates in docs[i].flags || docs[i].present & {.Tag, .Tag_Number} != {}) && is_date_tagged(&docs[i], node) {
 					return fold_type_fallback(plan, dec, src, opts, t_eval)
 				}
 				if ext.has && ext.kind != .String {
@@ -1326,4 +1326,36 @@ exec_fold_aggregate :: proc(
 		stats_add_records(opts.stats, res.records, 1 if res.emitted > 0 else 0, 0)
 	}
 	return res
+}
+
+// Reports whether node `at` of `doc` carries date/timestamp typing via native `.Dates` spelling (`date_kind`),
+// an explicit date/timestamp `.Tag` (`"datetime"`, `"date-local"`, YAML `!!timestamp`), or a CBOR `.Tag_Number` (`0`, `1004`).
+@(private = "file", require_results)
+is_date_tagged :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> bool {
+	if doc == nil || uint(at) >= uint(len(doc.nodes)) {
+		return false
+	}
+	if tape.date_kind(doc, at) != .None {
+		return true
+	}
+	if doc.present & {.Tag, .Tag_Number} == {} {
+		return false
+	}
+	for f in tape.facts_of(doc, at) {
+		#partial switch f.kind {
+		case .Tag:
+			body := string(tape.fact_body(doc, f))
+			if tape.date_kind_from_tag(body) != .None || tape.is_yaml_timestamp_tag(body) {
+				return true
+			}
+		case .Tag_Number:
+			if doc.format != nil && .Ext_Tags in doc.format.caps {
+				continue
+			}
+			if num, ok := tape.fact_number(doc, f); ok && num.kind == .Int && (num.bits == 0 || num.bits == 1004) {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -1,3 +1,4 @@
+#+private
 package zstd
 
 import "base:intrinsics"
@@ -5,7 +6,6 @@ import "base:runtime"
 
 // Canonical Huffman tree builder, 1-stream / 4-stream decoders, and Compressed_Block literals section (RFC 8878 §3.1.1.3.1, §4.2).
 
-@(private)
 HUF_MAX_LOG :: 11
 @(private = "file")
 HUF_MAX_TABLE_SIZE :: 1 << HUF_MAX_LOG // 2048 entries
@@ -17,16 +17,23 @@ Huf_Entry :: bit_field u16 {
 }
 #assert(size_of(Huf_Entry) == 2)
 
-@(private)
 Huf_Table :: struct {
 	entries: [HUF_MAX_TABLE_SIZE]Huf_Entry,
-	log:     u8,
-	ready:   bool,
+	log:     u8, // 0 = uninitialized; 1..=HUF_MAX_LOG = active table log
+}
+
+// Computes canonical starting offsets per Huffman weight (`1..=max_log`) and total table span.
+huf_rank_starts :: proc "contextless" (rank_count: ^[HUF_MAX_LOG + 1]u32, max_log: u32) -> (rank_start: [HUF_MAX_LOG + 1]u32, total: u32) #no_bounds_check {
+	for w in 1 ..= max_log {
+		rank_start[w] = total
+		total += rank_count[w] << (w - 1)
+	}
+	return
 }
 
 // Parses a Huffman tree description (RFC 8878 §4.2.1) from `src`, builds `tbl`, and returns bytes consumed.
 // Internal checks bound all slice/array accesses (`0 <= consumed <= len(src)`, `w <= HUF_MAX_LOG`, `num_weights <= 255`).
-@(private, require_results)
+@(require_results)
 huf_read_table :: proc "contextless" (tbl: ^Huf_Table, src: []u8) -> (consumed: int, ok: bool) #no_bounds_check {
 	if len(src) == 0 {
 		return 0, false
@@ -59,6 +66,7 @@ huf_read_table :: proc "contextless" (tbl: ^Huf_Table, src: []u8) -> (consumed: 
 		}
 		payload := src[1:][:comp_size]
 		fse_entries: [64]FSE_Entry = ---
+		// RFC 8878 §4.2.1.2 / libzstd allow weight symbol 12 (HUF_TABLELOG_MAX), but we reject emitted weights > HUF_MAX_LOG (11).
 		fse_log, fse_len, fok := fse_read_table(fse_entries[:], payload, 12, 6)
 		if !fok || fse_len >= len(payload) {
 			return 0, false
@@ -139,12 +147,7 @@ huf_read_table :: proc "contextless" (tbl: ^Huf_Table, src: []u8) -> (consumed: 
 	num_syms := num_weights + 1
 
 	// Build prefix lookup table: ascending weights from `1..=table_log`, ascending symbol order within each weight.
-	rank_start: [HUF_MAX_LOG + 1]u32
-	cur := u32(0)
-	for w in 1 ..= table_log {
-		rank_start[w] = cur
-		cur += rank_count[w] << (w - 1)
-	}
+	rank_start, _ := huf_rank_starts(&rank_count, table_log)
 
 	for s in 0 ..< num_syms {
 		w := weights[s]
@@ -162,12 +165,11 @@ huf_read_table :: proc "contextless" (tbl: ^Huf_Table, src: []u8) -> (consumed: 
 	}
 
 	tbl.log = u8(table_log)
-	tbl.ready = true
 	return consumed, true
 }
 
 // Decodes remaining symbols from an initialized `Bit_Reader` into `dst` and verifies exact stream exhaustion.
-// Precondition: `tbl.ready` is true and `1 <= tbl.log <= HUF_MAX_LOG` (so `shift = 64 - log` is in `53..=63`).
+// Precondition: `tbl.log != 0` and `1 <= tbl.log <= HUF_MAX_LOG` (so `shift = 64 - log` is in `53..=63`).
 @(private = "file", require_results)
 huf_decode_stream_from :: proc "contextless" (tbl: ^Huf_Table, br_ptr: ^Bit_Reader, dst: []u8) -> bool #no_bounds_check {
 	br := br_ptr^
@@ -213,7 +215,7 @@ huf_decode_stream_from :: proc "contextless" (tbl: ^Huf_Table, br_ptr: ^Bit_Read
 // Decodes a single Huffman backward bitstream into `dst` (exact length `len(dst)`).
 @(private = "file", require_results)
 huf_decode_stream :: proc "contextless" (tbl: ^Huf_Table, src: []u8, dst: []u8) -> bool #no_bounds_check {
-	if !tbl.ready {
+	if tbl.log == 0 {
 		return false
 	}
 	br, ok := bit_reader_init(src)
@@ -226,7 +228,7 @@ huf_decode_stream :: proc "contextless" (tbl: ^Huf_Table, src: []u8, dst: []u8) 
 // Decodes a 4-stream Huffman literals block into `dst` (exact length `len(dst)`), interleaving all 4 streams.
 @(private = "file", require_results)
 huf_decode_4streams :: proc "contextless" (tbl: ^Huf_Table, src: []u8, dst: []u8) -> bool #no_bounds_check {
-	if !tbl.ready || len(src) < 6 {
+	if tbl.log == 0 || len(src) < 6 {
 		return false
 	}
 	s1 := int(u16(intrinsics.unaligned_load((^u16le)(raw_data(src)[0:]))))
@@ -242,10 +244,11 @@ huf_decode_4streams :: proc "contextless" (tbl: ^Huf_Table, src: []u8, dst: []u8
 	}
 
 	regen := len(dst)
-	seg := (regen + 3) / 4
-	if seg * 3 > regen {
+	// libzstd rejects 4-stream regen < 6; for regen >= 6, 3 * ceil(regen/4) <= regen always holds.
+	if regen < 6 {
 		return false
 	}
+	seg := (regen + 3) / 4
 	off2 := s1
 	off3 := off2 + s2
 	off4 := off3 + s3
@@ -325,7 +328,7 @@ ensure_lit_scratch :: proc(st: ^Frame_State, regen: int) -> ([]u8, Error) #no_bo
 
 // Decodes the Literals section of a Compressed_Block and returns a slice into `block` (Raw) or `st.lit_scratch`.
 // Precondition: `0 <= max_block_out <= MAX_BLOCK_SIZE`.
-@(private, require_results)
+@(require_results)
 decode_literals :: #force_no_inline proc(
 	st: ^Frame_State,
 	block: []u8,
@@ -411,7 +414,7 @@ decode_literals :: #force_no_inline proc(
 			if !hok {
 				return nil, 0, .Malformed_Huffman
 			}
-		} else if !st.huf.ready {
+		} else if st.huf.log == 0 {
 			return nil, 0, .Malformed_Huffman
 		}
 		// `huf_read_table` guarantees `0 <= tree_used <= len(payload)`.

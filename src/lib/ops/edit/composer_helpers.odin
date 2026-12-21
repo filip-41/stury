@@ -113,13 +113,6 @@ line_indent :: proc "contextless" (src: []u8, pos: u64) -> string {
 	return string(src[ls:skip_hws(src, ls, u64(len(src)))])
 }
 
-// Reports whether `src[pos:]` contains non-whitespace bytes before the next line break or EOF.
-has_same_line_tail :: proc "contextless" (src: []u8, pos: u64) -> bool #no_bounds_check {
-	n := u64(len(src))
-	p := skip_hws(src, pos, n)
-	return p < n && src[p] != '\n' && src[p] != '\r'
-}
-
 // If `src[floor:lo]` ends with a line-terminated blank line, returns its start offset and `true`.
 // When `strict_floor` is true, requires the blank line to begin strictly after `floor`.
 preceded_by_blank_line :: proc "contextless" (src: []u8, lo: u64, floor: u64 = 0, strict_floor := false) -> (line_lo: u64, ok: bool) #no_bounds_check {
@@ -135,12 +128,6 @@ preceded_by_blank_line :: proc "contextless" (src: []u8, lo: u64, floor: u64 = 0
 		return lo, false
 	}
 	return ls, true
-}
-
-// Reports whether `src[lo:pos]` ends with a line-terminated blank line (only horizontal whitespace before EOL).
-ends_with_blank_line :: proc "contextless" (src: []u8, lo, pos: u64) -> bool #no_bounds_check {
-	_, ok := preceded_by_blank_line(src, pos, lo)
-	return ok
 }
 
 // Trims trailing blank lines inside `[lo, hi)`.
@@ -223,11 +210,20 @@ node_byte_span :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) 
 		end, cok := doc.format.close_end(doc, at)
 		return t.lo, end, cok
 	}
+	if at != tape.ROOT {
+		return tape.node_raw_span(doc, at)
+	}
+	if .Held in doc.flags {
+		return 0, 0, false
+	}
 	head, tail: u8
 	if doc.format != nil && doc.format.bounds != nil {
 		head, tail = doc.format.bounds(doc.src, t)
 	}
-	return t.lo - u64(head), t.lo + u64(t.n) + u64(tail), true
+	if t.lo < u64(head) {
+		return 0, 0, false
+	}
+	return t.lo - u64(head), min(t.lo + u64(t.n) + u64(tail), u64(len(doc.src))), true
 }
 
 // Validates a reorder permutation `order` over `len(deleted)` original items plus `insert_count` inserts.
@@ -241,9 +237,6 @@ validate_order :: proc(order: []u32, deleted: []bool, insert_count: int, allocat
 	seen: []bool
 	if total > 0 {
 		seen = make([]bool, total, allocator) or_return
-		if len(seen) < total {
-			return .Out_Of_Memory
-		}
 	}
 	defer delete(seen, allocator)
 	for raw in order {
@@ -268,27 +261,13 @@ validate_order :: proc(order: []u32, deleted: []bool, insert_count: int, allocat
 	return nil
 }
 
-@(require_results)
-alloc_exact_uninit :: proc($T: typeid, count: int, allocator: runtime.Allocator) -> (out: []T, err: runtime.Allocator_Error) {
-	if count <= 0 {
-		return nil, nil
-	}
-	when size_of(T) > 0 {
-		if count > max(int) / size_of(T) {
-			return nil, .Out_Of_Memory
-		}
-	}
-	raw := tape.alloc_exact(count * size_of(T), align_of(T), allocator) or_return
-	return ([^]T)(raw_data(raw))[:count], nil
-}
-
 @(private)
 @(require_results)
 alloc_exact_slice :: proc(items: []$T, allocator: runtime.Allocator) -> (out: []T, err: runtime.Allocator_Error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
-	out = alloc_exact_uninit(T, len(items), allocator) or_return
+	out = tape.alloc_slice(T, len(items), allocator, zero = false) or_return
 	copy(out, items)
 	return out, nil
 }
@@ -339,17 +318,22 @@ base_delta_status :: proc "contextless" (d: ^Container_Delta, key: string, idx: 
 }
 
 @(require_results)
-comment_delete_span :: proc "contextless" (src: []u8, lo, hi: u64, inline: bool) -> (u64, u64) {
+comment_delete_span :: proc "contextless" (src: []u8, lo, hi: u64, inline: bool, min_lo: u64 = 0) -> (u64, u64) {
 	if inline {
 		return trim_left_hws(src, lo), hi
 	}
-	if first_on_line(src, lo) {
+	line_lo := max(line_start(src, lo), min_lo)
+	if skip_hws(src, line_lo, lo) == lo {
 		q := hi
-		for q < u64(len(src)) && (src[q] == ' ' || src[q] == '\t' || src[q] == '\r') {
+		n := u64(len(src))
+		for q < n && (src[q] == ' ' || src[q] == '\t') {
 			q += 1
 		}
-		if q < u64(len(src)) && src[q] == '\n' {
-			return line_start(src, lo), q + 1
+		if q < n && (src[q] == '\n' || src[q] == '\r') {
+			if src[q] == '\r' && q + 1 < n && src[q + 1] == '\n' {
+				return line_lo, q + 2
+			}
+			return line_lo, q + 1
 		}
 	}
 	return lo, hi
@@ -372,19 +356,19 @@ Text_Composer :: struct {
 	user:               rawptr,
 }
 
-@(private = "file")
-Saved_Preserved_Facts :: struct {
+@(private)
+Saved_Node_Facts :: struct {
 	h:         Handle,
 	old_facts: [dynamic]Fact_Override,
 }
 
 @(private = "file")
-hide_preserved_comments :: proc(ov: ^Overlay, saved: ^[dynamic]Saved_Preserved_Facts, scratch: runtime.Allocator) -> runtime.Allocator_Error {
+hide_preserved_comments :: proc(ov: ^Overlay, saved: ^[dynamic]Saved_Node_Facts, scratch: runtime.Allocator) -> runtime.Allocator_Error {
 	if !ov.has_preserved_facts {
 		return nil
 	}
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in dynamic_iter_next(&it) {
+	for n, _ in handle_map.dynamic_iterate(&it) {
 		if !n.has_edits || len(n.facts) == 0 || !is_live_base_node(n) {
 			continue
 		}
@@ -406,14 +390,14 @@ hide_preserved_comments :: proc(ov: ^Overlay, saved: ^[dynamic]Saved_Preserved_F
 				}
 			}
 		}
-		append(saved, Saved_Preserved_Facts{h = n.handle, old_facts = n.facts}) or_return
+		append(saved, Saved_Node_Facts{h = n.handle, old_facts = n.facts}) or_return
 		n.facts = kept
 	}
 	return nil
 }
 
-@(private = "file")
-restore_preserved_comments :: proc(ov: ^Overlay, saved: []Saved_Preserved_Facts) {
+@(private)
+restore_node_facts :: proc(ov: ^Overlay, saved: []Saved_Node_Facts) {
 	for sf in saved {
 		if n, ok := get_node(ov, sf.h); ok {
 			n.facts = sf.old_facts
@@ -434,7 +418,7 @@ run_text_commit :: proc(ov: ^Overlay, tc: ^Text_Composer, opts: Options, allocat
 	}
 	doc := ov.base
 	if tc.req_root != .End && ov.root != NO_HANDLE && node_kind(ov, ov.root) != tc.req_root {
-		return {}, refuse(.Root_Shape, tc.root_msg, tape.ROOT)
+		return {}, refuse(.Root_Shape, tc.root_msg)
 	}
 
 	if allocator.procedure == nil || allocator.procedure == mem.nil_allocator_proc {
@@ -445,9 +429,9 @@ run_text_commit :: proc(ov: ^Overlay, tc: ^Text_Composer, opts: Options, allocat
 	defer runtime.arena_destroy(&arena)
 	scratch := runtime.arena_allocator(&arena)
 
-	saved_preserved: [dynamic]Saved_Preserved_Facts
+	saved_preserved: [dynamic]Saved_Node_Facts
 	saved_preserved.allocator = scratch
-	defer restore_preserved_comments(ov, saved_preserved[:])
+	defer restore_node_facts(ov, saved_preserved[:])
 	hide_preserved_comments(ov, &saved_preserved, scratch) or_return
 
 	splices := make([dynamic]Splice, 0, max(8, overlay_node_count(ov)), scratch) or_return
@@ -512,9 +496,6 @@ make_deleted_flags :: proc(items: []$T, allocator: runtime.Allocator) -> (flags:
 		return nil, nil
 	}
 	flags = make([]bool, len(items), allocator) or_return
-	if len(flags) < len(items) {
-		return nil, .Out_Of_Memory
-	}
 	for it, i in items {
 		flags[i] = it.deleted
 	}
@@ -535,12 +516,6 @@ collect_base_facts :: proc(doc: ^tape.Document, node: tape.Node_Index, kind: tap
 	return existing, nil
 }
 
-@(private, rodata)
-HEX_DIGITS := "0123456789abcdef"
-
-@(private, rodata)
-HEX_DIGITS_UPPER := "0123456789ABCDEF"
-
 // Reorder/insert slot reference used by flat/sectioned surgical `edit.Move` composers.
 Move_Slot :: struct {
 	is_ins:   bool,
@@ -551,13 +526,11 @@ Move_Slot :: struct {
 range_only_ws :: proc "contextless" (src: []u8, lo, hi: u64) -> bool #no_bounds_check {
 	a := min(lo, u64(len(src)))
 	b := min(hi, u64(len(src)))
-	for i := a; i < b; i += 1 {
-		c := src[i]
-		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
-			return false
-		}
+	if a >= b {
+		return true
 	}
-	return true
+	p := raw_data(src)
+	return kernel.skip_ws(p[a:], p[b:]) == p[b:]
 }
 
 // Walks backwards through leading `.Comment` facts attached to `target`, stopping at any blank line,
@@ -609,16 +582,16 @@ leading_comment_line_lo :: proc "contextless" (
 @(require_results)
 validate_comment_lines :: proc "contextless" (lines: []string, inline: bool, node := tape.NO_NODE, at := tape.NO_BYTE) -> Error {
 	if inline && len(lines) > 1 {
-		return refuse(.Fact_No_Place, "inline comment cannot span multiple lines", node, at)
+		return refuse(.Fact_No_Place, "inline comment cannot span multiple lines", at)
 	}
 	for fl in lines {
 		for c in transmute([]u8)fl {
 			if (c < 0x20 && c != '\t') || c == 0x7f {
-				return refuse(.Fact_No_Place, "comment contains disallowed control byte", node, at)
+				return refuse(.Fact_No_Place, "comment contains disallowed control byte", at)
 			}
 		}
 		if valid, _ := kernel.utf8_valid(transmute([]u8)fl); !valid {
-			return refuse(.Fact_No_Place, "comment must be valid UTF-8", node, at)
+			return refuse(.Fact_No_Place, "comment must be valid UTF-8", at)
 		}
 	}
 	return nil
@@ -690,7 +663,7 @@ extract_point_splices_suffix :: proc(
 ) -> (has_suffix: bool, err: runtime.Allocator_Error) {
 	dst := 0
 	for sp in splices^ {
-		if sp.lo == at && sp.hi == at && len(sp.moves) == 0 && len(sp.text) > 0 {
+		if sp.lo == at && sp.hi == at && len(sp.moves) == 0 && len(sp.text) > 0 && .End_Insert not_in sp.flags {
 			append(out, ..sp.text) or_return
 			has_suffix = true
 		} else {

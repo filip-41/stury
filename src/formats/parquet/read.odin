@@ -101,12 +101,12 @@ validate :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator :
 	defer delete(nodes_tmp)
 	counts_tmp := make([dynamic]tape.Child_Count, allocator)
 	defer delete(counts_tmp)
-	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
+	max_nodes := tape.node_limit(opts)
 	name_spans := store_schema_node_names(&tree, &slab, opts.budget, allocator) or_return
 	defer delete(name_spans, allocator)
 	base_slab_len := len(slab)
 	check_map_dups := opts.dups == .Refuse && tree_has_str_map(&tree)
-	dup_spill := make([dynamic]Row_Dup_Slot, allocator)
+	dup_spill := make([dynamic]build.Dup_Slot, allocator)
 	defer delete(dup_spill)
 
 	for &rg in meta.row_groups {
@@ -297,7 +297,7 @@ build_nested :: proc(
 		return build_nested_parallel(src, f, meta, tree, opts, max_depth, schema_tolerated, allocator)
 	}
 	nrows := int(meta.num_rows)
-	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
+	max_nodes := tape.node_limit(opts)
 	slab := make([dynamic]u8, allocator)
 	defer delete(slab)
 	name_spans := store_schema_node_names(tree, &slab, opts.budget, allocator) or_return

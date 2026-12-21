@@ -18,8 +18,19 @@ factored_outer_paths :: proc(h: ^Checker, fo: ^Factored_Open, outer_inst, outer_
 		fr := &h.frames[fo.parent_sp]
 		inst_owner, alt_site = resolve_err_owner(h, fo.owner, fr.parent_b, .Is_Choice in fr.flags)
 	}
-	append_current_instance_path(h, outer_inst, inst_owner)
-	append_current_keyword_path(h, outer_kw, inst_owner, alt_site)
+	if append_current_instance_path(h, outer_inst, inst_owner) {
+		append_current_keyword_path(h, outer_kw, inst_owner, alt_site)
+	}
+}
+
+@(private = "file")
+first_alive_site :: proc "contextless" (sites: []Member_Site, no_emit_mask: u64) -> (part: u8, site: []tape.Step, ok: bool) {
+	for ms in sites {
+		if alive := ms.parts & ~no_emit_mask; alive != 0 {
+			return u8(intrinsics.count_trailing_zeros(alive)), ms.site, true
+		}
+	}
+	return
 }
 
 @(private)
@@ -38,30 +49,23 @@ record_first_factored_err :: proc(
 ) {
 	if h.first_recorded { return }
 	f := fo.factor
-	outer_inst := make([dynamic]tape.Step, h.scratch)
 	outer_kw := make([dynamic]tape.Step, h.scratch)
 	inst_buf := make([dynamic]tape.Step, h.scratch)
 	kw_buf := make([dynamic]tape.Step, h.scratch)
 	defer {
-		delete(outer_inst)
 		delete(outer_kw)
 		delete(inst_buf)
 		delete(kw_buf)
 	}
-	factored_outer_paths(h, fo, &outer_inst, &outer_kw)
-	append_steps(h, &inst_buf, ..outer_inst[:])
+	factored_outer_paths(h, fo, &inst_buf, &outer_kw)
 	if has_member {
 		append_steps(h, &inst_buf, tape.Step(tape.Name(member_name)) if f.arr == nil else tape.Step(tape.Index(int(elem_idx))))
 	}
 	if len(sites) > 0 {
-		for ms in sites {
-			alive := ms.parts & ~f.no_emit_mask
-			if alive == 0 { continue }
-			b := u8(intrinsics.count_trailing_zeros(alive))
-			append_kw_tail(h, &kw_buf, outer_kw[:], f.part_meta[b].site, ms.site, extra_kw, keyword)
-			emit_built_factored_err(h, fo, nil, kind, at, keyword, expected, inst_buf[:], kw_buf[:])
-			return
-		}
+		b, ms_site, ok := first_alive_site(sites, f.no_emit_mask)
+		if !ok { return }
+		append_kw_tail(h, &kw_buf, outer_kw[:], f.part_meta[b].site, ms_site, extra_kw, keyword)
+		emit_built_factored_err(h, fo, nil, kind, at, keyword, expected, inst_buf[:], kw_buf[:])
 		return
 	}
 	if !spine && (f.no_emit_mask & (u64(1) << part)) != 0 { return }
@@ -92,18 +96,30 @@ emit_choice_span_entry :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, c
 
 @(private)
 emit_first_choice_span_entry :: proc(h: ^Checker, fo: ^Factored_Open, mark, base_kw_len: int, sites: []Member_Site) {
-	if h.first_recorded || mark >= len(fo.choice_sink.entries) { return }
+	if h.first_recorded || fo.choice_sink == nil || mark >= len(fo.choice_sink.entries) { return }
 	f := fo.factor
 	ce := &fo.choice_sink.entries[mark]
 	no_ms := mark < len(fo.choice_no_member) && fo.choice_no_member[mark]
+	b, ms_site, ok := first_alive_site(sites, f.no_emit_mask)
+	if !ok { return }
 	kw_buf := make([dynamic]tape.Step, h.scratch)
 	defer delete(kw_buf)
-	for ms in sites {
-		alive := ms.parts & ~f.no_emit_mask
-		if alive == 0 { continue }
-		b := u8(intrinsics.count_trailing_zeros(alive))
-		emit_choice_span_entry(h, fo, nil, ce, no_ms, base_kw_len, f.part_meta[b].site, ms.site, &kw_buf)
-		return
+	emit_choice_span_entry(h, fo, nil, ce, no_ms, base_kw_len, f.part_meta[b].site, ms_site, &kw_buf)
+}
+
+@(private, cold)
+finish_choice_span :: proc(h: ^Checker, fo: ^Factored_Open, mark, base_kw_len: int, sites: []Member_Site, collect: bool, rec_first: ^bool) {
+	if fo.choice_sink == nil { return }
+	if end := len(fo.choice_sink.entries); end > mark {
+		if collect {
+			factored_buf_err(h, fo, Factored_Err{
+				kind = .Choice_Span, no_emit_mask = fo.factor.no_emit_mask,
+				choice_from = i32(mark), choice_to = i32(end), base_kw_len = i32(base_kw_len), sites = sites,
+			})
+		} else {
+			emit_first_choice_span_entry(h, fo, mark, base_kw_len, sites)
+			if rec_first != nil { rec_first^ = false }
+		}
 	}
 }
 
@@ -152,18 +168,20 @@ emit_factored_errors :: proc(h: ^Checker, fo: ^Factored_Open, failed: u64, first
 		emit_op_errors(h, fo, target, failed, 0, outer_inst[:], outer_kw[:], first_only)
 		if stop_emit(h, first_only) { return }
 	}
-	if !first_only && f.uneval_false {
+	want_uneval := !first_only && f.uneval_false
+	if want_uneval || f.has_schema_closings {
 		_, active := eval_parts(f, failed, 0, true)
-		u_kw := "unevaluatedProperties" if is_obj else "unevaluatedItems"
-		emit_uneval_errors(h, fo, target, active, failed, outer_inst[:], outer_kw[:], {tape.Name(u_kw)})
-		if stop_emit(h, first_only) { return }
-	}
-	if f.has_schema_closings {
-		_, active := eval_parts(f, failed, 0, true)
-		for cl, ci in f.closings {
-			if cl.part != CLOSING_ROOT { continue }
-			emit_closing_schema_errors(h, fo, target, ci, cl, active, failed, outer_inst[:], outer_kw[:], first_only)
+		if want_uneval {
+			u_kw := "unevaluatedProperties" if is_obj else "unevaluatedItems"
+			emit_uneval_errors(h, fo, target, active, failed, outer_inst[:], outer_kw[:], {tape.Name(u_kw)})
 			if stop_emit(h, first_only) { return }
+		}
+		if f.has_schema_closings {
+			for cl, ci in f.closings {
+				if cl.part != CLOSING_ROOT { continue }
+				emit_closing_schema_errors(h, fo, target, ci, cl, active, failed, outer_inst[:], outer_kw[:], first_only)
+				if stop_emit(h, first_only) { return }
+			}
 		}
 	}
 }
@@ -289,8 +307,8 @@ emit_part_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, failed:
 			for ms in e.sites {
 				if (ms.parts & bit) == 0 { continue }
 				for ci in e.choice_from ..< e.choice_to {
-					no_ms := ci < len(fo.choice_no_member) && fo.choice_no_member[ci]
-					emit_choice_span_entry(h, fo, target, &fo.choice_sink.entries[ci], no_ms, e.base_kw_len, pm.site, ms.site, &kw_buf)
+					no_ms := int(ci) < len(fo.choice_no_member) && fo.choice_no_member[ci]
+					emit_choice_span_entry(h, fo, target, &fo.choice_sink.entries[ci], no_ms, int(e.base_kw_len), pm.site, ms.site, &kw_buf)
 					if stop_emit(h, first_only) { return }
 				}
 			}
@@ -370,13 +388,7 @@ emit_uneval_errors :: proc(h: ^Checker, fo: ^Factored_Open, target: ^Sink, activ
 	fa := f.arr
 	eval_all := (active & fa.eval_all_items) != 0
 	if fo.seen_count == 0 || eval_all { return }
-	active_contains := u64(0)
-	for c, ci in fa.contains {
-		c_bit := u64(1) << c.part
-		if c.evals && ((c_bit & active) != 0) && ((c_bit & failed) == 0) {
-			active_contains |= u64(1) << uint(ci)
-		}
-	}
+	active_contains := active_contains_mask(fa, active, failed)
 	st := fo.arr_state
 	for i in 0 ..< int(fo.seen_count) {
 		if i < len(fa.prefix) && (fa.prefix[i].evals & active) != 0 { continue }
@@ -412,15 +424,7 @@ emit_closing_schema_errors :: proc(
 		fa := f.arr
 		if (active & fa.eval_all_items) != 0 { return }
 	}
-	active_contains := u64(0)
-	if !is_obj {
-		for c, c_i in f.arr.contains {
-			c_bit := u64(1) << c.part
-			if c.evals && ((c_bit & active) != 0) && ((c_bit & failed) == 0) {
-				active_contains |= u64(1) << uint(c_i)
-			}
-		}
-	}
+	active_contains := active_contains_mask(f.arr, active, failed) if !is_obj else u64(0)
 	inst_buf := make([dynamic]tape.Step, h.scratch)
 	kw_buf := make([dynamic]tape.Step, h.scratch)
 	defer {
@@ -436,8 +440,8 @@ emit_closing_schema_errors :: proc(
 		}
 		if u.is_choice {
 			for ei in u.choice_from ..< u.choice_to {
-				no_ms := ei < len(fo.choice_no_member) && fo.choice_no_member[ei]
-				emit_choice_span_entry(h, fo, target, &fo.choice_sink.entries[ei], no_ms, u.base_kw_len, cl.site, nil, &kw_buf)
+				no_ms := int(ei) < len(fo.choice_no_member) && fo.choice_no_member[ei]
+				emit_choice_span_entry(h, fo, target, &fo.choice_sink.entries[ei], no_ms, int(u.base_kw_len), cl.site, nil, &kw_buf)
 				if stop_emit(h, first_only) { return }
 			}
 		} else if u.leaf > 0 {

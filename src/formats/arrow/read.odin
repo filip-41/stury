@@ -167,7 +167,7 @@ build :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := cont
 		}
 	}
 
-	max_nodes := u64(opts.budget.nodes) if opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
+	max_nodes := tape.node_limit(opts)
 
 	// Flat scalar table fast path: build compact `Tabular_Ext` (no per-row `.Key` nodes, single allocation).
 	if !info.schema.has_nested {

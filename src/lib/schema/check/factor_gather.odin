@@ -20,7 +20,7 @@ new_factor_build :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allo
 		fb.pat_re = make([dynamic]^regex.Regex, a)
 		fb.closings = make([dynamic]Factor_Closing, a)
 		fb.presence = make([dynamic]Presence_Build, a)
-		fb.contains = make([dynamic]Contains_Build, a)
+		fb.contains = make([dynamic]Factor_Contains, a)
 	}
 	clear(&fb.parts)
 	clear(&fb.ops)
@@ -59,7 +59,7 @@ compile_uneval_closing :: proc(
 	saved_scope := b.scope
 	defer b.scope = saved_scope
 	clear(&b.resolve_words)
-	u_end := resolve_end(b, d, fb.arena, u_node, &b.resolve_words)
+	u_end := resolve_end(b, d, u_node, &b.resolve_words)
 	if u_end == rules.NONE {
 		fb.ok = false
 		return -1, false, false
@@ -71,27 +71,30 @@ compile_uneval_closing :: proc(
 		fb.ok = false
 		return -1, false, false
 	}
+	finish_uneval_part :: proc(fb: ^Factor_Build, p: Part_Info, root_op: i16, site_prefix: []tape.Step) -> (i16, bool) {
+		c_op := add_part_op(fb, p)
+		if c_op < 0 { return -1, false }
+		pair := [2]i16{root_op, c_op}
+		return emit_group_op(fb, .All, pair[:], site_prefix), fb.ok
+	}
+	noop_closing :: proc(fb: ^Factor_Build, u_site, site_prefix: []tape.Step, root_op: i16, is_root: bool) -> (i16, bool, bool) {
+		if is_root { return root_op, false, true }
+		p := empty_part(u_site)
+		p.max_members, p.eval_all = max(u64), true
+		op, ok := finish_uneval_part(fb, p, root_op, site_prefix)
+		return op, false, ok
+	}
 	un := &d.nodes[u_end]
 	if un.kinds == {} {
 		if is_root { return root_op, true, true }
 		c_bit := u8(len(fb.parts))
 		p := empty_part(u_site)
 		p.uneval_kw, p.max_members, p.eval_all = u_kw, max(u64), true
-		c_op := add_part_op(fb, p)
-		if c_op < 0 { return -1, false, false }
 		fb_append(fb, &fb.closings, Factor_Closing{part = c_bit, is_false = true, root_op = root_op, record = -1, site = u_site})
-		pair := [2]i16{root_op, c_op}
-		return emit_group_op(fb, .All, pair[:], site_prefix), false, fb.ok
+		op, fok := finish_uneval_part(fb, p, root_op, site_prefix)
+		return op, false, fok
 	}
-	if judges_nothing(b, d, u_end) {
-		if is_root { return root_op, false, true }
-		p := empty_part(u_site)
-		p.max_members, p.eval_all = max(u64), true
-		c_op := add_part_op(fb, p)
-		if c_op < 0 { return -1, false, false }
-		pair := [2]i16{root_op, c_op}
-		return emit_group_op(fb, .All, pair[:], site_prefix), false, fb.ok
-	}
+	if judges_nothing(b, d, u_end) { return noop_closing(fb, u_site, site_prefix, root_op, is_root) }
 	is_plain_leaf := !holds(b, d, u_end) && un.object < 0 && un.array < 0 && un.attributes == 0 && un.rules.min_members == 0 && un.rules.max_members == nil && un.rules.min_items == 0 && un.rules.max_items == nil
 	leaf_id := i32(0)
 	rec_id := i32(-1)
@@ -101,15 +104,7 @@ compile_uneval_closing :: proc(
 			fb.ok = false
 			return -1, false, false
 		}
-		if leaf_id == 0 {
-			if is_root { return root_op, false, true }
-			p := empty_part(u_site)
-			p.max_members, p.eval_all = max(u64), true
-			c_op := add_part_op(fb, p)
-			if c_op < 0 { return -1, false, false }
-			pair := [2]i16{root_op, c_op}
-			return emit_group_op(fb, .All, pair[:], site_prefix), false, fb.ok
-		}
+		if leaf_id == 0 { return noop_closing(fb, u_site, site_prefix, root_op, is_root) }
 	} else {
 		rec_id = arm_record(b, d, fb.arena, u_end, nil)
 		if b.err.kind != .None {
@@ -124,11 +119,9 @@ compile_uneval_closing :: proc(
 	c_bit := u8(len(fb.parts))
 	p := empty_part(u_site)
 	p.uneval_kw, p.max_members, p.eval_all = u_kw, max(u64), true
-	c_op := add_part_op(fb, p)
-	if c_op < 0 { return -1, false, false }
 	fb_append(fb, &fb.closings, Factor_Closing{part = c_bit, is_false = false, root_op = root_op, leaf = leaf_id, record = rec_id, site = u_site})
-	pair := [2]i16{root_op, c_op}
-	return emit_group_op(fb, .All, pair[:], site_prefix), false, fb.ok
+	op, fok := finish_uneval_part(fb, p, root_op, site_prefix)
+	return op, false, fok
 }
 
 // Unified recursive circuit gatherer for both object (`is_array = false`) and array (`is_array = true`) factoring.
@@ -143,7 +136,11 @@ gather_container :: proc(fb: ^Factor_Build, node: rules.Node_Index, depth: int, 
 	saved_scope := b.scope
 	defer b.scope = saved_scope
 	clear(&b.resolve_words)
-	end_node := resolve_end(b, d, fb.arena, node, &b.resolve_words)
+	end_node := resolve_end(b, d, node, &b.resolve_words)
+	if b.err.kind != .None {
+		fb.ok = false
+		return -1
+	}
 	site := site_with_words(b, fb.arena, site_prefix, b.resolve_words[:])
 	if end_node == rules.NONE { return add_trivial_part(fb, site) }
 	n := &d.nodes[end_node]
@@ -212,7 +209,9 @@ gather_container :: proc(fb: ^Factor_Build, node: rules.Node_Index, depth: int, 
 				c_bit := u8(len(fb.parts))
 				op_idx := add_part_op(fb, p)
 				if op_idx < 0 { return -1 }
-				fb_append(fb, &fb.contains, Contains_Build{record = arm_record(b, d, fb.arena, c, csite[:]), min_c = a.min_contains.? or_else 1, max_c = a.max_contains.? or_else max(u64), evals = a.evaluates_contains, part = c_bit})
+				crec := arm_record(b, d, fb.arena, c, csite[:])
+				if b.err.kind != .None { fb.ok = false; return -1 }
+				fb_append(fb, &fb.contains, Factor_Contains{record = crec, min_contains = a.min_contains.? or_else 1, max_contains = a.max_contains.? or_else max(u64), evals = a.evaluates_contains, part = c_bit})
 				fb_append(fb, &children, op_idx)
 			}
 		}
@@ -221,11 +220,11 @@ gather_container :: proc(fb: ^Factor_Build, node: rules.Node_Index, depth: int, 
 		keys_node := rules.Node_Index(rules.NONE)
 		keys_scope := b.scope
 		keys_holds := false
-		if n.object >= 0 {
-			o := &d.objects[n.object]
+		o: ^rules.Object = &d.objects[n.object] if n.object >= 0 else nil
+		if o != nil {
 			if o.keys != rules.NONE {
 				sv_ks := b.scope
-				k_end := resolve_end(b, d, fb.arena, o.keys)
+				k_end := resolve_end(b, d, o.keys)
 				k_scope := b.scope
 				k_j_nothing := k_end != rules.NONE && judges_nothing(b, d, k_end)
 				k_holds := k_end != rules.NONE && !k_j_nothing && holds(b, d, k_end)
@@ -271,12 +270,11 @@ gather_container :: proc(fb: ^Factor_Build, node: rules.Node_Index, depth: int, 
 			pi.min_members = r_merged.min_members if depth > 0 else 0
 			pi.max_members = (r_merged.max_members.? or_else max(u64)) if depth > 0 else max(u64)
 			pi.keys_node, pi.keys_scope, pi.keys_holds = keys_node, keys_scope, keys_holds
-			if n.object >= 0 {
-				o := &d.objects[n.object]
+			if o != nil {
 				pi.add_uneval = b.unevaluated[{0, n.object}]
 				if o.additional != rules.NONE {
 					pi.eval_all = true
-					add_end := resolve_end_ro(b, d, fb.arena, o.additional)
+					add_end := resolve_end_ro(b, d, o.additional)
 					if add_end != rules.NONE && d.nodes[add_end].kinds == {} {
 						pi.add_false = true
 					} else {
@@ -288,8 +286,7 @@ gather_container :: proc(fb: ^Factor_Build, node: rules.Node_Index, depth: int, 
 			if op_idx < 0 { return -1 }
 			fb_append(fb, &children, op_idx)
 		}
-		if n.object >= 0 {
-			o := &d.objects[n.object]
+		if o != nil {
 			kw := "dependencies" if o.dependencies else "dependentSchemas"
 			for dep in o.dependents {
 				dn, has := dep.node.?
@@ -303,7 +300,7 @@ gather_container :: proc(fb: ^Factor_Build, node: rules.Node_Index, depth: int, 
 				then_op := gather_container(fb, dn, depth + 1, site_concat(b, fb.arena, site, tape.Name(kw), tape.Name(clone_str(b, fb.arena, dep.name))), false)
 				if !fb.ok { return -1 }
 				if_op := i16(len(fb.ops))
-				fb_append(fb, &fb.ops, Factor_Op{kind = .If, is_dep = true, first = cond_op, count = then_op, else_op = -1})
+				fb_append(fb, &fb.ops, Factor_Op{kind = .If, first = cond_op, count = then_op, else_op = -1})
 				fb_append(fb, &children, if_op)
 			}
 		}
@@ -311,7 +308,7 @@ gather_container :: proc(fb: ^Factor_Build, node: rules.Node_Index, depth: int, 
 
 	if r, has := n.ref.?; has {
 		sv := b.scope
-		enter_scope(b, d, fb.arena, r)
+		enter_scope(b, d, r)
 		sub := gather_container(fb, r, depth + 1, site_concat(b, fb.arena, site, tape.Name(rules.ref_keyword(n))), is_array)
 		b.scope = sv
 		if !fb.ok { return -1 }
@@ -320,7 +317,7 @@ gather_container :: proc(fb: ^Factor_Build, node: rules.Node_Index, depth: int, 
 	if dr, has := n.dynamic_ref.?; has {
 		target := dynamic_target(b, d, n, dr)
 		sv := b.scope
-		enter_scope(b, d, fb.arena, target)
+		enter_scope(b, d, target)
 		sub := gather_container(fb, target, depth + 1, site_concat(b, fb.arena, site, tape.Name(rules.dynamic_keyword(n))), is_array)
 		b.scope = sv
 		if !fb.ok { return -1 }
@@ -415,28 +412,30 @@ const_len :: proc "contextless" (v: rules.Value) -> int {
 }
 
 @(private = "file")
+clone_container_value :: proc(fb: ^Factor_Build, v: rules.Value, $Elem: typeid) -> (res: Elem, ok: bool) {
+	if const_len(v) > MAX_FACTOR_CONST_LEN {
+		fb.ok = false
+		return
+	}
+	cloned := clone_value(fb.b, v, fb.tables)
+	if fb.b.err.kind != .None {
+		fb.ok = false
+		return
+	}
+	return cloned.(Elem), true
+}
+
+@(private = "file")
 gather_const_container :: proc(fb: ^Factor_Build, n: ^rules.Node, site: []tape.Step, $is_array: bool) -> i16 {
-	b := fb.b
-	c := n.const_of.?
+	c := n.const_of
 	want: rules.Value_Kind = .Array if is_array else .Object
 	if rules.value_kind(c) != want { return add_const_fail_part(fb, .Const, site) }
-	if const_len(c) > MAX_FACTOR_CONST_LEN { fb.ok = false; return -1 }
-	cloned := clone_value(b, c, fb.tables, fb.tables)
-	if b.err.kind != .None {
-		fb.ok = false
-		return -1
-	}
+	Elem :: []rules.Value when is_array else []rules.Member_Value
+	v, ok := clone_container_value(fb, c, Elem)
+	if !ok { return -1 }
 	part := empty_part(site)
-	part.scope, part.const_kind, part.no_eval, part.is_const = b.scope, .Const, true, true
-	when is_array {
-		av, ok := cloned.([]rules.Value)
-		if !ok { fb.ok = false; return -1 }
-		part.min_members, part.max_members, part.const_arr = u64(len(av)), u64(len(av)), av
-	} else {
-		mv, ok := cloned.([]rules.Member_Value)
-		if !ok { fb.ok = false; return -1 }
-		part.min_members, part.max_members, part.const_vals = u64(len(mv)), u64(len(mv)), mv
-	}
+	part.scope, part.const_kind, part.min_members, part.max_members, part.no_eval, part.is_const = fb.b.scope, .Const, u64(len(v)), u64(len(v)), true, true
+	when is_array { part.const_arr = v } else { part.const_vals = v }
 	return add_part_op(fb, part)
 }
 
@@ -448,10 +447,10 @@ gather_enum_container :: proc(fb: ^Factor_Build, n: ^rules.Node, site: []tape.St
 	cands := make([dynamic]Elem, fb.tables)
 	for ev in n.enum_of {
 		if rules.value_kind(ev) != want { continue }
-		if len(cands) >= MAX_ENUM_CANDIDATES || const_len(ev) > MAX_FACTOR_CONST_LEN { fb.ok = false; return -1 }
-		cloned := clone_value(b, ev, fb.tables, fb.tables)
-		if b.err.kind != .None { fb.ok = false; return -1 }
-		if v, ok := cloned.(Elem); ok { fb_append(fb, &cands, v) }
+		if len(cands) >= MAX_ENUM_CANDIDATES { fb.ok = false; return -1 }
+		v, ok := clone_container_value(fb, ev, Elem)
+		if !ok { return -1 }
+		fb_append(fb, &cands, v)
 	}
 	if len(cands) == 0 { return add_const_fail_part(fb, .Enum, site) }
 	mask := u64(0)

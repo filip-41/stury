@@ -467,7 +467,7 @@ finalize_source_demand :: proc(paths: []Demand_Path, facts: bool, allocator: run
 				continue
 			}
 			other := kept[j]
-			if other.grain == .Whole && other.limit == 0 && len(other.steps) < len(cand.steps) && tape.steps_prefix(other.steps, cand.steps) {
+			if other.grain == .Whole && other.limit == 0 && len(other.steps) < len(cand.steps) && tape.steps_equal(other.steps, cand.steps[:len(other.steps)]) {
 				continue outer
 			}
 		}

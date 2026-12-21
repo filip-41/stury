@@ -3,23 +3,31 @@ package ddl
 
 import "base:runtime"
 import "core:slice"
+import "stury:lib/base/spell"
 import "stury:lib/schema/rules"
 
 // The primary-key columns of the table `ref` names in this DDL file, when
 // that table is declared here (an empty ref schema, or a table declared
 // without one, matches any spelling). The slice is allocated with `a`
 // (borrowed names); nil when the referenced table or its key is unknown here.
-@(private)
-ref_pk_columns :: proc(parsed: ^Parsed, ref: string, a: runtime.Allocator) -> []string {
+@(private = "file")
+ref_pk_columns :: proc(parsed: ^Parsed, ref, src_schema: string, a: runtime.Allocator, oom: ^bool) -> []string {
 	rs, rt := fk_ref_parts(ref)
 	best, loose: ^Table_Def
 	for &t in parsed.tables {
 		if !ascii_eq_fold(t.name, rt) { continue }
-		if rs == "" || ascii_eq_fold(t.schema_name, rs) {
+		if rs == "" {
+			if ascii_eq_fold(t.schema_name, src_schema) {
+				best = &t
+				break
+			}
+			if loose == nil { loose = &t }
+		} else if ascii_eq_fold(t.schema_name, rs) {
 			best = &t
 			break
+		} else if t.schema_name == "" && loose == nil {
+			loose = &t
 		}
-		if t.schema_name == "" && loose == nil { loose = &t }
 	}
 	tbl := best if best != nil else loose
 	if tbl == nil { return nil }
@@ -27,6 +35,7 @@ ref_pk_columns :: proc(parsed: ^Parsed, ref: string, a: runtime.Allocator) -> []
 		out, err := slice.clone(tbl.primary_key, a)
 		if err != nil || len(out) < len(tbl.primary_key) {
 			delete(out, a)
+			oom^ = true
 			return nil
 		}
 		return out
@@ -36,6 +45,7 @@ ref_pk_columns :: proc(parsed: ^Parsed, ref: string, a: runtime.Allocator) -> []
 		if col.primary_key {
 			if _, err := append(&dyn, col.name); err != nil {
 				delete(dyn)
+				oom^ = true
 				return nil
 			}
 		}
@@ -54,39 +64,22 @@ ref_pk_columns :: proc(parsed: ^Parsed, ref: string, a: runtime.Allocator) -> []
 // free through the description.
 @(private)
 ext_keys_and_fks :: proc(c: ^Compiler, members: []rules.Member) -> (pk: []string, uniq: [][]string, fks: []rules.Sql_Foreign_Key) {
-	canon :: proc(c: ^Compiler, members: []rules.Member, name: string) -> (string, bool) {
-		idx := c_find_col(c, name)
-		if idx >= 0 {
-			return members[idx].name, true
-		}
-		return name, false
-	}
-	keep_cols :: proc(c: ^Compiler, names: []string) -> []string {
+	canon_cols :: proc(c: ^Compiler, names: []string, members: []rules.Member = nil, drop_unknown := false) -> ([]string, bool) {
 		out, err := make([]string, len(names), c.allocator)
 		if err != nil || len(out) < len(names) {
-			c.oom = true
-			return nil
-		}
-		for n, i in names {
-			out[i] = c_keep(c, n)
-			if c.oom {
-				delete(out, c.allocator)
-				return nil
-			}
-		}
-		return out
-	}
-	canon_cols :: proc(c: ^Compiler, members: []rules.Member, names: []string, drop_unknown: bool) -> ([]string, bool) {
-		out, err := make([]string, len(names), c.allocator)
-		if err != nil || len(out) < len(names) {
+			delete(out, c.allocator)
 			c.oom = true
 			return nil, false
 		}
 		for n, i in names {
-			name, found := canon(c, members, n)
-			if !found && drop_unknown {
-				delete(out, c.allocator)
-				return nil, false
+			name := n
+			if members != nil {
+				if idx := column_index(c.tbl, n); idx >= 0 {
+					name = members[idx].name
+				} else if drop_unknown {
+					delete(out, c.allocator)
+					return nil, false
+				}
 			}
 			out[i] = c_keep(c, name)
 			if c.oom {
@@ -100,7 +93,7 @@ ext_keys_and_fks :: proc(c: ^Compiler, members: []rules.Member) -> (pk: []string
 	// Primary key: the table-level list when present, else the column-level
 	// marks in declaration order.
 	if len(c.tbl.primary_key) > 0 {
-		pk, _ = canon_cols(c, members, c.tbl.primary_key, true)
+		pk, _ = canon_cols(c, c.tbl.primary_key, members, true)
 	} else {
 		names_dyn := make([dynamic]string, c.scratch)
 		for col, i in c.tbl.columns {
@@ -109,13 +102,17 @@ ext_keys_and_fks :: proc(c: ^Compiler, members: []rules.Member) -> (pk: []string
 			}
 		}
 		if len(names_dyn) > 0 && !c.oom {
-			pk, _ = canon_cols(c, members, names_dyn[:], false)
+			pk, _ = canon_cols(c, names_dyn[:], members, false)
 		}
 	}
 	if c.oom { return }
 
 	uniq_dyn := make([dynamic][]string, c.scratch)
-	push_unique :: proc(c: ^Compiler, out: ^[dynamic][]string, g: []string) {
+	push_unique :: proc(c: ^Compiler, out: ^[dynamic][]string, pk, g: []string) {
+		if len(pk) > 0 && fk_cols_eq_fold(pk, g) {
+			delete(g, c.allocator)
+			return
+		}
 		for prev in out^ {
 			if fk_cols_eq_fold(prev, g) {
 				delete(g, c.allocator)
@@ -127,15 +124,15 @@ ext_keys_and_fks :: proc(c: ^Compiler, members: []rules.Member) -> (pk: []string
 	for col, i in c.tbl.columns {
 		if c.oom { break }
 		if col.unique && !col.primary_key {
-			if g, ok := canon_cols(c, members, {members[i].name}, false); ok {
-				push_unique(c, &uniq_dyn, g)
+			if g, ok := canon_cols(c, {members[i].name}, members, false); ok {
+				push_unique(c, &uniq_dyn, pk, g)
 			}
 		}
 	}
 	for u in c.tbl.uniques {
 		if c.oom || u.primary || len(u.columns) == 0 { continue }
-		if g, ok := canon_cols(c, members, u.columns, true); ok {
-			push_unique(c, &uniq_dyn, g)
+		if g, ok := canon_cols(c, u.columns, members, true); ok {
+			push_unique(c, &uniq_dyn, pk, g)
 		}
 	}
 	if !c.oom && len(uniq_dyn) > 0 {
@@ -153,15 +150,17 @@ ext_keys_and_fks :: proc(c: ^Compiler, members: []rules.Member) -> (pk: []string
 	fk_dyn := make([dynamic]rules.Sql_Foreign_Key, c.scratch)
 	push_fk :: proc(c: ^Compiler, out: ^[dynamic]rules.Sql_Foreign_Key, fk: Foreign_Key, members: []rules.Member) {
 		if c_failed(c) { return }
-		cols, ok := canon_cols(c, members, fk.columns, false)
+		cols, ok := canon_cols(c, fk.columns, members, true)
 		if !ok { return }
 		ref_source := fk.ref_columns
-		resolved_ref: []string
 		if len(ref_source) == 0 {
-			resolved_ref = ref_pk_columns(c.parsed, fk.ref_table, c.scratch)
+			resolved_ref := ref_pk_columns(c.parsed, fk.ref_table, c.tbl.schema_name, c.scratch, &c.oom)
+			if c.oom {
+				delete(cols, c.allocator)
+				return
+			}
 			if len(resolved_ref) > 0 {
 				if len(resolved_ref) != len(fk.columns) {
-					delete(resolved_ref, c.scratch)
 					delete(cols, c.allocator)
 					if c.err.kind == .None {
 						c.err = make_error(
@@ -177,8 +176,7 @@ ext_keys_and_fks :: proc(c: ^Compiler, members: []rules.Member) -> (pk: []string
 				ref_source = resolved_ref
 			}
 		}
-		rcols := keep_cols(c, ref_source)
-		if len(resolved_ref) > 0 { delete(resolved_ref, c.scratch) }
+		rcols, _ := canon_cols(c, ref_source)
 		if c.oom {
 			delete(cols, c.allocator)
 			return
@@ -196,7 +194,7 @@ ext_keys_and_fks :: proc(c: ^Compiler, members: []rules.Member) -> (pk: []string
 			return
 		}
 		for prev in out^ {
-			if prev.match_full == entry.match_full && ascii_eq_fold(prev.ref_table, entry.ref_table) && fk_cols_eq_fold(prev.columns, entry.columns) && fk_cols_eq_fold(prev.ref_columns, entry.ref_columns) {
+			if fk_same(prev.ref_table, prev.columns, prev.ref_columns, prev.match_full, entry.ref_table, entry.columns, entry.ref_columns, entry.match_full, c.tbl.schema_name, c.tbl.name) {
 				delete(cols, c.allocator)
 				delete(rcols, c.allocator)
 				return
@@ -242,7 +240,7 @@ build_column_node :: proc(c: ^Compiler, col_idx: int, col: ^Column_Def) -> rules
 	not_null := c.col_not_null[col_idx]
 	elem := build_scalar_type_node(c, col.type, not_null && !col.type.is_array)
 	if c.oom {
-		destroy_node_slices(&elem, c.allocator)
+		rules.node_destroy_slices(&elem, c.allocator)
 		return rules.NONE
 	}
 
@@ -252,8 +250,8 @@ build_column_node :: proc(c: ^Compiler, col_idx: int, col: ^Column_Def) -> rules
 		arr_idx := c_add_array(c, rules.Array{items = elem_idx})
 		n = {kinds = {.Array} if not_null else {.Array, .Null}, array = arr_idx, object = -1}
 	}
-	if col.has_default_lit {
-		if val, vok := literal_to_value(c, col.default_lit); vok && value_matches_kinds(val, n.kinds) {
+	if col.has_default_lit && literal_matches_kinds(col.default_lit, n.kinds) {
+		if val, vok := literal_to_value(c, col.default_lit); vok {
 			n.default_of = val
 		}
 	}
@@ -262,24 +260,24 @@ build_column_node :: proc(c: ^Compiler, col_idx: int, col: ^Column_Def) -> rules
 
 // A timestamp without a zone: valid Gregorian calendar date plus required clock time (`T`/`t`/` ` separator) and optional offset.
 @(private = "file")
-LOCAL_TIMESTAMP :: "^" + rules.DATE_PATTERN_BODY + `[Tt ]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?([Zz]|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)?$`
+LOCAL_TIME_BODY :: `([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?([Zz]|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)?$`
 
 @(private = "file")
-LOCAL_TIME :: `^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?([Zz]|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)?$`
+LOCAL_TIMESTAMP :: "^" + rules.DATE_PATTERN_BODY + `[Tt ]` + LOCAL_TIME_BODY
+
+@(private = "file")
+LOCAL_TIME :: "^" + LOCAL_TIME_BODY
 
 @(private = "file")
 Int_Bounds :: struct { smin, smax, umax: string, skind, ukind: rules.Scalar_Kind }
 
 @(private = "file", rodata)
 INT_BOUNDS := #partial [Sql_Type_Kind]Int_Bounds {
-	.TinyInt     = {"-128", "127", "255", .Int8, .UInt8},
-	.SmallInt    = {"-32768", "32767", "65535", .Int16, .UInt16},
-	.SmallSerial = {"-32768", "32767", "65535", .Int16, .UInt16},
-	.MediumInt   = {"-8388608", "8388607", "16777215", .Int32, .UInt32},
-	.Int         = {"-2147483648", "2147483647", "4294967295", .Int32, .UInt32},
-	.Serial      = {"-2147483648", "2147483647", "4294967295", .Int32, .UInt32},
-	.BigInt      = {"-9223372036854775808", "9223372036854775807", "18446744073709551615", .Int64, .UInt64},
-	.BigSerial   = {"-9223372036854775808", "9223372036854775807", "18446744073709551615", .Int64, .UInt64},
+	.TinyInt   = {"-128", "127", "255", .Int8, .UInt8},
+	.SmallInt  = {"-32768", "32767", "65535", .Int16, .UInt16},
+	.MediumInt = {"-8388608", "8388607", "16777215", .Int32, .UInt32},
+	.Int       = {"-2147483648", "2147483647", "4294967295", .Int32, .UInt32},
+	.BigInt    = {"-9223372036854775808", "9223372036854775807", "18446744073709551615", .Int64, .UInt64},
 }
 
 @(private = "file")
@@ -289,7 +287,8 @@ build_scalar_type_node :: proc(c: ^Compiler, t: Sql_Type, not_null: bool) -> (n:
 	switch t.kind {
 	case .TinyInt, .SmallInt, .SmallSerial, .MediumInt, .Int, .Serial, .BigInt, .BigSerial:
 		n.kinds = {.Integer}
-		b := INT_BOUNDS[t.kind]
+		k := Sql_Type_Kind.SmallInt if t.kind == .SmallSerial else (.Int if t.kind == .Serial else (.BigInt if t.kind == .BigSerial else t.kind))
+		b := INT_BOUNDS[k]
 		n.rules.minimum = "0" if t.unsigned else b.smin
 		n.rules.maximum = b.umax if t.unsigned else b.smax
 		n.scalar = {kind = b.ukind if t.unsigned else b.skind}
@@ -359,6 +358,7 @@ build_numeric_type :: proc(c: ^Compiler, t: Sql_Type, n: ^rules.Node) {
 	n.kinds = {.Number}
 	n.scalar = {
 		kind      = .Decimal,
+		// Precision/scale > 255 cannot fit in `u8` and are recorded as 0 (unbounded metadata).
 		precision = u8(t.len) if (t.has_len && t.len <= 255) else 0,
 		scale     = u8(t.scale) if (t.has_scale && t.scale <= 255) else 0,
 	}
@@ -374,72 +374,60 @@ build_numeric_type :: proc(c: ^Compiler, t: Sql_Type, n: ^rules.Node) {
 	}
 	p, s := int(t.len), int(scale_u)
 	int_digits := p - s
-
-	// Build `buf`: `-999...` (if s == 0) or `-999.999` (or `-0.999` if p == s).
-	buf: [65]u8 = ---
-	buf[0] = '-'
-	pos := 1
-	if s == 0 {
-		n.kinds = {.Integer}
-		for _ in 0 ..< p {
-			buf[pos] = '9'
-			pos += 1
-		}
-	} else {
-		if int_digits == 0 {
-			buf[pos] = '0'
-			pos += 1
-		} else {
-			for _ in 0 ..< int_digits {
-				buf[pos] = '9'
-				pos += 1
-			}
-		}
-		buf[pos] = '.'
-		pos += 1
-		for _ in 0 ..< s {
-			buf[pos] = '9'
-			pos += 1
-		}
-		step: [64]u8 = ---
-		step[0], step[1] = '0', '.'
-		for i in 0 ..< s - 1 {
-			step[2 + i] = '0'
-		}
-		step[2 + s - 1] = '1'
-		n.rules.multiple_of = c_keep(c, string(step[:2 + s]))
+	if s == 0 { n.kinds = {.Integer} } else {
+		step_buf: [64]u8 = ---
+		n.rules.multiple_of = c_keep(c, rules.decimal_step(&step_buf, s))
 	}
+	buf: [65]u8 = ---
+	neg_s := rules.decimal_nines(&buf, p if s == 0 else int_digits, s)
 	if !t.unsigned {
 		// `maximum` slices the owned `minimum` text in `d.texts` to avoid a second allocation.
-		min_s := c_keep(c, string(buf[:pos]))
+		min_s := c_keep(c, neg_s)
 		n.rules.minimum = min_s
 		n.rules.maximum = min_s[1:] if len(min_s) > 1 else ""
 	} else {
-		n.rules.maximum = c_keep(c, string(buf[1:pos]))
+		n.rules.maximum = c_keep(c, neg_s[1:])
 	}
+}
+
+@(private)
+build_value_slice :: proc(c: ^Compiler, strs: []string, lits: []Literal, add_null: bool) -> ([]rules.Value, bool) {
+	src_len := len(strs) if strs != nil else len(lits)
+	total := src_len + (1 if add_null else 0)
+	out, err := make([]rules.Value, total, c.allocator)
+	if err != nil || len(out) < total {
+		delete(out, c.allocator)
+		c.oom = true
+		return nil, false
+	}
+	for i in 0 ..< src_len {
+		if strs != nil {
+			out[i] = rules.Value(c_keep(c, strs[i]))
+			if c.oom {
+				delete(out, c.allocator)
+				return nil, false
+			}
+		} else {
+			v, vok := literal_to_value(c, lits[i])
+			if !vok {
+				delete(out, c.allocator)
+				return nil, false
+			}
+			out[i] = v
+		}
+	}
+	if add_null {
+		out[src_len] = rules.Null{}
+	}
+	return out, true
 }
 
 @(private = "file")
 build_string_enum :: proc(c: ^Compiler, vals: []string, not_null: bool, n: ^rules.Node) {
-	extra := 0 if not_null else 1
-	total := len(vals) + extra
-	out, err := make([]rules.Value, total, c.allocator)
-	if err != nil || len(out) < total {
-		c.oom = true
-		return
+	if out, ok := build_value_slice(c, vals, nil, !not_null); ok {
+		n.enum_of = out
+		n.has_enum = true
 	}
-	for v, i in vals {
-		out[i] = rules.Value(c_keep(c, v))
-		if c.oom {
-			delete(out, c.allocator)
-			return
-		}
-	}
-	if !not_null {
-		out[len(vals)] = rules.Null{}
-	}
-	n.enum_of = out
-	n.has_enum = true
 }
 
 @(private)
@@ -459,19 +447,18 @@ literal_to_value :: proc(c: ^Compiler, lit: Literal) -> (rules.Value, bool) {
 }
 
 @(private = "file")
-value_matches_kinds :: proc "contextless" (v: rules.Value, kinds: rules.Kinds) -> bool {
-	#partial switch x in v {
-	case rules.Null:   return .Null in kinds
-	case bool:         return .Bool in kinds
-	case i64, u64:     return .Integer in kinds || .Number in kinds
-	case f64:          return .Number in kinds
-	case string:       return .String in kinds
-	case rules.Number_Text:
+literal_matches_kinds :: proc "contextless" (lit: Literal, kinds: rules.Kinds) -> bool {
+	switch lit.kind {
+	case .Null:    return .Null in kinds
+	case .Bool:    return .Bool in kinds
+	case .Integer: return .Integer in kinds || .Number in kinds
+	case .String:  return .String in kinds
+	case .Decimal:
 		if .Number in kinds {
 			return true
 		}
-		if .Integer in kinds && rules.valid_decimal_text(x.text) {
-			return rules.integral(rules.decimal_of(x.text))
+		if .Integer in kinds && spell.valid_decimal_text(lit.text) {
+			return spell.decimal_integral(spell.decimal_parse(lit.text))
 		}
 	}
 	return false

@@ -91,7 +91,7 @@ length :: proc(r: Reader, at: Node_Index, allocator: runtime.Allocator) -> (n: i
 		return 0, .Not_Loaded, nil
 	}
 	if count <= SMALL_OBJECT {
-		if r.index != nil && keys_once(r, at) {
+		if (r.index != nil && keys_once(r, at)) || (r.index == nil && !small_repeats(doc, at)) {
 			return count, .Found, nil
 		}
 		c := Children{container = at, next = at + 1}
@@ -314,7 +314,8 @@ next_child_slow :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Chil
 	end := c.container + Node_Index(node.n)
 	if node.kind == .Object {
 		if intrinsics.expect(c.keys_n != 0, false) {
-			return next_child_cell(doc, c, dups)
+			value, p = next_cell(doc, c, dups)
+			return NO_NODE, value, p
 		}
 		policy := read_dups(doc.format, dups)
 		if intrinsics.expect(c.named || policy == .Group, false) {
@@ -331,13 +332,6 @@ next_child_slow :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Chil
 		return m.key, m.first if policy != .Last else m.last, .Found
 	}
 	return next_child_partial_array(doc, node, c, end)
-}
-
-// Invariant: `c.container` is a valid tabular row node in `doc.nodes` with `c.keys_n` matching its table.
-@(private = "file", cold, require_results)
-next_child_cell :: #force_no_inline proc "contextless" (doc: ^Document, c: ^Children, dups: Duplicates) -> (Node_Index, Node_Index, Presence) #no_bounds_check {
-	value, p := next_cell(doc, c, dups)
-	return NO_NODE, value, p
 }
 
 // Invariant: `c.container` is a valid non-tabular object in `doc.nodes` and `end <= len(doc.nodes)`.

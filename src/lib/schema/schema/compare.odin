@@ -53,7 +53,18 @@ comparison_destroy :: proc(c: ^Comparison) {
 
 @(private = "file", require_results)
 is_key_change_keyword :: proc "contextless" (keyword: string) -> bool {
-	return keyword == "primaryKey" || keyword == "uniqueKeys" || keyword == "foreignKey"
+	return keyword == "primaryKey" || keyword == "uniqueKeys" || keyword == "foreignKey" || keyword == "checks"
+}
+
+@(private = "file")
+downgrade_key_verdict :: proc "contextless" (inc: ^Inclusion, changes: []Change, opposite: Effect) {
+	if inc.verdict != .Yes { return }
+	for ch in changes {
+		if is_key_change_keyword(ch.keyword) && (ch.effect == opposite || ch.effect == .Both || ch.effect == .Unknown) {
+			inc^ = {verdict = .Unknown, reason = ch.keyword}
+			return
+		}
+	}
 }
 
 @(private = "file")
@@ -89,7 +100,6 @@ compare :: proc(old, new: ^rules.Description, opts := Compare_Options{}, allocat
 // `compare` with its working memory in `inner` and its result in `allocator`.
 @(private = "file")
 compare_noted :: proc(old, new: ^rules.Description, opts: Compare_Options, allocator, inner: runtime.Allocator) -> (r: Comparison, err: runtime.Allocator_Error) {
-	if allocator.procedure == nil { return {}, .Out_Of_Memory }
 	r.arena = runtime.new(mem.Dynamic_Arena, allocator) or_return
 	if r.arena == nil { return {}, .Out_Of_Memory }
 	mem.dynamic_arena_init(r.arena, allocator, allocator)
@@ -109,7 +119,10 @@ compare_noted :: proc(old, new: ^rules.Description, opts: Compare_Options, alloc
 
 	old_on, old_ok := asserting(old, opts.format_assert, scratch)
 	new_on, new_ok := asserting(new, opts.format_assert, scratch)
-	if !old_ok || !new_ok { return {}, .Out_Of_Memory }
+	if !old_ok || !new_ok {
+		comparison_destroy(&r)
+		return {}, .Out_Of_Memory
+	}
 
 	a := Side{d = &old_on, allocator = inner}
 	b := Side{d = &new_on, allocator = inner}
@@ -120,33 +133,18 @@ compare_noted :: proc(old, new: ^rules.Description, opts: Compare_Options, alloc
 
 	r.old_in_new = inclusion(&a, &b, out_alloc, &work, inner) or_return
 	r.new_in_old = inclusion(&b, &a, out_alloc, &work, inner) or_return
-	r.changes, r.truncated = changes_of(&a, &b, out_alloc, mem.dynamic_arena_allocator(&work), inner)
-	// Key facts (primaryKey/uniqueKeys/foreignKey) constrain whole datasets,
-	// while the inclusion proofs above judge single rows, so a key-only
-	// change leaves both verdicts at Yes. No single-row witness can prove
-	// the contradicted direction false at the dataset level either (the
-	// added key may be redundant, e.g. UNIQUE on the primary-key column),
-	// so that direction is downgraded to Unknown, never No: Narrows/Both/
-	// Unknown against backward (old_in_new), Widens/Both/Unknown against
-	// forward (new_in_old), at the key keyword, so `--compat` fails closed
-	// on it. The other direction keeps its Yes: it is provable there,
-	// because purely adding key groups only shrinks the valid datasets
-	// (so new still fits old) and purely removing them only grows them
-	// (so old still fits new); see `sql_set_effect`.
-	if r.old_in_new.verdict == .Yes {
-		for ch in r.changes {
-			if is_key_change_keyword(ch.keyword) && (ch.effect == .Narrows || ch.effect == .Both || ch.effect == .Unknown) {
-				r.old_in_new = {verdict = .Unknown, reason = ch.keyword}
-				break
-			}
+	r.changes, r.truncated = changes_of(&a, &b, out_alloc, mem.dynamic_arena_allocator(&work), inner) or_return
+	// Key/check facts (primaryKey/uniqueKeys/foreignKey/checks) are not all
+	// captured by single-row inclusion proofs, so downgrade any affected
+	// direction from Yes to Unknown (never No) so `--compat` fails closed.
+	downgrade_key_verdict(&r.old_in_new, r.changes, .Narrows)
+	downgrade_key_verdict(&r.new_in_old, r.changes, .Widens)
+	if old != new {
+		if old_ext, ok := old.ext.(rules.Sql_Table_Ext); ok && old_ext.uncompiled_checks > 0 && r.new_in_old.verdict == .Yes {
+			r.new_in_old = {verdict = .Unknown, reason = "checks"}
 		}
-	}
-	if r.new_in_old.verdict == .Yes {
-		for ch in r.changes {
-			if is_key_change_keyword(ch.keyword) && (ch.effect == .Widens || ch.effect == .Both || ch.effect == .Unknown) {
-				r.new_in_old = {verdict = .Unknown, reason = ch.keyword}
-				break
-			}
+		if new_ext, ok := new.ext.(rules.Sql_Table_Ext); ok && new_ext.uncompiled_checks > 0 && r.old_in_new.verdict == .Yes {
+			r.old_in_new = {verdict = .Unknown, reason = "checks"}
 		}
 	}
 	return
@@ -181,13 +179,12 @@ inclusion :: proc(from, to: ^Side, out_alloc: runtime.Allocator, work: ^mem.Dyna
 	if !found {
 		return {verdict = .Unknown, reason = p.why if p.why != "" else ("search" if searched_out else "")}, nil
 	}
-	// `confirmed` spelled the witness already, so only an allocation can fail here.
-	made, ok := value_document(witness, scratch)
+	// `refute` already confirmed and spelled the witness; `refute_attrs` only checks `witness_spellable` after attribute-level confirmation.
+	doc, ok := value_document(witness, out_alloc)
 	if !ok {
 		return {}, .Out_Of_Memory
 	}
-	doc, cerr := tape.clone_document(&made, out_alloc)
-	return {verdict = .No, witness = doc}, cerr
+	return {verdict = .No, witness = doc}, nil
 }
 
 @(private)

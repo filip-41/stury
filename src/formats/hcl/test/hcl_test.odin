@@ -1086,8 +1086,7 @@ tpl_utf8 = "${var.x # café
 
 	// Non-ASCII comment inside `${...}` must clear `SPELLING_ASCII`.
 	n_tpl, _ := tape.member(r, tape.ROOT, "tpl_utf8")
-	tpl_ascii, tpl_ok := tape.text_is_ascii(&doc, n_tpl, nil)
-	testing.expect(t, tpl_ok && !tpl_ascii)
+	testing.expect(t, n_tpl != tape.NO_NODE && doc.nodes[n_tpl].spelling & tape.SPELLING_ASCII == 0)
 }
 
 @(test)
@@ -1411,7 +1410,7 @@ resource "aws_instance" "db" {
 	}
 
 	// 5. Hardening: invalid `.Number_Text` and `.Raw` with trailing `#` comment are refused; inserted node with fact falls back cleanly.
-	for bad_val in ([?]edit.Edit_Value{edit.val_number_text("01"), edit.val_raw("1 # bad trailing comment")}) {
+	for bad_val in ([?]edit.Edit_Value{edit.val_number_text("01"), edit.Edit_Value{kind = .Raw, text = "1 # bad trailing comment"}}) {
 		bv := bad_val
 		testkit.expect_edit_refusal(t, ops, src_str, &bv, proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document, p: rawptr) {
 			_, _ = edit.set_path(ov, {tape.Name("locals"), tape.Name("env")}, (^edit.Edit_Value)(p)^)
@@ -1510,7 +1509,7 @@ hcl_round2_reflow_validation_style_tightening_and_dropped_comments :: proc(t: ^t
 
 	// 1-2. `--reflow` refuses invalid `.Raw` and invalid `.Number_Text` (`01`, `NaN`, `Inf`, `bogus`).
 	for bad_val in ([?]edit.Edit_Value{
-		edit.val_raw("1\ninjected = 2"), edit.val_raw("var.x\n"), edit.val_raw("\nvar.x"), edit.val_raw("var.x # c"),
+		edit.Edit_Value{kind = .Raw, text = "1\ninjected = 2"}, edit.Edit_Value{kind = .Raw, text = "var.x\n"}, edit.Edit_Value{kind = .Raw, text = "\nvar.x"}, edit.Edit_Value{kind = .Raw, text = "var.x # c"},
 		edit.val_number_text("01"), edit.val_number_text("NaN"), edit.val_number_text("Inf"), edit.val_number_text("-Infinity"), edit.val_number_text("bogus"),
 	}) {
 		bv := bad_val
@@ -1655,7 +1654,7 @@ hcl_round2_edit_nested_del_dup_keys_multiline_comments_and_heredoc :: proc(t: ^t
 
 	// 4. Inserting a non-indented `<<EOF` heredoc into an indented block refuses without `--reflow` and falls back cleanly with `reflow = true`.
 	ins_heredoc_fn :: proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
-		_, serr := edit.set_path(ov, {tape.Name("locals"), tape.Name("msg")}, edit.val_raw("<<EOF\nhello\nEOF"))
+		_, serr := edit.set_path(ov, {tape.Name("locals"), tape.Name("msg")}, edit.Edit_Value{kind = .Raw, text = "<<EOF\nhello\nEOF"})
 		testing.expect_value(tt, serr, nil)
 	}
 	testkit.expect_edit_refusal(t, ops, "locals {\n  env = \"prod\"\n}\n", ins_heredoc_fn, .Layout_Conflict, .Layout_Reflow_Needed, {}, alloc)
@@ -1868,7 +1867,7 @@ regression_round3_fixes :: proc(t: ^testing.T) {
 
 	// 4. P0-4: `edit.val_raw` parity between surgical splice and `--reflow`; rejects trailing newline/comments.
 	set_a_raw :: proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document, p: rawptr) {
-		_, serr := edit.set_path(ov, {tape.Name("a")}, edit.val_raw((^string)(p)^))
+		_, serr := edit.set_path(ov, {tape.Name("a")}, edit.Edit_Value{kind = .Raw, text = (^string)(p)^})
 		testing.expect_value(tt, serr, nil)
 	}
 	for raw in ([?]string{"42", "true", `"hi"`, "[1, 2]", "{ k = 1 }"}) {

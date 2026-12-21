@@ -381,7 +381,7 @@ compile_config_model :: proc(alloc: runtime.Allocator) -> (m: model.Model(Config
 	reg: model.Registry
 	defer model.destroy(&reg)
 
-	if model.register(&reg, model.Naming{enums = .Name, enum_members = .Snake}) != nil { return {}, false }
+	if model.register(&reg, model.Naming{enum_members = .Snake}) != nil { return {}, false }
 	if model.register_enum(&reg, {type = tape.Yaml_Dialect, renames = {{"Yaml_1_1", "1.1"}}}) != nil { return {}, false }
 	if model.register_enum(&reg, {type = schema_pkg.Draft, renames = {
 		{"D04", "4"},

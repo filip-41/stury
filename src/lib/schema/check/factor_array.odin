@@ -17,15 +17,6 @@ INLINE_UNIQUE_SLOTS :: 2 * INLINE_UNIQUE_STRINGS
 
 #assert(len(Checker{}.arr_uniq_strs) == INLINE_UNIQUE_STRINGS && len(Checker{}.arr_uniq_slots) == INLINE_UNIQUE_SLOTS)
 
-@(private = "file")
-Factor_Contains :: struct {
-	record:       i32,
-	evals:        bool,
-	part:         u8,
-	min_contains: u64,
-	max_contains: u64,
-}
-
 @(private)
 Factor_Array :: struct {
 	unique_parts:   u64,
@@ -87,7 +78,7 @@ array_factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 		if !ok_u { return nil }
 	}
 
-	r_outer := d.nodes[node].rules
+	r_outer := n.rules
 	has_spine := r_outer.min_items > 0 || r_outer.max_items != nil
 	has_const_part, has_inner_uniq := false, false
 	max_prefix := 0
@@ -133,15 +124,7 @@ array_factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 	fa.counts = clone_slice(b, counts_list[:], arena)
 
 	if len(fb.contains) > 0 {
-		clist, cerr := make([]Factor_Contains, len(fb.contains), arena)
-		if cerr != nil {
-			refuse_plan(b, .No_Memory)
-			return nil
-		}
-		for cb, i in fb.contains {
-			clist[i] = {record = cb.record, min_contains = cb.min_c, max_contains = cb.max_c, evals = cb.evals, part = cb.part}
-		}
-		fa.contains = clist
+		fa.contains = clone_slice(b, fb.contains[:], arena)
 	}
 
 	if max_prefix > 0 {
@@ -178,7 +161,7 @@ build_array_member :: proc(fb: ^Factor_Build, elem_idx: int) -> (^Factor_Member,
 		if pt.is_presence || pt.is_contains { continue }
 		if pt.is_const {
 			if elem_idx >= 0 && elem_idx < len(pt.const_arr) {
-				c_node := const_member_node(fb.b, d, fb.arena, fb.tables, pt.const_arr[elem_idx])
+				c_node := const_member_node(fb.b, d, fb.tables, pt.const_arr[elem_idx])
 				if c_node == rules.NONE { return nil, false }
 				fb_append(fb, &cons, Factored_Constraint{node = c_node, part = u8(pi), scope = pt.scope, k_step = tape.Index(elem_idx), elem_idx = -1})
 			}
@@ -205,10 +188,11 @@ factored_arr_open :: proc(h: ^Checker, fo: ^Factored_Open) -> bool {
 	fa := f.arr
 	needs_state := len(fa.contains) > 0 || f.uneval_false || len(f.closings) > 0
 	if fa.need_unique && !arr_uniq_active(h) {
+		if needs_state && ensure_arr_state(h, fo) == nil { return false }
 		fo.using_inline_uniq = true
 		runtime.mem_zero(&h.arr_uniq_slots[0], size_of(h.arr_uniq_slots))
 		h.arr_uniq_n = ARR_UNIQ_IN_USE
-		return !needs_state || ensure_arr_state(h, fo) != nil
+		return true
 	}
 	return !(needs_state || fa.need_unique) || ensure_arr_state(h, fo) != nil
 }
@@ -325,8 +309,14 @@ uniq_bucket_check :: proc(h: ^Checker, st: ^Arr_Open_State, val: rules.Value) ->
 			st.prev.node[0] = tape.Node(p.tok)
 			pval = rules.Node_Ref{doc = &st.prev.doc, node = 0}
 		} else {
-			if p.ref.doc.ext == nil && h.xml_ext != nil { p.ref.doc.ext = h.xml_ext }
-			pval = p.ref
+			doc_copy: tape.Document
+			doc_p := p.ref.doc
+			if doc_p.ext == nil && h.xml_ext != nil {
+				doc_copy = doc_p^
+				doc_copy.ext = h.xml_ext
+				doc_p = &doc_copy
+			}
+			pval = rules.Node_Ref{doc = doc_p, node = p.ref.node}
 		}
 		eq, eerr := rules.value_equal(val, pval, h.dups, h.scratch)
 		if eerr != nil {
@@ -363,7 +353,7 @@ check_arr_unique_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) 
 	st.cur.node[0] = tape.Node(t)
 	hv, is_dup, ok := uniq_bucket_check(h, st, rules.Node_Ref{doc = &st.cur.doc, node = 0})
 	if !ok || is_dup { return false }
-	_ = uniq_bucket_add(h, st, hv, {is_scalar = true, tok = t})
+	if !uniq_bucket_add(h, st, hv, {is_scalar = true, tok = t}) { return false }
 	return true
 }
 
@@ -373,7 +363,10 @@ check_arr_unique_ref :: proc(h: ^Checker, fo: ^Factored_Open, doc_val: tape.Docu
 	if st == nil { return false, false }
 	local_doc := doc_val
 	cur_doc := doc_ptr if doc_ptr != nil else &local_doc
-	if cur_doc.ext == nil && h.xml_ext != nil { cur_doc.ext = h.xml_ext }
+	if cur_doc.ext == nil && h.xml_ext != nil {
+		if doc_ptr != nil { local_doc = doc_ptr^; cur_doc = &local_doc }
+		cur_doc.ext = h.xml_ext
+	}
 	hv, is_dup, ok := uniq_bucket_check(h, st, rules.Node_Ref{doc = cur_doc, node = node})
 	if !ok || is_dup { return false, false }
 	if doc_ptr == nil {
@@ -388,18 +381,18 @@ check_arr_unique_ref :: proc(h: ^Checker, fo: ^Factored_Open, doc_val: tape.Docu
 			h.fatal = .No_Memory
 			return false, false
 		}
-		_ = uniq_bucket_add(h, st, hv, {ref = {doc = heap_doc, node = node}})
+		if !uniq_bucket_add(h, st, hv, {ref = {doc = heap_doc, node = node}}) { return false, true }
 		return true, true
 	}
-	_ = uniq_bucket_add(h, st, hv, {ref = {doc = doc_ptr, node = node}})
+	if !uniq_bucket_add(h, st, hv, {ref = {doc = doc_ptr, node = node}}) { return false, false }
 	return true, false
 }
 
 @(private = "file")
 set_u64_slot :: proc(h: ^Checker, arr: ^[dynamic]u64, idx: u64, val: u64) -> bool {
 	i := int(idx)
-	for len(arr^) <= i {
-		if _, err := append(arr, 0); err != nil {
+	if i >= len(arr^) {
+		if err := resize(arr, i + 1); err != nil {
 			h.fatal = .No_Memory
 			return false
 		}
@@ -411,7 +404,8 @@ set_u64_slot :: proc(h: ^Checker, arr: ^[dynamic]u64, idx: u64, val: u64) -> boo
 @(private = "file")
 record_arr_elem_pos_and_refuse :: proc(h: ^Checker, fo: ^Factored_Open, fm: ^Factor_Member, elem_idx: u64, val_at: u64) {
 	f := fo.factor
-	if (f.uneval_false || f.has_false_closings) && !set_u64_slot(h, &fo.arr_state.elem_at, elem_idx, val_at) { return }
+	need_elem_at := f.has_false_closings || (f.uneval_false && !(f.direct_errors && f.arr.eval_all_items != 0))
+	if need_elem_at && !set_u64_slot(h, &fo.arr_state.elem_at, elem_idx, val_at) { return }
 	if fm.refuse != 0 && (fm.refuse & ~f.no_emit_mask) != 0 {
 		factored_buf_err(h, fo, Factored_Err{
 			kind = .Direct,
@@ -441,7 +435,7 @@ record_arr_unique_fail :: proc(h: ^Checker, fo: ^Factored_Open) -> bool {
 			record_first_factored_err(h, fo, .Not_Unique, fo.open_at, "uniqueItems", "", "", 0, false, nil, u8(intrinsics.count_trailing_zeros(up)))
 		}
 	}
-	return fa.spine_unique && h.sink == nil && h.dups != .Last && h.dups != .Group && h.nest_depth == 0 && h.nf == 1 && h.choice_depth == 0
+	return fa.spine_unique && can_stop_factored(h)
 }
 
 @(private)
@@ -452,7 +446,7 @@ factored_arr_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (
 	elem_idx := fo.seen_count
 	fo.seen_count += 1
 
-	if fa.need_unique && (!fo.arr_unique_failed || (!fo.collect_errors && (fa.unique_parts & ~fo.failed) != 0)) {
+	if fa.need_unique && !fo.arr_unique_failed {
 		if !check_arr_unique_scalar(h, fo, t) {
 			if h.fatal != .None || record_arr_unique_fail(h, fo) { return true }
 		}
@@ -498,7 +492,7 @@ factored_arr_container :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -
 		if h.fatal != .None { return nil, false, false, false, true }
 	}
 
-	need_uniq := fa.need_unique && (!fo.arr_unique_failed || (!fo.collect_errors && (fa.unique_parts & ~fo.failed) != 0))
+	need_uniq := fa.need_unique && !fo.arr_unique_failed
 	want_kind := rules.Kind.Object if t.kind == .Object else rules.Kind.Array
 	need_contains := false
 	for c in fa.contains {
@@ -514,12 +508,6 @@ factored_arr_container :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -
 }
 
 @(private)
-factored_arr_finish_elem_capture :: proc(h: ^Checker, doc_val: tape.Document, fo_idx: int, fm: ^Factor_Member) -> (ok: bool, adopted: bool) {
-	fo := factored_at(h, fo_idx)
-	return factored_arr_eval_elem_node(h, doc_val, nil, 0, fo_idx, fm, fo.seen_count - 1)
-}
-
-@(private)
 factored_arr_eval_elem_node :: proc(h: ^Checker, doc_val: tape.Document, doc_ptr: ^tape.Document, node: tape.Node_Index, fo_idx: int, fm: ^Factor_Member, elem_idx: u64) -> (ok: bool, adopted: bool) {
 	local_doc := doc_val
 	cur_doc := doc_ptr if doc_ptr != nil else &local_doc
@@ -528,9 +516,7 @@ factored_arr_eval_elem_node :: proc(h: ^Checker, doc_val: tape.Document, doc_ptr
 	fa := f.arr
 
 	fo.failed |= fm.refuse
-	if !fo.collect_errors && fm.refuse != 0 && (fm.refuse & ~f.no_emit_mask) != 0 && factored_can_record_first(h, fo) {
-		record_first_factored_err(h, fo, .Not_Allowed, cur_doc.nodes[node].lo, "false", "", "", elem_idx, true, fm.refuse_sites)
-	}
+	if fm.refuse != 0 { maybe_record_first_refuse(h, fo, fm, cur_doc.nodes[node].lo, "", elem_idx, nil, nil) }
 	if eval_factored_fork_node(h, cur_doc, node, fo_idx, fm, check_container_leaves = true) || h.fatal != .None { return false, false }
 	fo = factored_at(h, fo_idx)
 
@@ -549,7 +535,7 @@ factored_arr_eval_elem_node :: proc(h: ^Checker, doc_val: tape.Document, doc_ptr
 		if cmask != 0 && !set_u64_slot(h, &st.contains_evals, elem_idx, cmask) { return false, false }
 	}
 
-	if fa.need_unique && (!fo.arr_unique_failed || (!fo.collect_errors && (fa.unique_parts & ~fo.failed) != 0)) {
+	if fa.need_unique && !fo.arr_unique_failed {
 		uniq, kept := check_arr_unique_ref(h, fo, local_doc, doc_ptr, node)
 		adopted = kept
 		if h.fatal != .None { return false, adopted }
@@ -559,18 +545,32 @@ factored_arr_eval_elem_node :: proc(h: ^Checker, doc_val: tape.Document, doc_ptr
 	return !can_doom_factored(h, f, fo.failed), adopted
 }
 
+@(private)
+active_contains_mask :: #force_inline proc "contextless" (fa: ^Factor_Array, active, failed: u64) -> u64 #no_bounds_check {
+	mask := u64(0)
+	for c, ci in fa.contains {
+		c_bit := u64(1) << c.part
+		if c.evals && ((c_bit & active) != 0) && ((c_bit & failed) == 0) {
+			mask |= u64(1) << uint(ci)
+		}
+	}
+	return mask
+}
+
 // Whether every item of an array of `count` items is evaluated by an active part. A slot of `contains_evals` that was
 // never written, or lies past its end, is zero.
 @(private)
-all_items_evaluated :: proc "contextless" (fa: ^Factor_Array, st: ^Arr_Open_State, count: u64, active: u64) -> bool #no_bounds_check {
+all_items_evaluated :: proc "contextless" (fa: ^Factor_Array, st: ^Arr_Open_State, count: u64, active, failed: u64) -> bool #no_bounds_check {
 	if count == 0 { return true }
 	eval_all := (active & fa.eval_all_items) != 0
 	if eval_all { return true }
-	active_contains := u64(0)
-	for c, ci in fa.contains {
-		if c.evals && ((u64(1) << c.part) & active) != 0 { active_contains |= u64(1) << uint(ci) }
+	active_contains := active_contains_mask(fa, active, failed)
+	if active_contains == 0 {
+		if count > u64(len(fa.prefix)) { return false }
+	} else {
+		eval_cap := max(len(fa.prefix), len(st.contains_evals) if st != nil else 0)
+		if count > u64(eval_cap) { return false }
 	}
-	if count > u64(len(fa.prefix)) && active_contains == 0 { return false }
 	pref_n := int(min(count, u64(len(fa.prefix))))
 	for i in 0 ..< int(count) {
 		if i < pref_n && (fa.prefix[i].evals & active) != 0 { continue }

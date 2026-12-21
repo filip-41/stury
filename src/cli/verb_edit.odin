@@ -515,18 +515,13 @@ edit_fail_msg :: proc(ci_rep: ^CI_Report, stderr_w: io.Writer, display, prefix, 
 @(private)
 edit_append_unshared :: proc(dst: ^[dynamic]engine.Edit_Unshare_Event, src: []engine.Edit_Unshare_Event, alloc: runtime.Allocator) {
 	if dst == nil || len(src) == 0 { return }
-	for u in src {
-		a, aerr := strings.clone(u.anchor, alloc)
-		if aerr != nil { return }
-		p, perr := strings.clone(u.path, alloc)
-		if perr != nil { delete(a, alloc); return }
-		d, derr := strings.clone(u.detail, alloc)
-		if derr != nil { delete(a, alloc); delete(p, alloc); return }
-		if _, err := append(dst, engine.Edit_Unshare_Event{anchor = a, path = p, detail = d}); err != nil {
-			delete(a, alloc); delete(p, alloc); delete(d, alloc)
-			return
-		}
+	cloned, cerr := engine.clone_unshare_events(src, alloc)
+	if cerr != nil { return }
+	if _, err := append(dst, ..cloned); err != nil {
+		engine.destroy_unshare_events(cloned, alloc)
+		return
 	}
+	delete(cloned, alloc)
 }
 
 @(private)
@@ -537,6 +532,7 @@ edit_destroy_unshared :: proc(events: ^[dynamic]engine.Edit_Unshare_Event, alloc
 		delete(u.detail, alloc)
 	}
 	delete(events^)
+	events^ = nil
 }
 
 @(private)
@@ -1334,7 +1330,7 @@ is_markdown_path :: proc(p: string) -> bool {
 @(private)
 detect_markdown_frontmatter :: proc(src: []u8) -> (split: Frontmatter_Split, ok: bool) {
 	pos := 0
-	if len(src) >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf { pos = 3 }
+	if has_utf8_bom(src) { pos = 3 }
 	if pos + 3 > len(src) { return {}, false }
 	kind := Frontmatter_Kind.None
 	delim := u8(0)

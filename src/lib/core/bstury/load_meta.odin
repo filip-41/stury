@@ -28,14 +28,18 @@ decode_facts_stream :: proc(
 	stream_file_off: u64,
 	lim: Load_Limits,
 	allocator: runtime.Allocator,
+	validate_only := false,
 ) -> (out: Decoded_Facts, err: Error) #no_bounds_check {
 	if len(raw) < 12 {
 		return {}, ierr(.Bad_Stream, "facts header truncated")
 	}
 	fcount := get_u32(raw, 0)
 	slab_len := get_u64(raw, 4)
-	if fcount != want_count || fcount > lim.max_facts {
-		return {}, ierr(.Limit, "fact_count")
+	if fcount != want_count {
+		return {}, ierr(.Bad_Stream, "fact_count mismatch")
+	}
+	if fcount > lim.max_facts {
+		return {}, limit_err(.Nodes, "fact_count")
 	}
 	if slab_len > u64(len(raw) - 12) {
 		return {}, ierr(.Bad_Stream, "facts slab len")
@@ -47,10 +51,13 @@ decode_facts_stream :: proc(
 	if u64(fcount) * 2 > u64(len(recs)) {
 		return {}, ierr(.Bad_Stream, "facts count exceeds record bytes")
 	}
+	slab_ascii := true
 	if len(slab) > 0 {
-		if valid, _ := kernel.utf8_valid(slab); !valid {
+		valid, is_ascii := kernel.utf8_valid(slab)
+		if !valid {
 			return {}, ierr(.Bad_Utf8, "facts utf8")
 		}
+		slab_ascii = is_ascii
 	}
 
 	slab_base_lo: u64
@@ -66,14 +73,17 @@ decode_facts_stream :: proc(
 		slab_base_lo = src_start
 	}
 
-	raw_facts, ferr := tape.alloc_exact(int(fcount) * size_of(tape.Fact), align_of(tape.Fact), allocator)
-	if ferr != nil {
-		return {}, ierr(.Out_Of_Memory, "facts")
-	}
-	facts := ([^]tape.Fact)(raw_data(raw_facts))[:int(fcount)]
+	facts: []tape.Fact
 	wide_tags: [dynamic]spell.Number
-	wide_tags.allocator = allocator
-	defer if err.kind != .None {
+	if !validate_only {
+		raw_facts, ferr := tape.alloc_exact(int(fcount) * size_of(tape.Fact), align_of(tape.Fact), allocator)
+		if ferr != nil {
+			return {}, ierr(.Out_Of_Memory, "facts")
+		}
+		facts = ([^]tape.Fact)(raw_data(raw_facts))[:int(fcount)]
+		wide_tags.allocator = allocator
+	}
+	defer if err.kind != .None && !validate_only {
 		delete(facts, allocator)
 		delete(wide_tags)
 	}
@@ -134,7 +144,12 @@ decode_facts_stream :: proc(
 				}
 				lo := slab_base_lo + slab_pos
 				slab_pos += u64(name_n)
-				facts[i] = tape.Fact{lo = lo, node = node, n = name_n, spelling = u16(name_n), kind = .Attribute}
+				if !slab_ascii && !utf8_boundary_ok(slab, slab_pos, slab_len) {
+					return {}, ierr(.Bad_Utf8, "bool attr utf8 boundary")
+				}
+				if !validate_only {
+					facts[i] = tape.Fact{lo = lo, node = node, n = name_n, spelling = u16(name_n), kind = .Attribute}
+				}
 			} else {
 				need := u64(name_n) + u64(val_n) + 3
 				if need > u64(max(u32)) || need > slab_len - slab_pos {
@@ -148,7 +163,9 @@ decode_facts_stream :: proc(
 				}
 				lo := slab_base_lo + slab_pos
 				slab_pos += need
-				facts[i] = tape.Fact{lo = lo, node = node, n = u32(need), spelling = u16(name_n), kind = .Attribute}
+				if !validate_only {
+					facts[i] = tape.Fact{lo = lo, node = node, n = u32(need), spelling = u16(name_n), kind = .Attribute}
+				}
 			}
 		case .Tag_Number:
 			if pos >= rlen { return {}, ierr(.Bad_Stream, "tag number tag") }
@@ -174,29 +191,37 @@ decode_facts_stream :: proc(
 			case:
 				return {}, ierr(.Bad_Data, "tag number tag")
 			}
-			at, marks := tape.tag_number_marks(num)
-			if .Wide in marks {
-				at = u32(len(wide_tags))
-				if _, aerr := append(&wide_tags, num); aerr != nil {
-					return {}, ierr(.Out_Of_Memory, "wide tag")
+			if !validate_only {
+				at, marks := tape.tag_number_marks(num)
+				if .Wide in marks {
+					at = u32(len(wide_tags))
+					if _, aerr := append(&wide_tags, num); aerr != nil {
+						return {}, ierr(.Out_Of_Memory, "wide tag")
+					}
 				}
+				facts[i] = tape.Fact{lo = 0, node = node, value_at = at, kind = .Tag_Number, marks = marks}
 			}
-			facts[i] = tape.Fact{lo = 0, node = node, value_at = at, kind = .Tag_Number, marks = marks}
 		case .Namespace:
 			if rlen - pos < 2 { return {}, ierr(.Bad_Stream, "namespace") }
 			ns_val := get_u16(recs, pos); pos += 2
 			if ns_val > u16(max(tape.Known_Namespace)) { return {}, ierr(.Bad_Data, "known namespace") }
-			facts[i] = tape.Fact{node = node, spelling = ns_val, kind = .Namespace}
+			if !validate_only {
+				facts[i] = tape.Fact{node = node, spelling = ns_val, kind = .Namespace}
+			}
 		case .Style:
 			if pos >= rlen { return {}, ierr(.Bad_Stream, "style") }
 			sv := recs[pos]; pos += 1
 			if sv > u8(max(tape.Style)) { return {}, ierr(.Bad_Data, "style enum") }
-			facts[i] = tape.Fact{node = node, value_at = u32(sv), kind = .Style}
+			if !validate_only {
+				facts[i] = tape.Fact{node = node, value_at = u32(sv), kind = .Style}
+			}
 		case .Template_Syntax:
 			if pos >= rlen { return {}, ierr(.Bad_Stream, "template fact") }
 			tv := recs[pos]; pos += 1
 			if tv > 1 { return {}, ierr(.Bad_Data, "template flag") }
-			facts[i] = tape.Fact{node = node, value_at = u32(tv), kind = .Template_Syntax}
+			if !validate_only {
+				facts[i] = tape.Fact{node = node, value_at = u32(tv), kind = .Template_Syntax}
+			}
 		case .Comment, .Comment_Inline, .Comment_Foot, .Tag, .Anchor, .Alias,
 		     .Instruction, .Instruction_Foot, .Doctype, .Directive, .Formula, .Merge, .Link:
 			if rlen - pos < 2 { return {}, ierr(.Bad_Stream, "fact spelling") }
@@ -210,9 +235,16 @@ decode_facts_stream :: proc(
 			}
 			lo := slab_base_lo + slab_pos
 			slab_pos += slen_u
-			facts[i] = tape.Fact{lo = lo, node = node, n = u32(slen_u), spelling = sp, kind = kind}
+			if !slab_ascii && !utf8_boundary_ok(slab, slab_pos, slab_len) {
+				return {}, ierr(.Bad_Utf8, "fact utf8 boundary")
+			}
+			if !validate_only {
+				facts[i] = tape.Fact{lo = lo, node = node, n = u32(slen_u), spelling = sp, kind = kind}
+			}
 		case:
-			facts[i] = tape.Fact{node = node, kind = kind}
+			if !validate_only {
+				facts[i] = tape.Fact{node = node, kind = kind}
+			}
 		}
 	}
 
@@ -262,6 +294,12 @@ decode_markup_ns_stream :: proc(
 	if serr != nil {
 		return {}, ierr(.Out_Of_Memory, "markup scopes")
 	}
+	depths, derr := make([]u32, int(count), allocator)
+	if derr != nil {
+		delete(scopes, allocator)
+		return {}, ierr(.Out_Of_Memory, "markup scope depths")
+	}
+	defer delete(depths, allocator)
 	defer if err.kind != .None {
 		delete(scopes, allocator)
 	}
@@ -277,7 +315,13 @@ decode_markup_ns_stream :: proc(
 		if i > 0 && nd <= u32(scopes[i - 1].node) {
 			return {}, ierr(.Bad_Data, "markup scope order")
 		}
-		if par != tape.NO_SCOPE {
+		d: u32
+		if par == tape.NO_SCOPE {
+			if lim.max_depth == 0 {
+				return {}, limit_err(.Depth, "max_depth")
+			}
+			d = 1
+		} else {
 			if par >= u32(i) {
 				return {}, ierr(.Bad_Data, "markup scope parent index")
 			}
@@ -285,7 +329,12 @@ decode_markup_ns_stream :: proc(
 			if u32(ps.node) >= nd || u32(ps.end) < end {
 				return {}, ierr(.Bad_Data, "markup scope parent range")
 			}
+			if depths[par] >= lim.max_depth {
+				return {}, limit_err(.Depth, "max_depth")
+			}
+			d = depths[par] + 1
 		}
+		depths[i] = d
 		scopes[i] = {node = tape.Node_Index(nd), end = tape.Node_Index(end), parent = par}
 	}
 	m.scopes = scopes
@@ -298,6 +347,8 @@ decode_sheet_stream :: proc(
 	raw: []u8,
 	lim: Load_Limits,
 	allocator: runtime.Allocator,
+	validate_only := false,
+	borrow := false,
 ) -> (sm: tape.Sheet_Map, has_archive: bool, err: Error) #no_bounds_check {
 	if len(raw) < 44 {
 		return {}, false, ierr(.Bad_Stream, "sheet truncated")
@@ -319,10 +370,12 @@ decode_sheet_stream :: proc(
 	if selector > u8(tape.Sheet_Selector.Defined_Name) || flags & ~u8((1 << 7) - 1) != 0 {
 		return {}, false, ierr(.Bad_Data, "sheet selector/flags")
 	}
-	if u64(archive_n) > lim.max_arena_bytes || u64(bytes_n) > lim.max_arena_bytes ||
-	   sheets_n > lim.max_nodes || row_nums_n > lim.max_nodes || col_map_n > lim.max_nodes ||
+	if u64(archive_n) > lim.max_arena_bytes || u64(bytes_n) > lim.max_arena_bytes {
+		return {}, false, limit_err(.Memory, "sheet bytes")
+	}
+	if sheets_n > lim.max_nodes || row_nums_n > lim.max_nodes || col_map_n > lim.max_nodes ||
 	   formulas_n > lim.max_nodes || merges_n > lim.max_nodes || headers_n > lim.max_nodes {
-		return {}, false, ierr(.Limit, "sheet counts")
+		return {}, false, limit_err(.Nodes, "sheet counts")
 	}
 	want := u64(44) + u64(sheets_n) * 88 + u64(row_nums_n) * 4 + u64(col_map_n) * 4 +
 		u64(formulas_n) * 12 + u64(merges_n) * 16 + u64(headers_n) * 8 + u64(bytes_n) + u64(archive_n)
@@ -333,133 +386,162 @@ decode_sheet_stream :: proc(
 		return {}, false, ierr(.Bad_Data, "sheet selector range")
 	}
 
-	view: tape.Sheet_Map_View
-	view.selector_lo = sel_lo
-	view.selector_n = sel_n
-	view.header_row = header_row
-	view.selector = tape.Sheet_Selector(selector)
-	view.flags = transmute(tape.Sheet_Map_Flags)flags
-	defer {
-		if len(view.sheets) > 0   { delete(view.sheets, allocator) }
-		if len(view.row_nums) > 0 { delete(view.row_nums, allocator) }
-		if len(view.col_map) > 0  { delete(view.col_map, allocator) }
-		if len(view.formulas) > 0 { delete(view.formulas, allocator) }
-		if len(view.merges) > 0   { delete(view.merges, allocator) }
-		if len(view.headers) > 0  { delete(view.headers, allocator) }
-	}
-
+	// Validate all entries in-place before allocating the single packed `[]u32`.
 	pos := 44
-	if sheets_n > 0 {
-		s, aerr := make([]tape.Sheet_Map_Entry, int(sheets_n), allocator)
-		if aerr != nil { return {}, false, ierr(.Out_Of_Memory, "sheet entries") }
-		view.sheets = s
-		for i in 0 ..< int(sheets_n) {
-			if get_u16(raw, pos + 86) != 0 { return {}, false, ierr(.Bad_Data, "sheet entry reserved") }
-			e := tape.Sheet_Map_Entry {
-				name_lo           = get_u32(raw, pos + 0),
-				name_n            = get_u32(raw, pos + 4),
-				target_lo         = get_u32(raw, pos + 8),
-				target_n          = get_u32(raw, pos + 12),
-				table_target_lo   = get_u32(raw, pos + 16),
-				table_target_n    = get_u32(raw, pos + 20),
-				row_lo            = get_u32(raw, pos + 24),
-				row_n             = get_u32(raw, pos + 28),
-				col_lo            = get_u32(raw, pos + 32),
-				col_n             = get_u32(raw, pos + 36),
-				formula_lo        = get_u32(raw, pos + 40),
-				formula_n         = get_u32(raw, pos + 44),
-				merge_lo          = get_u32(raw, pos + 48),
-				merge_n           = get_u32(raw, pos + 52),
-				header_lo         = get_u32(raw, pos + 56),
-				header_n          = get_u32(raw, pos + 60),
-				header_row_num    = get_u32(raw, pos + 64),
-				col_offset        = get_u32(raw, pos + 68),
-				col_limit         = get_u32(raw, pos + 72),
-				row_lo_bound      = get_u32(raw, pos + 76),
-				row_hi_bound      = get_u32(raw, pos + 80),
-				table_totals_rows = get_u16(raw, pos + 84),
-			}
-			pos += 88
-			if u64(e.name_lo) + u64(e.name_n) > u64(bytes_n) ||
-			   u64(e.target_lo) + u64(e.target_n) > u64(bytes_n) ||
-			   u64(e.table_target_lo) + u64(e.table_target_n) > u64(bytes_n) ||
-			   u64(e.row_lo) + u64(e.row_n) > u64(row_nums_n) ||
-			   u64(e.col_lo) + u64(e.col_n) > u64(col_map_n) ||
-			   u64(e.formula_lo) + u64(e.formula_n) > u64(formulas_n) ||
-			   u64(e.merge_lo) + u64(e.merge_n) > u64(merges_n) ||
-			   u64(e.header_lo) + u64(e.header_n) > u64(headers_n) {
-				return {}, false, ierr(.Bad_Data, "sheet entry range")
-			}
-			view.sheets[i] = e
+	for _ in 0 ..< int(sheets_n) {
+		if get_u16(raw, pos + 86) != 0 { return {}, false, ierr(.Bad_Data, "sheet entry reserved") }
+		if u64(get_u32(raw, pos + 0)) + u64(get_u32(raw, pos + 4)) > u64(bytes_n) ||
+		   u64(get_u32(raw, pos + 8)) + u64(get_u32(raw, pos + 12)) > u64(bytes_n) ||
+		   u64(get_u32(raw, pos + 16)) + u64(get_u32(raw, pos + 20)) > u64(bytes_n) ||
+		   u64(get_u32(raw, pos + 24)) + u64(get_u32(raw, pos + 28)) > u64(row_nums_n) ||
+		   u64(get_u32(raw, pos + 32)) + u64(get_u32(raw, pos + 36)) > u64(col_map_n) ||
+		   u64(get_u32(raw, pos + 40)) + u64(get_u32(raw, pos + 44)) > u64(formulas_n) ||
+		   u64(get_u32(raw, pos + 48)) + u64(get_u32(raw, pos + 52)) > u64(merges_n) ||
+		   u64(get_u32(raw, pos + 56)) + u64(get_u32(raw, pos + 60)) > u64(headers_n) {
+			return {}, false, ierr(.Bad_Data, "sheet entry range")
+		}
+		pos += 88
+	}
+	rows_off := pos
+	pos += int(row_nums_n) * 4
+	cols_off := pos
+	pos += int(col_map_n) * 4
+	form_off := pos
+	for _ in 0 ..< int(formulas_n) {
+		if raw[pos + 8] & ~u8(0b1101) != 0 || raw[pos + 9] != 0 || get_u16(raw, pos + 10) != 0 {
+			return {}, false, ierr(.Bad_Data, "sheet formula flags")
+		}
+		pos += 12
+	}
+	merge_off := pos
+	pos += int(merges_n) * 16
+	hdr_off := pos
+	for _ in 0 ..< int(headers_n) {
+		if u64(get_u32(raw, pos)) + u64(get_u32(raw, pos + 4)) > u64(bytes_n) {
+			return {}, false, ierr(.Bad_Data, "sheet header span")
+		}
+		pos += 8
+	}
+	bytes_off := pos
+	if bytes_n > 0 {
+		if valid, _ := kernel.utf8_valid(raw[bytes_off : bytes_off + int(bytes_n)]); !valid {
+			return {}, false, ierr(.Bad_Utf8, "sheet bytes utf8")
 		}
 	}
-	if row_nums_n > 0 {
-		rn, aerr := make([]u32, int(row_nums_n), allocator)
-		if aerr != nil { return {}, false, ierr(.Out_Of_Memory, "sheet rows") }
-		view.row_nums = rn
-		for i in 0 ..< int(row_nums_n) { view.row_nums[i] = get_u32(raw, pos); pos += 4 }
+	if validate_only {
+		return {}, archive_n > 0, {}
 	}
-	if col_map_n > 0 {
-		cm, aerr := make([]u32, int(col_map_n), allocator)
-		if aerr != nil { return {}, false, ierr(.Out_Of_Memory, "sheet cols") }
-		view.col_map = cm
-		for i in 0 ..< int(col_map_n) { view.col_map[i] = get_u32(raw, pos); pos += 4 }
-	}
-	if formulas_n > 0 {
-		fm, aerr := make([]tape.Sheet_Formula, int(formulas_n), allocator)
-		if aerr != nil { return {}, false, ierr(.Out_Of_Memory, "sheet formulas") }
-		view.formulas = fm
-		for i in 0 ..< int(formulas_n) {
-			fb := raw[pos + 8]
-			if fb & ~u8((1 << 4) - 1) != 0 || raw[pos + 9] != 0 || get_u16(raw, pos + 10) != 0 {
-				return {}, false, ierr(.Bad_Data, "sheet formula flags")
-			}
-			view.formulas[i] = {row_num = get_u32(raw, pos), col = get_u32(raw, pos + 4), flags = transmute(tape.Sheet_Formula_Flags)fb}
-			pos += 12
-		}
-	}
-	if merges_n > 0 {
-		mg, aerr := make([]tape.Sheet_Merge, int(merges_n), allocator)
-		if aerr != nil { return {}, false, ierr(.Out_Of_Memory, "sheet merges") }
-		view.merges = mg
-		for i in 0 ..< int(merges_n) {
-			view.merges[i] = {row_lo = get_u32(raw, pos), row_hi = get_u32(raw, pos + 4), col_lo = get_u32(raw, pos + 8), col_hi = get_u32(raw, pos + 12)}
-			pos += 16
-		}
-	}
-	if headers_n > 0 {
-		hd, aerr := make([]tape.Sheet_Header, int(headers_n), allocator)
-		if aerr != nil { return {}, false, ierr(.Out_Of_Memory, "sheet headers") }
-		view.headers = hd
-		for i in 0 ..< int(headers_n) {
-			h := tape.Sheet_Header{lo = get_u32(raw, pos), n = get_u32(raw, pos + 4)}
-			if u64(h.lo) + u64(h.n) > u64(bytes_n) { return {}, false, ierr(.Bad_Data, "sheet header span") }
-			view.headers[i] = h
-			pos += 8
-		}
-	}
-	view.bytes = raw[pos : pos + int(bytes_n)]
-	pos += int(bytes_n)
 
-	packed, perr := tape.sheet_map_pack(view, allocator)
+	// D1: pack directly into a single `[]u32` allocation (eliminates 6 temp slices + double-copy).
+	SHEET_ENTRY_U32 :: size_of(tape.Sheet_Map_Entry) / 4
+	FORMULA_U32 :: size_of(tape.Sheet_Formula) / 4
+	MERGE_U32 :: size_of(tape.Sheet_Merge) / 4
+	HEADER_U32 :: size_of(tape.Sheet_Header) / 4
+	SHEET_HDR_U32 :: 10
+	bytes_words := (u64(bytes_n) + 3) / 4
+	total_u64 := u64(SHEET_HDR_U32) + u64(sheets_n) * SHEET_ENTRY_U32 + u64(row_nums_n) + u64(col_map_n) +
+		u64(formulas_n) * FORMULA_U32 + u64(merges_n) * MERGE_U32 + u64(headers_n) * HEADER_U32 + bytes_words
+	if total_u64 > u64(max(int) / 4) {
+		return {}, false, limit_err(.Memory, "sheet meta size")
+	}
+	packed, perr := make([]u32, int(total_u64), allocator)
 	if perr != nil {
 		return {}, false, ierr(.Out_Of_Memory, "sheet meta pack")
 	}
-	archive_copy: []u8
-	if archive_n > 0 {
-		ac, aerr := tape.alloc_exact(int(archive_n), 8, allocator)
-		if aerr != nil {
-			delete(packed, allocator)
-			return {}, false, ierr(.Out_Of_Memory, "sheet archive")
+	packed[0] = sheets_n
+	packed[1] = row_nums_n
+	packed[2] = col_map_n
+	packed[3] = formulas_n
+	packed[4] = merges_n
+	packed[5] = headers_n
+	packed[6] = bytes_n
+	packed[7] = sel_lo
+	packed[8] = sel_n
+	packed[9] = u32(header_row) | (u32(selector) << 16) | (u32(flags) << 24)
+	wp := SHEET_HDR_U32
+	if sheets_n > 0 {
+		out_s := ([^]tape.Sheet_Map_Entry)(raw_data(packed[wp:]))[:int(sheets_n)]
+		rp := 44
+		for i in 0 ..< int(sheets_n) {
+			out_s[i] = {
+				name_lo           = get_u32(raw, rp + 0),
+				name_n            = get_u32(raw, rp + 4),
+				target_lo         = get_u32(raw, rp + 8),
+				target_n          = get_u32(raw, rp + 12),
+				table_target_lo   = get_u32(raw, rp + 16),
+				table_target_n    = get_u32(raw, rp + 20),
+				row_lo            = get_u32(raw, rp + 24),
+				row_n             = get_u32(raw, rp + 28),
+				col_lo            = get_u32(raw, rp + 32),
+				col_n             = get_u32(raw, rp + 36),
+				formula_lo        = get_u32(raw, rp + 40),
+				formula_n         = get_u32(raw, rp + 44),
+				merge_lo          = get_u32(raw, rp + 48),
+				merge_n           = get_u32(raw, rp + 52),
+				header_lo         = get_u32(raw, rp + 56),
+				header_n          = get_u32(raw, rp + 60),
+				header_row_num    = get_u32(raw, rp + 64),
+				col_offset        = get_u32(raw, rp + 68),
+				col_limit         = get_u32(raw, rp + 72),
+				row_lo_bound      = get_u32(raw, rp + 76),
+				row_hi_bound      = get_u32(raw, rp + 80),
+				table_totals_rows = get_u16(raw, rp + 84),
+			}
+			rp += 88
 		}
-		copy(ac, raw[pos : pos + int(archive_n)])
-		archive_copy = ac
+		wp += int(sheets_n) * SHEET_ENTRY_U32
+	}
+	if row_nums_n > 0 {
+		copy(([^]u8)(raw_data(packed[wp:]))[:int(row_nums_n) * 4], raw[rows_off : rows_off + int(row_nums_n) * 4])
+		wp += int(row_nums_n)
+	}
+	if col_map_n > 0 {
+		copy(([^]u8)(raw_data(packed[wp:]))[:int(col_map_n) * 4], raw[cols_off : cols_off + int(col_map_n) * 4])
+		wp += int(col_map_n)
+	}
+	if formulas_n > 0 {
+		out_f := ([^]tape.Sheet_Formula)(raw_data(packed[wp:]))[:int(formulas_n)]
+		rp := form_off
+		for i in 0 ..< int(formulas_n) {
+			out_f[i] = {row_num = get_u32(raw, rp), col = get_u32(raw, rp + 4), flags = transmute(tape.Sheet_Formula_Flags)raw[rp + 8]}
+			rp += 12
+		}
+		wp += int(formulas_n) * FORMULA_U32
+	}
+	if merges_n > 0 {
+		copy(([^]u8)(raw_data(packed[wp:]))[:int(merges_n) * 16], raw[merge_off : merge_off + int(merges_n) * 16])
+		wp += int(merges_n) * MERGE_U32
+	}
+	if headers_n > 0 {
+		copy(([^]u8)(raw_data(packed[wp:]))[:int(headers_n) * 8], raw[hdr_off : hdr_off + int(headers_n) * 8])
+		wp += int(headers_n) * HEADER_U32
+	}
+	if bytes_n > 0 {
+		copy(([^]u8)(raw_data(packed[wp:]))[:int(bytes_n)], raw[bytes_off : bytes_off + int(bytes_n)])
+	}
+
+	arch_off := bytes_off + int(bytes_n)
+	archive_slice: []u8
+	archive_mode := tape.Sheet_Archive_Mode.Borrowed
+	if archive_n > 0 {
+		if borrow {
+			archive_slice = raw[arch_off : arch_off + int(archive_n)]
+		} else {
+			ac, aerr := tape.alloc_exact(int(archive_n), 8, allocator)
+			if aerr != nil {
+				delete(packed, allocator)
+				return {}, false, ierr(.Out_Of_Memory, "sheet archive")
+			}
+			copy(ac, raw[arch_off : arch_off + int(archive_n)])
+			archive_slice = ac
+			archive_mode = .Heap
+		}
 	}
 	return tape.Sheet_Map {
-		archive      = archive_copy,
+		archive      = archive_slice,
 		meta         = packed,
-		archive_mode = .Heap if len(archive_copy) > 0 else .Borrowed,
-	}, len(archive_copy) > 0, {}
+		archive_mode = archive_mode,
+	}, len(archive_slice) > 0, {}
 }
 
 // Decodes 24-byte `STREAM_ORIGIN`.
@@ -487,13 +569,7 @@ decode_tabular_meta_stream :: proc "contextless" (raw: []u8) -> (ext: tape.Tabul
 		return {}, ierr(.Bad_Stream, "tabular meta header")
 	}
 	return tape.Tabular_Ext {
-		dups = tape.Duplicates(dups_b),
-		options = tape.Dsv_Options {
-			delimiter = raw[1],
-			comment   = raw[2],
-			no_header = dsv_flags & (1 << 0) != 0,
-			infer     = dsv_flags & (1 << 1) != 0,
-			crlf      = dsv_flags & (1 << 2) != 0,
-		},
+		dups    = tape.Duplicates(dups_b),
+		options = unpack_dsv_flags(raw[1], raw[2], dsv_flags),
 	}, {}
 }

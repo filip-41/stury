@@ -172,7 +172,7 @@ store_number :: #force_inline proc "contextless" (kind: Read_Kind, n: spell.Numb
 	case .F32:
 		if n.kind == .Float {
 			u := n.bits & 0x7FFF_FFFF_FFFF_FFFF
-			if (u - F32_NORMAL_BITS <= F32_MAX_BITS - F32_NORMAL_BITS || u == 0) && u & (1 << 29 - 1) != 1 << 28 {
+			if u <= F32_MAX_BITS && !f32_double_rounds(transmute(f64)n.bits) {
 				(^f32)(dest)^ = f32(transmute(f64)n.bits)
 				return true
 			}
@@ -183,26 +183,11 @@ store_number :: #force_inline proc "contextless" (kind: Read_Kind, n: spell.Numb
 	case .I8 ..= .I32, .U8 ..= .U64:
 		v := i64(n.bits)
 		if n.kind == .Int && v >= INT_LO[kind] && v <= INT_HI[kind] {
-			write_int(dest, n.bits, (u8(kind) - u8(Read_Kind.I8)) & 3)
+			write_size(dest, n.bits, 1 << ((u8(kind) - u8(Read_Kind.I8)) & 3))
 			return true
 		}
 	}
 	return false
-}
-
-// Writes the low `1 << log2_size` bytes (`log2_size` in `0..=3` for 1, 2, 4, 8 bytes) of `v` at `dest`.
-@(private = "file")
-write_int :: #force_inline proc "contextless" (dest: uintptr, v: u64, log2_size: u8) {
-	switch log2_size {
-	case 0:
-		(^u8)(dest)^ = u8(v)
-	case 1:
-		(^u16)(dest)^ = u16(v)
-	case 2:
-		(^u32)(dest)^ = u32(v)
-	case:
-		(^u64)(dest)^ = v
-	}
 }
 
 @(private)
@@ -231,7 +216,12 @@ wrapper :: #force_inline proc "contextless" (kind: Read_Kind) -> bool {
 @(private)
 match_bool_word :: #force_inline proc "contextless" (base: [^]u8, lo, hi_len: u64, n: u32) -> (val, ok: bool) #no_bounds_check {
 	when ODIN_ENDIAN != .Little {
-		#panic("match_bool_word assumes little-endian byte order")
+		if lo + u64(n) <= hi_len {
+			s := string(base[lo:][:n])
+			if s == "true" { return true, true }
+			if s == "false" { return false, true }
+		}
+		return false, false
 	}
 	if lo + 8 <= hi_len {
 		w := kernel.load8(base[lo:])

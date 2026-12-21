@@ -24,7 +24,6 @@ MOCK_RULES := tape.Rules{
 SPELLING_CSV :: u16(1 << 12)
 
 mock_bounds  :: mt.bounds_quoted
-mock_hex_val :: mt.hex_val
 
 mock_room :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
 	if t.kind == .Number {
@@ -244,9 +243,6 @@ mj_split_list :: proc(
 					to := close_at if p_idx == k - 1 else elem_starts[e_hi] - 1
 					for to > from && src[to] != ',' && p_idx != k - 1 {
 						to -= 1
-					}
-					if p_idx != k - 1 && to > from && src[to] == ',' {
-						// Exclude the separating comma from the part range.
 					}
 					parts[p_idx] = {from = from, to = to}
 				}
@@ -528,7 +524,6 @@ mdsv_walk_rows :: proc(
 		} else {
 			for cell, c in row_buf {
 				if learnt && columns & mdsv_cell_bit(c) == 0 {
-					h.dropped += 1
 					continue
 				}
 				s, a = typed.cells_hook(h, s, header[c], mock_number)
@@ -549,9 +544,7 @@ mdsv_walk_rows :: proc(
 				}
 			}
 			if !learnt {
-				if h.alike {
-					columns = taken | ~(mdsv_cell_bit(len(header)) - 1) if len(header) < hook.COLUMN_BITS else taken
-				}
+				columns = taken | ~(mdsv_cell_bit(len(header)) - 1) if len(header) < hook.COLUMN_BITS else taken
 				learnt = true
 			}
 		}

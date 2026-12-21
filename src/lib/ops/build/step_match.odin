@@ -7,7 +7,7 @@ import "stury:lib/core/tape"
 
 // Result when a path stops on null or a missing child after `taken` steps. Past the path's last `All`, jq propagates
 // null so the outcome is `.Missing`; before an `All`, iterating null fails with `.Wrong_Kind`.
-@(private, require_results)
+@(private = "file", require_results)
 path_refused :: #force_inline proc "contextless" (taken, alls_end: u64) -> tape.Presence {
 	return .Missing if taken >= alls_end else .Wrong_Kind
 }
@@ -71,44 +71,48 @@ name_take :: #force_inline proc "contextless" (dups: tape.Duplicates, met: bool)
 	return .Take
 }
 
+// Inline equality check for an undecoded key token `t` of at most 16 bytes against `name`.
+// Caller guarantees `!tape.text_decodes(t) && t.n <= 16 && t.lo + u64(t.n) <= u64(len(src))`.
+@(private, require_results)
+raw_key_short_eq :: #force_inline proc "contextless" (src: []u8, t: tape.Token, name: string) -> bool #no_bounds_check {
+	n := len(name)
+	return int(t.n) == n && tape.raw_key_eq_short(raw_data(src)[t.lo:], raw_data(name), n)
+}
+
+// Bitmask pre-filter for an undecoded key token `t`: returns false when no demanded key shares its length, first, or last byte.
+// Caller guarantees `!tape.text_decodes(t)` and `t.lo + u64(t.n) <= u64(len(src))`.
+@(private, require_results)
+raw_key_maybe :: #force_inline proc "contextless" (src: []u8, t: tape.Token, lengths, heads, tails: u64) -> bool #no_bounds_check {
+	return lengths & (u64(1) << (t.n & 63)) != 0 && (t.n == 0 || heads & (u64(1) << (src[t.lo] & 63)) != 0 && tails & (u64(1) << (src[t.lo + u64(t.n) - 1] & 63)) != 0)
+}
+
+// Clamps slice `s` against a known `count`-element range, returning `[from, to)`.
+@(private, require_results)
+slice_bounds :: proc "contextless" (s: tape.Slice, count: i64) -> (from, to: i64) {
+	from = max(i64(s.lo) + count if s.lo < 0 else i64(s.lo), 0)
+	to = count
+	if hi, bounded := s.hi.?; bounded {
+		to = max(i64(hi) + count, 0) if hi < 0 else min(i64(hi), count)
+	}
+	if s.limit > 0 && to > from && to - from > i64(s.limit) {
+		to = from + i64(s.limit)
+	}
+	return
+}
+
 // Reports whether slice `s` selects element `e` of a `count`-element array. When `count == 0` (length not yet known),
 // returns true for any element that a negative bound might still include.
 @(private, require_results)
 slice_takes :: proc "contextless" (s: tape.Slice, e, count: u64) -> bool {
-	hi, bounded := s.hi.?
 	if count == 0 {
+		hi, bounded := s.hi.?
 		if s.lo >= 0 && (e < u64(s.lo) || s.limit > 0 && e - u64(s.lo) >= u64(s.limit)) {
 			return false
 		}
 		return !bounded || hi < 0 || e < u64(hi)
 	}
-	n := i64(count)
-	from := max(i64(s.lo) + n if s.lo < 0 else i64(s.lo), 0)
-	to := n
-	if bounded {
-		to = i64(hi) + n if hi < 0 else min(i64(hi), n)
-	}
-	if s.limit > 0 && to - from > i64(s.limit) {
-		to = from + i64(s.limit)
-	}
+	from, to := slice_bounds(s, i64(count))
 	return i64(e) >= from && i64(e) < to
-}
-
-// Furthest distance from the end of an array that `step` can reach (0 for from-start steps).
-// Document-free reads buffer a ring of this many trailing elements.
-@(private, require_results)
-step_reach :: #force_inline proc "contextless" (step: tape.Step) -> u64 {
-	#partial switch s in step {
-	case tape.Index:
-		return u64(-i64(s)) if s < 0 else 0
-	case tape.Slice:
-		reach := u64(0) if s.lo >= 0 else u64(-i64(s.lo))
-		if hi, bounded := s.hi.?; bounded && hi < 0 {
-			reach = max(reach, u64(-i64(hi)))
-		}
-		return reach
-	}
-	return 0
 }
 
 // Emits `outcome` for every path terminating under demand node `to` of `dm`. `.Missing` resolves to `.Missing` past

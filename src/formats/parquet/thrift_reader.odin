@@ -1,5 +1,6 @@
 package parquet
 
+import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
 // Thrift Compact Protocol reader primitives and Parquet `PageHeader` decoders.
@@ -21,19 +22,8 @@ tr_byte :: #force_inline proc "contextless" (r: ^Thrift_Reader) -> (b: u8, ok: b
 }
 
 @(private, require_results)
-tr_uvarint :: proc "contextless" (r: ^Thrift_Reader) -> (v: u64, ok: bool) {
-	shift := uint(0)
-	for {
-		b := tr_byte(r) or_return
-		if shift >= 64 || (shift == 63 && b > 1) {
-			return 0, false
-		}
-		v |= u64(b & 0x7F) << shift
-		if b & 0x80 == 0 {
-			return v, true
-		}
-		shift += 7
-	}
+tr_uvarint :: #force_inline proc "contextless" (r: ^Thrift_Reader) -> (v: u64, ok: bool) {
+	return kernel.read_uvarint(r.buf, &r.pos)
 }
 
 @(private, require_results)

@@ -13,13 +13,46 @@ import "stury:lib/ops/write"
 
 // HCL2 writer (`write`, `write_to`).
 // Reuses `lib/ops/write` (`to_buffer`, `to_sink`, `Tree`, `Out`) and `lib/codec/config`
-// (`write_comments_before`, `write_inline_comment`, `write_foot_comments`, `write_double_quoted`, `write_indent`).
+// (`write_comments`, `write_inline_comment`, `write_double_quoted`).
 // Emits idiomatic HCL2 `type "label1" "label2" { ... }` blocks for `STYLE_BLOCK`/`STYLE_IMPLICIT` containers
 // (and explicit `.Style = .Block` facts), honors `.Style = .Plain` on valid expressions, and dispatches native
 // comment-free HCL documents through the register-hoisted `write_hcl_fast` path.
 
 Write_Options :: write.Options
 Write_Error :: write.Error
+
+@(private = "file", rodata)
+INDENT_SPACES := "                                "
+@(private = "file", rodata)
+INDENT_TABS := "\t\t\t\t\t\t\t\t"
+
+// Writes `depth` indentation levels into `out` according to `opts` (`tab` or `indent` spaces).
+// Pretty-print only: `opts.indent <= 0` defaults to 2 spaces (unlike `write.Options.indent == 0` compact semantics).
+@(private = "file")
+write_indent :: #force_inline proc(out: ^write.Out, depth: int, opts: write.Options) {
+	if depth <= 0 {
+		return
+	}
+	if opts.tab {
+		total := depth
+		for total > 0 {
+			take := min(total, len(INDENT_TABS))
+			put_str(out, INDENT_TABS[:take])
+			total -= take
+		}
+		return
+	}
+	spaces := int(opts.indent)
+	if spaces <= 0 {
+		spaces = 2
+	}
+	total := depth * spaces
+	for total > 0 {
+		take := min(total, len(INDENT_SPACES))
+		put_str(out, INDENT_SPACES[:take])
+		total -= take
+	}
+}
 
 @(private = "file")
 HELD :: tape.COMMENTS + {.Style}
@@ -598,10 +631,10 @@ write_block_open :: proc(t: ^Writing, node: tape.Node_Index, depth: int, label_l
 		if !iok {
 			return false
 		}
-		config.write_comments_before(&t.w, t.out, node, ind)
+		config.write_comments(&t.w, t.out, node, ind)
 	}
 	if depth > 0 {
-		config.write_indent(t.out, depth, t.opts)
+		write_indent(t.out, depth, t.opts)
 	}
 	put_str(t.out, label_name(t, t.block_labels[label_lo]))
 	for li := label_lo + 1; li < len(t.block_labels); li += 1 {
@@ -798,7 +831,7 @@ write_heredoc :: proc(
 			}
 			line := string(raw_body[line_lo + strip : line_hi])
 			if indented && len(line) > 0 {
-				config.write_indent(out, depth + 1, opts)
+				write_indent(out, depth + 1, opts)
 			}
 			if len(line) > 0 {
 				put_str(out, line)
@@ -810,7 +843,7 @@ write_heredoc :: proc(
 			start = end + 1
 		}
 		if indented {
-			config.write_indent(out, depth, opts)
+			write_indent(out, depth, opts)
 		}
 	} else if indented {
 		start := 0
@@ -818,7 +851,7 @@ write_heredoc :: proc(
 			end := strings.index_byte(s[start:], '\n')
 			line := s[start:] if end < 0 else s[start:start + end]
 			if len(line) > 0 {
-				config.write_indent(out, depth + 1, opts)
+				write_indent(out, depth + 1, opts)
 				write_heredoc_text(out, line, escape_templates)
 			}
 			write.put_byte(out, '\n')
@@ -827,7 +860,7 @@ write_heredoc :: proc(
 			}
 			start += end + 1
 		}
-		config.write_indent(out, depth, opts)
+		write_indent(out, depth, opts)
 	} else {
 		write_heredoc_text(out, s, escape_templates)
 	}
@@ -1062,7 +1095,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 	t.comments = (doc.present & tape.COMMENTS) != {}
 
 	if t.comments {
-		config.write_comments_before(&t.w, out, opts.node, "")
+		config.write_comments(&t.w, out, opts.node, "")
 	}
 
 	lo, hi, pool_mark, cok := collect_children(&t, opts.node, true, true)
@@ -1108,12 +1141,12 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 				if !iok {
 					break
 				}
-				config.write_foot_comments(&t.w, out, closed_node, ind)
+				config.write_comments(&t.w, out, closed_node, ind, kind = .Comment_Foot)
 			}
 			if closed_depth == 0 {
 				break
 			}
-			config.write_indent(out, closed_depth - 1, opts)
+			write_indent(out, closed_depth - 1, opts)
 			write.put_byte(out, ']' if closed_kind == .Literal_Array else '}')
 			if len(t.stack) > 0 {
 				parent := &t.stack[len(t.stack) - 1]
@@ -1158,7 +1191,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 				if !iok {
 					break
 				}
-				config.write_comments_before(&t.w, out, m.value, ind)
+				config.write_comments(&t.w, out, m.value, ind)
 			}
 			if cnt, err := append(&t.block_labels, member_as_label(m)); err != nil || cnt == 0 {
 				t.w.err = err if err != nil else .Out_Of_Memory
@@ -1208,7 +1241,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 					if !iok {
 						break
 					}
-					config.write_comments_before(&t.w, out, m.value, ind)
+					config.write_comments(&t.w, out, m.value, ind)
 				}
 				next_is_obj := vnd.kind == .Object
 				c_lo, c_hi, c_pool, cc_ok := collect_children(&t, m.value, next_is_obj, false)
@@ -1239,10 +1272,10 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 			if !iok {
 				break
 			}
-			config.write_comments_before(&t.w, out, m.value, ind)
+			config.write_comments(&t.w, out, m.value, ind)
 		}
 		if cur_depth > 0 {
-			config.write_indent(out, cur_depth, opts)
+			write_indent(out, cur_depth, opts)
 		}
 		if cur_is_obj {
 			kstr := member_name(&t, m)

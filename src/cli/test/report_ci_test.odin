@@ -57,9 +57,9 @@ json_int_at :: proc(t: ^testing.T, doc: ^tape.Document, steps: []tape.Step, loc 
 	n, ok := json_at(doc, steps)
 	testing.expectf(t, ok, "missing JSON path %v", steps, loc = loc)
 	if !ok { return 0 }
-	v, _, _, nok := tape.number_exact(doc, n)
-	testing.expect(t, nok, "expected integer node", loc = loc)
-	return v
+	v, nok := tape.node_number(doc, n)
+	testing.expect(t, nok && v.kind == .Int, "expected integer node", loc = loc)
+	return i64(v.bits)
 }
 
 @(private = "file")
@@ -313,6 +313,7 @@ ci_report_sarif_github_gitlab_units_and_escaping :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(ju_xml, `<system-out>plain.json: warning: file-level warning</system-out>`), ju_xml)
 		testing.expect(t, strings.contains(ju_xml, `&lt;tag &amp; &quot;q&quot; &apos;s&apos;&gt;`), ju_xml)
 		testing.expect(t, strings.contains(ju_xml, `&#13;&#10;`), ju_xml)
+		testing.expect(t, strings.contains(ju_xml, "b&#13;\nnext line"), ju_xml)
 	}
 }
 

@@ -58,7 +58,7 @@ constructed_nodes_void_rawtext_and_reread_refusals :: proc(t: ^testing.T) {
 	// Rawtext `<script>` refuses `.Raw` markup.
 	_, err_raw := edited(SRC, proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 		h := edit.handle_for_base(ov, at_node(d, "div", "script")) or_return
-		return edit.set(ov, h, edit.val_raw("<b>x</b>"))
+		return edit.set(ov, h, edit.Edit_Value{kind = .Raw, text = "<b>x</b>"})
 	})
 	expect_refusal(t, err_raw, .Text_Markup)
 
@@ -66,7 +66,7 @@ constructed_nodes_void_rawtext_and_reread_refusals :: proc(t: ^testing.T) {
 	rereads := [?]Edit_Callback {
 		proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			h := edit.handle_for_base(ov, at_node(d, "div", "p")) or_return
-			return edit.set(ov, h, edit.val_raw("<p>x</p>"))
+			return edit.set(ov, h, edit.Edit_Value{kind = .Raw, text = "<p>x</p>"})
 		},
 		proc(ov: ^html.Overlay, d: ^tape.Document) -> html.Edit_Error {
 			h := edit.handle_for_base(ov, at_node(d, "div", "p")) or_return

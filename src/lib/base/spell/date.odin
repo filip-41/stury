@@ -73,53 +73,16 @@ classify_toml_datetime :: proc "contextless" (s: string, optional_seconds := tru
 	if n < 5 {
 		return .None
 	}
-	parse_clock :: proc "contextless" (s: string, i: int, optional_seconds: bool) -> (end, mins: int, leap, ok: bool) #no_bounds_check {
-		if i + 5 > len(s) || s[i + 2] != ':' {
-			return 0, 0, false, false
-		}
-		h, hok := digits2(s[i], s[i + 1])
-		mi, mok := digits2(s[i + 3], s[i + 4])
-		if !hok || !mok || h > 23 || mi > 59 {
-			return 0, 0, false, false
-		}
-		k := i + 5
-		if k < len(s) && s[k] == ':' {
-			if k + 3 > len(s) {
-				return 0, 0, false, false
-			}
-			sec, sok := digits2(s[k + 1], s[k + 2])
-			if !sok || sec > 60 {
-				return 0, 0, false, false
-			}
-			leap = sec == 60
-			k += 3
-			if k < len(s) && s[k] == '.' {
-				k += 1
-				if k >= len(s) || s[k] < '0' || s[k] > '9' {
-					return 0, 0, false, false
-				}
-				for k < len(s) && s[k] >= '0' && s[k] <= '9' {
-					k += 1
-				}
-			}
-		} else if !optional_seconds {
-			return 0, 0, false, false
-		}
-		return k, h * 60 + mi, leap, true
-	}
-
 	// Local time: `HH:MM[:SS[.frac]]`.
 	if s[2] == ':' {
-		end, _, _, ok := parse_clock(s, 0, optional_seconds)
+		end, _, _, _, ok := parse_clock_hm_s(s, 0, optional_seconds, 0)
 		return .Local_Time if ok && end == n else .None
 	}
-
 	// Date prefix: `YYYY-MM-DD`.
 	if n < 10 {
 		return .None
 	}
-	_, _, _, dok := parse_full_date(s)
-	if !dok {
+	if _, _, _, dok := parse_full_date(s); !dok {
 		return .None
 	}
 	if n == 10 {
@@ -129,40 +92,16 @@ classify_toml_datetime :: proc "contextless" (s: string, optional_seconds := tru
 	if !(sep == 'T' || sep == 't' || sep == ' ') {
 		return .None
 	}
-	end, mins, leap, tok := parse_clock(s, 11, optional_seconds)
+	end, mins, sec, _, tok := parse_clock_hm_s(s, 11, optional_seconds, 0)
 	if !tok {
 		return .None
 	}
 	if end == n {
 		return .Local_Datetime
 	}
-	// Offset: `Z`/`z` or `±HH:MM`.
-	off := 0
-	if s[end] == 'Z' || s[end] == 'z' {
-		if end + 1 != n {
-			return .None
-		}
-	} else if s[end] == '+' || s[end] == '-' {
-		if end + 6 != n || s[end + 3] != ':' {
-			return .None
-		}
-		oh, ohok := digits2(s[end + 1], s[end + 2])
-		om, omok := digits2(s[end + 4], s[end + 5])
-		if !ohok || !omok || oh > 23 || om > 59 {
-			return .None
-		}
-		off = oh * 60 + om
-		if s[end] == '-' {
-			off = -off
-		}
-	} else {
+	off, _, ook := parse_tz_offset(s, end)
+	if !ook || (sec == 60 && !valid_leap_second(mins, off)) {
 		return .None
-	}
-	if leap {
-		utc := mins - off
-		if utc != 1439 && utc != -1 {
-			return .None
-		}
 	}
 	return .Datetime
 }
@@ -218,18 +157,8 @@ put_rfc3339_utc_sec :: proc "contextless" (dst: []u8, sec: i64, frac: u32 = 0) -
 	rem := sod % 3600
 	put_iso_datetime(dst, int(year), int(month), int(day), int(hour), int(rem / 60), int(rem % 60))
 	o := 19
-	if frac != 0 {
-		dst[19] = '.'
-		f := frac
-		digits := 9
-		for f % 10 == 0 {
-			f /= 10
-			digits -= 1
-		}
-		for k := digits - 1; k >= 0; k -= 1 {
-			dst[20 + k] = '0' + u8(f % 10)
-			f /= 10
-		}
+	if f, digits := frac_trim(frac, 9); digits > 0 {
+		put_frac(dst, 19, f, digits)
 		o = 20 + digits
 	}
 	dst[o] = 'Z'
@@ -249,7 +178,7 @@ put_rfc3339_utc :: proc "contextless" (dst: []u8, nsec: i64) -> (n: int, ok: boo
 }
 
 // Converts epoch-seconds `Number` to `(sec, nsec)` (`0..=999_999_999`).
-// Floats must fall in `[lo, hi)` (defaults to years `0000..=9999`).
+// Floats must fall in `[lo, hi)` (defaults to years `0000..=9999`); `.Int`/`.Uint` are not range-checked.
 @(require_results)
 epoch_to_sec_nsec :: proc "contextless" (n: Number, lo := f64(MIN_YEAR0_SEC), hi := f64(MAX_YEAR9999_SEC + 1)) -> (sec: i64, nsec: u32, ok: bool) {
 	switch n.kind {
@@ -412,7 +341,7 @@ parse_full_time :: #force_inline proc "contextless" (s: string, optional_seconds
 	case:
 		return 0, 0, 0, 0, 0, false
 	}
-	if sec == 60 && !valid_leap_second(h, mi, offset) {
+	if sec == 60 && !valid_leap_second(h * 60 + mi, offset) {
 		return 0, 0, 0, 0, 0, false
 	}
 	return h, mi, sec, offset, frac, true
@@ -445,11 +374,17 @@ parse_date_time :: #force_inline proc "contextless" (s: string, $ALLOW_SPACE: bo
 	return {year = y, month = mo, day = d, hour = h, minute = mi, second = sec, offset = offset, frac = frac}, true
 }
 
-// Days in proleptic Gregorian month `m` (`1..=12`) of `y`.
+// Reports whether `y` is a proleptic Gregorian leap year.
+@(require_results)
+is_leap_year :: #force_inline proc "contextless" (y: i64) -> bool {
+	return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+// Days in proleptic Gregorian month `m` (caller ensures `1 <= m <= 12`) of `y`.
 @(require_results)
 days_in_month :: #force_inline proc "contextless" (y, m: int) -> int #no_bounds_check {
 	if m == 2 {
-		return 29 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) else 28
+		return 29 if is_leap_year(i64(y)) else 28
 	}
 	return int(MONTH_DAYS[m - 1])
 }
@@ -467,12 +402,10 @@ is_xsd_calendar_date :: proc "contextless" (s: string) -> bool {
 		year_mod = (year_mod * 10 + int(s[i] - '0')) % 400
 		i += 1
 	}
-	if i - year_start < 4 || i + 6 > len(s) || s[i] != '-' { return false }
-	if s[i + 1] < '0' || s[i + 1] > '9' || s[i + 2] < '0' || s[i + 2] > '9' || s[i + 3] != '-' { return false }
-	if s[i + 4] < '0' || s[i + 4] > '9' || s[i + 5] < '0' || s[i + 5] > '9' { return false }
-	m := int(s[i + 1] - '0') * 10 + int(s[i + 2] - '0')
-	d := int(s[i + 4] - '0') * 10 + int(s[i + 5] - '0')
-	return m >= 1 && m <= 12 && d >= 1 && d <= days_in_month(year_mod, m)
+	if i - year_start < 4 || i + 6 > len(s) || s[i] != '-' || s[i + 3] != '-' { return false }
+	m, mok := digits2(s[i + 1], s[i + 2])
+	d, dok := digits2(s[i + 4], s[i + 5])
+	return mok && dok && m >= 1 && m <= 12 && d >= 1 && d <= days_in_month(year_mod, m)
 }
 
 // Validates a YAML 1.1 timestamp and, when `dst != nil`, writes it in canonical RFC 3339 form.
@@ -550,7 +483,7 @@ normalize_yaml_timestamp :: proc "contextless" (dst: []u8, s: string) -> (n: int
 		if at != len(s) { return }
 		if second == 60 {
 			offset := -(oh * 60 + om) if neg else (oh * 60 + om)
-			if !valid_leap_second(hour, minute, offset) { return }
+			if !valid_leap_second(hour * 60 + minute, offset) { return }
 		}
 	}
 	if dst == nil { return 0, true, found_offset, true }
@@ -578,15 +511,21 @@ normalize_yaml_timestamp :: proc "contextless" (dst: []u8, s: string) -> (n: int
 	return o, true, found_offset, true
 }
 
-// Writes `YYYY-MM-DDTHH:MM:SS` into `dst[:19]`. Caller ensures `len(dst) >= 19` and `0 <= year <= 9999`.
-@(private = "file")
-put_iso_datetime :: #force_inline proc "contextless" (dst: []u8, year, month, day, hour, minute, second: int) #no_bounds_check {
+// Writes `YYYY-MM-DD` into `dst[:10]`. Caller ensures `len(dst) >= 10` and `0 <= year <= 9999`.
+@(private)
+put_iso_date :: #force_inline proc "contextless" (dst: []u8, year, month, day: int) #no_bounds_check {
 	put_2d(dst, 0, year / 100)
 	put_2d(dst, 2, year % 100)
 	dst[4] = '-'
 	put_2d(dst, 5, month)
 	dst[7] = '-'
 	put_2d(dst, 8, day)
+}
+
+// Writes `YYYY-MM-DDTHH:MM:SS` into `dst[:19]`. Caller ensures `len(dst) >= 19` and `0 <= year <= 9999`.
+@(private = "file")
+put_iso_datetime :: #force_inline proc "contextless" (dst: []u8, year, month, day, hour, minute, second: int) #no_bounds_check {
+	put_iso_date(dst, year, month, day)
 	dst[10] = 'T'
 	put_2d(dst, 11, hour)
 	dst[13] = ':'
@@ -595,11 +534,80 @@ put_iso_datetime :: #force_inline proc "contextless" (dst: []u8, year, month, da
 	put_2d(dst, 17, second)
 }
 
-// `h*60 + mi` in `[0, 1439]` and `offset` in `[-1439, 1439]` puts `utc` in `[-1439, 2878]`;
+@(private, require_results)
+frac_trim :: #force_inline proc "contextless" (frac: u32, max_digits: int) -> (f: u32, digits: int) {
+	if max_digits <= 0 || frac == 0 { return 0, 0 }
+	f, digits = frac, max_digits
+	for f % 10 == 0 {
+		f /= 10
+		digits -= 1
+	}
+	return
+}
+
+@(private)
+put_frac :: #force_inline proc "contextless" (dst: []u8, at: int, f_in: u32, digits: int) #no_bounds_check {
+	dst[at] = '.'
+	f := f_in
+	for k := digits - 1; k >= 0; k -= 1 {
+		dst[at + 1 + k] = '0' + u8(f % 10)
+		f /= 10
+	}
+}
+
+@(private, require_results)
+parse_clock_hm_s :: proc "contextless" (s: string, at: int, optional_seconds: bool, frac_want: int) -> (end, mins, sec: int, frac: i64, ok: bool) #no_bounds_check {
+	n := len(s)
+	if at + 5 > n || s[at + 2] != ':' { return }
+	h, hok := digits2(s[at], s[at + 1])
+	mi, mok := digits2(s[at + 3], s[at + 4])
+	if !hok || !mok || h > 23 || mi > 59 { return }
+	p := at + 5
+	if p < n && s[p] == ':' {
+		if p + 3 > n { return }
+		sok: bool
+		sec, sok = digits2(s[p + 1], s[p + 2])
+		if !sok || sec > 60 { return }
+		p += 3
+		if p < n && s[p] == '.' {
+			p += 1
+			start := p
+			for p < n && s[p] - '0' < 10 {
+				if p - start < frac_want {
+					frac = frac * 10 + i64(s[p] - '0')
+				}
+				p += 1
+			}
+			nd := p - start
+			if nd == 0 { return }
+			for k := nd; k < frac_want; k += 1 { frac *= 10 }
+		}
+	} else if !optional_seconds {
+		return
+	}
+	return p, h * 60 + mi, sec, frac, true
+}
+
+@(private, require_results)
+parse_tz_offset :: #force_inline proc "contextless" (s: string, at: int) -> (offset_min, end: int, ok: bool) #no_bounds_check {
+	n := len(s)
+	rem := n - at
+	if rem == 1 && (s[at] == 'Z' || s[at] == 'z') { return 0, n, true }
+	if rem == 6 && (s[at] == '+' || s[at] == '-') && s[at + 3] == ':' {
+		oh, ohok := digits2(s[at + 1], s[at + 2])
+		om, omok := digits2(s[at + 4], s[at + 5])
+		if !ohok || !omok || oh > 23 || om > 59 { return }
+		off := oh * 60 + om
+		return -off if s[at] == '-' else off, n, true
+	}
+	return
+}
+
+// `mins` (`h*60 + mi`) in `[0, 1439]` and `offset` in `[-1439, 1439]` puts `utc` in `[-1439, 2878]`;
 // only `1439` and `-1` are congruent to `1439 (mod 1440)` (UTC 23:59).
-@(private = "file", require_results)
-valid_leap_second :: #force_inline proc "contextless" (h, mi, offset: int) -> bool {
-	utc := h * 60 + mi - offset
+@(require_results)
+valid_leap_second :: #force_inline proc "contextless" (mins, offset: int) -> bool {
+	utc := mins - offset
 	return utc == 1439 || utc == -1
 }
 
@@ -610,7 +618,7 @@ put_2d :: #force_inline proc "contextless" (dst: []u8, at: int, v: int) #no_boun
 	dst[at + 1] = '0' + u8(v % 10)
 }
 
-@(private = "file", require_results)
+@(require_results)
 digits2 :: #force_inline proc "contextless" (a, b: u8) -> (int, bool) {
 	da := u32(a) - '0'
 	db := u32(b) - '0'

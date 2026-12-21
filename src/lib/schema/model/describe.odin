@@ -3,6 +3,7 @@ package model
 
 import "base:runtime"
 import "core:mem"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/schema/rules"
@@ -17,7 +18,7 @@ schema :: proc(m: ^Model($T), direction: Direction, allocator := context.allocat
 @(private)
 describe :: proc(plan: ^Type_Plan, direction: Direction, allocator: runtime.Allocator, judging: ^Applied = nil) -> (d: rules.Description, err: Error) {
 	if plan == nil || plan.root < 0 || int(plan.root) >= len(plan.nodes) { return d, Model_Error{kind = .Bad_Option, want = {text = "plan"}} }
-	init_desc(&d, allocator) or_return
+	d = rules.description_init(allocator)
 	if rerr := reserve(&d.nodes, len(plan.nodes) + len(plan.rule_sets)); rerr != nil {
 		rules.description_destroy(&d)
 		return {}, rerr
@@ -86,10 +87,6 @@ Arm_Tag :: struct { member, name: string }
 
 @(private, rodata)
 INT_SCALARS := [8]rules.Scalar_Kind{.Int8, .Int16, .Int32, .Int64, .UInt8, .UInt16, .UInt32, .UInt64}
-@(private, rodata)
-INT_MIN_VAL := [8]i64{-128, -32768, -2147483648, -9223372036854775808, 0, 0, 0, 0}
-@(private, rodata)
-INT_MAX_VAL := [8]i64{127, 32767, 2147483647, 9223372036854775807, 255, 65535, 4294967295, 9223372036854775807}
 
 @(private, rodata)
 LIMITS := [8][2]string{
@@ -131,10 +128,10 @@ apply_desc_rules :: proc(r: ^Reading, n: ^rules.Node, tn: ^Type_Node, ridx: i32)
 		ok_max := edge.maximum == "" || (leaf.maximum.set && leaf.maximum.whole)
 		if ok_min && ok_max {
 			out := edge
-			if edge.minimum == "" || leaf.minimum.int < INT_MIN_VAL[slot] {
+			if edge.minimum == "" || leaf.minimum.int < INT_MIN_TABLE[tn.kind] {
 				out.minimum, out.exclusive_minimum = n.rules.minimum, false
 			}
-			if edge.maximum == "" || (slot < 7 && leaf.maximum.int > INT_MAX_VAL[slot]) {
+			if edge.maximum == "" || (slot < 7 && leaf.maximum.int > INT_MAX_TABLE[tn.kind]) {
 				out.maximum, out.exclusive_maximum = n.rules.maximum, false
 			}
 			n.rules = out
@@ -146,12 +143,8 @@ apply_desc_rules :: proc(r: ^Reading, n: ^rules.Node, tn: ^Type_Node, ridx: i32)
 		ok_max := edge.maximum == "" || float_strictly_inside(edge.maximum, is_f32)
 		if ok_min && ok_max {
 			out := edge
-			if edge.minimum == "" {
-				out.minimum, out.exclusive_minimum = n.rules.minimum, true
-			}
-			if edge.maximum == "" {
-				out.maximum, out.exclusive_maximum = n.rules.maximum, true
-			}
+			if edge.minimum == "" { out.minimum, out.exclusive_minimum = n.rules.minimum, true }
+			if edge.maximum == "" { out.maximum, out.exclusive_maximum = n.rules.maximum, true }
 			n.rules = out
 			return
 		}
@@ -163,10 +156,11 @@ apply_desc_rules :: proc(r: ^Reading, n: ^rules.Node, tn: ^Type_Node, ridx: i32)
 @(private)
 unwrap_node :: proc(plan: ^Type_Plan, idx: i32, not_null: bool) -> (target: i32, nullable: bool) {
 	cur := idx
-	for cur >= 0 {
+	for steps := 0; cur >= 0; steps += 1 {
 		tn := &plan.nodes[cur]
-		if tn.kind == .Maybe || tn.kind == .Ptr { nullable ||= !not_null; cur = tn.child; continue }
-		break
+		if tn.kind != .Maybe && tn.kind != .Ptr { break }
+		if steps >= len(plan.nodes) { break }
+		nullable ||= !not_null; cur = tn.child
 	}
 	return cur, nullable
 }
@@ -242,15 +236,16 @@ desc_node_of :: proc(r: ^Reading, idx: i32, rule_idx: i32, arm: bool, tag: Arm_T
 		cidx := desc_node_of(r, tn.child, -1, false, {})
 		if !r.failed {
 			n = r.d.nodes[cidx]
-			for s in ([?]^[]rules.Node_Index{&n.any_of, &n.all_of, &n.one_of}) { if len(s^) > 0 { s^ = clone_slice(s^, r.allocator, &r.failed) } }
-			for s in ([?]^[]rules.Value{&n.enum_of, &n.examples}) { if len(s^) > 0 { s^ = clone_slice(s^, r.allocator, &r.failed) } }
+			for s in ([?]^[]rules.Node_Index{&n.any_of, &n.all_of, &n.one_of}) { if len(s^) > 0 { cerr: runtime.Allocator_Error; s^, cerr = slice.clone(s^, r.allocator); r.failed ||= cerr != nil } }
+			for s in ([?]^[]rules.Value{&n.enum_of, &n.examples}) { if len(s^) > 0 { cerr: runtime.Allocator_Error; s^, cerr = slice.clone(s^, r.allocator); r.failed ||= cerr != nil } }
 		}
 	case: fill_desc_leaf(r, &n, tn, not_null)
 	}
 	// A byte list is read and written as base64 text or native binary bytes. Its pattern sits apart so a tag's own pattern does not clash.
 	if tn.kind == .Bytes {
 		text := desc_add(r, &r.d.nodes, rules.Node{kinds = rules.EVERY_KIND, rules = {pattern = BASE64_PATTERN}, array = -1, object = -1})
-		n.all_of = clone_slice([]rules.Node_Index{text}, r.allocator, &r.failed)
+		cerr: runtime.Allocator_Error
+		n.all_of, cerr = slice.clone([]rules.Node_Index{text}, r.allocator); r.failed ||= cerr != nil
 	}
 
 	if nullable { n.kinds += {.Null} }
@@ -420,10 +415,6 @@ desc_add_node :: proc(r: ^Reading) -> rules.Node_Index {
 desc_add :: proc(r: ^Reading, list: ^[dynamic]$T, x: T) -> rules.Node_Index {
 	if _, err := append(list, x); err != nil { r.failed = true; return 0 }
 	return rules.Node_Index(len(list) - 1)
-}
-@(private)
-clone_slice :: proc(xs: []$T, a: runtime.Allocator, failed: ^bool) -> []T {
-	out, err := make([]T, len(xs), a); if err != nil { failed^ = true; return nil }; copy(out, xs); return out
 }
 
 @(private = "file")

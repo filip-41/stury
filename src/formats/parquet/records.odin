@@ -295,9 +295,9 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 			counts_tmp := make([dynamic]tape.Child_Count, allocator)
 			defer delete(counts_tmp)
 			check_map_dups := r.opts.dups == .Refuse && tree_has_str_map(&r.tree)
-			dup_spill := make([dynamic]Row_Dup_Slot, allocator)
+			dup_spill := make([dynamic]build.Dup_Slot, allocator)
 			defer delete(dup_spill)
-			max_nodes := u64(r.opts.budget.nodes) if r.opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
+			max_nodes := tape.node_limit(r.opts)
 			max_depth := tape.read_depth(r.opts)
 			for _ in 0 ..< int(rg.num_rows) {
 				clear(&nodes_tmp)
@@ -463,7 +463,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	}
 
 	dups := tape.read_dups(f, r.opts.dups)
-	max_nodes := u64(r.opts.budget.nodes) if r.opts.budget.nodes != 0 else u64(tape.NO_NODE) - 1
+	max_nodes := tape.node_limit(r.opts)
 	max_depth := tape.read_depth(r.opts)
 	filled := 0
 
@@ -542,7 +542,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 				return filled
 			}
 			if r.cur_kept_count < ncols_total && len(qdoc.nodes) > 0 {
-				if ferr := build.finalize_pruned_row(&qdoc, ncols_total, r.demand_missing_buf[:], dups, balloc); ferr != nil {
+				if ferr := build.finalize_pruned_row(&qdoc, ncols_total, r.demand_missing_buf[:], balloc); ferr != nil {
 					r.err, r.at = ferr, .Done
 					return filled
 				}

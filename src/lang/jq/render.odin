@@ -79,11 +79,8 @@ jq_double :: proc(buf: []u8, f: f64) -> string {
 	if f != f {
 		return "null"
 	}
-	s, _ := spell.format_f64_layout(clamp(f, -max(f64), max(f64)), buf, {
-		min_plain_point    = -3,
-		max_plain_trailing = 15,
-		min_exp_digits     = 2,
-		keep_neg_zero      = true,
-	})
+	opts := spell.FLOAT_LAYOUT_JQ
+	opts.trailing_dot_zero = false
+	s, _ := spell.format_f64_layout(clamp(f, -max(f64), max(f64)), buf, opts)
 	return s
 }

@@ -131,7 +131,7 @@ xi_fuzz_transcode :: proc(
 	if !ok {
 		return nil, false
 	}
-	out, _, owned, err := encoding.transcode_to_utf8(raw, enc, {max_output_bytes = 64 * 1024}, allocator)
+	out, _, owned, _, err := encoding.transcode_to_utf8(raw, enc, {max_output_bytes = 64 * 1024}, allocator)
 	if err.kind != .None {
 		if owned {
 			delete(out, allocator)

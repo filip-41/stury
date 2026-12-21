@@ -24,7 +24,6 @@ Partial_Flags :: bit_set[Partial_Flag; u8]
 @(private)
 Partial_State :: struct {
 	rb:            hook.Read_Budget,
-	mb:            hook.Memory_Budget,
 	out_alloc:     runtime.Allocator,
 	scr_alloc:     runtime.Allocator,
 	frames:        [STREAM_INLINE_FRAMES]Stream_Frame,
@@ -98,19 +97,7 @@ partial_destroy_core :: proc(st: ^Partial_Stream_Core) {
 
 	if .Started in ps.flags && .Use_Fallback not_in ps.flags && ps.flags & {.Finished, .Failed} == {} {
 		h := &ps.refusing.loader
-		if .Synced in ps.flags {
-			// Open `.Slice`/`.Dynamic` frames already transferred ownership of `f.data` to `f.target` on pause,
-			// and open `.Fixed_List` frames already synced their lengths into `f.target` on pause. Clear `f.data`
-			// and `f.target` so `stream_cleanup` neither double-frees nor writes through a potentially-freed `out`.
-			for i in 1 ..< h.sp {
-				f := &h.frames[i]
-				if f.kind == .Slice || f.kind == .Dynamic {
-					f.data = nil
-				} else if f.kind == .Fixed_List {
-					f.target = nil
-				}
-			}
-		}
+		if .Synced in ps.flags { partial_detach_frames(h, false) }
 		partial_release_stream(ps)
 	} else if .Started in ps.flags && .Use_Fallback not_in ps.flags && .Open_Keys_Ready in ps.flags {
 		hook.open_keys_destroy(&ps.refusing.open_keys)
@@ -127,13 +114,8 @@ partial_destroy_core :: proc(st: ^Partial_Stream_Core) {
 partial_release_stream :: proc(ps: ^Partial_State) {
 	h := &ps.refusing.loader
 	if h.frames != nil {
-		if h.sp == 1 && h.keep_root_wide && h.frames[1].kind == .Struct && len(h.frames[1].seen.wide) > 0 {
-			delete(h.frames[1].seen.wide, h.scratch)
-			h.frames[1].seen.wide = nil
-		}
-		if h.sp > 1 || h.frames != h.home || h.rep_ready || (h.re_ready && h.re_spill.spilled) {
-			stream_cleanup(h)
-		}
+		if h.sp == 1 && h.keep_root_wide && h.frames[1].kind == .Struct { stream_free_root_wide(h) }
+		if stream_needs_cleanup(h) { stream_cleanup(h) }
 	}
 	if .Open_Keys_Ready in ps.flags {
 		hook.open_keys_destroy(&ps.refusing.open_keys)
@@ -168,9 +150,15 @@ partial_feed_one :: proc(
 			ps.flags += {.Failed}
 			return {status = .Error, err = Model_Error{kind = .Bad_Option, want = {text = "dups"}}}
 		}
+		when H == Partial_Stream_Hook {
+			if policy == .Refuse {
+				ps.flags += {.Failed}
+				return {status = .Error, err = Model_Error{kind = .Bad_Option, want = {text = "dups"}}}
+			}
+		}
 		ps.format = format
 		ps.policy = policy
-		if !st.mv.plan.can_stream || policy == .Group || policy == .Last || (policy == .First && plan_needs_fallback_non_refuse(st.mv.plan)) {
+		if !st.mv.plan.can_stream || policy == .Group || policy == .Last || (policy == .First && (H == Partial_Refusing_Hook || plan_needs_fallback_non_refuse(st.mv.plan))) {
 			ps.flags += {.Use_Fallback}
 		}
 		partial_start_state(st, ps, format, policy, walk_opts, H)
@@ -183,7 +171,7 @@ partial_feed_one :: proc(
 	st.pieces.last = last
 
 	if .Use_Fallback in ps.flags {
-		return partial_feed_fallback(st, ps, src, from, last, walk_opts, build_pieces)
+		return partial_feed_fallback(st, ps, src, from, walk_opts, build_pieces)
 	}
 	return partial_feed_stream(st, ps, src, from, last, walk_opts, H, piece_walk, build_pieces)
 }
@@ -201,49 +189,24 @@ plan_needs_fallback_non_refuse :: proc(plan: ^Type_Plan) -> bool {
 
 @(private = "file")
 partial_start_state :: proc(st: ^Partial_Stream_Core, ps: ^Partial_State, format: ^tape.Format, policy: tape.Duplicates, walk_opts: $WOpts, $H: typeid) {
-	if .Use_Fallback in ps.flags {
-		ps.out_alloc = st.caller_alloc
-		ps.scr_alloc = st.opts.scratch if st.opts.scratch.procedure != nil else st.caller_alloc
-		st.pieces.allocator = ps.scr_alloc
-		st.pieces.so_far = true
-		return
-	}
-
 	out_alloc := st.caller_alloc
 	scr_alloc := st.opts.scratch if st.opts.scratch.procedure != nil else st.caller_alloc
 	if st.opts.budget.memory > 0 {
 		t_opts := tape.Options{budget = st.opts.budget, scratch = st.opts.scratch}
-		out_alloc = hook.read_budget(&ps.rb, t_opts, st.caller_alloc)
-		scr_alloc = hook.scratch(t_opts, out_alloc, &ps.mb)
+		out_alloc, scr_alloc = hook.read_budget(&ps.rb, t_opts, st.caller_alloc)
 	}
-	ps.out_alloc = out_alloc
-	ps.scr_alloc = scr_alloc
-	st.pieces.allocator = scr_alloc
+	ps.out_alloc, ps.scr_alloc, st.pieces.allocator = out_alloc, scr_alloc, scr_alloc
+	if .Use_Fallback in ps.flags {
+		st.pieces.so_far = true
+		return
+	}
 	st.pieces.so_far = false
 
 	hook.spill_arena_init(&ps.re_spill, ps.spill_buf[:], scr_alloc)
 	h := &ps.refusing.loader
-	h.frames = raw_data(ps.frames[:])
-	h.home = raw_data(ps.frames[:])
-	h.sp = 1
-	h.room = STREAM_INLINE_FRAMES
-	h.plan = st.mv.plan
-	h.format = format
-	h.sink = st.sink
-	h.validators = st.opts.validators
-	h.policy = policy
-	h.first.kind, h.first.owned, h.fail_count = .None, false, 0
 	root_is_struct := st.mv.plan.nodes[st.mv.plan.root].kind == .Struct
-	h.oom, h.fallback, h.wrote_alloc, h.re_ready, h.rep_ready, h.keep_root_wide, h.has_val = false, false, false, false, false, root_is_struct, st.mv.plan.has_validators
-	budget_init(&h.budget, st.opts.budget)
-	h.re_spill = &ps.re_spill
-	h.allocator = out_alloc
-	h.scratch = scr_alloc
-	h.ctx = context
-	h.ctx.allocator = out_alloc
-	ps.frames[0].kind = .Root
+	stream_loader_start(h, st.mv.plan, format, st.sink, policy, st.opts.budget, raw_data(ps.frames[:]), &ps.re_spill, &ps.memo, nil, 0, out_alloc, scr_alloc, root_is_struct)
 	ps.frames[1].kind = .Root
-	h.expected = &ps.memo
 
 	when H == Partial_Refusing_Hook {
 		ps.refusing.expected = &ps.memo
@@ -322,7 +285,7 @@ partial_feed_stream :: proc(
 			partial_start_state(st, ps, ps.format, ps.policy, walk_opts, H)
 			st.pieces.from = from
 			st.pieces.last = last
-			return partial_feed_fallback(st, ps, src, from, last, walk_opts, build_pieces)
+			return partial_feed_fallback(st, ps, src, from, walk_opts, build_pieces)
 		}
 		return partial_fail_stream(st, ps, true, Model_Error{kind = .Unsupported, want = {text = "fallback"}})
 	}
@@ -333,23 +296,19 @@ partial_feed_stream :: proc(
 		} else {
 			hook.open_keys_check_open(&ps.refusing.open_keys)
 		}
-		dup_at, dup_err := ps.refusing.open_keys.repeat, ps.refusing.open_keys.refused
-		if dup_err != nil {
-			return partial_fail_stream(st, ps, true, stream_oom_error(&ps.rb, &ps.mb, st.opts.budget.memory))
-		}
-		if dup_at != hook.NO_REPEAT {
-			if f, is_f := walk_err.(tape.Fault); walk_err == nil || (is_f && f.at > dup_at) {
-				at, keep := st.pieces.at, st.pieces.keep
-				partial_rollback_stream(st, ps, true)
-				if st.sink != nil { _ = sink_push(st.sink, .Duplicate_Key, dup_at, nil) }
-				return {status = .Error, at = at, keep = keep, err = Model_Error{kind = .Duplicate_Key, at = dup_at}}
-			}
+		dup_at, dup_err, has_dup := stream_check_dup(&ps.refusing.open_keys, walk_err, &ps.rb, st.opts.budget.memory)
+		if has_dup {
+			if dup_at == hook.NO_REPEAT { return partial_fail_stream(st, ps, true, dup_err) }
+			at, keep := st.pieces.at, st.pieces.keep
+			partial_rollback_stream(st, ps, true)
+			if st.sink != nil { _ = sink_push(st.sink, .Duplicate_Key, dup_at, nil) }
+			return {status = .Error, at = at, keep = keep, err = dup_err}
 		}
 	}
 
 	if walk_err != nil {
 		if _, is_oom := walk_err.(runtime.Allocator_Error); is_oom && st.opts.budget.memory > 0 {
-			return partial_fail_stream(st, ps, true, stream_oom_error(&ps.rb, &ps.mb, st.opts.budget.memory))
+			return partial_fail_stream(st, ps, true, stream_oom_error(&ps.rb, st.opts.budget.memory))
 		}
 		return partial_fail_stream(st, ps, true, walk_err)
 	}
@@ -365,7 +324,7 @@ partial_feed_stream :: proc(
 		return partial_fail_stream(st, ps, false, tape.Error(h.budget.exceeded))
 	}
 	if h.oom {
-		return partial_fail_stream(st, ps, false, stream_oom_error(&ps.rb, &ps.mb, st.opts.budget.memory))
+		return partial_fail_stream(st, ps, false, stream_oom_error(&ps.rb, st.opts.budget.memory))
 	}
 	if h.first.kind != .None {
 		first_err := h.first
@@ -375,13 +334,13 @@ partial_feed_stream :: proc(
 
 	// Capture completed fields and sync open containers into `out`.
 	if !partial_sync_stream_state(st, ps, h, st.pieces.more) {
-		return partial_fail_stream(st, ps, false, stream_oom_error(&ps.rb, &ps.mb, st.opts.budget.memory))
+		return partial_fail_stream(st, ps, false, stream_oom_error(&ps.rb, st.opts.budget.memory))
 	}
 
 	if st.pieces.more {
 		// Clone any unowned open `Map.cur_key` into `h.scratch` before the caller's window advances.
 		if !partial_clone_map_keys(h) {
-			return partial_fail_stream(st, ps, false, stream_oom_error(&ps.rb, &ps.mb, st.opts.budget.memory))
+			return partial_fail_stream(st, ps, false, stream_oom_error(&ps.rb, st.opts.budget.memory))
 		}
 		// Rebind `st.out` from the stream's memory budget to `st.caller_alloc` on pause only after all fallible
 		// pause steps succeed, so callers can safely free `out` in either order while rollback still sees `ps.out_alloc`.
@@ -392,13 +351,7 @@ partial_feed_stream :: proc(
 		when H == Partial_Refusing_Hook {
 			ok_ref := &ps.refusing.open_keys
 			for i in 0 ..< ok_ref.n {
-				kt := ok_ref.room[i].key
-				lo := kt.lo
-				if ok_ref.format != nil && ok_ref.format.bounds != nil {
-					head, _ := ok_ref.format.bounds(ok_ref.src, kt)
-					lo -= min(lo, u64(head))
-				}
-				st.pieces.keep = min(st.pieces.keep, lo)
+				st.pieces.keep = min(st.pieces.keep, hook.open_key_start(ok_ref, ok_ref.room[i].key))
 			}
 		}
 		ps.flags += {.Synced}

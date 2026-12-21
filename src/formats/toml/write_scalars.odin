@@ -108,16 +108,6 @@ tag_date_kind :: proc "contextless" (tag: string) -> tape.Date_Kind {
 	return .None
 }
 
-// Whether `tag` is a YAML `!!timestamp` tag spelling.
-@(private = "file")
-is_yaml_timestamp_tag :: proc "contextless" (tag: string) -> bool {
-	switch tag {
-	case "!!timestamp", "!<tag:yaml.org,2002:timestamp>", "tag:yaml.org,2002:timestamp":
-		return true
-	}
-	return false
-}
-
 // Checks explicit `.Tag` / `.Tag_Number` facts on node `at` (e.g. from materialized reflow docs, YAML `!!timestamp`,
 // or CBOR tags 0 / 1004) for a valid TOML date-time tag and payload. Returns the parsed `tape.Date_Kind` and true if
 // `s` should be emitted unquoted.
@@ -139,7 +129,7 @@ fact_datetime :: proc(t: ^Writing, at: tape.Node_Index, s: string) -> (dk: tape.
 						return got, true
 					}
 				}
-			} else if is_yaml_timestamp_tag(tag) {
+			} else if tape.is_yaml_timestamp_tag(tag) {
 				if datetime_starts(b, 0) {
 					end, got, v := scan_datetime(b, 0, true)
 					if v == 0 && end == len(b) && got != .Local_Time {
@@ -264,7 +254,7 @@ put_scalar :: proc(t: ^Writing, at: tape.Node_Index) -> bool #no_bounds_check {
 							if num, nok := tape.fact_number(t.w.doc, f); nok && num.kind == .Int && i64(num.bits) == -1 {
 								t.tag_num_used += 1
 							}
-						} else if f.kind == .Tag && is_yaml_timestamp_tag(string(tape.span_bytes(t.w.doc, f.lo, f.n))) {
+						} else if f.kind == .Tag && tape.is_yaml_timestamp_tag(string(tape.fact_body(t.w.doc, f))) {
 							t.tag_used += 1
 						}
 					}
@@ -334,7 +324,7 @@ put_number :: proc(t: ^Writing, at: tape.Node_Index) -> bool {
 	}
 	if base != 0 && (value.kind == .Uint && value.bits <= u64(max(i64)) || value.kind == .Int && i64(value.bits) >= 0) {
 		put_str(t, "0x" if base == 16 else "0o" if base == 8 else "0b")
-		put_str(t, strconv.write_bits(buf[:], value.bits, base, false, 64, "0123456789abcdef", {}))
+		put_str(t, strconv.write_bits(buf[:], value.bits, base, false, 64, spell.HEX_LOWER, {}))
 		return true
 	}
 	s, ok := write.number_text(&t.w, at, &buf)

@@ -134,10 +134,9 @@ msgpack_check_container_tags :: proc(
 	_ = tags_lo
 	_ = item_lo
 	_ = dst
-	err_node := n.base if n.base != tape.NO_NODE else base_c
 	tag_mode, _ := parse_tag_override(dropped, n) or_return
 	if tag_mode == .Ext_Int || tag_mode == .Datetime {
-		return edit.refuse(.Fact_No_Place, "MessagePack ext tag cannot wrap containers", err_node)
+		return edit.refuse(.Fact_No_Place, "MessagePack ext tag cannot wrap containers")
 	}
 	if base_c != tape.NO_NODE && !read_as_msgpack(doc) {
 		for f in tape.facts_of(doc, base_c) {
@@ -173,7 +172,7 @@ msgpack_put_base_key :: proc(data: rawptr, doc: ^tape.Document, base_key: tape.N
 		}
 		num, ok := tape.node_number(doc, base_key)
 		if !ok || (num.kind != .Int && num.kind != .Uint) {
-			return edit.refuse(.Unspellable_Value, "unsupported MessagePack map key number", base_key)
+			return edit.refuse(.Unspellable_Value, "unsupported MessagePack map key number")
 		}
 		put_compact_number_bytes(dst, num) or_return
 		return nil
@@ -184,7 +183,7 @@ msgpack_put_base_key :: proc(data: rawptr, doc: ^tape.Document, base_key: tape.N
 		defer edit.free_tmp_text(tk, cc.allocator)
 		return append_msgpack_str(dst, tk.text, base_key)
 	}
-	return edit.refuse(.Unspellable_Value, "unsupported MessagePack map key kind", base_key)
+	return edit.refuse(.Unspellable_Value, "unsupported MessagePack map key kind")
 }
 
 @(private = "file")
@@ -241,7 +240,7 @@ msgpack_spell_value :: proc(
 			return spell_base_or_verbatim(doc, cc.spec, n.val.base_ref, verbatim_ok, dropped, cc.allocator, dst)
 		}
 		if (tag_mode == .Ext_Int || tag_mode == .Datetime) && doc.nodes[n.val.base_ref].kind >= .Array {
-			return edit.refuse(.Fact_No_Place, "MessagePack ext tag cannot wrap containers", n.base)
+			return edit.refuse(.Fact_No_Place, "MessagePack ext tag cannot wrap containers")
 		}
 		return apply_tag_on_base_leaf(doc, cc.spec, n.val.base_ref, tag_mode, ext_type, dropped, cc.allocator, dst)
 	}
@@ -250,7 +249,7 @@ msgpack_spell_value :: proc(
 
 @(private)
 is_datetime_tag_name :: proc "contextless" (name: string) -> bool {
-	return name == "datetime" || name == "!!timestamp" || name == "!<tag:yaml.org,2002:timestamp>" || name == "tag:yaml.org,2002:timestamp"
+	return name == "datetime" || tape.is_yaml_timestamp_tag(name)
 }
 
 @(private = "file")
@@ -276,13 +275,13 @@ parse_tag_override :: proc(dropped: ^tape.Facts, n: ^edit.Edit_Node) -> (mode: T
 			dropped^ += {.Tag}
 		}
 		if num_fo.number < -128 || num_fo.number > 127 {
-			return .Keep, 0, edit.refuse(.Fact_No_Place, "MessagePack ext type must fit signed i8 (-128..127)", n.base)
+			return .Keep, 0, edit.refuse(.Fact_No_Place, "MessagePack ext type must fit signed i8 (-128..127)")
 		}
 		return .Ext_Int, i8(num_fo.number), nil
 	}
 	if has_tag && !tag_fo.deleted {
 		if len(tag_fo.values) != 1 {
-			return .Keep, 0, edit.refuse(.Fact_No_Place, "MessagePack tag must be a single ext type (-128..127) or datetime", n.base)
+			return .Keep, 0, edit.refuse(.Fact_No_Place, "MessagePack tag must be a single ext type (-128..127) or datetime")
 		}
 		v := tag_fo.values[0]
 		if is_datetime_tag_name(v) {
@@ -290,7 +289,7 @@ parse_tag_override :: proc(dropped: ^tape.Facts, n: ^edit.Edit_Node) -> (mode: T
 		}
 		parsed, pok := strconv.parse_i64_maybe_prefixed(v)
 		if !pok || parsed < -128 || parsed > 127 {
-			return .Keep, 0, edit.refuse(.Fact_No_Place, "MessagePack ext type must be an integer in -128..127 or datetime", n.base)
+			return .Keep, 0, edit.refuse(.Fact_No_Place, "MessagePack ext type must be an integer in -128..127 or datetime")
 		}
 		return .Ext_Int, i8(parsed), nil
 	}
@@ -320,7 +319,7 @@ write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index,
 			}
 			num, nok := tape.node_number(doc, at)
 			if !nok || num.kind == .Wide {
-				return edit.refuse(.Unspellable_Value, "value cannot be encoded in MessagePack", at)
+				return edit.refuse(.Unspellable_Value, "value cannot be encoded in MessagePack")
 			}
 			put_compact_number_bytes(dst, num) or_return
 			return nil
@@ -332,7 +331,7 @@ write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index,
 			if bnode.spelling & (tape.SPELLING_DECODE | tape.SPELLING_LAX) == 0 {
 				raw := tape.span_bytes(doc, bnode.lo, bnode.n)
 				if u64(len(raw)) > u64(max(u32)) {
-					return edit.refuse(.Unspellable_Value, "oversized string", at)
+					return edit.refuse(.Unspellable_Value, "oversized string")
 				}
 				buf: [5]u8 = ---
 				k := encode_str_head(&buf[0], u32(len(raw)))
@@ -358,7 +357,7 @@ write_base_subtree :: proc(doc: ^tape.Document, spec: Spec, at: tape.Node_Index,
 @(private = "file")
 append_msgpack_str :: proc(dst: ^[dynamic]u8, s: string, node: tape.Node_Index) -> edit.Error {
 	if !kernel.utf8_valid(transmute([]u8)s) || u64(len(s)) > u64(max(u32)) {
-		return edit.refuse(.Unspellable_Value, "invalid UTF-8 or oversized string", node)
+		return edit.refuse(.Unspellable_Value, "invalid UTF-8 or oversized string")
 	}
 	buf: [5]u8 = ---
 	k := encode_str_head(&buf[0], u32(len(s)))
@@ -370,7 +369,7 @@ append_msgpack_str :: proc(dst: ^[dynamic]u8, s: string, node: tape.Node_Index) 
 @(private = "file")
 append_msgpack_bin :: proc(dst: ^[dynamic]u8, raw: []u8, node: tape.Node_Index) -> edit.Error {
 	if u64(len(raw)) > u64(max(u32)) {
-		return edit.refuse(.Unspellable_Value, "oversized binary payload", node)
+		return edit.refuse(.Unspellable_Value, "oversized binary payload")
 	}
 	buf: [5]u8 = ---
 	k := encode_bin_head(&buf[0], u32(len(raw)))
@@ -382,11 +381,11 @@ append_msgpack_bin :: proc(dst: ^[dynamic]u8, raw: []u8, node: tape.Node_Index) 
 @(private = "file")
 append_msgpack_ext :: proc(dst: ^[dynamic]u8, ext_type: i8, raw: []u8, node: tape.Node_Index) -> edit.Error {
 	if u64(len(raw)) > u64(max(u32)) {
-		return edit.refuse(.Unspellable_Value, "oversized ext payload", node)
+		return edit.refuse(.Unspellable_Value, "oversized ext payload")
 	}
 	if ext_type == -1 {
 		if _, _, ok := timestamp_decode(raw); !ok {
-			return edit.refuse(.Fact_No_Place, "MessagePack timestamp ext -1 requires valid 4/8/12-byte payload", node)
+			return edit.refuse(.Fact_No_Place, "MessagePack timestamp ext -1 requires valid 4/8/12-byte payload")
 		}
 	}
 	buf: [6]u8 = ---
@@ -411,13 +410,13 @@ emit_scalar_node :: proc(n: ^edit.Edit_Node, dropped: ^tape.Facts, dst: ^[dynami
 	#partial switch n.val.kind {
 	case .Null, .False, .True:
 		if tagged {
-			return edit.refuse(.Fact_No_Place, "cannot apply MessagePack ext tag to null/boolean", n.base)
+			return edit.refuse(.Fact_No_Place, "cannot apply MessagePack ext tag to null/boolean")
 		}
 		b := u8(0xc0) if n.val.kind == .Null else (u8(0xc2) if n.val.kind == .False else u8(0xc3))
 		append(dst, b) or_return
 	case .Int, .Uint, .Float, .Number_Text:
 		if tagged {
-			return edit.refuse(.Fact_No_Place, "cannot apply MessagePack ext tag to number", n.base)
+			return edit.refuse(.Fact_No_Place, "cannot apply MessagePack ext tag to number")
 		}
 		num: spell.Number
 		#partial switch n.val.kind {
@@ -428,7 +427,7 @@ emit_scalar_node :: proc(n: ^edit.Edit_Node, dropped: ^tape.Facts, dst: ^[dynami
 			ok: bool
 			num, ok = parse_token_number(n.val.text)
 			if !ok {
-				return edit.refuse(.Unspellable_Value, "number cannot be represented in MessagePack", n.base)
+				return edit.refuse(.Unspellable_Value, "number cannot be represented in MessagePack")
 			}
 		}
 		put_compact_number_bytes(dst, num) or_return
@@ -436,20 +435,20 @@ emit_scalar_node :: proc(n: ^edit.Edit_Node, dropped: ^tape.Facts, dst: ^[dynami
 		if tag_mode == .Datetime || (tag_mode == .Ext_Int && ext_type == -1) {
 			sec, nsec, tok := spell.date_time_utc(n.val.text)
 			if !tok {
-				return edit.refuse(.Fact_No_Place, "MessagePack datetime tag requires RFC 3339 date-time string", n.base)
+				return edit.refuse(.Fact_No_Place, "MessagePack datetime tag requires RFC 3339 date-time string")
 			}
 			append_msgpack_timestamp(dst, sec, nsec) or_return
 			return nil
 		}
 		if tag_mode == .Ext_Int {
-			return edit.refuse(.Fact_No_Place, "MessagePack non-timestamp ext tag applies to Bytes values", n.base)
+			return edit.refuse(.Fact_No_Place, "MessagePack non-timestamp ext tag applies to Bytes values")
 		}
 		append_msgpack_str(dst, n.val.text, n.base) or_return
 	case .Bytes:
 		if tag_mode == .Datetime || (tag_mode == .Ext_Int && ext_type == -1) {
 			sec, nsec, tok := timestamp_decode(n.val.raw)
 			if !tok {
-				return edit.refuse(.Fact_No_Place, "MessagePack timestamp requires 4/8/12-byte payload", n.base)
+				return edit.refuse(.Fact_No_Place, "MessagePack timestamp requires 4/8/12-byte payload")
 			}
 			append_msgpack_timestamp(dst, sec, nsec) or_return
 			return nil
@@ -461,7 +460,7 @@ emit_scalar_node :: proc(n: ^edit.Edit_Node, dropped: ^tape.Facts, dst: ^[dynami
 	case .Raw:
 		append(dst, n.val.text) or_return
 	case:
-		return edit.refuse(.Unspellable_Value, "unsupported edit value kind", n.base)
+		return edit.refuse(.Unspellable_Value, "unsupported edit value kind")
 	}
 	return nil
 }
@@ -510,7 +509,7 @@ apply_tag_on_base_leaf :: proc(
 				defer edit.free_tmp_text(tk, allocator)
 				sec, nsec, ok := timestamp_decode(transmute([]u8)tk.text)
 				if !ok {
-					return edit.refuse(.Fact_No_Place, "MessagePack timestamp requires 4/8/12-byte payload", base_idx)
+					return edit.refuse(.Fact_No_Place, "MessagePack timestamp requires 4/8/12-byte payload")
 				}
 				append_msgpack_timestamp(dst, sec, nsec) or_return
 				return nil
@@ -520,15 +519,15 @@ apply_tag_on_base_leaf :: proc(
 				defer edit.free_tmp_text(tk, allocator)
 				sec, nsec, ok := spell.date_time_utc(tk.text)
 				if !ok {
-					return edit.refuse(.Fact_No_Place, "MessagePack timestamp tag requires RFC 3339 date-time string", base_idx)
+					return edit.refuse(.Fact_No_Place, "MessagePack timestamp tag requires RFC 3339 date-time string")
 				}
 				append_msgpack_timestamp(dst, sec, nsec) or_return
 				return nil
 			}
-			return edit.refuse(.Fact_No_Place, "cannot apply MessagePack timestamp tag to this value", base_idx)
+			return edit.refuse(.Fact_No_Place, "cannot apply MessagePack timestamp tag to this value")
 		}
 		if bnode.kind != .Bytes {
-			return edit.refuse(.Fact_No_Place, "MessagePack ext tag applies to Bytes values", base_idx)
+			return edit.refuse(.Fact_No_Place, "MessagePack ext tag applies to Bytes values")
 		}
 		tk := base_bytes_tmp(doc, base_idx, allocator) or_return
 		defer edit.free_tmp_text(tk, allocator)

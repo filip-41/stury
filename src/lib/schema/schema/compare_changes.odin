@@ -8,6 +8,7 @@ import "core:strconv"
 import "core:strings"
 import "stury:lib/base/regex"
 import base_sort "stury:lib/base/sort"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -37,6 +38,7 @@ Walk :: struct {
 	scratch:   runtime.Allocator,
 	steps:         int,
 	truncated:     bool,
+	oom:           bool,
 	has_xml_order: bool,
 	via:           [dynamic]string,
 }
@@ -56,7 +58,7 @@ object_at :: proc "contextless" (d: ^rules.Description, idx: rules.Node_Index) -
 }
 
 @(private)
-changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocator) -> ([]Change, bool) {
+changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocator) -> ([]Change, bool, runtime.Allocator_Error) {
 	w := Walk {
 		old       = old,
 		new       = new,
@@ -77,7 +79,7 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 	}
 	sql_ext_changed(&w)
 	append(&w.ops, Walk_Op{kind = .Visit, x = old.d.root, y = new.d.root})
-	for len(w.ops) > 0 {
+	for len(w.ops) > 0 && !w.oom {
 		op := pop(&w.ops)
 		switch op.kind {
 		case .Push_Step:
@@ -98,19 +100,17 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 				emit(&w, "propertyNames", "set" if a.keys != rules.NONE else "", "set" if b.keys != rules.NONE else "", relation(&w, nodes_or_none(a.keys, w.scratch), nodes_or_none(b.keys, w.scratch)))
 			}
 			ba, bb: [24]u8 = ---, ---
-			if len(a.patterns) + len(b.patterns) > 0 && !same_object(&w.forward, a, b) {
+			if len(a.patterns) + len(b.patterns) > 0 && !same_patterns_eq(&w.forward, a.patterns, b.patterns) {
 				eff: Effect = .Narrows if len(a.patterns) == 0 else (.Widens if len(b.patterns) == 0 else .Unknown)
 				emit_numbers(&w, "patternProperties", strconv.write_int(ba[:], i64(len(a.patterns)), 10), strconv.write_int(bb[:], i64(len(b.patterns)), 10), eff)
 			}
-			if len(a.dependents) + len(b.dependents) > 0 && !same_object(&w.forward, a, b) {
-				a_req, b_req, a_sch, b_sch := 0, 0, 0, 0
-				for d in a.dependents { if d.node != nil { a_sch += 1 } else { a_req += 1 } }
-				for d in b.dependents { if d.node != nil { b_sch += 1 } else { b_req += 1 } }
-				if a_req + b_req > 0 {
+			if len(a.dependents) + len(b.dependents) > 0 {
+				a_req, b_req, a_sch, b_sch, req_diff, sch_diff := compare_dependents(&w.forward, a.dependents, b.dependents)
+				if req_diff {
 					eff: Effect = .Narrows if a_req == 0 else (.Widens if b_req == 0 else .Unknown)
 					emit_numbers(&w, "dependentRequired", strconv.write_int(ba[:], i64(a_req), 10), strconv.write_int(bb[:], i64(b_req), 10), eff)
 				}
-				if a_sch + b_sch > 0 {
+				if sch_diff {
 					eff: Effect = .Narrows if a_sch == 0 else (.Widens if b_sch == 0 else .Unknown)
 					emit_numbers(&w, "dependentSchemas", strconv.write_int(ba[:], i64(a_sch), 10), strconv.write_int(bb[:], i64(b_sch), 10), eff)
 				}
@@ -120,7 +120,33 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 			walk_member_op(&w, op, true)
 		}
 	}
-	return w.out[:], w.truncated || w.forward.exhausted || w.backward.exhausted
+	if w.oom { return nil, false, .Out_Of_Memory }
+	return w.out[:], w.truncated || w.forward.exhausted || w.backward.exhausted, nil
+}
+
+@(private = "file")
+compare_dependents :: proc(p: ^Prover, a, b: []rules.Dependent) -> (a_req, b_req, a_sch, b_sch: int, req_diff, sch_diff: bool) {
+	for d in a { if d.node != nil { a_sch += 1 } else { a_req += 1 } }
+	for d in b { if d.node != nil { b_sch += 1 } else { b_req += 1 } }
+	req_diff = a_req != b_req
+	sch_diff = a_sch != b_sch
+	if !req_diff {
+		for ia, ib := 0, 0; !req_diff; ia, ib = ia + 1, ib + 1 {
+			for ia < len(a) && a[ia].node != nil { ia += 1 }
+			for ib < len(b) && b[ib].node != nil { ib += 1 }
+			if ia >= len(a) || ib >= len(b) { break }
+			req_diff = a[ia].name != b[ib].name || !slice.equal(a[ia].required, b[ib].required)
+		}
+	}
+	if !sch_diff {
+		for ia, ib := 0, 0; !sch_diff; ia, ib = ia + 1, ib + 1 {
+			for ia < len(a) && a[ia].node == nil { ia += 1 }
+			for ib < len(b) && b[ib].node == nil { ib += 1 }
+			if ia >= len(a) || ib >= len(b) { break }
+			sch_diff = a[ia].name != b[ib].name || !slice.equal(a[ia].required, b[ib].required) || !same_node(p, a[ia].node.?, b[ib].node.?)
+		}
+	}
+	return
 }
 
 @(private = "file")
@@ -136,28 +162,24 @@ walk_member_op :: proc(w: ^Walk, op: Walk_Op, is_attr: bool) {
 			emit(w, "required", "required" if m.required else "optional", "required" if n.required else "optional", .Narrows if n.required else .Widens)
 		}
 		pop(&w.path)
-		append(&w.ops, Walk_Op{kind = .Pop_Step, step = st})
-		append(&w.ops, Walk_Op{kind = .Visit, x = m.node, y = n.node})
-		append(&w.ops, Walk_Op{kind = .Push_Step, step = st})
-	case .Object_Removed, .Attr_Removed:
-		m := a.members[op.idx]
+		mark := len(w.ops)
+		queue_step(w, st, m.node, n.node)
+		slice.reverse(w.ops[mark:])
+	case .Object_Removed, .Attr_Removed, .Object_Added, .Attr_Added:
+		added := op.kind == .Object_Added || op.kind == .Attr_Added
+		m := b.members[op.idx] if added else a.members[op.idx]
 		st := tape.Name(strings.concatenate({"@", m.name}, w.scratch) if is_attr else m.name)
 		append(&w.path, st)
 		if !m.only_required {
-			effect := relation(w, nodes_or_none(m.node, w.scratch), nodes_or_none(b.additional, w.scratch)) if len(b.patterns) == 0 else Effect.Unknown
-			emit(w, kw, "defined", "", effect)
+			other_obj := a if added else b
+			lhs, rhs := other_obj.additional, m.node
+			if !added { lhs, rhs = m.node, other_obj.additional }
+			effect := relation(w, nodes_or_none(lhs, w.scratch), nodes_or_none(rhs, w.scratch)) if len(other_obj.patterns) == 0 else Effect.Unknown
+			emit(w, kw, "" if added else "defined", "defined" if added else "", effect)
 		}
-		if m.required { emit(w, "required", "required", "", .Widens) }
-		pop(&w.path)
-	case .Object_Added, .Attr_Added:
-		n := b.members[op.idx]
-		st := tape.Name(strings.concatenate({"@", n.name}, w.scratch) if is_attr else n.name)
-		append(&w.path, st)
-		if !n.only_required {
-			effect := relation(w, nodes_or_none(a.additional, w.scratch), nodes_or_none(n.node, w.scratch)) if len(a.patterns) == 0 else Effect.Unknown
-			emit(w, kw, "", "defined", effect)
+		if m.required {
+			emit(w, "required", "" if added else "required", "required" if added else "", .Narrows if added else .Widens)
 		}
-		if n.required { emit(w, "required", "", "required", .Narrows) }
 		pop(&w.path)
 	}
 }
@@ -209,18 +231,30 @@ sql_group_texts :: proc(w: ^Walk, groups: [][]string) -> []string {
 }
 
 @(private = "file")
-sql_sorted_join :: proc(w: ^Walk, texts: []string) -> string {
-	if len(texts) == 0 { return "" }
+sql_sorted_unique :: proc(w: ^Walk, texts: []string) -> []string {
+	if len(texts) == 0 { return nil }
 	sorted, _ := slice.clone(texts, w.scratch)
 	base_sort.ordered(sorted)
-	n := 0
-	for s in sorted {
-		if n == 0 || s != sorted[n - 1] {
-			sorted[n] = s
-			n += 1
-		}
+	return slice.unique(sorted)
+}
+
+@(private = "file", rodata)
+SQL_CMP_SYM := [rules.Sql_Cmp_Op]string {
+	.Eq  = " = ",
+	.Neq = " != ",
+	.Lt  = " < ",
+	.Lte = " <= ",
+	.Gt  = " > ",
+	.Gte = " >= ",
+}
+
+@(private = "file")
+sql_check_texts :: proc(w: ^Walk, checks: []rules.Sql_Check) -> []string {
+	parts := make([dynamic]string, w.scratch)
+	for c in checks {
+		append(&parts, strings.concatenate({sql_fold_ident(c.lhs, w.scratch), SQL_CMP_SYM[c.op], sql_fold_ident(c.rhs, w.scratch)}, w.scratch))
 	}
-	return strings.join(sorted[:n], ";", w.scratch)
+	return parts[:]
 }
 
 @(private = "file")
@@ -249,91 +283,92 @@ sql_key_effect :: proc(old_empty, new_empty: bool) -> Effect {
 }
 
 @(private = "file")
-sql_texts_subset :: proc "contextless" (a, b: []string) -> bool {
+sql_sorted_subset :: proc "contextless" (a, b: []string) -> bool {
+	j := 0
 	for x in a {
-		found := false
-		for y in b {
-			if x == y {
-				found = true
-				break
-			}
-		}
-		if !found { return false }
+		for j < len(b) && b[j] < x { j += 1 }
+		if j == len(b) || b[j] != x { return false }
 	}
 	return true
 }
 
-// The effect of a key-group set change, by set inclusion (group order and
-// identifier case already folded away in the texts): a pure addition of
-// groups only narrows the datasets the table takes, a pure removal only
-// widens them, and incomparable sets do both. This monotonicity is what
-// lets `compare` keep the provable direction at `Yes`; see there.
+// The effect of a key/check-group set change, by set inclusion (group order and
+// identifier case already folded away in the sorted unique texts).
 @(private = "file")
-sql_set_effect :: proc(old_texts, new_texts: []string) -> Effect {
-	if sql_texts_subset(old_texts, new_texts) {
-		return .Narrows
-	}
-	if sql_texts_subset(new_texts, old_texts) {
-		return .Widens
-	}
+sql_set_effect :: proc "contextless" (old_sorted, new_sorted: []string) -> Effect {
+	if sql_sorted_subset(old_sorted, new_sorted) { return .Narrows }
+	if sql_sorted_subset(new_sorted, old_sorted) { return .Widens }
 	return .Both
 }
 
-// Primary-key, UNIQUE, and foreign-key changes between two SQL DDL tables.
-// A single row's validity carries only the required-ness these imply, so
-// the walk alone would call a key-only change "no change"; report it here
-// once, at the root. Constraint names are not part of the text.
+@(private = "file")
+emit_sql_group_diff :: proc(w: ^Walk, keyword: string, old_texts, new_texts: []string) {
+	old_s := sql_sorted_unique(w, old_texts)
+	new_s := sql_sorted_unique(w, new_texts)
+	old_j := strings.join(old_s, ";", w.scratch) if len(old_s) > 0 else ""
+	new_j := strings.join(new_s, ";", w.scratch) if len(new_s) > 0 else ""
+	if old_j != new_j {
+		emit(w, keyword, old_j, new_j, sql_set_effect(old_s, new_s))
+	}
+}
+
+// Primary-key, UNIQUE, foreign-key, and CHECK changes between two SQL DDL tables.
 @(private = "file")
 sql_ext_changed :: proc(w: ^Walk) {
 	old_ext, old_sql := desc_sql_ext(w.old.d)
 	new_ext, new_sql := desc_sql_ext(w.new.d)
 	if !old_sql && !new_sql { return }
-	old_pk := strings.join(old_ext.primary_key, ",", w.scratch) if len(old_ext.primary_key) > 0 else ""
-	new_pk := strings.join(new_ext.primary_key, ",", w.scratch) if len(new_ext.primary_key) > 0 else ""
-	if sql_cols_text(w, old_ext.primary_key) != sql_cols_text(w, new_ext.primary_key) {
+	old_pk := sql_cols_text(w, old_ext.primary_key)
+	new_pk := sql_cols_text(w, new_ext.primary_key)
+	if old_pk != new_pk {
 		emit(w, "primaryKey", old_pk, new_pk, sql_key_effect(old_pk == "", new_pk == ""))
 	}
-	old_uq_texts := sql_group_texts(w, old_ext.unique_columns)
-	new_uq_texts := sql_group_texts(w, new_ext.unique_columns)
-	old_uq := sql_sorted_join(w, old_uq_texts)
-	new_uq := sql_sorted_join(w, new_uq_texts)
-	if old_uq != new_uq {
-		emit(w, "uniqueKeys", old_uq, new_uq, sql_set_effect(old_uq_texts, new_uq_texts))
-	}
-	old_fk_texts := sql_fk_texts(w, old_ext.foreign_keys)
-	new_fk_texts := sql_fk_texts(w, new_ext.foreign_keys)
-	old_fk := sql_sorted_join(w, old_fk_texts)
-	new_fk := sql_sorted_join(w, new_fk_texts)
-	if old_fk != new_fk {
-		emit(w, "foreignKey", old_fk, new_fk, sql_set_effect(old_fk_texts, new_fk_texts))
+	emit_sql_group_diff(w, "uniqueKeys", sql_group_texts(w, old_ext.unique_columns), sql_group_texts(w, new_ext.unique_columns))
+	emit_sql_group_diff(w, "foreignKey", sql_fk_texts(w, old_ext.foreign_keys), sql_fk_texts(w, new_ext.foreign_keys))
+	emit_sql_group_diff(w, "checks", sql_check_texts(w, old_ext.checks), sql_check_texts(w, new_ext.checks))
+	if old_ext.uncompiled_checks != new_ext.uncompiled_checks {
+		ba, bb: [24]u8 = ---, ---
+		emit(w, "checks", strconv.write_int(ba[:], i64(old_ext.uncompiled_checks), 10), strconv.write_int(bb[:], i64(new_ext.uncompiled_checks), 10), .Unknown)
 	}
 }
 
 @(private = "file")
+clone_opt_str :: proc(w: ^Walk, s: string) -> string {
+	if s == "" { return "" }
+	cp, err := strings.clone(s, w.allocator)
+	if err != nil { w.oom = true }
+	return cp
+}
+
+@(private = "file")
 emit :: proc(w: ^Walk, keyword, old, new: string, effect: Effect) {
-	ov: Maybe(rules.Value) = rules.Value(strings.clone(old, w.allocator)) if old != "" else nil
-	nv: Maybe(rules.Value) = rules.Value(strings.clone(new, w.allocator)) if new != "" else nil
+	ov: Maybe(rules.Value) = rules.Value(clone_opt_str(w, old)) if old != "" else nil
+	nv: Maybe(rules.Value) = rules.Value(clone_opt_str(w, new)) if new != "" else nil
 	emit_values(w, keyword, ov, nv, effect)
 }
 
 @(private = "file")
 emit_numbers :: proc(w: ^Walk, keyword, old, new: string, effect: Effect) {
-	ov: Maybe(rules.Value) = rules.Value(rules.Number_Text{text = strings.clone(old, w.allocator)}) if old != "" else nil
-	nv: Maybe(rules.Value) = rules.Value(rules.Number_Text{text = strings.clone(new, w.allocator)}) if new != "" else nil
+	ov: Maybe(rules.Value) = rules.Value(rules.Number_Text{text = clone_opt_str(w, old)}) if old != "" else nil
+	nv: Maybe(rules.Value) = rules.Value(rules.Number_Text{text = clone_opt_str(w, new)}) if new != "" else nil
 	emit_values(w, keyword, ov, nv, effect)
 }
 
 // Inside a `oneOf` arm a change can widen one arm and so refuse what two arms took, so its effect is unknown.
 @(private = "file")
 emit_values :: proc(w: ^Walk, keyword: string, old, new: Maybe(rules.Value), effect: Effect) {
+	if w.oom { return }
 	told := Effect.Unknown if w.forward.exhausted || w.backward.exhausted || slice.contains(w.via[:], "oneOf") else effect
 	named := keyword
 	if len(w.via) > 0 {
 		named = strings.join({strings.join(w.via[:], "/", w.scratch), keyword}, "/", w.scratch)
 	}
-	path_cp, _ := tape.clone_steps(w.path[:], w.allocator)
-	if _, err := append(&w.out, Change{path = path_cp, keyword = strings.clone(named, w.allocator), old = old, new = new, effect = told}); err != nil {
-		w.truncated = true
+	path_cp, perr := tape.clone_steps(w.path[:], w.allocator)
+	if perr != nil { w.oom = true; return }
+	kw_cp, kerr := strings.clone(named, w.allocator)
+	if kerr != nil { w.oom = true; return }
+	if _, err := append(&w.out, Change{path = path_cp, keyword = kw_cp, old = old, new = new, effect = told}); err != nil {
+		w.oom = true
 	}
 }
 
@@ -383,6 +418,24 @@ visit_nodes :: proc(w: ^Walk, x, y: rules.Node_Index) {
 	a, b := &w.old.d.nodes[x], &w.new.d.nodes[y]
 	kinds_changed(w, a, b)
 	rules_changed(w, a.rules, b.rules)
+	if a.xsd_calendar != b.xsd_calendar {
+		emit_values(w, "format", rules.Value(a.xsd_calendar), rules.Value(b.xsd_calendar), .Narrows if b.xsd_calendar else .Widens)
+	}
+	if a.xsd_decimal != b.xsd_decimal {
+		emit_values(w, "type", rules.Value(a.xsd_decimal), rules.Value(b.xsd_decimal), .Narrows if b.xsd_decimal else .Widens)
+	}
+	if a.xsd_nillable != b.xsd_nillable {
+		emit_values(w, "nillable", rules.Value(a.xsd_nillable), rules.Value(b.xsd_nillable), .Widens if b.xsd_nillable else .Narrows)
+	}
+	if a.xml_id_role != b.xml_id_role {
+		emit(w, "idRole", "set" if a.xml_id_role != .None else "", "set" if b.xml_id_role != .None else "", .Unknown)
+	}
+	if a.xsd_type_flags != b.xsd_type_flags {
+		emit(w, "typeFlags", "set" if a.xsd_type_flags != {} else "", "set" if b.xsd_type_flags != {} else "", .Unknown)
+	}
+	if a.xsd_builtin != b.xsd_builtin {
+		emit(w, "builtin", "set" if a.xsd_builtin != 0 else "", "set" if b.xsd_builtin != 0 else "", .Unknown)
+	}
 	enum_changed(w, a, b)
 
 	mark := len(w.ops)
@@ -421,9 +474,9 @@ kinds_changed :: proc(w: ^Walk, a, b: ^rules.Node) {
 		return
 	}
 	effect := Effect.Both
-	if ka < kb || (ka == kb && a.integer_spelled && !b.integer_spelled) {
+	if (ka < kb && !(b.integer_spelled && !a.integer_spelled && .Integer in ka)) || (ka == kb && a.integer_spelled && !b.integer_spelled) {
 		effect = .Widens
-	} else if kb < ka || (ka == kb && b.integer_spelled && !a.integer_spelled) {
+	} else if (kb < ka && !(a.integer_spelled && !b.integer_spelled && .Integer in kb)) || (ka == kb && b.integer_spelled && !a.integer_spelled) {
 		effect = .Narrows
 	}
 	emit(w, "type", kinds_text(a.kinds & mask, w.scratch), kinds_text(b.kinds & mask, w.scratch), effect)
@@ -483,23 +536,33 @@ text_changed :: proc(w: ^Walk, keyword, x, y: string, asserts := true) {
 rules_changed :: proc(w: ^Walk, x, y: rules.Rules) {
 	bound_changed(w, "minimum", "exclusiveMinimum", x.minimum, y.minimum, x.exclusive_minimum, y.exclusive_minimum, true)
 	bound_changed(w, "maximum", "exclusiveMaximum", x.maximum, y.maximum, x.exclusive_maximum, y.exclusive_maximum, false)
-	if x.multiple_of != y.multiple_of && !(x.multiple_of != "" && y.multiple_of != "" && rules.decimal_compare(rules.decimal_of(x.multiple_of), rules.decimal_of(y.multiple_of)) == 0) {
-		effect := Effect.Unknown
-		if x.multiple_of == "" {
-			effect = .Narrows
-		} else if y.multiple_of == "" {
-			effect = .Widens
-		} else if m, exact := rules.decimal_multiple_of(rules.decimal_of(y.multiple_of), rules.decimal_of(x.multiple_of)); exact && m {
-			effect = .Narrows
-		} else if m2, exact2 := rules.decimal_multiple_of(rules.decimal_of(x.multiple_of), rules.decimal_of(y.multiple_of)); exact2 && m2 {
-			effect = .Widens
+	if x.multiple_of != y.multiple_of {
+		mx, mx_ok := spell.decimal_parse(x.multiple_of)
+		my, my_ok := spell.decimal_parse(y.multiple_of)
+		if !(x.multiple_of != "" && y.multiple_of != "" && mx_ok && my_ok && spell.decimal_compare(mx, my) == 0) {
+			effect := Effect.Unknown
+			if x.multiple_of == "" {
+				effect = .Narrows
+			} else if y.multiple_of == "" {
+				effect = .Widens
+			} else if mx_ok && my_ok {
+				if m, exact := spell.decimal_multiple_of(my, mx); exact && m {
+					effect = .Narrows
+				} else if m2, exact2 := spell.decimal_multiple_of(mx, my); exact2 && m2 {
+					effect = .Widens
+				}
+			}
+			emit_numbers(w, "multipleOf", x.multiple_of, y.multiple_of, effect)
 		}
-		emit_numbers(w, "multipleOf", x.multiple_of, y.multiple_of, effect)
 	}
 	count_changed(w, "minLength", x.min_length, y.min_length)
 	limit_changed(w, "maxLength", x.max_length, y.max_length)
 	text_changed(w, "pattern", x.pattern, y.pattern)
-	text_changed(w, "format", x.format, y.format, x.assert_format || y.assert_format)
+	if x.format != "" && x.format == y.format && x.assert_format != y.assert_format {
+		emit(w, "format", x.format, y.format, .Narrows if y.assert_format else .Widens)
+	} else {
+		text_changed(w, "format", x.format, y.format, x.assert_format || y.assert_format)
+	}
 	count_changed(w, "minItems", x.min_items, y.min_items)
 	limit_changed(w, "maxItems", x.max_items, y.max_items)
 	count_changed(w, "minProperties", x.min_members, y.min_members)
@@ -527,11 +590,14 @@ enum_changed :: proc(w: ^Walk, a, b: ^rules.Node) {
 	x, y := a.const_of, b.const_of
 	same := false
 	if x != nil && y != nil {
-		eq, err := rules.value_equal(x.?, y.?, .Last, w.scratch)
+		eq, err := rules.value_equal(x, y, .Last, w.scratch)
 		same = err == nil && eq
 	}
 	if (x == nil) != (y == nil) || (x != nil && !same) {
-		emit_values(w, "const", x, y, .Both if x != nil && y != nil else (.Narrows if y != nil else .Widens))
+		ox, oy: Maybe(rules.Value)
+		if x != nil { ox = x }
+		if y != nil { oy = y }
+		emit_values(w, "const", ox, oy, .Both if x != nil && y != nil else (.Narrows if y != nil else .Widens))
 	}
 }
 
@@ -547,11 +613,11 @@ value_index :: proc(vs: []rules.Value, scratch: runtime.Allocator) -> (index: ma
 // Adds `v` to `index`, or says an equal value is there already.
 @(private = "file")
 index_add :: proc(index: ^map[u64][dynamic]rules.Value, v: rules.Value, scratch: runtime.Allocator) -> bool {
-	if has_value(index^, v, scratch) {
-		return false
-	}
 	h, _ := rules.value_hash(v, .Last, scratch)
 	same := index[h]
+	for x in same {
+		if eq, err := rules.value_equal(x, v, .Last, scratch); err == nil && eq { return false }
+	}
 	if same == nil { same = make([dynamic]rules.Value, scratch) }
 	append(&same, v)
 	index[h] = same
@@ -622,13 +688,15 @@ array_changed :: proc(w: ^Walk, x, y: i32) {
 	if (a.contains == nil) != (b.contains == nil) {
 		emit(w, "contains", "" if a.contains == nil else "set", "" if b.contains == nil else "set", .Narrows if a.contains == nil else .Widens)
 	} else if a.contains != nil {
+		if a.evaluates_contains != b.evaluates_contains {
+			emit_values(w, "evaluatesContains", rules.Value(a.evaluates_contains), rules.Value(b.evaluates_contains), .Unknown)
+		}
 		queue_step(w, tape.All{}, a.contains.?, b.contains.?, "contains")
 	}
 	count_changed(w, "minContains", a.min_contains.? or_else 1, b.min_contains.? or_else 1)
 	limit_changed(w, "maxContains", a.max_contains, b.max_contains)
-	// SQL DDL keys are reported in full by `sql_ext_changed`; the count-only
-	// line below would only repeat it for array-of-rows tables.
-	if len(a.keys) + len(b.keys) > 0 && !desc_has_sql_ext(w.old.d) && !desc_has_sql_ext(w.new.d) {
+	// SQL DDL keys are reported in full by `sql_ext_changed`; only skip when both sides carry `Sql_Table_Ext`.
+	if len(a.keys) + len(b.keys) > 0 && !(desc_has_sql_ext(w.old.d) && desc_has_sql_ext(w.new.d)) {
 		same_keys := len(a.keys) == len(b.keys)
 		if same_keys {
 			for ka, i in a.keys {
@@ -651,8 +719,9 @@ array_changed :: proc(w: ^Walk, x, y: i32) {
 queue_object_members :: proc(w: ^Walk, x, y: i32, is_attr: bool) {
 	a := &w.old.d.objects[x] if x >= 0 else &EMPTY_OBJECT
 	b := &w.new.d.objects[y] if y >= 0 else &EMPTY_OBJECT
-	in_a := member_names(a.members, w.scratch)
-	in_b := member_names(b.members, w.scratch)
+	in_a, aerr := member_names(a.members, w.scratch)
+	in_b, berr := member_names(b.members, w.scratch)
+	if aerr != nil || berr != nil { w.oom = true; return }
 	shared_k: Walk_Op_Kind = .Attr_Shared if is_attr else .Object_Shared
 	rem_k: Walk_Op_Kind = .Attr_Removed if is_attr else .Object_Removed
 	add_k: Walk_Op_Kind = .Attr_Added if is_attr else .Object_Added

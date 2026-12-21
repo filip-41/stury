@@ -112,7 +112,7 @@ escape_from :: #force_inline proc "contextless" (s: []u8, i: int, past_ascii: u6
 	// Eight bytes at a time while none needs an escape. A byte past 0x7F never flags unless `past_ascii` says so, and the
 	// lowest flagged byte is a byte below 0x20, a quote or a backslash, as a borrow only flags bytes above a true one.
 	for i + 8 <= len(s) {
-		v := u64(intrinsics.unaligned_load((^u64le)(raw_data(s[i:]))))
+		v := kernel.load8(raw_data(s[i:]))
 		ONES :: u64(0x0101010101010101)
 		quote := v ~ (ONES * '"')
 		slash := v ~ (ONES * '\\')
@@ -395,11 +395,11 @@ when !NO_SIMD && ODIN_ENDIAN == .Little {
 		low, high := JSON_PAD_WORD, JSON_PAD_WORD
 		switch {
 		case n > 8:
-			low = u64(intrinsics.unaligned_load((^u64le)(src)))
-			last := u64(intrinsics.unaligned_load((^u64le)(src[n - 8:])))
+			low = kernel.load8(src)
+			last := kernel.load8(src[n - 8:])
 			high = last >> (8 * u64(16 - n)) | JSON_PAD_WORD << (8 * u64(n - 8))
 		case n == 8:
-			low = u64(intrinsics.unaligned_load((^u64le)(src)))
+			low = kernel.load8(src)
 		case n >= 4:
 			first := u64(intrinsics.unaligned_load((^u32le)(src)))
 			last := u64(intrinsics.unaligned_load((^u32le)(src[n - 4:])))
@@ -505,7 +505,7 @@ put_ascii_body :: proc(out: ^write.Out, s: string) #no_bounds_check {
 put_ascii_span :: proc(out: ^write.Out, s: []u8, $UNESCAPE_LS: bool) #no_bounds_check {
 	run, i := 0, 0
 	for i < len(s) && out.err == nil {
-		for i + 8 <= len(s) && u64(intrinsics.unaligned_load((^u64le)(raw_data(s[i:])))) & ASCII_BYTES == 0 {
+		for i + 8 <= len(s) && kernel.load8(raw_data(s[i:])) & ASCII_BYTES == 0 {
 			i += 8
 		}
 		for i < len(s) && s[i] < 0x80 {

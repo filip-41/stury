@@ -24,6 +24,7 @@ Step :: struct {
 	cell:  bool,            // table row cell whose key is stored in `Tree.cell`
 }
 
+@(private = "file")
 FRAME_ROOM :: 64
 #assert(FRAME_ROOM > 0, "the stack doubles as it grows")
 
@@ -81,7 +82,6 @@ Tree :: struct {
 	cell:          tape.Token,
 	row:           tape.Children,
 	utf16_sort:    bool, // with `sort_keys`, order decoded keys by UTF-16 code units (RFC 8785)
-	non_finite:    bool, // allow non-finite floats in JSON output (`--non-finite`)
 }
 
 when size_of(int) == 8 {
@@ -135,13 +135,12 @@ tree_start :: proc(w: ^Tree, doc: ^tape.Document, opts: Options, holds: tape.Fac
 	w.in_row, w.scratch, w.err = false, nil, nil
 	w.sort_keys, w.length_first, w.no_dups = opts.sort_keys || opts.jcs, false, opts.jcs
 	w.utf16_sort = opts.jcs
-	w.non_finite = opts.non_finite && !opts.jcs
 	w.pairs = {}
 	w.pairs.allocator = allocator
 	w.key_buf = {}
 	w.key_buf.allocator = allocator
 	if opts.node != tape.ROOT {
-		w.fact = facts_from(doc.facts, opts.node, 0)
+		w.fact = tape.facts_from(doc.facts, opts.node)
 		// A subtree drops only fact kinds present within its own node range.
 		seen: tape.Facts
 		for k := w.fact; k < len(doc.facts) && doc.facts[k].node < w.end; k += 1 {
@@ -249,7 +248,7 @@ tree_is_last :: #force_inline proc "contextless" (w: ^Tree, step: Step) -> bool 
 @(require_results)
 holds_text :: proc(w: ^Tree, at: tape.Node_Index, markup: bool) -> bool {
 	if keys, is_row := tape.row_table_keys(w.doc, at); is_row {
-		cells := min(int(w.nodes[at].n) - 1, len(keys))
+		cells := min(max(int(w.nodes[at].n) - 1, 0), len(keys))
 		for k in keys[:cells] {
 			if k.spelling & tape.SPELLING_DECODE == 0 && int(k.n) != len(tape.TEXT_KEY) {
 				continue
@@ -474,7 +473,7 @@ node_facts :: #force_inline proc "contextless" (w: ^Tree, at: tape.Node_Index) -
 	n := len(facts)
 	f := w.fact
 	if intrinsics.expect(w.sort_keys, false) {
-		f = facts_from(facts, at, f)
+		f = tape.facts_from(facts, at)
 	} else if f < n && facts[f].node < at {
 		dropped := w.dropped
 		holds := w.holds
@@ -492,54 +491,18 @@ node_facts :: #force_inline proc "contextless" (w: ^Tree, at: tape.Node_Index) -
 	return lo
 }
 
-// Exponential search from `near` for the first fact with `node >= at`. Invariant: `facts` sorted by `node` and `near >= 0`.
-@(private = "file", cold, require_results)
-facts_from :: #force_no_inline proc "contextless" (facts: []tape.Fact, at: tape.Node_Index, near: int) -> int #no_bounds_check {
-	f := min(near, len(facts))
-	lo, hi := f, f
-	step := 1
-	if f < len(facts) && facts[f].node < at {
-		lo = f + 1
-		hi = lo
-		for hi < len(facts) && facts[hi].node < at {
-			lo = hi + 1
-			if step >= len(facts) - lo {
-				hi = len(facts)
-				break
-			}
-			hi = lo + step
-			step = step * 2 if step <= max(int) / 2 else max(int)
-		}
-		hi = min(hi, len(facts))
-	} else {
-		for lo > 0 && facts[lo - 1].node >= at {
-			hi = lo - 1
-			if step >= hi {
-				lo = 0
-				break
-			}
-			lo = hi - step
-			step = step * 2 if step <= max(int) / 2 else max(int)
-		}
-	}
-	for lo < hi {
-		mid := lo + (hi - lo) >> 1
-		if facts[mid].node < at {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return lo
+@(private, cold)
+halt_walk :: proc "contextless" (w: ^Tree, err: Error) -> bool {
+	w.err = err
+	w.i, w.depth = w.end, 0
+	return false
 }
 
 @(private = "file", cold)
 open_row :: #force_no_inline proc(w: ^Tree, at: tape.Node_Index) -> bool {
 	c, p, err := tape.children(w.reader, at, w.allocator, .Group)
 	if err != nil {
-		w.err = err
-		w.i, w.depth = w.end, 0
-		return false
+		return halt_walk(w, err)
 	}
 	if p == .Found && c.keys_n != 0 {
 		w.row, w.in_row = c, true

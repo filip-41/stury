@@ -17,7 +17,6 @@ Builder_Checkpoint :: struct {
 }
 
 // Boundary between the speculative body and the prefix emitted after it.
-@(private)
 Builder_Mid :: struct {
 	node:   tape.Node_Index,
 	facts:  int,
@@ -62,19 +61,16 @@ builder_splice_commit :: proc(h: ^Builder, s: hook.Regs, cp: Builder_Checkpoint,
 	prefix_len := nodes_to - mid.node
 	body_len := mid.node - cp.node
 
-	restore_closed :: #force_inline proc "contextless" (mid: Builder_Mid, cp: Builder_Checkpoint, prefix_len, nodes_to: tape.Node_Index) -> tape.Node_Index {
-		if mid.closed != tape.NO_NODE && mid.closed >= cp.node && mid.closed < mid.node {
-			shifted := mid.closed + prefix_len
-			if shifted < nodes_to {
-				return shifted
+	restore_closed :: #force_inline proc "contextless" (mid: Builder_Mid, cp: Builder_Checkpoint, prefix_len: tape.Node_Index) -> tape.Node_Index {
+		if mid.closed != tape.NO_NODE {
+			if mid.closed >= cp.node && mid.closed < mid.node {
+				return mid.closed + prefix_len
+			}
+			if prefix_len == 0 && mid.closed < cp.node {
+				return mid.closed
 			}
 		}
 		return tape.NO_NODE
-	}
-
-	if prefix_len == 0 && facts_to == mid.facts {
-		h.closed = restore_closed(mid, cp, 0, nodes_to)
-		return {lo = cp.node, mid = mid.node, hi = nodes_to, prefix_len = 0, body_len = body_len}
 	}
 
 	if prefix_len > 0 && body_len > 0 {
@@ -82,9 +78,11 @@ builder_splice_commit :: proc(h: ^Builder, s: hook.Regs, cp: Builder_Checkpoint,
 	}
 
 	if facts_to > cp.facts {
-		for &f in h.doc.facts[cp.facts:mid.facts] {
-			if f.node >= cp.node && f.node < mid.node {
-				f.node += prefix_len
+		if prefix_len > 0 {
+			for &f in h.doc.facts[cp.facts:mid.facts] {
+				if f.node >= cp.node && f.node <= mid.node {
+					f.node += prefix_len
+				}
 			}
 		}
 		for &f in h.doc.facts[mid.facts:facts_to] {
@@ -111,23 +109,6 @@ builder_splice_commit :: proc(h: ^Builder, s: hook.Regs, cp: Builder_Checkpoint,
 		}
 	}
 
-	h.closed = restore_closed(mid, cp, prefix_len, nodes_to)
+	h.closed = restore_closed(mid, cp, prefix_len)
 	return {lo = cp.node, mid = mid.node, hi = nodes_to, prefix_len = prefix_len, body_len = body_len}
-}
-
-// Returns the byte offset `lo` of the `nth` (1-based) `.Object` node in `h.doc.nodes[from:to]`.
-builder_nth_object_lo :: proc "contextless" (h: ^Builder, from, to: tape.Node_Index, nth: u64) -> (lo: u64, ok: bool) {
-	if nth == 0 {
-		return 0, false
-	}
-	rem := nth
-	for n in h.doc.nodes[from:to] {
-		if n.kind == .Object {
-			rem -= 1
-			if rem == 0 {
-				return n.lo, true
-			}
-		}
-	}
-	return 0, false
 }

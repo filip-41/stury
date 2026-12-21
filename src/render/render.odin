@@ -669,5 +669,5 @@ sort_spans :: proc(items: []$T, buf: []u8) #no_bounds_check {
 		return string(bp[sa.lo:][:sa.n]) < string(bp[sb.lo:][:sb.n])
 	}
 	b := buf
-	base_sort.stable_by_with_data(items, less, &b)
+	base_sort.by_with_data(items, less, &b, stable = true)
 }

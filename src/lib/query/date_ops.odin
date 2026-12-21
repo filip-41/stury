@@ -17,53 +17,19 @@ Temporal_Key :: struct {
 }
 
 @(private = "file")
-temporal_digits2 :: proc "contextless" (a, b: u8) -> (int, bool) {
-	da := u32(a) - '0'
-	db := u32(b) - '0'
-	return int(da * 10 + db), da < 10 && db < 10
-}
-
-@(private = "file")
 parse_local_time_key :: proc "contextless" (s: string) -> (sec: i64, nsec: u32, ok: bool) {
-	if len(s) < 5 || s[2] != ':' {
-		return 0, 0, false
-	}
-	h, hok := temporal_digits2(s[0], s[1])
-	mi, mok := temporal_digits2(s[3], s[4])
-	if !hok || !mok || h > 23 || mi > 59 {
-		return 0, 0, false
-	}
-	if len(s) == 5 {
+	if len(s) == 5 && s[2] == ':' {
+		h, hok := spell.digits2(s[0], s[1])
+		mi, mok := spell.digits2(s[3], s[4])
+		if !hok || !mok || h > 23 || mi > 59 { return 0, 0, false }
 		return i64(h * 3600 + mi * 60), 0, true
 	}
-	if len(s) < 8 || s[5] != ':' {
+	if len(s) < 8 || s[len(s) - 1] == 'Z' || s[len(s) - 1] == 'z' {
 		return 0, 0, false
 	}
-	se, sok := temporal_digits2(s[6], s[7])
-	if !sok || se > 59 {
-		return 0, 0, false
-	}
-	if len(s) > 8 {
-		if s[8] != '.' || len(s) == 9 {
-			return 0, 0, false
-		}
-		digits := 0
-		for i := 9; i < len(s); i += 1 {
-			c := s[i]
-			if c < '0' || c > '9' {
-				return 0, 0, false
-			}
-			if digits < 9 {
-				nsec = nsec * 10 + u32(c - '0')
-				digits += 1
-			}
-		}
-		for digits < 9 {
-			nsec *= 10
-			digits += 1
-		}
-	}
-	return i64(h * 3600 + mi * 60 + se), nsec, true
+	val, _, tok := spell.parse_time_of_day(s, 9)
+	if !tok { return 0, 0, false }
+	return val / 1_000_000_000, u32(val % 1_000_000_000), true
 }
 
 // Parses temporal text `s` into its canonical key for `dk`: RFC 3339 offset date-times normalize to UTC,
@@ -95,26 +61,20 @@ parse_temporal_key :: proc "contextless" (s: string, dk: tape.Date_Kind) -> (key
 		if !tok {
 			return {}, false
 		}
-		buf: [20]u8
-		copy(buf[:10], date_s)
-		copy(buf[10:], "T00:00:00Z")
-		day_sec, _, dok := spell.date_time_utc(string(buf[:]))
+		d, dok := spell.parse_date_days(date_s)
 		if !dok {
 			return {}, false
 		}
-		return Temporal_Key{kind = .Local_Datetime, sec = day_sec + time_sec, nsec = nsec}, true
+		return Temporal_Key{kind = .Local_Datetime, sec = d * 86400 + time_sec, nsec = nsec}, true
 	case .Local_Date:
-		if !spell.is_full_date(s) {
+		if len(s) != 10 {
 			return {}, false
 		}
-		buf: [20]u8
-		copy(buf[:10], s)
-		copy(buf[10:], "T00:00:00Z")
-		sec, _, tok := spell.date_time_utc(string(buf[:]))
-		if !tok {
+		d, dok := spell.parse_date_days(s)
+		if !dok {
 			return {}, false
 		}
-		return Temporal_Key{kind = .Local_Date, sec = sec, nsec = 0}, true
+		return Temporal_Key{kind = .Local_Date, sec = d * 86400, nsec = 0}, true
 	case .Local_Time:
 		sec, nsec, tok := parse_local_time_key(s)
 		if !tok {
@@ -159,26 +119,17 @@ temporal_hash :: proc "contextless" (k: Temporal_Key) -> u64 {
 // `YYYY-MM-DD[T| ]HH:MM:SS[.frac]` into Unix epoch seconds.
 parse_iso8601_utc_sec :: proc "contextless" (s: string) -> (sec: i64, ok: bool) {
 	if len(s) == 10 {
-		buf: [20]u8
-		copy(buf[:10], s)
-		copy(buf[10:], "T00:00:00Z")
-		if u_sec, _, uok := spell.date_time_utc(string(buf[:])); uok {
-			return u_sec, true
+		if d, dok := spell.parse_date_days(s); dok {
+			return d * 86400, true
 		}
 		return 0, false
 	}
 	if u_sec, _, uok := spell.date_time_utc(s); uok {
 		return u_sec, true
 	}
-	if len(s) >= 19 && len(s) < 39 {
-		last := s[len(s) - 1]
-		if last >= '0' && last <= '9' {
-			buf: [40]u8
-			copy(buf[:len(s)], s)
-			buf[len(s)] = 'Z'
-			if u_sec, _, uok := spell.date_time_utc(string(buf[:len(s) + 1])); uok {
-				return u_sec, true
-			}
+	if len(s) >= 19 && s[4] == '-' && s[7] == '-' && (s[10] == 'T' || s[10] == 't' || s[10] == ' ') && s[16] == ':' {
+		if ts, has_off, tok := spell.parse_timestamp(s, 0); tok && !has_off {
+			return ts, true
 		}
 	}
 	return 0, false

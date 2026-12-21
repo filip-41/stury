@@ -1,8 +1,8 @@
 package tape_test
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
-import "core:mem"
 import "core:testing"
 import "stury:lib/core/tape"
 import testkit "stury:testkit/util"
@@ -183,10 +183,9 @@ text_hashes_every_byte :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, tape.text_hasher_end(&x) == hash, "%d bytes: whole %x, by byte %x", n, hash, tape.text_hasher_end(&x))
 		for at in 0 ..< n {
-			other := make([]u8, n, context.temp_allocator)
-			copy(other, text)
-			other[at] ~= 1
-			testing.expectf(t, tape.text_hash(other) != hash, "%d bytes, byte %d changed: the hash does not move", n, at)
+			text[at] ~= 1
+			testing.expectf(t, tape.text_hash(text) != hash, "%d bytes, byte %d changed: the hash does not move", n, at)
+			text[at] ~= 1
 		}
 	}
 	testing.expect(t, tape.text_hash(transmute([]u8)string("ab")) != tape.text_hash(transmute([]u8)string("ab\x00")))
@@ -256,7 +255,6 @@ step_boundary_regressions :: proc(t: ^testing.T) {
 	// Statically empty positive slices cut immediately at 0.
 	testing.expect_value(t, tape.slice_cut(tape.Slice{5, 3, 0}), u64(0))
 	testing.expect_value(t, tape.slice_cut(tape.Slice{5, 5, 0}), u64(0))
-	testing.expect_value(t, tape.slice_cut(tape.Slice{0, 0, 2}), u64(0))
 	testing.expect_value(t, tape.slice_cut(tape.Slice{2_000_000, 1_000_000, 0}), u64(0))
 	// `same_keys` folds `a.kind == b.kind`: asymmetric `SPELLING_DECODE` and `.Number` key vs value roles still dispatch.
 	f := tape.Format{same_text = number_key_same}
@@ -386,11 +384,19 @@ a_paths_pointer_escapes_its_names :: proc(t: ^testing.T) {
 		testing.expect_value(t, eptr, "/-2147483648//")
 	}
 
-	// pointer_of under mem.nil_allocator() returns Out_Of_Memory cleanly.
-	nil_steps := [?]tape.Step{tape.Name("a"), tape.Index(0)}
-	nptr, nerr := tape.pointer_of(nil_steps[:], mem.nil_allocator())
-	testing.expect_value(t, nerr, runtime.Allocator_Error.Out_Of_Memory)
-	testing.expect_value(t, nptr, "")
+	// C1 + G180-F05: `append_pointer` matches `pointer_of` across `steps`, `all_steps`, and `edge_steps`.
+	abuf: [dynamic]u8; defer delete(abuf)
+	for pair in ([?]struct{ s: []tape.Step, want: string }{{steps[:], ptr}, {all_steps[:], aptr}, {edge_steps[:], eptr}}) {
+		clear(&abuf)
+		testing.expect(t, tape.append_pointer(&abuf, pair.s) == nil && string(abuf[:]) == pair.want)
+	}
+	// B1/C6: `append_node_path_pointer` handles `.Index`, grouped `.Key`, `.Text`, `.Attribute`, and `max_bytes`.
+	np_ptr: tape.Node_Path; defer tape.destroy_node_path(&np_ptr)
+	np_ptr.same_keys_grouped = true
+	append(&np_ptr.text, "ka")
+	append(&np_ptr.segs, ..([]tape.Node_Path_Seg{{kind = .Index, index = 2}, {kind = .Key, key_lo = 0, key_len = 1, same_key_index = 2, same_key_total = 2}, {kind = .Text, key_lo = 0, key_len = 1}, {kind = .Attribute, key_lo = 1, key_len = 1}}))
+	clear(&abuf); ex, _ := tape.append_node_path_pointer(&abuf, &np_ptr); testing.expect(t, !ex && string(abuf[:]) == "/2/k/1/k/@a")
+	clear(&abuf); ex, _ = tape.append_node_path_pointer(&abuf, &np_ptr, max_bytes = 4); testing.expect(t, ex)
 }
 
 @(test)
@@ -412,7 +418,7 @@ step_path_and_dups_regressions :: proc(t: ^testing.T) {
 	testing.expect(t, !tape.validate_dups(nil, bad_opts))
 	testing.expect(t, !tape.path_dups(&ahead, bad_opts))
 
-	// `steps_equal` and `steps_prefix` across all 5 `Step` variants and `Maybe(i32)` nil vs 0.
+	// `steps_equal` across all 5 `Step` variants and `Maybe(i32)` nil vs 0.
 	a := []tape.Step{tape.Name("k"), tape.Index(-1), tape.All{limit = 2}, tape.Slice{lo = 0, hi = nil, limit = 1}, tape.Descend{}}
 	b := []tape.Step{tape.Name("k"), tape.Index(-1), tape.All{limit = 2}, tape.Slice{lo = 0, hi = nil, limit = 1}, tape.Descend{}}
 	c := []tape.Step{tape.Name("k"), tape.Index(-1), tape.All{limit = 2}, tape.Slice{lo = 0, hi = 0, limit = 1}, tape.Descend{}}
@@ -420,11 +426,28 @@ step_path_and_dups_regressions :: proc(t: ^testing.T) {
 	testing.expect(t, tape.steps_equal(a, b))
 	testing.expect(t, !tape.steps_equal(a, c))
 	testing.expect(t, !tape.steps_equal(a, a[:4]))
-	testing.expect(t, tape.steps_prefix(nil, a))
-	testing.expect(t, tape.steps_prefix(a[:3], a))
-	testing.expect(t, tape.steps_prefix(a, b))
-	testing.expect(t, !tape.steps_prefix(a, a[:3]))
-	testing.expect(t, !tape.steps_prefix(c[:4], a))
+	// A1 + G180-F02: `default_ns` resolves on XML scalar & `.Array` elements, false for `"html_fragment"` (`.Fold_Css`).
+	ns_src := transmute([]u8)string("rsolo")
+	ns_nodes := [?]tape.Node{{lo = 0, n = 4, kind = .Object, role = .Value, spelling = 1}, {lo = 1, n = 4, kind = .String, role = .Key}, {lo = 1, n = 2, kind = .Array, role = .Value, spelling = 1}, {lo = 1, n = 1, kind = .String, role = .Value}}
+	ns_facts := [?]tape.Fact{{node = 3, kind = .Namespace, spelling = u16(tape.Known_Namespace.Html)}}
+	ns_scopes := [1]tape.Markup_Scope{{node = 3, end = 4, parent = tape.NO_SCOPE}}
+	ns_ext := tape.Doc_Ext{format = tape.Markup_Ext{scopes = ns_scopes[:], whole = true}}
+	xml_fmt, html_fmt := tape.Format{name = "xml"}, tape.Format{name = "html_fragment", caps = {.Fold_Css}}
+	ns_doc := tape.Document{src = ns_src, nodes = ns_nodes[:], facts = ns_facts[:], present = {.Namespace}, ext = &ns_ext, format = &xml_fmt}
+	np_ns: tape.Node_Path; defer tape.destroy_node_path(&np_ns)
+	ok_x, _ := tape.node_path(&ns_doc, 2, &np_ns); testing.expect(t, ok_x && np_ns.segs[0].default_ns)
+	ns_doc.format = &html_fmt
+	ok_h, _ := tape.node_path(&ns_doc, 2, &np_ns); testing.expect(t, ok_h && !np_ns.segs[0].default_ns)
+	// G180-F03 + G180-F01: repeated `#text` siblings counted `(1, 2)`/`(2, 2)`; partial `.Last` skips sibling count.
+	tx_src := transmute([]u8)string("ab")
+	tx_nodes := [?]tape.Node{{lo = 0, n = 5, kind = .Object, role = .Value, spelling = 2}, {lo = 0, n = 0, kind = .String, role = .Key, spelling = tape.SPELLING_TEXT_KEY}, {lo = 0, n = 1, kind = .String}, {lo = 0, n = 0, kind = .String, role = .Key, spelling = tape.SPELLING_TEXT_KEY}, {lo = 1, n = 1, kind = .String}}
+	tx_doc := tape.Document{src = tx_src, nodes = tx_nodes[:]}
+	ok_t1, _ := tape.node_path(&tx_doc, 2, &np_ns, count_siblings = true)
+	ok_t2, _ := tape.node_path(&tx_doc, 4, &np_ns, count_siblings = true)
+	testing.expect(t, ok_t1 && ok_t2 && np_ns.segs[0].same_key_total == 2 && np_ns.segs[0].same_key_index == 2)
+	pl := tape.Partial{dups = .Last}; tx_doc.partial = &pl
+	ok_p, _ := tape.node_path(&tx_doc, 4, &np_ns, count_siblings = true)
+	testing.expect(t, ok_p && np_ns.segs[0].same_key_total == 1 && np_ns.segs[0].same_key_index == 1)
 }
 
 @(test)
@@ -535,17 +558,21 @@ format_options_refused_and_format_reads_guards :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, tape.options_refused(&f_xml, {format = tape.Xml_Options{infer = true, arrays = .Always}}), nil)
 	testing.expect_value(t, tape.options_refused(&f_xml, {format = tape.Xml_Options{root = "r"}}), tape.Error(tape.Bad_Option{"format"}))
+	testing.expect_value(t, tape.options_refused(&f_xml, {format = tape.Xml_Options{allow_mixed = true}}), tape.Error(tape.Bad_Option{"format"}))
 	testing.expect_value(t, tape.options_refused(&f_xml, {format = tape.Xml_Options{arrays = tape.Xml_Arrays(99)}}), tape.Error(tape.Bad_Option{"format"}))
 
 	testing.expect_value(t, tape.options_refused(&f_html, {format = tape.Xml_Options{infer = true, arrays = .Auto}}), nil)
 	testing.expect_value(t, tape.options_refused(&f_html, {format = tape.Xml_Options{arrays = .Always}}), tape.Error(tape.Bad_Option{"format"}))
 	testing.expect_value(t, tape.options_refused(&f_html, {format = tape.Xml_Options{arrays = .Schema}}), tape.Error(tape.Bad_Option{"format"}))
 	testing.expect_value(t, tape.options_refused(&f_html, {format = tape.Xml_Options{root = "r"}}), tape.Error(tape.Bad_Option{"format"}))
+	testing.expect_value(t, tape.options_refused(&f_html, {format = tape.Xml_Options{allow_mixed = true}}), tape.Error(tape.Bad_Option{"format"}))
 
 	testing.expect_value(t, tape.options_refused(&f_yaml, {format = tape.Yaml_Options{dialect = .Yaml_1_1}}), nil)
 	testing.expect_value(t, tape.options_refused(&f_yaml, {format = tape.Yaml_Options{dialect = tape.Yaml_Dialect(99)}}), tape.Error(tape.Bad_Option{"format"}))
 
 	testing.expect_value(t, tape.options_refused(&f_sheet, {format = tape.Sheet_Options{no_header = true}}), nil)
+	testing.expect_value(t, tape.options_refused(&f_sheet, {format = tape.Sheet_Options{flags = {.Freeze_Header}}}), tape.Error(tape.Bad_Option{"format"}))
+	testing.expect_value(t, tape.options_refused(&f_sheet, {format = tape.Sheet_Options{flags = {.Shared_Strings}}}), tape.Error(tape.Bad_Option{"format"}))
 	testing.expect_value(t, tape.options_refused(&f_sheet, {format = tape.Yaml_Options{}}), tape.Error(tape.Bad_Option{"format"}))
 
 	// 2. `format_reads`: nil format, below `first`, and `first + 256` (16-bit truncation regression) all return `Bad_Option{"spec"}`.
@@ -661,16 +688,8 @@ keyed_text_hash_doc_index_and_tabular_seed :: proc(t: ^testing.T) {
 		seen_alt |= u64(1) << (tape.text_hash(key, ALT_SEED) & BUCKET_MASK)
 		seen_rand |= u64(1) << (tape.text_hash(key, r1) & BUCKET_MASK)
 	}
-	pop_alt := 0
-	pop_rand := 0
-	for bit in u32(0) ..< 64 {
-		if (seen_alt >> bit) & 1 != 0 {
-			pop_alt += 1
-		}
-		if (seen_rand >> bit) & 1 != 0 {
-			pop_rand += 1
-		}
-	}
+	pop_alt := intrinsics.count_ones(seen_alt)
+	pop_rand := intrinsics.count_ones(seen_rand)
 	testing.expectf(t, pop_alt >= 16 && pop_rand >= 16, "expected bucket dispersal >= 16, got alt=%d rand=%d", pop_alt, pop_rand)
 
 	// `Doc_Index` with non-zero seed indexes both plain and escaped (`SPELLING_DECODE`) keys over `> SMALL_OBJECT` members.

@@ -99,7 +99,6 @@ scan_elem_object :: proc(s: ^Writing, obj: tape.Node_Index, names: ^[dynamic]u8,
 		return true, true
 	}
 	defer tape.destroy_children(&it)
-	pair_start := len(attrs^)
 	text_runs, children := 0, 0
 	for {
 		k, v, kp := tape.next_child(r, &it, .Group)
@@ -127,7 +126,7 @@ scan_elem_object :: proc(s: ^Writing, obj: tape.Node_Index, names: ^[dynamic]u8,
 				fail(s.w, k)
 				return true, false
 			}
-			dup, aerr := markup.attr_pair_push(names, attrs, pair_start, text[1:], v)
+			dup, aerr := markup.attr_pair_push(names, attrs, text[1:], v)
 			if aerr != nil {
 				s.w.err = aerr
 				return true, false
@@ -165,7 +164,7 @@ Writing :: struct {
 	stack:           [^]Open_Frame,
 	stack_n:         int,
 	stack_held:      int,
-	ns_bindings:     markup.Ns_Stack,
+	ns_bindings:     Xml_Ns_Stack,
 	emitted_bytes:   [dynamic]u8,
 	emitted_spans:   [dynamic][2]u32,
 	root_name:       string, // non-empty when `Xml_Options.root` synthesizes a `<root_name>...</root_name>` wrapper
@@ -187,13 +186,13 @@ Writing :: struct {
 
 @(private)
 write_ns_bound :: proc "contextless" (s: ^Writing, prefix: string) -> bool {
-	_, found := markup.ns_stack_resolve(s.ns_bindings.entries[:], prefix)
+	_, found := ns_stack_resolve(s.ns_bindings.entries[:], prefix)
 	return found
 }
 
 @(private = "file")
-xmlns_prefix :: proc "contextless" (aname: string) -> (prefix: string, ok: bool) {
-	prefix, ok = markup.xmlns_prefix(aname)
+valid_xmlns_decl_prefix :: proc "contextless" (aname: string) -> (prefix: string, ok: bool) {
+	prefix, ok = tape.xmlns_prefix(aname)
 	if !ok || len(prefix) == 0 || !is_name(prefix) || prefix == "xml" || prefix == "xmlns" {
 		return "", false
 	}
@@ -202,7 +201,7 @@ xmlns_prefix :: proc "contextless" (aname: string) -> (prefix: string, ok: bool)
 
 @(private = "file")
 push_ns_binding :: proc(s: ^Writing, prefix: string, depth: int) -> bool {
-	if err := markup.ns_stack_push(&s.ns_bindings, prefix, "", depth); err != nil {
+	if err := ns_stack_push(&s.ns_bindings, prefix, "", depth); err != nil {
 		s.w.err = err
 		return false
 	}
@@ -228,7 +227,7 @@ write_ns_push_facts :: proc(s: ^Writing, facts: []tape.Fact, depth: int, val_buf
 			return false
 		}
 		defer delete(aname_own, s.w.allocator)
-		prefix, pok := xmlns_prefix(aname)
+		prefix, pok := valid_xmlns_decl_prefix(aname)
 		if !pok {
 			continue
 		}
@@ -256,7 +255,7 @@ write_ns_push_facts :: proc(s: ^Writing, facts: []tape.Fact, depth: int, val_buf
 @(private = "file")
 write_ns_push_pairs :: proc(s: ^Writing, pairs: []markup.Attr_Pair, names: []u8, depth: int) -> bool {
 	for a in pairs {
-		prefix, pok := xmlns_prefix(markup.attr_pair_name(names, a))
+		prefix, pok := valid_xmlns_decl_prefix(markup.attr_pair_name(names, a))
 		if !pok || a.node == tape.NO_NODE || uint(a.node) >= uint(len(s.doc.nodes)) {
 			continue
 		}
@@ -370,11 +369,11 @@ write_out_mode :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Wri
 			skip_outer_misc = xpointer_elem,
 			allow_mixed = allow_mixed,
 		}
-		markup.ns_stack_init(&s.ns_bindings, allocator)
+		ns_stack_init(&s.ns_bindings, allocator)
 		s.emitted_bytes.allocator = allocator
 		s.emitted_spans.allocator = allocator
 		defer {
-			markup.ns_stack_destroy(&s.ns_bindings)
+			ns_stack_destroy(&s.ns_bindings)
 			delete(s.emitted_bytes)
 			delete(s.emitted_spans)
 			hook.free_stack(s.stack, s.stack_held, OPEN_INLINE, allocator)
@@ -614,7 +613,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 			top := s.stack[s.stack_n]
 			when ESCAPED {
 				if intrinsics.expect(len(s.ns_bindings.entries) > 0, false) {
-					markup.ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
+					ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
 				}
 			}
 			is_synth := .Synthetic_Root in top.flags
@@ -714,7 +713,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 				}
 				when FACTS && ESCAPED {
 					if len(s.ns_bindings.entries) > 0 {
-						markup.ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
+						ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
 					}
 				}
 				if s.has_misc {
@@ -880,7 +879,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 			if !write_elem_name_ok(s, name) {
 				when ESCAPED {
 					if len(s.ns_bindings.entries) > 0 {
-						markup.ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
+						ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
 					}
 				}
 				fail(w, fail_node)
@@ -907,7 +906,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 				}
 				when FACTS && ESCAPED {
 					if len(s.ns_bindings.entries) > 0 {
-						markup.ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
+						ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
 					}
 				}
 				continue
@@ -937,7 +936,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 			}
 			when FACTS && ESCAPED {
 				if len(s.ns_bindings.entries) > 0 {
-					markup.ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
+					ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
 				}
 			}
 			continue

@@ -67,13 +67,8 @@ run_deep_job :: proc "c" (raw: rawptr) -> rawptr {
 	return nil
 }
 
-@(test)
-a_deep_document_costs_no_native_stack :: proc(t: ^testing.T) {
-	util.deadline(t)
-	defer free_all(context.temp_allocator)
-	md := mock_parse(nested_markup())
-	defer mock_doc_destroy(&md)
-
+@(private = "file")
+run_small_stack :: proc(t: ^testing.T, fn: proc "c" (rawptr) -> rawptr, job: ^Deep_Job, loc := #caller_location) -> uint {
 	size := uint(128 * 1024) + SANITIZER_STACK
 	if least := posix.sysconf(._THREAD_STACK_MIN); least > 0 {
 		size = max(size, uint(least))
@@ -81,13 +76,23 @@ a_deep_document_costs_no_native_stack :: proc(t: ^testing.T) {
 	attr: posix.pthread_attr_t
 	posix.pthread_attr_init(&attr)
 	defer posix.pthread_attr_destroy(&attr)
-	testing.expect_value(t, posix.pthread_attr_setstacksize(&attr, size), posix.Errno.NONE)
+	testing.expect_value(t, posix.pthread_attr_setstacksize(&attr, size), posix.Errno.NONE, loc = loc)
+	thread: posix.pthread_t
+	testing.expect_value(t, posix.pthread_create(&thread, &attr, fn, job), posix.Errno.NONE, loc = loc)
+	posix.pthread_join(thread, nil)
+	return size
+}
+
+@(test)
+a_deep_document_costs_no_native_stack :: proc(t: ^testing.T) {
+	util.deadline(t)
+	defer free_all(context.temp_allocator)
+	md := mock_parse(nested_markup())
+	defer mock_doc_destroy(&md)
 
 	for read in 0 ..< 6 {
 		job := Deep_Job{ctx = context, doc = &md.doc, read = read}
-		thread: posix.pthread_t
-		testing.expect_value(t, posix.pthread_create(&thread, &attr, run_deep_job, &job), posix.Errno.NONE)
-		posix.pthread_join(thread, nil)
+		size := run_small_stack(t, run_deep_job, &job)
 		testing.expectf(t, job.ok, "read %d nested elements stack %d", read, size)
 	}
 }
@@ -133,18 +138,7 @@ max_compounds_selector_fits_small_stack :: proc(t: ^testing.T) {
 	md := mock_parse(strings.to_string(b))
 	defer mock_doc_destroy(&md)
 
-	size := uint(128 * 1024) + SANITIZER_STACK
-	if least := posix.sysconf(._THREAD_STACK_MIN); least > 0 {
-		size = max(size, uint(least))
-	}
-	attr: posix.pthread_attr_t
-	posix.pthread_attr_init(&attr)
-	defer posix.pthread_attr_destroy(&attr)
-	testing.expect_value(t, posix.pthread_attr_setstacksize(&attr, size), posix.Errno.NONE)
-
 	job := Deep_Job{ctx = context, doc = &md.doc}
-	thread: posix.pthread_t
-	testing.expect_value(t, posix.pthread_create(&thread, &attr, run_max_compounds_job, &job), posix.Errno.NONE)
-	posix.pthread_join(thread, nil)
+	size := run_small_stack(t, run_max_compounds_job, &job)
 	testing.expectf(t, job.ok, "MAX_COMPOUNDS selector on %d-byte stack", size)
 }

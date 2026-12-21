@@ -119,30 +119,6 @@ preorder_put_span :: #force_inline proc(
 	return nb, nb[out.cursor:], nb[max(out.size - PREORDER_SLOP, 0):], nil
 }
 
-@(private = "file")
-json_number_inline :: #force_inline proc "contextless" (doc: ^tape.Document, src: []u8, t: tape.Node) -> spell.Number #no_bounds_check {
-	lo, hi := t.lo, t.lo + u64(t.n)
-	int_digits, frac_digits := tape.number_digits(t.spelling)
-	if t.spelling & (tape.NUMBER_KIND | ~u16(0x1FF)) == 0 {
-		if num, ok := spell.number_int(src, lo, hi, int_digits); ok {
-			return num
-		}
-		return json_number_cold(doc, t)
-	}
-	if intrinsics.expect(t.spelling & tape.NUMBER_KIND != 0, false) {
-		return json_number_cold(doc, t)
-	}
-	if t.spelling & tape.NUMBER_EXP != 0 {
-		return spell.number_exponent(src, lo, hi, int_digits, frac_digits)
-	}
-	return spell.number_fraction(src, lo, hi, int_digits, frac_digits)
-}
-
-@(private = "file", cold)
-json_number_cold :: #force_no_inline proc "contextless" (doc: ^tape.Document, t: tape.Node) -> spell.Number {
-	return doc.format.number(doc.src, t)
-}
-
 @(private)
 write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.Node_Index, strict: bool, $IS_MSGPACK, $HAS_FACTS, $JSON_NUMBERS: bool, allocator: runtime.Allocator) -> (tape.Facts, write.Error) #no_bounds_check {
 	if err := write.tree_check_root(doc, root); err != nil {
@@ -265,7 +241,7 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 					p = p[encode_float_bits(p, bits):]
 				}
 			} else {
-				num := json_number_inline(doc, doc.src, n) when JSON_NUMBERS else doc.format.number(doc.src, n)
+				num := tape.fast_json_number(doc, doc.src, n) when JSON_NUMBERS else doc.format.number(doc.src, n)
 				switch num.kind {
 				case .Int:
 					p = p[encode_i64(p, i64(num.bits)):]

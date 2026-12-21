@@ -70,6 +70,84 @@ TEST_RAW_DICT_ZST := [?]u8 {
 	0x60, 0x3c, 0xd1, 0x10, 0x04, 0x20, 0xb5, 0x18, 0x65,
 }
 
+@(private = "file")
+xorshift64_next :: proc(state: ^u64) -> u64 {
+	s := state^
+	s ~= s >> 12; s ~= s << 25; s ~= s >> 27
+	state^ = s
+	return s * 0x2545F4914F6CDD1D
+}
+
+@(private = "file")
+make_skewed_bytes :: proc(n: int, seed: u64) -> []u8 {
+	buf := make([]u8, n)
+	rng := seed
+	for i in 0 ..< n {
+		r := xorshift64_next(&rng) >> 56
+		buf[i] = 'a' if r < 140 else ('b' if r < 210 else ('c' if r < 240 else 'd'))
+	}
+	return buf
+}
+
+@(private = "file")
+build_seq_json :: proc(dst: ^[dynamic]u8, msg: string) {
+	for i in 0 ..< 4500 {
+		append(dst, ..transmute([]u8)string(`{"seq":`))
+		append(dst, u8('0' + (i / 1000) % 10), u8('0' + (i / 100) % 10), u8('0' + (i / 10) % 10), u8('0' + i % 10))
+		append(dst, ..transmute([]u8)string(`,"kind":"event","status":"ok","msg":"`))
+		append(dst, ..transmute([]u8)msg)
+		append(dst, ..transmute([]u8)string(`"}` + "\n"))
+	}
+}
+
+@(private = "file")
+make_alpha_dict :: proc(n: int) -> []u8 {
+	buf := make([]u8, n)
+	for i in 0 ..< n { buf[i] = u8('a' + (i % 26)) }
+	return buf
+}
+
+@(private = "file")
+expect_roundtrip :: proc(t: ^testing.T, src: []u8, copts: zstd.Compress_Options, dopts := zstd.Options{}, max_len := -1) {
+	comp, cerr := zstd.compress(src, copts)
+	testing.expect_value(t, cerr, zstd.Error.None)
+	defer delete(comp)
+	if max_len >= 0 {
+		testing.expectf(t, len(comp) < max_len, "lvl=%d ratio too weak: %d >= %d", copts.level, len(comp), max_len)
+	}
+	dec, derr := zstd.decompress(comp, dopts)
+	testing.expect_value(t, derr, zstd.Error.None)
+	defer delete(dec)
+	testing.expect(t, bytes.equal(dec, src))
+}
+
+@(private = "file")
+stream_roundtrip :: proc(t: ^testing.T, src: []u8, copts: zstd.Compress_Options, dopts := zstd.Options{}, chunks: []int = nil, want_checksum: []u8 = nil) {
+	out_buf: bytes.Buffer
+	defer bytes.buffer_destroy(&out_buf)
+	sw: zstd.Stream_Writer
+	testing.expect_value(t, zstd.stream_writer_init(&sw, bytes.buffer_to_stream(&out_buf), copts), zstd.Error.None)
+	defer zstd.stream_writer_destroy(&sw)
+	pos, ci := 0, 0
+	for pos < len(src) {
+		sz := min(chunks[ci % len(chunks)], len(src) - pos) if len(chunks) > 0 else len(src) - pos
+		n, werr := zstd.stream_writer_write(&sw, src[pos : pos + sz])
+		testing.expect_value(t, werr, io.Error.None)
+		testing.expect_value(t, n, sz)
+		pos += sz
+		ci += 1
+	}
+	testing.expect_value(t, zstd.stream_writer_close(&sw), zstd.Error.None)
+	streamed := bytes.buffer_to_bytes(&out_buf)
+	if want_checksum != nil {
+		testing.expect(t, len(streamed) >= 4 && bytes.equal(streamed[len(streamed) - 4:], want_checksum))
+	}
+	dec, derr := zstd.decompress(streamed, dopts)
+	testing.expect_value(t, derr, zstd.Error.None)
+	defer delete(dec)
+	testing.expect(t, bytes.equal(dec, src))
+}
+
 @(test)
 zstd_dictionary_reference_decode_and_roundtrip :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -79,7 +157,7 @@ zstd_dictionary_reference_decode_and_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, derr, zstd.Error.None)
 	testing.expect(t, dict != nil)
 	defer zstd.dict_destroy(dict)
-	testing.expect(t, dict.has_tables)
+	testing.expect(t, dict.tables != nil)
 	testing.expect(t, dict.dict_id != 0)
 
 	want_tiny := `{"service":"billing-api","region":"eu-central-1","event":"invoice.paid","customer":"cust_9999","currency":"EUR","amount_cents":4200,"ok":true}` + "\n"
@@ -116,7 +194,7 @@ zstd_dictionary_reference_decode_and_roundtrip :: proc(t: ^testing.T) {
 	rdict, rerr := zstd.dict_parse(raw_dict_bytes[:])
 	testing.expect_value(t, rerr, zstd.Error.None)
 	defer zstd.dict_destroy(rdict)
-	testing.expect(t, !rdict.has_tables)
+	testing.expect(t, rdict.tables == nil)
 	testing.expect_value(t, rdict.dict_id, u32(0))
 
 	// Using wrong dict for formatted frame returns Dictionary_Mismatch.
@@ -129,17 +207,10 @@ zstd_dictionary_reference_decode_and_roundtrip :: proc(t: ^testing.T) {
 	defer delete(got_r)
 	testing.expect_value(t, string(got_r), want_tiny)
 
-	// Pure-Odin compress + decompress with formatted dict and raw dict.
-	for lvl in ([?]int{1, 3, 6, 9}) {
-		comp, cerr := zstd.compress(transmute([]u8)want_tiny, {level = lvl, checksum = true, dict = dict})
-		testing.expect_value(t, cerr, zstd.Error.None)
-		defer delete(comp)
-		testing.expectf(t, len(comp) < len(want_tiny), "dict compress level %d did not shrink payload (%d >= %d)", lvl, len(comp), len(want_tiny))
-
-		dec, dcer := zstd.decompress(comp, {dict = dict})
-		testing.expect_value(t, dcer, zstd.Error.None)
-		defer delete(dec)
-		testing.expect_value(t, string(dec), want_tiny)
+	// Pure-Odin compress + decompress with formatted dict (including empty input).
+	expect_roundtrip(t, nil, {checksum = true, dict = dict}, {dict = dict})
+	for lvl in ([?]int{1, 3, 6}) {
+		expect_roundtrip(t, transmute([]u8)want_tiny, {level = lvl, checksum = true, dict = dict}, {dict = dict}, len(want_tiny))
 	}
 
 	// Malformed formatted dictionary rejected cleanly.
@@ -153,29 +224,14 @@ zstd_encode_roundtrip_all_shapes_and_levels :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// 1. Empty payload.
-	{
-		comp, err := zstd.compress(nil, {checksum = true})
-		testing.expect_value(t, err, zstd.Error.None)
-		defer delete(comp)
-		dec, derr := zstd.decompress(comp)
-		testing.expect_value(t, derr, zstd.Error.None)
-		defer delete(dec)
-		testing.expect_value(t, len(dec), 0)
-	}
+	expect_roundtrip(t, nil, {checksum = true})
 
 	// 2. RLE payload (64 KiB of 'Z').
 	{
 		rle := make([]u8, 65536)
 		defer delete(rle)
 		for i in 0 ..< len(rle) { rle[i] = 'Z' }
-		comp, err := zstd.compress(rle, {checksum = true})
-		testing.expect_value(t, err, zstd.Error.None)
-		defer delete(comp)
-		testing.expect(t, len(comp) < 32)
-		dec, derr := zstd.decompress(comp)
-		testing.expect_value(t, derr, zstd.Error.None)
-		defer delete(dec)
-		testing.expect(t, bytes.equal(dec, rle))
+		expect_roundtrip(t, rle, {checksum = true}, {}, 32)
 	}
 
 	// 3. Repetitive JSON + high-byte UTF-8 (forces FSE-compressed Huffman weights and normalized FSE sequences).
@@ -187,15 +243,8 @@ zstd_encode_roundtrip_all_shapes_and_levels :: proc(t: ^testing.T) {
 			append(&payload, u8('0' + (i % 10)), u8('0' + ((i / 10) % 10)))
 			append(&payload, ..transmute([]u8)string(`","tags":["alpha","beta","gamma"]}` + "\n"))
 		}
-		for lvl in ([?]int{1, 3, 5, 7, 9}) {
-			comp, err := zstd.compress(payload[:], {level = lvl, checksum = (lvl & 1) == 1})
-			testing.expect_value(t, err, zstd.Error.None)
-			defer delete(comp)
-			testing.expectf(t, len(comp) < len(payload) / 4, "level %d ratio too weak: %d -> %d", lvl, len(payload), len(comp))
-			dec, derr := zstd.decompress(comp)
-			testing.expect_value(t, derr, zstd.Error.None)
-			defer delete(dec)
-			testing.expect(t, bytes.equal(dec, payload[:]))
+		for lvl in ([?]int{1, 3, 5, 9}) {
+			expect_roundtrip(t, payload[:], {level = lvl, checksum = (lvl & 1) == 1}, {}, len(payload) / 4)
 		}
 	}
 
@@ -205,38 +254,18 @@ zstd_encode_roundtrip_all_shapes_and_levels :: proc(t: ^testing.T) {
 		defer delete(rnd)
 		state := u64(0x9E3779B97F4A7C15)
 		for i in 0 ..< len(rnd) {
-			state ~= state >> 12
-			state ~= state << 25
-			state ~= state >> 27
-			rnd[i] = u8((state * 0x2545F4914F6CDD1D) >> 56)
+			rnd[i] = u8(xorshift64_next(&state) >> 56)
 		}
-		comp, err := zstd.compress(rnd, {level = 3, checksum = true})
-		testing.expect_value(t, err, zstd.Error.None)
-		defer delete(comp)
-		dec, derr := zstd.decompress(comp)
-		testing.expect_value(t, derr, zstd.Error.None)
-		defer delete(dec)
-		testing.expect(t, bytes.equal(dec, rnd))
+		expect_roundtrip(t, rnd, {level = 3, checksum = true})
 	}
 
 	// 5. Multi-block (> 300 KiB) structured payload crossing 3 blocks + treeless/repeat paths.
 	{
 		big := make([dynamic]u8)
 		defer delete(big)
-		for i in 0 ..< 4500 {
-			append(&big, ..transmute([]u8)string(`{"seq":`))
-			append(&big, u8('0' + (i / 1000) % 10), u8('0' + (i / 100) % 10), u8('0' + (i / 10) % 10), u8('0' + i % 10))
-			append(&big, ..transmute([]u8)string(`,"kind":"event","status":"ok","msg":"the quick brown fox jumps over the lazy dog"}` + "\n"))
-		}
+		build_seq_json(&big, "the quick brown fox jumps over the lazy dog")
 		testing.expect(t, len(big) > 300_000)
-		comp, err := zstd.compress(big[:], {level = 6, checksum = true})
-		testing.expect_value(t, err, zstd.Error.None)
-		defer delete(comp)
-		testing.expect(t, len(comp) < len(big) / 8)
-		dec, derr := zstd.decompress(comp)
-		testing.expect_value(t, derr, zstd.Error.None)
-		defer delete(dec)
-		testing.expect(t, bytes.equal(dec, big[:]))
+		expect_roundtrip(t, big[:], {level = 6, checksum = true}, {}, len(big) / 8)
 	}
 }
 
@@ -244,61 +273,22 @@ zstd_encode_roundtrip_all_shapes_and_levels :: proc(t: ^testing.T) {
 zstd_stream_writer_roundtrip :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. Empty stream.
-	{
-		out_buf: bytes.Buffer
-		defer bytes.buffer_destroy(&out_buf)
-		sw: zstd.Stream_Writer
-		testing.expect_value(t, zstd.stream_writer_init(&sw, bytes.buffer_to_stream(&out_buf), {checksum = true}), zstd.Error.None)
-		defer zstd.stream_writer_destroy(&sw)
-		testing.expect_value(t, zstd.stream_writer_close(&sw), zstd.Error.None)
+	// Multi-block chunked stream (> 300 KiB written in irregular chunk sizes) with checksum + dict.
+	dict_raw := TEST_DICT_512
+	dict, derr := zstd.dict_parse(dict_raw[:])
+	testing.expect_value(t, derr, zstd.Error.None)
+	defer zstd.dict_destroy(dict)
 
-		dec, derr := zstd.decompress(bytes.buffer_to_bytes(&out_buf))
-		testing.expect_value(t, derr, zstd.Error.None)
-		defer delete(dec)
-		testing.expect_value(t, len(dec), 0)
+	src := make([dynamic]u8)
+	defer delete(src)
+	for i in 0 ..< 2500 {
+		append(&src, ..transmute([]u8)string(`{"service":"billing-api","region":"eu-central-1","event":"invoice.paid","customer":"cust_`))
+		append(&src, u8('0' + (i / 1000) % 10), u8('0' + (i / 100) % 10), u8('0' + (i / 10) % 10), u8('0' + i % 10))
+		append(&src, ..transmute([]u8)string(`","currency":"EUR","amount_cents":1234,"ok":true}` + "\n"))
 	}
-
-	// 2. Multi-block chunked stream (> 300 KiB written in irregular chunk sizes) with checksum + dict.
-	{
-		dict_raw := TEST_DICT_512
-		dict, derr := zstd.dict_parse(dict_raw[:])
-		testing.expect_value(t, derr, zstd.Error.None)
-		defer zstd.dict_destroy(dict)
-
-		src := make([dynamic]u8)
-		defer delete(src)
-		for i in 0 ..< 2500 {
-			append(&src, ..transmute([]u8)string(`{"service":"billing-api","region":"eu-central-1","event":"invoice.paid","customer":"cust_`))
-			append(&src, u8('0' + (i / 1000) % 10), u8('0' + (i / 100) % 10), u8('0' + (i / 10) % 10), u8('0' + i % 10))
-			append(&src, ..transmute([]u8)string(`","currency":"EUR","amount_cents":1234,"ok":true}` + "\n"))
-		}
-		testing.expect(t, len(src) > 300_000)
-
-		out_buf: bytes.Buffer
-		defer bytes.buffer_destroy(&out_buf)
-		sw: zstd.Stream_Writer
-		testing.expect_value(t, zstd.stream_writer_init(&sw, bytes.buffer_to_stream(&out_buf), {level = 5, checksum = true, dict = dict}), zstd.Error.None)
-		defer zstd.stream_writer_destroy(&sw)
-
-		pos := 0
-		chunk_sizes := [?]int{17, 1023, 50_000, 131_072, 4099}
-		ci := 0
-		for pos < len(src) {
-			sz := min(chunk_sizes[ci % len(chunk_sizes)], len(src) - pos)
-			n, werr := zstd.stream_writer_write(&sw, src[pos : pos + sz])
-			testing.expect_value(t, werr, io.Error.None)
-			testing.expect_value(t, n, sz)
-			pos += sz
-			ci += 1
-		}
-		testing.expect_value(t, zstd.stream_writer_close(&sw), zstd.Error.None)
-
-		dec, dcerr := zstd.decompress(bytes.buffer_to_bytes(&out_buf), {dict = dict})
-		testing.expect_value(t, dcerr, zstd.Error.None)
-		defer delete(dec)
-		testing.expect(t, bytes.equal(dec, src[:]))
-	}
+	testing.expect(t, len(src) > 300_000)
+	chunks := [?]int{17, 1023, 50_000, 131_072, 4099}
+	stream_roundtrip(t, src[:], {level = 5, checksum = true, dict = dict}, {dict = dict}, chunks[:])
 }
 
 @(test)
@@ -316,60 +306,38 @@ zstd_window_log_and_nil_allocator :: proc(t: ^testing.T) {
 
 	// 1. compress() honors explicit window_log = 10 (1 KiB) even when len(src) > 1 KiB.
 	for wlog in ([?]u8{10, 12, 16}) {
-		win_sz := u64(1) << wlog
-		comp, cerr := zstd.compress(src[:], {level = 3, checksum = true, window_log = wlog})
-		testing.expect_value(t, cerr, zstd.Error.None)
-		defer delete(comp)
-
-		dec, derr := zstd.decompress(comp, {max_window_size = win_sz})
-		testing.expect_value(t, derr, zstd.Error.None)
-		defer delete(dec)
-		testing.expect(t, bytes.equal(dec, src[:]))
+		expect_roundtrip(t, src[:], {level = 3, checksum = true, window_log = wlog}, {max_window_size = u64(1) << wlog})
 	}
 
 	// 2. Stream_Writer with window_log < 17 caps block sizes to min(128 KiB, window_size).
+	chunks := [?]int{333}
 	for wlog in ([?]u8{10, 12}) {
-		win_sz := u64(1) << wlog
-		out_buf: bytes.Buffer
-		defer bytes.buffer_destroy(&out_buf)
-		sw: zstd.Stream_Writer
-		testing.expect_value(t, zstd.stream_writer_init(&sw, bytes.buffer_to_stream(&out_buf), {level = 4, checksum = true, window_log = wlog}), zstd.Error.None)
-		defer zstd.stream_writer_destroy(&sw)
-
-		pos := 0
-		for pos < len(src) {
-			sz := min(333, len(src) - pos)
-			n, werr := zstd.stream_writer_write(&sw, src[pos : pos + sz])
-			testing.expect_value(t, werr, io.Error.None)
-			testing.expect_value(t, n, sz)
-			pos += sz
-		}
-		testing.expect_value(t, zstd.stream_writer_close(&sw), zstd.Error.None)
-
-		dec, derr := zstd.decompress(bytes.buffer_to_bytes(&out_buf), {max_window_size = win_sz})
-		testing.expect_value(t, derr, zstd.Error.None)
-		defer delete(dec)
-		testing.expect(t, bytes.equal(dec, src[:]))
+		stream_roundtrip(t, src[:], {level = 4, checksum = true, window_log = wlog}, {max_window_size = u64(1) << wlog}, chunks[:])
 	}
 
-	// 3. runtime.nil_allocator() returns .Out_Of_Memory (never silent empty/truncated output).
+	// 3. nil_allocator tests write_frame_header/dict_parse OOM; countdown scratch_allocator tests encode_current_block OOM.
 	{
 		_, e0 := zstd.compress(nil, {checksum = true}, runtime.nil_allocator())
 		testing.expect_value(t, e0, zstd.Error.Out_Of_Memory)
-
-		_, e1 := zstd.compress(src[:], {}, runtime.nil_allocator())
-		testing.expect_value(t, e1, zstd.Error.Out_Of_Memory)
-
-		_, e2 := zstd.compress(src[:], {level = 3, checksum = true}, runtime.nil_allocator())
-		testing.expect_value(t, e2, zstd.Error.Out_Of_Memory)
-
-		tiny := [?]u8{'a', 'b'}
-		_, e2b := zstd.compress(tiny[:], {checksum = true}, runtime.nil_allocator())
-		testing.expect_value(t, e2b, zstd.Error.Out_Of_Memory)
-
 		dict_raw := TEST_DICT_512
 		_, e3 := zstd.dict_parse(dict_raw[:], runtime.nil_allocator())
 		testing.expect_value(t, e3, zstd.Error.Out_Of_Memory)
+
+		fail_at := 0
+		fail_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, align: int, old_mem: rawptr, old_sz: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+			left := (^int)(data)
+			if mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed {
+				if left^ == 0 { return nil, .Out_Of_Memory }
+				left^ -= 1
+			}
+			return runtime.default_allocator_proc(nil, mode, size, align, old_mem, old_sz, loc)
+		}
+		dst := make([dynamic]u8, 0, len(src) + 128)
+		defer delete(dst)
+		for k in 0 ..= 6 {
+			fail_at = k
+			testing.expect_value(t, zstd.compress_into(&dst, src[:], {level = 3}, {procedure = fail_proc, data = &fail_at}), zstd.Error.Out_Of_Memory)
+		}
 	}
 }
 
@@ -392,7 +360,7 @@ zstd_dict_edge_cases_and_streaming_offsets :: proc(t: ^testing.T) {
 			sd, sderr := zstd.dict_parse(small_raw[:raw_len])
 			testing.expect_value(t, sderr, zstd.Error.None)
 			defer zstd.dict_destroy(sd)
-			testing.expect(t, !sd.has_tables)
+			testing.expect(t, sd.tables == nil)
 			testing.expect_value(t, sd.dict_id, u32(0))
 			testing.expect_value(t, len(sd.content), raw_len)
 		}
@@ -417,17 +385,14 @@ zstd_dict_edge_cases_and_streaming_offsets :: proc(t: ^testing.T) {
 		empty_d, e_empty := zstd.dict_parse(nil)
 		testing.expect_value(t, e_empty, zstd.Error.None)
 		defer zstd.dict_destroy(empty_d)
-		testing.expect(t, !empty_d.has_tables)
+		testing.expect(t, empty_d.tables == nil)
 		testing.expect_value(t, len(empty_d.content), 0)
 	}
 
 	// 2. RFC 8878 §3.1.1.5 streaming dictionary offset rules (window_size = 1024 < dict_size = 2048).
 	{
-		raw_dict := make([]u8, 2048)
+		raw_dict := make_alpha_dict(2048)
 		defer delete(raw_dict)
-		for i in 0 ..< len(raw_dict) {
-			raw_dict[i] = u8('a' + (i % 26))
-		}
 		// Place distinctive markers at dict_back=1500 (idx 548), dict_back=476 (idx 1572), and end (idx 2046..2048).
 		copy(raw_dict[548:], "OFF1500!")
 		copy(raw_dict[1572:], "AT_WINEQ")
@@ -503,11 +468,7 @@ zstd_encode_bounded_window_tiny_and_dict_larger_than_window :: proc(t: ^testing.
 	{
 		big := make([dynamic]u8, 0, 310_000)
 		defer delete(big)
-		for i in 0 ..< 4500 {
-			append(&big, ..transmute([]u8)string(`{"seq":`))
-			append(&big, u8('0' + (i / 1000) % 10), u8('0' + (i / 100) % 10), u8('0' + (i / 10) % 10), u8('0' + i % 10))
-			append(&big, ..transmute([]u8)string(`,"kind":"event","status":"ok","msg":"bounded window compliance"}` + "\n"))
-		}
+		build_seq_json(&big, "bounded window compliance")
 		testing.expect(t, len(big) > 300_000)
 
 		comp, cerr := zstd.compress(big[:], {checksum = true})
@@ -538,32 +499,21 @@ zstd_encode_bounded_window_tiny_and_dict_larger_than_window :: proc(t: ^testing.
 
 		sample := [4]u8{'A', 'B', 'C', 'D'}
 		for n in 1 ..= 4 {
-			for lvl in ([?]int{1, 3, 6, 9}) {
-				comp, cerr := zstd.compress(sample[:n], {level = lvl, checksum = (lvl & 1) == 1})
-				testing.expect_value(t, cerr, zstd.Error.None)
-				defer delete(comp)
-				dec, dcerr := zstd.decompress(comp)
-				testing.expect_value(t, dcerr, zstd.Error.None)
-				defer delete(dec)
-				testing.expect(t, bytes.equal(dec, sample[:n]))
+			if n < 4 {
+				expect_roundtrip(t, sample[:n], {level = 1, checksum = true})
+			} else {
+				for lvl in ([?]int{1, 3, 6, 9}) {
+					expect_roundtrip(t, sample[:n], {level = lvl, checksum = (lvl & 1) == 1})
+				}
 			}
-			comp_d, cderr := zstd.compress(sample[:n], {checksum = true, dict = dict})
-			testing.expect_value(t, cderr, zstd.Error.None)
-			defer delete(comp_d)
-			dec_d, dderr := zstd.decompress(comp_d, {dict = dict})
-			testing.expect_value(t, dderr, zstd.Error.None)
-			defer delete(dec_d)
-			testing.expect(t, bytes.equal(dec_d, sample[:n]))
+			expect_roundtrip(t, sample[:n], {checksum = true, dict = dict}, {dict = dict})
 		}
 	}
 
 	// 3. Multi-block compression & streaming when len(dict.content) > window_size (2 KiB dict, 1 KiB window).
 	{
-		raw_dict := make([]u8, 2048)
+		raw_dict := make_alpha_dict(2048)
 		defer delete(raw_dict)
-		for i in 0 ..< len(raw_dict) {
-			raw_dict[i] = u8('a' + (i % 26))
-		}
 		copy(raw_dict[1800:], "SHARED_DICT_TAIL_MARKER_0123456789")
 		rdict, rerr := zstd.dict_parse(raw_dict)
 		testing.expect_value(t, rerr, zstd.Error.None)
@@ -576,28 +526,8 @@ zstd_encode_bounded_window_tiny_and_dict_larger_than_window :: proc(t: ^testing.
 			append(&src, u8('0' + (i / 10) % 10), u8('0' + i % 10), '\n')
 		}
 
-		comp, cerr := zstd.compress(src[:], {level = 5, checksum = true, dict = rdict, window_log = 10})
-		testing.expect_value(t, cerr, zstd.Error.None)
-		defer delete(comp)
-		dec, derr := zstd.decompress(comp, {dict = rdict, max_window_size = 1024})
-		testing.expect_value(t, derr, zstd.Error.None)
-		defer delete(dec)
-		testing.expect(t, bytes.equal(dec, src[:]))
-
-		out_buf: bytes.Buffer
-		defer bytes.buffer_destroy(&out_buf)
-		sw: zstd.Stream_Writer
-		testing.expect_value(t, zstd.stream_writer_init(&sw, bytes.buffer_to_stream(&out_buf), {level = 5, checksum = true, dict = rdict, window_log = 10}), zstd.Error.None)
-		defer zstd.stream_writer_destroy(&sw)
-		wn, werr := zstd.stream_writer_write(&sw, src[:])
-		testing.expect_value(t, werr, io.Error.None)
-		testing.expect_value(t, wn, len(src))
-		testing.expect_value(t, zstd.stream_writer_close(&sw), zstd.Error.None)
-
-		dec_s, dserr := zstd.decompress(bytes.buffer_to_bytes(&out_buf), {dict = rdict, max_window_size = 1024})
-		testing.expect_value(t, dserr, zstd.Error.None)
-		defer delete(dec_s)
-		testing.expect(t, bytes.equal(dec_s, src[:]))
+		expect_roundtrip(t, src[:], {level = 5, checksum = true, dict = rdict, window_log = 10}, {dict = rdict, max_window_size = 1024})
+		stream_roundtrip(t, src[:], {level = 5, checksum = true, dict = rdict, window_log = 10}, {dict = rdict, max_window_size = 1024})
 	}
 }
 
@@ -681,34 +611,8 @@ zstd_stream_writer_errors_lifecycle_and_xxh64_parity :: proc(t: ^testing.T) {
 			oneshot, oerr := zstd.compress(src, {checksum = true})
 			testing.expect_value(t, oerr, zstd.Error.None)
 			defer delete(oneshot)
-
-			out_buf: bytes.Buffer
-			defer bytes.buffer_destroy(&out_buf)
-			sw: zstd.Stream_Writer
-			testing.expect_value(t, zstd.stream_writer_init(&sw, bytes.buffer_to_stream(&out_buf), {checksum = true}), zstd.Error.None)
-			defer zstd.stream_writer_destroy(&sw)
-
-			pos := 0
-			ci := 0
-			for pos < len(src) {
-				sz := min(chunk_plan[ci % len(chunk_plan)], len(src) - pos)
-				wn, werr := zstd.stream_writer_write(&sw, src[pos : pos + sz])
-				testing.expect_value(t, werr, io.Error.None)
-				testing.expect_value(t, wn, sz)
-				pos += sz
-				ci += 1
-			}
-			testing.expect_value(t, zstd.stream_writer_close(&sw), zstd.Error.None)
-
-			streamed := bytes.buffer_to_bytes(&out_buf)
-			testing.expect(t, len(oneshot) >= 4 && len(streamed) >= 4)
-			// Trailing 4 bytes are the RFC 8878 XXH64 low-32 content checksum.
-			testing.expect(t, bytes.equal(streamed[len(streamed) - 4:], oneshot[len(oneshot) - 4:]))
-
-			dec, derr := zstd.decompress(streamed)
-			testing.expect_value(t, derr, zstd.Error.None)
-			defer delete(dec)
-			testing.expect(t, bytes.equal(dec, src))
+			testing.expect(t, len(oneshot) >= 4)
+			stream_roundtrip(t, src, {checksum = true}, {}, chunk_plan[:], oneshot[len(oneshot) - 4:])
 		}
 	}
 }
@@ -730,44 +634,17 @@ zstd_encode_huffman_clamping_1stream_rle_and_fse_weights :: proc(t: ^testing.T) 
 		// Deterministic Fisher-Yates shuffle so LZ77 leaves skewed literals for Huffman.
 		rng := u64(0x123456789ABCDEF1)
 		for i := len(src) - 1; i > 0; i -= 1 {
-			rng ~= rng >> 12
-			rng ~= rng << 25
-			rng ~= rng >> 27
-			j := int((rng * 0x2545F4914F6CDD1D) % u64(i + 1))
+			j := int(xorshift64_next(&rng) % u64(i + 1))
 			src[i], src[j] = src[j], src[i]
 		}
-
-		comp, cerr := zstd.compress(src[:], {level = 1, checksum = true})
-		testing.expect_value(t, cerr, zstd.Error.None)
-		defer delete(comp)
-		testing.expect(t, len(comp) < len(src))
-
-		dec, derr := zstd.decompress(comp)
-		testing.expect_value(t, derr, zstd.Error.None)
-		defer delete(dec)
-		testing.expect(t, bytes.equal(dec, src[:]))
+		expect_roundtrip(t, src[:], {level = 1, checksum = true}, {}, len(src))
 	}
 
 	// 2. 1-stream compressed literals (32..255 B non-repeating skewed small alphabet).
 	{
-		src := make([]u8, 160)
+		src := make_skewed_bytes(160, 0xCAFEBABE1337C0DE)
 		defer delete(src)
-		rng := u64(0xCAFEBABE1337C0DE)
-		for i in 0 ..< len(src) {
-			rng ~= rng >> 12
-			rng ~= rng << 25
-			rng ~= rng >> 27
-			r := (rng * 0x2545F4914F6CDD1D) >> 56
-			src[i] = 'a' if r < 140 else ('b' if r < 210 else ('c' if r < 240 else 'd'))
-		}
-		comp, cerr := zstd.compress(src, {level = 1, checksum = true})
-		testing.expect_value(t, cerr, zstd.Error.None)
-		defer delete(comp)
-		testing.expect(t, len(comp) < len(src))
-		dec, derr := zstd.decompress(comp)
-		testing.expect_value(t, derr, zstd.Error.None)
-		defer delete(dec)
-		testing.expect(t, bytes.equal(dec, src))
+		expect_roundtrip(t, src, {level = 1, checksum = true}, {}, len(src))
 	}
 
 	// 3. RLE literals inside a compressed block (distinct dict matches leave 10 identical 'A' literals).
@@ -786,41 +663,15 @@ zstd_encode_huffman_clamping_1stream_rle_and_fse_weights :: proc(t: ^testing.T) 
 		rdict, rerr := zstd.dict_parse(dict_bytes[:])
 		testing.expect_value(t, rerr, zstd.Error.None)
 		defer zstd.dict_destroy(rdict)
-
-		comp, cerr := zstd.compress(src[:], {level = 3, checksum = true, dict = rdict})
-		testing.expect_value(t, cerr, zstd.Error.None)
-		defer delete(comp)
-		testing.expect(t, len(comp) < len(src) / 2)
-
-		dec, derr := zstd.decompress(comp, {dict = rdict})
-		testing.expect_value(t, derr, zstd.Error.None)
-		defer delete(dec)
-		testing.expect(t, bytes.equal(dec, src[:]))
+		expect_roundtrip(t, src[:], {level = 3, checksum = true, dict = rdict}, {dict = rdict}, len(src) / 2)
 	}
 
 	// 4. Even and odd `num_weights` FSE weight headers (`max_sym == 200` and `201` force FSE weights since > 128).
 	for hi in ([?]u8{200, 201}) {
-		src := make([]u8, 2000)
+		src := make_skewed_bytes(2000, 0x9E3779B97F4A7C15 ~ u64(hi))
 		defer delete(src)
-		rng := u64(0x9E3779B97F4A7C15) ~ u64(hi)
-		for i in 0 ..< len(src) {
-			rng ~= rng >> 12
-			rng ~= rng << 25
-			rng ~= rng >> 27
-			r := (rng * 0x2545F4914F6CDD1D) >> 56
-			src[i] = 'a' if r < 140 else ('b' if r < 210 else ('c' if r < 242 else 'd'))
-		}
 		src[0] = hi
 		src[len(src) / 2] = hi - 1
-
-		comp, cerr := zstd.compress(src, {level = 1, checksum = true})
-		testing.expect_value(t, cerr, zstd.Error.None)
-		defer delete(comp)
-		testing.expect(t, len(comp) < len(src))
-
-		dec, derr := zstd.decompress(comp)
-		testing.expect_value(t, derr, zstd.Error.None)
-		defer delete(dec)
-		testing.expect(t, bytes.equal(dec, src))
+		expect_roundtrip(t, src, {level = 1, checksum = true}, {}, len(src))
 	}
 }

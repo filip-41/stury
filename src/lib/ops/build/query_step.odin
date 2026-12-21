@@ -74,9 +74,6 @@ query_emit_all_loop :: #force_inline proc "contextless" (q: ^Query, at: tape.Nod
 			dst := ([^]Query_Simple)(raw.data)[raw.len:]
 		} else {
 			query_reserve(q, &q.answers, n) or_return
-			if 2 * u64(v) < q.last_pos {
-				q.unsorted = true
-			}
 			raw := (^runtime.Raw_Dynamic_Array)(&q.answers)
 			dst := ([^]Query_Answer)(raw.data)[raw.len:]
 		}
@@ -89,9 +86,6 @@ query_emit_all_loop :: #force_inline proc "contextless" (q: ^Query, at: tape.Nod
 			v += STRIDE
 		}
 		raw.len += n
-		when !SIMPLE {
-			q.last_pos = 2 * u64(v - STRIDE)
-		}
 		return nil
 	}
 	for k := at + 1; k < end; {
@@ -439,8 +433,7 @@ query_step :: proc(q: ^Query) -> runtime.Allocator_Error #no_bounds_check {
 				}
 				kt := doc.nodes[key]
 				if !tape.text_decodes(kt) && kt.n <= 16 {
-					name := string(s)
-					if int(kt.n) != len(name) || !tape.raw_key_eq_short(raw_data(doc.src)[kt.lo:], raw_data(name), len(name)) {
+					if !raw_key_short_eq(doc.src, kt, string(s)) {
 						continue
 					}
 				} else if !tape.key_names(doc.format, doc.src, kt, string(s)) {
@@ -493,7 +486,7 @@ query_key_maybe :: #force_inline proc "contextless" (doc: ^tape.Document, key: t
 	if tape.text_decodes(t) {
 		return true
 	}
-	return lengths & (u64(1) << (t.n & 63)) != 0 && (t.n == 0 || heads & (u64(1) << (doc.src[t.lo] & 63)) != 0 && tails & (u64(1) << (doc.src[t.lo + u64(t.n) - 1] & 63)) != 0)
+	return raw_key_maybe(doc.src, t, lengths, heads, tails)
 }
 
 @(private = "file")

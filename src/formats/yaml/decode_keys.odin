@@ -1,6 +1,7 @@
 package yaml
 
 import "core:math"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -255,7 +256,7 @@ emit_slice :: proc "contextless" (src: []u8, t: tape.Token, state: rawptr, $emit
 		Wrap :: struct { inner: rawptr, emit: proc "contextless" (state: rawptr, b: u8) -> bool }
 		w := Wrap{inner = state, emit = emit}
 		_ = stream_scalar_bytes(src[t.lo:][:t.n], t.spelling, &w, proc "contextless" (st: rawptr, b: u8) -> bool {
-			if b == ' ' || b == '\t' || b == '\n' || b == '\r' { return true }
+			if kernel.is_ws(b) { return true }
 			wr := (^Wrap)(st)
 			return wr.emit(wr.inner, b)
 		})

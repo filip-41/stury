@@ -6,16 +6,17 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
 @(private)
-fast_scalar_ok :: #force_inline proc "contextless" (r: ^Record, t: tape.Token, is_binary: bool) -> bool #no_bounds_check {
+fast_scalar_ok :: #force_inline proc "contextless" (r: ^Record, t: tape.Token, bin_mode: Bin_Mode) -> bool #no_bounds_check {
 	#partial switch t.kind {
 	case .String:
 		return .Pure_String in r.fast_flags && .String in r.leaf_kinds
 	case .Number:
 		if .Pure_Number not_in r.fast_flags { return false }
-		if !is_binary {
+		if bin_mode == .Text {
 			if t.spelling == 0 || (t.spelling & tape.NUMBER_KIND) != 0 { return false }
 			return .Number in r.leaf_kinds || (.Integer in r.leaf_kinds && (t.spelling & ~u16(0x1F0)) == 0)
 		}
+		if bin_mode != .Binary_Typed { return false }
 		if t.spelling == 1 { return .Integer in r.leaf_kinds || .Number in r.leaf_kinds }
 		return t.spelling == 2 && .Number in r.leaf_kinds
 	case .True, .False:
@@ -76,16 +77,16 @@ checker_hook :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: 
 							if .In_Seq in f.flags {
 								if f.run_start == 0 && owner.req_end_u16 < 0xFFFF && i32((uintptr(s.b) - uintptr(f.block_start)) / size_of(Record)) >= i32(owner.req_end_u16) {
 									h.sp -= 1
-									return after_value(h, {s.a, f.parent_b, s.c}), .Next
+									return after_value({s.a, f.parent_b, s.c}), .Next
 								}
 							} else if .Required not_in owner.flags || (owner.members_u16 <= 64 && (f.seen_mask & h.plan.meta[owner.meta].required_mask) == h.plan.meta[owner.meta].required_mask) {
 								h.sp -= 1
-								return after_value(h, {s.a, f.parent_b, s.c}), .Next
+								return after_value({s.a, f.parent_b, s.c}), .Next
 							}
 						}
 					} else if .Pure_Array in owner.fast_flags {
 						h.sp -= 1
-						return after_value(h, {s.a, f.parent_b, s.c}), .Next
+						return after_value({s.a, f.parent_b, s.c}), .Next
 					}
 				}
 			}
@@ -94,9 +95,9 @@ checker_hook :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: 
 		if h.nf == 0 {
 			r := (^Record)(uintptr(s.b) - size_of(Record))
 			if t.kind <= .Plain {
-				if .Held not_in r.flags && fast_scalar_ok(r, t, h.is_binary) {
+				if .Held not_in r.flags && fast_scalar_ok(r, t, h.bin_mode) {
 					if h.sp > 0 && .Is_Object not_in h.frames[h.sp - 1].flags { h.frames[h.sp - 1].count += 1 }
-					return after_value(h, s), .Next
+					return after_value(s), .Next
 				}
 				return on_value(h, s, t)
 			}
@@ -106,7 +107,7 @@ checker_hook :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: 
 					if h.sp > 0 && .Is_Object not_in h.frames[h.sp - 1].flags { h.frames[h.sp - 1].count += 1 }
 					if (is_obj ? (.Trivial_Object in r.fast_flags) : (.Trivial_Array in r.fast_flags)) && h.dups != .Refuse {
 						h.skip_end = true
-						return after_value(h, s), .Skip
+						return after_value(s), .Skip
 					}
 					can_seq, next_b := container_entry(h, r, is_obj)
 					f := &h.frames[h.sp]
@@ -130,21 +131,16 @@ checker_step :: proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) ->
 
 @(private)
 checker_step_plain :: proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
-	if h.budget.nodes > 0 && t.kind != .End {
-		h.nodes_seen += 1
-		if h.nodes_seen > u64(h.budget.nodes) {
-			h.fatal = .Exceeded
-			return s, .Stop
-		}
-	}
-	if h.capture_depth > 0 { return checker_step_capture(h, s, t) }
-	if t.role == .Key { return on_key(h, s, t) }
-	if t.kind == .End { return on_end(h, s, t) }
-	return on_value(h, s, t)
+	return checker_step_impl(false, h, s, t)
 }
 
 @(private, cold)
 checker_step_xml :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
+	return checker_step_impl(true, h, s, t)
+}
+
+@(private = "file")
+checker_step_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
 	if h.budget.nodes > 0 && t.kind != .End {
 		h.nodes_seen += 1
 		if h.nodes_seen > u64(h.budget.nodes) {
@@ -155,7 +151,8 @@ checker_step_xml :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Re
 	if h.capture_depth > 0 { return checker_step_capture(h, s, t) }
 	if t.role == .Key { return on_key(h, s, t) }
 	if t.kind == .End { return on_end(h, s, t) }
-	return on_value_xml(h, s, t)
+	when XML { return on_value_xml(h, s, t) }
+	return on_value(h, s, t)
 }
 
 // Key handling (`on_key`).
@@ -165,7 +162,7 @@ on_key_named :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: 
 	was_seen, seen_ok := frame_mark_seen(h, f, idx)
 	if !seen_ok { return s, .Stop }
 	if was_seen {
-		if h.judge_dups && h.dups == .First { return s, .Skip if h.dups != .Refuse else .Next }
+		if h.judge_dups && h.dups == .First { return s, .Skip }
 		if h.dups == .First || h.dups == .Last || (h.dups == .Group && !h.in_doc_group) {
 			h.need_reread, h.dup_hit = true, true
 			return s, .Stop
@@ -188,7 +185,7 @@ on_key_named :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: 
 on_key :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
 	if h.sp == 0 { return s, .Next }
 	f := &h.frames[h.sp - 1]
-	if f.flags & KEY_COLD != {} || (t.spelling & tape.SPELLING_DECODE != 0) || (t.kind == .Number && h.is_binary) {
+	if f.flags & KEY_COLD != {} || (t.spelling & tape.SPELLING_DECODE != 0) || t.kind == .Number {
 		return on_key_cold(h, s, t)
 	}
 	if .In_Seq in f.flags && !flush_sequential(h, f, s.b) { return s, .Stop }
@@ -203,11 +200,11 @@ on_key :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.T
 	if .Has_Additional not_in owner.flags && .Has_Keys not_in owner.flags && .Counted not_in owner.flags && .Count_Keys not_in f.flags && !h.judge_dups && h.dups != .Refuse {
 		return {s.a, u64(uintptr(&h.plan.records[h.plan.nothing])), s.c}, .Skip
 	}
-	return on_key_unnamed_cold(h, s, t, f, owner, m, key_str, false)
+	return on_key_unnamed_cold(h, s, t, f, owner, key_str, false)
 }
 
 @(private)
-on_key_unnamed_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, f: ^Frame, owner: ^Record, m: ^Meta, key_str: string, owned: bool) -> (hook.Regs, hook.Action) #no_bounds_check {
+on_key_unnamed_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, f: ^Frame, owner: ^Record, key_str: string, owned: bool) -> (hook.Regs, hook.Action) #no_bounds_check {
 	context = h.ctx^
 	u := &h.plan.uses[owner.meta]
 	counted := .Counted in owner.flags
@@ -224,7 +221,7 @@ on_key_unnamed_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook
 		}
 		tr := tracker_at(h, int(f.tracker_idx))
 		if tracker_has(tr, key_str) {
-			if h.judge_dups && h.dups == .First { return s, .Skip if h.dups != .Refuse else .Next }
+			if h.judge_dups && h.dups == .First { return s, .Skip }
 			if h.dups == .First || h.dups == .Last || h.dups == .Group {
 				h.need_reread, h.dup_hit = true, true
 				return s, .Stop
@@ -256,11 +253,16 @@ on_key_unnamed_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook
 	if .Xml_Check in f.flags && xml_has_pending_wc(h) {
 		return {s.a, nothing_b, s.c}, .Next
 	}
+	return skip_key_action(h, f, {s.a, nothing_b, s.c})
+}
+
+@(private)
+skip_key_action :: #force_inline proc(h: ^Checker, f: ^Frame, s: hook.Regs) -> (hook.Regs, hook.Action) {
 	if h.dups != .Refuse {
-		if .Xml_Check in f.flags { xml_set_skip_attrs(h) }
-		return {s.a, nothing_b, s.c}, .Skip
+		if .Xml_Check in f.flags { xml_reset_pending(h, skip_next = true, pop_ns = false) }
+		return s, .Skip
 	}
-	return {s.a, nothing_b, s.c}, .Next
+	return {s.a, u64(uintptr(&h.plan.records[h.plan.nothing])), s.c}, .Next
 }
 
 // Ends `f`'s in-order run, giving the members it passed as `start ..< end`.
@@ -295,7 +297,7 @@ flush_sequential :: #force_inline proc "contextless" (h: ^Checker, f: ^Frame, cu
 @(private)
 can_stop_early :: #force_inline proc "contextless" (h: ^Checker) -> bool {
 	// A document walk reads each distinct member once, so only a stream must wait for a later duplicate.
-	return (h.sink == nil || h.quiet) && h.choice_depth == 0 && !((h.dups == .Group || h.dups == .Last && !stops_under_last(h)) && !h.judge_dups && !h.on_doc && h.sp > 0 && .Is_Object in h.frames[h.sp - 1].flags && .Is_Factored not_in h.frames[h.sp - 1].flags)
+	return (h.sink == nil || h.quiet) && h.choice_depth == 0 && !((h.dups == .Group || h.dups == .Last && !stops_under_last(h)) && !h.judge_dups && !h.on_doc && open_object_in(h, true))
 }
 
 // A first read with no sink stops at its first failure under `.Last` too. `check_stream` then walks the input once
@@ -305,24 +307,29 @@ stops_under_last :: #force_inline proc "contextless" (h: ^Checker) -> bool {
 	return h.parent == nil && h.sink == nil && !h.quiet && !h.no_factor && !h.on_doc
 }
 
-// Whether a walk left an object open, as only a stopped one does, whose later repeat of a key could take back a
-// failure under `.Last`.
+// Whether a walk left an object open (optionally requiring an unfactored one), whose later repeat of a key could take
+// back a failure under `.Last` or `.Group`.
 @(private)
-object_open :: proc "contextless" (h: ^Checker) -> bool #no_bounds_check {
+open_object_in :: proc "contextless" (h: ^Checker, require_unfactored: bool) -> bool #no_bounds_check {
 	for f in h.frames[:h.sp] {
-		if .Is_Object in f.flags { return true }
+		if .Is_Object in f.flags && (!require_unfactored || .Is_Factored not_in f.flags) { return true }
 	}
 	return false
 }
 
 @(private)
-after_value :: #force_inline proc "contextless" (h: ^Checker, s: hook.Regs) -> hook.Regs #no_bounds_check {
+after_value :: #force_inline proc "contextless" (s: hook.Regs) -> hook.Regs #no_bounds_check {
 	if s.b == 0 || s.b == u64(uintptr(&DEAD_RECORD)) { return s }
 	r := (^Record)(uintptr(s.b) - size_of(Record))
 	return {s.a, s.b + size_of(Record), s.c} if .Step in r.flags else s
 }
 
 // Hot value, container open, and container close (`on_value`, `open_container`, `on_end`).
+
+@(private)
+factor_active :: #force_inline proc "contextless" (h: ^Checker, r: ^Record, k: tape.Kind) -> bool {
+	return .Factored in r.flags && !h.no_factor && !h.judge_dups && factor_for_token(&h.plan.uses[r.meta], k) != nil
+}
 
 @(private)
 on_value :: proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) #no_bounds_check {
@@ -355,7 +362,7 @@ on_value_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker, s: h
 			if disjoint_miss { return fail_disjoint_arm(h, s, t, orig_r, r) }
 		}
 		if .Held in r.flags {
-			if !h.quiet && r != orig_r && !(.Factored in r.flags && factor_for_token(&h.plan.uses[r.meta], t.kind) != nil && !h.no_factor && !h.judge_dups) {
+			if !h.quiet && r != orig_r && !factor_active(h, r, t.kind) {
 				r = orig_r
 			}
 			when XML {
@@ -370,15 +377,15 @@ on_value_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker, s: h
 	}
 	if t.kind != .Object && t.kind != .Array {
 		when XML {
-			if fast_scalar_ok(r, t, h.is_binary) || r.rule_set == 0 {
+			if fast_scalar_ok(r, t, h.bin_mode) || r.rule_set == 0 {
 				xml_pop_ns_ctx(h)
-				return after_value(h, s), .Next
+				return after_value(s), .Next
 			}
 			out, act := on_value_scalar_slow(h, s, t, r)
 			xml_pop_ns_ctx(h)
 			return out, act
 		}
-		if fast_scalar_ok(r, t, h.is_binary) || r.rule_set == 0 { return after_value(h, s), .Next }
+		if fast_scalar_ok(r, t, h.bin_mode) || r.rule_set == 0 { return after_value(s), .Next }
 		return on_value_scalar_slow(h, s, t, r)
 	}
 	when XML { return open_container_xml(h, s, t, r, is_choice = false) }
@@ -389,9 +396,9 @@ on_value_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker, s: h
 on_value_scalar_slow :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record) -> (hook.Regs, hook.Action) #no_bounds_check {
 	l := &h.plan.leaves[r.rule_set - 1]
 	if t.kind == .String && (t.spelling & tape.SPELLING_ASCII != 0) && (t.spelling & tape.SPELLING_DECODE == 0) && .String in l.kinds && l.pattern == nil && l.formats == {} && l.flags & {.Has_Enum, .Xsd_Calendar} == {} {
-		if u64(t.n) >= l.min_length && u64(t.n) <= l.max_length { return after_value(h, s), .Next }
+		if u64(t.n) >= l.min_length && u64(t.n) <= l.max_length { return after_value(s), .Next }
 	}
-	if t.kind == .Number && !h.is_binary && .Fast in l.flags && t.spelling != 0 && (t.spelling & ~u16(0x1F0)) == 0 && (.Number in l.kinds || .Integer in l.kinds) {
+	if t.kind == .Number && h.bin_mode == .Text && .Fast in l.flags && t.spelling != 0 && (t.spelling & ~u16(0x1F0)) == 0 && (.Number in l.kinds || .Integer in l.kinds) {
 		if ((t.spelling >> 4) & 31) <= 18 && t.n > 0 {
 			p := h.src[t.lo:][:t.n]
 			neg := p[0] == '-'
@@ -401,7 +408,7 @@ on_value_scalar_slow :: #force_no_inline proc "contextless" (h: ^Checker, s: hoo
 			}
 			if neg { v = -v }
 			if (!l.minimum.set || v > l.minimum.int || (v == l.minimum.int && !l.minimum.exclusive)) && (!l.maximum.set || v < l.maximum.int || (v == l.maximum.int && !l.maximum.exclusive)) {
-				return after_value(h, s), .Next
+				return after_value(s), .Next
 			}
 		}
 	}
@@ -412,7 +419,7 @@ on_value_scalar_slow :: #force_no_inline proc "contextless" (h: ^Checker, s: hoo
 		if can_stop_early(h) { return s, .Stop }
 	}
 	if h.fatal != .None { return s, .Stop }
-	return after_value(h, s), .Next
+	return after_value(s), .Next
 }
 
 // Refuses with `.Exceeded` a nesting at the depth budget, or when `beyond` says another limit is reached.
@@ -463,7 +470,7 @@ open_container_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker
 	if (is_obj ? (.Trivial_Object in r.fast_flags) : (.Trivial_Array in r.fast_flags)) && h.dups != .Refuse && !is_choice {
 		when XML { xml_pop_ns_ctx(h) }
 		h.skip_end = true
-		return after_value(h, s), .Skip
+		return after_value(s), .Skip
 	}
 	can_seq, next_b := container_entry(h, r, is_obj)
 	saved_failed := h.failed
@@ -543,8 +550,8 @@ on_end :: proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token) -> (hook
 	}
 	if done_ok {
 		if .Is_Object in f.flags && h.failed && .Is_Choice not_in f.flags && can_stop_early(h) { return s, .Stop }
-		if .Is_Choice in f.flags && h.nf > 0 { return finish_choice_close_ctx(h, f, s, false) }
-		return after_value(h, {s.a, f.parent_b, s.c}), .Next
+		if .Is_Choice in f.flags && h.nf > 0 { return finish_choice_close(h, f, s, false) }
+		return after_value({s.a, f.parent_b, s.c}), .Next
 	}
-	return on_end_settle_cold(h, f, s, t)
+	return on_end_settle_cold(h, f, s)
 }

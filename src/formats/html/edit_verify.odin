@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:container/handle_map"
 import "core:slice"
 import base_sort "stury:lib/base/sort"
+import "stury:lib/base/spell"
 import "core:strings"
 import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
@@ -25,7 +26,7 @@ reread_verify :: proc(ov: ^Overlay, spec: Spec, build_opts: Options, out: []u8, 
 		simple := true
 		it := handle_map.dynamic_iterator_make(&ov.nodes)
 		ebuf: [128]u8 = ---
-		for n in edit.dynamic_iter_next(&it) {
+		for n, _ in handle_map.dynamic_iterate(&it) {
 			if !n.has_edits || (n.state == .Ancestor && len(n.facts) == 0) { continue }
 			if len(n.facts) > 0 || n.state != .Replaced || n.base == tape.NO_NODE || n.base == tape.ROOT { simple = false; break }
 			bn := ov.base.nodes[n.base]
@@ -119,7 +120,7 @@ collect_unlinked_dirty :: proc(ov: ^Overlay, sc: runtime.Allocator) -> ([]tape.N
 			if _, aerr := append(&out, bn); aerr != nil { return nil, false }
 		}
 	}
-	if len(out) > 1 { base_sort.ordered(out[:]) }
+	base_sort.ordered(out[:])
 	return out[:], true
 }
 
@@ -253,7 +254,7 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 					}
 				case .Object:
 					if bn.kind != .Object { return false }
-					cb, cerr := markup.collect_children_pairs(built, nb, sc)
+					cb, cerr := collect_children_pairs(built, nb, sc)
 					if cerr != nil { return false }
 					bi := 0
 					for m in n.members {
@@ -334,12 +335,12 @@ expected_html_text_item :: proc(ov: ^Overlay, it: Verify_Item, follow_by_base: b
 
 @(private = "file")
 verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.Node_Index, d: ^edit.Container_Delta, stack: ^[dynamic]Verify_Work, unlinked_dirty: []tape.Node_Index, follow_by_base: bool, sc: runtime.Allocator) -> bool {
-	ca, err_a := markup.collect_children_pairs(ov.base, a, sc)
+	ca, err_a := collect_children_pairs(ov.base, a, sc)
 	if err_a != nil { return false }
-	cb: []markup.Child_Pair
+	cb: []Child_Pair
 	if built.nodes[b].kind == .Object {
 		err_b: runtime.Allocator_Error
-		cb, err_b = markup.collect_children_pairs(built, b, sc)
+		cb, err_b = collect_children_pairs(built, b, sc)
 		if err_b != nil { return false }
 	}
 	items, err_i := make([dynamic]Verify_Item, 0, len(ca) + len(d.inserted_members), sc)
@@ -627,15 +628,80 @@ has_attr_fact :: proc "contextless" (cn: ^edit.Edit_Node) -> bool {
 	return false
 }
 
+// Key/value node-index pair of a flat `.Object` container.
+@(private)
+Child_Pair :: struct {
+	k, v: tape.Node_Index,
+}
+
+@(private)
+collect_children_pairs :: proc(doc: ^tape.Document, c: tape.Node_Index, a: runtime.Allocator) -> (pairs: []Child_Pair, err: runtime.Allocator_Error) {
+	if c == tape.NO_NODE || uint(c) >= uint(len(doc.nodes)) || doc.nodes[c].kind != .Object || doc.nodes[c].n <= 1 {
+		return nil, nil
+	}
+	out := make([dynamic]Child_Pair, 0, 8, a) or_return
+	for k, end := c + 1, tape.node_after(doc, c); k < end; {
+		v := tape.node_after(doc, k)
+		if _, aerr := append(&out, Child_Pair{k, v}); aerr != nil {
+			delete(out)
+			return nil, aerr
+		}
+		k = tape.node_after(doc, v)
+	}
+	return out[:], nil
+}
+
+// Applies attribute `Fact_Override`s from an overlay edit node to an ordered attribute list (arena-allocated).
+@(private = "file")
+apply_attr_fact_edits :: proc(
+	expected: ^[dynamic]markup.Attr_KV,
+	facts: []edit.Fact_Override,
+	case_fold: bool,
+	sc: runtime.Allocator,
+) -> runtime.Allocator_Error {
+	for f in facts {
+		if f.kind != .Attribute { continue }
+		if f.deleted || len(f.values) == 0 {
+			for i := len(expected^) - 1; i >= 0; i -= 1 {
+				if (spell.ascii_eq_fold(expected^[i].name, f.attr) if case_fold else expected^[i].name == f.attr) {
+					ordered_remove(expected, i)
+				}
+			}
+			continue
+		}
+		idx := -1
+		for it, i in expected^ {
+			if (spell.ascii_eq_fold(it.name, f.attr) if case_fold else it.name == f.attr) {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			expected^[idx].val = f.values[0]
+		} else {
+			aname := f.attr
+			if case_fold {
+				buf := make([]u8, len(f.attr), sc) or_return
+				for c, ci in transmute([]u8)f.attr {
+					buf[ci] = c | 0x20 if c - 'A' < 26 else c
+				}
+				aname = string(buf)
+			}
+			append(expected, markup.Attr_KV{aname, f.values[0]}) or_return
+		}
+	}
+	return nil
+}
+
 @(private = "file")
 verify_edited_attributes :: proc(orig: ^tape.Document, a: tape.Node_Index, cn: ^edit.Edit_Node, built: ^tape.Document, b: tape.Node_Index, sc: runtime.Allocator) -> bool {
 	buf, berr := make([dynamic]u8, 0, 64, sc)
 	if berr != nil { return false }
-	expected, eerr := tape.collect_doc_attrs(orig, a, &buf, sc)
-	got, gerr := tape.collect_doc_attrs(built, b, &buf, sc)
+	expected, eerr := markup.collect_doc_attrs(orig, a, &buf, sc)
+	got, gerr := markup.collect_doc_attrs(built, b, &buf, sc)
 	if eerr != nil || gerr != nil { return false }
 	html_ns := a > 0 && a != tape.ROOT && orig.nodes[a - 1].role == .Key && key_namespace(orig.nodes[a - 1]) == .Html
-	if markup.apply_attr_fact_edits(&expected, cn.facts[:], html_ns, sc) != nil { return false }
+	if apply_attr_fact_edits(&expected, cn.facts[:], html_ns, sc) != nil { return false }
 	if len(expected) != len(got) { return false }
 	for i in 0 ..< len(expected) { if expected[i] != got[i] { return false } }
 	return true

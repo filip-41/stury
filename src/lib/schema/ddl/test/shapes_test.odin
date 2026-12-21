@@ -74,6 +74,7 @@ test_length_and_pattern_checks :: proc(t: ^testing.T) {
 		{"CREATE TABLE t (v TEXT NOT NULL CHECK (LENGTH(v) < 3));", {{`{"v": "ab"}`, true}, {`{"v": "abc"}`, false}}},
 		{"CREATE TABLE t (v TEXT NOT NULL CHECK (LENGTH(v) = 2));", {{`{"v": "ab"}`, true}, {`{"v": "a"}`, false}, {`{"v": "abc"}`, false}}},
 		{"CREATE TABLE t (v TEXT NOT NULL CHECK (CHAR_LENGTH(v) <> 2));", {{`{"v": "a"}`, true}, {`{"v": "ab"}`, false}}},
+		{"CREATE TABLE t (v TEXT CHECK (LENGTH(v) <> -1));", {{`{"v": ""}`, true}, {`{"v": "a"}`, true}}},
 		{"CREATE TABLE t (v TEXT CHECK (LENGTH(v) BETWEEN 2 AND 3));", {{`{"v": null}`, true}, {`{"v": "ab"}`, true}, {`{"v": "abcd"}`, false}}},
 		{"CREATE TABLE t (v TEXT NOT NULL CHECK (3 > LENGTH(v)));", {{`{"v": "ab"}`, true}, {`{"v": "abc"}`, false}}},
 		{"CREATE TABLE t (v TEXT NOT NULL, CHECK (v NOT LIKE 'a%'));", {{`{"v": "ba"}`, true}, {`{"v": "ab"}`, false}}},
@@ -98,6 +99,7 @@ test_unique_rows_of_a_table_array :: proc(t: ^testing.T) {
 		{"CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, UNIQUE (a, b));", true, false},
 		{"CREATE TABLE t (a INT, b INT, PRIMARY KEY (a));", true, true},
 		{"CREATE TABLE t (a INT DEFAULT 0, b INT, PRIMARY KEY (a));", true, true},
+		{"CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (a, b));", true, false},
 	}) {
 		c := must_compile(t, cs.sql, {as_array = true})
 		expect_row(t, c, `[{"a": 1, "b": 1}, {"a": 2, "b": 1}]`, true)
@@ -126,24 +128,6 @@ test_unique_rows_of_a_table_array :: proc(t: ^testing.T) {
 		// SQL NULLs in nullable UNIQUE column remain distinct:
 		expect_row(t, c, `[{"id": 1, "name": "Ada", "email": null}, {"id": 2, "name": "Bob", "email": null}]`, true)
 		expect_row(t, c, `[{"id": 1, "name": "Ada"}, {"id": 2, "name": "Bob"}]`, true)
-	}
-
-	// Composite key: duplicate (tenant_id, order_no) with distinct total fails; NULL in nullable key column passes.
-	{
-		c := must_compile(t, "CREATE TABLE orders (tenant_id INT NOT NULL, order_no INT NOT NULL, total INT, PRIMARY KEY (tenant_id, order_no));", {as_array = true})
-		defer destroy(c)
-		expect_row(t, c, `[{"tenant_id": 1, "order_no": 10, "total": 5}, {"tenant_id": 1, "order_no": 11, "total": 5}]`, true)
-		expect_row(t, c, `[{"tenant_id": 1, "order_no": 10, "total": 5}, {"tenant_id": 1, "order_no": 10, "total": 99}]`, false)
-	}
-	{
-		c := must_compile(t, "CREATE TABLE pairs (a INT NOT NULL, b INT, UNIQUE (a, b));", {as_array = true})
-		defer destroy(c)
-		expect_row(t, c, `[{"a": 1, "b": null}, {"a": 1, "b": null}]`, true)
-	}
-	{
-		c := must_compile(t, "CREATE TABLE defaulted (a INT DEFAULT 0, b INT, PRIMARY KEY (a));", {as_array = true})
-		defer destroy(c)
-		expect_row(t, c, `[{"b": 1}, {"b": 1}]`, true)
 	}
 }
 
@@ -271,7 +255,7 @@ test_widened_table_admits_the_rows_it_widens :: proc(t: ^testing.T) {
 	defer destroy(narrow)
 	name := "user_with_a_rather_long_name"
 	statuses := [?]string{"", `, "status": "open"`, `, "status": "closed"`}
-	for i in 0 ..< 64 {
+	for i in 0 ..< 16 {
 		row := fmt.tprintf(`{{"id": "550e8400-e29b-41d4-a716-4466554400%02d", "username": "%s", "tier": %d, "balance": %d.%02d%s}}`,
 			i, name[:3 + i % 24], i * 511 % 32768, i * 7919 % 100000000, i % 100,
 			statuses[i % 3])

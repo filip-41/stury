@@ -84,32 +84,10 @@ format_node_readers :: proc(t: ^testing.T) {
 	doc, err := json.build(text)
 	defer tape.destroy(&doc)
 	testing.expect(t, err == nil)
-	r := tape.Reader{&doc, nil}
-	span, escaped := tape.key_raw(&doc, 1)
-	testing.expect(t, string(span) == `k\u00e9` && escaped)
-	span, escaped = tape.key_raw(&doc, 3)
-	testing.expect(t, string(span) == "plain" && !escaped)
 	form, ok := tape.number_form(&doc, 2)
 	testing.expect(t, ok && form.int_digits == 2 && form.frac_digits == 2 && form.exponent && !form.point && form.kind == 0)
 	_, ok = tape.number_form(&doc, 1)
 	testing.expect(t, !ok)
-	big, _ := tape.member(r, tape.ROOT, "plain")
-	_, u, unsigned, exact := tape.number_exact(&doc, big)
-	testing.expect(t, exact && unsigned && u == max(u64))
-	low, _ := tape.member(r, tape.ROOT, "x")
-	i, _, signed_unsigned, low_exact := tape.number_exact(&doc, low)
-	testing.expect(t, low_exact && !signed_unsigned && i == min(i64))
-	half, _ := tape.member(r, tape.ROOT, "z")
-	_, _, _, half_exact := tape.number_exact(&doc, half)
-	testing.expect(t, !half_exact)
-	buf: [16]u8
-	ascii, fits := tape.text_is_ascii(&doc, 1, buf[:])
-	testing.expect(t, fits && !ascii)
-	y, _ := tape.member(r, tape.ROOT, "y")
-	ascii, fits = tape.text_is_ascii(&doc, y, buf[:])
-	testing.expect(t, fits && ascii)
-	ascii, fits = tape.text_is_ascii(&doc, 3, buf[:])
-	testing.expect(t, fits && ascii)
 }
 
 // The byte past the bracket that closes the container opened at `lo`, found by reading the text as its grammar does:

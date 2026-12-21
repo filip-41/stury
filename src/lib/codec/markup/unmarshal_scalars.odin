@@ -2,7 +2,6 @@ package markup
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:math"
 import "core:time"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -70,7 +69,9 @@ fill_scalar_fast :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: rawp
 				(^string)(dst)^ = store_string_span(cx, cx.doc.src[tok.lo:][:tok.n]) or_return
 				return nil
 			}
-			(^string)(dst)^ = clone_token(cx, tok) or_return
+			s := clone_token(cx, tok) or_return
+			if len(s) == 0 && cx.bad_text { return bad_text_err() }
+			(^string)(dst)^ = s
 			return nil
 		}
 	case .Bool:
@@ -99,8 +100,8 @@ fill_scalar_fast :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: rawp
 			if num, ok := spell.number_strict(cx.doc.src, tok.lo, tok.lo + u64(tok.n)); ok {
 				#partial switch num.kind {
 				case .Float:
-					fv := transmute(f64)num.bits
-					if !math.is_nan(fv) && !math.is_inf(fv) { (^f64)(dst)^ = fv; return nil }
+					(^f64)(dst)^ = transmute(f64)num.bits
+					return nil
 				case .Int:
 					fv := f64(i64(num.bits))
 					if num.bits == 0 && cx.doc.src[tok.lo] == '-' { fv = -fv }
@@ -123,10 +124,10 @@ fill_scalar :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, v: tape.Node_Index, dst: rawptr
 	if ti.id == typed.Raw {
 		lo, hi := node.lo, node.lo + u64(node.n)
 		if node.kind > .Plain {
-			hi = lo
-			if cx.doc.format != nil && cx.doc.format.close_end != nil {
-				if end, ok := cx.doc.format.close_end(cx.doc, v); ok { hi = end }
-			}
+			if cx.doc.format == nil || cx.doc.format.close_end == nil { return tape.Bad_Option{"raw"} }
+			end, ok := cx.doc.format.close_end(cx.doc, v)
+			if !ok { return tape.Bad_Option{"raw"} }
+			hi = end
 		}
 		return store_raw_span(cx, dst, lo, hi)
 	}
@@ -135,7 +136,9 @@ fill_scalar :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, v: tape.Node_Index, dst: rawptr
 
 @(private = "file")
 store_raw_span :: proc(cx: ^Doc_Cx, dst: rawptr, lo, hi: u64) -> tape.Error {
+	if .Held in cx.doc.flags { return tape.Bad_Option{"raw"} }
 	if lo >= hi { (^string)(dst)^ = ""; return nil }
+	if lo > u64(len(cx.doc.src)) || hi > u64(len(cx.doc.src)) { return tape.Bad_Option{"raw"} }
 	(^string)(dst)^ = store_string_span(cx, cx.doc.src[lo:hi]) or_return
 	return nil
 }
@@ -169,13 +172,15 @@ fill_token_scalar :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: raw
 	base := runtime.type_info_base(ti)
 	#partial switch info in base.variant {
 	case ^runtime.Type_Info_String:
-		if info.is_cstring || info.encoding != .UTF_8 { return tape.Bad_Option{"type"} }
+		if !typed.is_utf8_string(info) { return tape.Bad_Option{"type"} }
 		if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_String) }
 		if tok.kind == .True || tok.kind == .False {
 			w := "true" if tok.kind == .True else "false"
 			(^string)(dst)^ = store_string_span(cx, transmute([]u8)w) or_return
 		} else {
-			(^string)(dst)^ = clone_token(cx, tok) or_return
+			s := clone_token(cx, tok) or_return
+			if len(s) == 0 && cx.bad_text { return bad_text_err() }
+			(^string)(dst)^ = s
 		}
 		return nil
 	case ^runtime.Type_Info_Boolean:
@@ -187,7 +192,7 @@ fill_token_scalar :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: raw
 		typed.write_size(uintptr(dst), 1 if val else 0, base.size)
 		return nil
 	case ^runtime.Type_Info_Integer:
-		if !is_native_endian(info.endianness) || !is_word_size(base.size) { return tape.Bad_Option{"type"} }
+		if !typed.is_platform_int(info) || !is_word_size(base.size) { return tape.Bad_Option{"type"} }
 		if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Integer) }
 		s := read_token_tmp(cx, tok) or_return
 		n, ok := spell.number_strict(transmute([]u8)s, 0, u64(len(s)))
@@ -196,7 +201,7 @@ fill_token_scalar :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: raw
 		}
 		return nil
 	case ^runtime.Type_Info_Float:
-		if info.endianness != .Platform || (base.size != 4 && base.size != 8) { return tape.Bad_Option{"type"} }
+		if !typed.is_platform_float(info) || (base.size != 4 && base.size != 8) { return tape.Bad_Option{"type"} }
 		if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Number) }
 		s := read_token_tmp(cx, tok) or_return
 		n, ok := spell.number_strict(transmute([]u8)s, 0, u64(len(s)))
@@ -206,24 +211,7 @@ fill_token_scalar :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: raw
 		}
 		return nil
 	case ^runtime.Type_Info_Enum:
-		if cx.read.plan != nil && cx.read.plan.options.enums == .Int {
-			if bi, ok := runtime.type_info_base(info.base).variant.(^runtime.Type_Info_Integer); ok {
-				if !is_native_endian(bi.endianness) { return tape.Bad_Option{"type"} }
-				if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Integer) }
-				s := read_token_tmp(cx, tok) or_return
-				n, nok := spell.number_strict(transmute([]u8)s, 0, u64(len(s)))
-				if !nok || n.kind == .Float { return doc_refuse(cx, fr, tok.lo, .Expected_Integer) }
-				ev, found := typed.enum_lookup_by_number(info, bi.signed, n)
-				if !found { return doc_refuse(cx, fr, tok.lo, .Not_A_Member) }
-				if !is_word_size(base.size) { return tape.Bad_Option{"type"} }
-				typed.write_size(uintptr(dst), ev, base.size)
-				return nil
-			}
-		}
-		if tok.kind > .Plain { return doc_refuse(cx, fr, tok.lo, .Expected_Name) }
-		s := read_token_tmp(cx, tok) or_return
-		ev, found := typed.enum_lookup_by_name(info, s)
-		if !found { return doc_refuse(cx, fr, tok.lo, .Not_A_Member) }
+		ev := decode_enum_token(cx, fr, tok, info) or_return
 		if !is_word_size(base.size) { return tape.Bad_Option{"type"} }
 		typed.write_size(uintptr(dst), ev, base.size)
 		return nil
@@ -232,14 +220,47 @@ fill_token_scalar :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, dst: raw
 }
 
 @(private)
-read_stable_or_buf_key :: proc(cx: ^Doc_Cx, ktok: ^tape.Token, src: []u8, held: bool) -> (s: string, in_buf: bool, err: runtime.Allocator_Error) {
-	if !tape.text_decodes(ktok^) && !held { return string(src[ktok.lo:][:ktok.n]), false, nil }
-	if tape.is_text_key(ktok^) { return tape.TEXT_KEY, false, nil }
-	if !held && cx.cfg.table_key != nil {
-		if fx := cx.cfg.table_key(src, ktok^); len(fx) > 0 { return fx, false, nil }
+decode_enum_token :: proc(cx: ^Doc_Cx, fr: ^Doc_Frame, tok: tape.Token, einfo: ^runtime.Type_Info_Enum, step: Maybe(tape.Step) = nil) -> (val: u64, err: tape.Error) {
+	if cx.read.plan != nil && cx.read.plan.options.enums == .Int {
+		bi, ok := runtime.type_info_base(einfo.base).variant.(^runtime.Type_Info_Integer)
+		if !ok || !typed.is_platform_int(bi) { return 0, tape.Bad_Option{"type"} }
+		if tok.kind > .Plain { return 0, doc_refuse(cx, fr, tok.lo, .Expected_Integer, step) }
+		s := read_token_tmp(cx, tok) or_return
+		n, nok := spell.number_strict(transmute([]u8)s, 0, u64(len(s)))
+		if !nok || n.kind == .Float { return 0, doc_refuse(cx, fr, tok.lo, .Expected_Integer, step) }
+		ev, found := typed.enum_lookup_by_number(einfo, bi.signed, n)
+		if !found { return 0, doc_refuse(cx, fr, tok.lo, .Not_A_Member, step) }
+		return ev, nil
 	}
-	decoded := read_key_slow(cx, ktok) or_return
-	return decoded, true, nil
+	if tok.kind > .Plain { return 0, doc_refuse(cx, fr, tok.lo, .Expected_Name, step) }
+	s := read_token_tmp(cx, tok) or_return
+	ev, found := typed.enum_lookup_by_name(einfo, s)
+	if !found { return 0, doc_refuse(cx, fr, tok.lo, .Not_A_Member, step) }
+	return ev, nil
+}
+
+@(private = "file")
+decode_token_buf :: #force_inline proc(cx: ^Doc_Cx, t: tape.Token) -> (res: string, err: runtime.Allocator_Error) {
+	tr := tape.text_room(cx.doc, t)
+	if tr < 0 { cx.bad_text = true; return "", nil }
+	room := max(tr, int(t.n))
+	if room == 0 { return "", nil }
+	ensure_buf(cx, max(room, 64)) or_return
+	s, ok := tape.node_text(cx.doc, t, cx.buf[:])
+	if !ok { cx.bad_text = true; return "", nil }
+	return s, nil
+}
+
+@(private)
+read_stable_or_buf_key :: proc(cx: ^Doc_Cx, ktok: ^tape.Token) -> (s: string, in_buf: bool, err: tape.Error) {
+	if !tape.text_decodes(ktok^) && .Held not_in cx.doc.flags { return string(cx.doc.src[ktok.lo:][:ktok.n]), false, nil }
+	if tape.is_text_key(ktok^) { return tape.TEXT_KEY, false, nil }
+	if .Held not_in cx.doc.flags && cx.cfg.table_key != nil {
+		if fx := cx.cfg.table_key(cx.doc.src, ktok^); len(fx) > 0 { return fx, false, nil }
+	}
+	res := read_key_slow(cx, ktok) or_return
+	if len(res) == 0 && cx.bad_text { return "", false, bad_text_err() }
+	return res, true, nil
 }
 
 @(private, cold)
@@ -249,29 +270,39 @@ read_key_slow :: #force_no_inline proc(cx: ^Doc_Cx, tok: ^tape.Token) -> (res: s
 	if .Held not_in cx.doc.flags && cx.cfg.table_key != nil {
 		if fx := cx.cfg.table_key(cx.doc.src, t); len(fx) > 0 { return fx, nil }
 	}
-	ensure_buf(cx, max(tape.text_room(cx.doc, t), int(t.n), 64)) or_return
-	s, ok := tape.node_text(cx.doc, t, cx.buf[:])
-	return s if ok else "", nil
+	return decode_token_buf(cx, t)
+}
+
+@(private, cold)
+bad_text_err :: #force_no_inline proc "contextless" () -> tape.Error {
+	return tape.Bad_Option{"text"}
 }
 
 @(private)
 path_token_name :: proc "contextless" (cx: ^Doc_Cx, tok: tape.Token) -> string {
 	if tape.is_text_key(tok) { return tape.TEXT_KEY }
-	if !tape.text_decodes(tok) && .Held not_in cx.doc.flags && tok.n > 0 { return string(cx.doc.src[tok.lo:][:tok.n]) }
+	if .Held in cx.doc.flags { return "" }
 	if cx.cfg.table_key != nil {
 		if fx := cx.cfg.table_key(cx.doc.src, tok); len(fx) > 0 { return fx }
 	}
-	return string(cx.doc.src[tok.lo:][:tok.n])
+	if !tape.text_decodes(tok) && tok.n > 0 && tok.lo <= u64(len(cx.doc.src)) && u64(tok.n) <= u64(len(cx.doc.src)) - tok.lo {
+		return string(cx.doc.src[tok.lo:][:tok.n])
+	}
+	return ""
 }
 
 @(private)
-read_token_tmp :: proc(cx: ^Doc_Cx, tok: tape.Token) -> (res: string, err: runtime.Allocator_Error) {
+read_token_tmp :: proc(cx: ^Doc_Cx, tok: tape.Token) -> (res: string, err: tape.Error) {
 	if !tape.text_decodes(tok) && .Held not_in cx.doc.flags { return string(cx.doc.src[tok.lo:][:tok.n]), nil }
 	t := tok
-	if t.role == .Key { return read_key_slow(cx, &t) }
-	ensure_buf(cx, max(tape.text_room(cx.doc, t), int(t.n), 64)) or_return
-	s, ok := tape.node_text(cx.doc, t, cx.buf[:])
-	return s if ok else "", nil
+	if t.role == .Key {
+		s := read_key_slow(cx, &t) or_return
+		if len(s) == 0 && cx.bad_text { return "", bad_text_err() }
+		return s, nil
+	}
+	s := decode_token_buf(cx, t) or_return
+	if len(s) == 0 && cx.bad_text { return "", bad_text_err() }
+	return s, nil
 }
 
 @(private)
@@ -288,11 +319,8 @@ clone_token :: proc(cx: ^Doc_Cx, tok: tape.Token) -> (cloned: string, err: runti
 	if !tape.text_decodes(tok) && .Held not_in cx.doc.flags {
 		return store_string_span(cx, cx.doc.src[tok.lo:][:tok.n])
 	}
-	room := max(tape.text_room(cx.doc, tok), int(tok.n))
-	if room == 0 { return "", nil }
-	ensure_buf(cx, room) or_return
-	s, ok := tape.node_text(cx.doc, tok, cx.buf[:])
-	if !ok || len(s) == 0 { return "", nil }
+	s := decode_token_buf(cx, tok) or_return
+	if len(s) == 0 { return "", nil }
 	if cx.read.borrow_strings && .Held not_in cx.doc.flags && u64(len(s)) == u64(tok.n) && tok.lo <= u64(len(cx.doc.src)) && u64(tok.n) <= u64(len(cx.doc.src)) - tok.lo {
 		raw := string(cx.doc.src[tok.lo:][:tok.n])
 		if s == raw { return raw, nil }

@@ -62,7 +62,7 @@ save_slot :: #force_inline proc(m: ^Matcher, slot, val: int, $SET: bool) -> bool
 @(private = "file", require_results)
 branch :: #force_inline proc(m: ^Matcher, target: i32, pos: int, $SET: bool) -> bool {
 	when SET {
-		if u64(len(m.stack)) * size_of(Entry) + u64(len(m.log)) * size_of(u32) >= u64(m.room >> 1) {
+		if set_room_full(m) {
 			m.err = MEMORY_OUT
 			return false
 		}
@@ -160,11 +160,7 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 				// A \K in a look-ahead may keep past the end, where Oniguruma starts the match at its end.
 				if !re.longest {
 					if caps := m.caps; len(caps) > 0 {
-						src := slots[:len(caps)]
-						for &dst, i in caps {
-							dst = src[i]
-						}
-						caps[0], caps[1] = min(caps[0], pos), pos
+						write_caps(caps, slots, min(slots[0], pos), pos)
 					}
 					return true
 				}
@@ -287,11 +283,7 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 							w += 1
 						}
 					}
-					when SET {
-						shrink_len(m.stack, w)
-					} else {
-						resize(m.stack, w)
-					}
+					shrink_len(m.stack, w)
 					// A look-behind continues where its body ends. Oniguruma's look-behind of one length does not
 					// restore the position, which leaves it where it began, or past that when it began within a
 					// character. ECMA's matches leftwards, so it is restored.
@@ -331,6 +323,7 @@ run :: proc(m: ^Matcher, at: int, $EXT, $SET: bool) -> bool {
 			case .Linebreak:
 				// Oniguruma's \R is (?>\r\n|[\n\v\f\r\x{85}\x{2028}\x{2029}]), whose second alternative costs a retry.
 				next := linebreak(s, pos)
+				// pos >= 0 implies next == pos + 2 guarantees 0 <= pos < len(s)
 				if next != pos + 2 || s[pos] != '\r' {
 					charge_retry(m, SET) or_return
 				}
@@ -566,7 +559,13 @@ backtrack :: proc(m: ^Matcher, pc, pos: ^int, $EXT, $SET: bool) -> bool {
 			src := m.s[:m.limit] when EXT else m.s
 			next := step(m.re, m.re.insts[e.pc + 1], src, e.a)
 			if next < 0 {
-				charge_retry(m, SET) or_return
+				when SET {
+					if m.limited {
+						charge_retry(m, true) or_return
+					}
+				} else {
+					charge_retry(m, false) or_return
+				}
 				continue
 			}
 			when SET {
@@ -586,12 +585,10 @@ backtrack :: proc(m: ^Matcher, pc, pos: ^int, $EXT, $SET: bool) -> bool {
 			undo(m, e, EXT)
 			continue
 		}
-		m.retries += 1
-		when !SET {
-			if m.retries > m.retry_cap {
-				m.err = STEPS_OUT
-				return false
-			}
+		when SET {
+			m.retries += 1
+		} else {
+			charge_retry(m, false) or_return
 		}
 		return true
 	}

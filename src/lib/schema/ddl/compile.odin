@@ -9,13 +9,11 @@ import "core:strings"
 import "stury:lib/schema/rules"
 
 Compile_Options :: struct {
-	table_name:       string,
-	as_array:         bool,
-	strict_columns:   Maybe(bool),
-	default_optional: Maybe(bool),
-	assert_format:    Maybe(bool),
+	table_name:    string,
+	as_array:      bool,
+	assert_format: Maybe(bool),
 	// When true, rejects uncompiled CHECKs at compile time; otherwise counts them in `Sql_Table_Ext.uncompiled_checks`.
-	strict_checks:    bool,
+	strict_checks: bool,
 }
 
 // Compiles the table `opts.table_name` names, or the first, into the description of its rows.
@@ -50,39 +48,32 @@ select_table :: proc(parsed: ^Parsed, want: string, err_alloc: runtime.Allocator
 	if want == "" {
 		return &parsed.tables[0], {}
 	}
-	dot := strings.index_byte(want, '.')
-	want_schema := want[:dot] if dot >= 0 else ""
-	want_name := want[dot + 1:] if dot >= 0 else want
-	for &t in parsed.tables {
-		if ascii_eq_fold(t.name, want_name) && (want_schema == "" || ascii_eq_fold(t.schema_name, want_schema)) {
-			return &t, {}
-		}
+	want_schema, want_name := fk_ref_parts(want)
+	if tbl := find_table(parsed.tables, want_schema, want_name, allow_bare = false); tbl != nil {
+		return tbl, {}
 	}
 	return nil, make_error(.No_Table, "requested table not found in SQL DDL", err_alloc, table = want)
 }
 
 @(private)
 Compiler :: struct {
-	parsed:           ^Parsed,
-	tbl:              ^Table_Def,
-	d:                ^rules.Description,
-	opts:             Compile_Options,
-	strict_columns:   bool,
-	default_optional: bool,
-	assert_format:    bool,
-	strict_checks:    bool,
-	col_not_null:     []bool,
-	col_non_null_k:   []rules.Kinds,
-	allocator:        runtime.Allocator,
-	scratch:          runtime.Allocator,
-	work:             [dynamic]Expr_Index,
-	col_conjuncts:    [dynamic]Expr_Index,
-	single_stack:     [dynamic]Expr_Index,
-	eval_stack:       [dynamic]Eval_Frame,
-	eval_results:     [dynamic]Eval_Result,
-	uncompiled:       int,
-	err:              Error,
-	oom:              bool,
+	parsed:         ^Parsed,
+	tbl:            ^Table_Def,
+	d:              ^rules.Description,
+	assert_format:  bool,
+	strict_checks:  bool,
+	col_not_null:   []bool,
+	col_non_null_k: []rules.Kinds,
+	allocator:      runtime.Allocator,
+	scratch:        runtime.Allocator,
+	work:           [dynamic]Expr_Index,
+	col_conjuncts:  [dynamic]Expr_Index,
+	single_stack:   [dynamic]Expr_Index,
+	eval_stack:     [dynamic]Eval_Frame,
+	eval_results:   [dynamic]Eval_Result,
+	uncompiled:     int,
+	err:            Error,
+	oom:            bool,
 }
 
 @(private)
@@ -116,9 +107,6 @@ c_keep :: proc(c: ^Compiler, s: string) -> string {
 	}
 	return cp
 }
-
-@(private)
-destroy_node_slices :: #force_inline proc(n: ^rules.Node, a: runtime.Allocator) { rules.node_destroy_slices(n, a) }
 
 @(private)
 c_add_node :: proc(c: ^Compiler, n: rules.Node) -> rules.Node_Index {
@@ -176,11 +164,6 @@ c_add_array :: proc(c: ^Compiler, a: rules.Array) -> i32 {
 		return -1
 	}
 	return i32(len(c.d.arrays) - 1)
-}
-
-@(private)
-c_find_col :: proc(c: ^Compiler, name: string) -> int {
-	return column_index(c.tbl, name)
 }
 
 @(private)
@@ -267,30 +250,27 @@ compile_table_description :: proc(
 	}
 
 	c := Compiler {
-		parsed           = parsed,
-		tbl              = tbl,
-		d                = &d,
-		opts             = opts,
-		strict_columns   = opts.strict_columns.? or_else true,
-		default_optional = opts.default_optional.? or_else true,
-		assert_format    = opts.assert_format.? or_else true,
-		strict_checks    = opts.strict_checks,
-		col_not_null     = col_nn,
-		col_non_null_k   = col_kinds,
-		allocator        = allocator,
-		scratch          = scratch,
-		work             = make([dynamic]Expr_Index, scratch),
-		col_conjuncts    = make([dynamic]Expr_Index, scratch),
-		single_stack     = make([dynamic]Expr_Index, scratch),
-		eval_stack       = make([dynamic]Eval_Frame, scratch),
-		eval_results     = make([dynamic]Eval_Result, scratch),
+		parsed         = parsed,
+		tbl            = tbl,
+		d              = &d,
+		assert_format  = opts.assert_format.? or_else true,
+		strict_checks  = opts.strict_checks,
+		col_not_null   = col_nn,
+		col_non_null_k = col_kinds,
+		allocator      = allocator,
+		scratch        = scratch,
+		work           = make([dynamic]Expr_Index, scratch),
+		col_conjuncts  = make([dynamic]Expr_Index, scratch),
+		single_stack   = make([dynamic]Expr_Index, scratch),
+		eval_stack     = make([dynamic]Eval_Frame, scratch),
+		eval_results   = make([dynamic]Eval_Result, scratch),
 	}
 
 	for col, i in tbl.columns {
 		c.col_not_null[i] = col.not_null || col.primary_key
 	}
 	for pk_col in tbl.primary_key {
-		if idx := c_find_col(&c, pk_col); idx >= 0 {
+		if idx := column_index(c.tbl, pk_col); idx >= 0 {
 			c.col_not_null[idx] = true
 		}
 	}
@@ -326,7 +306,7 @@ compile_table_description :: proc(
 				break
 			}
 			if target_col, is_single := check_single_column(&c, conj); is_single {
-				apply_column_check(&c, target_col, col_node_ids[target_col], conj, &col_extras[target_col], &row_sql_checks)
+				apply_column_check(&c, target_col, col_node_ids[target_col], conj, &col_extras[target_col], nil)
 			} else if sql_chk, is_cross := try_compile_cross_col_check(&c, conj); is_cross {
 				_ = c_push(&c, &row_sql_checks, sql_chk)
 			} else if obj_chk, compiled, _ := compile_bool_expr(&c, conj, -1, {}); compiled && obj_chk != rules.NONE {
@@ -340,7 +320,7 @@ compile_table_description :: proc(
 
 	// A table check may make a column not null, so `required` waits for every check.
 	for &m, i in members {
-		m.required = c.col_not_null[i] && !(c.default_optional && tbl.columns[i].has_default)
+		m.required = c.col_not_null[i] && !tbl.columns[i].has_default
 	}
 	for i in 0 ..< ncols {
 		if len(col_extras[i]) == 0 {
@@ -348,7 +328,7 @@ compile_table_description :: proc(
 		}
 		n := &d.nodes[col_node_ids[i]]
 		if len(col_extras[i]) == 1 && can_inline_single_all_of(n, &d.nodes[col_extras[i][0]]) {
-			inline_into(n, &d.nodes[col_extras[i][0]], allocator, &c.oom)
+			inline_into(n, &d.nodes[col_extras[i][0]])
 		} else if sl, serr := slice.clone(col_extras[i][:], allocator); serr != nil || len(sl) < len(col_extras[i]) {
 			delete(sl, allocator)
 			c.oom = true
@@ -360,7 +340,7 @@ compile_table_description :: proc(
 		}
 	}
 
-	add_node := c_scalar(&c, rules.Node{kinds = {}}) if c.strict_columns else rules.NONE
+	add_node := c_scalar(&c, rules.Node{kinds = {}})
 	members_owned = false
 	obj_idx := c_add_object(&c, rules.Object{members = members, additional = add_node, keys = rules.NONE})
 	if c_failed(&c) {
@@ -393,7 +373,9 @@ compile_table_description :: proc(
 			}
 		}
 		efks: []rules.Sql_Foreign_Key
-		epk, euniq, efks = ext_keys_and_fks(&c, members)
+		if !c.oom {
+			epk, euniq, efks = ext_keys_and_fks(&c, members)
+		}
 		d.ext = rules.Sql_Table_Ext{
 			schema_name       = c_keep(&c, tbl.schema_name),
 			table_name        = row_node.title,
@@ -464,6 +446,11 @@ build_array_keys :: proc(c: ^Compiler, pk: []string, uniq: [][]string) -> []rule
 }
 
 @(private)
+expr_table_ok :: proc "contextless" (c: ^Compiler, e: Expr) -> bool {
+	return e.table_qual == "" || ascii_eq_fold(e.table_qual, c.tbl.name)
+}
+
+@(private)
 expr_matches_col :: proc "contextless" (c: ^Compiler, e: Expr, col_name: string) -> bool {
-	return (e.table_qual == "" || ascii_eq_fold(e.table_qual, c.tbl.name)) && ascii_eq_fold(e.ident, col_name)
+	return expr_table_ok(c, e) && ascii_eq_fold(e.ident, col_name)
 }

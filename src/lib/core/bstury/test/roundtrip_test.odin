@@ -1,5 +1,6 @@
 package bstury_test
 
+import "base:runtime"
 import "core:bytes"
 import "core:testing"
 import "stury:engine"
@@ -23,6 +24,16 @@ import "stury:lib/ops/edit"
 import "stury:lib/ops/write"
 import "stury:lib/query"
 import testkit "stury:testkit/util"
+
+@(private = "file")
+must_save_load :: proc(t: ^testing.T, doc: ^tape.Document, save_opts := bstury.Save_Options{}, load_opts := bstury.Load_Options{}, loc := #caller_location) -> bstury.Loaded_Document {
+	blob, serr := bstury.save_document(doc, save_opts)
+	testing.expect_value(t, serr.kind, bstury.Error_Kind.None, loc = loc)
+	defer delete(blob)
+	ld, lerr := bstury.load_document(blob, load_opts)
+	testing.expect_value(t, lerr.kind, bstury.Error_Kind.None, loc = loc)
+	return ld
+}
 
 @(private = "file")
 roundtrip_check_json :: proc(t: ^testing.T, doc: ^tape.Document, save_opts := bstury.Save_Options{}, loc := #caller_location) {
@@ -70,18 +81,11 @@ roundtrip_json_jsonc_json5_and_exact_numbers :: proc(t: ^testing.T) {
 	defer tape.destroy(&edoc)
 	want_jcs, _, _ := json.write(&edoc, .Json, {jcs = true})
 	defer delete(want_jcs)
-	eblob, eserr := bstury.save_document(&edoc, {exact_numbers = true, preserve_source = true})
-	testing.expect_value(t, eserr.kind, bstury.Error_Kind.None)
-	defer delete(eblob)
-	eloaded, elerr := bstury.load_document(eblob)
-	testing.expect_value(t, elerr.kind, bstury.Error_Kind.None)
-	defer bstury.destroy_loaded(&eloaded)
-	testing.expect_value(t, string(eloaded.raw_source), exact_src)
-	// Exact spelling `10.50` is preserved verbatim in non-JCS JSON!
+	eloaded := must_save_load(t, &edoc, {exact_numbers = true})
+	defer bstury.destroy(&eloaded)
 	exact_out, _, _ := json.write(&eloaded.document)
 	defer delete(exact_out)
 	testing.expect_value(t, string(exact_out), exact_src)
-	// JCS output matches original document's JCS output byte-for-byte!
 	jcs_out, _, jcs_err := json.write(&eloaded.document, .Json, {jcs = true})
 	testing.expect_value(t, jcs_err, write.Error(nil))
 	defer delete(jcs_out)
@@ -94,29 +98,29 @@ roundtrip_json_jsonc_json5_and_exact_numbers :: proc(t: ^testing.T) {
 	defer tape.destroy(&cdoc)
 	want_c, _, _ := json.write(&cdoc, .Jsonc)
 	defer delete(want_c)
-	cblob, cserr := bstury.save_document(&cdoc)
-	testing.expect_value(t, cserr.kind, bstury.Error_Kind.None)
-	defer delete(cblob)
-	cloaded, clerr := bstury.load_document(cblob)
-	testing.expect_value(t, clerr.kind, bstury.Error_Kind.None)
-	defer bstury.destroy_loaded(&cloaded)
+	cloaded := must_save_load(t, &cdoc)
+	defer bstury.destroy(&cloaded)
 	got_c, _, _ := json.write(&cloaded.document, .Jsonc)
 	defer delete(got_c)
 	testing.expect_value(t, string(got_c), string(want_c))
 
-	// JSON5 with non-finite floats & hex ints: verify semantic round-trip via re-parse (and style preservation when requested).
+	// JSON5 with non-finite floats & hex ints.
 	j5_src := `{inf: Infinity, ninf: -Infinity, nan: NaN, hex: 0x2a}`
 	j5doc, j5err := json.build(transmute([]u8)j5_src, .Json5)
 	testing.expect_value(t, j5err, tape.Error(nil))
 	defer tape.destroy(&j5doc)
-	j5blob, _ := bstury.save_document(&j5doc)
-	defer delete(j5blob)
-	j5loaded, j5lerr := bstury.load_document(j5blob)
-	testing.expect_value(t, j5lerr.kind, bstury.Error_Kind.None)
-	defer bstury.destroy_loaded(&j5loaded)
+	j5loaded := must_save_load(t, &j5doc)
+	defer bstury.destroy(&j5loaded)
 	got_j5, _, _ := json.write(&j5loaded.document, .Json5)
 	defer delete(got_j5)
 	testing.expect_value(t, string(got_j5), `{"inf":Infinity,"ninf":-Infinity,"nan":NaN,"hex":42}`)
+
+	// C2: dict keys of length 23 and 31 differing only in middle bytes [8..15) / [16..23) stay distinct.
+	mid_src := `{"01234567AAAAAAAA8901234":1,"01234567BBBBBBBB8901234":2,"0123456789012345XXXXXXXX6789012":3,"0123456789012345YYYYYYYY6789012":4}`
+	mdoc, merr := json.build(transmute([]u8)mid_src)
+	testing.expect_value(t, merr, tape.Error(nil))
+	defer tape.destroy(&mdoc)
+	roundtrip_check_json(t, &mdoc, {})
 }
 
 @(test)
@@ -134,13 +138,8 @@ roundtrip_yaml_typed_keys_tags_anchors_comments_styles :: proc(t: ^testing.T) {
 	testing.expect_value(t, werr1, write.Error(nil))
 	defer delete(want_yaml)
 
-	blob, serr := bstury.save_document(&doc, {preserve_styles = true, compression = .Zstd})
-	testing.expect_value(t, serr.kind, bstury.Error_Kind.None)
-	defer delete(blob)
-
-	loaded, lerr := bstury.load_document(blob)
-	testing.expect_value(t, lerr.kind, bstury.Error_Kind.None)
-	defer bstury.destroy_loaded(&loaded)
+	loaded := must_save_load(t, &doc, {preserve_styles = true, compression = .Zstd})
+	defer bstury.destroy(&loaded)
 	testing.expect(t, .Dates in loaded.document.flags)
 
 	got_yaml, _, werr2 := yaml.write(&loaded.document, .Yaml_1_2, {format = y11_opts})
@@ -163,13 +162,8 @@ roundtrip_toml_dates_and_comments :: proc(t: ^testing.T) {
 	testing.expect_value(t, werr1, write.Error(nil))
 	defer delete(want_toml)
 
-	blob, serr := bstury.save_document(&doc)
-	testing.expect_value(t, serr.kind, bstury.Error_Kind.None)
-	defer delete(blob)
-
-	loaded, lerr := bstury.load_document(blob)
-	testing.expect_value(t, lerr.kind, bstury.Error_Kind.None)
-	defer bstury.destroy_loaded(&loaded)
+	loaded := must_save_load(t, &doc)
+	defer bstury.destroy(&loaded)
 
 	got_toml, _, werr2 := toml.write(&loaded.document, .Toml_1_1)
 	testing.expect_value(t, werr2, write.Error(nil))
@@ -191,13 +185,8 @@ roundtrip_xml_and_html_namespaces_attrs_mixed :: proc(t: ^testing.T) {
 	testing.expect_value(t, xwerr1, write.Error(nil))
 	defer delete(want_xml)
 
-	xblob, xserr := bstury.save_document(&xdoc, {compression = .Zstd})
-	testing.expect_value(t, xserr.kind, bstury.Error_Kind.None)
-	defer delete(xblob)
-
-	xloaded, xlerr := bstury.load_document(xblob)
-	testing.expect_value(t, xlerr.kind, bstury.Error_Kind.None)
-	defer bstury.destroy_loaded(&xloaded)
+	xloaded := must_save_load(t, &xdoc, {compression = .Zstd})
+	defer bstury.destroy(&xloaded)
 
 	got_xml, _, xwerr2 := xml.write(&xloaded.document, .Xml)
 	testing.expect_value(t, xwerr2, write.Error(nil))
@@ -223,13 +212,8 @@ roundtrip_xml_and_html_namespaces_attrs_mixed :: proc(t: ^testing.T) {
 	testing.expect_value(t, hwerr1, write.Error(nil))
 	defer delete(want_html)
 
-	hblob, hserr := bstury.save_document(&hdoc)
-	testing.expect_value(t, hserr.kind, bstury.Error_Kind.None)
-	defer delete(hblob)
-
-	hloaded, hlerr := bstury.load_document(hblob)
-	testing.expect_value(t, hlerr.kind, bstury.Error_Kind.None)
-	defer bstury.destroy_loaded(&hloaded)
+	hloaded := must_save_load(t, &hdoc)
+	defer bstury.destroy(&hloaded)
 
 	got_html, _, hwerr2 := html.write(&hloaded.document, .Html)
 	testing.expect_value(t, hwerr2, write.Error(nil))
@@ -237,6 +221,16 @@ roundtrip_xml_and_html_namespaces_attrs_mixed :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(got_html), string(want_html))
 	testing.expect(t, .Fold_Css in hloaded.document.format.caps)
 	testing.expect_value(t, hloaded.document.format.dups, tape.Duplicates.Group)
+	// C1: format_for preserves multiple combined cap bits independently.
+	combined_src := `{"a":1}`
+	cfdoc, _ := json.build(transmute([]u8)combined_src)
+	defer tape.destroy(&cfdoc)
+	cf_fmt := cfdoc.format^
+	cf_fmt.caps += {.Fold_Css, .Ext_Tags, .Plain_Exprs}
+	cfdoc.format = &cf_fmt
+	cfld := must_save_load(t, &cfdoc)
+	defer bstury.destroy(&cfld)
+	testing.expect(t, .Fold_Css in cfld.document.format.caps && .Ext_Tags in cfld.document.format.caps && .Plain_Exprs in cfld.document.format.caps)
 }
 
 @(test)
@@ -251,6 +245,25 @@ roundtrip_dsv_tabular_columnar_and_ragged :: proc(t: ^testing.T) {
 
 	roundtrip_check_json(t, &doc, {})
 	roundtrip_check_json(t, &doc, {compression = .Zstd})
+	// B033 C1: adopt_zstd_tab must set root_close == len(doc.src).
+	for borrow in ([2]bool{false, true}) {
+		zld := must_save_load(t, &doc, {compression = .Zstd}, {borrow = borrow})
+		defer bstury.destroy(&zld)
+		testing.expect_value(t, zld.document.root_close, u64(len(zld.document.src)))
+	}
+	// B034 C1: tabular fallback (`not_tab == true`) skips duplicate scan and round-trips cleanly.
+	nt_nodes := make([]tape.Node, 3)
+	nt_nodes[0] = {n = 3, kind = .Array, role = .Value, spelling = 1}
+	nt_nodes[1] = {n = 2, kind = .Object, role = .Value, spelling = 1}
+	nt_nodes[2] = {n = 1, kind = .Array, role = .Value}
+	nt_keys := [1]tape.Token{{lo = 1, n = 0, kind = .String, role = .Key, spelling = tape.SPELLING_PLACED | tape.SPELLING_DECODE}}
+	nt_tbl := [1]tape.Table{{node = tape.ROOT, keys_lo = 0, keys_n = 1, first_row = 1, width = 1}}
+	nt_ext, _ := tape.ext_make({format = tape.Tabular_Ext{tables = nt_tbl[:], keys = nt_keys[:]}}, context.allocator)
+	nt_doc := tape.Document{nodes = nt_nodes, ext = nt_ext, allocator = context.allocator}
+	defer tape.destroy(&nt_doc)
+	nt_ld := must_save_load(t, &nt_doc)
+	defer bstury.destroy(&nt_ld)
+	testing.expect(t, !nt_ld.meta.is_tabular)
 
 	// Verify loaded uniform table preserves `Tabular_Ext` (columnar wire path) and `dsv.write` matches!
 	blob, serr := bstury.save_document(&doc)
@@ -278,57 +291,13 @@ roundtrip_dsv_tabular_columnar_and_ragged :: proc(t: ^testing.T) {
 	got_j, _, _ := json.write(&reparsed)
 	defer delete(got_j)
 	testing.expect_value(t, string(got_j), string(want_j))
-
-	// Ragged CSV (triggers tree fallback with SPELLING_PLACED column keys + Tabular_Ext materialization).
-	ragged_src := "a,b\n1,2,extra3\n4\n"
-	rdoc, rerr := dsv.build(transmute([]u8)ragged_src, .Csv, {tolerate = {.Ragged}})
-	testing.expect_value(t, rerr, tape.Error(nil))
-	defer tape.destroy(&rdoc)
-	roundtrip_check_json(t, &rdoc, {})
 }
 
 @(test)
 roundtrip_cbor_msgpack_arrow_parquet_sheet_configs :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. CBOR (tags, bytes, int map keys): map { 1: h'DEADBEEF', "tag": 1(1700000000) }
-	cbor_raw := [?]u8{0xA2, 0x01, 0x44, 0xDE, 0xAD, 0xBE, 0xEF, 0x63, 't', 'a', 'g', 0xC1, 0x1A, 0x65, 0x53, 0xF1, 0x00}
-	cdoc, cerr := cbor.build(cbor_raw[:], .Cbor)
-	testing.expect_value(t, cerr, tape.Error(nil))
-	defer tape.destroy(&cdoc)
-	want_cbor, _, cwerr1 := cbor.write(&cdoc, .Cbor)
-	testing.expect_value(t, cwerr1, write.Error(nil))
-	defer delete(want_cbor)
-	cblob, cserr := bstury.save_document(&cdoc)
-	testing.expect_value(t, cserr.kind, bstury.Error_Kind.None)
-	defer delete(cblob)
-	cloaded, clerr := bstury.load_document(cblob)
-	testing.expect_value(t, clerr.kind, bstury.Error_Kind.None)
-	defer bstury.destroy_loaded(&cloaded)
-	got_cbor, _, cwerr2 := cbor.write(&cloaded.document, .Cbor)
-	testing.expect_value(t, cwerr2, write.Error(nil))
-	defer delete(got_cbor)
-	testing.expectf(t, bytes.equal(got_cbor, want_cbor), "got_cbor=%x want_cbor=%x", got_cbor, want_cbor)
-
-	// 2. MessagePack roundtrip with native bytes.
-	mp_bytes, _, mpwerr := msgpack.write(&cloaded.document, .Msgpack)
-	testing.expect_value(t, mpwerr, write.Error(nil))
-	defer delete(mp_bytes)
-	mpdoc, mperr := msgpack.build(mp_bytes, .Msgpack)
-	testing.expect_value(t, mperr, tape.Error(nil))
-	defer tape.destroy(&mpdoc)
-	mp_blob, mpserr := bstury.save_document(&mpdoc)
-	testing.expect_value(t, mpserr.kind, bstury.Error_Kind.None)
-	defer delete(mp_blob)
-	mploaded, mplerr := bstury.load_document(mp_blob)
-	testing.expect_value(t, mplerr.kind, bstury.Error_Kind.None)
-	defer bstury.destroy_loaded(&mploaded)
-	mp_out, _, mpwerr2 := msgpack.write(&mploaded.document, .Msgpack)
-	testing.expect_value(t, mpwerr2, write.Error(nil))
-	defer delete(mp_out)
-	testing.expect(t, bytes.equal(mp_out, mp_bytes))
-
-	// 3. Nested Arrow & Parquet (list + struct columns!).
+	// 1. Nested Arrow & Parquet (list + struct columns!).
 	nested_json := `[{"id":1,"tags":["a","b"],"meta":{"ok":true,"score":9.5}},{"id":2,"tags":[],"meta":{"ok":false,"score":null}}]`
 	ndoc, nerr := json.build(transmute([]u8)nested_json)
 	testing.expect_value(t, nerr, tape.Error(nil))
@@ -351,7 +320,7 @@ roundtrip_cbor_msgpack_arrow_parquet_sheet_configs :: proc(t: ^testing.T) {
 	defer tape.destroy(&pqdoc)
 	roundtrip_check_json(t, &pqdoc, {compression = .Zstd})
 
-	// 4. XLSX sheet roundtrip (both compact default and `preserve_archive = true`).
+	// 2. XLSX sheet roundtrip (both compact default and `preserve_archive = true`).
 	flat_json := `[{"name":"Alice","age":30},{"name":"Bob","age":25}]`
 	fdoc, ferr := json.build(transmute([]u8)flat_json)
 	testing.expect_value(t, ferr, tape.Error(nil))
@@ -364,25 +333,6 @@ roundtrip_cbor_msgpack_arrow_parquet_sheet_configs :: proc(t: ^testing.T) {
 	defer tape.destroy(&sdoc)
 	roundtrip_check_json(t, &sdoc, {})
 	roundtrip_check_json(t, &sdoc, {preserve_archive = true})
-
-	// 5. Config formats: HCL, INI, Dotenv.
-	hcl_src := "# hcl\nresource \"aws_s3\" \"bucket\" {\n  name = \"demo-${var.env}\"\n}\n"
-	hcldoc, hclerr := hcl.build(transmute([]u8)hcl_src, .Hcl)
-	testing.expect_value(t, hclerr, tape.Error(nil))
-	defer tape.destroy(&hcldoc)
-	roundtrip_check_json(t, &hcldoc, {})
-
-	ini_src := "; ini\n[db]\nhost = localhost\nport = 5432\n"
-	inidoc, inierr := ini.build(transmute([]u8)ini_src, .Ini)
-	testing.expect_value(t, inierr, tape.Error(nil))
-	defer tape.destroy(&inidoc)
-	roundtrip_check_json(t, &inidoc, {})
-
-	env_src := "# env\nexport FOO=\"bar\"\nBAZ=42\n"
-	envdoc, enverr := dotenv.build(transmute([]u8)env_src, .Dotenv)
-	testing.expect_value(t, enverr, tape.Error(nil))
-	defer tape.destroy(&envdoc)
-	roundtrip_check_json(t, &envdoc, {})
 }
 
 @(test)
@@ -441,7 +391,7 @@ roundtrip_synthetic_format0_and_multidoc_stream :: proc(t: ^testing.T) {
 	// O(1) random access to doc index 1 (tabular) and doc index 2.
 	one, o1err := bstury.load_document_at(stream_blob, 1)
 	testing.expect_value(t, o1err.kind, bstury.Error_Kind.None)
-	defer bstury.destroy_loaded(&one)
+	defer bstury.destroy(&one)
 	testing.expect(t, one.meta.is_tabular)
 	one_json, _, _ := json.write(&one.document)
 	defer delete(one_json)
@@ -466,11 +416,7 @@ roundtrip_edge_cases_zero_row_tiled_held_and_yaml_keys :: proc(t: ^testing.T) {
 	zdoc, zerr := dsv.build(transmute([]u8)empty_csv, .Csv)
 	testing.expect_value(t, zerr, tape.Error(nil))
 	defer tape.destroy(&zdoc)
-	zblob, zserr := bstury.save_document(&zdoc)
-	testing.expect_value(t, zserr.kind, bstury.Error_Kind.None)
-	defer delete(zblob)
-	zloaded, zlerr := bstury.load_document(zblob, {borrow = true})
-	testing.expect_value(t, zlerr.kind, bstury.Error_Kind.None)
+	zloaded := must_save_load(t, &zdoc, {}, {borrow = true})
 	defer bstury.destroy(&zloaded)
 	testing.expect(t, zloaded.meta.is_tabular)
 	testing.expect(t, zloaded.document.ext != nil)
@@ -505,11 +451,7 @@ roundtrip_edge_cases_zero_row_tiled_held_and_yaml_keys :: proc(t: ^testing.T) {
 	ydoc, yerr := yaml.build(transmute([]u8)yedge, .Yaml_1_2)
 	testing.expect_value(t, yerr, tape.Error(nil))
 	defer tape.destroy(&ydoc)
-	yblob, yserr := bstury.save_document(&ydoc, {preserve_styles = true})
-	testing.expect_value(t, yserr.kind, bstury.Error_Kind.None)
-	defer delete(yblob)
-	yloaded, ylerr := bstury.load_document(yblob, {borrow = true})
-	testing.expect_value(t, ylerr.kind, bstury.Error_Kind.None)
+	yloaded := must_save_load(t, &ydoc, {preserve_styles = true}, {borrow = true})
 	defer bstury.destroy(&yloaded)
 	v_empty, p_empty := tape.member(tape.Reader{doc = &yloaded.document}, tape.ROOT, "")
 	testing.expect_value(t, p_empty, tape.Presence.Found)
@@ -563,14 +505,21 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 		}
 	}
 
+	// G178-F02: default loads derive distinct Tabular_Ext.seed when OS entropy is available.
+	when runtime.HAS_RAND_BYTES {
+		s1_ld, _ := bstury.load_document(wblob, {borrow = true})
+		defer bstury.destroy(&s1_ld)
+		s2_ld, _ := bstury.load_document(wblob, {borrow = true})
+		defer bstury.destroy(&s2_ld)
+		testing.expect(t, s1_ld.document.ext.format.(tape.Tabular_Ext).seed != s2_ld.document.ext.format.(tape.Tabular_Ext).seed)
+	}
+
 	// 2. TSV -> bstury -> CSV resets delimiter to `,`; headerless/ragged DSV preserves Tabular_Meta options & dups.
 	tsv_src := "a\tb\n1\t2\n"
 	tdoc, terr := dsv.build(transmute([]u8)tsv_src, .Tsv)
 	testing.expect_value(t, terr, tape.Error(nil))
 	defer tape.destroy(&tdoc)
-	tblob, _ := bstury.save_document(&tdoc)
-	defer delete(tblob)
-	tld, _ := bstury.load_document(tblob)
+	tld := must_save_load(t, &tdoc)
 	defer bstury.destroy(&tld)
 	tsv_as_csv, _, tcerr := dsv.write(&tld.document, .Csv)
 	testing.expect_value(t, tcerr, write.Error(nil))
@@ -582,9 +531,8 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 	rdoc, rerr := dsv.build(transmute([]u8)rag_src, .Csv, rag_opts)
 	testing.expect_value(t, rerr, tape.Error(nil))
 	defer tape.destroy(&rdoc)
-	rblob, _ := bstury.save_document(&rdoc)
-	defer delete(rblob)
-	rld, _ := bstury.load_document(rblob)
+	roundtrip_check_json(t, &rdoc, {})
+	rld := must_save_load(t, &rdoc)
 	defer bstury.destroy(&rld)
 	testing.expect(t, rld.document.ext != nil)
 	if rext, ok := rld.document.ext.format.(tape.Tabular_Ext); ok {
@@ -602,9 +550,7 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 	defer tape.destroy(&xgdoc)
 	want_xg_json, _, _ := json.write(&xgdoc)
 	defer delete(want_xg_json)
-	xgblob, _ := bstury.save_document(&xgdoc)
-	defer delete(xgblob)
-	xgld, _ := bstury.load_document(xgblob)
+	xgld := must_save_load(t, &xgdoc)
 	defer bstury.destroy(&xgld)
 	testing.expect_value(t, xgld.document.format.dups, tape.Duplicates.Group)
 	testing.expect(t, .Namespace in xgld.document.present)
@@ -621,9 +567,7 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 	defer delete(want_yk_json)
 	want_yk_yaml, _, _ := yaml.write(&ykdoc, .Yaml_1_2)
 	defer delete(want_yk_yaml)
-	ykblob, _ := bstury.save_document(&ykdoc, {preserve_styles = true})
-	defer delete(ykblob)
-	ykld, _ := bstury.load_document(ykblob)
+	ykld := must_save_load(t, &ykdoc, {preserve_styles = true})
 	defer bstury.destroy(&ykld)
 	got_yk_json, _, _ := json.write(&ykld.document)
 	defer delete(got_yk_json)
@@ -632,7 +576,7 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(got_yk_json), string(want_yk_json))
 	testing.expect_value(t, string(got_yk_yaml), string(want_yk_yaml))
 
-	// 5. CBOR `.Bytes` map keys + >64-bit bignum tags (2 & 3) with zero dropped facts.
+	// 5. CBOR `.Bytes` map keys + >64-bit bignum tags (2 & 3) with zero dropped facts, plus CBOR -> Msgpack cross-format check.
 	cbor_bytes_and_bn := [?]u8{
 		0xA3,
 		0x44, 0xDE, 0xAD, 0xBE, 0xEF, 0x01, // h'DEADBEEF': 1
@@ -646,9 +590,7 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 	defer delete(want_cb)
 	want_cb_j, _, _ := json.write(&cbdoc)
 	defer delete(want_cb_j)
-	cbblob, _ := bstury.save_document(&cbdoc)
-	defer delete(cbblob)
-	cbld, _ := bstury.load_document(cbblob)
+	cbld := must_save_load(t, &cbdoc)
 	defer bstury.destroy(&cbld)
 	got_cb, cb_drop, cbwerr := cbor.write(&cbld.document, .Cbor)
 	testing.expect_value(t, cbwerr, write.Error(nil))
@@ -658,6 +600,9 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 	got_cb_j, _, _ := json.write(&cbld.document)
 	defer delete(got_cb_j)
 	testing.expect_value(t, string(got_cb_j), string(want_cb_j))
+	cb_mp, _, _ := msgpack.write(&cbld.document, .Msgpack)
+	defer delete(cb_mp)
+	testing.expect(t, len(cb_mp) > 0)
 
 	// 6. MessagePack `ext` (positive, negative, timestamp `ext -1`) + `.Bytes` map key with zero dropped facts.
 	mp_raw := [?]u8{
@@ -671,9 +616,7 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 	defer tape.destroy(&mpdoc)
 	want_mp, _, _ := msgpack.write(&mpdoc, .Msgpack)
 	defer delete(want_mp)
-	mpblob, _ := bstury.save_document(&mpdoc)
-	defer delete(mpblob)
-	mpld, _ := bstury.load_document(mpblob)
+	mpld := must_save_load(t, &mpdoc)
 	defer bstury.destroy(&mpld)
 	got_mp, mp_drop, mpwerr := msgpack.write(&mpld.document, .Msgpack)
 	testing.expect_value(t, mpwerr, write.Error(nil))
@@ -689,9 +632,7 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 	want_hcl, _, hw1 := hcl.write(&hcldoc, .Hcl)
 	testing.expect_value(t, hw1, write.Error(nil))
 	defer delete(want_hcl)
-	hclblob, _ := bstury.save_document(&hcldoc, {preserve_styles = true})
-	defer delete(hclblob)
-	hclld, _ := bstury.load_document(hclblob)
+	hclld := must_save_load(t, &hcldoc, {preserve_styles = true})
 	defer bstury.destroy(&hclld)
 	got_hcl, _, hw2 := hcl.write(&hclld.document, .Hcl)
 	testing.expect_value(t, hw2, write.Error(nil))
@@ -705,9 +646,7 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 	defer tape.destroy(&inidoc)
 	want_ini, _, _ := ini.write(&inidoc, .Ini)
 	defer delete(want_ini)
-	iniblob, _ := bstury.save_document(&inidoc, {preserve_styles = true})
-	defer delete(iniblob)
-	inild, _ := bstury.load_document(iniblob)
+	inild := must_save_load(t, &inidoc, {preserve_styles = true})
 	defer bstury.destroy(&inild)
 	got_ini, _, _ := ini.write(&inild.document, .Ini)
 	defer delete(got_ini)
@@ -719,9 +658,7 @@ roundtrip_all_formats_native_and_query_parity :: proc(t: ^testing.T) {
 	defer tape.destroy(&envdoc)
 	want_env, _, _ := dotenv.write(&envdoc, .Dotenv)
 	defer delete(want_env)
-	envblob, _ := bstury.save_document(&envdoc, {preserve_styles = true})
-	defer delete(envblob)
-	envld, _ := bstury.load_document(envblob)
+	envld := must_save_load(t, &envdoc, {preserve_styles = true})
 	defer bstury.destroy(&envld)
 	got_env, _, _ := dotenv.write(&envld.document, .Dotenv)
 	defer delete(got_env)

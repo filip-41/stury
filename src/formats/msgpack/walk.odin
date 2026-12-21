@@ -6,6 +6,7 @@ import "stury:lib/base/spell"
 import "stury:lib/codec/binary"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import "stury:lib/ops/typed"
 
 // Iterative zero-recursion walk of a MessagePack item, checking wire validity, UTF-8, `.Compact` rules,
 // timestamps, and depth/node/step budgets while feeding tokens to the hook.
@@ -139,7 +140,7 @@ run :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), lo, d0, top0: u64, regs: 
 			if !ok {
 				return short(w, start, d, top, false)
 			}
-			if STRICT && !compact_int_ok(b, sign_extend(arg, wlen)) {
+			if STRICT && !compact_int_ok(b, typed.sign_extend(arg, int(wlen))) {
 				return fault(i, .Bad_Char, .Not_Preferred)
 			}
 			hl := u64(1 + wlen)

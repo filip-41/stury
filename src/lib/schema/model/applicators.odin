@@ -18,16 +18,8 @@ Fragment_Token :: struct { kind: tape.Token_Kind, text: string }
 @(private)
 Schema_Of :: struct { type: typeid, fragment: rules.Description }
 
-@(private)
-init_desc :: proc(d: ^rules.Description, alloc: runtime.Allocator) -> runtime.Allocator_Error {
-	d.allocator, d.nodes.allocator, d.arrays.allocator, d.objects.allocator = alloc, alloc, alloc, alloc
-	d.texts.allocator, d.anchors.allocator, d.roots.allocator, d.bases.allocator, d.owned_values.allocator = alloc, alloc, alloc, alloc, alloc
-	d.names = make(map[rules.Node_Index]string, 4, alloc) or_return
-	return nil
-}
-
 register_schema :: proc(reg: ^Registry, T: typeid, fragment: ^rules.Description) -> runtime.Allocator_Error {
-	if fragment == nil { return .Invalid_Argument }
+	if reg == nil || fragment == nil { return .Invalid_Argument }
 	arena := reg_arena(reg)
 	x := Schema_Of{type = T}
 	x.fragment = rules.clone_description(fragment, arena, arena) or_return
@@ -58,9 +50,9 @@ register_fragment :: proc(reg: ^Registry, T: typeid, tokens: []Fragment_Token, f
 }
 
 @(private)
-Applied :: struct { schemas: []Schema_Of, unions: []typeid, judged: map[Judged_Key]^Judged, kept: mem.Dynamic_Arena, kept_ready: bool, allocator: runtime.Allocator }
+Applied :: struct { schemas: []Schema_Of, unions: []typeid, judged: map[Judged_Key]^Judged, kept: mem.Dynamic_Arena, allocator: runtime.Allocator }
 @(private)
-Judged :: struct { type: typeid, unique: bool, plan: check.Plan }
+Judged :: struct { plan: check.Plan }
 @(private)
 Judged_Key :: struct { type: typeid, unique: bool }
 
@@ -73,11 +65,12 @@ judging_of :: proc(reg: ^Registry, plan: ^Type_Plan, allocator, scratch: runtime
 	if len(keys) == 0 { return nil, nil }
 
 	j = new(Applied, allocator) or_return
-	j.allocator, j.kept_ready = allocator, true
+	j.allocator = allocator
 	j.judged = make(map[Judged_Key]^Judged, len(keys), allocator) or_return
 	mem.dynamic_arena_init(&j.kept, allocator, allocator)
 	kept_alloc := mem.dynamic_arena_allocator(&j.kept)
-	defer if err != nil { judging_destroy(j); j = nil }
+	j_owned := j
+	defer if err != nil { judging_destroy(j_owned) }
 
 	if len(unions_dyn) > 0 { j.unions = slice.clone(unions_dyn[:], allocator) or_return }
 	if reg != nil && len(reg.schemas) > 0 {
@@ -88,18 +81,20 @@ judging_of :: proc(reg: ^Registry, plan: ^Type_Plan, allocator, scratch: runtime
 		}
 	}
 	for k in keys {
-		if perr := pattern_beside_extra(j, plan, k.type, scratch); perr.kind != .None { return j, perr }
+		if perr := pattern_beside_extra(j, plan, k.type, scratch); perr.kind != .None { return nil, perr }
 		x := new(Judged, allocator) or_return
-		if _, merr := map_insert(&j.judged, Judged_Key{k.type, k.unique}, x); merr != nil { free(x, allocator); return j, merr }
-		x.type, x.unique = k.type, k.unique
-		d: rules.Description
-		init_desc(&d, scratch) or_return
+		if _, merr := map_insert(&j.judged, Judged_Key{k.type, k.unique}, x); merr != nil { free(x, allocator); return nil, merr }
+		d := rules.description_init(scratch)
+		d.root = 0
 		build_judged_description(j, plan, k, &d, scratch) or_return
 		cp, cerr := check.compile(&d, allocator)
-		if cerr.kind != .None { return j, Model_Error{kind = map_rules_kind(cerr.kind), want = {k.type, cerr.keyword}} }
+		if cerr.kind != .None {
+			if cerr.kind == .No_Memory { return nil, runtime.Allocator_Error.Out_Of_Memory }
+			return nil, Model_Error{kind = map_rules_kind(cerr.kind), want = {k.type, cerr.keyword}}
+		}
 		x.plan = cp
 	}
-	for &tn in plan.nodes { if tn.type != nil { tn.judged = judged_of(j, tn.type, tn.has_unique) != nil || judged_of(j, tn.type, false) != nil } }
+	for &tn in plan.nodes { if tn.type != nil { tn.judged = judged_of(j, tn.type, false) != nil || (tn.has_unique && judged_of(j, tn.type, true) != nil) } }
 	for &si in plan.structs { for &sf in si.stream_fields { if sf.node >= 0 && plan.nodes[sf.node].judged { sf.flags -= {.Plain_Leaf} } } }
 	return j, nil
 }
@@ -110,7 +105,8 @@ pattern_beside_extra :: proc(j: ^Applied, plan: ^Type_Plan, type: typeid, scratc
 	if si == nil || si.capture_idx < 0 || plan.nodes[plan.nodes[si.capture_node].child].kind == .Value { return {} }
 	for &x in j.schemas {
 		if x.type != type { continue }
-		ways, _ := rules.branches(&x.fragment, {x.fragment.root}, false, 64, scratch, scratch)
+		ways, complete := rules.branches(&x.fragment, {x.fragment.root}, false, 64, scratch, scratch)
+		if !complete { return {kind = .Unsupported, want = {type, "patternProperties"}} }
 		for way in ways {
 			for i in way { if o := x.fragment.nodes[i].object; o >= 0 && len(x.fragment.objects[o].patterns) > 0 { return {kind = .Unsupported, want = {type, "patternProperties"}} } }
 		}
@@ -156,9 +152,9 @@ build_judged_description :: proc(j: ^Applied, plan: ^Type_Plan, k: Judged_Key, d
 			if tn.type == k.type && tn.kind == .Union {
 				u := &plan.unions[tn.union_idx]
 				sub: Reading
-				reading_init(&sub, plan, d, .Load, nil, d.allocator, scratch)
+				reading_init(&sub, plan, d, .Load, j, d.allocator, scratch)
 				root.one_of = desc_arms_of(&sub, u, !u.no_nil)
-				if sub.failed { return runtime.Allocator_Error.Out_Of_Memory }
+				if sub.failed { return sub.refusal if sub.refusal.kind != .None else runtime.Allocator_Error.Out_Of_Memory }
 				break
 			}
 		}
@@ -203,9 +199,10 @@ fragments_of :: proc(j: ^Applied, d: ^rules.Description, type: typeid, own := fa
 }
 
 @(private)
-judged_of :: proc(j: ^Applied, type: typeid, unique: bool) -> ^Judged {
+judged_of :: proc(j: ^Applied, type: typeid, unique: bool, fallback := false) -> ^Judged {
 	if j == nil { return nil }
-	return j.judged[{type, unique}]
+	if hit := j.judged[{type, unique}]; hit != nil { return hit }
+	return j.judged[{type, false}] if (fallback && unique) else nil
 }
 
 @(private)
@@ -214,13 +211,13 @@ judging_destroy :: proc(j: ^Applied) {
 	a := j.allocator
 	for _, x in j.judged { check.plan_destroy(&x.plan); free(x, a) }
 	delete(j.judged); delete(j.schemas, a); delete(j.unions, a)
-	if j.kept_ready { mem.dynamic_arena_destroy(&j.kept) }
+	mem.dynamic_arena_destroy(&j.kept)
 	free(j, a)
 }
 
 @(private)
 run_judged_on_doc :: proc(j: ^Judged, doc: ^tape.Document, node: tape.Node_Index, dups: tape.Duplicates, budget: tape.Budget, prefix_steps: []tape.Step, sink: ^Sink, first: ^Model_Error, oom: ^bool, exceeded: ^tape.Exceeded, allocator, scratch: runtime.Allocator, silent := false, secret := false) -> bool {
-	if j == nil || doc == nil || int(node) >= len(doc.nodes) { return true }
+	if j == nil || doc == nil || uint(node) >= uint(len(doc.nodes)) { return true }
 	return run_check_plan(&j.plan, doc, dups, budget, prefix_steps, sink, first, oom, exceeded, nil, allocator, scratch, .Wrong_Kind, silent, secret, node)
 }
 
@@ -236,12 +233,7 @@ run_judged_on_value :: proc(j: ^Judged, v: rules.Value, dups: tape.Duplicates, b
 		oom^ = true; return false
 	}
 	sub_doc, terr := write.token_tape_document(&tt); if terr != nil { oom^ = true; return false }
-	return run_judged_on_subdoc(j, &sub_doc, dups, budget, prefix_steps, sink, first, oom, exceeded, allocator, scratch, silent, secret)
-}
-
-@(private)
-run_judged_on_subdoc :: proc(j: ^Judged, sub_doc: ^tape.Document, dups: tape.Duplicates, budget: tape.Budget, prefix_steps: []tape.Step, sink: ^Sink, first: ^Model_Error, oom: ^bool, exceeded: ^tape.Exceeded, allocator, scratch: runtime.Allocator, silent := false, secret := false) -> bool {
-	return run_check_plan(&j.plan, sub_doc, dups, budget, prefix_steps, sink, first, oom, exceeded, nil, allocator, scratch, .Wrong_Kind, silent, secret)
+	return run_judged_on_doc(j, &sub_doc, tape.ROOT, dups, budget, prefix_steps, sink, first, oom, exceeded, allocator, scratch, silent, secret)
 }
 
 @(private)
@@ -282,54 +274,6 @@ run_check_plan :: proc(
 	return false
 }
 
-@(private = "file")
-emit_node_ref_counted :: proc(
-	t: ^write.Tree, $TABLES: bool, ctx: ^$W,
-	$take: proc(w: ^W, kind: write.Token_Kind, text: string, count: u64) -> write.Error,
-) -> write.Error {
-	for {
-		st := write.tree_next(t, false, TABLES)
-		if st.kind == .Done { break }
-		if st.kind == .Close { take(ctx, .Close, "", 0) or_return; continue }
-		if st.key != tape.NO_NODE || (TABLES && st.cell) {
-			ktext: string
-			kok: bool
-			if st.key != tape.NO_NODE {
-				ktext, kok = write.text_of(t, st.key)
-			} else {
-				ktext, kok = write.step_key_text(t, st)
-			}
-			if !kok { return t.err if t.err != nil else write.Refused{st.node, .No_Spelling} }
-			take(ctx, .Key, ktext, 0) or_return
-		}
-		nd := t.nodes[st.node]
-		switch nd.kind {
-		case .Object, .Array:
-			cnt := write.tree_open_count(t, st.node, nd)
-			if cnt < 0 { return write.Refused{st.node, .Partial} }
-			take(ctx, .Object if nd.kind == .Object else .Array, "", u64(cnt)) or_return
-		case .Null:  take(ctx, .Null, "", 0) or_return
-		case .True:  take(ctx, .True, "", 0) or_return
-		case .False: take(ctx, .False, "", 0) or_return
-		case .Number:
-			nbuf: [write.NUMBER_ROOM]u8 = ---
-			ntext, nok := write.number_text(t, st.node, &nbuf)
-			if !nok { return t.err if t.err != nil else write.Refused{st.node, .No_Spelling} }
-			take(ctx, .Number, ntext, 0) or_return
-		case .Bytes:
-			btext, bok := write.bytes_base64(t, st.node)
-			if !bok { return t.err if t.err != nil else write.Refused{st.node, .No_Spelling} }
-			take(ctx, .String, btext, 0) or_return
-		case .String, .Plain:
-			stext, sok := write.text_of(t, st.node)
-			if !sok { return t.err if t.err != nil else write.Refused{st.node, .No_Spelling} }
-			take(ctx, .String, stext, 0) or_return
-		case .End:
-		}
-	}
-	return t.err
-}
-
 @(private)
 emit_rules_value_tokens :: proc(
 	ctx: ^$W,
@@ -366,8 +310,9 @@ emit_rules_value_tokens_counted :: proc(
 		case bool:            emit(ctx, .True if x else .False, "") or_return
 		case i64, u64, f64, rules.Number_Text:
 			if fv, is_f64 := x.(f64); is_f64 && (math.is_nan(fv) || math.is_inf(fv, 0)) { return Model_Error{kind = .Non_Finite} }
-			s, owned, ok := rules.value_number_text(f.val, buf[:], scratch); defer if owned { delete(s, scratch) }
-			if !ok { return Model_Error{kind = .Non_Finite} }
+			s, owned, st := rules.number_text_ex(f.val, buf[:], scratch); defer if owned { delete(s, scratch) }
+			if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
+			if st != .Ok { return Model_Error{kind = .Non_Finite} }
 			emit(ctx, .Number, s) or_return
 		case string: emit(ctx, .String, x) or_return
 		case rules.Bytes:
@@ -381,16 +326,11 @@ emit_rules_value_tokens_counted :: proc(
 			emit(ctx, .Object, "", u64(len(x))) or_return; append(&stack, Frame{kind = .Close}) or_return
 			for i := len(x) - 1; i >= 0; i -= 1 { append(&stack, Frame{kind = .Val, val = x[i].value}, Frame{kind = .Key, key = x[i].key}) or_return }
 		case rules.Node_Ref:
-			if x.doc == nil || int(x.node) >= len(x.doc.nodes) {
+			if x.doc == nil || uint(x.node) >= uint(len(x.doc.nodes)) {
 				emit(ctx, .Null, "") or_return
 			} else {
 				when NEEDS_COUNT {
-					t: write.Tree
-					tframes: write.Tree_Frames = ---
-					if terr := write.tree_start(&t, x.doc, {node = x.node}, {}, scratch, tframes[:]); terr != nil { return terr }
-					defer write.tree_end(&t)
-					nerr := emit_node_ref_counted(&t, true, ctx, take) if write.tree_tables(&t) else emit_node_ref_counted(&t, false, ctx, take)
-					if nerr != nil { return nerr }
+					if werr := write.tokens_of_counted(x.doc, x.node, ctx, take, scratch); werr != nil { return werr }
 				} else {
 					take3 :: #force_inline proc(w: ^W, k: write.Token_Kind, t: string) -> write.Error { return take(w, k, t, 0) }
 					if werr := write.tokens_of(x.doc, x.node, ctx, take3, scratch); werr != nil { return werr }

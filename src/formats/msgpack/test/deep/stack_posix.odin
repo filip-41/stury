@@ -2,6 +2,7 @@ package msgpack_deep
 
 import "core:testing"
 import "stury:formats/msgpack"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
@@ -18,7 +19,7 @@ read_nested :: proc(read: int, text: []u8) -> bool {
 reads_run_in_the_stack_they_state :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	testkit.expect_nested_bytes_on_thread(t, msgpack.READ_STACK + testkit.THREAD_START, 4 * msgpack.WALK_LEVELS, 0x91, read_nested)
+	testkit.expect_nested_bytes_on_thread(t, hook.READ_STACK + testkit.THREAD_START, 4 * msgpack.WALK_LEVELS, 0x91, read_nested)
 }
 
 @(test)

@@ -23,8 +23,8 @@ Rec_Kind :: enum u8 { Cat, Alt, Cond_Cond, Cond_Yes, Repeat_Opt, Group, Absent_0
 @(private = "file")
 Rec_Frame :: struct {
 	node:  ^Node,
-	index: int,
-	dep:   int, // shallowest positive Mark2 depth hit in this subtree, 0 for none
+	index: i32,
+	dep:   i32, // shallowest positive Mark2 depth hit in this subtree, 0 for none
 	kind:  Rec_Kind,
 	head:  bool,
 	out:   Rec,
@@ -32,8 +32,9 @@ Rec_Frame :: struct {
 
 @(private = "file")
 Rec_Cache :: struct {
-	gen: [2]u32, // rec_gen when val[0] (head=false) or val[1] (head=true) was stored
-	val: [2]Rec,
+	gen:         [2]u32, // rec_gen when val[0] (head=false) or val[1] (head=true) was stored
+	val:         [2]Rec,
+	mark2_depth: u16, // packed into trailing pad; bounded by MAX_CAPTURES + 1 <= max(u16)
 }
 
 @(private = "file")
@@ -42,9 +43,15 @@ Empty_Kind :: enum u8 { Cat, Alt, Cond_Cond, Cond_Yes, Group, Backref }
 @(private = "file")
 Empty_Frame :: struct {
 	node:  ^Node,
-	index: int,
+	index: i32,
 	kind:  Empty_Kind,
 	acc:   bool,
+}
+
+// Combines two positive cycle-dependency depths (0 means no dependency), keeping the shallowest.
+@(private = "file")
+merge_dep :: #force_inline proc "contextless" (a, b: i32) -> i32 {
+	return a | b if a == 0 || b == 0 else min(a, b)
 }
 
 @(private = "file")
@@ -53,7 +60,6 @@ Calls :: struct {
 	called:      []bool,
 	recursive:   []bool,
 	state:       []bit_set[Group_Flag; u8],
-	mark2_depth: []int,
 	rec_cache:   []Rec_Cache,
 	rec_gen:     u32,
 	over_limit:  bool,
@@ -68,7 +74,6 @@ check_calls :: proc(root: ^Node, groups: []^Node, called, recursive: []bool) -> 
 	r := Calls{groups = groups, called = called, recursive = recursive}
 	defer {
 		delete(r.state)
-		delete(r.mark2_depth)
 		delete(r.rec_cache)
 		delete(r.rec_stack)
 		delete(r.reach_stack)
@@ -76,9 +81,6 @@ check_calls :: proc(root: ^Node, groups: []^Node, called, recursive: []bool) -> 
 	}
 	ok: bool
 	if r.state, ok = gate_make([]bit_set[Group_Flag; u8], len(groups)); !ok {
-		return MEMORY_ERROR
-	}
-	if r.mark2_depth, ok = gate_make([]int, len(groups)); !ok {
 		return MEMORY_ERROR
 	}
 	if r.rec_cache, ok = gate_make([]Rec_Cache, len(groups)); !ok {
@@ -196,19 +198,21 @@ recursion_of :: proc(r: ^Calls, root: ^Node) -> Rec {
 	gen := r.rec_gen
 	st: Small_Stack(Rec_Frame, 32)
 	stack_init(&st, &r.rec_stack)
-	defer for i in 0 ..< st.len {
-		if f := stack_at(&st, i); f.kind == .Group {
+	defer for st.len > 0 {
+		if f := stack_top(&st); f.kind == .Group {
 			g := f.node.group
 			r.state[g] -= {.Mark2}
-			r.mark2_depth[g] = 0
+			r.rec_cache[g].mark2_depth = 0
 		}
+		stack_pop(&st)
 	}
 	cur, head := root, true
-	g_depth, steps := 0, 0
+	g_depth := u16(0)
+	steps := 0
 
 	descend: for {
 		val: Rec
-		val_dep := 0
+		val_dep := i32(0)
 		for {
 			if steps += 1; steps > REC_WORK_LIMIT {
 				r.over_limit = true
@@ -224,16 +228,13 @@ recursion_of :: proc(r: ^Calls, root: ^Node) -> Rec {
 					continue
 				}
 			case .Alt, .Cond:
-				if len(cur.kids) == 0 {
-					val = {.Must}
-				} else {
-					kind: Rec_Kind = .Cond_Cond if cur.kind == .Cond && len(cur.kids) == 3 else .Alt
-					if !stack_push(&st, Rec_Frame{node = cur, kind = kind, head = head, out = {.Must}, index = 1}) {
-						return {}
-					}
-					cur = cur.kids[0]
-					continue
+				kind: Rec_Kind = .Cond_Cond if cur.kind == .Cond && len(cur.kids) == 3 else .Alt
+				out: Rec = {} if kind == .Cond_Cond else {.Must}
+				if !stack_push(&st, Rec_Frame{node = cur, kind = kind, head = head, out = out, index = 1}) {
+					return {}
 				}
+				cur = cur.kids[0]
+				continue
 			case .Repeat:
 				if cur.max != 0 {
 					if cur.min == 0 && !stack_push(&st, Rec_Frame{node = cur, kind = .Repeat_Opt}) {
@@ -252,18 +253,18 @@ recursion_of :: proc(r: ^Calls, root: ^Node) -> Rec {
 				g := cur.group
 				if .Mark2 in r.state[g] {
 					val = {}
-					val_dep = r.mark2_depth[g]
+					val_dep = i32(r.rec_cache[g].mark2_depth)
 				} else if .Mark1 in r.state[g] {
 					val = {.Must, .Infinite} if head else {.Must}
 				} else if hi := int(head); r.rec_cache[g].gen[hi] == gen {
 					val = r.rec_cache[g].val[hi]
 				} else {
-					if !stack_push(&st, Rec_Frame{node = cur, kind = .Group, head = head, index = g_depth + 1}) {
+					if !stack_push(&st, Rec_Frame{node = cur, kind = .Group, head = head, index = i32(g_depth) + 1}) {
 						return {}
 					}
 					g_depth += 1
 					r.state[g] += {.Mark2}
-					r.mark2_depth[g] = g_depth
+					r.rec_cache[g].mark2_depth = g_depth
 					cur = cur.kids[0]
 					continue
 				}
@@ -286,7 +287,7 @@ recursion_of :: proc(r: ^Calls, root: ^Node) -> Rec {
 			case .Group:
 				g := top.node.group
 				r.state[g] -= {.Mark2}
-				r.mark2_depth[g] = 0
+				r.rec_cache[g].mark2_depth = 0
 				g_depth -= 1
 				my_depth := top.index
 				if .Infinite not_in val {
@@ -304,12 +305,12 @@ recursion_of :: proc(r: ^Calls, root: ^Node) -> Rec {
 				if .Infinite not_in val {
 					top.out += val
 					top.dep = merge_dep(top.dep, val_dep)
-					top.head &&= can_be_empty(top.node.kids[top.index], r)
-					if !gate_ok() {
-						return {}
-					}
 					top.index += 1
-					if top.index < len(top.node.kids) {
+					if int(top.index) < len(top.node.kids) {
+						top.head &&= can_be_empty(top.node.kids[top.index - 1], r)
+						if !gate_ok() {
+							return {}
+						}
 						cur, head = top.node.kids[top.index], top.head
 						continue descend
 					}
@@ -319,7 +320,7 @@ recursion_of :: proc(r: ^Calls, root: ^Node) -> Rec {
 				if .Infinite not_in val {
 					top.out &= val
 					top.dep = merge_dep(top.dep, val_dep)
-					if top.index < len(top.node.kids) {
+					if int(top.index) < len(top.node.kids) {
 						cur, head = top.node.kids[top.index], top.head
 						top.index += 1
 						continue descend
@@ -366,17 +367,19 @@ recursion_of :: proc(r: ^Calls, root: ^Node) -> Rec {
 
 // Whether `root` can match without a byte. With `r`, as Oniguruma's node_min_byte_len counts while it checks
 // recursion: an atomic group by its body, and a backreference or call by its groups, where a group being
-// checked, or within its own count, counts none, and a group's count is kept once made. Without, a
+// checked, or within its own count, counts none, and a group's count is kept once made. Intentionally shares
+// `.Mark1` with `find_recursion` and caches `.Measured`/`.Empty` matching Oniguruma/`jq-1.8.2`. Without `r`, a
 // look-around, backreference or call may.
 can_be_empty :: proc(root: ^Node, r: ^Calls = nil) -> bool {
 	st: Small_Stack(Empty_Frame, 32) = ---
 	stack_init(&st, &r.empty_stack if r != nil else nil)
 	defer stack_destroy(&st)
 	defer if r != nil {
-		for i in 0 ..< st.len {
-			if f := stack_at(&st, i); f.kind == .Group {
+		for st.len > 0 {
+			if f := stack_top(&st); f.kind == .Group {
 				r.state[f.node.group] -= {.Mark1}
 			}
+			stack_pop(&st)
 		}
 	}
 
@@ -474,7 +477,7 @@ can_be_empty :: proc(root: ^Node, r: ^Calls = nil) -> bool {
 				r.state[g] += {.Measured, .Empty} if val else {.Measured}
 			case .Cat, .Alt:
 				top.acc = (val && top.acc) if top.kind == .Cat else (val || top.acc) // each kid, for `r`'s cached counts
-				if top.index < len(top.node.kids) {
+				if int(top.index) < len(top.node.kids) && (r != nil || top.acc == (top.kind == .Cat)) {
 					cur = top.node.kids[top.index]
 					top.index += 1
 					continue descend
@@ -493,7 +496,7 @@ can_be_empty :: proc(root: ^Node, r: ^Calls = nil) -> bool {
 				continue descend
 			case .Backref:
 				top.acc ||= val
-				if top.index < len(top.node.refs) {
+				if int(top.index) < len(top.node.refs) {
 					cur = r.groups[top.node.refs[top.index]]
 					top.index += 1
 					continue descend

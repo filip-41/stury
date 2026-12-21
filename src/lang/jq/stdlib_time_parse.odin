@@ -132,7 +132,7 @@ finish :: proc(r: ^Reading) {
 
 @(private = "file")
 month_day_of_year :: proc(c: ^Civil, have_mon, have_mday: bool) {
-	leap := i64(is_leap_year(c.year))
+	leap := i64(spell.is_leap_year(c.year))
 	DAYS := [13]i64{0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365}
 	before :: proc(days: ^[13]i64, m, leap: i64) -> i64 { return days[m] + (leap if m >= 2 else 0) }
 	mon := i64(1)

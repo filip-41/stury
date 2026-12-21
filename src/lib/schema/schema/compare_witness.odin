@@ -41,49 +41,53 @@ Search :: struct {
 	eval:     mem.Dynamic_Arena,
 	eval_a:   runtime.Allocator,
 	scratch:  runtime.Allocator,
-	backing:  runtime.Allocator,
 	cut:      bool,
 }
 
 @(private = "file")
-search_init :: proc(s: ^Search, from, to: ^Side, scratch, backing: runtime.Allocator) {
+search_init :: proc(s: ^Search, from, to: ^Side, scratch, backing: runtime.Allocator, reuse_hints: ^Hints = nil) {
 	s^ = Search{
 		from    = from,
 		to      = to,
 		budget  = MAX_BUILT,
 		scratch = scratch,
-		backing = backing,
-		hints   = {
+	}
+	if reuse_hints != nil {
+		s.hints = reuse_hints^
+	} else {
+		s.hints = {
 			numbers = make([dynamic]f64, scratch),
 			counts  = make([dynamic]int, scratch),
 			names   = make([dynamic]string, scratch),
 			strings = make([dynamic]string, scratch),
-		},
+		}
+		append(&s.hints.numbers, 0, 1, -1, 0.5, 1.5, 2, 1e9)
+		append(&s.hints.counts, 0, 1, 2)
+		append(&s.hints.strings, "", "a", "ab")
+		for d in ([2]^rules.Description{from.d, to.d}) {
+			gather(&s.hints, d, scratch, backing)
+		}
+		trim_hints(&s.hints)
 	}
 	mem.dynamic_arena_init(&s.eval, backing, backing)
 	s.eval_a = mem.dynamic_arena_allocator(&s.eval)
-	append(&s.hints.numbers, 0, 1, -1, 0.5, 1.5, 2, 1e9)
-	append(&s.hints.counts, 0, 1, 2)
-	append(&s.hints.strings, "", "a", "ab")
-	for d in ([2]^rules.Description{from.d, to.d}) {
-		gather(&s.hints, d, scratch, backing)
-	}
-	trim_hints(&s.hints)
 }
 
 // A value `from` takes and `to` refuses, which lives as long as `scratch` and the descriptions. `exhausted` says the
 // search was cut short rather than having tried everything it builds.
 @(private)
-refute :: proc(from, to: ^Side, foci: []Focus, scratch, backing: runtime.Allocator) -> (witness: rules.Value, found, exhausted: bool) {
+refute :: proc(from, to: ^Side, foci: []Focus, scratch, backing: runtime.Allocator, reuse_hints: ^Hints = nil) -> (witness: rules.Value, found, exhausted: bool) {
 	s: Search
-	search_init(&s, from, to, scratch, backing)
+	search_init(&s, from, to, scratch, backing, reuse_hints)
 	defer mem.dynamic_arena_destroy(&s.eval)
 
 	judge_of(from, from.d.root)
 	judge_of(to, to.d.root)
 	whole := candidates(&s, {from.d.root}, 0)
 	for f in foci {
+		if s.budget <= 0 { break }
 		for w in found_at(&s, f) {
+			if s.budget <= 0 { break }
 			for i in -1 ..< min(len(whole), MAX_OUTER) {
 				outer: rules.Value = whole[i] if i >= 0 else rules.Null{}
 				if witness = placed(outer, f.path, w, scratch); confirmed(&s, {from.d.root}, {to.d.root}, witness) && witness_spellable(&s, witness) {
@@ -144,22 +148,20 @@ refute_attrs :: proc(from, to: ^Side, attr_foci: []Attr_Focus, scratch, backing:
 		ta_d, terr := rules.clone_description_shallow(to.d, scratch, copy_meta = false)
 		if terr != nil { continue }
 
-		if len(af.from_attrs) == 0 {
-			fa_d.root = rules.Node_Index(len(fa_d.nodes))
-			append(&fa_d.nodes, rules.Node{kinds = {.Object}, array = -1, object = -1})
-		} else if len(af.from_attrs) == 1 {
-			fa_d.root = rules.Node_Index(len(fa_d.nodes))
-			append(&fa_d.nodes, rules.Node{kinds = {.Object}, array = -1, object = af.from_attrs[0]})
-		} else {
+		root_node := rules.Node{kinds = {.Object}, array = -1, object = -1}
+		if len(af.from_attrs) == 1 {
+			root_node.object = af.from_attrs[0]
+		} else if len(af.from_attrs) > 1 {
 			ids, ierr := make([]rules.Node_Index, len(af.from_attrs), scratch)
 			if ierr != nil { continue }
 			for ao, k in af.from_attrs {
 				ids[k] = rules.Node_Index(len(fa_d.nodes))
 				append(&fa_d.nodes, rules.Node{kinds = {.Object}, array = -1, object = ao})
 			}
-			fa_d.root = rules.Node_Index(len(fa_d.nodes))
-			append(&fa_d.nodes, rules.Node{kinds = {.Object}, array = -1, object = -1, all_of = ids})
+			root_node.all_of = ids
 		}
+		fa_d.root = rules.Node_Index(len(fa_d.nodes))
+		append(&fa_d.nodes, root_node)
 		ta_d.root = rules.Node_Index(len(ta_d.nodes))
 		append(&ta_d.nodes, rules.Node{kinds = {.Object}, array = -1, object = af.to_attr})
 
@@ -167,15 +169,12 @@ refute_attrs :: proc(from, to: ^Side, attr_foci: []Attr_Focus, scratch, backing:
 		ta_side := Side{d = &ta_d, allocator = backing}
 		fa_side.judges = make(map[rules.Node_Index]^check.Plan, 4, backing)
 		ta_side.judges = make(map[rules.Node_Index]^check.Plan, 4, backing)
-		aw, afound, _ := refute(&fa_side, &ta_side, nil, scratch, backing)
+		aw, afound, _ := refute(&fa_side, &ta_side, nil, scratch, backing, &s.hints)
 		side_destroy(&fa_side)
 		side_destroy(&ta_side)
 		if !afound { continue }
 
-		attr_wrap, werr := make([]rules.Member_Value, 1, scratch)
-		if werr != nil { continue }
-		attr_wrap[0] = {key = "@attributes", value = aw}
-		w := placed(base_outer, af.path, attr_wrap, scratch)
+		w := placed(base_outer, af.path, aw, scratch, "@attributes")
 		if witness_spellable(&s, w) {
 			return w, true
 		}
@@ -215,8 +214,14 @@ found_at :: proc(s: ^Search, f: Focus) -> []rules.Value {
 }
 
 @(private = "file")
-placed :: proc(v: rules.Value, path: []tape.Step, w: rules.Value, scratch: runtime.Allocator) -> rules.Value {
-	if len(path) == 0 { return w }
+placed :: proc(v: rules.Value, path: []tape.Step, w: rules.Value, scratch: runtime.Allocator, attr_key := "") -> rules.Value {
+	if len(path) == 0 {
+		if attr_key != "" {
+			o, _ := v.([]rules.Member_Value)
+			return object_with(o, attr_key, w, scratch)
+		}
+		return w
+	}
 	#partial switch step in path[0] {
 	case tape.Name:
 		o, _ := v.([]rules.Member_Value)
@@ -224,15 +229,15 @@ placed :: proc(v: rules.Value, path: []tape.Step, w: rules.Value, scratch: runti
 		for m in o {
 			if m.key == string(step) { inner = m.value }
 		}
-		return object_with(o, string(step), placed(inner, path[1:], w, scratch), scratch)
+		return object_with(o, string(step), placed(inner, path[1:], w, scratch, attr_key), scratch)
 	case tape.Index:
 		at := int(step)
 		if at < 0 || at > MAX_PREFIX_PLACED { return v }
 		items := make([dynamic]rules.Value, scratch)
 		if a, is_arr := v.([]rules.Value); is_arr { append(&items, ..a) }
-		if at < len(items) { items[at] = placed(items[at], path[1:], w, scratch) }
+		if at < len(items) { items[at] = placed(items[at], path[1:], w, scratch, attr_key) }
 		// The padding holds the witness too, so that an `items` the path reached through sees it in every slot.
-		for len(items) <= at { append(&items, placed(rules.Null{}, path[1:], w, scratch)) }
+		for len(items) <= at { append(&items, placed(rules.Null{}, path[1:], w, scratch, attr_key)) }
 		return items[:]
 	}
 	return v
@@ -242,7 +247,9 @@ placed :: proc(v: rules.Value, path: []tape.Step, w: rules.Value, scratch: runti
 gather :: proc(h: ^Hints, d: ^rules.Description, scratch, backing: runtime.Allocator) {
 	add_num :: proc(h: ^Hints, text: string) {
 		if x, ok := strconv.parse_f64(text); text != "" && ok {
-			append(&h.numbers, x, x + 1, x - 1, x * 2, x / 2)
+			for v in ([5]f64{x, x + 1, x - 1, x * 2, x / 2}) {
+				if v - v == 0 { append(&h.numbers, v) }
+			}
 		}
 	}
 	text_hint :: proc(h: ^Hints, v: rules.Value, scratch: runtime.Allocator) {
@@ -269,10 +276,11 @@ gather :: proc(h: ^Hints, d: ^rules.Description, scratch, backing: runtime.Alloc
 			}
 		}
 		for v in n.enum_of { text_hint(h, v, scratch) }
-		if c, has := n.const_of.?; has { text_hint(h, c, scratch) }
+		if n.const_of != nil { text_hint(h, n.const_of, scratch) }
 		pattern_samples(&h.strings, r.pattern, scratch, backing)
 		if r.format != "" {
-			if fs := format_sample(r.format, scratch); fs != "" { append(&h.strings, fs) }
+			state := u64(0)
+			if fs := format_text(&state, scratch, r.format); fs != "" { append(&h.strings, fs) }
 		}
 	}
 	for o in d.objects {
@@ -307,7 +315,7 @@ trim_hints :: proc(h: ^Hints) {
 				kept += 1
 			}
 		}
-		resize(list, min(kept, MAX_HINTS))
+		resize(list, kept)
 	}
 	once(&h.numbers)
 	once(&h.names)
@@ -322,8 +330,7 @@ candidates :: proc(s: ^Search, nodes: []rules.Node_Index, depth: int) -> []rules
 	s.budget -= 1
 	if s.budget <= 0 { return nil }
 	defer s.budget -= len(out)
-	bs, fits := rules.branches(s.from.d, nodes, true, MAX_BRANCHES, s.scratch, s.scratch)
-	if !fits { bs, fits = rules.branches(s.from.d, nodes, false, MAX_BRANCHES, s.scratch, s.scratch) }
+	bs, fits := expand_branches(s.from.d, nodes, s.scratch)
 	if !fits {
 		s.cut = true
 		return nil
@@ -336,7 +343,7 @@ candidates :: proc(s: ^Search, nodes: []rules.Node_Index, depth: int) -> []rules
 				listed := n.enum_of[:min(len(n.enum_of), MAX_LISTED)]
 				s.cut ||= len(listed) < len(n.enum_of)
 				append(&out, ..listed)
-				if c, has := n.const_of.?; has { append(&out, c) }
+				if n.const_of != nil { append(&out, n.const_of) }
 				kinds = {}
 				break
 			}
@@ -408,16 +415,7 @@ cand_arrays :: proc(s: ^Search, an: []^rules.Node, depth: int) -> []rules.Value 
 @(private = "file")
 cand_objects :: proc(s: ^Search, an: []^rules.Node, depth: int) -> []rules.Value {
 	blocks := object_blocks(s.from.d, an, s.scratch)
-	names := make([dynamic]string, s.scratch)
-	listed := make(map[string]int, 16, s.scratch)
-	for blk in blocks {
-		for m in blk.members {
-			if m.name not_in listed {
-				listed[m.name] = len(names)
-				append(&names, m.name)
-			}
-		}
-	}
+	names, listed := collect_member_names(blocks[:], s.scratch)
 	named := names_of_blocks(blocks[:], s.scratch)
 	required := make([dynamic]string, s.scratch)
 	for name in names {
@@ -429,13 +427,13 @@ cand_objects :: proc(s: ^Search, an: []^rules.Node, depth: int) -> []rules.Value
 	kept := len(names)
 	for name in s.hints.names {
 		if at, seen := listed[name]; !seen || at >= kept {
-			listed[name] = -1
 			append(&names, name)
 		}
 	}
 	append(&names, OTHER_NAME)
 	base := make([dynamic]rules.Member_Value, s.scratch)
 	for name in required {
+		if s.budget <= 0 { break }
 		if picks := fitting(s, member_nodes(blocks[:], named, name, s.scratch), depth + 1); len(picks) > 0 {
 			append(&base, rules.Member_Value{key = name, value = picks[0]})
 		}
@@ -443,6 +441,7 @@ cand_objects :: proc(s: ^Search, an: []^rules.Node, depth: int) -> []rules.Value
 	out := make([dynamic]rules.Value, s.scratch)
 	append(&out, object_with(base[:], "", rules.Null{}, s.scratch))
 	for name in names {
+		if s.budget <= 0 { break }
 		picks := fitting(s, member_nodes(blocks[:], named, name, s.scratch), depth + 1)
 		for v in picks[:min(4, len(picks))] {
 			o := object_with(base[:], name, v, s.scratch)

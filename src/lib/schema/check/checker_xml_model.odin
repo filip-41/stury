@@ -9,17 +9,35 @@ import "stury:lib/schema/rules"
 
 // Schema-guided XML scalar lexical parsing (XSD whitespace collapse, `+5`, `1`/`0`).
 
-@(private = "file")
-is_xml_ws :: #force_inline proc "contextless" (b: u8) -> bool {
-	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
-}
+@(private)
+XML_WS :: " \t\r\n"
 
+// Writes normalized numeric text `[sign][int][.frac][exp]` into `buf` (or allocates in `h.scratch`).
 @(private = "file")
-trim_xml_ws :: proc "contextless" (s: string) -> string {
-	lo, hi := 0, len(s)
-	for lo < hi && is_xml_ws(s[lo]) { lo += 1 }
-	for hi > lo && is_xml_ws(s[hi - 1]) { hi -= 1 }
-	return s[lo:hi]
+write_xml_number :: proc(h: ^Checker, buf: []u8, neg: bool, int_part: string, has_dot: bool, frac_part, exp_part: string) -> (out_text: string, out_owned: bool, ok: bool) {
+	need := (1 if neg else 0) + len(int_part) + (1 + max(len(frac_part), 1) if has_dot else 0) + len(exp_part)
+	dst := buf
+	if need > len(buf) {
+		cp, cerr := make([]u8, need, h.scratch)
+		if cerr != nil {
+			h.fatal = .No_Memory
+			return "", false, false
+		}
+		dst, out_owned = cp, true
+	}
+	w := 0
+	if neg { dst[w] = '-'; w += 1 }
+	w += copy(dst[w:], int_part)
+	if has_dot {
+		dst[w] = '.'; w += 1
+		if len(frac_part) > 0 {
+			w += copy(dst[w:], frac_part)
+		} else {
+			dst[w] = '0'; w += 1
+		}
+	}
+	w += copy(dst[w:], exp_part)
+	return string(dst[:w]), out_owned, true
 }
 
 // Parses XML text lexically when `h.is_xml`, `.String not_in l.kinds`, and `l.kinds` expects `.Integer`/`.Number`/`.Bool`.
@@ -34,7 +52,7 @@ resolve_xml_scalar :: #force_no_inline proc(
 	out_text: string,
 	out_owned: bool,
 ) {
-	s := trim_xml_ws(raw)
+	s := strings.trim(raw, XML_WS)
 	if len(s) == 0 { return .String, raw, false }
 
 	want_bool := .Bool in l.kinds
@@ -78,18 +96,9 @@ resolve_xml_scalar :: #force_no_inline proc(
 			if d == i && s[0] == '-' {
 				canon = s
 			} else {
-				need := 1 + len(canon)
-				if need <= len(buf) {
-					buf[0] = '-'
-					copy(buf[1:], canon)
-					canon = string(buf[:need])
-				} else {
-					cp, cerr := make([]u8, need, h.scratch)
-					if cerr != nil { h.fatal = .No_Memory; return .String, raw, false }
-					cp[0] = '-'
-					copy(cp[1:], canon)
-					canon, out_owned = string(cp), true
-				}
+				ok: bool
+				canon, out_owned, ok = write_xml_number(h, buf, true, canon, false, "", "")
+				if !ok { return .String, raw, false }
 			}
 		}
 		return .Number, canon, out_owned
@@ -129,28 +138,9 @@ resolve_xml_scalar :: #force_no_inline proc(
 	d := int_start
 	for d + 1 < int_start + int_digits && s[d] == '0' { d += 1 }
 	int_part := "0" if int_digits == 0 else s[d : int_start + int_digits]
-	frac_part := s[frac_start:frac_end]
-	exp_part := s[exp_start:]
-	need := (1 if neg else 0) + len(int_part) + (1 + max(len(frac_part), 1) if has_dot else 0) + len(exp_part)
-	dst := buf
-	if need > len(buf) {
-		cp, cerr := make([]u8, need, h.scratch)
-		if cerr != nil { h.fatal = .No_Memory; return .String, raw, false }
-		dst, out_owned = cp, true
-	}
-	w := 0
-	if neg { dst[w] = '-'; w += 1 }
-	w += copy(dst[w:], int_part)
-	if has_dot {
-		dst[w] = '.'; w += 1
-		if len(frac_part) > 0 {
-			w += copy(dst[w:], frac_part)
-		} else {
-			dst[w] = '0'; w += 1
-		}
-	}
-	w += copy(dst[w:], exp_part)
-	return .Number, string(dst[:w]), out_owned
+	out, owned, ok := write_xml_number(h, buf, neg, int_part, has_dot, s[frac_start:frac_end], s[exp_start:])
+	if !ok { return .String, raw, false }
+	return .Number, out, owned
 }
 
 // Cold fallback called only when `eval_scalar_leaf` fails with `.Wrong_Kind` on an XML `.String` token.
@@ -181,22 +171,12 @@ eval_xml_scalar_leaf :: #force_no_inline proc(h: ^Checker, l: ^rules.Leaf, t: ta
 
 // Ordered XML content-model enforcement (Glushkov NFA and linear sequence).
 
-@(private = "file")
+@(private)
 xml_cm_top :: #force_inline proc "contextless" (h: ^Checker, depth: int) -> ^Xml_Cm_Frame #no_bounds_check {
 	xs := h.xml_state
 	if xs == nil || len(xs.cm_stack) == 0 { return nil }
 	top := &xs.cm_stack[len(xs.cm_stack) - 1]
 	return top if top.depth == depth else nil
-}
-
-@(private)
-xml_cm_top_at :: #force_inline proc "contextless" (h: ^Checker, depth: int) -> ^Xml_Cm_Frame #no_bounds_check {
-	return xml_cm_top(h, depth)
-}
-
-@(private)
-xml_cm_has_at :: #force_inline proc "contextless" (h: ^Checker, depth: int) -> bool {
-	return xml_cm_top(h, depth) != nil
 }
 
 @(private, cold)
@@ -254,8 +234,16 @@ xml_cm_first_mask_name :: proc "contextless" (cm: ^rules.Xml_Content_Model, mask
 }
 
 @(private = "file")
-xml_cm_advance :: proc "contextless" (cm: ^rules.Xml_Content_Model, f: ^Xml_Cm_Frame, key: string, prefer_any := false) -> (ok: bool, expected: string, any_mask: u64) #no_bounds_check {
-	if cm.mixed && key == "#text" { return true, "", 0 }
+xml_cm_follow_mask :: proc "contextless" (cm: ^rules.Xml_Content_Model, mask: u64) -> (follow: u64) #no_bounds_check {
+	for m := mask; m != 0; m &= m - 1 {
+		follow |= cm.particles[intrinsics.count_trailing_zeros(m)].follow_mask
+	}
+	return follow
+}
+
+@(private = "file")
+xml_cm_advance :: proc "contextless" (cm: ^rules.Xml_Content_Model, f: ^Xml_Cm_Frame, key: string, prefer_any := false) -> (ok: bool, expected: string, any_mask: u64, named_mask: u64) #no_bounds_check {
+	if cm.mixed && key == "#text" { return true, "", 0, 0 }
 	if cm.linear {
 		start := int(f.lin_pos) if f.lin_pos >= 0 else 0
 		found := -1
@@ -263,37 +251,29 @@ xml_cm_advance :: proc "contextless" (cm: ^rules.Xml_Content_Model, f: ^Xml_Cm_F
 			if cm.particles[i].name == key { found = i; break }
 		}
 		if found < 0 {
-			return false, xml_cm_next_linear_expected(cm, f), 0
+			return false, xml_cm_next_linear_expected(cm, f), 0, 0
 		}
 		if i32(found) == f.lin_pos {
 			if cm.particles[found].max_occ != max(u32) && f.lin_rep >= cm.particles[found].max_occ {
-				return false, xml_cm_next_linear_expected(cm, f), 0
+				return false, xml_cm_next_linear_expected(cm, f), 0, 0
 			}
 			f.lin_rep += 1
 			f.had_child = true
-			return true, "", 0
+			return true, "", 0, 0
 		}
 		if f.lin_pos >= 0 && f.lin_rep < cm.particles[f.lin_pos].min_occ {
-			return false, cm.particles[f.lin_pos].name, 0
+			return false, cm.particles[f.lin_pos].name, 0, 0
 		}
 		if cm.particles[found].prev_req > f.lin_pos {
-			return false, xml_cm_first_req_after(cm, f.lin_pos), 0
+			return false, xml_cm_first_req_after(cm, f.lin_pos), 0, 0
 		}
 		f.lin_pos = i32(found)
 		f.lin_rep = 1
 		f.had_child = true
-		return true, "", 0
+		return true, "", 0, 0
 	}
 
-	candidates: u64
-	if !f.had_child {
-		candidates = cm.first_mask
-	} else {
-		for m := f.state_mask; m != 0; m &= m - 1 {
-			idx := intrinsics.count_trailing_zeros(m)
-			candidates |= cm.particles[idx].follow_mask
-		}
-	}
+	candidates := xml_cm_follow_mask(cm, f.state_mask) if f.had_child else cm.first_mask
 	named_matched := u64(0)
 	any_matched := u64(0)
 	for m := candidates; m != 0; m &= m - 1 {
@@ -305,17 +285,12 @@ xml_cm_advance :: proc "contextless" (cm: ^rules.Xml_Content_Model, f: ^Xml_Cm_F
 			named_matched |= u64(1) << uint(idx)
 		}
 	}
-	if named_matched != 0 {
-		f.state_mask = named_matched
+	if named_matched != 0 || any_matched != 0 {
+		f.state_mask = named_matched | any_matched
 		f.had_child = true
-		return true, "", 0
+		return true, "", any_matched, named_matched
 	}
-	if any_matched != 0 {
-		f.state_mask = any_matched
-		f.had_child = true
-		return true, "", any_matched
-	}
-	return false, xml_cm_first_mask_name(cm, candidates), 0
+	return false, xml_cm_first_mask_name(cm, candidates), 0, 0
 }
 
 // Steps the active XML content model at container depth `depth` on child element key `raw_key`.
@@ -340,15 +315,17 @@ xml_cm_step :: #force_no_inline proc(
 
 	colon := strings.index_byte(raw_key, ':')
 	local_key := raw_key
-	if colon > 0 && (!is_doc_raw && (len(h.plan.target_ns) > 0 || is_unknown) || is_doc_raw) {
+	if colon > 0 && (is_doc_raw || len(h.plan.target_ns) > 0 || is_unknown) {
 		local_key = raw_key[colon + 1:]
 	}
 	cm := &h.plan.content_models[cmf.cm_idx]
 	last_any := u64(0)
+	last_fallback := u64(0)
 	for _ in 0 ..< repeats {
-		ok, exp, any_mask := xml_cm_advance(cm, cmf, local_key, prefer_any = is_unknown)
+		ok, exp, any_mask, named_mask := xml_cm_advance(cm, cmf, local_key, prefer_any = is_unknown)
 		if ok {
 			last_any = any_mask
+			last_fallback = named_mask
 			continue
 		}
 		cmf.failed = true
@@ -378,10 +355,10 @@ xml_cm_step :: #force_no_inline proc(
 		}
 		if constrained {
 			if is_doc_raw && doc != nil && doc_node != tape.NO_NODE {
-				return xml_check_doc_wc_node(h, doc, doc_node, depth, cm, cmf, last_any, local_key, at)
+				return xml_check_doc_wc_node(h, doc, doc_node, depth, cm, cmf, last_any, last_fallback, local_key, at)
 			}
 			if !is_doc_raw {
-				if !xml_note_pending_wc(h, cmf.cm_idx, depth, last_any, raw_key, key_owned, colon, at, key_owner) {
+				if !xml_note_pending_wc(h, cmf.cm_idx, depth, last_any, last_fallback, raw_key, key_owned, colon, at, key_owner) {
 					return true
 				}
 			}
@@ -413,7 +390,7 @@ xml_match_wc :: proc "contextless" (
 		pt := &cm.particles[idx]
 		if pt.is_any && xml_ns_matches(pt.wildcard, uri, h.plan.target_ns) {
 			matched_mask |= u64(1) << uint(idx)
-			if !found_wc {
+			if !found_wc || pt.wildcard.process > matched_wc.process {
 				matched_wc = pt.wildcard
 				found_wc = true
 			}
@@ -440,13 +417,27 @@ xml_check_doc_wc_node :: #force_no_inline proc(
 	cm: ^rules.Xml_Content_Model,
 	cmf: ^Xml_Cm_Frame,
 	wc_mask: u64,
+	fallback_mask: u64,
 	local_key: string,
 	at: u64,
 ) -> bool {
+	if doc.nodes[node].kind == .Array {
+		end := min(node + tape.Node_Index(doc.nodes[node].n), tape.Node_Index(len(doc.nodes)))
+		for c := node + 1; c < end; c = tape.node_after(doc, c) {
+			if xml_check_doc_wc_node(h, doc, c, depth, cm, cmf, wc_mask, fallback_mask, local_key, at) {
+				return true
+			}
+		}
+		return false
+	}
 	uri, p := tape.namespace(doc, node)
 	if p != .Found { uri = "" }
 	status, matched_mask, grec, err_exp := xml_match_wc(h, cm, wc_mask, uri, local_key)
-	if status != .Ns_Mismatch { cmf.state_mask = matched_mask }
+	if status != .Ok && fallback_mask != 0 {
+		cmf.state_mask = fallback_mask
+		return false
+	}
+	if status != .Ns_Mismatch { cmf.state_mask = matched_mask | fallback_mask }
 	f := &h.frames[depth - 1]
 	err_owner, alt_site := resolve_err_owner(h, f.owner, f.parent_b, .Is_Choice in f.flags)
 	if status != .Ok {
@@ -469,10 +460,7 @@ xml_check_doc_wc_node :: #force_no_inline proc(
 xml_cm_doc_array_count :: #force_no_inline proc(doc: ^tape.Document, node: tape.Node_Index) -> int {
 	n := doc.nodes[node]
 	if n.kind != .Array { return 1 }
-	if n.spelling < tape.MAX_CHILDREN { return int(n.spelling) }
-	for cc in doc.counts {
-		if cc.node == node { return int(cc.count) }
-	}
+	if cnt := tape.child_count(doc, node, n); cnt >= 0 { return cnt }
 	cnt := 0
 	end := min(node + tape.Node_Index(n.n), tape.Node_Index(len(doc.nodes)))
 	for c := node + 1; c < end; c = tape.node_after(doc, c) {
@@ -486,13 +474,19 @@ xml_cm_doc_array_count :: #force_no_inline proc(doc: ^tape.Document, node: tape.
 xml_cm_step_doc_array_rest :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, kt: tape.Token, vn: tape.Node_Index) -> bool {
 	cnt := xml_cm_doc_array_count(doc, vn)
 	if cnt <= 1 { return false }
+	was_wc := false
+	var_owner: ^Record
+	if xs := h.xml_state; xs != nil && xs.pending_wc_active && xs.pending_wc_depth == h.sp {
+		was_wc = true
+		var_owner = xs.pending_key_owner
+	}
 	ks, owned, ok := doc_token_text(doc, kt, h.scratch)
 	if !ok {
 		h.fatal = .No_Memory
 		return true
 	}
 	defer if owned { delete(ks, h.scratch) }
-	return xml_cm_step(h, h.sp, ks, kt.lo, is_doc_raw = false, repeats = cnt - 1)
+	return xml_cm_step(h, h.sp, ks, kt.lo, is_doc_raw = false, repeats = cnt - 1, key_owned = owned, key_owner = var_owner, is_unknown = was_wc)
 }
 
 // Pops and checks acceptance of the XML content model for the closing object frame at `depth` (`h.sp + 1` after pop).
@@ -526,11 +520,7 @@ xml_cm_close :: #force_no_inline proc(
 	} else if !cmf.had_child {
 		exp = xml_cm_first_mask_name(cm, cm.first_mask)
 	} else {
-		follow := u64(0)
-		for m := cmf.state_mask; m != 0; m &= m - 1 {
-			follow |= cm.particles[intrinsics.count_trailing_zeros(m)].follow_mask
-		}
-		exp = xml_cm_first_mask_name(cm, follow)
+		exp = xml_cm_first_mask_name(cm, xml_cm_follow_mask(cm, cmf.state_mask))
 	}
 	if emit && (.Is_Choice not_in f.flags || (h.sink != nil && !h.quiet)) {
 		err_owner, alt_site := resolve_err_owner(h, f.owner, f.parent_b, .Is_Choice in f.flags)
@@ -543,17 +533,6 @@ xml_cm_close :: #force_no_inline proc(
 // Single cold XML close hook called from `on_end_cold` only when `.Xml_Check in f.flags`.
 @(private, cold)
 on_end_xml_cold :: #force_no_inline proc(h: ^Checker, f: ^Frame, s: hook.Regs) -> (hook.Regs, hook.Action, bool) #no_bounds_check {
-	cleanup_frame :: #force_inline proc(h: ^Checker, f: ^Frame) {
-		if .Key_Owned in f.flags {
-			delete(f.key_name, h.scratch)
-			f.flags -= {.Key_Owned}
-		}
-		if len(f.seen_wide) > 0 {
-			delete(f.seen_wide, h.scratch)
-			f.seen_wide = nil
-		}
-		if .Has_Tracker in f.flags { close_tracker(h) }
-	}
 	xml_clear_pending_attrs(h)
 	if .Is_Object not_in f.flags || xml_cm_top(h, h.sp + 1) == nil {
 		return s, .Next, false
@@ -562,7 +541,7 @@ on_end_xml_cold :: #force_no_inline proc(h: ^Checker, f: ^Frame, s: hook.Regs) -
 	cm_ok, cm_emitted, cm_err_kind, cm_err_at, cm_err_exp := xml_cm_close(h, h.sp + 1, f, !is_factored)
 	if h.fatal != .None {
 		if h.plan.has_xml_ids { xml_staged_rollback_to_sp(h, h.sp) }
-		cleanup_frame(h, f)
+		release_frame_scratch(h, f)
 		return s, .Stop, true
 	}
 	if cm_ok { return s, .Next, false }
@@ -570,20 +549,16 @@ on_end_xml_cold :: #force_no_inline proc(h: ^Checker, f: ^Frame, s: hook.Regs) -
 		h.failed = true
 		if .Is_Choice not_in f.flags && can_stop_early(h) {
 			if h.plan.has_xml_ids { xml_staged_rollback_to_sp(h, h.sp) }
-			cleanup_frame(h, f)
+			release_frame_scratch(h, f)
 			return s, .Stop, true
 		}
 		return s, .Next, false
 	}
 	if h.plan.has_xml_ids { xml_staged_rollback_to_sp(h, h.sp) }
-	cleanup_frame(h, f)
+	release_frame_scratch(h, f)
 	if .Is_Choice in f.flags { h.choice_depth -= 1 }
-	h.nf -= 1
-	closing_fo := factored_at(h, h.nf)
+	closing_fo, owner, open_at := factored_pop(h)
 	inner_cnt := closing_fo.seen_count
-	owner, open_at := closing_fo.owner, closing_fo.open_at
-	choice_sink_restore_fo(h, closing_fo, closing_fo.saved_quiet)
-	h.no_factor, h.failed = closing_fo.saved_no_factor, closing_fo.saved_failed
 	factored_cleanup(h, closing_fo)
 	if !cm_emitted && (.Is_Choice not_in f.flags || (h.sink != nil && !h.quiet)) {
 		err_owner, alt_site := resolve_err_owner(h, owner, f.parent_b, .Is_Choice in f.flags)
@@ -598,5 +573,5 @@ on_end_xml_cold :: #force_no_inline proc(h: ^Checker, f: ^Frame, s: hook.Regs) -
 	}
 	h.failed = true
 	if can_stop_early(h) { return s, .Stop, true }
-	return after_value(h, {s.a, f.parent_b, s.c}), .Next, true
+	return after_value({s.a, f.parent_b, s.c}), .Next, true
 }

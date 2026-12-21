@@ -17,10 +17,10 @@ damerau_levenshtein :: proc "contextless" (a, b: string, fold_case: bool) -> int
 	if na == 0 { return nb }
 	if nb == 0 { return na }
 	if na > EDIT_DIST_MAX_LEN || nb > EDIT_DIST_MAX_LEN { return EDIT_DIST_MAX_LEN + 1 }
-	prev2, prev1, curr: [EDIT_DIST_MAX_LEN + 1]int
-	for j in 0 ..= nb { prev1[j] = j }
+	prev2, prev1, curr: [EDIT_DIST_MAX_LEN + 1]u8
+	for j in 0 ..= nb { prev1[j] = u8(j) }
 	for i in 1 ..= na {
-		curr[0] = i
+		curr[0] = u8(i)
 		ca := ascii_lower(a[i - 1]) if fold_case else a[i - 1]
 		ca_prev := (ascii_lower(a[i - 2]) if fold_case else a[i - 2]) if i > 1 else u8(0)
 		for j in 1 ..= nb {
@@ -34,15 +34,15 @@ damerau_levenshtein :: proc "contextless" (a, b: string, fold_case: bool) -> int
 		}
 		prev2, prev1 = prev1, curr
 	}
-	return prev1[nb]
+	return int(prev1[nb])
 }
 
 // Evaluates whether `cand` is a closer Damerau-Levenshtein match to `key` than `(best, best_ci, best_cs)`
 // within `max_dist`, updating `best_ci`/`best_cs` on improvement. Zero-alloc for streaming key scans.
 did_you_mean_better :: proc "contextless" (key, cand, best: string, max_dist: int, best_ci, best_cs: ^int) -> bool {
-	if len(cand) == 0 || len(cand) > EDIT_DIST_MAX_LEN || abs(len(key) - len(cand)) > max_dist { return false }
+	if len(key) == 0 || len(key) > EDIT_DIST_MAX_LEN || len(cand) == 0 || len(cand) > EDIT_DIST_MAX_LEN || abs(len(key) - len(cand)) > max_dist { return false }
 	ci := damerau_levenshtein(key, cand, fold_case = true)
-	if ci > max_dist { return false }
+	if ci > max_dist || (best != "" && ci > best_ci^) { return false }
 	cs := damerau_levenshtein(key, cand, fold_case = false)
 	if best == "" || ci < best_ci^ || (ci == best_ci^ && (cs < best_cs^ || (cs == best_cs^ && cand < best))) {
 		best_ci^, best_cs^ = ci, cs

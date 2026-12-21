@@ -1,6 +1,5 @@
 package tape
 
-import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
@@ -130,6 +129,20 @@ fact_body :: #force_inline proc "contextless" (doc: ^Document, f: Fact) -> []u8 
 	return raw[lead : len(raw) - tail]
 }
 
+// Body text of comment fact `f`, stripping one delimiter-adjacent space per side (`/* x */` and `# x` -> `"x"`).
+// Invariant: `doc != nil` and `(f.lo, f.n)` is a valid span of `doc`.
+@(require_results)
+comment_text :: #force_inline proc "contextless" (doc: ^Document, f: Fact) -> string #no_bounds_check {
+	body := string(fact_body(doc, f))
+	if fact_lead(f.spelling) > 0 && len(body) > 0 && body[0] == ' ' {
+		body = body[1:]
+	}
+	if fact_tail(f.spelling) > 0 && len(body) > 0 && body[len(body) - 1] == ' ' {
+		body = body[:len(body) - 1]
+	}
+	return body
+}
+
 // The longest name an attribute fact holds.
 ATTRIBUTE_NAME_MAX :: u32(max(u16))
 
@@ -162,9 +175,18 @@ token_marks :: #force_inline proc "contextless" (t: Token) -> Fact_Marks {
 // The name of attribute fact `f` of `doc` as a key token and its value as a string token, which `node_text` reads with
 // the document. The value starts past the gap after the name (whitespace, `=`, whitespace, opening quote) and ends
 // before the closing quote; also handles boolean attributes (no `=`) and XML DTD defaulted spans (`<!ATTLIST ...>`).
+// `fmt_bits` occupies bits 12..15 of returned attribute tokens, overlapping `TEXT_STYLE`/`DATE_SHIFT`;
+// do not pass returned tokens to `style()`, `date_kind()`, or `spelled_facts()`.
 // Invariant: `doc != nil` and `(f.lo, f.n)` is a valid span of `doc`.
 @(require_results)
-attribute :: proc "contextless" (doc: ^Document, f: Fact) -> (name, value: Token) #no_bounds_check {
+attribute :: #force_inline proc "contextless" (doc: ^Document, f: Fact) -> (name, value: Token) #no_bounds_check {
+	name, value, _ = attribute_parts(doc, f)
+	return
+}
+
+// Same as `attribute`, also reporting whether the raw span carried an explicit value (or DTD default).
+@(require_results)
+attribute_parts :: #force_inline proc "contextless" (doc: ^Document, f: Fact) -> (name, value: Token, has_value: bool) #no_bounds_check {
 	bits := transmute(u8)f.marks
 	fmt_bits := u16(bits & FACT_MARKS_FORMAT) << 8
 	span := span_bytes(doc, f.lo, f.n)
@@ -175,6 +197,7 @@ attribute :: proc "contextless" (doc: ^Document, f: Fact) -> (name, value: Token
 		p += 1
 	}
 	if p < hi && span[p] == '=' {
+		has_value = true
 		p += 1
 		for p < hi && kernel.is_markup_ws(span[p]) {
 			p += 1
@@ -194,6 +217,7 @@ attribute :: proc "contextless" (doc: ^Document, f: Fact) -> (name, value: Token
 			open -= 1
 		}
 		if open >= p {
+			has_value = true
 			p = open + 1
 			hi -= 1
 		} else {
@@ -230,22 +254,27 @@ tag_number_marks :: proc "contextless" (num: spell.Number) -> (value_at: u32, ma
 	return u32(v), {}
 }
 
-// Returns all facts attached to node `at` in source order.
+// Binary-searches sorted `facts` for the first entry with `node >= at`.
 @(require_results)
-facts_of :: proc "contextless" (doc: ^Document, at: Node_Index) -> []Fact #no_bounds_check {
-	lo, hi := 0, len(doc.facts)
-	for lo < hi {
-		mid := lo + (hi - lo) >> 1
-		if doc.facts[mid].node < at {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
+facts_from :: #force_inline proc "contextless" (facts: []Fact, at: Node_Index) -> int {
+	return by_node(facts, at, false)
+}
+
+// Range `[lo, hi)` in `doc.facts` of the facts attached to `at` (sorted by `node`).
+@(private, require_results)
+facts_range :: #force_inline proc "contextless" (doc: ^Document, at: Node_Index) -> (lo, hi: int) #no_bounds_check {
+	lo = by_node(doc.facts, at, false)
 	hi = lo
 	for hi < len(doc.facts) && doc.facts[hi].node == at {
 		hi += 1
 	}
+	return lo, hi
+}
+
+// Returns all facts attached to node `at` in source order.
+@(require_results)
+facts_of :: proc "contextless" (doc: ^Document, at: Node_Index) -> []Fact #no_bounds_check {
+	lo, hi := facts_range(doc, at)
 	return doc.facts[lo:hi]
 }
 
@@ -346,6 +375,7 @@ text_style_bits :: #force_inline proc "contextless" (s: Style) -> u16 {
 }
 
 // How node `at` of `doc` is written, `.None` when `doc` records no style for it and for `NO_NODE`.
+// Invariant: `doc != nil`.
 @(require_results)
 style :: proc "contextless" (doc: ^Document, at: Node_Index) -> Style #no_bounds_check {
 	if uint(at) >= uint(len(doc.nodes)) {
@@ -418,6 +448,7 @@ date_bits :: #force_inline proc "contextless" (d: Date_Kind) -> u16 {
 }
 
 // The type of date node `at` of `doc` spells, `.None` for another node, a document not flagged `.Dates` and `NO_NODE`.
+// Invariant: `doc != nil`.
 @(require_results)
 date_kind :: proc "contextless" (doc: ^Document, at: Node_Index) -> Date_Kind #no_bounds_check {
 	if .Dates not_in doc.flags || uint(at) >= uint(len(doc.nodes)) {
@@ -441,91 +472,19 @@ date_kind_from_tag :: proc "contextless" (tag: string) -> Date_Kind {
 	return .None
 }
 
-// Reports whether node `at` of `doc` carries date/timestamp typing via native `.Dates` spelling (`date_kind`),
-// an explicit date/timestamp `.Tag` (`"datetime"`, `"date-local"`, YAML `!!timestamp`), or a CBOR `.Tag_Number` (`0`, `1004`).
+// Reports whether `tag` is a short, verbatim, or URI YAML 1.1 `!!timestamp` spelling.
 @(require_results)
-is_date_tagged :: proc "contextless" (doc: ^Document, at: Node_Index) -> bool {
-	if doc == nil || uint(at) >= uint(len(doc.nodes)) {
-		return false
-	}
-	if date_kind(doc, at) != .None {
+is_yaml_timestamp_tag :: proc "contextless" (tag: string) -> bool {
+	switch tag {
+	case "!!timestamp", "!<tag:yaml.org,2002:timestamp>", "tag:yaml.org,2002:timestamp":
 		return true
-	}
-	if doc.present & {.Tag, .Tag_Number} == {} {
-		return false
-	}
-	for f in facts_of(doc, at) {
-		#partial switch f.kind {
-		case .Tag:
-			body := string(fact_body(doc, f))
-			if date_kind_from_tag(body) != .None || body == "!!timestamp" || body == "!<tag:yaml.org,2002:timestamp>" || body == "tag:yaml.org,2002:timestamp" {
-				return true
-			}
-		case .Tag_Number:
-			if doc.format != nil && .Ext_Tags in doc.format.caps {
-				continue
-			}
-			if num, ok := fact_number(doc, f); ok && num.kind == .Int && (num.bits == 0 || num.bits == 1004) {
-				return true
-			}
-		}
 	}
 	return false
 }
 
-// Decoded attribute name/value pair owned by the caller's allocator.
-Attr_KV :: struct {
-	name, val: string,
-}
-
-// Collects all `.Attribute` facts of `node` as owned decoded `(name, val)` pairs.
-collect_doc_attrs :: proc(
-	doc: ^Document,
-	node: Node_Index,
-	buf: ^[dynamic]u8,
-	alloc: runtime.Allocator,
-) -> (
-	out: [dynamic]Attr_KV,
-	err: runtime.Allocator_Error,
-) {
-	clone_str :: proc(s: string, alloc: runtime.Allocator) -> (res: string, cerr: runtime.Allocator_Error) {
-		if len(s) == 0 { return "", nil }
-		b := alloc_exact(len(s), 1, alloc) or_return
-		copy(b, s)
-		return string(b), nil
-	}
-	out = make([dynamic]Attr_KV, 0, 4, alloc) or_return
-	for f in facts_of(doc, node) {
-		if f.kind != .Attribute { continue }
-		nk, nv := attribute(doc, f)
-		k, kst := decode_text_into(doc, nk, buf)
-		if kst == .Out_Of_Memory { return out, .Out_Of_Memory }
-		if kst != .Ok { continue }
-		ks := clone_str(k, alloc) or_return
-		v, vst := decode_text_into(doc, nv, buf)
-		if vst == .Out_Of_Memory { delete(ks, alloc); return out, .Out_Of_Memory }
-		if vst != .Ok { delete(ks, alloc); continue }
-		vs, vaerr := clone_str(v, alloc)
-		if vaerr != nil { delete(ks, alloc); return out, vaerr }
-		if _, aerr := append(&out, Attr_KV{ks, vs}); aerr != nil {
-			delete(ks, alloc)
-			delete(vs, alloc)
-			return out, aerr
-		}
-	}
-	return out, nil
-}
-
-destroy_attr_kvs :: proc(list: ^[dynamic]Attr_KV, alloc: runtime.Allocator) {
-	for kv in list^ {
-		delete(kv.name, alloc)
-		delete(kv.val, alloc)
-	}
-	delete(list^)
-}
-
 // Reports whether string value `at` of `doc` contains live template/interpolation syntax. A `.Templates` document
 // spells it in `SPELLING_TEMPLATE`; another document may carry a `.Template_Syntax` fact with a nonzero `value_at`.
+// Invariant: `doc != nil`.
 @(require_results)
 template_syntax :: proc "contextless" (doc: ^Document, at: Node_Index) -> bool #no_bounds_check {
 	if uint(at) >= uint(len(doc.nodes)) {
@@ -551,6 +510,7 @@ SPELLED_FLAGS :: Doc_Flags{.Styles, .Dates, .Templates}
 SPELLED_FACTS :: Facts{.Style, .Tag, .Template_Syntax}
 
 // The kinds of fact node `at` of `doc` holds in its spelling rather than in `doc.facts`.
+// Invariant: `doc != nil`.
 @(require_results)
 spelled_facts :: proc "contextless" (doc: ^Document, at: Node_Index) -> (kinds: Facts) #no_bounds_check {
 	if doc.flags & SPELLED_FLAGS == {} || uint(at) >= uint(len(doc.nodes)) {
@@ -559,11 +519,8 @@ spelled_facts :: proc "contextless" (doc: ^Document, at: Node_Index) -> (kinds: 
 	if .Styles in doc.flags {
 		kinds += {.Style}
 	}
-	if .Dates in doc.flags {
-		t := doc.nodes[at]
-		if t.kind == .String && t.role == .Value && t.spelling & TEXT_STYLE == STYLE_DATED {
-			kinds += {.Tag}
-		}
+	if date_kind(doc, at) != .None {
+		kinds += {.Tag}
 	}
 	if .Templates in doc.flags {
 		t := doc.nodes[at]
@@ -579,52 +536,3 @@ COMMENTS :: Facts{.Comment, .Comment_Inline, .Comment_Foot}
 
 // Fact spelling for a line comment opened by a single `#` and closed by end-of-line.
 HASH_COMMENT :: u16(1)
-
-// Reports whether a raw top-of-file `#...` comment is a file-level header/directive
-// (shebang, schema pragma, editor modeline, license/generated notice) rather than a
-// leading comment on the first key or section.
-is_file_header_comment :: proc "contextless" (raw: []u8) -> bool #no_bounds_check {
-	if len(raw) < 2 || raw[0] != '#' {
-		return false
-	}
-	if raw[1] == '!' || raw[1] == ':' {
-		return true
-	}
-	i := 1
-	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
-		i += 1
-	}
-	rest := raw[i:]
-	if len(rest) == 0 {
-		return false
-	}
-	has_ci_prefix :: proc "contextless" (s: []u8, p: string) -> bool #no_bounds_check {
-		if len(s) < len(p) {
-			return false
-		}
-		for k in 0 ..< len(p) {
-			a, b := s[k], p[k]
-			if a >= 'A' && a <= 'Z' { a += 32 }
-			if b >= 'A' && b <= 'Z' { b += 32 }
-			if a != b { return false }
-		}
-		return true
-	}
-	return has_ci_prefix(rest, "yaml-language-server:") ||
-		has_ci_prefix(rest, "$schema") ||
-		has_ci_prefix(rest, "@schema") ||
-		has_ci_prefix(rest, "json-schema") ||
-		has_ci_prefix(rest, "taplo:") ||
-		has_ci_prefix(rest, "yamllint") ||
-		has_ci_prefix(rest, "-*-") ||
-		has_ci_prefix(rest, "vim:") ||
-		has_ci_prefix(rest, "vi:") ||
-		has_ci_prefix(rest, "ex:") ||
-		has_ci_prefix(rest, "coding:") ||
-		has_ci_prefix(rest, "encoding:") ||
-		has_ci_prefix(rest, "spdx-license-identifier:") ||
-		has_ci_prefix(rest, "copyright") ||
-		has_ci_prefix(rest, "do not edit") ||
-		has_ci_prefix(rest, "code generated") ||
-		has_ci_prefix(rest, "@generated")
-}

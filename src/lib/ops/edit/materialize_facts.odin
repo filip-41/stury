@@ -1,6 +1,6 @@
 package edit
 
-import "core:bytes"
+import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
@@ -14,8 +14,8 @@ MATERIALIZED_FORMAT := tape.Format {
 	facts     = tape.COMMENTS + MAT_TEXT_FACTS + {.Tag, .Tag_Number, .Style, .Attribute, .Namespace, .Template_Syntax},
 	dups      = .All,
 	number    = docbuf.extended_number,
-	same_text = docbuf.plain_same_text,
-	key_hash  = docbuf.plain_key_hash,
+	same_text = tape.plain_same_text,
+	key_hash  = tape.plain_key_hash,
 }
 
 // The fact kinds past comments a materialized document keeps as their text.
@@ -27,11 +27,7 @@ format_mat_float :: proc "contextless" (f: f64, buf: ^[64]u8) -> string {
 	if n, ok := spell.put_f64(&buf[0], f); ok {
 		return string(buf[:n])
 	}
-	bits := transmute(u64)f
-	if (bits & 0x000F_FFFF_FFFF_FFFF) != 0 {
-		return "NaN"
-	}
-	return "-Infinity" if (bits >> 63) != 0 else "Infinity"
+	return spell.nonfinite_f64(f)
 }
 
 // Appends attribute `name="value"` with its value as decoded text, which a materialized document reads as its bytes.
@@ -58,6 +54,8 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, n: ^Edit_Node, has_n: bool, bn, out_node: ta
 		}
 	}
 
+	target_is_str := (has_n && replaced_val && n.val.kind == .String) || (!replaced_val && bn != tape.NO_NODE && uint(bn) < uint(len(base.nodes)) && base.nodes[bn].kind == .String)
+	emit_tpl := false
 	emitted_tag := false
 
 	if bn != tape.NO_NODE && uint(bn) < uint(len(base.nodes)) {
@@ -70,23 +68,18 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, n: ^Edit_Node, has_n: bool, bn, out_node: ta
 					if bf.kind != .Attribute {
 						continue
 					}
-					overridden := false
+					aname: string
 					if .Name_Decodes not_in bf.marks {
-						aname := string(tape.span_bytes(base, bf.lo, u32(bf.spelling)))
-						for fo in n.facts {
-							if fo.kind == .Attribute && fo.attr == aname {
-								overridden = true
-								break
-							}
-						}
+						aname = string(tape.span_bytes(base, bf.lo, u32(bf.spelling)))
 					} else {
 						kt, _ := tape.attribute(base, bf)
-						aname := mat_decode_token(cx, base, kt) or_return
-						for fo in n.facts {
-							if fo.kind == .Attribute && fo.attr == aname {
-								overridden = true
-								break
-							}
+						aname = mat_decode_token(cx, base, kt) or_return
+					}
+					overridden := false
+					for fo in n.facts {
+						if fo.kind == .Attribute && fo.attr == aname {
+							overridden = true
+							break
 						}
 					}
 					if overridden {
@@ -107,11 +100,20 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, n: ^Edit_Node, has_n: bool, bn, out_node: ta
 						continue
 					}
 					kt, vt := tape.attribute(base, bf)
-					tk := decode_token_text_tmp(base, vt, cx.allocator) or_return
-					defer free_tmp_text(tk, cx.allocator)
-					akt := decode_token_text_tmp(base, kt, cx.allocator) or_return
-					defer free_tmp_text(akt, cx.allocator)
-					mat_append_attr(cx, out_node, akt.text, transmute([]u8)tk.text) or_return
+					if .Name_Decodes not_in bf.marks {
+						aname := string(tape.span_bytes(base, bf.lo, u32(bf.spelling)))
+						aval := mat_decode_token(cx, base, vt) or_return
+						mat_append_attr(cx, out_node, aname, transmute([]u8)aval) or_return
+					} else if .Decodes not_in bf.marks {
+						aname := mat_decode_token(cx, base, kt) or_return
+						mat_append_attr(cx, out_node, aname, tape.span_bytes(base, vt.lo, vt.n)) or_return
+					} else {
+						aname_tmp := mat_decode_token(cx, base, kt) or_return
+						aname := strings.clone(aname_tmp, cx.allocator) or_return
+						defer delete(aname, cx.allocator)
+						aval := mat_decode_token(cx, base, vt) or_return
+						mat_append_attr(cx, out_node, aname, transmute([]u8)aval) or_return
+					}
 				} else if bf.kind == .Namespace {
 					append(&cx.facts, tape.Fact{node = out_node, lo = u64(len(cx.src)), kind = .Namespace, spelling = bf.spelling}) or_return
 					cx.present += {.Namespace}
@@ -140,9 +142,8 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, n: ^Edit_Node, has_n: bool, bn, out_node: ta
 				docbuf.append_style(&cx.buf, out_node, st) or_return
 			}
 		}
-		if .Template_Syntax not_in override_kinds && tape.template_syntax(base, bn) && ((!replaced_val && base.nodes[bn].kind == .String) || (replaced_val && (has_n && n.val.kind == .String))) {
-			append(&cx.facts, tape.Fact{node = out_node, kind = .Template_Syntax, value_at = 1}) or_return
-			cx.present += {.Template_Syntax}
+		if .Template_Syntax not_in override_kinds && tape.template_syntax(base, bn) && target_is_str {
+			emit_tpl = true
 		}
 		if !emitted_tag && .Tag not_in override_kinds && !(is_root_val && .Skip_Root_Tags in opts.flags) {
 			if date := tape.date_kind(base, bn); date != .None {
@@ -192,30 +193,41 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, n: ^Edit_Node, has_n: bool, bn, out_node: ta
 					// targeting generic `MATERIALIZED_FORMAT`) need a trailing space before the closing delimiter;
 					// single-line `#` / `//` comments must not carry trailing spaces.
 					if pad && line[len(line) - 1] != ' ' && line[len(line) - 1] != '\t' {
-						has_nl := .Attributes not_in opts.flags && (bytes.index_byte(transmute([]u8)line, '\n') >= 0 || bytes.index_byte(transmute([]u8)line, '\r') >= 0)
-						if .Attributes in opts.flags || (opts.target_format == nil && has_nl) {
+						eff_fmt := opts.target_format if opts.target_format != nil else base.format
+						pad_tail := eff_fmt != nil && .Attribute in eff_fmt.facts
+						if !pad_tail && opts.target_format == nil {
+							for b in transmute([]u8)line {
+								if b == '\n' || b == '\r' {
+									pad_tail = true
+									break
+								}
+							}
+						}
+						if pad_tail {
 							append(&cx.src, ' ') or_return
 						}
 					}
 					append(&cx.facts, tape.Fact{node = out_node, lo = flo, n = u32(u64(len(cx.src)) - flo), kind = fo.kind}) or_return
 					cx.present += {fo.kind}
 				}
-			case .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Formula, .Link:
-				if len(fo.values) > 0 {
-					docbuf.append_fact(&cx.buf, out_node, fo.kind, transmute([]u8)fo.values[0]) or_return
-				}
 			case .Template_Syntax:
-				tgt_is_str := (has_n && replaced_val && n.val.kind == .String) || (!replaced_val && bn != tape.NO_NODE && uint(bn) < uint(len(base.nodes)) && base.nodes[bn].kind == .String)
-				if tgt_is_str && len(fo.values) > 0 && fo.values[0] == "true" {
-					append(&cx.facts, tape.Fact{node = out_node, kind = .Template_Syntax, value_at = 1}) or_return
-					cx.present += {.Template_Syntax}
+				if target_is_str && len(fo.values) > 0 && fo.values[0] == "true" {
+					emit_tpl = true
 				}
 			case .Style:
 				if fo.style != .None && extra_style == .None {
 					docbuf.append_style(&cx.buf, out_node, fo.style) or_return
 				}
+			case:
+				if fo.kind in MAT_TEXT_FACTS && len(fo.values) > 0 {
+					docbuf.append_fact(&cx.buf, out_node, fo.kind, transmute([]u8)fo.values[0]) or_return
+				}
 			}
 		}
+	}
+	if emit_tpl {
+		append(&cx.facts, tape.Fact{node = out_node, kind = .Template_Syntax, value_at = 1}) or_return
+		cx.present += {.Template_Syntax}
 	}
 	if extra_style != .None {
 		docbuf.append_style(&cx.buf, out_node, extra_style) or_return

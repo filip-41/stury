@@ -28,7 +28,7 @@ plan_make :: proc($T: typeid, opts := typed.Plan_Options{}, allocator := context
 // Reads `src`, a single YAML document of `spec`, into `target`.
 @(require_results)
 unmarshal :: #force_inline proc(src: []u8, target: ^$T, spec := Spec.Yaml_1_2, read := Unmarshal_Options{}, opts := Options{}, allocator := context.allocator) -> tape.Error {
-	hook.probe_stack(READ_STACK)
+	hook.probe_stack(hook.READ_STACK)
 	return unmarshal_type(src, target, T, spec, read, opts, allocator)
 }
 
@@ -54,22 +54,20 @@ unmarshal_spec :: #force_inline proc(src: []u8, target: rawptr, T: typeid, $S: S
 
 @(private = "file")
 unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $S: Spec, $LAX, $REFUSE: bool, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
-	when REFUSE {
-		refusing :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^typed.Refusing_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-			on :: #force_inline proc "contextless" (h: ^typed.Refusing_Reader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+	H :: typed.Refusing_Reader when REFUSE else typed.Text_Reader
+	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		on :: #force_inline proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+			when REFUSE {
 				return typed.refusing_hook(h, s, t, number_value)
-			}
-			end, err, tolerated := walk_text(src, S, LAX, opts, h, regs, a, ctx, on)
-			return end, typed.refusing_end(h, err, &RULES), tolerated
-		}
-		return typed.read(src, target, T, &FORMATS[S], TAG, opts, read, allocator, typed.Refusing_Reader, refusing)
-	} else {
-		walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^typed.Text_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-			on :: #force_inline proc "contextless" (h: ^typed.Text_Reader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+			} else {
 				return typed.text_hook(h, s, t, number_value)
 			}
-			return walk_text(src, S, LAX, opts, h, regs, a, ctx, on)
 		}
-		return typed.read(src, target, T, &FORMATS[S], TAG, opts, read, allocator, typed.Text_Reader, walk)
+		end, err, tolerated := walk_text(src, S, LAX, opts, h, regs, a, ctx, on)
+		when REFUSE {
+			err = typed.refusing_end(h, err, &RULES)
+		}
+		return end, err, tolerated
 	}
+	return typed.read(src, target, T, &FORMATS[S], TAG, opts, read, allocator, H, walk)
 }

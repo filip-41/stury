@@ -115,9 +115,9 @@ write_node :: proc(b: ^strings.Builder, n: ^rules.Node) {
 		}
 		strings.write_byte(b, ']')
 	}
-	if v, ok := n.const_of.?; ok {
+	if n.const_of != nil {
 		strings.write_string(b, `,"const":`)
-		write_value(b, v)
+		write_value(b, n.const_of)
 	}
 	if n.cond != {} {
 		fmt.sbprintf(b, `,"cond":[%d,%d,%d]`, opt(n.cond.test), opt(n.cond.then), opt(n.cond.other))

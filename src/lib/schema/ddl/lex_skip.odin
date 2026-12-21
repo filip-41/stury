@@ -8,24 +8,24 @@ import "stury:lib/base/kernel"
 // The bytes that can hide a `;` from a statement's end, or end it: quotes, comment starts, parentheses, `[` and `;`.
 @(private)
 STATEMENT_BYTES :: [4]u64{
-	1 << '"' | 1 << '$' | 1 << '\'' | 1 << '(' | 1 << ')' | 1 << '-' | 1 << '/' | 1 << ';',
+	1 << '"' | 1 << '#' | 1 << '$' | 1 << '\'' | 1 << '(' | 1 << ')' | 1 << '-' | 1 << '/' | 1 << ';',
 	1 << ('[' - 64) | 1 << ('`' - 64),
 	0,
 	0,
 }
 
 // Nibble classes for 64-byte statement skipping (no false positives across all 256 byte values):
-// 0x01 = `'`, 0x02 = `(`, 0x04 = `)`, 0x08 = `\`, 0x70 = rare (`"`, `$`, `-`, `/`, `;`, `[`, `` ` ``).
+// 0x01 = `'`, 0x02 = `(`, 0x04 = `)`, 0x08 = `\`, 0xF0 = rare (`"`, `#`, `$`, `-`, `/`, `;`, `[`, `` ` ``).
 @(private = "file") SKIP_SQ   :: u8(0x01)
 @(private = "file") SKIP_LP   :: u8(0x02)
 @(private = "file") SKIP_RP   :: u8(0x04)
 @(private = "file") SKIP_BS   :: u8(0x08)
-@(private = "file") SKIP_RARE :: u8(0x70)
+@(private = "file") SKIP_RARE :: u8(0xF0)
 
 @(private = "file", rodata)
 SKIP_TABLE := kernel.Nibble_Table{
-	lo = {0 = 0x40, 2 = 0x10, 4 = 0x10, 7 = 0x01, 8 = 0x02, 9 = 0x04, 11 = 0x20, 12 = 0x08, 13 = 0x10, 15 = 0x10},
-	hi = {2 = 0x17, 3 = 0x20, 5 = 0x28, 6 = 0x40},
+	lo = {0 = 0x40, 2 = 0x10, 3 = 0x80, 4 = 0x10, 7 = 0x01, 8 = 0x02, 9 = 0x04, 11 = 0x20, 12 = 0x08, 13 = 0x10, 15 = 0x10},
+	hi = {2 = 0x97, 3 = 0x20, 5 = 0x28, 6 = 0x40},
 }
 
 // Skips 64-byte blocks of a statement containing only normal bytes, `'...'` strings (no `\`), and `(` / `)`.
@@ -84,7 +84,7 @@ skip_statement_blocks :: #force_no_inline proc "contextless" (src: []u8, start_p
 // its strings, quoted names, comments and parentheses. A string or comment that does not end stops the skip at its
 // start, where the next token reports it.
 @(private)
-lexer_skip_statement :: proc "contextless" (l: ^Lexer, depth: int) {
+lexer_skip_statement :: proc "contextless" (l: ^Lexer, depth: int, statement: ^kernel.Byte_Set) {
 	depth := depth
 	src := l.src
 	n := len(src)
@@ -98,7 +98,7 @@ lexer_skip_statement :: proc "contextless" (l: ^Lexer, depth: int) {
 				next_bulk = before + 64
 			}
 		}
-		i := kernel.index_set(src[l.pos:], l.statement)
+		i := kernel.index_set(src[l.pos:], statement^)
 		if i < 0 {
 			l.pos = n
 			return
@@ -109,12 +109,7 @@ lexer_skip_statement :: proc "contextless" (l: ^Lexer, depth: int) {
 		switch c {
 		case '\'':
 			l.pos = pos
-			esc: Quote_Escape
-			if l.backslashes {
-				esc = .MySQL
-			} else if pos > 0 && src[pos - 1] | 0x20 == 'e' && (pos == 1 || !is_ident_cont(src[pos - 2])) {
-				esc = .Pg
-			}
+			esc := string_escape(src, pos, l.backslashes)
 			if scan_quoted(l, '\'', pos, .String, esc).kind == .Error {
 				l.pos = pos - 1 if esc == .Pg else pos
 				return
@@ -135,7 +130,7 @@ lexer_skip_statement :: proc "contextless" (l: ^Lexer, depth: int) {
 				return
 			}
 		case '[':
-			if pos == 0 || !(is_ident_cont(src[pos - 1]) || src[pos - 1] == ']') {
+			if is_bracket_ident_start(src, pos) {
 				if pos + 1 < n && src[pos + 1] == ']' {
 					l.pos = pos + 2
 				} else {
@@ -152,6 +147,10 @@ lexer_skip_statement :: proc "contextless" (l: ^Lexer, depth: int) {
 					l.pos = pos
 					return
 				}
+			}
+		case '#':
+			if is_hash_comment(l, pos) {
+				lexer_skip_line(l)
 			}
 		case '-':
 			if pos + 1 < n && src[pos + 1] == '-' {

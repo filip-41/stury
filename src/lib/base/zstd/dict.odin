@@ -9,21 +9,30 @@ import "base:runtime"
 @(private = "file")
 DICT_MAGIC :: u32(0xEC30A437)
 
-// Immutable, thread-safe Zstandard dictionary usable for both decompression and compression.
-// All fields are read-only after `dict_parse`; table and allocator fields are package-internal.
-Dictionary :: struct {
-	dict_id:    u32,
-	has_tables: bool,
-	ll_log:     i8,
-	of_log:     i8,
-	ml_log:     i8,
-	content:    []u8,
-	allocator:  runtime.Allocator,
-	rep:        [3]u32,
+@(private)
+Dict_Tables :: struct {
 	huf:        Huf_Table,
 	ll_entries: [512]FSE_Entry,
 	of_entries: [256]FSE_Entry,
 	ml_entries: [512]FSE_Entry,
+	rep:        [3]u32,
+	ll_log:     i8,
+	of_log:     i8,
+	ml_log:     i8,
+}
+
+// Immutable, thread-safe Zstandard dictionary usable for both decompression and compression.
+// All fields are read-only after `dict_parse`; `allocator` and `tables` are package-internal.
+Dictionary :: struct {
+	dict_id:   u32,
+	content:   []u8,
+	allocator: runtime.Allocator,
+	tables:    rawptr, // non-nil `^Dict_Tables` for formatted (RFC 8878 §5) dictionaries; nil for raw content dicts
+}
+
+@(private, require_results)
+dict_tables :: #force_inline proc "contextless" (d: ^Dictionary) -> ^Dict_Tables {
+	return (^Dict_Tables)(d.tables)
 }
 
 // Parses a formatted (RFC 8878 §5) or raw content Zstandard dictionary into an immutable `Dictionary`.
@@ -35,10 +44,6 @@ dict_parse :: proc(data: []u8, allocator := context.allocator) -> (dict: ^Dictio
 		return nil, .Out_Of_Memory
 	}
 	d.allocator = allocator
-	d.ll_log = -1
-	d.of_log = -1
-	d.ml_log = -1
-	d.rep = {1, 4, 8}
 
 	defer if err != .None {
 		dict_destroy(d)
@@ -55,58 +60,62 @@ dict_parse :: proc(data: []u8, allocator := context.allocator) -> (dict: ^Dictio
 		if d.dict_id == 0 {
 			return nil, .Malformed_Dictionary
 		}
+		t, terr := new(Dict_Tables, allocator)
+		if terr != nil || t == nil {
+			return nil, .Out_Of_Memory
+		}
+		d.tables = t
 		pos := 8
 
 		// RFC 8878 §5 entropy table order: Huffman -> Offset FSE -> Match_Length FSE -> Literal_Length FSE.
-		huf_used, hok := huf_read_table(&d.huf, data[pos:])
+		huf_used, hok := huf_read_table(&t.huf, data[pos:])
 		if !hok {
 			return nil, .Malformed_Dictionary
 		}
 		pos += huf_used
 
-		of_log, of_used, ook := fse_read_table(d.of_entries[:], data[pos:], 31, 8)
+		of_log, of_used, ook := fse_read_table(t.of_entries[:], data[pos:], 31, 8)
 		if !ook {
 			return nil, .Malformed_Dictionary
 		}
-		d.of_log = i8(of_log)
+		t.of_log = i8(of_log)
 		pos += of_used
 
-		ml_log, ml_used, mok := fse_read_table(d.ml_entries[:], data[pos:], 52, 9)
+		ml_log, ml_used, mok := fse_read_table(t.ml_entries[:], data[pos:], 52, 9)
 		if !mok {
 			return nil, .Malformed_Dictionary
 		}
-		d.ml_log = i8(ml_log)
+		t.ml_log = i8(ml_log)
 		pos += ml_used
 
-		ll_log, ll_used, lok := fse_read_table(d.ll_entries[:], data[pos:], 35, 9)
+		ll_log, ll_used, lok := fse_read_table(t.ll_entries[:], data[pos:], 35, 9)
 		if !lok {
 			return nil, .Malformed_Dictionary
 		}
-		d.ll_log = i8(ll_log)
+		t.ll_log = i8(ll_log)
 		pos += ll_used
 
 		if len(data) - pos < 12 {
 			return nil, .Malformed_Dictionary
 		}
-		d.rep[0] = u32(intrinsics.unaligned_load((^u32le)(raw_data(data)[pos:])))
-		d.rep[1] = u32(intrinsics.unaligned_load((^u32le)(raw_data(data)[pos + 4:])))
-		d.rep[2] = u32(intrinsics.unaligned_load((^u32le)(raw_data(data)[pos + 8:])))
+		t.rep[0] = u32(intrinsics.unaligned_load((^u32le)(raw_data(data)[pos:])))
+		t.rep[1] = u32(intrinsics.unaligned_load((^u32le)(raw_data(data)[pos + 4:])))
+		t.rep[2] = u32(intrinsics.unaligned_load((^u32le)(raw_data(data)[pos + 8:])))
 		pos += 12
 
 		raw_content = data[pos:]
-		for r in d.rep {
+		for r in t.rep {
 			if r == 0 || u64(r) > u64(len(raw_content)) {
 				return nil, .Malformed_Dictionary
 			}
 		}
-		d.has_tables = true
 	} else {
 		raw_content = data
 	}
 
 	if len(raw_content) > 0 {
 		buf, cerr := non_zero_make([]u8, len(raw_content), allocator)
-		if cerr != nil || len(buf) != len(raw_content) {
+		if cerr != nil {
 			return nil, .Out_Of_Memory
 		}
 		copy(buf, raw_content)
@@ -122,6 +131,9 @@ dict_destroy :: proc(dict: ^Dictionary) {
 		return
 	}
 	alloc := dict.allocator
+	if dict.tables != nil {
+		free(dict.tables, alloc)
+	}
 	if len(dict.content) > 0 {
 		delete(dict.content, alloc)
 	}

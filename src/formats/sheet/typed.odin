@@ -28,9 +28,6 @@ check :: proc(
 	sink: ^schema_check.Sink = nil,
 	allocator := context.allocator,
 ) -> schema_check.Result {
-	if spec > max(Spec) {
-		return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
-	}
 	sheet_opts, ok := opts.format.(tape.Sheet_Options)
 	if !ok && opts.format != nil {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = tape.Bad_Option{"format"}}}
@@ -64,7 +61,7 @@ marshal :: proc(
 	plan: ^Plan = nil,
 	allocator := context.allocator,
 ) -> (out: []u8, err: Write_Error) {
-	return marshal_run({}, value, T, spec, opts, plan, allocator)
+	return marshal_run({}, false, value, T, spec, opts, plan, allocator)
 }
 
 // Marshals an Odin value into XLSX or ODS and writes to `sink`.
@@ -77,16 +74,14 @@ marshal_to :: proc(
 	plan: ^Plan = nil,
 	allocator := context.allocator,
 ) -> Write_Error {
-	if sink.procedure == nil {
-		return tape.Bad_Option{"sink"}
-	}
-	_, err := marshal_run(sink, value, T, spec, opts, plan, allocator)
+	_, err := marshal_run(sink, true, value, T, spec, opts, plan, allocator)
 	return err
 }
 
 @(private = "file")
 marshal_run :: proc(
 	sink: io.Writer,
+	use_sink: bool,
 	value: rawptr,
 	T: typeid,
 	spec: Spec,
@@ -103,5 +98,5 @@ marshal_run :: proc(
 	write_sink :: proc(sk: io.Writer, doc: ^tape.Document, s: Spec, o: Write_Options, _: struct{}, a: runtime.Allocator) -> (tape.Facts, Write_Error) {
 		return write_to(sk, doc, s, o, a)
 	}
-	return ops_write.marshal_via_token_tape(sink, value, T, spec, opts, {.Sort_Keys, .Sheet_Format}, struct{}{}, plan, allocator, emit, write_buf, write_sink)
+	return ops_write.marshal_via_token_tape(sink, use_sink, value, T, spec, opts, {.Sort_Keys, .Sheet_Format}, struct{}{}, plan, allocator, emit, write_buf, write_sink)
 }

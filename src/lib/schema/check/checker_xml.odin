@@ -1,16 +1,11 @@
-// XML runtime helpers for `Checker`: XML attribute validation (`rules.Node.attributes`)
-// and streaming/document prefixed `targetNamespace` scope tracking.
+// XML runtime helpers for `Checker`: XML attribute validation (`rules.Node.attributes`), namespace scope tracking,
+// `xs:any` wildcards, `ID`/`IDREF`/`IDREFS` constraints, and `xsi:type`/`xsi:nil`/`abstract` handling.
 package check
 
 import "core:strings"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
-
-@(private = "file")
-XSI_NAMESPACE :: "http://www.w3.org/2001/XMLSchema-instance"
-@(private = "file")
-XSD_NAMESPACE :: "http://www.w3.org/2001/XMLSchema"
 
 @(private = "file")
 Xml_Id_Ref :: struct {
@@ -46,45 +41,49 @@ Xml_Cm_Frame :: struct {
 	doc_checked: bool,
 }
 
-@(private)
+@(private = "file")
 Xml_Id_Mark :: struct {
 	ids_len:  int,
 	refs_len: int,
 }
 
-@(private)
+@(private = "file")
 Xml_Staged_Frame :: struct {
 	sp:   int,
 	mark: Xml_Id_Mark,
 }
 
+@(private = "file")
+STAGED_ID_SET_THRESHOLD :: 32
+
 @(private)
 Xml_State :: struct {
-	pending_attrs:          [dynamic]tape.Token,
-	ns_bindings:            [dynamic]Xml_Ns_Binding,
-	cm_stack:               [dynamic]Xml_Cm_Frame,
-	ids:                    map[string]struct{},
-	id_refs:                [dynamic]Xml_Id_Ref,
-	staged_ids:             [dynamic]string,
-	staged_refs:            [dynamic]Xml_Id_Ref,
-	staged_marks:           [dynamic]Xml_Staged_Frame,
-	staged_floor_active:    bool,
-	staged_floor:           int,
-	saw_xsi:                bool,
-	pending_pfx:            string,
-	pending_pfx_owned:      bool,
-	pending_key_at:         u64,
-	pending_key_owner:      ^Record,
-	pending_has_pfx:        bool,
-	pending_check_def_ns:   bool,
-	pending_has_ns:         bool,
-	skip_next_attrs:        bool,
-	pending_wc_active:      bool,
-	pending_wc_cm_idx:      i32,
-	pending_wc_depth:       int,
-	pending_wc_mask:        u64,
-	pending_wc_local:       string,
-	pending_wc_local_owned: bool,
+	pending_attrs:            [dynamic]tape.Token,
+	ns_bindings:              [dynamic]Xml_Ns_Binding,
+	cm_stack:                 [dynamic]Xml_Cm_Frame,
+	ids:                      map[string]struct{},
+	id_refs:                  [dynamic]Xml_Id_Ref,
+	staged_ids:               [dynamic]string,
+	staged_id_set:            map[string]struct{},
+	staged_refs:              [dynamic]Xml_Id_Ref,
+	staged_marks:             [dynamic]Xml_Staged_Frame,
+	staged_floor:             int, // -1 when inactive
+	saw_xsi:                  bool,
+	pending_pfx:              string,
+	pending_pfx_owned:        bool,
+	pending_key_at:           u64,
+	pending_key_owner:        ^Record,
+	pending_has_pfx:          bool,
+	pending_check_def_ns:     bool,
+	pending_has_ns:           bool,
+	skip_next_attrs:          bool,
+	pending_wc_active:        bool,
+	pending_wc_cm_idx:        i32,
+	pending_wc_depth:         int,
+	pending_wc_mask:          u64,
+	pending_wc_fallback_mask: u64,
+	pending_wc_local:         string,
+	pending_wc_local_owned:   bool,
 }
 
 @(private, cold)
@@ -101,8 +100,10 @@ xml_state_ensure :: #force_no_inline proc(h: ^Checker) -> ^Xml_State {
 	xs.ids.allocator = h.scratch
 	xs.id_refs.allocator = h.scratch
 	xs.staged_ids.allocator = h.scratch
+	xs.staged_id_set.allocator = h.scratch
 	xs.staged_refs.allocator = h.scratch
 	xs.staged_marks.allocator = h.scratch
+	xs.staged_floor = -1
 	h.xml_state = xs
 	return xs
 }
@@ -137,6 +138,7 @@ xml_state_destroy :: #force_no_inline proc(h: ^Checker) {
 	xml_free_id_state(h, &xs.ids, &xs.id_refs)
 	for k in xs.staged_ids { delete(k, h.scratch) }
 	delete(xs.staged_ids)
+	delete(xs.staged_id_set)
 	xml_free_id_refs(h, &xs.staged_refs)
 	delete(xs.staged_marks)
 	if xs.pending_pfx_owned { delete(xs.pending_pfx, h.scratch) }
@@ -163,6 +165,7 @@ xml_clear_pending_pfx :: proc(h: ^Checker, xs: ^Xml_State) {
 	xs.pending_wc_cm_idx = 0
 	xs.pending_wc_depth = 0
 	xs.pending_wc_mask = 0
+	xs.pending_wc_fallback_mask = 0
 	xs.pending_wc_local = ""
 }
 
@@ -194,24 +197,14 @@ xml_find_global_rec :: proc "contextless" (decls: []Xml_Global_Rec, local_name: 
 }
 
 @(private, cold)
-xml_clear_pending_before_key :: #force_no_inline proc(h: ^Checker) {
-	xs := h.xml_state
+xml_reset_pending :: #force_no_inline proc(h: ^Checker, skip_next, pop_ns: bool) {
+	xs := xml_state_ensure(h) if skip_next else h.xml_state
 	if xs == nil { return }
-	xs.skip_next_attrs = false
+	xs.skip_next_attrs = skip_next
 	xs.pending_has_ns = false
 	clear(&xs.pending_attrs)
 	xml_clear_pending_pfx(h, xs)
-	xml_pop_ns(h)
-}
-
-@(private, cold)
-xml_set_skip_attrs :: #force_no_inline proc(h: ^Checker) {
-	xs := xml_state_ensure(h)
-	if xs == nil { return }
-	xs.skip_next_attrs = true
-	xs.pending_has_ns = false
-	clear(&xs.pending_attrs)
-	xml_clear_pending_pfx(h, xs)
+	if pop_ns { xml_pop_ns(h) }
 }
 
 @(private, cold)
@@ -248,21 +241,54 @@ xml_resolve_ns :: proc(h: ^Checker, prefix: string) -> (uri: string, found: bool
 	return "", false
 }
 
+@(private = "file")
+Xml_Attr_Kind :: enum u8 {
+	Other,
+	Xmlns,
+	Xsi_Type,
+	Xsi_Nil,
+	Xsi_Known_Other,
+}
+
+@(private = "file")
+xml_classify_attr :: proc(h: ^Checker, doc: ^tape.Document, t: tape.Token, resolve_xsi: bool) -> (kind: Xml_Attr_Kind, val_tok: tape.Token, attr_name: string, name_owned: bool, colon: int, ok: bool) {
+	fact := tape.Fact{lo = t.lo, n = t.n, spelling = t.spelling, kind = .Attribute, marks = tape.token_marks(t)}
+	name_tok: tape.Token
+	name_tok, val_tok = tape.attribute(doc, fact)
+	attr_name, name_owned, ok = doc_token_text(doc, name_tok, h.scratch)
+	if !ok {
+		h.fatal = .No_Memory
+		return
+	}
+	if _, is_xmlns := tape.xmlns_prefix(attr_name); is_xmlns {
+		kind = .Xmlns
+		return
+	}
+	colon = strings.index_byte(attr_name, ':')
+	if resolve_xsi && colon > 0 {
+		if uri, found := xml_resolve_ns(h, attr_name[:colon]); found && uri == rules.XSI_NAMESPACE {
+			switch attr_name[colon + 1:] {
+			case "type":
+				kind = .Xsi_Type
+			case "nil":
+				kind = .Xsi_Nil
+			case "schemaLocation", "noNamespaceSchemaLocation":
+				kind = .Xsi_Known_Other
+			}
+		}
+	}
+	return
+}
+
 // Records a namespace binding or attribute token from an XML `.Attribute` fact.
 @(private = "file")
 xml_push_attr_token :: proc(h: ^Checker, doc: ^tape.Document, t: tape.Token) -> bool {
 	xs := xml_state_ensure(h)
 	if xs == nil { return false }
-	fact := tape.Fact{lo = t.lo, n = t.n, spelling = t.spelling, kind = .Attribute, marks = tape.token_marks(t)}
-	name_tok, val_tok := tape.attribute(doc, fact)
-	attr_name, name_owned, nok := doc_token_text(doc, name_tok, h.scratch)
-	if !nok {
-		h.fatal = .No_Memory
-		return false
-	}
-	is_xmlns := attr_name == "xmlns" || strings.has_prefix(attr_name, "xmlns:")
-	if is_xmlns {
-		pfx := "" if attr_name == "xmlns" else attr_name[6:]
+	akind, val_tok, attr_name, name_owned, colon, ok := xml_classify_attr(h, doc, t, resolve_xsi = false)
+	if !ok { return false }
+	if akind == .Xmlns {
+		pfx, _ := tape.xmlns_prefix(attr_name)
 		pfx_owned := false
 		if name_owned {
 			if len(pfx) > 0 {
@@ -291,19 +317,17 @@ xml_push_attr_token :: proc(h: ^Checker, doc: ^tape.Document, t: tape.Token) -> 
 		xs.pending_has_ns = true
 		return true
 	}
-	if !h.on_doc && (h.plan.has_attrs || h.plan.has_nillable || len(h.plan.xml_types) > 0 || h.plan.has_xml_rules) {
-		if colon := strings.index_byte(attr_name, ':'); colon > 0 {
-			loc := attr_name[colon + 1:]
-			if loc == "type" || loc == "nil" {
-				if name_owned { delete(attr_name, h.scratch) }
-				xs.saw_xsi = true
-				h.need_reread = true
-				return false
-			}
+	if h.is_xml && !h.on_doc && (h.plan.has_attrs || h.plan.has_xml_rules) && colon > 0 {
+		loc := attr_name[colon + 1:]
+		if loc == "type" || loc == "nil" {
+			if name_owned { delete(attr_name, h.scratch) }
+			xs.saw_xsi = true
+			h.need_reread = true
+			return false
 		}
 	}
 	if name_owned { delete(attr_name, h.scratch) }
-	if h.plan.has_attrs || h.plan.has_nillable || len(h.plan.xml_types) > 0 || h.plan.has_xml_rules {
+	if h.plan.has_attrs || h.plan.has_xml_rules {
 		if _, aerr := append(&xs.pending_attrs, t); aerr != nil {
 			h.fatal = .No_Memory
 			return false
@@ -374,6 +398,7 @@ xml_note_pending_wc :: #force_no_inline proc(
 	cm_idx: i32,
 	depth: int,
 	wc_mask: u64,
+	fallback_mask: u64,
 	key_str: string,
 	owned: bool,
 	colon: int,
@@ -405,6 +430,7 @@ xml_note_pending_wc :: #force_no_inline proc(
 	xs.pending_wc_cm_idx = cm_idx
 	xs.pending_wc_depth = depth
 	xs.pending_wc_mask = wc_mask
+	xs.pending_wc_fallback_mask = fallback_mask
 	xs.pending_key_at = at
 	xs.pending_key_owner = owner
 	return true
@@ -419,6 +445,7 @@ xml_check_pending_wc :: #force_no_inline proc(h: ^Checker, at: u64) -> (ok: bool
 	cm_idx := xs.pending_wc_cm_idx
 	depth := xs.pending_wc_depth
 	mask := xs.pending_wc_mask
+	fallback := xs.pending_wc_fallback_mask
 	has_pfx := xs.pending_has_pfx
 	pfx := xs.pending_pfx
 	local := xs.pending_wc_local
@@ -431,6 +458,10 @@ xml_check_pending_wc :: #force_no_inline proc(h: ^Checker, at: u64) -> (ok: bool
 		found: bool
 		uri, found = xml_resolve_ns(h, pfx)
 		if !found {
+			if fallback != 0 {
+				if cmf := xml_cm_top(h, depth); cmf != nil { cmf.state_mask = fallback }
+				return true, nil
+			}
 			emit_or_first(h, .Not_Allowed, key_at, "any", pfx, key_owner)
 			return false, nil
 		}
@@ -439,8 +470,12 @@ xml_check_pending_wc :: #force_no_inline proc(h: ^Checker, at: u64) -> (ok: bool
 	}
 
 	status, matched_mask, grec, err_exp := xml_match_wc(h, &h.plan.content_models[cm_idx], mask, uri, local)
+	if status != .Ok && fallback != 0 {
+		if cmf := xml_cm_top(h, depth); cmf != nil { cmf.state_mask = fallback }
+		return true, nil
+	}
 	if status != .Ns_Mismatch {
-		if cmf := xml_cm_top_at(h, depth); cmf != nil { cmf.state_mask = matched_mask }
+		if cmf := xml_cm_top(h, depth); cmf != nil { cmf.state_mask = matched_mask | fallback }
 	}
 	if status != .Ok {
 		emit_or_first(h, .Not_Allowed, key_at, "any", err_exp, key_owner)
@@ -484,24 +519,25 @@ xml_check_doc_group_wc :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document
 	return all_ok
 }
 
+@(private = "file")
+xml_ns_allowed_for_elem :: proc "contextless" (has_pfx, require_root_ns, found: bool, uri, want_ns: string) -> bool {
+	if has_pfx {
+		return len(want_ns) > 0 && found && uri == want_ns
+	}
+	if require_root_ns && (!found || uri != want_ns) { return false }
+	return !(found && len(uri) > 0 && uri != want_ns)
+}
+
 // Verifies pending prefixed/default namespace of the current element against `h.plan.target_ns`.
 @(private, cold)
 xml_check_pending_ns :: #force_no_inline proc(h: ^Checker, at: u64) -> bool {
 	xs := h.xml_state
 	if xs == nil || (!xs.pending_has_pfx && !xs.pending_check_def_ns) { return true }
 	defer xml_clear_pending_pfx(h, xs)
-	want_ns := h.plan.target_ns
-	if xs.pending_has_pfx {
-		uri, found := xml_resolve_ns(h, xs.pending_pfx)
-		if len(want_ns) > 0 && found && uri == want_ns { return true }
-		emit_or_first(h, .Not_Allowed, xs.pending_key_at if xs.pending_key_at > 0 else at, "additionalProperties", "", xs.pending_key_owner)
-		return false
-	}
-	// Unprefixed element: the document root (`h.sp == 1`) must carry `want_ns`; nested local elements
-	// may be unqualified (`uri == ""`, XSD `elementFormDefault="unqualified"`) or carry `want_ns`,
-	// while any other namespace URI is rejected.
-	uri, found := xml_resolve_ns(h, "")
-	if (h.sp == 1 && (!found || uri != want_ns)) || (found && len(uri) > 0 && uri != want_ns) {
+	uri, found := xml_resolve_ns(h, xs.pending_pfx if xs.pending_has_pfx else "")
+	// Unprefixed element: only the true document root (`h.parent == nil && h.sp == 1`) must carry `want_ns`;
+	// nested local elements may be unqualified (`uri == ""`) or carry `want_ns`.
+	if !xml_ns_allowed_for_elem(xs.pending_has_pfx, h.parent == nil && h.sp == 1, found, uri, h.plan.target_ns) {
 		emit_or_first(h, .Not_Allowed, xs.pending_key_at if xs.pending_key_at > 0 else at, "additionalProperties", "", xs.pending_key_owner)
 		return false
 	}
@@ -520,16 +556,9 @@ xml_check_doc_group_ns :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document
 	xml_clear_pending_pfx(h, xs)
 	for v in vals {
 		uri, p := tape.namespace(doc, v)
-		if has_pfx {
-			if !(len(want_ns) > 0 && p == .Found && uri == want_ns) {
-				emit_or_first(h, .Not_Allowed, key_at, "additionalProperties", "", key_owner)
-				return false
-			}
-		} else {
-			if p == .Found && len(uri) > 0 && uri != want_ns {
-				emit_or_first(h, .Not_Allowed, key_at, "additionalProperties", "", key_owner)
-				return false
-			}
+		if !xml_ns_allowed_for_elem(has_pfx, false, p == .Found, uri, want_ns) {
+			emit_or_first(h, .Not_Allowed, key_at, "additionalProperties", "", key_owner)
+			return false
 		}
 	}
 	return true
@@ -592,6 +621,8 @@ validate_attr_value :: proc(
 	alt_site: []tape.Step,
 	quiet_only: bool,
 	stage_ids := false,
+	kw_attr_name := "",
+	allow_id_stage := false,
 ) -> bool {
 	mem_rec := &h.plan.records[mem_rec_idx]
 	if .Held not_in mem_rec.flags {
@@ -612,7 +643,9 @@ validate_attr_value :: proc(
 					raw_text, owned, dok := token_decoded_scalar(h, val_tok, buf[:])
 					if !dok { h.fatal = .No_Memory; return false }
 					defer if owned { delete(raw_text, h.scratch) }
-					return xml_record_id_token(h, role, raw_text, val_tok.lo, mem_rec_idx, true, attr_name, at_name, err_owner, alt_site, quiet_only, stage_ids, quiet_only)
+					id_stage := stage_ids || allow_id_stage
+					no_rec := quiet_only && !allow_id_stage
+					return xml_record_id_token(h, role, raw_text, val_tok.lo, mem_rec_idx, true, kw_attr_name, at_name, err_owner, alt_site, quiet_only, id_stage, no_rec)
 				}
 			}
 			return true
@@ -621,7 +654,7 @@ validate_attr_value :: proc(
 			for k in fails {
 				kw := keyword_of_kind(k, l, false)
 				exp := rules.operand_text(l, k, false, h.scratch)
-				emit_attr_step_error(h, k, val_tok.lo, kw, exp, err_owner, alt_site, at_name, attr_name)
+				emit_attr_step_error(h, k, val_tok.lo, kw, exp, err_owner, alt_site, at_name, kw_attr_name)
 				if len(exp) > 0 { delete(exp, h.scratch) }
 				if h.sink == nil { break }
 			}
@@ -636,10 +669,142 @@ validate_attr_value :: proc(
 	step := [1]tape.Step{tape.Name(at_name)}
 	mark := xml_staged_mark(h)
 	ok := subcheck_node(h, &attr_doc, 0, mem_rec_idx, step[:], owner, quiet = quiet_only || h.quiet, merge_ids = !quiet_only && !stage_ids)
-	if quiet_only || !ok || h.fatal != .None {
+	if (quiet_only && !allow_id_stage) || !ok || h.fatal != .None {
 		xml_staged_rollback(h, mark)
 	}
 	return ok
+}
+
+@(private = "file")
+validate_one_pending_attr :: proc(
+	h: ^Checker,
+	doc: ^tape.Document,
+	at_tok: tape.Token,
+	owner, err_owner: ^Record,
+	am: ^Meta,
+	au: ^Use,
+	attr_rec_idx: i32,
+	alt_site: []tape.Step,
+	seen_mask: ^u64,
+	seen_wide: ^[]u64,
+	at_buf: []u8,
+	quiet_only, stage_ids, allow_id_stage: bool,
+) -> (ok: bool, stop: bool) #no_bounds_check {
+	akind, val_tok, attr_name, name_owned, colon, cok := xml_classify_attr(h, doc, at_tok, resolve_xsi = true)
+	if !cok { return false, true }
+	defer if name_owned { delete(attr_name, h.scratch) }
+
+	if akind == .Xmlns || akind == .Xsi_Type || akind == .Xsi_Known_Other {
+		return true, false
+	}
+	if akind == .Xsi_Nil {
+		if !h.on_doc {
+			nillable := owner != nil && len(h.plan.xml_rec_info) > 0 && int(owner.meta) < len(h.plan.xml_rec_info) && h.plan.xml_rec_info[owner.meta].nillable
+			if !nillable {
+				if !quiet_only && !h.quiet {
+					at_nm, at_own, aok := format_at_name(h, attr_name, at_buf)
+					if !aok { return false, true }
+					defer if at_own { delete(at_nm, h.scratch) }
+					emit_attr_step_error(h, .Not_Allowed, at_tok.lo, "xsi:nil", "nillable", err_owner, alt_site, at_nm, "")
+				}
+				return false, h.fatal != .None || quiet_only || can_stop_early(h)
+			}
+		}
+		return true, false
+	}
+
+	idx := member_find(h.plan, am, attr_name)
+	if idx < 0 && colon > 0 && len(h.plan.target_ns) > 0 {
+		if uri, found := xml_resolve_ns(h, attr_name[:colon]); found && uri == h.plan.target_ns {
+			idx = member_find(h.plan, am, attr_name[colon + 1:])
+		}
+	}
+
+	emit_simple_attr_err :: proc(h: ^Checker, kind: Error_Kind, at: u64, kw, exp, attr_name: string, err_owner: ^Record, alt_site: []tape.Step, at_buf: []u8, quiet_only: bool, kw_attr := "") -> (bool, bool) {
+		if !quiet_only && !h.quiet {
+			at_nm, at_own, aok := format_at_name(h, attr_name, at_buf)
+			if !aok { return false, true }
+			defer if at_own { delete(at_nm, h.scratch) }
+			emit_attr_step_error(h, kind, at, kw, exp, err_owner, alt_site, at_nm, kw_attr)
+		}
+		return false, h.fatal != .None || quiet_only || can_stop_early(h)
+	}
+
+	if idx >= 0 {
+		already := false
+		if am.members <= 64 {
+			bit := u64(1) << uint(idx)
+			already = (seen_mask^ & bit) != 0
+			seen_mask^ |= bit
+		} else {
+			if len(seen_wide^) == 0 {
+				wbuf, werr := make([]u64, (int(am.members) + 63) / 64, h.scratch)
+				if werr != nil {
+					h.fatal = .No_Memory
+					return false, true
+				}
+				seen_wide^ = wbuf
+			}
+			w, bit := idx >> 6, u64(1) << uint(idx & 63)
+			already = (seen_wide^[w] & bit) != 0
+			seen_wide^[w] |= bit
+		}
+		canon_name := h.plan.meta[am.block + idx].name
+		if already {
+			return emit_simple_attr_err(h, .Not_Unique, at_tok.lo, "attributes", canon_name, attr_name, err_owner, alt_site, at_buf, quiet_only, canon_name)
+		}
+		at_nm, at_own, aok := format_at_name(h, attr_name, at_buf)
+		if !aok { return false, true }
+		defer if at_own { delete(at_nm, h.scratch) }
+		vok := validate_attr_value(h, doc, val_tok, am.block + idx, attr_name, at_nm, owner, err_owner, alt_site, quiet_only, stage_ids, canon_name, allow_id_stage)
+		if h.fatal != .None { return false, true }
+		if !vok { return false, quiet_only || can_stop_early(h) }
+		return true, false
+	}
+
+	if au.add_false {
+		return emit_simple_attr_err(h, .Not_Allowed, at_tok.lo, "additionalProperties", "", attr_name, err_owner, alt_site, at_buf, quiet_only)
+	}
+	if au.additional > 0 {
+		at_nm, at_own, aok := format_at_name(h, attr_name, at_buf)
+		if !aok { return false, true }
+		defer if at_own { delete(at_nm, h.scratch) }
+		vok := validate_attr_value(h, doc, val_tok, au.additional - 1, attr_name, at_nm, owner, err_owner, alt_site, quiet_only, stage_ids, attr_name, allow_id_stage)
+		if h.fatal != .None { return false, true }
+		if !vok { return false, quiet_only || can_stop_early(h) }
+		return true, false
+	}
+	if len(h.plan.attr_wc_blocks) > 0 && h.plan.attr_wc_blocks[attr_rec_idx] > 0 {
+		wc := h.plan.attr_wildcards[h.plan.attr_wc_blocks[attr_rec_idx] - 1]
+		attr_ns, local_nm, ns_ok := "", attr_name, true
+		if colon > 0 {
+			if uri, found_ns := xml_resolve_ns(h, attr_name[:colon]); !found_ns {
+				ns_ok = false
+			} else {
+				attr_ns, local_nm = uri, attr_name[colon + 1:]
+			}
+		}
+		if !ns_ok || !xml_ns_matches(wc, attr_ns, h.plan.target_ns) {
+			return emit_simple_attr_err(h, .Not_Allowed, at_tok.lo, "anyAttribute", attr_ns, attr_name, err_owner, alt_site, at_buf, quiet_only)
+		}
+		if wc.process == .Strict || wc.process == .Lax {
+			ga_rec, found_ga := i32(-1), false
+			if attr_ns == h.plan.target_ns {
+				ga_rec, found_ga = xml_find_global_rec(h.plan.xml_global_attrs, local_nm)
+			}
+			if found_ga {
+				at_nm, at_own, aok := format_at_name(h, attr_name, at_buf)
+				if !aok { return false, true }
+				defer if at_own { delete(at_nm, h.scratch) }
+				vok := validate_attr_value(h, doc, val_tok, ga_rec, attr_name, at_nm, owner, err_owner, alt_site, quiet_only, stage_ids, "", allow_id_stage)
+				if h.fatal != .None { return false, true }
+				if !vok { return false, quiet_only || can_stop_early(h) }
+			} else if wc.process == .Strict {
+				return emit_simple_attr_err(h, .Not_Allowed, at_tok.lo, "anyAttribute", local_nm, attr_name, err_owner, alt_site, at_buf, quiet_only)
+			}
+		}
+	}
+	return true, false
 }
 
 // Validates pending XML attributes in `h.xml_state` against compiled attribute-object record `attr_rec_idx`.
@@ -652,6 +817,7 @@ xml_validate_pending_attrs :: #force_no_inline proc(
 	parent_b: u64,
 	is_choice := false,
 	quiet_only := false,
+	allow_id_stage := false,
 ) -> bool #no_bounds_check {
 	ar := &h.plan.records[attr_rec_idx]
 	am := &h.plan.meta[attr_rec_idx]
@@ -687,178 +853,9 @@ xml_validate_pending_attrs :: #force_no_inline proc(
 	at_buf: [128]u8 = ---
 
 	for at_tok in pending {
-		fact := tape.Fact{lo = at_tok.lo, n = at_tok.n, spelling = at_tok.spelling, kind = .Attribute, marks = tape.token_marks(at_tok)}
-		name_tok, val_tok := tape.attribute(&doc, fact)
-		attr_name, name_owned, nok := doc_token_text(&doc, name_tok, h.scratch)
-		if !nok {
-			h.fatal = .No_Memory
-			return false
-		}
-		defer_free_name := name_owned
-		if attr_name == "xmlns" || strings.has_prefix(attr_name, "xmlns:") {
-			if defer_free_name { delete(attr_name, h.scratch) }
-			continue
-		}
-		colon := strings.index_byte(attr_name, ':')
-		if colon > 0 {
-			pfx := attr_name[:colon]
-			if uri, found := xml_resolve_ns(h, pfx); found && uri == XSI_NAMESPACE {
-				loc := attr_name[colon + 1:]
-				if !h.on_doc && loc == "nil" {
-					nillable := owner != nil && len(h.plan.xml_rec_info) > 0 && h.plan.xml_rec_info[owner.meta].nillable
-					if !nillable {
-						all_ok = false
-						if !quiet_only && !h.quiet {
-							at_nm, at_own, aok := format_at_name(h, attr_name, at_buf[:])
-							if !aok {
-								if defer_free_name { delete(attr_name, h.scratch) }
-								return false
-							}
-							emit_attr_step_error(h, .Not_Allowed, at_tok.lo, "xsi:nil", "nillable", err_owner, alt_site, at_nm, "")
-							if at_own { delete(at_nm, h.scratch) }
-						}
-						if defer_free_name { delete(attr_name, h.scratch) }
-						if h.fatal != .None || quiet_only || can_stop_early(h) { return false }
-						continue
-					}
-				}
-				if defer_free_name { delete(attr_name, h.scratch) }
-				continue
-			}
-		}
-
-		idx := member_find(h.plan, am, attr_name)
-		if idx < 0 && colon > 0 && len(h.plan.target_ns) > 0 {
-			if uri, found := xml_resolve_ns(h, attr_name[:colon]); found && uri == h.plan.target_ns {
-				idx = member_find(h.plan, am, attr_name[colon + 1:])
-			}
-		}
-
-		if idx >= 0 {
-			if am.members <= 64 {
-				seen_mask |= u64(1) << uint(idx)
-			} else {
-				if len(seen_wide) == 0 {
-					wbuf, werr := make([]u64, (int(am.members) + 63) / 64, h.scratch)
-					if werr != nil {
-						if defer_free_name { delete(attr_name, h.scratch) }
-						h.fatal = .No_Memory
-						return false
-					}
-					seen_wide = wbuf
-				}
-				seen_wide[idx >> 6] |= u64(1) << uint(idx & 63)
-			}
-			at_nm, at_own, aok := format_at_name(h, attr_name, at_buf[:])
-			if !aok {
-				if defer_free_name { delete(attr_name, h.scratch) }
-				return false
-			}
-			vok := validate_attr_value(h, &doc, val_tok, am.block + idx, attr_name, at_nm, owner, err_owner, alt_site, quiet_only, stage_ids)
-			if at_own { delete(at_nm, h.scratch) }
-			if defer_free_name { delete(attr_name, h.scratch) }
-			if h.fatal != .None { return false }
-			if !vok {
-				all_ok = false
-				if quiet_only || can_stop_early(h) { return false }
-			}
-		} else if au.add_false {
-			all_ok = false
-			if !quiet_only && !h.quiet {
-				at_nm, at_own, aok := format_at_name(h, attr_name, at_buf[:])
-				if !aok {
-					if defer_free_name { delete(attr_name, h.scratch) }
-					return false
-				}
-				emit_attr_step_error(h, .Not_Allowed, at_tok.lo, "additionalProperties", "", err_owner, alt_site, at_nm, "")
-				if at_own { delete(at_nm, h.scratch) }
-			}
-			if defer_free_name { delete(attr_name, h.scratch) }
-			if h.fatal != .None || quiet_only || can_stop_early(h) { return false }
-		} else if au.additional > 0 {
-			at_nm, at_own, aok := format_at_name(h, attr_name, at_buf[:])
-			if !aok {
-				if defer_free_name { delete(attr_name, h.scratch) }
-				return false
-			}
-			vok := validate_attr_value(h, &doc, val_tok, au.additional - 1, attr_name, at_nm, owner, err_owner, alt_site, quiet_only, stage_ids)
-			if at_own { delete(at_nm, h.scratch) }
-			if defer_free_name { delete(attr_name, h.scratch) }
-			if h.fatal != .None { return false }
-			if !vok {
-				all_ok = false
-				if quiet_only || can_stop_early(h) { return false }
-			}
-		} else {
-			if len(h.plan.attr_wc_blocks) > 0 && h.plan.attr_wc_blocks[attr_rec_idx] > 0 {
-				wc := h.plan.attr_wildcards[h.plan.attr_wc_blocks[attr_rec_idx] - 1]
-				attr_ns := ""
-				local_nm := attr_name
-				ns_ok := true
-				if colon > 0 {
-					uri, found_ns := xml_resolve_ns(h, attr_name[:colon])
-					if !found_ns {
-						ns_ok = false
-					} else {
-						attr_ns = uri
-						local_nm = attr_name[colon + 1:]
-					}
-				}
-				if !ns_ok || !xml_ns_matches(wc, attr_ns, h.plan.target_ns) {
-					all_ok = false
-					if !quiet_only && !h.quiet {
-						at_nm, at_own, aok := format_at_name(h, attr_name, at_buf[:])
-						if !aok {
-							if defer_free_name { delete(attr_name, h.scratch) }
-							return false
-						}
-						emit_attr_step_error(h, .Not_Allowed, at_tok.lo, "anyAttribute", attr_ns, err_owner, alt_site, at_nm, "")
-						if at_own { delete(at_nm, h.scratch) }
-					}
-					if defer_free_name { delete(attr_name, h.scratch) }
-					if h.fatal != .None || quiet_only || can_stop_early(h) { return false }
-					continue
-				}
-				if wc.process == .Strict || wc.process == .Lax {
-					ga_rec := i32(-1)
-					found_ga := false
-					if attr_ns == h.plan.target_ns {
-						ga_rec, found_ga = xml_find_global_rec(h.plan.xml_global_attrs, local_nm)
-					}
-					if found_ga {
-						at_nm, at_own, aok := format_at_name(h, attr_name, at_buf[:])
-						if !aok {
-							if defer_free_name { delete(attr_name, h.scratch) }
-							return false
-						}
-						vok := validate_attr_value(h, &doc, val_tok, ga_rec, local_nm, at_nm, owner, err_owner, alt_site, quiet_only, stage_ids)
-						if at_own { delete(at_nm, h.scratch) }
-						if defer_free_name { delete(attr_name, h.scratch) }
-						if h.fatal != .None { return false }
-						if !vok {
-							all_ok = false
-							if quiet_only || can_stop_early(h) { return false }
-						}
-						continue
-					} else if wc.process == .Strict {
-						all_ok = false
-						if !quiet_only && !h.quiet {
-							at_nm, at_own, aok := format_at_name(h, attr_name, at_buf[:])
-							if !aok {
-								if defer_free_name { delete(attr_name, h.scratch) }
-								return false
-							}
-							emit_attr_step_error(h, .Not_Allowed, at_tok.lo, "anyAttribute", local_nm, err_owner, alt_site, at_nm, "")
-							if at_own { delete(at_nm, h.scratch) }
-						}
-						if defer_free_name { delete(attr_name, h.scratch) }
-						if h.fatal != .None || quiet_only || can_stop_early(h) { return false }
-						continue
-					}
-				}
-			}
-			if defer_free_name { delete(attr_name, h.scratch) }
-		}
+		vok, stop := validate_one_pending_attr(h, &doc, at_tok, owner, err_owner, am, au, attr_rec_idx, alt_site, &seen_mask, &seen_wide, at_buf[:], quiet_only, stage_ids, allow_id_stage)
+		if !vok { all_ok = false }
+		if stop { return false }
 	}
 
 	if .Required in ar.flags && am.members > 0 && (am.members > 64 || (seen_mask & am.required_mask) != am.required_mask) {
@@ -897,22 +894,21 @@ on_key_group_xml :: #force_no_inline proc(h: ^Checker, key_str: string, owned: b
 	return true
 }
 
+@(private)
+xml_resolve_local_member_idx :: proc(h: ^Checker, m: ^Meta, key_str: string, colon: int) -> i32 {
+	if uri, found := xml_resolve_ns(h, key_str[:colon]); found && uri != h.plan.target_ns {
+		return -1
+	}
+	return member_find(h.plan, m, key_str[colon + 1:])
+}
+
 @(private, cold)
 on_key_xml_resolve :: #force_no_inline proc(h: ^Checker, m: ^Meta, idx: i32, key_str: string, owned: bool, at: u64, owner: ^Record) -> (new_idx: i32, ok: bool) {
 	new_idx = idx
 	colon := strings.index_byte(key_str, ':')
 	if idx < 0 && colon > 0 {
-		pfx := key_str[:colon]
-		// If prefix is already bound on an ancestor to a different namespace, don't bind to a local declared member;
-		// allow a wildcard (`xs:any namespace="##other"`) to match it instead.
-		ruled_out := false
-		if uri, found := xml_resolve_ns(h, pfx); found && uri != h.plan.target_ns {
-			ruled_out = true
-		}
-		if !ruled_out {
-			if lidx := member_find(h.plan, m, key_str[colon + 1:]); lidx >= 0 {
-				new_idx = lidx
-			}
+		if lidx := xml_resolve_local_member_idx(h, m, key_str, colon); lidx >= 0 {
+			new_idx = lidx
 		}
 	}
 	if h.sp > 0 && .Is_Object in h.frames[h.sp - 1].flags {
@@ -931,15 +927,9 @@ on_key_xml_resolve :: #force_no_inline proc(h: ^Checker, m: ^Meta, idx: i32, key
 }
 
 @(private, cold)
-scalar_passes_record_attrs :: #force_no_inline proc(h: ^Checker, r: ^Record, t: tape.Token) -> bool {
+scalar_passes_record_attrs :: #force_no_inline proc(h: ^Checker, r: ^Record, t: tape.Token, quiet_only := true) -> bool {
 	if !h.xml_active { return true }
-	return xml_validate_pending_attrs(h, r, h.plan.attr_blocks[r.meta] - 1, t.lo, 0, is_choice = true, quiet_only = true)
-}
-
-@(private, cold)
-scalar_passes_record_emit_attrs :: #force_no_inline proc(h: ^Checker, r: ^Record, t: tape.Token) -> bool {
-	if !h.xml_active { return true }
-	return xml_validate_pending_attrs(h, r, h.plan.attr_blocks[r.meta] - 1, t.lo, 0, is_choice = true)
+	return xml_validate_pending_attrs(h, r, h.plan.attr_blocks[r.meta] - 1, t.lo, 0, is_choice = true, quiet_only = quiet_only)
 }
 
 @(private = "file")
@@ -986,10 +976,15 @@ xml_staged_rollback :: proc(h: ^Checker, mark: Xml_Id_Mark) {
 	xs := h.xml_state
 	if xs == nil { return }
 	if mark.ids_len < len(xs.staged_ids) {
+		drop_set := len(xs.staged_id_set) > 0
 		for k in xs.staged_ids[mark.ids_len:] {
+			if drop_set { delete_key(&xs.staged_id_set, k) }
 			delete(k, h.scratch)
 		}
 		resize(&xs.staged_ids, mark.ids_len)
+		if mark.ids_len <= STAGED_ID_SET_THRESHOLD && drop_set {
+			clear(&xs.staged_id_set)
+		}
 	}
 	if mark.refs_len < len(xs.staged_refs) {
 		for ref in xs.staged_refs[mark.refs_len:] {
@@ -1006,13 +1001,16 @@ xml_staged_commit :: proc(h: ^Checker, mark: Xml_Id_Mark, to_committed: bool) {
 	if xs == nil || h.fatal != .None { return }
 	if !to_committed { return }
 	if mark.ids_len < len(xs.staged_ids) {
+		drop_set := len(xs.staged_id_set) > 0
 		for k, idx in xs.staged_ids[mark.ids_len:] {
+			if drop_set { delete_key(&xs.staged_id_set, k) }
 			if k in xs.ids {
 				delete(k, h.scratch)
 				continue
 			}
 			if _, merr := map_insert(&xs.ids, k, struct{}{}); merr != nil {
 				for rem in xs.staged_ids[mark.ids_len + idx:] {
+					if drop_set { delete_key(&xs.staged_id_set, rem) }
 					delete(rem, h.scratch)
 				}
 				resize(&xs.staged_ids, mark.ids_len)
@@ -1022,6 +1020,9 @@ xml_staged_commit :: proc(h: ^Checker, mark: Xml_Id_Mark, to_committed: bool) {
 			}
 		}
 		resize(&xs.staged_ids, mark.ids_len)
+		if mark.ids_len <= STAGED_ID_SET_THRESHOLD && drop_set {
+			clear(&xs.staged_id_set)
+		}
 	}
 	if mark.refs_len < len(xs.staged_refs) {
 		if _, aerr := append(&xs.id_refs, ..xs.staged_refs[mark.refs_len:]); aerr != nil {
@@ -1033,15 +1034,22 @@ xml_staged_commit :: proc(h: ^Checker, mark: Xml_Id_Mark, to_committed: bool) {
 	}
 }
 
+@(private = "file")
+xml_staged_pop_through :: proc(h: ^Checker, xs: ^Xml_State, sp: int, inclusive: bool) {
+	for len(xs.staged_marks) > 0 {
+		top_sp := xs.staged_marks[len(xs.staged_marks) - 1].sp
+		if top_sp < sp || (!inclusive && top_sp == sp) { break }
+		top := pop(&xs.staged_marks)
+		xml_staged_rollback(h, top.mark)
+	}
+}
+
 @(private)
 xml_staged_push_sp :: proc(h: ^Checker, sp: int) {
 	if !h.xml_active || !h.plan.has_xml_ids { return }
 	xs := xml_state_ensure(h)
 	if xs == nil { return }
-	for len(xs.staged_marks) > 0 && xs.staged_marks[len(xs.staged_marks) - 1].sp >= sp {
-		top := pop(&xs.staged_marks)
-		xml_staged_rollback(h, top.mark)
-	}
+	xml_staged_pop_through(h, xs, sp, inclusive = true)
 	if _, aerr := append(&xs.staged_marks, Xml_Staged_Frame{sp = sp, mark = xml_staged_mark(h)}); aerr != nil {
 		h.fatal = .No_Memory
 	}
@@ -1051,20 +1059,14 @@ xml_staged_push_sp :: proc(h: ^Checker, sp: int) {
 xml_staged_rollback_to_sp :: proc(h: ^Checker, sp: int) {
 	xs := h.xml_state
 	if xs == nil { return }
-	for len(xs.staged_marks) > 0 && xs.staged_marks[len(xs.staged_marks) - 1].sp >= sp {
-		top := pop(&xs.staged_marks)
-		xml_staged_rollback(h, top.mark)
-	}
+	xml_staged_pop_through(h, xs, sp, inclusive = true)
 }
 
 @(private)
 xml_staged_settle_sp :: proc(h: ^Checker, sp: int, passed: bool) {
 	xs := h.xml_state
 	if xs == nil { return }
-	for len(xs.staged_marks) > 0 && xs.staged_marks[len(xs.staged_marks) - 1].sp > sp {
-		top := pop(&xs.staged_marks)
-		xml_staged_rollback(h, top.mark)
-	}
+	xml_staged_pop_through(h, xs, sp, inclusive = false)
 	if len(xs.staged_marks) == 0 || xs.staged_marks[len(xs.staged_marks) - 1].sp != sp { return }
 	top := pop(&xs.staged_marks)
 	if passed && h.fatal == .None {
@@ -1083,23 +1085,34 @@ xml_in_speculative_scope :: proc "contextless" (h: ^Checker) -> bool {
 	return false
 }
 
-@(private)
-xml_held_floor_enter :: proc(h: ^Checker, mark: Xml_Id_Mark) -> (prev_active: bool, prev_floor: int) {
-	if !h.xml_active || !h.plan.has_xml_ids { return false, 0 }
+@(private = "file")
+xml_held_floor_enter :: proc(h: ^Checker, mark: Xml_Id_Mark) -> int {
+	if !h.xml_active || !h.plan.has_xml_ids { return -1 }
 	xs := xml_state_ensure(h)
-	if xs == nil { return false, 0 }
-	prev_active, prev_floor = xs.staged_floor_active, xs.staged_floor
-	xs.staged_floor_active = true
+	if xs == nil { return -1 }
+	prev := xs.staged_floor
 	xs.staged_floor = mark.ids_len
-	return
+	return prev
+}
+
+@(private = "file")
+xml_held_floor_leave :: proc(h: ^Checker, prev: int) {
+	if xs := h.xml_state; xs != nil { xs.staged_floor = prev }
 }
 
 @(private)
-xml_held_floor_leave :: proc(h: ^Checker, prev_active: bool, prev_floor: int) {
-	xs := h.xml_state
-	if xs == nil { return }
-	xs.staged_floor_active = prev_active
-	xs.staged_floor = prev_floor
+eval_held_node_xml_scoped :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, rec: ^Record, at: u64) -> bool {
+	mark := xml_staged_mark(h)
+	prev_f := xml_held_floor_enter(h, mark)
+	if h.fatal != .None { return false }
+	passed := eval_held_node(h, doc, node, rec, at)
+	xml_held_floor_leave(h, prev_f)
+	if passed && h.fatal == .None {
+		xml_staged_commit(h, mark, !xml_in_speculative_scope(h))
+	} else {
+		xml_staged_rollback(h, mark)
+	}
+	return passed
 }
 
 @(private, cold)
@@ -1110,17 +1123,7 @@ eval_held_scalar_xml :: #force_no_inline proc(h: ^Checker, owner: ^Record, t: ta
 	defer if len(facts_heap) > 0 { delete(facts_heap, h.scratch) }
 	doc, ok := xml_build_1node_doc(h, t, &node_buf, &facts_inline, &facts_heap)
 	if !ok { return false }
-	mark := xml_staged_mark(h)
-	prev_fa, prev_f := xml_held_floor_enter(h, mark)
-	if h.fatal != .None { return false }
-	passed := eval_held_node(h, &doc, 0, owner, t.lo)
-	xml_held_floor_leave(h, prev_fa, prev_f)
-	if passed && h.fatal == .None {
-		xml_staged_commit(h, mark, !xml_in_speculative_scope(h))
-	} else {
-		xml_staged_rollback(h, mark)
-	}
-	return passed
+	return eval_held_node_xml_scoped(h, &doc, 0, owner, t.lo)
 }
 
 @(private, cold)
@@ -1141,7 +1144,7 @@ xml_factored_resolved_passes :: #force_no_inline proc(h: ^Checker, rec_idx: i32,
 }
 
 @(private, cold)
-xml_record_factored_leaf_id :: #force_no_inline proc(h: ^Checker, role: rules.Xml_Id_Role, t: tape.Token, leaf_idx: i32, commit: bool) -> bool {
+xml_record_factored_leaf_id :: #force_no_inline proc(h: ^Checker, role: rules.Xml_Id_Role, t: tape.Token, owner: ^Record, commit: bool) -> bool {
 	buf: [128]u8 = ---
 	raw_text, owned, ok := token_decoded_scalar(h, t, buf[:])
 	if !ok {
@@ -1150,7 +1153,26 @@ xml_record_factored_leaf_id :: #force_no_inline proc(h: ^Checker, role: rules.Xm
 	}
 	defer if owned { delete(raw_text, h.scratch) }
 	stage := !commit || xml_in_speculative_scope(h)
-	return xml_record_id_token(h, role, raw_text, t.lo, leaf_idx, false, "", "", nil, nil, quiet_only = !commit, stage_ids = stage, no_record = false)
+	rec_idx := i32(owner.meta) if owner != nil else i32(-1)
+	return xml_record_id_token(h, role, raw_text, t.lo, rec_idx, false, "", "", owner, nil, quiet_only = !commit, stage_ids = stage, no_record = false)
+}
+
+@(private = "file")
+xml_staged_push_id :: proc(h: ^Checker, xs: ^Xml_State, owned_id: string) -> bool {
+	if _, aerr := append(&xs.staged_ids, owned_id); aerr != nil {
+		delete(owned_id, h.scratch)
+		h.fatal = .No_Memory
+		return false
+	}
+	if len(xs.staged_id_set) > 0 {
+		if _, merr := map_insert(&xs.staged_id_set, owned_id, struct{}{}); merr != nil {
+			pop(&xs.staged_ids)
+			delete(owned_id, h.scratch)
+			h.fatal = .No_Memory
+			return false
+		}
+	}
+	return true
 }
 
 @(private = "file")
@@ -1158,7 +1180,22 @@ xml_has_id :: proc(h: ^Checker, id: string) -> bool {
 	for cur := h; cur != nil; cur = cur.parent {
 		if xs := cur.xml_state; xs != nil {
 			if id in xs.ids { return true }
-			limit := min(xs.staged_floor, len(xs.staged_ids)) if xs.staged_floor_active else len(xs.staged_ids)
+			n := len(xs.staged_ids)
+			limit := min(xs.staged_floor, n) if xs.staged_floor >= 0 else n
+			if limit == n && n > STAGED_ID_SET_THRESHOLD {
+				if len(xs.staged_id_set) == 0 {
+					for sid in xs.staged_ids {
+						if _, merr := map_insert(&xs.staged_id_set, sid, struct{}{}); merr != nil {
+							clear(&xs.staged_id_set)
+							break
+						}
+					}
+				}
+				if len(xs.staged_id_set) > 0 {
+					if id in xs.staged_id_set { return true }
+					continue
+				}
+			}
 			for sid in xs.staged_ids[:limit] {
 				if sid == id { return true }
 			}
@@ -1219,7 +1256,7 @@ xml_record_id_token :: proc(
 	stage_ids := false,
 	no_record := false,
 ) -> bool {
-	s := strings.trim_space(raw_text)
+	s := strings.trim(raw_text, XML_WS)
 	if len(s) == 0 { return true }
 	xs := xml_state_ensure(h)
 	if xs == nil { return false }
@@ -1243,12 +1280,7 @@ xml_record_id_token :: proc(
 			return false
 		}
 		if stage_ids {
-			if _, aerr := append(&xs.staged_ids, cp); aerr != nil {
-				delete(cp, h.scratch)
-				h.fatal = .No_Memory
-				return false
-			}
-			return true
+			return xml_staged_push_id(h, xs, cp)
 		}
 		if _, merr := map_insert(&xs.ids, cp, struct{}{}); merr != nil {
 			delete(cp, h.scratch)
@@ -1266,9 +1298,9 @@ xml_record_id_token :: proc(
 		if no_record { return true }
 		refs := &xs.staged_refs if stage_ids else &xs.id_refs
 		for rest := s; rest != ""; {
-			rest = strings.trim_left_space(rest)
+			rest = strings.trim_left(rest, XML_WS)
 			if rest == "" { break }
-			sp := strings.index_any(rest, " \t\r\n")
+			sp := strings.index_any(rest, XML_WS)
 			tok := rest[:sp] if sp >= 0 else rest
 			rest = rest[sp + 1:] if sp >= 0 else ""
 			if !xml_push_id_ref_into(h, refs, tok, at, rec_idx, at_name, .Idrefs) {
@@ -1280,57 +1312,42 @@ xml_record_id_token :: proc(
 	return true
 }
 
-@(private)
-xml_merge_sub_ids :: proc(dst, src: ^Checker) {
+// Transfers ownership of `src`'s recorded XML IDs and IDREFs into `dst` (zero-copy; `sub_checker_end` immediately destroys `src`).
+@(private, cold)
+xml_transfer_sub_ids :: #force_no_inline proc(dst, src: ^Checker, stage: bool) {
 	if src == nil || src.xml_state == nil || dst.fatal != .None { return }
 	sxs := src.xml_state
 	if len(sxs.ids) == 0 && len(sxs.id_refs) == 0 { return }
 	dxs := xml_state_ensure(dst)
 	if dxs == nil { return }
 	for k in sxs.ids {
-		if k in dxs.ids { continue }
-		cp, err := strings.clone(k, dst.scratch)
-		if err != nil {
-			dst.fatal = .No_Memory
-			return
-		}
-		if _, merr := map_insert(&dxs.ids, cp, struct{}{}); merr != nil {
-			delete(cp, dst.scratch)
-			dst.fatal = .No_Memory
-			return
-		}
-	}
-	for ref in sxs.id_refs {
-		if !xml_push_id_ref_into(dst, &dxs.id_refs, ref.id, ref.at, ref.rec_idx, ref.at_name, ref.role) {
-			return
-		}
-	}
-}
-
-@(private)
-xml_stage_sub_ids :: proc(dst, src: ^Checker) {
-	if src == nil || src.xml_state == nil || dst.fatal != .None { return }
-	sxs := src.xml_state
-	if len(sxs.ids) == 0 && len(sxs.id_refs) == 0 { return }
-	dxs := xml_state_ensure(dst)
-	if dxs == nil { return }
-	for k in sxs.ids {
-		cp, err := strings.clone(k, dst.scratch)
-		if err != nil {
-			dst.fatal = .No_Memory
-			return
-		}
-		if _, aerr := append(&dxs.staged_ids, cp); aerr != nil {
-			delete(cp, dst.scratch)
-			dst.fatal = .No_Memory
-			return
+		if stage {
+			if len(dxs.staged_id_set) > 0 && k in dxs.staged_id_set {
+				delete(k, src.scratch)
+				continue
+			}
+			if !xml_staged_push_id(dst, dxs, k) {
+				delete_key(&sxs.ids, k)
+				return
+			}
+		} else {
+			if k in dxs.ids {
+				delete(k, src.scratch)
+				continue
+			}
+			if _, merr := map_insert(&dxs.ids, k, struct{}{}); merr != nil {
+				dst.fatal = .No_Memory
+				return
+			}
 		}
 	}
-	for ref in sxs.id_refs {
-		if !xml_push_id_ref_into(dst, &dxs.staged_refs, ref.id, ref.at, ref.rec_idx, ref.at_name, ref.role) {
-			return
-		}
+	clear(&sxs.ids)
+	dst_refs := &dxs.staged_refs if stage else &dxs.id_refs
+	if _, aerr := append(dst_refs, ..sxs.id_refs[:]); aerr != nil {
+		dst.fatal = .No_Memory
+		return
 	}
+	clear(&sxs.id_refs)
 }
 
 @(private, cold)
@@ -1386,45 +1403,27 @@ xml_scan_pending_xsi :: proc(
 	xs := h.xml_state
 	if xs == nil || len(xs.pending_attrs) == 0 { return false, "", false, 0, false, "", false, 0, false, true }
 	for at_tok in xs.pending_attrs {
-		fact := tape.Fact{lo = at_tok.lo, n = at_tok.n, spelling = at_tok.spelling, kind = .Attribute, marks = tape.token_marks(at_tok)}
-		name_tok, val_tok := tape.attribute(doc, fact)
-		attr_name, name_owned, nok := doc_token_text(doc, name_tok, h.scratch)
-		if !nok {
-			h.fatal = .No_Memory
-			return
-		}
-		if attr_name == "xmlns" || strings.has_prefix(attr_name, "xmlns:") {
+		akind, val_tok, attr_name, name_owned, _, cok := xml_classify_attr(h, doc, at_tok, resolve_xsi = true)
+		if !cok { return }
+		if akind == .Xsi_Type || akind == .Xsi_Nil {
+			v, vowned, vok := doc_token_text(doc, val_tok, h.scratch)
 			if name_owned { delete(attr_name, h.scratch) }
+			if !vok {
+				if type_owned { delete(type_val, h.scratch) }
+				if nil_owned { delete(nil_val, h.scratch) }
+				h.fatal = .No_Memory
+				return
+			}
+			if akind == .Xsi_Type {
+				if type_owned { delete(type_val, h.scratch) }
+				has_type, type_val, type_owned, type_at = true, v, vowned, at_tok.lo
+			} else {
+				if nil_owned { delete(nil_val, h.scratch) }
+				has_nil, nil_val, nil_owned, nil_at = true, v, vowned, at_tok.lo
+			}
 			continue
 		}
-		colon := strings.index_byte(attr_name, ':')
-		if colon > 0 {
-			pfx := attr_name[:colon]
-			loc := attr_name[colon + 1:]
-			if uri, found := xml_resolve_ns(h, pfx); found && uri == XSI_NAMESPACE {
-				if loc == "type" || loc == "nil" {
-					v, vowned, vok := doc_token_text(doc, val_tok, h.scratch)
-					if name_owned { delete(attr_name, h.scratch) }
-					if !vok {
-						if type_owned { delete(type_val, h.scratch) }
-						if nil_owned { delete(nil_val, h.scratch) }
-						h.fatal = .No_Memory
-						return
-					}
-					if loc == "type" {
-						if type_owned { delete(type_val, h.scratch) }
-						has_type, type_val, type_owned, type_at = true, v, vowned, at_tok.lo
-					} else {
-						if nil_owned { delete(nil_val, h.scratch) }
-						has_nil, nil_val, nil_owned, nil_at = true, v, vowned, at_tok.lo
-					}
-					continue
-				}
-				if name_owned { delete(attr_name, h.scratch) }
-				continue
-			}
-		}
-		has_other_attr = true
+		if akind == .Other { has_other_attr = true }
 		if name_owned { delete(attr_name, h.scratch) }
 	}
 	ok = true
@@ -1432,7 +1431,7 @@ xml_scan_pending_xsi :: proc(
 }
 
 @(private = "file")
-xml_resolve_xsi_type_info :: proc(
+xml_resolve_xsi_type :: proc(
 	h: ^Checker,
 	decl_info: Xml_Rec_Info,
 	err_owner: ^Record,
@@ -1447,7 +1446,7 @@ xml_resolve_xsi_type_info :: proc(
 		if emit { emit_or_first(h, .Not_Allowed, at, "xsi:type", expected, err_owner) }
 		return nil, false
 	}
-	q := strings.trim_space(raw_qname)
+	q := strings.trim(raw_qname, XML_WS)
 	if len(q) == 0 {
 		return fail_resolve(h, emit, at, raw_qname, err_owner)
 	}
@@ -1471,7 +1470,7 @@ xml_resolve_xsi_type_info :: proc(
 	}
 
 	res_idx := i32(-1)
-	if ns_uri == XSD_NAMESPACE {
+	if ns_uri == rules.XSD_NAMESPACE {
 		for t, i in h.plan.xml_types {
 			if t.bt_id > 0 && t.name == local {
 				res_idx = i32(i)
@@ -1506,7 +1505,7 @@ xml_resolve_xsi_type_info :: proc(
 	used_ext := false
 	used_res := false
 	cur_idx := res_idx
-	for steps := 0; cur_idx >= 0 && steps < 128; steps += 1 {
+	for steps := 0; cur_idx >= 0 && steps < len(h.plan.xml_types); steps += 1 {
 		cur := &h.plan.xml_types[cur_idx]
 		if (decl_idx >= 0 && cur_idx == decl_idx) || (decl_bt > 0 && cur.bt_id == decl_bt) {
 			derived_ok = true
@@ -1515,9 +1514,6 @@ xml_resolve_xsi_type_info :: proc(
 		if cur.deriv == .Extension { used_ext = true }
 		if cur.deriv == .Restriction { used_res = true }
 		if cur.base_idx >= 0 {
-			base := &h.plan.xml_types[cur.base_idx]
-			if cur.deriv == .Extension && .Block_Extension in base.flags { break }
-			if cur.deriv == .Restriction && .Block_Restriction in base.flags { break }
 			cur_idx = cur.base_idx
 			continue
 		}
@@ -1534,20 +1530,6 @@ xml_resolve_xsi_type_info :: proc(
 }
 
 @(private = "file")
-xml_resolve_xsi_type :: proc(
-	h: ^Checker,
-	target_rec: ^Record,
-	raw_qname: string,
-	at: u64,
-) -> (
-	resolved_rec: ^Record,
-	ok: bool,
-) {
-	decl_info := h.plan.xml_rec_info[target_rec.meta] if len(h.plan.xml_rec_info) > 0 && int(target_rec.meta) < len(h.plan.xml_rec_info) else Xml_Rec_Info{}
-	return xml_resolve_xsi_type_info(h, decl_info, target_rec, raw_qname, at, emit = true)
-}
-
-@(private)
 xml_needs_xsi_check :: proc "contextless" (h: ^Checker, target_rec: ^Record) -> bool {
 	if xs := h.xml_state; xs != nil && len(xs.pending_attrs) > 0 { return true }
 	if len(h.plan.xml_rec_info) > 0 && int(target_rec.meta) < len(h.plan.xml_rec_info) && .Abstract in h.plan.xml_rec_info[target_rec.meta].flags { return true }
@@ -1573,8 +1555,67 @@ xml_xsi_fail_and_advance :: proc(
 	xml_clear_pending_attrs(h)
 	xml_pop_ns(h)
 	if h.sp > 0 && .Is_Object not_in h.frames[h.sp - 1].flags { h.frames[h.sp - 1].count += 1 }
-	regs^ = after_value(h, regs^)
+	regs^ = after_value(regs^)
 	return true, h.fatal != .None || can_stop_early(h)
+}
+
+@(private = "file")
+Xsi_Resolution :: struct {
+	outcome:        enum u8 { Continue, Handled_Valid, Fail },
+	err_kind:       Error_Kind,
+	err_at:         u64,
+	err_kw:         string,
+	err_exp:        string,
+	resolved_rec:   ^Record,
+	has_type:       bool,
+	is_nilled:      bool,
+	has_other_attr: bool,
+}
+
+@(private = "file")
+xml_resolve_node_xsi :: proc(
+	h: ^Checker,
+	doc: ^tape.Document,
+	node_kind: tape.Kind,
+	node_lo: u64,
+	decl_info: Xml_Rec_Info,
+	err_owner: ^Record,
+	emit: bool,
+) -> (res: Xsi_Resolution, ok: bool) {
+	has_type, type_val, type_owned, type_at, has_nil, nil_val, nil_owned, nil_at, has_other_attr, scan_ok := xml_scan_pending_xsi(h, doc)
+	defer {
+		if type_owned { delete(type_val, h.scratch) }
+		if nil_owned { delete(nil_val, h.scratch) }
+	}
+	if !scan_ok { return {}, false }
+	res.has_type, res.has_other_attr = has_type, has_other_attr
+
+	if !has_type && .Abstract in decl_info.flags {
+		return {outcome = .Fail, err_kind = .Not_Allowed, err_at = node_lo, err_kw = "xsi:type", err_exp = "abstract"}, true
+	}
+	if has_type {
+		rrec, tok := xml_resolve_xsi_type(h, decl_info, err_owner, type_val, type_at, emit = emit)
+		if !tok {
+			return {outcome = .Fail, err_kind = .Not_Allowed}, true
+		}
+		res.resolved_rec = rrec
+	}
+	if has_nil {
+		if !decl_info.nillable {
+			return {outcome = .Fail, err_kind = .Not_Allowed, err_at = nil_at, err_kw = "xsi:nil", err_exp = "nillable"}, true
+		}
+		nv := strings.trim(nil_val, XML_WS)
+		if nv != "true" && nv != "1" && nv != "false" && nv != "0" {
+			return {outcome = .Fail, err_kind = .Wrong_Kind, err_at = nil_at, err_kw = "xsi:nil", err_exp = "boolean"}, true
+		}
+		if nv == "true" || nv == "1" {
+			if node_kind != .Null {
+				return {outcome = .Fail, err_kind = .Wrong_Kind, err_at = node_lo, err_kw = "xsi:nil", err_exp = "null"}, true
+			}
+			res.is_nilled = true
+		}
+	}
+	return res, true
 }
 
 // Handles `xsi:type`, `xsi:nil`, and `abstract` element checks on a document element node before normal traversal.
@@ -1592,62 +1633,34 @@ xml_check_node_xsi :: #force_no_inline proc(
 	stop_now: bool,
 ) {
 	if !xml_needs_xsi_check(h, target_rec) { return false, false }
-
-	has_type, type_val, type_owned, type_at, has_nil, nil_val, nil_owned, nil_at, _, scan_ok := xml_scan_pending_xsi(h, doc)
-	defer {
-		if type_owned { delete(type_val, h.scratch) }
-		if nil_owned { delete(nil_val, h.scratch) }
-	}
-	if !scan_ok { return false, true }
-
 	decl_info := h.plan.xml_rec_info[target_rec.meta] if len(h.plan.xml_rec_info) > 0 && int(target_rec.meta) < len(h.plan.xml_rec_info) else Xml_Rec_Info{}
-
-	if !has_type && .Abstract in decl_info.flags {
-		return xml_xsi_fail_and_advance(h, target_rec, regs, n.lo, "xsi:type", "abstract", .Not_Allowed)
+	res, ok := xml_resolve_node_xsi(h, doc, n.kind, n.lo, decl_info, target_rec, emit = true)
+	if !ok { return false, true }
+	if res.outcome == .Fail {
+		return xml_xsi_fail_and_advance(h, target_rec, regs, res.err_at, res.err_kw, res.err_exp, res.err_kind)
 	}
-
-	resolved_rec := target_rec
-	if has_type {
-		rrec, tok := xml_resolve_xsi_type(h, target_rec, type_val, type_at)
-		if !tok {
-			return xml_xsi_fail_and_advance(h, target_rec, regs, 0, "", "", .Not_Allowed)
-		}
-		resolved_rec = rrec
-	}
-
-	if has_nil {
-		if !decl_info.nillable {
-			return xml_xsi_fail_and_advance(h, target_rec, regs, nil_at, "xsi:nil", "nillable", .Not_Allowed)
-		}
-		nv := strings.trim_space(nil_val)
-		if nv != "true" && nv != "1" && nv != "false" && nv != "0" {
-			return xml_xsi_fail_and_advance(h, target_rec, regs, nil_at, "xsi:nil", "boolean", .Wrong_Kind)
-		}
-		is_nilled := nv == "true" || nv == "1"
-		if is_nilled {
-			if n.kind != .Null {
-				return xml_xsi_fail_and_advance(h, target_rec, regs, n.lo, "xsi:nil", "null", .Wrong_Kind)
+	resolved_rec := res.resolved_rec if res.resolved_rec != nil else target_rec
+	if res.is_nilled {
+		if resolved_rec.meta != target_rec.meta {
+			if !xml_check_pending_ns(h, n.lo) {
+				return xml_xsi_fail_and_advance(h, target_rec, regs, 0, "", "", .Not_Allowed)
 			}
-			if resolved_rec.meta != target_rec.meta {
-				if !xml_check_pending_ns(h, n.lo) {
-					return xml_xsi_fail_and_advance(h, target_rec, regs, 0, "", "", .Not_Allowed)
+			if h.sp > 0 && .Is_Object not_in h.frames[h.sp - 1].flags { h.frames[h.sp - 1].count += 1 }
+			if attr_blk, has_ab := xml_find_attr_block(h.plan, resolved_rec); has_ab {
+				if !xml_validate_pending_attrs(h, resolved_rec, attr_blk, n.lo, 0) {
+					h.failed = true
 				}
-				if h.sp > 0 && .Is_Object not_in h.frames[h.sp - 1].flags { h.frames[h.sp - 1].count += 1 }
-				if attr_blk, has_ab := xml_find_attr_block(h.plan, resolved_rec); has_ab {
-					if !xml_validate_pending_attrs(h, resolved_rec, attr_blk, n.lo, 0) {
-						h.failed = true
-					}
-				}
-				xml_clear_pending_attrs(h)
-				xml_pop_ns(h)
-				regs^ = after_value(h, regs^)
-				return true, h.fatal != .None || (h.failed && can_stop_early(h))
+			} else if res.has_other_attr && h.plan.has_attrs {
+				return xml_xsi_fail_and_advance(h, target_rec, regs, n.lo, "additionalProperties", "", .Not_Allowed)
 			}
-			return false, false
+			xml_clear_pending_attrs(h)
+			xml_pop_ns(h)
+			regs^ = after_value(regs^)
+			return true, h.fatal != .None || (h.failed && can_stop_early(h))
 		}
+		return false, false
 	}
-
-	if has_type && resolved_rec.meta != target_rec.meta {
+	if res.has_type && resolved_rec.meta != target_rec.meta {
 		if !xml_check_pending_ns(h, n.lo) {
 			return xml_xsi_fail_and_advance(h, target_rec, regs, 0, "", "", .Not_Allowed)
 		}
@@ -1656,10 +1669,9 @@ xml_check_node_xsi :: #force_no_inline proc(
 		xml_clear_pending_attrs(h)
 		xml_pop_ns(h)
 		if !sub_ok { h.failed = true }
-		regs^ = after_value(h, regs^)
+		regs^ = after_value(regs^)
 		return true, h.fatal != .None || (h.failed && can_stop_early(h))
 	}
-
 	return false, false
 }
 
@@ -1668,25 +1680,10 @@ xml_has_pending_xsi :: proc(h: ^Checker, doc: ^tape.Document) -> bool {
 	xs := h.xml_state
 	if xs == nil || len(xs.pending_attrs) == 0 { return false }
 	for at_tok in xs.pending_attrs {
-		fact := tape.Fact{lo = at_tok.lo, n = at_tok.n, spelling = at_tok.spelling, kind = .Attribute, marks = tape.token_marks(at_tok)}
-		name_tok, _ := tape.attribute(doc, fact)
-		attr_name, name_owned, nok := doc_token_text(doc, name_tok, h.scratch)
-		if !nok {
-			h.fatal = .No_Memory
-			return true
-		}
-		colon := strings.index_byte(attr_name, ':')
-		matched := false
-		if colon > 0 {
-			loc := attr_name[colon + 1:]
-			if loc == "type" || loc == "nil" {
-				if uri, found := xml_resolve_ns(h, attr_name[:colon]); found && uri == XSI_NAMESPACE {
-					matched = true
-				}
-			}
-		}
+		akind, _, attr_name, name_owned, _, cok := xml_classify_attr(h, doc, at_tok, resolve_xsi = true)
+		if !cok { return true }
 		if name_owned { delete(attr_name, h.scratch) }
-		if matched { return true }
+		if akind == .Xsi_Type || akind == .Xsi_Nil { return true }
 	}
 	return false
 }
@@ -1715,51 +1712,27 @@ xml_preflight_factored_leaf :: #force_no_inline proc(
 	doc, dok := xml_build_1node_doc(h, t, &node_buf, &facts_inline, &facts_heap)
 	if !dok { return true, -1, {.No_Memory} }
 
-	has_type, type_val, type_owned, type_at, has_nil, nil_val, nil_owned, _, has_other_attr, scan_ok := xml_scan_pending_xsi(h, &doc)
-	defer {
-		if type_owned { delete(type_val, h.scratch) }
-		if nil_owned { delete(nil_val, h.scratch) }
-	}
-	if !scan_ok { return true, -1, {.No_Memory} }
-
-	if !has_type && .Abstract in xinfo.flags {
-		return true, -1, {.Not_Allowed}
-	}
-
-	resolved_rec: ^Record
-	if has_type {
-		rrec, tok := xml_resolve_xsi_type_info(h, xinfo, owner, type_val, type_at, emit = false)
-		if !tok { return true, -1, {.Not_Allowed} }
-		resolved_rec = rrec
-	}
-
-	if has_nil {
-		if !xinfo.nillable { return true, -1, {.Not_Allowed} }
-		nv := strings.trim_space(nil_val)
-		if nv != "true" && nv != "1" && nv != "false" && nv != "0" {
-			return true, -1, {.Wrong_Kind}
-		}
-		if nv == "true" || nv == "1" {
-			if t.kind != .Null { return true, -1, {.Wrong_Kind} }
-			if resolved_rec != nil {
-				if attr_blk, has_ab := xml_find_attr_block(h.plan, resolved_rec); has_ab {
-					if !xml_validate_pending_attrs(h, resolved_rec, attr_blk, t.lo, 0, is_choice = true, quiet_only = true) {
-						return true, -1, {.Not_Allowed}
-					}
-				} else if has_other_attr && h.plan.has_attrs {
-					return true, -1, {.Not_A_Member}
+	res, ok := xml_resolve_node_xsi(h, &doc, t.kind, t.lo, xinfo, owner, emit = false)
+	if !ok { return true, -1, {.No_Memory} }
+	if res.outcome == .Fail { return true, -1, {res.err_kind} }
+	if res.is_nilled {
+		if res.resolved_rec != nil {
+			if attr_blk, has_ab := xml_find_attr_block(h.plan, res.resolved_rec); has_ab {
+				if !xml_validate_pending_attrs(h, res.resolved_rec, attr_blk, t.lo, 0, is_choice = true, quiet_only = true, allow_id_stage = true) {
+					return true, -1, {.Not_Allowed}
 				}
-			} else if has_other_attr && h.plan.has_attrs && .Any_Type not_in xinfo.flags {
+			} else if res.has_other_attr && h.plan.has_attrs {
 				return true, -1, {.Not_A_Member}
 			}
-			return true, -1, {}
+		} else if res.has_other_attr && h.plan.has_attrs && .Any_Type not_in xinfo.flags {
+			return true, -1, {.Not_A_Member}
 		}
+		return true, -1, {}
 	}
-
-	if has_type {
-		return true, i32(resolved_rec.meta), {}
+	if res.has_type {
+		return true, i32(res.resolved_rec.meta), {}
 	}
-	if has_other_attr && h.plan.has_attrs && .Any_Type not_in xinfo.flags {
+	if res.has_other_attr && h.plan.has_attrs && .Any_Type not_in xinfo.flags {
 		return true, -1, {.Not_A_Member}
 	}
 	return false, -1, {}

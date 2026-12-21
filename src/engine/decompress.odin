@@ -2,21 +2,17 @@ package engine
 
 import "base:runtime"
 import "core:compress"
+import "core:compress/bzip2"
 import "core:compress/deflate"
 import "core:compress/lz4"
 import "core:compress/xz"
 import "core:io"
-import "stury:lib/base/bzip2"
 import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 
 // Transparent multi-codec decompression over byte buffers:
 // Multi-member Gzip (RFC 1952), Zlib (RFC 1950), LZ4 Frame, Zstandard (RFC 8878 + dictionaries),
 // Bzip2, and XZ / LZMA2, all guarded by uniform output, window, and expansion-ratio limits.
-
-// Default decompressed output ceiling when callers do not set `Budget.memory` or `Budget.expansion` (256 MiB).
-@(private)
-DEFAULT_MAX_DECOMPRESS_BYTES :: tape.DEFAULT_MAX_DECOMP_BYTES
 
 @(private = "file")
 DEFAULT_MAX_DECOMPRESS_RATIO :: u64(100)
@@ -35,19 +31,19 @@ Decompress_Error :: enum u8 {
 }
 
 Decompress_Options :: struct {
-	max_output:   u64,        // maximum decompressed bytes allowed (0 = `DEFAULT_MAX_DECOMPRESS_BYTES`)
+	max_output:   u64,        // maximum decompressed bytes allowed (0 = 256 MiB)
 	no_ratio_cap: bool,       // disable default expansion ratio ceiling (100x above 64 KiB)
 	zstd_dict:    ^Zstd_Dict, // optional Zstandard dictionary for `.Zstd` frames
 }
 
 // Effective transparent decompression cap from `budget`: the smallest positive limit among
-// `budget.memory` and `budget.expansion`, or `DEFAULT_MAX_DECOMPRESS_BYTES` if neither is set.
+// `budget.memory` and `budget.expansion`, or 256 MiB if neither is set.
 decompress_limit :: proc "contextless" (budget: tape.Budget) -> u64 {
 	lim := budget.memory
 	if budget.expansion > 0 && (lim == 0 || budget.expansion < lim) {
 		lim = budget.expansion
 	}
-	return lim if lim > 0 else DEFAULT_MAX_DECOMPRESS_BYTES
+	return tape.effective_decomp_limit({memory = lim})
 }
 
 // Builds `Decompress_Options` from `budget`: bounds output by `decompress_limit(budget)` and
@@ -78,7 +74,7 @@ compression_name :: proc "contextless" (k: Compression_Kind) -> string {
 
 @(private = "file")
 effective_output_cap :: proc "contextless" (src_len: int, opts: Decompress_Options) -> (eff: u64, ratio_limited: bool) {
-	eff = opts.max_output if opts.max_output > 0 else DEFAULT_MAX_DECOMPRESS_BYTES
+	eff = tape.effective_decomp_limit({memory = opts.max_output})
 	if !opts.no_ratio_cap {
 		RATIO_FLOOR :: u64(64 * 1024)
 		ratio_cap := max(u64) if u64(src_len) > max(u64) / DEFAULT_MAX_DECOMPRESS_RATIO else max(u64(src_len) * DEFAULT_MAX_DECOMPRESS_RATIO, RATIO_FLOOR)
@@ -156,7 +152,15 @@ map_stdlib_compress_error :: proc "contextless" (derr: compress.Error, comp: Com
 		return .Invalid, "corrupt lzma stream"
 	case runtime.Allocator_Error:
 		return .Out_Of_Memory, "out of memory"
-	case compress.BZip2_Error, compress.PKZIP_Legacy_Error, compress.PPMd_Error, compress.BCJ2_Error, compress.LZIP_Error, io.Error:
+	case compress.BZip2_Error:
+		#partial switch e {
+		case .Invalid_Magic:
+			return .Invalid, "invalid bzip2 header"
+		case .Block_Checksum_Failed, .Stream_Checksum_Failed:
+			return .Invalid, "bzip2 CRC mismatch"
+		}
+		return .Invalid, "corrupt bzip2 stream"
+	case compress.PKZIP_Legacy_Error, compress.PPMd_Error, compress.BCJ2_Error, compress.LZIP_Error, io.Error:
 	}
 	return .Invalid, "corrupt gzip stream" if comp == .Gzip else ("corrupt zlib stream" if comp == .Zlib else "corrupt compressed stream")
 }
@@ -187,12 +191,14 @@ decompress_into :: proc(
 	}
 	eff_max, ratio_limited := effective_output_cap(len(src), opts)
 	#partial switch comp {
-	case .Gzip, .Zlib, .Lz4, .Xz:
+	case .Gzip, .Zlib, .Lz4, .Xz, .Bzip2:
 		lim := int(min(eff_max, u64(max(int))))
 		xz_mem := int(min(opts.max_output, u64(128 * 1024 * 1024))) if opts.max_output > 0 else (128 * 1024 * 1024)
+		// BZh9 requires >= 5 * 900_000 B working memory even for empty/tiny streams; cap at 1 block (3.6 MiB tt).
+		BZIP2_MIN_WORK_MEM :: 5 * 900_000
 		copts := compress.Options {
 			max_output_size = lim,
-			max_memory      = xz_mem if comp == .Xz else 0,
+			max_memory      = xz_mem if comp == .Xz else (BZIP2_MIN_WORK_MEM if comp == .Bzip2 else 0),
 		}
 		inp := src
 		// `core:compress` replaces `output`; decode directly into `dst` when empty to avoid double-buffering.
@@ -215,6 +221,8 @@ decompress_into :: proc(
 				derr = deflate.decompress_zlib_from_context(&zctx, options = copts, allocator = allocator)
 			case .Lz4:
 				derr = lz4.decompress_frame_from_context(&zctx, options = copts, allocator = allocator)
+			case .Bzip2:
+				derr = bzip2.decompress_from_context(&zctx, options = copts, allocator = allocator)
 			}
 			if derr == nil {
 				if _, berr := compress.peek_data(&zctx, u8); berr == nil {
@@ -280,38 +288,6 @@ decompress_into :: proc(
 			return .Invalid
 		}
 		set_detail(detail, "corrupt zstd stream")
-		return .Invalid
-
-	case .Bzip2:
-		bopts := bzip2.Options {
-			max_output_size = eff_max,
-		}
-		berr := bzip2.decompress_into(dst, src, bopts, allocator)
-		#partial switch berr {
-		case .None:
-			return .None
-		case .Output_Limit_Exceeded:
-			if ratio_limited {
-				set_detail(detail, "compressed input exceeds default 100x expansion ratio limit (pass --expansion-limit to raise)")
-			}
-			return .Limit_Exceeded
-		case .Out_Of_Memory:
-			set_detail(detail, "out of memory")
-			return .Out_Of_Memory
-		case .Unsupported_Feature:
-			set_detail(detail, "unsupported bzip2 feature")
-			return .Unsupported
-		case .Checksum_Mismatch:
-			set_detail(detail, "bzip2 CRC mismatch")
-			return .Invalid
-		case .Truncated_Input:
-			set_detail(detail, "truncated bzip2 stream")
-			return .Invalid
-		case .Bad_Magic:
-			set_detail(detail, "invalid bzip2 header")
-			return .Invalid
-		}
-		set_detail(detail, "corrupt bzip2 stream")
 		return .Invalid
 	}
 	return .Unsupported

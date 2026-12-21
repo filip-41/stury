@@ -10,13 +10,14 @@ package regex
 import "base:intrinsics"
 import "core:mem"
 import "core:simd"
-import "core:simd/x86"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import base_sort "stury:lib/base/sort"
 
+@(private = "file")
 TEDDY_MIN_LEN :: 3
+@(private = "file")
 MAX_TEDDY_LITERALS :: 64
 @(private = "file")
 MAX_TEDDY_PREFIX :: 24
@@ -24,15 +25,32 @@ MAX_TEDDY_PREFIX :: 24
 @(private = "file")
 V :: #simd[16]u8
 
+@(private = "file")
+Teddy_Bank :: struct {
+	lo0, hi0: V,
+	lo1, hi1: V,
+	lo2, hi2: V,
+}
+
 Teddy :: struct {
-	lo0, hi0:  [2]V,
-	lo1, hi1:  [2]V,
-	lo2, hi2:  [2]V,
+	banks:     [2]Teddy_Bank, // 96 B contiguous per bank so Slim Teddy touches 1.5 cache lines instead of 3
 	literals:  []string, // sorted by bucket [0..15]
 	bucket_lo: [16]u8,
 	bucket_hi: [16]u8,
 	min_len:   int,
 	fat:       bool,
+}
+
+@(private = "file", rodata)
+ASCII_BYTES := [128]byte{
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+	16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+	32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+	48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+	64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+	80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+	96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+	112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127,
 }
 
 // O(1) precheck before stack/arena setup: when `literal_prefix` failed, an eligible Teddy pattern must reach an
@@ -96,14 +114,7 @@ build_teddy :: proc(root: ^Node, out_alloc, tmp_alloc: mem.Allocator) -> ^Teddy 
 		if len(s) < TEDDY_MIN_LEN {
 			return nil
 		}
-		shadowed := false
-		for prev in kept {
-			if strings.has_prefix(s, prev) {
-				shadowed = true
-				break
-			}
-		}
-		if !shadowed {
+		if len(kept) == 0 || !strings.has_prefix(s, kept[len(kept) - 1]) {
 			append(&kept, s)
 		}
 	}
@@ -119,6 +130,16 @@ build_teddy :: proc(root: ^Node, out_alloc, tmp_alloc: mem.Allocator) -> ^Teddy 
 	t := new(Teddy)
 	if t == nil {
 		return nil
+	}
+	ok := false
+	defer if !ok {
+		for s in t.literals {
+			if s != "" {
+				delete(s, out_alloc)
+			}
+		}
+		delete(t.literals, out_alloc)
+		free(t, out_alloc)
 	}
 	t.min_len = min_len
 	t.fat = len(kept) > 8
@@ -140,11 +161,13 @@ build_teddy :: proc(root: ^Node, out_alloc, tmp_alloc: mem.Allocator) -> ^Teddy 
 		off += counts[b]
 	}
 
-	lo0, hi0, lo1, hi1, lo2, hi2: [2][16]u8
+	raw_banks: [2]struct {
+		lo0, hi0, lo1, hi1, lo2, hi2: [16]u8,
+	}
 	for s, i in kept {
 		b := i % num_buckets
 		cloned, err := strings.clone(s, out_alloc)
-		if err != nil || len(cloned) != len(s) {
+		if err != nil {
 			return nil
 		}
 		idx := int(t.bucket_hi[b])
@@ -154,20 +177,37 @@ build_teddy :: proc(root: ^Node, out_alloc, tmp_alloc: mem.Allocator) -> ^Teddy 
 		bank := b >> 3
 		bit := u8(1) << uint(b & 7)
 		c0, c1, c2 := s[0], s[1], s[2]
-		lo0[bank][c0 & 15] |= bit
-		hi0[bank][c0 >> 4] |= bit
-		lo1[bank][c1 & 15] |= bit
-		hi1[bank][c1 >> 4] |= bit
-		lo2[bank][c2 & 15] |= bit
-		hi2[bank][c2 >> 4] |= bit
+		rb := &raw_banks[bank]
+		rb.lo0[c0 & 15] |= bit
+		rb.hi0[c0 >> 4] |= bit
+		rb.lo1[c1 & 15] |= bit
+		rb.hi1[c1 >> 4] |= bit
+		rb.lo2[c2 & 15] |= bit
+		rb.hi2[c2 >> 4] |= bit
 	}
-	t.lo0 = {transmute(V)lo0[0], transmute(V)lo0[1]}
-	t.hi0 = {transmute(V)hi0[0], transmute(V)hi0[1]}
-	t.lo1 = {transmute(V)lo1[0], transmute(V)lo1[1]}
-	t.hi1 = {transmute(V)hi1[0], transmute(V)hi1[1]}
-	t.lo2 = {transmute(V)lo2[0], transmute(V)lo2[1]}
-	t.hi2 = {transmute(V)hi2[0], transmute(V)hi2[1]}
+	for bank in 0 ..< 2 {
+		rb := raw_banks[bank]
+		t.banks[bank] = {
+			lo0 = transmute(V)rb.lo0,
+			hi0 = transmute(V)rb.hi0,
+			lo1 = transmute(V)rb.lo1,
+			hi1 = transmute(V)rb.hi1,
+			lo2 = transmute(V)rb.lo2,
+			hi2 = transmute(V)rb.hi2,
+		}
+	}
+	ok = true
 	return t
+}
+
+@(private = "file", require_results)
+all_at_least :: proc "contextless" (cur: []string, n: int) -> bool {
+	for s in cur {
+		if len(s) < n {
+			return false
+		}
+	}
+	return true
 }
 
 // Extracts mandatory head literal prefixes from `n` into `out` (at most `MAX_TEDDY_LITERALS`).
@@ -194,13 +234,9 @@ extract_head_literals :: proc(n: ^Node, out: ^[dynamic]string, alloc: mem.Alloca
 		if n.kind == .Char && n.fold && utf8.valid_rune(n.r) && n.r < 0x80 && !folds_outside(n.r) {
 			lo := byte(fold(n.r))
 			hi := lo - 32 if lo >= 'a' && lo <= 'z' else lo
-			s0, e0 := strings.clone(string([]byte{lo}), alloc)
-			if e0 != nil { return false, false }
-			append(out, s0)
+			append(out, string(ASCII_BYTES[lo:lo + 1]))
 			if hi != lo {
-				s1, e1 := strings.clone(string([]byte{hi}), alloc)
-				if e1 != nil { return false, false }
-				append(out, s1)
+				append(out, string(ASCII_BYTES[hi:hi + 1]))
 			}
 			return true, true
 		}
@@ -242,16 +278,7 @@ extract_head_literals :: proc(n: ^Node, out: ^[dynamic]string, alloc: mem.Alloca
 				all_fixed = false
 				break
 			}
-			all_long := len(cur) > 0 && cur[0] != ""
-			if all_long {
-				for s in cur {
-					if len(s) < MAX_TEDDY_PREFIX {
-						all_long = false
-						break
-					}
-				}
-			}
-			if all_long {
+			if len(cur) > 0 && cur[0] != "" && all_at_least(cur[:], MAX_TEDDY_PREFIX) {
 				all_fixed = false
 				break
 			}
@@ -265,18 +292,9 @@ extract_head_literals :: proc(n: ^Node, out: ^[dynamic]string, alloc: mem.Alloca
 				all_fixed = false
 				break
 			}
-			if len(sub) > 1 && len(cur) * len(sub) > 8 {
-				ready := true
-				for s in cur {
-					if len(s) < TEDDY_MIN_LEN {
-						ready = false
-						break
-					}
-				}
-				if ready {
-					all_fixed = false
-					break
-				}
+			if len(sub) > 1 && len(cur) * len(sub) > 8 && all_at_least(cur[:], TEDDY_MIN_LEN) {
+				all_fixed = false
+				break
 			}
 			next := make([dynamic]string, 0, len(cur) * len(sub), alloc)
 			for p in cur {
@@ -304,9 +322,6 @@ extract_head_literals :: proc(n: ^Node, out: ^[dynamic]string, alloc: mem.Alloca
 				return false, false
 			}
 		}
-		if len(cur) > MAX_TEDDY_LITERALS {
-			return false, false
-		}
 		append(out, ..cur[:])
 		return all_fixed, len(out^) > 0
 	case .Repeat:
@@ -325,21 +340,16 @@ extract_head_literals :: proc(n: ^Node, out: ^[dynamic]string, alloc: mem.Alloca
 		}
 		if len(sub) == 1 && sub_fixed {
 			unit := sub[0]
-			b := strings.builder_make(alloc)
-			truncated := false
-			for _ in 0 ..< n.min {
-				if strings.builder_len(b) >= MAX_TEDDY_PREFIX {
-					truncated = true
-					break
-				}
-				strings.write_string(&b, unit)
+			copies := min(n.min, (MAX_TEDDY_PREFIX + len(unit) - 1) / len(unit))
+			buf, berr := make([]byte, copies * len(unit), alloc)
+			if berr != nil {
+				return false, false
 			}
-			s := strings.to_string(b)
-			if len(s) > MAX_TEDDY_PREFIX {
-				s = s[:MAX_TEDDY_PREFIX]
-				truncated = true
+			for j in 0 ..< copies {
+				copy(buf[j * len(unit):], unit)
 			}
-			append(out, s)
+			truncated := copies < n.min || len(buf) > MAX_TEDDY_PREFIX
+			append(out, string(buf[:min(len(buf), MAX_TEDDY_PREFIX)]))
 			return fixed && !truncated, true
 		}
 		// Multiple branches repeated >= 2 times: the first iteration's branches are still mandatory prefixes.
@@ -356,21 +366,19 @@ skip_teddy :: #force_no_inline proc "contextless" (t: ^Teddy, haystack: string) 
 		return -1
 	}
 	when kernel.NO_SIMD {
-		return teddy_scan_scalar(t, haystack, 0)
+		return teddy_scan_scalar(t, haystack, 0, false, nil, 0)
 	} else {
 		if t.fat {
-			return teddy_scan_simd(t, haystack, true)
+			return teddy_scan_simd(t, haystack, true, false, nil, 0)
 		}
-		return teddy_scan_simd(t, haystack, false)
+		return teddy_scan_simd(t, haystack, false, false, nil, 0)
 	}
 }
 
-// Budgeted variant of `skip_teddy` for caller-limited searches (`steps > 0`).
+// Budgeted variant of `skip_teddy` for caller-limited searches (`steps > 0`), accounting for both scanned bytes and
+// bucket-verification comparisons. Caller guarantees `budget != nil`.
 @(cold, require_results)
 skip_teddy_budget :: #force_no_inline proc "contextless" (t: ^Teddy, haystack: string, budget: ^Step_Budget) -> int {
-	if budget == nil {
-		return skip_teddy(t, haystack)
-	}
 	if len(haystack) < t.min_len {
 		return -1
 	}
@@ -382,14 +390,19 @@ skip_teddy_budget :: #force_no_inline proc "contextless" (t: ^Teddy, haystack: s
 	if max_work < u64(len(haystack) - t.min_len + 1) {
 		scan_end = min(len(haystack), int(max_work) + t.min_len - 1)
 	}
-	k := skip_teddy(t, haystack[:scan_end])
-	if k >= 0 {
-		charge_skip_bytes(budget, u64(k + t.min_len))
-		return -1 if budget.exceeded else k
+	work := u64(0)
+	k: int
+	when kernel.NO_SIMD {
+		k = teddy_scan_scalar(t, haystack[:scan_end], 0, true, &work, max_work)
+	} else {
+		if t.fat {
+			k = teddy_scan_simd(t, haystack[:scan_end], true, true, &work, max_work)
+		} else {
+			k = teddy_scan_simd(t, haystack[:scan_end], false, true, &work, max_work)
+		}
 	}
-	scanned := max(scan_end - t.min_len + 1, 0)
-	charge_skip_bytes(budget, u64(scanned))
-	return -1
+	charge_skip_bytes(budget, work)
+	return -1 if k < 0 || budget.exceeded else k
 }
 
 // Dispatch helper for `skip_to_lead`, kept out-of-line so Teddy does not bloat DFA hot loops.
@@ -403,28 +416,52 @@ skip_teddy_lead :: #force_no_inline proc "contextless" (
 	budget: ^Step_Budget,
 ) -> int {
 	if anchored {
-		return i if teddy_match_at(h.teddy, s, i) else -1
+		when BUDGET {
+			max_work, work_ok := budget_max_work(budget)
+			if !work_ok {
+				return -1
+			}
+			work := u64(0)
+			hit := teddy_probe_at(h.teddy, s, i, true, &work, max_work)
+			charge_skip_bytes(budget, work)
+			return i if hit && !budget.exceeded else -1
+		} else {
+			return i if teddy_match_at(h.teddy, s, i) else -1
+		}
 	}
 	k := skip_teddy_budget(h.teddy, s[i:], budget) when BUDGET else skip_teddy(h.teddy, s[i:])
 	return i + k if k >= 0 else -1
 }
 
 // Whether any literal in `t` matches `s` starting exactly at `pos`.
-@(require_results)
+@(private = "file", require_results)
 teddy_match_at :: #force_no_inline proc "contextless" (t: ^Teddy, s: string, pos: int) -> bool {
 	if len(s) - pos < t.min_len {
 		return false
 	}
+	return teddy_probe_at(t, s, pos, false, nil, 0)
+}
+
+@(private = "file", require_results)
+teddy_probe_at :: #force_inline proc "contextless" (
+	t: ^Teddy,
+	s: string,
+	pos: int,
+	$BUDGET: bool,
+	work: ^u64,
+	max_work: u64,
+) -> bool {
 	#no_bounds_check c0, c1, c2 := s[pos], s[pos + 1], s[pos + 2]
 	bmask := teddy_scalar_mask(t, c0, c1, c2)
-	return bmask != 0 && teddy_verify_at(t, s, pos, bmask)
+	return bmask != 0 && teddy_verify_at(t, s, pos, bmask, BUDGET, work, max_work)
 }
 
 @(private = "file", require_results)
 teddy_bank_scalar :: #force_inline proc "contextless" (t: ^Teddy, bank: int, c0, c1, c2: u8) -> u8 #no_bounds_check {
-	lo0, hi0 := transmute([16]u8)t.lo0[bank], transmute([16]u8)t.hi0[bank]
-	lo1, hi1 := transmute([16]u8)t.lo1[bank], transmute([16]u8)t.hi1[bank]
-	lo2, hi2 := transmute([16]u8)t.lo2[bank], transmute([16]u8)t.hi2[bank]
+	bk := t.banks[bank]
+	lo0, hi0 := transmute([16]u8)bk.lo0, transmute([16]u8)bk.hi0
+	lo1, hi1 := transmute([16]u8)bk.lo1, transmute([16]u8)bk.hi1
+	lo2, hi2 := transmute([16]u8)bk.lo2, transmute([16]u8)bk.hi2
 	return (lo0[c0 & 15] & hi0[c0 >> 4]) & (lo1[c1 & 15] & hi1[c1 >> 4]) & (lo2[c2 & 15] & hi2[c2 >> 4])
 }
 
@@ -438,11 +475,23 @@ teddy_scalar_mask :: #force_inline proc "contextless" (t: ^Teddy, c0, c1, c2: u8
 }
 
 @(private = "file", require_results)
-teddy_scan_scalar :: proc "contextless" (t: ^Teddy, s: string, start: int) -> int {
+teddy_scan_scalar :: proc "contextless" (
+	t: ^Teddy,
+	s: string,
+	start: int,
+	$BUDGET: bool,
+	work: ^u64,
+	max_work: u64,
+) -> int {
 	limit := len(s) - t.min_len
 	for pos := start; pos <= limit; pos += 1 {
-		#no_bounds_check c0, c1, c2 := s[pos], s[pos + 1], s[pos + 2]
-		if bmask := teddy_scalar_mask(t, c0, c1, c2); bmask != 0 && teddy_verify_at(t, s, pos, bmask) {
+		when BUDGET {
+			if work^ >= max_work {
+				return -1
+			}
+			work^ += 1
+		}
+		if teddy_probe_at(t, s, pos, BUDGET, work, max_work) {
 			return pos
 		}
 	}
@@ -451,40 +500,45 @@ teddy_scan_scalar :: proc "contextless" (t: ^Teddy, s: string, start: int) -> in
 
 when !kernel.NO_SIMD {
 	@(private = "file")
-	TEDDY_FEATURES :: "ssse3,sse4.1,sse4.2,popcnt" when ODIN_ARCH == .amd64 else ""
-
-	@(private = "file", require_results, enable_target_feature = TEDDY_FEATURES)
-	swizzle16 :: #force_inline proc "contextless" (t, idx: V) -> V {
-		when ODIN_ARCH == .amd64 {
-			return transmute(V)x86._mm_shuffle_epi8(transmute(x86.__m128i)t, transmute(x86.__m128i)idx)
-		} else {
-			return simd.runtime_swizzle(t, idx)
-		}
-	}
+	TEDDY_FEATURES :: kernel.FEATURES[kernel.Tier(0)] when ODIN_ARCH == .amd64 else ""
 
 	@(private = "file", require_results, enable_target_feature = TEDDY_FEATURES)
 	teddy_bank_simd :: #force_inline proc "contextless" (lo0, hi0, lo1, hi1, lo2, hi2, l0, h0, l1, h1, l2, h2: V) -> V {
 		return simd.bit_and(
 			simd.bit_and(
-				simd.bit_and(swizzle16(lo0, l0), swizzle16(hi0, h0)),
-				simd.bit_and(swizzle16(lo1, l1), swizzle16(hi1, h1)),
+				simd.bit_and(kernel.lookup16(kernel.Tier(0), lo0, l0), kernel.lookup16(kernel.Tier(0), hi0, h0)),
+				simd.bit_and(kernel.lookup16(kernel.Tier(0), lo1, l1), kernel.lookup16(kernel.Tier(0), hi1, h1)),
 			),
-			simd.bit_and(swizzle16(lo2, l2), swizzle16(hi2, h2)),
+			simd.bit_and(kernel.lookup16(kernel.Tier(0), lo2, l2), kernel.lookup16(kernel.Tier(0), hi2, h2)),
 		)
 	}
 
 	@(private = "file", require_results, enable_target_feature = TEDDY_FEATURES)
-	teddy_scan_simd :: #force_no_inline proc "contextless" (t: ^Teddy, s: string, $FAT: bool) -> int #no_bounds_check {
+	teddy_scan_simd :: #force_no_inline proc "contextless" (
+		t: ^Teddy,
+		s: string,
+		$FAT, $BUDGET: bool,
+		work: ^u64,
+		max_work: u64,
+	) -> int #no_bounds_check {
 		p := raw_data(s)
 		n := len(s)
 		i := 0
-		lo0a, hi0a, lo1a, hi1a, lo2a, hi2a := t.lo0[0], t.hi0[0], t.lo1[0], t.hi1[0], t.lo2[0], t.hi2[0]
+		ba := t.banks[0]
+		lo0a, hi0a, lo1a, hi1a, lo2a, hi2a := ba.lo0, ba.hi0, ba.lo1, ba.hi1, ba.lo2, ba.hi2
 		when FAT {
-			lo0b, hi0b, lo1b, hi1b, lo2b, hi2b := t.lo0[1], t.hi0[1], t.lo1[1], t.hi1[1], t.lo2[1], t.hi2[1]
+			bb := t.banks[1]
+			lo0b, hi0b, lo1b, hi1b, lo2b, hi2b := bb.lo0, bb.hi0, bb.lo1, bb.hi1, bb.lo2, bb.hi2
 		}
 		low_mask := V(0x0F)
 		four := V(4)
 		for ; i + 18 <= n; i += 16 {
+			when BUDGET {
+				if work^ >= max_work {
+					return -1
+				}
+				work^ += 16
+			}
 			v0 := kernel.load16(p[i:])
 			v1 := kernel.load16(p[i + 1:])
 			v2 := kernel.load16(p[i + 2:])
@@ -522,18 +576,31 @@ when !kernel.NO_SIMD {
 					when FAT {
 						bmask |= u16(cb_bytes[j]) << 8
 					}
-					if teddy_verify_at(t, s, i + j, bmask) {
+					if teddy_verify_at(t, s, i + j, bmask, BUDGET, work, max_work) {
 						return i + j
+					}
+					when BUDGET {
+						if work^ >= max_work {
+							return -1
+						}
 					}
 				}
 			}
 		}
-		return teddy_scan_scalar(t, s, i)
+		return teddy_scan_scalar(t, s, i, BUDGET, work, max_work)
 	}
 }
 
 @(private = "file", require_results)
-teddy_verify_at :: #force_inline proc "contextless" (t: ^Teddy, s: string, pos: int, bmask: u16) -> bool {
+teddy_verify_at :: #force_inline proc "contextless" (
+	t: ^Teddy,
+	s: string,
+	pos: int,
+	bmask: u16,
+	$BUDGET: bool,
+	work: ^u64,
+	max_work: u64,
+) -> bool {
 	rem := len(s) - pos
 	for m := bmask; m != 0; m &= m - 1 {
 		b := intrinsics.count_trailing_zeros(m)
@@ -541,6 +608,12 @@ teddy_verify_at :: #force_inline proc "contextless" (t: ^Teddy, s: string, pos: 
 		#no_bounds_check hi := int(t.bucket_hi[b])
 		for k in lo ..< hi {
 			#no_bounds_check lit := t.literals[k]
+			when BUDGET {
+				if work^ >= max_work {
+					return false
+				}
+				work^ += u64(len(lit))
+			}
 			if rem >= len(lit) && s[pos:pos + len(lit)] == lit {
 				return true
 			}

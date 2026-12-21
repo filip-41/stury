@@ -15,11 +15,27 @@ Property :: enum u16 {
 	Mark     = TABLE_MARK,
 }
 
+// Reports whether `name` is an RFC 9485 / W3C XSD Unicode general category name (e.g. "L", "Lu", "Nd").
+@(require_results)
+is_unicode_category :: proc "contextless" (name: string) -> bool {
+	switch name {
+	case "L", "Lu", "Ll", "Lt", "Lm", "Lo",
+		"M", "Mn", "Mc", "Me",
+		"N", "Nd", "Nl", "No",
+		"P", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
+		"S", "Sm", "Sc", "Sk", "So",
+		"Z", "Zs", "Zl", "Zp",
+		"C", "Cc", "Cf", "Co", "Cn":
+		return true
+	}
+	return false
+}
+
 // Reports whether `r` belongs to the Unicode property `prop`.
 @(require_results)
 in_property :: proc "contextless" (prop: Property, r: rune) -> bool {
 	t := int(prop)
-	if t < 0 || t + 1 >= len(PROPERTY_TABLES) {
+	if t + 1 >= len(PROPERTY_TABLES) {
 		return false
 	}
 	return in_table(t, r)
@@ -35,6 +51,9 @@ Prop_Item :: struct {
 // Derived character type: `\w` inside a bracket class (Oniguruma's POSIX word), which excludes ²³¹ and ¼½¾.
 @(private)
 TABLE_CLASS_WORD :: 0xFFFE
+
+@(private)
+RANGE_SPAN_MASK :: 1 << RANGE_SPAN_BITS - 1
 
 // Reports whether `r` belongs to generated property table `table` (`0 <= table < len(PROPERTY_TABLES) - 1`)
 // or `TABLE_CLASS_WORD`.
@@ -58,8 +77,7 @@ in_table :: #force_inline proc "contextless" (table: int, r: rune) -> bool {
 	}
 	// The last range starting at or below r, found without a branch per step. `base + n <= len(ranges)` holds as an
 	// invariant, and `0x10FFFF << 11 | 0x7FF` fits in u32.
-	SPAN :: 1 << RANGE_SPAN_BITS - 1
-	key := u32(r) << RANGE_SPAN_BITS | SPAN
+	key := u32(r) << RANGE_SPAN_BITS | RANGE_SPAN_MASK
 	base := 0
 	#no_bounds_check for n := len(ranges); n > 1; {
 		half := n >> 1
@@ -67,7 +85,7 @@ in_table :: #force_inline proc "contextless" (table: int, r: rune) -> bool {
 		n -= half
 	}
 	#no_bounds_check e := ranges[base]
-	return e <= key && u32(r) - (e >> RANGE_SPAN_BITS) <= e & SPAN
+	return e <= key && u32(r) - (e >> RANGE_SPAN_BITS) <= e & RANGE_SPAN_MASK
 }
 
 // \w, which \b reads too.

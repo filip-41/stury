@@ -50,20 +50,15 @@ is_word_size :: #force_inline proc "contextless" (sz: int) -> bool {
 }
 
 @(private)
-is_native_endian :: #force_inline proc "contextless" (e: runtime.Platform_Endianness) -> bool {
-	return e == .Platform || e == (.Little if ODIN_ENDIAN == .Little else .Big)
-}
-
-@(private)
 classify_scalar :: proc "contextless" (ti: ^runtime.Type_Info) -> Scalar_Kind {
 	if ti.id == typed.Raw { return .None }
 	if ti.id == time.Time { return .Other }
 	base := runtime.type_info_base(ti)
 	#partial switch info in base.variant {
-	case ^runtime.Type_Info_String:  return .String if (!info.is_cstring && info.encoding == .UTF_8) else .Other
+	case ^runtime.Type_Info_String:  return .String if typed.is_utf8_string(info) else .Other
 	case ^runtime.Type_Info_Boolean: return .Bool if base.size == 1 else .Other
 	case ^runtime.Type_Info_Integer:
-		if is_native_endian(info.endianness) {
+		if typed.is_platform_int(info) {
 			if info.signed {
 				if base.size == 4 { return .I32 }
 				if base.size == 8 { return .I64 }
@@ -72,7 +67,7 @@ classify_scalar :: proc "contextless" (ti: ^runtime.Type_Info) -> Scalar_Kind {
 			}
 		}
 		return .Other
-	case ^runtime.Type_Info_Float: return .F64 if (info.endianness == .Platform && base.size == 8) else .Other
+	case ^runtime.Type_Info_Float: return .F64 if (typed.is_platform_float(info) && base.size == 8) else .Other
 	case ^runtime.Type_Info_Enum:  return .Other
 	}
 	return .None
@@ -83,15 +78,7 @@ is_string_slice :: #force_inline proc "contextless" (ti: ^runtime.Type_Info) -> 
 	sl, ok := runtime.type_info_base(ti).variant.(^runtime.Type_Info_Slice)
 	if !ok || sl.elem.id == typed.Raw { return false }
 	sb, sok := runtime.type_info_base(sl.elem).variant.(^runtime.Type_Info_String)
-	return sok && !sb.is_cstring && sb.encoding == .UTF_8
-}
-
-@(private = "file")
-fnv1a_32 :: #force_inline proc "contextless" (s: string) -> u32 #no_bounds_check {
-	h := u32(2166136261)
-	b := raw_data(s)
-	for i in 0 ..< len(s) { h = (h ~ u32(b[i])) * 16777619 }
-	return h
+	return sok && typed.is_utf8_string(sb)
 }
 
 @(private = "file")
@@ -176,7 +163,7 @@ get_struct_plan :: proc(cx: ^Doc_Cx, ti: ^runtime.Type_Info, info: ^runtime.Type
 		mask := u32(cap_slots - 1)
 		for i in 0 ..< cap_slots { slots[i] = -1 }
 		for &fp, fi in sp.fields {
-			s := fnv1a_32(fp.name) & mask
+			s := tape.text_hash(transmute([]u8)fp.name) & mask
 			for {
 				cur := slots[s]
 				if cur < 0 { slots[s] = i32(fi); break }
@@ -196,7 +183,7 @@ get_struct_plan :: proc(cx: ^Doc_Cx, ti: ^runtime.Type_Info, info: ^runtime.Type
 
 @(private)
 plan_find_field :: #force_no_inline proc "contextless" (sp: ^Struct_Plan, name: string) -> int #no_bounds_check {
-	if .Has_Text in sp.flags && len(name) == 5 && raw_data(name)[0] == '#' && name == tape.TEXT_KEY { return int(sp.text_field) }
+	if .Has_Text in sp.flags && name == tape.TEXT_KEY { return int(sp.text_field) }
 	if len(sp.slots) == 0 {
 		n := len(name)
 		if n == 0 { return -1 }
@@ -207,7 +194,7 @@ plan_find_field :: #force_no_inline proc "contextless" (sp: ^Struct_Plan, name: 
 		return -1
 	}
 	mask := sp.mask
-	slot := fnv1a_32(name) & mask
+	slot := tape.text_hash(transmute([]u8)name) & mask
 	for {
 		idx := sp.slots[slot]
 		if idx < 0 { return -1 }
@@ -218,6 +205,7 @@ plan_find_field :: #force_no_inline proc "contextless" (sp: ^Struct_Plan, name: 
 
 @(private)
 can_be_list :: proc "contextless" (ti: ^runtime.Type_Info) -> bool {
+	// Fixed 32-node DFS stack bounds deep recursive pointer/union types without allocating.
 	work: [32]^runtime.Type_Info = ---
 	seen: [32]^runtime.Type_Info = ---
 	work[0] = ti
@@ -273,12 +261,7 @@ struct_field_name :: proc(cx: ^Doc_Cx, sp: ^Struct_Plan, info: ^runtime.Type_Inf
 	if len(parsed.head) == 0 { return info.names[idx], parsed.required, false, nil }
 	if !parsed.escaped { return parsed.head, parsed.required, false, nil }
 	buf := make([]u8, len(parsed.head), cx.tmp) or_return
-	n := 0
-	for k := 0; k < len(parsed.head); k += 1 {
-		if parsed.head[k] == '\\' && k + 1 < len(parsed.head) { k += 1 }
-		buf[n] = parsed.head[k]
-		n += 1
-	}
+	n := typed.tag_unescape(buf, parsed.head)
 	if sp.owned_names.allocator.procedure == nil { sp.owned_names.allocator = cx.tmp }
 	if _, aerr := append(&sp.owned_names, string(buf)); aerr != nil {
 		delete(buf, cx.tmp)

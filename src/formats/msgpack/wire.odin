@@ -29,7 +29,6 @@ MAX_LEVELS :: u64(max(int) / size_of(Level))
 #assert(size_of(Walk(.Msgpack, hook.No_Hooks, true, hook.NO_HOOKS_CAPS)) + WALK_LEVELS * size_of(Level) <= 32 * 1024)
 
 // Stack budget required below the caller's frame.
-READ_STACK :: 48 * 1024
 
 // Open container frame holding remaining item slots in bits 0..55 and `FLAG_OBJECT` in bit 62.
 @(private)
@@ -230,19 +229,6 @@ read_arg :: #force_inline proc "contextless" (src: []u8, i: u64, wlen: u8) -> (a
 		arg = arg << 8 | u64(src[i + 1 + k])
 	}
 	return arg, true
-}
-
-@(private)
-sign_extend :: #force_inline proc "contextless" (arg: u64, wlen: u8) -> i64 {
-	switch wlen {
-	case 1:
-		return i64(i8(arg))
-	case 2:
-		return i64(i16(arg))
-	case 4:
-		return i64(i32(arg))
-	}
-	return i64(arg)
 }
 
 @(private)

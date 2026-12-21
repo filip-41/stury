@@ -73,6 +73,7 @@ piece_state :: proc(p: ^tape.Pieces, $P: typeid) -> (s: ^P, err: runtime.Allocat
 // `p.release = release` when non-nil), validates the window bounds, and returns the offset-aligned slice `text`
 // (`tape.piece_src`) and exclusive end offset `to`.
 piece_begin :: proc(p: ^tape.Pieces, $P: typeid, release: proc(p: ^tape.Pieces), src: []u8) -> (s: ^P, text: []u8, to: u64, err: tape.Error) {
+	to = tape.piece_window(p, src) or_return
 	state, serr := piece_state(p, P)
 	if serr != nil {
 		return nil, nil, 0, serr
@@ -80,7 +81,6 @@ piece_begin :: proc(p: ^tape.Pieces, $P: typeid, release: proc(p: ^tape.Pieces),
 	if release != nil {
 		p.release = release
 	}
-	to = tape.piece_window(p, src) or_return
 	return state, tape.piece_src(src, p.from), to, nil
 }
 
@@ -142,7 +142,9 @@ piece_path :: proc(p: ^tape.Pieces, src: []u8, f: ^tape.Format) -> runtime.Alloc
 	}
 
 	lists := piece_lists(p)
-	if s.steps_buf.allocator.procedure == nil {
+	if s.steps_buf.allocator != lists {
+		delete(s.steps_buf)
+		s.steps_buf = {}
 		s.steps_buf.allocator = lists
 	}
 
@@ -201,77 +203,69 @@ piece_path :: proc(p: ^tape.Pieces, src: []u8, f: ^tape.Format) -> runtime.Alloc
 	if n_opened <= len(places_buf) {
 		places = places_buf[:n_opened]
 	} else {
-		perr: runtime.Allocator_Error
-		places, perr = make([][2]int, n_opened, lists)
-		took(perr, raw_data(places), n_opened) or_return
+		if n_opened > max(int) / size_of([2]int) {
+			return .Out_Of_Memory
+		}
+		bytes := n_opened * size_of([2]int)
+		raw, perr := runtime.mem_alloc_non_zeroed(bytes, align_of([2]int), lists)
+		took(perr, raw_data(raw), bytes) or_return
+		places = ([^][2]int)(raw_data(raw))[:n_opened]
 	}
 	defer if n_opened > len(places_buf) {
-		delete(places, lists)
+		runtime.mem_free_with_size(raw_data(places), n_opened * size_of([2]int), lists)
 	}
 
-	// In-place append: keep cached prefix `[0:prefix]` in `s.names` and decode only new keys after it.
+	names: [dynamic]u8
+	dst: ^[dynamic]u8
+	committed := false
 	if can_reuse {
 		if est_bytes > cap(s.names) {
 			non_zero_reserve(&s.names, est_bytes) or_return
 		}
 		(^runtime.Raw_Dynamic_Array)(&s.names).len = prefix
-		committed := false
-		defer if !committed {
+		dst = &s.names
+	} else {
+		names.allocator = lists
+		if est_bytes > 0 {
+			non_zero_reserve(&names, est_bytes) or_return
+		}
+		dst = &names
+	}
+	defer if !committed {
+		if can_reuse {
 			(^runtime.Raw_Dynamic_Array)(&s.names).len = prefix
+		} else {
+			delete(names)
 		}
-		for &lv, i in opened {
-			if !lv.object || lv.key.kind == .End {
-				continue
-			}
-			if lv.name >= 0 {
-				places[i] = {lv.name, int(lv.name_n)}
-			} else {
-				at, kn := piece_decode_key(&s.names, f, src, lv.key) or_return
-				places[i] = {at, kn}
-			}
-		}
-		piece_fill_steps(&s.steps_buf, opened, s.names[:], places) or_return
-		for &lv, i in opened {
-			if lv.object && lv.key.kind != .End && lv.name < 0 {
-				lv.name, lv.name_n = places[i][0], u32(places[i][1])
-			}
-		}
-		committed = true
-		p.open = s.steps_buf[:]
-		return nil
-	}
-
-	// Cold / compacting path: build a fresh `names` buffer on `lists` and swap on success.
-	names: [dynamic]u8
-	names.allocator = lists
-	if est_bytes > 0 {
-		non_zero_reserve(&names, est_bytes) or_return
-	}
-	placed := false
-	defer if !placed {
-		delete(names)
 	}
 	for &lv, i in opened {
 		if !lv.object || lv.key.kind == .End {
 			continue
 		}
 		if lv.name >= 0 {
-			at := len(names)
-			append(&names, ..s.names[lv.name:][:lv.name_n]) or_return
-			places[i] = {at, len(names) - at}
+			if can_reuse {
+				places[i] = {lv.name, int(lv.name_n)}
+			} else {
+				at := len(dst^)
+				append(dst, ..s.names[lv.name:][:lv.name_n]) or_return
+				places[i] = {at, len(dst^) - at}
+			}
 		} else {
-			at, kn := piece_decode_key(&names, f, src, lv.key) or_return
+			at, kn := piece_decode_key(dst, f, src, lv.key) or_return
 			places[i] = {at, kn}
 		}
 	}
-	piece_fill_steps(&s.steps_buf, opened, names[:], places) or_return
+	piece_fill_steps(&s.steps_buf, opened, dst[:], places) or_return
 	for &lv, i in opened {
-		if lv.object && lv.key.kind != .End {
+		if lv.object && lv.key.kind != .End && (!can_reuse || lv.name < 0) {
 			lv.name, lv.name_n = places[i][0], u32(places[i][1])
 		}
 	}
-	delete(s.names)
-	s.names, placed = names, true
+	if !can_reuse {
+		delete(s.names)
+		s.names = names
+	}
+	committed = true
 	p.open = s.steps_buf[:]
 	return nil
 }
@@ -285,7 +279,8 @@ piece_decode_key :: proc(dst: ^[dynamic]u8, f: ^tape.Format, src: []u8, key: tap
 	kn := int(key.n)
 	raw := (^runtime.Raw_Dynamic_Array)(dst)
 	// Fast path: plain undecoded `.String`/`.Plain` keys never invoke `f.decode` (see `tape.text_of`).
-	if u8(key.kind) - u8(tape.Kind.String) <= 1 && key.spelling & tape.SPELLING_DECODE == 0 {
+	key := key
+	if tape.plain_key_fail(&key) == 0 {
 		if kn == 0 {
 			return at, 0, nil
 		}
@@ -300,7 +295,7 @@ piece_decode_key :: proc(dst: ^[dynamic]u8, f: ^tape.Format, src: []u8, key: tap
 		return at, kn, nil
 	}
 	room := max(tape.text_room(f, src, key), kn)
-	if room < 0 || room > max(int) - at {
+	if room > max(int) - at {
 		return 0, 0, .Out_Of_Memory
 	}
 	if room == 0 {

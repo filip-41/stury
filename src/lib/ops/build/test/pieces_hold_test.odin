@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -122,16 +123,87 @@ stream_walk :: proc(
 		return 0, nil, false
 	}
 
+	fail_walk :: proc(p: ^tape.Pieces, res: hook.Walk_Result) -> (u64, tape.Error, bool) {
+		p.more, p.open = false, nil
+		at, err, _ := hook.walk_error(res, &MOCK_RULES)
+		return at, err, false
+	}
+
+	fault_at :: proc(p: ^tape.Pieces, at: u64, kind: tape.Fault_Kind) -> (u64, tape.Error, bool) {
+		p.more, p.open = false, nil
+		return at, tape.Fault{at = at, rules = &MOCK_RULES, kind = kind}, false
+	}
+
+	close_container :: proc(p: ^tape.Pieces, s: ^Stream_Piece, h: ^H, regs: ^hook.Regs, ctx: ^runtime.Context, $on: proc "contextless" (h: ^H, regs: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (u64, tape.Error, bool, bool) {
+		close_lo := s.pos
+		s.pos += 1
+		pop(&s.containers)
+		if ok, res := stream_emit(s, h, regs, ctx, {lo = close_lo, n = 1, kind = .End, role = .Value}, on); !ok {
+			at, err, tol := fail_walk(p, res)
+			return at, err, tol, false
+		}
+		stream_after_value(s)
+		return 0, nil, false, true
+	}
+
+	open_container :: proc(p: ^tape.Pieces, s: ^Stream_Piece, h: ^H, regs: ^hook.Regs, ctx: ^runtime.Context, kind: tape.Kind, exp: Stream_Expect, $on: proc "contextless" (h: ^H, regs: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (u64, tape.Error, bool, bool) {
+		if _, aerr := append(&s.containers, kind); aerr != nil {
+			p.more, p.open = false, nil
+			return s.pos, aerr, false, false
+		}
+		open_lo := s.pos
+		s.pos += 1
+		s.expect = exp
+		if ok, res := stream_emit(s, h, regs, ctx, {lo = open_lo, n = 1, kind = kind, role = .Value}, on); !ok {
+			at, err, tol := fail_walk(p, res)
+			return at, err, tol, false
+		}
+		return 0, nil, false, true
+	}
+
+	scan_quoted :: proc(p: ^tape.Pieces, s: ^Stream_Piece, regs: ^hook.Regs, text: []u8, to: u64, more: bool, role: tape.Role, format: ^tape.Format) -> (tape.Token, u64, tape.Error, bool, bool) {
+		q := s.pos + 1
+		for q < to && text[q] != '"' {
+			q += 1
+		}
+		if q >= to {
+			if more {
+				at, err, tol := need_more(p, s, regs, text, to, format)
+				return {}, at, err, tol, false
+			}
+			at, err, tol := fault_at(p, to, .Truncated)
+			return {}, at, err, tol, false
+		}
+		tok := tape.Token{lo = s.pos + 1, n = u32(q - (s.pos + 1)), kind = .String, role = role, spelling = tape.SPELLING_QUOTED}
+		s.pos = q + 1
+		return tok, 0, nil, false, true
+	}
+
+	match_lit :: proc(p: ^tape.Pieces, s: ^Stream_Piece, regs: ^hook.Regs, text: []u8, to: u64, more: bool, lit: string, kind: tape.Kind, format: ^tape.Format) -> (tape.Token, u64, tape.Error, bool, bool) {
+		n := u64(len(lit))
+		if s.pos + n > to {
+			if more {
+				at, err, tol := need_more(p, s, regs, text, to, format)
+				return {}, at, err, tol, false
+			}
+			at, err, tol := fault_at(p, s.pos, .Bad_Char)
+			return {}, at, err, tol, false
+		}
+		if string(text[s.pos:s.pos + n]) != lit {
+			at, err, tol := fault_at(p, s.pos, .Bad_Char)
+			return {}, at, err, tol, false
+		}
+		tok := tape.Token{lo = s.pos, n = u32(n), kind = kind, role = .Value}
+		s.pos += n
+		stream_after_value(s)
+		return tok, 0, nil, false, true
+	}
+
 	for {
 		// Skip whitespace and optional facts (`/*...*/`, `@tag`, `!foot!`, `//inline\n`).
 		for {
-			for s.pos < to {
-				c := text[s.pos]
-				if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-					s.pos += 1
-				} else {
-					break
-				}
+			for s.pos < to && kernel.is_ws(text[s.pos]) {
+				s.pos += 1
 			}
 			if s.pos >= to {
 				break
@@ -139,11 +211,8 @@ stream_walk :: proc(
 			c := text[s.pos]
 			if c == '/' {
 				if s.pos + 1 >= to {
-					if more {
-						return need_more(p, s, regs, text, to, format)
-					}
-					p.more, p.open = false, nil
-					return s.pos, tape.Fault{at = s.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
+					if more { return need_more(p, s, regs, text, to, format) }
+					return fault_at(p, s.pos, .Bad_Char)
 				}
 				if text[s.pos + 1] == '*' {
 					q := s.pos + 2
@@ -151,18 +220,13 @@ stream_walk :: proc(
 						q += 1
 					}
 					if q + 1 >= to {
-						if more {
-							return need_more(p, s, regs, text, to, format)
-						}
-						p.more, p.open = false, nil
-						return to, tape.Fault{at = to, rules = &MOCK_RULES, kind = .Truncated}, false
+						if more { return need_more(p, s, regs, text, to, format) }
+						return fault_at(p, to, .Truncated)
 					}
 					tok := tape.Token{lo = s.pos + 2, n = u32(q - (s.pos + 2)), kind = .Plain, role = .Comment}
 					s.pos = q + 2
 					if ok, res := stream_emit(s, h, regs, ctx, tok, on); !ok {
-						p.more, p.open = false, nil
-						at, err, _ := hook.walk_error(res, &MOCK_RULES)
-						return at, err, false
+						return fail_walk(p, res)
 					}
 					continue
 				}
@@ -177,9 +241,7 @@ stream_walk :: proc(
 					tok := tape.Token{lo = s.pos + 2, n = u32(q - (s.pos + 2)), kind = .Plain, role = .Comment_Inline}
 					s.pos = q + 1 if q < to else q
 					if ok, res := stream_emit(s, h, regs, ctx, tok, on); !ok {
-						p.more, p.open = false, nil
-						at, err, _ := hook.walk_error(res, &MOCK_RULES)
-						return at, err, false
+						return fail_walk(p, res)
 					}
 					continue
 				}
@@ -195,9 +257,7 @@ stream_walk :: proc(
 				tok := tape.Token{lo = s.pos + 1, n = u32(q - (s.pos + 1)), kind = .Plain, role = .Tag}
 				s.pos = q
 				if ok, res := stream_emit(s, h, regs, ctx, tok, on); !ok {
-					p.more, p.open = false, nil
-					at, err, _ := hook.walk_error(res, &MOCK_RULES)
-					return at, err, false
+					return fail_walk(p, res)
 				}
 				continue
 			}
@@ -207,18 +267,13 @@ stream_walk :: proc(
 					q += 1
 				}
 				if q >= to {
-					if more {
-						return need_more(p, s, regs, text, to, format)
-					}
-					p.more, p.open = false, nil
-					return to, tape.Fault{at = to, rules = &MOCK_RULES, kind = .Truncated}, false
+					if more { return need_more(p, s, regs, text, to, format) }
+					return fault_at(p, to, .Truncated)
 				}
 				tok := tape.Token{lo = s.pos + 1, n = u32(q - (s.pos + 1)), kind = .Plain, role = .Comment_Foot}
 				s.pos = q + 1
 				if ok, res := stream_emit(s, h, regs, ctx, tok, on); !ok {
-					p.more, p.open = false, nil
-					at, err, _ := hook.walk_error(res, &MOCK_RULES)
-					return at, err, false
+					return fail_walk(p, res)
 				}
 				continue
 			}
@@ -227,8 +282,7 @@ stream_walk :: proc(
 
 		if s.expect == .Done {
 			if s.pos < to {
-				p.more, p.open = false, nil
-				return s.pos, tape.Fault{at = s.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
+				return fault_at(p, s.pos, .Bad_Char)
 			}
 			if more {
 				return need_more(p, s, regs, text, to, format)
@@ -238,56 +292,35 @@ stream_walk :: proc(
 		}
 
 		if s.pos >= to {
-			if more {
-				return need_more(p, s, regs, text, to, format)
-			}
-			p.more, p.open = false, nil
-			return to, tape.Fault{at = to, rules = &MOCK_RULES, kind = .Truncated}, false
+			if more { return need_more(p, s, regs, text, to, format) }
+			return fault_at(p, to, .Truncated)
 		}
 
 		c := text[s.pos]
 		switch s.expect {
 		case .Key_Or_End:
 			if c == '}' {
-				close_lo := s.pos
-				s.pos += 1
-				pop(&s.containers)
-				if ok, res := stream_emit(s, h, regs, ctx, {lo = close_lo, n = 1, kind = .End, role = .Value}, on); !ok {
-					p.more, p.open = false, nil
-					at, err, _ := hook.walk_error(res, &MOCK_RULES)
-					return at, err, false
+				at, err, tol, ok := close_container(p, s, h, regs, ctx, on)
+				if !ok {
+					return at, err, tol
 				}
-				stream_after_value(s)
 				continue
 			}
 			if c != '"' {
-				p.more, p.open = false, nil
-				return s.pos, tape.Fault{at = s.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
+				return fault_at(p, s.pos, .Bad_Char)
 			}
-			q := s.pos + 1
-			for q < to && text[q] != '"' {
-				q += 1
+			tok, at, err, tol, ok := scan_quoted(p, s, regs, text, to, more, .Key, format)
+			if !ok {
+				return at, err, tol
 			}
-			if q >= to {
-				if more {
-					return need_more(p, s, regs, text, to, format)
-				}
-				p.more, p.open = false, nil
-				return to, tape.Fault{at = to, rules = &MOCK_RULES, kind = .Truncated}, false
-			}
-			tok := tape.Token{lo = s.pos + 1, n = u32(q - (s.pos + 1)), kind = .String, role = .Key, spelling = tape.SPELLING_QUOTED}
-			s.pos = q + 1
 			s.expect = .Colon
-			if ok, res := stream_emit(s, h, regs, ctx, tok, on); !ok {
-				p.more, p.open = false, nil
-				at, err, _ := hook.walk_error(res, &MOCK_RULES)
-				return at, err, false
+			if ok2, res := stream_emit(s, h, regs, ctx, tok, on); !ok2 {
+				return fail_walk(p, res)
 			}
 
 		case .Colon:
 			if c != ':' {
-				p.more, p.open = false, nil
-				return s.pos, tape.Fault{at = s.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
+				return fault_at(p, s.pos, .Bad_Char)
 			}
 			s.pos += 1
 			s.expect = .Value
@@ -297,31 +330,18 @@ stream_walk :: proc(
 				s.pos += 1
 				s.expect = .Key_Or_End
 			} else if c == '}' {
-				close_lo := s.pos
-				s.pos += 1
-				pop(&s.containers)
-				if ok, res := stream_emit(s, h, regs, ctx, {lo = close_lo, n = 1, kind = .End, role = .Value}, on); !ok {
-					p.more, p.open = false, nil
-					at, err, _ := hook.walk_error(res, &MOCK_RULES)
-					return at, err, false
+				if at, err, tol, ok := close_container(p, s, h, regs, ctx, on); !ok {
+					return at, err, tol
 				}
-				stream_after_value(s)
 			} else {
-				p.more, p.open = false, nil
-				return s.pos, tape.Fault{at = s.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
+				return fault_at(p, s.pos, .Bad_Char)
 			}
 
 		case .Arr_First_Or_End:
 			if c == ']' {
-				close_lo := s.pos
-				s.pos += 1
-				pop(&s.containers)
-				if ok, res := stream_emit(s, h, regs, ctx, {lo = close_lo, n = 1, kind = .End, role = .Value}, on); !ok {
-					p.more, p.open = false, nil
-					at, err, _ := hook.walk_error(res, &MOCK_RULES)
-					return at, err, false
+				if at, err, tol, ok := close_container(p, s, h, regs, ctx, on); !ok {
+					return at, err, tol
 				}
-				stream_after_value(s)
 			} else {
 				s.expect = .Value
 			}
@@ -331,67 +351,31 @@ stream_walk :: proc(
 				s.pos += 1
 				s.expect = .Value
 			} else if c == ']' {
-				close_lo := s.pos
-				s.pos += 1
-				pop(&s.containers)
-				if ok, res := stream_emit(s, h, regs, ctx, {lo = close_lo, n = 1, kind = .End, role = .Value}, on); !ok {
-					p.more, p.open = false, nil
-					at, err, _ := hook.walk_error(res, &MOCK_RULES)
-					return at, err, false
+				if at, err, tol, ok := close_container(p, s, h, regs, ctx, on); !ok {
+					return at, err, tol
 				}
-				stream_after_value(s)
 			} else {
-				p.more, p.open = false, nil
-				return s.pos, tape.Fault{at = s.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
+				return fault_at(p, s.pos, .Bad_Char)
 			}
 
 		case .Value:
 			switch c {
 			case '{':
-				if _, aerr := append(&s.containers, tape.Kind.Object); aerr != nil {
-					p.more, p.open = false, nil
-					return s.pos, aerr, false
-				}
-				open_lo := s.pos
-				s.pos += 1
-				s.expect = .Key_Or_End
-				if ok, res := stream_emit(s, h, regs, ctx, {lo = open_lo, n = 1, kind = .Object, role = .Value}, on); !ok {
-					p.more, p.open = false, nil
-					at, err, _ := hook.walk_error(res, &MOCK_RULES)
-					return at, err, false
+				if at, err, tol, ok := open_container(p, s, h, regs, ctx, .Object, .Key_Or_End, on); !ok {
+					return at, err, tol
 				}
 			case '[':
-				if _, aerr := append(&s.containers, tape.Kind.Array); aerr != nil {
-					p.more, p.open = false, nil
-					return s.pos, aerr, false
-				}
-				open_lo := s.pos
-				s.pos += 1
-				s.expect = .Arr_First_Or_End
-				if ok, res := stream_emit(s, h, regs, ctx, {lo = open_lo, n = 1, kind = .Array, role = .Value}, on); !ok {
-					p.more, p.open = false, nil
-					at, err, _ := hook.walk_error(res, &MOCK_RULES)
-					return at, err, false
+				if at, err, tol, ok := open_container(p, s, h, regs, ctx, .Array, .Arr_First_Or_End, on); !ok {
+					return at, err, tol
 				}
 			case '"':
-				q := s.pos + 1
-				for q < to && text[q] != '"' {
-					q += 1
+				tok, at, err, tol, ok := scan_quoted(p, s, regs, text, to, more, .Value, format)
+				if !ok {
+					return at, err, tol
 				}
-				if q >= to {
-					if more {
-						return need_more(p, s, regs, text, to, format)
-					}
-					p.more, p.open = false, nil
-					return to, tape.Fault{at = to, rules = &MOCK_RULES, kind = .Truncated}, false
-				}
-				tok := tape.Token{lo = s.pos + 1, n = u32(q - (s.pos + 1)), kind = .String, role = .Value, spelling = tape.SPELLING_QUOTED}
-				s.pos = q + 1
 				stream_after_value(s)
-				if ok, res := stream_emit(s, h, regs, ctx, tok, on); !ok {
-					p.more, p.open = false, nil
-					at, err, _ := hook.walk_error(res, &MOCK_RULES)
-					return at, err, false
+				if ok2, res := stream_emit(s, h, regs, ctx, tok, on); !ok2 {
+					return fail_walk(p, res)
 				}
 			case '~':
 				// Synthetic 0-byte unquoted string (exercises `t.n == 0 && tail == 0` in `hold.odin`).
@@ -399,69 +383,17 @@ stream_walk :: proc(
 				s.pos += 1
 				stream_after_value(s)
 				if ok, res := stream_emit(s, h, regs, ctx, tok, on); !ok {
-					p.more, p.open = false, nil
-					at, err, _ := hook.walk_error(res, &MOCK_RULES)
-					return at, err, false
+					return fail_walk(p, res)
 				}
-			case 't':
-				if s.pos + 4 > to {
-					if more {
-						return need_more(p, s, regs, text, to, format)
-					}
-					p.more, p.open = false, nil
-					return s.pos, tape.Fault{at = s.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
+			case 't', 'f', 'n':
+				lit := "true" if c == 't' else ("false" if c == 'f' else "null")
+				kind := tape.Kind.True if c == 't' else (.False if c == 'f' else .Null)
+				tok, at, err, tol, ok := match_lit(p, s, regs, text, to, more, lit, kind, format)
+				if !ok {
+					return at, err, tol
 				}
-				if string(text[s.pos:s.pos + 4]) != "true" {
-					p.more, p.open = false, nil
-					return s.pos, tape.Fault{at = s.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
-				}
-				tok := tape.Token{lo = s.pos, n = 4, kind = .True, role = .Value}
-				s.pos += 4
-				stream_after_value(s)
-				if ok, res := stream_emit(s, h, regs, ctx, tok, on); !ok {
-					p.more, p.open = false, nil
-					at, err, _ := hook.walk_error(res, &MOCK_RULES)
-					return at, err, false
-				}
-			case 'f':
-				if s.pos + 5 > to {
-					if more {
-						return need_more(p, s, regs, text, to, format)
-					}
-					p.more, p.open = false, nil
-					return s.pos, tape.Fault{at = s.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
-				}
-				if string(text[s.pos:s.pos + 5]) != "false" {
-					p.more, p.open = false, nil
-					return s.pos, tape.Fault{at = s.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
-				}
-				tok := tape.Token{lo = s.pos, n = 5, kind = .False, role = .Value}
-				s.pos += 5
-				stream_after_value(s)
-				if ok, res := stream_emit(s, h, regs, ctx, tok, on); !ok {
-					p.more, p.open = false, nil
-					at, err, _ := hook.walk_error(res, &MOCK_RULES)
-					return at, err, false
-				}
-			case 'n':
-				if s.pos + 4 > to {
-					if more {
-						return need_more(p, s, regs, text, to, format)
-					}
-					p.more, p.open = false, nil
-					return s.pos, tape.Fault{at = s.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
-				}
-				if string(text[s.pos:s.pos + 4]) != "null" {
-					p.more, p.open = false, nil
-					return s.pos, tape.Fault{at = s.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
-				}
-				tok := tape.Token{lo = s.pos, n = 4, kind = .Null, role = .Value}
-				s.pos += 4
-				stream_after_value(s)
-				if ok, res := stream_emit(s, h, regs, ctx, tok, on); !ok {
-					p.more, p.open = false, nil
-					at, err, _ := hook.walk_error(res, &MOCK_RULES)
-					return at, err, false
+				if ok2, res := stream_emit(s, h, regs, ctx, tok, on); !ok2 {
+					return fail_walk(p, res)
 				}
 			case '-', '0' ..= '9':
 				q := s.pos
@@ -476,20 +408,16 @@ stream_walk :: proc(
 					return need_more(p, s, regs, text, to, format)
 				}
 				if q == digits {
-					p.more, p.open = false, nil
-					return s.pos, tape.Fault{at = s.pos, rules = &MOCK_RULES, kind = .Bad_Number}, false
+					return fault_at(p, s.pos, .Bad_Number)
 				}
 				tok := tape.Token{lo = s.pos, n = u32(q - s.pos), kind = .Number, role = .Value}
 				s.pos = q
 				stream_after_value(s)
 				if ok, res := stream_emit(s, h, regs, ctx, tok, on); !ok {
-					p.more, p.open = false, nil
-					at, err, _ := hook.walk_error(res, &MOCK_RULES)
-					return at, err, false
+					return fail_walk(p, res)
 				}
 			case:
-				p.more, p.open = false, nil
-				return s.pos, tape.Fault{at = s.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
+				return fault_at(p, s.pos, .Bad_Char)
 			}
 
 		case .Done:
@@ -699,6 +627,30 @@ piece_build_streaming_so_far_and_errors :: proc(t: ^testing.T) {
 	d_oom, err_oom := build.read_build_pieces(full, &MOCK_FMT, &MOCK_RULES, {pieces = &p_oom}, mem.nil_allocator(), Stream_Piece, stream_walk_build, build.builder_finish_dups)
 	tape.destroy(&d_oom)
 	testing.expect_value(t, err_oom, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
+
+	// 6. C1: `builder_so_far` must not double-free `nodes`/`counts` when `resolve_wide_tags` fails.
+	wtag_walk :: proc(src: []u8, opts: tape.Options, h: ^build.Builder, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
+		_ = src
+		p := opts.pieces
+		regs^, _ = build.builder_hook_facts(h, regs^, {lo = 0, n = 11, kind = .Number, role = .Tag_Number})
+		regs^, _ = build.builder_hook_facts(h, regs^, {lo = 11, n = 1, kind = .Number, role = .Value})
+		p.more, p.at = true, 12
+		return 0, nil, false
+	}
+	wfail := testkit.Failing{backing = context.allocator, fail_at = 4, sticky = true}
+	p_wt := tape.Pieces{so_far = true}
+	defer tape.destroy(&p_wt)
+	wt_doc, wt_err := build.read_build_pieces(transmute([]u8)string("#42949672961"), &MOCK_FMT, &MOCK_RULES, {pieces = &p_wt}, testkit.failing_allocator(&wfail), Stream_Piece, wtag_walk)
+	tape.destroy(&wt_doc)
+	testing.expect(t, wt_err == runtime.Allocator_Error.Out_Of_Memory)
+
+	// 7. C2: `read_build_pieces` forwards `opts.seed` to `builder_end` for `.Refuse` partial duplicate check.
+	seed_src := transmute([]u8)string(`{"a":1,"a":2,?}`)
+	p_sd := tape.Pieces{last = true}
+	defer tape.destroy(&p_sd)
+	_, sd_err := build.read_build_pieces(seed_src, &MOCK_FMT, &MOCK_RULES, {pieces = &p_sd, dups = .Refuse, seed = 0x1234}, context.allocator, Stream_Piece, stream_walk_build, build.builder_finish_dups)
+	_, whole_sd_err := mock_build_doc(string(seed_src), {dups = .Refuse, seed = 0x1234})
+	testing.expect_value(t, sd_err, whole_sd_err)
 }
 
 // `read_scan_pieces` + `hold.odin`: streaming `.Held` spans with scrubbed old windows, quoted key `bounds`,
@@ -755,28 +707,18 @@ piece_scan_hold_spans_and_so_far :: proc(t: ^testing.T) {
 	testing.expect(t, .Held in final_doc.flags && .Owns_Src in final_doc.flags)
 	testing.expect(t, final_doc.ext != nil && len(final_doc.ext.held) > 0)
 
-	// Verify kept answers read back exact bytes from `.Held` even though all window buffers were scrubbed!
-	r := tape.Reader{&final_doc, nil}
-	buf: [64]u8
-	n0, pr0, ok0 := tape.answer(r, 0, 0)
-	testing.expect(t, ok0 && pr0 == .Found)
-	s0, sok0 := tape.node_text(&final_doc, n0, buf[:])
-	testing.expect(t, sok0 && s0 == "hello")
-
-	// Empty unquoted tokens `~` held cleanly.
-	n10, pr10, ok10 := tape.answer(r, 1, 0)
-	n11, pr11, ok11 := tape.answer(r, 1, 1)
-	testing.expect(t, ok10 && pr10 == .Found && ok11 && pr11 == .Found)
-	s10, sok10 := tape.node_text(&final_doc, n10, buf[:])
-	s11, sok11 := tape.node_text(&final_doc, n11, buf[:])
-	testing.expect(t, sok10 && s10 == "" && sok11 && s11 == "")
-
-	// Path 2 (`All{limit = 1}`) kept `"10"` only.
-	n20, pr20, ok20 := tape.answer(r, 2, 0)
-	_, _, more2 := tape.answer(r, 2, 1)
-	testing.expect(t, ok20 && pr20 == .Found && !more2)
-	s20, sok20 := tape.node_text(&final_doc, n20, buf[:])
-	testing.expect(t, sok20 && s20 == "10")
+	expect_answer_text :: proc(t: ^testing.T, doc: ^tape.Document, path, idx: int, want: string) {
+		n, pr, ok := tape.answer({doc, nil}, path, idx)
+		buf: [64]u8
+		s, sok := tape.node_text(doc, n, buf[:])
+		testing.expect(t, ok && pr == .Found && sok && s == want)
+	}
+	expect_answer_text(t, &final_doc, 0, 0, "hello")
+	expect_answer_text(t, &final_doc, 1, 0, "")
+	expect_answer_text(t, &final_doc, 1, 1, "")
+	expect_answer_text(t, &final_doc, 2, 0, "10")
+	_, _, more2 := tape.answer({&final_doc, nil}, 2, 1)
+	testing.expect(t, !more2)
 
 	// Facts were held too (check `span_bytes` of every retained fact matches `full`).
 	testing.expect(t, len(final_doc.facts) > 0)
@@ -807,19 +749,16 @@ piece_scan_hold_spans_and_so_far :: proc(t: ^testing.T) {
 
 	// Mid-stream error & `nil_allocator` OOM.
 	bad := transmute([]u8)string(`{"a":1,"b":?}`)
-	p_bad: tape.Pieces
+	p_bad, p_oom: tape.Pieces
 	defer tape.destroy(&p_bad)
+	defer tape.destroy(&p_oom)
 	_, eb1 := build.read_scan_pieces(bad[:7], &dm, &MOCK_NO_REWALK_FMT, {}, {pieces = &p_bad}, context.allocator, Stream_Piece, stream_walk_scan)
-	testing.expect_value(t, eb1, nil)
-	p_bad.from = p_bad.keep
-	p_bad.last = true
+	p_bad.from, p_bad.last = p_bad.keep, true
 	db, eb2 := build.read_scan_pieces(bad[p_bad.from:], &dm, &MOCK_NO_REWALK_FMT, {}, {pieces = &p_bad}, context.allocator, Stream_Piece, stream_walk_scan)
 	tape.destroy(&db)
 	_, bad_is_fault := eb2.(tape.Fault)
-	testing.expect(t, bad_is_fault && !p_bad.more)
-
-	p_oom := tape.Pieces{last = true}
-	defer tape.destroy(&p_oom)
+	testing.expect(t, eb1 == nil && bad_is_fault && !p_bad.more)
+	p_oom.last = true
 	d_oom, e_oom := build.read_scan_pieces(full, &dm, &MOCK_NO_REWALK_FMT, {}, {pieces = &p_oom}, mem.nil_allocator(), Stream_Piece, stream_walk_scan)
 	tape.destroy(&d_oom)
 	testing.expect_value(t, e_oom, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
@@ -835,16 +774,13 @@ piece_scan_hold_drop_whole_and_head :: proc(t: ^testing.T) {
 	// non-rewalk format so earlier dropped elements trigger multiple `hold_drop` compactions + `shrink`.
 	sb: strings.Builder
 	defer strings.builder_destroy(&sb)
+	fill_buf: [1024]u8
 	strings.write_byte(&sb, '[')
 	for i in 0 ..< 10 {
-		if i > 0 {
-			strings.write_byte(&sb, ',')
-		}
+		if i > 0 { strings.write_byte(&sb, ',') }
 		strings.write_byte(&sb, '"')
-		ch := u8('A' + i)
-		for _ in 0 ..< 1024 {
-			strings.write_byte(&sb, ch)
-		}
+		mem.set(raw_data(fill_buf[:]), 'A' + u8(i), len(fill_buf))
+		strings.write_bytes(&sb, fill_buf[:])
 		strings.write_byte(&sb, '"')
 	}
 	strings.write_byte(&sb, ']')
@@ -994,4 +930,68 @@ piece_scan_hold_drop_whole_and_head :: proc(t: ^testing.T) {
 	tape.destroy(&d_mb)
 	exc, is_exc := e_mb.(tape.Exceeded)
 	testing.expect(t, is_exc && exc.kind == .Memory)
+
+	// 5. B1 (G135-F01): gapped non-scattered window 0 then `h.scattered = true` in window 1 reads exact offset.
+	mix_walk :: proc(src: []u8, opts: tape.Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		p := opts.pieces
+		s, text, to, berr := hook.piece_begin(p, Stream_Piece, hook.piece_release, src)
+		if berr != nil { return 0, berr, false }
+		if !s.started {
+			s.started = true
+			if !hook.levels_grow(h, 4, regs, 0) { return 0, runtime.Allocator_Error.Out_Of_Memory, false }
+			regs^, _ = build.scanner_hook(h, regs^, {lo = 0, n = 0, kind = .Array, role = .Value})
+			regs^, _ = build.scanner_hook(h, regs^, {lo = 1, n = 2, kind = .String, role = .Value})
+			regs^, _ = build.scanner_hook(h, regs^, {lo = 6, n = 2, kind = .String, role = .Value})
+			s.regs, p.more, p.at, p.keep = regs^, true, 8, 8
+			return 0, nil, false
+		}
+		h.scattered = true
+		regs^, _ = build.scanner_hook(h, regs^, {lo = 12, n = 2, kind = .String, role = .Value})
+		regs^, _ = build.scanner_hook(h, regs^, {lo = u64(len(text)), n = 0, kind = .End, role = .Value})
+		p.more, p.open = false, nil
+		return to, nil, false
+	}
+	mix_src := transmute([]u8)string("[aaXXXbbYYYYzz]")
+	p_mix := tape.Pieces{}
+	defer tape.destroy(&p_mix)
+	_, em0 := build.read_scan_pieces(mix_src[:8], &dm_last, &MOCK_NO_REWALK_FMT, {}, {pieces = &p_mix}, context.allocator, Stream_Piece, mix_walk)
+	p_mix.from, p_mix.last = p_mix.keep, true
+	d_mix, em1 := build.read_scan_pieces(mix_src[p_mix.from:], &dm_last, &MOCK_NO_REWALK_FMT, {}, {pieces = &p_mix}, context.allocator, Stream_Piece, mix_walk)
+	defer tape.destroy(&d_mix)
+	mn, mp, mok := tape.answer({&d_mix, nil}, 0, 0)
+	mbuf: [8]u8
+	ms, msok := tape.node_text(&d_mix, mn, mbuf[:])
+	testing.expect(t, em0 == nil && em1 == nil && mok && mp == .Found && msok && ms == "zz")
+
+	// 6. B2 (G135-F02): `hold_drop` works with `bounds == nil` and never passes nil `src` to `bounds`.
+	nil_bounds_fmt := MOCK_NO_REWALK_FMT
+	nil_bounds_fmt.bounds = nil
+	strict_bounds_fmt := MOCK_NO_REWALK_FMT
+	strict_bounds_fmt.bounds = proc "contextless" (src: []u8, _: tape.Token) -> (u8, u8) { if raw_data(src) == nil { runtime.trap() }; return 0, 0 }
+	for fm in ([2]^tape.Format{&nil_bounds_fmt, &strict_bounds_fmt}) {
+		p_b2 := tape.Pieces{last = true}
+		defer tape.destroy(&p_b2)
+		d_b2, e_b2 := build.read_scan_pieces(big_src, &dm_last, fm, {}, {pieces = &p_b2}, context.allocator, Stream_Piece, stream_walk_scan)
+		defer tape.destroy(&d_b2)
+		testing.expect_value(t, e_b2, nil)
+	}
+
+	// 7. B3: `hold_push_span` allocates `h.bytes` before `h.held`, leaving no dangling span on OOM.
+	held_track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&held_track, context.allocator)
+	defer mem.tracking_allocator_destroy(&held_track)
+	b3_ctx := &held_track
+	old_up := context.user_ptr
+	context.user_ptr = b3_ctx
+	defer { context.user_ptr = old_up }
+	b3_walk :: proc(src: []u8, opts: tape.Options, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		h.held.allocator = mem.tracking_allocator((^mem.Tracking_Allocator)(ctx.user_ptr))
+		h.bytes.allocator = mem.nil_allocator()
+		return stream_walk(src, opts, h, regs, a, ctx, build.scanner_hook, &MOCK_NO_REWALK_FMT)
+	}
+	p_b3 := tape.Pieces{last = true}
+	defer tape.destroy(&p_b3)
+	d_b3, e_b3 := build.read_scan_pieces(scat_src, &dm_x, &MOCK_NO_REWALK_FMT, {}, {pieces = &p_b3}, context.allocator, Stream_Piece, b3_walk)
+	tape.destroy(&d_b3)
+	testing.expect(t, e_b3 == runtime.Allocator_Error.Out_Of_Memory && held_track.total_allocation_count == 0)
 }

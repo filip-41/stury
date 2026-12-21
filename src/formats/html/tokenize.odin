@@ -315,6 +315,14 @@ STOP_PI := kernel.Nibble_Table {
 
 when !kernel.NO_SIMD {
 	@(private, require_results, enable_target_feature = STATE_FEATURES)
+	stop_mask16 :: #force_inline proc "contextless" (v: #simd[16]u8, table: kernel.Nibble_Table) -> #simd[16]u8 {
+		V :: #simd[16]u8
+		lo := kernel.lookup16(STATE_TIER, table.lo, simd.bit_and(v, V(0x0f)))
+		hi := kernel.lookup16(STATE_TIER, table.hi, simd.shr(v, V(4)))
+		return simd.lanes_ne(simd.bit_and(lo, hi), V(0))
+	}
+
+	@(private, require_results, enable_target_feature = STATE_FEATURES)
 	stop_at_bulk :: #force_no_inline proc "contextless" (p, end: [^]u8, table: kernel.Nibble_Table) -> [^]u8 #no_bounds_check {
 		q := p
 		for {

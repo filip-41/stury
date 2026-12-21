@@ -17,6 +17,20 @@ Pointer :: struct {
 	store:  []u8,
 }
 
+// Validates RFC 6901 JSON Pointer syntax without allocating; when `!allow_empty`, `""` returns `.Missing_Slash`.
+@(require_results)
+pointer_check :: proc "contextless" (ptr: string, allow_empty := true) -> Pointer_Error {
+	if len(ptr) == 0 { return .None if allow_empty else .Missing_Slash }
+	if ptr[0] != '/' { return .Missing_Slash }
+	for i := 1; i < len(ptr); i += 1 {
+		if ptr[i] == '~' {
+			if i + 1 >= len(ptr) || (ptr[i + 1] != '0' && ptr[i + 1] != '1') { return .Bad_Escape }
+			i += 1
+		}
+	}
+	return .None
+}
+
 // Splits `ptr` into reference tokens (`~1` -> `/`, `~0` -> `~`). Free with `pointer_destroy`.
 @(require_results)
 pointer_split :: proc(ptr: string, allocator: runtime.Allocator) -> (Pointer, Pointer_Error) {
@@ -88,8 +102,8 @@ pointer_destroy :: proc(p: Pointer, allocator: runtime.Allocator) {
 }
 
 @(require_results)
-token_escaped_len :: proc "contextless" (token: string) -> int {
-	n := len(token)
+token_escaped_len :: proc "contextless" (token: string) -> u64 {
+	n := u64(len(token))
 	for c in transmute([]u8)token {
 		if c == '~' || c == '/' {
 			n += 1

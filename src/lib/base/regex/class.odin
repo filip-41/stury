@@ -49,9 +49,7 @@ class_node :: proc(p: ^Parser, ranges: [][2]rune, negated: bool) -> ^Node {
 	cls := new(Class)
 	if n == nil || cls == nil { return fail(p, MEMORY_ERROR) }
 	n.class, cls.negated = cls, negated
-	if len(ranges) > 0 {
-		if _, err := append(&cls.ranges, ..ranges); err != nil { return fail(p, MEMORY_ERROR) }
-	}
+	if _, err := append(&cls.ranges, ..ranges); err != nil { return fail(p, MEMORY_ERROR) }
 	return n
 }
 
@@ -310,17 +308,15 @@ ascii_only :: proc(cls: ^Class) -> bool {
 	if cls.negated || len(cls.props) > 0 { return false }
 	for x in cls.ranges {
 		if x[1] >= 0x80 { return false }
-		if cls.fold {
-			for r in x[0] ..= x[1] {
-				if folds_outside(r) { return false }
-			}
+		if cls.fold && (x[0] <= 'K' && 'K' <= x[1] || x[0] <= 'S' && 'S' <= x[1] || x[0] <= 'k' && 'k' <= x[1] || x[0] <= 's' && 's' <= x[1]) {
+			return false
 		}
 	}
 	return true
 }
 
 // Sorts `keys` in place without indirect comparator callbacks: insertion sort for short slices, `base_sort.ordered` otherwise.
-sort_runs :: proc(keys: []$T) {
+sort_keys :: proc(keys: []$T) {
 	n := len(keys)
 	if n <= 32 {
 		for i in 1 ..< n {
@@ -334,6 +330,11 @@ sort_runs :: proc(keys: []$T) {
 		return
 	}
 	base_sort.ordered(keys)
+}
+
+@(private = "file")
+less_run :: proc(a, b: [2]rune) -> bool {
+	return a[0] < b[0] || a[0] == b[0] && a[1] < b[1]
 }
 
 // Sorts `runs` and joins the runs that overlap or touch, strictly in place. Returns the shortened slice.
@@ -355,7 +356,7 @@ merge_runs :: proc(runs: [][2]rune) -> [][2]rune {
 				runs[j] = x
 			}
 		} else {
-			base_sort.by(runs, proc(a, b: [2]rune) -> bool { return a[0] < b[0] || a[0] == b[0] && a[1] < b[1] })
+			base_sort.by(runs, less_run)
 		}
 	}
 	n := 0

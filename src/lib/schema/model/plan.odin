@@ -29,7 +29,7 @@ NO_KEY :: hook.NO_EXPECTED_KEY
 Stream_Field_Flag :: enum u8 {
 	Read_Only, Write_Only, Optional, Required, Not_Null,
 	Has_Default, Nonzero_Default, Has_After, Has_Unique, Has_Before,
-	Omit_Empty, Omit_Unset, Is_Root, Is_Elem, Secret, Plain_Leaf,
+	Omit_Empty, Omit_Unset, Is_Root, Secret, Plain_Leaf,
 }
 @(private)
 Stream_Field_Flags :: bit_set[Stream_Field_Flag; u16]
@@ -66,7 +66,6 @@ Type_Node :: struct {
 	tag_offset, len_offset:                           uintptr,
 	bit_lower:                                        i64,
 	no_nil, pure_maybe, has_unique, judged:           bool,
-	named_validators:                                 []Named_Validator_Ref,
 }
 
 @(private)
@@ -77,9 +76,8 @@ Field_Info :: struct {
 	flags:            Stream_Field_Flags,
 	make_default:     Make_Default,
 	default_data:     rawptr,
-	before:           Before_Fn,
-	afters:           []Validator,
-	named_validators: []Named_Validator_Ref,
+	before:       Before_Fn,
+	afters:       []Validator,
 }
 
 @(private)
@@ -104,7 +102,6 @@ Dump_Field :: struct {
 	kind:      Type_Kind,
 	key_size:  u8,
 	flags:     Dump_Field_Flags,
-	_pad:      u8,
 }
 #assert(size_of(Dump_Field) == 16)
 
@@ -131,7 +128,7 @@ Enum_Info :: struct { type: typeid, ti: ^runtime.Type_Info_Enum, by_name, is_uns
 @(private)
 Union_Arm :: struct { name: string, tag_value: i64, node: i32, is_struct: bool }
 @(private)
-Union_Info :: struct { type: typeid, mode: Union_Mode, tag_key: string, no_nil: bool, tag_offset: uintptr, tag_size: int, arms: []Union_Arm }
+Union_Info :: struct { mode: Union_Mode, tag_key: string, no_nil: bool, tag_offset: uintptr, tag_size: int, arms: []Union_Arm }
 
 @(private)
 Type_Plan :: struct {
@@ -149,7 +146,7 @@ Type_Plan :: struct {
 	root_field:       Stream_Field,
 	elem_fields:      []Stream_Field,
 	wire_keys:        []u8, // clean ASCII struct wire names (1..=252 bytes each, 16-byte tail pad for fast copies)
-	can_stream, has_validators, has_secrets:  bool,
+	can_stream, has_validators, has_secrets, has_patterns: bool,
 	has_capture, has_dump_omit, has_optional: bool,
 	arena:            mem.Dynamic_Arena,
 	arena_ready:      bool,
@@ -166,7 +163,7 @@ type_plan_destroy :: proc(p: ^Type_Plan) {
 
 @(private)
 Plan_Builder :: struct {
-	reg: ^Registry, validators: ^Validator_Registry, defer_validators: bool, tag: string, defaults: []Default_Of,
+	reg: ^Registry, tag: string, defaults: []Default_Of,
 	arena, scratch: runtime.Allocator,
 	nodes: [dynamic]Type_Node, structs: [dynamic]Struct_Info, enums: [dynamic]Enum_Info, unions: [dynamic]Union_Info,
 	customs: [dynamic]Custom_Of, rule_sets: [dynamic]rules.Rules, leaves: [dynamic]rules.Leaf,
@@ -180,14 +177,14 @@ b_push :: #force_inline proc(b: ^Plan_Builder, list: ^[dynamic]$T, x: T) -> bool
 }
 
 @(private)
-build_type_plan :: proc(reg: ^Registry, T: typeid, tag: string, defaults: []Default_Of, validators: ^Validator_Registry, defer_validators: bool, allocator, scratch: runtime.Allocator) -> (p: Type_Plan, err: Error) {
+build_type_plan :: proc(reg: ^Registry, T: typeid, tag: string, defaults: []Default_Of, allocator, scratch: runtime.Allocator) -> (p: Type_Plan, err: Error) {
 	p.arena_ready = true
 	mem.dynamic_arena_init(&p.arena, allocator, allocator)
 	arena := mem.dynamic_arena_allocator(&p.arena)
 	defer if err != nil { type_plan_destroy(&p) }
 	custom_cycle(reg) or_return
 
-	b := Plan_Builder{reg = reg, validators = validators, defer_validators = defer_validators, tag = tag, defaults = defaults, arena = arena, scratch = scratch}
+	b := Plan_Builder{reg = reg, tag = tag, defaults = defaults, arena = arena, scratch = scratch}
 	b.nodes.allocator, b.structs.allocator, b.enums.allocator = scratch, scratch, scratch
 	b.unions.allocator, b.customs.allocator, b.rule_sets.allocator, b.leaves.allocator = scratch, scratch, scratch, scratch
 	b.programs = make(rules.Programs, 16, scratch) or_return
@@ -195,7 +192,7 @@ build_type_plan :: proc(reg: ^Registry, T: typeid, tag: string, defaults: []Defa
 	if reg != nil { for c in reg.customs { append(&b.customs, c) or_return } }
 
 	p.root = compile_type_node(&b, type_info_of(T))
-	if b.err != nil { return p, b.err }
+	if b.err != nil { type_plan_destroy(&p); return {}, own_model_error(b.err, allocator) }
 	p.nodes, p.structs, p.enums, p.unions = slice.clone(b.nodes[:], arena) or_return, slice.clone(b.structs[:], arena) or_return, slice.clone(b.enums[:], arena) or_return, slice.clone(b.unions[:], arena) or_return
 	p.customs, p.rule_sets, p.leaves = slice.clone(b.customs[:], arena) or_return, slice.clone(b.rule_sets[:], arena) or_return, slice.clone(b.leaves[:], arena) or_return
 	finalize_stream_plan(&p, arena, scratch) or_return
@@ -204,20 +201,11 @@ build_type_plan :: proc(reg: ^Registry, T: typeid, tag: string, defaults: []Defa
 
 @(private = "file")
 is_bytes_type :: proc(ti: ^runtime.Type_Info) -> bool {
-	cur := ti
-	for cur != nil {
+	path: Kind_Path
+	for cur := ti; cur != nil; cur = held_next(cur, &path) {
 		if builtin_carrier_kind(cur) != .Invalid { return false }
 		base := runtime.type_info_base(cur)
-		#partial switch v in base.variant {
-		case ^runtime.Type_Info_Pointer:
-			cur = v.elem
-		case ^runtime.Type_Info_Union:
-			if len(v.variants) == 1 && !v.no_nil { cur = v.variants[0] } else { return false }
-		case ^runtime.Type_Info_Slice:
-			return v.elem.id == u8 && base.id == []u8
-		case:
-			return false
-		}
+		if s, ok := base.variant.(^runtime.Type_Info_Slice); ok { return s.elem.id == u8 && base.id == []u8 }
 	}
 	return false
 }
@@ -258,21 +246,6 @@ collect_type_rules :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info, mr: ^Member
 }
 
 @(private)
-compile_named_validators :: proc(b: ^Plan_Builder, names: []string, owner: typeid, ptr: string) -> []Named_Validator_Ref {
-	if len(names) == 0 { return nil }
-	refs, aerr := make([]Named_Validator_Ref, len(names), b.arena); if aerr != nil { b.err = aerr; return nil }
-	reg_vr := &b.reg.named_validators if b.reg != nil else nil
-	for name, i in names {
-		nv, found := resolve_named_validator(b.validators, reg_vr, name)
-		if !found && !b.defer_validators { b.err = Model_Error{kind = .Missing_Validator, pointer = ptr, want = {owner, name}}; return nil }
-		cloned, cerr := strings.clone(name, b.arena); if cerr != nil { b.err = cerr; return nil }
-		if found { nv.name = cloned }
-		refs[i] = {cloned, nv, found}
-	}
-	return refs
-}
-
-@(private)
 compile_type_node :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info) -> i32 {
 	if b.err != nil || ti == nil { return -1 }
 	if existing, ok := b.type_cache[ti.id]; ok { return existing }
@@ -286,10 +259,6 @@ compile_type_node :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info) -> i32 {
 	if type_mr.rules != {} {
 		ridx := compile_rule_leaf(b, type_mr.rules, ti); if b.err != nil { return idx }
 		b.nodes[idx].rule_idx, b.nodes[idx].has_unique = ridx, type_mr.rules.unique
-	}
-	if len(type_mr.validators) > 0 {
-		refs := compile_named_validators(b, type_mr.validators[:], ti.id, ""); if b.err != nil { return idx }
-		b.nodes[idx].named_validators = refs
 	}
 
 	for &c, ci in b.customs {
@@ -387,7 +356,7 @@ compile_union :: proc(b: ^Plan_Builder, ti: ^runtime.Type_Info, v: runtime.Type_
 	tag_cp := ""
 	if len(tag_key) > 0 { cerr: runtime.Allocator_Error; tag_cp, cerr = strings.clone(tag_key, b.arena); if cerr != nil { b.err = cerr; return -1 } }
 	uidx := i32(len(b.unions))
-	if !b_push(b, &b.unions, Union_Info{ti.id, mode, tag_cp, v.no_nil, v.tag_offset, v.tag_type.size if v.tag_type != nil else 0, arms}) { return -1 }
+	if !b_push(b, &b.unions, Union_Info{mode, tag_cp, v.no_nil, v.tag_offset, v.tag_type.size if v.tag_type != nil else 0, arms}) { return -1 }
 	return uidx
 }
 
@@ -431,13 +400,13 @@ collect_struct_fields :: proc(b: ^Plan_Builder, owner_ti, ti: ^runtime.Type_Info
 	for i in 0 ..< int(v.field_count) {
 		fname := v.names[i]; if fname == "_" { continue }
 		fti, ftag, foff := v.types[i], v.tags[i], base_offset + v.offsets[i]
-		fmt_tag, terr := parse_format_tag(ftag, b.tag, b.arena)
+		fmt_tag, terr := parse_format_tag(ftag, b.tag, b.scratch)
 		if terr != nil { b.err = terr; return }
 		if fmt_tag.refused != "" { bad_tag(b, owner_ti.id, fname, fmt_tag.refused); return }
 		if fmt_tag.skip { continue }
 
 		if typed.struct_field_is_using(v, i) {
-			if emb, is_emb := runtime.type_info_base(fti).variant.(^runtime.Type_Info_Struct); is_emb && typed.is_plain_struct(emb) && builtin_carrier_kind(fti) == .Invalid {
+			if emb, is_emb := runtime.type_info_base(fti).variant.(^runtime.Type_Info_Struct); is_emb && typed.is_plain_struct(emb) && builtin_carrier_kind(fti) == .Invalid && carried(b.reg, fti.id) == fti.id {
 				collect_struct_fields(b, owner_ti, fti, emb, foff, fields_list, sidx); if b.err != nil { return }; continue
 			}
 		}
@@ -453,12 +422,16 @@ collect_struct_fields :: proc(b: ^Plan_Builder, owner_ti, ti: ^runtime.Type_Info
 		}
 
 		wire_name := fname
-		if fmt_tag.has_name { cerr: runtime.Allocator_Error; wire_name, cerr = strings.clone(fmt_tag.name, b.arena); if cerr != nil { b.err = cerr; return } } else if b.reg != nil && b.reg.naming.fields != .None { rerr: runtime.Allocator_Error; wire_name, rerr = rename_text(fname, b.reg.naming.fields, b.arena); if rerr != nil { b.err = rerr; return } }
+		if fmt_tag.name != "" {
+			if fmt_tag.escaped { cerr: runtime.Allocator_Error; wire_name, cerr = strings.clone(fmt_tag.name, b.arena); if cerr != nil { b.err = cerr; return } } else { wire_name = fmt_tag.name }
+		} else if b.reg != nil && b.reg.naming.fields != .None {
+			rerr: runtime.Allocator_Error; wire_name, rerr = rename_text(fname, b.reg.naming.fields, b.arena); if rerr != nil { b.err = rerr; return }
+		}
 
 		fnode := compile_type_node(b, fti); if b.err != nil { return }
 		mr: Member_Rule; subject := subject_of(fti, b.reg)
 		if !collect_type_rules(b, fti, &mr) { bad_tag(b, owner_ti.id, fname, mr.refused); return }
-		clear(&mr.validators) // Type-level named validators live on Type_Node.
+		// `swallows = false` intentionally lets `gen/odin_register.odin` register comma-containing patterns verbatim.
 		if b.reg != nil { for x in b.reg.fields { if (x.type == owner_ti.id || x.type == ti.id) && x.field == fname && !read_tag(x.tag, subject, true, &mr, b.scratch) { bad_tag(b, owner_ti.id, fname, mr.refused); return } } }
 		if model_tag, has_mtag := typed.tag_lookup(ftag, "model"); has_mtag && !read_tag(model_tag, subject, true, &mr, b.scratch, swallows = true) { bad_tag(b, owner_ti.id, fname, mr.refused); return }
 		if fmt_tag.required && mr.access == .Read_Only { bad_tag(b, owner_ti.id, fname, "required"); return }
@@ -467,10 +440,12 @@ collect_struct_fields :: proc(b: ^Plan_Builder, owner_ti, ti: ^runtime.Type_Info
 		for d in b.defaults { if (d.type == owner_ti.id || d.type == ti.id) && d.field == fname { has_def, def = true, d } }
 		bf, has_bf := before_of(b.reg, owner_ti.id, fname); if !has_bf && ti.id != owner_ti.id { bf, has_bf = before_of(b.reg, ti.id, fname) }
 
-		afters_dyn := make([dynamic]Validator, b.scratch)
-		if b.reg != nil { for x in b.reg.validators { if (x.type == owner_ti.id || x.type == ti.id) && x.field == fname && !b_push(b, &afters_dyn, x.v) { return } } }
+		afters_dyn: [dynamic]Validator
+		if b.reg != nil && len(b.reg.validators) > 0 {
+			afters_dyn.allocator = b.scratch
+			for x in b.reg.validators { if (x.type == owner_ti.id || x.type == ti.id) && x.field == fname && !b_push(b, &afters_dyn, x.v) { return } }
+		}
 		ridx := compile_rule_leaf(b, mr.rules, fti); if b.err != nil { return }
-		named_vals := compile_named_validators(b, mr.validators[:], owner_ti.id, fname); if b.err != nil { return }
 
 		afters: []Validator
 		if len(afters_dyn) > 0 { aerr: runtime.Allocator_Error; afters, aerr = slice.clone(afters_dyn[:], b.arena); if aerr != nil { b.err = aerr; return } }
@@ -486,10 +461,10 @@ collect_struct_fields :: proc(b: ^Plan_Builder, owner_ti, ti: ^runtime.Type_Info
 		if fmt_tag.omit_unset         { flags += {.Omit_Unset} }
 		if mr.rules.unique            { flags += {.Has_Unique} }
 		if has_bf                     { flags += {.Has_Before} }
-		if len(afters_dyn) > 0 || len(named_vals) > 0 { flags += {.Has_After} }
+		if len(afters_dyn) > 0         { flags += {.Has_After} }
 		if mr.secret || fmt_tag.secret { flags += {.Secret} }
-		if has_def { flags += {.Has_Default}; if !default_is_zero(def) { flags += {.Nonzero_Default} } }
-		if !b_push(b, fields_list, Field_Info{fname, wire_name, foff, fnode, ridx, flags, def.make, def.data, bf, afters, named_vals}) { return }
+		if has_def { flags += {.Has_Default}; if !(def.constant && def.data != nil && (^Constant)(def.data).is_zero) { flags += {.Nonzero_Default} } }
+		if !b_push(b, fields_list, Field_Info{fname, wire_name, foff, fnode, ridx, flags, def.make, def.data, bf, afters}) { return }
 	}
 }
 

@@ -31,7 +31,7 @@ match_key_rule :: proc(d: ^Differ) -> (rule: Key_Rule, rule_idx: int, ok: bool) 
 // is set) whether at least one element of such an array contains object member `member`. Used after `walk_diff`
 // so `--key` rules inside equal subtrees skipped by `vals_equal` still validate `member` presence.
 @(private, require_results)
-probe_key_side :: proc(d: ^Differ, side: int, root: tape.Node_Index, at: []tape.Step, member: string, check_member := true) -> (found_array: bool, found_member: bool, err: Error) {
+probe_key_side :: proc(d: ^Differ, side: int, root: tape.Node_Index, at: []tape.Step, member: string, check_member: bool) -> (found_array: bool, found_member: bool, err: Error) {
 	if len(at) >= d.opts.max_depth {
 		return false, false, nil
 	}
@@ -46,6 +46,7 @@ probe_key_side :: proc(d: ^Differ, side: int, root: tape.Node_Index, at: []tape.
 			return false, false, .Out_Of_Memory
 		}
 		if d.work <= 0 {
+			d.truncated = true
 			return found_array, found_member, nil
 		}
 		d.work -= 1
@@ -62,13 +63,14 @@ probe_key_side :: proc(d: ^Differ, side: int, root: tape.Node_Index, at: []tape.
 						return false, false, .Out_Of_Memory
 					}
 					if d.work <= 0 {
+						d.truncated = true
 						return found_array, found_member, nil
 					}
 					d.work -= 1
 					if member == "" {
 						return true, true, nil
 					}
-					_, has_m := member_val(d, side, elem, member) or_return
+					_, has_m := member_val(d, side, elem, member, match_kind = true) or_return
 					if has_m {
 						return true, true, nil
 					}
@@ -106,6 +108,11 @@ probe_key_side :: proc(d: ^Differ, side: int, root: tape.Node_Index, at: []tape.
 			}
 			elems := val_elements(d, side, f.val) or_return
 			#reverse for elem in elems {
+				if d.work <= 0 {
+					d.truncated = true
+					return found_array, found_member, nil
+				}
+				d.work -= 1
 				append(&stack, Frame{val = val_node(elem), idx = f.idx + 1}) or_return
 			}
 		}
@@ -119,35 +126,22 @@ probe_key_side :: proc(d: ^Differ, side: int, root: tape.Node_Index, at: []tape.
 // Returns `ok = false` when collision probes exhaust `d.work`.
 @(private, require_results)
 collect_matched :: #force_no_inline proc(d: ^Differ, xs, ys: []tape.Node_Index, member: string, rule_idx: int, depth: int, pairs: ^[dynamic]Index_Pair) -> (ok: bool, err: Error) {
-	if len(xs) == 0 {
-		for y, j in ys {
+	if len(xs) == 0 || len(ys) == 0 {
+		xs_empty := len(xs) == 0
+		side := 1 if xs_empty else 0
+		elems := ys if xs_empty else xs
+		for e, k in elems {
 			if rule_idx >= 0 && !d.named[rule_idx] {
 				if member == "" {
 					d.named[rule_idx] = true
 				} else {
-					_, has_m := member_val(d, 1, y, member) or_return
+					_, has_m := member_val(d, side, e, member, match_kind = true) or_return
 					if has_m {
 						d.named[rule_idx] = true
 					}
 				}
 			}
-			append(pairs, Index_Pair{-1, j}) or_return
-		}
-		return true, nil
-	}
-	if len(ys) == 0 {
-		for x, i in xs {
-			if rule_idx >= 0 && !d.named[rule_idx] {
-				if member == "" {
-					d.named[rule_idx] = true
-				} else {
-					_, has_m := member_val(d, 0, x, member) or_return
-					if has_m {
-						d.named[rule_idx] = true
-					}
-				}
-			}
-			append(pairs, Index_Pair{i, -1}) or_return
+			append(pairs, Index_Pair{-1, k} if xs_empty else Index_Pair{k, -1}) or_return
 		}
 		return true, nil
 	}
@@ -155,25 +149,33 @@ collect_matched :: #force_no_inline proc(d: ^Differ, xs, ys: []tape.Node_Index, 
 		if member == "" {
 			return val_node(e), false, nil
 		}
-		v, found := member_val(d, side, e, member) or_return
+		v, found := member_val(d, side, e, member, match_kind = true) or_return
 		return v if found else val_node(e), found, nil
 	}
-	kx := make([]Val, len(xs), d.scratch) or_return
-	hx := make([]bool, len(xs), d.scratch) or_return
-	hy := make([]bool, len(ys), d.scratch) or_return
-	cap0 := 0 if member != "" else len(xs)
-	cap1 := len(xs) if member != "" else 0
+	has_member := member != ""
+	kx: []Val
+	hx, hy: []bool
+	if has_member {
+		kx = make([]Val, len(xs), d.scratch) or_return
+		hx = make([]bool, len(xs), d.scratch) or_return
+		hy = make([]bool, len(ys), d.scratch) or_return
+	}
+	cap0 := 0 if has_member else len(xs)
+	cap1 := len(xs) if has_member else 0
 	f0 := make(map[u64]int, cap0, d.scratch) or_return
 	f1 := make(map[u64]int, cap1, d.scratch) or_return
 	first := [2]map[u64]int{f0, f1}
 	next := make([]int, len(xs), d.scratch) or_return
 	#reverse for x, i in xs {
-		kx[i], hx[i] = key_of(d, 0, x, member) or_return
-		if rule_idx >= 0 && hx[i] {
+		kxi, hxi := key_of(d, 0, x, member) or_return
+		if has_member {
+			kx[i], hx[i] = kxi, hxi
+		}
+		if rule_idx >= 0 && hxi {
 			d.named[rule_idx] = true
 		}
-		chain := &first[int(hx[i])]
-		h := hash_val(d, 0, kx[i], depth + (2 if hx[i] else 1))
+		chain := &first[int(hxi)]
+		h := hash_val(d, 0, kxi, depth + (2 if hxi else 1))
 		if d.scratch_gate.refused {
 			return false, .Out_Of_Memory
 		}
@@ -190,12 +192,14 @@ collect_matched :: #force_no_inline proc(d: ^Differ, xs, ys: []tape.Node_Index, 
 	partner := make([]int, len(ys), d.scratch) or_return
 	exact := make([]bool, len(ys), d.scratch) or_return
 	for y, j in ys {
-		ky: Val
-		ky, hy[j] = key_of(d, 1, y, member) or_return
-		if rule_idx >= 0 && hy[j] {
+		ky, hyj := key_of(d, 1, y, member) or_return
+		if has_member {
+			hy[j] = hyj
+		}
+		if rule_idx >= 0 && hyj {
 			d.named[rule_idx] = true
 		}
-		kdepth := depth + (2 if hy[j] else 1)
+		kdepth := depth + (2 if hyj else 1)
 		h := hash_val(d, 1, ky, kdepth)
 		if d.scratch_gate.refused {
 			return false, .Out_Of_Memory
@@ -203,7 +207,7 @@ collect_matched :: #force_no_inline proc(d: ^Differ, xs, ys: []tape.Node_Index, 
 		if d.too_deep {
 			return false, nil
 		}
-		chain := &first[int(hy[j])]
+		chain := &first[int(hyj)]
 		partner[j] = -1
 		prev := -1
 		head, listed := chain[h]
@@ -214,8 +218,9 @@ collect_matched :: #force_no_inline proc(d: ^Differ, xs, ys: []tape.Node_Index, 
 				}
 				d.work -= 1
 			}
-			if vals_equal_exact(d, kx[i], ky, kdepth, 0, 1) {
-				partner[j], exact[j], taken[i] = i, !hy[j], true
+			kxi := kx[i] if has_member else val_node(xs[i])
+			if vals_equal_exact(d, kxi, ky, kdepth, 0, 1) {
+				partner[j], exact[j], taken[i] = i, !hyj, true
 				if prev < 0 {
 					chain[h] = next[i]
 				} else {
@@ -232,7 +237,7 @@ collect_matched :: #force_no_inline proc(d: ^Differ, xs, ys: []tape.Node_Index, 
 			prev = i
 		}
 	}
-	if member != "" {
+	if has_member {
 		left := 0
 		for j in 0 ..< len(ys) {
 			if partner[j] >= 0 || hy[j] {

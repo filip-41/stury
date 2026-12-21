@@ -7,7 +7,7 @@ import "stury:lib/core/tape"
 
 // Maximum answer count or missing-name byte total that fits both `int` (for `tape.partial_block`) and `u32` (for
 // `tape.Partial.starts` and `tape.Missing_Name.lo`/`n`).
-@(private = "file")
+@(private)
 MAX_U32_INT :: min(u64(max(u32)), u64(max(int)))
 
 // Partial-document finalization for `Scanner`: packs per-path answers, kept children, and missing key names into one
@@ -264,9 +264,7 @@ scan_check_facts :: proc "contextless" (h: ^Scanner, regs: hook.Regs) #no_bounds
 	// Trailing comments/instructions/doctypes past the last kept node belong to the root when the whole text was read.
 	trailing := count > 0 && .Stopped not_in h.flags && h.end_of != .Settled
 	for f in facts {
-		node := uint(f.node)
-		in_nodes := node < count
-		if !in_nodes && !(trailing && node == count && (f.kind == .Comment || f.kind == .Instruction || f.kind == .Doctype)) {
+		if !keep_fact_at(f, count, trailing) {
 			continue
 		}
 		facts[kept] = f

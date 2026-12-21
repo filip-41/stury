@@ -1,7 +1,6 @@
 #+build linux, darwin, freebsd, openbsd, netbsd
 package tape
 
-import "base:intrinsics"
 import "core:c"
 import "core:sys/posix"
 
@@ -29,20 +28,9 @@ when ODIN_OS == .Linux {
 	}
 }
 
-@(private = "file")
-cached_page_size: int
-
 @(private, require_results)
-nodes_page_size :: proc "contextless" () -> int {
-	if p := intrinsics.atomic_load_explicit(&cached_page_size, .Relaxed); p > 0 {
-		return p
-	}
-	p := int(posix.sysconf(._PAGESIZE))
-	if p < 4096 || (p & (p - 1)) != 0 {
-		p = 4096
-	}
-	intrinsics.atomic_store_explicit(&cached_page_size, p, .Relaxed)
-	return p
+os_page_size :: proc "contextless" () -> int {
+	return max(int(posix.sysconf(._PAGESIZE)), 1)
 }
 
 // Reserves virtual address space for up to `max_nodes` nodes via anonymous `mmap`.

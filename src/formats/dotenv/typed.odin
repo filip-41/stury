@@ -35,9 +35,6 @@ unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec:
 	if spec > max(Spec) {
 		return tape.Bad_Option{"spec"}
 	}
-	if opts.pieces != nil {
-		return tape.Bad_Option{"pieces"}
-	}
 	lax := walk_lax(opts)
 	if opts.dups == .Refuse {
 		return unmarshal_as(src, target, T, true, true, read, opts, allocator) if lax else unmarshal_as(src, target, T, false, true, read, opts, allocator)
@@ -47,24 +44,22 @@ unmarshal_type :: #force_inline proc(src: []u8, target: rawptr, T: typeid, spec:
 
 @(private = "file")
 unmarshal_as :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, $LAX, $REFUSE: bool, read: Unmarshal_Options, opts: Options, allocator: runtime.Allocator) -> tape.Error {
-	when REFUSE {
-		refusing :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^typed.Refusing_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-			on :: #force_inline proc "contextless" (h: ^typed.Refusing_Reader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+	H :: typed.Refusing_Reader when REFUSE else typed.Text_Reader
+	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+		on :: #force_inline proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+			when REFUSE {
 				return typed.refusing_hook(h, s, t, tape.number_strict)
-			}
-			end, err, tolerated := walk_text(src, LAX, opts, h, regs, a, ctx, on)
-			return end, typed.refusing_end(h, err, &RULES), tolerated
-		}
-		return typed.read(src, target, T, &FORMATS[.Dotenv], TAG, opts, read, allocator, typed.Refusing_Reader, refusing)
-	} else {
-		walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^typed.Text_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-			on :: #force_inline proc "contextless" (h: ^typed.Text_Reader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+			} else {
 				return typed.text_hook(h, s, t, tape.number_strict)
 			}
-			return walk_text(src, LAX, opts, h, regs, a, ctx, on)
 		}
-		return typed.read(src, target, T, &FORMATS[.Dotenv], TAG, opts, read, allocator, typed.Text_Reader, walk)
+		end, err, tolerated := walk_text(src, LAX, opts, h, regs, a, ctx, on)
+		when REFUSE {
+			err = typed.refusing_end(h, err, &RULES)
+		}
+		return end, err, tolerated
 	}
+	return typed.read(src, target, T, &FORMATS[.Dotenv], TAG, opts, read, allocator, H, walk)
 }
 
 // Writes `value` as dotenv text into a caller-owned buffer from `allocator`.

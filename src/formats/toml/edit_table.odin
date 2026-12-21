@@ -395,7 +395,7 @@ emit_toml_table_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_F
 
 	for ins in d.inserted_members {
 		if edit.node_kind(cx.ov, ins.value) == .Null {
-			return edit.refuse(.Unspellable_Value, "TOML has no null value", base_c)
+			return edit.refuse(.Unspellable_Value, "TOML has no null value")
 		}
 	}
 

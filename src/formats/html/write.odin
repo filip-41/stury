@@ -613,7 +613,6 @@ put_attributes :: #force_inline proc(s: ^Writing, facts: []tape.Fact, is_foreign
 @(private = "file")
 collect_pairs :: proc(s: ^Writing, obj: tape.Node_Index, has_non_attr: ^bool) -> bool #no_bounds_check {
 	w, doc := s.w, s.doc
-	start := len(s.attr_pairs)
 	end := tape.node_after(doc, obj)
 	for k := obj + 1; k < end; {
 		val := tape.node_after(doc, k)
@@ -625,7 +624,7 @@ collect_pairs :: proc(s: ^Writing, obj: tape.Node_Index, has_non_attr: ^bool) ->
 		if len(name) == 0 || name[0] != '@' {
 			has_non_attr^ = true
 		} else {
-			dup, aerr := markup.attr_pair_push(&s.attr_names, &s.attr_pairs, start, name[1:], val)
+			dup, aerr := markup.attr_pair_push(&s.attr_names, &s.attr_pairs, name[1:], val)
 			if aerr != nil { w.err = aerr; return false }
 			if dup { fail_node(w, val); return false }
 		}
@@ -675,7 +674,7 @@ put_attributes_slow :: #force_no_inline proc(s: ^Writing, facts: []tape.Fact, is
 	out, doc := s.out, s.doc
 	for &f in facts {
 		if f.kind != .Attribute { continue }
-		kt, vt := tape.attribute(doc, f)
+		kt, vt, has_val := tape.attribute_parts(doc, f)
 		name_buf: [64]u8 = ---
 		aname, aname_own, nst := tape.decode_text(doc, kt, name_buf[:], s.w.allocator)
 		if nst == .Out_Of_Memory { s.w.err = .Out_Of_Memory; return false }
@@ -685,7 +684,7 @@ put_attributes_slow :: #force_no_inline proc(s: ^Writing, facts: []tape.Fact, is
 		if !valid_name { delete(aname_own, s.w.allocator); return false }
 		ops_write.put_byte(out, ' '); ops_write.put(out, transmute([]u8)aname)
 		delete(aname_own, s.w.allocator)
-		if f.n == u32(f.spelling) && len(aval) == 0 {
+		if !has_val {
 			continue
 		}
 		ops_write.put(out, transmute([]u8)string(`="`))

@@ -9,7 +9,7 @@ import "stury:lib/schema/rules"
 
 @(private, optimization_mode = "favor_size")
 odin_target :: proc(s: ^Source, i: rules.Node_Index) -> rules.Node_Index {
-	end, _ := rules.ref_end(s.d, i)
+	end := rules.ref_end(s.d, i)
 	if end == rules.NONE && i != rules.NONE { odin_refuse(s, "$ref") }
 	return end
 }
@@ -346,7 +346,7 @@ null_step :: proc(s: ^Source, f: ^Null_Frame) -> (need: rules.Node_Index, value,
 			if branch != .Yes { return 0, false, true }
 		}
 	}
-	if c, has := n.const_of.?; has && rules.value_kind(c) != .Null { return 0, false, true }
+	if n.const_of != nil && rules.value_kind(n.const_of) != .Null { return 0, false, true }
 	if n.has_enum {
 		has_null := false
 		for v in n.enum_of { if rules.value_kind(v) == .Null { has_null = true; break } }

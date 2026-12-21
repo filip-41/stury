@@ -10,25 +10,24 @@ import "core:unicode/utf8"
 
 // A callout Oniguruma's builtins keep data for, with its arguments as they read them.
 Callout :: struct {
-	kind:  Assert_Kind,
-	cmp:   u8, // CMP's operator as the outcomes it holds for: 1 less, 2 equal, 4 greater, 0 for none
-	// COUNT's, TOTAL_COUNT's and MAX's: '>' counts as it is passed, 'X' also takes it back as the match backs past
-	// it, '<' counts only then. Any other ends the search when it is reached.
-	type:  rune,
-	tag:   string,
-	code:  int, // ERROR's
-	sides: [2]Operand, // MAX's most in [0], CMP's two sides
-	index: int, // its count's slot
+	kind:  Assert_Kind, // 1 B
+	cmp:   u8,          // 1 B: 1 less, 2 equal, 4 greater, 0 for none
+	// COUNT/TOTAL_COUNT/MAX: '>', 'X', '<'; 0 for any other single rune (deferred runtime error).
+	type:  byte,        // 1 B
+	refs:  u8,          // 1 B: bit k set => sides[k] is a callout slot index in `counts`
+	code:  i32,         // 4 B: ERROR's code
+	sides: [2]i64,      // 16 B: literal value, or target slot index if bit set in `refs`
+}
+#assert(size_of(Callout) == 24)
+
+Tag_Ref :: struct {
+	callout: i32,
+	side:    i32,
+	tag:     string,
 }
 
-// A number, or the count of the callout of a tag (`ref`, nil for a number). A tag on a callout that keeps
-// no count reads 0.
 @(private = "file")
-Operand :: struct {
-	n:   i64,
-	tag: string,
-	ref: ^Callout,
-}
+MAX_CALLOUT_ARG_BYTES :: 128
 
 // A callout of name at `*`, `(*NAME[tag]{args})`, as Oniguruma parses one: up to 4 arguments split at each
 // `,` not escaped by `\` (with `\,`, `\}`, `\\` unescaped for single-character type args), empty arguments
@@ -79,24 +78,36 @@ parse_callout :: proc(p: ^Parser) -> ^Node {
 	if at_end(p) { return fail(p, "end pattern in group") }
 	if peek(p) != ')' { return fail(p, "invalid callout pattern") }
 	p.i += 1
-	c := Callout{tag = tag, code = -3, type = '>', index = len(p.callouts)} // ERROR's default is ONIG_ABORT
+	slot := i32(len(p.callouts))
+	c := Callout{code = -3, type = '>'} // ERROR's default is ONIG_ABORT
 	switch name {
-	case "FAIL", "MISMATCH", "SKIP":
+	case "FAIL":        c.kind = .Fail
+	case "MISMATCH":    c.kind = .Mismatch
+	case "SKIP":        c.kind = .Skip
+	case "ERROR":       c.kind = .Error
+	case "COUNT":       c.kind = .Count
+	case "TOTAL_COUNT": c.kind = .Total_Count
+	case "MAX":         c.kind = .Max
+	case "CMP":         c.kind = .Cmp
+	case:               return fail(p, "undefined callout name")
+	}
+	for a in args[:nargs] {
+		if len(a) > MAX_CALLOUT_ARG_BYTES { return fail(p, "invalid callout arg") }
+	}
+	#partial switch c.kind {
+	case .Fail, .Mismatch, .Skip:
 		if nargs > 0 { return fail(p, "invalid callout arg") }
-		c.kind = .Fail if name == "FAIL" else .Mismatch if name == "MISMATCH" else .Skip
-	case "ERROR":
-		c.kind = .Error
+	case .Error:
 		if nargs > 1 { return fail(p, "invalid callout arg") }
 		if nargs == 1 {
 			code, ok := callout_number(args[0])
 			if !ok { return fail(p, "invalid callout arg") }
-			c.code = int(i32(code)) // Oniguruma's builtin takes it as an int
+			c.code = i32(code) // Oniguruma's builtin takes it as an int
 		}
-	case "COUNT", "TOTAL_COUNT", "MAX":
-		c.kind = .Count if name == "COUNT" else .Total_Count if name == "TOTAL_COUNT" else .Max
+	case .Count, .Total_Count, .Max:
 		at := int(c.kind == .Max) // the argument that gives the type, after MAX's most
 		if at > 0 {
-			if nargs > 0 && !callout_operand(p, args[0], &c.sides[0]) { return nil }
+			if nargs > 0 && !callout_operand(p, args[0], &c.sides[0], slot, 0) { return nil }
 			c.type = 'X' // MAX gives back what a failed path counted, where COUNT keeps it
 		}
 		if nargs < at || nargs > at + 1 { return fail(p, "invalid callout arg") }
@@ -104,45 +115,51 @@ parse_callout :: proc(p: ^Parser) -> ^Node {
 			t := args[at]
 			if t == `\,` || t == `\}` || t == `\\` { t = t[1:] }
 			if utf8.rune_count(t) != 1 { return fail(p, "invalid callout arg") }
-			c.type, _ = utf8.decode_rune_in_string(t)
+			c.type = t[0] if len(t) == 1 else 0
 		}
-	case "CMP":
-		c.kind = .Cmp
-		if nargs > 0 && !callout_operand(p, args[0], &c.sides[0]) || nargs > 2 && !callout_operand(p, args[2], &c.sides[1]) {
+	case .Cmp:
+		if nargs > 0 && !callout_operand(p, args[0], &c.sides[0], slot, 0) || nargs > 2 && !callout_operand(p, args[2], &c.sides[1], slot, 1) {
 			return nil
 		}
 		if nargs != 3 { return fail(p, "invalid callout arg") }
 		k, _ := slice.linear_search([]string{"<", "==", "<=", ">", "!=", ">="}, args[1])
 		c.cmp = u8(k + 1)
-	case:
-		return fail(p, "undefined callout name")
 	}
-	if tag != "" {
-		if slice.contains(p.tags[:], tag) { return fail(p, strings.concatenate({"multiplex defined name <", tag, ">"})) }
-		if !gate_append(&p.tags, tag) { return fail(p, MEMORY_ERROR) }
+	if tag != "" && tag in p.tags {
+		return fail(p, strings.concatenate({"multiplex defined name <", tag, ">"}))
 	}
 	n := assert_node(p, c.kind)
 	if n == nil { return nil }
+	owner := i32(-1)
 	if c.kind >= .Error {
-		co := new_clone(c)
-		if co == nil || !gate_append(&p.callouts, co) { return fail(p, MEMORY_ERROR) }
-		n.callout = co
+		if !gate_append(&p.callouts, c) { return fail(p, MEMORY_ERROR) }
+		n.group = int(slot)
+		if c.kind == .Count || c.kind == .Total_Count || c.kind == .Max {
+			owner = slot
+		}
+	}
+	if tag != "" {
+		p.tags[tag] = owner
+		if !gate_ok() { return fail(p, MEMORY_ERROR) }
 	}
 	return n
 }
 
 // A MAX's or CMP's side `a`: a number, or else a tag, resolved once every tag is known (`resolve_tags`).
 @(private = "file")
-callout_operand :: proc(p: ^Parser, a: string, o: ^Operand) -> bool {
+callout_operand :: proc(p: ^Parser, a: string, dst: ^i64, slot, side: i32) -> bool {
 	ok: bool
-	if o.n, ok = callout_number(a); ok {
+	if dst^, ok = callout_number(a); ok {
 		return true
 	}
 	if !callout_name(a) {
 		fail(p, "invalid callout tag name")
 		return false
 	}
-	o.tag = a
+	if !gate_append(&p.tag_refs, Tag_Ref{slot, side, a}) {
+		fail(p, MEMORY_ERROR)
+		return false
+	}
 	return true
 }
 
@@ -167,7 +184,7 @@ callout_number :: proc "contextless" (s: string) -> (i64, bool) {
 @(private = "file")
 callout_name :: proc "contextless" (s: string) -> bool {
 	for c, i in transmute([]byte)s {
-		if !(c == '_' || c | 0x20 >= 'a' && c | 0x20 <= 'z' || i > 0 && c >= '0' && c <= '9') {
+		if !is_ascii_word(c) || (i == 0 && c >= '0' && c <= '9') {
 			return false
 		}
 	}
@@ -176,23 +193,16 @@ callout_name :: proc "contextless" (s: string) -> bool {
 
 // Each tag a MAX or CMP reads, which a callout anywhere in the pattern must have.
 resolve_tags :: proc(p: ^Parser) {
-	for c in p.callouts {
-		for &o in c.sides {
-			if o.tag == "" {
-				continue
-			}
-			if !slice.contains(p.tags[:], o.tag) {
-				fail(p, "invalid callout tag name")
-				return
-			}
-			for d in p.callouts {
-				if d.tag == o.tag {
-					if d.kind == .Count || d.kind == .Total_Count || d.kind == .Max {
-						o.ref = d
-					}
-					break
-				}
-			}
+	for tr in p.tag_refs {
+		owner, found := p.tags[tr.tag]
+		if !found {
+			fail(p, "invalid callout tag name")
+			return
+		}
+		if owner >= 0 {
+			c := &p.callouts[tr.callout]
+			c.sides[tr.side] = i64(owner)
+			c.refs |= 1 << u8(tr.side)
 		}
 	}
 }
@@ -200,12 +210,12 @@ resolve_tags :: proc(p: ^Parser) {
 // The callout of data `i` run as the match passes it, as Oniguruma's builtin is: false to fail here, `end` when it
 // ends the match at this start, or the search with its error in m.err.
 callout :: proc(m: ^Matcher, i: int) -> (ok: bool, end: bool) {
-	c := m.re.callouts[i]
+	c := &m.re.callouts[i]
 	count := &m.counts[i]
 	#partial switch c.kind {
 	case .Error:
 		if c.code != -1 { // ONIG_MISMATCH
-			m.err = {.Callout, error_message(c.code)}
+			m.err = {.Callout, error_message(int(c.code))}
 		}
 		return false, true
 	case .Count, .Total_Count, .Max:
@@ -214,7 +224,7 @@ callout :: proc(m: ^Matcher, i: int) -> (ok: bool, end: bool) {
 			return false, true
 		}
 		if c.type != '<' {
-			if c.kind == .Max && count^ >= operand(m, c.sides[0]) {
+			if c.kind == .Max && count^ >= operand(m, c, 0) {
 				return false, false
 			}
 			count^ += 1
@@ -230,7 +240,7 @@ callout :: proc(m: ^Matcher, i: int) -> (ok: bool, end: bool) {
 			m.err = {.Callout, "invalid callout arg"}
 			return false, true
 		}
-		x, y := operand(m, c.sides[0]), operand(m, c.sides[1])
+		x, y := operand(m, c, 0), operand(m, c, 1)
 		return c.cmp & (1 if x < y else 2 if x == y else 4) != 0, false
 	}
 	return true, false
@@ -238,21 +248,19 @@ callout :: proc(m: ^Matcher, i: int) -> (ok: bool, end: bool) {
 
 // The callout of data `i` as the match backs past it: '<' counts up to its most, 'X' takes back its count.
 retract :: proc "contextless" (m: ^Matcher, i: int) {
-	c := m.re.callouts[i]
+	c := &m.re.callouts[i]
 	switch {
 	case c.type == 'X':
 		m.counts[i] -= 1
-	case c.kind != .Max || m.counts[i] < operand(m, c.sides[0]):
+	case c.kind != .Max || m.counts[i] < operand(m, c, 0):
 		m.counts[i] += 1
 	}
 }
 
 @(private = "file")
-operand :: #force_inline proc "contextless" (m: ^Matcher, o: Operand) -> i64 {
-	if o.ref == nil {
-		return o.n
-	}
-	return m.counts[o.ref.index]
+operand :: #force_inline proc "contextless" (m: ^Matcher, c: ^Callout, k: u8) -> i64 {
+	val := c.sides[k]
+	return m.counts[val] if c.refs & (1 << k) != 0 else val
 }
 
 // Oniguruma's message for its error `code`, as onig_error_code_to_str gives it with no details: a code whose

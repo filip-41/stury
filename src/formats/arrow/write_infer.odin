@@ -15,7 +15,7 @@ ARROW_INFER_CFG :: ops_write.Columnar_Infer_Config{
 	list_depth_step        = 1,
 	depth_refusal          = .No_Spelling,
 	nested_struct_nullable = true,
-	allow_nested           = true,
+	nested                 = .Allow,
 }
 
 @(private)
@@ -24,7 +24,7 @@ ARROW_FLAT_INFER_CFG :: ops_write.Columnar_Infer_Config{
 	max_depth       = MAX_WRITE_DEPTH,
 	list_depth_step = 1,
 	depth_refusal   = .No_Spelling,
-	refuse_nested   = true,
+	nested          = .Refuse,
 }
 
 @(private, require_results)
@@ -114,10 +114,7 @@ infer_table_schema :: proc(
 	defer ops_write.columnar_root_destroy(&root, a)
 
 	stack := make([dynamic]ops_write.Columnar_Infer_Frame, a)
-	defer {
-		for &fr in stack { tape.destroy_children(&fr.iter) }
-		delete(stack)
-	}
+	defer delete(stack)
 	visit_seq := u64(0)
 
 	// Fast paths for `Tabular_Ext` documents (uniform fixed-stride column-major, or ragged row-wise).

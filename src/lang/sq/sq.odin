@@ -10,23 +10,6 @@ import "stury:lib/schema/rules"
 // Public entry point for the sq frontend and static checker.
 
 @(private)
-line_col_of :: proc(src: string, offset: int) -> (line, col: int) {
-	off := clamp(offset, 0, len(src))
-	line = 1
-	col = 1
-	for i in 0 ..< off {
-		b := src[i]
-		if b == '\n' {
-			line += 1
-			col = 1
-		} else if (b & 0xc0) != 0x80 {
-			col += 1
-		}
-	}
-	return line, col
-}
-
-@(private)
 error_msg_clone :: proc(allocator: runtime.Allocator, msg: string) -> (string, bool) {
 	if len(msg) == 0 { return "", false }
 	out, err := strings.clone(msg, allocator)
@@ -36,7 +19,7 @@ error_msg_clone :: proc(allocator: runtime.Allocator, msg: string) -> (string, b
 
 @(private)
 make_error :: proc(allocator: runtime.Allocator, src: string, kind: Compile_Error_Kind, offset: int, msg: string) -> Compile_Error {
-	line, col := line_col_of(src, offset)
+	line, col := peg.offset_to_line_col(src, offset)
 	cloned, owned := error_msg_clone(allocator, msg)
 	if !owned {
 		return {kind = kind, offset = offset, line = line, col = col, message = "compile error", message_owned = false}

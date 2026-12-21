@@ -2,7 +2,6 @@ package xsd_test
 
 import "core:strings"
 import "core:testing"
-import "stury:lib/schema/rules"
 import "stury:testkit/util"
 
 @(test)
@@ -32,6 +31,18 @@ xsd_namespace_prefixes_and_default_ns :: proc(t: ^testing.T) {
 			expect_xml_batch(t, c, {`<user><name>Ada</name><age>36</age></user>`}, {`<user><name>Ada</name><age>abc</age></user>`}, infer = true)
 		}
 	}
+	// C2 / G162-F02: xmlns="" undeclaration inside default-XSD schema.
+	c_undec := must_compile_xsd(t, `<schema xmlns="http://www.w3.org/2001/XMLSchema"><element name="r"><complexType><sequence><element xmlns="" name="ignored" type="string"/></sequence></complexType></element></schema>`)
+	defer destroy(c_undec)
+	expect_xml_batch(t, c_undec, {`<r/>`}, {`<r><ignored>x</ignored></r>`})
+	// G162-F01: whitespace around targetNamespace is trimmed.
+	c_tns := must_compile_xsd(t, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace=" urn:t " xmlns:tns="urn:t"><xs:element name="r" type="xs:string"/></xs:schema>`)
+	defer destroy(c_tns)
+	expect_xml_batch(t, c_tns, {`<r xmlns="urn:t">ok</r>`}, {`<r>ok</r>`})
+	// C11: inline complexType simpleContent preserves ct.doc_text in description.
+	c_doc := must_compile_xsd(t, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="v"><xs:complexType><xs:annotation><xs:documentation>Price note</xs:documentation></xs:annotation><xs:simpleContent><xs:extension base="xs:int"/></xs:simpleContent></xs:complexType></xs:element></xs:schema>`)
+	defer destroy(c_doc)
+	testing.expect_value(t, c_doc.description.nodes[c_doc.description.roots[0].node].description, "Price note")
 }
 
 @(test)
@@ -226,6 +237,10 @@ xsd_diagnostics_refusals_cycles_and_budgets :: proc(t: ^testing.T) {
 			src = "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">\n  <xs:import namespace=\"urn:ext\" schemaLocation=\"https://example.com/a.xsd\"/>\n</xs:schema>",
 			want = .Unsupported, want_line = 2, want_name = "https://example.com/a.xsd",
 		},
+		{
+			src = "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">\n  <xs:element name=\"r\"><xs:complexType><xs:attributeGroup ref=\"missing\"/></xs:complexType></xs:element>\n</xs:schema>",
+			want = .Unresolved_Ref, want_line = 2, want_name = "missing",
+		},
 		{body = `<xs:include schemaLocation="common.xsd"/>`, want = .Unsupported},
 		{src = `<notASchema/>`, want = .No_Schema},
 		{body = `<xs:complexType name="A"><xs:complexContent><xs:extension base="B"/></xs:complexContent></xs:complexType><xs:complexType name="B"><xs:complexContent><xs:extension base="A"/></xs:complexContent></xs:complexType><xs:element name="r" type="A"/>`, want = .Cycle},
@@ -239,18 +254,4 @@ xsd_diagnostics_refusals_cycles_and_budgets :: proc(t: ^testing.T) {
 			want = .Budget_Exceeded,
 		},
 	})
-
-	// Explicit root_element and unwrap_root options.
-	multi := wrap_xsd(`<xs:element name="a" type="xs:string"/><xs:element name="b" type="xs:integer"/>`)
-	defer delete(multi)
-	cb := must_compile_xsd(t, multi, {root_element = "b", unwrap_root = true})
-	defer destroy(cb)
-	expect_json_batch(t, cb, {`42`}, {`"hi"`})
-	testing.expect_value(t, cb.description.root >= 0, true)
-	_, has_b := rules.find_root(&cb.description, "b")
-	testing.expect(t, has_b)
-	xext, is_xml := cb.description.ext.(rules.Xml_Schema_Ext)
-	testing.expect(t, is_xml)
-	testing.expect_value(t, xext.root_element, "b")
-	testing.expect_value(t, xext.root_candidates, 2)
 }

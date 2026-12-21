@@ -1,6 +1,7 @@
 package parquet
 
 import "base:runtime"
+import "stury:lib/base/kernel"
 
 // Thrift Compact Protocol writer for Parquet page headers and `FileMetaData` footers.
 
@@ -38,16 +39,11 @@ tw_byte :: proc(w: ^Thrift_Writer, b: u8) {
 
 @(private = "file")
 tw_uvarint :: proc(w: ^Thrift_Writer, v: u64) {
-	u := v
-	for {
-		b := u8(u & 0x7F)
-		u >>= 7
-		if u != 0 {
-			tw_byte(w, b | 0x80)
-		} else {
-			tw_byte(w, b)
-			return
-		}
+	if w.err != nil { return }
+	tmp: [10]u8 = ---
+	n := kernel.write_uvarint_raw(&tmp[0], v)
+	if _, err := append(&w.buf, ..tmp[:n]); err != nil {
+		w.err = err
 	}
 }
 

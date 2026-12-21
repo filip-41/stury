@@ -11,8 +11,8 @@ scanner_hook :: #force_inline proc "contextless" (h: ^Scanner, s: hook.Regs, t: 
 	return scanner_take(h, s, t, false, false)
 }
 
-// `scanner_hook` for a walk that passes a member no step takes at its key (e.g. HTML, TOML, XML, YAML), without
-// `.Columns` fixed-record replay.
+// `scanner_hook` for a walk that passes a member no step takes at its key (arrow, dotenv, hcl, html, ini, json, toml,
+// xml, yaml), without `.Columns` fixed-record replay.
 scanner_key_skip_hook :: #force_inline proc "contextless" (h: ^Scanner, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
 	return scanner_take(h, s, t, true, false)
 }
@@ -72,7 +72,7 @@ scanner_take :: #force_inline proc "contextless" (h: ^Scanner, s: hook.Regs, t: 
 			if f.u.obj.named != 0 && t.kind <= .Plain && !tape.text_decodes(t) && t.n <= 16 {
 				e := f.u.obj.named - 1
 				edge := &h.demand.edges[e]
-				if name, ok := edge.step.(tape.Name); ok && scan_key_short_eq(h.key_text, t, string(name)) {
+				if name, ok := edge.step.(tape.Name); ok && raw_key_short_eq(h.key_text, t, string(name)) {
 					scan_key_hit(h, f, t, e, edge.to, true)
 				}
 			} else if .Names in f.flags && t.kind <= .Plain && !tape.text_decodes(t) && t.n <= 16 {
@@ -80,7 +80,7 @@ scanner_take :: #force_inline proc "contextless" (h: ^Scanner, s: hook.Regs, t: 
 				node := &dm.nodes[h.live.data[f.live]]
 				for e in node.edges ..< node.edges + node.n_edges {
 					edge := &dm.edges[e]
-					if name, ok := edge.step.(tape.Name); ok && scan_key_short_eq(h.key_text, t, string(name)) {
+					if name, ok := edge.step.(tape.Name); ok && raw_key_short_eq(h.key_text, t, string(name)) {
 						scan_key_hit(h, f, t, e, edge.to, false)
 						break
 					}
@@ -141,14 +141,6 @@ scanner_take :: #force_inline proc "contextless" (h: ^Scanner, s: hook.Regs, t: 
 		return scanner_value(h, s, t, true)
 	}
 	return scanner_value(h, s, t, false)
-}
-
-// Inline equality check for an undecoded key token `t` of at most 16 bytes against `name`.
-// Caller guarantees `!tape.text_decodes(t) && t.n <= 16 && t.lo + u64(t.n) <= u64(len(src))`.
-@(private = "file", require_results)
-scan_key_short_eq :: #force_inline proc "contextless" (src: []u8, t: tape.Token, name: string) -> bool #no_bounds_check {
-	n := len(name)
-	return int(t.n) == n && tape.raw_key_eq_short(raw_data(src)[t.lo:], raw_data(name), n)
 }
 
 // Records a matched key in a non-deep `.Passes` frame (`h.picks.len == 0` on entry); routes duplicates out-of-line.
@@ -255,7 +247,7 @@ scan_key_unmatched :: #force_inline proc "contextless" (h: ^Scanner, f: ^Scan_Fr
 		d := u64(t.n) - u64(h.credit)
 		return f.u.obj.lengths & (1 << (d & 63)) == 0
 	}
-	return f.u.obj.lengths & (1 << (t.n & 63)) == 0 || t.n > 0 && (f.u.obj.heads & (1 << (h.key_text[t.lo] & 63)) == 0 || f.u.obj.tails & (1 << (h.key_text[t.lo + u64(t.n) - 1] & 63)) == 0)
+	return !raw_key_maybe(h.key_text, t, f.u.obj.lengths, f.u.obj.heads, f.u.obj.tails)
 }
 
 // Keeps a member no path takes of an object a `.Keys` grain keeps: its key, and its value `t`, a container as one

@@ -6,6 +6,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/base/regex"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -28,9 +29,12 @@ doc_member :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Index, name:
 // option's or the format's, give the last, since a schema keyword holds one value.
 @(private)
 dups_in :: #force_inline proc(r: ^Reader, doc: ^tape.Document) -> tape.Duplicates {
-	if doc.format == nil { return .Last }
-	d := tape.read_dups(doc.format, r.res.opts.dups)
-	return .Last if d == .Group else d
+	d := r.res.opts.dups
+	if d == .Default {
+		if doc.format == nil { return .Last }
+		d = doc.format.dups
+	}
+	return .First if d == .First else .Last
 }
 
 // Under `.Refuse`, fails the read when an object of source `source` repeats a key. A schema text was already refused by
@@ -71,14 +75,19 @@ doc_length :: proc(r: ^Reader, site: Site, keyword: string) -> int {
 }
 
 @(private)
-is_resource_root :: proc(r: ^Reader, sc: Scope, at: tape.Node_Index) -> bool {
-	doc := r.sources[sc.source]
-	for name in ([?]string{"$id", "id"}) {
-		if v, has := doc_member(doc, at, name, dups_in(r, doc)); has {
-			if text, ok := string_of(r, doc, v); ok && text != "" && text[0] != '#' { return true }
-		}
+is_resource_root :: proc(r: ^Reader, doc: ^tape.Document, sc: Scope, at: tape.Node_Index, head: Frame_Head) -> bool {
+	if at == sc.root { return true }
+	if head.dollar_id != tape.NO_NODE {
+		if text, ok := string_of(r, doc, head.dollar_id); ok && text != "" && text[0] != '#' { return true }
 	}
-	return at == sc.root
+	if head.id == tape.NO_NODE { return false }
+	if sc.draft != .D04 {
+		s_uri, sok := string_of(r, doc, head.schema)
+		if !sok { return false }
+		if md, ok := meta_draft_of(uri_resolve(sc.base, s_uri, r.scratch)); !ok || md != .D04 { return false }
+	}
+	text, ok := string_of(r, doc, head.id)
+	return ok && text != "" && text[0] != '#'
 }
 
 @(private)
@@ -116,14 +125,14 @@ scan_frame_head :: proc(doc: ^tape.Document, at: tape.Node_Index, dups: tape.Dup
 		return scan_frame_head_slow(doc, at, dups)
 	}
 	h := Frame_Head{tape.NO_NODE, tape.NO_NODE, tape.NO_NODE, tape.NO_NODE}
-	first := doc.format != nil && tape.read_dups(doc.format, dups) != .Last
+	first := (tape.read_dups(doc.format, dups) if doc.format != nil else dups) == .First
 	nodes := doc.nodes
 	src := doc.src
 	end := at + tape.Node_Index(obj.n)
 	if uint(end) > uint(len(nodes)) { return scan_frame_head_slow(doc, at, dups) }
 	for k := at + 1; k + 1 < end; {
 		kt := nodes[k]
-		if kt.spelling & tape.SPELLING_DECODE != 0 || kt.lo + u64(kt.n) > u64(len(src)) { return scan_frame_head_slow(doc, at, dups) }
+		if kt.spelling & tape.SPELLING_DECODE != 0 || u64(kt.n) > u64(len(src)) || kt.lo > u64(len(src)) - u64(kt.n) { return scan_frame_head_slow(doc, at, dups) }
 		v := k + 1
 		switch kt.n {
 		case 2:
@@ -136,7 +145,9 @@ scan_frame_head :: proc(doc: ^tape.Document, at: tape.Node_Index, dups: tape.Dup
 			if string(src[kt.lo:][:7]) == "$schema" && (!first || h.schema == tape.NO_NODE) { h.schema = v }
 		}
 		vt := nodes[v]
-		k = v + (tape.Node_Index(vt.n) if (vt.kind == .Object || vt.kind == .Array) && vt.n > 0 else 1)
+		skip := tape.Node_Index(vt.n) if (vt.kind == .Object || vt.kind == .Array) && vt.n > 0 else 1
+		if uint(skip) >= uint(end - v) { break }
+		k = v + skip
 	}
 	return h
 }
@@ -148,15 +159,16 @@ read_id_value :: proc(r: ^Reader, sc: ^Scope, at: tape.Node_Index, i: rules.Node
 	if !text_ok { fail(r, {sc.source, v}, name, "must be a string"); return }
 	if strings.index_byte(text, '#') >= 0 && sc.draft > .D07 { fail(r, {sc.source, v}, name, "must not have a fragment"); return }
 	resource, _, fragment := strings.partition(uri_resolve(sc.base, text, r.scratch), "#")
-	if fragment != "" && is_anchor(fragment, sc.draft) { register_anchor(r, sc^, {sc.source, at}, resource, fragment, name, false, i) }
 	if text != "" && text[0] != '#' {
 		outer_owner := "" if (sc.source == 0 && sc.root == tape.ROOT) else sc.base
 		rel := r.path[sc.root_path_len:] if len(r.path) >= sc.root_path_len else nil
 		sc.base, sc.root, sc.resource, sc.root_path_len = resource, at, i, len(r.path)
 		if len(rel) > 0 && !through_ref(rel) { add_base(r, outer_owner, rel, resource) }
 	}
+	if fragment != "" && is_anchor(fragment, sc.draft) { register_anchor(r, sc^, {sc.source, at}, resource, fragment, name, false, i) }
 }
 
+// Copies step name strings into `r.d.texts` via `keep` (unlike `tape.clone_steps`): `rules.description_destroy` frees only the outer slice.
 @(private = "file")
 clone_base_steps :: proc(r: ^Reader, src: []tape.Step) -> ([]tape.Step, runtime.Allocator_Error) {
 	if len(src) == 0 { return nil, nil }
@@ -275,20 +287,24 @@ read_keyword :: #force_inline proc(r: ^Reader, f: ^Frame, kw: Keyword, v: tape.N
 	case .Enum:
 		if sc.draft == .D04 && kind == .Array {
 			if doc_length(r, site, name) == 0 { fail(r, site, name, "must hold at least one value in draft 4"); return }
-			uniq, uok := doc_array_unique(doc, v, r.scratch)
+			uniq, uok := doc_array_unique(doc, v, dups_in(r, doc), r.scratch)
 			if !uok { fail_memory(r, site, name); return }
 			if !uniq { fail(r, site, name, "must not repeat a value in draft 4"); return }
 		}
 		n.enum_of, n.has_enum = values_of(r, doc, site, name), true
 	case .Multiple_Of:
 		if text, ok := number_of(r, doc, site, name); ok {
-			if d := rules.decimal_of(text); d.head == "" || d.neg { fail(r, site, name, "must be above zero") }
+			if d := spell.decimal_parse(text); d.head == "" || d.neg { fail(r, site, name, "must be above zero") }
 			n.rules.multiple_of = text
 		}
 	case .Maximum, .Minimum:
 		if text, ok := number_of(r, doc, site, name); ok {
-			beside, has_b := doc_member(doc, at, "exclusiveMaximum" if kw == .Maximum else "exclusiveMinimum", dups_in(r, doc))
-			bound(&n.rules, kw == .Minimum, text, sc.draft == .D04 && has_b && doc.nodes[beside].kind == .True)
+			exclusive := false
+			if sc.draft == .D04 {
+				beside, has_b := doc_member(doc, at, "exclusiveMaximum" if kw == .Maximum else "exclusiveMinimum", dups_in(r, doc))
+				exclusive = has_b && doc.nodes[beside].kind == .True
+			}
+			bound(&n.rules, kw == .Minimum, text, exclusive)
 		}
 	case .Exclusive_Maximum, .Exclusive_Minimum:
 		if sc.draft == .D04 {
@@ -333,7 +349,7 @@ read_keyword :: #force_inline proc(r: ^Reader, f: ^Frame, kw: Keyword, v: tape.N
 					}
 				}
 			}
-		}
+		} else { fail(r, site, name, "must be an object") }
 	case .Format:
 		if text, ok := string_of(r, doc, v); ok {
 			format := rules.format_of(text)
@@ -358,18 +374,9 @@ any_node :: proc(r: ^Reader) -> rules.Node_Index {
 
 @(private = "file")
 bound :: #force_inline proc(rl: ^rules.Rules, lower: bool, text: string, strict: bool) {
-	exclusive := strict
 	have := &rl.minimum if lower else &rl.maximum
 	flag := &rl.exclusive_minimum if lower else &rl.exclusive_maximum
-	if have^ != "" {
-		order := rules.decimal_compare(rules.decimal_of(text), rules.decimal_of(have^))
-		if order == 0 {
-			exclusive ||= flag^
-		} else if (order > 0) != lower {
-			return
-		}
-	}
-	have^, flag^ = text, exclusive
+	if have^ == "" || rules.tighter(text, have^, strict, flag^, lower) > 0 { have^, flag^ = text, strict }
 }
 
 @(private = "file")
@@ -430,17 +437,18 @@ number_of :: proc(r: ^Reader, doc: ^tape.Document, site: Site, name: string) -> 
 @(private = "file")
 count_of :: proc(r: ^Reader, doc: ^tape.Document, site: Site, name: string) -> (res: u64, ok: bool) {
 	text := number_of(r, doc, site, name) or_return
-	d := rules.decimal_of(text)
-	if !rules.integral(d) || (d.neg && d.head != "") {
+	d := spell.decimal_parse(text)
+	if !spell.decimal_integral(d) || (d.neg && d.head != "") {
 		fail(r, site, name, "must be a whole number, not below zero")
 		return 0, false
 	}
 	if d.head == "" { return 0, true }
-	sig_len := i128(len(d.head)) + i128(len(d.tail))
-	zeros := d.point - sig_len
-	if d.wide != "" || zeros > 20 || sig_len + zeros > 20 { return max(u64), true }
-	full := strings.concatenate({d.head, d.tail, strings.repeat("0", int(zeros), r.scratch)}, r.scratch)
-	count, parsed := strconv.parse_u64(full, 10)
+	if d.wide != "" || d.point > 20 { return max(u64), true }
+	buf: [20]u8 = ---
+	n := copy(buf[:], d.head)
+	n += copy(buf[n:], d.tail)
+	for ; n < int(d.point); n += 1 { buf[n] = '0' }
+	count, parsed := strconv.parse_u64(string(buf[:n]), 10)
 	return count if parsed else max(u64), true
 }
 
@@ -476,7 +484,7 @@ strings_of :: proc(r: ^Reader, sc: Scope, v: tape.Node_Index, name: string) -> (
 	site := Site{sc.source, v}
 	if doc.nodes[v].kind != .Array { fail(r, site, name, "must be an array of names"); return nil, false }
 	if sc.draft == .D04 && doc_length(r, site, name) == 0 { fail(r, site, name, "must name at least one property in draft 4"); return nil, false }
-	uniq, uok := doc_array_unique(doc, v, r.scratch)
+	uniq, uok := doc_array_unique(doc, v, dups_in(r, doc), r.scratch)
 	if !uok { fail_memory(r, site, name); return nil, false }
 	if !uniq { fail(r, site, name, "must not name a property twice"); return nil, false }
 	elems := array_children(r, doc, site, name) or_return
@@ -509,13 +517,17 @@ array_children :: proc(r: ^Reader, doc: ^tape.Document, site: Site, name: string
 @(private)
 subs_of_array :: proc(r: ^Reader, f: ^Frame, v: tape.Node_Index, name: string) {
 	doc := r.sources[f.sc.source]
-	if doc.nodes[v].kind != .Array || doc_length(r, {f.sc.source, v}, name) == 0 {
+	if doc.nodes[v].kind != .Array {
 		fail(r, {f.sc.source, v}, name, "must be an array with a schema in it")
 		return
 	}
-	if elems, ok := array_children(r, doc, {f.sc.source, v}, name); ok {
-		for c, idx in elems { append(&f.subs, Sub{v = c, step = tape.Index(idx), stepped = true}) }
+	elems, ok := array_children(r, doc, {f.sc.source, v}, name)
+	if !ok { return }
+	if len(elems) == 0 {
+		fail(r, {f.sc.source, v}, name, "must be an array with a schema in it")
+		return
 	}
+	for c, idx in elems { append(&f.subs, Sub{v = c, step = tape.Index(idx), stepped = true}) }
 }
 
 // Queues the schema of each member of the object `v` of the keyword `name`, under its key.

@@ -35,9 +35,6 @@ unmarshal_type :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid, sp
 	if spec > max(Spec) {
 		return tape.Bad_Option{"spec"}
 	}
-	if opts.pieces != nil {
-		return tape.Bad_Option{"pieces"}
-	}
 	walk_fn :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^typed.Text_Reader, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		on :: #force_inline proc "contextless" (h: ^typed.Text_Reader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
 			return typed.text_hook(h, s, t, tape.number_strict)

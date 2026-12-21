@@ -4,19 +4,23 @@ import "base:runtime"
 import "core:container/handle_map"
 import "core:container/xar"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Overlay value constructors, node creation/mutation/cloning, fact overrides, and style helpers.
 
 @(private = "file")
+INLINE_BUF_CAP :: len(Edit_Node{}.inline_buf)
+
+@(private = "file")
 try_inline_bytes :: #force_inline proc "contextless" (val: Edit_Value) -> (src: []u8, ok: bool) {
 	#partial switch val.kind {
 	case .String, .Number_Text, .Raw:
-		if len(val.text) <= 16 {
+		if len(val.text) <= INLINE_BUF_CAP {
 			return transmute([]u8)val.text, true
 		}
 	case .Bytes:
-		if len(val.raw) <= 16 {
+		if len(val.raw) <= INLINE_BUF_CAP {
 			return val.raw, true
 		}
 	}
@@ -54,9 +58,12 @@ new_node :: proc(ov: ^Overlay, val: Edit_Value) -> (res: Handle, err: Error) {
 		state      = .Replaced,
 		val_inline = can_inline,
 		val        = cloned,
-		elems      = elems,
-		members    = members,
 		has_edits  = true,
+	}
+	if val.kind == .Array {
+		node.elems = elems
+	} else if val.kind == .Object {
+		node.members = members
 	}
 	h, aerr := handle_map.dynamic_add(&ov.nodes, node)
 	if aerr != nil {
@@ -79,7 +86,6 @@ new_node :: proc(ov: ^Overlay, val: Edit_Value) -> (res: Handle, err: Error) {
 @(require_results) val_number_text :: proc "contextless" (s: string) -> Edit_Value { return {kind = .Number_Text, text = s} }
 @(require_results) val_string :: proc "contextless" (s: string) -> Edit_Value { return {kind = .String, text = s} }
 @(require_results) val_bytes :: proc "contextless" (b: []u8) -> Edit_Value { return {kind = .Bytes, raw = b} }
-@(require_results) val_raw :: proc "contextless" (s: string) -> Edit_Value { return {kind = .Raw, text = s} }
 @(require_results) val_array :: proc "contextless" (elems: []Handle = nil) -> Edit_Value { return {kind = .Array, elems = elems} }
 @(require_results) val_object :: proc "contextless" (entries: []Object_Entry = nil) -> Edit_Value { return {kind = .Object, entries = entries} }
 @(require_results) val_base_ref :: proc "contextless" (node: tape.Node_Index) -> Edit_Value { return {kind = .Base_Ref, base_ref = node} }
@@ -88,26 +94,56 @@ new_node :: proc(ov: ^Overlay, val: Edit_Value) -> (res: Handle, err: Error) {
 // held query handles while no longer participating in base-tree walks, `ensure_linked`, or `ov.by_base`.
 @(private = "file")
 prune_base_descendants :: proc(ov: ^Overlay, base_c: tape.Node_Index) {
-	if base_c == tape.NO_NODE || uint(base_c) >= uint(len(ov.base.nodes)) || len(ov.by_base) <= 1 {
+	if !base_node_valid(ov, base_c) || len(ov.by_base) <= 1 {
 		return
 	}
 	t := ov.base.nodes[base_c]
 	if t.kind < .Array || t.n <= 1 {
 		return
 	}
-	lo, hi := base_c + 1, base_c + tape.Node_Index(t.n)
-	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in dynamic_iter_next(&it) {
-		if n.base != tape.NO_NODE && n.base >= lo && n.base < hi {
-			delete_key(&ov.by_base, n.base)
-			if n.base_ref == tape.NO_NODE {
-				n.base_ref = n.base
+	lo := base_c + 1
+	hi := tape.Node_Index(min(u64(base_c) + u64(t.n), u64(len(ov.base.nodes))))
+	batch: [256]tape.Node_Index = ---
+	for {
+		n_batch := 0
+		for bn in ov.by_base {
+			if bn >= lo && bn < hi {
+				batch[n_batch] = bn
+				n_batch += 1
+				if n_batch == len(batch) {
+					break
+				}
 			}
-			n.base = tape.NO_NODE
-			n.parent = NO_HANDLE
-			n.has_edits = false
+		}
+		if n_batch == 0 {
+			break
+		}
+		for bn in batch[:n_batch] {
+			if h, ok := ov.by_base[bn]; ok {
+				if n, nok := get_node(ov, h); nok {
+					if n.base_ref == tape.NO_NODE {
+						n.base_ref = n.base
+					}
+					n.base = tape.NO_NODE
+					n.parent = NO_HANDLE
+					n.has_edits = false
+				}
+				delete_key(&ov.by_base, bn)
+			}
+		}
+		if n_batch < len(batch) {
+			break
 		}
 	}
+}
+
+@(private = "file")
+prepare_replace_target :: proc(ov: ^Overlay, n: ^Edit_Node) {
+	ov.has_structural = true
+	if n.base != tape.NO_NODE && n.state != .Replaced {
+		prune_base_descendants(ov, n.base)
+	}
+	reset_node_deltas(ov, n)
 }
 
 set :: proc(ov: ^Overlay, target: Handle, val: Edit_Value) -> Error {
@@ -117,7 +153,7 @@ set :: proc(ov: ^Overlay, target: Handle, val: Edit_Value) -> Error {
 	}
 	if val.kind != .Array && val.kind != .Object {
 		inline_src, can_inline := try_inline_bytes(val)
-		inline_tmp: [16]u8 = ---
+		inline_tmp: [INLINE_BUF_CAP]u8 = ---
 		cloned: Edit_Value
 		if can_inline {
 			copy(inline_tmp[:len(inline_src)], inline_src)
@@ -155,39 +191,16 @@ set :: proc(ov: ^Overlay, target: Handle, val: Edit_Value) -> Error {
 	}
 
 	new_elems, new_members := clone_children(ov, val) or_return
-	ov.has_structural = true
-	if n.base != tape.NO_NODE && n.state != .Replaced {
-		prune_base_descendants(ov, n.base)
-	}
-	reset_node_deltas(ov, n)
+	prepare_replace_target(ov, n)
 	n.state, n.val = .Replaced, {kind = val.kind}
 	if val.kind == .Array {
-		delete(n.elems)
 		n.elems = new_elems
 	} else {
-		delete(n.members)
 		n.members = new_members
 	}
 	link_children_parent(ov, target, n)
 	mark_edited(ov, target)
 	return nil
-}
-
-@(private = "file")
-recompute_present :: proc(ov: ^Overlay) {
-	p := ov.base.present if ov.base != nil else tape.Facts{}
-	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in dynamic_iter_next(&it) {
-		if !n.has_edits {
-			continue
-		}
-		for f in n.facts {
-			if !f.deleted {
-				p += {f.kind}
-			}
-		}
-	}
-	ov.present = p
 }
 
 @(private = "file")
@@ -208,9 +221,7 @@ put_fact_override :: proc(ov: ^Overlay, target: Handle, from: Fact_Override, str
 			free_fact_override(ov, &f)
 			f = fo
 			mark_edited(ov, target)
-			if from.deleted {
-				recompute_present(ov)
-			} else {
+			if !from.deleted {
 				ov.present += {from.kind}
 			}
 			return nil
@@ -227,20 +238,30 @@ put_fact_override :: proc(ov: ^Overlay, target: Handle, from: Fact_Override, str
 	return nil
 }
 
-// Copies existing facts from `ov.base` at `base_node` onto `target`, skipping any fact kind/attribute
-// already overridden on `target`. Copied entries are marked `preserved = true` so overlay reads keep
-// seeing them after a value replacement while text composers leave untouched base comments byte-identical.
-preserve_base_facts :: proc(ov: ^Overlay, target: Handle, base_node: tape.Node_Index) -> Error {
-	if ov == nil || ov.base == nil || base_node == tape.NO_NODE || uint(base_node) >= uint(len(ov.base.nodes)) {
+// Copies existing facts from `doc` at `at` onto `target`. When `skip_existing` is true, skips any fact
+// kind/attribute already overridden on `target`. When `preserved` is true, copied entries are marked
+// `preserved = true` so overlay reads keep seeing them after a value replacement while text composers
+// leave untouched base comments byte-identical.
+copy_doc_facts :: proc(
+	ov: ^Overlay,
+	target: Handle,
+	doc: ^tape.Document,
+	at: tape.Node_Index,
+	skip_existing := true,
+	preserved := false,
+) -> Error {
+	if ov == nil || doc == nil || at == tape.NO_NODE || uint(at) >= uint(len(doc.nodes)) {
 		return nil
 	}
-	doc := ov.base
 	if doc.present == {} || len(doc.facts) == 0 {
 		return nil
 	}
-	facts := tape.facts_of(doc, base_node)
+	facts := tape.facts_of(doc, at)
 	if len(facts) == 0 {
 		return nil
+	}
+	if _, ok := get_node(ov, target); !ok {
+		return refuse(.Bad_Handle, "invalid overlay handle")
 	}
 	comment_kinds := [3]tape.Fact_Kind{.Comment, .Comment_Inline, .Comment_Foot}
 	lines: [dynamic]string
@@ -250,7 +271,30 @@ preserve_base_facts :: proc(ov: ^Overlay, target: Handle, base_node: tape.Node_I
 		if ck not_in doc.present {
 			continue
 		}
-		if _, has := find_fact_override(ov, target, ck); has {
+		if skip_existing {
+			if _, has := find_fact_override(ov, target, ck); has {
+				continue
+			}
+		}
+		group_padded := true
+		has_ck := false
+		for f in facts {
+			if f.kind != ck {
+				continue
+			}
+			has_ck = true
+			body := string(tape.fact_body(doc, f))
+			if len(body) == 0 {
+				continue
+			}
+			lead_ok := tape.fact_lead(f.spelling) == 0 || body[0] == ' '
+			tail_ok := tape.fact_tail(f.spelling) == 0 || body[len(body) - 1] == ' '
+			if !lead_ok || !tail_ok {
+				group_padded = false
+				break
+			}
+		}
+		if !has_ck {
 			continue
 		}
 		clear(&lines)
@@ -258,49 +302,63 @@ preserve_base_facts :: proc(ov: ^Overlay, target: Handle, base_node: tape.Node_I
 			if f.kind != ck {
 				continue
 			}
-			body := string(tape.fact_body(doc, f))
-			if tape.fact_lead(f.spelling) > 0 && len(body) > 0 && body[0] == ' ' {
-				body = body[1:]
-			}
-			if tape.fact_tail(f.spelling) > 0 && len(body) > 0 && body[len(body) - 1] == ' ' {
-				body = body[:len(body) - 1]
-			}
+			body := tape.comment_text(doc, f) if group_padded else string(tape.fact_body(doc, f))
 			append(&lines, body) or_return
 		}
 		if len(lines) > 0 {
-			is_inline_or_head := ck == .Comment || ck == .Comment_Inline
-			put_fact_override(ov, target, {kind = ck, values = lines[:], padded = true, preserved = true}, structural = !is_inline_or_head) or_return
+			structural := !(preserved && (ck == .Comment || ck == .Comment_Inline))
+			put_fact_override(ov, target, {kind = ck, values = lines[:], padded = group_padded, preserved = preserved}, structural = structural) or_return
 		}
 	}
+	kstack, vstack: [256]u8 = ---, ---
 	for f in facts {
 		#partial switch f.kind {
 		case .Attribute:
 			kt, vt := tape.attribute(doc, f)
-			ks := decode_token_text_tmp(doc, kt, ov.allocator) or_return
-			defer free_tmp_text(ks, ov.allocator)
-			if len(ks.text) == 0 {
+			ks, kown, kst := tape.decode_text(doc, kt, kstack[:], ov.allocator)
+			if kst == .Out_Of_Memory {
+				return runtime.Allocator_Error.Out_Of_Memory
+			}
+			defer if kown != nil {
+				delete(kown, ov.allocator)
+			}
+			if kst != .Ok || len(ks) == 0 {
 				continue
 			}
-			if _, has := find_fact_override(ov, target, .Attribute, ks.text); has {
+			if skip_existing {
+				if _, has := find_fact_override(ov, target, .Attribute, ks); has {
+					continue
+				}
+			}
+			vs, vown, vst := tape.decode_text(doc, vt, vstack[:], ov.allocator)
+			if vst == .Out_Of_Memory {
+				return runtime.Allocator_Error.Out_Of_Memory
+			}
+			defer if vown != nil {
+				delete(vown, ov.allocator)
+			}
+			if vst != .Ok {
 				continue
 			}
-			vs := decode_token_text_tmp(doc, vt, ov.allocator) or_return
-			defer free_tmp_text(vs, ov.allocator)
-			vals := [1]string{vs.text}
-			put_fact_override(ov, target, {kind = .Attribute, values = vals[:], attr = ks.text, padded = true, preserved = true}) or_return
+			vals := [1]string{vs}
+			put_fact_override(ov, target, {kind = .Attribute, values = vals[:], attr = ks, padded = true, preserved = preserved}) or_return
 		case .Tag_Number:
-			if _, has := find_fact_override(ov, target, .Tag_Number); has {
-				continue
+			if skip_existing {
+				if _, has := find_fact_override(ov, target, .Tag_Number); has {
+					continue
+				}
 			}
 			if num, ok := tape.fact_number(doc, f); ok && (num.kind == .Int || (num.kind == .Uint && num.bits <= u64(max(i64)))) {
-				put_fact_override(ov, target, {kind = .Tag_Number, number = i64(num.bits), preserved = true}) or_return
+				put_fact_override(ov, target, {kind = .Tag_Number, number = i64(num.bits), preserved = preserved}) or_return
 			}
 		case .Tag, .Anchor, .Alias, .Formula, .Link:
-			if _, has := find_fact_override(ov, target, f.kind); has {
-				continue
+			if skip_existing {
+				if _, has := find_fact_override(ov, target, f.kind); has {
+					continue
+				}
 			}
 			vals := [1]string{string(tape.fact_body(doc, f))}
-			put_fact_override(ov, target, {kind = f.kind, values = vals[:], padded = true, preserved = true}) or_return
+			put_fact_override(ov, target, {kind = f.kind, values = vals[:], padded = true, preserved = preserved}) or_return
 		}
 	}
 	return nil
@@ -351,29 +409,11 @@ explicit_style :: proc "contextless" (n: ^Edit_Node) -> (style: tape.Style, expl
 	return
 }
 
-// Returns any explicit `.Template_Syntax` override on `n` (`explicit = true`; `on` is false when deleted or false).
-@(require_results)
-explicit_template_syntax :: proc "contextless" (n: ^Edit_Node) -> (on: bool, explicit: bool) {
-	if n == nil {
-		return false, false
-	}
-	for f in n.facts {
-		if f.kind == .Template_Syntax {
-			explicit = true
-			on = !f.deleted && len(f.values) > 0 && f.values[0] == "true"
-		}
-	}
-	return
-}
-
 // Base spelling style inherited by replaced overlay node `n` when no explicit `.Style` override or deletion exists
 // and `n.val` is compatible with the base node's style.
 @(require_results)
 inherited_style :: #force_no_inline proc "contextless" (ov: ^Overlay, n: ^Edit_Node) -> tape.Style {
-	if ov == nil || ov.base == nil || n == nil || n.state != .Replaced || n.val.kind == .Base_Ref || n.base == tape.NO_NODE {
-		return .None
-	}
-	if uint(n.base) >= uint(len(ov.base.nodes)) {
+	if ov == nil || ov.base == nil || n == nil || n.state != .Replaced || n.val.kind == .Base_Ref || !base_node_valid(ov, n.base) {
 		return .None
 	}
 	if _, explicit := explicit_style(n); explicit {
@@ -427,7 +467,7 @@ base_hex_case :: proc "contextless" (doc: ^tape.Document, base_node: tape.Node_I
 	parent := -1
 	for p := int(base_node) - 1; p >= 0; p -= 1 {
 		pn := doc.nodes[p]
-		if pn.kind >= .Array && p + int(pn.n) > int(base_node) {
+		if pn.kind >= .Array && u64(p) + u64(pn.n) > u64(base_node) {
 			parent = p
 			break
 		}
@@ -436,15 +476,17 @@ base_hex_case :: proc "contextless" (doc: ^tape.Document, base_node: tape.Node_I
 		return prefix, false
 	}
 	pn := doc.nodes[parent]
-	end := min(parent + int(pn.n), len(doc.nodes))
+	end := int(min(u64(parent) + u64(pn.n), u64(len(doc.nodes))))
 	is_obj := pn.kind == .Object
 	for cur := parent + 1; cur < end; {
 		val := cur
 		if is_obj {
-			val = cur + 1
-			if val >= end {
+			kn := doc.nodes[cur]
+			kstep := u64(kn.n) if kn.kind >= .Array && kn.n > 0 else 1
+			if u64(cur) + kstep >= u64(end) {
 				break
 			}
+			val = cur + int(kstep)
 		}
 		vn := doc.nodes[val]
 		if tape.Node_Index(val) != base_node && vn.kind == .Number {
@@ -453,8 +495,11 @@ base_hex_case :: proc "contextless" (doc: ^tape.Document, base_node: tape.Node_I
 				return prefix, true
 			}
 		}
-		step := int(vn.n) if vn.kind >= .Array && vn.n > 0 else 1
-		cur = val + step
+		step := u64(vn.n) if vn.kind >= .Array && vn.n > 0 else 1
+		if u64(val) + step >= u64(end) {
+			break
+		}
+		cur = val + int(step)
 	}
 	return prefix, false
 }
@@ -485,7 +530,7 @@ append_radix_int :: proc(
 	case .Binary: shift, mask, prefix = 1, 1, "0b"
 	case:         return false, nil
 	}
-	digits := HEX_DIGITS_UPPER if (style == .Hex && hex_upper) else HEX_DIGITS
+	digits := spell.HEX_UPPER if (style == .Hex && hex_upper) else spell.HEX_LOWER
 	buf: [66]u8 = ---
 	i := len(buf)
 	for {
@@ -516,9 +561,6 @@ make_fact_override :: proc(ov: ^Overlay, from: Fact_Override) -> (fo: Fact_Overr
 	fo.attr = clone_str(ov, from.attr) or_return
 	if !from.deleted && len(from.values) > 0 {
 		fo.values = make([]string, len(from.values), ov.allocator) or_return
-		if len(fo.values) < len(from.values) {
-			return {}, .Out_Of_Memory
-		}
 		for v, i in from.values {
 			fo.values[i] = clone_str(ov, v) or_return
 		}
@@ -545,7 +587,7 @@ cache_ancestor_text :: proc(ov: ^Overlay, h: Handle, s: string) -> Error {
 	if !ok || n.state != .Ancestor || n.val.kind != .None {
 		return nil
 	}
-	if len(s) <= 16 {
+	if len(s) <= INLINE_BUF_CAP {
 		store_inline_bytes(n, .String, transmute([]u8)s)
 		return nil
 	}
@@ -578,24 +620,22 @@ move_node_payload :: proc(ov: ^Overlay, dst, src: Handle) -> Error {
 		return nil
 	}
 	if sn.base != tape.NO_NODE {
-		return refuse(.Bad_Handle, "move_node_payload requires a detached source node", sn.base)
+		return refuse(.Bad_Handle, "move_node_payload requires a detached source node")
 	}
-	ov.has_structural = true
-	if dn.base != tape.NO_NODE && dn.state != .Replaced {
-		prune_base_descendants(ov, dn.base)
+	prepare_replace_target(ov, dn)
+	dn.state, dn.base_ref, dn.delta = sn.state, sn.base_ref, sn.delta
+	if sn.val.kind == .Array {
+		dn.elems = sn.elems
+	} else if sn.val.kind == .Object {
+		dn.members = sn.members
 	}
-	reset_node_deltas(ov, dn)
-	delete(dn.elems)
-	delete(dn.members)
-	dn.state, dn.base_ref, dn.delta, dn.elems, dn.members = sn.state, sn.base_ref, sn.delta, sn.elems, sn.members
 	if sn.val_inline {
 		store_inline_bytes(dn, sn.val.kind, sn.val.raw if sn.val.kind == .Bytes else transmute([]u8)sn.val.text)
 	} else {
 		dn.val, dn.val_inline = sn.val, false
 	}
 	link_children_parent(ov, dst, dn)
-	moved_facts := len(sn.facts) > 0
-	if moved_facts {
+	if len(sn.facts) > 0 {
 		for &f in dn.facts {
 			free_fact_override(ov, &f)
 		}
@@ -608,9 +648,6 @@ move_node_payload :: proc(ov: ^Overlay, dst, src: Handle) -> Error {
 	sn^ = {handle = sn.handle, base = tape.NO_NODE, base_ref = tape.NO_NODE, parent = sn.parent, state = .Ancestor}
 	handle_map.dynamic_remove(&ov.nodes, src)
 	mark_edited(ov, dst)
-	if moved_facts {
-		recompute_present(ov)
-	}
 	return nil
 }
 
@@ -631,7 +668,7 @@ clone_overlay :: proc(src: ^Overlay, remap_handles: []Handle, allocator: runtime
 	}
 
 	it1 := handle_map.dynamic_iterator_make(&src.nodes)
-	for sn in dynamic_iter_next(&it1) {
+	for sn, _ in handle_map.dynamic_iterate(&it1) {
 		nh := handle_map.dynamic_add(&out.nodes, Edit_Node{
 			base      = sn.base,
 			base_ref  = sn.base_ref,
@@ -643,7 +680,7 @@ clone_overlay :: proc(src: ^Overlay, remap_handles: []Handle, allocator: runtime
 		}
 	}
 	it2 := handle_map.dynamic_iterator_make(&src.nodes)
-	for sn in dynamic_iter_next(&it2) {
+	for sn, _ in handle_map.dynamic_iterate(&it2) {
 		dn, dok := get_node(&out, remap[sn.handle] or_else NO_HANDLE)
 		if !dok {
 			return {}, refuse(.Bad_Handle, "cloned overlay handle missing")
@@ -656,11 +693,14 @@ clone_overlay :: proc(src: ^Overlay, remap_handles: []Handle, allocator: runtime
 		} else if sn.val.kind != .None {
 			dn.val = clone_value(&out, sn.val) or_return
 		}
-		for eh in sn.elems {
-			ov_append(&out, &dn.elems, remap[eh] or_else NO_HANDLE, len(sn.elems)) or_return
-		}
-		for m in sn.members {
-			ov_append_entry(&out, &dn.members, m.key, remap[m.value] or_else NO_HANDLE, len(sn.members)) or_return
+		if sn.val.kind == .Array {
+			for eh in sn.elems {
+				ov_append(&out, &dn.elems, remap[eh] or_else NO_HANDLE, len(sn.elems)) or_return
+			}
+		} else if sn.val.kind == .Object {
+			for m in sn.members {
+				ov_append_entry(&out, &dn.members, m.key, remap[m.value] or_else NO_HANDLE, len(sn.members)) or_return
+			}
 		}
 		if sd := sn.delta; sd != nil {
 			dd := ensure_delta(&out, dn) or_return
@@ -681,11 +721,9 @@ clone_overlay :: proc(src: ^Overlay, remap_handles: []Handle, allocator: runtime
 			}
 			if len(sd.order) > 0 {
 				dd.order = make([dynamic]u32, len(sd.order), allocator) or_return
-				if len(dd.order) < len(sd.order) {
-					return {}, .Out_Of_Memory
-				}
 				copy(dd.order[:], sd.order[:])
 			}
+			dd.has_positional_insert = sd.has_positional_insert
 		}
 		for f in sn.facts {
 			fo := make_fact_override(&out, f) or_return

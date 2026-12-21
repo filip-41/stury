@@ -37,8 +37,34 @@ Compiler :: struct {
 	in_behind:  bool, // emitting an Oniguruma look-behind's body, whose nested look-behinds are already tuned
 	// a repeat of more than one iteration, which an ECMA search that reads no bounds counts (`counting_of`)
 	counted:      bool,
-	inner_target: ^Node, // first node of the selected inner literal run (compile-time ReverseInner)
-	inner_pc:     i32, // instruction pc recorded when `inner_target` is emitted
+	in_recursive: int, // nesting depth inside recursive subroutine groups (prevents counter slot clobber on .Return)
+}
+
+@(private = "file", require_results)
+prepare_syntax :: proc(
+	pattern: string,
+	syntax: Syntax,
+	flags: Flags,
+	tmp: ^Gate,
+) -> (
+	src: string,
+	compile_syntax: Syntax,
+	translated: strings.Builder,
+	err: Error,
+) {
+	src, compile_syntax = pattern, syntax
+	if syntax == .I_Regexp || syntax == .I_Regexp_Anchored {
+		if flags != {} {
+			return "", syntax, {}, {.Syntax, "i-regexp takes no other flag"}
+		}
+		strings.builder_init_len_cap(&translated, 0, len(pattern) + 16, gate_allocator(tmp))
+		if tmp.failed || !translate_iregexp(pattern, syntax == .I_Regexp_Anchored, &translated) {
+			strings.builder_destroy(&translated)
+			return "", syntax, {}, MEMORY_OUT if tmp.failed else {.Syntax, "invalid i-regexp"}
+		}
+		src, compile_syntax = strings.to_string(translated), .Oniguruma
+	}
+	return
 }
 
 // Compiles `pattern` under `syntax` and `flags`, or returns why not: `.Syntax` with Oniguruma's message for a pattern
@@ -63,18 +89,9 @@ compile :: proc(
 	spare, spare_scratch: [SPARE_BYTES]byte = ---, ---
 	out := Gate{inner = allocator, spare = spare[:]}
 	tmp := Gate{inner = scratch, spare = spare_scratch[:]}
-	src, compile_syntax := pattern, syntax
-	translated: strings.Builder
-	if syntax == .I_Regexp || syntax == .I_Regexp_Anchored {
-		if flags != {} {
-			return {}, {.Syntax, "i-regexp takes no other flag"}
-		}
-		strings.builder_init_len_cap(&translated, 0, len(pattern) + 16, gate_allocator(&tmp))
-		if tmp.failed || !translate_iregexp(pattern, syntax == .I_Regexp_Anchored, &translated) {
-			strings.builder_destroy(&translated)
-			return {}, MEMORY_OUT if tmp.failed else {.Syntax, "invalid i-regexp"}
-		}
-		src, compile_syntax = strings.to_string(translated), .Oniguruma
+	src, compile_syntax, translated, perr := prepare_syntax(pattern, syntax, flags, &tmp)
+	if perr.kind != .None {
+		return {}, perr
 	}
 	message: string
 	ok: bool
@@ -109,7 +126,7 @@ build_automaton :: proc(re: ^Regex, allocator, scratch: mem.Allocator) -> bool {
 // What `compile` returns for `pattern`, with no automaton, the program freed. A message is allocated from `allocator`.
 // The program is built in `scratch`.
 @(require_results)
-refusal :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator, scratch: mem.Allocator) -> (err: Error) {
+refusal :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator, scratch: mem.Allocator, want_message := true) -> (err: Error) {
 	if scratch.procedure == nil {
 		return MEMORY_OUT
 	}
@@ -118,8 +135,24 @@ refusal :: proc(pattern: string, syntax: Syntax, flags: Flags, allocator, scratc
 	scratch_arena_init(&arena, scratch, block_size = 4096, initial = initial[:])
 	defer scratch_arena_destroy(&arena)
 	arena_alloc := scratch_arena_allocator(&arena)
-	_, err = compile(pattern, syntax, flags, arena_alloc, arena_alloc, automaton = false)
+	spare: [4096]byte = ---
+	gate := Gate{inner = arena_alloc, spare = spare[:]}
+	src, compile_syntax, translated, perr := prepare_syntax(pattern, syntax, flags, &gate)
+	defer strings.builder_destroy(&translated)
+	if perr.kind != .None {
+		err = perr
+	} else {
+		ga := gate_allocator(&gate)
+		_, message, ok := program(src, compile_syntax, flags, ga, ga, validate_only = true)
+		switch {
+		case !ok || gate.failed || message == MEMORY_ERROR:
+			err = MEMORY_OUT
+		case message != "":
+			err = {.Syntax, message}
+		}
+	}
 	if err.kind != .Memory && err.message != "" {
+		if !want_message { err.message = ""; return }
 		if allocator.procedure == nil {
 			return MEMORY_OUT
 		}
@@ -140,6 +173,7 @@ program :: proc(
 	flags: Flags,
 	allocator: mem.Allocator,
 	scratch: mem.Allocator,
+	validate_only := false,
 ) -> (
 	re: Regex,
 	err: string,
@@ -154,6 +188,9 @@ program :: proc(
 	if pat, err = parse(pattern, options); err != "" {
 		return {}, err, true
 	}
+	if validate_only && options.ecma {
+		return {}, "", gate_ok()
+	}
 	names := pat.names
 	root := expand_folds(pat.root)
 	gate_ok() or_return
@@ -164,7 +201,6 @@ program :: proc(
 		ecma       = options.ecma,
 		loop       = -1,
 		counter    = -1,
-		inner_pc   = -1,
 	}
 	if pat.has_calls {
 		c.called = gate_make([]bool, len(names)) or_return
@@ -174,13 +210,17 @@ program :: proc(
 		}
 		c.addr = gate_make([]int, len(names)) or_return
 		slice.fill(c.addr, -1)
-	} else if !options.ecma {
+	} else if !options.ecma && !validate_only {
 		c.undone = gate_make([]bool, len(c.referenced)) or_return
 		copy(c.undone, c.referenced)
 		mark_undone(root, c.undone, false)
 	}
 	for g in 1 ..< len(names) {
 		c.groups[g].used = c.referenced[g] || (c.called != nil && c.called[g])
+	}
+	if validate_only {
+		emit_program(&c, root)
+		return {}, c.err, gate_ok()
 	}
 	like_onig := false
 	for co in pat.callouts {
@@ -190,20 +230,34 @@ program :: proc(
 		}
 	}
 	h := gate_new(Search_Opt) or_return
+	o := gate_new(Search_Opt) or_return
+	o^ = search_opt(root)
+	gate_ok() or_return
 	if !like_onig {
 		prefix: [dynamic]byte
 		if literal_prefix(root, &prefix); len(prefix) > 0 {
 			h.kind, h.exact = .Exact, string(prefix[:])
-		} else if teddy := build_teddy(root, allocator, scratch); teddy != nil {
-			h.kind, h.teddy = .Teddy, teddy
 		}
 	}
-	rev_kind := Reverse_Kind.None
-	rev_lit := ""
-	if !like_onig && h.kind != .Exact && h.kind != .Teddy {
-		rev_kind, rev_lit, c.inner_target = plan_reverse(root, c.called, allocator, scratch)
+	// A string that the optimizer finds at the start of every match is merged into the head before Teddy/reverse.
+	if o.dist_max == 0 && o.kind == .Exact {
+		if h.kind != .Exact || len(o.exact) > len(h.exact) {
+			h.kind, h.exact, h.teddy = .Exact, o.exact, nil
+		}
+		o.kind, o.threshold = .None, 0
 	}
-	emit_program(&c, root, pat.has_calls)
+	rev_lit := ""
+	if !like_onig && h.kind == .None {
+		if teddy := build_teddy(root, allocator, scratch); teddy != nil {
+			h.kind, h.teddy = .Teddy, teddy
+		}
+		gate_ok() or_return
+		if h.kind == .None {
+			rev_lit = plan_reverse(root, c.called, allocator, scratch)
+			gate_ok() or_return
+		}
+	}
+	emit_program(&c, root)
 	if c.err != "" {
 		return {}, c.err, true
 	}
@@ -213,20 +267,10 @@ program :: proc(
 			h.kind = .Map
 		}
 	}
-	o := new_clone(search_opt(root))
-	// A string or map that the optimizer finds at the start of every match is merged into the head. The head skips
-	// without windows, so the optimizer's kind and threshold are cleared.
 	if o.dist_max == 0 {
-		#partial switch o.kind {
-		case .Exact:
-			if h.kind != .Exact || len(o.exact) > len(h.exact) {
-				h.kind, h.exact, h.teddy = .Exact, o.exact, nil
-			}
-		case .Map:
-			if h.kind != .Exact && h.kind != .Teddy {
-				h.set = h.set & o.set if h.kind == .Map else o.set
-				h.kind = .Map
-			}
+		if o.kind == .Map && h.kind != .Exact && h.kind != .Teddy {
+			h.set = h.set & o.set if h.kind == .Map else o.set
+			h.kind = .Map
 		}
 		o.kind, o.threshold = .None, 0
 	}
@@ -237,16 +281,9 @@ program :: proc(
 		}
 	}
 	rev_plan: ^Reverse_Plan
-	if rev_kind != .None && h.kind != .Exact && h.kind != .Teddy {
-		valid := true
-		if rev_kind == .Suffix && len(rev_lit) < (1 if h.kind == .None else 2) {
-			valid = false
-		} else if rev_kind == .Inner && (c.inner_pc < 0 || int(c.inner_pc) >= len(c.insts) || c.insts[c.inner_pc].op != .Str) {
-			valid = false
-		}
-		if valid {
-			rev_plan = new_clone(Reverse_Plan{kind = rev_kind, lit = rev_lit, inner_pc = c.inner_pc})
-		}
+	if rev_lit != "" && h.kind != .Exact && h.kind != .Teddy {
+		rev_plan = gate_new(Reverse_Plan) or_return
+		rev_plan^ = {lit = rev_lit}
 	}
 	re = {
 		insts    = c.insts[:],

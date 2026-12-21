@@ -318,7 +318,7 @@ Scan_Room :: struct {
 	frames:   [8]Scan_Frame,
 	elements: [8]Scan_Frame,
 	live:     [16]u32,
-	picks:    [16]u32,
+	picks:    [32]u32,
 	answers:  [16]Scan_Answer,
 	kept:     [16]Scan_Kept,
 	missing:  [16]Scan_Missing,
@@ -345,7 +345,17 @@ scanner_start :: proc(h: ^Scanner, src: []u8, format: ^tape.Format, demand: ^tap
 	h.dups = tape.read_dups(format, dups)
 	h.facts = demand.facts
 	h.key_skips = !demand.facts
-	h.alike = tape.demand_children_alike(demand)
+	alike := len(demand.nodes) > 0 && demand.nodes[0].n_edges > 0
+	if alike {
+		root := &demand.nodes[0]
+		for e in demand.edges[root.edges:][:root.n_edges] {
+			if all, ok := e.step.(tape.All); !ok || all.limit > 0 {
+				alike = false
+				break
+			}
+		}
+	}
+	h.alike = alike
 	flags: Scan_Flags
 	if .Rewalk in format.caps && rewalk != nil {
 		flags += {.Rewalks}
@@ -479,12 +489,18 @@ list_slice :: #force_inline proc "contextless" (list: Scan_List($T)) -> []T {
 	return list.data[:list.len]
 }
 
-// Whether `p` is in the room the scan's lists start in. Unsigned subtraction wraps safely because `Scan_Room` is a
-// single contiguous object that cannot straddle address 0.
-@(private = "file", require_results)
-scan_in_room :: #force_inline proc "contextless" (h: ^Scanner, p: rawptr) -> bool {
-	at := uintptr(p) - uintptr(h.room)
-	return at < size_of(Scan_Room)
+// Whether `p` is in `room` (`room_size` bytes). Unsigned subtraction wraps safely because the room is a single
+// contiguous object that cannot straddle address 0.
+@(private, require_results)
+ptr_in_room :: #force_inline proc "contextless" (room, p: rawptr, room_size: uintptr) -> bool {
+	return uintptr(p) - uintptr(room) < room_size
+}
+
+@(private)
+free_room_list :: #force_inline proc(data: rawptr, cap_bytes: int, room: rawptr, room_size: uintptr, allocator: runtime.Allocator) {
+	if data != nil && !ptr_in_room(room, data, room_size) {
+		runtime.mem_free_with_size(data, cap_bytes, allocator)
+	}
 }
 
 // Returns the partial document the walk built, or the error that ended it with everything freed. `regs` are the hook's
@@ -568,40 +584,60 @@ scan_push :: #force_inline proc "contextless" (h: ^Scanner, list: ^Scan_List($T)
 	list.len += 1
 }
 
-@(private = "file", cold, require_results)
-scan_grow_to :: #force_no_inline proc "contextless" (h: ^Scanner, list: ^Scan_Raw_List, size, align, least: int) -> bool {
+@(private, cold, require_results)
+room_grow_raw :: #force_no_inline proc "contextless" (
+	ctx: runtime.Context,
+	allocator: runtime.Allocator,
+	budget: ^hook.Memory_Budget,
+	cur_data: rawptr,
+	cur_len, cur_cap, size, align, least: int,
+	in_room: bool,
+	min_room_cap: int,
+	quad_burst: bool,
+) -> (data: rawptr, got: int, err: runtime.Allocator_Error) {
 	max_items := max(int) / size
 	when size_of(int) > 4 {
 		max_items = min(max_items, int(max(u32)))
 	}
-	if least > max_items || h.scratch.procedure == nil {
-		if h.b.err == nil {
-			h.b.err = .Out_Of_Memory
-		}
-		return false
+	if least > max_items || allocator.procedure == nil {
+		return nil, 0, .Out_Of_Memory
 	}
-	context = h.b.ctx
-	cur_cap := int(list.cap)
-	in_room := scan_in_room(h, list.data)
+	context = ctx
 	doubled := 2 * cur_cap if cur_cap <= max_items / 2 else max_items
 	want := min(max(doubled, 8, least), max_items)
-	if in_room && h.b.budget == nil && size <= 32 {
-		want = min(max(want, 256), max_items)
-	} else if h.b.budget == nil && size == size_of(Scan_Answer) && len(h.b.doc.src) >= 1 << 18 && cur_cap < 65_536 && cur_cap <= max_items / 4 {
+	if min_room_cap > 0 {
+		want = min(max(want, min_room_cap), max_items)
+	} else if quad_burst && cur_cap < 65_536 && cur_cap <= max_items / 4 {
 		want = min(max(4 * cur_cap, want), max_items)
 	}
-	want = budget_grow_cap(h.b.budget, want, least, 0 if in_room else cur_cap, max_items, size)
-	data, got, err := alloc_backoff(nil if in_room else list.data, cur_cap, want, least, size, align, h.scratch)
+	want = budget_grow_cap(budget, want, least, 0 if in_room else cur_cap, max_items, size)
+	raw: []u8
+	raw, got, err = tape.alloc_backoff(nil if in_room else cur_data, cur_cap, want, least, size, align, allocator)
 	if err != nil {
+		return raw_data(raw), got, err
+	}
+	if in_room && cur_len > 0 {
+		runtime.mem_copy_non_overlapping(raw_data(raw), cur_data, cur_len * size)
+	}
+	return raw_data(raw), got, nil
+}
+
+@(private = "file", cold, require_results)
+scan_grow_to :: #force_no_inline proc "contextless" (h: ^Scanner, list: ^Scan_Raw_List, size, align, least: int) -> bool {
+	in_room := ptr_in_room(h.room, list.data, size_of(Scan_Room))
+	min_room_cap := 256 if in_room && h.b.budget == nil && size <= 32 else 0
+	quad_burst := h.b.budget == nil && size == size_of(Scan_Answer) && len(h.b.doc.src) >= 1 << 18
+	data, got, err := room_grow_raw(h.b.ctx, h.scratch, h.b.budget, list.data, int(list.len), int(list.cap), size, align, least, in_room, min_room_cap, quad_burst)
+	if err != nil {
+		if !in_room && got > 0 {
+			list.data, list.cap = data, u32(got)
+		}
 		if h.b.err == nil {
 			h.b.err = err
 		}
 		return false
 	}
-	if in_room && list.len > 0 {
-		runtime.mem_copy_non_overlapping(raw_data(data), list.data, int(list.len) * size)
-	}
-	list.data, list.cap = raw_data(data), u32(got)
+	list.data, list.cap = data, u32(got)
 	h.scratch_used = true
 	return true
 }
@@ -609,10 +645,8 @@ scan_grow_to :: #force_no_inline proc "contextless" (h: ^Scanner, list: ^Scan_Ra
 @(private = "file")
 scanner_free :: proc(h: ^Scanner) {
 	free_list :: #force_inline proc(h: ^Scanner, list: ^Scan_List($T)) {
-		if list.data != nil && !scan_in_room(h, list.data) {
-			runtime.mem_free_with_size(list.data, int(list.cap) * size_of(T), h.scratch)
-			list^ = {}
-		}
+		free_room_list(list.data, int(list.cap) * size_of(T), h.room, size_of(Scan_Room), h.scratch)
+		list^ = {}
 	}
 	free_list(h, &h.frames)
 	free_list(h, &h.elements)
@@ -631,7 +665,7 @@ scanner_free :: proc(h: ^Scanner) {
 		delete(h.bytes)
 	}
 	h.held, h.bytes = nil, nil
-	if raw_data(h.marks) != nil && !scan_in_room(h, raw_data(h.marks)) {
+	if raw_data(h.marks) != nil && !ptr_in_room(h.room, raw_data(h.marks), size_of(Scan_Room)) {
 		runtime.mem_free_with_size(raw_data(h.marks), len(h.marks) * size_of(u64) + len(h.made) * size_of(u32) + len(h.done), h.scratch)
 		h.marks, h.made, h.done = nil, nil, nil
 	}

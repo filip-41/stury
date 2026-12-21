@@ -468,6 +468,16 @@ direct_marshal_options_and_edge_cases :: proc(t: ^testing.T) {
 
 	// Empty slice writes empty output (no header).
 	empty: []Rec
+
+	// Field name containing `omitempty` as a substring must stay on the flat fast path with an explicit plan.
+	Sub_Omit :: struct { a: string `csv:"my_omitempty"` }
+	so_plan, so_perr := dsv.plan_make([]Sub_Omit)
+	testing.expect_value(t, so_perr, nil)
+	defer dsv.plan_destroy(&so_plan)
+	so_rows := []Sub_Omit{{a = "ok"}}
+	so_out, so_err := dsv.marshal(&so_rows, .Csv, plan = &so_plan)
+	defer delete(so_out)
+	testing.expect(t, so_err == nil && string(so_out) == "my_omitempty\nok\n")
 	empty_out, eerr := dsv.marshal(&empty, .Csv)
 	defer delete(empty_out)
 	testing.expect_value(t, eerr, nil)

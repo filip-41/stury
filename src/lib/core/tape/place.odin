@@ -406,7 +406,7 @@ place_cold :: #force_no_inline proc(
 }
 
 // Invariant: `off <= u64(len(src))`.
-@(private = "file", cold, require_results)
+@(private, cold, require_results)
 stateless_place :: #force_no_inline proc "contextless" (src: []u8, lines: ^Line_Index, off, raw_offset, base_byte, base_line: u64) -> Place #no_bounds_check {
 	head := src[:off]
 	nl, last_nl, tail_conts := scan_tail(head, true, true)
@@ -442,44 +442,6 @@ build_line_blocks :: #force_no_inline proc(src: []u8, lines: ^Line_Index, fallba
 	blocks[n_blocks] = acc
 	lines.blocks, lines.allocator = blocks, alloc
 	return true
-}
-
-// The starting byte offset of node `at` in `doc`'s source text (before any opening quote or CBOR item header,
-// and at a CBOR tag or YAML alias when present). Returns `ok = false` for `SPELLING_PLACED` synthetic keys.
-@(private = "file", require_results)
-node_offset :: proc "contextless" (doc: ^Document, at: Node_Index) -> (off: u64, ok: bool) {
-	if doc == nil || u64(at) >= u64(len(doc.nodes)) {
-		return 0, false
-	}
-	t := doc.nodes[at]
-	if t.kind == .String && t.spelling & SPELLING_PLACED != 0 {
-		return 0, false
-	}
-	off = t.lo
-	if t.kind < .Array && doc.format != nil && doc.format.bounds != nil {
-		if src, tok := node_src(doc, t); src != nil {
-			head, _ := doc.format.bounds(src, tok)
-			if u64(head) <= off {
-				off -= u64(head)
-			}
-		}
-	}
-	if doc.present & {.Alias, .Tag_Number} != {} {
-		min_tag := NO_BYTE
-		seen_alias := false
-		for f in facts_of(doc, at) {
-			if f.kind == .Alias && !seen_alias {
-				off = f.lo
-				seen_alias = true
-			} else if f.kind == .Tag_Number && f.lo < min_tag {
-				min_tag = f.lo
-			}
-		}
-		if min_tag < off {
-			off = min_tag
-		}
-	}
-	return off, true
 }
 
 // Index of the last span in sorted `spans` with `dec_lo <= off` (or `0` when `off < spans[0].dec_lo`).
@@ -547,8 +509,8 @@ rebase_origin_spans :: proc(
 	out[0] = {
 		dec_lo = 0,
 		byte   = p0.byte,
-		line   = u32(p0.line),
-		col    = u32(p0.col),
+		line   = u32(min(p0.line, u64(max(u32)))),
+		col    = u32(min(p0.col, u64(max(u32)))),
 		fixed  = sp0.fixed || lo < sp0.dec_lo,
 	}
 	copy(out[1:], spans[i0 + 1 : i1])
@@ -565,15 +527,16 @@ place_at :: proc(doc: ^Document, idx: ^Doc_Index, off: u64) -> Place {
 	if doc == nil || off == NO_BYTE {
 		return {}
 	}
+	byte_only := (doc.format != nil && .Binary in doc.format.caps) || .Held in doc.flags
 	if doc.ext != nil && len(doc.ext.origin_spans) > 0 {
 		p := origin_map_place(doc.ext.origin_spans, doc.src, off)
-		if (doc.format != nil && .Binary in doc.format.caps) || .Held in doc.flags {
+		if byte_only {
 			p.line, p.col = 0, 0
 		}
 		return p
 	}
 	origin := doc.ext.origin if doc.ext != nil else {}
-	if (doc.format != nil && .Binary in doc.format.caps) || .Held in doc.flags || (len(doc.src) == 0 && off > 0) {
+	if byte_only || (len(doc.src) == 0 && off > 0) {
 		return {byte = origin.byte + off, line = 0, col = 0, ok = true}
 	}
 	lines: ^Line_Index
@@ -589,12 +552,41 @@ place_at :: proc(doc: ^Document, idx: ^Doc_Index, off: u64) -> Place {
 }
 
 // Returns the `Place` of node `at` in `doc`, using `idx.lines` when `idx` is non-nil.
+// Starting byte offset precedes any opening quote or CBOR item header, and sits at a CBOR tag or YAML alias
+// when present. Returns `{}` for `SPELLING_PLACED` synthetic keys.
 // Binary formats (`.Binary` in `doc.format.caps`) and `.Held` documents return `line = 0, col = 0` with `byte`.
 @(require_results)
 node_place :: proc(doc: ^Document, idx: ^Doc_Index, at: Node_Index) -> Place {
-	off, ok := node_offset(doc, at)
-	if !ok {
+	if doc == nil || u64(at) >= u64(len(doc.nodes)) {
 		return {}
+	}
+	t := doc.nodes[at]
+	if t.kind == .String && t.spelling & SPELLING_PLACED != 0 {
+		return {}
+	}
+	off := t.lo
+	if t.kind < .Array && doc.format != nil && doc.format.bounds != nil {
+		if src, tok := node_src(doc, t); src != nil {
+			head, _ := doc.format.bounds(src, tok)
+			if u64(head) <= off {
+				off -= u64(head)
+			}
+		}
+	}
+	if doc.present & {.Alias, .Tag_Number} != {} {
+		min_tag := NO_BYTE
+		seen_alias := false
+		for f in facts_of(doc, at) {
+			if f.kind == .Alias && !seen_alias {
+				off = f.lo
+				seen_alias = true
+			} else if f.kind == .Tag_Number && f.lo < min_tag {
+				min_tag = f.lo
+			}
+		}
+		if min_tag < off {
+			off = min_tag
+		}
 	}
 	return place_at(doc, idx, off)
 }

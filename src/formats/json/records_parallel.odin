@@ -110,7 +110,7 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 		lr: Records = ---
 		inited := false
 		for {
-			k, ok := build.validate_worker_next(w)
+			k, ok := build.worker_cursor_next(&w.claim, len(w.chunks))
 			if !ok {
 				break
 			}
@@ -185,7 +185,7 @@ records_next_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Record, 
 		lr: Records = ---
 		inited := false
 		for {
-			k, ok := build.next_worker_next(w)
+			k, ok := build.worker_cursor_next(&w.claim, len(w.chunks))
 			if !ok {
 				break
 			}
@@ -234,7 +234,7 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 		inited := false
 		lent: []tape.Node
 		for {
-			k, ok := build.scan_worker_next(w)
+			k, ok := build.worker_cursor_next(&w.claim, len(w.chunks))
 			if !ok {
 				break
 			}

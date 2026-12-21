@@ -2,7 +2,6 @@
 package schema
 
 import "base:runtime"
-import "core:reflect"
 import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
@@ -18,14 +17,13 @@ Error :: struct {
 	path:        []tape.Step,
 	compile_err: check.Compile_Error,
 	tape_err:    tape.Error,
-	owned:       bool,
 	allocator:   runtime.Allocator,
 }
 
 @(optimization_mode = "favor_size")
 error_destroy :: proc(e: ^Error) {
 	if e == nil { return }
-	if e.owned {
+	if e.allocator.procedure != nil {
 		a := e.allocator
 		delete(e.keyword, a)
 		delete(e.message, a)
@@ -46,17 +44,23 @@ make_error :: proc(kind: Error_Kind, keyword, message: string, at: u64 = 0, path
 	fl: string
 	ferr: runtime.Allocator_Error
 	if len(file) > 0 { fl, ferr = strings.clone(file, allocator) }
-	if kerr != nil || merr != nil || ferr != nil ||
-		(len(keyword) > 0 && len(kw) < len(keyword)) ||
-		(len(message) > 0 && len(msg) < len(message)) ||
-		(len(file) > 0 && len(fl) < len(file)) {
+	path_cp: []tape.Step
+	perr: runtime.Allocator_Error
+	ok := kerr == nil && merr == nil && ferr == nil &&
+		(len(keyword) == 0 || len(kw) == len(keyword)) &&
+		(len(message) == 0 || len(msg) == len(message)) &&
+		(len(file) == 0 || len(fl) == len(file))
+	if ok {
+		path_cp, perr = tape.clone_steps(path, allocator)
+		ok = perr == nil && len(path_cp) == len(path)
+	}
+	if !ok {
 		delete(kw, allocator)
 		delete(msg, allocator)
 		delete(fl, allocator)
 		return {kind = .No_Memory, at = at, message = "out of memory"}
 	}
-	path_cp, _ := tape.clone_steps(path, allocator)
-	return {kind = kind, at = at, keyword = kw, message = msg, file = fl, path = path_cp, owned = true, allocator = allocator}
+	return {kind = kind, at = at, keyword = kw, message = msg, file = fl, path = path_cp, allocator = allocator}
 }
 
 // The error of a failed read of schema text, keeping the reader's own error and its place.
@@ -79,5 +83,13 @@ read_error :: proc(keyword, message: string, terr: tape.Error, allocator: runtim
 // The error of a description the plan refuses.
 @(private, optimization_mode = "favor_size")
 compile_failure :: proc(cerr: check.Compile_Error) -> Error {
-	return {kind = .Compile, keyword = cerr.keyword, message = reflect.enum_string(cerr.kind), compile_err = cerr}
+	kind := Error_Kind.Compile
+	msg := "schema compile failed"
+	#partial switch cerr.kind {
+	case .No_Memory:   kind, msg = .No_Memory, "out of memory"
+	case .Bad_Option:  kind, msg = .Bad_Option, "invalid schema description"
+	case .Unsupported: kind, msg = .Unsupported, "unsupported schema construct"
+	case .Exceeded:    kind, msg = .Bad_Schema, "schema nesting exceeds limit"
+	}
+	return {kind = kind, keyword = cerr.keyword, message = msg, compile_err = cerr}
 }

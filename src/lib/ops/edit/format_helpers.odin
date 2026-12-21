@@ -56,7 +56,7 @@ convert_write_error :: proc "contextless" (err: $E, $Refused: typeid, refused_ms
 	case runtime.Allocator_Error:
 		return e
 	case Refused:
-		return refuse(.Unspellable_Value, refused_msg, e.node)
+		return refuse(.Unspellable_Value, refused_msg)
 	case tape.Bad_Option:
 		return e
 	}
@@ -114,7 +114,7 @@ splice_commit :: proc(
 			if len(c.wrap_prefix) > max(int) - len(sub) {
 				return {}, .Out_Of_Memory
 			}
-			wrapped = alloc_exact_uninit(u8, len(c.wrap_prefix) + len(sub), alloc) or_return
+			wrapped = tape.alloc_slice(u8, len(c.wrap_prefix) + len(sub), alloc, zero = false) or_return
 			copy(wrapped[:len(c.wrap_prefix)], c.wrap_prefix)
 			copy(wrapped[len(c.wrap_prefix):], sub)
 			in_buf = wrapped
@@ -167,12 +167,6 @@ make_struct_emit :: #force_inline proc "contextless" (
 	}
 }
 
-@(private = "file")
-Saved_Node_Facts :: struct {
-	h:         Handle,
-	old_facts: [dynamic]Fact_Override,
-}
-
 Base_Ref_Attr_Sync :: struct {
 	arena:          ^runtime.Arena,
 	backing:        runtime.Allocator,
@@ -184,16 +178,7 @@ Base_Ref_Attr_Sync :: struct {
 
 @(private = "file")
 attr_name_eq :: proc "contextless" (a, b: string, case_fold: bool) -> bool {
-	if !case_fold { return a == b }
-	if len(a) != len(b) { return false }
-	ab, bb := transmute([]u8)a, transmute([]u8)b
-	for i in 0 ..< len(ab) {
-		ca, cb := ab[i], bb[i]
-		if ca >= 'A' && ca <= 'Z' { ca |= 0x20 }
-		if cb >= 'A' && cb <= 'Z' { cb |= 0x20 }
-		if ca != cb { return false }
-	}
-	return true
+	return spell.ascii_eq_fold(a, b) if case_fold else a == b
 }
 
 // Temporarily mirrors attribute differences from `n.val.base_ref` onto `n.facts` for cross-element
@@ -241,7 +226,7 @@ sync_base_ref_attrs :: proc(st: ^Base_Ref_Attr_Sync, ov: ^Overlay, case_fold: bo
 	}
 
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
-	for n in dynamic_iter_next(&it) {
+	for n, _ in handle_map.dynamic_iterate(&it) {
 		if !n.has_edits { continue }
 		rv := n.val.base_ref if (n.state == .Replaced && n.val.kind == .Base_Ref) else (n.base_ref if n.state == .Container_Delta else tape.NO_NODE)
 		bv := n.base
@@ -293,11 +278,7 @@ sync_base_ref_attrs :: proc(st: ^Base_Ref_Attr_Sync, ov: ^Overlay, case_fold: bo
 
 restore_base_ref_attrs :: proc(ov: ^Overlay, st: ^Base_Ref_Attr_Sync) {
 	if st.synced {
-		for sf in st.saved {
-			if n, ok := get_node(ov, sf.h); ok {
-				n.facts = sf.old_facts
-			}
-		}
+		restore_node_facts(ov, st.saved[:])
 		ov.has_structural = st.old_structural
 		ov.present = st.old_present
 		st.synced = false
@@ -362,16 +343,7 @@ emit_line_comment_splices :: proc(
 		is_inline := f.kind == .Comment_Inline
 		if f.deleted || len(f.values) == 0 {
 			for bf in existing {
-				lo, hi := comment_delete_span(src, bf.lo, bf.lo + u64(bf.n), is_inline)
-				if !is_inline && root_start > 0 && lo == bf.lo && skip_hws(src, root_start, bf.lo) == bf.lo {
-					q := bf.lo + u64(bf.n)
-					for q < u64(len(src)) && (src[q] == ' ' || src[q] == '\t' || src[q] == '\r') {
-						q += 1
-					}
-					if q < u64(len(src)) && src[q] == '\n' {
-						lo, hi = root_start, q + 1
-					}
-				}
+				lo, hi := comment_delete_span(src, bf.lo, bf.lo + u64(bf.n), is_inline, root_start)
 				append(splices, Splice{lo = lo, hi = hi, seq = len(splices), base_node = node, flags = {.Full_Rewalk}}) or_return
 			}
 			continue
@@ -391,20 +363,24 @@ emit_line_comment_splices :: proc(
 		buf := make([dynamic]u8, 0, 64, scratch) or_return
 		lo, hi: u64
 		flags := Splice_Flags{.Full_Rewalk}
+		ex_lo, ex_hi: u64
+		if len(existing) > 0 && !is_inline {
+			last := existing[len(existing) - 1]
+			ex_lo = max(line_start(src, existing[0].lo), root_start)
+			ex_hi = next_line(src, last.lo + u64(last.n))
+		}
 		#partial switch f.kind {
 		case .Comment:
+			head_ls := max(line_start(src, head_anchor), root_start)
 			indent: []u8
 			if !is_root && spec.indent_head {
-				ls := max(line_start(src, head_anchor), root_start)
-				indent = src[ls:skip_hws(src, ls, u64(len(src)))]
+				indent = src[head_ls:skip_hws(src, head_ls, u64(len(src)))]
 			}
 			append_comment_lines(&buf, f.values, f.padded, prefix, indent, eol) or_return
 			if len(existing) > 0 {
-				last := existing[len(existing) - 1]
-				lo = max(line_start(src, existing[0].lo), root_start)
-				hi = next_line(src, last.lo + u64(last.n))
+				lo, hi = ex_lo, ex_hi
 			} else {
-				lo = root_start if is_root else max(line_start(src, head_anchor), root_start)
+				lo = root_start if is_root else head_ls
 				hi = lo
 			}
 		case .Comment_Inline:
@@ -418,12 +394,13 @@ emit_line_comment_splices :: proc(
 				hi = inline_anchor
 			}
 			use_block := false
-			if spec.check_inline_tail && has_same_line_tail(src, hi) {
+			tail_p := skip_hws(src, hi, u64(len(src)))
+			if spec.check_inline_tail && tail_p < u64(len(src)) && src[tail_p] != '\n' && src[tail_p] != '\r' {
 				if !spec.allow_block_inline {
-					return refuse(.Fact_No_Place, "cannot place line comment before trailing same-line tokens", node, hi)
+					return refuse(.Fact_No_Place, "cannot place line comment before trailing same-line tokens", hi)
 				}
 				if strings.contains(f.values[0], "*/") {
-					return refuse(.Fact_No_Place, "inline block comment cannot contain '*/'", node, hi)
+					return refuse(.Fact_No_Place, "inline block comment cannot contain '*/'", hi)
 				}
 				use_block = true
 			}
@@ -441,9 +418,7 @@ emit_line_comment_splices :: proc(
 			}
 		case .Comment_Foot:
 			if len(existing) > 0 {
-				last := existing[len(existing) - 1]
-				lo = max(line_start(src, existing[0].lo), root_start)
-				hi = next_line(src, last.lo + u64(last.n))
+				lo, hi = ex_lo, ex_hi
 			} else {
 				eof := u64(len(src))
 				if eof > root_start && src[eof - 1] != '\n' && src[eof - 1] != '\r' {
@@ -472,6 +447,9 @@ validate_wrapped_raw_scalar :: proc(
 	base_node: tape.Node_Index,
 	scratch: runtime.Allocator,
 ) -> Error {
+	if len(wrap_prefix) > max(int) - len(raw) {
+		return .Out_Of_Memory
+	}
 	wrapped, aerr := make([]u8, len(wrap_prefix) + len(raw), scratch)
 	if aerr != nil {
 		return aerr
@@ -485,11 +463,11 @@ validate_wrapped_raw_scalar :: proc(
 	}
 	defer tape.destroy_document(&doc)
 	if len(doc.nodes) != 3 || doc.nodes[0].kind != .Object || len(doc.facts) > 0 {
-		return refuse(.Unspellable_Value, refuse_msg, base_node)
+		return refuse(.Unspellable_Value, refuse_msg)
 	}
 	_, hi, ok := node_byte_span(&doc, 2)
 	if !ok || hi != u64(len(wrapped)) {
-		return refuse(.Unspellable_Value, refuse_msg, base_node)
+		return refuse(.Unspellable_Value, refuse_msg)
 	}
 	return nil
 }
@@ -525,15 +503,15 @@ append_replaced_primitive :: proc(
 	case .Float:
 		fn, fok := spell.put_f64(&nbuf[0], v.f)
 		if !fok {
-			return false, refuse(.Unspellable_Value, nonfinite_msg, ref_base)
+			return false, refuse(.Unspellable_Value, nonfinite_msg)
 		}
 		ftxt := string(nbuf[:fn])
-		append(out, "0" if (normalize_neg_zero && ftxt == "-0") else ftxt) or_return
+		append(out, ftxt) or_return
 		return true, nil
 	case .Number_Text:
 		if allow_number_text {
 			if !tape.is_json_number(transmute([]u8)v.text) {
-				return false, refuse(.Unspellable_Value, bad_num_msg, ref_base)
+				return false, refuse(.Unspellable_Value, bad_num_msg)
 			}
 			append(out, "0" if (normalize_neg_zero && v.text == "-0") else v.text) or_return
 			return true, nil

@@ -66,11 +66,6 @@ Civil :: struct {
 	year, mon, mday, hour, min, sec, wday, yday: i64,
 }
 
-@(private)
-is_leap_year :: proc "contextless" (y: i64) -> bool {
-	return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
-}
-
 // Broken-down time of `t` seconds since the epoch, false when the year does not fit a C `int` past 1900.
 @(private)
 civil_of_seconds :: proc "contextless" (t: i64) -> (c: Civil, ok: bool) {

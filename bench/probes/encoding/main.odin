@@ -54,7 +54,7 @@ Decode_Case :: struct {
 
 @(private = "file")
 bench_to_utf8 :: proc(c: ^Decode_Case) -> u64 {
-	out, _, owned, err := encoding.transcode_to_utf8(c.src, c.enc, {}, context.allocator)
+	out, _, owned, _, err := encoding.transcode_to_utf8(c.src, c.enc, {}, context.allocator)
 	if err.kind != .None {
 		probe_fail("encoding probe: transcode_to_utf8(%v) failed: %v", c.enc, err)
 	}
@@ -66,7 +66,7 @@ bench_to_utf8 :: proc(c: ^Decode_Case) -> u64 {
 
 @(private = "file")
 parity_to_utf8 :: proc(c: ^Decode_Case) -> string {
-	out, _, owned, err := encoding.transcode_to_utf8(c.src, c.enc, {}, context.allocator)
+	out, _, owned, _, err := encoding.transcode_to_utf8(c.src, c.enc, {}, context.allocator)
 	if err.kind != .None {
 		return fmt.tprintf("err=%v", err.kind)
 	}
